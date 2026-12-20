@@ -121,7 +121,7 @@ test('job creation accepts the full common envelope and rejects bad metadata', a
         'E_VALIDATION_FAILED',
       );
     }
-    for (const kind of ['ARCHIVE_UNIT', 'COMPACT', 'RESHARD', 'PURGE', 'ONTOLOGY_LOAD', 'CLOSURE_REBUILD', 'READ_BARRIER', 'CROSS_GROUP_TX', 'SHUTDOWN']) {
+    for (const kind of ['ARCHIVE_UNIT', 'COMPACT', 'RESHARD', 'PURGE', 'CLOSURE_REBUILD', 'READ_BARRIER', 'CROSS_GROUP_TX', 'SHUTDOWN']) {
       const problem = assertProblem(await call(ts.base, 'POST', '/jobs', { kind }), 422, 'E_SEMANTIC_UNSUPPORTED');
       assert.deepEqual(problem.context, { kind });
     }

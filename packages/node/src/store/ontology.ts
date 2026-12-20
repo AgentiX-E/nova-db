@@ -1,0 +1,393 @@
+import { chainDigest } from '@agentix-e/db-node/audit';
+import type { JsonValue, OntologyTripleTuple } from '@agentix-e/novadb-specs';
+import { canonicalJson } from '../envelope.ts';
+import { NovaError } from '../errors.ts';
+
+/** XML Schema namespace used by typed literal datatypes. */
+export const XSD_NAMESPACE = 'http://www.w3.org/2001/XMLSchema#';
+/** RDF type IRI used by SPARQL `a` shorthand. */
+export const RDF_TYPE_IRI = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
+
+const NUMERIC_DATATYPES: ReadonlySet<string> = new Set([
+  `${XSD_NAMESPACE}integer`,
+  `${XSD_NAMESPACE}decimal`,
+  `${XSD_NAMESPACE}double`,
+  `${XSD_NAMESPACE}float`,
+  `${XSD_NAMESPACE}int`,
+  `${XSD_NAMESPACE}long`,
+  `${XSD_NAMESPACE}short`,
+  `${XSD_NAMESPACE}byte`,
+  `${XSD_NAMESPACE}nonNegativeInteger`,
+  `${XSD_NAMESPACE}positiveInteger`,
+  `${XSD_NAMESPACE}negativeInteger`,
+  `${XSD_NAMESPACE}nonPositiveInteger`,
+  `${XSD_NAMESPACE}unsignedInt`,
+  `${XSD_NAMESPACE}unsignedLong`,
+  `${XSD_NAMESPACE}unsignedShort`,
+  `${XSD_NAMESPACE}unsignedByte`,
+]);
+const NUMERIC_PATTERN = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const BOOLEAN_DATATYPE = `${XSD_NAMESPACE}boolean`;
+const INTEGER_DATATYPE = `${XSD_NAMESPACE}integer`;
+
+/** An RDF IRI node. */
+export interface RdfIri {
+  readonly kind: 'iri';
+  readonly iri: string;
+}
+
+/** An RDF literal node with optional datatype or language tag. */
+export interface RdfLiteral {
+  readonly kind: 'literal';
+  readonly value: string;
+  readonly datatype: string | null;
+  readonly language: string | null;
+}
+
+/** An RDF term: IRI or literal. */
+export type RdfTerm = RdfIri | RdfLiteral;
+
+/** An RDF triple with an IRI subject and predicate. */
+export interface RdfTriple {
+  readonly subject: RdfIri;
+  readonly predicate: string;
+  readonly object: RdfTerm;
+}
+
+interface ScanState {
+  readonly text: string;
+  pos: number;
+}
+
+function parseFailure(expected: string, text: string, pos: number): never {
+  const got = pos < text.length ? text.slice(pos, pos + 16) : '<end of input>';
+  throw new NovaError('SPARQL_PARSE_ERROR', `expected ${expected} but found ${got}`, { expected, got });
+}
+
+function isWhitespace(ch: string | undefined): boolean {
+  return ch !== undefined && (ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t');
+}
+
+function skipSpace(state: ScanState): void {
+  for (;;) {
+    while (state.pos < state.text.length && isWhitespace(state.text[state.pos])) state.pos += 1;
+    if (state.text[state.pos] === '#') {
+      while (state.pos < state.text.length && state.text[state.pos] !== '\n') state.pos += 1;
+      continue;
+    }
+    return;
+  }
+}
+
+function readHexEscape(text: string, pos: number, digits: number): { code: number; next: number } {
+  const hex = text.slice(pos + 2, pos + 2 + digits);
+  if (hex.length !== digits || !/^[0-9A-Fa-f]+$/.test(hex)) {
+    parseFailure('unicode escape', text, pos);
+  }
+  const code = Number.parseInt(hex, 16);
+  if (code > 0x10ffff) parseFailure('unicode scalar value', text, pos);
+  return { code, next: pos + 2 + digits };
+}
+
+function parseIriAt(text: string, pos: number): { iri: string; next: number } {
+  if (text[pos] !== '<') parseFailure('IRI', text, pos);
+  let i = pos + 1;
+  let iri = '';
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === '>') {
+      if (iri.length === 0) parseFailure('non-empty IRI', text, pos);
+      return { iri, next: i + 1 };
+    }
+    if (ch === '\\') {
+      const marker = text[i + 1];
+      const digits = marker === 'u' ? 4 : marker === 'U' ? 8 : 0;
+      if (digits === 0) parseFailure('unicode escape', text, i);
+      const esc = readHexEscape(text, i, digits);
+      iri += String.fromCodePoint(esc.code);
+      i = esc.next;
+      continue;
+    }
+    if (/[\s<>"{}|^`]/.test(ch)) parseFailure('valid IRI character', text, i);
+    iri += ch;
+    i += 1;
+  }
+  return parseFailure('closing >', text, pos);
+}
+
+function parseLiteralAt(text: string, pos: number): { term: RdfLiteral; next: number } {
+  let i = pos + 1;
+  let value = '';
+  for (;;) {
+    if (i >= text.length) parseFailure('closing quote', text, pos);
+    const ch = text[i]!;
+    if (ch === '"') {
+      i += 1;
+      break;
+    }
+    if (ch === '\n' || ch === '\r') parseFailure('single-line literal', text, i);
+    if (ch === '\\') {
+      const esc = text[i + 1];
+      switch (esc) {
+        case 't':
+          value += '\t';
+          i += 2;
+          break;
+        case 'b':
+          value += '\b';
+          i += 2;
+          break;
+        case 'n':
+          value += '\n';
+          i += 2;
+          break;
+        case 'r':
+          value += '\r';
+          i += 2;
+          break;
+        case 'f':
+          value += '\f';
+          i += 2;
+          break;
+        case '"':
+          value += '"';
+          i += 2;
+          break;
+        case "'":
+          value += "'";
+          i += 2;
+          break;
+        case '\\':
+          value += '\\';
+          i += 2;
+          break;
+        case 'u':
+        case 'U': {
+          const digits = esc === 'u' ? 4 : 8;
+          const hexEsc = readHexEscape(text, i, digits);
+          value += String.fromCodePoint(hexEsc.code);
+          i = hexEsc.next;
+          break;
+        }
+        default:
+          parseFailure('escape sequence', text, i);
+      }
+      continue;
+    }
+    value += ch;
+    i += 1;
+  }
+  let datatype: string | null = null;
+  let language: string | null = null;
+  if (text[i] === '@') {
+    const tag = /^[A-Za-z]+(?:-[A-Za-z0-9]+)*/.exec(text.slice(i + 1));
+    if (tag === null) parseFailure('language tag', text, i);
+    language = tag[0];
+    i += 1 + language.length;
+  } else if (text[i] === '^' && text[i + 1] === '^') {
+    const parsed = parseIriAt(text, i + 2);
+    datatype = parsed.iri;
+    i = parsed.next;
+  }
+  return { term: { kind: 'literal', value, datatype, language }, next: i };
+}
+
+function parseObjectAt(text: string, pos: number): { term: RdfTerm; next: number } {
+  if (text[pos] === '"') return parseLiteralAt(text, pos);
+  if (text[pos] === '<') {
+    const parsed = parseIriAt(text, pos);
+    return { term: { kind: 'iri', iri: parsed.iri }, next: parsed.next };
+  }
+  return parseFailure('RDF term', text, pos);
+}
+
+function parseSubjectAt(text: string, pos: number): { term: RdfIri; next: number } {
+  if (text[pos] !== '<') parseFailure('IRI subject', text, pos);
+  const parsed = parseIriAt(text, pos);
+  return { term: { kind: 'iri', iri: parsed.iri }, next: parsed.next };
+}
+
+function parsePredicateAt(text: string, pos: number): { iri: string; next: number } {
+  if (text[pos] !== '<') parseFailure('IRI predicate', text, pos);
+  return parseIriAt(text, pos);
+}
+
+function escapeLiteral(value: string): string {
+  let out = '';
+  for (const ch of value) {
+    switch (ch) {
+      case '\\':
+        out += '\\\\';
+        break;
+      case '"':
+        out += '\\"';
+        break;
+      case '\n':
+        out += '\\n';
+        break;
+      case '\r':
+        out += '\\r';
+        break;
+      case '\t':
+        out += '\\t';
+        break;
+      case '\b':
+        out += '\\b';
+        break;
+      case '\f':
+        out += '\\f';
+        break;
+      default: {
+        const code = ch.codePointAt(0)!;
+        out += code < 0x20 ? `\\u${code.toString(16).padStart(4, '0').toUpperCase()}` : ch;
+      }
+    }
+  }
+  return out;
+}
+
+/** Serialize an RDF term to its canonical N-Triples token form. */
+export function serializeTerm(term: RdfTerm): string {
+  if (term.kind === 'iri') return `<${term.iri}>`;
+  const base = `"${escapeLiteral(term.value)}"`;
+  if (term.language !== null) return `${base}@${term.language}`;
+  if (term.datatype !== null) return `${base}^^<${term.datatype}>`;
+  return base;
+}
+
+/** Serialize one triple to the persisted tuple form. */
+export function serializeTriple(triple: RdfTriple): OntologyTripleTuple {
+  return [serializeTerm(triple.subject), `<${triple.predicate}>`, serializeTerm(triple.object)];
+}
+
+/** Parse a single canonical term token, rejecting trailing characters. */
+export function parseTermString(raw: string): RdfTerm {
+  const parsed = parseObjectAt(raw, 0);
+  if (parsed.next !== raw.length) parseFailure('end of term', raw, parsed.next);
+  return parsed.term;
+}
+
+function parseIriString(raw: string): string {
+  const parsed = parseIriAt(raw, 0);
+  if (parsed.next !== raw.length) parseFailure('end of IRI', raw, parsed.next);
+  return parsed.iri;
+}
+
+/** Parse N-Triples content into a sorted, duplicate-free triple list. */
+export function parseNTriples(content: string): RdfTriple[] {
+  const state: ScanState = { text: content, pos: 0 };
+  const triples: RdfTriple[] = [];
+  for (;;) {
+    skipSpace(state);
+    if (state.pos >= content.length) break;
+    const subject = parseSubjectAt(content, state.pos);
+    state.pos = subject.next;
+    skipSpace(state);
+    const predicate = parsePredicateAt(content, state.pos);
+    state.pos = predicate.next;
+    skipSpace(state);
+    const object = parseObjectAt(content, state.pos);
+    state.pos = object.next;
+    skipSpace(state);
+    if (content[state.pos] !== '.') parseFailure("'.'", content, state.pos);
+    state.pos += 1;
+    triples.push({ subject: subject.term, predicate: predicate.iri, object: object.term });
+  }
+  return normalizeTriples(triples);
+}
+
+/** Restore a persisted ontology record's tuple list, rejecting corruption. */
+export function parseStoredTriples(tuples: readonly OntologyTripleTuple[]): RdfTriple[] {
+  const out: RdfTriple[] = [];
+  for (const tuple of tuples) {
+    if (!Array.isArray(tuple) || tuple.length !== 3) {
+      throw new Error('stored ontology triple is malformed');
+    }
+    const [rawSubject, rawPredicate, rawObject] = tuple as readonly [unknown, unknown, unknown];
+    if (typeof rawSubject !== 'string' || typeof rawPredicate !== 'string' || typeof rawObject !== 'string') {
+      throw new Error('stored ontology triple is malformed');
+    }
+    const subject = parseTermString(rawSubject);
+    if (subject.kind !== 'iri') throw new Error('stored ontology subject is not an IRI');
+    out.push({
+      subject,
+      predicate: parseIriString(rawPredicate),
+      object: parseTermString(rawObject),
+    });
+  }
+  return normalizeTriples(out);
+}
+
+/** Sort triples by canonical serialization and drop duplicates. */
+export function normalizeTriples(triples: readonly RdfTriple[]): RdfTriple[] {
+  const tagged = triples.map((triple) => ({
+    key: serializeTriple(triple).join('\u0000'),
+    triple,
+  }));
+  tagged.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  const out: RdfTriple[] = [];
+  let previous: string | null = null;
+  for (const item of tagged) {
+    if (item.key === previous) continue;
+    previous = item.key;
+    out.push(item.triple);
+  }
+  return out;
+}
+
+/** Content digest over the canonical triple serialization. */
+export function ontologyDigest(triples: readonly RdfTriple[]): string {
+  return `sha256:${chainDigest(canonicalJson(normalizeTriples(triples).map((triple) => serializeTriple(triple))))}`;
+}
+
+/** Parse a lexical value as a finite number when its term is numeric. */
+export function numericValue(term: RdfTerm): number | null {
+  if (term.kind !== 'literal' || term.language !== null || term.datatype === null) return null;
+  if (!NUMERIC_DATATYPES.has(term.datatype) || !NUMERIC_PATTERN.test(term.value)) return null;
+  const value = Number(term.value);
+  return Number.isFinite(value) ? value : null;
+}
+
+/** Convert an RDF term to the JSON form used in query rows. */
+export function termToJson(term: RdfTerm): JsonValue {
+  if (term.kind === 'iri') return `<${term.iri}>`;
+  if (term.language !== null) return term.value;
+  if (term.datatype !== null) {
+    if (term.datatype === BOOLEAN_DATATYPE) {
+      if (term.value === 'true' || term.value === '1') return true;
+      if (term.value === 'false' || term.value === '0') return false;
+      return term.value;
+    }
+    const numeric = numericValue(term);
+    if (numeric !== null) return numeric;
+  }
+  return term.value;
+}
+
+/** RDF term equality (kind, lexical value, datatype and language). */
+export function termEquals(a: RdfTerm, b: RdfTerm): boolean {
+  if (a.kind === 'iri' && b.kind === 'iri') return a.iri === b.iri;
+  if (a.kind === 'literal' && b.kind === 'literal') {
+    const langA = a.language === null ? null : a.language.toLowerCase();
+    const langB = b.language === null ? null : b.language.toLowerCase();
+    return a.value === b.value && a.datatype === b.datatype && langA === langB;
+  }
+  return false;
+}
+
+/** Deterministic total ordering over RDF terms for MIN/MAX and sorting. */
+export function compareTerms(a: RdfTerm, b: RdfTerm): number {
+  const numericA = numericValue(a);
+  const numericB = numericValue(b);
+  if (numericA !== null && numericB !== null) {
+    return numericA < numericB ? -1 : numericA > numericB ? 1 : 0;
+  }
+  const left = serializeTerm(a);
+  const right = serializeTerm(b);
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/** Build a typed integer literal term for aggregate results. */
+export function integerTerm(value: number): RdfLiteral {
+  return { kind: 'literal', value: String(value), datatype: INTEGER_DATATYPE, language: null };
+}

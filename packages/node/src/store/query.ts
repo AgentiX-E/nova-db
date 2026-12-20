@@ -1,18 +1,11 @@
 import type { JsonValue, QueryResponse, StoredItem } from '@agentix-e/novadb-specs';
 import { isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
+import type { RdfTriple } from './ontology.ts';
+import { evaluateSparql, SPARQL_ALGEBRA_COVERAGE } from './sparql.ts';
 import { assertJsonValue } from './tenancy.ts';
 
-export const ALGEBRA_COVERAGE: readonly string[] = [
-  'BGP',
-  'OPTIONAL',
-  'UNION',
-  'FILTER',
-  'AGGREGATE',
-  'PROPERTY_PATH',
-  'SUBQUERY',
-  'SERVICE',
-];
+export const ALGEBRA_COVERAGE: readonly string[] = SPARQL_ALGEBRA_COVERAGE;
 export const QUERY_LANGS: readonly string[] = ['sql', 'cypher', 'sparql', 'assess'];
 const FRESHNESS: readonly string[] = ['LATEST', 'READ_YOUR_WRITES'];
 const SCOPES: readonly string[] = ['GROUP', 'ALL_GROUPS'];
@@ -46,6 +39,12 @@ interface Predicate {
   readonly value: JsonValue;
 }
 
+interface VectorTextSpec {
+  readonly field: string;
+  readonly param: string;
+  readonly limit: number | undefined;
+}
+
 interface QueryPlan {
   readonly table: string;
   readonly columns: readonly string[] | null;
@@ -53,6 +52,7 @@ interface QueryPlan {
   readonly predicates: readonly Predicate[];
   readonly limit: number | undefined;
   readonly operators: readonly string[];
+  readonly vector: VectorTextSpec | undefined;
 }
 
 export interface QueryEnvironment {
@@ -62,6 +62,7 @@ export interface QueryEnvironment {
   readonly maxPageSize: number;
   readonly rowsOf: (table: string) => readonly StoredItem[];
   readonly hasManifest: (manifestId: string) => boolean;
+  readonly ontologiesOf: (ruleSetId: string | undefined) => readonly RdfTriple[];
 }
 
 export interface QueryExecution {
@@ -169,6 +170,22 @@ function parseSql(
     columns = names;
   }
   let rest = head[3]!.trim();
+  let vector: VectorTextSpec | undefined;
+  const orderIndex = rest.search(/\bORDER\s+BY\b/i);
+  if (orderIndex >= 0) {
+    const tail = rest.slice(orderIndex).trim();
+    const vectorMatch =
+      /^ORDER\s+BY\s+cosine\(\s*([A-Za-z_][A-Za-z0-9_]{0,63})\s*,\s*\$([A-Za-z0-9_]+)\s*\)\s+DESC(?:\s+LIMIT\s+(\d+))?\s*$/i.exec(
+        tail,
+      );
+    if (vectorMatch === null) unsupported(`unsupported SQL clause ${tail}`);
+    vector = {
+      field: vectorMatch[1]!,
+      param: vectorMatch[2]!,
+      limit: vectorMatch[3] === undefined ? undefined : parseLimitValue(vectorMatch[3]),
+    };
+    rest = rest.slice(0, orderIndex).trim();
+  }
   let predicates: Predicate[] = [];
   let limit: number | undefined;
   if (/^WHERE\b/i.test(rest)) {
@@ -187,8 +204,11 @@ function parseSql(
     if (limitOnly === null) unsupported(`unsupported SQL clause ${rest}`);
     limit = parseLimitValue(limitOnly[1]!);
   }
-  const operators = ['SCAN', ...(predicates.length > 0 ? ['FILTER'] : []), ...(aggregate ? ['AGGREGATE'] : [])];
-  return { table, columns, aggregate, predicates, limit, operators };
+  const operators =
+    vector === undefined
+      ? ['SCAN', ...(predicates.length > 0 ? ['FILTER'] : []), ...(aggregate ? ['AGGREGATE'] : [])]
+      : ['SCAN', 'VECTOR_SEARCH'];
+  return { table, columns, aggregate, predicates, limit, operators, vector };
 }
 
 function parseCypher(
@@ -215,7 +235,7 @@ function parseCypher(
   }
   const limit = ret[2] === undefined ? undefined : parseLimitValue(ret[2]);
   const operators = ['BGP', ...(predicates.length > 0 ? ['FILTER'] : [])];
-  return { table: tables[0]!, columns: null, aggregate: false, predicates, limit, operators };
+  return { table: tables[0]!, columns: null, aggregate: false, predicates, limit, operators, vector: undefined };
 }
 
 function compareOrdering(actual: JsonValue | undefined, value: JsonValue, op: ComparisonOp): boolean {
@@ -256,6 +276,322 @@ function projectRow(value: JsonValue, columns: readonly string[] | null): JsonVa
  * Evaluate a validated query request against the single-node snapshot.
  * Anything outside the supported SQL/Cypher subset fails with a named 422,
  * never with a silent approximation.
+ */
+const NEAREST_KEYS: readonly string[] = ['field', 'vector', 'k', 'scoring'];
+const NEAREST_SCORINGS: readonly string[] = ['cosine', 'l2', 'l2sq', 'dotproduct'];
+const DEFAULT_NEAREST_K = 10;
+const MAX_VECTOR_DIMENSION = 4096;
+const DEFAULT_MAX_PATH_STEPS = 256;
+
+interface NearestSpec {
+  readonly field: string;
+  readonly vector: readonly number[];
+  readonly k: number;
+  readonly scoring: 'cosine' | 'l2' | 'l2sq' | 'dotproduct';
+}
+
+interface VectorSearchSpec {
+  readonly field: string;
+  readonly vector: readonly number[];
+  readonly scoring: 'cosine' | 'l2' | 'l2sq' | 'dotproduct';
+}
+
+interface PageResult {
+  readonly rows: readonly JsonValue[];
+  readonly total: number;
+  readonly nextCursor: string | null;
+  readonly hasMore: boolean;
+}
+
+function parseVectorValue(raw: unknown, label: string): number[] {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_VECTOR_DIMENSION) {
+    throw new NovaError('E_VALIDATION_FAILED', `${label} must be a non-empty array of at most ${MAX_VECTOR_DIMENSION} numbers`);
+  }
+  const out: number[] = [];
+  for (const value of raw) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      throw new NovaError('E_VALIDATION_FAILED', `${label} must contain only finite numbers`);
+    }
+    out.push(value);
+  }
+  return out;
+}
+
+function parseNearest(raw: unknown): NearestSpec {
+  if (!isPlainObject(raw)) {
+    throw new NovaError('E_VALIDATION_FAILED', 'nearest must be an object');
+  }
+  for (const key of Object.keys(raw)) {
+    if (!NEAREST_KEYS.includes(key)) {
+      throw new NovaError('E_VALIDATION_FAILED', `nearest.${key} is not a supported field`);
+    }
+  }
+  const field = raw.field;
+  if (typeof field !== 'string' || !FIELD_PATTERN.test(field)) {
+    throw new NovaError('E_VALIDATION_FAILED', 'nearest.field must be a column name');
+  }
+  const vector = parseVectorValue(raw.vector, 'nearest.vector');
+  const k = raw.k === undefined ? DEFAULT_NEAREST_K : raw.k;
+  if (typeof k !== 'number' || !Number.isInteger(k) || k < 1 || k > 10_000) {
+    throw new NovaError('E_VALIDATION_FAILED', 'nearest.k must be an integer in [1, 10000]');
+  }
+  const scoring = raw.scoring === undefined ? 'cosine' : raw.scoring;
+  if (typeof scoring !== 'string' || !NEAREST_SCORINGS.includes(scoring)) {
+    throw new NovaError('E_VALIDATION_FAILED', `nearest.scoring must be one of ${NEAREST_SCORINGS.join(', ')}`);
+  }
+  return {
+    field,
+    vector,
+    k,
+    scoring: scoring as NearestSpec['scoring'],
+  };
+}
+
+function parseSelectColumns(raw: unknown): readonly string[] | null {
+  if (raw === undefined) return null;
+  if (
+    !Array.isArray(raw) ||
+    raw.length === 0 ||
+    raw.some((name) => typeof name !== 'string' || !FIELD_PATTERN.test(name))
+  ) {
+    throw new NovaError('E_VALIDATION_FAILED', 'select must be a non-empty array of column names');
+  }
+  return raw as string[];
+}
+
+function similarity(left: readonly number[], right: readonly number[], scoring: VectorSearchSpec['scoring']): number {
+  let dot = 0;
+  let normLeft = 0;
+  let normRight = 0;
+  let squared = 0;
+  for (let index = 0; index < left.length; index += 1) {
+    const x = left[index]!;
+    const y = right[index]!;
+    dot += x * y;
+    normLeft += x * x;
+    normRight += y * y;
+    const diff = x - y;
+    squared += diff * diff;
+  }
+  switch (scoring) {
+    case 'cosine': {
+      const denominator = Math.sqrt(normLeft) * Math.sqrt(normRight);
+      return denominator === 0 ? 0 : dot / denominator;
+    }
+    case 'dotproduct':
+      return dot;
+    case 'l2sq':
+      return -squared;
+    default:
+      return -Math.sqrt(squared);
+  }
+}
+
+function vectorSearch(
+  items: readonly StoredItem[],
+  spec: VectorSearchSpec,
+  columns: readonly string[] | null,
+): JsonValue[] {
+  const scored: { readonly item: StoredItem; readonly score: number }[] = [];
+  for (const item of items) {
+    if (!isPlainObject(item.value)) continue;
+    const raw = item.value[spec.field];
+    if (!Array.isArray(raw) || raw.length !== spec.vector.length) continue;
+    const candidate: number[] = [];
+    let valid = true;
+    for (const value of raw) {
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        valid = false;
+        break;
+      }
+      candidate.push(value);
+    }
+    if (!valid) continue;
+    scored.push({ item, score: similarity(spec.vector, candidate, spec.scoring) });
+  }
+  scored.sort((left, right) => {
+    if (right.score !== left.score) return right.score - left.score;
+    const leftId = itemId(left.item);
+    const rightId = itemId(right.item);
+    return leftId < rightId ? -1 : 1;
+  });
+  return scored.map((entry) => {
+    const base = projectRow(entry.item.value, columns) as Record<string, JsonValue>;
+    return { ...base, score: entry.score, match: 'EXACT', strategy: 'SCAN' };
+  });
+}
+
+function parseIndexCursor(raw: string, epoch: string, total: number): number {
+  const after = decodeQueryCursor(raw, epoch);
+  if (!/^[0-9]+$/.test(after)) {
+    throw new NovaError('E_VALIDATION_FAILED', 'query cursor is malformed');
+  }
+  const index = Number(after);
+  if (index > total) {
+    throw new NovaError('E_VALIDATION_FAILED', 'query cursor is malformed');
+  }
+  return index;
+}
+
+function paginateByIndex(
+  rows: readonly JsonValue[],
+  cursor: string | undefined,
+  limit: number,
+  env: QueryEnvironment,
+): PageResult {
+  const after = cursor === undefined ? 0 : parseIndexCursor(cursor, env.epoch, rows.length);
+  const available = rows.slice(after);
+  const page = available.slice(0, limit);
+  const hasMore = available.length > page.length;
+  return {
+    rows: page,
+    total: available.length,
+    nextCursor: hasMore ? encodeQueryCursor(env.epoch, String(after + page.length)) : null,
+    hasMore,
+  };
+}
+
+function requireManifestExists(body: Record<string, unknown>, env: QueryEnvironment): string | undefined {
+  const manifestId = body.manifestId as string | undefined;
+  if (manifestId !== undefined && !env.hasManifest(manifestId)) {
+    throw new NovaError('E_MANIFEST_NOT_FOUND', `manifest ${manifestId} does not exist`);
+  }
+  return manifestId;
+}
+
+function snapshotOf(body: Record<string, unknown>, manifestId: string | undefined): {
+  readonly boundary: string[];
+  readonly snapshot: QueryResponse['snapshot'];
+} {
+  const boundary: string[] = [];
+  const scope = (body.scope as string | undefined) ?? 'GROUP';
+  let snapshot: QueryResponse['snapshot'] = 'GROUP_SNAPSHOT';
+  if (scope === 'ALL_GROUPS') {
+    snapshot = 'NON_GLOBAL_SNAPSHOT';
+    boundary.push('cross-group results carry per-group watermarks without a global snapshot');
+  }
+  if (manifestId !== undefined) snapshot = 'ARCHIVE_SNAPSHOT';
+  return { boundary, snapshot };
+}
+
+function buildResponse(
+  page: PageResult,
+  operators: readonly string[],
+  env: QueryEnvironment,
+  manifestId: string | undefined,
+  snapshot: QueryResponse['snapshot'],
+  boundary: readonly string[],
+): QueryExecution {
+  const watermark = { groupId: '1', lsn: env.lsn, publishedWatermark: env.lsn };
+  const results: QueryResponse = {
+    rows: page.rows,
+    total: page.total,
+    nextCursor: page.nextCursor,
+    hasMore: page.hasMore,
+    offsetUsed: false,
+    watermark,
+    perGroupWatermark: [{ groupId: '1', lsn: env.lsn, ok: true }],
+    operators,
+    algebraCoverage: ALGEBRA_COVERAGE,
+    federated: false,
+    anchors: [],
+    snapshot,
+    manifestIds: manifestId === undefined ? [] : [manifestId],
+    verdict: 'VERIFIED',
+    boundary: { uncovered: boundary },
+    degraded: false,
+  };
+  return { results, applied: env.lsn };
+}
+
+function executeVectorSql(
+  body: Record<string, unknown>,
+  env: QueryEnvironment,
+  tables: readonly string[],
+  text: string | undefined,
+  params: Readonly<Record<string, JsonValue>> | undefined,
+  nearest: NearestSpec | undefined,
+  bodyLimit: number | undefined,
+): QueryExecution {
+  if (nearest !== undefined && text !== undefined) {
+    throw new NovaError('E_VALIDATION_FAILED', 'text must be omitted when nearest is supplied');
+  }
+  const plan = nearest === undefined ? parseSql(text!, tables, params) : undefined;
+  if (plan !== undefined && plan.aggregate) {
+    throw new NovaError('E_SEMANTIC_UNSUPPORTED', 'vector ordering cannot be combined with aggregate projection');
+  }
+  let spec: VectorSearchSpec;
+  let columns: readonly string[] | null;
+  let requested: number;
+  let source = env.rowsOf(tables[0]!);
+  if (nearest !== undefined) {
+    columns = parseSelectColumns(body.select) ?? null;
+    spec = { field: nearest.field, vector: nearest.vector, scoring: nearest.scoring };
+    requested = bodyLimit ?? nearest.k;
+  } else {
+    const vector = plan!.vector!;
+    const rawParam = params === undefined ? undefined : params[vector.param];
+    if (rawParam === undefined) {
+      throw new NovaError('E_VALIDATION_FAILED', `unknown query parameter $${vector.param}`);
+    }
+    columns = parseSelectColumns(body.select) ?? plan!.columns;
+    spec = { field: vector.field, vector: parseVectorValue(rawParam, `$${vector.param}`), scoring: 'cosine' };
+    requested = bodyLimit ?? vector.limit ?? env.defaultPageSize;
+    source = source.filter((item) =>
+      plan!.predicates.every((predicate) => matchesPredicate(item.value, predicate)),
+    );
+  }
+  if (requested > env.maxPageSize) {
+    throw new NovaError('E_VALIDATION_FAILED', `limit must not exceed ${env.maxPageSize}`);
+  }
+  const manifestId = requireManifestExists(body, env);
+  const { boundary, snapshot } = snapshotOf(body, manifestId);
+  const allRows = vectorSearch(source, spec, columns);
+  const page = paginateByIndex(allRows, body.cursor as string | undefined, requested, env);
+  return buildResponse(page, ['SCAN', 'VECTOR_SEARCH'], env, manifestId, snapshot, boundary);
+}
+
+function executeSparqlQuery(
+  body: Record<string, unknown>,
+  env: QueryEnvironment,
+  text: string | undefined,
+  bodyLimit: number | undefined,
+): QueryExecution {
+  if (body.params !== undefined) {
+    throw new NovaError('E_VALIDATION_FAILED', 'params are not supported with lang sparql');
+  }
+  if (body.tables !== undefined) {
+    throw new NovaError('E_VALIDATION_FAILED', 'tables are not accepted with lang sparql');
+  }
+  if (body.select !== undefined) {
+    throw new NovaError('E_VALIDATION_FAILED', 'select is not supported with lang sparql');
+  }
+  if (body.shapeId !== undefined || body.closureEpoch !== undefined) {
+    throw new NovaError('E_VALIDATION_FAILED', 'shapeId and closureEpoch are only accepted with lang assess');
+  }
+  if (text === undefined) {
+    throw new NovaError('E_VALIDATION_FAILED', 'text is required');
+  }
+  let ruleSetId: string | undefined;
+  if (body.ruleSetId !== undefined) {
+    if (typeof body.ruleSetId !== 'string' || body.ruleSetId.length === 0) {
+      throw new NovaError('E_VALIDATION_FAILED', 'ruleSetId must be a non-empty string');
+    }
+    ruleSetId = body.ruleSetId;
+  }
+  const manifestId = requireManifestExists(body, env);
+  const { boundary, snapshot } = snapshotOf(body, manifestId);
+  const maxPathSteps = body.maxPathSteps === undefined ? DEFAULT_MAX_PATH_STEPS : (body.maxPathSteps as number);
+  const evaluation = evaluateSparql(text, env.ontologiesOf(ruleSetId), { maxPathSteps });
+  const limit = bodyLimit ?? env.defaultPageSize;
+  const page = paginateByIndex(evaluation.rows as readonly JsonValue[], body.cursor as string | undefined, limit, env);
+  return buildResponse(page, evaluation.operators, env, manifestId, snapshot, boundary);
+}
+
+/**
+ * Evaluate a validated query request against the single-node snapshot.
+ * Anything outside the supported subset fails with a named error, never
+ * with a silent approximation.
  */
 export function executeQuery(body: unknown, env: QueryEnvironment): QueryExecution {
   if (!isPlainObject(body)) {
@@ -317,55 +653,42 @@ export function executeQuery(body: unknown, env: QueryEnvironment): QueryExecuti
       assertJsonValue(value, `params.${name}`);
     }
   }
-  let params: Readonly<Record<string, JsonValue>> | undefined;
-  if (body.params !== undefined) {
-    params = body.params as Record<string, JsonValue>;
+  const params = body.params as Record<string, JsonValue> | undefined;
+  if (body.nearest !== undefined && lang !== 'sql') {
+    throw new NovaError('E_VALIDATION_FAILED', 'nearest is only supported with lang sql');
   }
-  if (lang === 'sparql' || lang === 'assess') {
-    throw new NovaError('E_SEMANTIC_UNSUPPORTED', `${lang} queries require the ontology capability`, {
+  const nearest = body.nearest === undefined ? undefined : parseNearest(body.nearest);
+  if (lang === 'sparql') {
+    return executeSparqlQuery(body, env, body.text as string | undefined, limit);
+  }
+  if (lang === 'assess') {
+    throw new NovaError('E_SEMANTIC_UNSUPPORTED', `${lang} queries require the ontology reasoning capability`, {
       lang,
       capability: 'ontology',
     });
   }
-  if (body.nearest !== undefined) {
-    throw new NovaError('E_SEMANTIC_UNSUPPORTED', 'nearest vector retrieval requires the vector extension', {
-      feature: 'nearest',
-    });
-  }
   const tables = body.tables;
-  if (!Array.isArray(tables) || tables.length === 0 || tables.some((t) => typeof t !== 'string' || t.length === 0)) {
+  if (!Array.isArray(tables) || tables.length === 0 || tables.some((table) => typeof table !== 'string' || table.length === 0)) {
     throw new NovaError('E_VALIDATION_FAILED', 'tables must be a non-empty array of table names');
   }
-  if (typeof body.text !== 'string' || body.text.length === 0) {
+  let text: string | undefined;
+  if (body.text !== undefined) {
+    if (typeof body.text !== 'string' || body.text.length === 0) {
+      throw new NovaError('E_VALIDATION_FAILED', 'text is required');
+    }
+    text = body.text;
+  }
+  const orderedVector = text !== undefined && /ORDER\s+BY\s+cosine/i.test(text);
+  if (lang === 'sql' && (nearest !== undefined || orderedVector)) {
+    return executeVectorSql(body, env, tables as string[], text, params, nearest, limit);
+  }
+  if (text === undefined) {
     throw new NovaError('E_VALIDATION_FAILED', 'text is required');
   }
-  const plan =
-    lang === 'sql'
-      ? parseSql(body.text, tables as string[], params)
-      : parseCypher(body.text, tables as string[], params);
-  let columns = plan.columns;
-  if (body.select !== undefined) {
-    if (
-      !Array.isArray(body.select) ||
-      body.select.length === 0 ||
-      body.select.some((name) => typeof name !== 'string' || !FIELD_PATTERN.test(name))
-    ) {
-      throw new NovaError('E_VALIDATION_FAILED', 'select must be a non-empty array of column names');
-    }
-    columns = body.select as string[];
-  }
-  const manifestId = body.manifestId as string | undefined;
-  if (manifestId !== undefined && !env.hasManifest(manifestId)) {
-    throw new NovaError('E_MANIFEST_NOT_FOUND', `manifest ${manifestId} does not exist`);
-  }
-  const boundary: string[] = [];
-  const scope = (body.scope as string | undefined) ?? 'GROUP';
-  let snapshot: QueryResponse['snapshot'] = 'GROUP_SNAPSHOT';
-  if (scope === 'ALL_GROUPS') {
-    snapshot = 'NON_GLOBAL_SNAPSHOT';
-    boundary.push('cross-group results carry per-group watermarks without a global snapshot');
-  }
-  if (manifestId !== undefined) snapshot = 'ARCHIVE_SNAPSHOT';
+  const plan = lang === 'sql' ? parseSql(text, tables as string[], params) : parseCypher(text, tables as string[], params);
+  const columns = parseSelectColumns(body.select) ?? plan.columns;
+  const manifestId = requireManifestExists(body, env);
+  const { boundary, snapshot } = snapshotOf(body, manifestId);
   const source = env.rowsOf(plan.table);
   const matched = source.filter((item) =>
     plan.predicates.every((predicate) => matchesPredicate(item.value, predicate)),
@@ -399,24 +722,12 @@ export function executeQuery(body: unknown, env: QueryEnvironment): QueryExecuti
     }
     rows = page.map((item) => projectRow(item.value, columns));
   }
-  const watermark = { groupId: '1', lsn: env.lsn, publishedWatermark: env.lsn };
-  const results: QueryResponse = {
-    rows,
-    total,
-    nextCursor,
-    hasMore,
-    offsetUsed: false,
-    watermark,
-    perGroupWatermark: [{ groupId: '1', lsn: env.lsn, ok: true }],
-    operators: plan.operators,
-    algebraCoverage: ALGEBRA_COVERAGE,
-    federated: false,
-    anchors: [],
+  return buildResponse(
+    { rows, total, nextCursor, hasMore },
+    plan.operators,
+    env,
+    manifestId,
     snapshot,
-    manifestIds: manifestId === undefined ? [] : [manifestId],
-    verdict: 'VERIFIED',
-    boundary: { uncovered: boundary },
-    degraded: false,
-  };
-  return { results, applied: env.lsn };
+    boundary,
+  );
 }

@@ -63,6 +63,10 @@ export type {
   ViewUsage,
 } from './core/control.ts';
 export type {
+  OntologyRecord,
+  OntologyTripleTuple,
+} from './core/ontology.ts';
+export type {
   QueryFreshness,
   QueryLang,
   QueryPerGroupWatermark,

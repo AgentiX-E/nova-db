@@ -22,6 +22,7 @@ import type {
   JsonValue,
   KeySchema,
   ManifestRecord,
+  OntologyRecord,
   QuotaLimits,
   QuotaScopeRecord,
   RoleRecord,
@@ -44,6 +45,7 @@ import { type Mutation, type WalRecord, WalWriter, readWalFile } from './wal.ts'
 import { normalizeView } from './view.ts';
 import { tableManifest } from './manifest.ts';
 import { executeQuery, type QueryExecution } from './query.ts';
+import { ontologyDigest, parseNTriples, parseStoredTriples, serializeTriple, type RdfTriple } from './ontology.ts';
 import {
   DELEGABLE_OPERATIONS,
   RESERVED_ROLES,
@@ -222,6 +224,12 @@ interface StoredView {
   readonly view: ViewRecord;
 }
 
+interface StoredOntology {
+  readonly tenant: string;
+  readonly record: OntologyRecord;
+  readonly triples: readonly RdfTriple[];
+}
+
 interface StoredManifest {
   readonly tenant: string;
   readonly manifest: ManifestRecord;
@@ -371,6 +379,7 @@ export class Engine {
   readonly #grants = new Map<string, SupportGrantRecord>();
   readonly #audit = new Map<string, AuditEntry[]>();
   readonly #manifests = new Map<string, StoredManifest>();
+  readonly #ontologies = new Map<string, StoredOntology>();
   readonly #usage = new Map<string, TenantUsage>();
   readonly #inflight = new Map<string, number>();
   readonly #idempotency = new Map<string, IdempotencyEntry>();
@@ -549,6 +558,8 @@ export class Engine {
         return this.#indexJob(kind as 'CREATE_INDEX' | 'DROP_INDEX', rest, tenant, idem);
       case 'ANALYTICS_BACKFILL':
         return this.#backfillJob(rest, tenant, idem);
+      case 'ONTOLOGY_LOAD':
+        return this.#ontologyLoadJob(rest, tenant, idem);
       default:
         throw new NovaError(
           'E_SEMANTIC_UNSUPPORTED',
@@ -720,6 +731,7 @@ export class Engine {
       maxPageSize: this.#limits.maxPageSize,
       rowsOf: (table) => this.#sortedItems(table, tenant),
       hasManifest: (manifestId) => this.#manifests.has(tenantKey(tenant, manifestId)),
+      ontologiesOf: (ruleSetId) => this.#ontologyTriples(tenant, ruleSetId),
     });
   }
 
@@ -2312,6 +2324,96 @@ export class Engine {
     });
   }
 
+  #ontologyLoadJob(
+    spec: Record<string, unknown>,
+    tenant: string,
+    idem?: IdempotencyContext,
+  ): OperationResult<{ job: JobRecord }> {
+    for (const key of Object.keys(spec)) {
+      if (!['ruleSetId', 'shapeId', 'encodingTag', 'content'].includes(key)) {
+        throw new NovaError('E_VALIDATION_FAILED', `ONTOLOGY_LOAD does not accept ${key}`);
+      }
+    }
+    const ruleSetId = spec.ruleSetId;
+    if (typeof ruleSetId !== 'string' || !NAME_PATTERN.test(ruleSetId)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'ruleSetId must match [A-Za-z][A-Za-z0-9_-]{0,63}');
+    }
+    const shapeId = spec.shapeId;
+    if (shapeId !== undefined && (typeof shapeId !== 'string' || !NAME_PATTERN.test(shapeId))) {
+      throw new NovaError('E_VALIDATION_FAILED', 'shapeId must match [A-Za-z][A-Za-z0-9_-]{0,63}');
+    }
+    const encodingTag = spec.encodingTag;
+    if (typeof encodingTag !== 'string' || encodingTag.length === 0) {
+      throw new NovaError('E_VALIDATION_FAILED', 'encodingTag must be a non-empty string');
+    }
+    if (encodingTag !== 'nt') {
+      throw new NovaError('BAD_CODEC', `encodingTag ${encodingTag} is not supported; only nt is accepted`, {
+        encodingTag,
+      });
+    }
+    const content = spec.content;
+    if (typeof content !== 'string' || content.length === 0) {
+      throw new NovaError('E_VALIDATION_FAILED', 'content must be a non-empty string');
+    }
+    const triples = parseNTriples(content);
+    const digest = ontologyDigest(triples);
+    const serialized = triples.map((triple) => serializeTriple(triple));
+    return this.#commit(idem, (lsn) => {
+      const existing = this.#ontologies.get(tenantKey(tenant, ruleSetId));
+      const closureEpoch = (existing === undefined ? 0 : existing.record.closureEpoch) + 1;
+      const record: OntologyRecord = {
+        ruleSetId,
+        ...(shapeId === undefined ? {} : { shapeId }),
+        closureEpoch,
+        digest,
+        triples: serialized,
+      };
+      const job = this.#jobRecord(
+        'ONTOLOGY_LOAD',
+        tenant,
+        lsn,
+        {
+          ruleSetId,
+          ...(shapeId === undefined ? {} : { shapeId }),
+          encodingTag,
+          byteLength: Buffer.byteLength(content, 'utf8'),
+        },
+        {
+          ruleSetId,
+          ...(shapeId === undefined ? {} : { shapeId }),
+          closureEpoch,
+          digest,
+          tripleCount: triples.length,
+        },
+      );
+      return {
+        mutations: [
+          { type: 'PUT_ONTOLOGY', tenant, ontology: record },
+          { type: 'PUT_JOB', job },
+        ],
+        result: { job },
+      };
+    });
+  }
+
+  #ontologyTriples(tenant: string, ruleSetId: string | undefined): readonly RdfTriple[] {
+    if (ruleSetId !== undefined) {
+      const stored = this.#ontologies.get(tenantKey(tenant, ruleSetId));
+      if (stored === undefined) {
+        throw new NovaError('E_NOT_FOUND', `rule set ${ruleSetId} does not exist`);
+      }
+      return stored.triples;
+    }
+    const prefix = `${tenant}\u0000`;
+    const records = [...this.#ontologies.entries()]
+      .filter(([key]) => key.startsWith(prefix))
+      .sort((a, b) => (a[0] < b[0] ? -1 : 1))
+      .map((entry) => entry[1]);
+    const merged: RdfTriple[] = [];
+    for (const stored of records) merged.push(...stored.triples);
+    return merged;
+  }
+
   #fieldsOf(definition: TableDefinition): PreparedTable {
     return {
       name: definition.name,
@@ -2657,6 +2759,14 @@ export class Engine {
         this.#manifests.set(tenantKey(mutation.tenant, mutation.manifest.manifestId), {
           tenant: mutation.tenant,
           manifest: mutation.manifest,
+        });
+        break;
+      }
+      case 'PUT_ONTOLOGY': {
+        this.#ontologies.set(tenantKey(mutation.tenant, mutation.ontology.ruleSetId), {
+          tenant: mutation.tenant,
+          record: mutation.ontology,
+          triples: parseStoredTriples(mutation.ontology.triples),
         });
         break;
       }

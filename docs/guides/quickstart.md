@@ -284,9 +284,29 @@ curl -s http://127.0.0.1:8080/manifests/<manifestId>
 The SQL subset accepts `SELECT *`, column lists, `COUNT(*)`, a conjunction of
 `field op literal` predicates bound with `$name` parameters, and `LIMIT`. Cypher accepts
 `MATCH (n) [WHERE ...] RETURN n|* [LIMIT k]`. Both return the full watermarked response
-(rows, nextCursor, operators, algebraCoverage, snapshot, verdict, boundary). `sparql`,
-`assess` and vector `nearest` are refused with `422 E_SEMANTIC_UNSUPPORTED` in the core
-profile; pass `manifestId` to pin an archive snapshot (`snapshot: "ARCHIVE_SNAPSHOT"`).
+(rows, nextCursor, operators, algebraCoverage, snapshot, verdict, boundary). Load an ontology
+graph as a durable job and query it with the local SPARQL SELECT algebra, or run local vector
+`nearest` search over an item field:
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/jobs \
+  -H 'content-type: application/json' \
+  -d '{"kind":"ONTOLOGY_LOAD","ruleSetId":"rs-1","encodingTag":"nt",
+       "content":"<urn:alice> <urn:knows> <urn:bob> . <urn:bob> <urn:name> \"Bob\" ."}'
+
+curl -s -X POST http://127.0.0.1:8080/queries \
+  -H 'content-type: application/json' \
+  -d '{"lang":"sparql","text":"SELECT ?n WHERE { <urn:alice> <urn:knows>+ ?p . ?p <urn:name> ?n }"}'
+
+curl -s -X POST http://127.0.0.1:8080/queries \
+  -H 'content-type: application/json' \
+  -d '{"lang":"sql","tables":["orders"],"nearest":{"field":"embedding","vector":[0.1,0.2],"k":5}}'
+```
+
+SPARQL supports BGP, `OPTIONAL`, `UNION`, `FILTER`, aggregates with `GROUP BY`, property
+paths and subqueries; `OFFSET` and update statements are refused with named 422 errors, and
+`SERVICE` and `lang: "assess"` are refused with `422 E_SEMANTIC_UNSUPPORTED` in the core
+profile. Pass `manifestId` to pin an archive snapshot (`snapshot: "ARCHIVE_SNAPSHOT"`).
 
 ## Tenants and access
 

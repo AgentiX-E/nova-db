@@ -60,6 +60,12 @@ export type NovaErrorCode =
   | 'E_FEDERATION_UNAVAILABLE'
   | 'E_FEDERATION_BAD_RESPONSE'
   | 'E_FEDERATION_BUCKET_MISMATCH'
+  | 'SPARQL_PARSE_ERROR'
+  | 'SPARQL_OFFSET_FORBIDDEN'
+  | 'SPARQL_PATH_BUDGET_EXCEEDED'
+  | 'SPARQL_POISON_GRAPH'
+  | 'WRITE_STATEMENT_REJECTED'
+  | 'BAD_CODEC'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -180,6 +186,16 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
     title: 'Federation bucket counts differ between peers',
     retryable: false,
   },
+  SPARQL_PARSE_ERROR: { status: 422, title: 'SPARQL_PARSE_ERROR', retryable: false },
+  SPARQL_OFFSET_FORBIDDEN: { status: 422, title: 'SPARQL_OFFSET_FORBIDDEN', retryable: false },
+  SPARQL_PATH_BUDGET_EXCEEDED: {
+    status: 422,
+    title: 'SPARQL_PATH_BUDGET_EXCEEDED',
+    retryable: false,
+  },
+  SPARQL_POISON_GRAPH: { status: 422, title: 'SPARQL_POISON_GRAPH', retryable: false },
+  WRITE_STATEMENT_REJECTED: { status: 422, title: 'WRITE_STATEMENT_REJECTED', retryable: false },
+  BAD_CODEC: { status: 400, title: 'BAD_CODEC', retryable: false },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };
 

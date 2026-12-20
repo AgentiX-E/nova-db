@@ -150,7 +150,13 @@ Errors use `application/problem+json`:
 | `E_ROLE_RESERVED` | 409 | Attempt to overwrite or delete a reserved role |
 | `E_AUDIT_WRITER_ESCAPE` | 403 | Tenant caller requested the platform audit chain |
 | `E_MANIFEST_NOT_FOUND` | 404 | Frozen manifest id does not exist |
-| `E_SEMANTIC_UNSUPPORTED` | 422 | Language, operator or vector intent outside the core profile |
+| `E_SEMANTIC_UNSUPPORTED` | 422 | Language, operator or vector intent outside the core profile (including `lang: "assess"` and SPARQL `SERVICE`) |
+| `SPARQL_PARSE_ERROR` | 422 | Malformed SPARQL text, term, escape, prefix or projection; `context` carries `expected` and `got` |
+| `SPARQL_OFFSET_FORBIDDEN` | 422 | `OFFSET` in SPARQL; use cursor pagination (`context.fallback`) |
+| `SPARQL_PATH_BUDGET_EXCEEDED` | 422 | Property path exceeded `maxPathSteps`; `context` carries `budget` and `steps` |
+| `SPARQL_POISON_GRAPH` | 422 | Property path visited more than 1024 distinct nodes; `context` carries `seen` and `maxNodes` |
+| `WRITE_STATEMENT_REJECTED` | 422 | SPARQL update statement (`INSERT`, `DELETE`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD`) sent to the read-only query endpoint |
+| `BAD_CODEC` | 400 | `ONTOLOGY_LOAD` requested an unsupported `encodingTag`; only `nt` is accepted |
 
 ## 6. Idempotency, pagination, and limits
 
@@ -220,11 +226,29 @@ curl -sS -X POST https://novadb.example/queries \
 The single-node core evaluates a strict SQL subset — `SELECT *`, column lists, `COUNT(*)`,
 a conjunction of `field op literal` predicates (`=`, `!=`, `<`, `<=`, `>`, `>=`, literals or
 `$name` parameters), and `LIMIT`. Cypher accepts `MATCH (n) [WHERE ...] RETURN n|* [LIMIT k]`.
+`lang: "sparql"` evaluates a read-only SPARQL 1.1 SELECT profile over the ontology graphs of
+the tenant (all loaded rule sets, or one via `ruleSetId`): basic graph patterns with `PREFIX`
+and `a`, `OPTIONAL`, `{ ... } UNION { ... }`, `FILTER` (`=`, `!=`, `<`, `<=`, `>`, `>=`,
+`&&`, `||`, `!`, `BOUND`, `REGEX`, typed literals `"..."^^<iri>` and booleans), aggregate
+projection (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX` with `GROUP BY`), property paths (`/`, `|`,
+`+`, `*`, `?`, parentheses) and braced subqueries (`{ SELECT ... }`). `OFFSET` is refused
+with `422 SPARQL_OFFSET_FORBIDDEN`; update statements with `422 WRITE_STATEMENT_REJECTED`;
+`SERVICE` and `lang: "assess"` with `422 E_SEMANTIC_UNSUPPORTED`. Path evaluation is bounded
+by `maxPathSteps` (default 256) and a 1024-node poison-graph guard, and every response echoes
+the operators exercised in `operators` plus the fixed eight-entry `algebraCoverage` list.
+
+Vector search uses `lang: "sql"` either with `nearest: {field, vector, k?, scoring?}` or with
+the equivalent text form `SELECT ... ORDER BY cosine(field, $param) DESC [LIMIT n]`
+(`$param` bound in `params`). `scoring` is one of `cosine` (default), `l2`, `l2sq` or
+`dotproduct`; `k` defaults to 10; each returned row carries `score`, `match: "EXACT"` and
+`strategy: "SCAN"`, and `operators` is `["SCAN", "VECTOR_SEARCH"]`. `text` and `nearest`
+cannot be combined, vector search cannot be combined with aggregate projection, and
+predicates in the text form filter candidates before scoring.
+
 The response carries `rows`, `total`, `nextCursor`/`hasMore`, `operators`, the fixed eight
 `algebraCoverage` entries, `snapshot`, `verdict`, `boundary.uncovered` and the watermark.
-`lang: "sparql"` and `lang: "assess"` require the ontology capability and are refused with
-`422 E_SEMANTIC_UNSUPPORTED` in the core profile; the same code refuses `nearest` vector
-intent until the vector extension is enabled. A query may pin a frozen snapshot with
+`lang: "assess"` requires the ontology reasoning capability and is refused with
+`422 E_SEMANTIC_UNSUPPORTED` in the core profile. A query may pin a frozen snapshot with
 `manifestId` (unknown ids return `404 E_MANIFEST_NOT_FOUND`) and may set
 `scope: "ALL_GROUPS"` to receive the `NON_GLOBAL_SNAPSHOT` disclaimer; otherwise the response
 carries the watermark that produced it.
@@ -432,8 +456,9 @@ The `GET /capabilities` list advertises 15 capabilities: `tables`, `items`, `bat
 `range-scan`, `idempotency`, `persistent-wal`, `jobs`, `views`, `transactions`,
 `read-barrier`, `cluster`, `runtime`, `queries`, `manifests` and `tenancy`. Table creation
 and table policy changes seal a content-addressed table manifest; the query surface evaluates
-the SQL and Cypher subset described in section 7.2 and refuses `sparql`, `assess`, `nearest`
-and unsupported syntax with named 422 errors. Tenant administration covers all 17 methods
+the SQL, Cypher and SPARQL profiles described in section 7.2, local vector `nearest` search
+and durable `ONTOLOGY_LOAD`, and refuses `lang: "assess"`, SPARQL `SERVICE` and unsupported
+syntax with named 422 errors. Tenant administration covers all 17 methods
 listed in section 7.4 with governance epochs, dual audit chains and WAL replay. The
 single-node data plane enforces the tenant key space, membership and per-route RBAC
 operations, the tenant root quota (`rows`, `bytes`, `concurrency`) and the per-caller request
@@ -445,8 +470,16 @@ convenience). With `auth.mode = "bearer"` each configured token entry is either 
 platform token or `principal:secret`, which binds the bearer secret to that principal.
 
 The current single-node build implements the following job kinds durably:
-`CREATE_TABLE`, `CREATE_INDEX`, `DROP_INDEX`, `ANALYTICS_BACKFILL`. All other kinds in the
-public vocabulary (`ARCHIVE_UNIT`, `COMPACT`, `RESHARD`, `PURGE`, `ONTOLOGY_LOAD`,
+`CREATE_TABLE`, `CREATE_INDEX`, `DROP_INDEX`, `ANALYTICS_BACKFILL` and `ONTOLOGY_LOAD`.
+`ONTOLOGY_LOAD` accepts `ruleSetId`, optional `shapeId`, `encodingTag: "nt"` and non-empty
+N-Triples `content` (IRIs, literals with escapes, language tags, datatypes and `#` comments);
+it validates and parses the document, stores an immutable ontology record with a monotonic
+`closureEpoch`, a deterministic `sha256:` content digest and the normalized triple list via a
+WAL mutation that is replayed on restart, and returns `ruleSetId`, `shapeId`, `closureEpoch`,
+`digest` and `tripleCount` in the job result. Ontology graphs are tenant-scoped: a query on
+`ruleSetId` that does not exist returns `404 E_NOT_FOUND`, while a query without `ruleSetId`
+merges all rule sets of the caller's tenant. All other kinds in the public vocabulary
+(`ARCHIVE_UNIT`, `COMPACT`, `RESHARD`, `PURGE`,
 `CLOSURE_REBUILD`, `READ_BARRIER`, `CROSS_GROUP_TX`, `SHUTDOWN`) are refused with `422
 E_SEMANTIC_UNSUPPORTED` rather than silently accepted. Single-node jobs commit to a terminal
 state inside the accepting request, so `DELETE /jobs/{jobId}` answers `409 E_JOB_TERMINAL`

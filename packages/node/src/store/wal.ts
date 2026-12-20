@@ -15,6 +15,7 @@ import type {
   JobRecord,
   JsonValue,
   ManifestRecord,
+  OntologyRecord,
   QuotaScopeRecord,
   RoleRecord,
   SupportGrantRecord,
@@ -60,7 +61,8 @@ export type Mutation =
   | { readonly type: 'PUT_QUOTA'; readonly tenantId: string; readonly quota: QuotaScopeRecord }
   | { readonly type: 'APPEND_AUDIT'; readonly entry: AuditEntry }
   | { readonly type: 'PUT_GRANT'; readonly grant: SupportGrantRecord }
-  | { readonly type: 'PUT_MANIFEST'; readonly tenant: string; readonly manifest: ManifestRecord };
+  | { readonly type: 'PUT_MANIFEST'; readonly tenant: string; readonly manifest: ManifestRecord }
+  | { readonly type: 'PUT_ONTOLOGY'; readonly tenant: string; readonly ontology: OntologyRecord };
 
 export interface IdempotencyRecord {
   readonly scope: string;
