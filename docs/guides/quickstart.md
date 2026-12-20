@@ -202,6 +202,71 @@ returns the local state dump. Compact a group with `POST /control/cluster/checkp
 remove a partition record with `DELETE /control/cluster/partitions/{partitionId}`. Send
 `SIGTERM` (or `POST /cluster {"kind":"SHUTDOWN"}`) for a graceful shutdown.
 
+## Run a federated home and mirror
+
+Federation links independent cluster processes: a `home` cluster exports committed entries
+to `mirror` clusters that accept only federation-managed writes. Both sides share the
+`NOVADB_FEDERATION_AUTH_TOKEN` environment variable, while cluster HTTP routes keep using
+`NOVADB_CLUSTER_AUTH_TOKEN`. Start the mirror first so the home process can dial it:
+
+```bash
+NOVADB_CLUSTER_AUTH_TOKEN=node-secret NOVADB_FEDERATION_AUTH_TOKEN=federation-secret \
+pnpm run start:cluster -- --node-id mirror-1 --data-dir ./mirror-1 \
+  --raft-port 7201 --http-port 8091 --groups 2 \
+  --federation-cluster-id mirror --federation-role mirror \
+  --federation-allow home
+
+NOVADB_CLUSTER_AUTH_TOKEN=node-secret NOVADB_FEDERATION_AUTH_TOKEN=federation-secret \
+pnpm run start:cluster -- --node-id home-1 --data-dir ./home-1 \
+  --raft-port 7200 --http-port 8090 --groups 2 \
+  --federation-cluster-id home --federation-role home \
+  --federation-peer mirror@http://127.0.0.1:8091 \
+  --federation-buckets 8 --federation-dispatch-ms 50 \
+  --federation-anti-entropy-ms 500
+```
+
+Additional federation flags are `--federation-timeout-ms`,
+`--federation-quota-per-minute`, `--federation-max-attempts`, `--federation-batch-size`
+and `--federation-dispatch-ms`/`--federation-anti-entropy-ms`. Programmatic `FederationConfig`
+peers may carry their own `authToken`; the CLI applies the environment token to every link.
+
+Write on the home cluster and read the replicated value from the read-only mirror:
+
+```bash
+curl -s -X POST http://127.0.0.1:8090/kv/1 \
+  -H 'authorization: Bearer node-secret' \
+  -H 'content-type: application/json' \
+  -d '{"op":"SET","key":"customer-1","value":"v1"}'
+
+curl -s http://127.0.0.1:8091/kv/1/customer-1 \
+  -H 'authorization: Bearer node-secret'
+```
+
+Local writes against a mirror are refused with `409 E_FEDERATION_READ_ONLY`. Inspect and
+drive the link through the federation control bridge, which requires its own bearer token
+and the `x-novadb-federation: 1` header:
+
+```bash
+curl -s http://127.0.0.1:8090/federation/status \
+  -H 'authorization: Bearer federation-secret' \
+  -H 'x-novadb-federation: 1'
+curl -s -X POST http://127.0.0.1:8090/federation/sync \
+  -H 'authorization: Bearer federation-secret' \
+  -H 'x-novadb-federation: 1' \
+  -H 'content-type: application/json' -d '{}'
+curl -s -X POST http://127.0.0.1:8090/federation/retry \
+  -H 'authorization: Bearer federation-secret' \
+  -H 'x-novadb-federation: 1' \
+  -H 'content-type: application/json' -d '{"peer":"mirror"}'
+```
+
+Home dispatches outbox batches and periodically compares Merkle bucket digests with the
+mirror; differing buckets trigger minimal SET/DELETE repair envelopes, so out-of-band drift
+on the mirror is healed automatically. Retryable peer failures (`E_FEDERATION_UNAVAILABLE`,
+`E_FEDERATION_QUOTA_EXCEEDED`) are retried up to `maxAttempts`; exhausted or non-retryable
+batches are dead-lettered and can be requeued with `POST /federation/retry`. Origin quota
+exhaustion on admission answers `429 E_FEDERATION_QUOTA_EXCEEDED` with `Retry-After`.
+
 ## Queries and frozen manifests
 
 Every committed table definition emits a content-addressed table manifest. Query the

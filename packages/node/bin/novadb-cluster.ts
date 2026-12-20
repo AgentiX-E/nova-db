@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import type { ClusterPeerConfig } from '@agentix-e/novadb-specs';
+import type { ClusterPeerConfig, FederationConfig } from '@agentix-e/novadb-specs';
 import { ClusterNode, type RaftConfig } from '../src/cluster/index.ts';
 import type { ClusterNodeConfig } from '../src/cluster/node.ts';
 
@@ -47,13 +47,63 @@ function parseRaftFlags(argv: readonly string[]): Partial<RaftConfig> {
   return raft;
 }
 
+function parseFederationFlags(argv: readonly string[]): FederationConfig | undefined {
+  const clusterId = flagValue(argv, '--federation-cluster-id');
+  if (clusterId === undefined) return undefined;
+  const authToken = process.env.NOVADB_FEDERATION_AUTH_TOKEN;
+  if (authToken === undefined || authToken.length === 0) {
+    throw new Error('NOVADB_FEDERATION_AUTH_TOKEN is required when --federation-cluster-id is set');
+  }
+  const roleRaw = flagValue(argv, '--federation-role') ?? 'home';
+  if (roleRaw !== 'home' && roleRaw !== 'mirror') {
+    throw new Error("--federation-role must be 'home' or 'mirror'");
+  }
+  const peerRaw = flagValue(argv, '--federation-peer');
+  const peers =
+    peerRaw === undefined || peerRaw.length === 0
+      ? []
+      : peerRaw.split(',').map((entry) => {
+          const match = /^([A-Za-z0-9][A-Za-z0-9_-]{0,63})@(https?:\/\/\S+)$/.exec(entry.trim());
+          if (match === null) throw new Error(`--federation-peer ${entry} must be <clusterId>@<http-url>`);
+          return { clusterId: match[1] as string, url: match[2] as string, authToken };
+        });
+  const allowRaw = flagValue(argv, '--federation-allow');
+  const allow =
+    allowRaw === undefined || allowRaw.length === 0
+      ? []
+      : allowRaw.split(',').map((entry) => entry.trim());
+  const numeric = (flag: string, min: number, max: number): number | undefined =>
+    integerFlag(flagValue(argv, flag), flag, min, max);
+  const timeoutMs = numeric('--federation-timeout-ms', 1, 600_000);
+  const quotaPerMinute = numeric('--federation-quota-per-minute', 1, 1_000_000);
+  const maxAttempts = numeric('--federation-max-attempts', 1, 50);
+  const dispatchIntervalMs = numeric('--federation-dispatch-ms', 5, 600_000);
+  const antiEntropyIntervalMs = numeric('--federation-anti-entropy-ms', 5, 600_000);
+  const buckets = numeric('--federation-buckets', 1, 256);
+  const batchSize = numeric('--federation-batch-size', 1, 256);
+  return {
+    clusterId,
+    authToken,
+    role: roleRaw,
+    peers,
+    allow,
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    ...(quotaPerMinute === undefined ? {} : { quotaPerMinute }),
+    ...(maxAttempts === undefined ? {} : { maxAttempts }),
+    ...(dispatchIntervalMs === undefined ? {} : { dispatchIntervalMs }),
+    ...(antiEntropyIntervalMs === undefined ? {} : { antiEntropyIntervalMs }),
+    ...(buckets === undefined ? {} : { buckets }),
+    ...(batchSize === undefined ? {} : { batchSize }),
+  };
+}
+
 function main(): void {
   const argv = process.argv.slice(2);
   const dataDir = flagValue(argv, '--data-dir');
   const nodeId = flagValue(argv, '--node-id');
   if (dataDir === undefined || nodeId === undefined) {
     process.stderr.write(
-      'usage: novadb-cluster --node-id <id> --data-dir <path> --raft-port <port> [--http-port 8080] [--host 127.0.0.1] [--groups 1] [--peers id@host:port,...]\n',
+      'usage: novadb-cluster --node-id <id> --data-dir <path> --raft-port <port> [--http-port 8080] [--host 127.0.0.1] [--groups 1] [--peers id@host:port,...] [--federation-cluster-id <id> --federation-role home|mirror --federation-peer id@http://host:port,... --federation-allow id,...]\n',
     );
     process.exitCode = 2;
     return;
@@ -64,6 +114,7 @@ function main(): void {
     const httpPort = integerFlag(flagValue(argv, '--http-port'), '--http-port', 0, 65535) ?? 8080;
     const groups = integerFlag(flagValue(argv, '--groups'), '--groups', 1, 1024) ?? 1;
     const authToken = process.env.NOVADB_CLUSTER_AUTH_TOKEN;
+    const federation = parseFederationFlags(argv);
     config = {
       nodeId,
       dataDir,
@@ -74,6 +125,7 @@ function main(): void {
       peers: parsePeers(flagValue(argv, '--peers')),
       raft: parseRaftFlags(argv),
       ...(authToken === undefined || authToken.length === 0 ? {} : { authToken }),
+      ...(federation === undefined ? {} : { federation }),
     };
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : 'invalid cluster configuration'}\n`);

@@ -51,6 +51,15 @@ export type NovaErrorCode =
   | 'E_QUORUM_UNCONFIRMED'
   | 'E_FOLLOWER_BEHIND'
   | 'E_STORAGE_EPOCH_FENCED'
+  | 'E_FEDERATION_FORBIDDEN'
+  | 'E_FEDERATION_PROTOCOL'
+  | 'E_FEDERATION_QUOTA_EXCEEDED'
+  | 'E_FEDERATION_ENVELOPE_INVALID'
+  | 'E_FEDERATION_ENVELOPE_CONFLICT'
+  | 'E_FEDERATION_READ_ONLY'
+  | 'E_FEDERATION_UNAVAILABLE'
+  | 'E_FEDERATION_BAD_RESPONSE'
+  | 'E_FEDERATION_BUCKET_MISMATCH'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -126,6 +135,51 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_QUORUM_UNCONFIRMED: { status: 503, title: 'Read quorum could not be confirmed', retryable: true },
   E_FOLLOWER_BEHIND: { status: 409, title: 'Replica is behind the confirmed index', retryable: true },
   E_STORAGE_EPOCH_FENCED: { status: 409, title: 'Storage epoch is fenced', retryable: false },
+  E_FEDERATION_FORBIDDEN: {
+    status: 403,
+    title: 'Federation peer is not allowed',
+    retryable: false,
+  },
+  E_FEDERATION_PROTOCOL: {
+    status: 400,
+    title: 'Federation protocol violation',
+    retryable: false,
+  },
+  E_FEDERATION_QUOTA_EXCEEDED: {
+    status: 429,
+    title: 'Federation quota exceeded',
+    retryable: true,
+  },
+  E_FEDERATION_ENVELOPE_INVALID: {
+    status: 422,
+    title: 'Federation envelope is invalid',
+    retryable: false,
+  },
+  E_FEDERATION_ENVELOPE_CONFLICT: {
+    status: 409,
+    title: 'Federation envelope conflicts with its ledger entry',
+    retryable: false,
+  },
+  E_FEDERATION_READ_ONLY: {
+    status: 409,
+    title: 'Mirror cluster refuses local writes',
+    retryable: false,
+  },
+  E_FEDERATION_UNAVAILABLE: {
+    status: 503,
+    title: 'Federation peer is unavailable',
+    retryable: true,
+  },
+  E_FEDERATION_BAD_RESPONSE: {
+    status: 422,
+    title: 'Federation peer response is malformed',
+    retryable: false,
+  },
+  E_FEDERATION_BUCKET_MISMATCH: {
+    status: 409,
+    title: 'Federation bucket counts differ between peers',
+    retryable: false,
+  },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };
 

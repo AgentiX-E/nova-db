@@ -1,0 +1,439 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import { createServer } from 'node:net';
+import type { AddressInfo } from 'node:net';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const NODE_TOKEN = 'e2e-fed-node-secret';
+const FED_TOKEN = 'e2e-fed-bridge-secret';
+const REPO_ROOT = new URL('../../..', import.meta.url).pathname;
+const GROUPS = 2;
+
+interface ClusterProcess {
+  readonly nodeId: string;
+  readonly raftPort: number;
+  readonly dataDir: string;
+  child: ChildProcess;
+  base: string | null;
+  stdout: () => string;
+  stderr: () => string;
+}
+
+interface JsonReply {
+  readonly status: number;
+  readonly body: Record<string, unknown> | null;
+}
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address() as AddressInfo;
+      server.close(() => resolve(address.port));
+    });
+  });
+}
+
+function waitForExit(child: ChildProcess): Promise<number | null> {
+  return new Promise((resolve) => {
+    if (child.exitCode !== null) {
+      resolve(child.exitCode);
+      return;
+    }
+    if (child.signalCode !== null) {
+      resolve(null);
+      return;
+    }
+    child.once('exit', (code) => resolve(code));
+  });
+}
+
+function spawnCluster(
+  nodeId: string,
+  raftPort: number,
+  dataDir: string,
+  extraArgs: readonly string[],
+  federationEnabled: boolean,
+  httpPort = 0,
+): ClusterProcess {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    NOVADB_CLUSTER_AUTH_TOKEN: NODE_TOKEN,
+  };
+  if (federationEnabled) env['NOVADB_FEDERATION_AUTH_TOKEN'] = FED_TOKEN;
+  else delete env['NOVADB_FEDERATION_AUTH_TOKEN'];
+  const child = spawn(
+    process.execPath,
+    [
+      'packages/node/bin/novadb-cluster.ts',
+      '--node-id',
+      nodeId,
+      '--data-dir',
+      dataDir,
+      '--raft-port',
+      String(raftPort),
+      '--http-port',
+      String(httpPort),
+      '--groups',
+      String(GROUPS),
+      '--election-timeout-ms',
+      '150',
+      '--heartbeat-ms',
+      '25',
+      '--lease-duration-ms',
+      '100',
+      '--tick-interval-ms',
+      '5',
+      '--rpc-timeout-ms',
+      '200',
+      ...extraArgs,
+    ],
+    { cwd: REPO_ROOT, env },
+  );
+  let out = '';
+  let err = '';
+  child.stdout.on('data', (chunk: Buffer) => {
+    out += chunk.toString('utf8');
+  });
+  child.stderr.on('data', (chunk: Buffer) => {
+    err += chunk.toString('utf8');
+  });
+  return {
+    nodeId,
+    raftPort,
+    dataDir,
+    child,
+    base: null,
+    stdout: () => out,
+    stderr: () => err,
+  };
+}
+
+function federationArgs(config: {
+  readonly clusterId: string;
+  readonly role: 'home' | 'mirror';
+  readonly peerUrl?: string;
+}): string[] {
+  const args = [
+    '--federation-cluster-id',
+    config.clusterId,
+    '--federation-role',
+    config.role,
+    '--federation-buckets',
+    '4',
+    '--federation-dispatch-ms',
+    '30',
+    '--federation-anti-entropy-ms',
+    '50',
+    '--federation-max-attempts',
+    '2',
+  ];
+  if (config.role === 'home') {
+    args.push('--federation-peer', `mirror@${config.peerUrl as string}`);
+    args.push('--federation-batch-size', '2');
+  } else {
+    args.push('--federation-allow', 'home');
+  }
+  return args;
+}
+
+async function waitForBase(proc: ClusterProcess, timeoutMs = 15_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const match = /novadb-cluster listening on (http:\/\/[^:\s]+:\d+) raft port (\d+)/.exec(
+      proc.stdout(),
+    );
+    if (match !== null) {
+      proc.base = match[1] as string;
+      return;
+    }
+    if (proc.child.exitCode !== null || proc.child.signalCode !== null) {
+      throw new Error(`cluster process ${proc.nodeId} exited early: ${proc.stderr()}`);
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`timed out waiting for ${proc.nodeId} to listen: ${proc.stderr()}`);
+}
+
+async function waitFor<T>(
+  probe: () => Promise<T | null>,
+  label: string,
+  timeoutMs = 20_000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let lastError = '';
+  while (Date.now() < deadline) {
+    try {
+      const value = await probe();
+      if (value !== null) return value;
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : String(error);
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 40));
+  }
+  throw new Error(`timed out waiting for ${label}${lastError.length > 0 ? `: ${lastError}` : ''}`);
+}
+
+async function call(
+  base: string,
+  method: string,
+  path: string,
+  body?: unknown,
+  extraHeaders: Record<string, string> = {},
+): Promise<JsonReply> {
+  const response = await fetch(`${base}${path}`, {
+    method,
+    headers: {
+      authorization: `Bearer ${NODE_TOKEN}`,
+      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      ...extraHeaders,
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  const text = await response.text();
+  return {
+    status: response.status,
+    body: text.length === 0 ? null : (JSON.parse(text) as Record<string, unknown>),
+  };
+}
+
+function fedCall(base: string, method: string, path: string, body?: unknown): Promise<JsonReply> {
+  return call(base, method, path, body, {
+    authorization: `Bearer ${FED_TOKEN}`,
+    'x-novadb-federation': '1',
+  });
+}
+
+function resultRecord(reply: JsonReply): Record<string, unknown> {
+  assert.ok(reply.body !== null);
+  const results = reply.body['results'] as Record<string, unknown> | undefined;
+  assert.ok(results !== undefined);
+  return results;
+}
+
+async function waitForLeaders(proc: ClusterProcess): Promise<void> {
+  await waitFor(async () => {
+    const reply = await call(proc.base as string, 'GET', '/control/cluster/groups');
+    if (reply.status !== 200 || reply.body === null) return null;
+    const groups = resultRecord(reply)['groups'] as Array<Record<string, unknown>>;
+    if (groups.length !== GROUPS) return null;
+    return groups.every((group) => group['leaderId'] === proc.nodeId) ? true : null;
+  }, `${proc.nodeId} to lead every group`);
+}
+
+async function kvDump(proc: ClusterProcess, groupId: string): Promise<Record<string, unknown>> {
+  const reply = await call(proc.base as string, 'GET', `/kv/${groupId}`);
+  assert.equal(reply.status, 200);
+  return resultRecord(reply)['dump'] as Record<string, unknown>;
+}
+
+async function stopProcess(proc: ClusterProcess): Promise<void> {
+  if (proc.child.exitCode !== null || proc.child.signalCode !== null) return;
+  const exited = waitForExit(proc.child);
+  proc.child.kill('SIGTERM');
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<'timeout'>((resolve) => {
+    timer = setTimeout(() => resolve('timeout'), 5000);
+  });
+  const outcome = await Promise.race([exited, timeout]);
+  if (timer !== undefined) clearTimeout(timer);
+  if (outcome === 'timeout') {
+    proc.child.kill('SIGKILL');
+    await waitForExit(proc.child);
+  }
+}
+
+test(
+  'home and mirror processes federate, stay read-only and heal out-of-band drift',
+  { timeout: 90_000 },
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), 'novadb-fed-e2e-'));
+    const mirrorDir = join(root, 'mirror');
+    const homeDir = join(root, 'home');
+    const running: ClusterProcess[] = [];
+    try {
+      const mirrorPort = await freePort();
+      const mirrorHttpPort = await freePort();
+      const mirror = spawnCluster(
+        'mirror-node',
+        mirrorPort,
+        mirrorDir,
+        federationArgs({ clusterId: 'mirror', role: 'mirror' }),
+        true,
+        mirrorHttpPort,
+      );
+      running.push(mirror);
+      await waitForBase(mirror);
+
+      const homePort = await freePort();
+      const home = spawnCluster(
+        'home-node',
+        homePort,
+        homeDir,
+        federationArgs({
+          clusterId: 'home',
+          role: 'home',
+          peerUrl: mirror.base as string,
+        }),
+        true,
+      );
+      running.push(home);
+      await waitForBase(home);
+      await waitForLeaders(mirror);
+      await waitForLeaders(home);
+
+      assert.equal(
+        (
+          await call(home.base as string, 'POST', '/kv/1', {
+            op: 'SET',
+            key: 'alpha',
+            value: 'one',
+          })
+        ).status,
+        200,
+      );
+      assert.equal(
+        (
+          await call(home.base as string, 'POST', '/kv/2', {
+            op: 'SET',
+            key: 'beta',
+            value: 'two',
+          })
+        ).status,
+        200,
+      );
+
+      await waitFor(async () => {
+        const dump = await kvDump(mirror, '1');
+        const kv = dump['kv'] as Record<string, string>;
+        return kv['alpha'] === 'one' ? true : null;
+      }, 'mirror to receive group 1 write');
+      await waitFor(async () => {
+        const dump = await kvDump(mirror, '2');
+        const kv = dump['kv'] as Record<string, string>;
+        return kv['beta'] === 'two' ? true : null;
+      }, 'mirror to receive group 2 write');
+
+      const rejected = await call(mirror.base as string, 'POST', '/kv/1', {
+        op: 'SET',
+        key: 'alpha',
+        value: 'local-write',
+      });
+      assert.equal(rejected.status, 409);
+      assert.equal(rejected.body?.['code'], 'E_FEDERATION_READ_ONLY');
+
+      const homeStatus = await fedCall(home.base as string, 'GET', '/federation/status');
+      assert.equal(homeStatus.status, 200);
+      assert.equal(resultRecord(homeStatus)['role'], 'home');
+      const mirrorStatus = await fedCall(mirror.base as string, 'GET', '/federation/status');
+      assert.equal(mirrorStatus.status, 200);
+      assert.equal(resultRecord(mirrorStatus)['role'], 'mirror');
+      assert.deepEqual(resultRecord(mirrorStatus)['allow'], ['home']);
+
+      await waitFor(async () => {
+        const reply = await fedCall(home.base as string, 'GET', '/federation/status');
+        if (reply.status !== 200) return null;
+        const peers = resultRecord(reply)['peers'] as Array<Record<string, unknown>>;
+        const peer = peers[0];
+        if (peer === undefined) return null;
+        if (peer['pending'] !== 0 || peer['deadLetters'] !== 0 || peer['lastError'] !== null) {
+          return null;
+        }
+        if (Number(peer['delivered']) < 4 || Number(peer['rounds']) < 2) return null;
+        return peer;
+      }, 'home outbox to drain and anti-entropy to run');
+
+      for (const proc of [home, mirror]) {
+        const capabilities = await call(proc.base as string, 'GET', '/capabilities');
+        assert.equal(capabilities.status, 200);
+        const list = resultRecord(capabilities)['capabilities'] as string[];
+        assert.ok(list.includes('federation'));
+      }
+
+      await stopProcess(mirror);
+      const driftPort = await freePort();
+      const driftNode = spawnCluster('mirror-node', driftPort, mirrorDir, [], false);
+      running.push(driftNode);
+      await waitForBase(driftNode);
+      await waitForLeaders(driftNode);
+      assert.equal(
+        (
+          await call(driftNode.base as string, 'POST', '/kv/1', {
+            op: 'SET',
+            key: 'stray',
+            value: 'junk',
+          })
+        ).status,
+        200,
+      );
+      assert.equal(
+        (
+          await call(driftNode.base as string, 'POST', '/kv/1', {
+            op: 'SET',
+            key: 'alpha',
+            value: 'drifted',
+          })
+        ).status,
+        200,
+      );
+      const drifted = (await kvDump(driftNode, '1'))['kv'] as Record<string, string>;
+      assert.equal(drifted['alpha'], 'drifted');
+      assert.equal(drifted['stray'], 'junk');
+      await stopProcess(driftNode);
+
+      const revivedPort = await freePort();
+      const revived = spawnCluster(
+        'mirror-node',
+        revivedPort,
+        mirrorDir,
+        federationArgs({ clusterId: 'mirror', role: 'mirror' }),
+        true,
+        mirrorHttpPort,
+      );
+      running.push(revived);
+      await waitForBase(revived);
+      await waitForLeaders(revived);
+
+      await waitFor(async () => {
+        const one = (await kvDump(revived, '1'))['kv'] as Record<string, string>;
+        if (one['alpha'] !== 'one' || one['stray'] !== undefined) return null;
+        const two = (await kvDump(revived, '2'))['kv'] as Record<string, string>;
+        return two['beta'] === 'two' ? true : null;
+      }, 'anti-entropy to repair drifted mirror state');
+
+      await waitFor(async () => {
+        const reply = await fedCall(home.base as string, 'GET', '/federation/status');
+        if (reply.status !== 200) return null;
+        const peers = resultRecord(reply)['peers'] as Array<Record<string, unknown>>;
+        const peer = peers[0];
+        if (peer === undefined) return null;
+        if (Number(peer['repaired']) < 2 || peer['lastError'] !== null) return null;
+        return peer;
+      }, 'home to report repaired envelopes');
+
+      const homePeer = await fedCall(home.base as string, 'GET', '/federation/status');
+      const peers = resultRecord(homePeer)['peers'] as Array<Record<string, unknown>>;
+      const finalPeer = peers[0] as Record<string, unknown>;
+      assert.equal(finalPeer['delivered'], 4);
+      assert.equal(finalPeer['deadLetters'], 0);
+      assert.equal(finalPeer['lastError'], null);
+
+      await waitFor(async () => {
+        const reply = await fedCall(revived.base as string, 'GET', '/federation/status');
+        if (reply.status !== 200) return null;
+        const inbox = resultRecord(reply)['inbox'] as Record<string, number>;
+        if (inbox['applied'] === undefined || inbox['applied'] < 6) return null;
+        if (inbox['duplicates'] !== 0 || inbox['stale'] !== 0) return null;
+        return inbox;
+      }, 'mirror inbox to record repairs exactly once');
+    } finally {
+      await Promise.all(running.map((proc) => stopProcess(proc)));
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);

@@ -15,6 +15,7 @@ import type {
   ClusterReadProof,
   ClusterReadResult,
   ClusterRole,
+  FederationConfig,
 } from '@agentix-e/novadb-specs';
 import { envelope, isPlainObject } from '../envelope.ts';
 import { NovaError, type NovaErrorCode } from '../errors.ts';
@@ -34,6 +35,12 @@ import type {
   ForwardReadMessage,
   ForwardReadReply,
 } from './protocol.ts';
+import {
+  FEDERATION_HEADER,
+  parseFederationConfig,
+  type ResolvedFederationConfig,
+} from './federation.ts';
+import { FederationRuntime } from './federation-runtime.ts';
 import { StateStore } from './state.ts';
 import { ClusterTransport, ClusterTransportError } from './transport.ts';
 
@@ -70,6 +77,7 @@ export interface ClusterNodeConfig {
   readonly raft?: Partial<RaftConfig>;
   readonly authToken?: string;
   readonly operationTimeoutMs?: number;
+  readonly federation?: FederationConfig;
 }
 
 export interface ResolvedNodeConfig {
@@ -83,6 +91,7 @@ export interface ResolvedNodeConfig {
   readonly raft: RaftConfig;
   readonly authToken?: string;
   readonly operationTimeoutMs: number;
+  readonly federation?: ResolvedFederationConfig;
 }
 
 interface HttpContext {
@@ -169,6 +178,8 @@ export function parseClusterNodeConfig(config: ClusterNodeConfig): ResolvedNodeC
   ) {
     throw new ClusterConfigError('authToken must be a non-empty string when provided');
   }
+  const federation =
+    config.federation === undefined ? undefined : parseFederationConfig(config.federation);
   return Object.freeze({
     nodeId,
     host: config.host,
@@ -180,6 +191,7 @@ export function parseClusterNodeConfig(config: ClusterNodeConfig): ResolvedNodeC
     raft: parseRaftConfig(config.raft),
     ...(config.authToken === undefined ? {} : { authToken: config.authToken }),
     operationTimeoutMs,
+    ...(federation === undefined ? {} : { federation }),
   });
 }
 
@@ -341,6 +353,8 @@ export class ClusterNode {
   readonly #peerById = new Map<string, ClusterPeerConfig>();
   readonly #partitions = new Map<string, ClusterPartitionRecord>();
   readonly #router = new Router<HttpContext, ClusterReply>();
+  readonly #federation: FederationRuntime | null;
+  readonly #capabilities: readonly string[];
   #httpServer: Server | null = null;
   #httpPort: number | null = null;
   #closing: Promise<void> | null = null;
@@ -358,8 +372,22 @@ export class ClusterNode {
       handler: (from, message) => this.#onMessage(from, message),
     });
     const members = [this.config.nodeId, ...this.config.peers.map((peer) => peer.nodeId)];
-    for (let index = 1; index <= this.config.groups; index += 1) {
-      const groupId = String(index);
+    const groupIds = Array.from({ length: this.config.groups }, (_value, index) => String(index + 1));
+    this.#capabilities =
+      this.config.federation === undefined
+        ? CLUSTER_CAPABILITIES
+        : Object.freeze([...CLUSTER_CAPABILITIES, 'federation']);
+    this.#federation =
+      this.config.federation === undefined
+        ? null
+        : new FederationRuntime({
+            config: this.config.federation,
+            groups: groupIds,
+            dataDir: this.config.dataDir,
+            propose: (groupId, command, options) => this.#proposeLocal(groupId, command, options),
+            dump: (groupId) => this.dump(groupId),
+          });
+    for (const groupId of groupIds) {
       const group = new RaftGroup({
         groupId,
         nodeId: this.config.nodeId,
@@ -367,6 +395,7 @@ export class ClusterNode {
         store: this.#store,
         send: (peerId, message) => this.#sendRaft(groupId, peerId, message),
         config: this.config.raft,
+        onApplied: (entry, outcome) => this.#federation?.recordApplied(groupId, entry, outcome),
       });
       this.#groups.set(groupId, group);
     }
@@ -407,12 +436,14 @@ export class ClusterNode {
     this.#httpPort = httpPort;
     this.#started = true;
     for (const group of this.#groups.values()) group.start();
+    this.#federation?.start();
     return { host: this.config.host, raftPort, httpPort };
   }
 
   close(): Promise<void> {
     if (this.#closing !== null) return this.#closing;
     this.#closing = (async () => {
+      await this.#federation?.stop();
       for (const group of this.#groups.values()) group.stop();
       const server = this.#httpServer;
       this.#httpServer = null;
@@ -731,7 +762,7 @@ export class ClusterNode {
     }
     const body = envelope(reply.results, {
       applied: reply.applied,
-      capabilities: CLUSTER_CAPABILITIES,
+      capabilities: this.#capabilities,
       ...(reply.readBarrier === undefined ? {} : { readBarrier: reply.readBarrier }),
     });
     const payload = Buffer.from(JSON.stringify(body), 'utf8');
@@ -745,10 +776,15 @@ export class ClusterNode {
 
   async #handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
-      if (this.config.authToken !== undefined) {
+      const url = new URL(req.url as string, 'http://localhost');
+      const federationPath = this.#federation !== null && url.pathname.startsWith('/federation/');
+      if (this.config.authToken !== undefined && !federationPath) {
         checkBearer(req.headers.authorization, this.config.authToken);
       }
-      const url = new URL(req.url as string, 'http://localhost');
+      if (federationPath && this.#federation !== null) {
+        this.#federation.verifyAuth(req.headers.authorization);
+        this.#federation.verifyProtocolHeader(req.headers[FEDERATION_HEADER] as string | undefined);
+      }
       const method = req.method as string;
       let body: unknown;
       if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
@@ -780,10 +816,13 @@ export class ClusterNode {
     } catch (error) {
       const problem = toNovaTransportError(error, {});
       const payload = Buffer.from(JSON.stringify(problem.toProblem()), 'utf8');
-      res.writeHead(problem.status, {
+      const headers: Record<string, string> = {
         'content-type': 'application/problem+json; charset=utf-8',
         'content-length': String(payload.length),
-      });
+      };
+      const retryAfter = problem.context?.['retryAfterSeconds'];
+      if (typeof retryAfter === 'number') headers['retry-after'] = String(retryAfter);
+      res.writeHead(problem.status, headers);
       res.end(payload);
     }
   }
@@ -806,7 +845,7 @@ export class ClusterNode {
       status: 200,
       results: {
         profile: 'cluster',
-        capabilities: CLUSTER_CAPABILITIES,
+        capabilities: this.#capabilities,
         nodeId: this.config.nodeId,
         groups: this.config.groups,
       },
@@ -851,16 +890,7 @@ export class ClusterNode {
                   },
                 }
               : {}),
-            ...(includes.has('federation')
-              ? {
-                  federation: {
-                    allow: [],
-                    timeoutMs: null,
-                    quotaPerMinute: null,
-                    remoteKnowsLocalWatermark: false,
-                  },
-                }
-              : {}),
+            ...(includes.has('federation') ? { federation: this.#federationSummary() } : {}),
             ...(includes.has('capacity')
               ? { capacity: { groups: this.config.groups, peers: this.config.peers.length } }
               : {}),
@@ -1001,6 +1031,13 @@ export class ClusterNode {
 
     this.#router.add('POST', '/kv/:groupId', async (params, ctx) => {
       const groupId = this.#requireGroupParam(params.groupId as string);
+      if (this.config.federation?.role === 'mirror') {
+        throw new NovaError(
+          'E_FEDERATION_READ_ONLY',
+          `group ${groupId} is served read-only because this cluster is a mirror`,
+          { groupId },
+        );
+      }
       const parsed = parseClusterCommand(ctx.body);
       const keyHeader = ctx.headers['idempotency-key'];
       const requestId =
@@ -1046,6 +1083,79 @@ export class ClusterNode {
         applied: dump.appliedIndex,
       };
     });
+
+    if (this.#federation !== null) this.#registerFederationRoutes(this.#federation);
+  }
+
+  #federationSummary(): {
+    readonly allow: readonly string[];
+    readonly timeoutMs: number | null;
+    readonly quotaPerMinute: number | null;
+    readonly remoteKnowsLocalWatermark: false;
+  } {
+    const federation = this.config.federation;
+    if (federation === undefined) {
+      return { allow: [], timeoutMs: null, quotaPerMinute: null, remoteKnowsLocalWatermark: false };
+    }
+    return {
+      allow: federation.allow,
+      timeoutMs: federation.timeoutMs,
+      quotaPerMinute: federation.quotaPerMinute,
+      remoteKnowsLocalWatermark: false,
+    };
+  }
+
+  #registerFederationRoutes(federation: FederationRuntime): void {
+    this.#router.add('GET', '/federation/status', () => ({
+      status: 200,
+      results: federation.status(),
+      applied: this.#maxApplied(),
+    }));
+
+    this.#router.add('POST', '/federation/sync', async (_params, ctx) => {
+      if (ctx.body !== undefined) {
+        if (!isPlainObject(ctx.body)) {
+          throw new NovaError('E_VALIDATION_FAILED', 'request body must be an object');
+        }
+        rejectUnknown(ctx.body, []);
+      }
+      const summary = await federation.sync();
+      return { status: 200, results: summary, applied: this.#maxApplied() };
+    });
+
+    this.#router.add('POST', '/federation/retry', (params, ctx) => {
+      void params;
+      if (!isPlainObject(ctx.body)) {
+        throw new NovaError('E_VALIDATION_FAILED', 'request body must be an object');
+      }
+      rejectUnknown(ctx.body, ['peer']);
+      if (typeof ctx.body.peer !== 'string' || ctx.body.peer.length === 0) {
+        throw new NovaError('E_VALIDATION_FAILED', 'peer must be a non-empty string');
+      }
+      const requeued = federation.retryDeadLetters(ctx.body.peer);
+      return {
+        status: 200,
+        results: { peer: ctx.body.peer, requeued },
+        applied: this.#maxApplied(),
+      };
+    });
+
+    this.#router.add('POST', '/federation/envelopes', async (_params, ctx) => {
+      const result = await federation.ingest(ctx.body);
+      return { status: 200, results: result, applied: this.#maxApplied() };
+    });
+
+    this.#router.add('POST', '/federation/digest', (_params, ctx) => ({
+      status: 200,
+      results: federation.digest(ctx.body),
+      applied: this.#maxApplied(),
+    }));
+
+    this.#router.add('POST', '/federation/bucket-keys', (_params, ctx) => ({
+      status: 200,
+      results: federation.bucketKeys(ctx.body),
+      applied: this.#maxApplied(),
+    }));
   }
 
   #maxApplied(): number {

@@ -27,6 +27,7 @@ import {
   applyToState,
   cloneKvState,
   emptyKvState,
+  type AppliedOutcome,
   type KvState,
   type PersistedGroupState,
   type SnapshotData,
@@ -123,6 +124,7 @@ export interface RaftGroupOptions {
   readonly config: RaftConfig;
   readonly now?: () => number;
   readonly random?: (minInclusive: number, maxInclusive: number) => number;
+  readonly onApplied?: (entry: RaftLogEntry, outcome: AppliedOutcome) => void;
 }
 
 interface PendingProposal {
@@ -171,6 +173,7 @@ export class RaftGroup {
   readonly #config: RaftConfig;
   readonly #clock: { now(): number };
   readonly #random: (minInclusive: number, maxInclusive: number) => number;
+  readonly #onApplied: RaftGroupOptions['onApplied'];
 
   #currentTerm = 0;
   #votedFor: string | null = null;
@@ -208,6 +211,7 @@ export class RaftGroup {
     this.#config = options.config;
     this.#clock = createMonotonicClock(options.now ?? Date.now);
     this.#random = options.random ?? ((min, max) => randomInt(min, max + 1));
+    this.#onApplied = options.onApplied;
 
     const persisted = this.#store.load(this.groupId);
     this.#currentTerm = persisted.currentTerm;
@@ -224,8 +228,9 @@ export class RaftGroup {
     while (this.#lastApplied < this.#commitIndex) {
       const next = this.#lastApplied + 1;
       const entry = this.#entryAt(next);
-      applyToState(this.#state, entry.command, entry.index, entry.term, entry.requestId);
+      const outcome = applyToState(this.#state, entry.command, entry.index, entry.term, entry.requestId);
       this.#lastApplied = next;
+      this.#onApplied?.(entry, outcome);
     }
     this.#electionDeadline = this.#clock.now() + this.#electionTimeout();
   }
@@ -554,6 +559,7 @@ export class RaftGroup {
       const entry = this.#entryAt(next);
       const outcome = applyToState(this.#state, entry.command, entry.index, entry.term, entry.requestId);
       this.#lastApplied = next;
+      this.#onApplied?.(entry, outcome);
       const pending = this.#pending.get(next);
       if (pending !== undefined) {
         this.#pending.delete(next);

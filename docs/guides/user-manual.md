@@ -101,6 +101,7 @@ Errors use `application/problem+json`:
 | 202 | Job accepted; `Location` points to `/jobs/{jobId}` |
 | 204 | Success without body (delete, close) |
 | 400 | Shape validation failure with field details |
+| 403 | Authorization refusal or federation origin not in the allow list |
 | 404 | Resource or view not found |
 | 409 | Conflict: watermark, epoch fence, conditional check, view conflict, stale closure epoch |
 | 412 | `If-Match` precondition failed |
@@ -123,6 +124,15 @@ Errors use `application/problem+json`:
 | `E_NO_QUORUM` | 503 | A proposal or forwarded request cannot reach a majority; retryable |
 | `E_QUORUM_UNCONFIRMED` | 503 | A read-index round or leader lease could not be confirmed by a majority; retryable |
 | `E_FOLLOWER_BEHIND` | 409 | Reserved catalog refusal for a replica behind the requested confirmed index |
+| `E_FEDERATION_FORBIDDEN` | 403 | Federation request names an origin that is not in the local allow list |
+| `E_FEDERATION_PROTOCOL` | 400 | Federation control body or protocol header is malformed |
+| `E_FEDERATION_ENVELOPE_INVALID` | 422 | Reference envelope fails shape or digest validation |
+| `E_FEDERATION_ENVELOPE_CONFLICT` | 409 | Envelope identity is reused with a different digest |
+| `E_FEDERATION_READ_ONLY` | 409 | Local data-plane write attempted on a read-only federation mirror |
+| `E_FEDERATION_QUOTA_EXCEEDED` | 429 | Per-origin sliding-window federation quota is exhausted; `Retry-After` is present |
+| `E_FEDERATION_BUCKET_MISMATCH` | 409 | Peer digest bucket count does not match the local Merkle bucket count |
+| `E_FEDERATION_UNAVAILABLE` | 503 | Federation peer is unreachable or answered with a server failure; retryable |
+| `E_FEDERATION_BAD_RESPONSE` | 422 | Federation peer answered with malformed JSON or an unexpected reply shape |
 | `E_ANALYTICS_UNAVAILABLE` | 503 | Externalized consistency detail; inspect `/jobs/{jobId}` |
 | `E_SUPERADMIN_REQUIRED` | 403 | Platform-only operation called by a non-Super-Admin principal |
 | `E_TENANT_ADMIN_ONLY` | 403 | Tenant-admin mutation called by a member or outsider |
@@ -352,8 +362,8 @@ deterministic replicated key-value state machine per consensus group (`1..1024`)
 
 | Route | Behavior |
 |---|---|
-| `GET /capabilities` | Cluster profile capabilities: `cluster`, `multi-raft`, `read-index`, `lease-read`, `snapshots`, `fencing`, `idempotency`, `kv` |
-| `GET /cluster?include=...` | `groups`, `topology`, `liveness`, `federation`, `capacity` or `all`; honest empty federation section on a single cluster |
+| `GET /capabilities` | Cluster profile capabilities: `cluster`, `multi-raft`, `read-index`, `lease-read`, `snapshots`, `fencing`, `idempotency`, `kv`, plus `federation` when a federation block is configured |
+| `GET /cluster?include=...` | `groups`, `topology`, `liveness`, `federation`, `capacity` or `all`; an unconfigured node returns honest empty federation values, a configured node returns `{allow, timeoutMs, quotaPerMinute, remoteKnowsLocalWatermark: false}` |
 | `POST /cluster` | `READ_BARRIER` (`201`, optional `consistencyLevel`, `groupId`), `SHUTDOWN` (`204`), `CROSS_GROUP_TX` (`409 E_CROSS_GROUP_ATOMIC_DISABLED`) |
 | `POST /barriers` | Read barrier with optional `{consistencyLevel, groupId}`; returns `201` with `barrierId`, `readBarrier: "READ_INDEX"`, `consistencyLevel`, `lsn`, `epoch`, `mode` |
 | `GET /control/cluster/groups` | Per-group role, term, leader, replica count and commit index |
@@ -378,11 +388,45 @@ injected per `(groupId, nodeId)` in both directions; a node that cannot reach a 
 marks its group status `partitioned`. Group metadata is persisted atomically per group, the
 TCP frame protocol uses a 4-byte length, a 4-byte CRC32 and a versioned JSON envelope with
 a 16 MiB cap, and snapshots transfer in chunks (8 MiB default) with offset and digest
-validation. This profile is one cluster: federation and cross-group atomic coordination are
-not enabled, and cluster groups do not yet replace the single-node table/job/tenancy data
-plane.
+validation. This profile is one cluster: cross-group atomic coordination is not enabled, and
+cluster groups do not yet replace the single-node table/job/tenancy data plane. When a
+federation block is configured, the node adds the federation capability and control routes
+described in section 9.2, and a `mirror` role refuses local writes.
 
-### 9.2 Single-node implementation limits
+### 9.2 Multi-cluster federation runtime
+
+A `federation` configuration block (`clusterId`, bearer `authToken`, `role: "home" |
+"mirror"`, optional `peers`, `allow`, `timeoutMs`, `quotaPerMinute`, `maxAttempts`,
+`dispatchIntervalMs`, `antiEntropyIntervalMs`, `buckets` and `batchSize`) links clusters
+over HTTP. Home nodes record every committed entry as an immutable content-addressed
+envelope in a durable per-peer outbox; mirrors admit only allow-listed origins and keep a
+durable per-envelope and per-key ledger. The federation routes below are registered only
+when federation is configured, authenticate with the federation bearer token and require
+`x-novadb-federation: 1`; an unconfigured node still authenticates its normal HTTP routes
+and answers `404 E_NOT_FOUND` for these paths once the node token is accepted.
+
+| Route | Behavior |
+|---|---|
+| `GET /federation/status` | Local cluster id, role, bucket count, allow list, timeout, quota, per-peer outbox counters (`pending`, `deadLetters`, `delivered`, `duplicates`, `repaired`, `rounds`, `lastError`) and mirror inbox counters (`applied`, `duplicates`, `stale`) |
+| `POST /federation/sync` | Empty-object body; drains every pending outbox batch, then runs one Merkle digest comparison and repair round per peer; returns dispatch/repair counters and `converged` |
+| `POST /federation/retry` | Body `{"peer":"<clusterId>"}`; moves that peer's dead letters back to the head of the outbox and returns `{peer, requeued}` (`404 E_NOT_FOUND` for an unknown peer) |
+| `POST /federation/envelopes` | Body `{origin, envelopes}` (`1..256` envelopes); admits origin, enforces quota, checks conflicts, applies `SET`/`DELETE`/`NOOP` or repair envelopes idempotently and returns per-envelope outcomes `applied`, `duplicate` or `stale` |
+| `POST /federation/digest` | Body `{origin, groups?}`; returns per-group commit/applied indexes, bucket count, overall digest and per-bucket digests |
+| `POST /federation/bucket-keys` | Body `{origin, groupId, buckets}`; returns key and value digests for the selected buckets of one group |
+
+Envelopes carry `protocol: 1`, `kind` (`entry` or `repair`), `origin`, `groupId`, `version`,
+`term`, `fencingToken` `<term>:<version>`, `op` (`SET`, `DELETE` or `NOOP`; repairs cannot be
+`NOOP`), `key`, optional `value` for `SET`, and a SHA-256 `digest` over the canonical body.
+Mirror admission checks shape and digest (`422 E_FEDERATION_ENVELOPE_INVALID`), rejects a
+reused identity with another digest (`409 E_FEDERATION_ENVELOPE_CONFLICT`), treats replays of
+an applied envelope as duplicates, refuses older per-key versions as stale, and treats an
+unchanged repair as a duplicate while re-applying it when mirror state has drifted again.
+Quota exhaustion returns `429 E_FEDERATION_QUOTA_EXCEEDED` with `Retry-After`. A mirror
+rejects `POST /kv/{groupId}` with `409 E_FEDERATION_READ_ONLY`. Anti-entropy compares
+per-bucket Merkle digests, fetches key digests only for differing buckets, pushes minimal
+repair envelopes and reports `409 E_FEDERATION_BUCKET_MISMATCH` when bucket counts disagree.
+
+### 9.3 Single-node implementation limits
 
 The `GET /capabilities` list advertises 15 capabilities: `tables`, `items`, `batch-write`,
 `range-scan`, `idempotency`, `persistent-wal`, `jobs`, `views`, `transactions`,

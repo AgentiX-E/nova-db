@@ -19,7 +19,8 @@ are deliberately kept out of this one.
 | Architecture contract | Frozen and documented (see [docs/architecture/overview.md](docs/architecture/overview.md)) |
 | Single-node implementation | `@agentix-e/novadb-specs` (type-only contracts) and `@agentix-e/novadb-node` (config, checksummed WAL, item engine, jobs, views, transactions, queries, manifests, tenancy, HTTP gateway) implemented and covered by tests |
 | Single-cluster Multi-Raft runtime | `packages/node/src/cluster` and the `novadb-cluster` CLI implement real-TCP Multi-Raft groups with elections, replication, fencing tokens, read-index and lease reads, chunked snapshots, partition injection and an HTTP gateway over a deterministic replicated KV state machine; exercised by single-process, three-node, five-node and spawned-CLI tests |
-| Federation, full SPARQL algebra, extensions | Design documented, implementation pending |
+| Multi-cluster federation runtime | `packages/node/src/cluster/federation*.ts` implements immutable reference envelopes, durable per-peer outboxes, idempotent mirror inbox ledgers, Merkle-bucket anti-entropy repair, quota and allow-list admission, authenticated cross-DC control routes and read-only mirrors; exercised by in-process, supervisor and independent two-process home/mirror E2E tests |
+| Full SPARQL algebra, extensions | Design documented, implementation pending |
 | Public release | **Not yet published** — no npm packages, Docker images, or Helm charts are released, and none are supported |
 | SOTA claims | **None.** No public benchmark claim is made until the protocol in [docs/benchmarks/evaluation-protocol.md](docs/benchmarks/evaluation-protocol.md) has been executed in CI with published evidence |
 | Documentation and code language | English only |
@@ -69,7 +70,7 @@ See [docs/guides/quickstart.md](docs/guides/quickstart.md) for the full walkthro
 packages/
   specs/        @agentix-e/novadb-specs   type-only contracts, zero runtime code
   node/         @agentix-e/novadb-node    config, envelope, WAL, engine, HTTP gateway, CLI
-                src/cluster/              Multi-Raft groups, TCP transport, KV state machine
+                src/cluster/              Multi-Raft groups, TCP transport, KV state machine, federation
                 bin/novadb-cluster.ts     multi-group cluster process CLI
 scripts/        lint, per-file coverage gate and the pinned db-stack link script
 upstream.lock.json  db-stack commit and source digests consumed through .upstream/ links
@@ -109,8 +110,22 @@ transport (16 MiB maximum frame). Leaders reject stale fencing tokens with
 reads through a quorum read-index round or a bounded lease, and compact applied logs into
 chunked snapshots that lagging followers install. Followers forward writes and reads to the
 known leader; partitions are injected in both directions through the control plane and
-refuse progress with `E_NO_QUORUM` or `E_QUORUM_UNCONFIRMED`. Federation, the full SPARQL
-algebra and extensions remain the next implementation stages.
+refuse progress with `E_NO_QUORUM` or `E_QUORUM_UNCONFIRMED`.
+
+Two or more clusters federate through `FederationRuntime`. A home cluster records every
+committed entry as an immutable content-addressed envelope in a durable per-peer outbox and
+drains queued batches to a mirror; the mirror admits envelopes only from an allow-listed
+origin using a dedicated federation bearer token and `x-novadb-federation: 1` protocol header,
+and keeps a durable per-envelope and per-key ledger so retries are deduplicated and older
+versions are refused as stale. Mirrors reject local data-plane writes with
+`E_FEDERATION_READ_ONLY`. Anti-entropy compares per-group Merkle bucket digests, fetches the
+keys of differing buckets, pushes the minimal SET/DELETE repair envelopes and re-applies a
+repair only when mirror state has drifted again. Every origin has a sliding-window quota that
+answers `429 E_FEDERATION_QUOTA_EXCEEDED` with `Retry-After`; unavailability and gateway
+faults are classified into named retryable and dead-letter states with an explicit retry
+route. Home and mirror processes are covered by an independent two-process E2E test. Cross-
+group atomic coordination, the full SPARQL algebra and extensions remain the next
+implementation stages.
 
 ## Documentation map
 

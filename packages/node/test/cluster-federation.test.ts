@@ -1,0 +1,703 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import type { IncomingMessage, Server, ServerResponse } from 'node:http';
+import { createServer as createNetServer } from 'node:net';
+import type { AddressInfo } from 'node:net';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { FederationConfig, FederationEnvelope } from '@agentix-e/novadb-specs';
+import { NovaError } from '../src/errors.ts';
+import {
+  FederationConfigError,
+  bucketForKey,
+  bucketDigests,
+  bucketsDiffering,
+  collectBucketKeys,
+  computeRepairs,
+  createEntryEnvelope,
+  createRepairEnvelope,
+  envelopeId,
+  federationErrorCode,
+  federationErrorText,
+  isFederationId,
+  isRetryableFederationCode,
+  matchGroupDigests,
+  parseBucketKeysResult,
+  parseDigestResult,
+  parseEnvelope,
+  parseFederationConfig,
+  parseIngestResult,
+  pruneQuotaWindow,
+  remoteStatusError,
+  sha256Hex,
+  validateBucketKeysReply,
+  validateIngestReply,
+  valueDigest,
+} from '../src/cluster/federation.ts';
+import {
+  FederationInboxStore,
+  FederationOutboxStore,
+  FederationStoreError,
+  emptyInboxState,
+  emptyOutboxLinkState,
+  parseInboxState,
+  parseOutboxLinkState,
+} from '../src/cluster/federation-store.ts';
+import { ClusterNode, type ClusterNodeConfig } from '../src/cluster/node.ts';
+import type { RaftConfig } from '../src/cluster/raft.ts';
+import type { RaftLogEntry } from '../src/cluster/protocol.ts';
+import type { AppliedOutcome } from '../src/cluster/state.ts';
+
+interface Reply {
+  readonly status: number;
+  readonly headers: Headers;
+  readonly body: Record<string, unknown> | null;
+}
+
+const FAST_RAFT: Partial<RaftConfig> = {
+  electionTimeoutMs: 60,
+  heartbeatIntervalMs: 15,
+  leaseDurationMs: 40,
+  rpcTimeoutMs: 100,
+  snapshotThresholdEntries: 1000,
+  snapshotChunkBytes: 1024,
+  tickIntervalMs: 5,
+};
+
+function tempDir(prefix: string): string {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createNetServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address() as AddressInfo;
+      server.close(() => resolve(address.port));
+    });
+  });
+}
+
+function isNova(code: string): (error: unknown) => boolean {
+  return (error: unknown) => error instanceof NovaError && error.code === code;
+}
+
+function isFederationConfigError(error: unknown): boolean {
+  return error instanceof FederationConfigError;
+}
+
+function isStoreError(error: unknown): boolean {
+  return error instanceof FederationStoreError;
+}
+
+function entryEnvelope(
+  op: RaftLogEntry['command']['op'],
+  index: number,
+  term: number,
+  key: string,
+  value = 'v',
+): FederationEnvelope {
+  const command: RaftLogEntry['command'] =
+    op === 'SET'
+      ? { op: 'SET', key, value }
+      : op === 'DELETE'
+        ? { op: 'DELETE', key }
+        : op === 'CAS'
+          ? { op: 'CAS', key, expected: null, value }
+          : { op: 'NOOP' };
+  const entry: RaftLogEntry = { index, term, command };
+  const outcome: AppliedOutcome = {
+    ok: true,
+    value: op === 'SET' || op === 'CAS' ? value : null,
+    previous: null,
+    applied: index,
+    term,
+    duplicate: false,
+  };
+  return createEntryEnvelope('home', '1', entry, outcome);
+}
+
+function stateOf(kv: Record<string, string>): {
+  kv: Record<string, string>;
+  commitIndex: number;
+  term: number;
+} {
+  return { kv, commitIndex: 5, term: 2 };
+}
+
+test('federation configuration parsing enforces every boundary', () => {
+  const defaults = parseFederationConfig({
+    clusterId: 'home',
+    authToken: 'secret',
+    peers: [{ clusterId: 'm1', url: 'http://127.0.0.1:4101/' }],
+  });
+  assert.equal(defaults.role, 'home');
+  assert.equal(defaults.peers[0]?.authToken, 'secret');
+  assert.equal(defaults.peers[0]?.url, 'http://127.0.0.1:4101');
+  assert.equal(defaults.timeoutMs, 600);
+  assert.equal(defaults.quotaPerMinute, 1000);
+  assert.equal(defaults.maxAttempts, 3);
+  assert.equal(defaults.dispatchIntervalMs, 50);
+  assert.equal(defaults.antiEntropyIntervalMs, 500);
+  assert.equal(defaults.buckets, 16);
+  assert.equal(defaults.batchSize, 64);
+  assert.deepEqual(defaults.allow, []);
+
+  const mirror = parseFederationConfig({
+    clusterId: 'm1',
+    authToken: 't',
+    role: 'mirror',
+    allow: ['home'],
+  });
+  assert.equal(mirror.role, 'mirror');
+  assert.deepEqual(mirror.allow, ['home']);
+  assert.deepEqual(mirror.peers, []);
+
+  const tuned = parseFederationConfig({
+    clusterId: 'home',
+    authToken: 'home-secret',
+    peers: [
+      {
+        clusterId: 'm1',
+        url: 'https://mirror.example/base/',
+        authToken: 'mirror-secret',
+      },
+    ],
+    allow: ['other'],
+    timeoutMs: 20,
+    quotaPerMinute: 5,
+    maxAttempts: 1,
+    dispatchIntervalMs: 10,
+    antiEntropyIntervalMs: 20,
+    buckets: 4,
+    batchSize: 2,
+  });
+  assert.equal(tuned.peers[0]?.url, 'https://mirror.example/base');
+  assert.equal(tuned.peers[0]?.authToken, 'mirror-secret');
+  assert.equal(tuned.timeoutMs, 20);
+  assert.equal(tuned.quotaPerMinute, 5);
+  assert.equal(tuned.maxAttempts, 1);
+  assert.equal(tuned.dispatchIntervalMs, 10);
+  assert.equal(tuned.antiEntropyIntervalMs, 20);
+  assert.equal(tuned.buckets, 4);
+  assert.equal(tuned.batchSize, 2);
+  assert.deepEqual(tuned.allow, ['other']);
+
+  const bad: unknown[] = [
+    null,
+    [],
+    'home',
+    { authToken: 't', peers: [{ clusterId: 'm1', url: 'http://h' }] },
+    { clusterId: '', authToken: 't', peers: [{ clusterId: 'm1', url: 'http://h' }] },
+    { clusterId: 7, authToken: 't', peers: [{ clusterId: 'm1', url: 'http://h' }] },
+    { clusterId: 'home', peers: [{ clusterId: 'm1', url: 'http://h' }] },
+    { clusterId: 'home', authToken: '', peers: [{ clusterId: 'm1', url: 'http://h' }] },
+    { clusterId: 'home', authToken: 5, peers: [{ clusterId: 'm1', url: 'http://h' }] },
+    { clusterId: 'home', authToken: 't', role: 'other', peers: [{ clusterId: 'm1', url: 'http://h' }] },
+    { clusterId: 'home', authToken: 't', peers: 'm1' },
+    { clusterId: 'home', authToken: 't', peers: [null] },
+    { clusterId: 'home', authToken: 't', peers: [{ clusterId: 'home', url: 'http://h' }] },
+    {
+      clusterId: 'home',
+      authToken: 't',
+      peers: [
+        { clusterId: 'm1', url: 'http://h1' },
+        { clusterId: 'm1', url: 'http://h2' },
+      ],
+    },
+    { clusterId: 'home', authToken: 't', peers: [{ clusterId: 'm1', url: '' }] },
+    { clusterId: 'home', authToken: 't', peers: [{ clusterId: 'm1', url: 'not a url' }] },
+    { clusterId: 'home', authToken: 't', peers: [{ clusterId: 'm1', url: 'ftp://h' }] },
+    { clusterId: 'home', authToken: 't', peers: [{ clusterId: 'm1', url: 'http://u:p@h' }] },
+    { clusterId: 'home', authToken: 't', peers: [{ clusterId: 'm1', url: 'http://h?x=1' }] },
+    { clusterId: 'home', authToken: 't', peers: [{ clusterId: 'm1', url: 'http://h#frag' }] },
+    { clusterId: 'home', authToken: 't', peers: [{ clusterId: 'm1', url: 'http://h', authToken: '' }] },
+    { clusterId: 'home', authToken: 't', allow: 'home' },
+    { clusterId: 'home', authToken: 't', peers: [{ clusterId: 'm1', url: 'http://h' }], allow: [''] },
+    { clusterId: 'home', authToken: 't', peers: [{ clusterId: 'm1', url: 'http://h' }], allow: ['home'] },
+    {
+      clusterId: 'home',
+      authToken: 't',
+      peers: [{ clusterId: 'm1', url: 'http://h' }],
+      allow: ['x', 'x'],
+    },
+    { clusterId: 'home', authToken: 't' },
+    { clusterId: 'm1', authToken: 't', role: 'mirror', allow: ['home'], peers: [{ clusterId: 'home', url: 'http://h' }] },
+    { clusterId: 'm1', authToken: 't', role: 'mirror' },
+  ];
+  for (const candidate of bad) {
+    assert.throws(() => parseFederationConfig(candidate as FederationConfig), isFederationConfigError);
+  }
+
+  const numericKeys = [
+    'timeoutMs',
+    'quotaPerMinute',
+    'maxAttempts',
+    'dispatchIntervalMs',
+    'antiEntropyIntervalMs',
+    'buckets',
+    'batchSize',
+  ] as const;
+  const bounds: Record<(typeof numericKeys)[number], readonly [number, number]> = {
+    timeoutMs: [1, 600_000],
+    quotaPerMinute: [1, 1_000_000],
+    maxAttempts: [1, 50],
+    dispatchIntervalMs: [5, 600_000],
+    antiEntropyIntervalMs: [5, 600_000],
+    buckets: [1, 256],
+    batchSize: [1, 256],
+  };
+  for (const key of numericKeys) {
+    const [min, max] = bounds[key];
+    for (const value of [min - 1, max + 1, 1.5, String(min)]) {
+      assert.throws(
+        () =>
+          parseFederationConfig({
+            clusterId: 'home',
+            authToken: 't',
+            peers: [{ clusterId: 'm1', url: 'http://h' }],
+            [key]: value,
+          } as FederationConfig),
+        isFederationConfigError,
+      );
+    }
+  }
+});
+
+test('federation error catalog helpers classify codes and statuses', () => {
+  assert.equal(isRetryableFederationCode('E_FEDERATION_UNAVAILABLE'), true);
+  assert.equal(isRetryableFederationCode('E_FEDERATION_QUOTA_EXCEEDED'), true);
+  assert.equal(isRetryableFederationCode('E_FEDERATION_FORBIDDEN'), false);
+  assert.equal(isRetryableFederationCode('E_NOT_LEADER'), false);
+
+  const statuses: readonly (readonly [number, string, number])[] = [
+    [401, 'E_UNAUTHORIZED', 401],
+    [403, 'E_FEDERATION_FORBIDDEN', 403],
+    [404, 'E_NOT_FOUND', 404],
+    [409, 'E_FEDERATION_ENVELOPE_CONFLICT', 409],
+    [422, 'E_FEDERATION_ENVELOPE_INVALID', 422],
+    [400, 'E_FEDERATION_PROTOCOL', 400],
+    [413, 'E_PAYLOAD_TOO_LARGE', 413],
+    [429, 'E_FEDERATION_QUOTA_EXCEEDED', 429],
+    [500, 'E_FEDERATION_UNAVAILABLE', 503],
+    [503, 'E_FEDERATION_UNAVAILABLE', 503],
+    [418, 'E_FEDERATION_BAD_RESPONSE', 422],
+  ];
+  for (const [status, code, expectedStatus] of statuses) {
+    const error = remoteStatusError(status, 'detail');
+    assert.equal(error.code, code);
+    assert.equal(error.status, expectedStatus);
+  }
+
+  assert.equal(sha256Hex('abc').length, 64);
+  assert.notEqual(sha256Hex('abc'), sha256Hex('abd'));
+  assert.equal(valueDigest('abc'), sha256Hex('abc'));
+
+  assert.equal(federationErrorCode(new NovaError('E_NOT_FOUND', 'x')), 'E_NOT_FOUND');
+  assert.equal(federationErrorCode(new Error('boom')), 'E_INTERNAL');
+  assert.equal(federationErrorCode('boom'), 'E_INTERNAL');
+  assert.equal(federationErrorText(new NovaError('E_NOT_FOUND', 'x')), 'E_NOT_FOUND: x');
+  assert.equal(federationErrorText(new Error('boom')), 'E_INTERNAL: boom');
+  assert.equal(federationErrorText('boom'), 'E_INTERNAL: boom');
+
+  assert.equal(isFederationId('home-1'), true);
+  assert.equal(isFederationId(''), false);
+  assert.equal(isFederationId('-home'), false);
+  assert.equal(isFederationId(5), false);
+});
+
+test('immutable envelopes round-trip and reject malformed shapes', () => {
+  const entry: RaftLogEntry = { index: 3, term: 2, command: { op: 'SET', key: 'k', value: 'v' } };
+  const outcome: AppliedOutcome = {
+    ok: true,
+    value: 'v',
+    previous: null,
+    applied: 3,
+    term: 2,
+    duplicate: false,
+  };
+  const set = createEntryEnvelope('home', '1', entry, outcome);
+  assert.equal(set.kind, 'entry');
+  assert.equal(set.op, 'SET');
+  assert.equal(set.version, 3);
+  assert.equal(set.term, 2);
+  assert.equal(set.fencingToken, '2:3');
+  assert.match(set.digest, /^[0-9a-f]{64}$/);
+  assert.deepEqual(parseEnvelope(set), set);
+  assert.equal(envelopeId(set), 'entry:home:1:3');
+
+  const deleteEnvelope = createEntryEnvelope(
+    'home',
+    '1',
+    { index: 4, term: 2, command: { op: 'DELETE', key: 'k' } },
+    { ...outcome, applied: 4, value: null },
+  );
+  assert.equal(deleteEnvelope.op, 'DELETE');
+  assert.equal(deleteEnvelope.key, 'k');
+  assert.equal(deleteEnvelope.value, undefined);
+
+  const casOk = createEntryEnvelope(
+    'home',
+    '1',
+    { index: 5, term: 2, command: { op: 'CAS', key: 'k', expected: 'v', value: 'w' } },
+    { ...outcome, applied: 5, value: 'w' },
+  );
+  assert.equal(casOk.op, 'SET');
+  assert.equal(casOk.value, 'w');
+
+  const casFail = createEntryEnvelope(
+    'home',
+    '1',
+    { index: 6, term: 2, command: { op: 'CAS', key: 'k', expected: 'zzz', value: 'w' } },
+    { ...outcome, ok: false, applied: 6, value: 'v' },
+  );
+  assert.equal(casFail.op, 'NOOP');
+  assert.equal(casFail.key, '');
+  assert.equal(casFail.value, undefined);
+
+  const noop = createEntryEnvelope(
+    'home',
+    '1',
+    { index: 7, term: 2, command: { op: 'NOOP' } },
+    { ...outcome, ok: true, applied: 7, value: null },
+  );
+  assert.equal(noop.op, 'NOOP');
+  assert.deepEqual(parseEnvelope(noop), noop);
+
+  const repairSet = createRepairEnvelope('home', '1', 'SET', 'k', 'v', 9, 2);
+  assert.equal(repairSet.kind, 'repair');
+  assert.equal(repairSet.fencingToken, '2:9');
+  assert.deepEqual(parseEnvelope(repairSet), repairSet);
+  assert.equal(envelopeId(repairSet), `repair:home:1:SET:k:9:${repairSet.digest}`);
+  const repairDelete = createRepairEnvelope('home', '1', 'DELETE', 'k', undefined, 9, 2);
+  assert.equal(repairDelete.op, 'DELETE');
+  assert.equal(repairDelete.value, undefined);
+  assert.deepEqual(parseEnvelope(repairDelete), repairDelete);
+
+  const valid = repairSet as unknown as Record<string, unknown>;
+  const invalid: unknown[] = [
+    null,
+    [],
+    'envelope',
+    { ...valid, extra: true },
+    { ...valid, protocol: 2 },
+    { ...valid, kind: 'other' },
+    { ...valid, origin: '' },
+    { ...valid, origin: 9 },
+    { ...valid, groupId: '-bad' },
+    { ...valid, version: -1 },
+    { ...valid, version: 1.5 },
+    { ...valid, version: '1' },
+    { ...valid, term: -1 },
+    { ...valid, term: 1.5 },
+    { ...valid, term: '1' },
+    { ...valid, fencingToken: '9:1' },
+    { ...valid, op: 'UPSERT' },
+    { ...valid, kind: 'repair', op: 'NOOP', key: '' },
+    { ...noop, key: 'k' },
+    { ...valid, op: 'NOOP', key: 'k', value: undefined },
+    { ...valid, key: '' },
+    { ...valid, key: 'k'.repeat(257) },
+    { ...valid, key: 5 },
+    { ...valid, op: 'SET', value: 5 },
+    { ...valid, op: 'DELETE', value: 'v' },
+    { ...valid, digest: 'xyz' },
+    { ...valid, digest: 5 },
+    { ...valid, value: 'tampered' },
+  ];
+  for (const candidate of invalid) {
+    assert.throws(() => parseEnvelope(candidate), isNova('E_FEDERATION_ENVELOPE_INVALID'));
+  }
+  const noopWithValue = { ...noop, value: 'x' } as unknown;
+  assert.throws(() => parseEnvelope(noopWithValue), isNova('E_FEDERATION_ENVELOPE_INVALID'));
+});
+
+test('bucket digests, key listings and quota windows are deterministic', () => {
+  assert.equal(bucketForKey('k', 1), 0);
+  assert.ok(bucketForKey('', 4) >= 0 && bucketForKey('', 4) < 4);
+  for (const key of ['a', 'alpha', 'beta', 'gamma', 'delta']) {
+    const bucket = bucketForKey(key, 8);
+    assert.ok(bucket >= 0 && bucket < 8);
+    assert.equal(bucketForKey(key, 8), bucket);
+  }
+  assert.equal(bucketForKey('a', 1), 0);
+
+  const empty = bucketDigests({}, 4);
+  assert.equal(empty.buckets.length, 4);
+  assert.equal(new Set(empty.buckets).size, 1);
+  assert.equal(empty.digest.length, 64);
+
+  const forward = bucketDigests({ b: '2', a: '1' }, 4);
+  const reverse = bucketDigests({ a: '1', b: '2' }, 4);
+  assert.deepEqual(forward, reverse);
+  const changed = bucketDigests({ a: '1', b: '3' }, 4);
+  assert.notEqual(changed.digest, forward.digest);
+
+  const keys = collectBucketKeys({ b: '2', a: '1', c: '3' }, 2, [0, 1]);
+  assert.deepEqual(keys.map((entry) => entry.key), ['a', 'b', 'c']);
+  const onlyA = collectBucketKeys({ b: '2', a: '1' }, 8, [bucketForKey('a', 8)]);
+  assert.deepEqual(
+    onlyA.map((entry) => entry.key),
+    bucketForKey('b', 8) === bucketForKey('a', 8) ? ['a', 'b'] : ['a'],
+  );
+  assert.deepEqual(collectBucketKeys({ a: '1' }, 4, []), []);
+
+  assert.deepEqual(bucketsDiffering(['a', 'b', 'c'], ['a', 'x', 'c']), [1]);
+  assert.deepEqual(bucketsDiffering(['a'], ['a']), []);
+  assert.throws(() => bucketsDiffering(['a'], ['a', 'b']), isNova('E_FEDERATION_BUCKET_MISMATCH'));
+
+  assert.deepEqual(pruneQuotaWindow([100, 200], 250, 100), [200]);
+  assert.deepEqual(pruneQuotaWindow([100], 200, 100), []);
+  assert.deepEqual(pruneQuotaWindow([], 200), []);
+  assert.deepEqual(pruneQuotaWindow([150], 200), [150]);
+});
+
+test('federation result parsers validate peer reply shapes', () => {
+  const ingest = {
+    origin: 'home',
+    applied: 1,
+    duplicates: 0,
+    stale: 0,
+    results: [{ id: 'entry:home:1:1', outcome: 'applied' }],
+  };
+  assert.deepEqual(parseIngestResult(ingest), ingest);
+  assert.throws(() => parseIngestResult(null), isNova('E_FEDERATION_BAD_RESPONSE'));
+  const badIngest: unknown[] = [
+    { ...ingest, extra: 1 },
+    { ...ingest, origin: '' },
+    { ...ingest, applied: -1 },
+    { ...ingest, applied: 1.5 },
+    { ...ingest, duplicates: '0' },
+    { ...ingest, stale: -1 },
+    { ...ingest, results: 'none' },
+    { ...ingest, results: [null] },
+    { ...ingest, results: [{ id: 'x', outcome: 'applied', extra: 1 }] },
+    { ...ingest, results: [{ id: '', outcome: 'applied' }] },
+    { ...ingest, results: [{ id: 'x', outcome: 'other' }] },
+  ];
+  for (const candidate of badIngest) {
+    assert.throws(() => parseIngestResult(candidate), isNova('E_FEDERATION_BAD_RESPONSE'));
+  }
+  const reply = parseIngestResult(ingest);
+  assert.doesNotThrow(() => validateIngestReply(reply, 'home', new Set(['entry:home:1:1'])));
+  assert.throws(
+    () => validateIngestReply(reply, 'other', new Set(['entry:home:1:1'])),
+    isNova('E_FEDERATION_BAD_RESPONSE'),
+  );
+  assert.throws(
+    () => validateIngestReply(reply, 'home', new Set(['entry:home:1:2'])),
+    isNova('E_FEDERATION_BAD_RESPONSE'),
+  );
+
+  const digestHash = sha256Hex('bucket');
+  const group = {
+    groupId: '1',
+    commitIndex: 4,
+    appliedIndex: 4,
+    bucketCount: 2,
+    digest: digestHash,
+    buckets: [digestHash, digestHash],
+  };
+  const digest = { origin: 'm1', groups: [group] };
+  assert.deepEqual(parseDigestResult(digest), digest);
+  const badDigest: unknown[] = [
+    null,
+    { ...digest, extra: 1 },
+    { ...digest, origin: '-x' },
+    { ...digest, groups: {} },
+    { ...digest, groups: [null] },
+    { ...digest, groups: [{ ...group, extra: 1 }] },
+    { ...digest, groups: [{ ...group, groupId: '' }] },
+    { ...digest, groups: [{ ...group, commitIndex: -1 }] },
+    { ...digest, groups: [{ ...group, appliedIndex: '4' }] },
+    { ...digest, groups: [{ ...group, bucketCount: 0 }] },
+    { ...digest, groups: [{ ...group, bucketCount: 257 }] },
+    { ...digest, groups: [{ ...group, digest: 'short' }] },
+    { ...digest, groups: [{ ...group, buckets: [] }] },
+    { ...digest, groups: [{ ...group, buckets: [digestHash, 'bad'] }] },
+  ];
+  for (const candidate of badDigest) {
+    assert.throws(() => parseDigestResult(candidate), isNova('E_FEDERATION_BAD_RESPONSE'));
+  }
+  const parsedDigest = parseDigestResult(digest);
+  const matched = matchGroupDigests(parsedDigest, 'm1', ['1']);
+  assert.equal(matched.get('1')?.groupId, '1');
+  assert.throws(() => matchGroupDigests(parsedDigest, 'other', ['1']), isNova('E_FEDERATION_BAD_RESPONSE'));
+  assert.throws(() => matchGroupDigests(parsedDigest, 'm1', ['2']), isNova('E_FEDERATION_BAD_RESPONSE'));
+  assert.throws(() => matchGroupDigests(parsedDigest, 'm1', ['1', '2']), isNova('E_FEDERATION_BAD_RESPONSE'));
+  const duplicateGroups = parseDigestResult({ origin: 'm1', groups: [group, group] });
+  assert.throws(() => matchGroupDigests(duplicateGroups, 'm1', ['1']), isNova('E_FEDERATION_BAD_RESPONSE'));
+
+  const bucketKeys = {
+    origin: 'm1',
+    groupId: '1',
+    bucketCount: 2,
+    keys: [{ key: 'k', digest: digestHash }],
+  };
+  assert.deepEqual(parseBucketKeysResult(bucketKeys), bucketKeys);
+  const badBucketKeys: unknown[] = [
+    null,
+    { ...bucketKeys, extra: 1 },
+    { ...bucketKeys, origin: '' },
+    { ...bucketKeys, groupId: '' },
+    { ...bucketKeys, bucketCount: 0 },
+    { ...bucketKeys, bucketCount: 257 },
+    { ...bucketKeys, keys: 'none' },
+    { ...bucketKeys, keys: [null] },
+    { ...bucketKeys, keys: [{ key: 'k', digest: digestHash, extra: 1 }] },
+    { ...bucketKeys, keys: [{ key: '', digest: digestHash }] },
+    { ...bucketKeys, keys: [{ key: 'k'.repeat(257), digest: digestHash }] },
+    { ...bucketKeys, keys: [{ key: 'k', digest: 'bad' }] },
+  ];
+  for (const candidate of badBucketKeys) {
+    assert.throws(() => parseBucketKeysResult(candidate), isNova('E_FEDERATION_BAD_RESPONSE'));
+  }
+  const parsedBuckets = parseBucketKeysResult(bucketKeys);
+  assert.doesNotThrow(() => validateBucketKeysReply(parsedBuckets, 'm1', '1', 2));
+  assert.throws(
+    () => validateBucketKeysReply(parsedBuckets, 'other', '1', 2),
+    isNova('E_FEDERATION_BAD_RESPONSE'),
+  );
+  assert.throws(
+    () => validateBucketKeysReply(parsedBuckets, 'm1', '2', 2),
+    isNova('E_FEDERATION_BAD_RESPONSE'),
+  );
+  assert.throws(
+    () => validateBucketKeysReply(parsedBuckets, 'm1', '1', 4),
+    isNova('E_FEDERATION_BUCKET_MISMATCH'),
+  );
+});
+
+test('computeRepairs emits minimal SET and DELETE envelopes', () => {
+  const local = stateOf({ a: '1', b: '2' });
+  assert.deepEqual(computeRepairs('home', '1', local, 1, [], []), []);
+  assert.deepEqual(
+    computeRepairs('home', '1', stateOf({}), 1, [0], []),
+    [],
+  );
+  const repairList = computeRepairs('home', '1', local, 1, [0], [
+    { key: 'a', digest: valueDigest('1') },
+    { key: 'b', digest: valueDigest('2') },
+  ]);
+  assert.deepEqual(repairList, []);
+
+  const differing = computeRepairs('home', '1', local, 1, [0], [
+    { key: 'a', digest: valueDigest('1') },
+    { key: 'b', digest: valueDigest('old') },
+    { key: 'stray', digest: valueDigest('x') },
+  ]);
+  assert.equal(differing.length, 2);
+  const setRepair = differing.find((envelope) => envelope.op === 'SET');
+  const deleteRepair = differing.find((envelope) => envelope.op === 'DELETE');
+  assert.equal(setRepair?.key, 'b');
+  assert.equal(setRepair?.value, '2');
+  assert.equal(setRepair?.kind, 'repair');
+  assert.equal(setRepair?.version, 5);
+  assert.equal(setRepair?.term, 2);
+  assert.equal(deleteRepair?.key, 'stray');
+  assert.equal(deleteRepair?.value, undefined);
+  assert.ok(differing.every((envelope) => parseEnvelope(envelope).digest === envelope.digest));
+  assert.deepEqual(
+    computeRepairs('home', '1', stateOf({}), 1, [0], [{ key: 'onlyRemote', digest: valueDigest('z') }]).map(
+      (envelope) => [envelope.op, envelope.key, envelope.version],
+    ),
+    [['DELETE', 'onlyRemote', 5]],
+  );
+});
+
+test('outbox and inbox stores persist atomically and reject corruption', () => {
+  const dir = tempDir('novadb-fed-store-');
+  try {
+    assert.throws(() => new FederationOutboxStore(dir, '-bad'), isStoreError);
+    const outbox = new FederationOutboxStore(dir, 'm1');
+    const empty = outbox.load();
+    assert.deepEqual(empty, emptyOutboxLinkState('m1'));
+    const envelope = entryEnvelope('SET', 1, 1, 'k', 'v');
+    const repair = createRepairEnvelope('home', '1', 'DELETE', 'k', undefined, 2, 1);
+    const state = {
+      ...empty,
+      cursors: { '1': 2 },
+      pending: [envelope, repair],
+      deadLetters: [{ envelope, reason: 'E_FEDERATION_UNAVAILABLE: down', attempts: 2 }],
+      attempts: 1,
+      delivered: 3,
+      duplicates: 1,
+      repaired: 2,
+      deadLettered: 1,
+      rounds: 4,
+      lastError: 'E_FEDERATION_UNAVAILABLE: down',
+    };
+    outbox.save(state);
+    assert.deepEqual(outbox.load(), state);
+    assert.ok(readFileSync(join(dir, 'm1.outbox.json'), 'utf8').endsWith('\n'));
+
+    const badStates: unknown[] = [
+      null,
+      { ...state, formatVersion: 2 },
+      { ...state, peerId: 'm2' },
+      { ...state, cursors: [] },
+      { ...state, cursors: { '1': -1 } },
+      { ...state, cursors: { '-bad': 1 } },
+      { ...state, pending: 'none' },
+      { ...state, pending: [{ bad: true }] },
+      { ...state, deadLetters: 'none' },
+      { ...state, deadLetters: [null] },
+      { ...state, deadLetters: [{ envelope: { bad: true }, reason: 'x', attempts: 1 }] },
+      { ...state, deadLetters: [{ envelope, reason: '', attempts: 1 }] },
+      { ...state, deadLetters: [{ envelope, reason: 'x', attempts: -1 }] },
+      { ...state, attempts: -1 },
+      { ...state, delivered: '3' },
+      { ...state, duplicates: -1 },
+      { ...state, repaired: 1.5 },
+      { ...state, deadLettered: -1 },
+      { ...state, rounds: -1 },
+      { ...state, lastError: 5 },
+    ];
+    for (const candidate of badStates) {
+      assert.throws(() => parseOutboxLinkState(candidate, 'm1'), isStoreError);
+    }
+    writeFileSync(join(dir, 'm1.outbox.json'), '{not json', 'utf8');
+    assert.throws(() => outbox.load(), isStoreError);
+
+    const inbox = new FederationInboxStore(dir);
+    assert.deepEqual(inbox.load(), emptyInboxState());
+    const inboxState = {
+      formatVersion: 1 as const,
+      entries: { 'entry:home:1:1': { digest: sha256Hex('x'), status: 'applied' as const } },
+      keyVersions: { 'home:1:k': 1 },
+      applied: 1,
+      duplicates: 0,
+      stale: 0,
+      origins: { home: 1 },
+    };
+    inbox.save(inboxState);
+    assert.deepEqual(inbox.load(), inboxState);
+
+    const badInbox: unknown[] = [
+      null,
+      { ...inboxState, formatVersion: 2 },
+      { ...inboxState, entries: [] },
+      { ...inboxState, entries: { a: null } },
+      { ...inboxState, entries: { a: { digest: 1, status: 'applied' } } },
+      { ...inboxState, entries: { a: { digest: 'x', status: 'other' } } },
+      { ...inboxState, keyVersions: [] },
+      { ...inboxState, keyVersions: { k: -1 } },
+      { ...inboxState, origins: [] },
+      { ...inboxState, origins: { '-bad': 1 } },
+      { ...inboxState, origins: { home: -1 } },
+      { ...inboxState, applied: -1 },
+      { ...inboxState, duplicates: -1 },
+      { ...inboxState, stale: '0' },
+    ];
+    for (const candidate of badInbox) {
+      assert.throws(() => parseInboxState(candidate), isStoreError);
+    }
+    writeFileSync(join(dir, 'inbox.json'), '{bad', 'utf8');
+    assert.throws(() => inbox.load(), isStoreError);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -28,6 +28,24 @@ export type {
   ClusterRole,
 } from './core/cluster.ts';
 export type {
+  FederationBucketKeysResult,
+  FederationConfig,
+  FederationDigestResult,
+  FederationEnvelope,
+  FederationEnvelopeKind,
+  FederationEnvelopeResult,
+  FederationGroupDigest,
+  FederationIngestResult,
+  FederationKeyDigest,
+  FederationOp,
+  FederationPeerConfig,
+  FederationPeerStatus,
+  FederationPeerSyncSummary,
+  FederationRole,
+  FederationStatus,
+  FederationSyncSummary,
+} from './core/federation.ts';
+export type {
   ClusterGroup,
   ClusterNode,
   ClusterSnapshot,

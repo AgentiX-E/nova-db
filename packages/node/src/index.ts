@@ -6,6 +6,24 @@ export { WalWriter, WalCorruptionError, crc32, decodeFrames, encodeFrame, readWa
 export { createNovaServer, type NovaServer } from './http/server.ts';
 export { Router, type RouteMatch, type RouteMiss } from './http/router.ts';
 export {
+  FederationRuntime,
+  FederationConfigError,
+  FederationInboxStore,
+  FederationOutboxStore,
+  FederationStoreError,
+  bucketForKey,
+  bucketDigests,
+  createEntryEnvelope,
+  createRepairEnvelope,
+  envelopeId,
+  parseEnvelope,
+  parseFederationConfig,
+  type FederationDispatchSummary,
+  type FederationReconcileSummary,
+  type FederationRuntimeOptions,
+  type ResolvedFederationConfig,
+} from './cluster/index.ts';
+export {
   ClusterNode,
   ClusterConfigError,
   ClusterFrameDecoder,

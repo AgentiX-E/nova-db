@@ -112,6 +112,47 @@ transport.
   `E_QUORUM_UNCONFIRMED`. Cross-group atomic coordination remains unavailable and answers
   `E_CROSS_GROUP_ATOMIC_DISABLED`.
 
+### 3.5 Multi-cluster federation runtime
+
+A second federation layer links independent single-cluster runtimes. A cluster declares a
+`federation` block with a `clusterId`, a dedicated bearer `authToken`, a `role` (`home` or
+`mirror`), optional outbound `peers`, an `allow` list of admitted origins, a request
+`timeoutMs`, a per-origin sliding-window `quotaPerMinute`, `maxAttempts`, dispatch and
+anti-entropy intervals, a Merkle `buckets` count and a dispatch `batchSize`.
+
+- **Immutable reference envelopes.** Every committed log entry becomes a content-addressed
+  envelope `{protocol: 1, kind, origin, groupId, version, term, fencingToken, op, key,
+  value?, digest}` where `digest` is the SHA-256 of the canonical body and `fencingToken`
+  is `<term>:<version>`. `SET`, `DELETE`, successful `CAS` (as `SET`) and `NOOP` entries are
+  mirrored; failed `CAS` becomes `NOOP`. Repair envelopes use the same shape with
+  `kind: "repair"` and an explicit authority version. Envelope identity is stable across
+  retries: `entry:<origin>:<group>:<version>` or a digest-qualified repair id.
+- **Durable outbox and idempotent inbox.** A home cluster appends every envelope per peer in
+  a cursor-tracked outbox persisted atomically; dispatch sends bounded batches, totals
+  applied/duplicate outcomes, and retries only classified retryable failures until
+  `maxAttempts`, after which batches become dead letters that an explicit retry route can
+  requeue. A mirror admits only allow-listed origins and persists an inbox ledger recording
+  `applying` or `applied` per envelope plus the latest authority version per key. Replays of
+  an applied envelope are duplicates; older versions are stale; conflicting digests for an
+  existing identity fail with `E_FEDERATION_ENVELOPE_CONFLICT`. A repair identity that was
+  applied before is re-applied when the mirror value has drifted again.
+- **Merkle bucket anti-entropy.** Each group digest partitions keys into deterministic
+  FNV-1a buckets and hashes canonical `[key, value]` pairs per bucket and the bucket list.
+  Reconciliation snapshots local state, compares bucket digests with the mirror, fetches key
+  digests only for differing buckets and pushes the minimal SET/DELETE repair envelopes.
+  Outbound dispatch is serialized and drained before comparison so repairs never overtake
+  in-flight committed entries. A repair that already matches mirror state is idempotent; a
+  later drift is repaired again without unbounded writes.
+- **Control bridge and admission.** `/federation/*` routes authenticate with the federation
+  bearer token and require `x-novadb-federation: 1`, independent of the node bearer token.
+  Unknown origins fail with `E_FEDERATION_FORBIDDEN`, malformed bodies with
+  `E_FEDERATION_PROTOCOL`, invalid envelope digests with `E_FEDERATION_ENVELOPE_INVALID`,
+  quota exhaustion with `429 E_FEDERATION_QUOTA_EXCEEDED` and `Retry-After`, and peer or
+  gateway faults with named `E_FEDERATION_UNAVAILABLE` or `E_FEDERATION_BAD_RESPONSE`
+  codes. Mirrors refuse local writes on `POST /kv/{groupId}` with
+  `E_FEDERATION_READ_ONLY`. The configured federation capability is advertised as
+  `federation`, and `GET /cluster?include=federation` reports allow list, timeout and quota.
+
 ## 4. Data model
 
 Five user-facing concepts cover the entire API:
@@ -213,7 +254,7 @@ All topologies use the same public contract; no path encodes the topology.
 |---|---|
 | Single node | One process hosting control plane, data plane, and local groups; intended for development and edge |
 | Cluster | Three or more nodes; Multi-Raft groups with quorum commit, fencing, snapshots and real-TCP transport (single-cluster runtime implemented) |
-| Federated | Two or more clusters linked by asynchronous mirroring with explicit position tracking (design only) |
+| Federated | Two or more clusters linked by asynchronous home-to-mirror federation with immutable envelopes, durable outboxes, idempotent inboxes and Merkle-bucket anti-entropy repair (runtime implemented) |
 
 Container images and Helm charts are **not** supported and no installable packaging is
 published yet. The first supported distribution will be npm packages for the Node runtime.

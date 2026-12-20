@@ -1,0 +1,126 @@
+/** Multi-cluster federation contracts shared by the cluster runtime and gateways. */
+
+export type FederationRole = 'home' | 'mirror';
+export type FederationEnvelopeKind = 'entry' | 'repair';
+export type FederationOp = 'SET' | 'DELETE' | 'NOOP';
+
+export interface FederationPeerConfig {
+  readonly clusterId: string;
+  readonly url: string;
+  readonly authToken?: string;
+}
+
+export interface FederationConfig {
+  readonly clusterId: string;
+  readonly authToken: string;
+  readonly role?: FederationRole;
+  readonly peers?: readonly FederationPeerConfig[];
+  readonly allow?: readonly string[];
+  readonly timeoutMs?: number;
+  readonly quotaPerMinute?: number;
+  readonly maxAttempts?: number;
+  readonly dispatchIntervalMs?: number;
+  readonly antiEntropyIntervalMs?: number;
+  readonly buckets?: number;
+  readonly batchSize?: number;
+}
+
+export interface FederationEnvelope {
+  readonly protocol: 1;
+  readonly kind: FederationEnvelopeKind;
+  readonly origin: string;
+  readonly groupId: string;
+  readonly version: number;
+  readonly term: number;
+  readonly fencingToken: string;
+  readonly op: FederationOp;
+  readonly key: string;
+  readonly value?: string;
+  readonly digest: string;
+}
+
+export interface FederationEnvelopeResult {
+  readonly id: string;
+  readonly outcome: 'applied' | 'duplicate' | 'stale';
+}
+
+export interface FederationIngestResult {
+  readonly origin: string;
+  readonly applied: number;
+  readonly duplicates: number;
+  readonly stale: number;
+  readonly results: readonly FederationEnvelopeResult[];
+}
+
+export interface FederationGroupDigest {
+  readonly groupId: string;
+  readonly commitIndex: number;
+  readonly appliedIndex: number;
+  readonly bucketCount: number;
+  readonly digest: string;
+  readonly buckets: readonly string[];
+}
+
+export interface FederationDigestResult {
+  readonly origin: string;
+  readonly groups: readonly FederationGroupDigest[];
+}
+
+export interface FederationKeyDigest {
+  readonly key: string;
+  readonly digest: string;
+}
+
+export interface FederationBucketKeysResult {
+  readonly origin: string;
+  readonly groupId: string;
+  readonly bucketCount: number;
+  readonly keys: readonly FederationKeyDigest[];
+}
+
+export interface FederationPeerStatus {
+  readonly clusterId: string;
+  readonly url: string;
+  readonly pending: number;
+  readonly deadLetters: number;
+  readonly delivered: number;
+  readonly duplicates: number;
+  readonly repaired: number;
+  readonly rounds: number;
+  readonly lastError: string | null;
+}
+
+export interface FederationStatus {
+  readonly clusterId: string;
+  readonly role: FederationRole;
+  readonly bucketCount: number;
+  readonly allow: readonly string[];
+  readonly timeoutMs: number;
+  readonly quotaPerMinute: number;
+  readonly peers: readonly FederationPeerStatus[];
+  readonly inbox: {
+    readonly applied: number;
+    readonly duplicates: number;
+    readonly stale: number;
+  };
+}
+
+export interface FederationPeerSyncSummary {
+  readonly clusterId: string;
+  readonly dispatched: number;
+  readonly delivered: number;
+  readonly deadLettered: number;
+  readonly pending: number;
+  readonly deadLetters: number;
+  readonly repairsPushed: number;
+  readonly bucketsCompared: number;
+  readonly bucketsDiffering: number;
+  readonly converged: boolean;
+  readonly lastError: string | null;
+}
+
+export interface FederationSyncSummary {
+  readonly clusterId: string;
+  readonly role: FederationRole;
+  readonly peers: readonly FederationPeerSyncSummary[];
+}
