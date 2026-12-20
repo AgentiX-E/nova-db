@@ -108,6 +108,12 @@ Authorization uses a closed tenancy vocabulary: host extensions inject resource 
 carries the digest of the previous entry. Hosts may inject custom policies, but the
 platform vocabulary cannot be extended by tenants.
 
+The single-node implementation realizes the governance model end to end: each tenant carries
+a monotonic governance epoch that stamps every role, binding, quota and grant change; roles
+and bindings are content-addressed; quotas form a subtree bounded by the tenant root; and
+both a tenant chain and a platform chain hash-link every governance mutation. Data-plane
+routes consult the tenant record and refuse suspended, archiving or deleted tenants by name.
+
 ## 6. Unified AI extension
 
 The AI extension is a first-class kernel projection, not a sidecar service. It unifies

@@ -31,6 +31,31 @@ export type {
   ViewUsage,
 } from './core/control.ts';
 export type {
+  QueryFreshness,
+  QueryLang,
+  QueryPerGroupWatermark,
+  QueryResponse,
+  QueryScope,
+  QueryWatermark,
+} from './core/query.ts';
+export type {
+  AuditChainPosition,
+  AuditEntry,
+  BindingRecord,
+  BindingSelector,
+  ErasureReceipt,
+  ManifestInterval,
+  ManifestKind,
+  ManifestRecord,
+  QuotaLimits,
+  QuotaScopeRecord,
+  RoleRecord,
+  SupportGrantRecord,
+  TenantCeiling,
+  TenantRecord,
+  TenantState,
+} from './core/tenancy.ts';
+export type {
   AnalyticsPolicy,
   BatchMutation,
   BatchWriteResult,

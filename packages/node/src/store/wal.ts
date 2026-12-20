@@ -8,7 +8,20 @@ import {
   writeSync,
 } from 'node:fs';
 import { dirname } from 'node:path';
-import type { ItemKey, JobRecord, JsonValue, TableDefinition, ViewRecord } from '@agentix-e/novadb-specs';
+import type {
+  AuditEntry,
+  BindingRecord,
+  ItemKey,
+  JobRecord,
+  JsonValue,
+  ManifestRecord,
+  QuotaScopeRecord,
+  RoleRecord,
+  SupportGrantRecord,
+  TableDefinition,
+  TenantRecord,
+  ViewRecord,
+} from '@agentix-e/novadb-specs';
 
 const FRAME_HEADER_BYTES = 8;
 const MAX_FRAME_BYTES = 64 * 1024 * 1024;
@@ -32,7 +45,20 @@ export type Mutation =
   | { readonly type: 'UPDATE_TABLE'; readonly table: TableDefinition }
   | { readonly type: 'PUT_VIEW'; readonly view: ViewRecord }
   | { readonly type: 'DELETE_VIEW'; readonly name: string }
-  | { readonly type: 'PUT_JOB'; readonly job: JobRecord };
+  | { readonly type: 'PUT_JOB'; readonly job: JobRecord }
+  | {
+      readonly type: 'PUT_TENANT';
+      readonly tenant: TenantRecord;
+      readonly admins: readonly string[];
+    }
+  | { readonly type: 'PUT_ROLE'; readonly tenantId: string; readonly role: RoleRecord }
+  | { readonly type: 'DELETE_ROLE'; readonly tenantId: string; readonly roleId: string }
+  | { readonly type: 'PUT_BINDING'; readonly tenantId: string; readonly binding: BindingRecord }
+  | { readonly type: 'DELETE_BINDING'; readonly tenantId: string; readonly bindingId: string }
+  | { readonly type: 'PUT_QUOTA'; readonly tenantId: string; readonly quota: QuotaScopeRecord }
+  | { readonly type: 'APPEND_AUDIT'; readonly entry: AuditEntry }
+  | { readonly type: 'PUT_GRANT'; readonly grant: SupportGrantRecord }
+  | { readonly type: 'PUT_MANIFEST'; readonly manifest: ManifestRecord };
 
 export interface IdempotencyRecord {
   readonly scope: string;

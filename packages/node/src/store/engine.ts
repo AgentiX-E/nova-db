@@ -9,17 +9,29 @@ import {
 import { join } from 'node:path';
 import type {
   AnalyticsPolicy,
+  AuditChainPosition,
+  AuditEntry,
   BatchMutation,
   BatchWriteResult,
+  BindingRecord,
+  BindingSelector,
   ItemKey,
   JobKind,
   JobRecord,
   JobState,
   JsonValue,
   KeySchema,
+  ManifestRecord,
+  QuotaLimits,
+  QuotaScopeRecord,
+  RoleRecord,
   StoredItem,
+  SupportGrantRecord,
   TableDefinition,
   TableSummary,
+  TenantCeiling,
+  TenantRecord,
+  TenantState,
   TransactionResult,
   ViewRecord,
   ViewUsage,
@@ -29,6 +41,27 @@ import { canonicalJson, mergePatch, isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
 import { type Mutation, type WalRecord, WalWriter, readWalFile } from './wal.ts';
 import { normalizeView } from './view.ts';
+import { tableManifest } from './manifest.ts';
+import { executeQuery, type QueryExecution } from './query.ts';
+import {
+  DELEGABLE_OPERATIONS,
+  RESERVED_ROLES,
+  canonicalBindingId,
+  isPlatformPrincipal,
+  makeAuditEntry,
+  normalizeQuotaScope,
+  parseBindingBody,
+  parseGrantBody,
+  parsePrincipal,
+  parseQuotaLimits,
+  parseRoleBody,
+  parseRoleId,
+  parseTenantCreate,
+  parseTenantPatch,
+  supportGrantId,
+  transitionTenant,
+  validateDelegableOperations,
+} from './tenancy.ts';
 
 const NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const FIELD_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
@@ -180,6 +213,41 @@ interface TableState {
   readonly entries: Map<string, Entry>;
 }
 
+interface TenantCell {
+  readonly record: TenantRecord;
+  readonly admins: Set<string>;
+  readonly roles: Map<string, RoleRecord>;
+  readonly bindings: Map<string, BindingRecord>;
+  readonly quotas: Map<string, QuotaScopeRecord>;
+}
+
+const BLOCKED_TENANT_STATES: Readonly<Record<TenantState, 'E_TENANT_TOMBSTONED' | 'E_TENANT_SUSPENDED' | null>> = {
+  ACTIVE: null,
+  SUSPENDED: 'E_TENANT_SUSPENDED',
+  ARCHIVING: 'E_TENANT_SUSPENDED',
+  DELETED: 'E_TENANT_TOMBSTONED',
+};
+
+function reservedRoles(): Map<string, RoleRecord> {
+  const roles = new Map<string, RoleRecord>();
+  for (const [roleId, operations] of Object.entries(RESERVED_ROLES)) {
+    roles.set(roleId, { roleId, operations, attributes: {}, reserved: true, epoch: 0 });
+  }
+  return roles;
+}
+
+/** Result of a tenant administration mutation: governance epoch and duplicate flag. */
+export interface TenantMutationResult {
+  readonly results: Readonly<Record<string, unknown>>;
+  readonly epoch: number;
+  readonly duplicate: boolean;
+}
+
+export interface ManifestPage {
+  readonly manifests: readonly ManifestRecord[];
+  readonly nextCursor: string | null;
+}
+
 interface PreparedTable {
   readonly name: string;
   readonly key: KeySchema;
@@ -272,9 +340,14 @@ export class Engine {
   readonly #tables = new Map<string, TableState>();
   readonly #views = new Map<string, ViewRecord>();
   readonly #jobs = new Map<string, JobRecord>();
+  readonly #tenants = new Map<string, TenantCell>();
+  readonly #grants = new Map<string, SupportGrantRecord>();
+  readonly #audit = new Map<string, AuditEntry[]>();
+  readonly #manifests = new Map<string, ManifestRecord>();
   readonly #idempotency = new Map<string, IdempotencyEntry>();
   readonly #epoch: string;
   #lsn = 0;
+  #governanceEpoch = 0;
 
   private constructor(options: EngineOptions, epoch: string, wal: WalWriter, records: readonly WalRecord[]) {
     this.#dataDir = options.dataDir;
@@ -330,6 +403,18 @@ export class Engine {
     return this.#jobs.size;
   }
 
+  get tenantCount(): number {
+    return this.#tenants.size;
+  }
+
+  get manifestCount(): number {
+    return this.#manifests.size;
+  }
+
+  get governanceEpoch(): number {
+    return this.#governanceEpoch;
+  }
+
   get walBytes(): number {
     return statSync(this.#wal.filePath).size;
   }
@@ -345,7 +430,14 @@ export class Engine {
         throw new NovaError('E_TABLE_ALREADY_EXISTS', `table ${prepared.name} already exists`);
       }
       const table = this.#tableDefinition(prepared, lsn);
-      return { mutations: [{ type: 'CREATE_TABLE', table }], result: { table } };
+      const manifest = tableManifest(table, lsn, null, Date.now());
+      return {
+        mutations: [
+          { type: 'CREATE_TABLE', table },
+          { type: 'PUT_MANIFEST', manifest },
+        ],
+        result: { table },
+      };
     });
   }
 
@@ -367,10 +459,12 @@ export class Engine {
         { tableName: table.name },
         { table: table.name },
       );
+      const manifest = tableManifest(table, lsn, job.jobId, Date.now());
       return {
         mutations: [
           { type: 'CREATE_TABLE', table },
           { type: 'PUT_JOB', job },
+          { type: 'PUT_MANIFEST', manifest },
         ],
         result: { job },
       };
@@ -498,6 +592,9 @@ export class Engine {
         mutations.push({ type: 'UPDATE_TABLE', table });
       }
       if (backfill === undefined) {
+        if (changed) {
+          mutations.push({ type: 'PUT_MANIFEST', manifest: tableManifest(table, lsn, null, Date.now()) });
+        }
         const result: UpdateTableOutcome = { table };
         return { mutations, result };
       }
@@ -510,6 +607,9 @@ export class Engine {
         { table: tableName, scanned: counts.scanned, matched: counts.matched, fromLsn: backfill.fromLsn, toLsn: backfill.toLsn },
       );
       mutations.push({ type: 'PUT_JOB', job });
+      if (changed) {
+        mutations.push({ type: 'PUT_MANIFEST', manifest: tableManifest(table, lsn, job.jobId, Date.now()) });
+      }
       const result: UpdateTableOutcome = { table, job };
       return { mutations, result };
     });
@@ -564,6 +664,680 @@ export class Engine {
       jobId,
       state: job.state,
     });
+  }
+
+  query(body: unknown): QueryExecution {
+    return executeQuery(body, {
+      lsn: this.#lsn,
+      epoch: this.#epoch,
+      defaultPageSize: this.#limits.defaultPageSize,
+      maxPageSize: this.#limits.maxPageSize,
+      rowsOf: (table) => this.#sortedItems(table),
+      hasManifest: (manifestId) => this.#manifests.has(manifestId),
+    });
+  }
+
+  listManifests(limitInput: number | undefined, cursor?: string): ManifestPage {
+    const limit = this.#resolveLimit(limitInput);
+    let after: { lsn: number; id: string } | null = null;
+    if (cursor !== undefined) {
+      const parsed = decodeCursor(cursor, 'manifests');
+      if (parsed.epoch !== this.#epoch) {
+        throw new NovaError('E_EPOCH_FENCED', 'manifests cursor belongs to a fenced epoch');
+      }
+      if (typeof parsed.afterLsn !== 'number' || typeof parsed.afterId !== 'string') {
+        throw new NovaError('E_VALIDATION_FAILED', 'manifests cursor is malformed');
+      }
+      after = { lsn: parsed.afterLsn, id: parsed.afterId };
+    }
+    const all = [...this.#manifests.values()].sort((a, b) => {
+      if (a.sealLsn !== b.sealLsn) return a.sealLsn - b.sealLsn;
+      return a.manifestId < b.manifestId ? -1 : 1;
+    });
+    const filtered = all.filter(
+      (manifest) =>
+        after === null ||
+        manifest.sealLsn > after.lsn ||
+        (manifest.sealLsn === after.lsn && manifest.manifestId > after.id),
+    );
+    const page = filtered.slice(0, limit);
+    const last = page.at(-1);
+    const nextCursor =
+      filtered.length > limit && last !== undefined
+        ? encodeCursor({ v: 1, epoch: this.#epoch, afterLsn: last.sealLsn, afterId: last.manifestId })
+        : null;
+    return { manifests: page, nextCursor };
+  }
+
+  getManifest(manifestId: string): ManifestRecord {
+    const manifest = this.#manifests.get(manifestId);
+    if (manifest === undefined) {
+      throw new NovaError('E_MANIFEST_NOT_FOUND', `manifest ${manifestId} does not exist`);
+    }
+    return manifest;
+  }
+
+  createTenant(body: unknown, actor: string, idem?: IdempotencyContext): TenantMutationResult {
+    this.#assertSuper(actor);
+    const input = parseTenantCreate(body);
+    const effectiveIdem: IdempotencyContext | undefined =
+      input.opId === undefined
+        ? idem
+        : {
+            scope: 'tenancy:create',
+            key: input.opId,
+            digest: canonicalJson({
+              tenantId: input.tenantId,
+              displayName: input.displayName,
+              quota: input.quota,
+              ceiling: input.ceiling,
+            }),
+          };
+    const outcome = this.#commit(effectiveIdem, (lsn) => {
+      const existing = this.#tenants.get(input.tenantId);
+      if (existing !== undefined) {
+        if (existing.record.state === 'DELETED') {
+          throw new NovaError('E_TENANT_TOMBSTONED', `tenant ${input.tenantId} is tombstoned`);
+        }
+        throw new NovaError('E_TENANT_ALREADY_EXISTS', `tenant ${input.tenantId} already exists`);
+      }
+      const epoch = this.#governanceEpoch + 1;
+      const tenant: TenantRecord = {
+        tenantId: input.tenantId,
+        displayName: input.displayName,
+        state: 'ACTIVE',
+        epoch,
+        ceiling: input.ceiling,
+        quota: input.quota,
+        createdAtLsn: lsn,
+      };
+      return {
+        mutations: [
+          { type: 'PUT_TENANT', tenant, admins: [] },
+          this.#auditMutation('platform', 'tenant.create', input.tenantId, epoch),
+          this.#auditMutation(`tenant/${input.tenantId}`, 'tenant.create', input.tenantId, epoch),
+        ],
+        result: { results: { tenant }, epoch },
+      };
+    });
+    return this.#tenancyOutcome(outcome);
+  }
+
+  listTenants(actor: string): readonly TenantRecord[] {
+    const states = [...this.#tenants.values()];
+    if (isPlatformPrincipal(actor)) return states.map((state) => state.record);
+    return states.filter((state) => this.#isMemberOf(state, actor)).map((state) => state.record);
+  }
+
+  getTenant(tenantId: string, actor: string): TenantRecord {
+    const state = this.#requireTenant(tenantId);
+    this.#assertMember(state, actor);
+    return state.record;
+  }
+
+  patchTenant(
+    tenantId: string,
+    body: unknown,
+    actor: string,
+    idem?: IdempotencyContext,
+  ): TenantMutationResult {
+    this.#assertSuper(actor);
+    const input = parseTenantPatch(body);
+    const state = this.#requireTenant(tenantId);
+    const outcome = this.#commit(idem, () => {
+      if (state.record.state === 'DELETED') {
+        throw new NovaError('E_TENANT_TOMBSTONED', `tenant ${tenantId} is tombstoned`);
+      }
+      const epoch = this.#governanceEpoch + 1;
+      let next: TenantRecord = { ...state.record, epoch };
+      let operation = 'tenant.patch';
+      if (input.state !== undefined) {
+        const nextState = transitionTenant(state.record.state, input.state);
+        if (nextState === 'DELETED') {
+          if (input.receipt === undefined) {
+            throw new NovaError('E_VALIDATION_FAILED', 'receipt is required when transitioning to DELETED');
+          }
+          if (input.receipt.tenantId !== tenantId) {
+            throw new NovaError('E_VALIDATION_FAILED', 'receipt.tenantId must match the tenant');
+          }
+          next = { ...next, state: nextState, erasureReceipt: input.receipt };
+          operation = 'tenant.delete';
+        } else {
+          if (input.receipt !== undefined) {
+            throw new NovaError('E_VALIDATION_FAILED', 'receipt is only accepted when transitioning to DELETED');
+          }
+          next = { ...next, state: nextState };
+        }
+      }
+      if (input.quota !== undefined) {
+        this.#assertLimitsWithin(input.quota, next.ceiling, 'E_CEILING_EXCEEDED', 'quota');
+        next = { ...next, quota: input.quota };
+      }
+      return {
+        mutations: [
+          { type: 'PUT_TENANT', tenant: next, admins: [...state.admins] },
+          this.#auditMutation('platform', operation, tenantId, epoch),
+          this.#auditMutation(`tenant/${tenantId}`, operation, tenantId, epoch),
+        ],
+        result: { results: { tenant: next }, epoch },
+      };
+    });
+    return this.#tenancyOutcome(outcome);
+  }
+
+  bindTenantAdmin(
+    tenantId: string,
+    principalRaw: unknown,
+    actor: string,
+    idem?: IdempotencyContext,
+  ): TenantMutationResult {
+    this.#assertSuper(actor);
+    const principal = parsePrincipal(principalRaw);
+    const state = this.#requireTenant(tenantId);
+    if (state.record.state === 'DELETED') {
+      throw new NovaError('E_TENANT_TOMBSTONED', `tenant ${tenantId} is tombstoned`);
+    }
+    if (state.admins.has(principal)) {
+      const epoch = state.record.epoch;
+      return {
+        results: { bound: true, duplicate: true, epoch },
+        epoch,
+        duplicate: true,
+      };
+    }
+    const outcome = this.#commit(idem, () => {
+      const epoch = this.#governanceEpoch + 1;
+      const tenant = { ...state.record, epoch };
+      return {
+        mutations: [
+          { type: 'PUT_TENANT', tenant, admins: [...state.admins, principal] },
+          this.#auditMutation('platform', 'admin.bind', tenantId, epoch),
+          this.#auditMutation(`tenant/${tenantId}`, 'admin.bind', tenantId, epoch),
+        ],
+        result: { results: { bound: true, duplicate: false, epoch }, epoch },
+      };
+    });
+    return this.#tenancyOutcome(outcome);
+  }
+
+  unbindTenantAdmin(
+    tenantId: string,
+    principalRaw: unknown,
+    actor: string,
+    idem?: IdempotencyContext,
+  ): TenantMutationResult {
+    this.#assertSuper(actor);
+    const principal = parsePrincipal(principalRaw);
+    const state = this.#requireTenant(tenantId);
+    if (state.record.state === 'DELETED') {
+      throw new NovaError('E_TENANT_TOMBSTONED', `tenant ${tenantId} is tombstoned`);
+    }
+    if (!state.admins.has(principal)) {
+      throw new NovaError('E_ADMIN_NOT_FOUND', `principal ${principal} is not an admin of tenant ${tenantId}`);
+    }
+    const outcome = this.#commit(idem, () => {
+      const epoch = this.#governanceEpoch + 1;
+      const lastAdminRevoked = state.admins.size === 1;
+      const tenant = { ...state.record, epoch };
+      return {
+        mutations: [
+          {
+            type: 'PUT_TENANT',
+            tenant,
+            admins: [...state.admins].filter((name) => name !== principal),
+          },
+          this.#auditMutation('platform', 'admin.revoke', tenantId, epoch),
+          this.#auditMutation(`tenant/${tenantId}`, 'admin.revoke', tenantId, epoch),
+        ],
+        result: { results: { lastAdminRevoked, epoch }, epoch },
+      };
+    });
+    return this.#tenancyOutcome(outcome);
+  }
+
+  listRoles(tenantId: string, actor: string): { roles: readonly RoleRecord[]; epoch: number } {
+    const state = this.#requireTenant(tenantId);
+    this.#assertMember(state, actor);
+    return { roles: [...state.roles.values()], epoch: state.record.epoch };
+  }
+
+  getRole(tenantId: string, roleIdRaw: unknown, actor: string): { role: RoleRecord; epoch: number } {
+    const state = this.#requireTenant(tenantId);
+    this.#assertMember(state, actor);
+    const roleId = parseRoleId(roleIdRaw);
+    const role = state.roles.get(roleId);
+    if (role === undefined) {
+      throw new NovaError('E_ROLE_NOT_FOUND', `role ${roleId} does not exist`);
+    }
+    return { role, epoch: state.record.epoch };
+  }
+
+  putRole(
+    tenantId: string,
+    roleIdRaw: unknown,
+    body: unknown,
+    actor: string,
+    idem?: IdempotencyContext,
+  ): TenantMutationResult {
+    const state = this.#requireTenant(tenantId);
+    this.#assertTenantAdmin(state, actor);
+    const roleId = parseRoleId(roleIdRaw);
+    const existing = state.roles.get(roleId);
+    if (existing !== undefined && existing.reserved) {
+      throw new NovaError('E_ROLE_RESERVED', `role ${roleId} is reserved`);
+    }
+    const input = parseRoleBody(body);
+    validateDelegableOperations(input.operations, state.record.ceiling);
+    if (
+      existing !== undefined &&
+      canonicalJson(existing.operations) === canonicalJson(input.operations) &&
+      canonicalJson(existing.attributes) === canonicalJson(input.attributes)
+    ) {
+      return {
+        results: { role: existing, replaced: false, epoch: state.record.epoch },
+        epoch: state.record.epoch,
+        duplicate: true,
+      };
+    }
+    const outcome = this.#commit(idem, () => {
+      const epoch = this.#governanceEpoch + 1;
+      const role: RoleRecord = {
+        roleId,
+        operations: input.operations,
+        attributes: input.attributes,
+        reserved: false,
+        epoch,
+      };
+      return {
+        mutations: [
+          { type: 'PUT_TENANT', tenant: { ...state.record, epoch }, admins: [...state.admins] },
+          { type: 'PUT_ROLE', tenantId, role },
+          this.#auditMutation(`tenant/${tenantId}`, 'role.define', tenantId, epoch),
+        ],
+        result: {
+          results: { role, replaced: existing !== undefined },
+          epoch,
+        },
+      };
+    });
+    return this.#tenancyOutcome(outcome);
+  }
+
+  deleteRole(
+    tenantId: string,
+    roleIdRaw: unknown,
+    actor: string,
+    idem?: IdempotencyContext,
+  ): TenantMutationResult {
+    const state = this.#requireTenant(tenantId);
+    this.#assertTenantAdmin(state, actor);
+    const roleId = parseRoleId(roleIdRaw);
+    const role = state.roles.get(roleId);
+    if (role === undefined) {
+      throw new NovaError('E_ROLE_NOT_FOUND', `role ${roleId} does not exist`);
+    }
+    if (role.reserved) {
+      throw new NovaError('E_ROLE_RESERVED', `role ${roleId} is reserved`);
+    }
+    const outcome = this.#commit(idem, () => {
+      const epoch = this.#governanceEpoch + 1;
+      const removed = [...state.bindings.values()].filter((binding) => binding.roleId === roleId);
+      const removedMutations: Mutation[] = removed.map((binding) => ({
+        type: 'DELETE_BINDING',
+        tenantId,
+        bindingId: binding.bindingId,
+      }));
+      return {
+        mutations: [
+          { type: 'PUT_TENANT', tenant: { ...state.record, epoch }, admins: [...state.admins] },
+          { type: 'DELETE_ROLE', tenantId, roleId },
+          ...removedMutations,
+          this.#auditMutation(`tenant/${tenantId}`, 'role.delete', tenantId, epoch),
+        ],
+        result: { results: { revokedBindings: removed.length }, epoch },
+      };
+    });
+    return this.#tenancyOutcome(outcome);
+  }
+
+  putBinding(
+    tenantId: string,
+    principalRaw: unknown,
+    roleIdRaw: unknown,
+    body: unknown,
+    actor: string,
+    idem?: IdempotencyContext,
+  ): TenantMutationResult {
+    const state = this.#requireTenant(tenantId);
+    this.#assertTenantAdmin(state, actor);
+    const principal = parsePrincipal(principalRaw);
+    const roleId = parseRoleId(roleIdRaw);
+    if (!state.roles.has(roleId)) {
+      throw new NovaError('E_ROLE_NOT_FOUND', `role ${roleId} does not exist`);
+    }
+    const input = parseBindingBody(body);
+    const bindingId = canonicalBindingId(principal, roleId, input.effect, input.selector);
+    const existing = state.bindings.get(bindingId);
+    if (existing !== undefined) {
+      return {
+        results: { bound: true, duplicate: true, bindingId, effect: existing.effect, epoch: state.record.epoch },
+        epoch: state.record.epoch,
+        duplicate: true,
+      };
+    }
+    const outcome = this.#commit(idem, () => {
+      const epoch = this.#governanceEpoch + 1;
+      const binding: BindingRecord = {
+        bindingId,
+        principal,
+        roleId,
+        effect: input.effect,
+        ...(input.selector === undefined ? {} : { selector: input.selector }),
+        epoch,
+      };
+      return {
+        mutations: [
+          { type: 'PUT_TENANT', tenant: { ...state.record, epoch }, admins: [...state.admins] },
+          { type: 'PUT_BINDING', tenantId, binding },
+          this.#auditMutation(`tenant/${tenantId}`, 'binding.grant', tenantId, epoch),
+        ],
+        result: { results: { bound: true, duplicate: false, bindingId, effect: binding.effect }, epoch },
+      };
+    });
+    return this.#tenancyOutcome(outcome);
+  }
+
+  deleteBinding(
+    tenantId: string,
+    principalRaw: unknown,
+    roleIdRaw: unknown,
+    bindingId: string | undefined,
+    actor: string,
+    idem?: IdempotencyContext,
+  ): TenantMutationResult {
+    const state = this.#requireTenant(tenantId);
+    this.#assertTenantAdmin(state, actor);
+    const principal = parsePrincipal(principalRaw);
+    const roleId = parseRoleId(roleIdRaw);
+    const matches = [...state.bindings.values()].filter(
+      (binding) =>
+        binding.principal === principal &&
+        binding.roleId === roleId &&
+        (bindingId === undefined || binding.bindingId === bindingId),
+    );
+    if (matches.length === 0) {
+      throw new NovaError('E_BINDING_NOT_FOUND', 'no matching binding exists');
+    }
+    const outcome = this.#commit(idem, () => {
+      const epoch = this.#governanceEpoch + 1;
+      const removedMutations: Mutation[] = matches.map((binding) => ({
+        type: 'DELETE_BINDING',
+        tenantId,
+        bindingId: binding.bindingId,
+      }));
+      return {
+        mutations: [
+          { type: 'PUT_TENANT', tenant: { ...state.record, epoch }, admins: [...state.admins] },
+          ...removedMutations,
+          this.#auditMutation(`tenant/${tenantId}`, 'binding.revoke', tenantId, epoch),
+        ],
+        result: { results: { revoked: matches.length, lastAdminRevoked: false }, epoch },
+      };
+    });
+    return this.#tenancyOutcome(outcome);
+  }
+
+  listQuotas(tenantId: string, actor: string): { quotas: readonly QuotaScopeRecord[]; epoch: number } {
+    const state = this.#requireTenant(tenantId);
+    this.#assertMember(state, actor);
+    const root: QuotaScopeRecord = {
+      scope: tenantId,
+      limits: state.record.quota,
+      epoch: state.record.epoch,
+    };
+    return { quotas: [root, ...state.quotas.values()], epoch: state.record.epoch };
+  }
+
+  putQuota(
+    tenantId: string,
+    scopeRaw: string,
+    body: unknown,
+    actor: string,
+    idem?: IdempotencyContext,
+  ): TenantMutationResult {
+    const state = this.#requireTenant(tenantId);
+    this.#assertTenantAdmin(state, actor);
+    const scope = normalizeQuotaScope(tenantId, scopeRaw);
+    if (!isPlainObject(body)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'request body must be an object');
+    }
+    for (const key of Object.keys(body)) {
+      if (key !== 'limits') {
+        throw new NovaError('E_VALIDATION_FAILED', `body.${key} is not a supported field`);
+      }
+    }
+    const limits = parseQuotaLimits(body.limits, 'limits');
+    this.#assertLimitsWithin(limits, state.record.quota, 'E_QUOTA_CEILING', `scope ${scope}`);
+    const outcome = this.#commit(idem, () => {
+      const epoch = this.#governanceEpoch + 1;
+      const quota: QuotaScopeRecord = { scope, limits, epoch };
+      return {
+        mutations: [
+          { type: 'PUT_TENANT', tenant: { ...state.record, epoch }, admins: [...state.admins] },
+          { type: 'PUT_QUOTA', tenantId, quota },
+          this.#auditMutation(`tenant/${tenantId}`, 'quota.declare', tenantId, epoch),
+        ],
+        result: { results: { scope, limits }, epoch },
+      };
+    });
+    return this.#tenancyOutcome(outcome);
+  }
+
+  getAudit(
+    tenantId: string,
+    writerRaw: string | undefined,
+    actor: string,
+  ): { writer: string; entries: readonly AuditEntry[]; epoch: number } {
+    const state = this.#requireTenant(tenantId);
+    let writer: 'tenant' | 'platform' = 'tenant';
+    if (writerRaw !== undefined) {
+      if (writerRaw !== 'tenant' && writerRaw !== 'platform') {
+        throw new NovaError('E_VALIDATION_FAILED', "writer must be 'tenant' or 'platform'");
+      }
+      writer = writerRaw;
+    }
+    if (writer === 'platform') {
+      if (!isPlatformPrincipal(actor)) {
+        throw new NovaError('E_AUDIT_WRITER_ESCAPE', 'platform audit chain is platform-only');
+      }
+    } else {
+      this.#assertMember(state, actor);
+    }
+    const key = writer === 'platform' ? 'platform' : `tenant/${tenantId}`;
+    const chain = this.#audit.get(key)!;
+    return { writer: key, entries: [...chain], epoch: state.record.epoch };
+  }
+
+  createSupportGrant(
+    tenantId: string,
+    body: unknown,
+    actor: string,
+    idem?: IdempotencyContext,
+  ): TenantMutationResult {
+    this.#assertSuper(actor);
+    const state = this.#requireTenant(tenantId);
+    if (state.record.state === 'DELETED') {
+      throw new NovaError('E_TENANT_TOMBSTONED', `tenant ${tenantId} is tombstoned`);
+    }
+    const input = parseGrantBody(body);
+    validateDelegableOperations(input.operations, state.record.ceiling);
+    if (!state.admins.has(input.approverId)) {
+      throw new NovaError('E_APPROVER_NOT_ADMIN', `approver ${input.approverId} is not a tenant admin`);
+    }
+    const outcome = this.#commit(idem, () => {
+      const epoch = this.#governanceEpoch + 1;
+      const grant: SupportGrantRecord = {
+        grantId: supportGrantId(this.#grants.size + 1),
+        tenantId,
+        operations: input.operations,
+        ttlSeconds: input.ttlSeconds,
+        reason: input.reason,
+        approverId: input.approverId,
+        approvedBy: actor,
+        status: 'ACTIVE',
+        createdAtEpoch: epoch,
+        expiresAtMs: Date.now() + input.ttlSeconds * 1000,
+      };
+      return {
+        mutations: [
+          { type: 'PUT_TENANT', tenant: { ...state.record, epoch }, admins: [...state.admins] },
+          { type: 'PUT_GRANT', grant },
+          this.#auditMutation(`tenant/${tenantId}`, 'grant.create', tenantId, epoch),
+          this.#auditMutation('platform', 'grant.create', tenantId, epoch),
+        ],
+        result: { results: { grant }, epoch },
+      };
+    });
+    return this.#tenancyOutcome(outcome);
+  }
+
+  revokeSupportGrant(
+    tenantId: string,
+    grantId: string,
+    actor: string,
+    idem?: IdempotencyContext,
+  ): TenantMutationResult {
+    this.#assertSuper(actor);
+    const state = this.#requireTenant(tenantId);
+    const grant = this.#grants.get(grantId);
+    if (grant === undefined || grant.tenantId !== tenantId) {
+      throw new NovaError('E_SUPPORT_GRANT_NOT_FOUND', `support grant ${grantId} does not exist`);
+    }
+    if (grant.status === 'REVOKED') {
+      return {
+        results: { grant },
+        epoch: state.record.epoch,
+        duplicate: true,
+      };
+    }
+    const outcome = this.#commit(idem, () => {
+      const epoch = this.#governanceEpoch + 1;
+      const revoked: SupportGrantRecord = { ...grant, status: 'REVOKED' };
+      return {
+        mutations: [
+          { type: 'PUT_TENANT', tenant: { ...state.record, epoch }, admins: [...state.admins] },
+          { type: 'PUT_GRANT', grant: revoked },
+          this.#auditMutation(`tenant/${tenantId}`, 'grant.revoke', tenantId, epoch),
+          this.#auditMutation('platform', 'grant.revoke', tenantId, epoch),
+        ],
+        result: { results: { grant: revoked }, epoch },
+      };
+    });
+    return this.#tenancyOutcome(outcome);
+  }
+
+  auditHead(tenantId: string): AuditChainPosition {
+    const chain = this.#audit.get(`tenant/${tenantId}`)!;
+    return chain.at(-1)!.chain;
+  }
+
+  assertTenantUsable(tenantId: string, dataPlane: boolean): void {
+    if (!dataPlane || tenantId === 'default') return;
+    const state = this.#tenants.get(tenantId);
+    if (state === undefined) return;
+    const blocked = BLOCKED_TENANT_STATES[state.record.state];
+    if (blocked !== null) {
+      throw new NovaError(blocked, `tenant ${tenantId} is ${state.record.state}`);
+    }
+  }
+
+  #sortedItems(tableName: string): StoredItem[] {
+    const state = this.#requireTable(tableName);
+    const items: StoredItem[] = [];
+    for (const entry of state.entries.values()) {
+      if (entry.item !== null) items.push(entry.item);
+    }
+    items.sort((a, b) => {
+      const left = encodeItemId(a.key);
+      const right = encodeItemId(b.key);
+      return left < right ? -1 : 1;
+    });
+    return items;
+  }
+
+  #requireTenant(tenantId: string): TenantCell {
+    const state = this.#tenants.get(tenantId);
+    if (state === undefined) {
+      throw new NovaError('E_TENANT_NOT_FOUND', `tenant ${tenantId} does not exist`);
+    }
+    return state;
+  }
+
+  #isMemberOf(state: TenantCell, actor: string): boolean {
+    if (state.admins.has(actor)) return true;
+    for (const binding of state.bindings.values()) {
+      if (binding.principal === actor) return true;
+    }
+    return false;
+  }
+
+  #assertMember(state: TenantCell, actor: string): void {
+    if (isPlatformPrincipal(actor) || this.#isMemberOf(state, actor)) return;
+    throw new NovaError(
+      'E_AUTHZ_FORBIDDEN',
+      `principal ${actor} is not a member of tenant ${state.record.tenantId}`,
+    );
+  }
+
+  #assertTenantAdmin(state: TenantCell, actor: string): void {
+    if (isPlatformPrincipal(actor) || state.admins.has(actor)) return;
+    throw new NovaError(
+      'E_TENANT_ADMIN_ONLY',
+      `principal ${actor} is not a Tenant Admin of tenant ${state.record.tenantId}`,
+    );
+  }
+
+  #assertSuper(actor: string): void {
+    if (!isPlatformPrincipal(actor)) {
+      throw new NovaError('E_SUPERADMIN_REQUIRED', 'Super Admin required');
+    }
+  }
+
+  #assertLimitsWithin(
+    limits: QuotaLimits,
+    bounds: QuotaLimits,
+    code: 'E_CEILING_EXCEEDED' | 'E_QUOTA_CEILING',
+    what: string,
+  ): void {
+    for (const dim of ['concurrency', 'rows', 'bytes'] as const) {
+      if (limits[dim] > bounds[dim]) {
+        throw new NovaError(code, `${what}.${dim} ${limits[dim]} exceeds ${bounds[dim]}`);
+      }
+    }
+  }
+
+  #auditMutation(writer: string, operation: string, tenant: string, epoch: number): Mutation {
+    const chain = this.#audit.get(writer) ?? [];
+    const entry = makeAuditEntry(writer, chain, operation, tenant, epoch);
+    return { type: 'APPEND_AUDIT', entry };
+  }
+
+  #tenancyOutcome(
+    outcome: OperationResult<{ results: Record<string, unknown>; epoch: number }>,
+  ): TenantMutationResult {
+    return {
+      results: outcome.result.results,
+      epoch: outcome.result.epoch,
+      duplicate: outcome.duplicate,
+    };
+  }
+
+  #walTenant(tenantId: string): TenantCell {
+    const state = this.#tenants.get(tenantId);
+    if (state === undefined) {
+      throw new Error(`WAL mutation references unknown tenant ${tenantId}`);
+    }
+    return state;
   }
 
   createView(body: unknown, idem?: IdempotencyContext): OperationResult<{ view: ViewRecord }> {
@@ -1568,6 +2342,53 @@ export class Engine {
       }
       case 'PUT_JOB': {
         this.#jobs.set(mutation.job.jobId, mutation.job);
+        break;
+      }
+      case 'PUT_TENANT': {
+        const existing = this.#tenants.get(mutation.tenant.tenantId);
+        this.#tenants.set(mutation.tenant.tenantId, {
+          record: mutation.tenant,
+          admins: new Set(mutation.admins),
+          roles: existing === undefined ? reservedRoles() : existing.roles,
+          bindings: existing === undefined ? new Map() : existing.bindings,
+          quotas: existing === undefined ? new Map() : existing.quotas,
+        });
+        this.#governanceEpoch = Math.max(this.#governanceEpoch, mutation.tenant.epoch);
+        break;
+      }
+      case 'PUT_ROLE': {
+        this.#walTenant(mutation.tenantId).roles.set(mutation.role.roleId, mutation.role);
+        break;
+      }
+      case 'DELETE_ROLE': {
+        this.#walTenant(mutation.tenantId).roles.delete(mutation.roleId);
+        break;
+      }
+      case 'PUT_BINDING': {
+        this.#walTenant(mutation.tenantId).bindings.set(mutation.binding.bindingId, mutation.binding);
+        break;
+      }
+      case 'DELETE_BINDING': {
+        this.#walTenant(mutation.tenantId).bindings.delete(mutation.bindingId);
+        break;
+      }
+      case 'PUT_QUOTA': {
+        this.#walTenant(mutation.tenantId).quotas.set(mutation.quota.scope, mutation.quota);
+        break;
+      }
+      case 'APPEND_AUDIT': {
+        const chain = this.#audit.get(mutation.entry.chain.writer) ?? [];
+        chain.push(mutation.entry);
+        this.#audit.set(mutation.entry.chain.writer, chain);
+        this.#governanceEpoch = Math.max(this.#governanceEpoch, mutation.entry.atEpoch);
+        break;
+      }
+      case 'PUT_GRANT': {
+        this.#grants.set(mutation.grant.grantId, mutation.grant);
+        break;
+      }
+      case 'PUT_MANIFEST': {
+        this.#manifests.set(mutation.manifest.manifestId, mutation.manifest);
         break;
       }
     }

@@ -33,7 +33,9 @@ The server prints `novadb listening on http://127.0.0.1:8080` and persists its W
 under `./nova-data`. Use `--no-fsync` only for local experiments. To require bearer
 authentication, export `NOVADB_AUTH_TOKENS` as a comma-separated list of tokens before
 starting the process; tokens are read from the environment and never stored in the data
-directory.
+directory. A token entry may be written as `principal:secret` to bind that bearer secret to
+a named principal; a plain entry is the platform token and authenticates as
+`root@platform`.
 
 ## First table and item
 
@@ -143,6 +145,55 @@ curl -s -X POST http://127.0.0.1:8080/barriers
 
 `GET /cluster?include=all` returns the honest single-node snapshot, and `DELETE /runtime`
 performs a graceful shutdown with `204`.
+
+## Queries and frozen manifests
+
+Every committed table definition emits a content-addressed table manifest. Query the
+current log snapshot and address a manifest directly:
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/queries \
+  -H 'content-type: application/json' \
+  -d '{"lang":"sql","text":"SELECT amount FROM orders WHERE amount >= 10 LIMIT 5","tables":["orders"]}'
+
+curl -s http://127.0.0.1:8080/manifests
+curl -s http://127.0.0.1:8080/manifests/<manifestId>
+```
+
+The SQL subset accepts `SELECT *`, column lists, `COUNT(*)`, a conjunction of
+`field op literal` predicates bound with `$name` parameters, and `LIMIT`. Cypher accepts
+`MATCH (n) [WHERE ...] RETURN n|* [LIMIT k]`. Both return the full watermarked response
+(rows, nextCursor, operators, algebraCoverage, snapshot, verdict, boundary). `sparql`,
+`assess` and vector `nearest` are refused with `422 E_SEMANTIC_UNSUPPORTED` in the core
+profile; pass `manifestId` to pin an archive snapshot (`snapshot: "ARCHIVE_SNAPSHOT"`).
+
+## Tenants and access
+
+Super Admin (`root@platform`) creates a tenant, assigns a Tenant Admin, and the admin
+defines roles and bindings:
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/tenants \
+  -H 'content-type: application/json' \
+  -d '{"tenantId":"acme","displayName":"Acme Analytics","quota":{"concurrency":32,"rows":100000,"bytes":268435456}}'
+
+curl -s -X PUT http://127.0.0.1:8080/tenants/acme/admins/u-alice
+curl -s -X PUT http://127.0.0.1:8080/tenants/acme/roles/analyst \
+  -H 'X-Nova-Principal: u-alice' \
+  -H 'content-type: application/json' \
+  -d '{"operations":["novadb.table:read","novadb.query:execute"]}'
+curl -s -X PUT http://127.0.0.1:8080/tenants/acme/bindings/u-anna/analyst \
+  -H 'X-Nova-Principal: u-alice' \
+  -H 'content-type: application/json' \
+  -d '{}'
+curl -s http://127.0.0.1:8080/tenants/acme/audit -H 'X-Nova-Principal: u-alice'
+```
+
+`X-Nova-Principal` is honored only when authentication is disabled (`auth.mode = "none"`),
+which is the default for local runs. With bearer authentication enabled the principal comes
+from the configured `principal:secret` token mapping. Every tenancy response reports the
+governance `epoch` in `applied` and in `checks`, and `DELETE /runtime` remains the only
+shutdown path.
 
 ## Errors
 

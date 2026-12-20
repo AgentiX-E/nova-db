@@ -37,9 +37,13 @@ const CAPABILITIES: readonly string[] = [
   'read-barrier',
   'cluster',
   'runtime',
+  'queries',
+  'manifests',
+  'tenancy',
 ];
 
 const TENANT_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const PRINCIPAL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.@-]{0,47}$/;
 const IF_MATCH_PATTERN = /^"?v?(\d+)"?$/;
 const TABLE_QUERY_KEYS = new Set(['include']);
 const ITEMS_QUERY_KEYS = new Set(['partitionValue', 'sortFrom', 'sortTo', 'order', 'cursor', 'limit']);
@@ -49,6 +53,8 @@ const NO_QUERY_KEYS: ReadonlySet<string> = new Set();
 const VIEW_LIST_QUERY_KEYS = new Set(['cursor', 'limit']);
 const JOBS_QUERY_KEYS = new Set(['cursor', 'limit', 'state', 'kind']);
 const CLUSTER_QUERY_KEYS = new Set(['include']);
+const BINDING_DELETE_QUERY_KEYS = new Set(['bindingId']);
+const AUDIT_QUERY_KEYS = new Set(['writer']);
 const CONSISTENCY_LEVELS: readonly string[] = ['EVENTUAL', 'STRONG', 'READ_YOUR_WRITES'];
 const CLUSTER_INCLUDES: readonly string[] = [
   'topology',
@@ -71,6 +77,7 @@ interface RequestContext {
   readonly url: URL;
   readonly headers: IncomingMessage['headers'];
   readonly tenant: string;
+  readonly principal: string;
   readonly body: unknown;
   readonly idempotencyKey: string | undefined;
 }
@@ -83,6 +90,8 @@ interface Reply {
   readonly headers?: Readonly<Record<string, string>>;
   readonly barrier?: string;
   readonly shutdown?: boolean;
+  readonly extraChecks?: Readonly<Record<string, unknown>>;
+  readonly via?: string;
 }
 
 export interface NovaServer {
@@ -236,23 +245,34 @@ async function readBody(req: IncomingMessage, maxBytes: number): Promise<unknown
   }
 }
 
-function authenticate(config: UserConfig, headers: IncomingMessage['headers']): void {
-  if (config.auth.mode === 'none') return;
+function resolvePrincipal(config: UserConfig, headers: IncomingMessage['headers']): string {
+  if (config.auth.mode === 'none') {
+    const principal = headerValue(headers['x-nova-principal']);
+    if (principal === undefined) return 'root@platform';
+    if (!PRINCIPAL_PATTERN.test(principal)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'X-Nova-Principal is malformed');
+    }
+    return principal;
+  }
   const header = headers.authorization;
   if (typeof header !== 'string' || !header.startsWith('Bearer ')) {
     throw new NovaError('E_UNAUTHORIZED', 'Bearer token is required');
   }
   const presented = createHash('sha256').update(header.slice('Bearer '.length)).digest();
-  let ok = false;
-  for (const token of config.auth.tokens) {
+  let matched: string | null = null;
+  for (const entry of config.auth.tokens) {
+    const separator = entry.indexOf(':');
+    const principal = separator > 0 ? entry.slice(0, separator) : 'root@platform';
+    const token = separator > 0 ? entry.slice(separator + 1) : entry;
     const expected = createHash('sha256').update(token).digest();
     if (timingSafeEqual(presented, expected)) {
-      ok = true;
+      matched = principal;
     }
   }
-  if (!ok) {
+  if (matched === null) {
     throw new NovaError('E_UNAUTHORIZED', 'Bearer token is not recognized');
   }
+  return matched;
 }
 
 function writeProblem(res: ServerResponse, error: NovaError): void {
@@ -277,6 +297,8 @@ function writeEnvelope(res: ServerResponse, reply: Reply, capabilities: readonly
     idempotentDuplicate: reply.duplicate ?? false,
     capabilities,
     ...(reply.barrier === undefined ? {} : { readBarrier: reply.barrier }),
+    ...(reply.via === undefined ? {} : { via: reply.via }),
+    ...(reply.extraChecks === undefined ? {} : { extraChecks: reply.extraChecks }),
   });
   const payload = Buffer.from(JSON.stringify(body), 'utf8');
   res.writeHead(reply.status, {
@@ -408,6 +430,43 @@ export function createNovaServer(config: UserConfig): NovaServer {
     barrier: 'READ_INDEX',
   });
 
+  const tenancyReply = (
+    tenantId: string,
+    actor: string,
+    outcome: { results: Readonly<Record<string, unknown>>; epoch: number; duplicate: boolean },
+    status = 200,
+  ): Reply => ({
+    status,
+    results: outcome.results,
+    applied: outcome.epoch,
+    duplicate: outcome.duplicate,
+    extraChecks: {
+      tenant: tenantId,
+      epoch: outcome.epoch,
+      authorizedBy: actor,
+      chain: engine.auditHead(tenantId),
+    },
+    via: 'tenancy',
+  });
+
+  const tenantRead = (
+    tenantId: string,
+    actor: string,
+    results: unknown,
+    epoch: number,
+  ): Reply => ({
+    status: 200,
+    results,
+    applied: epoch,
+    extraChecks: {
+      tenant: tenantId,
+      epoch,
+      authorizedBy: actor,
+      chain: engine.auditHead(tenantId),
+    },
+    via: 'tenancy',
+  });
+
   const clusterSnapshot = (includes: ReadonlySet<string>): Record<string, unknown> => ({
     mode: 'single-node',
     nodeId: 'node-1',
@@ -417,7 +476,9 @@ export function createNovaServer(config: UserConfig): NovaServer {
     nodes: [{ nodeId: 'node-1', role: 'leader', appliedIndex: engine.lsn }],
     ...(includes.has('balance') ? { balance: { skew: 0, equal: true } } : {}),
     ...(includes.has('pools') ? { pools: { readSlots: config.readSlots, min: 1, max: 1 } } : {}),
-    ...(includes.has('manifests') ? { manifests: { items: [] } } : {}),
+    ...(includes.has('manifests')
+      ? { manifests: { items: engine.listManifests(undefined).manifests } }
+      : {}),
     ...(includes.has('views') ? { views: { count: engine.viewCount } } : {}),
     ...(includes.has('jobs') ? { jobs: { count: engine.jobCount } } : {}),
     ...(includes.has('federation')
@@ -534,6 +595,196 @@ export function createNovaServer(config: UserConfig): NovaServer {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     const outcome = engine.deleteView(params.name!, idemContext(ctx));
     return { status: 204, applied: outcome.applied, duplicate: outcome.duplicate };
+  });
+
+  router.add('POST', '/queries', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const outcome = engine.query(ctx.body);
+    return { status: 200, results: outcome.results, applied: outcome.applied, barrier: 'READ_INDEX' };
+  });
+
+  router.add('GET', '/manifests', (_params, ctx) => {
+    checkQueryKeys(ctx.url, VIEW_LIST_QUERY_KEYS);
+    const page = engine.listManifests(parseLimitParam(ctx.url), ctx.url.searchParams.get('cursor') ?? undefined);
+    const headers: Record<string, string> = {};
+    if (page.nextCursor !== null) {
+      headers.link = `</manifests?cursor=${encodeURIComponent(page.nextCursor)}>; rel="next"`;
+    }
+    return {
+      status: 200,
+      results: { manifests: page.manifests, nextCursor: page.nextCursor },
+      applied: engine.lsn,
+      headers,
+    };
+  });
+
+  router.add('GET', '/manifests/:id', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return { status: 200, results: { manifest: engine.getManifest(params.id!) }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/tenants', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const outcome = engine.createTenant(ctx.body, ctx.principal, idemContext(ctx));
+    const tenantId = (outcome.results.tenant as { tenantId: string }).tenantId;
+    return {
+      ...tenancyReply(tenantId, ctx.principal, outcome, 201),
+      headers: { location: `/tenants/${tenantId}` },
+    };
+  });
+
+  router.add('GET', '/tenants', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return {
+      status: 200,
+      results: { tenants: engine.listTenants(ctx.principal) },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('GET', '/tenants/:tenant', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const tenant = engine.getTenant(params.tenant!, ctx.principal);
+    return tenantRead(tenant.tenantId, ctx.principal, { tenant }, tenant.epoch);
+  });
+
+  router.add('PATCH', '/tenants/:tenant', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const outcome = engine.patchTenant(params.tenant!, ctx.body, ctx.principal, idemContext(ctx));
+    return tenancyReply(params.tenant!, ctx.principal, outcome);
+  });
+
+  router.add('PUT', '/tenants/:tenant/admins/:principal', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const outcome = engine.bindTenantAdmin(
+      params.tenant!,
+      params.principal!,
+      ctx.principal,
+      idemContext(ctx),
+    );
+    return tenancyReply(params.tenant!, ctx.principal, outcome);
+  });
+
+  router.add('DELETE', '/tenants/:tenant/admins/:principal', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const outcome = engine.unbindTenantAdmin(
+      params.tenant!,
+      params.principal!,
+      ctx.principal,
+      idemContext(ctx),
+    );
+    return tenancyReply(params.tenant!, ctx.principal, outcome);
+  });
+
+  router.add('GET', '/tenants/:tenant/roles', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const page = engine.listRoles(params.tenant!, ctx.principal);
+    return tenantRead(params.tenant!, ctx.principal, { roles: page.roles }, page.epoch);
+  });
+
+  router.add('PUT', '/tenants/:tenant/roles/:roleId', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const outcome = engine.putRole(
+      params.tenant!,
+      params.roleId!,
+      ctx.body,
+      ctx.principal,
+      idemContext(ctx),
+    );
+    return tenancyReply(params.tenant!, ctx.principal, outcome);
+  });
+
+  router.add('GET', '/tenants/:tenant/roles/:roleId', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const page = engine.getRole(params.tenant!, params.roleId!, ctx.principal);
+    return tenantRead(params.tenant!, ctx.principal, { role: page.role }, page.epoch);
+  });
+
+  router.add('DELETE', '/tenants/:tenant/roles/:roleId', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const outcome = engine.deleteRole(
+      params.tenant!,
+      params.roleId!,
+      ctx.principal,
+      idemContext(ctx),
+    );
+    return tenancyReply(params.tenant!, ctx.principal, outcome);
+  });
+
+  router.add('PUT', '/tenants/:tenant/bindings/:principal/:roleId', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const outcome = engine.putBinding(
+      params.tenant!,
+      params.principal!,
+      params.roleId!,
+      ctx.body,
+      ctx.principal,
+      idemContext(ctx),
+    );
+    return tenancyReply(params.tenant!, ctx.principal, outcome);
+  });
+
+  router.add('DELETE', '/tenants/:tenant/bindings/:principal/:roleId', (params, ctx) => {
+    checkQueryKeys(ctx.url, BINDING_DELETE_QUERY_KEYS);
+    const outcome = engine.deleteBinding(
+      params.tenant!,
+      params.principal!,
+      params.roleId!,
+      ctx.url.searchParams.get('bindingId') ?? undefined,
+      ctx.principal,
+      idemContext(ctx),
+    );
+    return tenancyReply(params.tenant!, ctx.principal, outcome);
+  });
+
+  router.add('GET', '/tenants/:tenant/quotas', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const page = engine.listQuotas(params.tenant!, ctx.principal);
+    return tenantRead(params.tenant!, ctx.principal, { quotas: page.quotas }, page.epoch);
+  });
+
+  router.add('PUT', '/tenants/:tenant/quotas/:scope', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const outcome = engine.putQuota(
+      params.tenant!,
+      params.scope!,
+      ctx.body,
+      ctx.principal,
+      idemContext(ctx),
+    );
+    return tenancyReply(params.tenant!, ctx.principal, outcome);
+  });
+
+  router.add('GET', '/tenants/:tenant/audit', (params, ctx) => {
+    checkQueryKeys(ctx.url, AUDIT_QUERY_KEYS);
+    const page = engine.getAudit(
+      params.tenant!,
+      ctx.url.searchParams.get('writer') ?? undefined,
+      ctx.principal,
+    );
+    return tenantRead(params.tenant!, ctx.principal, { writer: page.writer, entries: page.entries }, page.epoch);
+  });
+
+  router.add('POST', '/tenants/:tenant/support-grants', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const outcome = engine.createSupportGrant(
+      params.tenant!,
+      ctx.body,
+      ctx.principal,
+      idemContext(ctx),
+    );
+    return tenancyReply(params.tenant!, ctx.principal, outcome);
+  });
+
+  router.add('DELETE', '/tenants/:tenant/support-grants/:grantId', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const outcome = engine.revokeSupportGrant(
+      params.tenant!,
+      params.grantId!,
+      ctx.principal,
+      idemContext(ctx),
+    );
+    return tenancyReply(params.tenant!, ctx.principal, outcome);
   });
 
   router.add('POST', '/jobs', (_params, ctx) => {
@@ -801,10 +1052,17 @@ export function createNovaServer(config: UserConfig): NovaServer {
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
-      authenticate(config, req.headers);
+      const principal = resolvePrincipal(config, req.headers);
       const url = new URL(req.url as string, 'http://localhost');
       const method = req.method as string;
       const tenant = parseTenant(headerValue(req.headers['x-nova-tenant']));
+      const dataPlane =
+        url.pathname.startsWith('/tables') ||
+        url.pathname.startsWith('/views') ||
+        url.pathname.startsWith('/queries') ||
+        url.pathname.startsWith('/manifests') ||
+        url.pathname.startsWith('/transactions');
+      engine.assertTenantUsable(tenant, dataPlane);
       const keyHeader = headerValue(req.headers['idempotency-key']);
       let body: unknown;
       if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
@@ -816,6 +1074,7 @@ export function createNovaServer(config: UserConfig): NovaServer {
         url,
         headers: req.headers,
         tenant,
+        principal,
         body,
         idempotencyKey: keyHeader,
       };

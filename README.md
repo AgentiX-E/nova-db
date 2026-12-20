@@ -17,8 +17,8 @@ are deliberately kept out of this one.
 | Item | State |
 |---|---|
 | Architecture contract | Frozen and documented (see [docs/architecture/overview.md](docs/architecture/overview.md)) |
-| Single-node implementation | `@agentix-e/novadb-specs` (type-only contracts) and `@agentix-e/novadb-node` (config, checksummed WAL, item engine, jobs, views, transactions, HTTP gateway) implemented and covered by tests |
-| Cluster, federation, query algebra, tenants, manifests, extensions | Design documented, implementation pending |
+| Single-node implementation | `@agentix-e/novadb-specs` (type-only contracts) and `@agentix-e/novadb-node` (config, checksummed WAL, item engine, jobs, views, transactions, queries, manifests, tenancy, HTTP gateway) implemented and covered by tests |
+| Cluster, federation, full SPARQL algebra, extensions | Design documented, implementation pending |
 | Public release | **Not yet published** — no npm packages, Docker images, or Helm charts are released, and none are supported |
 | SOTA claims | **None.** No public benchmark claim is made until the protocol in [docs/benchmarks/evaluation-protocol.md](docs/benchmarks/evaluation-protocol.md) has been executed in CI with published evidence |
 | Documentation and code language | English only |
@@ -68,12 +68,17 @@ docs/           English external design documentation
 The single-node slice implements the frozen five-key envelope, `application/problem+json`
 errors, closed startup configuration, an append-only CRC32-framed WAL with strict replay,
 versioned items with conditional writes, atomic batch writes with conditions, range scans with
-epoch-bound cursors, per-tenant idempotency keys, bearer authentication, durable jobs
-(`CREATE_TABLE`, `CREATE_INDEX`, `DROP_INDEX`, `ANALYTICS_BACKFILL`), immutable views with
-usage reverse lookup, declarative table policies with backfill, single-group cross-table
-transactions, read barriers, cluster snapshot and graceful runtime shutdown. Distributed
-kinds report `422 E_SEMANTIC_UNSUPPORTED` instead of pretending to run. Cluster consensus,
-federation, the query algebra, tenants and extensions are the next implementation stages.
+epoch-bound cursors, per-tenant idempotency keys, bearer authentication with principal
+binding, durable jobs (`CREATE_TABLE`, `CREATE_INDEX`, `DROP_INDEX`, `ANALYTICS_BACKFILL`),
+immutable views with usage reverse lookup, declarative table policies with backfill,
+single-group cross-table transactions, read barriers, cluster snapshot and graceful runtime
+shutdown. On top of the same log it implements the analysis surface (`POST /queries` for the
+documented SQL and Cypher subsets, `/manifests` frozen snapshots) and the full self-service
+tenancy surface: tenant lifecycle, two-level administrators, roles, bindings, quota subtrees,
+hash-chained audit and time-limited support grants over 17 control-plane methods. Features
+outside the single-node profile report `422 E_SEMANTIC_UNSUPPORTED` or the named tenancy
+error instead of pretending to run. Cluster consensus, federation, the full SPARQL algebra
+and extensions are the next implementation stages.
 
 ## Documentation map
 

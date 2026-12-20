@@ -7,6 +7,11 @@ export interface EnvelopeChecks {
   readonly engineWriteDelta: number;
   readonly idempotentDuplicate: boolean;
   readonly capabilities: readonly string[];
+  /** Tenancy-governed responses name the tenant, governance epoch and actor. */
+  readonly tenant?: string;
+  readonly epoch?: number;
+  readonly authorizedBy?: string;
+  readonly chain?: Readonly<Record<string, unknown>>;
 }
 
 export interface EnvelopeExplain {

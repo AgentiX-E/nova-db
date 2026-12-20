@@ -44,8 +44,8 @@ existing one.
 | View | `/views`, `/views/{name}` | Immutable semantic recipe |
 | Query | `/queries` | One read-only analytical action across SQL, Cypher, SPARQL, and assessment |
 | Job | `/jobs`, `/jobs/{jobId}` | Background work with status, cancellation, and idempotency |
-| Tenant | `/tenants` and nested role, binding, quota, audit, support-grant paths | Multi-tenant administration |
-| Manifest | `/manifests/{id}` | Frozen, directly addressable snapshot descriptor |
+| Tenant | `/tenants` and nested role, binding, quota, audit, support-grant paths | Multi-tenant administration (17 methods) |
+| Manifest | `/manifests`, `/manifests/{id}` | Frozen, directly addressable snapshot descriptors |
 
 ## 4. Response envelope
 
@@ -121,6 +121,18 @@ Errors use `application/problem+json`:
 | `E_STORAGE_UNSUPPORTED` | 400 | Unknown storage operation |
 | `E_NOT_LEADER` | 409 | Non-leader received a direct write |
 | `E_ANALYTICS_UNAVAILABLE` | 503 | Externalized consistency detail; inspect `/jobs/{jobId}` |
+| `E_SUPERADMIN_REQUIRED` | 403 | Platform-only operation called by a non-Super-Admin principal |
+| `E_TENANT_ADMIN_ONLY` | 403 | Tenant-admin mutation called by a member or outsider |
+| `E_AUTHZ_FORBIDDEN` | 403 | Principal is not a member of the addressed tenant |
+| `E_PLATFORM_ONLY` | 403 | A tenant attempted to hold a platform-only operation |
+| `E_CEILING_EXCEEDED` | 422 | Operation or quota outside the tenant ceiling |
+| `E_QUOTA_CEILING` | 422 | A quota subtree exceeds its parent scope |
+| `E_TENANT_SUSPENDED` / `E_TENANT_TOMBSTONED` | 403 / 409 | Data plane refused for a non-active or deleted tenant |
+| `E_OPERATION_UNKNOWN` | 400 | Operation token is not in the closed catalog |
+| `E_ROLE_RESERVED` | 409 | Attempt to overwrite or delete a reserved role |
+| `E_AUDIT_WRITER_ESCAPE` | 403 | Tenant caller requested the platform audit chain |
+| `E_MANIFEST_NOT_FOUND` | 404 | Frozen manifest id does not exist |
+| `E_SEMANTIC_UNSUPPORTED` | 422 | Language, operator or vector intent outside the core profile |
 
 ## 6. Idempotency, pagination, and limits
 
@@ -167,18 +179,30 @@ curl -sS -X PUT https://novadb.example/tables/Orders/items/42 \
 ```bash
 curl -sS -X POST https://novadb.example/views \
   -H 'Content-Type: application/json' \
-  -d '{"name": "orders_by_total", "lang": "sql",
+  -d '{"name": "orders_sql", "lang": "sql",
        "columns": {"customerId": "STRING", "orderId": "INT64", "total": "FLOAT", "status": "STRING"}}'
 
 curl -sS -X POST https://novadb.example/queries \
   -H 'Content-Type: application/json' \
-  -d '{"lang": "sql", "text": "SELECT customerId, sum(total) AS spend FROM orders_by_total WHERE status = :s GROUP BY customerId",
-       "params": {"s": "open"}, "tables": ["Orders"], "freshness": "READ_YOUR_WRITES"}'
+  -d '{"lang": "sql", "text": "SELECT customerId, total FROM orders WHERE status = $s AND total >= 10 LIMIT 20",
+       "params": {"s": "open"}, "tables": ["orders"], "freshness": "READ_YOUR_WRITES"}'
 ```
 
-Graph queries use `lang: "cypher"`; semantic queries use `lang: "sparql"` with the same
-`POST /queries` entry. A query may pin a frozen snapshot with `manifestId`; otherwise the
-response carries the watermark that produced it.
+The single-node core evaluates a strict SQL subset — `SELECT *`, column lists, `COUNT(*)`,
+a conjunction of `field op literal` predicates (`=`, `!=`, `<`, `<=`, `>`, `>=`, literals or
+`$name` parameters), and `LIMIT`. Cypher accepts `MATCH (n) [WHERE ...] RETURN n|* [LIMIT k]`.
+The response carries `rows`, `total`, `nextCursor`/`hasMore`, `operators`, the fixed eight
+`algebraCoverage` entries, `snapshot`, `verdict`, `boundary.uncovered` and the watermark.
+`lang: "sparql"` and `lang: "assess"` require the ontology capability and are refused with
+`422 E_SEMANTIC_UNSUPPORTED` in the core profile; the same code refuses `nearest` vector
+intent until the vector extension is enabled. A query may pin a frozen snapshot with
+`manifestId` (unknown ids return `404 E_MANIFEST_NOT_FOUND`) and may set
+`scope: "ALL_GROUPS"` to receive the `NON_GLOBAL_SNAPSHOT` disclaimer; otherwise the response
+carries the watermark that produced it.
+
+Every committed table definition also emits a content-addressed table manifest
+(`tm-<hash16>`) under `GET /manifests` and `GET /manifests/{id}`; the same record is echoed by
+`GET /cluster?include=manifests`.
 
 ### 7.3 Run a background job
 
@@ -194,18 +218,62 @@ curl -sS https://novadb.example/jobs/{jobId}
 
 ### 7.4 Self-service tenant administration
 
-A Tenant Admin manages roles, bindings, and quotas inside its own tenant:
+A Super Admin (`root@platform`) creates tenants, binds Tenant Admins, and approves support
+access. A Tenant Admin manages roles, bindings, and quotas inside its own tenant. Every
+governance mutation advances the global governance epoch, which is returned in `applied`
+and in `checks.epoch` together with `checks.tenant`, `checks.authorizedBy` and the audit
+chain head.
 
 ```bash
+# Super Admin: tenant creation (opId is the idempotency key for creation)
+curl -sS -X POST https://novadb.example/tenants \
+  -H 'Content-Type: application/json' \
+  -d '{"tenantId":"acme","displayName":"Acme Analytics",
+       "quota":{"concurrency":32,"rows":100000,"bytes":268435456},"opId":"create-acme-1"}'
+
+curl -sS -X PUT https://novadb.example/tenants/acme/admins/u-alice
+
+# Tenant Admin: define a role and bind a member
 curl -sS -X PUT https://novadb.example/tenants/acme/roles/analyst \
   -H 'Content-Type: application/json' \
-  -d '{"permissions": ["table:read", "query:execute"]}'
+  -d '{"operations": ["novadb.table:read", "novadb.query:execute"]}'
 
-curl -sS -X PUT https://novadb.example/tenants/acme/bindings/alice/analyst
+curl -sS -X PUT https://novadb.example/tenants/acme/bindings/u-anna/analyst \
+  -H 'Content-Type: application/json' -d '{}'
+
+# Tenant Admin: declare a quota subtree bounded by the tenant root
+curl -sS -X PUT https://novadb.example/tenants/acme/quotas/reporting.daily \
+  -H 'Content-Type: application/json' \
+  -d '{"limits":{"concurrency":4,"rows":5000,"bytes":10485760}}'
+
+# Read the hash-linked tenant audit chain
+curl -sS https://novadb.example/tenants/acme/audit
 ```
 
+The tenant family exposes 17 methods: lifecycle (`POST /tenants`, `GET /tenants`,
+`GET /tenants/{tenant}`, `PATCH /tenants/{tenant}` for `ACTIVE`, `SUSPENDED`, `ARCHIVING`
+and `DELETED` transitions — deletion requires an erasure `receipt`), administrators
+(`PUT`/`DELETE /tenants/{tenant}/admins/{principal}`), roles (`GET` list, `PUT`, `GET`,
+`DELETE /tenants/{tenant}/roles/{roleId}`), bindings (`PUT`/`DELETE
+/tenants/{tenant}/bindings/{principal}/{roleId}`, optionally with `?bindingId=`), quotas
+(`GET /tenants/{tenant}/quotas`, `PUT /tenants/{tenant}/quotas/{scope}`) and audit
+(`GET /tenants/{tenant}/audit?writer=tenant|platform`).
+
+Operation tokens are a closed vocabulary: `novadb.table:read`, `novadb.table:write`,
+`novadb.view:read`, `novadb.query:execute`, `novadb.role:read`, `novadb.role:write`,
+`novadb.quota:read`, `novadb.quota:write`, `novadb.audit:read`, `novadb.resource:read`,
+`novadb.resource:manage`, `novadb.extension.embedding:query` and
+`novadb.extension.llm:invoke`. Platform-only operations (`novadb.tenant:create`,
+`novadb.tenant:admin.assign`, `novadb.tenant:support`) can never be granted to a tenant
+role. Every tenant is seeded with the immutable reserved roles `tenant-admin` and `member`.
+
 Cross-tenant support access requires a tenant-approved, time-limited grant created through
-`POST /tenants/{tenant}/support-grants`; there is no implicit platform read path.
+`POST /tenants/{tenant}/support-grants` with `operations`, `ttlSeconds` (1..3600), `reason`
+and an `approverId` that is already an admin of the tenant; `DELETE
+/tenants/{tenant}/support-grants/{grantId}` revokes it and repeated revocation is
+idempotent. Suspending, archiving or deleting a tenant blocks data-plane routes carrying
+`X-Nova-Tenant` with `403 E_TENANT_SUSPENDED` or `409 E_TENANT_TOMBSTONED` while the
+governance surface stays readable for the platform.
 
 ## 8. Configuration
 
@@ -243,6 +311,19 @@ resolved at call time and never written to logs, tables, or response bodies.
 
 ### 9.1 Single-node implementation limits
 
+The `GET /capabilities` list advertises 15 capabilities: `tables`, `items`, `batch-write`,
+`range-scan`, `idempotency`, `persistent-wal`, `jobs`, `views`, `transactions`,
+`read-barrier`, `cluster`, `runtime`, `queries`, `manifests` and `tenancy`. Table creation
+and table policy changes seal a content-addressed table manifest; the query surface evaluates
+the SQL and Cypher subset described in section 7.2 and refuses `sparql`, `assess`, `nearest`
+and unsupported syntax with named 422 errors. Tenant administration covers all 17 methods
+listed in section 7.4 with governance epochs, dual audit chains and WAL replay.
+
+Authentication has two modes. With `auth.mode = "none"` every caller is `root@platform`
+unless the non-standard `X-Nova-Principal` header names another principal (development
+convenience). With `auth.mode = "bearer"` each configured token entry is either a plain
+platform token or `principal:secret`, which binds the bearer secret to that principal.
+
 The current single-node build implements the following job kinds durably:
 `CREATE_TABLE`, `CREATE_INDEX`, `DROP_INDEX`, `ANALYTICS_BACKFILL`. All other kinds in the
 public vocabulary (`ARCHIVE_UNIT`, `COMPACT`, `RESHARD`, `PURGE`, `ONTOLOGY_LOAD`,
@@ -258,6 +339,8 @@ typed `constraints`; `rules` requires non-empty `rules` and a `closurePolicy` of
 
 ## 10. Compatibility notes
 
+- Tenancy responses use the governance epoch for `applied`; data-plane responses use the
+  committed log sequence number.
 - Views are immutable: register a new name to change semantics.
 - Snapshots and manifests are immutable; restoring creates a new position.
 - Unknown fields in configuration parsing and unknown tier combinations are refused by name,

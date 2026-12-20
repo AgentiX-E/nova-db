@@ -12,6 +12,7 @@ export interface EnvelopeOptions {
   readonly capabilities?: readonly string[];
   readonly projection?: string;
   readonly via?: string;
+  readonly extraChecks?: Readonly<Record<string, unknown>>;
 }
 
 function deepFreeze<T>(value: T): T {
@@ -29,12 +30,16 @@ function deepFreeze<T>(value: T): T {
  * never leak into the top level.
  */
 export function envelope<T>(results: T, options: EnvelopeOptions): Envelope<T> {
-  const checks: EnvelopeChecks = {
+  const baseChecks: EnvelopeChecks = {
     readBarrier: options.readBarrier ?? 'LOCAL_COMMIT',
     engineWriteDelta: 0,
     idempotentDuplicate: options.idempotentDuplicate ?? false,
     capabilities: options.capabilities ?? [],
   };
+  const checks: EnvelopeChecks =
+    options.extraChecks === undefined
+      ? baseChecks
+      : ({ ...baseChecks, ...options.extraChecks } as EnvelopeChecks);
   const explain: EnvelopeExplain = {
     projection: options.projection ?? 'native',
     via: options.via ?? 'node',

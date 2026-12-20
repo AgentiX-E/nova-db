@@ -22,6 +22,28 @@ export type NovaErrorCode =
   | 'E_JOB_TERMINAL'
   | 'E_CROSS_GROUP_ATOMIC_DISABLED'
   | 'E_SEMANTIC_UNSUPPORTED'
+  | 'E_TENANT_NOT_FOUND'
+  | 'E_TENANT_ALREADY_EXISTS'
+  | 'E_TENANT_TOMBSTONED'
+  | 'E_TENANT_SUSPENDED'
+  | 'E_TENANT_MISMATCH'
+  | 'E_SUPERADMIN_REQUIRED'
+  | 'E_TENANT_ADMIN_ONLY'
+  | 'E_AUTHZ_FORBIDDEN'
+  | 'E_PLATFORM_ONLY'
+  | 'E_AUDIT_WRITER_ESCAPE'
+  | 'E_CEILING_EXCEEDED'
+  | 'E_QUOTA_CEILING'
+  | 'E_OPERATION_UNKNOWN'
+  | 'E_INVALID_TRANSITION'
+  | 'E_ROLE_RESERVED'
+  | 'E_ROLE_NOT_FOUND'
+  | 'E_BINDING_NOT_FOUND'
+  | 'E_ADMIN_NOT_FOUND'
+  | 'E_LAST_ADMIN'
+  | 'E_SUPPORT_GRANT_NOT_FOUND'
+  | 'E_APPROVER_NOT_ADMIN'
+  | 'E_MANIFEST_NOT_FOUND'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -68,6 +90,28 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
     title: 'Semantics unavailable in this profile',
     retryable: false,
   },
+  E_TENANT_NOT_FOUND: { status: 404, title: 'Tenant not found', retryable: false },
+  E_TENANT_ALREADY_EXISTS: { status: 409, title: 'Tenant already exists', retryable: false },
+  E_TENANT_TOMBSTONED: { status: 409, title: 'Tenant is tombstoned', retryable: false },
+  E_TENANT_SUSPENDED: { status: 403, title: 'Tenant is not active', retryable: false },
+  E_TENANT_MISMATCH: { status: 403, title: 'Tenant does not match the caller context', retryable: false },
+  E_SUPERADMIN_REQUIRED: { status: 403, title: 'Super Admin required', retryable: false },
+  E_TENANT_ADMIN_ONLY: { status: 403, title: 'Tenant Admin required', retryable: false },
+  E_AUTHZ_FORBIDDEN: { status: 403, title: 'Forbidden', retryable: false },
+  E_PLATFORM_ONLY: { status: 403, title: 'Operation is platform-only', retryable: false },
+  E_AUDIT_WRITER_ESCAPE: { status: 403, title: 'Cannot read another writer audit chain', retryable: false },
+  E_CEILING_EXCEEDED: { status: 422, title: 'Tenant ceiling exceeded', retryable: false },
+  E_QUOTA_CEILING: { status: 422, title: 'Quota exceeds parent ceiling', retryable: false },
+  E_OPERATION_UNKNOWN: { status: 400, title: 'Unknown operation', retryable: false },
+  E_INVALID_TRANSITION: { status: 409, title: 'Invalid tenant state transition', retryable: false },
+  E_ROLE_RESERVED: { status: 409, title: 'Reserved role cannot be modified', retryable: false },
+  E_ROLE_NOT_FOUND: { status: 404, title: 'Role not found', retryable: false },
+  E_BINDING_NOT_FOUND: { status: 404, title: 'Binding not found', retryable: false },
+  E_ADMIN_NOT_FOUND: { status: 404, title: 'Tenant admin not found', retryable: false },
+  E_LAST_ADMIN: { status: 409, title: 'Cannot revoke the last tenant admin', retryable: false },
+  E_SUPPORT_GRANT_NOT_FOUND: { status: 404, title: 'Support grant not found', retryable: false },
+  E_APPROVER_NOT_ADMIN: { status: 422, title: 'Approver is not a tenant admin', retryable: false },
+  E_MANIFEST_NOT_FOUND: { status: 404, title: 'Manifest not found', retryable: false },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };
 

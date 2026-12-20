@@ -309,7 +309,11 @@ test('read barriers and the cluster snapshot expose honest single-node state', a
     const fullCluster = asRecord(asRecord(assertEnvelope(full).results).cluster);
     assert.deepEqual(fullCluster.balance, { skew: 0, equal: true });
     assert.deepEqual(fullCluster.pools, { readSlots: 126, min: 1, max: 1 });
-    assert.deepEqual(fullCluster.manifests, { items: [] });
+    assert.equal((asRecord(fullCluster.manifests).items as unknown[]).length, 1);
+    assert.equal(
+      asRecord((asRecord(fullCluster.manifests).items as unknown[])[0]).kind,
+      'TABLE_MANIFEST',
+    );
     assert.deepEqual(fullCluster.views, { count: 1 });
     assert.deepEqual(fullCluster.jobs, { count: 1 });
     assert.deepEqual(fullCluster.federation, {
