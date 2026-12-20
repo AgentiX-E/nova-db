@@ -153,6 +153,39 @@ anti-entropy intervals, a Merkle `buckets` count and a dispatch `batchSize`.
   `E_FEDERATION_READ_ONLY`. The configured federation capability is advertised as
   `federation`, and `GET /cluster?include=federation` reports allow list, timeout and quota.
 
+### 3.6 PostgreSQL wire read-only surface
+
+A dedicated TCP listener in the same process and event loop as HTTPS exposes a read-only
+PostgreSQL protocol v3.0 surface. It is an encoding layer, not a second execution path:
+accepted SQL is normalized into the same `engine.query` request body used by `POST /queries`,
+and every statement is classified before execution. Writes answer SQLSTATE `25006`
+(`read_only_sql_transaction`); unsupported statements answer `0A000`
+(`feature_not_supported`); malformed protocol input answers `08P01` and closes the
+connection after the fatal response. Every rejection reports `engineWriteDelta = 0`.
+
+- **Startup and authentication.** Startup packets accept protocol 196608 with `user`,
+  `database` (must be `novadb`) and `application_name`. `SSLRequest` and `GSSENCRequest` are
+  answered with `N` until TLS lands. `pg_hba` rules are evaluated first-match over
+  `host`/`hostssl`/`hostnossl`, database and user lists with `!` negation, IPv4/IPv6 CIDR
+  masks and `trust`/`scram-sha-256`/`reject`; configured passwords are converted to
+  RFC 5802/7677 SCRAM verifiers at startup and never retained in configuration objects.
+- **Query framing.** Simple query (`Q`) and extended query (`P`/`B`/`D`/`E`/`S`/`H`/`C`/`X`)
+  are both supported. A simple query cycle always ends with `ReadyForQuery`; an extended
+  query error discards messages until `Sync`, which restores `ReadyForQuery`. Binary result
+  or parameter format requests are downgraded to text with a `0A000` warning notice.
+- **Session state.** `SET`/`RESET` and leading `/*+ ... */` hints map whitelisted
+  `novadb.*` variables (freshness, as_of/manifest_id, max_stale_ms, requested_watermark,
+  scope, tenant, table, api) to request fields; unknown variables produce a warning notice
+  and are ignored; tenant rebinding is refused with `42501`.
+- **Envelope projection.** Results are returned as protocol-native `RowDescription` and
+  `DataRow` frames, followed by a `NoticeResponse` with `M=novadb.envelope` whose `D` field
+  is the full five-key envelope, then `CommandComplete`. The envelope never replaces the
+  protocol-native rows.
+- **Cancellation and limits.** `BackendKeyData` registers a per-connection `(pid, secret)`
+  for `CancelRequest`; cancellation is observed before the next statement or execution.
+  TLS upgrade, SCRAM-SHA-256-PLUS/channel binding, OAUTHBEARER, delegated `pg_hba` methods
+  and `COPY`/transaction statements remain unimplemented and are refused explicitly.
+
 ## 4. Data model
 
 Five user-facing concepts cover the entire API:

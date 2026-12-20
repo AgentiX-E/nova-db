@@ -172,3 +172,57 @@ test('parseUserConfig validates profile, listen, auth, storage and limits', () =
     { message: 'limits.maxItemBytes: must not exceed limits.maxBodyBytes' },
   );
 });
+
+test('parseUserConfig validates pg wire configuration', () => {
+  const base = { dataDir: '/tmp' };
+  const user = { name: 'analyst', password: 'pencil' };
+  assert.throws(() => parseUserConfig({ ...base, pg: 'x' }), { message: 'pg: must be an object' });
+  assert.throws(() => parseUserConfig({ ...base, pg: { enabled: 'yes' } }), {
+    message: 'pg.enabled: must be a boolean',
+  });
+  assert.throws(() => parseUserConfig({ ...base, pg: { host: '' } }), {
+    message: 'pg.host: must be a non-empty string',
+  });
+  assert.throws(() => parseUserConfig({ ...base, pg: { host: 7 } }), ConfigError);
+  assert.throws(() => parseUserConfig({ ...base, pg: { port: 70000 } }), {
+    message: 'pg.port: must be in [0, 65535]',
+  });
+  assert.throws(() => parseUserConfig({ ...base, pg: { users: 'x' } }), {
+    message: 'pg.users: must be an array',
+  });
+  assert.throws(() => parseUserConfig({ ...base, pg: { users: [{}] } }), {
+    message: 'pg.users[0].name: must match [A-Za-z_][A-Za-z0-9_.-]{0,63}',
+  });
+  assert.throws(() => parseUserConfig({ ...base, pg: { users: [{ ...user, tenant: 'Bad!' }] } }), {
+    message: 'pg.users[0].tenant: must match [a-z0-9][a-z0-9-]{0,31}',
+  });
+  assert.throws(() => parseUserConfig({ ...base, pg: { users: [{ name: 'analyst' }] } }), {
+    message: 'pg.users[0].password: is required and must be a non-empty string',
+  });
+  assert.throws(() => parseUserConfig({ ...base, pg: { users: [{ ...user, salt: 7 }] } }), {
+    message: 'pg.users[0].salt: must be 16 bytes of standard base64',
+  });
+  assert.throws(() => parseUserConfig({ ...base, pg: { users: [{ ...user, salt: 'short' }] } }), ConfigError);
+  assert.throws(() => parseUserConfig({ ...base, pg: { users: [{ ...user, iterations: 0 }] } }), ConfigError);
+  assert.throws(() => parseUserConfig({ ...base, pg: { users: [user, { ...user, name: 'analyst' }] } }), {
+    message: 'pg.users[1].name: duplicate user analyst',
+  });
+  assert.throws(() => parseUserConfig({ ...base, pg: { hba: 'x' } }), {
+    message: 'pg.hba: must be an array of rule lines',
+  });
+  assert.throws(() => parseUserConfig({ ...base, pg: { hba: ['host all all 127.0.0.1/32 trust', 7] } }), ConfigError);
+  assert.throws(() => parseUserConfig({ ...base, pg: { hba: ['host all all'] } }), {
+    message: 'pg.hba[0]: must have exactly five fields: type database user address method',
+  });
+  const parsed = parseUserConfig({
+    ...base,
+    pg: { enabled: true, host: '127.0.0.1', port: 0, users: [user], hba: ['host all all 127.0.0.1/32 trust'] },
+  });
+  assert.equal(parsed.pg.enabled, true);
+  assert.equal(parsed.pg.port, 0);
+  assert.equal(parsed.pg.users.length, 1);
+  assert.equal(parsed.pg.users[0]!.tenant, 'default');
+  assert.equal(parsed.pg.hba[0]!.method, 'trust');
+  const defaults = parseUserConfig(base);
+  assert.deepEqual(defaults.pg, { enabled: false, host: '127.0.0.1', port: 5432, users: [], hba: [] });
+});

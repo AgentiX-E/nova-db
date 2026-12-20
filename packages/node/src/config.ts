@@ -1,12 +1,17 @@
+import { randomBytes } from 'node:crypto';
 import type {
   AuthConfig,
   LimitsConfig,
   ListenConfig,
+  PgConfig,
+  PgUserRecord,
   Profile,
   StorageConfig,
   UserConfig,
 } from '@agentix-e/novadb-specs';
 import { ConfigError } from './errors.ts';
+import { parseHbaLine } from './pg/hba.ts';
+import { deriveScramVerifier } from './pg/scram.ts';
 
 const TOP_LEVEL_KEYS = new Set([
   'dataDir',
@@ -19,10 +24,15 @@ const TOP_LEVEL_KEYS = new Set([
   'auth',
   'storage',
   'limits',
+  'pg',
 ]);
 const LISTEN_KEYS = new Set(['host', 'port']);
 const AUTH_KEYS = new Set(['mode', 'tokens']);
 const STORAGE_KEYS = new Set(['fsync']);
+const PG_KEYS = new Set(['enabled', 'host', 'port', 'users', 'hba']);
+const PG_USER_KEYS = new Set(['name', 'tenant', 'password', 'salt', 'iterations']);
+const PG_USER_NAME = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
+const TENANT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const LIMITS_KEYS = new Set([
   'maxBodyBytes',
   'maxItemBytes',
@@ -153,6 +163,88 @@ function parseLimits(value: unknown): LimitsConfig {
   return limits;
 }
 
+function parsePgUser(value: unknown, path: string): PgUserRecord {
+  const raw = expectObject(value, path, PG_USER_KEYS);
+  const name = raw.name;
+  if (typeof name !== 'string' || !PG_USER_NAME.test(name)) {
+    throw new ConfigError(`${path}.name`, 'must match [A-Za-z_][A-Za-z0-9_.-]{0,63}');
+  }
+  const tenant = raw.tenant ?? 'default';
+  if (typeof tenant !== 'string' || !TENANT_ID_PATTERN.test(tenant)) {
+    throw new ConfigError(`${path}.tenant`, 'must match [a-z0-9][a-z0-9-]{0,31}');
+  }
+  const password = raw.password;
+  if (typeof password !== 'string' || password.length === 0) {
+    throw new ConfigError(`${path}.password`, 'is required and must be a non-empty string');
+  }
+  const iterations =
+    raw.iterations === undefined ? 4096 : expectInteger(raw.iterations, `${path}.iterations`, 1, 1_000_000);
+  let salt: Buffer;
+  if (raw.salt === undefined) {
+    salt = randomBytes(16);
+  } else {
+    if (typeof raw.salt !== 'string') {
+      throw new ConfigError(`${path}.salt`, 'must be 16 bytes of standard base64');
+    }
+    salt = Buffer.from(raw.salt, 'base64');
+    if (salt.length !== 16 || salt.toString('base64') !== raw.salt) {
+      throw new ConfigError(`${path}.salt`, 'must be 16 bytes of standard base64');
+    }
+  }
+  return Object.freeze({
+    name,
+    tenant,
+    scram: Object.freeze(deriveScramVerifier(password, salt, iterations)),
+  });
+}
+
+function parsePg(value: unknown): PgConfig {
+  if (value === undefined) {
+    return Object.freeze({
+      enabled: false,
+      host: '127.0.0.1',
+      port: 5432,
+      users: Object.freeze([]),
+      hba: Object.freeze([]),
+    });
+  }
+  const raw = expectObject(value, 'pg', PG_KEYS);
+  const enabled = raw.enabled ?? false;
+  if (typeof enabled !== 'boolean') {
+    throw new ConfigError('pg.enabled', 'must be a boolean');
+  }
+  const host = raw.host ?? '127.0.0.1';
+  if (typeof host !== 'string' || host.length === 0) {
+    throw new ConfigError('pg.host', 'must be a non-empty string');
+  }
+  const port = raw.port === undefined ? 5432 : expectInteger(raw.port, 'pg.port', 0, 65535);
+  const usersRaw = raw.users ?? [];
+  if (!Array.isArray(usersRaw)) {
+    throw new ConfigError('pg.users', 'must be an array');
+  }
+  const seen = new Set<string>();
+  const users = usersRaw.map((entry, index) => {
+    const record = parsePgUser(entry, `pg.users[${index}]`);
+    if (seen.has(record.name)) {
+      throw new ConfigError(`pg.users[${index}].name`, `duplicate user ${record.name}`);
+    }
+    seen.add(record.name);
+    return record;
+  });
+  const hbaRaw = raw.hba ?? [];
+  if (!Array.isArray(hbaRaw) || hbaRaw.some((line) => typeof line !== 'string')) {
+    throw new ConfigError('pg.hba', 'must be an array of rule lines');
+  }
+  const hba = hbaRaw.map((line, index) => Object.freeze(parseHbaLine(line, index)));
+  return Object.freeze({
+    enabled,
+    host,
+    port,
+    users: Object.freeze(users),
+    hba: Object.freeze(hba),
+  });
+}
+
 /**
  * Parse and fully validate startup configuration. The returned object is
  * frozen; unknown keys and out-of-range values are rejected with a
@@ -190,5 +282,6 @@ export function parseUserConfig(input: unknown): UserConfig {
     auth: Object.freeze(parseAuth(raw.auth)),
     storage: Object.freeze(parseStorage(raw.storage)),
     limits: Object.freeze(parseLimits(raw.limits)),
+    pg: parsePg(raw.pg),
   });
 }

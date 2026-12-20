@@ -120,7 +120,7 @@ function parseLimitValue(raw: string): number {
 function parseLiteral(raw: string, params: Readonly<Record<string, JsonValue>> | undefined): JsonValue {
   if (raw.startsWith('$')) {
     const name = raw.slice(1);
-    if (!FIELD_PATTERN.test(name)) unsupported(`invalid parameter reference ${raw}`);
+    if (!/^(?:[A-Za-z_][A-Za-z0-9_]*|[1-9][0-9]*)$/.test(name)) unsupported(`invalid parameter reference ${raw}`);
     if (params === undefined || !(name in params)) {
       throw new NovaError('E_VALIDATION_FAILED', `unknown query parameter $${name}`);
     }
@@ -154,12 +154,30 @@ function parsePredicates(
   });
 }
 
+const SQL_HEAD = /^\s*SELECT\s+([\s\S]+?)\s+FROM\s+([A-Za-z][A-Za-z0-9_-]{0,63})([\s\S]*)$/i;
+
+/** Table named by the leading SELECT ... FROM clause, shared with the SQL surface. */
+export function sqlTableFor(text: string): string | null {
+  const matched = SQL_HEAD.exec(text);
+  return matched === null ? null : matched[2]!;
+}
+
+/** Projection names of the leading SELECT clause, or null for SELECT *. */
+export function sqlColumnsFor(text: string): readonly string[] | null {
+  const matched = SQL_HEAD.exec(text);
+  if (matched === null) return null;
+  const select = matched[1]!.trim();
+  if (select === '*') return null;
+  if (/^COUNT\s*\(\s*\*\s*\)$/i.test(select)) return ['count'];
+  return select.split(',').map((part) => part.trim());
+}
+
 function parseSql(
   text: string,
   tables: readonly string[],
   params: Readonly<Record<string, JsonValue>> | undefined,
 ): QueryPlan {
-  const head = /^\s*SELECT\s+([\s\S]+?)\s+FROM\s+([A-Za-z][A-Za-z0-9_-]{0,63})([\s\S]*)$/i.exec(text);
+  const head = SQL_HEAD.exec(text);
   if (head === null) unsupported('unsupported SQL statement');
   const selectPart = head[1]!.trim();
   const table = head[2]!;

@@ -16,6 +16,39 @@ export interface StorageConfig {
   readonly fsync: boolean;
 }
 
+/** A derived SCRAM-SHA-256 verifier. The plaintext password is never retained. */
+export interface PgScramVerifier {
+  readonly salt: string;
+  readonly iterations: number;
+  readonly storedKey: string;
+  readonly serverKey: string;
+}
+
+export interface PgUserRecord {
+  readonly name: string;
+  readonly tenant: string;
+  readonly scram: PgScramVerifier;
+}
+
+export type PgHbaRuleType = 'host' | 'hostssl' | 'hostnossl';
+
+export interface PgHbaRule {
+  readonly type: PgHbaRuleType;
+  readonly database: string;
+  readonly user: string;
+  readonly address: string;
+  readonly method: string;
+}
+
+/** Read-only PostgreSQL wire listener configuration. */
+export interface PgConfig {
+  readonly enabled: boolean;
+  readonly host: string;
+  readonly port: number;
+  readonly users: readonly PgUserRecord[];
+  readonly hba: readonly PgHbaRule[];
+}
+
 export interface LimitsConfig {
   readonly maxBodyBytes: number;
   readonly maxItemBytes: number;
@@ -37,4 +70,5 @@ export interface UserConfig {
   readonly auth: AuthConfig;
   readonly storage: StorageConfig;
   readonly limits: LimitsConfig;
+  readonly pg: PgConfig;
 }

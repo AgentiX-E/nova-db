@@ -25,7 +25,7 @@ existing one.
 |---|---|
 | Data plane and control plane | `https://<host>` |
 | Operations plane | `https://<host>/control` (separate management port) |
-| SQL | PostgreSQL wire protocol on a dedicated port parallel to HTTPS |
+| SQL | PostgreSQL wire protocol v3.0 on a dedicated port parallel to HTTPS (implemented subset: plaintext TCP, `trust` or `SCRAM-SHA-256`; TLS upgrade, SCRAM-PLUS and delegated `pg_hba` methods are not yet implemented) |
 
 - All traffic is HTTPS. Credentials are injected by the deployment gateway; the user-facing
   API does not define credential fields in request bodies.
@@ -382,6 +382,7 @@ through the control plane).
 | Transport and retries | `ai.transport.maxRetries`, `ai.transport.timeoutMs`, `ai.transport.retryBudgetMs` | startup | `8`, `60000`, `120000` |
 | Query defaults | `ontology.projection.entailment.default` | startup | `none` |
 | Request limits | `limits.maxBodyBytes`, `limits.maxItemBytes`, `limits.maxBatchItems`, `limits.defaultPageSize`, `limits.maxPageSize`, `limits.requestsPerMinute` | startup | `1048576`, `262144`, `1000`, `100`, `1000`, `600` |
+| PostgreSQL wire | `pg.enabled`, `pg.host`, `pg.port`, `pg.users`, `pg.hba` | startup | disabled, `127.0.0.1`, `5432`, `[]`, `[]` |
 
 Secret material is never stored in configuration values: `llm.apiKeyRef` and
 `embedding.apiKeyRef` name an environment variable or secret-store key. The value is
@@ -513,6 +514,65 @@ runtime. Views are validated per language (`sql` requires a non-empty `columns` 
 typed `constraints`; `rules` requires non-empty `rules` and a `closurePolicy` of `NONE`,
 `RDFS` or `OWL_RL`).
 
+### 9.4 PostgreSQL wire read-only surface
+
+When `pg.enabled` is true the server opens a separate TCP port alongside HTTPS in the same
+process. Each `pg.users` entry has a `name`, optional `tenant` (default `default`), a
+`password`, optional `salt` (16 bytes, standard base64) and optional `iterations` (default
+4096). Passwords are converted at startup to SCRAM-SHA-256 verifiers; the parsed
+configuration contains only `{name, tenant, scram}` and never the plaintext password.
+`pg.hba` is an ordered list of five-field rules `type database user address method`:
+`type` is `host`, `hostssl` or `hostnossl`; database and user accept comma lists and `!`
+negation; address accepts `all`, `!all`, or IPv4/IPv6 CIDR; matching is first-match with no
+fall-through, so a missing match refuses the connection. `trust`, `scram-sha-256` and
+`reject` are implemented; other method names are refused with `42501`.
+
+Implemented protocol behavior:
+
+- **Startup.** Protocol 196608 only; `database` must be `novadb` (a missing database falls
+  back to the user name and is refused with `3D000` when it is not `novadb`);
+  `application_name` is reflected in `ParameterStatus`. `SSLRequest` and `GSSENCRequest`
+  receive `N`; clients fall back to plaintext.
+- **Authentication.** `trust` completes immediately after `pg_hba` admission.
+  `scram-sha-256` runs the RFC 5802/7677 exchange over SASL (`SCRAM-SHA-256` only):
+  malformed client-first, wrong username, nonce mismatch, wrong proof length and wrong proof
+  all answer `42501`; malformed SASL framing answers `08P01` and closes the connection.
+- **Simple query (`Q`).** Statements run one per message. Empty input returns
+  `EmptyQueryResponse`; `SET`/`RESET` update whitelisted session variables; every message
+  ends with `ReadyForQuery`. Errors answer `ErrorResponse` followed by `ReadyForQuery('I')`
+  and the connection stays usable.
+- **Extended query (`P`/`B`/`D`/`E`/`S`/`H`/`C`/`X`).** `Parse`, `Bind`, `Describe`,
+  `Execute`, `Close`, `Flush`, `Sync` and `Terminate` are supported with named prepared
+  statements and portals. `Execute` accepts a row limit and returns `PortalSuspended` when
+  rows remain. After an error, messages are discarded until `Sync`, which answers
+  `ReadyForQuery`. Binary parameter or result formats are downgraded to text and reported
+  with a `0A000` warning notice.
+- **Session variables and hints.** The whitelist is `novadb.freshness` (`strong`,
+  `bounded_stale`, `as_of`), `novadb.as_of` (manifest id string; numeric LSN is refused with
+  `0A000`), `novadb.manifest_id`, `novadb.max_stale_ms` (non-negative integer),
+  `novadb.requested_watermark` (positive integer; values above the applied LSN answer
+  `40001`), `novadb.scope` (`GROUP`, `ALL_GROUPS`; `FEDERATED` answers `0A000`),
+  `novadb.tenant` (read-only projection; a different value answers `42501` with
+  `E_TENANT_BOUND`), `novadb.table` and `novadb.api`. Leading `/*+ name=value, ... */`
+  hints apply only to the next statement without changing the session. Unknown variables in
+  `SET` or hints produce a warning notice (`0A000`) and are ignored.
+- **Read-only closure.** `SELECT ... FROM <table>` is accepted and translated to the same
+  `POST /queries` request (including `$1`/`$N` positional parameters). `INSERT`, `UPDATE`,
+  `DELETE`, `MERGE`, `CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `GRANT`, `REVOKE` and `CALL`
+  answer `25006`; `WITH`, `COPY`, `LISTEN`, `NOTIFY`, `BEGIN`/`COMMIT`/`ROLLBACK`,
+  `EXPLAIN`, `PREPARE`, `VALUES` and other unsupported forms answer `0A000`; unknown
+  statements answer `42601`.
+- **Envelope and cancellation.** Each successful result row set is followed by a
+  `NoticeResponse` with severity `NOTICE`, SQLSTATE `00000`, message `novadb.envelope` and
+  detail containing the five-key envelope JSON (`results`, `applied`, `degraded`, `checks`,
+  `explain`), then `CommandComplete` with `SELECT n`. `BackendKeyData` supplies `(pid,
+  secret)` for `CancelRequest`; a matching cancel makes the next statement or execution
+  answer `57014`. Cancel state is checked at statement boundaries, not mid-execution.
+
+Not implemented yet: TLS 1.3 upgrade, SCRAM-SHA-256-PLUS/channel binding, `OAUTHBEARER`,
+certificate/password/MD5/GSS/SSPI/ident/peer/LDAP/RADIUS/PAM/BSD authentication methods, and
+`COPY` streaming. Those inputs receive an explicit refusal rather than silent degradation.
+
 ## 10. Compatibility notes
 
 - Tenancy responses use the governance epoch for `applied`; data-plane responses use the
@@ -521,6 +581,8 @@ typed `constraints`; `rules` requires non-empty `rules` and a `closurePolicy` of
 - Snapshots and manifests are immutable; restoring creates a new position.
 - Unknown fields in configuration parsing and unknown tier combinations are refused by name,
   never ignored.
+- The PostgreSQL wire surface is read-only and shares the query kernel with `POST /queries`;
+  it has no write path, and `engineWriteDelta` stays `0` on every refusal.
 - The single-node package is built against the db-stack commit pinned in
   `upstream.lock.json` and links `@agentix-e/db-node` through `.upstream/db-stack`; the
   linked tree is prepared by `pnpm run link:upstream` and is not part of this repository's

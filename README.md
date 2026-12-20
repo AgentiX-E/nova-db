@@ -21,7 +21,8 @@ are deliberately kept out of this one.
 | Single-cluster Multi-Raft runtime | `packages/node/src/cluster` and the `novadb-cluster` CLI implement real-TCP Multi-Raft groups with elections, replication, fencing tokens, read-index and lease reads, chunked snapshots, partition injection and an HTTP gateway over a deterministic replicated KV state machine; exercised by single-process, three-node, five-node and spawned-CLI tests |
 | Multi-cluster federation runtime | `packages/node/src/cluster/federation*.ts` implements immutable reference envelopes, durable per-peer outboxes, idempotent mirror inbox ledgers, Merkle-bucket anti-entropy repair, quota and allow-list admission, authenticated cross-DC control routes and read-only mirrors; exercised by in-process, supervisor and independent two-process home/mirror E2E tests |
 | Query algebra slice | `POST /queries` implements the SQL/Cypher subset plus a read-only SPARQL 1.1 SELECT profile (BGP, OPTIONAL, UNION, FILTER, aggregates with GROUP BY, property paths and subqueries; `SERVICE` refused), four-metric local vector `nearest` search, durable tenant-scoped `ONTOLOGY_LOAD` with N-Triples parsing and WAL replay, and bounded runtime ontology assessment (`rdfs`, `owl2rl`, `owl2el` profiles, disjointness detection, closed SHACL-style node shapes); tested by real HTTP/WAL tests with four-dimension coverage ≥95% per source file |
-| Ontology assessment and PG Wire | `lang: "assess"` runs deterministic closure for the three runtime profiles and refuses online (`owl2dl`) and frozen (`owl2dl-frozen`) DL reasoning by name; the PostgreSQL wire listener is not implemented yet |
+| Ontology assessment | `lang: "assess"` runs deterministic closure for the three runtime profiles, disjointness and closed shapes, and refuses online (`owl2dl`) and frozen (`owl2dl-frozen`) DL reasoning by name |
+| PostgreSQL wire read-only surface | `packages/node/src/pg` and the `pg` configuration block add a dedicated listener speaking PostgreSQL protocol v3.0: startup negotiation (`SSLRequest`/`GSSENCRequest` answered `N`), `trust` and `SCRAM-SHA-256` authentication with derived verifiers only, first-match `pg_hba` rules with IPv4/IPv6 CIDR and `!` negation, simple and extended query framing, session variables and hint comments mapped onto `POST /queries`, SQLSTATE refusals for writes and unsupported statements, `CancelRequest` and the five-key envelope projected into a `NoticeResponse` (`M=novadb.envelope`). TLS upgrade, SCRAM-PLUS/channel binding, OAUTHBEARER and delegated `pg_hba` methods are not yet implemented |
 | Public release | **Not yet published** — no npm packages, Docker images, or Helm charts are released, and none are supported |
 | SOTA claims | **None.** No public benchmark claim is made until the protocol in [docs/benchmarks/evaluation-protocol.md](docs/benchmarks/evaluation-protocol.md) has been executed in CI with published evidence |
 | Documentation and code language | English only |
@@ -72,6 +73,7 @@ packages/
   specs/        @agentix-e/novadb-specs   type-only contracts, zero runtime code
   node/         @agentix-e/novadb-node    config, envelope, WAL, engine, HTTP gateway, CLI
                 src/cluster/              Multi-Raft groups, TCP transport, KV state machine, federation
+                src/pg/                   PostgreSQL wire v3.0 read-only listener
                 bin/novadb-cluster.ts     multi-group cluster process CLI
 scripts/        lint, per-file coverage gate and the pinned db-stack link script
 upstream.lock.json  db-stack commit and source digests consumed through .upstream/ links
@@ -113,6 +115,13 @@ chunked snapshots that lagging followers install. Followers forward writes and r
 known leader; partitions are injected in both directions through the control plane and
 refuse progress with `E_NO_QUORUM` or `E_QUORUM_UNCONFIRMED`.
 
+The PostgreSQL wire listener is a thin read-only encoding layer over the same query kernel:
+simple and extended query messages are translated into the same `engine.query` request body
+that `POST /queries` uses, write statements are refused before execution with SQLSTATE
+`25006`, and each successful result carries the unchanged five-key envelope in a
+`NoticeResponse` with `M=novadb.envelope` and the envelope JSON in `D`. It binds a separate
+TCP port in the same process and event loop but has no write path of its own.
+
 Two or more clusters federate through `FederationRuntime`. A home cluster records every
 committed entry as an immutable content-addressed envelope in a durable per-peer outbox and
 drains queued batches to a mirror; the mirror admits envelopes only from an allow-listed
@@ -126,8 +135,8 @@ answers `429 E_FEDERATION_QUOTA_EXCEEDED` with `Retry-After`; unavailability and
 faults are classified into named retryable and dead-letter states with an explicit retry
 route. Home and mirror processes are covered by an independent two-process E2E test. Cross-
 group atomic coordination, OWL 2 DL classification and frozen entailment sets, `SERVICE`
-federation, the PostgreSQL wire access surface and the remaining extensions are the next
-implementation stages.
+federation, the remaining PostgreSQL wire features (TLS, SCRAM-PLUS and the delegated
+`pg_hba` methods) and the remaining extensions are the next implementation stages.
 
 ## Documentation map
 

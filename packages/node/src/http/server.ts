@@ -23,6 +23,7 @@ import {
   type OperationResult,
   type ScanQuery,
 } from '../store/engine.ts';
+import { createPgServer, type PgServer } from '../pg/server.ts';
 import { Router } from './router.ts';
 
 const CAPABILITIES: readonly string[] = [
@@ -99,7 +100,12 @@ export interface NovaServer {
   readonly config: UserConfig;
   readonly engine: Engine;
   readonly server: Server;
-  listen(): Promise<{ host: string; port: number }>;
+  readonly pg: PgServer | null;
+  listen(): Promise<{
+    host: string;
+    port: number;
+    pg?: { readonly host: string; readonly port: number };
+  }>;
   close(): Promise<void>;
 }
 
@@ -397,6 +403,9 @@ export function createNovaServer(config: UserConfig): NovaServer {
     limits: config.limits,
   });
   const router = new Router<RequestContext, Reply>();
+  const pgServer: PgServer | null = config.pg.enabled
+    ? createPgServer({ engine, pg: config.pg, capabilities: CAPABILITIES })
+    : null;
   let rateWindow = -1;
   const rateCounts = new Map<string, number>();
   const consumeRate = (tenant: string, principal: string): void => {
@@ -1157,13 +1166,16 @@ export function createNovaServer(config: UserConfig): NovaServer {
   let closing: Promise<void> | null = null;
   const closeOnce = (): Promise<void> => {
     if (closing !== null) return closing;
-    closing = new Promise<void>((resolve) => {
-      server.close(() => {
-        engine.close();
-        resolve();
+    closing = (async (): Promise<void> => {
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+        server.closeAllConnections();
       });
-      server.closeAllConnections();
-    });
+      if (pgServer !== null) await pgServer.close();
+      engine.close();
+    })();
     return closing;
   };
 
@@ -1171,7 +1183,12 @@ export function createNovaServer(config: UserConfig): NovaServer {
     config,
     engine,
     server,
-    listen(): Promise<{ host: string; port: number }> {
+    pg: pgServer,
+    listen(): Promise<{
+      host: string;
+      port: number;
+      pg?: { readonly host: string; readonly port: number };
+    }> {
       return new Promise((resolve, reject) => {
         const onError = (error: Error): void => {
           server.off('listening', onListening);
@@ -1180,7 +1197,20 @@ export function createNovaServer(config: UserConfig): NovaServer {
         const onListening = (): void => {
           server.off('error', onError);
           const address = server.address() as { port: number };
-          resolve({ host: config.listen.host, port: address.port });
+          const httpInfo = { host: config.listen.host, port: address.port };
+          if (pgServer === null) {
+            resolve(httpInfo);
+            return;
+          }
+          pgServer.listen().then(
+            (pgInfo) => {
+              resolve({ ...httpInfo, pg: pgInfo });
+            },
+            (error: unknown) => {
+              server.close();
+              reject(error instanceof Error ? error : new Error('pg listener failed'));
+            },
+          );
         };
         server.once('error', onError);
         server.once('listening', onListening);

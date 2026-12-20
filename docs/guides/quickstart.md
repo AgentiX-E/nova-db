@@ -321,6 +321,53 @@ curl -s -X POST http://127.0.0.1:8080/queries \
 `503 DL_CLASSIFICATION_PENDING` until offline classification ships. Pass `manifestId` to pin
 an archive snapshot (`snapshot: "ARCHIVE_SNAPSHOT"`).
 
+## Read-only PostgreSQL wire surface
+
+The `pg` configuration block enables a PostgreSQL protocol v3.0 listener on its own port.
+Passwords are converted to SCRAM-SHA-256 verifiers at startup; no plaintext password is kept
+in the parsed configuration. Start a server with the listener enabled:
+
+```bash
+node --input-type=module -e "
+import { parseUserConfig } from './packages/node/src/config.ts';
+import { createNovaServer } from './packages/node/src/http/server.ts';
+const config = parseUserConfig({
+  dataDir: './nova-pg',
+  storage: { fsync: false },
+  pg: {
+    enabled: true,
+    host: '127.0.0.1',
+    port: 5432,
+    users: [{ name: 'analyst', password: 'pencil' }],
+    hba: ['host all all 127.0.0.1/32 scram-sha-256'],
+  },
+});
+const server = createNovaServer(config);
+console.log(await server.listen());
+"
+```
+
+Connect with any PostgreSQL client over plaintext TCP; the server answers `SSLRequest` with
+`N`, so `psql` falls back to a non-TLS connection:
+
+```bash
+psql "host=127.0.0.1 port=5432 dbname=novadb user=analyst"
+```
+
+```sql
+SELECT * FROM orders WHERE amount >= 10 LIMIT 5;
+SET novadb.freshness = 'as_of';
+SET novadb.manifest_id = '<manifestId>';
+/*+ novadb.max_stale_ms=500 */ SELECT name FROM orders;
+```
+
+Simple and extended query protocols both work, including parameterized
+`SELECT ... WHERE amount > $1`. Writes are refused with SQLSTATE `25006`, unsupported
+statements with `0A000`; each successful result is followed by a `NOTICE` whose message is
+`novadb.envelope` and whose detail is the same five-key envelope returned by HTTP. TLS
+upgrade, SCRAM-PLUS/channel binding and delegated `pg_hba` methods are not implemented yet,
+so expose the port only on a trusted network until TLS support ships.
+
 ## Tenants and access
 
 Super Admin (`root@platform`) creates a tenant, assigns a Tenant Admin, and the admin
