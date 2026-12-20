@@ -612,14 +612,14 @@ test('tenant admins, roles, bindings and membership follow the access model', as
       'E_VALIDATION_FAILED',
     );
 
-    const revokeAlice = await call(ts.base, 'DELETE', '/tenants/acme/admins/u-alice');
-    assert.equal(revokeAlice.status, 200);
-    assert.deepEqual(resultsOf(revokeAlice), { lastAdminRevoked: true, epoch: 16 });
     assertProblem(
-      await call(ts.base, 'GET', '/tenants/acme', undefined, asPrincipal('u-alice')),
-      403,
-      'E_AUTHZ_FORBIDDEN',
+      await call(ts.base, 'DELETE', '/tenants/acme/admins/u-alice'),
+      409,
+      'E_LAST_ADMIN',
     );
+    const aliceStill = await call(ts.base, 'GET', '/tenants/acme', undefined, asPrincipal('u-alice'));
+    assert.equal(aliceStill.status, 200);
+    assert.equal(asRecord(asRecord(aliceStill.json).checks).authorizedBy, 'u-alice');
   } finally {
     await ts.close();
   }

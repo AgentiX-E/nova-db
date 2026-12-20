@@ -111,8 +111,16 @@ platform vocabulary cannot be extended by tenants.
 The single-node implementation realizes the governance model end to end: each tenant carries
 a monotonic governance epoch that stamps every role, binding, quota and grant change; roles
 and bindings are content-addressed; quotas form a subtree bounded by the tenant root; and
-both a tenant chain and a platform chain hash-link every governance mutation. Data-plane
-routes consult the tenant record and refuse suspended, archiving or deleted tenants by name.
+both a tenant chain and a platform chain hash-link every governance mutation. A tenant owns
+its data key space: tables, items, views, manifests, jobs and queries carrying
+`X-Nova-Tenant` are isolated per tenant, data-plane routes consult the tenant record and
+refuse suspended, archiving or deleted tenants by name, and every request is authorized
+against membership and the route operation (platform, tenant admin, `ALLOW` bindings, with
+`DENY` taking precedence). The root quota (`rows`, `bytes`, `concurrency`) is enforced
+atomically before the WAL append, the gateway rate-limits per `(tenant, principal)` with
+`limits.requestsPerMinute`, and both refusals answer `429` with `Retry-After`. Revoking the
+last tenant admin is refused, and rejected mutations touch neither the governance epoch nor
+either audit chain.
 The role operation catalog is derived by the linked `@agentix-e/db-node` tenancy vocabulary
 primitive from host-declared resource types, and the same upstream package supplies the
 canonical JSON, SHA-256 chain digest, monotonic clock and durable file-sync primitives used

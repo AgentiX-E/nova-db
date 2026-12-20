@@ -20,6 +20,7 @@ test('parseUserConfig applies documented defaults', () => {
     maxBatchItems: 1000,
     defaultPageSize: 100,
     maxPageSize: 1000,
+    requestsPerMinute: 600,
   });
   assert.ok(Object.isFrozen(config));
   assert.ok(Object.isFrozen(config.listen));
@@ -45,6 +46,7 @@ test('parseUserConfig accepts explicit values', () => {
       maxBatchItems: 10,
       defaultPageSize: 2,
       maxPageSize: 5,
+      requestsPerMinute: 120,
     },
   });
   assert.equal(config.profile, 'full');
@@ -56,6 +58,7 @@ test('parseUserConfig accepts explicit values', () => {
   assert.deepEqual(config.auth.tokens, ['alpha', 'beta']);
   assert.equal(config.storage.fsync, false);
   assert.equal(config.limits.maxPageSize, 5);
+  assert.equal(config.limits.requestsPerMinute, 120);
 });
 
 test('parseUserConfig accepts partial nested objects', () => {
@@ -157,6 +160,9 @@ test('parseUserConfig validates profile, listen, auth, storage and limits', () =
   assert.throws(() => parseUserConfig({ dataDir: '/tmp', limits: { maxBatchItems: 0 } }), ConfigError);
   assert.throws(() => parseUserConfig({ dataDir: '/tmp', limits: { defaultPageSize: 0 } }), ConfigError);
   assert.throws(() => parseUserConfig({ dataDir: '/tmp', limits: { maxPageSize: 0 } }), ConfigError);
+  assert.throws(() => parseUserConfig({ dataDir: '/tmp', limits: { requestsPerMinute: 0 } }), {
+    message: 'limits.requestsPerMinute: must be in [1, 1000000]',
+  });
   assert.throws(
     () => parseUserConfig({ dataDir: '/tmp', limits: { defaultPageSize: 50, maxPageSize: 10 } }),
     { message: 'limits.defaultPageSize: must not exceed limits.maxPageSize' },

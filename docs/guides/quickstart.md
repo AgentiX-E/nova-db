@@ -201,6 +201,15 @@ from the configured `principal:secret` token mapping. Every tenancy response rep
 governance `epoch` in `applied` and in `checks`, and `DELETE /runtime` remains the only
 shutdown path.
 
+Add `X-Nova-Tenant: acme` to data-plane requests to work in the tenant's isolated key
+space; the header is required for a named tenant and absent means the bootstrap `default`
+namespace. A bound member needs the route operation in its role (`novadb.table:read`,
+`novadb.table:write`, `novadb.view:read` or `novadb.query:execute`), and a `DENY` binding
+always refuses. The tenant root quota is enforced on writes and concurrent requests with
+`429 E_QUOTA_EXCEEDED`, and requests per `(tenant, principal)` are limited by
+`limits.requestsPerMinute` (default `600`) with `429 E_RATE_LIMITED`; both set
+`Retry-After`.
+
 ## Errors
 
 Every error is `application/problem+json` with a stable `code`, `title`, `status`,

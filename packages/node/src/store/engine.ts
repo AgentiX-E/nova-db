@@ -166,11 +166,13 @@ export interface PutOptions {
   readonly ifMatch?: number;
   readonly ifNoneMatch?: boolean;
   readonly idem?: IdempotencyContext;
+  readonly tenant?: string;
 }
 
 export interface MutationOptions {
   readonly ifMatch?: number;
   readonly idem?: IdempotencyContext;
+  readonly tenant?: string;
 }
 
 export interface BatchWriteInput {
@@ -210,8 +212,24 @@ interface Entry {
 }
 
 interface TableState {
+  readonly tenant: string;
   readonly definition: TableDefinition;
   readonly entries: Map<string, Entry>;
+}
+
+interface StoredView {
+  readonly tenant: string;
+  readonly view: ViewRecord;
+}
+
+interface StoredManifest {
+  readonly tenant: string;
+  readonly manifest: ManifestRecord;
+}
+
+interface TenantUsage {
+  rows: number;
+  bytes: number;
 }
 
 interface TenantCell {
@@ -273,6 +291,14 @@ interface MetaFile {
 
 function encodeItemId(key: ItemKey): string {
   return JSON.stringify([key.partitionKey, key.sortKey ?? null]);
+}
+
+function tenantKey(tenant: string, name: string): string {
+  return `${tenant}\u0000${name}`;
+}
+
+function valueBytes(value: JsonValue): number {
+  return Buffer.byteLength(canonicalJson(value), 'utf8');
 }
 
 function compareKeys(a: ItemKey, b: ItemKey): number {
@@ -339,12 +365,14 @@ export class Engine {
   readonly #wal: WalWriter;
   readonly #limits: EngineLimits;
   readonly #tables = new Map<string, TableState>();
-  readonly #views = new Map<string, ViewRecord>();
+  readonly #views = new Map<string, StoredView>();
   readonly #jobs = new Map<string, JobRecord>();
   readonly #tenants = new Map<string, TenantCell>();
   readonly #grants = new Map<string, SupportGrantRecord>();
   readonly #audit = new Map<string, AuditEntry[]>();
-  readonly #manifests = new Map<string, ManifestRecord>();
+  readonly #manifests = new Map<string, StoredManifest>();
+  readonly #usage = new Map<string, TenantUsage>();
+  readonly #inflight = new Map<string, number>();
   readonly #idempotency = new Map<string, IdempotencyEntry>();
   readonly #clock = createMonotonicClock();
   readonly #epoch: string;
@@ -425,18 +453,22 @@ export class Engine {
     this.#wal.close();
   }
 
-  createTable(input: CreateTableInput, idem?: IdempotencyContext): OperationResult<{ table: TableDefinition }> {
+  createTable(
+    input: CreateTableInput,
+    idem?: IdempotencyContext,
+    tenant = 'default',
+  ): OperationResult<{ table: TableDefinition }> {
     const prepared = this.#validateCreateTableInput(input);
     return this.#commit(idem, (lsn) => {
-      if (this.#tables.has(prepared.name)) {
+      if (this.#tables.has(tenantKey(tenant, prepared.name))) {
         throw new NovaError('E_TABLE_ALREADY_EXISTS', `table ${prepared.name} already exists`);
       }
       const table = this.#tableDefinition(prepared, lsn);
-      const manifest = tableManifest(table, lsn, null, this.#clock.now());
+      const manifest = tableManifest(tenant, table, lsn, null, this.#clock.now());
       return {
         mutations: [
-          { type: 'CREATE_TABLE', table },
-          { type: 'PUT_MANIFEST', manifest },
+          { type: 'CREATE_TABLE', tenant, table },
+          { type: 'PUT_MANIFEST', tenant, manifest },
         ],
         result: { table },
       };
@@ -450,7 +482,7 @@ export class Engine {
   ): OperationResult<{ job: JobRecord }> {
     const prepared = this.#validateCreateTableInput(input);
     return this.#commit(idem, (lsn) => {
-      if (this.#tables.has(prepared.name)) {
+      if (this.#tables.has(tenantKey(tenant, prepared.name))) {
         throw new NovaError('E_TABLE_ALREADY_EXISTS', `table ${prepared.name} already exists`);
       }
       const table = this.#tableDefinition(prepared, lsn);
@@ -461,12 +493,12 @@ export class Engine {
         { tableName: table.name },
         { table: table.name },
       );
-      const manifest = tableManifest(table, lsn, job.jobId, this.#clock.now());
+      const manifest = tableManifest(tenant, table, lsn, job.jobId, this.#clock.now());
       return {
         mutations: [
-          { type: 'CREATE_TABLE', table },
+          { type: 'CREATE_TABLE', tenant, table },
           { type: 'PUT_JOB', job },
-          { type: 'PUT_MANIFEST', manifest },
+          { type: 'PUT_MANIFEST', tenant, manifest },
         ],
         result: { job },
       };
@@ -544,7 +576,7 @@ export class Engine {
     if (waitFor !== undefined && typeof waitFor !== 'boolean') {
       throw new NovaError('E_VALIDATION_FAILED', 'waitFor must be a boolean');
     }
-    const state = this.#requireTable(tableName);
+    const state = this.#requireTable(tableName, tenant);
     const existing = state.definition;
     let analyticsPolicy = existing.analyticsPolicy;
     let indexes = existing.indexes;
@@ -591,11 +623,15 @@ export class Engine {
     return this.#commit<UpdateTableOutcome>(idem, (lsn) => {
       const mutations: Mutation[] = [];
       if (changed) {
-        mutations.push({ type: 'UPDATE_TABLE', table });
+        mutations.push({ type: 'UPDATE_TABLE', tenant, table });
       }
       if (backfill === undefined) {
         if (changed) {
-          mutations.push({ type: 'PUT_MANIFEST', manifest: tableManifest(table, lsn, null, this.#clock.now()) });
+          mutations.push({
+            type: 'PUT_MANIFEST',
+            tenant,
+            manifest: tableManifest(tenant, table, lsn, null, this.#clock.now()),
+          });
         }
         const result: UpdateTableOutcome = { table };
         return { mutations, result };
@@ -610,14 +646,21 @@ export class Engine {
       );
       mutations.push({ type: 'PUT_JOB', job });
       if (changed) {
-        mutations.push({ type: 'PUT_MANIFEST', manifest: tableManifest(table, lsn, job.jobId, this.#clock.now()) });
+        mutations.push({
+          type: 'PUT_MANIFEST',
+          tenant,
+          manifest: tableManifest(tenant, table, lsn, job.jobId, this.#clock.now()),
+        });
       }
       const result: UpdateTableOutcome = { table, job };
       return { mutations, result };
     });
   }
 
-  listJobs(query: JobListQuery = {}): { jobs: readonly JobRecord[]; nextCursor: string | null } {
+  listJobs(
+    query: JobListQuery = {},
+    tenant = 'default',
+  ): { jobs: readonly JobRecord[]; nextCursor: string | null } {
     if (query.state !== undefined && !JOB_STATES.includes(query.state as JobState)) {
       throw new NovaError('E_VALIDATION_FAILED', `state must be one of ${JOB_STATES.join(', ')}`);
     }
@@ -638,6 +681,7 @@ export class Engine {
     }
     const filtered = [...this.#jobs.values()].filter(
       (job) =>
+        job.tenant === tenant &&
         (query.state === undefined || job.state === query.state) &&
         (query.kind === undefined || job.kind === query.kind) &&
         (afterLsn === null || job.createdAtLsn > afterLsn),
@@ -652,34 +696,38 @@ export class Engine {
     };
   }
 
-  getJob(jobId: string): JobRecord {
+  getJob(jobId: string, tenant = 'default'): JobRecord {
     const job = this.#jobs.get(jobId);
-    if (job === undefined) {
+    if (job === undefined || job.tenant !== tenant) {
       throw new NovaError('E_JOB_NOT_FOUND', `job ${jobId} does not exist`);
     }
     return job;
   }
 
-  cancelJob(jobId: string): never {
-    const job = this.getJob(jobId);
+  cancelJob(jobId: string, tenant = 'default'): never {
+    const job = this.getJob(jobId, tenant);
     throw new NovaError('E_JOB_TERMINAL', `job ${jobId} already reached terminal state ${job.state}`, {
       jobId,
       state: job.state,
     });
   }
 
-  query(body: unknown): QueryExecution {
+  query(body: unknown, tenant = 'default'): QueryExecution {
     return executeQuery(body, {
       lsn: this.#lsn,
       epoch: this.#epoch,
       defaultPageSize: this.#limits.defaultPageSize,
       maxPageSize: this.#limits.maxPageSize,
-      rowsOf: (table) => this.#sortedItems(table),
-      hasManifest: (manifestId) => this.#manifests.has(manifestId),
+      rowsOf: (table) => this.#sortedItems(table, tenant),
+      hasManifest: (manifestId) => this.#manifests.has(tenantKey(tenant, manifestId)),
     });
   }
 
-  listManifests(limitInput: number | undefined, cursor?: string): ManifestPage {
+  listManifests(
+    limitInput: number | undefined,
+    cursor?: string,
+    tenant = 'default',
+  ): ManifestPage {
     const limit = this.#resolveLimit(limitInput);
     let after: { lsn: number; id: string } | null = null;
     if (cursor !== undefined) {
@@ -692,10 +740,13 @@ export class Engine {
       }
       after = { lsn: parsed.afterLsn, id: parsed.afterId };
     }
-    const all = [...this.#manifests.values()].sort((a, b) => {
-      if (a.sealLsn !== b.sealLsn) return a.sealLsn - b.sealLsn;
-      return a.manifestId < b.manifestId ? -1 : 1;
-    });
+    const all = [...this.#manifests.values()]
+      .filter((stored) => stored.tenant === tenant)
+      .map((stored) => stored.manifest)
+      .sort((a, b) => {
+        if (a.sealLsn !== b.sealLsn) return a.sealLsn - b.sealLsn;
+        return a.manifestId < b.manifestId ? -1 : 1;
+      });
     const filtered = all.filter(
       (manifest) =>
         after === null ||
@@ -711,12 +762,12 @@ export class Engine {
     return { manifests: page, nextCursor };
   }
 
-  getManifest(manifestId: string): ManifestRecord {
-    const manifest = this.#manifests.get(manifestId);
-    if (manifest === undefined) {
+  getManifest(manifestId: string, tenant = 'default'): ManifestRecord {
+    const stored = this.#manifests.get(tenantKey(tenant, manifestId));
+    if (stored === undefined) {
       throw new NovaError('E_MANIFEST_NOT_FOUND', `manifest ${manifestId} does not exist`);
     }
-    return manifest;
+    return stored.manifest;
   }
 
   createTenant(body: unknown, actor: string, idem?: IdempotencyContext): TenantMutationResult {
@@ -877,9 +928,11 @@ export class Engine {
     if (!state.admins.has(principal)) {
       throw new NovaError('E_ADMIN_NOT_FOUND', `principal ${principal} is not an admin of tenant ${tenantId}`);
     }
+    if (state.admins.size === 1) {
+      throw new NovaError('E_LAST_ADMIN', `tenant ${tenantId} must keep at least one admin`);
+    }
     const outcome = this.#commit(idem, () => {
       const epoch = this.#governanceEpoch + 1;
-      const lastAdminRevoked = state.admins.size === 1;
       const tenant = { ...state.record, epoch };
       return {
         mutations: [
@@ -891,7 +944,7 @@ export class Engine {
           this.#auditMutation('platform', 'admin.revoke', tenantId, epoch),
           this.#auditMutation(`tenant/${tenantId}`, 'admin.revoke', tenantId, epoch),
         ],
-        result: { results: { lastAdminRevoked, epoch }, epoch },
+        result: { results: { lastAdminRevoked: false, epoch }, epoch },
       };
     });
     return this.#tenancyOutcome(outcome);
@@ -1243,18 +1296,76 @@ export class Engine {
     return chain.at(-1)!.chain;
   }
 
-  assertTenantUsable(tenantId: string, dataPlane: boolean): void {
-    if (!dataPlane || tenantId === 'default') return;
+  /**
+   * Gate a data-plane request by tenant lifecycle, membership and the
+   * operation's RBAC grant. The default bootstrap namespace stays open so a
+   * fresh single node serves data before any tenant is created.
+   */
+  authorizeDataPlane(tenantId: string, actor: string, operation: string): void {
+    if (tenantId === 'default') return;
     const state = this.#tenants.get(tenantId);
-    if (state === undefined) return;
+    if (state === undefined) {
+      if (isPlatformPrincipal(actor)) {
+        throw new NovaError('E_TENANT_NOT_FOUND', `tenant ${tenantId} does not exist`);
+      }
+      throw new NovaError('E_TENANT_MISMATCH', `tenant ${tenantId} is not available to ${actor}`);
+    }
     const blocked = BLOCKED_TENANT_STATES[state.record.state];
     if (blocked !== null) {
       throw new NovaError(blocked, `tenant ${tenantId} is ${state.record.state}`);
     }
+    if (isPlatformPrincipal(actor) || state.admins.has(actor)) return;
+    const bindings = [...state.bindings.values()].filter((binding) => binding.principal === actor);
+    if (bindings.length === 0) {
+      throw new NovaError('E_TENANT_MISMATCH', `principal ${actor} is not bound to tenant ${tenantId}`);
+    }
+    if (bindings.some((binding) => binding.effect === 'DENY')) {
+      throw new NovaError('E_AUTHZ_FORBIDDEN', `principal ${actor} is denied in tenant ${tenantId}`);
+    }
+    const allowed = bindings.some(
+      (binding) =>
+        binding.effect === 'ALLOW' &&
+        state.roles.get(binding.roleId)?.operations.includes(operation) === true,
+    );
+    if (!allowed) {
+      throw new NovaError(
+        'E_AUTHZ_FORBIDDEN',
+        `principal ${actor} lacks ${operation} in tenant ${tenantId}`,
+        { operation },
+      );
+    }
   }
 
-  #sortedItems(tableName: string): StoredItem[] {
-    const state = this.#requireTable(tableName);
+  /**
+   * Reserve one in-flight slot against the tenant's concurrency quota.
+   * Returns a release callback that is safe to call more than once.
+   */
+  enterTenant(tenantId: string): () => void {
+    const state = this.#tenants.get(tenantId);
+    if (state === undefined) return () => {};
+    const current = this.#inflight.get(tenantId) ?? 0;
+    if (current >= state.record.quota.concurrency) {
+      throw new NovaError('E_QUOTA_EXCEEDED', `tenant ${tenantId} concurrency quota exceeded`, {
+        tenant: tenantId,
+        dimension: 'concurrency',
+        limit: state.record.quota.concurrency,
+        used: current,
+        retryAfterSeconds: 1,
+      });
+    }
+    this.#inflight.set(tenantId, current + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const remaining = (this.#inflight.get(tenantId) ?? 1) - 1;
+      if (remaining <= 0) this.#inflight.delete(tenantId);
+      else this.#inflight.set(tenantId, remaining);
+    };
+  }
+
+  #sortedItems(tableName: string, tenant = 'default'): StoredItem[] {
+    const state = this.#requireTable(tableName, tenant);
     const items: StoredItem[] = [];
     for (const entry of state.entries.values()) {
       if (entry.item !== null) items.push(entry.item);
@@ -1342,9 +1453,14 @@ export class Engine {
     return state;
   }
 
-  createView(body: unknown, idem?: IdempotencyContext): OperationResult<{ view: ViewRecord }> {
+  createView(
+    body: unknown,
+    idem?: IdempotencyContext,
+    tenant = 'default',
+  ): OperationResult<{ view: ViewRecord }> {
     const normalized = normalizeView(body);
-    const existing = this.#views.get(normalized.name);
+    const stored = this.#views.get(tenantKey(tenant, normalized.name));
+    const existing = stored?.view;
     if (existing !== undefined) {
       if (existing.digest !== normalized.digest) {
         throw new NovaError('E_VIEW_ALREADY_EXISTS', `view ${normalized.name} already exists with different content`, {
@@ -1361,13 +1477,14 @@ export class Engine {
         digest: normalized.digest,
         createdAtLsn: lsn,
       };
-      return { mutations: [{ type: 'PUT_VIEW', view }], result: { view } };
+      return { mutations: [{ type: 'PUT_VIEW', tenant, view }], result: { view } };
     });
   }
 
   listViews(
     limitInput: number | undefined,
     cursor?: string,
+    tenant = 'default',
   ): { views: readonly ViewRecord[]; nextCursor: string | null } {
     const limit = this.#resolveLimit(limitInput);
     let after: string | null = null;
@@ -1381,45 +1498,53 @@ export class Engine {
       }
       after = parsed.after;
     }
-    const names = [...this.#views.keys()].sort();
+    const names = [...this.#views.values()]
+      .filter((entry) => entry.tenant === tenant)
+      .map((entry) => entry.view.name)
+      .sort();
     const remaining = after === null ? names : names.filter((name) => name > after);
     const page = remaining.slice(0, limit);
     const hasMore = remaining.length > limit;
     return {
-      views: page.map((name) => this.#views.get(name)!),
+      views: page.map((name) => this.#views.get(tenantKey(tenant, name))!.view),
       nextCursor: hasMore
         ? encodeCursor({ v: 1, epoch: this.#epoch, after: page[page.length - 1] })
         : null,
     };
   }
 
-  getView(name: string): ViewRecord {
-    const view = this.#views.get(name);
-    if (view === undefined) {
+  getView(name: string, tenant = 'default'): ViewRecord {
+    const stored = this.#views.get(tenantKey(tenant, name));
+    if (stored === undefined) {
       throw new NovaError('E_VIEW_NOT_FOUND', `view ${name} does not exist`);
     }
-    return view;
+    return stored.view;
   }
 
-  viewUsage(name: string): readonly ViewUsage[] {
+  viewUsage(name: string, tenant = 'default'): readonly ViewUsage[] {
     const usages: ViewUsage[] = [];
-    for (const [tableName, state] of this.#tables) {
+    for (const state of this.#tables.values()) {
+      if (state.tenant !== tenant) continue;
       const policy = state.definition.analyticsPolicy;
       if (policy.sql === name) {
-        usages.push({ table: tableName, field: 'analyticsPolicy.sql' });
+        usages.push({ table: state.definition.name, field: 'analyticsPolicy.sql' });
       }
       if (policy.cypher === name) {
-        usages.push({ table: tableName, field: 'analyticsPolicy.cypher' });
+        usages.push({ table: state.definition.name, field: 'analyticsPolicy.cypher' });
       }
     }
     return usages;
   }
 
-  deleteView(name: string, idem?: IdempotencyContext): OperationResult<{ deleted: string }> {
-    if (!this.#views.has(name)) {
+  deleteView(
+    name: string,
+    idem?: IdempotencyContext,
+    tenant = 'default',
+  ): OperationResult<{ deleted: string }> {
+    if (!this.#views.has(tenantKey(tenant, name))) {
       throw new NovaError('E_VIEW_NOT_FOUND', `view ${name} does not exist`);
     }
-    const usedBy = this.viewUsage(name);
+    const usedBy = this.viewUsage(name, tenant);
     if (usedBy.length > 0) {
       throw new NovaError('E_VIEW_REFERENCED', `view ${name} is referenced by table policies`, {
         name,
@@ -1427,12 +1552,16 @@ export class Engine {
       });
     }
     return this.#commit(idem, () => ({
-      mutations: [{ type: 'DELETE_VIEW', name }],
+      mutations: [{ type: 'DELETE_VIEW', tenant, name }],
       result: { deleted: name },
     }));
   }
 
-  transact(body: unknown, idem?: IdempotencyContext): OperationResult<TransactionResult> {
+  transact(
+    body: unknown,
+    idem?: IdempotencyContext,
+    tenant = 'default',
+  ): OperationResult<TransactionResult> {
     if (!isPlainObject(body)) {
       throw new NovaError('E_VALIDATION_FAILED', 'request body must be an object');
     }
@@ -1472,7 +1601,7 @@ export class Engine {
       if (typeof tableName !== 'string') {
         throw new NovaError('E_VALIDATION_FAILED', `operations[${index}].table must be a string`);
       }
-      const state = this.#requireTable(tableName);
+      const state = this.#requireTable(tableName, tenant);
       const op = raw.op;
       if (op !== 'PUT' && op !== 'DELETE') {
         throw new NovaError('E_VALIDATION_FAILED', `operations[${index}].op must be PUT or DELETE`);
@@ -1494,7 +1623,7 @@ export class Engine {
       const mutations: Mutation[] = [];
       let entriesChanged = 0;
       for (const operation of ops) {
-        const state = this.#requireTable(operation.table);
+        const state = this.#requireTable(operation.table, tenant);
         const itemId = encodeItemId(operation.key);
         const planKey = `${operation.table}\u0000${itemId}`;
         let prev = planned.get(planKey);
@@ -1504,12 +1633,25 @@ export class Engine {
         }
         if (operation.op === 'PUT') {
           const version = prev.version + 1;
-          mutations.push({ type: 'PUT_ITEM', table: operation.table, key: operation.key, value: operation.value, version });
+          mutations.push({
+            type: 'PUT_ITEM',
+            tenant,
+            table: operation.table,
+            key: operation.key,
+            value: operation.value,
+            version,
+          });
           planned.set(planKey, { version, live: true });
           entriesChanged += 1;
         } else if (prev.live) {
           const version = prev.version + 1;
-          mutations.push({ type: 'DELETE_ITEM', table: operation.table, key: operation.key, version });
+          mutations.push({
+            type: 'DELETE_ITEM',
+            tenant,
+            table: operation.table,
+            key: operation.key,
+            version,
+          });
           planned.set(planKey, { version, live: false });
           entriesChanged += 1;
         }
@@ -1523,7 +1665,11 @@ export class Engine {
     });
   }
 
-  listTables(limitInput: number | undefined, cursor?: string): { tables: readonly TableSummary[]; nextCursor: string | null } {
+  listTables(
+    limitInput: number | undefined,
+    cursor?: string,
+    tenant = 'default',
+  ): { tables: readonly TableSummary[]; nextCursor: string | null } {
     const limit = this.#resolveLimit(limitInput);
     let after: string | null = null;
     if (cursor !== undefined) {
@@ -1536,11 +1682,16 @@ export class Engine {
       }
       after = parsed.after;
     }
-    const names = [...this.#tables.keys()].sort();
+    const names = [...this.#tables.values()]
+      .filter((state) => state.tenant === tenant)
+      .map((state) => state.definition.name)
+      .sort();
     const remaining = after === null ? names : names.filter((n) => n > after);
     const page = remaining.slice(0, limit);
     const hasMore = remaining.length > limit;
-    const tables = page.map((n) => this.#summarize(this.#tables.get(n)!.definition));
+    const tables = page.map((name) =>
+      this.#summarize(this.#tables.get(tenantKey(tenant, name))!.definition),
+    );
     return {
       tables,
       nextCursor: hasMore
@@ -1549,12 +1700,12 @@ export class Engine {
     };
   }
 
-  getTable(name: string): TableDefinition {
-    return this.#requireTable(name).definition;
+  getTable(name: string, tenant = 'default'): TableDefinition {
+    return this.#requireTable(name, tenant).definition;
   }
 
-  diagnostics(name: string): TableDiagnostics {
-    const state = this.#requireTable(name);
+  diagnostics(name: string, tenant = 'default'): TableDiagnostics {
+    const state = this.#requireTable(name, tenant);
     let live = 0;
     for (const entry of state.entries.values()) {
       if (entry.item !== null) live += 1;
@@ -1576,7 +1727,8 @@ export class Engine {
     value: JsonValue,
     options: PutOptions = {},
   ): OperationResult<{ item: StoredItem }> {
-    const state = this.#requireTable(tableName);
+    const state = this.#requireTable(tableName, options.tenant);
+    const tenant = options.tenant ?? 'default';
     const key = this.#validateKey(state.definition.key, keyInput);
     const valueJson = this.#validateValue(value);
     if (options.ifMatch !== undefined && (!Number.isInteger(options.ifMatch) || options.ifMatch < 0)) {
@@ -1594,13 +1746,20 @@ export class Engine {
       }
       const version = (existing?.version ?? 0) + 1;
       const item: StoredItem = { key, value: valueJson, version, lsn };
-      const mutation: Mutation = { type: 'PUT_ITEM', table: tableName, key, value: valueJson, version };
+      const mutation: Mutation = {
+        type: 'PUT_ITEM',
+        tenant,
+        table: tableName,
+        key,
+        value: valueJson,
+        version,
+      };
       return { mutations: [mutation], result: { item } };
     });
   }
 
-  getItem(tableName: string, keyInput: ItemKey): StoredItem | null {
-    const state = this.#requireTable(tableName);
+  getItem(tableName: string, keyInput: ItemKey, tenant = 'default'): StoredItem | null {
+    const state = this.#requireTable(tableName, tenant);
     const key = this.#validateKey(state.definition.key, keyInput);
     return state.entries.get(encodeItemId(key))?.item ?? null;
   }
@@ -1611,7 +1770,8 @@ export class Engine {
     patch: unknown,
     options: MutationOptions = {},
   ): OperationResult<{ item: StoredItem }> {
-    const state = this.#requireTable(tableName);
+    const state = this.#requireTable(tableName, options.tenant);
+    const tenant = options.tenant ?? 'default';
     const key = this.#validateKey(state.definition.key, keyInput);
     if (!isPlainObject(patch)) {
       throw new NovaError('E_VALIDATION_FAILED', 'patch body must be a JSON object');
@@ -1631,7 +1791,7 @@ export class Engine {
       const version = existing.version + 1;
       const item: StoredItem = { key, value, version, lsn };
       return {
-        mutations: [{ type: 'PUT_ITEM', table: tableName, key, value, version }],
+        mutations: [{ type: 'PUT_ITEM', tenant, table: tableName, key, value, version }],
         result: { item },
       };
     });
@@ -1642,7 +1802,8 @@ export class Engine {
     keyInput: ItemKey,
     options: MutationOptions = {},
   ): OperationResult<{ deleted: boolean }> {
-    const state = this.#requireTable(tableName);
+    const state = this.#requireTable(tableName, options.tenant);
+    const tenant = options.tenant ?? 'default';
     const key = this.#validateKey(state.definition.key, keyInput);
     const id = encodeItemId(key);
     const existing = state.entries.get(id);
@@ -1659,7 +1820,7 @@ export class Engine {
     return this.#commit(options.idem, () => {
       const version = (existing?.version ?? 0) + 1;
       return {
-        mutations: [{ type: 'DELETE_ITEM', table: tableName, key, version }],
+        mutations: [{ type: 'DELETE_ITEM', tenant, table: tableName, key, version }],
         result: { deleted: true },
       };
     });
@@ -1669,8 +1830,9 @@ export class Engine {
     tableName: string,
     input: BatchWriteInput,
     idem?: IdempotencyContext,
+    tenant = 'default',
   ): OperationResult<BatchWriteResult> {
-    const state = this.#requireTable(tableName);
+    const state = this.#requireTable(tableName, tenant);
     if (!isPlainObject(input) || !Array.isArray(input.mutations) || input.mutations.length === 0) {
       throw new NovaError('E_VALIDATION_FAILED', 'items must be a non-empty array');
     }
@@ -1750,6 +1912,7 @@ export class Engine {
           const version = prev.version + 1;
           walMutations.push({
             type: 'PUT_ITEM',
+            tenant,
             table: tableName,
             key: mutation.key,
             value: mutation.value!,
@@ -1759,7 +1922,13 @@ export class Engine {
           entriesAdded += 1;
         } else if (prev.live) {
           const version = prev.version + 1;
-          walMutations.push({ type: 'DELETE_ITEM', table: tableName, key: mutation.key, version });
+          walMutations.push({
+            type: 'DELETE_ITEM',
+            tenant,
+            table: tableName,
+            key: mutation.key,
+            version,
+          });
           planned.set(id, { version, live: false });
         }
       }
@@ -1773,8 +1942,8 @@ export class Engine {
     });
   }
 
-  scan(tableName: string, query: ScanQuery = {}): ScanOutcome {
-    const state = this.#requireTable(tableName);
+  scan(tableName: string, query: ScanQuery = {}, tenant = 'default'): ScanOutcome {
+    const state = this.#requireTable(tableName, tenant);
     const limit = this.#resolveLimit(query.limit);
     const order = query.order ?? 'asc';
     if (order !== 'asc' && order !== 'desc') {
@@ -2089,7 +2258,7 @@ export class Engine {
     if (typeof indexName !== 'string' || !NAME_PATTERN.test(indexName)) {
       throw new NovaError('E_VALIDATION_FAILED', 'indexName must match [A-Za-z][A-Za-z0-9_-]{0,63}');
     }
-    const state = this.#requireTable(tableName);
+    const state = this.#requireTable(tableName, tenant);
     const has = state.definition.indexes.includes(indexName);
     if (kind === 'DROP_INDEX' && !has) {
       throw new NovaError('E_VALIDATION_FAILED', `index ${indexName} does not exist on table ${tableName}`);
@@ -2106,7 +2275,7 @@ export class Engine {
       const job = this.#jobRecord(kind, tenant, lsn, { tableName, indexName }, { table: tableName, indexName, changed });
       const mutations: Mutation[] = changed
         ? [
-            { type: 'UPDATE_TABLE', table },
+            { type: 'UPDATE_TABLE', tenant, table },
             { type: 'PUT_JOB', job },
           ]
         : [{ type: 'PUT_JOB', job }];
@@ -2128,7 +2297,7 @@ export class Engine {
     if (typeof tableName !== 'string') {
       throw new NovaError('E_VALIDATION_FAILED', 'tableName must be a string');
     }
-    const state = this.#requireTable(tableName);
+    const state = this.#requireTable(tableName, tenant);
     const range = this.#normalizeBackfillRange(spec, this.#lsn + 1);
     return this.#commit(idem, (lsn) => {
       const counts = this.#countItemsInRange(state, range.fromLsn, range.toLsn);
@@ -2234,8 +2403,8 @@ export class Engine {
     return limit;
   }
 
-  #requireTable(name: string): TableState {
-    const state = this.#tables.get(name);
+  #requireTable(name: string, tenant = 'default'): TableState {
+    const state = this.#tables.get(tenantKey(tenant, name));
     if (state === undefined) {
       throw new NovaError('E_TABLE_NOT_FOUND', `table ${name} does not exist`);
     }
@@ -2244,6 +2413,75 @@ export class Engine {
 
   #idemId(context: IdempotencyContext): string {
     return `${context.scope}\u0000${context.key}`;
+  }
+
+  #adjustUsage(tenant: string, rowsDelta: number, bytesDelta: number): void {
+    const usage = this.#usage.get(tenant) ?? { rows: 0, bytes: 0 };
+    usage.rows += rowsDelta;
+    usage.bytes += bytesDelta;
+    this.#usage.set(tenant, usage);
+  }
+
+  #assertQuota(mutations: readonly Mutation[]): void {
+    type DataMutation = Extract<Mutation, { type: 'PUT_ITEM' | 'DELETE_ITEM' }>;
+    const touched = new Map<string, DataMutation[]>();
+    for (const mutation of mutations) {
+      if (mutation.type !== 'PUT_ITEM' && mutation.type !== 'DELETE_ITEM') continue;
+      const own = touched.get(mutation.tenant);
+      if (own === undefined) touched.set(mutation.tenant, [mutation]);
+      else own.push(mutation);
+    }
+    for (const [tenant, own] of touched) {
+      const state = this.#tenants.get(tenant);
+      if (state === undefined) continue;
+      const usage = this.#usage.get(tenant) ?? { rows: 0, bytes: 0 };
+      let rows = usage.rows;
+      let bytes = usage.bytes;
+      const overlay = new Map<string, { live: boolean; bytes: number }>();
+      for (const mutation of own) {
+        const id = `${mutation.table}\u0000${encodeItemId(mutation.key)}`;
+        let previous = overlay.get(id);
+        if (previous === undefined) {
+          const tableState = this.#tables.get(tenantKey(tenant, mutation.table));
+          const item = tableState?.entries.get(encodeItemId(mutation.key))?.item ?? null;
+          previous =
+            item === null
+              ? { live: false, bytes: 0 }
+              : { live: true, bytes: valueBytes(item.value) };
+        }
+        if (mutation.type === 'PUT_ITEM') {
+          const nextBytes = valueBytes(mutation.value);
+          if (!previous.live) rows += 1;
+          bytes += nextBytes - previous.bytes;
+          overlay.set(id, { live: true, bytes: nextBytes });
+        } else {
+          if (previous.live) {
+            rows -= 1;
+            bytes -= previous.bytes;
+          }
+          overlay.set(id, { live: false, bytes: 0 });
+        }
+      }
+      const quota = state.record.quota;
+      if (rows > quota.rows) {
+        throw new NovaError('E_QUOTA_EXCEEDED', `tenant ${tenant} rows quota exceeded`, {
+          tenant,
+          dimension: 'rows',
+          limit: quota.rows,
+          used: rows,
+          retryAfterSeconds: 1,
+        });
+      }
+      if (bytes > quota.bytes) {
+        throw new NovaError('E_QUOTA_EXCEEDED', `tenant ${tenant} bytes quota exceeded`, {
+          tenant,
+          dimension: 'bytes',
+          limit: quota.bytes,
+          used: bytes,
+          retryAfterSeconds: 1,
+        });
+      }
+    }
   }
 
   #commit<T>(
@@ -2261,6 +2499,7 @@ export class Engine {
     }
     const lsn = this.#lsn + 1;
     const { mutations, result } = build(lsn);
+    this.#assertQuota(mutations);
     const record: WalRecord = {
       lsn,
       epoch: this.#epoch,
@@ -2304,24 +2543,45 @@ export class Engine {
   #applyMutation(mutation: Mutation, lsn: number): void {
     switch (mutation.type) {
       case 'CREATE_TABLE': {
-        this.#tables.set(mutation.table.name, { definition: mutation.table, entries: new Map() });
-        break;
-      }
-      case 'PUT_ITEM': {
-        const state = this.#tables.get(mutation.table);
-        if (state === undefined) throw new Error(`WAL references unknown table ${mutation.table}`);
-        const key = mutation.key;
-        state.entries.set(encodeItemId(key), {
-          item: { key, value: mutation.value, version: mutation.version, lsn },
-          version: mutation.version,
-          lsn,
+        const key = tenantKey(mutation.tenant, mutation.table.name);
+        if (this.#tables.has(key)) {
+          throw new Error(`WAL references duplicate table ${mutation.table.name}`);
+        }
+        this.#tables.set(key, {
+          tenant: mutation.tenant,
+          definition: mutation.table,
+          entries: new Map(),
         });
         break;
       }
-      case 'DELETE_ITEM': {
-        const state = this.#tables.get(mutation.table);
+      case 'PUT_ITEM': {
+        const state = this.#tables.get(tenantKey(mutation.tenant, mutation.table));
         if (state === undefined) throw new Error(`WAL references unknown table ${mutation.table}`);
-        state.entries.set(encodeItemId(mutation.key), {
+        const id = encodeItemId(mutation.key);
+        const previous = state.entries.get(id)?.item ?? null;
+        const previousBytes = previous === null ? 0 : valueBytes(previous.value);
+        const nextBytes = valueBytes(mutation.value);
+        state.entries.set(id, {
+          item: { key: mutation.key, value: mutation.value, version: mutation.version, lsn },
+          version: mutation.version,
+          lsn,
+        });
+        this.#adjustUsage(
+          mutation.tenant,
+          previous === null ? 1 : 0,
+          nextBytes - previousBytes,
+        );
+        break;
+      }
+      case 'DELETE_ITEM': {
+        const state = this.#tables.get(tenantKey(mutation.tenant, mutation.table));
+        if (state === undefined) throw new Error(`WAL references unknown table ${mutation.table}`);
+        const id = encodeItemId(mutation.key);
+        const previous = state.entries.get(id)?.item ?? null;
+        if (previous !== null) {
+          this.#adjustUsage(mutation.tenant, -1, -valueBytes(previous.value));
+        }
+        state.entries.set(id, {
           item: null,
           version: mutation.version,
           lsn,
@@ -2329,17 +2589,21 @@ export class Engine {
         break;
       }
       case 'UPDATE_TABLE': {
-        const state = this.#tables.get(mutation.table.name);
+        const key = tenantKey(mutation.tenant, mutation.table.name);
+        const state = this.#tables.get(key);
         if (state === undefined) throw new Error(`WAL update references unknown table ${mutation.table.name}`);
-        this.#tables.set(mutation.table.name, { definition: mutation.table, entries: state.entries });
+        this.#tables.set(key, { tenant: state.tenant, definition: mutation.table, entries: state.entries });
         break;
       }
       case 'PUT_VIEW': {
-        this.#views.set(mutation.view.name, mutation.view);
+        this.#views.set(tenantKey(mutation.tenant, mutation.view.name), {
+          tenant: mutation.tenant,
+          view: mutation.view,
+        });
         break;
       }
       case 'DELETE_VIEW': {
-        this.#views.delete(mutation.name);
+        this.#views.delete(tenantKey(mutation.tenant, mutation.name));
         break;
       }
       case 'PUT_JOB': {
@@ -2390,7 +2654,10 @@ export class Engine {
         break;
       }
       case 'PUT_MANIFEST': {
-        this.#manifests.set(mutation.manifest.manifestId, mutation.manifest);
+        this.#manifests.set(tenantKey(mutation.tenant, mutation.manifest.manifestId), {
+          tenant: mutation.tenant,
+          manifest: mutation.manifest,
+        });
         break;
       }
     }

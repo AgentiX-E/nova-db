@@ -4,16 +4,17 @@ import { canonicalJson } from '../envelope.ts';
 
 /**
  * Build the content-addressed table manifest emitted on every committed table
- * definition change. The manifest id is derived from the state hash, so the
- * same definition always addresses the same manifest.
+ * definition change. The state hash covers the tenant and the definition, so
+ * identical definitions in different tenants never share a manifest id.
  */
 export function tableManifest(
+  tenant: string,
   definition: TableDefinition,
   sealLsn: number,
   jobId: string | null,
   nowMs: number,
 ): ManifestRecord {
-  const stateHash = chainDigest(canonicalJson(definition));
+  const stateHash = chainDigest(canonicalJson({ tenant, definition }));
   return {
     manifestId: `tm-${stateHash.slice(0, 16)}`,
     kind: 'TABLE_MANIFEST',

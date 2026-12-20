@@ -409,13 +409,17 @@ test('WAL replay restores jobs, views, table policies and transactions', () => {
     first.createJob({ kind: 'CREATE_INDEX', tableName: 'orders', indexName: 'g1' }, 'acme');
     first.createView({ name: 'orders_sql', lang: 'sql', columns: { id: 'INT64' } });
     first.updateTable('orders', { analyticsPolicy: { sql: 'orders_sql' }, lifecycleRule: { hotOnly: true } }, 'acme');
-    const tx = first.transact({
-      operations: [
-        { table: 'orders', op: 'PUT', key: { partitionKey: 'p1' }, value: { total: 5 } },
-        { table: 'orders', op: 'PUT', key: { partitionKey: 'p2' }, value: { total: 6 } },
-        { table: 'orders', op: 'DELETE', key: { partitionKey: 'p2' } },
-      ],
-    });
+    const tx = first.transact(
+      {
+        operations: [
+          { table: 'orders', op: 'PUT', key: { partitionKey: 'p1' }, value: { total: 5 } },
+          { table: 'orders', op: 'PUT', key: { partitionKey: 'p2' }, value: { total: 6 } },
+          { table: 'orders', op: 'DELETE', key: { partitionKey: 'p2' } },
+        ],
+      },
+      undefined,
+      'acme',
+    );
     assert.equal(tx.result.entriesChanged, 3);
     first.close();
 
@@ -427,15 +431,24 @@ test('WAL replay restores jobs, views, table policies and transactions', () => {
     try {
       assert.equal(reopened.jobCount, 2);
       assert.equal(reopened.viewCount, 1);
-      assert.equal(reopened.getJob('job-1').kind, 'CREATE_TABLE');
+      assert.equal(reopened.getJob('job-1', 'acme').kind, 'CREATE_TABLE');
       assert.equal(reopened.getView('orders_sql').lang, 'sql');
-      const table = reopened.getTable('orders');
+      const table = reopened.getTable('orders', 'acme');
       assert.deepEqual(table.indexes, ['g1']);
       assert.deepEqual(table.analyticsPolicy, { sql: 'orders_sql' });
       assert.deepEqual(table.lifecycleRule, { hotOnly: true });
-      assert.deepEqual(reopened.getItem('orders', { partitionKey: 'p1' })?.value, { total: 5 });
-      assert.equal(reopened.getItem('orders', { partitionKey: 'p2' }), null);
-      assert.equal(reopened.transact({ operations: [{ table: 'orders', op: 'DELETE', key: { partitionKey: 'p1' } }] }).result.entriesChanged, 1);
+      assert.deepEqual(reopened.getItem('orders', { partitionKey: 'p1' }, 'acme')?.value, { total: 5 });
+      assert.equal(reopened.getItem('orders', { partitionKey: 'p2' }, 'acme'), null);
+      assert.equal(
+        reopened.transact(
+          { operations: [{ table: 'orders', op: 'DELETE', key: { partitionKey: 'p1' } }] },
+          undefined,
+          'acme',
+        ).result.entriesChanged,
+        1,
+      );
+      assert.throws(() => reopened.getTable('orders'), { code: 'E_TABLE_NOT_FOUND' });
+      assert.throws(() => reopened.getJob('job-1'), { code: 'E_JOB_NOT_FOUND' });
     } finally {
       reopened.close();
     }

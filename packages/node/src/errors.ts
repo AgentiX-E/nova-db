@@ -34,6 +34,8 @@ export type NovaErrorCode =
   | 'E_AUDIT_WRITER_ESCAPE'
   | 'E_CEILING_EXCEEDED'
   | 'E_QUOTA_CEILING'
+  | 'E_QUOTA_EXCEEDED'
+  | 'E_RATE_LIMITED'
   | 'E_OPERATION_UNKNOWN'
   | 'E_INVALID_TRANSITION'
   | 'E_ROLE_RESERVED'
@@ -102,6 +104,8 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_AUDIT_WRITER_ESCAPE: { status: 403, title: 'Cannot read another writer audit chain', retryable: false },
   E_CEILING_EXCEEDED: { status: 422, title: 'Tenant ceiling exceeded', retryable: false },
   E_QUOTA_CEILING: { status: 422, title: 'Quota exceeds parent ceiling', retryable: false },
+  E_QUOTA_EXCEEDED: { status: 429, title: 'Tenant quota exceeded', retryable: true },
+  E_RATE_LIMITED: { status: 429, title: 'Request rate limit exceeded', retryable: true },
   E_OPERATION_UNKNOWN: { status: 400, title: 'Unknown operation', retryable: false },
   E_INVALID_TRANSITION: { status: 409, title: 'Invalid tenant state transition', retryable: false },
   E_ROLE_RESERVED: { status: 409, title: 'Reserved role cannot be modified', retryable: false },

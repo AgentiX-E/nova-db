@@ -268,11 +268,32 @@ function resolvePrincipal(config: UserConfig, headers: IncomingMessage['headers'
   return matched;
 }
 
+function dataPlaneOperation(method: string, pathname: string): string | null {
+  if (pathname === '/queries') return 'novadb.query:execute';
+  if (pathname === '/views' || pathname.startsWith('/views/')) {
+    return method === 'GET' ? 'novadb.view:read' : 'novadb.table:write';
+  }
+  if (
+    pathname === '/tables' ||
+    pathname.startsWith('/tables/') ||
+    pathname === '/manifests' ||
+    pathname.startsWith('/manifests/') ||
+    pathname === '/jobs' ||
+    pathname.startsWith('/jobs/') ||
+    pathname === '/transactions'
+  ) {
+    return method === 'GET' ? 'novadb.table:read' : 'novadb.table:write';
+  }
+  return null;
+}
+
 function writeProblem(res: ServerResponse, error: NovaError): void {
   const body = Buffer.from(JSON.stringify(error.toProblem()), 'utf8');
+  const retryAfter = error.context?.retryAfterSeconds;
   res.writeHead(error.status, {
     'content-type': 'application/problem+json; charset=utf-8',
     'content-length': String(body.length),
+    ...(typeof retryAfter === 'number' ? { 'retry-after': String(retryAfter) } : {}),
   });
   res.end(body);
 }
@@ -376,6 +397,27 @@ export function createNovaServer(config: UserConfig): NovaServer {
     limits: config.limits,
   });
   const router = new Router<RequestContext, Reply>();
+  let rateWindow = -1;
+  const rateCounts = new Map<string, number>();
+  const consumeRate = (tenant: string, principal: string): void => {
+    const now = Date.now();
+    const windowId = Math.floor(now / 60_000);
+    if (windowId !== rateWindow) {
+      rateCounts.clear();
+      rateWindow = windowId;
+    }
+    const key = `${tenant}\u0000${principal}`;
+    const used = rateCounts.get(key) ?? 0;
+    if (used >= config.limits.requestsPerMinute) {
+      const retryAfterSeconds = Math.max(1, 60 - Math.floor((now % 60_000) / 1000));
+      throw new NovaError('E_RATE_LIMITED', `rate limit exceeded for ${principal} in tenant ${tenant}`, {
+        tenant,
+        limitPerMinute: config.limits.requestsPerMinute,
+        retryAfterSeconds,
+      });
+    }
+    rateCounts.set(key, used + 1);
+  };
 
   router.add('GET', '/capabilities', () => ({
     status: 200,
@@ -460,7 +502,7 @@ export function createNovaServer(config: UserConfig): NovaServer {
     via: 'tenancy',
   });
 
-  const clusterSnapshot = (includes: ReadonlySet<string>): Record<string, unknown> => ({
+  const clusterSnapshot = (includes: ReadonlySet<string>, tenant: string): Record<string, unknown> => ({
     mode: 'single-node',
     nodeId: 'node-1',
     epoch: engine.epoch,
@@ -470,7 +512,7 @@ export function createNovaServer(config: UserConfig): NovaServer {
     ...(includes.has('balance') ? { balance: { skew: 0, equal: true } } : {}),
     ...(includes.has('pools') ? { pools: { readSlots: config.readSlots, min: 1, max: 1 } } : {}),
     ...(includes.has('manifests')
-      ? { manifests: { items: engine.listManifests(undefined).manifests } }
+      ? { manifests: { items: engine.listManifests(undefined, undefined, tenant).manifests } }
       : {}),
     ...(includes.has('views') ? { views: { count: engine.viewCount } } : {}),
     ...(includes.has('jobs') ? { jobs: { count: engine.jobCount } } : {}),
@@ -523,7 +565,7 @@ export function createNovaServer(config: UserConfig): NovaServer {
   });
 
   router.add('POST', '/views', (_params, ctx) => {
-    const outcome = engine.createView(ctx.body, idemContext(ctx));
+    const outcome = engine.createView(ctx.body, idemContext(ctx), ctx.tenant);
     const view = outcome.result.view;
     return {
       status: 201,
@@ -543,7 +585,7 @@ export function createNovaServer(config: UserConfig): NovaServer {
 
   router.add('GET', '/views', (_params, ctx) => {
     checkQueryKeys(ctx.url, VIEW_LIST_QUERY_KEYS);
-    const list = engine.listViews(parseLimitParam(ctx.url), ctx.url.searchParams.get('cursor') ?? undefined);
+    const list = engine.listViews(parseLimitParam(ctx.url), ctx.url.searchParams.get('cursor') ?? undefined, ctx.tenant);
     const headers: Record<string, string> = {};
     if (list.nextCursor !== null) {
       headers.link = `</views?cursor=${encodeURIComponent(list.nextCursor)}>; rel="next"`;
@@ -566,7 +608,7 @@ export function createNovaServer(config: UserConfig): NovaServer {
 
   router.add('GET', '/views/:name', (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    const view = engine.getView(params.name!);
+    const view = engine.getView(params.name!, ctx.tenant);
     return {
       status: 200,
       results: {
@@ -577,7 +619,7 @@ export function createNovaServer(config: UserConfig): NovaServer {
           declaration: view.declaration,
           digest: view.digest,
           createdAtLsn: view.createdAtLsn,
-          usedBy: engine.viewUsage(view.name),
+          usedBy: engine.viewUsage(view.name, ctx.tenant),
         },
       },
       applied: engine.lsn,
@@ -586,19 +628,23 @@ export function createNovaServer(config: UserConfig): NovaServer {
 
   router.add('DELETE', '/views/:name', (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    const outcome = engine.deleteView(params.name!, idemContext(ctx));
+    const outcome = engine.deleteView(params.name!, idemContext(ctx), ctx.tenant);
     return { status: 204, applied: outcome.applied, duplicate: outcome.duplicate };
   });
 
   router.add('POST', '/queries', (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    const outcome = engine.query(ctx.body);
+    const outcome = engine.query(ctx.body, ctx.tenant);
     return { status: 200, results: outcome.results, applied: outcome.applied, barrier: 'READ_INDEX' };
   });
 
   router.add('GET', '/manifests', (_params, ctx) => {
     checkQueryKeys(ctx.url, VIEW_LIST_QUERY_KEYS);
-    const page = engine.listManifests(parseLimitParam(ctx.url), ctx.url.searchParams.get('cursor') ?? undefined);
+    const page = engine.listManifests(
+      parseLimitParam(ctx.url),
+      ctx.url.searchParams.get('cursor') ?? undefined,
+      ctx.tenant,
+    );
     const headers: Record<string, string> = {};
     if (page.nextCursor !== null) {
       headers.link = `</manifests?cursor=${encodeURIComponent(page.nextCursor)}>; rel="next"`;
@@ -613,7 +659,7 @@ export function createNovaServer(config: UserConfig): NovaServer {
 
   router.add('GET', '/manifests/:id', (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return { status: 200, results: { manifest: engine.getManifest(params.id!) }, applied: engine.lsn };
+    return { status: 200, results: { manifest: engine.getManifest(params.id!, ctx.tenant) }, applied: engine.lsn };
   });
 
   router.add('POST', '/tenants', (_params, ctx) => {
@@ -796,7 +842,7 @@ export function createNovaServer(config: UserConfig): NovaServer {
       ...(cursor === null ? {} : { cursor }),
     };
     const limit = parseLimitParam(ctx.url);
-    const list = engine.listJobs({ ...query, ...(limit === undefined ? {} : { limit }) });
+    const list = engine.listJobs({ ...query, ...(limit === undefined ? {} : { limit }) }, ctx.tenant);
     const headers: Record<string, string> = {};
     if (list.nextCursor !== null) {
       const linkParams = new URLSearchParams(ctx.url.searchParams);
@@ -813,12 +859,12 @@ export function createNovaServer(config: UserConfig): NovaServer {
 
   router.add('GET', '/jobs/:jobId', (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return { status: 200, results: { job: engine.getJob(params.jobId!) }, applied: engine.lsn };
+    return { status: 200, results: { job: engine.getJob(params.jobId!, ctx.tenant) }, applied: engine.lsn };
   });
 
   router.add('DELETE', '/jobs/:jobId', (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return engine.cancelJob(params.jobId!);
+    return engine.cancelJob(params.jobId!, ctx.tenant);
   });
 
   router.add('POST', '/barriers', (_params, ctx) => {
@@ -831,14 +877,14 @@ export function createNovaServer(config: UserConfig): NovaServer {
 
   router.add('POST', '/transactions', (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return transactionReply(engine.transact(ctx.body, idemContext(ctx)));
+    return transactionReply(engine.transact(ctx.body, idemContext(ctx), ctx.tenant));
   });
 
   router.add('GET', '/cluster', (_params, ctx) => {
     checkQueryKeys(ctx.url, CLUSTER_QUERY_KEYS);
     return {
       status: 200,
-      results: { cluster: clusterSnapshot(parseClusterIncludes(ctx.url)) },
+      results: { cluster: clusterSnapshot(parseClusterIncludes(ctx.url), ctx.tenant) },
       applied: engine.lsn,
     };
   });
@@ -854,7 +900,7 @@ export function createNovaServer(config: UserConfig): NovaServer {
     if (kind === 'CROSS_GROUP_TX') {
       const rest: Record<string, unknown> = { ...body };
       delete rest.kind;
-      return transactionReply(engine.transact(rest, idemContext(ctx)));
+      return transactionReply(engine.transact(rest, idemContext(ctx), ctx.tenant));
     }
     if (kind === 'SHUTDOWN') {
       rejectUnknownKeys(body, ['kind', 'drain'], 'body');
@@ -875,7 +921,7 @@ export function createNovaServer(config: UserConfig): NovaServer {
     checkQueryKeys(ctx.url, LIST_TABLES_QUERY_KEYS);
     const limit = parseLimitParam(ctx.url);
     const cursor = ctx.url.searchParams.get('cursor') ?? undefined;
-    const list = engine.listTables(limit, cursor);
+    const list = engine.listTables(limit, cursor, ctx.tenant);
     const headers: Record<string, string> = {};
     if (list.nextCursor !== null) {
       headers.link = `</tables?cursor=${encodeURIComponent(list.nextCursor)}>; rel="next"`;
@@ -894,17 +940,17 @@ export function createNovaServer(config: UserConfig): NovaServer {
     if (include !== null && include !== 'all') {
       throw new NovaError('E_VALIDATION_FAILED', "include must be 'all'");
     }
-    const definition = engine.getTable(params.table!);
+    const definition = engine.getTable(params.table!, ctx.tenant);
     const view = tableView(definition);
     if (include === 'all') {
-      view.diagnostics = engine.diagnostics(definition.name);
+      view.diagnostics = engine.diagnostics(definition.name, ctx.tenant);
     }
     return { status: 200, results: { table: view }, applied: engine.lsn };
   });
 
-  router.add('GET', '/tables/:table/diagnostics', (params) => ({
+  router.add('GET', '/tables/:table/diagnostics', (params, ctx) => ({
     status: 200,
-    results: engine.diagnostics(params.table!),
+    results: engine.diagnostics(params.table!, ctx.tenant),
     applied: engine.lsn,
   }));
 
@@ -915,6 +961,7 @@ export function createNovaServer(config: UserConfig): NovaServer {
       params.table!,
       { mutations, conditions },
       idemContext(ctx),
+      ctx.tenant,
     );
     return {
       status: 200,
@@ -949,7 +996,11 @@ export function createNovaServer(config: UserConfig): NovaServer {
         : { cursor: ctx.url.searchParams.get('cursor')! }),
     };
     const limit = parseLimitParam(ctx.url);
-    const scan = engine.scan(params.table!, { ...query, ...(limit === undefined ? {} : { limit }) });
+    const scan = engine.scan(
+      params.table!,
+      { ...query, ...(limit === undefined ? {} : { limit }) },
+      ctx.tenant,
+    );
     const headers: Record<string, string> = {};
     if (scan.nextCursor !== null) {
       const linkParams = new URLSearchParams(ctx.url.searchParams);
@@ -966,7 +1017,7 @@ export function createNovaServer(config: UserConfig): NovaServer {
 
   router.add('PUT', '/tables/:table/items/:key', (params, ctx) => {
     checkQueryKeys(ctx.url, ITEM_QUERY_KEYS);
-    const table = engine.getTable(params.table!);
+    const table = engine.getTable(params.table!, ctx.tenant);
     const key = itemPathKey(table, params.key!, ctx.url);
     if (ctx.body === undefined) {
       throw new NovaError('E_VALIDATION_FAILED', 'value is required');
@@ -978,6 +1029,7 @@ export function createNovaServer(config: UserConfig): NovaServer {
       ...(ifMatch === undefined ? {} : { ifMatch }),
       ifNoneMatch,
       ...(idem === undefined ? {} : { idem }),
+      tenant: ctx.tenant,
     });
     return {
       status: 200,
@@ -990,9 +1042,9 @@ export function createNovaServer(config: UserConfig): NovaServer {
 
   router.add('GET', '/tables/:table/items/:key', (params, ctx) => {
     checkQueryKeys(ctx.url, ITEM_QUERY_KEYS);
-    const table = engine.getTable(params.table!);
+    const table = engine.getTable(params.table!, ctx.tenant);
     const key = itemPathKey(table, params.key!, ctx.url);
-    const item = engine.getItem(params.table!, key);
+    const item = engine.getItem(params.table!, key, ctx.tenant);
     if (item === null) {
       throw new NovaError('E_ITEM_NOT_FOUND', 'item does not exist');
     }
@@ -1006,7 +1058,7 @@ export function createNovaServer(config: UserConfig): NovaServer {
 
   router.add('PATCH', '/tables/:table/items/:key', (params, ctx) => {
     checkQueryKeys(ctx.url, ITEM_QUERY_KEYS);
-    const table = engine.getTable(params.table!);
+    const table = engine.getTable(params.table!, ctx.tenant);
     const key = itemPathKey(table, params.key!, ctx.url);
     if (ctx.body === undefined) {
       throw new NovaError('E_VALIDATION_FAILED', 'patch body is required');
@@ -1016,6 +1068,7 @@ export function createNovaServer(config: UserConfig): NovaServer {
     const outcome = engine.patchItem(params.table!, key, ctx.body, {
       ...(ifMatch === undefined ? {} : { ifMatch }),
       ...(idem === undefined ? {} : { idem }),
+      tenant: ctx.tenant,
     });
     return {
       status: 200,
@@ -1028,13 +1081,14 @@ export function createNovaServer(config: UserConfig): NovaServer {
 
   router.add('DELETE', '/tables/:table/items/:key', (params, ctx) => {
     checkQueryKeys(ctx.url, ITEM_QUERY_KEYS);
-    const table = engine.getTable(params.table!);
+    const table = engine.getTable(params.table!, ctx.tenant);
     const key = itemPathKey(table, params.key!, ctx.url);
     const ifMatch = parseIfMatch(ctx.headers['if-match']);
     const idem = idemContext(ctx);
     const outcome = engine.deleteItem(params.table!, key, {
       ...(ifMatch === undefined ? {} : { ifMatch }),
       ...(idem === undefined ? {} : { idem }),
+      tenant: ctx.tenant,
     });
     return { status: 204, applied: outcome.applied, duplicate: outcome.duplicate };
   });
@@ -1044,18 +1098,18 @@ export function createNovaServer(config: UserConfig): NovaServer {
   });
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    let releaseTenant: (() => void) | null = null;
     try {
       const principal = resolvePrincipal(config, req.headers);
       const url = new URL(req.url as string, 'http://localhost');
       const method = req.method as string;
       const tenant = parseTenant(headerValue(req.headers['x-nova-tenant']));
-      const dataPlane =
-        url.pathname.startsWith('/tables') ||
-        url.pathname.startsWith('/views') ||
-        url.pathname.startsWith('/queries') ||
-        url.pathname.startsWith('/manifests') ||
-        url.pathname.startsWith('/transactions');
-      engine.assertTenantUsable(tenant, dataPlane);
+      consumeRate(tenant, principal);
+      const operation = dataPlaneOperation(method, url.pathname);
+      if (operation !== null) {
+        engine.authorizeDataPlane(tenant, principal, operation);
+        releaseTenant = engine.enterTenant(tenant);
+      }
       const keyHeader = headerValue(req.headers['idempotency-key']);
       let body: unknown;
       if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
@@ -1095,6 +1149,8 @@ export function createNovaServer(config: UserConfig): NovaServer {
       } else {
         writeProblem(res, new NovaError('E_INTERNAL'));
       }
+    } finally {
+      if (releaseTenant !== null) releaseTenant();
     }
   }
 

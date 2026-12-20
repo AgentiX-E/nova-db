@@ -90,7 +90,11 @@ single-group cross-table transactions, read barriers, cluster snapshot and grace
 shutdown. On top of the same log it implements the analysis surface (`POST /queries` for the
 documented SQL and Cypher subsets, `/manifests` frozen snapshots) and the full self-service
 tenancy surface: tenant lifecycle, two-level administrators, roles, bindings, quota subtrees,
-hash-chained audit and time-limited support grants over 17 control-plane methods. Features
+hash-chained audit and time-limited support grants over 17 control-plane methods. Tenant
+data is isolated per key space behind `X-Nova-Tenant`; data-plane requests are checked
+against membership and the route's RBAC operation, the root quota (`rows`, `bytes`,
+`concurrency`) is enforced atomically before each WAL append, and the gateway applies a
+per-caller request rate limit. Quota and rate refusals answer `429` with `Retry-After`. Features
 outside the single-node profile report `422 E_SEMANTIC_UNSUPPORTED` or the named tenancy
 error instead of pretending to run. Cluster consensus, federation, the full SPARQL algebra
 and extensions are the next implementation stages.

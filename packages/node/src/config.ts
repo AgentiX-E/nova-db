@@ -29,6 +29,7 @@ const LIMITS_KEYS = new Set([
   'maxBatchItems',
   'defaultPageSize',
   'maxPageSize',
+  'requestsPerMinute',
 ]);
 const PROFILES: readonly Profile[] = ['core', 'analytics', 'full'];
 
@@ -119,6 +120,7 @@ function parseLimits(value: unknown): LimitsConfig {
       maxBatchItems: 1000,
       defaultPageSize: 100,
       maxPageSize: 1000,
+      requestsPerMinute: 600,
     };
   }
   const raw = expectObject(value, 'limits', LIMITS_KEYS);
@@ -138,6 +140,9 @@ function parseLimits(value: unknown): LimitsConfig {
     maxPageSize: raw.maxPageSize === undefined
       ? 1000
       : expectInteger(raw.maxPageSize, 'limits.maxPageSize', 1, 10_000),
+    requestsPerMinute: raw.requestsPerMinute === undefined
+      ? 600
+      : expectInteger(raw.requestsPerMinute, 'limits.requestsPerMinute', 1, 1_000_000),
   };
   if (limits.defaultPageSize > limits.maxPageSize) {
     throw new ConfigError('limits.defaultPageSize', 'must not exceed limits.maxPageSize');

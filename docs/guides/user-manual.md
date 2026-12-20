@@ -44,7 +44,7 @@ existing one.
 | View | `/views`, `/views/{name}` | Immutable semantic recipe |
 | Query | `/queries` | One read-only analytical action across SQL, Cypher, SPARQL, and assessment |
 | Job | `/jobs`, `/jobs/{jobId}` | Background work with status, cancellation, and idempotency |
-| Tenant | `/tenants` and nested role, binding, quota, audit, support-grant paths | Multi-tenant administration (17 methods) |
+| Tenant | `/tenants` and nested role, binding, quota, audit, support-grant paths | Multi-tenant administration (17 methods) and the owner of a tenant-scoped data key space |
 | Manifest | `/manifests`, `/manifests/{id}` | Frozen, directly addressable snapshot descriptors |
 
 ## 4. Response envelope
@@ -105,7 +105,7 @@ Errors use `application/problem+json`:
 | 409 | Conflict: watermark, epoch fence, conditional check, view conflict, stale closure epoch |
 | 412 | `If-Match` precondition failed |
 | 422 | Semantic refusal: wall-clock predicate, cross-group operator, backfill required, query budget, boundary hit |
-| 429 | Capacity or federation quota exhausted; `Retry-After` is present |
+| 429 | Tenant quota, request rate limit or capacity exhausted; `Retry-After` is present |
 | 503 | Analytical execution domain or remote side unavailable; carries `jobId` or `cause` |
 
 ### 5.2 Selected named errors
@@ -123,7 +123,12 @@ Errors use `application/problem+json`:
 | `E_ANALYTICS_UNAVAILABLE` | 503 | Externalized consistency detail; inspect `/jobs/{jobId}` |
 | `E_SUPERADMIN_REQUIRED` | 403 | Platform-only operation called by a non-Super-Admin principal |
 | `E_TENANT_ADMIN_ONLY` | 403 | Tenant-admin mutation called by a member or outsider |
-| `E_AUTHZ_FORBIDDEN` | 403 | Principal is not a member of the addressed tenant |
+| `E_AUTHZ_FORBIDDEN` | 403 | Member lacks the required operation in the tenant, or a DENY binding applies |
+| `E_TENANT_MISMATCH` | 403 | Data-plane caller is not bound to the addressed tenant, or the tenant is unknown to a non-platform caller |
+| `E_TENANT_NOT_FOUND` | 404 | Super Admin addressed a tenant that does not exist |
+| `E_LAST_ADMIN` | 409 | Attempt to revoke the only remaining Tenant Admin of a tenant |
+| `E_QUOTA_EXCEEDED` | 429 | Write or request exceeds the tenant root quota (`rows`, `bytes` or `concurrency`); `Retry-After` is present |
+| `E_RATE_LIMITED` | 429 | Caller exceeded `limits.requestsPerMinute`; `Retry-After` is present |
 | `E_PLATFORM_ONLY` | 403 | A tenant attempted to hold a platform-only operation |
 | `E_CEILING_EXCEEDED` | 422 | Operation or quota outside the tenant ceiling |
 | `E_QUOTA_CEILING` | 422 | A quota subtree exceeds its parent scope |
@@ -146,9 +151,20 @@ Errors use `application/problem+json`:
 - **Offset.** `OFFSET` in full algebraic queries is always refused (`SPARQL_OFFSET_FORBIDDEN`)
   because it requires full materialization.
 - **Rate limiting.** Per-table ledgers account for `rcu`, `wcu`, `evaluatedItems`,
-  `returnedItems`, `evaluatedBytes`, and `tier`. Exceeding a limit returns `429` with
-  `Retry-After`. Analytical work is bounded by a separate background budget attached to an
-  isolated process pool and never consumes the online budget.
+  `returnedItems`, `evaluatedBytes`, and `tier`. The single-node gateway also enforces a
+  per-(tenant, principal) fixed-window request limit configured by
+  `limits.requestsPerMinute` (default `600`, accepted range `1..1000000`); exceeding it
+  returns `429 E_RATE_LIMITED` with a numeric `Retry-After` header and
+  `context.retryAfterSeconds`. Analytical work is bounded by a separate background budget
+  attached to an isolated process pool and never consumes the online budget.
+- **Tenant quota execution.** The tenant root quota is enforced on the data plane.
+  `rows` bounds live items across all tables of the tenant, `bytes` bounds the UTF-8 byte
+  length of canonical JSON item values, and `concurrency` bounds overlapping in-flight
+  requests for the tenant. A write that would exceed `rows` or `bytes` is refused atomically
+  with `429 E_QUOTA_EXCEEDED` before any WAL frame is appended; conditional and batch writes
+  leave no partial row behind. Lowering a quota below current usage is accepted and blocks
+  further growth until usage drops. Sub-scope quotas declared under
+  `/tenants/{tenant}/quotas/{scope}` remain governance ceilings bounded by their parent.
 
 ## 7. Common workflows
 
@@ -275,6 +291,22 @@ idempotent. Suspending, archiving or deleting a tenant blocks data-plane routes 
 `X-Nova-Tenant` with `403 E_TENANT_SUSPENDED` or `409 E_TENANT_TOMBSTONED` while the
 governance surface stays readable for the platform.
 
+A tenant owns its data key space: tables, items, views, manifests, jobs and transactions
+addressed with `X-Nova-Tenant: {tenant}` are visible only inside that tenant. Requests
+without the header operate on the bootstrap `default` namespace. For a named tenant the
+gateway resolves the tenant first (`404 E_TENANT_NOT_FOUND` for a Super Admin,
+`403 E_TENANT_MISMATCH` for any other caller when the tenant is unknown), then applies the
+lifecycle gate, then authorizes the caller: the platform principal and tenant admins pass;
+other callers need at least one binding, any `DENY` binding refuses with
+`403 E_AUTHZ_FORBIDDEN`, and an `ALLOW` binding must carry the route operation (`GET`
+tables, items, manifests and jobs require `novadb.table:read`; mutations of tables, items,
+views, jobs and transactions require `novadb.table:write`; `GET /views*` requires
+`novadb.view:read`; `POST /queries` requires `novadb.query:execute`). A principal with no
+binding receives `403 E_TENANT_MISMATCH`. Revoking the last remaining administrator is
+refused with `409 E_LAST_ADMIN`, and rejected governance mutations advance neither the
+governance epoch nor either audit chain. Manifest ids and state hashes include the tenant,
+so identical definitions in two tenants never collide.
+
 ## 8. Configuration
 
 Configuration follows a three-level permission model: **frozen** (immutable after startup),
@@ -289,6 +321,7 @@ through the control plane).
 | Mapping and calibration | `ontology.mapping.shortlistSize`, `ontology.mapping.sync.enabled`, `ontology.mapping.sync.intervalMillis` | startup / HTTP | `8`, disabled, `60000` |
 | Transport and retries | `ai.transport.maxRetries`, `ai.transport.timeoutMs`, `ai.transport.retryBudgetMs` | startup | `8`, `60000`, `120000` |
 | Query defaults | `ontology.projection.entailment.default` | startup | `none` |
+| Request limits | `limits.maxBodyBytes`, `limits.maxItemBytes`, `limits.maxBatchItems`, `limits.defaultPageSize`, `limits.maxPageSize`, `limits.requestsPerMinute` | startup | `1048576`, `262144`, `1000`, `100`, `1000`, `600` |
 
 Secret material is never stored in configuration values: `llm.apiKeyRef` and
 `embedding.apiKeyRef` name an environment variable or secret-store key. The value is
@@ -317,7 +350,10 @@ The `GET /capabilities` list advertises 15 capabilities: `tables`, `items`, `bat
 and table policy changes seal a content-addressed table manifest; the query surface evaluates
 the SQL and Cypher subset described in section 7.2 and refuses `sparql`, `assess`, `nearest`
 and unsupported syntax with named 422 errors. Tenant administration covers all 17 methods
-listed in section 7.4 with governance epochs, dual audit chains and WAL replay.
+listed in section 7.4 with governance epochs, dual audit chains and WAL replay. The
+single-node data plane enforces the tenant key space, membership and per-route RBAC
+operations, the tenant root quota (`rows`, `bytes`, `concurrency`) and the per-caller request
+rate limit; quota and rate refusals answer `429` with `Retry-After`.
 
 Authentication has two modes. With `auth.mode = "none"` every caller is `root@platform`
 unless the non-standard `X-Nova-Principal` header names another principal (development

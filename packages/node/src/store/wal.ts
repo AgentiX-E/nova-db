@@ -28,9 +28,10 @@ const MAX_FRAME_BYTES = 64 * 1024 * 1024;
 
 /** A single deterministic state mutation persisted in the committed log. */
 export type Mutation =
-  | { readonly type: 'CREATE_TABLE'; readonly table: TableDefinition }
+  | { readonly type: 'CREATE_TABLE'; readonly tenant: string; readonly table: TableDefinition }
   | {
       readonly type: 'PUT_ITEM';
+      readonly tenant: string;
       readonly table: string;
       readonly key: ItemKey;
       readonly value: JsonValue;
@@ -38,13 +39,14 @@ export type Mutation =
     }
   | {
       readonly type: 'DELETE_ITEM';
+      readonly tenant: string;
       readonly table: string;
       readonly key: ItemKey;
       readonly version: number;
     }
-  | { readonly type: 'UPDATE_TABLE'; readonly table: TableDefinition }
-  | { readonly type: 'PUT_VIEW'; readonly view: ViewRecord }
-  | { readonly type: 'DELETE_VIEW'; readonly name: string }
+  | { readonly type: 'UPDATE_TABLE'; readonly tenant: string; readonly table: TableDefinition }
+  | { readonly type: 'PUT_VIEW'; readonly tenant: string; readonly view: ViewRecord }
+  | { readonly type: 'DELETE_VIEW'; readonly tenant: string; readonly name: string }
   | { readonly type: 'PUT_JOB'; readonly job: JobRecord }
   | {
       readonly type: 'PUT_TENANT';
@@ -58,7 +60,7 @@ export type Mutation =
   | { readonly type: 'PUT_QUOTA'; readonly tenantId: string; readonly quota: QuotaScopeRecord }
   | { readonly type: 'APPEND_AUDIT'; readonly entry: AuditEntry }
   | { readonly type: 'PUT_GRANT'; readonly grant: SupportGrantRecord }
-  | { readonly type: 'PUT_MANIFEST'; readonly manifest: ManifestRecord };
+  | { readonly type: 'PUT_MANIFEST'; readonly tenant: string; readonly manifest: ManifestRecord };
 
 export interface IdempotencyRecord {
   readonly scope: string;

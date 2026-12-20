@@ -22,6 +22,7 @@ export interface LimitsConfig {
   readonly maxBatchItems: number;
   readonly defaultPageSize: number;
   readonly maxPageSize: number;
+  readonly requestsPerMinute: number;
 }
 
 /** Frozen, validated startup configuration (the only required field is dataDir). */

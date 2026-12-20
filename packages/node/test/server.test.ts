@@ -239,23 +239,46 @@ test('item CRUD, conditional headers, idempotency and tenants', async () => {
     const conflict = await call(ts.base, 'PUT', path, { amount: 11 }, { 'Idempotency-Key': 'put-1' });
     assertProblem(conflict, 409, 'E_IDEMPOTENCY_CONFLICT');
 
+    const tenantCreated = await call(ts.base, 'POST', '/tenants', {
+      tenantId: 'acme',
+      displayName: 'Acme',
+      quota: { concurrency: 16, rows: 100, bytes: 100_000 },
+    });
+    assert.equal(tenantCreated.status, 201);
+    assertProblem(
+      await call(ts.base, 'PUT', path, { amount: 10 }, {
+        'Idempotency-Key': 'put-1',
+        'X-Nova-Tenant': 'acme',
+      }),
+      404,
+      'E_TABLE_NOT_FOUND',
+    );
+    const acmeTable = await call(ts.base, 'POST', '/tables', {
+      tableName: 'orders',
+      key: { partitionKey: 'pk', sortKey: 'sk' },
+    }, { 'X-Nova-Tenant': 'acme' });
+    assert.equal(acmeTable.status, 202);
     const tenantPut = await call(ts.base, 'PUT', path, { amount: 10 }, {
       'Idempotency-Key': 'put-1',
       'X-Nova-Tenant': 'acme',
     });
     assert.equal(tenantPut.status, 200);
     assert.equal(asRecord(assertEnvelope(tenantPut).checks).idempotentDuplicate, false);
-    assert.equal(tenantPut.headers.get('etag'), '"v2"');
+    assert.equal(tenantPut.headers.get('etag'), '"v1"');
+    const defaultRead = await call(ts.base, 'GET', path);
+    const defaultItem = asRecord(asRecord(assertEnvelope(defaultRead).results).item);
+    assert.equal(defaultItem.version, 1);
+    assert.deepEqual(defaultItem.value, { amount: 10 });
     assertProblem(await call(ts.base, 'GET', '/capabilities', undefined, { 'X-Nova-Tenant': 'BAD' }), 400, 'E_VALIDATION_FAILED');
 
     const ifNone = await call(ts.base, 'PUT', path, { amount: 3 }, { 'If-None-Match': '*' });
     assertProblem(ifNone, 412, 'E_PRECONDITION_FAILED');
     assertProblem(await call(ts.base, 'PUT', path, { amount: 3 }, { 'If-Match': 'nope' }), 400, 'E_VALIDATION_FAILED');
     assertProblem(await call(ts.base, 'PUT', path, { amount: 3 }, { 'If-None-Match': 'weak' }), 400, 'E_VALIDATION_FAILED');
-    const ifMatch = await call(ts.base, 'PUT', path, { amount: 12 }, { 'If-Match': 'v2' });
+    const ifMatch = await call(ts.base, 'PUT', path, { amount: 12 }, { 'If-Match': 'v1' });
     assert.equal(ifMatch.status, 200);
-    assert.equal(ifMatch.headers.get('etag'), '"v3"');
-    assertProblem(await call(ts.base, 'PUT', path, { amount: 12 }, { 'If-Match': '"v2"' }), 412, 'E_PRECONDITION_FAILED');
+    assert.equal(ifMatch.headers.get('etag'), '"v2"');
+    assertProblem(await call(ts.base, 'PUT', path, { amount: 12 }, { 'If-Match': '"v1"' }), 412, 'E_PRECONDITION_FAILED');
 
     assertProblem(await call(ts.base, 'PUT', '/tables/orders/items/a1', { amount: 1 }), 400, 'E_VALIDATION_FAILED');
     assertProblem(
@@ -269,23 +292,23 @@ test('item CRUD, conditional headers, idempotency and tenants', async () => {
 
     const got = await call(ts.base, 'GET', path);
     assert.equal(got.status, 200);
-    assert.equal(got.headers.get('etag'), '"v3"');
+    assert.equal(got.headers.get('etag'), '"v2"');
     const gotItem = asRecord(asRecord(assertEnvelope(got).results).item);
     assert.deepEqual(gotItem.value, { amount: 12 });
     assertProblem(await call(ts.base, 'GET', '/tables/orders/items/missing?sortKey=x'), 404, 'E_ITEM_NOT_FOUND');
 
-    const patched = await call(ts.base, 'PATCH', path, { amount: 7, note: 'x' }, { 'If-Match': '"v3"' });
+    const patched = await call(ts.base, 'PATCH', path, { amount: 7, note: 'x' }, { 'If-Match': '"v2"' });
     assert.equal(patched.status, 200);
-    assert.equal(patched.headers.get('etag'), '"v4"');
+    assert.equal(patched.headers.get('etag'), '"v3"');
     assert.deepEqual(asRecord(asRecord(assertEnvelope(patched).results).item).value, { amount: 7, note: 'x' });
-    assertProblem(await call(ts.base, 'PATCH', path, { amount: 1 }, { 'If-Match': '"v2"' }), 412, 'E_PRECONDITION_FAILED');
+    assertProblem(await call(ts.base, 'PATCH', path, { amount: 1 }, { 'If-Match': '"v1"' }), 412, 'E_PRECONDITION_FAILED');
     assertProblem(await call(ts.base, 'PATCH', path), 400, 'E_VALIDATION_FAILED');
     assertProblem(await call(ts.base, 'PATCH', path, [1]), 400, 'E_VALIDATION_FAILED');
     assertProblem(await call(ts.base, 'PATCH', '/tables/orders/items/none?sortKey=x', { a: 1 }), 404, 'E_ITEM_NOT_FOUND');
 
     assertProblem(await call(ts.base, 'DELETE', path, undefined, { 'If-Match': '"v1"' }), 412, 'E_PRECONDITION_FAILED');
     assertProblem(await call(ts.base, 'DELETE', path, undefined, { 'If-Match': 'bogus' }), 400, 'E_VALIDATION_FAILED');
-    const del = await call(ts.base, 'DELETE', path, undefined, { 'If-Match': '"v4"' });
+    const del = await call(ts.base, 'DELETE', path, undefined, { 'If-Match': '"v3"' });
     assert.equal(del.status, 204);
     assert.equal(del.text, '');
     assert.ok(Number(del.headers.get('x-nova-applied')) >= 5);
@@ -294,7 +317,7 @@ test('item CRUD, conditional headers, idempotency and tenants', async () => {
     assert.equal(delAgain.status, 204);
     const recreated = await call(ts.base, 'PUT', path, { amount: 1 }, { 'If-None-Match': '*' });
     assert.equal(recreated.status, 200);
-    assert.equal(recreated.headers.get('etag'), '"v6"');
+    assert.equal(recreated.headers.get('etag'), '"v5"');
 
     const simplePut = await call(ts.base, 'PUT', '/tables/simple/items/k1', { hello: 'world' }, { 'If-None-Match': '*' });
     assert.equal(simplePut.status, 200);
@@ -302,10 +325,10 @@ test('item CRUD, conditional headers, idempotency and tenants', async () => {
 
     const patchIdem = await call(ts.base, 'PATCH', path, { amount: 2 }, { 'Idempotency-Key': 'patch-idem' });
     assert.equal(patchIdem.status, 200);
-    assert.equal(patchIdem.headers.get('etag'), '"v7"');
+    assert.equal(patchIdem.headers.get('etag'), '"v6"');
     const patchIdemAgain = await call(ts.base, 'PATCH', path, { amount: 2 }, { 'Idempotency-Key': 'patch-idem' });
     assert.equal(asRecord(assertEnvelope(patchIdemAgain).checks).idempotentDuplicate, true);
-    assert.equal(patchIdemAgain.headers.get('etag'), '"v7"');
+    assert.equal(patchIdemAgain.headers.get('etag'), '"v6"');
     const delIdem = await call(ts.base, 'DELETE', path, undefined, { 'Idempotency-Key': 'del-idem' });
     assert.equal(delIdem.status, 204);
     const delIdemAgain = await call(ts.base, 'DELETE', path, undefined, { 'Idempotency-Key': 'del-idem' });
