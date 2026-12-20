@@ -58,20 +58,9 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Deterministic JSON rendering with sorted object keys, used for digests. */
-export function canonicalJson(value: unknown): string {
-  if (value === undefined) return 'null';
-  if (value === null || typeof value !== 'object') {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
-  }
-  const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
-    a < b ? -1 : 1,
-  );
-  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
-}
+// Canonical JSON comes from the linked db-stack audit primitive so every digest
+// and audit link shares one implementation.
+export { canonicalJson } from '@agentix-e/db-node/audit';
 
 /**
  * RFC 7386 JSON Merge Patch, used by conditional PATCH updates.

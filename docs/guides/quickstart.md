@@ -6,14 +6,20 @@ real HTTP requests.
 ## Prerequisites
 
 - Node.js 22.18 or newer
-- pnpm
+- git and pnpm
 
 ## Install and verify
 
 ```bash
+pnpm run link:upstream
 pnpm install --registry=https://registry.npmjs.org
 pnpm run verify
 ```
+
+`pnpm run link:upstream` checks out the db-stack commit pinned in `upstream.lock.json`
+under the git-ignored `.upstream/db-stack`, verifies its source digests and builds
+`@agentix-e/db-node`. Point `DBSTACK_ROOT` at an existing checkout to link that tree
+instead. The dependency stays a link: no upstream algorithm is copied into this repository.
 
 `pnpm run verify` performs three gates in order:
 

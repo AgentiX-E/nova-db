@@ -1,4 +1,13 @@
-import { createHash } from 'node:crypto';
+import {
+  GENESIS_DIGEST,
+  canonicalJson,
+  chainDigest,
+} from '@agentix-e/db-node/audit';
+import {
+  defineTenancyVocabulary,
+  validateRoleOperationsWith,
+  type TenancyVocabulary,
+} from '@agentix-e/db-node/auth';
 import type {
   AuditEntry,
   BindingSelector,
@@ -8,7 +17,7 @@ import type {
   TenantCeiling,
   TenantState,
 } from '@agentix-e/novadb-specs';
-import { canonicalJson, isPlainObject } from '../envelope.ts';
+import { isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
 
 export const TENANT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -24,22 +33,27 @@ export const PLATFORM_ONLY_OPERATIONS: readonly string[] = [
   'novadb.tenant:support',
 ];
 
+/**
+ * Host-declared resource vocabulary. Operation names are derived as
+ * `<type>:<verb>` by the db-stack tenancy primitive, so NovaDB holds no second
+ * copy of the catalog or of the validation rule.
+ */
+export const TENANCY_VOCABULARY: TenancyVocabulary = defineTenancyVocabulary({
+  resourceTypes: {
+    'novadb.table': { operations: ['read', 'write'], attributes: {} },
+    'novadb.view': { operations: ['read'], attributes: {} },
+    'novadb.query': { operations: ['execute'], attributes: {} },
+    'novadb.role': { operations: ['read', 'write'], attributes: {} },
+    'novadb.quota': { operations: ['read', 'write'], attributes: {} },
+    'novadb.audit': { operations: ['read'], attributes: {} },
+    'novadb.resource': { operations: ['read', 'manage'], attributes: {} },
+    'novadb.extension.embedding': { operations: ['query'], attributes: {} },
+    'novadb.extension.llm': { operations: ['invoke'], attributes: {} },
+  },
+});
+
 /** Operation vocabulary a tenant ceiling may delegate. */
-export const DELEGABLE_OPERATIONS: readonly string[] = [
-  'novadb.table:read',
-  'novadb.table:write',
-  'novadb.view:read',
-  'novadb.query:execute',
-  'novadb.role:read',
-  'novadb.role:write',
-  'novadb.quota:read',
-  'novadb.quota:write',
-  'novadb.audit:read',
-  'novadb.resource:read',
-  'novadb.resource:manage',
-  'novadb.extension.embedding:query',
-  'novadb.extension.llm:invoke',
-];
+export const DELEGABLE_OPERATIONS: readonly string[] = TENANCY_VOCABULARY.operations;
 
 /** Roles seeded into every tenant and immutable through the API. */
 export const RESERVED_ROLES: Readonly<Record<string, readonly string[]>> = {
@@ -82,10 +96,15 @@ const LIMIT_BOUNDS: Readonly<Record<keyof QuotaLimits, readonly [number, number]
 
 export const SUPPORT_MAX_TTL_SECONDS = 3600;
 
-export const AUDIT_GENESIS = '0'.repeat(64);
+export const AUDIT_GENESIS = GENESIS_DIGEST;
 
-function sha256Hex(input: string): string {
-  return createHash('sha256').update(input, 'utf8').digest('hex');
+function isVocabularyOperation(operation: string): boolean {
+  try {
+    validateRoleOperationsWith(TENANCY_VOCABULARY, [operation]);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function rejectUnknown(
@@ -295,7 +314,7 @@ export function validateDelegableOperations(operations: readonly string[], ceili
     if (PLATFORM_ONLY_OPERATIONS.includes(operation)) {
       throw new NovaError('E_PLATFORM_ONLY', `operation ${operation} is platform-only`, { operation });
     }
-    if (!DELEGABLE_OPERATIONS.includes(operation)) {
+    if (!isVocabularyOperation(operation)) {
       throw new NovaError('E_OPERATION_UNKNOWN', `operation ${operation} is not in the catalog`, {
         operation,
       });
@@ -397,7 +416,9 @@ export function canonicalBindingId(
   effect: 'ALLOW' | 'DENY',
   selector: BindingSelector | undefined,
 ): string {
-  const digest = sha256Hex(canonicalJson({ principal, roleId, effect, selector: selector ?? null }));
+  const digest = chainDigest(
+    canonicalJson({ principal, roleId, effect, selector: selector ?? null }),
+  );
   return `bind-${digest.slice(0, 16)}`;
 }
 
@@ -444,7 +465,7 @@ export function auditHash(
   prev: string,
   payload: { readonly operation: string; readonly tenant: string; readonly atEpoch: number },
 ): string {
-  return sha256Hex(`${prev}\n${canonicalJson(payload)}`);
+  return chainDigest(`${prev}\n${canonicalJson(payload)}`);
 }
 
 export function makeAuditEntry(

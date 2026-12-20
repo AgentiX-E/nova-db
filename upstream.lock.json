@@ -1,0 +1,16 @@
+{
+  "repository": "AgentiX-E/db-stack",
+  "commit": "b4bd15b08485eab0b152727ff29126ef60d83faa",
+  "package": "@agentix-e/db-node",
+  "packageVersion": "2.0.0",
+  "packagePath": "packages/node",
+  "sources": {
+    "packages/node/package.json": "25c9a42801a79a53e323576a5fe085a40faa36b41048dbb94a9a25cbd3067216",
+    "packages/node/src/core/MonotonicClock.ts": "0b33b7bb6609c137cca6c908e6da5f2b3df3572caebebf219b7349b8c40d80d1",
+    "packages/node/src/audit/impl/auditChain.ts": "0c83934fd0df9d03af60d1616413a599b821197e5ee4da9ee5ff676c99d36409",
+    "packages/node/src/audit/impl/DurableFileSystem.ts": "0253eddf216bbb5c1271ea5d5565dfef03b0ee688b1a6bbbb88164a519487ba9",
+    "packages/node/src/auth/identity/TenancyVocabulary.ts": "d693eb3433b0ce95e36433a1f384d19ffefc0192ba8d3fead756e4a429f12dea",
+    "packages/extension/package.json": "3864f9fe74487227bfed85461c6ec48cf3e5a3d2850c63f4932c2d10d4ccf299",
+    "packages/specs/package.json": "0650813e532b92b4f93402862d0624189b061b83afd8d80f571c2a87e29d5a44"
+  }
+}

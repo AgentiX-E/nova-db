@@ -44,6 +44,9 @@ jobs:
           node-version: "22"
           cache: pnpm
 
+      - name: Link the pinned db-stack upstream checkout
+        run: node scripts/link-upstream.mjs
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --registry=https://registry.npmjs.org
 

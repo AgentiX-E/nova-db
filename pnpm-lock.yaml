@@ -178,6 +178,9 @@ importers:
 
   packages/node:
     dependencies:
+      '@agentix-e/db-node':
+        specifier: link:../../.upstream/db-stack/packages/node
+        version: link:../../.upstream/db-stack/packages/node
       '@agentix-e/novadb-specs':
         specifier: workspace:*
         version: link:../specs

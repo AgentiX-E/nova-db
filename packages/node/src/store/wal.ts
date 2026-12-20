@@ -1,7 +1,7 @@
+import { nodeDurableFileSystem } from '@agentix-e/db-node/audit';
 import {
   closeSync,
   existsSync,
-  fsyncSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -158,6 +158,7 @@ export class WalWriter {
   readonly #filePath: string;
   readonly #fsync: boolean;
   #fd: number | null;
+  #dirSynced = false;
 
   constructor(filePath: string, fsync: boolean) {
     this.#filePath = filePath;
@@ -177,7 +178,11 @@ export class WalWriter {
     const frame = encodeFrame(record);
     writeSync(this.#fd, frame);
     if (this.#fsync) {
-      fsyncSync(this.#fd);
+      nodeDurableFileSystem.syncFile(this.#filePath);
+      if (!this.#dirSynced) {
+        nodeDurableFileSystem.syncDirectory(dirname(this.#filePath));
+        this.#dirSynced = true;
+      }
     }
   }
 

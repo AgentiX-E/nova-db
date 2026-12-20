@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { chainDigest } from '@agentix-e/db-node/audit';
 import type { ManifestRecord, TableDefinition } from '@agentix-e/novadb-specs';
 import { canonicalJson } from '../envelope.ts';
 
@@ -13,9 +13,7 @@ export function tableManifest(
   jobId: string | null,
   nowMs: number,
 ): ManifestRecord {
-  const stateHash = createHash('sha256')
-    .update(canonicalJson(definition), 'utf8')
-    .digest('hex');
+  const stateHash = chainDigest(canonicalJson(definition));
   return {
     manifestId: `tm-${stateHash.slice(0, 16)}`,
     kind: 'TABLE_MANIFEST',

@@ -28,13 +28,21 @@ are deliberately kept out of this one.
 
 ## Quick start
 
-Requires Node.js 22.18 or newer and pnpm.
+Requires Node.js 22.18 or newer, git, and pnpm.
 
 ```bash
+pnpm run link:upstream
 pnpm install --registry=https://registry.npmjs.org
 pnpm run verify
 pnpm run start -- --data-dir ./nova-data --port 8080
 ```
+
+`pnpm run link:upstream` clones the pinned `AgentiX-E/db-stack` commit recorded in
+`upstream.lock.json` into the git-ignored `.upstream/db-stack` directory, verifies the
+recorded source digests and builds `@agentix-e/db-node`. The package is consumed as a link,
+never copied: NovaDB uses the upstream canonical JSON, SHA-256 chain digest, audit genesis,
+monotonic clock, tenancy vocabulary and durable file-sync primitives directly. Set
+`DBSTACK_ROOT` to link an existing checkout instead of cloning.
 
 Create a table, write an item and read it back:
 
@@ -60,10 +68,17 @@ See [docs/guides/quickstart.md](docs/guides/quickstart.md) for the full walkthro
 packages/
   specs/        @agentix-e/novadb-specs   type-only contracts, zero runtime code
   node/         @agentix-e/novadb-node    config, envelope, WAL, engine, HTTP gateway, CLI
-scripts/        lint and per-file coverage gate (95% minimum in every dimension)
+scripts/        lint, per-file coverage gate and the pinned db-stack link script
+upstream.lock.json  db-stack commit and source digests consumed through .upstream/ links
 docs/           English external design documentation
 .github/        documentation gate, product verify job, SOTA benchmark workflow
 ```
+
+The dependency on `@agentix-e/db-node` is a `link:` to
+`.upstream/db-stack/packages/node`, so hashing, canonical JSON, the monotonic clock,
+the tenancy operation vocabulary and durable file sync are shared with the upstream stack
+rather than reimplemented. `upstream.test.ts` asserts the linked command's commit and
+source digests against `upstream.lock.json`.
 
 The single-node slice implements the frozen five-key envelope, `application/problem+json`
 errors, closed startup configuration, an append-only CRC32-framed WAL with strict replay,

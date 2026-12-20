@@ -16,7 +16,8 @@
     "test": "node --test --experimental-test-coverage=false packages/*/test/*.test.ts",
     "coverage": "node scripts/coverage-gate.mjs",
     "verify": "npm run typecheck && npm run lint && npm run coverage",
-    "start": "node packages/node/bin/novadb.ts"
+    "start": "node packages/node/bin/novadb.ts",
+    "link:upstream": "node scripts/link-upstream.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

@@ -1,4 +1,5 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { chainDigest } from '@agentix-e/db-node/audit';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type {
@@ -119,15 +120,7 @@ function tableView(definition: TableDefinition): Record<string, unknown> {
 }
 
 function requestDigest(method: string, pathname: string, search: string, body: unknown): string {
-  return createHash('sha256')
-    .update(method)
-    .update('\n')
-    .update(pathname)
-    .update('\n')
-    .update(search)
-    .update('\n')
-    .update(canonicalJson(body))
-    .digest('hex');
+  return chainDigest(`${method}\n${pathname}\n${search}\n${canonicalJson(body)}`);
 }
 
 function headerValue(header: string | string[] | undefined): string | undefined {

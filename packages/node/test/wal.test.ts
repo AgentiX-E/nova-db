@@ -98,3 +98,11 @@ test('WalWriter writes a frame that survives byte-level reread', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('encodeFrame refuses a payload beyond the maximum frame size', () => {
+  const huge = 'x'.repeat(64 * 1024 * 1024);
+  assert.throws(() => encodeFrame({ payload: huge }), {
+    name: 'WalCorruptionError',
+    message: 'frame exceeds 67108864 bytes',
+  });
+});

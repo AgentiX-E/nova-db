@@ -37,6 +37,7 @@ import type {
   ViewUsage,
   WriteCondition,
 } from '@agentix-e/novadb-specs';
+import { createMonotonicClock } from '@agentix-e/db-node/core';
 import { canonicalJson, mergePatch, isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
 import { type Mutation, type WalRecord, WalWriter, readWalFile } from './wal.ts';
@@ -345,6 +346,7 @@ export class Engine {
   readonly #audit = new Map<string, AuditEntry[]>();
   readonly #manifests = new Map<string, ManifestRecord>();
   readonly #idempotency = new Map<string, IdempotencyEntry>();
+  readonly #clock = createMonotonicClock();
   readonly #epoch: string;
   #lsn = 0;
   #governanceEpoch = 0;
@@ -430,7 +432,7 @@ export class Engine {
         throw new NovaError('E_TABLE_ALREADY_EXISTS', `table ${prepared.name} already exists`);
       }
       const table = this.#tableDefinition(prepared, lsn);
-      const manifest = tableManifest(table, lsn, null, Date.now());
+      const manifest = tableManifest(table, lsn, null, this.#clock.now());
       return {
         mutations: [
           { type: 'CREATE_TABLE', table },
@@ -459,7 +461,7 @@ export class Engine {
         { tableName: table.name },
         { table: table.name },
       );
-      const manifest = tableManifest(table, lsn, job.jobId, Date.now());
+      const manifest = tableManifest(table, lsn, job.jobId, this.#clock.now());
       return {
         mutations: [
           { type: 'CREATE_TABLE', table },
@@ -593,7 +595,7 @@ export class Engine {
       }
       if (backfill === undefined) {
         if (changed) {
-          mutations.push({ type: 'PUT_MANIFEST', manifest: tableManifest(table, lsn, null, Date.now()) });
+          mutations.push({ type: 'PUT_MANIFEST', manifest: tableManifest(table, lsn, null, this.#clock.now()) });
         }
         const result: UpdateTableOutcome = { table };
         return { mutations, result };
@@ -608,7 +610,7 @@ export class Engine {
       );
       mutations.push({ type: 'PUT_JOB', job });
       if (changed) {
-        mutations.push({ type: 'PUT_MANIFEST', manifest: tableManifest(table, lsn, job.jobId, Date.now()) });
+        mutations.push({ type: 'PUT_MANIFEST', manifest: tableManifest(table, lsn, job.jobId, this.#clock.now()) });
       }
       const result: UpdateTableOutcome = { table, job };
       return { mutations, result };
@@ -1186,7 +1188,7 @@ export class Engine {
         approvedBy: actor,
         status: 'ACTIVE',
         createdAtEpoch: epoch,
-        expiresAtMs: Date.now() + input.ttlSeconds * 1000,
+        expiresAtMs: this.#clock.now() + input.ttlSeconds * 1000,
       };
       return {
         mutations: [

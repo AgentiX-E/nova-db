@@ -345,3 +345,7 @@ typed `constraints`; `rules` requires non-empty `rules` and a `closurePolicy` of
 - Snapshots and manifests are immutable; restoring creates a new position.
 - Unknown fields in configuration parsing and unknown tier combinations are refused by name,
   never ignored.
+- The single-node package is built against the db-stack commit pinned in
+  `upstream.lock.json` and links `@agentix-e/db-node` through `.upstream/db-stack`; the
+  linked tree is prepared by `pnpm run link:upstream` and is not part of this repository's
+  source tree.

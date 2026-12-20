@@ -113,6 +113,10 @@ a monotonic governance epoch that stamps every role, binding, quota and grant ch
 and bindings are content-addressed; quotas form a subtree bounded by the tenant root; and
 both a tenant chain and a platform chain hash-link every governance mutation. Data-plane
 routes consult the tenant record and refuse suspended, archiving or deleted tenants by name.
+The role operation catalog is derived by the linked `@agentix-e/db-node` tenancy vocabulary
+primitive from host-declared resource types, and the same upstream package supplies the
+canonical JSON, SHA-256 chain digest, monotonic clock and durable file-sync primitives used
+by the engine, so those mechanisms have a single implementation across both repositories.
 
 ## 6. Unified AI extension
 

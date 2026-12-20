@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { chainDigest } from '@agentix-e/db-node/audit';
 import type { ViewLang } from '@agentix-e/novadb-specs';
 import { canonicalJson, isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
@@ -213,8 +213,6 @@ export function normalizeView(body: unknown): NormalizedView {
   const lang = rawLang as ViewLang;
   const name = expectName(body.name, 'name');
   const declaration = normalizeDeclaration(lang, body);
-  const digest = createHash('sha256')
-    .update(canonicalJson({ name, lang, declaration }))
-    .digest('hex');
+  const digest = chainDigest(canonicalJson({ name, lang, declaration }));
   return { name, lang, declaration, digest };
 }
