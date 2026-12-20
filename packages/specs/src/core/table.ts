@@ -27,6 +27,10 @@ export interface TableDefinition {
   readonly key: KeySchema;
   readonly indexes: readonly string[];
   readonly analyticsPolicy: AnalyticsPolicy;
+  readonly billingMode?: string;
+  readonly rcu?: number;
+  readonly wcu?: number;
+  readonly lifecycleRule?: Readonly<Record<string, boolean | number>>;
   readonly createdAtLsn: number;
 }
 

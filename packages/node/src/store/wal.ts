@@ -8,7 +8,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { dirname } from 'node:path';
-import type { ItemKey, JsonValue, TableDefinition } from '@agentix-e/novadb-specs';
+import type { ItemKey, JobRecord, JsonValue, TableDefinition, ViewRecord } from '@agentix-e/novadb-specs';
 
 const FRAME_HEADER_BYTES = 8;
 const MAX_FRAME_BYTES = 64 * 1024 * 1024;
@@ -28,7 +28,11 @@ export type Mutation =
       readonly table: string;
       readonly key: ItemKey;
       readonly version: number;
-    };
+    }
+  | { readonly type: 'UPDATE_TABLE'; readonly table: TableDefinition }
+  | { readonly type: 'PUT_VIEW'; readonly view: ViewRecord }
+  | { readonly type: 'DELETE_VIEW'; readonly name: string }
+  | { readonly type: 'PUT_JOB'; readonly job: JobRecord };
 
 export interface IdempotencyRecord {
   readonly scope: string;

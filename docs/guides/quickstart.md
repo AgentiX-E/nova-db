@@ -45,8 +45,17 @@ curl -s -X POST http://127.0.0.1:8080/tables \
   -d '{"tableName":"orders","key":{"partitionKey":"pk","sortKey":"sk"}}'
 ```
 
-The response is a five-key envelope. The commit position is `applied`, and the table
-descriptor is under `results.table`.
+The response is `202 Accepted` with `Location: /jobs/job-1` and a five-key envelope whose
+`results` is `{"jobId":"job-1","state":"SUCCEEDED","kind":"CREATE_TABLE"}`. Single-node jobs
+execute inside the accepting commit and record their terminal state durably, so the job
+history is replayable:
+
+```bash
+curl -s http://127.0.0.1:8080/jobs/job-1
+curl -s http://127.0.0.1:8080/tables/orders
+```
+
+The table descriptor is returned by `GET /tables/orders` under `results.table`.
 
 Write an item with an idempotency key:
 
@@ -104,6 +113,37 @@ If any condition fails, the whole batch is rejected with
 `409 E_CONDITIONAL_CHECK_FAILED` and `entriesAdded` is not applied. Scan responses carry a
 `nextCursor` and a `Link` header with `rel="next"`.
 
+## Views, policies and transactions
+
+Register an immutable view and attach it to a table policy:
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/views \
+  -H 'content-type: application/json' \
+  -d '{"name":"orders_sql","lang":"sql","columns":{"amount":"FLOAT"}}'
+
+curl -s -X PATCH http://127.0.0.1:8080/tables/orders \
+  -H 'content-type: application/json' \
+  -d '{"analyticsPolicy":{"sql":"orders_sql"},"backfill":true}'
+```
+
+The `PATCH` returns `202` with a `Location` pointing at the `ANALYTICS_BACKFILL` job; add
+`"waitFor": true` to receive the terminal job in the response instead. Referenced views cannot
+be deleted (`409 E_VIEW_REFERENCED`): clear the policy field with `null` first.
+
+Commit one atomic batch across tables and take a read barrier:
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/transactions \
+  -H 'content-type: application/json' \
+  -d '{"operations":[{"table":"orders","op":"PUT","key":{"partitionKey":"p","sortKey":"1"},"value":{"amount":7}}]}'
+
+curl -s -X POST http://127.0.0.1:8080/barriers
+```
+
+`GET /cluster?include=all` returns the honest single-node snapshot, and `DELETE /runtime`
+performs a graceful shutdown with `204`.
+
 ## Errors
 
 Every error is `application/problem+json` with a stable `code`, `title`, `status`,
@@ -116,5 +156,7 @@ touched). For example, an unknown route returns:
 
 ## Shutdown
 
-Send `SIGINT` or `SIGTERM` to the process. The server stops accepting connections, closes the
-HTTP server and closes the WAL before exiting with status 0.
+Send `SIGINT` or `SIGTERM` to the process, or call `DELETE /runtime` (equivalently
+`POST /cluster` with `{"kind":"SHUTDOWN","drain":true}`). The server finishes the response,
+stops accepting connections, closes the HTTP server and closes the WAL before exiting with
+status 0.

@@ -15,6 +15,13 @@ export type NovaErrorCode =
   | 'E_EPOCH_FENCED'
   | 'E_PRECONDITION_FAILED'
   | 'E_PAYLOAD_TOO_LARGE'
+  | 'E_VIEW_ALREADY_EXISTS'
+  | 'E_VIEW_NOT_FOUND'
+  | 'E_VIEW_REFERENCED'
+  | 'E_JOB_NOT_FOUND'
+  | 'E_JOB_TERMINAL'
+  | 'E_CROSS_GROUP_ATOMIC_DISABLED'
+  | 'E_SEMANTIC_UNSUPPORTED'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -46,6 +53,21 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_EPOCH_FENCED: { status: 409, title: 'Cursor epoch fenced', retryable: false },
   E_PRECONDITION_FAILED: { status: 412, title: 'Precondition failed', retryable: false },
   E_PAYLOAD_TOO_LARGE: { status: 413, title: 'Payload too large', retryable: false },
+  E_VIEW_ALREADY_EXISTS: { status: 409, title: 'View already exists', retryable: false },
+  E_VIEW_NOT_FOUND: { status: 404, title: 'View not found', retryable: false },
+  E_VIEW_REFERENCED: { status: 409, title: 'View is referenced', retryable: false },
+  E_JOB_NOT_FOUND: { status: 404, title: 'Job not found', retryable: false },
+  E_JOB_TERMINAL: { status: 409, title: 'Job is already terminal', retryable: false },
+  E_CROSS_GROUP_ATOMIC_DISABLED: {
+    status: 409,
+    title: 'Cross-group atomic commit is unavailable on a single-node deployment',
+    retryable: false,
+  },
+  E_SEMANTIC_UNSUPPORTED: {
+    status: 422,
+    title: 'Semantics unavailable in this profile',
+    retryable: false,
+  },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };
 

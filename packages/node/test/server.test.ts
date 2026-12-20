@@ -109,19 +109,34 @@ test('capabilities, table lifecycle, envelope and problem contracts', async () =
       analyticsPolicy: { sql: 'orders_sql' },
     };
     const created = await call(ts.base, 'POST', '/tables', createBody, { 'Idempotency-Key': 'create-1' });
-    assert.equal(created.status, 201);
-    assert.equal(created.headers.get('location'), '/tables/orders');
+    assert.equal(created.status, 202);
+    assert.equal(created.headers.get('location'), '/jobs/job-1');
     const createdBody = assertEnvelope(created);
     assert.equal(createdBody.applied, 1);
     assert.equal(asRecord(createdBody.checks).idempotentDuplicate, false);
-    const table = asRecord(asRecord(createdBody.results).table);
+    assert.deepEqual(createdBody.results, { jobId: 'job-1', state: 'SUCCEEDED', kind: 'CREATE_TABLE' });
+
+    const job = await call(ts.base, 'GET', '/jobs/job-1');
+    assert.equal(job.status, 200);
+    const jobRecord = asRecord(asRecord(assertEnvelope(job).results).job);
+    assert.equal(jobRecord.kind, 'CREATE_TABLE');
+    assert.equal(jobRecord.state, 'SUCCEEDED');
+    assert.equal(jobRecord.tenant, 'default');
+    assert.equal(jobRecord.bodyInLog, false);
+    assert.deepEqual(jobRecord.audit, [
+      { atLsn: 1, action: 'ACCEPTED' },
+      { atLsn: 1, action: 'SUCCEEDED' },
+    ]);
+
+    const described = await call(ts.base, 'GET', '/tables/orders');
+    const table = asRecord(asRecord(assertEnvelope(described).results).table);
     assert.equal(table.tableName, 'orders');
     assert.equal(table.state, 'ACTIVE');
     assert.equal(asRecord(table.key).sortKey, 'sk');
     assert.deepEqual(table.links, { items: '/tables/orders/items' });
 
     const duplicate = await call(ts.base, 'POST', '/tables', createBody, { 'Idempotency-Key': 'create-1' });
-    assert.equal(duplicate.status, 201);
+    assert.equal(duplicate.status, 202);
     const duplicateBody = assertEnvelope(duplicate);
     assert.equal(duplicateBody.applied, 1);
     assert.equal(asRecord(duplicateBody.checks).idempotentDuplicate, true);
@@ -153,7 +168,7 @@ test('capabilities, table lifecycle, envelope and problem contracts', async () =
     );
 
     const simple = await call(ts.base, 'POST', '/tables', { tableName: 'simple', key: { partitionKey: 'id' } });
-    assert.equal(simple.status, 201);
+    assert.equal(simple.status, 202);
 
     const list = await call(ts.base, 'GET', '/tables');
     assert.equal(list.status, 200);

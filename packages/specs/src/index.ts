@@ -14,6 +14,23 @@ export type {
   UserConfig,
 } from './core/config.ts';
 export type {
+  ClusterGroup,
+  ClusterNode,
+  ClusterSnapshot,
+  JobAuditEntry,
+  JobGroupProgress,
+  JobKind,
+  JobRecord,
+  JobState,
+  ReadBarrierResult,
+  TableLifecycleRule,
+  TransactionOperation,
+  TransactionResult,
+  ViewLang,
+  ViewRecord,
+  ViewUsage,
+} from './core/control.ts';
+export type {
   AnalyticsPolicy,
   BatchMutation,
   BatchWriteResult,

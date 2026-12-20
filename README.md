@@ -17,8 +17,8 @@ are deliberately kept out of this one.
 | Item | State |
 |---|---|
 | Architecture contract | Frozen and documented (see [docs/architecture/overview.md](docs/architecture/overview.md)) |
-| Single-node implementation | `@agentix-e/novadb-specs` (type-only contracts) and `@agentix-e/novadb-node` (config, checksummed WAL, item engine, HTTP gateway) implemented and covered by tests |
-| Cluster, federation, query algebra, extensions | Design documented, implementation pending |
+| Single-node implementation | `@agentix-e/novadb-specs` (type-only contracts) and `@agentix-e/novadb-node` (config, checksummed WAL, item engine, jobs, views, transactions, HTTP gateway) implemented and covered by tests |
+| Cluster, federation, query algebra, tenants, manifests, extensions | Design documented, implementation pending |
 | Public release | **Not yet published** — no npm packages, Docker images, or Helm charts are released, and none are supported |
 | SOTA claims | **None.** No public benchmark claim is made until the protocol in [docs/benchmarks/evaluation-protocol.md](docs/benchmarks/evaluation-protocol.md) has been executed in CI with published evidence |
 | Documentation and code language | English only |
@@ -42,6 +42,7 @@ Create a table, write an item and read it back:
 curl -s -X POST http://127.0.0.1:8080/tables \
   -H 'content-type: application/json' \
   -d '{"tableName":"orders","key":{"partitionKey":"pk","sortKey":"sk"}}'
+# -> 202 Accepted with Location: /jobs/job-1; inspect with GET /jobs/job-1
 
 curl -s -X PUT 'http://127.0.0.1:8080/tables/orders/items/customer-1?sortKey=order-1' \
   -H 'content-type: application/json' \
@@ -67,8 +68,12 @@ docs/           English external design documentation
 The single-node slice implements the frozen five-key envelope, `application/problem+json`
 errors, closed startup configuration, an append-only CRC32-framed WAL with strict replay,
 versioned items with conditional writes, atomic batch writes with conditions, range scans with
-epoch-bound cursors, per-tenant idempotency keys, and bearer authentication. Cluster
-consensus, federation, the query algebra, and extensions are the next implementation stages.
+epoch-bound cursors, per-tenant idempotency keys, bearer authentication, durable jobs
+(`CREATE_TABLE`, `CREATE_INDEX`, `DROP_INDEX`, `ANALYTICS_BACKFILL`), immutable views with
+usage reverse lookup, declarative table policies with backfill, single-group cross-table
+transactions, read barriers, cluster snapshot and graceful runtime shutdown. Distributed
+kinds report `422 E_SEMANTIC_UNSUPPORTED` instead of pretending to run. Cluster consensus,
+federation, the query algebra, tenants and extensions are the next implementation stages.
 
 ## Documentation map
 

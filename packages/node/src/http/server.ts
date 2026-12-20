@@ -5,17 +5,21 @@ import type {
   BatchMutation,
   Envelope,
   ItemKey,
+  JobRecord,
   JsonValue,
   TableDefinition,
+  TransactionResult,
   UserConfig,
   WriteCondition,
 } from '@agentix-e/novadb-specs';
-import { envelope, isPlainObject } from '../envelope.ts';
+import { canonicalJson, envelope, isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
 import {
   Engine,
   type CreateTableInput,
   type IdempotencyContext,
+  type JobListQuery,
+  type OperationResult,
   type ScanQuery,
 } from '../store/engine.ts';
 import { Router } from './router.ts';
@@ -27,6 +31,12 @@ const CAPABILITIES: readonly string[] = [
   'range-scan',
   'idempotency',
   'persistent-wal',
+  'jobs',
+  'views',
+  'transactions',
+  'read-barrier',
+  'cluster',
+  'runtime',
 ];
 
 const TENANT_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -35,6 +45,25 @@ const TABLE_QUERY_KEYS = new Set(['include']);
 const ITEMS_QUERY_KEYS = new Set(['partitionValue', 'sortFrom', 'sortTo', 'order', 'cursor', 'limit']);
 const LIST_TABLES_QUERY_KEYS = new Set(['cursor', 'limit']);
 const ITEM_QUERY_KEYS = new Set(['sortKey']);
+const NO_QUERY_KEYS: ReadonlySet<string> = new Set();
+const VIEW_LIST_QUERY_KEYS = new Set(['cursor', 'limit']);
+const JOBS_QUERY_KEYS = new Set(['cursor', 'limit', 'state', 'kind']);
+const CLUSTER_QUERY_KEYS = new Set(['include']);
+const CONSISTENCY_LEVELS: readonly string[] = ['EVENTUAL', 'STRONG', 'READ_YOUR_WRITES'];
+const CLUSTER_INCLUDES: readonly string[] = [
+  'topology',
+  'balance',
+  'liveness',
+  'pools',
+  'manifests',
+  'views',
+  'jobs',
+  'groups',
+  'federation',
+  'dl',
+  'drift',
+  'capacity',
+];
 
 interface RequestContext {
   readonly method: string;
@@ -52,6 +81,8 @@ interface Reply {
   readonly results?: unknown;
   readonly duplicate?: boolean;
   readonly headers?: Readonly<Record<string, string>>;
+  readonly barrier?: string;
+  readonly shutdown?: boolean;
 }
 
 export interface NovaServer {
@@ -70,22 +101,12 @@ function tableView(definition: TableDefinition): Record<string, unknown> {
     indexes: definition.indexes,
     analyticsPolicy: definition.analyticsPolicy,
     createdAtLsn: definition.createdAtLsn,
+    ...(definition.billingMode === undefined ? {} : { billingMode: definition.billingMode }),
+    ...(definition.rcu === undefined ? {} : { rcu: definition.rcu }),
+    ...(definition.wcu === undefined ? {} : { wcu: definition.wcu }),
+    ...(definition.lifecycleRule === undefined ? {} : { lifecycleRule: definition.lifecycleRule }),
     links: { items: `/tables/${definition.name}/items` },
   };
-}
-
-function canonicalJson(value: unknown): string {
-  if (value === undefined) return 'null';
-  if (value === null || typeof value !== 'object') {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
-  }
-  const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
-    a < b ? -1 : 1,
-  );
-  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
 }
 
 function requestDigest(method: string, pathname: string, search: string, body: unknown): string {
@@ -101,8 +122,8 @@ function requestDigest(method: string, pathname: string, search: string, body: u
 }
 
 function headerValue(header: string | string[] | undefined): string | undefined {
-  if (header === undefined) return undefined;
-  return Array.isArray(header) ? header[0] : header;
+  // Node joins duplicate custom request headers into a single string.
+  return header as string | undefined;
 }
 
 function idemContext(ctx: RequestContext): IdempotencyContext | undefined {
@@ -255,6 +276,7 @@ function writeEnvelope(res: ServerResponse, reply: Reply, capabilities: readonly
     applied: reply.applied,
     idempotentDuplicate: reply.duplicate ?? false,
     capabilities,
+    ...(reply.barrier === undefined ? {} : { readBarrier: reply.barrier }),
   });
   const payload = Buffer.from(JSON.stringify(body), 'utf8');
   res.writeHead(reply.status, {
@@ -311,6 +333,23 @@ function parseBatchBody(body: Record<string, unknown>): {
   return { mutations, conditions };
 }
 
+function parseClusterIncludes(url: URL): ReadonlySet<string> {
+  const selected = new Set<string>();
+  for (const value of url.searchParams.getAll('include')) {
+    for (const token of value.split(',')) {
+      if (token === 'all') {
+        for (const name of CLUSTER_INCLUDES) selected.add(name);
+        continue;
+      }
+      if (!CLUSTER_INCLUDES.includes(token)) {
+        throw new NovaError('E_VALIDATION_FAILED', `include token ${token} is not supported`);
+      }
+      selected.add(token);
+    }
+  }
+  return selected;
+}
+
 /**
  * Create a NovaDB HTTP gateway over the single-node engine.
  * Every success is a five-key envelope; every failure is problem+json.
@@ -329,18 +368,263 @@ export function createNovaServer(config: UserConfig): NovaServer {
     applied: engine.lsn,
   }));
 
-  router.add('POST', '/tables', (params, ctx) => {
-    const body = requireObjectBody(ctx.body);
-    rejectUnknownKeys(body, ['tableName', 'key', 'indexes', 'analyticsPolicy'], 'body');
-    const input = body as unknown as CreateTableInput;
-    const outcome = engine.createTable(input, idemContext(ctx));
+  const jobAccepted = (job: JobRecord, duplicate: boolean): Reply => ({
+    status: 202,
+    results: { jobId: job.jobId, state: job.state, kind: job.kind },
+    applied: job.createdAtLsn,
+    duplicate,
+    headers: { location: `/jobs/${job.jobId}` },
+  });
+
+  const readBarrier = (level: unknown): Reply => {
+    const consistencyLevel = level === undefined ? 'STRONG' : level;
+    if (typeof consistencyLevel !== 'string' || !CONSISTENCY_LEVELS.includes(consistencyLevel)) {
+      throw new NovaError('E_VALIDATION_FAILED', `consistencyLevel must be one of ${CONSISTENCY_LEVELS.join(', ')}`);
+    }
+    const lsn = engine.lsn;
     return {
       status: 201,
-      results: { table: tableView(outcome.result.table) },
+      results: {
+        barrierId: `barrier-${lsn}`,
+        readBarrier: 'READ_INDEX',
+        consistencyLevel,
+        lsn,
+        epoch: engine.epoch,
+      },
+      applied: lsn,
+      barrier: 'READ_INDEX',
+    };
+  };
+
+  const transactionReply = (outcome: OperationResult<TransactionResult>): Reply => ({
+    status: 200,
+    results: {
+      state: outcome.result.state,
+      prepared: outcome.result.prepared,
+      entriesChanged: outcome.result.entriesChanged,
+    },
+    applied: outcome.applied,
+    duplicate: outcome.duplicate,
+    barrier: 'READ_INDEX',
+  });
+
+  const clusterSnapshot = (includes: ReadonlySet<string>): Record<string, unknown> => ({
+    mode: 'single-node',
+    nodeId: 'node-1',
+    epoch: engine.epoch,
+    lsn: engine.lsn,
+    groups: [{ groupId: '1', leaderId: 'node-1', term: 1, commitIndex: engine.lsn, replicas: 1 }],
+    nodes: [{ nodeId: 'node-1', role: 'leader', appliedIndex: engine.lsn }],
+    ...(includes.has('balance') ? { balance: { skew: 0, equal: true } } : {}),
+    ...(includes.has('pools') ? { pools: { readSlots: config.readSlots, min: 1, max: 1 } } : {}),
+    ...(includes.has('manifests') ? { manifests: { items: [] } } : {}),
+    ...(includes.has('views') ? { views: { count: engine.viewCount } } : {}),
+    ...(includes.has('jobs') ? { jobs: { count: engine.jobCount } } : {}),
+    ...(includes.has('federation')
+      ? {
+          federation: {
+            allow: [],
+            timeoutMs: null,
+            quotaPerMinute: null,
+            remoteKnowsLocalWatermark: false,
+          },
+        }
+      : {}),
+    ...(includes.has('dl') ? { dl: { items: [] } } : {}),
+    ...(includes.has('drift') ? { drift: { drifts: [] } } : {}),
+    ...(includes.has('capacity')
+      ? {
+          capacity: {
+            tables: engine.tableCount,
+            views: engine.viewCount,
+            jobs: engine.jobCount,
+            walBytes: engine.walBytes,
+          },
+        }
+      : {}),
+  });
+
+  router.add('POST', '/tables', (_params, ctx) => {
+    const outcome = engine.createTableJob(ctx.body as CreateTableInput, ctx.tenant, idemContext(ctx));
+    return jobAccepted(outcome.result.job, outcome.duplicate);
+  });
+
+  router.add('PATCH', '/tables/:table', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const waitFor = isPlainObject(ctx.body) && ctx.body.waitFor === true;
+    const outcome = engine.updateTable(params.table!, ctx.body, ctx.tenant, idemContext(ctx));
+    const job = outcome.result.job;
+    if (job === undefined) {
+      return {
+        status: 200,
+        results: { table: tableView(outcome.result.table) },
+        applied: outcome.applied,
+        duplicate: outcome.duplicate,
+      };
+    }
+    if (waitFor) {
+      return { status: 200, results: { job }, applied: outcome.applied, duplicate: outcome.duplicate };
+    }
+    return jobAccepted(job, outcome.duplicate);
+  });
+
+  router.add('POST', '/views', (_params, ctx) => {
+    const outcome = engine.createView(ctx.body, idemContext(ctx));
+    const view = outcome.result.view;
+    return {
+      status: 201,
+      results: {
+        name: view.name,
+        lang: view.lang,
+        state: 'ACTIVE',
+        declaration: view.declaration,
+        digest: view.digest,
+        createdAtLsn: view.createdAtLsn,
+      },
       applied: outcome.applied,
       duplicate: outcome.duplicate,
-      headers: { location: `/tables/${outcome.result.table.name}` },
+      headers: { location: `/views/${view.name}` },
     };
+  });
+
+  router.add('GET', '/views', (_params, ctx) => {
+    checkQueryKeys(ctx.url, VIEW_LIST_QUERY_KEYS);
+    const list = engine.listViews(parseLimitParam(ctx.url), ctx.url.searchParams.get('cursor') ?? undefined);
+    const headers: Record<string, string> = {};
+    if (list.nextCursor !== null) {
+      headers.link = `</views?cursor=${encodeURIComponent(list.nextCursor)}>; rel="next"`;
+    }
+    return {
+      status: 200,
+      results: {
+        views: list.views.map((view) => ({
+          name: view.name,
+          lang: view.lang,
+          state: 'ACTIVE',
+          createdAtLsn: view.createdAtLsn,
+        })),
+        nextCursor: list.nextCursor,
+      },
+      applied: engine.lsn,
+      headers,
+    };
+  });
+
+  router.add('GET', '/views/:name', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const view = engine.getView(params.name!);
+    return {
+      status: 200,
+      results: {
+        view: {
+          name: view.name,
+          lang: view.lang,
+          state: 'ACTIVE',
+          declaration: view.declaration,
+          digest: view.digest,
+          createdAtLsn: view.createdAtLsn,
+          usedBy: engine.viewUsage(view.name),
+        },
+      },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('DELETE', '/views/:name', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const outcome = engine.deleteView(params.name!, idemContext(ctx));
+    return { status: 204, applied: outcome.applied, duplicate: outcome.duplicate };
+  });
+
+  router.add('POST', '/jobs', (_params, ctx) => {
+    const outcome = engine.createJob(ctx.body, ctx.tenant, idemContext(ctx));
+    return jobAccepted(outcome.result.job, outcome.duplicate);
+  });
+
+  router.add('GET', '/jobs', (_params, ctx) => {
+    checkQueryKeys(ctx.url, JOBS_QUERY_KEYS);
+    const state = ctx.url.searchParams.get('state');
+    const kind = ctx.url.searchParams.get('kind');
+    const cursor = ctx.url.searchParams.get('cursor');
+    const query: JobListQuery = {
+      ...(state === null ? {} : { state }),
+      ...(kind === null ? {} : { kind }),
+      ...(cursor === null ? {} : { cursor }),
+    };
+    const limit = parseLimitParam(ctx.url);
+    const list = engine.listJobs({ ...query, ...(limit === undefined ? {} : { limit }) });
+    const headers: Record<string, string> = {};
+    if (list.nextCursor !== null) {
+      const linkParams = new URLSearchParams(ctx.url.searchParams);
+      linkParams.set('cursor', list.nextCursor);
+      headers.link = `</jobs?${linkParams.toString()}>; rel="next"`;
+    }
+    return {
+      status: 200,
+      results: { jobs: list.jobs, nextCursor: list.nextCursor },
+      applied: engine.lsn,
+      headers,
+    };
+  });
+
+  router.add('GET', '/jobs/:jobId', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return { status: 200, results: { job: engine.getJob(params.jobId!) }, applied: engine.lsn };
+  });
+
+  router.add('DELETE', '/jobs/:jobId', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return engine.cancelJob(params.jobId!);
+  });
+
+  router.add('POST', '/barriers', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    if (ctx.body === undefined) return readBarrier(undefined);
+    const body = requireObjectBody(ctx.body);
+    rejectUnknownKeys(body, ['consistencyLevel'], 'body');
+    return readBarrier(body.consistencyLevel);
+  });
+
+  router.add('POST', '/transactions', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return transactionReply(engine.transact(ctx.body, idemContext(ctx)));
+  });
+
+  router.add('GET', '/cluster', (_params, ctx) => {
+    checkQueryKeys(ctx.url, CLUSTER_QUERY_KEYS);
+    return {
+      status: 200,
+      results: { cluster: clusterSnapshot(parseClusterIncludes(ctx.url)) },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('POST', '/cluster', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const body = requireObjectBody(ctx.body);
+    const kind = body.kind;
+    if (kind === 'READ_BARRIER') {
+      rejectUnknownKeys(body, ['kind', 'consistencyLevel'], 'body');
+      return readBarrier(body.consistencyLevel);
+    }
+    if (kind === 'CROSS_GROUP_TX') {
+      const rest: Record<string, unknown> = { ...body };
+      delete rest.kind;
+      return transactionReply(engine.transact(rest, idemContext(ctx)));
+    }
+    if (kind === 'SHUTDOWN') {
+      rejectUnknownKeys(body, ['kind', 'drain'], 'body');
+      if (body.drain !== undefined && typeof body.drain !== 'boolean') {
+        throw new NovaError('E_VALIDATION_FAILED', 'drain must be a boolean');
+      }
+      return { status: 204, applied: engine.lsn, shutdown: true };
+    }
+    throw new NovaError('E_VALIDATION_FAILED', "kind must be 'READ_BARRIER', 'CROSS_GROUP_TX' or 'SHUTDOWN'");
+  });
+
+  router.add('DELETE', '/runtime', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return { status: 204, applied: engine.lsn, shutdown: true };
   });
 
   router.add('GET', '/tables', (_params, ctx) => {
@@ -545,6 +829,13 @@ export function createNovaServer(config: UserConfig): NovaServer {
         });
       }
       const reply = await matched.handler(matched.params, ctx);
+      if (reply.shutdown === true) {
+        res.once('finish', () => {
+          setImmediate(() => {
+            void closeOnce();
+          });
+        });
+      }
       writeEnvelope(res, reply, CAPABILITIES);
     } catch (error) {
       if (error instanceof NovaError) {
@@ -554,6 +845,19 @@ export function createNovaServer(config: UserConfig): NovaServer {
       }
     }
   }
+
+  let closing: Promise<void> | null = null;
+  const closeOnce = (): Promise<void> => {
+    if (closing !== null) return closing;
+    closing = new Promise<void>((resolve) => {
+      server.close(() => {
+        engine.close();
+        resolve();
+      });
+      server.closeAllConnections();
+    });
+    return closing;
+  };
 
   return {
     config,
@@ -575,14 +879,6 @@ export function createNovaServer(config: UserConfig): NovaServer {
         server.listen(config.listen.port, config.listen.host);
       });
     },
-    close(): Promise<void> {
-      return new Promise((resolve) => {
-        server.close(() => {
-          engine.close();
-          resolve();
-        });
-        server.closeAllConnections();
-      });
-    },
+    close: closeOnce,
   };
 }

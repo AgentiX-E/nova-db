@@ -16,7 +16,8 @@ existing one.
    `sparql`, or `assess`. All languages share the same normalization and projection path.
 5. **Use jobs for background work.** Creation, loading, closure rebuilds, archiving,
    backfills, and compaction are `POST /jobs` with a `kind`. Jobs are idempotent and
-   observable.
+   observable. `POST /tables` and `PATCH /tables/{table}` answer `202` with a `Location`
+   header pointing at the job that carries the work.
 
 ## 2. Base URLs and transport
 
@@ -184,8 +185,8 @@ response carries the watermark that produced it.
 ```bash
 curl -sS -X POST https://novadb.example/jobs \
   -H 'Content-Type: application/json' \
-  -H 'Idempotency-Key: dl-1' \
-  -d '{"kind": "DL_CLASSIFY", "table": "Orders"}'
+  -H 'Idempotency-Key: backfill-1' \
+  -d '{"kind": "ANALYTICS_BACKFILL", "tableName": "Orders", "fromLsn": 0}'
 # -> 202 Accepted, Location: /jobs/{jobId}
 
 curl -sS https://novadb.example/jobs/{jobId}
@@ -227,12 +228,33 @@ resolved at call time and never written to logs, tables, or response bodies.
 
 ## 9. Operational surface
 
-- `GET /cluster` — group topology, leadership, and per-group status.
+- `GET /cluster` — group topology, leadership, and per-group status. The single-node build
+  reports one group (`1`), one leader (`node-1`) and honest empty sections; `include` accepts
+  `topology | balance | liveness | pools | manifests | views | jobs | groups | federation |
+  dl | drift | capacity` or `all`.
 - `GET /tables/{table}/diagnostics` — read-only per-table health and projection lag.
-- `POST /barriers` — synchronous read barrier (alias of `POST /cluster {"kind":"READ_BARRIER"}`).
-- `POST /transactions` — cross-group commit when a coordinator is injected; otherwise a named refusal.
-- `DELETE /runtime` — graceful shutdown.
+- `POST /barriers` — synchronous read barrier; `201` with `barrierId`, `readBarrier:
+  "READ_INDEX"`, `consistencyLevel`, `lsn`, `epoch` (alias of `POST /cluster {"kind":"READ_BARRIER"}`).
+- `POST /transactions` — atomic operations (`PUT`/`DELETE`) across tables in group `1`; a
+  `groups` list that names any other group is refused with `409
+  E_CROSS_GROUP_ATOMIC_DISABLED` (alias of `POST /cluster {"kind":"CROSS_GROUP_TX"}`).
+- `DELETE /runtime` — graceful shutdown (`204`; alias of `POST /cluster {"kind":"SHUTDOWN","drain":true}`).
 - `GET /tenants/{tenant}/audit` — hash-chained audit entries for the tenant.
+
+### 9.1 Single-node implementation limits
+
+The current single-node build implements the following job kinds durably:
+`CREATE_TABLE`, `CREATE_INDEX`, `DROP_INDEX`, `ANALYTICS_BACKFILL`. All other kinds in the
+public vocabulary (`ARCHIVE_UNIT`, `COMPACT`, `RESHARD`, `PURGE`, `ONTOLOGY_LOAD`,
+`CLOSURE_REBUILD`, `READ_BARRIER`, `CROSS_GROUP_TX`, `SHUTDOWN`) are refused with `422
+E_SEMANTIC_UNSUPPORTED` rather than silently accepted. Single-node jobs commit to a terminal
+state inside the accepting request, so `DELETE /jobs/{jobId}` answers `409 E_JOB_TERMINAL`
+with the terminal state in `context`; in-flight cancellation arrives with the clustered
+runtime. Views are validated per language (`sql` requires a non-empty `columns` type map;
+`cypher` requires typed `nodes` and optional `edges` that connect declared labels;
+`ontology` requires `ruleSetId` and optional `imports`; `shape` requires `targetClass` and
+typed `constraints`; `rules` requires non-empty `rules` and a `closurePolicy` of `NONE`,
+`RDFS` or `OWL_RL`).
 
 ## 10. Compatibility notes
 

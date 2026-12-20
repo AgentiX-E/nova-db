@@ -8,23 +8,63 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import type {
+  AnalyticsPolicy,
   BatchMutation,
   BatchWriteResult,
   ItemKey,
+  JobKind,
+  JobRecord,
+  JobState,
   JsonValue,
   KeySchema,
   StoredItem,
   TableDefinition,
   TableSummary,
+  TransactionResult,
+  ViewRecord,
+  ViewUsage,
   WriteCondition,
 } from '@agentix-e/novadb-specs';
-import { mergePatch, isPlainObject } from '../envelope.ts';
+import { canonicalJson, mergePatch, isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
 import { type Mutation, type WalRecord, WalWriter, readWalFile } from './wal.ts';
+import { normalizeView } from './view.ts';
 
 const NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const FIELD_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const MAX_KEY_LENGTH = 1024;
+const BILLING_MODES: readonly string[] = ['PROVISIONED', 'PAY_PER_REQUEST'];
+const CONSISTENCY_LEVELS: readonly string[] = ['EVENTUAL', 'STRONG', 'READ_YOUR_WRITES'];
+const JOB_KINDS: readonly JobKind[] = [
+  'CREATE_TABLE',
+  'CREATE_INDEX',
+  'DROP_INDEX',
+  'ANALYTICS_BACKFILL',
+  'ARCHIVE_UNIT',
+  'COMPACT',
+  'RESHARD',
+  'PURGE',
+  'ONTOLOGY_LOAD',
+  'CLOSURE_REBUILD',
+  'READ_BARRIER',
+  'CROSS_GROUP_TX',
+  'SHUTDOWN',
+];
+const JOB_STATES: readonly JobState[] = [
+  'QUEUED',
+  'RUNNING',
+  'CREATING',
+  'SUCCEEDED',
+  'FAILED',
+  'CANCELLED',
+];
+const LIFECYCLE_FIELDS: readonly string[] = [
+  'tierAfterSeconds',
+  'archiveRetentionSeconds',
+  'hotOnly',
+  'complianceDelete',
+  'sidecarEnabled',
+];
 
 export interface EngineLimits {
   readonly maxItemBytes: number;
@@ -56,6 +96,36 @@ export interface CreateTableInput {
   readonly key: KeySchema;
   readonly indexes?: readonly string[];
   readonly analyticsPolicy?: { readonly sql?: string; readonly cypher?: string };
+  readonly billingMode?: string;
+  readonly rcu?: number;
+  readonly wcu?: number;
+  readonly lifecycleRule?: Readonly<Record<string, unknown>>;
+}
+
+/** Backfill range accepted by PATCH /tables/{table} and ANALYTICS_BACKFILL jobs. */
+export interface BackfillRange {
+  readonly fromLsn?: number;
+  readonly toLsn?: number;
+}
+
+export interface UpdateTableInput {
+  readonly analyticsPolicy?: Readonly<Record<string, unknown>>;
+  readonly indexes?: readonly string[];
+  readonly lifecycleRule?: Readonly<Record<string, unknown>> | null;
+  readonly backfill?: boolean | BackfillRange;
+  readonly waitFor?: boolean;
+}
+
+export interface UpdateTableOutcome {
+  readonly table: TableDefinition;
+  readonly job?: JobRecord;
+}
+
+export interface JobListQuery {
+  readonly state?: string;
+  readonly kind?: string;
+  readonly limit?: number;
+  readonly cursor?: string;
 }
 
 export interface PutOptions {
@@ -108,6 +178,17 @@ interface Entry {
 interface TableState {
   readonly definition: TableDefinition;
   readonly entries: Map<string, Entry>;
+}
+
+interface PreparedTable {
+  readonly name: string;
+  readonly key: KeySchema;
+  readonly indexes: readonly string[];
+  readonly analyticsPolicy: AnalyticsPolicy;
+  readonly billingMode: string | undefined;
+  readonly rcu: number | undefined;
+  readonly wcu: number | undefined;
+  readonly lifecycleRule: Readonly<Record<string, boolean | number>> | undefined;
 }
 
 interface IdempotencyEntry {
@@ -189,6 +270,8 @@ export class Engine {
   readonly #wal: WalWriter;
   readonly #limits: EngineLimits;
   readonly #tables = new Map<string, TableState>();
+  readonly #views = new Map<string, ViewRecord>();
+  readonly #jobs = new Map<string, JobRecord>();
   readonly #idempotency = new Map<string, IdempotencyEntry>();
   readonly #epoch: string;
   #lsn = 0;
@@ -235,50 +318,433 @@ export class Engine {
     return this.#dataDir;
   }
 
+  get tableCount(): number {
+    return this.#tables.size;
+  }
+
+  get viewCount(): number {
+    return this.#views.size;
+  }
+
+  get jobCount(): number {
+    return this.#jobs.size;
+  }
+
+  get walBytes(): number {
+    return statSync(this.#wal.filePath).size;
+  }
+
   close(): void {
     this.#wal.close();
   }
 
   createTable(input: CreateTableInput, idem?: IdempotencyContext): OperationResult<{ table: TableDefinition }> {
-    if (!isPlainObject(input)) {
-      throw new NovaError('E_VALIDATION_FAILED', 'request body must be an object');
-    }
-    const name = input.tableName;
-    if (typeof name !== 'string' || !NAME_PATTERN.test(name)) {
-      throw new NovaError('E_VALIDATION_FAILED', 'tableName must match [A-Za-z][A-Za-z0-9_-]{0,63}');
-    }
-    const key = this.#validateKeySchema(input.key);
-    const indexes = input.indexes ?? [];
-    if (!Array.isArray(indexes) || indexes.some((i) => typeof i !== 'string' || !NAME_PATTERN.test(i))) {
-      throw new NovaError('E_VALIDATION_FAILED', 'indexes must be an array of valid names');
-    }
-    if (new Set(indexes).size !== indexes.length) {
-      throw new NovaError('E_VALIDATION_FAILED', 'indexes must be unique');
-    }
-    const analyticsPolicy = input.analyticsPolicy ?? {};
-    if (!isPlainObject(analyticsPolicy)) {
-      throw new NovaError('E_VALIDATION_FAILED', 'analyticsPolicy must be an object');
-    }
-    for (const field of ['sql', 'cypher'] as const) {
-      const v = analyticsPolicy[field];
-      if (v !== undefined && (typeof v !== 'string' || !NAME_PATTERN.test(v))) {
-        throw new NovaError('E_VALIDATION_FAILED', `analyticsPolicy.${field} must be a valid name`);
+    const prepared = this.#validateCreateTableInput(input);
+    return this.#commit(idem, (lsn) => {
+      if (this.#tables.has(prepared.name)) {
+        throw new NovaError('E_TABLE_ALREADY_EXISTS', `table ${prepared.name} already exists`);
       }
-    }
-    const outcome = this.#commit(idem, (lsn) => {
-      if (this.#tables.has(name)) {
-        throw new NovaError('E_TABLE_ALREADY_EXISTS', `table ${name} already exists`);
-      }
-      const table: TableDefinition = {
-        name,
-        key,
-        indexes: [...indexes],
-        analyticsPolicy: { ...analyticsPolicy },
-        createdAtLsn: lsn,
-      };
+      const table = this.#tableDefinition(prepared, lsn);
       return { mutations: [{ type: 'CREATE_TABLE', table }], result: { table } };
     });
-    return outcome;
+  }
+
+  createTableJob(
+    input: CreateTableInput,
+    tenant: string,
+    idem?: IdempotencyContext,
+  ): OperationResult<{ job: JobRecord }> {
+    const prepared = this.#validateCreateTableInput(input);
+    return this.#commit(idem, (lsn) => {
+      if (this.#tables.has(prepared.name)) {
+        throw new NovaError('E_TABLE_ALREADY_EXISTS', `table ${prepared.name} already exists`);
+      }
+      const table = this.#tableDefinition(prepared, lsn);
+      const job = this.#jobRecord(
+        'CREATE_TABLE',
+        tenant,
+        lsn,
+        { tableName: table.name },
+        { table: table.name },
+      );
+      return {
+        mutations: [
+          { type: 'CREATE_TABLE', table },
+          { type: 'PUT_JOB', job },
+        ],
+        result: { job },
+      };
+    });
+  }
+
+  createJob(body: unknown, tenant: string, idem?: IdempotencyContext): OperationResult<{ job: JobRecord }> {
+    if (!isPlainObject(body)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'request body must be an object');
+    }
+    const kind = body.kind;
+    if (typeof kind !== 'string' || !JOB_KINDS.includes(kind as JobKind)) {
+      throw new NovaError('E_VALIDATION_FAILED', `kind must be one of ${JOB_KINDS.join(', ')}`);
+    }
+    const rest: Record<string, unknown> = { ...body };
+    delete rest.kind;
+    const waitFor = rest.waitFor;
+    if (waitFor !== undefined && typeof waitFor !== 'boolean') {
+      throw new NovaError('E_VALIDATION_FAILED', 'waitFor must be a boolean');
+    }
+    delete rest.waitFor;
+    const timeoutMs = rest.timeoutMs;
+    if (timeoutMs !== undefined) {
+      if (typeof timeoutMs !== 'number' || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000) {
+        throw new NovaError('E_VALIDATION_FAILED', 'timeoutMs must be an integer in [1, 600000]');
+      }
+      delete rest.timeoutMs;
+    }
+    const priority = rest.priority;
+    if (priority !== undefined) {
+      if (typeof priority !== 'number' || !Number.isInteger(priority) || priority < 0 || priority > 9) {
+        throw new NovaError('E_VALIDATION_FAILED', 'priority must be an integer in [0, 9]');
+      }
+      delete rest.priority;
+    }
+    const consistencyLevel = rest.consistencyLevel;
+    if (consistencyLevel !== undefined) {
+      if (typeof consistencyLevel !== 'string' || !CONSISTENCY_LEVELS.includes(consistencyLevel)) {
+        throw new NovaError('E_VALIDATION_FAILED', `consistencyLevel must be one of ${CONSISTENCY_LEVELS.join(', ')}`);
+      }
+      delete rest.consistencyLevel;
+    }
+    switch (kind as JobKind) {
+      case 'CREATE_TABLE':
+        return this.createTableJob(rest as unknown as CreateTableInput, tenant, idem);
+      case 'CREATE_INDEX':
+      case 'DROP_INDEX':
+        return this.#indexJob(kind as 'CREATE_INDEX' | 'DROP_INDEX', rest, tenant, idem);
+      case 'ANALYTICS_BACKFILL':
+        return this.#backfillJob(rest, tenant, idem);
+      default:
+        throw new NovaError(
+          'E_SEMANTIC_UNSUPPORTED',
+          `job kind ${kind} is not available in the single-node core profile`,
+          { kind },
+        );
+    }
+  }
+
+  updateTable(
+    tableName: string,
+    body: unknown,
+    tenant: string,
+    idem?: IdempotencyContext,
+  ): OperationResult<UpdateTableOutcome> {
+    if (!isPlainObject(body)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'request body must be an object');
+    }
+    for (const key of Object.keys(body)) {
+      if (!['analyticsPolicy', 'indexes', 'lifecycleRule', 'backfill', 'waitFor'].includes(key)) {
+        throw new NovaError('E_VALIDATION_FAILED', `body.${key} is not a supported field`);
+      }
+    }
+    const waitFor = body.waitFor;
+    if (waitFor !== undefined && typeof waitFor !== 'boolean') {
+      throw new NovaError('E_VALIDATION_FAILED', 'waitFor must be a boolean');
+    }
+    const state = this.#requireTable(tableName);
+    const existing = state.definition;
+    let analyticsPolicy = existing.analyticsPolicy;
+    let indexes = existing.indexes;
+    let lifecycleRule = existing.lifecycleRule;
+    let changed = false;
+    if (body.analyticsPolicy !== undefined) {
+      const next = this.#mergeAnalyticsPolicy(existing.analyticsPolicy, body.analyticsPolicy);
+      if (next.sql !== existing.analyticsPolicy.sql || next.cypher !== existing.analyticsPolicy.cypher) {
+        analyticsPolicy = next;
+        changed = true;
+      }
+    }
+    if (body.indexes !== undefined) {
+      const next = this.#validateIndexes(body.indexes);
+      if (next.length !== existing.indexes.length || next.some((name, i) => name !== existing.indexes[i])) {
+        indexes = next;
+        changed = true;
+      }
+    }
+    if (body.lifecycleRule !== undefined) {
+      const next = body.lifecycleRule === null ? undefined : this.#normalizeLifecycleRule(body.lifecycleRule);
+      if (canonicalJson(next) !== canonicalJson(lifecycleRule)) {
+        lifecycleRule = next;
+        changed = true;
+      }
+    }
+    const backfill = this.#parseBackfill(body.backfill, this.#lsn + 1);
+    if (!changed && backfill === undefined) {
+      throw new NovaError('E_VALIDATION_FAILED', 'PATCH must change a policy field or request a backfill');
+    }
+    const table = this.#tableDefinition(
+      {
+        name: existing.name,
+        key: existing.key,
+        indexes,
+        analyticsPolicy,
+        billingMode: existing.billingMode,
+        rcu: existing.rcu,
+        wcu: existing.wcu,
+        lifecycleRule,
+      },
+      existing.createdAtLsn,
+    );
+    return this.#commit<UpdateTableOutcome>(idem, (lsn) => {
+      const mutations: Mutation[] = [];
+      if (changed) {
+        mutations.push({ type: 'UPDATE_TABLE', table });
+      }
+      if (backfill === undefined) {
+        const result: UpdateTableOutcome = { table };
+        return { mutations, result };
+      }
+      const counts = this.#countItemsInRange(state, backfill.fromLsn, backfill.toLsn);
+      const job = this.#jobRecord(
+        'ANALYTICS_BACKFILL',
+        tenant,
+        lsn,
+        { tableName, fromLsn: backfill.fromLsn, toLsn: backfill.toLsn },
+        { table: tableName, scanned: counts.scanned, matched: counts.matched, fromLsn: backfill.fromLsn, toLsn: backfill.toLsn },
+      );
+      mutations.push({ type: 'PUT_JOB', job });
+      const result: UpdateTableOutcome = { table, job };
+      return { mutations, result };
+    });
+  }
+
+  listJobs(query: JobListQuery = {}): { jobs: readonly JobRecord[]; nextCursor: string | null } {
+    if (query.state !== undefined && !JOB_STATES.includes(query.state as JobState)) {
+      throw new NovaError('E_VALIDATION_FAILED', `state must be one of ${JOB_STATES.join(', ')}`);
+    }
+    if (query.kind !== undefined && !JOB_KINDS.includes(query.kind as JobKind)) {
+      throw new NovaError('E_VALIDATION_FAILED', `kind must be one of ${JOB_KINDS.join(', ')}`);
+    }
+    const limit = this.#resolveLimit(query.limit);
+    let afterLsn: number | null = null;
+    if (query.cursor !== undefined) {
+      const parsed = decodeCursor(query.cursor, 'jobs');
+      if (parsed.epoch !== this.#epoch) {
+        throw new NovaError('E_EPOCH_FENCED', 'jobs cursor belongs to a fenced epoch');
+      }
+      if (typeof parsed.afterLsn !== 'number') {
+        throw new NovaError('E_VALIDATION_FAILED', 'jobs cursor is malformed');
+      }
+      afterLsn = parsed.afterLsn;
+    }
+    const filtered = [...this.#jobs.values()].filter(
+      (job) =>
+        (query.state === undefined || job.state === query.state) &&
+        (query.kind === undefined || job.kind === query.kind) &&
+        (afterLsn === null || job.createdAtLsn > afterLsn),
+    );
+    const page = filtered.slice(0, limit);
+    return {
+      jobs: page,
+      nextCursor:
+        filtered.length > limit
+          ? encodeCursor({ v: 1, epoch: this.#epoch, afterLsn: filtered[limit - 1]!.createdAtLsn })
+          : null,
+    };
+  }
+
+  getJob(jobId: string): JobRecord {
+    const job = this.#jobs.get(jobId);
+    if (job === undefined) {
+      throw new NovaError('E_JOB_NOT_FOUND', `job ${jobId} does not exist`);
+    }
+    return job;
+  }
+
+  cancelJob(jobId: string): never {
+    const job = this.getJob(jobId);
+    throw new NovaError('E_JOB_TERMINAL', `job ${jobId} already reached terminal state ${job.state}`, {
+      jobId,
+      state: job.state,
+    });
+  }
+
+  createView(body: unknown, idem?: IdempotencyContext): OperationResult<{ view: ViewRecord }> {
+    const normalized = normalizeView(body);
+    const existing = this.#views.get(normalized.name);
+    if (existing !== undefined) {
+      if (existing.digest !== normalized.digest) {
+        throw new NovaError('E_VIEW_ALREADY_EXISTS', `view ${normalized.name} already exists with different content`, {
+          name: normalized.name,
+        });
+      }
+      return { result: { view: existing }, applied: this.#lsn, duplicate: true };
+    }
+    return this.#commit(idem, (lsn) => {
+      const view: ViewRecord = {
+        name: normalized.name,
+        lang: normalized.lang,
+        declaration: normalized.declaration,
+        digest: normalized.digest,
+        createdAtLsn: lsn,
+      };
+      return { mutations: [{ type: 'PUT_VIEW', view }], result: { view } };
+    });
+  }
+
+  listViews(
+    limitInput: number | undefined,
+    cursor?: string,
+  ): { views: readonly ViewRecord[]; nextCursor: string | null } {
+    const limit = this.#resolveLimit(limitInput);
+    let after: string | null = null;
+    if (cursor !== undefined) {
+      const parsed = decodeCursor(cursor, 'views');
+      if (parsed.epoch !== this.#epoch) {
+        throw new NovaError('E_EPOCH_FENCED', 'views cursor belongs to a fenced epoch');
+      }
+      if (typeof parsed.after !== 'string') {
+        throw new NovaError('E_VALIDATION_FAILED', 'views cursor is malformed');
+      }
+      after = parsed.after;
+    }
+    const names = [...this.#views.keys()].sort();
+    const remaining = after === null ? names : names.filter((name) => name > after);
+    const page = remaining.slice(0, limit);
+    const hasMore = remaining.length > limit;
+    return {
+      views: page.map((name) => this.#views.get(name)!),
+      nextCursor: hasMore
+        ? encodeCursor({ v: 1, epoch: this.#epoch, after: page[page.length - 1] })
+        : null,
+    };
+  }
+
+  getView(name: string): ViewRecord {
+    const view = this.#views.get(name);
+    if (view === undefined) {
+      throw new NovaError('E_VIEW_NOT_FOUND', `view ${name} does not exist`);
+    }
+    return view;
+  }
+
+  viewUsage(name: string): readonly ViewUsage[] {
+    const usages: ViewUsage[] = [];
+    for (const [tableName, state] of this.#tables) {
+      const policy = state.definition.analyticsPolicy;
+      if (policy.sql === name) {
+        usages.push({ table: tableName, field: 'analyticsPolicy.sql' });
+      }
+      if (policy.cypher === name) {
+        usages.push({ table: tableName, field: 'analyticsPolicy.cypher' });
+      }
+    }
+    return usages;
+  }
+
+  deleteView(name: string, idem?: IdempotencyContext): OperationResult<{ deleted: string }> {
+    if (!this.#views.has(name)) {
+      throw new NovaError('E_VIEW_NOT_FOUND', `view ${name} does not exist`);
+    }
+    const usedBy = this.viewUsage(name);
+    if (usedBy.length > 0) {
+      throw new NovaError('E_VIEW_REFERENCED', `view ${name} is referenced by table policies`, {
+        name,
+        usedBy,
+      });
+    }
+    return this.#commit(idem, () => ({
+      mutations: [{ type: 'DELETE_VIEW', name }],
+      result: { deleted: name },
+    }));
+  }
+
+  transact(body: unknown, idem?: IdempotencyContext): OperationResult<TransactionResult> {
+    if (!isPlainObject(body)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'request body must be an object');
+    }
+    for (const key of Object.keys(body)) {
+      if (key !== 'groups' && key !== 'operations') {
+        throw new NovaError('E_VALIDATION_FAILED', `body.${key} is not a supported field`);
+      }
+    }
+    const rawGroups = body.groups === undefined ? ['1'] : body.groups;
+    if (!Array.isArray(rawGroups) || rawGroups.some((group) => typeof group !== 'string')) {
+      throw new NovaError('E_VALIDATION_FAILED', 'groups must be an array of strings');
+    }
+    if (rawGroups.length !== 1 || rawGroups[0] !== '1') {
+      throw new NovaError(
+        'E_CROSS_GROUP_ATOMIC_DISABLED',
+        'single-node engine only hosts group 1',
+        { groups: rawGroups },
+      );
+    }
+    const rawOps = body.operations;
+    if (!Array.isArray(rawOps) || rawOps.length === 0) {
+      throw new NovaError('E_VALIDATION_FAILED', 'operations must be a non-empty array');
+    }
+    if (rawOps.length > this.#limits.maxBatchItems) {
+      throw new NovaError('E_VALIDATION_FAILED', `operations exceed limits.maxBatchItems (${this.#limits.maxBatchItems})`);
+    }
+    const ops = rawOps.map((raw, index) => {
+      if (!isPlainObject(raw)) {
+        throw new NovaError('E_VALIDATION_FAILED', `operations[${index}] must be an object`);
+      }
+      for (const key of Object.keys(raw)) {
+        if (!['table', 'op', 'key', 'value'].includes(key)) {
+          throw new NovaError('E_VALIDATION_FAILED', `operations[${index}].${key} is not a supported field`);
+        }
+      }
+      const tableName = raw.table;
+      if (typeof tableName !== 'string') {
+        throw new NovaError('E_VALIDATION_FAILED', `operations[${index}].table must be a string`);
+      }
+      const state = this.#requireTable(tableName);
+      const op = raw.op;
+      if (op !== 'PUT' && op !== 'DELETE') {
+        throw new NovaError('E_VALIDATION_FAILED', `operations[${index}].op must be PUT or DELETE`);
+      }
+      const key = this.#validateKey(state.definition.key, raw.key);
+      if (op === 'DELETE') {
+        if (raw.value !== undefined) {
+          throw new NovaError('E_VALIDATION_FAILED', `operations[${index}].value must be absent for DELETE`);
+        }
+        return { table: tableName, op, key } as const;
+      }
+      if (raw.value === undefined) {
+        throw new NovaError('E_VALIDATION_FAILED', `operations[${index}].value is required for PUT`);
+      }
+      return { table: tableName, op, key, value: this.#validateValue(raw.value) } as const;
+    });
+    return this.#commit(idem, () => {
+      const planned = new Map<string, { version: number; live: boolean }>();
+      const mutations: Mutation[] = [];
+      let entriesChanged = 0;
+      for (const operation of ops) {
+        const state = this.#requireTable(operation.table);
+        const itemId = encodeItemId(operation.key);
+        const planKey = `${operation.table}\u0000${itemId}`;
+        let prev = planned.get(planKey);
+        if (prev === undefined) {
+          const entry = state.entries.get(itemId);
+          prev = { version: entry?.version ?? 0, live: entry?.item !== undefined && entry.item !== null };
+        }
+        if (operation.op === 'PUT') {
+          const version = prev.version + 1;
+          mutations.push({ type: 'PUT_ITEM', table: operation.table, key: operation.key, value: operation.value, version });
+          planned.set(planKey, { version, live: true });
+          entriesChanged += 1;
+        } else if (prev.live) {
+          const version = prev.version + 1;
+          mutations.push({ type: 'DELETE_ITEM', table: operation.table, key: operation.key, version });
+          planned.set(planKey, { version, live: false });
+          entriesChanged += 1;
+        }
+      }
+      const result: TransactionResult = {
+        state: 'COMMITTED',
+        prepared: { '1': 'OK' },
+        entriesChanged,
+      };
+      return { mutations, result };
+    });
   }
 
   listTables(limitInput: number | undefined, cursor?: string): { tables: readonly TableSummary[]; nextCursor: string | null } {
@@ -323,7 +789,7 @@ export class Engine {
       itemCount: state.entries.size,
       liveItemCount: live,
       tombstoneCount: state.entries.size - live,
-      walBytes: statSync(this.#wal.filePath).size,
+      walBytes: this.walBytes,
       epoch: this.#epoch,
     };
   }
@@ -605,6 +1071,315 @@ export class Engine {
     return { rows: page, nextCursor, applied: this.#lsn };
   }
 
+  #tableDefinition(fields: PreparedTable, createdAtLsn: number): TableDefinition {
+    return {
+      name: fields.name,
+      key: fields.key,
+      indexes: fields.indexes,
+      analyticsPolicy: fields.analyticsPolicy,
+      createdAtLsn,
+      ...(fields.billingMode === undefined ? {} : { billingMode: fields.billingMode }),
+      ...(fields.rcu === undefined ? {} : { rcu: fields.rcu }),
+      ...(fields.wcu === undefined ? {} : { wcu: fields.wcu }),
+      ...(fields.lifecycleRule === undefined ? {} : { lifecycleRule: fields.lifecycleRule }),
+    };
+  }
+
+  #validateCreateTableInput(input: unknown): PreparedTable {
+    if (!isPlainObject(input)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'request body must be an object');
+    }
+    for (const key of Object.keys(input)) {
+      if (
+        !['tableName', 'key', 'indexes', 'analyticsPolicy', 'billingMode', 'rcu', 'wcu', 'lifecycleRule'].includes(
+          key,
+        )
+      ) {
+        throw new NovaError('E_VALIDATION_FAILED', `body.${key} is not a supported field`);
+      }
+    }
+    const name = input.tableName;
+    if (typeof name !== 'string' || !NAME_PATTERN.test(name)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'tableName must match [A-Za-z][A-Za-z0-9_-]{0,63}');
+    }
+    const key = this.#validateKeySchema(input.key);
+    const indexes = input.indexes === undefined ? [] : this.#validateIndexes(input.indexes);
+    const analyticsPolicy = this.#parseAnalyticsPolicyInput(input.analyticsPolicy);
+    const billingMode = input.billingMode;
+    if (billingMode !== undefined && (typeof billingMode !== 'string' || !BILLING_MODES.includes(billingMode))) {
+      throw new NovaError('E_VALIDATION_FAILED', `billingMode must be one of ${BILLING_MODES.join(', ')}`);
+    }
+    return {
+      name,
+      key,
+      indexes,
+      analyticsPolicy,
+      billingMode: billingMode as string | undefined,
+      rcu: this.#parseCapacity(input.rcu, 'rcu'),
+      wcu: this.#parseCapacity(input.wcu, 'wcu'),
+      lifecycleRule:
+        input.lifecycleRule === undefined ? undefined : this.#normalizeLifecycleRule(input.lifecycleRule),
+    };
+  }
+
+  #parseCapacity(raw: unknown, field: string): number | undefined {
+    if (raw === undefined) return undefined;
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > 1_000_000) {
+      throw new NovaError('E_VALIDATION_FAILED', `${field} must be an integer in [0, 1000000]`);
+    }
+    return raw;
+  }
+
+  #parseAnalyticsPolicyInput(raw: unknown): AnalyticsPolicy {
+    if (raw === undefined) return {};
+    if (!isPlainObject(raw)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'analyticsPolicy must be an object');
+    }
+    const out: { sql?: string; cypher?: string } = {};
+    for (const [field, value] of Object.entries(raw)) {
+      if (field !== 'sql' && field !== 'cypher') {
+        throw new NovaError('E_VALIDATION_FAILED', `analyticsPolicy.${field} is not a supported field`);
+      }
+      if (typeof value !== 'string' || !NAME_PATTERN.test(value)) {
+        throw new NovaError('E_VALIDATION_FAILED', `analyticsPolicy.${field} must be a valid name`);
+      }
+      if (field === 'sql') {
+        out.sql = value;
+      } else {
+        out.cypher = value;
+      }
+    }
+    return out;
+  }
+
+  #mergeAnalyticsPolicy(existing: AnalyticsPolicy, raw: unknown): AnalyticsPolicy {
+    if (!isPlainObject(raw)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'analyticsPolicy must be an object');
+    }
+    const declared = Object.keys(raw);
+    if (declared.length === 0) {
+      throw new NovaError('E_VALIDATION_FAILED', 'analyticsPolicy must declare sql and/or cypher');
+    }
+    for (const field of declared) {
+      if (field !== 'sql' && field !== 'cypher') {
+        throw new NovaError('E_VALIDATION_FAILED', `analyticsPolicy.${field} is not a supported field`);
+      }
+    }
+    const out: { sql?: string; cypher?: string } = {};
+    for (const field of ['sql', 'cypher'] as const) {
+      const value = raw[field];
+      if (value === undefined) {
+        const carried = existing[field];
+        if (carried !== undefined) out[field] = carried;
+      } else if (value !== null) {
+        if (typeof value !== 'string' || !NAME_PATTERN.test(value)) {
+          throw new NovaError('E_VALIDATION_FAILED', `analyticsPolicy.${field} must be a valid view name or null`);
+        }
+        out[field] = value;
+      }
+    }
+    return out;
+  }
+
+  #validateIndexes(raw: unknown): readonly string[] {
+    if (!Array.isArray(raw)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'indexes must be an array of valid names');
+    }
+    const out: string[] = [];
+    for (const item of raw) {
+      if (typeof item !== 'string' || !NAME_PATTERN.test(item)) {
+        throw new NovaError('E_VALIDATION_FAILED', 'indexes must be an array of valid names');
+      }
+      if (out.includes(item)) {
+        throw new NovaError('E_VALIDATION_FAILED', 'indexes must be unique');
+      }
+      out.push(item);
+    }
+    return out;
+  }
+
+  #normalizeLifecycleRule(raw: unknown): Readonly<Record<string, boolean | number>> {
+    if (!isPlainObject(raw)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'lifecycleRule must be an object');
+    }
+    for (const key of Object.keys(raw)) {
+      if (!LIFECYCLE_FIELDS.includes(key)) {
+        throw new NovaError('E_VALIDATION_FAILED', `lifecycleRule.${key} is not a supported field`);
+      }
+    }
+    const out: Record<string, boolean | number> = {};
+    for (const field of LIFECYCLE_FIELDS) {
+      const value = raw[field];
+      if (value === undefined) continue;
+      if (field === 'tierAfterSeconds' || field === 'archiveRetentionSeconds') {
+        if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+          throw new NovaError('E_VALIDATION_FAILED', `lifecycleRule.${field} must be a non-negative integer`);
+        }
+        out[field] = value;
+      } else {
+        if (typeof value !== 'boolean') {
+          throw new NovaError('E_VALIDATION_FAILED', `lifecycleRule.${field} must be a boolean`);
+        }
+        out[field] = value;
+      }
+    }
+    if (Object.keys(out).length === 0) {
+      throw new NovaError('E_VALIDATION_FAILED', 'lifecycleRule must declare at least one field');
+    }
+    return out;
+  }
+
+  #normalizeBackfillRange(raw: Record<string, unknown>, nextLsn: number): { fromLsn: number; toLsn: number } {
+    const fromLsn = raw.fromLsn === undefined ? 0 : raw.fromLsn;
+    const toLsn = raw.toLsn === undefined ? nextLsn : raw.toLsn;
+    if (typeof fromLsn !== 'number' || !Number.isInteger(fromLsn) || fromLsn < 0) {
+      throw new NovaError('E_VALIDATION_FAILED', 'backfill.fromLsn must be a non-negative integer');
+    }
+    if (typeof toLsn !== 'number' || !Number.isInteger(toLsn) || toLsn < 0) {
+      throw new NovaError('E_VALIDATION_FAILED', 'backfill.toLsn must be a non-negative integer');
+    }
+    if (fromLsn > toLsn) {
+      throw new NovaError('E_VALIDATION_FAILED', 'backfill.fromLsn must not exceed toLsn');
+    }
+    return { fromLsn, toLsn };
+  }
+
+  #parseBackfill(raw: unknown, nextLsn: number): { fromLsn: number; toLsn: number } | undefined {
+    if (raw === undefined) return undefined;
+    if (raw === true) return { fromLsn: 0, toLsn: nextLsn };
+    if (!isPlainObject(raw)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'backfill must be true or {fromLsn, toLsn}');
+    }
+    for (const key of Object.keys(raw)) {
+      if (key !== 'fromLsn' && key !== 'toLsn') {
+        throw new NovaError('E_VALIDATION_FAILED', `backfill.${key} is not a supported field`);
+      }
+    }
+    return this.#normalizeBackfillRange(raw, nextLsn);
+  }
+
+  #countItemsInRange(state: TableState, fromLsn: number, toLsn: number): { scanned: number; matched: number } {
+    let scanned = 0;
+    let matched = 0;
+    for (const entry of state.entries.values()) {
+      if (entry.item === null) continue;
+      scanned += 1;
+      if (entry.item.lsn >= fromLsn && entry.item.lsn <= toLsn) matched += 1;
+    }
+    return { scanned, matched };
+  }
+
+  #jobRecord(
+    kind: JobKind,
+    tenant: string,
+    lsn: number,
+    params: Readonly<Record<string, unknown>>,
+    result: Readonly<Record<string, unknown>>,
+  ): JobRecord {
+    return {
+      jobId: `job-${lsn}`,
+      kind,
+      state: 'SUCCEEDED',
+      tenant,
+      params,
+      result,
+      createdAtLsn: lsn,
+      updatedAtLsn: lsn,
+      progress: [{ groupId: '1', state: 'OK', appliedLsn: lsn }],
+      audit: [
+        { atLsn: lsn, action: 'ACCEPTED' },
+        { atLsn: lsn, action: 'SUCCEEDED' },
+      ],
+      bodyInLog: false,
+    };
+  }
+
+  #indexJob(
+    kind: 'CREATE_INDEX' | 'DROP_INDEX',
+    spec: Record<string, unknown>,
+    tenant: string,
+    idem?: IdempotencyContext,
+  ): OperationResult<{ job: JobRecord }> {
+    for (const key of Object.keys(spec)) {
+      if (key !== 'tableName' && key !== 'indexName') {
+        throw new NovaError('E_VALIDATION_FAILED', `${kind} does not accept ${key}`);
+      }
+    }
+    const tableName = spec.tableName;
+    if (typeof tableName !== 'string') {
+      throw new NovaError('E_VALIDATION_FAILED', 'tableName must be a string');
+    }
+    const indexName = spec.indexName;
+    if (typeof indexName !== 'string' || !NAME_PATTERN.test(indexName)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'indexName must match [A-Za-z][A-Za-z0-9_-]{0,63}');
+    }
+    const state = this.#requireTable(tableName);
+    const has = state.definition.indexes.includes(indexName);
+    if (kind === 'DROP_INDEX' && !has) {
+      throw new NovaError('E_VALIDATION_FAILED', `index ${indexName} does not exist on table ${tableName}`);
+    }
+    return this.#commit(idem, (lsn) => {
+      const nextIndexes =
+        kind === 'CREATE_INDEX'
+          ? has
+            ? state.definition.indexes
+            : [...state.definition.indexes, indexName]
+          : state.definition.indexes.filter((name) => name !== indexName);
+      const changed = nextIndexes !== state.definition.indexes;
+      const table = changed ? this.#tableDefinition({ ...this.#fieldsOf(state.definition), indexes: nextIndexes }, state.definition.createdAtLsn) : state.definition;
+      const job = this.#jobRecord(kind, tenant, lsn, { tableName, indexName }, { table: tableName, indexName, changed });
+      const mutations: Mutation[] = changed
+        ? [
+            { type: 'UPDATE_TABLE', table },
+            { type: 'PUT_JOB', job },
+          ]
+        : [{ type: 'PUT_JOB', job }];
+      return { mutations, result: { job } };
+    });
+  }
+
+  #backfillJob(
+    spec: Record<string, unknown>,
+    tenant: string,
+    idem?: IdempotencyContext,
+  ): OperationResult<{ job: JobRecord }> {
+    for (const key of Object.keys(spec)) {
+      if (key !== 'tableName' && key !== 'fromLsn' && key !== 'toLsn') {
+        throw new NovaError('E_VALIDATION_FAILED', `ANALYTICS_BACKFILL does not accept ${key}`);
+      }
+    }
+    const tableName = spec.tableName;
+    if (typeof tableName !== 'string') {
+      throw new NovaError('E_VALIDATION_FAILED', 'tableName must be a string');
+    }
+    const state = this.#requireTable(tableName);
+    const range = this.#normalizeBackfillRange(spec, this.#lsn + 1);
+    return this.#commit(idem, (lsn) => {
+      const counts = this.#countItemsInRange(state, range.fromLsn, range.toLsn);
+      const job = this.#jobRecord(
+        'ANALYTICS_BACKFILL',
+        tenant,
+        lsn,
+        { tableName, fromLsn: range.fromLsn, toLsn: range.toLsn },
+        { table: tableName, scanned: counts.scanned, matched: counts.matched, fromLsn: range.fromLsn, toLsn: range.toLsn },
+      );
+      return { mutations: [{ type: 'PUT_JOB', job }], result: { job } };
+    });
+  }
+
+  #fieldsOf(definition: TableDefinition): PreparedTable {
+    return {
+      name: definition.name,
+      key: definition.key,
+      indexes: definition.indexes,
+      analyticsPolicy: definition.analyticsPolicy,
+      billingMode: definition.billingMode,
+      rcu: definition.rcu,
+      wcu: definition.wcu,
+      lifecycleRule: definition.lifecycleRule,
+    };
+  }
+
   #summarize(definition: TableDefinition): TableSummary {
     return {
       tableName: definition.name,
@@ -775,6 +1550,24 @@ export class Engine {
           version: mutation.version,
           lsn,
         });
+        break;
+      }
+      case 'UPDATE_TABLE': {
+        const state = this.#tables.get(mutation.table.name);
+        if (state === undefined) throw new Error(`WAL update references unknown table ${mutation.table.name}`);
+        this.#tables.set(mutation.table.name, { definition: mutation.table, entries: state.entries });
+        break;
+      }
+      case 'PUT_VIEW': {
+        this.#views.set(mutation.view.name, mutation.view);
+        break;
+      }
+      case 'DELETE_VIEW': {
+        this.#views.delete(mutation.name);
+        break;
+      }
+      case 'PUT_JOB': {
+        this.#jobs.set(mutation.job.jobId, mutation.job);
         break;
       }
     }
