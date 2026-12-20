@@ -305,8 +305,21 @@ curl -s -X POST http://127.0.0.1:8080/queries \
 
 SPARQL supports BGP, `OPTIONAL`, `UNION`, `FILTER`, aggregates with `GROUP BY`, property
 paths and subqueries; `OFFSET` and update statements are refused with named 422 errors, and
-`SERVICE` and `lang: "assess"` are refused with `422 E_SEMANTIC_UNSUPPORTED` in the core
-profile. Pass `manifestId` to pin an archive snapshot (`snapshot: "ARCHIVE_SNAPSHOT"`).
+`SERVICE` is refused with `422 E_SEMANTIC_UNSUPPORTED`. Assessment queries take
+`ruleSetId`, optional `shapeId` and `closureEpoch`, a `profile` of `rdfs`, `owl2rl` or
+`owl2el` (default `owl2el`) and optional N-Triples `text`, and return `conforms`, the
+closure digest and deterministic shape-violation rows:
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/queries \
+  -H 'content-type: application/json' \
+  -d '{"lang":"assess","ruleSetId":"rs-1","profile":"rdfs",
+       "text":"<urn:alice> <urn:knows> <urn:bob> ."}'
+```
+
+`owl2dl` is refused with `422 OWL_DL_FULL_REASONING_UNSUPPORTED` and `owl2dl-frozen` with
+`503 DL_CLASSIFICATION_PENDING` until offline classification ships. Pass `manifestId` to pin
+an archive snapshot (`snapshot: "ARCHIVE_SNAPSHOT"`).
 
 ## Tenants and access
 

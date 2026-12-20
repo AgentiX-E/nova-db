@@ -150,13 +150,19 @@ Errors use `application/problem+json`:
 | `E_ROLE_RESERVED` | 409 | Attempt to overwrite or delete a reserved role |
 | `E_AUDIT_WRITER_ESCAPE` | 403 | Tenant caller requested the platform audit chain |
 | `E_MANIFEST_NOT_FOUND` | 404 | Frozen manifest id does not exist |
-| `E_SEMANTIC_UNSUPPORTED` | 422 | Language, operator or vector intent outside the core profile (including `lang: "assess"` and SPARQL `SERVICE`) |
+| `E_SEMANTIC_UNSUPPORTED` | 422 | Language, operator or vector intent outside the core profile (including SPARQL `SERVICE`) |
 | `SPARQL_PARSE_ERROR` | 422 | Malformed SPARQL text, term, escape, prefix or projection; `context` carries `expected` and `got` |
 | `SPARQL_OFFSET_FORBIDDEN` | 422 | `OFFSET` in SPARQL; use cursor pagination (`context.fallback`) |
 | `SPARQL_PATH_BUDGET_EXCEEDED` | 422 | Property path exceeded `maxPathSteps`; `context` carries `budget` and `steps` |
 | `SPARQL_POISON_GRAPH` | 422 | Property path visited more than 1024 distinct nodes; `context` carries `seen` and `maxNodes` |
 | `WRITE_STATEMENT_REJECTED` | 422 | SPARQL update statement (`INSERT`, `DELETE`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD`) sent to the read-only query endpoint |
 | `BAD_CODEC` | 400 | `ONTOLOGY_LOAD` requested an unsupported `encodingTag`; only `nt` is accepted |
+| `E_STALE_RULESET` | 409 | `assess` pinned a `closureEpoch` older than the stored rule set; `context.publishedClosureEpoch` is current |
+| `ONTOLOGY_INCONSISTENT` | 422 | Closure derived a node typed as two disjoint classes; `context.disjointPair` names the pair |
+| `ONTOLOGY_CLOSURE_BUDGET_EXCEEDED` | 422 | Saturation exceeded `maxIterations` or `maxFacts`; `context` carries `iterations`, `facts` and `budget` |
+| `ONTOLOGY_POISON_GRAPH` | 422 | Closure exceeded the distinct-node guard; `context` carries `seen` and `maxNodes` |
+| `OWL_DL_FULL_REASONING_UNSUPPORTED` | 422 | `profile: "owl2dl"` requested online tableau reasoning at query time |
+| `DL_CLASSIFICATION_PENDING` | 503 | `profile: "owl2dl-frozen"` has no completed classification job |
 
 ## 6. Idempotency, pagination, and limits
 
@@ -233,7 +239,7 @@ and `a`, `OPTIONAL`, `{ ... } UNION { ... }`, `FILTER` (`=`, `!=`, `<`, `<=`, `>
 projection (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX` with `GROUP BY`), property paths (`/`, `|`,
 `+`, `*`, `?`, parentheses) and braced subqueries (`{ SELECT ... }`). `OFFSET` is refused
 with `422 SPARQL_OFFSET_FORBIDDEN`; update statements with `422 WRITE_STATEMENT_REJECTED`;
-`SERVICE` and `lang: "assess"` with `422 E_SEMANTIC_UNSUPPORTED`. Path evaluation is bounded
+`SERVICE` with `422 E_SEMANTIC_UNSUPPORTED`. Path evaluation is bounded
 by `maxPathSteps` (default 256) and a 1024-node poison-graph guard, and every response echoes
 the operators exercised in `operators` plus the fixed eight-entry `algebraCoverage` list.
 
@@ -247,8 +253,25 @@ predicates in the text form filter candidates before scoring.
 
 The response carries `rows`, `total`, `nextCursor`/`hasMore`, `operators`, the fixed eight
 `algebraCoverage` entries, `snapshot`, `verdict`, `boundary.uncovered` and the watermark.
-`lang: "assess"` requires the ontology reasoning capability and is refused with
-`422 E_SEMANTIC_UNSUPPORTED` in the core profile. A query may pin a frozen snapshot with
+`lang: "assess"` requires `ruleSetId`, accepts optional `shapeId`, `closureEpoch`, `profile`
+(`rdfs`, `owl2rl`, `owl2el`; default `owl2el`; `owl2dl` and `owl2dl-frozen` are refused by
+name) and optional N-Triples `text` assertions. It saturates the stored rule set plus the
+assertions with deterministic rules: subclass and subproperty transitivity, class and
+property equivalence, `rdfs:domain`/`rdfs:range`, transitive properties,
+`owl:propertyChainAxiom` RDF lists, `owl:someValuesFrom`, `owl:hasValue` (all runtime
+profiles), `owl:intersectionOf` and, in `owl2rl`, `owl:allValuesFrom`. Disjointness across
+derived types answers `422 ONTOLOGY_INCONSISTENT`; stale `closureEpoch` answers
+`409 E_STALE_RULESET`; iteration and fact budgets answer `422
+ONTOLOGY_CLOSURE_BUDGET_EXCEEDED` and an oversized node set answers `422
+ONTOLOGY_POISON_GRAPH`. When an effective shape id is present (request `shapeId` or the
+recorded `ONTOLOGY_LOAD` `shapeId`), the node shape at `<urn:novadb:shape:{shapeId}>` is
+validated: it must be an `sh:NodeShape` with `sh:targetClass`, linked `sh:property` shapes
+each declaring one `sh:path` IRI, and optional `sh:minCount`, `sh:maxCount`, `sh:datatype`
+and `sh:class` constraints. Violations are returned as deterministic rows
+`{shapeId, focusNode, path, constraint, expected, actual}`; the response also carries
+`conforms`, `ruleSetId`, `shapeId`, `closureEpoch`, `closureDigest` and `reasoningProfile`.
+Malformed shapes answer `400 E_VALIDATION_FAILED`, unknown rule sets or shapes answer
+`404 E_NOT_FOUND`. A query may pin a frozen snapshot with
 `manifestId` (unknown ids return `404 E_MANIFEST_NOT_FOUND`) and may set
 `scope: "ALL_GROUPS"` to receive the `NON_GLOBAL_SNAPSHOT` disclaimer; otherwise the response
 carries the watermark that produced it.
@@ -456,9 +479,9 @@ The `GET /capabilities` list advertises 15 capabilities: `tables`, `items`, `bat
 `range-scan`, `idempotency`, `persistent-wal`, `jobs`, `views`, `transactions`,
 `read-barrier`, `cluster`, `runtime`, `queries`, `manifests` and `tenancy`. Table creation
 and table policy changes seal a content-addressed table manifest; the query surface evaluates
-the SQL, Cypher and SPARQL profiles described in section 7.2, local vector `nearest` search
-and durable `ONTOLOGY_LOAD`, and refuses `lang: "assess"`, SPARQL `SERVICE` and unsupported
-syntax with named 422 errors. Tenant administration covers all 17 methods
+the SQL, Cypher, SPARQL and runtime `assess` profiles described in section 7.2, local vector
+`nearest` search and durable `ONTOLOGY_LOAD`, and refuses SPARQL `SERVICE`, online or frozen
+OWL 2 DL profiles and unsupported syntax with named errors. Tenant administration covers all 17 methods
 listed in section 7.4 with governance epochs, dual audit chains and WAL replay. The
 single-node data plane enforces the tenant key space, membership and per-route RBAC
 operations, the tenant root quota (`rows`, `bytes`, `concurrency`) and the per-caller request

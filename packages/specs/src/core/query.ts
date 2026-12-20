@@ -33,4 +33,10 @@ export interface QueryResponse {
   readonly verdict: 'VERIFIED';
   readonly boundary: { readonly uncovered: readonly string[] };
   readonly degraded: false;
+  readonly conforms?: boolean;
+  readonly ruleSetId?: string;
+  readonly shapeId?: string;
+  readonly closureEpoch?: number;
+  readonly closureDigest?: string;
+  readonly reasoningProfile?: string;
 }

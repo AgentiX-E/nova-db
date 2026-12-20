@@ -169,8 +169,11 @@ All three query languages — SQL, Cypher, and SPARQL — share one query entry 
 normalization pipeline. The ontology is not an add-on: it is the third projection, on equal
 footing with SQL and Cypher. The single-node implementation evaluates a bounded SQL/Cypher
 subset, a read-only SPARQL 1.1 SELECT profile over tenant-scoped ontology graphs loaded by
-`ONTOLOGY_LOAD`, and local four-metric vector `nearest` search; unsupported algebra
-(`SERVICE`, updates, `OFFSET`, `assess`) is refused by name rather than approximated.
+`ONTOLOGY_LOAD`, bounded runtime ontology assessment (`lang: "assess"` with `rdfs`,
+`owl2rl` or `owl2el` saturation, disjointness detection and closed node-shape validation),
+and local four-metric vector `nearest` search; unsupported algebra (`SERVICE`, updates,
+`OFFSET`) and online or frozen OWL 2 DL reasoning are refused by name rather than
+approximated.
 
 ## 5. Tenancy and governance
 

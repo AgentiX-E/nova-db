@@ -20,8 +20,8 @@ are deliberately kept out of this one.
 | Single-node implementation | `@agentix-e/novadb-specs` (type-only contracts) and `@agentix-e/novadb-node` (config, checksummed WAL, item engine, jobs, views, transactions, queries, manifests, tenancy, HTTP gateway) implemented and covered by tests |
 | Single-cluster Multi-Raft runtime | `packages/node/src/cluster` and the `novadb-cluster` CLI implement real-TCP Multi-Raft groups with elections, replication, fencing tokens, read-index and lease reads, chunked snapshots, partition injection and an HTTP gateway over a deterministic replicated KV state machine; exercised by single-process, three-node, five-node and spawned-CLI tests |
 | Multi-cluster federation runtime | `packages/node/src/cluster/federation*.ts` implements immutable reference envelopes, durable per-peer outboxes, idempotent mirror inbox ledgers, Merkle-bucket anti-entropy repair, quota and allow-list admission, authenticated cross-DC control routes and read-only mirrors; exercised by in-process, supervisor and independent two-process home/mirror E2E tests |
-| Query algebra slice | `POST /queries` implements the SQL/Cypher subset plus a read-only SPARQL 1.1 SELECT profile (BGP, OPTIONAL, UNION, FILTER, aggregates with GROUP BY, property paths and subqueries; `SERVICE` refused), four-metric local vector `nearest` search, and a durable tenant-scoped `ONTOLOGY_LOAD` job with N-Triples parsing and WAL replay; tested by real HTTP/WAL tests with four-dimension coverage ≥95% per source file |
-| Ontology assessment and PG Wire | Design documented; `lang: "assess"` remains a named `422 E_SEMANTIC_UNSUPPORTED` refusal and the PostgreSQL wire listener is not implemented yet |
+| Query algebra slice | `POST /queries` implements the SQL/Cypher subset plus a read-only SPARQL 1.1 SELECT profile (BGP, OPTIONAL, UNION, FILTER, aggregates with GROUP BY, property paths and subqueries; `SERVICE` refused), four-metric local vector `nearest` search, durable tenant-scoped `ONTOLOGY_LOAD` with N-Triples parsing and WAL replay, and bounded runtime ontology assessment (`rdfs`, `owl2rl`, `owl2el` profiles, disjointness detection, closed SHACL-style node shapes); tested by real HTTP/WAL tests with four-dimension coverage ≥95% per source file |
+| Ontology assessment and PG Wire | `lang: "assess"` runs deterministic closure for the three runtime profiles and refuses online (`owl2dl`) and frozen (`owl2dl-frozen`) DL reasoning by name; the PostgreSQL wire listener is not implemented yet |
 | Public release | **Not yet published** — no npm packages, Docker images, or Helm charts are released, and none are supported |
 | SOTA claims | **None.** No public benchmark claim is made until the protocol in [docs/benchmarks/evaluation-protocol.md](docs/benchmarks/evaluation-protocol.md) has been executed in CI with published evidence |
 | Documentation and code language | English only |
@@ -125,8 +125,9 @@ repair only when mirror state has drifted again. Every origin has a sliding-wind
 answers `429 E_FEDERATION_QUOTA_EXCEEDED` with `Retry-After`; unavailability and gateway
 faults are classified into named retryable and dead-letter states with an explicit retry
 route. Home and mirror processes are covered by an independent two-process E2E test. Cross-
-group atomic coordination, ontology assessment, `SERVICE` federation, the PostgreSQL wire
-access surface and the remaining extensions are the next implementation stages.
+group atomic coordination, OWL 2 DL classification and frozen entailment sets, `SERVICE`
+federation, the PostgreSQL wire access surface and the remaining extensions are the next
+implementation stages.
 
 ## Documentation map
 

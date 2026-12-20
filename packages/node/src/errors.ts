@@ -66,6 +66,12 @@ export type NovaErrorCode =
   | 'SPARQL_POISON_GRAPH'
   | 'WRITE_STATEMENT_REJECTED'
   | 'BAD_CODEC'
+  | 'E_STALE_RULESET'
+  | 'OWL_DL_FULL_REASONING_UNSUPPORTED'
+  | 'ONTOLOGY_INCONSISTENT'
+  | 'ONTOLOGY_CLOSURE_BUDGET_EXCEEDED'
+  | 'ONTOLOGY_POISON_GRAPH'
+  | 'DL_CLASSIFICATION_PENDING'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -196,6 +202,24 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   SPARQL_POISON_GRAPH: { status: 422, title: 'SPARQL_POISON_GRAPH', retryable: false },
   WRITE_STATEMENT_REJECTED: { status: 422, title: 'WRITE_STATEMENT_REJECTED', retryable: false },
   BAD_CODEC: { status: 400, title: 'BAD_CODEC', retryable: false },
+  E_STALE_RULESET: { status: 409, title: 'E_STALE_RULESET', retryable: true },
+  OWL_DL_FULL_REASONING_UNSUPPORTED: {
+    status: 422,
+    title: 'OWL_DL_FULL_REASONING_UNSUPPORTED',
+    retryable: false,
+  },
+  ONTOLOGY_INCONSISTENT: { status: 422, title: 'ONTOLOGY_INCONSISTENT', retryable: false },
+  ONTOLOGY_CLOSURE_BUDGET_EXCEEDED: {
+    status: 422,
+    title: 'ONTOLOGY_CLOSURE_BUDGET_EXCEEDED',
+    retryable: false,
+  },
+  ONTOLOGY_POISON_GRAPH: { status: 422, title: 'ONTOLOGY_POISON_GRAPH', retryable: false },
+  DL_CLASSIFICATION_PENDING: {
+    status: 503,
+    title: 'DL_CLASSIFICATION_PENDING',
+    retryable: true,
+  },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };
 

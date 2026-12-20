@@ -704,9 +704,9 @@ test('SPARQL rejects invalid bodies, update statements, OFFSET, SERVICE and malf
       'E_VALIDATION_FAILED',
     );
     assertProblem(
-      await call(ts.base, 'POST', '/queries', { lang: 'assess', text: 'x', tables: ['t'] }),
-      422,
-      'E_SEMANTIC_UNSUPPORTED',
+      await call(ts.base, 'POST', '/queries', { lang: 'assess', text: 'x', ruleSetId: 'rs-1', tables: ['t'] }),
+      400,
+      'E_VALIDATION_FAILED',
     );
 
     for (const text of [

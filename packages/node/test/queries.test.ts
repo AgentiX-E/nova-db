@@ -278,7 +278,7 @@ test('SQL subset evaluates projections, filters, aggregates and named rejections
       [{ lang: 'sql', text: 'SELECT * FROM orders LIMIT 2000000', tables: ['orders'] }, 400, 'E_VALIDATION_FAILED'],
       [{ lang: 'sql', text: 'SELECT * FROM orders LIMIT 5000', tables: ['orders'] }, 400, 'E_VALIDATION_FAILED'],
       [{ lang: 'sql', text: 'SELECT COUNT( amount ) FROM orders', tables: ['orders'] }, 422, 'E_SEMANTIC_UNSUPPORTED'],
-      [{ lang: 'assess', text: 'anything', tables: ['orders'] }, 422, 'E_SEMANTIC_UNSUPPORTED'],
+      [{ lang: 'assess', text: 'anything', ruleSetId: 'rs-1', tables: ['orders'] }, 400, 'E_VALIDATION_FAILED'],
       [{ lang: 'sql', text: 'SELECT * FROM orders', tables: ['orders'], nearest: { field: 'id' } }, 400, 'E_VALIDATION_FAILED'],
       [{ lang: 'sql', text: 'SELECT * FROM orders', tables: ['orders'], manifestId: 'tm-unknown' }, 404, 'E_MANIFEST_NOT_FOUND'],
     ];

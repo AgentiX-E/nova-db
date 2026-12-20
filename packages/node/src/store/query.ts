@@ -1,7 +1,14 @@
-import type { JsonValue, QueryResponse, StoredItem } from '@agentix-e/novadb-specs';
+import type { JsonValue, OntologyRecord, QueryResponse, StoredItem } from '@agentix-e/novadb-specs';
 import { isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
-import type { RdfTriple } from './ontology.ts';
+import { parseNTriples, type RdfTriple } from './ontology.ts';
+import {
+  ASSESS_PROFILES,
+  DEFAULT_REASONING_PROFILE,
+  evaluateAssessment,
+  resolveAssessmentProfile,
+  type AssessProfile,
+} from './reasoning.ts';
 import { evaluateSparql, SPARQL_ALGEBRA_COVERAGE } from './sparql.ts';
 import { assertJsonValue } from './tenancy.ts';
 
@@ -27,6 +34,7 @@ const QUERY_BODY_KEYS: readonly string[] = [
   'shapeId',
   'closureEpoch',
   'consistencyLevel',
+  'profile',
 ];
 const FIELD_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const MAX_PATH_STEPS_LIMIT = 4096;
@@ -63,6 +71,9 @@ export interface QueryEnvironment {
   readonly rowsOf: (table: string) => readonly StoredItem[];
   readonly hasManifest: (manifestId: string) => boolean;
   readonly ontologiesOf: (ruleSetId: string | undefined) => readonly RdfTriple[];
+  readonly ontologyOf: (
+    ruleSetId: string,
+  ) => { readonly record: OntologyRecord; readonly triples: readonly RdfTriple[] } | undefined;
 }
 
 export interface QueryExecution {
@@ -588,6 +599,107 @@ function executeSparqlQuery(
   return buildResponse(page, evaluation.operators, env, manifestId, snapshot, boundary);
 }
 
+const ONTOLOGY_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+const ASSESS_BOUNDARY =
+  'runtime assessment uses bounded rule saturation; OWL 2 DL entailment requires DL_CLASSIFY';
+
+function executeAssessQuery(
+  body: Record<string, unknown>,
+  env: QueryEnvironment,
+  bodyLimit: number | undefined,
+): QueryExecution {
+  if (body.params !== undefined) {
+    throw new NovaError('E_VALIDATION_FAILED', 'params are not supported with lang assess');
+  }
+  if (body.tables !== undefined) {
+    throw new NovaError('E_VALIDATION_FAILED', 'tables are not accepted with lang assess');
+  }
+  if (body.select !== undefined) {
+    throw new NovaError('E_VALIDATION_FAILED', 'select is not supported with lang assess');
+  }
+  if (body.maxPathSteps !== undefined) {
+    throw new NovaError('E_VALIDATION_FAILED', 'maxPathSteps is only supported with lang sparql');
+  }
+  const ruleSetId = body.ruleSetId;
+  if (typeof ruleSetId !== 'string' || !ONTOLOGY_NAME_PATTERN.test(ruleSetId)) {
+    throw new NovaError('E_VALIDATION_FAILED', 'ruleSetId must match [A-Za-z][A-Za-z0-9_-]{0,63}');
+  }
+  const shapeId = body.shapeId;
+  if (shapeId !== undefined && (typeof shapeId !== 'string' || !ONTOLOGY_NAME_PATTERN.test(shapeId))) {
+    throw new NovaError('E_VALIDATION_FAILED', 'shapeId must match [A-Za-z][A-Za-z0-9_-]{0,63}');
+  }
+  const closureEpoch = body.closureEpoch;
+  if (
+    closureEpoch !== undefined &&
+    (typeof closureEpoch !== 'number' || !Number.isInteger(closureEpoch) || closureEpoch < 1)
+  ) {
+    throw new NovaError('E_VALIDATION_FAILED', 'closureEpoch must be a positive integer');
+  }
+  const requestedProfile = body.profile === undefined ? DEFAULT_REASONING_PROFILE : body.profile;
+  if (
+    typeof requestedProfile !== 'string' ||
+    !(ASSESS_PROFILES as readonly string[]).includes(requestedProfile)
+  ) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `profile must be one of ${ASSESS_PROFILES.join(', ')}`,
+    );
+  }
+  const profile = resolveAssessmentProfile(requestedProfile as AssessProfile, ruleSetId);
+  const text = body.text;
+  if (text !== undefined && (typeof text !== 'string' || text.length === 0)) {
+    throw new NovaError('E_VALIDATION_FAILED', 'text must be a non-empty string when supplied');
+  }
+  const assertions = text === undefined ? [] : parseNTriples(text);
+  const manifestId = requireManifestExists(body, env);
+  const stored = env.ontologyOf(ruleSetId);
+  if (stored === undefined) {
+    throw new NovaError('E_NOT_FOUND', `rule set ${ruleSetId} does not exist`);
+  }
+  if (closureEpoch !== undefined && closureEpoch !== stored.record.closureEpoch) {
+    throw new NovaError('E_STALE_RULESET', `closureEpoch ${closureEpoch} is stale`, {
+      ruleSetId,
+      publishedClosureEpoch: stored.record.closureEpoch,
+    });
+  }
+  const effectiveShapeId = shapeId ?? stored.record.shapeId;
+  const { boundary, snapshot } = snapshotOf(body, manifestId);
+  boundary.push(ASSESS_BOUNDARY);
+  const assessment = evaluateAssessment({
+    ruleSetId,
+    triples: stored.triples,
+    assertions,
+    profile,
+    ...(effectiveShapeId === undefined ? {} : { shapeId: effectiveShapeId }),
+  });
+  const rows: JsonValue[] = assessment.violations.map((violation) => ({
+    shapeId: violation.shapeId,
+    focusNode: violation.focusNode,
+    path: violation.path,
+    constraint: violation.constraint,
+    expected: violation.expected,
+    actual: violation.actual,
+  }));
+  const limit = bodyLimit ?? env.defaultPageSize;
+  const page = paginateByIndex(rows, body.cursor as string | undefined, limit, env);
+  const operators = [
+    'ONTOLOGY_CLOSURE',
+    'DISJOINT_CHECK',
+    ...(effectiveShapeId === undefined ? [] : ['SHAPE_VALIDATE']),
+  ];
+  const base = buildResponse(page, operators, env, manifestId, snapshot, boundary);
+  const results: QueryResponse = {
+    ...base.results,
+    conforms: assessment.conforms,
+    ruleSetId,
+    ...(effectiveShapeId === undefined ? {} : { shapeId: effectiveShapeId }),
+    closureEpoch: stored.record.closureEpoch,
+    closureDigest: assessment.closureDigest,
+    reasoningProfile: assessment.reasoningProfile,
+  };
+  return { results, applied: base.applied };
+}
+
 /**
  * Evaluate a validated query request against the single-node snapshot.
  * Anything outside the supported subset fails with a named error, never
@@ -662,10 +774,7 @@ export function executeQuery(body: unknown, env: QueryEnvironment): QueryExecuti
     return executeSparqlQuery(body, env, body.text as string | undefined, limit);
   }
   if (lang === 'assess') {
-    throw new NovaError('E_SEMANTIC_UNSUPPORTED', `${lang} queries require the ontology reasoning capability`, {
-      lang,
-      capability: 'ontology',
-    });
+    return executeAssessQuery(body, env, limit);
   }
   const tables = body.tables;
   if (!Array.isArray(tables) || tables.length === 0 || tables.some((table) => typeof table !== 'string' || table.length === 0)) {

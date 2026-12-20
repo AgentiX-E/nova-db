@@ -732,6 +732,7 @@ export class Engine {
       rowsOf: (table) => this.#sortedItems(table, tenant),
       hasManifest: (manifestId) => this.#manifests.has(tenantKey(tenant, manifestId)),
       ontologiesOf: (ruleSetId) => this.#ontologyTriples(tenant, ruleSetId),
+      ontologyOf: (ruleSetId) => this.#ontologies.get(tenantKey(tenant, ruleSetId)),
     });
   }
 
