@@ -46,6 +46,11 @@ export type NovaErrorCode =
   | 'E_SUPPORT_GRANT_NOT_FOUND'
   | 'E_APPROVER_NOT_ADMIN'
   | 'E_MANIFEST_NOT_FOUND'
+  | 'E_NOT_LEADER'
+  | 'E_NO_QUORUM'
+  | 'E_QUORUM_UNCONFIRMED'
+  | 'E_FOLLOWER_BEHIND'
+  | 'E_STORAGE_EPOCH_FENCED'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -116,6 +121,11 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_SUPPORT_GRANT_NOT_FOUND: { status: 404, title: 'Support grant not found', retryable: false },
   E_APPROVER_NOT_ADMIN: { status: 422, title: 'Approver is not a tenant admin', retryable: false },
   E_MANIFEST_NOT_FOUND: { status: 404, title: 'Manifest not found', retryable: false },
+  E_NOT_LEADER: { status: 409, title: 'Not the group leader', retryable: true },
+  E_NO_QUORUM: { status: 503, title: 'Quorum is unavailable', retryable: true },
+  E_QUORUM_UNCONFIRMED: { status: 503, title: 'Read quorum could not be confirmed', retryable: true },
+  E_FOLLOWER_BEHIND: { status: 409, title: 'Replica is behind the confirmed index', retryable: true },
+  E_STORAGE_EPOCH_FENCED: { status: 409, title: 'Storage epoch is fenced', retryable: false },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };
 

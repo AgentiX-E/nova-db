@@ -78,6 +78,40 @@ than returning partial data.
 | Cross-group reads | `scope=ALL_GROUPS` with per-group watermarks and an explicit non-global disclaimer |
 | Idempotency | `Idempotency-Key` on writes, jobs, and queries; duplicate delivery folds to the first result |
 
+### 3.4 Single-cluster Multi-Raft runtime
+
+The cluster runtime in `@agentix-e/novadb-node` realizes one cluster as a set of consensus
+groups. A group is identified by a numeric id (`1..1024`); applications map keys to groups
+deterministically with the exported FNV-1a helper, while every cluster HTTP route names its
+group explicitly. Each process hosts every group and connects the same peers over a real TCP
+transport.
+
+- **Wire protocol.** Frames are a 4-byte big-endian payload length, a 4-byte CRC32 and a
+  UTF-8 JSON envelope `{version: 1, from, rpcId, message}` with a 16 MiB maximum. Requests
+  are multiplexed per peer by `rpcId`; malformed frames destroy the offending connection and
+  fail pending calls with a named transport code.
+- **Durability and determinism.** Every group persists term, vote, commit index, log suffix
+  and snapshot atomically (`write - fsync - rename - directory fsync`). The state machine
+  applies `SET`, `DELETE`, `CAS` and `NOOP` commands purely from the log prefix, records
+  idempotent outcomes by request id, and produces a canonical state digest used to verify
+  replica convergence.
+- **Consensus and fencing.** Elections respect log recency; a leader commits only entries of
+  its current term once a quorum has acknowledged them, replicates log suffixes and treats
+  conflicting suffixes as replaceable. Every committed outcome carries a fencing token
+  `<term>:<index>`; a write presenting a token from another term is refused with
+  `E_STORAGE_EPOCH_FENCED`.
+- **Reads.** `readIndex` confirms leadership with a quorum round-trip and returns a proof
+  bound to the confirmed index and term; `leaseRead` serves from the bounded leader lease
+  established by quorum heartbeats. `auto` prefers the lease and falls back to `readIndex`.
+- **Snapshots.** Applied prefixes compact into immutable snapshots sent as `installSnapshot`
+  chunks (8 MiB by default) with offset acknowledgement, total length and digest checks.
+  A follower keeps only the log suffix whose term matches the installed snapshot.
+- **Partitions and forwarding.** A follower forwards writes and reads to its known leader.
+  Injected partitions block both outbound and inbound traffic for named peers; without a
+  reachable majority, writes fail with `E_NO_QUORUM` and linearizable reads fail with
+  `E_QUORUM_UNCONFIRMED`. Cross-group atomic coordination remains unavailable and answers
+  `E_CROSS_GROUP_ATOMIC_DISABLED`.
+
 ## 4. Data model
 
 Five user-facing concepts cover the entire API:
@@ -178,8 +212,8 @@ All topologies use the same public contract; no path encodes the topology.
 | Topology | Description |
 |---|---|
 | Single node | One process hosting control plane, data plane, and local groups; intended for development and edge |
-| Cluster | Three or more nodes; Multi-Raft groups with quorum commit and mTLS transport |
-| Federated | Two or more clusters linked by asynchronous mirroring with explicit position tracking |
+| Cluster | Three or more nodes; Multi-Raft groups with quorum commit, fencing, snapshots and real-TCP transport (single-cluster runtime implemented) |
+| Federated | Two or more clusters linked by asynchronous mirroring with explicit position tracking (design only) |
 
 Container images and Helm charts are **not** supported and no installable packaging is
 published yet. The first supported distribution will be npm packages for the Node runtime.

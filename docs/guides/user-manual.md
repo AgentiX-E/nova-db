@@ -119,7 +119,10 @@ Errors use `application/problem+json`:
 | `E_STORAGE_READ_ONLY` | 409 | Local write attempted on a read-only mirror |
 | `E_STORAGE_SCHEMA` | 400 | Malformed storage request or batch |
 | `E_STORAGE_UNSUPPORTED` | 400 | Unknown storage operation |
-| `E_NOT_LEADER` | 409 | Non-leader received a direct write |
+| `E_NOT_LEADER` | 409 | Non-leader received a direct write or no group leader is known yet |
+| `E_NO_QUORUM` | 503 | A proposal or forwarded request cannot reach a majority; retryable |
+| `E_QUORUM_UNCONFIRMED` | 503 | A read-index round or leader lease could not be confirmed by a majority; retryable |
+| `E_FOLLOWER_BEHIND` | 409 | Reserved catalog refusal for a replica behind the requested confirmed index |
 | `E_ANALYTICS_UNAVAILABLE` | 503 | Externalized consistency detail; inspect `/jobs/{jobId}` |
 | `E_SUPERADMIN_REQUIRED` | 403 | Platform-only operation called by a non-Super-Admin principal |
 | `E_TENANT_ADMIN_ONLY` | 403 | Tenant-admin mutation called by a member or outsider |
@@ -342,7 +345,44 @@ resolved at call time and never written to logs, tables, or response bodies.
 - `DELETE /runtime` — graceful shutdown (`204`; alias of `POST /cluster {"kind":"SHUTDOWN","drain":true}`).
 - `GET /tenants/{tenant}/audit` — hash-chained audit entries for the tenant.
 
-### 9.1 Single-node implementation limits
+### 9.1 Multi-Raft single-cluster runtime
+
+The cluster profile exposes a separate HTTP surface on `novadb-cluster` processes and a
+deterministic replicated key-value state machine per consensus group (`1..1024`):
+
+| Route | Behavior |
+|---|---|
+| `GET /capabilities` | Cluster profile capabilities: `cluster`, `multi-raft`, `read-index`, `lease-read`, `snapshots`, `fencing`, `idempotency`, `kv` |
+| `GET /cluster?include=...` | `groups`, `topology`, `liveness`, `federation`, `capacity` or `all`; honest empty federation section on a single cluster |
+| `POST /cluster` | `READ_BARRIER` (`201`, optional `consistencyLevel`, `groupId`), `SHUTDOWN` (`204`), `CROSS_GROUP_TX` (`409 E_CROSS_GROUP_ATOMIC_DISABLED`) |
+| `POST /barriers` | Read barrier with optional `{consistencyLevel, groupId}`; returns `201` with `barrierId`, `readBarrier: "READ_INDEX"`, `consistencyLevel`, `lsn`, `epoch`, `mode` |
+| `GET /control/cluster/groups` | Per-group role, term, leader, replica count and commit index |
+| `GET /control/cluster/groups/{groupId}` | Group status, replication cursors and partitioned peer ids |
+| `GET /control/cluster/groups/{groupId}/leader` | Leader id, leader Raft port, term and whether this node is partitioned from a majority |
+| `GET /control/cluster/replicas` | Local node identity, ports and per-group role summary |
+| `POST /control/cluster/checkpoint` | Compact a group's applied prefix into a snapshot; body `{"groupId":"1"}` |
+| `POST /control/cluster/partitions` | Inject or clear a bidirectional partition: `{"groupId":"1","nodeIds":["node-2"],"on":true}` |
+| `DELETE /control/cluster/partitions/{partitionId}` | Remove one partition record (`{groupId}-{nodeId}`) |
+| `POST /kv/{groupId}` | Apply `SET`, `DELETE` or `CAS` (`expected` string or `null`, `value`); optional `fencingToken` `<term>:<index>`; `Idempotency-Key` header replays the first result (`duplicate: true`) |
+| `GET /kv/{groupId}/{key}` | Read with `consistency=lease\|readindex\|auto` (default `auto`); returns `key`, `value`, `proof` and `checks.readBarrier: "READ_INDEX"` |
+| `GET /kv/{groupId}` | Local applied KV dump with role, term, applied/commit indexes, digest and KV map |
+
+A successful `POST /kv/{groupId}` returns `ok`, `key`, `value`, `previous`, `applied`,
+`term`, `fencingToken` and `duplicate`. Followers forward writes and reads to their known
+leader; forwarding preserves the idempotency key and fencing token. A write whose fencing
+token term differs from the leader's current term is refused with `409
+E_STORAGE_EPOCH_FENCED`, and malformed tokens are refused with `400 E_VALIDATION_FAILED`.
+If no leader is known or a quorum cannot be reached, writes answer `503 E_NO_QUORUM` and
+`readindex`/unconfirmed-lease reads answer `503 E_QUORUM_UNCONFIRMED`. Partitions are
+injected per `(groupId, nodeId)` in both directions; a node that cannot reach a majority
+marks its group status `partitioned`. Group metadata is persisted atomically per group, the
+TCP frame protocol uses a 4-byte length, a 4-byte CRC32 and a versioned JSON envelope with
+a 16 MiB cap, and snapshots transfer in chunks (8 MiB default) with offset and digest
+validation. This profile is one cluster: federation and cross-group atomic coordination are
+not enabled, and cluster groups do not yet replace the single-node table/job/tenancy data
+plane.
+
+### 9.2 Single-node implementation limits
 
 The `GET /capabilities` list advertises 15 capabilities: `tables`, `items`, `batch-write`,
 `range-scan`, `idempotency`, `persistent-wal`, `jobs`, `views`, `transactions`,

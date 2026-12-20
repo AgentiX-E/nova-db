@@ -75,7 +75,7 @@ test('upstream lock pins the linked db-stack checkout and source digests', () =>
   };
   assert.equal(lock.repository, 'AgentiX-E/db-stack');
   assert.equal(lock.package, '@agentix-e/db-node');
-  assert.equal(lock.packageVersion, '2.0.0');
+  assert.equal(lock.packageVersion, '3.0.0');
   assert.equal(lock.packagePath, 'packages/node');
   const head = spawnSync('git', ['-C', CHECKOUT, 'rev-parse', 'HEAD'], { encoding: 'utf8' });
   assert.equal(head.status, 0);

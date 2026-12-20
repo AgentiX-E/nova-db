@@ -14,6 +14,20 @@ export type {
   UserConfig,
 } from './core/config.ts';
 export type {
+  ClusterCheckpointResult,
+  ClusterCommand,
+  ClusterCommandResult,
+  ClusterConsistency,
+  ClusterGroupLeader,
+  ClusterGroupStatus,
+  ClusterKvDump,
+  ClusterPartitionRecord,
+  ClusterPeerConfig,
+  ClusterReadProof,
+  ClusterReadResult,
+  ClusterRole,
+} from './core/cluster.ts';
+export type {
   ClusterGroup,
   ClusterNode,
   ClusterSnapshot,

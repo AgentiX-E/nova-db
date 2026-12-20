@@ -152,6 +152,56 @@ curl -s -X POST http://127.0.0.1:8080/barriers
 `GET /cluster?include=all` returns the honest single-node snapshot, and `DELETE /runtime`
 performs a graceful shutdown with `204`.
 
+## Run a Multi-Raft cluster
+
+The `novadb-cluster` command starts one process that hosts every consensus group and
+speaks the binary Raft protocol on `--raft-port` while serving the HTTP cluster surface on
+`--http-port`. Start three processes in separate terminals:
+
+```bash
+pnpm run start:cluster -- --node-id node-1 --data-dir ./node-1 \
+  --raft-port 7101 --http-port 8081 \
+  --peers node-2@127.0.0.1:7102,node-3@127.0.0.1:7103
+
+pnpm run start:cluster -- --node-id node-2 --data-dir ./node-2 \
+  --raft-port 7102 --http-port 8082 \
+  --peers node-1@127.0.0.1:7101,node-3@127.0.0.1:7103
+
+pnpm run start:cluster -- --node-id node-3 --data-dir ./node-3 \
+  --raft-port 7103 --http-port 8083 \
+  --peers node-1@127.0.0.1:7101,node-2@127.0.0.1:7102
+```
+
+Each process prints `novadb-cluster listening on http://127.0.0.1:<port> raft port <port>`.
+Optional flags set `--groups` (default `1`), `--host` (default `127.0.0.1`), and the Raft
+timers (`--election-timeout-ms`, `--heartbeat-ms`, `--lease-duration-ms`,
+`--rpc-timeout-ms`, `--tick-interval-ms`, `--snapshot-threshold`,
+`--snapshot-chunk-bytes`, `--max-append-entries`). Set `NOVADB_CLUSTER_AUTH_TOKEN` in the
+environment to require `Authorization: Bearer <token>` on every HTTP route.
+
+Inspect leadership, then write through any replica; followers forward to the group leader:
+
+```bash
+curl -s http://127.0.0.1:8081/control/cluster/groups
+curl -s -X POST http://127.0.0.1:8082/kv/1 \
+  -H 'content-type: application/json' \
+  -H 'Idempotency-Key: k-1' \
+  -d '{"op":"SET","key":"customer-1","value":"v1"}'
+curl -s 'http://127.0.0.1:8083/kv/1/customer-1?consistency=readindex'
+curl -s -X POST http://127.0.0.1:8081/cluster \
+  -H 'content-type: application/json' \
+  -d '{"kind":"READ_BARRIER","consistencyLevel":"STRONG"}'
+```
+
+`POST /kv/{groupId}` accepts `SET`, `DELETE` and `CAS` (with optional `fencingToken`
+`<term>:<index>`), and `Idempotency-Key` replays the stored outcome. `GET /kv/{groupId}/{key}`
+accepts `consistency=lease|readindex|auto` and returns a read proof; `GET /kv/{groupId}`
+returns the local state dump. Compact a group with `POST /control/cluster/checkpoint`
+(`{"groupId":"1"}`), inject a bidirectional partition with
+`POST /control/cluster/partitions` (`{"groupId":"1","nodeIds":["node-2"],"on":true}`), and
+remove a partition record with `DELETE /control/cluster/partitions/{partitionId}`. Send
+`SIGTERM` (or `POST /cluster {"kind":"SHUTDOWN"}`) for a graceful shutdown.
+
 ## Queries and frozen manifests
 
 Every committed table definition emits a content-addressed table manifest. Query the
