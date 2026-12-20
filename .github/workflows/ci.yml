@@ -26,3 +26,26 @@ jobs:
 
       - name: Syntax-check CI helper scripts
         run: python3 -m py_compile .github/scripts/validate_docs.py .github/scripts/run_benchmark.py .github/scripts/check_embedding.py
+
+  product-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --registry=https://registry.npmjs.org
+
+      - name: Typecheck, lint, test and enforce coverage gate
+        run: pnpm run verify

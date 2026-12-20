@@ -1,0 +1,17 @@
+{
+  "name": "@agentix-e/novadb-specs",
+  "version": "0.1.0",
+  "description": "Type-only contracts for NovaDB delivery packages",
+  "license": "Apache-2.0",
+  "type": "module",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts"
+    }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -b --pretty false"
+  }
+}

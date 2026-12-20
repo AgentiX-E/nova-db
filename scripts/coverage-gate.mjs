@@ -1,0 +1,81 @@
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import process from 'node:process';
+
+const ROOT = new URL('..', import.meta.url).pathname;
+const REPORT_DIR = join(ROOT, 'coverage');
+const THRESHOLD = 95;
+
+mkdirSync(REPORT_DIR, { recursive: true });
+const c8Path = join(ROOT, 'node_modules', 'c8', 'bin', 'c8.js');
+if (!existsSync(c8Path)) {
+  process.stderr.write('coverage: c8 is not installed (run pnpm install)\n');
+  process.exit(1);
+}
+const testFiles = [];
+for (const pkg of readdirSync(join(ROOT, 'packages'))) {
+  const dir = join(ROOT, 'packages', pkg, 'test');
+  if (!existsSync(dir)) continue;
+  for (const name of readdirSync(dir).sort()) {
+    if (name.endsWith('.test.ts')) testFiles.push(join(dir, name));
+  }
+}
+if (testFiles.length === 0) {
+  process.stderr.write('coverage: no test files found\n');
+  process.exit(1);
+}
+const args = [
+  c8Path,
+  '--reporter=text',
+  '--reporter=json-summary',
+  `--report-dir=${REPORT_DIR}`,
+  '--exclude=**/test/**',
+  '--exclude=**/dist/**',
+  '--exclude=**/bin/**',
+  '--exclude=**/node_modules/**',
+  'node',
+  '--test',
+  ...testFiles,
+];
+const run = spawnSync(process.execPath, args, { cwd: ROOT, encoding: 'utf8' });
+process.stdout.write(run.stdout);
+process.stderr.write(run.stderr);
+if (run.status !== 0) {
+  process.exit(run.status ?? 1);
+}
+const summary = JSON.parse(readFileSync(join(REPORT_DIR, 'coverage-summary.json'), 'utf8'));
+const dims = ['lines', 'statements', 'functions', 'branches'];
+const rows = [];
+let failed = false;
+for (const [file, metrics] of Object.entries(summary)) {
+  if (file === 'total') continue;
+  const rel = relative(ROOT, file);
+  if (!rel.startsWith('packages/') || !rel.includes('/src/')) continue;
+  const row = { file: rel, lines: 0, statements: 0, functions: 0, branches: 0 };
+  for (const dim of dims) {
+    const pct = metrics[dim].pct;
+    row[dim] = pct;
+    if (pct < THRESHOLD) failed = true;
+  }
+  rows.push(row);
+}
+if (rows.length === 0) {
+  process.stderr.write('coverage: no source files measured\n');
+  process.exit(1);
+}
+process.stdout.write('\ncoverage gate (per file, minimum 95% in every dimension):\n');
+for (const row of rows) {
+  const mark = dims.every((d) => row[d] >= THRESHOLD) ? 'PASS' : 'FAIL';
+  process.stdout.write(
+    `${mark} ${row.file}  lines=${row.lines}% statements=${row.statements}% functions=${row.functions}% branches=${row.branches}%\n`,
+  );
+}
+writeFileSync(
+  join(REPORT_DIR, 'coverage-gate.json'),
+  `${JSON.stringify({ threshold: THRESHOLD, pass: !failed, files: rows }, null, 2)}\n`,
+);
+if (failed) {
+  process.stderr.write('coverage gate failed: every dimension of every source file must be >= 95%\n');
+  process.exitCode = 1;
+}

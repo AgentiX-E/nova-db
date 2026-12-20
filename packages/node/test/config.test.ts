@@ -1,0 +1,168 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { parseUserConfig } from '../src/config.ts';
+import { ConfigError } from '../src/errors.ts';
+
+test('parseUserConfig applies documented defaults', () => {
+  const config = parseUserConfig({ dataDir: '/tmp/nova' });
+  assert.equal(config.dataDir, '/tmp/nova');
+  assert.equal(config.buckets, 1024);
+  assert.equal(config.groups, 32);
+  assert.equal(config.replicationFactor, 3);
+  assert.equal(config.readSlots, 126);
+  assert.equal(config.profile, 'core');
+  assert.deepEqual(config.listen, { host: '127.0.0.1', port: 8080 });
+  assert.deepEqual(config.auth, { mode: 'none', tokens: [] });
+  assert.deepEqual(config.storage, { fsync: true });
+  assert.deepEqual(config.limits, {
+    maxBodyBytes: 1_048_576,
+    maxItemBytes: 262_144,
+    maxBatchItems: 1000,
+    defaultPageSize: 100,
+    maxPageSize: 1000,
+  });
+  assert.ok(Object.isFrozen(config));
+  assert.ok(Object.isFrozen(config.listen));
+  assert.ok(Object.isFrozen(config.auth));
+  assert.ok(Object.isFrozen(config.storage));
+  assert.ok(Object.isFrozen(config.limits));
+});
+
+test('parseUserConfig accepts explicit values', () => {
+  const config = parseUserConfig({
+    dataDir: './data',
+    buckets: 2048,
+    groups: 8,
+    replicationFactor: 5,
+    readSlots: 64,
+    profile: 'full',
+    listen: { host: '0.0.0.0', port: 0 },
+    auth: { mode: 'bearer', tokens: ['alpha', 'beta'] },
+    storage: { fsync: false },
+    limits: {
+      maxBodyBytes: 4096,
+      maxItemBytes: 1024,
+      maxBatchItems: 10,
+      defaultPageSize: 2,
+      maxPageSize: 5,
+    },
+  });
+  assert.equal(config.profile, 'full');
+  assert.equal(config.buckets, 2048);
+  assert.equal(config.groups, 8);
+  assert.equal(config.replicationFactor, 5);
+  assert.equal(config.readSlots, 64);
+  assert.deepEqual(config.listen, { host: '0.0.0.0', port: 0 });
+  assert.deepEqual(config.auth.tokens, ['alpha', 'beta']);
+  assert.equal(config.storage.fsync, false);
+  assert.equal(config.limits.maxPageSize, 5);
+});
+
+test('parseUserConfig accepts partial nested objects', () => {
+  const config = parseUserConfig({
+    dataDir: '/tmp/a',
+    listen: {},
+    auth: {},
+    storage: {},
+    limits: {},
+  });
+  assert.deepEqual(config.listen, { host: '127.0.0.1', port: 8080 });
+  assert.equal(config.auth.mode, 'none');
+  assert.equal(config.storage.fsync, true);
+  assert.equal(config.limits.defaultPageSize, 100);
+  const partial = parseUserConfig({ dataDir: '/tmp/b', listen: { port: 9000 } });
+  assert.equal(partial.listen.host, '127.0.0.1');
+  assert.equal(partial.listen.port, 9000);
+  const authBearerEmptyMode = parseUserConfig({ dataDir: '/tmp/c', auth: { mode: 'none', tokens: ['x'] } });
+  assert.deepEqual(authBearerEmptyMode.auth.tokens, ['x']);
+});
+
+test('parseUserConfig rejects non-object input and unknown keys', () => {
+  assert.throws(() => parseUserConfig(null), (error: unknown) => {
+    assert.ok(error instanceof ConfigError);
+    assert.equal(error.path, 'config');
+    return true;
+  });
+  assert.throws(() => parseUserConfig([]), ConfigError);
+  assert.throws(() => parseUserConfig({ dataDir: '/tmp', bogus: 1 }), {
+    message: 'config.bogus: unknown configuration key',
+  });
+  assert.throws(() => parseUserConfig({ dataDir: '/tmp', listen: { bogus: 1 } }), {
+    message: 'listen.bogus: unknown configuration key',
+  });
+  assert.throws(() => parseUserConfig({ dataDir: '/tmp', auth: { bogus: 1 } }), {
+    message: 'auth.bogus: unknown configuration key',
+  });
+  assert.throws(() => parseUserConfig({ dataDir: '/tmp', storage: { bogus: 1 } }), {
+    message: 'storage.bogus: unknown configuration key',
+  });
+  assert.throws(() => parseUserConfig({ dataDir: '/tmp', limits: { bogus: 1 } }), {
+    message: 'limits.bogus: unknown configuration key',
+  });
+});
+
+test('parseUserConfig requires dataDir', () => {
+  assert.throws(() => parseUserConfig({}), { message: 'dataDir: is required and must be a non-empty string' });
+  assert.throws(() => parseUserConfig({ dataDir: '   ' }), ConfigError);
+  assert.throws(() => parseUserConfig({ dataDir: 7 }), ConfigError);
+});
+
+test('parseUserConfig validates numeric ranges and integer types', () => {
+  const cases: Array<[string, unknown, string]> = [
+    ['buckets', 15, 'buckets: must be in [16, 65536]'],
+    ['buckets', 65_537, 'buckets: must be in [16, 65536]'],
+    ['buckets', 1.5, 'buckets: must be an integer'],
+    ['buckets', '1024', 'buckets: must be an integer'],
+    ['groups', 0, 'groups: must be in [1, 1024]'],
+    ['groups', 1025, 'groups: must be in [1, 1024]'],
+    ['replicationFactor', 0, 'replicationFactor: must be in [1, 7]'],
+    ['replicationFactor', 8, 'replicationFactor: must be in [1, 7]'],
+    ['readSlots', 0, 'readSlots: must be in [1, 4096]'],
+    ['readSlots', 4097, 'readSlots: must be in [1, 4096]'],
+  ];
+  for (const [field, value, message] of cases) {
+    assert.throws(() => parseUserConfig({ dataDir: '/tmp', [field]: value }), { message });
+  }
+});
+
+test('parseUserConfig validates profile, listen, auth, storage and limits', () => {
+  assert.throws(() => parseUserConfig({ dataDir: '/tmp', profile: 'turbo' }), {
+    message: "profile: must be one of 'core', 'analytics', 'full'",
+  });
+  assert.throws(() => parseUserConfig({ dataDir: '/tmp', profile: 2 }), ConfigError);
+  assert.throws(() => parseUserConfig({ dataDir: '/tmp', listen: 'x' }), { message: 'listen: must be an object' });
+  assert.throws(() => parseUserConfig({ dataDir: '/tmp', listen: { host: '' } }), {
+    message: 'listen.host: must be a non-empty string',
+  });
+  assert.throws(() => parseUserConfig({ dataDir: '/tmp', listen: { port: 70000 } }), {
+    message: 'listen.port: must be in [0, 65535]',
+  });
+  assert.throws(() => parseUserConfig({ dataDir: '/tmp', auth: { mode: 'basic' } }), {
+    message: "auth.mode: must be 'none' or 'bearer'",
+  });
+  assert.throws(() => parseUserConfig({ dataDir: '/tmp', auth: { tokens: 'x' } }), {
+    message: 'auth.tokens: must be an array of non-empty strings',
+  });
+  assert.throws(() => parseUserConfig({ dataDir: '/tmp', auth: { tokens: [''] } }), ConfigError);
+  assert.throws(() => parseUserConfig({ dataDir: '/tmp', auth: { mode: 'bearer' } }), {
+    message: 'auth.tokens: must not be empty when auth.mode is bearer',
+  });
+  assert.throws(() => parseUserConfig({ dataDir: '/tmp', storage: { fsync: 'yes' } }), {
+    message: 'storage.fsync: must be a boolean',
+  });
+  assert.throws(() => parseUserConfig({ dataDir: '/tmp', limits: { maxBodyBytes: 0 } }), {
+    message: 'limits.maxBodyBytes: must be in [1, 67108864]',
+  });
+  assert.throws(() => parseUserConfig({ dataDir: '/tmp', limits: { maxItemBytes: 0 } }), ConfigError);
+  assert.throws(() => parseUserConfig({ dataDir: '/tmp', limits: { maxBatchItems: 0 } }), ConfigError);
+  assert.throws(() => parseUserConfig({ dataDir: '/tmp', limits: { defaultPageSize: 0 } }), ConfigError);
+  assert.throws(() => parseUserConfig({ dataDir: '/tmp', limits: { maxPageSize: 0 } }), ConfigError);
+  assert.throws(
+    () => parseUserConfig({ dataDir: '/tmp', limits: { defaultPageSize: 50, maxPageSize: 10 } }),
+    { message: 'limits.defaultPageSize: must not exceed limits.maxPageSize' },
+  );
+  assert.throws(
+    () => parseUserConfig({ dataDir: '/tmp', limits: { maxItemBytes: 100, maxBodyBytes: 50 } }),
+    { message: 'limits.maxItemBytes: must not exceed limits.maxBodyBytes' },
+  );
+});

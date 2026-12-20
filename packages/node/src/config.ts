@@ -1,0 +1,189 @@
+import type {
+  AuthConfig,
+  LimitsConfig,
+  ListenConfig,
+  Profile,
+  StorageConfig,
+  UserConfig,
+} from '@agentix-e/novadb-specs';
+import { ConfigError } from './errors.ts';
+
+const TOP_LEVEL_KEYS = new Set([
+  'dataDir',
+  'buckets',
+  'groups',
+  'replicationFactor',
+  'readSlots',
+  'profile',
+  'listen',
+  'auth',
+  'storage',
+  'limits',
+]);
+const LISTEN_KEYS = new Set(['host', 'port']);
+const AUTH_KEYS = new Set(['mode', 'tokens']);
+const STORAGE_KEYS = new Set(['fsync']);
+const LIMITS_KEYS = new Set([
+  'maxBodyBytes',
+  'maxItemBytes',
+  'maxBatchItems',
+  'defaultPageSize',
+  'maxPageSize',
+]);
+const PROFILES: readonly Profile[] = ['core', 'analytics', 'full'];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function expectObject(
+  value: unknown,
+  path: string,
+  allowed: ReadonlySet<string>,
+): Record<string, unknown> {
+  if (!isRecord(value)) {
+    throw new ConfigError(path, 'must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) {
+      throw new ConfigError(`${path}.${key}`, 'unknown configuration key');
+    }
+  }
+  return value;
+}
+
+function expectInteger(
+  value: unknown,
+  path: string,
+  min: number,
+  max: number,
+): number {
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    throw new ConfigError(path, 'must be an integer');
+  }
+  if (value < min || value > max) {
+    throw new ConfigError(path, `must be in [${min}, ${max}]`);
+  }
+  return value;
+}
+
+function parseListen(value: unknown): ListenConfig {
+  if (value === undefined) {
+    return { host: '127.0.0.1', port: 8080 };
+  }
+  const raw = expectObject(value, 'listen', LISTEN_KEYS);
+  const host = raw.host ?? '127.0.0.1';
+  if (typeof host !== 'string' || host.length === 0) {
+    throw new ConfigError('listen.host', 'must be a non-empty string');
+  }
+  const port = raw.port === undefined ? 8080 : expectInteger(raw.port, 'listen.port', 0, 65535);
+  return { host, port };
+}
+
+function parseAuth(value: unknown): AuthConfig {
+  if (value === undefined) {
+    return { mode: 'none', tokens: [] };
+  }
+  const raw = expectObject(value, 'auth', AUTH_KEYS);
+  const mode = raw.mode ?? 'none';
+  if (mode !== 'none' && mode !== 'bearer') {
+    throw new ConfigError('auth.mode', "must be 'none' or 'bearer'");
+  }
+  const tokensRaw = raw.tokens ?? [];
+  if (!Array.isArray(tokensRaw) || tokensRaw.some((t) => typeof t !== 'string' || t.length === 0)) {
+    throw new ConfigError('auth.tokens', 'must be an array of non-empty strings');
+  }
+  if (mode === 'bearer' && tokensRaw.length === 0) {
+    throw new ConfigError('auth.tokens', 'must not be empty when auth.mode is bearer');
+  }
+  return { mode, tokens: Object.freeze([...(tokensRaw as string[])]) };
+}
+
+function parseStorage(value: unknown): StorageConfig {
+  if (value === undefined) {
+    return { fsync: true };
+  }
+  const raw = expectObject(value, 'storage', STORAGE_KEYS);
+  const fsync = raw.fsync ?? true;
+  if (typeof fsync !== 'boolean') {
+    throw new ConfigError('storage.fsync', 'must be a boolean');
+  }
+  return { fsync };
+}
+
+function parseLimits(value: unknown): LimitsConfig {
+  if (value === undefined) {
+    return {
+      maxBodyBytes: 1_048_576,
+      maxItemBytes: 262_144,
+      maxBatchItems: 1000,
+      defaultPageSize: 100,
+      maxPageSize: 1000,
+    };
+  }
+  const raw = expectObject(value, 'limits', LIMITS_KEYS);
+  const limits: LimitsConfig = {
+    maxBodyBytes: raw.maxBodyBytes === undefined
+      ? 1_048_576
+      : expectInteger(raw.maxBodyBytes, 'limits.maxBodyBytes', 1, 64 * 1_048_576),
+    maxItemBytes: raw.maxItemBytes === undefined
+      ? 262_144
+      : expectInteger(raw.maxItemBytes, 'limits.maxItemBytes', 1, 16 * 1_048_576),
+    maxBatchItems: raw.maxBatchItems === undefined
+      ? 1000
+      : expectInteger(raw.maxBatchItems, 'limits.maxBatchItems', 1, 100_000),
+    defaultPageSize: raw.defaultPageSize === undefined
+      ? 100
+      : expectInteger(raw.defaultPageSize, 'limits.defaultPageSize', 1, 1000),
+    maxPageSize: raw.maxPageSize === undefined
+      ? 1000
+      : expectInteger(raw.maxPageSize, 'limits.maxPageSize', 1, 10_000),
+  };
+  if (limits.defaultPageSize > limits.maxPageSize) {
+    throw new ConfigError('limits.defaultPageSize', 'must not exceed limits.maxPageSize');
+  }
+  if (limits.maxItemBytes > limits.maxBodyBytes) {
+    throw new ConfigError('limits.maxItemBytes', 'must not exceed limits.maxBodyBytes');
+  }
+  return limits;
+}
+
+/**
+ * Parse and fully validate startup configuration. The returned object is
+ * frozen; unknown keys and out-of-range values are rejected with a
+ * ConfigError naming the offending path.
+ */
+export function parseUserConfig(input: unknown): UserConfig {
+  const raw = expectObject(input, 'config', TOP_LEVEL_KEYS);
+  if (typeof raw.dataDir !== 'string' || raw.dataDir.trim().length === 0) {
+    throw new ConfigError('dataDir', 'is required and must be a non-empty string');
+  }
+  const buckets = raw.buckets === undefined
+    ? 1024
+    : expectInteger(raw.buckets, 'buckets', 16, 65_536);
+  const groups = raw.groups === undefined
+    ? 32
+    : expectInteger(raw.groups, 'groups', 1, 1024);
+  const replicationFactor = raw.replicationFactor === undefined
+    ? 3
+    : expectInteger(raw.replicationFactor, 'replicationFactor', 1, 7);
+  const readSlots = raw.readSlots === undefined
+    ? 126
+    : expectInteger(raw.readSlots, 'readSlots', 1, 4096);
+  const profile = raw.profile ?? 'core';
+  if (typeof profile !== 'string' || !PROFILES.includes(profile as Profile)) {
+    throw new ConfigError('profile', "must be one of 'core', 'analytics', 'full'");
+  }
+  return Object.freeze({
+    dataDir: raw.dataDir,
+    buckets,
+    groups,
+    replicationFactor,
+    readSlots,
+    profile: profile as Profile,
+    listen: Object.freeze(parseListen(raw.listen)),
+    auth: Object.freeze(parseAuth(raw.auth)),
+    storage: Object.freeze(parseStorage(raw.storage)),
+    limits: Object.freeze(parseLimits(raw.limits)),
+  });
+}

@@ -1,0 +1,36 @@
+/**
+ * The five-key thin envelope carried by every successful NovaDB response.
+ * The key set is closed: results, applied, degraded, checks, explain.
+ */
+export interface EnvelopeChecks {
+  readonly readBarrier: string;
+  readonly engineWriteDelta: number;
+  readonly idempotentDuplicate: boolean;
+  readonly capabilities: readonly string[];
+}
+
+export interface EnvelopeExplain {
+  readonly projection: string;
+  readonly via: string;
+  readonly watermark: number;
+}
+
+export interface Envelope<T = unknown> {
+  readonly results: T;
+  readonly applied: number;
+  readonly degraded: boolean;
+  readonly checks: EnvelopeChecks;
+  readonly explain: EnvelopeExplain;
+}
+
+/** Stable problem+json body. Every rejected request reports engineWriteDelta=0. */
+export interface ProblemBody {
+  readonly type: string;
+  readonly title: string;
+  readonly status: number;
+  readonly code: string;
+  readonly detail?: string;
+  readonly retryable: boolean;
+  readonly engineWriteDelta: 0;
+  readonly context?: Readonly<Record<string, unknown>>;
+}

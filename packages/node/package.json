@@ -1,0 +1,28 @@
+{
+  "name": "@agentix-e/novadb-node",
+  "version": "0.1.0",
+  "description": "NovaDB single-node delivery package: config, engine, WAL and HTTP gateway",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
+    }
+  },
+  "bin": {
+    "novadb": "./dist/bin/novadb.js"
+  },
+  "files": [
+    "dist",
+    "bin"
+  ],
+  "scripts": {
+    "build": "tsc -b --pretty false"
+  },
+  "dependencies": {
+    "@agentix-e/novadb-specs": "workspace:*"
+  }
+}

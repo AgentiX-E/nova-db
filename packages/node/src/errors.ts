@@ -1,0 +1,99 @@
+import type { ProblemBody } from '@agentix-e/novadb-specs';
+
+export type NovaErrorCode =
+  | 'E_BAD_REQUEST'
+  | 'E_BAD_JSON'
+  | 'E_VALIDATION_FAILED'
+  | 'E_UNAUTHORIZED'
+  | 'E_NOT_FOUND'
+  | 'E_TABLE_NOT_FOUND'
+  | 'E_ITEM_NOT_FOUND'
+  | 'E_METHOD_NOT_ALLOWED'
+  | 'E_TABLE_ALREADY_EXISTS'
+  | 'E_CONDITIONAL_CHECK_FAILED'
+  | 'E_IDEMPOTENCY_CONFLICT'
+  | 'E_EPOCH_FENCED'
+  | 'E_PRECONDITION_FAILED'
+  | 'E_PAYLOAD_TOO_LARGE'
+  | 'E_INTERNAL';
+
+interface ErrorSpec {
+  readonly status: number;
+  readonly title: string;
+  readonly retryable: boolean;
+}
+
+const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
+  E_BAD_REQUEST: { status: 400, title: 'Bad request', retryable: false },
+  E_BAD_JSON: { status: 400, title: 'Malformed JSON body', retryable: false },
+  E_VALIDATION_FAILED: { status: 400, title: 'Validation failed', retryable: false },
+  E_UNAUTHORIZED: { status: 401, title: 'Unauthorized', retryable: false },
+  E_NOT_FOUND: { status: 404, title: 'Resource not found', retryable: false },
+  E_TABLE_NOT_FOUND: { status: 404, title: 'Table not found', retryable: false },
+  E_ITEM_NOT_FOUND: { status: 404, title: 'Item not found', retryable: false },
+  E_METHOD_NOT_ALLOWED: { status: 405, title: 'Method not allowed', retryable: false },
+  E_TABLE_ALREADY_EXISTS: { status: 409, title: 'Table already exists', retryable: false },
+  E_CONDITIONAL_CHECK_FAILED: {
+    status: 409,
+    title: 'Conditional check failed',
+    retryable: false,
+  },
+  E_IDEMPOTENCY_CONFLICT: {
+    status: 409,
+    title: 'Idempotency key reused with a different request',
+    retryable: false,
+  },
+  E_EPOCH_FENCED: { status: 409, title: 'Cursor epoch fenced', retryable: false },
+  E_PRECONDITION_FAILED: { status: 412, title: 'Precondition failed', retryable: false },
+  E_PAYLOAD_TOO_LARGE: { status: 413, title: 'Payload too large', retryable: false },
+  E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
+};
+
+export class NovaError extends Error {
+  readonly code: NovaErrorCode;
+  readonly status: number;
+  readonly title: string;
+  readonly retryable: boolean;
+  readonly detail: string | undefined;
+  readonly context: Readonly<Record<string, unknown>> | undefined;
+
+  constructor(
+    code: NovaErrorCode,
+    detail?: string,
+    context?: Readonly<Record<string, unknown>>,
+  ) {
+    const spec = CATALOG[code];
+    super(detail ?? spec.title);
+    this.name = 'NovaError';
+    this.code = code;
+    this.status = spec.status;
+    this.title = spec.title;
+    this.retryable = spec.retryable;
+    this.detail = detail;
+    this.context = context;
+  }
+
+  toProblem(): ProblemBody {
+    return {
+      type: `urn:novadb:error:${this.code}`,
+      title: this.title,
+      status: this.status,
+      code: this.code,
+      ...(this.detail === undefined ? {} : { detail: this.detail }),
+      retryable: this.retryable,
+      engineWriteDelta: 0,
+      ...(this.context === undefined ? {} : { context: this.context }),
+    };
+  }
+}
+
+/** Configuration errors are raised before any socket or WAL is opened. */
+export class ConfigError extends Error {
+  readonly path: string;
+
+  constructor(path: string, message: string) {
+    super(`${path}: ${message}`);
+    this.name = 'ConfigError';
+    this.path = path;
+  }
+}

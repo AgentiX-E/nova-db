@@ -61,7 +61,10 @@ for rel in REQUIRED:
     if not target.is_file():
         fail(f"missing required file: {rel}")
 
-md_files = sorted(p for p in ROOT.rglob("*.md") if ".git" not in p.parts)
+IGNORED_DIRS = {".git", "node_modules", "dist", "coverage"}
+md_files = sorted(
+    p for p in ROOT.rglob("*.md") if not IGNORED_DIRS.intersection(p.relative_to(ROOT).parts)
+)
 for md in md_files:
     rel = md.relative_to(ROOT)
     text = check_text(md)
@@ -95,7 +98,9 @@ for md in md_files:
     if text.count("```") % 2 != 0:
         fail(f"{rel}: unbalanced code fences")
 
-json_files = sorted(p for p in ROOT.rglob("*.json") if ".git" not in p.parts)
+json_files = sorted(
+    p for p in ROOT.rglob("*.json") if not IGNORED_DIRS.intersection(p.relative_to(ROOT).parts)
+)
 for jf in json_files:
     rel = jf.relative_to(ROOT)
     text = check_text(jf)
