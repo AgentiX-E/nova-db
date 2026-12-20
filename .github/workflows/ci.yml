@@ -1,0 +1,28 @@
+name: docs-gate
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  docs-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Validate documentation, links, secrets, and probe schema
+        run: python3 .github/scripts/validate_docs.py
+
+      - name: Syntax-check CI helper scripts
+        run: python3 -m py_compile .github/scripts/validate_docs.py .github/scripts/run_benchmark.py .github/scripts/check_embedding.py

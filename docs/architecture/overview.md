@@ -1,0 +1,184 @@
+# NovaDB — High-Level Architecture
+
+## 1. Problem statement
+
+A modern application needs relational queries, graph traversal, vector similarity,
+semantic reasoning over an ontology, and AI-assisted modeling — usually assembled from five
+separate systems, each with its own commit log, its own consistency story, and its own
+backup. NovaDB exists to provide all of these views over **one committed log** with a
+single write authority, so that "the graph says X but the table says not-X" becomes a class
+of bug that cannot be represented.
+
+## 2. Design laws
+
+The architecture is governed by the following laws. Each law is testable and is the basis
+for the acceptance gates in the evaluation protocol.
+
+| Law | Statement |
+|---|---|
+| Truth source | The consensus log is the only source of truth. No external queue, key-value store, object pointer, or graph file may hold a second commit decision. |
+| Orthogonal units | A table is the resource/policy unit; a consensus group is the consensus/fault-domain unit. They are orthogonal. |
+| Single writer | One writer per resource; resident process count is bounded by `max`, not linear in resource count; no cross-resource atomic transaction. |
+| Barrier before ack | An acknowledgement is never earlier than log visibility; the acknowledgement point strictly precedes any analytical projection visibility point. |
+| Fixed gate order | Token → barrier → conservation → coverage. The order is fixed. |
+| Conservative defaults | Every new capability is opt-in at startup. With nothing injected, behavior is byte-for-byte identical to the baseline. |
+| Immutable views | A view name is bound to its content. Changing semantics requires registering a new name. |
+| Read-only projections | Analytical surfaces consume only committed-log projections and immutable cold objects. They never vote, persist, or hold a write handle. |
+| Watermarks are explicit | Every result carries a watermark tag. An unmet watermark is a named refusal, never an empty result, a stale answer, or an unbounded wait. |
+| Tenancy as a unit | Tenant is the single owner of authorization, quota, audit, and key space. An access context is a lease on `(principal, tenant, epoch)`; governance changes advance the epoch and invalidate old contexts by name. |
+| Platform cannot read tenant data | Cross-tenant reads exist only through tenant-approved, time-limited support access. There is no second path. |
+
+## 3. Layers
+
+```
++----------------------------------------------------------------------+
+| Clients, SDKs, protocol gateways (SQL wire, Cypher, SPARQL, S3-like, |
+| Kafka wire, OTLP, Workbench)                                         |
++----------------------------------------------------------------------+
+| Protocol boundary mapping (thin envelope <-> protocol-native forms)  |
++----------------------------------------------------------------------+
+| Control plane (tables, views, jobs, tenants, admin)                  |
+| Data plane    (items, batches, conditional writes, reads)            |
++----------------------------------------------------------------------+
+| Unified command pipeline: authz -> watermark -> idempotency -> error |
++----------------------------------------------------------------------+
+| Single commit chain: leader append -> replicated consensus log       |
++-----------------------------+----------------------------------------+
+| Embedded KV environment /   | Read-only projections: SQL, Cypher,    |
+| Multi-Raft groups (quorum,  | SPARQL/ontology, vector index,         |
+| fencing, snapshots)         | monitoring, AI feature stores          |
++-----------------------------+----------------------------------------+
+| Cold objects (immutable archives, frozen manifests, snapshots)       |
++----------------------------------------------------------------------+
+```
+
+### 3.1 Commit path
+
+A write request is authenticated and authorized, checked against the table's watermark and
+idempotency key, and encoded as an immutable internal command. The leader appends it to the
+group log. A quorum acknowledgement makes it visible; only then can a projection observe
+it. Fencing tokens ensure a deposed leader cannot commit; an epoch fence rejects writes
+carrying a stale epoch with `E_STORAGE_EPOCH_FENCED`.
+
+### 3.2 Projection path
+
+Projections are derived state. They can be discarded and rebuilt from the log; rebuilding a
+projection must produce a byte-identical digest. Each projection advances independently, so
+a slow analytical projection never blocks online writes. A query that requires a watermark
+not yet reached is refused with `WATERMARK_NOT_REACHED` and a `fallback` action, rather
+than returning partial data.
+
+### 3.3 Consistency model
+
+| Guarantee | Mechanism |
+|---|---|
+| Linearizable writes | Single leader per group, quorum acknowledgement, fencing tokens |
+| Read-your-writes | Optional `freshness=READ_YOUR_WRITES`, which may wait on a watermark or refuse |
+| Snapshot reads | Frozen manifests (`manifestId`) bound to a specific log position |
+| Cross-group reads | `scope=ALL_GROUPS` with per-group watermarks and an explicit non-global disclaimer |
+| Idempotency | `Idempotency-Key` on writes, jobs, and queries; duplicate delivery folds to the first result |
+
+## 4. Data model
+
+Five user-facing concepts cover the entire API:
+
+| Concept | Meaning |
+|---|---|
+| Table | A container for one class of data; one table, one environment |
+| Item | One row addressed by primary key inside a table |
+| View | A named, immutable semantic recipe (SQL, Cypher, ontology, shape, or rules) |
+| Query | One read-only analytical action; all languages enter through the same endpoint |
+| Job | A background activity (table creation, load, closure rebuild, archive, backfill, compaction) with progress and cancellation |
+
+All three query languages — SQL, Cypher, and SPARQL — share one query entry and one
+normalization pipeline. The ontology is not an add-on: it is the third projection, on equal
+footing with SQL and Cypher.
+
+## 5. Tenancy and governance
+
+Two levels of administration:
+
+- **Super Admin** creates tenants and assigns Tenant Admins. This is the only platform-level
+  operation set, and it is a closed vocabulary no tenant can name.
+- **Tenant Admin** manages roles, bindings, policies, quotas, and data inside its tenant.
+
+Authorization uses a closed tenancy vocabulary: host extensions inject resource types via
+`defineTenancyVocabulary({resourceTypes})`; the operation set is derived as
+`${type}:${verb}`. Every data-plane request is checked and appended to an audit chain that
+carries the digest of the previous entry. Hosts may inject custom policies, but the
+platform vocabulary cannot be extended by tenants.
+
+## 6. Unified AI extension
+
+The AI extension is a first-class kernel projection, not a sidecar service. It unifies
+three surfaces behind one assembly and one contract:
+
+| Surface | Direction | What it does |
+|---|---|---|
+| Ontology learning | Bottom-up | Learns candidate concepts and relations from data and proposals, gated by confidence and review |
+| Ontology grounding | Top-down | Maps logical ontology terms onto physical tables, columns, and paths |
+| Inference and Q&A planning | Both | Uses the ontology and grounded mappings to plan queries and explanations |
+
+Supporting properties:
+
+- **Provider-agnostic model boundary.** LLM and embedding calls go through a provider
+  interface. Any provider (DeepSeek, Zhipu GLM, a local model, or a user-supplied adapter)
+  can be injected; nothing in the kernel depends on a specific vendor endpoint or key.
+- **Deterministic core, model-assisted edges.** Learning and mapping are split into a
+  deterministic algebraic core and model-assisted proposal steps. The core is pure and
+  replayable; model output is always a proposal subject to a gate.
+- **Human-in-the-loop review.** Proposals move through an explicit state machine and are
+  reviewed as diffs. Approval and rejection are recorded as part of the audit chain.
+- **Two-layer authorization.** Tenant vocabulary checks (db-stack style) and policy
+  decisions (Operon style) both apply; an action needs both to succeed.
+- **Agent and skill runtime.** An agent loop runs plan → act → observe with a closed set of
+  tools; skills pass four gates (eligibility, contract, execution, evidence) before they can
+  run, and their retrieval is evidence-driven.
+
+### 6.1 Abstract persistence over NovaDB
+
+Model-facing state (agent memory, proposal journals, skill registries) is stored through a
+nine-method `StoragePort` abstraction rather than through provider-specific stores:
+
+```
+append, read, position, fold, checkpoint, fence, mirror, view, promote
+```
+
+The port has a closed error vocabulary aligned with the published Operon specification:
+`E_STORAGE_IDEMPOTENCY_CONFLICT`, `E_STORAGE_EPOCH_FENCED`,
+`E_STORAGE_POSITION_CONFLICT`, `E_STORAGE_READ_ONLY`, `E_STORAGE_SCHEMA`,
+`E_STORAGE_UNSUPPORTED`, and `E_STORAGE_NOT_FOUND`. Three NovaDB-backed implementations
+are defined — single-node, clustered over mTLS RPC, and dual-datacenter federated mirror —
+all exposing identical semantics. The write order is fixed: idempotent fold → epoch fence →
+compare-and-swap.
+
+## 7. Deployment topology
+
+Supported topologies are defined by the number of consensus groups and their placement.
+All topologies use the same public contract; no path encodes the topology.
+
+| Topology | Description |
+|---|---|
+| Single node | One process hosting control plane, data plane, and local groups; intended for development and edge |
+| Cluster | Three or more nodes; Multi-Raft groups with quorum commit and mTLS transport |
+| Federated | Two or more clusters linked by asynchronous mirroring with explicit position tracking |
+
+Container images and Helm charts are **not** supported and no installable packaging is
+published yet. The first supported distribution will be npm packages for the Node runtime.
+
+## 8. Explicit non-goals
+
+- No cross-resource atomic transactions.
+- No online OWL 2 DL tableau reasoning; DL classification is an offline job producing a
+  frozen entailment set.
+- No second commit path through external queues or object stores.
+- No silent degradation: unavailable projections return a named error with a job or cause
+  handle.
+
+## 9. Relationship to other repositories
+
+NovaDB is assembled from independently versioned packages. The governing constraint is
+that the kernel does not depend on agent-specific distribution packages; the extension
+depends on stable interface packages only. Detailed package coordinates and internal
+contract registries are maintained in the working documentation repository and are not
+duplicated here.

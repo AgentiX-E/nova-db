@@ -1,0 +1,62 @@
+{
+  "suite": "probe-v1",
+  "description": "Deterministic harness smoke probes. Not a SOTA benchmark.",
+  "items": [
+    {
+      "id": "arith-1",
+      "category": "arithmetic",
+      "prompt": "What is 17 multiplied by 23? Reply with the number only.",
+      "expect": "391",
+      "match": "numeric"
+    },
+    {
+      "id": "arith-2",
+      "category": "arithmetic",
+      "prompt": "What is 144 divided by 12? Reply with the number only.",
+      "expect": "12",
+      "match": "numeric"
+    },
+    {
+      "id": "logic-1",
+      "category": "logic",
+      "prompt": "If all bloops are razzies and all razzies are lazzies, are all bloops lazzies? Answer yes or no.",
+      "expect": "yes",
+      "match": "word"
+    },
+    {
+      "id": "json-1",
+      "category": "structured-output",
+      "prompt": "Return a JSON object with a single key \"status\" whose value is \"ok\". Output JSON only.",
+      "expect": {"status": "ok"},
+      "match": "json"
+    },
+    {
+      "id": "instruction-1",
+      "category": "instruction-following",
+      "prompt": "Reply with exactly the word PONG and nothing else.",
+      "expect": "PONG",
+      "match": "word"
+    },
+    {
+      "id": "unit-1",
+      "category": "unit-conversion",
+      "prompt": "How many centimeters are in 2.5 meters? Reply with the number only.",
+      "expect": "250",
+      "match": "numeric"
+    },
+    {
+      "id": "code-1",
+      "category": "code-reasoning",
+      "prompt": "In Python, what is the value of 2 ** 10? Reply with the number only.",
+      "expect": "1024",
+      "match": "numeric"
+    },
+    {
+      "id": "count-1",
+      "category": "character-counting",
+      "prompt": "How many letters are in the word strawberry? Reply with the number only.",
+      "expect": "10",
+      "match": "numeric"
+    }
+  ]
+}

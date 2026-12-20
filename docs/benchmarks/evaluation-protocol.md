@@ -1,0 +1,123 @@
+# Evaluation and Acceptance Protocol
+
+This protocol defines how every NovaDB capability is measured, against which public
+datasets and reference systems, with which statistics, and with which acceptance gates.
+It is written so that an independent party can reproduce every number.
+
+> **Current status: not yet executed at release scale.** The automated probe suite runs in
+> CI as a harness smoke test. No SOTA claim is made anywhere in this repository until every
+> applicable gate below is green with published evidence.
+
+## 1. Evidence discipline
+
+Three evidence tiers are kept separate and never mixed into one headline number:
+
+| Tier | Meaning | Source |
+|---|---|---|
+| Tier A | Measured in CI on the target topology with published configuration | GitHub Actions artifacts |
+| Tier B | Measured on a documented reference machine, config and dataset pinned by digest | Reproducible scripts |
+| Tier C | Literature values reported by third parties | Cited publications only |
+
+Rules:
+
+1. **No fabricated baselines.** A competitor number is either reproduced by us locally or
+   cited with its exact source, runtime, hardware, and date.
+2. **Dual-track comparison.** (A) fixed model and canonical dataset; (B) same harness across
+   providers/implementations, exchanging only the component under test.
+3. **Cost normalization.** Accuracy is reported alongside tokens, requests, latency, and
+   CNY cost. A score without its cost is not comparable to a score with one.
+4. **Anti-overfitting.** Held-out splits only; no prompt or parameter tuned on the test set;
+   hyperparameters selected on a separate dev split; any result whose dev-to-test gap
+   exceeds 5 points is flagged and re-run.
+5. **Determinism note.** Model outputs are not perfectly reproducible; the harness pins
+   model id, temperature, seed where supported, and reports confidence intervals rather
+   than single-run numbers for model-dependent tasks.
+
+## 2. Statistics
+
+- Three independent runs; the median is reported.
+- Coefficient of variation ≤ 0.05 for latency and throughput metrics.
+- Warm-up ≥ 30 iterations; ≥ 1,000 measured samples per latency point.
+- Back-to-back runs on the same machine; bootstrap 95% confidence intervals; Mann–Whitney U
+  test for regression claims.
+- Latency quantiles computed from merged raw samples (HDR histogram); never by summing
+  per-shard quantiles.
+- Answers and reference answers are compared exactly or by a pre-declared rubric; no
+  post-hoc relaxed grading.
+- Every analytical measurement also records online Δp99 and data-plane error count, so a
+  throughput gain obtained by dropping durability is visible.
+
+## 3. Functional surfaces and their tests
+
+Every functional surface has a named test method, a dataset, and a pass threshold. Local
+gates prove the implementation chain works; authoritative benchmarks provide the second
+half of the release permit.
+
+| Surface | Method | Dataset / workload | Acceptance threshold |
+|---|---|---|---|
+| StoragePort and consensus | Model-based property tests + fault injection (partition, crash, restart, stale leader) | Generated histories; real multi-process cluster over mTLS | Zero lost committed entries; zero stale-epoch writes; all named refusals exact |
+| Idempotency and fencing | Replay 1,000 duplicate deliveries and stale-epoch writes | Deterministic generator | Exactly one effective write per key; every stale write refused by code |
+| SQL compatibility | Query conformance over registered views | TPC-H-like and public SQL suites; exact result comparison | 100% of conformance queries pass with identical result multisets |
+| Cypher compatibility | Query conformance over graph views | Published graph query corpus | 100% supported-subset pass rate; unsupported forms refused by name |
+| SPARQL and ontology projection | W3C SPARQL test suite + OWL 2 DL entailment checks | Official W3C suites | Full pass on supported algebra; unsupported constructs refused by name |
+| Snapshot and archive | Snapshot/restore, cold-object readback, manifest pinning | Generated and archived datasets | Byte-identical readback; position equality after restore |
+| Multi-tenancy | Authorization matrix, audit chain verification, support-grant flow | Generated policy matrix | 100% of allow/deny matrix correct; audit chain verifies; no cross-tenant read without grant |
+| AI ontology learning | Precision/recall on candidate concepts and relations | Public ontology extraction corpora + domain held-out set | Precision and recall above the published baseline for the same model tier, measured with fixed prompts and reported with cost |
+| Ontology grounding | Mapping accuracy (F1) against gold mappings | Ontology alignment benchmark (OAEI-style) + internal gold set | Top-1 F1 at or above the best published local-alignment baseline; ambiguity abstains rather than guesses |
+| AI query planning | Execution accuracy on text-to-SQL / graph QA suites | Spider 2.0 (Snow/Lite), BIRD, and a graph QA set | Execution accuracy reported against best published numbers; no claim unless matched or beaten with cost stated |
+| Agent and skill runtime | Task success under fixed tool budget; skill lift with holdout | Public agent benchmarks (SWE-bench Verified, GAIA, BFCL v4, SkillsBench-style tasks) as applicable | Task success at or above the strongest reference with equal or lower cost; skill publication refused without measured lift |
+| Memory | Long-horizon recall accuracy | LongMemEval and LoCoMo-style dialogue memory sets | Accuracy at or above the strongest published memory system, with latency and cost reported |
+| Vector search | Recall@k vs QPS sweep | VectorDBBench-style workloads and MTEB retrieval tasks | Recall ≥ 0.95 at the reported QPS point, or Pareto-dominance stated explicitly |
+| Analytical throughput | Click-benchmark style scans and time-series ingestion | ClickBench-style query set; TSBS-style ingest | Throughput and query latency reported with CV ≤ 0.05 against named baselines |
+| Messaging | Producer/consumer latency and throughput; delivery semantics | Kafka-wire and SQS-style workloads; Jepsen-style consistency checks | No duplicate or lost message under the stated delivery contract; latency within the stated envelope |
+
+## 4. Cross-cutting quality gates
+
+| Gate | Criterion |
+|---|---|
+| G1 Documentation and lint | All documents complete and consistent; no stale identifiers; all modules pass syntax and forbidden-import checks |
+| G2 Test coverage | Unit and integration tests pass; every gated source file reaches ≥ 95% statements, branches, functions, and lines; core files target 100%; coverage is measured by V8 instrumentation, not estimated |
+| G3 Determinism | Repeated runs of every experiment produce byte-identical evidence files |
+| G4 Fault injection | Crash, partition, restart, stale leader, and mirror failure produce only named refusals or bounded recovery |
+| G5 Regression baseline | Every performance claim has a recorded baseline; any regression is either reverted or justified with a new measurement |
+| G6 Public benchmark execution | At least the applicable public benchmark suites are executed in CI with published artifacts and pinned configuration |
+| G7 Ablation | Every optional module's contribution is measured by removing it with all else fixed |
+| G8 Release artifact | Versioned packages build, install, and pass the full gate from a clean environment |
+| G9 Security | No secret in source, logs, or artifacts; dependency audit clean; least-privilege workflow permissions |
+| G10 Contract parity | Documented error codes and configuration keys equal the codes and keys exercised by tests |
+
+A release requires **all gates green**. A green local gate never substitutes for G6.
+
+## 5. Automated probe suite
+
+The repository CI includes a small deterministic probe suite (`probes.json`) that exercises
+the benchmark harness end to end: it calls the configured LLM provider, scores answers
+against fixed references, records token usage and estimated cost, and writes a
+machine-readable report artifact. The suite is a **harness smoke test**, not a SOTA
+measurement; it proves that credentials, budget accounting, scoring, and artifact upload
+work on every run.
+
+Configuration:
+
+- Model id, temperature, maximum output tokens, and item count are explicit workflow
+  inputs; defaults are pinned in the workflow.
+- Secrets are supplied only through repository or organization secrets and are never
+  printed, echoed, or written to reports.
+- Missing credentials fail the workflow with a clear message; a provider quota response
+  (HTTP 429) is recorded as a quota-exhausted status with the retry time when available.
+- The embedding provider is checked with a single probe call when its secret is present;
+  the reported vector dimension is validated against the configured value.
+
+## 6. Reporting format
+
+Every evaluation report contains:
+
+1. Commit SHA, configuration digest, dataset revision, provider and model id.
+2. Per-item results and aggregate accuracy with 95% confidence interval.
+3. Token counts (input/output) and cost in CNY, using a pinned price table.
+4. Latency distribution summary (p50, p95, p99) for online paths.
+5. Any item excluded from scoring, with the reason and the count.
+6. Reproduction command.
+
+Reports are uploaded as workflow artifacts; summaries are written to the job summary.
+Numbers from different tiers are never combined into a single figure without a label.

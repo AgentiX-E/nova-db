@@ -1,0 +1,83 @@
+name: sota-benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Path to the probe suite JSON file"
+        required: false
+        default: "docs/benchmarks/probes.json"
+      model:
+        description: "LLM model identifier served by the configured provider"
+        required: false
+        default: "deepseek-chat"
+      temperature:
+        description: "Sampling temperature (0 for deterministic scoring)"
+        required: false
+        default: "0"
+      max_items:
+        description: "Maximum probe items to run (0 means all)"
+        required: false
+        default: "0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sota-benchmarks-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  probe-suite:
+    runs-on: ubuntu-latest
+    env:
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      ZHIPU_API_KEY: ${{ secrets.ZHIPU_API_KEY }}
+      BENCH_INPUT_PRICE_CNY_PER_MTOK: "2.0"
+      BENCH_OUTPUT_PRICE_CNY_PER_MTOK: "8.0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Validate documentation gate
+        run: python3 .github/scripts/validate_docs.py
+
+      - name: Verify required credentials are configured
+        run: |
+          if [ -z "${DEEPSEEK_API_KEY}" ]; then
+            echo "DEEPSEEK_API_KEY secret is not configured for this repository" >&2
+            exit 1
+          fi
+          echo "LLM credentials present; embedding credentials $([ -n "${ZHIPU_API_KEY}" ] && echo present || echo absent)"
+
+      - name: Run deterministic probe suite
+        run: |
+          python3 .github/scripts/run_benchmark.py \
+            --suite "${SUITE_PATH}" \
+            --model "${BENCH_MODEL}" \
+            --temperature "${BENCH_TEMPERATURE}" \
+            --max-items "${BENCH_MAX_ITEMS}" \
+            --report benchmark-report.json
+        env:
+          SUITE_PATH: ${{ inputs.suite }}
+          BENCH_MODEL: ${{ inputs.model }}
+          BENCH_TEMPERATURE: ${{ inputs.temperature }}
+          BENCH_MAX_ITEMS: ${{ inputs.max_items }}
+
+      - name: Check embedding provider dimension
+        run: python3 .github/scripts/check_embedding.py
+
+      - name: Upload benchmark report
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-report
+          path: |
+            benchmark-report.json
+            embedding-report.json
+          if-no-files-found: error
+          retention-days: 30
