@@ -248,6 +248,7 @@ interface GraphIndex {
   readonly triples: readonly RdfTriple[];
   readonly byPredicate: ReadonlyMap<string, readonly RdfTriple[]>;
   readonly subjects: readonly RdfIri[];
+  readonly nodes: readonly RdfTerm[];
   readonly outgoing: ReadonlyMap<string, readonly PathEdge[]>;
   readonly incoming: ReadonlyMap<string, readonly IncomingEdge[]>;
 }
@@ -334,6 +335,67 @@ function readQuoted(text: string, start: number): { value: string; next: number 
     value += ch;
     i += 1;
   }
+}
+
+const SPARQL_PN_CHAR = /[A-Za-z0-9_-]|[^\x00-\x7f]/;
+const SPARQL_PN_START = /[A-Za-z]|[^\x00-\x7f]/;
+const SPARQL_PN_LOCAL_START = /[A-Za-z0-9_:]|[^\x00-\x7f]/;
+const SPARQL_LOCAL_ESCAPES = "_~.-!$&'()*+,;=?/#@%";
+
+function scanPrefixedName(text: string, start: number): { value: string; next: number } | null {
+  let i = start;
+  while (i < text.length && text[i] !== ':') {
+    const ch = text[i]!;
+    if (!SPARQL_PN_CHAR.test(ch) && ch !== '.') return null;
+    i += 1;
+  }
+  if (text[i] !== ':') return null;
+  const prefix = text.slice(start, i);
+  if (prefix.length > 0 && (prefix.endsWith('.') || !SPARQL_PN_START.test(prefix[0]!))) return null;
+  let j = i + 1;
+  let local = '';
+  while (j < text.length) {
+    const ch = text[j]!;
+    if (ch === '\\') {
+      const escaped = text[j + 1];
+      if (escaped === undefined || !SPARQL_LOCAL_ESCAPES.includes(escaped)) {
+        sparqlParseError('prefixed name escape', text.slice(j, j + 8));
+      }
+      local += escaped;
+      j += 2;
+      continue;
+    }
+    if (ch === '%') {
+      const hex = text.slice(j + 1, j + 3);
+      if (!/^[0-9A-Fa-f]{2}$/.test(hex)) sparqlParseError('percent escape', text.slice(j, j + 8));
+      local += `%${hex}`;
+      j += 3;
+      continue;
+    }
+    if (ch === '.') {
+      if (local.length === 0) break;
+      let look = j + 1;
+      while (text[look] === '.') look += 1;
+      const after = text[look];
+      if (
+        after === undefined ||
+        !(SPARQL_PN_CHAR.test(after) || after === ':' || after === '%' || after === '\\')
+      ) {
+        break;
+      }
+      local += '.';
+      j += 1;
+      continue;
+    }
+    if (local.length === 0) {
+      if (!SPARQL_PN_LOCAL_START.test(ch)) break;
+    } else if (!SPARQL_PN_CHAR.test(ch) && ch !== ':') {
+      break;
+    }
+    local += ch;
+    j += 1;
+  }
+  return { value: `${prefix}:${local}`, next: j };
 }
 
 function tokenize(text: string): Token[] {
@@ -451,24 +513,23 @@ function tokenize(text: string): Token[] {
       i += matched[0].length;
       continue;
     }
-    if (/[A-Za-z_]/.test(ch)) {
-      const matched = /^[A-Za-z_][A-Za-z0-9_-]*/.exec(text.slice(i))!;
-      const word = matched[0];
-      const after = i + word.length;
-      if (text[after] === ':') {
-        const local = /^[A-Za-z0-9_-]*/.exec(text.slice(after + 1))!;
-        push('pname', `${word}:${local[0]}`, i);
-        i = after + 1 + local[0].length;
-      } else {
-        push('word', word, i);
-        i = after;
+    if (/[A-Za-z_]|[^\x00-\x7f]/.test(ch)) {
+      const scanned = scanPrefixedName(text, i);
+      if (scanned !== null) {
+        push('pname', scanned.value, i);
+        i = scanned.next;
+        continue;
       }
+      const matched = /^[A-Za-z_][A-Za-z0-9_-]*/.exec(text.slice(i));
+      if (matched === null) sparqlParseError('valid query token', text.slice(i, i + 8));
+      push('word', matched[0], i);
+      i += matched[0].length;
       continue;
     }
     if (ch === ':') {
-      const local = /^[A-Za-z0-9_-]*/.exec(text.slice(i + 1))!;
-      push('pname', `:${local[0]}`, i);
-      i += 1 + local[0].length;
+      const scanned = scanPrefixedName(text, i)!;
+      push('pname', scanned.value, i);
+      i = scanned.next;
       continue;
     }
     if ('{}() .,;*+/|^-'.replace(' ', '').includes(ch)) {
@@ -524,15 +585,12 @@ function expectVar(state: ParserState): string {
 }
 
 function termIri(token: Token, prefixes: ReadonlyMap<string, string>): RdfIri {
-  if (token.kind === 'iri') return { kind: 'iri', iri: token.value };
-  if (token.kind === 'pname') {
-    const separator = token.value.indexOf(':');
-    const prefix = token.value.slice(0, separator);
-    const base = prefixes.get(prefix);
-    if (base === undefined) sparqlParseError(`declared prefix '${prefix}:'`, token.value);
-    return { kind: 'iri', iri: `${base}${token.value.slice(separator + 1)}` };
-  }
-  return sparqlParseError('IRI', tokenLabel(token));
+  if (token.kind !== 'pname') return { kind: 'iri', iri: token.value };
+  const separator = token.value.indexOf(':');
+  const prefix = token.value.slice(0, separator);
+  const base = prefixes.get(prefix);
+  if (base === undefined) sparqlParseError(`declared prefix '${prefix}:'`, token.value);
+  return { kind: 'iri', iri: `${base}${token.value.slice(separator + 1)}` };
 }
 
 function numberLiteral(lexical: string): RdfTerm {
@@ -1392,12 +1450,14 @@ function parseQuery(text: string): ParsedProgram {
   while (isWord(current(state), 'PREFIX')) {
     advance(state);
     const prefixToken = current(state);
-    if (prefixToken.kind !== 'pname') sparqlParseError('prefix declaration', tokenLabel(prefixToken));
+    if (prefixToken.kind !== 'pname' || prefixToken.value.indexOf(':') !== prefixToken.value.length - 1) {
+      sparqlParseError('prefix declaration', tokenLabel(prefixToken));
+    }
     advance(state);
     const iriToken = current(state);
     if (iriToken.kind !== 'iri') sparqlParseError('prefix IRI', tokenLabel(iriToken));
     advance(state);
-    state.prefixes.set(prefixToken.value.slice(0, prefixToken.value.indexOf(':')), iriToken.value);
+    state.prefixes.set(prefixToken.value.slice(0, -1), iriToken.value);
   }
   let parsed: ParsedQuery;
   if (isWord(current(state), 'ASK')) {
@@ -1455,13 +1515,36 @@ function buildGraph(input: readonly RdfTriple[]): GraphIndex {
   const subjects = [...subjectMap.entries()]
     .sort((a, b) => compareStrings(a[0], b[0]))
     .map((entry) => entry[1]);
-  return { triples, byPredicate, subjects, outgoing, incoming };
+  const nodeMap = new Map<string, RdfTerm>();
+  for (const triple of triples) {
+    nodeMap.set(serializeTerm(triple.subject), triple.subject);
+    nodeMap.set(serializeTerm(triple.object), triple.object);
+  }
+  const nodes = [...nodeMap.entries()]
+    .sort((a, b) => compareStrings(a[0], b[0]))
+    .map((entry) => entry[1]);
+  return { triples, byPredicate, subjects, nodes, outgoing, incoming };
 }
 
 function sortTerms(terms: readonly RdfTerm[]): RdfTerm[] {
-  const unique = new Map<string, RdfTerm>();
-  for (const term of terms) unique.set(serializeTerm(term), term);
-  return [...unique.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map((entry) => entry[1]);
+  const tagged = terms.map((term) => ({ key: serializeTerm(term), term }));
+  tagged.sort((a, b) => compareStrings(a.key, b.key));
+  return tagged.map((entry) => entry.term);
+}
+
+function pathNullable(path: ComplexPath): boolean {
+  switch (path.kind) {
+    case 'iri':
+    case 'reverse-iri':
+    case 'negated':
+      return false;
+    case 'alt':
+      return path.items.some((item) => pathNullable(item));
+    case 'seq':
+      return path.items.every((item) => pathNullable(item));
+    case 'mod':
+      return path.mod === '?' || path.mod === '*';
+  }
 }
 
 function accountPathStep(node: RdfTerm, ctx: EvalContext): void {
@@ -1560,26 +1643,24 @@ function evalComplexPath(start: RdfTerm, path: ComplexPath, ctx: EvalContext): R
       return currentTerms;
     }
     case 'mod': {
-      if (path.mod === '?') {
-        return sortTerms([start, ...evalComplexPath(start, path.inner, ctx)]);
-      }
-      const plusPath: PathMod = { kind: 'mod', mod: '+', inner: path.inner };
       const results: RdfTerm[] = [];
-      const resultKeys = new Set<string>();
+      const seen = new Set<string>();
       const queue: RdfTerm[] = [start];
-      for (;;) {
-        const node = queue.shift();
-        if (node === undefined) break;
+      if (path.mod === '*' || path.mod === '?') {
+        seen.add(serializeTerm(start));
+        results.push(start);
+      }
+      while (queue.length > 0) {
+        const node = queue.shift()!;
         for (const reached of evalComplexPath(node, path.inner, ctx)) {
           const key = serializeTerm(reached);
-          if (!resultKeys.has(key)) {
-            resultKeys.add(key);
-            results.push(reached);
-            queue.push(reached);
-          }
+          if (seen.has(key)) continue;
+          seen.add(key);
+          results.push(reached);
+          queue.push(reached);
         }
+        if (path.mod === '?') break;
       }
-      if (path.mod === '*') return sortTerms([start, ...results]);
       return sortTerms(results);
     }
   }
@@ -1645,31 +1726,34 @@ function joinComplexTriple(
   object: ObjectTerm,
   ctx: EvalContext,
 ): Binding[] {
-  const out: Binding[] = [];
-  for (const binding of solutions) {
-    const starts: { readonly start: RdfTerm; readonly base: Binding }[] = [];
+  const starts: { readonly start: RdfTerm; readonly binding: Binding }[] = [];
+  const seenStarts = new Set<string>();
+  const addStart = (term: RdfTerm): void => {
+    const key = serializeTerm(term);
+    if (seenStarts.has(key)) return;
+    seenStarts.add(key);
     if (subject.kind === 'var') {
-      const bound = binding.get(subject.name);
-      if (bound === undefined) {
-        for (const start of ctx.graph.subjects) {
-          const base = new Map(binding);
-          base.set(subject.name, start);
-          starts.push({ start, base });
-        }
-      } else if (bound.kind === 'iri') {
-        starts.push({ start: bound, base: binding });
-      }
+      const binding: Binding = new Map();
+      binding.set(subject.name, term);
+      starts.push({ start: term, binding });
     } else {
-      starts.push({ start: subject, base: binding });
+      starts.push({ start: term, binding: new Map() });
     }
-    for (const candidate of starts) {
-      for (const end of evalComplexPath(candidate.start, path, ctx)) {
-        const bound = bindTerm(object, end, candidate.base);
-        if (bound !== null) out.push(bound);
-      }
+  };
+  if (subject.kind === 'var') {
+    for (const node of ctx.graph.nodes) addStart(node);
+    if (pathNullable(path) && object.kind !== 'var') addStart(object);
+  } else {
+    addStart(subject);
+  }
+  const matched: Binding[] = [];
+  for (const candidate of starts) {
+    for (const end of evalComplexPath(candidate.start, path, ctx)) {
+      const bound = bindTerm(object, end, candidate.binding);
+      if (bound !== null) matched.push(bound);
     }
   }
-  return out;
+  return joinSolutionSets(solutions, matched);
 }
 
 function joinTriple(
@@ -1926,15 +2010,40 @@ function minusCompatible(left: Binding, right: Binding): boolean {
   return shared;
 }
 
+function joinSolutionSets(
+  left: readonly ReadonlyMap<string, RdfTerm>[],
+  right: readonly ReadonlyMap<string, RdfTerm>[],
+): Binding[] {
+  const out: Binding[] = [];
+  for (const l of left) {
+    for (const r of right) {
+      let compatible = true;
+      for (const [name, value] of r) {
+        const existing = l.get(name);
+        if (existing !== undefined && !termEquals(existing, value)) {
+          compatible = false;
+          break;
+        }
+      }
+      if (!compatible) continue;
+      const merged = new Map(l);
+      for (const [name, value] of r) merged.set(name, value);
+      out.push(merged);
+    }
+  }
+  return out;
+}
+
 function evaluateGroup(group: PatternGroup, initial: readonly Binding[], ctx: EvalContext): Binding[] {
   let solutions: Binding[] = [...initial];
+  const filters: ValueExpr[] = [];
   for (const element of group.elements) {
     switch (element.kind) {
       case 'triple':
         solutions = joinTriple(solutions, element.subject, element.path, element.object, ctx);
         break;
       case 'filter':
-        solutions = solutions.filter((solution) => evalExpr(element.expr, solution, ctx));
+        filters.push(element.expr);
         break;
       case 'bind': {
         const out: Binding[] = [];
@@ -1981,53 +2090,32 @@ function evaluateGroup(group: PatternGroup, initial: readonly Binding[], ctx: Ev
         break;
       }
       case 'optional': {
+        const right = evaluateGroup(element.group, [new Map()], ctx);
         const out: Binding[] = [];
         for (const solution of solutions) {
-          const extended = evaluateGroup(element.group, [solution], ctx);
-          if (extended.length === 0) out.push(solution);
-          else out.push(...extended);
+          const matches = joinSolutionSets([solution], right);
+          if (matches.length === 0) out.push(solution);
+          else out.push(...matches);
         }
         solutions = out;
         break;
       }
       case 'union': {
-        const out: Binding[] = [];
-        for (const solution of solutions) {
-          for (const branch of element.branches) {
-            out.push(...evaluateGroup(branch, [solution], ctx));
-          }
+        const branches: Binding[] = [];
+        for (const branch of element.branches) {
+          branches.push(...evaluateGroup(branch, [new Map()], ctx));
         }
-        solutions = out;
+        solutions = joinSolutionSets(solutions, branches);
         break;
       }
       case 'group': {
-        const out: Binding[] = [];
-        for (const solution of solutions) {
-          out.push(...evaluateGroup(element.group, [solution], ctx));
-        }
-        solutions = out;
+        const nested = evaluateGroup(element.group, [new Map()], ctx);
+        solutions = joinSolutionSets(solutions, nested);
         break;
       }
       case 'subquery': {
         const projected = selectSolutions(element.query, ctx);
-        const out: Binding[] = [];
-        for (const left of solutions) {
-          for (const right of projected) {
-            let compatible = true;
-            for (const [name, value] of right) {
-              const existing = left.get(name);
-              if (existing !== undefined && !termEquals(existing, value)) {
-                compatible = false;
-                break;
-              }
-            }
-            if (!compatible) continue;
-            const merged = new Map(left);
-            for (const [name, value] of right) merged.set(name, value);
-            out.push(merged);
-          }
-        }
-        solutions = out;
+        solutions = joinSolutionSets(solutions, projected);
         break;
       }
       case 'service': {
@@ -2060,32 +2148,79 @@ function evaluateGroup(group: PatternGroup, initial: readonly Binding[], ctx: Ev
         if (!ctx.anchors.some((anchor) => anchor.fetchSnapshotDigest === slice.anchor.fetchSnapshotDigest)) {
           ctx.anchors.push(slice.anchor);
         }
-        const joined: Binding[] = [];
-        for (const left of solutions) {
-          for (const right of slice.bindings) {
-            let compatible = true;
-            for (const [name, value] of right) {
-              const existing = left.get(name);
-              if (existing !== undefined && !termEquals(existing, value)) {
-                compatible = false;
-                break;
-              }
-            }
-            if (!compatible) continue;
-            const merged = new Map(left);
-            for (const [name, value] of right) merged.set(name, value);
-            joined.push(merged);
-          }
-        }
-        solutions = joined;
+        solutions = joinSolutionSets(solutions, slice.bindings);
         break;
       }
     }
+  }
+  if (filters.length > 0) {
+    solutions = solutions.filter((solution) => filters.every((expr) => evalExpr(expr, solution, ctx)));
   }
   return solutions;
 }
 
 type AggregateItem = Extract<ProjectionItem, { readonly kind: 'aggregate' }>;
+
+interface ExactNumber {
+  readonly units: bigint;
+  readonly scale: number;
+  readonly integer: boolean;
+}
+
+function parseExactNumber(term: RdfTerm): ExactNumber | null {
+  if (term.kind !== 'literal' || term.language !== null || term.datatype === null) return null;
+  if (numericValue(term) === null) return null;
+  if (term.datatype === `${XSD_NAMESPACE}double` || term.datatype === `${XSD_NAMESPACE}float`) return null;
+  const match = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(term.value);
+  if (match === null) return null;
+  const sign = match[1] === '-' ? -1n : 1n;
+  const fraction = match[3] ?? '';
+  const units = sign * BigInt(`${match[2]}${fraction}`);
+  const integer = fraction.length === 0 && term.datatype !== `${XSD_NAMESPACE}decimal`;
+  return { units, scale: fraction.length, integer };
+}
+
+function formatScaledDecimal(total: bigint, scale: number): string {
+  if (scale === 0) return total.toString();
+  const negative = total < 0n;
+  const absolute = negative ? -total : total;
+  const raw = absolute.toString().padStart(scale + 1, '0');
+  const whole = raw.slice(0, raw.length - scale);
+  const fraction = raw.slice(raw.length - scale).replace(/0+$/, '');
+  const body = fraction.length === 0 ? whole : `${whole}.${fraction}`;
+  return negative && body !== '0' ? `-${body}` : body;
+}
+
+function sumTerms(terms: readonly RdfTerm[]): RdfTerm {
+  const parsed = terms.map(parseExactNumber);
+  if (parsed.every((entry) => entry !== null)) {
+    const entries = parsed as ExactNumber[];
+    const maxScale = entries.reduce((maximum, entry) => Math.max(maximum, entry.scale), 0);
+    let total = 0n;
+    let allInteger = entries.length > 0;
+    for (const entry of entries) {
+      if (entry.scale < maxScale) total += entry.units * 10n ** BigInt(maxScale - entry.scale);
+      else total += entry.units;
+      if (!entry.integer) allInteger = false;
+    }
+    if (allInteger) {
+      return { kind: 'literal', value: total.toString(), datatype: `${XSD_NAMESPACE}integer`, language: null };
+    }
+    return {
+      kind: 'literal',
+      value: formatScaledDecimal(total, maxScale),
+      datatype: `${XSD_NAMESPACE}decimal`,
+      language: null,
+    };
+  }
+  const numbers: number[] = [];
+  for (const term of terms) {
+    const numeric = numericValue(term);
+    if (numeric !== null) numbers.push(numeric);
+  }
+  const total = numbers.reduce((sum, value) => sum + value, 0);
+  return { kind: 'literal', value: String(total), datatype: `${XSD_NAMESPACE}decimal`, language: null };
+}
 
 function aggregateValue(item: AggregateItem, members: readonly Binding[]): RdfTerm | undefined {
   if (item.fn === 'COUNT') {
@@ -2111,10 +2246,7 @@ function aggregateValue(item: AggregateItem, members: readonly Binding[]): RdfTe
     const numeric = numericValue(term);
     if (numeric !== null) numbers.push(numeric);
   }
-  if (item.fn === 'SUM') {
-    const total = numbers.reduce((sum, value) => sum + value, 0);
-    return { kind: 'literal', value: String(total), datatype: `${XSD_NAMESPACE}decimal`, language: null };
-  }
+  if (item.fn === 'SUM') return sumTerms(terms);
   if (numbers.length === 0) return undefined;
   const average = numbers.reduce((sum, value) => sum + value, 0) / numbers.length;
   return { kind: 'literal', value: String(average), datatype: `${XSD_NAMESPACE}decimal`, language: null };

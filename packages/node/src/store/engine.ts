@@ -53,6 +53,7 @@ import {
 } from './query.ts';
 import type { SparqlServiceRequest } from './sparql.ts';
 import { ontologyDigest, parseNTriples, parseStoredTriples, serializeTriple, type RdfTriple } from './ontology.ts';
+import { parseTurtle } from './turtle.ts';
 import {
   DELEGABLE_OPERATIONS,
   RESERVED_ROLES,
@@ -2362,16 +2363,18 @@ export class Engine {
     if (typeof encodingTag !== 'string' || encodingTag.length === 0) {
       throw new NovaError('E_VALIDATION_FAILED', 'encodingTag must be a non-empty string');
     }
-    if (encodingTag !== 'nt') {
-      throw new NovaError('BAD_CODEC', `encodingTag ${encodingTag} is not supported; only nt is accepted`, {
-        encodingTag,
-      });
+    if (encodingTag !== 'nt' && encodingTag !== 'ttl') {
+      throw new NovaError(
+        'BAD_CODEC',
+        `encodingTag ${encodingTag} is not supported; accepted tags are nt and ttl`,
+        { encodingTag },
+      );
     }
     const content = spec.content;
     if (typeof content !== 'string' || content.length === 0) {
       throw new NovaError('E_VALIDATION_FAILED', 'content must be a non-empty string');
     }
-    const triples = parseNTriples(content);
+    const triples = encodingTag === 'ttl' ? parseTurtle(content) : parseNTriples(content);
     const digest = ontologyDigest(triples);
     const serialized = triples.map((triple) => serializeTriple(triple));
     return this.#commit(idem, (lsn) => {

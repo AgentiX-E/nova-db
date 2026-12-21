@@ -285,8 +285,9 @@ The SQL subset accepts `SELECT *`, column lists, `COUNT(*)`, a conjunction of
 `field op literal` predicates bound with `$name` parameters, and `LIMIT`. Cypher accepts
 `MATCH (n) [WHERE ...] RETURN n|* [LIMIT k]`. Both return the full watermarked response
 (rows, nextCursor, operators, algebraCoverage, snapshot, verdict, boundary). Load an ontology
-graph as a durable job and query it with the local SPARQL SELECT algebra, or run local vector
-`nearest` search over an item field:
+graph as a durable job (`encodingTag: "nt"` for N-Triples or `"ttl"` for Turtle 1.1; blank
+nodes and RDF collections are refused by name) and query it with the local SPARQL SELECT
+algebra, or run local vector `nearest` search over an item field:
 
 ```bash
 curl -s -X POST http://127.0.0.1:8080/jobs \
@@ -310,7 +311,10 @@ blocks (single and multi-variable, `UNDEF`), `MINUS`, aggregates with `GROUP BY`
 inverse and negated property paths (`/`, `|`, `+`, `*`, `?`, `^`, `!`, parentheses),
 subqueries, `DISTINCT`/`REDUCED`, `ORDER BY`, `LIMIT`/`OFFSET`, `IN`/`NOT IN`,
 `EXISTS`/`NOT EXISTS`, predicate/object lists, `@lang` matching, `ASK`, and `SERVICE` /
-`SERVICE SILENT` federation; update statements are refused with named 422 errors.
+`SERVICE SILENT` federation; `FILTER` runs at the end of its group, `UNION`/`OPTIONAL`/
+nested groups join independent solution sets, integer and decimal `SUM` is exact, property
+paths keep multiset duplicates, and prefixed names accept `PN_LOCAL` escapes, percent
+encoding and internal dots. Update statements are refused with named 422 errors.
 
 Remote `SERVICE` endpoints must be listed in the `federation` configuration block. Each
 fetch sends only `accept`, `authorization` (when `federation.authToken` is set),

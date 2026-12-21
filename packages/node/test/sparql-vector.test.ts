@@ -269,7 +269,7 @@ test('ONTOLOGY_LOAD jobs validate inputs, persist across restart and fence idemp
     for (const encodingTag of [undefined, 5, '']) {
       assertProblem(await loadOntology(ts, { ...base, encodingTag }), 400, 'E_VALIDATION_FAILED');
     }
-    for (const encodingTag of ['ttl', 'xml']) {
+    for (const encodingTag of ['xml', 'trig']) {
       assertProblem(await loadOntology(ts, { ...base, encodingTag }), 400, 'BAD_CODEC');
     }
     for (const content of [undefined, 5, '']) {

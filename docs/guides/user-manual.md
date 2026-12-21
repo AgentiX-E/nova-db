@@ -150,7 +150,7 @@ Errors use `application/problem+json`:
 | `E_ROLE_RESERVED` | 409 | Attempt to overwrite or delete a reserved role |
 | `E_AUDIT_WRITER_ESCAPE` | 403 | Tenant caller requested the platform audit chain |
 | `E_MANIFEST_NOT_FOUND` | 404 | Frozen manifest id does not exist |
-| `E_SEMANTIC_UNSUPPORTED` | 422 | Language, operator or vector intent outside the core profile (including SPARQL `SERVICE ?var` endpoints) |
+| `E_SEMANTIC_UNSUPPORTED` | 422 | Language, operator or vector intent outside the core profile (including SPARQL `SERVICE ?var` endpoints and Turtle blank nodes or RDF collections) |
 | `SPARQL_PARSE_ERROR` | 422 | Malformed SPARQL text, term, escape, prefix or projection; `context` carries `expected` and `got` |
 | `SPARQL_PATH_BUDGET_EXCEEDED` | 422 | Property path exceeded `maxPathSteps`; `context` carries `budget` and `steps` |
 | `SERVICE_IRI_NOT_ALLOWED` | 422 | SPARQL `SERVICE` endpoint is malformed or not in `federation.allow`; `context.allowKey` is the endpoint IRI |
@@ -163,7 +163,7 @@ Errors use `application/problem+json`:
 | `SERVICE_QUOTA_EXCEEDED` | 429 | Sliding one-minute `federation.quotaPerMinute` window is exhausted; `Retry-After` and `context.retryAfterSeconds` are present |
 | `SPARQL_POISON_GRAPH` | 422 | Property path visited more than 1024 distinct nodes, or a remote `SERVICE` slice exceeded `federation.maxPathNodes` bindings |
 | `WRITE_STATEMENT_REJECTED` | 422 | SPARQL update statement (`INSERT`, `DELETE`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD`) sent to the read-only query endpoint |
-| `BAD_CODEC` | 400 | `ONTOLOGY_LOAD` requested an unsupported `encodingTag`; only `nt` is accepted |
+| `BAD_CODEC` | 400 | `ONTOLOGY_LOAD` requested an unsupported `encodingTag`; accepted tags are `nt` and `ttl` |
 | `E_STALE_RULESET` | 409 | `assess` pinned a `closureEpoch` older than the stored rule set; `context.publishedClosureEpoch` is current |
 | `ONTOLOGY_INCONSISTENT` | 422 | Closure derived a node typed as two disjoint classes; `context.disjointPair` names the pair |
 | `ONTOLOGY_CLOSURE_BUDGET_EXCEEDED` | 422 | Saturation exceeded `maxIterations` or `maxFacts`; `context` carries `iterations`, `facts` and `budget` |
@@ -240,7 +240,7 @@ a conjunction of `field op literal` predicates (`=`, `!=`, `<`, `<=`, `>`, `>=`,
 `lang: "sparql"` evaluates a read-only SPARQL 1.1 query profile over the ontology graphs of
 the tenant (all loaded rule sets, or one via `ruleSetId`): basic graph patterns with `PREFIX`,
 `a`, typed literals `"..."^^<iri>`, language tags and signed numeric literals; `OPTIONAL`;
-`{ ... } UNION { ... }`; `FILTER`; `BIND (<value expression> AS ?var)` where the variable is
+`{ ... } UNION { ... }`; `FILTER` evaluated once at the end of its group over the complete group solutions; `BIND (<value expression> AS ?var)` where the variable is
 fresh in the group (bindings that already name it are parse errors) and the expression covers
 arithmetic (`+`, `-`, `*`, `/`, unary `-`/`+`, integer/decimal promotion, division by zero as
 an unbound result), comparison (`=`, `!=`, `<`, `<=`, `>`, `>=`), logical `&&`/`||`/`!`,
@@ -248,12 +248,20 @@ an unbound result), comparison (`=`, `!=`, `<`, `<=`, `>`, `>=`), logical `&&`/`
 `COALESCE`, `ISIRI` and `ISLITERAL`; inline data `VALUES ?v { ... }` and
 `VALUES (?a ?b) { (...) ... }` with `UNDEF`, arity checks and empty tables; `MINUS` with the
 SPARQL disjoint-domain rule (a solution is removed only when it is compatible with a right
-solution and shares at least one variable); aggregate projection (`COUNT`, `SUM`, `AVG`,
+solution and shares at least one variable); `OPTIONAL`, `UNION` branches, braced groups,
+subqueries and `SERVICE` slices are evaluated independently from the empty binding and joined
+by compatible shared variables; aggregate projection (`COUNT`, `SUM`, `AVG`,
 `MIN`, `MAX` with `GROUP BY`) and aggregate `ORDER BY` expressions restricted to grouped or
-projected variables; forward, inverse and negated property paths (`/`, `|`, `+`, `*`, `?`,
+projected variables, where integer and decimal `SUM` is computed exactly with scaled BigInt
+arithmetic and only falls back to binary floating point when a `double` or `float` term is
+present; forward, inverse and negated property paths (`/`, `|`, `+`, `*`, `?`,
 `^`, `!` with forward/reverse property sets, parentheses, where `^` inverts sequences,
 alternatives, modifiers and negated sets and all forms share one step and poison-node
-budget); braced subqueries (`{ SELECT ... }`); `DISTINCT`/`REDUCED` deduplicated on the
+budget), preserving SPARQL multiset duplicates for sequence and alternative paths while
+`*` and `?` deduplicate cyclic zero-length expansions and include every graph node plus a
+nullable path's constant object as a start point; prefixed names accept the full
+`PN_LOCAL` grammar including `\` local escapes, `%XX` percent escapes, internal dots and
+Unicode; braced subqueries (`{ SELECT ... }`); `DISTINCT`/`REDUCED` deduplicated on the
 projection key; `ORDER BY` with multiple ascending/descending keys and SPARQL term order
 (unbound < IRI < literal, numeric literals by value, then lexical and serialized tie-breaks);
 `LIMIT`/`OFFSET` slices in either order at most once each; `IN`/`NOT IN` with SPARQL
@@ -545,8 +553,13 @@ platform token or `principal:secret`, which binds the bearer secret to that prin
 
 The current single-node build implements the following job kinds durably:
 `CREATE_TABLE`, `CREATE_INDEX`, `DROP_INDEX`, `ANALYTICS_BACKFILL` and `ONTOLOGY_LOAD`.
-`ONTOLOGY_LOAD` accepts `ruleSetId`, optional `shapeId`, `encodingTag: "nt"` and non-empty
-N-Triples `content` (IRIs, literals with escapes, language tags, datatypes and `#` comments);
+`ONTOLOGY_LOAD` accepts `ruleSetId`, optional `shapeId`, `encodingTag: "nt"` or `"ttl"`
+and non-empty `content`; `nt` parses N-Triples and `ttl` parses Turtle 1.1 (IRIs, prefixed
+names with full local escapes and percent encoding, string escapes, language tags, typed,
+numeric and boolean literals, `@prefix`/`@base` and case-insensitive `PREFIX`/`BASE`
+directives, predicate and object lists, comments), while Turtle blank nodes and collections
+are refused by name with `422 E_SEMANTIC_UNSUPPORTED` (`feature: RDF_BLANK_NODE` or
+`RDF_COLLECTION`) because the ontology model stores IRI terms only;
 it validates and parses the document, stores an immutable ontology record with a monotonic
 `closureEpoch`, a deterministic `sha256:` content digest and the normalized triple list via a
 WAL mutation that is replayed on restart, and returns `ruleSetId`, `shapeId`, `closureEpoch`,

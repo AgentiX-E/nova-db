@@ -293,13 +293,13 @@ test('negated property sets traverse forward and reverse predicates under the sh
   const both = run('SELECT ?n WHERE { <urn:a> !(<urn:p1>|^<urn:q>) ?n } ORDER BY ?n', NEGATED_DATA);
   assert.deepEqual(column(both, '?n'), ['<urn:T>', '<urn:c>', '<urn:d>', '<urn:e>']);
   const anyDirection = run('SELECT ?n WHERE { <urn:a> !() ?n } ORDER BY ?n', NEGATED_DATA);
-  assert.deepEqual(column(anyDirection, '?n'), ['<urn:T>', '<urn:b>', '<urn:c>', '<urn:d>', '<urn:e>']);
+  assert.deepEqual(column(anyDirection, '?n'), ['<urn:T>', '<urn:b>', '<urn:c>', '<urn:c>', '<urn:d>', '<urn:e>']);
   assert.ok(both.operators.includes('INVERSE_PATH'));
 
   const inverted = run('SELECT ?s WHERE { <urn:a> ^(!<urn:p1>) ?s } ORDER BY ?s', NEGATED_DATA);
   assert.deepEqual(column(inverted, '?s'), ['<urn:c>', '<urn:e>']);
   const alt = run('SELECT ?o WHERE { <urn:a> !<urn:p1>|<urn:r> ?o } ORDER BY ?o', NEGATED_DATA);
-  assert.deepEqual(column(alt, '?o'), ['<urn:T>', '<urn:c>', '<urn:d>']);
+  assert.deepEqual(column(alt, '?o'), ['<urn:T>', '<urn:c>', '<urn:d>', '<urn:d>']);
   const variableStart = run('SELECT ?s WHERE { ?s !<urn:p1> ?o } ORDER BY ?s', NEGATED_DATA);
   assert.deepEqual(column(variableStart, '?s'), [
     '<urn:a>',
@@ -488,4 +488,78 @@ test('SERVICE failure slices without details surface the named federation error'
     'FEDERATED_SILENT_REJECTED',
   );
   assert.equal(silent.context?.degraded, true);
+  const variableEndpoint = expectError(
+    () => run('SELECT ?s WHERE { SERVICE ?endpoint { ?s ?p ?o } }'),
+    'E_SEMANTIC_UNSUPPORTED',
+  );
+  assert.equal(variableEndpoint.context?.feature, 'SERVICE_ENDPOINT_VARIABLE');
+  expectParseError('SELECT ?s WHERE { SERVICE "urn:x" { ?s ?p ?o } }');
+});
+
+test('W3C-derived semantics keep scoping, multiset paths and exact decimal sums', () => {
+  const numeric = graph([
+    `<urn:s> <urn:v> "5.5"^^<${XSD}decimal> .`,
+    `<urn:s> <urn:v> "5.6"^^<${XSD}decimal> .`,
+    `<urn:t> <urn:v> "-1.5"^^<${XSD}decimal> .`,
+    `<urn:t> <urn:v> "0.25"^^<${XSD}decimal> .`,
+  ]);
+  const positive = run('SELECT (SUM(?v) AS ?s) WHERE { <urn:s> <urn:v> ?v }', numeric);
+  assert.deepEqual(positive.rows, [{ '?s': 11.1 }]);
+  const negative = run('SELECT (SUM(?v) AS ?s) WHERE { <urn:t> <urn:v> ?v }', numeric);
+  assert.deepEqual(negative.rows, [{ '?s': -1.25 }]);
+  const cancelling = run(
+    `SELECT (SUM(?v) AS ?s) WHERE { VALUES ?v { "0.5"^^<${XSD}decimal> "-0.5"^^<${XSD}decimal> } }`,
+    numeric,
+  );
+  assert.deepEqual(cancelling.rows, [{ '?s': 0 }]);
+
+  const scopeData = graph([`<urn:s> <urn:p> "2"^^<${XSD}integer> .`]);
+  const lateFilter = run(
+    'SELECT ?s ?z WHERE { ?s <urn:p> ?o . FILTER(?z = 3) BIND(?o + 1 AS ?z) }',
+    scopeData,
+  );
+  assert.deepEqual(lateFilter.rows, [{ '?s': '<urn:s>', '?z': 3 }]);
+  const branchBind = run(
+    'SELECT ?z WHERE { <urn:s> <urn:p> ?o . { BIND(1 AS ?z) } UNION { BIND(2 AS ?z) } }',
+    scopeData,
+  );
+  assert.deepEqual(column(branchBind, '?z').sort(), [1, 2]);
+  const innerScope = run(
+    'SELECT ?s WHERE { BIND(4 AS ?z) { ?s <urn:p> ?v . FILTER(?v = ?z) } }',
+    scopeData,
+  );
+  assert.deepEqual(innerScope.rows, []);
+
+  const paths = graph([`<urn:b> <urn:p> <urn:a> .`]);
+  const nullableObject = run('SELECT ?s WHERE { ?s <urn:p>* <urn:a> } ORDER BY ?s', paths);
+  assert.deepEqual(column(nullableObject, '?s'), ['<urn:a>', '<urn:b>']);
+  const nullableAlt = run('SELECT ?s WHERE { ?s (<urn:p>|<urn:q>?) <urn:a> } ORDER BY ?s', paths);
+  assert.deepEqual(column(nullableAlt, '?s'), ['<urn:a>', '<urn:b>']);
+  const nullableSeq = run('SELECT ?s WHERE { ?s (<urn:p>?/<urn:q>?) <urn:a> } ORDER BY ?s', paths);
+  assert.deepEqual(column(nullableSeq, '?s'), ['<urn:a>', '<urn:b>']);
+  const orphanValue = run(
+    'SELECT ?v WHERE { VALUES ?v { 1 } ?v <urn:p>? ?v }',
+    graph([`<urn:x> <urn:y> <urn:z> .`]),
+  );
+  assert.deepEqual(orphanValue.rows, []);
+
+  const prefixed = graph([
+    `<urn:ex/a.b> <urn:ex/p> <urn:ex/o> .`,
+    `<urn:ex/lat%2Dlong> <urn:ex/p> <urn:ex/o> .`,
+    `<urn:ex/x..y> <urn:ex/p> <urn:ex/o> .`,
+    `<urn:ex/slash/x> <urn:ex/p> <urn:ex/o> .`,
+    `<urn:ex/plus+1> <urn:ex/p> <urn:ex/o> .`,
+    `<urn:s> <urn:p> <urn:ex/foo> .`,
+  ]);
+  const pnames: readonly string[] = ['ex:a\\.b', 'ex:lat%2Dlong', 'ex:x..y', 'ex:slash\\/x', 'ex:plus\\+1'];
+  for (const pname of pnames) {
+    const result = run(`PREFIX ex: <urn:ex/> SELECT ?o WHERE { ${pname} ex:p ?o }`, prefixed);
+    assert.deepEqual(column(result, '?o'), ['<urn:ex/o>'], pname);
+  }
+  const trailingDot = run('PREFIX ex: <urn:ex/> SELECT ?s WHERE { ?s <urn:p> ex:foo. }', prefixed);
+  assert.deepEqual(column(trailingDot, '?s'), ['<urn:s>']);
+  expectParseError('PREFIX ex: <urn:ex/> SELECT ?s WHERE { ?s ex:p ex:bad\\x }', prefixed);
+  expectParseError('PREFIX ex: <urn:ex/> SELECT ?s WHERE { ?s ex:p ex:bad%zz }', prefixed);
+  expectParseError('PREFIX ex: <urn:ex/> SELECT ?s WHERE { ?s ex:p ex:bad\\', prefixed);
+  expectParseError('PREFIX ex: <urn:ex/> SELECT ?s WHERE { ?s ex:p ex:.foo }', prefixed);
 });
