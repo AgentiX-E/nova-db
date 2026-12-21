@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import type {
   AiEmbeddingCapabilities,
   AiEmbeddingResponse,
@@ -33,6 +34,12 @@ import {
   type NormalizedLlmMessage,
   type NormalizedLlmRequest,
 } from './llm.ts';
+import {
+  AI_STATE_FILENAME,
+  AI_STATE_VERSION,
+  AiStateStore,
+  stateCorrupt,
+} from './state.ts';
 import {
   EMBEDDING_TOKEN,
   EMBEDDING_TOKEN_ALIAS,
@@ -99,6 +106,11 @@ const FORBIDDEN_HEADERS = new Set([
 
 function bad(detail: string): NovaError {
   return new NovaError('E_AI_BAD_REQUEST', detail);
+}
+
+function restoreFailure(section: string, index: number, error: unknown): NovaError {
+  const message = String(error).replace(/^NovaError:\s+/, '');
+  return stateCorrupt(`${section}[${index}]: ${message}`);
 }
 
 function asRecord(value: unknown, what: string): Record<string, unknown> {
@@ -582,6 +594,28 @@ function shippingLlmRetry(config: UserConfig) {
   };
 }
 
+interface PersistedLlmRegistration {
+  readonly id: string;
+  readonly kind: string;
+  readonly baseUrl: string;
+  readonly model: string;
+  readonly reasoningStyle: LlmReasoningStyle;
+  readonly timeoutMs: number;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly apiKeyRef: string | null;
+  readonly priority: number;
+}
+
+interface PersistedEmbeddingRegistration {
+  readonly id: string;
+  readonly kind: 'http' | 'local-hash';
+  readonly baseUrl?: string;
+  readonly model?: string;
+  readonly apiKeyRef?: string;
+  readonly dimensions?: number;
+  readonly priority: number;
+}
+
 /** Product AI extension plane: providers, routing, budgets, cache and HTTP use cases. */
 export class AiPlane {
   readonly #config: UserConfig;
@@ -589,14 +623,72 @@ export class AiPlane {
   readonly #ledger: AiUsageLedger;
   readonly #cache: EmbeddingCache;
   readonly #credentialResolver: CredentialResolver;
+  readonly #store: AiStateStore;
+  readonly #persistedLlm: PersistedLlmRegistration[] = [];
+  readonly #persistedEmbedding: PersistedEmbeddingRegistration[] = [];
 
   constructor(config: UserConfig, options: AiPlaneOptions = {}) {
     this.#config = config;
     this.#ledger = new AiUsageLedger(config.ai.budget);
     this.#cache = new EmbeddingCache(config.ai.embedding.cache.maxEntries);
     this.#credentialResolver = options.credentialResolver ?? defaultCredentialResolver;
+    this.#store = new AiStateStore({
+      enabled: config.ai.persistence.enabled,
+      path: join(config.dataDir, AI_STATE_FILENAME),
+    });
     this.#registerInitialLlm(config.llm, options.llmProvider);
     this.#registerInitialEmbedding(config.embedding, options.embeddingProvider);
+    this.#restoreState();
+  }
+
+  #restoreState(): void {
+    const loaded = this.#store.load();
+    if (loaded === null) return;
+    this.#ledger.restoreState(loaded.ledger);
+    this.#cache.restoreState(loaded.cache);
+    this.#restoreLlmRegistrations(loaded.providers.llm);
+    this.#restoreEmbeddingRegistrations(loaded.providers.embedding);
+  }
+
+  #restoreLlmRegistrations(entries: readonly unknown[]): void {
+    const configured = new Set(
+      this.#registry.candidates(LLM_TOKEN).map((candidate) => candidate.id),
+    );
+    for (const [index, raw] of entries.entries()) {
+      if (isPlainObject(raw) && typeof raw.id === 'string' && configured.has(raw.id)) continue;
+      let applied: { readonly provider: Readonly<Record<string, unknown>>; readonly persisted: PersistedLlmRegistration };
+      try {
+        applied = this.#applyLlmRegistration(raw);
+      } catch (error) {
+        throw restoreFailure('providers.llm', index, error);
+      }
+      this.#persistedLlm.push(applied.persisted);
+    }
+  }
+
+  #restoreEmbeddingRegistrations(entries: readonly unknown[]): void {
+    const configured = new Set(
+      this.#registry.candidates(EMBEDDING_TOKEN).map((candidate) => candidate.id),
+    );
+    for (const [index, raw] of entries.entries()) {
+      if (isPlainObject(raw) && typeof raw.id === 'string' && configured.has(raw.id)) continue;
+      let applied: { readonly provider: Readonly<Record<string, unknown>>; readonly persisted: PersistedEmbeddingRegistration };
+      try {
+        applied = this.#applyEmbeddingRegistration(raw);
+      } catch (error) {
+        throw restoreFailure('providers.embedding', index, error);
+      }
+      this.#persistedEmbedding.push(applied.persisted);
+    }
+  }
+
+  #persist(): void {
+    this.#store.save({
+      version: AI_STATE_VERSION,
+      ledger: this.#ledger.exportState(),
+      cache: this.#cache.exportState(),
+      providers: { llm: this.#persistedLlm, embedding: this.#persistedEmbedding },
+    });
   }
 
   #registerInitialLlm(llm: LlmConfig, injected: LlmProvider | undefined): void {
@@ -801,6 +893,16 @@ export class AiPlane {
   }
 
   registerLlmProvider(body: unknown): { provider: Readonly<Record<string, unknown>> } {
+    const applied = this.#applyLlmRegistration(body);
+    this.#persistedLlm.push(applied.persisted);
+    this.#persist();
+    return { provider: applied.provider };
+  }
+
+  #applyLlmRegistration(body: unknown): {
+    readonly provider: Readonly<Record<string, unknown>>;
+    readonly persisted: PersistedLlmRegistration;
+  } {
     const raw = asRecord(body, 'body');
     checkKeys(raw, REGISTER_LLM_KEYS, 'body');
     const id = requireString(raw.id, 'body.id', 64);
@@ -853,10 +955,31 @@ export class AiPlane {
       summary,
       instance: provider,
     });
-    return { provider: summary };
+    const persisted: PersistedLlmRegistration = {
+      id,
+      kind,
+      baseUrl,
+      model,
+      reasoningStyle,
+      timeoutMs,
+      headers: { ...headers },
+      apiKeyRef,
+      priority,
+    };
+    return { provider: summary, persisted };
   }
 
   registerEmbeddingProvider(body: unknown): { provider: Readonly<Record<string, unknown>> } {
+    const applied = this.#applyEmbeddingRegistration(body);
+    this.#persistedEmbedding.push(applied.persisted);
+    this.#persist();
+    return { provider: applied.provider };
+  }
+
+  #applyEmbeddingRegistration(body: unknown): {
+    readonly provider: Readonly<Record<string, unknown>>;
+    readonly persisted: PersistedEmbeddingRegistration;
+  } {
     const raw = asRecord(body, 'body');
     checkKeys(raw, REGISTER_EMBEDDING_KEYS, 'body');
     const id = requireString(raw.id, 'body.id', 64);
@@ -890,7 +1013,14 @@ export class AiPlane {
         summary,
         instance: provider,
       });
-      return { provider: summary };
+      const persisted: PersistedEmbeddingRegistration = {
+        id,
+        kind,
+        ...(model === null ? {} : { model }),
+        dimensions,
+        priority,
+      };
+      return { provider: summary, persisted };
     }
     if (kind !== 'http') throw bad("body.kind must be 'http' or 'local-hash'");
     const baseUrl = requireHttpUrl(raw.baseUrl, 'body.baseUrl');
@@ -925,7 +1055,16 @@ export class AiPlane {
       summary,
       instance: provider,
     });
-    return { provider: summary };
+    const persisted: PersistedEmbeddingRegistration = {
+      id,
+      kind,
+      baseUrl,
+      model,
+      ...(apiKeyRef === null ? {} : { apiKeyRef }),
+      ...(dimensions === null ? {} : { dimensions }),
+      priority,
+    };
+    return { provider: summary, persisted };
   }
 
   #resolveLlmProvider(): LlmProvider {
@@ -999,6 +1138,7 @@ export class AiPlane {
     }
     const validated = validateLlmCompletion(completion);
     this.#ledger.recordLlm(tenant, prepared.runId, validated.usage);
+    this.#persist();
     return validated;
   }
 
@@ -1016,6 +1156,7 @@ export class AiPlane {
       }
       const validated = validateLlmCompletion(completion);
       this.#ledger.recordLlm(tenant, prepared.runId, validated.usage);
+      this.#persist();
       return new SingleShotChatStream(validated);
     }
     let handle: LlmStreamHandle;
@@ -1027,6 +1168,7 @@ export class AiPlane {
     }
     return new ProviderChatStream(handle, (usage) => {
       this.#ledger.recordLlm(tenant, prepared.runId, usage);
+      this.#persist();
     });
   }
 
@@ -1107,6 +1249,7 @@ export class AiPlane {
       }
     }
     this.#ledger.recordEmbedding(tenant, totalTokens);
+    this.#persist();
     const vectors = inputIndices.map((index) => vectorsByUnique[index] as number[]);
     return {
       vectors,

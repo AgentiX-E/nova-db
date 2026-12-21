@@ -86,6 +86,7 @@ with saved token counts and never call the provider.
 | `ai.agent.maxSteps` | HTTP | `0` | Model calls per question; `0` performs seed retrieval only, zero model calls |
 | `ai.agent.budgetChars` | HTTP | `40000` | Total prompt character budget across multi-step retrieval |
 | `ai.usage.scope` | frozen | `tenant` | Usage tallies are per tenant and cannot be aggregated across tenants; other values are refused |
+| `ai.persistence.enabled` | startup | `true` | Atomically persists the usage ledger, embedding cache and runtime-registered providers to `ai-state.json` under the data directory (mode `0600`) and restores them on restart; when `false` the plane stays in process memory |
 
 Provider configuration (`llm`, `embedding`, `ai`) is validated at startup with a closed
 key set: unknown keys, out-of-range values, credential headers, malformed key references
@@ -336,6 +337,8 @@ an `env://` prefix; missing or empty credentials fail with `503 E_AI_LLM_NOT_CON
 | `E_AI_BUDGET_EXCEEDED` | 429 | Tenant or run token budget is exhausted; `context.scope` is `tenant` or `run` |
 | `E_AI_DIMENSION_MISMATCH` | 422 | Embedding vector width differs from the configured or provider-declared width |
 | `E_AI_BATCH_LIMIT` | 422 | Embedding input length exceeds `embedding.maxPending` |
+| `E_AI_STATE_CORRUPT` | 500 | Persisted AI state failed schema, version, range or provider validation on startup |
+| `E_AI_STATE_PERSIST_FAILED` | 500 | Persisted AI state could not be written atomically; in-memory state is retained and the error is retryable |
 
 Retries: the shared transport retries HTTP 429 and 5xx up to `ai.transport.maxRetries`
 while the wall-clock budget `ai.transport.retryBudgetMs` remains, honoring `Retry-After`
@@ -344,9 +347,15 @@ capped exponential backoff starting at 10 ms; a 429 that exhausts retries maps t
 error with `Retry-After` context so the problem response carries that header. Other 4xx
 responses and malformed JSON are not retried.
 
-Implementation limits: the registry, token ledger and embedding cache are in-memory and
-per-process (they reset on restart); streaming responses are not persisted or resumable and
+Implementation limits: with `ai.persistence.enabled` (default `true`) the registry
+additions, token ledger and embedding cache are persisted to `ai-state.json` in the data
+directory with a temporary-file write and atomic rename (`0600`); state is rewritten as a
+whole file after each recorded usage or runtime registration, so sustained high-frequency
+embedding traffic should account for the write amplification, and there is no cross-process
+lock for two servers sharing one data directory. Restored providers whose id collides with a
+startup-configured provider are skipped in favour of configuration; state files carry only
+`apiKeyRef` names, never key material; streaming responses are not persisted or resumable and
 client disconnects do not cancel an in-flight upstream generation; a provider that requires
-an older wire format may reject `stream_options`; registration at runtime mutates only the
-current process; custom provider headers may not carry credentials; and no vendor SDK or
-external library is required to call the plane.
+an older wire format may reject `stream_options`; with persistence disabled, registration at
+runtime mutates only the current process; custom provider headers may not carry credentials;
+and no vendor SDK or external library is required to call the plane.

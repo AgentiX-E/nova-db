@@ -277,8 +277,10 @@ no browser renderer module.
 
 The product-facing AI plane (`packages/node/src/ai`) is a set of adapter subsystems over
 the same HTTP gateway and tenancy gate, not a second data path. Calls never write to the
-commit log; only per-tenant usage counters, the LRU embedding cache and the provider
-registry live in process memory.
+commit log; the per-tenant usage counters, the LRU embedding cache and runtime provider
+registrations are held in process memory and persisted to an atomic `ai-state.json` state
+file under the data directory when `ai.persistence.enabled` is true (the default), with
+validated restoration on restart.
 
 - **Transport.** `transport.ts` POSTs JSON over HTTP, retrying 429 and 5xx up to the
   configured attempt count and retry wall-clock budget, honoring `Retry-After` (seconds or
@@ -438,10 +440,13 @@ provider plane are the model boundary and its cost controls: `POST /llm/chat`,
 described in [section 3.8](#38-ai-extension-provider-plane), plus `/v1/llm/*` and
 `/v1/embedding/*` prefix aliases. The `llm`, `embedding` and `ai` startup
 configuration blocks validate provider endpoints, credentials references, headers,
-priorities, retries, budgets, tier routing and cache scope; runtime registries, token
-ledgers and embedding caches are in-process and do not persist across restarts. Streams
-answer `text/event-stream` and are not resumable. The ontology-learning, grounding, agent,
-skill and memory method surface listed earlier remains the extension contract.
+priorities, retries, budgets, tier routing, cache scope and state persistence; runtime
+registries, token ledgers and embedding caches are persisted to `ai-state.json` under the
+data directory (mode `0600`, never containing API keys) by default and restored with schema
+validation on restart, while `ai.persistence.enabled: false` keeps them in process memory.
+Streams answer `text/event-stream` and are not persisted or resumable. The ontology-learning,
+grounding, agent, skill and memory method surface listed earlier remains the extension
+contract.
 
 ## 7. Deployment topology
 

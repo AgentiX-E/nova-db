@@ -618,7 +618,11 @@ The stream answers `text/event-stream` with `data: {"content"?:...,"reasoningCon
 sent emits an error frame and `[DONE]`. `/v1/llm/*` and `/v1/embedding/*` are prefix aliases
 of the same handlers. Routing (`tier: "strong" | "weak"`), token budgets (`ai.budget.*`) and
 embedding cache settings come from the `llm`, `embedding` and `ai` startup configuration
-blocks; `POST /admin/llm/resolve` reports which provider wins by priority.
+blocks; `POST /admin/llm/resolve` reports which provider wins by priority. The usage ledger,
+embedding cache and runtime-registered providers are persisted atomically to `ai-state.json`
+in the server data directory (`--data-dir`) by default (`ai.persistence.enabled: true`) and
+restored on restart, so counters, cached vectors and registrations survive a shutdown; set
+`ai.persistence.enabled: false` to keep the plane in process memory only.
 
 ## Errors
 

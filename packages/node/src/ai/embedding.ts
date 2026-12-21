@@ -8,6 +8,7 @@ import {
   type AiRetryOptions,
 } from './transport.ts';
 import type { CredentialResolver } from './llm.ts';
+import { stateCount, stateCorrupt, stateRecord, stateText } from './state.ts';
 
 export interface EmbeddingCompletion {
   readonly vectors: readonly number[][];
@@ -280,6 +281,28 @@ interface CacheCounters {
   entries: number;
 }
 
+export interface PersistedEmbeddingCacheEntry {
+  readonly key: string;
+  readonly tenant: string;
+  readonly vector: readonly number[];
+  readonly dimensions: number;
+  readonly tokens: number;
+}
+
+export interface PersistedEmbeddingCacheState {
+  readonly entries: readonly PersistedEmbeddingCacheEntry[];
+  readonly stats: Readonly<
+    Record<string, { readonly hits: number; readonly misses: number; readonly savedTokens: number }>
+  >;
+}
+
+function compareCacheTenants(
+  left: readonly [string, CacheCounters],
+  right: readonly [string, CacheCounters],
+): number {
+  return left[0] < right[0] ? -1 : 1;
+}
+
 /** Content-addressed, tenant-scoped LRU cache for embedding vectors. */
 export class EmbeddingCache {
   readonly #maxEntries: number;
@@ -353,6 +376,95 @@ export class EmbeddingCache {
     }
     this.#entries.set(key, { tenant, entry });
     this.#stat(tenant).entries += 1;
+  }
+
+  exportState(): PersistedEmbeddingCacheState {
+    const entries: PersistedEmbeddingCacheEntry[] = [];
+    for (const [key, stored] of this.#entries) {
+      entries.push({
+        key,
+        tenant: stored.tenant,
+        vector: [...stored.entry.vector],
+        dimensions: stored.entry.dimensions,
+        tokens: stored.entry.tokens,
+      });
+    }
+    const stats: Record<string, { hits: number; misses: number; savedTokens: number }> = {};
+    for (const [tenant, counters] of [...this.#stats.entries()].sort(compareCacheTenants)) {
+      stats[tenant] = {
+        hits: counters.hits,
+        misses: counters.misses,
+        savedTokens: counters.savedTokens,
+      };
+    }
+    return { entries, stats };
+  }
+
+  restoreState(value: unknown): void {
+    const root = stateRecord(value, 'cache');
+    const rawEntries = root.entries;
+    if (!Array.isArray(rawEntries)) throw stateCorrupt('cache.entries must be an array');
+    if (rawEntries.length > this.#maxEntries) {
+      throw stateCorrupt('cache.entries exceeds maxEntries');
+    }
+    const entries = new Map<
+      string,
+      { readonly tenant: string; readonly entry: EmbeddingCacheEntry }
+    >();
+    const counts = new Map<string, number>();
+    for (const [index, rawEntry] of rawEntries.entries()) {
+      const base = `cache.entries[${index}]`;
+      const record = stateRecord(rawEntry, base);
+      const key = stateText(record.key, `${base}.key`);
+      if (!/^[0-9a-f]{64}$/.test(key)) {
+        throw stateCorrupt(`${base}.key must be a sha256 hex digest`);
+      }
+      const tenant = stateText(record.tenant, `${base}.tenant`);
+      const rawVector = record.vector;
+      if (!Array.isArray(rawVector) || rawVector.length === 0) {
+        throw stateCorrupt(`${base}.vector must be a non-empty numeric array`);
+      }
+      const vector: number[] = [];
+      for (const item of rawVector) {
+        if (typeof item !== 'number' || !Number.isFinite(item)) {
+          throw stateCorrupt(`${base}.vector entries must be finite numbers`);
+        }
+        vector.push(item);
+      }
+      const dimensions = stateCount(record.dimensions, `${base}.dimensions`);
+      if (dimensions === 0 || dimensions !== vector.length) {
+        throw stateCorrupt(`${base}.dimensions must equal the vector length`);
+      }
+      const tokens = stateCount(record.tokens, `${base}.tokens`);
+      if (entries.has(key)) throw stateCorrupt(`${base}.key is duplicated`);
+      entries.set(key, { tenant, entry: { vector, dimensions, tokens } });
+      counts.set(tenant, (counts.get(tenant) ?? 0) + 1);
+    }
+    const rawStats = stateRecord(root.stats, 'cache.stats');
+    const stats = new Map<string, CacheCounters>();
+    for (const [tenant, rawStatsEntry] of Object.entries(rawStats)) {
+      stateText(tenant, 'cache.stats key');
+      const base = `cache.stats.${tenant}`;
+      const record = stateRecord(rawStatsEntry, base);
+      stats.set(tenant, {
+        hits: stateCount(record.hits, `${base}.hits`),
+        misses: stateCount(record.misses, `${base}.misses`),
+        savedTokens: stateCount(record.savedTokens, `${base}.savedTokens`),
+        entries: 0,
+      });
+    }
+    for (const [tenant, count] of counts) {
+      const existing = stats.get(tenant);
+      if (existing === undefined) {
+        stats.set(tenant, { hits: 0, misses: 0, savedTokens: 0, entries: count });
+      } else {
+        existing.entries = count;
+      }
+    }
+    this.#entries.clear();
+    this.#stats.clear();
+    for (const [key, stored] of entries) this.#entries.set(key, stored);
+    for (const [tenant, counters] of stats) this.#stats.set(tenant, counters);
   }
 
   snapshot(tenant: string): AiEmbeddingCacheSnapshot {

@@ -9,6 +9,7 @@ export type {
   AiEmbeddingResponse,
   AiEmbeddingUsage,
   AiLlmCapabilities,
+  AiPersistenceConfig,
   AiProviderCandidate,
   AiResolveResult,
   AiRoutingConfig,

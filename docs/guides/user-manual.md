@@ -232,6 +232,8 @@ Errors use `application/problem+json`:
 | `E_AI_BUDGET_EXCEEDED` | 429 | Tenant or run token budget is exhausted; `context.scope` is `tenant` or `run` |
 | `E_AI_DIMENSION_MISMATCH` | 422 | Embedding vector width differs from the configured or provider-declared width |
 | `E_AI_BATCH_LIMIT` | 422 | Embedding input length exceeds `embedding.maxPending` |
+| `E_AI_STATE_CORRUPT` | 500 | Persisted AI state failed schema, version, range or provider validation at startup |
+| `E_AI_STATE_PERSIST_FAILED` | 500 | Persisted AI state could not be written atomically; in-memory state is retained and the error is retryable |
 
 ## 6. Idempotency, pagination, and limits
 
@@ -691,8 +693,13 @@ quota errors. When `ai.budget.enabled` is true, tenant and run token caps are ch
 each call and refusals answer `429 E_AI_BUDGET_EXCEEDED`; usage prices are recorded in CNY
 micros as `round(tokens * perMillionPrice)` and reported as `costCny = costMicros / 1e6`.
 
-Implementation limits: the provider registry, usage ledger and embedding cache are
-per-process in memory and reset on restart; streams are not resumable and client
+Implementation limits: with `ai.persistence.enabled` (default `true`) the provider registry
+additions, usage ledger and embedding cache are restored on restart from `ai-state.json` in
+the data directory, written atomically with mode `0600`; the whole file is rewritten after
+each recorded usage or runtime registration (write amplification for very high request rates)
+and there is no cross-process lock for multiple servers sharing one data directory. Restored
+providers whose id matches a startup-configured provider are skipped, and state files store
+only `apiKeyRef` names, never key material. Streams are not resumable and client
 disconnects do not cancel an in-flight upstream generation; mid-stream failures do not
 record partial usage; providers that reject `stream_options` must implement the custom
 provider interface; custom providers and credential resolvers are injected through the
@@ -709,6 +716,7 @@ through the control plane).
 | LLM provider | `llm.enabled`, `llm.provider`, `llm.baseUrl`, `llm.apiKeyRef`, `llm.model`, `llm.reasoningStyle`, `llm.timeoutMs`, `llm.headers`, `llm.priority` | startup | enabled, provider `openai-compatible`; key reference required for real calls; timeout `30000`; priority `0` |
 | Embeddings | `embedding.enabled`, `embedding.provider`, `embedding.baseUrl`, `embedding.apiKeyRef`, `embedding.model`, `embedding.dimensions`, `embedding.batchSize`, `embedding.waitTimeMillis`, `embedding.maxPending`, `embedding.priority` | startup | enabled, provider `noop`; batch `64`; wait `50`; max pending `1024`; priority `0` |
 | AI budget, routing and cache | `ai.budget.enabled`, `ai.budget.maxTokensPerTenant`, `ai.budget.maxTokensPerRun`, `ai.budget.promptPerMillionCny`, `ai.budget.completionPerMillionCny`, `ai.budget.embeddingPerMillionCny`, `ai.routing.enabled`, `ai.routing.strongModel`, `ai.routing.weakModel`, `ai.routing.strongReasoningStyle`, `ai.routing.weakReasoningStyle`, `ai.embedding.cache.enabled`, `ai.embedding.cache.scope`, `ai.embedding.cache.maxEntries`, `ai.usage.scope` | startup | budget disabled, caps `0`/`0`, prices `0`; routing disabled, models `null`; cache enabled, scope `tenant`, max entries `1024`; usage scope `tenant` |
+| AI state persistence | `ai.persistence.enabled` | startup | `true`; atomically writes ledger, cache and runtime providers to `ai-state.json` in `dataDir` (mode `0600`) and restores them on restart |
 | Ontology learning | `ontology.learning.enabled`, `ontology.learning.minCount`, `ontology.learning.maxWords`, `ontology.learning.minCohesion` | startup | disabled, `1`, `3`, `0.5` |
 | Workbench session | `workbench.link.maxHops`, `workbench.link.channels`, `workbench.transports.offered`, `workbench.transports.accept`, `workbench.transports.require`, `workbench.transports.mode`, `workbench.audit.enabled`, `workbench.actionForwarding` | startup | `16`, `[]`, `["sse","long-poll"]`, `[]`, `["transport.resume"]`, `"strict"`, `false`, `true` |
 | Workbench control plane | `workbench.copy.availableLocales`, `workbench.copy.defaultLocale`, `workbench.copy.fallbackLocale`, `workbench.copy.catalogs`, `workbench.supportedMajors`, `workbench.allowThirdPartyRenderers`, `workbench.rendererDefaultPriority` | startup | `["zh-CN"]`, `"zh-CN"`, `null`, `{}`, `[1]`, `false`, `100` |

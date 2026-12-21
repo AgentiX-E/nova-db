@@ -555,6 +555,7 @@ test('AI extension configuration defaults, normalizes and freezes llm, embedding
     embedding: { cache: { enabled: true, scope: 'tenant', maxEntries: 1024 } },
     agent: { maxSteps: 0, budgetChars: 40000 },
     usage: { scope: 'tenant' },
+    persistence: { enabled: true },
   });
   assert.ok(Object.isFrozen(defaults.llm));
   assert.ok(Object.isFrozen(defaults.llm.headers));
@@ -567,6 +568,7 @@ test('AI extension configuration defaults, normalizes and freezes llm, embedding
   assert.ok(Object.isFrozen(defaults.ai.embedding.cache));
   assert.ok(Object.isFrozen(defaults.ai.agent));
   assert.ok(Object.isFrozen(defaults.ai.usage));
+  assert.ok(Object.isFrozen(defaults.ai.persistence));
 
   const custom = parseUserConfig({
     dataDir: '/tmp',
@@ -611,6 +613,7 @@ test('AI extension configuration defaults, normalizes and freezes llm, embedding
       embedding: { cache: { enabled: false, scope: 'tenant', maxEntries: 32 } },
       agent: { maxSteps: 8, budgetChars: 1024 },
       usage: { scope: 'tenant' },
+      persistence: { enabled: false },
     },
   });
   assert.deepEqual(custom.llm, {
@@ -644,6 +647,7 @@ test('AI extension configuration defaults, normalizes and freezes llm, embedding
   assert.equal(custom.ai.embedding.cache.maxEntries, 32);
   assert.equal(custom.ai.agent.maxSteps, 8);
   assert.equal(custom.ai.usage.scope, 'tenant');
+  assert.deepEqual(custom.ai.persistence, { enabled: false });
 
   const httpEmbedding = parseUserConfig({
     dataDir: '/tmp',
@@ -783,6 +787,9 @@ test('AI extension configuration rejects malformed llm, embedding and ai fields'
     [{ ai: { agent: { maxSteps: 1001 } } }, 'ai.agent.maxSteps: must be in [0, 1000]'],
     [{ ai: { agent: { budgetChars: 0 } } }, 'ai.agent.budgetChars: must be in [1, 10000000]'],
     [{ ai: { agent: { budgetChars: 10000001 } } }, 'ai.agent.budgetChars: must be in [1, 10000000]'],
+    [{ ai: { persistence: 'x' } }, 'ai.persistence: must be an object'],
+    [{ ai: { persistence: { extra: 1 } } }, 'ai.persistence.extra: unknown configuration key'],
+    [{ ai: { persistence: { enabled: 'yes' } } }, 'ai.persistence.enabled: must be a boolean'],
     [{ ai: { usage: 'x' } }, 'ai.usage: must be an object'],
     [{ ai: { usage: { extra: 1 } } }, 'ai.usage.extra: unknown configuration key'],
     [{ ai: { usage: { scope: 'global' } } }, "ai.usage.scope: must be 'tenant'"],

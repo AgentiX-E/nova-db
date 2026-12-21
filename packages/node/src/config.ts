@@ -3,6 +3,7 @@ import type {
   AiConfig,
   AiBudgetConfig,
   AiEmbeddingCacheConfig,
+  AiPersistenceConfig,
   AiRoutingConfig,
   AiTransportConfig,
   AuthConfig,
@@ -69,7 +70,7 @@ const EMBEDDING_KEYS = new Set([
   'maxPending',
   'priority',
 ]);
-const AI_KEYS = new Set(['transport', 'budget', 'routing', 'embedding', 'agent', 'usage']);
+const AI_KEYS = new Set(['transport', 'budget', 'routing', 'embedding', 'agent', 'usage', 'persistence']);
 const AI_TRANSPORT_KEYS = new Set(['maxRetries', 'timeoutMs', 'retryBudgetMs']);
 const AI_BUDGET_KEYS = new Set([
   'enabled',
@@ -90,6 +91,7 @@ const AI_EMBEDDING_KEYS = new Set(['cache']);
 const AI_CACHE_KEYS = new Set(['enabled', 'scope', 'maxEntries']);
 const AI_AGENT_KEYS = new Set(['maxSteps', 'budgetChars']);
 const AI_USAGE_KEYS = new Set(['scope']);
+const AI_PERSISTENCE_KEYS = new Set(['enabled']);
 const AI_PROVIDER_NAME = /^(?:noop|openai-compatible|x-[a-z][a-z0-9-]{0,31})$/;
 const EMBEDDING_PROVIDER_NAME = /^(?:noop|http|local-hash|x-[a-z][a-z0-9-]{0,31})$/;
 const API_KEY_REF = /^(?:env:\/\/)?[A-Za-z_][A-Za-z0-9_]*$/;
@@ -866,6 +868,15 @@ function parseAi(value: unknown): AiConfig {
   if (usageScope !== 'tenant') {
     throw new ConfigError('ai.usage.scope', "must be 'tenant'");
   }
+  const persistenceRaw =
+    raw.persistence === undefined
+      ? {}
+      : expectObject(raw.persistence, 'ai.persistence', AI_PERSISTENCE_KEYS);
+  const persistenceEnabled = persistenceRaw.enabled ?? true;
+  if (typeof persistenceEnabled !== 'boolean') {
+    throw new ConfigError('ai.persistence.enabled', 'must be a boolean');
+  }
+  const persistence: AiPersistenceConfig = Object.freeze({ enabled: persistenceEnabled });
   return Object.freeze({
     transport,
     budget,
@@ -873,6 +884,7 @@ function parseAi(value: unknown): AiConfig {
     embedding: Object.freeze({ cache }),
     agent,
     usage: Object.freeze({ scope: 'tenant' as const }),
+    persistence,
   });
 }
 

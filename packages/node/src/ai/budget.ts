@@ -5,6 +5,7 @@ import type {
   LlmUsage,
 } from '@agentix-e/novadb-specs';
 import { NovaError } from '../errors.ts';
+import { stateCount, stateRecord, stateText } from './state.ts';
 
 interface TenantLedger {
   llm: {
@@ -22,6 +23,32 @@ interface TenantLedger {
     costMicros: number;
   };
   runs: Map<string, number>;
+}
+
+export interface PersistedLedgerState {
+  readonly tenants: Readonly<Record<string, PersistedTenantLedger>>;
+}
+
+export interface PersistedTenantLedger {
+  readonly llm: {
+    readonly calls: number;
+    readonly promptTokens: number;
+    readonly completionTokens: number;
+    readonly totalTokens: number;
+    readonly costMicros: number;
+  };
+  readonly embedding: {
+    readonly requests: number;
+    readonly cachedRequests: number;
+    readonly tokens: number;
+    readonly cachedTokensSaved: number;
+    readonly costMicros: number;
+  };
+  readonly runs: Readonly<Record<string, number>>;
+}
+
+function compareNames(left: readonly [string, unknown], right: readonly [string, unknown]): number {
+  return left[0] < right[0] ? -1 : 1;
 }
 
 function emptyLedger(): TenantLedger {
@@ -101,6 +128,62 @@ export class AiUsageLedger {
     const ledger = this.#ledger(tenant);
     ledger.embedding.cachedRequests += 1;
     ledger.embedding.cachedTokensSaved += savedTokens;
+  }
+
+  exportState(): PersistedLedgerState {
+    const tenants: Record<string, PersistedTenantLedger> = {};
+    const ordered = [...this.#ledgers.entries()].sort(compareNames);
+    for (const [tenant, ledger] of ordered) {
+      const runs: Record<string, number> = {};
+      for (const [runId, tokens] of [...ledger.runs.entries()].sort(compareNames)) {
+        runs[runId] = tokens;
+      }
+      tenants[tenant] = {
+        llm: { ...ledger.llm },
+        embedding: { ...ledger.embedding },
+        runs,
+      };
+    }
+    return { tenants };
+  }
+
+  restoreState(value: unknown): void {
+    const root = stateRecord(value, 'ledger');
+    const tenants = stateRecord(root.tenants, 'ledger.tenants');
+    const restored = new Map<string, TenantLedger>();
+    for (const [tenant, raw] of Object.entries(tenants)) {
+      stateText(tenant, 'ledger.tenants key');
+      const base = `ledger.tenants.${tenant}`;
+      const entry = stateRecord(raw, base);
+      const llmRaw = stateRecord(entry.llm, `${base}.llm`);
+      const llm = {
+        calls: stateCount(llmRaw.calls, `${base}.llm.calls`),
+        promptTokens: stateCount(llmRaw.promptTokens, `${base}.llm.promptTokens`),
+        completionTokens: stateCount(llmRaw.completionTokens, `${base}.llm.completionTokens`),
+        totalTokens: stateCount(llmRaw.totalTokens, `${base}.llm.totalTokens`),
+        costMicros: stateCount(llmRaw.costMicros, `${base}.llm.costMicros`),
+      };
+      const embeddingRaw = stateRecord(entry.embedding, `${base}.embedding`);
+      const embedding = {
+        requests: stateCount(embeddingRaw.requests, `${base}.embedding.requests`),
+        cachedRequests: stateCount(embeddingRaw.cachedRequests, `${base}.embedding.cachedRequests`),
+        tokens: stateCount(embeddingRaw.tokens, `${base}.embedding.tokens`),
+        cachedTokensSaved: stateCount(
+          embeddingRaw.cachedTokensSaved,
+          `${base}.embedding.cachedTokensSaved`,
+        ),
+        costMicros: stateCount(embeddingRaw.costMicros, `${base}.embedding.costMicros`),
+      };
+      const runsRaw = stateRecord(entry.runs, `${base}.runs`);
+      const runs = new Map<string, number>();
+      for (const [runId, tokens] of Object.entries(runsRaw)) {
+        stateText(runId, `${base}.runs key`);
+        runs.set(runId, stateCount(tokens, `${base}.runs.${runId}`));
+      }
+      restored.set(tenant, { llm, embedding, runs });
+    }
+    this.#ledgers.clear();
+    for (const [tenant, ledger] of restored) this.#ledgers.set(tenant, ledger);
   }
 
   snapshot(tenant: string): AiTenantUsage {

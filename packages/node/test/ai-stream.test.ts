@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type ServerResponse } from 'node:http';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { parseUserConfig } from '../src/config.ts';
 import { NovaError } from '../src/errors.ts';
 import { sseDataFrames } from '../src/ai/sse.ts';
@@ -374,7 +377,8 @@ function makePlane(
   overrides: Record<string, unknown> = {},
   options: Parameters<typeof createAiPlane>[1] = {},
 ): ReturnType<typeof createAiPlane> {
-  const config = parseUserConfig({ dataDir: '/tmp/novadb-ai-stream-test', ...overrides });
+  const dataDir = mkdtempSync(join(tmpdir(), 'novadb-ai-stream-'));
+  const config = parseUserConfig({ dataDir, ...overrides });
   return createAiPlane(config, options);
 }
 

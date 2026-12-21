@@ -66,6 +66,10 @@ export interface AiUsageConfig {
   readonly scope: 'tenant';
 }
 
+export interface AiPersistenceConfig {
+  readonly enabled: boolean;
+}
+
 /** Validated AI extension configuration (transport, budget, routing, cache, agent). */
 export interface AiConfig {
   readonly transport: AiTransportConfig;
@@ -74,6 +78,7 @@ export interface AiConfig {
   readonly embedding: { readonly cache: AiEmbeddingCacheConfig };
   readonly agent: AiAgentConfig;
   readonly usage: AiUsageConfig;
+  readonly persistence: AiPersistenceConfig;
 }
 
 export interface LlmChatMessage {

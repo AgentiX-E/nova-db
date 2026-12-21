@@ -164,6 +164,8 @@ export type NovaErrorCode =
   | 'E_AI_BUDGET_EXCEEDED'
   | 'E_AI_DIMENSION_MISMATCH'
   | 'E_AI_BATCH_LIMIT'
+  | 'E_AI_STATE_CORRUPT'
+  | 'E_AI_STATE_PERSIST_FAILED'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -428,6 +430,8 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_AI_BUDGET_EXCEEDED: { status: 429, title: 'AI token budget is exhausted', retryable: false },
   E_AI_DIMENSION_MISMATCH: { status: 422, title: 'Embedding dimensions differ from the configured width', retryable: false },
   E_AI_BATCH_LIMIT: { status: 422, title: 'Embedding batch exceeds the configured pending limit', retryable: false },
+  E_AI_STATE_CORRUPT: { status: 500, title: 'Persisted AI state is invalid', retryable: false },
+  E_AI_STATE_PERSIST_FAILED: { status: 500, title: 'Persisted AI state could not be written', retryable: true },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };
 
