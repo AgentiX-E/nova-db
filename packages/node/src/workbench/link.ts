@@ -11,6 +11,12 @@ import type {
 } from '@agentix-e/novadb-specs';
 import { isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
+import {
+  workbenchStateCorrupt,
+  workbenchStateCount,
+  workbenchStateRecord,
+  workbenchStateText,
+} from './state.ts';
 
 export const LINK_CHANNEL_TYPES: readonly string[] = Object.freeze(['id', 'ids', 'filter', 'scalar']);
 export const LINK_CHANNEL_PATTERN = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)+$/;
@@ -26,6 +32,13 @@ export interface LinkBusOptions {
 
 export interface LinkSubscribeOptions {
   readonly receiveOwn?: boolean;
+}
+
+/** Serializable link bus state: epoch fence, dense sequence and channel values. */
+export interface PersistedLinkBusState {
+  readonly epoch: number;
+  readonly seq: number;
+  readonly channels: readonly { readonly channel: string; readonly value: JsonValue }[];
 }
 
 interface Subscriber {
@@ -227,6 +240,57 @@ export class LinkBus {
 
   snapshot(): LinkSnapshot {
     return { epoch: this.#epoch, seq: this.#seq, channels: this.read() };
+  }
+
+  exportState(): PersistedLinkBusState {
+    const channels: { channel: string; value: JsonValue }[] = [];
+    for (const channel of [...this.#channels.keys()].sort()) {
+      const value = this.#values.get(channel);
+      if (value === undefined) continue;
+      channels.push({ channel, value: cloneJson(value) });
+    }
+    return { epoch: this.#epoch, seq: this.#seq, channels };
+  }
+
+  restoreState(value: unknown): void {
+    const record = workbenchStateRecord(value, 'links');
+    for (const key of Object.keys(record)) {
+      if (key !== 'epoch' && key !== 'seq' && key !== 'channels') {
+        throw workbenchStateCorrupt(`unknown links key ${key}`);
+      }
+    }
+    const epoch = workbenchStateCount(record.epoch, 'links.epoch');
+    const seq = workbenchStateCount(record.seq, 'links.seq');
+    const rawChannels = record.channels;
+    if (!Array.isArray(rawChannels)) throw workbenchStateCorrupt('links.channels must be an array');
+    const restored = new Map<string, JsonValue>();
+    for (let index = 0; index < rawChannels.length; index += 1) {
+      const field = `links.channels[${index}]`;
+      const item = workbenchStateRecord(rawChannels[index], field);
+      for (const key of Object.keys(item)) {
+        if (key !== 'channel' && key !== 'value') {
+          throw workbenchStateCorrupt(`unknown ${field} key ${key}`);
+        }
+      }
+      const channel = workbenchStateText(item.channel, `${field}.channel`);
+      const type = this.#channels.get(channel);
+      if (type === undefined) {
+        throw workbenchStateCorrupt(`${field}: channel ${channel} is not declared`);
+      }
+      if (restored.has(channel)) throw workbenchStateCorrupt(`${field}: duplicate channel ${channel}`);
+      if (!('value' in item)) throw workbenchStateCorrupt(`${field}.value is required`);
+      let normalized: JsonValue;
+      try {
+        normalized = normalizeValue(channel, type, item.value as JsonValue);
+      } catch (error) {
+        throw workbenchStateCorrupt(`${field}: ${(error as Error).message}`);
+      }
+      restored.set(channel, normalized);
+    }
+    this.#epoch = epoch;
+    this.#seq = seq;
+    this.#values.clear();
+    for (const [channel, stored] of restored) this.#values.set(channel, stored);
   }
 
   #checkEpoch(epoch: number | undefined): void {

@@ -32,12 +32,18 @@ import { DENIED_CHART_INPUT_KEYS, chartContract, compileChartBoard, openUiProgra
 import { localizeView } from './copy.ts';
 import { validateViewDescriptor } from './descriptor.ts';
 import { buildLayoutView, isLayoutView } from './layout.ts';
-import { LinkBus } from './link.ts';
+import { LinkBus, type PersistedLinkBusState } from './link.ts';
 import { applyViewAcl, type RedactionReport } from './redact.ts';
 import { CORE_CAPABILITIES, createRendererRegistry, type RendererRegistry } from './registry.ts';
 import { negotiateTransport, resumeFrom, transportCatalog, type TransportDeployment } from './transport.ts';
 import { buildUiManifest } from './ui.ts';
 import { paginateView } from './window.ts';
+import {
+  WORKBENCH_STATE_VERSION,
+  WorkbenchStateStore,
+  workbenchStateCorrupt,
+  workbenchStateRecord,
+} from './state.ts';
 
 const DEFAULT_MAX_CACHED_RESULTS = 64;
 const DEFAULT_MAX_CACHED_ROWS = 100_000;
@@ -72,6 +78,8 @@ export interface WorkbenchServiceOptions {
   readonly rendererDefaultPriority?: number;
   readonly actionForwarding?: boolean;
   readonly copy?: WorkbenchCopyConfig;
+  readonly statePath?: string;
+  readonly persistenceEnabled?: boolean;
 }
 
 /** Per-request exit options for reading one view. */
@@ -171,6 +179,7 @@ export class WorkbenchService {
   readonly #copy: WorkbenchCopyConfig;
   readonly #links = new Map<string, LinkBus>();
   readonly #audits = new Map<string, WorkbenchAuditLog>();
+  readonly #stateStore: WorkbenchStateStore | null;
 
   constructor(engine: Engine, options: WorkbenchServiceOptions = {}) {
     this.#engine = engine;
@@ -189,6 +198,14 @@ export class WorkbenchService {
     this.#rendererDefaultPriority = options.rendererDefaultPriority ?? 100;
     this.#actionForwarding = options.actionForwarding !== false;
     this.#copy = options.copy ?? DEFAULT_COPY_CONFIG;
+    this.#stateStore =
+      options.statePath === undefined
+        ? null
+        : new WorkbenchStateStore({
+            enabled: options.persistenceEnabled !== false,
+            path: options.statePath,
+          });
+    this.#restoreState();
   }
 
   renderers(): readonly RendererDescriptor[] {
@@ -516,12 +533,14 @@ export class WorkbenchService {
     if (body.epoch !== undefined && (typeof body.epoch !== 'number' || !Number.isInteger(body.epoch))) {
       throw new NovaError('E_LINK_BAD_INPUT', 'epoch must be an integer');
     }
-    return this.#linkBus(tenant).publish({
+    const delivery = this.#linkBus(tenant).publish({
       channel,
       value: body.value as JsonValue,
       viewId,
       ...(body.epoch === undefined ? {} : { epoch: body.epoch as number }),
     });
+    this.#persist();
+    return delivery;
   }
 
   linkRebase(tenant: string, body: unknown): LinkRebaseResult {
@@ -535,7 +554,9 @@ export class WorkbenchService {
     if (typeof epoch !== 'number' || !Number.isInteger(epoch)) {
       throw new NovaError('E_LINK_BAD_INPUT', 'epoch must be an integer');
     }
-    return this.#linkBus(tenant).rebase(epoch);
+    const result = this.#linkBus(tenant).rebase(epoch);
+    this.#persist();
+    return result;
   }
 
   #auditLog(tenant: string): WorkbenchAuditLog {
@@ -553,7 +574,53 @@ export class WorkbenchService {
   #appendAudit(tenant: string, input: Omit<AuditAppendInput, 'tick'>): WorkbenchAuditEntry | undefined {
     if (!this.#auditEnabled) return undefined;
     const log = this.#auditLog(tenant);
-    return log.append({ tick: log.length, ...input });
+    const entry = log.append({ tick: log.length, ...input });
+    this.#persist();
+    return entry;
+  }
+
+  #restoreState(): void {
+    const store = this.#stateStore;
+    if (store === null) return;
+    const loaded = store.load();
+    if (loaded === null) return;
+    for (const tenant of Object.keys(loaded.tenants).sort()) {
+      try {
+        if (tenant.length === 0) {
+          throw workbenchStateCorrupt('tenant id must be a non-empty string');
+        }
+        const raw = workbenchStateRecord(loaded.tenants[tenant], 'tenant');
+        for (const key of Object.keys(raw)) {
+          if (key !== 'links' && key !== 'audit') throw workbenchStateCorrupt(`unknown tenant key ${key}`);
+        }
+        if (!('links' in raw)) throw workbenchStateCorrupt('links is required');
+        if (!Array.isArray(raw.audit)) throw workbenchStateCorrupt('audit must be an array');
+        this.#linkBus(tenant).restoreState(raw.links);
+        if (this.#auditEnabled) this.#auditLog(tenant).restoreState(raw.audit);
+      } catch (error) {
+        const message = String(error).replace(/^NovaError:\s+/, '');
+        throw workbenchStateCorrupt(`tenants.${tenant}: ${message}`);
+      }
+    }
+  }
+
+  #persist(): void {
+    const store = this.#stateStore;
+    if (store === null || !store.enabled) return;
+    const tenants: Record<
+      string,
+      { readonly links: PersistedLinkBusState; readonly audit: readonly WorkbenchAuditEntry[] }
+    > = {};
+    const ids = new Set<string>([...this.#links.keys(), ...this.#audits.keys()]);
+    for (const tenant of [...ids].sort()) {
+      const bus = this.#links.get(tenant);
+      const log = this.#audits.get(tenant);
+      tenants[tenant] = {
+        links: bus === undefined ? { epoch: 0, seq: 0, channels: [] } : bus.exportState(),
+        audit: log === undefined ? [] : log.exportState(),
+      };
+    }
+    store.save({ version: WORKBENCH_STATE_VERSION, tenants });
   }
 
   audit(tenant: string): WorkbenchAuditView {

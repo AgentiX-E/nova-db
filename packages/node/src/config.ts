@@ -23,6 +23,7 @@ import type {
   UserConfig,
   WorkbenchConfig,
   WorkbenchCopyConfig,
+  WorkbenchPersistenceConfig,
 } from '@agentix-e/novadb-specs';
 import { ConfigError } from './errors.ts';
 import { parseHbaLine } from './pg/hba.ts';
@@ -109,6 +110,7 @@ const WORKBENCH_KEYS = new Set([
   'link',
   'transports',
   'audit',
+  'persistence',
   'copy',
   'supportedMajors',
   'allowThirdPartyRenderers',
@@ -119,6 +121,7 @@ const WORKBENCH_LINK_KEYS = new Set(['maxHops', 'channels']);
 const WORKBENCH_LINK_CHANNEL_KEYS = new Set(['channel', 'type']);
 const WORKBENCH_TRANSPORT_KEYS = new Set(['offered', 'accept', 'require', 'mode']);
 const WORKBENCH_AUDIT_KEYS = new Set(['enabled']);
+const WORKBENCH_PERSISTENCE_KEYS = new Set(['enabled']);
 const WORKBENCH_COPY_KEYS = new Set(['availableLocales', 'defaultLocale', 'fallbackLocale', 'catalogs']);
 const LINK_CHANNEL_NAME = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)+$/;
 const LINK_CHANNEL_TYPES: readonly string[] = ['id', 'ids', 'filter', 'scalar'];
@@ -931,6 +934,15 @@ function parseWorkbench(value: unknown): WorkbenchConfig {
   if (typeof enabled !== 'boolean') {
     throw new ConfigError('workbench.audit.enabled', 'must be a boolean');
   }
+  const persistenceRaw =
+    raw.persistence === undefined
+      ? {}
+      : expectObject(raw.persistence, 'workbench.persistence', WORKBENCH_PERSISTENCE_KEYS);
+  const persistenceEnabled = persistenceRaw.enabled ?? true;
+  if (typeof persistenceEnabled !== 'boolean') {
+    throw new ConfigError('workbench.persistence.enabled', 'must be a boolean');
+  }
+  const persistence: WorkbenchPersistenceConfig = Object.freeze({ enabled: persistenceEnabled });
   const copy = parseCopy(raw.copy);
   const supportedMajors = parseSupportedMajors(raw.supportedMajors);
   const allowThirdPartyRenderers = raw.allowThirdPartyRenderers ?? false;
@@ -949,6 +961,7 @@ function parseWorkbench(value: unknown): WorkbenchConfig {
     link: Object.freeze({ maxHops, channels }),
     transports: Object.freeze({ offered, accept, require: required, mode: mode as 'strict' | 'degrade' }),
     audit: Object.freeze({ enabled }),
+    persistence,
     copy,
     supportedMajors,
     allowThirdPartyRenderers,

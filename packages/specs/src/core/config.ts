@@ -104,6 +104,11 @@ export interface WorkbenchAuditConfig {
   readonly enabled: boolean;
 }
 
+/** Durable workbench session state switch (link buses and audit chains). */
+export interface WorkbenchPersistenceConfig {
+  readonly enabled: boolean;
+}
+
 /** Copy catalogue and locale resolution configuration. */
 export interface WorkbenchCopyConfig {
   readonly availableLocales: readonly string[];
@@ -117,6 +122,7 @@ export interface WorkbenchConfig {
   readonly link: WorkbenchLinkConfig;
   readonly transports: WorkbenchTransportConfig;
   readonly audit: WorkbenchAuditConfig;
+  readonly persistence: WorkbenchPersistenceConfig;
   readonly copy: WorkbenchCopyConfig;
   readonly supportedMajors: readonly number[];
   readonly allowThirdPartyRenderers: boolean;

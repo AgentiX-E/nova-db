@@ -1,0 +1,620 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { parseUserConfig } from '../src/config.ts';
+import { NovaError } from '../src/errors.ts';
+import { createNovaServer, type NovaServer } from '../src/http/server.ts';
+import { Engine, type EngineLimits } from '../src/store/engine.ts';
+import { WorkbenchAuditLog } from '../src/workbench/audit.ts';
+import { LinkBus } from '../src/workbench/link.ts';
+import { WorkbenchService } from '../src/workbench/service.ts';
+import {
+  WORKBENCH_STATE_FILENAME,
+  WORKBENCH_STATE_VERSION,
+  WorkbenchStateStore,
+  workbenchStateCount,
+  workbenchStateRecord,
+  workbenchStateText,
+} from '../src/workbench/state.ts';
+
+const LIMITS: EngineLimits = {
+  maxItemBytes: 262_144,
+  maxBatchItems: 1000,
+  defaultPageSize: 100,
+  maxPageSize: 1000,
+};
+
+const SESSION_WORKBENCH = {
+  link: {
+    maxHops: 2,
+    channels: [
+      { channel: 'selection.class', type: 'id' },
+      { channel: 'filter.region', type: 'filter' },
+      { channel: 'tags.ids', type: 'ids' },
+    ],
+  },
+  transports: { offered: ['sse', 'long-poll'], accept: [], require: [], mode: 'strict' },
+  audit: { enabled: true },
+};
+
+interface HttpResult {
+  status: number;
+  headers: Headers;
+  json: Record<string, unknown> | null;
+  text: string;
+}
+
+interface RunningServer {
+  base: string;
+  server: NovaServer;
+  close(): Promise<void>;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  assert.ok(typeof value === 'object' && value !== null && !Array.isArray(value));
+  return value as Record<string, unknown>;
+}
+
+function assertNova(fn: () => unknown, code: string, detail?: string | RegExp): NovaError {
+  let captured: unknown;
+  assert.throws(fn, (error: unknown) => {
+    captured = error;
+    return true;
+  });
+  assert.ok(captured instanceof NovaError, String(captured));
+  assert.equal(captured.code, code);
+  if (detail !== undefined) {
+    const text = captured.detail ?? '';
+    if (typeof detail === 'string') assert.equal(text, detail);
+    else assert.match(text, detail);
+  }
+  return captured;
+}
+
+async function startIn(
+  dir: string,
+  overrides: Record<string, unknown> = {},
+): Promise<RunningServer> {
+  const config = parseUserConfig({
+    dataDir: dir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+    workbench: SESSION_WORKBENCH,
+    ...overrides,
+  });
+  const server = createNovaServer(config);
+  const { host, port } = await server.listen();
+  return {
+    base: `http://${host}:${port}`,
+    server,
+    async close(): Promise<void> {
+      await server.close();
+    },
+  };
+}
+
+async function call(
+  base: string,
+  method: string,
+  path: string,
+  body?: unknown,
+  headers: Record<string, string> = {},
+): Promise<HttpResult> {
+  const init: RequestInit = { method, headers: { ...headers } };
+  if (body !== undefined) {
+    (init.headers as Record<string, string>)['content-type'] = 'application/json';
+    init.body = typeof body === 'string' ? body : JSON.stringify(body);
+  }
+  const response = await fetch(`${base}${path}`, init);
+  const text = await response.text();
+  let json: Record<string, unknown> | null = null;
+  if (text.length > 0 && (response.headers.get('content-type') ?? '').includes('json')) {
+    json = JSON.parse(text) as Record<string, unknown>;
+  }
+  return { status: response.status, headers: response.headers, text, json };
+}
+
+function resultsOf(result: HttpResult): Record<string, unknown> {
+  assert.equal(result.status, 200, result.text);
+  const body = asRecord(result.json);
+  return asRecord(body.results);
+}
+
+function assertProblem(result: HttpResult, status: number, code: string): Record<string, unknown> {
+  assert.equal(result.status, status, result.text);
+  assert.equal(result.headers.get('content-type'), 'application/problem+json; charset=utf-8');
+  const body = asRecord(result.json);
+  assert.equal(body.code, code);
+  return body;
+}
+
+async function seedSales(base: string): Promise<void> {
+  const created = await call(base, 'POST', '/tables', {
+    tableName: 'sales',
+    key: { partitionKey: 'region' },
+  });
+  assert.equal(created.status, 202);
+  for (const [region, revenue] of [
+    ['East', 120],
+    ['West', 80],
+  ] as const) {
+    const put = await call(base, 'PUT', `/tables/sales/items/${region}`, { region, revenue });
+    assert.equal(put.status, 200);
+  }
+}
+
+async function compileBoard(base: string): Promise<Record<string, unknown>> {
+  await seedSales(base);
+  const compiled = await call(base, 'POST', '/workbench/charts/compile', {
+    question: 'Revenue by region',
+    query: { lang: 'sql', tables: ['sales'], text: 'SELECT region, revenue FROM sales' },
+  });
+  assert.equal(compiled.status, 200, compiled.text);
+  return asRecord(resultsOf(compiled).view);
+}
+
+function writeState(path: string, state: unknown): void {
+  writeFileSync(path, JSON.stringify(state), 'utf8');
+}
+
+test('workbench state store validates envelopes and writes atomically', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-state-'));
+  try {
+    const path = join(dir, WORKBENCH_STATE_FILENAME);
+    const disabled = new WorkbenchStateStore({ enabled: false, path });
+    assert.equal(disabled.enabled, false);
+    assert.equal(disabled.path, path);
+    assert.equal(disabled.load(), null);
+    disabled.save({ version: WORKBENCH_STATE_VERSION, tenants: {} });
+    assert.equal(existsSync(path), false);
+
+    const store = new WorkbenchStateStore({ enabled: true, path: join(dir, 'nested', WORKBENCH_STATE_FILENAME) });
+    assert.equal(store.enabled, true);
+    assert.equal(store.load(), null);
+    store.save({
+      version: WORKBENCH_STATE_VERSION,
+      tenants: { default: { links: { epoch: 0, seq: 0, channels: [] }, audit: [] } },
+    });
+    const target = store.path;
+    assert.equal(statSync(target).mode & 0o777, 0o600);
+    assert.deepEqual(store.load(), {
+      version: WORKBENCH_STATE_VERSION,
+      tenants: { default: { links: { epoch: 0, seq: 0, channels: [] }, audit: [] } },
+    });
+
+    const badCases: readonly [string, string | RegExp][] = [
+      ['{bad', 'state file is not valid JSON'],
+      ['[]', 'state must be a JSON object'],
+      [JSON.stringify({ version: 1, tenants: {}, extra: true }), 'unknown state key extra'],
+      [JSON.stringify({ version: 2, tenants: {} }), 'state version is not supported'],
+      [JSON.stringify({ version: 1 }), 'state.tenants must be an object'],
+      [JSON.stringify({ version: 1, tenants: [] }), 'state.tenants must be an object'],
+    ];
+    for (const [text, detail] of badCases) {
+      writeFileSync(target, text, 'utf8');
+      assertNova(() => store.load(), 'E_WORKBENCH_STATE_CORRUPT', detail);
+    }
+
+    assertNova(() => workbenchStateRecord(7, 'x'), 'E_WORKBENCH_STATE_CORRUPT', 'x must be an object');
+    assertNova(() => workbenchStateCount('x', 'c'), 'E_WORKBENCH_STATE_CORRUPT', 'c must be a non-negative integer');
+    assertNova(() => workbenchStateCount(1.5, 'c'), 'E_WORKBENCH_STATE_CORRUPT', 'c must be a non-negative integer');
+    assertNova(() => workbenchStateCount(-1, 'c'), 'E_WORKBENCH_STATE_CORRUPT', 'c must be a non-negative integer');
+    assertNova(() => workbenchStateText('', 't'), 'E_WORKBENCH_STATE_CORRUPT', 't must be a non-empty string');
+    assertNova(() => workbenchStateText(5, 't'), 'E_WORKBENCH_STATE_CORRUPT', 't must be a non-empty string');
+    assert.equal(workbenchStateCount(3, 'c'), 3);
+    assert.equal(workbenchStateText('ok', 't'), 'ok');
+
+    const readDir = join(dir, 'unreadable');
+    mkdirSync(readDir);
+    const unreadable = new WorkbenchStateStore({ enabled: true, path: readDir });
+    assertNova(() => unreadable.load(), 'E_WORKBENCH_STATE_CORRUPT', /state file cannot be read/);
+
+    const blocked = join(dir, 'blocked', WORKBENCH_STATE_FILENAME);
+    mkdirSync(blocked, { recursive: true });
+    const blockedStore = new WorkbenchStateStore({ enabled: true, path: blocked });
+    assertNova(
+      () => blockedStore.save({ version: WORKBENCH_STATE_VERSION, tenants: {} }),
+      'E_WORKBENCH_STATE_PERSIST_FAILED',
+      /unable to persist workbench state/,
+    );
+    assert.equal(existsSync(`${blocked}.tmp`), false);
+
+    const stale = join(dir, 'stale', WORKBENCH_STATE_FILENAME);
+    mkdirSync(`${stale}.tmp`, { recursive: true });
+    mkdirSync(join(dir, 'stale'), { recursive: true });
+    const staleStore = new WorkbenchStateStore({ enabled: true, path: stale });
+    assertNova(
+      () => staleStore.save({ version: WORKBENCH_STATE_VERSION, tenants: {} }),
+      'E_WORKBENCH_STATE_PERSIST_FAILED',
+      /unable to persist workbench state/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('link bus exports and restores epoch, sequence and channel values strictly', () => {
+  const channels = [
+    { channel: 'selection.class', type: 'id' as const },
+    { channel: 'filter.region', type: 'filter' as const },
+  ];
+  const bus = new LinkBus({ channels });
+  bus.publish({ channel: 'filter.region', value: { tier: 'gold', region: 'east' }, viewId: 'view-a' });
+  bus.rebase(4);
+  bus.publish({ channel: 'selection.class', value: 'cust-9', viewId: 'view-a', epoch: 4 });
+  const exported = bus.exportState();
+  assert.deepEqual(exported, {
+    epoch: 4,
+    seq: 2,
+    channels: [{ channel: 'selection.class', value: 'cust-9' }],
+  });
+  const fresh = new LinkBus({ channels });
+  assert.equal(fresh.exportState().channels.some((entry) => entry.value === null), false);
+  fresh.restoreState(exported);
+  assert.deepEqual(fresh.snapshot(), bus.snapshot());
+  assert.equal(fresh.publish({ channel: 'filter.region', value: { region: 'west' }, viewId: 'v' }).seq, 3);
+
+  const badCases: readonly [unknown, string | RegExp][] = [
+    [null, 'links must be an object'],
+    [{ epoch: 0, seq: 0, channels: [], extra: 1 }, 'unknown links key extra'],
+    [{ epoch: 'x', seq: 0, channels: [] }, 'links.epoch must be a non-negative integer'],
+    [{ epoch: 0, seq: -1, channels: [] }, 'links.seq must be a non-negative integer'],
+    [{ epoch: 0, seq: 0, channels: 'x' }, 'links.channels must be an array'],
+    [{ epoch: 0, seq: 0, channels: [7] }, 'links.channels[0] must be an object'],
+    [
+      { epoch: 0, seq: 0, channels: [{ channel: 'selection.class', value: 'x', extra: 1 }] },
+      'unknown links.channels[0] key extra',
+    ],
+    [{ epoch: 0, seq: 0, channels: [{ channel: '', value: 'x' }] }, 'links.channels[0].channel must be a non-empty string'],
+    [{ epoch: 0, seq: 0, channels: [{ channel: 'not.declared', value: 'x' }] }, /channel not\.declared is not declared/],
+    [
+      {
+        epoch: 0,
+        seq: 0,
+        channels: [
+          { channel: 'selection.class', value: 'x' },
+          { channel: 'selection.class', value: 'y' },
+        ],
+      },
+      'links.channels[1]: duplicate channel selection.class',
+    ],
+    [{ epoch: 0, seq: 0, channels: [{ channel: 'selection.class' }] }, 'links.channels[0].value is required'],
+    [
+      { epoch: 0, seq: 0, channels: [{ channel: 'selection.class', value: 9 }] },
+      /links\.channels\[0\]: channel selection\.class expects a id value/,
+    ],
+    [
+      { epoch: 0, seq: 0, channels: [{ channel: 'filter.region', value: { bad: null } }] },
+      /links\.channels\[0\]: channel filter\.region expects a filter value/,
+    ],
+  ];
+  for (const [value, detail] of badCases) {
+    const target = new LinkBus({ channels });
+    assertNova(() => target.restoreState(value), 'E_WORKBENCH_STATE_CORRUPT', detail);
+    assert.deepEqual(target.snapshot(), { epoch: 0, seq: 0, channels: [
+      { channel: 'filter.region', type: 'filter', value: null },
+      { channel: 'selection.class', type: 'id', value: null },
+    ] });
+  }
+});
+
+test('audit log exports and restores hash-chained entries with strict validation', () => {
+  const log = new WorkbenchAuditLog();
+  log.append({ tick: 0, op: 'view.stream', target: 'view-a', result: { ok: true } });
+  log.append({ tick: 1, op: 'action.dispatch', target: 'view-a', subject: 'approve', roles: ['analyst'], result: { ok: true } });
+  const exported = log.exportState();
+  assert.equal(exported.length, 2);
+  const restored = new WorkbenchAuditLog();
+  restored.restoreState(exported);
+  assert.deepEqual(restored.entries(), log.entries());
+  assert.deepEqual(restored.verify(), { ok: true });
+  const next = restored.append({ tick: 2, op: 'view.stream', target: 'view-b', result: { ok: false } });
+  assert.equal(next.seq, 3);
+  assert.equal(next.prev, exported[1]!.hash);
+
+  const base = asRecord(exported[0]);
+  const badCases: readonly [unknown, string | RegExp][] = [
+    ['x', 'audit must be an array'],
+    [[7], 'audit[0] must be an object'],
+    [[{ ...base, extra: 1 }], 'unknown audit[0] key extra'],
+    [[{ ...base, seq: 0 }], 'audit[0].seq must be 1'],
+    [[{ ...base, seq: '1' }], 'audit[0].seq must be a non-negative integer'],
+    [[{ ...base, tick: -1 }], 'audit[0].tick must be a non-negative integer'],
+    [[{ ...base, op: '' }], 'audit[0].op must be a non-empty string'],
+    [[{ ...base, target: 5 }], 'audit[0].target must be a non-empty string'],
+    [[{ ...base, subject: '' }], 'audit[0].subject must be a non-empty string'],
+    [[{ ...base, roles: 'x' }], 'audit[0].roles must be an array of strings'],
+    [[{ ...base, roles: [7] }], 'audit[0].roles must be an array of strings'],
+    [[{ ...base, digest: '' }], 'audit[0].digest must be a non-empty string'],
+    [[{ ...base, prev: 'x' }], 'audit[0].prev must be a sha256 hex digest'],
+    [[{ ...base, hash: 'ABCD' }], 'audit[0].hash must be a sha256 hex digest'],
+    [[{ ...base, digest: 'f'.repeat(64) }], /audit chain is broken at position 1/],
+  ];
+  for (const [value, detail] of badCases) {
+    assertNova(() => new WorkbenchAuditLog().restoreState(value), 'E_WORKBENCH_STATE_CORRUPT', detail);
+  }
+});
+
+test('workbench service restores persisted session state and rejects corrupt tenants', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-service-state-'));
+  const engineDir = join(dir, 'engine');
+  mkdirSync(engineDir);
+  const statePath = join(dir, 'state.json');
+  const channels = [{ channel: 'selection.class', type: 'id' as const }];
+  try {
+    const engine = Engine.open({ dataDir: engineDir, fsync: false, limits: LIMITS });
+
+    const missing = new WorkbenchService(engine, { statePath, linkChannels: channels, auditEnabled: true });
+    assert.deepEqual(missing.linkSnapshot('t'), {
+      epoch: 0,
+      seq: 0,
+      channels: [{ channel: 'selection.class', type: 'id', value: null }],
+    });
+
+    const log = new WorkbenchAuditLog();
+    const entry = log.append({ tick: 0, op: 'view.stream', target: 'view-a', result: { text: 'ok' } });
+    writeState(statePath, {
+      version: WORKBENCH_STATE_VERSION,
+      tenants: {
+        t1: {
+          links: { epoch: 3, seq: 5, channels: [{ channel: 'selection.class', value: 'v1' }] },
+          audit: log.exportState(),
+        },
+      },
+    });
+    const restored = new WorkbenchService(engine, { statePath, linkChannels: channels, auditEnabled: true });
+    assert.deepEqual(restored.linkSnapshot('t1'), {
+      epoch: 3,
+      seq: 5,
+      channels: [{ channel: 'selection.class', type: 'id', value: 'v1' }],
+    });
+    const audit = restored.audit('t1');
+    assert.equal(audit.length, 1);
+    assert.equal(audit.head, entry.hash);
+    assert.deepEqual(audit.verification, { ok: true });
+    assert.equal(restored.linkPublish('t1', { channel: 'selection.class', value: 'v2', viewId: 'view-a' }).seq, 6);
+    const saved = asRecord(JSON.parse(readFileSync(statePath, 'utf8')));
+    const tenant = asRecord(asRecord(saved.tenants).t1);
+    assert.equal(asRecord(tenant.links).seq, 6);
+    assert.equal((tenant.audit as unknown[]).length, 1);
+
+    const quiet = new WorkbenchService(engine, { statePath, linkChannels: channels, auditEnabled: false });
+    assert.equal(quiet.linkSnapshot('t1').epoch, 3);
+    assertNova(() => quiet.audit('t1'), 'E_NOT_FOUND', 'workbench session audit is disabled');
+    quiet.linkPublish('t1', { channel: 'selection.class', value: 'v3', viewId: 'view-a' });
+    const quietSaved = asRecord(asRecord(asRecord(JSON.parse(readFileSync(statePath, 'utf8'))).tenants).t1);
+    assert.deepEqual(quietSaved.audit, []);
+
+    writeState(statePath, {
+      version: WORKBENCH_STATE_VERSION,
+      tenants: {
+        audited: {
+          links: { epoch: 0, seq: 0, channels: [] },
+          audit: log.exportState(),
+        },
+      },
+    });
+    const auditOnly = new WorkbenchService(engine, {
+      statePath,
+      persistenceEnabled: true,
+      linkChannels: channels,
+      auditEnabled: false,
+    });
+    assert.equal(auditOnly.linkSnapshot('audited').epoch, 0);
+
+    const persistedService = new WorkbenchService(engine, {
+      statePath,
+      linkChannels: channels,
+      auditEnabled: true,
+    });
+    const view = persistedService.storeDescriptor('audited', {
+      viewId: 'view-min',
+      kind: 'chart.board',
+      payload: { queryRef: 'query:1', alt: 'Chart', mark: 'bar', decidedBy: 'server' },
+    });
+    persistedService.stream('audited', view.viewId);
+    const onlyAuditSaved = asRecord(asRecord(asRecord(JSON.parse(readFileSync(statePath, 'utf8'))).tenants).audited);
+    assert.deepEqual(onlyAuditSaved.links, { epoch: 0, seq: 0, channels: [] });
+    assert.equal((onlyAuditSaved.audit as unknown[]).length, 2);
+
+    const unknownOp = new WorkbenchAuditLog();
+    unknownOp.append({ tick: 0, op: 'custom.op', target: 'view-x', result: { ok: true } });
+    writeState(statePath, {
+      version: WORKBENCH_STATE_VERSION,
+      tenants: { weird: { links: { epoch: 0, seq: 0, channels: [] }, audit: unknownOp.exportState() } },
+    });
+    const weird = new WorkbenchService(engine, { statePath, linkChannels: channels, auditEnabled: true });
+    assertNova(() => weird.replay('weird'), 'E_AUDIT_UNKNOWN_OP', /no replay handler for audit op custom\.op/);
+
+    const badTenants: readonly [unknown, string | RegExp][] = [
+      [{ '': { links: { epoch: 0, seq: 0, channels: [] }, audit: [] } }, /tenants\.: tenant id must be a non-empty string/],
+      [{ default: 'x' }, 'tenants.default: tenant must be an object'],
+      [{ default: { links: { epoch: 0, seq: 0, channels: [] }, audit: [], extra: 1 } }, 'tenants.default: unknown tenant key extra'],
+      [{ default: { audit: [] } }, 'tenants.default: links is required'],
+      [{ default: { links: { epoch: 0, seq: 0, channels: [] }, audit: 'x' } }, 'tenants.default: audit must be an array'],
+      [
+        { default: { links: { epoch: 'x', seq: 0, channels: [] }, audit: [] } },
+        'tenants.default: links.epoch must be a non-negative integer',
+      ],
+      [
+        { default: { links: { epoch: 0, seq: 0, channels: [] }, audit: [{ seq: 0 }] } },
+        /tenants\.default: audit\[0\]/,
+      ],
+      [
+        { default: { links: { epoch: 0, seq: 0, channels: [{ channel: 'missing.channel', value: 'x' }] }, audit: [] } },
+        /tenants\.default: links\.channels\[0\]: channel missing\.channel is not declared/,
+      ],
+    ];
+    for (const [tenants, detail] of badTenants) {
+      writeState(statePath, { version: WORKBENCH_STATE_VERSION, tenants });
+      assertNova(
+        () => new WorkbenchService(engine, { statePath, linkChannels: channels, auditEnabled: true }),
+        'E_WORKBENCH_STATE_CORRUPT',
+        detail,
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('workbench link and audit persist across server restarts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-restart-'));
+  let first: RunningServer | null = null;
+  let second: RunningServer | null = null;
+  try {
+    first = await startIn(dir);
+    const view = await compileBoard(first.base);
+    const viewId = String(view.viewId);
+
+    const published = await call(first.base, 'POST', '/workbench/link', {
+      channel: 'filter.region',
+      value: { tier: 'gold', region: 'east' },
+      viewId,
+    });
+    assert.equal(published.status, 200, published.text);
+    const selected = await call(first.base, 'POST', '/workbench/link', {
+      channel: 'selection.class',
+      value: 'cust-1',
+      viewId,
+    });
+    assert.equal(selected.status, 200);
+    const rebased = await call(first.base, 'POST', '/workbench/link/rebase', { epoch: 2 });
+    assert.equal(rebased.status, 200);
+    const afterRebase = await call(first.base, 'POST', '/workbench/link', {
+      channel: 'selection.class',
+      value: 'cust-2',
+      viewId,
+      epoch: 2,
+    });
+    assert.equal(afterRebase.status, 200);
+    assert.equal(resultsOf(afterRebase).seq, 3);
+
+    const streamed = await call(first.base, 'GET', `/workbench/stream?viewId=${viewId}`);
+    assert.equal(streamed.status, 200);
+    const before = resultsOf(await call(first.base, 'GET', '/workbench/audit'));
+    assert.equal(before.length, 1);
+    const beforeEntry = asRecord((before.entries as unknown[])[0]);
+
+    const statePath = join(dir, WORKBENCH_STATE_FILENAME);
+    assert.equal(existsSync(statePath), true);
+    assert.equal(statSync(statePath).mode & 0o777, 0o600);
+    const state = asRecord(JSON.parse(readFileSync(statePath, 'utf8')));
+    assert.equal(state.version, WORKBENCH_STATE_VERSION);
+    const defaultTenant = asRecord(asRecord(state.tenants).default);
+    assert.deepEqual(defaultTenant.links, {
+      epoch: 2,
+      seq: 3,
+      channels: [{ channel: 'selection.class', value: 'cust-2' }],
+    });
+    assert.equal((defaultTenant.audit as unknown[]).length, 1);
+    assert.equal(readFileSync(statePath, 'utf8').includes('cust-1'), false);
+
+    await first.close();
+    first = null;
+
+    second = await startIn(dir);
+    const linkAfter = resultsOf(await call(second.base, 'GET', '/workbench/link'));
+    assert.equal(linkAfter.epoch, 2);
+    assert.equal(linkAfter.seq, 3);
+    assert.deepEqual(linkAfter.channels, [
+      { channel: 'filter.region', type: 'filter', value: null },
+      { channel: 'selection.class', type: 'id', value: 'cust-2' },
+      { channel: 'tags.ids', type: 'ids', value: null },
+    ]);
+    const nextPublish = await call(second.base, 'POST', '/workbench/link', {
+      channel: 'selection.class',
+      value: 'cust-3',
+      viewId,
+    });
+    assert.equal(nextPublish.status, 200);
+    assert.equal(resultsOf(nextPublish).seq, 4);
+
+    const auditAfter = resultsOf(await call(second.base, 'GET', '/workbench/audit'));
+    assert.equal(auditAfter.length, 1);
+    assert.equal(auditAfter.head, before.head);
+    assert.deepEqual(auditAfter.verification, { ok: true });
+    assert.deepEqual((auditAfter.entries as unknown[])[0], beforeEntry);
+
+    const restoredView = await call(second.base, 'POST', '/workbench/views', view);
+    assert.equal(restoredView.status, 201);
+    const replay = resultsOf(await call(second.base, 'POST', '/workbench/replay'));
+    assert.equal(replay.ok, true);
+    assert.equal(replay.applied, 1);
+    assert.equal(replay.head, before.head);
+
+    const secondStream = await call(second.base, 'GET', `/workbench/stream?viewId=${viewId}`);
+    assert.equal(secondStream.status, 200);
+    const afterTwo = resultsOf(await call(second.base, 'GET', '/workbench/audit'));
+    assert.equal(afterTwo.length, 2);
+    assert.equal(asRecord((afterTwo.entries as unknown[])[1]).prev, before.head);
+    assert.deepEqual(afterTwo.verification, { ok: true });
+  } finally {
+    if (first !== null) await first.close();
+    if (second !== null) await second.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('workbench persistence can be disabled and reports write failures without losing memory state', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-persist-fail-'));
+  const statePath = join(dir, WORKBENCH_STATE_FILENAME);
+  let running: RunningServer | null = null;
+  try {
+    running = await startIn(dir, { workbench: { ...SESSION_WORKBENCH, persistence: { enabled: false } } });
+    const published = await call(running.base, 'POST', '/workbench/link', {
+      channel: 'selection.class',
+      value: 'cust-off',
+      viewId: 'view-a',
+    });
+    assert.equal(published.status, 200);
+    assert.equal(resultsOf(await call(running.base, 'GET', '/workbench/link')).seq, 1);
+    assert.equal(existsSync(statePath), false);
+    await running.close();
+
+    running = await startIn(dir);
+    assert.equal(resultsOf(await call(running.base, 'GET', '/workbench/link')).seq, 0);
+    await running.close();
+    running = null;
+
+    mkdirSync(`${statePath}.tmp`, { recursive: true });
+    running = await startIn(dir);
+    assertProblem(
+      await call(running.base, 'POST', '/workbench/link', {
+        channel: 'selection.class',
+        value: 'cust-1',
+        viewId: 'view-a',
+      }),
+      500,
+      'E_WORKBENCH_STATE_PERSIST_FAILED',
+    );
+    const retained = resultsOf(await call(running.base, 'GET', '/workbench/link'));
+    assert.equal(retained.seq, 1);
+    assert.deepEqual(retained.channels, [
+      { channel: 'filter.region', type: 'filter', value: null },
+      { channel: 'selection.class', type: 'id', value: 'cust-1' },
+      { channel: 'tags.ids', type: 'ids', value: null },
+    ]);
+    assertProblem(
+      await call(running.base, 'POST', '/workbench/link/rebase', { epoch: 1 }),
+      500,
+      'E_WORKBENCH_STATE_PERSIST_FAILED',
+    );
+    const rebased = resultsOf(await call(running.base, 'GET', '/workbench/link'));
+    assert.equal(rebased.epoch, 1);
+    assert.equal(asRecord((rebased.channels as unknown[])[1]).value, null);
+  } finally {
+    if (running !== null) await running.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

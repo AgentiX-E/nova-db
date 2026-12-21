@@ -367,6 +367,7 @@ test('parseUserConfig applies Workbench session defaults and validates the block
     link: { maxHops: 16, channels: [] },
     transports: { offered: ['sse', 'long-poll'], accept: [], require: ['transport.resume'], mode: 'strict' },
     audit: { enabled: false },
+    persistence: { enabled: true },
     copy: { availableLocales: ['zh-CN'], defaultLocale: 'zh-CN', fallbackLocale: null, catalogs: {} },
     supportedMajors: [1],
     allowThirdPartyRenderers: false,
@@ -381,6 +382,7 @@ test('parseUserConfig applies Workbench session defaults and validates the block
   assert.ok(Object.isFrozen(defaults.workbench.transports.accept));
   assert.ok(Object.isFrozen(defaults.workbench.transports.require));
   assert.ok(Object.isFrozen(defaults.workbench.audit));
+  assert.ok(Object.isFrozen(defaults.workbench.persistence));
 
   const parsed = parseUserConfig({
     dataDir: '/tmp/nova',
@@ -400,6 +402,7 @@ test('parseUserConfig applies Workbench session defaults and validates the block
         mode: 'degrade',
       },
       audit: { enabled: true },
+      persistence: { enabled: false },
       copy: {
         availableLocales: ['en-US', 'zh-CN'],
         defaultLocale: 'en-US',
@@ -430,6 +433,7 @@ test('parseUserConfig applies Workbench session defaults and validates the block
       mode: 'degrade',
     },
     audit: { enabled: true },
+    persistence: { enabled: false },
     copy: {
       availableLocales: ['en-US', 'zh-CN'],
       defaultLocale: 'en-US',
@@ -478,6 +482,9 @@ test('parseUserConfig applies Workbench session defaults and validates the block
     [{ audit: 'x' }, 'workbench.audit: must be an object'],
     [{ audit: { extra: 1 } }, 'workbench.audit.extra: unknown configuration key'],
     [{ audit: { enabled: 'yes' } }, 'workbench.audit.enabled: must be a boolean'],
+    [{ persistence: 'x' }, 'workbench.persistence: must be an object'],
+    [{ persistence: { extra: 1 } }, 'workbench.persistence.extra: unknown configuration key'],
+    [{ persistence: { enabled: 'yes' } }, 'workbench.persistence.enabled: must be a boolean'],
     [{ copy: 'x' }, 'workbench.copy: must be an object'],
     [{ copy: { extra: 1 } }, 'workbench.copy.extra: unknown configuration key'],
     [{ copy: { availableLocales: [] } }, 'workbench.copy.availableLocales: must be a non-empty array of locale tags'],

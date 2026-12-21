@@ -145,6 +145,8 @@ export type NovaErrorCode =
   | 'E_AUDIT_BAD_ENTRY'
   | 'E_AUDIT_SEQ_GAP'
   | 'E_AUDIT_UNKNOWN_OP'
+  | 'E_WORKBENCH_STATE_CORRUPT'
+  | 'E_WORKBENCH_STATE_PERSIST_FAILED'
   | 'E_AI_BAD_REQUEST'
   | 'E_AI_LLM_NOT_CONFIGURED'
   | 'E_AI_EMBEDDING_NOT_CONFIGURED'
@@ -411,6 +413,8 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_AUDIT_BAD_ENTRY: { status: 409, title: 'Audit entry lacks an op or target', retryable: false },
   E_AUDIT_SEQ_GAP: { status: 409, title: 'Audit sequence numbers are not dense', retryable: false },
   E_AUDIT_UNKNOWN_OP: { status: 409, title: 'Replay has no handler for this audit op', retryable: false },
+  E_WORKBENCH_STATE_CORRUPT: { status: 500, title: 'Persisted workbench session state is invalid', retryable: false },
+  E_WORKBENCH_STATE_PERSIST_FAILED: { status: 500, title: 'Persisted workbench session state could not be written', retryable: true },
   E_AI_BAD_REQUEST: { status: 422, title: 'AI request or provider descriptor is malformed', retryable: false },
   E_AI_LLM_NOT_CONFIGURED: { status: 503, title: 'LLM provider is not configured', retryable: false },
   E_AI_EMBEDDING_NOT_CONFIGURED: { status: 503, title: 'Embedding provider is not configured', retryable: false },

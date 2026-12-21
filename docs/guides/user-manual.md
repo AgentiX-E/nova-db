@@ -169,6 +169,8 @@ Errors use `application/problem+json`:
 | `E_AUDIT_BAD_ENTRY` | 409 | An audit entry lacks an operation or target |
 | `E_AUDIT_SEQ_GAP` | 409 | Audit sequence numbers are not dense |
 | `E_AUDIT_UNKNOWN_OP` | 409 | Replay has no handler for an audit operation |
+| `E_WORKBENCH_STATE_CORRUPT` | 500 | Persisted workbench session state failed envelope, version, link, audit or hash-chain validation at startup |
+| `E_WORKBENCH_STATE_PERSIST_FAILED` | 500 | Persisted workbench session state could not be written atomically; in-memory state is retained and the error is retryable |
 | `E_UI_UNKNOWN_ACTION` | 409 | The addressed view has no action with that id |
 | `E_ACTION_FORWARDING_DISABLED` | 403 | View action dispatch is disabled by `workbench.actionForwarding` |
 | `E_LAYOUT_EMPTY` | 409 | A layout body declares no panels |
@@ -606,7 +608,14 @@ otherwise counted), unknown core-shaped names (`E_EVENT_TYPE_UNKNOWN`) and malfo
 
 When `workbench.audit.enabled` is true, each stream appends an entry to a per-tenant
 SHA-256 hash chain recording only the result digest (never a payload copy), the logical tick
-and the roles used for redaction. `POST /workbench/replay` verifies the chain first
+and the roles used for redaction. With `workbench.persistence.enabled` (default `true`) the
+per-tenant link bus state (epoch, dense sequence and published channel values) and audit
+chain entries are persisted to `workbench-state.json` under the data directory with an
+atomic temporary-file replace and mode `0600`, then validated and restored when the server
+starts: link snapshots, epochs, sequence numbers and audit heads survive a restart. Corrupt
+state refuses startup with `500 E_WORKBENCH_STATE_CORRUPT`; a failed write answers
+`500 E_WORKBENCH_STATE_PERSIST_FAILED` while retaining the in-memory update; setting
+`workbench.persistence.enabled: false` keeps session state in process memory only. `POST /workbench/replay` verifies the chain first
 (`409 E_AUDIT_CHAIN_BROKEN` with `brokenAt` and no recomputation when it is broken), then
 recomputes each audited stream against live views and compares digests, reporting the first
 divergence as `409 E_REPLAY_DIVERGED` with `seq`, `expected` and `actual`. Audit routes are
@@ -640,8 +649,12 @@ with a `<title>`) and a captioned data table, and is covered by a headless Chrom
 axe-core test asserting zero accessibility violations.
 
 Implementation limits: this slice ships the `chart.board` browser renderer, the `json`
-and `openui` adapters, and in-memory per-tenant caches, view stores, link buses and audit
-logs (no cross-restart persistence). Layouts are served by the registry as
+and `openui` adapters, and in-memory per-tenant caches and view stores; link buses and
+audit logs persist to `workbench-state.json` by default (`workbench.persistence.enabled:
+true`), rewriting the whole state file on every publish, rebase or audit append with no
+cross-process file lock for servers sharing one data directory, and views are not persisted
+so replay after a restart needs the referenced descriptors to be stored again. Layouts are
+served by the registry as
 `workbench.layout` descriptors but have no browser renderer module; action dispatch returns
 forwarding targets without calling control-plane routes itself; copy catalogues are
 supplied inline through `workbench.copy.catalogs` (no external catalogue files); row
@@ -719,6 +732,7 @@ through the control plane).
 | AI state persistence | `ai.persistence.enabled` | startup | `true`; atomically writes ledger, cache and runtime providers to `ai-state.json` in `dataDir` (mode `0600`) and restores them on restart |
 | Ontology learning | `ontology.learning.enabled`, `ontology.learning.minCount`, `ontology.learning.maxWords`, `ontology.learning.minCohesion` | startup | disabled, `1`, `3`, `0.5` |
 | Workbench session | `workbench.link.maxHops`, `workbench.link.channels`, `workbench.transports.offered`, `workbench.transports.accept`, `workbench.transports.require`, `workbench.transports.mode`, `workbench.audit.enabled`, `workbench.actionForwarding` | startup | `16`, `[]`, `["sse","long-poll"]`, `[]`, `["transport.resume"]`, `"strict"`, `false`, `true` |
+| Workbench session persistence | `workbench.persistence.enabled` | startup | `true`; atomically writes link buses and audit chains to `workbench-state.json` in `dataDir` (mode `0600`) and restores them on restart |
 | Workbench control plane | `workbench.copy.availableLocales`, `workbench.copy.defaultLocale`, `workbench.copy.fallbackLocale`, `workbench.copy.catalogs`, `workbench.supportedMajors`, `workbench.allowThirdPartyRenderers`, `workbench.rendererDefaultPriority` | startup | `["zh-CN"]`, `"zh-CN"`, `null`, `{}`, `[1]`, `false`, `100` |
 | Mapping and calibration | `ontology.mapping.shortlistSize`, `ontology.mapping.sync.enabled`, `ontology.mapping.sync.intervalMillis` | startup / HTTP | `8`, disabled, `60000` |
 | Transport and retries | `ai.transport.maxRetries`, `ai.transport.timeoutMs`, `ai.transport.retryBudgetMs` | startup | `8`, `60000`, `120000` |

@@ -29,8 +29,10 @@ import {
   queryWithServiceFederation,
 } from '../service/federation.ts';
 import { Router } from './router.ts';
+import { join } from 'node:path';
 import { loadUiAsset, UI_SECURITY_HEADERS } from '../workbench/assets.ts';
 import { WorkbenchService } from '../workbench/service.ts';
+import { WORKBENCH_STATE_FILENAME } from '../workbench/state.ts';
 import { createAiPlane, type AiPlaneOptions } from '../ai/service.ts';
 import { parseWindowQuery } from '../workbench/window.ts';
 
@@ -469,6 +471,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     rendererDefaultPriority: config.workbench.rendererDefaultPriority,
     actionForwarding: config.workbench.actionForwarding,
     copy: config.workbench.copy,
+    statePath: join(config.dataDir, WORKBENCH_STATE_FILENAME),
+    persistenceEnabled: config.workbench.persistence.enabled,
   });
   const ai = createAiPlane(config, options.ai);
   let rateWindow = -1;

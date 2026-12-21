@@ -8,8 +8,15 @@ import type {
 } from '@agentix-e/novadb-specs';
 import { isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
+import {
+  workbenchStateCorrupt,
+  workbenchStateCount,
+  workbenchStateText,
+} from './state.ts';
 
 export const AUDIT_GENESIS = '0000000000000000000000000000000000000000000000000000000000000000';
+const AUDIT_ENTRY_KEYS = new Set(['seq', 'tick', 'op', 'target', 'subject', 'roles', 'digest', 'prev', 'hash']);
+const SHA256_HEX = /^[0-9a-f]{64}$/;
 
 export interface AuditAppendInput {
   readonly tick: number;
@@ -158,7 +165,63 @@ export class WorkbenchAuditLog {
     return cloneEntry(entry);
   }
 
+  exportState(): readonly WorkbenchAuditEntry[] {
+    return this.entries();
+  }
+
   verify(): WorkbenchAuditVerification {
     return verifyAuditChain(this.#entries);
+  }
+
+  restoreState(value: unknown): void {
+    if (!Array.isArray(value)) throw workbenchStateCorrupt('audit must be an array');
+    const parsed: WorkbenchAuditEntry[] = [];
+    for (let index = 0; index < value.length; index += 1) {
+      const field = `audit[${index}]`;
+      const raw = value[index];
+      if (!isPlainObject(raw)) throw workbenchStateCorrupt(`${field} must be an object`);
+      for (const key of Object.keys(raw)) {
+        if (!AUDIT_ENTRY_KEYS.has(key)) throw workbenchStateCorrupt(`unknown ${field} key ${key}`);
+      }
+      const seq = workbenchStateCount(raw.seq, `${field}.seq`);
+      if (seq !== index + 1) throw workbenchStateCorrupt(`${field}.seq must be ${index + 1}`);
+      const tick = workbenchStateCount(raw.tick, `${field}.tick`);
+      const op = workbenchStateText(raw.op, `${field}.op`);
+      const target = workbenchStateText(raw.target, `${field}.target`);
+      const subject =
+        raw.subject === undefined ? undefined : workbenchStateText(raw.subject, `${field}.subject`);
+      if (!Array.isArray(raw.roles) || raw.roles.some((role) => typeof role !== 'string')) {
+        throw workbenchStateCorrupt(`${field}.roles must be an array of strings`);
+      }
+      const digest = workbenchStateText(raw.digest, `${field}.digest`);
+      const prev = workbenchStateText(raw.prev, `${field}.prev`);
+      const hash = workbenchStateText(raw.hash, `${field}.hash`);
+      for (const [name, text] of [
+        ['digest', digest],
+        ['prev', prev],
+        ['hash', hash],
+      ] as const) {
+        if (!SHA256_HEX.test(text)) {
+          throw workbenchStateCorrupt(`${field}.${name} must be a sha256 hex digest`);
+        }
+      }
+      parsed.push({
+        seq,
+        tick,
+        op,
+        target,
+        ...(subject === undefined ? {} : { subject }),
+        roles: [...(raw.roles as string[])],
+        digest,
+        prev,
+        hash,
+      });
+    }
+    const verification = verifyAuditChain(parsed);
+    if (!verification.ok) {
+      throw workbenchStateCorrupt(`audit chain is broken at position ${verification.brokenAt}`);
+    }
+    this.#entries.length = 0;
+    this.#entries.push(...parsed);
   }
 }
