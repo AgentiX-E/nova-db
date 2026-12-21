@@ -83,12 +83,19 @@ than returning partial data.
 The cluster runtime realizes one cluster as a set of consensus groups. It is delivered by
 `@agentix-e/novadb-cluster` in `packages/cluster` over the npm-installed
 `@agentix-e/db-cluster@3.0.0`; the package boundary, the one-way dependency chain and the wire
-CRC32 helper from the base package are in place (D-N8b), while replacing the remaining
-in-package Raft/storage/transport runtime with accelerated base primitives is still open P0-2
-debt recorded in [design-conformance.md](design-conformance.md). A group is identified by a
-numeric id (`1..1024`); applications map keys to groups deterministically with the exported
-FNV-1a helper, while every cluster HTTP route names its group explicitly. Each process hosts
-every group and connects the same peers over a real TCP transport.
+CRC32 helper from the base package are in place (D-N8b), and D-N8c replaces the self-authored
+consensus, storage, transport-bridge, snapshot and fencing primitives with the base runtime:
+each group is driven by the base `RaftGroup`/`RaftAdapter` over a base `SqliteStorage`, base
+`FencingTokenGuard`/`mintFencingToken`, base read barriers and base chunked snapshot
+capture/install, while `ClusterRaftTransport` carries base Raft wire messages inside the
+NovaDB SCDB frames. NovaDB retains the deterministic KV state machine (`KvReplica`), the
+idempotent request ledger, command and fencing validation, the per-term election NOOP
+barrier, group routing and HTTP surface. Sharing the single-node table/item/view/tenancy
+commit chain is still open P0-2 debt recorded in
+[design-conformance.md](design-conformance.md). A group is identified by a numeric id
+(`1..1024`); applications map keys to groups deterministically with the exported FNV-1a
+helper, while every cluster HTTP route names its group explicitly. Each process hosts every
+group and connects the same peers over a real TCP transport.
 
 - **Wire protocol.** Frames start with a 4-byte big-endian length prefix covering the
   30-byte header and payload, followed by the frozen header `magic 'SCDB' (4) | layout u16 |
@@ -98,22 +105,37 @@ every group and connects the same peers over a real TCP transport.
   interpreted by the frame parser, and a shard id that disagrees with the envelope group id
   is rejected. Requests are multiplexed per peer by `rpcId`; malformed frames destroy the
   offending connection and fail pending calls with a named transport code.
-- **Durability and determinism.** Every group persists term, vote, commit index, log suffix
-  and snapshot atomically (`write - fsync - rename - directory fsync`). The state machine
-  applies `SET`, `DELETE`, `CAS` and `NOOP` commands purely from the log prefix, records
-  idempotent outcomes by request id, and produces a canonical state digest used to verify
-  replica convergence.
-- **Consensus and fencing.** Elections respect log recency; a leader commits only entries of
-  its current term once a quorum has acknowledged them, replicates log suffixes and treats
-  conflicting suffixes as replaceable. Every committed outcome carries a fencing token
-  `<term>:<index>`; a write presenting a token from another term is refused with
+- **Durability and determinism.** Each group stores term, vote, committed log and snapshots
+  in its own SQLite database (`<dataDir>/cluster-raft/group-<groupId>.sqlite`, WAL mode,
+  `synchronous = FULL`): SQLite fsyncs the WAL on every commit, NovaDB keeps an explicit WAL
+  fsync barrier in place of the base storage's per-write `wal_checkpoint(TRUNCATE)` plus
+  main-file fsync (which blocked the event loop past the heartbeat and election budget in
+  three-node tests), and WAL compaction runs through SQLite autocheckpoint and the checkpoint
+  on `close()`. The state machine applies `SET`, `DELETE`, `CAS` and `NOOP` commands purely
+  from the log prefix, records idempotent outcomes by request id, and produces a canonical
+  state digest used to verify replica convergence.
+- **Consensus and fencing.** Elections and replication run in the base Raft runtime (pre-vote,
+  quorum commit, check-quorum leader confirmation); a leader commits only entries of its
+  current term once a quorum has acknowledged them and treats conflicting suffixes as
+  replaceable. Every committed outcome carries a fencing token `<term>:<index>` minted and
+  admitted through the base `mintFencingToken`/`FencingTokenGuard` primitives; a write
+  presenting a token from another term or below the admitted coordinate is refused with
   `E_STORAGE_EPOCH_FENCED`.
-- **Reads.** `readIndex` confirms leadership with a quorum round-trip and returns a proof
-  bound to the confirmed index and term; `leaseRead` serves from the bounded leader lease
-  established by quorum heartbeats. `auto` prefers the lease and falls back to `readIndex`.
-- **Snapshots.** Applied prefixes compact into immutable snapshots sent as `installSnapshot`
-  chunks (8 MiB by default) with offset acknowledgement, total length and digest checks.
-  A follower keeps only the log suffix whose term matches the installed snapshot.
+- **Reads.** `readIndex` commits a NOOP barrier through the base runtime and waits until it
+  is applied locally, returning a proof bound to the confirmed index and term; `leaseRead`
+  asks the base runtime for its quorum-backed read barrier within the configured lease window.
+  `auto` prefers the lease and falls back to `readIndex`. A leader commits one election NOOP
+  entry per term so every term boundary is applied by the state machine and observed by
+  federation consumers.
+- **Snapshots.** Applied prefixes are captured through the base runtime's snapshot path; a
+  lagging follower receives the base chunked snapshot transfer (256 KiB chunks, offset
+  validation, one in-flight transfer per peer). The NovaDB snapshot payload is a versioned
+  object carrying its boundary index, KV state and state digest, and a restore recomputes the
+  digest and rejects malformed payloads.
+- **Transport bridge.** `ClusterRaftTransport` maps cluster node ids to the base runtime's
+  numeric member ids, embeds base Raft wire messages in SCDB `raftFrame` messages, preserves
+  binary snapshot buffers across JSON framing, and applies the node's per-(group, peer)
+  partition filter before sending or delivering a frame.
 - **Partitions and forwarding.** A follower forwards writes and reads to its known leader.
   Injected partitions block both outbound and inbound traffic for named peers; without a
   reachable majority, writes fail with `E_NO_QUORUM` and linearizable reads fail with

@@ -26,7 +26,6 @@ const FAST_RAFT: Partial<RaftConfig> = {
   leaseDurationMs: 80,
   rpcTimeoutMs: 200,
   snapshotThresholdEntries: 8,
-  snapshotChunkBytes: 1024,
   tickIntervalMs: 5,
 };
 
@@ -212,7 +211,7 @@ test('cluster node validates the federation factory and hosts an injected extens
       headers: { authorization: 'Bearer ext-secret', 'x-probe': 'yes' },
     });
     assert.equal(probe.status, 200);
-    assert.deepEqual(resultsOf(probe), { ok: true, header: 'yes', applied: 1 });
+    assert.deepEqual(resultsOf(probe), { ok: true, header: 'yes', applied: 2 });
 
     const echo = await http(port, 'POST', '/federation/echo', {
       headers: { authorization: 'Bearer ext-secret' },

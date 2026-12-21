@@ -2,7 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { connect, createServer } from 'node:net';
 import type { Server, Socket } from 'node:net';
-import { encodeClusterFrame, CLUSTER_PROTOCOL_VERSION, type ClusterMessage } from '../src/protocol.ts';
+import {
+  encodeClusterFrame,
+  CLUSTER_PROTOCOL_VERSION,
+  type ClusterMessage,
+  type ForwardReadReply,
+} from '../src/protocol.ts';
 import { ClusterTransport, ClusterTransportError } from '../src/transport.ts';
 
 function echoHandler(reply: ClusterMessage | null): (from: string, message: ClusterMessage) => Promise<ClusterMessage | null> {
@@ -28,16 +33,27 @@ function echoHandler(reply: ClusterMessage | null): (from: string, message: Clus
   };
 }
 
-const voteMessage: ClusterMessage = {
-  type: 'requestVote',
+const probeMessage: ClusterMessage = {
+  type: 'forwardRead',
   groupId: '1',
-  term: 1,
-  candidateId: 'c',
-  lastLogIndex: 0,
-  lastLogTerm: 0,
+  key: 'k',
+  consistency: 'auto',
 };
 
-const voteReply: ClusterMessage = { type: 'requestVoteReply', term: 1, granted: true };
+function readReply(key: string, value: string): ForwardReadReply {
+  return {
+    type: 'forwardReadReply',
+    ok: true,
+    result: {
+      key,
+      value,
+      applied: 1,
+      proof: { groupId: '1', index: 1, term: 1, leaderId: 'server', mode: 'LEASE_READ' },
+    },
+  };
+}
+
+const probeReply: ClusterMessage = readReply('k', 'v');
 
 test('transport exchanges multiplexed requests over a real TCP link', async () => {
   const server = new ClusterTransport({
@@ -46,8 +62,8 @@ test('transport exchanges multiplexed requests over a real TCP link', async () =
     port: 0,
     peers: [],
     handler: async (_from, message) => {
-      if (message.type === 'requestVote') {
-        return { type: 'requestVoteReply', term: message.term + 1, granted: message.candidateId === 'good' };
+      if (message.type === 'forwardRead') {
+        return readReply(message.key, message.key === 'good' ? 'yes' : 'no');
       }
       return null;
     },
@@ -64,19 +80,24 @@ test('transport exchanges multiplexed requests over a real TCP link', async () =
   await client.start();
   try {
     const replies = await Promise.all([
-      client.request('server', voteMessage, 1000),
-      client.request('server', { ...voteMessage, candidateId: 'bad' }, 1000),
-      client.request('server', { ...voteMessage, candidateId: 'good' }, 1000),
+      client.request('server', probeMessage, 1000),
+      client.request('server', { ...probeMessage, key: 'bad' }, 1000),
+      client.request('server', { ...probeMessage, key: 'good' }, 1000),
     ]);
-    assert.deepEqual(replies[0], { type: 'requestVoteReply', term: 2, granted: false });
-    assert.deepEqual(replies[1], { type: 'requestVoteReply', term: 2, granted: false });
-    assert.deepEqual(replies[2], { type: 'requestVoteReply', term: 2, granted: true });
+    assert.deepEqual(replies[0], readReply('k', 'no'));
+    assert.deepEqual(replies[1], readReply('bad', 'no'));
+    assert.deepEqual(replies[2], readReply('good', 'yes'));
+    await client.send('server', probeMessage);
     await assert.rejects(
-      () => client.request('server', { type: 'forwardRead', groupId: '1', key: 'k', consistency: 'auto' }, 50),
+      () => client.send('unknown', probeMessage),
+      (error: unknown) => error instanceof ClusterTransportError && error.code === 'E_UNKNOWN_PEER',
+    );
+    await assert.rejects(
+      () => client.request('server', { type: 'rpcError', code: 'E_X', detail: 'x' }, 50),
       (error: unknown) => error instanceof ClusterTransportError && error.code === 'E_TIMEOUT',
     );
     await assert.rejects(
-      () => server.request('unknown', voteMessage, 1000),
+      () => server.request('unknown', probeMessage, 1000),
       (error: unknown) => error instanceof ClusterTransportError && error.code === 'E_UNKNOWN_PEER',
     );
     await assert.rejects(
@@ -88,9 +109,55 @@ test('transport exchanges multiplexed requests over a real TCP link', async () =
     await server.close();
   }
   await assert.rejects(
-    () => client.request('server', voteMessage, 100),
+    () => client.request('server', probeMessage, 100),
     (error: unknown) => error instanceof ClusterTransportError && error.code === 'E_CLOSED',
   );
+  await assert.rejects(
+    () => client.send('server', probeMessage),
+    (error: unknown) => error instanceof ClusterTransportError && error.code === 'E_CLOSED',
+  );
+});
+
+test('transport dispatches concurrent inbound requests without head-of-line blocking', async () => {
+  let releaseSlow: (() => void) | null = null;
+  const server = new ClusterTransport({
+    nodeId: 'server',
+    host: '127.0.0.1',
+    port: 0,
+    peers: [],
+    handler: async (_from, message) => {
+      if (message.type !== 'forwardRead') return null;
+      if (message.key === 'slow') {
+        await new Promise<void>((resolve) => {
+          releaseSlow = resolve;
+        });
+      }
+      return readReply(message.key, 'value-' + message.key);
+    },
+  });
+  const port = await server.start();
+  const client = new ClusterTransport({
+    nodeId: 'client',
+    host: '127.0.0.1',
+    port: 0,
+    peers: [{ nodeId: 'server', host: '127.0.0.1', port }],
+    handler: async () => null,
+  });
+  await client.start();
+  try {
+    const slow = client.request('server', { ...probeMessage, key: 'slow' }, 2000);
+    for (let attempt = 0; attempt < 100 && releaseSlow === null; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.notEqual(releaseSlow, null);
+    const fast = await client.request('server', { ...probeMessage, key: 'fast' }, 1000);
+    assert.deepEqual(fast, readReply('fast', 'value-fast'));
+    (releaseSlow as unknown as () => void)();
+    assert.deepEqual(await slow, readReply('slow', 'value-slow'));
+  } finally {
+    await client.close();
+    await server.close();
+  }
 });
 
 test('transport maps handler failures and malformed incoming frames', async () => {
@@ -105,9 +172,9 @@ test('transport maps handler failures and malformed incoming frames', async () =
       if (mode === 'throw-value') throw 'raw-failure';
       if (mode === 'slow') {
         await new Promise((resolve) => setTimeout(resolve, 80));
-        return voteReply;
+        return probeReply;
       }
-      return voteReply;
+      return probeReply;
     },
   });
   const port = await server.start();
@@ -116,18 +183,18 @@ test('transport maps handler failures and malformed incoming frames', async () =
     host: '127.0.0.1',
     port: 0,
     peers: [{ nodeId: 'server', host: '127.0.0.1', port }],
-    handler: echoHandler(voteReply),
+    handler: echoHandler(probeReply),
   });
   await client.start();
   try {
     await assert.rejects(
-      () => client.request('server', voteMessage, 1000),
+      () => client.request('server', probeMessage, 1000),
       (error: unknown) =>
         error instanceof ClusterTransportError && error.code === 'E_INTERNAL' && /boom/.test(error.message),
     );
     mode = 'throw-value';
     await assert.rejects(
-      () => client.request('server', voteMessage, 1000),
+      () => client.request('server', probeMessage, 1000),
       (error: unknown) =>
         error instanceof ClusterTransportError &&
         error.code === 'E_INTERNAL' &&
@@ -135,12 +202,12 @@ test('transport maps handler failures and malformed incoming frames', async () =
     );
     mode = 'slow';
     await assert.rejects(
-      () => client.request('server', voteMessage, 20),
+      () => client.request('server', probeMessage, 20),
       (error: unknown) => error instanceof ClusterTransportError && error.code === 'E_TIMEOUT',
     );
     await new Promise((resolve) => setTimeout(resolve, 100));
     mode = 'ok';
-    assert.deepEqual(await client.request('server', voteMessage, 1000), voteReply);
+    assert.deepEqual(await client.request('server', probeMessage, 1000), probeReply);
 
     const raw = connect({ host: '127.0.0.1', port });
     await new Promise<void>((resolve) => raw.once('connect', () => resolve()));
@@ -149,7 +216,7 @@ test('transport maps handler failures and malformed incoming frames', async () =
     garbage.writeUInt32BE(32 * 1024 * 1024, 0);
     raw.write(garbage);
     await closed;
-    assert.deepEqual(await client.request('server', voteMessage, 1000), voteReply);
+    assert.deepEqual(await client.request('server', probeMessage, 1000), probeReply);
   } finally {
     await client.close();
     await server.close();
@@ -174,7 +241,7 @@ test('transport rejects bad peer frames, failed connects and pending calls on cl
   await client.start();
   try {
     await assert.rejects(
-      () => client.request('dead', voteMessage, 1000),
+      () => client.request('dead', probeMessage, 1000),
       (error: unknown) => error instanceof ClusterTransportError && error.code === 'E_CONNECT_FAILED',
     );
   } finally {
@@ -203,7 +270,7 @@ test('transport rejects bad peer frames, failed connects and pending calls on cl
   await client2.start();
   try {
     await assert.rejects(
-      () => client2.request('raw', voteMessage, 1000),
+      () => client2.request('raw', probeMessage, 1000),
       (error: unknown) => error instanceof ClusterTransportError && error.code === 'E_PROTOCOL',
     );
   } finally {
@@ -227,14 +294,14 @@ test('transport rejects bad peer frames, failed connects and pending calls on cl
   });
   await client3.start();
   try {
-    const pending = client3.request('drop', voteMessage, 5000);
+    const pending = client3.request('drop', probeMessage, 5000);
     await new Promise((resolve) => setTimeout(resolve, 50));
     dropHolder.socket?.destroy();
     await assert.rejects(
       () => pending,
       (error: unknown) => error instanceof ClusterTransportError && error.code === 'E_CLOSED',
     );
-    const timedOut = client3.request('drop', voteMessage, 20);
+    const timedOut = client3.request('drop', probeMessage, 20);
     await assert.rejects(
       () => timedOut,
       (error: unknown) => error instanceof ClusterTransportError && error.code === 'E_TIMEOUT',
@@ -265,13 +332,13 @@ test('transport accepts raw valid frames and skips null replies', async () => {
   await new Promise<void>((resolve) => socket.once('connect', () => resolve()));
   try {
     socket.write(
-      encodeClusterFrame({ version: CLUSTER_PROTOCOL_VERSION, from: 'raw', rpcId: 9, message: voteMessage }),
+      encodeClusterFrame({ version: CLUSTER_PROTOCOL_VERSION, from: 'raw', rpcId: 9, message: probeMessage }),
     );
     const deadline = Date.now() + 2000;
     while (received === null && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    assert.deepEqual(received, voteMessage);
+    assert.deepEqual(received, probeMessage);
   } finally {
     socket.destroy();
     await server.close();
@@ -314,7 +381,7 @@ test('transport rejects an occupied listen port and fails pending calls on close
   });
   await client.start();
   try {
-    const pending = client.request('hold', voteMessage, 5000);
+    const pending = client.request('hold', probeMessage, 5000);
     for (let attempt = 0; attempt < 100 && held.length === 0; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
@@ -350,7 +417,7 @@ test('transport tolerates reset sockets and unserializable handler replies', asy
   await resetClient.start();
   try {
     await assert.rejects(
-      () => resetClient.request('hiding', voteMessage, 2000),
+      () => resetClient.request('hiding', probeMessage, 2000),
       (error: unknown) =>
         error instanceof ClusterTransportError &&
         (error.code === 'E_CLOSED' || error.code === 'E_TIMEOUT'),
@@ -379,7 +446,7 @@ test('transport tolerates reset sockets and unserializable handler replies', asy
         version: CLUSTER_PROTOCOL_VERSION,
         from: 'raw',
         rpcId: 1,
-        message: voteMessage,
+        message: probeMessage,
       }),
     );
     await closed;
@@ -393,7 +460,7 @@ test('transport tolerates reset sockets and unserializable handler replies', asy
     host: '127.0.0.1',
     port: 0,
     peers: [],
-    handler: async () => voteReply,
+    handler: async () => probeReply,
   });
   const resettingPort = await resettingServer.start();
   const rawReset = connect({ host: '127.0.0.1', port: resettingPort });

@@ -1,7 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
-import { join } from 'node:path';
 import type {
   ClusterCheckpointResult,
   ClusterCommand,
@@ -37,7 +36,7 @@ import type {
   ForwardReadMessage,
   ForwardReadReply,
 } from './protocol.ts';
-import { StateStore } from './state.ts';
+import { ClusterRaftTransport, assignNodeNumbers } from './raft-transport.ts';
 import { ClusterTransport, ClusterTransportError } from './transport.ts';
 
 const NODE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -344,8 +343,8 @@ function checkBearer(header: string | undefined, expectedToken: string): void {
  */
 export class ClusterNode {
   readonly config: ResolvedNodeConfig;
-  readonly #store: StateStore;
   readonly #transport: ClusterTransport;
+  readonly #raftTransport: ClusterRaftTransport;
   readonly #groups = new Map<string, RaftGroup>();
   readonly #peerById = new Map<string, ClusterPeerConfig>();
   readonly #partitions = new Map<string, ClusterPartitionRecord>();
@@ -359,7 +358,6 @@ export class ClusterNode {
 
   constructor(config: ClusterNodeConfig) {
     this.config = parseClusterNodeConfig(config);
-    this.#store = new StateStore(join(this.config.dataDir, 'cluster-state'));
     for (const peer of this.config.peers) this.#peerById.set(peer.nodeId, peer);
     this.#transport = new ClusterTransport({
       nodeId: this.config.nodeId,
@@ -369,6 +367,13 @@ export class ClusterNode {
       handler: (from, message) => this.#onMessage(from, message),
     });
     const members = [this.config.nodeId, ...this.config.peers.map((peer) => peer.nodeId)];
+    const identity = assignNodeNumbers(members);
+    this.#raftTransport = new ClusterRaftTransport({
+      identity,
+      nodeId: this.config.nodeId,
+      sendFrame: (peerId, message) => this.#transport.send(peerId, message),
+      isPartitioned: (groupId, peerId) => this.#isPartitioned(groupId, peerId),
+    });
     const groupIds = Array.from({ length: this.config.groups }, (_value, index) => String(index + 1));
     this.#capabilities =
       this.config.federation === undefined
@@ -389,9 +394,9 @@ export class ClusterNode {
         groupId,
         nodeId: this.config.nodeId,
         members,
-        store: this.#store,
-        send: (peerId, message) => this.#sendRaft(groupId, peerId, message),
+        dataDir: this.config.dataDir,
         config: this.config.raft,
+        transport: this.#raftTransport,
         onApplied: (entry, outcome) => this.#federation?.onApplied(groupId, entry, outcome),
       });
       this.#groups.set(groupId, group);
@@ -415,24 +420,42 @@ export class ClusterNode {
     const server = createServer((req, res) => {
       void this.#handleHttp(req, res);
     });
-    const httpPort = await new Promise<number>((resolve, reject) => {
-      const onError = (error: Error): void => {
-        server.off('listening', onListening);
-        reject(new ClusterConfigError(`cluster HTTP listen failed: ${error.message}`));
-      };
-      const onListening = (): void => {
-        server.off('error', onError);
-        const address = server.address() as { port: number };
-        resolve(address.port);
-      };
-      server.once('error', onError);
-      server.once('listening', onListening);
-      server.listen(this.config.httpPort, this.config.host);
-    });
+    let httpPort: number;
+    try {
+      httpPort = await new Promise<number>((resolve, reject) => {
+        const onError = (error: Error): void => {
+          server.off('listening', onListening);
+          reject(new ClusterConfigError(`cluster HTTP listen failed: ${error.message}`));
+        };
+        const onListening = (): void => {
+          server.off('error', onError);
+          const address = server.address() as { port: number };
+          resolve(address.port);
+        };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen(this.config.httpPort, this.config.host);
+      });
+    } catch (error) {
+      await this.#transport.close();
+      throw error;
+    }
     this.#httpServer = server;
     this.#httpPort = httpPort;
+    try {
+      for (const group of this.#groups.values()) await group.start();
+    } catch (error) {
+      await Promise.all([...this.#groups.values()].map((group) => group.stop()));
+      this.#httpServer = null;
+      this.#httpPort = null;
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+      await this.#transport.close();
+      throw error;
+    }
     this.#started = true;
-    for (const group of this.#groups.values()) group.start();
     this.#federation?.start();
     return { host: this.config.host, raftPort, httpPort };
   }
@@ -441,7 +464,7 @@ export class ClusterNode {
     if (this.#closing !== null) return this.#closing;
     this.#closing = (async () => {
       await this.#federation?.stop();
-      for (const group of this.#groups.values()) group.stop();
+      await Promise.all([...this.#groups.values()].map((group) => group.stop()));
       const server = this.#httpServer;
       this.#httpServer = null;
       this.#started = false;
@@ -454,15 +477,6 @@ export class ClusterNode {
       await this.#transport.close();
     })();
     return this.#closing;
-  }
-
-  #sendRaft(groupId: string, peerId: string, message: ClusterMessage): Promise<ClusterMessage> {
-    if (this.#isPartitioned(groupId, peerId)) {
-      return Promise.reject(
-        new ClusterTransportError('E_PARTITIONED', `group ${groupId} is partitioned from ${peerId}`),
-      );
-    }
-    return this.#transport.request(peerId, message, this.config.raft.rpcTimeoutMs);
   }
 
   #partitionId(groupId: string, nodeId: string): string {
@@ -483,24 +497,16 @@ export class ClusterNode {
 
   async #onMessage(from: string, message: ClusterMessage): Promise<ClusterMessage | null> {
     switch (message.type) {
-      case 'requestVote':
-      case 'appendEntries':
-      case 'installSnapshot': {
-        const group = this.#groups.get(message.groupId);
-        if (group === undefined) {
-          return { type: 'rpcError', code: 'E_NOT_FOUND', detail: `unknown group ${message.groupId}` };
-        }
-        if (this.#isPartitioned(message.groupId, from)) {
-          return { type: 'rpcError', code: 'E_PARTITIONED', detail: `group ${message.groupId} partitioned from ${from}` };
-        }
-        return group.receive(message);
+      case 'raftFrame': {
+        this.#raftTransport.deliver(from, message);
+        return null;
       }
       case 'forwardCommand':
         return this.#handleForwardCommand(message);
       case 'forwardRead':
         return this.#handleForwardRead(message);
       default:
-        return { type: 'rpcError', code: 'E_BAD_REQUEST', detail: `unexpected message type ${message.type}` };
+        return { type: 'rpcError', code: 'E_BAD_REQUEST', detail: 'unexpected message type' };
     }
   }
 
@@ -534,7 +540,7 @@ export class ClusterNode {
     if (group.role === 'leader') {
       return group.propose(command, { ...options, timeoutMs: this.config.operationTimeoutMs });
     }
-    const leaderId = group.leaderId;
+    const leaderId = await group.leaderNodeId();
     if (leaderId === null) {
       throw new NovaError('E_NOT_LEADER', `no known leader for group ${groupId}`, { groupId, leaderId });
     }
@@ -576,7 +582,7 @@ export class ClusterNode {
       const proof = await this.#proveRead(group, consistency);
       return { key, value: group.localValue(key), applied: proof.index, proof };
     }
-    const leaderId = group.leaderId;
+    const leaderId = await group.leaderNodeId();
     if (leaderId === null) {
       throw new NovaError('E_NOT_LEADER', `no known leader for group ${groupId}`, { groupId, leaderId });
     }
@@ -600,10 +606,10 @@ export class ClusterNode {
   }
 
   async #proveRead(group: RaftGroup, consistency: ClusterConsistency): Promise<ClusterReadProof> {
-    if (consistency === 'lease') return group.leaseRead();
+    if (consistency === 'lease') return group.leaseRead(this.config.operationTimeoutMs);
     if (consistency === 'readindex') return group.readIndex(this.config.operationTimeoutMs);
     try {
-      return group.leaseRead();
+      return await group.leaseRead(this.config.operationTimeoutMs);
     } catch {
       return group.readIndex(this.config.operationTimeoutMs);
     }
@@ -641,9 +647,9 @@ export class ClusterNode {
   }
 
   /** Compact a group's applied state into a snapshot. */
-  snapshot(groupId: string): ClusterCheckpointResult {
+  async snapshot(groupId: string): Promise<ClusterCheckpointResult> {
     const group = this.#requireGroup(groupId);
-    const result = group.createSnapshot();
+    const result = await group.createSnapshot();
     return {
       groupId,
       bytes: result.bytes,
@@ -691,10 +697,23 @@ export class ClusterNode {
       .sort((left, right) => Number(left.groupId) - Number(right.groupId));
   }
 
-  groupDetail(groupId: string): Record<string, unknown> {
+  async #settleLeaders(): Promise<void> {
+    await Promise.all(
+      [...this.#groups.values()].map(async (group) => {
+        if (group.role === 'leader') {
+          await group.ensureElectionNoop(this.config.operationTimeoutMs);
+        }
+      }),
+    );
+  }
+
+  async groupDetail(groupId: string): Promise<Record<string, unknown>> {
     const group = this.#requireGroup(groupId);
+    if (group.role === 'leader') {
+      await group.ensureElectionNoop(this.config.operationTimeoutMs);
+    }
     const status = group.status();
-    const replication = group.replicationState();
+    const replication = await group.replicationState();
     const partitionedPeers = [...this.#partitions.values()]
       .filter((record) => record.groupId === groupId)
       .map((record) => record.nodeId)
@@ -941,32 +960,39 @@ export class ClusterNode {
       return this.#readBarrier(groupId, body.consistencyLevel);
     });
 
-    this.#router.add('GET', '/control/cluster/groups', () => ({
-      status: 200,
-      results: {
-        groups: this.groupStatuses().map((status) => ({
-          groupId: status.groupId,
-          replicas: status.replicas.length,
-          leaderId: status.leaderId,
-          term: status.term,
-          commitIndex: status.commitIndex,
-          role: status.role,
-        })),
-      },
-      applied: this.#maxApplied(),
-    }));
-
-    this.#router.add('GET', '/control/cluster/groups/:groupId', (params) => {
-      const groupId = this.#requireGroupParam(params.groupId as string);
+    this.#router.add('GET', '/control/cluster/groups', async () => {
+      await this.#settleLeaders();
       return {
         status: 200,
-        results: { group: this.groupDetail(groupId) },
+        results: {
+          groups: this.groupStatuses().map((status) => ({
+            groupId: status.groupId,
+            replicas: status.replicas.length,
+            leaderId: status.leaderId,
+            term: status.term,
+            commitIndex: status.commitIndex,
+            role: status.role,
+          })),
+        },
         applied: this.#maxApplied(),
       };
     });
 
-    this.#router.add('GET', '/control/cluster/groups/:groupId/leader', (params) => {
+    this.#router.add('GET', '/control/cluster/groups/:groupId', async (params) => {
       const groupId = this.#requireGroupParam(params.groupId as string);
+      return {
+        status: 200,
+        results: { group: await this.groupDetail(groupId) },
+        applied: this.#maxApplied(),
+      };
+    });
+
+    this.#router.add('GET', '/control/cluster/groups/:groupId/leader', async (params) => {
+      const groupId = this.#requireGroupParam(params.groupId as string);
+      const group = this.#requireGroup(groupId);
+      if (group.role === 'leader') {
+        await group.ensureElectionNoop(this.config.operationTimeoutMs);
+      }
       const leader = this.groupLeader(groupId);
       return {
         status: 200,
@@ -981,7 +1007,7 @@ export class ClusterNode {
       applied: this.#maxApplied(),
     }));
 
-    this.#router.add('POST', '/control/cluster/checkpoint', (_params, ctx) => {
+    this.#router.add('POST', '/control/cluster/checkpoint', async (_params, ctx) => {
       if (!isPlainObject(ctx.body)) {
         throw new NovaError('E_VALIDATION_FAILED', 'request body must be an object');
       }
@@ -989,7 +1015,7 @@ export class ClusterNode {
       if (typeof ctx.body.groupId !== 'string') {
         throw new NovaError('E_VALIDATION_FAILED', 'groupId must be a string');
       }
-      const checkpoint = this.snapshot(ctx.body.groupId);
+      const checkpoint = await this.snapshot(ctx.body.groupId);
       return {
         status: 200,
         results: { checkpoint },

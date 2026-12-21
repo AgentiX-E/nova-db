@@ -91,11 +91,37 @@ test('source import graph is acyclic and each package reaches its mapped base pa
 });
 
 test('cluster framing computes CRC32 through the db-cluster base helper', () => {
-  const message: ClusterMessage = { type: 'requestVoteReply', term: 3, granted: true };
+  const message: ClusterMessage = {
+    type: 'forwardRead',
+    groupId: '1',
+    key: 'k',
+    consistency: 'readindex',
+  };
   const envelope: ClusterEnvelope = { version: CLUSTER_PROTOCOL_VERSION, from: 'n1', rpcId: 9, message };
   const payload = Buffer.from(JSON.stringify(envelope), 'utf8');
   const frame = encodeClusterFrame(envelope);
   assert.equal(frame.readUInt32BE(30), upstreamCrc32.unsigned(payload));
+});
+
+test('cluster consensus storage, fencing and snapshots delegate to db-cluster primitives', () => {
+  const raftSource = readFileSync(join(ROOT, 'packages/cluster/src/raft.ts'), 'utf8');
+  const protocolSource = readFileSync(join(ROOT, 'packages/cluster/src/protocol.ts'), 'utf8');
+  for (const primitive of [
+    'RaftGroup as BaseRaftGroup',
+    'SqliteStorage',
+    'FencingTokenGuard',
+    'mintFencingToken',
+  ]) {
+    assert.equal(raftSource.includes(primitive), true, `raft runtime must use ${primitive}`);
+  }
+  assert.equal(protocolSource.includes('crc32'), true);
+  for (const legacy of ['StateStore', 'PersistedGroupState', 'RequestVoteMessage', 'AppendEntriesMessage']) {
+    assert.equal(
+      `${raftSource}${protocolSource}`.includes(legacy),
+      false,
+      `legacy self-written raft symbol ${legacy} must be gone`,
+    );
+  }
 });
 
 test('the node package runtime surface no longer exports cluster or federation classes', async () => {

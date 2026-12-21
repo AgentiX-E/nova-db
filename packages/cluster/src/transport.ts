@@ -4,6 +4,7 @@ import {
   CLUSTER_PROTOCOL_VERSION,
   ClusterFrameDecoder,
   encodeClusterFrame,
+  type ClusterEnvelope,
   type ClusterMessage,
 } from './protocol.ts';
 
@@ -162,6 +163,26 @@ export class ClusterTransport {
     });
   }
 
+  /** Write one envelope without expecting a reply; failures reject before writing. */
+  async send(peerId: string, message: ClusterMessage): Promise<void> {
+    if (this.#server === null) {
+      throw new ClusterTransportError('E_CLOSED', 'transport is not started');
+    }
+    const rpcId = this.#nextRpcId;
+    this.#nextRpcId += 1;
+    const frame = encodeClusterFrame({
+      version: CLUSTER_PROTOCOL_VERSION,
+      from: this.#nodeId,
+      rpcId,
+      message,
+    });
+    const socket = await this.#ensureSocket(peerId);
+    if (socket.destroyed) {
+      throw new ClusterTransportError('E_CLOSED', `connection to ${peerId} closed`);
+    }
+    socket.write(frame);
+  }
+
   #ensureSocket(peerId: string): Promise<Socket> {
     if (this.#server === null) {
       return Promise.reject(new ClusterTransportError('E_CLOSED', 'transport is not started'));
@@ -222,46 +243,48 @@ export class ClusterTransport {
 
   #attachIncoming(socket: Socket): void {
     const decoder = new ClusterFrameDecoder();
-    let chain = Promise.resolve();
     socket.on('data', (chunk: Buffer) => {
-      chain = chain.then(async () => {
-        let envelopes;
-        try {
-          envelopes = decoder.push(chunk);
-        } catch {
-          socket.destroy();
-          return;
-        }
-        for (const envelope of envelopes) {
-          let reply: ClusterMessage | null;
-          try {
-            reply = await this.#handler(envelope.from, envelope.message);
-          } catch (error) {
-            reply = {
-              type: 'rpcError',
-              code: 'E_INTERNAL',
-              detail: error instanceof Error ? error.message : 'cluster handler failed',
-            };
-          }
-          if (reply !== null && !socket.destroyed) {
-            socket.write(
-              encodeClusterFrame({
-                version: CLUSTER_PROTOCOL_VERSION,
-                from: this.#nodeId,
-                rpcId: envelope.rpcId,
-                message: reply,
-              }),
-            );
-          }
-        }
-      });
-      chain.catch(() => {
+      let envelopes;
+      try {
+        envelopes = decoder.push(chunk);
+      } catch {
         socket.destroy();
-      });
+        return;
+      }
+      for (const envelope of envelopes) {
+        void this.#dispatchIncoming(socket, envelope);
+      }
     });
     socket.on('error', () => {
       // The close handler owns socket cleanup.
     });
+  }
+
+  async #dispatchIncoming(socket: Socket, envelope: ClusterEnvelope): Promise<void> {
+    let reply: ClusterMessage | null;
+    try {
+      reply = await this.#handler(envelope.from, envelope.message);
+    } catch (error) {
+      reply = {
+        type: 'rpcError',
+        code: 'E_INTERNAL',
+        detail: error instanceof Error ? error.message : 'cluster handler failed',
+      };
+    }
+    if (reply !== null && !socket.destroyed) {
+      try {
+        socket.write(
+          encodeClusterFrame({
+            version: CLUSTER_PROTOCOL_VERSION,
+            from: this.#nodeId,
+            rpcId: envelope.rpcId,
+            message: reply,
+          }),
+        );
+      } catch {
+        socket.destroy();
+      }
+    }
   }
 
   #failPeer(peerId: string, error: ClusterTransportError): void {

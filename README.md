@@ -24,16 +24,19 @@ on the npm-installed `@agentix-e/db-federation@3.0.0`) in the one-way chain
 The cluster package owns the cluster HTTP data plane and a federation extension port, and the
 federation package injects its runtime factory into it instead of the cluster importing upward.
 
-The package boundary and base-dependency declarations are restored (D-N8b). The remaining
-design-conformance debt is recorded in
-[docs/architecture/design-conformance.md](docs/architecture/design-conformance.md): the cluster
-consensus/storage/transport runtime is still the in-package implementation rather than an
-adapter over `@agentix-e/db-cluster@3.0.0` primitives, the federation surface is still a
-one-way home-to-mirror prototype rather than the target per-DC active topology with dual
-deduplication and mTLS, cluster groups do not yet share the single-node table/item/view/tenancy
-commit chain, and cross-group atomic coordination, OWL 2 DL classification and the remaining
-PostgreSQL wire and extension surfaces are not complete. Those are open P0/P1 items and are not
-claimed as conforming.
+The package boundary and base-dependency declarations are restored (D-N8b), and the cluster
+consensus runtime now delegates to `@agentix-e/db-cluster@3.0.0` primitives (D-N8c): each
+group runs on the base `RaftGroup`/`RaftAdapter` consensus runtime, durable `SqliteStorage`
+(SQLite WAL with `synchronous = FULL`), base chunked snapshots and the base fencing token
+primitives, while NovaDB keeps its deterministic KV state machine, idempotency ledger,
+authority validation, group routing and HTTP surface. The remaining design-conformance debt
+is recorded in
+[docs/architecture/design-conformance.md](docs/architecture/design-conformance.md): cluster
+groups do not yet share the single-node table/item/view/tenancy commit chain, the federation
+surface is still a one-way home-to-mirror prototype rather than the target per-DC active
+topology with dual deduplication and mTLS, and cross-group atomic coordination, OWL 2 DL
+classification and the remaining PostgreSQL wire and extension surfaces are not complete.
+Those are open P0/P1 items and are not claimed as conforming.
 
 ## Status
 
@@ -41,7 +44,7 @@ claimed as conforming.
 |---|---|
 | Architecture contract | Frozen and documented (see [docs/architecture/overview.md](docs/architecture/overview.md)) |
 | Single-node implementation | `@agentix-e/novadb-specs` (type-only contracts) and `@agentix-e/novadb-node` (config, checksummed WAL, item engine, jobs, views, transactions, queries, manifests, tenancy, HTTP gateway) implemented and covered by tests |
-| Single-cluster Multi-Raft runtime (delivery package restored; base-runtime replacement open) | `@agentix-e/novadb-cluster` in `packages/cluster` (depending on npm-installed `@agentix-e/db-cluster@3.0.0` and `@agentix-e/novadb-node`) and the `novadb-cluster` CLI implement real-TCP Multi-Raft groups with elections, replication, fencing tokens, read-index and lease reads, chunked snapshots, partition injection and an HTTP gateway over a deterministic replicated KV state machine, using the frozen 4-byte length prefix plus 30-byte `SCDB` frame (`magic`, `layout`, `shardId`, `u64 index`, `u64 term`, CRC32 computed through the `db-cluster` base helper). Exercised by single-process, three-node, five-node and spawned-CLI tests; replacing the remaining in-package Raft/storage/transport runtime with `db-cluster` primitives and sharing the single-node commit chain remain open P0-2 conformance items |
+| Single-cluster Multi-Raft runtime (db-cluster base runtime adopted; single-node commit-chain unification open) | `@agentix-e/novadb-cluster` in `packages/cluster` (depending on npm-installed `@agentix-e/db-cluster@3.0.0` and `@agentix-e/novadb-node`) and the `novadb-cluster` CLI implement real-TCP Multi-Raft groups over the base `RaftGroup`/`RaftAdapter` consensus runtime, durable per-group `SqliteStorage` (SQLite WAL with `synchronous = FULL`; per-commit WAL fsync kept, per-write `wal_checkpoint(TRUNCATE)` replaced by a WAL-only barrier so heartbeats are not blocked past election timeouts, WAL compaction left to SQLite autocheckpoint and `close()`), base chunked snapshot capture/install, base fencing token minting/admission (`mintFencingToken`, `FencingTokenGuard`), base read barriers, and a shared-transport adapter (`ClusterRaftTransport`) that carries base Raft wire messages inside the frozen 4-byte length prefix plus 30-byte `SCDB` frame (`magic`, `layout`, `shardId`, `u64 index`, `u64 term`, CRC32 computed through the `db-cluster` base helper) while preserving binary snapshot payloads. NovaDB retains the deterministic KV state machine and idempotency ledger (`KvReplica`), command/fencing validation, election NOOP barrier, group routing/forwarding, partition injection and HTTP gateway. Exercised by single-process, three-node, five-node and spawned-CLI multi-process E2E tests including leader kill/restart catch-up and partitions; sharing the single-node table/item/view/tenancy commit chain remains an open P0-2 conformance item |
 | Multi-cluster federation runtime (delivery package restored; non-conforming prototype) | `@agentix-e/novadb-federation` in `packages/federation` (depending on npm-installed `@agentix-e/db-federation@3.0.0` and injected into the cluster through the cluster extension port; `novadb-federation` CLI) implements a one-way home-to-mirror envelope outbox, durable mirror inbox ledgers with a `db-federation` `DedupRing` fast path, Merkle-bucket anti-entropy repair and quota admission, exercised by in-process and independent two-process E2E tests. This is **not** the white-paper federation design: independent per-DC Raft groups, dual deduplication on `(origin, lsn)` and `(dc, uri, watermark)`, mTLS, and active-active capability remain open P0-3 conformance items |
 | Query algebra slice | `POST /queries` implements the SQL/Cypher subset plus a read-only SPARQL 1.1 query profile (BGP, OPTIONAL, UNION, FILTER, BIND with typed value expressions and SPARQL built-ins plus `STRDT`, `STRLANG`, `STRSTARTS`, `STRENDS`, `CONTAINS`, `STRBEFORE`, `STRAFTER`, `SUBSTR`, `REPLACE`, `ENCODE_FOR_URI`, `LANGMATCHES`, `SAMETERM`, `ISNUMERIC`, `ABS`, `CEIL`, `FLOOR`, `ROUND`, inline VALUES data blocks with UNDEF and trailing VALUES clauses, MINUS, aggregates `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`GROUP_CONCAT`/`SAMPLE` with `DISTINCT` arguments and typed value-expression arguments, expression projections `(expr AS ?v)`, `GROUP BY` variables and expressions, `HAVING`, forward, inverse and negated property paths, subqueries, DISTINCT/REDUCED, ORDER BY, LIMIT/OFFSET slices, IN/NOT IN, EXISTS/NOT EXISTS, predicate/object lists, `@lang` tags, BASE resolution, ASK, CONSTRUCT graph templates, DESCRIBE IRI/variable/wildcard graph results, and live `SERVICE` / `SERVICE SILENT` federation; group-scoped `FILTER` evaluation, independent `UNION`/nested-group joins, exact scaled-decimal `SUM` and `AVG`, and multiset-preserving property paths are covered by local regressions and a pinned W3C SPARQL 1.1 harness run), four-metric local vector `nearest` search, durable tenant-scoped `ONTOLOGY_LOAD` with N-Triples and Turtle 1.1 (`ttl`) parsing and WAL replay, and bounded runtime ontology assessment (`rdfs`, `owl2rl`, `owl2el` profiles, disjointness detection, closed SHACL-style node shapes); tested by real HTTP/WAL/remote-endpoint tests with four-dimension coverage ≥95% per source file. `SERVICE` fetches run under a `federation` allowlist with `authToken`, `timeoutMs`, `quotaPerMinute` and `maxPathNodes` admission, require an ETag snapshot anchor, return frozen anchors with `federated: true` and `verdict: UNVERIFIED`, and rewrite `SERVICE SILENT` failures to `FEDERATED_SILENT_REJECTED`; variable service endpoints, `FROM`/`GRAPH`, blank-node query/template patterns, expressions inside CONSTRUCT templates and SPARQL Update are not implemented |
 | Ontology assessment | `lang: "assess"` runs deterministic closure for the three runtime profiles, disjointness and closed shapes, and refuses online (`owl2dl`) and frozen (`owl2dl-frozen`) DL reasoning by name |
@@ -145,13 +148,17 @@ outside the single-node profile report `422 E_SEMANTIC_UNSUPPORTED` or the named
 error instead of pretending to run.
 
 The single-cluster Multi-Raft runtime runs several consensus groups in one process or across
-three or more processes. Each group owns durable term/vote/log/snapshot metadata, a
-deterministic KV state machine with an idempotent request ledger and a TCP Raft transport
-using the frozen 4-byte big-endian length prefix followed by the 30-byte `SCDB` header
-(`magic`, `layout`, `shardId`, `u64 index`, `u64 term`, CRC32) and a 16 MiB payload cap. Leaders reject stale fencing tokens with
-`E_STORAGE_EPOCH_FENCED`, commit only current-term entries acknowledged by a quorum, prove
-reads through a quorum read-index round or a bounded lease, and compact applied logs into
-chunked snapshots that lagging followers install. Followers forward writes and reads to the
+three or more processes. Each group runs on the base `db-cluster` Raft runtime with durable
+per-group SQLite storage (`<dataDir>/cluster-raft/group-<groupId>.sqlite`, SQLite WAL with
+`synchronous = FULL`) and a NovaDB deterministic KV state machine with an idempotent request
+ledger (`KvReplica`). Base Raft wire messages travel through the shared TCP transport inside
+the frozen 4-byte big-endian length prefix followed by the 30-byte `SCDB` header (`magic`,
+`layout`, `shardId`, `u64 index`, `u64 term`, CRC32) with a 16 MiB payload cap. Leaders reject
+stale fencing tokens with `E_STORAGE_EPOCH_FENCED`, commit only current-term entries
+acknowledged by a quorum, prove reads through a quorum read-index round or a bounded lease,
+and compact applied logs into snapshots transferred in chunks by the base runtime; NovaDB
+snapshot payloads carry a format version, boundary index, KV state and state digest that is
+recomputed and checked on restore. Followers forward writes and reads to the
 known leader; partitions are injected in both directions through the control plane and
 refuse progress with `E_NO_QUORUM` or `E_QUORUM_UNCONFIRMED`.
 
@@ -233,13 +240,13 @@ answers `429 E_FEDERATION_QUOTA_EXCEEDED` with `Retry-After`; unavailability and
 faults are classified into named retryable and dead-letter states with an explicit retry
 route. Home and mirror processes are covered by an independent two-process E2E test. The
 delivery packages `@agentix-e/novadb-cluster` and `@agentix-e/novadb-federation` and their base
-dependency declarations are restored (D-N8b); replacing the in-package consensus/federation
-runtime with `@agentix-e/db-cluster@3.0.0`/`@agentix-e/db-federation@3.0.0` primitives and
-implementing the per-DC active federation contract are the next P0 remediation items (P0-2 and
-P0-3); cross-group atomic coordination, OWL 2 DL classification and frozen entailment sets, the
-remaining PostgreSQL wire features (`OAUTHBEARER`, delegated `pg_hba` methods,
-`clientcert`/`map`/`include` options, direct TLS negotiation, `COPY ... FROM` and binary
-`COPY`) and the remaining extensions follow.
+dependency declarations are restored (D-N8b), and the cluster consensus runtime now delegates
+to `@agentix-e/db-cluster@3.0.0` primitives (D-N8c); replacing the federation prototype with
+the per-DC active contract on `@agentix-e/db-federation@3.0.0`, unifying cluster groups with
+the single-node commit chain, cross-group atomic coordination, OWL 2 DL classification and
+frozen entailment sets, the remaining PostgreSQL wire features (`OAUTHBEARER`, delegated
+`pg_hba` methods, `clientcert`/`map`/`include` options, direct TLS negotiation, `COPY ... FROM`
+and binary `COPY`) and the remaining extensions follow.
 
 ## Documentation map
 

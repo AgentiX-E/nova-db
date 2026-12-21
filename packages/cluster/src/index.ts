@@ -20,7 +20,6 @@ export type {
   ClusterRouteRegistrar,
 } from './extension.ts';
 export {
-  CLUSTER_SNAPSHOT_CHUNK_BYTES,
   ClusterConfigError,
   DEFAULT_RAFT_CONFIG,
   RaftGroup,
@@ -28,21 +27,23 @@ export {
   parseRaftConfig,
   type RaftConfig,
   type RaftGroupOptions,
+  type RaftLogEntry,
 } from './raft.ts';
 export {
   ClusterStateError,
-  StateStore,
   applyToState,
   cloneKvState,
+  decodeSnapshotPayload,
   emptyKvState,
+  encodeSnapshotPayload,
+  parseAppliedCommand,
   parseKvState,
-  parsePersistedGroupState,
   serializeKvState,
   stateDigest,
+  type AppliedCommandPayload,
   type AppliedOutcome,
   type KvState,
-  type PersistedGroupState,
-  type SnapshotData,
+  type SnapshotPayload,
   type StoredOutcome,
 } from './state.ts';
 export {
@@ -51,19 +52,17 @@ export {
   CLUSTER_PROTOCOL_VERSION,
   MAX_CLUSTER_FRAME_BYTES,
   encodeClusterFrame,
-  type AppendEntriesMessage,
-  type AppendEntriesReply,
   type ClusterEnvelope,
+  type ClusterFrameHeader,
+  type ClusterFrameMetadata,
   type ClusterMessage,
+  type ClusterRaftWire,
+  type DecodedClusterFrame,
   type ForwardCommandMessage,
   type ForwardCommandReply,
   type ForwardReadMessage,
   type ForwardReadReply,
-  type InstallSnapshotMessage,
-  type InstallSnapshotReply,
-  type RaftLogEntry,
-  type RequestVoteMessage,
-  type RequestVoteReply,
+  type RaftFrameMessage,
   type RpcErrorMessage,
 } from './protocol.ts';
 export {
@@ -72,3 +71,10 @@ export {
   type ClusterTransportOptions,
   type ClusterTransportPeer,
 } from './transport.ts';
+export {
+  ClusterRaftTransport,
+  assignNodeNumbers,
+  type ClusterRaftTransportOptions,
+  type RaftFrameHandler,
+  type RaftNodeIdentity,
+} from './raft-transport.ts';

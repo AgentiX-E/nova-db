@@ -1,1263 +1,993 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { NovaError, chainDigest } from '@agentix-e/novadb-node';
+import { ClusterError, ClusterErrorCode } from '@agentix-e/db-cluster';
+import { NovaError } from '@agentix-e/novadb-node';
 import {
-  CLUSTER_SNAPSHOT_CHUNK_BYTES,
   ClusterConfigError,
   DEFAULT_RAFT_CONFIG,
+  KvReplica,
   RaftGroup,
+  errorMessageOf,
+  mapLeaderId,
+  mapRaftFailure,
+  mapRole,
   parseFencingToken,
   parseRaftConfig,
   type RaftConfig,
-  type RaftGroupOptions,
+  type RaftLogEntry,
 } from '../src/raft.ts';
+import { assignNodeNumbers, ClusterRaftTransport } from '../src/raft-transport.ts';
 import {
   ClusterStateError,
-  StateStore,
-  applyToState,
+  decodeSnapshotPayload,
   emptyKvState,
+  encodeSnapshotPayload,
   serializeKvState,
   stateDigest,
-  type KvState,
-  type PersistedGroupState,
+  type AppliedOutcome,
 } from '../src/state.ts';
-import type {
-  AppendEntriesMessage,
-  ClusterMessage,
-  InstallSnapshotMessage,
-  RaftLogEntry,
-  RequestVoteMessage,
-} from '../src/protocol.ts';
 
 const TEST_CONFIG: Partial<RaftConfig> = {
-  electionTimeoutMs: 100,
-  heartbeatIntervalMs: 20,
-  leaseDurationMs: 60,
-  rpcTimeoutMs: 50,
-  snapshotThresholdEntries: 1_000_000,
-  snapshotChunkBytes: 1024,
-  maxAppendEntries: 64,
-  tickIntervalMs: 5,
+  electionTimeoutMs: 150,
+  heartbeatIntervalMs: 30,
+  leaseDurationMs: 80,
+  rpcTimeoutMs: 100,
+  snapshotThresholdEntries: 1000,
+  tickIntervalMs: 10,
 };
 
-async function flush(turns = 20): Promise<void> {
-  for (let index = 0; index < turns; index += 1) {
-    await new Promise<void>((resolve) => {
-      setImmediate(resolve);
-    });
-  }
-}
+type AppliedCallback = (entry: RaftLogEntry, outcome: AppliedOutcome) => void;
 
-function tempDir(prefix: string): string {
-  return mkdtempSync(join(tmpdir(), prefix));
+function tempDir(): string {
+  return mkdtempSync(join(tmpdir(), 'novadb-cluster-raft-'));
 }
 
 function isNova(code: string): (error: unknown) => boolean {
   return (error: unknown) => error instanceof NovaError && error.code === code;
 }
 
+async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 8000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 10);
+    });
+  }
+  throw new Error('condition was not met before timeout');
+}
+
+type LocalPayload = Record<string, unknown>;
+
+function applyEntry(
+  index: number,
+  term: number,
+  payload: LocalPayload,
+): { index: number; term: number; command: string; data: string } {
+  return {
+    index,
+    term,
+    command: 'exec',
+    data: JSON.stringify(payload),
+  };
+}
+
 interface HarnessNode {
   readonly id: string;
   readonly group: RaftGroup;
   readonly dir: string;
-  readonly store: StateStore;
+  readonly transport: ClusterRaftTransport;
 }
 
 interface HarnessOptions {
   readonly ids?: readonly string[];
   readonly config?: Partial<RaftConfig>;
-  readonly clock?: { t: number };
-  readonly blocked?: Set<string>;
-  readonly random?: (min: number, max: number) => number;
   readonly dirs?: Map<string, string>;
-  readonly intercept?: (
-    from: string,
-    to: string,
-    message: ClusterMessage,
-    reply: ClusterMessage,
-  ) => Promise<ClusterMessage> | ClusterMessage;
-  readonly onSend?: (from: string, to: string, message: ClusterMessage) => void;
+  readonly onApplied?: (nodeId: string) => AppliedCallback;
 }
 
 interface Harness {
   readonly ids: readonly string[];
-  readonly clock: { t: number };
-  readonly blocked: Set<string>;
   readonly nodes: Map<string, HarnessNode>;
   readonly dirs: Map<string, string>;
-  rebuild(id: string): HarnessNode;
-  cleanup(): void;
+  readonly blocked: Set<string>;
+  startAll(): Promise<void>;
+  restart(id: string): Promise<HarnessNode>;
+  partition(a: string, b: string): void;
+  heal(): void;
+  cleanup(): Promise<void>;
 }
 
 function createHarness(options: HarnessOptions = {}): Harness {
   const ids = options.ids ?? ['n1', 'n2', 'n3'];
-  const clock = options.clock ?? { t: 1000 };
-  const blocked = options.blocked ?? new Set<string>();
+  const identity = assignNodeNumbers(ids);
+  const config = parseRaftConfig(options.config ?? TEST_CONFIG);
   const dirs = options.dirs ?? new Map<string, string>();
   const nodes = new Map<string, HarnessNode>();
-  const config = parseRaftConfig(options.config ?? TEST_CONFIG);
-  const random = options.random ?? ((min) => min);
+  const transports = new Map<string, ClusterRaftTransport>();
+  const blocked = new Set<string>();
 
   const build = (id: string): HarnessNode => {
     let dir = dirs.get(id);
     if (dir === undefined) {
-      dir = tempDir(`novadb-raft-${id}-`);
+      dir = tempDir();
       dirs.set(id, dir);
     }
-    const store = new StateStore(join(dir, 'cluster'));
+    const handler = options.onApplied?.(id);
+    const transport = new ClusterRaftTransport({
+      identity,
+      nodeId: id,
+      isPartitioned: (_groupId, peerId) => blocked.has(`${id}>${peerId}`),
+      sendFrame: async (peerId, message) => {
+        if (blocked.has(`${id}>${peerId}`)) {
+          throw new Error(`partitioned ${id}->${peerId}`);
+        }
+        const target = transports.get(peerId);
+        if (target === undefined) throw new Error(`peer ${peerId} unavailable`);
+        await Promise.resolve();
+        target.deliver(id, message);
+      },
+    });
+    transports.set(id, transport);
     const group = new RaftGroup({
       groupId: '1',
       nodeId: id,
       members: ids,
-      store,
+      dataDir: dir,
       config,
-      now: () => clock.t,
-      random,
-      send: async (peerId, message) => {
-        options.onSend?.(id, peerId, message);
-        if (blocked.has(`${id}>${peerId}`)) {
-          throw new Error(`blocked ${id}->${peerId}`);
-        }
-        const target = nodes.get(peerId);
-        if (target === undefined) throw new Error(`missing peer ${peerId}`);
-        const reply = target.group.receive(message as Parameters<RaftGroup['receive']>[0]);
-        if (options.intercept === undefined) return reply;
-        return options.intercept(id, peerId, message, reply);
-      },
+      transport,
+      onApplied: handler,
     });
-    const node = { id, group, dir, store };
-    nodes.set(id, node);
-    return node;
+    return { id, group, dir, transport };
   };
-  for (const id of ids) build(id);
+
+  for (const id of ids) nodes.set(id, build(id));
+
   return {
     ids,
-    clock,
-    blocked,
     nodes,
     dirs,
-    rebuild(id) {
-      return build(id);
+    blocked,
+    async startAll() {
+      for (const id of ids) await (nodes.get(id) as HarnessNode).group.start();
     },
-    cleanup() {
-      for (const node of nodes.values()) node.group.stop();
-      for (const dir of new Set(dirs.values())) rmSync(dir, { recursive: true, force: true });
+    async restart(id) {
+      const existing = nodes.get(id);
+      if (existing !== undefined) await existing.group.stop();
+      const next = build(id);
+      nodes.set(id, next);
+      await next.group.start();
+      return next;
+    },
+    partition(a, b) {
+      blocked.add(`${a}>${b}`);
+      blocked.add(`${b}>${a}`);
+    },
+    heal() {
+      blocked.clear();
+    },
+    async cleanup() {
+      for (const node of nodes.values()) {
+        try {
+          await node.group.stop();
+        } catch {
+          // Best-effort cleanup of already stopped test groups.
+        }
+      }
+      for (const dir of dirs.values()) rmSync(dir, { recursive: true, force: true });
     },
   };
 }
 
-function appendMessage(
-  groupId: string,
-  term: number,
-  leaderId: string,
-  prevLogIndex: number,
-  prevLogTerm: number,
-  entries: readonly RaftLogEntry[],
-  leaderCommit: number,
-  roundId?: number,
-): AppendEntriesMessage {
-  return {
-    type: 'appendEntries',
-    groupId,
-    term,
-    leaderId,
-    prevLogIndex,
-    prevLogTerm,
-    entries,
-    leaderCommit,
-    ...(roundId === undefined ? {} : { roundId }),
-  };
+async function waitForLeader(harness: Pick<Harness, 'nodes' | 'ids'>): Promise<HarnessNode> {
+  let found: HarnessNode | null = null;
+  await waitFor(() => {
+    const leaders = harness.ids
+      .map((id) => harness.nodes.get(id) as HarnessNode)
+      .filter((node) => node.group.role === 'leader');
+    if (leaders.length !== 1) return false;
+    found = leaders[0] as HarnessNode;
+    return true;
+  }, 6000);
+  return found as unknown as HarnessNode;
 }
 
-function logEntry(index: number, term: number, key?: string, value?: string): RaftLogEntry {
-  return {
-    index,
-    term,
-    command:
-      key === undefined
-        ? { op: 'NOOP' }
-        : { op: 'SET', key, value: value ?? `${key}-${index}` },
-  };
-}
-
-test('raft configuration and fencing token parsers validate every bound', () => {
-  assert.deepEqual(parseRaftConfig(undefined), {
-    electionTimeoutMs: 600,
-    heartbeatIntervalMs: 120,
-    rpcTimeoutMs: 400,
-    leaseDurationMs: 250,
-    snapshotThresholdEntries: 200,
-    snapshotChunkBytes: CLUSTER_SNAPSHOT_CHUNK_BYTES,
-    maxAppendEntries: 64,
-    tickIntervalMs: 30,
+function singleNode(options: { readonly onApplied?: AppliedCallback } = {}): {
+  readonly dir: string;
+  readonly group: RaftGroup;
+  readonly transport: ClusterRaftTransport;
+} {
+  const dir = tempDir();
+  const transport = new ClusterRaftTransport({
+    identity: assignNodeNumbers(['solo']),
+    nodeId: 'solo',
+    sendFrame: () => undefined,
   });
-  assert.equal(CLUSTER_SNAPSHOT_CHUNK_BYTES, 8 * 1024 * 1024);
-  assert.equal(DEFAULT_RAFT_CONFIG.snapshotChunkBytes, 8 * 1024 * 1024);
-  const parsed = parseRaftConfig(TEST_CONFIG);
-  assert.equal(parsed.electionTimeoutMs, 100);
-  assert.throws(() => parseRaftConfig({ electionTimeoutMs: 1 }), ClusterConfigError);
-  assert.throws(() => parseRaftConfig({ heartbeatIntervalMs: 60, electionTimeoutMs: 100 }), ClusterConfigError);
-  assert.throws(() => parseRaftConfig({ leaseDurationMs: 100, electionTimeoutMs: 100 }), ClusterConfigError);
-  assert.throws(
-    () => parseRaftConfig({ heartbeatIntervalMs: 50, electionTimeoutMs: 100, leaseDurationMs: 100 }),
-    ClusterConfigError,
-  );
-  const invalid: Partial<RaftConfig>[] = [
+  const group = new RaftGroup({
+    groupId: '1',
+    nodeId: 'solo',
+    members: ['solo'],
+    dataDir: dir,
+    config: parseRaftConfig(TEST_CONFIG),
+    transport,
+    onApplied: options.onApplied,
+  });
+  return { dir, group, transport };
+}
+
+test('raft configuration and fencing token parsers enforce every bound', () => {
+  assert.equal(DEFAULT_RAFT_CONFIG.electionTimeoutMs, 600);
+  const defaults = parseRaftConfig(undefined);
+  assert.deepEqual(defaults, DEFAULT_RAFT_CONFIG);
+  assert.equal(Object.isFrozen(defaults), true);
+  const custom = parseRaftConfig({
+    electionTimeoutMs: 200,
+    heartbeatIntervalMs: 20,
+    rpcTimeoutMs: 50,
+    leaseDurationMs: 40,
+    snapshotThresholdEntries: 5,
+    tickIntervalMs: 5,
+  });
+  assert.equal(custom.snapshotThresholdEntries, 5);
+  assert.equal(custom.tickIntervalMs, 5);
+
+  const invalid: unknown[] = [
+    { electionTimeoutMs: 19 },
+    { electionTimeoutMs: 60_001 },
     { electionTimeoutMs: 1.5 },
-    { heartbeatIntervalMs: '5' as unknown as number },
-    { rpcTimeoutMs: 0 },
+    { electionTimeoutMs: '10' },
+    { heartbeatIntervalMs: 4 },
+    { heartbeatIntervalMs: 10_001 },
+    { heartbeatIntervalMs: 1.5 },
+    { rpcTimeoutMs: 4 },
+    { rpcTimeoutMs: 60_001 },
+    { rpcTimeoutMs: 1.5 },
+    { leaseDurationMs: 0 },
+    { leaseDurationMs: 60_001 },
+    { leaseDurationMs: 1.5 },
     { snapshotThresholdEntries: 0 },
-    { snapshotChunkBytes: 512 },
-    { maxAppendEntries: 0 },
+    { snapshotThresholdEntries: 1_000_001 },
+    { snapshotThresholdEntries: 1.5 },
     { tickIntervalMs: 0 },
+    { tickIntervalMs: 10_001 },
+    { tickIntervalMs: 1.5 },
+    { electionTimeoutMs: 100, heartbeatIntervalMs: 60 },
+    { electionTimeoutMs: 100, heartbeatIntervalMs: 20, leaseDurationMs: 100 },
   ];
-  for (const config of invalid) {
-    assert.throws(() => parseRaftConfig(config), ClusterConfigError);
+  for (const candidate of invalid) {
+    assert.throws(
+      () => parseRaftConfig(candidate as Partial<RaftConfig>),
+      (error: unknown) => error instanceof ClusterConfigError,
+    );
   }
-  assert.deepEqual(parseFencingToken('2:7'), { term: 2, index: 7 });
-  for (const token of ['bad', '0:1', '1:1.5', '99999999999999999999:1', ' 1:2']) {
-    assert.equal(parseFencingToken(token), null);
+
+  assert.deepEqual(parseFencingToken('1:0'), { term: 1, index: 0 });
+  assert.deepEqual(parseFencingToken('42:9007199254740991'), {
+    term: 42,
+    index: 9007199254740991,
+  });
+  for (const token of [
+    '',
+    '1',
+    '1:',
+    ':1',
+    '0:1',
+    '-1:2',
+    '1:-2',
+    'a:b',
+    '1:2:3',
+    ' 1:2',
+    '1:2 ',
+    '1.5:2',
+    '9007199254740992:1',
+    '1:9007199254740992',
+  ]) {
+    assert.equal(parseFencingToken(token), null, token);
   }
 });
 
-test('single-node group elects, commits, fences, snapshots and survives restart', async () => {
-  const dir = tempDir('novadb-raft-single-');
-  const clock = { t: 1000 };
-  const store = new StateStore(join(dir, 'cluster'));
-  const baseOptions: RaftGroupOptions = {
-    groupId: '1',
+test('raft role, leader, failure and message mappings normalize every input class', () => {
+  assert.equal(mapRole('Follower'), 'follower');
+  assert.equal(mapRole('Candidate'), 'candidate');
+  assert.equal(mapRole('precandidate'), 'candidate');
+  assert.equal(mapRole('Leader'), 'leader');
+  assert.equal(mapRole('unknown'), 'follower');
+
+  const identity = assignNodeNumbers(['n1', 'n2']);
+  assert.equal(mapLeaderId(identity, null), null);
+  assert.equal(mapLeaderId(identity, 1), 'n1');
+  assert.equal(mapLeaderId(identity, '2'), 'n2');
+  assert.equal(mapLeaderId(identity, 9), null);
+  assert.equal(mapLeaderId(identity, Number.NaN), null);
+  assert.equal(mapLeaderId(identity, 1.5), null);
+
+  const passthrough = new NovaError('E_NO_QUORUM', 'already mapped', { groupId: '1' });
+  assert.equal(mapRaftFailure(passthrough, '1'), passthrough);
+  const notLeader = mapRaftFailure(new ClusterError('leader moved', ClusterErrorCode.NOT_LEADER), '7');
+  assert.equal(notLeader.code, 'E_NOT_LEADER');
+  assert.equal(notLeader.detail, 'leader moved');
+  assert.equal(notLeader.context?.['groupId'], '7');
+  const otherClusterError = mapRaftFailure(
+    new ClusterError('stopped', ClusterErrorCode.INTERNAL_ERROR),
+    '7',
+  );
+  assert.equal(otherClusterError.code, 'E_NO_QUORUM');
+  assert.equal(otherClusterError.detail, 'stopped');
+  const plainError = mapRaftFailure(new Error('plain failure'), '7');
+  assert.equal(plainError.code, 'E_NO_QUORUM');
+  assert.equal(plainError.detail, 'plain failure');
+  const opaqueFailure = mapRaftFailure('opaque failure', '7');
+  assert.equal(opaqueFailure.code, 'E_NO_QUORUM');
+  assert.equal(opaqueFailure.detail, 'raft operation failed');
+
+  assert.equal(errorMessageOf(new Error('boom'), 'fallback'), 'boom');
+  assert.equal(errorMessageOf(undefined, 'fallback'), 'fallback');
+  assert.equal(errorMessageOf(42, 'fallback'), 'fallback');
+});
+
+test('deterministic kv replica applies entries, snapshots, restores and bounds outcome history', async () => {
+  const applied: Array<{ readonly entry: unknown; readonly outcome: unknown }> = [];
+  const replica = new KvReplica(7, (entry, outcome) => {
+    applied.push({ entry, outcome });
+  });
+  assert.equal(replica.shardId(), 7);
+  assert.equal(replica.lastAppliedIndex(), 0);
+  assert.equal(await replica.getAppliedIndex(), 0);
+  assert.deepEqual(replica.state(), emptyKvState());
+  assert.equal(replica.value('missing'), null);
+  assert.equal(replica.digest(), stateDigest(emptyKvState()));
+  assert.equal(replica.cachedOutcome('missing'), undefined);
+  assert.equal(replica.outcomeAt(1), undefined);
+  assert.throws(
+    () => replica.requireOutcome(1),
+    (error: unknown) =>
+      isNova('E_INTERNAL')(error) && (error as NovaError).context?.['groupId'] === '7',
+  );
+  assert.equal(await replica.dataSize(), Buffer.byteLength(serializeKvState(emptyKvState()), 'utf8'));
+
+  await replica.apply(
+    applyEntry(1, 1, {
+      command: { op: 'SET', key: 'k', value: 'v' },
+      requestId: 'r1',
+    }),
+  );
+  assert.equal(replica.lastAppliedIndex(), 1);
+  assert.equal(await replica.getAppliedIndex(), 1);
+  assert.equal(replica.value('k'), 'v');
+  assert.equal(replica.cachedOutcome('r1')?.value, 'v');
+  assert.deepEqual(applied[0]?.entry, {
+    index: 1,
+    term: 1,
+    command: { op: 'SET', key: 'k', value: 'v' },
+    requestId: 'r1',
+  });
+  assert.deepEqual(replica.outcomeAt(1), {
+    ok: true,
+    value: 'v',
+    previous: null,
+    applied: 1,
+    term: 1,
+    duplicate: false,
+  });
+  assert.deepEqual(replica.requireOutcome(1), replica.outcomeAt(1));
+
+  await replica.apply({
+    index: 2,
+    term: 1,
+    command: 'exec',
+    data: Buffer.from(JSON.stringify({ command: { op: 'DELETE', key: 'k' } }), 'utf8'),
+  });
+  assert.equal(replica.value('k'), null);
+  assert.deepEqual(applied[1]?.entry, {
+    index: 2,
+    term: 1,
+    command: { op: 'DELETE', key: 'k' },
+  });
+
+  await replica.apply(
+    applyEntry(3, 2, {
+      command: { op: 'SET', key: 'other', value: 'x' },
+      requestId: 'r1',
+    }),
+  );
+  assert.equal(replica.value('other'), null);
+  assert.deepEqual(replica.outcomeAt(3), {
+    ok: true,
+    value: 'v',
+    previous: null,
+    applied: 1,
+    term: 1,
+    duplicate: true,
+  });
+
+  await replica.apply(applyEntry(4, 2, { command: { op: 'NOOP' } }));
+  assert.equal(replica.lastAppliedIndex(), 4);
+  assert.equal(await replica.dataSize(), Buffer.byteLength(serializeKvState(replica.state()), 'utf8'));
+
+  const snapshot = await replica.snapshot(9);
+  const decoded = decodeSnapshotPayload(snapshot);
+  assert.equal(decoded.boundaryIndex, 9);
+  assert.equal(decoded.digest, replica.digest());
+  assert.deepEqual(decoded.state, replica.state());
+
+  const restored = new KvReplica(7, undefined);
+  await restored.restore(encodeSnapshotPayload(replica.state(), 4));
+  assert.equal(restored.lastAppliedIndex(), 4);
+  assert.deepEqual(restored.state(), replica.state());
+  assert.equal(restored.outcomeAt(1), undefined);
+  assert.equal(restored.cachedOutcome('r1')?.applied, 1);
+  assert.equal(decodeSnapshotPayload(await restored.snapshot()).boundaryIndex, 4);
+
+  const badPayloads: unknown[] = [
+    { command: { op: 'SET', key: '' } },
+    { command: { op: 'BOGUS' } },
+  ];
+  for (const payload of badPayloads) {
+    await assert.rejects(
+      () =>
+        replica.apply({
+          index: 5,
+          term: 2,
+          command: 'exec',
+          data: JSON.stringify(payload),
+        }),
+      ClusterStateError,
+    );
+  }
+  await assert.rejects(
+    () => replica.apply({ index: 5, term: 2, command: 'exec', data: '{broken' }),
+    (error: unknown) => error instanceof ClusterStateError && /not valid JSON/.test(error.message),
+  );
+  await assert.rejects(
+    () => restored.restore(Buffer.from('broken', 'utf8')),
+    ClusterStateError,
+  );
+
+  const bounded = new KvReplica(1, undefined);
+  for (let index = 1; index <= 8193; index += 1) {
+    await bounded.apply(applyEntry(index, 1, { command: { op: 'NOOP' } }));
+  }
+  assert.equal(bounded.outcomeAt(1), undefined);
+  assert.ok(bounded.outcomeAt(2) !== undefined);
+  assert.ok(bounded.outcomeAt(8193) !== undefined);
+  assert.equal(bounded.lastAppliedIndex(), 8193);
+});
+
+test('raft group rejects invalid construction and reports unstarted state', async () => {
+  const dir = tempDir();
+  const transport = new ClusterRaftTransport({
+    identity: assignNodeNumbers(['n1', 'n2']),
     nodeId: 'n1',
-    members: ['n1'],
-    store,
-    config: parseRaftConfig(TEST_CONFIG),
-    now: () => clock.t,
-    random: (min) => min,
-    send: async () => {
-      throw new Error('single node must not send');
-    },
-  };
+    sendFrame: () => undefined,
+  });
+  const config = parseRaftConfig(TEST_CONFIG);
   assert.throws(
     () =>
       new RaftGroup({
-        ...baseOptions,
-        members: ['other'],
+        groupId: '1',
+        nodeId: 'n1',
+        members: ['n2'],
+        dataDir: dir,
+        config,
+        transport,
       }),
-    ClusterStateError,
+    (error: unknown) => error instanceof ClusterStateError && /must include the local node/.test(error.message),
   );
-  const fresh = new RaftGroup({ ...baseOptions, store: new StateStore(join(dir, 'fresh')) });
-  assert.equal(fresh.role, 'follower');
-  await assert.rejects(() => fresh.propose({ op: 'SET', key: 'a', value: '1' }, { timeoutMs: 50 }), isNova('E_NOT_LEADER'));
-  await assert.rejects(() => fresh.readIndex(50), isNova('E_NOT_LEADER'));
-  assert.throws(() => fresh.leaseRead(), isNova('E_NOT_LEADER'));
-  fresh.start();
-  fresh.start();
-  fresh.stop();
-
-  const group = new RaftGroup(baseOptions);
-  group.stop();
-  clock.t = 1500;
-  group.tick(1500);
-  assert.equal(group.role, 'leader');
-  assert.equal(group.term, 1);
-  assert.equal(group.commitIndex, 1);
-  assert.equal(group.appliedIndex, 1);
-  assert.equal(group.lastLogIndex, 1);
-  assert.equal(group.snapshotIndex, 0);
-  assert.equal(group.leaderId, 'n1');
-  assert.equal(group.leaseUntilMs, 1560);
-  const status = group.status();
-  assert.equal(status.role, 'leader');
-  assert.equal(status.replicas.length, 1);
-  assert.deepEqual(group.replicationState(), { nextIndex: {}, matchIndex: {} });
-
-  const first = await group.propose({ op: 'SET', key: 'a', value: '1' }, { timeoutMs: 50, requestId: 'req-1' });
-  assert.deepEqual(first, {
-    ok: true,
-    key: 'a',
-    value: '1',
-    previous: null,
-    applied: 2,
-    term: 1,
-    fencingToken: '1:2',
-    duplicate: false,
+  for (const groupId of ['0', 'x', '-1', '01']) {
+    assert.throws(
+      () =>
+        new RaftGroup({
+          groupId,
+          nodeId: 'n1',
+          members: ['n1', 'n2'],
+          dataDir: dir,
+          config,
+          transport,
+        }),
+      (error: unknown) => error instanceof ClusterConfigError && /positive integer/.test(error.message),
+    );
+  }
+  const group = new RaftGroup({
+    groupId: '1',
+    nodeId: 'n1',
+    members: ['n1', 'n2'],
+    dataDir: dir,
+    config,
+    transport,
   });
-  const duplicate = await group.propose(
-    { op: 'SET', key: 'a', value: 'other' },
-    { timeoutMs: 50, requestId: 'req-1' },
-  );
-  assert.equal(duplicate.duplicate, true);
-  assert.equal(duplicate.applied, 2);
-  assert.equal(duplicate.value, '1');
-  assert.equal(group.localValue('a'), '1');
-  const noop = await group.propose({ op: 'NOOP' }, { timeoutMs: 50 });
-  assert.equal(noop.key, '');
-  assert.equal(noop.applied, 3);
-  await assert.rejects(
-    () => group.propose({ op: 'SET', key: 'a', value: '2' }, { timeoutMs: 50, fencingToken: '2:3' }),
-    isNova('E_STORAGE_EPOCH_FENCED'),
-  );
-  await assert.rejects(
-    () => group.propose({ op: 'SET', key: 'a', value: '2' }, { timeoutMs: 50, fencingToken: 'bad' }),
-    isNova('E_VALIDATION_FAILED'),
-  );
-  const fenced = await group.propose(
-    { op: 'SET', key: 'a', value: '2' },
-    { timeoutMs: 50, fencingToken: '1:2' },
-  );
-  assert.equal(fenced.applied, 4);
-
-  clock.t = 1500;
-  const leased = group.leaseRead();
-  assert.equal(leased.mode, 'LEASE_READ');
-  assert.equal(leased.index, 4);
-  clock.t = 1700;
-  assert.throws(() => group.leaseRead(), isNova('E_QUORUM_UNCONFIRMED'));
-  const indexed = await group.readIndex(50);
-  assert.equal(indexed.mode, 'READ_INDEX');
-  assert.equal(indexed.index, 4);
-  assert.equal(group.leaseRead().mode, 'LEASE_READ');
-
-  const snapshot = group.createSnapshot();
-  assert.equal(snapshot.appliedIndex, 4);
-  assert.ok(snapshot.bytes > 0);
-  assert.equal(group.snapshotIndex, 4);
-  assert.equal(group.lastLogIndex, 4);
-  assert.equal(group.status().snapshotIndex, 4);
-  const after = await group.propose({ op: 'DELETE', key: 'a' }, { timeoutMs: 50 });
-  assert.equal(after.applied, 5);
-  assert.equal(group.localValue('a'), null);
-
-  group.stop();
-  const restored = new RaftGroup({ ...baseOptions, now: () => 2000 });
-  assert.equal(restored.term, 1);
-  assert.equal(restored.commitIndex, 5);
-  assert.equal(restored.appliedIndex, 5);
-  assert.equal(restored.snapshotIndex, 4);
-  assert.equal(restored.localValue('a'), null);
-  restored.tick(2200);
-  assert.equal(restored.role, 'leader');
-  const replay = await restored.propose(
-    { op: 'SET', key: 'a', value: '3' },
-    { timeoutMs: 50, requestId: 'req-1' },
-  );
-  assert.equal(replay.duplicate, true);
-  assert.equal(replay.applied, 2);
-  const noopFirst = await restored.propose({ op: 'NOOP' }, { timeoutMs: 50, requestId: 'noop-dup' });
-  const noopAgain = await restored.propose({ op: 'NOOP' }, { timeoutMs: 50, requestId: 'noop-dup' });
-  assert.equal(noopAgain.duplicate, true);
-  assert.equal(noopAgain.key, '');
-  assert.equal(noopAgain.applied, noopFirst.applied);
-  restored.stop();
+  assert.equal(group.role, 'follower');
+  assert.equal(group.term, 0);
+  assert.equal(group.leaderId, null);
+  assert.equal(group.commitIndex, 0);
+  assert.equal(group.appliedIndex, 0);
+  assert.equal(group.snapshotIndex, 0);
+  assert.equal(group.lastLogIndex, 0);
+  assert.equal(group.leaseUntilMs, 0);
+  assert.equal(group.localValue('missing'), null);
+  assert.deepEqual(group.kvState(), emptyKvState());
+  assert.equal(group.stateDigest(), stateDigest(emptyKvState()));
+  assert.deepEqual(group.status(), {
+    groupId: '1',
+    nodeId: 'n1',
+    role: 'follower',
+    leaderId: null,
+    term: 0,
+    commitIndex: 0,
+    appliedIndex: 0,
+    lastLogIndex: 0,
+    snapshotIndex: 0,
+    leaseUntilMs: 0,
+    replicas: ['n1', 'n2'],
+  });
+  assert.equal(await group.isLeader(), false);
+  assert.equal(await group.leaderNodeId(), null);
+  await group.ensureElectionNoop(20);
+  assert.deepEqual(await group.replicationState(), { nextIndex: {}, matchIndex: {} });
+  await assert.rejects(() => group.propose({ op: 'SET', key: 'k', value: 'v' }, { timeoutMs: 20 }), isNova('E_NOT_LEADER'));
+  await assert.rejects(() => group.waitForApplied(1, 20), isNova('E_QUORUM_UNCONFIRMED'));
+  await group.waitForApplied(0, 20);
+  await assert.rejects(() => group.leaseRead(20), isNova('E_NOT_LEADER'));
+  await assert.rejects(() => group.readIndex(20), isNova('E_NOT_LEADER'));
+  await assert.rejects(() => group.createSnapshot(), isNova('E_NOT_LEADER'));
+  await group.stop();
   rmSync(dir, { recursive: true, force: true });
 });
 
-test('three-node cluster elects, replicates, fences and fails over without divergence', async () => {
-  const harness = createHarness();
+test('single-node raft group runs the full command, fencing, snapshot and restart lifecycle', async () => {
+  const applied: Array<{ readonly index: number; readonly command: string }> = [];
+  const handle = singleNode({
+    onApplied: (entry) => {
+      applied.push({ index: entry.index, command: entry.command.op });
+    },
+  });
+  const { group, dir } = handle;
   try {
-    const { nodes, clock, blocked } = harness;
-    const n1 = nodes.get('n1')!.group;
-    const n2 = nodes.get('n2')!.group;
-    const n3 = nodes.get('n3')!.group;
-    clock.t = 1500;
-    n1.tick(clock.t);
-    await flush();
-    assert.equal(n1.role, 'leader');
-    assert.equal(n1.term, 1);
-    assert.equal(n2.leaderId, 'n1');
-    assert.equal(n3.leaderId, 'n1');
-    assert.equal(n1.appliedIndex, 1);
-    assert.equal(n2.appliedIndex, 1);
-    assert.equal(n3.appliedIndex, 1);
-    assert.equal(n1.stateDigest(), n2.stateDigest());
-    assert.equal(n2.stateDigest(), n3.stateDigest());
-    assert.equal(n1.leaseRead().mode, 'LEASE_READ');
-
-    const written = await n1.propose(
-      { op: 'SET', key: 'k', value: 'v1' },
-      { timeoutMs: 100, requestId: 'req-1' },
-    );
-    assert.equal(written.applied, 2);
-    await flush();
-    assert.equal(n2.localValue('k'), 'v1');
-    assert.equal(n3.localValue('k'), 'v1');
-    assert.equal(n1.stateDigest(), n3.stateDigest());
-    assert.equal((await n1.readIndex(100)).mode, 'READ_INDEX');
+    await group.start();
     await assert.rejects(
-      () => n2.propose({ op: 'SET', key: 'x', value: '1' }, { timeoutMs: 50 }),
-      isNova('E_NOT_LEADER'),
+      () => group.start(),
+      (error: unknown) => error instanceof ClusterStateError && /already started/.test(error.message),
     );
-    await assert.rejects(() => n2.readIndex(50), isNova('E_NOT_LEADER'));
-    assert.throws(() => n2.leaseRead(), isNova('E_NOT_LEADER'));
+    await waitFor(async () => group.role === 'leader' && (await group.isLeader()));
+    assert.equal(group.leaderId, 'solo');
+    assert.equal(await group.leaderNodeId(), 'solo');
+    assert.equal(group.term, 1);
+    assert.equal(group.snapshotIndex, 0);
+    assert.ok(group.commitIndex >= 1);
+    assert.equal(group.appliedIndex, 2);
+    assert.equal(applied.length, 1);
+    assert.equal(applied[0]?.command, 'NOOP');
+    assert.equal(group.lastLogIndex, group.commitIndex);
 
-    blocked.add('n1>n2');
-    blocked.add('n1>n3');
-    blocked.add('n2>n1');
-    blocked.add('n3>n1');
-    clock.t = 1700;
-    n2.tick(clock.t);
-    await flush();
-    assert.equal(n2.role, 'leader');
-    assert.equal(n2.term, 2);
-    assert.equal(n3.leaderId, 'n2');
-    assert.equal(n1.role, 'leader');
-    assert.equal(n1.term, 1);
-    assert.throws(() => n1.leaseRead(), isNova('E_QUORUM_UNCONFIRMED'));
-    const pendingWrite = n1.propose({ op: 'SET', key: 'lost', value: 'no' }, { timeoutMs: 5000 });
-    pendingWrite.catch(() => undefined);
-    const pendingRead = n1.readIndex(5000);
-    pendingRead.catch(() => undefined);
-    n1.tick(clock.t);
-    await flush();
-    blocked.clear();
-    clock.t = 1800;
-    n2.tick(clock.t);
-    await flush(40);
-    await assert.rejects(() => pendingWrite, isNova('E_NOT_LEADER'));
-    await assert.rejects(() => pendingRead, isNova('E_NOT_LEADER'));
-    assert.equal(n1.role, 'follower');
-    assert.equal(n1.term, 2);
-    assert.equal(n1.leaderId, 'n2');
-    assert.equal(n1.localValue('k'), 'v1');
-    assert.equal(n1.localValue('lost'), null);
-    assert.equal(n1.stateDigest(), n2.stateDigest());
-    assert.equal(n2.stateDigest(), n3.stateDigest());
+    const initialSnapshot = await group.createSnapshot();
+    assert.equal(initialSnapshot.digest, stateDigest(emptyKvState()));
+    assert.equal(initialSnapshot.bytes, Buffer.byteLength(serializeKvState(emptyKvState()), 'utf8'));
 
+    const set = await group.propose(
+      { op: 'SET', key: 'k', value: 'v' },
+      { timeoutMs: 1000, requestId: 'req-1' },
+    );
+    assert.deepEqual(set, {
+      ok: true,
+      key: 'k',
+      value: 'v',
+      previous: null,
+      applied: set.applied,
+      term: 1,
+      fencingToken: `1:${set.applied}`,
+      duplicate: false,
+    });
+    assert.ok(set.applied >= 2);
+    assert.equal(group.localValue('k'), 'v');
+    assert.equal(group.kvState().kv['k'], 'v');
+    assert.equal(applied.length, 2);
+    assert.equal(applied[1]?.command, 'SET');
+
+    const duplicate = await group.propose(
+      { op: 'SET', key: 'k', value: 'changed' },
+      { timeoutMs: 1000, requestId: 'req-1' },
+    );
+    assert.equal(duplicate.duplicate, true);
+    assert.equal(duplicate.value, 'v');
+    assert.equal(duplicate.applied, set.applied);
+    assert.equal(group.localValue('k'), 'v');
+
+    const casMiss = await group.propose(
+      { op: 'CAS', key: 'k', expected: 'wrong', value: 'no' },
+      { timeoutMs: 1000 },
+    );
+    assert.equal(casMiss.ok, false);
+    assert.equal(casMiss.value, 'v');
+    assert.equal(casMiss.previous, 'v');
+    const casHit = await group.propose(
+      { op: 'CAS', key: 'k', expected: 'v', value: 'v2' },
+      { timeoutMs: 1000 },
+    );
+    assert.equal(casHit.ok, true);
+    assert.equal(casHit.value, 'v2');
+    assert.equal(casHit.previous, 'v');
+    const deleted = await group.propose(
+      { op: 'DELETE', key: 'k' },
+      { timeoutMs: 1000 },
+    );
+    assert.equal(deleted.value, null);
+    assert.equal(deleted.previous, 'v2');
     await assert.rejects(
-      () => n2.propose({ op: 'SET', key: 'k', value: 'v2' }, { timeoutMs: 100, fencingToken: '1:2' }),
+      () =>
+        group.propose(
+          { op: 'SET', key: 'k', value: 'bad' },
+          { timeoutMs: 1000, fencingToken: 'bad' },
+        ),
+      isNova('E_VALIDATION_FAILED'),
+    );
+    await assert.rejects(
+      () =>
+        group.propose(
+          { op: 'SET', key: 'k', value: 'bad' },
+          { timeoutMs: 1000, fencingToken: '99:1' },
+        ),
       isNova('E_STORAGE_EPOCH_FENCED'),
     );
-    const term2Token = (await n2.propose({ op: 'SET', key: 'k', value: 'v2' }, { timeoutMs: 100 })).fencingToken;
-    assert.match(term2Token, /^2:/);
-    await flush();
-    assert.equal(n1.localValue('k'), 'v2');
-    assert.equal(n3.localValue('k'), 'v2');
-
-    blocked.add('n2>n1');
-    blocked.add('n2>n3');
-    blocked.add('n1>n2');
-    blocked.add('n3>n2');
-    clock.t = 1900;
-    n2.tick(clock.t);
-    await flush();
-    n2.tick(clock.t + 20);
-    await flush();
-    await assert.rejects(() => n2.readIndex(30), isNova('E_QUORUM_UNCONFIRMED'));
-    assert.equal(n2.role, 'leader');
-  } finally {
-    harness.cleanup();
-  }
-});
-
-test('follower handles elections, log conflicts and commit advancement', () => {
-  const dir = tempDir('novadb-raft-follower-');
-  const store = new StateStore(join(dir, 'cluster'));
-  const group = new RaftGroup({
-    groupId: '1',
-    nodeId: 'f',
-    members: ['f', 'p'],
-    store,
-    config: parseRaftConfig(TEST_CONFIG),
-    now: () => 1000,
-    random: (min) => min,
-    send: async () => {
-      throw new Error('follower test never sends');
-    },
-  });
-  try {
-    const vote = (term: number, candidateId: string, lastLogIndex: number, lastLogTerm: number): RequestVoteMessage => ({
-      type: 'requestVote',
-      groupId: '1',
-      term,
-      candidateId,
-      lastLogIndex,
-      lastLogTerm,
-    });
-    const firstVote = group.receive(vote(2, 'p', 0, 0));
-    assert.deepEqual(firstVote, { type: 'requestVoteReply', term: 2, granted: true });
-    assert.deepEqual(group.receive(vote(1, 'other', 0, 0)), {
-      type: 'requestVoteReply',
-      term: 2,
-      granted: false,
-    });
-    assert.deepEqual(group.receive(vote(2, 'other', 0, 0)), {
-      type: 'requestVoteReply',
-      term: 2,
-      granted: false,
-    });
-    assert.deepEqual(group.receive(vote(2, 'p', 0, 0)), {
-      type: 'requestVoteReply',
-      term: 2,
-      granted: true,
-    });
-    assert.deepEqual(group.receive(vote(3, 'p', 3, 5)), {
-      type: 'requestVoteReply',
-      term: 3,
-      granted: true,
-    });
-    assert.deepEqual(group.receive(vote(4, 'q', 0, 1)), {
-      type: 'requestVoteReply',
-      term: 4,
-      granted: true,
-    });
-
-    const lower = group.receive(appendMessage('1', 3, 'l1', 0, 0, [], 0, 9));
-    assert.equal(lower.type, 'appendEntriesReply');
-    if (lower.type === 'appendEntriesReply') {
-      assert.equal(lower.term, 4);
-      assert.equal(lower.success, false);
-      assert.equal(lower.roundId, 9);
-    }
-    const higher = group.receive(appendMessage('1', 5, 'l1', 0, 0, [], 0));
-    assert.equal(higher.type, 'appendEntriesReply');
-    if (higher.type === 'appendEntriesReply') {
-      assert.equal(higher.success, true);
-      assert.equal(higher.term, 5);
-    }
-    const append = (term: number, prevIndex: number, prevTerm: number, entries: readonly RaftLogEntry[], commit: number) =>
-      group.receive(appendMessage('1', term, 'l1', prevIndex, prevTerm, entries, commit));
-
-    const gap = append(5, 2, 1, [], 0);
-    assert.equal(gap.type, 'appendEntriesReply');
-    if (gap.type === 'appendEntriesReply') {
-      assert.equal(gap.success, false);
-      assert.equal(gap.conflictIndex, 1);
-    }
-    const batch = [
-      logEntry(1, 5, 'a'),
-      logEntry(2, 5, 'b'),
-      { ...logEntry(3, 5, 'c'), requestId: 'req-c' },
-    ];
-    const appended = append(5, 0, 0, batch, 0);
-    assert.equal(appended.type, 'appendEntriesReply');
-    if (appended.type === 'appendEntriesReply') {
-      assert.equal(appended.success, true);
-      assert.equal(appended.matchIndex, 3);
-    }
-    const mismatchTerm = append(5, 3, 4, [], 0);
-    assert.equal(mismatchTerm.type, 'appendEntriesReply');
-    if (mismatchTerm.type === 'appendEntriesReply') {
-      assert.equal(mismatchTerm.success, false);
-      assert.equal(mismatchTerm.conflictIndex, 1);
-    }
-    const duplicate = append(5, 0, 0, [logEntry(1, 5, 'a'), logEntry(2, 5, 'b')], 0);
-    assert.equal(duplicate.type, 'appendEntriesReply');
-    if (duplicate.type === 'appendEntriesReply') assert.equal(duplicate.success, true);
-
-    const conflict = append(5, 2, 5, [logEntry(3, 6, 'c2'), logEntry(4, 6, 'd')], 2);
-    assert.equal(conflict.type, 'appendEntriesReply');
-    if (conflict.type === 'appendEntriesReply') assert.equal(conflict.matchIndex, 4);
-    assert.equal(group.localValue('c'), null);
-    const committed = append(5, 4, 6, [], 4);
-    assert.equal(committed.type, 'appendEntriesReply');
-    assert.equal(group.commitIndex, 4);
-    assert.equal(group.appliedIndex, 4);
-    assert.equal(group.localValue('c2'), 'c2-3');
-    assert.equal(group.localValue('d'), 'd-4');
-    const gapEntry = append(5, 4, 6, [logEntry(6, 6, 'e')], 4);
-    assert.equal(gapEntry.type, 'appendEntriesReply');
-    if (gapEntry.type === 'appendEntriesReply') assert.equal(gapEntry.matchIndex, 4);
-
-    const round = group.receive(appendMessage('1', 5, 'l1', 4, 6, [], 4, 77));
-    assert.equal(round.type, 'appendEntriesReply');
-    if (round.type === 'appendEntriesReply') assert.equal(round.roundId, 77);
-  } finally {
-    group.stop();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('snapshot installation validates chunks, digests, state and log suffix rules', () => {
-  const dir = tempDir('novadb-raft-snapshot-');
-  const store = new StateStore(join(dir, 'cluster'));
-  const clock = { t: 1000 };
-  const group = new RaftGroup({
-    groupId: '1',
-    nodeId: 'f',
-    members: ['f', 'p'],
-    store,
-    config: parseRaftConfig(TEST_CONFIG),
-    now: () => clock.t,
-    random: (min) => min,
-    send: async () => {
-      throw new Error('snapshot test never sends');
-    },
-  });
-  try {
-    const state = emptyKvState();
-    applyToState(state, { op: 'SET', key: 'k', value: 'snap' }, 1, 1);
-    const text = serializeKvState(state);
-    const digest = chainDigest(text);
-    const bytes = Buffer.from(text, 'utf8');
-    const half = Math.floor(bytes.length / 2);
-    const chunk = (offset: number, end: number): string => bytes.subarray(offset, end).toString('base64');
-    const snapshotMessage = (
-      overrides: Partial<InstallSnapshotMessage>,
-    ): InstallSnapshotMessage => ({
-      type: 'installSnapshot',
-      groupId: '1',
-      term: 2,
-      leaderId: 'p',
-      snapshotIndex: 2,
-      snapshotTerm: 1,
-      offset: 0,
-      total: bytes.length,
-      digest,
-      data: chunk(0, half),
-      done: false,
-      ...overrides,
-    });
-    group.receive(appendMessage('1', 2, 'p', 0, 0, [], 0));
-    assert.deepEqual(group.receive(snapshotMessage({ term: 1, snapshotIndex: 0, snapshotTerm: 0 })), {
-      type: 'installSnapshotReply',
-      term: 2,
-      ok: false,
-      nextOffset: 0,
-    });
-    assert.deepEqual(group.receive(snapshotMessage({})), {
-      type: 'installSnapshotReply',
-      term: 2,
-      ok: true,
-      nextOffset: half,
-    });
-    assert.deepEqual(group.receive(snapshotMessage({ offset: 0 })), {
-      type: 'installSnapshotReply',
-      term: 2,
-      ok: false,
-      nextOffset: half,
-    });
-    assert.deepEqual(
-      group.receive(snapshotMessage({ offset: half, data: chunk(half, bytes.length), done: true })),
-      { type: 'installSnapshotReply', term: 2, ok: true, nextOffset: bytes.length },
+    const fenced = await group.propose(
+      { op: 'SET', key: 'fenced', value: 'ok' },
+      { timeoutMs: 1000, fencingToken: deleted.fencingToken },
     );
-    assert.equal(group.snapshotIndex, 2);
-    assert.equal(group.localValue('k'), 'snap');
-    assert.deepEqual(
-      group.receive(snapshotMessage({ offset: half, data: chunk(half, bytes.length), done: true })),
-      { type: 'installSnapshotReply', term: 2, ok: true, nextOffset: bytes.length },
-    );
-    assert.deepEqual(
-      group.receive(snapshotMessage({ snapshotIndex: 3, offset: 0, total: bytes.length + 4, done: true })),
-      { type: 'installSnapshotReply', term: 2, ok: false, nextOffset: half },
-    );
-    assert.deepEqual(
-      group.receive(
-        snapshotMessage({
-          snapshotIndex: 4,
-          digest: '0'.repeat(64),
-          done: true,
-          offset: 0,
-          data: bytes.toString('base64'),
-          total: bytes.length,
-        }),
-      ),
-      { type: 'installSnapshotReply', term: 2, ok: false, nextOffset: 0 },
-    );
-    const notJson = Buffer.from('not-json', 'utf8');
-    assert.deepEqual(
-      group.receive(
-        snapshotMessage({
-          snapshotIndex: 4,
-          snapshotTerm: 1,
-          offset: 0,
-          total: notJson.length,
-          data: notJson.toString('base64'),
-          digest: chainDigest('not-json'),
-          done: true,
-        }),
-      ),
-      { type: 'installSnapshotReply', term: 2, ok: false, nextOffset: 0 },
-    );
-    const badState = Buffer.from('{"kv":1,"requests":{}}', 'utf8');
-    assert.deepEqual(
-      group.receive(
-        snapshotMessage({
-          snapshotIndex: 4,
-          snapshotTerm: 1,
-          offset: 0,
-          total: badState.length,
-          data: badState.toString('base64'),
-          digest: chainDigest(badState.toString('utf8')),
-          done: true,
-        }),
-      ),
-      { type: 'installSnapshotReply', term: 2, ok: false, nextOffset: 0 },
-    );
-
-    const belowSnapshot = group.receive(appendMessage('1', 2, 'p', 1, 0, [], 0));
-    assert.deepEqual(belowSnapshot, {
-      type: 'appendEntriesReply',
-      term: 2,
-      success: false,
-      matchIndex: 2,
-      conflictIndex: 3,
-    });
-    const append = (entries: readonly RaftLogEntry[], commit: number): void => {
-      const reply = group.receive(appendMessage('1', 2, 'p', 2, 1, entries, commit));
-      assert.equal(reply.type, 'appendEntriesReply');
-    };
-    append([logEntry(3, 1, 'x'), logEntry(4, 2, 'y')], 3);
-    const state3 = emptyKvState();
-    applyToState(state3, { op: 'SET', key: 'k', value: 'snap' }, 1, 1);
-    applyToState(state3, { op: 'SET', key: 'x', value: 'x-3' }, 3, 1);
-    const text3 = serializeKvState(state3);
-    const bytes3 = Buffer.from(text3, 'utf8');
-    const kept = group.receive(
-      snapshotMessage({
-        snapshotIndex: 3,
-        snapshotTerm: 1,
-        offset: 0,
-        total: bytes3.length,
-        data: bytes3.toString('base64'),
-        digest: chainDigest(text3),
-        done: true,
-      }),
-    );
-    assert.deepEqual(kept, { type: 'installSnapshotReply', term: 2, ok: true, nextOffset: bytes3.length });
-    assert.equal(group.snapshotIndex, 3);
-    assert.equal(group.lastLogIndex, 4);
-    const skipped = group.receive(
-      appendMessage(
-        '1',
-        2,
-        'p',
-        3,
-        1,
-        [{ index: 2, term: 1, command: { op: 'NOOP' } }, logEntry(4, 2, 'y')],
-        3,
-      ),
-    );
-    assert.equal(skipped.type, 'appendEntriesReply');
-    if (skipped.type === 'appendEntriesReply') {
-      assert.equal(skipped.success, true);
-      assert.equal(skipped.matchIndex, 4);
-    }
-    // A different snapshot digest resets the incoming buffer before completion.
-    const streamText = serializeKvState(state);
-    const streamBytes = Buffer.from(streamText, 'utf8');
-    const streamDigest = chainDigest(streamText);
-    assert.equal(
-      (group.receive(snapshotMessage({ snapshotIndex: 5, snapshotTerm: 2, digest: streamDigest, total: streamBytes.length, offset: 0, data: streamBytes.toString('base64'), done: false })) as { ok: boolean }).ok,
-      true,
-    );
-    assert.equal(
-      (group.receive(snapshotMessage({ snapshotIndex: 5, snapshotTerm: 2, digest: 'f'.repeat(64), total: streamBytes.length, offset: 0, data: streamBytes.toString('base64'), done: false })) as { ok: boolean }).ok,
-      true,
-    );
-    const keptEntry = group.receive(appendMessage('1', 2, 'p', 4, 2, [logEntry(5, 2, 'z')], 4));
-    assert.equal(keptEntry.type, 'appendEntriesReply');
-
-    const dir2 = tempDir('novadb-raft-snapshot2-');
-    const store2 = new StateStore(join(dir2, 'cluster'));
-    const other = new RaftGroup({
-      groupId: '1',
-      nodeId: 'f',
-      members: ['f', 'p'],
-      store: store2,
-      config: parseRaftConfig(TEST_CONFIG),
-      now: () => clock.t,
-      random: (min) => min,
-      send: async () => {
-        throw new Error('unused');
-      },
-    });
-    try {
-      other.receive(appendMessage('1', 2, 'p', 0, 0, [logEntry(1, 9, 'div'), logEntry(2, 9, 'div')], 0));
-      const installed = other.receive(snapshotMessage({ snapshotIndex: 2, snapshotTerm: 1, done: true, offset: 0, data: bytes.toString('base64'), total: bytes.length }));
-      assert.equal(installed.type, 'installSnapshotReply');
-      assert.equal(other.snapshotIndex, 2);
-      assert.equal(other.lastLogIndex, 2);
-    } finally {
-      other.stop();
-      rmSync(dir2, { recursive: true, force: true });
-    }
-  } finally {
-    group.stop();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('leader replays snapshot chunks to a lagging follower and converges', async () => {
-  const blocked = new Set<string>([
-    'n1>n3',
-    'n2>n3',
-    'n3>n1',
-    'n3>n2',
-  ]);
-  const harness = createHarness({
-    blocked,
-    config: { ...TEST_CONFIG, snapshotThresholdEntries: 2, snapshotChunkBytes: 1024 },
-  });
-  try {
-    const { nodes, clock } = harness;
-    const n1 = nodes.get('n1')!.group;
-    const n2 = nodes.get('n2')!.group;
-    const n3 = nodes.get('n3')!.group;
-    clock.t = 1500;
-    n1.tick(clock.t);
-    await flush();
-    assert.equal(n1.role, 'leader');
-    await n1.propose({ op: 'SET', key: 'big-a', value: 'a'.repeat(3000) }, { timeoutMs: 100 });
-    await n1.propose({ op: 'SET', key: 'big-b', value: 'b'.repeat(3000) }, { timeoutMs: 100 });
-    await flush();
-    assert.ok(n1.snapshotIndex >= 2);
-    assert.equal(n3.appliedIndex, 0);
-    blocked.clear();
-    clock.t += 30;
-    n1.tick(clock.t);
-    await flush(80);
-    assert.equal(n3.snapshotIndex, n1.snapshotIndex);
-    assert.equal(n3.stateDigest(), n1.stateDigest());
-    assert.equal(n3.localValue('big-a'), 'a'.repeat(3000));
-    await n1.propose({ op: 'SET', key: 'after', value: 'ok' }, { timeoutMs: 100 });
-    await flush(40);
-    assert.equal(n3.localValue('after'), 'ok');
-    assert.equal(n2.localValue('after'), 'ok');
-    assert.equal(n3.stateDigest(), n1.stateDigest());
-  } finally {
-    harness.cleanup();
-  }
-});
-
-test('default eight-megabyte snapshot chunk boundary transfers in two frames', async () => {
-  const blocked = new Set<string>(['n1>n3', 'n2>n3', 'n3>n1', 'n3>n2']);
-  const harness = createHarness({
-    blocked,
-    config: parseRaftConfig({
-      electionTimeoutMs: 100,
-      heartbeatIntervalMs: 20,
-      leaseDurationMs: 60,
-      rpcTimeoutMs: 200,
-      snapshotThresholdEntries: 1,
-    }),
-  });
-  try {
-    const { nodes, clock } = harness;
-    const n1 = nodes.get('n1')!.group;
-    const n3 = nodes.get('n3')!.group;
-    clock.t = 1500;
-    n1.tick(clock.t);
-    await flush();
-    const big = 'm'.repeat(8 * 1024 * 1024);
-    const result = await n1.propose({ op: 'SET', key: 'mega', value: big }, { timeoutMs: 200 });
-    assert.equal(result.ok, true);
-    await flush();
-    assert.ok(n1.snapshotIndex >= 1);
-    blocked.clear();
-    clock.t += 30;
-    n1.tick(clock.t);
-    await flush(120);
-    assert.equal(n3.localValue('mega'), big);
-    assert.equal(n3.stateDigest(), n1.stateDigest());
-  } finally {
-    harness.cleanup();
-  }
-});
-
-test('stale, malformed and higher-term replies are handled without corrupting leadership', async () => {
-  let mode = 'wrong-type';
-  const harness = createHarness({
-    ids: ['n1', 'n2', 'n3'],
-    intercept: async (_from, to, message, reply) => {
-      if (mode === 'wrong-type' && to === 'n3' && message.type === 'appendEntries') {
-        return { type: 'requestVoteReply', term: 1, granted: false };
-      }
-      if (mode === 'wrong-vote-reply' && to === 'n3' && message.type === 'requestVote') {
-        return { type: 'appendEntriesReply', term: 1, success: false, matchIndex: 0 };
-      }
-      if (mode === 'lower-term' && to === 'n3' && message.type === 'appendEntries' && reply.type === 'appendEntriesReply') {
-        return { ...reply, term: reply.term - 1 };
-      }
-      if (mode === 'conflict-missing' && to === 'n3' && message.type === 'appendEntries' && reply.type === 'appendEntriesReply') {
-        return { type: 'appendEntriesReply', term: reply.term, success: false, matchIndex: 0 };
-      }
-      if (mode === 'higher-term' && message.type === 'appendEntries' && reply.type === 'appendEntriesReply') {
-        return { ...reply, term: reply.term + 5 };
-      }
-      return reply;
-    },
-  });
-  try {
-    const { nodes, clock } = harness;
-    const n1 = nodes.get('n1')!.group;
-    mode = 'wrong-vote-reply';
-    clock.t = 1500;
-    n1.tick(clock.t);
-    await flush(40);
-    assert.equal(n1.role, 'leader');
-    mode = 'wrong-type';
-    const accepted = await n1.propose({ op: 'SET', key: 'a', value: '1' }, { timeoutMs: 100 });
-    assert.equal(accepted.ok, true);
-    mode = 'lower-term';
-    await n1.propose({ op: 'SET', key: 'a', value: '2' }, { timeoutMs: 100 });
-    mode = 'conflict-missing';
-    await n1.propose({ op: 'SET', key: 'a', value: '3' }, { timeoutMs: 100 });
-    mode = 'higher-term';
+    assert.equal(fenced.ok, true);
     await assert.rejects(
-      () => n1.propose({ op: 'SET', key: 'a', value: '4' }, { timeoutMs: 200 }),
+      () =>
+        group.propose(
+          { op: 'SET', key: 'fenced', value: 'stale' },
+          { timeoutMs: 1000, fencingToken: casHit.fencingToken },
+        ),
+      (error: unknown) =>
+        isNova('E_STORAGE_EPOCH_FENCED')(error) &&
+        (error as NovaError).detail?.includes('stale-token') === true,
+    );
+
+    const lease = await group.leaseRead(1000);
+    assert.deepEqual(lease, {
+      groupId: '1',
+      index: group.commitIndex,
+      term: group.term,
+      leaderId: 'solo',
+      mode: 'LEASE_READ',
+    });
+    assert.ok(group.leaseUntilMs > 0);
+    const beforeReadIndex = group.lastLogIndex;
+    const readIndex = await group.readIndex(1000);
+    assert.equal(readIndex.mode, 'READ_INDEX');
+    assert.equal(readIndex.groupId, '1');
+    assert.equal(readIndex.leaderId, 'solo');
+    assert.equal(readIndex.term, group.term);
+    assert.equal(readIndex.index, group.lastLogIndex);
+    assert.equal(group.lastLogIndex, beforeReadIndex + 1);
+    assert.equal(group.localValue('fenced'), 'ok');
+    await group.waitForApplied(group.appliedIndex, 1000);
+    await assert.rejects(() => group.waitForApplied(99_999, 20), isNova('E_QUORUM_UNCONFIRMED'));
+
+    const snapshot = await group.createSnapshot();
+    assert.ok(snapshot.bytes > 0);
+    assert.equal(snapshot.digest, group.stateDigest());
+    assert.equal(snapshot.appliedIndex, group.snapshotIndex);
+    assert.ok(group.snapshotIndex > 0);
+    const afterSnapshot = await group.propose(
+      { op: 'SET', key: 'after', value: 'snapshot' },
+      { timeoutMs: 1000 },
+    );
+    assert.equal(afterSnapshot.ok, true);
+    assert.deepEqual(await group.replicationState(), { nextIndex: {}, matchIndex: {} });
+    const digestBeforeRestart = group.stateDigest();
+    const appliedBeforeRestart = group.appliedIndex;
+
+    await group.stop();
+    await group.stop();
+    assert.equal(group.role, 'follower');
+    assert.equal(group.term, 0);
+    assert.equal(group.leaderId, null);
+    assert.equal(group.snapshotIndex, 0);
+    assert.equal(group.localValue('after'), 'snapshot');
+    await assert.rejects(() => group.propose({ op: 'NOOP' }, { timeoutMs: 20 }), isNova('E_NOT_LEADER'));
+    await assert.rejects(() => group.leaseRead(20), isNova('E_NOT_LEADER'));
+    await assert.rejects(() => group.readIndex(20), isNova('E_NOT_LEADER'));
+    await assert.rejects(() => group.createSnapshot(), isNova('E_NOT_LEADER'));
+    assert.equal(await group.isLeader(), false);
+    assert.equal(await group.leaderNodeId(), null);
+
+    const restartedGroup = new RaftGroup({
+      groupId: '1',
+      nodeId: 'solo',
+      members: ['solo'],
+      dataDir: dir,
+      config: parseRaftConfig(TEST_CONFIG),
+      transport: new ClusterRaftTransport({
+        identity: assignNodeNumbers(['solo']),
+        nodeId: 'solo',
+        sendFrame: () => undefined,
+      }),
+    });
+    await restartedGroup.start();
+    try {
+      await waitFor(async () => restartedGroup.role === 'leader' && (await restartedGroup.isLeader()));
+      assert.equal(restartedGroup.localValue('fenced'), 'ok');
+      assert.equal(restartedGroup.localValue('after'), 'snapshot');
+      assert.equal(restartedGroup.stateDigest(), digestBeforeRestart);
+      assert.ok(restartedGroup.appliedIndex >= appliedBeforeRestart);
+      assert.ok(restartedGroup.snapshotIndex > 0);
+      const afterRestart = await restartedGroup.propose(
+        { op: 'SET', key: 'restarted', value: 'yes' },
+        { timeoutMs: 1000 },
+      );
+      assert.equal(afterRestart.ok, true);
+    } finally {
+      await restartedGroup.stop();
+    }
+  } finally {
+    await group.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('raft group maps storage open failures cleanly', async () => {
+  const dir = tempDir();
+  const blocker = join(dir, 'blocked');
+  writeFileSync(blocker, 'not a directory', 'utf8');
+  const transport = new ClusterRaftTransport({
+    identity: assignNodeNumbers(['solo']),
+    nodeId: 'solo',
+    sendFrame: () => undefined,
+  });
+  const group = new RaftGroup({
+    groupId: '1',
+    nodeId: 'solo',
+    members: ['solo'],
+    dataDir: blocker,
+    config: parseRaftConfig(TEST_CONFIG),
+    transport,
+  });
+  try {
+    await assert.rejects(() => group.start());
+  } finally {
+    await group.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('raft group cleans up storage and maps failures when base initialization fails', async () => {
+  const dir = tempDir();
+  symlinkSync(join(dir, 'missing-target'), join(dir, 'cluster-snapshots'));
+  const transport = new ClusterRaftTransport({
+    identity: assignNodeNumbers(['solo']),
+    nodeId: 'solo',
+    sendFrame: () => undefined,
+  });
+  const group = new RaftGroup({
+    groupId: '1',
+    nodeId: 'solo',
+    members: ['solo'],
+    dataDir: dir,
+    config: parseRaftConfig(TEST_CONFIG),
+    transport,
+  });
+  try {
+    await assert.rejects(
+      () => group.start(),
+      (error: unknown) =>
+        isNova('E_NO_QUORUM')(error) &&
+        (error as NovaError).context?.['groupId'] === '1' &&
+        /ENOENT/.test((error as NovaError).detail ?? ''),
+    );
+    assert.equal(group.role, 'follower');
+    assert.equal(group.term, 0);
+    rmSync(join(dir, 'cluster-snapshots'), { force: true });
+    await group.start();
+    await waitFor(async () => group.role === 'leader' && (await group.isLeader()));
+  } finally {
+    await group.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('raft group snapshots unapplied state when no entry has been applied', async () => {
+  const dir = tempDir();
+  const transport = new ClusterRaftTransport({
+    identity: assignNodeNumbers(['n1', 'n2']),
+    nodeId: 'n1',
+    sendFrame: () => undefined,
+  });
+  const group = new RaftGroup({
+    groupId: '1',
+    nodeId: 'n1',
+    members: ['n1', 'n2'],
+    dataDir: dir,
+    config: parseRaftConfig(TEST_CONFIG),
+    transport,
+  });
+  await group.start();
+  try {
+    const snapshot = await group.createSnapshot();
+    assert.equal(snapshot.appliedIndex, 0);
+    assert.equal(snapshot.digest, stateDigest(emptyKvState()));
+    assert.equal(snapshot.bytes, Buffer.byteLength(serializeKvState(emptyKvState()), 'utf8'));
+    assert.equal(group.snapshotIndex, 0);
+  } finally {
+    await group.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('three-node raft group elects, replicates, snapshots and reports replication cursors', async () => {
+  const harness = createHarness();
+  try {
+    await harness.startAll();
+    const leader = await waitForLeader(harness);
+    const followerIds = harness.ids.filter((id) => id !== leader.id);
+    await waitFor(() =>
+      followerIds.every((id) => (harness.nodes.get(id) as HarnessNode).group.leaderId === leader.id),
+    );
+    const followers = followerIds.map((id) => harness.nodes.get(id) as HarnessNode);
+    for (const follower of followers) {
+      assert.equal(follower.group.role, 'follower');
+      assert.equal(await follower.group.isLeader(), false);
+      assert.equal(await follower.group.leaderNodeId(), leader.id);
+      assert.deepEqual(await follower.group.replicationState(), { nextIndex: {}, matchIndex: {} });
+    }
+    const leaderReplication = await leader.group.replicationState();
+    assert.deepEqual(Object.keys(leaderReplication.nextIndex).sort(), followerIds);
+    assert.deepEqual(Object.keys(leaderReplication.matchIndex).sort(), followerIds);
+    for (const id of followerIds) {
+      assert.ok((leaderReplication.nextIndex[id] as number) > 0);
+      assert.ok((leaderReplication.matchIndex[id] as number) >= 0);
+    }
+
+    await assert.rejects(
+      () => (followers[0] as HarnessNode).group.propose({ op: 'SET', key: 'x', value: 'y' }, { timeoutMs: 200 }),
       isNova('E_NOT_LEADER'),
     );
-    assert.equal(n1.role, 'follower');
-    assert.ok(n1.term >= 6);
-  } finally {
-    harness.cleanup();
-  }
-});
+    await assert.rejects(() => (followers[0] as HarnessNode).group.leaseRead(50), isNova('E_NOT_LEADER'));
+    await assert.rejects(() => (followers[0] as HarnessNode).group.readIndex(50), isNova('E_NOT_LEADER'));
 
-test('delayed replies after leadership is regained are ignored', async () => {
-  const state: { release: (() => void) | null; delayed: Promise<void> | null; delayNext: boolean } = {
-    release: null,
-    delayed: null,
-    delayNext: false,
-  };
-  const harness = createHarness({
-    ids: ['n1', 'n2'],
-    intercept: async (_from, to, message, reply) => {
-      if (state.delayNext && message.type === 'appendEntries' && to === 'n2' && state.delayed === null) {
-        state.delayed = new Promise<void>((resolve) => {
-          state.release = resolve;
-        });
-        await state.delayed;
-        return { ...(reply as { type: string; [key: string]: unknown }), term: 1 } as ClusterMessage;
-      }
-      return reply;
-    },
-  });
-  try {
-    const { nodes, clock } = harness;
-    const n1 = nodes.get('n1')!.group;
-    clock.t = 1500;
-    n1.tick(clock.t);
-    await flush();
-    assert.equal(n1.role, 'leader');
-    state.delayNext = true;
-    const pending = n1.propose({ op: 'SET', key: 'stale', value: 'x' }, { timeoutMs: 2000 });
-    pending.catch(() => undefined);
-    await flush(4);
-    // Higher-term leader forces n1 to step down, then n1 is re-elected in a new term.
-    n1.receive(appendMessage('1', 50, 'n2', 0, 0, [], 0));
-    assert.equal(n1.role, 'follower');
-    clock.t += 200;
-    n1.tick(clock.t);
-    await flush();
-    // n2 does not vote in this harness because its intercepted reply is still held.
-    state.release?.();
-    await flush(10);
-    await assert.rejects(() => pending, isNova('E_NOT_LEADER'));
-    state.delayed = null;
-  } finally {
-    harness.cleanup();
-  }
-});
-
-test('candidate steps down on a higher-term vote reply', async () => {
-  const dir = tempDir('novadb-raft-higher-vote-');
-  const store = new StateStore(join(dir, 'cluster'));
-  const group = new RaftGroup({
-    groupId: '1',
-    nodeId: 'a',
-    members: ['a', 'b'],
-    store,
-    config: parseRaftConfig(TEST_CONFIG),
-    now: () => 1000,
-    random: (min) => min,
-    send: async (_peer, message) => {
-      assert.equal(message.type, 'requestVote');
-      return {
-        type: 'requestVoteReply',
-        term: (message as RequestVoteMessage).term + 4,
-        granted: false,
-      };
-    },
-  });
-  try {
-    group.start();
-    group.start();
-    group.tick(2000);
-    await flush(10);
-    assert.equal(group.role, 'follower');
-    assert.equal(group.term, 5);
-  } finally {
-    group.stop();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('five-node quorum waits for multiple acknowledgements', async () => {
-  const harness = createHarness({ ids: ['a', 'b', 'c', 'd', 'e'] });
-  try {
-    const { nodes, clock } = harness;
-    const leader = nodes.get('a')!.group;
-    clock.t = 1500;
-    leader.tick(clock.t);
-    await flush(60);
-    assert.equal(leader.role, 'leader');
-    assert.ok(leader.term >= 1);
-    const result = await leader.propose({ op: 'SET', key: 'k', value: 'v' }, { timeoutMs: 100 });
-    assert.equal(result.applied >= 2, true);
-    const proof = await leader.readIndex(100);
-    assert.equal(proof.mode, 'READ_INDEX');
-    assert.equal(proof.index >= 2, true);
-  } finally {
-    harness.cleanup();
-  }
-});
-
-test('leader advances commit only through a current-term majority', async () => {
-  const dir = tempDir('novadb-raft-oldterm-');
-  const store = new StateStore(join(dir, 'cluster'));
-  const persisted: PersistedGroupState = {
-    formatVersion: 1,
-    groupId: '1',
-    currentTerm: 1,
-    votedFor: null,
-    commitIndex: 0,
-    log: [{ index: 1, term: 1, command: { op: 'SET', key: 'a', value: '1' } }],
-    snapshot: null,
-  };
-  store.save('1', persisted);
-  const clock = { t: 1000 };
-  let heartbeatWave = 0;
-  const group = new RaftGroup({
-    groupId: '1',
-    nodeId: 'l',
-    members: ['l', 'p', 'q'],
-    store,
-    config: parseRaftConfig(TEST_CONFIG),
-    now: () => clock.t,
-    random: (min) => min,
-    send: async (_peer, message) => {
-      if (message.type === 'requestVote') {
-        return { type: 'requestVoteReply', term: message.term, granted: true };
-      }
-      if (message.type === 'appendEntries') {
-        heartbeatWave += 1;
-        const matchIndex =
-          heartbeatWave <= 2
-            ? 1
-            : Math.min(message.prevLogIndex + message.entries.length, 2);
-        return { type: 'appendEntriesReply', term: message.term, success: true, matchIndex };
-      }
-      return { type: 'rpcError', code: 'E_INTERNAL', detail: 'unexpected message' };
-    },
-  });
-  try {
-    clock.t = 1500;
-    group.tick(clock.t);
-    await flush(30);
-    assert.equal(group.role, 'leader');
-    assert.equal(group.term, 2);
-    assert.equal(group.commitIndex, 0);
-    assert.equal(group.appliedIndex, 0);
-    clock.t = 1530;
-    group.tick(clock.t);
-    await flush(30);
-    assert.equal(group.commitIndex, 2);
-    assert.equal(group.appliedIndex, 2);
-    assert.equal(group.localValue('a'), '1');
-  } finally {
-    group.stop();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-interface SnapshotScript {
-  readonly group: RaftGroup;
-  readonly clock: { t: number };
-  readonly sent: Array<{ readonly peer: string; readonly message: ClusterMessage }>;
-  setMode(mode: string): void;
-  advance(): Promise<void>;
-  cleanup(): void;
-}
-
-async function createSnapshotScript(): Promise<SnapshotScript> {
-  const dir = tempDir('novadb-raft-snapshot-script-');
-  const store = new StateStore(join(dir, 'cluster'));
-  const clock = { t: 1000 };
-  const sent: Array<{ readonly peer: string; readonly message: ClusterMessage }> = [];
-  let currentMode = 'wrong-type';
-  let advanced = false;
-  let groupRef: RaftGroup | null = null;
-  const group = new RaftGroup({
-    groupId: '1',
-    nodeId: 'l',
-    members: ['l', 'p', 'q'],
-    store,
-    config: parseRaftConfig({
-      ...TEST_CONFIG,
-      snapshotThresholdEntries: 2,
-      snapshotChunkBytes: 1024,
-    }),
-    now: () => clock.t,
-    random: (min) => min,
-    send: async (peer, message) => {
-      sent.push({ peer, message });
-      if (message.type === 'requestVote') {
-        return { type: 'requestVoteReply', term: message.term, granted: true };
-      }
-      if (message.type === 'appendEntries') {
-        if (peer === 'q') {
-          return {
-            type: 'appendEntriesReply',
-            term: message.term,
-            success: false,
-            matchIndex: 0,
-            conflictIndex: 1,
-          };
-        }
-        return {
-          type: 'appendEntriesReply',
-          term: message.term,
-          success: true,
-          matchIndex: message.prevLogIndex + message.entries.length,
-        };
-      }
-      if (message.type === 'installSnapshot') {
-        const chunkLength = Buffer.from(message.data, 'base64').length;
-        if (currentMode === 'wrong-type') {
-          return { type: 'requestVoteReply', term: 1, granted: false };
-        }
-        if (currentMode === 'lower-term') {
-          return {
-            type: 'installSnapshotReply',
-            term: 0,
-            ok: true,
-            nextOffset: message.offset + chunkLength,
-          };
-        }
-        if (currentMode === 'true-same') {
-          return { type: 'installSnapshotReply', term: 1, ok: true, nextOffset: 0 };
-        }
-        if (currentMode === 'false-same') {
-          return { type: 'installSnapshotReply', term: 1, ok: false, nextOffset: 0 };
-        }
-        if (currentMode === 'false-advance') {
-          if (!advanced) {
-            advanced = true;
-            return {
-              type: 'installSnapshotReply',
-              term: 1,
-              ok: false,
-              nextOffset: message.offset + chunkLength,
-            };
-          }
-          return { type: 'installSnapshotReply', term: 1, ok: false, nextOffset: message.offset };
-        }
-        if (currentMode === 'higher-term') {
-          return {
-            type: 'installSnapshotReply',
-            term: 9,
-            ok: true,
-            nextOffset: message.total,
-          };
-        }
-        if (currentMode === 'role-change') {
-          groupRef?.receive(appendMessage('1', 5, 'z', 0, 0, [], 0));
-          return {
-            type: 'installSnapshotReply',
-            term: 1,
-            ok: true,
-            nextOffset: message.total,
-          };
-        }
-        return { type: 'rpcError', code: 'E_INTERNAL', detail: 'unhandled mode' };
-      }
-      return { type: 'rpcError', code: 'E_INTERNAL', detail: 'unexpected message' };
-    },
-  });
-  groupRef = group;
-  clock.t = 1500;
-  group.tick(clock.t);
-  await flush(60);
-  await group.propose({ op: 'SET', key: 'big', value: 'x'.repeat(2000) }, { timeoutMs: 100 });
-  await flush(40);
-  return {
-    group,
-    clock,
-    sent,
-    setMode(next: string) {
-      currentMode = next;
-      advanced = false;
-    },
-    async advance() {
-      clock.t += 30;
-      group.tick(clock.t);
-      await flush(30);
-    },
-    cleanup() {
-      group.stop();
-      rmSync(dir, { recursive: true, force: true });
-    },
-  };
-}
-
-test('leader handles every snapshot reply refusal and offset negotiation path', async () => {
-  const first = await createSnapshotScript();
-  try {
-    assert.equal(first.group.role, 'leader');
-    assert.equal(first.group.term, 1);
-    assert.equal(first.group.snapshotIndex, 2);
-    assert.ok(
-      first.sent.some(
-        (entry) => entry.peer === 'q' && entry.message.type === 'installSnapshot',
-      ),
+    const result = await leader.group.propose(
+      { op: 'SET', key: 'shared', value: 'v1' },
+      { timeoutMs: 1500, requestId: 'idem-1' },
     );
-    assert.equal(first.group.replicationState().matchIndex['q'], 0);
-
-    first.setMode('lower-term');
-    await first.advance();
-    assert.equal(first.group.role, 'leader');
-    assert.equal(first.group.replicationState().matchIndex['q'], 0);
-
-    first.setMode('true-same');
-    await first.advance();
-    assert.equal(first.group.replicationState().matchIndex['q'], 0);
-
-    first.setMode('false-same');
-    await first.advance();
-    assert.equal(first.group.replicationState().matchIndex['q'], 0);
-
-    first.setMode('false-advance');
-    const before = first.sent.length;
-    await first.advance();
-    const advances = first.sent
-      .slice(before)
-      .filter((entry) => entry.message.type === 'installSnapshot');
-    assert.ok(advances.length >= 2);
-    assert.ok(
-      advances.some(
-        (entry) =>
-          entry.message.type === 'installSnapshot' && entry.message.offset === 1024,
-      ),
+    assert.equal(result.ok, true);
+    assert.ok(result.term >= 1);
+    for (const follower of followers) {
+      await follower.group.waitForApplied(result.applied, 1500);
+      assert.equal(follower.group.localValue('shared'), 'v1');
+      assert.equal(follower.group.stateDigest(), leader.group.stateDigest());
+      assert.equal(follower.group.appliedIndex, result.applied);
+    }
+    const duplicate = await leader.group.propose(
+      { op: 'SET', key: 'shared', value: 'changed' },
+      { timeoutMs: 1500, requestId: 'idem-1' },
     );
-    assert.equal(first.group.replicationState().matchIndex['q'], 0);
+    assert.equal(duplicate.duplicate, true);
+    assert.equal(duplicate.applied, result.applied);
 
-    first.setMode('higher-term');
-    await first.advance();
-    assert.equal(first.group.role, 'follower');
-    assert.equal(first.group.term, 9);
-  } finally {
-    first.cleanup();
-  }
+    let lease = await leader.group.leaseRead(500).catch(() => null);
+    if (lease === null) {
+      await waitFor(async () => {
+        lease = await leader.group.leaseRead(500).catch(() => null);
+        return lease !== null;
+      }, 2000);
+    }
+    assert.equal((lease as { mode: string }).mode, 'LEASE_READ');
+    assert.equal((lease as { leaderId: string }).leaderId, leader.id);
+    assert.ok(leader.group.leaseUntilMs > 0);
+    const indexProof = await leader.group.readIndex(1500);
+    assert.equal(indexProof.mode, 'READ_INDEX');
+    assert.equal(indexProof.leaderId, leader.id);
+    assert.equal(indexProof.term, leader.group.term);
+    for (const follower of followers) {
+      await follower.group.waitForApplied(indexProof.index, 1500);
+    }
 
-  const second = await createSnapshotScript();
-  try {
-    assert.equal(second.group.role, 'leader');
-    second.setMode('role-change');
-    await second.advance();
-    assert.equal(second.group.role, 'follower');
-    assert.equal(second.group.term, 5);
-    assert.equal(second.group.replicationState().matchIndex['q'], 0);
+    const followerSnapshot = await followers[0]!.group.createSnapshot();
+    assert.equal(followerSnapshot.digest, leader.group.stateDigest());
+    assert.ok(followerSnapshot.bytes > 0);
+    const snapshot = await leader.group.createSnapshot();
+    assert.ok(snapshot.bytes > 0);
+    assert.equal(snapshot.digest, leader.group.stateDigest());
+    assert.ok(leader.group.snapshotIndex > 0);
+    const afterSnapshot = await leader.group.propose(
+      { op: 'CAS', key: 'shared', expected: 'v1', value: 'v2' },
+      { timeoutMs: 1500 },
+    );
+    assert.equal(afterSnapshot.ok, true);
+    assert.equal(afterSnapshot.value, 'v2');
+    for (const follower of followers) {
+      await follower.group.waitForApplied(afterSnapshot.applied, 1500);
+      assert.equal(follower.group.localValue('shared'), 'v2');
+      assert.equal(follower.group.stateDigest(), leader.group.stateDigest());
+    }
+    await assert.rejects(
+      () => followers[0]!.group.waitForApplied(9_999_999, 20),
+      isNova('E_QUORUM_UNCONFIRMED'),
+    );
   } finally {
-    second.cleanup();
+    await harness.cleanup();
   }
 });
 
-test('helper state methods stay deterministic for diagnostics', () => {
-  const state: KvState = emptyKvState();
-  applyToState(state, { op: 'SET', key: 'b', value: '2' }, 1, 1);
-  applyToState(state, { op: 'SET', key: 'a', value: '1' }, 2, 1);
-  assert.equal(stateDigest(state), stateDigest({ kv: { a: '1', b: '2' }, requests: {} }));
+test('isolated leader fast-fails writes and reads, then steps down after heal and catch-up', async () => {
+  const harness = createHarness();
+  try {
+    await harness.startAll();
+    const leader = await waitForLeader(harness);
+    const followerIds = harness.ids.filter((id) => id !== leader.id);
+    for (const id of followerIds) harness.partition(leader.id, id);
+    await waitFor(async () => !(await leader.group.isLeader()), 3000);
+    await assert.rejects(
+      () => leader.group.propose({ op: 'SET', key: 'lost', value: 'no' }, { timeoutMs: 200 }),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_NO_QUORUM',
+    );
+    await assert.rejects(() => leader.group.leaseRead(200), isNova('E_QUORUM_UNCONFIRMED'));
+    await assert.rejects(() => leader.group.readIndex(200), isNova('E_QUORUM_UNCONFIRMED'));
+
+    const survivors = followerIds.map((id) => harness.nodes.get(id) as HarnessNode);
+    let newLeader: HarnessNode | null = null;
+    await waitFor(() => {
+      const leaders = survivors.filter((node) => node.group.role === 'leader');
+      if (leaders.length !== 1) return false;
+      newLeader = leaders[0] as HarnessNode;
+      return true;
+    }, 6000);
+    const elected = newLeader as unknown as HarnessNode;
+    assert.notEqual(elected.id, leader.id);
+    assert.ok(elected.group.term > leader.group.term);
+    const survivor = survivors.find((node) => node.id !== elected.id) as HarnessNode;
+    const written = await elected.group.propose(
+      { op: 'SET', key: 'recovered', value: 'yes' },
+      { timeoutMs: 1500 },
+    );
+    await survivor.group.waitForApplied(written.applied, 1500);
+    assert.equal(survivor.group.localValue('recovered'), 'yes');
+    assert.equal(leader.group.localValue('recovered'), null);
+
+    harness.heal();
+    await waitFor(
+      () => leader.group.role === 'follower' && leader.group.leaderId === elected.id,
+      5000,
+    );
+    await leader.group.waitForApplied(written.applied, 1500);
+    assert.equal(leader.group.localValue('recovered'), 'yes');
+    assert.equal(leader.group.localValue('lost'), null);
+    for (const node of harness.nodes.values()) {
+      assert.equal(node.group.stateDigest(), elected.group.stateDigest());
+    }
+    const afterHeal = await elected.group.propose(
+      { op: 'SET', key: 'after-heal', value: 'ok' },
+      { timeoutMs: 1500 },
+    );
+    for (const node of harness.nodes.values()) {
+      await node.group.waitForApplied(afterHeal.applied, 1500);
+      assert.equal(node.group.stateDigest(), elected.group.stateDigest());
+    }
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('proposal timeout surfaces when quorum disappears before the watchdog window elapses', async () => {
+  const harness = createHarness();
+  try {
+    await harness.startAll();
+    const leader = await waitForLeader(harness);
+    for (const id of harness.ids) {
+      if (id !== leader.id) harness.partition(leader.id, id);
+    }
+    const started = Date.now();
+    await assert.rejects(
+      () => leader.group.propose({ op: 'SET', key: 'timeout', value: 'x' }, { timeoutMs: 60 }),
+      (error: unknown) =>
+        isNova('E_NO_QUORUM')(error) && (error as NovaError).context?.['groupId'] === '1',
+    );
+    assert.ok(Date.now() - started >= 40);
+    await assert.rejects(() => leader.group.readIndex(80), isNova('E_QUORUM_UNCONFIRMED'));
+  } finally {
+    await harness.cleanup();
+  }
 });

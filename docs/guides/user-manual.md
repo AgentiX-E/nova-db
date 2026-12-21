@@ -824,7 +824,12 @@ resolved at call time and never written to logs, tables, or response bodies.
 
 The cluster profile is delivered by `@agentix-e/novadb-cluster` (`novadb-cluster` CLI for a
 single cluster) and exposes a separate HTTP surface plus a deterministic replicated key-value
-state machine per consensus group (`1..1024`); a federation extension is attached by
+state machine per consensus group (`1..1024`). Each group runs on the npm-installed
+`@agentix-e/db-cluster@3.0.0` base consensus runtime (`RaftGroup`/`RaftAdapter`), durable
+per-group `SqliteStorage` (SQLite WAL, `synchronous = FULL`), base chunked snapshot transfer
+and base fencing token admission; NovaDB adds the deterministic KV state machine and outcome
+ledger, command validation, election NOOP barrier, group routing and the HTTP surface.
+A federation extension is attached by
 `@agentix-e/novadb-federation` through a factory passed as `ClusterNodeConfig.federation`
 (`createFederationExtension(config)`):
 
@@ -853,14 +858,21 @@ E_STORAGE_EPOCH_FENCED`, and malformed tokens are refused with `400 E_VALIDATION
 If no leader is known or a quorum cannot be reached, writes answer `503 E_NO_QUORUM` and
 `readindex`/unconfirmed-lease reads answer `503 E_QUORUM_UNCONFIRMED`. Partitions are
 injected per `(groupId, nodeId)` in both directions; a node that cannot reach a majority
-marks its group status `partitioned`. Group metadata is persisted atomically per group, the
-TCP frame protocol uses a 4-byte big-endian length prefix, the frozen 30-byte `SCDB`
-header (`magic`, `layout`, `shardId`, `u64 index`, `u64 term`, CRC32) and a versioned JSON
-envelope with a 16 MiB payload cap, and snapshots transfer in chunks (8 MiB default) with
-offset and digest validation. This profile is one cluster: cross-group atomic coordination is not enabled, and
-cluster groups do not yet replace the single-node table/job/tenancy data plane. When a
-federation extension is attached, the node adds the federation capability and control routes
-described in section 9.2, and a `mirror` role refuses local writes.
+marks its group status `partitioned`. Group term/vote/log/snapshot state is stored in a
+per-group SQLite database under `<dataDir>/cluster-raft/group-<groupId>.sqlite` (WAL mode,
+`synchronous = FULL`): SQLite fsyncs the WAL at each commit, an explicit WAL fsync barrier
+replaces the base storage's per-write truncating checkpoint so heartbeats stay within the
+election timeout, and WAL compaction runs through SQLite autocheckpoint and the checkpoint
+on close. The TCP frame protocol uses a 4-byte big-endian length prefix, the frozen 30-byte
+`SCDB` header (`magic`, `layout`, `shardId`, `u64 index`, `u64 term`, CRC32) and a versioned
+JSON envelope with a 16 MiB payload cap; base Raft wire messages are carried inside those
+frames with binary snapshot chunks preserved. The base runtime transfers snapshots in chunks
+(256 KiB) with offset validation, and NovaDB snapshot payloads carry a format version,
+boundary index, KV state and state digest recomputed and validated on restore. This profile
+is one cluster: cross-group atomic coordination is not enabled, and cluster groups do not yet
+replace the single-node table/job/tenancy data plane. When a federation extension is
+attached, the node adds the federation capability and control routes described in section
+9.2, and a `mirror` role refuses local writes.
 
 ### 9.2 Multi-cluster federation runtime
 

@@ -96,8 +96,6 @@ function spawnNode(
       '500',
       '--snapshot-threshold',
       '4',
-      '--snapshot-chunk-bytes',
-      '1024',
     ],
     {
       cwd: REPO_ROOT,

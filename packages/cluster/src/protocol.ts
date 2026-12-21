@@ -38,73 +38,20 @@ export interface ClusterFrameMetadata {
   readonly term?: number | bigint;
 }
 
-export interface DecodedClusterFrame {
-  readonly header: ClusterFrameHeader;
-  readonly envelope: ClusterEnvelope;
-}
-
-export interface RaftLogEntry {
-  readonly index: number;
-  readonly term: number;
-  readonly command: ClusterCommand;
+/** One base-package Raft wire message carried inside the frozen SCDB frame. */
+export type ClusterRaftWire = {
   readonly requestId?: string;
-}
+  readonly to?: string;
+  readonly from?: string;
+  readonly _shardId?: number;
+  readonly msg?: unknown;
+  readonly [key: string]: unknown;
+};
 
-export interface RequestVoteMessage {
-  readonly type: 'requestVote';
-  readonly groupId: string;
-  readonly term: number;
-  readonly candidateId: string;
-  readonly lastLogIndex: number;
-  readonly lastLogTerm: number;
-}
-
-export interface RequestVoteReply {
-  readonly type: 'requestVoteReply';
-  readonly term: number;
-  readonly granted: boolean;
-}
-
-export interface AppendEntriesMessage {
-  readonly type: 'appendEntries';
-  readonly groupId: string;
-  readonly term: number;
-  readonly leaderId: string;
-  readonly prevLogIndex: number;
-  readonly prevLogTerm: number;
-  readonly entries: readonly RaftLogEntry[];
-  readonly leaderCommit: number;
-  readonly roundId?: number;
-}
-
-export interface AppendEntriesReply {
-  readonly type: 'appendEntriesReply';
-  readonly term: number;
-  readonly success: boolean;
-  readonly matchIndex: number;
-  readonly conflictIndex?: number;
-  readonly roundId?: number;
-}
-
-export interface InstallSnapshotMessage {
-  readonly type: 'installSnapshot';
-  readonly groupId: string;
-  readonly term: number;
-  readonly leaderId: string;
-  readonly snapshotIndex: number;
-  readonly snapshotTerm: number;
-  readonly offset: number;
-  readonly total: number;
-  readonly digest: string;
-  readonly data: string;
-  readonly done: boolean;
-}
-
-export interface InstallSnapshotReply {
-  readonly type: 'installSnapshotReply';
-  readonly term: number;
-  readonly ok: boolean;
-  readonly nextOffset: number;
+export interface RaftFrameMessage {
+  readonly type: 'raftFrame';
+  readonly shardId: number;
+  readonly frame: ClusterRaftWire;
 }
 
 export interface ForwardCommandMessage {
@@ -147,12 +94,7 @@ export interface RpcErrorMessage {
 }
 
 export type ClusterMessage =
-  | RequestVoteMessage
-  | RequestVoteReply
-  | AppendEntriesMessage
-  | AppendEntriesReply
-  | InstallSnapshotMessage
-  | InstallSnapshotReply
+  | RaftFrameMessage
   | ForwardCommandMessage
   | ForwardCommandReply
   | ForwardReadMessage
@@ -164,6 +106,11 @@ export interface ClusterEnvelope {
   readonly from: string;
   readonly rpcId: number;
   readonly message: ClusterMessage;
+}
+
+export interface DecodedClusterFrame {
+  readonly header: ClusterFrameHeader;
+  readonly envelope: ClusterEnvelope;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -192,6 +139,8 @@ function nonNegativeInteger(value: unknown): number | undefined {
 }
 
 function frameShardId(message: FrameMessage): number {
+  const shardId = nonNegativeInteger(message.shardId);
+  if (shardId !== undefined && shardId <= 0xffffffff) return shardId;
   const groupId = message.groupId;
   if (typeof groupId !== 'string' || !/^[0-9]+$/.test(groupId)) return 0;
   const parsed = Number(groupId);

@@ -1,6 +1,6 @@
 import type { IncomingMessage } from 'node:http';
 import type { ClusterCommand, ClusterCommandResult, ClusterKvDump } from '@agentix-e/novadb-specs';
-import type { RaftLogEntry } from './protocol.ts';
+import type { RaftLogEntry } from './raft.ts';
 import type { AppliedOutcome } from './state.ts';
 
 /** Settled HTTP request fields handed to an extension-owned route. */

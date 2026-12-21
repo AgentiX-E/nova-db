@@ -63,17 +63,57 @@ The first P0 item is closed; the runtime replacement items are not.
   dimensions (51 at 100 percent), lint clean across 136 modules, and the documentation gate.
   Cost is CNY 0 (local processes, no external model calls).
 
+## D-N8c corrections (cluster consensus runtime on db-cluster)
+
+The consensus/storage/transport/snapshot/fencing runtime of `packages/cluster` now delegates
+to the npm-installed `@agentix-e/db-cluster@3.0.0` primitives instead of the previous
+in-package implementation (the first half of P0-2):
+
+- `RaftGroup` (`packages/cluster/src/raft.ts`) constructs a base `RaftGroup` with the base
+  `RaftAdapter` consensus runtime over a base `SqliteStorage` per group
+  (`<dataDir>/cluster-raft/group-<groupId>.sqlite`). Term, vote, commit index, log suffix and
+  snapshot metadata are owned by the base storage/runtime; NovaDB keeps `KvReplica` as the
+  deterministic `IReplica` state machine, the idempotent outcome ledger (`cachedOutcome`),
+  command validation, the per-term election NOOP barrier, group forwarding and the HTTP
+  surface.
+- The old self-authored Raft timer/election/vote/append-entries/install-snapshot protocol,
+  round state and snapshot chunking were deleted. Base Raft wire messages travel inside the
+  frozen SCDB frames through `ClusterRaftTransport`
+  (`packages/cluster/src/raft-transport.ts`): numeric member identity mapping, per-shard
+  routing, per-(group, peer) partition filtering and Buffer preservation for snapshot chunks.
+  Snapshots are captured and transferred by the base runtime (chunked, offset-validated,
+  one in-flight transfer per peer); NovaDB's snapshot payload is versioned with boundary
+  index, KV state and state digest validated on restore.
+- Fencing admission uses the base `mintFencingToken`/`FencingTokenGuard`; reads use the base
+  `readBarrier()` lease/absence proof mapping, and `readIndex` orders a real NOOP proposal
+  through the base runtime. Stale terms and stale token coordinates are refused with
+  `E_STORAGE_EPOCH_FENCED`.
+- Storage durability: groups use `synchronous = FULL`, so SQLite fsyncs the WAL on every
+  commit. A `SqliteStorage` subclass replaces the base per-write `wal_checkpoint(TRUNCATE)`
+  plus main-database fsync with an explicit WAL fsync barrier (a cheap no-op right after
+  SQLite's own commit sync), because the per-write checkpoint blocked the node event loop
+  for tens of milliseconds per entry and starved heartbeats past the election timeout in
+  three-node/three-process tests. WAL compaction is left to SQLite autocheckpoint and the
+  checkpoint performed by `close()`; this trade-off is stated rather than hidden.
+- Config knobs that the base runtime owns (`snapshotChunkBytes`, `maxAppendEntries`) were
+  removed from `RaftConfig` and the cluster/federation CLIs instead of being silently ignored.
+- Verified by 365 real tests (including the spawned three-process E2E leader-kill/restart
+  catch-up test, repeated runs and concurrent-process stress), 61 source files at or above
+  95 percent in all four coverage dimensions (52 at 100 percent; `cluster/raft.ts`,
+  `cluster/raft-transport.ts`, `cluster/state.ts`, `cluster/protocol.ts` at 100 percent),
+  lint clean across 138 modules, and the documentation gate. Cost is CNY 0.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
    base packages are npm dependencies with real runtime imports, node no longer exports the
    upper runtimes, and the one-way chain is enforced by tests.
-2. **P0 cluster runtime replacement — OPEN.** Replace the in-package Raft, storage, transport
-   and snapshot runtime with adapters over the base cluster package, keeping authority
-   boundaries, fencing, read proof and idempotency semantics in the NovaDB layer, and
-   connect consensus groups to the same committed-log data plane used by the node package.
-   Until this lands, the cluster runtime is still a package-local implementation that only
-   reuses `db-cluster` helpers.
+2. **P0 cluster runtime replacement — runtime DONE (D-N8c); single-node commit-chain
+   unification OPEN.** Consensus, storage, transport bridging, snapshots and fencing now run
+   on `@agentix-e/db-cluster@3.0.0` primitives. The remaining half of P0-2 is connecting
+   consensus groups to the same committed-log data plane (table/item/view/tenancy engine)
+   used by `@agentix-e/novadb-node`; until that lands, cluster groups serve a separate
+   deterministic KV state machine.
 3. **P0 federation contract replacement — OPEN.** Replace the home/mirror prototype with the
    design contract: per-DC independent groups, immutable reference envelopes, dual
    deduplication, durable outbox and inbox, anti-entropy over missing deltas, mTLS transport

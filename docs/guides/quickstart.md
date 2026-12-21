@@ -173,9 +173,8 @@ pnpm run start:cluster -- --node-id node-3 --data-dir ./node-3 \
 Each process prints `novadb-cluster listening on http://127.0.0.1:<port> raft port <port>`.
 Optional flags set `--groups` (default `1`), `--host` (default `127.0.0.1`), and the Raft
 timers (`--election-timeout-ms`, `--heartbeat-ms`, `--lease-duration-ms`,
-`--rpc-timeout-ms`, `--tick-interval-ms`, `--snapshot-threshold`,
-`--snapshot-chunk-bytes`, `--max-append-entries`). Set `NOVADB_CLUSTER_AUTH_TOKEN` in the
-environment to require `Authorization: Bearer <token>` on every HTTP route.
+`--rpc-timeout-ms`, `--tick-interval-ms`, `--snapshot-threshold`). Set
+`NOVADB_CLUSTER_AUTH_TOKEN` in the environment to require `Authorization: Bearer <token>` on every HTTP route.
 
 Inspect leadership, then write through any replica; followers forward to the group leader:
 

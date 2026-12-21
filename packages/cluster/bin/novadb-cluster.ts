@@ -35,8 +35,6 @@ function parseRaftFlags(argv: readonly string[]): Partial<RaftConfig> {
     ['rpcTimeoutMs', '--rpc-timeout-ms', 5, 60_000],
     ['leaseDurationMs', '--lease-duration-ms', 1, 60_000],
     ['snapshotThresholdEntries', '--snapshot-threshold', 1, 1_000_000],
-    ['snapshotChunkBytes', '--snapshot-chunk-bytes', 1024, 8 * 1024 * 1024],
-    ['maxAppendEntries', '--max-append-entries', 1, 1024],
     ['tickIntervalMs', '--tick-interval-ms', 1, 10_000],
   ];
   for (const [key, flag, min, max] of entries) {

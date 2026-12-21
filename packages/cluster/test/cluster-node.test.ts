@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer as createNetServer } from 'node:net';
-import type { AddressInfo, Server as NetServer, Socket } from 'node:net';
+import type { AddressInfo } from 'node:net';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,8 +17,7 @@ import {
   type ClusterNodeConfig,
 } from '../src/node.ts';
 import { ClusterConfigError, type RaftConfig } from '../src/raft.ts';
-import { ClusterFrameDecoder, encodeClusterFrame } from '../src/protocol.ts';
-import type { ClusterMessage, RequestVoteMessage } from '../src/protocol.ts';
+import type { ClusterMessage } from '../src/protocol.ts';
 import { ClusterTransport, ClusterTransportError } from '../src/transport.ts';
 
 interface Reply {
@@ -39,7 +38,6 @@ const FAST_RAFT: Partial<RaftConfig> = {
   leaseDurationMs: 80,
   rpcTimeoutMs: 100,
   snapshotThresholdEntries: 4,
-  snapshotChunkBytes: 1024,
   tickIntervalMs: 5,
 };
 
@@ -705,7 +703,12 @@ test('single-node multi-group HTTP surface covers control, barriers and kv', asy
     );
 
     const fencedWrite = await http(port, 'POST', '/kv/1', {
-      body: { op: 'SET', key: 'beta', value: 'b1', fencingToken: '1:1' },
+      body: {
+        op: 'SET',
+        key: 'beta',
+        value: 'b1',
+        fencingToken: String(firstResult['fencingToken']),
+      },
     });
     assert.equal(fencedWrite.status, 200);
     assert.equal((resultOf(fencedWrite)['result'] as Record<string, unknown>)['value'], 'b1');
@@ -983,125 +986,9 @@ test('cluster node bearer authentication gates every route', async () => {
   }
 });
 
-interface FakeLeader {
-  readonly port: number;
-  readonly server: NetServer;
-  close(): Promise<void>;
-}
-
-function startFakeLeader(
-  handler: (message: ClusterMessage, socket: Socket) => ClusterMessage | null,
-): Promise<FakeLeader> {
-  return new Promise((resolve, reject) => {
-    const server = createNetServer((socket) => {
-      const decoder = new ClusterFrameDecoder();
-      socket.on('data', (chunk: Buffer) => {
-        let envelopes;
-        try {
-          envelopes = decoder.push(chunk);
-        } catch {
-          socket.destroy();
-          return;
-        }
-        for (const envelope of envelopes) {
-          const reply = handler(envelope.message, socket);
-          if (reply !== null) {
-            socket.write(
-              encodeClusterFrame({
-                version: 1,
-                from: 'fake',
-                rpcId: envelope.rpcId,
-                message: reply,
-              }),
-            );
-          }
-        }
-      });
-      socket.on('error', () => undefined);
-    });
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const port = (server.address() as AddressInfo).port;
-      resolve({
-        port,
-        server,
-        close: () =>
-          new Promise<void>((done) => {
-            server.close(() => done());
-          }),
-      });
-    });
-  });
-}
-
-test('cluster node handles raw raft messages, forwarded failures and inbound partitions', async () => {
-  let fakeMode = 'reject-command';
-  const fake = await startFakeLeader((message, socket) => {
-    if (message.type === 'forwardCommand') {
-      if (fakeMode === 'drop') {
-        socket.destroy();
-        return null;
-      }
-      if (fakeMode === 'reject-command') {
-        return {
-          type: 'forwardCommandReply',
-          ok: false,
-          code: 'E_VALIDATION_FAILED',
-          detail: 'fake command rejection',
-        };
-      }
-      return {
-        type: 'forwardCommandReply',
-        ok: true,
-        result: {
-          ok: true,
-          key: 'k',
-          value: 'v',
-          previous: null,
-          applied: 5,
-          term: 2,
-          fencingToken: '2:5',
-          duplicate: false,
-        },
-      };
-    }
-    if (message.type === 'forwardRead') {
-      if (fakeMode === 'reject-read') {
-        return {
-          type: 'forwardReadReply',
-          ok: false,
-          code: 'E_NOT_FOUND',
-          detail: 'fake read rejection',
-        };
-      }
-      return {
-        type: 'forwardReadReply',
-        ok: true,
-        result: {
-          key: message.key,
-          value: 'remote',
-          applied: 5,
-          proof: {
-            groupId: '1',
-            index: 5,
-            term: 2,
-            leaderId: 'fake',
-            mode: 'READ_INDEX',
-          },
-        },
-      };
-    }
-    return null;
-  });
-  const dir = tempDir();
-  const node = new ClusterNode({
-    nodeId: 'n1',
-    host: '127.0.0.1',
-    raftPort: 0,
-    httpPort: 0,
-    peers: [{ nodeId: 'fake', host: '127.0.0.1', port: fake.port }],
-    groups: 1,
-    dataDir: dir,
+test('cluster node rejects malformed messages, handles raw raft frames and inbound partitions', async () => {
+  const { node, dir } = makeNode({
+    peers: [{ nodeId: 'fake', host: '127.0.0.1', port: 9 }],
     raft: {
       electionTimeoutMs: 60000,
       heartbeatIntervalMs: 100,
@@ -1109,7 +996,7 @@ test('cluster node handles raw raft messages, forwarded failures and inbound par
       rpcTimeoutMs: 200,
       tickIntervalMs: 10000,
     },
-    operationTimeoutMs: 400,
+    operationTimeoutMs: 200,
   });
   const address = await node.start();
   const helper = new ClusterTransport({
@@ -1120,175 +1007,131 @@ test('cluster node handles raw raft messages, forwarded failures and inbound par
     handler: async () => null,
   });
   await helper.start();
+  const fakeHelper = new ClusterTransport({
+    nodeId: 'fake',
+    host: '127.0.0.1',
+    port: 0,
+    peers: [{ nodeId: 'n1', host: '127.0.0.1', port: address.raftPort }],
+    handler: async () => null,
+  });
+  await fakeHelper.start();
   try {
-    const vote = (groupId: string): RequestVoteMessage => ({
-      type: 'requestVote',
-      groupId,
-      term: 1,
-      candidateId: 'fake',
-      lastLogIndex: 0,
-      lastLogTerm: 0,
-    });
-    await assert.rejects(
-      () => helper.request('n1', vote('9'), 300),
-      isTransportCode('E_NOT_FOUND'),
-    );
-    await assert.rejects(
-      () =>
-        helper.request(
-          'n1',
-          {
-            type: 'appendEntries',
-            groupId: '9',
-            term: 1,
-            leaderId: 'fake',
-            prevLogIndex: 0,
-            prevLogTerm: 0,
-            entries: [],
-            leaderCommit: 0,
-          },
-          300,
-        ),
-      isTransportCode('E_NOT_FOUND'),
-    );
-    await assert.rejects(
-      () =>
-        helper.request(
-          'n1',
-          {
-            type: 'installSnapshot',
-            groupId: '9',
-            term: 1,
-            leaderId: 'fake',
-            snapshotIndex: 1,
-            snapshotTerm: 1,
-            offset: 0,
-            total: 2,
-            digest: 'x',
-            data: 'e30=',
-            done: true,
-          },
-          300,
-        ),
-      isTransportCode('E_NOT_FOUND'),
-    );
     await assert.rejects(
       () =>
         helper.request('n1', { type: 'mystery' } as unknown as ClusterMessage, 300),
       isTransportCode('E_BAD_REQUEST'),
     );
-
-    const planted = await helper.request(
-      'n1',
+    assert.deepEqual(
+      await helper.request(
+        'n1',
+        { type: 'forwardRead', groupId: '9', key: 'k', consistency: 'readindex' },
+        300,
+      ),
       {
-        type: 'appendEntries',
-        groupId: '1',
-        term: 3,
-        leaderId: 'fake',
-        prevLogIndex: 0,
-        prevLogTerm: 0,
-        entries: [],
-        leaderCommit: 0,
+        type: 'forwardReadReply',
+        ok: false,
+        code: 'E_NOT_FOUND',
+        detail: 'unknown cluster group 9',
       },
-      300,
     );
-    assert.equal(planted.type, 'appendEntriesReply');
-    assert.equal(planted.term, 3);
-    const leader = await http(address.httpPort, 'GET', '/control/cluster/groups/1/leader');
-    assert.equal((resultOf(leader)['leader'] as Record<string, unknown>)['leaderId'], 'fake');
+    assert.deepEqual(
+      await helper.request(
+        'n1',
+        { type: 'forwardRead', groupId: '1', key: '', consistency: 'readindex' },
+        300,
+      ),
+      {
+        type: 'forwardReadReply',
+        ok: false,
+        code: 'E_VALIDATION_FAILED',
+        detail: 'key must be a non-empty string',
+      },
+    );
+    assert.deepEqual(
+      await helper.request(
+        'n1',
+        { type: 'forwardRead', groupId: '1', key: 'k', consistency: 'readindex' },
+        300,
+      ),
+      {
+        type: 'forwardReadReply',
+        ok: false,
+        code: 'E_NOT_LEADER',
+        detail: 'no known leader for group 1',
+      },
+    );
+    assert.deepEqual(
+      await helper.request(
+        'n1',
+        {
+          type: 'forwardCommand',
+          groupId: '9',
+          command: { op: 'SET', key: 'k', value: 'v' },
+        },
+        300,
+      ),
+      {
+        type: 'forwardCommandReply',
+        ok: false,
+        code: 'E_NOT_FOUND',
+        detail: 'unknown cluster group 9',
+      },
+    );
+    assert.deepEqual(
+      await helper.request(
+        'n1',
+        {
+          type: 'forwardCommand',
+          groupId: '1',
+          command: { op: 'SET', key: 'k', value: 'v' },
+        },
+        300,
+      ),
+      {
+        type: 'forwardCommandReply',
+        ok: false,
+        code: 'E_NOT_LEADER',
+        detail: 'no known leader for group 1',
+      },
+    );
 
-    const rawForwardRead = await helper.request(
-      'n1',
-      { type: 'forwardRead', groupId: '1', key: '', consistency: 'readindex' },
-      300,
-    );
-    assert.deepEqual(rawForwardRead, {
-      type: 'forwardReadReply',
-      ok: false,
-      code: 'E_VALIDATION_FAILED',
-      detail: 'key must be a non-empty string',
+    await helper.send('n1', {
+      type: 'raftFrame',
+      shardId: 1,
+      frame: { requestId: 'unknown-sender', to: '2', _shardId: 1, msg: {} },
     });
-
-    fakeMode = 'reject-command';
-    assertProblem(
-      await http(address.httpPort, 'POST', '/kv/1', {
-        body: { op: 'SET', key: 'k', value: 'v' },
-      }),
-      'E_VALIDATION_FAILED',
-      400,
-    );
-    fakeMode = 'reject-read';
-    assertProblem(await http(address.httpPort, 'GET', '/kv/1/k'), 'E_NOT_FOUND', 404);
-
-    fakeMode = 'accept';
-    const forwardedWrite = await http(address.httpPort, 'POST', '/kv/1', {
-      body: { op: 'SET', key: 'k', value: 'v' },
+    await fakeHelper.send('n1', {
+      type: 'raftFrame',
+      shardId: 1,
+      frame: null as unknown as Record<string, unknown>,
     });
-    assert.equal(forwardedWrite.status, 200);
-    assert.equal(
-      (resultOf(forwardedWrite)['result'] as Record<string, unknown>)['fencingToken'],
-      '2:5',
-    );
-    const forwardedRead = await http(address.httpPort, 'GET', '/kv/1/k?consistency=readindex');
-    assert.equal(forwardedRead.status, 200);
-    assert.equal(resultOf(forwardedRead)['value'], 'remote');
-
-    fakeMode = 'drop';
-    assertProblem(
-      await http(address.httpPort, 'POST', '/kv/1', {
-        body: { op: 'SET', key: 'k', value: 'v' },
-      }),
-      'E_NO_QUORUM',
-      503,
-    );
-
     const partition = await http(address.httpPort, 'POST', '/control/cluster/partitions', {
       body: { groupId: '1', nodeIds: ['fake'], on: true },
     });
     assert.equal(partition.status, 200);
-    const fakeHelper = new ClusterTransport({
-      nodeId: 'fake',
-      host: '127.0.0.1',
-      port: 0,
-      peers: [{ nodeId: 'n1', host: '127.0.0.1', port: address.raftPort }],
-      handler: async () => null,
+    await fakeHelper.send('n1', {
+      type: 'raftFrame',
+      shardId: 1,
+      frame: { requestId: 'partitioned', to: '2', _shardId: 1, msg: {} },
     });
-    await fakeHelper.start();
-    try {
-      await assert.rejects(
-        () => fakeHelper.request('n1', vote('1'), 300),
-        isTransportCode('E_PARTITIONED'),
-      );
-    } finally {
-      await fakeHelper.close();
-    }
     const unpartition = await http(address.httpPort, 'POST', '/control/cluster/partitions', {
       body: { groupId: '1', nodeIds: ['fake'], on: false },
     });
     assert.equal(unpartition.status, 200);
-
-    await helper.request(
-      'n1',
-      {
-        type: 'appendEntries',
-        groupId: '1',
-        term: 10,
-        leaderId: 'ghost',
-        prevLogIndex: 0,
-        prevLogTerm: 0,
-        entries: [],
-        leaderCommit: 0,
-      },
-      300,
-    );
-    const ghostLeader = await http(address.httpPort, 'GET', '/control/cluster/groups/1/leader');
-    const ghostInfo = resultOf(ghostLeader)['leader'] as Record<string, unknown>;
-    assert.equal(ghostInfo['leaderId'], 'ghost');
-    assert.equal(ghostInfo['leaderPort'], null);
+    await fakeHelper.send('n1', {
+      type: 'raftFrame',
+      shardId: 1,
+      frame: null as unknown as Record<string, unknown>,
+    });
+    const leader = await http(address.httpPort, 'GET', '/control/cluster/groups/1/leader');
+    assert.equal(leader.status, 200);
+    assert.equal((resultOf(leader)['leader'] as Record<string, unknown>)['leaderId'], null);
+    const capabilities = await http(address.httpPort, 'GET', '/capabilities');
+    assert.equal(capabilities.status, 200);
   } finally {
+    await fakeHelper.close();
     await helper.close();
     await node.close();
-    await fake.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -1312,7 +1155,6 @@ test('three-node Multi-Raft cluster replicates, forwards, fences, snapshots and 
     leaseDurationMs: 150,
     rpcTimeoutMs: 300,
     snapshotThresholdEntries: 5,
-    snapshotChunkBytes: 1024,
     tickIntervalMs: 10,
   };
   const members: ThreeNodeMember[] = ids.map((id, index) => {
