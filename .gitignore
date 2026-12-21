@@ -6,4 +6,3 @@ __pycache__/
 *.pyc
 benchmark-report.json
 embedding-report.json
-.upstream/

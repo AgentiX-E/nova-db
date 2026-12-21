@@ -318,7 +318,7 @@ test('SERVICE query joins a real remote endpoint and returns a frozen anchor wit
     assert.equal(results.verdict, 'UNVERIFIED');
     assert.equal(results.degraded, false);
     assert.deepEqual(results.operators, ['BGP', 'SERVICE']);
-    assert.equal((results.algebraCoverage as unknown[]).length, 17);
+    assert.equal((results.algebraCoverage as unknown[]).length, 24);
     assert.deepEqual(results.boundary, {
       uncovered: [SERVICE_SILENT_BOUNDARY, FEDERATED_INSTANT_BOUNDARY],
     });

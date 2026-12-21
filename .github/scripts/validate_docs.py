@@ -61,7 +61,7 @@ for rel in REQUIRED:
     if not target.is_file():
         fail(f"missing required file: {rel}")
 
-IGNORED_DIRS = {".git", ".upstream", "node_modules", "dist", "coverage"}
+IGNORED_DIRS = {".git", "node_modules", "dist", "coverage"}
 md_files = sorted(
     p for p in ROOT.rglob("*.md") if not IGNORED_DIRS.intersection(p.relative_to(ROOT).parts)
 )

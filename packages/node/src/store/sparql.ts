@@ -35,6 +35,13 @@ export const SPARQL_ALGEBRA_COVERAGE: readonly string[] = [
   'ORDER_BY',
   'SLICE',
   'ASK',
+  'EXPRESSION_PROJECTION',
+  'HAVING',
+  'AGGREGATE_DISTINCT',
+  'GROUP_CONCAT',
+  'SAMPLE',
+  'GROUP_EXPRESSION',
+  'BASE',
 ];
 
 /** Maximum distinct path nodes visited before the poison-graph guard trips. */
@@ -57,7 +64,34 @@ const WRITE_KEYWORDS: ReadonlySet<string> = new Set([
   'MOVE',
   'ADD',
 ]);
-const AGGREGATE_FUNCTIONS: ReadonlySet<string> = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX']);
+const AGGREGATE_FUNCTIONS: ReadonlySet<string> = new Set([
+  'COUNT',
+  'SUM',
+  'AVG',
+  'MIN',
+  'MAX',
+  'GROUP_CONCAT',
+  'SAMPLE',
+]);
+const BUILTIN_ARITY: ReadonlyMap<string, readonly [number, number]> = new Map([
+  ['STRDT', [2, 2]],
+  ['STRLANG', [2, 2]],
+  ['STRSTARTS', [2, 2]],
+  ['STRENDS', [2, 2]],
+  ['CONTAINS', [2, 2]],
+  ['STRBEFORE', [2, 2]],
+  ['STRAFTER', [2, 2]],
+  ['SUBSTR', [2, 3]],
+  ['REPLACE', [3, 4]],
+  ['ENCODE_FOR_URI', [1, 1]],
+  ['LANGMATCHES', [2, 2]],
+  ['SAMETERM', [2, 2]],
+  ['ISNUMERIC', [1, 1]],
+  ['ABS', [1, 1]],
+  ['CEIL', [1, 1]],
+  ['FLOOR', [1, 1]],
+  ['ROUND', [1, 1]],
+]);
 const COMPARE_OPERATORS: ReadonlySet<string> = new Set(['=', '!=', '<', '<=', '>', '>=']);
 
 type TokenKind = 'var' | 'iri' | 'pname' | 'string' | 'number' | 'word' | 'lang' | 'punct' | 'eof';
@@ -114,6 +148,34 @@ interface PathMod {
 type ComplexPath = PathIri | PathReverseIri | PathNegated | PathSeq | PathAlt | PathMod;
 type PathExpr = ComplexPath | PathVar;
 
+type BuiltinName =
+  | 'STRDT'
+  | 'STRLANG'
+  | 'STRSTARTS'
+  | 'STRENDS'
+  | 'CONTAINS'
+  | 'STRBEFORE'
+  | 'STRAFTER'
+  | 'SUBSTR'
+  | 'REPLACE'
+  | 'ENCODE_FOR_URI'
+  | 'LANGMATCHES'
+  | 'SAMETERM'
+  | 'ISNUMERIC'
+  | 'ABS'
+  | 'CEIL'
+  | 'FLOOR'
+  | 'ROUND';
+
+type AggregateFn = 'COUNT' | 'SUM' | 'AVG' | 'MIN' | 'MAX' | 'GROUP_CONCAT' | 'SAMPLE';
+
+interface AggregateCall {
+  readonly fn: AggregateFn;
+  readonly arg: string | '*';
+  readonly distinct: boolean;
+  readonly separator: string | null;
+}
+
 type ValueExpr =
   | { readonly kind: 'term'; readonly term: ExprTerm }
   | { readonly kind: 'or'; readonly left: ValueExpr; readonly right: ValueExpr }
@@ -121,7 +183,7 @@ type ValueExpr =
   | { readonly kind: 'not'; readonly expr: ValueExpr }
   | { readonly kind: 'compare'; readonly op: ComparisonOp; readonly left: ValueExpr; readonly right: ValueExpr }
   | { readonly kind: 'bound'; readonly name: string }
-  | { readonly kind: 'regex'; readonly expr: ValueExpr; readonly pattern: string }
+  | { readonly kind: 'regex'; readonly expr: ValueExpr; readonly pattern: string; readonly flags: string }
   | {
       readonly kind: 'arith';
       readonly op: '+' | '-' | '*' | '/';
@@ -136,17 +198,15 @@ type ValueExpr =
   | { readonly kind: 'coalesce'; readonly args: readonly ValueExpr[] }
   | { readonly kind: 'is-iri' | 'is-literal'; readonly expr: ValueExpr }
   | { readonly kind: 'in'; readonly expr: ValueExpr; readonly args: readonly ValueExpr[]; readonly negated: boolean }
-  | { readonly kind: 'exists'; readonly group: PatternGroup; readonly negated: boolean };
+  | { readonly kind: 'exists'; readonly group: PatternGroup; readonly negated: boolean }
+  | { readonly kind: 'builtin'; readonly name: BuiltinName; readonly args: readonly ValueExpr[] }
+  | ({ readonly kind: 'agg' } & AggregateCall);
 
 type GroupElement =
   | { readonly kind: 'triple'; readonly subject: SubjectTerm; readonly path: PathExpr; readonly object: ObjectTerm }
   | { readonly kind: 'filter'; readonly expr: ValueExpr }
   | { readonly kind: 'bind'; readonly expr: ValueExpr; readonly name: string }
-  | {
-      readonly kind: 'values';
-      readonly variables: readonly string[];
-      readonly rows: readonly (readonly (RdfTerm | null)[])[];
-    }
+  | ValuesElement
   | { readonly kind: 'minus'; readonly group: PatternGroup }
   | { readonly kind: 'optional'; readonly group: PatternGroup }
   | { readonly kind: 'union'; readonly branches: readonly PatternGroup[] }
@@ -164,28 +224,32 @@ interface PatternGroup {
   readonly elements: readonly GroupElement[];
 }
 
-type AggregateFn = 'COUNT' | 'SUM' | 'AVG' | 'MIN' | 'MAX';
-
 type ProjectionItem =
   | { readonly kind: 'var'; readonly name: string }
-  | { readonly kind: 'aggregate'; readonly fn: 'COUNT'; readonly arg: string | '*'; readonly alias: string }
-  | {
-      readonly kind: 'aggregate';
-      readonly fn: 'SUM' | 'AVG' | 'MIN' | 'MAX';
-      readonly arg: string;
-      readonly alias: string;
-    };
+  | { readonly kind: 'expr'; readonly expr: ValueExpr; readonly alias: string };
+
+type GroupKey =
+  | { readonly kind: 'var'; readonly name: string }
+  | { readonly kind: 'expr'; readonly expr: ValueExpr; readonly alias: string | null };
 
 interface OrderCondition {
   readonly expr: ValueExpr;
   readonly descending: boolean;
 }
 
+interface ValuesElement {
+  readonly kind: 'values';
+  readonly variables: readonly string[];
+  readonly rows: readonly (readonly (RdfTerm | null)[])[];
+}
+
 interface SelectQuery {
   readonly star: boolean;
   readonly projection: readonly ProjectionItem[];
   readonly group: PatternGroup;
-  readonly groupBy: readonly string[];
+  readonly groupBy: readonly GroupKey[];
+  readonly having: readonly ValueExpr[];
+  readonly trailingValues: ValuesElement | null;
   readonly aggregate: boolean;
   readonly distinct: boolean;
   readonly orderBy: readonly OrderCondition[];
@@ -205,6 +269,7 @@ interface ParserState {
   readonly tokens: readonly Token[];
   index: number;
   readonly prefixes: Map<string, string>;
+  baseIri: string | null;
   readonly operators: Set<string>;
   readonly services: ServiceDraft[];
   serviceCounter: number;
@@ -276,6 +341,7 @@ interface EvalContext {
   readonly visited: Set<string>;
   readonly remote: ReadonlyMap<string, SparqlRemoteSlice> | undefined;
   readonly anchors: QueryAnchor[];
+  readonly aggregateMembers?: readonly Binding[];
 }
 
 /** Options controlling property-path evaluation budgets and frozen remote slices. */
@@ -584,8 +650,17 @@ function expectVar(state: ParserState): string {
   return token.value;
 }
 
-function termIri(token: Token, prefixes: ReadonlyMap<string, string>): RdfIri {
-  if (token.kind !== 'pname') return { kind: 'iri', iri: token.value };
+function resolveIri(iri: string, baseIri: string | null): string {
+  if (baseIri === null || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(iri)) return iri;
+  try {
+    return new URL(iri, baseIri).href;
+  } catch {
+    return iri;
+  }
+}
+
+function termIri(token: Token, prefixes: ReadonlyMap<string, string>, baseIri: string | null = null): RdfIri {
+  if (token.kind !== 'pname') return { kind: 'iri', iri: resolveIri(token.value, baseIri) };
   const separator = token.value.indexOf(':');
   const prefix = token.value.slice(0, separator);
   const base = prefixes.get(prefix);
@@ -610,7 +685,7 @@ function parseSubjectTerm(state: ParserState): SubjectTerm {
   }
   if (token.kind === 'iri' || token.kind === 'pname') {
     advance(state);
-    return termIri(token, state.prefixes);
+    return termIri(token, state.prefixes, state.baseIri);
   }
   return sparqlParseError('subject term', tokenLabel(token));
 }
@@ -632,7 +707,7 @@ function quotedLiteral(state: ParserState, value: string): RdfTerm {
   return {
     kind: 'literal',
     value,
-    datatype: termIri(datatypeToken, state.prefixes).iri,
+    datatype: termIri(datatypeToken, state.prefixes, state.baseIri).iri,
     language: null,
   };
 }
@@ -652,7 +727,7 @@ function parseObjectTerm(state: ParserState): ObjectTerm {
   }
   if (token.kind === 'iri' || token.kind === 'pname') {
     advance(state);
-    return termIri(token, state.prefixes);
+    return termIri(token, state.prefixes, state.baseIri);
   }
   if (token.kind === 'string') {
     advance(state);
@@ -689,7 +764,7 @@ function parseOneInPropertySet(state: ParserState): { readonly iri: string; read
     sparqlParseError('property IRI', tokenLabel(token));
   }
   advance(state);
-  return { iri: termIri(token, state.prefixes).iri, reverse };
+  return { iri: termIri(token, state.prefixes, state.baseIri).iri, reverse };
 }
 
 function parseNegatedPropertySet(state: ParserState): PathNegated {
@@ -731,7 +806,7 @@ function parsePathPrimary(state: ParserState): PathExpr {
   }
   if (token.kind === 'iri' || token.kind === 'pname') {
     advance(state);
-    return { kind: 'iri', iri: termIri(token, state.prefixes).iri };
+    return { kind: 'iri', iri: termIri(token, state.prefixes, state.baseIri).iri };
   }
   if (isPunct(token, '(')) {
     advance(state);
@@ -813,7 +888,7 @@ function parseTermExpr(state: ParserState): ExprTerm {
   }
   if (token.kind === 'iri' || token.kind === 'pname') {
     advance(state);
-    return { kind: 'const', term: termIri(token, state.prefixes) };
+    return { kind: 'const', term: termIri(token, state.prefixes, state.baseIri) };
   }
   if (token.kind === 'string') {
     advance(state);
@@ -921,6 +996,55 @@ function parseArgumentList(state: ParserState): ValueExpr[] {
   return args;
 }
 
+function parseBuiltinCall(state: ParserState, name: BuiltinName): ValueExpr {
+  expectPunct(state, '(');
+  const args = parseArgumentList(state);
+  const bounds = BUILTIN_ARITY.get(name)!;
+  if (args.length < bounds[0] || args.length > bounds[1]) {
+    sparqlParseError(`${bounds[0]}..${bounds[1]} arguments for ${name}`, String(args.length));
+  }
+  return { kind: 'builtin', name, args };
+}
+
+function parseAggregateCall(state: ParserState): AggregateCall {
+  const fnToken = current(state);
+  if (fnToken.kind !== 'word') sparqlParseError('aggregate function', tokenLabel(fnToken));
+  const fn = fnToken.value.toUpperCase();
+  if (!AGGREGATE_FUNCTIONS.has(fn)) sparqlParseError('aggregate function', fnToken.value);
+  advance(state);
+  expectPunct(state, '(');
+  let distinct = false;
+  if (isWord(current(state), 'DISTINCT')) {
+    advance(state);
+    distinct = true;
+    state.operators.add('AGGREGATE_DISTINCT');
+  }
+  let arg: string | '*';
+  if (isPunct(current(state), '*')) {
+    if (fn !== 'COUNT') sparqlParseError('variable aggregate argument', '*');
+    advance(state);
+    arg = '*';
+  } else {
+    arg = expectVar(state);
+  }
+  let separator: string | null = null;
+  if (isPunct(current(state), ';')) {
+    if (fn !== 'GROUP_CONCAT') sparqlParseError('GROUP_CONCAT separator', ';');
+    advance(state);
+    expectWord(state, 'SEPARATOR');
+    expectPunct(state, '=');
+    const sepToken = current(state);
+    if (sepToken.kind !== 'string') sparqlParseError('separator string', tokenLabel(sepToken));
+    advance(state);
+    separator = sepToken.value;
+  }
+  expectPunct(state, ')');
+  state.operators.add('AGGREGATE');
+  if (fn === 'GROUP_CONCAT') state.operators.add('GROUP_CONCAT');
+  if (fn === 'SAMPLE') state.operators.add('SAMPLE');
+  return { fn: fn as AggregateFn, arg, distinct, separator };
+}
+
 function parsePrimaryValue(state: ParserState): ValueExpr {
   const token = current(state);
   if (isPunct(token, '(')) {
@@ -953,16 +1077,31 @@ function parsePrimaryValue(state: ParserState): ValueExpr {
     const pattern = current(state);
     if (pattern.kind !== 'string') sparqlParseError('string pattern', tokenLabel(pattern));
     advance(state);
+    let flags = '';
+    if (isPunct(current(state), ',')) {
+      advance(state);
+      const flagToken = current(state);
+      if (flagToken.kind !== 'string') sparqlParseError('regex flags string', tokenLabel(flagToken));
+      advance(state);
+      flags = flagToken.value;
+    }
     expectPunct(state, ')');
     try {
-      new RegExp(pattern.value);
+      new RegExp(pattern.value, flags);
     } catch {
       sparqlParseError('valid regular expression', pattern.value);
     }
-    return { kind: 'regex', expr, pattern: pattern.value };
+    return { kind: 'regex', expr, pattern: pattern.value, flags };
   }
   if (token.kind === 'word') {
     const upper = token.value.toUpperCase();
+    if (AGGREGATE_FUNCTIONS.has(upper)) {
+      return { kind: 'agg', ...parseAggregateCall(state) };
+    }
+    if (BUILTIN_ARITY.has(upper)) {
+      advance(state);
+      return parseBuiltinCall(state, upper as BuiltinName);
+    }
     if (UNARY_VALUE_FUNCTIONS.has(upper)) {
       advance(state);
       expectPunct(state, '(');
@@ -1039,7 +1178,7 @@ function parseDataBlockValue(state: ParserState): RdfTerm | null {
   return term;
 }
 
-function parseValuesElement(state: ParserState): GroupElement {
+function parseValuesElement(state: ParserState): ValuesElement {
   let variables: string[];
   if (current(state).kind === 'var') {
     variables = [expectVar(state)];
@@ -1156,7 +1295,7 @@ function parseGroupBody(state: ParserState): PatternGroup {
       if (endpointToken.kind !== 'iri' && endpointToken.kind !== 'pname') {
         sparqlParseError('service endpoint IRI', tokenLabel(endpointToken));
       }
-      const iri = termIri(endpointToken, state.prefixes).iri;
+      const iri = termIri(endpointToken, state.prefixes, state.baseIri).iri;
       advance(state);
       const open = expectPunct(state, '{');
       const savedOperators = new Set(state.operators);
@@ -1245,35 +1384,12 @@ function parseProjection(state: ParserState): { star: boolean; projection: Proje
       continue;
     }
     advance(state);
-    const fnToken = current(state);
-    if (fnToken.kind !== 'word') sparqlParseError('aggregate function', tokenLabel(fnToken));
-    const fn = fnToken.value.toUpperCase();
-    if (!AGGREGATE_FUNCTIONS.has(fn)) sparqlParseError('aggregate function', fnToken.value);
-    advance(state);
-    expectPunct(state, '(');
-    let arg: string | '*';
-    if (isPunct(current(state), '*')) {
-      advance(state);
-      arg = '*';
-    } else {
-      arg = expectVar(state);
-    }
-    expectPunct(state, ')');
+    const expr = parseValueExpr(state);
+    if (expr.kind !== 'agg') state.operators.add('EXPRESSION_PROJECTION');
     expectWord(state, 'AS');
     const alias = expectVar(state);
     expectPunct(state, ')');
-    state.operators.add('AGGREGATE');
-    if (fn === 'COUNT') {
-      projection.push({ kind: 'aggregate', fn: 'COUNT', arg, alias });
-    } else {
-      if (arg === '*') sparqlParseError('variable aggregate argument', '*');
-      projection.push({
-        kind: 'aggregate',
-        fn: fn as 'SUM' | 'AVG' | 'MIN' | 'MAX',
-        arg,
-        alias,
-      });
-    }
+    projection.push({ kind: 'expr', expr, alias });
   }
   if (projection.length === 0) sparqlParseError('projection', tokenLabel(current(state)));
   return { star: false, projection };
@@ -1310,6 +1426,7 @@ function collectExprVars(expr: ValueExpr, vars: Set<string>): void {
       return;
     case 'concat':
     case 'coalesce':
+    case 'builtin':
       for (const arg of expr.args) collectExprVars(arg, vars);
       return;
     case 'if':
@@ -1322,7 +1439,45 @@ function collectExprVars(expr: ValueExpr, vars: Set<string>): void {
       for (const arg of expr.args) collectExprVars(arg, vars);
       return;
     case 'exists':
+    case 'agg':
       return;
+  }
+}
+
+function containsAggregate(expr: ValueExpr): boolean {
+  switch (expr.kind) {
+    case 'agg':
+      return true;
+    case 'term':
+    case 'bound':
+    case 'exists':
+      return false;
+    case 'or':
+    case 'and':
+    case 'compare':
+    case 'arith':
+      return containsAggregate(expr.left) || containsAggregate(expr.right);
+    case 'not':
+    case 'neg':
+    case 'plus':
+    case 'str':
+    case 'lang':
+    case 'datatype':
+    case 'strlen':
+    case 'ucase':
+    case 'lcase':
+    case 'is-iri':
+    case 'is-literal':
+    case 'regex':
+      return containsAggregate(expr.expr);
+    case 'concat':
+    case 'coalesce':
+    case 'builtin':
+      return expr.args.some(containsAggregate);
+    case 'if':
+      return containsAggregate(expr.cond) || containsAggregate(expr.then) || containsAggregate(expr.otherwise);
+    case 'in':
+      return containsAggregate(expr.expr) || expr.args.some(containsAggregate);
   }
 }
 
@@ -1334,7 +1489,7 @@ function parseOrderBy(state: ParserState): OrderCondition[] {
   for (;;) {
     const token = current(state);
     if (token.kind === 'eof' || isPunct(token, '}')) break;
-    if (isWord(token, 'LIMIT') || isWord(token, 'OFFSET')) break;
+    if (isWord(token, 'LIMIT') || isWord(token, 'OFFSET') || isWord(token, 'VALUES')) break;
     if (isWord(token, 'ASC') || isWord(token, 'DESC')) {
       const descending = isWord(token, 'DESC');
       advance(state);
@@ -1382,13 +1537,42 @@ function parseSelectQuery(state: ParserState): SelectQuery {
   expectPunct(state, '{');
   const group = parseGroupBody(state);
   expectPunct(state, '}');
-  const groupBy: string[] = [];
+  const groupBy: GroupKey[] = [];
   if (isWord(current(state), 'GROUP')) {
     advance(state);
     expectWord(state, 'BY');
-    while (current(state).kind === 'var') groupBy.push(expectVar(state));
-    if (groupBy.length === 0) sparqlParseError('group variable', tokenLabel(current(state)));
+    while (!isWord(current(state), 'HAVING') && !isWord(current(state), 'ORDER') && !isWord(current(state), 'LIMIT') && !isWord(current(state), 'OFFSET') && !isWord(current(state), 'VALUES') && current(state).kind !== 'eof') {
+      if (current(state).kind === 'var') {
+        groupBy.push({ kind: 'var', name: expectVar(state) });
+        continue;
+      }
+      if (isPunct(current(state), '(')) {
+        advance(state);
+        const expr = parseValueExpr(state);
+        let alias: string | null = null;
+        if (isWord(current(state), 'AS')) {
+          advance(state);
+          alias = expectVar(state);
+          state.operators.add('GROUP_EXPRESSION');
+        }
+        expectPunct(state, ')');
+        groupBy.push({ kind: 'expr', expr, alias });
+        continue;
+      }
+      if (current(state).kind !== 'word') {
+        sparqlParseError('group condition', tokenLabel(current(state)));
+      }
+      const expr = parseValueExpr(state);
+      groupBy.push({ kind: 'expr', expr, alias: null });
+    }
+    if (groupBy.length === 0) sparqlParseError('group condition', tokenLabel(current(state)));
     state.operators.add('AGGREGATE');
+  }
+  const having: ValueExpr[] = [];
+  while (isWord(current(state), 'HAVING')) {
+    advance(state);
+    having.push(parseValueExpr(state));
+    state.operators.add('HAVING');
   }
   const orderBy = parseOrderBy(state);
   let limit: number | null = null;
@@ -1405,25 +1589,61 @@ function parseSelectQuery(state: ParserState): SelectQuery {
     }
     state.operators.add('SLICE');
   }
-  const hasAggregate = projection.some((item) => item.kind === 'aggregate');
-  const aggregate = hasAggregate || groupBy.length > 0;
+  let trailingValues: ValuesElement | null = null;
+  if (isWord(current(state), 'VALUES')) {
+    advance(state);
+    trailingValues = parseValuesElement(state);
+    state.operators.add('VALUES');
+  }
+  const hasAggregate =
+    groupBy.length > 0 ||
+    having.length > 0 ||
+    projection.some((item) => item.kind === 'expr' && containsAggregate(item.expr));
+  const aggregate = hasAggregate;
   if (aggregate) {
     if (star) sparqlParseError('grouped projection', '*');
-    for (const item of projection) {
-      if (item.kind === 'var' && !groupBy.includes(item.name)) {
-        sparqlParseError(`grouped variable ?${item.name} listed in GROUP BY`, `?${item.name}`);
-      }
+    const grouped = new Set<string>();
+    for (const key of groupBy) {
+      if (key.kind === 'var') grouped.add(key.name);
+      else if (key.alias !== null) grouped.add(key.alias);
     }
     const aliases = new Set(projection.map((item) => (item.kind === 'var' ? item.name : item.alias)));
-    const orderVars = new Set<string>();
-    for (const condition of orderBy) collectExprVars(condition.expr, orderVars);
-    for (const name of orderVars) {
-      if (!groupBy.includes(name) && !aliases.has(name)) {
-        sparqlParseError(`grouped variable ?${name} listed in GROUP BY`, `?${name}`);
+    for (const item of projection) {
+      if (item.kind === 'var') {
+        if (!grouped.has(item.name)) {
+          sparqlParseError(`grouped variable ?${item.name} listed in GROUP BY`, `?${item.name}`);
+        }
+        continue;
+      }
+      const exprVars = new Set<string>();
+      collectExprVars(item.expr, exprVars);
+      for (const name of exprVars) {
+        if (!grouped.has(name)) {
+          sparqlParseError(`grouped variable ?${name} listed in GROUP BY`, `?${name}`);
+        }
+      }
+    }
+    const allowedAfter = new Set<string>([...grouped, ...aliases]);
+    for (const expr of having) {
+      const vars = new Set<string>();
+      collectExprVars(expr, vars);
+      for (const name of vars) {
+        if (!allowedAfter.has(name)) {
+          sparqlParseError(`grouped variable ?${name} listed in GROUP BY`, `?${name}`);
+        }
+      }
+    }
+    for (const condition of orderBy) {
+      const orderVars = new Set<string>();
+      collectExprVars(condition.expr, orderVars);
+      for (const name of orderVars) {
+        if (!allowedAfter.has(name)) {
+          sparqlParseError(`grouped variable ?${name} listed in GROUP BY`, `?${name}`);
+        }
       }
     }
   }
-  return { star, projection, group, groupBy, aggregate, distinct, orderBy, limit, offset };
+  return { star, projection, group, groupBy, having, trailingValues, aggregate, distinct, orderBy, limit, offset };
 }
 
 type ParsedQuery =
@@ -1443,11 +1663,21 @@ function parseQuery(text: string): ParsedProgram {
     tokens,
     index: 0,
     prefixes: new Map(),
+    baseIri: null,
     operators: new Set(),
     services: [],
     serviceCounter: 0,
   };
-  while (isWord(current(state), 'PREFIX')) {
+  while (isWord(current(state), 'PREFIX') || isWord(current(state), 'BASE')) {
+    if (isWord(current(state), 'BASE')) {
+      advance(state);
+      const baseToken = current(state);
+      if (baseToken.kind !== 'iri') sparqlParseError('base IRI', tokenLabel(baseToken));
+      advance(state);
+      state.baseIri = resolveIri(baseToken.value, state.baseIri);
+      state.operators.add('BASE');
+      continue;
+    }
     advance(state);
     const prefixToken = current(state);
     if (prefixToken.kind !== 'pname' || prefixToken.value.indexOf(':') !== prefixToken.value.length - 1) {
@@ -1457,7 +1687,7 @@ function parseQuery(text: string): ParsedProgram {
     const iriToken = current(state);
     if (iriToken.kind !== 'iri') sparqlParseError('prefix IRI', tokenLabel(iriToken));
     advance(state);
-    state.prefixes.set(prefixToken.value.slice(0, -1), iriToken.value);
+    state.prefixes.set(prefixToken.value.slice(0, -1), resolveIri(iriToken.value, state.baseIri));
   }
   let parsed: ParsedQuery;
   if (isWord(current(state), 'ASK')) {
@@ -1473,9 +1703,10 @@ function parseQuery(text: string): ParsedProgram {
   }
   if (current(state).kind !== 'eof') sparqlParseError('end of query', tokenLabel(current(state)));
   const operators = SPARQL_ALGEBRA_COVERAGE.filter((name) => state.operators.has(name));
-  const prefixHeader = [...state.prefixes.entries()]
-    .map(([prefix, iri]) => `PREFIX ${prefix}: <${iri}>`)
-    .join('\n');
+  const prefixHeader = [
+    ...(state.baseIri === null ? [] : [`BASE <${state.baseIri}>`]),
+    ...[...state.prefixes.entries()].map(([prefix, iri]) => `PREFIX ${prefix}: <${iri}>`),
+  ].join('\n');
   const services: SparqlServiceRequest[] = state.services.map((draft) => ({
     key: draft.key,
     iri: draft.iri,
@@ -1894,7 +2125,7 @@ function evalValue(expr: ValueExpr, binding: Binding, ctx: EvalContext): RdfTerm
       const term = evalValue(expr.expr, binding, ctx);
       if (term === undefined) return undefined;
       const lexical = term.kind === 'iri' ? term.iri : term.value;
-      return booleanLiteral(new RegExp(expr.pattern).test(lexical));
+      return booleanLiteral(new RegExp(expr.pattern, expr.flags).test(lexical));
     }
     case 'arith':
       return arithmeticValue(
@@ -1992,6 +2223,157 @@ function evalValue(expr: ValueExpr, binding: Binding, ctx: EvalContext): RdfTerm
       if (term === undefined) return undefined;
       return booleanLiteral(term.kind === 'literal');
     }
+    case 'builtin': {
+      const args: (RdfTerm | undefined)[] = expr.args.map((arg) => evalValue(arg, binding, ctx));
+      if (args.some((arg) => arg === undefined)) return undefined;
+      return evaluateBuiltin(expr.name, args as RdfTerm[]);
+    }
+    case 'agg':
+      return aggregateValue(expr, ctx.aggregateMembers ?? []);
+  }
+}
+
+function simpleString(term: RdfTerm): string | null {
+  if (term.kind !== 'literal' || term.language !== null) return null;
+  if (term.datatype !== null && term.datatype !== XSD_STRING_IRI) return null;
+  return term.value;
+}
+
+function stringTerm(term: RdfTerm): RdfLiteral | null {
+  if (term.kind !== 'literal') return null;
+  if (term.datatype !== null && term.datatype !== XSD_STRING_IRI && term.language === null) return null;
+  return term;
+}
+
+function stringResultLike(source: RdfLiteral, value: string): RdfTerm {
+  return { kind: 'literal', value, datatype: source.datatype, language: source.language };
+}
+
+function compatibleStringPair(
+  left: RdfTerm,
+  right: RdfTerm,
+): { readonly left: RdfLiteral; readonly right: RdfLiteral } | null {
+  const a = stringTerm(left);
+  const b = stringTerm(right);
+  if (a === null || b === null) return null;
+  if (b.language !== null && (a.language === null || a.language.toLowerCase() !== b.language.toLowerCase())) {
+    return null;
+  }
+  return { left: a, right: b };
+}
+
+function evaluateBuiltin(name: BuiltinName, args: readonly RdfTerm[]): RdfTerm | undefined {
+  const first = args[0]!;
+  switch (name) {
+    case 'STRDT': {
+      const lexical = simpleString(first);
+      const datatype = args[1]!;
+      if (lexical === null || datatype.kind !== 'iri') return undefined;
+      return { kind: 'literal', value: lexical, datatype: datatype.iri, language: null };
+    }
+    case 'STRLANG': {
+      const lexical = simpleString(first);
+      const tag = simpleString(args[1]!);
+      if (lexical === null || tag === null || tag.length === 0) return undefined;
+      return { kind: 'literal', value: lexical, datatype: null, language: tag };
+    }
+    case 'STRSTARTS':
+    case 'STRENDS':
+    case 'CONTAINS': {
+      const pair = compatibleStringPair(first, args[1]!);
+      if (pair === null) return undefined;
+      if (name === 'STRSTARTS') return booleanLiteral(pair.left.value.startsWith(pair.right.value));
+      if (name === 'STRENDS') return booleanLiteral(pair.left.value.endsWith(pair.right.value));
+      return booleanLiteral(pair.left.value.includes(pair.right.value));
+    }
+    case 'STRBEFORE':
+    case 'STRAFTER': {
+      const pair = compatibleStringPair(first, args[1]!);
+      if (pair === null) return undefined;
+      const index = pair.left.value.indexOf(pair.right.value);
+      if (index < 0) return { kind: 'literal', value: '', datatype: null, language: null };
+      const value =
+        name === 'STRBEFORE'
+          ? pair.left.value.slice(0, index)
+          : pair.left.value.slice(index + pair.right.value.length);
+      return stringResultLike(pair.left, value);
+    }
+    case 'SUBSTR': {
+      const source = stringTerm(first);
+      const start = args[1]!.kind === 'literal' ? numericValue(args[1]!) : null;
+      if (source === null || start === null) return undefined;
+      let length: number | null = null;
+      if (args.length === 3) {
+        length = args[2]!.kind === 'literal' ? numericValue(args[2]!) : null;
+        if (length === null) return undefined;
+      }
+      const startRounded = Math.round(start);
+      const endRounded = length === null ? Number.POSITIVE_INFINITY : startRounded + Math.round(length);
+      let position = 1;
+      let out = '';
+      for (const ch of [...source.value]) {
+        if (position >= startRounded && position < endRounded) out += ch;
+        position += 1;
+      }
+      return stringResultLike(source, out);
+    }
+    case 'REPLACE': {
+      const source = stringTerm(first);
+      const pattern = simpleString(args[1]!);
+      const replacement = simpleString(args[2]!);
+      let flags = '';
+      if (args.length === 4) {
+        const rawFlags = simpleString(args[3]!);
+        if (rawFlags === null) return undefined;
+        for (const flag of rawFlags) {
+          if (flag !== 'i' && flag !== 'm' && flag !== 's' && flag !== 'x') return undefined;
+          if (flag === 'x') continue;
+          if (!flags.includes(flag)) flags += flag;
+        }
+      }
+      if (source === null || pattern === null || replacement === null) return undefined;
+      let regex: RegExp;
+      try {
+        regex = new RegExp(pattern, `${flags}g`);
+      } catch {
+        return undefined;
+      }
+      return stringResultLike(source, source.value.replace(regex, replacement));
+    }
+    case 'ENCODE_FOR_URI': {
+      const source = simpleString(first);
+      if (source === null) return undefined;
+      const encoded = encodeURIComponent(source).replace(/[!'()*]/g, (ch) => {
+        return `%${ch.charCodeAt(0).toString(16).toUpperCase()}`;
+      });
+      return { kind: 'literal', value: encoded, datatype: XSD_STRING_IRI, language: null };
+    }
+    case 'LANGMATCHES': {
+      const tag = simpleString(first);
+      const range = simpleString(args[1]!);
+      if (tag === null || range === null) return undefined;
+      if (range === '*') return booleanLiteral(tag.length > 0);
+      const lowerTag = tag.toLowerCase();
+      const lowerRange = range.toLowerCase();
+      return booleanLiteral(lowerTag === lowerRange || lowerTag.startsWith(`${lowerRange}-`));
+    }
+    case 'SAMETERM':
+      return booleanLiteral(termEquals(first, args[1]!));
+    case 'ISNUMERIC':
+      return booleanLiteral(first.kind === 'literal' && numericValue(first) !== null);
+    case 'ABS': {
+      const value = first.kind === 'literal' ? numericValue(first) : null;
+      if (value === null) return undefined;
+      return numericTerm(Math.abs(value), isIntegerTerm(first));
+    }
+    case 'CEIL':
+    case 'FLOOR':
+    case 'ROUND': {
+      const value = first.kind === 'literal' ? numericValue(first) : null;
+      if (value === null) return undefined;
+      const rounded = name === 'CEIL' ? Math.ceil(value) : name === 'FLOOR' ? Math.floor(value) : Math.round(value);
+      return numericTerm(rounded, isIntegerTerm(first));
+    }
   }
 }
 
@@ -2060,30 +2442,9 @@ function evaluateGroup(group: PatternGroup, initial: readonly Binding[], ctx: Ev
         solutions = out;
         break;
       }
-      case 'values': {
-        const out: Binding[] = [];
-        for (const solution of solutions) {
-          for (const row of element.rows) {
-            let candidate: Binding | null = new Map(solution);
-            let index = 0;
-            for (const value of row) {
-              const name = element.variables[index]!;
-              index += 1;
-              if (value === null) continue;
-              const existing = candidate.get(name);
-              if (existing === undefined) {
-                candidate.set(name, value);
-              } else if (!termEquals(existing, value)) {
-                candidate = null;
-                break;
-              }
-            }
-            if (candidate !== null) out.push(candidate);
-          }
-        }
-        solutions = out;
+      case 'values':
+        solutions = joinSolutionSets(solutions, evaluateValues(element));
         break;
-      }
       case 'minus': {
         const right = evaluateGroup(element.group, [new Map()], ctx);
         solutions = solutions.filter((left) => !right.some((candidate) => minusCompatible(left, candidate)));
@@ -2159,8 +2520,6 @@ function evaluateGroup(group: PatternGroup, initial: readonly Binding[], ctx: Ev
   return solutions;
 }
 
-type AggregateItem = Extract<ProjectionItem, { readonly kind: 'aggregate' }>;
-
 interface ExactNumber {
   readonly units: bigint;
   readonly scale: number;
@@ -2222,56 +2581,128 @@ function sumTerms(terms: readonly RdfTerm[]): RdfTerm {
   return { kind: 'literal', value: String(total), datatype: `${XSD_NAMESPACE}decimal`, language: null };
 }
 
-function aggregateValue(item: AggregateItem, members: readonly Binding[]): RdfTerm | undefined {
-  if (item.fn === 'COUNT') {
-    if (item.arg === '*') return integerTerm(members.length);
-    return integerTerm(members.filter((member) => member.has(item.arg)).length);
-  }
-  const terms: RdfTerm[] = [];
+function distinctBindings(members: readonly Binding[]): Binding[] {
+  const seen = new Set<string>();
+  const out: Binding[] = [];
   for (const member of members) {
-    const term = member.get(item.arg);
+    const key = JSON.stringify(
+      [...member.entries()]
+        .sort(([left], [right]) => compareStrings(left, right))
+        .map(([name, term]) => [name, serializeTerm(term)]),
+    );
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(member);
+  }
+  return out;
+}
+
+function aggregateValue(call: AggregateCall, members: readonly Binding[]): RdfTerm | undefined {
+  if (call.fn === 'COUNT') {
+    if (call.arg === '*') {
+      return integerTerm(call.distinct ? distinctBindings(members).length : members.length);
+    }
+    const terms = members
+      .map((member) => member.get(call.arg as string))
+      .filter((term): term is RdfTerm => term !== undefined);
+    if (call.distinct) {
+      const unique = new Map<string, RdfTerm>();
+      for (const term of terms) unique.set(serializeTerm(term), term);
+      return integerTerm(unique.size);
+    }
+    return integerTerm(terms.length);
+  }
+  let terms: RdfTerm[] = [];
+  for (const member of members) {
+    if (call.arg === '*') continue;
+    const term = member.get(call.arg);
     if (term !== undefined) terms.push(term);
   }
-  if (item.fn === 'MIN' || item.fn === 'MAX') {
+  if (call.distinct) {
+    const unique = new Map<string, RdfTerm>();
+    for (const term of terms) unique.set(serializeTerm(term), term);
+    terms = [...unique.values()];
+  }
+  if (call.fn === 'SAMPLE') return terms.length === 0 ? undefined : terms[0];
+  if (call.fn === 'GROUP_CONCAT') {
+    const separator = call.separator ?? ' ';
+    const joined = terms.map((term) => (term.kind === 'iri' ? term.iri : term.value)).join(separator);
+    return { kind: 'literal', value: joined, datatype: XSD_STRING_IRI, language: null };
+  }
+  if (call.fn === 'MIN' || call.fn === 'MAX') {
     if (terms.length === 0) return undefined;
     let best = terms[0]!;
     for (const term of terms.slice(1)) {
       const order = compareTerms(term, best);
-      if (item.fn === 'MIN' ? order < 0 : order > 0) best = term;
+      if (call.fn === 'MIN' ? order < 0 : order > 0) best = term;
     }
     return best;
+  }
+  if (call.fn === 'SUM') return sumTerms(terms);
+  return averageTerms(terms);
+}
+
+const AVERAGE_EXTRA_SCALE = 6n;
+
+function averageTerms(terms: readonly RdfTerm[]): RdfTerm | undefined {
+  if (terms.length === 0) return undefined;
+  const parsed = terms.map(parseExactNumber);
+  if (parsed.every((entry) => entry !== null)) {
+    const entries = parsed as ExactNumber[];
+    const maxScale = entries.reduce((maximum, entry) => Math.max(maximum, entry.scale), 0);
+    let total = 0n;
+    for (const entry of entries) {
+      total += entry.scale < maxScale ? entry.units * 10n ** BigInt(maxScale - entry.scale) : entry.units;
+    }
+    const count = BigInt(entries.length);
+    const scale = maxScale + Number(AVERAGE_EXTRA_SCALE);
+    const scaled = (total * 10n ** AVERAGE_EXTRA_SCALE) / count;
+    return {
+      kind: 'literal',
+      value: formatScaledDecimal(scaled, scale),
+      datatype: `${XSD_NAMESPACE}decimal`,
+      language: null,
+    };
   }
   const numbers: number[] = [];
   for (const term of terms) {
     const numeric = numericValue(term);
     if (numeric !== null) numbers.push(numeric);
   }
-  if (item.fn === 'SUM') return sumTerms(terms);
   if (numbers.length === 0) return undefined;
   const average = numbers.reduce((sum, value) => sum + value, 0) / numbers.length;
   return { kind: 'literal', value: String(average), datatype: `${XSD_NAMESPACE}decimal`, language: null };
 }
 
-function groupMembers(query: SelectQuery, solutions: readonly Binding[]): { binding: Binding; members: Binding[] }[] {
+function groupMembers(
+  query: SelectQuery,
+  solutions: readonly Binding[],
+  ctx: EvalContext,
+): { binding: Binding; members: Binding[] }[] {
   if (query.groupBy.length === 0) {
     const first = solutions[0];
     return [{ binding: new Map(first === undefined ? [] : first), members: [...solutions] }];
   }
   const groups = new Map<string, { binding: Binding; members: Binding[] }>();
   for (const solution of solutions) {
-    const key = query.groupBy
-      .map((name) => {
-        const term = solution.get(name);
-        return term === undefined ? '\u0000' : serializeTerm(term);
-      })
-      .join('\u0001');
+    const keyParts: string[] = [];
+    const values: [string, RdfTerm][] = [];
+    for (const groupKey of query.groupBy) {
+      if (groupKey.kind === 'var') {
+        const term = solution.get(groupKey.name);
+        keyParts.push(term === undefined ? '\u0000' : serializeTerm(term));
+        if (term !== undefined) values.push([groupKey.name, term]);
+        continue;
+      }
+      const term = evalValue(groupKey.expr, solution, ctx);
+      keyParts.push(term === undefined ? '\u0000' : serializeTerm(term));
+      if (term !== undefined && groupKey.alias !== null) values.push([groupKey.alias, term]);
+    }
+    const key = keyParts.join('\u0001');
     let group = groups.get(key);
     if (group === undefined) {
       const binding: Binding = new Map();
-      for (const name of query.groupBy) {
-        const term = solution.get(name);
-        if (term !== undefined) binding.set(name, term);
-      }
+      for (const [name, term] of values) binding.set(name, term);
       group = { binding, members: [] };
       groups.set(key, group);
     }
@@ -2280,15 +2711,45 @@ function groupMembers(query: SelectQuery, solutions: readonly Binding[]): { bind
   return [...groups.values()];
 }
 
+function evaluateValues(element: ValuesElement): Binding[] {
+  const out: Binding[] = [];
+  for (const row of element.rows) {
+    const binding: Binding = new Map();
+    let index = 0;
+    for (const value of row) {
+      const name = element.variables[index]!;
+      index += 1;
+      if (value !== null) binding.set(name, value);
+    }
+    out.push(binding);
+  }
+  return out;
+}
+
+function extendSolutions(query: SelectQuery, solutions: readonly Binding[], ctx: EvalContext): Binding[] {
+  const out: Binding[] = [];
+  for (const solution of solutions) {
+    const extended = new Map(solution);
+    for (const item of query.projection) {
+      if (item.kind !== 'expr') continue;
+      const value = evalValue(item.expr, extended, ctx);
+      if (value === undefined) extended.delete(item.alias);
+      else extended.set(item.alias, value);
+    }
+    out.push(extended);
+  }
+  return out;
+}
+
 function projectSolutions(query: SelectQuery, solutions: readonly Binding[]): Binding[] {
   if (query.star) return [...solutions];
   const out: Binding[] = [];
   for (const solution of solutions) {
     const projected: Binding = new Map();
     for (const item of query.projection) {
-      const variable = item as Extract<ProjectionItem, { readonly kind: 'var' }>;
-      const term = solution.get(variable.name);
-      if (term !== undefined) projected.set(variable.name, term);
+      const name = item.kind === 'var' ? item.name : item.alias;
+      const term = solution.get(name);
+      if (term !== undefined) projected.set(name, term);
     }
     out.push(projected);
   }
@@ -2361,19 +2822,54 @@ function distinctSolutions(query: SelectQuery, solutions: readonly Binding[]): B
   return out;
 }
 
-function aggregateSolutions(query: SelectQuery, solutions: readonly Binding[]): Binding[] {
-  const out: Binding[] = [];
-  for (const group of groupMembers(query, solutions)) {
-    const binding = new Map(group.binding);
+interface AggregateRow {
+  readonly binding: Binding;
+  readonly members: readonly Binding[];
+}
+
+function aggregateSolutions(
+  query: SelectQuery,
+  solutions: readonly Binding[],
+  ctx: EvalContext,
+): AggregateRow[] {
+  const rows: AggregateRow[] = [];
+  for (const group of groupMembers(query, solutions, ctx)) {
+    const base = new Map(group.binding);
+    const groupCtx: EvalContext = { ...ctx, aggregateMembers: group.members };
     for (const item of query.projection) {
-      if (item.kind !== 'aggregate') continue;
-      const value = aggregateValue(item, group.members);
-      if (value === undefined) binding.delete(item.alias);
-      else binding.set(item.alias, value);
+      if (item.kind !== 'expr') continue;
+      const value = evalValue(item.expr, base, groupCtx);
+      if (value === undefined) base.delete(item.alias);
+      else base.set(item.alias, value);
     }
-    out.push(binding);
+    if (query.having.some((expr) => !effectiveBoolean(evalValue(expr, base, groupCtx)))) continue;
+    rows.push({ binding: base, members: group.members });
   }
-  return out;
+  return rows;
+}
+
+function orderAggregateRows(
+  query: SelectQuery,
+  rows: readonly AggregateRow[],
+  ctx: EvalContext,
+): AggregateRow[] {
+  if (query.orderBy.length === 0) return [...rows];
+  const keyed = rows.map((row, index) => ({
+    row,
+    index,
+    keys: query.orderBy.map((condition) =>
+      evalValue(condition.expr, row.binding, { ...ctx, aggregateMembers: row.members }),
+    ),
+  }));
+  keyed.sort((left, right) => {
+    for (let position = 0; position < query.orderBy.length; position += 1) {
+      const condition = query.orderBy[position]!;
+      const order = compareOrderTerms(left.keys[position], right.keys[position]);
+      if (order !== 0) return condition.descending ? -order : order;
+    }
+    return left.index - right.index;
+  });
+  return keyed.map((entry) => entry.row);
 }
 
 function sliceSolutions(query: SelectQuery, solutions: readonly Binding[]): Binding[] {
@@ -2383,12 +2879,20 @@ function sliceSolutions(query: SelectQuery, solutions: readonly Binding[]): Bind
 }
 
 function selectSolutions(query: SelectQuery, ctx: EvalContext): Binding[] {
-  const matched = evaluateGroup(query.group, [new Map()], ctx);
+  let matched = evaluateGroup(query.group, [new Map()], ctx);
+  if (query.trailingValues !== null) {
+    matched = joinSolutionSets(matched, evaluateValues(query.trailingValues));
+  }
   let solutions: Binding[];
   if (query.aggregate) {
-    solutions = orderSolutions(aggregateSolutions(query, matched), query.orderBy, ctx);
+    const rows = orderAggregateRows(query, aggregateSolutions(query, matched, ctx), ctx);
+    solutions = rows.map((row) => row.binding);
   } else {
-    solutions = projectSolutions(query, orderSolutions(matched, query.orderBy, ctx));
+    const extended = extendSolutions(query, matched, ctx);
+    const ordered = orderSolutions(extended, query.orderBy, ctx);
+    if (query.distinct) solutions = distinctSolutions(query, ordered);
+    else solutions = ordered;
+    return sliceSolutions(query, solutions).map((binding) => projectSolutions(query, [binding])[0]!);
   }
   if (query.distinct) solutions = distinctSolutions(query, solutions);
   return sliceSolutions(query, solutions);

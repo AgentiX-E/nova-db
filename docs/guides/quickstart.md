@@ -11,15 +11,13 @@ real HTTP requests.
 ## Install and verify
 
 ```bash
-pnpm run link:upstream
 pnpm install --registry=https://registry.npmjs.org
 pnpm run verify
 ```
 
-`pnpm run link:upstream` checks out the db-stack commit pinned in `upstream.lock.json`
-under the git-ignored `.upstream/db-stack`, verifies its source digests and builds
-`@agentix-e/db-node`. Point `DBSTACK_ROOT` at an existing checkout to link that tree
-instead. The dependency stays a link: no upstream algorithm is copied into this repository.
+`@agentix-e/db-node@3.0.0` is installed from the npm registry. `upstream.lock.json` pins the
+version and the lockfile records the registry integrity digest; no upstream source is copied
+or linked from a local checkout.
 
 `pnpm run verify` performs three gates in order:
 
@@ -306,15 +304,20 @@ curl -s -X POST http://127.0.0.1:8080/queries \
 
 SPARQL supports BGP, `OPTIONAL`, `UNION`, `FILTER`, `BIND` with arithmetic, comparison,
 logical and SPARQL value functions (`STR`, `LANG`, `DATATYPE`, `STRLEN`, `UCASE`, `LCASE`,
-`CONCAT`, `IF`, `COALESCE`, `ISIRI`, `ISLITERAL`, `BOUND`, `REGEX`), inline `VALUES` data
-blocks (single and multi-variable, `UNDEF`), `MINUS`, aggregates with `GROUP BY`, forward,
-inverse and negated property paths (`/`, `|`, `+`, `*`, `?`, `^`, `!`, parentheses),
-subqueries, `DISTINCT`/`REDUCED`, `ORDER BY`, `LIMIT`/`OFFSET`, `IN`/`NOT IN`,
-`EXISTS`/`NOT EXISTS`, predicate/object lists, `@lang` matching, `ASK`, and `SERVICE` /
-`SERVICE SILENT` federation; `FILTER` runs at the end of its group, `UNION`/`OPTIONAL`/
-nested groups join independent solution sets, integer and decimal `SUM` is exact, property
-paths keep multiset duplicates, and prefixed names accept `PN_LOCAL` escapes, percent
-encoding and internal dots. Update statements are refused with named 422 errors.
+`CONCAT`, `IF`, `COALESCE`, `ISIRI`, `ISLITERAL`, `BOUND`, `REGEX`, `STRDT`, `STRLANG`,
+`STRSTARTS`, `STRENDS`, `CONTAINS`, `STRBEFORE`, `STRAFTER`, `SUBSTR`, `REPLACE`,
+`ENCODE_FOR_URI`, `LANGMATCHES`, `SAMETERM`, `ISNUMERIC`, `ABS`, `CEIL`, `FLOOR`, `ROUND`),
+inline `VALUES` data blocks (single and multi-variable, `UNDEF`), trailing `VALUES` clauses,
+`MINUS`, aggregates `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`GROUP_CONCAT`/`SAMPLE` with `DISTINCT`
+arguments, expression projections `(expr AS ?v)`, `GROUP BY` variables and expressions,
+`HAVING`, forward, inverse and negated property paths (`/`, `|`, `+`, `*`, `?`, `^`, `!`,
+parentheses), subqueries, `DISTINCT`/`REDUCED`, `ORDER BY`, `LIMIT`/`OFFSET`, `IN`/`NOT IN`,
+`EXISTS`/`NOT EXISTS`, predicate/object lists, `@lang` matching, `BASE` resolution, `ASK`,
+and `SERVICE` / `SERVICE SILENT` federation; `FILTER` runs at the end of its group,
+`UNION`/`OPTIONAL`/nested groups join independent solution sets, integer and decimal `SUM`
+and `AVG` are computed exactly, property paths keep multiset duplicates, and prefixed names
+accept `PN_LOCAL` escapes, percent encoding and internal dots. Update statements are
+refused with named 422 errors.
 
 Remote `SERVICE` endpoints must be listed in the `federation` configuration block. Each
 fetch sends only `accept`, `authorization` (when `federation.authToken` is set),

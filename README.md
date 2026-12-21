@@ -20,7 +20,7 @@ are deliberately kept out of this one.
 | Single-node implementation | `@agentix-e/novadb-specs` (type-only contracts) and `@agentix-e/novadb-node` (config, checksummed WAL, item engine, jobs, views, transactions, queries, manifests, tenancy, HTTP gateway) implemented and covered by tests |
 | Single-cluster Multi-Raft runtime | `packages/node/src/cluster` and the `novadb-cluster` CLI implement real-TCP Multi-Raft groups with elections, replication, fencing tokens, read-index and lease reads, chunked snapshots, partition injection and an HTTP gateway over a deterministic replicated KV state machine; exercised by single-process, three-node, five-node and spawned-CLI tests |
 | Multi-cluster federation runtime | `packages/node/src/cluster/federation*.ts` implements immutable reference envelopes, durable per-peer outboxes, idempotent mirror inbox ledgers, Merkle-bucket anti-entropy repair, quota and allow-list admission, authenticated cross-DC control routes and read-only mirrors; exercised by in-process, supervisor and independent two-process home/mirror E2E tests |
-| Query algebra slice | `POST /queries` implements the SQL/Cypher subset plus a read-only SPARQL 1.1 query profile (BGP, OPTIONAL, UNION, FILTER, BIND with typed value expressions and SPARQL built-ins, inline VALUES data blocks with UNDEF, MINUS, aggregates with GROUP BY, forward, inverse and negated property paths, subqueries, DISTINCT/REDUCED, ORDER BY, LIMIT/OFFSET slices, IN/NOT IN, EXISTS/NOT EXISTS, predicate/object lists, `@lang` tags, ASK, and live `SERVICE` / `SERVICE SILENT` federation; group-scoped `FILTER` evaluation, independent `UNION`/nested-group joins, exact scaled-decimal `SUM`, and multiset-preserving property paths are covered by local regressions and a pinned W3C SPARQL 1.1 harness run), four-metric local vector `nearest` search, durable tenant-scoped `ONTOLOGY_LOAD` with N-Triples and Turtle 1.1 (`ttl`) parsing and WAL replay, and bounded runtime ontology assessment (`rdfs`, `owl2rl`, `owl2el` profiles, disjointness detection, closed SHACL-style node shapes); tested by real HTTP/WAL/remote-endpoint tests with four-dimension coverage ≥95% per source file. `SERVICE` fetches run under a `federation` allowlist with `authToken`, `timeoutMs`, `quotaPerMinute` and `maxPathNodes` admission, require an ETag snapshot anchor, return frozen anchors with `federated: true` and `verdict: UNVERIFIED`, and rewrite `SERVICE SILENT` failures to `FEDERATED_SILENT_REJECTED`; variable service endpoints, `FROM`/`GRAPH`, `DESCRIBE`/`CONSTRUCT` and SPARQL Update are not implemented |
+| Query algebra slice | `POST /queries` implements the SQL/Cypher subset plus a read-only SPARQL 1.1 query profile (BGP, OPTIONAL, UNION, FILTER, BIND with typed value expressions and SPARQL built-ins plus `STRDT`, `STRLANG`, `STRSTARTS`, `STRENDS`, `CONTAINS`, `STRBEFORE`, `STRAFTER`, `SUBSTR`, `REPLACE`, `ENCODE_FOR_URI`, `LANGMATCHES`, `SAMETERM`, `ISNUMERIC`, `ABS`, `CEIL`, `FLOOR`, `ROUND`, inline VALUES data blocks with UNDEF and trailing VALUES clauses, MINUS, aggregates `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`GROUP_CONCAT`/`SAMPLE` with `DISTINCT` arguments, expression projections `(expr AS ?v)`, `GROUP BY` variables and expressions, `HAVING`, forward, inverse and negated property paths, subqueries, DISTINCT/REDUCED, ORDER BY, LIMIT/OFFSET slices, IN/NOT IN, EXISTS/NOT EXISTS, predicate/object lists, `@lang` tags, BASE resolution, ASK, and live `SERVICE` / `SERVICE SILENT` federation; group-scoped `FILTER` evaluation, independent `UNION`/nested-group joins, exact scaled-decimal `SUM` and `AVG`, and multiset-preserving property paths are covered by local regressions and a pinned W3C SPARQL 1.1 harness run), four-metric local vector `nearest` search, durable tenant-scoped `ONTOLOGY_LOAD` with N-Triples and Turtle 1.1 (`ttl`) parsing and WAL replay, and bounded runtime ontology assessment (`rdfs`, `owl2rl`, `owl2el` profiles, disjointness detection, closed SHACL-style node shapes); tested by real HTTP/WAL/remote-endpoint tests with four-dimension coverage ≥95% per source file. `SERVICE` fetches run under a `federation` allowlist with `authToken`, `timeoutMs`, `quotaPerMinute` and `maxPathNodes` admission, require an ETag snapshot anchor, return frozen anchors with `federated: true` and `verdict: UNVERIFIED`, and rewrite `SERVICE SILENT` failures to `FEDERATED_SILENT_REJECTED`; variable service endpoints, `FROM`/`GRAPH`, `DESCRIBE`/`CONSTRUCT`, aggregate expressions over non-variable arguments and SPARQL Update are not implemented |
 | Ontology assessment | `lang: "assess"` runs deterministic closure for the three runtime profiles, disjointness and closed shapes, and refuses online (`owl2dl`) and frozen (`owl2dl-frozen`) DL reasoning by name |
 | PostgreSQL wire read-only surface | `packages/node/src/pg` and the `pg` configuration block add a dedicated listener speaking PostgreSQL protocol v3.0: startup negotiation (`SSLRequest` upgraded in place to TLS 1.3 with ALPN `postgresql`, `GSSENCRequest` answered `N`), `trust`, `SCRAM-SHA-256`, `SCRAM-SHA-256-PLUS` with `tls-server-end-point` (RFC 5929) and `tls-exporter` (RFC 9266) channel binding plus GS2 downgrade protection, `cert` client-certificate authentication, `pg.requireTls`, first-match `pg_hba` rules with IPv4/IPv6 CIDR, `!` negation and `channel_binding=disable|prefer|require`, simple and extended query framing, read-only transaction blocks (`BEGIN`/`START TRANSACTION`/`COMMIT`/`END`/`ROLLBACK`/`ABORT`), savepoints (`SAVEPOINT`/`RELEASE`/`ROLLBACK TO SAVEPOINT`, `3B001`, `25P01`) and `SET TRANSACTION`/`SET SESSION CHARACTERISTICS AS TRANSACTION`, with `ReadyForQuery` status `I`/`T`/`E`, `25P02` failed-transaction refusals and PostgreSQL warnings `25001`/`25P01`, session variables and hint comments mapped onto `POST /queries`, SQLSTATE refusals for writes and unsupported statements, `COPY (query) TO STDOUT` streaming (`text` and `csv` formats with `HEADER`, `DELIMITER`, `NULL`, `QUOTE` and `ESCAPE` options, real `CopyOutResponse`/`CopyData`/`CopyDone` framing and `COPY n` tags), `CancelRequest` and the five-key envelope projected into a `NoticeResponse` (`M=novadb.envelope`). Interoperability is exercised with real `psql` 16 (`verify-full`, `channel_binding=require`, `cert`, extended `\bind`, multi-statement transaction scripts and `\copy`). `OAUTHBEARER`, delegated `pg_hba` methods, `clientcert`/`map`/`include` options, direct TLS without `SSLRequest`, `COPY ... FROM`, `COPY <table>`, binary `COPY` and `SET TRANSACTION SNAPSHOT` are not yet implemented |
 | Public release | **Not yet published** — no npm packages, Docker images, or Helm charts are released, and none are supported |
@@ -35,18 +35,16 @@ are deliberately kept out of this one.
 Requires Node.js 22.18 or newer, git, and pnpm.
 
 ```bash
-pnpm run link:upstream
 pnpm install --registry=https://registry.npmjs.org
 pnpm run verify
 pnpm run start -- --data-dir ./nova-data --port 8080
 ```
 
-`pnpm run link:upstream` clones the pinned `AgentiX-E/db-stack` commit recorded in
-`upstream.lock.json` into the git-ignored `.upstream/db-stack` directory, verifies the
-recorded source digests and builds `@agentix-e/db-node`. The package is consumed as a link,
-never copied: NovaDB uses the upstream canonical JSON, SHA-256 chain digest, audit genesis,
-monotonic clock, tenancy vocabulary and durable file-sync primitives directly. Set
-`DBSTACK_ROOT` to link an existing checkout instead of cloning.
+`@agentix-e/db-node@3.0.0` is installed directly from the npm registry as a normal
+dependency; `upstream.lock.json` pins the package version and the lockfile integrity slot.
+NovaDB uses the upstream canonical JSON, SHA-256 chain digest, audit genesis, monotonic clock,
+tenancy vocabulary and durable file-sync primitives directly. No upstream source is vendored
+or linked from a local checkout.
 
 Create a table, write an item and read it back:
 
@@ -75,17 +73,17 @@ packages/
                 src/cluster/              Multi-Raft groups, TCP transport, KV state machine, federation
                 src/pg/                   PostgreSQL wire v3.0 read-only listener
                 bin/novadb-cluster.ts     multi-group cluster process CLI
-scripts/        lint, per-file coverage gate and the pinned db-stack link script
-upstream.lock.json  db-stack commit and source digests consumed through .upstream/ links
+scripts/        lint and per-file coverage gate
+upstream.lock.json  @agentix-e/db-node npm version and lockfile integrity pin
 docs/           English external design documentation
 .github/        documentation gate, product verify job, SOTA benchmark workflow
 ```
 
-The dependency on `@agentix-e/db-node` is a `link:` to
-`.upstream/db-stack/packages/node`, so hashing, canonical JSON, the monotonic clock,
-the tenancy operation vocabulary and durable file sync are shared with the upstream stack
-rather than reimplemented. `upstream.test.ts` asserts the linked command's commit and
-source digests against `upstream.lock.json`.
+`@agentix-e/db-node` is installed from the npm registry at the exact version recorded in
+`upstream.lock.json` (`3.0.0`), so hashing, canonical JSON, the monotonic clock, the tenancy
+operation vocabulary and durable file sync are shared with the upstream stack rather than
+reimplemented. `upstream.test.ts` asserts the installed package version, its `./audit`,
+`./auth` and `./core` exports and the matching lockfile integrity digest.
 
 The single-node slice implements the frozen five-key envelope, `application/problem+json`
 errors, closed startup configuration, an append-only CRC32-framed WAL with strict replay,

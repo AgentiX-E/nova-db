@@ -17,8 +17,7 @@
     "coverage": "node scripts/coverage-gate.mjs",
     "verify": "npm run typecheck && npm run lint && npm run coverage",
     "start": "node packages/node/bin/novadb.ts",
-    "start:cluster": "node packages/node/bin/novadb-cluster.ts",
-    "link:upstream": "node scripts/link-upstream.mjs"
+    "start:cluster": "node packages/node/bin/novadb-cluster.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

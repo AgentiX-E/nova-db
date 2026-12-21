@@ -358,6 +358,13 @@ test('SPARQL local algebra evaluates BGP, OPTIONAL, UNION, FILTER, aggregates, p
       'ORDER_BY',
       'SLICE',
       'ASK',
+      'EXPRESSION_PROJECTION',
+      'HAVING',
+      'AGGREGATE_DISTINCT',
+      'GROUP_CONCAT',
+      'SAMPLE',
+      'GROUP_EXPRESSION',
+      'BASE',
     ]);
     const firstRow = asRecord((all.rows as unknown[])[0]);
     assert.deepEqual(Object.keys(firstRow).sort(), ['?n', '?s']);
@@ -769,7 +776,6 @@ test('SPARQL rejects invalid bodies, update statements, SERVICE and malformed qu
       'SELECT ?s WHERE { ?s ?p ?o } GROUP BY ?p',
       'SELECT (SUM(*) AS ?x) WHERE { ?s ?p ?o }',
       'SELECT (BOGUS(?s) AS ?x) WHERE { ?s ?p ?o }',
-      'SELECT ( ?s AS ?x) WHERE { ?s ?p ?o }',
       'PREFIX p <urn:x> SELECT ?s WHERE { ?s ?p ?o }',
       'PREFIX p: x SELECT ?s WHERE { ?s ?p ?o }',
       'SELECT ?s WHERE { ?s ex:name ?o }',

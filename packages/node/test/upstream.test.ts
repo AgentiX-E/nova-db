@@ -1,9 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   GENESIS_DIGEST,
@@ -24,9 +22,9 @@ import {
 } from '../src/store/tenancy.ts';
 
 const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
-const CHECKOUT = join(REPO_ROOT, '.upstream', 'db-stack');
+const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.resolve('@agentix-e/db-node/audit'))), '../..');
 
-test('canonical JSON and SHA-256 digests are the linked db-stack primitives', () => {
+test('canonical JSON and SHA-256 digests are the installed db-stack primitives', () => {
   assert.equal(canonicalJson, upstreamCanonicalJson);
   assert.equal(AUDIT_GENESIS, GENESIS_DIGEST);
   assert.equal(GENESIS_DIGEST, '0'.repeat(64));
@@ -64,29 +62,29 @@ test('tenant operations are derived by the db-stack vocabulary primitive', () =>
   assert.deepEqual(hostVocabulary.operations, ['custom.queue:send']);
 });
 
-test('upstream lock pins the linked db-stack checkout and source digests', () => {
+test('upstream lock pins the installed db-stack npm package and registry integrity', () => {
   const lock = JSON.parse(readFileSync(join(REPO_ROOT, 'upstream.lock.json'), 'utf8')) as {
     repository: string;
-    commit: string;
     package: string;
     packageVersion: string;
-    packagePath: string;
-    sources: Record<string, string>;
+    registry: string;
+    integrity: string;
   };
   assert.equal(lock.repository, 'AgentiX-E/db-stack');
   assert.equal(lock.package, '@agentix-e/db-node');
   assert.equal(lock.packageVersion, '3.0.0');
-  assert.equal(lock.packagePath, 'packages/node');
-  const head = spawnSync('git', ['-C', CHECKOUT, 'rev-parse', 'HEAD'], { encoding: 'utf8' });
-  assert.equal(head.status, 0);
-  assert.equal(head.stdout.trim(), lock.commit);
-  for (const [path, digest] of Object.entries(lock.sources)) {
-    const actual = createHash('sha256').update(readFileSync(join(CHECKOUT, path))).digest('hex');
-    assert.equal(actual, digest, path);
-  }
-  const manifest = JSON.parse(
-    readFileSync(join(CHECKOUT, 'packages', 'node', 'package.json'), 'utf8'),
-  ) as { name: string; version: string };
+  assert.equal(lock.registry, 'https://registry.npmjs.org');
+  const manifest = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8')) as {
+    name: string;
+    version: string;
+    exports: Record<string, unknown>;
+  };
   assert.equal(manifest.name, lock.package);
   assert.equal(manifest.version, lock.packageVersion);
+  for (const subpath of ['./audit', './auth', './core']) {
+    assert.ok(Object.hasOwn(manifest.exports, subpath), subpath);
+  }
+  const lockfile = readFileSync(join(REPO_ROOT, 'pnpm-lock.yaml'), 'utf8');
+  assert.ok(lockfile.includes(`'@agentix-e/db-node@${lock.packageVersion}':`));
+  assert.ok(lockfile.includes(lock.integrity));
 });

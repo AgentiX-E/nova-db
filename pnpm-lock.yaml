@@ -183,8 +183,8 @@ importers:
   packages/node:
     dependencies:
       '@agentix-e/db-node':
-        specifier: link:../../.upstream/db-stack/packages/node
-        version: link:../../.upstream/db-stack/packages/node
+        specifier: 3.0.0
+        version: 3.0.0
       '@agentix-e/novadb-specs':
         specifier: workspace:*
         version: link:../specs
@@ -192,6 +192,14 @@ importers:
   packages/specs: {}
 
 packages:
+
+  '@agentix-e/db-extension@3.0.0':
+    resolution: {integrity: sha512-fOjBFt6Q9romX2gRXMRspdkcHa6kBYRK7ZaRnnNUjjRgf2J1pLezYv9EBchpaATiPpvvg3+rJQxToHgoggzgHA==}
+    engines: {node: '>=20.11'}
+
+  '@agentix-e/db-node@3.0.0':
+    resolution: {integrity: sha512-CLdQQruk+v9DzBDCnpmS27FOA1UEinYZNquI5YcfT4pJ8htbmgLWG/e50LOy+EN7dCI8UJO/Tfi2ceTslDl2Wg==}
+    engines: {node: '>=20.11'}
 
   '@bcoe/v8-coverage@1.0.2':
     resolution: {integrity: sha512-6zABk/ECA/QYSCQ1NGiVwwbQerUCZ+TQbp64Q3AgmfNvurHH0j8TtXa1qbShXA6qqkpAj4V5W8pP6mLe1mcMqA==}
@@ -219,6 +227,14 @@ packages:
 
   '@types/node@22.20.8':
     resolution: {integrity: sha512-HIbu2jGjtyPQptTmB/D/rtGXwdz5ZRxQ9AkMJCT/t7jNNg/+91X+pOBGV9/PC1Qt78QXrnptUfkssoDQyWgsAA==}
+
+  '@xmldom/is-dom-node@1.0.1':
+    resolution: {integrity: sha512-CJDxIgE5I0FH+ttq/Fxy6nRpxP70+e2O048EPe85J2use3XKdatVM7dDVvFNjQudd9B49NPoZ+8PG49zj4Er8Q==}
+    engines: {node: '>= 16'}
+
+  '@xmldom/xmldom@0.8.15':
+    resolution: {integrity: sha512-/5NV/vDALVFDXgLmfsy9TRCBlKwO2LNBFzpzvb9iIj+jR+eSc6DLYYvVOdivT/jm7MtU6TebYuRmzEOI7w40UA==}
+    engines: {node: '>=10.0.0'}
 
   ansi-regex@6.6.0:
     resolution: {integrity: sha512-XZ5apbzreCbXSKwPjJstu8R0zOi247w3XYwWxtwBXgpZrCyc1Ka7p9/xY0A9/diMewmHbEKz+FIraWaEWjlN5g==}
@@ -404,6 +420,14 @@ packages:
     resolution: {integrity: sha512-42AtmgqjV+X1VpdOfyTGOYRi0/zsoLqtXQckTmqTeybT+BDIbM/Guxo7x3pE2vtpr1ok6xRqM9OpBe+Jyoqyww==}
     engines: {node: '>=18'}
 
+  xml-crypto@6.4.0:
+    resolution: {integrity: sha512-d21ModhBO/+QWWAmOjyDeQJuHNmsR/HtOxyBchiTbKfGNKuHYwQNd+SlLhwyyrwoAGLp4Qc6BQ7nAtnM47dHSQ==}
+    engines: {node: '>=16'}
+
+  xpath@0.0.33:
+    resolution: {integrity: sha512-NNXnzrkDrAzalLhIUc01jO2mOzXGXh1JwPgkihcLLzw98c0WgYDmmjSh1Kl3wzaxSVWMuA+fe0WTWOBDWCBmNA==}
+    engines: {node: '>=0.6.0'}
+
   y18n@5.0.8:
     resolution: {integrity: sha512-0pfFzegeDWJHJIAmTLRP2DwHjdF5s7jo9tuztdQxAhINCdvS+3nGINqPd00AphqJR/0LhANUS6/+7SCb98YOfA==}
     engines: {node: '>=10'}
@@ -426,6 +450,14 @@ packages:
 
 snapshots:
 
+  '@agentix-e/db-extension@3.0.0': {}
+
+  '@agentix-e/db-node@3.0.0':
+    dependencies:
+      '@agentix-e/db-extension': 3.0.0
+      '@xmldom/xmldom': 0.8.15
+      xml-crypto: 6.4.0
+
   '@bcoe/v8-coverage@1.0.2': {}
 
   '@isaacs/nonrecursive-glob-match@1.1.9': {}
@@ -446,6 +478,10 @@ snapshots:
   '@types/node@22.20.8':
     dependencies:
       undici-types: 6.21.0
+
+  '@xmldom/is-dom-node@1.0.1': {}
+
+  '@xmldom/xmldom@0.8.15': {}
 
   ansi-regex@6.6.0: {}
 
@@ -616,6 +652,14 @@ snapshots:
       ansi-styles: 6.2.3
       string-width: 7.2.0
       strip-ansi: 7.2.0
+
+  xml-crypto@6.4.0:
+    dependencies:
+      '@xmldom/is-dom-node': 1.0.1
+      '@xmldom/xmldom': 0.8.15
+      xpath: 0.0.33
+
+  xpath@0.0.33: {}
 
   y18n@5.0.8: {}
 

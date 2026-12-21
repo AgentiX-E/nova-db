@@ -244,17 +244,24 @@ the tenant (all loaded rule sets, or one via `ruleSetId`): basic graph patterns 
 fresh in the group (bindings that already name it are parse errors) and the expression covers
 arithmetic (`+`, `-`, `*`, `/`, unary `-`/`+`, integer/decimal promotion, division by zero as
 an unbound result), comparison (`=`, `!=`, `<`, `<=`, `>`, `>=`), logical `&&`/`||`/`!`,
-`BOUND`, `REGEX`, `STR`, `LANG`, `DATATYPE`, `STRLEN`, `UCASE`, `LCASE`, `CONCAT`, `IF`,
-`COALESCE`, `ISIRI` and `ISLITERAL`; inline data `VALUES ?v { ... }` and
-`VALUES (?a ?b) { (...) ... }` with `UNDEF`, arity checks and empty tables; `MINUS` with the
-SPARQL disjoint-domain rule (a solution is removed only when it is compatible with a right
-solution and shares at least one variable); `OPTIONAL`, `UNION` branches, braced groups,
-subqueries and `SERVICE` slices are evaluated independently from the empty binding and joined
-by compatible shared variables; aggregate projection (`COUNT`, `SUM`, `AVG`,
-`MIN`, `MAX` with `GROUP BY`) and aggregate `ORDER BY` expressions restricted to grouped or
-projected variables, where integer and decimal `SUM` is computed exactly with scaled BigInt
-arithmetic and only falls back to binary floating point when a `double` or `float` term is
-present; forward, inverse and negated property paths (`/`, `|`, `+`, `*`, `?`,
+`BOUND`, `REGEX` (with optional flags), `STR`, `LANG`, `DATATYPE`, `STRLEN`, `UCASE`, `LCASE`,
+`CONCAT`, `IF`, `COALESCE`, `ISIRI`, `ISLITERAL`, `STRDT`, `STRLANG`, `STRSTARTS`, `STRENDS`,
+`CONTAINS`, `STRBEFORE`, `STRAFTER`, `SUBSTR`, `REPLACE`, `ENCODE_FOR_URI`, `LANGMATCHES`,
+`SAMETERM`, `ISNUMERIC`, `ABS`, `CEIL`, `FLOOR` and `ROUND`; inline data `VALUES ?v { ... }`
+and `VALUES (?a ?b) { (...) ... }` with `UNDEF`, arity checks and empty tables; trailing
+`VALUES` clauses after the solution modifiers; `MINUS` with the SPARQL disjoint-domain rule
+(a solution is removed only when it is compatible with a right solution and shares at least
+one variable); `OPTIONAL`, `UNION` branches, braced groups, subqueries and `SERVICE` slices
+are evaluated independently from the empty binding and joined by compatible shared variables;
+`BASE` and `PREFIX` declarations with RFC 3986 relative IRI resolution; expression
+projections `(expression AS ?alias)` alongside variable projections; aggregate projection
+(`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP_CONCAT` with optional `SEPARATOR`, `SAMPLE`,
+each accepting `DISTINCT` and `COUNT(*)`/`COUNT(DISTINCT *)`), `GROUP BY` over variables or
+expressions (`GROUP BY (expression AS ?alias)`), and `HAVING` filters evaluated over the
+group binding and aggregate values; aggregate expressions in projections, `HAVING` and
+`ORDER BY`, where integer and decimal `SUM`/`AVG` use scaled BigInt arithmetic and only fall
+back to binary floating point when a `double` or `float` term is present; forward, inverse
+and negated property paths (`/`, `|`, `+`, `*`, `?`,
 `^`, `!` with forward/reverse property sets, parentheses, where `^` inverts sequences,
 alternatives, modifiers and negated sets and all forms share one step and poison-node
 budget), preserving SPARQL multiset duplicates for sequence and alternative paths while
@@ -272,9 +279,11 @@ returning a single boolean row. A `.` may separate any two group elements. Updat
 are refused with `422 WRITE_STATEMENT_REJECTED`; `SERVICE ?var` variable endpoints with
 `422 E_SEMANTIC_UNSUPPORTED`. Path evaluation is bounded by `maxPathSteps` (default 256) and
 a 1024-node poison-graph guard, and every response echoes the operators exercised in
-`operators` plus the fixed seventeen-entry `algebraCoverage` list (`BGP`, `OPTIONAL`, `UNION`,
-`FILTER`, `BIND`, `VALUES`, `MINUS`, `AGGREGATE`, `PROPERTY_PATH`, `INVERSE_PATH`,
-`NEGATED_PROPERTY_SET`, `SUBQUERY`, `SERVICE`, `DISTINCT`, `ORDER_BY`, `SLICE`, `ASK`).
+`operators` plus the fixed twenty-four-entry `algebraCoverage` list (`BGP`, `OPTIONAL`,
+`UNION`, `FILTER`, `BIND`, `VALUES`, `MINUS`, `AGGREGATE`, `PROPERTY_PATH`, `INVERSE_PATH`,
+`NEGATED_PROPERTY_SET`, `SUBQUERY`, `SERVICE`, `DISTINCT`, `ORDER_BY`, `SLICE`, `ASK`,
+`EXPRESSION_PROJECTION`, `HAVING`, `AGGREGATE_DISTINCT`, `GROUP_CONCAT`, `SAMPLE`,
+`GROUP_EXPRESSION`, `BASE`).
 
 `SERVICE [SILENT] <IRI> { ... }` consults the `federation` configuration block. The endpoint
 IRI must match an entry of `federation.allow` exactly by `${origin}${pathname}`; fetches are
@@ -307,7 +316,7 @@ the equivalent text form `SELECT ... ORDER BY cosine(field, $param) DESC [LIMIT 
 cannot be combined, vector search cannot be combined with aggregate projection, and
 predicates in the text form filter candidates before scoring.
 
-The response carries `rows`, `total`, `nextCursor`/`hasMore`, `operators`, the fixed seventeen
+The response carries `rows`, `total`, `nextCursor`/`hasMore`, `operators`, the fixed twenty-four
 `algebraCoverage` entries, `snapshot`, `verdict`, `boundary.uncovered` and the watermark.
 `lang: "assess"` requires `ruleSetId`, accepts optional `shapeId`, `closureEpoch`, `profile`
 (`rdfs`, `owl2rl`, `owl2el`; default `owl2el`; `owl2dl` and `owl2dl-frozen` are refused by
@@ -711,7 +720,6 @@ an explicit refusal rather than silent degradation.
   never ignored.
 - The PostgreSQL wire surface is read-only and shares the query kernel with `POST /queries`;
   it has no write path, and `engineWriteDelta` stays `0` on every refusal.
-- The single-node package is built against the db-stack commit pinned in
-  `upstream.lock.json` and links `@agentix-e/db-node` through `.upstream/db-stack`; the
-  linked tree is prepared by `pnpm run link:upstream` and is not part of this repository's
-  source tree.
+- The single-node package depends on `@agentix-e/db-node@3.0.0` from the npm registry; the
+  exact version and lockfile integrity digest are pinned in `upstream.lock.json`, and no
+  upstream source is vendored or linked from a local checkout.
