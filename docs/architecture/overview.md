@@ -221,9 +221,17 @@ footing with SQL and Cypher. The single-node implementation evaluates a bounded 
 subset, a read-only SPARQL 1.1 SELECT profile over tenant-scoped ontology graphs loaded by
 `ONTOLOGY_LOAD`, bounded runtime ontology assessment (`lang: "assess"` with `rdfs`,
 `owl2rl` or `owl2el` saturation, disjointness detection and closed node-shape validation),
-and local four-metric vector `nearest` search; unsupported algebra (`SERVICE`, updates,
-`OFFSET`) and online or frozen OWL 2 DL reasoning are refused by name rather than
-approximated.
+and local four-metric vector `nearest` search. SPARQL `SERVICE [SILENT] <IRI> { ... }`
+federation fetches each referenced endpoint once through the `federation` allowlist under a
+sliding one-minute quota, per-fetch timeout and `maxPathNodes` payload guard, requires an
+ETag snapshot anchor, and hands the evaluator a frozen immutable solution slice keyed by
+request so the deterministic evaluator performs no I/O of its own; response anchors carry
+`etag`, `bodyDigest`, `fetchSnapshotDigest`, `fetchLsn` and the local watermark while the
+outbound request carries no local watermark, manifest or epoch metadata. Federated responses
+set `federated: true`, `verdict: UNVERIFIED` and explicit `boundary.uncovered` notes, and
+`SERVICE SILENT` failures are rewritten to `FEDERATED_SILENT_REJECTED` instead of silent
+empty results. Updates, `OFFSET`, variable service endpoints and online or frozen OWL 2 DL
+reasoning are refused by name rather than approximated.
 
 ## 5. Tenancy and governance
 

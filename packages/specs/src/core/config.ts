@@ -64,6 +64,15 @@ export interface PgConfig {
   readonly requireTls: boolean;
 }
 
+/** Outbound SPARQL SERVICE federation admission and budget configuration. */
+export interface ServiceFederationConfig {
+  readonly allow: readonly string[];
+  readonly authToken: string | null;
+  readonly timeoutMs: number;
+  readonly quotaPerMinute: number;
+  readonly maxPathNodes: number;
+}
+
 export interface LimitsConfig {
   readonly maxBodyBytes: number;
   readonly maxItemBytes: number;
@@ -86,4 +95,5 @@ export interface UserConfig {
   readonly storage: StorageConfig;
   readonly limits: LimitsConfig;
   readonly pg: PgConfig;
+  readonly federation: ServiceFederationConfig;
 }

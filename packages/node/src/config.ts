@@ -7,6 +7,7 @@ import type {
   PgTlsConfig,
   PgUserRecord,
   Profile,
+  ServiceFederationConfig,
   StorageConfig,
   UserConfig,
 } from '@agentix-e/novadb-specs';
@@ -26,11 +27,16 @@ const TOP_LEVEL_KEYS = new Set([
   'storage',
   'limits',
   'pg',
+  'federation',
 ]);
 const LISTEN_KEYS = new Set(['host', 'port']);
 const AUTH_KEYS = new Set(['mode', 'tokens']);
 const STORAGE_KEYS = new Set(['fsync']);
 const PG_KEYS = new Set(['enabled', 'host', 'port', 'users', 'hba', 'tls', 'requireTls']);
+const FEDERATION_KEYS = new Set(['allow', 'authToken', 'timeoutMs', 'quotaPerMinute', 'maxPathNodes']);
+const DEFAULT_FEDERATION_TIMEOUT_MS = 600;
+const DEFAULT_FEDERATION_QUOTA_PER_MINUTE = 1000;
+const DEFAULT_FEDERATION_MAX_PATH_NODES = 64;
 const PG_TLS_KEYS = new Set(['key', 'cert', 'ca']);
 const PG_USER_KEYS = new Set(['name', 'tenant', 'password', 'salt', 'iterations']);
 const PG_USER_NAME = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
@@ -291,6 +297,77 @@ function parsePg(value: unknown): PgConfig {
   });
 }
 
+function parseFederationEndpoint(value: unknown, path: string): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new ConfigError(path, 'must be a non-empty URL string');
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new ConfigError(path, 'must be a valid URL');
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new ConfigError(path, 'must use http or https');
+  }
+  if (url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') {
+    throw new ConfigError(path, 'must not carry credentials, query or fragment');
+  }
+  return `${url.origin}${url.pathname}`;
+}
+
+function parseFederation(value: unknown): ServiceFederationConfig {
+  if (value === undefined) {
+    return Object.freeze({
+      allow: Object.freeze([]),
+      authToken: null,
+      timeoutMs: DEFAULT_FEDERATION_TIMEOUT_MS,
+      quotaPerMinute: DEFAULT_FEDERATION_QUOTA_PER_MINUTE,
+      maxPathNodes: DEFAULT_FEDERATION_MAX_PATH_NODES,
+    });
+  }
+  const raw = expectObject(value, 'federation', FEDERATION_KEYS);
+  const allowRaw = raw.allow ?? [];
+  if (!Array.isArray(allowRaw)) {
+    throw new ConfigError('federation.allow', 'must be an array');
+  }
+  const seen = new Set<string>();
+  const allow = allowRaw.map((entry, index) => {
+    const endpoint = parseFederationEndpoint(entry, `federation.allow[${index}]`);
+    if (seen.has(endpoint)) {
+      throw new ConfigError(`federation.allow[${index}]`, `duplicate endpoint ${endpoint}`);
+    }
+    seen.add(endpoint);
+    return endpoint;
+  });
+  let authToken: string | null = null;
+  if (raw.authToken !== undefined && raw.authToken !== null) {
+    if (typeof raw.authToken !== 'string' || raw.authToken.length === 0) {
+      throw new ConfigError('federation.authToken', 'must be a non-empty string or null');
+    }
+    authToken = raw.authToken;
+  }
+  const timeoutMs =
+    raw.timeoutMs === undefined
+      ? DEFAULT_FEDERATION_TIMEOUT_MS
+      : expectInteger(raw.timeoutMs, 'federation.timeoutMs', 1, 600_000);
+  const quotaPerMinute =
+    raw.quotaPerMinute === undefined
+      ? DEFAULT_FEDERATION_QUOTA_PER_MINUTE
+      : expectInteger(raw.quotaPerMinute, 'federation.quotaPerMinute', 1, 1_000_000);
+  const maxPathNodes =
+    raw.maxPathNodes === undefined
+      ? DEFAULT_FEDERATION_MAX_PATH_NODES
+      : expectInteger(raw.maxPathNodes, 'federation.maxPathNodes', 1, 65_536);
+  return Object.freeze({
+    allow: Object.freeze(allow),
+    authToken,
+    timeoutMs,
+    quotaPerMinute,
+    maxPathNodes,
+  });
+}
+
 /**
  * Parse and fully validate startup configuration. The returned object is
  * frozen; unknown keys and out-of-range values are rejected with a
@@ -329,5 +406,6 @@ export function parseUserConfig(input: unknown): UserConfig {
     storage: Object.freeze(parseStorage(raw.storage)),
     limits: Object.freeze(parseLimits(raw.limits)),
     pg: parsePg(raw.pg),
+    federation: parseFederation(raw.federation),
   });
 }

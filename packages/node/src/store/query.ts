@@ -9,7 +9,15 @@ import {
   resolveAssessmentProfile,
   type AssessProfile,
 } from './reasoning.ts';
-import { evaluateSparql, SPARQL_ALGEBRA_COVERAGE } from './sparql.ts';
+import {
+  FEDERATED_INSTANT_BOUNDARY,
+  SERVICE_SILENT_BOUNDARY,
+  collectSparqlServices,
+  evaluateSparql,
+  SPARQL_ALGEBRA_COVERAGE,
+  type SparqlRemoteSlice,
+  type SparqlServiceRequest,
+} from './sparql.ts';
 import { assertJsonValue } from './tenancy.ts';
 
 export const ALGEBRA_COVERAGE: readonly string[] = SPARQL_ALGEBRA_COVERAGE;
@@ -79,6 +87,12 @@ export interface QueryEnvironment {
 export interface QueryExecution {
   readonly results: QueryResponse;
   readonly applied: number;
+}
+
+/** Execution options supplied by the SERVICE federation orchestrator. */
+export interface QueryExecuteOptions {
+  readonly remote?: ReadonlyMap<string, SparqlRemoteSlice>;
+  readonly collectServices?: SparqlServiceRequest[];
 }
 
 function unsupported(message: string): never {
@@ -585,6 +599,7 @@ function executeSparqlQuery(
   env: QueryEnvironment,
   text: string | undefined,
   bodyLimit: number | undefined,
+  options: QueryExecuteOptions | undefined,
 ): QueryExecution {
   if (body.params !== undefined) {
     throw new NovaError('E_VALIDATION_FAILED', 'params are not supported with lang sparql');
@@ -610,11 +625,40 @@ function executeSparqlQuery(
   }
   const manifestId = requireManifestExists(body, env);
   const { boundary, snapshot } = snapshotOf(body, manifestId);
+  if (options?.collectServices !== undefined) {
+    options.collectServices.push(...collectSparqlServices(text));
+    return buildResponse(
+      { rows: [], total: 0, nextCursor: null, hasMore: false },
+      [],
+      env,
+      manifestId,
+      snapshot,
+      boundary,
+    );
+  }
   const maxPathSteps = body.maxPathSteps === undefined ? DEFAULT_MAX_PATH_STEPS : (body.maxPathSteps as number);
-  const evaluation = evaluateSparql(text, env.ontologiesOf(ruleSetId), { maxPathSteps });
+  const evaluation = evaluateSparql(text, env.ontologiesOf(ruleSetId), {
+    maxPathSteps,
+    ...(options?.remote === undefined ? {} : { remote: options.remote }),
+  });
   const limit = bodyLimit ?? env.defaultPageSize;
   const page = paginateByIndex(evaluation.rows as readonly JsonValue[], body.cursor as string | undefined, limit, env);
-  return buildResponse(page, evaluation.operators, env, manifestId, snapshot, boundary);
+  const base = buildResponse(page, evaluation.operators, env, manifestId, snapshot, boundary);
+  if (!evaluation.federated) return base;
+  const results: QueryResponse = {
+    ...base.results,
+    federated: true,
+    verdict: 'UNVERIFIED',
+    anchors: evaluation.anchors,
+    boundary: {
+      uncovered: [
+        ...base.results.boundary.uncovered,
+        SERVICE_SILENT_BOUNDARY,
+        FEDERATED_INSTANT_BOUNDARY,
+      ],
+    },
+  };
+  return { results, applied: base.applied };
 }
 
 const ONTOLOGY_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
@@ -723,7 +767,11 @@ function executeAssessQuery(
  * Anything outside the supported subset fails with a named error, never
  * with a silent approximation.
  */
-export function executeQuery(body: unknown, env: QueryEnvironment): QueryExecution {
+export function executeQuery(
+  body: unknown,
+  env: QueryEnvironment,
+  options?: QueryExecuteOptions,
+): QueryExecution {
   if (!isPlainObject(body)) {
     throw new NovaError('E_VALIDATION_FAILED', 'request body must be an object');
   }
@@ -789,7 +837,7 @@ export function executeQuery(body: unknown, env: QueryEnvironment): QueryExecuti
   }
   const nearest = body.nearest === undefined ? undefined : parseNearest(body.nearest);
   if (lang === 'sparql') {
-    return executeSparqlQuery(body, env, body.text as string | undefined, limit);
+    return executeSparqlQuery(body, env, body.text as string | undefined, limit, options);
   }
   if (lang === 'assess') {
     return executeAssessQuery(body, env, limit);
@@ -857,4 +905,19 @@ export function executeQuery(body: unknown, env: QueryEnvironment): QueryExecuti
     snapshot,
     boundary,
   );
+}
+
+/**
+ * Validate a query request exactly as execution would and return the SERVICE
+ * endpoints that must be fetched before evaluation. Returns an empty list for
+ * non-SPARQL requests and for SPARQL queries without SERVICE clauses.
+ */
+export function inspectQueryServices(
+  body: unknown,
+  env: QueryEnvironment,
+): readonly SparqlServiceRequest[] {
+  if (!isPlainObject(body) || body.lang !== 'sparql' || typeof body.text !== 'string') return [];
+  const collected: SparqlServiceRequest[] = [];
+  executeQuery(body, env, { collectServices: collected });
+  return collected;
 }

@@ -304,11 +304,51 @@ curl -s -X POST http://127.0.0.1:8080/queries \
 ```
 
 SPARQL supports BGP, `OPTIONAL`, `UNION`, `FILTER`, aggregates with `GROUP BY`, property
-paths and subqueries; `OFFSET` and update statements are refused with named 422 errors, and
-`SERVICE` is refused with `422 E_SEMANTIC_UNSUPPORTED`. Assessment queries take
-`ruleSetId`, optional `shapeId` and `closureEpoch`, a `profile` of `rdfs`, `owl2rl` or
-`owl2el` (default `owl2el`) and optional N-Triples `text`, and return `conforms`, the
-closure digest and deterministic shape-violation rows:
+paths, subqueries and `SERVICE` / `SERVICE SILENT` federation; `OFFSET` and update statements
+are refused with named 422 errors.
+
+Remote `SERVICE` endpoints must be listed in the `federation` configuration block. Each
+fetch sends only `accept`, `authorization` (when `federation.authToken` is set),
+`content-type` and `x-novadb-federation: 1`; it never carries the local watermark, manifest
+or epoch. The remote endpoint must answer with a SPARQL JSON result body plus an `ETag`;
+each fetched slice is anchored in `anchors[]` and the response is marked `federated: true`
+with `verdict: "UNVERIFIED"`:
+
+```bash
+node --input-type=module -e "
+import { parseUserConfig } from './packages/node/src/config.ts';
+import { createNovaServer } from './packages/node/src/http/server.ts';
+const config = parseUserConfig({
+  dataDir: './nova-fed',
+  storage: { fsync: false },
+  federation: {
+    allow: ['https://data.example.org/sparql'],
+    authToken: process.env.REMOTE_TOKEN ?? null,
+    timeoutMs: 600,
+    quotaPerMinute: 1000,
+    maxPathNodes: 64,
+  },
+});
+const server = createNovaServer(config);
+console.log(await server.listen());
+"
+
+curl -s -X POST http://127.0.0.1:8080/queries \
+  -H 'content-type: application/json' \
+  -d '{"lang":"sparql","text":"SELECT ?s ?rn WHERE { ?s <urn:name> ?n . SERVICE <https://data.example.org/sparql> { ?s <urn:remoteName> ?rn } }"}'
+```
+
+Not allowlisted endpoints answer `422 SERVICE_IRI_NOT_ALLOWED`; remote 401 answers `400
+SERVICE_UNAUTHORIZED`; a missing ETag answers `422 FEDERATED_SNAPSHOT_UNANCHORED`; malformed
+JSON or binding payloads answer `422 BAD_FEDERATED_RESPONSE`; timeouts answer `503
+SERVICE_TIMEOUT`; other remote failures answer `503 FEDERATED_REMOTE_FAILED`; `SERVICE
+SILENT` failures answer `503 FEDERATED_SILENT_REJECTED` with `context.degraded: true`;
+quota exhaustion answers `429 SERVICE_QUOTA_EXCEEDED` with `Retry-After`. Variable service
+endpoints (`SERVICE ?var`) answer `422 E_SEMANTIC_UNSUPPORTED`.
+
+Assessment queries take `ruleSetId`, optional `shapeId` and `closureEpoch`, a `profile` of
+`rdfs`, `owl2rl` or `owl2el` (default `owl2el`) and optional N-Triples `text`, and return
+`conforms`, the closure digest and deterministic shape-violation rows:
 
 ```bash
 curl -s -X POST http://127.0.0.1:8080/queries \

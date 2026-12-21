@@ -318,8 +318,8 @@ test('read barriers and the cluster snapshot expose honest single-node state', a
     assert.deepEqual(fullCluster.jobs, { count: 1 });
     assert.deepEqual(fullCluster.federation, {
       allow: [],
-      timeoutMs: null,
-      quotaPerMinute: null,
+      timeoutMs: 600,
+      quotaPerMinute: 1000,
       remoteKnowsLocalWatermark: false,
     });
     assert.deepEqual(fullCluster.dl, { items: [] });

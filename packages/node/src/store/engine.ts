@@ -44,7 +44,14 @@ import { NovaError } from '../errors.ts';
 import { type Mutation, type WalRecord, WalWriter, readWalFile } from './wal.ts';
 import { normalizeView } from './view.ts';
 import { tableManifest } from './manifest.ts';
-import { executeQuery, type QueryExecution } from './query.ts';
+import {
+  executeQuery,
+  inspectQueryServices,
+  type QueryEnvironment,
+  type QueryExecuteOptions,
+  type QueryExecution,
+} from './query.ts';
+import type { SparqlServiceRequest } from './sparql.ts';
 import { ontologyDigest, parseNTriples, parseStoredTriples, serializeTriple, type RdfTriple } from './ontology.ts';
 import {
   DELEGABLE_OPERATIONS,
@@ -723,8 +730,16 @@ export class Engine {
     });
   }
 
-  query(body: unknown, tenant = 'default'): QueryExecution {
-    return executeQuery(body, {
+  query(body: unknown, tenant = 'default', options?: QueryExecuteOptions): QueryExecution {
+    return executeQuery(body, this.#queryEnvironment(tenant), options);
+  }
+
+  inspectServices(body: unknown, tenant = 'default'): readonly SparqlServiceRequest[] {
+    return inspectQueryServices(body, this.#queryEnvironment(tenant));
+  }
+
+  #queryEnvironment(tenant: string): QueryEnvironment {
+    return {
       lsn: this.#lsn,
       epoch: this.#epoch,
       defaultPageSize: this.#limits.defaultPageSize,
@@ -733,7 +748,7 @@ export class Engine {
       hasManifest: (manifestId) => this.#manifests.has(tenantKey(tenant, manifestId)),
       ontologiesOf: (ruleSetId) => this.#ontologyTriples(tenant, ruleSetId),
       ontologyOf: (ruleSetId) => this.#ontologies.get(tenantKey(tenant, ruleSetId)),
-    });
+    };
   }
 
   listManifests(

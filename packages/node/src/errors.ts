@@ -64,6 +64,14 @@ export type NovaErrorCode =
   | 'SPARQL_OFFSET_FORBIDDEN'
   | 'SPARQL_PATH_BUDGET_EXCEEDED'
   | 'SPARQL_POISON_GRAPH'
+  | 'SERVICE_IRI_NOT_ALLOWED'
+  | 'FEDERATED_SNAPSHOT_UNANCHORED'
+  | 'BAD_FEDERATED_RESPONSE'
+  | 'SERVICE_UNAUTHORIZED'
+  | 'SERVICE_TIMEOUT'
+  | 'FEDERATED_REMOTE_FAILED'
+  | 'FEDERATED_SILENT_REJECTED'
+  | 'SERVICE_QUOTA_EXCEEDED'
   | 'WRITE_STATEMENT_REJECTED'
   | 'BAD_CODEC'
   | 'E_STALE_RULESET'
@@ -200,6 +208,38 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
     retryable: false,
   },
   SPARQL_POISON_GRAPH: { status: 422, title: 'SPARQL_POISON_GRAPH', retryable: false },
+  SERVICE_IRI_NOT_ALLOWED: {
+    status: 422,
+    title: 'SERVICE_IRI_NOT_ALLOWED',
+    retryable: false,
+  },
+  FEDERATED_SNAPSHOT_UNANCHORED: {
+    status: 422,
+    title: 'FEDERATED_SNAPSHOT_UNANCHORED',
+    retryable: false,
+  },
+  BAD_FEDERATED_RESPONSE: {
+    status: 422,
+    title: 'BAD_FEDERATED_RESPONSE',
+    retryable: false,
+  },
+  SERVICE_UNAUTHORIZED: { status: 400, title: 'SERVICE_UNAUTHORIZED', retryable: false },
+  SERVICE_TIMEOUT: { status: 503, title: 'SERVICE_TIMEOUT', retryable: true },
+  FEDERATED_REMOTE_FAILED: {
+    status: 503,
+    title: 'FEDERATED_REMOTE_FAILED',
+    retryable: true,
+  },
+  FEDERATED_SILENT_REJECTED: {
+    status: 503,
+    title: 'FEDERATED_SILENT_REJECTED',
+    retryable: true,
+  },
+  SERVICE_QUOTA_EXCEEDED: {
+    status: 429,
+    title: 'SERVICE_QUOTA_EXCEEDED',
+    retryable: true,
+  },
   WRITE_STATEMENT_REJECTED: { status: 422, title: 'WRITE_STATEMENT_REJECTED', retryable: false },
   BAD_CODEC: { status: 400, title: 'BAD_CODEC', retryable: false },
   E_STALE_RULESET: { status: 409, title: 'E_STALE_RULESET', retryable: true },

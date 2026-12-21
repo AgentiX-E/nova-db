@@ -24,6 +24,10 @@ import {
   type ScanQuery,
 } from '../store/engine.ts';
 import { createPgServer, type PgServer } from '../pg/server.ts';
+import {
+  ServiceFederationClient,
+  queryWithServiceFederation,
+} from '../service/federation.ts';
 import { Router } from './router.ts';
 
 const CAPABILITIES: readonly string[] = [
@@ -406,6 +410,7 @@ export function createNovaServer(config: UserConfig): NovaServer {
   const pgServer: PgServer | null = config.pg.enabled
     ? createPgServer({ engine, pg: config.pg, capabilities: CAPABILITIES })
     : null;
+  const serviceFederation = new ServiceFederationClient(config.federation);
   let rateWindow = -1;
   const rateCounts = new Map<string, number>();
   const consumeRate = (tenant: string, principal: string): void => {
@@ -528,9 +533,9 @@ export function createNovaServer(config: UserConfig): NovaServer {
     ...(includes.has('federation')
       ? {
           federation: {
-            allow: [],
-            timeoutMs: null,
-            quotaPerMinute: null,
+            allow: config.federation.allow,
+            timeoutMs: config.federation.timeoutMs,
+            quotaPerMinute: config.federation.quotaPerMinute,
             remoteKnowsLocalWatermark: false,
           },
         }
@@ -641,9 +646,9 @@ export function createNovaServer(config: UserConfig): NovaServer {
     return { status: 204, applied: outcome.applied, duplicate: outcome.duplicate };
   });
 
-  router.add('POST', '/queries', (_params, ctx) => {
+  router.add('POST', '/queries', async (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    const outcome = engine.query(ctx.body, ctx.tenant);
+    const outcome = await queryWithServiceFederation(engine, serviceFederation, ctx.body, ctx.tenant);
     return { status: 200, results: outcome.results, applied: outcome.applied, barrier: 'READ_INDEX' };
   });
 

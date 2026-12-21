@@ -16,6 +16,16 @@ export interface QueryPerGroupWatermark {
   readonly ok: boolean;
 }
 
+export interface QueryAnchor {
+  readonly etag: string;
+  readonly bodyDigest: string;
+  readonly fetchSnapshotDigest: string;
+  readonly fetchLsn: number;
+  readonly localWatermark: QueryWatermark;
+  readonly federated: true;
+  readonly remoteKnowsLocalWatermark: false;
+}
+
 export interface QueryResponse {
   readonly rows: readonly unknown[];
   readonly total: number;
@@ -26,13 +36,13 @@ export interface QueryResponse {
   readonly perGroupWatermark: readonly QueryPerGroupWatermark[];
   readonly operators: readonly string[];
   readonly algebraCoverage: readonly string[];
-  readonly federated: false;
-  readonly anchors: readonly never[];
+  readonly federated: boolean;
+  readonly anchors: readonly QueryAnchor[];
   readonly snapshot: 'GROUP_SNAPSHOT' | 'NON_GLOBAL_SNAPSHOT' | 'ARCHIVE_SNAPSHOT';
   readonly manifestIds: readonly string[];
-  readonly verdict: 'VERIFIED';
+  readonly verdict: 'VERIFIED' | 'UNVERIFIED';
   readonly boundary: { readonly uncovered: readonly string[] };
-  readonly degraded: false;
+  readonly degraded: boolean;
   readonly conforms?: boolean;
   readonly ruleSetId?: string;
   readonly shapeId?: string;

@@ -1,5 +1,5 @@
-import type { JsonValue } from '@agentix-e/novadb-specs';
-import { NovaError } from '../errors.ts';
+import type { JsonValue, QueryAnchor } from '@agentix-e/novadb-specs';
+import { NovaError, type NovaErrorCode } from '../errors.ts';
 import {
   RDF_TYPE_IRI,
   XSD_NAMESPACE,
@@ -29,6 +29,12 @@ export const SPARQL_ALGEBRA_COVERAGE: readonly string[] = [
 
 /** Maximum distinct path nodes visited before the poison-graph guard trips. */
 export const SPARQL_MAX_PATH_NODES = 1024;
+
+/** Boundary note attached to every federated result. */
+export const SERVICE_SILENT_BOUNDARY =
+  'SERVICE SILENT silent-empty semantics are rewritten to a named rejection';
+export const FEDERATED_INSTANT_BOUNDARY =
+  'federated live results are not guaranteed to be at the same instant as local business rows and are excluded from cross-DC sums and fan-out';
 
 const WRITE_KEYWORDS: ReadonlySet<string> = new Set([
   'INSERT',
@@ -104,7 +110,8 @@ type GroupElement =
   | { readonly kind: 'optional'; readonly group: PatternGroup }
   | { readonly kind: 'union'; readonly branches: readonly PatternGroup[] }
   | { readonly kind: 'group'; readonly group: PatternGroup }
-  | { readonly kind: 'subquery'; readonly query: SelectQuery };
+  | { readonly kind: 'subquery'; readonly query: SelectQuery }
+  | { readonly kind: 'service'; readonly key: string; readonly iri: string; readonly silent: boolean };
 
 interface PatternGroup {
   readonly elements: readonly GroupElement[];
@@ -130,12 +137,46 @@ interface SelectQuery {
   readonly aggregate: boolean;
 }
 
+interface ServiceDraft {
+  readonly key: string;
+  readonly iri: string;
+  readonly raw: string;
+  readonly silent: boolean;
+}
+
 interface ParserState {
+  readonly source: string;
   readonly tokens: readonly Token[];
   index: number;
   readonly prefixes: Map<string, string>;
   readonly operators: Set<string>;
+  readonly services: ServiceDraft[];
+  serviceCounter: number;
 }
+
+/** A SERVICE endpoint that must be fetched before deterministic evaluation. */
+export interface SparqlServiceRequest {
+  readonly key: string;
+  readonly iri: string;
+  readonly query: string;
+  readonly silent: boolean;
+}
+
+/** A frozen remote solution table or a named fetch failure. */
+export type SparqlRemoteSlice =
+  | {
+      readonly ok: true;
+      readonly bindings: readonly ReadonlyMap<string, RdfTerm>[];
+      readonly anchor: QueryAnchor;
+    }
+  | {
+      readonly ok: false;
+      readonly error: {
+        readonly code: NovaErrorCode;
+        readonly message: string;
+        readonly details?: Readonly<Record<string, unknown>>;
+      };
+    };
 
 interface PathEdge {
   readonly predicate: string;
@@ -157,17 +198,22 @@ interface EvalContext {
   readonly maxPathNodes: number;
   steps: number;
   readonly visited: Set<string>;
+  readonly remote: ReadonlyMap<string, SparqlRemoteSlice> | undefined;
+  readonly anchors: QueryAnchor[];
 }
 
-/** Options controlling property-path evaluation budgets. */
+/** Options controlling property-path evaluation budgets and frozen remote slices. */
 export interface SparqlOptions {
   readonly maxPathSteps: number;
+  readonly remote?: ReadonlyMap<string, SparqlRemoteSlice>;
 }
 
 /** Evaluation result: projected rows plus the operators actually exercised. */
 export interface SparqlEvaluation {
   readonly rows: readonly Record<string, JsonValue>[];
   readonly operators: readonly string[];
+  readonly federated: boolean;
+  readonly anchors: readonly QueryAnchor[];
 }
 
 function sparqlParseError(expected: string, got: string): never {
@@ -649,6 +695,43 @@ function parseGroupBody(state: ParserState): PatternGroup {
       elements.push({ kind: 'filter', expr });
       continue;
     }
+    if (isWord(current(state), 'SERVICE')) {
+      advance(state);
+      let silent = false;
+      if (isWord(current(state), 'SILENT')) {
+        advance(state);
+        silent = true;
+      }
+      const endpointToken = current(state);
+      if (endpointToken.kind === 'var') {
+        throw new NovaError('E_SEMANTIC_UNSUPPORTED', 'SERVICE with a variable endpoint is not supported', {
+          feature: 'SERVICE_ENDPOINT_VARIABLE',
+        });
+      }
+      if (endpointToken.kind !== 'iri' && endpointToken.kind !== 'pname') {
+        sparqlParseError('service endpoint IRI', tokenLabel(endpointToken));
+      }
+      const iri = termIri(endpointToken, state.prefixes).iri;
+      advance(state);
+      const open = expectPunct(state, '{');
+      const savedOperators = new Set(state.operators);
+      const savedServices = state.services.length;
+      parseGroupBody(state);
+      const close = expectPunct(state, '}');
+      state.operators.clear();
+      for (const operator of savedOperators) state.operators.add(operator);
+      state.services.length = savedServices;
+      state.serviceCounter += 1;
+      state.services.push({
+        key: `service-${state.serviceCounter}`,
+        iri,
+        raw: state.source.slice(open.pos + 1, close.pos),
+        silent,
+      });
+      state.operators.add('SERVICE');
+      elements.push({ kind: 'service', key: `service-${state.serviceCounter}`, iri, silent });
+      continue;
+    }
     if (isPunct(current(state), '{')) {
       advance(state);
       if (isWord(current(state), 'SELECT')) {
@@ -770,6 +853,7 @@ function parseSelectQuery(state: ParserState): SelectQuery {
 interface ParsedQuery {
   readonly query: SelectQuery;
   readonly operators: readonly string[];
+  readonly services: readonly SparqlServiceRequest[];
 }
 
 function parseQuery(text: string): ParsedQuery {
@@ -780,13 +864,16 @@ function parseQuery(text: string): ParsedQuery {
         fallback: 'use nextCursor pagination',
       });
     }
-    if (token.kind === 'word' && token.value.toUpperCase() === 'SERVICE') {
-      throw new NovaError('E_SEMANTIC_UNSUPPORTED', 'SERVICE federation is not implemented in the core profile', {
-        feature: 'SERVICE',
-      });
-    }
   }
-  const state: ParserState = { tokens, index: 0, prefixes: new Map(), operators: new Set() };
+  const state: ParserState = {
+    source: text,
+    tokens,
+    index: 0,
+    prefixes: new Map(),
+    operators: new Set(),
+    services: [],
+    serviceCounter: 0,
+  };
   while (isWord(current(state), 'PREFIX')) {
     advance(state);
     const prefixToken = current(state);
@@ -800,7 +887,21 @@ function parseQuery(text: string): ParsedQuery {
   const query = parseSelectQuery(state);
   if (current(state).kind !== 'eof') sparqlParseError('end of query', tokenLabel(current(state)));
   const operators = SPARQL_ALGEBRA_COVERAGE.filter((name) => state.operators.has(name));
-  return { query, operators };
+  const prefixHeader = [...state.prefixes.entries()]
+    .map(([prefix, iri]) => `PREFIX ${prefix}: <${iri}>`)
+    .join('\n');
+  const services: SparqlServiceRequest[] = state.services.map((draft) => ({
+    key: draft.key,
+    iri: draft.iri,
+    silent: draft.silent,
+    query: `${prefixHeader.length === 0 ? '' : `${prefixHeader}\n`}SELECT * WHERE { ${draft.raw} }`,
+  }));
+  return { query, operators, services };
+}
+
+/** Parse a SPARQL query and return the SERVICE endpoints it must fetch. */
+export function collectSparqlServices(text: string): readonly SparqlServiceRequest[] {
+  return parseQuery(text).services;
 }
 
 function buildGraph(input: readonly RdfTriple[]): GraphIndex {
@@ -1128,6 +1229,56 @@ function evaluateGroup(group: PatternGroup, initial: readonly Binding[], ctx: Ev
         solutions = out;
         break;
       }
+      case 'service': {
+        const slice = ctx.remote?.get(element.key);
+        if (slice === undefined) {
+          throw new NovaError('SERVICE_IRI_NOT_ALLOWED', `service endpoint ${element.iri} is not allowed`, {
+            allowKey: element.iri,
+          });
+        }
+        if (!slice.ok) {
+          const failure = slice.error;
+          if (element.silent) {
+            throw new NovaError(
+              'FEDERATED_SILENT_REJECTED',
+              `SERVICE SILENT ${element.iri} failed: ${failure.message}`,
+              {
+                iri: element.iri,
+                cause: failure.code,
+                degraded: true,
+                boundaryUncovered: [SERVICE_SILENT_BOUNDARY],
+              },
+            );
+          }
+          throw new NovaError(failure.code, failure.message, {
+            ...(failure.details ?? {}),
+            iri: element.iri,
+            degraded: failure.details?.degraded === true,
+          });
+        }
+        if (!ctx.anchors.some((anchor) => anchor.fetchSnapshotDigest === slice.anchor.fetchSnapshotDigest)) {
+          ctx.anchors.push(slice.anchor);
+        }
+        const joined: Binding[] = [];
+        for (const left of solutions) {
+          for (const right of slice.bindings) {
+            let compatible = true;
+            for (const [name, value] of right) {
+              const existing = left.get(name);
+              if (existing !== undefined && !termEquals(existing, value)) {
+                compatible = false;
+                break;
+              }
+            }
+            if (!compatible) continue;
+            const merged = new Map(left);
+            for (const [name, value] of right) merged.set(name, value);
+            joined.push(merged);
+          }
+        }
+        solutions = joined;
+        break;
+      }
     }
   }
   return solutions;
@@ -1260,10 +1411,14 @@ export function evaluateSparql(
     maxPathNodes: SPARQL_MAX_PATH_NODES,
     steps: 0,
     visited: new Set(),
+    remote: options.remote,
+    anchors: [],
   };
   const bindings = selectSolutions(parsed.query, ctx);
   return {
     rows: bindings.map((binding) => bindingToRow(parsed.query, binding)),
     operators: parsed.operators,
+    federated: ctx.anchors.length > 0,
+    anchors: ctx.anchors,
   };
 }

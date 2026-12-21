@@ -18,6 +18,7 @@ export type {
   PgTlsConfig,
   PgUserRecord,
   Profile,
+  ServiceFederationConfig,
   StorageConfig,
   UserConfig,
 } from './core/config.ts';
@@ -75,6 +76,7 @@ export type {
   OntologyTripleTuple,
 } from './core/ontology.ts';
 export type {
+  QueryAnchor,
   QueryFreshness,
   QueryLang,
   QueryPerGroupWatermark,

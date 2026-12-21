@@ -22,11 +22,19 @@ test('parseUserConfig applies documented defaults', () => {
     maxPageSize: 1000,
     requestsPerMinute: 600,
   });
+  assert.deepEqual(config.federation, {
+    allow: [],
+    authToken: null,
+    timeoutMs: 600,
+    quotaPerMinute: 1000,
+    maxPathNodes: 64,
+  });
   assert.ok(Object.isFrozen(config));
   assert.ok(Object.isFrozen(config.listen));
   assert.ok(Object.isFrozen(config.auth));
   assert.ok(Object.isFrozen(config.storage));
   assert.ok(Object.isFrozen(config.limits));
+  assert.ok(Object.isFrozen(config.federation));
 });
 
 test('parseUserConfig accepts explicit values', () => {
@@ -301,4 +309,54 @@ test('parseUserConfig validates pg wire configuration', () => {
     tls: null,
     requireTls: false,
   });
+});
+
+test('parseUserConfig validates and normalizes the federation service block', () => {
+  const base = { dataDir: '/tmp' };
+  const parsed = parseUserConfig({
+    ...base,
+    federation: {
+      allow: ['https://data.example.org/sparql', 'HTTP://LOCALHOST:9999/endpoint'],
+      authToken: 'secret',
+      timeoutMs: 50,
+      quotaPerMinute: 7,
+      maxPathNodes: 12,
+    },
+  });
+  assert.deepEqual(parsed.federation, {
+    allow: ['https://data.example.org/sparql', 'http://localhost:9999/endpoint'],
+    authToken: 'secret',
+    timeoutMs: 50,
+    quotaPerMinute: 7,
+    maxPathNodes: 12,
+  });
+  const defaults = parseUserConfig({ ...base, federation: { allow: [] } });
+  assert.equal(defaults.federation.authToken, null);
+  assert.equal(defaults.federation.timeoutMs, 600);
+  const nullToken = parseUserConfig({ ...base, federation: { authToken: null } });
+  assert.equal(nullToken.federation.authToken, null);
+  assert.ok(Object.isFrozen(nullToken.federation.allow));
+
+  const cases: readonly [unknown, string][] = [
+    ['x', 'federation: must be an object'],
+    [{ extra: true }, 'federation.extra: unknown configuration key'],
+    [{ allow: 'x' }, 'federation.allow: must be an array'],
+    [{ allow: [''] }, 'federation.allow[0]: must be a non-empty URL string'],
+    [{ allow: [7] }, 'federation.allow[0]: must be a non-empty URL string'],
+    [{ allow: ['not a url'] }, 'federation.allow[0]: must be a valid URL'],
+    [{ allow: ['ftp://example.org/sparql'] }, 'federation.allow[0]: must use http or https'],
+    [{ allow: ['https://user:pw@example.org/sparql'] }, 'federation.allow[0]: must not carry credentials, query or fragment'],
+    [{ allow: ['https://example.org/sparql?q=1'] }, 'federation.allow[0]: must not carry credentials, query or fragment'],
+    [{ allow: ['https://example.org/sparql#frag'] }, 'federation.allow[0]: must not carry credentials, query or fragment'],
+    [{ allow: ['https://example.org/sparql', 'https://example.org/sparql'] }, 'federation.allow[1]: duplicate endpoint https://example.org/sparql'],
+    [{ authToken: '' }, 'federation.authToken: must be a non-empty string or null'],
+    [{ authToken: 5 }, 'federation.authToken: must be a non-empty string or null'],
+    [{ timeoutMs: 0 }, 'federation.timeoutMs: must be in [1, 600000]'],
+    [{ timeoutMs: 1.5 }, 'federation.timeoutMs: must be an integer'],
+    [{ quotaPerMinute: 0 }, 'federation.quotaPerMinute: must be in [1, 1000000]'],
+    [{ maxPathNodes: 0 }, 'federation.maxPathNodes: must be in [1, 65536]'],
+  ];
+  for (const [federation, message] of cases) {
+    assert.throws(() => parseUserConfig({ ...base, federation }), { message });
+  }
 });

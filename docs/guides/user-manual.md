@@ -150,11 +150,19 @@ Errors use `application/problem+json`:
 | `E_ROLE_RESERVED` | 409 | Attempt to overwrite or delete a reserved role |
 | `E_AUDIT_WRITER_ESCAPE` | 403 | Tenant caller requested the platform audit chain |
 | `E_MANIFEST_NOT_FOUND` | 404 | Frozen manifest id does not exist |
-| `E_SEMANTIC_UNSUPPORTED` | 422 | Language, operator or vector intent outside the core profile (including SPARQL `SERVICE`) |
+| `E_SEMANTIC_UNSUPPORTED` | 422 | Language, operator or vector intent outside the core profile (including SPARQL `SERVICE ?var` endpoints) |
 | `SPARQL_PARSE_ERROR` | 422 | Malformed SPARQL text, term, escape, prefix or projection; `context` carries `expected` and `got` |
 | `SPARQL_OFFSET_FORBIDDEN` | 422 | `OFFSET` in SPARQL; use cursor pagination (`context.fallback`) |
 | `SPARQL_PATH_BUDGET_EXCEEDED` | 422 | Property path exceeded `maxPathSteps`; `context` carries `budget` and `steps` |
-| `SPARQL_POISON_GRAPH` | 422 | Property path visited more than 1024 distinct nodes; `context` carries `seen` and `maxNodes` |
+| `SERVICE_IRI_NOT_ALLOWED` | 422 | SPARQL `SERVICE` endpoint is malformed or not in `federation.allow`; `context.allowKey` is the endpoint IRI |
+| `SERVICE_UNAUTHORIZED` | 400 | Remote SPARQL endpoint answered 401; `context.reason` explains the refusal |
+| `FEDERATED_SNAPSHOT_UNANCHORED` | 422 | Remote SPARQL response carried no `ETag` snapshot anchor |
+| `BAD_FEDERATED_RESPONSE` | 422 | Remote SPARQL response was not valid JSON or not a valid SPARQL JSON result set; `context.reason` names the defect |
+| `SERVICE_TIMEOUT` | 503 | Remote `SERVICE` fetch exceeded `federation.timeoutMs`; retryable |
+| `FEDERATED_REMOTE_FAILED` | 503 | Remote `SERVICE` endpoint was unreachable or returned a non-200 status; retryable, `context.status` is the status or `null` |
+| `FEDERATED_SILENT_REJECTED` | 503 | `SERVICE SILENT` remote failure; `context.degraded` is `true`, `context.cause` is the underlying code; no `rows` are returned |
+| `SERVICE_QUOTA_EXCEEDED` | 429 | Sliding one-minute `federation.quotaPerMinute` window is exhausted; `Retry-After` and `context.retryAfterSeconds` are present |
+| `SPARQL_POISON_GRAPH` | 422 | Property path visited more than 1024 distinct nodes, or a remote `SERVICE` slice exceeded `federation.maxPathNodes` bindings |
 | `WRITE_STATEMENT_REJECTED` | 422 | SPARQL update statement (`INSERT`, `DELETE`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD`) sent to the read-only query endpoint |
 | `BAD_CODEC` | 400 | `ONTOLOGY_LOAD` requested an unsupported `encodingTag`; only `nt` is accepted |
 | `E_STALE_RULESET` | 409 | `assess` pinned a `closureEpoch` older than the stored rule set; `context.publishedClosureEpoch` is current |
@@ -239,9 +247,33 @@ and `a`, `OPTIONAL`, `{ ... } UNION { ... }`, `FILTER` (`=`, `!=`, `<`, `<=`, `>
 projection (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX` with `GROUP BY`), property paths (`/`, `|`,
 `+`, `*`, `?`, parentheses) and braced subqueries (`{ SELECT ... }`). `OFFSET` is refused
 with `422 SPARQL_OFFSET_FORBIDDEN`; update statements with `422 WRITE_STATEMENT_REJECTED`;
-`SERVICE` with `422 E_SEMANTIC_UNSUPPORTED`. Path evaluation is bounded
-by `maxPathSteps` (default 256) and a 1024-node poison-graph guard, and every response echoes
-the operators exercised in `operators` plus the fixed eight-entry `algebraCoverage` list.
+`SERVICE ?var` variable endpoints with `422 E_SEMANTIC_UNSUPPORTED`. Path evaluation is
+bounded by `maxPathSteps` (default 256) and a 1024-node poison-graph guard, and every
+response echoes the operators exercised in `operators` plus the fixed eight-entry
+`algebraCoverage` list.
+
+`SERVICE [SILENT] <IRI> { ... }` consults the `federation` configuration block. The endpoint
+IRI must match an entry of `federation.allow` exactly by `${origin}${pathname}`; fetches are
+POSTed as `application/sparql-query` with `accept: application/sparql-results+json` and
+`x-novadb-federation: 1` (plus `authorization: Bearer <federation.authToken>` when configured)
+and never carry local watermark, manifest, group or epoch fields. Each fetch has a hard
+`federation.timeoutMs` deadline (default 600 ms), consumes one slot of the sliding 60-second
+`federation.quotaPerMinute` window (default 1000, `429 SERVICE_QUOTA_EXCEEDED` with
+`Retry-After` on exhaustion) and must provide an `ETag`; otherwise the query fails with
+`422 FEDERATED_SNAPSHOT_UNANCHORED`. Remote bindings are parsed as SPARQL JSON results into
+IRI and literal terms (blank nodes and unknown term types are rejected with
+`422 BAD_FEDERATED_RESPONSE`); more than `federation.maxPathNodes` bindings (default 64) are
+refused with `422 SPARQL_POISON_GRAPH`. The frozen slice is joined deterministically with the
+local solutions by shared-variable compatibility, so repeated identical service patterns
+share one fetch. A federated response sets `federated: true`, `verdict: "UNVERIFIED"` and
+`anchors[]` entries `{etag, bodyDigest, fetchSnapshotDigest, fetchLsn, localWatermark,
+federated: true, remoteKnowsLocalWatermark: false}`, and appends the rewritten-`SERVICE
+SILENT` and non-instant-federation notes to `boundary.uncovered`; `watermark` remains the
+local watermark at fetch time. Remote failures are named errors (`SERVICE_UNAUTHORIZED`,
+`SERVICE_TIMEOUT`, `FEDERATED_REMOTE_FAILED`, `BAD_FEDERATED_RESPONSE`,
+`FEDERATED_SNAPSHOT_UNANCHORED`, `SERVICE_QUOTA_EXCEEDED`, `SERVICE_IRI_NOT_ALLOWED`);
+`SERVICE SILENT` failures answer `503 FEDERATED_SILENT_REJECTED` with `context.degraded:
+true` and never return empty `rows`.
 
 Vector search uses `lang: "sql"` either with `nearest: {field, vector, k?, scoring?}` or with
 the equivalent text form `SELECT ... ORDER BY cosine(field, $param) DESC [LIMIT n]`
@@ -383,6 +415,7 @@ through the control plane).
 | Query defaults | `ontology.projection.entailment.default` | startup | `none` |
 | Request limits | `limits.maxBodyBytes`, `limits.maxItemBytes`, `limits.maxBatchItems`, `limits.defaultPageSize`, `limits.maxPageSize`, `limits.requestsPerMinute` | startup | `1048576`, `262144`, `1000`, `100`, `1000`, `600` |
 | PostgreSQL wire | `pg.enabled`, `pg.host`, `pg.port`, `pg.users`, `pg.hba`, `pg.tls`, `pg.requireTls` | startup | disabled, `127.0.0.1`, `5432`, `[]`, `[]`, `null`, `false` |
+| SPARQL SERVICE federation | `federation.allow`, `federation.authToken`, `federation.timeoutMs`, `federation.quotaPerMinute`, `federation.maxPathNodes` | startup | `[]`, `null`, `600`, `1000`, `64` |
 
 Secret material is never stored in configuration values: `llm.apiKeyRef` and
 `embedding.apiKeyRef` name an environment variable or secret-store key. The value is
@@ -411,7 +444,7 @@ deterministic replicated key-value state machine per consensus group (`1..1024`)
 | Route | Behavior |
 |---|---|
 | `GET /capabilities` | Cluster profile capabilities: `cluster`, `multi-raft`, `read-index`, `lease-read`, `snapshots`, `fencing`, `idempotency`, `kv`, plus `federation` when a federation block is configured |
-| `GET /cluster?include=...` | `groups`, `topology`, `liveness`, `federation`, `capacity` or `all`; an unconfigured node returns honest empty federation values, a configured node returns `{allow, timeoutMs, quotaPerMinute, remoteKnowsLocalWatermark: false}` |
+| `GET /cluster?include=...` | `groups`, `topology`, `liveness`, `federation`, `capacity` or `all`; `include=federation` echoes `{allow, timeoutMs, quotaPerMinute, remoteKnowsLocalWatermark: false}` from the `federation` block without ever echoing `authToken` |
 | `POST /cluster` | `READ_BARRIER` (`201`, optional `consistencyLevel`, `groupId`), `SHUTDOWN` (`204`), `CROSS_GROUP_TX` (`409 E_CROSS_GROUP_ATOMIC_DISABLED`) |
 | `POST /barriers` | Read barrier with optional `{consistencyLevel, groupId}`; returns `201` with `barrierId`, `readBarrier: "READ_INDEX"`, `consistencyLevel`, `lsn`, `epoch`, `mode` |
 | `GET /control/cluster/groups` | Per-group role, term, leader, replica count and commit index |
@@ -480,9 +513,10 @@ The `GET /capabilities` list advertises 15 capabilities: `tables`, `items`, `bat
 `range-scan`, `idempotency`, `persistent-wal`, `jobs`, `views`, `transactions`,
 `read-barrier`, `cluster`, `runtime`, `queries`, `manifests` and `tenancy`. Table creation
 and table policy changes seal a content-addressed table manifest; the query surface evaluates
-the SQL, Cypher, SPARQL and runtime `assess` profiles described in section 7.2, local vector
-`nearest` search and durable `ONTOLOGY_LOAD`, and refuses SPARQL `SERVICE`, online or frozen
-OWL 2 DL profiles and unsupported syntax with named errors. Tenant administration covers all 17 methods
+the SQL, Cypher, SPARQL (including allowlisted `SERVICE` federation) and runtime `assess`
+profiles described in section 7.2, local vector `nearest` search and durable
+`ONTOLOGY_LOAD`, and refuses variable `SERVICE` endpoints, online or frozen OWL 2 DL
+profiles and unsupported syntax with named errors. Tenant administration covers all 17 methods
 listed in section 7.4 with governance epochs, dual audit chains and WAL replay. The
 single-node data plane enforces the tenant key space, membership and per-route RBAC
 operations, the tenant root quota (`rows`, `bytes`, `concurrency`) and the per-caller request
