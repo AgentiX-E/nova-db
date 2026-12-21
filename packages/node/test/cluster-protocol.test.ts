@@ -5,6 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { crc32 } from '../src/store/wal.ts';
 import {
+  CLUSTER_FRAME_HEADER_BYTES,
+  CLUSTER_FRAME_LAYOUT_V1,
+  CLUSTER_FRAME_MAGIC,
   CLUSTER_PROTOCOL_VERSION,
   ClusterFrameDecoder,
   ClusterFrameError,
@@ -26,11 +29,26 @@ import {
   type PersistedGroupState,
 } from '../src/cluster/state.ts';
 
-function rawFrame(payload: Buffer, crc?: number): Buffer {
-  const frame = Buffer.allocUnsafe(8 + payload.length);
-  frame.writeUInt32BE(payload.length, 0);
-  frame.writeUInt32BE(crc ?? crc32(payload), 4);
-  payload.copy(frame, 8);
+interface RawFrameOptions {
+  readonly crc?: number;
+  readonly magic?: string;
+  readonly layout?: number;
+  readonly shardId?: number;
+  readonly index?: bigint;
+  readonly term?: bigint;
+}
+
+function rawFrame(payload: Buffer, options: RawFrameOptions = {}): Buffer {
+  const length = CLUSTER_FRAME_HEADER_BYTES + payload.length;
+  const frame = Buffer.allocUnsafe(4 + length);
+  frame.writeUInt32BE(length, 0);
+  Buffer.from(options.magic ?? 'SCDB', 'ascii').copy(frame, 4);
+  frame.writeUInt16BE(options.layout ?? CLUSTER_FRAME_LAYOUT_V1, 8);
+  frame.writeUInt32BE(options.shardId ?? 0, 10);
+  frame.writeBigUInt64BE(options.index ?? 0n, 14);
+  frame.writeBigUInt64BE(options.term ?? 0n, 22);
+  frame.writeUInt32BE(options.crc ?? crc32(payload), 30);
+  payload.copy(frame, 34);
   return frame;
 }
 
@@ -76,14 +94,20 @@ test('cluster frames round-trip across concatenated and split chunks', () => {
 test('cluster frames reject CRC, length, JSON and envelope corruption', () => {
   const valid = Buffer.from(JSON.stringify(envelope({ type: 'rpcError', code: 'E_X', detail: 'x' })), 'utf8');
   assert.throws(
-    () => new ClusterFrameDecoder().push(rawFrame(valid, 0)),
+    () => new ClusterFrameDecoder().push(rawFrame(valid, { crc: 0 })),
     (error: unknown) => error instanceof ClusterFrameError && /crc32 mismatch/.test(error.message),
   );
-  const oversizedHeader = Buffer.alloc(8);
-  oversizedHeader.writeUInt32BE(MAX_CLUSTER_FRAME_BYTES + 1, 0);
+  const oversizedHeader = Buffer.alloc(4);
+  oversizedHeader.writeUInt32BE(MAX_CLUSTER_FRAME_BYTES + 31, 0);
   assert.throws(
     () => new ClusterFrameDecoder().push(oversizedHeader),
     (error: unknown) => error instanceof ClusterFrameError && /exceeds maximum/.test(error.message),
+  );
+  const shortHeader = Buffer.alloc(4);
+  shortHeader.writeUInt32BE(CLUSTER_FRAME_HEADER_BYTES - 1, 0);
+  assert.throws(
+    () => new ClusterFrameDecoder().push(shortHeader),
+    (error: unknown) => error instanceof ClusterFrameError && /shorter than the header/.test(error.message),
   );
   const badJson = Buffer.from('{not-json', 'utf8');
   assert.throws(
@@ -115,6 +139,175 @@ test('cluster frames reject CRC, length, JSON and envelope corruption', () => {
   assert.throws(
     () => encodeClusterFrame(huge as ClusterEnvelope),
     (error: unknown) => error instanceof ClusterFrameError && /frame exceeds/.test(error.message),
+  );
+});
+
+test('cluster frame header matches the frozen 30-byte SCDB layout and carries u64 index and term', () => {
+  const request = envelope(
+    { type: 'requestVote', groupId: '7', term: 5, candidateId: 'n1', lastLogIndex: 3, lastLogTerm: 4 },
+    { from: 'n1', rpcId: 11 },
+  );
+  const hugeIndex = 4_294_967_305;
+  const frame = encodeClusterFrame(request, { index: hugeIndex, term: 5n });
+  assert.equal(frame.length, 4 + CLUSTER_FRAME_HEADER_BYTES + Buffer.byteLength(JSON.stringify(request)));
+  assert.equal(frame.readUInt32BE(0), CLUSTER_FRAME_HEADER_BYTES + Buffer.byteLength(JSON.stringify(request)));
+  assert.deepEqual(frame.subarray(4, 8), CLUSTER_FRAME_MAGIC);
+  assert.equal(frame.readUInt16BE(8), CLUSTER_FRAME_LAYOUT_V1);
+  assert.equal(frame.readUInt32BE(10), 7);
+  assert.equal(frame.readBigUInt64BE(14), BigInt(hugeIndex));
+  assert.equal(frame.readBigUInt64BE(22), 5n);
+  const decoded = new ClusterFrameDecoder().pushFrames(frame);
+  assert.equal(decoded.length, 1);
+  assert.deepEqual(decoded[0]?.header, { layout: 1, shardId: 7, index: BigInt(hugeIndex), term: 5n });
+  assert.deepEqual(decoded[0]?.envelope, request);
+  assert.deepEqual(encodeClusterFrame(request, { index: hugeIndex, term: 5n }), frame);
+  const parsed = new ClusterFrameDecoder();
+  assert.equal(parsed.pushFrames(frame.subarray(0, 39)).length, 0);
+  assert.deepEqual(parsed.pushFrames(frame.subarray(39))[0]?.header.index, BigInt(hugeIndex));
+});
+
+test('cluster frame metadata derivation covers every Raft message shape', () => {
+  const cases: Array<{ readonly message: ClusterMessage; readonly shard: number; readonly index: number; readonly term: number }> = [
+    {
+      message: { type: 'requestVote', groupId: '2', term: 4, candidateId: 'n1', lastLogIndex: 9, lastLogTerm: 3 },
+      shard: 2,
+      index: 9,
+      term: 4,
+    },
+    {
+      message: {
+        type: 'appendEntries',
+        groupId: '3',
+        term: 5,
+        leaderId: 'n1',
+        prevLogIndex: 4,
+        prevLogTerm: 2,
+        entries: [{ index: 8, term: 5, command: { op: 'NOOP' } }],
+        leaderCommit: 8,
+      },
+      shard: 3,
+      index: 8,
+      term: 5,
+    },
+    {
+      message: {
+        type: 'appendEntries',
+        groupId: '4',
+        term: 6,
+        leaderId: 'n1',
+        prevLogIndex: 6,
+        prevLogTerm: 6,
+        entries: [{ index: 7, term: 6, command: { op: 'NOOP' } }, { index: 8, term: 6, command: { op: 'NOOP' } }],
+        leaderCommit: 8,
+      },
+      shard: 4,
+      index: 8,
+      term: 6,
+    },
+    {
+      message: {
+        type: 'appendEntries',
+        groupId: '5',
+        term: 7,
+        leaderId: 'n1',
+        prevLogIndex: 3,
+        prevLogTerm: 1,
+        entries: [],
+        leaderCommit: 3,
+      },
+      shard: 5,
+      index: 3,
+      term: 7,
+    },
+    {
+      message: { type: 'appendEntriesReply', term: 8, success: true, matchIndex: 12 },
+      shard: 0,
+      index: 12,
+      term: 8,
+    },
+    {
+      message: {
+        type: 'installSnapshot',
+        groupId: '6',
+        term: 9,
+        leaderId: 'n1',
+        snapshotIndex: 21,
+        snapshotTerm: 8,
+        offset: 0,
+        total: 1,
+        digest: 'd',
+        data: '',
+        done: true,
+      },
+      shard: 6,
+      index: 21,
+      term: 9,
+    },
+    { message: { type: 'requestVoteReply', term: 10, granted: true }, shard: 0, index: 0, term: 10 },
+    { message: { type: 'rpcError', code: 'E_X', detail: 'x' }, shard: 0, index: 0, term: 0 },
+    {
+      message: { type: 'requestVote', groupId: 'not-numeric', term: 1, candidateId: 'n1', lastLogIndex: 0, lastLogTerm: 0 },
+      shard: 0,
+      index: 0,
+      term: 1,
+    },
+    {
+      message: { type: 'requestVote', groupId: '4294967296', term: 1, candidateId: 'n1', lastLogIndex: 0, lastLogTerm: 0 },
+      shard: 0,
+      index: 0,
+      term: 1,
+    },
+  ];
+  for (const item of cases) {
+    const decoded = new ClusterFrameDecoder().pushFrames(encodeClusterFrame(envelope(item.message)));
+    assert.equal(decoded[0]?.header.shardId, item.shard);
+    assert.equal(decoded[0]?.header.index, BigInt(item.index));
+    assert.equal(decoded[0]?.header.term, BigInt(item.term));
+  }
+});
+
+test('cluster frame rejects malformed header fields, overrides and non-frame input', () => {
+  const valid = Buffer.from(JSON.stringify(envelope({ type: 'rpcError', code: 'E_X', detail: 'x' })), 'utf8');
+  assert.throws(
+    () => new ClusterFrameDecoder().push(rawFrame(valid, { magic: 'XXXX' })),
+    (error: unknown) => error instanceof ClusterFrameError && /magic mismatch/.test(error.message),
+  );
+  assert.throws(
+    () => new ClusterFrameDecoder().push(rawFrame(valid, { layout: 2 })),
+    (error: unknown) => error instanceof ClusterFrameError && /unsupported cluster frame layout 2/.test(error.message),
+  );
+  assert.throws(
+    () => encodeClusterFrame(envelope({ type: 'requestVote', groupId: '1', term: 1, candidateId: 'n1', lastLogIndex: 0, lastLogTerm: 0 }), { layout: 2 }),
+    (error: unknown) => error instanceof ClusterFrameError && /unsupported cluster frame layout 2/.test(error.message),
+  );
+  const groupPayload = Buffer.from(
+    JSON.stringify(envelope({ type: 'requestVote', groupId: '1', term: 1, candidateId: 'n1', lastLogIndex: 0, lastLogTerm: 0 })),
+    'utf8',
+  );
+  assert.throws(
+    () => new ClusterFrameDecoder().push(rawFrame(groupPayload, { shardId: 2, term: 1n })),
+    (error: unknown) => error instanceof ClusterFrameError && /shardId does not match/.test(error.message),
+  );
+  const sample = envelope({ type: 'requestVoteReply', term: 1, granted: true });
+  for (const metadata of [
+    { shardId: -1 },
+    { shardId: 0x1_0000_0000 },
+    { index: -1 },
+    { index: Number.MAX_SAFE_INTEGER + 1 },
+    { index: -1n },
+    { index: 0x1_0000_0000_0000_0000n },
+    { term: -1 },
+    { term: 0x1_0000_0000_0000_0000n },
+  ]) {
+    assert.throws(
+      () => encodeClusterFrame(sample, metadata),
+      (error: unknown) => error instanceof ClusterFrameError,
+    );
+  }
+  const malformedFrame = encodeClusterFrame({ ...sample, message: null } as unknown as ClusterEnvelope);
+  assert.throws(
+    () => new ClusterFrameDecoder().push(malformedFrame),
+    (error: unknown) => error instanceof ClusterFrameError && /envelope is malformed/.test(error.message),
   );
 });
 

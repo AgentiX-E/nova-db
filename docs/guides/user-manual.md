@@ -851,9 +851,10 @@ If no leader is known or a quorum cannot be reached, writes answer `503 E_NO_QUO
 `readindex`/unconfirmed-lease reads answer `503 E_QUORUM_UNCONFIRMED`. Partitions are
 injected per `(groupId, nodeId)` in both directions; a node that cannot reach a majority
 marks its group status `partitioned`. Group metadata is persisted atomically per group, the
-TCP frame protocol uses a 4-byte length, a 4-byte CRC32 and a versioned JSON envelope with
-a 16 MiB cap, and snapshots transfer in chunks (8 MiB default) with offset and digest
-validation. This profile is one cluster: cross-group atomic coordination is not enabled, and
+TCP frame protocol uses a 4-byte big-endian length prefix, the frozen 30-byte `SCDB`
+header (`magic`, `layout`, `shardId`, `u64 index`, `u64 term`, CRC32) and a versioned JSON
+envelope with a 16 MiB payload cap, and snapshots transfer in chunks (8 MiB default) with
+offset and digest validation. This profile is one cluster: cross-group atomic coordination is not enabled, and
 cluster groups do not yet replace the single-node table/job/tenancy data plane. When a
 federation block is configured, the node adds the federation capability and control routes
 described in section 9.2, and a `mirror` role refuses local writes.

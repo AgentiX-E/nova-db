@@ -80,16 +80,22 @@ than returning partial data.
 
 ### 3.4 Single-cluster Multi-Raft runtime
 
-The cluster runtime in `@agentix-e/novadb-node` realizes one cluster as a set of consensus
-groups. A group is identified by a numeric id (`1..1024`); applications map keys to groups
+The cluster runtime realizes one cluster as a set of consensus groups. The target package
+boundary is `@agentix-e/novadb-cluster` over `@agentix-e/db-cluster`; until the package
+extraction in [design-conformance.md](design-conformance.md) lands, the implementation is
+hosted under `packages/node/src/cluster` and records that deviation as open P0 debt. A group is identified by a numeric id (`1..1024`); applications map keys to groups
 deterministically with the exported FNV-1a helper, while every cluster HTTP route names its
 group explicitly. Each process hosts every group and connects the same peers over a real TCP
 transport.
 
-- **Wire protocol.** Frames are a 4-byte big-endian payload length, a 4-byte CRC32 and a
-  UTF-8 JSON envelope `{version: 1, from, rpcId, message}` with a 16 MiB maximum. Requests
-  are multiplexed per peer by `rpcId`; malformed frames destroy the offending connection and
-  fail pending calls with a named transport code.
+- **Wire protocol.** Frames start with a 4-byte big-endian length prefix covering the
+  30-byte header and payload, followed by the frozen header `magic 'SCDB' (4) | layout u16 |
+  shardId u32 | index u64 | term u64 | CRC32 u32` and the UTF-8 JSON envelope
+  `{version: 1, from, rpcId, message}` with a 16 MiB payload maximum. Validation runs in
+  the order length, magic, layout, shard, CRC32; the header term is preserved and not
+  interpreted by the frame parser, and a shard id that disagrees with the envelope group id
+  is rejected. Requests are multiplexed per peer by `rpcId`; malformed frames destroy the
+  offending connection and fail pending calls with a named transport code.
 - **Durability and determinism.** Every group persists term, vote, commit index, log suffix
   and snapshot atomically (`write - fsync - rename - directory fsync`). The state machine
   applies `SET`, `DELETE`, `CAS` and `NOOP` commands purely from the log prefix, records
@@ -114,7 +120,12 @@ transport.
 
 ### 3.5 Multi-cluster federation runtime
 
-A second federation layer links independent single-cluster runtimes. A cluster declares a
+A second federation layer links independent single-cluster runtimes. The target package is
+`@agentix-e/novadb-federation` over `@agentix-e/db-federation`, and the target topology is
+per-DC independent Raft groups exchanging immutable object references with dual
+deduplication on `(origin, lsn)` and `(dc, uri, watermark)`. The current in-package
+home-to-mirror runtime is a non-conforming prototype recorded in
+[design-conformance.md](design-conformance.md); it is not the final federation contract. A cluster declares a
 `federation` block with a `clusterId`, a dedicated bearer `authToken`, a `role` (`home` or
 `mirror`), optional outbound `peers`, an `allow` list of admitted origins, a request
 `timeoutMs`, a per-origin sliding-window `quotaPerMinute`, `maxAttempts`, dispatch and
