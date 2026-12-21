@@ -201,7 +201,10 @@ connection after the fatal response. Every rejection reports `engineWriteDelta =
   (`SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, `3B001`, `25P01`) and `SET TRANSACTION`/
   `SET SESSION CHARACTERISTICS AS TRANSACTION` follow the same state machine: a rollback
   to a savepoint restores a failed block to `T`, and `SET TRANSACTION ISOLATION LEVEL`
-  after a query answers `25001`.
+  after a query answers `25001`. `COPY (query) TO STDOUT` streams the full paginated result
+  set as `CopyOutResponse`/`CopyData`/`CopyDone` in text or CSV format with `HEADER`,
+  `DELIMITER`, `NULL`, `QUOTE` and `ESCAPE` options; `COPY ... FROM`, table and binary forms
+  are refused explicitly.
 - **Session state.** `SET`/`RESET` and leading `/*+ ... */` hints map whitelisted
   `novadb.*` variables (freshness, as_of/manifest_id, max_stale_ms, requested_watermark,
   scope, tenant, table, api) to request fields; unknown variables produce a warning notice
@@ -214,8 +217,8 @@ connection after the fatal response. Every rejection reports `engineWriteDelta =
   for `CancelRequest`; cancellation is observed before the next statement or execution.
   `OAUTHBEARER`, the delegated `pg_hba` methods (`gss`, `sspi`, `ident`, `peer`, `ldap`,
   `radius`, `pam`, `bsd`), the `clientcert`/`map`/`include` options, direct TLS negotiation
-  without `SSLRequest`, `COPY`, `SET TRANSACTION SNAPSHOT` and non-`READ COMMITTED`
-  isolation levels remain unimplemented and are refused explicitly.
+  without `SSLRequest`, `COPY ... FROM`, table or binary `COPY`, `SET TRANSACTION SNAPSHOT`
+  and non-`READ COMMITTED` isolation levels remain unimplemented and are refused explicitly.
 
 ## 4. Data model
 
@@ -237,10 +240,11 @@ subset, a read-only SPARQL 1.1 SELECT profile over tenant-scoped ontology graphs
 `owl2rl` or `owl2el` saturation, disjointness detection and closed node-shape validation),
 and local four-metric vector `nearest` search. The SPARQL evaluator is a total, side-effect-free
 algebra over immutable bindings: BGP joins, `OPTIONAL`, `UNION`, `MINUS` (disjoint-domain set
-difference), `VALUES` inline tables, `BIND` value expressions with SPARQL built-ins, aggregates,
-subqueries and forward or inverse property paths that share one step budget and poison-graph
-guard; federated `SERVICE` slices are fetched before evaluation and injected as frozen data so
-evaluation stays network-free and deterministic. SPARQL `SERVICE [SILENT] <IRI> { ... }`
+difference), `VALUES` inline tables, `BIND` value expressions with SPARQL built-ins,
+`IN`/`NOT IN`, `EXISTS`/`NOT EXISTS`, aggregates, subqueries, `DISTINCT`/`REDUCED`,
+`ORDER BY`, `LIMIT`/`OFFSET`, `ASK` and forward, inverse or negated property paths that share
+one step budget and poison-graph guard; federated `SERVICE` slices are fetched before
+evaluation and injected as frozen data so evaluation stays network-free and deterministic. SPARQL `SERVICE [SILENT] <IRI> { ... }`
 federation fetches each referenced endpoint once through the `federation` allowlist under a
 sliding one-minute quota, per-fetch timeout and `maxPathNodes` payload guard, requires an
 ETag snapshot anchor, and hands the evaluator a frozen immutable solution slice keyed by
@@ -249,7 +253,7 @@ request so the deterministic evaluator performs no I/O of its own; response anch
 outbound request carries no local watermark, manifest or epoch metadata. Federated responses
 set `federated: true`, `verdict: UNVERIFIED` and explicit `boundary.uncovered` notes, and
 `SERVICE SILENT` failures are rewritten to `FEDERATED_SILENT_REJECTED` instead of silent
-empty results. Updates, `OFFSET`, variable service endpoints and online or frozen OWL 2 DL
+empty results. Updates, variable service endpoints and online or frozen OWL 2 DL
 reasoning are refused by name rather than approximated.
 
 ## 5. Tenancy and governance

@@ -3,6 +3,7 @@ import { chainDigest } from '@agentix-e/db-node/audit';
 import { canonicalJson, envelope } from '../envelope.ts';
 import type { Engine } from '../store/engine.ts';
 import { sqlColumnsFor, sqlTableFor, type QueryExecution } from '../store/query.ts';
+import { formatCopyOutput, parseCopyStatement, type CopyStatement } from './copy.ts';
 import { asPgError, pgError } from './errors.ts';
 import { matchHba } from './hba.ts';
 import {
@@ -16,6 +17,9 @@ import {
   bindComplete,
   closeComplete,
   commandComplete,
+  copyData,
+  copyDone,
+  copyOutResponse,
   dataRow,
   emptyQueryResponse,
   errorResponse,
@@ -105,7 +109,6 @@ const WRITE_KEYWORDS: readonly string[] = [
 ];
 const UNSUPPORTED_KEYWORDS: readonly string[] = [
   'WITH',
-  'COPY',
   'LISTEN',
   'NOTIFY',
   'UNLISTEN',
@@ -1009,6 +1012,12 @@ export class PgSession {
       this.#send(readyForQuery(this.#readyStatus()));
       return;
     }
+    const copy = parseCopyStatement(normalized);
+    if (copy !== null) {
+      this.#executeCopy(copy, hints);
+      this.#send(readyForQuery(this.#readyStatus()));
+      return;
+    }
     classifyReadOnlyStatement(normalized);
     const vars = this.#varsWithHints(hints);
     if (this.#txState === 'active') this.#querySeen = true;
@@ -1057,10 +1066,12 @@ export class PgSession {
     text: string,
     vars: ReadonlyMap<string, SessionVarValue>,
     params: Record<string, JsonValue> | undefined,
+    cursor?: string,
   ): Record<string, unknown> {
     const table = sqlTableFor(text);
     if (table === null) throw pgError('0A000', 'statement must be SELECT ... FROM <table>');
     const body: Record<string, unknown> = { lang: 'sql', text, tables: [table] };
+    if (cursor !== undefined) body.cursor = cursor;
     const freshness = vars.get('novadb.freshness');
     const manifestVar = vars.get('novadb.manifest_id');
     const asOf = vars.get('novadb.as_of');
@@ -1101,9 +1112,10 @@ export class PgSession {
     text: string,
     vars: ReadonlyMap<string, SessionVarValue>,
     params: Record<string, JsonValue> | undefined,
+    cursor?: string,
   ): QueryExecution {
     const user = this.#user!;
-    const body = this.#buildQueryBody(text, vars, params);
+    const body = this.#buildQueryBody(text, vars, params, cursor);
     this.#engine.authorizeDataPlane(user.tenant, user.name, 'novadb.query:execute');
     return this.#engine.query(body, user.tenant);
   }
@@ -1131,6 +1143,29 @@ export class PgSession {
       message: 'novadb.envelope',
       detail: JSON.stringify(this.#envelopeFor(outcome)),
     });
+  }
+
+  #executeCopy(copy: CopyStatement, hints: readonly SessionHint[]): void {
+    const vars = this.#varsWithHints(hints);
+    if (this.#txState === 'active') this.#querySeen = true;
+    let outcome = this.#runQuery(copy.query, vars, undefined);
+    const rows: JsonValue[] = [...(outcome.results.rows as readonly JsonValue[])];
+    let cursor = outcome.results.nextCursor;
+    while (cursor !== null) {
+      outcome = this.#runQuery(copy.query, vars, undefined, cursor);
+      rows.push(...(outcome.results.rows as readonly JsonValue[]));
+      cursor = outcome.results.nextCursor;
+    }
+    const shape = inferColumns(rows, sqlColumnsFor(copy.query));
+    const lines = formatCopyOutput(
+      shape.columns.map((column) => column.name),
+      rows.map((row) => rowTextValues(shape, row)),
+      copy.options,
+    );
+    const frames: Buffer[] = [copyOutResponse(shape.columns.map(() => 0))];
+    for (const line of lines) frames.push(copyData(line));
+    frames.push(copyDone(), this.#envelopeNotice(outcome), commandComplete(`COPY ${rows.length}`));
+    this.#send(Buffer.concat(frames));
   }
 
   #sendSelectResult(outcome: QueryExecution, text: string): void {
@@ -1194,6 +1229,9 @@ export class PgSession {
     }
     if (parseSessionCommand(normalized) !== null) {
       throw pgError('0A000', 'session commands are only accepted in the simple query protocol');
+    }
+    if (parseCopyStatement(normalized) !== null) {
+      throw pgError('0A000', 'COPY is only accepted in the simple query protocol');
     }
     classifyReadOnlyStatement(normalized);
     if (sqlTableFor(normalized) === null) {

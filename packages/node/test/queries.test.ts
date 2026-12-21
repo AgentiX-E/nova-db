@@ -153,8 +153,13 @@ test('SQL subset evaluates projections, filters, aggregates and named rejections
       'AGGREGATE',
       'PROPERTY_PATH',
       'INVERSE_PATH',
+      'NEGATED_PROPERTY_SET',
       'SUBQUERY',
       'SERVICE',
+      'DISTINCT',
+      'ORDER_BY',
+      'SLICE',
+      'ASK',
     ]);
     assert.equal(asRecord(asRecord(basic.json).checks).readBarrier, 'READ_INDEX');
     const repeat = await call(ts.base, 'POST', '/queries', {

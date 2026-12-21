@@ -351,8 +351,13 @@ test('SPARQL local algebra evaluates BGP, OPTIONAL, UNION, FILTER, aggregates, p
       'AGGREGATE',
       'PROPERTY_PATH',
       'INVERSE_PATH',
+      'NEGATED_PROPERTY_SET',
       'SUBQUERY',
       'SERVICE',
+      'DISTINCT',
+      'ORDER_BY',
+      'SLICE',
+      'ASK',
     ]);
     const firstRow = asRecord((all.rows as unknown[])[0]);
     assert.deepEqual(Object.keys(firstRow).sort(), ['?n', '?s']);
@@ -689,7 +694,7 @@ test('SPARQL local algebra evaluates BGP, OPTIONAL, UNION, FILTER, aggregates, p
   }
 });
 
-test('SPARQL rejects invalid bodies, update statements, OFFSET, SERVICE and malformed queries by name', async () => {
+test('SPARQL rejects invalid bodies, update statements, SERVICE and malformed queries by name', async () => {
   const ts = await start();
   try {
     await loadOntology(ts, { ruleSetId: 'rs-1', encodingTag: 'nt', content: BASE_GRAPH });
@@ -727,8 +732,9 @@ test('SPARQL rejects invalid bodies, update statements, OFFSET, SERVICE and malf
       const problem = assertProblem(await sparql(ts, text), 422, 'WRITE_STATEMENT_REJECTED');
       assert.equal(problem.status, 422);
     }
-    const offset = assertProblem(await sparql(ts, 'SELECT ?s WHERE { ?s ?p ?o } OFFSET 5'), 422, 'SPARQL_OFFSET_FORBIDDEN');
-    assert.deepEqual(offset.context, { fallback: 'use nextCursor pagination' });
+    const offset = await sparql(ts, 'SELECT ?s WHERE { ?s ?p ?o } ORDER BY ?s OFFSET 1000000');
+    assert.equal(offset.status, 200);
+    assert.deepEqual(resultsOf(offset).rows, []);
     const service = assertProblem(
       await sparql(ts, 'SELECT ?s WHERE { ?s <urn:p> ?o . SERVICE <urn:x> { ?s <urn:p> ?o } }'),
       422,
@@ -764,7 +770,6 @@ test('SPARQL rejects invalid bodies, update statements, OFFSET, SERVICE and malf
       'SELECT (SUM(*) AS ?x) WHERE { ?s ?p ?o }',
       'SELECT (BOGUS(?s) AS ?x) WHERE { ?s ?p ?o }',
       'SELECT ( ?s AS ?x) WHERE { ?s ?p ?o }',
-      'SELECT ?s WHERE { ?s <urn:p> ?o } LIMIT 2',
       'PREFIX p <urn:x> SELECT ?s WHERE { ?s ?p ?o }',
       'PREFIX p: x SELECT ?s WHERE { ?s ?p ?o }',
       'SELECT ?s WHERE { ?s ex:name ?o }',

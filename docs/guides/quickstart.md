@@ -306,10 +306,11 @@ curl -s -X POST http://127.0.0.1:8080/queries \
 SPARQL supports BGP, `OPTIONAL`, `UNION`, `FILTER`, `BIND` with arithmetic, comparison,
 logical and SPARQL value functions (`STR`, `LANG`, `DATATYPE`, `STRLEN`, `UCASE`, `LCASE`,
 `CONCAT`, `IF`, `COALESCE`, `ISIRI`, `ISLITERAL`, `BOUND`, `REGEX`), inline `VALUES` data
-blocks (single and multi-variable, `UNDEF`), `MINUS`, aggregates with `GROUP BY`, forward and
-inverse property paths (`/`, `|`, `+`, `*`, `?`, `^`, parentheses), subqueries and
-`SERVICE` / `SERVICE SILENT` federation; `OFFSET` and update statements are refused with
-named 422 errors.
+blocks (single and multi-variable, `UNDEF`), `MINUS`, aggregates with `GROUP BY`, forward,
+inverse and negated property paths (`/`, `|`, `+`, `*`, `?`, `^`, `!`, parentheses),
+subqueries, `DISTINCT`/`REDUCED`, `ORDER BY`, `LIMIT`/`OFFSET`, `IN`/`NOT IN`,
+`EXISTS`/`NOT EXISTS`, predicate/object lists, `@lang` matching, `ASK`, and `SERVICE` /
+`SERVICE SILENT` federation; update statements are refused with named 422 errors.
 
 Remote `SERVICE` endpoints must be listed in the `federation` configuration block. Each
 fetch sends only `accept`, `authorization` (when `federation.authToken` is set),
@@ -440,10 +441,12 @@ and `RELEASE [SAVEPOINT] name` drops it; unknown names answer `3B001`, and savep
 `SET SESSION CHARACTERISTICS AS TRANSACTION` validates the same modes. Writes are refused
 with SQLSTATE `25006`, unsupported statements with `0A000`; each successful result is
 followed by a `NOTICE` whose message is `novadb.envelope` and whose detail is the same
-five-key envelope returned by HTTP. `OAUTHBEARER`, delegated `pg_hba` methods,
-`clientcert`/`map`/`include` options, direct TLS negotiation without `SSLRequest`, `COPY`,
-`SET TRANSACTION SNAPSHOT` and non-`READ COMMITTED` isolation levels are not implemented
-yet.
+five-key envelope returned by HTTP. `COPY (SELECT ...) TO STDOUT [WITH] (FORMAT csv,
+HEADER, ...)` streams query results in the simple protocol with real `CopyData` frames and a
+`COPY n` tag. `OAUTHBEARER`, delegated `pg_hba` methods, `clientcert`/`map`/`include`
+options, direct TLS negotiation without `SSLRequest`, `COPY ... FROM`, table or binary
+`COPY`, `SET TRANSACTION SNAPSHOT` and non-`READ COMMITTED` isolation levels are not
+implemented yet.
 
 ## Tenants and access
 

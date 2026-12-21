@@ -152,7 +152,6 @@ Errors use `application/problem+json`:
 | `E_MANIFEST_NOT_FOUND` | 404 | Frozen manifest id does not exist |
 | `E_SEMANTIC_UNSUPPORTED` | 422 | Language, operator or vector intent outside the core profile (including SPARQL `SERVICE ?var` endpoints) |
 | `SPARQL_PARSE_ERROR` | 422 | Malformed SPARQL text, term, escape, prefix or projection; `context` carries `expected` and `got` |
-| `SPARQL_OFFSET_FORBIDDEN` | 422 | `OFFSET` in SPARQL; use cursor pagination (`context.fallback`) |
 | `SPARQL_PATH_BUDGET_EXCEEDED` | 422 | Property path exceeded `maxPathSteps`; `context` carries `budget` and `steps` |
 | `SERVICE_IRI_NOT_ALLOWED` | 422 | SPARQL `SERVICE` endpoint is malformed or not in `federation.allow`; `context.allowKey` is the endpoint IRI |
 | `SERVICE_UNAUTHORIZED` | 400 | Remote SPARQL endpoint answered 401; `context.reason` explains the refusal |
@@ -181,8 +180,6 @@ Errors use `application/problem+json`:
   `nextCursor` and a `Link: <...>; rel="next"` header. Cursors are bound to an epoch; after
   an epoch change a stale cursor fails with `409 EPOCH_FENCED` rather than silently
   re-routing.
-- **Offset.** `OFFSET` in full algebraic queries is always refused (`SPARQL_OFFSET_FORBIDDEN`)
-  because it requires full materialization.
 - **Rate limiting.** Per-table ledgers account for `rcu`, `wcu`, `evaluatedItems`,
   `returnedItems`, `evaluatedBytes`, and `tier`. The single-node gateway also enforces a
   per-(tenant, principal) fixed-window request limit configured by
@@ -240,7 +237,7 @@ curl -sS -X POST https://novadb.example/queries \
 The single-node core evaluates a strict SQL subset — `SELECT *`, column lists, `COUNT(*)`,
 a conjunction of `field op literal` predicates (`=`, `!=`, `<`, `<=`, `>`, `>=`, literals or
 `$name` parameters), and `LIMIT`. Cypher accepts `MATCH (n) [WHERE ...] RETURN n|* [LIMIT k]`.
-`lang: "sparql"` evaluates a read-only SPARQL 1.1 SELECT profile over the ontology graphs of
+`lang: "sparql"` evaluates a read-only SPARQL 1.1 query profile over the ontology graphs of
 the tenant (all loaded rule sets, or one via `ruleSetId`): basic graph patterns with `PREFIX`,
 `a`, typed literals `"..."^^<iri>`, language tags and signed numeric literals; `OPTIONAL`;
 `{ ... } UNION { ... }`; `FILTER`; `BIND (<value expression> AS ?var)` where the variable is
@@ -252,16 +249,24 @@ an unbound result), comparison (`=`, `!=`, `<`, `<=`, `>`, `>=`), logical `&&`/`
 `VALUES (?a ?b) { (...) ... }` with `UNDEF`, arity checks and empty tables; `MINUS` with the
 SPARQL disjoint-domain rule (a solution is removed only when it is compatible with a right
 solution and shares at least one variable); aggregate projection (`COUNT`, `SUM`, `AVG`,
-`MIN`, `MAX` with `GROUP BY`); forward and inverse property paths (`/`, `|`, `+`, `*`, `?`,
-`^`, parentheses, where `^` inverts sequences, alternatives and modifiers and traverses
-incoming edges under the same step and poison-node budgets); and braced subqueries
-(`{ SELECT ... }`). A `.` may separate any two group elements. `OFFSET` is refused with
-`422 SPARQL_OFFSET_FORBIDDEN`; update statements with `422 WRITE_STATEMENT_REJECTED`;
-`SERVICE ?var` variable endpoints with `422 E_SEMANTIC_UNSUPPORTED`. Path evaluation is
-bounded by `maxPathSteps` (default 256) and a 1024-node poison-graph guard, and every
-response echoes the operators exercised in `operators` plus the fixed twelve-entry
-`algebraCoverage` list (`BGP`, `OPTIONAL`, `UNION`, `FILTER`, `BIND`, `VALUES`, `MINUS`,
-`AGGREGATE`, `PROPERTY_PATH`, `INVERSE_PATH`, `SUBQUERY`, `SERVICE`).
+`MIN`, `MAX` with `GROUP BY`) and aggregate `ORDER BY` expressions restricted to grouped or
+projected variables; forward, inverse and negated property paths (`/`, `|`, `+`, `*`, `?`,
+`^`, `!` with forward/reverse property sets, parentheses, where `^` inverts sequences,
+alternatives, modifiers and negated sets and all forms share one step and poison-node
+budget); braced subqueries (`{ SELECT ... }`); `DISTINCT`/`REDUCED` deduplicated on the
+projection key; `ORDER BY` with multiple ascending/descending keys and SPARQL term order
+(unbound < IRI < literal, numeric literals by value, then lexical and serialized tie-breaks);
+`LIMIT`/`OFFSET` slices in either order at most once each; `IN`/`NOT IN` with SPARQL
+three-valued error propagation; correlated `EXISTS`/`NOT EXISTS` (with or without
+parentheses in `FILTER`); predicate/object lists (`;` and `,`, including repeated `;` and a
+trailing `;`); language-tagged literals matched by `@lang`; and `ASK [WHERE] { ... }`
+returning a single boolean row. A `.` may separate any two group elements. Update statements
+are refused with `422 WRITE_STATEMENT_REJECTED`; `SERVICE ?var` variable endpoints with
+`422 E_SEMANTIC_UNSUPPORTED`. Path evaluation is bounded by `maxPathSteps` (default 256) and
+a 1024-node poison-graph guard, and every response echoes the operators exercised in
+`operators` plus the fixed seventeen-entry `algebraCoverage` list (`BGP`, `OPTIONAL`, `UNION`,
+`FILTER`, `BIND`, `VALUES`, `MINUS`, `AGGREGATE`, `PROPERTY_PATH`, `INVERSE_PATH`,
+`NEGATED_PROPERTY_SET`, `SUBQUERY`, `SERVICE`, `DISTINCT`, `ORDER_BY`, `SLICE`, `ASK`).
 
 `SERVICE [SILENT] <IRI> { ... }` consults the `federation` configuration block. The endpoint
 IRI must match an entry of `federation.allow` exactly by `${origin}${pathname}`; fetches are
@@ -294,7 +299,7 @@ the equivalent text form `SELECT ... ORDER BY cosine(field, $param) DESC [LIMIT 
 cannot be combined, vector search cannot be combined with aggregate projection, and
 predicates in the text form filter candidates before scoring.
 
-The response carries `rows`, `total`, `nextCursor`/`hasMore`, `operators`, the fixed twelve
+The response carries `rows`, `total`, `nextCursor`/`hasMore`, `operators`, the fixed seventeen
 `algebraCoverage` entries, `snapshot`, `verdict`, `boundary.uncovered` and the watermark.
 `lang: "assess"` requires `ruleSetId`, accepts optional `shapeId`, `closureEpoch`, `profile`
 (`rdfs`, `owl2rl`, `owl2el`; default `owl2el`; `owl2dl` and `owl2dl-frozen` are refused by
@@ -636,8 +641,18 @@ Implemented protocol behavior:
 - **Read-only closure.** `SELECT ... FROM <table>` is accepted and translated to the same
   `POST /queries` request (including `$1`/`$N` positional parameters). `INSERT`, `UPDATE`,
   `DELETE`, `MERGE`, `CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `GRANT`, `REVOKE` and `CALL`
-  answer `25006`; `WITH`, `COPY`, `LISTEN`, `NOTIFY`, `EXPLAIN`, `PREPARE`, `VALUES` and
+  answer `25006`; `WITH`, `LISTEN`, `NOTIFY`, `EXPLAIN`, `PREPARE`, `VALUES` and
   other unsupported forms answer `0A000`; unknown statements answer `42601`.
+- **COPY out.** `COPY (query) TO STDOUT [WITH] (options...)` streams a read-only query result
+  in the simple query protocol with real `CopyOutResponse`/`CopyData`/`CopyDone` frames,
+  a `COPY n` command tag and the usual envelope notice. Formats are `text` (default tab
+  delimiter, `\N` null, backslash escapes) and `csv` (default comma, `"` quote, empty null,
+  RFC 4180 quoting); `HEADER`, `DELIMITER`, `NULL`, `QUOTE` and `ESCAPE` are supported, with
+  CSV-only restrictions, duplicate/unknown options refused (`42601`) and conflicting or
+  malformed values refused (`22023`/`0A000`). Results paginate through the query engine to
+  the final cursor rather than truncating at the default page size. `COPY ... FROM`,
+  `COPY <table> ...`, binary format and extended-protocol `Parse` of `COPY` answer `25006` or
+  `0A000` as appropriate.
 - **Read-only transactions.** `BEGIN`/`START TRANSACTION` open a block and
   `COMMIT`/`END`/`ROLLBACK`/`ABORT` close it in both simple and extended protocols, with
   `CommandComplete` tags `BEGIN`, `START TRANSACTION`, `COMMIT` and `ROLLBACK`. Modes
@@ -669,9 +684,9 @@ Implemented protocol behavior:
 
 Not implemented yet: `OAUTHBEARER`, `password`/`md5` and the delegated
 `gss`/`sspi`/`ident`/`peer`/`ldap`/`radius`/`pam`/`bsd` authentication methods, `pg_hba`
-options `clientcert`/`map`/`include`, direct TLS negotiation without `SSLRequest`, `COPY`
-streaming and `SET TRANSACTION SNAPSHOT`. Those inputs receive an explicit refusal rather
-than silent degradation.
+options `clientcert`/`map`/`include`, direct TLS negotiation without `SSLRequest`,
+`COPY ... FROM`, table or binary `COPY` and `SET TRANSACTION SNAPSHOT`. Those inputs receive
+an explicit refusal rather than silent degradation.
 
 ## 10. Compatibility notes
 

@@ -328,6 +328,27 @@ export function rowDescription(columns: readonly ColumnSpec[]): Buffer {
   return frame('T', Buffer.concat(parts));
 }
 
+/**
+ * Start a COPY ... TO STDOUT stream. The overall format byte and every
+ * per-column format code are zero (text); COPY never uses binary here.
+ */
+export function copyOutResponse(columnFormats: readonly number[]): Buffer {
+  const payload = Buffer.allocUnsafe(3 + columnFormats.length * 2);
+  payload.writeUInt8(0, 0);
+  payload.writeInt16BE(columnFormats.length, 1);
+  columnFormats.forEach((code, index) => payload.writeInt16BE(code, 3 + index * 2));
+  return frame('H', payload);
+}
+
+/** One CopyData message carrying a single formatted row (newline included). */
+export function copyData(text: string): Buffer {
+  return frame('d', Buffer.from(text, 'utf8'));
+}
+
+export function copyDone(): Buffer {
+  return frame('c', Buffer.alloc(0));
+}
+
 export function dataRow(values: readonly (string | null)[]): Buffer {
   const parts: Buffer[] = [];
   const count = Buffer.allocUnsafe(2);
