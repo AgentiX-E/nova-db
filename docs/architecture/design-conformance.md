@@ -37,21 +37,48 @@ reading the repositories and the documentation set.
   `2^32 + 9` index value, term preservation, every derivable Raft message shape, and named
   rejection of malformed length, magic, layout, shard, CRC, JSON and envelope values.
 
+## D-N8b corrections (package boundary and base-dependency restoration)
+
+The first P0 item is closed; the runtime replacement items are not.
+
+- `packages/cluster` (`@agentix-e/novadb-cluster`) and `packages/federation`
+  (`@agentix-e/novadb-federation`) exist as workspace packages. `packages/node` no longer
+  contains or exports the cluster and federation runtime; `@agentix-e/novadb-node` depends on
+  `@agentix-e/db-node@3.0.0` only.
+- Dependency edges follow the frozen chain: `novadb-cluster` depends on the npm-registered
+  `@agentix-e/db-cluster@3.0.0` and lower delivery packages, and `novadb-federation` depends
+  on the npm-registered `@agentix-e/db-federation@3.0.0` and `@agentix-e/novadb-cluster`.
+  `packages/cluster/test/package-boundaries.test.ts` scans declarations and source imports to
+  refuse upward edges and to prove each package reaches its mapped base package.
+- The cluster layer defines the federation extension port (`src/extension.ts`): the cluster
+  hosts routes, auth hook, applied-entry hook, read-only role, summary, lifecycle and host
+  capabilities through an injected `ClusterFederationFactory`. The federation package supplies
+  `createFederationExtension(config)`; the cluster never imports federation. The
+  `novadb-cluster` CLI runs a plain cluster and the `novadb-federation` CLI attaches the
+  federation extension.
+- Runtime base usage is real and tested: cluster frame CRC32 is computed by
+  `db-cluster`'s `crc32.unsigned`, and the federation duplicate fast path uses
+  `db-federation`'s `DedupRing` while the durable inbox ledger remains authoritative.
+- Verified by 360 real tests, 60 source files at or above 95 percent in all four coverage
+  dimensions (51 at 100 percent), lint clean across 136 modules, and the documentation gate.
+  Cost is CNY 0 (local processes, no external model calls).
+
 ## Remaining remediation sequence
 
-1. **P0 package and base-dependency restoration.** Extract `packages/cluster` and
-   `packages/federation`; make `@agentix-e/novadb-cluster` depend on
-   `@agentix-e/db-cluster@3.0.0` and `@agentix-e/novadb-federation` depend on
-   `@agentix-e/db-federation@3.0.0`; remove cluster and federation exports from the node
-   package entry; enforce the one-way chain in tests.
-2. **P0 cluster runtime replacement.** Replace the in-package Raft, storage, transport and
-   snapshot runtime with adapters over the base cluster package, keeping authority
+1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
+   base packages are npm dependencies with real runtime imports, node no longer exports the
+   upper runtimes, and the one-way chain is enforced by tests.
+2. **P0 cluster runtime replacement — OPEN.** Replace the in-package Raft, storage, transport
+   and snapshot runtime with adapters over the base cluster package, keeping authority
    boundaries, fencing, read proof and idempotency semantics in the NovaDB layer, and
    connect consensus groups to the same committed-log data plane used by the node package.
-3. **P0 federation contract replacement.** Replace the home/mirror prototype with the
+   Until this lands, the cluster runtime is still a package-local implementation that only
+   reuses `db-cluster` helpers.
+3. **P0 federation contract replacement — OPEN.** Replace the home/mirror prototype with the
    design contract: per-DC independent groups, immutable reference envelopes, dual
    deduplication, durable outbox and inbox, anti-entropy over missing deltas, mTLS transport
-   and explicit refusal of cross-DC fan-out sums.
+   and explicit refusal of cross-DC fan-out sums. Until this lands, the federation runtime is
+   still a non-conforming one-way prototype that only reuses `db-federation` helpers.
 4. **P1 transport and topology evidence.** mTLS on cluster and federation transports, a
    real multi-process active-active topology test, fault injection against real processes,
    and published evidence per the evaluation protocol.

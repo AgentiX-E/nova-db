@@ -80,13 +80,15 @@ than returning partial data.
 
 ### 3.4 Single-cluster Multi-Raft runtime
 
-The cluster runtime realizes one cluster as a set of consensus groups. The target package
-boundary is `@agentix-e/novadb-cluster` over `@agentix-e/db-cluster`; until the package
-extraction in [design-conformance.md](design-conformance.md) lands, the implementation is
-hosted under `packages/node/src/cluster` and records that deviation as open P0 debt. A group is identified by a numeric id (`1..1024`); applications map keys to groups
-deterministically with the exported FNV-1a helper, while every cluster HTTP route names its
-group explicitly. Each process hosts every group and connects the same peers over a real TCP
-transport.
+The cluster runtime realizes one cluster as a set of consensus groups. It is delivered by
+`@agentix-e/novadb-cluster` in `packages/cluster` over the npm-installed
+`@agentix-e/db-cluster@3.0.0`; the package boundary, the one-way dependency chain and the wire
+CRC32 helper from the base package are in place (D-N8b), while replacing the remaining
+in-package Raft/storage/transport runtime with accelerated base primitives is still open P0-2
+debt recorded in [design-conformance.md](design-conformance.md). A group is identified by a
+numeric id (`1..1024`); applications map keys to groups deterministically with the exported
+FNV-1a helper, while every cluster HTTP route names its group explicitly. Each process hosts
+every group and connects the same peers over a real TCP transport.
 
 - **Wire protocol.** Frames start with a 4-byte big-endian length prefix covering the
   30-byte header and payload, followed by the frozen header `magic 'SCDB' (4) | layout u16 |
@@ -120,16 +122,20 @@ transport.
 
 ### 3.5 Multi-cluster federation runtime
 
-A second federation layer links independent single-cluster runtimes. The target package is
-`@agentix-e/novadb-federation` over `@agentix-e/db-federation`, and the target topology is
-per-DC independent Raft groups exchanging immutable object references with dual
-deduplication on `(origin, lsn)` and `(dc, uri, watermark)`. The current in-package
-home-to-mirror runtime is a non-conforming prototype recorded in
-[design-conformance.md](design-conformance.md); it is not the final federation contract. A cluster declares a
-`federation` block with a `clusterId`, a dedicated bearer `authToken`, a `role` (`home` or
-`mirror`), optional outbound `peers`, an `allow` list of admitted origins, a request
-`timeoutMs`, a per-origin sliding-window `quotaPerMinute`, `maxAttempts`, dispatch and
-anti-entropy intervals, a Merkle `buckets` count and a dispatch `batchSize`.
+A second federation layer links independent single-cluster runtimes. It is delivered by
+`@agentix-e/novadb-federation` in `packages/federation` over the npm-installed
+`@agentix-e/db-federation@3.0.0`; the federation package injects its runtime factory into the
+cluster through the cluster-owned extension port, so the cluster never imports upward. The
+target topology is per-DC independent Raft groups exchanging immutable object references with
+dual deduplication on `(origin, lsn)` and `(dc, uri, watermark)`. The current home-to-mirror
+runtime is still a non-conforming prototype recorded in
+[design-conformance.md](design-conformance.md) (its duplicate fast path uses the base
+`DedupRing`); it is not the final federation contract. A cluster declares a `federation` block
+with a `clusterId`, a dedicated bearer `authToken`, a `role` (`home` or `mirror`), optional
+outbound `peers`, an `allow` list of admitted origins, a request `timeoutMs`, a per-origin
+sliding-window `quotaPerMinute`, `maxAttempts`, dispatch and anti-entropy intervals, a Merkle
+`buckets` count and a dispatch `batchSize`; the `novadb-federation` CLI wires it via
+`createFederationExtension` while `novadb-cluster` hosts a plain single cluster.
 
 - **Immutable reference envelopes.** Every committed log entry becomes a content-addressed
   envelope `{protocol: 1, kind, origin, groupId, version, term, fencingToken, op, key,

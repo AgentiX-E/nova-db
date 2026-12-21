@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { crc32 } from '../src/store/wal.ts';
+import { crc32 } from '@agentix-e/novadb-node';
+import { crc32 as upstreamCrc32 } from '@agentix-e/db-cluster';
 import {
   CLUSTER_FRAME_HEADER_BYTES,
   CLUSTER_FRAME_LAYOUT_V1,
@@ -15,7 +16,7 @@ import {
   encodeClusterFrame,
   type ClusterEnvelope,
   type ClusterMessage,
-} from '../src/cluster/protocol.ts';
+} from '../src/protocol.ts';
 import {
   ClusterStateError,
   StateStore,
@@ -27,7 +28,7 @@ import {
   serializeKvState,
   stateDigest,
   type PersistedGroupState,
-} from '../src/cluster/state.ts';
+} from '../src/state.ts';
 
 interface RawFrameOptions {
   readonly crc?: number;
@@ -481,4 +482,21 @@ test('persisted group state validates invariants and round-trips through the sto
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+
+test('encoded cluster frame header CRC32 equals the db-cluster base helper', () => {
+  const request = encodeClusterFrame({
+    version: CLUSTER_PROTOCOL_VERSION,
+    from: 'n1',
+    rpcId: 7,
+    message: { type: 'requestVoteReply', term: 2, granted: false },
+  });
+  const payload = JSON.stringify({
+    version: CLUSTER_PROTOCOL_VERSION,
+    from: 'n1',
+    rpcId: 7,
+    message: { type: 'requestVoteReply', term: 2, granted: false },
+  });
+  assert.equal(request.readUInt32BE(30), upstreamCrc32.unsigned(Buffer.from(payload, 'utf8')));
 });

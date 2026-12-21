@@ -1,69 +1,4 @@
 export {
-  ClusterNode,
-  forwardErrorFields,
-  groupForKey,
-  mapTransportCode,
-  parseClusterCommand,
-  parseClusterNodeConfig,
-  toNovaTransportError,
-  type ClusterNodeAddress,
-  type ClusterNodeConfig,
-} from './node.ts';
-export type { ResolvedNodeConfig } from './node.ts';
-export {
-  CLUSTER_SNAPSHOT_CHUNK_BYTES,
-  ClusterConfigError,
-  DEFAULT_RAFT_CONFIG,
-  RaftGroup,
-  parseFencingToken,
-  parseRaftConfig,
-  type RaftConfig,
-  type RaftGroupOptions,
-} from './raft.ts';
-export {
-  ClusterStateError,
-  StateStore,
-  applyToState,
-  cloneKvState,
-  emptyKvState,
-  parseKvState,
-  parsePersistedGroupState,
-  serializeKvState,
-  stateDigest,
-  type AppliedOutcome,
-  type KvState,
-  type PersistedGroupState,
-  type SnapshotData,
-  type StoredOutcome,
-} from './state.ts';
-export {
-  ClusterFrameDecoder,
-  ClusterFrameError,
-  CLUSTER_PROTOCOL_VERSION,
-  MAX_CLUSTER_FRAME_BYTES,
-  encodeClusterFrame,
-  type AppendEntriesMessage,
-  type AppendEntriesReply,
-  type ClusterEnvelope,
-  type ClusterMessage,
-  type ForwardCommandMessage,
-  type ForwardCommandReply,
-  type ForwardReadMessage,
-  type ForwardReadReply,
-  type InstallSnapshotMessage,
-  type InstallSnapshotReply,
-  type RaftLogEntry,
-  type RequestVoteMessage,
-  type RequestVoteReply,
-  type RpcErrorMessage,
-} from './protocol.ts';
-export {
-  ClusterTransport,
-  ClusterTransportError,
-  type ClusterTransportOptions,
-  type ClusterTransportPeer,
-} from './transport.ts';
-export {
   DEFAULT_FEDERATION_ANTI_ENTROPY_INTERVAL_MS,
   DEFAULT_FEDERATION_BATCH_SIZE,
   DEFAULT_FEDERATION_BUCKETS,
@@ -125,3 +60,4 @@ export {
   type FederationReconcileSummary,
   type FederationRuntimeOptions,
 } from './federation-runtime.ts';
+export { createFederationExtension } from './extension.ts';

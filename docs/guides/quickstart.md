@@ -209,13 +209,13 @@ to `mirror` clusters that accept only federation-managed writes. Both sides shar
 
 ```bash
 NOVADB_CLUSTER_AUTH_TOKEN=node-secret NOVADB_FEDERATION_AUTH_TOKEN=federation-secret \
-pnpm run start:cluster -- --node-id mirror-1 --data-dir ./mirror-1 \
+pnpm run start:federation -- --node-id mirror-1 --data-dir ./mirror-1 \
   --raft-port 7201 --http-port 8091 --groups 2 \
   --federation-cluster-id mirror --federation-role mirror \
   --federation-allow home
 
 NOVADB_CLUSTER_AUTH_TOKEN=node-secret NOVADB_FEDERATION_AUTH_TOKEN=federation-secret \
-pnpm run start:cluster -- --node-id home-1 --data-dir ./home-1 \
+pnpm run start:federation -- --node-id home-1 --data-dir ./home-1 \
   --raft-port 7200 --http-port 8090 --groups 2 \
   --federation-cluster-id home --federation-role home \
   --federation-peer mirror@http://127.0.0.1:8091 \
@@ -223,7 +223,9 @@ pnpm run start:cluster -- --node-id home-1 --data-dir ./home-1 \
   --federation-anti-entropy-ms 500
 ```
 
-Additional federation flags are `--federation-timeout-ms`,
+The federation-enabled process CLI is `novadb-federation` (env `NOVADB_FEDERATION_AUTH_TOKEN`
+is required); a plain `novadb-cluster` process accepts no federation flags and hosts a single
+cluster without the extension. Additional federation flags are `--federation-timeout-ms`,
 `--federation-quota-per-minute`, `--federation-max-attempts`, `--federation-batch-size`
 and `--federation-dispatch-ms`/`--federation-anti-entropy-ms`. Programmatic `FederationConfig`
 peers may carry their own `authToken`; the CLI applies the environment token to every link.

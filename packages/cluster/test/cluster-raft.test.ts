@@ -3,8 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chainDigest } from '@agentix-e/db-node/audit';
-import { NovaError } from '../src/errors.ts';
+import { NovaError, chainDigest } from '@agentix-e/novadb-node';
 import {
   CLUSTER_SNAPSHOT_CHUNK_BYTES,
   ClusterConfigError,
@@ -14,7 +13,7 @@ import {
   parseRaftConfig,
   type RaftConfig,
   type RaftGroupOptions,
-} from '../src/cluster/raft.ts';
+} from '../src/raft.ts';
 import {
   ClusterStateError,
   StateStore,
@@ -24,14 +23,14 @@ import {
   stateDigest,
   type KvState,
   type PersistedGroupState,
-} from '../src/cluster/state.ts';
+} from '../src/state.ts';
 import type {
   AppendEntriesMessage,
   ClusterMessage,
   InstallSnapshotMessage,
   RaftLogEntry,
   RequestVoteMessage,
-} from '../src/cluster/protocol.ts';
+} from '../src/protocol.ts';
 
 const TEST_CONFIG: Partial<RaftConfig> = {
   electionTimeoutMs: 100,

@@ -15,7 +15,7 @@ interface Spawned {
 }
 
 function spawnClusterCli(args: readonly string[], env: Record<string, string> = {}): Spawned {
-  const child = spawn(process.execPath, ['packages/node/bin/novadb-cluster.ts', ...args], {
+  const child = spawn(process.execPath, ['packages/cluster/bin/novadb-cluster.ts', ...args], {
     cwd: new URL('../../..', import.meta.url).pathname,
     env: { ...process.env, ...env },
   });

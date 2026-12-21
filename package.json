@@ -2,7 +2,7 @@
   "name": "nova-db",
   "version": "0.1.0",
   "private": true,
-  "description": "NovaDB — unified data and agent platform built on a single committed log",
+  "description": "NovaDB \u2014 unified data and agent platform built on a single committed log",
   "license": "Apache-2.0",
   "type": "module",
   "packageManager": "pnpm@12.16.1",
@@ -13,11 +13,12 @@
     "build": "tsc -b --pretty false",
     "typecheck": "tsc -b --pretty false",
     "lint": "node scripts/lint.mjs",
-    "test": "node --test --test-concurrency=2 --experimental-test-coverage=false packages/*/test/*.test.ts",
+    "test": "tsc -b --pretty false && node --test --test-concurrency=2 --experimental-test-coverage=false packages/*/test/*.test.ts",
     "coverage": "node scripts/coverage-gate.mjs",
     "verify": "npm run typecheck && npm run lint && npm run coverage",
     "start": "node packages/node/bin/novadb.ts",
-    "start:cluster": "node packages/node/bin/novadb-cluster.ts"
+    "start:cluster": "node packages/cluster/bin/novadb-cluster.ts",
+    "start:federation": "node packages/federation/bin/novadb-federation.ts"
   },
   "devDependencies": {
     "@ag-ui/client": "1.0.6",

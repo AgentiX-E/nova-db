@@ -8,7 +8,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { FederationConfig, FederationEnvelope } from '@agentix-e/novadb-specs';
-import { NovaError } from '../src/errors.ts';
+import { NovaError } from '@agentix-e/novadb-node';
 import {
   FederationConfigError,
   bucketForKey,
@@ -35,7 +35,7 @@ import {
   validateBucketKeysReply,
   validateIngestReply,
   valueDigest,
-} from '../src/cluster/federation.ts';
+} from '../src/federation.ts';
 import {
   FederationInboxStore,
   FederationOutboxStore,
@@ -44,11 +44,14 @@ import {
   emptyOutboxLinkState,
   parseInboxState,
   parseOutboxLinkState,
-} from '../src/cluster/federation-store.ts';
-import { ClusterNode, type ClusterNodeConfig } from '../src/cluster/node.ts';
-import type { RaftConfig } from '../src/cluster/raft.ts';
-import type { RaftLogEntry } from '../src/cluster/protocol.ts';
-import type { AppliedOutcome } from '../src/cluster/state.ts';
+} from '../src/federation-store.ts';
+import {
+  ClusterNode,
+  type AppliedOutcome,
+  type ClusterNodeConfig,
+  type RaftConfig,
+  type RaftLogEntry,
+} from '@agentix-e/novadb-cluster';
 
 interface Reply {
   readonly status: number;

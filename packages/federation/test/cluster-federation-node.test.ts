@@ -5,21 +5,35 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { FederationEnvelope } from '@agentix-e/novadb-specs';
-import { NovaError } from '../src/errors.ts';
+import type { FederationConfig, FederationEnvelope } from '@agentix-e/novadb-specs';
+import { NovaError } from '@agentix-e/novadb-node';
 import {
   bucketDigests,
   collectBucketKeys,
   createEntryEnvelope,
   createRepairEnvelope,
   envelopeId,
+  createFederationExtension,
   parseOutboxLinkState,
   valueDigest,
-} from '../src/cluster/index.ts';
-import { ClusterNode, type ClusterNodeConfig } from '../src/cluster/node.ts';
-import type { RaftConfig } from '../src/cluster/raft.ts';
-import type { RaftLogEntry } from '../src/cluster/protocol.ts';
-import type { AppliedOutcome } from '../src/cluster/state.ts';
+} from '../src/index.ts';
+import {
+  ClusterNode,
+  type AppliedOutcome,
+  type ClusterNodeConfig,
+  type RaftConfig,
+  type RaftLogEntry,
+} from '@agentix-e/novadb-cluster';
+
+type FedNodeConfig = Omit<ClusterNodeConfig, 'federation'> & { federation?: FederationConfig };
+
+function createNode(config: FedNodeConfig): ClusterNode {
+  const { federation, ...rest } = config;
+  return new ClusterNode({
+    ...rest,
+    ...(federation === undefined ? {} : { federation: createFederationExtension(federation) }),
+  });
+}
 
 interface Reply {
   readonly status: number;
@@ -159,7 +173,7 @@ async function startPair(options: PairOptions = {}): Promise<{
   const homeDir = tempDir('novadb-fed-home-');
   const homeFed = 'home-fed-secret';
   const mirrorFed = 'mirror-fed-secret';
-  const mirror = new ClusterNode({
+  const mirror = createNode({
     nodeId: 'm1',
     host: '127.0.0.1',
     raftPort: 0,
@@ -181,7 +195,7 @@ async function startPair(options: PairOptions = {}): Promise<{
     },
   });
   const mirrorAddress = await mirror.start();
-  const home = new ClusterNode({
+  const home = createNode({
     nodeId: 'h1',
     host: '127.0.0.1',
     raftPort: 0,
@@ -515,7 +529,7 @@ test('federation outbox and inbox survive restarts without replaying delivered e
   const homeDir = tempDir('novadb-fed-restart-home-');
   const homeFed = 'restart-home-fed';
   const mirrorFed = 'restart-mirror-fed';
-  const mirrorConfig: ClusterNodeConfig = {
+  const mirrorConfig: FedNodeConfig = {
     nodeId: 'm1',
     host: '127.0.0.1',
     raftPort: 0,
@@ -536,7 +550,7 @@ test('federation outbox and inbox survive restarts without replaying delivered e
     },
   };
   const makeHome = (mirrorUrl: string): ClusterNode =>
-    new ClusterNode({
+    createNode({
       nodeId: 'h1',
       host: '127.0.0.1',
       raftPort: 0,
@@ -559,7 +573,7 @@ test('federation outbox and inbox survive restarts without replaying delivered e
   let mirror: ClusterNode | null = null;
   let home: ClusterNode | null = null;
   try {
-    mirror = new ClusterNode(mirrorConfig);
+    mirror = createNode(mirrorConfig);
     const mirrorAddress = await mirror.start();
     home = makeHome(`http://127.0.0.1:${mirrorAddress.httpPort}`);
     const homeAddress = await home.start();
@@ -591,7 +605,7 @@ test('federation outbox and inbox survive restarts without replaying delivered e
     await home.close();
     await mirror.close();
 
-    mirror = new ClusterNode(mirrorConfig);
+    mirror = createNode(mirrorConfig);
     const mirrorRestart = await mirror.start();
     home = makeHome(`http://127.0.0.1:${mirrorRestart.httpPort}`);
     const homeRestart = await home.start();
@@ -672,7 +686,7 @@ test('federation outbox and inbox survive restarts without replaying delivered e
 test('mirror resumes applying ledgers and treats cached request replays as duplicates', async () => {
   const mirrorDir = tempDir('novadb-fed-applying-');
   const mirrorFed = 'applying-fed';
-  const config: ClusterNodeConfig = {
+  const config: FedNodeConfig = {
     nodeId: 'm1',
     host: '127.0.0.1',
     raftPort: 0,
@@ -697,7 +711,7 @@ test('mirror resumes applying ledgers and treats cached request replays as dupli
   const inboxPath = join(mirrorDir, 'federation', 'inbox.json');
   let mirror: ClusterNode | null = null;
   try {
-    mirror = new ClusterNode(config);
+    mirror = createNode(config);
     await mirror.close();
     const seeded = {
       formatVersion: 1,
@@ -710,7 +724,7 @@ test('mirror resumes applying ledgers and treats cached request replays as dupli
     };
     writeFileSync(inboxPath, `${JSON.stringify(seeded)}\n`, 'utf8');
 
-    mirror = new ClusterNode(config);
+    mirror = createNode(config);
     const address = await mirror.start();
     await waitForLeaders(mirror, address.httpPort, 1);
     const applied = await http(address.httpPort, 'POST', '/federation/envelopes', {
@@ -731,7 +745,7 @@ test('mirror resumes applying ledgers and treats cached request replays as dupli
     persisted.entries[id] = { digest: envelope.digest, status: 'applying' };
     writeFileSync(inboxPath, `${JSON.stringify(persisted)}\n`, 'utf8');
 
-    mirror = new ClusterNode(config);
+    mirror = createNode(config);
     const replayAddress = await mirror.start();
     await waitForLeaders(mirror, replayAddress.httpPort, 1);
     const replay = await http(replayAddress.httpPort, 'POST', '/federation/envelopes', {
@@ -761,7 +775,7 @@ test('mirror resumes applying ledgers and treats cached request replays as dupli
 test('mirror admission validates auth, protocol, allow list, envelopes, conflicts and idempotency', async () => {
   const dir = tempDir('novadb-fed-ingress-');
   const mirrorFed = 'ingress-fed';
-  const mirror = new ClusterNode({
+  const mirror = createNode({
     nodeId: 'm1',
     host: '127.0.0.1',
     raftPort: 0,
@@ -913,7 +927,7 @@ test('mirror admission validates auth, protocol, allow list, envelopes, conflict
 test('digest, bucket keys and quota admission follow the control-bridge contract', async () => {
   const dir = tempDir('novadb-fed-digest-');
   const mirrorFed = 'digest-fed';
-  const mirror = new ClusterNode({
+  const mirror = createNode({
     nodeId: 'm1',
     host: '127.0.0.1',
     raftPort: 0,
@@ -1055,7 +1069,7 @@ test('digest, bucket keys and quota admission follow the control-bridge contract
 test('mirror quota exhaustion answers 429 with Retry-After', async () => {
   const dir = tempDir('novadb-fed-quota-');
   const mirrorFed = 'quota-fed';
-  const mirror = new ClusterNode({
+  const mirror = createNode({
     nodeId: 'm1',
     host: '127.0.0.1',
     raftPort: 0,
@@ -1103,7 +1117,7 @@ test('federation timers replicate writes and repair drifted mirror state in the 
   const homeDir = tempDir('novadb-fed-timer-home-');
   const homeFed = 'timer-home';
   const mirrorFed = 'timer-mirror';
-  const mirror = new ClusterNode({
+  const mirror = createNode({
     nodeId: 'm1',
     host: '127.0.0.1',
     raftPort: 0,
@@ -1125,7 +1139,7 @@ test('federation timers replicate writes and repair drifted mirror state in the 
     },
   });
   const mirrorAddress = await mirror.start();
-  const home = new ClusterNode({
+  const home = createNode({
     nodeId: 'h1',
     host: '127.0.0.1',
     raftPort: 0,
@@ -1189,7 +1203,7 @@ test('federation timers replicate writes and repair drifted mirror state in the 
 test('mirror reapplies repeated repairs after drift and rejects outdated repairs', async () => {
   const dir = tempDir('novadb-fed-repair-');
   const mirrorFed = 'repair-fed';
-  const mirror = new ClusterNode({
+  const mirror = createNode({
     nodeId: 'm1',
     host: '127.0.0.1',
     raftPort: 0,
@@ -1312,7 +1326,7 @@ test('federation control routes validate bodies and requeue dead letters', async
   const address = server.address() as AddressInfo;
   const dir = tempDir('novadb-fed-routes-');
   const homeFed = 'routes-fed';
-  const home = new ClusterNode({
+  const home = createNode({
     nodeId: 'h1',
     host: '127.0.0.1',
     raftPort: 0,
@@ -1427,7 +1441,7 @@ test('federation control routes validate bodies and requeue dead letters', async
 
 test('nodes without federation authenticate before answering federation paths', async () => {
   const dir = tempDir('novadb-fed-off-');
-  const node = new ClusterNode({
+  const node = createNode({
     nodeId: 's1',
     host: '127.0.0.1',
     raftPort: 0,

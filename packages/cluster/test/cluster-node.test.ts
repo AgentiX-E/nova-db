@@ -5,7 +5,7 @@ import type { AddressInfo, Server as NetServer, Socket } from 'node:net';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { NovaError } from '../src/errors.ts';
+import { NovaError } from '@agentix-e/novadb-node';
 import {
   ClusterNode,
   forwardErrorFields,
@@ -15,11 +15,11 @@ import {
   parseClusterNodeConfig,
   toNovaTransportError,
   type ClusterNodeConfig,
-} from '../src/cluster/node.ts';
-import { ClusterConfigError, type RaftConfig } from '../src/cluster/raft.ts';
-import { ClusterFrameDecoder, encodeClusterFrame } from '../src/cluster/protocol.ts';
-import type { ClusterMessage, RequestVoteMessage } from '../src/cluster/protocol.ts';
-import { ClusterTransport, ClusterTransportError } from '../src/cluster/transport.ts';
+} from '../src/node.ts';
+import { ClusterConfigError, type RaftConfig } from '../src/raft.ts';
+import { ClusterFrameDecoder, encodeClusterFrame } from '../src/protocol.ts';
+import type { ClusterMessage, RequestVoteMessage } from '../src/protocol.ts';
+import { ClusterTransport, ClusterTransportError } from '../src/transport.ts';
 
 interface Reply {
   readonly status: number;

@@ -70,7 +70,7 @@ function spawnCluster(
   const child = spawn(
     process.execPath,
     [
-      'packages/node/bin/novadb-cluster.ts',
+      'packages/federation/bin/novadb-federation.ts',
       '--node-id',
       nodeId,
       '--data-dir',
@@ -145,7 +145,7 @@ function federationArgs(config: {
 async function waitForBase(proc: ClusterProcess, timeoutMs = 30_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const match = /novadb-cluster listening on (http:\/\/[^:\s]+:\d+) raft port (\d+)/.exec(
+    const match = /novadb-federation listening on (http:\/\/[^:\s]+:\d+) raft port (\d+)/.exec(
       proc.stdout(),
     );
     if (match !== null) {

@@ -822,8 +822,11 @@ resolved at call time and never written to logs, tables, or response bodies.
 
 ### 9.1 Multi-Raft single-cluster runtime
 
-The cluster profile exposes a separate HTTP surface on `novadb-cluster` processes and a
-deterministic replicated key-value state machine per consensus group (`1..1024`):
+The cluster profile is delivered by `@agentix-e/novadb-cluster` (`novadb-cluster` CLI for a
+single cluster) and exposes a separate HTTP surface plus a deterministic replicated key-value
+state machine per consensus group (`1..1024`); a federation extension is attached by
+`@agentix-e/novadb-federation` through a factory passed as `ClusterNodeConfig.federation`
+(`createFederationExtension(config)`):
 
 | Route | Behavior |
 |---|---|
@@ -856,7 +859,7 @@ header (`magic`, `layout`, `shardId`, `u64 index`, `u64 term`, CRC32) and a vers
 envelope with a 16 MiB payload cap, and snapshots transfer in chunks (8 MiB default) with
 offset and digest validation. This profile is one cluster: cross-group atomic coordination is not enabled, and
 cluster groups do not yet replace the single-node table/job/tenancy data plane. When a
-federation block is configured, the node adds the federation capability and control routes
+federation extension is attached, the node adds the federation capability and control routes
 described in section 9.2, and a `mirror` role refuses local writes.
 
 ### 9.2 Multi-cluster federation runtime

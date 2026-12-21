@@ -6,14 +6,13 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { FederationConfig } from '@agentix-e/novadb-specs';
-import { NovaError } from '../src/errors.ts';
+import { NovaError } from '@agentix-e/novadb-node';
 import {
   FederationRuntime,
   bucketDigests,
   parseFederationConfig,
-} from '../src/cluster/index.ts';
-import type { RaftLogEntry } from '../src/cluster/protocol.ts';
-import type { AppliedOutcome } from '../src/cluster/state.ts';
+} from '../src/index.ts';
+import type { AppliedOutcome, RaftLogEntry } from '@agentix-e/novadb-cluster';
 
 interface StubRequest {
   readonly path: string;

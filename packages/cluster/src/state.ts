@@ -1,7 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { canonicalJson } from '../envelope.ts';
-import { chainDigest, nodeDurableFileSystem } from '@agentix-e/db-node/audit';
+import { canonicalJson, chainDigest, nodeDurableFileSystem } from '@agentix-e/novadb-node';
 import type { ClusterCommand } from '@agentix-e/novadb-specs';
 import type { RaftLogEntry } from './protocol.ts';
 

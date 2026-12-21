@@ -4,6 +4,8 @@ packages:
 minimumReleaseAgeExclude:
   - "@agentix-e/db-extension@3.0.0"
   - "@agentix-e/db-node@3.0.0"
+  - "@agentix-e/db-cluster@3.0.0"
+  - "@agentix-e/db-federation@3.0.0"
   - "@agentix-e/nl2charts-core@1.0.0"
   - "@agentix-e/nl2charts-chart@1.0.0"
   - "@agentix-e/nl2charts-openui@1.0.0"
@@ -17,3 +19,9 @@ minimumReleaseAgeExclude:
 overrides:
   glob: 14.0.6
   minimatch: 11.0.10
+
+allowBuilds:
+  "@mongodb-js/zstd": true
+  "better-sqlite3": true
+  "lmdb": true
+  "msgpackr-extract": true

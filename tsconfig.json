@@ -2,7 +2,17 @@
   "extends": "./tsconfig.base.json",
   "files": [],
   "references": [
-    { "path": "./packages/specs" },
-    { "path": "./packages/node" }
+    {
+      "path": "./packages/specs"
+    },
+    {
+      "path": "./packages/node"
+    },
+    {
+      "path": "./packages/cluster"
+    },
+    {
+      "path": "./packages/federation"
+    }
   ]
 }

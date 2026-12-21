@@ -4,7 +4,7 @@ import type {
   ClusterConsistency,
   ClusterReadResult,
 } from '@agentix-e/novadb-specs';
-import { crc32 } from '../store/wal.ts';
+import { crc32 } from '@agentix-e/db-cluster';
 
 export const CLUSTER_PROTOCOL_VERSION = 1;
 export const CLUSTER_FRAME_MAGIC = Buffer.from('SCDB', 'ascii');
@@ -283,7 +283,7 @@ export function encodeClusterFrame(envelope: ClusterEnvelope, metadata: ClusterF
   frame.writeUInt32BE(shardId, 10);
   frame.writeBigUInt64BE(index, 14);
   frame.writeBigUInt64BE(term, 22);
-  frame.writeUInt32BE(crc32(payload), 30);
+  frame.writeUInt32BE(crc32.unsigned(payload), 30);
   payload.copy(frame, CLUSTER_FRAME_OVERHEAD_BYTES);
   return frame;
 }
@@ -313,7 +313,7 @@ export class ClusterFrameDecoder {
       const header = parseHeader(combined, offset);
       const payloadStart = offset + CLUSTER_FRAME_OVERHEAD_BYTES;
       const payload = combined.subarray(payloadStart, frameEnd);
-      if (crc32(payload) !== combined.readUInt32BE(offset + 30)) {
+      if (crc32.unsigned(payload) !== combined.readUInt32BE(offset + 30)) {
         throw new ClusterFrameError('cluster frame crc32 mismatch');
       }
       let parsed: unknown;

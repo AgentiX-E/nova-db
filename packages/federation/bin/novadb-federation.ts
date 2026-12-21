@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import type { ClusterPeerConfig, FederationConfig } from '@agentix-e/novadb-specs';
-import { ClusterNode, type RaftConfig } from '../src/cluster/index.ts';
-import type { ClusterNodeConfig } from '../src/cluster/node.ts';
+import { ClusterNode, type ClusterNodeConfig, type RaftConfig } from '@agentix-e/novadb-cluster';
+import { createFederationExtension } from '../src/extension.ts';
 
 function flagValue(argv: readonly string[], flag: string): string | undefined {
   const index = argv.indexOf(flag);
@@ -103,7 +103,7 @@ function main(): void {
   const nodeId = flagValue(argv, '--node-id');
   if (dataDir === undefined || nodeId === undefined) {
     process.stderr.write(
-      'usage: novadb-cluster --node-id <id> --data-dir <path> --raft-port <port> [--http-port 8080] [--host 127.0.0.1] [--groups 1] [--peers id@host:port,...] [--federation-cluster-id <id> --federation-role home|mirror --federation-peer id@http://host:port,... --federation-allow id,...]\n',
+      'usage: novadb-federation --node-id <id> --data-dir <path> --raft-port <port> [--http-port 8080] [--host 127.0.0.1] [--groups 1] [--peers id@host:port,...] [--federation-cluster-id <id> --federation-role home|mirror --federation-peer id@http://host:port,... --federation-allow id,...]\n',
     );
     process.exitCode = 2;
     return;
@@ -125,7 +125,7 @@ function main(): void {
       peers: parsePeers(flagValue(argv, '--peers')),
       raft: parseRaftFlags(argv),
       ...(authToken === undefined || authToken.length === 0 ? {} : { authToken }),
-      ...(federation === undefined ? {} : { federation }),
+      ...(federation === undefined ? {} : { federation: createFederationExtension(federation) }),
     };
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : 'invalid cluster configuration'}\n`);
@@ -143,7 +143,7 @@ function main(): void {
   void node.start().then(
     (address) => {
       process.stdout.write(
-        `novadb-cluster listening on http://${address.host}:${address.httpPort} raft port ${address.raftPort}\n`,
+        `novadb-federation listening on http://${address.host}:${address.httpPort} raft port ${address.raftPort}\n`,
       );
     },
     (error: unknown) => {

@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
-import { canonicalJson, isPlainObject } from '../envelope.ts';
-import { NovaError, type NovaErrorCode } from '../errors.ts';
+import { NovaError, canonicalJson, isPlainObject, type NovaErrorCode } from '@agentix-e/novadb-node';
 import type {
   FederationBucketKeysResult,
   FederationConfig,
@@ -13,8 +12,7 @@ import type {
   FederationPeerConfig,
   FederationRole,
 } from '@agentix-e/novadb-specs';
-import type { RaftLogEntry } from './protocol.ts';
-import type { AppliedOutcome } from './state.ts';
+import type { AppliedOutcome, RaftLogEntry } from '@agentix-e/novadb-cluster';
 
 export const FEDERATION_PROTOCOL_VERSION = 1;
 export const FEDERATION_HEADER = 'x-novadb-federation';

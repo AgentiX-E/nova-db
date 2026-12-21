@@ -71,7 +71,7 @@ function spawnNode(
   const child = spawn(
     process.execPath,
     [
-      'packages/node/bin/novadb-cluster.ts',
+      'packages/cluster/bin/novadb-cluster.ts',
       '--node-id',
       nodeId,
       '--data-dir',

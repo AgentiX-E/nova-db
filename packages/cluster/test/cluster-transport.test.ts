@@ -2,8 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { connect, createServer } from 'node:net';
 import type { Server, Socket } from 'node:net';
-import { encodeClusterFrame, CLUSTER_PROTOCOL_VERSION, type ClusterMessage } from '../src/cluster/protocol.ts';
-import { ClusterTransport, ClusterTransportError } from '../src/cluster/transport.ts';
+import { encodeClusterFrame, CLUSTER_PROTOCOL_VERSION, type ClusterMessage } from '../src/protocol.ts';
+import { ClusterTransport, ClusterTransportError } from '../src/transport.ts';
 
 function echoHandler(reply: ClusterMessage | null): (from: string, message: ClusterMessage) => Promise<ClusterMessage | null> {
   return async (_from, message) => {

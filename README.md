@@ -12,14 +12,37 @@ and the production implementation packages. Internal working documents — compe
 optimization roadmap, audit reports and progress tracking — live in a separate repository and
 are deliberately kept out of this one.
 
+## Target architecture and conformance
+
+The frozen target architecture is the single-log, multi-model design in
+[docs/architecture/overview.md](docs/architecture/overview.md) and the NovaDB white paper. Its
+delivery packages are `@agentix-e/novadb-node` (`packages/node`),
+`@agentix-e/novadb-cluster` (`packages/cluster`, built on the npm-installed
+`@agentix-e/db-cluster@3.0.0`) and `@agentix-e/novadb-federation` (`packages/federation`, built
+on the npm-installed `@agentix-e/db-federation@3.0.0`) in the one-way chain
+`node <- cluster <- federation`; `@agentix-e/novadb-specs` is the type-only contract base.
+The cluster package owns the cluster HTTP data plane and a federation extension port, and the
+federation package injects its runtime factory into it instead of the cluster importing upward.
+
+The package boundary and base-dependency declarations are restored (D-N8b). The remaining
+design-conformance debt is recorded in
+[docs/architecture/design-conformance.md](docs/architecture/design-conformance.md): the cluster
+consensus/storage/transport runtime is still the in-package implementation rather than an
+adapter over `@agentix-e/db-cluster@3.0.0` primitives, the federation surface is still a
+one-way home-to-mirror prototype rather than the target per-DC active topology with dual
+deduplication and mTLS, cluster groups do not yet share the single-node table/item/view/tenancy
+commit chain, and cross-group atomic coordination, OWL 2 DL classification and the remaining
+PostgreSQL wire and extension surfaces are not complete. Those are open P0/P1 items and are not
+claimed as conforming.
+
 ## Status
 
 | Item | State |
 |---|---|
 | Architecture contract | Frozen and documented (see [docs/architecture/overview.md](docs/architecture/overview.md)) |
 | Single-node implementation | `@agentix-e/novadb-specs` (type-only contracts) and `@agentix-e/novadb-node` (config, checksummed WAL, item engine, jobs, views, transactions, queries, manifests, tenancy, HTTP gateway) implemented and covered by tests |
-| Single-cluster Multi-Raft runtime (in-package; package/upstream conformance pending) | `packages/node/src/cluster` and the `novadb-cluster` CLI implement real-TCP Multi-Raft groups with elections, replication, fencing tokens, read-index and lease reads, chunked snapshots, partition injection and an HTTP gateway over a deterministic replicated KV state machine, using the frozen 4-byte length prefix plus 30-byte `SCDB` frame (`magic`, `layout`, `shardId`, `u64 index`, `u64 term`, CRC32). Exercised by single-process, three-node, five-node and spawned-CLI tests; package extraction to `@agentix-e/novadb-cluster` and reuse of `@agentix-e/db-cluster@3.0.0` remain open conformance items |
-| Multi-cluster federation runtime (non-conforming prototype) | `packages/node/src/cluster/federation*.ts` implements a one-way home-to-mirror envelope outbox, durable mirror inbox ledgers, Merkle-bucket anti-entropy repair and quota admission, exercised by in-process and independent two-process E2E tests. This is **not** the white-paper federation design: the target requires `@agentix-e/novadb-federation` over `@agentix-e/db-federation@3.0.0`, independent per-DC Raft groups, dual deduplication on `(origin, lsn)` and `(dc, uri, watermark)`, mTLS, and active-active capability; migration is an open P0 item |
+| Single-cluster Multi-Raft runtime (delivery package restored; base-runtime replacement open) | `@agentix-e/novadb-cluster` in `packages/cluster` (depending on npm-installed `@agentix-e/db-cluster@3.0.0` and `@agentix-e/novadb-node`) and the `novadb-cluster` CLI implement real-TCP Multi-Raft groups with elections, replication, fencing tokens, read-index and lease reads, chunked snapshots, partition injection and an HTTP gateway over a deterministic replicated KV state machine, using the frozen 4-byte length prefix plus 30-byte `SCDB` frame (`magic`, `layout`, `shardId`, `u64 index`, `u64 term`, CRC32 computed through the `db-cluster` base helper). Exercised by single-process, three-node, five-node and spawned-CLI tests; replacing the remaining in-package Raft/storage/transport runtime with `db-cluster` primitives and sharing the single-node commit chain remain open P0-2 conformance items |
+| Multi-cluster federation runtime (delivery package restored; non-conforming prototype) | `@agentix-e/novadb-federation` in `packages/federation` (depending on npm-installed `@agentix-e/db-federation@3.0.0` and injected into the cluster through the cluster extension port; `novadb-federation` CLI) implements a one-way home-to-mirror envelope outbox, durable mirror inbox ledgers with a `db-federation` `DedupRing` fast path, Merkle-bucket anti-entropy repair and quota admission, exercised by in-process and independent two-process E2E tests. This is **not** the white-paper federation design: independent per-DC Raft groups, dual deduplication on `(origin, lsn)` and `(dc, uri, watermark)`, mTLS, and active-active capability remain open P0-3 conformance items |
 | Query algebra slice | `POST /queries` implements the SQL/Cypher subset plus a read-only SPARQL 1.1 query profile (BGP, OPTIONAL, UNION, FILTER, BIND with typed value expressions and SPARQL built-ins plus `STRDT`, `STRLANG`, `STRSTARTS`, `STRENDS`, `CONTAINS`, `STRBEFORE`, `STRAFTER`, `SUBSTR`, `REPLACE`, `ENCODE_FOR_URI`, `LANGMATCHES`, `SAMETERM`, `ISNUMERIC`, `ABS`, `CEIL`, `FLOOR`, `ROUND`, inline VALUES data blocks with UNDEF and trailing VALUES clauses, MINUS, aggregates `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`GROUP_CONCAT`/`SAMPLE` with `DISTINCT` arguments and typed value-expression arguments, expression projections `(expr AS ?v)`, `GROUP BY` variables and expressions, `HAVING`, forward, inverse and negated property paths, subqueries, DISTINCT/REDUCED, ORDER BY, LIMIT/OFFSET slices, IN/NOT IN, EXISTS/NOT EXISTS, predicate/object lists, `@lang` tags, BASE resolution, ASK, CONSTRUCT graph templates, DESCRIBE IRI/variable/wildcard graph results, and live `SERVICE` / `SERVICE SILENT` federation; group-scoped `FILTER` evaluation, independent `UNION`/nested-group joins, exact scaled-decimal `SUM` and `AVG`, and multiset-preserving property paths are covered by local regressions and a pinned W3C SPARQL 1.1 harness run), four-metric local vector `nearest` search, durable tenant-scoped `ONTOLOGY_LOAD` with N-Triples and Turtle 1.1 (`ttl`) parsing and WAL replay, and bounded runtime ontology assessment (`rdfs`, `owl2rl`, `owl2el` profiles, disjointness detection, closed SHACL-style node shapes); tested by real HTTP/WAL/remote-endpoint tests with four-dimension coverage ≥95% per source file. `SERVICE` fetches run under a `federation` allowlist with `authToken`, `timeoutMs`, `quotaPerMinute` and `maxPathNodes` admission, require an ETag snapshot anchor, return frozen anchors with `federated: true` and `verdict: UNVERIFIED`, and rewrite `SERVICE SILENT` failures to `FEDERATED_SILENT_REJECTED`; variable service endpoints, `FROM`/`GRAPH`, blank-node query/template patterns, expressions inside CONSTRUCT templates and SPARQL Update are not implemented |
 | Ontology assessment | `lang: "assess"` runs deterministic closure for the three runtime profiles, disjointness and closed shapes, and refuses online (`owl2dl`) and frozen (`owl2dl-frozen`) DL reasoning by name |
 | Workbench and browser axis | `packages/node/src/workbench` and `packages/node/ui/workbench` implement the Workbench view layer and its session layer: closed-key `ViewDescriptor` validation with JSON-only payloads that reject backend field names at any depth, SHA-256 derived view ids, ACL field redaction and fail-closed row scoping (`applyViewAcl`), a deterministic `RendererRegistry` with capability negotiation (`require`, `prefer`, `strict`/`degrade`) over the built-in `chart-board`, `table-board`, `layout-board` and `chart-server` renderers (with deployment-configured supported contract majors, opt-in third-party registration and a default priority), dense-sequence AG-UI events and SSE framing with `id:` lines, server-compiled `chart.board` descriptors through the npm-installed `@agentix-e/nl2charts-core`, `-chart`, `-openui` and `-spec` packages (1.0.0), data-by-reference (`queryRef` payloads plus `GET /workbench/data/{queryRef}`), bounded per-tenant LRU result and view stores, `json`/`openui` adapters, a registry-derived UI manifest and CSP-protected reference browser assets (`/workbench/ui/`) with manifest-driven browser renderers for `chart.board`, `workbench.table` and `workbench.layout` (composed panels loading rows by `queryRef` through a generic runtime context), a reference page form that renders any stored view by id while honoring the server-negotiated renderer (`requiredPayload`/`acceptsMajors` manifest entries let the fallback path mirror payload and contract-major arbitration, and a negotiated server-only renderer fails closed with `E_UI_NO_MODULE`), third-party registered kinds rendered through the same manifest path, and `table-board` sortable column headers (`aria-sort` cycle ascending/descending/none) with optional `payload.pageSize` paging (previous/next controls and a polite live page status) exercised by headless Chromium and axe-core tests at both desktop and 420×900 mobile viewports with zero accessibility violations. The session layer adds deployment-declared link channels with typed values (`id`, `ids`, `filter`, `scalar`), normalisation, dense sequence numbers, self-delivery suppression, cycle and hop-budget refusal, handler isolation and epoch fencing (`GET`/`POST /workbench/link`, `POST /workbench/link/rebase`); transport catalog negotiation over `sse`, `long-poll` and `websocket` with capability floors, `strict`/`degrade`, distinct unknown/not-acceptable/unsatisfied codes, four-way event classification and counted extension dropping, and `Last-Event-ID` stream resume (`GET /workbench/transports`, `GET /workbench/stream`); and an opt-in hash-chained audit log of stream and action digests whose replay recomputes each entry and names chain breaks, unknown ops or the first diverging sequence (`GET /workbench/audit`, `POST /workbench/replay`). The control plane adds stored descriptors (`POST /workbench/views`), layout composition (`POST /workbench/layouts`, `GET /workbench/layouts/{layoutId}`), window pagination (`field`, `cursor`, `limit`), locale copy catalogues (`locale`) and view action dispatch (`POST /workbench/actions`) whose audit entry carries the action id as `subject`; third-party renderers can be registered and removed at runtime (`POST`/`DELETE /workbench/renderers`) when `workbench.allowThirdPartyRenderers` is enabled. Event shapes and the SSE data binding follow AG-UI protocol 1.0 (`TEXT_MESSAGE_CONTENT` carries a string `delta`, `RUN_FINISHED` carries a `TokenUsage[]` usage array, and `STATE_DELTA` operations are validated against the JSON Patch op set `add`/`remove`/`replace`/`move`/`copy`/`test` with required `value`/`from` fields), are checked against the official `@ag-ui/core@1.0.6` EventSchema, and are consumed end-to-end by the official `@ag-ui/client@1.0.6` `HttpAgent`/`runHttpRequest`/`transformHttpEventStream`/`verifyEvents`/`parseSSEStream` pipeline (including `Last-Event-ID` resume and rejection of legacy `content`-only text deltas). With `workbench.persistence.enabled` (default `true`) the per-tenant link buses (epoch, dense sequence and channel values) and hash-chained audit logs are written atomically to `workbench-state.json` under the data directory (mode `0600`) and restored with strict validation on restart, so links and audit chains survive a shutdown; corrupt or unwritable state fails with `500 E_WORKBENCH_STATE_CORRUPT` or `500 E_WORKBENCH_STATE_PERSIST_FAILED` (memory state is retained) and `workbench.persistence.enabled: false` keeps session state in process memory. View stores and result caches remain in process memory. Third-party renderer registration is refused with `403 E_THIRD_PARTY_RENDERER_DISABLED` unless `workbench.allowThirdPartyRenderers` is enabled; the reference page renders any stored view kind covered by a manifest renderer (including third-party kinds whose module is a same-origin asset served within the CSP) and honors the server-negotiated renderer on `GET /workbench/views/{viewId}`, failing closed with `E_UI_NO_MODULE` when that renderer has no browser module; action dispatch returns a `CUSTOM workbench.action` event and, for whitelisted ontology actions, a control-plane forwarding target without executing that call; transcript export is not implemented, and the reference browser page keeps its own manifest runtime instead of embedding an AG-UI client |
@@ -78,26 +101,28 @@ See [docs/guides/quickstart.md](docs/guides/quickstart.md) for the full walkthro
 packages/
   specs/        @agentix-e/novadb-specs   type-only contracts, zero runtime code
   node/         @agentix-e/novadb-node    config, envelope, WAL, engine, HTTP gateway, CLI
-                src/cluster/              current in-package Multi-Raft and federation runtime (to be
-                                          extracted to novadb-cluster and novadb-federation)
                 src/pg/                   PostgreSQL wire v3.0 read-only listener
                 src/workbench/            view descriptors, ACL redaction, renderer negotiation, AG-UI,
                                           charts, link bus, transport negotiation, layouts, actions,
                                           copy catalogues, windowing, audit and replay
                 ui/workbench/             CSP-protected reference browser page and renderer modules
-                bin/novadb-cluster.ts     multi-group cluster process CLI
+                bin/novadb.ts             single-node process CLI
+  cluster/      @agentix-e/novadb-cluster Multi-Raft cluster runtime over @agentix-e/db-cluster
+                src/extension.ts          federation extension port (no upward import)
+                bin/novadb-cluster.ts     single-cluster process CLI
+  federation/   @agentix-e/novadb-federation multi-cluster runtime over @agentix-e/db-federation
+                bin/novadb-federation.ts  cluster process CLI with the federation extension attached
 scripts/        lint and per-file coverage gate
 upstream.lock.json  @agentix-e/db-node npm version and lockfile integrity pin
 docs/           English external design documentation (including design-conformance.md)
-target layout (to be restored in this remediation):
-  packages/cluster/     @agentix-e/novadb-cluster      Multi-Raft runtime over @agentix-e/db-cluster
-  packages/federation/  @agentix-e/novadb-federation   multi-cluster runtime over @agentix-e/db-federation
 .github/        documentation gate, product verify job, SOTA benchmark workflow
 ```
 
-`@agentix-e/db-node` is installed from the npm registry at the exact version recorded in
-`upstream.lock.json` (`3.0.0`), so hashing, canonical JSON, the monotonic clock, the tenancy
-operation vocabulary and durable file sync are shared with the upstream stack rather than
+`@agentix-e/db-node`, `@agentix-e/db-cluster` and `@agentix-e/db-federation` are installed from
+the npm registry at `3.0.0` (`@agentix-e/db-node` is pinned with its lockfile integrity in
+`upstream.lock.json`), so hashing, canonical JSON, the monotonic clock, CRC32 framing, dedup
+rings, the tenancy operation vocabulary and durable file sync are shared with the upstream stack
+rather than
 reimplemented. `upstream.test.ts` asserts the installed package version, its `./audit`,
 `./auth` and `./core` exports and the matching lockfile integrity digest.
 
@@ -206,14 +231,15 @@ keys of differing buckets, pushes the minimal SET/DELETE repair envelopes and re
 repair only when mirror state has drifted again. Every origin has a sliding-window quota that
 answers `429 E_FEDERATION_QUOTA_EXCEEDED` with `Retry-After`; unavailability and gateway
 faults are classified into named retryable and dead-letter states with an explicit retry
-route. Home and mirror processes are covered by an independent two-process E2E test. Restoring the
-target package split, replacing the in-package consensus/federation runtime with
-`@agentix-e/db-cluster@3.0.0`/`@agentix-e/db-federation@3.0.0`, and implementing the per-DC
-active federation contract are the first P0 remediation items; cross-group atomic
-coordination, OWL 2 DL classification and frozen entailment sets, the remaining PostgreSQL
-wire features (`OAUTHBEARER`, delegated `pg_hba` methods, `clientcert`/`map`/`include`
-options, direct TLS negotiation, `COPY ... FROM` and binary `COPY`) and the remaining
-extensions follow.
+route. Home and mirror processes are covered by an independent two-process E2E test. The
+delivery packages `@agentix-e/novadb-cluster` and `@agentix-e/novadb-federation` and their base
+dependency declarations are restored (D-N8b); replacing the in-package consensus/federation
+runtime with `@agentix-e/db-cluster@3.0.0`/`@agentix-e/db-federation@3.0.0` primitives and
+implementing the per-DC active federation contract are the next P0 remediation items (P0-2 and
+P0-3); cross-group atomic coordination, OWL 2 DL classification and frozen entailment sets, the
+remaining PostgreSQL wire features (`OAUTHBEARER`, delegated `pg_hba` methods,
+`clientcert`/`map`/`include` options, direct TLS negotiation, `COPY ... FROM` and binary
+`COPY`) and the remaining extensions follow.
 
 ## Documentation map
 

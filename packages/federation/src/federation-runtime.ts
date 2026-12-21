@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
-import { isPlainObject } from '../envelope.ts';
-import { NovaError } from '../errors.ts';
+import { DedupRing } from '@agentix-e/db-federation';
+import { NovaError, isPlainObject } from '@agentix-e/novadb-node';
 import type {
   ClusterCommand,
   ClusterCommandResult,
@@ -19,6 +19,7 @@ import type {
 } from '@agentix-e/novadb-specs';
 import {
   FEDERATION_HEADER,
+  FEDERATION_QUOTA_WINDOW_MS,
   MAX_FEDERATION_BATCH,
   bucketDigests,
   bucketsDiffering,
@@ -49,8 +50,7 @@ import {
   type OutboxDeadLetter,
   type OutboxLinkState,
 } from './federation-store.ts';
-import type { RaftLogEntry } from './protocol.ts';
-import type { AppliedOutcome } from './state.ts';
+import type { AppliedOutcome, RaftLogEntry } from '@agentix-e/novadb-cluster';
 
 export interface FederationRuntimeOptions {
   readonly config: ResolvedFederationConfig;
@@ -113,6 +113,7 @@ export class FederationRuntime {
   readonly #outboxStores = new Map<string, FederationOutboxStore>();
   readonly #inboxStore: FederationInboxStore;
   readonly #inbox: InboxState;
+  readonly #recentEnvelopes: DedupRing;
   readonly #quota = new Map<string, number[]>();
   readonly #tasks = new Set<Promise<void>>();
   #queue: Promise<void> = Promise.resolve();
@@ -132,6 +133,11 @@ export class FederationRuntime {
     }
     this.#inboxStore = new FederationInboxStore(federationDir);
     this.#inbox = this.#inboxStore.load();
+    this.#recentEnvelopes = new DedupRing({
+      ttlMs: FEDERATION_QUOTA_WINDOW_MS,
+      maxCapacity: 4096,
+      nodeId: this.#config.clusterId,
+    });
   }
 
   /** Start the outbound dispatch and anti-entropy timers on a home cluster. */
@@ -504,8 +510,14 @@ export class FederationRuntime {
 
   async #applyEnvelope(envelope: FederationEnvelope): Promise<FederationEnvelopeResult['outcome']> {
     const id = envelopeId(envelope);
+    const recentlySeen = !this.#recentEnvelopes.put(id);
     const existing = this.#inbox.entries[id];
     let reapplying = false;
+    if (recentlySeen && envelope.kind === 'entry' && existing?.status === 'applied') {
+      this.#inbox.duplicates += 1;
+      this.#inboxStore.save(this.#inbox);
+      return 'duplicate';
+    }
     if (existing !== undefined && existing.status === 'applied') {
       if (envelope.kind !== 'repair') {
         this.#inbox.duplicates += 1;

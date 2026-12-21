@@ -1,6 +1,4 @@
 import { randomInt } from 'node:crypto';
-import { chainDigest } from '@agentix-e/db-node/audit';
-import { createMonotonicClock } from '@agentix-e/db-node/core';
 import type {
   ClusterCommand,
   ClusterCommandResult,
@@ -8,7 +6,7 @@ import type {
   ClusterReadProof,
   ClusterRole,
 } from '@agentix-e/novadb-specs';
-import { NovaError } from '../errors.ts';
+import { NovaError, chainDigest, createMonotonicClock } from '@agentix-e/novadb-node';
 import type {
   AppendEntriesMessage,
   AppendEntriesReply,

@@ -1,8 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { nodeDurableFileSystem } from '@agentix-e/db-node/audit';
+import { isPlainObject, nodeDurableFileSystem } from '@agentix-e/novadb-node';
 import type { FederationEnvelope } from '@agentix-e/novadb-specs';
-import { isPlainObject } from '../envelope.ts';
 import { isFederationId, parseEnvelope } from './federation.ts';
 
 /** Raised when a durable federation state file is malformed or unreadable. */
