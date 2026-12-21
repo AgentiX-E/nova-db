@@ -81,11 +81,35 @@ export interface AiConfig {
   readonly persistence: AiPersistenceConfig;
 }
 
+export interface LlmToolCallFunction {
+  readonly name: string;
+  readonly arguments: string;
+}
+
+export interface LlmToolCall {
+  readonly id: string;
+  readonly type: 'function';
+  readonly function: LlmToolCallFunction;
+}
+
+export interface LlmToolCallFunctionDelta {
+  readonly name?: string;
+  readonly arguments?: string;
+}
+
+export interface LlmToolCallDelta {
+  readonly index: number;
+  readonly id?: string;
+  readonly type?: 'function';
+  readonly function?: LlmToolCallFunctionDelta;
+}
+
 export interface LlmChatMessage {
   readonly role: LlmRole;
   readonly content: string;
   readonly name?: string;
   readonly toolCallId?: string;
+  readonly toolCalls?: readonly LlmToolCall[];
   readonly reasoningContent?: string;
 }
 
@@ -120,6 +144,7 @@ export interface LlmChatResponse {
   readonly reasoningContent: string | null;
   readonly finishReason: string;
   readonly model: string;
+  readonly toolCalls?: readonly LlmToolCall[];
   readonly usage: LlmUsage;
 }
 

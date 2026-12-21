@@ -500,3 +500,125 @@ test('OpenAI path detection and error formatting cover status classes', () => {
   assert.equal(wrapped.code, 'E_AI_LLM_TRANSPORT');
   assert.equal(wrapped.message, 'Error: boom');
 });
+
+test('parseOpenAiChat maps assistant tool calls and rejects malformed tool call messages', () => {
+  const toolCall = {
+    id: 'call_1',
+    type: 'function',
+    function: { name: 'lookup', arguments: '{"q":"x"}' },
+  };
+  const parsed = parseOpenAiChat({
+    model: 'deepseek-chat',
+    messages: [
+      { role: 'assistant', content: null, tool_calls: [toolCall] },
+      { role: 'tool', content: 'result', tool_call_id: 'call_1' },
+      { role: 'assistant', tool_calls: [toolCall] },
+    ],
+    tools: [{ type: 'function', function: { name: 'lookup' } }],
+    tool_choice: 'auto',
+  });
+  assert.deepEqual(parsed.body.messages, [
+    { role: 'assistant', content: '', toolCalls: [toolCall] },
+    { role: 'tool', content: 'result', toolCallId: 'call_1' },
+    { role: 'assistant', content: '', toolCalls: [toolCall] },
+  ]);
+  assert.deepEqual(parsed.body.tools, [{ type: 'function', function: { name: 'lookup' } }]);
+  assert.equal(parsed.body.toolChoice, 'auto');
+
+  for (const tool_calls of [
+    'x',
+    [7],
+    [{ id: 'c', type: 'function', function: 7 }],
+  ]) {
+    expectBadRequest(
+      () =>
+        parseOpenAiChat({
+          model: 'm',
+          messages: [{ role: 'assistant', content: null, tool_calls }],
+        }),
+      /body\.messages\[0\]\.tool_calls/,
+    );
+  }
+  expectBadRequest(
+    () =>
+      parseOpenAiChat({
+        model: 'm',
+        messages: [
+          {
+            role: 'user',
+            content: 'x',
+            tool_calls: [toolCall],
+          },
+        ],
+      }),
+    /body\.messages\[0\]\.tool_calls is only valid for assistant messages/,
+  );
+  expectBadRequest(
+    () =>
+      parseOpenAiChat({
+        model: 'm',
+        messages: [{ role: 'assistant', content: null }],
+      }),
+    /body\.messages\[0\]\.content must be a string/,
+  );
+});
+
+test('formatOpenAiChatCompletion emits assistant tool calls with null content and keeps text content', () => {
+  const toolCalls = [
+    {
+      id: 'call_1',
+      type: 'function' as const,
+      function: { name: 'lookup', arguments: '{"q":"x"}' },
+    },
+  ];
+  const toolResponse = formatOpenAiChatCompletion('id', 5, {
+    content: '',
+    reasoningContent: null,
+    finishReason: 'tool_calls',
+    model: 'm',
+    toolCalls,
+    usage: { promptTokens: 1, completionTokens: 2, totalTokens: 3 },
+  });
+  const choices = toolResponse.choices as { message: Record<string, unknown>; finish_reason: string }[];
+  assert.deepEqual(choices[0]?.message, {
+    role: 'assistant',
+    content: null,
+    refusal: null,
+    tool_calls: toolCalls,
+  });
+  assert.equal(choices[0]?.finish_reason, 'tool_calls');
+
+  const textWithTools = formatOpenAiChatCompletion('id', 5, {
+    content: 'calling',
+    reasoningContent: null,
+    finishReason: 'tool_calls',
+    model: 'm',
+    toolCalls,
+    usage: { promptTokens: 1, completionTokens: 2, totalTokens: 3 },
+  });
+  const textChoices = textWithTools.choices as { message: Record<string, unknown> }[];
+  assert.equal(textChoices[0]?.message.content, 'calling');
+  assert.deepEqual(textChoices[0]?.message.tool_calls, toolCalls);
+});
+
+test('parseOpenAiChat accepts assistant refusal metadata from SDK round-trips', () => {
+  const parsed = parseOpenAiChat({
+    model: 'm',
+    messages: [
+      { role: 'assistant', content: 'partial', refusal: null },
+      { role: 'assistant', content: 'no', refusal: 'declined' },
+    ],
+  });
+  assert.deepEqual(parsed.body.messages, [
+    { role: 'assistant', content: 'partial' },
+    { role: 'assistant', content: 'no' },
+  ]);
+  expectBadRequest(
+    () =>
+      parseOpenAiChat({
+        model: 'm',
+        messages: [{ role: 'assistant', content: 'x', refusal: 7 }],
+      }),
+    /body\.messages\[0\]\.refusal must be a string or null/,
+  );
+});

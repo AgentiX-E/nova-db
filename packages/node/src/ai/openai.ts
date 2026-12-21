@@ -7,7 +7,7 @@ import type {
 } from '@agentix-e/novadb-specs';
 import { isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
-import { normalizeEffort, type LlmEffort } from './llm.ts';
+import { normalizeEffort, parseLlmToolCalls, type LlmEffort } from './llm.ts';
 
 const CHAT_KEYS = new Set([
   'model',
@@ -29,6 +29,8 @@ const CHAT_MESSAGE_KEYS = new Set([
   'content',
   'name',
   'tool_call_id',
+  'tool_calls',
+  'refusal',
   'reasoning_content',
 ]);
 const CHAT_MESSAGE_ROLES: readonly string[] = [
@@ -98,7 +100,24 @@ function parseMessage(value: unknown, field: string): LlmChatMessage {
     throw bad(`${field}.role must be system, developer, user, assistant or tool`);
   }
   const role = (rawRole === 'developer' ? 'system' : rawRole) as LlmChatMessage['role'];
-  if (typeof raw.content !== 'string') throw bad(`${field}.content must be a string`);
+  const toolCalls = parseLlmToolCalls(raw.tool_calls, (detail) => bad(`${field}.${detail}`));
+  if (toolCalls !== undefined && role !== 'assistant') {
+    throw bad(`${field}.tool_calls is only valid for assistant messages`);
+  }
+  let content: string;
+  if (typeof raw.content === 'string') {
+    content = raw.content;
+  } else if (
+    toolCalls !== undefined &&
+    (raw.content === undefined || raw.content === null)
+  ) {
+    content = '';
+  } else {
+    throw bad(`${field}.content must be a string`);
+  }
+  if (raw.refusal !== undefined && raw.refusal !== null && typeof raw.refusal !== 'string') {
+    throw bad(`${field}.refusal must be a string or null`);
+  }
   let name: string | undefined;
   if (raw.name !== undefined) {
     if (typeof raw.name !== 'string' || raw.name.length === 0 || raw.name.length > 256) {
@@ -126,9 +145,10 @@ function parseMessage(value: unknown, field: string): LlmChatMessage {
   }
   return {
     role,
-    content: raw.content,
+    content,
     ...(name === undefined ? {} : { name }),
     ...(toolCallId === undefined ? {} : { toolCallId }),
+    ...(toolCalls === undefined ? {} : { toolCalls }),
     ...(reasoningContent === undefined ? {} : { reasoningContent }),
   };
 }
@@ -285,10 +305,14 @@ export function formatOpenAiChatCompletion(
 ): Record<string, unknown> {
   const message: Record<string, unknown> = {
     role: 'assistant',
-    content: response.content,
+    content:
+      response.toolCalls !== undefined && response.content.length === 0
+        ? null
+        : response.content,
     refusal: null,
   };
   if (response.reasoningContent !== null) message.reasoning_content = response.reasoningContent;
+  if (response.toolCalls !== undefined) message.tool_calls = response.toolCalls;
   return {
     id,
     object: 'chat.completion',

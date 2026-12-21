@@ -1,4 +1,10 @@
-import type { LlmChatMessage, LlmReasoningStyle, LlmUsage } from '@agentix-e/novadb-specs';
+import type {
+  LlmChatMessage,
+  LlmReasoningStyle,
+  LlmToolCall,
+  LlmToolCallDelta,
+  LlmUsage,
+} from '@agentix-e/novadb-specs';
 import { isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
 import {
@@ -35,6 +41,7 @@ export interface NormalizedLlmMessage {
   readonly content: string;
   readonly name?: string;
   readonly toolCallId?: string;
+  readonly toolCalls?: readonly LlmToolCall[];
   readonly reasoningContent?: string;
 }
 
@@ -56,6 +63,7 @@ export interface LlmCompletion {
   readonly reasoningContent: string | null;
   readonly finishReason: string;
   readonly model: string;
+  readonly toolCalls?: readonly LlmToolCall[];
   readonly usage: LlmUsage;
 }
 
@@ -63,6 +71,7 @@ export interface LlmStreamDelta {
   readonly content?: string;
   readonly reasoningContent?: string;
   readonly finishReason?: string;
+  readonly toolCalls?: readonly LlmToolCallDelta[];
 }
 
 export interface LlmStreamHandle {
@@ -91,6 +100,7 @@ export function toWireBody(
     const out: Record<string, unknown> = { role: message.role, content: message.content };
     if (message.name !== undefined) out.name = message.name;
     if (message.toolCallId !== undefined) out.tool_call_id = message.toolCallId;
+    if (message.toolCalls !== undefined) out.tool_calls = message.toolCalls;
     if (
       request.reasoningStyle === 'deepseek' &&
       message.role === 'assistant' &&
@@ -124,6 +134,106 @@ export function toWireBody(
 
 function badLlmResponse(detail: string): NovaError {
   return new NovaError('E_AI_LLM_BAD_RESPONSE', detail);
+}
+
+/** Validate an OpenAI-compatible non-streaming `tool_calls` array. */
+export function parseLlmToolCalls(
+  value: unknown,
+  fail: (detail: string) => NovaError = badLlmResponse,
+): LlmToolCall[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) throw fail('tool_calls must be an array');
+  const calls: LlmToolCall[] = [];
+  for (const [index, raw] of value.entries()) {
+    const base = `tool_calls[${index}]`;
+    if (!isPlainObject(raw)) throw fail(`${base} must be an object`);
+    if (typeof raw.id !== 'string' || raw.id.length === 0 || raw.id.length > 256) {
+      throw fail(`${base}.id must be a non-empty string`);
+    }
+    if (raw.type !== 'function') throw fail(`${base}.type must be 'function'`);
+    const fn = raw.function;
+    if (!isPlainObject(fn)) throw fail(`${base}.function must be an object`);
+    if (typeof fn.name !== 'string' || fn.name.length === 0 || fn.name.length > 256) {
+      throw fail(`${base}.function.name must be a non-empty string`);
+    }
+    if (typeof fn.arguments !== 'string') {
+      throw fail(`${base}.function.arguments must be a string`);
+    }
+    calls.push({
+      id: raw.id,
+      type: 'function',
+      function: { name: fn.name, arguments: fn.arguments },
+    });
+  }
+  return calls.length === 0 ? undefined : calls;
+}
+
+/** Validate an OpenAI-compatible streaming `tool_calls` delta array. */
+export function parseLlmToolCallDeltas(
+  value: unknown,
+  fail: (detail: string) => NovaError = badLlmResponse,
+): LlmToolCallDelta[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) throw fail('tool_calls delta must be an array');
+  const deltas: LlmToolCallDelta[] = [];
+  for (const [position, raw] of value.entries()) {
+    const base = `tool_calls[${position}]`;
+    if (!isPlainObject(raw)) throw fail(`${base} must be an object`);
+    if (typeof raw.index !== 'number' || !Number.isInteger(raw.index) || raw.index < 0) {
+      throw fail(`${base}.index must be a non-negative integer`);
+    }
+    let id: string | undefined;
+    if (raw.id !== undefined) {
+      if (typeof raw.id !== 'string' || raw.id.length === 0 || raw.id.length > 256) {
+        throw fail(`${base}.id must be a non-empty string`);
+      }
+      id = raw.id;
+    }
+    if (raw.type !== undefined && raw.type !== 'function') {
+      throw fail(`${base}.type must be 'function'`);
+    }
+    let fn: { readonly name?: string; readonly arguments?: string } | undefined;
+    if (raw.function !== undefined) {
+      if (!isPlainObject(raw.function)) throw fail(`${base}.function must be an object`);
+      for (const key of Object.keys(raw.function)) {
+        if (key !== 'name' && key !== 'arguments') {
+          throw fail(`${base}.function.${key} is not a supported field`);
+        }
+      }
+      let name: string | undefined;
+      if (raw.function.name !== undefined) {
+        if (
+          typeof raw.function.name !== 'string' ||
+          raw.function.name.length === 0 ||
+          raw.function.name.length > 256
+        ) {
+          throw fail(`${base}.function.name must be a non-empty string`);
+        }
+        name = raw.function.name;
+      }
+      let args: string | undefined;
+      if (raw.function.arguments !== undefined) {
+        if (typeof raw.function.arguments !== 'string') {
+          throw fail(`${base}.function.arguments must be a string`);
+        }
+        args = raw.function.arguments;
+      }
+      fn = {
+        ...(name === undefined ? {} : { name }),
+        ...(args === undefined ? {} : { arguments: args }),
+      };
+    }
+    if (id === undefined && raw.type === undefined && fn === undefined) {
+      throw fail(`${base} must carry id, type or function`);
+    }
+    deltas.push({
+      index: raw.index,
+      ...(id === undefined ? {} : { id }),
+      ...(raw.type === undefined ? {} : { type: 'function' as const }),
+      ...(fn === undefined ? {} : { function: fn }),
+    });
+  }
+  return deltas.length === 0 ? undefined : deltas;
 }
 
 function tokenCount(value: unknown, field: string): number {
@@ -173,7 +283,17 @@ export function fromWireResponse(value: unknown, fallbackModel: string): LlmComp
   const choice = choices[0];
   if (!isPlainObject(choice)) throw badLlmResponse('response.choices[0] must be an object');
   const message = choice.message;
-  if (!isPlainObject(message) || typeof message.content !== 'string') {
+  if (!isPlainObject(message)) throw badLlmResponse('response message must be an object');
+  const toolCalls = parseLlmToolCalls(message.tool_calls);
+  let content: string;
+  if (typeof message.content === 'string') {
+    content = message.content;
+  } else if (
+    toolCalls !== undefined &&
+    (message.content === undefined || message.content === null)
+  ) {
+    content = '';
+  } else {
     throw badLlmResponse('response message content must be a string');
   }
   const rawReasoning = message.reasoning_content;
@@ -189,10 +309,11 @@ export function fromWireResponse(value: unknown, fallbackModel: string): LlmComp
   const model =
     typeof value.model === 'string' && value.model.length > 0 ? value.model : fallbackModel;
   return {
-    content: message.content,
+    content,
     reasoningContent,
     finishReason,
     model,
+    ...(toolCalls === undefined ? {} : { toolCalls }),
     usage: parseUsage(value.usage),
   };
 }
@@ -201,6 +322,7 @@ export interface ParsedStreamChunk {
   readonly content?: string;
   readonly reasoningContent?: string;
   readonly finishReason?: string;
+  readonly toolCalls?: readonly LlmToolCallDelta[];
   readonly model: string;
   readonly usage?: LlmUsage;
 }
@@ -219,6 +341,7 @@ export function parseStreamChunk(data: string, fallbackModel: string): ParsedStr
   let content: string | undefined;
   let reasoningContent: string | undefined;
   let finishReason: string | undefined;
+  let toolCalls: LlmToolCallDelta[] | undefined;
   if (choices.length > 0) {
     const choice = choices[0];
     if (!isPlainObject(choice)) throw badLlmResponse('stream choice must be an object');
@@ -239,6 +362,7 @@ export function parseStreamChunk(data: string, fallbackModel: string): ParsedStr
         }
         if (rawReasoning.length > 0) reasoningContent = rawReasoning;
       }
+      toolCalls = parseLlmToolCallDeltas(delta.tool_calls);
     }
     const rawFinish = choice.finish_reason;
     if (rawFinish !== undefined && rawFinish !== null) {
@@ -256,6 +380,7 @@ export function parseStreamChunk(data: string, fallbackModel: string): ParsedStr
     ...(content === undefined ? {} : { content }),
     ...(reasoningContent === undefined ? {} : { reasoningContent }),
     ...(finishReason === undefined ? {} : { finishReason }),
+    ...(toolCalls === undefined ? {} : { toolCalls }),
     model,
     ...(usage === undefined ? {} : { usage }),
   };
@@ -270,6 +395,10 @@ class OpenAiLlmStream implements LlmStreamHandle {
   #model: string;
   #usage: LlmUsage | undefined;
   #done = false;
+  readonly #toolCalls = new Map<
+    number,
+    { id: string; name: string; arguments: string }
+  >();
 
   constructor(frames: AsyncGenerator<string>, fallbackModel: string) {
     this.#frames = frames;
@@ -293,17 +422,31 @@ class OpenAiLlmStream implements LlmStreamHandle {
       if (parsed.content !== undefined) this.#content += parsed.content;
       if (parsed.reasoningContent !== undefined) this.#reasoning += parsed.reasoningContent;
       if (parsed.finishReason !== undefined) this.#finishReason = parsed.finishReason;
+      if (parsed.toolCalls !== undefined) {
+        for (const call of parsed.toolCalls) {
+          let state = this.#toolCalls.get(call.index);
+          if (state === undefined) {
+            state = { id: '', name: '', arguments: '' };
+            this.#toolCalls.set(call.index, state);
+          }
+          if (call.id !== undefined) state.id = call.id;
+          if (call.function?.name !== undefined) state.name += call.function.name;
+          if (call.function?.arguments !== undefined) state.arguments += call.function.arguments;
+        }
+      }
       const delta: LlmStreamDelta = {
         ...(parsed.content === undefined ? {} : { content: parsed.content }),
         ...(parsed.reasoningContent === undefined
           ? {}
           : { reasoningContent: parsed.reasoningContent }),
         ...(parsed.finishReason === undefined ? {} : { finishReason: parsed.finishReason }),
+        ...(parsed.toolCalls === undefined ? {} : { toolCalls: parsed.toolCalls }),
       };
       if (
         parsed.content !== undefined ||
         parsed.reasoningContent !== undefined ||
-        parsed.finishReason !== undefined
+        parsed.finishReason !== undefined ||
+        parsed.toolCalls !== undefined
       ) {
         return delta;
       }
@@ -311,11 +454,19 @@ class OpenAiLlmStream implements LlmStreamHandle {
   }
 
   completion(): LlmCompletion {
+    const toolCalls: LlmToolCall[] = [...this.#toolCalls.entries()]
+      .sort(([left], [right]) => left - right)
+      .map(([, state]) => ({
+        id: state.id,
+        type: 'function' as const,
+        function: { name: state.name, arguments: state.arguments },
+      }));
     return {
       content: this.#content,
       reasoningContent: this.#reasoning.length > 0 ? this.#reasoning : null,
       finishReason: this.#finishReason ?? 'stop',
       model: this.#model,
+      ...(toolCalls.length === 0 ? {} : { toolCalls }),
       usage: this.#usage ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
     };
   }

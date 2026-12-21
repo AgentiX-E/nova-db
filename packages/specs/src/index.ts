@@ -26,6 +26,10 @@ export type {
   LlmReasoningStyle,
   LlmRole,
   LlmTier,
+  LlmToolCall,
+  LlmToolCallDelta,
+  LlmToolCallFunction,
+  LlmToolCallFunctionDelta,
   LlmUsage,
 } from './core/ai.ts';
 export type {

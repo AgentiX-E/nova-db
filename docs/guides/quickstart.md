@@ -638,6 +638,9 @@ const embeddings = await client.embeddings.create({ model: 'embed-1', input: ['h
 
 Streaming uses `stream: true` (and optionally `stream_options: { include_usage: true }`);
 failures answer the OpenAI error envelope with the NovaDB error code in `error.code`.
+Assistant messages may carry `tool_calls` (with null content when a turn only calls tools),
+tool results use `tool_call_id`, and streamed `tool_calls` delta fragments are forwarded to
+SDK clients with `index`/`id`/`type`/`function` fields.
 Routing (`tier: "strong" | "weak"`), token budgets (`ai.budget.*`) and
 embedding cache settings come from the `llm`, `embedding` and `ai` startup configuration
 blocks; `POST /admin/llm/resolve` reports which provider wins by priority. The usage ledger,

@@ -660,6 +660,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             if (delta.reasoningContent !== undefined) {
               body.reasoning_content = delta.reasoningContent;
             }
+            if (delta.toolCalls !== undefined) body.tool_calls = delta.toolCalls;
             frame(
               formatOpenAiChatChunk(id, created, parsed.model, body, delta.finishReason ?? null),
             );

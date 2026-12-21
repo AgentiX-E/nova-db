@@ -25,6 +25,8 @@ import {
 import {
   normalizeEffort,
   OpenAiCompatibleLlmProvider,
+  parseLlmToolCallDeltas,
+  parseLlmToolCalls,
   type CredentialResolver,
   type LlmCompletion,
   type LlmEffort,
@@ -54,7 +56,14 @@ export interface AiPlaneOptions {
   readonly embeddingProvider?: EmbeddingProvider;
 }
 
-const MESSAGE_KEYS = new Set(['role', 'content', 'name', 'toolCallId', 'reasoningContent']);
+const MESSAGE_KEYS = new Set([
+  'role',
+  'content',
+  'name',
+  'toolCallId',
+  'toolCalls',
+  'reasoningContent',
+]);
 const CHAT_KEYS = new Set([
   'messages',
   'model',
@@ -213,6 +222,10 @@ function parseMessage(value: unknown, field: string): NormalizedLlmMessage {
     throw bad(`${field}.role must be system, user, assistant or tool`);
   }
   if (typeof record.content !== 'string') throw bad(`${field}.content must be a string`);
+  const toolCalls = parseLlmToolCalls(record.toolCalls, (detail) => bad(`${field}.${detail}`));
+  if (toolCalls !== undefined && role !== 'assistant') {
+    throw bad(`${field}.toolCalls is only valid for assistant messages`);
+  }
   const name = optionalString(record.name, `${field}.name`, 256);
   const toolCallId = optionalString(record.toolCallId, `${field}.toolCallId`, 256);
   let reasoningContent: string | undefined;
@@ -227,6 +240,7 @@ function parseMessage(value: unknown, field: string): NormalizedLlmMessage {
     content: record.content,
     ...(name === undefined ? {} : { name }),
     ...(toolCallId === undefined ? {} : { toolCallId }),
+    ...(toolCalls === undefined ? {} : { toolCalls }),
     ...(reasoningContent === undefined ? {} : { reasoningContent }),
   };
 }
@@ -368,6 +382,9 @@ function validateLlmCompletion(value: unknown): LlmChatResponse {
   if (typeof value.content !== 'string') {
     throw new NovaError('E_AI_LLM_BAD_RESPONSE', 'provider completion content must be a string');
   }
+  const toolCalls = parseLlmToolCalls(value.toolCalls, (detail) => {
+    return new NovaError('E_AI_LLM_BAD_RESPONSE', `provider ${detail}`);
+  });
   let reasoningContent: string | null = null;
   if (value.reasoningContent !== undefined && value.reasoningContent !== null) {
     if (typeof value.reasoningContent !== 'string') {
@@ -403,6 +420,7 @@ function validateLlmCompletion(value: unknown): LlmChatResponse {
     reasoningContent,
     finishReason: value.finishReason,
     model: value.model,
+    ...(toolCalls === undefined ? {} : { toolCalls }),
     usage: normalized,
   };
 }
@@ -421,7 +439,7 @@ function requireUsageTokens(
   return value;
 }
 
-const STREAM_DELTA_KEYS = new Set(['content', 'reasoningContent', 'finishReason']);
+const STREAM_DELTA_KEYS = new Set(['content', 'reasoningContent', 'finishReason', 'toolCalls']);
 
 function streamDeltaField(
   record: Record<string, unknown>,
@@ -447,16 +465,25 @@ function validateStreamDelta(value: unknown): LlmStreamDelta {
   const content = streamDeltaField(value, 'content');
   const reasoningContent = streamDeltaField(value, 'reasoningContent');
   const finishReason = streamDeltaField(value, 'finishReason');
-  if (content === undefined && reasoningContent === undefined && finishReason === undefined) {
+  const toolCalls = parseLlmToolCallDeltas(value.toolCalls, (detail) => {
+    return new NovaError('E_AI_LLM_BAD_RESPONSE', `stream delta ${detail}`);
+  });
+  if (
+    content === undefined &&
+    reasoningContent === undefined &&
+    finishReason === undefined &&
+    toolCalls === undefined
+  ) {
     throw new NovaError(
       'E_AI_LLM_BAD_RESPONSE',
-      'stream delta must carry content, reasoningContent or finishReason',
+      'stream delta must carry content, reasoningContent, finishReason or toolCalls',
     );
   }
   return {
     ...(content === undefined ? {} : { content }),
     ...(reasoningContent === undefined ? {} : { reasoningContent }),
     ...(finishReason === undefined ? {} : { finishReason }),
+    ...(toolCalls === undefined ? {} : { toolCalls }),
   };
 }
 
@@ -483,6 +510,16 @@ class SingleShotChatStream implements ChatStreamSession {
       ...(this.#completion.reasoningContent === null
         ? {}
         : { reasoningContent: this.#completion.reasoningContent }),
+      ...(this.#completion.toolCalls === undefined
+        ? {}
+        : {
+            toolCalls: this.#completion.toolCalls.map((call, index) => ({
+              index,
+              id: call.id,
+              type: call.type,
+              function: call.function,
+            })),
+          }),
       finishReason: this.#completion.finishReason,
     };
     return Promise.resolve(delta);

@@ -284,20 +284,29 @@ creates an OpenAI-compatible provider when `llm.provider` is `openai-compatible`
 `local-hash`.
 
 `POST /llm/chat` accepts a closed body: non-empty `messages` (`role` in `system`, `user`,
-`assistant`, `tool`; string `content`; optional `name`, `toolCallId`, `reasoningContent`),
-optional `model`, `tier` (`strong` or `weak`; requires `ai.routing.enabled`), `temperature`
-(`0..2`), `topP` (`0..1`), `maxTokens` (positive integer), `reasoning` (`enabled` boolean and
-`effort`, with aliases `minimal`/`low`, `medium`/`high`/`xhigh`, `max`/`ultra` normalized to
-`low`/`high`/`max`), `tools`, `toolChoice`, `responseFormat` (`json` or `text`) and `runId`.
-When routing is enabled and no explicit `model` is given, the tier (defaulting to `strong`
-when reasoning is enabled and `weak` otherwise) selects the configured model and optional
-reasoning-style override. Responses carry `{content, reasoningContent, finishReason, model,
-usage}` with `usage.reasoningTokens` when reported by the provider.
+`assistant`, `tool`; string `content`; optional `name`, `toolCallId`, `toolCalls` on
+`assistant` messages, `reasoningContent`), optional `model`, `tier` (`strong` or `weak`;
+requires `ai.routing.enabled`), `temperature` (`0..2`), `topP` (`0..1`), `maxTokens`
+(positive integer), `reasoning` (`enabled` boolean and `effort`, with aliases
+`minimal`/`low`, `medium`/`high`/`xhigh`, `max`/`ultra` normalized to `low`/`high`/`max`),
+`tools`, `toolChoice`, `responseFormat` (`json` or `text`) and `runId`. A `toolCalls` entry
+is `{id, type: "function", function: {name, arguments}}`; it is forwarded as `tool_calls`
+on the upstream message, and `toolCallId` is forwarded as `tool_call_id`. When routing is
+enabled and no explicit `model` is given, the tier (defaulting to `strong` when reasoning
+is enabled and `weak` otherwise) selects the configured model and optional reasoning-style
+override. Responses carry `{content, reasoningContent, finishReason, model, toolCalls?,
+usage}`, with `toolCalls` present when the provider returned tool calls (a null upstream
+content with tool calls normalizes to empty `content`) and `usage.reasoningTokens` when
+reported by the provider.
 
 `POST /llm/chat/stream` accepts the same closed chat body and answers `text/event-stream`
 with `Cache-Control: no-store` and `X-Accel-Buffering: no`. Each delta frame is
-`data: {"content"?: string, "reasoningContent"?: string, "finishReason"?: string}\n\n`;
-the stream ends with `data: [DONE]\n\n`. Pre-stream failures use the regular
+`data: {"content"?: string, "reasoningContent"?: string, "finishReason"?: string,
+"toolCalls"?: [...]}\n\n`; a `toolCalls` delta entry carries `index` and optional `id`,
+`type: "function"` and `function: {name?, arguments?}` fragments, and the stream ends with
+`data: [DONE]\n\n`. The built-in provider aggregates upstream tool-call fragments per
+index (in index order) into the completed provider result while still emitting each
+fragment as a delta. Pre-stream failures use the regular
 `application/problem+json` response. A failure after the stream has started emits
 `data: {"error":{"code","detail"?,"retryable"}}\n\n` followed by `data: [DONE]\n\n`;
 usage is recorded only when the stream completes successfully. Built-in providers stream
@@ -312,18 +321,22 @@ OpenAI-compatible client facade: the gateway also serves `POST /v1/chat/completi
 `POST /v1/embeddings` and `GET /v1/models` with the OpenAI wire shapes so official OpenAI
 SDK clients can connect with a base URL of `<server>/v1`. `POST /v1/chat/completions`
 accepts the closed OpenAI subset `model` (required), non-empty `messages` (`role` in
-`system`, `developer`, `user`, `assistant`, `tool`; string `content`; optional `name`,
-`tool_call_id`, `reasoning_content`), `temperature` (`0..2`), `top_p` (`0..1`), `max_tokens`
-or `max_completion_tokens`, `stream`, `stream_options.include_usage` (requires `stream:
-true`), `reasoning_effort` (alias-normalized to `low`/`high`/`max`), `tools`, `tool_choice`,
-`response_format` (`text` or `json_object`) and `n` (must be `1`); `developer` messages are
-mapped to `system` and unknown fields are refused with `422 E_AI_BAD_REQUEST`.
+`system`, `developer`, `user`, `assistant`, `tool`; string `content`, or null/omitted
+content on an assistant message carrying `tool_calls`; optional `name`, `tool_call_id`,
+`tool_calls` on assistant messages, `refusal` string or null metadata, `reasoning_content`),
+`temperature` (`0..2`), `top_p` (`0..1`), `max_tokens` or `max_completion_tokens`, `stream`,
+`stream_options.include_usage` (requires `stream: true`), `reasoning_effort`
+(alias-normalized to `low`/`high`/`max`), `tools`, `tool_choice`, `response_format` (`text`
+or `json_object`) and `n` (must be `1`); `developer` messages are mapped to `system` and
+unknown fields are refused with `422 E_AI_BAD_REQUEST`.
 Non-streaming calls return `chat.completion` with `choices[0].message` (including
-`reasoning_content` when the provider returns it) and `usage` (`prompt_tokens`,
-`completion_tokens`, `total_tokens`, optional `completion_tokens_details.reasoning_tokens`).
-Streaming calls return `chat.completion.chunk` frames (a role chunk, content and
-`reasoning_content` delta chunks, a finish chunk and, when `stream_options.include_usage` is
-true, a final usage-only chunk with `choices: []`) followed by `[DONE]`.
+`reasoning_content` when the provider returns it, `tool_calls` when the provider returned
+tool calls, and `content: null` when content is empty alongside tool calls) and `usage`
+(`prompt_tokens`, `completion_tokens`, `total_tokens`, optional
+`completion_tokens_details.reasoning_tokens`). Streaming calls return `chat.completion.chunk`
+frames (a role chunk, content/`reasoning_content`/`tool_calls` delta chunks, a finish chunk
+and, when `stream_options.include_usage` is true, a final usage-only chunk with
+`choices: []`) followed by `[DONE]`.
 `POST /v1/embeddings` maps `model` plus string or string-array `input` onto the embedding
 plane and answers the `list` shape with per-item `embedding` in `float` or `base64` encoding
 (`encoding_format`); `dimensions` and token-array inputs are not supported. `GET
@@ -337,9 +350,10 @@ maps 400/409/422 to `invalid_request_error`, 401 to `authentication_error`, 403 
 facade enforces the same tenant header, rate limits, budgets and `novadb.extension.llm:invoke`
 / `novadb.extension.embedding:query` authorization as the native routes. Interoperability
 is covered by tests that drive the official `openai` npm SDK (`baseURL: <server>/v1`) for
-non-streaming chat, streaming chat with and without usage, embeddings (float, base64 and
-cache hits), model listing and SDK error decoding; the SDK is a dev-only dependency and the
-product runtime imports no external AI SDK.
+non-streaming chat, streaming chat with and without usage, tool-call round-trips (assistant
+`tool_calls` with null content, tool results and streamed `tool_calls` deltas), embeddings
+(float, base64 and cache hits), model listing and SDK error decoding; the SDK is a
+dev-only dependency and the product runtime imports no external AI SDK.
 
 `POST /embedding/embed` accepts `{input, model?}` where `input` is a non-empty string or an
 array of non-empty strings no longer than `embedding.maxPending`; duplicates are embedded
@@ -395,5 +409,7 @@ and no vendor SDK or external library is required to call the plane; official Op
 clients can connect through the `/v1/chat/completions`, `/v1/embeddings` and `/v1/models`
 facade, which implements a closed subset of the OpenAI request fields (`stream_options`
 supports only `include_usage`, `n` must be `1`, embeddings accept strings only, and
-`dimensions`, penalties and token accounting fields are refused with `E_AI_BAD_REQUEST`)
-and does not aggregate streamed `tool_calls` deltas.
+`dimensions`, penalties and token accounting fields are refused with `E_AI_BAD_REQUEST`);
+the provider plane aggregates streamed upstream `tool_calls` fragments per index into its
+completed result while the facade forwards each fragment to SDK clients for assembly, and
+`/v1/responses`, multimodal content arrays and stream resumption remain unsupported.

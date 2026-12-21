@@ -686,8 +686,8 @@ role carrying `novadb.extension.llm:invoke` for LLM, usage and LLM admin routes 
 
 | Route | Behavior |
 |---|---|
-| `POST /llm/chat` | Validate a closed chat body (`messages`, optional `model`, `tier`, `temperature`, `topP`, `maxTokens`, `reasoning`, `tools`, `toolChoice`, `responseFormat`, `runId`), apply tier routing when enabled, call the resolved provider and record usage |
-| `POST /llm/chat/stream` | Same closed chat body; answers `text/event-stream` (`Cache-Control: no-store`, `X-Accel-Buffering: no`) with `data: {content?, reasoningContent?, finishReason?}` delta frames and a final `data: [DONE]`; mid-stream failures emit `data: {"error":{code, detail?, retryable}}` then `[DONE]`; built-in providers stream upstream SSE, injected providers without `stream` fall back to one completion frame |
+| `POST /llm/chat` | Validate a closed chat body (`messages` with optional assistant `toolCalls`, optional `model`, `tier`, `temperature`, `topP`, `maxTokens`, `reasoning`, `tools`, `toolChoice`, `responseFormat`, `runId`), apply tier routing when enabled, call the resolved provider, return `toolCalls` when present and record usage |
+| `POST /llm/chat/stream` | Same closed chat body; answers `text/event-stream` (`Cache-Control: no-store`, `X-Accel-Buffering: no`) with `data: {content?, reasoningContent?, finishReason?, toolCalls?}` delta frames and a final `data: [DONE]`; `toolCalls` deltas carry `index` plus optional `id`/`type`/`function` fragments; mid-stream failures emit `data: {"error":{code, detail?, retryable}}` then `[DONE]`; built-in providers stream upstream SSE and aggregate tool-call fragments per index, injected providers without `stream` fall back to one completion frame |
 | `POST /embedding/embed` | Validate `{input, model?}`, deduplicate texts, serve per-tenant cached vectors, batch uncached texts by `embedding.batchSize`, record usage and return vectors in input order |
 | `GET /ai/usage` | Per-tenant LLM/embedding counters, budget snapshot (`usedTokens`, `costMicros`, `costCny`, `remainingTokens`, `exhausted`, per-run tokens) and embedding cache snapshot (`entries`, `hits`, `misses`, `savedTokens`) |
 | `GET /admin/llm/capabilities` | LLM configuration summary, top provider capabilities, candidate list, routing summary and budget summary |
@@ -696,27 +696,33 @@ role carrying `novadb.extension.llm:invoke` for LLM, usage and LLM admin routes 
 | `GET /admin/embedding/capabilities` | Embedding configuration summary, provider capabilities, candidates and cache status |
 | `POST /admin/embedding/resolve` | Resolve `novadb.ai.embedding` or alias `novadb.embedding.provider` |
 | `POST /admin/embedding/providers` | Register an `http` provider (`baseUrl`, `model`, optional `apiKeyRef`, `dimensions`, `priority`) or `local-hash` provider (optional `model`, `dimensions` default `384`, `priority`; `baseUrl`/`apiKeyRef` refused) |
-| `POST /v1/chat/completions` | OpenAI-compatible chat completions facade (`model`, `messages`, optional sampling/tool/response-format/`reasoning_effort`/`stream`/`stream_options`/`n=1`); answers `chat.completion` or `chat.completion.chunk` SSE chunks and `[DONE]`, with OpenAI error envelopes on failure |
+| `POST /v1/chat/completions` | OpenAI-compatible chat completions facade (`model`, `messages` including assistant `tool_calls`/null content and tool results, optional sampling/tool/response-format/`reasoning_effort`/`stream`/`stream_options`/`n=1`); answers `chat.completion` (with `tool_calls` and null content when calls are present) or `chat.completion.chunk` SSE chunks including `tool_calls` deltas and `[DONE]`, with OpenAI error envelopes on failure |
 | `POST /v1/embeddings` | OpenAI-compatible embeddings facade (`model`, string or string-array `input`, optional `encoding_format` `float`/`base64`); answers the OpenAI `list` shape and honors the tenant embedding cache |
 | `GET /v1/models` | OpenAI-compatible model list of configured and registered LLM, routing and embedding model ids |
 
-`POST /llm/chat` returns `{content, reasoningContent, finishReason, model, usage}`; reasoning
-usage includes `reasoningTokens` when the provider reports it. `POST /llm/chat/stream` emits
-delta frames until `data: [DONE]`; `/v1/llm/*` and `/v1/embedding/*` are prefix aliases of
-the same handlers and RBAC operations (for example `/v1/llm/chat`, `/v1/llm/chat/stream`
-and `/v1/embedding/embed`). The OpenAI-compatible client facade on `POST
-/v1/chat/completions`, `POST /v1/embeddings` and `GET /v1/models` lets official OpenAI SDK
-clients connect with a base URL of `<server>/v1`: chat requests accept a closed subset
-(`model`, `messages` with `system`/`developer`/`user`/`assistant`/`tool` roles and string
-content, `temperature`, `top_p`, `max_tokens` or `max_completion_tokens`, `stream`,
-`stream_options.include_usage`, `reasoning_effort`, `tools`, `tool_choice`,
-`response_format` `text`/`json_object`, `n=1`), streaming replies use
-`chat.completion.chunk` frames (role, content/`reasoning_content` deltas, finish chunk and
-an optional usage-only chunk) ending in `[DONE]`, embeddings accept strings with `float` or
-`base64` encoding, and failures use `{"error":{"message","type","param","code"}}` with the
-NovaDB named code in `code`; the facade shares the same tenant header, budgets, RBAC
-operations and error status codes as the native routes and is verified with the official
-`openai` npm SDK as a dev-only test dependency. The built-in OpenAI-compatible provider streams upstream SSE
+`POST /llm/chat` returns `{content, reasoningContent, finishReason, model, toolCalls?,
+usage}`; `toolCalls` entries are `{id, type: "function", function: {name, arguments}}` and
+reasoning usage includes `reasoningTokens` when the provider reports it. Reasoning-enabled
+assistant messages may carry `toolCalls` in requests, and tool results carry `toolCallId`.
+`POST /llm/chat/stream` emits delta frames (including `toolCalls` fragments) until
+`data: [DONE]`; `/v1/llm/*` and `/v1/embedding/*` are prefix aliases of the same handlers
+and RBAC operations (for example `/v1/llm/chat`, `/v1/llm/chat/stream` and
+`/v1/embedding/embed`). The OpenAI-compatible client facade on `POST /v1/chat/completions`,
+`POST /v1/embeddings` and `GET /v1/models` lets official OpenAI SDK clients connect with a
+base URL of `<server>/v1`: chat requests accept a closed subset (`model`, `messages` with
+`system`/`developer`/`user`/`assistant`/`tool` roles, string content or null content on
+assistant messages carrying `tool_calls`, assistant `tool_calls` and optional `refusal`
+metadata, `tool_call_id`, `temperature`, `top_p`, `max_tokens` or
+`max_completion_tokens`, `stream`, `stream_options.include_usage`, `reasoning_effort`,
+`tools`, `tool_choice`, `response_format` `text`/`json_object`, `n=1`), streaming replies
+use `chat.completion.chunk` frames (role, content/`reasoning_content`/`tool_calls` deltas,
+finish chunk and an optional usage-only chunk) ending in `[DONE]`, non-streaming replies
+carry `tool_calls` and null content for call-only assistant turns, embeddings accept
+strings with `float` or `base64` encoding, and failures use
+`{"error":{"message","type","param","code"}}` with the NovaDB named code in `code`; the
+facade shares the same tenant header, budgets, RBAC operations and error status codes as
+the native routes and is verified with the official `openai` npm SDK as a dev-only test
+dependency. The built-in OpenAI-compatible provider streams upstream SSE
 chunks using `stream: true` and `stream_options: {include_usage: true}`, validates chunk
 shapes and the `[DONE]` sentinel, and records usage only after a completed stream. With `ai.routing.enabled`, a
 missing explicit `model` is resolved by `tier` (`strong` or `weak`; the default is `strong`

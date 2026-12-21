@@ -300,9 +300,11 @@ validated restoration on restart.
   equal top-priority ties, and exposes deterministic resolution and candidate listings.
 - **Providers.** `llm.ts` implements an OpenAI-compatible chat provider that translates
   `generic` and DeepSeek `deepseek` reasoning styles, strips `temperature` while reasoning
-  is enabled, validates response choices and usage, resolves API key references at call
-  time, and streams upstream SSE chunks (`stream: true`, `stream_options.include_usage`,
-  incremental chunk validation and a strict `[DONE]` sentinel) through `sse.ts`. A provider
+  is enabled, validates response choices, usage and assistant `tool_calls` (accepting a
+  null content when calls are present), resolves API key references at call time, and
+  streams upstream SSE chunks (`stream: true`, `stream_options.include_usage`,
+  incremental chunk validation, per-index tool-call delta aggregation and a strict
+  `[DONE]` sentinel) through `sse.ts`. A provider
   without a `stream` method falls back to one completion frame. `embedding.ts` implements a
   deterministic offline `local-hash` provider and an HTTP embedding provider with batched
   requests and dimension validation, plus a content-addressed tenant-scoped LRU cache keyed
@@ -322,7 +324,8 @@ validated restoration on restart.
   model lists and error envelopes for `POST /v1/chat/completions`, `POST /v1/embeddings`
   and `GET /v1/models`, translating them onto the same plan, budgets, cache and RBAC
   operations so official OpenAI SDK clients interoperate without duplicating provider
-  logic.
+  logic. Assistant `tool_calls`, tool results with `tool_call_id` and streamed
+  `tool_calls` delta fragments round-trip through the same facade.
 
 ## 4. Data model
 
@@ -453,7 +456,8 @@ provider plane are the model boundary and its cost controls: `POST /llm/chat`,
 described in [section 3.8](#38-ai-extension-provider-plane), plus `/v1/llm/*` and
 `/v1/embedding/*` prefix aliases, plus the OpenAI-compatible client facade on
 `POST /v1/chat/completions`, `POST /v1/embeddings` and `GET /v1/models` (official `openai`
-SDK interop is tested as a dev-only dependency; the runtime imports no external AI SDK). The
+SDK interop, including assistant tool calls, tool results and streamed tool deltas, is
+tested as a dev-only dependency; the runtime imports no external AI SDK). The
 `llm`, `embedding` and `ai` startup
 configuration blocks validate provider endpoints, credentials references, headers,
 priorities, retries, budgets, tier routing, cache scope and state persistence; runtime

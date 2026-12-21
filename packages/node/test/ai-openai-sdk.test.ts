@@ -562,3 +562,232 @@ test('OpenAI streaming facade falls back to single-shot providers with usage', a
     await ts.close();
   }
 });
+
+test('official OpenAI SDK round-trips tool calls, tool results and streamed tool deltas', async () => {
+  const upstream = await startUpstream((request, response) => {
+    if (!request.url.endsWith('/chat/completions')) {
+      response.writeHead(404, { 'content-type': 'application/json' });
+      response.end('{}');
+      return;
+    }
+    const body = JSON.parse(request.body) as {
+      stream?: boolean;
+      messages?: readonly { role?: string }[];
+    };
+    if (body.stream === true) {
+      response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+      const send = (value: unknown): void => {
+        response.write(`data: ${JSON.stringify(value)}\n\n`);
+      };
+      send({
+        id: 'up-tool-stream',
+        model: 'deepseek-chat',
+        choices: [{ delta: { role: 'assistant' }, finish_reason: null }],
+      });
+      send({
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: 'call_weather_stream',
+                  type: 'function',
+                  function: { name: 'get_weather', arguments: '' },
+                },
+              ],
+            },
+            finish_reason: null,
+          },
+        ],
+      });
+      send({
+        choices: [
+          {
+            delta: {
+              tool_calls: [{ index: 0, function: { arguments: '{"city":' } }],
+            },
+            finish_reason: null,
+          },
+        ],
+      });
+      send({
+        choices: [
+          {
+            delta: {
+              tool_calls: [{ index: 0, function: { arguments: '"Paris"}' } }],
+            },
+            finish_reason: null,
+          },
+        ],
+      });
+      send({
+        choices: [{ delta: {}, finish_reason: 'tool_calls' }],
+      });
+      send({
+        choices: [],
+        usage: { prompt_tokens: 6, completion_tokens: 3, total_tokens: 9 },
+      });
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    const hasToolResult = body.messages?.some((message) => message.role === 'tool') ?? false;
+    response.writeHead(200, { 'content-type': 'application/json' });
+    if (hasToolResult) {
+      response.end(
+        JSON.stringify({
+          model: 'deepseek-chat',
+          choices: [
+            {
+              message: { role: 'assistant', content: 'The weather is sunny.' },
+              finish_reason: 'stop',
+            },
+          ],
+          usage: { prompt_tokens: 8, completion_tokens: 5, total_tokens: 13 },
+        }),
+      );
+      return;
+    }
+    response.end(
+      JSON.stringify({
+        model: 'deepseek-chat',
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: null,
+              tool_calls: [
+                {
+                  id: 'call_weather_1',
+                  type: 'function',
+                  function: { name: 'get_weather', arguments: '{"city":"Paris"}' },
+                },
+              ],
+            },
+            finish_reason: 'tool_calls',
+          },
+        ],
+        usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
+      }),
+    );
+  });
+  const ts = await start(providerConfig(upstream.url), { credentialResolver });
+  try {
+    const client = sdkClient(ts.base);
+    const tools: OpenAI.Chat.Completions.ChatCompletionTool[] = [
+      {
+        type: 'function',
+        function: {
+          name: 'get_weather',
+          description: 'Read the current weather for a city',
+          parameters: {
+            type: 'object',
+            properties: { city: { type: 'string' } },
+            required: ['city'],
+          },
+        },
+      },
+    ];
+    const first = await client.chat.completions.create({
+      model: 'deepseek-chat',
+      messages: [{ role: 'user', content: 'Weather in Paris?' }],
+      tools,
+      tool_choice: 'auto',
+    });
+    assert.equal(first.choices[0]?.finish_reason, 'tool_calls');
+    const assistant = first.choices[0]?.message;
+    assert.ok(assistant !== undefined);
+    assert.equal(assistant.role, 'assistant');
+    assert.equal(assistant.content, null);
+    assert.deepEqual(assistant.tool_calls, [
+      {
+        id: 'call_weather_1',
+        type: 'function',
+        function: { name: 'get_weather', arguments: '{"city":"Paris"}' },
+      },
+    ]);
+    const firstRequest = JSON.parse(upstream.requests[0]?.body ?? '{}') as Record<string, unknown>;
+    assert.deepEqual(firstRequest.tools, tools);
+    assert.equal(firstRequest.tool_choice, 'auto');
+
+    const callId = assistant.tool_calls?.[0]?.id as string;
+    const second = await client.chat.completions.create({
+      model: 'deepseek-chat',
+      messages: [
+        { role: 'user', content: 'Weather in Paris?' },
+        assistant as OpenAI.Chat.Completions.ChatCompletionAssistantMessageParam,
+        { role: 'tool', tool_call_id: callId, content: 'sunny' },
+      ],
+    });
+    assert.equal(second.choices[0]?.message.content, 'The weather is sunny.');
+    const secondRequest = JSON.parse(upstream.requests[1]?.body ?? '{}') as {
+      messages: readonly Record<string, unknown>[];
+    };
+    assert.equal(secondRequest.messages[1]?.role, 'assistant');
+    assert.deepEqual(secondRequest.messages[1]?.tool_calls, assistant.tool_calls);
+    assert.equal(secondRequest.messages[2]?.role, 'tool');
+    assert.equal(secondRequest.messages[2]?.tool_call_id, callId);
+    assert.equal(secondRequest.messages[2]?.content, 'sunny');
+
+    const stream = await client.chat.completions.create({
+      model: 'deepseek-chat',
+      messages: [{ role: 'user', content: 'Weather in Paris?' }],
+      tools,
+      stream: true,
+      stream_options: { include_usage: true },
+    });
+    let role = '';
+    let finish: string | null = null;
+    const streamedCalls: {
+      index: number;
+      id?: string;
+      type?: string;
+      name?: string;
+      arguments?: string;
+    }[] = [];
+    let usage: Record<string, unknown> | null = null;
+    let chunks = 0;
+    for await (const chunk of stream) {
+      chunks += 1;
+      const choice = chunk.choices[0];
+      if (choice !== undefined) {
+        const delta = choice.delta as unknown as Record<string, unknown>;
+        if (typeof delta.role === 'string') role = delta.role;
+        if (typeof choice.finish_reason === 'string') finish = choice.finish_reason;
+        const toolDeltas = choice.delta.tool_calls;
+        if (toolDeltas !== undefined) {
+          for (const toolDelta of toolDeltas) {
+            streamedCalls.push({
+              index: toolDelta.index,
+              ...(toolDelta.id === undefined ? {} : { id: toolDelta.id }),
+              ...(toolDelta.type === undefined ? {} : { type: toolDelta.type }),
+              ...(toolDelta.function?.name === undefined
+                ? {}
+                : { name: toolDelta.function.name }),
+              ...(toolDelta.function?.arguments === undefined
+                ? {}
+                : { arguments: toolDelta.function.arguments }),
+            });
+          }
+        }
+      }
+      if (chunk.usage !== undefined) {
+        usage = chunk.usage as unknown as Record<string, unknown>;
+      }
+    }
+    assert.equal(role, 'assistant');
+    assert.equal(finish, 'tool_calls');
+    assert.deepEqual(streamedCalls, [
+      { index: 0, id: 'call_weather_stream', type: 'function', name: 'get_weather', arguments: '' },
+      { index: 0, arguments: '{"city":' },
+      { index: 0, arguments: '"Paris"}' },
+    ]);
+    assert.deepEqual(usage, { prompt_tokens: 6, completion_tokens: 3, total_tokens: 9 });
+    assert.equal(chunks, 6);
+    const streamRequest = JSON.parse(upstream.requests[2]?.body ?? '{}') as Record<string, unknown>;
+    assert.equal(streamRequest.stream, true);
+  } finally {
+    await ts.close();
+    await upstream.close();
+  }
+});
