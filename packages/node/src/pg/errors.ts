@@ -28,7 +28,10 @@ interface StateSpec {
  * HTTP projection for the reverse direction.
  */
 const STATES: Readonly<Record<string, StateSpec>> = {
+  '25001': { condition: 'active_sql_transaction', status: 400, code: 'E_BAD_REQUEST', retryable: false },
   '25006': { condition: 'read_only_sql_transaction', status: 403, code: 'WRITE_STATEMENT_REJECTED', retryable: false },
+  '25P01': { condition: 'no_active_sql_transaction', status: 400, code: 'E_BAD_REQUEST', retryable: false },
+  '25P02': { condition: 'in_failed_sql_transaction', status: 400, code: 'E_BAD_REQUEST', retryable: false },
   '42601': { condition: 'syntax_error', status: 400, code: 'E_VALIDATION_FAILED', retryable: false },
   '42501': { condition: 'insufficient_privilege', status: 401, code: 'E_UNAUTHORIZED', retryable: false },
   '22023': { condition: 'invalid_parameter_value', status: 400, code: 'E_VALIDATION_FAILED', retryable: false },

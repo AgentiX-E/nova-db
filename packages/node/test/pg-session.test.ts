@@ -618,7 +618,7 @@ test('trust session renders rows, envelope notice and matches HTTP results', asy
       ['CREATE TABLE t (a int)', '25006'],
       ['CALL proc()', '25006'],
       ['COPY orders TO STDOUT', '0A000'],
-      ['BEGIN', '0A000'],
+      ['SAVEPOINT s1', '0A000'],
       ['LISTEN channel', '0A000'],
       ['EXPLAIN SELECT * FROM orders', '0A000'],
       ['WITH x AS (SELECT 1) SELECT * FROM x', '0A000'],
@@ -1489,6 +1489,264 @@ test('cancel requests, session isolation and listener lifecycle', async () => {
 
     await env.close();
     await b.client.waitClosed();
+  } finally {
+    await env.close();
+  }
+});
+
+test('read-only transaction blocks track I/T/E status and PostgreSQL warnings', async () => {
+  const env = await startPg();
+  try {
+    const { client } = await connectTrusted(env.pgPort);
+    const readyStatus = (messages: readonly PgMessage[]): string => {
+      const ready = messages.at(-1)!;
+      assert.equal(ready.type, 'Z');
+      assert.equal(ready.payload.length, 1);
+      return String.fromCharCode(ready.payload[0]!);
+    };
+    const tag = (message: PgMessage): string => message.payload.subarray(0, message.payload.length - 1).toString('utf8');
+
+    client.sendQuery('BEGIN');
+    let result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['C', 'Z']);
+    assert.equal(tag(result[0]!), 'BEGIN');
+    assert.equal(readyStatus(result), 'T');
+
+    client.sendQuery('SELECT name FROM orders');
+    result = await client.readUntilReady();
+    assert.equal(result.filter((message) => message.type === 'D').length, 3);
+    assert.equal(readyStatus(result), 'T');
+
+    client.sendQuery('');
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['I', 'Z']);
+    assert.equal(readyStatus(result), 'T');
+
+    client.sendQuery('BEGIN WORK');
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['N', 'C', 'Z']);
+    assert.equal(fieldsOf(result[0]!.payload).S, 'WARNING');
+    assert.equal(fieldsOf(result[0]!.payload).C, '25001');
+    assert.equal(tag(result[1]!), 'BEGIN');
+    assert.equal(readyStatus(result), 'T');
+
+    client.sendQuery('START TRANSACTION ISOLATION LEVEL READ COMMITTED');
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['N', 'C', 'Z']);
+    assert.equal(fieldsOf(result[0]!.payload).C, '25001');
+    assert.equal(tag(result[1]!), 'START TRANSACTION');
+    assert.equal(readyStatus(result), 'T');
+
+    client.sendQuery('COMMIT');
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['C', 'Z']);
+    assert.equal(tag(result[0]!), 'COMMIT');
+    assert.equal(readyStatus(result), 'I');
+
+    client.sendQuery('COMMIT');
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['N', 'C', 'Z']);
+    assert.equal(fieldsOf(result[0]!.payload).S, 'WARNING');
+    assert.equal(fieldsOf(result[0]!.payload).C, '25P01');
+    assert.equal(tag(result[1]!), 'COMMIT');
+    assert.equal(readyStatus(result), 'I');
+
+    client.sendQuery('ROLLBACK');
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['N', 'C', 'Z']);
+    assert.equal(fieldsOf(result[0]!.payload).C, '25P01');
+    assert.equal(tag(result[1]!), 'ROLLBACK');
+    assert.equal(readyStatus(result), 'I');
+
+    client.sendQuery('START TRANSACTION READ ONLY');
+    result = await client.readUntilReady();
+    assert.equal(tag(result[0]!), 'START TRANSACTION');
+    assert.equal(readyStatus(result), 'T');
+
+    client.sendQuery('SELECT name FROM missing_table');
+    result = await client.readUntilReady();
+    assert.equal(result[0]!.type, 'E');
+    assert.equal(fieldsOf(result[0]!.payload).C, '42P01');
+    assert.equal(readyStatus(result), 'E');
+
+    client.sendQuery('SELECT name FROM orders');
+    result = await client.readUntilReady();
+    assert.equal(result[0]!.type, 'E');
+    assert.equal(fieldsOf(result[0]!.payload).C, '25P02');
+    assert.equal(readyStatus(result), 'E');
+
+    client.sendQuery('BEGIN');
+    result = await client.readUntilReady();
+    assert.equal(fieldsOf(result[0]!.payload).C, '25P02');
+    assert.equal(readyStatus(result), 'E');
+
+    client.sendQuery('COMMIT');
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['C', 'Z']);
+    assert.equal(tag(result[0]!), 'ROLLBACK');
+    assert.equal(readyStatus(result), 'I');
+
+    client.sendQuery('SELECT name FROM orders');
+    result = await client.readUntilReady();
+    assert.equal(result.filter((message) => message.type === 'D').length, 3);
+    assert.equal(readyStatus(result), 'I');
+
+    client.sendQuery('BEGIN');
+    await client.readUntilReady();
+    client.sendQuery('DELETE FROM orders');
+    result = await client.readUntilReady();
+    assert.equal(fieldsOf(result[0]!.payload).C, '25006');
+    assert.equal(readyStatus(result), 'E');
+    client.sendQuery('ROLLBACK');
+    result = await client.readUntilReady();
+    assert.equal(tag(result[0]!), 'ROLLBACK');
+    assert.equal(readyStatus(result), 'I');
+
+    client.sendQuery('BEGIN TRANSACTION');
+    result = await client.readUntilReady();
+    assert.equal(tag(result[0]!), 'BEGIN');
+    assert.equal(readyStatus(result), 'T');
+    client.sendQuery('ABORT');
+    result = await client.readUntilReady();
+    assert.equal(tag(result[0]!), 'ROLLBACK');
+    assert.equal(readyStatus(result), 'I');
+
+    client.sendQuery('BEGIN DEFERRABLE, READ ONLY');
+    result = await client.readUntilReady();
+    assert.equal(tag(result[0]!), 'BEGIN');
+    assert.equal(readyStatus(result), 'T');
+    client.sendQuery('END TRANSACTION');
+    result = await client.readUntilReady();
+    assert.equal(tag(result[0]!), 'COMMIT');
+    assert.equal(readyStatus(result), 'I');
+
+    client.sendQuery('START TRANSACTION NOT DEFERRABLE ISOLATION LEVEL READ COMMITTED');
+    result = await client.readUntilReady();
+    assert.equal(tag(result[0]!), 'START TRANSACTION');
+    assert.equal(readyStatus(result), 'T');
+    client.sendQuery('ROLLBACK WORK');
+    result = await client.readUntilReady();
+    assert.equal(tag(result[0]!), 'ROLLBACK');
+    assert.equal(readyStatus(result), 'I');
+
+    const invalid: readonly (readonly [string, string])[] = [
+      ['BEGIN READ WRITE', '25006'],
+      ['START TRANSACTION READ WRITE', '25006'],
+      ['BEGIN ISOLATION LEVEL REPEATABLE READ', '0A000'],
+      ['BEGIN ISOLATION LEVEL READ UNCOMMITTED', '0A000'],
+      ['START TRANSACTION ISOLATION LEVEL SERIALIZABLE', '0A000'],
+      ['BEGIN READ', '42601'],
+      ['BEGIN NOT', '42601'],
+      ['BEGIN NOT SOMETHING', '42601'],
+      ['BEGIN ISOLATION', '42601'],
+      ['BEGIN ISOLATION TRANSACTION', '42601'],
+      ['BEGIN ISOLATION LEVEL', '42601'],
+      ['BEGIN ISOLATION LEVEL READ', '42601'],
+      ['BEGIN NONSENSE', '42601'],
+      ['START', '42601'],
+      ['START WORK', '42601'],
+      ['COMMIT NOW', '42601'],
+      ['END EXTRA', '42601'],
+      ['ROLLBACK AND CHAIN', '42601'],
+      ['ABORT EXTRA', '42601'],
+    ];
+    for (const [sql, code] of invalid) {
+      client.sendQuery(sql);
+      const messages = await client.readUntilReady();
+      assert.equal(messages[0]!.type, 'E', sql);
+      assert.equal(fieldsOf(messages[0]!.payload).C, code, sql);
+      assert.equal(readyStatus(messages), 'I', sql);
+    }
+
+    client.sendParse('tx-begin', 'BEGIN');
+    client.sendDescribe('S', 'tx-begin');
+    client.sendBind('tx-portal', 'tx-begin');
+    client.sendDescribe('P', 'tx-portal');
+    client.sendExecute('tx-portal');
+    client.sendSync();
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['1', 't', 'n', '2', 'n', 'C', 'Z']);
+    assert.deepEqual(parameterOids(result[1]!.payload), []);
+    assert.equal(tag(result[5]!), 'BEGIN');
+    assert.equal(readyStatus(result), 'T');
+
+    client.sendParse('sel', 'SELECT name FROM orders');
+    await client.readMessage();
+    client.sendBind('sel-portal', 'sel');
+    client.sendExecute('sel-portal');
+    client.sendSync();
+    result = await client.readUntilReady();
+    assert.equal(result.filter((message) => message.type === 'D').length, 3);
+    assert.equal(readyStatus(result), 'T');
+
+    client.sendParse('tx-commit', 'END');
+    await client.readMessage();
+    client.sendParse('tx-rollback', 'ROLLBACK');
+    await client.readMessage();
+
+    client.sendParse('bad', 'SELECT name FROM missing_table');
+    client.sendBind('bad-portal', 'bad');
+    client.sendExecute('bad-portal');
+    client.sendSync();
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['1', 'E', 'Z']);
+    assert.equal(fieldsOf(result[1]!.payload).C, '42P01');
+    assert.equal(readyStatus(result), 'E');
+
+    client.sendParse('tx-failed-begin', 'BEGIN');
+    client.sendSync();
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['E', 'Z']);
+    assert.equal(fieldsOf(result[0]!.payload).C, '25P02');
+    assert.equal(readyStatus(result), 'E');
+
+    client.sendParse('sel-again', 'SELECT name FROM orders');
+    client.sendSync();
+    result = await client.readUntilReady();
+    assert.equal(fieldsOf(result[0]!.payload).C, '25P02');
+    assert.equal(readyStatus(result), 'E');
+
+    client.sendBind('sel-portal2', 'sel');
+    client.sendSync();
+    result = await client.readUntilReady();
+    assert.equal(fieldsOf(result[0]!.payload).C, '25P02');
+    assert.equal(readyStatus(result), 'E');
+
+    client.sendBind('commit-portal', 'tx-commit');
+    client.sendExecute('commit-portal');
+    client.sendSync();
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['2', 'C', 'Z']);
+    assert.equal(tag(result[1]!), 'ROLLBACK');
+    assert.equal(readyStatus(result), 'I');
+
+    client.sendParse('tx-begin2', 'BEGIN');
+    await client.readMessage();
+    client.sendBind('tx-begin2-portal', 'tx-begin');
+    client.sendExecute('tx-begin2-portal');
+    client.sendSync();
+    result = await client.readUntilReady();
+    assert.equal(readyStatus(result), 'T');
+
+    client.sendParse('bad2', 'SELECT name FROM missing_table');
+    await client.readMessage();
+    client.sendBind('bad2-portal', 'bad2');
+    client.sendSync();
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['E', 'Z']);
+    assert.equal(fieldsOf(result[0]!.payload).C, '42P01');
+    assert.equal(readyStatus(result), 'E');
+
+    client.sendBind('rollback-portal', 'tx-rollback');
+    client.sendExecute('rollback-portal');
+    client.sendSync();
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['2', 'C', 'Z']);
+    assert.equal(tag(result[1]!), 'ROLLBACK');
+    assert.equal(readyStatus(result), 'I');
+
+    client.sendTerminate();
+    await client.waitClosed();
   } finally {
     await env.close();
   }

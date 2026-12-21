@@ -185,9 +185,19 @@ connection after the fatal response. Every rejection reports `engineWriteDelta =
   `channel_binding=require` all answer `42501`. `cert` requires a verified client
   certificate whose subject CN equals the startup user.
 - **Query framing.** Simple query (`Q`) and extended query (`P`/`B`/`D`/`E`/`S`/`H`/`C`/`X`)
-  are both supported. A simple query cycle always ends with `ReadyForQuery`; an extended
-  query error discards messages until `Sync`, which restores `ReadyForQuery`. Binary result
-  or parameter format requests are downgraded to text with a `0A000` warning notice.
+  are both supported. A simple query cycle always ends with `ReadyForQuery` carrying `I`
+  (idle), `T` (active transaction block) or `E` (failed transaction block); an extended
+  query error discards messages until `Sync`, which answers `ReadyForQuery` with the
+  current status byte. Binary result or parameter format requests are downgraded to text
+  with a `0A000` warning notice.
+- **Read-only transactions.** `BEGIN`/`START TRANSACTION`, `COMMIT`/`END` and
+  `ROLLBACK`/`ABORT` open and close read-only transaction blocks in both protocols without
+  adding a write path: every statement still reuses the same read-only query kernel.
+  Accepted modes are `READ ONLY`, `ISOLATION LEVEL READ COMMITTED` and `[NOT] DEFERRABLE`;
+  other isolation levels answer `0A000` and `READ WRITE` answers `25006`. Nested `BEGIN`
+  warns `25001`, stray `COMMIT`/`ROLLBACK` warns `25P01`, and an error inside a block turns
+  it into the failed state where every statement except `COMMIT`/`ROLLBACK` answers
+  `25P02`; `COMMIT` in that state rolls back and reports tag `ROLLBACK`.
 - **Session state.** `SET`/`RESET` and leading `/*+ ... */` hints map whitelisted
   `novadb.*` variables (freshness, as_of/manifest_id, max_stale_ms, requested_watermark,
   scope, tenant, table, api) to request fields; unknown variables produce a warning notice
@@ -200,8 +210,8 @@ connection after the fatal response. Every rejection reports `engineWriteDelta =
   for `CancelRequest`; cancellation is observed before the next statement or execution.
   `OAUTHBEARER`, the delegated `pg_hba` methods (`gss`, `sspi`, `ident`, `peer`, `ldap`,
   `radius`, `pam`, `bsd`), the `clientcert`/`map`/`include` options, direct TLS negotiation
-  without `SSLRequest` and `COPY`/transaction statements remain unimplemented and are
-  refused explicitly.
+  without `SSLRequest`, `COPY`, savepoints and non-`READ COMMITTED` isolation levels remain
+  unimplemented and are refused explicitly.
 
 ## 4. Data model
 

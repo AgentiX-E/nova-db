@@ -421,11 +421,18 @@ SET novadb.manifest_id = '<manifestId>';
 ```
 
 Simple and extended query protocols both work, including parameterized
-`SELECT ... WHERE amount > $1`. Writes are refused with SQLSTATE `25006`, unsupported
-statements with `0A000`; each successful result is followed by a `NOTICE` whose message is
-`novadb.envelope` and whose detail is the same five-key envelope returned by HTTP.
-`OAUTHBEARER`, delegated `pg_hba` methods, `clientcert`/`map`/`include` options, direct TLS
-negotiation without `SSLRequest` and `COPY` are not implemented yet.
+`SELECT ... WHERE amount > $1`. Read-only transaction blocks are accepted in both
+protocols: `BEGIN`/`START TRANSACTION` open a block, `COMMIT`/`END` close it and
+`ROLLBACK`/`ABORT` discard it, with `ReadyForQuery` reporting `I` (idle), `T` (in block) or
+`E` (failed block). A statement error inside a block answers `25P02` until `ROLLBACK` or
+`COMMIT`, which reports the command tag `ROLLBACK`; nested `BEGIN` and stray `COMMIT`
+report warnings `25001` and `25P01`. Only `ISOLATION LEVEL READ COMMITTED` and `READ ONLY`
+are accepted; other isolation levels answer `0A000` and `READ WRITE` answers `25006`.
+Writes are refused with SQLSTATE `25006`, unsupported statements with `0A000`; each
+successful result is followed by a `NOTICE` whose message is `novadb.envelope` and whose
+detail is the same five-key envelope returned by HTTP. `OAUTHBEARER`, delegated `pg_hba`
+methods, `clientcert`/`map`/`include` options, direct TLS negotiation without `SSLRequest`
+and `COPY` are not implemented yet.
 
 ## Tenants and access
 

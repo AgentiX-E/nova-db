@@ -603,8 +603,10 @@ Implemented protocol behavior:
   certificate or a different CN answers `42501`.
 - **Simple query (`Q`).** Statements run one per message. Empty input returns
   `EmptyQueryResponse`; `SET`/`RESET` update whitelisted session variables; every message
-  ends with `ReadyForQuery`. Errors answer `ErrorResponse` followed by `ReadyForQuery('I')`
-  and the connection stays usable.
+  ends with `ReadyForQuery` carrying the transaction status byte: `I` while idle, `T`
+  inside an active transaction block and `E` after an error inside a transaction block.
+  Errors answer `ErrorResponse` followed by `ReadyForQuery` with that status and the
+  connection stays usable.
 - **Extended query (`P`/`B`/`D`/`E`/`S`/`H`/`C`/`X`).** `Parse`, `Bind`, `Describe`,
   `Execute`, `Close`, `Flush`, `Sync` and `Terminate` are supported with named prepared
   statements and portals. `Execute` accepts a row limit and returns `PortalSuspended` when
@@ -623,9 +625,19 @@ Implemented protocol behavior:
 - **Read-only closure.** `SELECT ... FROM <table>` is accepted and translated to the same
   `POST /queries` request (including `$1`/`$N` positional parameters). `INSERT`, `UPDATE`,
   `DELETE`, `MERGE`, `CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `GRANT`, `REVOKE` and `CALL`
-  answer `25006`; `WITH`, `COPY`, `LISTEN`, `NOTIFY`, `BEGIN`/`COMMIT`/`ROLLBACK`,
-  `EXPLAIN`, `PREPARE`, `VALUES` and other unsupported forms answer `0A000`; unknown
-  statements answer `42601`.
+  answer `25006`; `WITH`, `COPY`, `LISTEN`, `NOTIFY`, `SAVEPOINT`, `EXPLAIN`, `PREPARE`,
+  `VALUES` and other unsupported forms answer `0A000`; unknown statements answer `42601`.
+- **Read-only transactions.** `BEGIN`/`START TRANSACTION` open a block and
+  `COMMIT`/`END`/`ROLLBACK`/`ABORT` close it in both simple and extended protocols, with
+  `CommandComplete` tags `BEGIN`, `START TRANSACTION`, `COMMIT` and `ROLLBACK`. Modes
+  `READ ONLY`, `ISOLATION LEVEL READ COMMITTED`, `[NOT] DEFERRABLE` and their comma- or
+  space-separated combinations are accepted; other isolation levels answer `0A000` and
+  `READ WRITE` answers `25006`. A nested `BEGIN` warns `25001` and keeps the block open;
+  `COMMIT` or `ROLLBACK` outside a block warns `25P01` and reports its own tag. Any error
+  inside a block moves it to the failed state (`E`): subsequent statements answer `25P02`
+  until `ROLLBACK` closes the block or `COMMIT` rolls it back with tag `ROLLBACK`. In the
+  extended protocol transaction control is prepared, bound and executed like a statement
+  and takes effect at `Execute`; errors inside a block make `Sync` answer `E`.
 - **Envelope and cancellation.** Each successful result row set is followed by a
   `NoticeResponse` with severity `NOTICE`, SQLSTATE `00000`, message `novadb.envelope` and
   detail containing the five-key envelope JSON (`results`, `applied`, `degraded`, `checks`,

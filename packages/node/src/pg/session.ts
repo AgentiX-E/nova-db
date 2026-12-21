@@ -109,10 +109,6 @@ const UNSUPPORTED_KEYWORDS: readonly string[] = [
   'LISTEN',
   'NOTIFY',
   'UNLISTEN',
-  'BEGIN',
-  'COMMIT',
-  'ROLLBACK',
-  'START',
   'SAVEPOINT',
   'RELEASE',
   'EXPLAIN',
@@ -125,10 +121,27 @@ const UNSUPPORTED_KEYWORDS: readonly string[] = [
   'VALUES',
 ];
 
+export interface TransactionStatement {
+  readonly command: 'begin' | 'commit' | 'rollback';
+  readonly tag: 'BEGIN' | 'START TRANSACTION' | 'COMMIT' | 'ROLLBACK';
+}
+
+const TRANSACTION_HEADS: Readonly<
+  Record<string, { readonly command: TransactionStatement['command']; readonly tag: TransactionStatement['tag']; readonly modes: boolean }>
+> = {
+  BEGIN: { command: 'begin', tag: 'BEGIN', modes: true },
+  START: { command: 'begin', tag: 'START TRANSACTION', modes: true },
+  COMMIT: { command: 'commit', tag: 'COMMIT', modes: false },
+  END: { command: 'commit', tag: 'COMMIT', modes: false },
+  ROLLBACK: { command: 'rollback', tag: 'ROLLBACK', modes: false },
+  ABORT: { command: 'rollback', tag: 'ROLLBACK', modes: false },
+};
+
 interface PreparedStatement {
   readonly text: string;
   readonly hints: readonly SessionHint[];
-  readonly kind: 'empty' | 'select';
+  readonly kind: 'empty' | 'select' | 'txn';
+  readonly transaction: TransactionStatement | null;
   readonly paramCount: number;
   readonly paramOids: readonly number[];
   readonly explicitColumns: readonly string[] | null;
@@ -193,6 +206,78 @@ export function parseSessionCommand(source: string): SessionCommand | null {
     throw pgError('42601', `syntax error in ${text.split(/\s+/)[0]!.toUpperCase()} statement`);
   }
   return null;
+}
+
+function syntaxErrorAt(token: string | undefined): never {
+  throw pgError('42601', token === undefined ? 'syntax error at end of input' : `syntax error at or near "${token}"`);
+}
+
+function readIsolationLevel(tokens: readonly string[], start: number): { readonly name: string; readonly next: number } {
+  const first = tokens[start];
+  const second = tokens[start + 1];
+  if (first === 'SERIALIZABLE') return { name: 'SERIALIZABLE', next: start + 1 };
+  if (first === 'READ' && (second === 'COMMITTED' || second === 'UNCOMMITTED')) {
+    return { name: `READ ${second}`, next: start + 2 };
+  }
+  if (first === 'REPEATABLE' && second === 'READ') return { name: 'REPEATABLE READ', next: start + 2 };
+  return syntaxErrorAt(first);
+}
+
+function parseTransactionModes(tokens: readonly string[], start: number): number {
+  let index = start;
+  while (index < tokens.length) {
+    const token = tokens[index]!;
+    if (token === 'READ') {
+      const value = tokens[index + 1];
+      if (value === 'ONLY') {
+        index += 2;
+        continue;
+      }
+      if (value === 'WRITE') throw pgError('25006', 'READ WRITE is not allowed on the read-only SQL surface');
+      syntaxErrorAt(value);
+    }
+    if (token === 'ISOLATION') {
+      if (tokens[index + 1] !== 'LEVEL') syntaxErrorAt(tokens[index + 1]);
+      const level = readIsolationLevel(tokens, index + 2);
+      if (level.name !== 'READ COMMITTED') {
+        throw pgError('0A000', `isolation level ${level.name} is not supported on the read-only SQL surface; only READ COMMITTED is available`);
+      }
+      index = level.next;
+      continue;
+    }
+    if (token === 'DEFERRABLE') {
+      index += 1;
+      continue;
+    }
+    if (token === 'NOT' && tokens[index + 1] === 'DEFERRABLE') {
+      index += 2;
+      continue;
+    }
+    syntaxErrorAt(token);
+  }
+  return index;
+}
+
+/** Parse read-only transaction control; null means the statement is not one. */
+export function parseTransactionCommand(source: string): TransactionStatement | null {
+  const head = firstKeyword(source);
+  if (head === null) return null;
+  const spec = TRANSACTION_HEADS[head];
+  if (spec === undefined) return null;
+  const tokens = source.trim().toUpperCase().split(/[\s,]+/).filter((token) => token.length > 0);
+  let index = 1;
+  if (head === 'START') {
+    if (tokens[index] !== 'TRANSACTION') syntaxErrorAt('START');
+    index += 1;
+    index = parseTransactionModes(tokens, index);
+  } else if (spec.modes) {
+    if (tokens[index] === 'WORK' || tokens[index] === 'TRANSACTION') index += 1;
+    index = parseTransactionModes(tokens, index);
+  } else if (tokens[index] === 'WORK' || tokens[index] === 'TRANSACTION') {
+    index += 1;
+  }
+  if (index < tokens.length) syntaxErrorAt(tokens[index]);
+  return { command: spec.command, tag: spec.tag };
 }
 
 /** Split a leading /*+ ... *\/ hint comment from the statement text. */
@@ -419,6 +504,7 @@ export class PgSession {
   #ignoreUntilSync = false;
   #cancelRequested = false;
   #closed = false;
+  #txState: 'idle' | 'active' | 'failed' = 'idle';
 
   constructor(options: PgSessionOptions) {
     this.#engine = options.engine;
@@ -470,6 +556,36 @@ export class PgSession {
 
   #notice(code: string, message: string): void {
     this.#send(noticeResponse({ severity: 'WARNING', code, message }));
+  }
+
+  #readyStatus(): 'I' | 'T' | 'E' {
+    if (this.#txState === 'active') return 'T';
+    if (this.#txState === 'failed') return 'E';
+    return 'I';
+  }
+
+  #applyTransaction(statement: TransactionStatement): void {
+    if (statement.command === 'begin') {
+      if (this.#txState === 'active') {
+        this.#notice('25001', 'there is already a transaction in progress');
+      } else {
+        this.#txState = 'active';
+      }
+      this.#send(commandComplete(statement.tag));
+      return;
+    }
+    if (this.#txState === 'failed') {
+      this.#txState = 'idle';
+      this.#send(commandComplete('ROLLBACK'));
+      return;
+    }
+    if (this.#txState === 'active') {
+      this.#txState = 'idle';
+      this.#send(commandComplete(statement.tag));
+      return;
+    }
+    this.#notice('25P01', 'there is no transaction in progress');
+    this.#send(commandComplete(statement.tag));
   }
 
   #pump(): void {
@@ -691,7 +807,7 @@ export class PgSession {
           return;
         case 'S':
           this.#ignoreUntilSync = false;
-          this.#send(readyForQuery('I'));
+          this.#send(readyForQuery(this.#readyStatus()));
           return;
         case 'H':
           return;
@@ -716,8 +832,9 @@ export class PgSession {
     } catch (error) {
       if (error instanceof PgProtocolError) throw error;
       this.#sendError(error);
+      if (this.#txState === 'active') this.#txState = 'failed';
       if (frame.type === 'Q') {
-        this.#send(readyForQuery('I'));
+        this.#send(readyForQuery(this.#readyStatus()));
         return;
       }
       this.#ignoreUntilSync = true;
@@ -736,20 +853,29 @@ export class PgSession {
     const { hints, text } = splitQueryHints(query.value);
     const normalized = normalizeSqlText(text);
     if (normalized.length === 0) {
-      this.#send(Buffer.concat([emptyQueryResponse(), readyForQuery('I')]));
+      this.#send(Buffer.concat([emptyQueryResponse(), readyForQuery(this.#readyStatus())]));
+      return;
+    }
+    const transaction = parseTransactionCommand(normalized);
+    if (this.#txState === 'failed' && (transaction === null || transaction.command === 'begin')) {
+      throw pgError('25P02', 'current transaction is aborted, commands ignored until end of transaction block');
+    }
+    if (transaction !== null) {
+      this.#applyTransaction(transaction);
+      this.#send(readyForQuery(this.#readyStatus()));
       return;
     }
     const command = parseSessionCommand(normalized);
     if (command !== null) {
       this.#applySessionCommand(command);
-      this.#send(readyForQuery('I'));
+      this.#send(readyForQuery(this.#readyStatus()));
       return;
     }
     classifyReadOnlyStatement(normalized);
     const vars = this.#varsWithHints(hints);
     const outcome = this.#runQuery(normalized, vars, undefined);
     this.#sendSelectResult(outcome, normalized);
-    this.#send(readyForQuery('I'));
+    this.#send(readyForQuery(this.#readyStatus()));
   }
 
   #applySessionCommand(command: SessionCommand): void {
@@ -899,12 +1025,33 @@ export class PgSession {
         text: '',
         hints: [],
         kind: 'empty',
+        transaction: null,
         paramCount: 0,
         paramOids: [],
         explicitColumns: null,
       });
       this.#send(parseComplete());
       return;
+    }
+    const transaction = parseTransactionCommand(normalized);
+    if (transaction !== null) {
+      if (this.#txState === 'failed' && transaction.command === 'begin') {
+        throw pgError('25P02', 'current transaction is aborted, commands ignored until end of transaction block');
+      }
+      this.#statements.set(name, {
+        text: normalized,
+        hints: [],
+        kind: 'txn',
+        transaction,
+        paramCount: 0,
+        paramOids: [],
+        explicitColumns: null,
+      });
+      this.#send(parseComplete());
+      return;
+    }
+    if (this.#txState === 'failed') {
+      throw pgError('25P02', 'current transaction is aborted, commands ignored until end of transaction block');
     }
     if (parseSessionCommand(normalized) !== null) {
       throw pgError('0A000', 'session commands are only accepted in the simple query protocol');
@@ -925,6 +1072,7 @@ export class PgSession {
       text: normalized,
       hints,
       kind: 'select',
+      transaction: null,
       paramCount,
       paramOids,
       explicitColumns: sqlColumnsFor(normalized),
@@ -939,6 +1087,9 @@ export class PgSession {
     const statement = this.#statements.get(statementName);
     if (statement === undefined) {
       throw pgError('26000', `prepared statement "${statementName}" does not exist`);
+    }
+    if (this.#txState === 'failed' && (statement.transaction === null || statement.transaction.command === 'begin')) {
+      throw pgError('25P02', 'current transaction is aborted, commands ignored until end of transaction block');
     }
     const rawParamFormats = readFormatCodes(reader);
     const paramFormats = normalizeFormats(rawParamFormats, statement.paramCount);
@@ -987,7 +1138,7 @@ export class PgSession {
         throw pgError('26000', `prepared statement "${name}" does not exist`);
       }
       const frames: Buffer[] = [parameterDescription(statement.paramOids)];
-      if (statement.kind === 'empty') {
+      if (statement.kind !== 'select') {
         frames.push(noData());
       } else if (statement.explicitColumns !== null) {
         frames.push(rowDescription(inferColumns([], statement.explicitColumns).columns));
@@ -1027,6 +1178,10 @@ export class PgSession {
     }
     if (portal.statement.kind === 'empty') {
       this.#send(emptyQueryResponse());
+      return;
+    }
+    if (portal.statement.kind === 'txn') {
+      this.#applyTransaction(portal.statement.transaction!);
       return;
     }
     if (this.#cancelRequested) {
