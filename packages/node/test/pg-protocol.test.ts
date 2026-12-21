@@ -168,6 +168,8 @@ test('row description and data row encode deterministic text values', () => {
 
 test('FrameReader parses fragmented startup packets and enforces bounds', () => {
   const reader = new FrameReader();
+  reader.push(Buffer.alloc(0));
+  assert.equal(reader.next(), null);
   const ssl = Buffer.alloc(8);
   ssl.writeInt32BE(8, 0);
   ssl.writeInt32BE(SSL_REQUEST_CODE, 4);
@@ -201,7 +203,9 @@ test('FrameReader parses fragmented startup packets and enforces bounds', () => 
   const message = frame('Q', Buffer.concat([cstr('SELECT 1'), Buffer.alloc(0)]));
   reader.push(message.subarray(0, 2));
   assert.equal(reader.next(), null);
-  reader.push(message.subarray(2));
+  reader.push(message.subarray(2, 6));
+  assert.equal(reader.next(), null);
+  reader.push(message.subarray(6));
   const parsed = reader.next();
   assert.ok(parsed !== null && 'type' in parsed);
   assert.equal(parsed.type, 'Q');
@@ -335,9 +339,15 @@ test('pg_hba line parser validates fields and rejects malformed rules', () => {
     user: 'analyst',
     address: '127.0.0.1/32',
     method: 'scram-sha-256',
+    options: { channelBinding: 'prefer' },
   });
   assert.equal(rules[1]!.type, 'host');
   assert.equal(rules[4]!.method, 'cert');
+  const withOptions = parseHbaLine(
+    'hostssl novadb analyst 127.0.0.1/32 scram-sha-256 channel_binding=require',
+    5,
+  );
+  assert.deepEqual(withOptions.options, { channelBinding: 'require' });
   const invalid = [
     '',
     '   ',
@@ -353,6 +363,11 @@ test('pg_hba line parser validates fields and rejects malformed rules', () => {
     'host bad, all 127.0.0.1 trust',
     'host all ! 127.0.0.1 trust',
     'host all all ! all trust',
+    'local all all 127.0.0.1/32 trust',
+    'host all all 127.0.0.1/32 trust clientcert=verify-full',
+    'host all all 127.0.0.1/32 trust channel_binding=always',
+    'host all all 127.0.0.1/32 trust channel_binding=require channel_binding=disable',
+    'host all all 127.0.0.1/32 trust broken-option',
   ];
   for (const line of invalid) {
     assert.throws(
@@ -391,6 +406,11 @@ test('pg_hba matching applies first-match order, SSL state, lists and CIDR range
   assert.equal(matchHba(rules, { ssl: false, database: 'novadb', user: 'u', address: 'not-an-ip' }), undefined);
   assert.equal(matchHba(rules, { ssl: false, database: 'novadb', user: 'u', address: '172.16.0.1' }), undefined);
   assert.equal(matchHba(rules, { ssl: false, database: 'novadb', user: 'u', address: '::2' }), undefined);
+  const nosslOnly = [parseHbaLine('hostnossl all all 127.0.0.1/32 trust', 0)];
+  assert.equal(
+    matchHba(nosslOnly, { ssl: true, database: 'novadb', user: 'u', address: '127.0.0.1' }),
+    undefined,
+  );
   const mappedRule = [parseHbaLine('host novadb analyst 127.0.0.1 trust', 0)];
   assert.equal(matchHba(mappedRule, { ssl: false, database: 'novadb', user: 'analyst', address: '::ffff:127.0.0.1' })?.method, 'trust');
   const allRule = [parseHbaLine('host all all all trust', 0)];
@@ -417,7 +437,7 @@ test('SCRAM-SHA-256 matches RFC 7677 and rejects tampered exchanges', () => {
   assert.match(verifier.serverKey, /^[A-Za-z0-9+/]{43}=$/);
   const clientNonce = 'rOprNGfwEbeRWgbNEkqO';
   const serverNonce = '%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0';
-  const server = new ScramServer('user', verifier, serverNonce);
+  const server = new ScramServer('user', verifier, { serverNonce });
   const clientFirst = `n,,n=user,r=${clientNonce}`;
   const serverFirst = server.first(clientFirst);
   assert.equal(
@@ -433,7 +453,7 @@ test('SCRAM-SHA-256 matches RFC 7677 and rejects tampered exchanges', () => {
   assert.ok(randomFirst.startsWith(`r=${clientNonce}`));
   assert.throws(() => new ScramServer('user', verifier).final(clientFinal), ScramAuthError);
 
-  const escaped = new ScramServer('us=er', verifier, 'nonce-12345678');
+  const escaped = new ScramServer('us=er', verifier, { serverNonce: 'nonce-12345678' });
   assert.match(escaped.first('n,,n=us=3Der,r=client-nonce-1'), /r=client-nonce-1nonce-12345678/);
 
   const malformed: readonly string[] = [
@@ -450,7 +470,7 @@ test('SCRAM-SHA-256 matches RFC 7677 and rejects tampered exchanges', () => {
   for (const input of malformed) {
     assert.throws(() => new ScramServer('user', verifier).first(input), ScramAuthError, input);
   }
-  const proofServer = new ScramServer('user', verifier, serverNonce);
+  const proofServer = new ScramServer('user', verifier, { serverNonce });
   proofServer.first(clientFirst);
   const finalCases = [
     `c=biws,r=${clientNonce}${serverNonce}`,

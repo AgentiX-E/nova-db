@@ -72,6 +72,11 @@ export class FrameReader {
     this.#buffer = this.#buffer.length === 0 ? chunk : Buffer.concat([this.#buffer, chunk]);
   }
 
+  /** Bytes already buffered beyond the frames consumed so far. */
+  pending(): number {
+    return this.#buffer.length;
+  }
+
   next(): StartupPacket | FrontendMessage | null {
     if (this.#startup) return this.#nextStartup();
     return this.#nextMessage();

@@ -25,7 +25,7 @@ existing one.
 |---|---|
 | Data plane and control plane | `https://<host>` |
 | Operations plane | `https://<host>/control` (separate management port) |
-| SQL | PostgreSQL wire protocol v3.0 on a dedicated port parallel to HTTPS (implemented subset: plaintext TCP, `trust` or `SCRAM-SHA-256`; TLS upgrade, SCRAM-PLUS and delegated `pg_hba` methods are not yet implemented) |
+| SQL | PostgreSQL wire protocol v3.0 on a dedicated port parallel to HTTPS (implemented subset: TLS 1.3 upgrade, `trust`, `SCRAM-SHA-256`, `SCRAM-SHA-256-PLUS` with `tls-server-end-point`/`tls-exporter` channel binding, `cert`; `OAUTHBEARER` and delegated `pg_hba` methods are not yet implemented) |
 
 - All traffic is HTTPS. Credentials are injected by the deployment gateway; the user-facing
   API does not define credential fields in request bodies.
@@ -382,7 +382,7 @@ through the control plane).
 | Transport and retries | `ai.transport.maxRetries`, `ai.transport.timeoutMs`, `ai.transport.retryBudgetMs` | startup | `8`, `60000`, `120000` |
 | Query defaults | `ontology.projection.entailment.default` | startup | `none` |
 | Request limits | `limits.maxBodyBytes`, `limits.maxItemBytes`, `limits.maxBatchItems`, `limits.defaultPageSize`, `limits.maxPageSize`, `limits.requestsPerMinute` | startup | `1048576`, `262144`, `1000`, `100`, `1000`, `600` |
-| PostgreSQL wire | `pg.enabled`, `pg.host`, `pg.port`, `pg.users`, `pg.hba` | startup | disabled, `127.0.0.1`, `5432`, `[]`, `[]` |
+| PostgreSQL wire | `pg.enabled`, `pg.host`, `pg.port`, `pg.users`, `pg.hba`, `pg.tls`, `pg.requireTls` | startup | disabled, `127.0.0.1`, `5432`, `[]`, `[]`, `null`, `false` |
 
 Secret material is never stored in configuration values: `llm.apiKeyRef` and
 `embedding.apiKeyRef` name an environment variable or secret-store key. The value is
@@ -521,22 +521,52 @@ process. Each `pg.users` entry has a `name`, optional `tenant` (default `default
 `password`, optional `salt` (16 bytes, standard base64) and optional `iterations` (default
 4096). Passwords are converted at startup to SCRAM-SHA-256 verifiers; the parsed
 configuration contains only `{name, tenant, scram}` and never the plaintext password.
-`pg.hba` is an ordered list of five-field rules `type database user address method`:
+
+`pg.tls` is `null` or `{key, cert, ca}` with PEM strings for the server key, server
+certificate and an optional CA certificate. Configuration parsing verifies that `key`
+matches `cert` and that `cert`/`ca` parse as X.509. `pg.requireTls` (default `false`)
+requires `pg.tls` and refuses plaintext sessions with `42501` before any database or user
+check.
+
+`pg.hba` is an ordered list of rules `type database user address method [key=value ...]`:
 `type` is `host`, `hostssl` or `hostnossl`; database and user accept comma lists and `!`
 negation; address accepts `all`, `!all`, or IPv4/IPv6 CIDR; matching is first-match with no
-fall-through, so a missing match refuses the connection. `trust`, `scram-sha-256` and
+fall-through, so a missing match refuses the connection. The only supported option is
+`channel_binding=disable|prefer|require` (default `prefer`); unknown, duplicate or malformed
+options are rejected at configuration parse time. `trust`, `scram-sha-256`, `cert` and
 `reject` are implemented; other method names are refused with `42501`.
 
 Implemented protocol behavior:
 
-- **Startup.** Protocol 196608 only; `database` must be `novadb` (a missing database falls
-  back to the user name and is refused with `3D000` when it is not `novadb`);
-  `application_name` is reflected in `ParameterStatus`. `SSLRequest` and `GSSENCRequest`
-  receive `N`; clients fall back to plaintext.
+- **Startup and TLS.** Protocol 196608 only; `database` must be `novadb` (a missing
+  database falls back to the user name and is refused with `3D000` when it is not
+  `novadb`); `application_name` is reflected in `ParameterStatus`. `SSLRequest` is answered
+  with `S` when `pg.tls` is configured and the connection is still plaintext: the socket is
+  upgraded in place to TLS 1.3 with ALPN `postgresql` (lower TLS versions fail the
+  handshake), and bytes pipelined behind `SSLRequest` are refused with `08P01`. When no TLS
+  material is configured or the session is already encrypted the answer is `N`.
+  `GSSENCRequest` receives `N`. A client certificate presented during the handshake must be
+  issued by `pg.tls.ca`, verify against the CA key and be within its validity window;
+  otherwise the session is refused with `42501` (`client certificate is not trusted`).
 - **Authentication.** `trust` completes immediately after `pg_hba` admission.
-  `scram-sha-256` runs the RFC 5802/7677 exchange over SASL (`SCRAM-SHA-256` only):
-  malformed client-first, wrong username, nonce mismatch, wrong proof length and wrong proof
-  all answer `42501`; malformed SASL framing answers `08P01` and closes the connection.
+  `scram-sha-256` runs the RFC 5802/7677 exchange over SASL. Over TLS with channel binding
+  not disabled the server advertises `['SCRAM-SHA-256-PLUS', 'SCRAM-SHA-256']`; otherwise it
+  advertises `SCRAM-SHA-256` only. `SCRAM-SHA-256-PLUS` requires a GS2 `p=` header naming a
+  binding available on the connection: `tls-server-end-point` (RFC 5929: hash of the server
+  certificate DER using the certificate signature hash, with MD5/SHA-1 mapped to SHA-256;
+  Ed25519/Ed448 expose no endpoint hash) or `tls-exporter` (RFC 9266: 32-byte exported
+  keying material with label `EXPORTER-Channel-Binding`). The client-final `c=` value must
+  equal the GS2 header followed by the binding data. A `y` GS2 flag is refused when
+  `-PLUS` is advertised (downgrade detection), and `p=` is refused for plain SCRAM.
+  `channel_binding=require` refuses connections without TLS upgrade and refuses a client
+  that selects plain `SCRAM-SHA-256`. As PostgreSQL does, the empty client-first `n=`
+  username sent by libpq is accepted because the startup user is authoritative; a
+  conflicting non-empty username, malformed client-first, nonce mismatch, wrong proof length
+  and wrong proof all answer `42501`; malformed SASL framing answers `08P01` and closes the
+  connection.
+- **Certificate authentication.** `cert` requires a TLS session carrying a verified client
+  certificate whose subject CN equals the startup user; a plaintext session, a missing
+  certificate or a different CN answers `42501`.
 - **Simple query (`Q`).** Statements run one per message. Empty input returns
   `EmptyQueryResponse`; `SET`/`RESET` update whitelisted session variables; every message
   ends with `ReadyForQuery`. Errors answer `ErrorResponse` followed by `ReadyForQuery('I')`
@@ -569,9 +599,10 @@ Implemented protocol behavior:
   secret)` for `CancelRequest`; a matching cancel makes the next statement or execution
   answer `57014`. Cancel state is checked at statement boundaries, not mid-execution.
 
-Not implemented yet: TLS 1.3 upgrade, SCRAM-SHA-256-PLUS/channel binding, `OAUTHBEARER`,
-certificate/password/MD5/GSS/SSPI/ident/peer/LDAP/RADIUS/PAM/BSD authentication methods, and
-`COPY` streaming. Those inputs receive an explicit refusal rather than silent degradation.
+Not implemented yet: `OAUTHBEARER`, `password`/`md5` and the delegated
+`gss`/`sspi`/`ident`/`peer`/`ldap`/`radius`/`pam`/`bsd` authentication methods, `pg_hba`
+options `clientcert`/`map`/`include`, direct TLS negotiation without `SSLRequest`, and `COPY`
+streaming. Those inputs receive an explicit refusal rather than silent degradation.
 
 ## 10. Compatibility notes
 

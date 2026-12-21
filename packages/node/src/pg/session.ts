@@ -1,4 +1,3 @@
-import type { Socket } from 'node:net';
 import type { Envelope, JsonValue, PgConfig, PgUserRecord } from '@agentix-e/novadb-specs';
 import { chainDigest } from '@agentix-e/db-node/audit';
 import { canonicalJson, envelope } from '../envelope.ts';
@@ -35,7 +34,14 @@ import {
   type ResultShape,
   type StartupPacket,
 } from './protocol.ts';
-import { SCRAM_MECHANISM, ScramServer } from './scram.ts';
+import {
+  SCRAM_MECHANISM,
+  SCRAM_PLUS_MECHANISM,
+  ScramServer,
+  type ScramChannelBinding,
+  type ScramMechanism,
+} from './scram.ts';
+import type { PgConnection } from './tls.ts';
 
 export type SessionVarValue = string | number;
 
@@ -54,11 +60,16 @@ export interface PgSessionOptions {
   readonly capabilities: readonly string[];
   readonly pid: number;
   readonly secret: number;
-  readonly socket: Socket;
-  readonly remoteAddress: string;
+  readonly connection: PgConnection;
   readonly register: (pid: number, secret: number, session: PgSession) => void;
   readonly unregister: (pid: number) => void;
   readonly cancel: (pid: number, secret: number) => void;
+}
+
+interface SaslContext {
+  readonly bindings: readonly ScramChannelBinding[];
+  readonly plusAdvertised: boolean;
+  readonly requirePlus: boolean;
 }
 
 export const SESSION_VARS: readonly string[] = [
@@ -392,8 +403,7 @@ export class PgSession {
   readonly #capabilities: readonly string[];
   readonly #pid: number;
   readonly #secret: number;
-  readonly #socket: Socket;
-  readonly #remoteAddress: string;
+  readonly #connection: PgConnection;
   readonly #register: (pid: number, secret: number, session: PgSession) => void;
   readonly #unregister: (pid: number) => void;
   readonly #cancel: (pid: number, secret: number) => void;
@@ -401,6 +411,7 @@ export class PgSession {
   #state: 'startup' | 'sasl-first' | 'sasl-final' | 'ready' | 'closed' = 'startup';
   #user: PgUserRecord | null = null;
   #scram: ScramServer | null = null;
+  #sasl: SaslContext | null = null;
   #applicationName = '';
   readonly #vars = new Map<string, SessionVarValue>();
   readonly #statements = new Map<string, PreparedStatement>();
@@ -415,8 +426,7 @@ export class PgSession {
     this.#capabilities = options.capabilities;
     this.#pid = options.pid;
     this.#secret = options.secret;
-    this.#socket = options.socket;
-    this.#remoteAddress = options.remoteAddress;
+    this.#connection = options.connection;
     this.#register = options.register;
     this.#unregister = options.unregister;
     this.#cancel = options.cancel;
@@ -436,7 +446,7 @@ export class PgSession {
   }
 
   #send(buffer: Buffer): void {
-    this.#socket.write(buffer);
+    this.#connection.write(buffer);
   }
 
   #finish(): void {
@@ -444,7 +454,7 @@ export class PgSession {
     this.#closed = true;
     this.#state = 'closed';
     this.#unregister(this.#pid);
-    this.#socket.end();
+    this.#connection.end();
   }
 
   #sendFatal(error: unknown): void {
@@ -490,7 +500,7 @@ export class PgSession {
   #handleStartup(packet: StartupPacket): void {
     switch (packet.kind) {
       case 'ssl':
-        this.#send(Buffer.from('N'));
+        this.#requestTls();
         return;
       case 'gssenc':
         this.#send(Buffer.from('N'));
@@ -505,7 +515,27 @@ export class PgSession {
     }
   }
 
+  #requestTls(): void {
+    const upgrade = this.#connection.upgradeTls;
+    if (this.#connection.tlsInfo() !== null || upgrade === null) {
+      this.#send(Buffer.from('N'));
+      return;
+    }
+    if (this.#reader.pending() > 0) {
+      throw new PgProtocolError('08P01', 'unexpected data after SSLRequest');
+    }
+    this.#send(Buffer.from('S'));
+    upgrade();
+  }
+
   #startSession(params: Readonly<Record<string, string>>): void {
+    const tlsInfo = this.#connection.tlsInfo();
+    if (this.#pg.requireTls && tlsInfo === null) {
+      throw pgError('42501', 'TLS is required for this connection');
+    }
+    if (tlsInfo !== null && tlsInfo.peer !== null && !tlsInfo.peer.authorized) {
+      throw pgError('42501', 'client certificate is not trusted');
+    }
     const user = params.user;
     if (typeof user !== 'string' || user.length === 0) {
       throw pgError('42501', 'no PostgreSQL user name specified in startup packet');
@@ -516,28 +546,52 @@ export class PgSession {
     }
     this.#applicationName = params.application_name ?? '';
     const rule = matchHba(this.#pg.hba, {
-      ssl: false,
+      ssl: tlsInfo !== null,
       database,
       user,
-      address: this.#remoteAddress,
+      address: this.#connection.remoteAddress,
     });
     if (rule === undefined) {
-      throw pgError('42501', `no pg_hba.conf entry for host "${this.#remoteAddress}", user "${user}", database "${database}"`);
+      throw pgError('42501', `no pg_hba.conf entry for host "${this.#connection.remoteAddress}", user "${user}", database "${database}"`);
     }
     if (rule.method === 'reject') {
-      throw pgError('42501', `pg_hba.conf rejects connection for host "${this.#remoteAddress}", user "${user}", database "${database}"`);
+      throw pgError('42501', `pg_hba.conf rejects connection for host "${this.#connection.remoteAddress}", user "${user}", database "${database}"`);
     }
-    if (rule.method !== 'trust' && rule.method !== 'scram-sha-256') {
-      throw pgError('42501', `authentication method ${rule.method} is not enabled`);
-    }
-    const record = this.#userRecord(user);
     if (rule.method === 'trust') {
-      this.#completeAuth(record);
+      this.#completeAuth(this.#userRecord(user));
       return;
     }
+    if (rule.method === 'cert') {
+      if (tlsInfo === null || tlsInfo.peer === null) {
+        throw pgError('42501', 'client certificate is required for cert authentication');
+      }
+      if (tlsInfo.peer.subject !== user) {
+        throw pgError('42501', 'client certificate subject does not match the startup user');
+      }
+      this.#completeAuth(this.#userRecord(user));
+      return;
+    }
+    if (rule.method !== 'scram-sha-256') {
+      throw pgError('42501', `authentication method ${rule.method} is not enabled`);
+    }
+    const bindings = tlsInfo === null ? [] : tlsInfo.bindings;
+    const plusAdvertised = tlsInfo !== null && rule.options.channelBinding !== 'disable';
+    if (rule.options.channelBinding === 'require' && !plusAdvertised) {
+      throw pgError('42501', 'channel binding is required for this connection');
+    }
+    const record = this.#userRecord(user);
     this.#user = record;
+    this.#sasl = {
+      bindings,
+      plusAdvertised,
+      requirePlus: rule.options.channelBinding === 'require',
+    };
     this.#state = 'sasl-first';
-    this.#send(authenticationSasl([SCRAM_MECHANISM]));
+    this.#send(
+      authenticationSasl(
+        plusAdvertised ? [SCRAM_PLUS_MECHANISM, SCRAM_MECHANISM] : [SCRAM_MECHANISM],
+      ),
+    );
   }
 
   #userRecord(name: string): PgUserRecord {
@@ -550,9 +604,17 @@ export class PgSession {
 
   #handleSasl(payload: Buffer): void {
     if (this.#state === 'sasl-first') {
+      const context = this.#sasl!;
       const mechanism = readCString(payload, 0);
-      if (mechanism.value !== SCRAM_MECHANISM) {
+      if (mechanism.value !== SCRAM_MECHANISM && mechanism.value !== SCRAM_PLUS_MECHANISM) {
         throw pgError('42501', `SASL authentication mechanism ${mechanism.value} is not supported`);
+      }
+      const selected = mechanism.value as ScramMechanism;
+      if (selected === SCRAM_PLUS_MECHANISM && !context.plusAdvertised) {
+        throw pgError('42501', 'SASL authentication mechanism SCRAM-SHA-256-PLUS is not supported');
+      }
+      if (selected === SCRAM_MECHANISM && context.requirePlus) {
+        throw pgError('42501', 'channel binding is required for this connection');
       }
       if (payload.length < mechanism.next + 4) {
         throw new PgProtocolError('08P01', 'truncated SASLInitialResponse');
@@ -563,7 +625,11 @@ export class PgSession {
         throw new PgProtocolError('08P01', 'malformed SASLInitialResponse length');
       }
       const clientFirst = payload.subarray(dataStart).toString('utf8');
-      const scram = new ScramServer(this.#user!.name, this.#user!.scram);
+      const scram = new ScramServer(this.#user!.name, this.#user!.scram, {
+        mechanism: selected,
+        channelBindings: context.bindings,
+        plusAdvertised: context.plusAdvertised,
+      });
       let serverFirst: string;
       try {
         serverFirst = scram.first(clientFirst);

@@ -223,6 +223,82 @@ test('parseUserConfig validates pg wire configuration', () => {
   assert.equal(parsed.pg.users.length, 1);
   assert.equal(parsed.pg.users[0]!.tenant, 'default');
   assert.equal(parsed.pg.hba[0]!.method, 'trust');
+  assert.throws(() => parseUserConfig({ ...base, pg: { tls: 'x' } }), {
+    message: 'pg.tls: must be an object',
+  });
+  assert.throws(() => parseUserConfig({ ...base, pg: { tls: { key: 5 } } }), {
+    message: 'pg.tls.key: must be a PEM block',
+  });
+  assert.throws(() => parseUserConfig({ ...base, pg: { tls: { key: 'nokey' } } }), {
+    message: 'pg.tls.key: must be a PEM block',
+  });
+  assert.throws(
+    () => parseUserConfig({ ...base, pg: { tls: { key: '-----BEGIN PRIVATE KEY-----' } } }),
+    { message: 'pg.tls.key: must be a PEM block' },
+  );
+  assert.throws(
+    () =>
+      parseUserConfig({
+        ...base,
+        pg: { tls: { key: '-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----', cert: 'x' } },
+      }),
+    { message: 'pg.tls.cert: must be a PEM block' },
+  );
+  assert.throws(
+    () =>
+      parseUserConfig({
+        ...base,
+        pg: {
+          tls: {
+            key: '-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----',
+            cert: '-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----',
+            ca: 'x',
+          },
+        },
+      }),
+    { message: 'pg.tls.ca: must be a PEM block' },
+  );
+  assert.throws(
+    () =>
+      parseUserConfig({
+        ...base,
+        pg: {
+          tls: {
+            key: '-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----',
+            cert: '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----',
+          },
+        },
+      }),
+    { message: /^pg\.tls: invalid TLS material: / },
+  );
+  assert.throws(
+    () =>
+      parseUserConfig({
+        ...base,
+        pg: {
+          tls: {
+            key: '-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----',
+            cert: '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----',
+            ca: '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----',
+          },
+        },
+      }),
+    { message: /^pg\.tls: invalid TLS material: / },
+  );
+  assert.throws(() => parseUserConfig({ ...base, pg: { requireTls: 'yes' } }), {
+    message: 'pg.requireTls: must be a boolean',
+  });
+  assert.throws(() => parseUserConfig({ ...base, pg: { requireTls: true } }), {
+    message: 'pg.requireTls: requires pg.tls',
+  });
   const defaults = parseUserConfig(base);
-  assert.deepEqual(defaults.pg, { enabled: false, host: '127.0.0.1', port: 5432, users: [], hba: [] });
+  assert.deepEqual(defaults.pg, {
+    enabled: false,
+    host: '127.0.0.1',
+    port: 5432,
+    users: [],
+    hba: [],
+    tls: null,
+    requireTls: false,
+  });
 });

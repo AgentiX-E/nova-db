@@ -1,8 +1,10 @@
 import { randomInt } from 'node:crypto';
 import { createServer, type Server, type Socket } from 'node:net';
+import type { TLSSocket } from 'node:tls';
 import type { PgConfig } from '@agentix-e/novadb-specs';
 import type { Engine } from '../store/engine.ts';
 import { PgSession } from './session.ts';
+import { PgTlsProvider, type PgConnection, type PgTlsInfo } from './tls.ts';
 
 export interface PgServerOptions {
   readonly engine: Engine;
@@ -24,20 +26,74 @@ interface CancelEntry {
 export function createPgServer(options: PgServerOptions): PgServer {
   const registry = new Map<number, CancelEntry>();
   const sockets = new Set<Socket>();
+  const provider = options.pg.tls === null ? null : new PgTlsProvider(options.pg.tls);
   let nextPid = 10_000;
-  const server: Server = createServer((socket: Socket) => {
-    sockets.add(socket);
+  const server: Server = createServer((raw: Socket) => {
+    sockets.add(raw);
     const pid = nextPid;
     nextPid += 1;
     const secret = randomInt(1, 2_147_483_647);
-    const session = new PgSession({
+    let current: Socket = raw;
+    let tlsSocket: TLSSocket | null = null;
+    let cachedTlsInfo: PgTlsInfo | null = null;
+    let session: PgSession;
+
+    const onData = (chunk: Buffer): void => {
+      session.handleData(chunk);
+    };
+    const onError = (): void => {
+      session.close();
+      raw.destroy();
+    };
+
+    raw.on('data', onData);
+    raw.on('error', onError);
+    raw.on('close', () => {
+      sockets.delete(raw);
+      session.close();
+    });
+
+    const upgradeTls =
+      provider === null
+        ? null
+        : (): void => {
+            raw.off('data', onData);
+            raw.off('error', onError);
+            const secure = provider.upgrade(raw);
+            tlsSocket = secure;
+            current = secure;
+            sockets.add(secure);
+            secure.on('data', onData);
+            secure.on('error', onError);
+            secure.on('close', () => {
+              sockets.delete(secure);
+              session.close();
+            });
+          };
+
+    const connection: PgConnection = {
+      remoteAddress: raw.remoteAddress as string,
+      write: (buffer) => {
+        current.write(buffer);
+      },
+      end: () => {
+        current.end();
+      },
+      tlsInfo: () => {
+        if (tlsSocket === null) return null;
+        cachedTlsInfo ??= (provider as PgTlsProvider).describe(tlsSocket);
+        return cachedTlsInfo;
+      },
+      upgradeTls,
+    };
+
+    session = new PgSession({
       engine: options.engine,
       pg: options.pg,
       capabilities: options.capabilities,
       pid,
       secret,
-      socket,
-      remoteAddress: socket.remoteAddress as string,
+      connection,
       register: (id, key, target) => {
         registry.set(id, { secret: key, session: target });
       },
@@ -50,17 +106,7 @@ export function createPgServer(options: PgServerOptions): PgServer {
         entry.session.requestCancel();
       },
     });
-    socket.setNoDelay(true);
-    socket.on('data', (chunk) => {
-      session.handleData(chunk);
-    });
-    socket.on('close', () => {
-      sockets.delete(socket);
-      session.close();
-    });
-    socket.on('error', () => {
-      session.close();
-    });
+    raw.setNoDelay(true);
   });
 
   let closing: Promise<void> | null = null;

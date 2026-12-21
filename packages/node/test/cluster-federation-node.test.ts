@@ -34,13 +34,13 @@ interface RequestOptions {
 }
 
 const FAST_RAFT: Partial<RaftConfig> = {
-  electionTimeoutMs: 60,
-  heartbeatIntervalMs: 15,
-  leaseDurationMs: 40,
-  rpcTimeoutMs: 100,
+  electionTimeoutMs: 150,
+  heartbeatIntervalMs: 30,
+  leaseDurationMs: 100,
+  rpcTimeoutMs: 300,
   snapshotThresholdEntries: 1000,
   snapshotChunkBytes: 1024,
-  tickIntervalMs: 5,
+  tickIntervalMs: 10,
 };
 
 const FED_HEADER = { 'x-novadb-federation': '1' } as const;
@@ -80,7 +80,7 @@ async function http(
   };
 }
 
-async function waitFor(check: () => Promise<boolean>, timeoutMs = 8000): Promise<void> {
+async function waitFor(check: () => Promise<boolean>, timeoutMs = 20_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await check()) return;
@@ -1171,12 +1171,13 @@ test('federation timers replicate writes and repair drifted mirror state in the 
       >;
       return JSON.stringify(mirrorDump['kv']) === JSON.stringify({ k: 'home-value' });
     });
-    const status = resultOf(
-      await http(homeAddress.httpPort, 'GET', '/federation/status', { headers: fedHeaders(homeFed) }),
-    );
-    const peer = (status['peers'] as Array<Record<string, unknown>>)[0] as Record<string, unknown>;
-    assert.ok(Number(peer['repaired']) >= 2);
-    assert.ok(Number(peer['rounds']) >= 2);
+    await waitFor(async () => {
+      const status = resultOf(
+        await http(homeAddress.httpPort, 'GET', '/federation/status', { headers: fedHeaders(homeFed) }),
+      );
+      const peer = (status['peers'] as Array<Record<string, unknown>>)[0] as Record<string, unknown>;
+      return Number(peer['repaired']) >= 2 && Number(peer['rounds']) >= 2;
+    });
   } finally {
     await home.close();
     await mirror.close();

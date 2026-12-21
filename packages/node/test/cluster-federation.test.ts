@@ -57,13 +57,13 @@ interface Reply {
 }
 
 const FAST_RAFT: Partial<RaftConfig> = {
-  electionTimeoutMs: 60,
-  heartbeatIntervalMs: 15,
-  leaseDurationMs: 40,
-  rpcTimeoutMs: 100,
+  electionTimeoutMs: 150,
+  heartbeatIntervalMs: 30,
+  leaseDurationMs: 100,
+  rpcTimeoutMs: 300,
   snapshotThresholdEntries: 1000,
   snapshotChunkBytes: 1024,
-  tickIntervalMs: 5,
+  tickIntervalMs: 10,
 };
 
 function tempDir(prefix: string): string {

@@ -325,12 +325,26 @@ an archive snapshot (`snapshot: "ARCHIVE_SNAPSHOT"`).
 
 The `pg` configuration block enables a PostgreSQL protocol v3.0 listener on its own port.
 Passwords are converted to SCRAM-SHA-256 verifiers at startup; no plaintext password is kept
-in the parsed configuration. Start a server with the listener enabled:
+in the parsed configuration. The `pg.tls` block supplies PEM `key`, `cert` and optional `ca`
+material: the server answers `SSLRequest` with `S` and upgrades the socket in place to TLS
+1.3 (ALPN `postgresql`), and `pg.requireTls: true` refuses plaintext sessions before any
+user or database check. Without `pg.tls` the listener answers `SSLRequest` with `N` and
+serves plaintext only.
 
 ```bash
+openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt \
+  -days 365 -subj "/CN=NovaDB Local CA"
+openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr \
+  -subj "/CN=localhost"
+printf "subjectAltName=DNS:localhost,IP:127.0.0.1\n" > server.ext
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -out server.crt -days 365 -extfile server.ext -sha256
+
 node --input-type=module -e "
+import { readFileSync } from 'node:fs';
 import { parseUserConfig } from './packages/node/src/config.ts';
 import { createNovaServer } from './packages/node/src/http/server.ts';
+const pem = (name) => readFileSync(name, 'utf8');
 const config = parseUserConfig({
   dataDir: './nova-pg',
   storage: { fsync: false },
@@ -338,8 +352,10 @@ const config = parseUserConfig({
     enabled: true,
     host: '127.0.0.1',
     port: 5432,
+    requireTls: true,
+    tls: { key: pem('server.key'), cert: pem('server.crt'), ca: pem('ca.crt') },
     users: [{ name: 'analyst', password: 'pencil' }],
-    hba: ['host all all 127.0.0.1/32 scram-sha-256'],
+    hba: ['hostssl all all 127.0.0.1/32 scram-sha-256 channel_binding=require'],
   },
 });
 const server = createNovaServer(config);
@@ -347,11 +363,14 @@ console.log(await server.listen());
 "
 ```
 
-Connect with any PostgreSQL client over plaintext TCP; the server answers `SSLRequest` with
-`N`, so `psql` falls back to a non-TLS connection:
+Connect with `psql` or any libpq-based client. The server advertises
+`SCRAM-SHA-256-PLUS` before `SCRAM-SHA-256` over TLS and verifies channel binding with
+`tls-server-end-point` (RFC 5929) or `tls-exporter` (RFC 9266); the rule option
+`channel_binding=require` refuses plain SCRAM:
 
 ```bash
-psql "host=127.0.0.1 port=5432 dbname=novadb user=analyst"
+PGPASSWORD=pencil psql "host=localhost port=5432 dbname=novadb user=analyst \
+  sslmode=verify-full sslrootcert=./ca.crt channel_binding=require"
 ```
 
 ```sql
@@ -364,9 +383,9 @@ SET novadb.manifest_id = '<manifestId>';
 Simple and extended query protocols both work, including parameterized
 `SELECT ... WHERE amount > $1`. Writes are refused with SQLSTATE `25006`, unsupported
 statements with `0A000`; each successful result is followed by a `NOTICE` whose message is
-`novadb.envelope` and whose detail is the same five-key envelope returned by HTTP. TLS
-upgrade, SCRAM-PLUS/channel binding and delegated `pg_hba` methods are not implemented yet,
-so expose the port only on a trusted network until TLS support ships.
+`novadb.envelope` and whose detail is the same five-key envelope returned by HTTP.
+`OAUTHBEARER`, delegated `pg_hba` methods, `clientcert`/`map`/`include` options, direct TLS
+negotiation without `SSLRequest` and `COPY` are not implemented yet.
 
 ## Tenants and access
 

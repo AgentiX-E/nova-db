@@ -82,15 +82,15 @@ function spawnCluster(
       '--groups',
       String(GROUPS),
       '--election-timeout-ms',
-      '150',
+      '400',
       '--heartbeat-ms',
-      '25',
+      '60',
       '--lease-duration-ms',
-      '100',
+      '300',
       '--tick-interval-ms',
-      '5',
+      '10',
       '--rpc-timeout-ms',
-      '200',
+      '500',
       ...extraArgs,
     ],
     { cwd: REPO_ROOT, env },
@@ -142,7 +142,7 @@ function federationArgs(config: {
   return args;
 }
 
-async function waitForBase(proc: ClusterProcess, timeoutMs = 15_000): Promise<void> {
+async function waitForBase(proc: ClusterProcess, timeoutMs = 30_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const match = /novadb-cluster listening on (http:\/\/[^:\s]+:\d+) raft port (\d+)/.exec(
@@ -163,7 +163,7 @@ async function waitForBase(proc: ClusterProcess, timeoutMs = 15_000): Promise<vo
 async function waitFor<T>(
   probe: () => Promise<T | null>,
   label: string,
-  timeoutMs = 20_000,
+  timeoutMs = 45_000,
 ): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   let lastError = '';

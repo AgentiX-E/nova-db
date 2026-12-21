@@ -13,7 +13,7 @@
     "build": "tsc -b --pretty false",
     "typecheck": "tsc -b --pretty false",
     "lint": "node scripts/lint.mjs",
-    "test": "node --test --experimental-test-coverage=false packages/*/test/*.test.ts",
+    "test": "node --test --test-concurrency=2 --experimental-test-coverage=false packages/*/test/*.test.ts",
     "coverage": "node scripts/coverage-gate.mjs",
     "verify": "npm run typecheck && npm run lint && npm run coverage",
     "start": "node packages/node/bin/novadb.ts",

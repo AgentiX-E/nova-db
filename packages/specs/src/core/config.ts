@@ -31,6 +31,11 @@ export interface PgUserRecord {
 }
 
 export type PgHbaRuleType = 'host' | 'hostssl' | 'hostnossl';
+export type PgChannelBindingMode = 'disable' | 'prefer' | 'require';
+
+export interface PgHbaOptions {
+  readonly channelBinding: PgChannelBindingMode;
+}
 
 export interface PgHbaRule {
   readonly type: PgHbaRuleType;
@@ -38,6 +43,14 @@ export interface PgHbaRule {
   readonly user: string;
   readonly address: string;
   readonly method: string;
+  readonly options: PgHbaOptions;
+}
+
+/** PEM material for the TLS 1.3 listener; ca enables client certificate verification. */
+export interface PgTlsConfig {
+  readonly key: string;
+  readonly cert: string;
+  readonly ca: string | null;
 }
 
 /** Read-only PostgreSQL wire listener configuration. */
@@ -47,6 +60,8 @@ export interface PgConfig {
   readonly port: number;
   readonly users: readonly PgUserRecord[];
   readonly hba: readonly PgHbaRule[];
+  readonly tls: PgTlsConfig | null;
+  readonly requireTls: boolean;
 }
 
 export interface LimitsConfig {

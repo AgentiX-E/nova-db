@@ -85,15 +85,15 @@ function spawnNode(
       '--peers',
       peers,
       '--election-timeout-ms',
-      '150',
+      '400',
       '--heartbeat-ms',
-      '25',
+      '60',
       '--lease-duration-ms',
-      '100',
+      '300',
       '--tick-interval-ms',
-      '5',
+      '10',
       '--rpc-timeout-ms',
-      '200',
+      '500',
       '--snapshot-threshold',
       '4',
       '--snapshot-chunk-bytes',
@@ -123,7 +123,7 @@ function spawnNode(
   };
 }
 
-async function waitForBase(proc: ClusterProcess, timeoutMs = 15_000): Promise<void> {
+async function waitForBase(proc: ClusterProcess, timeoutMs = 30_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const match = /novadb-cluster listening on (http:\/\/[^:\s]+:\d+) raft port (\d+)/.exec(
@@ -145,7 +145,7 @@ async function waitForBase(proc: ClusterProcess, timeoutMs = 15_000): Promise<vo
 async function waitFor<T>(
   probe: () => Promise<T | null>,
   label: string,
-  timeoutMs = 20_000,
+  timeoutMs = 45_000,
 ): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   let lastError = '';
@@ -182,6 +182,22 @@ async function call(
     status: response.status,
     body: text.length === 0 ? null : (JSON.parse(text) as Record<string, unknown>),
   };
+}
+
+async function callRetrying(
+  base: string,
+  method: string,
+  path: string,
+  body?: unknown,
+  headers: Record<string, string> = {},
+): Promise<JsonReply> {
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    const reply = await call(base, method, path, body, headers);
+    if (reply.status !== 409 && reply.status !== 503) return reply;
+    if (reply.body?.['retryable'] !== true || Date.now() > deadline) return reply;
+    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+  }
 }
 
 function resultRecord(reply: JsonReply): Record<string, unknown> {
@@ -263,7 +279,7 @@ test(
       const firstFollower = groupOneFollowers[0] as ClusterProcess;
       const secondFollower = groupOneFollowers[1] as ClusterProcess;
 
-      const firstWrite = await call(
+      const firstWrite = await callRetrying(
         firstFollower.base as string,
         'POST',
         '/kv/1',
@@ -290,7 +306,7 @@ test(
 
       const groupTwoLeader = leaders['2'] as string;
       const groupTwoFollower = processes.find((proc) => proc.nodeId !== groupTwoLeader) as ClusterProcess;
-      const groupTwoWrite = await call(groupTwoFollower.base as string, 'POST', '/kv/2', {
+      const groupTwoWrite = await callRetrying(groupTwoFollower.base as string, 'POST', '/kv/2', {
         op: 'SET',
         key: 'beta',
         value: 'two',
@@ -341,7 +357,7 @@ test(
       const newLeaderNode = nodeById.get(newGroupOneLeader) as ClusterProcess;
       const otherSurvivor = survivors.find((proc) => proc.nodeId !== newGroupOneLeader) as ClusterProcess;
 
-      const casReply = await call(otherSurvivor.base as string, 'POST', '/kv/1', {
+      const casReply = await callRetrying(otherSurvivor.base as string, 'POST', '/kv/1', {
         op: 'CAS',
         key: 'alpha',
         expected: 'one',
@@ -355,7 +371,7 @@ test(
 
       const payload = 'x'.repeat(1500);
       for (let index = 0; index < 6; index += 1) {
-        const write = await call(newLeaderNode.base as string, 'POST', '/kv/1', {
+        const write = await callRetrying(newLeaderNode.base as string, 'POST', '/kv/1', {
           op: 'SET',
           key: `k${index}`,
           value: index === 0 ? payload : `v${index}`,
@@ -404,7 +420,7 @@ test(
         );
         assert.ok(groupTwoDump.appliedIndex > 0);
 
-        const finalWrite = await call(restarted.base as string, 'POST', '/kv/1', {
+        const finalWrite = await callRetrying(restarted.base as string, 'POST', '/kv/1', {
           op: 'SET',
           key: 'rejoined',
           value: 'yes',

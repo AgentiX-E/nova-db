@@ -22,7 +22,7 @@ are deliberately kept out of this one.
 | Multi-cluster federation runtime | `packages/node/src/cluster/federation*.ts` implements immutable reference envelopes, durable per-peer outboxes, idempotent mirror inbox ledgers, Merkle-bucket anti-entropy repair, quota and allow-list admission, authenticated cross-DC control routes and read-only mirrors; exercised by in-process, supervisor and independent two-process home/mirror E2E tests |
 | Query algebra slice | `POST /queries` implements the SQL/Cypher subset plus a read-only SPARQL 1.1 SELECT profile (BGP, OPTIONAL, UNION, FILTER, aggregates with GROUP BY, property paths and subqueries; `SERVICE` refused), four-metric local vector `nearest` search, durable tenant-scoped `ONTOLOGY_LOAD` with N-Triples parsing and WAL replay, and bounded runtime ontology assessment (`rdfs`, `owl2rl`, `owl2el` profiles, disjointness detection, closed SHACL-style node shapes); tested by real HTTP/WAL tests with four-dimension coverage ≥95% per source file |
 | Ontology assessment | `lang: "assess"` runs deterministic closure for the three runtime profiles, disjointness and closed shapes, and refuses online (`owl2dl`) and frozen (`owl2dl-frozen`) DL reasoning by name |
-| PostgreSQL wire read-only surface | `packages/node/src/pg` and the `pg` configuration block add a dedicated listener speaking PostgreSQL protocol v3.0: startup negotiation (`SSLRequest`/`GSSENCRequest` answered `N`), `trust` and `SCRAM-SHA-256` authentication with derived verifiers only, first-match `pg_hba` rules with IPv4/IPv6 CIDR and `!` negation, simple and extended query framing, session variables and hint comments mapped onto `POST /queries`, SQLSTATE refusals for writes and unsupported statements, `CancelRequest` and the five-key envelope projected into a `NoticeResponse` (`M=novadb.envelope`). TLS upgrade, SCRAM-PLUS/channel binding, OAUTHBEARER and delegated `pg_hba` methods are not yet implemented |
+| PostgreSQL wire read-only surface | `packages/node/src/pg` and the `pg` configuration block add a dedicated listener speaking PostgreSQL protocol v3.0: startup negotiation (`SSLRequest` upgraded in place to TLS 1.3 with ALPN `postgresql`, `GSSENCRequest` answered `N`), `trust`, `SCRAM-SHA-256`, `SCRAM-SHA-256-PLUS` with `tls-server-end-point` (RFC 5929) and `tls-exporter` (RFC 9266) channel binding plus GS2 downgrade protection, `cert` client-certificate authentication, `pg.requireTls`, first-match `pg_hba` rules with IPv4/IPv6 CIDR, `!` negation and `channel_binding=disable|prefer|require`, simple and extended query framing, session variables and hint comments mapped onto `POST /queries`, SQLSTATE refusals for writes and unsupported statements, `CancelRequest` and the five-key envelope projected into a `NoticeResponse` (`M=novadb.envelope`). Interoperability is exercised with real `psql` 16 (`verify-full`, `channel_binding=require`, `cert`, extended `\bind`). `OAUTHBEARER`, delegated `pg_hba` methods, `clientcert`/`map`/`include` options, direct TLS without `SSLRequest` and `COPY` are not yet implemented |
 | Public release | **Not yet published** — no npm packages, Docker images, or Helm charts are released, and none are supported |
 | SOTA claims | **None.** No public benchmark claim is made until the protocol in [docs/benchmarks/evaluation-protocol.md](docs/benchmarks/evaluation-protocol.md) has been executed in CI with published evidence |
 | Documentation and code language | English only |
@@ -120,7 +120,11 @@ simple and extended query messages are translated into the same `engine.query` r
 that `POST /queries` uses, write statements are refused before execution with SQLSTATE
 `25006`, and each successful result carries the unchanged five-key envelope in a
 `NoticeResponse` with `M=novadb.envelope` and the envelope JSON in `D`. It binds a separate
-TCP port in the same process and event loop but has no write path of its own.
+TCP port in the same process and event loop but has no write path of its own. Connections
+can be upgraded in place from `SSLRequest` to TLS 1.3 (ALPN `postgresql`) and authenticated
+with `trust`, `SCRAM-SHA-256`, `SCRAM-SHA-256-PLUS` channel binding (`tls-server-end-point`
+or `tls-exporter`) or `cert` client certificates; `pg.requireTls` rejects plaintext sessions
+before any user or database check.
 
 Two or more clusters federate through `FederationRuntime`. A home cluster records every
 committed entry as an immutable content-addressed envelope in a durable per-peer outbox and
@@ -135,8 +139,9 @@ answers `429 E_FEDERATION_QUOTA_EXCEEDED` with `Retry-After`; unavailability and
 faults are classified into named retryable and dead-letter states with an explicit retry
 route. Home and mirror processes are covered by an independent two-process E2E test. Cross-
 group atomic coordination, OWL 2 DL classification and frozen entailment sets, `SERVICE`
-federation, the remaining PostgreSQL wire features (TLS, SCRAM-PLUS and the delegated
-`pg_hba` methods) and the remaining extensions are the next implementation stages.
+federation, the remaining PostgreSQL wire features (`OAUTHBEARER`, delegated `pg_hba`
+methods, `clientcert`/`map`/`include` options, direct TLS negotiation and `COPY`) and the
+remaining extensions are the next implementation stages.
 
 ## Documentation map
 

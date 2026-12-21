@@ -1,11 +1,18 @@
 import { isIPv4, isIPv6 } from 'node:net';
-import type { PgHbaRule, PgHbaRuleType } from '@agentix-e/novadb-specs';
+import type {
+  PgChannelBindingMode,
+  PgHbaOptions,
+  PgHbaRule,
+  PgHbaRuleType,
+} from '@agentix-e/novadb-specs';
 import { ConfigError } from '../errors.ts';
 
 const RULE_TYPES: readonly PgHbaRuleType[] = ['host', 'hostssl', 'hostnossl'];
 const TOKEN_PATTERN = /^!?[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/;
 const METHOD_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 const PREFIX_PATTERN = /^(0|[1-9][0-9]{0,2})$/;
+const OPTION_PATTERN = /^([a-z_]+)=([^\s]+)$/;
+const CHANNEL_BINDING_MODES: readonly PgChannelBindingMode[] = ['disable', 'prefer', 'require'];
 
 interface ParsedAddress {
   readonly family: 4 | 6;
@@ -81,7 +88,36 @@ function validateAddressList(value: string, path: string): void {
   }
 }
 
-/** Parse one pg_hba-style rule line: type database user address method. */
+function parseOptions(fields: readonly string[], path: string): PgHbaOptions {
+  let channelBinding: PgChannelBindingMode = 'prefer';
+  const seen = new Set<string>();
+  for (const field of fields) {
+    const matched = OPTION_PATTERN.exec(field);
+    if (matched === null) {
+      throw new ConfigError(path, `invalid option ${field}`);
+    }
+    const key = matched[1]!;
+    const value = matched[2]!;
+    if (key !== 'channel_binding') {
+      throw new ConfigError(path, `unsupported option ${key}`);
+    }
+    if (seen.has(key)) {
+      throw new ConfigError(path, `duplicate option ${key}`);
+    }
+    seen.add(key);
+    if (!(CHANNEL_BINDING_MODES as readonly string[]).includes(value)) {
+      throw new ConfigError(path, `channel_binding must be one of ${CHANNEL_BINDING_MODES.join(', ')}`);
+    }
+    channelBinding = value as PgChannelBindingMode;
+  }
+  return Object.freeze({ channelBinding });
+}
+
+/**
+ * Parse one pg_hba-style rule line: type database user address method
+ * followed by optional key=value options. Only channel_binding is supported;
+ * unknown options are refused rather than silently ignored.
+ */
 export function parseHbaLine(line: string, index: number): PgHbaRule {
   const path = `pg.hba[${index}]`;
   const trimmed = line.trim();
@@ -89,7 +125,7 @@ export function parseHbaLine(line: string, index: number): PgHbaRule {
     throw new ConfigError(path, 'must not be empty');
   }
   const fields = trimmed.split(/\s+/);
-  if (fields.length !== 5) {
+  if (fields.length < 5) {
     throw new ConfigError(path, 'must have exactly five fields: type database user address method');
   }
   const [type, database, user, address, method] = fields as [string, string, string, string, string];
@@ -102,7 +138,8 @@ export function parseHbaLine(line: string, index: number): PgHbaRule {
   if (!METHOD_PATTERN.test(method)) {
     throw new ConfigError(path, `invalid authentication method ${method}`);
   }
-  return { type: type as PgHbaRuleType, database, user, address, method };
+  const options = parseOptions(fields.slice(5), path);
+  return { type: type as PgHbaRuleType, database, user, address, method, options };
 }
 
 function matchList(list: string, value: string): boolean {

@@ -36,6 +36,7 @@ const args = [
   '--exclude=**/node_modules/**',
   'node',
   '--test',
+  '--test-concurrency=2',
   ...testFiles,
 ];
 const run = spawnSync(process.execPath, args, { cwd: ROOT, encoding: 'utf8' });

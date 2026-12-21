@@ -2,6 +2,22 @@ import { createHash, createHmac, pbkdf2Sync, randomBytes, timingSafeEqual } from
 import type { PgScramVerifier } from '@agentix-e/novadb-specs';
 
 export const SCRAM_MECHANISM = 'SCRAM-SHA-256';
+export const SCRAM_PLUS_MECHANISM = 'SCRAM-SHA-256-PLUS';
+
+export type ScramMechanism = typeof SCRAM_MECHANISM | typeof SCRAM_PLUS_MECHANISM;
+export type ChannelBindingType = 'tls-server-end-point' | 'tls-exporter';
+
+export interface ScramChannelBinding {
+  readonly type: ChannelBindingType;
+  readonly data: Buffer;
+}
+
+export interface ScramServerOptions {
+  readonly mechanism?: ScramMechanism;
+  readonly serverNonce?: string;
+  readonly channelBindings?: readonly ScramChannelBinding[];
+  readonly plusAdvertised?: boolean;
+}
 
 /** Derive a SCRAM-SHA-256 verifier; the plaintext password is discarded. */
 export function deriveScramVerifier(
@@ -75,22 +91,36 @@ function xor(a: Buffer, b: Buffer): Buffer {
 }
 
 /**
- * Server half of SASL SCRAM-SHA-256 (RFC 5802 / RFC 7677). Only the derived
- * verifier is needed: no plaintext password enters the exchange.
+ * Server half of SASL SCRAM-SHA-256 and SCRAM-SHA-256-PLUS (RFC 5802 /
+ * RFC 7677). Only the derived verifier is needed: no plaintext password
+ * enters the exchange. The GS2 flag enforces downgrade protection: `y` is
+ * refused whenever the server advertises the PLUS mechanism, and `p=` is
+ * only accepted with SCRAM-SHA-256-PLUS and a matching channel binding.
  */
 export class ScramServer {
   readonly #username: string;
   readonly #verifier: PgScramVerifier;
+  readonly #mechanism: ScramMechanism;
+  readonly #channelBindings: readonly ScramChannelBinding[];
+  readonly #plusAdvertised: boolean;
   readonly #serverNonce: string;
   #clientFirstBare = '';
   #gs2Header = '';
+  #channelBinding: ScramChannelBinding | null = null;
   #serverFirst = '';
   #combinedNonce = '';
 
-  constructor(username: string, verifier: PgScramVerifier, serverNonce?: string) {
+  constructor(
+    username: string,
+    verifier: PgScramVerifier,
+    options: ScramServerOptions = {},
+  ) {
     this.#username = username;
     this.#verifier = verifier;
-    this.#serverNonce = serverNonce ?? randomBytes(18).toString('base64');
+    this.#mechanism = options.mechanism ?? SCRAM_MECHANISM;
+    this.#channelBindings = options.channelBindings ?? [];
+    this.#plusAdvertised = options.plusAdvertised ?? false;
+    this.#serverNonce = options.serverNonce ?? randomBytes(18).toString('base64');
   }
 
   /** Consume client-first-message and return server-first-message. */
@@ -102,14 +132,24 @@ export class ScramServer {
     }
     const flag = clientFirst.slice(0, firstComma);
     const authzid = clientFirst.slice(firstComma + 1, secondComma);
-    if (flag.startsWith('p=')) {
-      throw new ScramAuthError('channel binding is not supported');
-    }
-    if (flag !== 'n' && flag !== 'y') {
-      throw new ScramAuthError('unsupported GS2 flag');
-    }
     if (authzid.length > 0) {
       throw new ScramAuthError('authorization identity is not supported');
+    }
+    if (this.#mechanism === SCRAM_PLUS_MECHANISM) {
+      if (!flag.startsWith('p=')) {
+        throw new ScramAuthError('SCRAM-SHA-256-PLUS requires channel binding');
+      }
+      const binding = this.#channelBindings.find((entry) => `p=${entry.type}` === flag);
+      if (binding === undefined) {
+        throw new ScramAuthError(`channel binding type ${flag.slice(2)} is not available`);
+      }
+      this.#channelBinding = binding;
+    } else if (flag.startsWith('p=')) {
+      throw new ScramAuthError('channel binding requires SCRAM-SHA-256-PLUS');
+    } else if (flag === 'y' && this.#plusAdvertised) {
+      throw new ScramAuthError('channel binding downgrade detected');
+    } else if (flag !== 'n' && flag !== 'y') {
+      throw new ScramAuthError('unsupported GS2 flag');
     }
     const bare = clientFirst.slice(secondComma + 1);
     const attrs = parseAttributes(bare);
@@ -117,7 +157,9 @@ export class ScramServer {
       throw new ScramAuthError('client-first-message must start with n=');
     }
     const username = unescapeUsername(attrs[0].value);
-    if (username !== this.#username) {
+    // PostgreSQL clients send an empty n= because the startup user is
+    // authoritative; reject only a conflicting non-empty name.
+    if (username.length > 0 && username !== this.#username) {
       throw new ScramAuthError('SCRAM username does not match the startup user');
     }
     const clientNonce = findAttribute(attrs, 'r');
@@ -140,7 +182,11 @@ export class ScramServer {
     const channelBinding = findAttribute(attrs, 'c');
     const nonce = findAttribute(attrs, 'r');
     const proofText = findAttribute(attrs, 'p');
-    if (Buffer.from(channelBinding, 'base64').toString('utf8') !== this.#gs2Header) {
+    const expected = this.#channelBinding === null
+      ? Buffer.from(this.#gs2Header, 'utf8')
+      : Buffer.concat([Buffer.from(this.#gs2Header, 'utf8'), this.#channelBinding.data]);
+    const supplied = Buffer.from(channelBinding, 'base64');
+    if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
       throw new ScramAuthError('channel binding data does not match GS2 header');
     }
     if (nonce !== this.#combinedNonce) {

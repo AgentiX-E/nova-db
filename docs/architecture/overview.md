@@ -163,12 +163,27 @@ and every statement is classified before execution. Writes answer SQLSTATE `2500
 (`feature_not_supported`); malformed protocol input answers `08P01` and closes the
 connection after the fatal response. Every rejection reports `engineWriteDelta = 0`.
 
-- **Startup and authentication.** Startup packets accept protocol 196608 with `user`,
-  `database` (must be `novadb`) and `application_name`. `SSLRequest` and `GSSENCRequest` are
-  answered with `N` until TLS lands. `pg_hba` rules are evaluated first-match over
+- **Startup and TLS.** Startup packets accept protocol 196608 with `user`,
+  `database` (must be `novadb`) and `application_name`. `SSLRequest` is answered with `S`
+  and the raw socket is upgraded in place to a TLS 1.3 server socket from `pg.tls` with
+  ALPN `postgresql` and `requestCert`; bytes pipelined behind `SSLRequest` are refused with
+  `08P01`, and connections that are already encrypted or run without TLS material receive
+  `N`. `GSSENCRequest` is answered `N`. `pg.requireTls` refuses plaintext sessions with
+  `42501` before any database or user check, and a session that presents a client
+  certificate not verified by `pg.tls.ca` is refused.
+- **Authentication.** `pg_hba` rules are evaluated first-match over
   `host`/`hostssl`/`hostnossl`, database and user lists with `!` negation, IPv4/IPv6 CIDR
-  masks and `trust`/`scram-sha-256`/`reject`; configured passwords are converted to
-  RFC 5802/7677 SCRAM verifiers at startup and never retained in configuration objects.
+  masks, and per-rule `channel_binding=disable|prefer|require` options. Implemented methods
+  are `trust`, `reject`, `scram-sha-256` and `cert`; other method names are refused with
+  `42501`. Configured passwords are converted to RFC 5802/7677 SCRAM verifiers at startup
+  and never retained in configuration objects. Over TLS with channel binding enabled the
+  server advertises `SCRAM-SHA-256-PLUS` before `SCRAM-SHA-256`; binding data is the
+  RFC 5929 `tls-server-end-point` hash of the server certificate and the RFC 9266
+  `tls-exporter` value (label `EXPORTER-Channel-Binding`, 32 bytes). Ed25519/Ed448
+  certificates expose only `tls-exporter`; wrong binding data, GS2 `y` downgrade attempts,
+  `p=` without `-PLUS`, `-PLUS` without binding data and non-`-PLUS` selection under
+  `channel_binding=require` all answer `42501`. `cert` requires a verified client
+  certificate whose subject CN equals the startup user.
 - **Query framing.** Simple query (`Q`) and extended query (`P`/`B`/`D`/`E`/`S`/`H`/`C`/`X`)
   are both supported. A simple query cycle always ends with `ReadyForQuery`; an extended
   query error discards messages until `Sync`, which restores `ReadyForQuery`. Binary result
@@ -183,8 +198,10 @@ connection after the fatal response. Every rejection reports `engineWriteDelta =
   protocol-native rows.
 - **Cancellation and limits.** `BackendKeyData` registers a per-connection `(pid, secret)`
   for `CancelRequest`; cancellation is observed before the next statement or execution.
-  TLS upgrade, SCRAM-SHA-256-PLUS/channel binding, OAUTHBEARER, delegated `pg_hba` methods
-  and `COPY`/transaction statements remain unimplemented and are refused explicitly.
+  `OAUTHBEARER`, the delegated `pg_hba` methods (`gss`, `sspi`, `ident`, `peer`, `ldap`,
+  `radius`, `pam`, `bsd`), the `clientcert`/`map`/`include` options, direct TLS negotiation
+  without `SSLRequest` and `COPY`/transaction statements remain unimplemented and are
+  refused explicitly.
 
 ## 4. Data model
 

@@ -1,9 +1,10 @@
-import { randomBytes } from 'node:crypto';
+import { X509Certificate, createPrivateKey, randomBytes } from 'node:crypto';
 import type {
   AuthConfig,
   LimitsConfig,
   ListenConfig,
   PgConfig,
+  PgTlsConfig,
   PgUserRecord,
   Profile,
   StorageConfig,
@@ -29,7 +30,8 @@ const TOP_LEVEL_KEYS = new Set([
 const LISTEN_KEYS = new Set(['host', 'port']);
 const AUTH_KEYS = new Set(['mode', 'tokens']);
 const STORAGE_KEYS = new Set(['fsync']);
-const PG_KEYS = new Set(['enabled', 'host', 'port', 'users', 'hba']);
+const PG_KEYS = new Set(['enabled', 'host', 'port', 'users', 'hba', 'tls', 'requireTls']);
+const PG_TLS_KEYS = new Set(['key', 'cert', 'ca']);
 const PG_USER_KEYS = new Set(['name', 'tenant', 'password', 'salt', 'iterations']);
 const PG_USER_NAME = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
 const TENANT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -198,6 +200,38 @@ function parsePgUser(value: unknown, path: string): PgUserRecord {
   });
 }
 
+function parseTlsPem(value: unknown, path: string): string {
+  if (
+    typeof value !== 'string' ||
+    !value.startsWith('-----BEGIN ') ||
+    !value.includes('-----END ')
+  ) {
+    throw new ConfigError(path, 'must be a PEM block');
+  }
+  return value;
+}
+
+function parsePgTls(value: unknown): PgTlsConfig | null {
+  if (value === undefined || value === null) return null;
+  const raw = expectObject(value, 'pg.tls', PG_TLS_KEYS);
+  const key = parseTlsPem(raw.key, 'pg.tls.key');
+  const cert = parseTlsPem(raw.cert, 'pg.tls.cert');
+  const ca = raw.ca === undefined || raw.ca === null ? null : parseTlsPem(raw.ca, 'pg.tls.ca');
+  try {
+    const certificate = new X509Certificate(cert);
+    if (!certificate.checkPrivateKey(createPrivateKey(key))) {
+      throw new ConfigError('pg.tls.cert', 'does not match pg.tls.key');
+    }
+    if (ca !== null) {
+      new X509Certificate(ca);
+    }
+  } catch (error) {
+    if (error instanceof ConfigError) throw error;
+    throw new ConfigError('pg.tls', `invalid TLS material: ${(error as Error).message}`);
+  }
+  return Object.freeze({ key, cert, ca });
+}
+
 function parsePg(value: unknown): PgConfig {
   if (value === undefined) {
     return Object.freeze({
@@ -206,6 +240,8 @@ function parsePg(value: unknown): PgConfig {
       port: 5432,
       users: Object.freeze([]),
       hba: Object.freeze([]),
+      tls: null,
+      requireTls: false,
     });
   }
   const raw = expectObject(value, 'pg', PG_KEYS);
@@ -236,12 +272,22 @@ function parsePg(value: unknown): PgConfig {
     throw new ConfigError('pg.hba', 'must be an array of rule lines');
   }
   const hba = hbaRaw.map((line, index) => Object.freeze(parseHbaLine(line, index)));
+  const requireTls = raw.requireTls ?? false;
+  if (typeof requireTls !== 'boolean') {
+    throw new ConfigError('pg.requireTls', 'must be a boolean');
+  }
+  const tls = parsePgTls(raw.tls);
+  if (requireTls && tls === null) {
+    throw new ConfigError('pg.requireTls', 'requires pg.tls');
+  }
   return Object.freeze({
     enabled,
     host,
     port,
     users: Object.freeze(users),
     hba: Object.freeze(hba),
+    tls,
+    requireTls,
   });
 }
 

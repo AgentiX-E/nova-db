@@ -335,7 +335,7 @@ async function startPg(options: {
     httpBase: `http://${info.host}:${info.port}`,
     pgPort: info.pg.port,
     async close(): Promise<void> {
-      await server.close();
+      await Promise.all([server.close(), server.close()]);
       if (options.dir === undefined) rmSync(dir, { recursive: true, force: true });
     },
   };
@@ -849,6 +849,10 @@ test('session variables, manifests, watermark and tenant binding', async () => {
     assert.equal((await client.readUntilReady())[0]!.type, 'C');
     client.sendQuery("SET novadb.table = 'orders'");
     assert.equal((await client.readUntilReady())[0]!.type, 'C');
+    client.sendQuery('SET novadb.max_stale_ms = 250');
+    assert.equal((await client.readUntilReady())[0]!.type, 'C');
+    client.sendQuery('SET novadb.max_stale_ms = NULL');
+    assert.equal((await client.readUntilReady())[0]!.type, 'C');
     client.sendQuery("SET novadb.api = 'sql'");
     assert.equal((await client.readUntilReady())[0]!.type, 'C');
 
@@ -1103,6 +1107,62 @@ test('extended query protocol covers parse, bind, describe, execute and Sync rec
 
     client.sendParse('one', 'SELECT name FROM orders WHERE amount > $1');
     await client.readMessage();
+    client.sendParse('flagt', 'SELECT name FROM orders WHERE active = $1');
+    await client.readMessage();
+    client.sendBind('flagtp', 'flagt', ['true']);
+    assert.equal((await client.readMessage()).type, '2');
+    client.sendExecute('flagtp');
+    const trueRows: (string | null)[][] = [];
+    for (;;) {
+      const message = await client.readMessage();
+      if (message.type === 'D') trueRows.push(dataRowValues(message.payload));
+      if (message.type === 'C') break;
+    }
+    assert.equal(trueRows.length, 2);
+    client.sendSync();
+    await client.readMessage();
+    client.sendParse('flagf', 'SELECT name FROM orders WHERE active = $1');
+    await client.readMessage();
+    client.sendBind('flagfp', 'flagf', ['false']);
+    assert.equal((await client.readMessage()).type, '2');
+    client.sendExecute('flagfp');
+    const falseRows: (string | null)[][] = [];
+    for (;;) {
+      const message = await client.readMessage();
+      if (message.type === 'D') falseRows.push(dataRowValues(message.payload));
+      if (message.type === 'C') break;
+    }
+    assert.deepEqual(falseRows, [['bob']]);
+    client.sendSync();
+    await client.readMessage();
+    client.sendParse('byname', 'SELECT name FROM orders WHERE name = $1');
+    await client.readMessage();
+    client.sendBind('bynamep', 'byname', ['ann']);
+    assert.equal((await client.readMessage()).type, '2');
+    client.sendExecute('bynamep');
+    const nameRows: (string | null)[][] = [];
+    for (;;) {
+      const message = await client.readMessage();
+      if (message.type === 'D') nameRows.push(dataRowValues(message.payload));
+      if (message.type === 'C') break;
+    }
+    assert.deepEqual(nameRows, [['ann']]);
+    client.sendSync();
+    await client.readMessage();
+    client.sendParse('range', 'SELECT name FROM orders WHERE amount > $1 AND amount < $2');
+    await client.readMessage();
+    client.sendBind('rangep', 'range', ['5', '25'], { paramFormats: [0, 0] });
+    assert.equal((await client.readMessage()).type, '2');
+    client.sendExecute('rangep');
+    const rangeRows: (string | null)[][] = [];
+    for (;;) {
+      const message = await client.readMessage();
+      if (message.type === 'D') rangeRows.push(dataRowValues(message.payload));
+      if (message.type === 'C') break;
+    }
+    assert.deepEqual(rangeRows, [['ann'], ['cat']]);
+    client.sendSync();
+    await client.readMessage();
     client.sendParse('nulls', 'SELECT name FROM orders WHERE amount > $1');
     await client.readMessage();
     client.sendBind('nullp', 'nulls', [null]);
@@ -1216,6 +1276,12 @@ test('protocol violations close the session with numbered errors', async () => {
         'negative execute maxRows',
         (client) => {
           client.send('E', Buffer.concat([cstr('p'), int32(-1)]));
+        },
+      ],
+      [
+        'truncated execute maxRows',
+        (client) => {
+          client.send('E', cstr('p'));
         },
       ],
       [
