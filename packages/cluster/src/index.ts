@@ -1,6 +1,7 @@
 export {
   ClusterNode,
   forwardErrorFields,
+  forwardedNovaError,
   groupForKey,
   mapTransportCode,
   parseClusterCommand,
@@ -65,13 +66,30 @@ export {
   type ClusterMessage,
   type ClusterRaftWire,
   type DecodedClusterFrame,
+  type EngineForwardReply,
+  type EngineForwardRequest,
   type ForwardCommandMessage,
   type ForwardCommandReply,
+  type ForwardEngineMessage,
+  type ForwardEngineReply,
   type ForwardReadMessage,
   type ForwardReadReply,
   type RaftFrameMessage,
   type RpcErrorMessage,
 } from './protocol.ts';
+export {
+  ENGINE_GATEWAY_ROUTES,
+  assertEngineRoute,
+  engineItemPathKey,
+  executeEngineRoute,
+  parseEngineBatchBody,
+  parseEngineIfMatch,
+  parseEngineIfNoneMatch,
+  parseEnginePrincipal,
+  parseEngineTenant,
+  type EngineGatewayRoutePattern,
+  type EngineRouteExecutionOptions,
+} from './engine-gateway.ts';
 export {
   ClusterTransport,
   ClusterTransportError,

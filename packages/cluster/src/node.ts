@@ -15,7 +15,14 @@ import type {
   ClusterReadResult,
   ClusterRole,
 } from '@agentix-e/novadb-specs';
-import { NovaError, Router, envelope, isPlainObject, type NovaErrorCode } from '@agentix-e/novadb-node';
+import {
+  NovaError,
+  Router,
+  envelope,
+  isNovaErrorCode,
+  isPlainObject,
+  type NovaErrorCode,
+} from '@agentix-e/novadb-node';
 import type {
   ClusterFederationExtension,
   ClusterFederationFactory,
@@ -31,11 +38,16 @@ import {
 } from './raft.ts';
 import type {
   ClusterMessage,
+  EngineForwardReply,
+  EngineForwardRequest,
   ForwardCommandMessage,
   ForwardCommandReply,
+  ForwardEngineMessage,
+  ForwardEngineReply,
   ForwardReadMessage,
   ForwardReadReply,
 } from './protocol.ts';
+import { ENGINE_GATEWAY_ROUTES, assertEngineRoute, executeEngineRoute } from './engine-gateway.ts';
 import { ClusterRaftTransport, assignNodeNumbers } from './raft-transport.ts';
 import { ClusterTransport, ClusterTransportError } from './transport.ts';
 
@@ -58,6 +70,18 @@ const CLUSTER_CAPABILITIES: readonly string[] = [
   'fencing',
   'idempotency',
   'kv',
+  'engine',
+  'tables',
+  'items',
+  'views',
+  'tenancy',
+];
+const ENGINE_FORWARD_HEADER_NAMES: readonly string[] = [
+  'idempotency-key',
+  'if-match',
+  'if-none-match',
+  'x-nova-tenant',
+  'x-nova-principal',
 ];
 
 /** Raised internally for a malformed cluster configuration; surfaced by the CLI. */
@@ -100,6 +124,7 @@ interface ClusterReply {
   readonly status: number;
   readonly results?: unknown;
   readonly applied: number;
+  readonly duplicate?: boolean;
   readonly headers?: Readonly<Record<string, string>>;
   readonly readBarrier?: string;
   readonly shutdown?: boolean;
@@ -216,6 +241,16 @@ export function toNovaTransportError(error: unknown, context: Record<string, unk
     });
   }
   return new NovaError('E_INTERNAL', error instanceof Error ? error.message : 'cluster operation failed', context);
+}
+
+/** Rebuild a forwarded engine error as a named NovaError, preserving catalog codes. */
+export function forwardedNovaError(
+  code: string,
+  detail: string,
+  context: Readonly<Record<string, unknown>>,
+): NovaError {
+  if (isNovaErrorCode(code)) return new NovaError(code, detail, context);
+  return new NovaError(mapTransportCode(code), detail, context);
 }
 
 /** Convert a handler failure into the structured forwarded-error fields. */
@@ -402,6 +437,7 @@ export class ClusterNode {
       this.#groups.set(groupId, group);
     }
     this.#registerRoutes();
+    this.#registerEngineRoutes();
   }
 
   get httpPort(): number | null {
@@ -505,6 +541,8 @@ export class ClusterNode {
         return this.#handleForwardCommand(message);
       case 'forwardRead':
         return this.#handleForwardRead(message);
+      case 'forwardEngine':
+        return this.#handleForwardEngine(message);
       default:
         return { type: 'rpcError', code: 'E_BAD_REQUEST', detail: 'unexpected message type' };
     }
@@ -528,6 +566,18 @@ export class ClusterNode {
       return { type: 'forwardReadReply', ok: true, result };
     } catch (error) {
       return { type: 'forwardReadReply', ok: false, ...forwardErrorFields(error) };
+    }
+  }
+
+  async #handleForwardEngine(message: ForwardEngineMessage): Promise<ForwardEngineReply> {
+    try {
+      const group = this.#requireGroup(message.groupId);
+      const mode = assertEngineRoute(message.request.method, message.request.path);
+      this.#assertEngineWritable(message.groupId, mode);
+      const reply = await this.#executeEngineRequest(group, message.request);
+      return { type: 'forwardEngineReply', ok: true, reply };
+    } catch (error) {
+      return { type: 'forwardEngineReply', ok: false, ...forwardErrorFields(error) };
     }
   }
 
@@ -627,6 +677,58 @@ export class ClusterNode {
   /** Linearizable or lease read from a group, forwarding to its leader when needed. */
   read(groupId: string, key: string, consistency: ClusterConsistency = 'auto'): Promise<ClusterReadResult> {
     return this.#readLocal(groupId, key, consistency);
+  }
+
+  #assertEngineWritable(groupId: string, mode: 'read' | 'write'): void {
+    if (mode === 'write' && this.#federation !== null && !this.#federation.acceptLocalWrites) {
+      throw new NovaError(
+        'E_FEDERATION_READ_ONLY',
+        `group ${groupId} is served read-only because this federation topology rejects local writes`,
+        { groupId },
+      );
+    }
+  }
+
+  #executeEngineRequest(group: RaftGroup, request: EngineForwardRequest): Promise<EngineForwardReply> {
+    return executeEngineRoute(group, request, {
+      basePath: `/engine/${group.groupId}`,
+      timeoutMs: this.config.operationTimeoutMs,
+      proveRead: () => this.#proveRead(group, 'auto'),
+    });
+  }
+
+  /**
+   * Execute a declarative engine data-plane request against a group. Writes
+   * and reads are forwarded to the group leader when this node is a follower.
+   */
+  async engineRequest(groupId: string, request: EngineForwardRequest): Promise<EngineForwardReply> {
+    const group = this.#requireGroup(groupId);
+    const mode = assertEngineRoute(request.method, request.path);
+    this.#assertEngineWritable(groupId, mode);
+    if (group.role === 'leader') {
+      return this.#executeEngineRequest(group, request);
+    }
+    const leaderId = await group.leaderNodeId();
+    if (leaderId === null) {
+      throw new NovaError('E_NOT_LEADER', `no known leader for group ${groupId}`, { groupId, leaderId });
+    }
+    if (this.#isPartitioned(groupId, leaderId)) {
+      throw new NovaError('E_NO_QUORUM', `leader ${leaderId} is partitioned from this replica`, {
+        groupId,
+        leaderId,
+      });
+    }
+    const message: ForwardEngineMessage = { type: 'forwardEngine', groupId, request };
+    try {
+      const reply = await this.#transport.request(leaderId, message, this.config.operationTimeoutMs);
+      const forward = reply as ForwardEngineReply;
+      if (!forward.ok) {
+        throw forwardedNovaError(forward.code, forward.detail, { groupId, leaderId });
+      }
+      return forward.reply;
+    } catch (error) {
+      throw toNovaTransportError(error, { groupId, leaderId });
+    }
   }
 
   /** Local state dump used for cross-replica convergence checks. */
@@ -778,6 +880,7 @@ export class ClusterNode {
     }
     const body = envelope(reply.results, {
       applied: reply.applied,
+      idempotentDuplicate: reply.duplicate ?? false,
       capabilities: this.#capabilities,
       ...(reply.readBarrier === undefined ? {} : { readBarrier: reply.readBarrier }),
     });
@@ -1107,6 +1210,36 @@ export class ClusterNode {
     });
 
     if (this.#federation !== null) this.#registerFederationRoutes(this.#federation);
+  }
+
+  #registerEngineRoutes(): void {
+    for (const route of ENGINE_GATEWAY_ROUTES) {
+      this.#router.add(route.method, `/engine/:groupId${route.pattern}`, async (params, ctx) => {
+        const groupId = this.#requireGroupParam(params['groupId'] as string);
+        return this.#handleEngineHttp(groupId, route.method, ctx);
+      });
+    }
+  }
+
+  #handleEngineHttp(
+    groupId: string,
+    method: string,
+    ctx: HttpContext,
+  ): Promise<ClusterReply> {
+    const groupPrefix = `/engine/${groupId}`;
+    const headers: Record<string, string> = {};
+    for (const name of ENGINE_FORWARD_HEADER_NAMES) {
+      const value = ctx.headers[name];
+      if (typeof value === 'string') headers[name] = value;
+    }
+    const request: EngineForwardRequest = {
+      method,
+      path: ctx.url.pathname.slice(groupPrefix.length),
+      search: ctx.url.search,
+      headers,
+      ...(ctx.body === undefined ? {} : { body: ctx.body }),
+    };
+    return this.engineRequest(groupId, request);
   }
 
   #federationSummary(): ClusterFederationSummary {

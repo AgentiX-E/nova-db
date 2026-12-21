@@ -451,6 +451,11 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };
 
+/** Runtime guard for codes that exist in the product error catalog. */
+export function isNovaErrorCode(value: string): value is NovaErrorCode {
+  return Object.prototype.hasOwnProperty.call(CATALOG, value);
+}
+
 export class NovaError extends Error {
   readonly code: NovaErrorCode;
   readonly status: number;

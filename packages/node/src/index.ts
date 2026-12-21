@@ -1,9 +1,11 @@
 export { parseUserConfig } from './config.ts';
-export { ConfigError, NovaError, type NovaErrorCode } from './errors.ts';
+export { ConfigError, NovaError, isNovaErrorCode, type NovaErrorCode } from './errors.ts';
 export { canonicalJson, envelope, isPlainObject, mergePatch, type EnvelopeOptions } from './envelope.ts';
 export {
   Engine,
   decodeReplicaSnapshot,
+  type BatchWriteInput,
+  type CreateTableInput,
   type EngineCommittedOutcome,
   type EngineLimits,
   type EngineOptions,
@@ -13,8 +15,12 @@ export {
   type EngineReplicaTableEntry,
   type EngineReplicaTenant,
   type EngineStagingOptions,
+  type IdempotencyContext,
+  type JobListQuery,
   type OperationResult,
+  type ScanQuery,
   type TenantMutationResult,
+  type UpdateTableInput,
 } from './store/engine.ts';
 export {
   WalWriter,

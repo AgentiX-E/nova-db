@@ -87,6 +87,45 @@ export type ForwardReadReply =
       readonly detail: string;
     };
 
+/**
+ * Declarative request for the engine data plane. The gateway resolves the
+ * route before forwarding, so the leader executes the same handler against its
+ * own shared commit chain without receiving executable closures.
+ */
+export interface EngineForwardRequest {
+  readonly method: string;
+  /** Path relative to `/engine/<groupId>`, starting with `/`. */
+  readonly path: string;
+  /** Raw query string, either empty or starting with `?`. */
+  readonly search: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body?: unknown;
+}
+
+export interface EngineForwardReply {
+  readonly status: number;
+  readonly results?: unknown;
+  readonly applied: number;
+  readonly duplicate?: boolean;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly readBarrier?: string;
+}
+
+export interface ForwardEngineMessage {
+  readonly type: 'forwardEngine';
+  readonly groupId: string;
+  readonly request: EngineForwardRequest;
+}
+
+export type ForwardEngineReply =
+  | { readonly type: 'forwardEngineReply'; readonly ok: true; readonly reply: EngineForwardReply }
+  | {
+      readonly type: 'forwardEngineReply';
+      readonly ok: false;
+      readonly code: string;
+      readonly detail: string;
+    };
+
 export interface RpcErrorMessage {
   readonly type: 'rpcError';
   readonly code: string;
@@ -99,6 +138,8 @@ export type ClusterMessage =
   | ForwardCommandReply
   | ForwardReadMessage
   | ForwardReadReply
+  | ForwardEngineMessage
+  | ForwardEngineReply
   | RpcErrorMessage;
 
 export interface ClusterEnvelope {

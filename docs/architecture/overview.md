@@ -95,9 +95,16 @@ engine data plane (D-N8h): `KvReplica` embeds `Engine.openReplica`, engine recor
 through the same Raft log, version-2 snapshot and replica digest as KV commands, and
 `RaftGroup.executeResource` stages typed table/item/view/job/tenancy operations on a
 leader-side `Engine.openStaging` planner and commits the captured records through the shared
-log. The cluster HTTP gateway still serves KV and control routes only; routing engine
-surfaces over HTTP is an open P1 protocol-surface item recorded in
-[design-conformance.md](design-conformance.md). A group is identified by a numeric id
+log. The cluster HTTP gateway exposes the engine data plane (D-N8i): every route names
+its group under `/engine/<groupId>/...` and covers tables (create job, patch, list, detail with
+diagnostics), items (batch write, scan, conditional put/patch/delete with `ETag`, `If-Match`,
+`If-None-Match` and `Idempotency-Key`), views, jobs, manifests and tenants (create, list, get,
+patch). A leader serves reads after a lease/read-index proof and writes through the staging
+planner and shared group log; followers forward both over the typed `forwardEngine` message
+and catalog error codes survive the hop. Requests pass the single-node tenant data-plane
+authorization and concurrency gate. Query/transaction routes and tenancy administration
+(role, binding, quota, audit and support-grant) routes remain open P1 protocol-surface items
+recorded in [design-conformance.md](design-conformance.md). A group is identified by a numeric id
 (`1..1024`); applications map keys to groups deterministically with the exported FNV-1a
 helper, while every cluster HTTP route names its group explicitly. Each process hosts every
 group and connects the same peers over a real TCP transport.

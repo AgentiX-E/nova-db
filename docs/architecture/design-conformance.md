@@ -348,6 +348,58 @@ npm-installed `@agentix-e/db-federation@3.0.0` HLC primitives:
   or above 95 percent in all four coverage dimensions (51 at 100 percent), lint clean
   across 145 modules, and the documentation gate. Cost is CNY 0.
 
+## D-N8i corrections (cluster HTTP engine data plane)
+
+- **Declarative engine requests and explicit group routes.** `ClusterNode`
+  (`packages/cluster/src/node.ts`) registers `/engine/:groupId/...` routes from the
+  `ENGINE_GATEWAY_ROUTES` table owned by the new
+  `packages/cluster/src/engine-gateway.ts` module. A request crosses the cluster boundary as
+  a JSON-serializable `EngineForwardRequest` (`method`, group-relative `path`, raw `search`,
+  a whitelisted subset of headers and an optional body) and returns an `EngineForwardReply`
+  (`status`, `results`, `applied`, optional `duplicate`, `headers` and `readBarrier`), so a
+  follower never ships executable closures to the leader. The routes cover tables (create
+  job, patch, list, detail with optional diagnostics, diagnostics), items (batch write,
+  scan and conditional put/patch/delete with `ETag`, `If-Match`, `If-None-Match` and
+  `Idempotency-Key`), views (create, list, get, delete), jobs (create, list, get),
+  manifests (list, get) and tenants (create, list, get, patch). Validation, response shapes,
+  query key checks, request digests and error codes mirror the single-node gateway; the
+  routes name their group explicitly and engine reads report `readBarrier: LEASE_READ`.
+- **Leader execution and forwarding.** `ClusterNode.engineRequest` resolves and validates
+  the route, applies the federation read-only guard, executes locally when the node is the
+  group leader and otherwise forwards a `forwardEngine` message to the leader (reporting
+  `E_NOT_LEADER` or `E_NO_QUORUM` when the leader is unknown or partitioned). On the leader
+  `executeEngineRoute` first takes a leader read proof (`leaseRead` with `readIndex`
+  fallback) and serves reads from `group.resourceEngine()`, or runs the route handler on
+  the `RaftGroup.executeResource` staging planner and commits every captured record through
+  the shared group log, returning the committed engine lsn and duplicate flag. Reads and
+  writes both pass the single-node tenant gate (`authorizeDataPlane` with the table or view
+  operation and `enterTenant` concurrency reservation). Envelope
+  `checks.idempotentDuplicate` now reflects engine duplicates. A third `executeResource`
+  overload accepts union-typed planner operations.
+- **Design bugs found and fixed during implementation.** Forwarded engine failures were
+  first mapped with the KV error mapper, which collapses unknown codes to `E_NO_QUORUM`;
+  the gateway would have turned catalog errors such as `E_ITEM_NOT_FOUND` or
+  `E_TENANT_MISMATCH` into `E_NO_QUORUM`. `packages/node/src/errors.ts` now exports
+  `isNovaErrorCode` and `forwardedNovaError` preserves catalog codes while keeping the
+  transport fallback. The first handler set also skipped the single-node tenant
+  authorization and concurrency gate, which would have served cross-tenant data; every
+  engine read and write now runs through the tenant gate. During leader failover a
+  forwarded write can surface `E_NO_QUORUM` until the new leader confirms quorum, matching
+  the KV path; the failover test retries inside that election window instead of masking a
+  state divergence.
+- **Evidence.** `packages/cluster/test/engine-gateway.test.ts` covers the exported header,
+  limit, item-key and batch-body parsers; a single-node HTTP matrix for tables, items,
+  views, jobs, manifests and tenants including pagination links, conditional and
+  idempotent writes, duplicate flags, tenant isolation, suspended tenants, malformed
+  headers and malformed request paths; federation read-only refusal; and a three-node
+  cluster test proving forwarded reads and writes, catalog error preservation, convergence,
+  partition refusal and continuation after leader loss. `packages/node/test/errors.test.ts`
+  covers `isNovaErrorCode`, and the capability assertions in `cluster-node.test.ts` and
+  `cluster-federation-node.test.ts` include the new capabilities. Verified by 406 real
+  tests, 64 source files at or above 95 percent in all four coverage dimensions (52 at 100
+  percent; `engine-gateway.ts` at 100 percent in all four), lint clean across 148 modules,
+  and the documentation gate. Cost is CNY 0.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -360,7 +412,7 @@ npm-installed `@agentix-e/db-federation@3.0.0` HLC primitives:
    `@agentix-e/novadb-node`: engine records travel through the group Raft log, snapshots and
    replica digest alongside KV commands. Exposing the cluster HTTP gateway routes for those
    engine surfaces is tracked in the P1 protocol-surface item below, not as a commit-chain
-   gap.
+   gap; D-N8i now closes the core table, item, view, job, manifest and tenant HTTP routes.
 3. **P0 federation contract replacement — DONE (D-N8d, D-N8e, D-N8f and D-N8g).**
    Symmetric `active-active`/`primary-standby` topologies, HLC stamps and restorable HLC
    clock, immutable reference envelopes, dual deduplication on `(origin, group, lsn)`
@@ -374,9 +426,11 @@ npm-installed `@agentix-e/db-federation@3.0.0` HLC primitives:
 4. **P1 transport and topology evidence.** Cluster consensus transport mTLS (federation mTLS
    is DONE in D-N8f), long-running public nemesis/Jepsen-style partition-heal reports and
    cross-DC latency/throughput measurements per the evaluation protocol.
-5. **P1 remaining protocol surfaces.** Cross-group atomic coordinator, OWL 2 DL offline
+5. **P1 remaining protocol surfaces.** Cluster HTTP engine routes for queries,
+   transactions and tenancy administration (roles, bindings, quotas, audit, support grants)
+   are still open after D-N8i. Cross-group atomic coordinator, OWL 2 DL offline
    classification and frozen entailment sets, remaining PostgreSQL wire features and the
-   remaining extension surfaces listed in the README status table.
+   remaining extension surfaces listed in the README status table are also open.
 
 ## Rules for future iterations
 

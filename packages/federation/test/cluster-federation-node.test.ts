@@ -484,6 +484,11 @@ test('home replicates committed entries to a read-only mirror and converges with
       'fencing',
       'idempotency',
       'kv',
+      'engine',
+      'tables',
+      'items',
+      'views',
+      'tenancy',
       'federation',
     ]);
     const mirrorCapabilities = resultOf(

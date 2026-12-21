@@ -682,6 +682,15 @@ export class RaftGroup {
     readonly duplicate: boolean;
     readonly lsn: number;
     readonly index: number;
+  }>;
+  async executeResource<T>(
+    operation: (planner: Engine) => OperationResult<T> | TenantMutationResult,
+    timeoutMs: number,
+  ): Promise<{
+    readonly result: T | TenantMutationResult;
+    readonly duplicate: boolean;
+    readonly lsn: number;
+    readonly index: number;
   }> {
     const run = this.#resourceTail.then(() => this.#executeResourceOnce(operation, timeoutMs));
     this.#resourceTail = run.then(

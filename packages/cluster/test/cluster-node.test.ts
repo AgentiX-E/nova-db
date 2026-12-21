@@ -439,6 +439,11 @@ test('single-node multi-group HTTP surface covers control, barriers and kv', asy
       'fencing',
       'idempotency',
       'kv',
+      'engine',
+      'tables',
+      'items',
+      'views',
+      'tenancy',
     ]);
     assert.deepEqual(capabilities.body?.['checks'], {
       readBarrier: 'LOCAL_COMMIT',
@@ -453,6 +458,11 @@ test('single-node multi-group HTTP surface covers control, barriers and kv', asy
         'fencing',
         'idempotency',
         'kv',
+        'engine',
+        'tables',
+        'items',
+        'views',
+        'tenancy',
       ],
     });
 
