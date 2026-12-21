@@ -621,7 +621,22 @@ curl -sN -X POST http://127.0.0.1:8080/llm/chat/stream \
 The stream answers `text/event-stream` with `data: {"content"?:...,"reasoningContent"?:...,
 "finishReason"?:...}` delta frames and a final `data: [DONE]`; a failure after headers are
 sent emits an error frame and `[DONE]`. `/v1/llm/*` and `/v1/embedding/*` are prefix aliases
-of the same handlers. Routing (`tier: "strong" | "weak"`), token budgets (`ai.budget.*`) and
+of the same handlers. Official OpenAI SDK clients can use the OpenAI-compatible facade at
+`<server>/v1` (`chat.completions.create`, `embeddings.create` and `models.list`):
+
+```js
+import OpenAI from 'openai';
+const client = new OpenAI({ baseURL: 'http://127.0.0.1:8080/v1', apiKey: 'local-dev-token' });
+const completion = await client.chat.completions.create({
+  model: 'deepseek-chat',
+  messages: [{ role: 'user', content: 'Say hello' }],
+});
+const embeddings = await client.embeddings.create({ model: 'embed-1', input: ['hello'] });
+```
+
+Streaming uses `stream: true` (and optionally `stream_options: { include_usage: true }`);
+failures answer the OpenAI error envelope with the NovaDB error code in `error.code`.
+Routing (`tier: "strong" | "weak"`), token budgets (`ai.budget.*`) and
 embedding cache settings come from the `llm`, `embedding` and `ai` startup configuration
 blocks; `POST /admin/llm/resolve` reports which provider wins by priority. The usage ledger,
 embedding cache and runtime-registered providers are persisted atomically to `ai-state.json`

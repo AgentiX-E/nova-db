@@ -308,6 +308,39 @@ back to a single-shot `complete` call delivered as one delta frame.
 `POST /v1/llm/*` and `POST /v1/embedding/*` are prefix aliases of the same handlers and RBAC
 operations (for example `/v1/llm/chat`, `/v1/llm/chat/stream`, `/v1/embedding/embed`).
 
+OpenAI-compatible client facade: the gateway also serves `POST /v1/chat/completions`,
+`POST /v1/embeddings` and `GET /v1/models` with the OpenAI wire shapes so official OpenAI
+SDK clients can connect with a base URL of `<server>/v1`. `POST /v1/chat/completions`
+accepts the closed OpenAI subset `model` (required), non-empty `messages` (`role` in
+`system`, `developer`, `user`, `assistant`, `tool`; string `content`; optional `name`,
+`tool_call_id`, `reasoning_content`), `temperature` (`0..2`), `top_p` (`0..1`), `max_tokens`
+or `max_completion_tokens`, `stream`, `stream_options.include_usage` (requires `stream:
+true`), `reasoning_effort` (alias-normalized to `low`/`high`/`max`), `tools`, `tool_choice`,
+`response_format` (`text` or `json_object`) and `n` (must be `1`); `developer` messages are
+mapped to `system` and unknown fields are refused with `422 E_AI_BAD_REQUEST`.
+Non-streaming calls return `chat.completion` with `choices[0].message` (including
+`reasoning_content` when the provider returns it) and `usage` (`prompt_tokens`,
+`completion_tokens`, `total_tokens`, optional `completion_tokens_details.reasoning_tokens`).
+Streaming calls return `chat.completion.chunk` frames (a role chunk, content and
+`reasoning_content` delta chunks, a finish chunk and, when `stream_options.include_usage` is
+true, a final usage-only chunk with `choices: []`) followed by `[DONE]`.
+`POST /v1/embeddings` maps `model` plus string or string-array `input` onto the embedding
+plane and answers the `list` shape with per-item `embedding` in `float` or `base64` encoding
+(`encoding_format`); `dimensions` and token-array inputs are not supported. `GET
+/v1/models` lists the configured and registered LLM, routing and embedding model ids as
+`model` objects. Failures on these three paths use the OpenAI error envelope
+`{"error":{"message","type","param","code"}}` where `code` is the NovaDB named code (for
+example `E_AI_BAD_REQUEST`, `E_AI_BUDGET_EXCEEDED` or `E_AI_LLM_HTTP_STATUS`) and `type`
+maps 400/409/422 to `invalid_request_error`, 401 to `authentication_error`, 403 to
+`permission_error`, 404 to `not_found_error`, 429 to `rate_limit_error` and 5xx to
+`server_error`; mid-stream failures emit `data: {"error":{...}}` followed by `[DONE]`. The
+facade enforces the same tenant header, rate limits, budgets and `novadb.extension.llm:invoke`
+/ `novadb.extension.embedding:query` authorization as the native routes. Interoperability
+is covered by tests that drive the official `openai` npm SDK (`baseURL: <server>/v1`) for
+non-streaming chat, streaming chat with and without usage, embeddings (float, base64 and
+cache hits), model listing and SDK error decoding; the SDK is a dev-only dependency and the
+product runtime imports no external AI SDK.
+
 `POST /embedding/embed` accepts `{input, model?}` where `input` is a non-empty string or an
 array of non-empty strings no longer than `embedding.maxPending`; duplicates are embedded
 once and expanded back to input order. Responses carry `{vectors, model, dimensions, usage:
@@ -358,4 +391,9 @@ startup-configured provider are skipped in favour of configuration; state files 
 client disconnects do not cancel an in-flight upstream generation; a provider that requires
 an older wire format may reject `stream_options`; with persistence disabled, registration at
 runtime mutates only the current process; custom provider headers may not carry credentials;
-and no vendor SDK or external library is required to call the plane.
+and no vendor SDK or external library is required to call the plane; official OpenAI SDK
+clients can connect through the `/v1/chat/completions`, `/v1/embeddings` and `/v1/models`
+facade, which implements a closed subset of the OpenAI request fields (`stream_options`
+supports only `include_usage`, `n` must be `1`, embeddings accept strings only, and
+`dimensions`, penalties and token accounting fields are refused with `E_AI_BAD_REQUEST`)
+and does not aggregate streamed `tool_calls` deltas.

@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { chainDigest } from '@agentix-e/db-node/audit';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
@@ -34,6 +34,18 @@ import { loadUiAsset, UI_SECURITY_HEADERS } from '../workbench/assets.ts';
 import { WorkbenchService } from '../workbench/service.ts';
 import { WORKBENCH_STATE_FILENAME } from '../workbench/state.ts';
 import { createAiPlane, type AiPlaneOptions } from '../ai/service.ts';
+import {
+  formatOpenAiChatChunk,
+  formatOpenAiChatCompletion,
+  formatOpenAiEmbeddings,
+  formatOpenAiError,
+  formatOpenAiModels,
+  formatOpenAiUsageChunk,
+  isOpenAiPath,
+  normalizeOpenAiError,
+  parseOpenAiChat,
+  parseOpenAiEmbeddings,
+} from '../ai/openai.ts';
 import { parseWindowQuery } from '../workbench/window.ts';
 
 const CAPABILITIES: readonly string[] = [
@@ -304,6 +316,10 @@ function resolvePrincipal(config: UserConfig, headers: IncomingMessage['headers'
 
 function dataPlaneOperation(method: string, pathname: string): string | null {
   if (pathname === '/queries' || pathname === '/workbench/charts/compile') return 'novadb.query:execute';
+  if (pathname === '/v1/chat/completions' || pathname === '/v1/models') {
+    return 'novadb.extension.llm:invoke';
+  }
+  if (pathname === '/v1/embeddings') return 'novadb.extension.embedding:query';
   if (
     pathname === '/llm/chat' ||
     pathname.startsWith('/llm/') ||
@@ -340,6 +356,16 @@ function writeProblem(res: ServerResponse, error: NovaError): void {
     'content-type': 'application/problem+json; charset=utf-8',
     'content-length': String(body.length),
     ...(typeof retryAfter === 'number' ? { 'retry-after': String(retryAfter) } : {}),
+  });
+  res.end(body);
+}
+
+function writeOpenAiError(res: ServerResponse, error: NovaError): void {
+  const formatted = formatOpenAiError(error);
+  const body = Buffer.from(JSON.stringify(formatted.body), 'utf8');
+  res.writeHead(formatted.status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': String(body.length),
   });
   res.end(body);
 }
@@ -584,6 +610,105 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   router.add('POST', '/admin/embedding/providers', (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     return { status: 200, results: ai.registerEmbeddingProvider(ctx.body), applied: engine.lsn };
+  });
+
+  router.add('POST', '/v1/chat/completions', async (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const parsed = parseOpenAiChat(ctx.body);
+    if (!parsed.stream) {
+      const completion = await ai.chat(ctx.tenant, parsed.body);
+      return {
+        status: 200,
+        applied: engine.lsn,
+        results: null,
+        raw: {
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(
+            formatOpenAiChatCompletion(
+              `chatcmpl-${randomUUID().replace(/-/g, '')}`,
+              Math.floor(Date.now() / 1000),
+              completion,
+            ),
+          ),
+        },
+      };
+    }
+    const session = await ai.chatStream(ctx.tenant, parsed.body);
+    const id = `chatcmpl-${randomUUID().replace(/-/g, '')}`;
+    const created = Math.floor(Date.now() / 1000);
+    return {
+      status: 200,
+      applied: engine.lsn,
+      results: null,
+      stream: async (res) => {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-store',
+          'x-accel-buffering': 'no',
+        });
+        const frame = (payload: Record<string, unknown>): void => {
+          res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        };
+        frame(formatOpenAiChatChunk(id, created, parsed.model, { role: 'assistant' }, null));
+        try {
+          for (;;) {
+            const delta = await session.next();
+            if (delta === null) break;
+            const body: Record<string, unknown> = {};
+            if (delta.content !== undefined) body.content = delta.content;
+            if (delta.reasoningContent !== undefined) {
+              body.reasoning_content = delta.reasoningContent;
+            }
+            frame(
+              formatOpenAiChatChunk(id, created, parsed.model, body, delta.finishReason ?? null),
+            );
+          }
+          if (parsed.includeUsage) {
+            frame(formatOpenAiUsageChunk(id, created, parsed.model, session.usage()));
+          }
+          res.write('data: [DONE]\n\n');
+        } catch (error) {
+          frame(formatOpenAiError(normalizeOpenAiError(error)).body);
+          res.write('data: [DONE]\n\n');
+        } finally {
+          await session.close().catch(() => undefined);
+          res.end();
+        }
+      },
+    };
+  });
+
+  router.add('POST', '/v1/embeddings', async (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const parsed = parseOpenAiEmbeddings(ctx.body);
+    const result = await ai.embed(ctx.tenant, { model: parsed.model, input: [...parsed.input] });
+    return {
+      status: 200,
+      applied: engine.lsn,
+      results: null,
+      raw: {
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(formatOpenAiEmbeddings(result, parsed.encodingFormat)),
+      },
+    };
+  });
+
+  router.add('GET', '/v1/models', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return {
+      status: 200,
+      applied: engine.lsn,
+      results: null,
+      raw: {
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(
+          formatOpenAiModels(ai.openAiModels(), Math.floor(Date.now() / 1000)),
+        ),
+      },
+    };
   });
 
   router.add('GET', '/capabilities', () => ({
@@ -1527,8 +1652,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     let releaseTenant: (() => void) | null = null;
+    let openAiFacade = false;
     try {
       const url = new URL(req.url as string, 'http://localhost');
+      openAiFacade = isOpenAiPath(url.pathname);
       const method = req.method as string;
       const pathname = canonicalPath(url.pathname);
       if (
@@ -1597,11 +1724,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         writeEnvelope(res, reply, CAPABILITIES);
       }
     } catch (error) {
-      if (error instanceof NovaError) {
-        writeProblem(res, error);
-      } else {
-        writeProblem(res, new NovaError('E_INTERNAL'));
-      }
+      const failure = error instanceof NovaError ? error : new NovaError('E_INTERNAL');
+      if (openAiFacade) writeOpenAiError(res, failure);
+      else writeProblem(res, failure);
     } finally {
       if (releaseTenant !== null) releaseTenant();
     }

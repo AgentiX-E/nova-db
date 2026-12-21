@@ -464,6 +464,7 @@ function validateStreamDelta(value: unknown): LlmStreamDelta {
 export interface ChatStreamSession {
   next(): Promise<LlmStreamDelta | null>;
   close(): Promise<void>;
+  usage(): LlmUsage;
 }
 
 class SingleShotChatStream implements ChatStreamSession {
@@ -490,12 +491,17 @@ class SingleShotChatStream implements ChatStreamSession {
   close(): Promise<void> {
     return Promise.resolve();
   }
+
+  usage(): LlmUsage {
+    return this.#completion.usage;
+  }
 }
 
 class ProviderChatStream implements ChatStreamSession {
   readonly #handle: LlmStreamHandle;
   readonly #onUsage: (usage: LlmUsage) => void;
   #finished = false;
+  #usage: LlmUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
 
   constructor(handle: LlmStreamHandle, onUsage: (usage: LlmUsage) => void) {
     this.#handle = handle;
@@ -514,6 +520,7 @@ class ProviderChatStream implements ChatStreamSession {
     if (delta === null) {
       this.#finished = true;
       const completion = validateLlmCompletion(this.#handle.completion());
+      this.#usage = completion.usage;
       this.#onUsage(completion.usage);
       return null;
     }
@@ -522,6 +529,10 @@ class ProviderChatStream implements ChatStreamSession {
 
   close(): Promise<void> {
     return this.#handle.cancel();
+  }
+
+  usage(): LlmUsage {
+    return this.#usage;
   }
 }
 
@@ -1257,6 +1268,25 @@ export class AiPlane {
       dimensions: resultDimensions,
       usage: { tokens: totalTokens, requests: providerRequests, cacheHits: hits },
     };
+  }
+
+  openAiModels(): readonly string[] {
+    const llm = this.#registry.first<LlmProvider>(LLM_TOKEN);
+    const embedding = this.#registry.first<EmbeddingProvider>(EMBEDDING_TOKEN);
+    const routing = this.#config.ai.routing;
+    const candidates: readonly (string | null | undefined)[] = [
+      this.#config.llm.model,
+      llm?.model,
+      routing.enabled ? routing.strongModel : null,
+      routing.enabled ? routing.weakModel : null,
+      this.#config.embedding.model,
+      embedding?.model,
+    ];
+    const ids = new Set<string>();
+    for (const candidate of candidates) {
+      if (candidate) ids.add(candidate);
+    }
+    return [...ids];
   }
 
   usage(tenant: string): AiUsageResponse {

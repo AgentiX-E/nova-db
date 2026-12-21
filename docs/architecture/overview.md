@@ -314,6 +314,12 @@ validated restoration on restart.
   `novadb.extension.embedding:query`, with `/v1/llm/*` and `/v1/embedding/*` prefix
   aliases. Providers and the credential resolver can be replaced through the server's
   injected `ai` options; keys are only ever resolved from environment references.
+- **OpenAI-compatible client facade.** `openai.ts` parses the supported OpenAI Chat
+  Completions and Embeddings request subsets and formats OpenAI responses, SSE chunks,
+  model lists and error envelopes for `POST /v1/chat/completions`, `POST /v1/embeddings`
+  and `GET /v1/models`, translating them onto the same plan, budgets, cache and RBAC
+  operations so official OpenAI SDK clients interoperate without duplicating provider
+  logic.
 
 ## 4. Data model
 
@@ -442,7 +448,10 @@ provider plane are the model boundary and its cost controls: `POST /llm/chat`,
 `POST /llm/chat/stream`, `POST /embedding/embed`, `GET /ai/usage` and the six
 `/admin/llm/*` and `/admin/embedding/*` capability, resolve and registration routes
 described in [section 3.8](#38-ai-extension-provider-plane), plus `/v1/llm/*` and
-`/v1/embedding/*` prefix aliases. The `llm`, `embedding` and `ai` startup
+`/v1/embedding/*` prefix aliases, plus the OpenAI-compatible client facade on
+`POST /v1/chat/completions`, `POST /v1/embeddings` and `GET /v1/models` (official `openai`
+SDK interop is tested as a dev-only dependency; the runtime imports no external AI SDK). The
+`llm`, `embedding` and `ai` startup
 configuration blocks validate provider endpoints, credentials references, headers,
 priorities, retries, budgets, tier routing, cache scope and state persistence; runtime
 registries, token ledgers and embedding caches are persisted to `ai-state.json` under the
