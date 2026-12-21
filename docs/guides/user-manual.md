@@ -657,6 +657,7 @@ role carrying `novadb.extension.llm:invoke` for LLM, usage and LLM admin routes 
 | Route | Behavior |
 |---|---|
 | `POST /llm/chat` | Validate a closed chat body (`messages`, optional `model`, `tier`, `temperature`, `topP`, `maxTokens`, `reasoning`, `tools`, `toolChoice`, `responseFormat`, `runId`), apply tier routing when enabled, call the resolved provider and record usage |
+| `POST /llm/chat/stream` | Same closed chat body; answers `text/event-stream` (`Cache-Control: no-store`, `X-Accel-Buffering: no`) with `data: {content?, reasoningContent?, finishReason?}` delta frames and a final `data: [DONE]`; mid-stream failures emit `data: {"error":{code, detail?, retryable}}` then `[DONE]`; built-in providers stream upstream SSE, injected providers without `stream` fall back to one completion frame |
 | `POST /embedding/embed` | Validate `{input, model?}`, deduplicate texts, serve per-tenant cached vectors, batch uncached texts by `embedding.batchSize`, record usage and return vectors in input order |
 | `GET /ai/usage` | Per-tenant LLM/embedding counters, budget snapshot (`usedTokens`, `costMicros`, `costCny`, `remainingTokens`, `exhausted`, per-run tokens) and embedding cache snapshot (`entries`, `hits`, `misses`, `savedTokens`) |
 | `GET /admin/llm/capabilities` | LLM configuration summary, top provider capabilities, candidate list, routing summary and budget summary |
@@ -667,7 +668,12 @@ role carrying `novadb.extension.llm:invoke` for LLM, usage and LLM admin routes 
 | `POST /admin/embedding/providers` | Register an `http` provider (`baseUrl`, `model`, optional `apiKeyRef`, `dimensions`, `priority`) or `local-hash` provider (optional `model`, `dimensions` default `384`, `priority`; `baseUrl`/`apiKeyRef` refused) |
 
 `POST /llm/chat` returns `{content, reasoningContent, finishReason, model, usage}`; reasoning
-usage includes `reasoningTokens` when the provider reports it. With `ai.routing.enabled`, a
+usage includes `reasoningTokens` when the provider reports it. `POST /llm/chat/stream` emits
+delta frames until `data: [DONE]`; `/v1/llm/*` and `/v1/embedding/*` are prefix aliases of
+the same handlers and RBAC operations (for example `/v1/llm/chat`, `/v1/llm/chat/stream`
+and `/v1/embedding/embed`). The built-in OpenAI-compatible provider streams upstream SSE
+chunks using `stream: true` and `stream_options: {include_usage: true}`, validates chunk
+shapes and the `[DONE]` sentinel, and records usage only after a completed stream. With `ai.routing.enabled`, a
 missing explicit `model` is resolved by `tier` (`strong` or `weak`; the default is `strong`
 when reasoning is enabled and `weak` otherwise), with optional per-tier reasoning-style
 overrides. `POST /embedding/embed` returns `{vectors, model, dimensions, usage: {tokens,
@@ -686,9 +692,11 @@ each call and refusals answer `429 E_AI_BUDGET_EXCEEDED`; usage prices are recor
 micros as `round(tokens * perMillionPrice)` and reported as `costCny = costMicros / 1e6`.
 
 Implementation limits: the provider registry, usage ledger and embedding cache are
-per-process in memory and reset on restart; streaming chat (`POST /llm/chat/stream`) and
-`/v1/*` prefix aliases are not implemented; custom providers and credential resolvers are
-injected through the server options in embedding applications; no external AI SDK is used.
+per-process in memory and reset on restart; streams are not resumable and client
+disconnects do not cancel an in-flight upstream generation; mid-stream failures do not
+record partial usage; providers that reject `stream_options` must implement the custom
+provider interface; custom providers and credential resolvers are injected through the
+server options in embedding applications; no external AI SDK is used.
 
 ## 8. Configuration
 

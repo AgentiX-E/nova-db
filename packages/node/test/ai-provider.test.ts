@@ -646,7 +646,7 @@ test('OpenAI-compatible provider maps wire calls, credentials and failures', asy
       credentialResolver: (ref) => (ref === 'env://MODEL_KEY' ? 'secret-token' : undefined),
       retry: { timeoutMs: 1000, maxRetries: 1, retryBudgetMs: 1000 },
     });
-    assert.deepEqual(provider.capabilities(), ['chat', 'reasoning', 'tools', 'json']);
+    assert.deepEqual(provider.capabilities(), ['chat', 'reasoning', 'tools', 'stream', 'json']);
     assert.equal(provider.reasoningStyle, 'deepseek');
     const result = await provider.complete(
       baseLlmRequest({ reasoningStyle: 'deepseek', reasoning: { enabled: true, effort: 'high' } }),

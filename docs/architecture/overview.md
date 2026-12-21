@@ -284,26 +284,30 @@ registry live in process memory.
   configured attempt count and retry wall-clock budget, honoring `Retry-After` (seconds or
   HTTP date) or a capped exponential backoff, enforcing per-attempt timeouts and
   classifying failures into timeout, transport, HTTP status, quota and bad-response kinds
-  with error bodies truncated to 200 characters.
+  with error bodies truncated to 200 characters. A streaming POST variant shares the retry
+  ladder and requires a successful `text/event-stream` response body.
 - **Registry.** `registry.ts` stores providers under canonical tokens (`novadb.ai.llm`,
   `novadb.ai.embedding`) with legacy aliases, sorts by priority, refuses duplicate ids and
   equal top-priority ties, and exposes deterministic resolution and candidate listings.
 - **Providers.** `llm.ts` implements an OpenAI-compatible chat provider that translates
   `generic` and DeepSeek `deepseek` reasoning styles, strips `temperature` while reasoning
-  is enabled, validates response choices and usage, and resolves API key references at call
-  time. `embedding.ts` implements a deterministic offline `local-hash` provider and an HTTP
-  embedding provider with batched requests and dimension validation, plus a content-addressed
-  tenant-scoped LRU cache keyed by tenant, effective model, width and text.
+  is enabled, validates response choices and usage, resolves API key references at call
+  time, and streams upstream SSE chunks (`stream: true`, `stream_options.include_usage`,
+  incremental chunk validation and a strict `[DONE]` sentinel) through `sse.ts`. A provider
+  without a `stream` method falls back to one completion frame. `embedding.ts` implements a
+  deterministic offline `local-hash` provider and an HTTP embedding provider with batched
+  requests and dimension validation, plus a content-addressed tenant-scoped LRU cache keyed
+  by tenant, effective model, width and text.
 - **Budget and routing.** `budget.ts` accumulates per-tenant LLM/embedding tokens, run
   tokens, saved cache tokens and CNY micro costs, enforcing tenant and run caps before each
   call. `service.ts` validates closed request bodies, selects models by tier and reasoning
   style when routing is enabled, deduplicates and batches embedding texts, records usage
   and exposes capabilities, resolution, provider registration and usage snapshots through
-  nine HTTP routes (`/llm/chat`, `/embedding/embed`, `/ai/usage`, `/admin/llm/*`,
-  `/admin/embedding/*`) guarded by `novadb.extension.llm:invoke` and
-  `novadb.extension.embedding:query`. Providers and the credential resolver can be replaced
-  through the server's injected `ai` options; keys are only ever resolved from environment
-  references.
+  ten HTTP routes (`/llm/chat`, `/llm/chat/stream`, `/embedding/embed`, `/ai/usage`,
+  `/admin/llm/*`, `/admin/embedding/*`) guarded by `novadb.extension.llm:invoke` and
+  `novadb.extension.embedding:query`, with `/v1/llm/*` and `/v1/embedding/*` prefix
+  aliases. Providers and the credential resolver can be replaced through the server's
+  injected `ai` options; keys are only ever resolved from environment references.
 
 ## 4. Data model
 
@@ -429,14 +433,15 @@ compare-and-swap.
 The design surfaces in this section describe the full ontology, agent and skill
 architecture. The concrete product endpoints implemented in this repository for the
 provider plane are the model boundary and its cost controls: `POST /llm/chat`,
-`POST /embedding/embed`, `GET /ai/usage` and the six `/admin/llm/*` and
-`/admin/embedding/*` capability, resolve and registration routes described in
-[section 3.8](#38-ai-extension-provider-plane). The `llm`, `embedding` and `ai` startup
+`POST /llm/chat/stream`, `POST /embedding/embed`, `GET /ai/usage` and the six
+`/admin/llm/*` and `/admin/embedding/*` capability, resolve and registration routes
+described in [section 3.8](#38-ai-extension-provider-plane), plus `/v1/llm/*` and
+`/v1/embedding/*` prefix aliases. The `llm`, `embedding` and `ai` startup
 configuration blocks validate provider endpoints, credentials references, headers,
 priorities, retries, budgets, tier routing and cache scope; runtime registries, token
-ledgers and embedding caches are in-process and do not persist across restarts. Streaming
-chat and `/v1/*` prefix aliases are not implemented. The ontology-learning, grounding,
-agent, skill and memory method surface listed earlier remains the extension contract.
+ledgers and embedding caches are in-process and do not persist across restarts. Streams
+answer `text/event-stream` and are not resumable. The ontology-learning, grounding, agent,
+skill and memory method surface listed earlier remains the extension contract.
 
 ## 7. Deployment topology
 

@@ -30,7 +30,7 @@ never a commit.
 | `llm.apiKeyRef` | startup | — | Environment variable name or `env://NAME`; plaintext keys are forbidden |
 | `llm.model` | startup | — | Model identifier; must be set together with `llm.baseUrl` when the provider is enabled |
 | `llm.reasoningStyle` | startup | `generic` | `deepseek` sends `thinking` and `reasoning_effort` and omits `temperature` while reasoning is enabled; `generic` sends only `reasoning_effort` when enabled |
-| `llm.timeoutMs` | startup | `30000` | Per-request timeout; timeout is a named error, not a hang |
+| `llm.timeoutMs` | startup | `30000` | Per-request timeout (time to response headers for streaming); timeout is a named error, not a hang |
 | `llm.headers.<name>` | startup | `{}` | Extra non-credential headers only; credential headers (`authorization`, `proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, `api-key`, case-insensitive) and multi-line values are refused |
 | `llm.priority` | startup | `0` | Tie-break weight among instances on the same token; equal priority with different instances is refused by name |
 
@@ -293,6 +293,20 @@ when reasoning is enabled and `weak` otherwise) selects the configured model and
 reasoning-style override. Responses carry `{content, reasoningContent, finishReason, model,
 usage}` with `usage.reasoningTokens` when reported by the provider.
 
+`POST /llm/chat/stream` accepts the same closed chat body and answers `text/event-stream`
+with `Cache-Control: no-store` and `X-Accel-Buffering: no`. Each delta frame is
+`data: {"content"?: string, "reasoningContent"?: string, "finishReason"?: string}\n\n`;
+the stream ends with `data: [DONE]\n\n`. Pre-stream failures use the regular
+`application/problem+json` response. A failure after the stream has started emits
+`data: {"error":{"code","detail"?,"retryable"}}\n\n` followed by `data: [DONE]\n\n`;
+usage is recorded only when the stream completes successfully. Built-in providers stream
+upstream OpenAI-compatible SSE chunks with `stream: true` and
+`stream_options: {include_usage: true}`; injected providers without a `stream` method fall
+back to a single-shot `complete` call delivered as one delta frame.
+
+`POST /v1/llm/*` and `POST /v1/embedding/*` are prefix aliases of the same handlers and RBAC
+operations (for example `/v1/llm/chat`, `/v1/llm/chat/stream`, `/v1/embedding/embed`).
+
 `POST /embedding/embed` accepts `{input, model?}` where `input` is a non-empty string or an
 array of non-empty strings no longer than `embedding.maxPending`; duplicates are embedded
 once and expanded back to input order. Responses carry `{vectors, model, dimensions, usage:
@@ -331,7 +345,8 @@ error with `Retry-After` context so the problem response carries that header. Ot
 responses and malformed JSON are not retried.
 
 Implementation limits: the registry, token ledger and embedding cache are in-memory and
-per-process (they reset on restart); `POST /llm/chat/stream` and `/v1/llm/*` or
-`/v1/embedding/*` prefix aliases are not implemented; registration at runtime mutates only
-the current process; custom provider headers may not carry credentials; and no vendor SDK or
+per-process (they reset on restart); streaming responses are not persisted or resumable and
+client disconnects do not cancel an in-flight upstream generation; a provider that requires
+an older wire format may reject `stream_options`; registration at runtime mutates only the
+current process; custom provider headers may not carry credentials; and no vendor SDK or
 external library is required to call the plane.

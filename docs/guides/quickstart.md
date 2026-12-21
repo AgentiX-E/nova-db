@@ -604,11 +604,21 @@ curl -s -X POST http://127.0.0.1:8080/llm/chat \
 ```
 
 The response carries `content`, `reasoningContent`, `finishReason`, `model` and token
-`usage`; `GET /ai/usage` shows per-tenant tokens, cache counters and budget state. Routing
-(`tier: "strong" | "weak"`), token budgets (`ai.budget.*`) and embedding cache settings come
-from the `llm`, `embedding` and `ai` startup configuration blocks; `POST /admin/llm/resolve`
-reports which provider wins by priority. Streaming chat and `/v1/*` prefix aliases are not
-implemented.
+`usage`; `GET /ai/usage` shows per-tenant tokens, cache counters and budget state. For
+streaming, call the same endpoint with `/stream` (or the `/v1/llm/chat/stream` alias):
+
+```bash
+curl -sN -X POST http://127.0.0.1:8080/llm/chat/stream \
+  -H 'content-type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Say hello"}],"reasoning":{"enabled":true}}'
+```
+
+The stream answers `text/event-stream` with `data: {"content"?:...,"reasoningContent"?:...,
+"finishReason"?:...}` delta frames and a final `data: [DONE]`; a failure after headers are
+sent emits an error frame and `[DONE]`. `/v1/llm/*` and `/v1/embedding/*` are prefix aliases
+of the same handlers. Routing (`tier: "strong" | "weak"`), token budgets (`ai.budget.*`) and
+embedding cache settings come from the `llm`, `embedding` and `ai` startup configuration
+blocks; `POST /admin/llm/resolve` reports which provider wins by priority.
 
 ## Errors
 

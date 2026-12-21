@@ -3,9 +3,11 @@ import { isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
 import {
   postJson,
+  postJsonStream,
   TransportFailure,
   type AiRetryOptions,
 } from './transport.ts';
+import { sseDataFrames } from './sse.ts';
 
 export type LlmEffort = 'low' | 'high' | 'max';
 
@@ -57,6 +59,18 @@ export interface LlmCompletion {
   readonly usage: LlmUsage;
 }
 
+export interface LlmStreamDelta {
+  readonly content?: string;
+  readonly reasoningContent?: string;
+  readonly finishReason?: string;
+}
+
+export interface LlmStreamHandle {
+  next(): Promise<LlmStreamDelta | null>;
+  completion(): LlmCompletion;
+  cancel(): Promise<void>;
+}
+
 export interface LlmProvider {
   readonly id: string;
   readonly kind: string;
@@ -64,6 +78,7 @@ export interface LlmProvider {
   readonly reasoningStyle?: LlmReasoningStyle;
   capabilities(): readonly string[];
   complete(request: NormalizedLlmRequest): Promise<LlmCompletion>;
+  stream?(request: NormalizedLlmRequest): Promise<LlmStreamHandle>;
 }
 
 /** Translate a normalized request into the OpenAI-compatible wire body. */
@@ -182,6 +197,134 @@ export function fromWireResponse(value: unknown, fallbackModel: string): LlmComp
   };
 }
 
+export interface ParsedStreamChunk {
+  readonly content?: string;
+  readonly reasoningContent?: string;
+  readonly finishReason?: string;
+  readonly model: string;
+  readonly usage?: LlmUsage;
+}
+
+/** Normalize one OpenAI-compatible SSE chunk without losing deltas. */
+export function parseStreamChunk(data: string, fallbackModel: string): ParsedStreamChunk {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(data);
+  } catch {
+    throw badLlmResponse('stream chunk is not valid JSON');
+  }
+  if (!isPlainObject(parsed)) throw badLlmResponse('stream chunk must be a JSON object');
+  const choices = parsed.choices;
+  if (!Array.isArray(choices)) throw badLlmResponse('stream chunk choices must be an array');
+  let content: string | undefined;
+  let reasoningContent: string | undefined;
+  let finishReason: string | undefined;
+  if (choices.length > 0) {
+    const choice = choices[0];
+    if (!isPlainObject(choice)) throw badLlmResponse('stream choice must be an object');
+    const delta = choice.delta;
+    if (delta !== undefined) {
+      if (!isPlainObject(delta)) throw badLlmResponse('stream choice delta must be an object');
+      const rawContent = delta.content;
+      if (rawContent !== undefined && rawContent !== null) {
+        if (typeof rawContent !== 'string') {
+          throw badLlmResponse('stream delta content must be a string');
+        }
+        if (rawContent.length > 0) content = rawContent;
+      }
+      const rawReasoning = delta.reasoning_content;
+      if (rawReasoning !== undefined && rawReasoning !== null) {
+        if (typeof rawReasoning !== 'string') {
+          throw badLlmResponse('stream delta reasoning_content must be a string');
+        }
+        if (rawReasoning.length > 0) reasoningContent = rawReasoning;
+      }
+    }
+    const rawFinish = choice.finish_reason;
+    if (rawFinish !== undefined && rawFinish !== null) {
+      if (typeof rawFinish !== 'string') {
+        throw badLlmResponse('stream choice finish_reason must be a string');
+      }
+      if (rawFinish.length > 0) finishReason = rawFinish;
+    }
+  }
+  const model =
+    typeof parsed.model === 'string' && parsed.model.length > 0 ? parsed.model : fallbackModel;
+  const usage =
+    parsed.usage === undefined || parsed.usage === null ? undefined : parseUsage(parsed.usage);
+  return {
+    ...(content === undefined ? {} : { content }),
+    ...(reasoningContent === undefined ? {} : { reasoningContent }),
+    ...(finishReason === undefined ? {} : { finishReason }),
+    model,
+    ...(usage === undefined ? {} : { usage }),
+  };
+}
+
+class OpenAiLlmStream implements LlmStreamHandle {
+  readonly #frames: AsyncGenerator<string>;
+  readonly #fallbackModel: string;
+  #content = '';
+  #reasoning = '';
+  #finishReason: string | undefined;
+  #model: string;
+  #usage: LlmUsage | undefined;
+  #done = false;
+
+  constructor(frames: AsyncGenerator<string>, fallbackModel: string) {
+    this.#frames = frames;
+    this.#fallbackModel = fallbackModel;
+    this.#model = fallbackModel;
+  }
+
+  async next(): Promise<LlmStreamDelta | null> {
+    if (this.#done) return null;
+    for (;;) {
+      const step = await this.#frames.next();
+      if (step.done) throw badLlmResponse('provider stream ended before [DONE]');
+      const data = step.value;
+      if (data === '[DONE]') {
+        this.#done = true;
+        return null;
+      }
+      const parsed = parseStreamChunk(data, this.#fallbackModel);
+      this.#model = parsed.model;
+      if (parsed.usage !== undefined) this.#usage = parsed.usage;
+      if (parsed.content !== undefined) this.#content += parsed.content;
+      if (parsed.reasoningContent !== undefined) this.#reasoning += parsed.reasoningContent;
+      if (parsed.finishReason !== undefined) this.#finishReason = parsed.finishReason;
+      const delta: LlmStreamDelta = {
+        ...(parsed.content === undefined ? {} : { content: parsed.content }),
+        ...(parsed.reasoningContent === undefined
+          ? {}
+          : { reasoningContent: parsed.reasoningContent }),
+        ...(parsed.finishReason === undefined ? {} : { finishReason: parsed.finishReason }),
+      };
+      if (
+        parsed.content !== undefined ||
+        parsed.reasoningContent !== undefined ||
+        parsed.finishReason !== undefined
+      ) {
+        return delta;
+      }
+    }
+  }
+
+  completion(): LlmCompletion {
+    return {
+      content: this.#content,
+      reasoningContent: this.#reasoning.length > 0 ? this.#reasoning : null,
+      finishReason: this.#finishReason ?? 'stop',
+      model: this.#model,
+      usage: this.#usage ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+    };
+  }
+
+  async cancel(): Promise<void> {
+    await this.#frames.return(undefined);
+  }
+}
+
 function mapLlmTransportFailure(error: TransportFailure): NovaError {
   switch (error.kind) {
     case 'timeout':
@@ -248,7 +391,7 @@ export class OpenAiCompatibleLlmProvider implements LlmProvider {
   }
 
   capabilities(): readonly string[] {
-    return ['chat', 'reasoning', 'tools', 'json'];
+    return ['chat', 'reasoning', 'tools', 'stream', 'json'];
   }
 
   async #resolveApiKey(): Promise<string> {
@@ -264,13 +407,16 @@ export class OpenAiCompatibleLlmProvider implements LlmProvider {
     return value;
   }
 
-  async complete(request: NormalizedLlmRequest): Promise<LlmCompletion> {
-    const apiKey = await this.#resolveApiKey();
-    const headers: Record<string, string> = {
+  #requestHeaders(apiKey: string): Record<string, string> {
+    return {
       ...this.#headers,
       'content-type': 'application/json',
       ...(apiKey.length > 0 ? { authorization: `Bearer ${apiKey}` } : {}),
     };
+  }
+
+  async complete(request: NormalizedLlmRequest): Promise<LlmCompletion> {
+    const headers = this.#requestHeaders(await this.#resolveApiKey());
     const body = toWireBody(request, this.model);
     let result;
     try {
@@ -285,5 +431,27 @@ export class OpenAiCompatibleLlmProvider implements LlmProvider {
       throw new NovaError('E_AI_LLM_TRANSPORT', String(error));
     }
     return fromWireResponse(result.body, this.model);
+  }
+
+  async stream(request: NormalizedLlmRequest): Promise<LlmStreamHandle> {
+    const headers = this.#requestHeaders(await this.#resolveApiKey());
+    const body = {
+      ...toWireBody(request, this.model),
+      stream: true,
+      stream_options: { include_usage: true },
+    };
+    let result;
+    try {
+      result = await postJsonStream(
+        `${this.#baseUrl}/chat/completions`,
+        headers,
+        body,
+        this.#retry,
+      );
+    } catch (error) {
+      if (error instanceof TransportFailure) throw mapLlmTransportFailure(error);
+      throw new NovaError('E_AI_LLM_TRANSPORT', String(error));
+    }
+    return new OpenAiLlmStream(sseDataFrames(result.body), this.model);
   }
 }

@@ -28,6 +28,8 @@ import {
   type LlmCompletion,
   type LlmEffort,
   type LlmProvider,
+  type LlmStreamDelta,
+  type LlmStreamHandle,
   type NormalizedLlmMessage,
   type NormalizedLlmRequest,
 } from './llm.ts';
@@ -405,6 +407,110 @@ function requireUsageTokens(
     throw new NovaError(code, `usage.${field} must be a non-negative integer`);
   }
   return value;
+}
+
+const STREAM_DELTA_KEYS = new Set(['content', 'reasoningContent', 'finishReason']);
+
+function streamDeltaField(
+  record: Record<string, unknown>,
+  field: string,
+): string | undefined {
+  const value = record[field];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new NovaError('E_AI_LLM_BAD_RESPONSE', `stream delta ${field} must be a non-empty string`);
+  }
+  return value;
+}
+
+function validateStreamDelta(value: unknown): LlmStreamDelta {
+  if (!isPlainObject(value)) {
+    throw new NovaError('E_AI_LLM_BAD_RESPONSE', 'stream delta must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!STREAM_DELTA_KEYS.has(key)) {
+      throw new NovaError('E_AI_LLM_BAD_RESPONSE', `stream delta field ${key} is not supported`);
+    }
+  }
+  const content = streamDeltaField(value, 'content');
+  const reasoningContent = streamDeltaField(value, 'reasoningContent');
+  const finishReason = streamDeltaField(value, 'finishReason');
+  if (content === undefined && reasoningContent === undefined && finishReason === undefined) {
+    throw new NovaError(
+      'E_AI_LLM_BAD_RESPONSE',
+      'stream delta must carry content, reasoningContent or finishReason',
+    );
+  }
+  return {
+    ...(content === undefined ? {} : { content }),
+    ...(reasoningContent === undefined ? {} : { reasoningContent }),
+    ...(finishReason === undefined ? {} : { finishReason }),
+  };
+}
+
+/** Incremental chat stream exposed by the product AI plane. */
+export interface ChatStreamSession {
+  next(): Promise<LlmStreamDelta | null>;
+  close(): Promise<void>;
+}
+
+class SingleShotChatStream implements ChatStreamSession {
+  readonly #completion: LlmChatResponse;
+  #emitted = false;
+
+  constructor(completion: LlmChatResponse) {
+    this.#completion = completion;
+  }
+
+  next(): Promise<LlmStreamDelta | null> {
+    if (this.#emitted) return Promise.resolve(null);
+    this.#emitted = true;
+    const delta: LlmStreamDelta = {
+      ...(this.#completion.content.length > 0 ? { content: this.#completion.content } : {}),
+      ...(this.#completion.reasoningContent === null
+        ? {}
+        : { reasoningContent: this.#completion.reasoningContent }),
+      finishReason: this.#completion.finishReason,
+    };
+    return Promise.resolve(delta);
+  }
+
+  close(): Promise<void> {
+    return Promise.resolve();
+  }
+}
+
+class ProviderChatStream implements ChatStreamSession {
+  readonly #handle: LlmStreamHandle;
+  readonly #onUsage: (usage: LlmUsage) => void;
+  #finished = false;
+
+  constructor(handle: LlmStreamHandle, onUsage: (usage: LlmUsage) => void) {
+    this.#handle = handle;
+    this.#onUsage = onUsage;
+  }
+
+  async next(): Promise<LlmStreamDelta | null> {
+    if (this.#finished) return null;
+    let delta: LlmStreamDelta | null;
+    try {
+      delta = await this.#handle.next();
+    } catch (error) {
+      if (error instanceof NovaError) throw error;
+      throw new NovaError('E_AI_LLM_TRANSPORT', String(error));
+    }
+    if (delta === null) {
+      this.#finished = true;
+      const completion = validateLlmCompletion(this.#handle.completion());
+      this.#onUsage(completion.usage);
+      return null;
+    }
+    return validateStreamDelta(delta);
+  }
+
+  close(): Promise<void> {
+    return this.#handle.cancel();
+  }
 }
 
 function validateEmbeddingCompletion(
@@ -842,7 +948,11 @@ export class AiPlane {
     return this.#registry.resolve<EmbeddingProvider>(EMBEDDING_TOKEN).record.instance;
   }
 
-  async chat(tenant: string, body: unknown): Promise<LlmChatResponse> {
+  #prepareChat(body: unknown): {
+    readonly provider: LlmProvider;
+    readonly request: NormalizedLlmRequest;
+    readonly runId: string | undefined;
+  } {
     const parsed = parseChatRequest(body);
     const provider = this.#resolveLlmProvider();
     const routing = this.#config.ai.routing;
@@ -874,17 +984,50 @@ export class AiPlane {
       ...(parsed.toolChoice === undefined ? {} : { toolChoice: parsed.toolChoice }),
       ...(parsed.responseFormat === undefined ? {} : { responseFormat: parsed.responseFormat }),
     };
-    this.#ledger.check(tenant, parsed.runId);
+    return { provider, request, runId: parsed.runId };
+  }
+
+  async chat(tenant: string, body: unknown): Promise<LlmChatResponse> {
+    const prepared = this.#prepareChat(body);
+    this.#ledger.check(tenant, prepared.runId);
     let completion: LlmCompletion;
     try {
-      completion = await provider.complete(request);
+      completion = await prepared.provider.complete(prepared.request);
     } catch (error) {
       if (error instanceof NovaError) throw error;
       throw new NovaError('E_AI_LLM_TRANSPORT', String(error));
     }
     const validated = validateLlmCompletion(completion);
-    this.#ledger.recordLlm(tenant, parsed.runId, validated.usage);
+    this.#ledger.recordLlm(tenant, prepared.runId, validated.usage);
     return validated;
+  }
+
+  async chatStream(tenant: string, body: unknown): Promise<ChatStreamSession> {
+    const prepared = this.#prepareChat(body);
+    this.#ledger.check(tenant, prepared.runId);
+    const stream = prepared.provider.stream;
+    if (stream === undefined) {
+      let completion: LlmCompletion;
+      try {
+        completion = await prepared.provider.complete(prepared.request);
+      } catch (error) {
+        if (error instanceof NovaError) throw error;
+        throw new NovaError('E_AI_LLM_TRANSPORT', String(error));
+      }
+      const validated = validateLlmCompletion(completion);
+      this.#ledger.recordLlm(tenant, prepared.runId, validated.usage);
+      return new SingleShotChatStream(validated);
+    }
+    let handle: LlmStreamHandle;
+    try {
+      handle = await stream.call(prepared.provider, prepared.request);
+    } catch (error) {
+      if (error instanceof NovaError) throw error;
+      throw new NovaError('E_AI_LLM_TRANSPORT', String(error));
+    }
+    return new ProviderChatStream(handle, (usage) => {
+      this.#ledger.recordLlm(tenant, prepared.runId, usage);
+    });
   }
 
   async embed(tenant: string, body: unknown): Promise<AiEmbeddingResponse> {

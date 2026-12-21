@@ -398,7 +398,7 @@ test('AI HTTP admin plane exposes capabilities, validates registrations and orde
     );
     const topCaps = resultsOf(await call(ts.base, 'GET', '/admin/llm/capabilities'));
     assert.equal(topCaps.configured, true);
-    assert.deepEqual(topCaps.capabilities, ['chat', 'reasoning', 'tools', 'json']);
+    assert.deepEqual(topCaps.capabilities, ['chat', 'reasoning', 'tools', 'stream', 'json']);
     assert.equal((topCaps.candidates as unknown[]).length, 4);
 
     const invalidEmbeddingRegistrations: readonly unknown[] = [

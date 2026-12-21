@@ -87,18 +87,13 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
-/**
- * POST a JSON body and parse a JSON response. Retries HTTP 429 and 5xx within
- * the retry budget, honors Retry-After, and fails with a named failure kind.
- */
-export async function postJson(
+async function fetchWithRetry(
   url: string,
   headers: Readonly<Record<string, string>>,
-  body: unknown,
+  payload: string,
   options: AiRetryOptions,
-): Promise<JsonPostResult> {
+): Promise<{ readonly response: Response; readonly attempts: number }> {
   const started = Date.now();
-  const payload = JSON.stringify(body);
   for (let attempt = 0; ; attempt += 1) {
     const controller = new AbortController();
     let timedOut = false;
@@ -174,13 +169,58 @@ export async function postJson(
         { status: response.status, body: text },
       );
     }
-    const raw = await response.text();
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      throw new TransportFailure('bad_response', 'provider returned a non-JSON body', attempt + 1);
-    }
-    return { status: response.status, body: parsed, attempts: attempt + 1 };
+    return { response, attempts: attempt + 1 };
   }
+}
+
+/**
+ * POST a JSON body and parse a JSON response. Retries HTTP 429 and 5xx within
+ * the retry budget, honors Retry-After, and fails with a named failure kind.
+ */
+export async function postJson(
+  url: string,
+  headers: Readonly<Record<string, string>>,
+  body: unknown,
+  options: AiRetryOptions,
+): Promise<JsonPostResult> {
+  const payload = JSON.stringify(body);
+  const { response, attempts } = await fetchWithRetry(url, headers, payload, options);
+  const raw = await response.text();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new TransportFailure('bad_response', 'provider returned a non-JSON body', attempts);
+  }
+  return { status: response.status, body: parsed, attempts };
+}
+
+export interface EventStreamResult {
+  readonly status: number;
+  readonly attempts: number;
+  readonly body: ReadableStream<Uint8Array>;
+}
+
+/**
+ * POST a JSON body and return the successful response body as a byte stream.
+ * The upstream must answer with a text/event-stream content type.
+ */
+export async function postJsonStream(
+  url: string,
+  headers: Readonly<Record<string, string>>,
+  body: unknown,
+  options: AiRetryOptions,
+): Promise<EventStreamResult> {
+  const payload = JSON.stringify(body);
+  const { response, attempts } = await fetchWithRetry(url, headers, payload, options);
+  const contentType = response.headers.get('content-type') ?? '';
+  if (!/^text\/event-stream(?:\s*;|\s*$)/i.test(contentType) || response.body === null) {
+    if (response.body !== null) await response.body.cancel();
+    throw new TransportFailure(
+      'bad_response',
+      'provider did not return a text/event-stream response',
+      attempts,
+    );
+  }
+  return { status: response.status, attempts, body: response.body };
 }

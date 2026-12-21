@@ -104,6 +104,7 @@ interface RawReply {
 interface Reply {
   readonly status: number;
   readonly raw?: RawReply;
+  readonly stream?: (res: ServerResponse) => Promise<void>;
   readonly applied: number;
   readonly results?: unknown;
   readonly duplicate?: boolean;
@@ -181,6 +182,13 @@ function parseIfNoneMatch(header: string | string[] | undefined): boolean {
     throw new NovaError('E_VALIDATION_FAILED', 'If-None-Match only accepts *');
   }
   return true;
+}
+
+function canonicalPath(pathname: string): string {
+  if (pathname.startsWith('/v1/llm/') || pathname.startsWith('/v1/embedding/')) {
+    return pathname.slice(3);
+  }
+  return pathname;
 }
 
 function parseTenant(header: string | string[] | undefined): string {
@@ -488,6 +496,46 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   router.add('POST', '/llm/chat', async (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     return { status: 200, results: await ai.chat(ctx.tenant, ctx.body), applied: engine.lsn };
+  });
+
+  router.add('POST', '/llm/chat/stream', async (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const session = await ai.chatStream(ctx.tenant, ctx.body);
+    return {
+      status: 200,
+      applied: engine.lsn,
+      results: null,
+      stream: async (res) => {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-store',
+          'x-accel-buffering': 'no',
+        });
+        try {
+          for (;;) {
+            const delta = await session.next();
+            if (delta === null) break;
+            res.write(`data: ${JSON.stringify(delta)}\n\n`);
+          }
+          res.write('data: [DONE]\n\n');
+        } catch (error) {
+          const failure = error as NovaError;
+          res.write(
+            `data: ${JSON.stringify({
+              error: {
+                code: failure.code,
+                ...(failure.detail === undefined ? {} : { detail: failure.detail }),
+                retryable: failure.retryable,
+              },
+            })}\n\n`,
+          );
+          res.write('data: [DONE]\n\n');
+        } finally {
+          await session.close().catch(() => undefined);
+          res.end();
+        }
+      },
+    };
   });
 
   router.add('POST', '/embedding/embed', async (_params, ctx) => {
@@ -1478,6 +1526,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     try {
       const url = new URL(req.url as string, 'http://localhost');
       const method = req.method as string;
+      const pathname = canonicalPath(url.pathname);
       if (
         (url.pathname === '/workbench/ui' || url.pathname.startsWith('/workbench/ui/')) &&
         url.pathname !== '/workbench/ui/manifest'
@@ -1501,7 +1550,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       const principal = resolvePrincipal(config, req.headers);
       const tenant = parseTenant(headerValue(req.headers['x-nova-tenant']));
       consumeRate(tenant, principal);
-      const operation = dataPlaneOperation(method, url.pathname);
+      const operation = dataPlaneOperation(method, pathname);
       if (operation !== null) {
         engine.authorizeDataPlane(tenant, principal, operation);
         releaseTenant = engine.enterTenant(tenant);
@@ -1513,7 +1562,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       }
       const ctx: RequestContext = {
         method,
-        pathname: url.pathname,
+        pathname,
         url,
         headers: req.headers,
         tenant,
@@ -1521,7 +1570,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         body,
         idempotencyKey: keyHeader,
       };
-      const matched = router.match(method, url.pathname);
+      const matched = router.match(method, pathname);
       if (matched === null) {
         throw new NovaError('E_NOT_FOUND', `no route for ${url.pathname}`);
       }
@@ -1538,7 +1587,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           });
         });
       }
-      writeEnvelope(res, reply, CAPABILITIES);
+      if (reply.stream !== undefined) {
+        await reply.stream(res);
+      } else {
+        writeEnvelope(res, reply, CAPABILITIES);
+      }
     } catch (error) {
       if (error instanceof NovaError) {
         writeProblem(res, error);
