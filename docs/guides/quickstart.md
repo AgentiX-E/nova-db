@@ -406,9 +406,9 @@ Open `http://127.0.0.1:8080/workbench/ui/` after creating the `sales` table and 
 then submit the form to see the accessible SVG chart and data table rendered from the
 server-compiled descriptor. Static browser assets are served with a strict
 `Content-Security-Policy`; `/workbench/ui/manifest` reports the registry-derived renderer
-module. `POST /workbench/renderers` answers `403 E_THIRD_PARTY_RENDERER_DISABLED` in this
-deployment, and the installed chart contract is inspectable at
-`GET /workbench/charts/contract`.
+module. `POST /workbench/renderers` answers `403 E_THIRD_PARTY_RENDERER_DISABLED` unless
+`workbench.allowThirdPartyRenderers` is enabled, and the installed chart contract is
+inspectable at `GET /workbench/charts/contract`.
 
 The session layer is opt-in through startup configuration. Declare link channels under
 `workbench.link.channels` (for example `{"channel":"selection.class","type":"id"}`) to
@@ -423,6 +423,31 @@ curl -s -H 'Last-Event-ID: 3' 'http://127.0.0.1:8080/workbench/stream?viewId=<vi
 curl -s http://127.0.0.1:8080/workbench/audit
 curl -s -X POST http://127.0.0.1:8080/workbench/replay
 ```
+
+The control plane adds stored descriptors, layouts, window pagination, locale copy and
+action dispatch:
+
+```bash
+# Slice one payload array; report window:{cursor,limit,total,nextCursor}
+curl -s 'http://127.0.0.1:8080/workbench/views/<viewId>?field=rows&cursor=0&limit=2'
+# Localize title and action slots with a catalogue configured in workbench.copy.catalogs
+curl -s 'http://127.0.0.1:8080/workbench/views/<viewId>?locale=zh-CN'
+# Store a descriptor, then compose stored views into a layout
+curl -s -X POST http://127.0.0.1:8080/workbench/views \
+  -H 'content-type: application/json' \
+  -d '{"viewId":"view-rows","kind":"chart.board","payload":{"queryRef":"<queryRef>","alt":"Revenue","mark":"bar","decidedBy":"server","rows":[]}}'
+curl -s -X POST http://127.0.0.1:8080/workbench/layouts \
+  -H 'content-type: application/json' \
+  -d '{"views":[{"viewId":"view-rows","region":"main","weight":2}]}'
+curl -s http://127.0.0.1:8080/workbench/layouts/<layoutId>
+```
+
+View actions are dispatched with `POST /workbench/actions`; the response carries a
+`CUSTOM workbench.action` event and, for `approve`/`reject`/`edit` (with `candidateId`)
+or `rebind` (with `model`), a `forwarded` control-plane target that is reported, not
+called, by this endpoint. With `workbench.allowThirdPartyRenderers: true`,
+`POST /workbench/renderers` registers a custom renderer and
+`DELETE /workbench/renderers/<name>?force=true` removes it.
 
 ## Read-only PostgreSQL wire surface
 

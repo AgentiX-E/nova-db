@@ -46,7 +46,7 @@ function validateStringList(raw: unknown, what: string): readonly string[] {
   return [...(raw as string[])];
 }
 
-function validateRenderer(input: unknown, builtin: boolean): RendererDescriptor {
+function validateRenderer(input: unknown, builtin: boolean, defaultPriority: number): RendererDescriptor {
   if (!isPlainObject(input)) {
     throw new NovaError('E_BAD_DESCRIPTOR', 'renderer descriptor must be an object');
   }
@@ -58,7 +58,7 @@ function validateRenderer(input: unknown, builtin: boolean): RendererDescriptor 
   if (!kinds.every((kind) => isWorkbenchKind(kind))) {
     throw new NovaError('E_BAD_KIND', 'renderer kinds must be dotted namespace.name identifiers');
   }
-  const priority = input.priority ?? 100;
+  const priority = input.priority ?? defaultPriority;
   if (typeof priority !== 'number' || !Number.isInteger(priority)) {
     throw new NovaError('E_BAD_DESCRIPTOR', 'renderer.priority must be an integer');
   }
@@ -107,8 +107,8 @@ export class RendererRegistry {
     return [...this.#supportedMajors];
   }
 
-  register(input: unknown, builtin = false): RendererDescriptor {
-    const descriptor = validateRenderer(input, builtin);
+  register(input: unknown, builtin = false, defaultPriority = 100): RendererDescriptor {
+    const descriptor = validateRenderer(input, builtin, defaultPriority);
     if (this.#renderers.has(descriptor.name)) {
       throw new NovaError('E_RENDERER_DUPLICATE', `renderer ${descriptor.name} is already registered`, {
         name: descriptor.name,
@@ -139,7 +139,7 @@ export class RendererRegistry {
   list(): readonly RendererDescriptor[] {
     return [...this.#renderers.values()].sort((left, right) => {
       if (left.priority !== right.priority) return right.priority - left.priority;
-      return left.name < right.name ? -1 : left.name > right.name ? 1 : 0;
+      return Number(left.name > right.name) - Number(left.name < right.name);
     });
   }
 
@@ -210,7 +210,7 @@ export class RendererRegistry {
       const rightPreference = preferred.filter((capability) => right.capabilities.includes(capability)).length;
       if (leftPreference !== rightPreference) return rightPreference - leftPreference;
       if (left.priority !== right.priority) return right.priority - left.priority;
-      return left.name < right.name ? -1 : left.name > right.name ? 1 : 0;
+      return Number(left.name > right.name) - Number(left.name < right.name);
     });
     const chosen = sorted[0]!;
     const unsatisfied = required.filter((capability) => !chosen.capabilities.includes(capability));
@@ -224,9 +224,9 @@ export class RendererRegistry {
   }
 }
 
-/** Build the default registry with the built-in chart renderers. */
-export function createRendererRegistry(): RendererRegistry {
-  const registry = new RendererRegistry([1]);
+/** Build the default registry with the built-in chart and layout renderers. */
+export function createRendererRegistry(options: { readonly supportedMajors?: readonly number[] } = {}): RendererRegistry {
+  const registry = new RendererRegistry(options.supportedMajors ?? [1]);
   registry.register(
     {
       name: 'chart-board',
@@ -247,6 +247,17 @@ export function createRendererRegistry(): RendererRegistry {
       priority: 5,
       requiredPayload: ['queryRef'],
       capabilities: [],
+      acceptsMajors: [1],
+    },
+    true,
+  );
+  registry.register(
+    {
+      name: 'layout-board',
+      kinds: ['workbench.layout'],
+      priority: 10,
+      requiredPayload: ['panels'],
+      capabilities: ['render.layout', 'render.a11y'],
       acceptsMajors: [1],
     },
     true,

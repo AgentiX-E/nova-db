@@ -257,10 +257,21 @@ candidates are filtered by kind, contract major, required payload keys and capab
 requirements (`require`, `prefer`, `strict` or `degrade`), and refusals name the exact
 mismatch. A view read produces a full descriptor with redaction counts; a stream read emits
 dense-sequence AG-UI events over Server-Sent Events with no wall-clock fields, so identical
-views serialise byte-identically. The browser asset surface is a registry-derived manifest
-plus static modules under `/workbench/ui/` delivered with a strict CSP; the reference page
-renders an SVG figure and an accessible data table, and third-party renderer registration is
-refused in this deployment.
+views serialise byte-identically. The control plane keeps descriptors in a per-tenant store (`POST /workbench/views`) and
+composes existing views into `workbench.layout` descriptors whose panels are ordered
+deterministically by region and registry order, with nesting refused; ACL redaction recurses
+into layout panels while row scoping applies to the outer payload. View reads accept window
+parameters (`field`, `cursor`, `limit`) that slice one payload array without reordering and
+report next-cursor metadata, and a `locale` that resolves through configured copy catalogues
+with counted untranslated slots and direction metadata, leaving payload and ACL untouched.
+View actions dispatch as a single `CUSTOM` event and, for whitelisted ontology actions,
+report a control-plane forwarding target without executing it; dispatches join the same
+hash-chained audit log with the action id recorded as the entry subject. Third-party
+renderers are registered and removed at runtime only when the deployment enables the opt-in
+switch, and contract majors are bounded by configuration. The browser asset surface is a
+registry-derived manifest plus static modules under `/workbench/ui/` delivered with a strict
+CSP; the reference page renders an SVG figure and an accessible data table, and layouts have
+no browser renderer module.
 
 ## 4. Data model
 

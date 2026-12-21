@@ -367,6 +367,11 @@ test('parseUserConfig applies Workbench session defaults and validates the block
     link: { maxHops: 16, channels: [] },
     transports: { offered: ['sse', 'long-poll'], accept: [], require: ['transport.resume'], mode: 'strict' },
     audit: { enabled: false },
+    copy: { availableLocales: ['zh-CN'], defaultLocale: 'zh-CN', fallbackLocale: null, catalogs: {} },
+    supportedMajors: [1],
+    allowThirdPartyRenderers: false,
+    rendererDefaultPriority: 100,
+    actionForwarding: true,
   });
   assert.ok(Object.isFrozen(defaults.workbench));
   assert.ok(Object.isFrozen(defaults.workbench.link));
@@ -395,6 +400,19 @@ test('parseUserConfig applies Workbench session defaults and validates the block
         mode: 'degrade',
       },
       audit: { enabled: true },
+      copy: {
+        availableLocales: ['en-US', 'zh-CN'],
+        defaultLocale: 'en-US',
+        fallbackLocale: 'zh-CN',
+        catalogs: {
+          'en-US': { 'view-x|view.title': 'Revenue by region' },
+          'zh-CN': { 'chart.board|view.title': 'Revenue by region (zh)' },
+        },
+      },
+      supportedMajors: [2, 1],
+      allowThirdPartyRenderers: true,
+      rendererDefaultPriority: 250,
+      actionForwarding: false,
     },
   });
   assert.deepEqual(parsed.workbench, {
@@ -412,6 +430,19 @@ test('parseUserConfig applies Workbench session defaults and validates the block
       mode: 'degrade',
     },
     audit: { enabled: true },
+    copy: {
+      availableLocales: ['en-US', 'zh-CN'],
+      defaultLocale: 'en-US',
+      fallbackLocale: 'zh-CN',
+      catalogs: {
+        'en-US': { 'view-x|view.title': 'Revenue by region' },
+        'zh-CN': { 'chart.board|view.title': 'Revenue by region (zh)' },
+      },
+    },
+    supportedMajors: [1, 2],
+    allowThirdPartyRenderers: true,
+    rendererDefaultPriority: 250,
+    actionForwarding: false,
   });
   assert.ok(Object.isFrozen(parsed.workbench.link.channels));
   assert.ok(Object.isFrozen(parsed.workbench.link.channels[0]));
@@ -447,6 +478,32 @@ test('parseUserConfig applies Workbench session defaults and validates the block
     [{ audit: 'x' }, 'workbench.audit: must be an object'],
     [{ audit: { extra: 1 } }, 'workbench.audit.extra: unknown configuration key'],
     [{ audit: { enabled: 'yes' } }, 'workbench.audit.enabled: must be a boolean'],
+    [{ copy: 'x' }, 'workbench.copy: must be an object'],
+    [{ copy: { extra: 1 } }, 'workbench.copy.extra: unknown configuration key'],
+    [{ copy: { availableLocales: [] } }, 'workbench.copy.availableLocales: must be a non-empty array of locale tags'],
+    [{ copy: { availableLocales: 'zh-CN' } }, 'workbench.copy.availableLocales: must be a non-empty array of locale tags'],
+    [{ copy: { availableLocales: ['Bad!'] } }, 'workbench.copy.availableLocales[0]: must be a valid locale tag'],
+    [{ copy: { availableLocales: ['zh-CN', 'ZH-cn'] } }, 'workbench.copy.availableLocales[1]: duplicate locale ZH-cn'],
+    [{ copy: { availableLocales: ['en-US'] } }, 'workbench.copy.defaultLocale: must be listed in workbench.copy.availableLocales'],
+    [{ copy: { defaultLocale: 'fr-FR' } }, 'workbench.copy.defaultLocale: must be listed in workbench.copy.availableLocales'],
+    [{ copy: { fallbackLocale: 'fr-FR' } }, 'workbench.copy.fallbackLocale: must be null or listed in workbench.copy.availableLocales'],
+    [{ copy: { catalogs: 'x' } }, 'workbench.copy.catalogs: must be an object keyed by locale tag'],
+    [{ copy: { catalogs: { x: {} } } }, 'workbench.copy.catalogs.x: locale key must be a valid tag'],
+    [{ copy: { catalogs: { 'en-US': {} } } }, 'workbench.copy.catalogs.en-US: catalogue locale is not in workbench.copy.availableLocales'],
+    [{ copy: { catalogs: { 'zh-CN': 'x' } } }, 'workbench.copy.catalogs.zh-CN: must be an object of catalogue entries'],
+    [{ copy: { catalogs: { 'zh-CN': { 'action.approve|label': 'x' } } } }, 'workbench.copy.catalogs.zh-CN: catalogue key action.approve|label is malformed'],
+    [{ copy: { catalogs: { 'zh-CN': { 'view.title': 'x' } } } }, 'workbench.copy.catalogs.zh-CN: catalogue key view.title is malformed'],
+    [{ copy: { catalogs: { 'zh-CN': { '*|view.title': '' } } } }, 'workbench.copy.catalogs.zh-CN: translation for *|view.title must be a non-empty string'],
+    [{ copy: { catalogs: { 'zh-CN': { '*|view.title': 7 } } } }, 'workbench.copy.catalogs.zh-CN: translation for *|view.title must be a non-empty string'],
+    [{ supportedMajors: [] }, 'workbench.supportedMajors: must be a non-empty set of unique positive integers'],
+    [{ supportedMajors: [1, 1] }, 'workbench.supportedMajors: must be a non-empty set of unique positive integers'],
+    [{ supportedMajors: [0] }, 'workbench.supportedMajors: must be a non-empty set of unique positive integers'],
+    [{ supportedMajors: [1.5] }, 'workbench.supportedMajors: must be a non-empty set of unique positive integers'],
+    [{ supportedMajors: '1' }, 'workbench.supportedMajors: must be a non-empty set of unique positive integers'],
+    [{ allowThirdPartyRenderers: 'yes' }, 'workbench.allowThirdPartyRenderers: must be a boolean'],
+    [{ rendererDefaultPriority: -1 }, 'workbench.rendererDefaultPriority: must be in [0, 10000]'],
+    [{ rendererDefaultPriority: 1.5 }, 'workbench.rendererDefaultPriority: must be an integer'],
+    [{ actionForwarding: 'yes' }, 'workbench.actionForwarding: must be a boolean'],
   ];
   for (const [workbench, message] of cases) {
     assert.throws(() => parseUserConfig({ ...base, workbench }), { message });

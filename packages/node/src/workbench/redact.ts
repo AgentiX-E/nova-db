@@ -29,22 +29,32 @@ export function applyViewAcl(
   roles: readonly string[],
 ): { readonly view: ViewDescriptor; readonly redactions: RedactionReport } {
   const acl = view.acl;
-  if (acl === undefined) {
-    return { view, redactions: { fields: [], rowsRemoved: 0 } };
-  }
   const roleSet = new Set(roles);
   const hiddenFields = new Set<string>();
-  if (acl.fieldRoles !== undefined) {
+  if (acl !== undefined && acl.fieldRoles !== undefined) {
     for (const [field, allowed] of Object.entries(acl.fieldRoles)) {
       if (!allowed.some((role) => roleSet.has(role))) hiddenFields.add(field);
     }
   }
+  const reportedFields = new Set<string>(hiddenFields);
   let payload = view.payload;
+  let rowsRemoved = 0;
+  if (view.kind === 'workbench.layout' && Array.isArray(payload.panels)) {
+    let nestedRows = 0;
+    const panels = payload.panels.map((panel) => {
+      if (!isPlainObject(panel) || !isPlainObject(panel.view)) return panel;
+      const child = applyViewAcl(panel.view as unknown as ViewDescriptor, roles);
+      for (const field of child.redactions.fields) reportedFields.add(field);
+      nestedRows += child.redactions.rowsRemoved;
+      return { ...panel, view: child.view };
+    });
+    payload = { ...payload, panels: panels as JsonValue };
+    rowsRemoved += nestedRows;
+  }
   if (hiddenFields.size > 0) {
     payload = stripFields(payload as JsonValue, hiddenFields) as Readonly<Record<string, JsonValue>>;
   }
-  let rowsRemoved = 0;
-  const rowScope = acl.rowScope;
+  const rowScope = acl?.rowScope;
   if (rowScope !== undefined && Array.isArray(payload.rows)) {
     const allowedValues = new Set<string>();
     for (const role of roles) {
@@ -55,12 +65,15 @@ export function applyViewAcl(
       const value = row[rowScope.column];
       return typeof value === 'string' && allowedValues.has(value);
     });
-    rowsRemoved = payload.rows.length - kept.length;
+    rowsRemoved += payload.rows.length - kept.length;
     payload = { ...payload, rows: kept };
+  }
+  if (acl === undefined && rowsRemoved === 0 && payload === view.payload) {
+    return { view, redactions: { fields: [], rowsRemoved: 0 } };
   }
   const { acl: _dropped, ...rest } = view;
   return {
     view: { ...rest, payload },
-    redactions: { fields: [...hiddenFields].sort(), rowsRemoved },
+    redactions: { fields: [...reportedFields].sort(), rowsRemoved },
   };
 }

@@ -128,6 +128,23 @@ export type NovaErrorCode =
   | 'E_EVENT_TYPE_MALFORMED'
   | 'E_AUDIT_CHAIN_BROKEN'
   | 'E_REPLAY_DIVERGED'
+  | 'E_UI_UNKNOWN_ACTION'
+  | 'E_ACTION_FORWARDING_DISABLED'
+  | 'E_LAYOUT_EMPTY'
+  | 'E_LAYOUT_NESTED'
+  | 'E_LAYOUT_BAD_PANEL'
+  | 'E_NOT_A_LAYOUT'
+  | 'E_WINDOW_OUT_OF_RANGE'
+  | 'E_WINDOW_LIMIT_INVALID'
+  | 'E_WINDOW_FIELD_MISSING'
+  | 'E_WINDOW_NOT_ARRAY'
+  | 'E_LOCALE_UNAVAILABLE'
+  | 'E_COPY_BAD_LOCALE'
+  | 'E_COPY_LOCALE_REQUIRED'
+  | 'E_COPY_BAD_CATALOG'
+  | 'E_AUDIT_BAD_ENTRY'
+  | 'E_AUDIT_SEQ_GAP'
+  | 'E_AUDIT_UNKNOWN_OP'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -356,6 +373,23 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_EVENT_TYPE_MALFORMED: { status: 409, title: 'AG-UI event type is malformed', retryable: false },
   E_AUDIT_CHAIN_BROKEN: { status: 409, title: 'Session audit chain is broken', retryable: false },
   E_REPLAY_DIVERGED: { status: 409, title: 'Replay result digest diverged from the audit log', retryable: false },
+  E_UI_UNKNOWN_ACTION: { status: 409, title: 'View has no such action', retryable: false },
+  E_ACTION_FORWARDING_DISABLED: { status: 403, title: 'View action forwarding is disabled', retryable: false },
+  E_LAYOUT_EMPTY: { status: 409, title: 'Layout has no panels', retryable: false },
+  E_LAYOUT_NESTED: { status: 409, title: 'Layouts cannot nest layouts', retryable: false },
+  E_LAYOUT_BAD_PANEL: { status: 409, title: 'Layout panel is malformed', retryable: false },
+  E_NOT_A_LAYOUT: { status: 409, title: 'View is not a layout', retryable: false },
+  E_WINDOW_OUT_OF_RANGE: { status: 409, title: 'Window cursor is beyond the collection', retryable: false },
+  E_WINDOW_LIMIT_INVALID: { status: 409, title: 'Window limit must be a positive integer', retryable: false },
+  E_WINDOW_FIELD_MISSING: { status: 409, title: 'Window field is absent from the payload', retryable: false },
+  E_WINDOW_NOT_ARRAY: { status: 409, title: 'Window field is not an array', retryable: false },
+  E_LOCALE_UNAVAILABLE: { status: 409, title: 'Requested locale is not served by this deployment', retryable: false },
+  E_COPY_BAD_LOCALE: { status: 409, title: 'Locale tag or formatting options are malformed', retryable: false },
+  E_COPY_LOCALE_REQUIRED: { status: 409, title: 'Formatting requires an explicit locale', retryable: false },
+  E_COPY_BAD_CATALOG: { status: 409, title: 'Copy catalogue structure or key shape is malformed', retryable: false },
+  E_AUDIT_BAD_ENTRY: { status: 409, title: 'Audit entry lacks an op or target', retryable: false },
+  E_AUDIT_SEQ_GAP: { status: 409, title: 'Audit sequence numbers are not dense', retryable: false },
+  E_AUDIT_UNKNOWN_OP: { status: 409, title: 'Replay has no handler for this audit op', retryable: false },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };
 

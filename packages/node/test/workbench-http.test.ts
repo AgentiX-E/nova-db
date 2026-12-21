@@ -112,19 +112,19 @@ test('workbench HTTP gateway serves capabilities, charts, data refs, views, adap
     assert.equal(workbenchCaps.status, 200);
     const capsResults = asRecord(assertEnvelope(workbenchCaps).results);
     assert.deepEqual(capsResults.supportedMajors, [1]);
-    assert.deepEqual(capsResults.offered, ['render.a11y', 'render.window']);
+    assert.deepEqual(capsResults.offered, ['render.a11y', 'render.layout', 'render.window']);
     assert.deepEqual(capsResults.coreCapabilities, [
       'render.actions',
       'render.window',
       'render.layout',
       'render.a11y',
     ]);
-    assert.equal((capsResults.renderers as unknown[]).length, 2);
+    assert.equal((capsResults.renderers as unknown[]).length, 3);
     assert.equal(asRecord(capsResults.contract).name, 'novadb.workbench.view');
 
     const renderers = await call(ts.base, 'GET', '/workbench/renderers');
     assert.equal(renderers.status, 200);
-    assert.equal((asRecord(assertEnvelope(renderers).results).renderers as unknown[]).length, 2);
+    assert.equal((asRecord(assertEnvelope(renderers).results).renderers as unknown[]).length, 3);
     assertProblem(
       await call(ts.base, 'POST', '/workbench/renderers', { name: 'third-party' }),
       403,
@@ -150,7 +150,7 @@ test('workbench HTTP gateway serves capabilities, charts, data refs, views, adap
     const manifest = await call(ts.base, 'GET', '/workbench/ui/manifest');
     assert.equal(manifest.status, 200);
     const manifestResults = asRecord(assertEnvelope(manifest).results);
-    assert.deepEqual(manifestResults.omitted, ['chart-server']);
+    assert.deepEqual(manifestResults.omitted, ['layout-board', 'chart-server']);
     assert.equal((manifestResults.renderers as unknown[]).length, 1);
 
     await seedSales(ts.base);

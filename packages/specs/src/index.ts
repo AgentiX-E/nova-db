@@ -23,6 +23,7 @@ export type {
   UserConfig,
   WorkbenchAuditConfig,
   WorkbenchConfig,
+  WorkbenchCopyConfig,
   WorkbenchLinkConfig,
   WorkbenchTransportConfig,
 } from './core/config.ts';
@@ -106,7 +107,10 @@ export type {
   TenantState,
 } from './core/tenancy.ts';
 export type {
+  ActionDispatchEvent,
+  ActionDispatchResult,
   AgUiEvent,
+  CopyReport,
   EventClassification,
   FilteredStream,
   LinkChannelDeclaration,
@@ -130,12 +134,16 @@ export type {
   TransportRequirements,
   UiManifest,
   UiManifestRenderer,
+  LocalizedViewResult,
   ViewAcl,
   ViewAction,
   ViewDescriptor,
+  WindowRequest,
+  WindowSpec,
   WorkbenchAuditEntry,
   WorkbenchAuditVerification,
   WorkbenchContract,
+  WorkbenchLayoutPanel,
   WorkbenchReplayResult,
 } from './core/workbench.ts';
 export type {

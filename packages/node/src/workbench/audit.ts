@@ -15,6 +15,7 @@ export interface AuditAppendInput {
   readonly tick: number;
   readonly op: string;
   readonly target: string;
+  readonly subject?: string;
   readonly roles?: readonly string[];
   readonly result: JsonValue;
 }
@@ -63,6 +64,7 @@ export function verifyAuditChain(entries: readonly WorkbenchAuditEntry[]): Workb
       tick: entry.tick,
       op: entry.op,
       target: entry.target,
+      ...(entry.subject === undefined ? {} : { subject: entry.subject }),
       roles: entry.roles,
       digest: entry.digest,
       prev: entry.prev,
@@ -99,6 +101,7 @@ export function replayAudit(
     try {
       actual = digestResult(handler(cloneEntry(entry)));
     } catch (error) {
+      if (error instanceof NovaError && error.code === 'E_AUDIT_UNKNOWN_OP') throw error;
       throw new NovaError('E_REPLAY_DIVERGED', `replay failed at seq ${entry.seq}: ${(error as Error).message}`, {
         seq: entry.seq,
         expected: entry.digest,
@@ -145,6 +148,7 @@ export class WorkbenchAuditLog {
       tick: input.tick,
       op: input.op,
       target: input.target,
+      ...(input.subject === undefined ? {} : { subject: input.subject }),
       roles: [...(input.roles ?? [])],
       digest: digestResult(input.result),
       prev: this.head,

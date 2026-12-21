@@ -1,5 +1,7 @@
 import type {
+  ActionDispatchResult,
   AgUiEvent,
+  CopyReport,
   JsonValue,
   LinkChannelDeclaration,
   LinkDelivery,
@@ -12,22 +14,30 @@ import type {
   TransportDecision,
   TransportRequirements,
   ViewDescriptor,
+  WindowRequest,
+  WindowSpec,
   WorkbenchAuditEntry,
   WorkbenchAuditVerification,
   WorkbenchContract,
+  WorkbenchCopyConfig,
   WorkbenchReplayResult,
 } from '@agentix-e/novadb-specs';
 import { isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
 import type { Engine } from '../store/engine.ts';
+import { buildActionEvent, forwardTarget, parseActionRequest } from './actions.ts';
 import { AguiStream, formatSseStream } from './agui.ts';
 import { WorkbenchAuditLog, replayAudit, type AuditAppendInput } from './audit.ts';
 import { DENIED_CHART_INPUT_KEYS, chartContract, compileChartBoard, openUiProgram, type ChartContractReport } from './charts.ts';
+import { localizeView } from './copy.ts';
+import { validateViewDescriptor } from './descriptor.ts';
+import { buildLayoutView, isLayoutView } from './layout.ts';
 import { LinkBus } from './link.ts';
 import { applyViewAcl, type RedactionReport } from './redact.ts';
 import { CORE_CAPABILITIES, createRendererRegistry, type RendererRegistry } from './registry.ts';
 import { negotiateTransport, resumeFrom, transportCatalog, type TransportDeployment } from './transport.ts';
 import { buildUiManifest } from './ui.ts';
+import { paginateView } from './window.ts';
 
 const DEFAULT_MAX_CACHED_RESULTS = 64;
 const DEFAULT_MAX_CACHED_ROWS = 100_000;
@@ -37,6 +47,12 @@ const COMPILE_VIEW_KEYS = new Set(['viewId', 'adapter']);
 const LINK_PUBLISH_KEYS = new Set(['channel', 'value', 'viewId', 'epoch']);
 const LINK_REBASE_KEYS = new Set(['epoch']);
 const JSON_ADAPTER_KINDS: readonly string[] = ['chart.board', 'mapping.table', 'workbench.layout'];
+const DEFAULT_COPY_CONFIG: WorkbenchCopyConfig = Object.freeze({
+  availableLocales: Object.freeze(['zh-CN']),
+  defaultLocale: 'zh-CN',
+  fallbackLocale: null,
+  catalogs: Object.freeze({}),
+});
 const ADAPTERS: readonly AdapterDescriptor[] = Object.freeze([
   { name: 'json', kinds: JSON_ADAPTER_KINDS, enabled: true },
   { name: 'openui', kinds: ['chart.board'], enabled: true },
@@ -51,6 +67,17 @@ export interface WorkbenchServiceOptions {
   readonly linkChannels?: readonly LinkChannelDeclaration[];
   readonly transports?: TransportDeployment;
   readonly auditEnabled?: boolean;
+  readonly supportedMajors?: readonly number[];
+  readonly allowThirdPartyRenderers?: boolean;
+  readonly rendererDefaultPriority?: number;
+  readonly actionForwarding?: boolean;
+  readonly copy?: WorkbenchCopyConfig;
+}
+
+/** Per-request exit options for reading one view. */
+export interface ViewReadOptions {
+  readonly window?: WindowRequest;
+  readonly locale?: string;
 }
 
 export interface StreamOptions {
@@ -81,6 +108,8 @@ export interface ViewReadResult {
   readonly renderer: string;
   readonly considered: number;
   readonly redactions: RedactionReport;
+  readonly window?: WindowSpec;
+  readonly copy?: CopyReport;
   readonly degraded?: { readonly unsatisfied: readonly string[]; readonly considered: number };
 }
 
@@ -136,12 +165,18 @@ export class WorkbenchService {
   readonly #linkChannels: readonly LinkChannelDeclaration[];
   readonly #transports: TransportDeployment;
   readonly #auditEnabled: boolean;
+  readonly #allowThirdParty: boolean;
+  readonly #rendererDefaultPriority: number;
+  readonly #actionForwarding: boolean;
+  readonly #copy: WorkbenchCopyConfig;
   readonly #links = new Map<string, LinkBus>();
   readonly #audits = new Map<string, WorkbenchAuditLog>();
 
   constructor(engine: Engine, options: WorkbenchServiceOptions = {}) {
     this.#engine = engine;
-    this.#registry = createRendererRegistry();
+    this.#registry = createRendererRegistry({
+      ...(options.supportedMajors === undefined ? {} : { supportedMajors: options.supportedMajors }),
+    });
     this.#maxCachedResults = options.maxCachedResultsPerTenant ?? DEFAULT_MAX_CACHED_RESULTS;
     this.#maxCachedRows = options.maxCachedRowsPerTenant ?? DEFAULT_MAX_CACHED_ROWS;
     this.#maxViews = options.maxViewsPerTenant ?? DEFAULT_MAX_VIEWS;
@@ -150,10 +185,39 @@ export class WorkbenchService {
     this.#linkChannels = options.linkChannels ?? [];
     this.#transports = options.transports ?? {};
     this.#auditEnabled = options.auditEnabled === true;
+    this.#allowThirdParty = options.allowThirdPartyRenderers === true;
+    this.#rendererDefaultPriority = options.rendererDefaultPriority ?? 100;
+    this.#actionForwarding = options.actionForwarding !== false;
+    this.#copy = options.copy ?? DEFAULT_COPY_CONFIG;
   }
 
   renderers(): readonly RendererDescriptor[] {
     return this.#registry.list();
+  }
+
+  registerRenderer(body: unknown): RendererDescriptor {
+    if (!this.#allowThirdParty) {
+      throw new NovaError(
+        'E_THIRD_PARTY_RENDERER_DISABLED',
+        'third-party renderer registration is disabled in this deployment',
+      );
+    }
+    return this.#registry.register(body, false, this.#rendererDefaultPriority);
+  }
+
+  removeRenderer(name: string, force = false): {
+    readonly removed: string;
+    readonly kinds: readonly string[];
+    readonly acceptsMajors: readonly number[];
+    readonly builtin: boolean;
+  } {
+    const { removed } = this.#registry.remove(name, force);
+    return {
+      removed: removed.name,
+      kinds: [...removed.kinds],
+      acceptsMajors: [...removed.acceptsMajors],
+      builtin: removed.builtin === true,
+    };
   }
 
   capabilities(): {
@@ -309,17 +373,95 @@ export class WorkbenchService {
     }));
   }
 
-  getView(tenant: string, viewId: string, requirements: RenderRequirements, roles: readonly string[]): ViewReadResult {
-    const view = this.#views.get(tenant)?.get(viewId);
-    if (view === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${viewId} does not exist`);
+  getView(
+    tenant: string,
+    viewId: string,
+    requirements: RenderRequirements,
+    roles: readonly string[],
+    options: ViewReadOptions = {},
+  ): ViewReadResult {
+    const stored = this.#views.get(tenant)?.get(viewId);
+    if (stored === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${viewId} does not exist`);
+    const redacted = applyViewAcl(stored, roles);
+    let view = redacted.view;
+    let windowSpec: WindowSpec | undefined;
+    if (options.window !== undefined) {
+      const page = paginateView(view, options.window);
+      view = page.view;
+      windowSpec = page.window;
+    }
+    let copy: CopyReport | undefined;
+    if (options.locale !== undefined) {
+      const localized = localizeView(view, options.locale, this.#copy);
+      view = localized.view;
+      copy = localized.copy;
+    }
     const decision: RenderDecision = this.#registry.negotiate(view, requirements);
-    const redacted = applyViewAcl(view, roles);
     return {
-      view: redacted.view,
+      view,
       renderer: decision.renderer,
       considered: decision.considered,
       redactions: redacted.redactions,
+      ...(windowSpec === undefined ? {} : { window: windowSpec }),
+      ...(copy === undefined ? {} : { copy }),
       ...(decision.degraded === undefined ? {} : { degraded: decision.degraded }),
+    };
+  }
+
+  storeDescriptor(tenant: string, body: unknown): ViewDescriptor {
+    const { view } = validateViewDescriptor(body);
+    this.#storeView(tenant, view);
+    return view;
+  }
+
+  createLayout(tenant: string, body: unknown): ViewDescriptor {
+    const descriptor = buildLayoutView(body, (viewId) => this.#views.get(tenant)?.get(viewId));
+    this.#storeView(tenant, descriptor);
+    return descriptor;
+  }
+
+  getLayout(
+    tenant: string,
+    layoutId: string,
+    roles: readonly string[] = [],
+  ): { readonly view: ViewDescriptor; readonly redactions: RedactionReport } {
+    const stored = this.#views.get(tenant)?.get(layoutId);
+    if (stored === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${layoutId} does not exist`);
+    if (!isLayoutView(stored)) {
+      throw new NovaError('E_NOT_A_LAYOUT', `view ${layoutId} is not a workbench.layout`, { layoutId });
+    }
+    const redacted = applyViewAcl(stored, roles);
+    return { view: redacted.view, redactions: redacted.redactions };
+  }
+
+  dispatchAction(tenant: string, body: unknown, roles: readonly string[] = []): ActionDispatchResult {
+    if (!this.#actionForwarding) {
+      throw new NovaError('E_ACTION_FORWARDING_DISABLED', 'view action forwarding is disabled');
+    }
+    const request = parseActionRequest(body);
+    const view = this.#views.get(tenant)?.get(request.viewId);
+    const action = view?.actions?.find((entry) => entry.id === request.actionId);
+    if (view === undefined || action === undefined) {
+      throw new NovaError(
+        'E_UI_UNKNOWN_ACTION',
+        `view ${request.viewId} has no action ${request.actionId}`,
+        { viewId: request.viewId, actionId: request.actionId },
+      );
+    }
+    const event = buildActionEvent(request.viewId, request.actionId, request.payload);
+    const forwarded = forwardTarget(request.actionId, request.payload);
+    const entry = this.#appendAudit(tenant, {
+      op: 'action.dispatch',
+      target: request.viewId,
+      subject: request.actionId,
+      roles,
+      result: { accepted: true, actionId: request.actionId },
+    });
+    return {
+      accepted: true,
+      event,
+      ...(forwarded === undefined ? {} : { forwarded }),
+      ...(entry === undefined ? {} : { audit: { seq: entry.seq, head: entry.hash } }),
     };
   }
 
@@ -408,10 +550,10 @@ export class WorkbenchService {
     return log;
   }
 
-  #recordAudit(tenant: string, input: Omit<AuditAppendInput, 'tick'>): void {
-    if (!this.#auditEnabled) return;
+  #appendAudit(tenant: string, input: Omit<AuditAppendInput, 'tick'>): WorkbenchAuditEntry | undefined {
+    if (!this.#auditEnabled) return undefined;
     const log = this.#auditLog(tenant);
-    log.append({ tick: log.length, ...input });
+    return log.append({ tick: log.length, ...input });
   }
 
   audit(tenant: string): WorkbenchAuditView {
@@ -431,9 +573,20 @@ export class WorkbenchService {
   }
 
   #replayEntry(tenant: string, entry: WorkbenchAuditEntry): JsonValue {
-    const view = this.#views.get(tenant)?.get(entry.target);
-    if (view === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${entry.target} does not exist`);
-    return this.#streamText(view, entry.roles);
+    if (entry.op === 'view.stream') {
+      const view = this.#views.get(tenant)?.get(entry.target);
+      if (view === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${entry.target} does not exist`);
+      return this.#streamText(view, entry.roles);
+    }
+    if (entry.op === 'action.dispatch') {
+      const view = this.#views.get(tenant)?.get(entry.target);
+      const action = view?.actions?.find((candidate) => candidate.id === entry.subject);
+      if (view === undefined || action === undefined) {
+        throw new NovaError('E_VIEW_NOT_FOUND', `view ${entry.target} no longer offers action ${String(entry.subject)}`);
+      }
+      return { accepted: true, actionId: action.id };
+    }
+    throw new NovaError('E_AUDIT_UNKNOWN_OP', `no replay handler for audit op ${entry.op}`, { op: entry.op });
   }
 
   #streamText(view: ViewDescriptor, roles: readonly string[]): string {
@@ -466,7 +619,7 @@ export class WorkbenchService {
     }
     const events = this.#streamEvents(view, roles);
     const full = formatSseStream(events);
-    this.#recordAudit(tenant, { op: 'view.stream', target: viewId, roles, result: full });
+    this.#appendAudit(tenant, { op: 'view.stream', target: viewId, roles, result: full });
     if (options.lastEventId === undefined) return full;
     return formatSseStream(resumeFrom(events, options.lastEventId));
   }

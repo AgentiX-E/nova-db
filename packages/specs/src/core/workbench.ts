@@ -229,6 +229,7 @@ export interface WorkbenchAuditEntry {
   readonly tick: number;
   readonly op: string;
   readonly target: string;
+  readonly subject?: string;
   readonly roles: readonly string[];
   readonly digest: string;
   readonly prev: string;
@@ -256,4 +257,56 @@ export interface WorkbenchReplayResult {
   readonly applied: number;
   readonly trail: readonly ReplayTrailEntry[];
   readonly head: string;
+}
+
+/** Server-side window metadata returned when a payload array field is paged. */
+export interface WindowSpec {
+  readonly cursor: number;
+  readonly limit: number;
+  readonly total: number;
+  readonly nextCursor: number | null;
+}
+
+/** Request-context window parameters: never part of the descriptor itself. */
+export interface WindowRequest {
+  readonly field: string;
+  readonly cursor?: number;
+  readonly limit?: number;
+}
+
+/** Copy resolution report: chosen locale, direction, fallbacks and slot outcomes. */
+export interface CopyReport {
+  readonly locale: string;
+  readonly dir: 'ltr' | 'rtl';
+  readonly matched: 'exact' | 'language' | 'fallback';
+  readonly applied: readonly string[];
+  readonly untranslated: readonly string[];
+}
+
+/** Localized descriptor paired with the copy report explaining each decision. */
+export interface LocalizedViewResult {
+  readonly view: ViewDescriptor;
+  readonly copy: CopyReport;
+}
+
+/** One panel of a composed `workbench.layout` view; panels never nest layouts. */
+export interface WorkbenchLayoutPanel {
+  readonly region: string;
+  readonly weight: number;
+  readonly view: ViewDescriptor;
+}
+
+/** The single CUSTOM event a dispatched view action produces. */
+export interface ActionDispatchEvent {
+  readonly type: 'CUSTOM';
+  readonly name: 'workbench.action';
+  readonly value: JsonValue;
+}
+
+/** Outcome of `POST /workbench/actions`: one event, optional control-plane target and audit head. */
+export interface ActionDispatchResult {
+  readonly accepted: true;
+  readonly event: ActionDispatchEvent;
+  readonly forwarded?: { readonly endpoint: string; readonly method: 'POST' };
+  readonly audit?: { readonly seq: number; readonly head: string };
 }

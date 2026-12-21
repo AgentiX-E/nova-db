@@ -47,7 +47,7 @@ existing one.
 | Job | `/jobs`, `/jobs/{jobId}` | Background work with status, cancellation, and idempotency |
 | Tenant | `/tenants` and nested role, binding, quota, audit, support-grant paths | Multi-tenant administration (17 methods) and the owner of a tenant-scoped data key space |
 | Manifest | `/manifests`, `/manifests/{id}` | Frozen, directly addressable snapshot descriptors |
-| Workbench | `/workbench/*` | Server-compiled view descriptors, data-by-reference access, renderer negotiation, adapters, AG-UI SSE streams and the browser manifest |
+| Workbench | `/workbench/*` | Server-compiled and stored view descriptors, data-by-reference access, layouts, action dispatch, renderer negotiation and registration, adapters, locale copy catalogues, window pagination, AG-UI SSE streams and the browser manifest |
 
 ## 4. Response envelope
 
@@ -164,7 +164,24 @@ Errors use `application/problem+json`:
 | `E_EVENT_TYPE_UNKNOWN` | 409 | An event name has a core shape but is outside the closed core set |
 | `E_EVENT_TYPE_MALFORMED` | 409 | An event name or extension namespace is malformed |
 | `E_AUDIT_CHAIN_BROKEN` | 409 | The session audit hash chain is broken at `brokenAt` |
-| `E_REPLAY_DIVERGED` | 409 | A replayed stream digest differs from the audit log at `seq` |
+| `E_REPLAY_DIVERGED` | 409 | A replayed digest differs from the audit log at `seq` |
+| `E_AUDIT_BAD_ENTRY` | 409 | An audit entry lacks an operation or target |
+| `E_AUDIT_SEQ_GAP` | 409 | Audit sequence numbers are not dense |
+| `E_AUDIT_UNKNOWN_OP` | 409 | Replay has no handler for an audit operation |
+| `E_UI_UNKNOWN_ACTION` | 409 | The addressed view has no action with that id |
+| `E_ACTION_FORWARDING_DISABLED` | 403 | View action dispatch is disabled by `workbench.actionForwarding` |
+| `E_LAYOUT_EMPTY` | 409 | A layout body declares no panels |
+| `E_LAYOUT_NESTED` | 409 | A layout panel names another layout view |
+| `E_LAYOUT_BAD_PANEL` | 409 | A layout panel is malformed (unknown key, bad viewId, region or weight) |
+| `E_NOT_A_LAYOUT` | 409 | A layout read addressed a view whose kind is not `workbench.layout` |
+| `E_WINDOW_OUT_OF_RANGE` | 409 | A window cursor is malformed, negative or beyond the collection |
+| `E_WINDOW_LIMIT_INVALID` | 409 | A window limit is malformed or not a positive integer |
+| `E_WINDOW_FIELD_MISSING` | 409 | Window pagination omitted `field` or named a field absent from the payload |
+| `E_WINDOW_NOT_ARRAY` | 409 | The windowed payload field is not an array |
+| `E_LOCALE_UNAVAILABLE` | 409 | The requested locale is not served and no fallback is configured |
+| `E_COPY_BAD_LOCALE` | 409 | A locale tag or formatting option is malformed |
+| `E_COPY_LOCALE_REQUIRED` | 409 | Value formatting was requested without an explicit locale |
+| `E_COPY_BAD_CATALOG` | 409 | A copy catalogue entry, key shape or translation is malformed |
 | `E_RENDER_CAPABILITY_UNSATISFIED` | 409 | No candidate renderer declares a required capability in strict mode |
 | `E_RENDER_CAPABILITY_MALFORMED` | 409 | A capability name, render mode or renderer capability list is malformed |
 | `E_ACL_UNKNOWN_FIELD` | 409 | An ACL references a field that does not occur anywhere in the view payload |
@@ -481,12 +498,17 @@ when it is not supplied explicitly.
 |---|---|
 | `GET /workbench/capabilities` | Advertised contract (`novadb.workbench.view` major 1), supported majors, core capability list, offered capabilities and registered renderers |
 | `GET /workbench/renderers` | Registered renderer descriptors in deterministic priority order |
-| `POST /workbench/renderers` | Refused with `403 E_THIRD_PARTY_RENDERER_DISABLED` in this deployment |
+| `POST /workbench/renderers` | Register a third-party renderer at `workbench.rendererDefaultPriority` when `workbench.allowThirdPartyRenderers` is true; otherwise `403 E_THIRD_PARTY_RENDERER_DISABLED` |
+| `DELETE /workbench/renderers/{name}?force=true` | Remove a renderer (built-ins require `force=true`; missing names answer `409 E_NO_RENDERER`) |
 | `GET /workbench/charts/contract` | Installed nl2charts contract digests, mark count, component signatures and `presentedFrom: "server"` |
 | `POST /workbench/charts/compile` | Compile a chart from exactly one of `query` or `rowsRef`, with optional `preferredMark`, `title` and `queryRefOrder` |
 | `GET /workbench/data/{queryRef}` | Cached rows and column names for one result reference in the caller's tenant |
 | `GET /workbench/views` | List stored views (`viewId`, `kind`, optional `title`) for the caller's tenant |
-| `GET /workbench/views/{viewId}` | Read one view after renderer negotiation and ACL redaction |
+| `POST /workbench/views` | Validate and store a descriptor (`201`, `{view}`) |
+| `GET /workbench/views/{viewId}` | Read one view after ACL redaction, optional window pagination, optional locale copy and renderer negotiation |
+| `POST /workbench/layouts` | Compose existing views into a `workbench.layout` descriptor (`201`, `{viewId, kind, payload, contract}`) |
+| `GET /workbench/layouts/{layoutId}` | Read a layout with recursive panel ACL redaction and the ACL removed (`409 E_NOT_A_LAYOUT` for non-layouts) |
+| `POST /workbench/actions` | Dispatch a view action (`viewId`, `actionId`, optional object `payload`); returns the `CUSTOM` event, an optional `forwarded` target and, when audit is enabled, the audit receipt |
 | `GET /workbench/adapters` | Report the `json` and `openui` presentation adapters |
 | `POST /workbench/compile` | Adapt a stored view (`viewId`, `adapter`) into an OpenUI program or JSON descriptor |
 | `GET /workbench/ui/manifest` | Browser launch manifest derived from the renderer registry (no kind branching) |
@@ -496,7 +518,7 @@ when it is not supplied explicitly.
 | `POST /workbench/link` | Publish a typed value on a declared channel (`channel`, `value`, `viewId`, optional `epoch`) |
 | `POST /workbench/link/rebase` | Advance the session epoch, clearing published values while keeping `seq` dense |
 | `GET /workbench/audit` | Read the per-tenant hash-chained stream audit log (requires `workbench.audit.enabled`) |
-| `POST /workbench/replay` | Recompute every audited stream against live state and compare digests |
+| `POST /workbench/replay` | Recompute every audited stream and action dispatch against live state and compare digests |
 
 `POST /workbench/charts/compile` accepts a question and either a `query` request body (same
 shape as `POST /queries`) or a cached `rowsRef`; it refuses statement-shaped keys such as
@@ -511,12 +533,22 @@ reused for compilation.
 
 `GET /workbench/views/{viewId}` negotiates a renderer. The built-in registry contains
 `chart-board` (priority 10, requires payload keys `queryRef`, `alt`, `mark`, `decidedBy`,
-offers `render.a11y` and `render.window`) and `chart-server` (priority 5, requires
-`queryRef`, offers no capabilities). Query parameters `require` and `prefer` accept
+offers `render.a11y` and `render.window`), `chart-server` (priority 5, requires
+`queryRef`, offers no capabilities) and `layout-board` (priority 10, kind
+`workbench.layout`, requires `panels`, offers `render.layout` and `render.a11y`). The
+deployment's `workbench.supportedMajors` (default `[1]`) bounds the contract majors the
+registry hosts, and a contract outside that set is refused with `E_CONTRACT_MISMATCH`. Query parameters `require` and `prefer` accept
 comma-separated capability names from the closed core set `render.actions`, `render.window`,
 `render.layout` and `render.a11y`; `mode=strict` (default) refuses unsatisfied requirements
 with `409 E_RENDER_CAPABILITY_UNSATISFIED`, while `mode=degrade` returns the best candidate
-and reports `degraded.unsatisfied`. The `X-NovaDB-Roles` header carries comma-separated
+and reports `degraded.unsatisfied`. Window parameters `field`, `cursor` and `limit` slice
+one payload array without reordering and report `window: {cursor, limit, total, nextCursor}`
+(`nextCursor` is `null` on the last page); `locale` resolves an exact tag, then a same-
+language locale, then `workbench.copy.fallbackLocale`, otherwise answering
+`409 E_LOCALE_UNAVAILABLE`. Copy catalogues translate `view.title`, `view.subtitle`,
+action labels and descriptions at `viewId`, then `kind`, then `*` scope; missing entries
+are counted in `copy.untranslated` and leave the original text in place, while `copy.dir`
+reports `ltr` or `rtl` and the payload and ACL stay untouched. The `X-NovaDB-Roles` header carries comma-separated
 roles used for ACL field redaction and row scoping: role-restricted fields are removed
 recursively from the payload, rows are kept only when the row-scope column matches a value
 granted to one of the caller's roles, and `redactions: {fields, rowsRemoved}` reports what
@@ -563,6 +595,27 @@ and the roles used for redaction. `POST /workbench/replay` verifies the chain fi
 recomputes each audited stream against live views and compares digests, reporting the first
 divergence as `409 E_REPLAY_DIVERGED` with `seq`, `expected` and `actual`. Audit routes are
 hidden behind `404 E_NOT_FOUND` while the switch is off, which is the default.
+`POST /workbench/views` validates a descriptor and stores it in the per-tenant view
+store. `POST /workbench/layouts` accepts `{views: [{viewId, region, weight?}]}` and composes
+them into a `workbench.layout` descriptor whose `viewId` is derived from the composed
+payload; panels are sorted `main`, then `side`, then other regions by name (registry order
+as tie-breaker), empty layouts answer `E_LAYOUT_EMPTY`, malformed panels
+`E_LAYOUT_BAD_PANEL`, unknown views `E_VIEW_NOT_FOUND` and nested layouts
+`E_LAYOUT_NESTED`. ACL redaction on `GET /workbench/layouts/{layoutId}` and on layout view
+reads recurses into each panel and reports nested fields and removed rows; row scoping
+only filters the outer layout's own `rows` field. `POST /workbench/actions` accepts the
+closed body `{viewId, actionId, payload?}` (payload defaults to `{}`), requires the action
+to exist on the stored view (`E_UI_UNKNOWN_ACTION`), returns the single
+`{type: "CUSTOM", name: "workbench.action", value: {viewId, actionId, payload}}` event,
+and reports a `forwarded: {endpoint, method}` control-plane target for `approve`,
+`reject`, `edit` (with a string `candidateId`) and `rebind` (with a string `model`) without
+executing that call itself. When audit is enabled the dispatch appends an
+`action.dispatch` entry whose `subject` is the action id and whose receipt
+`{seq, head}` accompanies the result; replay recomputes it and answers `E_VIEW_NOT_FOUND`
+if the view or action disappeared, while an audit entry with no replay handler fails with
+`E_AUDIT_UNKNOWN_OP`. `DELETE /workbench/renderers/{name}` removes a registered renderer
+and echoes `{removed, kinds, acceptsMajors, builtin}`; built-ins need `force=true`.
+
 `GET /workbench/ui/` serves the reference browser page with a strict
 `Content-Security-Policy` (`default-src 'self'`), `X-Content-Type-Options: nosniff`,
 `Referrer-Policy: no-referrer` and `Cache-Control: no-store`. The page loads its chart
@@ -570,11 +623,15 @@ renderer from `/workbench/ui/manifest`, renders an accessible SVG figure (`role=
 with a `<title>`) and a captioned data table, and is covered by a headless Chromium +
 axe-core test asserting zero accessibility violations.
 
-Implementation limits: this slice ships only the `chart.board` browser renderer, the `json`
+Implementation limits: this slice ships the `chart.board` browser renderer, the `json`
 and `openui` adapters, and in-memory per-tenant caches, view stores, link buses and audit
-logs (no cross-restart persistence). Action execution, layout composition, locale copy
-catalogues, transcript export, official AG-UI client streams and third-party renderer
-loading remain design-only. Audit routes require `workbench.audit.enabled`.
+logs (no cross-restart persistence). Layouts are served by the registry as
+`workbench.layout` descriptors but have no browser renderer module; action dispatch returns
+forwarding targets without calling control-plane routes itself; copy catalogues are
+supplied inline through `workbench.copy.catalogs` (no external catalogue files); row
+scoping on a layout filters only the outer `rows` field, not panel rows. Transcript
+export, official AG-UI client streams and non-chart browser renderers remain design-only.
+Audit routes require `workbench.audit.enabled`.
 
 ## 8. Configuration
 
@@ -587,7 +644,8 @@ through the control plane).
 | LLM provider | `llm.provider`, `llm.baseUrl`, `llm.apiKeyRef`, `llm.model`, `llm.reasoningStyle`, `llm.timeoutMs` | startup | provider `openai-compatible`; key reference required for real calls |
 | Embeddings | `embedding.provider`, `embedding.baseUrl`, `embedding.apiKeyRef`, `embedding.model`, `embedding.dimensions`, `embedding.batchSize` | startup | provider `noop` |
 | Ontology learning | `ontology.learning.enabled`, `ontology.learning.minCount`, `ontology.learning.maxWords`, `ontology.learning.minCohesion` | startup | disabled, `1`, `3`, `0.5` |
-| Workbench session | `workbench.link.maxHops`, `workbench.link.channels`, `workbench.transports.offered`, `workbench.transports.accept`, `workbench.transports.require`, `workbench.transports.mode`, `workbench.audit.enabled` | startup | `16`, `[]`, `["sse","long-poll"]`, `[]`, `["transport.resume"]`, `"strict"`, `false` |
+| Workbench session | `workbench.link.maxHops`, `workbench.link.channels`, `workbench.transports.offered`, `workbench.transports.accept`, `workbench.transports.require`, `workbench.transports.mode`, `workbench.audit.enabled`, `workbench.actionForwarding` | startup | `16`, `[]`, `["sse","long-poll"]`, `[]`, `["transport.resume"]`, `"strict"`, `false`, `true` |
+| Workbench control plane | `workbench.copy.availableLocales`, `workbench.copy.defaultLocale`, `workbench.copy.fallbackLocale`, `workbench.copy.catalogs`, `workbench.supportedMajors`, `workbench.allowThirdPartyRenderers`, `workbench.rendererDefaultPriority` | startup | `["zh-CN"]`, `"zh-CN"`, `null`, `{}`, `[1]`, `false`, `100` |
 | Mapping and calibration | `ontology.mapping.shortlistSize`, `ontology.mapping.sync.enabled`, `ontology.mapping.sync.intervalMillis` | startup / HTTP | `8`, disabled, `60000` |
 | Transport and retries | `ai.transport.maxRetries`, `ai.transport.timeoutMs`, `ai.transport.retryBudgetMs` | startup | `8`, `60000`, `120000` |
 | Query defaults | `ontology.projection.entailment.default` | startup | `none` |

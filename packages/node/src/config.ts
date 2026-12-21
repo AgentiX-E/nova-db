@@ -13,10 +13,12 @@ import type {
   StorageConfig,
   UserConfig,
   WorkbenchConfig,
+  WorkbenchCopyConfig,
 } from '@agentix-e/novadb-specs';
 import { ConfigError } from './errors.ts';
 import { parseHbaLine } from './pg/hba.ts';
 import { deriveScramVerifier } from './pg/scram.ts';
+import { isCopyKey, isLocaleTag } from './workbench/copy.ts';
 
 const TOP_LEVEL_KEYS = new Set([
   'dataDir',
@@ -33,11 +35,21 @@ const TOP_LEVEL_KEYS = new Set([
   'federation',
   'workbench',
 ]);
-const WORKBENCH_KEYS = new Set(['link', 'transports', 'audit']);
+const WORKBENCH_KEYS = new Set([
+  'link',
+  'transports',
+  'audit',
+  'copy',
+  'supportedMajors',
+  'allowThirdPartyRenderers',
+  'rendererDefaultPriority',
+  'actionForwarding',
+]);
 const WORKBENCH_LINK_KEYS = new Set(['maxHops', 'channels']);
 const WORKBENCH_LINK_CHANNEL_KEYS = new Set(['channel', 'type']);
 const WORKBENCH_TRANSPORT_KEYS = new Set(['offered', 'accept', 'require', 'mode']);
 const WORKBENCH_AUDIT_KEYS = new Set(['enabled']);
+const WORKBENCH_COPY_KEYS = new Set(['availableLocales', 'defaultLocale', 'fallbackLocale', 'catalogs']);
 const LINK_CHANNEL_NAME = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)+$/;
 const LINK_CHANNEL_TYPES: readonly string[] = ['id', 'ids', 'filter', 'scalar'];
 const TRANSPORT_NAMES: readonly string[] = ['sse', 'long-poll', 'websocket'];
@@ -430,6 +442,91 @@ function parseLinkChannels(value: unknown): readonly LinkChannelDeclaration[] {
   return Object.freeze(channels);
 }
 
+function parseCopy(value: unknown): WorkbenchCopyConfig {
+  const raw = value === undefined ? {} : expectObject(value, 'workbench.copy', WORKBENCH_COPY_KEYS);
+  const availableRaw = raw.availableLocales ?? ['zh-CN'];
+  if (!Array.isArray(availableRaw) || availableRaw.length === 0) {
+    throw new ConfigError('workbench.copy.availableLocales', 'must be a non-empty array of locale tags');
+  }
+  const availableSeen = new Set<string>();
+  const availableLocales: string[] = [];
+  availableRaw.forEach((entry, index) => {
+    if (typeof entry !== 'string' || !isLocaleTag(entry)) {
+      throw new ConfigError(`workbench.copy.availableLocales[${index}]`, 'must be a valid locale tag');
+    }
+    const lower = entry.toLowerCase();
+    if (availableSeen.has(lower)) {
+      throw new ConfigError(`workbench.copy.availableLocales[${index}]`, `duplicate locale ${entry}`);
+    }
+    availableSeen.add(lower);
+    availableLocales.push(entry);
+  });
+  const defaultLocale = raw.defaultLocale ?? 'zh-CN';
+  if (
+    typeof defaultLocale !== 'string' ||
+    !availableLocales.some((locale) => locale.toLowerCase() === String(defaultLocale).toLowerCase())
+  ) {
+    throw new ConfigError('workbench.copy.defaultLocale', 'must be listed in workbench.copy.availableLocales');
+  }
+  const fallbackRaw = raw.fallbackLocale ?? null;
+  let fallbackLocale: string | null = null;
+  if (fallbackRaw !== null) {
+    if (
+      typeof fallbackRaw !== 'string' ||
+      !availableLocales.some((locale) => locale.toLowerCase() === String(fallbackRaw).toLowerCase())
+    ) {
+      throw new ConfigError('workbench.copy.fallbackLocale', 'must be null or listed in workbench.copy.availableLocales');
+    }
+    fallbackLocale = fallbackRaw;
+  }
+  const catalogsRaw = raw.catalogs ?? {};
+  if (!isRecord(catalogsRaw)) {
+    throw new ConfigError('workbench.copy.catalogs', 'must be an object keyed by locale tag');
+  }
+  const catalogs: Record<string, Readonly<Record<string, string>>> = {};
+  for (const [locale, entries] of Object.entries(catalogsRaw)) {
+    if (!isLocaleTag(locale)) {
+      throw new ConfigError(`workbench.copy.catalogs.${locale}`, 'locale key must be a valid tag');
+    }
+    if (!availableSeen.has(locale.toLowerCase())) {
+      throw new ConfigError(`workbench.copy.catalogs.${locale}`, 'catalogue locale is not in workbench.copy.availableLocales');
+    }
+    if (!isRecord(entries)) {
+      throw new ConfigError(`workbench.copy.catalogs.${locale}`, 'must be an object of catalogue entries');
+    }
+    const copy: Record<string, string> = {};
+    for (const [key, translation] of Object.entries(entries)) {
+      if (!isCopyKey(key)) {
+        throw new ConfigError(`workbench.copy.catalogs.${locale}`, `catalogue key ${key} is malformed`);
+      }
+      if (typeof translation !== 'string' || translation.length === 0) {
+        throw new ConfigError(`workbench.copy.catalogs.${locale}`, `translation for ${key} must be a non-empty string`);
+      }
+      copy[key] = translation;
+    }
+    catalogs[locale] = Object.freeze(copy);
+  }
+  return Object.freeze({
+    availableLocales: Object.freeze(availableLocales),
+    defaultLocale,
+    fallbackLocale,
+    catalogs: Object.freeze(catalogs),
+  });
+}
+
+function parseSupportedMajors(value: unknown): readonly number[] {
+  if (value === undefined) return Object.freeze([1]);
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.some((entry) => typeof entry !== 'number' || !Number.isInteger(entry) || entry < 1) ||
+    new Set(value).size !== value.length
+  ) {
+    throw new ConfigError('workbench.supportedMajors', 'must be a non-empty set of unique positive integers');
+  }
+  return Object.freeze([...(value as number[])].sort((left, right) => left - right));
+}
+
 function parseWorkbench(value: unknown): WorkbenchConfig {
   const raw = value === undefined ? {} : expectObject(value, 'workbench', WORKBENCH_KEYS);
   const linkRaw = raw.link === undefined ? {} : expectObject(raw.link, 'workbench.link', WORKBENCH_LINK_KEYS);
@@ -473,10 +570,29 @@ function parseWorkbench(value: unknown): WorkbenchConfig {
   if (typeof enabled !== 'boolean') {
     throw new ConfigError('workbench.audit.enabled', 'must be a boolean');
   }
+  const copy = parseCopy(raw.copy);
+  const supportedMajors = parseSupportedMajors(raw.supportedMajors);
+  const allowThirdPartyRenderers = raw.allowThirdPartyRenderers ?? false;
+  if (typeof allowThirdPartyRenderers !== 'boolean') {
+    throw new ConfigError('workbench.allowThirdPartyRenderers', 'must be a boolean');
+  }
+  const rendererDefaultPriority =
+    raw.rendererDefaultPriority === undefined
+      ? 100
+      : expectInteger(raw.rendererDefaultPriority, 'workbench.rendererDefaultPriority', 0, 10_000);
+  const actionForwarding = raw.actionForwarding ?? true;
+  if (typeof actionForwarding !== 'boolean') {
+    throw new ConfigError('workbench.actionForwarding', 'must be a boolean');
+  }
   return Object.freeze({
     link: Object.freeze({ maxHops, channels }),
     transports: Object.freeze({ offered, accept, require: required, mode: mode as 'strict' | 'degrade' }),
     audit: Object.freeze({ enabled }),
+    copy,
+    supportedMajors,
+    allowThirdPartyRenderers,
+    rendererDefaultPriority,
+    actionForwarding,
   });
 }
 

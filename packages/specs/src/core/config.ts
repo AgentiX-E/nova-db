@@ -103,11 +103,24 @@ export interface WorkbenchAuditConfig {
   readonly enabled: boolean;
 }
 
-/** Workbench session-layer configuration (links, transports, audit). */
+/** Copy catalogue and locale resolution configuration. */
+export interface WorkbenchCopyConfig {
+  readonly availableLocales: readonly string[];
+  readonly defaultLocale: string;
+  readonly fallbackLocale: string | null;
+  readonly catalogs: Readonly<Record<string, Readonly<Record<string, string>>>>;
+}
+
+/** Workbench session-layer configuration (links, transports, audit, copy, renderers). */
 export interface WorkbenchConfig {
   readonly link: WorkbenchLinkConfig;
   readonly transports: WorkbenchTransportConfig;
   readonly audit: WorkbenchAuditConfig;
+  readonly copy: WorkbenchCopyConfig;
+  readonly supportedMajors: readonly number[];
+  readonly allowThirdPartyRenderers: boolean;
+  readonly rendererDefaultPriority: number;
+  readonly actionForwarding: boolean;
 }
 
 /** Frozen, validated startup configuration (the only required field is dataDir). */

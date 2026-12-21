@@ -31,6 +31,7 @@ import {
 import { Router } from './router.ts';
 import { loadUiAsset, UI_SECURITY_HEADERS } from '../workbench/assets.ts';
 import { WorkbenchService } from '../workbench/service.ts';
+import { parseWindowQuery } from '../workbench/window.ts';
 
 const CAPABILITIES: readonly string[] = [
   'tables',
@@ -438,6 +439,11 @@ export function createNovaServer(config: UserConfig): NovaServer {
     linkChannels: config.workbench.link.channels,
     transports: config.workbench.transports,
     auditEnabled: config.workbench.audit.enabled,
+    supportedMajors: config.workbench.supportedMajors,
+    allowThirdPartyRenderers: config.workbench.allowThirdPartyRenderers,
+    rendererDefaultPriority: config.workbench.rendererDefaultPriority,
+    actionForwarding: config.workbench.actionForwarding,
+    copy: config.workbench.copy,
   });
   let rateWindow = -1;
   const rateCounts = new Map<string, number>();
@@ -1164,8 +1170,26 @@ export function createNovaServer(config: UserConfig): NovaServer {
     applied: engine.lsn,
   }));
 
-  router.add('POST', '/workbench/renderers', () => {
-    throw new NovaError('E_THIRD_PARTY_RENDERER_DISABLED', 'third-party renderer registration is disabled in this deployment');
+  router.add('POST', '/workbench/renderers', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return {
+      status: 201,
+      results: workbench.registerRenderer(ctx.body),
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('DELETE', '/workbench/renderers/:name', (params, ctx) => {
+    checkQueryKeys(ctx.url, new Set(['force']));
+    const forceRaw = ctx.url.searchParams.get('force');
+    if (forceRaw !== null && forceRaw !== 'true' && forceRaw !== 'false') {
+      throw new NovaError('E_VIEW_BAD_INPUT', "force must be 'true' or 'false'");
+    }
+    return {
+      status: 200,
+      results: workbench.removeRenderer(params.name!, forceRaw === 'true'),
+      applied: engine.lsn,
+    };
   });
 
   router.add('GET', '/workbench/charts/contract', () => ({
@@ -1201,8 +1225,17 @@ export function createNovaServer(config: UserConfig): NovaServer {
     };
   });
 
+  router.add('POST', '/workbench/views', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return {
+      status: 201,
+      results: { view: workbench.storeDescriptor(ctx.tenant, ctx.body) },
+      applied: engine.lsn,
+    };
+  });
+
   router.add('GET', '/workbench/views/:viewId', (params, ctx) => {
-    checkQueryKeys(ctx.url, new Set(['require', 'prefer', 'mode']));
+    checkQueryKeys(ctx.url, new Set(['require', 'prefer', 'mode', 'field', 'cursor', 'limit', 'locale']));
     const required = parseCapabilityParam(ctx.url, 'require');
     const preferred = parseCapabilityParam(ctx.url, 'prefer');
     const mode = ctx.url.searchParams.get('mode');
@@ -1210,6 +1243,8 @@ export function createNovaServer(config: UserConfig): NovaServer {
       throw new NovaError('E_RENDER_CAPABILITY_MALFORMED', "mode must be 'strict' or 'degrade'");
     }
     const roles = parseRolesHeader(ctx.headers);
+    const window = parseWindowQuery((name) => ctx.url.searchParams.get(name));
+    const locale = ctx.url.searchParams.get('locale');
     return {
       status: 200,
       results: workbench.getView(
@@ -1221,6 +1256,10 @@ export function createNovaServer(config: UserConfig): NovaServer {
           ...(mode === null ? {} : { mode }),
         },
         roles,
+        {
+          ...(window === undefined ? {} : { window }),
+          ...(locale === null ? {} : { locale }),
+        },
       ),
       applied: engine.lsn,
     };
@@ -1237,6 +1276,33 @@ export function createNovaServer(config: UserConfig): NovaServer {
     results: workbench.compileView(ctx.tenant, ctx.body),
     applied: engine.lsn,
   }));
+
+  router.add('POST', '/workbench/layouts', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return {
+      status: 201,
+      results: workbench.createLayout(ctx.tenant, ctx.body),
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('GET', '/workbench/layouts/:layoutId', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return {
+      status: 200,
+      results: workbench.getLayout(ctx.tenant, params.layoutId!, parseRolesHeader(ctx.headers)),
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('POST', '/workbench/actions', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return {
+      status: 200,
+      results: workbench.dispatchAction(ctx.tenant, ctx.body, parseRolesHeader(ctx.headers)),
+      applied: engine.lsn,
+    };
+  });
 
   router.add('GET', '/workbench/ui/manifest', () => ({
     status: 200,

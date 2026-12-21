@@ -338,7 +338,7 @@ test('renderer registry registers, lists, removes and negotiates deterministical
   assert.throws(() => validateCapabilityNames(['renderWindow'], 'x'), { code: 'E_RENDER_CAPABILITY_MALFORMED' });
 
   const registry = createRendererRegistry();
-  assert.deepEqual(registry.list().map((entry) => entry.name), ['chart-board', 'chart-server']);
+  assert.deepEqual(registry.list().map((entry) => entry.name), ['chart-board', 'layout-board', 'chart-server']);
   assert.deepEqual(registry.supportedMajors, [1]);
   assert.equal(registry.get('chart-board')?.builtin, true);
   assert.equal(registry.get('missing'), undefined);
@@ -656,7 +656,7 @@ test('UI manifest derives entries from renderers and validates modules, exports 
   assert.equal(manifest.renderers[0]?.module, '/workbench/ui/renderers.mjs');
   assert.equal(manifest.renderers[0]?.export, 'renderChartBoard');
   assert.deepEqual(manifest.renderers[0]?.requires, []);
-  assert.deepEqual(manifest.omitted, ['chart-server']);
+  assert.deepEqual(manifest.omitted, ['layout-board', 'chart-server']);
   assert.deepEqual(manifest.importMap, { imports: {}, nonShareable: [] });
   assert.deepEqual(manifest.shared, []);
 
@@ -738,11 +738,11 @@ test('workbench service compiles, stores, caches, decrypts refs and streams dete
     const capabilities = service.capabilities();
     assert.equal(capabilities.contract.name, 'novadb.workbench.view');
     assert.deepEqual(capabilities.supportedMajors, [1]);
-    assert.deepEqual(capabilities.offered, ['render.a11y', 'render.window']);
-    assert.equal(capabilities.renderers.length, 2);
+    assert.deepEqual(capabilities.offered, ['render.a11y', 'render.layout', 'render.window']);
+    assert.equal(capabilities.renderers.length, 3);
     assert.deepEqual(service.adapters().map((adapter) => adapter.name), ['json', 'openui']);
     assert.equal(service.manifest().renderers.length, 1);
-    assert.equal(service.renderers().length, 2);
+    assert.equal(service.renderers().length, 3);
     service.chartContract();
 
     const query = { lang: 'sql', tables: ['sales'], text: 'SELECT region, revenue FROM sales' };
