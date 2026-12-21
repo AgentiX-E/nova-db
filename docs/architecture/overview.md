@@ -220,6 +220,29 @@ connection after the fatal response. Every rejection reports `engineWriteDelta =
   without `SSLRequest`, `COPY ... FROM`, table or binary `COPY`, `SET TRANSACTION SNAPSHOT`
   and non-`READ COMMITTED` isolation levels remain unimplemented and are refused explicitly.
 
+### 3.7 Workbench rendering path
+
+Workbench is a read-only presentation projection over the same query kernel, not a second
+write path. `POST /workbench/charts/compile` accepts exactly one of a read-only `query`
+request or a cached `rowsRef`, refuses statement-shaped input keys before execution, and
+compiles rows through the npm-installed `@agentix-e/nl2charts-openui` kernel so the mark is
+decided by the server. The resulting `chart.board` view descriptor carries only a `queryRef`,
+an alt text, the chosen mark, the decision authority and whether a preferred mark was
+adopted; rows live in a bounded per-tenant LRU cache served by
+`GET /workbench/data/{queryRef}` and are never embedded in a descriptor.
+
+Descriptors use a closed key set, JSON-only payloads that reject backend field names at any
+depth, content-derived view ids, and an optional ACL that is applied on read and removed from
+the response. Rendering is negotiated through a deterministic `RendererRegistry`:
+candidates are filtered by kind, contract major, required payload keys and capability
+requirements (`require`, `prefer`, `strict` or `degrade`), and refusals name the exact
+mismatch. A view read produces a full descriptor with redaction counts; a stream read emits
+dense-sequence AG-UI events over Server-Sent Events with no wall-clock fields, so identical
+views serialise byte-identically. The browser asset surface is a registry-derived manifest
+plus static modules under `/workbench/ui/` delivered with a strict CSP; the reference page
+renders an SVG figure and an accessible data table, and third-party renderer registration is
+refused in this deployment.
+
 ## 4. Data model
 
 Five user-facing concepts cover the entire API:

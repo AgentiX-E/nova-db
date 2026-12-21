@@ -2,7 +2,7 @@
   "name": "nova-db",
   "version": "0.1.0",
   "private": true,
-  "description": "NovaDB \u2014 unified data and agent platform built on a single committed log",
+  "description": "NovaDB — unified data and agent platform built on a single committed log",
   "license": "Apache-2.0",
   "type": "module",
   "packageManager": "pnpm@12.16.1",
@@ -22,6 +22,8 @@
   "devDependencies": {
     "@types/node": "^22.10.0",
     "c8": "^12.0.0",
-    "typescript": "^5.7.2"
+    "typescript": "^5.7.2",
+    "axe-core": "4.14.1",
+    "playwright-core": "1.66.1"
   }
 }

@@ -22,6 +22,7 @@ are deliberately kept out of this one.
 | Multi-cluster federation runtime | `packages/node/src/cluster/federation*.ts` implements immutable reference envelopes, durable per-peer outboxes, idempotent mirror inbox ledgers, Merkle-bucket anti-entropy repair, quota and allow-list admission, authenticated cross-DC control routes and read-only mirrors; exercised by in-process, supervisor and independent two-process home/mirror E2E tests |
 | Query algebra slice | `POST /queries` implements the SQL/Cypher subset plus a read-only SPARQL 1.1 query profile (BGP, OPTIONAL, UNION, FILTER, BIND with typed value expressions and SPARQL built-ins plus `STRDT`, `STRLANG`, `STRSTARTS`, `STRENDS`, `CONTAINS`, `STRBEFORE`, `STRAFTER`, `SUBSTR`, `REPLACE`, `ENCODE_FOR_URI`, `LANGMATCHES`, `SAMETERM`, `ISNUMERIC`, `ABS`, `CEIL`, `FLOOR`, `ROUND`, inline VALUES data blocks with UNDEF and trailing VALUES clauses, MINUS, aggregates `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`GROUP_CONCAT`/`SAMPLE` with `DISTINCT` arguments and typed value-expression arguments, expression projections `(expr AS ?v)`, `GROUP BY` variables and expressions, `HAVING`, forward, inverse and negated property paths, subqueries, DISTINCT/REDUCED, ORDER BY, LIMIT/OFFSET slices, IN/NOT IN, EXISTS/NOT EXISTS, predicate/object lists, `@lang` tags, BASE resolution, ASK, CONSTRUCT graph templates, DESCRIBE IRI/variable/wildcard graph results, and live `SERVICE` / `SERVICE SILENT` federation; group-scoped `FILTER` evaluation, independent `UNION`/nested-group joins, exact scaled-decimal `SUM` and `AVG`, and multiset-preserving property paths are covered by local regressions and a pinned W3C SPARQL 1.1 harness run), four-metric local vector `nearest` search, durable tenant-scoped `ONTOLOGY_LOAD` with N-Triples and Turtle 1.1 (`ttl`) parsing and WAL replay, and bounded runtime ontology assessment (`rdfs`, `owl2rl`, `owl2el` profiles, disjointness detection, closed SHACL-style node shapes); tested by real HTTP/WAL/remote-endpoint tests with four-dimension coverage ≥95% per source file. `SERVICE` fetches run under a `federation` allowlist with `authToken`, `timeoutMs`, `quotaPerMinute` and `maxPathNodes` admission, require an ETag snapshot anchor, return frozen anchors with `federated: true` and `verdict: UNVERIFIED`, and rewrite `SERVICE SILENT` failures to `FEDERATED_SILENT_REJECTED`; variable service endpoints, `FROM`/`GRAPH`, blank-node query/template patterns, expressions inside CONSTRUCT templates and SPARQL Update are not implemented |
 | Ontology assessment | `lang: "assess"` runs deterministic closure for the three runtime profiles, disjointness and closed shapes, and refuses online (`owl2dl`) and frozen (`owl2dl-frozen`) DL reasoning by name |
+| Workbench and browser axis | `packages/node/src/workbench` and `packages/node/ui/workbench` implement the first Workbench slice: closed-key `ViewDescriptor` validation with JSON-only payloads that reject backend field names at any depth, SHA-256 derived view ids, ACL field redaction and fail-closed row scoping (`applyViewAcl`), a deterministic `RendererRegistry` with capability negotiation (`require`, `prefer`, `strict`/`degrade`) over the built-in `chart-board` and `chart-server` renderers, dense-sequence AG-UI events and SSE framing, server-compiled `chart.board` descriptors through the npm-installed `@agentix-e/nl2charts-core`, `-chart`, `-openui` and `-spec` packages (1.0.0), data-by-reference (`queryRef` payloads plus `GET /workbench/data/{queryRef}`), bounded per-tenant LRU result and view stores, `json`/`openui` adapters, a registry-derived UI manifest and CSP-protected reference browser assets (`/workbench/ui/`) exercised by a headless Chromium and axe-core test with zero accessibility violations. Third-party renderer registration is refused with `403 E_THIRD_PARTY_RENDERER_DISABLED`; action execution, linking, layout, replay, audit-chain export and non-chart browser renderers are not implemented |
 | PostgreSQL wire read-only surface | `packages/node/src/pg` and the `pg` configuration block add a dedicated listener speaking PostgreSQL protocol v3.0: startup negotiation (`SSLRequest` upgraded in place to TLS 1.3 with ALPN `postgresql`, `GSSENCRequest` answered `N`), `trust`, `SCRAM-SHA-256`, `SCRAM-SHA-256-PLUS` with `tls-server-end-point` (RFC 5929) and `tls-exporter` (RFC 9266) channel binding plus GS2 downgrade protection, `cert` client-certificate authentication, `pg.requireTls`, first-match `pg_hba` rules with IPv4/IPv6 CIDR, `!` negation and `channel_binding=disable|prefer|require`, simple and extended query framing, read-only transaction blocks (`BEGIN`/`START TRANSACTION`/`COMMIT`/`END`/`ROLLBACK`/`ABORT`), savepoints (`SAVEPOINT`/`RELEASE`/`ROLLBACK TO SAVEPOINT`, `3B001`, `25P01`) and `SET TRANSACTION`/`SET SESSION CHARACTERISTICS AS TRANSACTION`, with `ReadyForQuery` status `I`/`T`/`E`, `25P02` failed-transaction refusals and PostgreSQL warnings `25001`/`25P01`, session variables and hint comments mapped onto `POST /queries`, SQLSTATE refusals for writes and unsupported statements, `COPY (query) TO STDOUT` streaming (`text` and `csv` formats with `HEADER`, `DELIMITER`, `NULL`, `QUOTE` and `ESCAPE` options, real `CopyOutResponse`/`CopyData`/`CopyDone` framing and `COPY n` tags), `CancelRequest` and the five-key envelope projected into a `NoticeResponse` (`M=novadb.envelope`). Interoperability is exercised with real `psql` 16 (`verify-full`, `channel_binding=require`, `cert`, extended `\bind`, multi-statement transaction scripts and `\copy`). `OAUTHBEARER`, delegated `pg_hba` methods, `clientcert`/`map`/`include` options, direct TLS without `SSLRequest`, `COPY ... FROM`, `COPY <table>`, binary `COPY` and `SET TRANSACTION SNAPSHOT` are not yet implemented |
 | Public release | **Not yet published** — no npm packages, Docker images, or Helm charts are released, and none are supported |
 | SOTA claims | **None.** No public benchmark claim is made until the protocol in [docs/benchmarks/evaluation-protocol.md](docs/benchmarks/evaluation-protocol.md) has been executed in CI with published evidence |
@@ -40,11 +41,14 @@ pnpm run verify
 pnpm run start -- --data-dir ./nova-data --port 8080
 ```
 
-`@agentix-e/db-node@3.0.0` is installed directly from the npm registry as a normal
-dependency; `upstream.lock.json` pins the package version and the lockfile integrity slot.
-NovaDB uses the upstream canonical JSON, SHA-256 chain digest, audit genesis, monotonic clock,
-tenancy vocabulary and durable file-sync primitives directly. No upstream source is vendored
-or linked from a local checkout.
+`@agentix-e/db-node@3.0.0` and the four `@agentix-e/nl2charts-{core,chart,openui,spec}@1.0.0`
+packages are installed directly from the npm registry as normal dependencies;
+`upstream.lock.json` pins the `db-node` version and the lockfile integrity slot, and
+`pnpm-lock.yaml` records the integrity of every npm package. NovaDB uses the upstream
+canonical JSON, SHA-256 chain digest, audit genesis, monotonic clock, tenancy vocabulary and
+durable file-sync primitives directly, and compiles charts through the published
+`@agentix-e/nl2charts-openui` kernel instead of a vendored copy. No upstream source is
+vendored or linked from a local checkout.
 
 Create a table, write an item and read it back:
 
@@ -72,6 +76,8 @@ packages/
   node/         @agentix-e/novadb-node    config, envelope, WAL, engine, HTTP gateway, CLI
                 src/cluster/              Multi-Raft groups, TCP transport, KV state machine, federation
                 src/pg/                   PostgreSQL wire v3.0 read-only listener
+                src/workbench/            view descriptors, ACL redaction, renderer negotiation, AG-UI, charts
+                ui/workbench/             CSP-protected reference browser page and chart renderer module
                 bin/novadb-cluster.ts     multi-group cluster process CLI
 scripts/        lint and per-file coverage gate
 upstream.lock.json  @agentix-e/db-node npm version and lockfile integrity pin
@@ -123,6 +129,24 @@ can be upgraded in place from `SSLRequest` to TLS 1.3 (ALPN `postgresql`) and au
 with `trust`, `SCRAM-SHA-256`, `SCRAM-SHA-256-PLUS` channel binding (`tls-server-end-point`
 or `tls-exporter`) or `cert` client certificates; `pg.requireTls` rejects plaintext sessions
 before any user or database check.
+
+The Workbench gateway turns a read-only SQL result into a server-decided view descriptor.
+`POST /workbench/charts/compile` accepts exactly one of `query` or `rowsRef`, refuses
+statement-shaped input keys such as `sql` or `statement` before execution, compiles the rows
+through the installed `@agentix-e/nl2charts-openui` chart kernel, and returns a
+`chart.board` descriptor whose payload carries only `{queryRef, alt, mark, decidedBy,
+preferredMarkAdopted}` — never rows or values. Rows are served separately by reference from
+a bounded per-tenant LRU cache through `GET /workbench/data/{queryRef}`; `GET
+/workbench/views/{viewId}` negotiates the renderer (`require`, `prefer`, `mode=strict|degrade`)
+and applies ACL redaction, `POST /workbench/compile` adapts a view to `json` or `openui`,
+and `GET /workbench/stream?viewId=` emits dense-sequence AG-UI events as Server-Sent
+Events. `GET /workbench/capabilities` reports the supported contract major and combined
+renderer capabilities, and `GET /workbench/charts/contract` reports the installed chart
+contract digests (`aeedf9e7`, `8184e0b1`, `f9ef6df8`, `c7cc4cb4`) so drift fails closed
+with `E_VIEW_CONTRACT_DRIFT` when a pinned digest is configured. The browser page at
+`/workbench/ui/` is served with a strict CSP and `nosniff`/`no-referrer` headers, loads its
+renderer module through the no-kind-branch manifest at `/workbench/ui/manifest`, and renders
+an accessible SVG figure plus a captioned data table.
 
 Two or more clusters federate through `FederationRuntime`. A home cluster records every
 committed entry as an immutable content-addressed envelope in a durable per-peer outbox and

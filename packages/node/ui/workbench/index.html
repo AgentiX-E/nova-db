@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>NovaDB Workbench</title>
+    <link rel="stylesheet" href="/workbench/ui/style.css">
+  </head>
+  <body>
+    <main id="app">
+      <header>
+        <h1>NovaDB Workbench</h1>
+        <p class="lede">Describe the question, run a read-only query, and the server compiles the view.</p>
+      </header>
+      <form id="workbench-form" novalidate>
+        <div class="field">
+          <label for="question">Question</label>
+          <input id="question" name="question" type="text" value="Revenue by region" required>
+        </div>
+        <div class="field">
+          <label for="tables">Tables (comma-separated)</label>
+          <input id="tables" name="tables" type="text" value="sales" required>
+        </div>
+        <div class="field">
+          <label for="query">Read-only SQL query</label>
+          <textarea id="query" name="query" rows="4" spellcheck="false" required>SELECT region, revenue FROM sales</textarea>
+        </div>
+        <div class="field">
+          <label for="tenant">Tenant</label>
+          <input id="tenant" name="tenant" type="text" value="default">
+        </div>
+        <button type="submit">Run</button>
+      </form>
+      <p id="status" role="status" aria-live="polite" data-state="idle">Ready</p>
+      <div id="error" role="alert" hidden></div>
+      <section id="result" aria-label="Rendered view" hidden></section>
+    </main>
+    <script type="module" src="/workbench/ui/app.mjs"></script>
+  </body>
+</html>

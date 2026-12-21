@@ -102,6 +102,19 @@ export type {
   TenantState,
 } from './core/tenancy.ts';
 export type {
+  AgUiEvent,
+  RenderDecision,
+  RenderRequirements,
+  RendererDescriptor,
+  SharedDependency,
+  UiManifest,
+  UiManifestRenderer,
+  ViewAcl,
+  ViewAction,
+  ViewDescriptor,
+  WorkbenchContract,
+} from './core/workbench.ts';
+export type {
   AnalyticsPolicy,
   BatchMutation,
   BatchWriteResult,

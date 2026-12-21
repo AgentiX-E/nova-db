@@ -374,6 +374,42 @@ curl -s -X POST http://127.0.0.1:8080/queries \
 `503 DL_CLASSIFICATION_PENDING` until offline classification ships. Pass `manifestId` to pin
 an archive snapshot (`snapshot: "ARCHIVE_SNAPSHOT"`).
 
+## Workbench browser surface
+
+The Workbench gateway compiles a read-only query into a server-decided `chart.board`
+descriptor whose payload carries a `queryRef` instead of rows; rows are fetched separately by
+reference. The reference browser page is served at `http://127.0.0.1:8080/workbench/ui/`.
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/tables \
+  -H 'content-type: application/json' \
+  -d '{"tableName":"sales","key":{"partitionKey":"region"}}'
+curl -s -X PUT http://127.0.0.1:8080/tables/sales/items/East \
+  -H 'content-type: application/json' -d '{"region":"East","revenue":120}'
+curl -s -X PUT http://127.0.0.1:8080/tables/sales/items/West \
+  -H 'content-type: application/json' -d '{"region":"West","revenue":80}'
+
+curl -s -X POST http://127.0.0.1:8080/workbench/charts/compile \
+  -H 'content-type: application/json' \
+  -d '{"question":"Revenue by region","query":{"lang":"sql","tables":["sales"],"text":"SELECT region, revenue FROM sales"}}'
+# -> results: { view: { viewId, kind: "chart.board", payload: { queryRef, alt, mark, decidedBy, preferredMarkAdopted } }, numericProps: 0 }
+
+curl -s http://127.0.0.1:8080/workbench/views
+curl -s 'http://127.0.0.1:8080/workbench/data/<queryRef>'
+curl -s 'http://127.0.0.1:8080/workbench/views/<viewId>?require=render.a11y'
+curl -s -X POST http://127.0.0.1:8080/workbench/compile \
+  -H 'content-type: application/json' -d '{"viewId":"<viewId>","adapter":"openui"}'
+curl -s 'http://127.0.0.1:8080/workbench/stream?viewId=<viewId>'
+```
+
+Open `http://127.0.0.1:8080/workbench/ui/` after creating the `sales` table and items above,
+then submit the form to see the accessible SVG chart and data table rendered from the
+server-compiled descriptor. Static browser assets are served with a strict
+`Content-Security-Policy`; `/workbench/ui/manifest` reports the registry-derived renderer
+module. `POST /workbench/renderers` answers `403 E_THIRD_PARTY_RENDERER_DISABLED` in this
+deployment, and the installed chart contract is inspectable at
+`GET /workbench/charts/contract`.
+
 ## Read-only PostgreSQL wire surface
 
 The `pg` configuration block enables a PostgreSQL protocol v3.0 listener on its own port.

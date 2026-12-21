@@ -80,6 +80,36 @@ export type NovaErrorCode =
   | 'ONTOLOGY_CLOSURE_BUDGET_EXCEEDED'
   | 'ONTOLOGY_POISON_GRAPH'
   | 'DL_CLASSIFICATION_PENDING'
+  | 'E_BAD_DESCRIPTOR'
+  | 'E_BAD_KIND'
+  | 'E_UNSUPPORTED_ACTION'
+  | 'E_CONTRACT_MISMATCH'
+  | 'E_CONTRACT_MAJOR_UNHOSTED'
+  | 'E_CONTRACT_MAJOR_MALFORMED'
+  | 'E_RENDERER_DUPLICATE'
+  | 'E_BUILTIN_RENDERER_IMMUTABLE'
+  | 'E_NO_RENDERER'
+  | 'E_DESCRIPTOR_SCHEMA_MISMATCH'
+  | 'E_RENDER_CAPABILITY_UNSATISFIED'
+  | 'E_RENDER_CAPABILITY_MALFORMED'
+  | 'E_ACL_UNKNOWN_FIELD'
+  | 'E_ACL_BAD_SHAPE'
+  | 'E_UI_BAD_MODULE'
+  | 'E_UI_BAD_EXPORT'
+  | 'E_UI_NO_RENDERER'
+  | 'E_UI_UNDECLARED_SHARED_DEP'
+  | 'E_THIRD_PARTY_RENDERER_DISABLED'
+  | 'E_ADAPTER_UNSUPPORTED'
+  | 'E_VIEW_GUARD_REJECTED'
+  | 'E_VIEW_BAD_INPUT'
+  | 'E_VIEW_EMPTY_RESULT'
+  | 'E_VIEW_NOT_SUPPORTED'
+  | 'E_VIEW_LIMIT_EXCEEDED'
+  | 'E_VIEW_TIMEOUT'
+  | 'E_VIEW_BACKEND_UNAVAILABLE'
+  | 'E_VIEW_PRESENTATION_FAILED'
+  | 'E_VIEW_UNMAPPED'
+  | 'E_VIEW_CONTRACT_DRIFT'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -260,6 +290,36 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
     title: 'DL_CLASSIFICATION_PENDING',
     retryable: true,
   },
+  E_BAD_DESCRIPTOR: { status: 409, title: 'View descriptor is malformed', retryable: false },
+  E_BAD_KIND: { status: 409, title: 'View kind is malformed', retryable: false },
+  E_UNSUPPORTED_ACTION: { status: 409, title: 'View action is unsupported', retryable: false },
+  E_CONTRACT_MISMATCH: { status: 409, title: 'Contract major is not served by this deployment', retryable: false },
+  E_CONTRACT_MAJOR_UNHOSTED: { status: 409, title: 'No renderer accepts this contract major', retryable: false },
+  E_CONTRACT_MAJOR_MALFORMED: { status: 409, title: 'Contract major set is malformed', retryable: false },
+  E_RENDERER_DUPLICATE: { status: 409, title: 'Renderer name is already registered', retryable: false },
+  E_BUILTIN_RENDERER_IMMUTABLE: { status: 409, title: 'Built-in renderer cannot be removed without force', retryable: false },
+  E_NO_RENDERER: { status: 409, title: 'No renderer matches the view', retryable: false },
+  E_DESCRIPTOR_SCHEMA_MISMATCH: { status: 409, title: 'Renderer cannot accept this payload shape', retryable: false },
+  E_RENDER_CAPABILITY_UNSATISFIED: { status: 409, title: 'No renderer satisfies the required capabilities', retryable: false },
+  E_RENDER_CAPABILITY_MALFORMED: { status: 409, title: 'Render capability or mode is malformed', retryable: false },
+  E_ACL_UNKNOWN_FIELD: { status: 409, title: 'ACL references a field absent from the payload', retryable: false },
+  E_ACL_BAD_SHAPE: { status: 409, title: 'ACL shape is malformed', retryable: false },
+  E_UI_BAD_MODULE: { status: 409, title: 'Renderer module must be a same-origin absolute path', retryable: false },
+  E_UI_BAD_EXPORT: { status: 409, title: 'Renderer export must be an identifier', retryable: false },
+  E_UI_NO_RENDERER: { status: 409, title: 'No browser renderer covers this kind', retryable: false },
+  E_UI_UNDECLARED_SHARED_DEP: { status: 409, title: 'Renderer requires an undeclared shared dependency', retryable: false },
+  E_THIRD_PARTY_RENDERER_DISABLED: { status: 403, title: 'Third-party renderer registration is disabled', retryable: false },
+  E_ADAPTER_UNSUPPORTED: { status: 409, title: 'Presentation adapter does not support this view', retryable: false },
+  E_VIEW_GUARD_REJECTED: { status: 422, title: 'View request was refused by the presentation guard', retryable: false },
+  E_VIEW_BAD_INPUT: { status: 422, title: 'View request input is malformed', retryable: false },
+  E_VIEW_EMPTY_RESULT: { status: 422, title: 'Result set is empty', retryable: false },
+  E_VIEW_NOT_SUPPORTED: { status: 422, title: 'No mark can draw this result set', retryable: false },
+  E_VIEW_LIMIT_EXCEEDED: { status: 413, title: 'View result exceeds the configured row limit', retryable: false },
+  E_VIEW_TIMEOUT: { status: 504, title: 'View compilation timed out', retryable: true },
+  E_VIEW_BACKEND_UNAVAILABLE: { status: 503, title: 'View backend is unavailable', retryable: true },
+  E_VIEW_PRESENTATION_FAILED: { status: 502, title: 'Presentation adapter returned an invalid result', retryable: true },
+  E_VIEW_UNMAPPED: { status: 500, title: 'Presentation error has no NovaDB mapping', retryable: true },
+  E_VIEW_CONTRACT_DRIFT: { status: 409, title: 'Pinned presentation contract digest drifted', retryable: false },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };
 

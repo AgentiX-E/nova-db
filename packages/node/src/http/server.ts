@@ -29,6 +29,8 @@ import {
   queryWithServiceFederation,
 } from '../service/federation.ts';
 import { Router } from './router.ts';
+import { loadUiAsset, UI_SECURITY_HEADERS } from '../workbench/assets.ts';
+import { WorkbenchService } from '../workbench/service.ts';
 
 const CAPABILITIES: readonly string[] = [
   'tables',
@@ -46,6 +48,7 @@ const CAPABILITIES: readonly string[] = [
   'queries',
   'manifests',
   'tenancy',
+  'workbench',
 ];
 
 const TENANT_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -88,8 +91,16 @@ interface RequestContext {
   readonly idempotencyKey: string | undefined;
 }
 
+interface RawReply {
+  readonly status: number;
+  readonly contentType: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly body: string;
+}
+
 interface Reply {
   readonly status: number;
+  readonly raw?: RawReply;
   readonly applied: number;
   readonly results?: unknown;
   readonly duplicate?: boolean;
@@ -279,7 +290,8 @@ function resolvePrincipal(config: UserConfig, headers: IncomingMessage['headers'
 }
 
 function dataPlaneOperation(method: string, pathname: string): string | null {
-  if (pathname === '/queries') return 'novadb.query:execute';
+  if (pathname === '/queries' || pathname === '/workbench/charts/compile') return 'novadb.query:execute';
+  if (pathname === '/workbench' || pathname.startsWith('/workbench/')) return 'novadb.view:read';
   if (pathname === '/views' || pathname.startsWith('/views/')) {
     return method === 'GET' ? 'novadb.view:read' : 'novadb.table:write';
   }
@@ -309,6 +321,16 @@ function writeProblem(res: ServerResponse, error: NovaError): void {
 }
 
 function writeEnvelope(res: ServerResponse, reply: Reply, capabilities: readonly string[]): void {
+  if (reply.raw !== undefined) {
+    const body = Buffer.from(reply.raw.body, 'utf8');
+    res.writeHead(reply.raw.status, {
+      'content-type': reply.raw.contentType,
+      'content-length': String(body.length),
+      ...(reply.raw.headers ?? {}),
+    });
+    res.end(body);
+    return;
+  }
   if (reply.status === 204) {
     const headers: Record<string, string> = { ...reply.headers };
     headers['x-nova-applied'] = String(reply.applied);
@@ -411,6 +433,7 @@ export function createNovaServer(config: UserConfig): NovaServer {
     ? createPgServer({ engine, pg: config.pg, capabilities: CAPABILITIES })
     : null;
   const serviceFederation = new ServiceFederationClient(config.federation);
+  const workbench = new WorkbenchService(engine);
   let rateWindow = -1;
   const rateCounts = new Map<string, number>();
   const consumeRate = (tenant: string, principal: string): void => {
@@ -1107,6 +1130,134 @@ export function createNovaServer(config: UserConfig): NovaServer {
     return { status: 204, applied: outcome.applied, duplicate: outcome.duplicate };
   });
 
+
+  const parseCapabilityParam = (url: URL, name: string): readonly string[] | undefined => {
+    const raw = url.searchParams.get(name);
+    if (raw === null) return undefined;
+    return raw.split(',').map((entry) => entry.trim());
+  };
+
+  const parseRolesHeader = (headers: IncomingMessage['headers']): readonly string[] => {
+    const roleHeader = headerValue(headers['x-novadb-roles']);
+    return roleHeader === undefined
+      ? []
+      : roleHeader
+          .split(',')
+          .map((role) => role.trim())
+          .filter((role) => role.length > 0);
+  };
+
+  router.add('GET', '/workbench/capabilities', () => ({
+    status: 200,
+    results: workbench.capabilities(),
+    applied: engine.lsn,
+  }));
+
+  router.add('GET', '/workbench/renderers', () => ({
+    status: 200,
+    results: { renderers: workbench.renderers() },
+    applied: engine.lsn,
+  }));
+
+  router.add('POST', '/workbench/renderers', () => {
+    throw new NovaError('E_THIRD_PARTY_RENDERER_DISABLED', 'third-party renderer registration is disabled in this deployment');
+  });
+
+  router.add('GET', '/workbench/charts/contract', () => ({
+    status: 200,
+    results: workbench.chartContract(),
+    applied: engine.lsn,
+  }));
+
+  router.add('POST', '/workbench/charts/compile', (_params, ctx) => {
+    const compiled = workbench.compileChart(ctx.tenant, ctx.body);
+    return {
+      status: 200,
+      results: { view: compiled.view, numericProps: compiled.numericProps },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('GET', '/workbench/data/:queryRef', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return {
+      status: 200,
+      results: workbench.getData(ctx.tenant, params.queryRef!),
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('GET', '/workbench/views', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return {
+      status: 200,
+      results: { views: workbench.listViews(ctx.tenant) },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('GET', '/workbench/views/:viewId', (params, ctx) => {
+    checkQueryKeys(ctx.url, new Set(['require', 'prefer', 'mode']));
+    const required = parseCapabilityParam(ctx.url, 'require');
+    const preferred = parseCapabilityParam(ctx.url, 'prefer');
+    const mode = ctx.url.searchParams.get('mode');
+    if (mode !== null && mode !== 'strict' && mode !== 'degrade') {
+      throw new NovaError('E_RENDER_CAPABILITY_MALFORMED', "mode must be 'strict' or 'degrade'");
+    }
+    const roles = parseRolesHeader(ctx.headers);
+    return {
+      status: 200,
+      results: workbench.getView(
+        ctx.tenant,
+        params.viewId!,
+        {
+          ...(required === undefined ? {} : { require: required }),
+          ...(preferred === undefined ? {} : { prefer: preferred }),
+          ...(mode === null ? {} : { mode }),
+        },
+        roles,
+      ),
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('GET', '/workbench/adapters', () => ({
+    status: 200,
+    results: { adapters: workbench.adapters() },
+    applied: engine.lsn,
+  }));
+
+  router.add('POST', '/workbench/compile', (_params, ctx) => ({
+    status: 200,
+    results: workbench.compileView(ctx.tenant, ctx.body),
+    applied: engine.lsn,
+  }));
+
+  router.add('GET', '/workbench/ui/manifest', () => ({
+    status: 200,
+    results: workbench.manifest(),
+    applied: engine.lsn,
+  }));
+
+  router.add('GET', '/workbench/stream', (_params, ctx) => {
+    checkQueryKeys(ctx.url, new Set(['viewId']));
+    const viewId = ctx.url.searchParams.get('viewId');
+    if (viewId === null || viewId.length === 0) {
+      throw new NovaError('E_VIEW_BAD_INPUT', 'viewId query parameter is required');
+    }
+    return {
+      status: 200,
+      applied: engine.lsn,
+      results: null,
+      raw: {
+        status: 200,
+        contentType: 'text/event-stream; charset=utf-8',
+        headers: { 'cache-control': 'no-store' },
+        body: workbench.stream(ctx.tenant, viewId, parseRolesHeader(ctx.headers)),
+      },
+    };
+  });
+
   const server = createServer((req, res) => {
     void handle(req, res);
   });
@@ -1114,9 +1265,29 @@ export function createNovaServer(config: UserConfig): NovaServer {
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     let releaseTenant: (() => void) | null = null;
     try {
-      const principal = resolvePrincipal(config, req.headers);
       const url = new URL(req.url as string, 'http://localhost');
       const method = req.method as string;
+      if (
+        (url.pathname === '/workbench/ui' || url.pathname.startsWith('/workbench/ui/')) &&
+        url.pathname !== '/workbench/ui/manifest'
+      ) {
+        if (method !== 'GET') {
+          throw new NovaError('E_METHOD_NOT_ALLOWED', `${method} is not allowed on ${url.pathname}`, {
+            allowed: ['GET'],
+          });
+        }
+        const asset = loadUiAsset(url.pathname);
+        if (asset === null) throw new NovaError('E_NOT_FOUND', `no route for ${url.pathname}`);
+        const body = Buffer.from(asset.body, 'utf8');
+        res.writeHead(200, {
+          'content-type': asset.contentType,
+          'content-length': String(body.length),
+          ...UI_SECURITY_HEADERS,
+        });
+        res.end(body);
+        return;
+      }
+      const principal = resolvePrincipal(config, req.headers);
       const tenant = parseTenant(headerValue(req.headers['x-nova-tenant']));
       consumeRate(tenant, principal);
       const operation = dataPlaneOperation(method, url.pathname);

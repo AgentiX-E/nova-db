@@ -26,6 +26,7 @@ existing one.
 | Data plane and control plane | `https://<host>` |
 | Operations plane | `https://<host>/control` (separate management port) |
 | SQL | PostgreSQL wire protocol v3.0 on a dedicated port parallel to HTTPS (implemented subset: TLS 1.3 upgrade, `trust`, `SCRAM-SHA-256`, `SCRAM-SHA-256-PLUS` with `tls-server-end-point`/`tls-exporter` channel binding, `cert`; `OAUTHBEARER` and delegated `pg_hba` methods are not yet implemented) |
+| Workbench | `/workbench/*` JSON routes plus the browser assets under `/workbench/ui/` (`/workbench/ui/manifest` is a normal envelope route; the static page, module and stylesheet are public, CSP-protected GET assets) |
 
 - All traffic is HTTPS. Credentials are injected by the deployment gateway; the user-facing
   API does not define credential fields in request bodies.
@@ -46,6 +47,7 @@ existing one.
 | Job | `/jobs`, `/jobs/{jobId}` | Background work with status, cancellation, and idempotency |
 | Tenant | `/tenants` and nested role, binding, quota, audit, support-grant paths | Multi-tenant administration (17 methods) and the owner of a tenant-scoped data key space |
 | Manifest | `/manifests`, `/manifests/{id}` | Frozen, directly addressable snapshot descriptors |
+| Workbench | `/workbench/*` | Server-compiled view descriptors, data-by-reference access, renderer negotiation, adapters, AG-UI SSE streams and the browser manifest |
 
 ## 4. Response envelope
 
@@ -138,6 +140,17 @@ Errors use `application/problem+json`:
 | `E_TENANT_ADMIN_ONLY` | 403 | Tenant-admin mutation called by a member or outsider |
 | `E_AUTHZ_FORBIDDEN` | 403 | Member lacks the required operation in the tenant, or a DENY binding applies |
 | `E_TENANT_MISMATCH` | 403 | Data-plane caller is not bound to the addressed tenant, or the tenant is unknown to a non-platform caller |
+| `E_THIRD_PARTY_RENDERER_DISABLED` | 403 | Third-party renderer registration is disabled in this deployment |
+| `E_VIEW_BAD_INPUT` | 422 | Workbench compile body is malformed, names both `query` and `rowsRef`, or supplies an invalid option |
+| `E_VIEW_GUARD_REJECTED` | 422 | A question or compile input is shaped like a statement/executable text and was refused before execution |
+| `E_VIEW_EMPTY_RESULT` | 422 | The result set has no rows, so a chart cannot be compiled |
+| `E_VIEW_LIMIT_EXCEEDED` | 413 | The result set exceeds the 50,000-row chart compilation limit |
+| `E_VIEW_NOT_FOUND` | 404 | The addressed view id does not exist in the caller's tenant |
+| `E_VIEW_CONTRACT_DRIFT` | 409 | The installed presentation contract digest does not match the pinned digest |
+| `E_RENDER_CAPABILITY_UNSATISFIED` | 409 | No candidate renderer declares a required capability in strict mode |
+| `E_RENDER_CAPABILITY_MALFORMED` | 409 | A capability name, render mode or renderer capability list is malformed |
+| `E_ACL_UNKNOWN_FIELD` | 409 | An ACL references a field that does not occur anywhere in the view payload |
+| `E_CONTRACT_MISMATCH` | 409 | The descriptor contract major is not hosted by the server |
 | `E_TENANT_NOT_FOUND` | 404 | Super Admin addressed a tenant that does not exist |
 | `E_LAST_ADMIN` | 409 | Attempt to revoke the only remaining Tenant Admin of a tenant |
 | `E_QUOTA_EXCEEDED` | 429 | Write or request exceeds the tenant root quota (`rows`, `bytes` or `concurrency`); `Retry-After` is present |
@@ -436,6 +449,74 @@ refused with `409 E_LAST_ADMIN`, and rejected governance mutations advance neith
 governance epoch nor either audit chain. Manifest ids and state hashes include the tenant,
 so identical definitions in two tenants never collide.
 
+### 7.5 Workbench browser surface
+
+The Workbench gateway compiles a read-only result set into a server-decided view
+descriptor and renders it in the browser from a registry-derived module manifest. A view
+descriptor has the closed top-level keys `viewId`, `kind`, `title`, `payload`, `actions`,
+`contract` and `acl`; `kind` is a lowercase `namespace.name` identifier; payloads are JSON
+data whose keys may not contain the backend field names `closureEpoch`, `axiom`, `digest`
+or `logWrites` at any depth. The view id is derived from a SHA-256 digest of the view facts
+when it is not supplied explicitly.
+
+| Method and path | Purpose |
+|---|---|
+| `GET /workbench/capabilities` | Advertised contract (`novadb.workbench.view` major 1), supported majors, core capability list, offered capabilities and registered renderers |
+| `GET /workbench/renderers` | Registered renderer descriptors in deterministic priority order |
+| `POST /workbench/renderers` | Refused with `403 E_THIRD_PARTY_RENDERER_DISABLED` in this deployment |
+| `GET /workbench/charts/contract` | Installed nl2charts contract digests, mark count, component signatures and `presentedFrom: "server"` |
+| `POST /workbench/charts/compile` | Compile a chart from exactly one of `query` or `rowsRef`, with optional `preferredMark`, `title` and `queryRefOrder` |
+| `GET /workbench/data/{queryRef}` | Cached rows and column names for one result reference in the caller's tenant |
+| `GET /workbench/views` | List stored views (`viewId`, `kind`, optional `title`) for the caller's tenant |
+| `GET /workbench/views/{viewId}` | Read one view after renderer negotiation and ACL redaction |
+| `GET /workbench/adapters` | Report the `json` and `openui` presentation adapters |
+| `POST /workbench/compile` | Adapt a stored view (`viewId`, `adapter`) into an OpenUI program or JSON descriptor |
+| `GET /workbench/ui/manifest` | Browser launch manifest derived from the renderer registry (no kind branching) |
+| `GET /workbench/stream?viewId=` | Server-Sent Events stream of AG-UI events with `seq` starting at 1 |
+
+`POST /workbench/charts/compile` accepts a question and either a `query` request body (same
+shape as `POST /queries`) or a cached `rowsRef`; it refuses statement-shaped keys such as
+`sql`, `statement`, `queryText`, `ddl`, `script` and `exec` with `422
+E_VIEW_GUARD_REJECTED`, compiles rows through the installed `@agentix-e/nl2charts-openui`
+package, and returns `{view, numericProps}` with `numericProps` always `0`. The returned
+`chart.board` payload carries only `queryRef`, `alt`, `mark`, `decidedBy` and
+`preferredMarkAdopted` — rows are never embedded in a descriptor. A `rowsRef` must name a
+result set still held in the caller's bounded LRU cache; expired or missing references
+answer `404 E_NOT_FOUND` on `GET /workbench/data/{queryRef}` and `422 E_VIEW_BAD_INPUT` when
+reused for compilation.
+
+`GET /workbench/views/{viewId}` negotiates a renderer. The built-in registry contains
+`chart-board` (priority 10, requires payload keys `queryRef`, `alt`, `mark`, `decidedBy`,
+offers `render.a11y` and `render.window`) and `chart-server` (priority 5, requires
+`queryRef`, offers no capabilities). Query parameters `require` and `prefer` accept
+comma-separated capability names from the closed core set `render.actions`, `render.window`,
+`render.layout` and `render.a11y`; `mode=strict` (default) refuses unsatisfied requirements
+with `409 E_RENDER_CAPABILITY_UNSATISFIED`, while `mode=degrade` returns the best candidate
+and reports `degraded.unsatisfied`. The `X-NovaDB-Roles` header carries comma-separated
+roles used for ACL field redaction and row scoping: role-restricted fields are removed
+recursively from the payload, rows are kept only when the row-scope column matches a value
+granted to one of the caller's roles, and `redactions: {fields, rowsRemoved}` reports what
+was removed.
+
+`GET /workbench/stream?viewId=` returns `text/event-stream` with `Cache-Control: no-store`
+and frames whose `event:` name equals `data.type`; sequence numbers are dense and
+deterministic with no wall-clock fields, so identical views produce identical bytes.
+Data-plane authorization maps `POST /workbench/charts/compile` to
+`novadb.query:execute` and every other `/workbench/*` route to `novadb.view:read`; the
+static browser assets under `/workbench/ui/` are public GET resources protected by the
+security headers below.
+`GET /workbench/ui/` serves the reference browser page with a strict
+`Content-Security-Policy` (`default-src 'self'`), `X-Content-Type-Options: nosniff`,
+`Referrer-Policy: no-referrer` and `Cache-Control: no-store`. The page loads its chart
+renderer from `/workbench/ui/manifest`, renders an accessible SVG figure (`role="img"`
+with a `<title>`) and a captioned data table, and is covered by a headless Chromium +
+axe-core test asserting zero accessibility violations.
+
+Implementation limits: this slice ships only the `chart.board` browser renderer, the `json`
+and `openui` adapters, in-memory per-tenant caches and stores (no cross-restart persistence),
+and no action execution, layout/linking, replay, transcript export, audit-chain export or
+third-party renderer loading. Those endpoints remain design-only.
+
 ## 8. Configuration
 
 Configuration follows a three-level permission model: **frozen** (immutable after startup),
@@ -546,9 +627,10 @@ repair envelopes and reports `409 E_FEDERATION_BUCKET_MISMATCH` when bucket coun
 
 ### 9.3 Single-node implementation limits
 
-The `GET /capabilities` list advertises 15 capabilities: `tables`, `items`, `batch-write`,
+The `GET /capabilities` list advertises 16 capabilities: `tables`, `items`, `batch-write`,
 `range-scan`, `idempotency`, `persistent-wal`, `jobs`, `views`, `transactions`,
-`read-barrier`, `cluster`, `runtime`, `queries`, `manifests` and `tenancy`. Table creation
+`read-barrier`, `cluster`, `runtime`, `queries`, `manifests`, `tenancy` and `workbench`.
+Table creation
 and table policy changes seal a content-addressed table manifest; the query surface evaluates
 the SQL, Cypher, SPARQL (including allowlisted `SERVICE` federation) and runtime `assess`
 profiles described in section 7.2, local vector `nearest` search and durable

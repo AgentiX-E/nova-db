@@ -1,0 +1,174 @@
+:root {
+  color-scheme: light;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: #f8fafc;
+  color: #111827;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  line-height: 1.5;
+}
+
+main {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 24px 16px 48px;
+}
+
+h1 {
+  margin: 0 0 8px;
+  font-size: 1.75rem;
+}
+
+.lede {
+  margin: 0 0 24px;
+  color: #374151;
+}
+
+form {
+  display: grid;
+  gap: 16px;
+  margin-bottom: 24px;
+}
+
+.field {
+  display: grid;
+  gap: 6px;
+}
+
+label {
+  font-weight: 600;
+}
+
+input,
+textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid #6b7280;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #111827;
+  font: inherit;
+}
+
+textarea {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+button {
+  justify-self: start;
+  padding: 10px 20px;
+  border: 0;
+  border-radius: 6px;
+  background: #1d4ed8;
+  color: #ffffff;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+button:hover {
+  background: #1e40af;
+}
+
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible {
+  outline: 3px solid #111827;
+  outline-offset: 2px;
+}
+
+#status {
+  margin: 0 0 12px;
+  color: #111827;
+  font-weight: 600;
+}
+
+#error {
+  margin-bottom: 16px;
+  padding: 12px;
+  border: 1px solid #b91c1c;
+  border-radius: 6px;
+  background: #fef2f2;
+  color: #7f1d1d;
+}
+
+#result .view {
+  display: grid;
+  gap: 20px;
+}
+
+figure.chart {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+figcaption {
+  margin-bottom: 8px;
+  font-weight: 600;
+}
+
+svg.chart-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+svg .bar {
+  fill: #1d4ed8;
+}
+
+svg .line {
+  stroke: #1d4ed8;
+  stroke-width: 3;
+}
+
+svg .point {
+  fill: #1d4ed8;
+}
+
+svg .axis {
+  stroke: #374151;
+  stroke-width: 1;
+}
+
+svg .tick-label,
+svg .value-label {
+  fill: #111827;
+  font-size: 12px;
+}
+
+.table-wrap {
+  overflow-x: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  background: #ffffff;
+}
+
+caption {
+  text-align: left;
+  font-weight: 600;
+  padding-bottom: 8px;
+}
+
+th,
+td {
+  padding: 8px 10px;
+  border: 1px solid #cbd5e1;
+  text-align: left;
+}
+
+th {
+  background: #e2e8f0;
+}
