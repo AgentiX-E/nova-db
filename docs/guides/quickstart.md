@@ -428,11 +428,18 @@ protocols: `BEGIN`/`START TRANSACTION` open a block, `COMMIT`/`END` close it and
 `COMMIT`, which reports the command tag `ROLLBACK`; nested `BEGIN` and stray `COMMIT`
 report warnings `25001` and `25P01`. Only `ISOLATION LEVEL READ COMMITTED` and `READ ONLY`
 are accepted; other isolation levels answer `0A000` and `READ WRITE` answers `25006`.
-Writes are refused with SQLSTATE `25006`, unsupported statements with `0A000`; each
-successful result is followed by a `NOTICE` whose message is `novadb.envelope` and whose
-detail is the same five-key envelope returned by HTTP. `OAUTHBEARER`, delegated `pg_hba`
-methods, `clientcert`/`map`/`include` options, direct TLS negotiation without `SSLRequest`
-and `COPY` are not implemented yet.
+Inside a block, `SAVEPOINT name` marks a position, `ROLLBACK TO [SAVEPOINT] name` returns
+to it (dropping later savepoints and returning a failed block to `T` with tag `ROLLBACK`),
+and `RELEASE [SAVEPOINT] name` drops it; unknown names answer `3B001`, and savepoints or
+`COMMIT` outside a block answer `25P01`. `SET TRANSACTION` accepts the same modes, warns
+`25001` outside a block and answers `25001` when changing `ISOLATION LEVEL` after a query;
+`SET SESSION CHARACTERISTICS AS TRANSACTION` validates the same modes. Writes are refused
+with SQLSTATE `25006`, unsupported statements with `0A000`; each successful result is
+followed by a `NOTICE` whose message is `novadb.envelope` and whose detail is the same
+five-key envelope returned by HTTP. `OAUTHBEARER`, delegated `pg_hba` methods,
+`clientcert`/`map`/`include` options, direct TLS negotiation without `SSLRequest`, `COPY`,
+`SET TRANSACTION SNAPSHOT` and non-`READ COMMITTED` isolation levels are not implemented
+yet.
 
 ## Tenants and access
 

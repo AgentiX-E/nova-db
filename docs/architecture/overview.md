@@ -197,7 +197,11 @@ connection after the fatal response. Every rejection reports `engineWriteDelta =
   other isolation levels answer `0A000` and `READ WRITE` answers `25006`. Nested `BEGIN`
   warns `25001`, stray `COMMIT`/`ROLLBACK` warns `25P01`, and an error inside a block turns
   it into the failed state where every statement except `COMMIT`/`ROLLBACK` answers
-  `25P02`; `COMMIT` in that state rolls back and reports tag `ROLLBACK`.
+  `25P02`; `COMMIT` in that state rolls back and reports tag `ROLLBACK`. Savepoints
+  (`SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, `3B001`, `25P01`) and `SET TRANSACTION`/
+  `SET SESSION CHARACTERISTICS AS TRANSACTION` follow the same state machine: a rollback
+  to a savepoint restores a failed block to `T`, and `SET TRANSACTION ISOLATION LEVEL`
+  after a query answers `25001`.
 - **Session state.** `SET`/`RESET` and leading `/*+ ... */` hints map whitelisted
   `novadb.*` variables (freshness, as_of/manifest_id, max_stale_ms, requested_watermark,
   scope, tenant, table, api) to request fields; unknown variables produce a warning notice
@@ -210,8 +214,8 @@ connection after the fatal response. Every rejection reports `engineWriteDelta =
   for `CancelRequest`; cancellation is observed before the next statement or execution.
   `OAUTHBEARER`, the delegated `pg_hba` methods (`gss`, `sspi`, `ident`, `peer`, `ldap`,
   `radius`, `pam`, `bsd`), the `clientcert`/`map`/`include` options, direct TLS negotiation
-  without `SSLRequest`, `COPY`, savepoints and non-`READ COMMITTED` isolation levels remain
-  unimplemented and are refused explicitly.
+  without `SSLRequest`, `COPY`, `SET TRANSACTION SNAPSHOT` and non-`READ COMMITTED`
+  isolation levels remain unimplemented and are refused explicitly.
 
 ## 4. Data model
 

@@ -17,6 +17,8 @@ import urllib.request
 
 BASE_URL = os.environ.get("ZHIPU_BASE_URL", "https://open.bigmodel.cn/api/paas/v4")
 MODEL = os.environ.get("ZHIPU_EMBEDDING_MODEL", "embedding-3")
+PRICE_CNY_PER_MTOK = float(os.environ.get("ZHIPU_EMBEDDING_PRICE_CNY_PER_MTOK", "0.5"))
+PRICE_TABLE_DATE = "2026-12"
 REPORT = "embedding-report.json"
 
 
@@ -68,8 +70,18 @@ def main() -> int:
         print("ERROR: empty embedding vector", file=sys.stderr)
         write_report("error", detail="empty vector")
         return 1
-    write_report("ok", dimension=dimension)
-    print(f"embedding ok: model={MODEL} dimension={dimension}")
+    usage = data.get("usage") if isinstance(data, dict) else None
+    raw_tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
+    tokens = raw_tokens if isinstance(raw_tokens, int) else None
+    cost_cny = round(tokens / 1_000_000 * PRICE_CNY_PER_MTOK, 6) if tokens is not None else None
+    write_report(
+        "ok",
+        dimension=dimension,
+        total_tokens=tokens,
+        cost_cny=cost_cny,
+        price_table={"date": PRICE_TABLE_DATE, "cny_per_mtok": PRICE_CNY_PER_MTOK},
+    )
+    print(f"embedding ok: model={MODEL} dimension={dimension} tokens={tokens} cost CNY {cost_cny}")
     return 0
 
 

@@ -625,8 +625,8 @@ Implemented protocol behavior:
 - **Read-only closure.** `SELECT ... FROM <table>` is accepted and translated to the same
   `POST /queries` request (including `$1`/`$N` positional parameters). `INSERT`, `UPDATE`,
   `DELETE`, `MERGE`, `CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `GRANT`, `REVOKE` and `CALL`
-  answer `25006`; `WITH`, `COPY`, `LISTEN`, `NOTIFY`, `SAVEPOINT`, `EXPLAIN`, `PREPARE`,
-  `VALUES` and other unsupported forms answer `0A000`; unknown statements answer `42601`.
+  answer `25006`; `WITH`, `COPY`, `LISTEN`, `NOTIFY`, `EXPLAIN`, `PREPARE`, `VALUES` and
+  other unsupported forms answer `0A000`; unknown statements answer `42601`.
 - **Read-only transactions.** `BEGIN`/`START TRANSACTION` open a block and
   `COMMIT`/`END`/`ROLLBACK`/`ABORT` close it in both simple and extended protocols, with
   `CommandComplete` tags `BEGIN`, `START TRANSACTION`, `COMMIT` and `ROLLBACK`. Modes
@@ -638,6 +638,17 @@ Implemented protocol behavior:
   until `ROLLBACK` closes the block or `COMMIT` rolls it back with tag `ROLLBACK`. In the
   extended protocol transaction control is prepared, bound and executed like a statement
   and takes effect at `Execute`; errors inside a block make `Sync` answer `E`.
+- **Savepoints and transaction modes.** Inside a block `SAVEPOINT name` pushes a savepoint,
+  `ROLLBACK TO [SAVEPOINT] name` rolls back to it (keeping the savepoint, dropping later
+  ones and returning a failed block to `T` with tag `ROLLBACK`), and
+  `RELEASE [SAVEPOINT] name` removes it and every later savepoint (tag `RELEASE`). Quoted
+  identifiers keep their case; unquoted names fold to lower case. Unknown names answer
+  `3B001`; `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` outside a block answer `25P01`.
+  `SET TRANSACTION` accepts the same modes as `BEGIN` (warning `25001` outside a block,
+  `25001` when changing `ISOLATION LEVEL` after a query; `READ ONLY` is accepted after a
+  query), `SET SESSION CHARACTERISTICS AS TRANSACTION` validates the same modes, and
+  `SET TRANSACTION SNAPSHOT` answers `0A000`. Savepoints work through extended-protocol
+  `Parse`/`Bind`/`Execute` as well, including recovery from a failed block.
 - **Envelope and cancellation.** Each successful result row set is followed by a
   `NoticeResponse` with severity `NOTICE`, SQLSTATE `00000`, message `novadb.envelope` and
   detail containing the five-key envelope JSON (`results`, `applied`, `degraded`, `checks`,
@@ -647,8 +658,9 @@ Implemented protocol behavior:
 
 Not implemented yet: `OAUTHBEARER`, `password`/`md5` and the delegated
 `gss`/`sspi`/`ident`/`peer`/`ldap`/`radius`/`pam`/`bsd` authentication methods, `pg_hba`
-options `clientcert`/`map`/`include`, direct TLS negotiation without `SSLRequest`, and `COPY`
-streaming. Those inputs receive an explicit refusal rather than silent degradation.
+options `clientcert`/`map`/`include`, direct TLS negotiation without `SSLRequest`, `COPY`
+streaming and `SET TRANSACTION SNAPSHOT`. Those inputs receive an explicit refusal rather
+than silent degradation.
 
 ## 10. Compatibility notes
 

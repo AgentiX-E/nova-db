@@ -19,7 +19,9 @@ import urllib.error
 import urllib.request
 
 # Pinned CNY price table per million tokens. Update together with the provider
-# price list; overridable per run through environment variables.
+# price list; overridable per run through environment variables. The defaults
+# 2.0 / 8.0 are the DeepSeek deepseek-flash peak-hour rates; off-peak rates are
+# half (1.0 / 4.0), so the default cost figure is a conservative upper bound.
 PINNED_PRICE_CNY_PER_MTOK = {
     "input": float(os.environ.get("BENCH_INPUT_PRICE_CNY_PER_MTOK", "2.0")),
     "output": float(os.environ.get("BENCH_OUTPUT_PRICE_CNY_PER_MTOK", "8.0")),
@@ -92,9 +94,10 @@ def call_model(base_url: str, api_key: str, model: str, prompt: str, temperature
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--suite", default="docs/benchmarks/probes.json")
-    parser.add_argument("--model", default="deepseek-chat")
+    parser.add_argument("--model", default="deepseek-flash")
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--max-items", type=int, default=0)
+    parser.add_argument("--budget-cny", type=float, default=float(os.environ.get("BENCH_BUDGET_CNY", "5.0")))
     parser.add_argument("--report", default="benchmark-report.json")
     args = parser.parse_args()
 
@@ -110,10 +113,12 @@ def main() -> int:
     if args.max_items > 0:
         items = items[: args.max_items]
 
+    planned_total = len(items)
     results = []
     input_tokens = 0
     output_tokens = 0
     passed = 0
+    stopped: str | None = None
     for item in items:
         content, usage = call_model(base_url, api_key, args.model, item["prompt"], args.temperature)
         ok = score(item, content)
@@ -130,8 +135,15 @@ def main() -> int:
             }
         )
         print(f"{item['id']}: {'PASS' if ok else 'FAIL'}")
+        running_cost = (
+            input_tokens / 1_000_000 * PINNED_PRICE_CNY_PER_MTOK["input"]
+            + output_tokens / 1_000_000 * PINNED_PRICE_CNY_PER_MTOK["output"]
+        )
+        if args.budget_cny > 0 and running_cost > args.budget_cny:
+            stopped = "budget_exceeded"
+            break
 
-    total = len(items)
+    total = len(results)
     accuracy = (passed / total) if total else 0.0
     cost_cny = (
         input_tokens / 1_000_000 * PINNED_PRICE_CNY_PER_MTOK["input"]
@@ -143,11 +155,14 @@ def main() -> int:
         "temperature": args.temperature,
         "commit": os.environ.get("GITHUB_SHA", "local"),
         "total": total,
+        "planned_total": planned_total,
         "passed": passed,
         "accuracy": round(accuracy, 4),
         "prompt_tokens": input_tokens,
         "completion_tokens": output_tokens,
         "cost_cny": round(cost_cny, 6),
+        "budget_cny": args.budget_cny,
+        "stopped": stopped,
         "price_table": {
             "date": PINNED_PRICE_DATE,
             "input_cny_per_mtok": PINNED_PRICE_CNY_PER_MTOK["input"],
@@ -166,7 +181,8 @@ def main() -> int:
             f"- model: `{report['model']}` (temperature {report['temperature']})",
             f"- accuracy: **{passed}/{total} ({accuracy:.1%})**",
             f"- tokens: {input_tokens} in / {output_tokens} out",
-            f"- estimated cost: CNY {cost_cny:.6f} (price table {PINNED_PRICE_DATE})",
+            f"- estimated cost: CNY {cost_cny:.6f} (price table {PINNED_PRICE_DATE}, budget CNY {args.budget_cny:.2f})",
+            *([f"- stopped: {stopped}"] if stopped is not None else []),
             "",
             "| id | category | result |",
             "|---|---|---|",
@@ -176,6 +192,9 @@ def main() -> int:
         pathlib.Path(summary).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     print(f"accuracy {passed}/{total} ({accuracy:.1%}), cost CNY {cost_cny:.6f}")
+    if stopped == "budget_exceeded":
+        print(f"ERROR: cost CNY {cost_cny:.6f} exceeded budget CNY {args.budget_cny:.6f}", file=sys.stderr)
+        return 3
     return 0 if total > 0 else 1
 
 

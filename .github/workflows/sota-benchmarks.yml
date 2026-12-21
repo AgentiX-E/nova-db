@@ -10,7 +10,7 @@ on:
       model:
         description: "LLM model identifier served by the configured provider"
         required: false
-        default: "deepseek-chat"
+        default: "deepseek-flash"
       temperature:
         description: "Sampling temperature (0 for deterministic scoring)"
         required: false
@@ -35,6 +35,8 @@ jobs:
       ZHIPU_API_KEY: ${{ secrets.ZHIPU_API_KEY }}
       BENCH_INPUT_PRICE_CNY_PER_MTOK: "2.0"
       BENCH_OUTPUT_PRICE_CNY_PER_MTOK: "8.0"
+      BENCH_BUDGET_CNY: "5.0"
+      ZHIPU_EMBEDDING_PRICE_CNY_PER_MTOK: "0.5"
     steps:
       - name: Checkout
         uses: actions/checkout@v4

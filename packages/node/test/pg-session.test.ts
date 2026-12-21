@@ -618,7 +618,7 @@ test('trust session renders rows, envelope notice and matches HTTP results', asy
       ['CREATE TABLE t (a int)', '25006'],
       ['CALL proc()', '25006'],
       ['COPY orders TO STDOUT', '0A000'],
-      ['SAVEPOINT s1', '0A000'],
+      ['SHOW ALL', '0A000'],
       ['LISTEN channel', '0A000'],
       ['EXPLAIN SELECT * FROM orders', '0A000'],
       ['WITH x AS (SELECT 1) SELECT * FROM x', '0A000'],
@@ -1743,6 +1743,262 @@ test('read-only transaction blocks track I/T/E status and PostgreSQL warnings', 
     result = await client.readUntilReady();
     assert.deepEqual(result.map((message) => message.type), ['2', 'C', 'Z']);
     assert.equal(tag(result[1]!), 'ROLLBACK');
+    assert.equal(readyStatus(result), 'I');
+
+    client.sendTerminate();
+    await client.waitClosed();
+  } finally {
+    await env.close();
+  }
+});
+
+test('savepoints, SET TRANSACTION and failure recovery follow PostgreSQL semantics', async () => {
+  const env = await startPg();
+  try {
+    const { client } = await connectTrusted(env.pgPort);
+    const readyStatus = (messages: readonly PgMessage[]): string => {
+      const ready = messages.at(-1)!;
+      assert.equal(ready.type, 'Z');
+      return String.fromCharCode(ready.payload[0]!);
+    };
+    const tag = (message: PgMessage): string => message.payload.subarray(0, message.payload.length - 1).toString('utf8');
+    const assertError = (messages: readonly PgMessage[], code: string, status: string): void => {
+      assert.equal(messages[0]!.type, 'E', code);
+      assert.equal(fieldsOf(messages[0]!.payload).C, code);
+      assert.equal(readyStatus(messages), status, code);
+    };
+    const assertCommand = (messages: readonly PgMessage[], expectedTag: string, status: string): void => {
+      assert.deepEqual(messages.map((message) => message.type), ['C', 'Z'], expectedTag);
+      assert.equal(tag(messages[0]!), expectedTag);
+      assert.equal(readyStatus(messages), status);
+    };
+
+    client.sendQuery('SAVEPOINT s1');
+    assertError(await client.readUntilReady(), '25P01', 'I');
+    client.sendQuery('RELEASE s1');
+    assertError(await client.readUntilReady(), '25P01', 'I');
+    client.sendQuery('ROLLBACK TO s1');
+    assertError(await client.readUntilReady(), '25P01', 'I');
+
+    client.sendQuery('BEGIN');
+    assertCommand(await client.readUntilReady(), 'BEGIN', 'T');
+    client.sendQuery('SAVEPOINT alpha');
+    assertCommand(await client.readUntilReady(), 'SAVEPOINT', 'T');
+    client.sendQuery('SELECT name FROM orders');
+    let result = await client.readUntilReady();
+    assert.equal(result.filter((message) => message.type === 'D').length, 3);
+    assert.equal(readyStatus(result), 'T');
+    client.sendQuery('SAVEPOINT "Beta"');
+    assertCommand(await client.readUntilReady(), 'SAVEPOINT', 'T');
+    client.sendQuery('SAVEPOINT alpha');
+    assertCommand(await client.readUntilReady(), 'SAVEPOINT', 'T');
+
+    client.sendQuery('SELECT name FROM missing_table');
+    assertError(await client.readUntilReady(), '42P01', 'E');
+    client.sendQuery('SAVEPOINT gamma');
+    assertError(await client.readUntilReady(), '25P02', 'E');
+    client.sendQuery('RELEASE alpha');
+    assertError(await client.readUntilReady(), '25P02', 'E');
+    client.sendQuery('SET TRANSACTION READ ONLY');
+    assertError(await client.readUntilReady(), '25P02', 'E');
+    client.sendQuery('ROLLBACK TO SAVEPOINT alpha');
+    assertCommand(await client.readUntilReady(), 'ROLLBACK', 'T');
+    client.sendQuery('SELECT name FROM orders');
+    result = await client.readUntilReady();
+    assert.equal(result.filter((message) => message.type === 'D').length, 3);
+    assert.equal(readyStatus(result), 'T');
+    client.sendQuery('ROLLBACK TO SAVEPOINT alpha');
+    assertCommand(await client.readUntilReady(), 'ROLLBACK', 'T');
+    client.sendQuery('RELEASE alpha');
+    assertCommand(await client.readUntilReady(), 'RELEASE', 'T');
+    client.sendQuery('ROLLBACK TO "Beta"');
+    assertCommand(await client.readUntilReady(), 'ROLLBACK', 'T');
+    client.sendQuery('RELEASE SAVEPOINT "Beta"');
+    assertCommand(await client.readUntilReady(), 'RELEASE', 'T');
+    client.sendQuery('ROLLBACK TRANSACTION TO SAVEPOINT alpha');
+    assertCommand(await client.readUntilReady(), 'ROLLBACK', 'T');
+    client.sendQuery('RELEASE alpha');
+    assertCommand(await client.readUntilReady(), 'RELEASE', 'T');
+    client.sendQuery('ROLLBACK TO alpha');
+    assertError(await client.readUntilReady(), '3B001', 'E');
+    client.sendQuery('ROLLBACK TO SAVEPOINT alpha');
+    assertError(await client.readUntilReady(), '3B001', 'E');
+    client.sendQuery('ROLLBACK');
+    assertCommand(await client.readUntilReady(), 'ROLLBACK', 'I');
+
+    client.sendQuery('BEGIN');
+    await client.readUntilReady();
+    client.sendQuery('SAVEPOINT s1');
+    await client.readUntilReady();
+    client.sendQuery('SELECT name FROM missing_table');
+    assertError(await client.readUntilReady(), '42P01', 'E');
+    client.sendQuery('ROLLBACK TO SAVEPOINT s1');
+    assertCommand(await client.readUntilReady(), 'ROLLBACK', 'T');
+    client.sendQuery('SAVEPOINT "Empty');
+    assertError(await client.readUntilReady(), '42601', 'E');
+    client.sendQuery('ROLLBACK TO SAVEPOINT s1');
+    assertCommand(await client.readUntilReady(), 'ROLLBACK', 'T');
+    client.sendQuery('SAVEPOINT ""');
+    assertError(await client.readUntilReady(), '42601', 'E');
+    client.sendQuery('ROLLBACK TO SAVEPOINT s1');
+    assertCommand(await client.readUntilReady(), 'ROLLBACK', 'T');
+    client.sendQuery('SAVEPOINT s1 extra');
+    assertError(await client.readUntilReady(), '42601', 'E');
+    client.sendQuery('ROLLBACK TO SAVEPOINT s1');
+    assertCommand(await client.readUntilReady(), 'ROLLBACK', 'T');
+    client.sendQuery('SAVEPOINT');
+    assertError(await client.readUntilReady(), '42601', 'E');
+    client.sendQuery('ROLLBACK TO SAVEPOINT s1');
+    assertCommand(await client.readUntilReady(), 'ROLLBACK', 'T');
+    client.sendQuery('RELEASE');
+    assertError(await client.readUntilReady(), '42601', 'E');
+    client.sendQuery('ROLLBACK TO SAVEPOINT s1');
+    assertCommand(await client.readUntilReady(), 'ROLLBACK', 'T');
+    client.sendQuery('RELEASE SAVEPOINT');
+    assertError(await client.readUntilReady(), '42601', 'E');
+    client.sendQuery('ROLLBACK TO SAVEPOINT s1');
+    assertCommand(await client.readUntilReady(), 'ROLLBACK', 'T');
+    client.sendQuery('ROLLBACK TO');
+    assertError(await client.readUntilReady(), '42601', 'E');
+    client.sendQuery('ROLLBACK TO SAVEPOINT s1');
+    assertCommand(await client.readUntilReady(), 'ROLLBACK', 'T');
+    client.sendQuery('ROLLBACK TO SAVEPOINT s1');
+    assertCommand(await client.readUntilReady(), 'ROLLBACK', 'T');
+    client.sendQuery('RELEASE s1');
+    assertCommand(await client.readUntilReady(), 'RELEASE', 'T');
+    client.sendQuery('COMMIT');
+    assertCommand(await client.readUntilReady(), 'COMMIT', 'I');
+
+    client.sendQuery('SET TRANSACTION READ ONLY');
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['N', 'C', 'Z']);
+    assert.equal(fieldsOf(result[0]!.payload).S, 'WARNING');
+    assert.equal(fieldsOf(result[0]!.payload).C, '25001');
+    assert.equal(tag(result[1]!), 'SET');
+    assert.equal(readyStatus(result), 'I');
+
+    client.sendQuery('SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY');
+    assertCommand(await client.readUntilReady(), 'SET', 'I');
+    client.sendQuery('SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED, NOT DEFERRABLE');
+    assertCommand(await client.readUntilReady(), 'SET', 'I');
+
+    client.sendQuery('BEGIN');
+    assertCommand(await client.readUntilReady(), 'BEGIN', 'T');
+    client.sendQuery('SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY');
+    assertCommand(await client.readUntilReady(), 'SET', 'T');
+    client.sendQuery('SET TRANSACTION DEFERRABLE');
+    assertCommand(await client.readUntilReady(), 'SET', 'T');
+    client.sendQuery('SELECT name FROM orders');
+    result = await client.readUntilReady();
+    assert.equal(readyStatus(result), 'T');
+    client.sendQuery('SET TRANSACTION READ ONLY');
+    assertCommand(await client.readUntilReady(), 'SET', 'T');
+    client.sendQuery('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+    assertError(await client.readUntilReady(), '25001', 'E');
+    client.sendQuery('COMMIT');
+    assertCommand(await client.readUntilReady(), 'ROLLBACK', 'I');
+
+    client.sendQuery('BEGIN');
+    await client.readUntilReady();
+    client.sendQuery("SET TRANSACTION SNAPSHOT '00000003-0000001B-1'");
+    assertError(await client.readUntilReady(), '0A000', 'E');
+    client.sendQuery('ROLLBACK');
+    await client.readUntilReady();
+
+    const invalid: readonly (readonly [string, string])[] = [
+      ['SET TRANSACTION READ WRITE', '25006'],
+      ['SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', '0A000'],
+      ['SET TRANSACTION ISOLATION LEVEL SERIALIZABLE', '0A000'],
+      ['SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE', '25006'],
+      ['SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE', '0A000'],
+      ['SET TRANSACTION', '42601'],
+      ['SET TRANSACTION ISOLATION', '42601'],
+      ['SET TRANSACTION READ', '42601'],
+      ['SET TRANSACTION NONSENSE', '42601'],
+      ['SET SESSION CHARACTERISTICS AS TRANSACTION', '42601'],
+    ];
+    for (const [sql, code] of invalid) {
+      client.sendQuery(sql);
+      assertError(await client.readUntilReady(), code, 'I');
+    }
+
+    client.sendParse('sp-begin', 'BEGIN');
+    assert.equal((await client.readMessage()).type, '1');
+    client.sendBind('sp-begin-portal', 'sp-begin');
+    assert.equal((await client.readMessage()).type, '2');
+    client.sendExecute('sp-begin-portal');
+    client.sendSync();
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['C', 'Z']);
+    assert.equal(tag(result[0]!), 'BEGIN');
+    assert.equal(readyStatus(result), 'T');
+
+    client.sendParse('sp-save', 'SAVEPOINT sp1');
+    client.sendDescribe('S', 'sp-save');
+    client.sendBind('sp-save-portal', 'sp-save');
+    client.sendExecute('sp-save-portal');
+    client.sendSync();
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['1', 't', 'n', '2', 'C', 'Z']);
+    assert.deepEqual(parameterOids(result[1]!.payload), []);
+    assert.equal(tag(result[4]!), 'SAVEPOINT');
+    assert.equal(readyStatus(result), 'T');
+
+    client.sendParse('sp-set', 'SET TRANSACTION READ ONLY');
+    await client.readMessage();
+    client.sendBind('sp-set-portal', 'sp-set');
+    client.sendExecute('sp-set-portal');
+    client.sendSync();
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['2', 'C', 'Z']);
+    assert.equal(tag(result[1]!), 'SET');
+    assert.equal(readyStatus(result), 'T');
+
+    client.sendParse('sp-bad', 'SELECT name FROM missing_table');
+    await client.readMessage();
+    client.sendBind('sp-bad-portal', 'sp-bad');
+    client.sendExecute('sp-bad-portal');
+    client.sendSync();
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['E', 'Z']);
+    assert.equal(fieldsOf(result[0]!.payload).C, '42P01');
+    assert.equal(readyStatus(result), 'E');
+
+    client.sendParse('sp-savepoint-failed', 'SAVEPOINT sp2');
+    client.sendSync();
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['E', 'Z']);
+    assert.equal(fieldsOf(result[0]!.payload).C, '25P02');
+    assert.equal(readyStatus(result), 'E');
+
+    client.sendParse('sp-rollback-to', 'ROLLBACK TO SAVEPOINT sp1');
+    await client.readMessage();
+    client.sendBind('sp-rollback-to-portal', 'sp-rollback-to');
+    client.sendExecute('sp-rollback-to-portal');
+    client.sendSync();
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['2', 'C', 'Z']);
+    assert.equal(tag(result[1]!), 'ROLLBACK');
+    assert.equal(readyStatus(result), 'T');
+
+    client.sendParse('sp-release', 'RELEASE SAVEPOINT sp1');
+    await client.readMessage();
+    client.sendBind('sp-release-portal', 'sp-release');
+    client.sendExecute('sp-release-portal');
+    client.sendSync();
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['2', 'C', 'Z']);
+    assert.equal(tag(result[1]!), 'RELEASE');
+    assert.equal(readyStatus(result), 'T');
+
+    client.sendParse('sp-commit', 'COMMIT');
+    await client.readMessage();
+    client.sendBind('sp-commit-portal', 'sp-commit');
+    client.sendExecute('sp-commit-portal');
+    client.sendSync();
+    result = await client.readUntilReady();
+    assert.deepEqual(result.map((message) => message.type), ['2', 'C', 'Z']);
+    assert.equal(tag(result[1]!), 'COMMIT');
     assert.equal(readyStatus(result), 'I');
 
     client.sendTerminate();

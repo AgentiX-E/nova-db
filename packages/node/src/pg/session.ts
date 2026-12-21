@@ -109,8 +109,6 @@ const UNSUPPORTED_KEYWORDS: readonly string[] = [
   'LISTEN',
   'NOTIFY',
   'UNLISTEN',
-  'SAVEPOINT',
-  'RELEASE',
   'EXPLAIN',
   'PREPARE',
   'EXECUTE',
@@ -122,8 +120,18 @@ const UNSUPPORTED_KEYWORDS: readonly string[] = [
 ];
 
 export interface TransactionStatement {
-  readonly command: 'begin' | 'commit' | 'rollback';
-  readonly tag: 'BEGIN' | 'START TRANSACTION' | 'COMMIT' | 'ROLLBACK';
+  readonly command:
+    | 'begin'
+    | 'commit'
+    | 'rollback'
+    | 'savepoint'
+    | 'release'
+    | 'rollback-to'
+    | 'set-transaction'
+    | 'set-session';
+  readonly tag: 'BEGIN' | 'START TRANSACTION' | 'COMMIT' | 'ROLLBACK' | 'SAVEPOINT' | 'RELEASE' | 'SET';
+  readonly name?: string;
+  readonly isolationLevel?: boolean;
 }
 
 const TRANSACTION_HEADS: Readonly<
@@ -136,6 +144,34 @@ const TRANSACTION_HEADS: Readonly<
   ROLLBACK: { command: 'rollback', tag: 'ROLLBACK', modes: false },
   ABORT: { command: 'rollback', tag: 'ROLLBACK', modes: false },
 };
+
+const IDENTIFIER_PATTERN = '(?:"(?:[^"]|"")*"|[A-Za-z_][A-Za-z0-9_$]*)';
+const IDENTIFIER_FULL = new RegExp(`^(${IDENTIFIER_PATTERN})$`);
+const SAVEPOINT_HEAD = /^SAVEPOINT\s+([\s\S]+)$/i;
+const RELEASE_HEAD = /^RELEASE\s+([\s\S]+)$/i;
+const ROLLBACK_TO_HEAD = /^ROLLBACK(?:\s+(?:WORK|TRANSACTION))?\s+TO\s+([\s\S]+)$/i;
+const SET_TRANSACTION_STATEMENT = /^SET\s+TRANSACTION\b([\s\S]*)$/i;
+const SET_SESSION_STATEMENT = /^SET\s+SESSION\s+CHARACTERISTICS\s+AS\s+TRANSACTION\b([\s\S]*)$/i;
+const FAILED_BLOCK_ALLOWED: ReadonlySet<TransactionStatement['command']> = new Set(['commit', 'rollback', 'rollback-to']);
+
+function canRunInFailedBlock(statement: TransactionStatement): boolean {
+  return FAILED_BLOCK_ALLOWED.has(statement.command);
+}
+
+function normalizeSavepointName(raw: string): string {
+  if (!raw.startsWith('"')) return raw.toLowerCase();
+  const name = raw.slice(1, -1).replace(/""/g, '"');
+  if (name.length === 0) throw pgError('42601', 'zero-length delimited identifier');
+  return name;
+}
+
+function parseSavepointName(clause: string): string {
+  let rest = clause.trim();
+  if (/^SAVEPOINT(\s|$)/i.test(rest)) rest = rest.slice('SAVEPOINT'.length).trim();
+  const matched = IDENTIFIER_FULL.exec(rest);
+  if (matched === null) syntaxErrorAt(undefined);
+  return normalizeSavepointName(matched[1]!);
+}
 
 interface PreparedStatement {
   readonly text: string;
@@ -223,8 +259,9 @@ function readIsolationLevel(tokens: readonly string[], start: number): { readonl
   return syntaxErrorAt(first);
 }
 
-function parseTransactionModes(tokens: readonly string[], start: number): number {
+function parseTransactionModes(tokens: readonly string[], start: number): { readonly next: number; readonly isolationLevel: boolean } {
   let index = start;
+  let isolationLevel = false;
   while (index < tokens.length) {
     const token = tokens[index]!;
     if (token === 'READ') {
@@ -242,6 +279,7 @@ function parseTransactionModes(tokens: readonly string[], start: number): number
       if (level.name !== 'READ COMMITTED') {
         throw pgError('0A000', `isolation level ${level.name} is not supported on the read-only SQL surface; only READ COMMITTED is available`);
       }
+      isolationLevel = true;
       index = level.next;
       continue;
     }
@@ -255,24 +293,64 @@ function parseTransactionModes(tokens: readonly string[], start: number): number
     }
     syntaxErrorAt(token);
   }
-  return index;
+  return { next: index, isolationLevel };
+}
+
+function parseSetTransaction(trimmed: string): TransactionStatement | null {
+  const sessionMatch = SET_SESSION_STATEMENT.exec(trimmed);
+  const transactionMatch = sessionMatch === null ? SET_TRANSACTION_STATEMENT.exec(trimmed) : null;
+  const matched = sessionMatch ?? transactionMatch;
+  if (matched === null) return null;
+  const rest = matched[1]!.trim();
+  if (rest.length === 0) syntaxErrorAt(undefined);
+  if (/^SNAPSHOT\b/i.test(rest)) {
+    throw pgError('0A000', 'SET TRANSACTION SNAPSHOT is not supported on the read-only SQL surface');
+  }
+  const tokens = rest.toUpperCase().split(/[\s,]+/).filter((token) => token.length > 0);
+  const modes = parseTransactionModes(tokens, 0);
+  return {
+    command: sessionMatch === null ? 'set-transaction' : 'set-session',
+    tag: 'SET',
+    isolationLevel: modes.isolationLevel,
+  };
 }
 
 /** Parse read-only transaction control; null means the statement is not one. */
 export function parseTransactionCommand(source: string): TransactionStatement | null {
-  const head = firstKeyword(source);
+  const trimmed = source.trim();
+  const head = firstKeyword(trimmed);
   if (head === null) return null;
+  if (head === 'SAVEPOINT') {
+    const matched = SAVEPOINT_HEAD.exec(trimmed);
+    if (matched === null) syntaxErrorAt(undefined);
+    return { command: 'savepoint', tag: 'SAVEPOINT', name: parseSavepointName(matched[1]!) };
+  }
+  if (head === 'RELEASE') {
+    const matched = RELEASE_HEAD.exec(trimmed);
+    if (matched === null) syntaxErrorAt(undefined);
+    return { command: 'release', tag: 'RELEASE', name: parseSavepointName(matched[1]!) };
+  }
+  if (head === 'ROLLBACK') {
+    const matched = ROLLBACK_TO_HEAD.exec(trimmed);
+    if (matched !== null) {
+      return { command: 'rollback-to', tag: 'ROLLBACK', name: parseSavepointName(matched[1]!) };
+    }
+  }
+  if (head === 'SET') {
+    const setTransaction = parseSetTransaction(trimmed);
+    if (setTransaction !== null) return setTransaction;
+  }
   const spec = TRANSACTION_HEADS[head];
   if (spec === undefined) return null;
-  const tokens = source.trim().toUpperCase().split(/[\s,]+/).filter((token) => token.length > 0);
+  const tokens = trimmed.toUpperCase().split(/[\s,]+/).filter((token) => token.length > 0);
   let index = 1;
   if (head === 'START') {
     if (tokens[index] !== 'TRANSACTION') syntaxErrorAt('START');
     index += 1;
-    index = parseTransactionModes(tokens, index);
+    index = parseTransactionModes(tokens, index).next;
   } else if (spec.modes) {
     if (tokens[index] === 'WORK' || tokens[index] === 'TRANSACTION') index += 1;
-    index = parseTransactionModes(tokens, index);
+    index = parseTransactionModes(tokens, index).next;
   } else if (tokens[index] === 'WORK' || tokens[index] === 'TRANSACTION') {
     index += 1;
   }
@@ -505,6 +583,8 @@ export class PgSession {
   #cancelRequested = false;
   #closed = false;
   #txState: 'idle' | 'active' | 'failed' = 'idle';
+  #savepoints: string[] = [];
+  #querySeen = false;
 
   constructor(options: PgSessionOptions) {
     this.#engine = options.engine;
@@ -564,28 +644,86 @@ export class PgSession {
     return 'I';
   }
 
+  #endTransaction(): void {
+    this.#txState = 'idle';
+    this.#savepoints.length = 0;
+    this.#querySeen = false;
+  }
+
+  #findSavepoint(name: string): number {
+    const index = this.#savepoints.lastIndexOf(name);
+    if (index === -1) throw pgError('3B001', `savepoint "${name}" does not exist`);
+    return index;
+  }
+
   #applyTransaction(statement: TransactionStatement): void {
-    if (statement.command === 'begin') {
-      if (this.#txState === 'active') {
-        this.#notice('25001', 'there is already a transaction in progress');
-      } else {
-        this.#txState = 'active';
+    if (this.#txState === 'failed' && !canRunInFailedBlock(statement)) {
+      throw pgError('25P02', 'current transaction is aborted, commands ignored until end of transaction block');
+    }
+    switch (statement.command) {
+      case 'begin': {
+        if (this.#txState === 'active') {
+          this.#notice('25001', 'there is already a transaction in progress');
+        } else {
+          this.#txState = 'active';
+          this.#savepoints.length = 0;
+          this.#querySeen = false;
+        }
+        this.#send(commandComplete(statement.tag));
+        return;
       }
-      this.#send(commandComplete(statement.tag));
-      return;
+      case 'savepoint': {
+        if (this.#txState === 'idle') throw pgError('25P01', 'SAVEPOINT can only be used in transaction blocks');
+        this.#savepoints.push(statement.name!);
+        this.#send(commandComplete(statement.tag));
+        return;
+      }
+      case 'release': {
+        if (this.#txState === 'idle') throw pgError('25P01', 'RELEASE SAVEPOINT can only be used in transaction blocks');
+        this.#savepoints.length = this.#findSavepoint(statement.name!);
+        this.#send(commandComplete(statement.tag));
+        return;
+      }
+      case 'rollback-to': {
+        if (this.#txState === 'idle') throw pgError('25P01', 'ROLLBACK TO SAVEPOINT can only be used in transaction blocks');
+        this.#savepoints.length = this.#findSavepoint(statement.name!) + 1;
+        this.#txState = 'active';
+        this.#send(commandComplete(statement.tag));
+        return;
+      }
+      case 'set-transaction': {
+        if (this.#txState === 'idle') {
+          this.#notice('25001', 'SET TRANSACTION can only be used in transaction blocks');
+          this.#send(commandComplete(statement.tag));
+          return;
+        }
+        if (statement.isolationLevel === true && this.#querySeen) {
+          throw pgError('25001', 'SET TRANSACTION ISOLATION LEVEL must be called before any query');
+        }
+        this.#send(commandComplete(statement.tag));
+        return;
+      }
+      case 'set-session': {
+        this.#send(commandComplete(statement.tag));
+        return;
+      }
+      case 'commit':
+      case 'rollback': {
+        if (this.#txState === 'failed') {
+          this.#endTransaction();
+          this.#send(commandComplete('ROLLBACK'));
+          return;
+        }
+        if (this.#txState === 'active') {
+          this.#endTransaction();
+          this.#send(commandComplete(statement.tag));
+          return;
+        }
+        this.#notice('25P01', 'there is no transaction in progress');
+        this.#send(commandComplete(statement.tag));
+        return;
+      }
     }
-    if (this.#txState === 'failed') {
-      this.#txState = 'idle';
-      this.#send(commandComplete('ROLLBACK'));
-      return;
-    }
-    if (this.#txState === 'active') {
-      this.#txState = 'idle';
-      this.#send(commandComplete(statement.tag));
-      return;
-    }
-    this.#notice('25P01', 'there is no transaction in progress');
-    this.#send(commandComplete(statement.tag));
   }
 
   #pump(): void {
@@ -857,7 +995,7 @@ export class PgSession {
       return;
     }
     const transaction = parseTransactionCommand(normalized);
-    if (this.#txState === 'failed' && (transaction === null || transaction.command === 'begin')) {
+    if (this.#txState === 'failed' && transaction === null) {
       throw pgError('25P02', 'current transaction is aborted, commands ignored until end of transaction block');
     }
     if (transaction !== null) {
@@ -873,6 +1011,7 @@ export class PgSession {
     }
     classifyReadOnlyStatement(normalized);
     const vars = this.#varsWithHints(hints);
+    if (this.#txState === 'active') this.#querySeen = true;
     const outcome = this.#runQuery(normalized, vars, undefined);
     this.#sendSelectResult(outcome, normalized);
     this.#send(readyForQuery(this.#readyStatus()));
@@ -1035,7 +1174,7 @@ export class PgSession {
     }
     const transaction = parseTransactionCommand(normalized);
     if (transaction !== null) {
-      if (this.#txState === 'failed' && transaction.command === 'begin') {
+      if (this.#txState === 'failed' && !canRunInFailedBlock(transaction)) {
         throw pgError('25P02', 'current transaction is aborted, commands ignored until end of transaction block');
       }
       this.#statements.set(name, {
@@ -1088,7 +1227,7 @@ export class PgSession {
     if (statement === undefined) {
       throw pgError('26000', `prepared statement "${statementName}" does not exist`);
     }
-    if (this.#txState === 'failed' && (statement.transaction === null || statement.transaction.command === 'begin')) {
+    if (this.#txState === 'failed' && (statement.transaction === null || !canRunInFailedBlock(statement.transaction))) {
       throw pgError('25P02', 'current transaction is aborted, commands ignored until end of transaction block');
     }
     const rawParamFormats = readFormatCodes(reader);
@@ -1120,6 +1259,7 @@ export class PgSession {
         this.#cancelRequested = false;
         throw pgError('57014', 'canceling statement due to user request');
       }
+      if (this.#txState === 'active') this.#querySeen = true;
       outcome = this.#runQuery(statement.text, this.#varsWithHints(statement.hints), params);
       shape = inferColumns(outcome.results.rows as readonly JsonValue[], statement.explicitColumns);
     }
