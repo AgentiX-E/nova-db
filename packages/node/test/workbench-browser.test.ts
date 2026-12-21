@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium } from 'playwright-core';
+import { chromium, type Page } from 'playwright-core';
 import { parseUserConfig } from '../src/config.ts';
 import { createNovaServer, type NovaServer } from '../src/http/server.ts';
 
@@ -15,12 +15,13 @@ interface TestServer {
   close(): Promise<void>;
 }
 
-async function start(): Promise<TestServer> {
+async function start(overrides: Record<string, unknown> = {}): Promise<TestServer> {
   const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-browser-'));
   const config = parseUserConfig({
     dataDir: dir,
     listen: { host: '127.0.0.1', port: 0 },
     storage: { fsync: false },
+    ...overrides,
   });
   const server = createNovaServer(config);
   const { host, port } = await server.listen();
@@ -85,6 +86,34 @@ function resolveBrowser(): string {
     throw new Error('no Chromium-compatible browser executable is available for Workbench browser tests');
   }
   return found;
+}
+
+async function attachAxe(page: Page): Promise<() => Promise<string[]>> {
+  const axeSource = readFileSync(require.resolve('axe-core/axe.min.js'), 'utf8');
+  await page.evaluate(axeSource);
+  return async () =>
+    page.evaluate(async () => {
+      const scope = globalThis as unknown as {
+        axe: { run: () => Promise<{ violations: { id: string; help: string }[] }> };
+      };
+      const report = await scope.axe.run();
+      return report.violations.map((violation) => `${violation.id}: ${violation.help}`);
+    });
+}
+
+async function renderStoredView(page: Page, viewId: string): Promise<void> {
+  await page.fill('#view-id', viewId);
+  await page.click('#view-form button[type="submit"]');
+  const selector =
+    viewId.length === 0
+      ? '#status[data-state="error"]'
+      : `#result[data-view-id="${viewId}"], #status[data-state="error"]`;
+  await page.waitForFunction((wanted) => {
+    const scope = globalThis as unknown as {
+      document: { querySelector: (query: string) => unknown };
+    };
+    return scope.document.querySelector(wanted) !== null;
+  }, selector);
 }
 
 const require = createRequire(import.meta.url);
@@ -244,6 +273,226 @@ test('workbench browser reference page renders server-compiled charts and passes
       return report.violations.map((violation) => violation.id);
     });
     assert.ok(detected.includes('image-alt'));
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await ts.close();
+  }
+});
+
+
+test('workbench reference page renders any stored view and honors negotiated renderers', async () => {
+  const ts = await start({ workbench: { allowThirdPartyRenderers: true } });
+  await seedSales(ts.base);
+  const compiled = await apiResults(ts.base, 'POST', '/workbench/charts/compile', {
+    question: 'Revenue by region',
+    query: { lang: 'sql', tables: ['sales'], text: 'SELECT region, revenue FROM sales' },
+  });
+  const queryRef = String((compiled.view as { payload: { queryRef: string } }).payload.queryRef);
+  await apiResults(ts.base, 'POST', '/workbench/renderers', {
+    name: 'acme-top',
+    kinds: ['workbench.table'],
+    priority: 50,
+    requiredPayload: ['columns'],
+    module: '/workbench/ui/renderers.mjs',
+    export: 'renderTableBoard',
+  });
+  await apiResults(ts.base, 'POST', '/workbench/renderers', {
+    name: 'acme-stage',
+    kinds: ['acme.stage'],
+    priority: 20,
+    requiredPayload: ['queryRef'],
+    module: '/workbench/ui/renderers.mjs',
+    export: 'renderTableBoard',
+  });
+  await apiResults(ts.base, 'POST', '/workbench/views', {
+    viewId: 'acme-view',
+    kind: 'acme.stage',
+    title: 'Acme stage',
+    payload: { queryRef, alt: 'Acme rows', columns: ['region', 'revenue'] },
+  });
+  await apiResults(ts.base, 'POST', '/workbench/views', {
+    viewId: 'table-bare',
+    kind: 'workbench.table',
+    payload: { queryRef, alt: 'Bare rows' },
+  });
+  await apiResults(ts.base, 'POST', '/workbench/views', {
+    viewId: 'table-top',
+    kind: 'workbench.table',
+    payload: { queryRef, alt: 'Top rows', columns: ['region', 'revenue'] },
+  });
+  await apiResults(ts.base, 'POST', '/workbench/views', {
+    viewId: 'chart-bare',
+    kind: 'chart.board',
+    payload: { queryRef },
+  });
+
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => pageErrors.push(error.message));
+    await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('html[data-workbench="ready"]');
+    const runAxe = await attachAxe(page);
+    assert.deepEqual(await runAxe(), []);
+
+    await renderStoredView(page, 'acme-view');
+    assert.equal(await page.getAttribute('#result', 'data-renderer'), 'acme-stage');
+    assert.equal(await page.getAttribute('#result', 'data-view-id'), 'acme-view');
+    assert.equal(await page.locator('#result section.view').getAttribute('data-kind'), 'acme.stage');
+    assert.equal(await page.locator('#result table caption').textContent(), 'Data for Acme rows');
+    assert.equal(await page.locator('#result table tbody tr').count(), 3);
+    assert.equal(await page.locator('#result th[data-column="revenue"] button').textContent(), 'revenue');
+    assert.deepEqual(await runAxe(), []);
+
+    await renderStoredView(page, 'table-bare');
+    assert.equal(await page.getAttribute('#result', 'data-renderer'), 'table-board');
+    assert.equal(await page.locator('#result table caption').textContent(), 'Data for Bare rows');
+    assert.equal(await page.locator('#result th').count(), 2);
+
+    await renderStoredView(page, 'table-top');
+    assert.equal(await page.getAttribute('#result', 'data-renderer'), 'acme-top');
+
+    await renderStoredView(page, 'chart-bare');
+    assert.match(
+      (await page.locator('#error').textContent()) ?? '',
+      /E_UI_NO_MODULE: renderer chart-server has no browser module/,
+    );
+    assert.equal(await page.locator('#result').isVisible(), false);
+
+    await renderStoredView(page, 'missing-view');
+    assert.match((await page.locator('#error').textContent()) ?? '', /E_VIEW_NOT_FOUND/);
+    assert.equal(await page.locator('#result').isVisible(), false);
+
+    await renderStoredView(page, '');
+    assert.match((await page.locator('#error').textContent()) ?? '', /E_VIEW_BAD_INPUT: view id is required/);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await ts.close();
+  }
+});
+
+test('workbench table views sort and page rows with accessible controls', async () => {
+  const ts = await start();
+  assert.equal(await api(ts.base, 'POST', '/tables', { tableName: 'orders', key: { partitionKey: 'region' } }), 202);
+  for (const [region, revenue] of [
+    ['East', 120],
+    ['West', 80],
+    ['North', 60],
+    ['South', 150],
+    ['Central', 95],
+  ] as const) {
+    assert.equal(await api(ts.base, 'PUT', `/tables/orders/items/${region}`, { region, revenue }), 200);
+  }
+  const compiled = await apiResults(ts.base, 'POST', '/workbench/charts/compile', {
+    question: 'Revenue by region',
+    query: { lang: 'sql', tables: ['orders'], text: 'SELECT region, revenue FROM orders' },
+  });
+  const queryRef = String((compiled.view as { payload: { queryRef: string } }).payload.queryRef);
+  await apiResults(ts.base, 'POST', '/workbench/views', {
+    viewId: 'orders-table',
+    kind: 'workbench.table',
+    title: 'Orders',
+    payload: { queryRef, columns: ['region', 'revenue'], alt: 'Orders rows', pageSize: 2 },
+  });
+  await apiResults(ts.base, 'POST', '/workbench/views', {
+    viewId: 'bad-page-table',
+    kind: 'workbench.table',
+    payload: { queryRef, alt: 'Bad paging', pageSize: 0 },
+  });
+
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => pageErrors.push(error.message));
+    await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('html[data-workbench="ready"]');
+    const runAxe = await attachAxe(page);
+
+    await renderStoredView(page, 'orders-table');
+    assert.equal(await page.getAttribute('#result', 'data-renderer'), 'table-board');
+    const rowsText = async (): Promise<string[]> =>
+      page.locator('#result table tbody tr').allTextContents();
+    assert.deepEqual(await rowsText(), ['Central95', 'East120']);
+    const statusText = async (): Promise<string> =>
+      (await page.locator('#result .table-status').textContent()) ?? '';
+    assert.equal(await statusText(), 'Page 1 of 3 (rows 1-2 of 5)');
+    assert.equal(await page.locator('#result .table-pager button:disabled').count(), 1);
+    assert.equal(await page.locator('#result .table-pager button').first().isDisabled(), true);
+
+    await page.click('#result .table-pager button:has-text("Next")');
+    assert.deepEqual(await rowsText(), ['North60', 'South150']);
+    assert.equal(await statusText(), 'Page 2 of 3 (rows 3-4 of 5)');
+    await page.click('#result .table-pager button:has-text("Next")');
+    assert.deepEqual(await rowsText(), ['West80']);
+    assert.equal(await statusText(), 'Page 3 of 3 (rows 5-5 of 5)');
+    assert.equal(await page.locator('#result .table-pager button').last().isDisabled(), true);
+    await page.click('#result .table-pager button:has-text("Previous")');
+    assert.deepEqual(await rowsText(), ['North60', 'South150']);
+    assert.equal(await statusText(), 'Page 2 of 3 (rows 3-4 of 5)');
+
+    const revenueSort = page.locator('#result th[data-column="revenue"] button');
+    await revenueSort.click();
+    assert.equal(await page.locator('#result th[data-column="revenue"]').getAttribute('aria-sort'), 'ascending');
+    assert.equal(await page.locator('#result th[data-column="region"]').getAttribute('aria-sort'), 'none');
+    assert.deepEqual(await rowsText(), ['North60', 'West80']);
+    assert.equal(await statusText(), 'Page 1 of 3 (rows 1-2 of 5)');
+    await page.click('#result .table-pager button:has-text("Next")');
+    assert.deepEqual(await rowsText(), ['Central95', 'East120']);
+    await revenueSort.click();
+    assert.equal(await page.locator('#result th[data-column="revenue"]').getAttribute('aria-sort'), 'descending');
+    assert.deepEqual(await rowsText(), ['South150', 'East120']);
+    await page.click('#result .table-pager button:has-text("Next")');
+    assert.deepEqual(await rowsText(), ['Central95', 'West80']);
+    await revenueSort.click();
+    assert.equal(await page.locator('#result th[data-column="revenue"]').getAttribute('aria-sort'), 'none');
+    assert.deepEqual(await rowsText(), ['Central95', 'East120']);
+    await page.click('#result .table-pager button:has-text("Next")');
+    await page.click('#result .table-pager button:has-text("Next")');
+    assert.deepEqual(await rowsText(), ['West80']);
+    assert.equal(await statusText(), 'Page 3 of 3 (rows 5-5 of 5)');
+
+    const regionSort = page.locator('#result th[data-column="region"] button');
+    await regionSort.click();
+    assert.equal(await page.locator('#result th[data-column="region"]').getAttribute('aria-sort'), 'ascending');
+    assert.deepEqual(await rowsText(), ['Central95', 'East120']);
+    await page.click('#result .table-pager button:has-text("Next")');
+    assert.deepEqual(await rowsText(), ['North60', 'South150']);
+    await page.click('#result .table-pager button:has-text("Next")');
+    assert.deepEqual(await rowsText(), ['West80']);
+    assert.equal(await statusText(), 'Page 3 of 3 (rows 5-5 of 5)');
+    await page.click('#result .table-pager button:has-text("Previous")');
+    await page.click('#result .table-pager button:has-text("Previous")');
+    assert.equal(await page.locator('#result .table-pager button').first().isDisabled(), true);
+    assert.deepEqual(await runAxe(), []);
+
+    await page.setViewportSize({ width: 420, height: 900 });
+    const mobileScrollWidth = await page.evaluate(() => {
+      const doc = (
+        globalThis as unknown as {
+          document: { documentElement: { scrollWidth: number } };
+        }
+      ).document;
+      return doc.documentElement.scrollWidth;
+    });
+    assert.ok(mobileScrollWidth <= 420, `paged table overflows the 420px viewport: ${mobileScrollWidth}`);
+    assert.deepEqual(await runAxe(), []);
+    await page.setViewportSize({ width: 1280, height: 900 });
+
+    await renderStoredView(page, 'bad-page-table');
+    assert.match((await page.locator('#error').textContent()) ?? '', /E_UI_BAD_PAGE_SIZE/);
+    assert.equal(await page.locator('#result').isVisible(), false);
     assert.deepEqual(pageErrors, []);
   } finally {
     await browser.close();

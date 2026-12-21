@@ -454,7 +454,11 @@ View actions are dispatched with `POST /workbench/actions`; the response carries
 or `rebind` (with `model`), a `forwarded` control-plane target that is reported, not
 called, by this endpoint. With `workbench.allowThirdPartyRenderers: true`,
 `POST /workbench/renderers` registers a custom renderer and
-`DELETE /workbench/renderers/<name>?force=true` removes it.
+`DELETE /workbench/renderers/<name>?force=true` removes it; the reference page at
+`/workbench/ui/` renders any stored view id through `GET /workbench/views/{viewId}`
+(honoring the negotiated renderer), renders third-party kinds covered by the manifest, and
+lets `workbench.table` views sort by column and page with an optional `payload.pageSize`
+(integer 1–1000).
 
 ## Read-only PostgreSQL wire surface
 

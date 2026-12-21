@@ -529,7 +529,7 @@ when it is not supplied explicitly.
 | `POST /workbench/actions` | Dispatch a view action (`viewId`, `actionId`, optional object `payload`); returns the `CUSTOM` event, an optional `forwarded` target and, when audit is enabled, the audit receipt |
 | `GET /workbench/adapters` | Report the `json` and `openui` presentation adapters |
 | `POST /workbench/compile` | Adapt a stored view (`viewId`, `adapter`) into an OpenUI program or JSON descriptor |
-| `GET /workbench/ui/manifest` | Browser launch manifest derived from the renderer registry (no kind branching) |
+| `GET /workbench/ui/manifest` | Browser launch manifest derived from the renderer registry (no kind branching; entries include `requiredPayload` and `acceptsMajors` for payload/major-aware selection) |
 | `GET /workbench/stream?viewId=` | Server-Sent Events stream of AG-UI protocol-1.0 events with `seq` starting at 1 (`TEXT_MESSAGE_CONTENT.delta`, `RUN_FINISHED.usage` as a `TokenUsage[]` array) |
 | `GET /workbench/transports` | Negotiate a session transport (`accept`, `require`, `prefer`, `mode`) against the deployment catalog |
 | `GET /workbench/link` | Read the deterministic link snapshot (epoch, `seq`, channels ordered by name) |
@@ -653,13 +653,27 @@ and echoes `{removed, kinds, acceptsMajors, builtin}`; built-ins need `force=tru
 `chart-board` renders an accessible SVG figure (`role="img"` with a `<title>`) plus a
 captioned data table, `table-board` renders a captioned table using optional
 `payload.columns` (non-empty string array; malformed columns fail closed with
-`E_UI_BAD_COLUMNS`), and `layout-board` composes its sorted panels by region headings
-(`main`, `side`, then other regions) through a generic runtime context that resolves each
-child view's renderer from the manifest, so nested panels never branch on kind. The page
-offers a chart form (`POST /workbench/charts/compile`) and a layout form that loads
-`GET /workbench/layouts/{layoutId}`; it is covered by a headless Chromium + axe-core test
-that renders both and asserts zero accessibility violations on desktop and 420×900 mobile
-viewports.
+`E_UI_BAD_COLUMNS`) with sortable column headers and optional paging, and `layout-board`
+composes its sorted panels by region headings (`main`, `side`, then other regions) through
+a generic runtime context that resolves each child view's renderer from the manifest, so
+nested panels never branch on kind. The page offers a chart form
+(`POST /workbench/charts/compile`), a layout form that loads
+`GET /workbench/layouts/{layoutId}`, and a view form that loads any stored view through
+`GET /workbench/views/{viewId}`: when the server returns a negotiated `renderer`, the page
+uses exactly that manifest entry, answering `E_UI_NO_MODULE` if the negotiated renderer has
+no browser module (for example the server-only `chart-server`), and otherwise selects the
+first manifest entry covering the kind, contract major (`acceptsMajors`) and payload keys
+(`requiredPayload`) in registry priority order. Third-party registered kinds render through
+the same path when their module and export resolve to a same-origin served asset. Every
+`table-board` header carries a button; clicking cycles `aria-sort` through
+`ascending`, `descending` and `none`, comparing numbers numerically and other cells by
+their rendered text with missing values last, and sorting returns to the first page. When
+`payload.pageSize` is set (integer 1–1000, otherwise `E_UI_BAD_PAGE_SIZE`) and rows exceed
+it, `Previous`/`Next` buttons are disabled at the ends and a polite live status reports
+`Page P of N (rows A-B of T)`. The page is covered by headless Chromium + axe-core tests
+that render stored views of built-in and third-party kinds, assert negotiated renderer
+selection, exercise sorting and paging, and assert zero accessibility violations on
+desktop and 420×900 mobile viewports.
 
 Implementation limits: this slice ships the `chart.board`, `workbench.table` and
 `workbench.layout` browser renderers, the `json` and `openui` adapters, and in-memory
@@ -673,9 +687,10 @@ row scoping on a layout filters only the outer `rows` field, not panel rows; sto
 views are not re-evaluated against per-panel ACLs beyond the recursive payload redaction
 applied on read. Action dispatch returns forwarding targets without calling control-plane
 routes itself; copy catalogues are supplied inline through `workbench.copy.catalogs` (no
-external catalogue files). The reference page does not render arbitrary third-party
-kinds; the reference browser page uses its own manifest runtime rather than an embedded
-AG-UI client, and transcript export remains design-only. The SSE event stream itself is
+external catalogue files). Third-party renderers render in the reference page only when
+their module/export names a same-origin asset the server actually serves (the bundled page
+ships only `/workbench/ui/` assets); the reference browser page uses its own manifest
+runtime rather than an embedded AG-UI client, and transcript export remains design-only. The SSE event stream itself is
 protocol-1.0 conformant (`TEXT_MESSAGE_CONTENT.delta`, `RUN_FINISHED.usage` as a
 `TokenUsage[]` array, JSON Patch ops `add`/`remove`/`replace`/`move`/`copy`/`test` with
 required `value`/`from` fields) and is consumed end-to-end in tests by the official

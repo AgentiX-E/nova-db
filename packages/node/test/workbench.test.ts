@@ -691,8 +691,12 @@ test('UI manifest derives entries from renderers and validates modules, exports 
   assert.equal(manifest.renderers[0]?.module, '/workbench/ui/renderers.mjs');
   assert.equal(manifest.renderers[0]?.export, 'renderChartBoard');
   assert.deepEqual(manifest.renderers[0]?.requires, []);
+  assert.deepEqual(manifest.renderers[0]?.requiredPayload, ['queryRef', 'alt', 'mark', 'decidedBy']);
+  assert.deepEqual(manifest.renderers[0]?.acceptsMajors, [1]);
   assert.equal(manifest.renderers[1]?.export, 'renderLayoutBoard');
+  assert.deepEqual(manifest.renderers[1]?.requiredPayload, ['panels']);
   assert.equal(manifest.renderers[2]?.export, 'renderTableBoard');
+  assert.deepEqual(manifest.renderers[2]?.requiredPayload, ['queryRef']);
   assert.deepEqual(manifest.omitted, ['chart-server']);
   assert.deepEqual(manifest.importMap, { imports: {}, nonShareable: [] });
   assert.deepEqual(manifest.shared, []);
@@ -718,6 +722,8 @@ test('UI manifest derives entries from renderers and validates modules, exports 
     nonShareable: ['non-singleton'],
   });
   assert.deepEqual(sharedManifest.shared[0]?.consumers, ['shared-renderer']);
+  assert.deepEqual(sharedManifest.renderers[0]?.requiredPayload, []);
+  assert.deepEqual(sharedManifest.renderers[0]?.acceptsMajors, [1]);
 
   const missing = { ...renderer } as unknown as Record<string, unknown>;
   delete missing.module;

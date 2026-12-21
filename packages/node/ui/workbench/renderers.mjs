@@ -165,7 +165,36 @@ export function renderChartBoard(view, rows, doc) {
   return section;
 }
 
-/** Render a `workbench.table` descriptor from rows fetched by reference. */
+function resolvePageSize(payload) {
+  const raw = payload.pageSize;
+  if (raw === undefined) return null;
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1 || raw > 1000) {
+    throw new Error('E_UI_BAD_PAGE_SIZE: pageSize must be an integer between 1 and 1000');
+  }
+  return raw;
+}
+
+function comparePresentCells(left, right) {
+  if (typeof left === 'number' && typeof right === 'number') return left - right;
+  const leftText = formatCell(left);
+  const rightText = formatCell(right);
+  return leftText < rightText ? -1 : leftText > rightText ? 1 : 0;
+}
+
+function sortedRows(rows, column, direction) {
+  if (column === null) return rows;
+  const sign = direction === 'descending' ? -1 : 1;
+  return [...rows].sort((left, right) => {
+    const a = left[column];
+    const b = right[column];
+    const aMissing = a === null || a === undefined;
+    const bMissing = b === null || b === undefined;
+    if (aMissing || bMissing) return aMissing === bMissing ? 0 : aMissing ? 1 : -1;
+    return comparePresentCells(a, b) * sign;
+  });
+}
+
+/** Render a `workbench.table` descriptor with sortable columns and optional paging. */
 export function renderTableBoard(view, rows, doc) {
   const payload = view.payload ?? {};
   const alt =
@@ -185,14 +214,125 @@ export function renderTableBoard(view, rows, doc) {
   } else {
     throw new Error('E_UI_BAD_COLUMNS: table columns must be an array of non-empty strings');
   }
+  const pageSize = resolvePageSize(payload);
+
+  const state = { sortColumn: null, sortDirection: null, page: 0 };
   const section = doc.createElement('section');
   section.className = 'view';
   section.dataset.viewId = view.viewId;
   section.dataset.kind = view.kind;
+
   const tableWrap = doc.createElement('div');
   tableWrap.className = 'table-wrap';
-  tableWrap.appendChild(renderTable(doc, alt, rows, columns));
+  const table = doc.createElement('table');
+  const caption = doc.createElement('caption');
+  caption.textContent = `Data for ${alt}`;
+  table.appendChild(caption);
+  const thead = doc.createElement('thead');
+  const headRow = doc.createElement('tr');
+  const headers = new Map();
+  for (const column of columns) {
+    const th = doc.createElement('th');
+    th.scope = 'col';
+    th.dataset.column = column;
+    th.setAttribute('aria-sort', 'none');
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.className = 'sort-toggle';
+    button.textContent = column;
+    button.addEventListener('click', () => {
+      if (state.sortColumn !== column) {
+        state.sortColumn = column;
+        state.sortDirection = 'ascending';
+      } else if (state.sortDirection === 'ascending') {
+        state.sortDirection = 'descending';
+      } else {
+        state.sortColumn = null;
+        state.sortDirection = null;
+      }
+      state.page = 0;
+      renderTableState();
+    });
+    th.appendChild(button);
+    headRow.appendChild(th);
+    headers.set(column, th);
+  }
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+  const tbody = doc.createElement('tbody');
+  table.appendChild(tbody);
+  tableWrap.appendChild(table);
   section.appendChild(tableWrap);
+
+  let pager = null;
+  let pageStatus = null;
+  let prevButton = null;
+  let nextButton = null;
+
+  function totalPages() {
+    if (pageSize === null) return 1;
+    return Math.max(1, Math.ceil(rows.length / pageSize));
+  }
+
+  function renderTableState() {
+    for (const [column, th] of headers) {
+      th.setAttribute('aria-sort', state.sortColumn === column ? state.sortDirection : 'none');
+    }
+    const ordered = sortedRows(rows, state.sortColumn, state.sortDirection);
+    const pages = totalPages();
+    if (state.page >= pages) state.page = pages - 1;
+    const start = pageSize === null ? 0 : state.page * pageSize;
+    const end = pageSize === null ? ordered.length : Math.min(ordered.length, start + pageSize);
+    tbody.replaceChildren();
+    for (const row of ordered.slice(start, end)) {
+      const tr = doc.createElement('tr');
+      for (const column of columns) {
+        const td = doc.createElement('td');
+        td.textContent = formatCell(row[column]);
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    if (pager !== null) {
+      prevButton.disabled = state.page === 0;
+      nextButton.disabled = state.page >= pages - 1;
+      pageStatus.textContent = `Page ${state.page + 1} of ${pages} (rows ${start + 1}-${end} of ${ordered.length})`;
+    }
+  }
+
+  if (pageSize !== null && rows.length > pageSize) {
+    pager = doc.createElement('div');
+    pager.className = 'table-pager';
+    pager.setAttribute('role', 'group');
+    pager.setAttribute('aria-label', 'Table pagination');
+    prevButton = doc.createElement('button');
+    prevButton.type = 'button';
+    prevButton.textContent = 'Previous';
+    prevButton.addEventListener('click', () => {
+      if (state.page > 0) {
+        state.page -= 1;
+        renderTableState();
+      }
+    });
+    pageStatus = doc.createElement('span');
+    pageStatus.className = 'table-status';
+    pageStatus.setAttribute('aria-live', 'polite');
+    nextButton = doc.createElement('button');
+    nextButton.type = 'button';
+    nextButton.textContent = 'Next';
+    nextButton.addEventListener('click', () => {
+      if (state.page < totalPages() - 1) {
+        state.page += 1;
+        renderTableState();
+      }
+    });
+    pager.appendChild(prevButton);
+    pager.appendChild(pageStatus);
+    pager.appendChild(nextButton);
+    section.appendChild(pager);
+  }
+
+  renderTableState();
   return section;
 }
 

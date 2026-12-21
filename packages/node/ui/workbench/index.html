@@ -42,6 +42,17 @@
           <button type="submit">Render layout</button>
         </form>
       </section>
+      <section aria-labelledby="view-heading">
+        <h2 id="view-heading">View</h2>
+        <p class="lede">Render any stored view descriptor by id through the manifest-driven renderer runtime.</p>
+        <form id="view-form" novalidate>
+          <div class="field">
+            <label for="view-id">View id</label>
+            <input id="view-id" name="view-id" type="text" spellcheck="false" required>
+          </div>
+          <button type="submit">Render view</button>
+        </form>
+      </section>
       <p id="status" role="status" aria-live="polite" data-state="idle">Ready</p>
       <div id="error" role="alert" hidden></div>
       <section id="result" aria-label="Rendered view" hidden></section>

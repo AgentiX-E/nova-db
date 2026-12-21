@@ -200,3 +200,40 @@ h3 {
   border-radius: 8px;
   background: #ffffff;
 }
+
+.sort-toggle {
+  justify-self: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+}
+
+.sort-toggle:hover {
+  background: none;
+  color: inherit;
+}
+
+.table-pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.table-pager button {
+  padding: 6px 12px;
+}
+
+.table-pager button:disabled {
+  background: #9ca3af;
+  cursor: not-allowed;
+}
+
+.table-status {
+  color: #374151;
+}

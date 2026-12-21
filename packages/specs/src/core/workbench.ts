@@ -81,7 +81,9 @@ export interface UiManifestRenderer {
   readonly name: string;
   readonly kinds: readonly string[];
   readonly priority: number;
+  readonly requiredPayload: readonly string[];
   readonly capabilities: readonly string[];
+  readonly acceptsMajors: readonly number[];
   readonly module: string;
   readonly export: string;
   readonly requires: readonly string[];

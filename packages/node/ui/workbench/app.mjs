@@ -1,10 +1,12 @@
 const formEl = document.querySelector('#workbench-form');
 const layoutFormEl = document.querySelector('#layout-form');
+const viewFormEl = document.querySelector('#view-form');
 const questionEl = document.querySelector('#question');
 const queryEl = document.querySelector('#query');
 const tablesEl = document.querySelector('#tables');
 const tenantEl = document.querySelector('#tenant');
 const layoutIdEl = document.querySelector('#layout-id');
+const viewIdEl = document.querySelector('#view-id');
 const statusEl = document.querySelector('#status');
 const errorEl = document.querySelector('#error');
 const resultEl = document.querySelector('#result');
@@ -61,10 +63,38 @@ function finishRender(node, entry, view) {
   statusEl.textContent = `Rendered ${view.kind}.`;
 }
 
-function rendererEntry(manifest, kind) {
-  const entry = manifest.renderers.find((renderer) => renderer.kinds.includes(kind));
-  if (entry === undefined) throw new Error(`E_UI_NO_RENDERER: ${kind}`);
-  return entry;
+/**
+ * Resolve the renderer entry a view needs. A server-negotiated renderer name is
+ * authoritative; without one the manifest is filtered with the same payload and
+ * contract-major rules the server applies, preserving registry priority order.
+ */
+function rendererEntry(manifest, view, negotiated) {
+  if (typeof negotiated === 'string') {
+    const entry = manifest.renderers.find((renderer) => renderer.name === negotiated);
+    if (entry !== undefined) return entry;
+    if (manifest.omitted.includes(negotiated)) {
+      throw new Error(`E_UI_NO_MODULE: renderer ${negotiated} has no browser module`);
+    }
+    throw new Error(`E_UI_NO_RENDERER: renderer ${negotiated} is not served by this manifest`);
+  }
+  const kind = view.kind;
+  const candidates = manifest.renderers.filter((renderer) => renderer.kinds.includes(kind));
+  if (candidates.length === 0) throw new Error(`E_UI_NO_RENDERER: no renderer covers view kind ${kind}`);
+  const major = view.contract && typeof view.contract.major === 'number' ? view.contract.major : 1;
+  const covered = candidates.filter((renderer) =>
+    (renderer.acceptsMajors ?? [1]).includes(major),
+  );
+  if (covered.length === 0) {
+    throw new Error(`E_UI_NO_RENDERER: no renderer accepts contract major ${major} for kind ${kind}`);
+  }
+  const keys = Object.keys(view.payload ?? {});
+  const serviceable = covered.filter((renderer) =>
+    (renderer.requiredPayload ?? []).every((key) => keys.includes(key)),
+  );
+  if (serviceable.length === 0) {
+    throw new Error(`E_UI_NO_RENDERER: no renderer accepts the payload shape for kind ${kind}`);
+  }
+  return serviceable[0];
 }
 
 async function fetchRows(tenant, queryRef) {
@@ -76,9 +106,12 @@ async function fetchRows(tenant, queryRef) {
   return body.results.rows;
 }
 
-async function renderView(view, tenant) {
+async function resolveEntry(view, negotiated) {
   const manifest = await loadManifest();
-  const entry = rendererEntry(manifest, view.kind);
+  return rendererEntry(manifest, view, negotiated);
+}
+
+async function renderEntry(entry, view, tenant) {
   const module = await loadModule(entry);
   const render = module[entry.export];
   if (typeof render !== 'function') throw new Error(`E_UI_BAD_EXPORT: ${entry.export}`);
@@ -86,6 +119,11 @@ async function renderView(view, tenant) {
   const rows = queryRef === null ? [] : await fetchRows(tenant, queryRef);
   const context = { renderView: (child) => renderView(child, tenant) };
   return render(view, rows, document, context);
+}
+
+async function renderView(view, tenant, negotiated) {
+  const entry = await resolveEntry(view, negotiated);
+  return renderEntry(entry, view, tenant);
 }
 
 async function run(event) {
@@ -111,9 +149,9 @@ async function run(event) {
       throw new Error(`${body.code}: ${body.detail ?? body.title}`);
     }
     const view = body.results.view;
-    const node = await renderView(view, tenant);
-    const manifest = await loadManifest();
-    finishRender(node, rendererEntry(manifest, view.kind), view);
+    const entry = await resolveEntry(view);
+    const node = await renderEntry(entry, view, tenant);
+    finishRender(node, entry, view);
   } catch (error) {
     statusEl.dataset.state = 'error';
     statusEl.textContent = 'View could not be rendered.';
@@ -135,9 +173,9 @@ async function runLayout(event) {
       throw new Error(`${body.code}: ${body.detail ?? body.title}`);
     }
     const view = body.results.view;
-    const node = await renderView(view, tenant);
-    const manifest = await loadManifest();
-    finishRender(node, rendererEntry(manifest, view.kind), view);
+    const entry = await resolveEntry(view);
+    const node = await renderEntry(entry, view, tenant);
+    finishRender(node, entry, view);
   } catch (error) {
     statusEl.dataset.state = 'error';
     statusEl.textContent = 'Layout could not be rendered.';
@@ -145,8 +183,34 @@ async function runLayout(event) {
   }
 }
 
+async function runView(event) {
+  event.preventDefault();
+  const tenant = tenantEl.value.trim() || 'default';
+  const viewId = viewIdEl.value.trim();
+  beginRender('Loading view...');
+  try {
+    if (viewId.length === 0) throw new Error('E_VIEW_BAD_INPUT: view id is required');
+    const response = await fetch(`/workbench/views/${encodeURIComponent(viewId)}`, {
+      headers: { 'x-nova-tenant': tenant },
+    });
+    const body = await response.json();
+    if (!response.ok) {
+      throw new Error(`${body.code}: ${body.detail ?? body.title}`);
+    }
+    const view = body.results.view;
+    const entry = await resolveEntry(view, body.results.renderer);
+    const node = await renderEntry(entry, view, tenant);
+    finishRender(node, entry, view);
+  } catch (error) {
+    statusEl.dataset.state = 'error';
+    statusEl.textContent = 'View could not be rendered.';
+    showError(error instanceof Error ? error.message : String(error));
+  }
+}
+
 formEl.addEventListener('submit', run);
 layoutFormEl.addEventListener('submit', runLayout);
+viewFormEl.addEventListener('submit', runView);
 
 loadManifest()
   .then(() => {
