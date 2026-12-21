@@ -82,13 +82,13 @@ interface FakeState {
 }
 
 function fakeExtension(
-  role: 'home' | 'mirror',
+  acceptLocalWrites: boolean,
 ): { readonly state: FakeState; readonly factory: ClusterFederationFactory } {
   const state: FakeState = { started: 0, stopped: 0, authorizeCalls: 0, applied: [], host: null };
   const factory: ClusterFederationFactory = (host) => {
     state.host = host;
     const extension: ClusterFederationExtension = {
-      role,
+      acceptLocalWrites,
       ownsPath: (pathname) => pathname.startsWith('/federation/'),
       authorize: (headers) => {
         state.authorizeCalls += 1;
@@ -164,7 +164,7 @@ test('cluster node validates the federation factory and hosts an injected extens
         error instanceof ClusterConfigError && /federation must be an extension factory function/.test(error.message),
     );
 
-    const { state, factory } = fakeExtension('home');
+    const { state, factory } = fakeExtension(true);
     node = new ClusterNode({
       nodeId: 'n1',
       host: '127.0.0.1',
@@ -254,11 +254,11 @@ test('cluster node validates the federation factory and hosts an injected extens
   }
 });
 
-test('a mirror-role extension switches the cluster gateway into read-only writes', async () => {
+test('a read-only federation extension switches the cluster gateway into read-only writes', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'novadb-cluster-ext-mirror-'));
   let node: ClusterNode | null = null;
   try {
-    const { state, factory } = fakeExtension('mirror');
+    const { state, factory } = fakeExtension(false);
     node = new ClusterNode({
       nodeId: 'm1',
       host: '127.0.0.1',

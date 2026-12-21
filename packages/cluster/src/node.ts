@@ -1053,10 +1053,10 @@ export class ClusterNode {
 
     this.#router.add('POST', '/kv/:groupId', async (params, ctx) => {
       const groupId = this.#requireGroupParam(params.groupId as string);
-      if (this.#federation?.role === 'mirror') {
+      if (this.#federation !== null && !this.#federation.acceptLocalWrites) {
         throw new NovaError(
           'E_FEDERATION_READ_ONLY',
-          `group ${groupId} is served read-only because this cluster is a mirror`,
+          `group ${groupId} is served read-only because this federation topology rejects local writes`,
           { groupId },
         );
       }

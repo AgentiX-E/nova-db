@@ -45,7 +45,8 @@ export interface ClusterFederationSummary {
  * factory that receives the host capabilities.
  */
 export interface ClusterFederationExtension {
-  readonly role: 'home' | 'mirror';
+  /** Whether the layered federation topology accepts local data-plane writes. */
+  readonly acceptLocalWrites: boolean;
   ownsPath(pathname: string): boolean;
   authorize(headers: IncomingMessage['headers']): void;
   start(): void;

@@ -79,7 +79,7 @@ half of the release permit.
 | G1 Documentation and lint | All documents complete and consistent; no stale identifiers; all modules pass syntax and forbidden-import checks |
 | G2 Test coverage | Unit and integration tests pass; every gated source file reaches ≥ 95% statements, branches, functions, and lines; core files target 100%; coverage is measured by V8 instrumentation, not estimated |
 | G3 Determinism | Repeated runs of every experiment produce byte-identical evidence files |
-| G4 Fault injection | Crash, partition, restart, stale leader, and mirror failure produce only named refusals or bounded recovery |
+| G4 Fault injection | Crash, partition, restart, stale leader, and federation peer failure produce only named refusals or bounded recovery |
 | G5 Regression baseline | Every performance claim has a recorded baseline; any regression is either reverted or justified with a new measurement |
 | G6 Public benchmark execution | At least the applicable public benchmark suites are executed in CI with published artifacts and pinned configuration |
 | G7 Ablation | Every optional module's contribution is measured by removing it with all else fixed |

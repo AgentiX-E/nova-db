@@ -149,48 +149,70 @@ A second federation layer links independent single-cluster runtimes. It is deliv
 `@agentix-e/db-federation@3.0.0`; the federation package injects its runtime factory into the
 cluster through the cluster-owned extension port, so the cluster never imports upward. The
 target topology is per-DC independent Raft groups exchanging immutable object references with
-dual deduplication on `(origin, lsn)` and `(dc, uri, watermark)`. The current home-to-mirror
-runtime is still a non-conforming prototype recorded in
-[design-conformance.md](design-conformance.md) (its duplicate fast path uses the base
-`DedupRing`); it is not the final federation contract. A cluster declares a `federation` block
-with a `clusterId`, a dedicated bearer `authToken`, a `role` (`home` or `mirror`), optional
-outbound `peers`, an `allow` list of admitted origins, a request `timeoutMs`, a per-origin
-sliding-window `quotaPerMinute`, `maxAttempts`, dispatch and anti-entropy intervals, a Merkle
-`buckets` count and a dispatch `batchSize`; the `novadb-federation` CLI wires it via
+dual deduplication on `(origin, lsn)` and `(dc, uri, watermark)`. The current runtime
+implements symmetric `active-active` and `primary-standby` topologies with HLC-stamped
+last-writer-wins convergence (D-N8d) and still does not conform to the complete target
+design recorded in [design-conformance.md](design-conformance.md): per-DC independent
+groups, `(dc, uri, watermark)` deduplication, mTLS transport, explicit refusal of cross-DC
+fan-out sums and read-only standby watermark subscriptions remain open. A cluster declares
+a `federation` block with a `clusterId`, a dedicated bearer `authToken`, a `topology`
+(`active-active` or `primary-standby`, default `primary-standby`), `acceptLocalWrites`
+(default `true`; `active-active` requires `true`, and a read-only `primary-standby` standby
+sets `false`), optional outbound `peers`, an `allow` list of admitted origins (defaulting to
+the peer cluster ids), a request `timeoutMs`, a per-origin sliding-window `quotaPerMinute`,
+`maxAttempts`, dispatch and anti-entropy intervals, a Merkle `buckets` count and a dispatch
+`batchSize`. A writable node requires at least one outbound peer; a read-only node requires a
+non-empty `allow` list and no outbound peers. The `novadb-federation` CLI wires it via
 `createFederationExtension` while `novadb-cluster` hosts a plain single cluster.
 
-- **Immutable reference envelopes.** Every committed log entry becomes a content-addressed
-  envelope `{protocol: 1, kind, origin, groupId, version, term, fencingToken, op, key,
-  value?, digest}` where `digest` is the SHA-256 of the canonical body and `fencingToken`
-  is `<term>:<version>`. `SET`, `DELETE`, successful `CAS` (as `SET`) and `NOOP` entries are
-  mirrored; failed `CAS` becomes `NOOP`. Repair envelopes use the same shape with
-  `kind: "repair"` and an explicit authority version. Envelope identity is stable across
-  retries: `entry:<origin>:<group>:<version>` or a digest-qualified repair id.
-- **Durable outbox and idempotent inbox.** A home cluster appends every envelope per peer in
-  a cursor-tracked outbox persisted atomically; dispatch sends bounded batches, totals
-  applied/duplicate outcomes, and retries only classified retryable failures until
+- **HLC-stamped immutable reference envelopes.** Each runtime persists an HLC clock from the
+  `db-federation` primitives, restores it from the inbox ledger and advances it with
+  `observe` on every ingested batch. Every committed log entry becomes a content-addressed
+  envelope `{protocol: 1, kind, origin, groupId, version, term, stamp, fencingToken, op, key,
+  value?, digest}` where `stamp` is the canonical `hlcToKey` form of the issuing node's HLC
+  timestamp (`wallTime:logical:nodeId`), `digest` is the SHA-256 of the canonical body
+  including `stamp`, and `fencingToken` is `<term>:<version>`. Entry envelopes are stamped
+  by the origin node; repair envelopes may be stamped by the repairing node. Envelope
+  identity is stable across retries: `entry:<origin>:<group>:<version>` or a
+  digest-qualified repair id. `SET`, `DELETE`, successful `CAS` (as `SET`) and `NOOP`
+  entries are mirrored; failed `CAS` becomes `NOOP`.
+- **Durable outbox and idempotent inbox v2.** A writable node appends local envelopes per
+  peer in a cursor-tracked outbox persisted atomically; dispatch sends bounded batches,
+  totals applied/duplicate outcomes, and retries only classified retryable failures until
   `maxAttempts`, after which batches become dead letters that an explicit retry route can
-  requeue. A mirror admits only allow-listed origins and persists an inbox ledger recording
-  `applying` or `applied` per envelope plus the latest authority version per key. Replays of
-  an applied envelope are duplicates; older versions are stale; conflicting digests for an
-  existing identity fail with `E_FEDERATION_ENVELOPE_CONFLICT`. A repair identity that was
-  applied before is re-applied when the mirror value has drifted again.
+  requeue. A node with `acceptLocalWrites: false` neither dispatches nor records local
+  writes; entries ingested with a `fed:`/`fed-ae:` request id are never re-broadcast, which
+  suppresses relay loops in active-active topologies. The inbox ledger is persisted at
+  version 2 and records applied envelope ids and digests, log-entry positions keyed by
+  `(origin, groupId, version)`, per-key watermarks `{stamp, origin, version, valueDigest}`
+  keyed by `[groupId, key]` and the node HLC clock. Replays of an applied envelope are
+  duplicates; a conflicting digest for an existing identity fails with
+  `E_FEDERATION_ENVELOPE_CONFLICT`.
+- **LWW convergence with digest tie-break.** Each incoming envelope is compared against the
+  key watermark in a total order: HLC stamp comparison first, then on equal stamps the
+  content digest with tombstones (null value digests) ordered first and remaining digests
+  in lexicographic order. An older order is `stale`; a newer order wins and replaces the
+  watermark; an equal order is an idempotent duplicate. Both active-active sides therefore
+  converge on the same winner for concurrent writes without last-arrival dependence.
 - **Merkle bucket anti-entropy.** Each group digest partitions keys into deterministic
   FNV-1a buckets and hashes canonical `[key, value]` pairs per bucket and the bucket list.
-  Reconciliation snapshots local state, compares bucket digests with the mirror, fetches key
-  digests only for differing buckets and pushes the minimal SET/DELETE repair envelopes.
-  Outbound dispatch is serialized and drained before comparison so repairs never overtake
-  in-flight committed entries. A repair that already matches mirror state is idempotent; a
-  later drift is repaired again without unbounded writes.
+  Reconciliation snapshots local state and per-key stamps for each group, compares bucket
+  digests with the peer, fetches key digests only for differing buckets and pushes the
+  minimal SET/DELETE repair envelopes stamped with the key's stamp (or a deterministic
+  genesis stamp when no local stamp exists, deliberately not advancing the local clock, so
+  active-active peers cannot mint ever-newer repair stamps that overwrite each other). A
+  repair re-applies only when the peer state has drifted again and is a duplicate otherwise.
 - **Control bridge and admission.** `/federation/*` routes authenticate with the federation
   bearer token and require `x-novadb-federation: 1`, independent of the node bearer token.
   Unknown origins fail with `E_FEDERATION_FORBIDDEN`, malformed bodies with
-  `E_FEDERATION_PROTOCOL`, invalid envelope digests with `E_FEDERATION_ENVELOPE_INVALID`,
-  quota exhaustion with `429 E_FEDERATION_QUOTA_EXCEEDED` and `Retry-After`, and peer or
-  gateway faults with named `E_FEDERATION_UNAVAILABLE` or `E_FEDERATION_BAD_RESPONSE`
-  codes. Mirrors refuse local writes on `POST /kv/{groupId}` with
-  `E_FEDERATION_READ_ONLY`. The configured federation capability is advertised as
-  `federation`, and `GET /cluster?include=federation` reports allow list, timeout and quota.
+  `E_FEDERATION_PROTOCOL`, invalid envelope digests or stamps with
+  `E_FEDERATION_ENVELOPE_INVALID`, quota exhaustion with `429 E_FEDERATION_QUOTA_EXCEEDED`
+  and `Retry-After`, and peer or gateway faults with named `E_FEDERATION_UNAVAILABLE` or
+  `E_FEDERATION_BAD_RESPONSE` codes. A node with `acceptLocalWrites: false` refuses local
+  writes on `POST /kv/{groupId}` with `E_FEDERATION_READ_ONLY`. `GET /federation/status`
+  reports `topology` and `acceptLocalWrites`, the configured federation capability is
+  advertised as `federation`, and `GET /cluster?include=federation` reports allow list,
+  timeout and quota.
 
 ### 3.6 PostgreSQL wire read-only surface
 
@@ -493,7 +515,8 @@ The port has a closed error vocabulary aligned with the published Operon specifi
 `E_STORAGE_IDEMPOTENCY_CONFLICT`, `E_STORAGE_EPOCH_FENCED`,
 `E_STORAGE_POSITION_CONFLICT`, `E_STORAGE_READ_ONLY`, `E_STORAGE_SCHEMA`,
 `E_STORAGE_UNSUPPORTED`, and `E_STORAGE_NOT_FOUND`. Three NovaDB-backed implementations
-are defined — single-node, clustered over mTLS RPC, and dual-datacenter federated mirror —
+are defined — single-node, clustered over mTLS RPC, and dual-datacenter federated
+(`active-active` or `primary-standby`) —
 all exposing identical semantics. The write order is fixed: idempotent fold → epoch fence →
 compare-and-swap.
 
@@ -531,7 +554,7 @@ All topologies use the same public contract; no path encodes the topology.
 |---|---|
 | Single node | One process hosting control plane, data plane, and local groups; intended for development and edge |
 | Cluster | Three or more nodes; Multi-Raft groups with quorum commit, fencing, snapshots and real-TCP transport (single-cluster runtime implemented) |
-| Federated | Two or more clusters linked by asynchronous home-to-mirror federation with immutable envelopes, durable outboxes, idempotent inboxes and Merkle-bucket anti-entropy repair (runtime implemented) |
+| Federated | Two or more clusters linked by asynchronous `active-active` or `primary-standby` federation with HLC-stamped immutable envelopes, durable outboxes, version 2 idempotent inbox ledgers, LWW convergence with digest tie-break and Merkle-bucket anti-entropy repair (runtime implemented; per-DC groups, `(dc, uri, watermark)` deduplication and mTLS remain open) |
 
 Container images and Helm charts are **not** supported and no installable packaging is
 published yet. The first supported distribution will be npm packages for the Node runtime.

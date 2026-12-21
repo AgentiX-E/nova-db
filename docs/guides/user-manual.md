@@ -120,7 +120,7 @@ Errors use `application/problem+json`:
 | `E_STORAGE_EPOCH_FENCED` | 409 | Write epoch is behind the fence, or a promote did not advance the epoch |
 | `E_STORAGE_IDEMPOTENCY_CONFLICT` | 409 | Same idempotency key reused for different content; same-key duplicate checkpoints fold with `duplicate: true` |
 | `E_STORAGE_POSITION_CONFLICT` | 409 | Expected log position differs from current position |
-| `E_STORAGE_READ_ONLY` | 409 | Local write attempted on a read-only mirror |
+| `E_STORAGE_READ_ONLY` | 409 | Local write attempted on a read-only federation node |
 | `E_STORAGE_SCHEMA` | 400 | Malformed storage request or batch |
 | `E_STORAGE_UNSUPPORTED` | 400 | Unknown storage operation |
 | `E_NOT_LEADER` | 409 | Non-leader received a direct write or no group leader is known yet |
@@ -131,7 +131,7 @@ Errors use `application/problem+json`:
 | `E_FEDERATION_PROTOCOL` | 400 | Federation control body or protocol header is malformed |
 | `E_FEDERATION_ENVELOPE_INVALID` | 422 | Reference envelope fails shape or digest validation |
 | `E_FEDERATION_ENVELOPE_CONFLICT` | 409 | Envelope identity is reused with a different digest |
-| `E_FEDERATION_READ_ONLY` | 409 | Local data-plane write attempted on a read-only federation mirror |
+| `E_FEDERATION_READ_ONLY` | 409 | Local data-plane write attempted on a node configured with `federation.acceptLocalWrites: false` |
 | `E_FEDERATION_QUOTA_EXCEEDED` | 429 | Per-origin sliding-window federation quota is exhausted; `Retry-After` is present |
 | `E_FEDERATION_BUCKET_MISMATCH` | 409 | Peer digest bucket count does not match the local Merkle bucket count |
 | `E_FEDERATION_UNAVAILABLE` | 503 | Federation peer is unreachable or answered with a server failure; retryable |
@@ -872,23 +872,29 @@ boundary index, KV state and state digest recomputed and validated on restore. T
 is one cluster: cross-group atomic coordination is not enabled, and cluster groups do not yet
 replace the single-node table/job/tenancy data plane. When a federation extension is
 attached, the node adds the federation capability and control routes described in section
-9.2, and a `mirror` role refuses local writes.
+9.2, and a node configured with `federation.acceptLocalWrites: false` refuses local writes
+with `409 E_FEDERATION_READ_ONLY`.
 
 ### 9.2 Multi-cluster federation runtime
 
-A `federation` configuration block (`clusterId`, bearer `authToken`, `role: "home" |
-"mirror"`, optional `peers`, `allow`, `timeoutMs`, `quotaPerMinute`, `maxAttempts`,
-`dispatchIntervalMs`, `antiEntropyIntervalMs`, `buckets` and `batchSize`) links clusters
-over HTTP. Home nodes record every committed entry as an immutable content-addressed
-envelope in a durable per-peer outbox; mirrors admit only allow-listed origins and keep a
-durable per-envelope and per-key ledger. The federation routes below are registered only
-when federation is configured, authenticate with the federation bearer token and require
-`x-novadb-federation: 1`; an unconfigured node still authenticates its normal HTTP routes
-and answers `404 E_NOT_FOUND` for these paths once the node token is accepted.
+A `federation` configuration block (`clusterId`, bearer `authToken`, `topology:
+"active-active" | "primary-standby"` defaulting to `primary-standby`, `acceptLocalWrites`
+defaulting to `true`, optional outbound `peers`, `allow`, `timeoutMs`, `quotaPerMinute`,
+`maxAttempts`, `dispatchIntervalMs`, `antiEntropyIntervalMs`, `buckets` and `batchSize`)
+links clusters over HTTP. `active-active` requires `acceptLocalWrites: true`; a read-only
+`primary-standby` standby sets `acceptLocalWrites: false`, needs a non-empty `allow` list and
+must not define outbound peers; `allow` defaults to the configured peer cluster ids and a
+writable node requires at least one peer. Every node records locally committed entries as
+immutable HLC-stamped envelopes in a durable per-peer outbox, restores its HLC clock and
+inbox ledger from disk, and admits envelopes only from allow-listed origins. The federation
+routes below are registered only when federation is configured, authenticate with the
+federation bearer token and require `x-novadb-federation: 1`; an unconfigured node still
+authenticates its normal HTTP routes and answers `404 E_NOT_FOUND` for these paths once the
+node token is accepted.
 
 | Route | Behavior |
 |---|---|
-| `GET /federation/status` | Local cluster id, role, bucket count, allow list, timeout, quota, per-peer outbox counters (`pending`, `deadLetters`, `delivered`, `duplicates`, `repaired`, `rounds`, `lastError`) and mirror inbox counters (`applied`, `duplicates`, `stale`) |
+| `GET /federation/status` | Local cluster id, `topology`, `acceptLocalWrites`, bucket count, allow list, timeout, quota, per-peer outbox counters (`pending`, `deadLetters`, `delivered`, `duplicates`, `repaired`, `rounds`, `lastError`) and inbox counters (`applied`, `duplicates`, `stale`) |
 | `POST /federation/sync` | Empty-object body; drains every pending outbox batch, then runs one Merkle digest comparison and repair round per peer; returns dispatch/repair counters and `converged` |
 | `POST /federation/retry` | Body `{"peer":"<clusterId>"}`; moves that peer's dead letters back to the head of the outbox and returns `{peer, requeued}` (`404 E_NOT_FOUND` for an unknown peer) |
 | `POST /federation/envelopes` | Body `{origin, envelopes}` (`1..256` envelopes); admits origin, enforces quota, checks conflicts, applies `SET`/`DELETE`/`NOOP` or repair envelopes idempotently and returns per-envelope outcomes `applied`, `duplicate` or `stale` |
@@ -896,16 +902,25 @@ and answers `404 E_NOT_FOUND` for these paths once the node token is accepted.
 | `POST /federation/bucket-keys` | Body `{origin, groupId, buckets}`; returns key and value digests for the selected buckets of one group |
 
 Envelopes carry `protocol: 1`, `kind` (`entry` or `repair`), `origin`, `groupId`, `version`,
-`term`, `fencingToken` `<term>:<version>`, `op` (`SET`, `DELETE` or `NOOP`; repairs cannot be
-`NOOP`), `key`, optional `value` for `SET`, and a SHA-256 `digest` over the canonical body.
-Mirror admission checks shape and digest (`422 E_FEDERATION_ENVELOPE_INVALID`), rejects a
-reused identity with another digest (`409 E_FEDERATION_ENVELOPE_CONFLICT`), treats replays of
-an applied envelope as duplicates, refuses older per-key versions as stale, and treats an
-unchanged repair as a duplicate while re-applying it when mirror state has drifted again.
-Quota exhaustion returns `429 E_FEDERATION_QUOTA_EXCEEDED` with `Retry-After`. A mirror
+`term`, an HLC `stamp` (`wallTime:logical:nodeId` in canonical `hlcToKey` form),
+`fencingToken` `<term>:<version>`, `op` (`SET`, `DELETE` or `NOOP`; repairs cannot be
+`NOOP`), `key`, optional `value` for `SET`, and a SHA-256 `digest` over the canonical body
+including `stamp`. An entry envelope must be stamped by its `origin`; a repair envelope may
+be stamped by the repairing node. Admission validates shape, stamp and digest
+(`422 E_FEDERATION_ENVELOPE_INVALID`), advances the local HLC clock, rejects a reused
+identity or log-entry position with another digest
+(`409 E_FEDERATION_ENVELOPE_CONFLICT`), treats replays of an applied envelope or entry
+position as duplicates, and compares each key against its HLC watermark: HLC stamp first,
+then on equal stamps value digest with tombstones (`null`) ordered first. Older orders are
+`stale`, newer orders apply and replace the watermark, and equal orders are idempotent
+duplicates, so concurrent active-active writes converge to the same winner. Entries
+ingested with a `fed:`/`fed-ae:` request id are not re-broadcast. Quota exhaustion returns
+`429 E_FEDERATION_QUOTA_EXCEEDED` with `Retry-After`. A node with `acceptLocalWrites: false`
 rejects `POST /kv/{groupId}` with `409 E_FEDERATION_READ_ONLY`. Anti-entropy compares
 per-bucket Merkle digests, fetches key digests only for differing buckets, pushes minimal
-repair envelopes and reports `409 E_FEDERATION_BUCKET_MISMATCH` when bucket counts disagree.
+repair envelopes stamped with each key's HLC stamp (or a deterministic genesis stamp when
+no local stamp exists, without advancing the local clock) and reports
+`409 E_FEDERATION_BUCKET_MISMATCH` when bucket counts disagree.
 
 ### 9.3 Single-node implementation limits
 

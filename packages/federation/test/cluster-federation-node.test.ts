@@ -2,14 +2,17 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { createServer as createNetServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { FederationConfig, FederationEnvelope } from '@agentix-e/novadb-specs';
+import { makeHLC, hlcToKey } from '@agentix-e/db-federation';
 import { NovaError } from '@agentix-e/novadb-node';
 import {
   bucketDigests,
   collectBucketKeys,
+  compareStamps,
   createEntryEnvelope,
   createRepairEnvelope,
   envelopeId,
@@ -57,6 +60,17 @@ const FAST_RAFT: Partial<RaftConfig> = {
 };
 
 const FED_HEADER = { 'x-novadb-federation': '1' } as const;
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createNetServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address() as AddressInfo;
+      server.close(() => resolve(address.port));
+    });
+  });
+}
 
 function tempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -186,7 +200,8 @@ async function startPair(options: PairOptions = {}): Promise<{
     federation: {
       clusterId: 'm1',
       authToken: mirrorFed,
-      role: 'mirror',
+      topology: 'primary-standby',
+      acceptLocalWrites: false,
       allow: ['home'],
       buckets: 4,
       dispatchIntervalMs: 600000,
@@ -207,7 +222,7 @@ async function startPair(options: PairOptions = {}): Promise<{
     federation: {
       clusterId: 'home',
       authToken: homeFed,
-      role: 'home',
+      topology: 'primary-standby',
       peers: [{ clusterId: 'm1', url: `http://127.0.0.1:${mirrorAddress.httpPort}`, authToken: mirrorFed }],
       buckets: 4,
       maxAttempts: 2,
@@ -238,12 +253,17 @@ async function startPair(options: PairOptions = {}): Promise<{
   };
 }
 
+function stampAt(wall: number, logical = 0, node = 'home'): string {
+  return hlcToKey(makeHLC(BigInt(wall), logical, node));
+}
+
 function makeEntryEnvelope(
   op: 'SET' | 'DELETE' | 'NOOP',
   index: number,
   term: number,
   key: string,
   value = 'v',
+  stamp = stampAt(1000 + index),
 ): FederationEnvelope {
   const command: RaftLogEntry['command'] =
     op === 'SET'
@@ -259,7 +279,7 @@ function makeEntryEnvelope(
     term,
     duplicate: false,
   };
-  return createEntryEnvelope('home', '1', { index, term, command }, outcome);
+  return createEntryEnvelope('home', '1', { index, term, command }, outcome, stamp);
 }
 
 test('home replicates committed entries to a read-only mirror and converges without re-pushing', async () => {
@@ -318,7 +338,8 @@ test('home replicates committed entries to a read-only mirror and converges with
     );
     assert.deepEqual(mirrorStatusBefore['inbox'], { applied: 2, duplicates: 0, stale: 0 });
     assert.deepEqual(mirrorStatusBefore['peers'], []);
-    assert.equal(mirrorStatusBefore['role'], 'mirror');
+    assert.equal(mirrorStatusBefore['topology'], 'primary-standby');
+    assert.equal(mirrorStatusBefore['acceptLocalWrites'], false);
     assert.deepEqual(mirrorStatusBefore['allow'], ['home']);
 
     const firstSync = resultOf(
@@ -328,7 +349,8 @@ test('home replicates committed entries to a read-only mirror and converges with
       }),
     );
     assert.equal(firstSync['clusterId'], 'home');
-    assert.equal(firstSync['role'], 'home');
+    assert.equal(firstSync['topology'], 'primary-standby');
+    assert.equal(firstSync['acceptLocalWrites'], true);
     assert.deepEqual(firstSync['peers'], [
       {
         clusterId: 'm1',
@@ -436,7 +458,7 @@ test('home replicates committed entries to a read-only mirror and converges with
       await http(homePort, 'GET', '/cluster?include=federation'),
     )['cluster'] as Record<string, unknown>;
     assert.deepEqual(homeCluster['federation'], {
-      allow: [],
+      allow: ['m1'],
       timeoutMs: 600,
       quotaPerMinute: 1000,
       remoteKnowsLocalWatermark: false,
@@ -472,7 +494,12 @@ test('home replicates committed entries to a read-only mirror and converges with
       headers: fedHeaders(mirrorFed),
     });
     assert.equal(mirrorSync.status, 200);
-    assert.deepEqual(resultOf(mirrorSync), { clusterId: 'm1', role: 'mirror', peers: [] });
+    assert.deepEqual(resultOf(mirrorSync), {
+      clusterId: 'm1',
+      topology: 'primary-standby',
+      acceptLocalWrites: false,
+      peers: [],
+    });
 
     assertProblem(
       await http(mirrorPort, 'GET', '/capabilities'),
@@ -541,7 +568,8 @@ test('federation outbox and inbox survive restarts without replaying delivered e
     federation: {
       clusterId: 'm1',
       authToken: mirrorFed,
-      role: 'mirror',
+      topology: 'primary-standby',
+      acceptLocalWrites: false,
       allow: ['home'],
       buckets: 2,
       dispatchIntervalMs: 600000,
@@ -562,7 +590,7 @@ test('federation outbox and inbox survive restarts without replaying delivered e
       federation: {
         clusterId: 'home',
         authToken: homeFed,
-        role: 'home',
+        topology: 'primary-standby',
         peers: [{ clusterId: 'm1', url: mirrorUrl, authToken: mirrorFed }],
         buckets: 2,
         dispatchIntervalMs: 600000,
@@ -698,7 +726,8 @@ test('mirror resumes applying ledgers and treats cached request replays as dupli
     federation: {
       clusterId: 'm1',
       authToken: mirrorFed,
-      role: 'mirror',
+      topology: 'primary-standby',
+      acceptLocalWrites: false,
       allow: ['home'],
       buckets: 2,
       dispatchIntervalMs: 600000,
@@ -713,13 +742,14 @@ test('mirror resumes applying ledgers and treats cached request replays as dupli
     mirror = createNode(config);
     await mirror.close();
     const seeded = {
-      formatVersion: 1,
+      formatVersion: 2,
       entries: { [id]: { digest: envelope.digest, status: 'applying' } },
-      keyVersions: {},
+      positions: {},
+      keyWatermarks: {},
+      clock: null,
       applied: 0,
       duplicates: 0,
       stale: 0,
-      origins: {},
     };
     writeFileSync(inboxPath, `${JSON.stringify(seeded)}\n`, 'utf8');
 
@@ -787,7 +817,8 @@ test('mirror admission validates auth, protocol, allow list, envelopes, conflict
     federation: {
       clusterId: 'm1',
       authToken: mirrorFed,
-      role: 'mirror',
+      topology: 'primary-standby',
+      acceptLocalWrites: false,
       allow: ['home'],
       buckets: 4,
       dispatchIntervalMs: 600000,
@@ -828,6 +859,7 @@ test('mirror admission validates auth, protocol, allow list, envelopes, conflict
       '1',
       { index: 2, term: 1, command: { op: 'SET', key: 'x', value: 'y' } },
       { ok: true, value: 'y', previous: null, applied: 2, term: 1, duplicate: false },
+      stampAt(1002, 0, 'other'),
     );
     assertProblem(await post({ origin: 'home', envelopes: [foreign] }), 'E_FEDERATION_PROTOCOL', 400);
     assertProblem(
@@ -840,6 +872,7 @@ test('mirror admission validates auth, protocol, allow list, envelopes, conflict
       '9',
       { index: 3, term: 1, command: { op: 'SET', key: 'x', value: 'y' } },
       { ok: true, value: 'y', previous: null, applied: 3, term: 1, duplicate: false },
+      stampAt(1003),
     );
     assertProblem(await post({ origin: 'home', envelopes: [unknownGroup] }), 'E_NOT_FOUND', 404);
 
@@ -863,12 +896,14 @@ test('mirror admission validates auth, protocol, allow list, envelopes, conflict
       '1',
       { index: 7, term: 1, command: { op: 'SET', key: 'kx', value: 'a' } },
       { ok: true, value: 'a', previous: null, applied: 7, term: 1, duplicate: false },
+      stampAt(1007),
     );
     const batchB = createEntryEnvelope(
       'home',
       '1',
       { index: 7, term: 1, command: { op: 'SET', key: 'kx', value: 'b' } },
       { ok: true, value: 'b', previous: null, applied: 7, term: 1, duplicate: false },
+      stampAt(1008),
     );
     assertProblem(await post({ origin: 'home', envelopes: [batchA, batchB] }), 'E_FEDERATION_ENVELOPE_CONFLICT', 409);
     const kx = await http(port, 'GET', '/kv/1/kx');
@@ -896,12 +931,12 @@ test('mirror admission validates auth, protocol, allow list, envelopes, conflict
     assert.equal(noopReply.status, 200);
     assert.equal((resultOf(noopReply)['results'] as Array<Record<string, unknown>>)[0]?.['outcome'], 'applied');
 
-    const repairSameVersion = createRepairEnvelope('home', '1', 'SET', 'k2', 'v21', 20, 1);
+    const repairSameVersion = createRepairEnvelope('home', '1', 'SET', 'k2', 'v21', 20, 1, stampAt(1025));
     const equalVersion = await post({ origin: 'home', envelopes: [repairSameVersion] });
     assert.equal(equalVersion.status, 200);
     assert.equal((resultOf(equalVersion)['results'] as Array<Record<string, unknown>>)[0]?.['outcome'], 'applied');
     assert.equal(resultOf(await http(port, 'GET', '/kv/1/k2'))['value'], 'v21');
-    const repairDelete = createRepairEnvelope('home', '1', 'DELETE', 'k2', undefined, 21, 1);
+    const repairDelete = createRepairEnvelope('home', '1', 'DELETE', 'k2', undefined, 21, 1, stampAt(1026));
     assert.equal((await post({ origin: 'home', envelopes: [repairDelete] })).status, 200);
     assert.equal(resultOf(await http(port, 'GET', '/kv/1/k2'))['value'], null);
     const repairDuplicate = await post({ origin: 'home', envelopes: [repairDelete] });
@@ -909,7 +944,7 @@ test('mirror admission validates auth, protocol, allow list, envelopes, conflict
       (resultOf(repairDuplicate)['results'] as Array<Record<string, unknown>>)[0]?.['outcome'],
       'duplicate',
     );
-    const repairStale = createRepairEnvelope('home', '1', 'SET', 'k2', 'old', 5, 1);
+    const repairStale = createRepairEnvelope('home', '1', 'SET', 'k2', 'old', 5, 1, stampAt(1005));
     const staleReply = await post({ origin: 'home', envelopes: [repairStale] });
     assert.equal(
       (resultOf(staleReply)['results'] as Array<Record<string, unknown>>)[0]?.['outcome'],
@@ -939,7 +974,8 @@ test('digest, bucket keys and quota admission follow the control-bridge contract
     federation: {
       clusterId: 'm1',
       authToken: mirrorFed,
-      role: 'mirror',
+      topology: 'primary-standby',
+      acceptLocalWrites: false,
       allow: ['home'],
       buckets: 4,
       quotaPerMinute: 100,
@@ -1081,7 +1117,8 @@ test('mirror quota exhaustion answers 429 with Retry-After', async () => {
     federation: {
       clusterId: 'm1',
       authToken: mirrorFed,
-      role: 'mirror',
+      topology: 'primary-standby',
+      acceptLocalWrites: false,
       allow: ['home'],
       buckets: 2,
       quotaPerMinute: 1,
@@ -1129,7 +1166,8 @@ test('federation timers replicate writes and repair drifted mirror state in the 
     federation: {
       clusterId: 'm1',
       authToken: mirrorFed,
-      role: 'mirror',
+      topology: 'primary-standby',
+      acceptLocalWrites: false,
       allow: ['home'],
       buckets: 2,
       quotaPerMinute: 1_000_000,
@@ -1151,7 +1189,7 @@ test('federation timers replicate writes and repair drifted mirror state in the 
     federation: {
       clusterId: 'home',
       authToken: homeFed,
-      role: 'home',
+      topology: 'primary-standby',
       peers: [{ clusterId: 'm1', url: `http://127.0.0.1:${mirrorAddress.httpPort}`, authToken: mirrorFed }],
       buckets: 2,
       dispatchIntervalMs: 10,
@@ -1215,7 +1253,8 @@ test('mirror reapplies repeated repairs after drift and rejects outdated repairs
     federation: {
       clusterId: 'm1',
       authToken: mirrorFed,
-      role: 'mirror',
+      topology: 'primary-standby',
+      acceptLocalWrites: false,
       allow: ['home'],
       buckets: 2,
       dispatchIntervalMs: 600000,
@@ -1232,7 +1271,7 @@ test('mirror reapplies repeated repairs after drift and rejects outdated repairs
         headers,
         body: { origin: 'home', envelopes: [envelope] },
       });
-    const repair = createRepairEnvelope('home', '1', 'SET', 'k', 'v', 5, 1);
+    const repair = createRepairEnvelope('home', '1', 'SET', 'k', 'v', 5, 1, stampAt(5000));
     const first = await post(repair);
     assert.equal(first.status, 200);
     assert.deepEqual(resultOf(first), {
@@ -1270,7 +1309,7 @@ test('mirror reapplies repeated repairs after drift and rejects outdated repairs
     assert.equal(resultOf(healedAgain)['applied'], 1);
     assert.equal(resultOf(await http(port, 'GET', '/kv/1/k'))['value'], 'v');
 
-    const outdated = createRepairEnvelope('home', '1', 'SET', 'k', 'obsolete', 4, 1);
+    const outdated = createRepairEnvelope('home', '1', 'SET', 'k', 'obsolete', 4, 1, stampAt(4000));
     const stale = await post(outdated);
     assert.equal(stale.status, 200);
     assert.deepEqual(resultOf(stale), {
@@ -1282,7 +1321,7 @@ test('mirror reapplies repeated repairs after drift and rejects outdated repairs
     });
     assert.equal(resultOf(await http(port, 'GET', '/kv/1/k'))['value'], 'v');
 
-    const newer = createRepairEnvelope('home', '1', 'SET', 'k', 'w', 6, 1);
+    const newer = createRepairEnvelope('home', '1', 'SET', 'k', 'w', 6, 1, stampAt(6000));
     const newerReply = await post(newer);
     assert.equal(newerReply.status, 200);
     assert.equal(resultOf(newerReply)['applied'], 1);
@@ -1297,7 +1336,7 @@ test('mirror reapplies repeated repairs after drift and rejects outdated repairs
     });
     assert.equal(resultOf(await http(port, 'GET', '/kv/1/k'))['value'], 'w');
 
-    const genesis = createRepairEnvelope('home', '1', 'SET', 'zero', 'z', 0, 1);
+    const genesis = createRepairEnvelope('home', '1', 'SET', 'zero', 'z', 0, 1, stampAt(1));
     const genesisFirst = await post(genesis);
     assert.equal(genesisFirst.status, 200);
     assert.equal(resultOf(genesisFirst)['applied'], 1);
@@ -1338,7 +1377,7 @@ test('federation control routes validate bodies and requeue dead letters', async
     federation: {
       clusterId: 'home',
       authToken: homeFed,
-      role: 'home',
+      topology: 'primary-standby',
       peers: [{ clusterId: 'm1', url: `http://127.0.0.1:${address.port}`, authToken: 'mf' }],
       buckets: 2,
       timeoutMs: 200,
@@ -1468,6 +1507,380 @@ test('nodes without federation authenticate before answering federation paths', 
     );
   } finally {
     await node.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('active-active nodes converge concurrent writes by HLC stamps without relay loops', async () => {
+  const dirA = tempDir('novadb-fed-active-a-');
+  const dirB = tempDir('novadb-fed-active-b-');
+  const fedA = 'active-fed-a';
+  const fedB = 'active-fed-b';
+  const portA = await freePort();
+  const portB = await freePort();
+  const nodeA = createNode({
+    nodeId: 'a1',
+    host: '127.0.0.1',
+    raftPort: 0,
+    httpPort: portA,
+    peers: [],
+    groups: 1,
+    dataDir: dirA,
+    raft: FAST_RAFT,
+    operationTimeoutMs: 400,
+    federation: {
+      clusterId: 'site-a',
+      authToken: fedA,
+      topology: 'active-active',
+      acceptLocalWrites: true,
+      peers: [{ clusterId: 'site-b', url: `http://127.0.0.1:${portB}`, authToken: fedB }],
+      allow: ['site-b'],
+      buckets: 2,
+      dispatchIntervalMs: 600000,
+      antiEntropyIntervalMs: 600000,
+    },
+  });
+  const nodeB = createNode({
+    nodeId: 'b1',
+    host: '127.0.0.1',
+    raftPort: 0,
+    httpPort: portB,
+    peers: [],
+    groups: 1,
+    dataDir: dirB,
+    raft: FAST_RAFT,
+    operationTimeoutMs: 400,
+    federation: {
+      clusterId: 'site-b',
+      authToken: fedB,
+      topology: 'active-active',
+      acceptLocalWrites: true,
+      peers: [{ clusterId: 'site-a', url: `http://127.0.0.1:${portA}`, authToken: fedA }],
+      allow: ['site-a'],
+      buckets: 2,
+      dispatchIntervalMs: 600000,
+      antiEntropyIntervalMs: 600000,
+    },
+  });
+  try {
+    await nodeB.start();
+    await nodeA.start();
+    await waitForLeaders(nodeA, portA, 1);
+    await waitForLeaders(nodeB, portB, 1);
+
+    const syncBoth = async (): Promise<void> => {
+      for (const [port, token] of [
+        [portA, fedA],
+        [portB, fedB],
+      ] as const) {
+        const reply = await http(port, 'POST', '/federation/sync', {
+          headers: fedHeaders(token),
+          body: {},
+        });
+        assert.equal(reply.status, 200);
+      }
+    };
+    const peerOf = async (port: number, token: string): Promise<Record<string, unknown>> => {
+      const status = resultOf(
+        await http(port, 'GET', '/federation/status', { headers: fedHeaders(token) }),
+      );
+      return (status['peers'] as Array<Record<string, unknown>>)[0] as Record<string, unknown>;
+    };
+    const inboxOf = async (port: number, token: string): Promise<Record<string, unknown>> => {
+      const status = resultOf(
+        await http(port, 'GET', '/federation/status', { headers: fedHeaders(token) }),
+      );
+      return status['inbox'] as Record<string, unknown>;
+    };
+    const valueAt = async (port: number, key: string): Promise<unknown> => {
+      const reply = await http(port, 'GET', `/kv/1/${key}`);
+      assert.equal(reply.status, 200);
+      return resultOf(reply)['value'];
+    };
+
+    await waitFor(async () => {
+      await syncBoth();
+      const a = await peerOf(portA, fedA);
+      const b = await peerOf(portB, fedB);
+      return a['pending'] === 0 && b['pending'] === 0 ? true : false;
+    });
+
+    assert.equal(
+      (
+        await http(portA, 'POST', '/kv/1', {
+          body: { op: 'SET', key: 'k', value: 'from-a' },
+        })
+      ).status,
+      200,
+    );
+    await waitFor(async () => {
+      await syncBoth();
+      return (await valueAt(portA, 'k')) === 'from-a' && (await valueAt(portB, 'k')) === 'from-a'
+        ? true
+        : false;
+    });
+    assert.equal(
+      (
+        await http(portB, 'POST', '/kv/1', {
+          body: { op: 'SET', key: 'k', value: 'from-b' },
+        })
+      ).status,
+      200,
+    );
+    await waitFor(async () => {
+      await syncBoth();
+      return (await valueAt(portA, 'k')) === 'from-b' && (await valueAt(portB, 'k')) === 'from-b'
+        ? true
+        : false;
+    });
+
+    assert.equal(
+      (
+        await http(portA, 'POST', '/kv/1', {
+          body: { op: 'SET', key: 'shared', value: 'a-side' },
+        })
+      ).status,
+      200,
+    );
+    assert.equal(
+      (
+        await http(portB, 'POST', '/kv/1', {
+          body: { op: 'SET', key: 'shared', value: 'b-side' },
+        })
+      ).status,
+      200,
+    );
+    const outboxStamp = (dir: string, peerId: string, key: string): string => {
+      const state = parseOutboxLinkState(
+        JSON.parse(readFileSync(join(dir, 'federation', `${peerId}.outbox.json`), 'utf8')) as unknown,
+        peerId,
+      );
+      const envelope = state.pending.find(
+        (candidate) => candidate.kind === 'entry' && candidate.op === 'SET' && candidate.key === key,
+      );
+      assert.ok(envelope !== undefined);
+      return envelope.stamp;
+    };
+    const stampA = outboxStamp(dirA, 'site-b', 'shared');
+    const stampB = outboxStamp(dirB, 'site-a', 'shared');
+    const expected = compareStamps(stampA, stampB) > 0 ? 'a-side' : 'b-side';
+    await waitFor(async () => {
+      await syncBoth();
+      return (await valueAt(portA, 'shared')) === expected &&
+        (await valueAt(portB, 'shared')) === expected
+        ? true
+        : false;
+    });
+
+    const settledInboxA = await inboxOf(portA, fedA);
+    const settledInboxB = await inboxOf(portB, fedB);
+    const settledPeerA = await peerOf(portA, fedA);
+    const settledPeerB = await peerOf(portB, fedB);
+    for (let round = 0; round < 10; round += 1) {
+      for (const [port, token] of [
+        [portA, fedA],
+        [portB, fedB],
+      ] as const) {
+        const reply = await http(port, 'POST', '/federation/sync', {
+          headers: fedHeaders(token),
+          body: {},
+        });
+        const peer = ((resultOf(reply)['peers'] as Array<Record<string, unknown>>)[0] ??
+          {}) as Record<string, unknown>;
+        assert.equal(peer['dispatched'], 0);
+        assert.equal(peer['delivered'], 0);
+        assert.equal(peer['repairsPushed'], 0);
+        assert.equal(peer['bucketsDiffering'], 0);
+        assert.equal(peer['converged'], true);
+        assert.equal(peer['lastError'], null);
+      }
+    }
+    assert.deepEqual(await inboxOf(portA, fedA), settledInboxA);
+    assert.deepEqual(await inboxOf(portB, fedB), settledInboxB);
+    for (const [port, token, settled] of [
+      [portA, fedA, settledPeerA],
+      [portB, fedB, settledPeerB],
+    ] as const) {
+      const peer = await peerOf(port, token);
+      for (const field of ['pending', 'deadLetters', 'delivered', 'duplicates', 'repaired']) {
+        assert.equal(peer[field], settled[field]);
+      }
+      assert.equal(Number(peer['rounds']), Number(settled['rounds']) + 10);
+      assert.equal(peer['lastError'], null);
+    }
+
+    for (const dir of [dirA, dirB]) {
+      const persisted = JSON.parse(
+        readFileSync(join(dir, 'federation', 'inbox.json'), 'utf8'),
+      ) as Record<string, unknown>;
+      assert.equal(persisted['formatVersion'], 2);
+      assert.notEqual(persisted['clock'], null);
+      assert.ok(Object.keys(persisted['positions'] as Record<string, unknown>).length > 0);
+      const watermarks = persisted['keyWatermarks'] as Record<string, unknown>;
+      assert.ok(watermarks[JSON.stringify(['1', 'shared'])] !== undefined);
+    }
+  } finally {
+    await nodeA.close();
+    await nodeB.close();
+    rmSync(dirA, { recursive: true, force: true });
+    rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('equal-stamp repairs resolve by value digest and tombstones instead of arrival order', async () => {
+  const dir = tempDir('novadb-fed-tie-');
+  const fed = 'tie-fed';
+  const node = createNode({
+    nodeId: 'm1',
+    host: '127.0.0.1',
+    raftPort: 0,
+    httpPort: 0,
+    peers: [],
+    groups: 1,
+    dataDir: dir,
+    raft: FAST_RAFT,
+    operationTimeoutMs: 400,
+    federation: {
+      clusterId: 'm1',
+      authToken: fed,
+      topology: 'primary-standby',
+      acceptLocalWrites: false,
+      allow: ['home'],
+      buckets: 2,
+      dispatchIntervalMs: 600000,
+      antiEntropyIntervalMs: 600000,
+    },
+  });
+  const address = await node.start();
+  const port = address.httpPort;
+  const headers = fedHeaders(fed);
+  try {
+    await waitForLeaders(node, port, 1);
+    const post = (envelope: FederationEnvelope): Promise<Reply> =>
+      http(port, 'POST', '/federation/envelopes', {
+        headers,
+        body: { origin: 'home', envelopes: [envelope] },
+      });
+    const valueAt = async (): Promise<unknown> =>
+      resultOf(await http(port, 'GET', '/kv/1/k'))['value'];
+    const stamp = stampAt(7000);
+    const sorted = ['tie-a', 'tie-b', 'tie-c']
+      .map((value) => ({ value, digest: valueDigest(value) }))
+      .sort((left, right) => (left.digest < right.digest ? -1 : 1));
+    const low = sorted[0] as { value: string; digest: string };
+    const high = sorted[sorted.length - 1] as { value: string; digest: string };
+
+    assert.equal(
+      resultOf(await post(createRepairEnvelope('home', '1', 'SET', 'k', low.value, 5, 1, stamp)))['applied'],
+      1,
+    );
+    assert.equal(await valueAt(), low.value);
+    assert.equal(
+      resultOf(await post(createRepairEnvelope('home', '1', 'SET', 'k', low.value, 5, 1, stamp)))['duplicates'],
+      1,
+    );
+    assert.equal(
+      resultOf(await post(createRepairEnvelope('home', '1', 'SET', 'k', high.value, 6, 1, stamp)))['applied'],
+      1,
+    );
+    assert.equal(await valueAt(), high.value);
+    assert.equal(
+      resultOf(await post(createRepairEnvelope('home', '1', 'SET', 'k', low.value, 7, 1, stamp)))['stale'],
+      1,
+    );
+    assert.equal(await valueAt(), high.value);
+    assert.equal(
+      resultOf(await post(createRepairEnvelope('home', '1', 'DELETE', 'k', undefined, 8, 1, stamp)))['stale'],
+      1,
+    );
+    assert.equal(await valueAt(), high.value);
+
+    const later = stampAt(8000);
+    assert.equal(
+      resultOf(await post(createRepairEnvelope('home', '1', 'DELETE', 'k', undefined, 9, 1, later)))['applied'],
+      1,
+    );
+    assert.equal(await valueAt(), null);
+    assert.equal(
+      resultOf(await post(createRepairEnvelope('home', '1', 'SET', 'k', 'revived', 10, 1, later)))['applied'],
+      1,
+    );
+    assert.equal(await valueAt(), 'revived');
+    const persisted = JSON.parse(
+      readFileSync(join(dir, 'federation', 'inbox.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    const watermarks = persisted['keyWatermarks'] as Record<string, Record<string, unknown>>;
+    assert.equal(watermarks[JSON.stringify(['1', 'k'])]?.['valueDigest'], valueDigest('revived'));
+  } finally {
+    await node.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a fresh inbox after a committed entry dedups through command idempotency', async () => {
+  const dir = tempDir('novadb-fed-fresh-inbox-');
+  const fed = 'fresh-fed';
+  const config: FedNodeConfig = {
+    nodeId: 'm1',
+    host: '127.0.0.1',
+    raftPort: 0,
+    httpPort: 0,
+    peers: [],
+    groups: 1,
+    dataDir: dir,
+    raft: FAST_RAFT,
+    operationTimeoutMs: 400,
+    federation: {
+      clusterId: 'm1',
+      authToken: fed,
+      topology: 'primary-standby',
+      acceptLocalWrites: false,
+      allow: ['home'],
+      buckets: 2,
+      dispatchIntervalMs: 600000,
+      antiEntropyIntervalMs: 600000,
+    },
+  };
+  const envelope = makeEntryEnvelope('SET', 1, 1, 'k', 'v');
+  let node: ClusterNode | null = null;
+  try {
+    node = createNode(config);
+    const first = await node.start();
+    await waitForLeaders(node, first.httpPort, 1);
+    const applied = await http(first.httpPort, 'POST', '/federation/envelopes', {
+      headers: fedHeaders(fed),
+      body: { origin: 'home', envelopes: [envelope] },
+    });
+    assert.equal(applied.status, 200);
+    assert.equal(resultOf(applied)['applied'], 1);
+    await node.close();
+    node = null;
+    rmSync(join(dir, 'federation', 'inbox.json'));
+
+    node = createNode(config);
+    const second = await node.start();
+    await waitForLeaders(node, second.httpPort, 1);
+    const replay = await http(second.httpPort, 'POST', '/federation/envelopes', {
+      headers: fedHeaders(fed),
+      body: { origin: 'home', envelopes: [envelope] },
+    });
+    assert.equal(replay.status, 200);
+    assert.deepEqual(resultOf(replay), {
+      origin: 'home',
+      applied: 0,
+      duplicates: 1,
+      stale: 0,
+      results: [{ id: envelopeId(envelope), outcome: 'duplicate' }],
+    });
+    assert.equal(resultOf(await http(second.httpPort, 'GET', '/kv/1/k'))['value'], 'v');
+    const status = resultOf(
+      await http(second.httpPort, 'GET', '/federation/status', {
+        headers: fedHeaders(fed),
+      }),
+    );
+    assert.deepEqual(status['inbox'], { applied: 0, duplicates: 1, stale: 0 });
+  } finally {
+    await node?.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
-import { DedupRing } from '@agentix-e/db-federation';
+import { HLC, hlcToKey, keyToHlc, makeHLC } from '@agentix-e/db-federation';
 import { NovaError, isPlainObject } from '@agentix-e/novadb-node';
 import type {
   ClusterCommand,
@@ -19,27 +19,32 @@ import type {
 } from '@agentix-e/novadb-specs';
 import {
   FEDERATION_HEADER,
-  FEDERATION_QUOTA_WINDOW_MS,
   MAX_FEDERATION_BATCH,
   bucketDigests,
   bucketsDiffering,
   collectBucketKeys,
+  compareStamps,
   computeRepairs,
   createEntryEnvelope,
   envelopeId,
   federationErrorCode,
   federationErrorText,
   isFederationId,
+  isFederationRequestId,
   isRetryableFederationCode,
+  keyWatermarkId,
   parseBucketKeysResult,
   parseDigestResult,
   parseEnvelope,
   parseIngestResult,
+  parseStamp,
+  positionKey,
   pruneQuotaWindow,
   remoteStatusError,
   matchGroupDigests,
   validateBucketKeysReply,
   validateIngestReply,
+  valueDigest,
   type ResolvedFederationConfig,
   type ResolvedFederationPeer,
 } from './federation.ts';
@@ -47,6 +52,7 @@ import {
   FederationInboxStore,
   FederationOutboxStore,
   type InboxState,
+  type KeyWatermark,
   type OutboxDeadLetter,
   type OutboxLinkState,
 } from './federation-store.ts';
@@ -99,9 +105,12 @@ function expectBody(
 }
 
 /**
- * Multi-cluster federation runtime for one cluster node: a durable outbox per
- * home link, an idempotent per-key inbox ledger on mirrors, Merkle bucket
- * digests for anti-entropy repair, and authenticated control-bridge endpoints.
+ * Multi-cluster federation runtime for one cluster node. Writable nodes keep a
+ * durable outbox per peer link and broadcast immutable entry references stamped
+ * with a hybrid logical clock; every node keeps a durable inbox ledger with a
+ * dual dedup key: `(origin, group, lsn)` positions for log entries and a
+ * per-key HLC watermark for last-writer-wins convergence, plus Merkle bucket
+ * digests for anti-entropy repair and authenticated control-bridge endpoints.
  */
 export class FederationRuntime {
   readonly #config: ResolvedFederationConfig;
@@ -113,7 +122,7 @@ export class FederationRuntime {
   readonly #outboxStores = new Map<string, FederationOutboxStore>();
   readonly #inboxStore: FederationInboxStore;
   readonly #inbox: InboxState;
-  readonly #recentEnvelopes: DedupRing;
+  readonly #clock: HLC;
   readonly #quota = new Map<string, number[]>();
   readonly #tasks = new Set<Promise<void>>();
   #queue: Promise<void> = Promise.resolve();
@@ -133,16 +142,16 @@ export class FederationRuntime {
     }
     this.#inboxStore = new FederationInboxStore(federationDir);
     this.#inbox = this.#inboxStore.load();
-    this.#recentEnvelopes = new DedupRing({
-      ttlMs: FEDERATION_QUOTA_WINDOW_MS,
-      maxCapacity: 4096,
-      nodeId: this.#config.clusterId,
-    });
+    const persisted = this.#inbox.clock === null ? null : parseStamp(this.#inbox.clock);
+    this.#clock =
+      persisted === null
+        ? new HLC(this.#config.clusterId)
+        : new HLC(this.#config.clusterId, persisted.wallTime, persisted.logical);
   }
 
-  /** Start the outbound dispatch and anti-entropy timers on a home cluster. */
+  /** Start the outbound dispatch and anti-entropy timers on a writable cluster. */
   start(): void {
-    if (this.#config.role !== 'home') return;
+    if (!this.#config.acceptLocalWrites) return;
     const dispatch = setInterval(() => {
       this.#runInBackground(() => this.dispatchAll());
     }, this.#config.dispatchIntervalMs);
@@ -188,10 +197,16 @@ export class FederationRuntime {
     if (value !== '1') throw protocolError(`${FEDERATION_HEADER} header must be 1`);
   }
 
-  /** Record one applied consensus entry into every outbound home link. */
+  /**
+   * Record one locally applied consensus entry into every outbound link.
+   * Entries committed on behalf of a federation peer are suppressed so
+   * ingested references never loop back to the origin link.
+   */
   recordApplied(groupId: string, entry: RaftLogEntry, outcome: AppliedOutcome): void {
-    if (this.#config.role !== 'home') return;
-    const envelope = createEntryEnvelope(this.#config.clusterId, groupId, entry, outcome);
+    if (!this.#config.acceptLocalWrites || isFederationRequestId(entry.requestId)) return;
+    const stamp = this.#nextStamp();
+    this.#recordLocalWatermark(groupId, entry, outcome, stamp);
+    const envelope = createEntryEnvelope(this.#config.clusterId, groupId, entry, outcome, stamp);
     for (const [peerId, state] of this.#outbox) {
       const cursor = state.cursors[groupId] ?? 0;
       if (entry.index <= cursor) continue;
@@ -199,6 +214,64 @@ export class FederationRuntime {
       state.cursors[groupId] = entry.index;
       (this.#outboxStores.get(peerId) as FederationOutboxStore).save(state);
     }
+    this.#inboxStore.save(this.#inbox);
+  }
+
+  /** Issue a strictly increasing local HLC stamp and persist the clock. */
+  #nextStamp(): string {
+    const stamp = hlcToKey(this.#clock.now());
+    this.#inbox.clock = stamp;
+    return stamp;
+  }
+
+  /** Advance the local HLC past every observed remote stamp before applying. */
+  #observeRemote(envelopes: readonly FederationEnvelope[]): void {
+    for (const envelope of envelopes) this.#clock.observe(keyToHlc(envelope.stamp));
+    if (envelopes.length > 0) this.#inbox.clock = hlcToKey(this.#clock.now());
+  }
+
+  /** Record the local winning watermark for a key mutated by a local entry. */
+  #recordLocalWatermark(
+    groupId: string,
+    entry: RaftLogEntry,
+    outcome: AppliedOutcome,
+    stamp: string,
+  ): void {
+    const command = entry.command;
+    let key = '';
+    let content: string | null = null;
+    if (command.op === 'SET') {
+      key = command.key;
+      content = valueDigest(command.value);
+    } else if (command.op === 'DELETE') {
+      key = command.key;
+    } else if (command.op === 'CAS' && outcome.ok) {
+      key = command.key;
+      content = valueDigest(command.value);
+    } else {
+      return;
+    }
+    this.#inbox.keyWatermarks[keyWatermarkId(groupId, key)] = {
+      stamp,
+      origin: this.#config.clusterId,
+      version: entry.index,
+      valueDigest: content,
+    };
+  }
+
+  /**
+   * Total order of an incoming write against the stored watermark: negative
+   * when stale, zero for the same logical content, positive when winning.
+   */
+  #compareToWatermark(envelope: FederationEnvelope, watermark: KeyWatermark | undefined): number {
+    if (watermark === undefined) return 1;
+    const byStamp = compareStamps(envelope.stamp, watermark.stamp);
+    if (byStamp !== 0) return byStamp;
+    const incoming = envelope.op === 'DELETE' ? null : valueDigest(envelope.value as string);
+    if (incoming === watermark.valueDigest) return 0;
+    if (watermark.valueDigest === null) return 1;
+    if (incoming === null) return -1;
+    return incoming < watermark.valueDigest ? -1 : 1;
   }
 
   status(): FederationStatus {
@@ -218,7 +291,8 @@ export class FederationRuntime {
     });
     return {
       clusterId: this.#config.clusterId,
-      role: this.#config.role,
+      topology: this.#config.topology,
+      acceptLocalWrites: this.#config.acceptLocalWrites,
       bucketCount: this.#config.buckets,
       allow: this.#config.allow,
       timeoutMs: this.#config.timeoutMs,
@@ -287,7 +361,12 @@ export class FederationRuntime {
         lastError: dispatch.error ?? reconcile.error,
       });
     }
-    return { clusterId: this.#config.clusterId, role: this.#config.role, peers };
+    return {
+      clusterId: this.#config.clusterId,
+      topology: this.#config.topology,
+      acceptLocalWrites: this.#config.acceptLocalWrites,
+      peers,
+    };
   }
 
   /** Serialize outbound work per runtime so timers and explicit sync never race. */
@@ -364,6 +443,7 @@ export class FederationRuntime {
         throw new NovaError('E_NOT_FOUND', `unknown cluster group ${envelope.groupId}`);
       }
     }
+    this.#observeRemote(envelopes);
     this.#precheckConflicts(envelopes);
     const results: FederationEnvelopeResult[] = [];
     let applied = 0;
@@ -510,23 +590,20 @@ export class FederationRuntime {
 
   async #applyEnvelope(envelope: FederationEnvelope): Promise<FederationEnvelopeResult['outcome']> {
     const id = envelopeId(envelope);
-    const recentlySeen = !this.#recentEnvelopes.put(id);
-    const existing = this.#inbox.entries[id];
-    let reapplying = false;
-    if (recentlySeen && envelope.kind === 'entry' && existing?.status === 'applied') {
-      this.#inbox.duplicates += 1;
-      this.#inboxStore.save(this.#inbox);
-      return 'duplicate';
-    }
-    if (existing !== undefined && existing.status === 'applied') {
-      if (envelope.kind !== 'repair') {
+    if (envelope.kind === 'entry') {
+      const position = this.#inbox.positions[positionKey(envelope.origin, envelope.groupId, envelope.version)];
+      if (position !== undefined) {
+        this.#inbox.entries[id] = { digest: envelope.digest, status: 'applied' };
         this.#inbox.duplicates += 1;
         this.#inboxStore.save(this.#inbox);
         return 'duplicate';
       }
-      const versionKey = `${envelope.origin}:${envelope.groupId}:${envelope.key}`;
-      const lastVersion = this.#inbox.keyVersions[versionKey] ?? 0;
-      if (envelope.version < lastVersion) {
+    }
+    const existing = this.#inbox.entries[id];
+    let reapplying = false;
+    if (existing !== undefined && existing.status === 'applied' && envelope.kind === 'repair') {
+      const watermark = this.#inbox.keyWatermarks[keyWatermarkId(envelope.groupId, envelope.key)];
+      if (this.#compareToWatermark(envelope, watermark) < 0) {
         this.#inbox.stale += 1;
         this.#inboxStore.save(this.#inbox);
         return 'stale';
@@ -542,15 +619,12 @@ export class FederationRuntime {
       this.#inbox.entries[id] = { digest: envelope.digest, status: 'applying' };
       this.#inboxStore.save(this.#inbox);
     }
-    const previousOrigin = this.#inbox.origins[envelope.origin];
-    if (previousOrigin === undefined || envelope.version > previousOrigin) {
-      this.#inbox.origins[envelope.origin] = envelope.version;
-    }
     let outcome: FederationEnvelopeResult['outcome'] = 'applied';
     if (envelope.op === 'SET' || envelope.op === 'DELETE') {
-      const versionKey = `${envelope.origin}:${envelope.groupId}:${envelope.key}`;
-      const lastVersion = this.#inbox.keyVersions[versionKey] ?? 0;
-      if (envelope.version < lastVersion) {
+      const watermarkId = keyWatermarkId(envelope.groupId, envelope.key);
+      const watermark = this.#inbox.keyWatermarks[watermarkId];
+      const ordering = this.#compareToWatermark(envelope, watermark);
+      if (ordering < 0) {
         outcome = 'stale';
       } else {
         const command: ClusterCommand =
@@ -566,12 +640,23 @@ export class FederationRuntime {
           : baseRequestId;
         const result = await this.#propose(envelope.groupId, command, { requestId });
         if (result.duplicate) outcome = 'duplicate';
-        if (envelope.version > lastVersion) {
-          this.#inbox.keyVersions[versionKey] = envelope.version;
+        if (ordering > 0) {
+          this.#inbox.keyWatermarks[watermarkId] = {
+            stamp: envelope.stamp,
+            origin: envelope.origin,
+            version: envelope.version,
+            valueDigest: envelope.op === 'DELETE' ? null : valueDigest(envelope.value as string),
+          };
         }
       }
     }
     this.#inbox.entries[id] = { digest: envelope.digest, status: 'applied' };
+    if (envelope.kind === 'entry') {
+      this.#inbox.positions[positionKey(envelope.origin, envelope.groupId, envelope.version)] = {
+        groupId: envelope.groupId,
+        digest: envelope.digest,
+      };
+    }
     if (outcome === 'applied') this.#inbox.applied += 1;
     else if (outcome === 'duplicate') this.#inbox.duplicates += 1;
     else this.#inbox.stale += 1;
@@ -656,6 +741,16 @@ export class FederationRuntime {
     }
   }
 
+  /** Winning HLC stamps for every tracked key of one local group. */
+  #groupStamps(groupId: string): Record<string, string> {
+    const stamps: Record<string, string> = {};
+    for (const [id, watermark] of Object.entries(this.#inbox.keyWatermarks)) {
+      const parsed = JSON.parse(id) as [string, string];
+      if (parsed[0] === groupId) stamps[parsed[1]] = watermark.stamp;
+    }
+    return stamps;
+  }
+
   async #reconcilePeer(peer: ResolvedFederationPeer): Promise<FederationReconcileSummary> {
     const state = this.#outbox.get(peer.clusterId) as OutboxLinkState;
     const store = this.#outboxStores.get(peer.clusterId) as FederationOutboxStore;
@@ -663,7 +758,12 @@ export class FederationRuntime {
     try {
       const locals = this.#groups.map((groupId) => {
         const dump = this.#dump(groupId);
-        return { groupId, dump, local: bucketDigests(dump.kv, this.#config.buckets) };
+        return {
+          groupId,
+          dump,
+          local: bucketDigests(dump.kv, this.#config.buckets),
+          stamps: this.#groupStamps(groupId),
+        };
       });
       const rawDigest = await this.#post(peer, '/federation/digest', {
         origin: this.#config.clusterId,
@@ -674,7 +774,7 @@ export class FederationRuntime {
       let bucketsCompared = 0;
       let bucketsDifferingCount = 0;
       let repairsPushed = 0;
-      for (const { groupId, dump, local } of locals) {
+      for (const { groupId, dump, local, stamps } of locals) {
         const remoteGroup = remote.get(groupId) as FederationGroupDigest;
         if (remoteGroup.bucketCount !== this.#config.buckets) {
           throw new NovaError(
@@ -696,7 +796,13 @@ export class FederationRuntime {
         const repairs = computeRepairs(
           this.#config.clusterId,
           groupId,
-          dump,
+          {
+            kv: dump.kv,
+            commitIndex: dump.commitIndex,
+            term: dump.term,
+            stamps,
+            fallbackStamp: hlcToKey(makeHLC(0n, 0, this.#config.clusterId)),
+          },
           this.#config.buckets,
           differing,
           remoteKeys.keys,

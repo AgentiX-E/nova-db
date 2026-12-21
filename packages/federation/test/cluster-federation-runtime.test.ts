@@ -2,15 +2,18 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { FederationConfig } from '@agentix-e/novadb-specs';
+import type { FederationConfig, FederationEnvelope } from '@agentix-e/novadb-specs';
 import { NovaError } from '@agentix-e/novadb-node';
 import {
   FederationRuntime,
   bucketDigests,
   parseFederationConfig,
+  parseOutboxLinkState,
+  parseInboxState,
+  valueDigest,
 } from '../src/index.ts';
 import type { AppliedOutcome, RaftLogEntry } from '@agentix-e/novadb-cluster';
 
@@ -102,7 +105,6 @@ function makeRuntime(
   const config = parseFederationConfig({
     clusterId: 'home',
     authToken: 'home-secret',
-    role: 'home',
     peers: [{ clusterId: 'm1', url: peerUrl, authToken: 'mirror-secret' }],
     buckets: 2,
     timeoutMs: 200,
@@ -160,6 +162,8 @@ test('non-retryable peer refusals dead-letter batches and can be requeued', asyn
   });
   const { runtime, cleanup } = makeRuntime(stub.url);
   try {
+    assert.equal(runtime.status().topology, 'primary-standby');
+    assert.equal(runtime.status().acceptLocalWrites, true);
     runtime.recordApplied('1', entry(1, { op: 'SET', key: 'k', value: 'v' }), applied(1));
     assert.equal(runtime.status().peers[0]?.pending, 1);
 
@@ -443,6 +447,66 @@ test('reconcile stops repairing buckets whose key digests already match', async 
     assert.equal(summary.peers[0]?.repairsPushed, 0);
     assert.equal(summary.peers[0]?.converged, false);
     assert.equal(summary.peers[0]?.lastError, null);
+  } finally {
+    await cleanup();
+    await stub.close();
+  }
+});
+
+test('writable runtime stamps local writes, tracks key watermarks and suppresses ingested rebroadcasts', async () => {
+  const stub = await startStub((_request, res) => {
+    json(res, 403, { code: 'E_FEDERATION_FORBIDDEN' });
+  });
+  const { runtime, dir, cleanup } = makeRuntime(stub.url);
+  try {
+    const fedEntry: RaftLogEntry = {
+      index: 1,
+      term: 1,
+      command: { op: 'SET', key: 'fed', value: 'x' },
+      requestId: 'fed:home:1:1',
+    };
+    runtime.recordApplied('1', fedEntry, applied(1));
+    const repairEntry: RaftLogEntry = {
+      index: 2,
+      term: 1,
+      command: { op: 'SET', key: 'fed', value: 'x' },
+      requestId: 'fed-ae:home:1:SET:fed:1:abc',
+    };
+    runtime.recordApplied('1', repairEntry, applied(2));
+    assert.equal(runtime.status().peers[0]?.pending, 0);
+
+    runtime.recordApplied('1', entry(3, { op: 'SET', key: 'k', value: 'v' }), applied(3));
+    runtime.recordApplied('1', entry(4, { op: 'DELETE', key: 'd' }), applied(4));
+    runtime.recordApplied(
+      '1',
+      entry(5, { op: 'CAS', key: 'c', expected: null, value: 'x' }),
+      { ...applied(5), ok: true },
+    );
+    runtime.recordApplied(
+      '1',
+      entry(6, { op: 'CAS', key: 'c2', expected: null, value: 'x' }),
+      { ...applied(6), ok: false },
+    );
+    runtime.recordApplied('1', entry(7, { op: 'NOOP' }), applied(7));
+    assert.equal(runtime.status().peers[0]?.pending, 5);
+    const outbox = parseOutboxLinkState(
+      JSON.parse(readFileSync(join(dir, 'federation', 'm1.outbox.json'), 'utf8')) as unknown,
+      'm1',
+    );
+    assert.equal(outbox.pending.length, 5);
+    assert.ok(outbox.pending.every((envelope) => envelope.stamp.length > 0));
+    const inbox = parseInboxState(
+      JSON.parse(readFileSync(join(dir, 'federation', 'inbox.json'), 'utf8')) as unknown,
+    );
+    assert.deepEqual(inbox.keyWatermarks[JSON.stringify(['1', 'k'])], {
+      stamp: (outbox.pending[0] as FederationEnvelope).stamp,
+      origin: 'home',
+      version: 3,
+      valueDigest: valueDigest('v'),
+    });
+    assert.equal(inbox.keyWatermarks[JSON.stringify(['1', 'c'])]?.origin, 'home');
+    assert.equal(inbox.keyWatermarks[JSON.stringify(['1', 'c2'])], undefined);
+    assert.notEqual(inbox.clock, null);
   } finally {
     await cleanup();
     await stub.close();

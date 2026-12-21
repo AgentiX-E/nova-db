@@ -29,14 +29,18 @@ consensus runtime now delegates to `@agentix-e/db-cluster@3.0.0` primitives (D-N
 group runs on the base `RaftGroup`/`RaftAdapter` consensus runtime, durable `SqliteStorage`
 (SQLite WAL with `synchronous = FULL`), base chunked snapshots and the base fencing token
 primitives, while NovaDB keeps its deterministic KV state machine, idempotency ledger,
-authority validation, group routing and HTTP surface. The remaining design-conformance debt
-is recorded in
+authority validation, group routing and HTTP surface. The federation runtime adopts the
+`db-federation` HLC contract (D-N8d): `active-active` and `primary-standby` topologies over
+immutable HLC-stamped envelopes, last-writer-wins convergence ordered by HLC stamp with a
+content-digest and tombstone tie-break on equal stamps, dual deduplication on
+`(origin, group, lsn)` positions and per-group key watermarks, and relay suppression for
+already-ingested entries. The remaining design-conformance debt is recorded in
 [docs/architecture/design-conformance.md](docs/architecture/design-conformance.md): cluster
-groups do not yet share the single-node table/item/view/tenancy commit chain, the federation
-surface is still a one-way home-to-mirror prototype rather than the target per-DC active
-topology with dual deduplication and mTLS, and cross-group atomic coordination, OWL 2 DL
-classification and the remaining PostgreSQL wire and extension surfaces are not complete.
-Those are open P0/P1 items and are not claimed as conforming.
+groups do not yet share the single-node table/item/view/tenancy commit chain, federation
+still lacks independent per-DC Raft groups, `(dc, uri, watermark)` deduplication, mTLS
+transport and read-only standby watermark subscriptions, and cross-group atomic coordination,
+OWL 2 DL classification and the remaining PostgreSQL wire and extension surfaces are not
+complete. Those are open P0/P1 items and are not claimed as conforming.
 
 ## Status
 
@@ -45,7 +49,7 @@ Those are open P0/P1 items and are not claimed as conforming.
 | Architecture contract | Frozen and documented (see [docs/architecture/overview.md](docs/architecture/overview.md)) |
 | Single-node implementation | `@agentix-e/novadb-specs` (type-only contracts) and `@agentix-e/novadb-node` (config, checksummed WAL, item engine, jobs, views, transactions, queries, manifests, tenancy, HTTP gateway) implemented and covered by tests |
 | Single-cluster Multi-Raft runtime (db-cluster base runtime adopted; single-node commit-chain unification open) | `@agentix-e/novadb-cluster` in `packages/cluster` (depending on npm-installed `@agentix-e/db-cluster@3.0.0` and `@agentix-e/novadb-node`) and the `novadb-cluster` CLI implement real-TCP Multi-Raft groups over the base `RaftGroup`/`RaftAdapter` consensus runtime, durable per-group `SqliteStorage` (SQLite WAL with `synchronous = FULL`; per-commit WAL fsync kept, per-write `wal_checkpoint(TRUNCATE)` replaced by a WAL-only barrier so heartbeats are not blocked past election timeouts, WAL compaction left to SQLite autocheckpoint and `close()`), base chunked snapshot capture/install, base fencing token minting/admission (`mintFencingToken`, `FencingTokenGuard`), base read barriers, and a shared-transport adapter (`ClusterRaftTransport`) that carries base Raft wire messages inside the frozen 4-byte length prefix plus 30-byte `SCDB` frame (`magic`, `layout`, `shardId`, `u64 index`, `u64 term`, CRC32 computed through the `db-cluster` base helper) while preserving binary snapshot payloads. NovaDB retains the deterministic KV state machine and idempotency ledger (`KvReplica`), command/fencing validation, election NOOP barrier, group routing/forwarding, partition injection and HTTP gateway. Exercised by single-process, three-node, five-node and spawned-CLI multi-process E2E tests including leader kill/restart catch-up and partitions; sharing the single-node table/item/view/tenancy commit chain remains an open P0-2 conformance item |
-| Multi-cluster federation runtime (delivery package restored; non-conforming prototype) | `@agentix-e/novadb-federation` in `packages/federation` (depending on npm-installed `@agentix-e/db-federation@3.0.0` and injected into the cluster through the cluster extension port; `novadb-federation` CLI) implements a one-way home-to-mirror envelope outbox, durable mirror inbox ledgers with a `db-federation` `DedupRing` fast path, Merkle-bucket anti-entropy repair and quota admission, exercised by in-process and independent two-process E2E tests. This is **not** the white-paper federation design: independent per-DC Raft groups, dual deduplication on `(origin, lsn)` and `(dc, uri, watermark)`, mTLS, and active-active capability remain open P0-3 conformance items |
+| Multi-cluster federation runtime (symmetric HLC federation; per-DC groups and mTLS open) | `@agentix-e/novadb-federation` in `packages/federation` (depending on npm-installed `@agentix-e/db-federation@3.0.0` and injected into the cluster through the cluster extension port; `novadb-federation` CLI) implements symmetric `active-active` and `primary-standby` topologies with immutable HLC-stamped envelopes, durable per-peer outboxes, per-node inbox ledgers persisted at version 2 (log-entry positions keyed by `(origin, group, lsn)`, per-key HLC watermarks with value digests, and the restored HLC clock), last-writer-wins convergence ordered by HLC stamp with content-digest and tombstone tie-break on equal stamps, relay suppression for ingested `fed:`/`fed-ae:` entries, Merkle-bucket anti-entropy repair and quota admission, exercised by in-process and independent two-process active-active E2E tests. This is **not** the complete white-paper federation design: independent per-DC Raft groups, dual deduplication on `(origin, lsn)` and `(dc, uri, watermark)`, mTLS transport, `FANOUT_SUM_REJECTED` refusal and read-only standby watermark subscriptions remain open P0-3 conformance items |
 | Query algebra slice | `POST /queries` implements the SQL/Cypher subset plus a read-only SPARQL 1.1 query profile (BGP, OPTIONAL, UNION, FILTER, BIND with typed value expressions and SPARQL built-ins plus `STRDT`, `STRLANG`, `STRSTARTS`, `STRENDS`, `CONTAINS`, `STRBEFORE`, `STRAFTER`, `SUBSTR`, `REPLACE`, `ENCODE_FOR_URI`, `LANGMATCHES`, `SAMETERM`, `ISNUMERIC`, `ABS`, `CEIL`, `FLOOR`, `ROUND`, inline VALUES data blocks with UNDEF and trailing VALUES clauses, MINUS, aggregates `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`GROUP_CONCAT`/`SAMPLE` with `DISTINCT` arguments and typed value-expression arguments, expression projections `(expr AS ?v)`, `GROUP BY` variables and expressions, `HAVING`, forward, inverse and negated property paths, subqueries, DISTINCT/REDUCED, ORDER BY, LIMIT/OFFSET slices, IN/NOT IN, EXISTS/NOT EXISTS, predicate/object lists, `@lang` tags, BASE resolution, ASK, CONSTRUCT graph templates, DESCRIBE IRI/variable/wildcard graph results, and live `SERVICE` / `SERVICE SILENT` federation; group-scoped `FILTER` evaluation, independent `UNION`/nested-group joins, exact scaled-decimal `SUM` and `AVG`, and multiset-preserving property paths are covered by local regressions and a pinned W3C SPARQL 1.1 harness run), four-metric local vector `nearest` search, durable tenant-scoped `ONTOLOGY_LOAD` with N-Triples and Turtle 1.1 (`ttl`) parsing and WAL replay, and bounded runtime ontology assessment (`rdfs`, `owl2rl`, `owl2el` profiles, disjointness detection, closed SHACL-style node shapes); tested by real HTTP/WAL/remote-endpoint tests with four-dimension coverage ≥95% per source file. `SERVICE` fetches run under a `federation` allowlist with `authToken`, `timeoutMs`, `quotaPerMinute` and `maxPathNodes` admission, require an ETag snapshot anchor, return frozen anchors with `federated: true` and `verdict: UNVERIFIED`, and rewrite `SERVICE SILENT` failures to `FEDERATED_SILENT_REJECTED`; variable service endpoints, `FROM`/`GRAPH`, blank-node query/template patterns, expressions inside CONSTRUCT templates and SPARQL Update are not implemented |
 | Ontology assessment | `lang: "assess"` runs deterministic closure for the three runtime profiles, disjointness and closed shapes, and refuses online (`owl2dl`) and frozen (`owl2dl-frozen`) DL reasoning by name |
 | Workbench and browser axis | `packages/node/src/workbench` and `packages/node/ui/workbench` implement the Workbench view layer and its session layer: closed-key `ViewDescriptor` validation with JSON-only payloads that reject backend field names at any depth, SHA-256 derived view ids, ACL field redaction and fail-closed row scoping (`applyViewAcl`), a deterministic `RendererRegistry` with capability negotiation (`require`, `prefer`, `strict`/`degrade`) over the built-in `chart-board`, `table-board`, `layout-board` and `chart-server` renderers (with deployment-configured supported contract majors, opt-in third-party registration and a default priority), dense-sequence AG-UI events and SSE framing with `id:` lines, server-compiled `chart.board` descriptors through the npm-installed `@agentix-e/nl2charts-core`, `-chart`, `-openui` and `-spec` packages (1.0.0), data-by-reference (`queryRef` payloads plus `GET /workbench/data/{queryRef}`), bounded per-tenant LRU result and view stores, `json`/`openui` adapters, a registry-derived UI manifest and CSP-protected reference browser assets (`/workbench/ui/`) with manifest-driven browser renderers for `chart.board`, `workbench.table` and `workbench.layout` (composed panels loading rows by `queryRef` through a generic runtime context), a reference page form that renders any stored view by id while honoring the server-negotiated renderer (`requiredPayload`/`acceptsMajors` manifest entries let the fallback path mirror payload and contract-major arbitration, and a negotiated server-only renderer fails closed with `E_UI_NO_MODULE`), third-party registered kinds rendered through the same manifest path, and `table-board` sortable column headers (`aria-sort` cycle ascending/descending/none) with optional `payload.pageSize` paging (previous/next controls and a polite live page status) exercised by headless Chromium and axe-core tests at both desktop and 420×900 mobile viewports with zero accessibility violations. The session layer adds deployment-declared link channels with typed values (`id`, `ids`, `filter`, `scalar`), normalisation, dense sequence numbers, self-delivery suppression, cycle and hop-budget refusal, handler isolation and epoch fencing (`GET`/`POST /workbench/link`, `POST /workbench/link/rebase`); transport catalog negotiation over `sse`, `long-poll` and `websocket` with capability floors, `strict`/`degrade`, distinct unknown/not-acceptable/unsatisfied codes, four-way event classification and counted extension dropping, and `Last-Event-ID` stream resume (`GET /workbench/transports`, `GET /workbench/stream`); and an opt-in hash-chained audit log of stream and action digests whose replay recomputes each entry and names chain breaks, unknown ops or the first diverging sequence (`GET /workbench/audit`, `POST /workbench/replay`). The control plane adds stored descriptors (`POST /workbench/views`), layout composition (`POST /workbench/layouts`, `GET /workbench/layouts/{layoutId}`), window pagination (`field`, `cursor`, `limit`), locale copy catalogues (`locale`) and view action dispatch (`POST /workbench/actions`) whose audit entry carries the action id as `subject`; third-party renderers can be registered and removed at runtime (`POST`/`DELETE /workbench/renderers`) when `workbench.allowThirdPartyRenderers` is enabled. Event shapes and the SSE data binding follow AG-UI protocol 1.0 (`TEXT_MESSAGE_CONTENT` carries a string `delta`, `RUN_FINISHED` carries a `TokenUsage[]` usage array, and `STATE_DELTA` operations are validated against the JSON Patch op set `add`/`remove`/`replace`/`move`/`copy`/`test` with required `value`/`from` fields), are checked against the official `@ag-ui/core@1.0.6` EventSchema, and are consumed end-to-end by the official `@ag-ui/client@1.0.6` `HttpAgent`/`runHttpRequest`/`transformHttpEventStream`/`verifyEvents`/`parseSSEStream` pipeline (including `Last-Event-ID` resume and rejection of legacy `content`-only text deltas). With `workbench.persistence.enabled` (default `true`) the per-tenant link buses (epoch, dense sequence and channel values) and hash-chained audit logs are written atomically to `workbench-state.json` under the data directory (mode `0600`) and restored with strict validation on restart, so links and audit chains survive a shutdown; corrupt or unwritable state fails with `500 E_WORKBENCH_STATE_CORRUPT` or `500 E_WORKBENCH_STATE_PERSIST_FAILED` (memory state is retained) and `workbench.persistence.enabled: false` keeps session state in process memory. View stores and result caches remain in process memory. Third-party renderer registration is refused with `403 E_THIRD_PARTY_RENDERER_DISABLED` unless `workbench.allowThirdPartyRenderers` is enabled; the reference page renders any stored view kind covered by a manifest renderer (including third-party kinds whose module is a same-origin asset served within the CSP) and honors the server-negotiated renderer on `GET /workbench/views/{viewId}`, failing closed with `E_UI_NO_MODULE` when that renderer has no browser module; action dispatch returns a `CUSTOM workbench.action` event and, for whitelisted ontology actions, a control-plane forwarding target without executing that call; transcript export is not implemented, and the reference browser page keeps its own manifest runtime instead of embedding an AG-UI client |
@@ -224,29 +228,81 @@ an accessible SVG figure plus a captioned data table, stored views by id through
 `GET /workbench/views/{viewId}` (honoring the negotiated renderer), and sortable, optionally
 paged `workbench.table` views.
 
-Two or more clusters currently replicate through `FederationRuntime`, a **prototype that
-does not yet conform to the target multi-cluster design** (it is a one-way home-to-mirror
-runtime rather than the target per-DC independent Raft groups with dual deduplication and
-mTLS). In this prototype, a home cluster records every committed entry as an immutable
-content-addressed envelope in a durable per-peer outbox and
-drains queued batches to a mirror; the mirror admits envelopes only from an allow-listed
-origin using a dedicated federation bearer token and `x-novadb-federation: 1` protocol header,
-and keeps a durable per-envelope and per-key ledger so retries are deduplicated and older
-versions are refused as stale. Mirrors reject local data-plane writes with
-`E_FEDERATION_READ_ONLY`. Anti-entropy compares per-group Merkle bucket digests, fetches the
-keys of differing buckets, pushes the minimal SET/DELETE repair envelopes and re-applies a
-repair only when mirror state has drifted again. Every origin has a sliding-window quota that
-answers `429 E_FEDERATION_QUOTA_EXCEEDED` with `Retry-After`; unavailability and gateway
-faults are classified into named retryable and dead-letter states with an explicit retry
-route. Home and mirror processes are covered by an independent two-process E2E test. The
-delivery packages `@agentix-e/novadb-cluster` and `@agentix-e/novadb-federation` and their base
-dependency declarations are restored (D-N8b), and the cluster consensus runtime now delegates
-to `@agentix-e/db-cluster@3.0.0` primitives (D-N8c); replacing the federation prototype with
-the per-DC active contract on `@agentix-e/db-federation@3.0.0`, unifying cluster groups with
-the single-node commit chain, cross-group atomic coordination, OWL 2 DL classification and
-frozen entailment sets, the remaining PostgreSQL wire features (`OAUTHBEARER`, delegated
-`pg_hba` methods, `clientcert`/`map`/`include` options, direct TLS negotiation, `COPY ... FROM`
-and binary `COPY`) and the remaining extensions follow.
+Two or more clusters currently replicate through `FederationRuntime`, which implements the
+symmetric federation contract over `@agentix-e/db-federation@3.0.0` HLC primitives but
+does not yet conform to the complete target multi-cluster design (it lacks independent
+per-DC Raft groups, `(dc, uri, watermark)` deduplication, mTLS transport, `FANOUT_SUM_REJECTED`
+refusal and read-only standby watermark subscriptions). A cluster declares a `federation`
+block with `clusterId`, a dedicated bearer `authToken`, a `topology` (`active-active` or
+`primary-standby`, default `primary-standby`), `acceptLocalWrites` (default `true`; a
+`primary-standby` standby sets it to `false` and refuses local data-plane writes with
+`E_FEDERATION_READ_ONLY`; `active-active` requires it to be `true`), optional outbound
+`peers`, an `allow` list of admitted origins (defaulting to the configured peer cluster ids),
+a request `timeoutMs`, a per-origin sliding-window `quotaPerMinute`, `maxAttempts`, dispatch
+and anti-entropy intervals, a Merkle `buckets` count and a dispatch `batchSize`; a writable
+node needs at least one peer and a read-only node needs an `allow` list without outbound
+peers. The `novadb-federation` CLI wires it via `createFederationExtension` while
+`novadb-cluster` hosts a plain single cluster.
+
+- **HLC-stamped immutable reference envelopes.** Each node persists an HLC clock restored
+  from the inbox ledger and advances it with `observe` on every ingested batch. Every
+  committed log entry becomes a content-addressed envelope `{protocol: 1, kind, origin,
+  groupId, version, term, stamp, fencingToken, op, key, value?, digest}` where `stamp` is
+  the canonical `hlcToKey` form of the issuing node's HLC timestamp (`wallTime:logical:nodeId`),
+  `digest` is the SHA-256 of the canonical body including `stamp`, and `fencingToken` is
+  `<term>:<version>`. Entry envelopes are stamped by the origin node; repair envelopes may
+  be stamped by the repairing node. Envelope identity is stable across retries:
+  `entry:<origin>:<group>:<version>` or a digest-qualified repair id. `SET`, `DELETE`,
+  successful `CAS` (as `SET`) and `NOOP` entries are mirrored; failed `CAS` becomes `NOOP`.
+- **Durable outbox and idempotent inbox v2.** Every writable node appends local envelopes
+  per peer in a cursor-tracked outbox persisted atomically; dispatch sends bounded batches,
+  totals applied/duplicate outcomes, and retries only classified retryable failures until
+  `maxAttempts`, after which batches become dead letters that an explicit retry route can
+  requeue. Nodes with `acceptLocalWrites: false` neither dispatch nor record local writes,
+  and entries ingested from a peer (`fed:`/`fed-ae:` request ids) are never re-broadcast,
+  which suppresses relay loops in active-active topologies. The durable inbox ledger
+  (version 2) records applied envelope ids and digests, log-entry positions keyed by
+  `(origin, groupId, version)`, per-key watermarks `{stamp, origin, version, valueDigest}`
+  keyed by `[groupId, key]` and the node HLC clock. Replays of an applied envelope are
+  duplicates; a conflicting digest for an existing identity fails with
+  `E_FEDERATION_ENVELOPE_CONFLICT`.
+- **LWW convergence with digest tie-break.** Each envelope is compared against the key
+  watermark in a total order: HLC stamp comparison first, then on equal stamps the content
+  digest (tombstones first, then lexicographic digest order). An older order is `stale`; a
+  newer order wins and replaces the watermark; an equal order is an idempotent duplicate.
+  Both active-active sides therefore converge on the same winner for concurrent writes
+  without last-arrival dependence.
+- **Merkle bucket anti-entropy.** Each group digest partitions keys into deterministic
+  FNV-1a buckets and hashes canonical `[key, value]` pairs per bucket and the bucket list.
+  Reconciliation snapshots local state and per-key stamps for each group, compares bucket
+  digests with the peer, fetches key digests only for differing buckets and pushes the
+  minimal SET/DELETE repair envelopes stamped with the key's stamp (or a deterministic
+  genesis stamp when no local stamp exists, deliberately not advancing the local clock, so
+  active-active peers cannot mint ever-newer repair stamps that overwrite each other). A
+  repair is re-applied when the peer value has drifted again and is a duplicate otherwise.
+- **Control bridge and admission.** `/federation/*` routes authenticate with the federation
+  bearer token and require `x-novadb-federation: 1`, independent of the node bearer token.
+  Unknown origins fail with `E_FEDERATION_FORBIDDEN`, malformed bodies with
+  `E_FEDERATION_PROTOCOL`, invalid envelope digests or stamps with
+  `E_FEDERATION_ENVELOPE_INVALID`, quota exhaustion with `429
+  E_FEDERATION_QUOTA_EXCEEDED` and `Retry-After`, and peer or gateway faults with named
+  `E_FEDERATION_UNAVAILABLE` or `E_FEDERATION_BAD_RESPONSE` codes. Nodes with
+  `acceptLocalWrites: false` refuse local writes on `POST /kv/{groupId}` with
+  `E_FEDERATION_READ_ONLY`. `GET /federation/status` reports `topology` and
+  `acceptLocalWrites`; the configured federation capability is advertised as `federation`,
+  and `GET /cluster?include=federation` reports allow list, timeout and quota.
+- **Still open.** Independent per-DC Raft groups, `(dc, uri, watermark)` storage-layer
+  deduplication, mTLS transports, `FANOUT_SUM_REJECTED` refusal of cross-DC fan-out sums
+  and read-only standby watermark subscriptions remain P0-3 conformance items; the cluster
+  groups also do not yet share the single-node table/item/view/tenancy commit chain. The
+  delivery packages `@agentix-e/novadb-cluster` and `@agentix-e/novadb-federation` and
+  their base dependency declarations are restored (D-N8b), the cluster consensus runtime
+  delegates to `@agentix-e/db-cluster@3.0.0` (D-N8c), and the symmetric federation contract
+  is delivered on `@agentix-e/db-federation@3.0.0` (D-N8d); unifying cluster groups with
+  the single-node commit chain, cross-group atomic coordination, OWL 2 DL classification
+  and frozen entailment sets, the remaining PostgreSQL wire features (`OAUTHBEARER`,
+  delegated `pg_hba` methods, `clientcert`/`map`/`include` options, direct TLS negotiation,
+  `COPY ... FROM` and binary `COPY`) and the remaining extensions follow.
 
 ## Documentation map
 

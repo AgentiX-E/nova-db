@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { compareHLC, hlcToKey, keyToHlc, type IHLCTimestamp } from '@agentix-e/db-federation';
 import { NovaError, canonicalJson, isPlainObject, type NovaErrorCode } from '@agentix-e/novadb-node';
 import type {
   FederationBucketKeysResult,
@@ -10,7 +11,7 @@ import type {
   FederationIngestResult,
   FederationKeyDigest,
   FederationPeerConfig,
-  FederationRole,
+  FederationTopology,
 } from '@agentix-e/novadb-specs';
 import type { AppliedOutcome, RaftLogEntry } from '@agentix-e/novadb-cluster';
 
@@ -35,12 +36,14 @@ const ENVELOPE_FIELDS: readonly string[] = [
   'groupId',
   'version',
   'term',
+  'stamp',
   'fencingToken',
   'op',
   'key',
   'value',
   'digest',
 ];
+const FEDERATION_REQUEST_PREFIXES: readonly string[] = ['fed:', 'fed-ae:'];
 
 /** Raised when a federation configuration value is rejected before any socket opens. */
 export class FederationConfigError extends Error {
@@ -58,7 +61,8 @@ export interface ResolvedFederationPeer {
 
 export interface ResolvedFederationConfig {
   readonly clusterId: string;
-  readonly role: FederationRole;
+  readonly topology: FederationTopology;
+  readonly acceptLocalWrites: boolean;
   readonly authToken: string;
   readonly peers: readonly ResolvedFederationPeer[];
   readonly allow: readonly string[];
@@ -123,9 +127,16 @@ export function parseFederationConfig(input: FederationConfig): ResolvedFederati
   if (typeof input.authToken !== 'string' || input.authToken.length === 0) {
     throw new FederationConfigError('federation.authToken must be a non-empty string');
   }
-  const role: FederationRole = input.role ?? 'home';
-  if (role !== 'home' && role !== 'mirror') {
-    throw new FederationConfigError("federation.role must be 'home' or 'mirror'");
+  const topology: FederationTopology = input.topology ?? 'primary-standby';
+  if (topology !== 'active-active' && topology !== 'primary-standby') {
+    throw new FederationConfigError("federation.topology must be 'active-active' or 'primary-standby'");
+  }
+  if (input.acceptLocalWrites !== undefined && typeof input.acceptLocalWrites !== 'boolean') {
+    throw new FederationConfigError('federation.acceptLocalWrites must be a boolean');
+  }
+  const acceptLocalWrites = input.acceptLocalWrites ?? true;
+  if (topology === 'active-active' && !acceptLocalWrites) {
+    throw new FederationConfigError('an active-active federation requires acceptLocalWrites');
   }
   if (input.peers !== undefined && !Array.isArray(input.peers)) {
     throw new FederationConfigError('federation.peers must be an array');
@@ -151,7 +162,10 @@ export function parseFederationConfig(input: FederationConfig): ResolvedFederati
   if (input.allow !== undefined && !Array.isArray(input.allow)) {
     throw new FederationConfigError('federation.allow must be an array');
   }
-  const rawAllow = (input.allow ?? []) as readonly string[];
+  const rawAllow =
+    input.allow === undefined
+      ? peers.map((peer) => peer.clusterId)
+      : (input.allow as readonly string[]);
   const seenAllow = new Set<string>();
   const allow: string[] = rawAllow.map((entry, index) => {
     const allowed = federationId(entry, `federation.allow[${index}]`);
@@ -161,18 +175,22 @@ export function parseFederationConfig(input: FederationConfig): ResolvedFederati
     seenAllow.add(allowed);
     return allowed;
   });
-  if (role === 'home' && peers.length === 0) {
-    throw new FederationConfigError('a home federation requires at least one peer');
+  if (acceptLocalWrites && peers.length === 0) {
+    throw new FederationConfigError('a writable federation requires at least one outbound peer');
   }
-  if (role === 'mirror' && peers.length > 0) {
-    throw new FederationConfigError('a mirror federation must not define outbound peers');
+  if (!acceptLocalWrites && peers.length > 0) {
+    throw new FederationConfigError('a read-only federation must not define outbound peers');
   }
-  if (role === 'mirror' && allow.length === 0) {
-    throw new FederationConfigError('a mirror federation requires a non-empty allow list');
+  if (!acceptLocalWrites && allow.length === 0) {
+    throw new FederationConfigError('a read-only federation requires a non-empty allow list');
+  }
+  if (topology === 'active-active' && allow.length === 0) {
+    throw new FederationConfigError('an active-active federation requires a non-empty allow list');
   }
   return Object.freeze({
     clusterId,
-    role,
+    topology,
+    acceptLocalWrites,
     authToken: input.authToken,
     peers: Object.freeze(peers),
     allow: Object.freeze(allow),
@@ -246,6 +264,7 @@ export interface FederationEnvelopeBody {
   readonly groupId: string;
   readonly version: number;
   readonly term: number;
+  readonly stamp: string;
   readonly fencingToken: string;
   readonly op: FederationEnvelope['op'];
   readonly key: string;
@@ -266,6 +285,7 @@ export function createEntryEnvelope(
   groupId: string,
   entry: RaftLogEntry,
   outcome: AppliedOutcome,
+  stamp: string,
 ): FederationEnvelope {
   const command = entry.command;
   let op: FederationEnvelope['op'] = 'NOOP';
@@ -290,6 +310,7 @@ export function createEntryEnvelope(
     groupId,
     version: entry.index,
     term: entry.term,
+    stamp,
     fencingToken: `${entry.term}:${entry.index}`,
     op,
     key,
@@ -306,6 +327,7 @@ export function createRepairEnvelope(
   value: string | undefined,
   version: number,
   term: number,
+  stamp: string,
 ): FederationEnvelope {
   return sealEnvelope({
     protocol: 1,
@@ -314,11 +336,48 @@ export function createRepairEnvelope(
     groupId,
     version,
     term,
+    stamp,
     fencingToken: `${term}:${version}`,
     op,
     key,
     ...(value === undefined ? {} : { value }),
   });
+}
+
+/** Parse a canonical HLC stamp, returning null for any malformed input. */
+export function parseStamp(stamp: unknown): IHLCTimestamp | null {
+  if (typeof stamp !== 'string' || stamp.length === 0) return null;
+  let parsed: IHLCTimestamp;
+  try {
+    parsed = keyToHlc(stamp);
+  } catch {
+    return null;
+  }
+  if (hlcToKey(parsed) !== stamp || !isFederationId(parsed.nodeId)) return null;
+  return parsed;
+}
+
+/** Compare two canonical HLC stamps in deterministic causal order. */
+export function compareStamps(left: string, right: string): number {
+  return compareHLC(keyToHlc(left), keyToHlc(right));
+}
+
+/** Position dedup key `(origin, lsn)` scoped by the origin group log. */
+export function positionKey(origin: string, groupId: string, lsn: number): string {
+  return `${origin}:${groupId}:${lsn}`;
+}
+
+/** Watermark dedup key for one materialized key in one group. */
+export function keyWatermarkId(groupId: string, key: string): string {
+  return JSON.stringify([groupId, key]);
+}
+
+/** Whether a committed command was produced by federation ingestion. */
+export function isFederationRequestId(requestId: string | undefined): boolean {
+  return (
+    requestId !== undefined &&
+    FEDERATION_REQUEST_PREFIXES.some((prefix) => requestId.startsWith(prefix))
+  );
 }
 
 /** Parse and verify an immutable envelope received from a federation peer. */
@@ -354,6 +413,13 @@ export function parseEnvelope(value: unknown): FederationEnvelope {
   if (value.fencingToken !== `${term}:${version}`) {
     throw new NovaError('E_FEDERATION_ENVELOPE_INVALID', 'envelope fencingToken must equal <term>:<version>');
   }
+  const stamp = parseStamp(value.stamp);
+  if (stamp === null) {
+    throw new NovaError('E_FEDERATION_ENVELOPE_INVALID', 'envelope stamp is not a canonical HLC stamp');
+  }
+  if (value.kind === 'entry' && stamp.nodeId !== value.origin) {
+    throw new NovaError('E_FEDERATION_ENVELOPE_INVALID', 'entry envelope stamp must be issued by its origin');
+  }
   if (value.op !== 'SET' && value.op !== 'DELETE' && value.op !== 'NOOP') {
     throw new NovaError('E_FEDERATION_ENVELOPE_INVALID', "envelope op must be 'SET', 'DELETE' or 'NOOP'");
   }
@@ -384,6 +450,7 @@ export function parseEnvelope(value: unknown): FederationEnvelope {
     groupId: value.groupId,
     version,
     term,
+    stamp: value.stamp as string,
     fencingToken: `${term}:${version}`,
     op: value.op,
     key: value.key as string,
@@ -681,6 +748,10 @@ export interface RepairSourceState {
   readonly kv: Readonly<Record<string, string>>;
   readonly commitIndex: number;
   readonly term: number;
+  /** Winning HLC stamps for tracked keys of this group. */
+  readonly stamps: Readonly<Record<string, string>>;
+  /** Stamp assigned to keys without a recorded winner (drift injection). */
+  readonly fallbackStamp: string;
 }
 
 /** Compute the minimal repair envelopes for the differing buckets of one group. */
@@ -708,13 +779,23 @@ export function computeRepairs(
         state.kv[entry.key] as string,
         state.commitIndex,
         state.term,
+        state.stamps[entry.key] ?? state.fallbackStamp,
       ),
     );
   }
   for (const key of [...remote.keys()].sort()) {
     if (local.has(key)) continue;
     repairs.push(
-      createRepairEnvelope(clusterId, groupId, 'DELETE', key, undefined, state.commitIndex, state.term),
+      createRepairEnvelope(
+        clusterId,
+        groupId,
+        'DELETE',
+        key,
+        undefined,
+        state.commitIndex,
+        state.term,
+        state.stamps[key] ?? state.fallbackStamp,
+      ),
     );
   }
   return repairs;

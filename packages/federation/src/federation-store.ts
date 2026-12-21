@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { join } from 'node:path';
 import { isPlainObject, nodeDurableFileSystem } from '@agentix-e/novadb-node';
 import type { FederationEnvelope } from '@agentix-e/novadb-specs';
-import { isFederationId, parseEnvelope } from './federation.ts';
+import { isFederationId, parseEnvelope, parseStamp } from './federation.ts';
 
 /** Raised when a durable federation state file is malformed or unreadable. */
 export class FederationStoreError extends Error {
@@ -38,14 +38,33 @@ export interface InboxLedgerEntry {
   readonly status: 'applying' | 'applied';
 }
 
+/** Immutable log position `(origin, group, lsn)` already admitted by the inbox. */
+export interface InboxPosition {
+  readonly groupId: string;
+  readonly digest: string;
+}
+
+/**
+ * Winning causal watermark for one materialized key inside a group. The
+ * value digest makes same-stamp tie-breaking deterministic across sites: a
+ * tombstone is `null` and sorts before every value digest.
+ */
+export interface KeyWatermark {
+  readonly stamp: string;
+  readonly origin: string;
+  readonly version: number;
+  readonly valueDigest: string | null;
+}
+
 export interface InboxState {
-  formatVersion: 1;
+  formatVersion: 2;
   entries: Record<string, InboxLedgerEntry>;
-  keyVersions: Record<string, number>;
+  positions: Record<string, InboxPosition>;
+  keyWatermarks: Record<string, KeyWatermark>;
+  clock: string | null;
   applied: number;
   duplicates: number;
   stale: number;
-  origins: Record<string, number>;
 }
 
 function isNonNegativeInteger(value: unknown): value is number {
@@ -143,20 +162,21 @@ export function parseOutboxLinkState(value: unknown, expectedPeerId: string): Ou
 
 export function emptyInboxState(): InboxState {
   return {
-    formatVersion: 1,
+    formatVersion: 2,
     entries: {},
-    keyVersions: {},
+    positions: {},
+    keyWatermarks: {},
+    clock: null,
     applied: 0,
     duplicates: 0,
     stale: 0,
-    origins: {},
   };
 }
 
 /** Validate one persisted inbox ledger document. */
 export function parseInboxState(value: unknown): InboxState {
   if (!isPlainObject(value)) throw new FederationStoreError('inbox state must be an object');
-  if (value.formatVersion !== 1) throw new FederationStoreError('unsupported inbox state format');
+  if (value.formatVersion !== 2) throw new FederationStoreError('unsupported inbox state format');
   if (!isPlainObject(value.entries)) throw new FederationStoreError('inbox entries must be an object');
   const entries: Record<string, InboxLedgerEntry> = {};
   for (const [id, entry] of Object.entries(value.entries)) {
@@ -168,23 +188,60 @@ export function parseInboxState(value: unknown): InboxState {
     }
     entries[id] = { digest: entry.digest, status: entry.status };
   }
-  if (!isPlainObject(value.keyVersions)) {
-    throw new FederationStoreError('inbox keyVersions must be an object');
+  if (!isPlainObject(value.positions)) {
+    throw new FederationStoreError('inbox positions must be an object');
   }
-  const keyVersions: Record<string, number> = {};
-  for (const [key, version] of Object.entries(value.keyVersions)) {
-    if (!isNonNegativeInteger(version)) {
-      throw new FederationStoreError(`inbox key version for ${key} is malformed`);
+  const positions: Record<string, InboxPosition> = {};
+  for (const [position, entry] of Object.entries(value.positions)) {
+    if (
+      !isPlainObject(entry) ||
+      typeof entry.groupId !== 'string' ||
+      !isFederationId(entry.groupId) ||
+      typeof entry.digest !== 'string'
+    ) {
+      throw new FederationStoreError(`inbox position ${position} is malformed`);
     }
-    keyVersions[key] = version;
+    positions[position] = { groupId: entry.groupId, digest: entry.digest };
   }
-  if (!isPlainObject(value.origins)) throw new FederationStoreError('inbox origins must be an object');
-  const origins: Record<string, number> = {};
-  for (const [origin, version] of Object.entries(value.origins)) {
-    if (!isFederationId(origin) || !isNonNegativeInteger(version)) {
-      throw new FederationStoreError(`inbox origin ${origin} is malformed`);
+  if (!isPlainObject(value.keyWatermarks)) {
+    throw new FederationStoreError('inbox keyWatermarks must be an object');
+  }
+  const keyWatermarks: Record<string, KeyWatermark> = {};
+  for (const [id, watermark] of Object.entries(value.keyWatermarks)) {
+    if (
+      !isPlainObject(watermark) ||
+      parseStamp(watermark.stamp) === null ||
+      typeof watermark.origin !== 'string' ||
+      !isFederationId(watermark.origin) ||
+      !isNonNegativeInteger(watermark.version) ||
+      (watermark.valueDigest !== null &&
+        (typeof watermark.valueDigest !== 'string' || !/^[0-9a-f]{64}$/.test(watermark.valueDigest)))
+    ) {
+      throw new FederationStoreError(`inbox key watermark ${id} is malformed`);
     }
-    origins[origin] = version;
+    let parsedId: unknown;
+    try {
+      parsedId = JSON.parse(id) as unknown;
+    } catch {
+      throw new FederationStoreError(`inbox key watermark ${id} has an invalid key`);
+    }
+    if (
+      !Array.isArray(parsedId) ||
+      parsedId.length !== 2 ||
+      typeof parsedId[0] !== 'string' ||
+      typeof parsedId[1] !== 'string'
+    ) {
+      throw new FederationStoreError(`inbox key watermark ${id} has an invalid key`);
+    }
+    keyWatermarks[id] = {
+      stamp: watermark.stamp as string,
+      origin: watermark.origin,
+      version: watermark.version,
+      valueDigest: watermark.valueDigest as string | null,
+    };
+  }
+  if (value.clock !== null && parseStamp(value.clock) === null) {
+    throw new FederationStoreError('inbox clock must be a canonical HLC stamp or null');
   }
   for (const counter of ['applied', 'duplicates', 'stale'] as const) {
     if (!isNonNegativeInteger(value[counter])) {
@@ -192,13 +249,14 @@ export function parseInboxState(value: unknown): InboxState {
     }
   }
   return {
-    formatVersion: 1,
+    formatVersion: 2,
     entries,
-    keyVersions,
+    positions,
+    keyWatermarks,
+    clock: value.clock as string | null,
     applied: value.applied as number,
     duplicates: value.duplicates as number,
     stale: value.stale as number,
-    origins,
   };
 }
 

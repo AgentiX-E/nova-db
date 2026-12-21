@@ -7,6 +7,7 @@ import type { AddressInfo } from 'node:net';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { makeHLC, hlcToKey } from '@agentix-e/db-federation';
 import type { FederationConfig, FederationEnvelope } from '@agentix-e/novadb-specs';
 import { NovaError } from '@agentix-e/novadb-node';
 import {
@@ -15,6 +16,7 @@ import {
   bucketDigests,
   bucketsDiffering,
   collectBucketKeys,
+  compareStamps,
   computeRepairs,
   createEntryEnvelope,
   createRepairEnvelope,
@@ -22,19 +24,24 @@ import {
   federationErrorCode,
   federationErrorText,
   isFederationId,
+  isFederationRequestId,
   isRetryableFederationCode,
+  keyWatermarkId,
   matchGroupDigests,
   parseBucketKeysResult,
   parseDigestResult,
   parseEnvelope,
   parseFederationConfig,
   parseIngestResult,
+  parseStamp,
+  positionKey,
   pruneQuotaWindow,
   remoteStatusError,
   sha256Hex,
   validateBucketKeysReply,
   validateIngestReply,
   valueDigest,
+  type RepairSourceState,
 } from '../src/federation.ts';
 import {
   FederationInboxStore,
@@ -95,12 +102,17 @@ function isStoreError(error: unknown): boolean {
   return error instanceof FederationStoreError;
 }
 
+function stampAt(wall: number, logical = 0, node = 'home'): string {
+  return hlcToKey(makeHLC(BigInt(wall), logical, node));
+}
+
 function entryEnvelope(
   op: RaftLogEntry['command']['op'],
   index: number,
   term: number,
   key: string,
   value = 'v',
+  stamp = stampAt(1000 + index),
 ): FederationEnvelope {
   const command: RaftLogEntry['command'] =
     op === 'SET'
@@ -119,15 +131,15 @@ function entryEnvelope(
     term,
     duplicate: false,
   };
-  return createEntryEnvelope('home', '1', entry, outcome);
+  return createEntryEnvelope('home', '1', entry, outcome, stamp);
 }
 
-function stateOf(kv: Record<string, string>): {
-  kv: Record<string, string>;
-  commitIndex: number;
-  term: number;
-} {
-  return { kv, commitIndex: 5, term: 2 };
+function stateOf(
+  kv: Record<string, string>,
+  stamps: Record<string, string> = {},
+  fallbackStamp = stampAt(9000),
+): RepairSourceState {
+  return { kv, commitIndex: 5, term: 2, stamps, fallbackStamp };
 }
 
 test('federation configuration parsing enforces every boundary', () => {
@@ -136,7 +148,8 @@ test('federation configuration parsing enforces every boundary', () => {
     authToken: 'secret',
     peers: [{ clusterId: 'm1', url: 'http://127.0.0.1:4101/' }],
   });
-  assert.equal(defaults.role, 'home');
+  assert.equal(defaults.topology, 'primary-standby');
+  assert.equal(defaults.acceptLocalWrites, true);
   assert.equal(defaults.peers[0]?.authToken, 'secret');
   assert.equal(defaults.peers[0]?.url, 'http://127.0.0.1:4101');
   assert.equal(defaults.timeoutMs, 600);
@@ -146,21 +159,24 @@ test('federation configuration parsing enforces every boundary', () => {
   assert.equal(defaults.antiEntropyIntervalMs, 500);
   assert.equal(defaults.buckets, 16);
   assert.equal(defaults.batchSize, 64);
-  assert.deepEqual(defaults.allow, []);
+  assert.deepEqual(defaults.allow, ['m1']);
 
   const mirror = parseFederationConfig({
     clusterId: 'm1',
     authToken: 't',
-    role: 'mirror',
+    acceptLocalWrites: false,
     allow: ['home'],
   });
-  assert.equal(mirror.role, 'mirror');
+  assert.equal(mirror.topology, 'primary-standby');
+  assert.equal(mirror.acceptLocalWrites, false);
   assert.deepEqual(mirror.allow, ['home']);
   assert.deepEqual(mirror.peers, []);
 
   const tuned = parseFederationConfig({
     clusterId: 'home',
     authToken: 'home-secret',
+    topology: 'active-active',
+    acceptLocalWrites: true,
     peers: [
       {
         clusterId: 'm1',
@@ -177,6 +193,8 @@ test('federation configuration parsing enforces every boundary', () => {
     buckets: 4,
     batchSize: 2,
   });
+  assert.equal(tuned.topology, 'active-active');
+  assert.equal(tuned.acceptLocalWrites, true);
   assert.equal(tuned.peers[0]?.url, 'https://mirror.example/base');
   assert.equal(tuned.peers[0]?.authToken, 'mirror-secret');
   assert.equal(tuned.timeoutMs, 20);
@@ -198,7 +216,15 @@ test('federation configuration parsing enforces every boundary', () => {
     { clusterId: 'home', peers: [{ clusterId: 'm1', url: 'http://h' }] },
     { clusterId: 'home', authToken: '', peers: [{ clusterId: 'm1', url: 'http://h' }] },
     { clusterId: 'home', authToken: 5, peers: [{ clusterId: 'm1', url: 'http://h' }] },
-    { clusterId: 'home', authToken: 't', role: 'other', peers: [{ clusterId: 'm1', url: 'http://h' }] },
+    { clusterId: 'home', authToken: 't', topology: 'other', peers: [{ clusterId: 'm1', url: 'http://h' }] },
+    { clusterId: 'home', authToken: 't', acceptLocalWrites: 'yes', peers: [{ clusterId: 'm1', url: 'http://h' }] },
+    {
+      clusterId: 'home',
+      authToken: 't',
+      topology: 'active-active',
+      acceptLocalWrites: false,
+      allow: ['m1'],
+    },
     { clusterId: 'home', authToken: 't', peers: 'm1' },
     { clusterId: 'home', authToken: 't', peers: [null] },
     { clusterId: 'home', authToken: 't', peers: [{ clusterId: 'home', url: 'http://h' }] },
@@ -227,8 +253,22 @@ test('federation configuration parsing enforces every boundary', () => {
       allow: ['x', 'x'],
     },
     { clusterId: 'home', authToken: 't' },
-    { clusterId: 'm1', authToken: 't', role: 'mirror', allow: ['home'], peers: [{ clusterId: 'home', url: 'http://h' }] },
-    { clusterId: 'm1', authToken: 't', role: 'mirror' },
+    {
+      clusterId: 'home',
+      authToken: 't',
+      topology: 'active-active',
+      peers: [{ clusterId: 'm1', url: 'http://h' }],
+      allow: [],
+    },
+    {
+      clusterId: 'm1',
+      authToken: 't',
+      acceptLocalWrites: false,
+      allow: ['home'],
+      peers: [{ clusterId: 'home', url: 'http://h' }],
+    },
+    { clusterId: 'm1', authToken: 't', acceptLocalWrites: false },
+    { clusterId: 'm1', authToken: 't', acceptLocalWrites: false, allow: [] },
   ];
   for (const candidate of bad) {
     assert.throws(() => parseFederationConfig(candidate as FederationConfig), isFederationConfigError);
@@ -309,6 +349,25 @@ test('federation error catalog helpers classify codes and statuses', () => {
   assert.equal(isFederationId(''), false);
   assert.equal(isFederationId('-home'), false);
   assert.equal(isFederationId(5), false);
+
+  const low = stampAt(100, 0, 'home');
+  const high = stampAt(100, 1, 'home');
+  assert.equal(compareStamps(low, high) < 0, true);
+  assert.equal(compareStamps(high, low) > 0, true);
+  assert.equal(compareStamps(low, low), 0);
+  assert.equal(parseStamp(low)?.nodeId, 'home');
+  assert.equal(parseStamp('not-a-stamp'), null);
+  assert.equal(parseStamp(5), null);
+  assert.equal(parseStamp(''), null);
+  assert.equal(parseStamp(hlcToKey(makeHLC(1n, 0, '-bad'))), null);
+  assert.equal(parseStamp('1:0:686f6d65'), null);
+  assert.equal(parseStamp('ffffffffffffffff:00000000:686f6d65')?.nodeId, 'home');
+  assert.equal(positionKey('home', '1', 7), 'home:1:7');
+  assert.equal(keyWatermarkId('1', 'k'), JSON.stringify(['1', 'k']));
+  assert.equal(isFederationRequestId('fed:home:1:2'), true);
+  assert.equal(isFederationRequestId('fed-ae:home:1:SET:k:2:abc'), true);
+  assert.equal(isFederationRequestId('local-1'), false);
+  assert.equal(isFederationRequestId(undefined), false);
 });
 
 test('immutable envelopes round-trip and reject malformed shapes', () => {
@@ -321,7 +380,7 @@ test('immutable envelopes round-trip and reject malformed shapes', () => {
     term: 2,
     duplicate: false,
   };
-  const set = createEntryEnvelope('home', '1', entry, outcome);
+  const set = createEntryEnvelope('home', '1', entry, outcome, stampAt(1003));
   assert.equal(set.kind, 'entry');
   assert.equal(set.op, 'SET');
   assert.equal(set.version, 3);
@@ -336,6 +395,7 @@ test('immutable envelopes round-trip and reject malformed shapes', () => {
     '1',
     { index: 4, term: 2, command: { op: 'DELETE', key: 'k' } },
     { ...outcome, applied: 4, value: null },
+    stampAt(1004),
   );
   assert.equal(deleteEnvelope.op, 'DELETE');
   assert.equal(deleteEnvelope.key, 'k');
@@ -346,6 +406,7 @@ test('immutable envelopes round-trip and reject malformed shapes', () => {
     '1',
     { index: 5, term: 2, command: { op: 'CAS', key: 'k', expected: 'v', value: 'w' } },
     { ...outcome, applied: 5, value: 'w' },
+    stampAt(1005),
   );
   assert.equal(casOk.op, 'SET');
   assert.equal(casOk.value, 'w');
@@ -355,6 +416,7 @@ test('immutable envelopes round-trip and reject malformed shapes', () => {
     '1',
     { index: 6, term: 2, command: { op: 'CAS', key: 'k', expected: 'zzz', value: 'w' } },
     { ...outcome, ok: false, applied: 6, value: 'v' },
+    stampAt(1006),
   );
   assert.equal(casFail.op, 'NOOP');
   assert.equal(casFail.key, '');
@@ -365,16 +427,17 @@ test('immutable envelopes round-trip and reject malformed shapes', () => {
     '1',
     { index: 7, term: 2, command: { op: 'NOOP' } },
     { ...outcome, ok: true, applied: 7, value: null },
+    stampAt(1007),
   );
   assert.equal(noop.op, 'NOOP');
   assert.deepEqual(parseEnvelope(noop), noop);
 
-  const repairSet = createRepairEnvelope('home', '1', 'SET', 'k', 'v', 9, 2);
+  const repairSet = createRepairEnvelope('home', '1', 'SET', 'k', 'v', 9, 2, stampAt(1009));
   assert.equal(repairSet.kind, 'repair');
   assert.equal(repairSet.fencingToken, '2:9');
   assert.deepEqual(parseEnvelope(repairSet), repairSet);
   assert.equal(envelopeId(repairSet), `repair:home:1:SET:k:9:${repairSet.digest}`);
-  const repairDelete = createRepairEnvelope('home', '1', 'DELETE', 'k', undefined, 9, 2);
+  const repairDelete = createRepairEnvelope('home', '1', 'DELETE', 'k', undefined, 9, 2, stampAt(1010));
   assert.equal(repairDelete.op, 'DELETE');
   assert.equal(repairDelete.value, undefined);
   assert.deepEqual(parseEnvelope(repairDelete), repairDelete);
@@ -397,6 +460,10 @@ test('immutable envelopes round-trip and reject malformed shapes', () => {
     { ...valid, term: 1.5 },
     { ...valid, term: '1' },
     { ...valid, fencingToken: '9:1' },
+    { ...valid, stamp: 'bad' },
+    { ...valid, stamp: 5 },
+    { ...valid, stamp: stampAt(1009, 0, 'other') },
+    { ...set, stamp: stampAt(1003, 0, 'other') },
     { ...valid, op: 'UPSERT' },
     { ...valid, kind: 'repair', op: 'NOOP', key: '' },
     { ...noop, key: 'k' },
@@ -415,6 +482,16 @@ test('immutable envelopes round-trip and reject malformed shapes', () => {
   }
   const noopWithValue = { ...noop, value: 'x' } as unknown;
   assert.throws(() => parseEnvelope(noopWithValue), isNova('E_FEDERATION_ENVELOPE_INVALID'));
+  const badStampEntry = createEntryEnvelope('home', '1', entry, outcome, 'not-a-stamp');
+  assert.throws(() => parseEnvelope(badStampEntry), isNova('E_FEDERATION_ENVELOPE_INVALID'));
+  const foreignStampEntry = createEntryEnvelope(
+    'home',
+    '1',
+    entry,
+    outcome,
+    stampAt(1003, 0, 'other'),
+  );
+  assert.throws(() => parseEnvelope(foreignStampEntry), isNova('E_FEDERATION_ENVELOPE_INVALID'));
 });
 
 test('bucket digests, key listings and quota windows are deterministic', () => {
@@ -586,11 +663,19 @@ test('computeRepairs emits minimal SET and DELETE envelopes', () => {
   ]);
   assert.deepEqual(repairList, []);
 
-  const differing = computeRepairs('home', '1', local, 1, [0], [
-    { key: 'a', digest: valueDigest('1') },
-    { key: 'b', digest: valueDigest('old') },
-    { key: 'stray', digest: valueDigest('x') },
-  ]);
+  const bStamp = stampAt(2000, 0, 'home');
+  const differing = computeRepairs(
+    'home',
+    '1',
+    stateOf({ a: '1', b: '2' }, { b: bStamp }, stampAt(3000, 0, 'home')),
+    1,
+    [0],
+    [
+      { key: 'a', digest: valueDigest('1') },
+      { key: 'b', digest: valueDigest('old') },
+      { key: 'stray', digest: valueDigest('x') },
+    ],
+  );
   assert.equal(differing.length, 2);
   const setRepair = differing.find((envelope) => envelope.op === 'SET');
   const deleteRepair = differing.find((envelope) => envelope.op === 'DELETE');
@@ -599,14 +684,22 @@ test('computeRepairs emits minimal SET and DELETE envelopes', () => {
   assert.equal(setRepair?.kind, 'repair');
   assert.equal(setRepair?.version, 5);
   assert.equal(setRepair?.term, 2);
+  assert.equal(setRepair?.stamp, bStamp);
   assert.equal(deleteRepair?.key, 'stray');
   assert.equal(deleteRepair?.value, undefined);
+  assert.equal(deleteRepair?.stamp, stampAt(3000, 0, 'home'));
   assert.ok(differing.every((envelope) => parseEnvelope(envelope).digest === envelope.digest));
   assert.deepEqual(
     computeRepairs('home', '1', stateOf({}), 1, [0], [{ key: 'onlyRemote', digest: valueDigest('z') }]).map(
-      (envelope) => [envelope.op, envelope.key, envelope.version],
+      (envelope) => [envelope.op, envelope.key, envelope.version, envelope.stamp],
     ),
-    [['DELETE', 'onlyRemote', 5]],
+    [['DELETE', 'onlyRemote', 5, stampAt(9000)]],
+  );
+  assert.deepEqual(
+    computeRepairs('home', '1', stateOf({ fresh: '3' }), 1, [0], [
+      { key: 'fresh', digest: valueDigest('old') },
+    ]).map((envelope) => [envelope.op, envelope.key, envelope.stamp]),
+    [['SET', 'fresh', stampAt(9000)]],
   );
 });
 
@@ -618,7 +711,7 @@ test('outbox and inbox stores persist atomically and reject corruption', () => {
     const empty = outbox.load();
     assert.deepEqual(empty, emptyOutboxLinkState('m1'));
     const envelope = entryEnvelope('SET', 1, 1, 'k', 'v');
-    const repair = createRepairEnvelope('home', '1', 'DELETE', 'k', undefined, 2, 1);
+    const repair = createRepairEnvelope('home', '1', 'DELETE', 'k', undefined, 2, 1, stampAt(2002));
     const state = {
       ...empty,
       cursors: { '1': 2 },
@@ -666,30 +759,78 @@ test('outbox and inbox stores persist atomically and reject corruption', () => {
 
     const inbox = new FederationInboxStore(dir);
     assert.deepEqual(inbox.load(), emptyInboxState());
+    const inboxStamp = stampAt(4000, 0, 'home');
+    const watermarkId = keyWatermarkId('1', 'k');
     const inboxState = {
-      formatVersion: 1 as const,
+      formatVersion: 2 as const,
       entries: { 'entry:home:1:1': { digest: sha256Hex('x'), status: 'applied' as const } },
-      keyVersions: { 'home:1:k': 1 },
+      positions: { 'home:1:1': { groupId: '1', digest: sha256Hex('x') } },
+      keyWatermarks: {
+        [watermarkId]: { stamp: inboxStamp, origin: 'home', version: 1, valueDigest: sha256Hex('v') },
+      },
+      clock: inboxStamp,
       applied: 1,
       duplicates: 0,
       stale: 0,
-      origins: { home: 1 },
     };
     inbox.save(inboxState);
     assert.deepEqual(inbox.load(), inboxState);
+    assert.deepEqual(parseInboxState({ ...inboxState, clock: null }).clock, null);
+    const tombstoned = parseInboxState({
+      ...inboxState,
+      keyWatermarks: {
+        [watermarkId]: { ...inboxState.keyWatermarks[watermarkId], valueDigest: null },
+      },
+    });
+    assert.equal(tombstoned.keyWatermarks[watermarkId]?.valueDigest, null);
 
     const badInbox: unknown[] = [
       null,
-      { ...inboxState, formatVersion: 2 },
+      { ...inboxState, formatVersion: 1 },
       { ...inboxState, entries: [] },
       { ...inboxState, entries: { a: null } },
       { ...inboxState, entries: { a: { digest: 1, status: 'applied' } } },
       { ...inboxState, entries: { a: { digest: 'x', status: 'other' } } },
-      { ...inboxState, keyVersions: [] },
-      { ...inboxState, keyVersions: { k: -1 } },
-      { ...inboxState, origins: [] },
-      { ...inboxState, origins: { '-bad': 1 } },
-      { ...inboxState, origins: { home: -1 } },
+      { ...inboxState, positions: [] },
+      { ...inboxState, positions: { p: null } },
+      { ...inboxState, positions: { p: { groupId: '1', digest: 5 } } },
+      { ...inboxState, positions: { p: { groupId: '-bad', digest: 'x' } } },
+      { ...inboxState, keyWatermarks: [] },
+      { ...inboxState, keyWatermarks: { [watermarkId]: null } },
+      { ...inboxState, keyWatermarks: { [watermarkId]: { stamp: 'bad', origin: 'home', version: 1 } } },
+      { ...inboxState, keyWatermarks: { [watermarkId]: { stamp: inboxStamp, origin: '-bad', version: 1 } } },
+      { ...inboxState, keyWatermarks: { [watermarkId]: { stamp: inboxStamp, origin: 'home', version: -1 } } },
+      { ...inboxState, keyWatermarks: { [watermarkId]: { stamp: inboxStamp, origin: 'home', version: 1 } } },
+      {
+        ...inboxState,
+        keyWatermarks: {
+          [watermarkId]: { stamp: inboxStamp, origin: 'home', version: 1, valueDigest: 'bad' },
+        },
+      },
+      {
+        ...inboxState,
+        keyWatermarks: {
+          [watermarkId]: { stamp: inboxStamp, origin: 'home', version: 1, valueDigest: 5 },
+        },
+      },
+      {
+        ...inboxState,
+        keyWatermarks: { '{bad': { stamp: inboxStamp, origin: 'home', version: 1, valueDigest: null } },
+      },
+      {
+        ...inboxState,
+        keyWatermarks: { '{"a"}': { stamp: inboxStamp, origin: 'home', version: 1, valueDigest: null } },
+      },
+      {
+        ...inboxState,
+        keyWatermarks: { '[1,"k"]': { stamp: inboxStamp, origin: 'home', version: 1, valueDigest: null } },
+      },
+      {
+        ...inboxState,
+        keyWatermarks: { '["1",2]': { stamp: inboxStamp, origin: 'home', version: 1, valueDigest: null } },
+      },
+      { ...inboxState, clock: 5 },
+      { ...inboxState, clock: 'bad' },
       { ...inboxState, applied: -1 },
       { ...inboxState, duplicates: -1 },
       { ...inboxState, stale: '0' },

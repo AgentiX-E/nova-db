@@ -131,7 +131,7 @@ Three implementations share identical semantics:
 |---|---|
 | `novadb-node` | Single-node local log |
 | `novadb-cluster` | Three-process mTLS cluster with leader routing and epoch fencing |
-| `novadb-federation` | Dual-datacenter mirror; the non-home side is read-only for local writes |
+| `novadb-federation` | Dual-datacenter federation; `active-active` accepts writes on both sides, and a `primary-standby` standby with `acceptLocalWrites: false` is read-only for local writes |
 
 The write ordering is fixed: **idempotent fold → epoch fence → compare-and-swap**. A batch
 containing new and duplicate entries folds duplicates in place without appending them
@@ -214,10 +214,10 @@ unchanged.
 | `E_STORAGE_IDEMPOTENCY_CONFLICT` | 409 | Same idempotency key with different content; same checkpoint folds with `duplicate: true` |
 | `E_STORAGE_EPOCH_FENCED` | 409 | Epoch below `maxEpoch`, checked before CAS |
 | `E_STORAGE_POSITION_CONFLICT` | 409 | Expected position differs from current |
-| `E_STORAGE_READ_ONLY` | 409 | Write or checkpoint on a non-home mirror |
+| `E_STORAGE_READ_ONLY` | 409 | Write or checkpoint on a read-only federation node |
 | `E_STORAGE_SCHEMA` | 400 | Empty batch, malformed remote entry, or unparseable request row |
 | `E_STORAGE_UNSUPPORTED` | 400 | Unknown storage operation |
-| `E_NOT_LEADER` | 409 | Non-leader received a direct write or mirror |
+| `E_NOT_LEADER` | 409 | Non-leader received a direct write or forwarded write |
 | `E_TOOL_UNRESOLVED` | 422 | Tool unresolved; includes `instancePath` |
 | `E_UNSUPPORTED_TASK` | 422 | Unsupported task type such as `fork` |
 | `E_DEFINITION_VALIDATION` | 422 | Definition validation failure |

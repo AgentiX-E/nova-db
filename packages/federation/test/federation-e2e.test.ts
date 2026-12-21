@@ -116,14 +116,20 @@ function spawnCluster(
 
 function federationArgs(config: {
   readonly clusterId: string;
-  readonly role: 'home' | 'mirror';
+  readonly acceptLocalWrites: boolean;
+  readonly topology?: 'active-active' | 'primary-standby';
+  readonly peerId?: string;
   readonly peerUrl?: string;
+  readonly allow?: string;
 }): string[] {
+  const topology = config.topology ?? 'primary-standby';
   const args = [
     '--federation-cluster-id',
     config.clusterId,
-    '--federation-role',
-    config.role,
+    '--federation-topology',
+    topology,
+    '--federation-accept-local-writes',
+    config.acceptLocalWrites ? 'true' : 'false',
     '--federation-buckets',
     '4',
     '--federation-dispatch-ms',
@@ -133,11 +139,11 @@ function federationArgs(config: {
     '--federation-max-attempts',
     '2',
   ];
-  if (config.role === 'home') {
-    args.push('--federation-peer', `mirror@${config.peerUrl as string}`);
+  if (config.acceptLocalWrites) {
+    args.push('--federation-peer', `${config.peerId ?? 'mirror'}@${config.peerUrl as string}`);
     args.push('--federation-batch-size', '2');
   } else {
-    args.push('--federation-allow', 'home');
+    args.push('--federation-allow', config.allow ?? 'home');
   }
   return args;
 }
@@ -263,7 +269,7 @@ test(
         'mirror-node',
         mirrorPort,
         mirrorDir,
-        federationArgs({ clusterId: 'mirror', role: 'mirror' }),
+        federationArgs({ clusterId: 'mirror', acceptLocalWrites: false }),
         true,
         mirrorHttpPort,
       );
@@ -277,7 +283,8 @@ test(
         homeDir,
         federationArgs({
           clusterId: 'home',
-          role: 'home',
+          acceptLocalWrites: true,
+          peerId: 'mirror',
           peerUrl: mirror.base as string,
         }),
         true,
@@ -329,10 +336,12 @@ test(
 
       const homeStatus = await fedCall(home.base as string, 'GET', '/federation/status');
       assert.equal(homeStatus.status, 200);
-      assert.equal(resultRecord(homeStatus)['role'], 'home');
+      assert.equal(resultRecord(homeStatus)['topology'], 'primary-standby');
+      assert.equal(resultRecord(homeStatus)['acceptLocalWrites'], true);
       const mirrorStatus = await fedCall(mirror.base as string, 'GET', '/federation/status');
       assert.equal(mirrorStatus.status, 200);
-      assert.equal(resultRecord(mirrorStatus)['role'], 'mirror');
+      assert.equal(resultRecord(mirrorStatus)['topology'], 'primary-standby');
+      assert.equal(resultRecord(mirrorStatus)['acceptLocalWrites'], false);
       assert.deepEqual(resultRecord(mirrorStatus)['allow'], ['home']);
 
       await waitFor(async () => {
@@ -391,7 +400,7 @@ test(
         'mirror-node',
         revivedPort,
         mirrorDir,
-        federationArgs({ clusterId: 'mirror', role: 'mirror' }),
+        federationArgs({ clusterId: 'mirror', acceptLocalWrites: false }),
         true,
         mirrorHttpPort,
       );
@@ -431,6 +440,126 @@ test(
         if (inbox['duplicates'] !== 0 || inbox['stale'] !== 0) return null;
         return inbox;
       }, 'mirror inbox to record repairs exactly once');
+    } finally {
+      await Promise.all(running.map((proc) => stopProcess(proc)));
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'two active-active processes exchange bidirectional writes, converge by HLC LWW and stop relaying ingested entries',
+  { timeout: 90_000 },
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), 'novadb-fed-e2e-active-'));
+    const siteADir = join(root, 'site-a');
+    const siteBDir = join(root, 'site-b');
+    const running: ClusterProcess[] = [];
+    try {
+      const aRaftPort = await freePort();
+      const aHttpPort = await freePort();
+      const bRaftPort = await freePort();
+      const bHttpPort = await freePort();
+      const baseA = `http://127.0.0.1:${aHttpPort}`;
+      const baseB = `http://127.0.0.1:${bHttpPort}`;
+      const activeArgs = (own: string, peer: string, peerBase: string): string[] => [
+        '--federation-cluster-id',
+        own,
+        '--federation-topology',
+        'active-active',
+        '--federation-accept-local-writes',
+        'true',
+        '--federation-peer',
+        `${peer}@${peerBase}`,
+        '--federation-allow',
+        peer,
+        '--federation-buckets',
+        '4',
+        '--federation-dispatch-ms',
+        '30',
+        '--federation-anti-entropy-ms',
+        '50',
+        '--federation-max-attempts',
+        '2',
+        '--federation-batch-size',
+        '4',
+      ];
+      const nodeA = spawnCluster(
+        'site-a-node',
+        aRaftPort,
+        siteADir,
+        activeArgs('site-a', 'site-b', baseB),
+        true,
+        aHttpPort,
+      );
+      running.push(nodeA);
+      await waitForBase(nodeA);
+      const nodeB = spawnCluster(
+        'site-b-node',
+        bRaftPort,
+        siteBDir,
+        activeArgs('site-b', 'site-a', baseA),
+        true,
+        bHttpPort,
+      );
+      running.push(nodeB);
+      await waitForBase(nodeB);
+      await waitForLeaders(nodeA);
+      await waitForLeaders(nodeB);
+
+      const write = (base: string, groupId: string, key: string, value: string): Promise<JsonReply> =>
+        call(base, 'POST', `/kv/${groupId}`, { op: 'SET', key, value });
+
+      assert.equal((await write(baseA, '1', 'shared', 'from-a')).status, 200);
+      assert.equal((await write(baseB, '1', 'shared', 'from-b')).status, 200);
+      assert.equal((await write(baseA, '2', 'only-a', 'a')).status, 200);
+      assert.equal((await write(baseB, '2', 'only-b', 'b')).status, 200);
+
+      await waitFor(async () => {
+        const aOne = (await kvDump(nodeA, '1'))['kv'] as Record<string, string>;
+        const bOne = (await kvDump(nodeB, '1'))['kv'] as Record<string, string>;
+        const aTwo = (await kvDump(nodeA, '2'))['kv'] as Record<string, string>;
+        const bTwo = (await kvDump(nodeB, '2'))['kv'] as Record<string, string>;
+        if (aOne['shared'] === undefined || aOne['shared'] !== bOne['shared']) return null;
+        if (aOne['shared'] !== 'from-a' && aOne['shared'] !== 'from-b') return null;
+        if (aTwo['only-a'] !== 'a' || bTwo['only-a'] !== 'a') return null;
+        if (aTwo['only-b'] !== 'b' || bTwo['only-b'] !== 'b') return null;
+        return aOne['shared'];
+      }, 'active-active sites to converge by HLC LWW');
+
+      for (const proc of [nodeA, nodeB]) {
+        const status = await fedCall(proc.base as string, 'GET', '/federation/status');
+        assert.equal(status.status, 200);
+        assert.equal(resultRecord(status)['topology'], 'active-active');
+        assert.equal(resultRecord(status)['acceptLocalWrites'], true);
+      }
+
+      const inboxCounts = async (proc: ClusterProcess): Promise<string> => {
+        const status = await fedCall(proc.base as string, 'GET', '/federation/status');
+        return JSON.stringify(resultRecord(status)['inbox']);
+      };
+      const peerOf = async (proc: ClusterProcess): Promise<Record<string, unknown>> => {
+        const status = await fedCall(proc.base as string, 'GET', '/federation/status');
+        return (resultRecord(status)['peers'] as Array<Record<string, unknown>>)[0] as Record<
+          string,
+          unknown
+        >;
+      };
+      const settledA = await inboxCounts(nodeA);
+      const settledB = await inboxCounts(nodeB);
+      const deliveredA = Number((await peerOf(nodeA))['delivered']);
+      const deliveredB = Number((await peerOf(nodeB))['delivered']);
+      await new Promise<void>((resolve) => setTimeout(resolve, 400));
+      assert.equal(await inboxCounts(nodeA), settledA);
+      assert.equal(await inboxCounts(nodeB), settledB);
+      const peerA = await peerOf(nodeA);
+      const peerB = await peerOf(nodeB);
+      assert.equal(peerA['delivered'], deliveredA);
+      assert.equal(peerB['delivered'], deliveredB);
+      assert.equal(peerA['deadLetters'], 0);
+      assert.equal(peerA['lastError'], null);
+      assert.equal(peerB['deadLetters'], 0);
+      assert.equal(peerB['lastError'], null);
     } finally {
       await Promise.all(running.map((proc) => stopProcess(proc)));
       rmSync(root, { recursive: true, force: true });

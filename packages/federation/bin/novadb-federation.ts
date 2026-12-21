@@ -52,10 +52,15 @@ function parseFederationFlags(argv: readonly string[]): FederationConfig | undef
   if (authToken === undefined || authToken.length === 0) {
     throw new Error('NOVADB_FEDERATION_AUTH_TOKEN is required when --federation-cluster-id is set');
   }
-  const roleRaw = flagValue(argv, '--federation-role') ?? 'home';
-  if (roleRaw !== 'home' && roleRaw !== 'mirror') {
-    throw new Error("--federation-role must be 'home' or 'mirror'");
+  const topologyRaw = flagValue(argv, '--federation-topology') ?? 'primary-standby';
+  if (topologyRaw !== 'active-active' && topologyRaw !== 'primary-standby') {
+    throw new Error("--federation-topology must be 'active-active' or 'primary-standby'");
   }
+  const acceptRaw = flagValue(argv, '--federation-accept-local-writes') ?? 'true';
+  if (acceptRaw !== 'true' && acceptRaw !== 'false') {
+    throw new Error('--federation-accept-local-writes must be true or false');
+  }
+  const acceptLocalWrites = acceptRaw === 'true';
   const peerRaw = flagValue(argv, '--federation-peer');
   const peers =
     peerRaw === undefined || peerRaw.length === 0
@@ -82,7 +87,8 @@ function parseFederationFlags(argv: readonly string[]): FederationConfig | undef
   return {
     clusterId,
     authToken,
-    role: roleRaw,
+    topology: topologyRaw,
+    acceptLocalWrites,
     peers,
     allow,
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
@@ -101,7 +107,7 @@ function main(): void {
   const nodeId = flagValue(argv, '--node-id');
   if (dataDir === undefined || nodeId === undefined) {
     process.stderr.write(
-      'usage: novadb-federation --node-id <id> --data-dir <path> --raft-port <port> [--http-port 8080] [--host 127.0.0.1] [--groups 1] [--peers id@host:port,...] [--federation-cluster-id <id> --federation-role home|mirror --federation-peer id@http://host:port,... --federation-allow id,...]\n',
+      'usage: novadb-federation --node-id <id> --data-dir <path> --raft-port <port> [--http-port 8080] [--host 127.0.0.1] [--groups 1] [--peers id@host:port,...] [--federation-cluster-id <id> [--federation-topology active-active|primary-standby] [--federation-accept-local-writes true|false] [--federation-peer id@http://host:port,...] [--federation-allow id,...]]\n',
     );
     process.exitCode = 2;
     return;

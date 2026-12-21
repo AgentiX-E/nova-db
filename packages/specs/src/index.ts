@@ -90,7 +90,7 @@ export type {
   FederationPeerConfig,
   FederationPeerStatus,
   FederationPeerSyncSummary,
-  FederationRole,
+  FederationTopology,
   FederationStatus,
   FederationSyncSummary,
 } from './core/federation.ts';

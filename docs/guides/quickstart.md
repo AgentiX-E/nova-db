@@ -199,25 +199,28 @@ returns the local state dump. Compact a group with `POST /control/cluster/checkp
 remove a partition record with `DELETE /control/cluster/partitions/{partitionId}`. Send
 `SIGTERM` (or `POST /cluster {"kind":"SHUTDOWN"}`) for a graceful shutdown.
 
-## Run a federated home and mirror
+## Run federated clusters (primary-standby and active-active)
 
-Federation links independent cluster processes: a `home` cluster exports committed entries
-to `mirror` clusters that accept only federation-managed writes. Both sides share the
-`NOVADB_FEDERATION_AUTH_TOKEN` environment variable, while cluster HTTP routes keep using
-`NOVADB_CLUSTER_AUTH_TOKEN`. Start the mirror first so the home process can dial it:
+Federation links independent cluster processes in a `primary-standby` topology (a writable
+primary replicates to a read-only standby that accepts only federation-managed writes) or in
+an `active-active` topology (both sides accept local writes and converge by HLC-stamped
+last-writer-wins with a content-digest and tombstone tie-break on equal stamps). Both sides
+share the `NOVADB_FEDERATION_AUTH_TOKEN` environment variable, while cluster HTTP routes
+keep using `NOVADB_CLUSTER_AUTH_TOKEN`. Start the standby first so the primary can dial it:
 
 ```bash
 NOVADB_CLUSTER_AUTH_TOKEN=node-secret NOVADB_FEDERATION_AUTH_TOKEN=federation-secret \
-pnpm run start:federation -- --node-id mirror-1 --data-dir ./mirror-1 \
+pnpm run start:federation -- --node-id standby-1 --data-dir ./standby-1 \
   --raft-port 7201 --http-port 8091 --groups 2 \
-  --federation-cluster-id mirror --federation-role mirror \
-  --federation-allow home
+  --federation-cluster-id standby --federation-topology primary-standby \
+  --federation-accept-local-writes false --federation-allow primary
 
 NOVADB_CLUSTER_AUTH_TOKEN=node-secret NOVADB_FEDERATION_AUTH_TOKEN=federation-secret \
-pnpm run start:federation -- --node-id home-1 --data-dir ./home-1 \
+pnpm run start:federation -- --node-id primary-1 --data-dir ./primary-1 \
   --raft-port 7200 --http-port 8090 --groups 2 \
-  --federation-cluster-id home --federation-role home \
-  --federation-peer mirror@http://127.0.0.1:8091 \
+  --federation-cluster-id primary --federation-topology primary-standby \
+  --federation-accept-local-writes true \
+  --federation-peer standby@http://127.0.0.1:8091 \
   --federation-buckets 8 --federation-dispatch-ms 50 \
   --federation-anti-entropy-ms 500
 ```
@@ -225,11 +228,15 @@ pnpm run start:federation -- --node-id home-1 --data-dir ./home-1 \
 The federation-enabled process CLI is `novadb-federation` (env `NOVADB_FEDERATION_AUTH_TOKEN`
 is required); a plain `novadb-cluster` process accepts no federation flags and hosts a single
 cluster without the extension. Additional federation flags are `--federation-timeout-ms`,
-`--federation-quota-per-minute`, `--federation-max-attempts`, `--federation-batch-size`
-and `--federation-dispatch-ms`/`--federation-anti-entropy-ms`. Programmatic `FederationConfig`
-peers may carry their own `authToken`; the CLI applies the environment token to every link.
+`--federation-quota-per-minute`, `--federation-max-attempts`, `--federation-batch-size` and
+`--federation-dispatch-ms`/`--federation-anti-entropy-ms`. `--federation-topology` defaults
+to `primary-standby` and `--federation-accept-local-writes` defaults to `true`; a read-only
+node needs `--federation-allow` and no `--federation-peer`, while an `active-active` or
+writable node needs at least one `--federation-peer` and admits the peers by default unless
+`--federation-allow` is given. Programmatic `FederationConfig` peers may carry their own
+`authToken`; the CLI applies the environment token to every link.
 
-Write on the home cluster and read the replicated value from the read-only mirror:
+Write on the primary cluster and read the replicated value from the read-only standby:
 
 ```bash
 curl -s -X POST http://127.0.0.1:8090/kv/1 \
@@ -241,9 +248,9 @@ curl -s http://127.0.0.1:8091/kv/1/customer-1 \
   -H 'authorization: Bearer node-secret'
 ```
 
-Local writes against a mirror are refused with `409 E_FEDERATION_READ_ONLY`. Inspect and
-drive the link through the federation control bridge, which requires its own bearer token
-and the `x-novadb-federation: 1` header:
+Local writes against a read-only standby are refused with `409 E_FEDERATION_READ_ONLY`.
+Inspect and drive the link through the federation control bridge, which requires its own
+bearer token and the `x-novadb-federation: 1` header:
 
 ```bash
 curl -s http://127.0.0.1:8090/federation/status \
@@ -256,15 +263,40 @@ curl -s -X POST http://127.0.0.1:8090/federation/sync \
 curl -s -X POST http://127.0.0.1:8090/federation/retry \
   -H 'authorization: Bearer federation-secret' \
   -H 'x-novadb-federation: 1' \
-  -H 'content-type: application/json' -d '{"peer":"mirror"}'
+  -H 'content-type: application/json' -d '{"peer":"standby"}'
 ```
 
-Home dispatches outbox batches and periodically compares Merkle bucket digests with the
-mirror; differing buckets trigger minimal SET/DELETE repair envelopes, so out-of-band drift
-on the mirror is healed automatically. Retryable peer failures (`E_FEDERATION_UNAVAILABLE`,
-`E_FEDERATION_QUOTA_EXCEEDED`) are retried up to `maxAttempts`; exhausted or non-retryable
-batches are dead-lettered and can be requeued with `POST /federation/retry`. Origin quota
-exhaustion on admission answers `429 E_FEDERATION_QUOTA_EXCEEDED` with `Retry-After`.
+For `active-active`, start two independent processes with matching topology flags, each
+naming the other as its peer and admitting it:
+
+```bash
+NOVADB_CLUSTER_AUTH_TOKEN=node-secret NOVADB_FEDERATION_AUTH_TOKEN=federation-secret \
+pnpm run start:federation -- --node-id east-1 --data-dir ./east-1 \
+  --raft-port 7300 --http-port 8190 --groups 2 \
+  --federation-cluster-id east --federation-topology active-active \
+  --federation-accept-local-writes true \
+  --federation-peer west@http://127.0.0.1:8191 --federation-allow west
+
+NOVADB_CLUSTER_AUTH_TOKEN=node-secret NOVADB_FEDERATION_AUTH_TOKEN=federation-secret \
+pnpm run start:federation -- --node-id west-1 --data-dir ./west-1 \
+  --raft-port 7301 --http-port 8191 --groups 2 \
+  --federation-cluster-id west --federation-topology active-active \
+  --federation-accept-local-writes true \
+  --federation-peer east@http://127.0.0.1:8190 --federation-allow east
+```
+
+Both processes accept writes on `POST /kv/{groupId}`; concurrent writes to the same key
+converge to the same winner ordered by HLC stamp and then content digest (tombstones first),
+ingested envelopes are not re-broadcast, and anti-entropy repairs carry the key's HLC stamp
+(or a deterministic genesis stamp) so repeated sync rounds settle at zero in-flight work.
+
+Primary dispatch sends outbox batches and periodically compares Merkle bucket digests with
+the peer; differing buckets trigger minimal SET/DELETE repair envelopes, so out-of-band
+drift on the peer is healed automatically. Retryable peer failures
+(`E_FEDERATION_UNAVAILABLE`, `E_FEDERATION_QUOTA_EXCEEDED`) are retried up to
+`maxAttempts`; exhausted or non-retryable batches are dead-lettered and can be requeued with
+`POST /federation/retry`. Origin quota exhaustion on admission answers
+`429 E_FEDERATION_QUOTA_EXCEEDED` with `Retry-After`.
 
 ## Queries and frozen manifests
 

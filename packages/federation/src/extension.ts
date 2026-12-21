@@ -26,12 +26,12 @@ function rejectUnknown(body: Record<string, unknown>, allowed: readonly string[]
 }
 
 class FederationClusterExtension implements ClusterFederationExtension {
-  readonly role: 'home' | 'mirror';
+  readonly acceptLocalWrites: boolean;
   readonly #config: ResolvedFederationConfig;
   readonly #runtime: FederationRuntime;
 
   constructor(config: ResolvedFederationConfig, host: ClusterFederationHost) {
-    this.role = config.role;
+    this.acceptLocalWrites = config.acceptLocalWrites;
     this.#config = config;
     this.#runtime = new FederationRuntime({
       config,

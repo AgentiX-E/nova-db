@@ -1,6 +1,6 @@
 /** Multi-cluster federation contracts shared by the cluster runtime and gateways. */
 
-export type FederationRole = 'home' | 'mirror';
+export type FederationTopology = 'active-active' | 'primary-standby';
 export type FederationEnvelopeKind = 'entry' | 'repair';
 export type FederationOp = 'SET' | 'DELETE' | 'NOOP';
 
@@ -13,7 +13,8 @@ export interface FederationPeerConfig {
 export interface FederationConfig {
   readonly clusterId: string;
   readonly authToken: string;
-  readonly role?: FederationRole;
+  readonly topology?: FederationTopology;
+  readonly acceptLocalWrites?: boolean;
   readonly peers?: readonly FederationPeerConfig[];
   readonly allow?: readonly string[];
   readonly timeoutMs?: number;
@@ -32,6 +33,7 @@ export interface FederationEnvelope {
   readonly groupId: string;
   readonly version: number;
   readonly term: number;
+  readonly stamp: string;
   readonly fencingToken: string;
   readonly op: FederationOp;
   readonly key: string;
@@ -92,7 +94,8 @@ export interface FederationPeerStatus {
 
 export interface FederationStatus {
   readonly clusterId: string;
-  readonly role: FederationRole;
+  readonly topology: FederationTopology;
+  readonly acceptLocalWrites: boolean;
   readonly bucketCount: number;
   readonly allow: readonly string[];
   readonly timeoutMs: number;
@@ -121,6 +124,7 @@ export interface FederationPeerSyncSummary {
 
 export interface FederationSyncSummary {
   readonly clusterId: string;
-  readonly role: FederationRole;
+  readonly topology: FederationTopology;
+  readonly acceptLocalWrites: boolean;
   readonly peers: readonly FederationPeerSyncSummary[];
 }

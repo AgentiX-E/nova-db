@@ -103,6 +103,49 @@ in-package implementation (the first half of P0-2):
   `cluster/raft-transport.ts`, `cluster/state.ts`, `cluster/protocol.ts` at 100 percent),
   lint clean across 138 modules, and the documentation gate. Cost is CNY 0.
 
+## D-N8d corrections (symmetric HLC federation contract)
+
+The first stage of the P0-3 federation contract replacement is implemented on the
+npm-installed `@agentix-e/db-federation@3.0.0` HLC primitives:
+
+- **Topology contract.** `FederationConfig` replaces the `home`/`mirror` role with a
+  `topology` (`active-active` or `primary-standby`, default `primary-standby`) and an
+  `acceptLocalWrites` flag (default `true`). `active-active` requires local writes, a
+  read-only node requires a non-empty `allow` list and no outbound peers, `allow` defaults to
+  the configured peer cluster ids, and a writable node without outbound peers is refused.
+  `FederationStatus` and `FederationSyncSummary` report `topology` and `acceptLocalWrites`;
+  the `novadb-federation` CLI exposes `--federation-topology` and
+  `--federation-accept-local-writes` instead of the removed `--federation-role`.
+- **HLC stamps and envelopes.** Each envelope carries a canonical HLC `stamp` produced by the
+  base `HLC` clock (`hlcToKey`/`keyToHlc`/`compareHLC`/`makeHLC`); the digest covers the
+  stamp, and an entry envelope must be stamped by its `origin` while a repair envelope may be
+  stamped by the repairing node. The runtime persists and restores the HLC clock in the
+  inbox ledger and advances it with `observe` on each ingested batch.
+- **Inbox ledger version 2.** The durable inbox state records applied envelope ids and
+  digests, log-entry positions keyed by `(origin, groupId, lsn)`, per-key watermarks
+  `{stamp, origin, version, valueDigest}` keyed by `[groupId, key]`, the HLC clock and the
+  applied/duplicates/stale counters. Conflicting digests for an existing position or
+  envelope identity fail with `E_FEDERATION_ENVELOPE_CONFLICT`; an applied entry replayed
+  through command idempotency is reported as a duplicate.
+- **LWW convergence and relay suppression.** A key watermark compares envelopes by HLC stamp
+  first and, on equal stamps, by value digest with tombstones (`null`) ordered first. Older
+  orders answer `stale`, newer orders win and update the watermark, and equal orders are
+  idempotent duplicates. Entries whose request id uses the `fed:`/`fed-ae:` prefix are not
+  re-broadcast, and read-only nodes neither dispatch nor record local writes.
+- **Anti-entropy repair stamps.** Reconciliation snapshots each group's state, values and
+  per-key stamps together; a key without a local stamp uses a deterministic genesis stamp
+  without advancing the local clock. This fixes a convergence bug where a freshly minted
+  fallback stamp was newer than the peer's watermark on every round, causing active-active
+  peers to keep pushing ever-newer repairs at each other forever.
+- **Evidence.** In-process node tests cover two-way active-active convergence with zero
+  relays over ten sync rounds, equal-stamp digest/tombstone tie-break, inbox-v2 persistence
+  and fresh-inbox command-idempotent duplicate handling; two independent `novadb-federation`
+  processes converge bidirectional writes, stop relaying ingested entries and report
+  `deadLetters: 0`. Verified by 370 real tests, 61 source files at or above 95 percent in all
+  four coverage dimensions (52 at 100 percent; the four federation runtime source files at
+  100 percent in all dimensions), lint clean across 138 modules, and the documentation gate.
+  Cost is CNY 0.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -114,14 +157,18 @@ in-package implementation (the first half of P0-2):
    consensus groups to the same committed-log data plane (table/item/view/tenancy engine)
    used by `@agentix-e/novadb-node`; until that lands, cluster groups serve a separate
    deterministic KV state machine.
-3. **P0 federation contract replacement — OPEN.** Replace the home/mirror prototype with the
-   design contract: per-DC independent groups, immutable reference envelopes, dual
-   deduplication, durable outbox and inbox, anti-entropy over missing deltas, mTLS transport
-   and explicit refusal of cross-DC fan-out sums. Until this lands, the federation runtime is
-   still a non-conforming one-way prototype that only reuses `db-federation` helpers.
-4. **P1 transport and topology evidence.** mTLS on cluster and federation transports, a
-   real multi-process active-active topology test, fault injection against real processes,
-   and published evidence per the evaluation protocol.
+3. **P0 federation contract replacement — first stage DONE (D-N8d); remainder OPEN.**
+   Symmetric `active-active`/`primary-standby` topologies, HLC stamps and restorable HLC
+   clock, immutable reference envelopes, dual deduplication on `(origin, group, lsn)`
+   positions and per-group key watermarks with digest tie-break, durable outbox and inbox
+   v2, relay suppression and bounded anti-entropy repair are implemented and tested,
+   including an independent two-process active-active E2E test. Still open for P0-3:
+   independent Raft groups per data center, the `(dc, uri, watermark)` deduplication key,
+   mTLS transport, explicit refusal of cross-DC fan-out sums (`FANOUT_SUM_REJECTED`), and
+   read-only standby watermark subscriptions.
+4. **P1 transport and topology evidence.** mTLS on cluster and federation transports,
+   fault injection against real processes (the in-process and two-process active-active
+   convergence tests landed in D-N8d), and published evidence per the evaluation protocol.
 5. **P1 remaining protocol surfaces.** Cross-group atomic coordinator, OWL 2 DL offline
    classification and frozen entailment sets, remaining PostgreSQL wire features and the
    remaining extension surfaces listed in the README status table.
