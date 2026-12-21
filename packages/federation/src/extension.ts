@@ -51,7 +51,8 @@ class FederationClusterExtension implements ClusterFederationExtension {
     this.#runtime.verifyProtocolHeader(headers[FEDERATION_HEADER] as string | undefined);
   }
 
-  start(): void {
+  async start(): Promise<void> {
+    await this.#runtime.startTransport();
     this.#runtime.start();
   }
 
@@ -95,10 +96,30 @@ class FederationClusterExtension implements ClusterFederationExtension {
       const peer = context.body.peer;
       return { peer, requeued: runtime.retryDeadLetters(peer) };
     });
-    registrar.post('/federation/envelopes', (context) => runtime.ingest(context.body));
-    registrar.post('/federation/digest', (context) => runtime.digest(context.body));
-    registrar.post('/federation/bucket-keys', (context) => runtime.bucketKeys(context.body));
-    registrar.post('/federation/watermark', (context) => runtime.watermark(context.body));
+    const rejectHttpPeerBridge = (): void => {
+      if (this.#config.tls !== null) {
+        throw new NovaError(
+          'E_FEDERATION_FORBIDDEN',
+          'federation peer traffic requires the configured mTLS transport',
+        );
+      }
+    };
+    registrar.post('/federation/envelopes', (context) => {
+      rejectHttpPeerBridge();
+      return runtime.ingest(context.body);
+    });
+    registrar.post('/federation/digest', (context) => {
+      rejectHttpPeerBridge();
+      return runtime.digest(context.body);
+    });
+    registrar.post('/federation/bucket-keys', (context) => {
+      rejectHttpPeerBridge();
+      return runtime.bucketKeys(context.body);
+    });
+    registrar.post('/federation/watermark', (context) => {
+      rejectHttpPeerBridge();
+      return runtime.watermark(context.body);
+    });
   }
 }
 

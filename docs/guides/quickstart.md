@@ -238,7 +238,7 @@ writable node needs at least one `--federation-peer` and admits the peers by def
 `--federation-allow` is given. Programmatic `FederationConfig` peers may carry their own
 `authToken`; the CLI applies the environment token to every link. The standby reports
 `subscriptions[]` in `GET /federation/status` with `remoteApplied`, `localApplied` and `lag`
-as it catches up.
+over the peer's `exportedIndex` stream as it catches up.
 
 Write on the primary cluster and read the replicated value from the read-only standby:
 
@@ -299,7 +299,15 @@ the peer; differing buckets trigger minimal SET/DELETE repair envelopes, so out-
 drift on the peer is healed automatically. Retryable peer failures
 (`E_FEDERATION_UNAVAILABLE`, `E_FEDERATION_QUOTA_EXCEEDED`) are retried up to
 `maxAttempts`; exhausted or non-retryable batches are dead-lettered and can be requeued with
-`POST /federation/retry`. Origin quota exhaustion on admission answers
+`POST /federation/retry`. To run peer traffic over mutual TLS, give every node its own
+certificate signed by a shared CA with CN `raft-node-<n>`, switch peer URLs to `https://`
+without a path, and pass `--federation-tls-cert`, `--federation-tls-key`,
+`--federation-tls-ca`, `--federation-tls-port` and optionally `--federation-tls-host` or
+`--federation-transport-node-id` (when omitted, the numeric wire id is the first decimal run
+of the cluster id, e.g. `dc1` maps to `1` and in that case the certificate CN must be
+`raft-node-1`). `GET /federation/status` then reports `transport: "mtls"` and the HTTP peer
+routes answer `403 E_FEDERATION_FORBIDDEN`; only `/federation/status`, `/federation/sync`
+and `/federation/retry` remain HTTP control routes. Origin quota exhaustion on admission answers
 `429 E_FEDERATION_QUOTA_EXCEEDED` with `Retry-After`.
 
 ## Queries and frozen manifests

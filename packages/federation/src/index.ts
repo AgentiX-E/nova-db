@@ -45,6 +45,7 @@ export {
   type RepairSourceState,
   type ResolvedFederationConfig,
   type ResolvedFederationPeer,
+  type ResolvedFederationTls,
   type StateBucketDigest,
 } from './federation.ts';
 export {
@@ -69,3 +70,10 @@ export {
   type FederationRuntimeOptions,
 } from './federation-runtime.ts';
 export { createFederationExtension } from './extension.ts';
+export {
+  FEDERATION_RPC_PROTOCOL,
+  FEDERATION_RPC_TYPE,
+  FederationSecureTransport,
+  type FederationRpcHandler,
+  type FederationSecureTransportOptions,
+} from './secure-transport.ts';

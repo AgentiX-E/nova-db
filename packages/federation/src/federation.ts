@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createPrivateKey, X509Certificate } from 'node:crypto';
 import { compareHLC, hlcToKey, keyToHlc, type IHLCTimestamp } from '@agentix-e/db-federation';
 import { NovaError, canonicalJson, isPlainObject, type NovaErrorCode } from '@agentix-e/novadb-node';
 import type {
@@ -60,6 +60,16 @@ export interface ResolvedFederationPeer {
   readonly authToken: string;
 }
 
+export interface ResolvedFederationTls {
+  readonly cert: string;
+  readonly key: string;
+  readonly ca: string;
+  readonly host: string;
+  readonly port: number;
+  readonly transportNodeId: number;
+  readonly peerNodeIds: Readonly<Record<string, number>>;
+}
+
 export interface ResolvedFederationConfig {
   readonly clusterId: string;
   readonly topology: FederationTopology;
@@ -74,6 +84,7 @@ export interface ResolvedFederationConfig {
   readonly antiEntropyIntervalMs: number;
   readonly buckets: number;
   readonly batchSize: number;
+  readonly tls: ResolvedFederationTls | null;
 }
 
 function federationId(value: unknown, path: string): string {
@@ -117,6 +128,77 @@ function parsePeerUrl(value: unknown, path: string): string {
     throw new FederationConfigError(`${path} must not carry credentials, query or fragment`);
   }
   return `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
+}
+
+const MAX_TRANSPORT_NODE_ID = 2_147_483_647;
+
+/**
+ * Resolve the numeric wire identity of a federation node. An explicit value
+ * wins; otherwise the first decimal run in the cluster id is used, since
+ * mTLS certificates name peers as `raft-node-<n>`.
+ */
+function transportWireId(id: string, explicit: unknown, path: string): number | null {
+  if (explicit !== undefined) {
+    if (
+      typeof explicit !== 'number' ||
+      !Number.isInteger(explicit) ||
+      explicit < 1 ||
+      explicit > MAX_TRANSPORT_NODE_ID
+    ) {
+      throw new FederationConfigError(`${path} must be an integer in [1, ${MAX_TRANSPORT_NODE_ID}]`);
+    }
+    return explicit;
+  }
+  const digits = id.replace(/[^0-9]/g, '');
+  if (digits.length === 0) return null;
+  const parsed = Number.parseInt(digits, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_TRANSPORT_NODE_ID) return null;
+  return parsed;
+}
+
+function tlsPem(value: unknown, path: string): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new FederationConfigError(`${path} must be a non-empty PEM string`);
+  }
+  return value;
+}
+
+interface FederationTlsMaterial {
+  readonly cert: string;
+  readonly key: string;
+  readonly ca: string;
+  readonly host: string;
+  readonly port: number;
+}
+
+function parseFederationTls(value: unknown): FederationTlsMaterial | null {
+  if (value === undefined) return null;
+  if (!isPlainObject(value)) {
+    throw new FederationConfigError('federation.tls must be an object');
+  }
+  const cert = tlsPem(value.cert, 'federation.tls.cert');
+  const key = tlsPem(value.key, 'federation.tls.key');
+  const ca = tlsPem(value.ca, 'federation.tls.ca');
+  try {
+    const certificate = new X509Certificate(cert);
+    void new X509Certificate(ca);
+    if (!certificate.checkPrivateKey(createPrivateKey(key))) {
+      throw new FederationConfigError('federation.tls.cert does not match federation.tls.key');
+    }
+  } catch (error) {
+    if (error instanceof FederationConfigError) throw error;
+    throw new FederationConfigError('federation.tls must carry valid certificate, key and CA PEM blocks');
+  }
+  if (value.host !== undefined && (typeof value.host !== 'string' || value.host.length === 0)) {
+    throw new FederationConfigError('federation.tls.host must be a non-empty string');
+  }
+  return {
+    cert,
+    key,
+    ca,
+    host: (value.host as string | undefined) ?? '127.0.0.1',
+    port: positiveInteger(value.port, 'federation.tls.port', 1, 65_535),
+  };
 }
 
 /** Validate and freeze the federation configuration of a cluster node. */
@@ -185,6 +267,57 @@ export function parseFederationConfig(input: FederationConfig): ResolvedFederati
   if (topology === 'active-active' && allow.length === 0) {
     throw new FederationConfigError('an active-active federation requires a non-empty allow list');
   }
+  const localNodeId = transportWireId(clusterId, input.transportNodeId, 'federation.transportNodeId');
+  const peerNodeIds: Record<string, number> = {};
+  const rawPeerNodeIds = rawPeers.map((peer, index) => {
+    const compound = peer as unknown as Record<string, unknown>;
+    const peerId = compound.clusterId;
+    const peerNodeId = transportWireId(
+      peerId as string,
+      compound.transportNodeId,
+      `federation.peers[${index}].transportNodeId`,
+    );
+    if (peerNodeId !== null) peerNodeIds[peerId as string] = peerNodeId;
+    return peerNodeId;
+  });
+  const tlsMaterial = parseFederationTls(input.tls);
+  let tls: ResolvedFederationTls | null = null;
+  if (tlsMaterial !== null) {
+    if (localNodeId === null) {
+      throw new FederationConfigError(
+        'federation.tls requires a numeric transportNodeId or digits in the clusterId',
+      );
+    }
+    const usedIds = new Set<number>([localNodeId]);
+    for (const [index, peer] of peers.entries()) {
+      const parsedUrl = new URL(peer.url);
+      if (parsedUrl.protocol !== 'https:') {
+        throw new FederationConfigError(
+          `federation.peers[${index}].url must use https when federation.tls is configured`,
+        );
+      }
+      if (parsedUrl.pathname !== '/') {
+        throw new FederationConfigError(
+          `federation.peers[${index}].url must not carry a path when federation.tls is configured`,
+        );
+      }
+      const peerNodeId = rawPeerNodeIds[index] ?? null;
+      if (peerNodeId === null) {
+        throw new FederationConfigError(
+          `federation.peers[${index}] requires a numeric transportNodeId when federation.tls is configured`,
+        );
+      }
+      if (usedIds.has(peerNodeId)) {
+        throw new FederationConfigError(`federation transport id ${peerNodeId} is not unique`);
+      }
+      usedIds.add(peerNodeId);
+    }
+    tls = Object.freeze({
+      ...tlsMaterial,
+      transportNodeId: localNodeId,
+      peerNodeIds: Object.freeze(peerNodeIds),
+    });
+  }
   return Object.freeze({
     clusterId,
     topology,
@@ -223,6 +356,7 @@ export function parseFederationConfig(input: FederationConfig): ResolvedFederati
     ),
     buckets: boundedOption(input.buckets, DEFAULT_FEDERATION_BUCKETS, 'federation.buckets', 1, 256),
     batchSize: boundedOption(input.batchSize, DEFAULT_FEDERATION_BATCH_SIZE, 'federation.batchSize', 1, 256),
+    tls,
   });
 }
 
@@ -640,12 +774,15 @@ export function parseWatermarkResult(value: unknown): FederationWatermarkResult 
   const groups = value.groups.map((entry, index) => {
     const label = `watermark.groups[${index}]`;
     if (!isPlainObject(entry)) throw invalidResponse(`${label} must be an object`);
-    rejectExtraFields(entry, ['groupId', 'appliedIndex', 'commitIndex', 'term', 'role'], label);
+    rejectExtraFields(entry, ['groupId', 'appliedIndex', 'commitIndex', 'term', 'role', 'exportedIndex'], label);
     if (!isId(entry.groupId)) throw invalidResponse(`${label}.groupId is malformed`);
     if (seen.has(entry.groupId)) throw invalidResponse(`${label}.groupId repeats ${entry.groupId}`);
     seen.add(entry.groupId);
     if (!isNonNegativeInteger(entry.appliedIndex) || !isNonNegativeInteger(entry.commitIndex)) {
       throw invalidResponse(`${label} indices must be non-negative integers`);
+    }
+    if (!isNonNegativeInteger(entry.exportedIndex)) {
+      throw invalidResponse(`${label}.exportedIndex must be a non-negative integer`);
     }
     if (!isNonNegativeInteger(entry.term)) throw invalidResponse(`${label}.term must be a non-negative integer`);
     if (typeof entry.role !== 'string' || !WATERMARK_ROLES.includes(entry.role)) {
@@ -657,6 +794,7 @@ export function parseWatermarkResult(value: unknown): FederationWatermarkResult 
       commitIndex: entry.commitIndex,
       term: entry.term,
       role: entry.role as FederationWatermarkResult['groups'][number]['role'],
+      exportedIndex: entry.exportedIndex,
     });
   });
   return Object.freeze({ origin: value.origin, clock: value.clock, groups: Object.freeze(groups) });

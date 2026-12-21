@@ -152,17 +152,19 @@ target topology is per-DC independent Raft groups exchanging immutable object re
 dual deduplication on `(origin, lsn)` and `(dc, uri, watermark)`. The current runtime
 implements symmetric `active-active` and `primary-standby` topologies with HLC-stamped
 last-writer-wins convergence (D-N8d), read-only standby watermark subscriptions and explicit
-`FANOUT_SUM_REJECTED` refusal of cross-DC fan-out `SUM` aggregates (D-N8e), and still does
-not conform to the complete target design recorded in
+`FANOUT_SUM_REJECTED` refusal of cross-DC fan-out `SUM` aggregates (D-N8e), and mutual-TLS
+peer transport (D-N8f), and still does not conform to the complete target design recorded in
 [design-conformance.md](design-conformance.md): per-DC independent groups, `(dc, uri,
-watermark)` deduplication, mTLS transport and CDC/outbox fault-injection evidence remain
-open. A cluster declares a `federation` block with a `clusterId`, a dedicated bearer
+watermark)` deduplication and CDC/outbox fault-injection evidence remain open. A cluster
+declares a `federation` block with a `clusterId`, a dedicated bearer
 `authToken`, a `topology` (`active-active` or `primary-standby`, default
 `primary-standby`), `acceptLocalWrites` (default `true`; `active-active` requires `true`,
 and a read-only `primary-standby` standby sets `false`), optional outbound `peers`, an
 `allow` list of admitted origins (defaulting to the peer cluster ids), a request `timeoutMs`,
 a per-origin sliding-window `quotaPerMinute`, `maxAttempts`, dispatch and anti-entropy
-intervals, a Merkle `buckets` count and a dispatch `batchSize`. A writable node requires at
+intervals, a Merkle `buckets` count, a dispatch `batchSize`, an optional numeric
+`transportNodeId` and an optional `tls` block (`cert`, `key`, `ca`, `port`, optional `host`
+defaulting to `127.0.0.1`; peers may carry `transportNodeId`). A writable node requires at
 least one outbound peer; a read-only node requires a non-empty `allow` list and may declare
 `peers` as watermark subscription targets. The `novadb-federation` CLI wires it via
 `createFederationExtension` while `novadb-cluster` hosts a plain single cluster; omitting
@@ -205,6 +207,27 @@ least one outbound peer; a read-only node requires a non-empty `allow` list and 
   genesis stamp when no local stamp exists, deliberately not advancing the local clock, so
   active-active peers cannot mint ever-newer repair stamps that overwrite each other). A
   repair re-applies only when the peer state has drifted again and is a duplicate otherwise.
+- **Watermark subscriptions.** `POST /federation/watermark` replies `{origin, clock,
+  groups}` where each group carries `{groupId, appliedIndex, commitIndex, term, role,
+  exportedIndex}`; `exportedIndex` is the highest applied index minted by that node and
+  published to outbox peers (entries applied for a foreign origin are not re-broadcast).
+  Read-only standby nodes poll their subscription targets and report `remoteApplied` over
+  the peer's `exportedIndex` stream, `localApplied` from ingested origin positions,
+  `lag = max(0, remoteApplied - localApplied)` and `lastError`; foreign-origin state reaches
+  a standby through anti-entropy repair rather than the origin export stream.
+- **mTLS transport.** When `federation.tls` is present the runtime binds a
+  `TcpSecureTransport` from `@agentix-e/db-federation/transport` (TLS 1.3, CA-verified peer
+  certificates with CN `raft-node-<transportNodeId>`; numeric wire ids come from explicit
+  `transportNodeId` or the first decimal run in the cluster id and must be unique, and every
+  peer URL must be `https` without a path). The cluster extension `start()` may return a
+  promise and `ClusterNode.start()` awaits it so the mTLS listener is bound before the
+  outbound timers run. Peer calls exchange JSON RPC request/reply frames
+  (`{protocol: 1, kind, id, path, authorization, header, body}`) for
+  `/federation/envelopes`, `/federation/digest`, `/federation/bucket-keys` and
+  `/federation/watermark`, applying per-call timeouts and mapping remote handler failures
+  to the named federation error catalog. `GET /federation/status` reports `transport:
+  "http" | "mtls"`. In mTLS mode the HTTP peer routes answer `403 E_FEDERATION_FORBIDDEN`
+  while `/federation/status`, `/federation/sync` and `/federation/retry` stay on HTTP.
 - **Control bridge and admission.** `/federation/*` routes authenticate with the federation
   bearer token and require `x-novadb-federation: 1`, independent of the node bearer token.
   Unknown origins fail with `E_FEDERATION_FORBIDDEN`, malformed bodies with
@@ -213,9 +236,9 @@ least one outbound peer; a read-only node requires a non-empty `allow` list and 
   and `Retry-After`, and peer or gateway faults with named `E_FEDERATION_UNAVAILABLE` or
   `E_FEDERATION_BAD_RESPONSE` codes. A node with `acceptLocalWrites: false` refuses local
   writes on `POST /kv/{groupId}` with `E_FEDERATION_READ_ONLY`. `GET /federation/status`
-  reports `topology` and `acceptLocalWrites`, the configured federation capability is
-  advertised as `federation`, and `GET /cluster?include=federation` reports allow list,
-  timeout and quota.
+  reports `topology`, `acceptLocalWrites`, `transport` and `subscriptions`, the configured
+  federation capability is advertised as `federation`, and `GET /cluster?include=federation`
+  reports allow list, timeout and quota.
 
 ### 3.6 PostgreSQL wire read-only surface
 
@@ -557,7 +580,7 @@ All topologies use the same public contract; no path encodes the topology.
 |---|---|
 | Single node | One process hosting control plane, data plane, and local groups; intended for development and edge |
 | Cluster | Three or more nodes; Multi-Raft groups with quorum commit, fencing, snapshots and real-TCP transport (single-cluster runtime implemented) |
-| Federated | Two or more clusters linked by asynchronous `active-active` or `primary-standby` federation with HLC-stamped immutable envelopes, durable outboxes, version 2 idempotent inbox ledgers, LWW convergence with digest tie-break, Merkle-bucket anti-entropy repair, read-only standby watermark subscriptions and `FANOUT_SUM_REJECTED` fan-out `SUM` refusal (runtime implemented; per-DC groups, `(dc, uri, watermark)` deduplication, mTLS and CDC/outbox fault-injection evidence remain open) |
+| Federated | Two or more clusters linked by asynchronous `active-active` or `primary-standby` federation with HLC-stamped immutable envelopes, durable outboxes, version 2 idempotent inbox ledgers, LWW convergence with digest tie-break, Merkle-bucket anti-entropy repair, read-only standby watermark subscriptions, `FANOUT_SUM_REJECTED` fan-out `SUM` refusal and optional mTLS peer transport over `TcpSecureTransport` (runtime implemented; per-DC groups, `(dc, uri, watermark)` deduplication and CDC/outbox fault-injection evidence remain open) |
 
 Container images and Helm charts are **not** supported and no installable packaging is
 published yet. The first supported distribution will be npm packages for the Node runtime.

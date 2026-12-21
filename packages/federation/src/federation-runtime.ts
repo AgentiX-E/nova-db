@@ -60,6 +60,7 @@ import {
   type OutboxLinkState,
 } from './federation-store.ts';
 import type { AppliedOutcome, RaftLogEntry } from '@agentix-e/novadb-cluster';
+import { FederationSecureTransport } from './secure-transport.ts';
 
 export interface FederationRuntimeOptions {
   readonly config: ResolvedFederationConfig;
@@ -140,6 +141,7 @@ export class FederationRuntime {
   readonly #tasks = new Set<Promise<void>>();
   #queue: Promise<void> = Promise.resolve();
   #timers: ReturnType<typeof setInterval>[] = [];
+  #secure: FederationSecureTransport | null = null;
 
   constructor(options: FederationRuntimeOptions) {
     this.#config = options.config;
@@ -189,11 +191,49 @@ export class FederationRuntime {
     this.#timers.push(dispatch, antiEntropy);
   }
 
+  /**
+   * Bind the cross-datacenter mTLS transport when `federation.tls` is
+   * configured; without TLS configuration this is a no-op.
+   */
+  async startTransport(): Promise<void> {
+    const tls = this.#config.tls;
+    if (tls === null || this.#secure !== null) return;
+    const secure = new FederationSecureTransport({
+      clusterId: this.#config.clusterId,
+      tls,
+      peers: this.#config.peers,
+      timeoutMs: this.#config.timeoutMs,
+      handler: (path, body, authorization, header) =>
+        this.handleSecureRequest(path, body, authorization, header),
+    });
+    await secure.start();
+    this.#secure = secure;
+  }
+
+  /** Dispatch one authenticated mTLS RPC request to the federation handlers. */
+  async handleSecureRequest(
+    path: string,
+    body: unknown,
+    authorization: string | undefined,
+    header: string | undefined,
+  ): Promise<unknown> {
+    this.verifyAuth(authorization);
+    this.verifyProtocolHeader(header);
+    if (path === '/federation/envelopes') return this.ingest(body);
+    if (path === '/federation/digest') return this.digest(body);
+    if (path === '/federation/bucket-keys') return this.bucketKeys(body);
+    if (path === '/federation/watermark') return this.watermark(body);
+    throw new NovaError('E_NOT_FOUND', `unknown federation rpc path ${path}`);
+  }
+
   /** Stop timers and wait for in-flight background cycles to settle. */
   async stop(): Promise<void> {
     for (const timer of this.#timers) clearInterval(timer);
     this.#timers = [];
     await Promise.allSettled([...this.#tasks]);
+    const secure = this.#secure;
+    this.#secure = null;
+    if (secure !== null) await secure.stop();
   }
 
   #runInBackground(task: () => Promise<unknown>): void {
@@ -321,6 +361,7 @@ export class FederationRuntime {
       clusterId: this.#config.clusterId,
       topology: this.#config.topology,
       acceptLocalWrites: this.#config.acceptLocalWrites,
+      transport: this.#config.tls === null ? 'http' : 'mtls',
       bucketCount: this.#config.buckets,
       allow: this.#config.allow,
       timeoutMs: this.#config.timeoutMs,
@@ -333,6 +374,20 @@ export class FederationRuntime {
       },
       subscriptions: this.#subscriptionStatuses(),
     };
+  }
+
+  /**
+   * Highest applied index of a locally originated entry published to outbox
+   * peers. Entries applied for foreign origins are never re-broadcast, so this
+   * is the exact position of the stream standby subscriptions replay.
+   */
+  #exportedIndex(groupId: string): number {
+    let max = 0;
+    for (const state of this.#outbox.values()) {
+      const cursor = state.cursors[groupId] ?? 0;
+      if (cursor > max) max = cursor;
+    }
+    return max;
   }
 
   /** Publish this node's commit watermark to allowed federation origins. */
@@ -351,6 +406,7 @@ export class FederationRuntime {
         commitIndex: dump.commitIndex,
         term: dump.term,
         role: dump.role,
+        exportedIndex: this.#exportedIndex(groupId),
       };
     });
     return { origin: this.#config.clusterId, clock, groups };
@@ -415,7 +471,7 @@ export class FederationRuntime {
           }
         }
         const remoteApplied = watermark.groups.reduce(
-          (max, group) => Math.max(max, group.appliedIndex),
+          (max, group) => Math.max(max, group.exportedIndex),
           0,
         );
         const localApplied = this.#appliedFromOrigin(peer.clusterId);
@@ -997,6 +1053,17 @@ export class FederationRuntime {
   }
 
   async #post(peer: ResolvedFederationPeer, path: string, body: unknown): Promise<unknown> {
+    if (this.#config.tls !== null) {
+      const secure = this.#secure;
+      if (secure === null) {
+        throw new NovaError(
+          'E_FEDERATION_UNAVAILABLE',
+          `federation mTLS transport for peer ${peer.clusterId} is not started`,
+          { peerId: peer.clusterId },
+        );
+      }
+      return secure.post(peer, path, body);
+    }
     let response: Response;
     let text: string;
     try {

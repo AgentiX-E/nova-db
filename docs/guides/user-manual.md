@@ -885,8 +885,10 @@ with `409 E_FEDERATION_READ_ONLY`.
 A `federation` configuration block (`clusterId`, bearer `authToken`, `topology:
 "active-active" | "primary-standby"` defaulting to `primary-standby`, `acceptLocalWrites`
 defaulting to `true`, optional outbound `peers`, `allow`, `timeoutMs`, `quotaPerMinute`,
-`maxAttempts`, `dispatchIntervalMs`, `antiEntropyIntervalMs`, `buckets` and `batchSize`)
-links clusters over HTTP. `active-active` requires `acceptLocalWrites: true`; a read-only
+`maxAttempts`, `dispatchIntervalMs`, `antiEntropyIntervalMs`, `buckets`, `batchSize`,
+optional numeric `transportNodeId` and optional `tls` material `{cert, key, ca, host?,
+port}`) links clusters over HTTP, or over mutual TLS when `tls` is present. `active-active`
+requires `acceptLocalWrites: true`; a read-only
 `primary-standby` standby sets `acceptLocalWrites: false`, needs a non-empty `allow` list and
 may declare `peers` as watermark subscription targets; `allow` defaults to the configured
 peer cluster ids and a writable node requires at least one peer. Every writable node records
@@ -900,13 +902,13 @@ node token is accepted.
 
 | Route | Behavior |
 |---|---|
-| `GET /federation/status` | Local cluster id, `topology`, `acceptLocalWrites`, bucket count, allow list, timeout, quota, per-peer outbox counters (`pending`, `deadLetters`, `delivered`, `duplicates`, `repaired`, `rounds`, `lastError`), inbox counters (`applied`, `duplicates`, `stale`) and read-only `subscriptions[]` (`clusterId`, `url`, `rounds`, `remoteApplied`, `localApplied`, `lag`, `lastError`); read-only nodes report `peers: []` |
+| `GET /federation/status` | Local cluster id, `topology`, `acceptLocalWrites`, `transport` (`"http"` or `"mtls"`), bucket count, allow list, timeout, quota, per-peer outbox counters (`pending`, `deadLetters`, `delivered`, `duplicates`, `repaired`, `rounds`, `lastError`), inbox counters (`applied`, `duplicates`, `stale`) and read-only `subscriptions[]` (`clusterId`, `url`, `rounds`, `remoteApplied`, `localApplied`, `lag`, `lastError`); read-only nodes report `peers: []` |
 | `POST /federation/sync` | Empty-object body; drains every pending outbox batch, then runs one Merkle digest comparison and repair round per peer; returns dispatch/repair counters and `converged` |
 | `POST /federation/retry` | Body `{"peer":"<clusterId>"}`; moves that peer's dead letters back to the head of the outbox and returns `{peer, requeued}` (`404 E_NOT_FOUND` for an unknown peer) |
 | `POST /federation/envelopes` | Body `{origin, envelopes}` (`1..256` envelopes); admits origin, enforces quota, checks conflicts, applies `SET`/`DELETE`/`NOOP` or repair envelopes idempotently and returns per-envelope outcomes `applied`, `duplicate` or `stale` |
 | `POST /federation/digest` | Body `{origin, groups?}`; returns per-group commit/applied indexes, bucket count, overall digest and per-bucket digests |
 | `POST /federation/bucket-keys` | Body `{origin, groupId, buckets}`; returns key and value digests for the selected buckets of one group |
-| `POST /federation/watermark` | Body `{origin}`; returns `{origin, clock, groups}` where `groups[]` carries `{groupId, appliedIndex, commitIndex, term, role}` and `clock` is the persisted inbox HLC clock; used by read-only standby subscribers under the same auth, allowlist and quota admission |
+| `POST /federation/watermark` | Body `{origin}`; returns `{origin, clock, groups}` where `groups[]` carries `{groupId, appliedIndex, commitIndex, term, role, exportedIndex}` and `clock` is the persisted inbox HLC clock; `exportedIndex` is the highest applied index minted by this node and published to outbox peers; used by read-only standby subscribers under the same auth, allowlist and quota admission |
 
 Envelopes carry `protocol: 1`, `kind` (`entry` or `repair`), `origin`, `groupId`, `version`,
 `term`, an HLC `stamp` (`wallTime:logical:nodeId` in canonical `hlcToKey` form),
@@ -934,11 +936,28 @@ watermark subscription targets. Its `start()` polls `POST /federation/watermark`
 target every `dispatchIntervalMs` (and once on `POST /federation/sync`), validates the
 reply shape, that `origin` matches the peer cluster id and that every `groupId` is
 configured, and updates `subscriptions[]`: `remoteApplied` is the maximum peer
-`appliedIndex`, `localApplied` is the highest `(origin, group, lsn)` inbox position ingested
+`exportedIndex`, `localApplied` is the highest `(origin, group, lsn)` inbox position ingested
 from that origin, `lag = max(0, remoteApplied - localApplied)`, and failed rounds keep the
-last good readings while recording the named error. A writable node returns `subscriptions:
-[]` and never polls; a read-only node returns `peers: []`. `POST /federation/sync` on a
-read-only node refreshes its subscriptions and returns them in `subscriptions`.
+last good readings while recording the named error. Because entries applied from a foreign
+origin are never re-broadcast, they do not advance the peer's `exportedIndex`; the standby
+receives that state through Merkle anti-entropy repair while subscription lag tracks the
+peer-originated export stream. A writable node returns `subscriptions: []` and never polls;
+a read-only node returns `peers: []`. `POST /federation/sync` on a read-only node refreshes
+its subscriptions and returns them in `subscriptions`.
+
+With `federation.tls` configured (`cert`, `key`, `ca` PEM strings, listen `port`, optional
+`host` defaulting to `127.0.0.1`, and optional `transportNodeId` on the node and on peers),
+peer traffic switches to the `TcpSecureTransport` from `@agentix-e/db-federation/transport`
+(TLS 1.3; the peer certificate must be signed by the configured CA and carry CN
+`raft-node-<n>`). Each node needs a unique numeric wire id: the explicit `transportNodeId`
+or the first decimal run of its `clusterId` in `[1, 2147483647]`. Every peer URL must use
+`https` and carry no path. The mTLS listener binds during cluster start; peer calls send
+JSON RPC frames (`{protocol: 1, kind, id, path, authorization, header, body}` with the same
+federation bearer and `x-novadb-federation: 1` header) for `/federation/envelopes`,
+`/federation/digest`, `/federation/bucket-keys` and `/federation/watermark`, time out per
+call and map remote failures to the named federation error codes. In mTLS mode those four
+HTTP peer routes answer `403 E_FEDERATION_FORBIDDEN`; `GET /federation/status`,
+`POST /federation/sync` and `POST /federation/retry` remain HTTP control routes.
 
 ### 9.3 Single-node implementation limits
 

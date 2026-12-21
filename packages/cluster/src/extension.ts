@@ -49,7 +49,7 @@ export interface ClusterFederationExtension {
   readonly acceptLocalWrites: boolean;
   ownsPath(pathname: string): boolean;
   authorize(headers: IncomingMessage['headers']): void;
-  start(): void;
+  start(): void | Promise<void>;
   stop(): Promise<void>;
   onApplied(groupId: string, entry: RaftLogEntry, outcome: AppliedOutcome): void;
   summary(): ClusterFederationSummary;

@@ -5,11 +5,23 @@ import type { ClusterRole } from './cluster.ts';
 export type FederationTopology = 'active-active' | 'primary-standby';
 export type FederationEnvelopeKind = 'entry' | 'repair';
 export type FederationOp = 'SET' | 'DELETE' | 'NOOP';
+export type FederationTransport = 'http' | 'mtls';
+
+/** PEM material and listen address for the cross-datacenter mTLS transport. */
+export interface FederationTlsConfig {
+  readonly cert: string;
+  readonly key: string;
+  readonly ca: string;
+  readonly host?: string;
+  readonly port: number;
+}
 
 export interface FederationPeerConfig {
   readonly clusterId: string;
   readonly url: string;
   readonly authToken?: string;
+  /** Numeric wire identity used by the mTLS certificate (CN `raft-node-<n>`). */
+  readonly transportNodeId?: number;
 }
 
 export interface FederationConfig {
@@ -26,6 +38,10 @@ export interface FederationConfig {
   readonly antiEntropyIntervalMs?: number;
   readonly buckets?: number;
   readonly batchSize?: number;
+  /** Numeric wire identity used by the mTLS certificate (CN `raft-node-<n>`). */
+  readonly transportNodeId?: number;
+  /** When present, peer traffic runs over the mTLS transport instead of HTTP. */
+  readonly tls?: FederationTlsConfig;
 }
 
 export interface FederationEnvelope {
@@ -98,6 +114,7 @@ export interface FederationStatus {
   readonly clusterId: string;
   readonly topology: FederationTopology;
   readonly acceptLocalWrites: boolean;
+  readonly transport: FederationTransport;
   readonly bucketCount: number;
   readonly allow: readonly string[];
   readonly timeoutMs: number;
@@ -117,6 +134,12 @@ export interface FederationWatermarkGroup {
   readonly commitIndex: number;
   readonly term: number;
   readonly role: ClusterRole;
+  /**
+   * Highest applied index of an entry minted by this node and published to its
+   * outbox peers. Entries applied on behalf of another origin are excluded
+   * because they are not re-broadcast; standby subscriptions track this stream.
+   */
+  readonly exportedIndex: number;
 }
 
 /** Local commit watermark one node publishes for read-only standby subscribers. */

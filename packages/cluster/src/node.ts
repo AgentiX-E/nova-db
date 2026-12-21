@@ -456,7 +456,7 @@ export class ClusterNode {
       throw error;
     }
     this.#started = true;
-    this.#federation?.start();
+    await this.#federation?.start();
     return { host: this.config.host, raftPort, httpPort };
   }
 

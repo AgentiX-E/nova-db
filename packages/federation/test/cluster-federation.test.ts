@@ -618,7 +618,9 @@ test('federation result parsers validate peer reply shapes', () => {
   const watermark = {
     origin: 'home',
     clock: stamp,
-    groups: [{ groupId: '1', appliedIndex: 3, commitIndex: 4, term: 2, role: 'leader' }],
+    groups: [
+      { groupId: '1', appliedIndex: 3, commitIndex: 4, term: 2, role: 'leader', exportedIndex: 3 },
+    ],
   };
   assert.deepEqual(parseWatermarkResult(watermark), watermark);
   const badWatermark: unknown[] = [
@@ -637,6 +639,7 @@ test('federation result parsers validate peer reply shapes', () => {
         commitIndex: 0,
         term: 0,
         role: 'follower',
+        exportedIndex: 0,
       })),
     },
     { ...watermark, groups: [null] },
@@ -644,6 +647,8 @@ test('federation result parsers validate peer reply shapes', () => {
     { ...watermark, groups: [{ ...watermark.groups[0], groupId: '-bad' }] },
     { ...watermark, groups: [watermark.groups[0], watermark.groups[0]] },
     { ...watermark, groups: [{ ...watermark.groups[0], appliedIndex: -1 }] },
+    { ...watermark, groups: [{ ...watermark.groups[0], exportedIndex: -1 }] },
+    { ...watermark, groups: [{ ...watermark.groups[0], exportedIndex: '3' }] },
     { ...watermark, groups: [{ ...watermark.groups[0], commitIndex: '4' }] },
     { ...watermark, groups: [{ ...watermark.groups[0], term: -1 }] },
     { ...watermark, groups: [{ ...watermark.groups[0], role: 'other' }] },

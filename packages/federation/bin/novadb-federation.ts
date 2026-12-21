@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import type { ClusterPeerConfig, FederationConfig } from '@agentix-e/novadb-specs';
+import { readFileSync } from 'node:fs';
+import type { ClusterPeerConfig, FederationConfig, FederationTlsConfig } from '@agentix-e/novadb-specs';
 import { ClusterNode, type ClusterNodeConfig, type RaftConfig } from '@agentix-e/novadb-cluster';
 import { createFederationExtension } from '../src/extension.ts';
 
@@ -45,6 +46,41 @@ function parseRaftFlags(argv: readonly string[]): Partial<RaftConfig> {
   return raft;
 }
 
+function tlsFile(argv: readonly string[], flag: string): string | undefined {
+  const path = flagValue(argv, flag);
+  if (path === undefined) return undefined;
+  try {
+    return readFileSync(path, 'utf8');
+  } catch (error) {
+    throw new Error(`${flag}: cannot read ${path}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+function parseFederationTlsFlags(argv: readonly string[]): FederationTlsConfig | undefined {
+  const cert = tlsFile(argv, '--federation-tls-cert');
+  const key = tlsFile(argv, '--federation-tls-key');
+  const ca = tlsFile(argv, '--federation-tls-ca');
+  const port = integerFlag(flagValue(argv, '--federation-tls-port'), '--federation-tls-port', 1, 65535);
+  const host = flagValue(argv, '--federation-tls-host');
+  const provided = [cert, key, ca].filter((value) => value !== undefined).length;
+  if (provided === 0) {
+    if (port !== undefined || host !== undefined) {
+      throw new Error('--federation-tls-port and --federation-tls-host require --federation-tls-cert/key/ca');
+    }
+    return undefined;
+  }
+  if (provided !== 3 || port === undefined) {
+    throw new Error('--federation-tls-cert, --federation-tls-key, --federation-tls-ca and --federation-tls-port must be given together');
+  }
+  return {
+    cert: cert as string,
+    key: key as string,
+    ca: ca as string,
+    ...(host === undefined ? {} : { host }),
+    port,
+  };
+}
+
 function parseFederationFlags(argv: readonly string[]): FederationConfig | undefined {
   const clusterId = flagValue(argv, '--federation-cluster-id');
   if (clusterId === undefined) return undefined;
@@ -84,6 +120,8 @@ function parseFederationFlags(argv: readonly string[]): FederationConfig | undef
   const antiEntropyIntervalMs = numeric('--federation-anti-entropy-ms', 5, 600_000);
   const buckets = numeric('--federation-buckets', 1, 256);
   const batchSize = numeric('--federation-batch-size', 1, 256);
+  const transportNodeId = numeric('--federation-transport-node-id', 1, 2_147_483_647);
+  const tls = parseFederationTlsFlags(argv);
   return {
     clusterId,
     authToken,
@@ -98,6 +136,8 @@ function parseFederationFlags(argv: readonly string[]): FederationConfig | undef
     ...(antiEntropyIntervalMs === undefined ? {} : { antiEntropyIntervalMs }),
     ...(buckets === undefined ? {} : { buckets }),
     ...(batchSize === undefined ? {} : { batchSize }),
+    ...(transportNodeId === undefined ? {} : { transportNodeId }),
+    ...(tls === undefined ? {} : { tls }),
   };
 }
 
@@ -107,7 +147,7 @@ function main(): void {
   const nodeId = flagValue(argv, '--node-id');
   if (dataDir === undefined || nodeId === undefined) {
     process.stderr.write(
-      'usage: novadb-federation --node-id <id> --data-dir <path> --raft-port <port> [--http-port 8080] [--host 127.0.0.1] [--groups 1] [--peers id@host:port,...] [--federation-cluster-id <id> [--federation-topology active-active|primary-standby] [--federation-accept-local-writes true|false] [--federation-peer id@http://host:port,...] [--federation-allow id,...]]\n',
+      'usage: novadb-federation --node-id <id> --data-dir <path> --raft-port <port> [--http-port 8080] [--host 127.0.0.1] [--groups 1] [--peers id@host:port,...] [--federation-cluster-id <id> [--federation-topology active-active|primary-standby] [--federation-accept-local-writes true|false] [--federation-peer id@http://host:port,...] [--federation-allow id,...] [--federation-transport-node-id <n>] [--federation-tls-cert <pem> --federation-tls-key <pem> --federation-tls-ca <pem> --federation-tls-port <port> [--federation-tls-host 127.0.0.1]]]\n',
     );
     process.exitCode = 2;
     return;

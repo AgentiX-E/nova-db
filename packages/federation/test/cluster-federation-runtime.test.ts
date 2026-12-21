@@ -542,10 +542,12 @@ test('watermark endpoint validates origin admission, quota and reports persisted
         commitIndex: EMPTY_DUMP.commitIndex,
         term: EMPTY_DUMP.term,
         role: EMPTY_DUMP.role,
+        exportedIndex: 0,
       },
     ]);
     runtime.recordApplied('1', entry(3, { op: 'SET', key: 'k', value: 'v' }), applied(3));
     const afterWrite = runtime.watermark({ origin: 'm1' });
+    assert.equal(afterWrite.groups[0]?.exportedIndex, 3);
     assert.equal(parseStamp(afterWrite.clock)?.nodeId, 'home');
     assert.notEqual(afterWrite.clock, genesis.clock);
     assert.throws(() => runtime.watermark({ origin: 'm1' }), isCode('E_FEDERATION_QUOTA_EXCEEDED'));
@@ -561,8 +563,8 @@ test('read-only runtime subscribes to primary watermark, tracks lag and preserve
     origin: 'home',
     clock: stampAt(500, 0, 'home'),
     groups: [
-      { groupId: '1', appliedIndex: 5, commitIndex: 6, term: 2, role: 'leader' },
-      { groupId: '2', appliedIndex: 3, commitIndex: 3, term: 2, role: 'leader' },
+      { groupId: '1', appliedIndex: 5, commitIndex: 6, term: 2, role: 'leader', exportedIndex: 5 },
+      { groupId: '2', appliedIndex: 3, commitIndex: 3, term: 2, role: 'leader', exportedIndex: 3 },
     ],
   };
   let watermarkStatus = 200;
@@ -670,7 +672,7 @@ test('read-only runtime subscribes to primary watermark, tracks lag and preserve
     watermarkBody = {
       origin: 'other',
       clock: stampAt(600, 0, 'other'),
-      groups: [{ groupId: '1', appliedIndex: 9, commitIndex: 9, term: 2, role: 'leader' }],
+      groups: [{ groupId: '1', appliedIndex: 9, commitIndex: 9, term: 2, role: 'leader', exportedIndex: 9 }],
     };
     let summary = await runtime.sync();
     assert.equal(summary.acceptLocalWrites, false);
@@ -683,7 +685,7 @@ test('read-only runtime subscribes to primary watermark, tracks lag and preserve
     watermarkBody = {
       origin: 'home',
       clock: stampAt(700, 0, 'home'),
-      groups: [{ groupId: '9', appliedIndex: 9, commitIndex: 9, term: 2, role: 'leader' }],
+      groups: [{ groupId: '9', appliedIndex: 9, commitIndex: 9, term: 2, role: 'leader', exportedIndex: 9 }],
     };
     summary = await runtime.sync();
     assert.match(summary.subscriptions[0]?.lastError ?? '', /^E_FEDERATION_BAD_RESPONSE: /);
@@ -693,8 +695,8 @@ test('read-only runtime subscribes to primary watermark, tracks lag and preserve
       origin: 'home',
       clock: stampAt(800, 0, 'home'),
       groups: [
-        { groupId: '1', appliedIndex: 1, commitIndex: 1, term: 3, role: 'follower' },
-        { groupId: '2', appliedIndex: 3, commitIndex: 3, term: 3, role: 'follower' },
+        { groupId: '1', appliedIndex: 1, commitIndex: 1, term: 3, role: 'follower', exportedIndex: 1 },
+        { groupId: '2', appliedIndex: 3, commitIndex: 3, term: 3, role: 'follower', exportedIndex: 3 },
       ],
     };
     watermarkStatus = 403;
@@ -731,7 +733,7 @@ test('writable runtime skips watermark subscriptions and read-only standby polls
         results: {
           origin: 'home',
           clock: stampAt(900, 0, 'home'),
-          groups: [{ groupId: '1', appliedIndex: 4, commitIndex: 4, term: 1, role: 'leader' }],
+          groups: [{ groupId: '1', appliedIndex: 4, commitIndex: 4, term: 1, role: 'leader', exportedIndex: 4 }],
         },
       });
       return;

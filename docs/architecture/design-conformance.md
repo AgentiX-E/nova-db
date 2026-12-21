@@ -161,8 +161,10 @@ npm-installed `@agentix-e/db-federation@3.0.0` HLC primitives:
   from `POST /federation/sync`, strictly validate replies (`parseWatermarkResult`, peer
   `origin` equality, known groups) and report `subscriptions[] = {clusterId, url, rounds,
   remoteApplied, localApplied, lag, lastError}` where `remoteApplied` is the maximum peer
-  `appliedIndex`, `localApplied` is the highest ingested `(origin, group, lsn)` inbox
-  position, `lag = max(0, remoteApplied - localApplied)`, and failures preserve the last
+  `appliedIndex` in D-N8e (D-N8f below narrows it to the peer-originated `exportedIndex`
+  stream and fixes the resulting permanent-lag defect), `localApplied` is the highest
+  ingested `(origin, group, lsn)` inbox position, `lag = max(0, remoteApplied -
+  localApplied)`, and failures preserve the last
   good readings while naming the error. The `novadb-federation` CLI now omits `allow` when
   `--federation-allow` is absent so the documented peer-id default applies (this fixed a
   `403 E_FEDERATION_FORBIDDEN` on standby subscription polls); a read-only CLI process may
@@ -182,6 +184,53 @@ npm-installed `@agentix-e/db-federation@3.0.0` HLC primitives:
   dimensions (51 at 100 percent; all five federation source files at 100 percent in all
   dimensions), lint clean across 138 modules, and the documentation gate. Cost is CNY 0.
 
+## D-N8f corrections (mTLS federation transport and exported-index watermarks)
+
+- **mTLS federation transport.** `FederationConfig` adds optional `transportNodeId` and
+  `tls: {cert, key, ca, host?, port}` (`FederationTlsConfig`), peers add optional
+  `transportNodeId`, and `FederationStatus` adds `transport: "http" | "mtls"`. When `tls`
+  is configured, configuration parsing validates certificate/key/CA PEM material
+  (`X509Certificate`, `checkPrivateKey`), the listen host/port, `https`-only peer URLs
+  without paths, and unique numeric wire ids in `[1, 2147483647]` taken from an explicit
+  `transportNodeId` or the first decimal run of the cluster id. `FederationSecureTransport`
+  wraps the base `TcpSecureTransport` from `@agentix-e/db-federation/transport` (TLS 1.3,
+  peer certificates CA-verified with CN `raft-node-<n>`), binds the listener and reconnects
+  peers from `FederationRuntime.startTransport()`, and exchanges JSON RPC frames
+  `{protocol: 1, kind: "request" | "reply", id, path, authorization, header, body}` with
+  per-call timeouts. Requests retain the federation bearer token and `x-novadb-federation:
+  1`; the receiver applies the same auth and admission then dispatches
+  `/federation/envelopes`, `/federation/digest`, `/federation/bucket-keys` and
+  `/federation/watermark`, mapping handler failures to named federation errors through
+  `remoteStatusError`. The cluster extension `start()` may return a promise and
+  `ClusterNode.start()` awaits it before arming outbound timers. With TLS configured the
+  four HTTP peer routes answer `403 E_FEDERATION_FORBIDDEN`, while `/federation/status`,
+  `/federation/sync` and `/federation/retry` stay on HTTP. The `novadb-federation` CLI adds
+  `--federation-transport-node-id` and `--federation-tls-cert|key|ca|port|host`, rejecting
+  partial material or missing ports.
+- **Standby watermark `exportedIndex`.** Watermark groups now carry `exportedIndex`, the
+  highest applied index of an entry minted by that node and published to outbox peers
+  (derived from durable outbox cursors; entries applied on behalf of a foreign origin are
+  not re-broadcast and never advance it). Read-only standby subscriptions compute
+  `remoteApplied` from the peer's `exportedIndex` instead of its total Raft `appliedIndex`.
+  Previously a standby of an active-active primary whose log also applied foreign-origin
+  entries reported a permanent positive lag even after anti-entropy converged its state;
+  now lag tracks the peer-originated export stream while foreign-origin state arrives
+  through Merkle repair, verified by a three-node mTLS test where dc1 is active-active with
+  dc2 and also replicates to read-only dc3.
+- **Evidence.** `packages/federation/src/secure-transport.ts` and
+  `packages/federation/test/federation-mtls.test.ts` (with `mtls-fixtures.ts`) provide the
+  in-process mTLS tests covering config validation matrices, request/reply
+  framing and error mapping, malformed inbound and outbound frames, rogue-CA rejection,
+  runtime status/lifecycle dispatch, a three-node `ClusterNode` mTLS active-active plus
+  standby topology that refuses the HTTP bridge with `403`, replicates both ways, repairs
+  foreign-origin state to the standby and reports zero subscription lag, plus CLI flag
+  validation and a spawned mTLS CLI node; config and runtime changes live in
+  `packages/federation/src/{federation,federation-runtime,extension}.ts`,
+  `packages/cluster/src/{extension,node}.ts`, `packages/specs/src/core/federation.ts` and
+  `packages/federation/bin/novadb-federation.ts`. Verified by 383 real tests, 62 source
+  files at or above 95 percent in all four coverage dimensions (52 at 100 percent),
+  lint clean across 141 modules, and the documentation gate. Cost is CNY 0.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -193,19 +242,21 @@ npm-installed `@agentix-e/db-federation@3.0.0` HLC primitives:
    consensus groups to the same committed-log data plane (table/item/view/tenancy engine)
    used by `@agentix-e/novadb-node`; until that lands, cluster groups serve a separate
    deterministic KV state machine.
-3. **P0 federation contract replacement — first and second stages DONE (D-N8d, D-N8e);
-   remainder OPEN.** Symmetric `active-active`/`primary-standby` topologies, HLC stamps and
-   restorable HLC clock, immutable reference envelopes, dual deduplication on `(origin,
-   group, lsn)` positions and per-group key watermarks with digest tie-break, durable outbox
-   and inbox v2, relay suppression, bounded anti-entropy repair, read-only standby
-   watermark subscriptions and `FANOUT_SUM_REJECTED` refusal of `SUM` over `SERVICE`
-   fan-out rows are implemented and tested, including independent two-process
-   active-active/primary-standby E2E tests. Still open for P0-3: independent Raft groups per
-   data center, the `(dc, uri, watermark)` deduplication key, mTLS transport and
-   CDC/outbox fault-injection evidence (multi-process partition, loss and recovery).
-4. **P1 transport and topology evidence.** mTLS on cluster and federation transports,
-   fault injection against real processes (the in-process and two-process active-active
-   convergence tests landed in D-N8d), and published evidence per the evaluation protocol.
+3. **P0 federation contract replacement — stages D-N8d, D-N8e and D-N8f DONE; remainder
+   OPEN.** Symmetric `active-active`/`primary-standby` topologies, HLC stamps and restorable
+   HLC clock, immutable reference envelopes, dual deduplication on `(origin, group, lsn)`
+   positions and per-group key watermarks with digest tie-break, durable outbox and inbox
+   v2, relay suppression, bounded anti-entropy repair, read-only standby watermark
+   subscriptions over the peer-originated `exportedIndex` stream, `FANOUT_SUM_REJECTED`
+   refusal of `SUM` over `SERVICE` fan-out rows and mTLS peer transport over the base
+   `TcpSecureTransport` are implemented and tested, including three-node mTLS and
+   independent two-process active-active/primary-standby E2E tests. Still open for P0-3:
+   independent Raft groups per data center, the `(dc, uri, watermark)` deduplication key
+   and CDC/outbox fault-injection evidence (multi-process partition, loss and recovery).
+4. **P1 transport and topology evidence.** Cluster consensus transport mTLS (federation mTLS
+   is DONE in D-N8f), fault injection against real processes (the in-process and
+   two-process active-active convergence tests landed in D-N8d), and published evidence per
+   the evaluation protocol.
 5. **P1 remaining protocol surfaces.** Cross-group atomic coordinator, OWL 2 DL offline
    classification and frozen entailment sets, remaining PostgreSQL wire features and the
    remaining extension surfaces listed in the README status table.
