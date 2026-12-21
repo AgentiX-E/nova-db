@@ -20,6 +20,7 @@
     "start:cluster": "node packages/node/bin/novadb-cluster.ts"
   },
   "devDependencies": {
+    "@ag-ui/client": "1.0.6",
     "@ag-ui/core": "1.0.6",
     "@ag-ui/encoder": "1.0.6",
     "@types/node": "^22.10.0",
@@ -27,6 +28,7 @@
     "c8": "^12.0.0",
     "openai": "7.80.0",
     "playwright-core": "1.66.1",
-    "typescript": "^5.7.2"
+    "typescript": "^5.7.2",
+    "zod": "4.6.7"
   }
 }

@@ -12,6 +12,7 @@ minimumReleaseAgeExclude:
   - "@ag-ui/core@1.0.6"
   - "@ag-ui/encoder@1.0.6"
   - "@ag-ui/proto@1.0.6"
+  - "@ag-ui/client@1.0.6"
 
 overrides:
   glob: 14.0.6

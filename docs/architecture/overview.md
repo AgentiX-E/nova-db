@@ -260,8 +260,15 @@ the response. Rendering is negotiated through a deterministic `RendererRegistry`
 candidates are filtered by kind, contract major, required payload keys and capability
 requirements (`require`, `prefer`, `strict` or `degrade`), and refusals name the exact
 mismatch. A view read produces a full descriptor with redaction counts; a stream read emits
-dense-sequence AG-UI events over Server-Sent Events with no wall-clock fields, so identical
-views serialise byte-identically. The control plane keeps descriptors in a per-tenant store (`POST /workbench/views`) and
+dense-sequence AG-UI protocol-1.0 events over Server-Sent Events with no wall-clock
+fields, so identical views serialise byte-identically. Text fragments use
+`TEXT_MESSAGE_CONTENT.delta`, run completion carries `RUN_FINISHED.usage` as a
+`TokenUsage[]` array, and `STATE_DELTA` operations are validated against the JSON Patch op
+set (`add`/`remove`/`replace`/`move`/`copy`/`test`, with required `value` for
+`add`/`replace`/`test` and absolute `from` for `move`/`copy`); the event shapes pass the
+official `@ag-ui/core@1.0.6` schema and a real HTTP stream is consumed end-to-end by the
+official `@ag-ui/client@1.0.6` client pipeline (`HttpAgent` state/messages application, the
+raw transform plus verifier, and raw SSE parsing with `Last-Event-ID` resume). The control plane keeps descriptors in a per-tenant store (`POST /workbench/views`) and
 composes existing views into `workbench.layout` descriptors whose panels are ordered
 deterministically by region and registry order, with nesting refused; ACL redaction recurses
 into layout panels while row scoping applies to the outer payload. View reads accept window

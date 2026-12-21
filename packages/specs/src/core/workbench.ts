@@ -100,21 +100,33 @@ export interface UiManifest {
   };
 }
 
-/** One AG-UI event on the SSE binding; `seq` is dense from 1. */
+/** One AG-UI token usage entry carried by `RUN_FINISHED.usage` (protocol 1.0). */
+export interface AgUiTokenUsage {
+  readonly provider?: string;
+  readonly model?: string;
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+  readonly totalTokens?: number;
+  readonly reasoningTokens?: number;
+  readonly cachedInputTokens?: number;
+  readonly cacheWriteInputTokens?: number;
+}
+
+/** One AG-UI event on the SSE binding; `seq` is dense from 1 and never wall-clock based. */
 export interface AgUiEvent {
   readonly type: string;
   readonly seq: number;
   readonly threadId: string;
   readonly runId: string;
   readonly snapshot?: Readonly<Record<string, JsonValue>>;
-  readonly delta?: readonly Readonly<Record<string, JsonValue>>[];
+  /** `STATE_DELTA` JSON Patch operations, or the `TEXT_MESSAGE_CONTENT` text fragment. */
+  readonly delta?: readonly Readonly<Record<string, JsonValue>>[] | string;
   readonly stepName?: string;
   readonly name?: string;
   readonly value?: JsonValue;
   readonly messageId?: string;
-  readonly content?: string;
   readonly message?: string;
-  readonly usage?: Readonly<Record<string, number>>;
+  readonly usage?: readonly AgUiTokenUsage[];
 }
 
 /** Session link channel value kinds; values are validated and normalised, never coerced. */

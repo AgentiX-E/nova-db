@@ -476,16 +476,37 @@ test('AG-UI stream emits dense deterministic SSE frames and rejects malformed in
     assertCode(() => stream.stepFinished(''), 'E_BAD_DESCRIPTOR');
     assertCode(() => stream.delta([]), 'E_BAD_DESCRIPTOR');
     assertCode(() => stream.delta([{ op: 'replace', path: 'nope' }]), 'E_BAD_DESCRIPTOR');
+    assertCode(() => stream.delta([{ op: 'upsert', path: '/state', value: 1 }]), 'E_BAD_DESCRIPTOR');
+    assertCode(() => stream.delta([{ op: 'replace', path: '/state' }]), 'E_BAD_DESCRIPTOR');
+    assertCode(() => stream.delta([{ op: 'move', path: '/a', from: 'b' }]), 'E_BAD_DESCRIPTOR');
     assertCode(() => stream.delta('bad'), 'E_BAD_DESCRIPTOR');
     assertCode(() => stream.text(5 as never), 'E_BAD_DESCRIPTOR');
     assertCode(() => stream.custom('', null), 'E_BAD_DESCRIPTOR');
     stream.step('compile');
     stream.snapshot({ state: 'DRAFT' });
-    stream.delta([{ op: 'replace', path: '/state', value: 'READY' }]);
+    stream.delta(JSON.parse(
+      '[{"op":"replace","path":"/state","value":"READY"},{"op":"add","path":"/a","value":1},' +
+        '{"op":"remove","path":"/a"},{"op":"test","path":"/state","value":"READY"},' +
+        '{"op":"move","from":"/state","path":"/state2"},{"op":"copy","from":"/state2","path":"/state3"}]',
+    ) as never);
     stream.text('one');
     stream.custom('workbench.action', { action: 'approve' });
     stream.stepFinished('compile');
-    stream.finish({ tokens: 0 });
+    assertCode(() => stream.finish('bad' as never), 'E_BAD_DESCRIPTOR');
+    assertCode(() => stream.finish({ unknown: 1 } as never), 'E_BAD_DESCRIPTOR');
+    assertCode(() => stream.finish({ provider: '' }), 'E_BAD_DESCRIPTOR');
+    assertCode(() => stream.finish({ totalTokens: -1 }), 'E_BAD_DESCRIPTOR');
+    assertCode(() => stream.finish({ totalTokens: 1.5 }), 'E_BAD_DESCRIPTOR');
+    stream.finish({
+      provider: 'deepseek',
+      model: 'deepseek-chat',
+      inputTokens: 1,
+      outputTokens: 2,
+      totalTokens: 3,
+      reasoningTokens: 0,
+      cachedInputTokens: 0,
+      cacheWriteInputTokens: 0,
+    });
     assertCode(() => stream.snapshot({}), 'E_BAD_DESCRIPTOR');
     assertCode(() => stream.finish(), 'E_BAD_DESCRIPTOR');
     const events = stream.events;
@@ -495,7 +516,18 @@ test('AG-UI stream emits dense deterministic SSE frames and rejects malformed in
       events.map((_event, index) => index + 1),
     );
     assert.equal(events.at(-1)?.type, 'RUN_FINISHED');
-    assert.equal(events.at(-1)?.usage?.eventCount, events.length);
+    assert.deepEqual(events.at(-1)?.usage, [
+      {
+        provider: 'deepseek',
+        model: 'deepseek-chat',
+        inputTokens: 1,
+        outputTokens: 2,
+        totalTokens: 3,
+        reasoningTokens: 0,
+        cachedInputTokens: 0,
+        cacheWriteInputTokens: 0,
+      },
+    ]);
     return formatSseStream(events);
   };
   const first = build();
@@ -505,14 +537,17 @@ test('AG-UI stream emits dense deterministic SSE frames and rejects malformed in
   const parsed = parseSseFrames(first);
   assert.equal(parsed.length, 10);
   assert.equal(parsed[2]?.snapshot?.state, 'DRAFT');
-  assert.equal(parsed[3]?.delta?.[0]?.path, '/state');
+  const stateDelta = parsed[3]?.delta;
+  assert.ok(Array.isArray(stateDelta));
+  assert.equal(stateDelta[0]?.path, '/state');
   assert.equal(parsed[4]?.messageId, 'msg-1');
   assert.equal(parsed[5]?.type, 'TEXT_MESSAGE_CONTENT');
-  assert.equal(parsed[5]?.content, 'one');
+  assert.equal(parsed[5]?.delta, 'one');
   assert.equal(parsed[6]?.type, 'TEXT_MESSAGE_END');
   assert.equal(parsed[7]?.name, 'workbench.action');
   assert.equal(parsed[8]?.type, 'STEP_FINISHED');
   assert.equal(parsed[9]?.type, 'RUN_FINISHED');
+  assert.equal(parsed[9]?.usage?.[0]?.totalTokens, 3);
   assert.equal(formatSseFrame(parsed[0]!), first.slice(0, formatSseFrame(parsed[0]!).length));
   assert.deepEqual(parseSseFrames(''), []);
 

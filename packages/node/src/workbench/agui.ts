@@ -1,4 +1,4 @@
-import type { AgUiEvent, JsonValue } from '@agentix-e/novadb-specs';
+import type { AgUiEvent, AgUiTokenUsage, JsonValue } from '@agentix-e/novadb-specs';
 import { isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
 import { isCoreAgUiEvent } from './descriptor.ts';
@@ -57,7 +57,28 @@ export function parseSseFrames(text: string): readonly AgUiEvent[] {
   });
 }
 
-/** Validate a state delta op list (RFC 6902 subset). */
+const JSON_PATCH_OPS: ReadonlySet<string> = new Set(['add', 'remove', 'replace', 'move', 'copy', 'test']);
+const TOKEN_USAGE_KEYS: ReadonlySet<string> = new Set([
+  'provider',
+  'model',
+  'inputTokens',
+  'outputTokens',
+  'totalTokens',
+  'reasoningTokens',
+  'cachedInputTokens',
+  'cacheWriteInputTokens',
+]);
+const TOKEN_USAGE_STRING_KEYS: readonly string[] = ['provider', 'model'];
+const TOKEN_USAGE_COUNT_KEYS: readonly string[] = [
+  'inputTokens',
+  'outputTokens',
+  'totalTokens',
+  'reasoningTokens',
+  'cachedInputTokens',
+  'cacheWriteInputTokens',
+];
+
+/** Validate a state delta op list against the AG-UI JSON Patch operation set. */
 function validateDelta(ops: unknown): readonly Readonly<Record<string, JsonValue>>[] {
   if (!Array.isArray(ops) || ops.length === 0) {
     throw new NovaError('E_BAD_DESCRIPTOR', 'state delta must be a non-empty array of patch ops');
@@ -71,8 +92,51 @@ function validateDelta(ops: unknown): readonly Readonly<Record<string, JsonValue
     ) {
       throw new NovaError('E_BAD_DESCRIPTOR', 'state delta ops need a string op and an absolute path');
     }
+    if (!JSON_PATCH_OPS.has(op.op)) {
+      throw new NovaError('E_BAD_DESCRIPTOR', `state delta op ${op.op} is not supported`, { op: op.op });
+    }
+    if (
+      (op.op === 'add' || op.op === 'replace' || op.op === 'test') &&
+      !Object.prototype.hasOwnProperty.call(op, 'value')
+    ) {
+      throw new NovaError('E_BAD_DESCRIPTOR', `state delta ${op.op} needs a value`);
+    }
+    if (
+      (op.op === 'move' || op.op === 'copy') &&
+      (typeof op.from !== 'string' || !op.from.startsWith('/'))
+    ) {
+      throw new NovaError('E_BAD_DESCRIPTOR', `state delta ${op.op} needs an absolute from path`);
+    }
   }
   return ops as Readonly<Record<string, JsonValue>>[];
+}
+
+/** Validate one protocol-1.0 token usage entry emitted on `RUN_FINISHED`. */
+function validateTokenUsage(value: unknown): AgUiTokenUsage {
+  if (!isPlainObject(value)) throw new NovaError('E_BAD_DESCRIPTOR', 'token usage must be an object');
+  for (const key of Object.keys(value)) {
+    if (!TOKEN_USAGE_KEYS.has(key)) {
+      throw new NovaError('E_BAD_DESCRIPTOR', `token usage field ${key} is not supported`, { field: key });
+    }
+  }
+  const normalized: Record<string, string | number> = {};
+  for (const key of TOKEN_USAGE_STRING_KEYS) {
+    const raw = value[key];
+    if (raw === undefined) continue;
+    if (typeof raw !== 'string' || raw.length === 0) {
+      throw new NovaError('E_BAD_DESCRIPTOR', `token usage ${key} must be a non-empty string`);
+    }
+    normalized[key] = raw;
+  }
+  for (const key of TOKEN_USAGE_COUNT_KEYS) {
+    const raw = value[key];
+    if (raw === undefined) continue;
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0) {
+      throw new NovaError('E_BAD_DESCRIPTOR', `token usage ${key} must be a non-negative integer`);
+    }
+    normalized[key] = raw;
+  }
+  return normalized as AgUiTokenUsage;
 }
 
 /**
@@ -151,7 +215,7 @@ export class AguiStream {
     const messageId = `msg-${this.#messageCounter}`;
     const start: AgUiEvent = { ...this.#base('TEXT_MESSAGE_START'), messageId };
     this.#events.push(start);
-    const delta: AgUiEvent = { ...this.#base('TEXT_MESSAGE_CONTENT'), messageId, content };
+    const delta: AgUiEvent = { ...this.#base('TEXT_MESSAGE_CONTENT'), messageId, delta: content };
     this.#events.push(delta);
     const end: AgUiEvent = { ...this.#base('TEXT_MESSAGE_END'), messageId };
     this.#events.push(end);
@@ -166,11 +230,11 @@ export class AguiStream {
     return event;
   }
 
-  finish(usage?: Readonly<Record<string, number>>): AgUiEvent {
+  finish(usage?: AgUiTokenUsage): AgUiEvent {
     this.#ensureOpen();
     const event: AgUiEvent = {
       ...this.#base('RUN_FINISHED'),
-      usage: { eventCount: this.#events.length + 1, ...(usage ?? {}) },
+      usage: usage === undefined ? [] : [validateTokenUsage(usage)],
     };
     this.#events.push(event);
     this.#finished = true;

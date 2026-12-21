@@ -530,7 +530,7 @@ when it is not supplied explicitly.
 | `GET /workbench/adapters` | Report the `json` and `openui` presentation adapters |
 | `POST /workbench/compile` | Adapt a stored view (`viewId`, `adapter`) into an OpenUI program or JSON descriptor |
 | `GET /workbench/ui/manifest` | Browser launch manifest derived from the renderer registry (no kind branching) |
-| `GET /workbench/stream?viewId=` | Server-Sent Events stream of AG-UI events with `seq` starting at 1 |
+| `GET /workbench/stream?viewId=` | Server-Sent Events stream of AG-UI protocol-1.0 events with `seq` starting at 1 (`TEXT_MESSAGE_CONTENT.delta`, `RUN_FINISHED.usage` as a `TokenUsage[]` array) |
 | `GET /workbench/transports` | Negotiate a session transport (`accept`, `require`, `prefer`, `mode`) against the deployment catalog |
 | `GET /workbench/link` | Read the deterministic link snapshot (epoch, `seq`, channels ordered by name) |
 | `POST /workbench/link` | Publish a typed value on a declared channel (`channel`, `value`, `viewId`, optional `epoch`) |
@@ -674,8 +674,14 @@ views are not re-evaluated against per-panel ACLs beyond the recursive payload r
 applied on read. Action dispatch returns forwarding targets without calling control-plane
 routes itself; copy catalogues are supplied inline through `workbench.copy.catalogs` (no
 external catalogue files). The reference page does not render arbitrary third-party
-kinds; transcript export and official AG-UI client streams remain design-only. Audit routes
-require `workbench.audit.enabled`.
+kinds; the reference browser page uses its own manifest runtime rather than an embedded
+AG-UI client, and transcript export remains design-only. The SSE event stream itself is
+protocol-1.0 conformant (`TEXT_MESSAGE_CONTENT.delta`, `RUN_FINISHED.usage` as a
+`TokenUsage[]` array, JSON Patch ops `add`/`remove`/`replace`/`move`/`copy`/`test` with
+required `value`/`from` fields) and is consumed end-to-end in tests by the official
+`@ag-ui/client@1.0.6` `HttpAgent`, `transformHttpEventStream` + `verifyEvents` and
+`parseSSEStream` (including `Last-Event-ID` resume); audit routes require
+`workbench.audit.enabled`.
 
 ### 7.6 AI extension provider plane
 

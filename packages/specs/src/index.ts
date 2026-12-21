@@ -145,6 +145,7 @@ export type {
   ActionDispatchEvent,
   ActionDispatchResult,
   AgUiEvent,
+  AgUiTokenUsage,
   CopyReport,
   EventClassification,
   FilteredStream,
