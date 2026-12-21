@@ -345,8 +345,12 @@ test('SPARQL local algebra evaluates BGP, OPTIONAL, UNION, FILTER, aggregates, p
       'OPTIONAL',
       'UNION',
       'FILTER',
+      'BIND',
+      'VALUES',
+      'MINUS',
       'AGGREGATE',
       'PROPERTY_PATH',
+      'INVERSE_PATH',
       'SUBQUERY',
       'SERVICE',
     ]);

@@ -235,7 +235,12 @@ footing with SQL and Cypher. The single-node implementation evaluates a bounded 
 subset, a read-only SPARQL 1.1 SELECT profile over tenant-scoped ontology graphs loaded by
 `ONTOLOGY_LOAD`, bounded runtime ontology assessment (`lang: "assess"` with `rdfs`,
 `owl2rl` or `owl2el` saturation, disjointness detection and closed node-shape validation),
-and local four-metric vector `nearest` search. SPARQL `SERVICE [SILENT] <IRI> { ... }`
+and local four-metric vector `nearest` search. The SPARQL evaluator is a total, side-effect-free
+algebra over immutable bindings: BGP joins, `OPTIONAL`, `UNION`, `MINUS` (disjoint-domain set
+difference), `VALUES` inline tables, `BIND` value expressions with SPARQL built-ins, aggregates,
+subqueries and forward or inverse property paths that share one step budget and poison-graph
+guard; federated `SERVICE` slices are fetched before evaluation and injected as frozen data so
+evaluation stays network-free and deterministic. SPARQL `SERVICE [SILENT] <IRI> { ... }`
 federation fetches each referenced endpoint once through the `federation` allowlist under a
 sliding one-minute quota, per-fetch timeout and `maxPathNodes` payload guard, requires an
 ETag snapshot anchor, and hands the evaluator a frozen immutable solution slice keyed by

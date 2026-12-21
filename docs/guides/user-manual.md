@@ -241,16 +241,27 @@ The single-node core evaluates a strict SQL subset — `SELECT *`, column lists,
 a conjunction of `field op literal` predicates (`=`, `!=`, `<`, `<=`, `>`, `>=`, literals or
 `$name` parameters), and `LIMIT`. Cypher accepts `MATCH (n) [WHERE ...] RETURN n|* [LIMIT k]`.
 `lang: "sparql"` evaluates a read-only SPARQL 1.1 SELECT profile over the ontology graphs of
-the tenant (all loaded rule sets, or one via `ruleSetId`): basic graph patterns with `PREFIX`
-and `a`, `OPTIONAL`, `{ ... } UNION { ... }`, `FILTER` (`=`, `!=`, `<`, `<=`, `>`, `>=`,
-`&&`, `||`, `!`, `BOUND`, `REGEX`, typed literals `"..."^^<iri>` and booleans), aggregate
-projection (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX` with `GROUP BY`), property paths (`/`, `|`,
-`+`, `*`, `?`, parentheses) and braced subqueries (`{ SELECT ... }`). `OFFSET` is refused
-with `422 SPARQL_OFFSET_FORBIDDEN`; update statements with `422 WRITE_STATEMENT_REJECTED`;
+the tenant (all loaded rule sets, or one via `ruleSetId`): basic graph patterns with `PREFIX`,
+`a`, typed literals `"..."^^<iri>`, language tags and signed numeric literals; `OPTIONAL`;
+`{ ... } UNION { ... }`; `FILTER`; `BIND (<value expression> AS ?var)` where the variable is
+fresh in the group (bindings that already name it are parse errors) and the expression covers
+arithmetic (`+`, `-`, `*`, `/`, unary `-`/`+`, integer/decimal promotion, division by zero as
+an unbound result), comparison (`=`, `!=`, `<`, `<=`, `>`, `>=`), logical `&&`/`||`/`!`,
+`BOUND`, `REGEX`, `STR`, `LANG`, `DATATYPE`, `STRLEN`, `UCASE`, `LCASE`, `CONCAT`, `IF`,
+`COALESCE`, `ISIRI` and `ISLITERAL`; inline data `VALUES ?v { ... }` and
+`VALUES (?a ?b) { (...) ... }` with `UNDEF`, arity checks and empty tables; `MINUS` with the
+SPARQL disjoint-domain rule (a solution is removed only when it is compatible with a right
+solution and shares at least one variable); aggregate projection (`COUNT`, `SUM`, `AVG`,
+`MIN`, `MAX` with `GROUP BY`); forward and inverse property paths (`/`, `|`, `+`, `*`, `?`,
+`^`, parentheses, where `^` inverts sequences, alternatives and modifiers and traverses
+incoming edges under the same step and poison-node budgets); and braced subqueries
+(`{ SELECT ... }`). A `.` may separate any two group elements. `OFFSET` is refused with
+`422 SPARQL_OFFSET_FORBIDDEN`; update statements with `422 WRITE_STATEMENT_REJECTED`;
 `SERVICE ?var` variable endpoints with `422 E_SEMANTIC_UNSUPPORTED`. Path evaluation is
 bounded by `maxPathSteps` (default 256) and a 1024-node poison-graph guard, and every
-response echoes the operators exercised in `operators` plus the fixed eight-entry
-`algebraCoverage` list.
+response echoes the operators exercised in `operators` plus the fixed twelve-entry
+`algebraCoverage` list (`BGP`, `OPTIONAL`, `UNION`, `FILTER`, `BIND`, `VALUES`, `MINUS`,
+`AGGREGATE`, `PROPERTY_PATH`, `INVERSE_PATH`, `SUBQUERY`, `SERVICE`).
 
 `SERVICE [SILENT] <IRI> { ... }` consults the `federation` configuration block. The endpoint
 IRI must match an entry of `federation.allow` exactly by `${origin}${pathname}`; fetches are
@@ -283,7 +294,7 @@ the equivalent text form `SELECT ... ORDER BY cosine(field, $param) DESC [LIMIT 
 cannot be combined, vector search cannot be combined with aggregate projection, and
 predicates in the text form filter candidates before scoring.
 
-The response carries `rows`, `total`, `nextCursor`/`hasMore`, `operators`, the fixed eight
+The response carries `rows`, `total`, `nextCursor`/`hasMore`, `operators`, the fixed twelve
 `algebraCoverage` entries, `snapshot`, `verdict`, `boundary.uncovered` and the watermark.
 `lang: "assess"` requires `ruleSetId`, accepts optional `shapeId`, `closureEpoch`, `profile`
 (`rdfs`, `owl2rl`, `owl2el`; default `owl2el`; `owl2dl` and `owl2dl-frozen` are refused by

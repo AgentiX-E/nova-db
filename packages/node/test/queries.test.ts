@@ -147,8 +147,12 @@ test('SQL subset evaluates projections, filters, aggregates and named rejections
       'OPTIONAL',
       'UNION',
       'FILTER',
+      'BIND',
+      'VALUES',
+      'MINUS',
       'AGGREGATE',
       'PROPERTY_PATH',
+      'INVERSE_PATH',
       'SUBQUERY',
       'SERVICE',
     ]);

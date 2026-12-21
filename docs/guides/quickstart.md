@@ -303,9 +303,13 @@ curl -s -X POST http://127.0.0.1:8080/queries \
   -d '{"lang":"sql","tables":["orders"],"nearest":{"field":"embedding","vector":[0.1,0.2],"k":5}}'
 ```
 
-SPARQL supports BGP, `OPTIONAL`, `UNION`, `FILTER`, aggregates with `GROUP BY`, property
-paths, subqueries and `SERVICE` / `SERVICE SILENT` federation; `OFFSET` and update statements
-are refused with named 422 errors.
+SPARQL supports BGP, `OPTIONAL`, `UNION`, `FILTER`, `BIND` with arithmetic, comparison,
+logical and SPARQL value functions (`STR`, `LANG`, `DATATYPE`, `STRLEN`, `UCASE`, `LCASE`,
+`CONCAT`, `IF`, `COALESCE`, `ISIRI`, `ISLITERAL`, `BOUND`, `REGEX`), inline `VALUES` data
+blocks (single and multi-variable, `UNDEF`), `MINUS`, aggregates with `GROUP BY`, forward and
+inverse property paths (`/`, `|`, `+`, `*`, `?`, `^`, parentheses), subqueries and
+`SERVICE` / `SERVICE SILENT` federation; `OFFSET` and update statements are refused with
+named 422 errors.
 
 Remote `SERVICE` endpoints must be listed in the `federation` configuration block. Each
 fetch sends only `accept`, `authorization` (when `federation.authToken` is set),
