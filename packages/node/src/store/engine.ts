@@ -123,6 +123,205 @@ export interface EngineOptions {
   readonly limits: EngineLimits;
 }
 
+/** Options of an in-memory replica state machine driven by a consensus log. */
+export interface EngineReplicaOptions {
+  readonly limits: EngineLimits;
+  readonly epoch?: string;
+}
+
+/** Options of a leader-side staging planner that captures committed records. */
+export interface EngineStagingOptions {
+  readonly limits: EngineLimits;
+  readonly epoch?: string;
+}
+
+/** Deterministic outcome of applying one committed record to a replica. */
+export interface EngineCommittedOutcome {
+  readonly duplicate: boolean;
+  readonly applied: number;
+  readonly result: unknown;
+}
+
+export interface EngineReplicaTableEntry {
+  readonly id: string;
+  readonly item: StoredItem | null;
+  readonly version: number;
+  readonly lsn: number;
+}
+
+export interface EngineReplicaTable {
+  readonly tenant: string;
+  readonly definition: TableDefinition;
+  readonly entries: readonly EngineReplicaTableEntry[];
+}
+
+export interface EngineReplicaTenant {
+  readonly record: TenantRecord;
+  readonly admins: readonly string[];
+  readonly roles: readonly RoleRecord[];
+  readonly bindings: readonly BindingRecord[];
+  readonly quotas: readonly QuotaScopeRecord[];
+}
+
+/**
+ * Complete deterministic serialization of the engine data plane (tables,
+ * items, views, jobs, tenancy, audit, manifests, ontologies, usage and the
+ * idempotency ledger). Consensus group snapshots embed this document so a
+ * restored replica rebuilds the same table/item/view/tenancy state from the
+ * shared commit chain.
+ */
+export interface EngineReplicaSnapshot {
+  readonly formatVersion: 1;
+  readonly lsn: number;
+  readonly governanceEpoch: number;
+  readonly tables: readonly EngineReplicaTable[];
+  readonly views: readonly { readonly tenant: string; readonly view: ViewRecord }[];
+  readonly jobs: readonly JobRecord[];
+  readonly tenants: readonly EngineReplicaTenant[];
+  readonly grants: readonly SupportGrantRecord[];
+  readonly audit: readonly { readonly writer: string; readonly entries: readonly AuditEntry[] }[];
+  readonly manifests: readonly { readonly tenant: string; readonly manifest: ManifestRecord }[];
+  readonly ontologies: readonly { readonly tenant: string; readonly record: OntologyRecord }[];
+  readonly usage: readonly { readonly tenant: string; readonly rows: number; readonly bytes: number }[];
+  readonly idempotency: readonly {
+    readonly id: string;
+    readonly digest: string;
+    readonly result: unknown;
+    readonly applied: number;
+  }[];
+}
+
+/** Append-only log abstraction satisfied by the WAL writer and staged capture. */
+interface EngineLog {
+  append(record: WalRecord): void;
+  close(): void;
+}
+
+interface StagedCapture {
+  readonly records: WalRecord[];
+}
+
+const REPLICA_EPOCH = 'replicated';
+
+function snapshotObject(value: unknown, what: string): Record<string, unknown> {
+  if (!isPlainObject(value)) {
+    throw new Error(`engine replica snapshot ${what} must be an object`);
+  }
+  return value;
+}
+
+function snapshotArray(value: unknown, what: string): readonly unknown[] {
+  if (!Array.isArray(value)) {
+    throw new Error(`engine replica snapshot ${what} must be an array`);
+  }
+  return value;
+}
+
+function snapshotString(value: unknown, what: string): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new Error(`engine replica snapshot ${what} must be a non-empty string`);
+  }
+  return value;
+}
+
+function snapshotInteger(value: unknown, what: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw new Error(`engine replica snapshot ${what} must be a non-negative integer`);
+  }
+  return value;
+}
+
+function snapshotRecords(value: unknown, what: string): readonly Record<string, unknown>[] {
+  return snapshotArray(value, what).map((raw, index) => snapshotObject(raw, `${what}[${index}]`));
+}
+
+/** Validate a serialized engine replica snapshot before restoring it. */
+export function decodeReplicaSnapshot(value: unknown): EngineReplicaSnapshot {
+  const root = snapshotObject(value, 'root');
+  if (root.formatVersion !== 1) {
+    throw new Error('engine replica snapshot formatVersion must be 1');
+  }
+  const tables = snapshotArray(root.tables, 'tables').map((rawTable, tableIndex): EngineReplicaTable => {
+    const table = snapshotObject(rawTable, `tables[${tableIndex}]`);
+    const entries = snapshotArray(table.entries, `tables[${tableIndex}].entries`).map(
+      (rawEntry, entryIndex): EngineReplicaTableEntry => {
+        const entry = snapshotObject(rawEntry, `tables[${tableIndex}].entries[${entryIndex}]`);
+        const item =
+          entry.item === null
+            ? null
+            : (snapshotObject(
+                entry.item,
+                `tables[${tableIndex}].entries[${entryIndex}].item`,
+              ) as unknown as StoredItem);
+        return {
+          id: snapshotString(entry.id, `tables[${tableIndex}].entries[${entryIndex}].id`),
+          item,
+          version: snapshotInteger(entry.version, `tables[${tableIndex}].entries[${entryIndex}].version`),
+          lsn: snapshotInteger(entry.lsn, `tables[${tableIndex}].entries[${entryIndex}].lsn`),
+        };
+      },
+    );
+    return {
+      tenant: snapshotString(table.tenant, `tables[${tableIndex}].tenant`),
+      definition: snapshotObject(table.definition, `tables[${tableIndex}].definition`) as unknown as TableDefinition,
+      entries,
+    };
+  });
+  const views = snapshotRecords(root.views, 'views').map((raw, index) => ({
+    tenant: snapshotString(raw.tenant, `views[${index}].tenant`),
+    view: snapshotObject(raw.view, `views[${index}].view`) as unknown as ViewRecord,
+  }));
+  const jobs = snapshotRecords(root.jobs, 'jobs') as unknown as readonly JobRecord[];
+  const tenants = snapshotRecords(root.tenants, 'tenants').map((raw, index): EngineReplicaTenant => ({
+    record: snapshotObject(raw.record, `tenants[${index}].record`) as unknown as TenantRecord,
+    admins: snapshotArray(raw.admins, `tenants[${index}].admins`).map((admin, adminIndex) =>
+      snapshotString(admin, `tenants[${index}].admins[${adminIndex}]`),
+    ),
+    roles: snapshotRecords(raw.roles, `tenants[${index}].roles`) as unknown as readonly RoleRecord[],
+    bindings: snapshotRecords(raw.bindings, `tenants[${index}].bindings`) as unknown as readonly BindingRecord[],
+    quotas: snapshotRecords(raw.quotas, `tenants[${index}].quotas`) as unknown as readonly QuotaScopeRecord[],
+  }));
+  const grants = snapshotRecords(root.grants, 'grants') as unknown as readonly SupportGrantRecord[];
+  const audit = snapshotRecords(root.audit, 'audit').map((raw, index) => ({
+    writer: snapshotString(raw.writer, `audit[${index}].writer`),
+    entries: snapshotRecords(raw.entries, `audit[${index}].entries`) as unknown as readonly AuditEntry[],
+  }));
+  const manifests = snapshotRecords(root.manifests, 'manifests').map((raw, index) => ({
+    tenant: snapshotString(raw.tenant, `manifests[${index}].tenant`),
+    manifest: snapshotObject(raw.manifest, `manifests[${index}].manifest`) as unknown as ManifestRecord,
+  }));
+  const ontologies = snapshotRecords(root.ontologies, 'ontologies').map((raw, index) => ({
+    tenant: snapshotString(raw.tenant, `ontologies[${index}].tenant`),
+    record: snapshotObject(raw.record, `ontologies[${index}].record`) as unknown as OntologyRecord,
+  }));
+  const usage = snapshotRecords(root.usage, 'usage').map((raw, index) => ({
+    tenant: snapshotString(raw.tenant, `usage[${index}].tenant`),
+    rows: snapshotInteger(raw.rows, `usage[${index}].rows`),
+    bytes: snapshotInteger(raw.bytes, `usage[${index}].bytes`),
+  }));
+  const idempotency = snapshotRecords(root.idempotency, 'idempotency').map((raw, index) => ({
+    id: snapshotString(raw.id, `idempotency[${index}].id`),
+    digest: snapshotString(raw.digest, `idempotency[${index}].digest`),
+    result: raw.result,
+    applied: snapshotInteger(raw.applied, `idempotency[${index}].applied`),
+  }));
+  return {
+    formatVersion: 1,
+    lsn: snapshotInteger(root.lsn, 'lsn'),
+    governanceEpoch: snapshotInteger(root.governanceEpoch, 'governanceEpoch'),
+    tables,
+    views,
+    jobs,
+    tenants,
+    grants,
+    audit,
+    manifests,
+    ontologies,
+    usage,
+    idempotency,
+  };
+}
+
 export interface IdempotencyContext {
   readonly scope: string;
   readonly key: string;
@@ -378,7 +577,9 @@ function decodeCursor(cursor: string, what: string): Record<string, unknown> {
  */
 export class Engine {
   readonly #dataDir: string;
-  readonly #wal: WalWriter;
+  readonly #wal: EngineLog | null;
+  readonly #walFile: string | null;
+  readonly #staged: StagedCapture | null;
   readonly #limits: EngineLimits;
   readonly #tables = new Map<string, TableState>();
   readonly #views = new Map<string, StoredView>();
@@ -396,11 +597,20 @@ export class Engine {
   #lsn = 0;
   #governanceEpoch = 0;
 
-  private constructor(options: EngineOptions, epoch: string, wal: WalWriter, records: readonly WalRecord[]) {
+  private constructor(
+    options: EngineOptions,
+    epoch: string,
+    wal: EngineLog | null,
+    walFile: string | null,
+    records: readonly WalRecord[],
+    staged: StagedCapture | null,
+  ) {
     this.#dataDir = options.dataDir;
     this.#limits = options.limits;
     this.#epoch = epoch;
     this.#wal = wal;
+    this.#walFile = walFile;
+    this.#staged = staged;
     for (const record of records) {
       this.#replay(record);
     }
@@ -423,7 +633,49 @@ export class Engine {
     const walPath = join(options.dataDir, 'wal.log');
     const records = readWalFile(walPath);
     const wal = new WalWriter(walPath, options.fsync);
-    return new Engine(options, meta.epoch, wal, records);
+    return new Engine(options, meta.epoch, wal, walPath, records, null);
+  }
+
+  /**
+   * Create an in-memory replica state machine. It never writes a local WAL:
+   * state advances only through {@link applyCommitted} for records committed
+   * on the shared consensus log, and its snapshot embeds the whole table,
+   * item, view and tenancy data plane.
+   */
+  static openReplica(options: EngineReplicaOptions): Engine {
+    return new Engine(
+      { dataDir: '', fsync: false, limits: options.limits },
+      options.epoch ?? REPLICA_EPOCH,
+      null,
+      null,
+      [],
+      null,
+    );
+  }
+
+  /**
+   * Create a leader-side staging planner. Commits apply to memory exactly as
+   * on a single node but append their record to a capture buffer instead of a
+   * WAL file, so the cluster gateway can propose that record to the consensus
+   * log. Any failed proposal discards and re-restores the planner from the
+   * authoritative replica state.
+   */
+  static openStaging(options: EngineStagingOptions): Engine {
+    const staged: StagedCapture = { records: [] };
+    const log: EngineLog = {
+      append: (record) => {
+        staged.records.push(record);
+      },
+      close: () => undefined,
+    };
+    return new Engine(
+      { dataDir: '', fsync: false, limits: options.limits },
+      options.epoch ?? REPLICA_EPOCH,
+      log,
+      null,
+      [],
+      staged,
+    );
   }
 
   get lsn(): number {
@@ -463,11 +715,179 @@ export class Engine {
   }
 
   get walBytes(): number {
-    return statSync(this.#wal.filePath).size;
+    return this.#walFile === null ? 0 : statSync(this.#walFile).size;
   }
 
   close(): void {
-    this.#wal.close();
+    this.#wal?.close();
+  }
+
+  /**
+   * Apply one record committed on the shared consensus log to this replica.
+   * The record epoch and lsn contiguity are validated so every replica holds
+   * the same state machine prefix. Re-applying a record whose idempotency key
+   * is already recorded returns the stored outcome without mutating state.
+   */
+  applyCommitted(record: WalRecord): EngineCommittedOutcome {
+    if (record.epoch !== this.#epoch) {
+      throw new Error(`replica record epoch ${record.epoch} does not match replica epoch ${this.#epoch}`);
+    }
+    if (record.lsn !== this.#lsn + 1) {
+      throw new Error(`replica record lsn ${record.lsn} is not contiguous after ${this.#lsn}`);
+    }
+    const idem = record.idempotency;
+    if (idem !== undefined) {
+      const id = this.#idemId(idem);
+      const existing = this.#idempotency.get(id);
+      if (existing !== undefined) {
+        if (existing.digest !== idem.digest) {
+          throw new Error(`replica record idempotency key ${idem.key} conflicts with its recorded entry`);
+        }
+        this.#lsn = record.lsn;
+        return { duplicate: true, applied: existing.applied, result: existing.result };
+      }
+    }
+    for (const mutation of record.mutations) {
+      this.#applyMutation(mutation, record.lsn);
+    }
+    this.#lsn = record.lsn;
+    if (idem !== undefined) {
+      this.#idempotency.set(this.#idemId(idem), {
+        digest: idem.digest,
+        result: idem.result,
+        applied: record.lsn,
+      });
+    }
+    return { duplicate: false, applied: record.lsn, result: idem?.result ?? null };
+  }
+
+  /**
+   * Take the records captured by a staging planner since the last call. A
+   * write that needed no commit (for example deleting an absent item without
+   * an idempotency key) returns an empty list.
+   */
+  takeStagedRecords(): readonly WalRecord[] {
+    if (this.#staged === null) {
+      throw new NovaError('E_INTERNAL', 'engine is not a staging planner');
+    }
+    return this.#staged.records.splice(0, this.#staged.records.length);
+  }
+
+  /** Export the complete deterministic data plane for snapshots and tests. */
+  exportReplicaSnapshot(): EngineReplicaSnapshot {
+    return {
+      formatVersion: 1,
+      lsn: this.#lsn,
+      governanceEpoch: this.#governanceEpoch,
+      tables: [...this.#tables.values()].map((state) => ({
+        tenant: state.tenant,
+        definition: state.definition,
+        entries: [...state.entries.entries()].map(([id, entry]) => ({
+          id,
+          item: entry.item,
+          version: entry.version,
+          lsn: entry.lsn,
+        })),
+      })),
+      views: [...this.#views.values()].map((stored) => ({ tenant: stored.tenant, view: stored.view })),
+      jobs: [...this.#jobs.values()],
+      tenants: [...this.#tenants.values()].map((cell) => ({
+        record: cell.record,
+        admins: [...cell.admins],
+        roles: [...cell.roles.values()],
+        bindings: [...cell.bindings.values()],
+        quotas: [...cell.quotas.values()],
+      })),
+      grants: [...this.#grants.values()],
+      audit: [...this.#audit.entries()].map(([writer, entries]) => ({ writer, entries })),
+      manifests: [...this.#manifests.values()].map((stored) => ({
+        tenant: stored.tenant,
+        manifest: stored.manifest,
+      })),
+      ontologies: [...this.#ontologies.values()].map((stored) => ({
+        tenant: stored.tenant,
+        record: stored.record,
+      })),
+      usage: [...this.#usage.entries()].map(([tenant, usage]) => ({
+        tenant,
+        rows: usage.rows,
+        bytes: usage.bytes,
+      })),
+      idempotency: [...this.#idempotency.entries()].map(([id, entry]) => ({
+        id,
+        digest: entry.digest,
+        result: entry.result,
+        applied: entry.applied,
+      })),
+    };
+  }
+
+  /** Replace this engine state with a validated replica snapshot. */
+  restoreReplicaSnapshot(value: unknown): void {
+    const snapshot = structuredClone(decodeReplicaSnapshot(value));
+    this.#tables.clear();
+    for (const table of snapshot.tables) {
+      const entries = new Map<string, Entry>();
+      for (const entry of table.entries) {
+        entries.set(entry.id, { item: entry.item, version: entry.version, lsn: entry.lsn });
+      }
+      this.#tables.set(tenantKey(table.tenant, table.definition.name), {
+        tenant: table.tenant,
+        definition: table.definition,
+        entries,
+      });
+    }
+    this.#views.clear();
+    for (const view of snapshot.views) {
+      this.#views.set(tenantKey(view.tenant, view.view.name), { tenant: view.tenant, view: view.view });
+    }
+    this.#jobs.clear();
+    for (const job of snapshot.jobs) this.#jobs.set(job.jobId, job);
+    this.#tenants.clear();
+    for (const tenant of snapshot.tenants) {
+      this.#tenants.set(tenant.record.tenantId, {
+        record: tenant.record,
+        admins: new Set(tenant.admins),
+        roles: new Map(tenant.roles.map((role) => [role.roleId, role])),
+        bindings: new Map(tenant.bindings.map((binding) => [binding.bindingId, binding])),
+        quotas: new Map(tenant.quotas.map((quota) => [quota.scope, quota])),
+      });
+    }
+    this.#grants.clear();
+    for (const grant of snapshot.grants) this.#grants.set(grant.grantId, grant);
+    this.#audit.clear();
+    for (const chain of snapshot.audit) this.#audit.set(chain.writer, [...chain.entries]);
+    this.#manifests.clear();
+    for (const manifest of snapshot.manifests) {
+      this.#manifests.set(tenantKey(manifest.tenant, manifest.manifest.manifestId), {
+        tenant: manifest.tenant,
+        manifest: manifest.manifest,
+      });
+    }
+    this.#ontologies.clear();
+    for (const ontology of snapshot.ontologies) {
+      this.#ontologies.set(tenantKey(ontology.tenant, ontology.record.ruleSetId), {
+        tenant: ontology.tenant,
+        record: ontology.record,
+        triples: parseStoredTriples(ontology.record.triples),
+      });
+    }
+    this.#usage.clear();
+    for (const usage of snapshot.usage) {
+      this.#usage.set(usage.tenant, { rows: usage.rows, bytes: usage.bytes });
+    }
+    this.#idempotency.clear();
+    for (const entry of snapshot.idempotency) {
+      this.#idempotency.set(entry.id, {
+        digest: entry.digest,
+        result: entry.result,
+        applied: entry.applied,
+      });
+    }
+    this.#inflight.clear();
+    this.#lsn = snapshot.lsn;
+    this.#governanceEpoch = snapshot.governanceEpoch;
+    if (this.#staged !== null) this.#staged.records.length = 0;
   }
 
   createTable(
@@ -2609,6 +3029,9 @@ export class Engine {
     idem: IdempotencyContext | undefined,
     build: (lsn: number) => { mutations: readonly Mutation[]; result: T },
   ): OperationResult<T> {
+    if (this.#wal === null) {
+      throw new NovaError('E_INTERNAL', 'engine replica does not accept local commits');
+    }
     if (idem !== undefined) {
       const existing = this.#idempotency.get(this.#idemId(idem));
       if (existing !== undefined) {

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ClusterError, ClusterErrorCode } from '@agentix-e/db-cluster';
-import { NovaError } from '@agentix-e/novadb-node';
+import { Engine, NovaError, type EngineLimits } from '@agentix-e/novadb-node';
 import {
   ClusterConfigError,
   DEFAULT_RAFT_CONFIG,
@@ -15,6 +15,7 @@ import {
   mapRaftFailure,
   mapRole,
   parseFencingToken,
+  isKvLogEntry,
   parseRaftConfig,
   type RaftConfig,
   type RaftLogEntry,
@@ -25,10 +26,33 @@ import {
   decodeSnapshotPayload,
   emptyKvState,
   encodeSnapshotPayload,
+  replicaDigest,
   serializeKvState,
   stateDigest,
   type AppliedOutcome,
 } from '../src/state.ts';
+
+const SNAPSHOT_LIMITS: EngineLimits = {
+  maxItemBytes: 1024,
+  maxBatchItems: 10,
+  defaultPageSize: 10,
+  maxPageSize: 100,
+};
+
+function emptyEngineSnapshot() {
+  return Engine.openReplica({ limits: SNAPSHOT_LIMITS }).exportReplicaSnapshot();
+}
+
+function emptyReplicaDigest(): string {
+  return replicaDigest(emptyKvState(), emptyEngineSnapshot());
+}
+
+function emptyReplicaBytes(): number {
+  return (
+    Buffer.byteLength(serializeKvState(emptyKvState()), 'utf8') +
+    Buffer.byteLength(JSON.stringify(emptyEngineSnapshot()), 'utf8')
+  );
+}
 
 const TEST_CONFIG: Partial<RaftConfig> = {
   electionTimeoutMs: 150,
@@ -338,7 +362,7 @@ test('deterministic kv replica applies entries, snapshots, restores and bounds o
   assert.equal(await replica.getAppliedIndex(), 0);
   assert.deepEqual(replica.state(), emptyKvState());
   assert.equal(replica.value('missing'), null);
-  assert.equal(replica.digest(), stateDigest(emptyKvState()));
+  assert.equal(replica.digest(), emptyReplicaDigest());
   assert.equal(replica.cachedOutcome('missing'), undefined);
   assert.equal(replica.outcomeAt(1), undefined);
   assert.throws(
@@ -346,7 +370,7 @@ test('deterministic kv replica applies entries, snapshots, restores and bounds o
     (error: unknown) =>
       isNova('E_INTERNAL')(error) && (error as NovaError).context?.['groupId'] === '7',
   );
-  assert.equal(await replica.dataSize(), Buffer.byteLength(serializeKvState(emptyKvState()), 'utf8'));
+  assert.equal(await replica.dataSize(), emptyReplicaBytes());
 
   await replica.apply(
     applyEntry(1, 1, {
@@ -405,7 +429,11 @@ test('deterministic kv replica applies entries, snapshots, restores and bounds o
 
   await replica.apply(applyEntry(4, 2, { command: { op: 'NOOP' } }));
   assert.equal(replica.lastAppliedIndex(), 4);
-  assert.equal(await replica.dataSize(), Buffer.byteLength(serializeKvState(replica.state()), 'utf8'));
+  assert.equal(
+    await replica.dataSize(),
+    Buffer.byteLength(serializeKvState(replica.state()), 'utf8') +
+      Buffer.byteLength(JSON.stringify(replica.engine().exportReplicaSnapshot()), 'utf8'),
+  );
 
   const snapshot = await replica.snapshot(9);
   const decoded = decodeSnapshotPayload(snapshot);
@@ -414,7 +442,7 @@ test('deterministic kv replica applies entries, snapshots, restores and bounds o
   assert.deepEqual(decoded.state, replica.state());
 
   const restored = new KvReplica(7, undefined);
-  await restored.restore(encodeSnapshotPayload(replica.state(), 4));
+  await restored.restore(encodeSnapshotPayload(replica.state(), replica.engine().exportReplicaSnapshot(), 4));
   assert.equal(restored.lastAppliedIndex(), 4);
   assert.deepEqual(restored.state(), replica.state());
   assert.equal(restored.outcomeAt(1), undefined);
@@ -508,7 +536,7 @@ test('raft group rejects invalid construction and reports unstarted state', asyn
   assert.equal(group.leaseUntilMs, 0);
   assert.equal(group.localValue('missing'), null);
   assert.deepEqual(group.kvState(), emptyKvState());
-  assert.equal(group.stateDigest(), stateDigest(emptyKvState()));
+  assert.equal(group.stateDigest(), emptyReplicaDigest());
   assert.deepEqual(group.status(), {
     groupId: '1',
     nodeId: 'n1',
@@ -540,7 +568,7 @@ test('single-node raft group runs the full command, fencing, snapshot and restar
   const applied: Array<{ readonly index: number; readonly command: string }> = [];
   const handle = singleNode({
     onApplied: (entry) => {
-      applied.push({ index: entry.index, command: entry.command.op });
+      if (isKvLogEntry(entry)) applied.push({ index: entry.index, command: entry.command.op });
     },
   });
   const { group, dir } = handle;
@@ -562,8 +590,8 @@ test('single-node raft group runs the full command, fencing, snapshot and restar
     assert.equal(group.lastLogIndex, group.commitIndex);
 
     const initialSnapshot = await group.createSnapshot();
-    assert.equal(initialSnapshot.digest, stateDigest(emptyKvState()));
-    assert.equal(initialSnapshot.bytes, Buffer.byteLength(serializeKvState(emptyKvState()), 'utf8'));
+    assert.equal(initialSnapshot.digest, emptyReplicaDigest());
+    assert.equal(initialSnapshot.bytes, emptyReplicaBytes());
 
     const set = await group.propose(
       { op: 'SET', key: 'k', value: 'v' },
@@ -808,8 +836,8 @@ test('raft group snapshots unapplied state when no entry has been applied', asyn
   try {
     const snapshot = await group.createSnapshot();
     assert.equal(snapshot.appliedIndex, 0);
-    assert.equal(snapshot.digest, stateDigest(emptyKvState()));
-    assert.equal(snapshot.bytes, Buffer.byteLength(serializeKvState(emptyKvState()), 'utf8'));
+    assert.equal(snapshot.digest, emptyReplicaDigest());
+    assert.equal(snapshot.bytes, emptyReplicaBytes());
     assert.equal(group.snapshotIndex, 0);
   } finally {
     await group.stop();

@@ -18,7 +18,7 @@ import {
   parseStamp,
   valueDigest,
 } from '../src/index.ts';
-import type { AppliedOutcome, RaftLogEntry } from '@agentix-e/novadb-cluster';
+import type { AppliedOutcome, RaftKvLogEntry } from '@agentix-e/novadb-cluster';
 
 interface StubRequest {
   readonly path: string;
@@ -96,7 +96,7 @@ function stampAt(wall: number, logical = 0, node = 'home'): string {
   return hlcToKey(makeHLC(BigInt(wall), logical, node));
 }
 
-function entry(index: number, command: RaftLogEntry['command']): RaftLogEntry {
+function entry(index: number, command: RaftKvLogEntry['command']): RaftKvLogEntry {
   return { index, term: 1, command };
 }
 
@@ -470,14 +470,14 @@ test('writable runtime stamps local writes, tracks key watermarks and suppresses
   });
   const { runtime, dir, cleanup } = makeRuntime(stub.url);
   try {
-    const fedEntry: RaftLogEntry = {
+    const fedEntry: RaftKvLogEntry = {
       index: 1,
       term: 1,
       command: { op: 'SET', key: 'fed', value: 'x' },
       requestId: 'fed:home:1:1',
     };
     runtime.recordApplied('1', fedEntry, applied(1));
-    const repairEntry: RaftLogEntry = {
+    const repairEntry: RaftKvLogEntry = {
       index: 2,
       term: 1,
       command: { op: 'SET', key: 'fed', value: 'x' },

@@ -20,14 +20,18 @@ export type {
   ClusterRouteRegistrar,
 } from './extension.ts';
 export {
+  CLUSTER_ENGINE_LIMITS,
   ClusterConfigError,
   DEFAULT_RAFT_CONFIG,
   RaftGroup,
+  isKvLogEntry,
   parseFencingToken,
   parseRaftConfig,
   type RaftConfig,
   type RaftGroupOptions,
+  type RaftKvLogEntry,
   type RaftLogEntry,
+  type RaftResourceLogEntry,
 } from './raft.ts';
 export {
   ClusterStateError,
@@ -38,11 +42,14 @@ export {
   encodeSnapshotPayload,
   parseAppliedCommand,
   parseKvState,
+  parseReplicatedPayload,
+  replicaDigest,
   serializeKvState,
   stateDigest,
   type AppliedCommandPayload,
   type AppliedOutcome,
   type KvState,
+  type ReplicatedPayload,
   type SnapshotPayload,
   type StoredOutcome,
 } from './state.ts';

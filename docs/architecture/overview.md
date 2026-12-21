@@ -90,8 +90,13 @@ each group is driven by the base `RaftGroup`/`RaftAdapter` over a base `SqliteSt
 capture/install, while `ClusterRaftTransport` carries base Raft wire messages inside the
 NovaDB SCDB frames. NovaDB retains the deterministic KV state machine (`KvReplica`), the
 idempotent request ledger, command and fencing validation, the per-term election NOOP
-barrier, group routing and HTTP surface. Sharing the single-node table/item/view/tenancy
-commit chain is still open P0-2 debt recorded in
+barrier, group routing and HTTP surface. Each group replica also carries the single-node
+engine data plane (D-N8h): `KvReplica` embeds `Engine.openReplica`, engine records travel
+through the same Raft log, version-2 snapshot and replica digest as KV commands, and
+`RaftGroup.executeResource` stages typed table/item/view/job/tenancy operations on a
+leader-side `Engine.openStaging` planner and commits the captured records through the shared
+log. The cluster HTTP gateway still serves KV and control routes only; routing engine
+surfaces over HTTP is an open P1 protocol-surface item recorded in
 [design-conformance.md](design-conformance.md). A group is identified by a numeric id
 (`1..1024`); applications map keys to groups deterministically with the exported FNV-1a
 helper, while every cluster HTTP route names its group explicitly. Each process hosts every

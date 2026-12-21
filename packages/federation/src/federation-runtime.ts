@@ -64,7 +64,12 @@ import {
   type OutboxDeadLetter,
   type OutboxLinkState,
 } from './federation-store.ts';
-import type { AppliedOutcome, RaftLogEntry } from '@agentix-e/novadb-cluster';
+import {
+  isKvLogEntry,
+  type AppliedOutcome,
+  type RaftKvLogEntry,
+  type RaftLogEntry,
+} from '@agentix-e/novadb-cluster';
 import { FederationSecureTransport } from './secure-transport.ts';
 
 export interface FederationRuntimeOptions {
@@ -275,6 +280,9 @@ export class FederationRuntime {
    */
   recordApplied(groupId: string, entry: RaftLogEntry, outcome: AppliedOutcome): void {
     if (!this.#config.acceptLocalWrites || isFederationRequestId(entry.requestId)) return;
+    // Resource entries mutate the embedded single-node table data plane rather
+    // than federated KV keys; they never produce KV reference envelopes.
+    if (!isKvLogEntry(entry)) return;
     const stamp = this.#nextStamp();
     this.#recordLocalWatermark(groupId, entry, outcome, stamp);
     const envelope = createEntryEnvelope(this.#config.clusterId, groupId, entry, outcome, stamp);
@@ -304,7 +312,7 @@ export class FederationRuntime {
   /** Record the local winning watermark for a key mutated by a local entry. */
   #recordLocalWatermark(
     groupId: string,
-    entry: RaftLogEntry,
+    entry: RaftKvLogEntry,
     outcome: AppliedOutcome,
     stamp: string,
   ): void {

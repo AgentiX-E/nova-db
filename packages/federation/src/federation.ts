@@ -14,7 +14,7 @@ import type {
   FederationTopology,
   FederationWatermarkResult,
 } from '@agentix-e/novadb-specs';
-import type { AppliedOutcome, RaftLogEntry } from '@agentix-e/novadb-cluster';
+import { isKvLogEntry, type AppliedOutcome, type RaftLogEntry } from '@agentix-e/novadb-cluster';
 
 export const FEDERATION_PROTOCOL_VERSION = 1;
 export const FEDERATION_HEADER = 'x-novadb-federation';
@@ -419,6 +419,20 @@ export function createEntryEnvelope(
   outcome: AppliedOutcome,
   stamp: string,
 ): FederationEnvelope {
+  if (!isKvLogEntry(entry)) {
+    return sealEnvelope({
+      protocol: 1,
+      kind: 'entry',
+      origin: clusterId,
+      groupId,
+      version: entry.index,
+      term: entry.term,
+      stamp,
+      fencingToken: `${entry.term}:${entry.index}`,
+      op: 'NOOP',
+      key: '',
+    });
+  }
   const command = entry.command;
   let op: FederationEnvelope['op'] = 'NOOP';
   let key = '';

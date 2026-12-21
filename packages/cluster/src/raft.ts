@@ -13,7 +13,15 @@ import {
   type ProposedEntry,
   type RaftConfig as BaseRaftConfig,
 } from '@agentix-e/db-cluster';
-import { NovaError } from '@agentix-e/novadb-node';
+import {
+  Engine,
+  NovaError,
+  type EngineCommittedOutcome,
+  type EngineLimits,
+  type OperationResult,
+  type TenantMutationResult,
+  type WalRecord,
+} from '@agentix-e/novadb-node';
 import type {
   ClusterCommand,
   ClusterCommandResult,
@@ -28,11 +36,12 @@ import {
   decodeSnapshotPayload,
   emptyKvState,
   encodeSnapshotPayload,
-  parseAppliedCommand,
+  parseReplicatedPayload,
+  replicaDigest,
   serializeKvState,
-  stateDigest,
   type AppliedOutcome,
   type KvState,
+  type ReplicatedPayload,
   type StoredOutcome,
 } from './state.ts';
 import type { ClusterRaftTransport, RaftNodeIdentity } from './raft-transport.ts';
@@ -106,14 +115,38 @@ export function parseFencingToken(token: string): { readonly term: number; reado
   return { term, index };
 }
 
-export interface RaftLogEntry {
+/** One applied KV command entry observed by federation and test hooks. */
+export interface RaftKvLogEntry {
   readonly index: number;
   readonly term: number;
   readonly command: ClusterCommand;
   readonly requestId?: string;
 }
 
+/** One applied single-node engine record (table/item/view/tenancy) entry. */
+export interface RaftResourceLogEntry {
+  readonly index: number;
+  readonly term: number;
+  readonly resource: WalRecord;
+  readonly requestId?: string;
+}
+
+export type RaftLogEntry = RaftKvLogEntry | RaftResourceLogEntry;
+
+/** Narrow an applied group entry to a KV command entry. */
+export function isKvLogEntry(entry: RaftLogEntry): entry is RaftKvLogEntry {
+  return 'command' in entry;
+}
+
 const MAX_OUTCOME_HISTORY = 8192;
+
+/** Limits of the single-node data plane replica embedded in each group. */
+export const CLUSTER_ENGINE_LIMITS: EngineLimits = Object.freeze({
+  maxItemBytes: 262_144,
+  maxBatchItems: 1000,
+  defaultPageSize: 100,
+  maxPageSize: 1000,
+});
 
 /**
  * SQLite-backed group storage with a full commit sync per write.
@@ -136,17 +169,26 @@ const NOOP_OUTBOX: IOutboxWriter = {
   append: () => undefined,
 };
 
-/** Deterministic KV state machine applied by the base Raft runtime. */
+/**
+ * Deterministic group state machine applied by the base Raft runtime. It
+ * carries both the KV command state and the embedded single-node engine data
+ * plane, so table, item, view and tenancy records travel through the same
+ * consensus log, snapshot and digest as KV commands.
+ */
 export class KvReplica implements IShardReplica {
   readonly #shardId: number;
   readonly #onApplied: RaftGroupOptions['onApplied'];
+  readonly #engine: Engine;
   readonly #outcomes = new Map<number, AppliedOutcome>();
+  readonly #resourceOutcomes = new Map<number, EngineCommittedOutcome>();
   #state: KvState = emptyKvState();
   #applied = 0;
+  #engineRevision = 0;
 
   constructor(shardId: number, onApplied: RaftGroupOptions['onApplied']) {
     this.#shardId = shardId;
     this.#onApplied = onApplied;
+    this.#engine = Engine.openReplica({ limits: CLUSTER_ENGINE_LIMITS });
   }
 
   async apply(entry: ApplyEntry): Promise<void> {
@@ -157,8 +199,35 @@ export class KvReplica implements IShardReplica {
     } catch {
       throw new ClusterStateError('replicated command payload is not valid JSON');
     }
-    const payload = parseAppliedCommand(parsed);
-    const outcome = applyToState(this.#state, payload.command, entry.index, entry.term, payload.requestId);
+    const payload = parseReplicatedPayload(parsed);
+    let outcome: AppliedOutcome;
+    let logEntry: RaftLogEntry;
+    if (payload.kind === 'kv') {
+      outcome = applyToState(this.#state, payload.command, entry.index, entry.term, payload.requestId);
+      logEntry = {
+        index: entry.index,
+        term: entry.term,
+        command: payload.command,
+        ...(payload.requestId === undefined ? {} : { requestId: payload.requestId }),
+      };
+    } else {
+      const committed = this.#engine.applyCommitted(payload.record);
+      this.#engineRevision += 1;
+      outcome = {
+        ok: true,
+        value: null,
+        previous: null,
+        applied: entry.index,
+        term: entry.term,
+        duplicate: committed.duplicate,
+      };
+      this.#resourceOutcomes.set(entry.index, committed);
+      logEntry = {
+        index: entry.index,
+        term: entry.term,
+        resource: payload.record,
+      };
+    }
     this.#applied = Math.max(this.#applied, entry.index);
     this.#outcomes.set(entry.index, outcome);
     if (this.#outcomes.size > MAX_OUTCOME_HISTORY) {
@@ -166,13 +235,8 @@ export class KvReplica implements IShardReplica {
       // one entry and dropping the oldest restores the invariant.
       const oldest = this.#outcomes.keys().next().value as number;
       this.#outcomes.delete(oldest);
+      this.#resourceOutcomes.delete(oldest);
     }
-    const logEntry: RaftLogEntry = {
-      index: entry.index,
-      term: entry.term,
-      command: payload.command,
-      ...(payload.requestId === undefined ? {} : { requestId: payload.requestId }),
-    };
     this.#onApplied?.(logEntry, outcome);
   }
 
@@ -189,22 +253,42 @@ export class KvReplica implements IShardReplica {
   }
 
   async snapshot(boundaryIndex?: number): Promise<Buffer> {
-    return encodeSnapshotPayload(this.#state, boundaryIndex ?? this.#applied);
+    return encodeSnapshotPayload(
+      this.#state,
+      this.#engine.exportReplicaSnapshot(),
+      boundaryIndex ?? this.#applied,
+    );
   }
 
   async restore(data: Buffer): Promise<void> {
     const payload = decodeSnapshotPayload(data);
     this.#state = cloneKvState(payload.state);
+    this.#engine.restoreReplicaSnapshot(payload.engine);
+    this.#engineRevision += 1;
     this.#applied = payload.boundaryIndex;
     this.#outcomes.clear();
+    this.#resourceOutcomes.clear();
   }
 
   async dataSize(): Promise<number> {
-    return Buffer.byteLength(serializeKvState(this.#state), 'utf8');
+    return (
+      Buffer.byteLength(serializeKvState(this.#state), 'utf8') +
+      Buffer.byteLength(JSON.stringify(this.#engine.exportReplicaSnapshot()), 'utf8')
+    );
   }
 
   state(): KvState {
     return this.#state;
+  }
+
+  /** The embedded single-node engine replica holding the resource data plane. */
+  engine(): Engine {
+    return this.#engine;
+  }
+
+  /** Monotonic counter incremented on every applied or restored engine record. */
+  engineRevision(): number {
+    return this.#engineRevision;
   }
 
   value(key: string): string | null {
@@ -212,7 +296,7 @@ export class KvReplica implements IShardReplica {
   }
 
   digest(): string {
-    return stateDigest(this.#state);
+    return replicaDigest(this.#state, this.#engine.exportReplicaSnapshot());
   }
 
   cachedOutcome(requestId: string): StoredOutcome | undefined {
@@ -221,6 +305,21 @@ export class KvReplica implements IShardReplica {
 
   outcomeAt(index: number): AppliedOutcome | undefined {
     return this.#outcomes.get(index);
+  }
+
+  resourceOutcomeAt(index: number): EngineCommittedOutcome | undefined {
+    return this.#resourceOutcomes.get(index);
+  }
+
+  /** Return the resource outcome recorded at `index`, or fail loudly. */
+  requireResourceOutcome(index: number): EngineCommittedOutcome {
+    const outcome = this.#resourceOutcomes.get(index);
+    if (outcome === undefined) {
+      throw new NovaError('E_INTERNAL', `entry ${index} has no resource outcome`, {
+        groupId: String(this.#shardId),
+      });
+    }
+    return outcome;
   }
 
   /** Return the outcome recorded at `index`, or fail loudly when it is absent. */
@@ -303,7 +402,10 @@ export class RaftGroup {
   readonly #transport: ClusterRaftTransport;
   readonly #identity: RaftNodeIdentity;
   readonly #replica: KvReplica;
+  readonly #staging = Engine.openStaging({ limits: CLUSTER_ENGINE_LIMITS });
   readonly #guard = new FencingTokenGuard();
+  #stagingRevision = -1;
+  #resourceTail: Promise<void> = Promise.resolve();
   #base: BaseRaftGroup | null = null;
   #storage: SqliteStorage | null = null;
   #leaseUntil = 0;
@@ -542,6 +644,127 @@ export class RaftGroup {
     return this.#replica.value(key);
   }
 
+  /** Authoritative replica engine holding the table/item/view/tenancy plane. */
+  resourceEngine(): Engine {
+    return this.#replica.engine();
+  }
+
+  /**
+   * Run one single-node engine operation on the leader-side staging planner
+   * and propose every captured record to the shared group commit chain. The
+   * planner is resynchronised from the authoritative replica whenever its
+   * applied state diverges, including when another leader committed records.
+   * Calls are serialised so concurrent operations never reuse a record lsn.
+   */
+  async executeResource<T>(
+    operation: (planner: Engine) => OperationResult<T>,
+    timeoutMs: number,
+  ): Promise<{
+    readonly result: T;
+    readonly duplicate: boolean;
+    readonly lsn: number;
+    readonly index: number;
+  }>;
+  async executeResource(
+    operation: (planner: Engine) => TenantMutationResult,
+    timeoutMs: number,
+  ): Promise<{
+    readonly result: TenantMutationResult;
+    readonly duplicate: boolean;
+    readonly lsn: number;
+    readonly index: number;
+  }>;
+  async executeResource<T>(
+    operation: (planner: Engine) => OperationResult<T> | TenantMutationResult,
+    timeoutMs: number,
+  ): Promise<{
+    readonly result: T | TenantMutationResult;
+    readonly duplicate: boolean;
+    readonly lsn: number;
+    readonly index: number;
+  }> {
+    const run = this.#resourceTail.then(() => this.#executeResourceOnce(operation, timeoutMs));
+    this.#resourceTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  async #executeResourceOnce<T>(
+    operation: (planner: Engine) => OperationResult<T> | TenantMutationResult,
+    timeoutMs: number,
+  ): Promise<{
+    readonly result: T | TenantMutationResult;
+    readonly duplicate: boolean;
+    readonly lsn: number;
+    readonly index: number;
+  }> {
+    const base = this.#base;
+    if (base === null) {
+      throw new NovaError('E_NOT_LEADER', `cluster group ${this.groupId} is not started`, {
+        groupId: this.groupId,
+      });
+    }
+    await this.#awaitLeadership(base, timeoutMs);
+    this.#syncStaging();
+    const outcome = operation(this.#staging);
+    const records = this.#staging.takeStagedRecords();
+    let result: T | TenantMutationResult = 'result' in outcome ? outcome.result : outcome;
+    let duplicate = outcome.duplicate;
+    let lsn = 'applied' in outcome ? outcome.applied : this.#staging.lsn;
+    let index = this.appliedIndex;
+    for (const record of records) {
+      const position = await this.#proposeResourceRecord(base, record, timeoutMs);
+      const committed = this.#replica.requireResourceOutcome(position.index);
+      this.#guard.observe(mintFencingToken(position.term, position.index));
+      index = position.index;
+      lsn = committed.applied;
+      duplicate = committed.duplicate;
+    }
+    if (this.#staging.lsn === this.#replica.engine().lsn) {
+      this.#stagingRevision = this.#replica.engineRevision();
+    }
+    return { result, duplicate, lsn, index };
+  }
+
+  #syncStaging(): void {
+    const replica = this.#replica.engine();
+    const revision = this.#replica.engineRevision();
+    if (this.#staging.lsn !== replica.lsn || this.#stagingRevision !== revision) {
+      this.#staging.restoreReplicaSnapshot(replica.exportReplicaSnapshot());
+      this.#stagingRevision = revision;
+    }
+  }
+
+  async #proposeResourceRecord(
+    base: BaseRaftGroup,
+    record: WalRecord,
+    timeoutMs: number,
+  ): Promise<{ readonly index: number; readonly term: number }> {
+    const entry: ProposedEntry = {
+      msgId: `resource-${record.lsn}`,
+      command: 'exec',
+      type: 'exec',
+      data: JSON.stringify({ record }),
+    };
+    try {
+      const position = await this.#withTimeout(
+        base.proposeAt(entry),
+        timeoutMs,
+        `resource proposal for group ${this.groupId}`,
+      );
+      await this.#withTimeout(
+        base.waitForApplied(position.index, timeoutMs),
+        timeoutMs,
+        `apply of resource entry ${position.index}`,
+      );
+      return { index: position.index, term: position.term };
+    } catch (error) {
+      throw mapRaftFailure(error, this.groupId);
+    }
+  }
+
   async #awaitLeadership(base: BaseRaftGroup, timeoutMs: number): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
@@ -777,7 +1000,9 @@ export class RaftGroup {
     }
     const meta = await base.getRaftAdapter().requestSnapshot();
     return {
-      bytes: Buffer.byteLength(serializeKvState(this.#replica.state()), 'utf8'),
+      bytes:
+        Buffer.byteLength(serializeKvState(this.#replica.state()), 'utf8') +
+        Buffer.byteLength(JSON.stringify(this.#replica.engine().exportReplicaSnapshot()), 'utf8'),
       appliedIndex: meta?.lastIncludedIndex ?? this.#replica.lastAppliedIndex(),
       digest: this.#replica.digest(),
     };

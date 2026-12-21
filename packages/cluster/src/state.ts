@@ -1,7 +1,33 @@
 import type { ClusterCommand } from '@agentix-e/novadb-specs';
-import { chainDigest, canonicalJson } from '@agentix-e/novadb-node';
+import {
+  chainDigest,
+  canonicalJson,
+  decodeReplicaSnapshot,
+  type EngineReplicaSnapshot,
+  type WalRecord,
+} from '@agentix-e/novadb-node';
 
 const COMMAND_OPS: readonly string[] = ['SET', 'DELETE', 'CAS', 'NOOP'];
+
+const MUTATION_TYPES: readonly string[] = [
+  'CREATE_TABLE',
+  'PUT_ITEM',
+  'DELETE_ITEM',
+  'UPDATE_TABLE',
+  'PUT_VIEW',
+  'DELETE_VIEW',
+  'PUT_JOB',
+  'PUT_TENANT',
+  'PUT_ROLE',
+  'DELETE_ROLE',
+  'PUT_BINDING',
+  'DELETE_BINDING',
+  'PUT_QUOTA',
+  'APPEND_AUDIT',
+  'PUT_GRANT',
+  'PUT_MANIFEST',
+  'PUT_ONTOLOGY',
+];
 
 /** Raised when replicated cluster state or a snapshot payload is malformed. */
 export class ClusterStateError extends Error {
@@ -131,6 +157,66 @@ export function parseAppliedCommand(value: unknown): AppliedCommandPayload {
   };
 }
 
+/** Validate one replicated payload that carries a single-node engine record. */
+function parseResourcePayload(value: Record<string, unknown>): WalRecord {
+  const record = value.record;
+  if (!isRecord(record)) {
+    throw new ClusterStateError('replicated resource payload must carry a record object');
+  }
+  if (typeof record.lsn !== 'number' || !Number.isInteger(record.lsn) || record.lsn < 1) {
+    throw new ClusterStateError('replicated resource record requires a positive lsn');
+  }
+  if (!nonEmptyString(record.epoch)) {
+    throw new ClusterStateError('replicated resource record requires an epoch');
+  }
+  if (!Array.isArray(record.mutations)) {
+    throw new ClusterStateError('replicated resource record requires a mutations array');
+  }
+  for (const mutation of record.mutations) {
+    if (
+      !isRecord(mutation) ||
+      typeof mutation.type !== 'string' ||
+      !MUTATION_TYPES.includes(mutation.type)
+    ) {
+      throw new ClusterStateError('replicated resource record contains an unsupported mutation');
+    }
+  }
+  if (record.idempotency !== undefined) {
+    const idem = record.idempotency;
+    if (
+      !isRecord(idem) ||
+      !nonEmptyString(idem.scope) ||
+      !nonEmptyString(idem.key) ||
+      !nonEmptyString(idem.digest) ||
+      !isNonNegativeInteger(idem.applied) ||
+      !('result' in idem)
+    ) {
+      throw new ClusterStateError('replicated resource record idempotency is malformed');
+    }
+  }
+  return record as unknown as WalRecord;
+}
+
+/**
+ * Discriminated replicated payload: either a deterministic KV command or a
+ * single-node engine record (table, item, view and tenancy mutations) that
+ * travels through the same group log.
+ */
+export type ReplicatedPayload =
+  | { readonly kind: 'kv'; readonly command: ClusterCommand; readonly requestId?: string }
+  | { readonly kind: 'resource'; readonly record: WalRecord };
+
+/** Validate either replicated payload shape accepted by the group log. */
+export function parseReplicatedPayload(value: unknown): ReplicatedPayload {
+  if (!isRecord(value)) {
+    throw new ClusterStateError('replicated payload must be an object');
+  }
+  if ('record' in value) {
+    return { kind: 'resource', record: parseResourcePayload(value) };
+  }
+  return { kind: 'kv', ...parseAppliedCommand(value) };
+}
+
 /**
  * Apply one replicated command deterministically. The result is a pure
  * function of the current state, the command, the log position and the term,
@@ -188,22 +274,34 @@ export function applyToState(
 }
 
 export interface SnapshotPayload {
-  readonly formatVersion: 1;
+  readonly formatVersion: 2;
   readonly boundaryIndex: number;
   readonly state: KvState;
+  readonly engine: EngineReplicaSnapshot;
   readonly digest: string;
 }
 
+/** Digest of the combined KV and resource data plane of a group replica. */
+export function replicaDigest(state: KvState, engine: EngineReplicaSnapshot): string {
+  return chainDigest(canonicalJson({ engine, state }));
+}
+
 /** Serialize the deterministic state machine into a self-describing snapshot. */
-export function encodeSnapshotPayload(state: KvState, boundaryIndex: number): Buffer {
+export function encodeSnapshotPayload(
+  state: KvState,
+  engine: EngineReplicaSnapshot,
+  boundaryIndex: number,
+): Buffer {
   if (!isNonNegativeInteger(boundaryIndex)) {
     throw new ClusterStateError('snapshot boundaryIndex must be a non-negative integer');
   }
+  const normalizedEngine = JSON.parse(JSON.stringify(engine)) as EngineReplicaSnapshot;
   const payload: SnapshotPayload = {
-    formatVersion: 1,
+    formatVersion: 2,
     boundaryIndex,
     state: cloneKvState(state),
-    digest: stateDigest(state),
+    engine: normalizedEngine,
+    digest: replicaDigest(state, normalizedEngine),
   };
   return Buffer.from(JSON.stringify(payload), 'utf8');
 }
@@ -217,14 +315,20 @@ export function decodeSnapshotPayload(data: Buffer): SnapshotPayload {
     throw new ClusterStateError('cluster snapshot is not valid JSON');
   }
   if (!isRecord(parsed)) throw new ClusterStateError('cluster snapshot must be an object');
-  if (parsed.formatVersion !== 1) throw new ClusterStateError('unsupported cluster snapshot format');
+  if (parsed.formatVersion !== 2) throw new ClusterStateError('unsupported cluster snapshot format');
   if (!isNonNegativeInteger(parsed.boundaryIndex)) {
     throw new ClusterStateError('cluster snapshot boundaryIndex is malformed');
   }
   if (typeof parsed.digest !== 'string') throw new ClusterStateError('cluster snapshot digest is malformed');
   const state = parseKvState(parsed.state);
-  if (stateDigest(state) !== parsed.digest) {
+  let engine: EngineReplicaSnapshot;
+  try {
+    engine = decodeReplicaSnapshot(parsed.engine);
+  } catch {
+    throw new ClusterStateError('cluster snapshot engine state is malformed');
+  }
+  if (replicaDigest(state, engine) !== parsed.digest) {
     throw new ClusterStateError('cluster snapshot digest does not match its state');
   }
-  return { formatVersion: 1, boundaryIndex: parsed.boundaryIndex, state, digest: parsed.digest };
+  return { formatVersion: 2, boundaryIndex: parsed.boundaryIndex, state, engine, digest: parsed.digest };
 }

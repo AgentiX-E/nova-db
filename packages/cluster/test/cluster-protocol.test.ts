@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { crc32 } from '@agentix-e/novadb-node';
+import { Engine, crc32, type EngineLimits } from '@agentix-e/novadb-node';
 import { crc32 as upstreamCrc32 } from '@agentix-e/db-cluster';
 import {
   CLUSTER_FRAME_HEADER_BYTES,
@@ -24,9 +24,22 @@ import {
   encodeSnapshotPayload,
   parseAppliedCommand,
   parseKvState,
+  parseReplicatedPayload,
+  replicaDigest,
   serializeKvState,
   stateDigest,
 } from '../src/state.ts';
+
+const SNAPSHOT_LIMITS: EngineLimits = {
+  maxItemBytes: 1024,
+  maxBatchItems: 10,
+  defaultPageSize: 10,
+  maxPageSize: 100,
+};
+
+function emptyEngineSnapshot() {
+  return Engine.openReplica({ limits: SNAPSHOT_LIMITS }).exportReplicaSnapshot();
+}
 
 interface RawFrameOptions {
   readonly crc?: number;
@@ -422,14 +435,16 @@ test('kv state and snapshot payload parsers reject every malformed field', () =>
 
   const state = emptyKvState();
   applyToState(state, { op: 'SET', key: 'k', value: 'v' }, 1, 1, 'r1');
-  const encoded = encodeSnapshotPayload(state, 4);
+  const engine = emptyEngineSnapshot();
+  const encoded = encodeSnapshotPayload(state, engine, 4);
   const decoded = decodeSnapshotPayload(encoded);
-  assert.equal(decoded.formatVersion, 1);
+  assert.equal(decoded.formatVersion, 2);
   assert.equal(decoded.boundaryIndex, 4);
-  assert.equal(decoded.digest, stateDigest(state));
+  assert.equal(decoded.digest, replicaDigest(state, engine));
   assert.deepEqual(decoded.state, state);
+  assert.deepEqual(decoded.engine, engine);
   assert.throws(
-    () => encodeSnapshotPayload(state, -1),
+    () => encodeSnapshotPayload(state, engine, -1),
     (error: unknown) => error instanceof ClusterStateError && /boundaryIndex/.test(error.message),
   );
   assert.throws(
@@ -437,17 +452,25 @@ test('kv state and snapshot payload parsers reject every malformed field', () =>
     (error: unknown) => error instanceof ClusterStateError && /not valid JSON/.test(error.message),
   );
   const snapshot = {
-    formatVersion: 1,
+    formatVersion: 2,
     boundaryIndex: 4,
     state,
-    digest: stateDigest(state),
+    engine,
+    digest: replicaDigest(state, engine),
   };
+  assert.deepEqual(
+    decodeSnapshotPayload(Buffer.from(JSON.stringify(snapshot), 'utf8')).engine,
+    engine,
+  );
   const malformed: unknown[] = [
     null,
-    { ...snapshot, formatVersion: 2 },
+    { ...snapshot, formatVersion: 1 },
+    { ...snapshot, formatVersion: 3 },
     { ...snapshot, boundaryIndex: -1 },
     { ...snapshot, digest: 5 },
     { ...snapshot, state: { kv: { a: 1 }, requests: {} } },
+    { ...snapshot, engine: null },
+    { ...snapshot, engine: { ...engine, formatVersion: 2 } },
     { ...snapshot, digest: 'deadbeef' },
   ];
   for (const value of malformed) {
@@ -455,5 +478,51 @@ test('kv state and snapshot payload parsers reject every malformed field', () =>
       () => decodeSnapshotPayload(Buffer.from(JSON.stringify(value), 'utf8')),
       ClusterStateError,
     );
+  }
+});
+
+test('replicated payload parser accepts kv and engine record shapes and rejects malformed records', () => {
+  assert.deepEqual(parseReplicatedPayload({ command: { op: 'NOOP' } }), {
+    kind: 'kv',
+    command: { op: 'NOOP' },
+  });
+  const record = {
+    lsn: 1,
+    epoch: 'replicated',
+    mutations: [{ type: 'CREATE_TABLE', tenant: 'default', table: { name: 't' } }],
+    idempotency: { scope: 's', key: 'k', digest: 'd', result: { ok: true }, applied: 1 },
+  };
+  assert.deepEqual(parseReplicatedPayload({ record }), {
+    kind: 'resource',
+    record,
+  });
+  const minimal = { lsn: 2, epoch: 'replicated', mutations: [] };
+  assert.deepEqual(parseReplicatedPayload({ record: minimal }), {
+    kind: 'resource',
+    record: minimal,
+  });
+  assert.throws(() => parseReplicatedPayload(null), ClusterStateError);
+  assert.throws(() => parseReplicatedPayload([]), ClusterStateError);
+  const bad: unknown[] = [
+    { record: null },
+    { record: [] },
+    { record: { ...minimal, lsn: 0 } },
+    { record: { ...minimal, lsn: 1.5 } },
+    { record: { ...minimal, lsn: '1' } },
+    { record: { ...minimal, epoch: '' } },
+    { record: { ...minimal, epoch: 5 } },
+    { record: { ...minimal, mutations: null } },
+    { record: { ...minimal, mutations: [null] } },
+    { record: { ...minimal, mutations: [{ type: 'NOPE' }] } },
+    { record: { ...minimal, mutations: [{ type: 5 }] } },
+    { record: { ...minimal, idempotency: null } },
+    { record: { ...minimal, idempotency: { scope: '', key: 'k', digest: 'd', result: null, applied: 1 } } },
+    { record: { ...minimal, idempotency: { scope: 's', key: '', digest: 'd', result: null, applied: 1 } } },
+    { record: { ...minimal, idempotency: { scope: 's', key: 'k', digest: '', result: null, applied: 1 } } },
+    { record: { ...minimal, idempotency: { scope: 's', key: 'k', digest: 'd', result: null, applied: -1 } } },
+    { record: { ...minimal, idempotency: { scope: 's', key: 'k', digest: 'd', applied: 1 } } },
+  ];
+  for (const value of bad) {
+    assert.throws(() => parseReplicatedPayload(value), ClusterStateError);
   }
 });

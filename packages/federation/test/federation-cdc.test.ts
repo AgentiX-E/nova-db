@@ -11,6 +11,7 @@ import {
   type AppliedOutcome,
   type ClusterNodeConfig,
   type RaftConfig,
+  type RaftKvLogEntry,
   type RaftLogEntry,
 } from '@agentix-e/novadb-cluster';
 import {
@@ -52,7 +53,7 @@ function applied(index: number, ok = true): AppliedOutcome {
 function envEntry(
   origin: string,
   index: number,
-  command: RaftLogEntry['command'],
+  command: RaftKvLogEntry['command'],
   stamp: string,
 ): FederationEnvelope {
   return createEntryEnvelope(origin, '1', { index, term: 1, command }, applied(index), stamp);
@@ -66,7 +67,7 @@ interface Harness {
   readonly runtime: FederationRuntime;
   readonly proposed: Array<{
     readonly groupId: string;
-    readonly command: RaftLogEntry['command'];
+    readonly command: RaftKvLogEntry['command'];
     readonly requestId: string | undefined;
   }>;
   readonly kv: Record<string, string>;
@@ -480,6 +481,34 @@ test('cluster node serves the persisted CDC watermark ledger over the federation
     });
   } finally {
     await node.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resource log entries stay out of KV federation envelopes and outbox links', () => {
+  const dir = tempDir('novadb-fed-resource-');
+  try {
+    const harness = makeRuntime(dir);
+    const resourceEntry: RaftLogEntry = {
+      index: 4,
+      term: 1,
+      resource: { lsn: 1, epoch: 'replicated', mutations: [] },
+    };
+    const envelope = createEntryEnvelope('home', '1', resourceEntry, applied(4), stampAt(2000));
+    assert.equal(envelope.op, 'NOOP');
+    assert.equal(envelope.key, '');
+    assert.equal(envelope.version, 4);
+    assert.equal(envelope.fencingToken, '1:4');
+    harness.runtime.recordApplied('1', resourceEntry, applied(4));
+    assert.equal(harness.runtime.status().peers[0]?.pending, 0);
+    assert.equal(harness.runtime.status().cdc.tracked, 0);
+    harness.runtime.recordApplied(
+      '1',
+      { index: 5, term: 1, command: { op: 'SET', key: 'k', value: 'v' } },
+      applied(5),
+    );
+    assert.equal(harness.runtime.status().peers[0]?.pending, 1);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

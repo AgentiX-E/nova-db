@@ -60,6 +60,7 @@ import {
   type AppliedOutcome,
   type ClusterNodeConfig,
   type RaftConfig,
+  type RaftKvLogEntry,
   type RaftLogEntry,
 } from '@agentix-e/novadb-cluster';
 
@@ -110,14 +111,14 @@ function stampAt(wall: number, logical = 0, node = 'home'): string {
 }
 
 function entryEnvelope(
-  op: RaftLogEntry['command']['op'],
+  op: RaftKvLogEntry['command']['op'],
   index: number,
   term: number,
   key: string,
   value = 'v',
   stamp = stampAt(1000 + index),
 ): FederationEnvelope {
-  const command: RaftLogEntry['command'] =
+  const command: RaftKvLogEntry['command'] =
     op === 'SET'
       ? { op: 'SET', key, value }
       : op === 'DELETE'

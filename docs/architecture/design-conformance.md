@@ -289,17 +289,78 @@ npm-installed `@agentix-e/db-federation@3.0.0` HLC primitives:
   dimensions (51 at 100 percent), lint clean across 143 modules, and the documentation gate.
   Cost is CNY 0.
 
+## D-N8h corrections (shared commit chain for the engine data plane)
+
+- **Engine replica, staging planner and deterministic snapshot.** `Engine`
+  (`packages/node/src/store/engine.ts`) gains three construction surfaces: `Engine.open`
+  (the unchanged file-backed WAL path), `Engine.openReplica({limits, epoch?})` (an in-memory
+  replica state machine with no WAL that advances only through `applyCommitted(record)` and
+  refuses local commits with `E_INTERNAL`), and `Engine.openStaging({limits, epoch?})` (a
+  leader-side planner that validates and applies writes in memory while capturing every
+  committed record in order instead of writing a WAL). `applyCommitted` validates the record
+  epoch and contiguous lsn, folds a replayed record whose idempotency key already exists
+  (same digest returns the stored outcome as `duplicate`, another digest throws), applies
+  the mutations and updates the idempotency ledger. `exportReplicaSnapshot`,
+  `restoreReplicaSnapshot` and `decodeReplicaSnapshot` serialize and strictly validate the
+  complete deterministic data plane (tables and items with versions/lsns, views, jobs,
+  tenants with admins/roles/bindings/quotas, support grants, audit chains, manifests,
+  ontologies, usage, the idempotency ledger, lsn and governance epoch).
+- **Consensus log, snapshot and digest share the engine.** `KvReplica`
+  (`packages/cluster/src/raft.ts`) embeds `Engine.openReplica` and accepts two replicated
+  payload shapes through `parseReplicatedPayload` (`packages/cluster/src/state.ts`): the
+  existing `{command, requestId?}` KV command and a new `{record}` engine record validated
+  for lsn, epoch, mutation type and idempotency shape. Engine records are applied with
+  `applyCommitted`, recorded per log index as resource outcomes, and reported to
+  `onApplied` through the discriminated `RaftLogEntry` union (`RaftKvLogEntry |
+  RaftResourceLogEntry`). Group snapshots bump to `formatVersion: 2` and carry both `state`
+  and `engine`, with the digest computed over the pair (`replicaDigest`); data size, digest
+  and restore cover both planes. Federation ignores resource entries when minting KV
+  reference envelopes and watermarks.
+- **Leader execution through the same commit chain.** `RaftGroup.executeResource` runs a
+  typed single-node engine operation (`OperationResult<T>` or `TenantMutationResult`) on a
+  leader-side `Engine.openStaging` planner, resynchronises the planner from the
+  authoritative replica whenever its applied state diverges, proposes each captured record
+  with `{record}` data through the base Raft group, waits for application, records the
+  fencing token and returns `{result, duplicate, lsn, index}`. `RaftGroup.resourceEngine()`
+  exposes the locally applied replica engine for reads. Operations are serialised so
+  concurrent calls never reuse a record lsn.
+- **Design bugs found and fixed during implementation.** Concurrent `executeResource`
+  calls could interleave around `await` and stage the same lsn with different mutations
+  while reusing the same `resource-<lsn>` proposal id; calls are now serialised through a
+  leader queue. Comparing only the staging lsn was also insufficient after a leader switch:
+  a stale planner could hold the same lsn as a replica that applied a different committed
+  record, so the planner would silently diverge; `KvReplica` now exposes a monotonic
+  `engineRevision()` incremented on every engine apply/restore and the planner restores
+  whenever either lsn or revision differs. The new discriminated log-entry union required
+  existing federation callers and tests to narrow KV entries explicitly.
+- **Evidence.** `packages/node/test/engine-replica.test.ts` proves a replica engine rebuilt
+  from the single-node WAL is snapshot-identical to the single-node engine and applies
+  subsequent records identically, that staging captures one bounded record per write and
+  suppresses duplicates/no-ops, that local commits and invalid records are refused, and
+  that malformed snapshots are rejected for every field family.
+  `packages/cluster/test/cluster-resource.test.ts` proves table, item (with idempotency),
+  view and tenant writes commit through the shared single-node group log with contiguous
+  record lsns, concurrent operations serialise, a snapshot/restart restores the engine data
+  plane with an identical digest, three-node followers converge through resource entries
+  and a new leader continues from the converged engine state; `cluster-protocol.test.ts`
+  covers snapshot v2 and replicated payload validation and `federation-cdc.test.ts` proves
+  resource entries stay out of KV envelopes. Verified by 400 real tests, 63 source files at
+  or above 95 percent in all four coverage dimensions (51 at 100 percent), lint clean
+  across 145 modules, and the documentation gate. Cost is CNY 0.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
    base packages are npm dependencies with real runtime imports, node no longer exports the
    upper runtimes, and the one-way chain is enforced by tests.
-2. **P0 cluster runtime replacement — runtime DONE (D-N8c); single-node commit-chain
-   unification OPEN.** Consensus, storage, transport bridging, snapshots and fencing now run
-   on `@agentix-e/db-cluster@3.0.0` primitives. The remaining half of P0-2 is connecting
-   consensus groups to the same committed-log data plane (table/item/view/tenancy engine)
-   used by `@agentix-e/novadb-node`; until that lands, cluster groups serve a separate
-   deterministic KV state machine.
+2. **P0 cluster runtime replacement and shared commit chain — DONE (D-N8c and D-N8h).**
+   Consensus, storage, transport bridging, snapshots and fencing run on
+   `@agentix-e/db-cluster@3.0.0` primitives, and consensus groups now embed the same
+   deterministic table, item, view, job and tenancy engine data plane used by
+   `@agentix-e/novadb-node`: engine records travel through the group Raft log, snapshots and
+   replica digest alongside KV commands. Exposing the cluster HTTP gateway routes for those
+   engine surfaces is tracked in the P1 protocol-surface item below, not as a commit-chain
+   gap.
 3. **P0 federation contract replacement — DONE (D-N8d, D-N8e, D-N8f and D-N8g).**
    Symmetric `active-active`/`primary-standby` topologies, HLC stamps and restorable HLC
    clock, immutable reference envelopes, dual deduplication on `(origin, group, lsn)`
