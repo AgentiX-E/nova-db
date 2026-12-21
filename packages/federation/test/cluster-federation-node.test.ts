@@ -499,6 +499,7 @@ test('home replicates committed entries to a read-only mirror and converges with
       topology: 'primary-standby',
       acceptLocalWrites: false,
       peers: [],
+      subscriptions: [],
     });
 
     assertProblem(
@@ -1882,5 +1883,146 @@ test('a fresh inbox after a committed entry dedups through command idempotency',
   } finally {
     await node?.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('read-only standby subscribes to primary watermarks and reports replication lag', async () => {
+  const standbyDir = tempDir('novadb-fed-standby-');
+  const primaryDir = tempDir('novadb-fed-primary-');
+  const standbyFed = 'standby-fed-secret';
+  const primaryFed = 'primary-fed-secret';
+  const standbyPort = await freePort();
+  const primaryPort = await freePort();
+  const standbyUrl = `http://127.0.0.1:${standbyPort}`;
+  const primaryUrl = `http://127.0.0.1:${primaryPort}`;
+  const standby = createNode({
+    nodeId: 's1',
+    host: '127.0.0.1',
+    raftPort: 0,
+    httpPort: standbyPort,
+    peers: [],
+    groups: 1,
+    dataDir: standbyDir,
+    raft: FAST_RAFT,
+    operationTimeoutMs: 400,
+    authToken: 'standby-node-secret',
+    federation: {
+      clusterId: 'm1',
+      authToken: standbyFed,
+      topology: 'primary-standby',
+      acceptLocalWrites: false,
+      peers: [{ clusterId: 'home', url: primaryUrl, authToken: primaryFed }],
+      allow: ['home'],
+      buckets: 2,
+      dispatchIntervalMs: 20,
+      antiEntropyIntervalMs: 600000,
+    },
+  });
+  const standbyAddress = await standby.start();
+  const primary = createNode({
+    nodeId: 'h1',
+    host: '127.0.0.1',
+    raftPort: 0,
+    httpPort: primaryPort,
+    peers: [],
+    groups: 1,
+    dataDir: primaryDir,
+    raft: FAST_RAFT,
+    operationTimeoutMs: 400,
+    authToken: 'primary-node-secret',
+    federation: {
+      clusterId: 'home',
+      authToken: primaryFed,
+      topology: 'primary-standby',
+      acceptLocalWrites: true,
+      peers: [{ clusterId: 'm1', url: standbyUrl, authToken: standbyFed }],
+      buckets: 2,
+      batchSize: 4,
+      dispatchIntervalMs: 600000,
+      antiEntropyIntervalMs: 600000,
+    },
+  });
+  const primaryAddress = await primary.start();
+  try {
+    await waitForLeaders(standby, standbyAddress.httpPort, 1, 'standby-node-secret');
+    await waitForLeaders(primary, primaryAddress.httpPort, 1, 'primary-node-secret');
+    assert.equal(
+      (
+        await http(primaryAddress.httpPort, 'POST', '/kv/1', {
+          headers: { authorization: 'Bearer primary-node-secret' },
+          body: { op: 'SET', key: 'alpha', value: 'one' },
+        })
+      ).status,
+      200,
+    );
+    await waitFor(async () => {
+      const reply = await http(standbyAddress.httpPort, 'GET', '/federation/status', {
+        headers: fedHeaders(standbyFed),
+      });
+      if (reply.status !== 200) return false;
+      const results = resultOf(reply);
+      const subscriptions = results['subscriptions'] as Array<Record<string, unknown>>;
+      const subscription = subscriptions[0];
+      return (
+        subscription !== undefined &&
+        Number(subscription['remoteApplied']) >= 2 &&
+        subscription['lastError'] === null &&
+        subscription['lag'] ===
+          Math.max(0, Number(subscription['remoteApplied']) - Number(subscription['localApplied']))
+      );
+    });
+    const statusReply = await http(standbyAddress.httpPort, 'GET', '/federation/status', {
+      headers: fedHeaders(standbyFed),
+    });
+    assert.equal(statusReply.status, 200);
+    const statusResults = resultOf(statusReply);
+    assert.deepEqual(statusResults['peers'], []);
+    const subscription = (statusResults['subscriptions'] as Array<Record<string, unknown>>)[0];
+    assert.equal(subscription?.['clusterId'], 'home');
+    assert.equal(subscription?.['url'], primaryUrl);
+    assert.ok(Number(subscription?.['rounds']) >= 1);
+
+    const rejected = await http(standbyAddress.httpPort, 'POST', '/kv/1', {
+      headers: { authorization: 'Bearer standby-node-secret' },
+      body: { op: 'SET', key: 'local', value: 'nope' },
+    });
+    assertProblem(rejected, 'E_FEDERATION_READ_ONLY', 409);
+
+    assert.equal(
+      (
+        await http(primaryAddress.httpPort, 'POST', '/federation/sync', {
+          headers: fedHeaders(primaryFed),
+          body: {},
+        })
+      ).status,
+      200,
+    );
+    await waitFor(async () => {
+      const reply = await http(standbyAddress.httpPort, 'GET', '/federation/status', {
+        headers: fedHeaders(standbyFed),
+      });
+      if (reply.status !== 200) return false;
+      const subscriptions = resultOf(reply)['subscriptions'] as Array<Record<string, unknown>>;
+      const state = subscriptions[0];
+      return (
+        state !== undefined &&
+        Number(state['rounds']) >= 2 &&
+        state['lastError'] === null &&
+        Number(state['remoteApplied']) >= 2 &&
+        state['lag'] === 0
+      );
+    });
+    const afterSync = await http(standbyAddress.httpPort, 'GET', '/federation/status', {
+      headers: fedHeaders(standbyFed),
+    });
+    const afterSyncState = (resultOf(afterSync)['subscriptions'] as Array<Record<string, unknown>>)[0];
+    assert.equal(afterSyncState?.['lastError'], null);
+    assert.equal(afterSyncState?.['lag'], 0);
+    assert.equal(afterSyncState?.['localApplied'], afterSyncState?.['remoteApplied']);
+  } finally {
+    await primary.close();
+    await standby.close();
+    rmSync(primaryDir, { recursive: true, force: true });
+    rmSync(standbyDir, { recursive: true, force: true });
   }
 });

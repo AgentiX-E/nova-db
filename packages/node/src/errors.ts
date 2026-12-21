@@ -60,6 +60,7 @@ export type NovaErrorCode =
   | 'E_FEDERATION_UNAVAILABLE'
   | 'E_FEDERATION_BAD_RESPONSE'
   | 'E_FEDERATION_BUCKET_MISMATCH'
+  | 'FANOUT_SUM_REJECTED'
   | 'SPARQL_PARSE_ERROR'
   | 'SPARQL_OFFSET_FORBIDDEN'
   | 'SPARQL_PATH_BUDGET_EXCEEDED'
@@ -286,6 +287,11 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_FEDERATION_BUCKET_MISMATCH: {
     status: 409,
     title: 'Federation bucket counts differ between peers',
+    retryable: false,
+  },
+  FANOUT_SUM_REJECTED: {
+    status: 422,
+    title: 'Cross-DC fan-out SUM is rejected',
     retryable: false,
   },
   SPARQL_PARSE_ERROR: { status: 422, title: 'SPARQL_PARSE_ERROR', retryable: false },

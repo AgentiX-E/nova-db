@@ -15,7 +15,9 @@ import type {
   FederationPeerStatus,
   FederationPeerSyncSummary,
   FederationStatus,
+  FederationSubscriptionStatus,
   FederationSyncSummary,
+  FederationWatermarkResult,
 } from '@agentix-e/novadb-specs';
 import {
   FEDERATION_HEADER,
@@ -38,6 +40,7 @@ import {
   parseEnvelope,
   parseIngestResult,
   parseStamp,
+  parseWatermarkResult,
   positionKey,
   pruneQuotaWindow,
   remoteStatusError,
@@ -120,6 +123,16 @@ export class FederationRuntime {
   readonly #dump: FederationRuntimeOptions['dump'];
   readonly #outbox = new Map<string, OutboxLinkState>();
   readonly #outboxStores = new Map<string, FederationOutboxStore>();
+  readonly #subscriptions = new Map<
+    string,
+    {
+      readonly rounds: number;
+      readonly remoteApplied: number | null;
+      readonly localApplied: number;
+      readonly lag: number | null;
+      readonly lastError: string | null;
+    }
+  >();
   readonly #inboxStore: FederationInboxStore;
   readonly #inbox: InboxState;
   readonly #clock: HLC;
@@ -135,10 +148,12 @@ export class FederationRuntime {
     this.#propose = options.propose;
     this.#dump = options.dump;
     const federationDir = join(options.dataDir, 'federation');
-    for (const peer of this.#config.peers) {
-      const store = new FederationOutboxStore(federationDir, peer.clusterId);
-      this.#outboxStores.set(peer.clusterId, store);
-      this.#outbox.set(peer.clusterId, store.load());
+    if (this.#config.acceptLocalWrites) {
+      for (const peer of this.#config.peers) {
+        const store = new FederationOutboxStore(federationDir, peer.clusterId);
+        this.#outboxStores.set(peer.clusterId, store);
+        this.#outbox.set(peer.clusterId, store.load());
+      }
     }
     this.#inboxStore = new FederationInboxStore(federationDir);
     this.#inbox = this.#inboxStore.load();
@@ -149,9 +164,20 @@ export class FederationRuntime {
         : new HLC(this.#config.clusterId, persisted.wallTime, persisted.logical);
   }
 
-  /** Start the outbound dispatch and anti-entropy timers on a writable cluster. */
+  /**
+   * Start outbound timers: dispatch and anti-entropy on a writable cluster,
+   * or watermark subscription polling on a read-only standby.
+   */
   start(): void {
-    if (!this.#config.acceptLocalWrites) return;
+    if (!this.#config.acceptLocalWrites) {
+      if (this.#config.peers.length === 0) return;
+      const subscription = setInterval(() => {
+        this.#runInBackground(() => this.refreshSubscriptions());
+      }, this.#config.dispatchIntervalMs);
+      subscription.unref();
+      this.#timers.push(subscription);
+      return;
+    }
     const dispatch = setInterval(() => {
       this.#runInBackground(() => this.dispatchAll());
     }, this.#config.dispatchIntervalMs);
@@ -275,20 +301,22 @@ export class FederationRuntime {
   }
 
   status(): FederationStatus {
-    const peers: FederationPeerStatus[] = this.#config.peers.map((peer) => {
-      const state = this.#outbox.get(peer.clusterId) as OutboxLinkState;
-      return {
-        clusterId: peer.clusterId,
-        url: peer.url,
-        pending: state.pending.length,
-        deadLetters: state.deadLetters.length,
-        delivered: state.delivered,
-        duplicates: state.duplicates,
-        repaired: state.repaired,
-        rounds: state.rounds,
-        lastError: state.lastError,
-      };
-    });
+    const peers: FederationPeerStatus[] = this.#config.acceptLocalWrites
+      ? this.#config.peers.map((peer) => {
+          const state = this.#outbox.get(peer.clusterId) as OutboxLinkState;
+          return {
+            clusterId: peer.clusterId,
+            url: peer.url,
+            pending: state.pending.length,
+            deadLetters: state.deadLetters.length,
+            delivered: state.delivered,
+            duplicates: state.duplicates,
+            repaired: state.repaired,
+            rounds: state.rounds,
+            lastError: state.lastError,
+          };
+        })
+      : [];
     return {
       clusterId: this.#config.clusterId,
       topology: this.#config.topology,
@@ -303,7 +331,112 @@ export class FederationRuntime {
         duplicates: this.#inbox.duplicates,
         stale: this.#inbox.stale,
       },
+      subscriptions: this.#subscriptionStatuses(),
     };
+  }
+
+  /** Publish this node's commit watermark to allowed federation origins. */
+  watermark(body: unknown): FederationWatermarkResult {
+    const record = expectBody(body, ['origin'], 'watermark');
+    const origin = record.origin;
+    if (!isFederationId(origin)) throw protocolError('watermark.origin is malformed');
+    this.#admitOrigin(origin);
+    this.#consumeQuota(origin);
+    const clock = this.#inbox.clock ?? hlcToKey(makeHLC(0n, 0, this.#config.clusterId));
+    const groups = this.#groups.map((groupId) => {
+      const dump = this.#dump(groupId);
+      return {
+        groupId,
+        appliedIndex: dump.appliedIndex,
+        commitIndex: dump.commitIndex,
+        term: dump.term,
+        role: dump.role,
+      };
+    });
+    return { origin: this.#config.clusterId, clock, groups };
+  }
+
+  /** Poll every configured watermark subscription once and report lag. */
+  refreshSubscriptions(): Promise<FederationSubscriptionStatus[]> {
+    return this.#serialize(() => this.#refreshSubscriptions());
+  }
+
+  /** Highest committed log position ingested from one origin into inbox positions. */
+  #appliedFromOrigin(origin: string): number {
+    const prefix = `${origin}:`;
+    let max = 0;
+    for (const key of Object.keys(this.#inbox.positions)) {
+      if (!key.startsWith(prefix)) continue;
+      const rest = key.slice(prefix.length);
+      const lsn = Number(rest.slice(rest.lastIndexOf(':') + 1));
+      if (Number.isInteger(lsn) && lsn > max) max = lsn;
+    }
+    return max;
+  }
+
+  #subscriptionStatuses(): FederationSubscriptionStatus[] {
+    if (this.#config.acceptLocalWrites) return [];
+    return this.#config.peers.map((peer) => {
+      const state = this.#subscriptions.get(peer.clusterId);
+      return {
+        clusterId: peer.clusterId,
+        url: peer.url,
+        rounds: state?.rounds ?? 0,
+        remoteApplied: state?.remoteApplied ?? null,
+        localApplied: state?.localApplied ?? this.#appliedFromOrigin(peer.clusterId),
+        lag: state?.lag ?? null,
+        lastError: state?.lastError ?? null,
+      };
+    });
+  }
+
+  async #refreshSubscriptions(): Promise<FederationSubscriptionStatus[]> {
+    if (this.#config.acceptLocalWrites) return [];
+    for (const peer of this.#config.peers) {
+      const previous = this.#subscriptions.get(peer.clusterId);
+      const rounds = (previous?.rounds ?? 0) + 1;
+      try {
+        const raw = await this.#post(peer, '/federation/watermark', {
+          origin: this.#config.clusterId,
+        });
+        const watermark = parseWatermarkResult(raw);
+        if (watermark.origin !== peer.clusterId) {
+          throw new NovaError(
+            'E_FEDERATION_BAD_RESPONSE',
+            `watermark reply origin ${watermark.origin} does not match peer ${peer.clusterId}`,
+          );
+        }
+        for (const group of watermark.groups) {
+          if (!this.#groupIds.has(group.groupId)) {
+            throw new NovaError(
+              'E_FEDERATION_BAD_RESPONSE',
+              `watermark reply references unknown group ${group.groupId}`,
+            );
+          }
+        }
+        const remoteApplied = watermark.groups.reduce(
+          (max, group) => Math.max(max, group.appliedIndex),
+          0,
+        );
+        const localApplied = this.#appliedFromOrigin(peer.clusterId);
+        this.#subscriptions.set(peer.clusterId, {
+          rounds,
+          remoteApplied,
+          localApplied,
+          lag: Math.max(0, remoteApplied - localApplied),
+          lastError: null,
+        });
+      } catch (error) {
+        this.#subscriptions.set(peer.clusterId, {
+          rounds,
+          remoteApplied: previous?.remoteApplied ?? null,
+          localApplied: this.#appliedFromOrigin(peer.clusterId),
+          lag: previous?.lag ?? null,
+          lastError: federationErrorText(error),
+        });
+      }
+    }
+    return this.#subscriptionStatuses();
   }
 
   /** Requeue every dead-lettered envelope of one link for another attempt. */
@@ -325,6 +458,7 @@ export class FederationRuntime {
   /** Send pending outbox envelopes to every home peer. */
   async dispatchAll(): Promise<FederationDispatchSummary[]> {
     const summaries: FederationDispatchSummary[] = [];
+    if (!this.#config.acceptLocalWrites) return summaries;
     for (const peer of this.#config.peers) {
       summaries.push(await this.#serialize(() => this.#dispatchPeer(peer)));
     }
@@ -334,6 +468,7 @@ export class FederationRuntime {
   /** Run one anti-entropy comparison round against every home peer. */
   async reconcileAll(): Promise<FederationReconcileSummary[]> {
     const summaries: FederationReconcileSummary[] = [];
+    if (!this.#config.acceptLocalWrites) return summaries;
     for (const peer of this.#config.peers) {
       const result = await this.#serialize(() => this.#syncPeer(peer));
       summaries.push(result.reconcile);
@@ -343,6 +478,15 @@ export class FederationRuntime {
 
   /** One deterministic sync cycle: drain the outbox, then repair state. */
   async sync(): Promise<FederationSyncSummary> {
+    if (!this.#config.acceptLocalWrites) {
+      return {
+        clusterId: this.#config.clusterId,
+        topology: this.#config.topology,
+        acceptLocalWrites: false,
+        peers: [],
+        subscriptions: await this.refreshSubscriptions(),
+      };
+    }
     const peers: FederationPeerSyncSummary[] = [];
     for (const peer of this.#config.peers) {
       const { dispatch, reconcile } = await this.#serialize(() => this.#syncPeer(peer));
@@ -366,6 +510,7 @@ export class FederationRuntime {
       topology: this.#config.topology,
       acceptLocalWrites: this.#config.acceptLocalWrites,
       peers,
+      subscriptions: [],
     };
   }
 

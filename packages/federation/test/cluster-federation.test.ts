@@ -34,6 +34,7 @@ import {
   parseFederationConfig,
   parseIngestResult,
   parseStamp,
+  parseWatermarkResult,
   positionKey,
   pruneQuotaWindow,
   remoteStatusError,
@@ -172,6 +173,16 @@ test('federation configuration parsing enforces every boundary', () => {
   assert.deepEqual(mirror.allow, ['home']);
   assert.deepEqual(mirror.peers, []);
 
+  const standby = parseFederationConfig({
+    clusterId: 'm1',
+    authToken: 't',
+    acceptLocalWrites: false,
+    peers: [{ clusterId: 'home', url: 'http://h' }],
+  });
+  assert.equal(standby.acceptLocalWrites, false);
+  assert.deepEqual(standby.allow, ['home']);
+  assert.equal(standby.peers[0]?.clusterId, 'home');
+
   const tuned = parseFederationConfig({
     clusterId: 'home',
     authToken: 'home-secret',
@@ -259,13 +270,6 @@ test('federation configuration parsing enforces every boundary', () => {
       topology: 'active-active',
       peers: [{ clusterId: 'm1', url: 'http://h' }],
       allow: [],
-    },
-    {
-      clusterId: 'm1',
-      authToken: 't',
-      acceptLocalWrites: false,
-      allow: ['home'],
-      peers: [{ clusterId: 'home', url: 'http://h' }],
     },
     { clusterId: 'm1', authToken: 't', acceptLocalWrites: false },
     { clusterId: 'm1', authToken: 't', acceptLocalWrites: false, allow: [] },
@@ -609,6 +613,44 @@ test('federation result parsers validate peer reply shapes', () => {
   assert.throws(() => matchGroupDigests(parsedDigest, 'm1', ['1', '2']), isNova('E_FEDERATION_BAD_RESPONSE'));
   const duplicateGroups = parseDigestResult({ origin: 'm1', groups: [group, group] });
   assert.throws(() => matchGroupDigests(duplicateGroups, 'm1', ['1']), isNova('E_FEDERATION_BAD_RESPONSE'));
+
+  const stamp = stampAt(100, 0, 'home');
+  const watermark = {
+    origin: 'home',
+    clock: stamp,
+    groups: [{ groupId: '1', appliedIndex: 3, commitIndex: 4, term: 2, role: 'leader' }],
+  };
+  assert.deepEqual(parseWatermarkResult(watermark), watermark);
+  const badWatermark: unknown[] = [
+    null,
+    { ...watermark, extra: 1 },
+    { ...watermark, origin: '-bad' },
+    { ...watermark, clock: null },
+    { ...watermark, clock: 'not-a-stamp' },
+    { ...watermark, groups: {} },
+    { ...watermark, groups: [] },
+    {
+      ...watermark,
+      groups: Array.from({ length: 1025 }, (_value, index) => ({
+        groupId: String(index + 1),
+        appliedIndex: 0,
+        commitIndex: 0,
+        term: 0,
+        role: 'follower',
+      })),
+    },
+    { ...watermark, groups: [null] },
+    { ...watermark, groups: [{ ...watermark.groups[0], extra: 1 }] },
+    { ...watermark, groups: [{ ...watermark.groups[0], groupId: '-bad' }] },
+    { ...watermark, groups: [watermark.groups[0], watermark.groups[0]] },
+    { ...watermark, groups: [{ ...watermark.groups[0], appliedIndex: -1 }] },
+    { ...watermark, groups: [{ ...watermark.groups[0], commitIndex: '4' }] },
+    { ...watermark, groups: [{ ...watermark.groups[0], term: -1 }] },
+    { ...watermark, groups: [{ ...watermark.groups[0], role: 'other' }] },
+  ];
+  for (const candidate of badWatermark) {
+    assert.throws(() => parseWatermarkResult(candidate), isNova('E_FEDERATION_BAD_RESPONSE'));
+  }
 
   const bucketKeys = {
     origin: 'm1',

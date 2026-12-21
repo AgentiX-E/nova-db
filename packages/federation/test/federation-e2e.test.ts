@@ -139,11 +139,13 @@ function federationArgs(config: {
     '--federation-max-attempts',
     '2',
   ];
-  if (config.acceptLocalWrites) {
+  if (config.acceptLocalWrites || (config.peerId !== undefined && config.peerUrl !== undefined)) {
     args.push('--federation-peer', `${config.peerId ?? 'mirror'}@${config.peerUrl as string}`);
+  }
+  if (config.acceptLocalWrites) {
     args.push('--federation-batch-size', '2');
   } else {
-    args.push('--federation-allow', config.allow ?? 'home');
+    args.push('--federation-allow', config.allow ?? config.peerId ?? 'home');
   }
   return args;
 }
@@ -265,18 +267,26 @@ test(
     try {
       const mirrorPort = await freePort();
       const mirrorHttpPort = await freePort();
+      const homePort = await freePort();
+      const homeHttpPort = await freePort();
+      const homeUrl = `http://127.0.0.1:${homeHttpPort}`;
       const mirror = spawnCluster(
         'mirror-node',
         mirrorPort,
         mirrorDir,
-        federationArgs({ clusterId: 'mirror', acceptLocalWrites: false }),
+        federationArgs({
+          clusterId: 'mirror',
+          acceptLocalWrites: false,
+          allow: 'home',
+          peerId: 'home',
+          peerUrl: homeUrl,
+        }),
         true,
         mirrorHttpPort,
       );
       running.push(mirror);
       await waitForBase(mirror);
 
-      const homePort = await freePort();
       const home = spawnCluster(
         'home-node',
         homePort,
@@ -288,6 +298,7 @@ test(
           peerUrl: mirror.base as string,
         }),
         true,
+        homeHttpPort,
       );
       running.push(home);
       await waitForBase(home);
@@ -338,11 +349,33 @@ test(
       assert.equal(homeStatus.status, 200);
       assert.equal(resultRecord(homeStatus)['topology'], 'primary-standby');
       assert.equal(resultRecord(homeStatus)['acceptLocalWrites'], true);
+      assert.deepEqual(resultRecord(homeStatus)['allow'], ['mirror']);
       const mirrorStatus = await fedCall(mirror.base as string, 'GET', '/federation/status');
       assert.equal(mirrorStatus.status, 200);
       assert.equal(resultRecord(mirrorStatus)['topology'], 'primary-standby');
       assert.equal(resultRecord(mirrorStatus)['acceptLocalWrites'], false);
       assert.deepEqual(resultRecord(mirrorStatus)['allow'], ['home']);
+      assert.deepEqual(resultRecord(mirrorStatus)['peers'], []);
+
+      const subscription = await waitFor(async () => {
+        const reply = await fedCall(mirror.base as string, 'GET', '/federation/status');
+        if (reply.status !== 200) return null;
+        const subscriptions = resultRecord(reply)['subscriptions'] as Array<Record<string, unknown>>;
+        const entry = subscriptions[0];
+        if (entry === undefined || entry['clusterId'] !== 'home' || entry['url'] !== homeUrl) return null;
+        if (entry['lastError'] !== null) return null;
+        const remoteApplied = Number(entry['remoteApplied']);
+        const localApplied = Number(entry['localApplied']);
+        if (!Number.isFinite(remoteApplied) || !Number.isFinite(localApplied)) return null;
+        if (remoteApplied < 2 || localApplied !== remoteApplied || entry['lag'] !== 0) return null;
+        if (Number(entry['rounds']) < 1) return null;
+        return entry;
+      }, 'read-only mirror watermark subscription to catch up with zero lag');
+      assert.equal(subscription['lag'], 0);
+      assert.equal(subscription['lastError'], null);
+      const synced = await fedCall(home.base as string, 'POST', '/federation/sync', {});
+      assert.equal(synced.status, 200);
+      assert.deepEqual(resultRecord(synced)['subscriptions'], []);
 
       await waitFor(async () => {
         const reply = await fedCall(home.base as string, 'GET', '/federation/status');

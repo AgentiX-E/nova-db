@@ -213,7 +213,8 @@ NOVADB_CLUSTER_AUTH_TOKEN=node-secret NOVADB_FEDERATION_AUTH_TOKEN=federation-se
 pnpm run start:federation -- --node-id standby-1 --data-dir ./standby-1 \
   --raft-port 7201 --http-port 8091 --groups 2 \
   --federation-cluster-id standby --federation-topology primary-standby \
-  --federation-accept-local-writes false --federation-allow primary
+  --federation-accept-local-writes false --federation-allow primary \
+  --federation-peer primary@http://127.0.0.1:8090
 
 NOVADB_CLUSTER_AUTH_TOKEN=node-secret NOVADB_FEDERATION_AUTH_TOKEN=federation-secret \
 pnpm run start:federation -- --node-id primary-1 --data-dir ./primary-1 \
@@ -231,10 +232,13 @@ cluster without the extension. Additional federation flags are `--federation-tim
 `--federation-quota-per-minute`, `--federation-max-attempts`, `--federation-batch-size` and
 `--federation-dispatch-ms`/`--federation-anti-entropy-ms`. `--federation-topology` defaults
 to `primary-standby` and `--federation-accept-local-writes` defaults to `true`; a read-only
-node needs `--federation-allow` and no `--federation-peer`, while an `active-active` or
+node needs `--federation-allow`, and any `--federation-peer` it declares is a watermark
+subscription target polled via `POST /federation/watermark`, while an `active-active` or
 writable node needs at least one `--federation-peer` and admits the peers by default unless
 `--federation-allow` is given. Programmatic `FederationConfig` peers may carry their own
-`authToken`; the CLI applies the environment token to every link.
+`authToken`; the CLI applies the environment token to every link. The standby reports
+`subscriptions[]` in `GET /federation/status` with `remoteApplied`, `localApplied` and `lag`
+as it catches up.
 
 Write on the primary cluster and read the replicated value from the read-only standby:
 

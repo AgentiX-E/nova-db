@@ -111,9 +111,11 @@ npm-installed `@agentix-e/db-federation@3.0.0` HLC primitives:
 - **Topology contract.** `FederationConfig` replaces the `home`/`mirror` role with a
   `topology` (`active-active` or `primary-standby`, default `primary-standby`) and an
   `acceptLocalWrites` flag (default `true`). `active-active` requires local writes, a
-  read-only node requires a non-empty `allow` list and no outbound peers, `allow` defaults to
-  the configured peer cluster ids, and a writable node without outbound peers is refused.
-  `FederationStatus` and `FederationSyncSummary` report `topology` and `acceptLocalWrites`;
+  read-only node requires a non-empty `allow` list, `allow` defaults to the configured peer
+  cluster ids, and a writable node without outbound peers is refused. (D-N8d rejected
+  outbound peers on read-only nodes; D-N8e below supersedes that by treating read-only
+  `peers` as watermark subscription targets.) `FederationStatus` and
+  `FederationSyncSummary` report `topology`, `acceptLocalWrites` and `subscriptions`;
   the `novadb-federation` CLI exposes `--federation-topology` and
   `--federation-accept-local-writes` instead of the removed `--federation-role`.
 - **HLC stamps and envelopes.** Each envelope carries a canonical HLC `stamp` produced by the
@@ -146,6 +148,40 @@ npm-installed `@agentix-e/db-federation@3.0.0` HLC primitives:
   100 percent in all dimensions), lint clean across 138 modules, and the documentation gate.
   Cost is CNY 0.
 
+## D-N8e corrections (standby watermark subscriptions and fan-out SUM refusal)
+
+- **Read-only standby watermark subscriptions.** A read-only node (`acceptLocalWrites:
+  false`) may declare outbound `peers`; they are subscription targets, not replication
+  links, and `allow` defaults to those peer ids when omitted. `POST /federation/watermark`
+  validates `{origin}` against the federation bearer token, `x-novadb-federation: 1`, the
+  origin allowlist and the per-origin quota, and returns `{origin, clock, groups}` with
+  `groups[] = {groupId, appliedIndex, commitIndex, term, role}` and `clock` from the
+  persisted inbox HLC clock. Read-only nodes dispatch nothing and run no anti-entropy
+  (`peers: []` in status), poll every subscription target on `dispatchIntervalMs` and once
+  from `POST /federation/sync`, strictly validate replies (`parseWatermarkResult`, peer
+  `origin` equality, known groups) and report `subscriptions[] = {clusterId, url, rounds,
+  remoteApplied, localApplied, lag, lastError}` where `remoteApplied` is the maximum peer
+  `appliedIndex`, `localApplied` is the highest ingested `(origin, group, lsn)` inbox
+  position, `lag = max(0, remoteApplied - localApplied)`, and failures preserve the last
+  good readings while naming the error. The `novadb-federation` CLI now omits `allow` when
+  `--federation-allow` is absent so the documented peer-id default applies (this fixed a
+  `403 E_FEDERATION_FORBIDDEN` on standby subscription polls); a read-only CLI process may
+  pass `--federation-peer` as its subscription target.
+- **Cross-DC fan-out SUM refusal.** The deterministic SPARQL evaluator records variable
+  names bound by successfully joined `SERVICE` slices and refuses any `SUM` aggregate over
+  group members carrying one of those variables with `422 FANOUT_SUM_REJECTED`
+  (`context: {function: "SUM", federatedVariables, boundary}`). Local `SUM` and non-`SUM`
+  aggregates remain available. Regressions cover a local `SUM`, a direct evaluator refusal
+  with a frozen slice, and a real HTTP `SERVICE` fan-out returning `422
+  FANOUT_SUM_REJECTED` while `COUNT` over the same slice succeeds.
+- **Evidence.** Two independent `novadb-federation` CLI processes exercise the
+  `primary-standby` subscription end to end: the read-only mirror reports `peers: []`, one
+  `subscriptions[]` entry for `home` with `remoteApplied === localApplied`, `lag: 0`,
+  `lastError: null` and `rounds >= 1`, while `home`'s default `allow` equals `['mirror']`.
+  Verified by 375 real tests, 61 source files at or above 95 percent in all four coverage
+  dimensions (51 at 100 percent; all five federation source files at 100 percent in all
+  dimensions), lint clean across 138 modules, and the documentation gate. Cost is CNY 0.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -157,15 +193,16 @@ npm-installed `@agentix-e/db-federation@3.0.0` HLC primitives:
    consensus groups to the same committed-log data plane (table/item/view/tenancy engine)
    used by `@agentix-e/novadb-node`; until that lands, cluster groups serve a separate
    deterministic KV state machine.
-3. **P0 federation contract replacement — first stage DONE (D-N8d); remainder OPEN.**
-   Symmetric `active-active`/`primary-standby` topologies, HLC stamps and restorable HLC
-   clock, immutable reference envelopes, dual deduplication on `(origin, group, lsn)`
-   positions and per-group key watermarks with digest tie-break, durable outbox and inbox
-   v2, relay suppression and bounded anti-entropy repair are implemented and tested,
-   including an independent two-process active-active E2E test. Still open for P0-3:
-   independent Raft groups per data center, the `(dc, uri, watermark)` deduplication key,
-   mTLS transport, explicit refusal of cross-DC fan-out sums (`FANOUT_SUM_REJECTED`), and
-   read-only standby watermark subscriptions.
+3. **P0 federation contract replacement — first and second stages DONE (D-N8d, D-N8e);
+   remainder OPEN.** Symmetric `active-active`/`primary-standby` topologies, HLC stamps and
+   restorable HLC clock, immutable reference envelopes, dual deduplication on `(origin,
+   group, lsn)` positions and per-group key watermarks with digest tie-break, durable outbox
+   and inbox v2, relay suppression, bounded anti-entropy repair, read-only standby
+   watermark subscriptions and `FANOUT_SUM_REJECTED` refusal of `SUM` over `SERVICE`
+   fan-out rows are implemented and tested, including independent two-process
+   active-active/primary-standby E2E tests. Still open for P0-3: independent Raft groups per
+   data center, the `(dc, uri, watermark)` deduplication key, mTLS transport and
+   CDC/outbox fault-injection evidence (multi-process partition, loss and recovery).
 4. **P1 transport and topology evidence.** mTLS on cluster and federation transports,
    fault injection against real processes (the in-process and two-process active-active
    convergence tests landed in D-N8d), and published evidence per the evaluation protocol.

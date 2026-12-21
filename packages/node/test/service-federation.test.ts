@@ -288,6 +288,26 @@ test('SERVICE evaluation joins frozen slices and rejects missing or failing slic
     () => evaluateSparql(text, triples, { maxPathSteps: 10, remote: new Map([['service-1', degradedFailure]]) }),
     { code: 'FEDERATED_SILENT_REJECTED', context: { iri: 'urn:svc', degraded: true } },
   );
+
+  const localSum = evaluateSparql('SELECT (SUM(?n) AS ?total) WHERE { VALUES ?n { 1 2 3 } }', [], {
+    maxPathSteps: 10,
+  });
+  assert.deepEqual(localSum.rows, [{ '?total': 6 }]);
+  const fanoutSum =
+    'SELECT (SUM(?n) AS ?total) WHERE { ?s <urn:p> ?o . SERVICE <urn:svc> { ?s <urn:q> ?rn } BIND(1 AS ?n) }';
+  assert.throws(
+    () => evaluateSparql(fanoutSum, triples, { maxPathSteps: 10, remote: new Map([['service-1', okSlice]]) }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      const coded = error as Error & { code?: string; status?: number; context?: Record<string, unknown> };
+      assert.equal(coded.code, 'FANOUT_SUM_REJECTED');
+      assert.equal(coded.status, 422);
+      assert.equal(coded.context?.function, 'SUM');
+      assert.equal(coded.context?.boundary, FEDERATED_INSTANT_BOUNDARY);
+      assert.deepEqual(coded.context?.federatedVariables, ['rn', 's']);
+      return true;
+    },
+  );
 });
 
 test('normalizeServiceEndpoint accepts only credential-free http(s) endpoints and derives origin plus path', () => {
@@ -360,6 +380,34 @@ test('SERVICE query joins a real remote endpoint and returns a frozen anchor wit
     const secondAnchor = (second.anchors as Record<string, unknown>[])[0]!;
     assert.equal(secondAnchor.fetchLsn, 2);
     assert.equal(remote.requests.length, 2);
+  } finally {
+    await ts.close();
+    await remote.close();
+  }
+});
+
+test('SUM over SERVICE fan-out rows is rejected with FANOUT_SUM_REJECTED before returning totals', async () => {
+  const remote = await startRemote(() => ({ etag: '"sum-fanout"', body: REMOTE_BODY }));
+  const url = `${remote.url}/sparql`;
+  const ts = await start({ allow: [url], authToken: 'secret-token', timeoutMs: 2000, quotaPerMinute: 5 });
+  try {
+    await seedOntology(ts);
+    const text =
+      `SELECT (SUM(?rn) AS ?total) WHERE { ?s <urn:name> ?n . SERVICE <${url}> { ?s <urn:remoteName> ?rn } }`;
+    const result = await sparql(ts, text);
+    assert.equal(result.status, 422, JSON.stringify(result.json));
+    assert.equal(result.json?.code, 'FANOUT_SUM_REJECTED');
+    assert.equal(result.json?.retryable, false);
+    const problemContext = result.json?.context as Record<string, unknown> | undefined;
+    assert.equal(problemContext?.function, 'SUM');
+    assert.equal(problemContext?.boundary, FEDERATED_INSTANT_BOUNDARY);
+    assert.equal(remote.requests.length, 1);
+    const count = await sparql(
+      ts,
+      `SELECT (COUNT(?rn) AS ?n) WHERE { ?s <urn:name> ?n . SERVICE <${url}> { ?s <urn:remoteName> ?rn } }`,
+    );
+    assert.equal(count.status, 200, JSON.stringify(count.json));
+    assert.equal(resultsOf(count).total, 1);
   } finally {
     await ts.close();
     await remote.close();

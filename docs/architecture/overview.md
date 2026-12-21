@@ -151,19 +151,22 @@ cluster through the cluster-owned extension port, so the cluster never imports u
 target topology is per-DC independent Raft groups exchanging immutable object references with
 dual deduplication on `(origin, lsn)` and `(dc, uri, watermark)`. The current runtime
 implements symmetric `active-active` and `primary-standby` topologies with HLC-stamped
-last-writer-wins convergence (D-N8d) and still does not conform to the complete target
-design recorded in [design-conformance.md](design-conformance.md): per-DC independent
-groups, `(dc, uri, watermark)` deduplication, mTLS transport, explicit refusal of cross-DC
-fan-out sums and read-only standby watermark subscriptions remain open. A cluster declares
-a `federation` block with a `clusterId`, a dedicated bearer `authToken`, a `topology`
-(`active-active` or `primary-standby`, default `primary-standby`), `acceptLocalWrites`
-(default `true`; `active-active` requires `true`, and a read-only `primary-standby` standby
-sets `false`), optional outbound `peers`, an `allow` list of admitted origins (defaulting to
-the peer cluster ids), a request `timeoutMs`, a per-origin sliding-window `quotaPerMinute`,
-`maxAttempts`, dispatch and anti-entropy intervals, a Merkle `buckets` count and a dispatch
-`batchSize`. A writable node requires at least one outbound peer; a read-only node requires a
-non-empty `allow` list and no outbound peers. The `novadb-federation` CLI wires it via
-`createFederationExtension` while `novadb-cluster` hosts a plain single cluster.
+last-writer-wins convergence (D-N8d), read-only standby watermark subscriptions and explicit
+`FANOUT_SUM_REJECTED` refusal of cross-DC fan-out `SUM` aggregates (D-N8e), and still does
+not conform to the complete target design recorded in
+[design-conformance.md](design-conformance.md): per-DC independent groups, `(dc, uri,
+watermark)` deduplication, mTLS transport and CDC/outbox fault-injection evidence remain
+open. A cluster declares a `federation` block with a `clusterId`, a dedicated bearer
+`authToken`, a `topology` (`active-active` or `primary-standby`, default
+`primary-standby`), `acceptLocalWrites` (default `true`; `active-active` requires `true`,
+and a read-only `primary-standby` standby sets `false`), optional outbound `peers`, an
+`allow` list of admitted origins (defaulting to the peer cluster ids), a request `timeoutMs`,
+a per-origin sliding-window `quotaPerMinute`, `maxAttempts`, dispatch and anti-entropy
+intervals, a Merkle `buckets` count and a dispatch `batchSize`. A writable node requires at
+least one outbound peer; a read-only node requires a non-empty `allow` list and may declare
+`peers` as watermark subscription targets. The `novadb-federation` CLI wires it via
+`createFederationExtension` while `novadb-cluster` hosts a plain single cluster; omitting
+`--federation-allow` defaults `allow` to the peer cluster ids.
 
 - **HLC-stamped immutable reference envelopes.** Each runtime persists an HLC clock from the
   `db-federation` primitives, restores it from the inbox ledger and advances it with
@@ -554,7 +557,7 @@ All topologies use the same public contract; no path encodes the topology.
 |---|---|
 | Single node | One process hosting control plane, data plane, and local groups; intended for development and edge |
 | Cluster | Three or more nodes; Multi-Raft groups with quorum commit, fencing, snapshots and real-TCP transport (single-cluster runtime implemented) |
-| Federated | Two or more clusters linked by asynchronous `active-active` or `primary-standby` federation with HLC-stamped immutable envelopes, durable outboxes, version 2 idempotent inbox ledgers, LWW convergence with digest tie-break and Merkle-bucket anti-entropy repair (runtime implemented; per-DC groups, `(dc, uri, watermark)` deduplication and mTLS remain open) |
+| Federated | Two or more clusters linked by asynchronous `active-active` or `primary-standby` federation with HLC-stamped immutable envelopes, durable outboxes, version 2 idempotent inbox ledgers, LWW convergence with digest tie-break, Merkle-bucket anti-entropy repair, read-only standby watermark subscriptions and `FANOUT_SUM_REJECTED` fan-out `SUM` refusal (runtime implemented; per-DC groups, `(dc, uri, watermark)` deduplication, mTLS and CDC/outbox fault-injection evidence remain open) |
 
 Container images and Helm charts are **not** supported and no installable packaging is
 published yet. The first supported distribution will be npm packages for the Node runtime.

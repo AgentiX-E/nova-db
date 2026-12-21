@@ -90,9 +90,12 @@ export type {
   FederationPeerConfig,
   FederationPeerStatus,
   FederationPeerSyncSummary,
+  FederationSubscriptionStatus,
   FederationTopology,
   FederationStatus,
   FederationSyncSummary,
+  FederationWatermarkGroup,
+  FederationWatermarkResult,
 } from './core/federation.ts';
 export type {
   ClusterGroup,

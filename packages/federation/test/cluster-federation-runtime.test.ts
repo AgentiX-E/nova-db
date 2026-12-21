@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { hlcToKey, makeHLC } from '@agentix-e/db-federation';
 import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -10,9 +11,11 @@ import { NovaError } from '@agentix-e/novadb-node';
 import {
   FederationRuntime,
   bucketDigests,
+  createEntryEnvelope,
   parseFederationConfig,
   parseOutboxLinkState,
   parseInboxState,
+  parseStamp,
   valueDigest,
 } from '../src/index.ts';
 import type { AppliedOutcome, RaftLogEntry } from '@agentix-e/novadb-cluster';
@@ -89,6 +92,10 @@ function startStub(
   });
 }
 
+function stampAt(wall: number, logical = 0, node = 'home'): string {
+  return hlcToKey(makeHLC(BigInt(wall), logical, node));
+}
+
 function entry(index: number, command: RaftLogEntry['command']): RaftLogEntry {
   return { index, term: 1, command };
 }
@@ -100,6 +107,10 @@ function applied(index: number): AppliedOutcome {
 function makeRuntime(
   peerUrl: string,
   overrides: Partial<FederationConfig> = {},
+  options: {
+    readonly groups?: readonly string[];
+    readonly dump?: (groupId: string) => typeof EMPTY_DUMP;
+  } = {},
 ): { runtime: FederationRuntime; dir: string; cleanup: () => Promise<void> } {
   const dir = mkdtempSync(join(tmpdir(), 'novadb-fed-runtime-'));
   const config = parseFederationConfig({
@@ -116,7 +127,7 @@ function makeRuntime(
   });
   const runtime = new FederationRuntime({
     config,
-    groups: ['1'],
+    groups: options.groups ?? ['1'],
     dataDir: dir,
     propose: () =>
       Promise.resolve({
@@ -129,7 +140,7 @@ function makeRuntime(
         fencingToken: '1:1',
         duplicate: false,
       }),
-    dump: () => ({ ...EMPTY_DUMP }),
+    dump: options.dump ?? (() => ({ ...EMPTY_DUMP })),
   });
   return {
     runtime,
@@ -509,6 +520,261 @@ test('writable runtime stamps local writes, tracks key watermarks and suppresses
     assert.notEqual(inbox.clock, null);
   } finally {
     await cleanup();
+    await stub.close();
+  }
+});
+
+test('watermark endpoint validates origin admission, quota and reports persisted clocks', async () => {
+  const stub = await startStub((_request, res) => json(res, 404, {}));
+  const { runtime, cleanup } = makeRuntime(stub.url, { quotaPerMinute: 2 });
+  try {
+    assert.throws(() => runtime.watermark(null), isCode('E_FEDERATION_PROTOCOL'));
+    assert.throws(() => runtime.watermark({ origin: 'm1', extra: 1 }), isCode('E_FEDERATION_PROTOCOL'));
+    assert.throws(() => runtime.watermark({ origin: '-bad' }), isCode('E_FEDERATION_PROTOCOL'));
+    assert.throws(() => runtime.watermark({ origin: 'home' }), isCode('E_FEDERATION_FORBIDDEN'));
+    const genesis = runtime.watermark({ origin: 'm1' });
+    assert.equal(genesis.origin, 'home');
+    assert.equal(parseStamp(genesis.clock)?.nodeId, 'home');
+    assert.deepEqual(genesis.groups, [
+      {
+        groupId: '1',
+        appliedIndex: EMPTY_DUMP.appliedIndex,
+        commitIndex: EMPTY_DUMP.commitIndex,
+        term: EMPTY_DUMP.term,
+        role: EMPTY_DUMP.role,
+      },
+    ]);
+    runtime.recordApplied('1', entry(3, { op: 'SET', key: 'k', value: 'v' }), applied(3));
+    const afterWrite = runtime.watermark({ origin: 'm1' });
+    assert.equal(parseStamp(afterWrite.clock)?.nodeId, 'home');
+    assert.notEqual(afterWrite.clock, genesis.clock);
+    assert.throws(() => runtime.watermark({ origin: 'm1' }), isCode('E_FEDERATION_QUOTA_EXCEEDED'));
+  } finally {
+    await cleanup();
+    await stub.close();
+  }
+});
+
+test('read-only runtime subscribes to primary watermark, tracks lag and preserves last good reading', async () => {
+  let step = 0;
+  let watermarkBody: unknown = {
+    origin: 'home',
+    clock: stampAt(500, 0, 'home'),
+    groups: [
+      { groupId: '1', appliedIndex: 5, commitIndex: 6, term: 2, role: 'leader' },
+      { groupId: '2', appliedIndex: 3, commitIndex: 3, term: 2, role: 'leader' },
+    ],
+  };
+  let watermarkStatus = 200;
+  const stub = await startStub((request, res) => {
+    if (request.path !== '/federation/watermark') {
+      json(res, 404, {});
+      return;
+    }
+    step += 1;
+    if (watermarkStatus !== 200) {
+      json(res, watermarkStatus, { code: 'E_UNAVAILABLE' });
+      return;
+    }
+    json(res, 200, { results: watermarkBody });
+  });
+  const { runtime, cleanup } = makeRuntime(
+    stub.url,
+    {
+      clusterId: 'm1',
+      acceptLocalWrites: false,
+      peers: [{ clusterId: 'home', url: stub.url, authToken: 'home-secret' }],
+      allow: ['home', 'other'],
+      quotaPerMinute: 10,
+    },
+    {
+      groups: ['1', '2'],
+      dump: (groupId) => ({
+        ...EMPTY_DUMP,
+        groupId,
+        appliedIndex: groupId === '1' ? 2 : 1,
+        commitIndex: groupId === '1' ? 2 : 1,
+      }),
+    },
+  );
+  try {
+    const initial = runtime.status();
+    assert.deepEqual(initial.peers, []);
+    assert.deepEqual(initial.subscriptions, [
+      {
+        clusterId: 'home',
+        url: stub.url,
+        rounds: 0,
+        remoteApplied: null,
+        localApplied: 0,
+        lag: null,
+        lastError: null,
+      },
+    ]);
+    assert.deepEqual(await runtime.dispatchAll(), []);
+    assert.deepEqual(await runtime.reconcileAll(), []);
+    const outcome = { ...applied(3), value: 'v' };
+    await runtime.ingest({
+      origin: 'home',
+      envelopes: [
+        createEntryEnvelope(
+          'home',
+          '1',
+          { index: 3, term: 1, command: { op: 'SET', key: 'k', value: 'v' } },
+          outcome,
+          stampAt(300, 0, 'home'),
+        ),
+      ],
+    });
+    await runtime.ingest({
+      origin: 'home',
+      envelopes: [
+        createEntryEnvelope(
+          'home',
+          '1',
+          { index: 2, term: 1, command: { op: 'SET', key: 'k', value: 'old' } },
+          { ...applied(2), value: 'old' },
+          stampAt(20, 0, 'home'),
+        ),
+      ],
+    });
+    await runtime.ingest({
+      origin: 'other',
+      envelopes: [
+        createEntryEnvelope(
+          'other',
+          '1',
+          { index: 5, term: 1, command: { op: 'SET', key: 'o', value: 'v' } },
+          { ...applied(5), value: 'v' },
+          stampAt(30, 0, 'other'),
+        ),
+      ],
+    });
+    assert.deepEqual(await runtime.refreshSubscriptions(), [
+      {
+        clusterId: 'home',
+        url: stub.url,
+        rounds: 1,
+        remoteApplied: 5,
+        localApplied: 3,
+        lag: 2,
+        lastError: null,
+      },
+    ]);
+    assert.equal(step, 1);
+    const request = stub.requests[stub.requests.length - 1] as StubRequest;
+    assert.deepEqual(request.body, { origin: 'm1' });
+    assert.equal(request.headers.authorization, 'Bearer home-secret');
+    assert.equal(request.headers['x-novadb-federation'], '1');
+
+    watermarkBody = {
+      origin: 'other',
+      clock: stampAt(600, 0, 'other'),
+      groups: [{ groupId: '1', appliedIndex: 9, commitIndex: 9, term: 2, role: 'leader' }],
+    };
+    let summary = await runtime.sync();
+    assert.equal(summary.acceptLocalWrites, false);
+    assert.deepEqual(summary.peers, []);
+    assert.equal(summary.subscriptions[0]?.rounds, 2);
+    assert.equal(summary.subscriptions[0]?.remoteApplied, 5);
+    assert.equal(summary.subscriptions[0]?.lag, 2);
+    assert.match(summary.subscriptions[0]?.lastError ?? '', /^E_FEDERATION_BAD_RESPONSE: /);
+
+    watermarkBody = {
+      origin: 'home',
+      clock: stampAt(700, 0, 'home'),
+      groups: [{ groupId: '9', appliedIndex: 9, commitIndex: 9, term: 2, role: 'leader' }],
+    };
+    summary = await runtime.sync();
+    assert.match(summary.subscriptions[0]?.lastError ?? '', /^E_FEDERATION_BAD_RESPONSE: /);
+    assert.equal(summary.subscriptions[0]?.rounds, 3);
+
+    watermarkBody = {
+      origin: 'home',
+      clock: stampAt(800, 0, 'home'),
+      groups: [
+        { groupId: '1', appliedIndex: 1, commitIndex: 1, term: 3, role: 'follower' },
+        { groupId: '2', appliedIndex: 3, commitIndex: 3, term: 3, role: 'follower' },
+      ],
+    };
+    watermarkStatus = 403;
+    summary = await runtime.sync();
+    assert.match(summary.subscriptions[0]?.lastError ?? '', /^E_FEDERATION_FORBIDDEN: /);
+    assert.equal(summary.subscriptions[0]?.remoteApplied, 5);
+    assert.equal(summary.subscriptions[0]?.lag, 2);
+    assert.equal(summary.subscriptions[0]?.rounds, 4);
+
+    watermarkStatus = 200;
+    summary = await runtime.sync();
+    assert.equal(summary.subscriptions[0]?.lastError, null);
+    assert.equal(summary.subscriptions[0]?.remoteApplied, 3);
+    assert.equal(summary.subscriptions[0]?.localApplied, 3);
+    assert.equal(summary.subscriptions[0]?.lag, 0);
+    assert.equal(summary.subscriptions[0]?.rounds, 5);
+
+    const localWatermark = runtime.watermark({ origin: 'home' });
+    assert.equal(localWatermark.origin, 'm1');
+    assert.equal(localWatermark.groups.length, 2);
+    assert.equal(parseStamp(localWatermark.clock)?.nodeId, 'm1');
+  } finally {
+    await cleanup();
+    await stub.close();
+  }
+});
+
+test('writable runtime skips watermark subscriptions and read-only standby polls on its timer', async () => {
+  let calls = 0;
+  const stub = await startStub((request, res) => {
+    if (request.path === '/federation/watermark') {
+      calls += 1;
+      json(res, 200, {
+        results: {
+          origin: 'home',
+          clock: stampAt(900, 0, 'home'),
+          groups: [{ groupId: '1', appliedIndex: 4, commitIndex: 4, term: 1, role: 'leader' }],
+        },
+      });
+      return;
+    }
+    json(res, 404, {});
+  });
+  const writable = makeRuntime(stub.url, { dispatchIntervalMs: 10 });
+  const standby = makeRuntime(
+    stub.url,
+    {
+      clusterId: 'm1',
+      acceptLocalWrites: false,
+      peers: [{ clusterId: 'home', url: stub.url, authToken: 'home-secret' }],
+      allow: ['home'],
+      dispatchIntervalMs: 10,
+    },
+    { dump: () => ({ ...EMPTY_DUMP, appliedIndex: 1 }) },
+  );
+  const quiet = makeRuntime(stub.url, {
+    clusterId: 'm2',
+    acceptLocalWrites: false,
+    peers: [],
+    allow: ['home'],
+    dispatchIntervalMs: 10,
+  });
+  try {
+    assert.deepEqual(await writable.runtime.refreshSubscriptions(), []);
+    assert.deepEqual(writable.runtime.status().subscriptions, []);
+    quiet.runtime.start();
+    await quiet.cleanup();
+    standby.runtime.start();
+    const deadline = Date.now() + 2000;
+    while (calls < 2 && Date.now() < deadline) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(calls >= 2);
+    const status = standby.runtime.status();
+    assert.equal(status.subscriptions[0]?.remoteApplied, 4);
+    assert.equal(status.subscriptions[0]?.localApplied, 0);
+    assert.equal(status.subscriptions[0]?.lag, 4);
+  } finally {
+    await standby.cleanup();
+    await writable.cleanup();
     await stub.close();
   }
 });

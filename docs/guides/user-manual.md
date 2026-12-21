@@ -136,6 +136,7 @@ Errors use `application/problem+json`:
 | `E_FEDERATION_BUCKET_MISMATCH` | 409 | Peer digest bucket count does not match the local Merkle bucket count |
 | `E_FEDERATION_UNAVAILABLE` | 503 | Federation peer is unreachable or answered with a server failure; retryable |
 | `E_FEDERATION_BAD_RESPONSE` | 422 | Federation peer answered with malformed JSON or an unexpected reply shape |
+| `FANOUT_SUM_REJECTED` | 422 | SPARQL `SUM` aggregate over rows joined from a cross-DC `SERVICE` fan-out slice; `context.function` is `SUM`, `context.federatedVariables` lists the remote variables and `context.boundary` carries the instant-federation note |
 | `E_ANALYTICS_UNAVAILABLE` | 503 | Externalized consistency detail; inspect `/jobs/{jobId}` |
 | `E_SUPERADMIN_REQUIRED` | 403 | Platform-only operation called by a non-Super-Admin principal |
 | `E_TENANT_ADMIN_ONLY` | 403 | Tenant-admin mutation called by a member or outsider |
@@ -376,7 +377,11 @@ local watermark at fetch time. Remote failures are named errors (`SERVICE_UNAUTH
 `SERVICE_TIMEOUT`, `FEDERATED_REMOTE_FAILED`, `BAD_FEDERATED_RESPONSE`,
 `FEDERATED_SNAPSHOT_UNANCHORED`, `SERVICE_QUOTA_EXCEEDED`, `SERVICE_IRI_NOT_ALLOWED`);
 `SERVICE SILENT` failures answer `503 FEDERATED_SILENT_REJECTED` with `context.degraded:
-true` and never return empty `rows`.
+true` and never return empty `rows`. Fan-out slices cannot be summed directly: if a `SUM`
+aggregate's group members carry any variable bound by a joined `SERVICE` slice, evaluation
+fails closed with `422 FANOUT_SUM_REJECTED` (`context: {function: "SUM",
+federatedVariables, boundary}`); local `SUM` and other aggregates such as `COUNT` are
+unaffected.
 
 Vector search uses `lang: "sql"` either with `nearest: {field, vector, k?, scoring?}` or with
 the equivalent text form `SELECT ... ORDER BY cosine(field, $param) DESC [LIMIT n]`
@@ -883,10 +888,11 @@ defaulting to `true`, optional outbound `peers`, `allow`, `timeoutMs`, `quotaPer
 `maxAttempts`, `dispatchIntervalMs`, `antiEntropyIntervalMs`, `buckets` and `batchSize`)
 links clusters over HTTP. `active-active` requires `acceptLocalWrites: true`; a read-only
 `primary-standby` standby sets `acceptLocalWrites: false`, needs a non-empty `allow` list and
-must not define outbound peers; `allow` defaults to the configured peer cluster ids and a
-writable node requires at least one peer. Every node records locally committed entries as
-immutable HLC-stamped envelopes in a durable per-peer outbox, restores its HLC clock and
-inbox ledger from disk, and admits envelopes only from allow-listed origins. The federation
+may declare `peers` as watermark subscription targets; `allow` defaults to the configured
+peer cluster ids and a writable node requires at least one peer. Every writable node records
+locally committed entries as immutable HLC-stamped envelopes in a durable per-peer outbox,
+restores its HLC clock and inbox ledger from disk, and admits envelopes only from
+allow-listed origins; read-only nodes dispatch nothing and run no anti-entropy. The federation
 routes below are registered only when federation is configured, authenticate with the
 federation bearer token and require `x-novadb-federation: 1`; an unconfigured node still
 authenticates its normal HTTP routes and answers `404 E_NOT_FOUND` for these paths once the
@@ -894,12 +900,13 @@ node token is accepted.
 
 | Route | Behavior |
 |---|---|
-| `GET /federation/status` | Local cluster id, `topology`, `acceptLocalWrites`, bucket count, allow list, timeout, quota, per-peer outbox counters (`pending`, `deadLetters`, `delivered`, `duplicates`, `repaired`, `rounds`, `lastError`) and inbox counters (`applied`, `duplicates`, `stale`) |
+| `GET /federation/status` | Local cluster id, `topology`, `acceptLocalWrites`, bucket count, allow list, timeout, quota, per-peer outbox counters (`pending`, `deadLetters`, `delivered`, `duplicates`, `repaired`, `rounds`, `lastError`), inbox counters (`applied`, `duplicates`, `stale`) and read-only `subscriptions[]` (`clusterId`, `url`, `rounds`, `remoteApplied`, `localApplied`, `lag`, `lastError`); read-only nodes report `peers: []` |
 | `POST /federation/sync` | Empty-object body; drains every pending outbox batch, then runs one Merkle digest comparison and repair round per peer; returns dispatch/repair counters and `converged` |
 | `POST /federation/retry` | Body `{"peer":"<clusterId>"}`; moves that peer's dead letters back to the head of the outbox and returns `{peer, requeued}` (`404 E_NOT_FOUND` for an unknown peer) |
 | `POST /federation/envelopes` | Body `{origin, envelopes}` (`1..256` envelopes); admits origin, enforces quota, checks conflicts, applies `SET`/`DELETE`/`NOOP` or repair envelopes idempotently and returns per-envelope outcomes `applied`, `duplicate` or `stale` |
 | `POST /federation/digest` | Body `{origin, groups?}`; returns per-group commit/applied indexes, bucket count, overall digest and per-bucket digests |
 | `POST /federation/bucket-keys` | Body `{origin, groupId, buckets}`; returns key and value digests for the selected buckets of one group |
+| `POST /federation/watermark` | Body `{origin}`; returns `{origin, clock, groups}` where `groups[]` carries `{groupId, appliedIndex, commitIndex, term, role}` and `clock` is the persisted inbox HLC clock; used by read-only standby subscribers under the same auth, allowlist and quota admission |
 
 Envelopes carry `protocol: 1`, `kind` (`entry` or `repair`), `origin`, `groupId`, `version`,
 `term`, an HLC `stamp` (`wallTime:logical:nodeId` in canonical `hlcToKey` form),
@@ -921,6 +928,17 @@ per-bucket Merkle digests, fetches key digests only for differing buckets, pushe
 repair envelopes stamped with each key's HLC stamp (or a deterministic genesis stamp when
 no local stamp exists, without advancing the local clock) and reports
 `409 E_FEDERATION_BUCKET_MISMATCH` when bucket counts disagree.
+
+A read-only standby (`acceptLocalWrites: false`) that declares `peers` treats them as
+watermark subscription targets. Its `start()` polls `POST /federation/watermark` on each
+target every `dispatchIntervalMs` (and once on `POST /federation/sync`), validates the
+reply shape, that `origin` matches the peer cluster id and that every `groupId` is
+configured, and updates `subscriptions[]`: `remoteApplied` is the maximum peer
+`appliedIndex`, `localApplied` is the highest `(origin, group, lsn)` inbox position ingested
+from that origin, `lag = max(0, remoteApplied - localApplied)`, and failed rounds keep the
+last good readings while recording the named error. A writable node returns `subscriptions:
+[]` and never polls; a read-only node returns `peers: []`. `POST /federation/sync` on a
+read-only node refreshes its subscriptions and returns them in `subscriptions`.
 
 ### 9.3 Single-node implementation limits
 

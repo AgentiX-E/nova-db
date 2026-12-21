@@ -73,7 +73,7 @@ function parseFederationFlags(argv: readonly string[]): FederationConfig | undef
   const allowRaw = flagValue(argv, '--federation-allow');
   const allow =
     allowRaw === undefined || allowRaw.length === 0
-      ? []
+      ? undefined
       : allowRaw.split(',').map((entry) => entry.trim());
   const numeric = (flag: string, min: number, max: number): number | undefined =>
     integerFlag(flagValue(argv, flag), flag, min, max);
@@ -90,7 +90,7 @@ function parseFederationFlags(argv: readonly string[]): FederationConfig | undef
     topology: topologyRaw,
     acceptLocalWrites,
     peers,
-    allow,
+    ...(allow === undefined ? {} : { allow }),
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
     ...(quotaPerMinute === undefined ? {} : { quotaPerMinute }),
     ...(maxAttempts === undefined ? {} : { maxAttempts }),

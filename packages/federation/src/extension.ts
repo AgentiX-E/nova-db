@@ -98,6 +98,7 @@ class FederationClusterExtension implements ClusterFederationExtension {
     registrar.post('/federation/envelopes', (context) => runtime.ingest(context.body));
     registrar.post('/federation/digest', (context) => runtime.digest(context.body));
     registrar.post('/federation/bucket-keys', (context) => runtime.bucketKeys(context.body));
+    registrar.post('/federation/watermark', (context) => runtime.watermark(context.body));
   }
 }
 

@@ -372,6 +372,7 @@ interface EvalContext {
   readonly visited: Set<string>;
   readonly remote: ReadonlyMap<string, SparqlRemoteSlice> | undefined;
   readonly anchors: QueryAnchor[];
+  readonly federatedVariables: Set<string>;
   readonly aggregateMembers?: readonly Binding[];
 }
 
@@ -2686,6 +2687,9 @@ function evaluateGroup(group: PatternGroup, initial: readonly Binding[], ctx: Ev
         if (!ctx.anchors.some((anchor) => anchor.fetchSnapshotDigest === slice.anchor.fetchSnapshotDigest)) {
           ctx.anchors.push(slice.anchor);
         }
+        for (const binding of slice.bindings) {
+          for (const name of binding.keys()) ctx.federatedVariables.add(name);
+        }
         solutions = joinSolutionSets(solutions, slice.bindings);
         break;
       }
@@ -2818,7 +2822,23 @@ function aggregateValue(
     }
     return best;
   }
-  if (call.fn === 'SUM') return sumTerms(terms);
+  if (call.fn === 'SUM') {
+    const joinedFromFanout =
+      ctx.federatedVariables.size > 0 &&
+      members.some((member) => [...ctx.federatedVariables].some((name) => member.has(name)));
+    if (joinedFromFanout) {
+      throw new NovaError(
+        'FANOUT_SUM_REJECTED',
+        'SUM cannot aggregate rows joined from cross-DC SERVICE fan-out',
+        {
+          function: 'SUM',
+          federatedVariables: [...ctx.federatedVariables].sort(compareStrings),
+          boundary: FEDERATED_INSTANT_BOUNDARY,
+        },
+      );
+    }
+    return sumTerms(terms);
+  }
   return averageTerms(terms);
 }
 
@@ -3207,6 +3227,7 @@ export function evaluateSparql(
     visited: new Set(),
     remote: options.remote,
     anchors: [],
+    federatedVariables: new Set(),
   };
   if (parsed.parsed.kind === 'ask') {
     const found = evaluateGroup(parsed.parsed.group, [new Map()], ctx).length > 0;

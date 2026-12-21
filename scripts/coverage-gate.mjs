@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import process from 'node:process';
 
@@ -7,6 +7,7 @@ const ROOT = new URL('..', import.meta.url).pathname;
 const REPORT_DIR = join(ROOT, 'coverage');
 const THRESHOLD = 95;
 
+rmSync(join(REPORT_DIR, 'tmp'), { recursive: true, force: true });
 mkdirSync(REPORT_DIR, { recursive: true });
 const c8Path = join(ROOT, 'node_modules', 'c8', 'bin', 'c8.js');
 if (!existsSync(c8Path)) {

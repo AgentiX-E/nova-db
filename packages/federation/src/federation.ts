@@ -12,6 +12,7 @@ import type {
   FederationKeyDigest,
   FederationPeerConfig,
   FederationTopology,
+  FederationWatermarkResult,
 } from '@agentix-e/novadb-specs';
 import type { AppliedOutcome, RaftLogEntry } from '@agentix-e/novadb-cluster';
 
@@ -177,9 +178,6 @@ export function parseFederationConfig(input: FederationConfig): ResolvedFederati
   });
   if (acceptLocalWrites && peers.length === 0) {
     throw new FederationConfigError('a writable federation requires at least one outbound peer');
-  }
-  if (!acceptLocalWrites && peers.length > 0) {
-    throw new FederationConfigError('a read-only federation must not define outbound peers');
   }
   if (!acceptLocalWrites && allow.length === 0) {
     throw new FederationConfigError('a read-only federation requires a non-empty allow list');
@@ -623,6 +621,45 @@ export function parseDigestResult(value: unknown): FederationDigestResult {
     });
   });
   return Object.freeze({ origin: value.origin, groups: Object.freeze(groups) });
+}
+
+const WATERMARK_ROLES: readonly string[] = ['leader', 'follower', 'candidate'];
+
+/** Validate the peer reply of `POST /federation/watermark`. */
+export function parseWatermarkResult(value: unknown): FederationWatermarkResult {
+  if (!isPlainObject(value)) throw invalidResponse('watermark result must be an object');
+  rejectExtraFields(value, ['origin', 'clock', 'groups'], 'watermark');
+  if (!isId(value.origin)) throw invalidResponse('watermark origin is malformed');
+  if (typeof value.clock !== 'string' || parseStamp(value.clock) === null) {
+    throw invalidResponse('watermark clock is not a canonical HLC stamp');
+  }
+  if (!Array.isArray(value.groups) || value.groups.length === 0 || value.groups.length > 1024) {
+    throw invalidResponse('watermark groups must contain 1..1024 groups');
+  }
+  const seen = new Set<string>();
+  const groups = value.groups.map((entry, index) => {
+    const label = `watermark.groups[${index}]`;
+    if (!isPlainObject(entry)) throw invalidResponse(`${label} must be an object`);
+    rejectExtraFields(entry, ['groupId', 'appliedIndex', 'commitIndex', 'term', 'role'], label);
+    if (!isId(entry.groupId)) throw invalidResponse(`${label}.groupId is malformed`);
+    if (seen.has(entry.groupId)) throw invalidResponse(`${label}.groupId repeats ${entry.groupId}`);
+    seen.add(entry.groupId);
+    if (!isNonNegativeInteger(entry.appliedIndex) || !isNonNegativeInteger(entry.commitIndex)) {
+      throw invalidResponse(`${label} indices must be non-negative integers`);
+    }
+    if (!isNonNegativeInteger(entry.term)) throw invalidResponse(`${label}.term must be a non-negative integer`);
+    if (typeof entry.role !== 'string' || !WATERMARK_ROLES.includes(entry.role)) {
+      throw invalidResponse(`${label}.role is not recognized`);
+    }
+    return Object.freeze({
+      groupId: entry.groupId,
+      appliedIndex: entry.appliedIndex,
+      commitIndex: entry.commitIndex,
+      term: entry.term,
+      role: entry.role as FederationWatermarkResult['groups'][number]['role'],
+    });
+  });
+  return Object.freeze({ origin: value.origin, clock: value.clock, groups: Object.freeze(groups) });
 }
 
 /** Validate the peer reply of `POST /federation/bucket-keys`. */

@@ -1,5 +1,7 @@
 /** Multi-cluster federation contracts shared by the cluster runtime and gateways. */
 
+import type { ClusterRole } from './cluster.ts';
+
 export type FederationTopology = 'active-active' | 'primary-standby';
 export type FederationEnvelopeKind = 'entry' | 'repair';
 export type FederationOp = 'SET' | 'DELETE' | 'NOOP';
@@ -106,6 +108,33 @@ export interface FederationStatus {
     readonly duplicates: number;
     readonly stale: number;
   };
+  readonly subscriptions: readonly FederationSubscriptionStatus[];
+}
+
+export interface FederationWatermarkGroup {
+  readonly groupId: string;
+  readonly appliedIndex: number;
+  readonly commitIndex: number;
+  readonly term: number;
+  readonly role: ClusterRole;
+}
+
+/** Local commit watermark one node publishes for read-only standby subscribers. */
+export interface FederationWatermarkResult {
+  readonly origin: string;
+  readonly clock: string;
+  readonly groups: readonly FederationWatermarkGroup[];
+}
+
+/** Last observed commit watermark of one read-only standby subscription. */
+export interface FederationSubscriptionStatus {
+  readonly clusterId: string;
+  readonly url: string;
+  readonly rounds: number;
+  readonly remoteApplied: number | null;
+  readonly localApplied: number;
+  readonly lag: number | null;
+  readonly lastError: string | null;
 }
 
 export interface FederationPeerSyncSummary {
@@ -127,4 +156,5 @@ export interface FederationSyncSummary {
   readonly topology: FederationTopology;
   readonly acceptLocalWrites: boolean;
   readonly peers: readonly FederationPeerSyncSummary[];
+  readonly subscriptions: readonly FederationSubscriptionStatus[];
 }

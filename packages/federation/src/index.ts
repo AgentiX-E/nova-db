@@ -33,6 +33,7 @@ export {
   parseFederationConfig,
   parseIngestResult,
   parseStamp,
+  parseWatermarkResult,
   positionKey,
   pruneQuotaWindow,
   remoteStatusError,
