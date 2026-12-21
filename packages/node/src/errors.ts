@@ -145,6 +145,25 @@ export type NovaErrorCode =
   | 'E_AUDIT_BAD_ENTRY'
   | 'E_AUDIT_SEQ_GAP'
   | 'E_AUDIT_UNKNOWN_OP'
+  | 'E_AI_BAD_REQUEST'
+  | 'E_AI_LLM_NOT_CONFIGURED'
+  | 'E_AI_EMBEDDING_NOT_CONFIGURED'
+  | 'E_AI_LLM_BAD_RESPONSE'
+  | 'E_AI_EMBEDDING_BAD_RESPONSE'
+  | 'E_AI_LLM_TIMEOUT'
+  | 'E_AI_EMBEDDING_TIMEOUT'
+  | 'E_AI_LLM_HTTP_STATUS'
+  | 'E_AI_EMBEDDING_HTTP_STATUS'
+  | 'E_AI_LLM_TRANSPORT'
+  | 'E_AI_EMBEDDING_TRANSPORT'
+  | 'E_AI_LLM_QUOTA_EXHAUSTED'
+  | 'E_AI_EMBEDDING_QUOTA_EXHAUSTED'
+  | 'E_AI_PROVIDER_NOT_FOUND'
+  | 'E_AI_PROVIDER_TIE'
+  | 'E_AI_PROVIDER_DUPLICATE'
+  | 'E_AI_BUDGET_EXCEEDED'
+  | 'E_AI_DIMENSION_MISMATCH'
+  | 'E_AI_BATCH_LIMIT'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -390,6 +409,25 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_AUDIT_BAD_ENTRY: { status: 409, title: 'Audit entry lacks an op or target', retryable: false },
   E_AUDIT_SEQ_GAP: { status: 409, title: 'Audit sequence numbers are not dense', retryable: false },
   E_AUDIT_UNKNOWN_OP: { status: 409, title: 'Replay has no handler for this audit op', retryable: false },
+  E_AI_BAD_REQUEST: { status: 422, title: 'AI request or provider descriptor is malformed', retryable: false },
+  E_AI_LLM_NOT_CONFIGURED: { status: 503, title: 'LLM provider is not configured', retryable: false },
+  E_AI_EMBEDDING_NOT_CONFIGURED: { status: 503, title: 'Embedding provider is not configured', retryable: false },
+  E_AI_LLM_BAD_RESPONSE: { status: 502, title: 'LLM response is malformed', retryable: true },
+  E_AI_EMBEDDING_BAD_RESPONSE: { status: 502, title: 'Embedding response is malformed', retryable: true },
+  E_AI_LLM_TIMEOUT: { status: 504, title: 'LLM request timed out', retryable: true },
+  E_AI_EMBEDDING_TIMEOUT: { status: 504, title: 'Embedding request timed out', retryable: true },
+  E_AI_LLM_HTTP_STATUS: { status: 502, title: 'LLM provider returned an error status', retryable: true },
+  E_AI_EMBEDDING_HTTP_STATUS: { status: 502, title: 'Embedding provider returned an error status', retryable: true },
+  E_AI_LLM_TRANSPORT: { status: 502, title: 'LLM provider transport failed', retryable: true },
+  E_AI_EMBEDDING_TRANSPORT: { status: 502, title: 'Embedding provider transport failed', retryable: true },
+  E_AI_LLM_QUOTA_EXHAUSTED: { status: 429, title: 'LLM provider quota or rate limit exhausted', retryable: true },
+  E_AI_EMBEDDING_QUOTA_EXHAUSTED: { status: 429, title: 'Embedding provider quota or rate limit exhausted', retryable: true },
+  E_AI_PROVIDER_NOT_FOUND: { status: 404, title: 'No provider is registered for the token', retryable: false },
+  E_AI_PROVIDER_TIE: { status: 409, title: 'Provider priority tie requires explicit selection', retryable: true },
+  E_AI_PROVIDER_DUPLICATE: { status: 409, title: 'Provider id is already registered for the token', retryable: false },
+  E_AI_BUDGET_EXCEEDED: { status: 429, title: 'AI token budget is exhausted', retryable: false },
+  E_AI_DIMENSION_MISMATCH: { status: 422, title: 'Embedding dimensions differ from the configured width', retryable: false },
+  E_AI_BATCH_LIMIT: { status: 422, title: 'Embedding batch exceeds the configured pending limit', retryable: false },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };
 

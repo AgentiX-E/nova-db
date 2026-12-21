@@ -509,3 +509,286 @@ test('parseUserConfig applies Workbench session defaults and validates the block
     assert.throws(() => parseUserConfig({ ...base, workbench }), { message });
   }
 });
+
+test('AI extension configuration defaults, normalizes and freezes llm, embedding and ai blocks', () => {
+  const defaults = parseUserConfig({ dataDir: '/tmp' });
+  assert.deepEqual(defaults.llm, {
+    enabled: true,
+    provider: 'openai-compatible',
+    baseUrl: null,
+    apiKeyRef: null,
+    model: null,
+    reasoningStyle: 'generic',
+    timeoutMs: 30000,
+    headers: {},
+    priority: 0,
+  });
+  assert.deepEqual(defaults.embedding, {
+    enabled: true,
+    provider: 'noop',
+    baseUrl: null,
+    apiKeyRef: null,
+    model: null,
+    dimensions: null,
+    batchSize: 64,
+    waitTimeMillis: 50,
+    maxPending: 1024,
+    priority: 0,
+  });
+  assert.deepEqual(defaults.ai, {
+    transport: { maxRetries: 8, timeoutMs: 60000, retryBudgetMs: 120000 },
+    budget: {
+      enabled: false,
+      maxTokensPerTenant: 0,
+      maxTokensPerRun: 0,
+      promptPerMillionCny: 0,
+      completionPerMillionCny: 0,
+      embeddingPerMillionCny: 0,
+    },
+    routing: {
+      enabled: false,
+      strongModel: null,
+      weakModel: null,
+      strongReasoningStyle: null,
+      weakReasoningStyle: null,
+    },
+    embedding: { cache: { enabled: true, scope: 'tenant', maxEntries: 1024 } },
+    agent: { maxSteps: 0, budgetChars: 40000 },
+    usage: { scope: 'tenant' },
+  });
+  assert.ok(Object.isFrozen(defaults.llm));
+  assert.ok(Object.isFrozen(defaults.llm.headers));
+  assert.ok(Object.isFrozen(defaults.embedding));
+  assert.ok(Object.isFrozen(defaults.ai));
+  assert.ok(Object.isFrozen(defaults.ai.transport));
+  assert.ok(Object.isFrozen(defaults.ai.budget));
+  assert.ok(Object.isFrozen(defaults.ai.routing));
+  assert.ok(Object.isFrozen(defaults.ai.embedding));
+  assert.ok(Object.isFrozen(defaults.ai.embedding.cache));
+  assert.ok(Object.isFrozen(defaults.ai.agent));
+  assert.ok(Object.isFrozen(defaults.ai.usage));
+
+  const custom = parseUserConfig({
+    dataDir: '/tmp',
+    llm: {
+      enabled: true,
+      provider: 'x-acme',
+      baseUrl: 'https://llm.example/v1',
+      apiKeyRef: 'env://ACME_LLM_KEY',
+      model: 'acme-chat',
+      reasoningStyle: 'deepseek',
+      timeoutMs: 45000,
+      headers: { 'X-Org': 'acme' },
+      priority: 7,
+    },
+    embedding: {
+      enabled: true,
+      provider: 'local-hash',
+      model: 'hash-v1',
+      dimensions: 16,
+      batchSize: 8,
+      waitTimeMillis: 0,
+      maxPending: 16,
+      priority: -3,
+    },
+    ai: {
+      transport: { maxRetries: 2, timeoutMs: 5000, retryBudgetMs: 9000 },
+      budget: {
+        enabled: true,
+        maxTokensPerTenant: 1000,
+        maxTokensPerRun: 100,
+        promptPerMillionCny: 1.5,
+        completionPerMillionCny: 4,
+        embeddingPerMillionCny: 0.25,
+      },
+      routing: {
+        enabled: true,
+        strongModel: 'r1',
+        weakModel: 'chat-v3',
+        strongReasoningStyle: 'deepseek',
+        weakReasoningStyle: 'generic',
+      },
+      embedding: { cache: { enabled: false, scope: 'tenant', maxEntries: 32 } },
+      agent: { maxSteps: 8, budgetChars: 1024 },
+      usage: { scope: 'tenant' },
+    },
+  });
+  assert.deepEqual(custom.llm, {
+    enabled: true,
+    provider: 'x-acme',
+    baseUrl: 'https://llm.example/v1',
+    apiKeyRef: 'env://ACME_LLM_KEY',
+    model: 'acme-chat',
+    reasoningStyle: 'deepseek',
+    timeoutMs: 45000,
+    headers: { 'X-Org': 'acme' },
+    priority: 7,
+  });
+  assert.ok(Object.isFrozen(custom.llm.headers));
+  assert.deepEqual(custom.embedding, {
+    enabled: true,
+    provider: 'local-hash',
+    baseUrl: null,
+    apiKeyRef: null,
+    model: 'hash-v1',
+    dimensions: 16,
+    batchSize: 8,
+    waitTimeMillis: 0,
+    maxPending: 16,
+    priority: -3,
+  });
+  assert.deepEqual(custom.ai.transport, { maxRetries: 2, timeoutMs: 5000, retryBudgetMs: 9000 });
+  assert.equal(custom.ai.budget.enabled, true);
+  assert.equal(custom.ai.routing.strongReasoningStyle, 'deepseek');
+  assert.equal(custom.ai.embedding.cache.enabled, false);
+  assert.equal(custom.ai.embedding.cache.maxEntries, 32);
+  assert.equal(custom.ai.agent.maxSteps, 8);
+  assert.equal(custom.ai.usage.scope, 'tenant');
+
+  const httpEmbedding = parseUserConfig({
+    dataDir: '/tmp',
+    llm: { enabled: false, model: 'unused-model' },
+    embedding: {
+      provider: 'http',
+      baseUrl: 'http://127.0.0.1:9000/v1',
+      apiKeyRef: 'EMBED_KEY',
+      model: 'embed-1',
+      dimensions: 3,
+    },
+  });
+  assert.equal(httpEmbedding.llm.baseUrl, null);
+  assert.equal(httpEmbedding.llm.enabled, false);
+  assert.equal(httpEmbedding.embedding.provider, 'http');
+  assert.equal(httpEmbedding.embedding.dimensions, 3);
+  const nullDimensions = parseUserConfig({
+    dataDir: '/tmp',
+    embedding: { provider: 'http', baseUrl: 'http://x', model: 'm', dimensions: null },
+  });
+  assert.equal(nullDimensions.embedding.dimensions, null);
+  const partialAi = parseUserConfig({
+    dataDir: '/tmp',
+    llm: { provider: 'x-custom' },
+    embedding: { provider: 'noop', enabled: false },
+    ai: {
+      budget: { enabled: true, maxTokensPerRun: 10 },
+      routing: { enabled: true, weakModel: 'weak-1' },
+    },
+  });
+  assert.equal(partialAi.llm.provider, 'x-custom');
+  assert.equal(partialAi.embedding.enabled, false);
+  assert.equal(partialAi.ai.budget.maxTokensPerTenant, 0);
+  assert.equal(partialAi.ai.routing.strongModel, null);
+});
+
+test('AI extension configuration rejects malformed llm, embedding and ai fields', () => {
+  const base = { dataDir: '/tmp' };
+  const cases: readonly [Record<string, unknown>, string][] = [
+    [{ llm: 'x' }, 'llm: must be an object'],
+    [{ llm: { extra: 1 } }, 'llm.extra: unknown configuration key'],
+    [{ llm: { enabled: 'yes' } }, 'llm.enabled: must be a boolean'],
+    [{ llm: { provider: 'Bad' } }, "llm.provider: must be 'openai-compatible', 'noop' or an 'x-*' provider"],
+    [{ llm: { provider: 'x-' } }, "llm.provider: must be 'openai-compatible', 'noop' or an 'x-*' provider"],
+    [{ llm: { baseUrl: '' } }, 'llm.baseUrl: must be a non-empty string or null'],
+    [{ llm: { baseUrl: 'ftp://host' } }, 'llm.baseUrl: must be an http(s) URL'],
+    [{ llm: { baseUrl: 'not a url' } }, 'llm.baseUrl: must be an http(s) URL'],
+    [{ llm: { apiKeyRef: 'bad-key!' } }, 'llm.apiKeyRef: must be an environment variable reference name'],
+    [{ llm: { model: '   ' } }, 'llm.model: must be a non-empty string or null'],
+    [{ llm: { model: 7 } }, 'llm.model: must be a non-empty string or null'],
+    [{ llm: { reasoningStyle: 'o1' } }, "llm.reasoningStyle: must be 'generic' or 'deepseek'"],
+    [{ llm: { timeoutMs: 0 } }, 'llm.timeoutMs: must be in [1, 600000]'],
+    [{ llm: { timeoutMs: 600001 } }, 'llm.timeoutMs: must be in [1, 600000]'],
+    [{ llm: { timeoutMs: 1.5 } }, 'llm.timeoutMs: must be an integer'],
+    [{ llm: { headers: 'x' } }, 'llm.headers: must be an object of header entries'],
+    [{ llm: { headers: { 'Bad Header': 'x' } } }, 'llm.headers.Bad Header: must be a valid header name'],
+    [{ llm: { headers: { authorization: 'Bearer x' } } }, 'llm.headers.authorization: credential headers are forbidden'],
+    [{ llm: { headers: { Authorization: 'Bearer x' } } }, 'llm.headers.Authorization: credential headers are forbidden'],
+    [{ llm: { headers: { 'X-Api-Key': 'x' } } }, 'llm.headers.X-Api-Key: credential headers are forbidden'],
+    [{ llm: { headers: { Cookie: 'a=b' } } }, 'llm.headers.Cookie: credential headers are forbidden'],
+    [{ llm: { headers: { 'x-a': '' } } }, 'llm.headers.x-a: must be a single-line non-empty string'],
+    [{ llm: { headers: { 'x-a': 7 } } }, 'llm.headers.x-a: must be a single-line non-empty string'],
+    [{ llm: { headers: { 'x-a': 'a\nb' } } }, 'llm.headers.x-a: must be a single-line non-empty string'],
+    [{ llm: { priority: 10001 } }, 'llm.priority: must be in [-10000, 10000]'],
+    [{ llm: { priority: 1.5 } }, 'llm.priority: must be an integer'],
+    [{ llm: { baseUrl: 'http://llm' } }, 'llm.model: is required when llm.baseUrl is set'],
+    [{ llm: { model: 'm' } }, 'llm.baseUrl: is required when llm.model is set'],
+    [{ embedding: 'x' }, 'embedding: must be an object'],
+    [{ embedding: { extra: 1 } }, 'embedding.extra: unknown configuration key'],
+    [{ embedding: { enabled: 'yes' } }, 'embedding.enabled: must be a boolean'],
+    [
+      { embedding: { provider: 'Bad' } },
+      "embedding.provider: must be 'noop', 'http', 'local-hash' or an 'x-*' provider",
+    ],
+    [{ embedding: { apiKeyRef: '1BAD' } }, 'embedding.apiKeyRef: must be an environment variable reference name'],
+    [{ embedding: { model: '' } }, 'embedding.model: must be a non-empty string or null'],
+    [{ embedding: { dimensions: 0 } }, 'embedding.dimensions: must be in [1, 65536]'],
+    [{ embedding: { dimensions: 65537 } }, 'embedding.dimensions: must be in [1, 65536]'],
+    [{ embedding: { dimensions: 1.5 } }, 'embedding.dimensions: must be an integer'],
+    [{ embedding: { batchSize: 0 } }, 'embedding.batchSize: must be in [1, 1024]'],
+    [{ embedding: { batchSize: 1025 } }, 'embedding.batchSize: must be in [1, 1024]'],
+    [{ embedding: { waitTimeMillis: -1 } }, 'embedding.waitTimeMillis: must be in [0, 60000]'],
+    [{ embedding: { waitTimeMillis: 60001 } }, 'embedding.waitTimeMillis: must be in [0, 60000]'],
+    [{ embedding: { maxPending: 0 } }, 'embedding.maxPending: must be in [1, 100000]'],
+    [{ embedding: { maxPending: 100001 } }, 'embedding.maxPending: must be in [1, 100000]'],
+    [
+      { embedding: { batchSize: 10, maxPending: 5 } },
+      'embedding.batchSize: must not exceed embedding.maxPending',
+    ],
+    [{ embedding: { priority: -10001 } }, 'embedding.priority: must be in [-10000, 10000]'],
+    [
+      { embedding: { provider: 'http', baseUrl: 'http://emb' } },
+      'embedding.model: is required when embedding.baseUrl is set',
+    ],
+    [
+      { embedding: { provider: 'http', model: 'm' } },
+      'embedding.baseUrl: is required when embedding.model is set',
+    ],
+    [{ ai: 'x' }, 'ai: must be an object'],
+    [{ ai: { extra: 1 } }, 'ai.extra: unknown configuration key'],
+    [{ ai: { transport: 'x' } }, 'ai.transport: must be an object'],
+    [{ ai: { transport: { extra: 1 } } }, 'ai.transport.extra: unknown configuration key'],
+    [{ ai: { transport: { maxRetries: -1 } } }, 'ai.transport.maxRetries: must be in [0, 64]'],
+    [{ ai: { transport: { maxRetries: 65 } } }, 'ai.transport.maxRetries: must be in [0, 64]'],
+    [{ ai: { transport: { timeoutMs: 0 } } }, 'ai.transport.timeoutMs: must be in [1, 600000]'],
+    [{ ai: { transport: { retryBudgetMs: 0 } } }, 'ai.transport.retryBudgetMs: must be in [1, 3600000]'],
+    [{ ai: { transport: { retryBudgetMs: 3600001 } } }, 'ai.transport.retryBudgetMs: must be in [1, 3600000]'],
+    [{ ai: { budget: 'x' } }, 'ai.budget: must be an object'],
+    [{ ai: { budget: { extra: 1 } } }, 'ai.budget.extra: unknown configuration key'],
+    [{ ai: { budget: { enabled: 'yes' } } }, 'ai.budget.enabled: must be a boolean'],
+    [{ ai: { budget: { maxTokensPerTenant: -1 } } }, 'ai.budget.maxTokensPerTenant: must be in [0, 1000000000000]'],
+    [{ ai: { budget: { maxTokensPerRun: 1000000000001 } } }, 'ai.budget.maxTokensPerRun: must be in [0, 1000000000000]'],
+    [{ ai: { budget: { promptPerMillionCny: -1 } } }, 'ai.budget.promptPerMillionCny: must be a finite number in [0, 10000]'],
+    [{ ai: { budget: { promptPerMillionCny: Number.NaN } } }, 'ai.budget.promptPerMillionCny: must be a finite number in [0, 10000]'],
+    [{ ai: { budget: { completionPerMillionCny: 10001 } } }, 'ai.budget.completionPerMillionCny: must be a finite number in [0, 10000]'],
+    [{ ai: { budget: { embeddingPerMillionCny: '1' } } }, 'ai.budget.embeddingPerMillionCny: must be a finite number in [0, 10000]'],
+    [{ ai: { budget: { enabled: true } } }, 'ai.budget: must set maxTokensPerTenant or maxTokensPerRun when enabled'],
+    [{ ai: { routing: 'x' } }, 'ai.routing: must be an object'],
+    [{ ai: { routing: { extra: 1 } } }, 'ai.routing.extra: unknown configuration key'],
+    [{ ai: { routing: { enabled: 'yes' } } }, 'ai.routing.enabled: must be a boolean'],
+    [{ ai: { routing: { strongModel: ' ' } } }, 'ai.routing.strongModel: must be a non-empty string or null'],
+    [{ ai: { routing: { weakModel: 7 } } }, 'ai.routing.weakModel: must be a non-empty string or null'],
+    [{ ai: { routing: { strongReasoningStyle: 'x' } } }, "ai.routing.strongReasoningStyle: must be 'generic' or 'deepseek'"],
+    [{ ai: { routing: { weakReasoningStyle: 'x' } } }, "ai.routing.weakReasoningStyle: must be 'generic' or 'deepseek'"],
+    [{ ai: { routing: { enabled: true } } }, 'ai.routing: must set strongModel or weakModel when routing is enabled'],
+    [{ ai: { embedding: 'x' } }, 'ai.embedding: must be an object'],
+    [{ ai: { embedding: { extra: 1 } } }, 'ai.embedding.extra: unknown configuration key'],
+    [{ ai: { embedding: { cache: 'x' } } }, 'ai.embedding.cache: must be an object'],
+    [{ ai: { embedding: { cache: { extra: 1 } } } }, 'ai.embedding.cache.extra: unknown configuration key'],
+    [{ ai: { embedding: { cache: { enabled: 'yes' } } } }, 'ai.embedding.cache.enabled: must be a boolean'],
+    [{ ai: { embedding: { cache: { scope: 'global' } } } }, "ai.embedding.cache.scope: must be 'tenant'"],
+    [{ ai: { embedding: { cache: { maxEntries: 0 } } } }, 'ai.embedding.cache.maxEntries: must be in [1, 100000]'],
+    [{ ai: { embedding: { cache: { maxEntries: 100001 } } } }, 'ai.embedding.cache.maxEntries: must be in [1, 100000]'],
+    [{ ai: { agent: 'x' } }, 'ai.agent: must be an object'],
+    [{ ai: { agent: { extra: 1 } } }, 'ai.agent.extra: unknown configuration key'],
+    [{ ai: { agent: { maxSteps: -1 } } }, 'ai.agent.maxSteps: must be in [0, 1000]'],
+    [{ ai: { agent: { maxSteps: 1001 } } }, 'ai.agent.maxSteps: must be in [0, 1000]'],
+    [{ ai: { agent: { budgetChars: 0 } } }, 'ai.agent.budgetChars: must be in [1, 10000000]'],
+    [{ ai: { agent: { budgetChars: 10000001 } } }, 'ai.agent.budgetChars: must be in [1, 10000000]'],
+    [{ ai: { usage: 'x' } }, 'ai.usage: must be an object'],
+    [{ ai: { usage: { extra: 1 } } }, 'ai.usage.extra: unknown configuration key'],
+    [{ ai: { usage: { scope: 'global' } } }, "ai.usage.scope: must be 'tenant'"],
+    [{ ai: { usage: { scope: 7 } } }, "ai.usage.scope: must be 'tenant'"],
+  ];
+  for (const [overrides, message] of cases) {
+    assert.throws(() => parseUserConfig({ ...base, ...overrides }), { message });
+  }
+});

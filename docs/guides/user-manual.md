@@ -48,6 +48,7 @@ existing one.
 | Tenant | `/tenants` and nested role, binding, quota, audit, support-grant paths | Multi-tenant administration (17 methods) and the owner of a tenant-scoped data key space |
 | Manifest | `/manifests`, `/manifests/{id}` | Frozen, directly addressable snapshot descriptors |
 | Workbench | `/workbench/*` | Server-compiled and stored view descriptors, data-by-reference access, layouts, action dispatch, renderer negotiation and registration, adapters, locale copy catalogues, window pagination, AG-UI SSE streams and the browser manifest |
+| AI extension | `/llm/chat`, `/embedding/embed`, `/ai/usage`, `/admin/llm/*`, `/admin/embedding/*` | Provider-agnostic LLM chat and embedding calls, per-tenant usage/budget ledger, embedding cache status, and runtime provider capabilities, resolution and registration |
 
 ## 4. Response envelope
 
@@ -218,6 +219,19 @@ Errors use `application/problem+json`:
 | `ONTOLOGY_POISON_GRAPH` | 422 | Closure exceeded the distinct-node guard; `context` carries `seen` and `maxNodes` |
 | `OWL_DL_FULL_REASONING_UNSUPPORTED` | 422 | `profile: "owl2dl"` requested online tableau reasoning at query time |
 | `DL_CLASSIFICATION_PENDING` | 503 | `profile: "owl2dl-frozen"` has no completed classification job |
+| `E_AI_BAD_REQUEST` | 422 | Chat, embedding or provider registration body is malformed |
+| `E_AI_LLM_NOT_CONFIGURED` / `E_AI_EMBEDDING_NOT_CONFIGURED` | 503 | No provider is configured for the token or its credential reference resolved to nothing |
+| `E_AI_LLM_BAD_RESPONSE` / `E_AI_EMBEDDING_BAD_RESPONSE` | 502 | Provider response fails JSON or completion shape/usage validation |
+| `E_AI_LLM_TIMEOUT` / `E_AI_EMBEDDING_TIMEOUT` | 504 | Provider request exceeded its timeout; retryable |
+| `E_AI_LLM_HTTP_STATUS` / `E_AI_EMBEDDING_HTTP_STATUS` | 502 | Provider answered a non-retryable error status; upstream body is truncated to 200 characters |
+| `E_AI_LLM_TRANSPORT` / `E_AI_EMBEDDING_TRANSPORT` | 502 | Provider connection failed or threw an untyped failure; retryable |
+| `E_AI_LLM_QUOTA_EXHAUSTED` / `E_AI_EMBEDDING_QUOTA_EXHAUSTED` | 429 | Provider HTTP 429 survived the retry budget; carries attempts and optional `retryAfterSeconds` |
+| `E_AI_PROVIDER_NOT_FOUND` | 404 | No provider is registered for the token |
+| `E_AI_PROVIDER_TIE` | 409 | Two providers share the highest priority on a token |
+| `E_AI_PROVIDER_DUPLICATE` | 409 | Provider id is already registered for the token |
+| `E_AI_BUDGET_EXCEEDED` | 429 | Tenant or run token budget is exhausted; `context.scope` is `tenant` or `run` |
+| `E_AI_DIMENSION_MISMATCH` | 422 | Embedding vector width differs from the configured or provider-declared width |
+| `E_AI_BATCH_LIMIT` | 422 | Embedding input length exceeds `embedding.maxPending` |
 
 ## 6. Idempotency, pagination, and limits
 
@@ -633,6 +647,49 @@ scoping on a layout filters only the outer `rows` field, not panel rows. Transcr
 export, official AG-UI client streams and non-chart browser renderers remain design-only.
 Audit routes require `workbench.audit.enabled`.
 
+### 7.6 AI extension provider plane
+
+The gateway exposes a provider-agnostic AI plane over the same envelope and tenancy checks.
+The `default` namespace is admitted without tenant bindings; a named tenant needs a custom
+role carrying `novadb.extension.llm:invoke` for LLM, usage and LLM admin routes or
+`novadb.extension.embedding:query` for embedding and embedding admin routes.
+
+| Route | Behavior |
+|---|---|
+| `POST /llm/chat` | Validate a closed chat body (`messages`, optional `model`, `tier`, `temperature`, `topP`, `maxTokens`, `reasoning`, `tools`, `toolChoice`, `responseFormat`, `runId`), apply tier routing when enabled, call the resolved provider and record usage |
+| `POST /embedding/embed` | Validate `{input, model?}`, deduplicate texts, serve per-tenant cached vectors, batch uncached texts by `embedding.batchSize`, record usage and return vectors in input order |
+| `GET /ai/usage` | Per-tenant LLM/embedding counters, budget snapshot (`usedTokens`, `costMicros`, `costCny`, `remainingTokens`, `exhausted`, per-run tokens) and embedding cache snapshot (`entries`, `hits`, `misses`, `savedTokens`) |
+| `GET /admin/llm/capabilities` | LLM configuration summary, top provider capabilities, candidate list, routing summary and budget summary |
+| `POST /admin/llm/resolve` | Resolve the token (`novadb.ai.llm` or alias `novadb.llm.provider`) to the selected provider, priority and candidates |
+| `POST /admin/llm/providers` | Register an OpenAI-compatible provider (`id`, `baseUrl`, `model`, optional `apiKeyRef`, `reasoningStyle`, `timeoutMs`, `headers`, `priority`); returns `{provider}` |
+| `GET /admin/embedding/capabilities` | Embedding configuration summary, provider capabilities, candidates and cache status |
+| `POST /admin/embedding/resolve` | Resolve `novadb.ai.embedding` or alias `novadb.embedding.provider` |
+| `POST /admin/embedding/providers` | Register an `http` provider (`baseUrl`, `model`, optional `apiKeyRef`, `dimensions`, `priority`) or `local-hash` provider (optional `model`, `dimensions` default `384`, `priority`; `baseUrl`/`apiKeyRef` refused) |
+
+`POST /llm/chat` returns `{content, reasoningContent, finishReason, model, usage}`; reasoning
+usage includes `reasoningTokens` when the provider reports it. With `ai.routing.enabled`, a
+missing explicit `model` is resolved by `tier` (`strong` or `weak`; the default is `strong`
+when reasoning is enabled and `weak` otherwise), with optional per-tier reasoning-style
+overrides. `POST /embedding/embed` returns `{vectors, model, dimensions, usage: {tokens,
+requests, cacheHits}}`.
+
+Provider selection is deterministic: providers are stored per canonical token with
+`llm.priority` / `embedding.priority` ordering; duplicate ids fail with
+`409 E_AI_PROVIDER_DUPLICATE`, equal top priority fails with `409 E_AI_PROVIDER_TIE`, and an
+empty token fails with `404 E_AI_PROVIDER_NOT_FOUND`. API keys are referenced, never stored:
+`llm.apiKeyRef` and `embedding.apiKeyRef` name an environment variable or `env://NAME` and
+are resolved at call time; credential-bearing custom headers are rejected at configuration
+and registration. HTTP calls retry 429 and 5xx within `ai.transport.maxRetries` and
+`ai.transport.retryBudgetMs`, honoring `Retry-After`; exhausted 429s surface as retryable
+quota errors. When `ai.budget.enabled` is true, tenant and run token caps are checked before
+each call and refusals answer `429 E_AI_BUDGET_EXCEEDED`; usage prices are recorded in CNY
+micros as `round(tokens * perMillionPrice)` and reported as `costCny = costMicros / 1e6`.
+
+Implementation limits: the provider registry, usage ledger and embedding cache are
+per-process in memory and reset on restart; streaming chat (`POST /llm/chat/stream`) and
+`/v1/*` prefix aliases are not implemented; custom providers and credential resolvers are
+injected through the server options in embedding applications; no external AI SDK is used.
+
 ## 8. Configuration
 
 Configuration follows a three-level permission model: **frozen** (immutable after startup),
@@ -641,8 +698,9 @@ through the control plane).
 
 | Area | Representative keys | Level | Default |
 |---|---|---|---|
-| LLM provider | `llm.provider`, `llm.baseUrl`, `llm.apiKeyRef`, `llm.model`, `llm.reasoningStyle`, `llm.timeoutMs` | startup | provider `openai-compatible`; key reference required for real calls |
-| Embeddings | `embedding.provider`, `embedding.baseUrl`, `embedding.apiKeyRef`, `embedding.model`, `embedding.dimensions`, `embedding.batchSize` | startup | provider `noop` |
+| LLM provider | `llm.enabled`, `llm.provider`, `llm.baseUrl`, `llm.apiKeyRef`, `llm.model`, `llm.reasoningStyle`, `llm.timeoutMs`, `llm.headers`, `llm.priority` | startup | enabled, provider `openai-compatible`; key reference required for real calls; timeout `30000`; priority `0` |
+| Embeddings | `embedding.enabled`, `embedding.provider`, `embedding.baseUrl`, `embedding.apiKeyRef`, `embedding.model`, `embedding.dimensions`, `embedding.batchSize`, `embedding.waitTimeMillis`, `embedding.maxPending`, `embedding.priority` | startup | enabled, provider `noop`; batch `64`; wait `50`; max pending `1024`; priority `0` |
+| AI budget, routing and cache | `ai.budget.enabled`, `ai.budget.maxTokensPerTenant`, `ai.budget.maxTokensPerRun`, `ai.budget.promptPerMillionCny`, `ai.budget.completionPerMillionCny`, `ai.budget.embeddingPerMillionCny`, `ai.routing.enabled`, `ai.routing.strongModel`, `ai.routing.weakModel`, `ai.routing.strongReasoningStyle`, `ai.routing.weakReasoningStyle`, `ai.embedding.cache.enabled`, `ai.embedding.cache.scope`, `ai.embedding.cache.maxEntries`, `ai.usage.scope` | startup | budget disabled, caps `0`/`0`, prices `0`; routing disabled, models `null`; cache enabled, scope `tenant`, max entries `1024`; usage scope `tenant` |
 | Ontology learning | `ontology.learning.enabled`, `ontology.learning.minCount`, `ontology.learning.maxWords`, `ontology.learning.minCohesion` | startup | disabled, `1`, `3`, `0.5` |
 | Workbench session | `workbench.link.maxHops`, `workbench.link.channels`, `workbench.transports.offered`, `workbench.transports.accept`, `workbench.transports.require`, `workbench.transports.mode`, `workbench.audit.enabled`, `workbench.actionForwarding` | startup | `16`, `[]`, `["sse","long-poll"]`, `[]`, `["transport.resume"]`, `"strict"`, `false`, `true` |
 | Workbench control plane | `workbench.copy.availableLocales`, `workbench.copy.defaultLocale`, `workbench.copy.fallbackLocale`, `workbench.copy.catalogs`, `workbench.supportedMajors`, `workbench.allowThirdPartyRenderers`, `workbench.rendererDefaultPriority` | startup | `["zh-CN"]`, `"zh-CN"`, `null`, `{}`, `[1]`, `false`, `100` |

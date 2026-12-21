@@ -1,7 +1,15 @@
 import { X509Certificate, createPrivateKey, randomBytes } from 'node:crypto';
 import type {
+  AiConfig,
+  AiBudgetConfig,
+  AiEmbeddingCacheConfig,
+  AiRoutingConfig,
+  AiTransportConfig,
   AuthConfig,
+  EmbeddingConfig,
   LimitsConfig,
+  LlmConfig,
+  LlmReasoningStyle,
   LinkChannelDeclaration,
   LinkChannelType,
   ListenConfig,
@@ -34,7 +42,67 @@ const TOP_LEVEL_KEYS = new Set([
   'pg',
   'federation',
   'workbench',
+  'llm',
+  'embedding',
+  'ai',
 ]);
+const LLM_KEYS = new Set([
+  'enabled',
+  'provider',
+  'baseUrl',
+  'apiKeyRef',
+  'model',
+  'reasoningStyle',
+  'timeoutMs',
+  'headers',
+  'priority',
+]);
+const EMBEDDING_KEYS = new Set([
+  'enabled',
+  'provider',
+  'baseUrl',
+  'apiKeyRef',
+  'model',
+  'dimensions',
+  'batchSize',
+  'waitTimeMillis',
+  'maxPending',
+  'priority',
+]);
+const AI_KEYS = new Set(['transport', 'budget', 'routing', 'embedding', 'agent', 'usage']);
+const AI_TRANSPORT_KEYS = new Set(['maxRetries', 'timeoutMs', 'retryBudgetMs']);
+const AI_BUDGET_KEYS = new Set([
+  'enabled',
+  'maxTokensPerTenant',
+  'maxTokensPerRun',
+  'promptPerMillionCny',
+  'completionPerMillionCny',
+  'embeddingPerMillionCny',
+]);
+const AI_ROUTING_KEYS = new Set([
+  'enabled',
+  'strongModel',
+  'weakModel',
+  'strongReasoningStyle',
+  'weakReasoningStyle',
+]);
+const AI_EMBEDDING_KEYS = new Set(['cache']);
+const AI_CACHE_KEYS = new Set(['enabled', 'scope', 'maxEntries']);
+const AI_AGENT_KEYS = new Set(['maxSteps', 'budgetChars']);
+const AI_USAGE_KEYS = new Set(['scope']);
+const AI_PROVIDER_NAME = /^(?:noop|openai-compatible|x-[a-z][a-z0-9-]{0,31})$/;
+const EMBEDDING_PROVIDER_NAME = /^(?:noop|http|local-hash|x-[a-z][a-z0-9-]{0,31})$/;
+const API_KEY_REF = /^(?:env:\/\/)?[A-Za-z_][A-Za-z0-9_]*$/;
+const HEADER_NAME = /^[A-Za-z0-9-]{1,64}$/;
+const FORBIDDEN_HEADERS = new Set([
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+  'set-cookie',
+  'x-api-key',
+  'api-key',
+]);
+const REASONING_STYLES: readonly string[] = ['generic', 'deepseek'];
 const WORKBENCH_KEYS = new Set([
   'link',
   'transports',
@@ -527,6 +595,287 @@ function parseSupportedMajors(value: unknown): readonly number[] {
   return Object.freeze([...(value as number[])].sort((left, right) => left - right));
 }
 
+function parseNullableString(value: unknown, path: string): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new ConfigError(path, 'must be a non-empty string or null');
+  }
+  return value;
+}
+
+function parseBaseUrl(value: unknown, path: string): string | null {
+  const text = parseNullableString(value, path);
+  if (text === null) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(text);
+  } catch {
+    throw new ConfigError(path, 'must be an http(s) URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new ConfigError(path, 'must be an http(s) URL');
+  }
+  return text;
+}
+
+function parseApiKeyRef(value: unknown, path: string): string | null {
+  const text = parseNullableString(value, path);
+  if (text === null) return null;
+  if (!API_KEY_REF.test(text)) {
+    throw new ConfigError(path, 'must be an environment variable reference name');
+  }
+  return text;
+}
+
+function parseProviderHeaders(value: unknown): Readonly<Record<string, string>> {
+  if (value === undefined) return Object.freeze({});
+  if (!isRecord(value)) {
+    throw new ConfigError('llm.headers', 'must be an object of header entries');
+  }
+  const out: Record<string, string> = {};
+  for (const [name, raw] of Object.entries(value)) {
+    if (!HEADER_NAME.test(name)) {
+      throw new ConfigError(`llm.headers.${name}`, 'must be a valid header name');
+    }
+    if (FORBIDDEN_HEADERS.has(name.toLowerCase())) {
+      throw new ConfigError(`llm.headers.${name}`, 'credential headers are forbidden');
+    }
+    if (typeof raw !== 'string' || raw.length === 0 || raw.length > 4096 || /[\r\n]/.test(raw)) {
+      throw new ConfigError(`llm.headers.${name}`, 'must be a single-line non-empty string');
+    }
+    out[name] = raw;
+  }
+  return Object.freeze(out);
+}
+
+function parseReasoningStyle(value: unknown, path: string): LlmReasoningStyle {
+  if (value === undefined) return 'generic';
+  if (typeof value !== 'string' || !REASONING_STYLES.includes(value)) {
+    throw new ConfigError(path, "must be 'generic' or 'deepseek'");
+  }
+  return value as LlmReasoningStyle;
+}
+
+function parseLlm(value: unknown): LlmConfig {
+  const raw = value === undefined ? {} : expectObject(value, 'llm', LLM_KEYS);
+  const enabled = raw.enabled ?? true;
+  if (typeof enabled !== 'boolean') throw new ConfigError('llm.enabled', 'must be a boolean');
+  const provider = raw.provider ?? 'openai-compatible';
+  if (typeof provider !== 'string' || !AI_PROVIDER_NAME.test(provider)) {
+    throw new ConfigError('llm.provider', "must be 'openai-compatible', 'noop' or an 'x-*' provider");
+  }
+  const baseUrl = parseBaseUrl(raw.baseUrl, 'llm.baseUrl');
+  const apiKeyRef = parseApiKeyRef(raw.apiKeyRef, 'llm.apiKeyRef');
+  const model = parseNullableString(raw.model, 'llm.model');
+  const reasoningStyle = parseReasoningStyle(raw.reasoningStyle, 'llm.reasoningStyle');
+  const timeoutMs =
+    raw.timeoutMs === undefined ? 30000 : expectInteger(raw.timeoutMs, 'llm.timeoutMs', 1, 600_000);
+  const headers = parseProviderHeaders(raw.headers);
+  const priority =
+    raw.priority === undefined ? 0 : expectInteger(raw.priority, 'llm.priority', -10_000, 10_000);
+  if (enabled && provider === 'openai-compatible') {
+    if (baseUrl === null && model !== null) {
+      throw new ConfigError('llm.baseUrl', 'is required when llm.model is set');
+    }
+    if (baseUrl !== null && model === null) {
+      throw new ConfigError('llm.model', 'is required when llm.baseUrl is set');
+    }
+  }
+  return Object.freeze({
+    enabled,
+    provider,
+    baseUrl,
+    apiKeyRef,
+    model,
+    reasoningStyle,
+    timeoutMs,
+    headers,
+    priority,
+  });
+}
+
+function parseEmbedding(value: unknown): EmbeddingConfig {
+  const raw = value === undefined ? {} : expectObject(value, 'embedding', EMBEDDING_KEYS);
+  const enabled = raw.enabled ?? true;
+  if (typeof enabled !== 'boolean') throw new ConfigError('embedding.enabled', 'must be a boolean');
+  const provider = raw.provider ?? 'noop';
+  if (typeof provider !== 'string' || !EMBEDDING_PROVIDER_NAME.test(provider)) {
+    throw new ConfigError(
+      'embedding.provider',
+      "must be 'noop', 'http', 'local-hash' or an 'x-*' provider",
+    );
+  }
+  const baseUrl = parseBaseUrl(raw.baseUrl, 'embedding.baseUrl');
+  const apiKeyRef = parseApiKeyRef(raw.apiKeyRef, 'embedding.apiKeyRef');
+  const model = parseNullableString(raw.model, 'embedding.model');
+  let dimensions: number | null = null;
+  if (raw.dimensions !== undefined && raw.dimensions !== null) {
+    dimensions = expectInteger(raw.dimensions, 'embedding.dimensions', 1, 65_536);
+  }
+  const batchSize =
+    raw.batchSize === undefined ? 64 : expectInteger(raw.batchSize, 'embedding.batchSize', 1, 1024);
+  const waitTimeMillis =
+    raw.waitTimeMillis === undefined
+      ? 50
+      : expectInteger(raw.waitTimeMillis, 'embedding.waitTimeMillis', 0, 60_000);
+  const maxPending =
+    raw.maxPending === undefined
+      ? 1024
+      : expectInteger(raw.maxPending, 'embedding.maxPending', 1, 100_000);
+  if (batchSize > maxPending) {
+    throw new ConfigError('embedding.batchSize', 'must not exceed embedding.maxPending');
+  }
+  const priority =
+    raw.priority === undefined ? 0 : expectInteger(raw.priority, 'embedding.priority', -10_000, 10_000);
+  if (enabled && provider === 'http') {
+    if (baseUrl === null && model !== null) {
+      throw new ConfigError('embedding.baseUrl', 'is required when embedding.model is set');
+    }
+    if (baseUrl !== null && model === null) {
+      throw new ConfigError('embedding.model', 'is required when embedding.baseUrl is set');
+    }
+  }
+  return Object.freeze({
+    enabled,
+    provider,
+    baseUrl,
+    apiKeyRef,
+    model,
+    dimensions,
+    batchSize,
+    waitTimeMillis,
+    maxPending,
+    priority,
+  });
+}
+
+function parseAi(value: unknown): AiConfig {
+  const raw = value === undefined ? {} : expectObject(value, 'ai', AI_KEYS);
+  const transportRaw =
+    raw.transport === undefined ? {} : expectObject(raw.transport, 'ai.transport', AI_TRANSPORT_KEYS);
+  const transport: AiTransportConfig = Object.freeze({
+    maxRetries:
+      transportRaw.maxRetries === undefined
+        ? 8
+        : expectInteger(transportRaw.maxRetries, 'ai.transport.maxRetries', 0, 64),
+    timeoutMs:
+      transportRaw.timeoutMs === undefined
+        ? 60_000
+        : expectInteger(transportRaw.timeoutMs, 'ai.transport.timeoutMs', 1, 600_000),
+    retryBudgetMs:
+      transportRaw.retryBudgetMs === undefined
+        ? 120_000
+        : expectInteger(transportRaw.retryBudgetMs, 'ai.transport.retryBudgetMs', 1, 3_600_000),
+  });
+  const budgetRaw =
+    raw.budget === undefined ? {} : expectObject(raw.budget, 'ai.budget', AI_BUDGET_KEYS);
+  const budgetEnabled = budgetRaw.enabled ?? false;
+  if (typeof budgetEnabled !== 'boolean') {
+    throw new ConfigError('ai.budget.enabled', 'must be a boolean');
+  }
+  const price = (input: unknown, path: string): number => {
+    if (input === undefined) return 0;
+    if (typeof input !== 'number' || !Number.isFinite(input) || input < 0 || input > 10_000) {
+      throw new ConfigError(path, 'must be a finite number in [0, 10000]');
+    }
+    return input;
+  };
+  const budget: AiBudgetConfig = Object.freeze({
+    enabled: budgetEnabled,
+    maxTokensPerTenant:
+      budgetRaw.maxTokensPerTenant === undefined
+        ? 0
+        : expectInteger(budgetRaw.maxTokensPerTenant, 'ai.budget.maxTokensPerTenant', 0, 1_000_000_000_000),
+    maxTokensPerRun:
+      budgetRaw.maxTokensPerRun === undefined
+        ? 0
+        : expectInteger(budgetRaw.maxTokensPerRun, 'ai.budget.maxTokensPerRun', 0, 1_000_000_000_000),
+    promptPerMillionCny: price(budgetRaw.promptPerMillionCny, 'ai.budget.promptPerMillionCny'),
+    completionPerMillionCny: price(budgetRaw.completionPerMillionCny, 'ai.budget.completionPerMillionCny'),
+    embeddingPerMillionCny: price(budgetRaw.embeddingPerMillionCny, 'ai.budget.embeddingPerMillionCny'),
+  });
+  if (budget.enabled && budget.maxTokensPerTenant === 0 && budget.maxTokensPerRun === 0) {
+    throw new ConfigError(
+      'ai.budget',
+      'must set maxTokensPerTenant or maxTokensPerRun when enabled',
+    );
+  }
+  const routingRaw =
+    raw.routing === undefined ? {} : expectObject(raw.routing, 'ai.routing', AI_ROUTING_KEYS);
+  const routingEnabled = routingRaw.enabled ?? false;
+  if (typeof routingEnabled !== 'boolean') {
+    throw new ConfigError('ai.routing.enabled', 'must be a boolean');
+  }
+  const styleOrNull = (input: unknown, path: string): LlmReasoningStyle | null => {
+    if (input === undefined || input === null) return null;
+    return parseReasoningStyle(input, path);
+  };
+  const routing: AiRoutingConfig = Object.freeze({
+    enabled: routingEnabled,
+    strongModel: parseNullableString(routingRaw.strongModel, 'ai.routing.strongModel'),
+    weakModel: parseNullableString(routingRaw.weakModel, 'ai.routing.weakModel'),
+    strongReasoningStyle: styleOrNull(
+      routingRaw.strongReasoningStyle,
+      'ai.routing.strongReasoningStyle',
+    ),
+    weakReasoningStyle: styleOrNull(routingRaw.weakReasoningStyle, 'ai.routing.weakReasoningStyle'),
+  });
+  if (routing.enabled && routing.strongModel === null && routing.weakModel === null) {
+    throw new ConfigError(
+      'ai.routing',
+      'must set strongModel or weakModel when routing is enabled',
+    );
+  }
+  const embedRaw =
+    raw.embedding === undefined ? {} : expectObject(raw.embedding, 'ai.embedding', AI_EMBEDDING_KEYS);
+  const cacheRaw =
+    embedRaw.cache === undefined
+      ? {}
+      : expectObject(embedRaw.cache, 'ai.embedding.cache', AI_CACHE_KEYS);
+  const cacheEnabled = cacheRaw.enabled ?? true;
+  if (typeof cacheEnabled !== 'boolean') {
+    throw new ConfigError('ai.embedding.cache.enabled', 'must be a boolean');
+  }
+  const cacheScope = cacheRaw.scope ?? 'tenant';
+  if (cacheScope !== 'tenant') {
+    throw new ConfigError('ai.embedding.cache.scope', "must be 'tenant'");
+  }
+  const cache: AiEmbeddingCacheConfig = Object.freeze({
+    enabled: cacheEnabled,
+    scope: 'tenant',
+    maxEntries:
+      cacheRaw.maxEntries === undefined
+        ? 1024
+        : expectInteger(cacheRaw.maxEntries, 'ai.embedding.cache.maxEntries', 1, 100_000),
+  });
+  const agentRaw =
+    raw.agent === undefined ? {} : expectObject(raw.agent, 'ai.agent', AI_AGENT_KEYS);
+  const agent = Object.freeze({
+    maxSteps:
+      agentRaw.maxSteps === undefined
+        ? 0
+        : expectInteger(agentRaw.maxSteps, 'ai.agent.maxSteps', 0, 1000),
+    budgetChars:
+      agentRaw.budgetChars === undefined
+        ? 40_000
+        : expectInteger(agentRaw.budgetChars, 'ai.agent.budgetChars', 1, 10_000_000),
+  });
+  const usageRaw =
+    raw.usage === undefined ? {} : expectObject(raw.usage, 'ai.usage', AI_USAGE_KEYS);
+  const usageScope = usageRaw.scope ?? 'tenant';
+  if (usageScope !== 'tenant') {
+    throw new ConfigError('ai.usage.scope', "must be 'tenant'");
+  }
+  return Object.freeze({
+    transport,
+    budget,
+    routing,
+    embedding: Object.freeze({ cache }),
+    agent,
+    usage: Object.freeze({ scope: 'tenant' as const }),
+  });
+}
+
 function parseWorkbench(value: unknown): WorkbenchConfig {
   const raw = value === undefined ? {} : expectObject(value, 'workbench', WORKBENCH_KEYS);
   const linkRaw = raw.link === undefined ? {} : expectObject(raw.link, 'workbench.link', WORKBENCH_LINK_KEYS);
@@ -636,5 +985,8 @@ export function parseUserConfig(input: unknown): UserConfig {
     pg: parsePg(raw.pg),
     federation: parseFederation(raw.federation),
     workbench: parseWorkbench(raw.workbench),
+    llm: parseLlm(raw.llm),
+    embedding: parseEmbedding(raw.embedding),
+    ai: parseAi(raw.ai),
   });
 }

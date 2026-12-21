@@ -1,3 +1,4 @@
+import type { AiConfig, EmbeddingConfig, LlmConfig } from './ai.ts';
 import type { LinkChannelDeclaration } from './workbench.ts';
 
 /** Closed set of startup configuration values accepted by NovaDB. */
@@ -138,4 +139,7 @@ export interface UserConfig {
   readonly pg: PgConfig;
   readonly federation: ServiceFederationConfig;
   readonly workbench: WorkbenchConfig;
+  readonly llm: LlmConfig;
+  readonly embedding: EmbeddingConfig;
+  readonly ai: AiConfig;
 }

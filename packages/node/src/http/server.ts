@@ -31,6 +31,7 @@ import {
 import { Router } from './router.ts';
 import { loadUiAsset, UI_SECURITY_HEADERS } from '../workbench/assets.ts';
 import { WorkbenchService } from '../workbench/service.ts';
+import { createAiPlane, type AiPlaneOptions } from '../ai/service.ts';
 import { parseWindowQuery } from '../workbench/window.ts';
 
 const CAPABILITIES: readonly string[] = [
@@ -50,6 +51,7 @@ const CAPABILITIES: readonly string[] = [
   'manifests',
   'tenancy',
   'workbench',
+  'ai',
 ];
 
 const TENANT_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -292,6 +294,17 @@ function resolvePrincipal(config: UserConfig, headers: IncomingMessage['headers'
 
 function dataPlaneOperation(method: string, pathname: string): string | null {
   if (pathname === '/queries' || pathname === '/workbench/charts/compile') return 'novadb.query:execute';
+  if (
+    pathname === '/llm/chat' ||
+    pathname.startsWith('/llm/') ||
+    pathname === '/ai/usage' ||
+    pathname.startsWith('/admin/llm/')
+  ) {
+    return 'novadb.extension.llm:invoke';
+  }
+  if (pathname.startsWith('/embedding/') || pathname.startsWith('/admin/embedding/')) {
+    return 'novadb.extension.embedding:query';
+  }
   if (pathname === '/workbench' || pathname.startsWith('/workbench/')) return 'novadb.view:read';
   if (pathname === '/views' || pathname.startsWith('/views/')) {
     return method === 'GET' ? 'novadb.view:read' : 'novadb.table:write';
@@ -419,11 +432,15 @@ function parseClusterIncludes(url: URL): ReadonlySet<string> {
   return selected;
 }
 
+export interface NovaServerOptions {
+  readonly ai?: AiPlaneOptions;
+}
+
 /**
  * Create a NovaDB HTTP gateway over the single-node engine.
  * Every success is a five-key envelope; every failure is problem+json.
  */
-export function createNovaServer(config: UserConfig): NovaServer {
+export function createNovaServer(config: UserConfig, options: NovaServerOptions = {}): NovaServer {
   const engine = Engine.open({
     dataDir: config.dataDir,
     fsync: config.storage.fsync,
@@ -445,6 +462,7 @@ export function createNovaServer(config: UserConfig): NovaServer {
     actionForwarding: config.workbench.actionForwarding,
     copy: config.workbench.copy,
   });
+  const ai = createAiPlane(config, options.ai);
   let rateWindow = -1;
   const rateCounts = new Map<string, number>();
   const consumeRate = (tenant: string, principal: string): void => {
@@ -466,6 +484,55 @@ export function createNovaServer(config: UserConfig): NovaServer {
     }
     rateCounts.set(key, used + 1);
   };
+
+  router.add('POST', '/llm/chat', async (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return { status: 200, results: await ai.chat(ctx.tenant, ctx.body), applied: engine.lsn };
+  });
+
+  router.add('POST', '/embedding/embed', async (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return { status: 200, results: await ai.embed(ctx.tenant, ctx.body), applied: engine.lsn };
+  });
+
+  router.add('GET', '/ai/usage', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return { status: 200, results: ai.usage(ctx.tenant), applied: engine.lsn };
+  });
+
+  router.add('GET', '/admin/llm/capabilities', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return { status: 200, results: ai.llmCapabilities(), applied: engine.lsn };
+  });
+
+  router.add('POST', '/admin/llm/resolve', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return { status: 200, results: ai.resolveLlm(ctx.body), applied: engine.lsn };
+  });
+
+  router.add('POST', '/admin/llm/providers', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return { status: 200, results: ai.registerLlmProvider(ctx.body), applied: engine.lsn };
+  });
+
+  router.add('GET', '/admin/embedding/capabilities', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return {
+      status: 200,
+      results: ai.embeddingCapabilities(ctx.tenant),
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('POST', '/admin/embedding/resolve', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return { status: 200, results: ai.resolveEmbedding(ctx.body), applied: engine.lsn };
+  });
+
+  router.add('POST', '/admin/embedding/providers', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return { status: 200, results: ai.registerEmbeddingProvider(ctx.body), applied: engine.lsn };
+  });
 
   router.add('GET', '/capabilities', () => ({
     status: 200,

@@ -568,6 +568,48 @@ always refuses. The tenant root quota is enforced on writes and concurrent reque
 `limits.requestsPerMinute` (default `600`) with `429 E_RATE_LIMITED`; both set
 `Retry-After`.
 
+## AI extension provider plane
+
+The default server starts with `embedding.provider: "noop"` and no configured LLM provider,
+so calls answer `503 E_AI_EMBEDDING_NOT_CONFIGURED` or `503 E_AI_LLM_NOT_CONFIGURED` until
+providers are configured at startup or registered at runtime. A deterministic offline
+embedding provider can be registered and called immediately:
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/admin/embedding/providers \
+  -H 'content-type: application/json' \
+  -d '{"id":"local","kind":"local-hash","dimensions":4}'
+
+curl -s -X POST http://127.0.0.1:8080/embedding/embed \
+  -H 'content-type: application/json' \
+  -d '{"input":["alpha beta","gamma"]}'
+
+curl -s http://127.0.0.1:8080/admin/embedding/capabilities
+curl -s http://127.0.0.1:8080/ai/usage
+```
+
+Texts are deduplicated, vectors are returned in input order and cached per tenant by content
+digest; a repeat call reports `cacheHits` and `requests: 0`. For a real LLM, export the key
+in the environment (never in a request body) and register an OpenAI-compatible provider:
+
+```bash
+export DEEPSEEK_API_KEY=your-key-here
+curl -s -X POST http://127.0.0.1:8080/admin/llm/providers \
+  -H 'content-type: application/json' \
+  -d '{"id":"deepseek","baseUrl":"https://api.deepseek.com/v1","model":"deepseek-flash","apiKeyRef":"env://DEEPSEEK_API_KEY","reasoningStyle":"deepseek"}'
+
+curl -s -X POST http://127.0.0.1:8080/llm/chat \
+  -H 'content-type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Say hello"}],"maxTokens":64}'
+```
+
+The response carries `content`, `reasoningContent`, `finishReason`, `model` and token
+`usage`; `GET /ai/usage` shows per-tenant tokens, cache counters and budget state. Routing
+(`tier: "strong" | "weak"`), token budgets (`ai.budget.*`) and embedding cache settings come
+from the `llm`, `embedding` and `ai` startup configuration blocks; `POST /admin/llm/resolve`
+reports which provider wins by priority. Streaming chat and `/v1/*` prefix aliases are not
+implemented.
+
 ## Errors
 
 Every error is `application/problem+json` with a stable `code`, `title`, `status`,
