@@ -78,6 +78,8 @@ export type {
 } from './core/cluster.ts';
 export type {
   FederationBucketKeysResult,
+  FederationCdcResult,
+  FederationCdcWatermark,
   FederationConfig,
   FederationDigestResult,
   FederationEnvelope,

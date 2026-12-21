@@ -306,8 +306,11 @@ without a path, and pass `--federation-tls-cert`, `--federation-tls-key`,
 `--federation-transport-node-id` (when omitted, the numeric wire id is the first decimal run
 of the cluster id, e.g. `dc1` maps to `1` and in that case the certificate CN must be
 `raft-node-1`). `GET /federation/status` then reports `transport: "mtls"` and the HTTP peer
-routes answer `403 E_FEDERATION_FORBIDDEN`; only `/federation/status`, `/federation/sync`
-and `/federation/retry` remain HTTP control routes. Origin quota exhaustion on admission answers
+routes answer `403 E_FEDERATION_FORBIDDEN`; only `/federation/status`, `/federation/cdc`,
+`/federation/sync` and `/federation/retry` remain HTTP control routes. Each applied
+SET/DELETE is recorded in the `(dc, uri, watermark)` CDC ledger; inspect it with
+`curl -s http://127.0.0.1:8090/federation/cdc -H "authorization: Bearer $NOVADB_FEDERATION_AUTH_TOKEN" -H 'x-novadb-federation: 1'`
+(and `cdc.tracked` in `GET /federation/status`). Origin quota exhaustion on admission answers
 `429 E_FEDERATION_QUOTA_EXCEEDED` with `Retry-After`.
 
 ## Queries and frozen manifests

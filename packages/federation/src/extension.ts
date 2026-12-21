@@ -76,6 +76,7 @@ class FederationClusterExtension implements ClusterFederationExtension {
   registerRoutes(registrar: ClusterRouteRegistrar): void {
     const runtime = this.#runtime;
     registrar.get('/federation/status', () => runtime.status());
+    registrar.get('/federation/cdc', () => runtime.cdcWatermarks());
     registrar.post('/federation/sync', async (context) => {
       if (context.body !== undefined) {
         if (!isPlainObject(context.body)) {

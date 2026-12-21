@@ -152,11 +152,13 @@ target topology is per-DC independent Raft groups exchanging immutable object re
 dual deduplication on `(origin, lsn)` and `(dc, uri, watermark)`. The current runtime
 implements symmetric `active-active` and `primary-standby` topologies with HLC-stamped
 last-writer-wins convergence (D-N8d), read-only standby watermark subscriptions and explicit
-`FANOUT_SUM_REJECTED` refusal of cross-DC fan-out `SUM` aggregates (D-N8e), and mutual-TLS
-peer transport (D-N8f), and still does not conform to the complete target design recorded in
-[design-conformance.md](design-conformance.md): per-DC independent groups, `(dc, uri,
-watermark)` deduplication and CDC/outbox fault-injection evidence remain open. A cluster
-declares a `federation` block with a `clusterId`, a dedicated bearer
+`FANOUT_SUM_REJECTED` refusal of cross-DC fan-out `SUM` aggregates (D-N8e), mutual-TLS
+peer transport (D-N8f), and a persisted `(dc, uri, watermark)` CDC watermark ledger together
+with independent per-DC three-replica Raft group-set and multi-process fault-recovery
+evidence (D-N8g). The remaining open conformance items are recorded in
+[design-conformance.md](design-conformance.md): cluster consensus transport mTLS and
+unifying cluster groups with the single-node commit chain. A cluster declares a
+`federation` block with a `clusterId`, a dedicated bearer
 `authToken`, a `topology` (`active-active` or `primary-standby`, default
 `primary-standby`), `acceptLocalWrites` (default `true`; `active-active` requires `true`,
 and a read-only `primary-standby` standby sets `false`), optional outbound `peers`, an
@@ -190,15 +192,34 @@ least one outbound peer; a read-only node requires a non-empty `allow` list and 
   suppresses relay loops in active-active topologies. The inbox ledger is persisted at
   version 2 and records applied envelope ids and digests, log-entry positions keyed by
   `(origin, groupId, version)`, per-key watermarks `{stamp, origin, version, valueDigest}`
-  keyed by `[groupId, key]` and the node HLC clock. Replays of an applied envelope are
-  duplicates; a conflicting digest for an existing identity fails with
-  `E_FEDERATION_ENVELOPE_CONFLICT`.
+  keyed by `[groupId, key]`, per-object CDC watermarks keyed by `(dc, uri)`, and the node
+  HLC clock. Replays of an applied envelope are duplicates; a conflicting digest for an
+  existing identity or recorded log position fails with
+  `E_FEDERATION_ENVELOPE_CONFLICT` before CDC deduplication runs.
 - **LWW convergence with digest tie-break.** Each incoming envelope is compared against the
   key watermark in a total order: HLC stamp comparison first, then on equal stamps the
   content digest with tombstones (null value digests) ordered first and remaining digests
   in lexicographic order. An older order is `stale`; a newer order wins and replaces the
   watermark; an equal order is an idempotent duplicate. Both active-active sides therefore
   converge on the same winner for concurrent writes without last-arrival dependence.
+- **CDC watermark ledger `(dc, uri, watermark)`.** Every applied SET/DELETE derives the
+  object URI `novadb://<groupId>/<encodeURIComponent(key)>` and a SHA-256 change digest
+  over canonical `{dc, uri, watermark, op, value}` where `watermark` is the canonical HLC
+  `stamp`. The inbox persists the highest watermark applied per `(origin, uri)` with its
+  digest; a lower stamp is `stale`, an equal stamp with an identical digest is a duplicate
+  or a reapplying repair when state drifted, an equal-stamp `entry` envelope with another
+  digest fails with `409 E_FEDERATION_CDC_CONFLICT`, and equal-stamp `repair` envelopes
+  keep the LWW value-digest/tombstone tie-break so the winning repair replaces the digest.
+  `GET /federation/status` reports `cdc.tracked` and the federation-authenticated
+  `GET /federation/cdc` returns `{origin, tracked, watermarks[]}` sorted by origin and URI.
+- **Independent per-DC Raft group sets and fault recovery.** Each data center runs its own
+  majority-replicated `ClusterNode` group set (three replicas per DC in the regression
+  test) and only its gateway node carries the federation extension, so group elections,
+  terms and leader loss remain local to a DC while gateways federate committed writes
+  across DCs. The suite also exercises two independent active-active OS processes losing a
+  peer, exhausting `maxAttempts` into dead letters with `E_FEDERATION_UNAVAILABLE`, being
+  restarted on the same port/data directory, requeued with `POST /federation/retry`, and
+  converging offline writes with reciprocal CDC ledger entries.
 - **Merkle bucket anti-entropy.** Each group digest partitions keys into deterministic
   FNV-1a buckets and hashes canonical `[key, value]` pairs per bucket and the bucket list.
   Reconciliation snapshots local state and per-key stamps for each group, compares bucket
@@ -227,18 +248,22 @@ least one outbound peer; a read-only node requires a non-empty `allow` list and 
   `/federation/watermark`, applying per-call timeouts and mapping remote handler failures
   to the named federation error catalog. `GET /federation/status` reports `transport:
   "http" | "mtls"`. In mTLS mode the HTTP peer routes answer `403 E_FEDERATION_FORBIDDEN`
-  while `/federation/status`, `/federation/sync` and `/federation/retry` stay on HTTP.
+  while `/federation/status`, `/federation/cdc`, `/federation/sync` and `/federation/retry`
+  stay on HTTP.
 - **Control bridge and admission.** `/federation/*` routes authenticate with the federation
   bearer token and require `x-novadb-federation: 1`, independent of the node bearer token.
   Unknown origins fail with `E_FEDERATION_FORBIDDEN`, malformed bodies with
   `E_FEDERATION_PROTOCOL`, invalid envelope digests or stamps with
   `E_FEDERATION_ENVELOPE_INVALID`, quota exhaustion with `429 E_FEDERATION_QUOTA_EXCEEDED`
-  and `Retry-After`, and peer or gateway faults with named `E_FEDERATION_UNAVAILABLE` or
-  `E_FEDERATION_BAD_RESPONSE` codes. A node with `acceptLocalWrites: false` refuses local
-  writes on `POST /kv/{groupId}` with `E_FEDERATION_READ_ONLY`. `GET /federation/status`
-  reports `topology`, `acceptLocalWrites`, `transport` and `subscriptions`, the configured
-  federation capability is advertised as `federation`, and `GET /cluster?include=federation`
-  reports allow list, timeout and quota.
+  and `Retry-After`, same-stamp entry conflicts with the CDC ledger with
+  `E_FEDERATION_CDC_CONFLICT`, and peer or gateway faults with named
+  `E_FEDERATION_UNAVAILABLE` or `E_FEDERATION_BAD_RESPONSE` codes. A node with
+  `acceptLocalWrites: false` refuses local writes on `POST /kv/{groupId}` with
+  `E_FEDERATION_READ_ONLY`. `GET /federation/status` reports `topology`,
+  `acceptLocalWrites`, `transport`, `subscriptions` and `cdc.tracked`; `GET /federation/cdc`
+  serves the persisted ledger; the configured federation capability is advertised as
+  `federation`, and `GET /cluster?include=federation` reports allow list, timeout and
+  quota.
 
 ### 3.6 PostgreSQL wire read-only surface
 
@@ -580,7 +605,7 @@ All topologies use the same public contract; no path encodes the topology.
 |---|---|
 | Single node | One process hosting control plane, data plane, and local groups; intended for development and edge |
 | Cluster | Three or more nodes; Multi-Raft groups with quorum commit, fencing, snapshots and real-TCP transport (single-cluster runtime implemented) |
-| Federated | Two or more clusters linked by asynchronous `active-active` or `primary-standby` federation with HLC-stamped immutable envelopes, durable outboxes, version 2 idempotent inbox ledgers, LWW convergence with digest tie-break, Merkle-bucket anti-entropy repair, read-only standby watermark subscriptions, `FANOUT_SUM_REJECTED` fan-out `SUM` refusal and optional mTLS peer transport over `TcpSecureTransport` (runtime implemented; per-DC groups, `(dc, uri, watermark)` deduplication and CDC/outbox fault-injection evidence remain open) |
+| Federated | Two or more data centers linked by asynchronous `active-active` or `primary-standby` federation with HLC-stamped immutable envelopes, durable outboxes, version 2 idempotent inbox ledgers, `(origin, group, lsn)` and `(dc, uri, watermark)` deduplication, LWW convergence with digest tie-break, Merkle-bucket anti-entropy repair, read-only standby watermark subscriptions, `FANOUT_SUM_REJECTED` fan-out `SUM` refusal and optional mTLS peer transport over `TcpSecureTransport`; each DC can host its own three-replica Raft group set with a federating gateway, exercised through leader loss, peer loss, retry-budget exhaustion, dead letters and restart recovery |
 
 Container images and Helm charts are **not** supported and no installable packaging is
 published yet. The first supported distribution will be npm packages for the Node runtime.

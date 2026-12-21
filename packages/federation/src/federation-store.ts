@@ -44,8 +44,7 @@ export interface InboxPosition {
   readonly digest: string;
 }
 
-/**
- * Winning causal watermark for one materialized key inside a group. The
+/** Winning causal watermark for one materialized key inside a group. The
  * value digest makes same-stamp tie-breaking deterministic across sites: a
  * tombstone is `null` and sorts before every value digest.
  */
@@ -56,11 +55,29 @@ export interface KeyWatermark {
   readonly valueDigest: string | null;
 }
 
+/**
+ * Highest applied change of one object URI observed from one origin site.
+ * Together with the origin and the change version it forms the
+ * `(dc, uri, watermark)` dedup key that complements `(origin, group, lsn)`.
+ */
+export interface CdcWatermarkEntry {
+  readonly dc: string;
+  readonly uri: string;
+  readonly watermark: string;
+  readonly digest: string;
+}
+
+/** Persisted map key for one `(dc, uri)` CDC watermark pair. */
+export function cdcWatermarkKey(dc: string, uri: string): string {
+  return JSON.stringify([dc, uri]);
+}
+
 export interface InboxState {
   formatVersion: 2;
   entries: Record<string, InboxLedgerEntry>;
   positions: Record<string, InboxPosition>;
   keyWatermarks: Record<string, KeyWatermark>;
+  cdcWatermarks: Record<string, CdcWatermarkEntry>;
   clock: string | null;
   applied: number;
   duplicates: number;
@@ -166,6 +183,7 @@ export function emptyInboxState(): InboxState {
     entries: {},
     positions: {},
     keyWatermarks: {},
+    cdcWatermarks: {},
     clock: null,
     applied: 0,
     duplicates: 0,
@@ -205,6 +223,35 @@ export function parseInboxState(value: unknown): InboxState {
   }
   if (!isPlainObject(value.keyWatermarks)) {
     throw new FederationStoreError('inbox keyWatermarks must be an object');
+  }
+  const rawCdc = value.cdcWatermarks === undefined ? {} : value.cdcWatermarks;
+  if (!isPlainObject(rawCdc)) {
+    throw new FederationStoreError('inbox cdcWatermarks must be an object');
+  }
+  const cdcWatermarks: Record<string, CdcWatermarkEntry> = {};
+  for (const [id, watermark] of Object.entries(rawCdc)) {
+    if (
+      !isPlainObject(watermark) ||
+      typeof watermark.dc !== 'string' ||
+      !isFederationId(watermark.dc) ||
+      typeof watermark.uri !== 'string' ||
+      !watermark.uri.startsWith('novadb://') ||
+      typeof watermark.watermark !== 'string' ||
+      parseStamp(watermark.watermark) === null ||
+      typeof watermark.digest !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(watermark.digest)
+    ) {
+      throw new FederationStoreError(`inbox cdc watermark ${id} is malformed`);
+    }
+    if (id !== cdcWatermarkKey(watermark.dc, watermark.uri)) {
+      throw new FederationStoreError(`inbox cdc watermark ${id} has an invalid key`);
+    }
+    cdcWatermarks[id] = {
+      dc: watermark.dc,
+      uri: watermark.uri,
+      watermark: watermark.watermark,
+      digest: watermark.digest,
+    };
   }
   const keyWatermarks: Record<string, KeyWatermark> = {};
   for (const [id, watermark] of Object.entries(value.keyWatermarks)) {
@@ -253,6 +300,7 @@ export function parseInboxState(value: unknown): InboxState {
     entries,
     positions,
     keyWatermarks,
+    cdcWatermarks,
     clock: value.clock as string | null,
     applied: value.applied as number,
     duplicates: value.duplicates as number,

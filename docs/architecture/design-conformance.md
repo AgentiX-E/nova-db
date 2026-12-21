@@ -231,6 +231,64 @@ npm-installed `@agentix-e/db-federation@3.0.0` HLC primitives:
   files at or above 95 percent in all four coverage dimensions (52 at 100 percent),
   lint clean across 141 modules, and the documentation gate. Cost is CNY 0.
 
+## D-N8g corrections (per-DC group sets, object CDC watermarks and fault-recovery evidence)
+
+- **CDC ledger `(dc, uri, watermark)`.** `packages/federation/src/federation.ts` adds
+  `cdcObjectUri(groupId, key)` (`novadb://<groupId>/<encodeURIComponent(key)>`) and
+  `cdcChangeDigest(dc, uri, watermark, op, value)`, a SHA-256 over canonical JSON with the
+  canonical HLC `stamp` as the watermark. The inbox ledger persists `cdcWatermarks` as a
+  record keyed by `(dc, uri)` (`federation-store.ts` validates every entry: federation id,
+  `novadb://` URI, canonical stamp and 64-hex digest; missing maps default to `{}`).
+  During ingest, an entry at an already recorded `(origin, group, lsn)` position with
+  another digest now fails with `E_FEDERATION_ENVELOPE_CONFLICT` before CDC dedup. For
+  SET/DELETE envelopes the CDC record is checked first: a lower stamp is `stale`; an equal
+  stamp with the same digest is a duplicate (or re-applies a repair whose value drifted); an
+  equal stamp with a different digest fails with `409 E_FEDERATION_CDC_CONFLICT` for `entry`
+  envelopes, while equal-stamp `repair` envelopes keep the documented value-digest and
+  tombstone tie-break (a higher digest applies and replaces the recorded digest, a lower one
+  is `stale`). `FederationStatus` adds `cdc: {tracked}`; `GET /federation/cdc` (same
+  federation bearer and `x-novadb-federation: 1` admission as the control routes) returns
+  `{origin, tracked, watermarks[]}` sorted by origin and object URI. The new named error
+  `E_FEDERATION_CDC_CONFLICT` (409, non-retryable) joins the catalog.
+- **Design bugs found and fixed during implementation.** An initial ledger watermark used
+  the numeric version, which rejected legitimate equal-version repairs with differing
+  content and contradicted the frozen equal-stamp digest/tombstone contract; the watermark
+  is now the canonical HLC stamp, and equal-stamp conflicts are split between entry
+  conflicts and repair tie-breaks as described above. The `coverage-gate.mjs` runner also
+  hit Node's default 1 MiB `spawnSync` buffer once the new node-log-heavy multi-replica
+  test pushed c8 output past the limit; the gate now uses a 64 MiB buffer so large but
+  passing suites are not truncated into a false failure. Aggressive polling fixtures in the
+  federation E2E/mTLS tests could exhaust the default per-origin quota and flake; fixtures
+  set an explicit high `quotaPerMinute`, and tests allocate stable non-ephemeral listener
+  ports so concurrently spawned clusters cannot steal `freePort()` results.
+- **Independent per-DC group sets and multi-process recovery evidence.**
+  `packages/federation/test/federation-multi-replica.test.ts` runs two independent
+  three-node `ClusterNode` group sets (dc1 a1-a3, dc2 b1-b3) with two groups each, only
+  each DC's first node carrying the federation extension: both DCs elect local leaders,
+  writes commit through each DC's majority and cross the gateway to every replica of the
+  other DC in both directions, killing a non-gateway replica that led a group still leaves
+  a two-replica majority that commits and propagates new writes, the other DC keeps its
+  group terms, and the killed replica restarts on its original port/data directory and
+  catches up through snapshots/logs while both gateways report reciprocal CDC watermarks.
+  `packages/federation/test/federation-e2e.test.ts` adds a two-process dual-DC active-active
+  scenario: after a write propagates, one process is killed, the survivor commits offline
+  writes locally, its outbox exhausts `maxAttempts` into dead letters with an
+  `E_FEDERATION_UNAVAILABLE` `lastError`, the peer restarts on the same port/data dir,
+  `POST /federation/retry` requeues and drains the dead letters, the restarted peer catches
+  up, and post-recovery writes flow both ways with reciprocal CDC entries.
+- **Evidence.** `packages/federation/test/federation-cdc.test.ts` (four tests) covers
+  admit/duplicate/stale/conflict/repair/tombstone transitions, drift re-application,
+  position-conflict precedence, reload persistence and the authenticated HTTP route;
+  `cluster-federation.test.ts` adds digest determinism tests and invalid persisted-ledger
+  cases; `federation-cdc.test.ts`, `cluster-federation-node.test.ts` and
+  `federation-multi-replica.test.ts` supply the unit/in-process coverage. Source changes
+  live in `packages/federation/src/{federation,federation-store,federation-runtime,extension,index}.ts`,
+  `packages/specs/src/core/federation.ts`, `packages/specs/src/index.ts` and
+  `packages/node/src/errors.ts`; `scripts/coverage-gate.mjs` raises the child output buffer.
+  Verified by 390 real tests, 62 source files at or above 95 percent in all four coverage
+  dimensions (51 at 100 percent), lint clean across 143 modules, and the documentation gate.
+  Cost is CNY 0.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -242,21 +300,19 @@ npm-installed `@agentix-e/db-federation@3.0.0` HLC primitives:
    consensus groups to the same committed-log data plane (table/item/view/tenancy engine)
    used by `@agentix-e/novadb-node`; until that lands, cluster groups serve a separate
    deterministic KV state machine.
-3. **P0 federation contract replacement — stages D-N8d, D-N8e and D-N8f DONE; remainder
-   OPEN.** Symmetric `active-active`/`primary-standby` topologies, HLC stamps and restorable
-   HLC clock, immutable reference envelopes, dual deduplication on `(origin, group, lsn)`
-   positions and per-group key watermarks with digest tie-break, durable outbox and inbox
-   v2, relay suppression, bounded anti-entropy repair, read-only standby watermark
-   subscriptions over the peer-originated `exportedIndex` stream, `FANOUT_SUM_REJECTED`
-   refusal of `SUM` over `SERVICE` fan-out rows and mTLS peer transport over the base
-   `TcpSecureTransport` are implemented and tested, including three-node mTLS and
-   independent two-process active-active/primary-standby E2E tests. Still open for P0-3:
-   independent Raft groups per data center, the `(dc, uri, watermark)` deduplication key
-   and CDC/outbox fault-injection evidence (multi-process partition, loss and recovery).
+3. **P0 federation contract replacement — DONE (D-N8d, D-N8e, D-N8f and D-N8g).**
+   Symmetric `active-active`/`primary-standby` topologies, HLC stamps and restorable HLC
+   clock, immutable reference envelopes, dual deduplication on `(origin, group, lsn)`
+   positions, per-group key watermarks and `(dc, uri, watermark)` CDC watermarks with
+   digest tie-break, durable outbox and inbox v2, relay suppression, bounded anti-entropy
+   repair, read-only standby watermark subscriptions over the peer-originated
+   `exportedIndex` stream, `FANOUT_SUM_REJECTED` refusal of `SUM` over `SERVICE` fan-out
+   rows, mTLS peer transport over the base `TcpSecureTransport`, independent per-DC
+   three-replica Raft group sets with gateway federation and multi-process peer-loss,
+   dead-letter and retry-recovery evidence are implemented and tested.
 4. **P1 transport and topology evidence.** Cluster consensus transport mTLS (federation mTLS
-   is DONE in D-N8f), fault injection against real processes (the in-process and
-   two-process active-active convergence tests landed in D-N8d), and published evidence per
-   the evaluation protocol.
+   is DONE in D-N8f), long-running public nemesis/Jepsen-style partition-heal reports and
+   cross-DC latency/throughput measurements per the evaluation protocol.
 5. **P1 remaining protocol surfaces.** Cross-group atomic coordinator, OWL 2 DL offline
    classification and frozen entailment sets, remaining PostgreSQL wire features and the
    remaining extension surfaces listed in the README status table.

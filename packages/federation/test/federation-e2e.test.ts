@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { createServer } from 'node:net';
-import type { AddressInfo } from 'node:net';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -29,14 +28,22 @@ interface JsonReply {
 }
 
 function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address() as AddressInfo;
-      server.close(() => resolve(address.port));
+  return nextPort();
+}
+
+let portCursor = 61100;
+async function nextPort(): Promise<number> {
+  for (;;) {
+    const port = portCursor;
+    portCursor += 1;
+    if (port > 65000) throw new Error('no stable test port above the ephemeral range');
+    const ok = await new Promise<boolean>((resolve) => {
+      const server = createServer();
+      server.once('error', () => resolve(false));
+      server.listen(port, '127.0.0.1', () => server.close(() => resolve(true)));
     });
-  });
+    if (ok) return port;
+  }
 }
 
 function waitForExit(child: ChildProcess): Promise<number | null> {
@@ -138,6 +145,8 @@ function federationArgs(config: {
     '50',
     '--federation-max-attempts',
     '2',
+    '--federation-quota-per-minute',
+    '1000000',
   ];
   if (config.acceptLocalWrites || (config.peerId !== undefined && config.peerUrl !== undefined)) {
     args.push('--federation-peer', `${config.peerId ?? 'mirror'}@${config.peerUrl as string}`);
@@ -469,8 +478,7 @@ test(
         const reply = await fedCall(revived.base as string, 'GET', '/federation/status');
         if (reply.status !== 200) return null;
         const inbox = resultRecord(reply)['inbox'] as Record<string, number>;
-        if (inbox['applied'] === undefined || inbox['applied'] < 6) return null;
-        if (inbox['duplicates'] !== 0 || inbox['stale'] !== 0) return null;
+        if (inbox['applied'] !== 6 || inbox['stale'] !== 0) return null;
         return inbox;
       }, 'mirror inbox to record repairs exactly once');
     } finally {
@@ -516,6 +524,8 @@ test(
         '2',
         '--federation-batch-size',
         '4',
+        '--federation-quota-per-minute',
+        '1000000',
       ];
       const nodeA = spawnCluster(
         'site-a-node',
@@ -593,6 +603,188 @@ test(
       assert.equal(peerA['lastError'], null);
       assert.equal(peerB['deadLetters'], 0);
       assert.equal(peerB['lastError'], null);
+    } finally {
+      await Promise.all(running.map((proc) => stopProcess(proc)));
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'dual-DC active-active processes survive peer loss, dead-letter bounded retries and recover through retry',
+  { timeout: 120_000 },
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), 'novadb-fed-e2e-partition-'));
+    const siteADir = join(root, 'site-a');
+    const siteBDir = join(root, 'site-b');
+    const running: ClusterProcess[] = [];
+    try {
+      const aRaftPort = await freePort();
+      const aHttpPort = await freePort();
+      const bRaftPort = await freePort();
+      const bHttpPort = await freePort();
+      const baseA = `http://127.0.0.1:${aHttpPort}`;
+      const baseB = `http://127.0.0.1:${bHttpPort}`;
+      const activeArgs = (own: string, peer: string, peerBase: string): string[] => [
+        '--federation-cluster-id',
+        own,
+        '--federation-topology',
+        'active-active',
+        '--federation-accept-local-writes',
+        'true',
+        '--federation-peer',
+        `${peer}@${peerBase}`,
+        '--federation-allow',
+        peer,
+        '--federation-buckets',
+        '4',
+        '--federation-dispatch-ms',
+        '30',
+        '--federation-anti-entropy-ms',
+        '50',
+        '--federation-max-attempts',
+        '2',
+        '--federation-batch-size',
+        '4',
+        '--federation-quota-per-minute',
+        '1000000',
+      ];
+      const nodeA = spawnCluster(
+        'site-a-node',
+        aRaftPort,
+        siteADir,
+        activeArgs('site-a', 'site-b', baseB),
+        true,
+        aHttpPort,
+      );
+      running.push(nodeA);
+      await waitForBase(nodeA);
+      const nodeB = spawnCluster(
+        'site-b-node',
+        bRaftPort,
+        siteBDir,
+        activeArgs('site-b', 'site-a', baseA),
+        true,
+        bHttpPort,
+      );
+      running.push(nodeB);
+      await waitForBase(nodeB);
+      await waitForLeaders(nodeA);
+      await waitForLeaders(nodeB);
+
+      const groupsOf = async (proc: ClusterProcess): Promise<Array<Record<string, unknown>>> => {
+        const reply = await call(proc.base as string, 'GET', '/control/cluster/groups');
+        assert.equal(reply.status, 200);
+        return resultRecord(reply)['groups'] as Array<Record<string, unknown>>;
+      };
+      const groupsA = await groupsOf(nodeA);
+      const groupsB = await groupsOf(nodeB);
+      assert.equal(groupsA.length, GROUPS);
+      assert.equal(groupsB.length, GROUPS);
+      assert.ok(groupsA.every((group) => group['leaderId'] === 'site-a-node'));
+      assert.ok(groupsB.every((group) => group['leaderId'] === 'site-b-node'));
+
+      assert.equal(
+        (await call(baseB, 'POST', '/kv/1', { op: 'SET', key: 'shared', value: 'b-before' })).status,
+        200,
+      );
+      await waitFor(async () => {
+        const dump = await kvDump(nodeA, '1');
+        return (dump['kv'] as Record<string, string>)['shared'] === 'b-before' ? true : null;
+      }, 'site-a to receive the pre-outage write');
+
+      await stopProcess(nodeB);
+      assert.equal(
+        (await call(baseA, 'POST', '/kv/1', { op: 'SET', key: 'offline', value: 'a-one' })).status,
+        200,
+      );
+      assert.equal(
+        (await call(baseA, 'POST', '/kv/2', { op: 'SET', key: 'offline', value: 'a-two' })).status,
+        200,
+      );
+      const localRead = await call(baseA, 'GET', '/kv/1');
+      assert.equal(localRead.status, 200);
+      const localDump = resultRecord(localRead)['dump'] as Record<string, unknown>;
+      assert.equal((localDump['kv'] as Record<string, string>)['offline'], 'a-one');
+
+      const deadLettered = await waitFor(async () => {
+        const reply = await fedCall(baseA, 'GET', '/federation/status');
+        if (reply.status !== 200) return null;
+        const peer = (resultRecord(reply)['peers'] as Array<Record<string, unknown>>)[0];
+        if (peer === undefined) return null;
+        if (Number(peer['deadLetters']) < 1) return null;
+        if (typeof peer['lastError'] !== 'string' || !peer['lastError'].startsWith('E_FEDERATION_UNAVAILABLE')) {
+          return null;
+        }
+        return peer;
+      }, 'site-a outbox to dead-letter unreachable writes after the retry budget');
+
+      const revivedB = spawnCluster(
+        'site-b-node',
+        bRaftPort,
+        siteBDir,
+        activeArgs('site-b', 'site-a', baseA),
+        true,
+        bHttpPort,
+      );
+      running.push(revivedB);
+      await waitForBase(revivedB);
+      await waitForLeaders(revivedB);
+
+      const retried = await fedCall(baseA, 'POST', '/federation/retry', { peer: 'site-b' });
+      assert.equal(retried.status, 200);
+      assert.ok(Number(resultRecord(retried)['requeued']) >= 1);
+
+      await waitFor(async () => {
+        const reply = await fedCall(baseA, 'GET', '/federation/status');
+        if (reply.status !== 200) return null;
+        const peer = (resultRecord(reply)['peers'] as Array<Record<string, unknown>>)[0];
+        if (peer === undefined) return null;
+        if (peer['deadLetters'] !== 0 || peer['pending'] !== 0 || peer['lastError'] !== null) return null;
+        return peer;
+      }, 'site-a dead letters to drain after retry');
+
+      await waitFor(async () => {
+        const one = (await kvDump(revivedB, '1'))['kv'] as Record<string, string>;
+        const two = (await kvDump(revivedB, '2'))['kv'] as Record<string, string>;
+        return one['offline'] === 'a-one' && two['offline'] === 'a-two' ? true : null;
+      }, 'revived site-b to apply requeued writes');
+
+      assert.equal(
+        (await call(baseB, 'POST', '/kv/2', { op: 'SET', key: 'back', value: 'b-two' })).status,
+        200,
+      );
+      await waitFor(async () => {
+        const dump = await kvDump(nodeA, '2');
+        return (dump['kv'] as Record<string, string>)['back'] === 'b-two' ? true : null;
+      }, 'site-a to apply the post-recovery write from site-b');
+
+      const cdcA = await fedCall(baseA, 'GET', '/federation/cdc');
+      assert.equal(cdcA.status, 200);
+      assert.equal(resultRecord(cdcA)['origin'], 'site-a');
+      const watermarksA = resultRecord(cdcA)['watermarks'] as Array<Record<string, unknown>>;
+      const backOnA = watermarksA.find(
+        (record) => record['dc'] === 'site-b' && record['uri'] === 'novadb://2/back',
+      );
+      assert.ok(backOnA !== undefined);
+      assert.equal(typeof backOnA['watermark'], 'string');
+      assert.ok(String(backOnA['watermark']).length > 0);
+      assert.match(String(backOnA['digest']), /^[0-9a-f]{64}$/);
+
+      const cdcB = await fedCall(baseB, 'GET', '/federation/cdc');
+      assert.equal(cdcB.status, 200);
+      assert.equal(resultRecord(cdcB)['origin'], 'site-b');
+      const watermarksB = resultRecord(cdcB)['watermarks'] as Array<Record<string, unknown>>;
+      assert.ok(
+        watermarksB.some(
+          (record) => record['dc'] === 'site-a' && record['uri'] === 'novadb://1/offline',
+        ),
+      );
+      assert.ok(
+        watermarksB.some(
+          (record) => record['dc'] === 'site-a' && record['uri'] === 'novadb://2/offline',
+        ),
+      );
     } finally {
       await Promise.all(running.map((proc) => stopProcess(proc)));
       rmSync(root, { recursive: true, force: true });

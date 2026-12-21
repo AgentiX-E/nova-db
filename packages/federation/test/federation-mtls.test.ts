@@ -2,7 +2,6 @@ import { test } from 'node:test';
 import { spawn, spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { createServer as createNetServer } from 'node:net';
-import type { AddressInfo } from 'node:net';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -57,16 +56,25 @@ function tempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
+let portCursor = 63200;
+
 function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createNetServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address() as AddressInfo;
-      server.close(() => resolve(address.port));
+  for (;;) {
+    const port = portCursor;
+    portCursor += 1;
+    if (port > 64000) throw new Error('no stable test port above the ephemeral range');
+    const attempt = new Promise<number | null>((resolve) => {
+      const server = createNetServer();
+      server.once('error', () => resolve(null));
+      server.listen(port, '127.0.0.1', () => server.close(() => resolve(port)));
     });
-  });
+    return attempt.then((bound) => {
+      if (bound !== null) return bound;
+      return freePort();
+    });
+  }
 }
+
 
 function tlsFor(node: 'raft-node-1' | 'raft-node-2' | 'raft-node-3', port: number) {
   const material = nodeOf(fixtures, node);
@@ -935,6 +943,7 @@ test('cluster nodes federate over mTLS, refuse the HTTP peer bridge and replicat
         buckets: 4,
         maxAttempts: 2,
         batchSize: 2,
+        quotaPerMinute: 1_000_000,
         dispatchIntervalMs: 20,
         antiEntropyIntervalMs: 40,
         tls: tlsFor('raft-node-1', tls1),
@@ -954,6 +963,7 @@ test('cluster nodes federate over mTLS, refuse the HTTP peer bridge and replicat
         buckets: 4,
         maxAttempts: 2,
         batchSize: 2,
+        quotaPerMinute: 1_000_000,
         dispatchIntervalMs: 20,
         antiEntropyIntervalMs: 40,
         tls: tlsFor('raft-node-2', tls2),
@@ -971,6 +981,7 @@ test('cluster nodes federate over mTLS, refuse the HTTP peer bridge and replicat
         acceptLocalWrites: false,
         peers: [{ clusterId: 'dc1', url: `https://127.0.0.1:${tls1}` }],
         buckets: 4,
+        quotaPerMinute: 1_000_000,
         dispatchIntervalMs: 20,
         antiEntropyIntervalMs: 40,
         tls: tlsFor('raft-node-3', tls3),

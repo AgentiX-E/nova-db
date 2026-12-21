@@ -504,6 +504,22 @@ export function keyWatermarkId(groupId: string, key: string): string {
   return JSON.stringify([groupId, key]);
 }
 
+/** Canonical object URI used by the `(dc, uri, watermark)` CDC dedup key. */
+export function cdcObjectUri(groupId: string, key: string): string {
+  return `novadb://${groupId}/${encodeURIComponent(key)}`;
+}
+
+/** Digest identifying one change at a `(dc, uri, watermark)` position. */
+export function cdcChangeDigest(
+  dc: string,
+  uri: string,
+  watermark: string,
+  op: 'SET' | 'DELETE',
+  value: string | null,
+): string {
+  return sha256Hex(canonicalJson({ dc, uri, watermark, op, value }));
+}
+
 /** Whether a committed command was produced by federation ingestion. */
 export function isFederationRequestId(requestId: string | undefined): boolean {
   return (

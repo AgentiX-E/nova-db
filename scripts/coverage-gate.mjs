@@ -40,7 +40,11 @@ const args = [
   '--test-concurrency=2',
   ...testFiles,
 ];
-const run = spawnSync(process.execPath, args, { cwd: ROOT, encoding: 'utf8' });
+const run = spawnSync(process.execPath, args, {
+  cwd: ROOT,
+  encoding: 'utf8',
+  maxBuffer: 64 * 1024 * 1024,
+});
 process.stdout.write(run.stdout);
 process.stderr.write(run.stderr);
 if (run.status !== 0) {

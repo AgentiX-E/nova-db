@@ -7,6 +7,7 @@ import type {
   ClusterCommandResult,
   ClusterKvDump,
   FederationBucketKeysResult,
+  FederationCdcResult,
   FederationDigestResult,
   FederationEnvelope,
   FederationEnvelopeResult,
@@ -24,6 +25,8 @@ import {
   MAX_FEDERATION_BATCH,
   bucketDigests,
   bucketsDiffering,
+  cdcChangeDigest,
+  cdcObjectUri,
   collectBucketKeys,
   compareStamps,
   computeRepairs,
@@ -54,6 +57,8 @@ import {
 import {
   FederationInboxStore,
   FederationOutboxStore,
+  cdcWatermarkKey,
+  type CdcWatermarkEntry,
   type InboxState,
   type KeyWatermark,
   type OutboxDeadLetter,
@@ -372,8 +377,21 @@ export class FederationRuntime {
         duplicates: this.#inbox.duplicates,
         stale: this.#inbox.stale,
       },
+      cdc: {
+        tracked: Object.keys(this.#inbox.cdcWatermarks).length,
+      },
       subscriptions: this.#subscriptionStatuses(),
     };
+  }
+
+  /** Durable per-object CDC watermarks sorted by origin site and object URI. */
+  cdcWatermarks(): FederationCdcResult {
+    const watermarks = Object.values(this.#inbox.cdcWatermarks).sort((left, right) => {
+      if (left.dc !== right.dc) return left.dc < right.dc ? -1 : 1;
+      if (left.uri === right.uri) return 0;
+      return left.uri < right.uri ? -1 : 1;
+    });
+    return { origin: this.#config.clusterId, tracked: watermarks.length, watermarks };
   }
 
   /**
@@ -794,6 +812,12 @@ export class FederationRuntime {
     if (envelope.kind === 'entry') {
       const position = this.#inbox.positions[positionKey(envelope.origin, envelope.groupId, envelope.version)];
       if (position !== undefined) {
+        if (position.digest !== envelope.digest) {
+          throw new NovaError(
+            'E_FEDERATION_ENVELOPE_CONFLICT',
+            `envelope ${id} conflicts with its recorded log position`,
+          );
+        }
         this.#inbox.entries[id] = { digest: envelope.digest, status: 'applied' };
         this.#inbox.duplicates += 1;
         this.#inboxStore.save(this.#inbox);
@@ -821,32 +845,77 @@ export class FederationRuntime {
       this.#inboxStore.save(this.#inbox);
     }
     let outcome: FederationEnvelopeResult['outcome'] = 'applied';
+    let cdcRecord: CdcWatermarkEntry | null = null;
     if (envelope.op === 'SET' || envelope.op === 'DELETE') {
       const watermarkId = keyWatermarkId(envelope.groupId, envelope.key);
       const watermark = this.#inbox.keyWatermarks[watermarkId];
       const ordering = this.#compareToWatermark(envelope, watermark);
-      if (ordering < 0) {
-        outcome = 'stale';
-      } else {
-        const command: ClusterCommand =
-          envelope.op === 'SET'
-            ? { op: 'SET', key: envelope.key, value: envelope.value as string }
-            : { op: 'DELETE', key: envelope.key };
-        const baseRequestId =
-          envelope.kind === 'entry'
-            ? `fed:${envelope.origin}:${envelope.groupId}:${envelope.version}`
-            : `fed-ae:${envelope.origin}:${envelope.groupId}:${envelope.key}:${envelope.version}:${envelope.digest}`;
-        const requestId = reapplying
-          ? `${baseRequestId}:r${this.#dump(envelope.groupId).commitIndex}`
-          : baseRequestId;
-        const result = await this.#propose(envelope.groupId, command, { requestId });
-        if (result.duplicate) outcome = 'duplicate';
-        if (ordering > 0) {
-          this.#inbox.keyWatermarks[watermarkId] = {
-            stamp: envelope.stamp,
-            origin: envelope.origin,
-            version: envelope.version,
-            valueDigest: envelope.op === 'DELETE' ? null : valueDigest(envelope.value as string),
+      const uri = cdcObjectUri(envelope.groupId, envelope.key);
+      const digest = cdcChangeDigest(
+        envelope.origin,
+        uri,
+        envelope.stamp,
+        envelope.op,
+        envelope.op === 'SET' ? (envelope.value as string) : null,
+      );
+      const recorded = this.#inbox.cdcWatermarks[cdcWatermarkKey(envelope.origin, uri)];
+      let blocked = false;
+      if (recorded !== undefined) {
+        const stampOrder = compareStamps(envelope.stamp, recorded.watermark);
+        if (stampOrder < 0) {
+          outcome = 'stale';
+          blocked = true;
+        } else if (stampOrder === 0) {
+          if (recorded.digest === digest) {
+            if (!reapplying) {
+              if (envelope.kind === 'repair' && !this.#repairMatches(envelope)) {
+                reapplying = true;
+              } else {
+                outcome = 'duplicate';
+                blocked = true;
+              }
+            }
+          } else if (envelope.kind === 'entry') {
+            throw new NovaError(
+              'E_FEDERATION_CDC_CONFLICT',
+              `change ${uri}@${envelope.stamp} from ${envelope.origin} conflicts with its recorded CDC watermark`,
+            );
+          } else if (ordering <= 0) {
+            outcome = 'stale';
+            blocked = true;
+          }
+        }
+      }
+      if (!blocked) {
+        if (ordering < 0) {
+          outcome = 'stale';
+        } else {
+          const command: ClusterCommand =
+            envelope.op === 'SET'
+              ? { op: 'SET', key: envelope.key, value: envelope.value as string }
+              : { op: 'DELETE', key: envelope.key };
+          const baseRequestId =
+            envelope.kind === 'entry'
+              ? `fed:${envelope.origin}:${envelope.groupId}:${envelope.version}`
+              : `fed-ae:${envelope.origin}:${envelope.groupId}:${envelope.key}:${envelope.version}:${envelope.digest}`;
+          const requestId = reapplying
+            ? `${baseRequestId}:r${this.#dump(envelope.groupId).commitIndex}`
+            : baseRequestId;
+          const result = await this.#propose(envelope.groupId, command, { requestId });
+          if (result.duplicate) outcome = 'duplicate';
+          if (ordering > 0) {
+            this.#inbox.keyWatermarks[watermarkId] = {
+              stamp: envelope.stamp,
+              origin: envelope.origin,
+              version: envelope.version,
+              valueDigest: envelope.op === 'DELETE' ? null : valueDigest(envelope.value as string),
+            };
+          }
+          cdcRecord = {
+            dc: envelope.origin,
+            uri,
+            watermark: envelope.stamp,
+            digest,
           };
         }
       }
@@ -857,6 +926,9 @@ export class FederationRuntime {
         groupId: envelope.groupId,
         digest: envelope.digest,
       };
+    }
+    if (cdcRecord !== null) {
+      this.#inbox.cdcWatermarks[cdcWatermarkKey(cdcRecord.dc, cdcRecord.uri)] = cdcRecord;
     }
     if (outcome === 'applied') this.#inbox.applied += 1;
     else if (outcome === 'duplicate') this.#inbox.duplicates += 1;

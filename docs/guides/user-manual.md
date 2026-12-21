@@ -130,7 +130,8 @@ Errors use `application/problem+json`:
 | `E_FEDERATION_FORBIDDEN` | 403 | Federation request names an origin that is not in the local allow list |
 | `E_FEDERATION_PROTOCOL` | 400 | Federation control body or protocol header is malformed |
 | `E_FEDERATION_ENVELOPE_INVALID` | 422 | Reference envelope fails shape or digest validation |
-| `E_FEDERATION_ENVELOPE_CONFLICT` | 409 | Envelope identity is reused with a different digest |
+| `E_FEDERATION_ENVELOPE_CONFLICT` | 409 | Envelope identity or recorded log-entry position is reused with a different digest |
+| `E_FEDERATION_CDC_CONFLICT` | 409 | Equal-stamp entry envelope contradicts the recorded `(dc, uri, watermark)` CDC digest |
 | `E_FEDERATION_READ_ONLY` | 409 | Local data-plane write attempted on a node configured with `federation.acceptLocalWrites: false` |
 | `E_FEDERATION_QUOTA_EXCEEDED` | 429 | Per-origin sliding-window federation quota is exhausted; `Retry-After` is present |
 | `E_FEDERATION_BUCKET_MISMATCH` | 409 | Peer digest bucket count does not match the local Merkle bucket count |
@@ -902,7 +903,8 @@ node token is accepted.
 
 | Route | Behavior |
 |---|---|
-| `GET /federation/status` | Local cluster id, `topology`, `acceptLocalWrites`, `transport` (`"http"` or `"mtls"`), bucket count, allow list, timeout, quota, per-peer outbox counters (`pending`, `deadLetters`, `delivered`, `duplicates`, `repaired`, `rounds`, `lastError`), inbox counters (`applied`, `duplicates`, `stale`) and read-only `subscriptions[]` (`clusterId`, `url`, `rounds`, `remoteApplied`, `localApplied`, `lag`, `lastError`); read-only nodes report `peers: []` |
+| `GET /federation/status` | Local cluster id, `topology`, `acceptLocalWrites`, `transport` (`"http"` or `"mtls"`), bucket count, allow list, timeout, quota, per-peer outbox counters (`pending`, `deadLetters`, `delivered`, `duplicates`, `repaired`, `rounds`, `lastError`), inbox counters (`applied`, `duplicates`, `stale`), `cdc: {tracked}` and read-only `subscriptions[]` (`clusterId`, `url`, `rounds`, `remoteApplied`, `localApplied`, `lag`, `lastError`); read-only nodes report `peers: []` |
+| `GET /federation/cdc` | Returns `{origin, tracked, watermarks[]}` where each watermark is `{dc, uri, watermark, digest}` for the persisted `(dc, uri, watermark)` CDC ledger sorted by origin and object URI; authenticated like the other federation control routes |
 | `POST /federation/sync` | Empty-object body; drains every pending outbox batch, then runs one Merkle digest comparison and repair round per peer; returns dispatch/repair counters and `converged` |
 | `POST /federation/retry` | Body `{"peer":"<clusterId>"}`; moves that peer's dead letters back to the head of the outbox and returns `{peer, requeued}` (`404 E_NOT_FOUND` for an unknown peer) |
 | `POST /federation/envelopes` | Body `{origin, envelopes}` (`1..256` envelopes); admits origin, enforces quota, checks conflicts, applies `SET`/`DELETE`/`NOOP` or repair envelopes idempotently and returns per-envelope outcomes `applied`, `duplicate` or `stale` |
@@ -917,12 +919,20 @@ Envelopes carry `protocol: 1`, `kind` (`entry` or `repair`), `origin`, `groupId`
 including `stamp`. An entry envelope must be stamped by its `origin`; a repair envelope may
 be stamped by the repairing node. Admission validates shape, stamp and digest
 (`422 E_FEDERATION_ENVELOPE_INVALID`), advances the local HLC clock, rejects a reused
-identity or log-entry position with another digest
-(`409 E_FEDERATION_ENVELOPE_CONFLICT`), treats replays of an applied envelope or entry
-position as duplicates, and compares each key against its HLC watermark: HLC stamp first,
-then on equal stamps value digest with tombstones (`null`) ordered first. Older orders are
-`stale`, newer orders apply and replace the watermark, and equal orders are idempotent
-duplicates, so concurrent active-active writes converge to the same winner. Entries
+identity or an entry log-entry position with another digest
+(`409 E_FEDERATION_ENVELOPE_CONFLICT`) before CDC deduplication, treats replays of an
+applied envelope or entry position as duplicates, and compares each key against its HLC
+watermark: HLC stamp first, then on equal stamps value digest with tombstones (`null`)
+ordered first. Older orders are `stale`, newer orders apply and replace the watermark, and
+equal orders are idempotent duplicates, so concurrent active-active writes converge to the
+same winner. Each `SET`/`DELETE` also updates a persisted CDC ledger keyed by `(dc, uri)`
+with the object URI `novadb://<groupId>/<encodeURIComponent(key)>`, a canonical HLC stamp
+watermark and a SHA-256 change digest: a stamp older than the recorded watermark is
+`stale`; an equal stamp with an identical digest is a duplicate or re-applies a repair whose
+value drifted; an equal-stamp `entry` envelope with another digest returns
+`409 E_FEDERATION_CDC_CONFLICT`, while equal-stamp `repair` envelopes keep the value-digest
+and tombstone tie-break so the winning repair replaces the digest. `GET /federation/cdc`
+returns the tracked ledger and `GET /federation/status` reports `cdc.tracked`. Entries
 ingested with a `fed:`/`fed-ae:` request id are not re-broadcast. Quota exhaustion returns
 `429 E_FEDERATION_QUOTA_EXCEEDED` with `Retry-After`. A node with `acceptLocalWrites: false`
 rejects `POST /kv/{groupId}` with `409 E_FEDERATION_READ_ONLY`. Anti-entropy compares
@@ -957,7 +967,8 @@ federation bearer and `x-novadb-federation: 1` header) for `/federation/envelope
 `/federation/digest`, `/federation/bucket-keys` and `/federation/watermark`, time out per
 call and map remote failures to the named federation error codes. In mTLS mode those four
 HTTP peer routes answer `403 E_FEDERATION_FORBIDDEN`; `GET /federation/status`,
-`POST /federation/sync` and `POST /federation/retry` remain HTTP control routes.
+`GET /federation/cdc`, `POST /federation/sync` and `POST /federation/retry` remain HTTP
+control routes.
 
 ### 9.3 Single-node implementation limits
 

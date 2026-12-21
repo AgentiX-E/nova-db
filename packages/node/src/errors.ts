@@ -56,6 +56,7 @@ export type NovaErrorCode =
   | 'E_FEDERATION_QUOTA_EXCEEDED'
   | 'E_FEDERATION_ENVELOPE_INVALID'
   | 'E_FEDERATION_ENVELOPE_CONFLICT'
+  | 'E_FEDERATION_CDC_CONFLICT'
   | 'E_FEDERATION_READ_ONLY'
   | 'E_FEDERATION_UNAVAILABLE'
   | 'E_FEDERATION_BAD_RESPONSE'
@@ -267,6 +268,11 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_FEDERATION_ENVELOPE_CONFLICT: {
     status: 409,
     title: 'Federation envelope conflicts with its ledger entry',
+    retryable: false,
+  },
+  E_FEDERATION_CDC_CONFLICT: {
+    status: 409,
+    title: 'Federation CDC watermark conflicts with its ledger entry',
     retryable: false,
   },
   E_FEDERATION_READ_ONLY: {

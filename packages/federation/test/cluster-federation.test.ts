@@ -15,6 +15,8 @@ import {
   bucketForKey,
   bucketDigests,
   bucketsDiffering,
+  cdcChangeDigest,
+  cdcObjectUri,
   collectBucketKeys,
   compareStamps,
   computeRepairs,
@@ -815,6 +817,14 @@ test('outbox and inbox stores persist atomically and reject corruption', () => {
       keyWatermarks: {
         [watermarkId]: { stamp: inboxStamp, origin: 'home', version: 1, valueDigest: sha256Hex('v') },
       },
+      cdcWatermarks: {
+        [JSON.stringify(['home', 'novadb://1/k'])]: {
+          dc: 'home',
+          uri: 'novadb://1/k',
+          watermark: inboxStamp,
+          digest: sha256Hex('c'),
+        },
+      },
       clock: inboxStamp,
       applied: 1,
       duplicates: 0,
@@ -822,6 +832,7 @@ test('outbox and inbox stores persist atomically and reject corruption', () => {
     };
     inbox.save(inboxState);
     assert.deepEqual(inbox.load(), inboxState);
+    assert.deepEqual(parseInboxState({ ...inboxState, cdcWatermarks: undefined }).cdcWatermarks, {});
     assert.deepEqual(parseInboxState({ ...inboxState, clock: null }).clock, null);
     const tombstoned = parseInboxState({
       ...inboxState,
@@ -881,6 +892,44 @@ test('outbox and inbox stores persist atomically and reject corruption', () => {
       { ...inboxState, applied: -1 },
       { ...inboxState, duplicates: -1 },
       { ...inboxState, stale: '0' },
+      { ...inboxState, cdcWatermarks: [] },
+      { ...inboxState, cdcWatermarks: { a: null } },
+      {
+        ...inboxState,
+        cdcWatermarks: {
+          a: { dc: '-bad', uri: 'novadb://1/k', watermark: inboxStamp, digest: sha256Hex('c') },
+        },
+      },
+      {
+        ...inboxState,
+        cdcWatermarks: {
+          a: { dc: 'home', uri: 'http://1/k', watermark: inboxStamp, digest: sha256Hex('c') },
+        },
+      },
+      {
+        ...inboxState,
+        cdcWatermarks: {
+          a: { dc: 'home', uri: 'novadb://1/k', watermark: 1, digest: sha256Hex('c') },
+        },
+      },
+      {
+        ...inboxState,
+        cdcWatermarks: {
+          a: { dc: 'home', uri: 'novadb://1/k', watermark: 'not-a-stamp', digest: sha256Hex('c') },
+        },
+      },
+      {
+        ...inboxState,
+        cdcWatermarks: {
+          a: { dc: 'home', uri: 'novadb://1/k', watermark: inboxStamp, digest: 'bad' },
+        },
+      },
+      {
+        ...inboxState,
+        cdcWatermarks: {
+          a: { dc: 'home', uri: 'novadb://1/k', watermark: inboxStamp, digest: sha256Hex('c') },
+        },
+      },
     ];
     for (const candidate of badInbox) {
       assert.throws(() => parseInboxState(candidate), isStoreError);
@@ -890,4 +939,17 @@ test('outbox and inbox stores persist atomically and reject corruption', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('CDC object URIs and change digests name (dc, uri, watermark) positions deterministically', () => {
+  assert.equal(cdcObjectUri('1', 'alpha'), 'novadb://1/alpha');
+  assert.equal(cdcObjectUri('g-2', 'a/b c?'), 'novadb://g-2/a%2Fb%20c%3F');
+  const stamp = stampAt(3000, 0, 'home');
+  const digest = cdcChangeDigest('home', 'novadb://1/k', stamp, 'SET', 'v');
+  assert.match(digest, /^[0-9a-f]{64}$/);
+  assert.equal(digest, cdcChangeDigest('home', 'novadb://1/k', stamp, 'SET', 'v'));
+  assert.notEqual(digest, cdcChangeDigest('home', 'novadb://1/k', stamp, 'DELETE', null));
+  assert.notEqual(digest, cdcChangeDigest('mirror', 'novadb://1/k', stamp, 'SET', 'v'));
+  assert.notEqual(digest, cdcChangeDigest('home', 'novadb://1/k', stampAt(3001, 0, 'home'), 'SET', 'v'));
+  assert.notEqual(digest, cdcChangeDigest('home', 'novadb://1/k', stamp, 'SET', 'w'));
 });

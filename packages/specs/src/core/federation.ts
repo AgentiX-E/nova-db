@@ -110,6 +110,25 @@ export interface FederationPeerStatus {
   readonly lastError: string | null;
 }
 
+/**
+ * Second dedup key for replicated changes: `(dc, uri, watermark)` names the
+ * highest applied change of one object URI observed from one origin site.
+ */
+export interface FederationCdcWatermark {
+  readonly dc: string;
+  readonly uri: string;
+  /** Canonical HLC stamp of the highest change applied from `dc` for `uri`. */
+  readonly watermark: string;
+  readonly digest: string;
+}
+
+/** Reply of `GET /federation/cdc` exposing the durable object watermark ledger. */
+export interface FederationCdcResult {
+  readonly origin: string;
+  readonly tracked: number;
+  readonly watermarks: readonly FederationCdcWatermark[];
+}
+
 export interface FederationStatus {
   readonly clusterId: string;
   readonly topology: FederationTopology;
@@ -124,6 +143,9 @@ export interface FederationStatus {
     readonly applied: number;
     readonly duplicates: number;
     readonly stale: number;
+  };
+  readonly cdc: {
+    readonly tracked: number;
   };
   readonly subscriptions: readonly FederationSubscriptionStatus[];
 }
