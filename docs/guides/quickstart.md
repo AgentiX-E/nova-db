@@ -410,6 +410,20 @@ module. `POST /workbench/renderers` answers `403 E_THIRD_PARTY_RENDERER_DISABLED
 deployment, and the installed chart contract is inspectable at
 `GET /workbench/charts/contract`.
 
+The session layer is opt-in through startup configuration. Declare link channels under
+`workbench.link.channels` (for example `{"channel":"selection.class","type":"id"}`) to
+publish and rebase them, and set `workbench.audit.enabled` to expose audit and replay:
+
+```bash
+curl -s http://127.0.0.1:8080/workbench/transports
+curl -s -X POST http://127.0.0.1:8080/workbench/link \
+  -H 'content-type: application/json' \
+  -d '{"channel":"selection.class","value":"cust-1","viewId":"view-a"}'
+curl -s -H 'Last-Event-ID: 3' 'http://127.0.0.1:8080/workbench/stream?viewId=<viewId>'
+curl -s http://127.0.0.1:8080/workbench/audit
+curl -s -X POST http://127.0.0.1:8080/workbench/replay
+```
+
 ## Read-only PostgreSQL wire surface
 
 The `pg` configuration block enables a PostgreSQL protocol v3.0 listener on its own port.

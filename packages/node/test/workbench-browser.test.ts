@@ -122,6 +122,18 @@ test('workbench browser reference page renders server-compiled charts and passes
     assert.equal(await page.locator('#result figure[data-mark]').getAttribute('data-mark'), 'bar');
     assert.deepEqual(await runAxe(), []);
 
+    await page.setViewportSize({ width: 420, height: 900 });
+    const mobileScrollWidth = await page.evaluate(() => {
+      const doc = (
+        globalThis as unknown as {
+          document: { documentElement: { scrollWidth: number } };
+        }
+      ).document;
+      return doc.documentElement.scrollWidth;
+    });
+    assert.ok(mobileScrollWidth <= 420, `mobile layout overflows the 420px viewport: ${mobileScrollWidth}`);
+    assert.deepEqual(await runAxe(), []);
+
     await page.fill('#query', 'DELETE FROM sales');
     await page.click('button[type="submit"]');
     await page.waitForSelector('#status[data-state="error"]');

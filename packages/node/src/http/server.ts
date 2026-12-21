@@ -433,7 +433,12 @@ export function createNovaServer(config: UserConfig): NovaServer {
     ? createPgServer({ engine, pg: config.pg, capabilities: CAPABILITIES })
     : null;
   const serviceFederation = new ServiceFederationClient(config.federation);
-  const workbench = new WorkbenchService(engine);
+  const workbench = new WorkbenchService(engine, {
+    linkMaxHops: config.workbench.link.maxHops,
+    linkChannels: config.workbench.link.channels,
+    transports: config.workbench.transports,
+    auditEnabled: config.workbench.audit.enabled,
+  });
   let rateWindow = -1;
   const rateCounts = new Map<string, number>();
   const consumeRate = (tenant: string, principal: string): void => {
@@ -1239,12 +1244,77 @@ export function createNovaServer(config: UserConfig): NovaServer {
     applied: engine.lsn,
   }));
 
+  router.add('GET', '/workbench/transports', (_params, ctx) => {
+    checkQueryKeys(ctx.url, new Set(['accept', 'require', 'prefer', 'mode']));
+    const accept = parseCapabilityParam(ctx.url, 'accept');
+    const required = parseCapabilityParam(ctx.url, 'require');
+    const preferred = parseCapabilityParam(ctx.url, 'prefer');
+    const mode = ctx.url.searchParams.get('mode');
+    if (mode !== null && mode !== 'strict' && mode !== 'degrade') {
+      throw new NovaError('E_TRANSPORT_MALFORMED', "mode must be 'strict' or 'degrade'");
+    }
+    const decision = workbench.negotiateTransport({
+      ...(accept === undefined ? {} : { accept }),
+      ...(required === undefined ? {} : { require: required }),
+      ...(preferred === undefined ? {} : { prefer: preferred }),
+      ...(mode === null ? {} : { mode }),
+    });
+    return {
+      status: 200,
+      results: {
+        transport: decision.transport,
+        considered: decision.considered,
+        ...(decision.degraded === undefined ? {} : { degraded: decision.degraded }),
+        catalog: workbench.transportCatalog(),
+      },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('GET', '/workbench/link', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return { status: 200, results: workbench.linkSnapshot(ctx.tenant), applied: engine.lsn };
+  });
+
+  router.add('POST', '/workbench/link', (_params, ctx) => ({
+    status: 200,
+    results: workbench.linkPublish(ctx.tenant, ctx.body),
+    applied: engine.lsn,
+  }));
+
+  router.add('POST', '/workbench/link/rebase', (_params, ctx) => ({
+    status: 200,
+    results: workbench.linkRebase(ctx.tenant, ctx.body),
+    applied: engine.lsn,
+  }));
+
+  router.add('GET', '/workbench/audit', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return { status: 200, results: workbench.audit(ctx.tenant), applied: engine.lsn };
+  });
+
+  router.add('POST', '/workbench/replay', (_params, ctx) => ({
+    status: 200,
+    results: workbench.replay(ctx.tenant),
+    applied: engine.lsn,
+  }));
+
   router.add('GET', '/workbench/stream', (_params, ctx) => {
-    checkQueryKeys(ctx.url, new Set(['viewId']));
+    checkQueryKeys(ctx.url, new Set(['viewId', 'transport', 'accept', 'require', 'prefer', 'mode']));
     const viewId = ctx.url.searchParams.get('viewId');
     if (viewId === null || viewId.length === 0) {
       throw new NovaError('E_VIEW_BAD_INPUT', 'viewId query parameter is required');
     }
+    const accept = parseCapabilityParam(ctx.url, 'accept');
+    const transportName = ctx.url.searchParams.get('transport');
+    const required = parseCapabilityParam(ctx.url, 'require');
+    const preferred = parseCapabilityParam(ctx.url, 'prefer');
+    const mode = ctx.url.searchParams.get('mode');
+    if (mode !== null && mode !== 'strict' && mode !== 'degrade') {
+      throw new NovaError('E_TRANSPORT_MALFORMED', "mode must be 'strict' or 'degrade'");
+    }
+    const effectiveAccept = accept ?? (transportName === null ? undefined : [transportName]);
+    const lastEventId = headerValue(ctx.headers['last-event-id']);
     return {
       status: 200,
       applied: engine.lsn,
@@ -1252,8 +1322,16 @@ export function createNovaServer(config: UserConfig): NovaServer {
       raw: {
         status: 200,
         contentType: 'text/event-stream; charset=utf-8',
-        headers: { 'cache-control': 'no-store' },
-        body: workbench.stream(ctx.tenant, viewId, parseRolesHeader(ctx.headers)),
+        headers: { 'cache-control': 'no-store', 'x-workbench-transport': 'sse' },
+        body: workbench.stream(ctx.tenant, viewId, parseRolesHeader(ctx.headers), {
+          requirements: {
+            ...(effectiveAccept === undefined ? {} : { accept: effectiveAccept }),
+            ...(required === undefined ? {} : { require: required }),
+            ...(preferred === undefined ? {} : { prefer: preferred }),
+            ...(mode === null ? {} : { mode }),
+          },
+          ...(lastEventId === undefined ? {} : { lastEventId }),
+        }),
       },
     };
   });

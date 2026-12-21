@@ -110,6 +110,24 @@ export type NovaErrorCode =
   | 'E_VIEW_PRESENTATION_FAILED'
   | 'E_VIEW_UNMAPPED'
   | 'E_VIEW_CONTRACT_DRIFT'
+  | 'E_LINK_BAD_INPUT'
+  | 'E_LINK_CHANNEL_CONFLICT'
+  | 'E_LINK_UNKNOWN_CHANNEL'
+  | 'E_LINK_TYPE_MISMATCH'
+  | 'E_LINK_CYCLE'
+  | 'E_LINK_CASCADE_LIMIT'
+  | 'E_LINK_STALE_EPOCH'
+  | 'E_LINK_EPOCH_AHEAD'
+  | 'E_LINK_HANDLER_FAILED'
+  | 'E_TRANSPORT_UNKNOWN'
+  | 'E_TRANSPORT_NOT_ACCEPTABLE'
+  | 'E_TRANSPORT_CAPABILITY_UNSATISFIED'
+  | 'E_TRANSPORT_MALFORMED'
+  | 'E_RESUME_UNAVAILABLE'
+  | 'E_EVENT_TYPE_UNKNOWN'
+  | 'E_EVENT_TYPE_MALFORMED'
+  | 'E_AUDIT_CHAIN_BROKEN'
+  | 'E_REPLAY_DIVERGED'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -320,6 +338,24 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_VIEW_PRESENTATION_FAILED: { status: 502, title: 'Presentation adapter returned an invalid result', retryable: true },
   E_VIEW_UNMAPPED: { status: 500, title: 'Presentation error has no NovaDB mapping', retryable: true },
   E_VIEW_CONTRACT_DRIFT: { status: 409, title: 'Pinned presentation contract digest drifted', retryable: false },
+  E_LINK_BAD_INPUT: { status: 409, title: 'Link declaration or publish input is malformed', retryable: false },
+  E_LINK_CHANNEL_CONFLICT: { status: 409, title: 'Link channel is already declared with another type', retryable: false },
+  E_LINK_UNKNOWN_CHANNEL: { status: 409, title: 'Link channel is not declared', retryable: false },
+  E_LINK_TYPE_MISMATCH: { status: 409, title: 'Link value does not match the declared channel type', retryable: false },
+  E_LINK_CYCLE: { status: 409, title: 'Link reply forms a cycle', retryable: false },
+  E_LINK_CASCADE_LIMIT: { status: 409, title: 'Link cascade exceeded the hop budget', retryable: false },
+  E_LINK_STALE_EPOCH: { status: 409, title: 'Link epoch is stale', retryable: false },
+  E_LINK_EPOCH_AHEAD: { status: 409, title: 'Link epoch is ahead of the session', retryable: false },
+  E_LINK_HANDLER_FAILED: { status: 409, title: 'Link subscriber failed', retryable: false },
+  E_TRANSPORT_UNKNOWN: { status: 409, title: 'Transport is not offered by this deployment', retryable: false },
+  E_TRANSPORT_NOT_ACCEPTABLE: { status: 409, title: 'No acceptable transport intersects client and deployment', retryable: false },
+  E_TRANSPORT_CAPABILITY_UNSATISFIED: { status: 409, title: 'No transport declares the required capabilities', retryable: false },
+  E_TRANSPORT_MALFORMED: { status: 409, title: 'Transport requirements are malformed', retryable: false },
+  E_RESUME_UNAVAILABLE: { status: 409, title: 'Resume marker is not present in this stream', retryable: false },
+  E_EVENT_TYPE_UNKNOWN: { status: 409, title: 'Unknown core-shaped AG-UI event type', retryable: false },
+  E_EVENT_TYPE_MALFORMED: { status: 409, title: 'AG-UI event type is malformed', retryable: false },
+  E_AUDIT_CHAIN_BROKEN: { status: 409, title: 'Session audit chain is broken', retryable: false },
+  E_REPLAY_DIVERGED: { status: 409, title: 'Replay result digest diverged from the audit log', retryable: false },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };
 

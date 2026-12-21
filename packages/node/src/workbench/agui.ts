@@ -12,9 +12,9 @@ export function eventFamily(type: string): EventFamily {
   return 'unknown';
 }
 
-/** Encode one event as an SSE frame (`event:` line, `data:` line, blank line). */
+/** Encode one event as an SSE frame (`id`, `event`, `data` lines and a blank line). */
 export function formatSseFrame(event: AgUiEvent): string {
-  return `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+  return `id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
 }
 
 /** Join the whole stream into SSE text in order. */
@@ -26,10 +26,15 @@ export function formatSseStream(events: readonly AgUiEvent[]): string {
 export function parseSseFrames(text: string): readonly AgUiEvent[] {
   const frames = text.split('\n\n').filter((frame) => frame.length > 0);
   return frames.map((frame) => {
+    let frameId: number | null = null;
     let eventName: string | null = null;
     let data: string | null = null;
     for (const line of frame.split('\n')) {
-      if (line.startsWith('event: ')) eventName = line.slice('event: '.length);
+      if (line.startsWith('id: ')) {
+        const rawId = line.slice('id: '.length);
+        if (!/^[0-9]+$/.test(rawId)) throw new NovaError('E_BAD_DESCRIPTOR', 'SSE frame id must be a number');
+        frameId = Number(rawId);
+      } else if (line.startsWith('event: ')) eventName = line.slice('event: '.length);
       else if (line.startsWith('data: ')) data = line.slice('data: '.length);
       else throw new NovaError('E_BAD_DESCRIPTOR', 'SSE frame contains an unexpected line');
     }
@@ -44,6 +49,9 @@ export function parseSseFrames(text: string): readonly AgUiEvent[] {
     }
     if (!isPlainObject(parsed) || parsed.type !== eventName) {
       throw new NovaError('E_BAD_DESCRIPTOR', 'SSE event name and data.type must match');
+    }
+    if (frameId !== null && frameId !== parsed.seq) {
+      throw new NovaError('E_BAD_DESCRIPTOR', 'SSE frame id must match the event sequence number');
     }
     return parsed as unknown as AgUiEvent;
   });

@@ -360,3 +360,95 @@ test('parseUserConfig validates and normalizes the federation service block', ()
     assert.throws(() => parseUserConfig({ ...base, federation }), { message });
   }
 });
+
+test('parseUserConfig applies Workbench session defaults and validates the block', () => {
+  const defaults = parseUserConfig({ dataDir: '/tmp/nova' });
+  assert.deepEqual(defaults.workbench, {
+    link: { maxHops: 16, channels: [] },
+    transports: { offered: ['sse', 'long-poll'], accept: [], require: ['transport.resume'], mode: 'strict' },
+    audit: { enabled: false },
+  });
+  assert.ok(Object.isFrozen(defaults.workbench));
+  assert.ok(Object.isFrozen(defaults.workbench.link));
+  assert.ok(Object.isFrozen(defaults.workbench.link.channels));
+  assert.ok(Object.isFrozen(defaults.workbench.transports));
+  assert.ok(Object.isFrozen(defaults.workbench.transports.offered));
+  assert.ok(Object.isFrozen(defaults.workbench.transports.accept));
+  assert.ok(Object.isFrozen(defaults.workbench.transports.require));
+  assert.ok(Object.isFrozen(defaults.workbench.audit));
+
+  const parsed = parseUserConfig({
+    dataDir: '/tmp/nova',
+    workbench: {
+      link: {
+        maxHops: 4,
+        channels: [
+          { channel: 'selection.class', type: 'id' },
+          { channel: 'selection.class', type: 'id' },
+          { channel: 'filter.region', type: 'filter' },
+        ],
+      },
+      transports: {
+        offered: ['sse', 'websocket', 'sse'],
+        accept: ['websocket', 'sse'],
+        require: ['transport.resume', 'transport.resume', 'transport.text'],
+        mode: 'degrade',
+      },
+      audit: { enabled: true },
+    },
+  });
+  assert.deepEqual(parsed.workbench, {
+    link: {
+      maxHops: 4,
+      channels: [
+        { channel: 'selection.class', type: 'id' },
+        { channel: 'filter.region', type: 'filter' },
+      ],
+    },
+    transports: {
+      offered: ['sse', 'websocket'],
+      accept: ['websocket', 'sse'],
+      require: ['transport.resume', 'transport.text'],
+      mode: 'degrade',
+    },
+    audit: { enabled: true },
+  });
+  assert.ok(Object.isFrozen(parsed.workbench.link.channels));
+  assert.ok(Object.isFrozen(parsed.workbench.link.channels[0]));
+
+  const base = { dataDir: '/tmp' };
+  const cases: readonly [unknown, string][] = [
+    ['x', 'workbench: must be an object'],
+    [{ extra: true }, 'workbench.extra: unknown configuration key'],
+    [{ link: 'x' }, 'workbench.link: must be an object'],
+    [{ link: { extra: 1 } }, 'workbench.link.extra: unknown configuration key'],
+    [{ link: { maxHops: 0 } }, 'workbench.link.maxHops: must be in [1, 64]'],
+    [{ link: { maxHops: 65 } }, 'workbench.link.maxHops: must be in [1, 64]'],
+    [{ link: { maxHops: 1.5 } }, 'workbench.link.maxHops: must be an integer'],
+    [{ link: { channels: 'x' } }, 'workbench.link.channels: must be an array'],
+    [{ link: { channels: [7] } }, 'workbench.link.channels[0]: must be an object'],
+    [{ link: { channels: [{ channel: 'Bad', type: 'id' }] } }, 'workbench.link.channels[0].channel: must be a dotted lowercase name'],
+    [{ link: { channels: [{ channel: 'a.b', type: 'id', extra: 1 }] } }, 'workbench.link.channels[0].extra: unknown configuration key'],
+    [{ link: { channels: [{ channel: 'a.b', type: 'set' }] } }, 'workbench.link.channels[0].type: must be one of id, ids, filter, scalar'],
+    [
+      { link: { channels: [{ channel: 'a.b', type: 'id' }, { channel: 'a.b', type: 'scalar' }] } },
+      'workbench.link.channels[1].type: channel a.b conflicts with declared type id',
+    ],
+    [{ transports: 'x' }, 'workbench.transports: must be an object'],
+    [{ transports: { extra: 1 } }, 'workbench.transports.extra: unknown configuration key'],
+    [{ transports: { offered: 'sse' } }, 'workbench.transports.offered: must be an array of transport names (sse, long-poll, websocket)'],
+    [{ transports: { offered: [] } }, 'workbench.transports.offered: must not be empty'],
+    [{ transports: { offered: ['bogus'] } }, 'workbench.transports.offered: must be an array of transport names (sse, long-poll, websocket)'],
+    [{ transports: { accept: ['websocket'] } }, 'workbench.transports.accept: transport websocket is not offered'],
+    [{ transports: { accept: 'sse' } }, 'workbench.transports.accept: must be an array of transport names (sse, long-poll, websocket)'],
+    [{ transports: { require: 'transport.resume' } }, 'workbench.transports.require: must be an array of namespaced capability names'],
+    [{ transports: { require: ['Bad'] } }, 'workbench.transports.require: must be an array of namespaced capability names'],
+    [{ transports: { mode: 'loose' } }, "workbench.transports.mode: must be 'strict' or 'degrade'"],
+    [{ audit: 'x' }, 'workbench.audit: must be an object'],
+    [{ audit: { extra: 1 } }, 'workbench.audit.extra: unknown configuration key'],
+    [{ audit: { enabled: 'yes' } }, 'workbench.audit.enabled: must be a boolean'],
+  ];
+  for (const [workbench, message] of cases) {
+    assert.throws(() => parseUserConfig({ ...base, workbench }), { message });
+  }
+});

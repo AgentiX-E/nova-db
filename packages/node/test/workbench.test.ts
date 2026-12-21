@@ -954,3 +954,46 @@ test('result cache and view store enforce injected bounds with LRU eviction', ()
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('workbench service session defaults, resume and audit replay drift detection', () => {
+  const dir = makeDir('novadb-wb-session-');
+  const engine = openEngine(dir);
+  try {
+    engine.createTable({ tableName: 'sales', key: { partitionKey: 'region' } });
+    engine.putItem('sales', { partitionKey: 'East' }, { region: 'East', revenue: 120 });
+    engine.putItem('sales', { partitionKey: 'West' }, { region: 'West', revenue: 80 });
+
+    const service = new WorkbenchService(engine);
+    assert.deepEqual(service.linkSnapshot('default'), { epoch: 0, seq: 0, channels: [] });
+    assertCode(
+      () => service.linkPublish('default', { channel: 'a.b', value: 'x', viewId: 'v' }),
+      'E_LINK_UNKNOWN_CHANNEL',
+    );
+    assert.deepEqual(service.linkRebase('default', { epoch: 1 }), { from: 0, epoch: 1, cleared: [], seq: 0 });
+    assert.equal(service.transportCatalog().transports.length, 3);
+    assert.equal(service.negotiateTransport().transport.name, 'sse');
+    assertCode(() => service.audit('default'), 'E_NOT_FOUND');
+    assertCode(() => service.replay('default'), 'E_NOT_FOUND');
+
+    const query = { lang: 'sql', tables: ['sales'], text: 'SELECT region, revenue FROM sales' };
+    const audited = new WorkbenchService(engine, { auditEnabled: true, maxViewsPerTenant: 1 });
+    const first = audited.compileChart('default', { question: 'Revenue by region', query, title: 'One' });
+    audited.stream('default', first.view.viewId);
+    const second = audited.compileChart('default', { question: 'Revenue by region', query, title: 'Two' });
+    assert.equal(audited.audit('default').length, 1);
+    assert.deepEqual(audited.audit('default').verification, { ok: true });
+    assertCode(() => audited.replay('default'), 'E_REPLAY_DIVERGED');
+
+    const full = audited.stream('default', second.view.viewId);
+    const suffix = audited.stream('default', second.view.viewId, [], { lastEventId: '2' });
+    assert.equal(parseSseFrames(suffix).length, parseSseFrames(full).length - 2);
+    assertCode(
+      () => audited.stream('default', second.view.viewId, [], { requirements: { accept: ['websocket'] } }),
+      'E_TRANSPORT_NOT_ACCEPTABLE',
+    );
+    assert.equal(audited.audit('default').length, 3);
+  } finally {
+    engine.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

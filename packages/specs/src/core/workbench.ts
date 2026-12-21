@@ -116,3 +116,144 @@ export interface AgUiEvent {
   readonly message?: string;
   readonly usage?: Readonly<Record<string, number>>;
 }
+
+/** Session link channel value kinds; values are validated and normalised, never coerced. */
+export type LinkChannelType = 'id' | 'ids' | 'filter' | 'scalar';
+
+/** Deployment-time declaration of one cross-view link channel. */
+export interface LinkChannelDeclaration {
+  readonly channel: string;
+  readonly type: LinkChannelType;
+}
+
+/** One channel in a link snapshot; `value` is null until first published. */
+export interface LinkChannelView {
+  readonly channel: string;
+  readonly type: LinkChannelType;
+  readonly value: JsonValue | null;
+}
+
+/** Deterministic cross-view link snapshot, ordered by channel name. */
+export interface LinkSnapshot {
+  readonly epoch: number;
+  readonly seq: number;
+  readonly channels: readonly LinkChannelView[];
+}
+
+/** One isolated subscriber failure recorded during publish; HTTP status is unaffected. */
+export interface LinkError {
+  readonly view: string;
+  readonly code: string;
+  readonly message: string;
+  readonly path?: readonly string[];
+}
+
+/** Outcome of one link publish including every cascaded reply. */
+export interface LinkDelivery {
+  readonly seq: number;
+  readonly channel: string;
+  readonly value: JsonValue;
+  readonly delivered: readonly string[];
+  readonly skipped: readonly string[];
+  readonly errors: readonly LinkError[];
+}
+
+/** Result of an epoch rebase: channels cleared and the new fence. */
+export interface LinkRebaseResult {
+  readonly from: number;
+  readonly epoch: number;
+  readonly cleared: readonly string[];
+  readonly seq: number;
+}
+
+/** Request body of `POST /workbench/link`. */
+export interface LinkPublishRequest {
+  readonly channel: string;
+  readonly value: JsonValue;
+  readonly viewId: string;
+  readonly epoch?: number;
+}
+
+/** Wire framing a transport speaks. */
+export type TransportFraming = 'sse' | 'json' | 'websocket';
+
+/** Whether a transport carries server-to-client events only or both directions. */
+export type TransportDirection = 'server-to-client' | 'bidirectional';
+
+/** Transport descriptor advertised in the session catalog. */
+export interface TransportDescriptor {
+  readonly name: string;
+  readonly framing: TransportFraming;
+  readonly direction: TransportDirection;
+  readonly resume: 'seq' | 'cursor' | 'none';
+  readonly capabilities: readonly string[];
+}
+
+/** Client transport requirements evaluated by capability negotiation. */
+export interface TransportRequirements {
+  readonly accept?: readonly string[];
+  readonly require?: readonly string[];
+  readonly prefer?: readonly string[];
+  readonly mode?: 'strict' | 'degrade';
+}
+
+/** Transport arbitration outcome with optional degradation report. */
+export interface TransportDecision {
+  readonly transport: TransportDescriptor;
+  readonly considered: number;
+  readonly degraded?: {
+    readonly unsatisfied: readonly string[];
+    readonly considered: number;
+  };
+}
+
+/** Four-way event classification: core set, `Namespace.VERB`, unknown core shape, malformed. */
+export type EventClassification = 'core' | 'extension' | 'unknown' | 'malformed';
+
+/** Published transport catalog: offered capabilities, transports and accepted event families. */
+export interface TransportCatalog {
+  readonly offered: readonly string[];
+  readonly transports: readonly TransportDescriptor[];
+  readonly eventFamilies: readonly string[];
+}
+
+/** Filtered event stream with discard counts for unaccepted extension namespaces. */
+export interface FilteredStream {
+  readonly events: readonly AgUiEvent[];
+  readonly discarded: readonly { readonly type: string; readonly count: number }[];
+}
+
+/** One hash-chained audit entry; records result digests, never payload copies. */
+export interface WorkbenchAuditEntry {
+  readonly seq: number;
+  readonly tick: number;
+  readonly op: string;
+  readonly target: string;
+  readonly roles: readonly string[];
+  readonly digest: string;
+  readonly prev: string;
+  readonly hash: string;
+}
+
+/** Verification outcome of an audit chain, naming the first broken position. */
+export interface WorkbenchAuditVerification {
+  readonly ok: boolean;
+  readonly brokenAt?: number;
+}
+
+/** One replayed step in the replay trail. */
+export interface ReplayTrailEntry {
+  readonly seq: number;
+  readonly tick: number;
+  readonly op: string;
+  readonly target: string;
+  readonly digest: string;
+}
+
+/** Deterministic replay outcome recomputed against the live environment. */
+export interface WorkbenchReplayResult {
+  readonly ok: boolean;
+  readonly applied: number;
+  readonly trail: readonly ReplayTrailEntry[];
+  readonly head: string;
+}

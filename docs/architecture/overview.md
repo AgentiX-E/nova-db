@@ -231,6 +231,25 @@ an alt text, the chosen mark, the decision authority and whether a preferred mar
 adopted; rows live in a bounded per-tenant LRU cache served by
 `GET /workbench/data/{queryRef}` and are never embedded in a descriptor.
 
+Session state is deliberately kept out of descriptors. Cross-view linking is a
+per-tenant `LinkBus` whose channels are declared at startup with one of four closed types;
+values are validated and normalised without coercion, deliveries follow subscription order
+with dense publish sequence numbers, publishers skip their own publish unless they opt in,
+and cascaded replies carry their lineage so cycles (`E_LINK_CYCLE`) and hop-budget overruns
+(`E_LINK_CASCADE_LIMIT`) are named rather than silently truncated. Rebasing the epoch clears
+published values while keeping `seq` continuous, and stale or future epochs are fenced.
+
+Transports are negotiated like renderers. The catalog declares honest capabilities and
+resume markers for `sse` (`seq`), `long-poll` (`cursor`) and `websocket` (`none`); the
+deployment's offered set and capability floor merge with client `accept`, `require`,
+`prefer` and `mode`, and unknown, unacceptable and capability-unsatisfied outcomes each
+have their own code. Stream frames carry SSE `id:` lines so `Last-Event-ID` either yields
+the exact suffix or is refused with a resend-snapshot hint. Event classification separates
+core events, `Namespace.VERB` extensions with counted dropping, unknown core-shaped names
+and malformed names. When audit is enabled, every stream appends a hash-chained digest
+entry (result digests and logical ticks only, never payload copies); replay verifies the
+chain before recomputing anything and names the first diverging sequence.
+
 Descriptors use a closed key set, JSON-only payloads that reject backend field names at any
 depth, content-derived view ids, and an optional ACL that is applied on read and removed from
 the response. Rendering is negotiated through a deterministic `RendererRegistry`:

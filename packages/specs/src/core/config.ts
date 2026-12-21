@@ -1,3 +1,5 @@
+import type { LinkChannelDeclaration } from './workbench.ts';
+
 /** Closed set of startup configuration values accepted by NovaDB. */
 export type Profile = 'core' | 'analytics' | 'full';
 export type AuthMode = 'none' | 'bearer';
@@ -82,6 +84,32 @@ export interface LimitsConfig {
   readonly requestsPerMinute: number;
 }
 
+/** Deployment-time link bus configuration: hop budget and declared channels. */
+export interface WorkbenchLinkConfig {
+  readonly maxHops: number;
+  readonly channels: readonly LinkChannelDeclaration[];
+}
+
+/** Deployment-time transport catalog and capability floor. */
+export interface WorkbenchTransportConfig {
+  readonly offered: readonly string[];
+  readonly accept: readonly string[];
+  readonly require: readonly string[];
+  readonly mode: 'strict' | 'degrade';
+}
+
+/** Session audit switch. */
+export interface WorkbenchAuditConfig {
+  readonly enabled: boolean;
+}
+
+/** Workbench session-layer configuration (links, transports, audit). */
+export interface WorkbenchConfig {
+  readonly link: WorkbenchLinkConfig;
+  readonly transports: WorkbenchTransportConfig;
+  readonly audit: WorkbenchAuditConfig;
+}
+
 /** Frozen, validated startup configuration (the only required field is dataDir). */
 export interface UserConfig {
   readonly dataDir: string;
@@ -96,4 +124,5 @@ export interface UserConfig {
   readonly limits: LimitsConfig;
   readonly pg: PgConfig;
   readonly federation: ServiceFederationConfig;
+  readonly workbench: WorkbenchConfig;
 }

@@ -147,6 +147,24 @@ Errors use `application/problem+json`:
 | `E_VIEW_LIMIT_EXCEEDED` | 413 | The result set exceeds the 50,000-row chart compilation limit |
 | `E_VIEW_NOT_FOUND` | 404 | The addressed view id does not exist in the caller's tenant |
 | `E_VIEW_CONTRACT_DRIFT` | 409 | The installed presentation contract digest does not match the pinned digest |
+| `E_LINK_BAD_INPUT` | 409 | Link declaration, publish or rebase input is malformed or names an undeclared field |
+| `E_LINK_CHANNEL_CONFLICT` | 409 | A declared link channel is redeclared with a different type |
+| `E_LINK_UNKNOWN_CHANNEL` | 409 | A link publish or reply names a channel that is not declared |
+| `E_LINK_TYPE_MISMATCH` | 409 | A link value does not match the declared channel type |
+| `E_LINK_CYCLE` | 409 | A cascaded link reply forms a cycle in its lineage |
+| `E_LINK_CASCADE_LIMIT` | 409 | A link cascade exceeded `workbench.link.maxHops` |
+| `E_LINK_STALE_EPOCH` | 409 | A link publish or rebase carries an epoch behind the session |
+| `E_LINK_EPOCH_AHEAD` | 409 | A link publish carries an epoch ahead of the session |
+| `E_LINK_HANDLER_FAILED` | 409 | A link subscriber threw a non-NovaError failure; reported per view |
+| `E_TRANSPORT_UNKNOWN` | 409 | A transport is not offered by this deployment |
+| `E_TRANSPORT_NOT_ACCEPTABLE` | 409 | No acceptable transport intersects client, deployment or endpoint |
+| `E_TRANSPORT_CAPABILITY_UNSATISFIED` | 409 | No candidate transport declares the required capabilities in strict mode |
+| `E_TRANSPORT_MALFORMED` | 409 | Transport requirements, capability names or mode are malformed |
+| `E_RESUME_UNAVAILABLE` | 409 | The `Last-Event-ID` marker is absent from the stream; resend a snapshot |
+| `E_EVENT_TYPE_UNKNOWN` | 409 | An event name has a core shape but is outside the closed core set |
+| `E_EVENT_TYPE_MALFORMED` | 409 | An event name or extension namespace is malformed |
+| `E_AUDIT_CHAIN_BROKEN` | 409 | The session audit hash chain is broken at `brokenAt` |
+| `E_REPLAY_DIVERGED` | 409 | A replayed stream digest differs from the audit log at `seq` |
 | `E_RENDER_CAPABILITY_UNSATISFIED` | 409 | No candidate renderer declares a required capability in strict mode |
 | `E_RENDER_CAPABILITY_MALFORMED` | 409 | A capability name, render mode or renderer capability list is malformed |
 | `E_ACL_UNKNOWN_FIELD` | 409 | An ACL references a field that does not occur anywhere in the view payload |
@@ -473,6 +491,12 @@ when it is not supplied explicitly.
 | `POST /workbench/compile` | Adapt a stored view (`viewId`, `adapter`) into an OpenUI program or JSON descriptor |
 | `GET /workbench/ui/manifest` | Browser launch manifest derived from the renderer registry (no kind branching) |
 | `GET /workbench/stream?viewId=` | Server-Sent Events stream of AG-UI events with `seq` starting at 1 |
+| `GET /workbench/transports` | Negotiate a session transport (`accept`, `require`, `prefer`, `mode`) against the deployment catalog |
+| `GET /workbench/link` | Read the deterministic link snapshot (epoch, `seq`, channels ordered by name) |
+| `POST /workbench/link` | Publish a typed value on a declared channel (`channel`, `value`, `viewId`, optional `epoch`) |
+| `POST /workbench/link/rebase` | Advance the session epoch, clearing published values while keeping `seq` dense |
+| `GET /workbench/audit` | Read the per-tenant hash-chained stream audit log (requires `workbench.audit.enabled`) |
+| `POST /workbench/replay` | Recompute every audited stream against live state and compare digests |
 
 `POST /workbench/charts/compile` accepts a question and either a `query` request body (same
 shape as `POST /queries`) or a cached `rowsRef`; it refuses statement-shaped keys such as
@@ -499,12 +523,46 @@ granted to one of the caller's roles, and `redactions: {fields, rowsRemoved}` re
 was removed.
 
 `GET /workbench/stream?viewId=` returns `text/event-stream` with `Cache-Control: no-store`
-and frames whose `event:` name equals `data.type`; sequence numbers are dense and
-deterministic with no wall-clock fields, so identical views produce identical bytes.
-Data-plane authorization maps `POST /workbench/charts/compile` to
-`novadb.query:execute` and every other `/workbench/*` route to `novadb.view:read`; the
-static browser assets under `/workbench/ui/` are public GET resources protected by the
-security headers below.
+and `X-Workbench-Transport: sse`; each frame carries `id: <seq>`, an `event:` line equal to
+`data.type` and the JSON event, sequence numbers are dense and deterministic with no
+wall-clock fields, so identical views produce identical bytes. Data-plane authorization
+maps `POST /workbench/charts/compile` to `novadb.query:execute` and every other
+`/workbench/*` route to `novadb.view:read`; the static browser assets under `/workbench/ui/`
+are public GET resources protected by the security headers below.
+
+The session layer keeps interactive state outside the descriptor. Link channels are
+declared at startup in `workbench.link.channels` (`id`, `ids`, `filter` or `scalar`); values
+are validated and normalised without coercion (`ids` sorted and deduplicated, `filter` keys
+sorted), deliveries follow subscription order, publishers do not receive their own publish
+unless subscribed with `receiveOwn`, and cascaded replies carry lineage so cycles fail with
+`E_LINK_CYCLE`, hop overruns with `E_LINK_CASCADE_LIMIT`, unknown reply channels with
+`E_LINK_UNKNOWN_CHANNEL` and subscriber failures are reported per view without changing the
+HTTP status. `POST /workbench/link/rebase` advances the epoch and clears published values
+while keeping `seq` dense; stale or future epochs are refused with `E_LINK_STALE_EPOCH` or
+`E_LINK_EPOCH_AHEAD`. The `Idempotency-Key` header is not consulted for link publishes.
+
+Transport negotiation merges the deployment floor (`workbench.transports.offered`,
+`accept`, `require`, `mode`) with the client's `accept`, `require`, `prefer` and `mode`.
+`sse` declares `transport.resume` and `transport.text`, `long-poll` adds `transport.proxy`
+and resumes by cursor, and `websocket` declares bidirectional, binary and backpressure
+capabilities with `resume: "none"`. Unknown transports answer `409 E_TRANSPORT_UNKNOWN`, a
+disjoint accept list `409 E_TRANSPORT_NOT_ACCEPTABLE` and a missing capability in strict
+mode `409 E_TRANSPORT_CAPABILITY_UNSATISFIED`; `mode=degrade` returns the best candidate and
+reports `degraded.unsatisfied`. `GET /workbench/stream?viewId=&transport=&accept=&require=&prefer=&mode=`
+negotiates the stream transport (only `sse` can be served by that endpoint) and resumes after
+`Last-Event-ID` only when that sequence exists in the stream, otherwise answering `409
+E_RESUME_UNAVAILABLE` with `hint: "resend-snapshot"`. Event classification has four
+families: core events, `Namespace.VERB` extensions (kept only for accepted namespaces and
+otherwise counted), unknown core-shaped names (`E_EVENT_TYPE_UNKNOWN`) and malformed names
+(`E_EVENT_TYPE_MALFORMED`).
+
+When `workbench.audit.enabled` is true, each stream appends an entry to a per-tenant
+SHA-256 hash chain recording only the result digest (never a payload copy), the logical tick
+and the roles used for redaction. `POST /workbench/replay` verifies the chain first
+(`409 E_AUDIT_CHAIN_BROKEN` with `brokenAt` and no recomputation when it is broken), then
+recomputes each audited stream against live views and compares digests, reporting the first
+divergence as `409 E_REPLAY_DIVERGED` with `seq`, `expected` and `actual`. Audit routes are
+hidden behind `404 E_NOT_FOUND` while the switch is off, which is the default.
 `GET /workbench/ui/` serves the reference browser page with a strict
 `Content-Security-Policy` (`default-src 'self'`), `X-Content-Type-Options: nosniff`,
 `Referrer-Policy: no-referrer` and `Cache-Control: no-store`. The page loads its chart
@@ -513,9 +571,10 @@ with a `<title>`) and a captioned data table, and is covered by a headless Chrom
 axe-core test asserting zero accessibility violations.
 
 Implementation limits: this slice ships only the `chart.board` browser renderer, the `json`
-and `openui` adapters, in-memory per-tenant caches and stores (no cross-restart persistence),
-and no action execution, layout/linking, replay, transcript export, audit-chain export or
-third-party renderer loading. Those endpoints remain design-only.
+and `openui` adapters, and in-memory per-tenant caches, view stores, link buses and audit
+logs (no cross-restart persistence). Action execution, layout composition, locale copy
+catalogues, transcript export, official AG-UI client streams and third-party renderer
+loading remain design-only. Audit routes require `workbench.audit.enabled`.
 
 ## 8. Configuration
 
@@ -528,6 +587,7 @@ through the control plane).
 | LLM provider | `llm.provider`, `llm.baseUrl`, `llm.apiKeyRef`, `llm.model`, `llm.reasoningStyle`, `llm.timeoutMs` | startup | provider `openai-compatible`; key reference required for real calls |
 | Embeddings | `embedding.provider`, `embedding.baseUrl`, `embedding.apiKeyRef`, `embedding.model`, `embedding.dimensions`, `embedding.batchSize` | startup | provider `noop` |
 | Ontology learning | `ontology.learning.enabled`, `ontology.learning.minCount`, `ontology.learning.maxWords`, `ontology.learning.minCohesion` | startup | disabled, `1`, `3`, `0.5` |
+| Workbench session | `workbench.link.maxHops`, `workbench.link.channels`, `workbench.transports.offered`, `workbench.transports.accept`, `workbench.transports.require`, `workbench.transports.mode`, `workbench.audit.enabled` | startup | `16`, `[]`, `["sse","long-poll"]`, `[]`, `["transport.resume"]`, `"strict"`, `false` |
 | Mapping and calibration | `ontology.mapping.shortlistSize`, `ontology.mapping.sync.enabled`, `ontology.mapping.sync.intervalMillis` | startup / HTTP | `8`, disabled, `60000` |
 | Transport and retries | `ai.transport.maxRetries`, `ai.transport.timeoutMs`, `ai.transport.retryBudgetMs` | startup | `8`, `60000`, `120000` |
 | Query defaults | `ontology.projection.entailment.default` | startup | `none` |

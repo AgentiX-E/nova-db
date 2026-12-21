@@ -1,19 +1,32 @@
 import type {
   AgUiEvent,
   JsonValue,
+  LinkChannelDeclaration,
+  LinkDelivery,
+  LinkRebaseResult,
+  LinkSnapshot,
   RenderDecision,
   RenderRequirements,
   RendererDescriptor,
+  TransportCatalog,
+  TransportDecision,
+  TransportRequirements,
   ViewDescriptor,
+  WorkbenchAuditEntry,
+  WorkbenchAuditVerification,
   WorkbenchContract,
+  WorkbenchReplayResult,
 } from '@agentix-e/novadb-specs';
 import { isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
 import type { Engine } from '../store/engine.ts';
 import { AguiStream, formatSseStream } from './agui.ts';
+import { WorkbenchAuditLog, replayAudit, type AuditAppendInput } from './audit.ts';
 import { DENIED_CHART_INPUT_KEYS, chartContract, compileChartBoard, openUiProgram, type ChartContractReport } from './charts.ts';
+import { LinkBus } from './link.ts';
 import { applyViewAcl, type RedactionReport } from './redact.ts';
 import { CORE_CAPABILITIES, createRendererRegistry, type RendererRegistry } from './registry.ts';
+import { negotiateTransport, resumeFrom, transportCatalog, type TransportDeployment } from './transport.ts';
 import { buildUiManifest } from './ui.ts';
 
 const DEFAULT_MAX_CACHED_RESULTS = 64;
@@ -21,6 +34,8 @@ const DEFAULT_MAX_CACHED_ROWS = 100_000;
 const DEFAULT_MAX_VIEWS = 2000;
 const COMPILE_KEYS = new Set(['question', 'query', 'rowsRef', 'preferredMark', 'title', 'queryRefOrder']);
 const COMPILE_VIEW_KEYS = new Set(['viewId', 'adapter']);
+const LINK_PUBLISH_KEYS = new Set(['channel', 'value', 'viewId', 'epoch']);
+const LINK_REBASE_KEYS = new Set(['epoch']);
 const JSON_ADAPTER_KINDS: readonly string[] = ['chart.board', 'mapping.table', 'workbench.layout'];
 const ADAPTERS: readonly AdapterDescriptor[] = Object.freeze([
   { name: 'json', kinds: JSON_ADAPTER_KINDS, enabled: true },
@@ -32,6 +47,23 @@ export interface WorkbenchServiceOptions {
   readonly maxCachedRowsPerTenant?: number;
   readonly maxViewsPerTenant?: number;
   readonly pinnedChartDigest?: string;
+  readonly linkMaxHops?: number;
+  readonly linkChannels?: readonly LinkChannelDeclaration[];
+  readonly transports?: TransportDeployment;
+  readonly auditEnabled?: boolean;
+}
+
+export interface StreamOptions {
+  readonly requirements?: TransportRequirements;
+  readonly lastEventId?: string;
+}
+
+export interface WorkbenchAuditView {
+  readonly sessionId: string;
+  readonly length: number;
+  readonly head: string;
+  readonly verification: WorkbenchAuditVerification;
+  readonly entries: readonly WorkbenchAuditEntry[];
 }
 
 interface CachedRows {
@@ -79,6 +111,13 @@ function requireString(value: unknown, field: string): string {
   return value;
 }
 
+function requireLinkString(value: unknown, field: string): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new NovaError('E_LINK_BAD_INPUT', `${field} must be a non-empty string`);
+  }
+  return value;
+}
+
 /**
  * Workbench capability service: owns the renderer registry, a bounded per-tenant
  * view store and a bounded result-set cache keyed by `queryRef`. Views carry
@@ -93,6 +132,12 @@ export class WorkbenchService {
   readonly #maxCachedRows: number;
   readonly #maxViews: number;
   readonly #pinnedChartDigest: string | undefined;
+  readonly #linkMaxHops: number | undefined;
+  readonly #linkChannels: readonly LinkChannelDeclaration[];
+  readonly #transports: TransportDeployment;
+  readonly #auditEnabled: boolean;
+  readonly #links = new Map<string, LinkBus>();
+  readonly #audits = new Map<string, WorkbenchAuditLog>();
 
   constructor(engine: Engine, options: WorkbenchServiceOptions = {}) {
     this.#engine = engine;
@@ -101,6 +146,10 @@ export class WorkbenchService {
     this.#maxCachedRows = options.maxCachedRowsPerTenant ?? DEFAULT_MAX_CACHED_ROWS;
     this.#maxViews = options.maxViewsPerTenant ?? DEFAULT_MAX_VIEWS;
     this.#pinnedChartDigest = options.pinnedChartDigest;
+    this.#linkMaxHops = options.linkMaxHops;
+    this.#linkChannels = options.linkChannels ?? [];
+    this.#transports = options.transports ?? {};
+    this.#auditEnabled = options.auditEnabled === true;
   }
 
   renderers(): readonly RendererDescriptor[] {
@@ -288,9 +337,110 @@ export class WorkbenchService {
     return { adapter, program: adaptView(view, adapter) };
   }
 
-  stream(tenant: string, viewId: string, roles: readonly string[] = []): string {
-    const view = this.#views.get(tenant)?.get(viewId);
-    if (view === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${viewId} does not exist`);
+  transportCatalog(): TransportCatalog {
+    return transportCatalog(this.#transports.offered);
+  }
+
+  negotiateTransport(requirements: TransportRequirements = {}): TransportDecision {
+    return negotiateTransport(requirements, this.#transports);
+  }
+
+  #linkBus(tenant: string): LinkBus {
+    let bus = this.#links.get(tenant);
+    if (bus === undefined) {
+      bus = new LinkBus({
+        ...(this.#linkMaxHops === undefined ? {} : { maxHops: this.#linkMaxHops }),
+        channels: this.#linkChannels,
+      });
+      this.#links.set(tenant, bus);
+    }
+    return bus;
+  }
+
+  linkSnapshot(tenant: string): LinkSnapshot {
+    return this.#linkBus(tenant).snapshot();
+  }
+
+  linkPublish(tenant: string, body: unknown): LinkDelivery {
+    if (!isPlainObject(body)) throw new NovaError('E_LINK_BAD_INPUT', 'link publish body must be an object');
+    for (const key of Object.keys(body)) {
+      if (!LINK_PUBLISH_KEYS.has(key)) {
+        throw new NovaError('E_LINK_BAD_INPUT', `link publish field ${key} is not supported`, { field: key });
+      }
+    }
+    const channel = requireLinkString(body.channel, 'channel');
+    if (!('value' in body)) throw new NovaError('E_LINK_BAD_INPUT', 'link publish requires a value');
+    const viewId = requireLinkString(body.viewId, 'viewId');
+    if (body.epoch !== undefined && (typeof body.epoch !== 'number' || !Number.isInteger(body.epoch))) {
+      throw new NovaError('E_LINK_BAD_INPUT', 'epoch must be an integer');
+    }
+    return this.#linkBus(tenant).publish({
+      channel,
+      value: body.value as JsonValue,
+      viewId,
+      ...(body.epoch === undefined ? {} : { epoch: body.epoch as number }),
+    });
+  }
+
+  linkRebase(tenant: string, body: unknown): LinkRebaseResult {
+    if (!isPlainObject(body)) throw new NovaError('E_LINK_BAD_INPUT', 'link rebase body must be an object');
+    for (const key of Object.keys(body)) {
+      if (!LINK_REBASE_KEYS.has(key)) {
+        throw new NovaError('E_LINK_BAD_INPUT', `link rebase field ${key} is not supported`, { field: key });
+      }
+    }
+    const epoch = body.epoch;
+    if (typeof epoch !== 'number' || !Number.isInteger(epoch)) {
+      throw new NovaError('E_LINK_BAD_INPUT', 'epoch must be an integer');
+    }
+    return this.#linkBus(tenant).rebase(epoch);
+  }
+
+  #auditLog(tenant: string): WorkbenchAuditLog {
+    if (!this.#auditEnabled) {
+      throw new NovaError('E_NOT_FOUND', 'workbench session audit is disabled');
+    }
+    let log = this.#audits.get(tenant);
+    if (log === undefined) {
+      log = new WorkbenchAuditLog();
+      this.#audits.set(tenant, log);
+    }
+    return log;
+  }
+
+  #recordAudit(tenant: string, input: Omit<AuditAppendInput, 'tick'>): void {
+    if (!this.#auditEnabled) return;
+    const log = this.#auditLog(tenant);
+    log.append({ tick: log.length, ...input });
+  }
+
+  audit(tenant: string): WorkbenchAuditView {
+    const log = this.#auditLog(tenant);
+    return {
+      sessionId: `session-${tenant}`,
+      length: log.length,
+      head: log.head,
+      verification: log.verify(),
+      entries: log.entries(),
+    };
+  }
+
+  replay(tenant: string): WorkbenchReplayResult {
+    const appends = this.#auditLog(tenant).entries();
+    return replayAudit(appends, (entry) => this.#replayEntry(tenant, entry));
+  }
+
+  #replayEntry(tenant: string, entry: WorkbenchAuditEntry): JsonValue {
+    const view = this.#views.get(tenant)?.get(entry.target);
+    if (view === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${entry.target} does not exist`);
+    return this.#streamText(view, entry.roles);
+  }
+
+  #streamText(view: ViewDescriptor, roles: readonly string[]): string {
+    return formatSseStream(this.#streamEvents(view, roles));
+  }
+
+  #streamEvents(view: ViewDescriptor, roles: readonly string[]): readonly AgUiEvent[] {
     const decision = this.#registry.negotiate(view, {});
     const redacted = applyViewAcl(view, roles).view;
     const stream = new AguiStream(`thread-${view.viewId}`, `run-${view.viewId}`);
@@ -300,6 +450,24 @@ export class WorkbenchService {
     stream.text(`Rendered ${view.kind} with ${decision.renderer}`);
     stream.stepFinished('render');
     stream.finish();
-    return formatSseStream(stream.events);
+    return stream.events;
+  }
+
+  stream(tenant: string, viewId: string, roles: readonly string[] = [], options: StreamOptions = {}): string {
+    const view = this.#views.get(tenant)?.get(viewId);
+    if (view === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${viewId} does not exist`);
+    const decision = this.negotiateTransport(options.requirements ?? {});
+    if (decision.transport.name !== 'sse') {
+      throw new NovaError(
+        'E_TRANSPORT_NOT_ACCEPTABLE',
+        `stream endpoint speaks sse; negotiated transport is ${decision.transport.name}`,
+        { negotiated: decision.transport.name },
+      );
+    }
+    const events = this.#streamEvents(view, roles);
+    const full = formatSseStream(events);
+    this.#recordAudit(tenant, { op: 'view.stream', target: viewId, roles, result: full });
+    if (options.lastEventId === undefined) return full;
+    return formatSseStream(resumeFrom(events, options.lastEventId));
   }
 }

@@ -2,6 +2,8 @@ import { X509Certificate, createPrivateKey, randomBytes } from 'node:crypto';
 import type {
   AuthConfig,
   LimitsConfig,
+  LinkChannelDeclaration,
+  LinkChannelType,
   ListenConfig,
   PgConfig,
   PgTlsConfig,
@@ -10,6 +12,7 @@ import type {
   ServiceFederationConfig,
   StorageConfig,
   UserConfig,
+  WorkbenchConfig,
 } from '@agentix-e/novadb-specs';
 import { ConfigError } from './errors.ts';
 import { parseHbaLine } from './pg/hba.ts';
@@ -28,7 +31,19 @@ const TOP_LEVEL_KEYS = new Set([
   'limits',
   'pg',
   'federation',
+  'workbench',
 ]);
+const WORKBENCH_KEYS = new Set(['link', 'transports', 'audit']);
+const WORKBENCH_LINK_KEYS = new Set(['maxHops', 'channels']);
+const WORKBENCH_LINK_CHANNEL_KEYS = new Set(['channel', 'type']);
+const WORKBENCH_TRANSPORT_KEYS = new Set(['offered', 'accept', 'require', 'mode']);
+const WORKBENCH_AUDIT_KEYS = new Set(['enabled']);
+const LINK_CHANNEL_NAME = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)+$/;
+const LINK_CHANNEL_TYPES: readonly string[] = ['id', 'ids', 'filter', 'scalar'];
+const TRANSPORT_NAMES: readonly string[] = ['sse', 'long-poll', 'websocket'];
+const TRANSPORT_CAPABILITY_NAME = /^[a-z][a-z0-9]*(?:\.[a-z][a-z0-9-]*)+$/;
+const DEFAULT_WORKBENCH_OFFERED: readonly string[] = ['sse', 'long-poll'];
+const DEFAULT_WORKBENCH_REQUIRE: readonly string[] = ['transport.resume'];
 const LISTEN_KEYS = new Set(['host', 'port']);
 const AUTH_KEYS = new Set(['mode', 'tokens']);
 const STORAGE_KEYS = new Set(['fsync']);
@@ -368,6 +383,103 @@ function parseFederation(value: unknown): ServiceFederationConfig {
   });
 }
 
+function parseTransportNames(
+  value: unknown,
+  path: string,
+  fallback: readonly string[],
+  allowEmpty: boolean,
+): readonly string[] {
+  if (value === undefined) return Object.freeze([...fallback]);
+  if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string' || !TRANSPORT_NAMES.includes(entry))) {
+    throw new ConfigError(path, `must be an array of transport names (${TRANSPORT_NAMES.join(', ')})`);
+  }
+  if (!allowEmpty && value.length === 0) {
+    throw new ConfigError(path, 'must not be empty');
+  }
+  const unique = [...new Set(value as string[])];
+  return Object.freeze(unique);
+}
+
+function parseLinkChannels(value: unknown): readonly LinkChannelDeclaration[] {
+  if (value === undefined) return Object.freeze([]);
+  if (!Array.isArray(value)) {
+    throw new ConfigError('workbench.link.channels', 'must be an array');
+  }
+  const seen = new Map<string, string>();
+  const channels: LinkChannelDeclaration[] = [];
+  value.forEach((entry, index) => {
+    const path = `workbench.link.channels[${index}]`;
+    const item = expectObject(entry, path, WORKBENCH_LINK_CHANNEL_KEYS);
+    const channel = item.channel;
+    if (typeof channel !== 'string' || !LINK_CHANNEL_NAME.test(channel)) {
+      throw new ConfigError(`${path}.channel`, 'must be a dotted lowercase name');
+    }
+    const type = item.type;
+    if (typeof type !== 'string' || !LINK_CHANNEL_TYPES.includes(type)) {
+      throw new ConfigError(`${path}.type`, `must be one of ${LINK_CHANNEL_TYPES.join(', ')}`);
+    }
+    const existing = seen.get(channel);
+    if (existing !== undefined && existing !== type) {
+      throw new ConfigError(`${path}.type`, `channel ${channel} conflicts with declared type ${existing}`);
+    }
+    if (existing === undefined) {
+      seen.set(channel, type);
+      channels.push(Object.freeze({ channel, type: type as LinkChannelType }));
+    }
+  });
+  return Object.freeze(channels);
+}
+
+function parseWorkbench(value: unknown): WorkbenchConfig {
+  const raw = value === undefined ? {} : expectObject(value, 'workbench', WORKBENCH_KEYS);
+  const linkRaw = raw.link === undefined ? {} : expectObject(raw.link, 'workbench.link', WORKBENCH_LINK_KEYS);
+  const maxHops =
+    linkRaw.maxHops === undefined
+      ? 16
+      : expectInteger(linkRaw.maxHops, 'workbench.link.maxHops', 1, 64);
+  const channels = parseLinkChannels(linkRaw.channels);
+  const transportRaw =
+    raw.transports === undefined
+      ? {}
+      : expectObject(raw.transports, 'workbench.transports', WORKBENCH_TRANSPORT_KEYS);
+  const offered = parseTransportNames(
+    transportRaw.offered,
+    'workbench.transports.offered',
+    DEFAULT_WORKBENCH_OFFERED,
+    false,
+  );
+  const accept = parseTransportNames(transportRaw.accept, 'workbench.transports.accept', [], true);
+  for (const name of accept) {
+    if (!offered.includes(name)) {
+      throw new ConfigError('workbench.transports.accept', `transport ${name} is not offered`);
+    }
+  }
+  const requireRaw = transportRaw.require;
+  let required: readonly string[];
+  if (requireRaw === undefined) {
+    required = Object.freeze([...DEFAULT_WORKBENCH_REQUIRE]);
+  } else {
+    if (!Array.isArray(requireRaw) || requireRaw.some((entry) => typeof entry !== 'string' || !TRANSPORT_CAPABILITY_NAME.test(entry))) {
+      throw new ConfigError('workbench.transports.require', 'must be an array of namespaced capability names');
+    }
+    required = Object.freeze([...new Set(requireRaw as string[])]);
+  }
+  const mode = transportRaw.mode ?? 'strict';
+  if (mode !== 'strict' && mode !== 'degrade') {
+    throw new ConfigError('workbench.transports.mode', "must be 'strict' or 'degrade'");
+  }
+  const auditRaw = raw.audit === undefined ? {} : expectObject(raw.audit, 'workbench.audit', WORKBENCH_AUDIT_KEYS);
+  const enabled = auditRaw.enabled ?? false;
+  if (typeof enabled !== 'boolean') {
+    throw new ConfigError('workbench.audit.enabled', 'must be a boolean');
+  }
+  return Object.freeze({
+    link: Object.freeze({ maxHops, channels }),
+    transports: Object.freeze({ offered, accept, require: required, mode: mode as 'strict' | 'degrade' }),
+    audit: Object.freeze({ enabled }),
+  });
+}
+
 /**
  * Parse and fully validate startup configuration. The returned object is
  * frozen; unknown keys and out-of-range values are rejected with a
@@ -407,5 +519,6 @@ export function parseUserConfig(input: unknown): UserConfig {
     limits: Object.freeze(parseLimits(raw.limits)),
     pg: parsePg(raw.pg),
     federation: parseFederation(raw.federation),
+    workbench: parseWorkbench(raw.workbench),
   });
 }
