@@ -224,7 +224,7 @@ export class RendererRegistry {
   }
 }
 
-/** Build the default registry with the built-in chart and layout renderers. */
+/** Build the default registry with the built-in chart, table and layout renderers. */
 export function createRendererRegistry(options: { readonly supportedMajors?: readonly number[] } = {}): RendererRegistry {
   const registry = new RendererRegistry(options.supportedMajors ?? [1]);
   registry.register(
@@ -253,12 +253,27 @@ export function createRendererRegistry(options: { readonly supportedMajors?: rea
   );
   registry.register(
     {
+      name: 'table-board',
+      kinds: ['workbench.table'],
+      priority: 10,
+      requiredPayload: ['queryRef'],
+      capabilities: ['render.a11y', 'render.window'],
+      acceptsMajors: [1],
+      module: '/workbench/ui/renderers.mjs',
+      export: 'renderTableBoard',
+    },
+    true,
+  );
+  registry.register(
+    {
       name: 'layout-board',
       kinds: ['workbench.layout'],
       priority: 10,
       requiredPayload: ['panels'],
       capabilities: ['render.layout', 'render.a11y'],
       acceptsMajors: [1],
+      module: '/workbench/ui/renderers.mjs',
+      export: 'renderLayoutBoard',
     },
     true,
   );

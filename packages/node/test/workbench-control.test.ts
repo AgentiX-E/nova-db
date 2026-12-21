@@ -362,7 +362,7 @@ test('action requests, events, forwarding targets and audit subject chains are v
 test('renderer registry honors default priority and built-in layout renderer', () => {
   const registry = createRendererRegistry({ supportedMajors: [2, 1] });
   assert.deepEqual(registry.supportedMajors, [1, 2]);
-  assert.deepEqual(registry.list().map((entry) => entry.name), ['chart-board', 'layout-board', 'chart-server']);
+  assert.deepEqual(registry.list().map((entry) => entry.name), ['chart-board', 'layout-board', 'table-board', 'chart-server']);
   const custom = registry.register({ name: '@team/x', kinds: ['custom.stack'] }, false, 42);
   assert.equal(custom.priority, 42);
   const layoutView = buildLayoutView(
@@ -372,6 +372,17 @@ test('renderer registry honors default priority and built-in layout renderer', (
   const decision = registry.negotiate(layoutView, { require: ['render.layout'] });
   assert.equal(decision.renderer, 'layout-board');
   assert.equal(decision.considered, 1);
+  const tableView = validateViewDescriptor({
+    viewId: 'view-table',
+    kind: 'workbench.table',
+    payload: { queryRef: 'ref-table' },
+  }).view;
+  const tableDecision = registry.negotiate(tableView, { require: ['render.a11y'] });
+  assert.equal(tableDecision.renderer, 'table-board');
+  const tableRenderer = registry.get('table-board');
+  assert.equal(tableRenderer?.module, '/workbench/ui/renderers.mjs');
+  assert.equal(tableRenderer?.export, 'renderTableBoard');
+  assert.equal(registry.get('layout-board')?.export, 'renderLayoutBoard');
   assertCode(() => registry.negotiate(layoutView, { require: ['render.actions'] }), 'E_RENDER_CAPABILITY_UNSATISFIED');
   const fallback = createRendererRegistry();
   assert.equal(fallback.negotiate(layoutView, { require: ['render.layout'] }).renderer, 'layout-board');

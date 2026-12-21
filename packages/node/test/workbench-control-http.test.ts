@@ -613,7 +613,7 @@ test('workbench renderer lifecycle registers and removes extensions with generat
   try {
     const caps = resultsOf(await call(defaults.base, 'GET', '/workbench/capabilities'));
     assert.deepEqual(caps.supportedMajors, [1]);
-    assert.equal((caps.renderers as unknown[]).length, 3);
+    assert.equal((caps.renderers as unknown[]).length, 4);
     assertProblem(
       await call(defaults.base, 'POST', '/workbench/renderers', { name: '@team/x', kinds: ['custom.panel'] }),
       403,
@@ -649,7 +649,7 @@ test('workbench renderer lifecycle registers and removes extensions with generat
       builtin: true,
     });
     const list = resultsOf(await call(defaults.base, 'GET', '/workbench/renderers')).renderers as { name: string }[];
-    assert.deepEqual(list.map((renderer) => renderer.name), ['chart-board', 'layout-board']);
+    assert.deepEqual(list.map((renderer) => renderer.name), ['chart-board', 'layout-board', 'table-board']);
   } finally {
     await defaults.close();
   }

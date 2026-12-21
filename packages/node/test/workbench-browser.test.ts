@@ -46,6 +46,17 @@ async function api(base: string, method: string, path: string, body?: unknown): 
   return response.status;
 }
 
+async function apiResults(base: string, method: string, path: string, body: unknown): Promise<Record<string, unknown>> {
+  const response = await fetch(`${base}${path}`, {
+    method,
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const parsed = (await response.json()) as { results?: Record<string, unknown> };
+  assert.ok(response.status === 200 || response.status === 201, `unexpected status ${response.status} for ${path}`);
+  return parsed.results ?? {};
+}
+
 async function seedSales(base: string): Promise<void> {
   assert.equal(
     await api(base, 'POST', '/tables', { tableName: 'sales', key: { partitionKey: 'region' } }),
@@ -110,7 +121,7 @@ test('workbench browser reference page renders server-compiled charts and passes
     await page.fill('#question', 'Revenue by region');
     await page.fill('#tables', 'sales');
     await page.fill('#query', 'SELECT region, revenue FROM sales');
-    await page.click('button[type="submit"]');
+    await page.click('#workbench-form button[type="submit"]');
     await page.waitForSelector('#status[data-state="ready"]');
 
     assert.equal(await page.getAttribute('#result', 'data-renderer'), 'chart-board');
@@ -134,8 +145,81 @@ test('workbench browser reference page renders server-compiled charts and passes
     assert.ok(mobileScrollWidth <= 420, `mobile layout overflows the 420px viewport: ${mobileScrollWidth}`);
     assert.deepEqual(await runAxe(), []);
 
+    await page.setViewportSize({ width: 1280, height: 900 });
+    const query = { lang: 'sql', tables: ['sales'], text: 'SELECT region, revenue FROM sales' };
+    const compiled = await apiResults(ts.base, 'POST', '/workbench/charts/compile', {
+      question: 'Revenue by region',
+      query,
+    });
+    const chartView = compiled.view as { viewId: string; payload: { queryRef: string } };
+    await apiResults(ts.base, 'POST', '/workbench/views', {
+      viewId: 'sales-table',
+      kind: 'workbench.table',
+      title: 'Sales table',
+      payload: { queryRef: chartView.payload.queryRef, columns: ['region', 'revenue'], alt: 'Sales rows' },
+    });
+    const layout = await apiResults(ts.base, 'POST', '/workbench/layouts', {
+      views: [
+        { viewId: chartView.viewId, region: 'main' },
+        { viewId: 'sales-table', region: 'side' },
+      ],
+    });
+    const layoutViewId = String((layout as { viewId: string }).viewId);
+
+    await page.fill('#layout-id', layoutViewId);
+    await page.click('#layout-form button[type="submit"]');
+    await page.waitForSelector('#status[data-state="ready"]');
+    assert.equal(await page.getAttribute('#result', 'data-renderer'), 'layout-board');
+    assert.equal(await page.getAttribute('#result', 'data-view-id'), layoutViewId);
+    assert.equal(await page.locator('#result .layout-region[data-region="main"]').count(), 1);
+    assert.equal(await page.locator('#result .layout-region[data-region="side"]').count(), 1);
+    assert.equal(await page.locator('#result figure.chart').count(), 1);
+    assert.equal(await page.locator('#result table').count(), 2);
+    assert.equal(
+      await page.locator('#result .layout-region[data-region="side"] table caption').textContent(),
+      'Data for Sales rows',
+    );
+    assert.equal(
+      await page.locator('#result .layout-region[data-region="side"] table tbody tr').count(),
+      3,
+    );
+    assert.deepEqual(await runAxe(), []);
+
+    await page.setViewportSize({ width: 420, height: 900 });
+    const layoutScrollWidth = await page.evaluate(() => {
+      const doc = (
+        globalThis as unknown as {
+          document: { documentElement: { scrollWidth: number } };
+        }
+      ).document;
+      return doc.documentElement.scrollWidth;
+    });
+    assert.ok(layoutScrollWidth <= 420, `layout overflows the 420px viewport: ${layoutScrollWidth}`);
+    assert.deepEqual(await runAxe(), []);
+
+    await apiResults(ts.base, 'POST', '/workbench/views', {
+      viewId: 'bad-table',
+      kind: 'workbench.table',
+      payload: { queryRef: chartView.payload.queryRef, columns: [1] },
+    });
+    const badLayout = await apiResults(ts.base, 'POST', '/workbench/layouts', {
+      views: [{ viewId: 'bad-table', region: 'main' }],
+    });
+    await page.fill('#layout-id', String((badLayout as { viewId: string }).viewId));
+    await page.click('#layout-form button[type="submit"]');
+    await page.waitForSelector('#status[data-state="error"]');
+    assert.match((await page.locator('#error').textContent()) ?? '', /E_UI_BAD_COLUMNS/);
+    assert.equal(await page.locator('#result').isVisible(), false);
+
+    await page.fill('#layout-id', 'missing-layout');
+    await page.click('#layout-form button[type="submit"]');
+    await page.waitForSelector('#status[data-state="error"]');
+    assert.match((await page.locator('#error').textContent()) ?? '', /E_VIEW_NOT_FOUND/);
+    assert.equal(await page.locator('#result').isVisible(), false);
+    await page.setViewportSize({ width: 1280, height: 900 });
+
     await page.fill('#query', 'DELETE FROM sales');
-    await page.click('button[type="submit"]');
+    await page.click('#workbench-form button[type="submit"]');
     await page.waitForSelector('#status[data-state="error"]');
     assert.equal(await page.locator('#error').isVisible(), true);
     assert.match((await page.locator('#error').textContent()) ?? '', /E_SEMANTIC_UNSUPPORTED/);

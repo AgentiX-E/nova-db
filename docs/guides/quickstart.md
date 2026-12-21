@@ -378,7 +378,9 @@ an archive snapshot (`snapshot: "ARCHIVE_SNAPSHOT"`).
 
 The Workbench gateway compiles a read-only query into a server-decided `chart.board`
 descriptor whose payload carries a `queryRef` instead of rows; rows are fetched separately by
-reference. The reference browser page is served at `http://127.0.0.1:8080/workbench/ui/`.
+reference. The reference browser page is served at `http://127.0.0.1:8080/workbench/ui/`; it
+renders compiled charts, stored `workbench.table` and `workbench.layout` views (enter a
+layout id in the Layout form) with every panel loading its rows by reference.
 
 ```bash
 curl -s -X POST http://127.0.0.1:8080/tables \

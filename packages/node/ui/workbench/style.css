@@ -172,3 +172,31 @@ td {
 th {
   background: #e2e8f0;
 }
+
+h2 {
+  margin: 24px 0 8px;
+  font-size: 1.25rem;
+}
+
+h3 {
+  margin: 0 0 8px;
+  font-size: 1rem;
+}
+
+.view-title {
+  margin: 0;
+}
+
+.workbench-layout {
+  display: grid;
+  gap: 20px;
+}
+
+.layout-region {
+  display: grid;
+  gap: 16px;
+  padding: 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #ffffff;
+}

@@ -31,6 +31,17 @@
         </div>
         <button type="submit">Run</button>
       </form>
+      <section aria-labelledby="layout-heading">
+        <h2 id="layout-heading">Layout</h2>
+        <p class="lede">Render a stored workbench.layout descriptor by id; panels load their own data by reference.</p>
+        <form id="layout-form" novalidate>
+          <div class="field">
+            <label for="layout-id">Layout id</label>
+            <input id="layout-id" name="layout-id" type="text" spellcheck="false" required>
+          </div>
+          <button type="submit">Render layout</button>
+        </form>
+      </section>
       <p id="status" role="status" aria-live="polite" data-state="idle">Ready</p>
       <div id="error" role="alert" hidden></div>
       <section id="result" aria-label="Rendered view" hidden></section>

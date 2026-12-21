@@ -338,7 +338,7 @@ test('renderer registry registers, lists, removes and negotiates deterministical
   assert.throws(() => validateCapabilityNames(['renderWindow'], 'x'), { code: 'E_RENDER_CAPABILITY_MALFORMED' });
 
   const registry = createRendererRegistry();
-  assert.deepEqual(registry.list().map((entry) => entry.name), ['chart-board', 'layout-board', 'chart-server']);
+  assert.deepEqual(registry.list().map((entry) => entry.name), ['chart-board', 'layout-board', 'table-board', 'chart-server']);
   assert.deepEqual(registry.supportedMajors, [1]);
   assert.equal(registry.get('chart-board')?.builtin, true);
   assert.equal(registry.get('missing'), undefined);
@@ -652,11 +652,13 @@ test('UI manifest derives entries from renderers and validates modules, exports 
   assert.equal(manifest.contract.name, 'novadb.workbench.ui');
   assert.equal(manifest.contract.major, 1);
   assert.equal(manifest.entry, '/workbench/ui/app.mjs');
-  assert.deepEqual(manifest.renderers.map((entry) => entry.name), ['chart-board']);
+  assert.deepEqual(manifest.renderers.map((entry) => entry.name), ['chart-board', 'layout-board', 'table-board']);
   assert.equal(manifest.renderers[0]?.module, '/workbench/ui/renderers.mjs');
   assert.equal(manifest.renderers[0]?.export, 'renderChartBoard');
   assert.deepEqual(manifest.renderers[0]?.requires, []);
-  assert.deepEqual(manifest.omitted, ['layout-board', 'chart-server']);
+  assert.equal(manifest.renderers[1]?.export, 'renderLayoutBoard');
+  assert.equal(manifest.renderers[2]?.export, 'renderTableBoard');
+  assert.deepEqual(manifest.omitted, ['chart-server']);
   assert.deepEqual(manifest.importMap, { imports: {}, nonShareable: [] });
   assert.deepEqual(manifest.shared, []);
 
@@ -705,6 +707,8 @@ test('UI manifest derives entries from renderers and validates modules, exports 
   assert.equal(loadUiAsset('/workbench/ui')?.body, html.body);
   assert.match(loadUiAsset('/workbench/ui/app.mjs')?.contentType ?? '', /^text\/javascript/);
   assert.match(loadUiAsset('/workbench/ui/renderers.mjs')?.body ?? '', /renderChartBoard/);
+  assert.match(loadUiAsset('/workbench/ui/renderers.mjs')?.body ?? '', /renderLayoutBoard/);
+  assert.match(loadUiAsset('/workbench/ui/renderers.mjs')?.body ?? '', /renderTableBoard/);
   assert.match(loadUiAsset('/workbench/ui/style.css')?.contentType ?? '', /^text\/css/);
   assert.equal(loadUiAsset('/workbench/ui/missing.mjs'), null);
   assert.match(UI_SECURITY_HEADERS['content-security-policy'] ?? '', /default-src 'self'/);
@@ -739,10 +743,10 @@ test('workbench service compiles, stores, caches, decrypts refs and streams dete
     assert.equal(capabilities.contract.name, 'novadb.workbench.view');
     assert.deepEqual(capabilities.supportedMajors, [1]);
     assert.deepEqual(capabilities.offered, ['render.a11y', 'render.layout', 'render.window']);
-    assert.equal(capabilities.renderers.length, 3);
+    assert.equal(capabilities.renderers.length, 4);
     assert.deepEqual(service.adapters().map((adapter) => adapter.name), ['json', 'openui']);
-    assert.equal(service.manifest().renderers.length, 1);
-    assert.equal(service.renderers().length, 3);
+    assert.equal(service.manifest().renderers.length, 3);
+    assert.equal(service.renderers().length, 4);
     service.chartContract();
 
     const query = { lang: 'sql', tables: ['sales'], text: 'SELECT region, revenue FROM sales' };

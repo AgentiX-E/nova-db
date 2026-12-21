@@ -119,12 +119,12 @@ test('workbench HTTP gateway serves capabilities, charts, data refs, views, adap
       'render.layout',
       'render.a11y',
     ]);
-    assert.equal((capsResults.renderers as unknown[]).length, 3);
+    assert.equal((capsResults.renderers as unknown[]).length, 4);
     assert.equal(asRecord(capsResults.contract).name, 'novadb.workbench.view');
 
     const renderers = await call(ts.base, 'GET', '/workbench/renderers');
     assert.equal(renderers.status, 200);
-    assert.equal((asRecord(assertEnvelope(renderers).results).renderers as unknown[]).length, 3);
+    assert.equal((asRecord(assertEnvelope(renderers).results).renderers as unknown[]).length, 4);
     assertProblem(
       await call(ts.base, 'POST', '/workbench/renderers', { name: 'third-party' }),
       403,
@@ -150,8 +150,8 @@ test('workbench HTTP gateway serves capabilities, charts, data refs, views, adap
     const manifest = await call(ts.base, 'GET', '/workbench/ui/manifest');
     assert.equal(manifest.status, 200);
     const manifestResults = asRecord(assertEnvelope(manifest).results);
-    assert.deepEqual(manifestResults.omitted, ['layout-board', 'chart-server']);
-    assert.equal((manifestResults.renderers as unknown[]).length, 1);
+    assert.deepEqual(manifestResults.omitted, ['chart-server']);
+    assert.equal((manifestResults.renderers as unknown[]).length, 3);
 
     await seedSales(ts.base);
 
@@ -297,6 +297,7 @@ test('workbench HTTP gateway serves capabilities, charts, data refs, views, adap
     assert.equal(noSlash.status, 200);
     assert.equal(noSlash.text, html.text);
     assert.match((await call(ts.base, 'GET', '/workbench/ui/renderers.mjs')).text, /renderChartBoard/);
+    assert.match((await call(ts.base, 'GET', '/workbench/ui/renderers.mjs')).text, /renderLayoutBoard/);
     assert.match((await call(ts.base, 'GET', '/workbench/ui/app.mjs')).headers.get('content-type') ?? '', /javascript/);
     assert.match((await call(ts.base, 'GET', '/workbench/ui/style.css')).headers.get('content-type') ?? '', /text\/css/);
     assertProblem(await call(ts.base, 'GET', '/workbench/ui/missing.js'), 404, 'E_NOT_FOUND');

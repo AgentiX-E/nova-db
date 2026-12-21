@@ -550,10 +550,14 @@ answer `404 E_NOT_FOUND` on `GET /workbench/data/{queryRef}` and `422 E_VIEW_BAD
 reused for compilation.
 
 `GET /workbench/views/{viewId}` negotiates a renderer. The built-in registry contains
-`chart-board` (priority 10, requires payload keys `queryRef`, `alt`, `mark`, `decidedBy`,
-offers `render.a11y` and `render.window`), `chart-server` (priority 5, requires
-`queryRef`, offers no capabilities) and `layout-board` (priority 10, kind
-`workbench.layout`, requires `panels`, offers `render.layout` and `render.a11y`). The
+`chart-board` (priority 10, kind `chart.board`, requires payload keys `queryRef`, `alt`,
+`mark`, `decidedBy`, offers `render.a11y` and `render.window`), `table-board` (priority 10,
+kind `workbench.table`, requires `queryRef`, offers `render.a11y` and `render.window`),
+`layout-board` (priority 10, kind `workbench.layout`, requires `panels`, offers
+`render.layout` and `render.a11y`) and `chart-server` (priority 5, requires `queryRef`,
+offers no capabilities). `chart-board`, `table-board` and `layout-board` ship browser
+modules in `/workbench/ui/renderers.mjs`; `chart-server` is server-only and appears in the
+manifest `omitted` list. The
 deployment's `workbench.supportedMajors` (default `[1]`) bounds the contract majors the
 registry hosts, and a contract outside that set is refused with `E_CONTRACT_MISMATCH`. Query parameters `require` and `prefer` accept
 comma-separated capability names from the closed core set `render.actions`, `render.window`,
@@ -643,24 +647,35 @@ and echoes `{removed, kinds, acceptsMajors, builtin}`; built-ins need `force=tru
 
 `GET /workbench/ui/` serves the reference browser page with a strict
 `Content-Security-Policy` (`default-src 'self'`), `X-Content-Type-Options: nosniff`,
-`Referrer-Policy: no-referrer` and `Cache-Control: no-store`. The page loads its chart
-renderer from `/workbench/ui/manifest`, renders an accessible SVG figure (`role="img"`
-with a `<title>`) and a captioned data table, and is covered by a headless Chromium +
-axe-core test asserting zero accessibility violations.
+`Referrer-Policy: no-referrer` and `Cache-Control: no-store`. The page loads renderers from
+`/workbench/ui/manifest` and dispatches purely by `kind`; a view whose payload carries
+`queryRef` has rows fetched from `GET /workbench/data/{queryRef}` in the caller's tenant.
+`chart-board` renders an accessible SVG figure (`role="img"` with a `<title>`) plus a
+captioned data table, `table-board` renders a captioned table using optional
+`payload.columns` (non-empty string array; malformed columns fail closed with
+`E_UI_BAD_COLUMNS`), and `layout-board` composes its sorted panels by region headings
+(`main`, `side`, then other regions) through a generic runtime context that resolves each
+child view's renderer from the manifest, so nested panels never branch on kind. The page
+offers a chart form (`POST /workbench/charts/compile`) and a layout form that loads
+`GET /workbench/layouts/{layoutId}`; it is covered by a headless Chromium + axe-core test
+that renders both and asserts zero accessibility violations on desktop and 420×900 mobile
+viewports.
 
-Implementation limits: this slice ships the `chart.board` browser renderer, the `json`
-and `openui` adapters, and in-memory per-tenant caches and view stores; link buses and
+Implementation limits: this slice ships the `chart.board`, `workbench.table` and
+`workbench.layout` browser renderers, the `json` and `openui` adapters, and in-memory
+per-tenant caches and view stores; link buses and
 audit logs persist to `workbench-state.json` by default (`workbench.persistence.enabled:
 true`), rewriting the whole state file on every publish, rebase or audit append with no
 cross-process file lock for servers sharing one data directory, and views are not persisted
-so replay after a restart needs the referenced descriptors to be stored again. Layouts are
-served by the registry as
-`workbench.layout` descriptors but have no browser renderer module; action dispatch returns
-forwarding targets without calling control-plane routes itself; copy catalogues are
-supplied inline through `workbench.copy.catalogs` (no external catalogue files); row
-scoping on a layout filters only the outer `rows` field, not panel rows. Transcript
-export, official AG-UI client streams and non-chart browser renderers remain design-only.
-Audit routes require `workbench.audit.enabled`.
+so replay after a restart needs the referenced descriptors to be stored again. Layout
+panels are composed in the browser but their data is fetched independently by `queryRef`;
+row scoping on a layout filters only the outer `rows` field, not panel rows; stored child
+views are not re-evaluated against per-panel ACLs beyond the recursive payload redaction
+applied on read. Action dispatch returns forwarding targets without calling control-plane
+routes itself; copy catalogues are supplied inline through `workbench.copy.catalogs` (no
+external catalogue files). The reference page does not render arbitrary third-party
+kinds; transcript export and official AG-UI client streams remain design-only. Audit routes
+require `workbench.audit.enabled`.
 
 ### 7.6 AI extension provider plane
 

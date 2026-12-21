@@ -274,8 +274,11 @@ hash-chained audit log with the action id recorded as the entry subject. Third-p
 renderers are registered and removed at runtime only when the deployment enables the opt-in
 switch, and contract majors are bounded by configuration. The browser asset surface is a
 registry-derived manifest plus static modules under `/workbench/ui/` delivered with a strict
-CSP; the reference page renders an SVG figure and an accessible data table, and layouts have
-no browser renderer module.
+CSP; the reference page resolves renderers from the manifest (never by kind branching in
+the page), renders an SVG figure and accessible data table for `chart.board`, captioned
+tables for `workbench.table` and recursively composed regions for `workbench.layout`
+through a generic runtime context, and exposes a layout form backed by
+`GET /workbench/layouts/{layoutId}`.
 
 ### 3.8 AI extension provider plane
 

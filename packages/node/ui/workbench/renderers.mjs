@@ -164,3 +164,82 @@ export function renderChartBoard(view, rows, doc) {
   section.appendChild(tableWrap);
   return section;
 }
+
+/** Render a `workbench.table` descriptor from rows fetched by reference. */
+export function renderTableBoard(view, rows, doc) {
+  const payload = view.payload ?? {};
+  const alt =
+    typeof payload.alt === 'string' && payload.alt.length > 0
+      ? payload.alt
+      : typeof view.title === 'string' && view.title.length > 0
+        ? view.title
+        : 'Table';
+  let columns;
+  if (payload.columns === undefined) {
+    columns = rows.length > 0 ? Object.keys(rows[0]) : [];
+  } else if (
+    Array.isArray(payload.columns) &&
+    payload.columns.every((column) => typeof column === 'string' && column.length > 0)
+  ) {
+    columns = payload.columns;
+  } else {
+    throw new Error('E_UI_BAD_COLUMNS: table columns must be an array of non-empty strings');
+  }
+  const section = doc.createElement('section');
+  section.className = 'view';
+  section.dataset.viewId = view.viewId;
+  section.dataset.kind = view.kind;
+  const tableWrap = doc.createElement('div');
+  tableWrap.className = 'table-wrap';
+  tableWrap.appendChild(renderTable(doc, alt, rows, columns));
+  section.appendChild(tableWrap);
+  return section;
+}
+
+/** Render a `workbench.layout` descriptor by composing its child views generically. */
+export async function renderLayoutBoard(view, _rows, doc, context) {
+  const payload = view.payload ?? {};
+  const panels = payload.panels;
+  if (!Array.isArray(panels) || panels.length === 0) {
+    throw new Error('E_LAYOUT_BAD_PANEL: layout payload must carry panels');
+  }
+  if (context === undefined || typeof context.renderView !== 'function') {
+    throw new Error('E_UI_BAD_RUNTIME: layout renderer requires a view renderer');
+  }
+  const section = doc.createElement('section');
+  section.className = 'view workbench-layout';
+  section.dataset.viewId = view.viewId;
+  section.dataset.kind = view.kind;
+  if (typeof view.title === 'string' && view.title.length > 0) {
+    const heading = doc.createElement('h2');
+    heading.className = 'view-title';
+    heading.textContent = view.title;
+    section.appendChild(heading);
+  }
+  const regions = new Map();
+  for (const panel of panels) {
+    if (
+      panel === null ||
+      typeof panel !== 'object' ||
+      typeof panel.region !== 'string' ||
+      panel.region.length === 0 ||
+      panel.view === null ||
+      typeof panel.view !== 'object'
+    ) {
+      throw new Error('E_LAYOUT_BAD_PANEL: layout panel must carry a region and a view');
+    }
+    let region = regions.get(panel.region);
+    if (region === undefined) {
+      region = doc.createElement('section');
+      region.className = 'layout-region';
+      region.dataset.region = panel.region;
+      const heading = doc.createElement('h3');
+      heading.textContent = panel.region;
+      region.appendChild(heading);
+      regions.set(panel.region, region);
+    }
+    region.appendChild(await context.renderView(panel.view));
+  }
+  for (const region of regions.values()) section.appendChild(region);
+  return section;
+}
