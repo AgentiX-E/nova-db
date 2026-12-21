@@ -525,7 +525,7 @@ test('SPARQL algebra extensions serialize through the HTTP query endpoint', asyn
     const body = (await query.json()) as { results: Record<string, unknown> };
     assert.deepEqual(body.results.rows, [{ '?s': '<urn:alice>', '?x': 31 }]);
     assert.deepEqual(body.results.operators, ['BGP', 'BIND', 'VALUES', 'MINUS']);
-    assert.equal((body.results.algebraCoverage as unknown[]).length, 24);
+    assert.equal((body.results.algebraCoverage as unknown[]).length, 26);
     const invalid = await fetch(`${base}/queries`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

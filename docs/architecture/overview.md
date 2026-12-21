@@ -243,10 +243,11 @@ and local four-metric vector `nearest` search. The SPARQL evaluator is a total, 
 algebra over immutable bindings: BGP joins, `OPTIONAL`, `UNION`, `MINUS` (disjoint-domain set
 difference), `VALUES` inline tables, `BIND` value expressions with SPARQL built-ins,
 `IN`/`NOT IN`, `EXISTS`/`NOT EXISTS`, aggregates (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`,
-`GROUP_CONCAT`, `SAMPLE` with `DISTINCT` arguments), expression projections, `GROUP BY`
-expressions, `HAVING`, trailing `VALUES`, `BASE` resolution, subqueries, `DISTINCT`/`REDUCED`,
-`ORDER BY`, `LIMIT`/`OFFSET`, `ASK` and forward, inverse or negated property paths that share
-one step budget and poison-graph guard. Group semantics follow SPARQL 1.1: `FILTER` runs at
+`GROUP_CONCAT`, `SAMPLE` with `DISTINCT` and typed value-expression arguments), expression
+projections, `GROUP BY` expressions, `HAVING`, trailing `VALUES`, `BASE` resolution,
+subqueries, `DISTINCT`/`REDUCED`, `ORDER BY`, `LIMIT`/`OFFSET`, `ASK`, `CONSTRUCT` graph
+templates, `DESCRIBE` resource graphs, and forward, inverse or negated property paths that
+share one step budget and poison-graph guard. Group semantics follow SPARQL 1.1: `FILTER` runs at
 the end of its group, `OPTIONAL`/`UNION`/nested groups/subqueries/`SERVICE` evaluate
 independently and join compatibly, `SUM`/`AVG` over integer and decimal terms use exact
 scaled BigInt arithmetic, and sequence/alternative paths preserve multiset duplicates; federated `SERVICE` slices are fetched before

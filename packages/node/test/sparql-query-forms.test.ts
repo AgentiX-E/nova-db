@@ -383,6 +383,8 @@ test('new SPARQL query forms serialize through the HTTP query endpoint', async (
       'SAMPLE',
       'GROUP_EXPRESSION',
       'BASE',
+      'CONSTRUCT',
+      'DESCRIBE',
     ]);
     const ordered = await queried(
       'SELECT DISTINCT ?n WHERE { ?s !<urn:missing> ?n . FILTER(?n NOT IN ("Bob") || EXISTS { ?s <urn:age> ?a }) } ORDER BY ?n LIMIT 1 OFFSET 1',

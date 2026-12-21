@@ -256,7 +256,7 @@ are evaluated independently from the empty binding and joined by compatible shar
 `BASE` and `PREFIX` declarations with RFC 3986 relative IRI resolution; expression
 projections `(expression AS ?alias)` alongside variable projections; aggregate projection
 (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP_CONCAT` with optional `SEPARATOR`, `SAMPLE`,
-each accepting `DISTINCT` and `COUNT(*)`/`COUNT(DISTINCT *)`), `GROUP BY` over variables or
+each accepting `DISTINCT`, typed value-expression arguments such as `SUM(?age + 1)`, and `COUNT(*)`/`COUNT(DISTINCT *)`), `GROUP BY` over variables or
 expressions (`GROUP BY (expression AS ?alias)`), and `HAVING` filters evaluated over the
 group binding and aggregate values; aggregate expressions in projections, `HAVING` and
 `ORDER BY`, where integer and decimal `SUM`/`AVG` use scaled BigInt arithmetic and only fall
@@ -274,16 +274,20 @@ projection key; `ORDER BY` with multiple ascending/descending keys and SPARQL te
 `LIMIT`/`OFFSET` slices in either order at most once each; `IN`/`NOT IN` with SPARQL
 three-valued error propagation; correlated `EXISTS`/`NOT EXISTS` (with or without
 parentheses in `FILTER`); predicate/object lists (`;` and `,`, including repeated `;` and a
-trailing `;`); language-tagged literals matched by `@lang`; and `ASK [WHERE] { ... }`
-returning a single boolean row. A `.` may separate any two group elements. Update statements
+trailing `;`); language-tagged literals matched by `@lang`; `ASK [WHERE] { ... }`
+returning a single boolean row; `CONSTRUCT { template } [WHERE] { ... }` and
+`CONSTRUCT WHERE { ... }` returning a deduplicated RDF graph whose rows are
+`{subject, predicate, object}` term values with template predicate/object lists and
+`ORDER BY`/`LIMIT`/`OFFSET`; and `DESCRIBE <iri> ... | ?var ... | * [WHERE] { ... }`
+returning the concatenated outgoing triples of every described IRI. A `.` may separate any two group elements. Update statements
 are refused with `422 WRITE_STATEMENT_REJECTED`; `SERVICE ?var` variable endpoints with
 `422 E_SEMANTIC_UNSUPPORTED`. Path evaluation is bounded by `maxPathSteps` (default 256) and
 a 1024-node poison-graph guard, and every response echoes the operators exercised in
-`operators` plus the fixed twenty-four-entry `algebraCoverage` list (`BGP`, `OPTIONAL`,
+`operators` plus the fixed twenty-six-entry `algebraCoverage` list (`BGP`, `OPTIONAL`,
 `UNION`, `FILTER`, `BIND`, `VALUES`, `MINUS`, `AGGREGATE`, `PROPERTY_PATH`, `INVERSE_PATH`,
 `NEGATED_PROPERTY_SET`, `SUBQUERY`, `SERVICE`, `DISTINCT`, `ORDER_BY`, `SLICE`, `ASK`,
 `EXPRESSION_PROJECTION`, `HAVING`, `AGGREGATE_DISTINCT`, `GROUP_CONCAT`, `SAMPLE`,
-`GROUP_EXPRESSION`, `BASE`).
+`GROUP_EXPRESSION`, `BASE`, `CONSTRUCT`, `DESCRIBE`).
 
 `SERVICE [SILENT] <IRI> { ... }` consults the `federation` configuration block. The endpoint
 IRI must match an entry of `federation.allow` exactly by `${origin}${pathname}`; fetches are
@@ -316,7 +320,7 @@ the equivalent text form `SELECT ... ORDER BY cosine(field, $param) DESC [LIMIT 
 cannot be combined, vector search cannot be combined with aggregate projection, and
 predicates in the text form filter candidates before scoring.
 
-The response carries `rows`, `total`, `nextCursor`/`hasMore`, `operators`, the fixed twenty-four
+The response carries `rows`, `total`, `nextCursor`/`hasMore`, `operators`, the fixed twenty-six
 `algebraCoverage` entries, `snapshot`, `verdict`, `boundary.uncovered` and the watermark.
 `lang: "assess"` requires `ruleSetId`, accepts optional `shapeId`, `closureEpoch`, `profile`
 (`rdfs`, `owl2rl`, `owl2el`; default `owl2el`; `owl2dl` and `owl2dl-frozen` are refused by

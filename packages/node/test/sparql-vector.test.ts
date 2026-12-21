@@ -365,6 +365,8 @@ test('SPARQL local algebra evaluates BGP, OPTIONAL, UNION, FILTER, aggregates, p
       'SAMPLE',
       'GROUP_EXPRESSION',
       'BASE',
+      'CONSTRUCT',
+      'DESCRIBE',
     ]);
     const firstRow = asRecord((all.rows as unknown[])[0]);
     assert.deepEqual(Object.keys(firstRow).sort(), ['?n', '?s']);

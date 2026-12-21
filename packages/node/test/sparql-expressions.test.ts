@@ -327,10 +327,47 @@ test('SPARQL string, numeric and term built-in functions follow XPath-style sema
   assert.deepEqual(distinctAvg.rows, [{ '?avg': 3 }]);
 });
 
+test('aggregate functions accept typed value expressions with DISTINCT and separators', () => {
+  const result = ok(
+    'SELECT ?team (SUM(?age + 1) AS ?sum) (AVG(?age * 2) AS ?avg) (COUNT(?tag) AS ?tags) ' +
+      '(COUNT(DISTINCT ?tag) AS ?uniqueTags) (GROUP_CONCAT(UCASE(?tag); SEPARATOR = "/") AS ?joined) ' +
+      '(MIN(?age + 1) AS ?min) (MAX(?age * 2) AS ?max) (SAMPLE(?age - 1) AS ?sample) ' +
+      'WHERE { ?s <urn:team> ?team ; <urn:age> ?age ; <urn:tag> ?tag } GROUP BY ?team ORDER BY ?team',
+  );
+  assert.deepEqual(result.rows, [
+    {
+      '?team': 'alpha',
+      '?sum': 57,
+      '?avg': 55,
+      '?tags': 2,
+      '?uniqueTags': 2,
+      '?joined': 'X/Y',
+      '?min': 26,
+      '?max': 60,
+      '?sample': 29,
+    },
+    {
+      '?team': 'beta',
+      '?sum': 72,
+      '?avg': 70,
+      '?tags': 2,
+      '?uniqueTags': 2,
+      '?joined': 'X/Z',
+      '?min': 31,
+      '?max': 80,
+      '?sample': 39,
+    },
+  ]);
+  const filtered = ok(
+    'SELECT (SUM(IF(?tag = "x", ?age, 0)) AS ?xsum) (COUNT(?missing + 1) AS ?none) ' +
+      'WHERE { ?s <urn:team> "alpha" ; <urn:age> ?age ; <urn:tag> ?tag }',
+  );
+  assert.deepEqual(filtered.rows, [{ '?xsum': 30, '?none': 0 }]);
+});
+
 test('SPARQL rejects malformed expression projections, aggregates and HAVING by name', () => {
   const badQueries = [
     'SELECT (STR(?x) ?alias) WHERE { ?s <urn:p> ?x }',
-    'SELECT (COUNT(1) AS ?c) WHERE { ?s <urn:p> ?x }',
     'SELECT (SUM(*) AS ?s) WHERE { ?s <urn:p> ?x }',
     'SELECT (GROUP_CONCAT(?x; SEPARATOR = 1) AS ?g) WHERE { ?s <urn:p> ?x }',
     'SELECT (SUM(?x; SEPARATOR = ",") AS ?s) WHERE { ?s <urn:p> ?x }',
@@ -400,6 +437,8 @@ test('new SPARQL operators serialize through the HTTP query endpoint', async () 
       'SAMPLE',
       'GROUP_EXPRESSION',
       'BASE',
+      'CONSTRUCT',
+      'DESCRIBE',
     ]) {
       assert.ok((body.results.algebraCoverage as string[]).includes(operator), operator);
     }

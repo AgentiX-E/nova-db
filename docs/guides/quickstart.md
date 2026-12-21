@@ -309,11 +309,12 @@ logical and SPARQL value functions (`STR`, `LANG`, `DATATYPE`, `STRLEN`, `UCASE`
 `ENCODE_FOR_URI`, `LANGMATCHES`, `SAMETERM`, `ISNUMERIC`, `ABS`, `CEIL`, `FLOOR`, `ROUND`),
 inline `VALUES` data blocks (single and multi-variable, `UNDEF`), trailing `VALUES` clauses,
 `MINUS`, aggregates `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`GROUP_CONCAT`/`SAMPLE` with `DISTINCT`
-arguments, expression projections `(expr AS ?v)`, `GROUP BY` variables and expressions,
+and typed value-expression arguments, expression projections `(expr AS ?v)`, `GROUP BY` variables and expressions,
 `HAVING`, forward, inverse and negated property paths (`/`, `|`, `+`, `*`, `?`, `^`, `!`,
 parentheses), subqueries, `DISTINCT`/`REDUCED`, `ORDER BY`, `LIMIT`/`OFFSET`, `IN`/`NOT IN`,
 `EXISTS`/`NOT EXISTS`, predicate/object lists, `@lang` matching, `BASE` resolution, `ASK`,
-and `SERVICE` / `SERVICE SILENT` federation; `FILTER` runs at the end of its group,
+`CONSTRUCT` graph templates, `DESCRIBE` resource graphs, and `SERVICE` / `SERVICE SILENT`
+federation; `FILTER` runs at the end of its group,
 `UNION`/`OPTIONAL`/nested groups join independent solution sets, integer and decimal `SUM`
 and `AVG` are computed exactly, property paths keep multiset duplicates, and prefixed names
 accept `PN_LOCAL` escapes, percent encoding and internal dots. Update statements are

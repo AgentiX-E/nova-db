@@ -42,6 +42,8 @@ export const SPARQL_ALGEBRA_COVERAGE: readonly string[] = [
   'SAMPLE',
   'GROUP_EXPRESSION',
   'BASE',
+  'CONSTRUCT',
+  'DESCRIBE',
 ];
 
 /** Maximum distinct path nodes visited before the poison-graph guard trips. */
@@ -171,7 +173,7 @@ type AggregateFn = 'COUNT' | 'SUM' | 'AVG' | 'MIN' | 'MAX' | 'GROUP_CONCAT' | 'S
 
 interface AggregateCall {
   readonly fn: AggregateFn;
-  readonly arg: string | '*';
+  readonly arg: ValueExpr | '*';
   readonly distinct: boolean;
   readonly separator: string | null;
 }
@@ -241,6 +243,35 @@ interface ValuesElement {
   readonly kind: 'values';
   readonly variables: readonly string[];
   readonly rows: readonly (readonly (RdfTerm | null)[])[];
+}
+
+interface TemplateTriple {
+  readonly subject: SubjectTerm;
+  readonly predicate: PathIri | PathVar;
+  readonly object: ObjectTerm;
+}
+
+interface ConstructQuery {
+  readonly template: readonly TemplateTriple[];
+  readonly group: PatternGroup;
+  readonly orderBy: readonly OrderCondition[];
+  readonly limit: number | null;
+  readonly offset: number | null;
+}
+
+type DescribeTarget =
+  | { readonly kind: 'star' }
+  | {
+      readonly kind: 'terms';
+      readonly terms: readonly ({ readonly kind: 'iri'; readonly iri: RdfIri } | { readonly kind: 'var'; readonly name: string })[];
+    };
+
+interface DescribeQuery {
+  readonly targets: DescribeTarget;
+  readonly group: PatternGroup | null;
+  readonly orderBy: readonly OrderCondition[];
+  readonly limit: number | null;
+  readonly offset: number | null;
 }
 
 interface SelectQuery {
@@ -1019,13 +1050,14 @@ function parseAggregateCall(state: ParserState): AggregateCall {
     distinct = true;
     state.operators.add('AGGREGATE_DISTINCT');
   }
-  let arg: string | '*';
+  let arg: ValueExpr | '*';
   if (isPunct(current(state), '*')) {
     if (fn !== 'COUNT') sparqlParseError('variable aggregate argument', '*');
     advance(state);
     arg = '*';
   } else {
-    arg = expectVar(state);
+    arg = parseValueExpr(state);
+    if (containsAggregate(arg)) sparqlParseError('non-nested aggregate argument', 'aggregate');
   }
   let separator: string | null = null;
   if (isPunct(current(state), ';')) {
@@ -1517,6 +1549,145 @@ function parseSliceBound(state: ParserState): number {
   return value;
 }
 
+function parseTemplatePredicate(state: ParserState): PathIri | PathVar {
+  const token = current(state);
+  if (token.kind === 'var') {
+    advance(state);
+    return { kind: 'var', name: token.value };
+  }
+  if (isWord(token, 'A')) {
+    advance(state);
+    return { kind: 'iri', iri: RDF_TYPE_IRI };
+  }
+  if (token.kind === 'iri' || token.kind === 'pname') {
+    advance(state);
+    return { kind: 'iri', iri: termIri(token, state.prefixes, state.baseIri).iri };
+  }
+  return sparqlParseError('template predicate', tokenLabel(token));
+}
+
+function parseTemplateBody(state: ParserState): TemplateTriple[] {
+  const triples: TemplateTriple[] = [];
+  while (!isPunct(current(state), '}')) {
+    if (current(state).kind === 'eof') sparqlParseError("'}'", 'end of query');
+    if (isPunct(current(state), '.')) {
+      if (triples.length === 0) sparqlParseError('template triple', '.');
+      advance(state);
+      continue;
+    }
+    const subject = parseSubjectTerm(state);
+    const predicate = parseTemplatePredicate(state);
+    const object = parseObjectTerm(state);
+    triples.push({ subject, predicate, object });
+    for (;;) {
+      if (isPunct(current(state), ',')) {
+        advance(state);
+        triples.push({ subject, predicate, object: parseObjectTerm(state) });
+        continue;
+      }
+      if (!isPunct(current(state), ';')) break;
+      advance(state);
+      if (isPunct(current(state), ';')) continue;
+      if (isPunct(current(state), '.') || isPunct(current(state), '}')) break;
+      const nextPredicate = parseTemplatePredicate(state);
+      triples.push({ subject, predicate: nextPredicate, object: parseObjectTerm(state) });
+    }
+    if (isPunct(current(state), '.')) advance(state);
+  }
+  if (triples.length === 0) sparqlParseError('template triple', '}');
+  return triples;
+}
+
+function parseQueryModifiers(state: ParserState): {
+  orderBy: OrderCondition[];
+  limit: number | null;
+  offset: number | null;
+} {
+  const orderBy = parseOrderBy(state);
+  let limit: number | null = null;
+  let offset: number | null = null;
+  while (isWord(current(state), 'LIMIT') || isWord(current(state), 'OFFSET')) {
+    const keyword = current(state).value.toUpperCase();
+    advance(state);
+    if (keyword === 'LIMIT') {
+      if (limit !== null) sparqlParseError('single LIMIT clause', 'LIMIT');
+      limit = parseSliceBound(state);
+    } else {
+      if (offset !== null) sparqlParseError('single OFFSET clause', 'OFFSET');
+      offset = parseSliceBound(state);
+    }
+    state.operators.add('SLICE');
+  }
+  return { orderBy, limit, offset };
+}
+
+function parseConstructQuery(state: ParserState): ConstructQuery {
+  expectWord(state, 'CONSTRUCT');
+  let template: TemplateTriple[];
+  let group: PatternGroup;
+  if (isWord(current(state), 'WHERE')) {
+    advance(state);
+    expectPunct(state, '{');
+    template = parseTemplateBody(state);
+    expectPunct(state, '}');
+    group = {
+      elements: template.map((triple) => ({
+        kind: 'triple',
+        subject: triple.subject,
+        path: triple.predicate,
+        object: triple.object,
+      })),
+    };
+    state.operators.add('BGP');
+  } else {
+    expectPunct(state, '{');
+    template = parseTemplateBody(state);
+    expectPunct(state, '}');
+    if (isWord(current(state), 'WHERE')) advance(state);
+    expectPunct(state, '{');
+    group = parseGroupBody(state);
+    expectPunct(state, '}');
+  }
+  state.operators.add('CONSTRUCT');
+  return { template, group, ...parseQueryModifiers(state) };
+}
+
+function parseDescribeQuery(state: ParserState): DescribeQuery {
+  expectWord(state, 'DESCRIBE');
+  let targets: DescribeTarget;
+  if (isPunct(current(state), '*')) {
+    advance(state);
+    targets = { kind: 'star' };
+  } else {
+    const terms: ({ kind: 'iri'; iri: RdfIri } | { kind: 'var'; name: string })[] = [];
+    for (;;) {
+      const token = current(state);
+      if (token.kind === 'var') {
+        advance(state);
+        terms.push({ kind: 'var', name: token.value });
+        continue;
+      }
+      if (token.kind === 'iri' || token.kind === 'pname') {
+        advance(state);
+        terms.push({ kind: 'iri', iri: termIri(token, state.prefixes, state.baseIri) });
+        continue;
+      }
+      break;
+    }
+    if (terms.length === 0) sparqlParseError('DESCRIBE target', tokenLabel(current(state)));
+    targets = { kind: 'terms', terms };
+  }
+  if (isWord(current(state), 'WHERE')) advance(state);
+  let group: PatternGroup | null = null;
+  if (isPunct(current(state), '{')) {
+    advance(state);
+    group = parseGroupBody(state);
+    expectPunct(state, '}');
+  }
+  state.operators.add('DESCRIBE');
+  return { targets, group, ...parseQueryModifiers(state) };
+}
+
 function parseSelectQuery(state: ParserState): SelectQuery {
   const start = current(state);
   if (start.kind === 'word' && WRITE_KEYWORDS.has(start.value.toUpperCase())) {
@@ -1648,7 +1819,9 @@ function parseSelectQuery(state: ParserState): SelectQuery {
 
 type ParsedQuery =
   | { readonly kind: 'select'; readonly query: SelectQuery }
-  | { readonly kind: 'ask'; readonly group: PatternGroup };
+  | { readonly kind: 'ask'; readonly group: PatternGroup }
+  | { readonly kind: 'construct'; readonly query: ConstructQuery }
+  | { readonly kind: 'describe'; readonly query: DescribeQuery };
 
 interface ParsedProgram {
   readonly parsed: ParsedQuery;
@@ -1698,6 +1871,10 @@ function parseQuery(text: string): ParsedProgram {
     expectPunct(state, '}');
     state.operators.add('ASK');
     parsed = { kind: 'ask', group };
+  } else if (isWord(current(state), 'CONSTRUCT')) {
+    parsed = { kind: 'construct', query: parseConstructQuery(state) };
+  } else if (isWord(current(state), 'DESCRIBE')) {
+    parsed = { kind: 'describe', query: parseDescribeQuery(state) };
   } else {
     parsed = { kind: 'select', query: parseSelectQuery(state) };
   }
@@ -2229,7 +2406,7 @@ function evalValue(expr: ValueExpr, binding: Binding, ctx: EvalContext): RdfTerm
       return evaluateBuiltin(expr.name, args as RdfTerm[]);
     }
     case 'agg':
-      return aggregateValue(expr, ctx.aggregateMembers ?? []);
+      return aggregateValue(expr, ctx.aggregateMembers ?? [], ctx);
   }
 }
 
@@ -2597,32 +2774,35 @@ function distinctBindings(members: readonly Binding[]): Binding[] {
   return out;
 }
 
-function aggregateValue(call: AggregateCall, members: readonly Binding[]): RdfTerm | undefined {
+function aggregateArgumentTerms(
+  call: AggregateCall,
+  members: readonly Binding[],
+  ctx: EvalContext,
+): RdfTerm[] {
+  if (call.arg === '*') return [];
+  const terms: RdfTerm[] = [];
+  for (const member of members) {
+    const value = evalValue(call.arg, member, ctx);
+    if (value !== undefined) terms.push(value);
+  }
+  if (!call.distinct) return terms;
+  const unique = new Map<string, RdfTerm>();
+  for (const term of terms) unique.set(serializeTerm(term), term);
+  return [...unique.values()];
+}
+
+function aggregateValue(
+  call: AggregateCall,
+  members: readonly Binding[],
+  ctx: EvalContext,
+): RdfTerm | undefined {
   if (call.fn === 'COUNT') {
     if (call.arg === '*') {
       return integerTerm(call.distinct ? distinctBindings(members).length : members.length);
     }
-    const terms = members
-      .map((member) => member.get(call.arg as string))
-      .filter((term): term is RdfTerm => term !== undefined);
-    if (call.distinct) {
-      const unique = new Map<string, RdfTerm>();
-      for (const term of terms) unique.set(serializeTerm(term), term);
-      return integerTerm(unique.size);
-    }
-    return integerTerm(terms.length);
+    return integerTerm(aggregateArgumentTerms(call, members, ctx).length);
   }
-  let terms: RdfTerm[] = [];
-  for (const member of members) {
-    if (call.arg === '*') continue;
-    const term = member.get(call.arg);
-    if (term !== undefined) terms.push(term);
-  }
-  if (call.distinct) {
-    const unique = new Map<string, RdfTerm>();
-    for (const term of terms) unique.set(serializeTerm(term), term);
-    terms = [...unique.values()];
-  }
+  const terms = aggregateArgumentTerms(call, members, ctx);
   if (call.fn === 'SAMPLE') return terms.length === 0 ? undefined : terms[0];
   if (call.fn === 'GROUP_CONCAT') {
     const separator = call.separator ?? ' ';
@@ -2913,9 +3093,104 @@ function bindingToRow(query: SelectQuery, binding: Binding): Record<string, Json
   return row;
 }
 
+function applySolutionModifiers(
+  solutions: readonly Binding[],
+  orderBy: readonly OrderCondition[],
+  limit: number | null,
+  offset: number | null,
+  ctx: EvalContext,
+): Binding[] {
+  const ordered = orderSolutions(solutions, orderBy, ctx);
+  const start = offset ?? 0;
+  const end = limit === null ? undefined : start + limit;
+  return ordered.slice(start, end);
+}
+
+function constructTermValue(term: ObjectTerm, solution: Binding): RdfTerm | undefined {
+  if (term.kind === 'var') return solution.get(term.name);
+  return term;
+}
+
+function constructSubjectValue(term: SubjectTerm, solution: Binding): RdfIri | undefined {
+  const value = term.kind === 'var' ? solution.get(term.name) : term;
+  return value !== undefined && value.kind === 'iri' ? value : undefined;
+}
+
+function constructPredicateValue(predicate: PathIri | PathVar, solution: Binding): string | undefined {
+  if (predicate.kind === 'iri') return predicate.iri;
+  const value = solution.get(predicate.name);
+  return value !== undefined && value.kind === 'iri' ? value.iri : undefined;
+}
+
+function evaluateConstruct(query: ConstructQuery, ctx: EvalContext): RdfTriple[] {
+  const matched = evaluateGroup(query.group, [new Map()], ctx);
+  const solutions = applySolutionModifiers(matched, query.orderBy, query.limit, query.offset, ctx);
+  const triples: RdfTriple[] = [];
+  for (const solution of solutions) {
+    for (const template of query.template) {
+      const subject = constructSubjectValue(template.subject, solution);
+      const predicate = constructPredicateValue(template.predicate, solution);
+      const object = constructTermValue(template.object, solution);
+      if (subject === undefined || predicate === undefined || object === undefined) continue;
+      triples.push({ subject, predicate, object });
+    }
+  }
+  return normalizeTriples(triples);
+}
+
+function describeFromBindings(
+  targets: DescribeTarget,
+  bindings: readonly Binding[],
+): Map<string, RdfIri> {
+  const resources = new Map<string, RdfIri>();
+  if (targets.kind === 'star') {
+    for (const binding of bindings) {
+      for (const term of binding.values()) {
+        if (term.kind === 'iri') resources.set(serializeTerm(term), term);
+      }
+    }
+    return resources;
+  }
+  for (const target of targets.terms) {
+    if (target.kind === 'iri') {
+      const term: RdfIri = { kind: 'iri', iri: target.iri.iri };
+      resources.set(serializeTerm(term), term);
+      continue;
+    }
+    for (const binding of bindings) {
+      const term = binding.get(target.name);
+      if (term !== undefined && term.kind === 'iri') resources.set(serializeTerm(term), term);
+    }
+  }
+  return resources;
+}
+
+function evaluateDescribe(query: DescribeQuery, ctx: EvalContext): RdfTriple[] {
+  let bindings: Binding[];
+  if (query.group === null) {
+    bindings = applySolutionModifiers([new Map()], query.orderBy, query.limit, query.offset, ctx);
+  } else {
+    const matched = evaluateGroup(query.group, [new Map()], ctx);
+    bindings = applySolutionModifiers(matched, query.orderBy, query.limit, query.offset, ctx);
+  }
+  const resources = describeFromBindings(query.targets, bindings);
+  return normalizeTriples(
+    ctx.graph.triples.filter((triple) => resources.has(serializeTerm(triple.subject))),
+  );
+}
+
+function triplesToRows(triples: readonly RdfTriple[]): Record<string, JsonValue>[] {
+  return triples.map((triple) => ({
+    subject: termToJson(triple.subject),
+    predicate: termToJson({ kind: 'iri', iri: triple.predicate }),
+    object: termToJson(triple.object),
+  }));
+}
+
 /**
- * Parse and deterministically evaluate a SPARQL 1.1 SELECT or ASK query over
- * an in-memory RDF graph. Unsupported algebra fails with named errors.
+ * Parse and deterministically evaluate a SPARQL 1.1 SELECT, ASK, CONSTRUCT or
+ * DESCRIBE query over an in-memory RDF graph. Unsupported algebra fails with
+ * named errors.
  */
 export function evaluateSparql(
   text: string,
@@ -2937,6 +3212,22 @@ export function evaluateSparql(
     const found = evaluateGroup(parsed.parsed.group, [new Map()], ctx).length > 0;
     return {
       rows: [{ boolean: found }],
+      operators: parsed.operators,
+      federated: ctx.anchors.length > 0,
+      anchors: ctx.anchors,
+    };
+  }
+  if (parsed.parsed.kind === 'construct') {
+    return {
+      rows: triplesToRows(evaluateConstruct(parsed.parsed.query, ctx)),
+      operators: parsed.operators,
+      federated: ctx.anchors.length > 0,
+      anchors: ctx.anchors,
+    };
+  }
+  if (parsed.parsed.kind === 'describe') {
+    return {
+      rows: triplesToRows(evaluateDescribe(parsed.parsed.query, ctx)),
       operators: parsed.operators,
       federated: ctx.anchors.length > 0,
       anchors: ctx.anchors,
