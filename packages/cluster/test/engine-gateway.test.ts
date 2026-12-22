@@ -82,6 +82,10 @@ async function http(
   return { status: response.status, headers: response.headers, body };
 }
 
+function asRecord(value: unknown): Record<string, unknown> {
+  return (value ?? {}) as Record<string, unknown>;
+}
+
 function resultsOf(reply: Reply): Record<string, unknown> {
   return (reply.body?.['results'] ?? {}) as Record<string, unknown>;
 }
@@ -963,6 +967,359 @@ test('single-node cluster engine HTTP surface covers tables, items, views, jobs,
   }
 });
 
+test('cluster engine gateway exposes queries, barriers, transactions and tenant administration', async () => {
+  const { node, dir } = makeNode();
+  const address = await node.start();
+  const port = address.httpPort;
+  try {
+    await waitFor(async () => (await http(port, 'GET', '/engine/1/tables')).status === 200, 5000);
+    const createdTable = await http(port, 'POST', '/engine/1/tables', {
+      body: { tableName: 'ledger', key: { partitionKey: 'pk' } },
+    });
+    assert.equal(createdTable.status, 202);
+    assertProblem(
+      await http(port, 'DELETE', `/engine/1/jobs/${String(resultsOf(createdTable)['jobId'])}`),
+      'E_JOB_TERMINAL',
+      409,
+    );
+    assertProblem(await http(port, 'DELETE', '/engine/1/jobs/missing'), 'E_JOB_NOT_FOUND', 404);
+    assertProblem(
+      await http(port, 'DELETE', `/engine/1/jobs/${String(resultsOf(createdTable)['jobId'])}?x=1`),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+
+    const barrier = await http(port, 'POST', '/engine/1/barriers');
+    assert.equal(barrier.status, 201);
+    assert.equal(checksOf(barrier)['readBarrier'], 'LEASE_READ');
+    assert.equal(resultsOf(barrier)['readBarrier'], 'READ_INDEX');
+    assert.equal(resultsOf(barrier)['consistencyLevel'], 'STRONG');
+    assert.equal(resultsOf(barrier)['barrierId'], `barrier-${String(resultsOf(barrier)['lsn'])}`);
+    const eventual = await http(port, 'POST', '/engine/1/barriers', {
+      body: { consistencyLevel: 'EVENTUAL' },
+    });
+    assert.equal(resultsOf(eventual)['consistencyLevel'], 'EVENTUAL');
+    const emptyBarrierBody = await http(port, 'POST', '/engine/1/barriers', { body: {} });
+    assert.equal(resultsOf(emptyBarrierBody)['consistencyLevel'], 'STRONG');
+    assertProblem(
+      await http(port, 'POST', '/engine/1/barriers', { body: { consistencyLevel: 'WEAK' } }),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+    assertProblem(
+      await http(port, 'POST', '/engine/1/barriers', { body: { consistencyLevel: 5 } }),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+    assertProblem(
+      await http(port, 'POST', '/engine/1/barriers', { body: { extra: 1 } }),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+    assertProblem(
+      await http(port, 'POST', '/engine/1/barriers', { body: [] }),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+    assertProblem(
+      await http(port, 'POST', '/engine/1/barriers?x=1'),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+
+    const query = await http(port, 'POST', '/engine/1/queries', {
+      body: { lang: 'sql', text: 'SELECT * FROM ledger', tables: ['ledger'] },
+    });
+    assert.equal(query.status, 200);
+    assert.equal(checksOf(query)['readBarrier'], 'LEASE_READ');
+    assert.deepEqual(resultsOf(query)['rows'], []);
+    assertProblem(
+      await http(port, 'POST', '/engine/1/queries', {
+        body: { lang: 'sql', text: 'SELECT * FROM missing', tables: ['missing'] },
+      }),
+      'E_TABLE_NOT_FOUND',
+      404,
+    );
+    assertProblem(
+      await http(port, 'POST', '/engine/1/queries?x=1', {
+        body: { lang: 'sql', text: 'SELECT * FROM ledger', tables: ['ledger'] },
+      }),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+
+    const transactionBody = {
+      groups: ['1'],
+      operations: [
+        { table: 'ledger', op: 'PUT', key: { partitionKey: 'a' }, value: { amount: 1 } },
+        { table: 'ledger', op: 'PUT', key: { partitionKey: 'b' }, value: { amount: 2 } },
+      ],
+    };
+    const committed = await http(port, 'POST', '/engine/1/transactions', {
+      body: transactionBody,
+      headers: { 'Idempotency-Key': 'tx-1' },
+    });
+    assert.equal(committed.status, 200);
+    assert.deepEqual(resultsOf(committed), {
+      state: 'COMMITTED',
+      prepared: { '1': 'OK' },
+      entriesChanged: 2,
+    });
+    assert.equal(checksOf(committed)['readBarrier'], 'READ_INDEX');
+    assert.equal(checksOf(committed)['idempotentDuplicate'], false);
+    const replay = await http(port, 'POST', '/engine/1/transactions', {
+      body: transactionBody,
+      headers: { 'Idempotency-Key': 'tx-1' },
+    });
+    assert.equal(replay.status, 200);
+    assert.equal(checksOf(replay)['idempotentDuplicate'], true);
+    assert.equal(replay.body?.['applied'], committed.body?.['applied']);
+    const storedA = await http(port, 'GET', '/engine/1/tables/ledger/items/a');
+    assert.equal(storedA.status, 200);
+    assert.deepEqual(
+      asRecord(asRecord(resultsOf(storedA)['item'])['value']),
+      { amount: 1 },
+    );
+    assertProblem(
+      await http(port, 'POST', '/engine/1/transactions', {
+        body: { groups: ['2'], operations: transactionBody.operations },
+      }),
+      'E_CROSS_GROUP_ATOMIC_DISABLED',
+      409,
+    );
+    assertProblem(
+      await http(port, 'POST', '/engine/1/transactions', { body: {} }),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+    assertProblem(
+      await http(port, 'POST', '/engine/1/transactions?x=1', { body: transactionBody }),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+
+    const tenantBody = {
+      tenantId: 'acme',
+      displayName: 'Acme',
+      quota: { concurrency: 2, rows: 100, bytes: 10000 },
+    };
+    const createdTenant = await http(port, 'POST', '/engine/1/tenants', { body: tenantBody });
+    assert.equal(createdTenant.status, 201);
+    assert.equal(asRecord(createdTenant.body?.['explain']).via, 'tenancy');
+    assert.equal(checksOf(createdTenant)['tenant'], 'acme');
+    assert.equal(checksOf(createdTenant)['authorizedBy'], 'root@platform');
+    assert.equal(typeof checksOf(createdTenant)['chain'], 'object');
+    const alice = { 'X-Nova-Principal': 'u-alice' };
+
+    const bound = await http(port, 'PUT', '/engine/1/tenants/acme/admins/u-alice');
+    assert.equal(bound.status, 200);
+    assert.equal(resultsOf(bound)['bound'], true);
+    const boundAgain = await http(port, 'PUT', '/engine/1/tenants/acme/admins/u-alice');
+    assert.equal(checksOf(boundAgain)['idempotentDuplicate'], true);
+    assertProblem(
+      await http(port, 'DELETE', '/engine/1/tenants/acme/admins/u-nobody'),
+      'E_ADMIN_NOT_FOUND',
+      404,
+    );
+    const boundSecond = await http(port, 'PUT', '/engine/1/tenants/acme/admins/u-carol');
+    assert.equal(boundSecond.status, 200);
+    const unbound = await http(port, 'DELETE', '/engine/1/tenants/acme/admins/u-carol');
+    assert.equal(unbound.status, 200);
+    assert.equal(resultsOf(unbound)['lastAdminRevoked'], false);
+
+    const tenantRead = await http(port, 'GET', '/engine/1/tenants/acme', { headers: alice });
+    assert.equal(tenantRead.status, 200);
+    assert.equal(asRecord(tenantRead.body?.['explain']).via, 'tenancy');
+    assert.equal(checksOf(tenantRead)['tenant'], 'acme');
+    assert.equal(checksOf(tenantRead)['authorizedBy'], 'u-alice');
+    assert.equal(
+      Number(tenantRead.body?.['applied']),
+      Number(checksOf(tenantRead)['epoch']),
+    );
+
+    const roles = await http(port, 'GET', '/engine/1/tenants/acme/roles', { headers: alice });
+    assert.equal(roles.status, 200);
+    assert.equal(Array.isArray(resultsOf(roles)['roles']), true);
+    assert.equal(asRecord(roles.body?.['explain']).via, 'tenancy');
+    const memberRole = await http(port, 'GET', '/engine/1/tenants/acme/roles/member', {
+      headers: alice,
+    });
+    assert.equal(memberRole.status, 200);
+    assert.equal((resultsOf(memberRole)['role'] as Record<string, unknown>)['reserved'], true);
+    assertProblem(
+      await http(port, 'GET', '/engine/1/tenants/acme/roles/missing', { headers: alice }),
+      'E_ROLE_NOT_FOUND',
+      404,
+    );
+    assertProblem(
+      await http(port, 'GET', '/engine/1/tenants/acme/roles/member?x=1', { headers: alice }),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+
+    const roleBody = { operations: ['novadb.table:read', 'novadb.query:execute'] };
+    const definedRole = await http(port, 'PUT', '/engine/1/tenants/acme/roles/analyst', {
+      body: roleBody,
+      headers: alice,
+    });
+    assert.equal(definedRole.status, 200);
+    assert.equal((resultsOf(definedRole)['role'] as Record<string, unknown>)['roleId'], 'analyst');
+    assert.equal(asRecord(definedRole.body?.['explain']).via, 'tenancy');
+    assert.equal(checksOf(definedRole)['tenant'], 'acme');
+    const duplicateRole = await http(port, 'PUT', '/engine/1/tenants/acme/roles/analyst', {
+      body: roleBody,
+      headers: alice,
+    });
+    assert.equal(duplicateRole.status, 200);
+    assert.equal(checksOf(duplicateRole)['idempotentDuplicate'], true);
+    assertProblem(
+      await http(port, 'PUT', '/engine/1/tenants/acme/roles/tenant-admin', {
+        body: roleBody,
+        headers: alice,
+      }),
+      'E_ROLE_RESERVED',
+      409,
+    );
+    assertProblem(
+      await http(port, 'PUT', '/engine/1/tenants/acme/roles/analyst?x=1', {
+        body: roleBody,
+        headers: alice,
+      }),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+
+    const binding = await http(port, 'PUT', '/engine/1/tenants/acme/bindings/u-bob/analyst', {
+      body: {},
+      headers: alice,
+    });
+    assert.equal(binding.status, 200);
+    assert.equal(resultsOf(binding)['bound'], true);
+    const bindingId = String(resultsOf(binding)['bindingId']);
+    const duplicateBinding = await http(port, 'PUT', '/engine/1/tenants/acme/bindings/u-bob/analyst', {
+      body: {},
+      headers: alice,
+    });
+    assert.equal(checksOf(duplicateBinding)['idempotentDuplicate'], true);
+    assertProblem(
+      await http(port, 'PUT', '/engine/1/tenants/acme/bindings/u-bob/analyst?x=1', {
+        body: {},
+        headers: alice,
+      }),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+    assertProblem(
+      await http(port, 'DELETE', '/engine/1/tenants/acme/bindings/u-bob/analyst?x=1', {
+        headers: alice,
+      }),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+    const revoked = await http(
+      port,
+      'DELETE',
+      `/engine/1/tenants/acme/bindings/u-bob/analyst?bindingId=${encodeURIComponent(bindingId)}`,
+      { headers: alice },
+    );
+    assert.equal(revoked.status, 200);
+    assert.equal(resultsOf(revoked)['revoked'], 1);
+    assertProblem(
+      await http(port, 'DELETE', '/engine/1/tenants/acme/bindings/u-bob/analyst', { headers: alice }),
+      'E_BINDING_NOT_FOUND',
+      404,
+    );
+
+    const quotas = await http(port, 'GET', '/engine/1/tenants/acme/quotas', { headers: alice });
+    assert.equal(quotas.status, 200);
+    assert.equal(asRecord(quotas.body?.['explain']).via, 'tenancy');
+    assert.equal((resultsOf(quotas)['quotas'] as unknown[]).length >= 1, true);
+    const quota = await http(port, 'PUT', '/engine/1/tenants/acme/quotas/reporting.daily', {
+      body: { limits: { concurrency: 1, rows: 10, bytes: 1000 } },
+      headers: alice,
+    });
+    assert.equal(quota.status, 200);
+    assert.equal(resultsOf(quota)['scope'], 'acme/reporting/daily');
+    assertProblem(
+      await http(port, 'PUT', '/engine/1/tenants/acme/quotas/reporting.daily?x=1', {
+        body: { limits: { concurrency: 1, rows: 10, bytes: 1000 } },
+        headers: alice,
+      }),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+
+    const audit = await http(port, 'GET', '/engine/1/tenants/acme/audit', { headers: alice });
+    assert.equal(audit.status, 200);
+    assert.equal(resultsOf(audit)['writer'], 'tenant/acme');
+    assert.equal(Array.isArray(resultsOf(audit)['entries']), true);
+    assert.equal(asRecord(audit.body?.['explain']).via, 'tenancy');
+    assertProblem(
+      await http(port, 'GET', '/engine/1/tenants/acme/audit?writer=platform', { headers: alice }),
+      'E_AUDIT_WRITER_ESCAPE',
+      403,
+    );
+    assertProblem(
+      await http(port, 'GET', '/engine/1/tenants/acme/audit?x=1', { headers: alice }),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+
+    const grantBody = {
+      operations: ['novadb.table:read'],
+      ttlSeconds: 600,
+      reason: 'ticket 4711: disputed row',
+      approverId: 'u-alice',
+    };
+    const grant = await http(port, 'POST', '/engine/1/tenants/acme/support-grants', {
+      body: grantBody,
+    });
+    assert.equal(grant.status, 200);
+    const grantRecord = resultsOf(grant)['grant'] as Record<string, unknown>;
+    assert.equal(grantRecord['status'], 'ACTIVE');
+    assert.equal(checksOf(grant)['tenant'], 'acme');
+    const revokedGrant = await http(
+      port,
+      'DELETE',
+      `/engine/1/tenants/acme/support-grants/${String(grantRecord['grantId'])}`,
+    );
+    assert.equal(revokedGrant.status, 200);
+    assert.equal((resultsOf(revokedGrant)['grant'] as Record<string, unknown>)['status'], 'REVOKED');
+    assertProblem(
+      await http(port, 'DELETE', '/engine/1/tenants/acme/support-grants/sg-9999'),
+      'E_SUPPORT_GRANT_NOT_FOUND',
+      404,
+    );
+    assertProblem(
+      await http(port, 'POST', '/engine/1/tenants/acme/support-grants?x=1', { body: grantBody }),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+
+    assertProblem(
+      await http(port, 'POST', '/engine/1/queries', {
+        body: { lang: 'sql', text: 'SELECT * FROM ledger', tables: ['ledger'] },
+        headers: { 'X-Nova-Tenant': 'acme', 'X-Nova-Principal': 'u-outsider' },
+      }),
+      'E_TENANT_MISMATCH',
+      403,
+    );
+
+    const roleDeleted = await http(port, 'DELETE', '/engine/1/tenants/acme/roles/analyst', {
+      headers: alice,
+    });
+    assert.equal(roleDeleted.status, 200);
+    assertProblem(
+      await http(port, 'DELETE', '/engine/1/tenants/acme/roles/analyst', { headers: alice }),
+      'E_ROLE_NOT_FOUND',
+      404,
+    );
+  } finally {
+    await node.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('engine gateway honours federation read-only topology flags on reads and writes', async () => {
   const { node: readOnlyNode, dir: readOnlyDir } = makeNode({
     federation: () => ({
@@ -1178,6 +1535,32 @@ test('three-node cluster forwards engine requests to the leader, converges and s
       ),
       true,
     );
+
+    const queryFromFollower = await http(followerBPort, 'POST', '/engine/1/queries', {
+      body: { lang: 'sql', text: 'SELECT * FROM orders', tables: ['orders'] },
+    });
+    assert.equal(queryFromFollower.status, 200);
+    assert.equal(checksOf(queryFromFollower)['readBarrier'], 'LEASE_READ');
+    assert.equal(Array.isArray(resultsOf(queryFromFollower)['rows']), true);
+    const tenantFromFollower = await http(followerBPort, 'POST', '/engine/1/tenants', {
+      body: {
+        tenantId: 'acme',
+        displayName: 'Acme',
+        quota: { concurrency: 2, rows: 100, bytes: 10000 },
+      },
+    });
+    assert.equal(tenantFromFollower.status, 201);
+    assert.equal(asRecord(tenantFromFollower.body?.['explain']).via, 'tenancy');
+    assert.equal(checksOf(tenantFromFollower)['tenant'], 'acme');
+    const roleFromFollower = await http(followerAPort, 'PUT', '/engine/1/tenants/acme/roles/reader', {
+      body: { operations: ['novadb.table:read'] },
+    });
+    assert.equal(roleFromFollower.status, 200);
+    assert.equal(asRecord(roleFromFollower.body?.['explain']).via, 'tenancy');
+    assert.equal(checksOf(roleFromFollower)['tenant'], 'acme');
+    const auditFromFollower = await http(followerBPort, 'GET', '/engine/1/tenants/acme/audit');
+    assert.equal(auditFromFollower.status, 200);
+    assert.equal(resultsOf(auditFromFollower)['writer'], 'tenant/acme');
 
     await waitFor(async () => {
       const digests = await digestsOf();

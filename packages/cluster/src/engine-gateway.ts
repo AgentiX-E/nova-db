@@ -60,6 +60,11 @@ interface EngineWriteOutcome {
   readonly status: number;
   readonly results: unknown;
   readonly headers?: Readonly<Record<string, string>>;
+  readonly readBarrier?: string;
+  readonly finalize?: (engine: Engine) => {
+    readonly via?: string;
+    readonly extraChecks?: Readonly<Record<string, unknown>>;
+  };
 }
 
 type EngineReadHandler = (
@@ -107,12 +112,16 @@ const TABLE_QUERY_KEYS = new Set(['include']);
 const ITEMS_QUERY_KEYS = new Set(['partitionValue', 'sortFrom', 'sortTo', 'order', 'cursor', 'limit']);
 const ITEM_QUERY_KEYS = new Set(['sortKey']);
 const JOBS_QUERY_KEYS = new Set(['cursor', 'limit', 'state', 'kind']);
+const BINDING_DELETE_QUERY_KEYS = new Set(['bindingId']);
+const AUDIT_QUERY_KEYS = new Set(['writer']);
+const CONSISTENCY_LEVELS: readonly string[] = ['EVENTUAL', 'STRONG', 'READ_YOUR_WRITES'];
 
 function headerValue(headers: Readonly<Record<string, string>>, name: string): string | undefined {
   return headers[name];
 }
 
 function dataPlaneOperation(method: string, path: string): string | null {
+  if (path === '/queries') return 'novadb.query:execute';
   if (path === '/views' || path.startsWith('/views/')) {
     return method === 'GET' ? 'novadb.view:read' : 'novadb.table:write';
   }
@@ -122,7 +131,8 @@ function dataPlaneOperation(method: string, path: string): string | null {
     path === '/manifests' ||
     path.startsWith('/manifests/') ||
     path === '/jobs' ||
-    path.startsWith('/jobs/')
+    path.startsWith('/jobs/') ||
+    path === '/transactions'
   ) {
     return method === 'GET' ? 'novadb.table:read' : 'novadb.table:write';
   }
@@ -336,6 +346,53 @@ function jobWrite(
   );
 }
 
+function tenancyChecks(
+  engine: Engine,
+  tenantId: string,
+  actor: string,
+  epoch: number,
+): Readonly<Record<string, unknown>> {
+  return {
+    tenant: tenantId,
+    epoch,
+    authorizedBy: actor,
+    chain: engine.auditHead(tenantId),
+  };
+}
+
+function tenancyRead(
+  engine: Engine,
+  tenantId: string,
+  context: EngineRouteContext,
+  results: unknown,
+  epoch: number,
+): EngineForwardReply {
+  return {
+    status: 200,
+    results,
+    applied: epoch,
+    via: 'tenancy',
+    extraChecks: tenancyChecks(engine, tenantId, context.principal, epoch),
+  };
+}
+
+function tenancyWrite(
+  context: EngineRouteContext,
+  tenantId: string,
+  outcome: TenantMutationResult,
+  status = 200,
+): EngineWriteOutcome {
+  return {
+    outcome,
+    status,
+    results: outcome.results,
+    finalize: (engine) => ({
+      via: 'tenancy',
+      extraChecks: tenancyChecks(engine, tenantId, context.principal, outcome.epoch),
+    }),
+  };
+}
+
 const DEFINITIONS: readonly EngineRouteDefinition[] = [
   {
     method: 'GET',
@@ -485,6 +542,49 @@ const DEFINITIONS: readonly EngineRouteDefinition[] = [
     },
   },
   {
+    method: 'POST',
+    pattern: '/queries',
+    mode: 'read',
+    handler: (engine, _params, context) => {
+      checkQueryKeys(context.url, NO_QUERY_KEYS);
+      const outcome = engine.query(context.body, context.tenant);
+      return reply(200, outcome.results, outcome.applied);
+    },
+  },
+  {
+    method: 'POST',
+    pattern: '/barriers',
+    mode: 'read',
+    handler: (engine, _params, context) => {
+      checkQueryKeys(context.url, NO_QUERY_KEYS);
+      let level: unknown;
+      if (context.body !== undefined) {
+        const body = requireObjectBody(context.body);
+        rejectUnknownKeys(body, ['consistencyLevel'], 'body');
+        level = body['consistencyLevel'];
+      }
+      const consistencyLevel = level === undefined ? 'STRONG' : level;
+      if (typeof consistencyLevel !== 'string' || !CONSISTENCY_LEVELS.includes(consistencyLevel)) {
+        throw new NovaError(
+          'E_VALIDATION_FAILED',
+          `consistencyLevel must be one of ${CONSISTENCY_LEVELS.join(', ')}`,
+        );
+      }
+      const lsn = engine.lsn;
+      return reply(
+        201,
+        {
+          barrierId: `barrier-${lsn}`,
+          readBarrier: 'READ_INDEX',
+          consistencyLevel,
+          lsn,
+          epoch: engine.epoch,
+        },
+        lsn,
+      );
+    },
+  },
+  {
     method: 'GET',
     pattern: '/manifests',
     mode: 'read',
@@ -570,10 +670,58 @@ const DEFINITIONS: readonly EngineRouteDefinition[] = [
     mode: 'read',
     handler: (engine, params, context) => {
       checkQueryKeys(context.url, NO_QUERY_KEYS);
-      return reply(
-        200,
-        { tenant: engine.getTenant(params['tenant'] as string, context.principal) },
-        engine.lsn,
+      const tenantId = params['tenant'] as string;
+      const tenant = engine.getTenant(tenantId, context.principal);
+      return tenancyRead(engine, tenantId, context, { tenant }, tenant.epoch);
+    },
+  },
+  {
+    method: 'GET',
+    pattern: '/tenants/:tenant/roles',
+    mode: 'read',
+    handler: (engine, params, context) => {
+      checkQueryKeys(context.url, NO_QUERY_KEYS);
+      const tenantId = params['tenant'] as string;
+      const page = engine.listRoles(tenantId, context.principal);
+      return tenancyRead(engine, tenantId, context, { roles: page.roles }, page.epoch);
+    },
+  },
+  {
+    method: 'GET',
+    pattern: '/tenants/:tenant/roles/:roleId',
+    mode: 'read',
+    handler: (engine, params, context) => {
+      checkQueryKeys(context.url, NO_QUERY_KEYS);
+      const tenantId = params['tenant'] as string;
+      const page = engine.getRole(tenantId, params['roleId'], context.principal);
+      return tenancyRead(engine, tenantId, context, { role: page.role }, page.epoch);
+    },
+  },
+  {
+    method: 'GET',
+    pattern: '/tenants/:tenant/quotas',
+    mode: 'read',
+    handler: (engine, params, context) => {
+      checkQueryKeys(context.url, NO_QUERY_KEYS);
+      const tenantId = params['tenant'] as string;
+      const page = engine.listQuotas(tenantId, context.principal);
+      return tenancyRead(engine, tenantId, context, { quotas: page.quotas }, page.epoch);
+    },
+  },
+  {
+    method: 'GET',
+    pattern: '/tenants/:tenant/audit',
+    mode: 'read',
+    handler: (engine, params, context) => {
+      checkQueryKeys(context.url, AUDIT_QUERY_KEYS);
+      const tenantId = params['tenant'] as string;
+      const page = engine.getAudit(tenantId, queryValue(context.url, 'writer'), context.principal);
+      return tenancyRead(
+        engine,
+        tenantId,
+        context,
+        { writer: page.writer, entries: page.entries },
+        page.epoch,
       );
     },
   },
@@ -747,6 +895,35 @@ const DEFINITIONS: readonly EngineRouteDefinition[] = [
     },
   },
   {
+    method: 'DELETE',
+    pattern: '/jobs/:jobId',
+    mode: 'write',
+    handler: (engine, params, context) => {
+      checkQueryKeys(context.url, NO_QUERY_KEYS);
+      return engine.cancelJob(params['jobId'] as string, context.tenant);
+    },
+  },
+  {
+    method: 'POST',
+    pattern: '/transactions',
+    mode: 'write',
+    handler: (engine, _params, context) => {
+      checkQueryKeys(context.url, NO_QUERY_KEYS);
+      const outcome = engine.transact(context.body, idemContext(context), context.tenant);
+      const results = {
+        state: outcome.result.state,
+        prepared: outcome.result.prepared,
+        entriesChanged: outcome.result.entriesChanged,
+      };
+      return {
+        outcome,
+        status: 200,
+        results,
+        readBarrier: 'READ_INDEX',
+      };
+    },
+  },
+  {
     method: 'POST',
     pattern: '/tenants',
     mode: 'write',
@@ -754,9 +931,10 @@ const DEFINITIONS: readonly EngineRouteDefinition[] = [
       checkQueryKeys(context.url, NO_QUERY_KEYS);
       const outcome = engine.createTenant(context.body, context.principal, idemContext(context));
       const tenantId = (outcome.results['tenant'] as { tenantId: string }).tenantId;
-      return writeOutcome(outcome, 201, outcome.results, {
-        location: `${context.basePath}/tenants/${tenantId}`,
-      });
+      return {
+        ...tenancyWrite(context, tenantId, outcome, 201),
+        headers: { location: `${context.basePath}/tenants/${tenantId}` },
+      };
     },
   },
   {
@@ -765,13 +943,164 @@ const DEFINITIONS: readonly EngineRouteDefinition[] = [
     mode: 'write',
     handler: (engine, params, context) => {
       checkQueryKeys(context.url, NO_QUERY_KEYS);
+      const tenantId = params['tenant'] as string;
       const outcome = engine.patchTenant(
-        params['tenant'] as string,
+        tenantId,
         context.body,
         context.principal,
         idemContext(context),
       );
-      return writeOutcome(outcome, 200, outcome.results);
+      return tenancyWrite(context, tenantId, outcome);
+    },
+  },
+  {
+    method: 'PUT',
+    pattern: '/tenants/:tenant/admins/:principal',
+    mode: 'write',
+    handler: (engine, params, context) => {
+      checkQueryKeys(context.url, NO_QUERY_KEYS);
+      const tenantId = params['tenant'] as string;
+      const outcome = engine.bindTenantAdmin(
+        tenantId,
+        params['principal'] as string,
+        context.principal,
+        idemContext(context),
+      );
+      return tenancyWrite(context, tenantId, outcome);
+    },
+  },
+  {
+    method: 'DELETE',
+    pattern: '/tenants/:tenant/admins/:principal',
+    mode: 'write',
+    handler: (engine, params, context) => {
+      checkQueryKeys(context.url, NO_QUERY_KEYS);
+      const tenantId = params['tenant'] as string;
+      const outcome = engine.unbindTenantAdmin(
+        tenantId,
+        params['principal'] as string,
+        context.principal,
+        idemContext(context),
+      );
+      return tenancyWrite(context, tenantId, outcome);
+    },
+  },
+  {
+    method: 'PUT',
+    pattern: '/tenants/:tenant/roles/:roleId',
+    mode: 'write',
+    handler: (engine, params, context) => {
+      checkQueryKeys(context.url, NO_QUERY_KEYS);
+      const tenantId = params['tenant'] as string;
+      const outcome = engine.putRole(
+        tenantId,
+        params['roleId'] as string,
+        context.body,
+        context.principal,
+        idemContext(context),
+      );
+      return tenancyWrite(context, tenantId, outcome);
+    },
+  },
+  {
+    method: 'DELETE',
+    pattern: '/tenants/:tenant/roles/:roleId',
+    mode: 'write',
+    handler: (engine, params, context) => {
+      checkQueryKeys(context.url, NO_QUERY_KEYS);
+      const tenantId = params['tenant'] as string;
+      const outcome = engine.deleteRole(
+        tenantId,
+        params['roleId'] as string,
+        context.principal,
+        idemContext(context),
+      );
+      return tenancyWrite(context, tenantId, outcome);
+    },
+  },
+  {
+    method: 'PUT',
+    pattern: '/tenants/:tenant/bindings/:principal/:roleId',
+    mode: 'write',
+    handler: (engine, params, context) => {
+      checkQueryKeys(context.url, NO_QUERY_KEYS);
+      const tenantId = params['tenant'] as string;
+      const outcome = engine.putBinding(
+        tenantId,
+        params['principal'] as string,
+        params['roleId'] as string,
+        context.body,
+        context.principal,
+        idemContext(context),
+      );
+      return tenancyWrite(context, tenantId, outcome);
+    },
+  },
+  {
+    method: 'DELETE',
+    pattern: '/tenants/:tenant/bindings/:principal/:roleId',
+    mode: 'write',
+    handler: (engine, params, context) => {
+      checkQueryKeys(context.url, BINDING_DELETE_QUERY_KEYS);
+      const tenantId = params['tenant'] as string;
+      const outcome = engine.deleteBinding(
+        tenantId,
+        params['principal'] as string,
+        params['roleId'] as string,
+        queryValue(context.url, 'bindingId'),
+        context.principal,
+        idemContext(context),
+      );
+      return tenancyWrite(context, tenantId, outcome);
+    },
+  },
+  {
+    method: 'PUT',
+    pattern: '/tenants/:tenant/quotas/:scope',
+    mode: 'write',
+    handler: (engine, params, context) => {
+      checkQueryKeys(context.url, NO_QUERY_KEYS);
+      const tenantId = params['tenant'] as string;
+      const outcome = engine.putQuota(
+        tenantId,
+        params['scope'] as string,
+        context.body,
+        context.principal,
+        idemContext(context),
+      );
+      return tenancyWrite(context, tenantId, outcome);
+    },
+  },
+  {
+    method: 'POST',
+    pattern: '/tenants/:tenant/support-grants',
+    mode: 'write',
+    handler: (engine, params, context) => {
+      checkQueryKeys(context.url, NO_QUERY_KEYS);
+      const tenantId = params['tenant'] as string;
+      const outcome = engine.createSupportGrant(
+        tenantId,
+        context.body,
+        context.principal,
+        idemContext(context),
+      );
+      return tenancyWrite(context, tenantId, outcome);
+    },
+  },
+  {
+    method: 'DELETE',
+    pattern: '/tenants/:tenant/support-grants/:grantId',
+    mode: 'write',
+    handler: (engine, params, context) => {
+      checkQueryKeys(context.url, NO_QUERY_KEYS);
+      const tenantId = params['tenant'] as string;
+      const outcome = engine.revokeSupportGrant(
+        tenantId,
+        params['grantId'] as string,
+        context.principal,
+        idemContext(context),
+      );
+      return tenancyWrite(context, tenantId, outcome);
     },
   },
 ];
@@ -897,11 +1226,15 @@ export async function executeEngineRoute(
     options.timeoutMs,
   );
   const written = produced as unknown as EngineWriteOutcome;
+  const meta = written.finalize === undefined ? {} : written.finalize(group.resourceEngine());
   return {
     status: written.status,
     results: written.results,
     applied: committed.lsn,
     duplicate: committed.duplicate,
     ...(written.headers === undefined ? {} : { headers: written.headers }),
+    ...(written.readBarrier === undefined ? {} : { readBarrier: written.readBarrier }),
+    ...(meta.via === undefined ? {} : { via: meta.via }),
+    ...(meta.extraChecks === undefined ? {} : { extraChecks: meta.extraChecks }),
   };
 }

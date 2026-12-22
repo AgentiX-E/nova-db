@@ -400,6 +400,39 @@ npm-installed `@agentix-e/db-federation@3.0.0` HLC primitives:
   percent; `engine-gateway.ts` at 100 percent in all four), lint clean across 148 modules,
   and the documentation gate. Cost is CNY 0.
 
+## D-N8j corrections (cluster engine queries, transactions and tenancy administration)
+
+- **Remaining engine routes exposed.** The table-driven gateway
+  (`packages/cluster/src/engine-gateway.ts`) now registers 41 routes (19 reads and 22
+  writes): `POST /queries` (local SQL, Cypher and SPARQL evaluation on the applied replica
+  under the `novadb.query:execute` data-plane operation), `POST /barriers` (consistency
+  level validation returning the read-proof barrier result), `POST /transactions`
+  (single-group atomic multi-operation commits with idempotency and `READ_INDEX` barrier),
+  `DELETE /jobs/:jobId` (job cancellation errors mirror the single node) and the complete
+  tenancy administration surface: `GET /tenants/:tenant/roles`,
+  `GET /tenants/:tenant/roles/:roleId`, `GET /tenants/:tenant/quotas`,
+  `GET /tenants/:tenant/audit`, `PUT`/`DELETE /tenants/:tenant/admins/:principal`,
+  `PUT`/`DELETE /tenants/:tenant/roles/:roleId`,
+  `PUT`/`DELETE /tenants/:tenant/bindings/:principal/:roleId` (optional `bindingId` query),
+  `PUT /tenants/:tenant/quotas/:scope`,
+  `POST /tenants/:tenant/support-grants` and
+  `DELETE /tenants/:tenant/support-grants/:grantId`.
+- **Tenancy envelope parity.** `EngineForwardReply` and `ClusterReply` now carry optional
+  `via` and `extraChecks` fields. Tenancy reads and writes return `via: tenancy` plus
+  `tenant`, `epoch`, `authorizedBy` and `chain` (`engine.auditHead(tenantId)`) checks;
+  write-side checks are finalised against the applied replica engine after the shared-log
+  commit, and tenancy reads report the tenant governance epoch as `applied`. Transaction
+  replies preserve `readBarrier: READ_INDEX` and duplicate flags across the forwarding hop.
+- **Evidence.** `packages/cluster/test/engine-gateway.test.ts` adds a full single-node HTTP
+  matrix for queries, barriers, transactions, job cancellation and all tenancy
+  administration routes (idempotent duplicates, validation failures, query-key rejection,
+  reserved roles, binding revocation by `bindingId`, quota ceilings, audit writer escape,
+  support grant revocation and tenant data-plane refusal), and extends the three-node real
+  TCP test with follower-forwarded queries, tenant creation, role definition and audit
+  reads. Verified by 407 real tests, 64 source files at or above 95 percent in all four
+  coverage dimensions (52 at 100 percent; `engine-gateway.ts` at 100 percent in all four),
+  lint clean across 148 modules, and the documentation gate. Cost is CNY 0.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -412,7 +445,9 @@ npm-installed `@agentix-e/db-federation@3.0.0` HLC primitives:
    `@agentix-e/novadb-node`: engine records travel through the group Raft log, snapshots and
    replica digest alongside KV commands. Exposing the cluster HTTP gateway routes for those
    engine surfaces is tracked in the P1 protocol-surface item below, not as a commit-chain
-   gap; D-N8i now closes the core table, item, view, job, manifest and tenant HTTP routes.
+   gap; D-N8i closed the core table, item, view, job, manifest and tenant HTTP routes and
+   D-N8j closes queries, read barriers, transactions, job cancellation and the tenancy
+   administration routes.
 3. **P0 federation contract replacement — DONE (D-N8d, D-N8e, D-N8f and D-N8g).**
    Symmetric `active-active`/`primary-standby` topologies, HLC stamps and restorable HLC
    clock, immutable reference envelopes, dual deduplication on `(origin, group, lsn)`
@@ -426,11 +461,10 @@ npm-installed `@agentix-e/db-federation@3.0.0` HLC primitives:
 4. **P1 transport and topology evidence.** Cluster consensus transport mTLS (federation mTLS
    is DONE in D-N8f), long-running public nemesis/Jepsen-style partition-heal reports and
    cross-DC latency/throughput measurements per the evaluation protocol.
-5. **P1 remaining protocol surfaces.** Cluster HTTP engine routes for queries,
-   transactions and tenancy administration (roles, bindings, quotas, audit, support grants)
-   are still open after D-N8i. Cross-group atomic coordinator, OWL 2 DL offline
+5. **P1 remaining protocol surfaces.** Cross-group atomic coordinator, OWL 2 DL offline
    classification and frozen entailment sets, remaining PostgreSQL wire features and the
-   remaining extension surfaces listed in the README status table are also open.
+   remaining extension surfaces listed in the README status table are still open; the
+   cluster engine HTTP routes were completed by D-N8i and D-N8j.
 
 ## Rules for future iterations
 

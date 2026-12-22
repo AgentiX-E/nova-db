@@ -109,6 +109,8 @@ export interface EngineForwardReply {
   readonly duplicate?: boolean;
   readonly headers?: Readonly<Record<string, string>>;
   readonly readBarrier?: string;
+  readonly via?: string;
+  readonly extraChecks?: Readonly<Record<string, unknown>>;
 }
 
 export interface ForwardEngineMessage {

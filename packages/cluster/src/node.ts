@@ -127,6 +127,8 @@ interface ClusterReply {
   readonly duplicate?: boolean;
   readonly headers?: Readonly<Record<string, string>>;
   readonly readBarrier?: string;
+  readonly via?: string;
+  readonly extraChecks?: Readonly<Record<string, unknown>>;
   readonly shutdown?: boolean;
 }
 
@@ -883,6 +885,8 @@ export class ClusterNode {
       idempotentDuplicate: reply.duplicate ?? false,
       capabilities: this.#capabilities,
       ...(reply.readBarrier === undefined ? {} : { readBarrier: reply.readBarrier }),
+      ...(reply.via === undefined ? {} : { via: reply.via }),
+      ...(reply.extraChecks === undefined ? {} : { extraChecks: reply.extraChecks }),
     });
     const payload = Buffer.from(JSON.stringify(body), 'utf8');
     res.writeHead(reply.status, {
