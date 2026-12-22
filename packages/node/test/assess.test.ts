@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseUserConfig } from '../src/config.ts';
 import { createNovaServer, type NovaServer } from '../src/http/server.ts';
-import { RDF_TYPE_IRI, parseNTriples, type RdfTriple } from '@agentix-e/novadb-core-ontology';
+import { RDF_TYPE_IRI, parseNTriples, type RdfTriple } from '../src/ontology/index.ts';
 import {
   ASSESS_PROFILES,
   DEFAULT_REASONING_PROFILE,
@@ -21,7 +21,7 @@ import {
   resolveAssessmentProfile,
   type AssessmentInput,
   type AssessmentResult,
-} from '@agentix-e/novadb-core-ontology';
+} from '../src/ontology/index.ts';
 
 const RDF = RDF_NAMESPACE;
 const RDFS = RDFS_NAMESPACE;

@@ -213,15 +213,6 @@ importers:
         specifier: workspace:*
         version: link:../specs
 
-  packages/core/ontology:
-    dependencies:
-      '@agentix-e/db-node':
-        specifier: 3.0.0
-        version: 3.0.0
-      '@agentix-e/novadb-specs':
-        specifier: workspace:*
-        version: link:../../specs
-
   packages/federation:
     dependencies:
       '@agentix-e/db-federation':
@@ -254,9 +245,6 @@ importers:
       '@agentix-e/nl2charts-spec':
         specifier: 1.0.0
         version: 1.0.0
-      '@agentix-e/novadb-core-ontology':
-        specifier: workspace:*
-        version: link:../core/ontology
       '@agentix-e/novadb-specs':
         specifier: workspace:*
         version: link:../specs

@@ -21,9 +21,9 @@ import {
   serializeTriple,
   termEquals,
   termToJson,
-} from '@agentix-e/novadb-core-ontology';
+} from '../src/ontology/index.ts';
 import { crc32 } from '../src/store/wal.ts';
-import { SPARQL_MAX_PATH_NODES, evaluateSparql } from '@agentix-e/novadb-core-ontology';
+import { SPARQL_MAX_PATH_NODES, evaluateSparql } from '../src/ontology/index.ts';
 
 interface TestServer {
   base: string;

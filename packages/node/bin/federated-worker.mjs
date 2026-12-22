@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline';
-import { parseTurtle } from '../src/semantics/turtle.ts';
-import { evaluateSparql } from '../src/algebra/sparql.ts';
-import { evaluateAssessment } from '../src/reasoning/reasoning.ts';
+import {
+  SERVICE_FEDERATION_HEADER,
+  SERVICE_QUOTA_WINDOW_MS,
+  ServiceFederationClient,
+  normalizeServiceEndpoint,
+} from '../src/ontology/federation/federation.ts';
 
-const WORKER = 'ontology-worker';
-const CAPABILITY = 'ontology';
+const WORKER = 'federated-worker';
+const CAPABILITY = 'federatedService';
 
 function errorPayload(error) {
   if (error instanceof Error && typeof error.code === 'string') {
@@ -41,41 +44,40 @@ function requireRecord(value, label) {
   return value;
 }
 
-function requireArray(value, label) {
-  if (!Array.isArray(value)) invalid(`${label} must be an array`);
-  return value;
-}
-
 function requireString(value, label) {
   if (typeof value !== 'string') invalid(`${label} must be a string`);
   return value;
 }
 
-function run(request) {
+function serializeSlice(slice) {
+  if (!slice.ok) return { ok: false, error: slice.error };
+  return {
+    ok: true,
+    bindings: slice.bindings.map((binding) => [...binding.entries()]),
+    anchor: slice.anchor,
+  };
+}
+
+async function run(request) {
   const op = requireString(request.op, 'op');
   const args = request.args === undefined ? {} : requireRecord(request.args, 'args');
-  if (op === 'ping') return { worker: WORKER, capability: CAPABILITY };
-  if (op === 'parse-turtle') {
-    return { triples: parseTurtle(requireString(args.content, 'args.content')) };
+  if (op === 'ping') {
+    return {
+      worker: WORKER,
+      capability: CAPABILITY,
+      header: SERVICE_FEDERATION_HEADER,
+      quotaWindowMs: SERVICE_QUOTA_WINDOW_MS,
+    };
   }
-  if (op === 'evaluate-sparql') {
-    const text = requireString(args.text, 'args.text');
-    const triples = requireArray(args.triples, 'args.triples');
-    const maxPathSteps = typeof args.maxPathSteps === 'number' ? args.maxPathSteps : 1024;
-    if (!Number.isInteger(maxPathSteps) || maxPathSteps < 1) {
-      invalid('args.maxPathSteps must be a positive integer');
-    }
-    return evaluateSparql(text, triples, { maxPathSteps });
+  if (op === 'normalize-service-endpoint') {
+    return { endpoint: normalizeServiceEndpoint(requireString(args.iri, 'args.iri')) };
   }
-  if (op === 'evaluate-assessment') {
-    const ruleSetId = requireString(args.ruleSetId, 'args.ruleSetId');
-    const profile = requireString(args.profile, 'args.profile');
-    const triples = requireArray(args.triples, 'args.triples');
-    const assertions = requireArray(args.assertions, 'args.assertions');
-    const input = { ruleSetId, profile, triples, assertions };
-    if (typeof args.shapeId === 'string') input.shapeId = args.shapeId;
-    if (args.limits !== undefined) input.limits = requireRecord(args.limits, 'args.limits');
-    return evaluateAssessment(input);
+  if (op === 'fetch-sparql') {
+    const config = requireRecord(args.config, 'args.config');
+    if (!Array.isArray(args.requests)) invalid('args.requests must be an array');
+    const client = new ServiceFederationClient(config);
+    const slices = await client.fetchAll(args.requests, args.localWatermark);
+    return { slices: [...slices.entries()].map(([key, slice]) => [key, serializeSlice(slice)]) };
   }
   invalid(`unknown op ${op}`);
 }
@@ -106,10 +108,10 @@ lines.on('line', (line) => {
     return;
   }
   const id = typeof request === 'object' && request !== null && 'id' in request ? request.id : null;
-  try {
-    const record = requireRecord(request, 'request');
-    respond({ id, ok: true, result: run(record) });
-  } catch (error) {
-    respond({ id, ok: false, error: errorPayload(error) });
-  }
+  Promise.resolve()
+    .then(() => run(requireRecord(request, 'request')))
+    .then(
+      (result) => respond({ id, ok: true, result }),
+      (error) => respond({ id, ok: false, error: errorPayload(error) }),
+    );
 });

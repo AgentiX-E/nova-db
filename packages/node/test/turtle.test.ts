@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import { parseUserConfig } from '../src/config.ts';
 import { NovaError } from '../src/errors.ts';
 import { createNovaServer, type NovaServer } from '../src/http/server.ts';
-import { RDF_TYPE_IRI, XSD_NAMESPACE, serializeTerm } from '@agentix-e/novadb-core-ontology';
-import { parseTurtle } from '@agentix-e/novadb-core-ontology';
+import { RDF_TYPE_IRI, XSD_NAMESPACE, serializeTerm } from '../src/ontology/index.ts';
+import { parseTurtle } from '../src/ontology/index.ts';
 
 function terms(lines: readonly string[]): string[] {
   return parseTurtle(lines.join('\n')).map(

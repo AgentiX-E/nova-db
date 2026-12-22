@@ -1,14 +1,14 @@
 import type { JsonValue, OntologyRecord, QueryResponse, StoredItem } from '@agentix-e/novadb-specs';
 import { isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
-import { parseNTriples, type RdfTriple } from '@agentix-e/novadb-core-ontology';
+import { parseNTriples, type RdfTriple } from '../ontology/index.ts';
 import {
   ASSESS_PROFILES,
   DEFAULT_REASONING_PROFILE,
   evaluateAssessment,
   resolveAssessmentProfile,
   type AssessProfile,
-} from '@agentix-e/novadb-core-ontology';
+} from '../ontology/index.ts';
 import {
   FEDERATED_INSTANT_BOUNDARY,
   SERVICE_SILENT_BOUNDARY,
@@ -17,7 +17,7 @@ import {
   SPARQL_ALGEBRA_COVERAGE,
   type SparqlRemoteSlice,
   type SparqlServiceRequest,
-} from '@agentix-e/novadb-core-ontology';
+} from '../ontology/index.ts';
 import { assertJsonValue } from './tenancy.ts';
 
 export const ALGEBRA_COVERAGE: readonly string[] = SPARQL_ALGEBRA_COVERAGE;

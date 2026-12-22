@@ -1,4 +1,4 @@
-import { NovaError } from './support/errors.ts';
+import { NovaError } from '../errors.ts';
 
 /** Capability bit that enables the deterministic ontology worker process. */
 export const ONTOLOGY_CAPABILITY = 'ontology';

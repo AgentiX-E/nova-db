@@ -6,8 +6,8 @@ import { createInterface } from 'node:readline';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
-import { planOntologySpawns, isCoreOntologyCapability } from '../src/register.ts';
-import { NovaError } from '../src/support/errors.ts';
+import { planOntologySpawns, isCoreOntologyCapability } from '../src/ontology/register.ts';
+import { NovaError } from '../src/errors.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pkgRoot = resolve(here, '..');
@@ -232,7 +232,7 @@ test('the two worker bins keep runtime import graphs disjoint', () => {
   const pkg = JSON.parse(readFileSync(join(pkgRoot, 'package.json'), 'utf8')) as {
     bin: Record<string, string>;
   };
-  assert.deepEqual(Object.keys(pkg.bin).sort(), ['federated-worker', 'ontology-worker']);
+  assert.deepEqual(Object.keys(pkg.bin).sort(), ['federated-worker', 'novadb', 'ontology-worker']);
 
   function runtimeImports(file: string): string[] {
     const source = readFileSync(file, 'utf8')
@@ -264,11 +264,11 @@ test('the two worker bins keep runtime import graphs disjoint', () => {
   const ontologyGraph = graph(join(pkgRoot, 'bin', 'ontology-worker.mjs'));
   const federatedGraph = graph(join(pkgRoot, 'bin', 'federated-worker.mjs'));
   for (const file of ontologyGraph) {
-    assert.equal(file.includes(`${join('src', 'federation')}${'/'}`), false, `ontology-worker loads ${file}`);
+    assert.equal(file.includes(`${join('src', 'ontology', 'federation')}${'/'}`), false, `ontology-worker loads ${file}`);
   }
   for (const file of federatedGraph) {
-    assert.equal(file.includes(`${join('src', 'algebra')}${'/'}`), false, `federated-worker loads ${file}`);
-    assert.equal(file.includes(`${join('src', 'semantics')}${'/'}`), false, `federated-worker loads ${file}`);
+    assert.equal(file.includes(`${join('src', 'ontology', 'algebra')}${'/'}`), false, `federated-worker loads ${file}`);
+    assert.equal(file.includes(`${join('src', 'ontology', 'semantics')}${'/'}`), false, `federated-worker loads ${file}`);
   }
   assert.ok(ontologyGraph.size > 2);
   assert.ok(federatedGraph.size >= 2);

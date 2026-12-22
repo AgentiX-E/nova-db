@@ -1,14 +1,14 @@
 import type { QueryWatermark } from '@agentix-e/novadb-specs';
 import type { Engine } from '../store/engine.ts';
 import type { QueryExecution } from '../store/query.ts';
-import type { ServiceFederationClient } from '@agentix-e/novadb-core-ontology';
+import type { ServiceFederationClient } from '../ontology/index.ts';
 
 export {
   SERVICE_FEDERATION_HEADER,
   SERVICE_QUOTA_WINDOW_MS,
   ServiceFederationClient,
   normalizeServiceEndpoint,
-} from '@agentix-e/novadb-core-ontology';
+} from '../ontology/index.ts';
 
 /**
  * Execute a query request, prefetching frozen SERVICE slices when the request

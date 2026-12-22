@@ -1,5 +1,5 @@
 import type { JsonValue, QueryAnchor } from '@agentix-e/novadb-specs';
-import { NovaError, type NovaErrorCode } from '../support/errors.ts';
+import { NovaError, type NovaErrorCode } from '../../errors.ts';
 import {
   RDF_TYPE_IRI,
   XSD_NAMESPACE,

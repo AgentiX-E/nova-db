@@ -5,5 +5,4 @@ export * from './algebra/sparql.ts';
 export * from './shacl/shacl.ts';
 export * from './federation/federation.ts';
 export * from './register.ts';
-export * from './support/errors.ts';
 export * from './support/rdf-index.ts';

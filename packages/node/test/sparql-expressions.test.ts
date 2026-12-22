@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import { parseUserConfig } from '../src/config.ts';
 import { NovaError } from '../src/errors.ts';
 import { createNovaServer } from '../src/http/server.ts';
-import { parseNTriples } from '@agentix-e/novadb-core-ontology';
-import { evaluateSparql, type SparqlEvaluation } from '@agentix-e/novadb-core-ontology';
+import { parseNTriples } from '../src/ontology/index.ts';
+import { evaluateSparql, type SparqlEvaluation } from '../src/ontology/index.ts';
 
 const XSD = 'http://www.w3.org/2001/XMLSchema#';
 

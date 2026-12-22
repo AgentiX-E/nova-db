@@ -352,7 +352,7 @@ connection after the fatal response. Every rejection reports `engineWriteDelta =
 
 Workbench is a read-only presentation projection over the same query kernel, not a second
 write path. The frozen package layout places this surface in the separate
-`@agentix-e/novadb-extension-workbench` package (D-N8k); until that migration is complete the
+`@agentix-e/novadb-extension-workbench` package (D-N8l); until that migration is complete the
 implementation remains in `packages/node/src/workbench` and `packages/node/ui/workbench` as a
 recorded layout deviation, and the gateway routes stay registered on the node gateway. `POST /workbench/charts/compile` accepts exactly one of a read-only `query`
 request or a cached `rowsRef`, refuses statement-shaped input keys before execution, and
@@ -428,7 +428,7 @@ and a layout form backed by `GET /workbench/layouts/{layoutId}`.
 The product-facing AI plane is a set of adapter subsystems over
 the same HTTP gateway and tenancy gate, not a second data path. The frozen package layout
 places it in the separate `@agentix-e/novadb-extension-ai` package with five capability flags
-and no runtime dependencies (D-N8k); the current code still lives in `packages/node/src/ai` as
+and no runtime dependencies (D-N8l); the current code still lives in `packages/node/src/ai` as
 a recorded layout deviation. Calls never write to the
 commit log; the per-tenant usage counters, the LRU embedding cache and runtime provider
 registrations are held in process memory and persisted to an atomic `ai-state.json` state
@@ -475,27 +475,28 @@ validated restoration on restart.
 
 ### 3.9 Kernel ontology projection
 
-The ontology projection is split from the node gateway into its own package,
-`@agentix-e/novadb-core-ontology` (`packages/core/ontology`), so the deterministic evaluation
-domain and the federation I/O domain can be spawned independently. The package contains the
-semantics layer (Turtle 1.1 and N-Triples parsing, canonical ontology terms), the algebra layer
-(SPARQL 1.1 parsing and evaluation), the reasoning layer (RDFS/OWL-RL/OWL-EL closure and
-assessment), SHACL-style closed shapes, the `SERVICE` federation client and the 22-code
-ontology error catalogue.
+The ontology projection is a node-local module under `packages/node/src/ontology`, owned by
+`@agentix-e/novadb-node` (D-N8l), so the deterministic evaluation domain and the federation
+I/O domain can still be spawned as independent processes. The module contains the semantics
+layer (Turtle 1.1 and N-Triples parsing, canonical ontology terms), the algebra layer (SPARQL
+1.1 parsing and evaluation), the reasoning layer (RDFS/OWL-RL/OWL-EL closure and assessment),
+SHACL-style closed shapes, shared RDF indexing, the `SERVICE` federation client and the
+`register` closed capability set. Errors use the single node catalogue in `src/errors.ts`.
 
-Two JSON-Lines stdio workers are exported. `bin/ontology-worker.mjs` is spawned for the closed
-capability `ontology` and serves deterministic evaluation (`ping`, `parse-turtle`,
-`evaluate-sparql` with a default 1024-step path budget, `evaluate-assessment`); it never
-imports `src/federation/`. `bin/federated-worker.mjs` is spawned for `federatedService` and
-serves federation I/O (`ping`, `normalize-service-endpoint`, `fetch-sparql` through a real
-`ServiceFederationClient`); it never imports `src/algebra/` or `src/semantics/`.
-`planOntologySpawns` validates the closed capability set, rejects unknown capabilities with
-`E_VALIDATION_FAILED` and returns `{capability, worker, entry}` records. The node gateway
-keeps thin adapters over the package and re-exports the federation client types; because the
-node `NovaError` performs structural recognition in `Symbol.hasInstance`, errors raised in the
-core package are still mapped to their catalogue HTTP status. The package has no dependency on
-`novadb-node`, `novadb-cluster` or `novadb-federation`, and the two worker import graphs are
-asserted disjoint by tests.
+Two JSON-Lines stdio workers are exported from `packages/node/bin` alongside the `novadb` CLI.
+`bin/ontology-worker.mjs` is spawned for the closed capability `ontology` and serves
+deterministic evaluation (`ping`, `parse-turtle`, `evaluate-sparql` with a default 1024-step
+path budget, `evaluate-assessment`); it never imports `src/ontology/federation/`.
+`bin/federated-worker.mjs` is spawned for `federatedService` and serves federation I/O
+(`ping`, `normalize-service-endpoint`, `fetch-sparql` through a real
+`ServiceFederationClient`); it never imports `src/ontology/algebra/` or
+`src/ontology/semantics/`. `planOntologySpawns` validates the closed capability set, rejects
+unknown capabilities with `E_VALIDATION_FAILED` and returns `{capability, worker, entry}`
+records. The node gateway keeps thin adapters over the module and re-exports the federation
+client types. Ontology modules only import inside `src/ontology` or `src/errors.ts`, the two
+worker import graphs are asserted disjoint by tests, and `scripts/layout-gate.mjs` enforces
+the module directories, the three node bins and the absence of a separate `packages/core`
+package.
 
 ## 4. Data model
 

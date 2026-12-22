@@ -5,7 +5,7 @@ import type {
   QueryWatermark,
   ServiceFederationConfig,
 } from '@agentix-e/novadb-specs';
-import type { NovaErrorCode } from '../support/errors.ts';
+import type { NovaErrorCode } from '../../errors.ts';
 import type { RdfTerm } from '../semantics/ontology.ts';
 import type { SparqlRemoteSlice, SparqlServiceRequest } from '../algebra/sparql.ts';
 

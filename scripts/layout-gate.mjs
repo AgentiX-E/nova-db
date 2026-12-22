@@ -53,9 +53,9 @@ function importGraph(entry) {
 }
 
 // 1. Documented package inventory (source: nova-db-docs package directory tree).
+// The kernel ontology projection is a node-local module, not a delivery package.
 const documented = {
   'packages/specs': '@agentix-e/novadb-specs',
-  'packages/core/ontology': '@agentix-e/novadb-core-ontology',
   'packages/node': '@agentix-e/novadb-node',
   'packages/cluster': '@agentix-e/novadb-cluster',
   'packages/federation': '@agentix-e/novadb-federation',
@@ -70,24 +70,41 @@ for (const [dir, name] of Object.entries(documented)) {
   if (pkg.name !== name) fail(`${dir} must be named ${name}, found ${pkg.name}`);
 }
 
-// 2. Core ontology projection: exactly two bins and documented isolation.
-const ontologyManifest = 'packages/core/ontology/package.json';
-if (existsSync(join(ROOT, ontologyManifest))) {
-  const pkg = readJson(ontologyManifest);
+// 2. Kernel ontology projection: node-local module with two capability bins.
+const NODE_DIR = join(ROOT, 'packages/node');
+const ONTOLOGY_SRC = join(NODE_DIR, 'src', 'ontology');
+if (existsSync(join(ROOT, 'packages/core'))) {
+  fail('packages/core must not exist: the kernel ontology projection is a node-local module');
+}
+if (existsSync(join(NODE_DIR, 'package.json'))) {
+  const pkg = readJson('packages/node/package.json');
   const bins = Object.keys(pkg.bin ?? {}).sort();
-  if (JSON.stringify(bins) !== JSON.stringify(['federated-worker', 'ontology-worker'])) {
-    fail(`core/ontology must export exactly ontology-worker and federated-worker bins, found ${bins.join(',')}`);
+  if (JSON.stringify(bins) !== JSON.stringify(['federated-worker', 'novadb', 'ontology-worker'])) {
+    fail(`node must export novadb, ontology-worker and federated-worker bins, found ${bins.join(',')}`);
   }
-  for (const [bin, target] of Object.entries(pkg.bin ?? {})) {
-    if (!existsSync(join(ROOT, 'packages/core/ontology', target))) {
-      fail(`core/ontology bin ${bin} points to a missing file ${target}`);
+  for (const bin of ['ontology-worker', 'federated-worker']) {
+    const target = pkg.bin?.[bin];
+    if (typeof target !== 'string' || !existsSync(join(NODE_DIR, target))) {
+      fail(`node bin ${bin} points to a missing file ${String(target)}`);
     }
   }
-  const ontologyWorker = join(ROOT, 'packages/core/ontology/bin/ontology-worker.mjs');
-  const federatedWorker = join(ROOT, 'packages/core/ontology/bin/federated-worker.mjs');
+  if (!existsSync(join(NODE_DIR, 'bin', 'novadb.ts'))) {
+    fail('node bin novadb source packages/node/bin/novadb.ts is missing');
+  }
+  if ('@agentix-e/novadb-core-ontology' in (pkg.dependencies ?? {})) {
+    fail('node must not depend on @agentix-e/novadb-core-ontology');
+  }
+  if (existsSync(join(NODE_DIR, 'package.json'))) {
+    const workspace = readFileSync(join(ROOT, 'pnpm-workspace.yaml'), 'utf8');
+    if (workspace.includes('packages/core/*')) {
+      fail('pnpm-workspace.yaml must not list packages/core/*');
+    }
+  }
+  const ontologyWorker = join(NODE_DIR, 'bin', 'ontology-worker.mjs');
+  const federatedWorker = join(NODE_DIR, 'bin', 'federated-worker.mjs');
   if (existsSync(ontologyWorker)) {
     for (const file of importGraph(ontologyWorker)) {
-      if (file.includes(`${join('src', 'federation')}${'/'}`)) {
+      if (file.includes(`${join('src', 'ontology', 'federation')}${'/'}`)) {
         fail(`ontology-worker must not load federation modules: ${file}`);
       }
     }
@@ -95,27 +112,34 @@ if (existsSync(join(ROOT, ontologyManifest))) {
   if (existsSync(federatedWorker)) {
     for (const file of importGraph(federatedWorker)) {
       if (
-        file.includes(`${join('src', 'algebra')}/`) ||
-        file.includes(`${join('src', 'semantics')}/`)
+        file.includes(`${join('src', 'ontology', 'algebra')}${'/'}`) ||
+        file.includes(`${join('src', 'ontology', 'semantics')}${'/'}`)
       ) {
         fail(`federated-worker must not load algebra or semantics modules: ${file}`);
       }
     }
   }
-  for (const file of walk(join(ROOT, 'packages/core/ontology/src'))) {
+  for (const file of walk(ONTOLOGY_SRC)) {
     for (const specifier of runtimeImports(file)) {
-      if (
-        specifier === '@agentix-e/novadb-node' ||
-        specifier === '@agentix-e/novadb-cluster' ||
-        specifier === '@agentix-e/novadb-federation'
-      ) {
-        fail(`core/ontology must not depend on upper layers: ${file} imports ${specifier}`);
+      if (!specifier.startsWith('.')) continue;
+      const target = resolve(file, '..', specifier);
+      const insideOntology = target === ONTOLOGY_SRC || target.startsWith(`${ONTOLOGY_SRC}${'/'}`);
+      const isErrors = target === join(NODE_DIR, 'src', 'errors.ts');
+      if (!insideOntology && !isErrors) {
+        fail(`ontology module must stay inside src/ontology or src/errors.ts: ${file} imports ${specifier}`);
+      }
+    }
+  }
+  for (const file of walk(join(NODE_DIR, 'src')).concat(walk(join(NODE_DIR, 'test')))) {
+    for (const specifier of runtimeImports(file)) {
+      if (specifier === '@agentix-e/novadb-core-ontology') {
+        fail(`stale core ontology package import: ${file}`);
       }
     }
   }
   for (const dir of ['algebra', 'semantics', 'reasoning', 'shacl', 'federation']) {
-    if (!existsSync(join(ROOT, 'packages/core/ontology/src', dir))) {
-      fail(`core/ontology is missing documented module directory src/${dir}`);
+    if (!existsSync(join(ONTOLOGY_SRC, dir))) {
+      fail(`node ontology projection is missing documented module directory src/ontology/${dir}`);
     }
   }
 }
@@ -140,8 +164,8 @@ const KNOWN_DEVIATIONS = [
   },
   {
     id: 'ontology-grounding-missing',
-    detail: 'packages/core/ontology/src/grounding is not implemented yet',
-    active: () => !existsSync(join(ROOT, 'packages/core/ontology/src/grounding')),
+    detail: 'packages/node/src/ontology/grounding is not implemented yet',
+    active: () => !existsSync(join(ROOT, 'packages/node/src/ontology/grounding')),
   },
 ];
 for (const deviation of KNOWN_DEVIATIONS) {

@@ -51,9 +51,9 @@ import {
   type QueryExecuteOptions,
   type QueryExecution,
 } from './query.ts';
-import type { SparqlServiceRequest } from '@agentix-e/novadb-core-ontology';
-import { ontologyDigest, parseNTriples, parseStoredTriples, serializeTriple, type RdfTriple } from '@agentix-e/novadb-core-ontology';
-import { parseTurtle } from '@agentix-e/novadb-core-ontology';
+import type { SparqlServiceRequest } from '../ontology/index.ts';
+import { ontologyDigest, parseNTriples, parseStoredTriples, serializeTriple, type RdfTriple } from '../ontology/index.ts';
+import { parseTurtle } from '../ontology/index.ts';
 import {
   DELEGABLE_OPERATIONS,
   RESERVED_ROLES,
