@@ -639,6 +639,74 @@ slices, reducing the layout gate ledger from two deviations to one.
   lint clean across 207 modules, the layout gate (11 documented packages, 0 known
   deviations) and the documentation gate. Cost is CNY 0.
 
+## D-N8p corrections (third-projection query, reasoning and document faces)
+
+`packages/node/src/ontology/projection` exposes the third projection's query, reasoning and
+document faces over committed ontology records, with an `ontology` startup block.
+
+- **Projection kernel.** `projection.ts` builds a tenant snapshot from `ONTOLOGY_LOAD`
+  records ordered by `ruleSetId` (epoch summed from committed closure epochs, canonical
+  asserted triples merged, shape ids sorted, document fingerprint and per-regime closure
+  digest chained through SHA-256), resolves the closed entailment set `none`/`rdfs`/`rl`,
+  fences a requested `epoch` (`409 E_ONTOLOGY_EPOCH_FENCED`, retryable, with the published
+  epoch in `context`), materialises `rdfs`/`rl` closures under `closure.maxIterations`
+  (stopping at budget with `reachedFixpoint: false`), evaluates SPARQL through the existing
+  algebra with mapped refusals (`422 E_ONTOLOGY_BAD_QUERY`), evaluates entailment,
+  validation and traversal reports, and constructs the class/property document view.
+- **HTTP surface.** Five routes are registered by the node composition root when
+  `ontology.projection.enabled` is true: `POST /v1/ontology/query`,
+  `POST /v1/ontology/reasoning/entail`, `POST /v1/ontology/reasoning/validate`,
+  `POST /v1/ontology/reasoning/traverse` and `GET /v1/ontology/documents/current`. Each
+  answers a five-key envelope with `barrier: "READ_YOUR_WRITES"`,
+  `explain.projection: "ontology"`, route-specific `checks` and `explain.face`. Body keys
+  are closed; unknown keys, malformed `epoch`, malformed `data` and invalid traversal input
+  answer `422 E_ONTOLOGY_BAD_QUERY`. The grounding routes are gated by the same switch, and
+  `dataPlaneOperation` stops mapping the five faces and the grounding routes when it is
+  false. `ontology.grounding.maxMentions` is now read from configuration (default 256) and
+  passed to mention grounding.
+- **Configuration and vocabulary.** `packages/specs/src/core/config.ts` declares
+  `OntologyProjectionConfig`, `OntologyGroundingConfig`, `OntologyMappingSyncConfig` and
+  `OntologyConfig`; the node parser validates the closed key sets, ranges and frozen values
+  (`epochFence: true`, `caseFold: true`, `autoPublish: false`). `TENANCY_VOCABULARY` gains
+  `novadb.ontology.document`, `novadb.ontology.projection`, `novadb.ontology.grounding`,
+  `novadb.ontology.binding` and `novadb.ai.provider`; the delegated operation set grows from
+  13 to 30 operations.
+- **Errors.** `NovaErrorCode` and `CATALOG` add `E_ONTOLOGY_EPOCH_FENCED` (409),
+  `E_ONTOLOGY_UNKNOWN_PROJECTION` (404), `E_MAPPING_BASE_MISMATCH` (412),
+  `E_MAPPING_TYPE_INCOMPATIBLE` (422), `E_LEARNING_DANGLING_REFERENCE` (422),
+  `E_LEARNING_DUPLICATE_ENTITY` (409) and `E_HITL_ILLEGAL_TRANSITION` (409). Only the first
+  is emitted by a live route; the rest are catalogued for the still-open mapping, learning
+  and HITL routes.
+- **Honest coverage.** `OWL2RL_IMPLEMENTED_RULES` lists the 17 rules the in-kernel
+  materialiser applies, `OWL2RL_FALSE_HEADED_IMPLEMENTED` the single false-headed rule,
+  and `OWL2RL_COVERAGE` reports 17/78 and 1/17 in every entailment and validation response;
+  complete RL coverage requires the Cortex `materializeRl` runtime, which is not published
+  to npm and therefore not linked.
+- **Defects found by tests.** The HTTP test initially expected `explain.operators` to list
+  `PROJECT` for a pure SELECT BGP; the evaluator emits `["BGP"]` for a plain BGP, and the
+  expectation was corrected rather than the reported operators. The document-view test
+  found that a literal object of `rdfs:domain` still contributes its subject to the property
+  set; the behaviour is intentional (a property is collected from any domain/range subject)
+  and the test now asserts the subject is present with `domain: null`. Traversal input
+  validation rejects a missing or non-string `start` and a negative or non-integer `hopCap`
+  with `422 E_ONTOLOGY_BAD_QUERY`.
+- **Gate.** `scripts/layout-gate.mjs` now also requires the `projection` module directory:
+  11 documented packages checked, 0 known deviations.
+- **Evidence.** New tests are `packages/node/test/projection.test.ts` (16 unit tests over
+  snapshot ordering and digests, the entailment set, epoch fencing, three regimes and
+  budget stop, inconsistency reporting, SPARQL query and error mapping, validation over the
+  closure, document views, traversal admissibility and census, invalid traversal input and
+  the coverage constants), `packages/node/test/projection-http.test.ts` (6 real HTTP server
+  tests over the five faces, epoch fencing, malformed bodies and read-only refusals,
+  inconsistency and budget-stop reporting, tenant authorization through real role bindings,
+  the disabled switch and the `maxMentions` wiring), plus two new cases in
+  `packages/node/test/config.test.ts` and the widened vocabulary assertion in
+  `packages/node/test/upstream.test.ts`. Verified by 490 real tests, 107 source files at or
+  above 95 percent in all four dimensions (94 at 100 percent; `projection.ts` lines,
+  statements and functions 100 percent, branches 96.96 percent), lint clean across 211
+  modules, the layout gate (11 documented packages, 0 known deviations) and the
+  documentation gate. Cost is CNY 0.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,

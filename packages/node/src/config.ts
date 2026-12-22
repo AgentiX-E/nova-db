@@ -14,6 +14,8 @@ import type {
   LinkChannelDeclaration,
   LinkChannelType,
   ListenConfig,
+  OntologyConfig,
+  OntologyEntailment,
   PgConfig,
   PgTlsConfig,
   PgUserRecord,
@@ -49,6 +51,7 @@ const TOP_LEVEL_KEYS = new Set([
   'embedding',
   'ai',
   'extensions',
+  'ontology',
 ]);
 const LLM_KEYS = new Set([
   'enabled',
@@ -96,6 +99,14 @@ const AI_AGENT_KEYS = new Set(['maxSteps', 'budgetChars']);
 const AI_USAGE_KEYS = new Set(['scope']);
 const AI_PERSISTENCE_KEYS = new Set(['enabled']);
 const EXTENSIONS_KEYS = new Set(['workbench', 'ai', 'monitor', 'aws', 'gcp', 'mqs', 'virtualization']);
+const ONTOLOGY_KEYS = new Set(['projection', 'grounding', 'mapping']);
+const ONTOLOGY_PROJECTION_KEYS = new Set(['enabled', 'entailment', 'epochFence', 'closure']);
+const ONTOLOGY_ENTAILMENT_KEYS = new Set(['default']);
+const ONTOLOGY_CLOSURE_KEYS = new Set(['maxIterations']);
+const ONTOLOGY_GROUNDING_KEYS = new Set(['maxMentions', 'caseFold']);
+const ONTOLOGY_MAPPING_KEYS = new Set(['sync']);
+const ONTOLOGY_MAPPING_SYNC_KEYS = new Set(['enabled', 'intervalMillis', 'autoPublish']);
+const ONTOLOGY_ENTAILMENTS: readonly OntologyEntailment[] = ['none', 'rdfs', 'rl'];
 const AI_PROVIDER_NAME = /^(?:noop|openai-compatible|x-[a-z][a-z0-9-]{0,31})$/;
 const EMBEDDING_PROVIDER_NAME = /^(?:noop|http|local-hash|x-[a-z][a-z0-9-]{0,31})$/;
 const API_KEY_REF = /^(?:env:\/\/)?[A-Za-z_][A-Za-z0-9_]*$/;
@@ -1007,6 +1018,111 @@ function parseExtensions(value: unknown): ExtensionsConfig {
   return Object.freeze({ workbench, ai, monitor, aws, gcp, mqs, virtualization });
 }
 
+/** Parse the third projection configuration; frozen items reject their unsafe values. */
+function parseOntology(value: unknown): OntologyConfig {
+  const raw = value === undefined ? {} : expectObject(value, 'ontology', ONTOLOGY_KEYS);
+  const projectionRaw =
+    raw.projection === undefined
+      ? {}
+      : expectObject(raw.projection, 'ontology.projection', ONTOLOGY_PROJECTION_KEYS);
+  const enabled = projectionRaw.enabled ?? true;
+  if (typeof enabled !== 'boolean') {
+    throw new ConfigError('ontology.projection.enabled', 'must be a boolean');
+  }
+  const entailmentRaw =
+    projectionRaw.entailment === undefined
+      ? {}
+      : expectObject(
+          projectionRaw.entailment,
+          'ontology.projection.entailment',
+          ONTOLOGY_ENTAILMENT_KEYS,
+        );
+  const defaultEntailment = entailmentRaw.default ?? 'none';
+  if (
+    typeof defaultEntailment !== 'string' ||
+    !(ONTOLOGY_ENTAILMENTS as readonly string[]).includes(defaultEntailment)
+  ) {
+    throw new ConfigError(
+      'ontology.projection.entailment.default',
+      "must be one of 'none', 'rdfs', 'rl'",
+    );
+  }
+  const epochFence = projectionRaw.epochFence ?? true;
+  if (typeof epochFence !== 'boolean') {
+    throw new ConfigError('ontology.projection.epochFence', 'must be a boolean');
+  }
+  if (!epochFence) {
+    throw new ConfigError('ontology.projection.epochFence', 'is frozen and cannot be disabled');
+  }
+  const closureRaw =
+    projectionRaw.closure === undefined
+      ? {}
+      : expectObject(projectionRaw.closure, 'ontology.projection.closure', ONTOLOGY_CLOSURE_KEYS);
+  const maxIterations =
+    closureRaw.maxIterations === undefined
+      ? 64
+      : expectInteger(
+          closureRaw.maxIterations,
+          'ontology.projection.closure.maxIterations',
+          1,
+          10_000,
+        );
+  const groundingRaw =
+    raw.grounding === undefined
+      ? {}
+      : expectObject(raw.grounding, 'ontology.grounding', ONTOLOGY_GROUNDING_KEYS);
+  const maxMentions =
+    groundingRaw.maxMentions === undefined
+      ? 256
+      : expectInteger(groundingRaw.maxMentions, 'ontology.grounding.maxMentions', 1, 1_000_000);
+  const caseFold = groundingRaw.caseFold ?? true;
+  if (typeof caseFold !== 'boolean') {
+    throw new ConfigError('ontology.grounding.caseFold', 'must be a boolean');
+  }
+  if (!caseFold) {
+    throw new ConfigError('ontology.grounding.caseFold', 'is frozen and cannot be disabled');
+  }
+  const mappingRaw =
+    raw.mapping === undefined
+      ? {}
+      : expectObject(raw.mapping, 'ontology.mapping', ONTOLOGY_MAPPING_KEYS);
+  const syncRaw =
+    mappingRaw.sync === undefined
+      ? {}
+      : expectObject(mappingRaw.sync, 'ontology.mapping.sync', ONTOLOGY_MAPPING_SYNC_KEYS);
+  const syncEnabled = syncRaw.enabled ?? false;
+  if (typeof syncEnabled !== 'boolean') {
+    throw new ConfigError('ontology.mapping.sync.enabled', 'must be a boolean');
+  }
+  const intervalMillis =
+    syncRaw.intervalMillis === undefined
+      ? 60_000
+      : expectInteger(syncRaw.intervalMillis, 'ontology.mapping.sync.intervalMillis', 1, 86_400_000);
+  const autoPublish = syncRaw.autoPublish ?? false;
+  if (typeof autoPublish !== 'boolean') {
+    throw new ConfigError('ontology.mapping.sync.autoPublish', 'must be a boolean');
+  }
+  if (autoPublish) {
+    throw new ConfigError('ontology.mapping.sync.autoPublish', 'is frozen and cannot be enabled');
+  }
+  return Object.freeze({
+    projection: Object.freeze({
+      enabled,
+      entailment: Object.freeze({ default: defaultEntailment as OntologyEntailment }),
+      epochFence,
+      closure: Object.freeze({ maxIterations }),
+    }),
+    grounding: Object.freeze({ maxMentions, caseFold }),
+    mapping: Object.freeze({
+      sync: Object.freeze({
+        enabled: syncEnabled,
+        intervalMillis,
+        autoPublish,
+      }),
+    }),
+  });
+}
+
 /**
  * Parse and fully validate startup configuration. The returned object is
  * frozen; unknown keys and out-of-range values are rejected with a
@@ -1051,5 +1167,6 @@ export function parseUserConfig(input: unknown): UserConfig {
     embedding: parseEmbedding(raw.embedding),
     ai: parseAi(raw.ai),
     extensions: parseExtensions(raw.extensions),
+    ontology: parseOntology(raw.ontology),
   });
 }

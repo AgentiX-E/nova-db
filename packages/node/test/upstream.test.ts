@@ -48,9 +48,17 @@ test('monotonic clock keeps the high-water mark when the source steps back', () 
 
 test('tenant operations are derived by the db-stack vocabulary primitive', () => {
   assert.deepEqual(DELEGABLE_OPERATIONS, TENANCY_VOCABULARY.operations);
-  assert.equal(DELEGABLE_OPERATIONS.length, 13);
+  assert.equal(DELEGABLE_OPERATIONS.length, 30);
   assert.equal(Object.isFrozen(TENANCY_VOCABULARY), true);
-  validateRoleOperationsWith(TENANCY_VOCABULARY, ['novadb.table:read', 'novadb.audit:read']);
+  validateRoleOperationsWith(TENANCY_VOCABULARY, [
+    'novadb.table:read',
+    'novadb.audit:read',
+    'novadb.ontology.projection:query',
+    'novadb.ontology.grounding:ground',
+    'novadb.ontology.document:read',
+    'novadb.ontology.binding:publish',
+    'novadb.ai.provider:invoke',
+  ]);
   assert.throws(
     () => validateRoleOperationsWith(TENANCY_VOCABULARY, ['novadb.table:drop']),
     (error: unknown) =>

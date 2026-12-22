@@ -52,7 +52,7 @@ import {
   type QueryExecution,
 } from './query.ts';
 import type { SparqlServiceRequest } from '../ontology/index.ts';
-import { ontologyDigest, parseNTriples, parseStoredTriples, serializeTriple, type RdfTriple } from '../ontology/index.ts';
+import { ontologyDigest, parseNTriples, parseStoredTriples, serializeTriple, type ProjectionOntologyRecord, type RdfTriple } from '../ontology/index.ts';
 import { parseTurtle } from '../ontology/index.ts';
 import {
   DELEGABLE_OPERATIONS,
@@ -1157,6 +1157,21 @@ export class Engine {
 
   inspectServices(body: unknown, tenant = 'default'): readonly SparqlServiceRequest[] {
     return inspectQueryServices(body, this.#queryEnvironment(tenant));
+  }
+
+  /** Committed ontology revisions for one tenant, sorted by rule set id. */
+  listOntologies(tenant = 'default'): readonly ProjectionOntologyRecord[] {
+    const prefix = `${tenant}\u0000`;
+    return [...this.#ontologies.entries()]
+      .filter(([key]) => key.startsWith(prefix))
+      .sort((left, right) => (left[0] < right[0] ? -1 : 1))
+      .map(([, stored]) => ({
+        ruleSetId: stored.record.ruleSetId,
+        ...(stored.record.shapeId === undefined ? {} : { shapeId: stored.record.shapeId }),
+        closureEpoch: stored.record.closureEpoch,
+        digest: stored.record.digest,
+        triples: stored.triples,
+      }));
   }
 
   #queryEnvironment(tenant: string): QueryEnvironment {

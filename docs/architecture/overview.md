@@ -581,6 +581,42 @@ authorized through `novadb.ontology.grounding:{ground,resolve,read}` and return 
 with `explain.projection: "ontology"`; `bridges` adds `checks.bridges` and `resolve` adds
 `checks.catalogDigest`. The layout gate ledger is empty.
 
+### 3.12 Third projection faces (D-N8p)
+
+The third projection now presents query, reasoning and document faces over the committed
+ontology records of a tenant (`packages/node/src/ontology/projection`). A projection snapshot
+collects the tenant's `ONTOLOGY_LOAD` ontology records ordered by `ruleSetId`, sums their
+committed closure epochs into one `closureEpoch`, merges their canonical asserted triples and
+derives a document fingerprint and a per-regime closure digest by chaining canonical JSON
+through SHA-256. Five HTTP routes read that snapshot; all of them use the five-key envelope,
+the `READ_YOUR_WRITES` barrier and `explain.projection: "ontology"`.
+
+| Face | Route | Contract |
+|---|---|---|
+| Query | `POST /v1/ontology/query` | Body `{query, entailment?, epoch?}`. `entailment` is one of `none`, `rdfs`, `rl` (default `ontology.projection.entailment.default`); `none` queries the asserted graph, `rdfs` and `rl` query the materialised closure. `checks` adds `closureEpoch`, `closureDigest`, `entailment` and `assertions`; `explain` adds `face`, `operators` and `regime`. SPARQL parse, path-budget, poison-graph, write-statement and service refusals map to `422 E_ONTOLOGY_BAD_QUERY` with `context.cause`; a stale `epoch` answers `409 E_ONTOLOGY_EPOCH_FENCED` (`retryable: true`, `context.publishedClosureEpoch`) |
+| Entailment | `POST /v1/ontology/reasoning/entail` | Optional body `{epoch?}`. Runs the OWL 2 RL closure with `ontology.projection.closure.maxIterations`; results carry `consistent`, `derived`, `asserted`, `iterations`, `reachedFixpoint`, `inconsistencies`, `coverage` (`implemented`, `declared`, `falseHeadedImplemented`, `falseHeadedDeclared`) and `fingerprint`; `via: "owl2-rl"` |
+| Validation | `POST /v1/ontology/reasoning/validate` | Optional body `{data?, epoch?}` where `data` is an array of N-Triples strings (each parsed to exactly one triple). The supplied triples are merged with the asserted graph, saturated under RL and validated against every shape id referenced by the tenant's ontology records; results carry `conforms`, `results`, `byComponent` and `focusCensus`; `via: "shacl-over-rl-closure"` |
+| Traversal | `POST /v1/ontology/reasoning/traverse` | Body `{start, hopCap, epoch?}`. Walks the class/property document from `start` within the inheritance-closed domain/range admission rule, sorted deterministic hops; results carry `start`, `hopCap`, `depth`, `paths` (`hops[{property,to}]`, `end`), `truncated` and a `census` (`expanded`, `refused`, `external`, `revisits`); `via: "typed-traversal"`. An unknown start answers `404 E_ONTOLOGY_UNKNOWN_IRI`, an invalid start or hop cap `422 E_ONTOLOGY_BAD_QUERY`. Its `closureDigest` is the asserted-graph digest |
+| Document | `GET /v1/ontology/documents/current` | Returns `{epoch, classes:[{id,label,subClassOf}], properties:[{id,label,domain,range,redacted}]}`; `checks` adds `closureEpoch`, `closureDigest` and `masked: []`; `explain.face: "document"` |
+
+The `ontology` startup block is parsed and frozen by the node configuration parser
+(`projection.enabled` default `true`, `entailment.default`, `epochFence` frozen at `true`,
+`closure.maxIterations` in `[1, 10000]` default `64`, `grounding.maxMentions` in
+`[1, 1000000]` default `256`, `caseFold` frozen at `true`, `mapping.sync.enabled` default
+`false`, `intervalMillis` in `[1, 86400000]` default `60000`, `autoPublish` frozen at
+`false`). With `projection.enabled: false` the five routes and the grounding routes are not
+registered, `dataPlaneOperation` maps none of them and `/capabilities` omits `ontology`.
+Data-plane calls are authorized through `novadb.ontology.projection:{query,entail,validate}`
+and `novadb.ontology.document:read`; these five resource types join the delegated tenancy
+vocabulary.
+
+Honest limits: the in-kernel RL materialiser implements 17 of the 78 OWL 2 RL rules and 1 of
+the 17 false-headed rules (reported exactly in `coverage`, never as 78/78); the document face
+performs no attribute-level masking (`redacted: false`, `masked: []`); `checks.authz.bindingId`
+and the condition-language authorization layer are not yet emitted; snapshots are built from
+committed ontology records only, so catalog/binding/vocabulary commit artifacts, ABox
+generation from table rows and `ontology.mapping.sync` scanning remain open.
+
 ## 4. Data model
 
 Five user-facing concepts cover the entire API:

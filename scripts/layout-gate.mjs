@@ -144,7 +144,7 @@ if (existsSync(join(NODE_DIR, 'package.json'))) {
       }
     }
   }
-  for (const dir of ['algebra', 'semantics', 'reasoning', 'shacl', 'federation', 'grounding']) {
+  for (const dir of ['algebra', 'semantics', 'reasoning', 'shacl', 'federation', 'grounding', 'projection']) {
     if (!existsSync(join(ONTOLOGY_SRC, dir))) {
       fail(`node ontology projection is missing documented module directory src/ontology/${dir}`);
     }

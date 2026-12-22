@@ -66,6 +66,53 @@ export const ONTOLOGY_MAX_ITERATIONS = 64;
 export const ONTOLOGY_MAX_FACTS = 10_000;
 /** Bound on distinct IRI nodes before the poison-graph guard trips. */
 export const ONTOLOGY_MAX_NODES = 4_096;
+/** OWL 2 RL rules declared by the specification table. */
+export const OWL2RL_DECLARED_RULES = 78;
+/** False-headed OWL 2 RL witnesses declared by the specification table. */
+export const OWL2RL_FALSE_HEADED_DECLARED = 17;
+/**
+ * OWL 2 RL rule identifiers the bounded saturator implements today, in
+ * specification order. The projection reports this list verbatim instead of
+ * claiming full table coverage; the remaining rules require the Cortex RL
+ * engine once its package is published.
+ */
+export const OWL2RL_IMPLEMENTED_RULES = [
+  'prp-dom',
+  'prp-rng',
+  'prp-trp',
+  'prp-spo1',
+  'prp-spo2',
+  'prp-eqp1',
+  'prp-eqp2',
+  'cls-int1',
+  'cls-int2',
+  'cls-svf1',
+  'cls-avf',
+  'cls-hv1',
+  'cls-hv2',
+  'cax-sco',
+  'cax-eqc1',
+  'cax-eqc2',
+  'cax-dw',
+] as const;
+/** False-headed witnesses the bounded saturator detects today. */
+export const OWL2RL_FALSE_HEADED_IMPLEMENTED = ['cax-dw'] as const;
+
+/** Coverage report carried by the reasoning face. */
+export interface RuleCoverage {
+  readonly implemented: number;
+  readonly declared: number;
+  readonly falseHeadedImplemented: number;
+  readonly falseHeadedDeclared: number;
+}
+
+/** Rule coverage of the bounded saturator, counted from the exported tables. */
+export const OWL2RL_COVERAGE: RuleCoverage = Object.freeze({
+  implemented: OWL2RL_IMPLEMENTED_RULES.length,
+  declared: OWL2RL_DECLARED_RULES,
+  falseHeadedImplemented: OWL2RL_FALSE_HEADED_IMPLEMENTED.length,
+  falseHeadedDeclared: OWL2RL_FALSE_HEADED_DECLARED,
+});
 
 /** Limits that can be lowered by direct callers; HTTP queries use the defaults. */
 export interface AssessmentLimits {
@@ -82,6 +129,10 @@ export interface AssessmentInput {
   readonly profile: RuntimeProfile;
   readonly shapeId?: string;
   readonly limits?: Partial<AssessmentLimits>;
+  /** Throw on iteration exhaustion (default) or stop and report partial closure. */
+  readonly onBudgetExhausted?: 'throw' | 'stop';
+  /** Throw on a disjointness conflict (default) or report it in the result. */
+  readonly onInconsistency?: 'throw' | 'report';
 }
 
 /** Deterministic outcome of a consistent assessment. */
@@ -92,6 +143,9 @@ export interface AssessmentResult {
   readonly factCount: number;
   readonly violations: readonly AssessmentViolation[];
   readonly closure: readonly RdfTriple[];
+  readonly iterations: number;
+  readonly reachedFixpoint: boolean;
+  readonly inconsistencies: number;
 }
 
 
@@ -447,10 +501,12 @@ function derive(
   applyIntersectionRules(graph, index, types, iteration);
 }
 
-function assertConsistent(
-  triples: readonly RdfTriple[],
-  ruleSetId: string,
-): void {
+interface DisjointnessConflict {
+  readonly node: string;
+  readonly disjointPair: readonly [string, string];
+}
+
+function findInconsistencies(triples: readonly RdfTriple[]): DisjointnessConflict[] {
   const index = groupByPredicate(triples);
   const pairMap = new Map<string, [string, string]>();
   for (const triple of at(index, OWL.disjointWith)) {
@@ -460,20 +516,18 @@ function assertConsistent(
     const ordered: [string, string] = left <= right ? [left, right] : [right, left];
     pairMap.set(`${ordered[0]}\u0000${ordered[1]}`, ordered);
   }
-  if (pairMap.size === 0) return;
+  if (pairMap.size === 0) return [];
   const pairs = [...pairMap.keys()].sort().map((key) => pairMap.get(key)!);
   const types = typeMaps(triples);
+  const conflicts: DisjointnessConflict[] = [];
   for (const [first, second] of pairs) {
     for (const [node, classes] of types.byNode) {
       if (classes.has(first) && classes.has(second)) {
-        throw new NovaError(
-          'ONTOLOGY_INCONSISTENT',
-          `${node} is typed as disjoint classes ${first} and ${second}`,
-          { ruleSetId, disjointPair: [first, second] },
-        );
+        conflicts.push({ node, disjointPair: [first, second] });
       }
     }
   }
+  return conflicts;
 }
 
 /**
@@ -489,14 +543,19 @@ export function evaluateAssessment(input: AssessmentInput): AssessmentResult {
     graph.add(triple, 0);
   }
   let rounds = 0;
+  let reachedFixpoint = false;
   for (;;) {
     const snapshot = graph.triples.slice();
     const index = groupByPredicate(snapshot);
     const before = graph.triples.length;
     derive(graph, snapshot, index, input.profile, rounds + 1);
-    if (graph.triples.length === before) break;
+    if (graph.triples.length === before) {
+      reachedFixpoint = true;
+      break;
+    }
     rounds += 1;
     if (rounds > maxIterations) {
+      if (input.onBudgetExhausted === 'stop') break;
       throw new NovaError(
         'ONTOLOGY_CLOSURE_BUDGET_EXCEEDED',
         `closure exceeded ${maxIterations} saturation rounds`,
@@ -504,7 +563,15 @@ export function evaluateAssessment(input: AssessmentInput): AssessmentResult {
       );
     }
   }
-  assertConsistent(graph.triples, input.ruleSetId);
+  const conflicts = findInconsistencies(graph.triples);
+  if (conflicts.length > 0 && input.onInconsistency !== 'report') {
+    const first = conflicts[0]!;
+    throw new NovaError(
+      'ONTOLOGY_INCONSISTENT',
+      `${first.node} is typed as disjoint classes ${first.disjointPair[0]} and ${first.disjointPair[1]}`,
+      { ruleSetId: input.ruleSetId, disjointPair: [first.disjointPair[0], first.disjointPair[1]] },
+    );
+  }
   const violations = validateShapes(graph.triples, input.shapeId);
   return {
     conforms: violations.length === 0,
@@ -513,5 +580,8 @@ export function evaluateAssessment(input: AssessmentInput): AssessmentResult {
     factCount: graph.triples.length,
     violations,
     closure: graph.triples,
+    iterations: rounds,
+    reachedFixpoint,
+    inconsistencies: conflicts.length,
   };
 }

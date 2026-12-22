@@ -842,3 +842,84 @@ test('parseUserConfig defaults extension switches to enabled and validates overr
     assert.throws(() => parseUserConfig({ dataDir: '/tmp/nova', extensions }), { message });
   }
 });
+
+test('ontology configuration defaults, explicit values and frozen fields', () => {
+  const defaults = parseUserConfig({ dataDir: '/tmp/nova' });
+  assert.deepEqual(defaults.ontology, {
+    projection: {
+      enabled: true,
+      entailment: { default: 'none' },
+      epochFence: true,
+      closure: { maxIterations: 64 },
+    },
+    grounding: { maxMentions: 256, caseFold: true },
+    mapping: { sync: { enabled: false, intervalMillis: 60_000, autoPublish: false } },
+  });
+  assert.ok(Object.isFrozen(defaults.ontology));
+  assert.ok(Object.isFrozen(defaults.ontology.projection));
+  assert.ok(Object.isFrozen(defaults.ontology.projection.entailment));
+  assert.ok(Object.isFrozen(defaults.ontology.projection.closure));
+  assert.ok(Object.isFrozen(defaults.ontology.grounding));
+  assert.ok(Object.isFrozen(defaults.ontology.mapping.sync));
+  const configured = parseUserConfig({
+    dataDir: '/tmp/nova',
+    ontology: {
+      projection: {
+        enabled: false,
+        entailment: { default: 'rl' },
+        closure: { maxIterations: 5 },
+      },
+      grounding: { maxMentions: 10 },
+      mapping: { sync: { enabled: true, intervalMillis: 1000 } },
+    },
+  });
+  assert.deepEqual(configured.ontology, {
+    projection: {
+      enabled: false,
+      entailment: { default: 'rl' },
+      epochFence: true,
+      closure: { maxIterations: 5 },
+    },
+    grounding: { maxMentions: 10, caseFold: true },
+    mapping: { sync: { enabled: true, intervalMillis: 1000, autoPublish: false } },
+  });
+  const partial = parseUserConfig({
+    dataDir: '/tmp/nova',
+    ontology: { projection: { entailment: {} }, grounding: {}, mapping: { sync: {} } },
+  });
+  assert.equal(partial.ontology.projection.entailment.default, 'none');
+  assert.equal(partial.ontology.grounding.maxMentions, 256);
+  assert.equal(partial.ontology.mapping.sync.intervalMillis, 60_000);
+});
+
+test('ontology configuration rejects malformed and frozen-unsafe values', () => {
+  const cases: readonly [unknown, string][] = [
+    ['x', 'ontology: must be an object'],
+    [{ extra: true }, 'ontology.extra: unknown configuration key'],
+    [{ projection: 'x' }, 'ontology.projection: must be an object'],
+    [{ projection: { enabled: 'yes' } }, 'ontology.projection.enabled: must be a boolean'],
+    [{ projection: { entailment: 'rl' } }, 'ontology.projection.entailment: must be an object'],
+    [{ projection: { entailment: { default: 'bogus' } } }, "ontology.projection.entailment.default: must be one of 'none', 'rdfs', 'rl'"],
+    [{ projection: { entailment: { default: 3 } } }, "ontology.projection.entailment.default: must be one of 'none', 'rdfs', 'rl'"],
+    [{ projection: { epochFence: 'yes' } }, 'ontology.projection.epochFence: must be a boolean'],
+    [{ projection: { epochFence: false } }, 'ontology.projection.epochFence: is frozen and cannot be disabled'],
+    [{ projection: { closure: 'x' } }, 'ontology.projection.closure: must be an object'],
+    [{ projection: { closure: { maxIterations: 0 } } }, 'ontology.projection.closure.maxIterations: must be in [1, 10000]'],
+    [{ projection: { closure: { maxIterations: 1.5 } } }, 'ontology.projection.closure.maxIterations: must be an integer'],
+    [{ grounding: 'x' }, 'ontology.grounding: must be an object'],
+    [{ grounding: { maxMentions: 0 } }, 'ontology.grounding.maxMentions: must be in [1, 1000000]'],
+    [{ grounding: { maxMentions: '10' } }, 'ontology.grounding.maxMentions: must be an integer'],
+    [{ grounding: { caseFold: 'yes' } }, 'ontology.grounding.caseFold: must be a boolean'],
+    [{ grounding: { caseFold: false } }, 'ontology.grounding.caseFold: is frozen and cannot be disabled'],
+    [{ mapping: 'x' }, 'ontology.mapping: must be an object'],
+    [{ mapping: { sync: 'x' } }, 'ontology.mapping.sync: must be an object'],
+    [{ mapping: { sync: { enabled: 1 } } }, 'ontology.mapping.sync.enabled: must be a boolean'],
+    [{ mapping: { sync: { intervalMillis: 0 } } }, 'ontology.mapping.sync.intervalMillis: must be in [1, 86400000]'],
+    [{ mapping: { sync: { intervalMillis: 1.2 } } }, 'ontology.mapping.sync.intervalMillis: must be an integer'],
+    [{ mapping: { sync: { autoPublish: 'yes' } } }, 'ontology.mapping.sync.autoPublish: must be a boolean'],
+    [{ mapping: { sync: { autoPublish: true } } }, 'ontology.mapping.sync.autoPublish: is frozen and cannot be enabled'],
+  ];
+  for (const [ontology, message] of cases) {
+    assert.throws(() => parseUserConfig({ dataDir: '/tmp/nova', ontology }), { message });
+  }
+});

@@ -183,7 +183,14 @@ export type NovaErrorCode =
   | 'E_CONNECTOR_CONFLICT'
   | 'E_ONTOLOGY_BAD_QUERY'
   | 'E_ONTOLOGY_UNKNOWN_IRI'
+  | 'E_ONTOLOGY_EPOCH_FENCED'
+  | 'E_ONTOLOGY_UNKNOWN_PROJECTION'
   | 'E_MAPPING_UNKNOWN_TERM'
+  | 'E_MAPPING_BASE_MISMATCH'
+  | 'E_MAPPING_TYPE_INCOMPATIBLE'
+  | 'E_LEARNING_DANGLING_REFERENCE'
+  | 'E_LEARNING_DUPLICATE_ENTITY'
+  | 'E_HITL_ILLEGAL_TRANSITION'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -475,7 +482,14 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_CONNECTOR_CONFLICT: { status: 409, title: 'Connector id is already registered', retryable: false },
   E_ONTOLOGY_BAD_QUERY: { status: 422, title: 'Ontology query or payload is malformed', retryable: false },
   E_ONTOLOGY_UNKNOWN_IRI: { status: 404, title: 'Ontology term is unknown', retryable: false },
+  E_ONTOLOGY_EPOCH_FENCED: { status: 409, title: 'Ontology projection epoch is fenced', retryable: true },
+  E_ONTOLOGY_UNKNOWN_PROJECTION: { status: 404, title: 'Ontology projection face is unknown', retryable: false },
   E_MAPPING_UNKNOWN_TERM: { status: 422, title: 'Mapping refers to an absent table or column', retryable: false },
+  E_MAPPING_BASE_MISMATCH: { status: 412, title: 'Mapping patch base fingerprint does not match', retryable: false },
+  E_MAPPING_TYPE_INCOMPATIBLE: { status: 422, title: 'Column type is incompatible with the property range', retryable: false },
+  E_LEARNING_DANGLING_REFERENCE: { status: 422, title: 'Learning proposal references an absent ontology class', retryable: false },
+  E_LEARNING_DUPLICATE_ENTITY: { status: 409, title: 'Learning proposal duplicates an existing entity IRI', retryable: false },
+  E_HITL_ILLEGAL_TRANSITION: { status: 409, title: 'HITL proposal transition is not permitted', retryable: false },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };
 

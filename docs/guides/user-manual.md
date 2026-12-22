@@ -203,6 +203,10 @@ Errors use `application/problem+json`:
 | `E_ROLE_RESERVED` | 409 | Attempt to overwrite or delete a reserved role |
 | `E_AUDIT_WRITER_ESCAPE` | 403 | Tenant caller requested the platform audit chain |
 | `E_MANIFEST_NOT_FOUND` | 404 | Frozen manifest id does not exist |
+| `E_ONTOLOGY_BAD_QUERY` | 422 | Malformed ontology query, projection or grounding request body or field; SPARQL parse, path-budget, poison-graph, write-statement or service refusals on `POST /v1/ontology/query` carry the original code in `context.cause` |
+| `E_ONTOLOGY_UNKNOWN_IRI` | 404 | A grounding term or a traversal start class is not declared in the selected model or ontology document |
+| `E_ONTOLOGY_EPOCH_FENCED` | 409 | A projection request pinned an `epoch` that differs from the published closure epoch; retryable, `context.publishedClosureEpoch` is current |
+| `E_MAPPING_UNKNOWN_TERM` | 422 | A grounded term's bound table or column is absent from the current catalog |
 | `E_SEMANTIC_UNSUPPORTED` | 422 | Language, operator or vector intent outside the core profile (including SPARQL `SERVICE ?var` endpoints and Turtle blank nodes or RDF collections) |
 | `SPARQL_PARSE_ERROR` | 422 | Malformed SPARQL text, term, escape, prefix or projection; `context` carries `expected` and `got` |
 | `SPARQL_PATH_BUDGET_EXCEEDED` | 422 | Property path exceeded `maxPathSteps`; `context` carries `budget` and `steps` |
@@ -238,6 +242,12 @@ Errors use `application/problem+json`:
 | `E_AI_BATCH_LIMIT` | 422 | Embedding input length exceeds `embedding.maxPending` |
 | `E_AI_STATE_CORRUPT` | 500 | Persisted AI state failed schema, version, range or provider validation at startup |
 | `E_AI_STATE_PERSIST_FAILED` | 500 | Persisted AI state could not be written atomically; in-memory state is retained and the error is retryable |
+
+The node error catalog also reserves six codes for mapping, learning and HITL routes that are
+not yet wired (`E_ONTOLOGY_UNKNOWN_PROJECTION` 404, `E_MAPPING_BASE_MISMATCH` 412,
+`E_MAPPING_TYPE_INCOMPATIBLE` 422, `E_LEARNING_DANGLING_REFERENCE` 422,
+`E_LEARNING_DUPLICATE_ENTITY` 409 and `E_HITL_ILLEGAL_TRANSITION` 409); they are not
+emitted by any current handler.
 
 ## 6. Idempotency, pagination, and limits
 
@@ -812,7 +822,7 @@ rejected bindings); a model whose `name` differs from the path parameter is reje
 | `POST /ontology/grounding/{model}` | Validate and store a model document `{name, sourceId, tables, terms, metrics?, entities?}`; `201` with `{model, rejected}`. Invalid tables/terms/metrics/entities, unknown fields, duplicate names or IRIs answer `422 E_ONTOLOGY_BAD_QUERY` |
 | `GET /ontology/grounding/{model}` | `200` with `{model, rejected}` where `model` has `name`, `sourceId`, `datasets` (`table`, `location`, `primaryKey`, `columns`), `fields`, `relationships` and `metrics`; unknown model `404 E_NOT_FOUND` |
 | `POST /ontology/grounding/{model}/rebind` | Body `{prefixMap}`; rewrites dataset locations by longest matching prefix, persists the new model and answers `200 {model, unbound}`; datasets matching no prefix are listed in `unbound`, never dropped. Empty or malformed `prefixMap` answers `422 E_ONTOLOGY_BAD_QUERY` |
-| `POST /v1/ontology/grounding/ground` | Body `{mentions, model?}`; grounds mentions against the declared identities of the selected model(s): `proposed` identifiers must be declared and label-consistent, otherwise `label` and `alias` matches apply. Responses are five-key envelopes with `explain.projection: "ontology"`; `results` carries `{grounded, held, fabricated: 0, total}` with closed held reasons and sorted candidates. More than 256 mentions answers `422 E_ONTOLOGY_BAD_QUERY`; a malformed mention object is held as `not-a-mention` |
+| `POST /v1/ontology/grounding/ground` | Body `{mentions, model?}`; grounds mentions against the declared identities of the selected model(s): `proposed` identifiers must be declared and label-consistent, otherwise `label` and `alias` matches apply. Responses are five-key envelopes with `explain.projection: "ontology"`; `results` carries `{grounded, held, fabricated: 0, total}` with closed held reasons and sorted candidates. More mentions than `ontology.grounding.maxMentions` (default 256) answers `422 E_ONTOLOGY_BAD_QUERY`; a malformed mention object is held as `not-a-mention` |
 | `POST /v1/ontology/grounding/resolve` | Body `{iri, model?}`; returns `{iri, label, synonyms, kind, physical, modelFingerprint}` with `checks.catalogDigest`. Unknown terms answer `404 E_ONTOLOGY_UNKNOWN_IRI`; a term whose bound table or column is absent answers `422 E_MAPPING_UNKNOWN_TERM` |
 | `POST /v1/ontology/grounding/bridges` | Optional body `{model?}`; returns one row per catalog table `{table, verdict, reason, left, right, links, provenance}` with `checks.bridges` counting bridge tables. Reasons are closed: `no-foreign-key`, `single-foreign-key`, `three-or-more-foreign-keys`, `same-table-pair`, `foreign-keys-overlap`, `surrogate-primary-key`, `composite-key-not-covered` and `composite-key-of-two-foreign-keys` (the only `bridge` verdict) |
 
@@ -821,6 +831,36 @@ Data-plane calls on this plane are authorized as `novadb.ontology.grounding:grou
 the default tenant must hold a role carrying the corresponding operation. The kernel module
 also exports `detectDrift` for calibration loops (`column-missing`, `unknown-table`,
 `unbound-property`, `unbound-column`), which is not yet wired to an HTTP route.
+
+### 7.9 Third projection faces: query, reasoning, validation, traversal and document
+
+These five routes read the tenant's committed ontology records (`ONTOLOGY_LOAD` writes) as
+one projection snapshot. The snapshot epoch is the sum of the committed closure epochs of
+those records; its closure digest chains the canonical document manifest, closure digest and
+derived count through SHA-256. Every response is a five-key envelope with
+`barrier: "READ_YOUR_WRITES"`, `explain.projection: "ontology"` and a route-specific
+`explain.face`; request bodies are closed-key objects (an unknown key answers
+`422 E_ONTOLOGY_BAD_QUERY`) and `epoch`, when supplied, must equal the snapshot epoch or the
+call answers `409 E_ONTOLOGY_EPOCH_FENCED` (`retryable: true`,
+`context.publishedClosureEpoch`). All five routes are registered only when
+`ontology.projection.enabled` is `true` (the default); otherwise they answer `404` and
+`/capabilities` omits `ontology`.
+
+| Route | Behavior |
+|---|---|
+| `POST /v1/ontology/query` | Body `{query, entailment?, epoch?}`. Evaluates a read-only SPARQL 1.1 query over the asserted graph (`none`) or the materialised closure (`rdfs` or `rl`; default `ontology.projection.entailment.default`, itself default `none`). `results` is the row array; `checks` adds `closureEpoch`, `closureDigest`, `entailment` and `assertions`; `explain` adds `face: "query"`, `operators` and `regime`. SPARQL parse, path-budget, poison-graph, write-statement and service refusals answer `422 E_ONTOLOGY_BAD_QUERY` with `context.cause` |
+| `POST /v1/ontology/reasoning/entail` | Optional body `{epoch?}`. Saturates the asserted graph under OWL 2 RL (bounded by `ontology.projection.closure.maxIterations`) and answers `via: "owl2-rl"` with `{consistent, derived, asserted, iterations, reachedFixpoint, inconsistencies, coverage, fingerprint}`. `coverage` reports `implemented`, `declared`, `falseHeadedImplemented` and `falseHeadedDeclared`: the in-kernel materialiser currently applies 17 of 78 rules and 1 of 17 false-headed rules, and the report states those counts verbatim |
+| `POST /v1/ontology/reasoning/validate` | Optional body `{data?, epoch?}` where `data` is an array of N-Triples strings, one triple per entry. Merges `data` with the asserted graph, saturates under RL and validates every shape id referenced by the tenant's ontology records; answers `via: "shacl-over-rl-closure"` with `{conforms, results, byComponent, focusCensus}` |
+| `POST /v1/ontology/reasoning/traverse` | Body `{start, hopCap, epoch?}`. Walks the class/property document from the class `start` using object properties whose domain is the class or one of its superclasses and whose range is declared; hops are sorted by property then target, the walk stops at `hopCap` and `truncated` reports whether more licensed hops exist. Answers `via: "typed-traversal"` with `{start, hopCap, depth, paths, truncated, census}` where each path is `{start, hops: [{property, to}], end}` and `census` counts `expanded`, `refused`, `external` and `revisits`. Unknown `start` answers `404 E_ONTOLOGY_UNKNOWN_IRI`; a non-string or empty `start` or a negative/non-integer `hopCap` answers `422 E_ONTOLOGY_BAD_QUERY`. `checks.closureDigest` is the asserted-graph digest |
+| `GET /v1/ontology/documents/current` | Answers `{epoch, classes: [{id, label, subClassOf}], properties: [{id, label, domain, range, redacted}]}` with `checks.{closureEpoch, closureDigest, masked: []}` and `explain.face: "document"`. Classes come from `owl:Class`/`rdfs:Class` and `rdfs:subClassOf`; properties come from `owl:ObjectProperty`/`owl:DatatypeProperty`, `rdfs:domain` and `rdfs:range`; labels come from `rdfs:label` literals. Attribute-level masking is not implemented yet: every property reports `redacted: false` and `masked` is empty |
+
+Data-plane calls are authorized as `novadb.ontology.projection:query` (query and traverse),
+`novadb.ontology.projection:entail`, `novadb.ontology.projection:validate` and
+`novadb.ontology.document:read`. Tenants outside the default tenant must hold a role that
+carries the corresponding operation. Not yet implemented on this plane: per-attribute
+masking and condition-language authorization (`checks.authz.bindingId` is not emitted),
+projection input from catalog/binding/vocabulary commit artifacts, ABox generation from table
+rows, and the `ontology.mapping.sync` scanner.
 
 ## 8. Configuration
 
@@ -839,9 +879,10 @@ through the control plane).
 | Workbench session | `workbench.link.maxHops`, `workbench.link.channels`, `workbench.transports.offered`, `workbench.transports.accept`, `workbench.transports.require`, `workbench.transports.mode`, `workbench.audit.enabled`, `workbench.actionForwarding` | startup | `16`, `[]`, `["sse","long-poll"]`, `[]`, `["transport.resume"]`, `"strict"`, `false`, `true` |
 | Workbench session persistence | `workbench.persistence.enabled` | startup | `true`; atomically writes link buses and audit chains to `workbench-state.json` in `dataDir` (mode `0600`) and restores them on restart |
 | Workbench control plane | `workbench.copy.availableLocales`, `workbench.copy.defaultLocale`, `workbench.copy.fallbackLocale`, `workbench.copy.catalogs`, `workbench.supportedMajors`, `workbench.allowThirdPartyRenderers`, `workbench.rendererDefaultPriority` | startup | `["zh-CN"]`, `"zh-CN"`, `null`, `{}`, `[1]`, `false`, `100` |
-| Mapping and calibration | `ontology.mapping.shortlistSize`, `ontology.mapping.sync.enabled`, `ontology.mapping.sync.intervalMillis` | startup / HTTP | `8`, disabled, `60000` |
+| Mapping and calibration | `ontology.mapping.shortlistSize`, `ontology.mapping.sync.enabled`, `ontology.mapping.sync.intervalMillis`, `ontology.mapping.sync.autoPublish` | startup / HTTP | `8`, disabled, `60000` (`1`–`86400000`), frozen `false` |
 | Transport and retries | `ai.transport.maxRetries`, `ai.transport.timeoutMs`, `ai.transport.retryBudgetMs` | startup | `8`, `60000`, `120000` |
-| Query defaults | `ontology.projection.entailment.default` | startup | `none` |
+| Ontology projection | `ontology.projection.enabled`, `ontology.projection.entailment.default`, `ontology.projection.epochFence`, `ontology.projection.closure.maxIterations` | startup | enabled `true`; default entailment `none` (one of `none`, `rdfs`, `rl`); epoch fence frozen `true` (disabling answers a configuration error); max iterations `64` (`1`–`10000`) |
+| Ontology grounding | `ontology.grounding.maxMentions`, `ontology.grounding.caseFold` | startup | `256` (`1`–`1000000`); case fold frozen `true` |
 | Request limits | `limits.maxBodyBytes`, `limits.maxItemBytes`, `limits.maxBatchItems`, `limits.defaultPageSize`, `limits.maxPageSize`, `limits.requestsPerMinute` | startup | `1048576`, `262144`, `1000`, `100`, `1000`, `600` |
 | PostgreSQL wire | `pg.enabled`, `pg.host`, `pg.port`, `pg.users`, `pg.hba`, `pg.tls`, `pg.requireTls` | startup | disabled, `127.0.0.1`, `5432`, `[]`, `[]`, `null`, `false` |
 | SPARQL SERVICE federation | `federation.allow`, `federation.authToken`, `federation.timeoutMs`, `federation.quotaPerMinute`, `federation.maxPathNodes` | startup | `[]`, `null`, `600`, `1000`, `64` |
@@ -1011,9 +1052,12 @@ control routes.
 
 ### 9.3 Single-node implementation limits
 
-The `GET /capabilities` list advertises 16 capabilities: `tables`, `items`, `batch-write`,
-`range-scan`, `idempotency`, `persistent-wal`, `jobs`, `views`, `transactions`,
-`read-barrier`, `cluster`, `runtime`, `queries`, `manifests`, `tenancy` and `workbench`.
+The `GET /capabilities` list advertises 23 capabilities with every switch at its default:
+fifteen base names (`tables`, `items`, `batch-write`, `range-scan`, `idempotency`,
+`persistent-wal`, `jobs`, `views`, `transactions`, `read-barrier`, `cluster`, `runtime`,
+`queries`, `manifests`, `tenancy`), `ontology` when `ontology.projection.enabled` is true,
+and the seven extension names `workbench`, `ai`, `monitor`, `aws`, `gcp`, `mqs` and
+`virtualization` when the matching `extensions.*` switch is true.
 Table creation
 and table policy changes seal a content-addressed table manifest; the query surface evaluates
 the SQL, Cypher, SPARQL (including allowlisted `SERVICE` federation) and runtime `assess`

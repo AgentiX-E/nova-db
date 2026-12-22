@@ -49,6 +49,26 @@ export const TENANCY_VOCABULARY: TenancyVocabulary = defineTenancyVocabulary({
     'novadb.resource': { operations: ['read', 'manage'], attributes: {} },
     'novadb.extension.embedding': { operations: ['query'], attributes: {} },
     'novadb.extension.llm': { operations: ['invoke'], attributes: {} },
+    'novadb.ontology.document': {
+      operations: ['read', 'propose', 'approve', 'publish'],
+      attributes: { domain: 'string' },
+    },
+    'novadb.ontology.projection': {
+      operations: ['read', 'query', 'entail', 'validate'],
+      attributes: { face: ['query', 'grounding', 'reasoning'] },
+    },
+    'novadb.ontology.grounding': {
+      operations: ['read', 'ground', 'resolve'],
+      attributes: { vocabulary: 'string' },
+    },
+    'novadb.ontology.binding': {
+      operations: ['read', 'propose', 'approve', 'publish'],
+      attributes: { table: 'string' },
+    },
+    'novadb.ai.provider': {
+      operations: ['invoke', 'read'],
+      attributes: { capability: ['llm', 'embedding'] },
+    },
   },
 });
 

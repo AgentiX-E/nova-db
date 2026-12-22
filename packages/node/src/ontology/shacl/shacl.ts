@@ -145,11 +145,22 @@ function violationKey(violation: AssessmentViolation): string {
   ].join('\u0000');
 }
 
-export function validateShapes(
+/** Aggregate shape validation report including focus-node census per shape. */
+export interface ShapeValidationReport {
+  readonly conforms: boolean;
+  readonly violations: readonly AssessmentViolation[];
+  readonly focusCensus: Readonly<Record<string, number>>;
+}
+
+interface ShapeOutcome {
+  readonly violations: readonly AssessmentViolation[];
+  readonly focusCount: number;
+}
+
+function validateOneShape(
   triples: readonly RdfTriple[],
-  shapeId: string | undefined,
-): readonly AssessmentViolation[] {
-  if (shapeId === undefined) return [];
+  shapeId: string,
+): ShapeOutcome {
   const index = groupByPredicate(triples);
   const shape = parseShape(index, shapeId);
   const types = typeMaps(triples);
@@ -205,9 +216,42 @@ export function validateShapes(
       }
     }
   }
-  return [...violations.values()].sort((a, b) => {
-    const left = violationKey(a);
-    const right = violationKey(b);
-    return left < right ? -1 : 1;
-  });
+  return {
+    violations: [...violations.values()].sort((a, b) => {
+      const left = violationKey(a);
+      const right = violationKey(b);
+      return left < right ? -1 : 1;
+    }),
+    focusCount: focus.size,
+  };
+}
+
+export function validateShapes(
+  triples: readonly RdfTriple[],
+  shapeId: string | undefined,
+): readonly AssessmentViolation[] {
+  if (shapeId === undefined) return [];
+  return validateOneShape(triples, shapeId).violations;
+}
+
+/**
+ * Validate every named shape in the sorted id set and return the combined
+ * report. `conforms` is true only when no shape produces any result.
+ */
+export function validateShapeSet(
+  triples: readonly RdfTriple[],
+  shapeIds: readonly string[],
+): ShapeValidationReport {
+  const violations: AssessmentViolation[] = [];
+  const focusCensus: Record<string, number> = {};
+  for (const shapeId of [...shapeIds].sort()) {
+    const outcome = validateOneShape(triples, shapeId);
+    violations.push(...outcome.violations);
+    focusCensus[shapeId] = outcome.focusCount;
+  }
+  return {
+    conforms: violations.length === 0,
+    violations,
+    focusCensus,
+  };
 }

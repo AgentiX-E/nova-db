@@ -48,17 +48,28 @@ import {
   type VirtualizationHttpContext,
 } from '@agentix-e/novadb-virtualization';
 import {
+  assertProjectionEpoch,
+  assertedProjectionDigest,
+  buildOntologyDocument,
+  buildProjectionSnapshot,
   compileModel,
   declareIds,
   enumerateBridges,
+  evaluateProjectionEntail,
+  evaluateProjectionQuery,
+  evaluateProjectionTraverse,
+  evaluateProjectionValidate,
   groundMentions,
   modelView,
   parseGroundingDocument,
+  parseNTriples,
   rebindDocument,
+  resolveOntologyEntailment,
   resolveTerm,
   type CompiledGroundingModel,
   type GroundingDocument,
   type GroundingTableDefinition,
+  type RdfTriple,
 } from '../ontology/index.ts';
 
 const BASE_CAPABILITIES: readonly string[] = [
@@ -139,6 +150,7 @@ interface Reply {
   readonly projection?: string;
   readonly shutdown?: boolean;
   readonly extraChecks?: Readonly<Record<string, unknown>>;
+  readonly explainExtra?: Readonly<Record<string, unknown>>;
   readonly via?: string;
 }
 
@@ -244,6 +256,54 @@ function requireObjectBody(body: unknown): Record<string, unknown> {
   return body;
 }
 
+function projectionBody(
+  body: unknown,
+  allowed: readonly string[],
+): Record<string, unknown> {
+  if (body === undefined) return {};
+  if (!isPlainObject(body)) {
+    throw new NovaError('E_ONTOLOGY_BAD_QUERY', 'request body must be a JSON object');
+  }
+  for (const key of Object.keys(body)) {
+    if (!allowed.includes(key)) {
+      throw new NovaError('E_ONTOLOGY_BAD_QUERY', `body.${key} is not a supported field`);
+    }
+  }
+  return body;
+}
+
+function parseProjectionEpoch(raw: unknown): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0) {
+    throw new NovaError('E_ONTOLOGY_BAD_QUERY', 'epoch must be a non-negative integer');
+  }
+  return raw;
+}
+
+function parseProjectionData(raw: unknown): readonly RdfTriple[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    throw new NovaError('E_ONTOLOGY_BAD_QUERY', 'data must be an array of N-Triples statements');
+  }
+  const triples: RdfTriple[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') {
+      throw new NovaError('E_ONTOLOGY_BAD_QUERY', 'data entries must be N-Triples strings');
+    }
+    let parsed: RdfTriple[];
+    try {
+      parsed = parseNTriples(entry);
+    } catch {
+      throw new NovaError('E_ONTOLOGY_BAD_QUERY', 'data entry is not valid N-Triples');
+    }
+    if (parsed.length !== 1) {
+      throw new NovaError('E_ONTOLOGY_BAD_QUERY', 'each data entry must hold exactly one triple');
+    }
+    triples.push(parsed[0]!);
+  }
+  return triples;
+}
+
 function itemPathKey(table: TableDefinition, pathKey: string, url: URL): ItemKey {
   const sortKey = url.searchParams.get('sortKey');
   if (table.key.sortKey !== undefined) {
@@ -320,11 +380,18 @@ function resolvePrincipal(config: UserConfig, headers: IncomingMessage['headers'
   return matched;
 }
 
-function dataPlaneOperation(method: string, pathname: string): string | null {
+function dataPlaneOperation(method: string, pathname: string, ontologyEnabled: boolean): string | null {
   if (pathname === '/queries') return 'novadb.query:execute';
-  if (pathname === '/v1/ontology/grounding/ground') return 'novadb.ontology.grounding:ground';
-  if (pathname === '/v1/ontology/grounding/resolve') return 'novadb.ontology.grounding:resolve';
-  if (pathname === '/v1/ontology/grounding/bridges') return 'novadb.ontology.grounding:read';
+  if (ontologyEnabled) {
+    if (pathname === '/v1/ontology/query') return 'novadb.ontology.projection:query';
+    if (pathname === '/v1/ontology/reasoning/entail') return 'novadb.ontology.projection:entail';
+    if (pathname === '/v1/ontology/reasoning/validate') return 'novadb.ontology.projection:validate';
+    if (pathname === '/v1/ontology/reasoning/traverse') return 'novadb.ontology.projection:query';
+    if (pathname === '/v1/ontology/documents/current') return 'novadb.ontology.document:read';
+    if (pathname === '/v1/ontology/grounding/ground') return 'novadb.ontology.grounding:ground';
+    if (pathname === '/v1/ontology/grounding/resolve') return 'novadb.ontology.grounding:resolve';
+    if (pathname === '/v1/ontology/grounding/bridges') return 'novadb.ontology.grounding:read';
+  }
   if (pathname === '/views' || pathname.startsWith('/views/')) {
     return method === 'GET' ? 'novadb.view:read' : 'novadb.table:write';
   }
@@ -391,6 +458,7 @@ function writeEnvelope(res: ServerResponse, reply: Reply, capabilities: readonly
     ...(reply.via === undefined ? {} : { via: reply.via }),
     ...(reply.projection === undefined ? {} : { projection: reply.projection }),
     ...(reply.extraChecks === undefined ? {} : { extraChecks: reply.extraChecks }),
+    ...(reply.explainExtra === undefined ? {} : { explainExtra: reply.explainExtra }),
   });
   const payload = Buffer.from(JSON.stringify(body), 'utf8');
   res.writeHead(reply.status, {
@@ -499,6 +567,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const virtualizationGateway = config.extensions.virtualization ? createVirtualizationGateway() : null;
   const capabilities: readonly string[] = Object.freeze([
     ...BASE_CAPABILITIES,
+    ...(config.ontology.projection.enabled ? ['ontology'] : []),
     ...(workbenchGateway === null ? [] : ['workbench']),
     ...(aiGateway === null ? [] : ['ai']),
     ...(monitorGateway === null ? [] : ['monitor']),
@@ -699,6 +768,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     return listGroundingDocuments(tenant).map((document) => compileModel(document));
   };
 
+  const ontologySnapshot = (tenant: string) =>
+    buildProjectionSnapshot(engine.listOntologies(tenant));
+
+  if (config.ontology.projection.enabled) {
   router.add('POST', '/ontology/grounding/:model', (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     const document = parseGroundingDocument(ctx.body);
@@ -763,7 +836,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     rejectUnknownKeys(body, ['mentions', 'model'], 'body');
     const models = selectedGroundingModels(ctx.tenant, body['model']);
     const identities = declareIds(models.flatMap((model) => [...model.entities]));
-    const report = groundMentions(identities, body['mentions']);
+    const report = groundMentions(identities, body['mentions'], {
+      maxMentions: config.ontology.grounding.maxMentions,
+    });
     return {
       status: 200,
       results: report,
@@ -825,6 +900,163 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       extraChecks: { bridges },
     };
   });
+
+  router.add('POST', '/v1/ontology/query', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const body = projectionBody(ctx.body, ['query', 'entailment', 'epoch']);
+    const entailment =
+      body['entailment'] === undefined
+        ? config.ontology.projection.entailment.default
+        : resolveOntologyEntailment(body['entailment']);
+    const epoch = parseProjectionEpoch(body['epoch']);
+    const snapshot = ontologySnapshot(ctx.tenant);
+    if (epoch !== undefined) assertProjectionEpoch(epoch, snapshot.epoch);
+    const outcome = evaluateProjectionQuery(snapshot, {
+      query: body['query'],
+      entailment,
+      maxIterations: config.ontology.projection.closure.maxIterations,
+    });
+    return {
+      status: 200,
+      results: outcome.rows,
+      applied: engine.lsn,
+      projection: 'ontology',
+      barrier: 'READ_YOUR_WRITES',
+      extraChecks: {
+        closureEpoch: snapshot.epoch,
+        closureDigest: outcome.closure.closureDigest,
+        entailment,
+        assertions: snapshot.asserted.length,
+      },
+      explainExtra: {
+        face: 'query',
+        operators: outcome.operators,
+        regime: entailment,
+      },
+    };
+  });
+
+  router.add('POST', '/v1/ontology/reasoning/entail', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const body = projectionBody(ctx.body, ['epoch']);
+    const epoch = parseProjectionEpoch(body['epoch']);
+    const snapshot = ontologySnapshot(ctx.tenant);
+    if (epoch !== undefined) assertProjectionEpoch(epoch, snapshot.epoch);
+    const report = evaluateProjectionEntail(
+      snapshot,
+      config.ontology.projection.closure.maxIterations,
+    );
+    return {
+      status: 200,
+      results: {
+        consistent: report.consistent,
+        derived: report.derived,
+        asserted: report.asserted,
+        iterations: report.iterations,
+        reachedFixpoint: report.reachedFixpoint,
+        inconsistencies: report.inconsistencies,
+        coverage: report.coverage,
+        fingerprint: report.fingerprint,
+      },
+      applied: engine.lsn,
+      projection: 'ontology',
+      barrier: 'READ_YOUR_WRITES',
+      via: 'owl2-rl',
+      extraChecks: {
+        closureEpoch: snapshot.epoch,
+        closureDigest: report.closureDigest,
+      },
+      explainExtra: { face: 'reasoning' },
+    };
+  });
+
+  router.add('POST', '/v1/ontology/reasoning/validate', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const body = projectionBody(ctx.body, ['data', 'epoch']);
+    const data = parseProjectionData(body['data']);
+    const epoch = parseProjectionEpoch(body['epoch']);
+    const snapshot = ontologySnapshot(ctx.tenant);
+    if (epoch !== undefined) assertProjectionEpoch(epoch, snapshot.epoch);
+    const report = evaluateProjectionValidate(
+      snapshot,
+      data,
+      config.ontology.projection.closure.maxIterations,
+    );
+    return {
+      status: 200,
+      results: {
+        conforms: report.conforms,
+        results: report.results,
+        byComponent: report.byComponent,
+        focusCensus: report.focusCensus,
+      },
+      applied: engine.lsn,
+      projection: 'ontology',
+      barrier: 'READ_YOUR_WRITES',
+      via: 'shacl-over-rl-closure',
+      extraChecks: {
+        closureEpoch: snapshot.epoch,
+        closureDigest: report.closureDigest,
+      },
+      explainExtra: { face: 'reasoning' },
+    };
+  });
+
+  router.add('POST', '/v1/ontology/reasoning/traverse', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const body = projectionBody(ctx.body, ['start', 'hopCap', 'epoch']);
+    const epoch = parseProjectionEpoch(body['epoch']);
+    const snapshot = ontologySnapshot(ctx.tenant);
+    if (epoch !== undefined) assertProjectionEpoch(epoch, snapshot.epoch);
+    const document = buildOntologyDocument(snapshot.asserted);
+    const traversal = evaluateProjectionTraverse(document, {
+      start: body['start'],
+      hopCap: body['hopCap'],
+    });
+    return {
+      status: 200,
+      results: traversal,
+      applied: engine.lsn,
+      projection: 'ontology',
+      barrier: 'READ_YOUR_WRITES',
+      via: 'typed-traversal',
+      extraChecks: {
+        closureEpoch: snapshot.epoch,
+        closureDigest: assertedProjectionDigest(snapshot),
+      },
+      explainExtra: { face: 'reasoning' },
+    };
+  });
+
+  router.add('GET', '/v1/ontology/documents/current', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const snapshot = ontologySnapshot(ctx.tenant);
+    const document = buildOntologyDocument(snapshot.asserted);
+    return {
+      status: 200,
+      results: {
+        epoch: snapshot.epoch,
+        classes: document.classes,
+        properties: document.properties.map((property) => ({
+          id: property.id,
+          label: property.label,
+          domain: property.domain,
+          range: property.range,
+          redacted: false,
+        })),
+      },
+      applied: engine.lsn,
+      projection: 'ontology',
+      barrier: 'READ_YOUR_WRITES',
+      extraChecks: {
+        closureEpoch: snapshot.epoch,
+        closureDigest: assertedProjectionDigest(snapshot),
+        masked: [],
+      },
+      explainExtra: { face: 'document' },
+    };
+  });
+  }
 
   const jobAccepted = (job: JobRecord, duplicate: boolean): Reply => ({
     status: 202,
@@ -1530,7 +1762,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       const tenant = parseTenant(headerValue(req.headers['x-nova-tenant']));
       consumeRate(tenant, principal);
       const operation =
-        dataPlaneOperation(method, pathname) ??
+        dataPlaneOperation(method, pathname, config.ontology.projection.enabled) ??
         (aiGateway === null ? null : aiGateway.dataPlaneOperation(method, pathname)) ??
         (workbenchGateway === null ? null : workbenchGateway.dataPlaneOperation(method, pathname));
       if (operation !== null) {

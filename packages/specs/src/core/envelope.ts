@@ -18,6 +18,10 @@ export interface EnvelopeExplain {
   readonly projection: string;
   readonly via: string;
   readonly watermark: number;
+  readonly face?: string;
+  readonly operators?: readonly string[];
+  readonly regime?: string;
+  readonly [key: string]: unknown;
 }
 
 export interface Envelope<T = unknown> {

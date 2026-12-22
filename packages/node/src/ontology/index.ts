@@ -7,3 +7,4 @@ export * from './federation/federation.ts';
 export * from './register.ts';
 export * from './support/rdf-index.ts';
 export * from './grounding/index.ts';
+export * from './projection/index.ts';

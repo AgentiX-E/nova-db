@@ -13,6 +13,7 @@ export interface EnvelopeOptions {
   readonly projection?: string;
   readonly via?: string;
   readonly extraChecks?: Readonly<Record<string, unknown>>;
+  readonly explainExtra?: Readonly<Record<string, unknown>>;
 }
 
 function deepFreeze<T>(value: T): T {
@@ -44,6 +45,7 @@ export function envelope<T>(results: T, options: EnvelopeOptions): Envelope<T> {
     projection: options.projection ?? 'native',
     via: options.via ?? 'node',
     watermark: options.applied,
+    ...(options.explainExtra ?? {}),
   };
   return deepFreeze({
     results,

@@ -141,6 +141,33 @@ export interface ExtensionsConfig {
   readonly virtualization: boolean;
 }
 
+/** Entailment regime selectable for the third projection query face. */
+export type OntologyEntailment = 'none' | 'rdfs' | 'rl';
+
+export interface OntologyProjectionConfig {
+  readonly enabled: boolean;
+  readonly entailment: { readonly default: OntologyEntailment };
+  readonly epochFence: boolean;
+  readonly closure: { readonly maxIterations: number };
+}
+
+export interface OntologyGroundingConfig {
+  readonly maxMentions: number;
+  readonly caseFold: boolean;
+}
+
+export interface OntologyMappingSyncConfig {
+  readonly enabled: boolean;
+  readonly intervalMillis: number;
+  readonly autoPublish: boolean;
+}
+
+export interface OntologyConfig {
+  readonly projection: OntologyProjectionConfig;
+  readonly grounding: OntologyGroundingConfig;
+  readonly mapping: { readonly sync: OntologyMappingSyncConfig };
+}
+
 /** Frozen, validated startup configuration (the only required field is dataDir). */
 export interface UserConfig {
   readonly dataDir: string;
@@ -160,4 +187,5 @@ export interface UserConfig {
   readonly embedding: EmbeddingConfig;
   readonly ai: AiConfig;
   readonly extensions: ExtensionsConfig;
+  readonly ontology: OntologyConfig;
 }
