@@ -1,5 +1,6 @@
 packages:
   - "packages/*"
+  - "packages/extensions/*"
 
 minimumReleaseAgeExclude:
   - "@agentix-e/db-extension@3.0.0"

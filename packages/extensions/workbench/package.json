@@ -1,0 +1,36 @@
+{
+  "name": "@agentix-e/novadb-extension-workbench",
+  "version": "0.1.0",
+  "description": "NovaDB Workbench extension: descriptor validation, renderer negotiation, AG-UI streams, link/audit session layer and browser assets",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "development": "./src/index.ts",
+      "import": "./dist/src/index.js"
+    },
+    "./ui": "./ui/index.html",
+    "./ui/*": "./ui/*"
+  },
+  "bin": {
+    "workbench-gateway": "./bin/workbench-gateway.mjs"
+  },
+  "files": [
+    "dist",
+    "bin",
+    "ui"
+  ],
+  "scripts": {
+    "build": "tsc -b --pretty false"
+  },
+  "dependencies": {
+    "@agentix-e/db-node": "3.0.0",
+    "@agentix-e/nl2charts-core": "1.0.0",
+    "@agentix-e/nl2charts-openui": "1.0.0",
+    "@agentix-e/nl2charts-spec": "1.0.0",
+    "@agentix-e/novadb-specs": "workspace:*"
+  }
+}

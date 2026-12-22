@@ -14,15 +14,15 @@ import {
   resolveLocale,
   validateCopyCatalogs,
   type CopyConfig,
-} from '../src/workbench/copy.ts';
-import { buildLayoutView, isLayoutView } from '../src/workbench/layout.ts';
-import { buildActionEvent, forwardTarget, parseActionRequest } from '../src/workbench/actions.ts';
-import { paginateView, parseWindowQuery } from '../src/workbench/window.ts';
-import { WorkbenchAuditLog, digestResult, replayAudit, verifyAuditChain } from '../src/workbench/audit.ts';
-import { applyViewAcl } from '../src/workbench/redact.ts';
-import { RendererRegistry, createRendererRegistry } from '../src/workbench/registry.ts';
-import { WorkbenchService } from '../src/workbench/service.ts';
-import { validateViewDescriptor } from '../src/workbench/descriptor.ts';
+} from '@agentix-e/novadb-extension-workbench';
+import { buildLayoutView, isLayoutView } from '@agentix-e/novadb-extension-workbench';
+import { buildActionEvent, forwardTarget, parseActionRequest } from '@agentix-e/novadb-extension-workbench';
+import { paginateView, parseWindowQuery } from '@agentix-e/novadb-extension-workbench';
+import { WorkbenchAuditLog, digestResult, replayAudit, verifyAuditChain } from '@agentix-e/novadb-extension-workbench';
+import { applyViewAcl } from '@agentix-e/novadb-extension-workbench';
+import { RendererRegistry, createRendererRegistry } from '@agentix-e/novadb-extension-workbench';
+import { WorkbenchService } from '@agentix-e/novadb-extension-workbench';
+import { validateViewDescriptor } from '@agentix-e/novadb-extension-workbench';
 
 const LIMITS: EngineLimits = {
   maxItemBytes: 262_144,

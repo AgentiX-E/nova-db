@@ -12,31 +12,31 @@ import {
   deriveViewId,
   isWorkbenchKind,
   validateViewDescriptor,
-} from '../src/workbench/descriptor.ts';
-import { applyViewAcl } from '../src/workbench/redact.ts';
+} from '@agentix-e/novadb-extension-workbench';
+import { applyViewAcl } from '@agentix-e/novadb-extension-workbench';
 import {
   CORE_CAPABILITIES,
   RendererRegistry,
   createRendererRegistry,
   validateCapabilityNames,
-} from '../src/workbench/registry.ts';
+} from '@agentix-e/novadb-extension-workbench';
 import {
   AguiStream,
   eventFamily,
   formatSseFrame,
   formatSseStream,
   parseSseFrames,
-} from '../src/workbench/agui.ts';
+} from '@agentix-e/novadb-extension-workbench';
 import {
   MAX_CHART_ROWS,
   chartContract,
   compileChartBoard,
   mapChartError,
   openUiProgram,
-} from '../src/workbench/charts.ts';
-import { buildUiManifest } from '../src/workbench/ui.ts';
-import { UI_SECURITY_HEADERS, loadUiAsset } from '../src/workbench/assets.ts';
-import { WorkbenchService, adaptView } from '../src/workbench/service.ts';
+} from '@agentix-e/novadb-extension-workbench';
+import { buildUiManifest } from '@agentix-e/novadb-extension-workbench';
+import { UI_SECURITY_HEADERS, loadUiAsset } from '@agentix-e/novadb-extension-workbench';
+import { WorkbenchService, adaptView } from '@agentix-e/novadb-extension-workbench';
 
 const LIMITS: EngineLimits = {
   maxItemBytes: 262_144,

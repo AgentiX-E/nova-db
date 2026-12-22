@@ -213,6 +213,30 @@ importers:
         specifier: workspace:*
         version: link:../specs
 
+  packages/extensions/ai:
+    devDependencies:
+      '@agentix-e/novadb-specs':
+        specifier: workspace:*
+        version: link:../../specs
+
+  packages/extensions/workbench:
+    dependencies:
+      '@agentix-e/db-node':
+        specifier: 3.0.0
+        version: 3.0.0
+      '@agentix-e/nl2charts-core':
+        specifier: 1.0.0
+        version: 1.0.0
+      '@agentix-e/nl2charts-openui':
+        specifier: 1.0.0
+        version: 1.0.0(zod@4.6.7)
+      '@agentix-e/nl2charts-spec':
+        specifier: 1.0.0
+        version: 1.0.0
+      '@agentix-e/novadb-specs':
+        specifier: workspace:*
+        version: link:../../specs
+
   packages/federation:
     dependencies:
       '@agentix-e/db-federation':
@@ -233,18 +257,12 @@ importers:
       '@agentix-e/db-node':
         specifier: 3.0.0
         version: 3.0.0
-      '@agentix-e/nl2charts-chart':
-        specifier: 1.0.0
-        version: 1.0.0
-      '@agentix-e/nl2charts-core':
-        specifier: 1.0.0
-        version: 1.0.0
-      '@agentix-e/nl2charts-openui':
-        specifier: 1.0.0
-        version: 1.0.0(zod@4.6.7)
-      '@agentix-e/nl2charts-spec':
-        specifier: 1.0.0
-        version: 1.0.0
+      '@agentix-e/novadb-extension-ai':
+        specifier: workspace:*
+        version: link:../extensions/ai
+      '@agentix-e/novadb-extension-workbench':
+        specifier: workspace:*
+        version: link:../extensions/workbench
       '@agentix-e/novadb-specs':
         specifier: workspace:*
         version: link:../specs

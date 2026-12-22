@@ -7,10 +7,10 @@ import { join } from 'node:path';
 import { parseUserConfig } from '../src/config.ts';
 import { createNovaServer, type NovaServer } from '../src/http/server.ts';
 import { NovaError } from '../src/errors.ts';
-import { createAiPlane, type AiPlaneOptions } from '../src/ai/service.ts';
-import type { LlmCompletion, LlmProvider, NormalizedLlmRequest } from '../src/ai/llm.ts';
-import type { EmbeddingCompletion, EmbeddingProvider } from '../src/ai/embedding.ts';
-import { EMBEDDING_TOKEN, LLM_TOKEN } from '../src/ai/registry.ts';
+import { createAiPlane, type AiPlaneOptions } from '@agentix-e/novadb-extension-ai';
+import type { LlmCompletion, LlmProvider, NormalizedLlmRequest } from '@agentix-e/novadb-extension-ai';
+import type { EmbeddingCompletion, EmbeddingProvider } from '@agentix-e/novadb-extension-ai';
+import { EMBEDDING_TOKEN, LLM_TOKEN } from '@agentix-e/novadb-extension-ai';
 
 interface TestServer {
   base: string;

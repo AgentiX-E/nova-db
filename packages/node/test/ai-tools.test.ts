@@ -18,8 +18,8 @@ import {
   type LlmStreamDelta,
   type LlmStreamHandle,
   type NormalizedLlmRequest,
-} from '../src/ai/llm.ts';
-import { createAiPlane } from '../src/ai/service.ts';
+} from '@agentix-e/novadb-extension-ai';
+import { createAiPlane } from '@agentix-e/novadb-extension-ai';
 
 interface UpstreamRequest {
   readonly url: string;

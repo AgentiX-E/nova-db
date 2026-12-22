@@ -41,6 +41,7 @@ export type {
 export type {
   AuthConfig,
   AuthMode,
+  ExtensionsConfig,
   LimitsConfig,
   ListenConfig,
   PgConfig,

@@ -480,6 +480,30 @@ export class NovaError extends Error {
     this.context = context;
   }
 
+  /**
+   * Extension packages own their error classes because they cannot import the
+   * node package. Recognise the same structured shape so extension errors keep
+   * their catalogue status and problem body across the package boundary.
+   */
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    if (!(value instanceof Error)) return false;
+    const candidate = value as {
+      code?: unknown;
+      status?: unknown;
+      title?: unknown;
+      retryable?: unknown;
+      toProblem?: unknown;
+    };
+    return (
+      typeof candidate.code === 'string' &&
+      isNovaErrorCode(candidate.code) &&
+      typeof candidate.status === 'number' &&
+      typeof candidate.title === 'string' &&
+      typeof candidate.retryable === 'boolean' &&
+      typeof candidate.toProblem === 'function'
+    );
+  }
+
   toProblem(): ProblemBody {
     return {
       type: `urn:novadb:error:${this.code}`,

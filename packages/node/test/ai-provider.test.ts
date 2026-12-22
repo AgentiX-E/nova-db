@@ -7,29 +7,29 @@ import {
   parseRetryAfterMs,
   postJson,
   TransportFailure,
-} from '../src/ai/transport.ts';
+} from '@agentix-e/novadb-extension-ai';
 import {
   EMBEDDING_TOKEN,
   EMBEDDING_TOKEN_ALIAS,
   LLM_TOKEN,
   LLM_TOKEN_ALIAS,
   ProviderRegistry,
-} from '../src/ai/registry.ts';
+} from '@agentix-e/novadb-extension-ai';
 import {
   fromWireResponse,
   normalizeEffort,
   OpenAiCompatibleLlmProvider,
   toWireBody,
   type NormalizedLlmRequest,
-} from '../src/ai/llm.ts';
+} from '@agentix-e/novadb-extension-ai';
 import {
   EmbeddingCache,
   HttpEmbeddingProvider,
   l2Normalize,
   LocalHashEmbeddingProvider,
   parseEmbeddingResponse,
-} from '../src/ai/embedding.ts';
-import { AiUsageLedger } from '../src/ai/budget.ts';
+} from '@agentix-e/novadb-extension-ai';
+import { AiUsageLedger } from '@agentix-e/novadb-extension-ai';
 
 interface TestServer {
   readonly url: string;

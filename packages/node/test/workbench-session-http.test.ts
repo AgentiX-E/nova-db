@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseUserConfig } from '../src/config.ts';
 import { createNovaServer, type NovaServer } from '../src/http/server.ts';
-import { parseSseFrames } from '../src/workbench/agui.ts';
+import { parseSseFrames } from '@agentix-e/novadb-extension-workbench';
 
 interface TestServer {
   base: string;

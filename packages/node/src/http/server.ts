@@ -29,26 +29,18 @@ import {
   queryWithServiceFederation,
 } from '../service/federation.ts';
 import { Router } from './router.ts';
-import { join } from 'node:path';
-import { loadUiAsset, UI_SECURITY_HEADERS } from '../workbench/assets.ts';
-import { WorkbenchService } from '../workbench/service.ts';
-import { WORKBENCH_STATE_FILENAME } from '../workbench/state.ts';
-import { createAiPlane, type AiPlaneOptions } from '../ai/service.ts';
 import {
-  formatOpenAiChatChunk,
-  formatOpenAiChatCompletion,
-  formatOpenAiEmbeddings,
-  formatOpenAiError,
-  formatOpenAiModels,
-  formatOpenAiUsageChunk,
-  isOpenAiPath,
-  normalizeOpenAiError,
-  parseOpenAiChat,
-  parseOpenAiEmbeddings,
-} from '../ai/openai.ts';
-import { parseWindowQuery } from '../workbench/window.ts';
+  createWorkbenchGateway,
+  type WorkbenchAssetLoader,
+  type WorkbenchHttpContext,
+} from '@agentix-e/novadb-extension-workbench';
+import {
+  createAiGateway,
+  type AiHttpContext,
+  type AiPlaneOptions,
+} from '@agentix-e/novadb-extension-ai';
 
-const CAPABILITIES: readonly string[] = [
+const BASE_CAPABILITIES: readonly string[] = [
   'tables',
   'items',
   'batch-write',
@@ -64,8 +56,6 @@ const CAPABILITIES: readonly string[] = [
   'queries',
   'manifests',
   'tenancy',
-  'workbench',
-  'ai',
 ];
 
 const TENANT_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -198,13 +188,6 @@ function parseIfNoneMatch(header: string | string[] | undefined): boolean {
   return true;
 }
 
-function canonicalPath(pathname: string): string {
-  if (pathname.startsWith('/v1/llm/') || pathname.startsWith('/v1/embedding/')) {
-    return pathname.slice(3);
-  }
-  return pathname;
-}
-
 function parseTenant(header: string | string[] | undefined): string {
   const value = headerValue(header);
   if (value === undefined) return 'default';
@@ -315,23 +298,7 @@ function resolvePrincipal(config: UserConfig, headers: IncomingMessage['headers'
 }
 
 function dataPlaneOperation(method: string, pathname: string): string | null {
-  if (pathname === '/queries' || pathname === '/workbench/charts/compile') return 'novadb.query:execute';
-  if (pathname === '/v1/chat/completions' || pathname === '/v1/models') {
-    return 'novadb.extension.llm:invoke';
-  }
-  if (pathname === '/v1/embeddings') return 'novadb.extension.embedding:query';
-  if (
-    pathname === '/llm/chat' ||
-    pathname.startsWith('/llm/') ||
-    pathname === '/ai/usage' ||
-    pathname.startsWith('/admin/llm/')
-  ) {
-    return 'novadb.extension.llm:invoke';
-  }
-  if (pathname.startsWith('/embedding/') || pathname.startsWith('/admin/embedding/')) {
-    return 'novadb.extension.embedding:query';
-  }
-  if (pathname === '/workbench' || pathname.startsWith('/workbench/')) return 'novadb.view:read';
+  if (pathname === '/queries') return 'novadb.query:execute';
   if (pathname === '/views' || pathname.startsWith('/views/')) {
     return method === 'GET' ? 'novadb.view:read' : 'novadb.table:write';
   }
@@ -360,8 +327,10 @@ function writeProblem(res: ServerResponse, error: NovaError): void {
   res.end(body);
 }
 
-function writeOpenAiError(res: ServerResponse, error: NovaError): void {
-  const formatted = formatOpenAiError(error);
+function writeOpenAiError(
+  res: ServerResponse,
+  formatted: { readonly status: number; readonly body: Record<string, unknown> },
+): void {
   const body = Buffer.from(JSON.stringify(formatted.body), 'utf8');
   res.writeHead(formatted.status, {
     'content-type': 'application/json; charset=utf-8',
@@ -483,24 +452,52 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     limits: config.limits,
   });
   const router = new Router<RequestContext, Reply>();
+  const lsn = (): number => engine.lsn;
+  const staticAssets = new Map<string, WorkbenchAssetLoader>();
+  const workbenchGateway =
+    config.extensions.workbench
+      ? createWorkbenchGateway({ workbench: config.workbench, dataDir: config.dataDir })
+      : null;
+  const aiGateway =
+    config.extensions.ai
+      ? createAiGateway({
+          config,
+          ...(options.ai === undefined ? {} : { options: options.ai }),
+        })
+      : null;
+  const capabilities: readonly string[] = Object.freeze([
+    ...BASE_CAPABILITIES,
+    ...(workbenchGateway === null ? [] : ['workbench']),
+    ...(aiGateway === null ? [] : ['ai']),
+  ]);
   const pgServer: PgServer | null = config.pg.enabled
-    ? createPgServer({ engine, pg: config.pg, capabilities: CAPABILITIES })
+    ? createPgServer({ engine, pg: config.pg, capabilities })
     : null;
   const serviceFederation = new ServiceFederationClient(config.federation);
-  const workbench = new WorkbenchService(engine, {
-    linkMaxHops: config.workbench.link.maxHops,
-    linkChannels: config.workbench.link.channels,
-    transports: config.workbench.transports,
-    auditEnabled: config.workbench.audit.enabled,
-    supportedMajors: config.workbench.supportedMajors,
-    allowThirdPartyRenderers: config.workbench.allowThirdPartyRenderers,
-    rendererDefaultPriority: config.workbench.rendererDefaultPriority,
-    actionForwarding: config.workbench.actionForwarding,
-    copy: config.workbench.copy,
-    statePath: join(config.dataDir, WORKBENCH_STATE_FILENAME),
-    persistenceEnabled: config.workbench.persistence.enabled,
-  });
-  const ai = createAiPlane(config, options.ai);
+  if (workbenchGateway !== null) {
+    workbenchGateway.register({
+      engine: engine as unknown as Parameters<typeof workbenchGateway.register>[0]['engine'],
+      lsn,
+      add(method, pattern, handler) {
+        router.add(method, pattern, async (params, ctx) =>
+          (await handler(params, ctx as unknown as WorkbenchHttpContext)) as unknown as Reply,
+        );
+      },
+      addStaticAsset(pathname, load) {
+        staticAssets.set(pathname, load);
+      },
+    });
+  }
+  if (aiGateway !== null) {
+    aiGateway.register({
+      lsn,
+      add(method, pattern, handler) {
+        router.add(method, pattern, async (params, ctx) =>
+          (await handler(params, ctx as unknown as AiHttpContext)) as unknown as Reply,
+        );
+      },
+    });
+  }
   let rateWindow = -1;
   const rateCounts = new Map<string, number>();
   const consumeRate = (tenant: string, principal: string): void => {
@@ -523,198 +520,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     rateCounts.set(key, used + 1);
   };
 
-  router.add('POST', '/llm/chat', async (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return { status: 200, results: await ai.chat(ctx.tenant, ctx.body), applied: engine.lsn };
-  });
-
-  router.add('POST', '/llm/chat/stream', async (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    const session = await ai.chatStream(ctx.tenant, ctx.body);
-    return {
-      status: 200,
-      applied: engine.lsn,
-      results: null,
-      stream: async (res) => {
-        res.writeHead(200, {
-          'content-type': 'text/event-stream; charset=utf-8',
-          'cache-control': 'no-store',
-          'x-accel-buffering': 'no',
-        });
-        try {
-          for (;;) {
-            const delta = await session.next();
-            if (delta === null) break;
-            res.write(`data: ${JSON.stringify(delta)}\n\n`);
-          }
-          res.write('data: [DONE]\n\n');
-        } catch (error) {
-          const failure = error as NovaError;
-          res.write(
-            `data: ${JSON.stringify({
-              error: {
-                code: failure.code,
-                ...(failure.detail === undefined ? {} : { detail: failure.detail }),
-                retryable: failure.retryable,
-              },
-            })}\n\n`,
-          );
-          res.write('data: [DONE]\n\n');
-        } finally {
-          await session.close().catch(() => undefined);
-          res.end();
-        }
-      },
-    };
-  });
-
-  router.add('POST', '/embedding/embed', async (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return { status: 200, results: await ai.embed(ctx.tenant, ctx.body), applied: engine.lsn };
-  });
-
-  router.add('GET', '/ai/usage', (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return { status: 200, results: ai.usage(ctx.tenant), applied: engine.lsn };
-  });
-
-  router.add('GET', '/admin/llm/capabilities', (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return { status: 200, results: ai.llmCapabilities(), applied: engine.lsn };
-  });
-
-  router.add('POST', '/admin/llm/resolve', (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return { status: 200, results: ai.resolveLlm(ctx.body), applied: engine.lsn };
-  });
-
-  router.add('POST', '/admin/llm/providers', (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return { status: 200, results: ai.registerLlmProvider(ctx.body), applied: engine.lsn };
-  });
-
-  router.add('GET', '/admin/embedding/capabilities', (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return {
-      status: 200,
-      results: ai.embeddingCapabilities(ctx.tenant),
-      applied: engine.lsn,
-    };
-  });
-
-  router.add('POST', '/admin/embedding/resolve', (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return { status: 200, results: ai.resolveEmbedding(ctx.body), applied: engine.lsn };
-  });
-
-  router.add('POST', '/admin/embedding/providers', (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return { status: 200, results: ai.registerEmbeddingProvider(ctx.body), applied: engine.lsn };
-  });
-
-  router.add('POST', '/v1/chat/completions', async (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    const parsed = parseOpenAiChat(ctx.body);
-    if (!parsed.stream) {
-      const completion = await ai.chat(ctx.tenant, parsed.body);
-      return {
-        status: 200,
-        applied: engine.lsn,
-        results: null,
-        raw: {
-          status: 200,
-          contentType: 'application/json; charset=utf-8',
-          body: JSON.stringify(
-            formatOpenAiChatCompletion(
-              `chatcmpl-${randomUUID().replace(/-/g, '')}`,
-              Math.floor(Date.now() / 1000),
-              completion,
-            ),
-          ),
-        },
-      };
-    }
-    const session = await ai.chatStream(ctx.tenant, parsed.body);
-    const id = `chatcmpl-${randomUUID().replace(/-/g, '')}`;
-    const created = Math.floor(Date.now() / 1000);
-    return {
-      status: 200,
-      applied: engine.lsn,
-      results: null,
-      stream: async (res) => {
-        res.writeHead(200, {
-          'content-type': 'text/event-stream; charset=utf-8',
-          'cache-control': 'no-store',
-          'x-accel-buffering': 'no',
-        });
-        const frame = (payload: Record<string, unknown>): void => {
-          res.write(`data: ${JSON.stringify(payload)}\n\n`);
-        };
-        frame(formatOpenAiChatChunk(id, created, parsed.model, { role: 'assistant' }, null));
-        try {
-          for (;;) {
-            const delta = await session.next();
-            if (delta === null) break;
-            const body: Record<string, unknown> = {};
-            if (delta.content !== undefined) body.content = delta.content;
-            if (delta.reasoningContent !== undefined) {
-              body.reasoning_content = delta.reasoningContent;
-            }
-            if (delta.toolCalls !== undefined) body.tool_calls = delta.toolCalls;
-            frame(
-              formatOpenAiChatChunk(id, created, parsed.model, body, delta.finishReason ?? null),
-            );
-          }
-          if (parsed.includeUsage) {
-            frame(formatOpenAiUsageChunk(id, created, parsed.model, session.usage()));
-          }
-          res.write('data: [DONE]\n\n');
-        } catch (error) {
-          frame(formatOpenAiError(normalizeOpenAiError(error)).body);
-          res.write('data: [DONE]\n\n');
-        } finally {
-          await session.close().catch(() => undefined);
-          res.end();
-        }
-      },
-    };
-  });
-
-  router.add('POST', '/v1/embeddings', async (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    const parsed = parseOpenAiEmbeddings(ctx.body);
-    const result = await ai.embed(ctx.tenant, { model: parsed.model, input: [...parsed.input] });
-    return {
-      status: 200,
-      applied: engine.lsn,
-      results: null,
-      raw: {
-        status: 200,
-        contentType: 'application/json; charset=utf-8',
-        body: JSON.stringify(formatOpenAiEmbeddings(result, parsed.encodingFormat)),
-      },
-    };
-  });
-
-  router.add('GET', '/v1/models', (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return {
-      status: 200,
-      applied: engine.lsn,
-      results: null,
-      raw: {
-        status: 200,
-        contentType: 'application/json; charset=utf-8',
-        body: JSON.stringify(
-          formatOpenAiModels(ai.openAiModels(), Math.floor(Date.now() / 1000)),
-        ),
-      },
-    };
-  });
-
   router.add('GET', '/capabilities', () => ({
     status: 200,
-    results: { profile: config.profile, capabilities: CAPABILITIES },
+    results: { profile: config.profile, capabilities },
     applied: engine.lsn,
   }));
 
@@ -1387,266 +1195,6 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   });
 
 
-  const parseCapabilityParam = (url: URL, name: string): readonly string[] | undefined => {
-    const raw = url.searchParams.get(name);
-    if (raw === null) return undefined;
-    return raw.split(',').map((entry) => entry.trim());
-  };
-
-  const parseRolesHeader = (headers: IncomingMessage['headers']): readonly string[] => {
-    const roleHeader = headerValue(headers['x-novadb-roles']);
-    return roleHeader === undefined
-      ? []
-      : roleHeader
-          .split(',')
-          .map((role) => role.trim())
-          .filter((role) => role.length > 0);
-  };
-
-  router.add('GET', '/workbench/capabilities', () => ({
-    status: 200,
-    results: workbench.capabilities(),
-    applied: engine.lsn,
-  }));
-
-  router.add('GET', '/workbench/renderers', () => ({
-    status: 200,
-    results: { renderers: workbench.renderers() },
-    applied: engine.lsn,
-  }));
-
-  router.add('POST', '/workbench/renderers', (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return {
-      status: 201,
-      results: workbench.registerRenderer(ctx.body),
-      applied: engine.lsn,
-    };
-  });
-
-  router.add('DELETE', '/workbench/renderers/:name', (params, ctx) => {
-    checkQueryKeys(ctx.url, new Set(['force']));
-    const forceRaw = ctx.url.searchParams.get('force');
-    if (forceRaw !== null && forceRaw !== 'true' && forceRaw !== 'false') {
-      throw new NovaError('E_VIEW_BAD_INPUT', "force must be 'true' or 'false'");
-    }
-    return {
-      status: 200,
-      results: workbench.removeRenderer(params.name!, forceRaw === 'true'),
-      applied: engine.lsn,
-    };
-  });
-
-  router.add('GET', '/workbench/charts/contract', () => ({
-    status: 200,
-    results: workbench.chartContract(),
-    applied: engine.lsn,
-  }));
-
-  router.add('POST', '/workbench/charts/compile', (_params, ctx) => {
-    const compiled = workbench.compileChart(ctx.tenant, ctx.body);
-    return {
-      status: 200,
-      results: { view: compiled.view, numericProps: compiled.numericProps },
-      applied: engine.lsn,
-    };
-  });
-
-  router.add('GET', '/workbench/data/:queryRef', (params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return {
-      status: 200,
-      results: workbench.getData(ctx.tenant, params.queryRef!),
-      applied: engine.lsn,
-    };
-  });
-
-  router.add('GET', '/workbench/views', (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return {
-      status: 200,
-      results: { views: workbench.listViews(ctx.tenant) },
-      applied: engine.lsn,
-    };
-  });
-
-  router.add('POST', '/workbench/views', (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return {
-      status: 201,
-      results: { view: workbench.storeDescriptor(ctx.tenant, ctx.body) },
-      applied: engine.lsn,
-    };
-  });
-
-  router.add('GET', '/workbench/views/:viewId', (params, ctx) => {
-    checkQueryKeys(ctx.url, new Set(['require', 'prefer', 'mode', 'field', 'cursor', 'limit', 'locale']));
-    const required = parseCapabilityParam(ctx.url, 'require');
-    const preferred = parseCapabilityParam(ctx.url, 'prefer');
-    const mode = ctx.url.searchParams.get('mode');
-    if (mode !== null && mode !== 'strict' && mode !== 'degrade') {
-      throw new NovaError('E_RENDER_CAPABILITY_MALFORMED', "mode must be 'strict' or 'degrade'");
-    }
-    const roles = parseRolesHeader(ctx.headers);
-    const window = parseWindowQuery((name) => ctx.url.searchParams.get(name));
-    const locale = ctx.url.searchParams.get('locale');
-    return {
-      status: 200,
-      results: workbench.getView(
-        ctx.tenant,
-        params.viewId!,
-        {
-          ...(required === undefined ? {} : { require: required }),
-          ...(preferred === undefined ? {} : { prefer: preferred }),
-          ...(mode === null ? {} : { mode }),
-        },
-        roles,
-        {
-          ...(window === undefined ? {} : { window }),
-          ...(locale === null ? {} : { locale }),
-        },
-      ),
-      applied: engine.lsn,
-    };
-  });
-
-  router.add('GET', '/workbench/adapters', () => ({
-    status: 200,
-    results: { adapters: workbench.adapters() },
-    applied: engine.lsn,
-  }));
-
-  router.add('POST', '/workbench/compile', (_params, ctx) => ({
-    status: 200,
-    results: workbench.compileView(ctx.tenant, ctx.body),
-    applied: engine.lsn,
-  }));
-
-  router.add('POST', '/workbench/layouts', (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return {
-      status: 201,
-      results: workbench.createLayout(ctx.tenant, ctx.body),
-      applied: engine.lsn,
-    };
-  });
-
-  router.add('GET', '/workbench/layouts/:layoutId', (params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return {
-      status: 200,
-      results: workbench.getLayout(ctx.tenant, params.layoutId!, parseRolesHeader(ctx.headers)),
-      applied: engine.lsn,
-    };
-  });
-
-  router.add('POST', '/workbench/actions', (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return {
-      status: 200,
-      results: workbench.dispatchAction(ctx.tenant, ctx.body, parseRolesHeader(ctx.headers)),
-      applied: engine.lsn,
-    };
-  });
-
-  router.add('GET', '/workbench/ui/manifest', () => ({
-    status: 200,
-    results: workbench.manifest(),
-    applied: engine.lsn,
-  }));
-
-  router.add('GET', '/workbench/transports', (_params, ctx) => {
-    checkQueryKeys(ctx.url, new Set(['accept', 'require', 'prefer', 'mode']));
-    const accept = parseCapabilityParam(ctx.url, 'accept');
-    const required = parseCapabilityParam(ctx.url, 'require');
-    const preferred = parseCapabilityParam(ctx.url, 'prefer');
-    const mode = ctx.url.searchParams.get('mode');
-    if (mode !== null && mode !== 'strict' && mode !== 'degrade') {
-      throw new NovaError('E_TRANSPORT_MALFORMED', "mode must be 'strict' or 'degrade'");
-    }
-    const decision = workbench.negotiateTransport({
-      ...(accept === undefined ? {} : { accept }),
-      ...(required === undefined ? {} : { require: required }),
-      ...(preferred === undefined ? {} : { prefer: preferred }),
-      ...(mode === null ? {} : { mode }),
-    });
-    return {
-      status: 200,
-      results: {
-        transport: decision.transport,
-        considered: decision.considered,
-        ...(decision.degraded === undefined ? {} : { degraded: decision.degraded }),
-        catalog: workbench.transportCatalog(),
-      },
-      applied: engine.lsn,
-    };
-  });
-
-  router.add('GET', '/workbench/link', (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return { status: 200, results: workbench.linkSnapshot(ctx.tenant), applied: engine.lsn };
-  });
-
-  router.add('POST', '/workbench/link', (_params, ctx) => ({
-    status: 200,
-    results: workbench.linkPublish(ctx.tenant, ctx.body),
-    applied: engine.lsn,
-  }));
-
-  router.add('POST', '/workbench/link/rebase', (_params, ctx) => ({
-    status: 200,
-    results: workbench.linkRebase(ctx.tenant, ctx.body),
-    applied: engine.lsn,
-  }));
-
-  router.add('GET', '/workbench/audit', (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return { status: 200, results: workbench.audit(ctx.tenant), applied: engine.lsn };
-  });
-
-  router.add('POST', '/workbench/replay', (_params, ctx) => ({
-    status: 200,
-    results: workbench.replay(ctx.tenant),
-    applied: engine.lsn,
-  }));
-
-  router.add('GET', '/workbench/stream', (_params, ctx) => {
-    checkQueryKeys(ctx.url, new Set(['viewId', 'transport', 'accept', 'require', 'prefer', 'mode']));
-    const viewId = ctx.url.searchParams.get('viewId');
-    if (viewId === null || viewId.length === 0) {
-      throw new NovaError('E_VIEW_BAD_INPUT', 'viewId query parameter is required');
-    }
-    const accept = parseCapabilityParam(ctx.url, 'accept');
-    const transportName = ctx.url.searchParams.get('transport');
-    const required = parseCapabilityParam(ctx.url, 'require');
-    const preferred = parseCapabilityParam(ctx.url, 'prefer');
-    const mode = ctx.url.searchParams.get('mode');
-    if (mode !== null && mode !== 'strict' && mode !== 'degrade') {
-      throw new NovaError('E_TRANSPORT_MALFORMED', "mode must be 'strict' or 'degrade'");
-    }
-    const effectiveAccept = accept ?? (transportName === null ? undefined : [transportName]);
-    const lastEventId = headerValue(ctx.headers['last-event-id']);
-    return {
-      status: 200,
-      applied: engine.lsn,
-      results: null,
-      raw: {
-        status: 200,
-        contentType: 'text/event-stream; charset=utf-8',
-        headers: { 'cache-control': 'no-store', 'x-workbench-transport': 'sse' },
-        body: workbench.stream(ctx.tenant, viewId, parseRolesHeader(ctx.headers), {
-          requirements: {
-            ...(effectiveAccept === undefined ? {} : { accept: effectiveAccept }),
-            ...(required === undefined ? {} : { require: required }),
-            ...(preferred === undefined ? {} : { prefer: preferred }),
-            ...(mode === null ? {} : { mode }),
-          },
-          ...(lastEventId === undefined ? {} : { lastEventId }),
-        }),
-      },
-    };
-  });
-
   const server = createServer((req, res) => {
     void handle(req, res);
   });
@@ -1656,25 +1204,24 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     let openAiFacade = false;
     try {
       const url = new URL(req.url as string, 'http://localhost');
-      openAiFacade = isOpenAiPath(url.pathname);
+      openAiFacade = aiGateway !== null && aiGateway.isOpenAiPath(url.pathname);
       const method = req.method as string;
-      const pathname = canonicalPath(url.pathname);
-      if (
-        (url.pathname === '/workbench/ui' || url.pathname.startsWith('/workbench/ui/')) &&
-        url.pathname !== '/workbench/ui/manifest'
-      ) {
+      let pathname = url.pathname;
+      if (aiGateway !== null) pathname = aiGateway.normalizePath(pathname);
+      const assetLoader = staticAssets.get(url.pathname);
+      if (assetLoader !== undefined) {
         if (method !== 'GET') {
           throw new NovaError('E_METHOD_NOT_ALLOWED', `${method} is not allowed on ${url.pathname}`, {
             allowed: ['GET'],
           });
         }
-        const asset = loadUiAsset(url.pathname);
+        const asset = assetLoader();
         if (asset === null) throw new NovaError('E_NOT_FOUND', `no route for ${url.pathname}`);
         const body = Buffer.from(asset.body, 'utf8');
         res.writeHead(200, {
           'content-type': asset.contentType,
           'content-length': String(body.length),
-          ...UI_SECURITY_HEADERS,
+          ...asset.headers,
         });
         res.end(body);
         return;
@@ -1682,7 +1229,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       const principal = resolvePrincipal(config, req.headers);
       const tenant = parseTenant(headerValue(req.headers['x-nova-tenant']));
       consumeRate(tenant, principal);
-      const operation = dataPlaneOperation(method, pathname);
+      const operation =
+        dataPlaneOperation(method, pathname) ??
+        (aiGateway === null ? null : aiGateway.dataPlaneOperation(method, pathname)) ??
+        (workbenchGateway === null ? null : workbenchGateway.dataPlaneOperation(method, pathname));
       if (operation !== null) {
         engine.authorizeDataPlane(tenant, principal, operation);
         releaseTenant = engine.enterTenant(tenant);
@@ -1722,11 +1272,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       if (reply.stream !== undefined) {
         await reply.stream(res);
       } else {
-        writeEnvelope(res, reply, CAPABILITIES);
+        writeEnvelope(res, reply, capabilities);
       }
     } catch (error) {
       const failure = error instanceof NovaError ? error : new NovaError('E_INTERNAL');
-      if (openAiFacade) writeOpenAiError(res, failure);
+      if (openAiFacade && aiGateway !== null) writeOpenAiError(res, aiGateway.formatError(failure));
       else writeProblem(res, failure);
     } finally {
       if (releaseTenant !== null) releaseTenant();

@@ -25,6 +25,12 @@ const workspaceRoots = [];
 for (const pkg of readdirSync(join(ROOT, 'packages')).sort()) {
   const base = join(ROOT, 'packages', pkg);
   if (existsSync(join(base, 'test'))) workspaceRoots.push(base);
+  if (pkg === 'extensions') {
+    for (const ext of readdirSync(base).sort()) {
+      const nested = join(base, ext);
+      if (existsSync(join(nested, 'test'))) workspaceRoots.push(nested);
+    }
+  }
 }
 for (const root of workspaceRoots) collectTestFiles(join(root, 'test'), testFiles);
 if (testFiles.length === 0) {
@@ -41,6 +47,7 @@ const args = [
   '--exclude=**/bin/**',
   '--exclude=**/node_modules/**',
   'node',
+  '--conditions=development',
   '--test',
   '--test-concurrency=2',
   ...testFiles,

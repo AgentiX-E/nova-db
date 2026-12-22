@@ -4,8 +4,8 @@ import { EventType } from '@ag-ui/core';
 import { EventEncoder } from '@ag-ui/encoder';
 import type { AgUiEvent, JsonValue, LinkError, WorkbenchAuditEntry } from '@agentix-e/novadb-specs';
 import { NovaError } from '../src/errors.ts';
-import { AguiStream, formatSseFrame, parseSseFrames } from '../src/workbench/agui.ts';
-import { AGUI_CORE_EVENTS } from '../src/workbench/descriptor.ts';
+import { AguiStream, formatSseFrame, parseSseFrames } from '@agentix-e/novadb-extension-workbench';
+import { AGUI_CORE_EVENTS } from '@agentix-e/novadb-extension-workbench';
 import {
   AUDIT_GENESIS,
   WorkbenchAuditLog,
@@ -13,8 +13,8 @@ import {
   digestResult,
   replayAudit,
   verifyAuditChain,
-} from '../src/workbench/audit.ts';
-import { LinkBus } from '../src/workbench/link.ts';
+} from '@agentix-e/novadb-extension-workbench';
+import { LinkBus } from '@agentix-e/novadb-extension-workbench';
 import {
   TRANSPORTS,
   classifyEvent,
@@ -22,7 +22,7 @@ import {
   negotiateTransport,
   resumeFrom,
   transportCatalog,
-} from '../src/workbench/transport.ts';
+} from '@agentix-e/novadb-extension-workbench';
 
 function captureError(fn: () => unknown): NovaError {
   try {

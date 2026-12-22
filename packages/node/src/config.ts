@@ -24,11 +24,12 @@ import type {
   WorkbenchConfig,
   WorkbenchCopyConfig,
   WorkbenchPersistenceConfig,
+  ExtensionsConfig,
 } from '@agentix-e/novadb-specs';
 import { ConfigError } from './errors.ts';
 import { parseHbaLine } from './pg/hba.ts';
 import { deriveScramVerifier } from './pg/scram.ts';
-import { isCopyKey, isLocaleTag } from './workbench/copy.ts';
+import { isCopyKey, isLocaleTag } from '@agentix-e/novadb-extension-workbench';
 
 const TOP_LEVEL_KEYS = new Set([
   'dataDir',
@@ -47,6 +48,7 @@ const TOP_LEVEL_KEYS = new Set([
   'llm',
   'embedding',
   'ai',
+  'extensions',
 ]);
 const LLM_KEYS = new Set([
   'enabled',
@@ -93,6 +95,7 @@ const AI_CACHE_KEYS = new Set(['enabled', 'scope', 'maxEntries']);
 const AI_AGENT_KEYS = new Set(['maxSteps', 'budgetChars']);
 const AI_USAGE_KEYS = new Set(['scope']);
 const AI_PERSISTENCE_KEYS = new Set(['enabled']);
+const EXTENSIONS_KEYS = new Set(['workbench', 'ai']);
 const AI_PROVIDER_NAME = /^(?:noop|openai-compatible|x-[a-z][a-z0-9-]{0,31})$/;
 const EMBEDDING_PROVIDER_NAME = /^(?:noop|http|local-hash|x-[a-z][a-z0-9-]{0,31})$/;
 const API_KEY_REF = /^(?:env:\/\/)?[A-Za-z_][A-Za-z0-9_]*$/;
@@ -970,6 +973,20 @@ function parseWorkbench(value: unknown): WorkbenchConfig {
   });
 }
 
+/** Parse the optional extension capability switches; both default to enabled. */
+function parseExtensions(value: unknown): ExtensionsConfig {
+  const raw = value === undefined ? {} : expectObject(value, 'extensions', EXTENSIONS_KEYS);
+  const workbench = raw.workbench ?? true;
+  if (typeof workbench !== 'boolean') {
+    throw new ConfigError('extensions.workbench', 'must be a boolean');
+  }
+  const ai = raw.ai ?? true;
+  if (typeof ai !== 'boolean') {
+    throw new ConfigError('extensions.ai', 'must be a boolean');
+  }
+  return Object.freeze({ workbench, ai });
+}
+
 /**
  * Parse and fully validate startup configuration. The returned object is
  * frozen; unknown keys and out-of-range values are rejected with a
@@ -1013,5 +1030,6 @@ export function parseUserConfig(input: unknown): UserConfig {
     llm: parseLlm(raw.llm),
     embedding: parseEmbedding(raw.embedding),
     ai: parseAi(raw.ai),
+    extensions: parseExtensions(raw.extensions),
   });
 }

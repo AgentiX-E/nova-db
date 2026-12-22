@@ -1,0 +1,389 @@
+import type { IncomingMessage } from 'node:http';
+import { join } from 'node:path';
+import type { WorkbenchConfig } from '@agentix-e/novadb-specs';
+import { NovaError } from './errors.ts';
+import { UI_ASSET_PATHS, UI_SECURITY_HEADERS, loadUiAsset } from './assets.ts';
+import { WorkbenchService } from './service.ts';
+import { WORKBENCH_STATE_FILENAME } from './state.ts';
+import type { WorkbenchQueryEngine } from './support/engine.ts';
+import { parseWindowQuery } from './window.ts';
+
+/** Request context handed to Workbench route handlers by the host gateway. */
+export interface WorkbenchHttpContext {
+  readonly method: string;
+  readonly pathname: string;
+  readonly url: URL;
+  readonly headers: IncomingMessage['headers'];
+  readonly tenant: string;
+  readonly principal: string;
+  readonly body: unknown;
+  readonly idempotencyKey: string | undefined;
+}
+
+/** Raw (non-envelope) reply emitted by a Workbench route. */
+export interface WorkbenchRawReply {
+  readonly status: number;
+  readonly contentType: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly body: string;
+}
+
+/** Reply shape understood by the host gateway envelope writer. */
+export interface WorkbenchHttpReply {
+  readonly status: number;
+  readonly results?: unknown;
+  readonly applied: number;
+  readonly duplicate?: boolean;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly raw?: WorkbenchRawReply;
+}
+
+/** Static asset loader registered by the extension for a same-origin path. */
+export type WorkbenchAssetLoader = () => {
+  readonly contentType: string;
+  readonly body: string;
+  readonly headers: Readonly<Record<string, string>>;
+} | null;
+
+/** Host services the Workbench extension needs from the composition root. */
+export interface WorkbenchGatewayHost {
+  add(
+    method: string,
+    pattern: string,
+    handler: (
+      params: Record<string, string>,
+      ctx: WorkbenchHttpContext,
+    ) => WorkbenchHttpReply | Promise<WorkbenchHttpReply>,
+  ): void;
+  addStaticAsset(pathname: string, load: WorkbenchAssetLoader): void;
+  readonly engine: WorkbenchQueryEngine;
+  lsn(): number;
+}
+
+export interface WorkbenchGatewayOptions {
+  readonly workbench: WorkbenchConfig;
+  readonly dataDir: string;
+}
+
+export interface WorkbenchGateway {
+  readonly capability: 'workbench';
+  readonly service: WorkbenchService | null;
+  register(host: WorkbenchGatewayHost): void;
+  dataPlaneOperation(method: string, pathname: string): string | null;
+}
+
+const NO_QUERY_KEYS: ReadonlySet<string> = new Set();
+
+function headerValue(header: string | string[] | undefined): string | undefined {
+  return header as string | undefined;
+}
+
+function checkQueryKeys(url: URL, allowed: ReadonlySet<string>): void {
+  for (const name of url.searchParams.keys()) {
+    if (!allowed.has(name)) {
+      throw new NovaError('E_VALIDATION_FAILED', `query parameter ${name} is not supported here`);
+    }
+  }
+}
+
+function parseCapabilityParam(url: URL, name: string): readonly string[] | undefined {
+  const raw = url.searchParams.get(name);
+  if (raw === null) return undefined;
+  return raw.split(',').map((entry) => entry.trim());
+}
+
+function parseRolesHeader(headers: IncomingMessage['headers']): readonly string[] {
+  const roleHeader = headerValue(headers['x-novadb-roles']);
+  return roleHeader === undefined
+    ? []
+    : roleHeader
+        .split(',')
+        .map((role) => role.trim())
+        .filter((role) => role.length > 0);
+}
+
+/**
+ * Create the Workbench extension gateway. The composition root decides whether
+ * the `workbench` capability is enabled and registers the returned routes.
+ */
+export function createWorkbenchGateway(options: WorkbenchGatewayOptions): WorkbenchGateway {
+  let service: WorkbenchService | null = null;
+  return {
+    capability: 'workbench',
+    get service(): WorkbenchService | null {
+      return service;
+    },
+    register(host: WorkbenchGatewayHost): void {
+      const workbench = new WorkbenchService(host.engine, {
+        linkMaxHops: options.workbench.link.maxHops,
+        linkChannels: options.workbench.link.channels,
+        transports: options.workbench.transports,
+        auditEnabled: options.workbench.audit.enabled,
+        supportedMajors: options.workbench.supportedMajors,
+        allowThirdPartyRenderers: options.workbench.allowThirdPartyRenderers,
+        rendererDefaultPriority: options.workbench.rendererDefaultPriority,
+        actionForwarding: options.workbench.actionForwarding,
+        copy: options.workbench.copy,
+        statePath: join(options.dataDir, WORKBENCH_STATE_FILENAME),
+        persistenceEnabled: options.workbench.persistence.enabled,
+      });
+      service = workbench;
+      const lsn = (): number => host.lsn();
+      for (const pathname of UI_ASSET_PATHS) {
+        host.addStaticAsset(pathname, () => {
+          const asset = loadUiAsset(pathname)!;
+          return { contentType: asset.contentType, body: asset.body, headers: UI_SECURITY_HEADERS };
+        });
+      }
+
+      host.add('GET', '/workbench/capabilities', () => ({
+        status: 200,
+        results: workbench.capabilities(),
+        applied: lsn(),
+      }));
+
+      host.add('GET', '/workbench/renderers', () => ({
+        status: 200,
+        results: { renderers: workbench.renderers() },
+        applied: lsn(),
+      }));
+
+      host.add('POST', '/workbench/renderers', (_params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        return {
+          status: 201,
+          results: workbench.registerRenderer(ctx.body),
+          applied: lsn(),
+        };
+      });
+
+      host.add('DELETE', '/workbench/renderers/:name', (params, ctx) => {
+        checkQueryKeys(ctx.url, new Set(['force']));
+        const forceRaw = ctx.url.searchParams.get('force');
+        if (forceRaw !== null && forceRaw !== 'true' && forceRaw !== 'false') {
+          throw new NovaError('E_VIEW_BAD_INPUT', "force must be 'true' or 'false'");
+        }
+        return {
+          status: 200,
+          results: workbench.removeRenderer(params.name!, forceRaw === 'true'),
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/charts/contract', () => ({
+        status: 200,
+        results: workbench.chartContract(),
+        applied: lsn(),
+      }));
+
+      host.add('POST', '/workbench/charts/compile', (_params, ctx) => {
+        const compiled = workbench.compileChart(ctx.tenant, ctx.body);
+        return {
+          status: 200,
+          results: { view: compiled.view, numericProps: compiled.numericProps },
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/data/:queryRef', (params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        return {
+          status: 200,
+          results: workbench.getData(ctx.tenant, params.queryRef!),
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/views', (_params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        return {
+          status: 200,
+          results: { views: workbench.listViews(ctx.tenant) },
+          applied: lsn(),
+        };
+      });
+
+      host.add('POST', '/workbench/views', (_params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        return {
+          status: 201,
+          results: { view: workbench.storeDescriptor(ctx.tenant, ctx.body) },
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/views/:viewId', (params, ctx) => {
+        checkQueryKeys(ctx.url, new Set(['require', 'prefer', 'mode', 'field', 'cursor', 'limit', 'locale']));
+        const required = parseCapabilityParam(ctx.url, 'require');
+        const preferred = parseCapabilityParam(ctx.url, 'prefer');
+        const mode = ctx.url.searchParams.get('mode');
+        if (mode !== null && mode !== 'strict' && mode !== 'degrade') {
+          throw new NovaError('E_RENDER_CAPABILITY_MALFORMED', "mode must be 'strict' or 'degrade'");
+        }
+        const roles = parseRolesHeader(ctx.headers);
+        const window = parseWindowQuery((name) => ctx.url.searchParams.get(name));
+        const locale = ctx.url.searchParams.get('locale');
+        return {
+          status: 200,
+          results: workbench.getView(
+            ctx.tenant,
+            params.viewId!,
+            {
+              ...(required === undefined ? {} : { require: required }),
+              ...(preferred === undefined ? {} : { prefer: preferred }),
+              ...(mode === null ? {} : { mode }),
+            },
+            roles,
+            {
+              ...(window === undefined ? {} : { window }),
+              ...(locale === null ? {} : { locale }),
+            },
+          ),
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/adapters', () => ({
+        status: 200,
+        results: { adapters: workbench.adapters() },
+        applied: lsn(),
+      }));
+
+      host.add('POST', '/workbench/compile', (_params, ctx) => ({
+        status: 200,
+        results: workbench.compileView(ctx.tenant, ctx.body),
+        applied: lsn(),
+      }));
+
+      host.add('POST', '/workbench/layouts', (_params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        return {
+          status: 201,
+          results: workbench.createLayout(ctx.tenant, ctx.body),
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/layouts/:layoutId', (params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        return {
+          status: 200,
+          results: workbench.getLayout(ctx.tenant, params.layoutId!, parseRolesHeader(ctx.headers)),
+          applied: lsn(),
+        };
+      });
+
+      host.add('POST', '/workbench/actions', (_params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        return {
+          status: 200,
+          results: workbench.dispatchAction(ctx.tenant, ctx.body, parseRolesHeader(ctx.headers)),
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/ui/manifest', () => ({
+        status: 200,
+        results: workbench.manifest(),
+        applied: lsn(),
+      }));
+
+      host.add('GET', '/workbench/transports', (_params, ctx) => {
+        checkQueryKeys(ctx.url, new Set(['accept', 'require', 'prefer', 'mode']));
+        const accept = parseCapabilityParam(ctx.url, 'accept');
+        const required = parseCapabilityParam(ctx.url, 'require');
+        const preferred = parseCapabilityParam(ctx.url, 'prefer');
+        const mode = ctx.url.searchParams.get('mode');
+        if (mode !== null && mode !== 'strict' && mode !== 'degrade') {
+          throw new NovaError('E_TRANSPORT_MALFORMED', "mode must be 'strict' or 'degrade'");
+        }
+        const decision = workbench.negotiateTransport({
+          ...(accept === undefined ? {} : { accept }),
+          ...(required === undefined ? {} : { require: required }),
+          ...(preferred === undefined ? {} : { prefer: preferred }),
+          ...(mode === null ? {} : { mode }),
+        });
+        return {
+          status: 200,
+          results: {
+            transport: decision.transport,
+            considered: decision.considered,
+            ...(decision.degraded === undefined ? {} : { degraded: decision.degraded }),
+            catalog: workbench.transportCatalog(),
+          },
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/link', (_params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        return { status: 200, results: workbench.linkSnapshot(ctx.tenant), applied: lsn() };
+      });
+
+      host.add('POST', '/workbench/link', (_params, ctx) => ({
+        status: 200,
+        results: workbench.linkPublish(ctx.tenant, ctx.body),
+        applied: lsn(),
+      }));
+
+      host.add('POST', '/workbench/link/rebase', (_params, ctx) => ({
+        status: 200,
+        results: workbench.linkRebase(ctx.tenant, ctx.body),
+        applied: lsn(),
+      }));
+
+      host.add('GET', '/workbench/audit', (_params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        return { status: 200, results: workbench.audit(ctx.tenant), applied: lsn() };
+      });
+
+      host.add('POST', '/workbench/replay', (_params, ctx) => ({
+        status: 200,
+        results: workbench.replay(ctx.tenant),
+        applied: lsn(),
+      }));
+
+      host.add('GET', '/workbench/stream', (_params, ctx) => {
+        checkQueryKeys(ctx.url, new Set(['viewId', 'transport', 'accept', 'require', 'prefer', 'mode']));
+        const viewId = ctx.url.searchParams.get('viewId');
+        if (viewId === null || viewId.length === 0) {
+          throw new NovaError('E_VIEW_BAD_INPUT', 'viewId query parameter is required');
+        }
+        const accept = parseCapabilityParam(ctx.url, 'accept');
+        const transportName = ctx.url.searchParams.get('transport');
+        const required = parseCapabilityParam(ctx.url, 'require');
+        const preferred = parseCapabilityParam(ctx.url, 'prefer');
+        const mode = ctx.url.searchParams.get('mode');
+        if (mode !== null && mode !== 'strict' && mode !== 'degrade') {
+          throw new NovaError('E_TRANSPORT_MALFORMED', "mode must be 'strict' or 'degrade'");
+        }
+        const effectiveAccept = accept ?? (transportName === null ? undefined : [transportName]);
+        const lastEventId = headerValue(ctx.headers['last-event-id']);
+        return {
+          status: 200,
+          applied: lsn(),
+          results: null,
+          raw: {
+            status: 200,
+            contentType: 'text/event-stream; charset=utf-8',
+            headers: { 'cache-control': 'no-store', 'x-workbench-transport': 'sse' },
+            body: workbench.stream(ctx.tenant, viewId, parseRolesHeader(ctx.headers), {
+              requirements: {
+                ...(effectiveAccept === undefined ? {} : { accept: effectiveAccept }),
+                ...(required === undefined ? {} : { require: required }),
+                ...(preferred === undefined ? {} : { prefer: preferred }),
+                ...(mode === null ? {} : { mode }),
+              },
+              ...(lastEventId === undefined ? {} : { lastEventId }),
+            }),
+          },
+        };
+      });
+    },
+    dataPlaneOperation(method: string, pathname: string): string | null {
+      if (pathname === '/workbench/charts/compile') return 'novadb.query:execute';
+      if (pathname === '/workbench' || pathname.startsWith('/workbench/')) return 'novadb.view:read';
+      return null;
+    },
+  };
+}

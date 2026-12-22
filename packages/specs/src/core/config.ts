@@ -130,6 +130,12 @@ export interface WorkbenchConfig {
   readonly actionForwarding: boolean;
 }
 
+/** Capability switches for the optional extension packages. */
+export interface ExtensionsConfig {
+  readonly workbench: boolean;
+  readonly ai: boolean;
+}
+
 /** Frozen, validated startup configuration (the only required field is dataDir). */
 export interface UserConfig {
   readonly dataDir: string;
@@ -148,4 +154,5 @@ export interface UserConfig {
   readonly llm: LlmConfig;
   readonly embedding: EmbeddingConfig;
   readonly ai: AiConfig;
+  readonly extensions: ExtensionsConfig;
 }

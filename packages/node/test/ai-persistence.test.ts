@@ -15,15 +15,15 @@ import { join } from 'node:path';
 import { parseUserConfig } from '../src/config.ts';
 import { createNovaServer, type NovaServer } from '../src/http/server.ts';
 import { NovaError } from '../src/errors.ts';
-import { AiUsageLedger } from '../src/ai/budget.ts';
-import { EmbeddingCache } from '../src/ai/embedding.ts';
-import { createAiPlane, type AiPlaneOptions } from '../src/ai/service.ts';
+import { AiUsageLedger } from '@agentix-e/novadb-extension-ai';
+import { EmbeddingCache } from '@agentix-e/novadb-extension-ai';
+import { createAiPlane, type AiPlaneOptions } from '@agentix-e/novadb-extension-ai';
 import {
   AI_STATE_FILENAME,
   AiStateStore,
   type PersistedAiState,
-} from '../src/ai/state.ts';
-import type { LlmCompletion, LlmProvider } from '../src/ai/llm.ts';
+} from '@agentix-e/novadb-extension-ai';
+import type { LlmCompletion, LlmProvider } from '@agentix-e/novadb-extension-ai';
 
 interface TestServer {
   readonly base: string;

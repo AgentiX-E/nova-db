@@ -492,6 +492,69 @@ npm-installed `@agentix-e/db-federation@3.0.0` HLC primitives:
   deterministic/federation isolation while removing the cross-package error special case,
   the duplicated error catalogue and the parity test.
 
+## D-N8m corrections (Workbench and AI extension packages)
+
+The Workbench and AI planes moved out of the single-node package into their frozen
+extension package locations, closing two P0 layout deviations.
+
+- **Workbench extension package.** `packages/extensions/workbench`
+  (`@agentix-e/novadb-extension-workbench`) now owns the 16 backend source modules moved
+  from `packages/node/src/workbench`, the four browser assets moved from
+  `packages/node/ui/workbench` to `ui/`, and one JSON-Lines stdio bin
+  `bin/workbench-gateway.mjs` (`ping`, `spawn-plan`, `validate-descriptor`,
+  `chart-contract`, `compile-chart`, `transport-catalog`, `negotiate-transport`). Its
+  manifest exposes `"."`, `"./ui"` and `"./ui/*"` with `types`/`development`/`import`
+  conditions, and declares only `@agentix-e/db-node@3.0.0`,
+  `@agentix-e/novadb-specs`, and the three directly imported chart kernel packages
+  `@agentix-e/nl2charts-{core,openui,spec}@1.0.0` (`@agentix-e/nl2charts-chart` is
+  transitive). `register.ts` defines the closed `workbench` capability bit and
+  `planWorkbenchSpawns`; `gateway.ts` creates the service and registers every
+  `/workbench/*` route plus the UI assets through a host adapter, and maps data-plane
+  operations to `novadb.query:execute` / `novadb.view:read`. The package owns its
+  catalogued `NovaError` class (64 Workbench codes plus the four base codes) and never
+  imports the node or AI packages.
+- **AI extension package.** `packages/extensions/ai`
+  (`@agentix-e/novadb-extension-ai`) now owns the nine provider-plane source modules
+  moved from `packages/node/src/ai`, with no bin, an empty runtime `dependencies` object,
+  four export entries (`"."`, `"./llm"`, `"./embedding"`, `"./ontology"`), and the five
+  capability bits `ai.llm`, `ai.embedding`, `ai.ontology.learning`, `ai.ontology.grounding`
+  and `ai.ontology.sync`. `normalizeAiCapabilities` validates the closed set and collapses
+  duplicates; `gateway.ts` registers the ten AI routes, the `/v1/llm/*` and
+  `/v1/embedding/*` aliases and the OpenAI-compatible facade with the same host adapter;
+  the package owns its catalogued `NovaError` class (21 `E_AI_*` codes plus the four base
+  codes) and never imports the node or Workbench packages. Its runtime import graph
+  contains only relative modules and `node:` builtins.
+- **Composition-root injection and capability switches.** `UserConfig.extensions` adds
+  `{ workbench: boolean; ai: boolean }` (both default `true`). The node HTTP composition
+  root constructs `createWorkbenchGateway` / `createAiGateway` only for enabled
+  capabilities and registers them through host adapters (`add`, `addStaticAsset`, `lsn`,
+  `engine`), so a disabled capability removes its routes, static assets, OpenAI facade
+  and `/capabilities` entry (the endpoint answers `404 E_NOT_FOUND`). The node package no
+  longer contains `src/workbench`, `src/ai` or `ui/`, no longer depends on any
+  `@agentix-e/nl2charts-*` package, and no longer inlines extension route literals; it
+  depends on the two extension packages via `workspace:*` as the composition root.
+- **Cross-package error identity.** Both extension error classes implement the same
+  structural `Symbol.hasInstance` contract as the node catalogue (an `Error` carrying a
+  catalogued string code, numeric status, string title, boolean retryable and
+  `toProblem()` function), so `instanceof NovaError`, problem status/title/context and
+  OpenAI error formatting keep working across package boundaries without importing the
+  node package. A shared `support/primitives.ts` supplies `isPlainObject` and (for
+  Workbench) `canonicalJson`.
+- **Evidence.** New real tests live in `packages/extensions/workbench/test/workbench-extension.test.ts`
+  (manifest/bin/UI/exports, capability plan, error catalogue, gateway host registration
+  and static assets, and a real spawned `workbench-gateway.mjs` process covering every
+  operation, malformed JSON, non-object requests and unknown ops) and
+  `packages/extensions/ai/test/ai-extension.test.ts` (manifest/zero-dependency/import
+  isolation, capability validation, ontology projection, error catalogue, primitives).
+  `packages/node/test/extensions.test.ts` starts real HTTP servers with both extensions
+  enabled and disabled and asserts the `/capabilities` list, live endpoints, static
+  assets and `404 E_NOT_FOUND` after disabling; `packages/node/test/config.test.ts`
+  covers the new configuration block and its error paths; `packages/node/test/errors.test.ts`
+  covers structural cross-package recognition. Verified by 429 real tests, 80 source files
+  at or above 95 percent in all four coverage dimensions (68 at 100 percent), lint clean
+  across 174 modules, the layout gate (6 documented packages, 2 known deviations) and the
+  documentation gate. Cost is CNY 0.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -520,15 +583,17 @@ npm-installed `@agentix-e/db-federation@3.0.0` HLC primitives:
 4. **P1 transport and topology evidence.** Cluster consensus transport mTLS (federation mTLS
    is DONE in D-N8f), long-running public nemesis/Jepsen-style partition-heal reports and
    cross-DC latency/throughput measurements per the evaluation protocol.
-5. **P0 package layout remediation — IN PROGRESS (D-N8l).** The kernel ontology projection
-   is a node-local module with two worker bins and is gated by `scripts/layout-gate.mjs`.
-   Four recorded deviations remain and must be closed before release: moving the Workbench
-   backend and browser assets into `packages/extensions/workbench` with a `workbench-gateway`
-   bin and removing the 27 routes and nl2charts dependencies from node; moving the AI provider
-   plane into `packages/extensions/ai` with five capability flags and zero runtime
-   dependencies; creating the Monitor, AWS, GCP, MQS and Virtualization extension packages
-   plus `packages/node/src/ontology/grounding`; each completed item must delete its ledger
-   entry in the layout gate.
+5. **P0 package layout remediation — IN PROGRESS (D-N8l, D-N8m).** The kernel ontology
+   projection is a node-local module with two worker bins and is gated by
+   `scripts/layout-gate.mjs`. D-N8m moved the Workbench backend and browser assets into
+   `packages/extensions/workbench` (one `workbench-gateway` bin, `./ui` exports) and the AI
+   provider plane into `packages/extensions/ai` (five capability bits, empty runtime
+   dependency closure), removed all 27 Workbench and 8 AI routes, the UI assets and the
+   nl2charts dependencies from `packages/node`, and added the `extensions` capability
+   switches. Two recorded deviations remain and must be closed before release: creating the
+   Monitor, AWS, GCP, MQS and Virtualization extension packages and implementing
+   `packages/node/src/ontology/grounding`; each completed item must delete its ledger entry
+   in the layout gate.
 6. **P1 remaining protocol surfaces.** Cross-group atomic coordinator, OWL 2 DL offline
    classification and frozen entailment sets, remaining PostgreSQL wire features and the
    remaining extension surfaces listed in the README status table are still open; the

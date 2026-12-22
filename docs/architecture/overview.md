@@ -351,10 +351,14 @@ connection after the fatal response. Every rejection reports `engineWriteDelta =
 ### 3.7 Workbench rendering path
 
 Workbench is a read-only presentation projection over the same query kernel, not a second
-write path. The frozen package layout places this surface in the separate
-`@agentix-e/novadb-extension-workbench` package (D-N8l); until that migration is complete the
-implementation remains in `packages/node/src/workbench` and `packages/node/ui/workbench` as a
-recorded layout deviation, and the gateway routes stay registered on the node gateway. `POST /workbench/charts/compile` accepts exactly one of a read-only `query`
+write path. The surface lives in the separate `@agentix-e/novadb-extension-workbench` package
+under `packages/extensions/workbench` (D-N8m): the backend, gateway and browser assets under
+`ui/` are served through `./ui` exports and the single `bin/workbench-gateway.mjs` entry. The
+node HTTP composition root injects the extension gateway only when
+`extensions.workbench` is true (the default); disabling it removes the routes, static assets
+and the `workbench` capability bit from `/capabilities`. The extension never imports the node
+package and owns its own catalogued error class, structurally recognised across the package
+boundary. `POST /workbench/charts/compile` accepts exactly one of a read-only `query`
 request or a cached `rowsRef`, refuses statement-shaped input keys before execution, and
 compiles rows through the npm-installed `@agentix-e/nl2charts-openui` kernel so the mark is
 decided by the server. The resulting `chart.board` view descriptor carries only a `queryRef`,
@@ -426,10 +430,12 @@ and a layout form backed by `GET /workbench/layouts/{layoutId}`.
 ### 3.8 AI extension provider plane
 
 The product-facing AI plane is a set of adapter subsystems over
-the same HTTP gateway and tenancy gate, not a second data path. The frozen package layout
-places it in the separate `@agentix-e/novadb-extension-ai` package with five capability flags
-and no runtime dependencies (D-N8l); the current code still lives in `packages/node/src/ai` as
-a recorded layout deviation. Calls never write to the
+the same HTTP gateway and tenancy gate, not a second data path. It lives in the separate
+`@agentix-e/novadb-extension-ai` package under `packages/extensions/ai` (D-N8m) with five
+capability bits, four export entry points, no bin and an empty runtime dependency closure.
+The node HTTP composition root injects its gateway only when `extensions.ai` is true (the
+default); disabling it removes all AI routes, the OpenAI facade and the `ai` capability bit
+from `/capabilities`. Calls never write to the
 commit log; the per-tenant usage counters, the LRU embedding cache and runtime provider
 registrations are held in process memory and persisted to an atomic `ai-state.json` state
 file under the data directory when `ai.persistence.enabled` is true (the default), with

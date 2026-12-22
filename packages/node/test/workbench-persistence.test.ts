@@ -15,9 +15,9 @@ import { parseUserConfig } from '../src/config.ts';
 import { NovaError } from '../src/errors.ts';
 import { createNovaServer, type NovaServer } from '../src/http/server.ts';
 import { Engine, type EngineLimits } from '../src/store/engine.ts';
-import { WorkbenchAuditLog } from '../src/workbench/audit.ts';
-import { LinkBus } from '../src/workbench/link.ts';
-import { WorkbenchService } from '../src/workbench/service.ts';
+import { WorkbenchAuditLog } from '@agentix-e/novadb-extension-workbench';
+import { LinkBus } from '@agentix-e/novadb-extension-workbench';
+import { WorkbenchService } from '@agentix-e/novadb-extension-workbench';
 import {
   WORKBENCH_STATE_FILENAME,
   WORKBENCH_STATE_VERSION,
@@ -25,7 +25,7 @@ import {
   workbenchStateCount,
   workbenchStateRecord,
   workbenchStateText,
-} from '../src/workbench/state.ts';
+} from '@agentix-e/novadb-extension-workbench';
 
 const LIMITS: EngineLimits = {
   maxItemBytes: 262_144,

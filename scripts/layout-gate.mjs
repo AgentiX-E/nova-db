@@ -59,6 +59,8 @@ const documented = {
   'packages/node': '@agentix-e/novadb-node',
   'packages/cluster': '@agentix-e/novadb-cluster',
   'packages/federation': '@agentix-e/novadb-federation',
+  'packages/extensions/workbench': '@agentix-e/novadb-extension-workbench',
+  'packages/extensions/ai': '@agentix-e/novadb-extension-ai',
 };
 for (const [dir, name] of Object.entries(documented)) {
   const manifest = `${dir}/package.json`;
@@ -144,23 +146,148 @@ if (existsSync(join(NODE_DIR, 'package.json'))) {
   }
 }
 
+// 2b. Extension packages: Workbench and AI live under packages/extensions/*,
+// never inside packages/node, and never import the node package.
+for (const legacy of ['src/workbench', 'src/ai', 'ui']) {
+  if (existsSync(join(NODE_DIR, legacy))) {
+    fail(`packages/node/${legacy} must not exist: extension code lives under packages/extensions/*`);
+  }
+}
+const nodePkg = existsSync(join(NODE_DIR, 'package.json')) ? readJson('packages/node/package.json') : {};
+for (const dep of Object.keys(nodePkg.dependencies ?? {})) {
+  if (dep.startsWith('@agentix-e/nl2charts-')) {
+    fail(`node must not depend on chart packages: ${dep}`);
+  }
+}
+for (const ext of ['workbench', 'ai']) {
+  const dep = `@agentix-e/novadb-extension-${ext}`;
+  if (nodePkg.dependencies?.[dep] !== 'workspace:*') {
+    fail(`node must depend on ${dep} via workspace:* as the composition root`);
+  }
+}
+const serverSource = existsSync(join(NODE_DIR, 'src', 'http', 'server.ts'))
+  ? readFileSync(join(NODE_DIR, 'src', 'http', 'server.ts'), 'utf8')
+  : '';
+for (const literal of ["'/workbench/", "'/llm/", "'/embedding/", "'/v1/chat", "'/v1/models", "'/admin/llm/"]) {
+  if (serverSource.includes(literal)) {
+    fail(`node HTTP server must not inline extension route ${literal}`);
+  }
+}
+if (!readFileSync(join(ROOT, 'pnpm-workspace.yaml'), 'utf8').includes('packages/extensions/*')) {
+  fail('pnpm-workspace.yaml must include packages/extensions/*');
+}
+
+const WORKBENCH_DIR = join(ROOT, 'packages/extensions/workbench');
+if (existsSync(join(WORKBENCH_DIR, 'package.json'))) {
+  const pkg = readJson('packages/extensions/workbench/package.json');
+  if (pkg.name !== '@agentix-e/novadb-extension-workbench') {
+    fail(`workbench package name mismatch: ${pkg.name}`);
+  }
+  const bins = Object.keys(pkg.bin ?? {});
+  if (JSON.stringify(bins) !== JSON.stringify(['workbench-gateway'])) {
+    fail(`workbench must expose exactly one bin workbench-gateway, found ${bins.join(',')}`);
+  }
+  const binTarget = pkg.bin?.['workbench-gateway'];
+  if (typeof binTarget !== 'string' || !existsSync(join(WORKBENCH_DIR, binTarget))) {
+    fail(`workbench bin workbench-gateway points to a missing file ${String(binTarget)}`);
+  }
+  const exportKeys = Object.keys(pkg.exports ?? {}).sort();
+  if (JSON.stringify(exportKeys) !== JSON.stringify(['.', './ui', './ui/*'])) {
+    fail(`workbench exports must be ., ./ui and ./ui/*, found ${exportKeys.join(',')}`);
+  }
+  if (pkg.exports?.['./ui'] !== './ui/index.html') {
+    fail('workbench ./ui export must resolve to ./ui/index.html');
+  }
+  if (pkg.exports?.['./ui/*'] !== './ui/*') {
+    fail('workbench ./ui/* export must resolve to ./ui/*');
+  }
+  for (const asset of ['app.mjs', 'index.html', 'renderers.mjs', 'style.css']) {
+    if (!existsSync(join(WORKBENCH_DIR, 'ui', asset))) {
+      fail(`workbench UI asset missing: ui/${asset}`);
+    }
+  }
+  for (const dep of Object.keys(pkg.dependencies ?? {})) {
+    const allowed =
+      dep === '@agentix-e/novadb-specs' ||
+      dep === '@agentix-e/db-node' ||
+      dep.startsWith('@agentix-e/nl2charts-');
+    if (!allowed) fail(`workbench declares an unexpected runtime dependency: ${dep}`);
+  }
+  if ('@agentix-e/novadb-node' in (pkg.dependencies ?? {})) {
+    fail('workbench must not depend on @agentix-e/novadb-node');
+  }
+  const sources = walk(join(WORKBENCH_DIR, 'src')).concat(walk(join(WORKBENCH_DIR, 'bin')));
+  for (const file of sources) {
+    for (const specifier of runtimeImports(file)) {
+      if (
+        specifier === '@agentix-e/novadb-node' ||
+        specifier.startsWith('@agentix-e/novadb-node/') ||
+        specifier === '@agentix-e/novadb-extension-ai' ||
+        specifier.startsWith('@agentix-e/novadb-extension-ai/')
+      ) {
+        fail(`workbench must not import ${specifier}: ${file}`);
+      }
+    }
+  }
+  for (const file of importGraph(join(WORKBENCH_DIR, 'bin', 'workbench-gateway.mjs'))) {
+    if (!file.startsWith(`${WORKBENCH_DIR}${'/'}`)) {
+      fail(`workbench gateway bin must stay inside its package: ${file}`);
+    }
+  }
+}
+
+const AI_DIR = join(ROOT, 'packages/extensions/ai');
+if (existsSync(join(AI_DIR, 'package.json'))) {
+  const pkg = readJson('packages/extensions/ai/package.json');
+  if (pkg.name !== '@agentix-e/novadb-extension-ai') {
+    fail(`ai package name mismatch: ${pkg.name}`);
+  }
+  if (pkg.bin !== undefined) {
+    fail('ai extension must not declare a bin');
+  }
+  const exportKeys = Object.keys(pkg.exports ?? {}).sort();
+  if (JSON.stringify(exportKeys) !== JSON.stringify(['.', './embedding', './llm', './ontology'])) {
+    fail(`ai exports must be ., ./llm, ./embedding and ./ontology, found ${exportKeys.join(',')}`);
+  }
+  for (const [key, target] of Object.entries(pkg.exports ?? {})) {
+    const conditions = Object.keys(target ?? {}).sort();
+    if (JSON.stringify(conditions) !== JSON.stringify(['development', 'import', 'types'])) {
+      fail(`ai export ${key} must expose development, import and types conditions`);
+    }
+  }
+  if (Object.keys(pkg.dependencies ?? {}).length !== 0) {
+    fail(`ai extension must declare an empty runtime dependency closure, found ${Object.keys(pkg.dependencies ?? {}).join(',')}`);
+  }
+  if (pkg.devDependencies?.['@agentix-e/novadb-specs'] !== 'workspace:*') {
+    fail('ai extension must declare @agentix-e/novadb-specs as a workspace devDependency');
+  }
+  const sources = walk(join(AI_DIR, 'src'));
+  for (const file of sources) {
+    for (const specifier of runtimeImports(file)) {
+      if (!specifier.startsWith('.') && !specifier.startsWith('node:')) {
+        fail(`ai extension runtime import must be relative or node builtin: ${file} imports ${specifier}`);
+      }
+      if (
+        specifier === '@agentix-e/novadb-node' ||
+        specifier.startsWith('@agentix-e/novadb-node/') ||
+        specifier === '@agentix-e/novadb-extension-workbench' ||
+        specifier.startsWith('@agentix-e/novadb-extension-workbench/')
+      ) {
+        fail(`ai extension must not import ${specifier}: ${file}`);
+      }
+    }
+  }
+}
+
 // 3. Known placement debt ledger. Every entry must describe a state that
 // still exists; fixing the deviation must delete the entry in the same change.
 const KNOWN_DEVIATIONS = [
   {
-    id: 'workbench-in-node',
-    detail: 'Workbench backend/UI live in packages/node instead of packages/extensions/workbench',
-    active: () => existsSync(join(ROOT, 'packages/node/src/workbench')) && !existsSync(join(ROOT, 'packages/extensions/workbench')),
-  },
-  {
-    id: 'ai-in-node',
-    detail: 'AI extension providers live in packages/node instead of packages/extensions/ai',
-    active: () => existsSync(join(ROOT, 'packages/node/src/ai')) && !existsSync(join(ROOT, 'packages/extensions/ai')),
-  },
-  {
-    id: 'extensions-not-created',
-    detail: 'No packages/extensions/* package exists yet for ai, monitor, aws, gcp, virtualization, workbench or mqs',
-    active: () => !existsSync(join(ROOT, 'packages/extensions')),
+    id: 'remaining-extension-packages-missing',
+    detail: 'packages/extensions/{monitor,aws,gcp,mqs} and packages/virtualization are not created yet',
+    active: () =>
+      ['monitor', 'aws', 'gcp', 'mqs'].some((name) => !existsSync(join(ROOT, 'packages/extensions', name))) ||
+      !existsSync(join(ROOT, 'packages/virtualization')),
   },
   {
     id: 'ontology-grounding-missing',

@@ -1,0 +1,41 @@
+{
+  "name": "@agentix-e/novadb-extension-ai",
+  "version": "0.1.0",
+  "description": "NovaDB unified AI extension: LLM and embedding provider planes with closed capability flags",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "development": "./src/index.ts",
+      "import": "./dist/src/index.js"
+    },
+    "./llm": {
+      "types": "./dist/src/llm.d.ts",
+      "development": "./src/llm.ts",
+      "import": "./dist/src/llm.js"
+    },
+    "./embedding": {
+      "types": "./dist/src/embedding.d.ts",
+      "development": "./src/embedding.ts",
+      "import": "./dist/src/embedding.js"
+    },
+    "./ontology": {
+      "types": "./dist/src/ontology.d.ts",
+      "development": "./src/ontology.ts",
+      "import": "./dist/src/ontology.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -b --pretty false"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@agentix-e/novadb-specs": "workspace:*"
+  }
+}

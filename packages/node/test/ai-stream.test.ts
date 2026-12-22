@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseUserConfig } from '../src/config.ts';
 import { NovaError } from '../src/errors.ts';
-import { sseDataFrames } from '../src/ai/sse.ts';
+import { sseDataFrames } from '@agentix-e/novadb-extension-ai';
 import {
   OpenAiCompatibleLlmProvider,
   parseStreamChunk,
@@ -15,8 +15,8 @@ import {
   type LlmStreamDelta,
   type LlmStreamHandle,
   type NormalizedLlmRequest,
-} from '../src/ai/llm.ts';
-import { createAiPlane } from '../src/ai/service.ts';
+} from '@agentix-e/novadb-extension-ai';
+import { createAiPlane } from '@agentix-e/novadb-extension-ai';
 
 const encoder = new TextEncoder();
 

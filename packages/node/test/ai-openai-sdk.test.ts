@@ -7,13 +7,13 @@ import { join } from 'node:path';
 import OpenAI from 'openai';
 import { parseUserConfig } from '../src/config.ts';
 import { createNovaServer, type NovaServer } from '../src/http/server.ts';
-import type { AiPlaneOptions } from '../src/ai/service.ts';
+import type { AiPlaneOptions } from '@agentix-e/novadb-extension-ai';
 import type {
   LlmCompletion,
   LlmProvider,
   LlmStreamDelta,
   LlmStreamHandle,
-} from '../src/ai/llm.ts';
+} from '@agentix-e/novadb-extension-ai';
 
 interface TestServer {
   readonly base: string;

@@ -14,7 +14,7 @@ import {
   normalizeOpenAiError,
   parseOpenAiChat,
   parseOpenAiEmbeddings,
-} from '../src/ai/openai.ts';
+} from '@agentix-e/novadb-extension-ai';
 
 function expectBadRequest(fn: () => unknown, pattern: RegExp): void {
   assert.throws(fn, (error: unknown) => {
