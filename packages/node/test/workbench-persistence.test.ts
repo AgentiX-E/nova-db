@@ -196,7 +196,7 @@ test('workbench state store validates envelopes and writes atomically', () => {
       ['{bad', 'state file is not valid JSON'],
       ['[]', 'state must be a JSON object'],
       [JSON.stringify({ version: 1, tenants: {}, extra: true }), 'unknown state key extra'],
-      [JSON.stringify({ version: 2, tenants: {} }), 'state version is not supported'],
+      [JSON.stringify({ version: 3, tenants: {} }), 'state version is not supported'],
       [JSON.stringify({ version: 1 }), 'state.tenants must be an object'],
       [JSON.stringify({ version: 1, tenants: [] }), 'state.tenants must be an object'],
     ];
@@ -204,6 +204,16 @@ test('workbench state store validates envelopes and writes atomically', () => {
       writeFileSync(target, text, 'utf8');
       assertNova(() => store.load(), 'E_WORKBENCH_STATE_CORRUPT', detail);
     }
+
+    writeFileSync(
+      target,
+      JSON.stringify({ version: 1, tenants: { legacy: { links: { epoch: 0, seq: 0, channels: [] }, audit: [] } } }),
+      'utf8',
+    );
+    assert.deepEqual(store.load(), {
+      version: WORKBENCH_STATE_VERSION,
+      tenants: { legacy: { links: { epoch: 0, seq: 0, channels: [] }, audit: [] } },
+    });
 
     assertNova(() => workbenchStateRecord(7, 'x'), 'E_WORKBENCH_STATE_CORRUPT', 'x must be an object');
     assertNova(() => workbenchStateCount('x', 'c'), 'E_WORKBENCH_STATE_CORRUPT', 'c must be a non-negative integer');
@@ -468,6 +478,190 @@ test('workbench service restores persisted session state and rejects corrupt ten
   }
 });
 
+test('workbench service restores persisted views and result sets strictly', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-views-state-'));
+  const engineDir = join(dir, 'engine');
+  mkdirSync(engineDir);
+  const statePath = join(dir, 'state.json');
+  const channels = [{ channel: 'selection.class', type: 'id' as const }];
+  const options = {
+    statePath,
+    linkChannels: channels,
+    auditEnabled: false,
+    maxViewsPerTenant: 2,
+    maxCachedResultsPerTenant: 2,
+    maxCachedRowsPerTenant: 2,
+  };
+  const minView = { viewId: 'view-min', kind: 'chart.board', payload: { queryRef: 'query:1' } };
+  try {
+    const engine = Engine.open({ dataDir: engineDir, fsync: false, limits: LIMITS });
+    const writer = new WorkbenchService(engine, options);
+    const view = writer.storeDescriptor('t1', minView);
+    const layout = writer.createLayout('t1', { views: [{ viewId: view.viewId, region: 'main' }] });
+    const saved = asRecord(JSON.parse(readFileSync(statePath, 'utf8')));
+    assert.equal(saved.version, WORKBENCH_STATE_VERSION);
+    const t1 = asRecord(asRecord(saved.tenants).t1);
+    assert.equal((t1.views as unknown[]).length, 2);
+    assert.deepEqual(t1.data, []);
+    assert.deepEqual(t1.links, { epoch: 0, seq: 0, channels: [] });
+
+    const reader = new WorkbenchService(engine, options);
+    assert.deepEqual(
+      reader.listViews('t1').map((entry) => entry.viewId),
+      [view.viewId, layout.viewId],
+    );
+    assert.equal(reader.getLayout('t1', layout.viewId, []).view.kind, 'workbench.layout');
+
+    writeState(statePath, {
+      version: WORKBENCH_STATE_VERSION,
+      tenants: {
+        t2: {
+          links: { epoch: 0, seq: 0, channels: [] },
+          audit: [],
+          data: [
+            {
+              queryRef: 'query:a',
+              columns: ['region', 'revenue'],
+              rows: [
+                {
+                  region: 'East',
+                  revenue: 120,
+                  nested: { ok: true, list: [1, 'two', null, false] },
+                  note: null,
+                },
+              ],
+            },
+            { queryRef: 'query:b', columns: [], rows: [] },
+          ],
+        },
+      },
+    });
+    const dataReader = new WorkbenchService(engine, options);
+    assert.deepEqual(dataReader.getData('t2', 'query:a'), {
+      queryRef: 'query:a',
+      columns: ['region', 'revenue'],
+      rows: [{ region: 'East', revenue: 120, nested: { ok: true, list: [1, 'two', null, false] }, note: null }],
+      rowCount: 1,
+    });
+    dataReader.storeDescriptor('t2', minView);
+    const savedAgain = asRecord(JSON.parse(readFileSync(statePath, 'utf8')));
+    const t2 = asRecord(asRecord(savedAgain.tenants).t2);
+    assert.equal((t2.data as unknown[]).length, 2);
+    assert.equal((t2.views as unknown[]).length, 1);
+
+    writeState(statePath, {
+      version: 1,
+      tenants: { legacy: { links: { epoch: 1, seq: 0, channels: [] }, audit: [] } },
+    });
+    const legacy = new WorkbenchService(engine, options);
+    assert.equal(legacy.linkSnapshot('legacy').epoch, 1);
+    assert.deepEqual(legacy.listViews('legacy'), []);
+
+    const links = { epoch: 0, seq: 0, channels: [] };
+    const viewA = { viewId: 'view-a', kind: 'chart.board', payload: { queryRef: 'query:a' } };
+    const viewB = { viewId: 'view-b', kind: 'chart.board', payload: { queryRef: 'query:b' } };
+    const viewC = { viewId: 'view-c', kind: 'chart.board', payload: { queryRef: 'query:c' } };
+    const dataA = { queryRef: 'query:a', columns: ['a'], rows: [{ a: 1 }] };
+    const badTenants: readonly [unknown, string | RegExp][] = [
+      [{ default: { links, audit: [], views: 'x' } }, 'tenants.default: views must be an array'],
+      [
+        { default: { links, audit: [], views: [7] } },
+        /tenants\.default: views\[0\]: view descriptor must be a JSON object/,
+      ],
+      [
+        { default: { links, audit: [], views: [viewA, viewA] } },
+        /tenants\.default: views\[1\]: duplicate viewId view-a/,
+      ],
+      [
+        { default: { links, audit: [], views: [viewA, viewB, viewC] } },
+        'tenants.default: views must contain at most 2 entries',
+      ],
+      [{ default: { links, audit: [], data: 'x' } }, 'tenants.default: data must be an array'],
+      [{ default: { links, audit: [], data: [7] } }, 'tenants.default: data[0] must be an object'],
+      [
+        { default: { links, audit: [], data: [{ ...dataA, extra: 1 }] } },
+        'tenants.default: unknown data[0] key extra',
+      ],
+      [
+        { default: { links, audit: [], data: [{ ...dataA, queryRef: '' }] } },
+        'tenants.default: data[0].queryRef must be a non-empty string',
+      ],
+      [
+        { default: { links, audit: [], data: [dataA, dataA] } },
+        'tenants.default: data[1]: duplicate queryRef query:a',
+      ],
+      [
+        { default: { links, audit: [], data: [{ ...dataA, columns: 'x' }] } },
+        'tenants.default: data[0].columns must be an array',
+      ],
+      [
+        { default: { links, audit: [], data: [{ ...dataA, columns: [''] }] } },
+        'tenants.default: data[0].columns[0] must be a non-empty string',
+      ],
+      [
+        { default: { links, audit: [], data: [{ ...dataA, columns: ['a', 'a'] }] } },
+        'tenants.default: data[0]: duplicate column a',
+      ],
+      [
+        { default: { links, audit: [], data: [{ ...dataA, rows: 'x' }] } },
+        'tenants.default: data[0].rows must be an array',
+      ],
+      [
+        { default: { links, audit: [], data: [{ ...dataA, rows: [7] }] } },
+        'tenants.default: data[0].rows[0] must be an object',
+      ],
+      [
+        {
+          default: {
+            links,
+            audit: [],
+            data: [
+              { ...dataA, rows: [{ a: 1 }, { a: 2 }] },
+              { ...dataA, queryRef: 'query:b', rows: [{ a: 3 }] },
+            ],
+          },
+        },
+        'tenants.default: data must contain at most 2 rows',
+      ],
+      [
+        {
+          default: {
+            links,
+            audit: [],
+            data: [
+              dataA,
+              { ...dataA, queryRef: 'query:b' },
+              { ...dataA, queryRef: 'query:c' },
+            ],
+          },
+        },
+        'tenants.default: data must contain at most 2 entries',
+      ],
+    ];
+    for (const [tenants, detail] of badTenants) {
+      writeState(statePath, { version: WORKBENCH_STATE_VERSION, tenants });
+      assertNova(
+        () => new WorkbenchService(engine, options),
+        'E_WORKBENCH_STATE_CORRUPT',
+        detail,
+      );
+    }
+
+    writeFileSync(
+      statePath,
+      '{"version":2,"tenants":{"default":{"links":{"epoch":0,"seq":0,"channels":[]},"audit":[],"data":[{"queryRef":"q","columns":["a"],"rows":[{"a":[1e400]}]}]}}}',
+      'utf8',
+    );
+    assertNova(
+      () => new WorkbenchService(engine, options),
+      'E_WORKBENCH_STATE_CORRUPT',
+      'tenants.default: data[0].rows[0].a[0] must be a finite number',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('workbench link and audit persist across server restarts', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-restart-'));
   let first: RunningServer | null = null;
@@ -532,6 +726,18 @@ test('workbench link and audit persist across server restarts', async () => {
       { channel: 'selection.class', type: 'id', value: 'cust-2' },
       { channel: 'tags.ids', type: 'ids', value: null },
     ]);
+    const viewsAfter = resultsOf(await call(second.base, 'GET', '/workbench/views'));
+    assert.equal(
+      (viewsAfter.views as readonly Record<string, unknown>[]).some((entry) => entry.viewId === viewId),
+      true,
+    );
+    const queryRef = String(asRecord(view.payload).queryRef);
+    const dataAfter = await call(second.base, 'GET', `/workbench/data/${encodeURIComponent(queryRef)}`);
+    assert.equal(dataAfter.status, 200, dataAfter.text);
+    const dataBody = resultsOf(dataAfter);
+    assert.equal(dataBody.rowCount, 2);
+    assert.equal(dataBody.queryRef, queryRef);
+
     const nextPublish = await call(second.base, 'POST', '/workbench/link', {
       channel: 'selection.class',
       value: 'cust-3',
@@ -545,6 +751,11 @@ test('workbench link and audit persist across server restarts', async () => {
     assert.equal(auditAfter.head, before.head);
     assert.deepEqual(auditAfter.verification, { ok: true });
     assert.deepEqual((auditAfter.entries as unknown[])[0], beforeEntry);
+
+    const replayAfterRestart = resultsOf(await call(second.base, 'POST', '/workbench/replay'));
+    assert.equal(replayAfterRestart.ok, true);
+    assert.equal(replayAfterRestart.applied, 1);
+    assert.equal(replayAfterRestart.head, before.head);
 
     const restoredView = await call(second.base, 'POST', '/workbench/views', view);
     assert.equal(restoredView.status, 201);

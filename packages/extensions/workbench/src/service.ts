@@ -155,6 +155,114 @@ function requireLinkString(value: unknown, field: string): string {
   return value;
 }
 
+interface RestoredResultSet {
+  readonly queryRef: string;
+  readonly columns: readonly string[];
+  readonly rows: readonly Readonly<Record<string, unknown>>[];
+}
+
+function restoreViews(raw: unknown, maxViews: number): readonly ViewDescriptor[] {
+  if (!Array.isArray(raw)) throw workbenchStateCorrupt('views must be an array');
+  if (raw.length > maxViews) {
+    throw workbenchStateCorrupt(`views must contain at most ${maxViews} entries`);
+  }
+  const views: ViewDescriptor[] = [];
+  const seen = new Set<string>();
+  raw.forEach((entry, index) => {
+    let view: ViewDescriptor;
+    try {
+      view = validateViewDescriptor(entry).view;
+    } catch (error) {
+      const message = String(error).replace(/^NovaError:\s+/, '');
+      throw workbenchStateCorrupt(`views[${index}]: ${message}`);
+    }
+    if (seen.has(view.viewId)) {
+      throw workbenchStateCorrupt(`views[${index}]: duplicate viewId ${view.viewId}`);
+    }
+    seen.add(view.viewId);
+    views.push(view);
+  });
+  return views;
+}
+
+function validateStoredJson(value: unknown, path: string): void {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw workbenchStateCorrupt(`${path} must be a finite number`);
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => {
+      validateStoredJson(item, `${path}[${index}]`);
+    });
+    return;
+  }
+  if (isPlainObject(value)) {
+    for (const [key, child] of Object.entries(value)) {
+      validateStoredJson(child, `${path}.${key}`);
+    }
+  }
+}
+
+function restoreResults(
+  raw: unknown,
+  maxResults: number,
+  maxRows: number,
+): readonly RestoredResultSet[] {
+  if (!Array.isArray(raw)) throw workbenchStateCorrupt('data must be an array');
+  if (raw.length > maxResults) {
+    throw workbenchStateCorrupt(`data must contain at most ${maxResults} entries`);
+  }
+  const results: RestoredResultSet[] = [];
+  const seen = new Set<string>();
+  let total = 0;
+  raw.forEach((entry, index) => {
+    const record = workbenchStateRecord(entry, `data[${index}]`);
+    for (const key of Object.keys(record)) {
+      if (key !== 'queryRef' && key !== 'columns' && key !== 'rows') {
+        throw workbenchStateCorrupt(`unknown data[${index}] key ${key}`);
+      }
+    }
+    const queryRef = record.queryRef;
+    if (typeof queryRef !== 'string' || queryRef.length === 0) {
+      throw workbenchStateCorrupt(`data[${index}].queryRef must be a non-empty string`);
+    }
+    if (seen.has(queryRef)) {
+      throw workbenchStateCorrupt(`data[${index}]: duplicate queryRef ${queryRef}`);
+    }
+    seen.add(queryRef);
+    const columns = record.columns;
+    if (!Array.isArray(columns)) throw workbenchStateCorrupt(`data[${index}].columns must be an array`);
+    const seenColumns = new Set<string>();
+    for (const [columnIndex, column] of columns.entries()) {
+      if (typeof column !== 'string' || column.length === 0) {
+        throw workbenchStateCorrupt(`data[${index}].columns[${columnIndex}] must be a non-empty string`);
+      }
+      if (seenColumns.has(column)) {
+        throw workbenchStateCorrupt(`data[${index}]: duplicate column ${column}`);
+      }
+      seenColumns.add(column);
+    }
+    const rows = record.rows;
+    if (!Array.isArray(rows)) throw workbenchStateCorrupt(`data[${index}].rows must be an array`);
+    total += rows.length;
+    if (total > maxRows) {
+      throw workbenchStateCorrupt(`data must contain at most ${maxRows} rows`);
+    }
+    rows.forEach((row, rowIndex) => {
+      if (!isPlainObject(row)) {
+        throw workbenchStateCorrupt(`data[${index}].rows[${rowIndex}] must be an object`);
+      }
+      validateStoredJson(row, `data[${index}].rows[${rowIndex}]`);
+    });
+    results.push({
+      queryRef,
+      columns: columns as string[],
+      rows: rows as Readonly<Record<string, unknown>>[],
+    });
+  });
+  return results;
+}
+
 /**
  * Workbench capability service: owns the renderer registry, a bounded per-tenant
  * view store and a bounded result-set cache keyed by `queryRef`. Views carry
@@ -322,6 +430,7 @@ export class WorkbenchService {
     const queryRef = requireString(compiled.view.payload.queryRef, 'queryRef');
     this.#cacheRows(tenant, queryRef, columns, rows);
     this.#storeView(tenant, compiled.view);
+    this.#persist();
     return compiled;
   }
 
@@ -428,12 +537,14 @@ export class WorkbenchService {
   storeDescriptor(tenant: string, body: unknown): ViewDescriptor {
     const { view } = validateViewDescriptor(body);
     this.#storeView(tenant, view);
+    this.#persist();
     return view;
   }
 
   createLayout(tenant: string, body: unknown): ViewDescriptor {
     const descriptor = buildLayoutView(body, (viewId) => this.#views.get(tenant)?.get(viewId));
     this.#storeView(tenant, descriptor);
+    this.#persist();
     return descriptor;
   }
 
@@ -591,12 +702,32 @@ export class WorkbenchService {
         }
         const raw = workbenchStateRecord(loaded.tenants[tenant], 'tenant');
         for (const key of Object.keys(raw)) {
-          if (key !== 'links' && key !== 'audit') throw workbenchStateCorrupt(`unknown tenant key ${key}`);
+          if (key !== 'links' && key !== 'audit' && key !== 'views' && key !== 'data') {
+            throw workbenchStateCorrupt(`unknown tenant key ${key}`);
+          }
         }
         if (!('links' in raw)) throw workbenchStateCorrupt('links is required');
         if (!Array.isArray(raw.audit)) throw workbenchStateCorrupt('audit must be an array');
         this.#linkBus(tenant).restoreState(raw.links);
         if (this.#auditEnabled) this.#auditLog(tenant).restoreState(raw.audit);
+        if ('views' in raw) {
+          const views = restoreViews(raw.views, this.#maxViews);
+          if (views.length > 0) {
+            const table = new Map<string, ViewDescriptor>();
+            for (const view of views) table.set(view.viewId, view);
+            this.#views.set(tenant, table);
+          }
+        }
+        if ('data' in raw) {
+          const results = restoreResults(raw.data, this.#maxCachedResults, this.#maxCachedRows);
+          if (results.length > 0) {
+            const table = new Map<string, CachedRows>();
+            for (const result of results) {
+              table.set(result.queryRef, { columns: result.columns, rows: result.rows });
+            }
+            this.#data.set(tenant, table);
+          }
+        }
       } catch (error) {
         const message = String(error).replace(/^NovaError:\s+/, '');
         throw workbenchStateCorrupt(`tenants.${tenant}: ${message}`);
@@ -609,15 +740,33 @@ export class WorkbenchService {
     if (store === null || !store.enabled) return;
     const tenants: Record<
       string,
-      { readonly links: PersistedLinkBusState; readonly audit: readonly WorkbenchAuditEntry[] }
+      {
+        readonly links: PersistedLinkBusState;
+        readonly audit: readonly WorkbenchAuditEntry[];
+        readonly views: readonly ViewDescriptor[];
+        readonly data: readonly RestoredResultSet[];
+      }
     > = {};
-    const ids = new Set<string>([...this.#links.keys(), ...this.#audits.keys()]);
+    const ids = new Set<string>([
+      ...this.#links.keys(),
+      ...this.#audits.keys(),
+      ...this.#views.keys(),
+      ...this.#data.keys(),
+    ]);
     for (const tenant of [...ids].sort()) {
       const bus = this.#links.get(tenant);
       const log = this.#audits.get(tenant);
+      const views = [...(this.#views.get(tenant)?.values() ?? [])];
+      const data = [...(this.#data.get(tenant)?.entries() ?? [])].map(([queryRef, cached]) => ({
+        queryRef,
+        columns: cached.columns,
+        rows: cached.rows,
+      }));
       tenants[tenant] = {
         links: bus === undefined ? { epoch: 0, seq: 0, channels: [] } : bus.exportState(),
         audit: log === undefined ? [] : log.exportState(),
+        views,
+        data,
       };
     }
     store.save({ version: WORKBENCH_STATE_VERSION, tenants });

@@ -3,14 +3,16 @@ import { dirname } from 'node:path';
 import { isPlainObject } from './support/primitives.ts';
 import { NovaError } from './errors.ts';
 
-export const WORKBENCH_STATE_VERSION = 1;
+export const WORKBENCH_STATE_VERSION = 2;
 export const WORKBENCH_STATE_FILENAME = 'workbench-state.json';
 
-/** Persisted workbench session state: per-tenant link buses and audit chains. */
+/** Persisted workbench state: per-tenant link buses, audit chains, views and cached result sets. */
 export interface PersistedWorkbenchState {
   readonly version: typeof WORKBENCH_STATE_VERSION;
   readonly tenants: Readonly<Record<string, unknown>>;
 }
+
+const SUPPORTED_STATE_VERSIONS: ReadonlySet<unknown> = new Set<number>([1, WORKBENCH_STATE_VERSION]);
 
 export function workbenchStateCorrupt(detail: string): NovaError {
   return new NovaError('E_WORKBENCH_STATE_CORRUPT', detail);
@@ -77,7 +79,7 @@ export class WorkbenchStateStore {
         throw workbenchStateCorrupt(`unknown state key ${key}`);
       }
     }
-    if (parsed.version !== WORKBENCH_STATE_VERSION) {
+    if (!SUPPORTED_STATE_VERSIONS.has(parsed.version)) {
       throw workbenchStateCorrupt('state version is not supported');
     }
     const tenants = workbenchStateRecord(parsed.tenants, 'state.tenants');

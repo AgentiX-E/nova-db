@@ -373,10 +373,11 @@ with dense publish sequence numbers, publishers skip their own publish unless th
 and cascaded replies carry their lineage so cycles (`E_LINK_CYCLE`) and hop-budget overruns
 (`E_LINK_CASCADE_LIMIT`) are named rather than silently truncated. Rebasing the epoch clears
 published values while keeping `seq` continuous, and stale or future epochs are fenced.
-With `workbench.persistence.enabled` (the default) per-tenant link buses and hash-chained
-audit logs are persisted to an atomic `workbench-state.json` file under the data directory
-(mode `0600`) and restored with strict validation at startup, while view stores and result
-caches stay in process memory.
+With `workbench.persistence.enabled` (the default) per-tenant link buses, hash-chained
+audit logs, stored view descriptors and cached result sets are persisted to an atomic
+`workbench-state.json` file under the data directory (mode `0600`, schema version 2 with
+version 1 files still accepted) and restored with strict validation at startup, so views,
+layouts, data-by-reference results and audit replay survive a restart (D-N7g, D-N9c).
 
 Transports are negotiated like renderers. The catalog declares honest capabilities and
 resume markers for `sse` (`seq`), `long-poll` (`cursor`) and `websocket` (`none`); the
@@ -1033,9 +1034,9 @@ registries, token ledgers and embedding caches are persisted to `ai-state.json` 
 data directory (mode `0600`, never containing API keys) by default and restored with schema
 validation on restart, while `ai.persistence.enabled: false` keeps them in process memory.
 Streams answer `text/event-stream` and are not persisted or resumable. The workbench
-session layer similarly persists per-tenant link buses and audit chains to
-`workbench-state.json` (atomic replace, mode `0600`) when `workbench.persistence.enabled`
-is true and validates them on restart; views and result caches are not persisted. The
+session layer similarly persists per-tenant link buses, audit chains, view descriptors and
+cached result sets to `workbench-state.json` (atomic replace, mode `0600`, schema version 2)
+when `workbench.persistence.enabled` is true and validates them on restart (D-N9c). The
 ontology-learning, grounding, agent, skill and memory method surface listed earlier remains
 the extension contract.
 

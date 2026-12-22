@@ -1351,6 +1351,46 @@ document faces over committed ontology records, with an `ontology` startup block
   coordinator, snappy/lz4 decompression or multiple partitions per queue; queue
   persistence remains node-local JSON rather than the commit-chain WAL with no CDC.
 
+## D-N9c corrections (Workbench view and result-set persistence)
+
+- **Modules.** `packages/extensions/workbench/src/state.ts` raises the state schema to
+  version 2, still accepts version 1 files and normalises them to version 2;
+  `packages/extensions/workbench/src/service.ts` persists per-tenant view descriptors and
+  cached result sets with the existing link buses and audit chains and validates restored
+  state strictly before serving traffic.
+- **Behavior.** `POST /workbench/views`, `POST /workbench/layouts` and
+  `POST /workbench/charts/compile` now write the tenant's views (descriptors in insertion
+  order) and cached result sets (`{queryRef, columns, rows}`) into
+  `workbench-state.json` atomically (mode `0600`) along with links and audit entries.
+  Restoration validates every view through `validateViewDescriptor` (duplicate `viewId`
+  and `maxViewsPerTenant` violations are corrupt), validates result entries for closed
+  keys, unique non-empty `queryRef` and columns, plain JSON rows, finite numbers and the
+  configured result/row caps, and rejects unknown tenant keys while still requiring
+  `links` and an `audit` array. After a restart the stored views, layouts, data-by-reference
+  rows and audit replay are available without re-posting descriptors; disabling
+  persistence keeps the previous in-memory-only behaviour and writes that fail answer
+  `500 E_WORKBENCH_STATE_PERSIST_FAILED` while retaining memory state.
+- **Defect corrected during the iteration.** Previously the service persisted only link
+  buses and audit chains, so `POST /workbench/replay` after a restart failed with
+  `E_VIEW_NOT_FOUND` unless every referenced descriptor was stored again, and
+  `GET /workbench/data/:queryRef` returned not-found for rows compiled before shutdown;
+  the restart test previously masked this by re-posting the view, and now asserts the
+  view list, cached rows and replay directly after restart. The state version check also
+  hard-rejected any file whose version was not the current constant, which would have
+  stranded existing version 1 files; version 1 is now accepted and normalised.
+- **Evidence.** `packages/node/test/workbench-persistence.test.ts` grows from 6 to 7 tests:
+  schema version 2 writing, version 1 migration, strict corruption matrices for tenant
+  views and result sets (type, duplicate, cap, column, row-object and finite-number
+  cases), layout round trip, restart without re-posting with data and replay assertions,
+  and persistence-disabled/write-failure retention. Verified by 576 real tests, 116 source
+  files at or above 95 percent in all four dimensions (100 at 100 percent;
+  `workbench/state.ts` and `workbench/service.ts` 100 percent), lint clean across 232
+  modules, the layout gate (11 documented packages, 0 known deviations) and the
+  documentation gate. Cost is CNY 0.
+- **Honest gaps.** No cross-process file lock for two servers sharing one data directory;
+  persisted result sets are snapshots taken at compile time and are not re-queried on
+  restore; view deletion and result-cache eviction are still implicit.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -1405,10 +1445,11 @@ document faces over committed ontology records, with an `ontology` startup block
    with cross-account evaluation by D-N8y, resource policy `Condition` operators plus
    `NotPrincipal`/`NotAction` by D-N8z, and the queue URL URN contract, condition set
    modifiers (`ForAnyValue:`/`ForAllValues:`/`IfExists`) plus HTTP request context keys by
-   D-N9a, and Kafka magic-2 record batches, gzip/zstd compression and multi-version
-   Metadata/Produce/Fetch/ListOffsets framing with bounded long polling by D-N9b (WAL
-   integration/CDC, transactions, consumer groups, snappy/lz4 and service-supplied
-   condition keys other than the documented HTTP-derived ones remain open).
+   D-N9a, Kafka magic-2 record batches, gzip/zstd compression and multi-version
+   Metadata/Produce/Fetch/ListOffsets framing with bounded long polling by D-N9b, and
+   Workbench view and result-set persistence on state schema version 2 by D-N9c (WAL
+   integration/CDC, transactions, consumer groups, snappy/lz4, service-supplied condition
+   keys, cross-process state file locking and view deletion remain open).
 
 ## Rules for future iterations
 
