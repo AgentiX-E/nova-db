@@ -464,6 +464,30 @@ export class NovaError extends Error {
   readonly detail: string | undefined;
   readonly context: Readonly<Record<string, unknown>> | undefined;
 
+  /**
+   * Structured recognition lets errors raised by the kernel ontology package
+   * (which cannot depend on the single-node package) keep their catalog code,
+   * status and problem body when they cross the package boundary.
+   */
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    if (!(value instanceof Error) || typeof value !== 'object' || value === null) return false;
+    const candidate = value as {
+      code?: unknown;
+      status?: unknown;
+      title?: unknown;
+      retryable?: unknown;
+      toProblem?: unknown;
+    };
+    return (
+      typeof candidate.code === 'string' &&
+      isNovaErrorCode(candidate.code) &&
+      typeof candidate.status === 'number' &&
+      typeof candidate.title === 'string' &&
+      typeof candidate.retryable === 'boolean' &&
+      typeof candidate.toProblem === 'function'
+    );
+  }
+
   constructor(
     code: NovaErrorCode,
     detail?: string,

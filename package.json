@@ -13,9 +13,9 @@
     "build": "tsc -b --pretty false",
     "typecheck": "tsc -b --pretty false",
     "lint": "node scripts/lint.mjs",
-    "test": "tsc -b --pretty false && node --test --test-concurrency=2 --experimental-test-coverage=false packages/*/test/*.test.ts",
+    "test": "tsc -b --pretty false && node --test --test-concurrency=2 --experimental-test-coverage=false packages/*/test/*.test.ts packages/core/*/test/*.test.ts",
     "coverage": "node scripts/coverage-gate.mjs",
-    "verify": "npm run typecheck && npm run lint && npm run coverage",
+    "verify": "npm run typecheck && npm run lint && node scripts/layout-gate.mjs && npm run coverage",
     "start": "node packages/node/bin/novadb.ts",
     "start:cluster": "node packages/cluster/bin/novadb-cluster.ts",
     "start:federation": "node packages/federation/bin/novadb-federation.ts"

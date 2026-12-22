@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import { parseUserConfig } from '../src/config.ts';
 import { NovaError } from '../src/errors.ts';
 import { createNovaServer } from '../src/http/server.ts';
-import { parseNTriples, RDF_TYPE_IRI } from '../src/store/ontology.ts';
-import { evaluateSparql } from '../src/store/sparql.ts';
+import { parseNTriples, RDF_TYPE_IRI } from '@agentix-e/novadb-core-ontology';
+import { evaluateSparql } from '@agentix-e/novadb-core-ontology';
 
 const DATA = parseNTriples([
   `<urn:alice> <urn:team> "alpha" .`,

@@ -14,7 +14,7 @@ import {
   collectSparqlServices,
   evaluateSparql,
   type SparqlRemoteSlice,
-} from '../src/store/sparql.ts';
+} from '@agentix-e/novadb-core-ontology';
 
 interface RemoteRequest {
   readonly method: string;

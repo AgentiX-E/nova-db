@@ -5,6 +5,17 @@
     "outDir": "dist",
     "composite": true
   },
-  "include": ["src/**/*.ts", "bin/**/*.ts", "test/**/*.ts"],
-  "references": [{ "path": "../specs" }]
+  "include": [
+    "src/**/*.ts",
+    "bin/**/*.ts",
+    "test/**/*.ts"
+  ],
+  "references": [
+    {
+      "path": "../specs"
+    },
+    {
+      "path": "../core/ontology"
+    }
+  ]
 }

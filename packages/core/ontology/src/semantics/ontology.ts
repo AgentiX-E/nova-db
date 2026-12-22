@@ -1,7 +1,7 @@
 import { chainDigest } from '@agentix-e/db-node/audit';
 import type { JsonValue, OntologyTripleTuple } from '@agentix-e/novadb-specs';
-import { canonicalJson } from '../envelope.ts';
-import { NovaError } from '../errors.ts';
+import { canonicalJson } from '@agentix-e/db-node/audit';
+import { NovaError } from '../support/errors.ts';
 
 /** XML Schema namespace used by typed literal datatypes. */
 export const XSD_NAMESPACE = 'http://www.w3.org/2001/XMLSchema#';

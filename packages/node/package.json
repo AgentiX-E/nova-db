@@ -29,6 +29,7 @@
     "@agentix-e/nl2charts-chart": "1.0.0",
     "@agentix-e/nl2charts-core": "1.0.0",
     "@agentix-e/nl2charts-openui": "1.0.0",
-    "@agentix-e/nl2charts-spec": "1.0.0"
+    "@agentix-e/nl2charts-spec": "1.0.0",
+    "@agentix-e/novadb-core-ontology": "workspace:*"
   }
 }

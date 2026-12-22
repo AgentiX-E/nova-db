@@ -14,14 +14,25 @@ if (!existsSync(c8Path)) {
   process.stderr.write('coverage: c8 is not installed (run pnpm install)\n');
   process.exit(1);
 }
-const testFiles = [];
-for (const pkg of readdirSync(join(ROOT, 'packages'))) {
-  const dir = join(ROOT, 'packages', pkg, 'test');
-  if (!existsSync(dir)) continue;
+function collectTestFiles(dir, out) {
+  if (!existsSync(dir)) return;
   for (const name of readdirSync(dir).sort()) {
-    if (name.endsWith('.test.ts')) testFiles.push(join(dir, name));
+    if (name.endsWith('.test.ts')) out.push(join(dir, name));
   }
 }
+const testFiles = [];
+const workspaceRoots = [];
+for (const pkg of readdirSync(join(ROOT, 'packages')).sort()) {
+  const base = join(ROOT, 'packages', pkg);
+  if (existsSync(join(base, 'test'))) workspaceRoots.push(base);
+  if (pkg === 'core') {
+    for (const inner of readdirSync(base).sort()) {
+      const nested = join(base, inner);
+      if (existsSync(join(nested, 'test'))) workspaceRoots.push(nested);
+    }
+  }
+}
+for (const root of workspaceRoots) collectTestFiles(join(root, 'test'), testFiles);
 if (testFiles.length === 0) {
   process.stderr.write('coverage: no test files found\n');
   process.exit(1);

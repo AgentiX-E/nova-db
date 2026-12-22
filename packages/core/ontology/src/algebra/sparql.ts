@@ -1,5 +1,5 @@
 import type { JsonValue, QueryAnchor } from '@agentix-e/novadb-specs';
-import { NovaError, type NovaErrorCode } from '../errors.ts';
+import { NovaError, type NovaErrorCode } from '../support/errors.ts';
 import {
   RDF_TYPE_IRI,
   XSD_NAMESPACE,
@@ -14,7 +14,7 @@ import {
   type RdfLiteral,
   type RdfTerm,
   type RdfTriple,
-} from './ontology.ts';
+} from '../semantics/ontology.ts';
 
 /** Full-closure SPARQL algebra operator list echoed by every query response. */
 export const SPARQL_ALGEBRA_COVERAGE: readonly string[] = [

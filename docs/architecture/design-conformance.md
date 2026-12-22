@@ -433,6 +433,63 @@ npm-installed `@agentix-e/db-federation@3.0.0` HLC primitives:
   coverage dimensions (52 at 100 percent; `engine-gateway.ts` at 100 percent in all four),
   lint clean across 148 modules, and the documentation gate. Cost is CNY 0.
 
+## D-N8k corrections (kernel ontology projection with dual worker bins)
+
+- **Package boundary restored.** The ontology projection moved out of
+  `packages/node/src/store` and `packages/node/src/service` into a new workspace package,
+  `@agentix-e/novadb-core-ontology` at `packages/core/ontology`. The four monolith files were
+  moved with history (`src/semantics/ontology.ts`, `src/semantics/turtle.ts`,
+  `src/algebra/sparql.ts`, `src/reasoning/reasoning.ts`), the SHACL shape validation was split
+  into `src/shacl/shacl.ts`, the shared RDF derivation index into `src/support/rdf-index.ts`,
+  the `SERVICE` federation client into `src/federation/federation.ts`, and the closed error
+  catalogue (22 codes) into `src/support/errors.ts`. The package declares only
+  `@agentix-e/db-node` and `@agentix-e/novadb-specs` as dependencies and never imports
+  `novadb-node`, `novadb-cluster` or `novadb-federation`.
+- **Two bins, disjoint import graphs.** `package.json` exports exactly
+  `bin/ontology-worker.mjs` (capability `ontology`) and `bin/federated-worker.mjs`
+  (capability `federatedService`). `src/register.ts` holds the closed capability set and
+  `planOntologySpawns`, which rejects unknown capabilities with `E_VALIDATION_FAILED` and
+  returns `{capability, worker, entry}` records. The ontology worker serves `ping`,
+  `parse-turtle`, `evaluate-sparql` (default `maxPathSteps` 1024) and `evaluate-assessment`;
+  the federated worker serves `ping`, `normalize-service-endpoint` and `fetch-sparql`. Both
+  speak JSON Lines over stdio with one response per request, and malformed input lines are
+  answered with a structured `E_VALIDATION_FAILED` error instead of crashing the process.
+- **Cross-package error recognition.** The node `NovaError` previously relied on
+  `instanceof` failing across package boundaries, which turned core ontology errors into
+  `500 E_INTERNAL` in HTTP tests. `packages/node/src/errors.ts` now overrides
+  `Symbol.hasInstance` with a structural check (string `code` in `isNovaErrorCode`, numeric
+  `status`, string `title`, boolean `retryable`, function `toProblem`), so errors thrown by
+  the core package keep their catalogue status while ordinary errors and forged objects are
+  still rejected. `packages/node/test/ontology-catalog-parity.test.ts` asserts that every core
+  error code matches the node catalogue and locks the recognition behaviour.
+- **Layout gate and deviation ledger.** `scripts/layout-gate.mjs` verifies the documented
+  package locations (`packages/specs`, `packages/core/ontology`, `packages/node`,
+  `packages/cluster`, `packages/federation`), the two core bins and their target files, the
+  absence of federation imports from the ontology worker and of algebra/semantics imports from
+  the federated worker, the core package source directories and the absence of upward imports.
+  The gate also fails when a recorded deviation has been fixed but not removed from the
+  ledger. Four deviations remain recorded: `workbench-in-node` (the Workbench backend and UI
+  live in `packages/node` and the node gateway registers 27 `/workbench/*` routes
+  unconditionally), `ai-in-node` (the AI provider plane lives in `packages/node/src/ai` and
+  the node gateway registers 8 AI routes), `extensions-not-created` (`packages/extensions`
+  and the Workbench, AI, Monitor, AWS, GCP, MQS and Virtualization packages do not exist yet)
+  and `ontology-grounding-missing` (`packages/core/ontology/src/grounding` has not been
+  created).
+- **Evidence.** `packages/core/ontology/test/workers.test.ts` spawns both bins as real child
+  processes over stdio and covers the full operation matrix, negative argument and JSON
+  handling, SPARQL error status mapping, the federated worker against a real local HTTP
+  SPARQL endpoint with ETag anchor, allowlist refusal, digest checks, the import-graph
+  disjointness assertions and the `planOntologySpawns` matrix. `packages/core/ontology/test/errors.test.ts`
+  covers the catalogue and `toProblem()`. `packages/node/test/ontology-catalog-parity.test.ts`
+  covers the catalogue parity and cross-package `instanceof`. Verified by 414 real tests, 70
+  source files at or above 95 percent in all four coverage dimensions (58 at 100 percent),
+  lint clean across 159 modules, the layout gate, and the documentation gate. Cost is CNY 0.
+- **Why the two-bin option was chosen.** The single-package alternative would have required
+  one worker with both deterministic and federation I/O code in one process, which breaks the
+  requirement that deterministic evaluation never holds network egress code. Splitting into
+  two bins keeps the deterministic worker free of `src/federation/` at runtime, at the cost
+  of two process entry points and an explicit spawn plan.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -461,7 +518,16 @@ npm-installed `@agentix-e/db-federation@3.0.0` HLC primitives:
 4. **P1 transport and topology evidence.** Cluster consensus transport mTLS (federation mTLS
    is DONE in D-N8f), long-running public nemesis/Jepsen-style partition-heal reports and
    cross-DC latency/throughput measurements per the evaluation protocol.
-5. **P1 remaining protocol surfaces.** Cross-group atomic coordinator, OWL 2 DL offline
+5. **P0 package layout remediation — IN PROGRESS (D-N8k).** The kernel ontology projection
+   package with its two worker bins is complete and gated by `scripts/layout-gate.mjs`. Four
+   recorded deviations remain and must be closed before release: moving the Workbench backend
+   and browser assets into `packages/extensions/workbench` with a `workbench-gateway` bin and
+   removing the 27 routes and nl2charts dependencies from node; moving the AI provider plane
+   into `packages/extensions/ai` with five capability flags and zero runtime dependencies;
+   creating the Monitor, AWS, GCP, MQS and Virtualization extension packages plus
+   `core/ontology/src/grounding`; each completed item must delete its ledger entry in the
+   layout gate.
+6. **P1 remaining protocol surfaces.** Cross-group atomic coordinator, OWL 2 DL offline
    classification and frozen entailment sets, remaining PostgreSQL wire features and the
    remaining extension surfaces listed in the README status table are still open; the
    cluster engine HTTP routes were completed by D-N8i and D-N8j.

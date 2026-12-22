@@ -1,4 +1,4 @@
-import { NovaError } from '../errors.ts';
+import { NovaError } from '../support/errors.ts';
 import {
   RDF_TYPE_IRI,
   XSD_NAMESPACE,

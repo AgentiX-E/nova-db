@@ -6,6 +6,9 @@
       "path": "./packages/specs"
     },
     {
+      "path": "./packages/core/ontology"
+    },
+    {
       "path": "./packages/node"
     },
     {

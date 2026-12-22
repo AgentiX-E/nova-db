@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import { parseUserConfig } from '../src/config.ts';
 import { NovaError } from '../src/errors.ts';
 import { createNovaServer } from '../src/http/server.ts';
-import { parseNTriples } from '../src/store/ontology.ts';
-import { evaluateSparql, type SparqlEvaluation, type SparqlRemoteSlice } from '../src/store/sparql.ts';
+import { parseNTriples } from '@agentix-e/novadb-core-ontology';
+import { evaluateSparql, type SparqlEvaluation, type SparqlRemoteSlice } from '@agentix-e/novadb-core-ontology';
 
 const XSD = 'http://www.w3.org/2001/XMLSchema#';
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';

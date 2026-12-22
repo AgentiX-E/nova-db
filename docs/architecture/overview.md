@@ -351,7 +351,10 @@ connection after the fatal response. Every rejection reports `engineWriteDelta =
 ### 3.7 Workbench rendering path
 
 Workbench is a read-only presentation projection over the same query kernel, not a second
-write path. `POST /workbench/charts/compile` accepts exactly one of a read-only `query`
+write path. The frozen package layout places this surface in the separate
+`@agentix-e/novadb-extension-workbench` package (D-N8k); until that migration is complete the
+implementation remains in `packages/node/src/workbench` and `packages/node/ui/workbench` as a
+recorded layout deviation, and the gateway routes stay registered on the node gateway. `POST /workbench/charts/compile` accepts exactly one of a read-only `query`
 request or a cached `rowsRef`, refuses statement-shaped input keys before execution, and
 compiles rows through the npm-installed `@agentix-e/nl2charts-openui` kernel so the mark is
 decided by the server. The resulting `chart.board` view descriptor carries only a `queryRef`,
@@ -422,8 +425,11 @@ and a layout form backed by `GET /workbench/layouts/{layoutId}`.
 
 ### 3.8 AI extension provider plane
 
-The product-facing AI plane (`packages/node/src/ai`) is a set of adapter subsystems over
-the same HTTP gateway and tenancy gate, not a second data path. Calls never write to the
+The product-facing AI plane is a set of adapter subsystems over
+the same HTTP gateway and tenancy gate, not a second data path. The frozen package layout
+places it in the separate `@agentix-e/novadb-extension-ai` package with five capability flags
+and no runtime dependencies (D-N8k); the current code still lives in `packages/node/src/ai` as
+a recorded layout deviation. Calls never write to the
 commit log; the per-tenant usage counters, the LRU embedding cache and runtime provider
 registrations are held in process memory and persisted to an atomic `ai-state.json` state
 file under the data directory when `ai.persistence.enabled` is true (the default), with
@@ -466,6 +472,30 @@ validated restoration on restart.
   operations so official OpenAI SDK clients interoperate without duplicating provider
   logic. Assistant `tool_calls`, tool results with `tool_call_id` and streamed
   `tool_calls` delta fragments round-trip through the same facade.
+
+### 3.9 Kernel ontology projection
+
+The ontology projection is split from the node gateway into its own package,
+`@agentix-e/novadb-core-ontology` (`packages/core/ontology`), so the deterministic evaluation
+domain and the federation I/O domain can be spawned independently. The package contains the
+semantics layer (Turtle 1.1 and N-Triples parsing, canonical ontology terms), the algebra layer
+(SPARQL 1.1 parsing and evaluation), the reasoning layer (RDFS/OWL-RL/OWL-EL closure and
+assessment), SHACL-style closed shapes, the `SERVICE` federation client and the 22-code
+ontology error catalogue.
+
+Two JSON-Lines stdio workers are exported. `bin/ontology-worker.mjs` is spawned for the closed
+capability `ontology` and serves deterministic evaluation (`ping`, `parse-turtle`,
+`evaluate-sparql` with a default 1024-step path budget, `evaluate-assessment`); it never
+imports `src/federation/`. `bin/federated-worker.mjs` is spawned for `federatedService` and
+serves federation I/O (`ping`, `normalize-service-endpoint`, `fetch-sparql` through a real
+`ServiceFederationClient`); it never imports `src/algebra/` or `src/semantics/`.
+`planOntologySpawns` validates the closed capability set, rejects unknown capabilities with
+`E_VALIDATION_FAILED` and returns `{capability, worker, entry}` records. The node gateway
+keeps thin adapters over the package and re-exports the federation client types; because the
+node `NovaError` performs structural recognition in `Symbol.hasInstance`, errors raised in the
+core package are still mapped to their catalogue HTTP status. The package has no dependency on
+`novadb-node`, `novadb-cluster` or `novadb-federation`, and the two worker import graphs are
+asserted disjoint by tests.
 
 ## 4. Data model
 
