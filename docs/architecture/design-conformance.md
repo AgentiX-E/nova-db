@@ -825,6 +825,43 @@ document faces over committed ontology records, with an `ontology` startup block
   modules, the layout gate (11 documented packages, 0 known deviations) and the
   documentation gate. Cost is CNY 0.
 
+## D-N8t corrections (SQS queue permissions and policy projection)
+
+- **Modules.** `packages/extensions/mqs/src/store.ts` stores a per-queue labeled ACL map in
+  the shared store and serializes it in `mqs-state.json` (legacy files without the field
+  load with an empty map); `sqs.ts` validates `AddPermission`/`RemovePermission` input,
+  enforces the documented statement, principal, action and 8192-byte policy limits, and
+  projects statements into the computed `Policy` attribute; `wire.ts` maps Query
+  `AWSAccountId.N`/`ActionName.N` parameters onto `AWSAccountIds`/`Actions` and consumes the
+  flat keys. The route count stays at 117 and the SQS action surface reaches 20 of 20.
+- **Behavior.** Labels must be 1-80 characters from `[A-Za-z0-9_-]`; `AWSAccountIds`
+  carries 1-50 twelve-digit account ids; `Actions` carries 1-7 distinct names from the
+  closed SQS action set including `*`; repeat labels replace their statement in place.
+  `GetQueueAttributes` returns `Policy` only when statements exist and answers an empty
+  attribute map when `Policy` alone is requested without one; `RemovePermission` is
+  idempotent for unknown labels and updates `modifiedAtMs` only when a statement is
+  removed.
+- **Defects found while implementing.** The Query decoder previously left
+  `AWSAccountId.N`/`ActionName.N` as flat stray parameters, so Query-encoded
+  `AddPermission` requests would have failed validation; both indexed families are now
+  decoded and consumed. Persisted legacy state without the new ACL field initially left a
+  branch uncovered; loading a legacy document is now asserted rather than exempted.
+- **Evidence.** Extended `packages/extensions/mqs/test/sqs.test.ts` (permission validation
+  matrix, policy projection and replacement, statement-count and policy-size `OverLimit`
+  ceilings, Query decoding and empty permission replies), extended
+  `packages/extensions/mqs/test/subscriptions.test.ts` (permission persistence, removal
+  across restarts and legacy state compatibility), extended
+  `packages/node/test/mqs-sqs-http.test.ts` (official `@aws-sdk/client-sqs` permission flow
+  and Query/XML `AddPermission`/`RemovePermission`) and the real restart HTTP test
+  asserting a surviving `Policy`. Verified by 515 real tests, 111 source files at or above
+  95 percent in all four dimensions (98 at 100 percent; all eight MQS sources at 100
+  percent), lint clean across 219 modules, the layout gate (11 documented packages, 0 known
+  deviations) and the documentation gate. Cost is CNY 0.
+- **Honest gaps.** Statements are stored and projected but cross-account IAM evaluation and
+  `SetQueueAttributes` policy upload are not implemented; the queue plane still lacks WAL
+  integration/CDC, true long polling and data-plane governance bindings, and the Kafka wire
+  remains open.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -869,10 +906,12 @@ document faces over committed ontology records, with an `ontology` startup block
    remaining extension surfaces listed in the README status table are still open; the
    cluster engine HTTP routes were completed by D-N8i and D-N8j, the SQS-compatible MQS
    protocol surface by D-N8q, and the shared queue store, Pub/Sub subscription control REST,
-   seek and snapshot persistence by D-N8r, and the virtualization extension was relocated to
-   `packages/extensions/dvs` as `@agentix-e/novadb-extension-dvs` by D-N8s (Kafka wire,
-   `AddPermission`/`RemovePermission`, long polling, WAL integration/CDC and governance
-   bindings remain open).
+   seek and snapshot persistence by D-N8r, the virtualization extension was relocated to
+   `packages/extensions/dvs` as `@agentix-e/novadb-extension-dvs` by D-N8s, and SQS queue
+   permissions (`AddPermission`/`RemovePermission`, the `Policy` attribute and Query
+   permission parameter mapping) by D-N8t (Kafka wire, `SetQueueAttributes` policy upload,
+   cross-account evaluation, long polling, WAL integration/CDC and governance bindings
+   remain open).
 
 ## Rules for future iterations
 

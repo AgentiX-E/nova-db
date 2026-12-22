@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  AddPermissionCommand,
   ChangeMessageVisibilityBatchCommand,
   ChangeMessageVisibilityCommand,
   CreateQueueCommand,
@@ -16,6 +17,7 @@ import {
   ListQueuesCommand,
   PurgeQueueCommand,
   ReceiveMessageCommand,
+  RemovePermissionCommand,
   SendMessageBatchCommand,
   SendMessageCommand,
   SetQueueAttributesCommand,
@@ -108,6 +110,49 @@ test('official aws sdk speaks aws json to the mqs sqs surface', async () => {
     await client.send(new UntagQueueCommand({ QueueUrl: queueUrl, TagKeys: ['env'] }));
     const remaining = await client.send(new ListQueueTagsCommand({ QueueUrl: queueUrl }));
     assert.deepEqual(remaining.Tags, { team: 'core' });
+
+    await client.send(new AddPermissionCommand({
+      QueueUrl: queueUrl,
+      Label: 'reader',
+      AWSAccountIds: ['123456789012'],
+      Actions: ['ReceiveMessage'],
+    }));
+    const withPolicy = await client.send(new GetQueueAttributesCommand({
+      QueueUrl: queueUrl,
+      AttributeNames: ['Policy'],
+    }));
+    const policyText = withPolicy.Attributes?.['Policy'] ?? '';
+    const policy = JSON.parse(policyText) as {
+      Statement: { Sid: string; Principal: { AWS: string[] }; Action: string[] }[];
+    };
+    assert.equal(policy.Statement[0]?.Sid, 'reader');
+    assert.deepEqual(policy.Statement[0]?.Principal.AWS, ['arn:aws:iam::123456789012:root']);
+    assert.deepEqual(policy.Statement[0]?.Action, ['SQS:ReceiveMessage']);
+    await expectSdkError(
+      client.send(new AddPermissionCommand({
+        QueueUrl: queueUrl,
+        Label: 'tooManyActions',
+        AWSAccountIds: ['123456789012'],
+        Actions: [
+          'SendMessage',
+          'ReceiveMessage',
+          'DeleteMessage',
+          'PurgeQueue',
+          'GetQueueUrl',
+          'Seek',
+          'TagQueue',
+          'UntagQueue',
+        ],
+      })),
+      'InvalidParameterValue',
+      400,
+    );
+    await client.send(new RemovePermissionCommand({ QueueUrl: queueUrl, Label: 'reader' }));
+    const afterRemove = await client.send(new GetQueueAttributesCommand({
+      QueueUrl: queueUrl,
+      AttributeNames: ['Policy'],
+    }));
+    assert.equal(afterRemove.Attributes?.['Policy'], undefined);
 
     const sent = await client.send(new SendMessageCommand({
       QueueUrl: queueUrl,
@@ -297,6 +342,51 @@ test('sqs query xml wire shares state and isolates tenants over real http', asyn
     });
     const tagsText = await tags.text();
     assert.ok(tagsText.includes('<Tag><Key>team</Key><Value>core</Value></Tag>'));
+
+    const added = await fetch(`${server.base}/`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        'x-nova-tenant': 'acme',
+      },
+      body:
+        `Action=AddPermission&QueueUrl=${encodeURIComponent(queueUrl)}&Label=team` +
+        '&AWSAccountId.2=210987654321&ActionName.2=ReceiveMessage' +
+        '&AWSAccountId.1=123456789012&ActionName.1=SendMessage',
+    });
+    const addedText = await added.text();
+    assert.equal(added.status, 200);
+    assert.ok(addedText.includes('<AddPermissionResponse'));
+    assert.ok(!addedText.includes('<AddPermissionResult>'));
+    const policyReply = await fetch(`${server.base}/`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-amz-json-1.0',
+        'x-amz-target': 'AmazonSQS.GetQueueAttributes',
+        'x-nova-tenant': 'acme',
+      },
+      body: JSON.stringify({ QueueUrl: queueUrl, AttributeNames: ['Policy'] }),
+    });
+    const policyBody = (await policyReply.json()) as { Attributes?: { Policy?: string } };
+    const policy = JSON.parse(policyBody.Attributes?.Policy ?? '{}') as {
+      Statement?: { Sid?: string; Principal?: { AWS?: string[] } }[];
+    };
+    assert.equal(policy.Statement?.[0]?.Sid, 'team');
+    assert.deepEqual(policy.Statement?.[0]?.Principal?.AWS, [
+      'arn:aws:iam::123456789012:root',
+      'arn:aws:iam::210987654321:root',
+    ]);
+    const removed = await fetch(`${server.base}/`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        'x-nova-tenant': 'acme',
+      },
+      body: `Action=RemovePermission&QueueUrl=${encodeURIComponent(queueUrl)}&Label=team`,
+    });
+    const removedText = await removed.text();
+    assert.equal(removed.status, 200);
+    assert.ok(removedText.includes('<RemovePermissionResponse'));
 
     const xmlFailure = await fetch(`${server.base}/`, {
       method: 'POST',

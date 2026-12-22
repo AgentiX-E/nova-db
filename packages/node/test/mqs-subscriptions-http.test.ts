@@ -220,6 +220,13 @@ test('mqs queue state, subscriptions, snapshots and leases survive a server rest
       assert.equal((received.body['Messages'] as unknown[]).length, 2);
       const snapshot = await post(`${first.base}/v1/projects/default/snapshots/snap-p`, { subscription: 'sub-p' });
       assert.equal(snapshot.status, 200);
+      const permission = await sqs(first.base, 'AddPermission', {
+        QueueUrl: 'persist',
+        Label: 'survivor',
+        AWSAccountIds: ['123456789012'],
+        Actions: ['SendMessage'],
+      });
+      assert.equal(permission.status, 200);
     } finally {
       await first.server.close();
     }
@@ -232,6 +239,8 @@ test('mqs queue state, subscriptions, snapshots and leases survive a server rest
       const attributes = attrs.body['Attributes'] as Record<string, string>;
       assert.equal(attributes['ApproximateNumberOfMessagesNotVisible'], '2');
       assert.equal(attributes['ApproximateNumberOfMessages'], '0');
+      const policy = JSON.parse(attributes['Policy'] ?? '{}') as { Statement: { Sid: string }[] };
+      assert.deepEqual(policy.Statement.map((statement) => statement.Sid), ['survivor']);
       const hidden = await sqs(second.base, 'ReceiveMessage', { QueueUrl: 'persist', MaxNumberOfMessages: 10 });
       assert.deepEqual(hidden.body['Messages'], []);
       const described = await get(`${second.base}/v1/projects/default/subscriptions/sub-p`);

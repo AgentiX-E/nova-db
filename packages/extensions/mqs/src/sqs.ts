@@ -13,6 +13,7 @@
 
 import { createHash } from 'node:crypto';
 import type {
+  MqsAclEntry,
   MqsLeaseHit,
   MqsMessageAttributes,
   MqsMessageState,
@@ -67,6 +68,36 @@ const NUMERIC_ATTRIBUTE_BOUNDS: Readonly<Record<string, readonly [number, number
 });
 const DEDUP_WINDOW_MS = 5 * 60 * 1000;
 const PURGE_COOLDOWN_MS = 60 * 1000;
+const LABEL_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
+const ACCOUNT_ID_PATTERN = /^\d{12}$/;
+const MAX_PERMISSIONS_PER_QUEUE = 20;
+const MAX_ACCOUNTS_PER_STATEMENT = 50;
+const MAX_ACTIONS_PER_STATEMENT = 7;
+const MAX_POLICY_BYTES = 8192;
+const PERMISSION_ACTIONS: ReadonlySet<string> = new Set([
+  '*',
+  'AddPermission',
+  'ChangeMessageVisibility',
+  'ChangeMessageVisibilityBatch',
+  'CreateQueue',
+  'DeleteMessage',
+  'DeleteMessageBatch',
+  'DeleteQueue',
+  'GetQueueAttributes',
+  'GetQueueUrl',
+  'ListDeadLetterSourceQueues',
+  'ListQueueTags',
+  'ListQueues',
+  'PurgeQueue',
+  'ReceiveMessage',
+  'RemovePermission',
+  'Seek',
+  'SendMessage',
+  'SendMessageBatch',
+  'SetQueueAttributes',
+  'TagQueue',
+  'UntagQueue',
+]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -213,6 +244,69 @@ function parseQueueAttributes(raw: unknown, mode: 'create' | 'set'): Record<stri
   return out;
 }
 
+function permissionLabel(raw: unknown): string {
+  if (typeof raw !== 'string' || raw.length === 0) {
+    fail('MissingParameter', 'The request must contain the parameter Label.');
+  }
+  if (!LABEL_PATTERN.test(raw)) {
+    fail('InvalidParameterValue', 'Label must contain 1 to 80 alphanumeric, hyphen or underscore characters.');
+  }
+  return raw;
+}
+
+function permissionAccounts(raw: unknown): readonly string[] {
+  if (raw === undefined) {
+    fail('MissingParameter', 'The request must contain the parameter AWSAccountIds.');
+  }
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_ACCOUNTS_PER_STATEMENT) {
+    fail('InvalidParameterValue', `AWSAccountIds must contain between 1 and ${MAX_ACCOUNTS_PER_STATEMENT} entries.`);
+  }
+  const accounts: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string' || !ACCOUNT_ID_PATTERN.test(entry)) {
+      fail('InvalidParameterValue', 'Each AWSAccountIds entry must be a 12 digit account number.');
+    }
+    accounts.push(entry);
+  }
+  return Object.freeze(accounts);
+}
+
+function permissionActions(raw: unknown): readonly string[] {
+  if (raw === undefined) {
+    fail('MissingParameter', 'The request must contain the parameter Actions.');
+  }
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_ACTIONS_PER_STATEMENT) {
+    fail('InvalidParameterValue', `Actions must contain between 1 and ${MAX_ACTIONS_PER_STATEMENT} entries.`);
+  }
+  const actions: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (typeof entry !== 'string' || !PERMISSION_ACTIONS.has(entry) || seen.has(entry)) {
+      fail('InvalidParameterValue', 'Actions must list distinct supported SQS action names.');
+    }
+    seen.add(entry);
+    actions.push(entry);
+  }
+  return Object.freeze(actions);
+}
+
+function permissionPolicy(queue: MqsQueueState, grants: ReadonlyMap<string, MqsAclEntry>): Record<string, unknown> {
+  const resource = `arn:aws:sqs:novadb:${queue.tenant}:${queue.name}`;
+  return {
+    Version: '2012-10-17',
+    Id: `${resource}/SQSDefaultPolicy`,
+    Statement: [...grants.values()]
+      .sort((left, right) => left.label.localeCompare(right.label))
+      .map((grant) => ({
+        Sid: grant.label,
+        Effect: 'Allow',
+        Principal: { AWS: grant.accountIds.map((account) => `arn:aws:iam::${account}:root`) },
+        Action: grant.actions.map((action) => (action === '*' ? 'SQS:*' : `SQS:${action}`)),
+        Resource: resource,
+      })),
+  };
+}
+
 function parseTags(raw: unknown): Record<string, string> {
   if (raw === undefined) return {};
   const map = parseStringMap(raw, 'Tags');
@@ -328,6 +422,7 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
     return {
       ...Object.fromEntries(queue.attributes),
       QueueArn: `arn:aws:sqs:novadb:${queue.tenant}:${queue.name}`,
+      ...(queue.acl.size === 0 ? {} : { Policy: JSON.stringify(permissionPolicy(queue, queue.acl)) }),
       ApproximateNumberOfMessages: String(visible),
       ApproximateNumberOfMessagesNotVisible: String(notVisible),
       ApproximateNumberOfMessagesDelayed: String(delayed),
@@ -571,7 +666,10 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         const selected: Record<string, string> = {};
         for (const name of requested) {
           const value = all[name];
-          if (value === undefined) fail('InvalidAttributeName', `Attribute ${name} is not supported.`);
+          if (value === undefined) {
+            if (name === 'Policy') continue;
+            fail('InvalidAttributeName', `Attribute ${name} is not supported.`);
+          }
           selected[name] = value;
         }
         return { Attributes: selected };
@@ -719,6 +817,34 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
       case 'ListQueueTags': {
         const queue = resolveQueue(tenant, params['QueueUrl']);
         return { Tags: Object.fromEntries(queue.tags) };
+      }
+      case 'AddPermission': {
+        const queue = resolveQueue(tenant, params['QueueUrl']);
+        const label = permissionLabel(params['Label']);
+        const accountIds = permissionAccounts(params['AWSAccountIds']);
+        const actions = permissionActions(params['Actions']);
+        if (!queue.acl.has(label) && queue.acl.size >= MAX_PERMISSIONS_PER_QUEUE) {
+          fail('OverLimit', `A queue can hold at most ${MAX_PERMISSIONS_PER_QUEUE} permissions.`);
+        }
+        const grant: MqsAclEntry = Object.freeze({ label, accountIds, actions });
+        const candidate = new Map(queue.acl);
+        candidate.set(label, grant);
+        if (Buffer.byteLength(JSON.stringify(permissionPolicy(queue, candidate)), 'utf8') > MAX_POLICY_BYTES) {
+          fail('OverLimit', `The queue policy cannot exceed ${MAX_POLICY_BYTES} bytes.`);
+        }
+        queue.acl.set(label, grant);
+        queue.modifiedAtMs = timestamp;
+        store.save();
+        return {};
+      }
+      case 'RemovePermission': {
+        const queue = resolveQueue(tenant, params['QueueUrl']);
+        const label = permissionLabel(params['Label']);
+        if (queue.acl.delete(label)) {
+          queue.modifiedAtMs = timestamp;
+          store.save();
+        }
+        return {};
       }
       default:
         fail('InvalidAction', `Action ${action} is not supported.`);

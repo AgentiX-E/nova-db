@@ -644,7 +644,7 @@ dispatches one action table for both encodings:
   `<ActionResult>` when non-empty plus `<ResponseMetadata><RequestId>`; errors are XML
   `<ErrorResponse>` documents.
 
-The queue plane keeps per-tenant queues in memory. Each queue carries a closed attribute
+The queue plane keeps per-tenant queues in a shared store (persisted to `mqs-state.json` when a state path is configured). Each queue carries a closed attribute
 set with validated numeric bounds (`VisibilityTimeout`, `DelaySeconds`,
 `MaximumMessageSize`, `MessageRetentionPeriod`, `ReceiveMessageWaitTimeSeconds`,
 `ContentBasedDeduplication`, create-only `FifoQueue`) plus computed `QueueArn`,
@@ -692,11 +692,25 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
   messages, leases, snapshots) through a temporary file and atomic rename; a restarted
   node rebuilds the store from that file and recompiles filters. The composition root
   passes `statePath: <dataDir>/mqs-state.json` to `createMqsGateway`.
+- **Permissions (D-N8t).** `AddPermission` and `RemovePermission` manage labeled access
+  statements on queue state: labels are 1-80 alphanumeric, hyphen or underscore characters;
+  each statement lists 1-50 twelve-digit account ids and 1-7 distinct action names from a
+  closed SQS action set including `*`; a queue holds at most 20 statements and the rendered
+  policy may not exceed the documented 8192-byte ceiling (`OverLimit`). Statements persist
+  inside `mqs-state.json`, and legacy state without them loads with an empty ACL.
+  `GetQueueAttributes` renders statements as an AWS-shaped `Policy` attribute (`Version`,
+  `Id`, label-sorted `Statement` entries with `Sid`, `Effect`, `Principal.AWS` root ARNs,
+  `SQS:`-prefixed actions and the queue ARN) and omits it when no statement exists;
+  `RemovePermission` succeeds idempotently for unknown labels. The Query decoder maps
+  `AWSAccountId.N`/`ActionName.N` onto `AWSAccountIds`/`Actions` so both encodings reach the
+  same validation.
 
 Honest limits: the queue plane is not integrated with the commit-chain WAL and has no CDC
 yet; `WaitTimeSeconds` is validated but receives do not long-poll; the root route and
-`/mqs/*` queue URLs have no `dataPlaneOperation` mapping or governance bindings; the Kafka
-binary wire and the `AddPermission`/`RemovePermission` actions remain future work.
+`/mqs/*` queue URLs have no `dataPlaneOperation` mapping or governance bindings; queue
+permission statements are recorded and projected as policy documents but cross-account IAM
+evaluation and `SetQueueAttributes` policy upload remain future work; the Kafka binary wire
+remains future work.
 
 ## 4. Data model
 

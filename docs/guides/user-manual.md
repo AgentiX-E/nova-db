@@ -810,7 +810,7 @@ through `extensions.{monitor,aws,gcp,mqs,virtualization}`; a disabled package an
 | `POST /` (SQS protocol entry) | MQS | AWS SQS-compatible action surface in AWS JSON 1.0 and Query/XML encodings, including `Seek`, over the shared queue store; see 7.7.1 |
 | `GET`/`POST /control/connectors`, `POST /control/connectors/resolve` | Virtualization | List, register and resolve deterministic connectors (built-in kinds and `x-*` third-party kinds) by priority then id |
 
-#### 7.7.1 MQS message plane: SQS compatibility and Pub/Sub subscriptions (D-N8q, D-N8r)
+#### 7.7.1 MQS message plane: SQS compatibility and Pub/Sub subscriptions (D-N8q, D-N8r, D-N8t)
 
 The MQS extension accepts AWS SQS protocol requests on `POST /` and exposes a per-tenant
 queue store shared with the Pub/Sub management plane; queue URLs returned by the service
@@ -830,8 +830,8 @@ Every non-default tenant must be supplied with `x-nova-tenant`; queues are isola
 tenant. Supported actions are `CreateQueue`, `GetQueueUrl`, `ListQueues`, `DeleteQueue`,
 `GetQueueAttributes`, `SetQueueAttributes`, `SendMessage`, `SendMessageBatch`,
 `ReceiveMessage`, `DeleteMessage`, `DeleteMessageBatch`, `ChangeMessageVisibility`,
-`ChangeMessageVisibilityBatch`, `PurgeQueue`, `TagQueue`, `UntagQueue`, `ListQueueTags`
-and `Seek`.
+`ChangeMessageVisibilityBatch`, `PurgeQueue`, `TagQueue`, `UntagQueue`, `ListQueueTags`,
+`Seek`, `AddPermission` and `RemovePermission`.
 
 Queue attributes are a closed set: `VisibilityTimeout` (0-43200 seconds, default 30),
 `DelaySeconds` (0-900, default 0), `MaximumMessageSize` (1024-1048576 bytes, default
@@ -841,8 +841,10 @@ Queue attributes are a closed set: `VisibilityTimeout` (0-43200 seconds, default
 name). `GetQueueAttributes` also returns computed `QueueArn`
 (`arn:aws:sqs:novadb:<tenant>:<queue>`), `CreatedTimestamp`, `LastModifiedTimestamp` and
 `ApproximateNumberOfMessages`/`ApproximateNumberOfMessagesNotVisible`/
-`ApproximateNumberOfMessagesDelayed`. Omit `AttributeNames` or pass `["All"]` for all;
-an unsupported name answers `InvalidAttributeName`.
+`ApproximateNumberOfMessagesDelayed` plus a `Policy` document once queue permission
+statements exist. Omit `AttributeNames` or pass `["All"]` for all; requesting `Policy` on a
+queue without statements returns an empty attribute map, while other unsupported names
+answer `InvalidAttributeName`.
 
 Message semantics:
 
@@ -878,6 +880,16 @@ Message semantics:
   before that target, pruning expired messages first. The response carries `SeekedTo` and
   `ReplayableAcked` (strings). A target older than retention answers
   `SEEK_BEYOND_RETENTION`; a missing snapshot answers `SNAPSHOT_NOT_FOUND`.
+- `AddPermission` stores a labeled statement for 1-50 twelve-digit `AWSAccountIds` and 1-7
+  distinct `Actions` from the SQS action set (or `*`). Labels are 1-80 characters from
+  `[A-Za-z0-9_-]`; repeating a label replaces its statement; a queue holds at most 20
+  statements and the rendered policy at most 8192 bytes (`OverLimit`). Statements surface
+  as an AWS-shaped `Policy` attribute on `GetQueueAttributes` (`Version`, `Id`,
+  label-sorted `Statement` entries with `Sid`, `Effect`, `Principal.AWS` root ARNs,
+  `SQS:`-prefixed actions and the queue ARN), disappear when the last statement is removed,
+  and persist in `mqs-state.json`. `RemovePermission` removes a label idempotently. Query
+  encoding uses `AWSAccountId.N` and `ActionName.N`; the decoder maps them onto
+  `AWSAccountIds` and `Actions`.
 
 Pub/Sub subscriptions share the same queue log. A topic is a queue in the default
 project; a named subscription created with `POST /v1/projects/{project}/subscriptions`
@@ -917,7 +929,9 @@ management routes), and `/capabilities` no longer lists `mqs`.
 Current limits: persistence is a node-local JSON file rather than a commit-chain WAL
 and there is no CDC yet, `WaitTimeSeconds` is validated but receives do not long-poll,
 and the SQS and subscription routes have no data-plane tenancy operation mapping yet.
-Kafka binary wire and the `AddPermission`/`RemovePermission` actions are not implemented.
+Queue permissions are recorded and projected as policy documents, but cross-account IAM
+evaluation, `SetQueueAttribute` policy upload and the Kafka binary wire are not
+implemented.
 
 ### 7.8 Ontology grounding plane
 

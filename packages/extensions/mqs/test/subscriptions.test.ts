@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -648,4 +648,55 @@ test('mqs gateway dispatches subscription custom methods over one shared store',
       ),
     'E_MQS_BAD_REQUEST',
   );
+});
+
+test('queue permissions persist with the shared store across restarts', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-mqs-acl-'));
+  try {
+    const statePath = join(dir, 'nested', 'mqs-state.json');
+    const clock = 1_000_000;
+    const first = createSqsPlane({ now: () => clock, statePath });
+    first.dispatch('acme', 'host', 'CreateQueue', { QueueName: 'shared' });
+    assert.deepEqual(
+      first.dispatch('acme', 'host', 'AddPermission', {
+        QueueUrl: 'shared',
+        Label: 'partner',
+        AWSAccountIds: ['123456789012'],
+        Actions: ['SendMessage', '*'],
+      }),
+      {},
+    );
+    const persisted = JSON.parse(readFileSync(statePath, 'utf8')) as {
+      queues: { name: string; acl: { label: string; accountIds: string[]; actions: string[] }[] }[];
+    };
+    assert.deepEqual(persisted.queues[0]?.acl, [
+      { label: 'partner', accountIds: ['123456789012'], actions: ['SendMessage', '*'] },
+    ]);
+
+    const second = createSqsPlane({ now: () => clock, statePath });
+    const attributes = second.dispatch('acme', 'host', 'GetQueueAttributes', {
+      QueueUrl: 'shared',
+      AttributeNames: ['Policy'],
+    }) as { Attributes: { Policy: string } };
+    const policy = JSON.parse(attributes.Attributes.Policy) as { Statement: { Sid: string }[] };
+    assert.deepEqual(policy.Statement.map((statement) => statement.Sid), ['partner']);
+    assert.deepEqual(second.dispatch('acme', 'host', 'RemovePermission', { QueueUrl: 'shared', Label: 'partner' }), {});
+
+    const third = createSqsPlane({ now: () => clock, statePath });
+    assert.deepEqual(
+      third.dispatch('acme', 'host', 'GetQueueAttributes', { QueueUrl: 'shared', AttributeNames: ['Policy'] }),
+      { Attributes: {} },
+    );
+
+    const legacy = JSON.parse(readFileSync(statePath, 'utf8')) as { queues: { acl?: unknown }[] };
+    delete legacy.queues[0]?.acl;
+    writeFileSync(statePath, JSON.stringify(legacy));
+    const fourth = createSqsPlane({ now: () => clock, statePath });
+    assert.deepEqual(
+      fourth.dispatch('acme', 'host', 'GetQueueAttributes', { QueueUrl: 'shared', AttributeNames: ['Policy'] }),
+      { Attributes: {} },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -96,7 +96,7 @@ function parseMessageAttributes(
 /** Convert flat Query parameters into the JSON-shaped action input. */
 function decodeQueryParams(flat: Record<string, string>): Record<string, unknown> {
   const params: Record<string, unknown> = {};
-  const consumed = /^(Action|Version|MessageAttribute\.\d+\.|Attribute\.\d+\.|Tag\.\d+\.|TagKey\.\d+|TagKeys\.\d+|SendMessageBatchRequestEntry\.\d+\.|DeleteMessageBatchRequestEntry\.\d+\.|ChangeMessageVisibilityBatchRequestEntry\.\d+\.|AttributeName\.\d+|MessageSystemAttributeName\.\d+|MessageAttributeName\.\d+)/;
+  const consumed = /^(Action|Version|MessageAttribute\.\d+\.|Attribute\.\d+\.|Tag\.\d+\.|TagKey\.\d+|TagKeys\.\d+|SendMessageBatchRequestEntry\.\d+\.|DeleteMessageBatchRequestEntry\.\d+\.|ChangeMessageVisibilityBatchRequestEntry\.\d+\.|AttributeName\.\d+|MessageSystemAttributeName\.\d+|MessageAttributeName\.\d+|AWSAccountId\.\d+|ActionName\.\d+)/;
   for (const [key, value] of Object.entries(flat)) {
     if (consumed.test(key)) continue;
     params[key] = value;
@@ -192,6 +192,25 @@ function decodeQueryParams(flat: Record<string, string>): Record<string, unknown
     params['Entries'] = [...visibilityEntries.keys()]
       .sort((left, right) => Number(left) - Number(right))
       .map((key) => visibilityEntries.get(key));
+  }
+
+  const accountIds = new Map<number, string>();
+  collectIndexed(flat, /^AWSAccountId\.(\d+)$/, (index, _rest, value) => {
+    accountIds.set(index, value);
+  });
+  if (accountIds.size > 0) {
+    params['AWSAccountIds'] = [...accountIds.entries()]
+      .sort(([left], [right]) => left - right)
+      .map(([, value]) => value);
+  }
+  const actionNames = new Map<number, string>();
+  collectIndexed(flat, /^ActionName\.(\d+)$/, (index, _rest, value) => {
+    actionNames.set(index, value);
+  });
+  if (actionNames.size > 0) {
+    params['Actions'] = [...actionNames.entries()]
+      .sort(([left], [right]) => left - right)
+      .map(([, value]) => value);
   }
 
   return params;

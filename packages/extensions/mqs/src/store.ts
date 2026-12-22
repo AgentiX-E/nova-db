@@ -67,6 +67,12 @@ export interface MqsSubscriptionState {
   readonly firstReceivedAt: Map<number, number>;
 }
 
+export interface MqsAclEntry {
+  readonly label: string;
+  readonly accountIds: readonly string[];
+  readonly actions: readonly string[];
+}
+
 export interface MqsQueueState {
   readonly tenant: string;
   readonly project: string;
@@ -76,6 +82,7 @@ export interface MqsQueueState {
   modifiedAtMs: number;
   readonly attributes: Map<string, string>;
   readonly tags: Map<string, string>;
+  readonly acl: Map<string, MqsAclEntry>;
   readonly messages: Map<number, MqsMessageState>;
   readonly dedup: Map<string, { readonly seq: number; readonly atMs: number }>;
   readonly subscriptions: Map<string, MqsSubscriptionState>;
@@ -190,6 +197,7 @@ interface PersistedQueue {
   readonly modifiedAtMs: number;
   readonly attributes: readonly (readonly [string, string])[];
   readonly tags: readonly (readonly [string, string])[];
+  readonly acl?: readonly MqsAclEntry[];
   readonly messages: readonly MqsMessageState[];
   readonly dedup: readonly (readonly [string, { readonly seq: number; readonly atMs: number }])[];
   readonly subscriptions: readonly PersistedSubscription[];
@@ -266,6 +274,7 @@ export function createMqsStore(options: MqsStoreOptions = {}): MqsStore {
           modifiedAtMs: queue.modifiedAtMs,
           attributes: [...queue.attributes],
           tags: [...queue.tags],
+          acl: [...queue.acl.values()].sort((left, right) => left.label.localeCompare(right.label)),
           messages: [...queue.messages.values()],
           dedup: [...queue.dedup],
           subscriptions: [...queue.subscriptions.values()].map((sub) => ({
@@ -328,6 +337,7 @@ export function createMqsStore(options: MqsStoreOptions = {}): MqsStore {
         modifiedAtMs: entry.modifiedAtMs,
         attributes: new Map(entry.attributes),
         tags: new Map(entry.tags),
+        acl: new Map((entry.acl ?? []).map((grant) => [grant.label, grant])),
         messages: new Map(entry.messages.map((message) => [message.seq, message])),
         dedup: new Map(entry.dedup),
         subscriptions,
@@ -503,6 +513,7 @@ export function createMqsStore(options: MqsStoreOptions = {}): MqsStore {
         modifiedAtMs: timestamp,
         attributes: new Map(attributes),
         tags: new Map(tags),
+        acl: new Map(),
         messages: new Map(),
         dedup: new Map(),
         subscriptions: new Map(),

@@ -1226,3 +1226,227 @@ test('mqs gateway exposes the SQS protocol route with wire replies', () => {
   assert.equal(wireFailure.status, 429);
   assert.ok(wireFailure.raw?.body.includes('<Code>ThrottlingException</Code>'));
 });
+
+test('queue permissions project a policy and enforce documented limits', () => {
+  const { plane } = makePlane();
+  plane.dispatch('acme', 'host', 'CreateQueue', { QueueName: 'perm' });
+  const add = (params: Record<string, unknown>): unknown =>
+    plane.dispatch('acme', 'host', 'AddPermission', { QueueUrl: 'perm', ...params });
+
+  assert.deepEqual(
+    plane.dispatch('acme', 'host', 'GetQueueAttributes', { QueueUrl: 'perm', AttributeNames: ['Policy'] }),
+    { Attributes: {} },
+  );
+
+  expectSqsError(() => add({ AWSAccountIds: ['123456789012'], Actions: ['SendMessage'] }), 'MissingParameter');
+  expectSqsError(() => add({ Label: '', AWSAccountIds: ['123456789012'], Actions: ['SendMessage'] }), 'MissingParameter');
+  expectSqsError(
+    () => add({ Label: 'bad label', AWSAccountIds: ['123456789012'], Actions: ['SendMessage'] }),
+    'InvalidParameterValue',
+  );
+  expectSqsError(
+    () => add({ Label: 'a'.repeat(81), AWSAccountIds: ['123456789012'], Actions: ['SendMessage'] }),
+    'InvalidParameterValue',
+  );
+
+  const accountGrant = { Label: 'ok', Actions: ['SendMessage'] };
+  expectSqsError(() => add(accountGrant), 'MissingParameter');
+  expectSqsError(() => add({ ...accountGrant, AWSAccountIds: [] }), 'InvalidParameterValue');
+  expectSqsError(() => add({ ...accountGrant, AWSAccountIds: '123456789012' }), 'InvalidParameterValue');
+  expectSqsError(() => add({ ...accountGrant, AWSAccountIds: ['12345'] }), 'InvalidParameterValue');
+  expectSqsError(() => add({ ...accountGrant, AWSAccountIds: [123456789012] }), 'InvalidParameterValue');
+  const fiftyOneAccounts = Array.from({ length: 51 }, (_, index) => String(100000000000 + index));
+  expectSqsError(() => add({ ...accountGrant, AWSAccountIds: fiftyOneAccounts }), 'InvalidParameterValue');
+
+  const actionGrant = { Label: 'ok', AWSAccountIds: ['123456789012'] };
+  expectSqsError(() => add(actionGrant), 'MissingParameter');
+  expectSqsError(() => add({ ...actionGrant, Actions: [] }), 'InvalidParameterValue');
+  expectSqsError(() => add({ ...actionGrant, Actions: 'SendMessage' }), 'InvalidParameterValue');
+  expectSqsError(() => add({ ...actionGrant, Actions: ['DeleteBucket'] }), 'InvalidParameterValue');
+  expectSqsError(() => add({ ...actionGrant, Actions: [1] }), 'InvalidParameterValue');
+  expectSqsError(() => add({ ...actionGrant, Actions: ['SendMessage', 'SendMessage'] }), 'InvalidParameterValue');
+  expectSqsError(
+    () => add({
+      ...actionGrant,
+      Actions: [
+        'SendMessage',
+        'ReceiveMessage',
+        'DeleteMessage',
+        'PurgeQueue',
+        'GetQueueUrl',
+        'Seek',
+        'TagQueue',
+        'UntagQueue',
+      ],
+    }),
+    'InvalidParameterValue',
+  );
+
+  assert.deepEqual(
+    add({ Label: 'reader', AWSAccountIds: ['123456789012'], Actions: ['ReceiveMessage'] }),
+    {},
+  );
+  assert.deepEqual(
+    add({ Label: 'allActions', AWSAccountIds: ['123456789012', '210987654321'], Actions: ['*', 'SendMessage'] }),
+    {},
+  );
+  const selected = plane.dispatch('acme', 'host', 'GetQueueAttributes', {
+    QueueUrl: 'perm',
+    AttributeNames: ['Policy'],
+  }) as { Attributes: { Policy: string } };
+  const policy = JSON.parse(selected.Attributes.Policy) as {
+    Version: string;
+    Id: string;
+    Statement: { Sid: string; Effect: string; Principal: { AWS: string[] }; Action: string[]; Resource: string }[];
+  };
+  assert.equal(policy.Version, '2012-10-17');
+  assert.equal(policy.Id, 'arn:aws:sqs:novadb:acme:perm/SQSDefaultPolicy');
+  assert.deepEqual(policy.Statement.map((statement) => statement.Sid), ['allActions', 'reader']);
+  assert.deepEqual(policy.Statement[0], {
+    Sid: 'allActions',
+    Effect: 'Allow',
+    Principal: { AWS: ['arn:aws:iam::123456789012:root', 'arn:aws:iam::210987654321:root'] },
+    Action: ['SQS:*', 'SQS:SendMessage'],
+    Resource: 'arn:aws:sqs:novadb:acme:perm',
+  });
+  const all = plane.dispatch('acme', 'host', 'GetQueueAttributes', { QueueUrl: 'perm' }) as {
+    Attributes: Record<string, string>;
+  };
+  assert.equal(typeof all.Attributes['Policy'], 'string');
+
+  assert.deepEqual(
+    add({ Label: 'reader', AWSAccountIds: ['123456789012'], Actions: ['ReceiveMessage', 'DeleteMessage'] }),
+    {},
+  );
+  const replaced = plane.dispatch('acme', 'host', 'GetQueueAttributes', {
+    QueueUrl: 'perm',
+    AttributeNames: ['Policy'],
+  }) as { Attributes: { Policy: string } };
+  const replacedPolicy = JSON.parse(replaced.Attributes.Policy) as {
+    Statement: { Sid: string; Principal: { AWS: string[] }; Action: string[] }[];
+  };
+  assert.equal(replacedPolicy.Statement.length, 2);
+  assert.equal(replacedPolicy.Statement[1]?.Sid, 'reader');
+  assert.deepEqual(replacedPolicy.Statement[1]?.Action, ['SQS:ReceiveMessage', 'SQS:DeleteMessage']);
+  assert.deepEqual(replacedPolicy.Statement[1]?.Principal.AWS, ['arn:aws:iam::123456789012:root']);
+
+  assert.deepEqual(plane.dispatch('acme', 'host', 'RemovePermission', { QueueUrl: 'perm', Label: 'ghost' }), {});
+  assert.deepEqual(plane.dispatch('acme', 'host', 'RemovePermission', { QueueUrl: 'perm', Label: 'reader' }), {});
+  const single = plane.dispatch('acme', 'host', 'GetQueueAttributes', {
+    QueueUrl: 'perm',
+    AttributeNames: ['Policy'],
+  }) as { Attributes: { Policy: string } };
+  const singlePolicy = JSON.parse(single.Attributes.Policy) as { Statement: { Sid: string }[] };
+  assert.deepEqual(singlePolicy.Statement.map((statement) => statement.Sid), ['allActions']);
+  expectSqsError(() => plane.dispatch('acme', 'host', 'RemovePermission', { QueueUrl: 'perm' }), 'MissingParameter');
+  expectSqsError(
+    () => plane.dispatch('acme', 'host', 'RemovePermission', { QueueUrl: 'perm', Label: 'bad label' }),
+    'InvalidParameterValue',
+  );
+  assert.deepEqual(plane.dispatch('acme', 'host', 'RemovePermission', { QueueUrl: 'perm', Label: 'allActions' }), {});
+  assert.deepEqual(
+    plane.dispatch('acme', 'host', 'GetQueueAttributes', { QueueUrl: 'perm', AttributeNames: ['Policy', 'QueueArn'] }),
+    { Attributes: { QueueArn: 'arn:aws:sqs:novadb:acme:perm' } },
+  );
+
+  plane.dispatch('acme', 'host', 'CreateQueue', { QueueName: 'cap' });
+  for (let index = 0; index < 20; index += 1) {
+    assert.deepEqual(
+      plane.dispatch('acme', 'host', 'AddPermission', {
+        QueueUrl: 'cap',
+        Label: `p${index}`,
+        AWSAccountIds: ['123456789012'],
+        Actions: ['SendMessage'],
+      }),
+      {},
+    );
+  }
+  const overflow = expectSqsError(
+    () => plane.dispatch('acme', 'host', 'AddPermission', {
+      QueueUrl: 'cap',
+      Label: 'overflow',
+      AWSAccountIds: ['123456789012'],
+      Actions: ['SendMessage'],
+    }),
+    'OverLimit',
+  );
+  assert.match(overflow.message, /at most 20 permissions/);
+  assert.deepEqual(
+    plane.dispatch('acme', 'host', 'AddPermission', {
+      QueueUrl: 'cap',
+      Label: 'p0',
+      AWSAccountIds: ['123456789012'],
+      Actions: ['*'],
+    }),
+    {},
+  );
+  assert.deepEqual(plane.dispatch('acme', 'host', 'RemovePermission', { QueueUrl: 'cap', Label: 'p1' }), {});
+  assert.deepEqual(
+    plane.dispatch('acme', 'host', 'AddPermission', {
+      QueueUrl: 'cap',
+      Label: 'arrival',
+      AWSAccountIds: ['123456789012'],
+      Actions: ['SendMessage'],
+    }),
+    {},
+  );
+
+  plane.dispatch('acme', 'host', 'CreateQueue', { QueueName: 'wide' });
+  const fiftyAccounts = Array.from({ length: 50 }, (_, index) => String(100000000000 + index));
+  const sevenActions = [
+    'SendMessage',
+    'ReceiveMessage',
+    'DeleteMessage',
+    'PurgeQueue',
+    'GetQueueUrl',
+    'Seek',
+    'TagQueue',
+  ];
+  let sizeError: SqsActionError | undefined;
+  let failedAt = -1;
+  for (let index = 0; index < 20 && sizeError === undefined; index += 1) {
+    try {
+      plane.dispatch('acme', 'host', 'AddPermission', {
+        QueueUrl: 'wide',
+        Label: `wide-${index}`,
+        AWSAccountIds: fiftyAccounts,
+        Actions: sevenActions,
+      });
+    } catch (error) {
+      assert.ok(error instanceof SqsActionError);
+      sizeError = error;
+      failedAt = index;
+    }
+  }
+  assert.ok(sizeError !== undefined, 'expected the policy byte limit to trip');
+  assert.equal(sizeError?.code, 'OverLimit');
+  assert.match(sizeError?.message ?? '', /8192 bytes/);
+  assert.ok(failedAt >= 1 && failedAt < 20, `expected the state limit to trip before 20 labels, got ${failedAt}`);
+});
+
+test('query protocol maps permission lists and encodes empty replies', () => {
+  const url = new URL('http://localhost/');
+  const q = url.searchParams;
+  q.set('Action', 'AddPermission');
+  q.set('QueueUrl', 'orders');
+  q.set('Label', 'team');
+  q.set('AWSAccountId.2', '210987654321');
+  q.set('ActionName.2', 'ReceiveMessage');
+  q.set('AWSAccountId.1', '123456789012');
+  q.set('ActionName.1', 'SendMessage');
+  const inbound = parseSqsInbound(undefined, undefined, url);
+  assert.equal(inbound.action, 'AddPermission');
+  assert.deepEqual(inbound.params, {
+    QueueUrl: 'orders',
+    Label: 'team',
+    AWSAccountIds: ['123456789012', '210987654321'],
+    Actions: ['SendMessage', 'ReceiveMessage'],
+  });
+
+  const xml = encodeXmlReply('AddPermission', {}, 'req-00000000');
+  assert.equal(xml.status, 200);
+  assert.ok(xml.body.startsWith('<?xml version="1.0"?><AddPermissionResponse'));
+  assert.ok(!xml.body.includes('<AddPermissionResult>'));
+  assert.ok(xml.body.includes('<RequestId>req-00000000</RequestId>'));
+  assert.equal(encodeJsonReply({}, 'req-00000000').body, '{}');
+});
