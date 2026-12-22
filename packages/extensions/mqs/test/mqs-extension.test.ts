@@ -164,7 +164,7 @@ test('mqs gateway mounts the project, subscription, snapshot and control routes'
     },
   };
   gateway.register(host);
-  assert.equal(routes.size, 12);
+  assert.equal(routes.size, 13);
   const ctx = (body: unknown): MqsHttpContext => ({ tenant: 'acme', body });
   const topic = routes.get('POST /v1/projects/:project/topics/:topic')!({ project: 'proj', topic: 'orders' }, ctx({}));
   assert.deepEqual(topic.results, { project: 'proj', topic: 'orders', created: true });

@@ -1,15 +1,37 @@
 import type { MqsPlane } from './plane.ts';
 import { createMqsPlane } from './plane.ts';
+import type { SqsPlane } from './sqs.ts';
+import { SqsActionError, createSqsPlane } from './sqs.ts';
+import type { HeaderBag, SqsProtocol, SqsWireReply } from './wire.ts';
+import {
+  SqsWireError,
+  encodeJsonError,
+  encodeJsonReply,
+  encodeXmlError,
+  encodeXmlReply,
+  parseSqsInbound,
+  readHeader,
+} from './wire.ts';
 
 export interface MqsHttpContext {
   readonly tenant: string;
   readonly body: unknown;
+  readonly headers?: HeaderBag;
+  readonly url?: URL;
+}
+
+export interface MqsRawReply {
+  readonly status: number;
+  readonly contentType: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly body: string;
 }
 
 export interface MqsHttpReply {
   readonly status: number;
-  readonly results: unknown;
+  readonly results?: unknown;
   readonly applied: number;
+  readonly raw?: MqsRawReply;
 }
 
 export interface MqsGatewayHost {
@@ -24,13 +46,37 @@ export interface MqsGatewayHost {
 export interface MqsGateway {
   readonly capability: 'mqs';
   readonly plane: MqsPlane;
+  readonly sqs: SqsPlane;
   register(host: MqsGatewayHost): void;
 }
 
-export function createMqsGateway(plane: MqsPlane = createMqsPlane()): MqsGateway {
+function rawReply(reply: SqsWireReply, applied: number): MqsHttpReply {
+  return {
+    status: reply.status,
+    applied,
+    raw: {
+      status: reply.status,
+      contentType: reply.contentType,
+      headers: reply.headers,
+      body: reply.body,
+    },
+  };
+}
+
+function toWireError(error: unknown): SqsWireError {
+  if (error instanceof SqsWireError) return error;
+  if (error instanceof SqsActionError) return new SqsWireError(error.code, error.message, error.status);
+  return new SqsWireError('InternalError', error instanceof Error ? error.message : 'Internal server error', 500);
+}
+
+export function createMqsGateway(
+  plane: MqsPlane = createMqsPlane(),
+  sqs: SqsPlane = createSqsPlane(),
+): MqsGateway {
   return {
     capability: 'mqs',
     plane,
+    sqs,
     register(host: MqsGatewayHost): void {
       const reply = (results: unknown): MqsHttpReply => ({ status: 200, results, applied: host.lsn() });
       host.add('POST', '/v1/projects/:project/topics/:topic', (params, ctx) => {
@@ -64,6 +110,30 @@ export function createMqsGateway(plane: MqsPlane = createMqsPlane()): MqsGateway
       host.add('POST', '/control/mqs/principals', (_params, ctx) =>
         reply({ principals: plane.addPrincipal(ctx.tenant, ctx.body) }),
       );
+      host.add('POST', '/', (_params, ctx) => {
+        const target = readHeader(ctx.headers, 'x-amz-target');
+        let protocol: SqsProtocol = typeof target === 'string' && target.length > 0 ? 'json' : 'query';
+        let requestId = 'req-00000000';
+        try {
+          const inbound = parseSqsInbound(ctx.headers, ctx.body, ctx.url);
+          protocol = inbound.protocol;
+          requestId = inbound.requestId;
+          const requestHost = readHeader(ctx.headers, 'host') ?? 'localhost';
+          const result = sqs.dispatch(ctx.tenant, requestHost, inbound.action, inbound.params);
+          const wire =
+            inbound.protocol === 'json'
+              ? encodeJsonReply(result, inbound.requestId)
+              : encodeXmlReply(inbound.action, result, inbound.requestId);
+          return rawReply(wire, host.lsn());
+        } catch (error) {
+          const wireError = toWireError(error);
+          const wire =
+            protocol === 'json'
+              ? encodeJsonError(wireError, requestId)
+              : encodeXmlError(wireError, requestId);
+          return rawReply(wire, host.lsn());
+        }
+      });
     },
   };
 }

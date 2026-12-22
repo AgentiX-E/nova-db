@@ -533,9 +533,12 @@ node HTTP composition root only when their capability switch is enabled:
   connectors with their direction capabilities.
 - **MQS (`packages/extensions/mqs`, `@agentix-e/novadb-extension-mqs`).** Keeps an in-memory
   tenant/project plane for topics, subscriptions, snapshots, quotas and superseded principal
-  lists behind twelve routes under `/v1/projects/{project}/...` and `/control/mqs/...`;
-  names, numeric bounds, patch whitelists, quota caps and duplicate/conflict/not-found cases
-  raise catalogued `E_MQS_*`/`E_RESOURCE_*` errors (`409`/`404`/`422`).
+  lists behind twelve management routes under `/v1/projects/{project}/...` and
+  `/control/mqs/...`; names, numeric bounds, patch whitelists, quota caps and
+  duplicate/conflict/not-found cases raise catalogued `E_MQS_*`/`E_RESOURCE_*` errors
+  (`409`/`404`/`422`). Since D-N8q the package also exposes an AWS SQS-compatible protocol
+  entry on `POST /` (AWS JSON 1.0 and Query/XML encodings over one in-memory queue plane,
+  described in section 3.13).
 - **Virtualization (`packages/virtualization`, `@agentix-e/novadb-virtualization`).**
   Provides a deterministic connector registry accepting the built-in kinds
   (`novadb`, `postgres`, `mysql`, `duckdb`, `trino`, `aws-s3`, `gcp-gcs`) and `x-*`
@@ -616,6 +619,54 @@ performs no attribute-level masking (`redacted: false`, `masked: []`); `checks.a
 and the condition-language authorization layer are not yet emitted; snapshots are built from
 committed ontology records only, so catalog/binding/vocabulary commit artifacts, ABox
 generation from table rows and `ontology.mapping.sync` scanning remain open.
+
+### 3.13 SQS-compatible MQS protocol surface (D-N8q)
+
+`packages/extensions/mqs/src/wire.ts` encodes and decodes the two AWS SQS wire protocols
+and `sqs.ts` owns the queue plane; the MQS gateway registers a single `POST /` route that
+dispatches one action table for both encodings:
+
+- **AWS JSON 1.0 (used by official SDKs).** A request carrying `x-amz-target:
+  AmazonSQS.<Action>` is read from its JSON body (empty body means `{}`); a malformed
+  target or non-object body is rejected before dispatch. Responses use
+  `application/x-amz-json-1.0`, echo `x-amzn-requestid`, and errors carry
+  `{"__type":"com.amazonaws.sqs#<Code>","message":...,"Message":...}` with
+  `x-amzn-query-error: <Code>;Sender`.
+- **Query/XML.** A request without a target header resolves `Action` from the form body
+  or the URL query string (`application/x-www-form-urlencoded` bodies are parsed by the
+  node HTTP body reader) and decodes indexed collections (`Attribute.N.*`, `Tag.N.*`,
+  `TagKey.N`/`TagKeys.N`, `AttributeName.N`, `MessageAttributeName.N`,
+  `MessageAttribute.N.*` and the three `*BatchRequestEntry.N.*` shapes) into the same
+  action input object. Responses are XML `<ActionResponse>` documents with an
+  `<ActionResult>` when non-empty plus `<ResponseMetadata><RequestId>`; errors are XML
+  `<ErrorResponse>` documents.
+
+The queue plane keeps per-tenant queues in memory. Each queue carries a closed attribute
+set with validated numeric bounds (`VisibilityTimeout`, `DelaySeconds`,
+`MaximumMessageSize`, `MessageRetentionPeriod`, `ReceiveMessageWaitTimeSeconds`,
+`ContentBasedDeduplication`, create-only `FifoQueue`) plus computed `QueueArn`,
+`CreatedTimestamp`, `LastModifiedTimestamp` and approximate visible, not-visible and
+delayed counts. Messages are appended to a per-queue log and received as competing
+consumers: a receive stamps a receipt handle derived from tenant, queue, sequence,
+receive attempt and visibility deadline, makes the message invisible until that deadline,
+and a delete or visibility change must present the current handle. Delay and retention
+expiry gate visibility and pruning; purge clears the log and dedup table behind a 60
+second cooldown (`PurgeQueueInProgress`). FIFO queues (name suffix `.fifo` or
+`FifoQueue=true`) require `MessageGroupId`, deduplicate within a five minute window by an
+explicit `MessageDeduplicationId` or the body hash when content-based deduplication is
+enabled, and return 20-digit sequence numbers. Message and system attributes validate
+`DataType` (`String`, `Number`, `Binary` with an optional `.custom` suffix) and report
+MD5 digests of body, attributes and system attributes; batches hold at most ten entries
+with distinct ids and report per-entry `Successful`/`Failed` results. Every rejection
+maps to the native SQS error code (unknown action `InvalidAction`, missing queue
+`QueueDoesNotExist`, conflicting create `QueueNameExists`, stale or unknown receipt
+handle `ReceiptHandleIsInvalid`, oversize body `MessageTooLong`, and the remaining
+validation codes) and unexpected failures become `InternalError` with HTTP 500.
+
+Honest limits: the queue plane is not persisted to the WAL and has no CDC yet;
+`WaitTimeSeconds` is validated but receives do not long-poll; the root route and `/mqs/*`
+queue URLs have no `dataPlaneOperation` mapping or governance bindings; the Kafka binary
+wire and the Pub/Sub subscription-control REST surface remain future work.
 
 ## 4. Data model
 

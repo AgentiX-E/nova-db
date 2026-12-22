@@ -16,6 +16,7 @@ minimumReleaseAgeExclude:
   - "@ag-ui/encoder@1.0.6"
   - "@ag-ui/proto@1.0.6"
   - "@ag-ui/client@1.0.6"
+  - "@aws-sdk/client-sqs@3.1195.0"
 
 overrides:
   glob: 14.0.6

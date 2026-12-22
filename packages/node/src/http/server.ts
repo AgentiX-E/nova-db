@@ -343,6 +343,14 @@ async function readBody(req: IncomingMessage, maxBytes: number): Promise<unknown
   }
   if (total === 0) return undefined;
   const text = Buffer.concat(chunks).toString('utf8');
+  const contentType = headerValue(req.headers['content-type']);
+  if (contentType !== undefined && contentType.toLowerCase().startsWith('application/x-www-form-urlencoded')) {
+    const form: Record<string, string> = {};
+    for (const [key, value] of new URLSearchParams(text)) {
+      form[key] = value;
+    }
+    return form;
+  }
   try {
     return JSON.parse(text) as unknown;
   } catch {

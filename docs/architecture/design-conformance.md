@@ -707,6 +707,52 @@ document faces over committed ontology records, with an `ontology` startup block
   modules, the layout gate (11 documented packages, 0 known deviations) and the
   documentation gate. Cost is CNY 0.
 
+## D-N8q corrections (SQS-compatible MQS surface)
+
+- **Modules.** `packages/extensions/mqs/src/wire.ts` owns both wire codecs and
+  `sqs.ts` owns the queue action plane; `gateway.ts` gains a thirteenth route
+  (`POST /`) that reads the target header, parses either encoding, dispatches the shared
+  action table and converts thrown `SqsActionError`/`SqsWireError`/other failures into
+  protocol-native JSON or XML errors. `packages/node/src/http/server.ts` now parses
+  `application/x-www-form-urlencoded` request bodies into a flat record for Query input.
+- **Protocol parity.** AWS JSON 1.0 responses and errors mirror the shapes official
+  `@aws-sdk/client-sqs` expects (`__type` with the SQS namespace, `message`/`Message`,
+  `x-amzn-query-error`, `x-amzn-requestid`); Query/XML responses emit
+  `<ActionResponse>`/`<ActionResult>`/`<ResponseMetadata>` and `<ErrorResponse>`, with
+  `<Attribute>`, `<MessageAttribute>`, `<Tag>` and list member entries.
+- **Plane behavior.** One per-tenant in-memory message log serves both encodings:
+  closed queue attributes with bounds and computed ARN/timestamps/counts, send/receive/
+  delete/visibility actions and their batch variants, delayed and retained message
+  expiry, purge cooldown, 50-tag cap, 10-entry batch validation, MD5 digests for body,
+  message attributes and system attributes, receipt handles bound to tenant/queue/
+  sequence/attempt/deadline, and FIFO groups with explicit or content-based deduplication
+  and 20-digit sequence numbers.
+- **Defects found while implementing.** The first XML encoder special-cased map fields by
+  the parent element name, so nested `Messages[].Attributes` and
+  `Messages[].MessageAttributes` serialized as plain maps instead of SQS
+  `<Attribute><Name>..</Name><Value>..</Value></Attribute>` and
+  `<MessageAttribute><Name>..</Name><Value>..</Value></MessageAttribute>` entries; the
+  encoder was rewritten to dispatch on field name. Dead fallbacks for always-present queue
+  attributes and a dead dedup sequence fallback were removed, and the first duplicate
+  identify-failure in the Query decoder test (numeric batch entry ordering) and a stale
+  receipt handle expectation exposed by tests were corrected as test defects, not
+  product changes. One early raw-HTTP fixture used `GetQueueUrl` with a `QueueUrl`
+  parameter instead of `QueueName` and correctly received `InvalidParameterValue`.
+- **Evidence.** `packages/extensions/mqs/test/sqs.test.ts` (11 tests covering wire
+  parsing, XML/JSON encoding, every action and rejection matrix, visibility/delay/
+  retention/purge/tags/batches/FIFO/dedup and the gateway error paths) plus updated
+  `mqs-extension.test.ts`, and `packages/node/test/mqs-sqs-http.test.ts` (3 real HTTP
+  tests: official `@aws-sdk/client-sqs@3.1195.0` end-to-end interop, raw Query/XML plus
+  JSON cross-encoding shared state and tenant isolation, and `extensions.mqs: false`
+  404). Verified by 504 real tests, 109 source files at or above 95 percent in all four
+  dimensions (96 at 100 percent; new `wire.ts` and `sqs.ts` at 100 percent in all four),
+  lint clean across 215 modules, the layout gate (11 documented packages, 0 known
+  deviations) and the documentation gate. Cost is CNY 0.
+- **Honest gaps.** The SQS plane is in-memory per process (no WAL persistence or CDC),
+  receives validate `WaitTimeSeconds` without long polling, `/` and `/mqs/*` remain outside
+  `dataPlaneOperation` authorization like the other new extension slices, and Kafka wire
+  plus Pub/Sub subscription-control REST are still open.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -749,7 +795,9 @@ document faces over committed ontology records, with an `ontology` startup block
 6. **P1 remaining protocol surfaces.** Cross-group atomic coordinator, OWL 2 DL offline
    classification and frozen entailment sets, remaining PostgreSQL wire features and the
    remaining extension surfaces listed in the README status table are still open; the
-   cluster engine HTTP routes were completed by D-N8i and D-N8j.
+   cluster engine HTTP routes were completed by D-N8i and D-N8j, and the SQS-compatible MQS
+   protocol surface is covered by D-N8q (Kafka wire, Pub/Sub subscription REST, queue
+   persistence/CDC and governance bindings remain open).
 
 ## Rules for future iterations
 

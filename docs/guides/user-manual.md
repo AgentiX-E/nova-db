@@ -807,7 +807,87 @@ through `extensions.{monitor,aws,gcp,mqs,virtualization}`; a disabled package an
 | `GET`/`POST /admin/gcp/credentials` | GCP | Describe or update the credentials provider (`default`, `environment`, `service-account`, `metadata`) and expiry; embedded `privateKey`/`clientSecret`/`accessToken` fail with `422 E_GCP_BAD_CREDENTIALS` |
 | `POST /v1/projects/{project}/topics/{topic}`, `POST`/`GET /v1/projects/{project}/subscriptions`, `GET`/`PATCH`/`DELETE /v1/projects/{project}/subscriptions/{id}`, `POST /v1/projects/{project}/snapshots/{name}` | MQS | In-memory topic, subscription, snapshot lifecycle with quota checks, filter/deadline/retention validation and `409`/`404`/`422` catalogued errors |
 | `GET`/`PUT /control/mqs/policies`, `GET`/`POST /control/mqs/principals` | MQS | Per-tenant queue/subscription quotas and principal allow-list management |
+| `POST /` (SQS protocol entry) | MQS | AWS SQS-compatible action surface in AWS JSON 1.0 and Query/XML encodings; see 7.7.1 |
 | `GET`/`POST /control/connectors`, `POST /control/connectors/resolve` | Virtualization | List, register and resolve deterministic connectors (built-in kinds and `x-*` third-party kinds) by priority then id |
+
+#### 7.7.1 SQS-compatible message plane (D-N8q)
+
+The MQS extension accepts AWS SQS protocol requests on `POST /` and exposes a per-tenant
+in-memory queue plane; queue URLs returned by the service have the form
+`http://<host>/mqs/<tenant>/<queueName>` (any path or bare queue name resolves for
+follow-up calls in the same tenant). Two encodings share the same state:
+
+- **AWS JSON 1.0**: send `content-type: application/x-amz-json-1.0` and
+  `x-amz-target: AmazonSQS.<Action>` with a JSON object body (or empty body). Official
+  `@aws-sdk/client-sqs` clients work out of the box with `endpoint` pointing at the node
+  listener and any static credentials in a dev environment.
+- **Query/XML**: send `content-type: application/x-www-form-urlencoded` with
+  `Action=<Action>&...` in the form body (or in the URL query string on a POST without a
+  form body). Responses are `text/xml` `<ActionResponse>` documents; failures are
+  `<ErrorResponse>` documents.
+
+Every non-default tenant must be supplied with `x-nova-tenant`; queues are isolated per
+tenant. Supported actions are `CreateQueue`, `GetQueueUrl`, `ListQueues`, `DeleteQueue`,
+`GetQueueAttributes`, `SetQueueAttributes`, `SendMessage`, `SendMessageBatch`,
+`ReceiveMessage`, `DeleteMessage`, `DeleteMessageBatch`, `ChangeMessageVisibility`,
+`ChangeMessageVisibilityBatch`, `PurgeQueue`, `TagQueue`, `UntagQueue` and
+`ListQueueTags`.
+
+Queue attributes are a closed set: `VisibilityTimeout` (0-43200 seconds, default 30),
+`DelaySeconds` (0-900, default 0), `MaximumMessageSize` (1024-1048576 bytes, default
+262144), `MessageRetentionPeriod` (60-1209600 seconds, default 604800),
+`ReceiveMessageWaitTimeSeconds` (0-20, default 0), `ContentBasedDeduplication`
+(`true`/`false`) and create-only `FifoQueue` (`true`/`false`, implied by a `.fifo` queue
+name). `GetQueueAttributes` also returns computed `QueueArn`
+(`arn:aws:sqs:novadb:<tenant>:<queue>`), `CreatedTimestamp`, `LastModifiedTimestamp` and
+`ApproximateNumberOfMessages`/`ApproximateNumberOfMessagesNotVisible`/
+`ApproximateNumberOfMessagesDelayed`. Omit `AttributeNames` or pass `["All"]` for all;
+an unsupported name answers `InvalidAttributeName`.
+
+Message semantics:
+
+- `SendMessage` accepts a non-empty `MessageBody` up to the queue's
+  `MaximumMessageSize`, optional `DelaySeconds`, `MessageAttributes` and
+  `MessageSystemAttributes` whose entries declare `DataType` of `String`, `Number` or
+  `Binary` (optionally suffixed `.custom`) and require `StringValue` (non-binary) or
+  `BinaryValue` (binary). Responses report `MD5OfMessageBody`,
+  `MD5OfMessageAttributes` and `MD5OfMessageSystemAttributes`.
+- `ReceiveMessage` selects up to `MaxNumberOfMessages` (1-10) visible messages in sequence
+  order and applies `VisibilityTimeout` (0-43200, default queue attribute). Each returned
+  message carries a `ReceiptHandle` bound to the queue, sequence, receive count and
+  visibility deadline; the message stays invisible until the deadline passes, after which
+  a new receive increments `ApproximateReceiveCount` and issues a new handle. Old handles
+  answer `ReceiptHandleIsInvalid`. `ChangeMessageVisibility` with timeout 0 makes the
+  message immediately visible again; `DeleteMessage` removes it.
+- FIFO queues require `MessageGroupId`. Sending with a `MessageDeduplicationId`, or with
+  `ContentBasedDeduplication: "true"` (dedup id derived from the body SHA-256), returns
+  the original `MessageId`/`SequenceNumber` for duplicates inside a five minute window;
+  sequence numbers are 20-digit zero-padded counters and are reported in the message
+  `Attributes` alongside `MessageGroupId` and `MessageDeduplicationId`.
+- `SendMessageBatch`, `DeleteMessageBatch` and `ChangeMessageVisibilityBatch` accept 1-10
+  entries with distinct `Id` values matching `[A-Za-z0-9_-]{1,80}` and report per-entry
+  `Successful` and `Failed` lists (`SenderFault: true`, `Code`, `Message`).
+- `PurgeQueue` clears messages and dedup state and refuses a second purge within 60
+  seconds (`PurgeQueueInProgress`). `TagQueue` merges tags up to 50 per queue
+  (`TagLimitExceeded` beyond that); `UntagQueue` deletes 1-50 keys; `ListQueueTags`
+  returns `{Tags}`.
+- Queue names match `[A-Za-z0-9_-]{1,76}` optionally followed by `.fifo`.
+
+Failures use the protocol-native error shapes and SQS error codes: JSON bodies carry
+`__type: "com.amazonaws.sqs#<Code>"` with header `x-amzn-query-error: <Code>;Sender`
+(HTTP 400, or 500 for `InternalError`); XML bodies carry `<Error><Code>`/`<Message>`.
+Common codes include `InvalidAction`, `InvalidAddress`, `MissingAction`,
+`MissingParameter`, `InvalidParameterValue`, `InvalidAttributeValue`,
+`InvalidAttributeName`, `QueueDoesNotExist`, `QueueNameExists`, `EmptyBatchRequest`,
+`TooManyEntriesInBatchRequest`, `InvalidBatchEntryId`, `BatchEntryIdsNotDistinct`,
+`ReceiptHandleIsInvalid`, `MessageTooLong`, `PurgeQueueInProgress` and
+`TagLimitExceeded`. Setting `extensions.mqs: false` removes the `POST /` entry (and the
+management routes), and `/capabilities` no longer lists `mqs`.
+
+Current limits: the queue plane is in-memory per node process with no WAL persistence or
+CDC, `WaitTimeSeconds` is validated but receives do not long-poll, and the SQS entry has
+no data-plane tenancy operation mapping yet. Kafka binary wire and Pub/Sub
+subscription-control REST are not implemented.
 
 ### 7.8 Ontology grounding plane
 
