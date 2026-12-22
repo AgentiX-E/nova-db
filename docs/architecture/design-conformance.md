@@ -930,6 +930,109 @@ document faces over committed ontology records, with an `ontology` startup block
   yet; the queue plane still lacks WAL/CDC integration, true long polling, `SetQueueAttributes`
   policy upload and cross-account IAM evaluation.
 
+## D-N8v corrections (MQS governance plane and per-request authorization)
+
+- **Modules.** New `packages/extensions/mqs/src/governance.ts` defines the closed MQS
+  vocabulary contract (`MQS_QUEUE_TYPE`, `MQS_SUBSCRIPTION_TYPE`, ten queue operations,
+  eight subscription operations, shared and type attributes, four combining algorithms,
+  default and root principals), the governed-resource id helpers
+  (`queueResourceId`, `subscriptionResourceId`), the `MqsAuthzPrimitives` port and the
+  `createMqsGovernance(store, primitives)` document store: resource registration with
+  catalog validation and derived integrity digests, all-or-nothing operation-set
+  bindings, XACML-style policies, super-admin grant/revoke, `decide`/`enforce` with a
+  `prevDigest`-linked decision chain, `auditChainValid`, `validate` and `summary`.
+  `store.ts` persists a per-tenant `governance` map inside `mqs-state.json` (legacy files
+  without the field load empty) through `governanceStates`/`setGovernanceStates`.
+  `sqs.ts` authorizes every action before state changes and maps queue/subscription
+  operations; `plane.ts` registers governed resources on topic/subscription creation,
+  unregisters them on delete and exposes `locateSubscription` for index-level checks;
+  `gateway.ts` requires `MqsGatewayOptions.authorization`, mounts the governance plane
+  (`/control/mqs/{quotas,policies,principals,resources,bindings,decisions,validate,summary}`)
+  and guards every project route; `kafka.ts` evaluates Produce (`mqs.queue:send`) and
+  Fetch (`mqs.subscription:receive`) and answers error code 29. `packages/node/src/mqs-authz.ts`
+  binds `MQS_VOCABULARY` and the port to the installed `@agentix-e/db-node@3.0.0`
+  `auth`/`audit` primitives, and `server.ts` injects it together with the Kafka governance
+  reference. `packages/node/src/errors.ts` and the extension catalogue add the sixteen
+  governance error codes plus `E_ESCALATION_REFUSED`. The extension keeps
+  `dependencies: {}`; only a `devDependencies` entry on `@agentix-e/db-node@3.0.0` backs
+  the test adapter `packages/extensions/mqs/test/authz-harness.ts`.
+- **Behavior.** Resource ids encode project, queue and subscription segments reversibly
+  (lowercase letters, digits, `.` and `-` stay literal; everything else becomes `_xx`
+  UTF-8 hex). Registration validates the shape, rejects duplicate ids with
+  `409 E_ALREADY_REGISTERED`, validates attributes against the host vocabulary
+  (`E_ATTRIBUTE_UNKNOWN`, `E_RESOURCE_TYPE_UNKNOWN`), accepts `host`/`extension` sources
+  only and records a catalog-derived integrity digest when omitted. `POST
+  /control/mqs/bindings` requires `items`, validates each entry (`roleId` pattern,
+  resource id pattern, existing resource, operation-set array, `allow`/`deny` effect,
+  optional condition object and mask list, optional `grantorOperations`), judges whole
+  operation sets before assignment and materializes nothing when any entry fails
+  (`E_UNKNOWN_UNIT`, `E_MISSING_UNITS`, `E_CONDITION_INVALID`, `E_ESCALATION_REFUSED`),
+  then replaces bindings per `(roleId, resourceId)`. Policy declarations accept
+  `{id?, combining?, rules}` with closed rule keys and validate effects
+  (`E_INVALID_EFFECT`) and non-empty string selectors; the default id is
+  `policy-<digest[:12]>`. Evaluation short-circuits on matching `deny`
+  (`E_POLICY_DENY`) and `indeterminate` (`E_INDETERMINATE_DENY`) rules, then collects
+  the principal's bindings for the resource and delegates to
+  `checkTenancyAccessWith` (`E_NOT_GRANTED`, `E_EXPLICIT_DENY`, `E_CONDITION_UNMET`,
+  masked properties); super admins short-circuit with `SUPERADMIN`. `enforce` appends a
+  canonical-JSON digest entry linked to the previous digest (genesis `sha256:genesis`),
+  and `auditChainValid` recomputes every link and digest. The fourteen governance routes
+  require a super admin (`403 E_SUPERADMIN_REQUIRED`), and every authorization decision,
+  data-plane or governance, records an audit entry. Pub/Sub writes map to
+  `mqs.queue:create`, `mqs.subscription:create`, `:filter`, `:delete` and `:snapshot`,
+  reads filter listings by `:describe`, and subscription custom methods map `:seek`,
+  `:pull`/receive, `:acknowledge`/`:modifyAckDeadline` to their subscription operations;
+  SQS maps CreateQueue/Describe/Delete/Purge/Tag/ACL/Attributes/Send onto queue
+  operations and Receive/Delete/Visibility/Seek onto the default subscription, returning
+  protocol `AccessDenied` (HTTP 403) in JSON (with `x-amzn-query-error`) or XML; Kafka
+  Produce/Fetch return error code 29. `createMqsGateway` without the authorization port
+  answers `422 E_MQS_BAD_REQUEST`.
+- **Defects found while implementing.** Three issues surfaced and were corrected without
+  relaxing any gate. First, a circular type import between `governance.ts` and `store.ts`
+  hid the `MqsGovernanceState` export and cascaded into implicit-`any` diagnostics; the
+  state interface now lives in `governance.ts` and `store.ts` imports it type-only.
+  Second, db-stack `judgeOperationSet`/`assignOperationSets` expect namespaced operation
+  ids (`mqs.queue:send`), not bare verbs (`send`), which first surfaced as
+  `E_UNKNOWN_UNIT` in the binding tests and a Kafka SASL denial; the governance contract,
+  tests and documentation now use the namespaced ids consistently, and a SASL identity
+  inherits no implicit grants (`producer` is denied with code 29 until a binding is
+  declared). Third, `E_ESCALATION_REFUSED` from `assignOperationSets` was not catalogued
+  and would have surfaced as HTTP 500; it is now a `422` entry in both catalogues, and
+  the `chainDigest` format (64 lowercase hex characters with no `sha256:` prefix) is
+  asserted explicitly rather than assumed. The principal pattern
+  `[A-Za-z0-9][A-Za-z0-9_.@-]{0,47}` also rejects colons, so the migrated tests use
+  `u.ada` and `producer` identities. The API document specifies the
+  `x-novadb-principal` header while `server.ts` only read `x-nova-principal`; the resolver
+  now accepts `x-novadb-principal` first and falls back to `x-nova-principal`, and the
+  real HTTP test covers the documented spelling.
+- **Evidence.** New `packages/extensions/mqs/test/governance.test.ts` (10 tests covering
+  id encoding, registration validation and catalog forwarding, binding validation and
+  all-or-nothing batches, escalation refusal, policy evaluation and fail-closed effects,
+  decision chain persistence and tamper detection, validation reports, super-admin
+  toggling, governance route 403s, project-plane filtering and denials, SQS per-action
+  authorization and wire error shapes), new `packages/extensions/mqs/test/authz-harness.ts`
+  (real db-stack primitives with no mocks), an extended
+  `packages/extensions/mqs/test/kafka.test.ts` (governance bindings gating Produce/Fetch
+  with code 29 and the successful bound path), new
+  `packages/node/test/mqs-governance-http.test.ts` (2 real HTTP tests: the full
+  `mqs-authz.ts` primitive contract against the installed db-stack vocabulary, and a
+  governance HTTP lifecycle with resource/binding/policy/principal changes, SQS 403 and
+  200 paths, Pub/Sub 403 and filtered listings, decision chain replay and restart
+  recovery), plus migrated `mqs-extension.test.ts`, `sqs.test.ts`,
+  `subscriptions.test.ts`, `extension-packages-http.test.ts` and `mqs-kafka-wire.test.ts`.
+  Verified by 536 real tests, 114 source files at or above 95 percent in all four
+  dimensions (99 at 100 percent; `governance.ts` branches 99.66 percent, `kafka.ts`
+  branches 99.54 percent), lint clean across 227 modules, the layout gate (11 documented
+  packages, 0 known deviations) and the documentation gate. Cost is CNY 0.
+- **Honest gaps.** Kafka Metadata, ListOffsets and CreateTopics are not yet authorized;
+  policy `combining` is recorded and validated but evaluation always applies the same
+  deny/indeterminate short-circuit followed by binding evaluation; `decisions` reads the
+  whole chain and returns the latest twenty entries without pagination; the SQS
+  queue URL shape still differs from the design-document address form, the
+  `dataPlaneOperation` engine mapping does not cover `/mqs/*`, and `SetQueueAttributes`
+  policy upload, cross-account IAM evaluation, true `WaitTimeSeconds` long polling and
+  WAL/CDC integration remain open.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -977,10 +1080,12 @@ document faces over committed ontology records, with an `ontology` startup block
    seek and snapshot persistence by D-N8r, the virtualization extension was relocated to
    `packages/extensions/dvs` as `@agentix-e/novadb-extension-dvs` by D-N8s, and SQS queue
    permissions (`AddPermission`/`RemovePermission`, the `Policy` attribute and Query
-   permission parameter mapping) by D-N8t, and the Kafka non-flexible binary wire with
-   TLS 1.3 mTLS and SASL PLAIN by D-N8u (`SetQueueAttributes` policy upload, cross-account
-   evaluation, long polling, WAL integration/CDC, governance bindings and per-resource
-   Kafka authorization remain open).
+   permission parameter mapping) by D-N8t, the Kafka non-flexible binary wire with
+   TLS 1.3 mTLS and SASL PLAIN by D-N8u, and the MQS governance plane with per-request
+   authorization on Pub/Sub, SQS and Kafka Produce/Fetch by D-N8v (`SetQueueAttributes`
+   policy upload, cross-account IAM evaluation, Kafka Metadata/ListOffsets/CreateTopics
+   authorization, long polling, queue URL alignment, WAL integration/CDC and the stored
+   but not yet varied policy combining semantics remain open).
 
 ## Rules for future iterations
 

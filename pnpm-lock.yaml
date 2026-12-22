@@ -248,6 +248,9 @@ importers:
 
   packages/extensions/mqs:
     devDependencies:
+      '@agentix-e/db-node':
+        specifier: 3.0.0
+        version: 3.0.0
       '@agentix-e/novadb-specs':
         specifier: workspace:*
         version: link:../../specs

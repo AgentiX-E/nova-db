@@ -13,6 +13,23 @@ const CATALOG: Readonly<Record<string, ErrorSpec>> = {
   E_INVALID_POLICY: { status: 422, title: 'MQS policy is invalid', retryable: false },
   E_MQS_SEEK_BEYOND_RETENTION: { status: 422, title: 'MQS seek target is outside retention', retryable: false },
   E_MQS_SNAPSHOT_NOT_FOUND: { status: 404, title: 'MQS snapshot not found', retryable: false },
+  E_SUPERADMIN_REQUIRED: { status: 403, title: 'Super admin required', retryable: false },
+  E_ACCESS_DENIED: { status: 403, title: 'MQS access denied', retryable: false },
+  E_ALREADY_REGISTERED: { status: 409, title: 'MQS resource already registered', retryable: false },
+  E_INVALID_EFFECT: { status: 422, title: 'MQS policy effect is invalid', retryable: false },
+  E_UNKNOWN_UNIT: { status: 422, title: 'MQS operation unit is unknown', retryable: false },
+  E_MISSING_UNITS: { status: 422, title: 'MQS operation set is empty', retryable: false },
+  E_DUPLICATE_UNITS: { status: 422, title: 'MQS operation unit is duplicated', retryable: false },
+  E_RANGE_HOLE: { status: 422, title: 'MQS operation set has a range hole', retryable: false },
+  E_PARTIAL_FAILURE: { status: 422, title: 'MQS batch assignment failed', retryable: false },
+  E_RESOURCE_TYPE_UNKNOWN: { status: 422, title: 'MQS resource type is unknown', retryable: false },
+  E_ATTRIBUTE_UNKNOWN: { status: 422, title: 'MQS resource attribute is unknown', retryable: false },
+  E_ATTRIBUTE_ENUM: { status: 422, title: 'MQS resource attribute is outside its enum', retryable: false },
+  E_INVALID_RESOURCE_ID: { status: 422, title: 'MQS resource identifier is malformed', retryable: false },
+  E_UNKNOWN_SOURCE: { status: 422, title: 'MQS resource source is unknown', retryable: false },
+  E_MISSING_INTEGRITY: { status: 422, title: 'MQS resource integrity digest is missing', retryable: false },
+  E_CONDITION_INVALID: { status: 422, title: 'MQS binding condition is invalid', retryable: false },
+  E_ESCALATION_REFUSED: { status: 422, title: 'MQS operation set escalates beyond the grantor', retryable: false },
 };
 
 const FALLBACK: ErrorSpec = { status: 500, title: 'Internal error', retryable: true };

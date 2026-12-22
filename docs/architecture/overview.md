@@ -542,7 +542,8 @@ node HTTP composition root only when their capability switch is enabled:
   independent watermarks and leases, `:pull`/`:acknowledge`/`:modifyAckDeadline`/`:seek`
   custom methods, an SQS `Seek` action and atomic `mqs-state.json` persistence; since D-N8u
   a Kafka non-flexible binary listener over plaintext TCP and TLS 1.3 mTLS with SASL PLAIN
-  shares that same store (section 3.13).
+  shares that same store; since D-N8v a governance plane (resources, bindings, policies,
+  super admins, decision chain) gates every Pub/Sub, SQS and Kafka request (section 3.13).
 - **DVS / Virtualization (`packages/extensions/dvs`, `@agentix-e/novadb-extension-dvs`).**
   Provides a deterministic connector registry accepting the built-in kinds
   (`novadb`, `postgres`, `mysql`, `duckdb`, `trino`, `aws-s3`, `gcp-gcs`) and `x-*`
@@ -624,7 +625,7 @@ and the condition-language authorization layer are not yet emitted; snapshots ar
 committed ontology records only, so catalog/binding/vocabulary commit artifacts, ABox
 generation from table rows and `ontology.mapping.sync` scanning remain open.
 
-### 3.13 MQS shared queue store, subscriptions, SQS protocol surface and Kafka binary wire (D-N8q, D-N8r, D-N8u)
+### 3.13 MQS shared queue store, subscriptions, SQS protocol surface, Kafka binary wire and governance plane (D-N8q, D-N8r, D-N8u, D-N8v)
 
 `packages/extensions/mqs/src/wire.ts` encodes and decodes the two AWS SQS wire protocols
 and `sqs.ts` owns the queue plane; the MQS gateway registers a single `POST /` route that
@@ -728,16 +729,64 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
   configured under `mqs.kafka` and starts only when `extensions.mqs` and `mqs.kafka.enabled`
   are both true; `NovaServer.listen()` reports the bound Kafka ports alongside HTTP and
   PostgreSQL.
+- **Governance plane and per-request authorization (D-N8v).** `governance.ts` owns a
+  per-tenant governance document persisted in `mqs-state.json`: declared resources, role
+  bindings, an XACML-style policy, a log-materialized super-admin set and a decision chain.
+  Resource ids follow `mqs.queue:<project>:<queue>` and
+  `mqs.subscription:<project>:<queue>:<subscription>` with reversible lowercase-safe
+  segment encoding; the queue vocabulary carries ten operations (`create`, `describe`,
+  `send`, `receive`, `purge`, `tag`, `acl`, `seek`, `attributes`, `delete`) and the
+  subscription vocabulary eight (`create`, `describe`, `receive`, `ack`, `seek`, `filter`,
+  `snapshot`, `delete`), with the shared `classification` and `region` attributes plus
+  `queue`/`topic` string attributes. Registration validates ids, attribute domains and
+  source (`host` or `extension`) through the db-stack catalog and derives an integrity
+  digest when omitted; duplicate ids answer `409 E_ALREADY_REGISTERED`. `POST
+  /control/mqs/bindings` judges whole operation sets (`E_UNKNOWN_UNIT`/`E_MISSING_UNITS`),
+  applies the batch all-or-nothing (`assignOperationSets`; any rejection throws with
+  `materialized: 0` and its catalogued status, for example `422 E_UNKNOWN_UNIT` or
+  `422 E_ESCALATION_REFUSED`), and replaces bindings per `(roleId, resourceId)`; bindings
+  carry `allow`/`deny`, optional condition and mask lists. Policies accept the four
+  combining algorithms and rules with `effect` `permit`/`deny`/`indeterminate` and
+  optional `subjectMatch`/`actionMatch`/`resourceMatch`/`operation`/`resourceType`
+  selectors; evaluation short-circuits on matching `deny` (`E_POLICY_DENY`) and
+  `indeterminate` (`E_INDETERMINATE_DENY`) rules and otherwise delegates to
+  `checkTenancyAccessWith` over the principal's bindings (`E_NOT_GRANTED`,
+  `E_EXPLICIT_DENY`, `E_CONDITION_UNMET`, with masked properties reported). Super admins
+  (`root`, `root@platform` seeded, grant/revoke through `POST /control/mqs/principals`)
+  short-circuit with code `SUPERADMIN`. Every enforced decision appends
+  `{seq, prevDigest, at, actor, operation, resourceId, type, allowed, code, masked, plan,
+  digest}` to the chain (`prevDigest` starts at `sha256:genesis`, `digest` is the
+  canonical JSON digest from `@agentix-e/db-node/audit`), and `GET /control/mqs/decisions`
+  replays the chain (`?replay=1` adds `replayValid`). The fourteen governance routes
+  (`/control/mqs/quotas`, `/policies`, `/principals`, `/resources[/:id]`, `/bindings`,
+  `/decisions`, `/validate`, `/summary`) require a log-materialized super admin
+  (`403 E_SUPERADMIN_REQUIRED` otherwise). Data-plane calls are authorized per request:
+  Pub/Sub project routes map to `mqs.queue:*`/`mqs.subscription:*` operations and answer
+  `403 E_ACCESS_DENIED`; SQS actions authorize before acting (queue operations map to
+  `mqs.queue:*`, receive/delete/visibility/seek map to `mqs.subscription:*` on the
+  default subscription) and answer `403 AccessDenied` in both wire encodings, while
+  `ListQueues` filters by per-queue `describe`; Kafka Produce checks `mqs.queue:send` and
+  Fetch checks `mqs.subscription:receive`, answering broker error code 29 on denial. The
+  extension owns the vocabulary constants and a `MqsAuthzPrimitives` port; the node
+  composition root implements that port in `packages/node/src/mqs-authz.ts` over the
+  installed `@agentix-e/db-node@3.0.0` `auth`/`audit` modules, so the extension keeps an
+  empty runtime dependency closure. `createMqsGateway` requires the authorization port
+  and throws `422 E_MQS_BAD_REQUEST` without it; SQS `CreateQueue`, Kafka `CreateTopics`,
+  the Pub/Sub topic route and subscription creation register governed resources, and
+  `DeleteQueue`/`DeleteSubscription` unregister them.
 
 Honest limits: the queue plane is not integrated with the commit-chain WAL and has no CDC
 yet; `WaitTimeSeconds` is validated but receives do not long-poll; the root route and
-`/mqs/*` queue URLs have no `dataPlaneOperation` mapping or governance bindings; queue
-permission statements are recorded and projected as policy documents but cross-account IAM
-evaluation and `SetQueueAttributes` policy upload remain future work; the Kafka wire
-listener does not yet evaluate per-resource governance authorization (no broker error code
-29 path), supports only single-record magic-1 message sets (no compressed or v2 record
-batches, transactions, idempotent producers or consumer groups) and maps one logical
-partition per queue.
+`/mqs/*` queue URLs have no `dataPlaneOperation` mapping and the returned queue URL shape
+still differs from the design-document address form; queue permission statements are
+recorded and projected as policy documents but cross-account IAM evaluation and
+`SetQueueAttributes` policy upload remain future work; the governance policy `combining`
+algorithm is stored and surfaced but evaluation is a fixed deny/indeterminate short-circuit
+followed by binding evaluation, and `decisions` returns the latest twenty entries from the
+full chain; Kafka Produce and Fetch evaluate per-resource authorization but Metadata,
+ListOffsets and CreateTopics are not yet gated; the Kafka wire listener supports only
+single-record magic-1 message sets (no compressed or v2 record batches, transactions,
+idempotent producers or consumer groups) and maps one logical partition per queue.
 
 ## 4. Data model
 

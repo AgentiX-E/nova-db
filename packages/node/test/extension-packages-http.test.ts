@@ -144,10 +144,13 @@ test('new extension packages expose real HTTP routes when enabled', async () => 
       subscription: 'sub-1',
     });
     assert.equal(snapshot.status, 200);
-    const policy = await call(enabled.base, 'PUT', '/control/mqs/policies', { maxQueues: 5 });
+    const policy = await call(enabled.base, 'PUT', '/control/mqs/quotas', { maxQueues: 5 });
     assert.equal((policy.json?.['results'] as Record<string, unknown>)['maxQueues'], 5);
-    const principal = await call(enabled.base, 'POST', '/control/mqs/principals', { principal: 'u:ada' });
-    assert.deepEqual(principal.json?.['results'], { principals: ['u:ada'] });
+    const principal = await call(enabled.base, 'POST', '/control/mqs/principals', { principal: 'u.ada', grant: true });
+    assert.deepEqual(principal.json?.['results'], {
+      declared: true,
+      superAdmins: ['root', 'root@platform', 'u.ada'],
+    });
     const conflict = await call(enabled.base, 'POST', '/v1/projects/proj/subscriptions/sub-1', { topic: 'orders' });
     assert.equal(conflict.status, 409);
     assert.equal(conflict.json?.['code'], 'E_RESOURCE_CONFLICT');

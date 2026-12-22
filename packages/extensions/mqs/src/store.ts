@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { compileFilter, type MqsFilter } from './filter.ts';
+import type { MqsGovernanceState } from './governance.ts';
 
 export type MqsMessageAttributes = Readonly<Record<string, Readonly<Record<string, string>>>>;
 
@@ -178,6 +179,8 @@ export interface MqsStore {
   ack(sub: MqsSubscriptionState, seq: number): void;
   seek(queue: MqsQueueState, sub: MqsSubscriptionState, target: MqsSeekTarget, timestamp: number): MqsSeekOutcome | null;
   purge(queue: MqsQueueState, timestamp: number): void;
+  governanceStates(): Readonly<Record<string, MqsGovernanceState>>;
+  setGovernanceStates(states: Readonly<Record<string, MqsGovernanceState>>): void;
   save(): void;
 }
 
@@ -227,6 +230,7 @@ interface PersistedState {
   readonly version: number;
   readonly queues: readonly PersistedQueue[];
   readonly snapshots: readonly PersistedSnapshot[];
+  readonly governance?: Readonly<Record<string, MqsGovernanceState>>;
 }
 
 function scopeKey(tenant: string, project: string): string {
@@ -249,6 +253,7 @@ export function createMqsStore(options: MqsStoreOptions = {}): MqsStore {
   const now = options.now ?? ((): number => Date.now());
   const statePath = options.statePath;
   const scopes = new Map<string, MqsScope>();
+  let governanceStates: Readonly<Record<string, MqsGovernanceState>> = {};
 
   const scopeOf = (tenant: string, project: string): MqsScope => {
     const key = scopeKey(tenant, project);
@@ -310,7 +315,12 @@ export function createMqsStore(options: MqsStoreOptions = {}): MqsStore {
         snapshots.push({ tenant: scope.tenant, project: scope.project, ...snapshot });
       }
     }
-    return { version: 1, queues, snapshots };
+    return {
+      version: 1,
+      queues,
+      snapshots,
+      ...(Object.keys(governanceStates).length === 0 ? {} : { governance: governanceStates }),
+    };
   };
 
   const save = (): void => {
@@ -362,6 +372,7 @@ export function createMqsStore(options: MqsStoreOptions = {}): MqsStore {
       const { tenant, project, ...state } = snapshot;
       scopeOf(tenant, project).snapshots.set(state.name, state);
     }
+    governanceStates = persisted.governance ?? {};
   }
 
   const defaultSubscription = (queue: MqsQueueState): MqsSubscriptionState =>
@@ -608,6 +619,12 @@ export function createMqsStore(options: MqsStoreOptions = {}): MqsStore {
     ack,
     seek,
     purge,
+    governanceStates() {
+      return governanceStates;
+    },
+    setGovernanceStates(states) {
+      governanceStates = states;
+    },
     save,
   };
 }

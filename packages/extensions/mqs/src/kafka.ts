@@ -16,9 +16,18 @@ import {
   type Socket,
 } from 'node:net';
 import { createServer as createTlsServer } from 'node:tls';
+import {
+  MQS_DEFAULT_PRINCIPAL,
+  MQS_QUEUE_TYPE,
+  MQS_SUBSCRIPTION_TYPE,
+  queueResourceId,
+  subscriptionResourceId,
+  type MqsGovernance,
+} from './governance.ts';
 import { isValidQueueName } from './sqs.ts';
 import {
   DEFAULT_QUEUE_ATTRIBUTES,
+  DEFAULT_SUBSCRIPTION_ID,
   MQS_DEFAULT_PROJECT,
   type MqsStore,
 } from './store.ts';
@@ -67,6 +76,8 @@ export interface MqsKafkaListenerOptions {
   readonly users: readonly MqsKafkaUser[];
   readonly tls: MqsKafkaTls | null;
   readonly now?: () => number;
+  readonly governance?: MqsGovernance;
+  readonly principal?: string;
 }
 
 export interface MqsKafkaTlsBound {
@@ -364,8 +375,10 @@ interface SessionState {
   readonly localHost: string;
   readonly localPort: number;
   readonly requireSasl: boolean;
+  readonly governance: MqsGovernance | undefined;
   authenticated: boolean;
   tenant: string;
+  principal: string;
 }
 
 function passwordMatches(passwordSha256: string, presented: string): boolean {
@@ -384,6 +397,7 @@ function authenticate(state: SessionState, correlationId: number, body: Buffer):
         authenticated = true;
         state.authenticated = true;
         state.tenant = user.tenant;
+        state.principal = user.username;
       }
     }
   }
@@ -454,6 +468,19 @@ function produceResponse(
         if (apiVersion >= 2) writer.int64(-1);
         continue;
       }
+      const allowed =
+        state.governance === undefined ||
+        state.governance.enforce(state.tenant, {
+          principal: state.principal,
+          operation: 'mqs.queue:send',
+          resourceId: queueResourceId(MQS_DEFAULT_PROJECT, topic),
+          resourceType: MQS_QUEUE_TYPE,
+        }).allowed;
+      if (!allowed) {
+        writer.int32(partition).int16(29).int64(-1);
+        if (apiVersion >= 2) writer.int64(-1);
+        continue;
+      }
       const records = decodeRecordSet(recordSet);
       let baseOffset = -1;
       for (const record of records) {
@@ -497,6 +524,18 @@ function fetchResponse(
       reader.int32();
       if (queue === undefined || partition !== 0) {
         writer.int32(partition).int16(3).int64(0).bytes(Buffer.alloc(0));
+        continue;
+      }
+      const allowed =
+        state.governance === undefined ||
+        state.governance.enforce(state.tenant, {
+          principal: state.principal,
+          operation: 'mqs.subscription:receive',
+          resourceId: subscriptionResourceId(MQS_DEFAULT_PROJECT, topic, DEFAULT_SUBSCRIPTION_ID),
+          resourceType: MQS_SUBSCRIPTION_TYPE,
+        }).allowed;
+      if (!allowed) {
+        writer.int32(partition).int16(29).int64(0).bytes(Buffer.alloc(0));
         continue;
       }
       const records: KafkaRecord[] = [...queue.messages.values()]
@@ -600,6 +639,15 @@ function createTopicsResponse(
         timestamp,
       );
       state.store.save();
+      state.governance?.ensureResource(state.tenant, MQS_QUEUE_TYPE, queueResourceId(MQS_DEFAULT_PROJECT, name), {
+        queue: name,
+      });
+      state.governance?.ensureResource(
+        state.tenant,
+        MQS_SUBSCRIPTION_TYPE,
+        subscriptionResourceId(MQS_DEFAULT_PROJECT, name, DEFAULT_SUBSCRIPTION_ID),
+        { topic: name },
+      );
     }
     writer.string(name).int16(errorCode).string(message);
   }
@@ -648,6 +696,8 @@ interface SessionOptions {
   readonly host: string;
   readonly tenant: string;
   readonly requireSasl: boolean;
+  readonly governance: MqsGovernance | undefined;
+  readonly principal: string;
 }
 
 function attachSocket(socket: Socket, options: SessionOptions): void {
@@ -658,8 +708,10 @@ function attachSocket(socket: Socket, options: SessionOptions): void {
     localHost: options.host,
     localPort: socket.localPort as number,
     requireSasl: options.requireSasl,
+    governance: options.governance,
     authenticated: !options.requireSasl,
     tenant: options.tenant,
+    principal: options.principal,
   };
   let buffer: Buffer = Buffer.alloc(0);
   socket.on('error', () => {});
@@ -731,6 +783,8 @@ export function createMqsKafkaListener(
     host: options.host,
     tenant: options.tenant,
     now,
+    governance: options.governance,
+    principal: options.principal ?? MQS_DEFAULT_PRINCIPAL,
   };
   const attach = (socket: Socket, requireSasl: boolean): void => {
     sockets.add(socket);

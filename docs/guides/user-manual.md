@@ -140,6 +140,22 @@ Errors use `application/problem+json`:
 | `FANOUT_SUM_REJECTED` | 422 | SPARQL `SUM` aggregate over rows joined from a cross-DC `SERVICE` fan-out slice; `context.function` is `SUM`, `context.federatedVariables` lists the remote variables and `context.boundary` carries the instant-federation note |
 | `E_ANALYTICS_UNAVAILABLE` | 503 | Externalized consistency detail; inspect `/jobs/{jobId}` |
 | `E_SUPERADMIN_REQUIRED` | 403 | Platform-only operation called by a non-Super-Admin principal |
+| `E_ACCESS_DENIED` | 403 | MQS data-plane request denied by the governance document (`context.code` carries the decision code) |
+| `E_ALREADY_REGISTERED` | 409 | MQS governed resource id is already registered |
+| `E_INVALID_EFFECT` | 422 | MQS policy rule effect is not `permit`, `deny` or `indeterminate` |
+| `E_UNKNOWN_UNIT` | 422 | MQS operation set names an operation outside the resource vocabulary |
+| `E_MISSING_UNITS` | 422 | MQS operation set is empty |
+| `E_DUPLICATE_UNITS` | 422 | MQS operation set repeats a unit |
+| `E_RANGE_HOLE` | 422 | MQS operation set skips a contiguous range (only with `contiguous: true` validation) |
+| `E_PARTIAL_FAILURE` | 422 | MQS binding batch could not be materialized (all-or-nothing, `materialized: 0`) |
+| `E_ESCALATION_REFUSED` | 422 | MQS binding escalates beyond the supplied `grantorOperations` |
+| `E_RESOURCE_TYPE_UNKNOWN` | 422 | MQS resource type is outside the closed vocabulary |
+| `E_ATTRIBUTE_UNKNOWN` | 422 | MQS resource attribute is outside its declared type |
+| `E_ATTRIBUTE_ENUM` | 422 | MQS resource attribute is outside its declared enum domain |
+| `E_INVALID_RESOURCE_ID` | 422 | MQS resource identifier is not lowercase-safe (`[a-z0-9._:-]+`) |
+| `E_UNKNOWN_SOURCE` | 422 | MQS resource source is neither `host` nor `extension` |
+| `E_MISSING_INTEGRITY` | 422 | MQS resource integrity digest is missing or empty |
+| `E_CONDITION_INVALID` | 422 | MQS binding condition or mask fails vocabulary validation |
 | `E_TENANT_ADMIN_ONLY` | 403 | Tenant-admin mutation called by a member or outsider |
 | `E_AUTHZ_FORBIDDEN` | 403 | Member lacks the required operation in the tenant, or a DENY binding applies |
 | `E_TENANT_MISMATCH` | 403 | Data-plane caller is not bound to the addressed tenant, or the tenant is unknown to a non-platform caller |
@@ -806,8 +822,9 @@ through `extensions.{monitor,aws,gcp,mqs,virtualization}`; a disabled package an
 | `GET`/`POST /admin/aws/credentials` | AWS | Describe or update the credentials provider (`default`, `env`, `ini`, `instance-metadata`, `token-file`) and expiry (`1000`–`86400000` ms); embedded `accessKeyId`/`secretAccessKey`/`sessionToken` fail with `422 E_AWS_BAD_CREDENTIALS` |
 | `GET`/`POST /admin/gcp/credentials` | GCP | Describe or update the credentials provider (`default`, `environment`, `service-account`, `metadata`) and expiry; embedded `privateKey`/`clientSecret`/`accessToken` fail with `422 E_GCP_BAD_CREDENTIALS` |
 | `POST /v1/projects/{project}/topics/{topic}`, `POST`/`GET /v1/projects/{project}/subscriptions`, `GET`/`PATCH`/`DELETE /v1/projects/{project}/subscriptions/{id}`, `POST /v1/projects/{project}/subscriptions/{id}:{seek,pull,acknowledge,modifyAckDeadline}`, `POST /v1/projects/{project}/snapshots/{name}` | MQS | Shared-store topic, named-subscription, snapshot lifecycle with quota checks, filter/deadline/retention validation, per-subscription fan-out, pull/ack/deadline/seek control methods and `409`/`404`/`422` catalogued errors |
-| `GET`/`PUT /control/mqs/policies`, `GET`/`POST /control/mqs/principals` | MQS | Per-tenant queue/subscription quotas and principal allow-list management |
-| `POST /` (SQS protocol entry) | MQS | AWS SQS-compatible action surface in AWS JSON 1.0 and Query/XML encodings, including `Seek`, over the shared queue store; see 7.7.1 |
+| `GET`/`PUT /control/mqs/quotas` | MQS | Per-tenant queue/subscription quotas (`maxQueues`, `maxSubscriptions`); super-admin only |
+| `GET`/`PUT /control/mqs/policies`, `GET`/`POST /control/mqs/principals`, `GET`/`POST /control/mqs/resources`, `DELETE /control/mqs/resources/{id}`, `GET`/`POST /control/mqs/bindings`, `GET /control/mqs/decisions`, `POST /control/mqs/validate`, `GET /control/mqs/summary` | MQS | Governance plane over a persisted per-tenant document: XACML-style policies, log-materialized super admins, governed resources, all-or-nothing operation-set bindings, decision audit chain (`?replay=1`), validation reports and summary; super-admin only (`403 E_SUPERADMIN_REQUIRED`); see 7.7.3 |
+| `POST /` (SQS protocol entry) | MQS | AWS SQS-compatible action surface in AWS JSON 1.0 and Query/XML encodings, including `Seek`, over the shared queue store; each action is authorized against the governance document (403 `AccessDenied`); see 7.7.1 and 7.7.3 |
 | `GET`/`POST /control/connectors`, `POST /control/connectors/resolve` | Virtualization | List, register and resolve deterministic connectors (built-in kinds and `x-*` third-party kinds) by priority then id |
 
 #### 7.7.1 MQS message plane: SQS compatibility and Pub/Sub subscriptions (D-N8q, D-N8r, D-N8t)
@@ -927,10 +944,10 @@ Common codes include `InvalidAction`, `InvalidAddress`, `MissingAction`,
 management routes), and `/capabilities` no longer lists `mqs`.
 
 Current limits: persistence is a node-local JSON file rather than a commit-chain WAL
-and there is no CDC yet, `WaitTimeSeconds` is validated but receives do not long-poll,
-and the SQS and subscription routes have no data-plane tenancy operation mapping yet.
+and there is no CDC yet, and `WaitTimeSeconds` is validated but receives do not long-poll.
 Queue permissions are recorded and projected as policy documents, but cross-account IAM
-evaluation and `SetQueueAttribute` policy upload are not implemented.
+evaluation and `SetQueueAttribute` policy upload are not implemented. Every Pub/Sub,
+SQS and Kafka Produce/Fetch request is authorized against the governance document (7.7.3).
 
 #### 7.7.2 MQS Kafka binary wire listener (D-N8u)
 
@@ -992,11 +1009,114 @@ window creates an immediately expired record, so producers should send current
 timestamps or zero. Queues, records and offsets persist through `mqs-state.json` and
 survive restart.
 
+Kafka Produce and Fetch are authorized against the governance document (see 7.7.3):
+Produce requires `mqs.queue:send` on `mqs.queue:default:<topic>` and Fetch requires
+`mqs.subscription:receive` on `mqs.subscription:default:<topic>:default`; a denied
+partition answers error code 29 with baseOffset `-1` (Produce) or highWatermark `0` and
+an empty record set (Fetch). The SASL username (or the configured `principal` for
+plaintext sessions) is the principal, and no identity is granted implicitly.
+
 Current Kafka limits: the listener supports single-record magic-1 message sets only (no
 compressed or v2 record batches, transactions, idempotent producers or consumer group
-protocol), each queue has one logical partition, and authenticated identities are mapped
-to tenants without per-resource governance authorization (no broker error code 29 path)
-yet.
+protocol), each queue has one logical partition, and Metadata, ListOffsets and
+CreateTopics are not yet authorized.
+
+#### 7.7.3 MQS governance plane and per-request authorization (D-N8v)
+
+Each tenant owns a governance document persisted in the same `mqs-state.json` file as the
+queues. The document contains declared resources, role bindings, one policy, the
+super-admin set and the decision chain. The extension owns the vocabularies and a
+primitive port; the node composition root binds it to the installed
+`@agentix-e/db-node@3.0.0` `auth`/`audit` primitives (`packages/node/src/mqs-authz.ts`).
+
+**Vocabulary.** Two host resource types are enforced:
+
+| Resource type | Operations (namespaced ids) | Type attribute |
+|---|---|---|
+| `mqs.queue` | `mqs.queue:{create,describe,send,receive,purge,tag,acl,seek,attributes,delete}` (10) | `queue` (string) |
+| `mqs.subscription` | `mqs.subscription:{create,describe,receive,ack,seek,filter,snapshot,delete}` (8) | `topic` (string) |
+
+Both types also accept the shared `classification` (string) and `region` (string)
+attributes. Governed resource ids derive from names as
+`mqs.queue:<project>:<queue>` and
+`mqs.subscription:<project>:<queue>:<subscription>`; each segment keeps lowercase
+letters, digits, `.` and `-` and encodes every other UTF-8 byte as `_xx`.
+
+**Super-admin routes.** All of the following answer `403 E_SUPERADMIN_REQUIRED` unless
+the caller is in the tenant's super-admin set (default `root` and `root@platform`).
+Grant or revoke with `POST /control/mqs/principals` `{principal, grant}`.
+
+| Route | Request | Response |
+|---|---|---|
+| `GET /control/mqs/quotas` | - | `{maxQueues, maxSubscriptions}` |
+| `PUT /control/mqs/quotas` | `{maxQueues?, maxSubscriptions?}` | Updated quota object |
+| `GET /control/mqs/policies` | - | `{policy, algorithms}` (`policy` is `null` until declared) |
+| `PUT /control/mqs/policies` | `{id?, combining?, rules:[{id?, effect, subjectMatch?, actionMatch?, resourceMatch?, operation?, resourceType?}]}` | `{declared: true, policyId, digest}`; `effect` is `permit`, `deny` or `indeterminate`; `combining` defaults to `deny-overrides` and must be one of `deny-overrides`, `permit-overrides`, `first-applicable`, `only-one-applicable`; the default id is `policy-<digest[:12]>` |
+| `GET /control/mqs/principals` | - | `{superAdmins, logMaterialized: true}` |
+| `POST /control/mqs/principals` | `{principal, grant}` | `{declared: true, superAdmins}`; granting an existing principal and revoking an absent one are idempotent |
+| `GET /control/mqs/resources` | - | `{resources, total}` |
+| `POST /control/mqs/resources` | `{resourceId, kind, attributes?, source?, integrity?, operations?}` | `201 {declared: true, resource}`; `kind` must be a known type, `source` is `host` or `extension` (default `extension`), `integrity` defaults to the catalog digest, duplicate ids answer `409 E_ALREADY_REGISTERED` |
+| `DELETE /control/mqs/resources/:id` | - | `{removed}`; removing a resource also drops its bindings |
+| `GET /control/mqs/bindings` | - | `{bindings, total}` |
+| `POST /control/mqs/bindings` | `{items:[{roleId, resourceId, operationSet, effect?, condition?, mask?, grantorOperations?}]}` | `201 {code: "OK", materialized}`; the whole batch is judged before any change (`E_UNKNOWN_UNIT`, `E_MISSING_UNITS`, `E_ESCALATION_REFUSED`, `E_CONDITION_INVALID` with `materialized: 0`); a binding replaces any existing binding of the same `(roleId, resourceId)` |
+| `GET /control/mqs/decisions` | `?replay=1` | `{chainValid, length, headDigest, entries, replayValid?}` where `entries` is the latest 20 decisions |
+| `POST /control/mqs/validate` | `{kind, attributes?, operations?, contiguous?}` | `{codes, unknownUnit, rangeHole, missingUnits, allOrNothing: true}` |
+| `GET /control/mqs/summary` | - | `{resources, bindings, policyId, chainLength, chainHead, chainValid}` |
+
+**Decision semantics.** A super admin is allowed with code `SUPERADMIN`. Otherwise the
+policy rules are evaluated in order: a matching `deny` rule refuses with
+`E_POLICY_DENY`, a matching `indeterminate` rule refuses with `E_INDETERMINATE_DENY`;
+`permit` rules do not short-circuit. Selectors `subjectMatch`, `actionMatch`,
+`resourceMatch` (all match `*` or the exact value), `operation` and `resourceType` must
+all agree when present. Without a policy refusal, the principal's bindings for the
+resource are evaluated through the db-stack tenancy check: an explicit `deny` binding
+wins (`E_EXPLICIT_DENY`), a binding condition that does not hold refuses
+(`E_CONDITION_UNMET`), a missing grant refuses (`E_NOT_GRANTED`), and a mask whose
+`unless` condition does not hold reports masked properties. Every enforced decision
+appends `{seq, prevDigest, at, actor, operation, resourceId, type, allowed, code, masked,
+plan, digest}` to the audit chain (`prevDigest` starts at `sha256:genesis`; `digest` is
+64 lowercase hex characters from chained canonical JSON); `?replay=1` recomputes every
+link and digest.
+
+**Data-plane authorization.** Every request is checked before any state change:
+
+| Surface | Mapping | Denial |
+|---|---|---|
+| Pub/Sub project routes | topic create -> `mqs.queue:create`; subscription create -> `mqs.subscription:create`; GET subscription -> `describe`; PATCH -> `filter`; DELETE -> `delete`; snapshot -> `snapshot`; `:seek` -> `seek`; `:pull` -> `receive`; `:acknowledge`/`:modifyAckDeadline` -> `ack`; GET subscription list filters by `describe` | `403 E_ACCESS_DENIED` with `context.operation`, `context.resourceId` and `context.code` |
+| SQS actions | CreateQueue `mqs.queue:create`; GetQueueUrl/GetQueueAttributes `mqs.queue:describe`; SetQueueAttributes `mqs.queue:attributes`; SendMessage/Batch `mqs.queue:send`; PurgeQueue `mqs.queue:purge`; Tag/Untag/ListTags `mqs.queue:tag`; Add/RemovePermission `mqs.queue:acl`; DeleteQueue `mqs.queue:delete`; ReceiveMessage `mqs.subscription:receive`; Delete/ChangeVisibility (and Batch) `mqs.subscription:ack`; Seek `mqs.subscription:seek`; ListQueues filters by `mqs.queue:describe` | HTTP 403 `AccessDenied` (JSON `__type: com.amazonaws.sqs#AccessDenied` and `x-amzn-query-error: AccessDenied;Sender`, or XML `<Code>AccessDenied</Code>`) |
+| Kafka Produce/Fetch | Produce checks `mqs.queue:send` on `mqs.queue:default:<topic>`; Fetch checks `mqs.subscription:receive` on `mqs.subscription:default:<topic>:default` | partition error code 29 (baseOffset `-1` on Produce; highWatermark `0` and an empty record set on Fetch) |
+
+SQS queue resource ids use the `default` project (`mqs.queue:default:<queue>`).
+The principal is the HTTP caller's `x-nova-principal` (or `x-novadb-principal`,
+default `root@platform`), the
+Kafka SASL username after a successful `SaslAuthenticate`, or `mqs.kafka`'s configured
+`principal` default for plaintext sessions. Creating a topic/queue or a subscription
+registers its governed resource automatically, and deleting a queue/subscription
+unregisters it together with its bindings; create your bindings after creating the
+queue or declare the resource first with `POST /control/mqs/resources`.
+
+Example:
+
+```bash
+# super-admin declares a binding for the producer identity
+curl -s -X POST http://127.0.0.1:20324/control/mqs/bindings \
+  -H 'content-type: application/json' \
+  -d '{"items":[{"roleId":"producer","resourceId":"mqs.queue:default:orders","operationSet":["mqs.queue:send"]}]}'
+# 201 {"code":"OK","materialized":1}
+
+# the producer can now send messages; without a binding the call answers 403 AccessDenied
+curl -s -X POST http://127.0.0.1:20324/ \
+  -H 'content-type: application/x-amz-json-1.0' -H 'x-amz-target: AmazonSQS.SendMessage' \
+  -H 'x-nova-principal: producer' \
+  -d '{"QueueUrl":"orders","MessageBody":"hello"}'
+```
+
+Current limits: Kafka Metadata, ListOffsets and CreateTopics are not yet authorized;
+policy `combining` algorithms are stored and reported but evaluation always uses the
+deny/indeterminate short-circuit followed by binding evaluation; `decisions` returns the
+latest twenty entries from the full persisted chain; masks report masked property names
+without rewriting payload fields; `SetQueueAttributes` policy upload and cross-account
+IAM evaluation remain unimplemented.
 
 ### 7.8 Ontology grounding plane
 

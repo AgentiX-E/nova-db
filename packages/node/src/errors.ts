@@ -180,6 +180,22 @@ export type NovaErrorCode =
   | 'E_INVALID_POLICY'
   | 'E_MQS_SEEK_BEYOND_RETENTION'
   | 'E_MQS_SNAPSHOT_NOT_FOUND'
+  | 'E_ACCESS_DENIED'
+  | 'E_ALREADY_REGISTERED'
+  | 'E_INVALID_EFFECT'
+  | 'E_UNKNOWN_UNIT'
+  | 'E_MISSING_UNITS'
+  | 'E_DUPLICATE_UNITS'
+  | 'E_RANGE_HOLE'
+  | 'E_PARTIAL_FAILURE'
+  | 'E_RESOURCE_TYPE_UNKNOWN'
+  | 'E_ATTRIBUTE_UNKNOWN'
+  | 'E_ATTRIBUTE_ENUM'
+  | 'E_INVALID_RESOURCE_ID'
+  | 'E_UNKNOWN_SOURCE'
+  | 'E_MISSING_INTEGRITY'
+  | 'E_CONDITION_INVALID'
+  | 'E_ESCALATION_REFUSED'
   | 'E_VIRTUALIZATION_BAD_REQUEST'
   | 'E_CONNECTOR_KIND_UNKNOWN'
   | 'E_CONNECTOR_CONFLICT'
@@ -481,6 +497,22 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_INVALID_POLICY: { status: 422, title: 'MQS policy is invalid', retryable: false },
   E_MQS_SEEK_BEYOND_RETENTION: { status: 422, title: 'MQS seek target is outside retention', retryable: false },
   E_MQS_SNAPSHOT_NOT_FOUND: { status: 404, title: 'MQS snapshot not found', retryable: false },
+  E_ACCESS_DENIED: { status: 403, title: 'MQS access denied', retryable: false },
+  E_ALREADY_REGISTERED: { status: 409, title: 'MQS resource already registered', retryable: false },
+  E_INVALID_EFFECT: { status: 422, title: 'MQS policy effect is invalid', retryable: false },
+  E_UNKNOWN_UNIT: { status: 422, title: 'MQS operation unit is unknown', retryable: false },
+  E_MISSING_UNITS: { status: 422, title: 'MQS operation set is empty', retryable: false },
+  E_DUPLICATE_UNITS: { status: 422, title: 'MQS operation unit is duplicated', retryable: false },
+  E_RANGE_HOLE: { status: 422, title: 'MQS operation set has a range hole', retryable: false },
+  E_PARTIAL_FAILURE: { status: 422, title: 'MQS batch assignment failed', retryable: false },
+  E_RESOURCE_TYPE_UNKNOWN: { status: 422, title: 'MQS resource type is unknown', retryable: false },
+  E_ATTRIBUTE_UNKNOWN: { status: 422, title: 'MQS resource attribute is unknown', retryable: false },
+  E_ATTRIBUTE_ENUM: { status: 422, title: 'MQS resource attribute is outside its enum', retryable: false },
+  E_INVALID_RESOURCE_ID: { status: 422, title: 'MQS resource identifier is malformed', retryable: false },
+  E_UNKNOWN_SOURCE: { status: 422, title: 'MQS resource source is unknown', retryable: false },
+  E_MISSING_INTEGRITY: { status: 422, title: 'MQS resource integrity digest is missing', retryable: false },
+  E_CONDITION_INVALID: { status: 422, title: 'MQS binding condition is invalid', retryable: false },
+  E_ESCALATION_REFUSED: { status: 422, title: 'MQS operation set escalates beyond the grantor', retryable: false },
   E_VIRTUALIZATION_BAD_REQUEST: { status: 422, title: 'Virtualization request is malformed', retryable: false },
   E_CONNECTOR_KIND_UNKNOWN: { status: 404, title: 'Connector kind is unknown', retryable: false },
   E_CONNECTOR_CONFLICT: { status: 409, title: 'Connector id is already registered', retryable: false },

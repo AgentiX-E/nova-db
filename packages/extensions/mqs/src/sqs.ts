@@ -23,6 +23,14 @@ import type {
   MqsSubscriptionState,
 } from './store.ts';
 import {
+  MQS_DEFAULT_PRINCIPAL,
+  MQS_QUEUE_TYPE,
+  MQS_SUBSCRIPTION_TYPE,
+  queueResourceId,
+  subscriptionResourceId,
+  type MqsGovernance,
+} from './governance.ts';
+import {
   DEFAULT_QUEUE_ATTRIBUTES,
   DEFAULT_SUBSCRIPTION_ID,
   MQS_DEFAULT_PROJECT,
@@ -51,10 +59,17 @@ export interface SqsPlaneOptions {
   readonly now?: () => number;
   readonly statePath?: string;
   readonly store?: MqsStore;
+  readonly governance?: MqsGovernance;
 }
 
 export interface SqsPlane {
-  dispatch(tenant: string, host: string, action: string, params: Readonly<Record<string, unknown>>): unknown;
+  dispatch(
+    tenant: string,
+    host: string,
+    action: string,
+    params: Readonly<Record<string, unknown>>,
+    principal?: string,
+  ): unknown;
 }
 
 const QUEUE_NAME_PATTERN = /^[A-Za-z0-9_-]{1,76}(?:\.fifo)?$/;
@@ -362,11 +377,12 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
       ...(options.statePath === undefined ? {} : { statePath: options.statePath }),
     });
   const now = (): number => store.now();
+  const governance = options.governance;
 
   const queueUrl = (host: string, tenant: string, name: string): string =>
     `http://${host}/mqs/${encodeURIComponent(tenant)}/${encodeURIComponent(name)}`;
 
-  const resolveQueue = (tenant: string, raw: unknown): MqsQueueState => {
+  const parseQueueName = (raw: unknown): string => {
     if (typeof raw !== 'string' || raw.length === 0) {
       fail('MissingParameter', 'The request must contain the parameter QueueUrl.');
     }
@@ -383,11 +399,56 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         fail('InvalidAddress', 'QueueUrl is not a valid queue address.');
       }
     }
+    return name;
+  };
+
+  const requireQueue = (tenant: string, name: string): MqsQueueState => {
     const queue = store.queue(tenant, MQS_DEFAULT_PROJECT, name);
     if (queue === undefined) {
       fail('QueueDoesNotExist', `The specified queue ${name} does not exist for this tenant.`);
     }
     return queue;
+  };
+
+  const authorize = (
+    tenant: string,
+    principal: string,
+    operation: string,
+    resourceType: string,
+    resourceId: string,
+  ): boolean => {
+    if (governance === undefined) return true;
+    const decision = governance.enforce(tenant, { principal, operation, resourceId, resourceType });
+    if (decision.allowed) return true;
+    throw new SqsActionError('AccessDenied', `not authorized: ${decision.code}`, 403);
+  };
+
+  const authorizeQueue = (
+    tenant: string,
+    principal: string,
+    operation: string,
+    rawUrl: unknown,
+  ): MqsQueueState => {
+    const name = parseQueueName(rawUrl);
+    authorize(tenant, principal, operation, MQS_QUEUE_TYPE, queueResourceId(MQS_DEFAULT_PROJECT, name));
+    return requireQueue(tenant, name);
+  };
+
+  const authorizeSubscription = (
+    tenant: string,
+    principal: string,
+    operation: string,
+    rawUrl: unknown,
+  ): MqsQueueState => {
+    const name = parseQueueName(rawUrl);
+    authorize(
+      tenant,
+      principal,
+      operation,
+      MQS_SUBSCRIPTION_TYPE,
+      subscriptionResourceId(MQS_DEFAULT_PROJECT, name, DEFAULT_SUBSCRIPTION_ID),
+    );
+    return requireQueue(tenant, name);
   };
 
   const retentionMs = (queue: MqsQueueState): number =>
@@ -589,6 +650,7 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
     tenant: string,
     host: string,
     params: Readonly<Record<string, unknown>>,
+    principal: string,
   ): Record<string, unknown> => {
     const prefix = optionalString(params, 'QueueNamePrefix') ?? '';
     const maxResults = optionalInteger(params, 'MaxResults', 1, 1000) ?? 100;
@@ -597,6 +659,16 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
       .peekQueues(tenant, MQS_DEFAULT_PROJECT)
       .map((queue) => queue.name)
       .filter((name) => name.startsWith(prefix))
+      .filter(
+        (name) =>
+          governance === undefined ||
+          governance.enforce(tenant, {
+            principal,
+            operation: 'mqs.queue:describe',
+            resourceId: queueResourceId(MQS_DEFAULT_PROJECT, name),
+            resourceType: MQS_QUEUE_TYPE,
+          }).allowed,
+      )
       .sort();
     if (nextToken !== undefined) names = names.filter((name) => name > nextToken);
     const page = names.slice(0, maxResults);
@@ -612,11 +684,13 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
     host: string,
     action: string,
     params: Readonly<Record<string, unknown>>,
+    principal: string,
   ): unknown => {
     const timestamp = now();
     switch (action) {
       case 'CreateQueue': {
         const name = validateQueueName(params['QueueName']);
+        authorize(tenant, principal, 'mqs.queue:create', MQS_QUEUE_TYPE, queueResourceId(MQS_DEFAULT_PROJECT, name));
         const requested = parseQueueAttributes(params['Attributes'], 'create');
         const tags = parseTags(params['Tags']);
         const fifo = name.endsWith('.fifo') || requested['FifoQueue'] === 'true';
@@ -635,26 +709,46 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         attributes.set('FifoQueue', String(fifo));
         store.addQueue(tenant, MQS_DEFAULT_PROJECT, name, fifo, attributes, new Map(Object.entries(tags)), timestamp);
         store.save();
+        governance?.ensureResource(tenant, MQS_QUEUE_TYPE, queueResourceId(MQS_DEFAULT_PROJECT, name), {
+          queue: name,
+        });
+        governance?.ensureResource(
+          tenant,
+          MQS_SUBSCRIPTION_TYPE,
+          subscriptionResourceId(MQS_DEFAULT_PROJECT, name, DEFAULT_SUBSCRIPTION_ID),
+          { topic: name },
+        );
         return { QueueUrl: queueUrl(host, tenant, name) };
       }
       case 'GetQueueUrl': {
         const name = validateQueueName(params['QueueName']);
+        authorize(tenant, principal, 'mqs.queue:describe', MQS_QUEUE_TYPE, queueResourceId(MQS_DEFAULT_PROJECT, name));
         if (store.queue(tenant, MQS_DEFAULT_PROJECT, name) === undefined) {
           fail('QueueDoesNotExist', `The specified queue ${name} does not exist for this tenant.`);
         }
         return { QueueUrl: queueUrl(host, tenant, name) };
       }
       case 'ListQueues': {
-        return listQueues(tenant, host, params);
+        return listQueues(tenant, host, params, principal);
       }
       case 'DeleteQueue': {
-        const queue = resolveQueue(tenant, params['QueueUrl']);
+        const name = parseQueueName(params['QueueUrl']);
+        authorize(tenant, principal, 'mqs.queue:delete', MQS_QUEUE_TYPE, queueResourceId(MQS_DEFAULT_PROJECT, name));
+        const queue = requireQueue(tenant, name);
+        const subscriptionIds = [...queue.subscriptions.keys()];
         store.removeQueue(queue);
+        for (const subscriptionId of subscriptionIds) {
+          governance?.unregisterResource(
+            tenant,
+            subscriptionResourceId(MQS_DEFAULT_PROJECT, name, subscriptionId),
+          );
+        }
+        governance?.unregisterResource(tenant, queueResourceId(MQS_DEFAULT_PROJECT, name));
         store.save();
         return {};
       }
       case 'GetQueueAttributes': {
-        const queue = resolveQueue(tenant, params['QueueUrl']);
+        const queue = authorizeQueue(tenant, principal, 'mqs.queue:describe', params['QueueUrl']);
         pruneExpired(queue, timestamp);
         const all = attributeSnapshot(queue, timestamp);
         const requested = stringList(params, 'AttributeNames');
@@ -671,7 +765,7 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         return { Attributes: selected };
       }
       case 'SetQueueAttributes': {
-        const queue = resolveQueue(tenant, params['QueueUrl']);
+        const queue = authorizeQueue(tenant, principal, 'mqs.queue:attributes', params['QueueUrl']);
         const updates = parseQueueAttributes(params['Attributes'], 'set');
         if (Object.keys(updates).length === 0) {
           fail('InvalidAttributeName', 'At least one attribute must be supplied.');
@@ -689,13 +783,13 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         return {};
       }
       case 'SendMessage': {
-        const queue = resolveQueue(tenant, params['QueueUrl']);
+        const queue = authorizeQueue(tenant, principal, 'mqs.queue:send', params['QueueUrl']);
         const result = enqueue(queue, params, timestamp);
         store.save();
         return result;
       }
       case 'SendMessageBatch': {
-        const queue = resolveQueue(tenant, params['QueueUrl']);
+        const queue = authorizeQueue(tenant, principal, 'mqs.queue:send', params['QueueUrl']);
         const entries = batchEntries(params, 10);
         const successful: Record<string, unknown>[] = [];
         const failed: Record<string, unknown>[] = [];
@@ -712,20 +806,20 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         return { Successful: successful, Failed: failed };
       }
       case 'ReceiveMessage': {
-        const queue = resolveQueue(tenant, params['QueueUrl']);
+        const queue = authorizeSubscription(tenant, principal, 'mqs.subscription:receive', params['QueueUrl']);
         pruneExpired(queue, timestamp);
         const messages = receive(queue, store.defaultSubscription(queue), params, timestamp);
         store.save();
         return { Messages: messages };
       }
       case 'DeleteMessage': {
-        const queue = resolveQueue(tenant, params['QueueUrl']);
+        const queue = authorizeSubscription(tenant, principal, 'mqs.subscription:ack', params['QueueUrl']);
         deleteByHandle(queue, params['ReceiptHandle'], timestamp);
         store.save();
         return {};
       }
       case 'DeleteMessageBatch': {
-        const queue = resolveQueue(tenant, params['QueueUrl']);
+        const queue = authorizeSubscription(tenant, principal, 'mqs.subscription:ack', params['QueueUrl']);
         const entries = batchEntries(params, 10);
         const successful: Record<string, unknown>[] = [];
         const failed: Record<string, unknown>[] = [];
@@ -743,13 +837,13 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         return { Successful: successful, Failed: failed };
       }
       case 'ChangeMessageVisibility': {
-        const queue = resolveQueue(tenant, params['QueueUrl']);
+        const queue = authorizeSubscription(tenant, principal, 'mqs.subscription:ack', params['QueueUrl']);
         setVisibility(queue, params['ReceiptHandle'], params['VisibilityTimeout'], timestamp);
         store.save();
         return {};
       }
       case 'ChangeMessageVisibilityBatch': {
-        const queue = resolveQueue(tenant, params['QueueUrl']);
+        const queue = authorizeSubscription(tenant, principal, 'mqs.subscription:ack', params['QueueUrl']);
         const entries = batchEntries(params, 10);
         const successful: Record<string, unknown>[] = [];
         const failed: Record<string, unknown>[] = [];
@@ -767,7 +861,7 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         return { Successful: successful, Failed: failed };
       }
       case 'PurgeQueue': {
-        const queue = resolveQueue(tenant, params['QueueUrl']);
+        const queue = authorizeQueue(tenant, principal, 'mqs.queue:purge', params['QueueUrl']);
         if (queue.lastPurgeAtMs !== null && timestamp - queue.lastPurgeAtMs < PURGE_COOLDOWN_MS) {
           fail('PurgeQueueInProgress', 'A purge is already in progress for this queue.');
         }
@@ -776,7 +870,7 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         return {};
       }
       case 'Seek': {
-        const queue = resolveQueue(tenant, params['QueueUrl']);
+        const queue = authorizeSubscription(tenant, principal, 'mqs.subscription:seek', params['QueueUrl']);
         pruneExpired(queue, timestamp);
         const target = seekTarget(tenant, params);
         const outcome = store.seek(queue, store.defaultSubscription(queue), target, timestamp);
@@ -787,7 +881,7 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         return { SeekedTo: String(outcome.seekedTo), ReplayableAcked: String(outcome.replayableAcked) };
       }
       case 'TagQueue': {
-        const queue = resolveQueue(tenant, params['QueueUrl']);
+        const queue = authorizeQueue(tenant, principal, 'mqs.queue:tag', params['QueueUrl']);
         const tags = parseTags(params['Tags']);
         const merged = new Map(queue.tags);
         for (const [key, value] of Object.entries(tags)) merged.set(key, value);
@@ -798,7 +892,7 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         return {};
       }
       case 'UntagQueue': {
-        const queue = resolveQueue(tenant, params['QueueUrl']);
+        const queue = authorizeQueue(tenant, principal, 'mqs.queue:tag', params['QueueUrl']);
         const keys = stringList(params, 'TagKeys');
         if (keys === undefined || keys.length === 0 || keys.length > 50) {
           fail('InvalidParameterValue', 'TagKeys must contain between 1 and 50 keys.');
@@ -811,11 +905,11 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         return {};
       }
       case 'ListQueueTags': {
-        const queue = resolveQueue(tenant, params['QueueUrl']);
+        const queue = authorizeQueue(tenant, principal, 'mqs.queue:tag', params['QueueUrl']);
         return { Tags: Object.fromEntries(queue.tags) };
       }
       case 'AddPermission': {
-        const queue = resolveQueue(tenant, params['QueueUrl']);
+        const queue = authorizeQueue(tenant, principal, 'mqs.queue:acl', params['QueueUrl']);
         const label = permissionLabel(params['Label']);
         const accountIds = permissionAccounts(params['AWSAccountIds']);
         const actions = permissionActions(params['Actions']);
@@ -834,7 +928,7 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         return {};
       }
       case 'RemovePermission': {
-        const queue = resolveQueue(tenant, params['QueueUrl']);
+        const queue = authorizeQueue(tenant, principal, 'mqs.queue:acl', params['QueueUrl']);
         const label = permissionLabel(params['Label']);
         if (queue.acl.delete(label)) {
           queue.modifiedAtMs = timestamp;
@@ -848,11 +942,11 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
   };
 
   return {
-    dispatch(tenant, host, action, params) {
+    dispatch(tenant, host, action, params, principal) {
       if (typeof tenant !== 'string' || tenant.length === 0) {
         fail('InvalidParameterValue', 'Tenant is required for MQS dispatch.');
       }
-      return dispatchAction(tenant, host, action, params);
+      return dispatchAction(tenant, host, action, params, principal ?? MQS_DEFAULT_PRINCIPAL);
     },
   };
 }

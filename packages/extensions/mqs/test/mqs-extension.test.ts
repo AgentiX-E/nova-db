@@ -8,6 +8,7 @@ import {
   createMqsPlane,
   isMqsErrorCode,
 } from '../src/index.ts';
+import { testGatewayOptions } from './authz-harness.ts';
 import type { MqsGatewayHost, MqsHttpContext, MqsHttpReply } from '../src/index.ts';
 
 test('mqs extension manifest and closed capability list', () => {
@@ -151,7 +152,7 @@ test('mqs plane validates policies, principals and snapshots', () => {
 });
 
 test('mqs gateway mounts the project, subscription, snapshot and control routes', () => {
-  const gateway = createMqsGateway();
+  const gateway = createMqsGateway(undefined, undefined, testGatewayOptions());
   assert.equal(gateway.capability, 'mqs');
   const routes = new Map<
     string,
@@ -164,7 +165,7 @@ test('mqs gateway mounts the project, subscription, snapshot and control routes'
     },
   };
   gateway.register(host);
-  assert.equal(routes.size, 13);
+  assert.equal(routes.size, 23);
   const ctx = (body: unknown): MqsHttpContext => ({ tenant: 'acme', body });
   const topic = routes.get('POST /v1/projects/:project/topics/:topic')!({ project: 'proj', topic: 'orders' }, ctx({}));
   assert.deepEqual(topic.results, { project: 'proj', topic: 'orders', created: true });
@@ -197,13 +198,53 @@ test('mqs gateway mounts the project, subscription, snapshot and control routes'
     ctx(undefined),
   );
   assert.deepEqual(removed.results, { removed: true });
-  const policy = routes.get('GET /control/mqs/policies')!({}, ctx(undefined));
-  assert.deepEqual(policy.results, { maxQueues: 100, maxSubscriptions: 1000 });
-  const updatedPolicy = routes.get('PUT /control/mqs/policies')!({}, ctx({ maxQueues: 7 }));
+  const quotas = routes.get('GET /control/mqs/quotas')!({}, ctx(undefined));
+  assert.deepEqual(quotas.results, { maxQueues: 100, maxSubscriptions: 1000 });
+  const updatedPolicy = routes.get('PUT /control/mqs/quotas')!({}, ctx({ maxQueues: 7 }));
   assert.deepEqual(updatedPolicy.results, { maxQueues: 7, maxSubscriptions: 1000 });
+  const policy = routes.get('GET /control/mqs/policies')!({}, ctx(undefined));
+  assert.deepEqual(policy.results, { policy: null, algorithms: ['deny-overrides', 'permit-overrides', 'first-applicable', 'only-one-applicable'] });
+  const declaredPolicy = routes.get('PUT /control/mqs/policies')!(
+    {},
+    ctx({ combining: 'deny-overrides', rules: [{ effect: 'deny', subjectMatch: 'u:ada' }] }),
+  );
+  assert.equal((declaredPolicy.results as Record<string, unknown>)['declared'], true);
+  assert.equal(typeof (declaredPolicy.results as Record<string, unknown>)['policyId'], 'string');
   const principals = routes.get('GET /control/mqs/principals')!({}, ctx(undefined));
-  assert.deepEqual(principals.results, { principals: [] });
-  const added = routes.get('POST /control/mqs/principals')!({}, ctx({ principal: 'u:ada' }));
-  assert.deepEqual(added.results, { principals: ['u:ada'] });
+  assert.deepEqual(principals.results, { superAdmins: ['root', 'root@platform'], logMaterialized: true });
+  const added = routes.get('POST /control/mqs/principals')!({}, ctx({ principal: 'u.ada', grant: true }));
+  assert.deepEqual(added.results, { declared: true, superAdmins: ['root', 'root@platform', 'u.ada'] });
+  const resources = routes.get('GET /control/mqs/resources')!({}, ctx(undefined));
+  assert.equal((resources.results as { total: number }).total, 3);
+  const registered = routes.get('POST /control/mqs/resources')!(
+    {},
+    ctx({ resourceId: 'mqs.queue:proj:extra', kind: 'mqs.queue', attributes: { queue: 'extra' } }),
+  );
+  assert.equal(registered.status, 201);
+  assert.equal((registered.results as { declared: boolean }).declared, true);
+  const bound = routes.get('POST /control/mqs/bindings')!(
+    {},
+    ctx({
+      items: [{ roleId: 'u.ada', resourceId: 'mqs.queue:proj:extra', operationSet: ['mqs.queue:send'] }],
+    }),
+  );
+  assert.equal(bound.status, 201);
+  assert.deepEqual(bound.results, { code: 'OK', materialized: 1 });
+  const removedResource = routes.get('DELETE /control/mqs/resources/:id')!({ id: 'mqs.queue:proj:extra' }, ctx(undefined));
+  assert.deepEqual(removedResource.results, { removed: true });
+  const bindings = routes.get('GET /control/mqs/bindings')!({}, ctx(undefined));
+  assert.deepEqual(bindings.results, { bindings: [], total: 0 });
+  const decisions = routes.get('GET /control/mqs/decisions')!({}, ctx(undefined));
+  assert.equal((decisions.results as { chainValid: boolean }).chainValid, true);
+  const validation = routes.get('POST /control/mqs/validate')!({}, ctx({ kind: 'mqs.queue', attributes: { queue: 'orders' } }));
+  assert.deepEqual(validation.results, {
+    codes: [],
+    unknownUnit: null,
+    rangeHole: null,
+    missingUnits: false,
+    allOrNothing: true,
+  });
+  const summary = routes.get('GET /control/mqs/summary')!({}, ctx(undefined));
+  assert.equal((summary.results as { chainValid: boolean }).chainValid, true);
   assert.equal(added.applied, 11);
 });

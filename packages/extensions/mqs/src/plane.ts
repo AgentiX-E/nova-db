@@ -9,6 +9,13 @@
 
 import { NovaError } from './errors.ts';
 import { compileFilter } from './filter.ts';
+import {
+  MQS_QUEUE_TYPE,
+  MQS_SUBSCRIPTION_TYPE,
+  queueResourceId,
+  subscriptionResourceId,
+  type MqsGovernance,
+} from './governance.ts';
 import type {
   MqsQueueState,
   MqsSeekTarget,
@@ -80,6 +87,7 @@ export interface MqsPlane {
   getSubscription(tenant: string, project: string, id: string): MqsSubscription;
   updateSubscription(tenant: string, project: string, id: string, body: unknown): MqsSubscription;
   deleteSubscription(tenant: string, project: string, id: string): { readonly removed: boolean };
+  locateSubscription(tenant: string, project: string, id: string): { readonly queue: string } | null;
   seekSubscription(tenant: string, project: string, id: string, body: unknown): MqsSeekResult;
   pullSubscription(
     tenant: string,
@@ -151,7 +159,7 @@ function subscriptionView(queue: MqsQueueState, sub: MqsSubscriptionState): MqsS
   });
 }
 
-export function createMqsPlane(sharedStore?: MqsStore): MqsPlane {
+export function createMqsPlane(sharedStore?: MqsStore, governance?: MqsGovernance): MqsPlane {
   const store = sharedStore ?? createMqsStore();
   const policies = new Map<string, MqsPolicy>();
   const principals = new Map<string, string[]>();
@@ -205,6 +213,18 @@ export function createMqsPlane(sharedStore?: MqsStore): MqsPlane {
         attributes.set('FifoQueue', String(fifo));
         store.addQueue(names.tenant, names.project, name, fifo, attributes, new Map(), store.now());
         store.save();
+        governance?.ensureResource(
+          names.tenant,
+          MQS_QUEUE_TYPE,
+          queueResourceId(names.project, name),
+          { queue: name },
+        );
+        governance?.ensureResource(
+          names.tenant,
+          MQS_SUBSCRIPTION_TYPE,
+          subscriptionResourceId(names.project, name, DEFAULT_SUBSCRIPTION_ID),
+          { topic: name },
+        );
       }
       return { topic: name, created };
     },
@@ -247,6 +267,12 @@ export function createMqsPlane(sharedStore?: MqsStore): MqsPlane {
         store.now(),
       );
       store.save();
+      governance?.ensureResource(
+        names.tenant,
+        MQS_SUBSCRIPTION_TYPE,
+        subscriptionResourceId(names.project, topicName, chosenId),
+        { topic: topicName },
+      );
       return subscriptionView(queue, sub);
     },
     listSubscriptions(tenant, project) {
@@ -303,12 +329,24 @@ export function createMqsPlane(sharedStore?: MqsStore): MqsPlane {
       if (name !== DEFAULT_SUBSCRIPTION_ID) {
         for (const queue of store.peekQueues(names.tenant, names.project)) {
           if (queue.subscriptions.delete(name)) {
+            governance?.unregisterResource(
+              names.tenant,
+              subscriptionResourceId(names.project, queue.name, name),
+            );
             store.save();
             return { removed: true };
           }
         }
       }
       return { removed: false };
+    },
+    locateSubscription(tenant, project, id) {
+      const names = scopeNames(tenant, project);
+      if (!NAME_PATTERN.test(id) || id === DEFAULT_SUBSCRIPTION_ID) return null;
+      for (const queue of store.peekQueues(names.tenant, names.project)) {
+        if (queue.subscriptions.has(id)) return { queue: queue.name };
+      }
+      return null;
     },
     seekSubscription(tenant, project, id, body) {
       const names = scopeNames(tenant, project);

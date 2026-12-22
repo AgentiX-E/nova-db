@@ -15,6 +15,7 @@ import {
   readHeader,
   validateQueueName,
 } from '../src/index.ts';
+import { testGatewayOptions } from './authz-harness.ts';
 import type { MqsGatewayHost, MqsHttpContext, MqsHttpReply } from '../src/index.ts';
 
 function expectSqsError(fn: () => unknown, code: string): SqsActionError {
@@ -1088,7 +1089,7 @@ test('retention, purge cooldown and attribute snapshots prune the log', () => {
 });
 
 test('mqs gateway exposes the SQS protocol route with wire replies', () => {
-  const gateway = createMqsGateway();
+  const gateway = createMqsGateway(undefined, undefined, testGatewayOptions());
   assert.equal(gateway.capability, 'mqs');
   const routes = new Map<string, (params: Record<string, string>, ctx: MqsHttpContext) => MqsHttpReply>();
   const host: MqsGatewayHost = {
@@ -1098,7 +1099,7 @@ test('mqs gateway exposes the SQS protocol route with wire replies', () => {
     },
   };
   gateway.register(host);
-  assert.equal(routes.size, 13);
+  assert.equal(routes.size, 23);
   const root = routes.get('POST /')!;
 
   const jsonCreate = root({}, {
@@ -1166,11 +1167,15 @@ test('mqs gateway exposes the SQS protocol route with wire replies', () => {
   assert.equal(queryWithUrl.status, 200);
   assert.ok(queryWithUrl.raw?.body.includes('<GetQueueUrlResult><QueueUrl>'));
 
-  const brokenSqs = createMqsGateway(undefined, {
-    dispatch(): unknown {
-      throw new Error('engine offline');
+  const brokenSqs = createMqsGateway(
+    undefined,
+    {
+      dispatch(): unknown {
+        throw new Error('engine offline');
+      },
     },
-  });
+    testGatewayOptions(),
+  );
   const brokenRoutes = new Map<string, (params: Record<string, string>, ctx: MqsHttpContext) => MqsHttpReply>();
   brokenSqs.register({
     lsn: () => 1,
@@ -1187,11 +1192,15 @@ test('mqs gateway exposes the SQS protocol route with wire replies', () => {
   assert.ok(broken.raw?.body.includes('<Code>InternalError</Code>'));
   assert.ok(broken.raw?.body.includes('<Message>engine offline</Message>'));
 
-  const thrownValue = createMqsGateway(undefined, {
-    dispatch(): unknown {
-      throw 'offline';
+  const thrownValue = createMqsGateway(
+    undefined,
+    {
+      dispatch(): unknown {
+        throw 'offline';
+      },
     },
-  });
+    testGatewayOptions(),
+  );
   const valueRoutes = new Map<string, (params: Record<string, string>, ctx: MqsHttpContext) => MqsHttpReply>();
   thrownValue.register({
     lsn: () => 1,
@@ -1207,11 +1216,15 @@ test('mqs gateway exposes the SQS protocol route with wire replies', () => {
   assert.equal(nonError.status, 500);
   assert.ok(nonError.raw?.body.includes('Internal server error'));
 
-  const wireThrown = createMqsGateway(undefined, {
-    dispatch(): unknown {
-      throw new SqsWireError('ThrottlingException', 'slow down', 429);
+  const wireThrown = createMqsGateway(
+    undefined,
+    {
+      dispatch(): unknown {
+        throw new SqsWireError('ThrottlingException', 'slow down', 429);
+      },
     },
-  });
+    testGatewayOptions(),
+  );
   const wireRoutes = new Map<string, (params: Record<string, string>, ctx: MqsHttpContext) => MqsHttpReply>();
   wireThrown.register({
     lsn: () => 1,

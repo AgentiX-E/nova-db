@@ -3,13 +3,16 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer, connect, type Server, type Socket } from 'node:net';
 import {
+  createMqsGovernance,
   createMqsKafkaListener,
+  createMqsPlane,
   createMqsStore,
   type MqsKafkaListener,
   type MqsKafkaListenerOptions,
   type MqsKafkaUser,
   type MqsStore,
 } from '../src/index.ts';
+import { testAuthzPrimitives } from './authz-harness.ts';
 
 class TestWriter {
   readonly #parts: Buffer[] = [];
@@ -1127,4 +1130,95 @@ test('kafka listener reports bind failures and closes sockets cleanly', async ()
   await plain.listener.close();
   await waitClosed(connected.socket);
   await plain.listener.close();
+});
+
+test('kafka produce and fetch enforce governance bindings per request', async () => {
+  const store = createMqsStore({ now: () => 10_000 });
+  const governance = createMqsGovernance(store, testAuthzPrimitives());
+  const plane = createMqsPlane(store, governance);
+  plane.createTopic('acme', 'default', 'orders');
+  const { listener, port } = await startPlain({
+    store,
+    governance,
+    principal: 'producer',
+    now: () => 10_000,
+  });
+  try {
+    const { client, socket } = await connectPlain(port);
+    const deniedProduce = parseProduce(
+      await client.request(
+        0,
+        2,
+        produceBody([
+          {
+            topic: 'orders',
+            partition: 0,
+            records: encodeRecords([{ value: 'denied', timestamp: 1 }]),
+          },
+        ]),
+      ),
+      2,
+    );
+    assert.equal(deniedProduce.entries[0]!.errorCode, 29);
+    assert.equal(deniedProduce.entries[0]!.baseOffset, -1);
+
+    const deniedFetch = parseFetch(
+      await client.request(1, 2, fetchBody([{ topic: 'orders', partition: 0, offset: 0 }])),
+      2,
+    );
+    assert.equal(deniedFetch.entries[0]!.errorCode, 29);
+    assert.equal(deniedFetch.entries[0]!.highWatermark, 0);
+    assert.deepEqual(deniedFetch.entries[0]!.records, []);
+
+    governance.bindOperations('acme', {
+      items: [
+        { roleId: 'producer', resourceId: 'mqs.queue:default:orders', operationSet: ['mqs.queue:send'] },
+      ],
+    });
+    const produced = parseProduce(
+      await client.request(
+        0,
+        2,
+        produceBody([
+          {
+            topic: 'orders',
+            partition: 0,
+            records: encodeRecords([{ value: 'allowed', timestamp: 2 }]),
+          },
+        ]),
+      ),
+      2,
+    );
+    assert.equal(produced.entries[0]!.errorCode, 0);
+    assert.equal(produced.entries[0]!.baseOffset, 0);
+
+    const stillDenied = parseFetch(
+      await client.request(1, 2, fetchBody([{ topic: 'orders', partition: 0, offset: 0 }])),
+      2,
+    );
+    assert.equal(stillDenied.entries[0]!.errorCode, 29);
+
+    governance.bindOperations('acme', {
+      items: [
+        {
+          roleId: 'producer',
+          resourceId: 'mqs.subscription:default:orders:default',
+          operationSet: ['mqs.subscription:receive'],
+        },
+      ],
+    });
+    const fetched = parseFetch(
+      await client.request(1, 2, fetchBody([{ topic: 'orders', partition: 0, offset: 0 }])),
+      2,
+    );
+    assert.equal(fetched.entries[0]!.errorCode, 0);
+    assert.equal(fetched.entries[0]!.highWatermark, 1);
+    assert.deepEqual(
+      fetched.entries[0]!.records.map((record) => record.value),
+      ['allowed'],
+    );
+    socket.destroy();
+  } finally {
+    await listener.close();
+  }
 });

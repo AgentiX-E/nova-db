@@ -1,3 +1,25 @@
+/**
+ * HTTP gateway for the MQS extension: the Pub/Sub project plane, the SQS wire
+ * endpoint, the super-admin governance plane and the shared-store bindings.
+ *
+ * Every data-plane operation is evaluated against the tenant's governance
+ * document before state changes: SQS denials answer with the protocol's
+ * `AccessDenied` error, project-plane denials raise `E_ACCESS_DENIED`, and
+ * governance routes require a log-materialized super admin.
+ */
+
+import { NovaError } from './errors.ts';
+import {
+  MQS_ALGORITHMS,
+  MQS_DEFAULT_PRINCIPAL,
+  MQS_QUEUE_TYPE,
+  MQS_SUBSCRIPTION_TYPE,
+  createMqsGovernance,
+  queueResourceId,
+  subscriptionResourceId,
+  type MqsAuthzPrimitives,
+  type MqsGovernance,
+} from './governance.ts';
 import type { MqsPlane } from './plane.ts';
 import { createMqsPlane } from './plane.ts';
 import type { SqsPlane } from './sqs.ts';
@@ -19,6 +41,7 @@ export interface MqsHttpContext {
   readonly body: unknown;
   readonly headers?: HeaderBag;
   readonly url?: URL;
+  readonly principal?: string;
 }
 
 export interface MqsRawReply {
@@ -47,6 +70,7 @@ export interface MqsGatewayHost {
 export interface MqsGatewayOptions {
   readonly now?: () => number;
   readonly statePath?: string;
+  readonly authorization: MqsAuthzPrimitives;
 }
 
 export interface MqsGateway {
@@ -54,6 +78,7 @@ export interface MqsGateway {
   readonly plane: MqsPlane;
   readonly sqs: SqsPlane;
   readonly store: MqsStore;
+  readonly governance: MqsGovernance;
   register(host: MqsGatewayHost): void;
 }
 
@@ -65,12 +90,28 @@ type SubscriptionAction = (
   body: unknown,
 ) => unknown;
 
-const SUBSCRIPTION_ACTIONS: Readonly<Record<string, SubscriptionAction>> = Object.freeze({
-  ':seek': (plane, tenant, project, id, body) => plane.seekSubscription(tenant, project, id, body),
-  ':pull': (plane, tenant, project, id, body) => plane.pullSubscription(tenant, project, id, body),
-  ':acknowledge': (plane, tenant, project, id, body) => plane.acknowledgeSubscription(tenant, project, id, body),
-  ':modifyAckDeadline': (plane, tenant, project, id, body) => plane.modifyAckDeadline(tenant, project, id, body),
+const SUBSCRIPTION_ACTIONS: Readonly<
+  Record<string, { readonly operation: string; readonly run: SubscriptionAction }>
+> = Object.freeze({
+  ':seek': {
+    operation: 'mqs.subscription:seek',
+    run: (plane, tenant, project, id, body) => plane.seekSubscription(tenant, project, id, body),
+  },
+  ':pull': {
+    operation: 'mqs.subscription:receive',
+    run: (plane, tenant, project, id, body) => plane.pullSubscription(tenant, project, id, body),
+  },
+  ':acknowledge': {
+    operation: 'mqs.subscription:ack',
+    run: (plane, tenant, project, id, body) => plane.acknowledgeSubscription(tenant, project, id, body),
+  },
+  ':modifyAckDeadline': {
+    operation: 'mqs.subscription:ack',
+    run: (plane, tenant, project, id, body) => plane.modifyAckDeadline(tenant, project, id, body),
+  },
 });
+
+const DECISIONS_PAGE = 20;
 
 function rawReply(reply: SqsWireReply, applied: number): MqsHttpReply {
   return {
@@ -91,62 +132,212 @@ function toWireError(error: unknown): SqsWireError {
   return new SqsWireError('InternalError', error instanceof Error ? error.message : 'Internal server error', 500);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function bodyString(body: unknown, field: string): string {
+  return isRecord(body) && typeof body[field] === 'string' ? (body[field] as string) : '';
+}
+
 export function createMqsGateway(
   plane?: MqsPlane,
   sqs?: SqsPlane,
-  options: MqsGatewayOptions = {},
+  options?: MqsGatewayOptions,
 ): MqsGateway {
+  if (options === undefined) {
+    throw new NovaError('E_MQS_BAD_REQUEST', 'createMqsGateway requires authorization primitives');
+  }
   const store = createMqsStore(options);
-  const resolvedPlane = plane ?? createMqsPlane(store);
-  const resolvedSqs = sqs ?? createSqsPlane({ store });
+  const governance = createMqsGovernance(store, options.authorization);
+  const resolvedPlane = plane ?? createMqsPlane(store, governance);
+  const resolvedSqs = sqs ?? createSqsPlane({ store, governance });
+  const actorOf = (ctx: MqsHttpContext): string => ctx.principal ?? MQS_DEFAULT_PRINCIPAL;
+  const requireSuperAdmin = (ctx: MqsHttpContext): string => {
+    const principal = actorOf(ctx);
+    if (!governance.isSuperAdmin(ctx.tenant, principal)) {
+      throw new NovaError(
+        'E_SUPERADMIN_REQUIRED',
+        `principal ${principal} is not a log-materialized super admin`,
+        { principal },
+      );
+    }
+    return principal;
+  };
+  const requireAccess = (
+    ctx: MqsHttpContext,
+    operation: string,
+    resourceType: string,
+    resourceId: string,
+  ): void => {
+    const decision = governance.enforce(ctx.tenant, {
+      principal: actorOf(ctx),
+      operation,
+      resourceId,
+      resourceType,
+    });
+    if (!decision.allowed) {
+      throw new NovaError('E_ACCESS_DENIED', `not authorized: ${decision.code}`, {
+        operation,
+        resourceId,
+        code: decision.code,
+      });
+    }
+  };
+  const guardSubscription = (ctx: MqsHttpContext, project: string, id: string, operation: string): void => {
+    const location = resolvedPlane.locateSubscription(ctx.tenant, project, id);
+    if (location === null) return;
+    requireAccess(ctx, operation, MQS_SUBSCRIPTION_TYPE, subscriptionResourceId(project, location.queue, id));
+  };
   return {
     capability: 'mqs',
     plane: resolvedPlane,
     sqs: resolvedSqs,
     store,
+    governance,
     register(host: MqsGatewayHost): void {
-      const reply = (results: unknown): MqsHttpReply => ({ status: 200, results, applied: host.lsn() });
+      const reply = (results: unknown, status = 200): MqsHttpReply => ({ status, results, applied: host.lsn() });
       host.add('POST', '/v1/projects/:project/topics/:topic', (params, ctx) => {
-        const topic = resolvedPlane.createTopic(ctx.tenant, params['project']!, params['topic']!);
-        return reply({ project: params.project, topic: topic.topic, created: topic.created });
+        const project = params['project']!;
+        const topic = params['topic']!;
+        requireAccess(ctx, 'mqs.queue:create', MQS_QUEUE_TYPE, queueResourceId(project, topic));
+        const created = resolvedPlane.createTopic(ctx.tenant, project, topic);
+        return reply({ project, topic: created.topic, created: created.created });
       });
-      host.add('POST', '/v1/projects/:project/subscriptions', (params, ctx) =>
-        reply(resolvedPlane.createSubscription(ctx.tenant, params['project']!, undefined, ctx.body)),
-      );
+      host.add('POST', '/v1/projects/:project/subscriptions', (params, ctx) => {
+        const project = params['project']!;
+        requireAccess(
+          ctx,
+          'mqs.subscription:create',
+          MQS_SUBSCRIPTION_TYPE,
+          subscriptionResourceId(project, bodyString(ctx.body, 'topic'), bodyString(ctx.body, 'id')),
+        );
+        return reply(resolvedPlane.createSubscription(ctx.tenant, project, undefined, ctx.body));
+      });
       host.add('POST', '/v1/projects/:project/subscriptions/:id', (params, ctx) => {
+        const project = params['project']!;
         const id = params['id']!;
         const colon = id.lastIndexOf(':');
         if (colon > 0) {
           const action = SUBSCRIPTION_ACTIONS[id.slice(colon)];
           if (action !== undefined) {
-            return reply(action(resolvedPlane, ctx.tenant, params['project']!, id.slice(0, colon), ctx.body));
+            const subscriptionId = id.slice(0, colon);
+            guardSubscription(ctx, project, subscriptionId, action.operation);
+            return reply(action.run(resolvedPlane, ctx.tenant, project, subscriptionId, ctx.body));
           }
         }
-        return reply(resolvedPlane.createSubscription(ctx.tenant, params['project']!, id, ctx.body));
+        requireAccess(
+          ctx,
+          'mqs.subscription:create',
+          MQS_SUBSCRIPTION_TYPE,
+          subscriptionResourceId(project, bodyString(ctx.body, 'topic'), id),
+        );
+        return reply(resolvedPlane.createSubscription(ctx.tenant, project, id, ctx.body));
       });
-      host.add('GET', '/v1/projects/:project/subscriptions', (params, ctx) =>
-        reply({ subscriptions: resolvedPlane.listSubscriptions(ctx.tenant, params['project']!) }),
-      );
-      host.add('GET', '/v1/projects/:project/subscriptions/:id', (params, ctx) =>
-        reply(resolvedPlane.getSubscription(ctx.tenant, params['project']!, params['id']!)),
-      );
-      host.add('PATCH', '/v1/projects/:project/subscriptions/:id', (params, ctx) =>
-        reply(resolvedPlane.updateSubscription(ctx.tenant, params['project']!, params['id']!, ctx.body)),
-      );
-      host.add('DELETE', '/v1/projects/:project/subscriptions/:id', (params, ctx) =>
-        reply(resolvedPlane.deleteSubscription(ctx.tenant, params['project']!, params['id']!)),
-      );
-      host.add('POST', '/v1/projects/:project/snapshots/:name', (params, ctx) =>
-        reply(resolvedPlane.createSnapshot(ctx.tenant, params['project']!, params['name']!, ctx.body)),
-      );
-      host.add('GET', '/control/mqs/policies', (_params, ctx) => reply(resolvedPlane.getPolicy(ctx.tenant)));
-      host.add('PUT', '/control/mqs/policies', (_params, ctx) => reply(resolvedPlane.setPolicy(ctx.tenant, ctx.body)));
-      host.add('GET', '/control/mqs/principals', (_params, ctx) =>
-        reply({ principals: resolvedPlane.listPrincipals(ctx.tenant) }),
-      );
-      host.add('POST', '/control/mqs/principals', (_params, ctx) =>
-        reply({ principals: resolvedPlane.addPrincipal(ctx.tenant, ctx.body) }),
-      );
+      host.add('GET', '/v1/projects/:project/subscriptions', (params, ctx) => {
+        const project = params['project']!;
+        const actor = actorOf(ctx);
+        const visible = resolvedPlane.listSubscriptions(ctx.tenant, project).filter(
+          (view) =>
+            governance.enforce(ctx.tenant, {
+              principal: actor,
+              operation: 'mqs.subscription:describe',
+              resourceId: subscriptionResourceId(project, view.topic, view.id),
+              resourceType: MQS_SUBSCRIPTION_TYPE,
+            }).allowed,
+        );
+        return reply({ subscriptions: visible });
+      });
+      host.add('GET', '/v1/projects/:project/subscriptions/:id', (params, ctx) => {
+        const project = params['project']!;
+        const id = params['id']!;
+        guardSubscription(ctx, project, id, 'mqs.subscription:describe');
+        return reply(resolvedPlane.getSubscription(ctx.tenant, project, id));
+      });
+      host.add('PATCH', '/v1/projects/:project/subscriptions/:id', (params, ctx) => {
+        const project = params['project']!;
+        const id = params['id']!;
+        guardSubscription(ctx, project, id, 'mqs.subscription:filter');
+        return reply(resolvedPlane.updateSubscription(ctx.tenant, project, id, ctx.body));
+      });
+      host.add('DELETE', '/v1/projects/:project/subscriptions/:id', (params, ctx) => {
+        const project = params['project']!;
+        const id = params['id']!;
+        guardSubscription(ctx, project, id, 'mqs.subscription:delete');
+        return reply(resolvedPlane.deleteSubscription(ctx.tenant, project, id));
+      });
+      host.add('POST', '/v1/projects/:project/snapshots/:name', (params, ctx) => {
+        const project = params['project']!;
+        guardSubscription(ctx, project, bodyString(ctx.body, 'subscription'), 'mqs.subscription:snapshot');
+        return reply(resolvedPlane.createSnapshot(ctx.tenant, project, params['name']!, ctx.body));
+      });
+      host.add('GET', '/control/mqs/quotas', (_params, ctx) => {
+        requireSuperAdmin(ctx);
+        return reply(resolvedPlane.getPolicy(ctx.tenant));
+      });
+      host.add('PUT', '/control/mqs/quotas', (_params, ctx) => {
+        requireSuperAdmin(ctx);
+        return reply(resolvedPlane.setPolicy(ctx.tenant, ctx.body));
+      });
+      host.add('GET', '/control/mqs/policies', (_params, ctx) => {
+        requireSuperAdmin(ctx);
+        return reply({ policy: governance.policy(ctx.tenant), algorithms: MQS_ALGORITHMS });
+      });
+      host.add('PUT', '/control/mqs/policies', (_params, ctx) => {
+        requireSuperAdmin(ctx);
+        const declared = governance.setPolicy(ctx.tenant, ctx.body);
+        return reply({ declared: true, policyId: declared.policy.id, digest: declared.digest });
+      });
+      host.add('GET', '/control/mqs/principals', (_params, ctx) => {
+        requireSuperAdmin(ctx);
+        return reply({ superAdmins: [...governance.superAdmins(ctx.tenant)], logMaterialized: true });
+      });
+      host.add('POST', '/control/mqs/principals', (_params, ctx) => {
+        requireSuperAdmin(ctx);
+        return reply({ declared: true, superAdmins: governance.setSuperAdmin(ctx.tenant, ctx.body) });
+      });
+      host.add('GET', '/control/mqs/resources', (_params, ctx) => {
+        requireSuperAdmin(ctx);
+        const resources = governance.resources(ctx.tenant);
+        return reply({ resources, total: resources.length });
+      });
+      host.add('POST', '/control/mqs/resources', (_params, ctx) => {
+        requireSuperAdmin(ctx);
+        return reply({ declared: true, resource: governance.registerResource(ctx.tenant, ctx.body) }, 201);
+      });
+      host.add('DELETE', '/control/mqs/resources/:id', (params, ctx) => {
+        requireSuperAdmin(ctx);
+        return reply({ removed: governance.unregisterResource(ctx.tenant, params['id']!) });
+      });
+      host.add('GET', '/control/mqs/bindings', (_params, ctx) => {
+        requireSuperAdmin(ctx);
+        const bindings = governance.bindings(ctx.tenant);
+        return reply({ bindings, total: bindings.length });
+      });
+      host.add('POST', '/control/mqs/bindings', (_params, ctx) => {
+        requireSuperAdmin(ctx);
+        return reply(governance.bindOperations(ctx.tenant, ctx.body), 201);
+      });
+      host.add('GET', '/control/mqs/decisions', (_params, ctx) => {
+        requireSuperAdmin(ctx);
+        const chain = governance.auditChainValid(ctx.tenant);
+        const entries = governance.decisions(ctx.tenant).slice(-DECISIONS_PAGE);
+        return reply({
+          chainValid: chain.valid,
+          length: chain.length,
+          headDigest: chain.headDigest,
+          entries,
+          ...(ctx.url?.searchParams.get('replay') === '1' ? { replayValid: chain.valid } : {}),
+        });
+      });
+      host.add('POST', '/control/mqs/validate', (_params, ctx) => {
+        requireSuperAdmin(ctx);
+        return reply(governance.validate(ctx.body));
+      });
+      host.add('GET', '/control/mqs/summary', (_params, ctx) => {
+        requireSuperAdmin(ctx);
+        return reply(governance.summary(ctx.tenant));
+      });
       host.add('POST', '/', (_params, ctx) => {
         const target = readHeader(ctx.headers, 'x-amz-target');
         let protocol: SqsProtocol = typeof target === 'string' && target.length > 0 ? 'json' : 'query';
@@ -156,7 +347,13 @@ export function createMqsGateway(
           protocol = inbound.protocol;
           requestId = inbound.requestId;
           const requestHost = readHeader(ctx.headers, 'host') ?? 'localhost';
-          const result = resolvedSqs.dispatch(ctx.tenant, requestHost, inbound.action, inbound.params);
+          const result = resolvedSqs.dispatch(
+            ctx.tenant,
+            requestHost,
+            inbound.action,
+            inbound.params,
+            actorOf(ctx),
+          );
           const wire =
             inbound.protocol === 'json'
               ? encodeJsonReply(result, inbound.requestId)

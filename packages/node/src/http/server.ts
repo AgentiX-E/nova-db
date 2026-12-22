@@ -29,6 +29,7 @@ import {
   ServiceFederationClient,
   queryWithServiceFederation,
 } from '../service/federation.ts';
+import { createMqsAuthzPrimitives } from '../mqs-authz.ts';
 import { Router } from './router.ts';
 import {
   createWorkbenchGateway,
@@ -371,7 +372,7 @@ async function readBody(req: IncomingMessage, maxBytes: number): Promise<unknown
 
 function resolvePrincipal(config: UserConfig, headers: IncomingMessage['headers']): string {
   if (config.auth.mode === 'none') {
-    const principal = headerValue(headers['x-nova-principal']);
+    const principal = headerValue(headers['x-novadb-principal']) ?? headerValue(headers['x-nova-principal']);
     if (principal === undefined) return 'root@platform';
     if (!PRINCIPAL_PATTERN.test(principal)) {
       throw new NovaError('E_VALIDATION_FAILED', 'X-Nova-Principal is malformed');
@@ -583,7 +584,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const awsGateway = config.extensions.aws ? createAwsGateway() : null;
   const gcpGateway = config.extensions.gcp ? createGcpGateway() : null;
   const mqsGateway = config.extensions.mqs
-    ? createMqsGateway(undefined, undefined, { statePath: join(config.dataDir, MQS_STATE_FILENAME) })
+    ? createMqsGateway(undefined, undefined, {
+        statePath: join(config.dataDir, MQS_STATE_FILENAME),
+        authorization: createMqsAuthzPrimitives(),
+      })
     : null;
   const mqsKafka =
     mqsGateway !== null && config.mqs.kafka.enabled
@@ -594,6 +598,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           requireSasl: config.mqs.kafka.requireSasl,
           users: config.mqs.kafka.users,
           tls: config.mqs.kafka.tls,
+          governance: mqsGateway.governance,
         })
       : null;
   const virtualizationGateway = config.extensions.virtualization ? createVirtualizationGateway() : null;

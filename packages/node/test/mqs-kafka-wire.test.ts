@@ -591,6 +591,25 @@ test('mqs kafka wire and mtls project onto the shared queue log', async () => {
       assert.equal(meta.brokerPort, tlsPort);
       assert.equal(meta.errorCode, 0);
 
+      const denied = parseProduce(
+        await secure.client.request(0, 2, produceBody('orders', ['from-tls-denied'])),
+        2,
+      );
+      assert.equal(denied[0]!.errorCode, 29);
+      assert.equal(denied[0]!.baseOffset, -1);
+
+      const bound = await postJson(base, '/control/mqs/bindings', {
+        items: [
+          {
+            roleId: 'producer',
+            resourceId: 'mqs.queue:default:orders',
+            operationSet: ['mqs.queue:send'],
+          },
+        ],
+      });
+      assert.equal(bound.status, 201);
+      assert.deepEqual(bound.body['results'], { code: 'OK', materialized: 1 });
+
       const produced = parseProduce(
         await secure.client.request(0, 2, produceBody('orders', ['from-tls'])),
         2,
