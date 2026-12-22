@@ -1,16 +1,35 @@
 /**
- * SQS-compatible message plane for the MQS extension.
+ * SQS-compatible action plane for the MQS extension.
  *
- * One queue is a committed message log with competing consumers: a received
- * message becomes invisible until its receipt handle is deleted or its
- * visibility deadline passes, and a delayed message becomes visible only after
- * its delay elapses. FIFO queues require a message group and fold duplicate
- * senders within the five minute deduplication window. Every action rejects
- * malformed input before touching queue state and names its AWS error code so
- * official SDKs surface the same exception class.
+ * One queue is a committed message log whose default subscription serves
+ * competing SQS consumers: a received message becomes invisible until its
+ * receipt handle is deleted or its visibility deadline passes, and a delayed
+ * message becomes visible only after its delay elapses. FIFO queues require a
+ * message group and fold duplicate senders within the five minute
+ * deduplication window. Every action rejects malformed input before touching
+ * queue state and names its AWS error code so official SDKs surface the same
+ * exception class.
  */
 
 import { createHash } from 'node:crypto';
+import type {
+  MqsLeaseHit,
+  MqsMessageAttributes,
+  MqsMessageState,
+  MqsQueueState,
+  MqsSeekTarget,
+  MqsStore,
+  MqsSubscriptionState,
+} from './store.ts';
+import {
+  DEFAULT_QUEUE_ATTRIBUTES,
+  DEFAULT_SUBSCRIPTION_ID,
+  MQS_STATE_FILENAME,
+  createMqsStore,
+} from './store.ts';
+
+export { DEFAULT_QUEUE_ATTRIBUTES, DEFAULT_SUBSCRIPTION_ID, MQS_STATE_FILENAME };
+export type { MqsMessageAttributes };
 
 export class SqsActionError extends Error {
   readonly code: string;
@@ -24,59 +43,21 @@ export class SqsActionError extends Error {
   }
 }
 
-export type SqsMessageAttributes = Readonly<Record<string, Readonly<Record<string, string>>>>;
-
-interface StoredMessage {
-  readonly seq: number;
-  readonly messageId: string;
-  readonly body: string;
-  readonly md5Body: string;
-  readonly messageAttributes: SqsMessageAttributes | undefined;
-  readonly md5MessageAttributes: string | undefined;
-  readonly systemAttributes: SqsMessageAttributes | undefined;
-  readonly sentAtMs: number;
-  readonly visibleAtMs: number;
-  readonly groupId: string | undefined;
-  readonly dedupId: string | undefined;
-  readonly sequenceNumber: string | undefined;
-  receiveCount: number;
-  firstReceivedAtMs: number;
-  visibilityDeadlineMs: number;
-  receiptHandle: string | undefined;
-}
-
-interface QueueState {
-  readonly tenant: string;
-  readonly name: string;
-  readonly fifo: boolean;
-  readonly createdAtMs: number;
-  modifiedAtMs: number;
-  readonly attributes: Map<string, string>;
-  readonly tags: Map<string, string>;
-  readonly messages: Map<number, StoredMessage>;
-  readonly dedup: Map<string, { readonly seq: number; readonly atMs: number }>;
-  nextSeq: number;
-  lastPurgeAtMs: number | null;
-}
+export type SqsMessageAttributes = MqsMessageAttributes;
 
 export interface SqsPlaneOptions {
   readonly now?: () => number;
+  readonly statePath?: string;
+  readonly store?: MqsStore;
 }
 
 export interface SqsPlane {
   dispatch(tenant: string, host: string, action: string, params: Readonly<Record<string, unknown>>): unknown;
 }
 
+const DEFAULT_PROJECT = 'default';
 const QUEUE_NAME_PATTERN = /^[A-Za-z0-9_-]{1,76}(?:\.fifo)?$/;
 const BATCH_ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
-const DEFAULT_QUEUE_ATTRIBUTES: Readonly<Record<string, string>> = Object.freeze({
-  VisibilityTimeout: '30',
-  DelaySeconds: '0',
-  MaximumMessageSize: '262144',
-  MessageRetentionPeriod: '604800',
-  ReceiveMessageWaitTimeSeconds: '0',
-  ContentBasedDeduplication: 'false',
-});
 const NUMERIC_ATTRIBUTE_BOUNDS: Readonly<Record<string, readonly [number, number]>> = Object.freeze({
   VisibilityTimeout: [0, 43200],
   DelaySeconds: [0, 900],
@@ -276,22 +257,18 @@ export function validateQueueName(raw: unknown): string {
 }
 
 export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
-  const now = options.now ?? ((): number => Date.now());
-  const queuesByTenant = new Map<string, Map<string, QueueState>>();
-
-  const tenantQueues = (tenant: string): Map<string, QueueState> => {
-    let queues = queuesByTenant.get(tenant);
-    if (queues === undefined) {
-      queues = new Map<string, QueueState>();
-      queuesByTenant.set(tenant, queues);
-    }
-    return queues;
-  };
+  const store =
+    options.store ??
+    createMqsStore({
+      ...(options.now === undefined ? {} : { now: options.now }),
+      ...(options.statePath === undefined ? {} : { statePath: options.statePath }),
+    });
+  const now = (): number => store.now();
 
   const queueUrl = (host: string, tenant: string, name: string): string =>
     `http://${host}/mqs/${encodeURIComponent(tenant)}/${encodeURIComponent(name)}`;
 
-  const resolveQueue = (tenant: string, raw: unknown): QueueState => {
+  const resolveQueue = (tenant: string, raw: unknown): MqsQueueState => {
     if (typeof raw !== 'string' || raw.length === 0) {
       fail('MissingParameter', 'The request must contain the parameter QueueUrl.');
     }
@@ -308,34 +285,45 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         fail('InvalidAddress', 'QueueUrl is not a valid queue address.');
       }
     }
-    const queue = tenantQueues(tenant).get(name);
+    const queue = store.queue(tenant, DEFAULT_PROJECT, name);
     if (queue === undefined) {
       fail('QueueDoesNotExist', `The specified queue ${name} does not exist for this tenant.`);
     }
     return queue;
   };
 
-  const retentionMs = (queue: QueueState): number =>
+  const retentionMs = (queue: MqsQueueState): number =>
     Number(queue.attributes.get('MessageRetentionPeriod')) * 1000;
 
-  const pruneExpired = (queue: QueueState, timestamp: number): void => {
+  const pruneExpired = (queue: MqsQueueState, timestamp: number): void => {
     const limit = timestamp - retentionMs(queue);
     for (const [seq, message] of queue.messages) {
       if (message.sentAtMs <= limit) queue.messages.delete(seq);
     }
   };
 
-  const visibleNow = (message: StoredMessage, timestamp: number): boolean =>
-    message.visibleAtMs <= timestamp && message.visibilityDeadlineMs <= timestamp;
+  const ackedByDefault = (queue: MqsQueueState, seq: number): boolean => {
+    const sub = store.defaultSubscription(queue);
+    return seq <= sub.watermark || sub.acked.has(seq);
+  };
 
-  const attributeSnapshot = (queue: QueueState, timestamp: number): Record<string, string> => {
+  const attributeSnapshot = (queue: MqsQueueState, timestamp: number): Record<string, string> => {
+    const sub = store.defaultSubscription(queue);
     let visible = 0;
     let notVisible = 0;
     let delayed = 0;
     for (const message of queue.messages.values()) {
-      if (message.visibleAtMs > timestamp) delayed += 1;
-      else if (message.visibilityDeadlineMs > timestamp) notVisible += 1;
-      else visible += 1;
+      if (message.visibleAtMs > timestamp) {
+        delayed += 1;
+        continue;
+      }
+      const lease = sub.leases.get(message.seq);
+      if (lease !== undefined && lease.deadlineMs > timestamp) {
+        notVisible += 1;
+        continue;
+      }
+      if (ackedByDefault(queue, message.seq)) continue;
+      visible += 1;
     }
     return {
       ...Object.fromEntries(queue.attributes),
@@ -348,20 +336,7 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
     };
   };
 
-  const signatureFor = (queue: QueueState, message: StoredMessage, attempt: number, deadline: number): string =>
-    `${queue.name}:${message.seq}:${attempt}:${sha256Hex(`${queue.tenant}|${queue.name}|${message.seq}|${attempt}|${deadline}`).slice(0, 24)}`;
-
-  const findByHandle = (queue: QueueState, rawHandle: unknown): StoredMessage => {
-    if (typeof rawHandle !== 'string' || rawHandle.length === 0) {
-      fail('MissingParameter', 'The request must contain the parameter ReceiptHandle.');
-    }
-    for (const message of queue.messages.values()) {
-      if (message.receiptHandle === rawHandle) return message;
-    }
-    fail('ReceiptHandleIsInvalid', 'The input receipt handle is invalid.');
-  };
-
-  const enqueue = (queue: QueueState, params: Readonly<Record<string, unknown>>, timestamp: number): Record<string, unknown> => {
+  const enqueue = (queue: MqsQueueState, params: Readonly<Record<string, unknown>>, timestamp: number): Record<string, unknown> => {
     const bodyRaw = params['MessageBody'];
     if (typeof bodyRaw !== 'string' || bodyRaw.length === 0) {
       fail('MissingParameter', 'The request must contain the parameter MessageBody.');
@@ -384,7 +359,7 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         const prior = queue.dedup.get(dedupId);
         if (prior !== undefined && timestamp - prior.atMs < DEDUP_WINDOW_MS) {
           const existing = queue.messages.get(prior.seq);
-          if (existing !== undefined) {
+          if (existing !== undefined && !ackedByDefault(queue, existing.seq)) {
             return {
               MD5OfMessageBody: existing.md5Body,
               MessageId: existing.messageId,
@@ -402,7 +377,7 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
     }
     const seq = queue.nextSeq;
     queue.nextSeq += 1;
-    const message: StoredMessage = {
+    const message: MqsMessageState = {
       seq,
       messageId: `msg-${queue.tenant}-${queue.name}-${seq}`,
       body: bodyRaw,
@@ -416,10 +391,6 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
       groupId,
       dedupId,
       sequenceNumber: queue.fifo ? String(seq).padStart(20, '0') : undefined,
-      receiveCount: 0,
-      firstReceivedAtMs: 0,
-      visibilityDeadlineMs: 0,
-      receiptHandle: undefined,
     };
     queue.messages.set(seq, message);
     queue.modifiedAtMs = timestamp;
@@ -436,35 +407,31 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
     };
   };
 
-  const receive = (queue: QueueState, params: Readonly<Record<string, unknown>>, timestamp: number): unknown[] => {
-    pruneExpired(queue, timestamp);
-    const maxMessages =
-      optionalInteger(params, 'MaxNumberOfMessages', 1, 10) ?? 1;
+  const receive = (
+    queue: MqsQueueState,
+    sub: MqsSubscriptionState,
+    params: Readonly<Record<string, unknown>>,
+    timestamp: number,
+  ): unknown[] => {
+    const maxMessages = optionalInteger(params, 'MaxNumberOfMessages', 1, 10) ?? 1;
     optionalInteger(params, 'WaitTimeSeconds', 0, 20);
     const overrideVisibility = optionalInteger(params, 'VisibilityTimeout', 0, 43200);
     const visibility = overrideVisibility ?? Number(queue.attributes.get('VisibilityTimeout'));
-    const selected: StoredMessage[] = [];
-    for (const message of [...queue.messages.values()].sort((left, right) => left.seq - right.seq)) {
-      if (selected.length >= maxMessages) break;
-      if (!visibleNow(message, timestamp)) continue;
-      message.receiveCount += 1;
-      if (message.firstReceivedAtMs === 0) message.firstReceivedAtMs = timestamp;
-      message.visibilityDeadlineMs = timestamp + visibility * 1000;
-      message.receiptHandle = signatureFor(queue, message, message.receiveCount, message.visibilityDeadlineMs);
-      selected.push(message);
-    }
+    const selected = store.visibleFor(queue, sub, timestamp).slice(0, maxMessages);
     return selected.map((message) => {
+      const delivery = store.deliver(queue, sub, message, visibility, timestamp);
+      const firstReceived = sub.firstReceivedAt.get(message.seq)!;
       const attributes: Record<string, string> = {
-        ApproximateReceiveCount: String(message.receiveCount),
+        ApproximateReceiveCount: String(delivery.attempt),
         SentTimestamp: String(message.sentAtMs),
-        ApproximateFirstReceiveTimestamp: String(message.firstReceivedAtMs),
+        ApproximateFirstReceiveTimestamp: String(firstReceived),
       };
       if (message.groupId !== undefined) attributes['MessageGroupId'] = message.groupId;
       if (message.dedupId !== undefined) attributes['MessageDeduplicationId'] = message.dedupId;
       if (message.sequenceNumber !== undefined) attributes['SequenceNumber'] = message.sequenceNumber;
       return {
         MessageId: message.messageId,
-        ReceiptHandle: message.receiptHandle,
+        ReceiptHandle: delivery.handle,
         MD5OfBody: message.md5Body,
         Body: message.body,
         Attributes: attributes,
@@ -476,8 +443,20 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
     });
   };
 
-  const setVisibility = (queue: QueueState, rawHandle: unknown, rawTimeout: unknown, timestamp: number): void => {
-    const message = findByHandle(queue, rawHandle);
+  const locateHandle = (queue: MqsQueueState, rawHandle: unknown): MqsLeaseHit => {
+    if (typeof rawHandle !== 'string' || rawHandle.length === 0) {
+      fail('MissingParameter', 'The request must contain the parameter ReceiptHandle.');
+    }
+    const sub = store.defaultSubscription(queue);
+    const hit = store.findLease(queue, sub, rawHandle);
+    if (hit === undefined) {
+      fail('ReceiptHandleIsInvalid', 'The input receipt handle is invalid.');
+    }
+    return hit;
+  };
+
+  const setVisibility = (queue: MqsQueueState, rawHandle: unknown, rawTimeout: unknown, timestamp: number): void => {
+    const hit = locateHandle(queue, rawHandle);
     const parsed =
       typeof rawTimeout === 'number'
         ? rawTimeout
@@ -487,16 +466,32 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
     if (!Number.isInteger(parsed) || parsed < 0 || parsed > 43200) {
       fail('InvalidParameterValue', 'VisibilityTimeout must be an integer between 0 and 43200.');
     }
-    message.visibilityDeadlineMs = parsed === 0 ? 0 : timestamp + parsed * 1000;
-    if (parsed > 0) {
-      message.receiptHandle = signatureFor(queue, message, message.receiveCount, message.visibilityDeadlineMs);
-    }
+    store.renewLease(queue, store.defaultSubscription(queue), hit, parsed, timestamp);
   };
 
-  const deleteByHandle = (queue: QueueState, rawHandle: unknown): void => {
-    const message = findByHandle(queue, rawHandle);
-    queue.messages.delete(message.seq);
-    queue.modifiedAtMs = now();
+  const deleteByHandle = (queue: MqsQueueState, rawHandle: unknown, timestamp: number): void => {
+    const hit = locateHandle(queue, rawHandle);
+    store.ack(store.defaultSubscription(queue), hit.message.seq);
+    queue.modifiedAtMs = timestamp;
+  };
+
+  const seekTarget = (tenant: string, params: Readonly<Record<string, unknown>>): MqsSeekTarget => {
+    const provided = Number(params['Offset'] !== undefined) + Number(params['Time'] !== undefined) + Number(params['Snapshot'] !== undefined);
+    if (provided !== 1) {
+      fail('InvalidParameterValue', 'Seek requires exactly one of Offset, Time or Snapshot.');
+    }
+    if (params['Offset'] !== undefined) {
+      return { kind: 'offset', offset: optionalInteger(params, 'Offset', 0, Number.MAX_SAFE_INTEGER)! };
+    }
+    if (params['Time'] !== undefined) {
+      return { kind: 'time', timeMs: optionalInteger(params, 'Time', 0, Number.MAX_SAFE_INTEGER)! * 1000 };
+    }
+    const name = requireString(params, 'Snapshot');
+    const snapshot = store.snapshots(tenant, DEFAULT_PROJECT).get(name);
+    if (snapshot === undefined) {
+      fail('SNAPSHOT_NOT_FOUND', `The snapshot ${name} does not exist.`);
+    }
+    return { kind: 'snapshot', snapshot };
   };
 
   const listQueues = (
@@ -507,7 +502,11 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
     const prefix = optionalString(params, 'QueueNamePrefix') ?? '';
     const maxResults = optionalInteger(params, 'MaxResults', 1, 1000) ?? 100;
     const nextToken = optionalString(params, 'NextToken');
-    let names = [...tenantQueues(tenant).keys()].filter((name) => name.startsWith(prefix)).sort();
+    let names = store
+      .peekQueues(tenant, DEFAULT_PROJECT)
+      .map((queue) => queue.name)
+      .filter((name) => name.startsWith(prefix))
+      .sort();
     if (nextToken !== undefined) names = names.filter((name) => name > nextToken);
     const page = names.slice(0, maxResults);
     const last = page[page.length - 1];
@@ -516,6 +515,7 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
       ...(names.length > maxResults && last !== undefined ? { NextToken: last } : {}),
     };
   };
+
   const dispatchAction = (
     tenant: string,
     host: string,
@@ -529,7 +529,7 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         const requested = parseQueueAttributes(params['Attributes'], 'create');
         const tags = parseTags(params['Tags']);
         const fifo = name.endsWith('.fifo') || requested['FifoQueue'] === 'true';
-        const queues = tenantQueues(tenant);
+        const queues = store.queues(tenant, DEFAULT_PROJECT);
         const existing = queues.get(name);
         if (existing !== undefined) {
           for (const [key, value] of Object.entries(requested)) {
@@ -541,26 +541,14 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         }
         const attributes = new Map<string, string>(Object.entries(DEFAULT_QUEUE_ATTRIBUTES));
         for (const [key, value] of Object.entries(requested)) attributes.set(key, value);
-        attributes.set('FifoQueue', fifo ? 'true' : 'false');
-        const queue: QueueState = {
-          tenant,
-          name,
-          fifo,
-          createdAtMs: timestamp,
-          modifiedAtMs: timestamp,
-          attributes,
-          tags: new Map(Object.entries(tags)),
-          messages: new Map(),
-          dedup: new Map(),
-          nextSeq: 1,
-          lastPurgeAtMs: null,
-        };
-        queues.set(name, queue);
+        attributes.set('FifoQueue', String(fifo));
+        store.addQueue(tenant, DEFAULT_PROJECT, name, fifo, attributes, new Map(Object.entries(tags)), timestamp);
+        store.save();
         return { QueueUrl: queueUrl(host, tenant, name) };
       }
       case 'GetQueueUrl': {
         const name = validateQueueName(params['QueueName']);
-        if (!tenantQueues(tenant).has(name)) {
+        if (store.queue(tenant, DEFAULT_PROJECT, name) === undefined) {
           fail('QueueDoesNotExist', `The specified queue ${name} does not exist for this tenant.`);
         }
         return { QueueUrl: queueUrl(host, tenant, name) };
@@ -570,7 +558,8 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
       }
       case 'DeleteQueue': {
         const queue = resolveQueue(tenant, params['QueueUrl']);
-        tenantQueues(tenant).delete(queue.name);
+        store.removeQueue(queue);
+        store.save();
         return {};
       }
       case 'GetQueueAttributes': {
@@ -594,12 +583,22 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
           fail('InvalidAttributeName', 'At least one attribute must be supplied.');
         }
         for (const [key, value] of Object.entries(updates)) queue.attributes.set(key, value);
+        const defaultSub = store.defaultSubscription(queue);
+        if (updates['VisibilityTimeout'] !== undefined) {
+          defaultSub.ackDeadlineSeconds = Number(updates['VisibilityTimeout']);
+        }
+        if (updates['MessageRetentionPeriod'] !== undefined) {
+          defaultSub.retentionSeconds = Number(updates['MessageRetentionPeriod']);
+        }
         queue.modifiedAtMs = timestamp;
+        store.save();
         return {};
       }
       case 'SendMessage': {
         const queue = resolveQueue(tenant, params['QueueUrl']);
-        return enqueue(queue, params, timestamp);
+        const result = enqueue(queue, params, timestamp);
+        store.save();
+        return result;
       }
       case 'SendMessageBatch': {
         const queue = resolveQueue(tenant, params['QueueUrl']);
@@ -615,15 +614,20 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
             failed.push({ Id: id, SenderFault: true, Code: error.code, Message: error.message });
           }
         }
+        store.save();
         return { Successful: successful, Failed: failed };
       }
       case 'ReceiveMessage': {
         const queue = resolveQueue(tenant, params['QueueUrl']);
-        return { Messages: receive(queue, params, timestamp) };
+        pruneExpired(queue, timestamp);
+        const messages = receive(queue, store.defaultSubscription(queue), params, timestamp);
+        store.save();
+        return { Messages: messages };
       }
       case 'DeleteMessage': {
         const queue = resolveQueue(tenant, params['QueueUrl']);
-        deleteByHandle(queue, params['ReceiptHandle']);
+        deleteByHandle(queue, params['ReceiptHandle'], timestamp);
+        store.save();
         return {};
       }
       case 'DeleteMessageBatch': {
@@ -634,18 +638,20 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         for (const entry of entries) {
           const id = String(entry['Id']);
           try {
-            deleteByHandle(queue, entry['ReceiptHandle']);
+            deleteByHandle(queue, entry['ReceiptHandle'], timestamp);
             successful.push({ Id: id });
           } catch (error) {
             if (!(error instanceof SqsActionError)) throw error;
             failed.push({ Id: id, SenderFault: true, Code: error.code, Message: error.message });
           }
         }
+        store.save();
         return { Successful: successful, Failed: failed };
       }
       case 'ChangeMessageVisibility': {
         const queue = resolveQueue(tenant, params['QueueUrl']);
         setVisibility(queue, params['ReceiptHandle'], params['VisibilityTimeout'], timestamp);
+        store.save();
         return {};
       }
       case 'ChangeMessageVisibilityBatch': {
@@ -663,6 +669,7 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
             failed.push({ Id: id, SenderFault: true, Code: error.code, Message: error.message });
           }
         }
+        store.save();
         return { Successful: successful, Failed: failed };
       }
       case 'PurgeQueue': {
@@ -670,11 +677,20 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         if (queue.lastPurgeAtMs !== null && timestamp - queue.lastPurgeAtMs < PURGE_COOLDOWN_MS) {
           fail('PurgeQueueInProgress', 'A purge is already in progress for this queue.');
         }
-        queue.messages.clear();
-        queue.dedup.clear();
-        queue.lastPurgeAtMs = timestamp;
-        queue.modifiedAtMs = timestamp;
+        store.purge(queue, timestamp);
+        store.save();
         return {};
+      }
+      case 'Seek': {
+        const queue = resolveQueue(tenant, params['QueueUrl']);
+        pruneExpired(queue, timestamp);
+        const target = seekTarget(tenant, params);
+        const outcome = store.seek(queue, store.defaultSubscription(queue), target, timestamp);
+        if (outcome === null) {
+          fail('SEEK_BEYOND_RETENTION', 'The seek target is outside the message retention window.');
+        }
+        store.save();
+        return { SeekedTo: String(outcome.seekedTo), ReplayableAcked: String(outcome.replayableAcked) };
       }
       case 'TagQueue': {
         const queue = resolveQueue(tenant, params['QueueUrl']);
@@ -684,6 +700,7 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         if (merged.size > 50) fail('TagLimitExceeded', 'A queue may carry at most 50 tags.');
         queue.tags.clear();
         for (const [key, value] of merged) queue.tags.set(key, value);
+        store.save();
         return {};
       }
       case 'UntagQueue': {
@@ -696,6 +713,7 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
           if (key.length === 0 || key.length > 128) fail('InvalidParameterValue', 'Tag key length is invalid.');
           queue.tags.delete(key);
         }
+        store.save();
         return {};
       }
       case 'ListQueueTags': {

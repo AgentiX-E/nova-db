@@ -531,14 +531,17 @@ node HTTP composition root only when their capability switch is enabled:
   (`default`, `environment`, `service-account`, `metadata`), refuses embedded private keys or
   client secrets with `422 E_GCP_BAD_CREDENTIALS`, and lists `pubsub`, `bigquery` and `gcs`
   connectors with their direction capabilities.
-- **MQS (`packages/extensions/mqs`, `@agentix-e/novadb-extension-mqs`).** Keeps an in-memory
-  tenant/project plane for topics, subscriptions, snapshots, quotas and superseded principal
-  lists behind twelve management routes under `/v1/projects/{project}/...` and
-  `/control/mqs/...`; names, numeric bounds, patch whitelists, quota caps and
-  duplicate/conflict/not-found cases raise catalogued `E_MQS_*`/`E_RESOURCE_*` errors
-  (`409`/`404`/`422`). Since D-N8q the package also exposes an AWS SQS-compatible protocol
-  entry on `POST /` (AWS JSON 1.0 and Query/XML encodings over one in-memory queue plane,
-  described in section 3.13).
+- **MQS (`packages/extensions/mqs`, `@agentix-e/novadb-extension-mqs`).** Keeps a shared
+  tenant/project queue store for topics, named subscriptions, snapshots, quotas and
+  superseded principal lists behind twelve management routes under
+  `/v1/projects/{project}/...` and `/control/mqs/...`; names, numeric bounds, patch
+  whitelists, quota caps and duplicate/conflict/not-found cases raise catalogued
+  `E_MQS_*`/`E_RESOURCE_*` errors (`409`/`404`/`422`). Since D-N8q the package also exposes
+  an AWS SQS-compatible protocol entry on `POST /` (AWS JSON 1.0 and Query/XML encodings);
+  since D-N8r both faces share one queue log with filter-bearing named subscriptions,
+  independent watermarks and leases, `:pull`/`:acknowledge`/`:modifyAckDeadline`/`:seek`
+  custom methods, an SQS `Seek` action and atomic `mqs-state.json` persistence (section
+  3.13).
 - **Virtualization (`packages/virtualization`, `@agentix-e/novadb-virtualization`).**
   Provides a deterministic connector registry accepting the built-in kinds
   (`novadb`, `postgres`, `mysql`, `duckdb`, `trino`, `aws-s3`, `gcp-gcs`) and `x-*`
@@ -620,7 +623,7 @@ and the condition-language authorization layer are not yet emitted; snapshots ar
 committed ontology records only, so catalog/binding/vocabulary commit artifacts, ABox
 generation from table rows and `ontology.mapping.sync` scanning remain open.
 
-### 3.13 SQS-compatible MQS protocol surface (D-N8q)
+### 3.13 MQS shared queue store, subscriptions and SQS protocol surface (D-N8q, D-N8r)
 
 `packages/extensions/mqs/src/wire.ts` encodes and decodes the two AWS SQS wire protocols
 and `sqs.ts` owns the queue plane; the MQS gateway registers a single `POST /` route that
@@ -663,10 +666,37 @@ maps to the native SQS error code (unknown action `InvalidAction`, missing queue
 handle `ReceiptHandleIsInvalid`, oversize body `MessageTooLong`, and the remaining
 validation codes) and unexpected failures become `InternalError` with HTTP 500.
 
-Honest limits: the queue plane is not persisted to the WAL and has no CDC yet;
-`WaitTimeSeconds` is validated but receives do not long-poll; the root route and `/mqs/*`
-queue URLs have no `dataPlaneOperation` mapping or governance bindings; the Kafka binary
-wire and the Pub/Sub subscription-control REST surface remain future work.
+Since D-N8r the queue log is shared with the Pub/Sub management plane through
+`store.ts`, which scopes state by tenant and project and can persist it atomically to
+`mqs-state.json` in the node data directory (temp file plus rename, restored on startup):
+
+- **Named subscriptions.** A subscription compiled from `attributes.<name>=<value>`
+  clauses joined by `&&` (values quoted or bare) carries its own watermark, acknowledged
+  set, per-message leases (attempt, deadline, handle), first-receive timestamps and
+  retention limit. Every matching subscription receives the same message log
+  independently; messages that fail a subscription filter are auto-acknowledged, and a
+  watermark advances only across contiguous acknowledgements. `:pull` returns up to
+  `maxMessages` (1-100) visible messages with receive counts and attributes, `:acknowledge`
+  accepts only active leases, and `:modifyAckDeadline` sets a 0-600 second deadline
+  (zero redelivers immediately with a new handle).
+- **Seek and snapshots.** `:seek` accepts exactly one of `offset`, `time` (seconds) or a
+  snapshot belonging to the subscription, prunes expired messages first and reports
+  `seekedTo` plus `replayableAcked`; targets beyond retention answer `422
+  E_MQS_SEEK_BEYOND_RETENTION` and unknown or foreign snapshots answer `404
+  E_MQS_SNAPSHOT_NOT_FOUND`. The SQS entry adds the matching `Seek` action (`Offset`,
+  `Time` or `Snapshot`, returning `SeekedTo` and `ReplayableAcked` as strings) and keeps
+  FIFO deduplication active only while the original message has not been acknowledged by
+  the default subscription.
+- **Persistence.** Every mutating SQS action and subscription control method calls
+  `save()`, which writes a versioned JSON document (queues, subscriptions with filters,
+  messages, leases, snapshots) through a temporary file and atomic rename; a restarted
+  node rebuilds the store from that file and recompiles filters. The composition root
+  passes `statePath: <dataDir>/mqs-state.json` to `createMqsGateway`.
+
+Honest limits: the queue plane is not integrated with the commit-chain WAL and has no CDC
+yet; `WaitTimeSeconds` is validated but receives do not long-poll; the root route and
+`/mqs/*` queue URLs have no `dataPlaneOperation` mapping or governance bindings; the Kafka
+binary wire and the `AddPermission`/`RemovePermission` actions remain future work.
 
 ## 4. Data model
 

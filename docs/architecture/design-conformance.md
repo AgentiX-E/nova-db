@@ -753,6 +753,61 @@ document faces over committed ontology records, with an `ontology` startup block
   `dataPlaneOperation` authorization like the other new extension slices, and Kafka wire
   plus Pub/Sub subscription-control REST are still open.
 
+## D-N8r corrections (MQS shared queue store, named subscriptions, seek and persistence)
+
+- **Modules.** New `packages/extensions/mqs/src/store.ts` owns the shared tenant/project
+  queue store (queues, named subscriptions, messages, leases, snapshots, versioned JSON
+  persistence) and `filter.ts` compiles `attributes.<name>=<value>` filters joined by
+  `&&`; `plane.ts` is rewritten to manage subscriptions, snapshots, seek, pull,
+  acknowledge and deadline changes over that store, `sqs.ts` moves its queue log onto the
+  same store and adds the `Seek` action, and `gateway.ts` dispatches the
+  `:seek`/`:pull`/`:acknowledge`/`:modifyAckDeadline` custom methods by path suffix on the
+  existing subscription route (no new route). `errors.ts` adds
+  `E_MQS_SEEK_BEYOND_RETENTION` (422) and `E_MQS_SNAPSHOT_NOT_FOUND` (404), mirrored in
+  `packages/node/src/errors.ts`; `packages/node/src/http/server.ts` passes
+  `statePath: join(config.dataDir, MQS_STATE_FILENAME)` to `createMqsGateway`.
+- **Subscription semantics.** A named subscription compiles its filter, starts its
+  watermark at the queue tail, and keeps independent acknowledged sets, leases (attempt,
+  deadline, handle), first-receive timestamps and retention. `visibleFor` excludes
+  acknowledged, delayed, retained-out, leased and filtered-out messages, auto-acknowledging
+  filter misses; contiguous acknowledgements advance the watermark; delivery handles bind
+  tenant, project, queue, subscription, sequence, attempt and deadline. Seek accepts one of
+  offset, time (seconds) or snapshot, prunes expired messages first and returns
+  `seekedTo`/`replayableAcked`; out-of-retention targets raise
+  `E_MQS_SEEK_BEYOND_RETENTION` and foreign or unknown snapshots raise
+  `E_MQS_SNAPSHOT_NOT_FOUND`. Purge resets messages, dedup, per-subscription acked sets,
+  leases and attempts and moves watermarks to the new tail.
+- **Persistence.** `save()` serializes a version-1 document (queues, subscriptions with
+  filters and watermarks, messages, leases, snapshots with acknowledged sequences) through
+  `<statePath>.tmp` plus rename; construction restores it when the file exists and
+  recompiles filters. The SQS plane shares the store with the default plane, so a single
+  restart resumes both SQS visibility state and Pub/Sub subscriptions.
+- **Defects found while implementing.** `store.ack` originally added the sequence to the
+  acknowledged set without deleting its lease, so a deleted receipt handle still matched
+  `findLease` and a repeated delete raised `ReceiptHandleIsInvalid` instead of succeeding;
+  `ack` now deletes the lease. The two new extension error codes were not registered in
+  the node error catalogue, so the node `NovaError[Symbol.hasInstance]` shape check
+  rejected them and the HTTP layer answered `500 E_INTERNAL`; both codes are now in
+  `NovaErrorCode` and `CATALOG`. Test-fixture corrections: `Seek.Time` is expressed in
+  seconds (the implementation multiplies by 1000), an immediate redelivery after
+  `modifyAckDeadline(0)` issues a new handle because the attempt increments, and a
+  restart test had to assert visibility counts before expecting the still-leased message
+  to be hidden.
+- **Evidence.** New `packages/extensions/mqs/test/subscriptions.test.ts` (6 tests:
+  filter compiler grammar and matching, store scopes and persistence, plane validation
+  matrix, independent fan-out/leases/seek/snapshots, SQS seek/retention/out-of-order dedup,
+  gateway suffix dispatch) and `packages/node/test/mqs-subscriptions-http.test.ts` (2 real
+  HTTP tests: Pub/Sub and SQS sharing one queue log with independent fan-out, snapshots
+  and seek, and full queue/subscription/snapshot/lease survival across a server restart).
+  Verified by 512 real tests, 111 source files at or above 95 percent in all four
+  dimensions (98 at 100 percent; all eight MQS sources at 100 percent), lint clean across
+  219 modules, the layout gate (11 documented packages, 0 known deviations) and the
+  documentation gate. Cost is CNY 0.
+- **Honest gaps.** Queue state is still not integrated with the commit-chain WAL and has no
+  CDC; `WaitTimeSeconds` does not long-poll; `/` and `/mqs/*` remain outside
+  `dataPlaneOperation` authorization; Kafka wire and `AddPermission`/`RemovePermission`
+  remain open.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -795,9 +850,10 @@ document faces over committed ontology records, with an `ontology` startup block
 6. **P1 remaining protocol surfaces.** Cross-group atomic coordinator, OWL 2 DL offline
    classification and frozen entailment sets, remaining PostgreSQL wire features and the
    remaining extension surfaces listed in the README status table are still open; the
-   cluster engine HTTP routes were completed by D-N8i and D-N8j, and the SQS-compatible MQS
-   protocol surface is covered by D-N8q (Kafka wire, Pub/Sub subscription REST, queue
-   persistence/CDC and governance bindings remain open).
+   cluster engine HTTP routes were completed by D-N8i and D-N8j, the SQS-compatible MQS
+   protocol surface by D-N8q, and the shared queue store, Pub/Sub subscription control REST,
+   seek and snapshot persistence by D-N8r (Kafka wire, `AddPermission`/`RemovePermission`,
+   long polling, WAL integration/CDC and governance bindings remain open).
 
 ## Rules for future iterations
 

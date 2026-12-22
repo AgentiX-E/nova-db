@@ -2,6 +2,7 @@ import type { MqsPlane } from './plane.ts';
 import { createMqsPlane } from './plane.ts';
 import type { SqsPlane } from './sqs.ts';
 import { SqsActionError, createSqsPlane } from './sqs.ts';
+import { createMqsStore } from './store.ts';
 import type { HeaderBag, SqsProtocol, SqsWireReply } from './wire.ts';
 import {
   SqsWireError,
@@ -43,12 +44,32 @@ export interface MqsGatewayHost {
   lsn(): number;
 }
 
+export interface MqsGatewayOptions {
+  readonly now?: () => number;
+  readonly statePath?: string;
+}
+
 export interface MqsGateway {
   readonly capability: 'mqs';
   readonly plane: MqsPlane;
   readonly sqs: SqsPlane;
   register(host: MqsGatewayHost): void;
 }
+
+type SubscriptionAction = (
+  plane: MqsPlane,
+  tenant: string,
+  project: string,
+  id: string,
+  body: unknown,
+) => unknown;
+
+const SUBSCRIPTION_ACTIONS: Readonly<Record<string, SubscriptionAction>> = Object.freeze({
+  ':seek': (plane, tenant, project, id, body) => plane.seekSubscription(tenant, project, id, body),
+  ':pull': (plane, tenant, project, id, body) => plane.pullSubscription(tenant, project, id, body),
+  ':acknowledge': (plane, tenant, project, id, body) => plane.acknowledgeSubscription(tenant, project, id, body),
+  ':modifyAckDeadline': (plane, tenant, project, id, body) => plane.modifyAckDeadline(tenant, project, id, body),
+});
 
 function rawReply(reply: SqsWireReply, applied: number): MqsHttpReply {
   return {
@@ -70,45 +91,59 @@ function toWireError(error: unknown): SqsWireError {
 }
 
 export function createMqsGateway(
-  plane: MqsPlane = createMqsPlane(),
-  sqs: SqsPlane = createSqsPlane(),
+  plane?: MqsPlane,
+  sqs?: SqsPlane,
+  options: MqsGatewayOptions = {},
 ): MqsGateway {
+  const store = createMqsStore(options);
+  const resolvedPlane = plane ?? createMqsPlane(store);
+  const resolvedSqs = sqs ?? createSqsPlane({ store });
   return {
     capability: 'mqs',
-    plane,
-    sqs,
+    plane: resolvedPlane,
+    sqs: resolvedSqs,
     register(host: MqsGatewayHost): void {
       const reply = (results: unknown): MqsHttpReply => ({ status: 200, results, applied: host.lsn() });
       host.add('POST', '/v1/projects/:project/topics/:topic', (params, ctx) => {
-        const topic = plane.createTopic(ctx.tenant, params['project']!, params['topic']!);
+        const topic = resolvedPlane.createTopic(ctx.tenant, params['project']!, params['topic']!);
         return reply({ project: params.project, topic: topic.topic, created: topic.created });
       });
       host.add('POST', '/v1/projects/:project/subscriptions', (params, ctx) =>
-        reply(plane.createSubscription(ctx.tenant, params['project']!, undefined, ctx.body)),
+        reply(resolvedPlane.createSubscription(ctx.tenant, params['project']!, undefined, ctx.body)),
       );
-      host.add('POST', '/v1/projects/:project/subscriptions/:id', (params, ctx) =>
-        reply(plane.createSubscription(ctx.tenant, params['project']!, params['id']!, ctx.body)),
-      );
+      host.add('POST', '/v1/projects/:project/subscriptions/:id', (params, ctx) => {
+        const id = params['id']!;
+        const colon = id.lastIndexOf(':');
+        if (colon > 0) {
+          const action = SUBSCRIPTION_ACTIONS[id.slice(colon)];
+          if (action !== undefined) {
+            return reply(action(resolvedPlane, ctx.tenant, params['project']!, id.slice(0, colon), ctx.body));
+          }
+        }
+        return reply(resolvedPlane.createSubscription(ctx.tenant, params['project']!, id, ctx.body));
+      });
       host.add('GET', '/v1/projects/:project/subscriptions', (params, ctx) =>
-        reply({ subscriptions: plane.listSubscriptions(ctx.tenant, params['project']!) }),
+        reply({ subscriptions: resolvedPlane.listSubscriptions(ctx.tenant, params['project']!) }),
       );
       host.add('GET', '/v1/projects/:project/subscriptions/:id', (params, ctx) =>
-        reply(plane.getSubscription(ctx.tenant, params['project']!, params['id']!)),
+        reply(resolvedPlane.getSubscription(ctx.tenant, params['project']!, params['id']!)),
       );
       host.add('PATCH', '/v1/projects/:project/subscriptions/:id', (params, ctx) =>
-        reply(plane.updateSubscription(ctx.tenant, params['project']!, params['id']!, ctx.body)),
+        reply(resolvedPlane.updateSubscription(ctx.tenant, params['project']!, params['id']!, ctx.body)),
       );
       host.add('DELETE', '/v1/projects/:project/subscriptions/:id', (params, ctx) =>
-        reply(plane.deleteSubscription(ctx.tenant, params['project']!, params['id']!)),
+        reply(resolvedPlane.deleteSubscription(ctx.tenant, params['project']!, params['id']!)),
       );
       host.add('POST', '/v1/projects/:project/snapshots/:name', (params, ctx) =>
-        reply(plane.createSnapshot(ctx.tenant, params['project']!, params['name']!, ctx.body)),
+        reply(resolvedPlane.createSnapshot(ctx.tenant, params['project']!, params['name']!, ctx.body)),
       );
-      host.add('GET', '/control/mqs/policies', (_params, ctx) => reply(plane.getPolicy(ctx.tenant)));
-      host.add('PUT', '/control/mqs/policies', (_params, ctx) => reply(plane.setPolicy(ctx.tenant, ctx.body)));
-      host.add('GET', '/control/mqs/principals', (_params, ctx) => reply({ principals: plane.listPrincipals(ctx.tenant) }));
+      host.add('GET', '/control/mqs/policies', (_params, ctx) => reply(resolvedPlane.getPolicy(ctx.tenant)));
+      host.add('PUT', '/control/mqs/policies', (_params, ctx) => reply(resolvedPlane.setPolicy(ctx.tenant, ctx.body)));
+      host.add('GET', '/control/mqs/principals', (_params, ctx) =>
+        reply({ principals: resolvedPlane.listPrincipals(ctx.tenant) }),
+      );
       host.add('POST', '/control/mqs/principals', (_params, ctx) =>
-        reply({ principals: plane.addPrincipal(ctx.tenant, ctx.body) }),
+        reply({ principals: resolvedPlane.addPrincipal(ctx.tenant, ctx.body) }),
       );
       host.add('POST', '/', (_params, ctx) => {
         const target = readHeader(ctx.headers, 'x-amz-target');
@@ -119,7 +154,7 @@ export function createMqsGateway(
           protocol = inbound.protocol;
           requestId = inbound.requestId;
           const requestHost = readHeader(ctx.headers, 'host') ?? 'localhost';
-          const result = sqs.dispatch(ctx.tenant, requestHost, inbound.action, inbound.params);
+          const result = resolvedSqs.dispatch(ctx.tenant, requestHost, inbound.action, inbound.params);
           const wire =
             inbound.protocol === 'json'
               ? encodeJsonReply(result, inbound.requestId)

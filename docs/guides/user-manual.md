@@ -805,17 +805,17 @@ through `extensions.{monitor,aws,gcp,mqs,virtualization}`; a disabled package an
 | `POST /ingestion/logs`, `/ingestion/metrics`, `/ingestion/otlp`, `/ingestion/traces`, `/ingestion/alarms` | Monitor | Adapt OTLP-shaped records or arrays into observation items committed through the node engine (tables created on first use); reject query parameters and malformed payloads with `422 E_MONITOR_BAD_PAYLOAD`; idempotent replays report `duplicate` |
 | `GET`/`POST /admin/aws/credentials` | AWS | Describe or update the credentials provider (`default`, `env`, `ini`, `instance-metadata`, `token-file`) and expiry (`1000`–`86400000` ms); embedded `accessKeyId`/`secretAccessKey`/`sessionToken` fail with `422 E_AWS_BAD_CREDENTIALS` |
 | `GET`/`POST /admin/gcp/credentials` | GCP | Describe or update the credentials provider (`default`, `environment`, `service-account`, `metadata`) and expiry; embedded `privateKey`/`clientSecret`/`accessToken` fail with `422 E_GCP_BAD_CREDENTIALS` |
-| `POST /v1/projects/{project}/topics/{topic}`, `POST`/`GET /v1/projects/{project}/subscriptions`, `GET`/`PATCH`/`DELETE /v1/projects/{project}/subscriptions/{id}`, `POST /v1/projects/{project}/snapshots/{name}` | MQS | In-memory topic, subscription, snapshot lifecycle with quota checks, filter/deadline/retention validation and `409`/`404`/`422` catalogued errors |
+| `POST /v1/projects/{project}/topics/{topic}`, `POST`/`GET /v1/projects/{project}/subscriptions`, `GET`/`PATCH`/`DELETE /v1/projects/{project}/subscriptions/{id}`, `POST /v1/projects/{project}/subscriptions/{id}:{seek,pull,acknowledge,modifyAckDeadline}`, `POST /v1/projects/{project}/snapshots/{name}` | MQS | Shared-store topic, named-subscription, snapshot lifecycle with quota checks, filter/deadline/retention validation, per-subscription fan-out, pull/ack/deadline/seek control methods and `409`/`404`/`422` catalogued errors |
 | `GET`/`PUT /control/mqs/policies`, `GET`/`POST /control/mqs/principals` | MQS | Per-tenant queue/subscription quotas and principal allow-list management |
-| `POST /` (SQS protocol entry) | MQS | AWS SQS-compatible action surface in AWS JSON 1.0 and Query/XML encodings; see 7.7.1 |
+| `POST /` (SQS protocol entry) | MQS | AWS SQS-compatible action surface in AWS JSON 1.0 and Query/XML encodings, including `Seek`, over the shared queue store; see 7.7.1 |
 | `GET`/`POST /control/connectors`, `POST /control/connectors/resolve` | Virtualization | List, register and resolve deterministic connectors (built-in kinds and `x-*` third-party kinds) by priority then id |
 
-#### 7.7.1 SQS-compatible message plane (D-N8q)
+#### 7.7.1 MQS message plane: SQS compatibility and Pub/Sub subscriptions (D-N8q, D-N8r)
 
 The MQS extension accepts AWS SQS protocol requests on `POST /` and exposes a per-tenant
-in-memory queue plane; queue URLs returned by the service have the form
-`http://<host>/mqs/<tenant>/<queueName>` (any path or bare queue name resolves for
-follow-up calls in the same tenant). Two encodings share the same state:
+queue store shared with the Pub/Sub management plane; queue URLs returned by the service
+have the form `http://<host>/mqs/<tenant>/<queueName>` (any path or bare queue name
+resolves for follow-up calls in the same tenant). Two encodings share the same state:
 
 - **AWS JSON 1.0**: send `content-type: application/x-amz-json-1.0` and
   `x-amz-target: AmazonSQS.<Action>` with a JSON object body (or empty body). Official
@@ -830,8 +830,8 @@ Every non-default tenant must be supplied with `x-nova-tenant`; queues are isola
 tenant. Supported actions are `CreateQueue`, `GetQueueUrl`, `ListQueues`, `DeleteQueue`,
 `GetQueueAttributes`, `SetQueueAttributes`, `SendMessage`, `SendMessageBatch`,
 `ReceiveMessage`, `DeleteMessage`, `DeleteMessageBatch`, `ChangeMessageVisibility`,
-`ChangeMessageVisibilityBatch`, `PurgeQueue`, `TagQueue`, `UntagQueue` and
-`ListQueueTags`.
+`ChangeMessageVisibilityBatch`, `PurgeQueue`, `TagQueue`, `UntagQueue`, `ListQueueTags`
+and `Seek`.
 
 Queue attributes are a closed set: `VisibilityTimeout` (0-43200 seconds, default 30),
 `DelaySeconds` (0-900, default 0), `MaximumMessageSize` (1024-1048576 bytes, default
@@ -872,6 +872,36 @@ Message semantics:
   (`TagLimitExceeded` beyond that); `UntagQueue` deletes 1-50 keys; `ListQueueTags`
   returns `{Tags}`.
 - Queue names match `[A-Za-z0-9_-]{1,76}` optionally followed by `.fifo`.
+- `Seek` takes the queue URL plus exactly one of `Offset` (non-negative sequence),
+  `Time` (seconds since the epoch) or `Snapshot` (a snapshot name created through the
+  management plane) and moves the default subscription cursor to the last message at or
+  before that target, pruning expired messages first. The response carries `SeekedTo` and
+  `ReplayableAcked` (strings). A target older than retention answers
+  `SEEK_BEYOND_RETENTION`; a missing snapshot answers `SNAPSHOT_NOT_FOUND`.
+
+Pub/Sub subscriptions share the same queue log. A topic is a queue in the default
+project; a named subscription created with `POST /v1/projects/{project}/subscriptions`
+carries an optional filter such as `attributes.region=eu && attributes.tier="gold"`
+(quoted or bare values, clauses joined by `&&`), an ack deadline (1-600 seconds) and a
+retention period (60-2678400 seconds). Each subscription keeps an independent watermark,
+acknowledged set, lease table and attempt counters, so every matching subscription and the
+SQS default subscription receive the same message stream without consuming each other's
+copies. Messages that fail a subscription filter are auto-acknowledged. Four custom
+methods reuse the subscription route by appending a suffix to the subscription id:
+
+| Method | Request | Behavior |
+|---|---|---|
+| `:pull` | `{"maxMessages": 1-100}` | Lease up to `maxMessages` visible matching messages; returns `{messages:[{ackId, messageId, body, md5OfBody, receiveCount, sentTimestamp, ...}]}` |
+| `:acknowledge` | `{"ackIds": [...]}` | Acknowledge active leases; every id must be an active lease or the call fails `E_MQS_BAD_REQUEST`; advances the watermark across contiguous acks |
+| `:modifyAckDeadline` | `{"ackIds": [...], "ackDeadlineSeconds": 0-600}` | Change lease deadlines; zero redelivers immediately with a new handle |
+| `:seek` | `{"offset": n}` or `{"time": seconds}` or `{"snapshot": name}` | Reset the cursor; returns `{seekedTo, replayableAcked}`; out-of-retention targets answer `422 E_MQS_SEEK_BEYOND_RETENTION`, foreign or unknown snapshots `404 E_MQS_SNAPSHOT_NOT_FOUND` |
+
+Snapshots created with `POST /v1/projects/{project}/snapshots/{name}` record the queue
+position and the subscription's acknowledged sequences, so seeking to a snapshot replays
+messages acknowledged after it. Every mutating SQS action and subscription method writes
+the shared store atomically to `mqs-state.json` in the node data directory (temporary
+file plus rename); a restarted node restores queues, subscriptions, filters, watermarks,
+messages, leases and snapshots before serving requests.
 
 Failures use the protocol-native error shapes and SQS error codes: JSON bodies carry
 `__type: "com.amazonaws.sqs#<Code>"` with header `x-amzn-query-error: <Code>;Sender`
@@ -884,10 +914,10 @@ Common codes include `InvalidAction`, `InvalidAddress`, `MissingAction`,
 `TagLimitExceeded`. Setting `extensions.mqs: false` removes the `POST /` entry (and the
 management routes), and `/capabilities` no longer lists `mqs`.
 
-Current limits: the queue plane is in-memory per node process with no WAL persistence or
-CDC, `WaitTimeSeconds` is validated but receives do not long-poll, and the SQS entry has
-no data-plane tenancy operation mapping yet. Kafka binary wire and Pub/Sub
-subscription-control REST are not implemented.
+Current limits: persistence is a node-local JSON file rather than a commit-chain WAL
+and there is no CDC yet, `WaitTimeSeconds` is validated but receives do not long-poll,
+and the SQS and subscription routes have no data-plane tenancy operation mapping yet.
+Kafka binary wire and the `AddPermission`/`RemovePermission` actions are not implemented.
 
 ### 7.8 Ontology grounding plane
 

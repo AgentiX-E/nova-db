@@ -11,6 +11,8 @@ const CATALOG: Readonly<Record<string, ErrorSpec>> = {
   E_RESOURCE_NOT_FOUND: { status: 404, title: 'MQS resource not found', retryable: false },
   E_RESOURCE_CONFLICT: { status: 409, title: 'MQS resource already exists', retryable: false },
   E_INVALID_POLICY: { status: 422, title: 'MQS policy is invalid', retryable: false },
+  E_MQS_SEEK_BEYOND_RETENTION: { status: 422, title: 'MQS seek target is outside retention', retryable: false },
+  E_MQS_SNAPSHOT_NOT_FOUND: { status: 404, title: 'MQS snapshot not found', retryable: false },
 };
 
 const FALLBACK: ErrorSpec = { status: 500, title: 'Internal error', retryable: true };

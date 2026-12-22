@@ -178,6 +178,8 @@ export type NovaErrorCode =
   | 'E_RESOURCE_NOT_FOUND'
   | 'E_RESOURCE_CONFLICT'
   | 'E_INVALID_POLICY'
+  | 'E_MQS_SEEK_BEYOND_RETENTION'
+  | 'E_MQS_SNAPSHOT_NOT_FOUND'
   | 'E_VIRTUALIZATION_BAD_REQUEST'
   | 'E_CONNECTOR_KIND_UNKNOWN'
   | 'E_CONNECTOR_CONFLICT'
@@ -477,6 +479,8 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_RESOURCE_NOT_FOUND: { status: 404, title: 'MQS resource not found', retryable: false },
   E_RESOURCE_CONFLICT: { status: 409, title: 'MQS resource already exists', retryable: false },
   E_INVALID_POLICY: { status: 422, title: 'MQS policy is invalid', retryable: false },
+  E_MQS_SEEK_BEYOND_RETENTION: { status: 422, title: 'MQS seek target is outside retention', retryable: false },
+  E_MQS_SNAPSHOT_NOT_FOUND: { status: 404, title: 'MQS snapshot not found', retryable: false },
   E_VIRTUALIZATION_BAD_REQUEST: { status: 422, title: 'Virtualization request is malformed', retryable: false },
   E_CONNECTOR_KIND_UNKNOWN: { status: 404, title: 'Connector kind is unknown', retryable: false },
   E_CONNECTOR_CONFLICT: { status: 409, title: 'Connector id is already registered', retryable: false },

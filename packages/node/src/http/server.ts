@@ -1,4 +1,5 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { join } from 'node:path';
 import { chainDigest } from '@agentix-e/db-node/audit';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
@@ -42,7 +43,11 @@ import {
 import { createMonitorGateway, type MonitorHttpContext } from '@agentix-e/novadb-extension-monitor';
 import { createAwsGateway, type AwsHttpContext } from '@agentix-e/novadb-extension-aws';
 import { createGcpGateway, type GcpHttpContext } from '@agentix-e/novadb-extension-gcp';
-import { createMqsGateway, type MqsHttpContext } from '@agentix-e/novadb-extension-mqs';
+import {
+  MQS_STATE_FILENAME,
+  createMqsGateway,
+  type MqsHttpContext,
+} from '@agentix-e/novadb-extension-mqs';
 import {
   createVirtualizationGateway,
   type VirtualizationHttpContext,
@@ -571,7 +576,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const monitorGateway = config.extensions.monitor ? createMonitorGateway() : null;
   const awsGateway = config.extensions.aws ? createAwsGateway() : null;
   const gcpGateway = config.extensions.gcp ? createGcpGateway() : null;
-  const mqsGateway = config.extensions.mqs ? createMqsGateway() : null;
+  const mqsGateway = config.extensions.mqs
+    ? createMqsGateway(undefined, undefined, { statePath: join(config.dataDir, MQS_STATE_FILENAME) })
+    : null;
   const virtualizationGateway = config.extensions.virtualization ? createVirtualizationGateway() : null;
   const capabilities: readonly string[] = Object.freeze([
     ...BASE_CAPABILITIES,
