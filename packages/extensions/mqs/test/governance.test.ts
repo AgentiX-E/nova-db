@@ -802,6 +802,198 @@ test('governance policies fail closed and gate decisions before bindings', () =>
   assert.equal(fallback.code, 'E_NOT_GRANTED');
 });
 
+test('governance policy combining algorithms resolve matching rules deterministically', () => {
+  const { governance } = newGovernance();
+  const tenant = 'acme';
+  const input = {
+    principal: 'producer',
+    operation: 'mqs.queue:send',
+    resourceId: 'mqs.queue:proj:orders',
+    resourceType: MQS_QUEUE_TYPE,
+  } as const;
+  const decide = () => governance.decide(tenant, input);
+  const policyId = () => governance.policy(tenant)!.id;
+
+  governance.setPolicy(tenant, {
+    combining: 'permit-overrides',
+    rules: [
+      { id: 'deny-first', effect: 'deny', subjectMatch: 'producer' },
+      { id: 'permit-second', effect: 'permit', subjectMatch: 'producer' },
+    ],
+  });
+  assert.equal(decide().code, 'E_NOT_GRANTED');
+
+  governance.setPolicy(tenant, {
+    combining: 'permit-overrides',
+    rules: [
+      { id: 'deny-first', effect: 'deny', subjectMatch: 'producer' },
+      { id: 'indeterminate-second', effect: 'indeterminate', subjectMatch: 'producer' },
+    ],
+  });
+  const permitOverridesIndeterminate = decide();
+  assert.equal(permitOverridesIndeterminate.code, 'E_INDETERMINATE_DENY');
+  assert.deepEqual(permitOverridesIndeterminate.plan, { policyId: policyId(), ruleId: 'indeterminate-second' });
+
+  governance.setPolicy(tenant, {
+    combining: 'permit-overrides',
+    rules: [{ id: 'deny-only', effect: 'deny', subjectMatch: 'producer' }],
+  });
+  assert.equal(decide().code, 'E_POLICY_DENY');
+  assert.deepEqual(decide().plan, { policyId: policyId(), ruleId: 'deny-only' });
+
+  governance.setPolicy(tenant, {
+    combining: 'permit-overrides',
+    rules: [{ id: 'other-subject', effect: 'permit', subjectMatch: 'someone' }],
+  });
+  assert.equal(decide().code, 'E_NOT_GRANTED');
+
+  governance.setPolicy(tenant, {
+    combining: 'deny-overrides',
+    rules: [
+      { id: 'permit-first', effect: 'permit', subjectMatch: 'producer' },
+      { id: 'deny-second', effect: 'deny', subjectMatch: 'producer' },
+    ],
+  });
+  assert.equal(decide().code, 'E_POLICY_DENY');
+  assert.deepEqual(decide().plan, { policyId: policyId(), ruleId: 'deny-second' });
+
+  governance.setPolicy(tenant, {
+    combining: 'deny-overrides',
+    rules: [
+      { id: 'permit-first', effect: 'permit', subjectMatch: 'producer' },
+      { id: 'indeterminate-second', effect: 'indeterminate', subjectMatch: 'producer' },
+    ],
+  });
+  const denyOverridesIndeterminate = decide();
+  assert.equal(denyOverridesIndeterminate.code, 'E_INDETERMINATE_DENY');
+  assert.deepEqual(denyOverridesIndeterminate.plan, {
+    policyId: policyId(),
+    ruleId: 'indeterminate-second',
+  });
+
+  governance.setPolicy(tenant, {
+    combining: 'deny-overrides',
+    rules: [{ id: 'permit-only', effect: 'permit', subjectMatch: 'producer' }],
+  });
+  assert.equal(decide().code, 'E_NOT_GRANTED');
+
+  governance.setPolicy(tenant, {
+    combining: 'first-applicable',
+    rules: [
+      { id: 'first-permit', effect: 'permit', subjectMatch: 'producer' },
+      { id: 'second-deny', effect: 'deny', subjectMatch: 'producer' },
+    ],
+  });
+  assert.equal(decide().code, 'E_NOT_GRANTED');
+
+  governance.setPolicy(tenant, {
+    combining: 'first-applicable',
+    rules: [
+      { id: 'first-other', effect: 'deny', subjectMatch: 'someone' },
+      { id: 'second-deny', effect: 'deny', subjectMatch: 'producer' },
+    ],
+  });
+  const firstApplicableDeny = decide();
+  assert.equal(firstApplicableDeny.code, 'E_POLICY_DENY');
+  assert.deepEqual(firstApplicableDeny.plan, { policyId: policyId(), ruleId: 'second-deny' });
+
+  governance.setPolicy(tenant, {
+    combining: 'first-applicable',
+    rules: [{ id: 'indeterminate-only', effect: 'indeterminate', subjectMatch: 'producer' }],
+  });
+  assert.equal(decide().code, 'E_INDETERMINATE_DENY');
+
+  governance.setPolicy(tenant, {
+    combining: 'first-applicable',
+    rules: [{ id: 'other-only', effect: 'deny', subjectMatch: 'someone' }],
+  });
+  assert.equal(decide().code, 'E_NOT_GRANTED');
+
+  governance.setPolicy(tenant, {
+    combining: 'only-one-applicable',
+    rules: [{ id: 'single-permit', effect: 'permit', subjectMatch: 'producer' }],
+  });
+  assert.equal(decide().code, 'E_NOT_GRANTED');
+
+  governance.setPolicy(tenant, {
+    combining: 'only-one-applicable',
+    rules: [
+      { id: 'permit-one', effect: 'permit', subjectMatch: 'producer' },
+      { id: 'deny-two', effect: 'deny', subjectMatch: 'producer' },
+    ],
+  });
+  const ambiguous = decide();
+  assert.equal(ambiguous.code, 'E_INDETERMINATE_DENY');
+  assert.deepEqual(ambiguous.plan, { policyId: policyId(), ruleId: null });
+
+  governance.setPolicy(tenant, {
+    combining: 'only-one-applicable',
+    rules: [{ id: 'single-deny', effect: 'deny', subjectMatch: 'producer' }],
+  });
+  const singleDeny = decide();
+  assert.equal(singleDeny.code, 'E_POLICY_DENY');
+  assert.deepEqual(singleDeny.plan, { policyId: policyId(), ruleId: 'single-deny' });
+
+  governance.setPolicy(tenant, {
+    combining: 'only-one-applicable',
+    rules: [
+      { id: 'match-one', effect: 'indeterminate', subjectMatch: 'producer' },
+      { id: 'other-two', effect: 'deny', subjectMatch: 'someone' },
+    ],
+  });
+  assert.equal(decide().code, 'E_INDETERMINATE_DENY');
+
+  governance.setPolicy(tenant, {
+    combining: 'only-one-applicable',
+    rules: [{ id: 'other-only', effect: 'deny', subjectMatch: 'someone' }],
+  });
+  assert.equal(decide().code, 'E_NOT_GRANTED');
+});
+
+test('governance decision pages are cursor-bounded and validated', () => {
+  const { governance } = newGovernance();
+  const tenant = 'acme';
+  for (let index = 0; index < 5; index += 1) {
+    governance.enforce(tenant, {
+      principal: 'root',
+      operation: 'mqs.queue:send',
+      resourceId: 'mqs.queue:default:orders',
+      resourceType: MQS_QUEUE_TYPE,
+    });
+  }
+  const latest = governance.decisionsPage(tenant, { limit: 2 });
+  assert.deepEqual(latest.entries.map((entry) => entry.seq), [4, 5]);
+  assert.equal(latest.limit, 2);
+  assert.equal(latest.before, null);
+  assert.equal(latest.hasMore, true);
+  assert.equal(latest.nextBefore, 4);
+  const older = governance.decisionsPage(tenant, { limit: 2, before: latest.nextBefore! });
+  assert.deepEqual(older.entries.map((entry) => entry.seq), [2, 3]);
+  assert.equal(older.before, 4);
+  assert.equal(older.hasMore, true);
+  assert.equal(older.nextBefore, 2);
+  const oldest = governance.decisionsPage(tenant, { limit: 2, before: older.nextBefore! });
+  assert.deepEqual(oldest.entries.map((entry) => entry.seq), [1]);
+  assert.equal(oldest.hasMore, false);
+  assert.equal(oldest.nextBefore, null);
+  const defaults = governance.decisionsPage(tenant);
+  assert.equal(defaults.limit, 20);
+  assert.equal(defaults.entries.length, 5);
+  assert.equal(defaults.hasMore, false);
+  const empty = governance.decisionsPage(tenant, { before: 1 });
+  assert.deepEqual(empty.entries, []);
+  assert.equal(empty.hasMore, false);
+  assert.equal(empty.nextBefore, null);
+  const fresh = governance.decisionsPage('fresh');
+  assert.deepEqual(fresh.entries, []);
+  assert.equal(fresh.hasMore, false);
+  expectNovaError(() => governance.decisionsPage(tenant, { limit: 0 }), 'E_MQS_BAD_REQUEST');
+  expectNovaError(() => governance.decisionsPage(tenant, { limit: 101 }), 'E_MQS_BAD_REQUEST');
+  expectNovaError(() => governance.decisionsPage(tenant, { limit: 1.5 }), 'E_MQS_BAD_REQUEST');
+  expectNovaError(() => governance.decisionsPage(tenant, { before: 0 }), 'E_MQS_BAD_REQUEST');
+  expectNovaError(() => governance.decisionsPage(tenant, { before: Number.NaN }), 'E_MQS_BAD_REQUEST');
+});
+
 test('governance decisions form a digest chain and detect tampering', () => {
   const dir = mkdtempSync(join(tmpdir(), 'novadb-mqs-gov-'));
   try {
@@ -1059,6 +1251,29 @@ test('gateway governance routes require a log-materialized super admin', () => {
   assert.equal((listedBindings.results as { total: number }).total, 1);
   const decision = routes.get('GET /control/mqs/decisions')!({}, admin(undefined));
   assert.equal((decision.results as { length: number }).length, 0);
+  expectNovaError(
+    () =>
+      routes.get('GET /control/mqs/decisions')!(
+        {},
+        { ...admin(undefined), url: new URL('http://localhost/control/mqs/decisions?limit=abc') },
+      ),
+    'E_MQS_BAD_REQUEST',
+  );
+  expectNovaError(
+    () =>
+      routes.get('GET /control/mqs/decisions')!(
+        {},
+        { ...admin(undefined), url: new URL('http://localhost/control/mqs/decisions?before=0') },
+      ),
+    'E_MQS_BAD_REQUEST',
+  );
+  const paged = routes.get('GET /control/mqs/decisions')!(
+    {},
+    { ...admin(undefined), url: new URL('http://localhost/control/mqs/decisions?limit=5&before=10') },
+  );
+  const pagedResult = paged.results as Record<string, unknown>;
+  assert.deepEqual(pagedResult['entries'], []);
+  assert.deepEqual(pagedResult['page'], { limit: 5, before: 10, hasMore: false, nextBefore: null });
 });
 
 test('project plane routes enforce per-request governance checks', () => {

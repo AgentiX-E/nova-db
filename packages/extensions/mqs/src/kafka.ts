@@ -408,6 +408,21 @@ function authenticate(state: SessionState, correlationId: number, body: Buffer):
   return frameResponse(correlationId, writer.build());
 }
 
+function isAuthorized(
+  state: SessionState,
+  operation: string,
+  resourceType: string,
+  resourceId: string,
+): boolean {
+  if (state.governance === undefined) return true;
+  return state.governance.enforce(state.tenant, {
+    principal: state.principal,
+    operation,
+    resourceId,
+    resourceType,
+  }).allowed;
+}
+
 function metadataResponse(
   state: SessionState,
   apiVersion: number,
@@ -419,12 +434,19 @@ function metadataResponse(
   const names: string[] = [];
   if (requestedCount < 0) {
     for (const queue of state.store.peekQueues(state.tenant, MQS_DEFAULT_PROJECT)) {
-      names.push(queue.name);
+      const resourceId = queueResourceId(MQS_DEFAULT_PROJECT, queue.name);
+      if (isAuthorized(state, 'mqs.queue:describe', MQS_QUEUE_TYPE, resourceId)) {
+        names.push(queue.name);
+      }
     }
     names.sort();
   } else {
     for (let index = 0; index < requestedCount; index += 1) {
-      names.push(reader.string() as string);
+      const name = reader.string() as string;
+      const resourceId = queueResourceId(MQS_DEFAULT_PROJECT, name);
+      if (isAuthorized(state, 'mqs.queue:describe', MQS_QUEUE_TYPE, resourceId)) {
+        names.push(name);
+      }
     }
   }
   const writer = new FrameWriter()
@@ -468,14 +490,12 @@ function produceResponse(
         if (apiVersion >= 2) writer.int64(-1);
         continue;
       }
-      const allowed =
-        state.governance === undefined ||
-        state.governance.enforce(state.tenant, {
-          principal: state.principal,
-          operation: 'mqs.queue:send',
-          resourceId: queueResourceId(MQS_DEFAULT_PROJECT, topic),
-          resourceType: MQS_QUEUE_TYPE,
-        }).allowed;
+      const allowed = isAuthorized(
+        state,
+        'mqs.queue:send',
+        MQS_QUEUE_TYPE,
+        queueResourceId(MQS_DEFAULT_PROJECT, topic),
+      );
       if (!allowed) {
         writer.int32(partition).int16(29).int64(-1);
         if (apiVersion >= 2) writer.int64(-1);
@@ -526,14 +546,12 @@ function fetchResponse(
         writer.int32(partition).int16(3).int64(0).bytes(Buffer.alloc(0));
         continue;
       }
-      const allowed =
-        state.governance === undefined ||
-        state.governance.enforce(state.tenant, {
-          principal: state.principal,
-          operation: 'mqs.subscription:receive',
-          resourceId: subscriptionResourceId(MQS_DEFAULT_PROJECT, topic, DEFAULT_SUBSCRIPTION_ID),
-          resourceType: MQS_SUBSCRIPTION_TYPE,
-        }).allowed;
+      const allowed = isAuthorized(
+        state,
+        'mqs.subscription:receive',
+        MQS_SUBSCRIPTION_TYPE,
+        subscriptionResourceId(MQS_DEFAULT_PROJECT, topic, DEFAULT_SUBSCRIPTION_ID),
+      );
       if (!allowed) {
         writer.int32(partition).int16(29).int64(0).bytes(Buffer.alloc(0));
         continue;
@@ -578,14 +596,28 @@ function listOffsetsResponse(
       const partition = reader.int32();
       const timestamp = reader.int64();
       if (apiVersion === 0) reader.int32();
-      const known = queue !== undefined && partition === 0;
-      const offset = known ? (timestamp === -1 ? queue!.nextSeq - 1 : 0) : -1;
+      let errorCode = 0;
+      let offset = -1;
+      if (queue === undefined || partition !== 0) {
+        errorCode = 3;
+      } else if (
+        !isAuthorized(
+          state,
+          'mqs.queue:describe',
+          MQS_QUEUE_TYPE,
+          queueResourceId(MQS_DEFAULT_PROJECT, topic),
+        )
+      ) {
+        errorCode = 29;
+      } else {
+        offset = timestamp === -1 ? queue.nextSeq - 1 : 0;
+      }
       if (apiVersion === 0) {
-        writer.int32(partition).int16(known ? 0 : 3);
-        if (known) writer.int32(1).int64(offset);
+        writer.int32(partition).int16(errorCode);
+        if (errorCode === 0) writer.int32(1).int64(offset);
         else writer.int32(0);
       } else {
-        writer.int32(partition).int16(known ? 0 : 3).int64(-1).int64(offset);
+        writer.int32(partition).int16(errorCode).int64(-1).int64(offset);
       }
     }
   }
@@ -625,6 +657,16 @@ function createTopicsResponse(
     if (!isValidQueueName(name)) {
       errorCode = 42;
       message = 'invalid topic name';
+    } else if (
+      !isAuthorized(
+        state,
+        'mqs.queue:create',
+        MQS_QUEUE_TYPE,
+        queueResourceId(MQS_DEFAULT_PROJECT, name),
+      )
+    ) {
+      errorCode = 29;
+      message = 'not authorized';
     } else if (state.store.queue(state.tenant, MQS_DEFAULT_PROJECT, name) === undefined) {
       const attributes = new Map<string, string>(Object.entries(DEFAULT_QUEUE_ATTRIBUTES));
       const fifo = name.endsWith('.fifo');

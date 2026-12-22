@@ -1009,17 +1009,24 @@ window creates an immediately expired record, so producers should send current
 timestamps or zero. Queues, records and offsets persist through `mqs-state.json` and
 survive restart.
 
-Kafka Produce and Fetch are authorized against the governance document (see 7.7.3):
-Produce requires `mqs.queue:send` on `mqs.queue:default:<topic>` and Fetch requires
-`mqs.subscription:receive` on `mqs.subscription:default:<topic>:default`; a denied
-partition answers error code 29 with baseOffset `-1` (Produce) or highWatermark `0` and
-an empty record set (Fetch). The SASL username (or the configured `principal` for
-plaintext sessions) is the principal, and no identity is granted implicitly.
+Kafka APIs are authorized against the governance document (see 7.7.3): Produce requires
+`mqs.queue:send` on `mqs.queue:default:<topic>`, Fetch requires
+`mqs.subscription:receive` on `mqs.subscription:default:<topic>:default`, ListOffsets
+requires `mqs.queue:describe` on `mqs.queue:default:<topic>`, CreateTopics requires
+`mqs.queue:create` on `mqs.queue:default:<topic>` (after the name check, which still
+answers 42) and Metadata filters both explicitly requested topics and the `-1` listing by
+`mqs.queue:describe`, omitting unauthorized topics from the response. A denied Produce
+partition answers error code 29 with baseOffset `-1`; a denied Fetch partition answers
+error code 29 with highWatermark `0` and an empty record set; a denied ListOffsets
+partition answers error code 29 with offset `-1`; a denied CreateTopics entry answers
+error code 29 with message `not authorized` and creates or registers nothing. The SASL
+username (or the configured `principal` for plaintext sessions) is the principal, and no
+identity is granted implicitly.
 
 Current Kafka limits: the listener supports single-record magic-1 message sets only (no
 compressed or v2 record batches, transactions, idempotent producers or consumer group
-protocol), each queue has one logical partition, and Metadata, ListOffsets and
-CreateTopics are not yet authorized.
+protocol), each queue has one logical partition, and Metadata omits unauthorized topics
+rather than returning a per-topic error code.
 
 #### 7.7.3 MQS governance plane and per-request authorization (D-N8v)
 
@@ -1059,24 +1066,30 @@ Grant or revoke with `POST /control/mqs/principals` `{principal, grant}`.
 | `DELETE /control/mqs/resources/:id` | - | `{removed}`; removing a resource also drops its bindings |
 | `GET /control/mqs/bindings` | - | `{bindings, total}` |
 | `POST /control/mqs/bindings` | `{items:[{roleId, resourceId, operationSet, effect?, condition?, mask?, grantorOperations?}]}` | `201 {code: "OK", materialized}`; the whole batch is judged before any change (`E_UNKNOWN_UNIT`, `E_MISSING_UNITS`, `E_ESCALATION_REFUSED`, `E_CONDITION_INVALID` with `materialized: 0`); a binding replaces any existing binding of the same `(roleId, resourceId)` |
-| `GET /control/mqs/decisions` | `?replay=1` | `{chainValid, length, headDigest, entries, replayValid?}` where `entries` is the latest 20 decisions |
+| `GET /control/mqs/decisions` | `?limit=&before=&replay=1` | `{chainValid, length, headDigest, entries, page: {limit, before, hasMore, nextBefore}, replayValid?}`; `limit` is 1-100 (default 20), `before` keeps entries with `seq < before` and the page is the newest `limit` matches in ascending order; `nextBefore` is the oldest `seq` in the page when `hasMore`; malformed numbers answer `422 E_MQS_BAD_REQUEST` |
 | `POST /control/mqs/validate` | `{kind, attributes?, operations?, contiguous?}` | `{codes, unknownUnit, rangeHole, missingUnits, allOrNothing: true}` |
 | `GET /control/mqs/summary` | - | `{resources, bindings, policyId, chainLength, chainHead, chainValid}` |
 
 **Decision semantics.** A super admin is allowed with code `SUPERADMIN`. Otherwise the
-policy rules are evaluated in order: a matching `deny` rule refuses with
-`E_POLICY_DENY`, a matching `indeterminate` rule refuses with `E_INDETERMINATE_DENY`;
-`permit` rules do not short-circuit. Selectors `subjectMatch`, `actionMatch`,
-`resourceMatch` (all match `*` or the exact value), `operation` and `resourceType` must
-all agree when present. Without a policy refusal, the principal's bindings for the
-resource are evaluated through the db-stack tenancy check: an explicit `deny` binding
-wins (`E_EXPLICIT_DENY`), a binding condition that does not hold refuses
+matching policy rules are combined with the declared `combining` algorithm. Selectors
+`subjectMatch`, `actionMatch`, `resourceMatch` (all match `*` or the exact value),
+`operation` and `resourceType` must all agree when present; rules with no selectors
+match every request. `deny-overrides` chooses deny over indeterminate over permit;
+`permit-overrides` chooses permit over indeterminate over deny; `first-applicable` takes
+the effect of the first matching rule in declaration order; `only-one-applicable` takes
+the single matching rule's effect and is indeterminate when more than one rule matches.
+A combined `deny` refuses with `E_POLICY_DENY` and a combined `indeterminate` refuses
+with `E_INDETERMINATE_DENY`, both with `plan: {policyId, ruleId}` (`ruleId: null` when
+the rule has no id or the ambiguity is not tied to one rule); `permit` and
+not-applicable outcomes do not short-circuit and proceed to the principal's bindings
+for the resource, evaluated through the db-stack tenancy check: an explicit `deny`
+binding wins (`E_EXPLICIT_DENY`), a binding condition that does not hold refuses
 (`E_CONDITION_UNMET`), a missing grant refuses (`E_NOT_GRANTED`), and a mask whose
 `unless` condition does not hold reports masked properties. Every enforced decision
 appends `{seq, prevDigest, at, actor, operation, resourceId, type, allowed, code, masked,
 plan, digest}` to the audit chain (`prevDigest` starts at `sha256:genesis`; `digest` is
 64 lowercase hex characters from chained canonical JSON); `?replay=1` recomputes every
-link and digest.
+link and digest, while `limit`/`before` select the returned page.
 
 **Data-plane authorization.** Every request is checked before any state change:
 
@@ -1084,7 +1097,7 @@ link and digest.
 |---|---|---|
 | Pub/Sub project routes | topic create -> `mqs.queue:create`; subscription create -> `mqs.subscription:create`; GET subscription -> `describe`; PATCH -> `filter`; DELETE -> `delete`; snapshot -> `snapshot`; `:seek` -> `seek`; `:pull` -> `receive`; `:acknowledge`/`:modifyAckDeadline` -> `ack`; GET subscription list filters by `describe` | `403 E_ACCESS_DENIED` with `context.operation`, `context.resourceId` and `context.code` |
 | SQS actions | CreateQueue `mqs.queue:create`; GetQueueUrl/GetQueueAttributes `mqs.queue:describe`; SetQueueAttributes `mqs.queue:attributes`; SendMessage/Batch `mqs.queue:send`; PurgeQueue `mqs.queue:purge`; Tag/Untag/ListTags `mqs.queue:tag`; Add/RemovePermission `mqs.queue:acl`; DeleteQueue `mqs.queue:delete`; ReceiveMessage `mqs.subscription:receive`; Delete/ChangeVisibility (and Batch) `mqs.subscription:ack`; Seek `mqs.subscription:seek`; ListQueues filters by `mqs.queue:describe` | HTTP 403 `AccessDenied` (JSON `__type: com.amazonaws.sqs#AccessDenied` and `x-amzn-query-error: AccessDenied;Sender`, or XML `<Code>AccessDenied</Code>`) |
-| Kafka Produce/Fetch | Produce checks `mqs.queue:send` on `mqs.queue:default:<topic>`; Fetch checks `mqs.subscription:receive` on `mqs.subscription:default:<topic>:default` | partition error code 29 (baseOffset `-1` on Produce; highWatermark `0` and an empty record set on Fetch) |
+| Kafka APIs | Produce checks `mqs.queue:send` on `mqs.queue:default:<topic>`; Fetch checks `mqs.subscription:receive` on `mqs.subscription:default:<topic>:default`; ListOffsets checks `mqs.queue:describe` on the queue; CreateTopics checks `mqs.queue:create` on the named queue; Metadata filters topics by `mqs.queue:describe` | partition error code 29 (baseOffset `-1` on Produce; highWatermark `0` and an empty record set on Fetch; offset `-1` on ListOffsets; message `not authorized` on CreateTopics); unauthorized Metadata topics are omitted |
 
 SQS queue resource ids use the `default` project (`mqs.queue:default:<queue>`).
 The principal is the HTTP caller's `x-nova-principal` (or `x-novadb-principal`,
@@ -1111,12 +1124,11 @@ curl -s -X POST http://127.0.0.1:20324/ \
   -d '{"QueueUrl":"orders","MessageBody":"hello"}'
 ```
 
-Current limits: Kafka Metadata, ListOffsets and CreateTopics are not yet authorized;
-policy `combining` algorithms are stored and reported but evaluation always uses the
-deny/indeterminate short-circuit followed by binding evaluation; `decisions` returns the
-latest twenty entries from the full persisted chain; masks report masked property names
-without rewriting payload fields; `SetQueueAttributes` policy upload and cross-account
-IAM evaluation remain unimplemented.
+Current limits: `decisions` pages backwards from the tail with a `before` sequence cursor
+(there is no forward `after` cursor); masks report masked property names without
+rewriting payload fields; Kafka Metadata omits unauthorized topics rather than returning
+a per-topic error code; `SetQueueAttributes` policy upload and cross-account IAM
+evaluation remain unimplemented.
 
 ### 7.8 Ontology grounding plane
 

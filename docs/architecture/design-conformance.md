@@ -1033,6 +1033,68 @@ document faces over committed ontology records, with an `ontology` startup block
   policy upload, cross-account IAM evaluation, true `WaitTimeSeconds` long polling and
   WAL/CDC integration remain open.
 
+## D-N8w corrections (MQS policy combining, decision pagination and Kafka control-plane authorization)
+
+- **Modules.** `packages/extensions/mqs/src/governance.ts` adds `combinePolicy` and the
+  per-algorithm evaluation used by `decide`, plus `MqsDecisionsQuery`, `MqsDecisionPage`,
+  `decisionsPage`, `MQS_DECISIONS_DEFAULT_LIMIT` (20) and `MQS_DECISIONS_MAX_LIMIT` (100).
+  `gateway.ts` parses the `limit`, `before` and `replay` query parameters through
+  `decisionPageNumber` and returns `page: {limit, before, hasMore, nextBefore}` with the
+  entries. `kafka.ts` centralises governance checks in `isAuthorized` and authorizes
+  Metadata (filtering requested and listed topics by `mqs.queue:describe`), ListOffsets
+  (`mqs.queue:describe`, error code 29 with offset `-1`) and CreateTopics
+  (`mqs.queue:create`, error code 29 with message `not authorized`).
+- **Behavior.** Matching policy rules are combined with the declared algorithm:
+  `deny-overrides` orders deny, indeterminate, permit; `permit-overrides` orders permit,
+  indeterminate, deny; `first-applicable` takes the first matching rule in declaration
+  order; `only-one-applicable` takes the single matching rule's effect and yields
+  indeterminate when more than one rule matches. A combined deny or indeterminate returns
+  `E_POLICY_DENY`/`E_INDETERMINATE_DENY` with `plan: {policyId, ruleId}`; permit and
+  not-applicable outcomes continue to resource binding evaluation. Decision pages select
+  entries with `seq < before` when given, keep at most `limit` newest matches in ascending
+  order, report `hasMore` and set `nextBefore` to the oldest returned `seq` only when more
+  entries precede the page; `limit` must be an integer in 1-100, `before` a positive
+  integer, and malformed query values answer `422 E_MQS_BAD_REQUEST`. In Kafka, Metadata
+  omits topics the principal cannot describe (including unknown topics for non-super
+  admins), ListOffsets keeps the unknown-topic code 3 check before authorization and
+  answers code 29 for an authorized-namespace denial, and CreateTopics keeps the invalid
+  queue-name check (42) before the `mqs.queue:create` check (29) and neither creates nor
+  registers state when denied. Super-admin and unbound listener behavior is unchanged.
+- **Defects found while implementing.** The D-N8v implementation validated and echoed the
+  stored `combining` algorithm but evaluated rules with a fixed declaration-order
+  deny/indeterminate short-circuit, so an earlier indeterminate masked a later deny under
+  `deny-overrides` and `permit-overrides` behaved like `deny-overrides`; `combinePolicy`
+  now evaluates every matching rule under the declared algorithm. `GET
+  /control/mqs/decisions` returned only the latest twenty entries from the full chain
+  with no way to read older pages and now exposes a `before` cursor. Kafka Metadata,
+  ListOffsets and CreateTopics bypassed governance and now evaluate per-request
+  authorization. A first ListOffsets wire assertion expected offset 0 while the queue
+  already held two records; the expected latest offset (`nextSeq - 1 = 2`) was corrected
+  in the test rather than changing the defined ListOffsets `-1` semantics.
+- **Evidence.** `packages/extensions/mqs/test/governance.test.ts` gains a combining matrix
+  across all four algorithms (deny, indeterminate, permit, not-applicable and
+  rule-order interactions) and a decision-page test covering default limit, cursor walk,
+  empty pages, tamper-free chain totals and validation errors; its gateway test covers
+  malformed `limit`/`before` queries and a `limit=5&before=10` page. A new
+  `packages/extensions/mqs/test/kafka.test.ts` test covers unauthenticated and
+  authorized Metadata/ListOffsets/CreateTopics flows, the name-check precedence and the
+  pre-registered resource plus `mqs.queue:create` binding path; `packages/node/test/mqs-kafka-wire.test.ts`
+  extends the mTLS/SASL flow with Metadata/ListOffsets/CreateTopics denials before
+  binding, describe-bound Metadata and ListOffsets success, and HTTP-governance-declared
+  resource/create bindings through CreateTopics. Verified by 539 real tests, 114 source
+  files at or above 95 percent in all four dimensions (99 at 100 percent; `governance.ts`
+  branches 99.7 percent, `kafka.ts` branches 99.55 percent), lint clean across 227
+  modules, the layout gate (11 documented packages, 0 known deviations) and the
+  documentation gate. Cost is CNY 0.
+- **Honest gaps.** `decisions` paginates backwards from the tail with a `before` cursor
+  and has no forward `after` cursor; Kafka Metadata omits unauthorized topics instead of
+  returning a per-topic error code; the Kafka listener still supports only single-record
+  magic-1 message sets (no compression, v2 record batches, transactions, idempotent
+  producers or consumer groups) and one logical partition per queue; the SQS queue URL
+  shape still differs from the design-document address form; `SetQueueAttributes` policy
+  upload, cross-account IAM evaluation, true `WaitTimeSeconds` long polling, WAL/CDC
+  integration and the `/mqs/*` `dataPlaneOperation` mapping remain open.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -1082,10 +1144,9 @@ document faces over committed ontology records, with an `ontology` startup block
    permissions (`AddPermission`/`RemovePermission`, the `Policy` attribute and Query
    permission parameter mapping) by D-N8t, the Kafka non-flexible binary wire with
    TLS 1.3 mTLS and SASL PLAIN by D-N8u, and the MQS governance plane with per-request
-   authorization on Pub/Sub, SQS and Kafka Produce/Fetch by D-N8v (`SetQueueAttributes`
-   policy upload, cross-account IAM evaluation, Kafka Metadata/ListOffsets/CreateTopics
-   authorization, long polling, queue URL alignment, WAL integration/CDC and the stored
-   but not yet varied policy combining semantics remain open).
+   authorization on Pub/Sub, SQS and Kafka by D-N8v and D-N8w (`SetQueueAttributes`
+   policy upload, cross-account IAM evaluation, long polling, queue URL alignment, WAL
+   integration/CDC and Kafka control-plane/record-batch breadth remain open).
 
 ## Rules for future iterations
 

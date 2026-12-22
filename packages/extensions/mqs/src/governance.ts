@@ -56,6 +56,10 @@ export const MQS_DEFAULT_PRINCIPAL = 'root@platform';
 /** Root identities seeded into every tenant's super-admin set. */
 export const MQS_ROOT_PRINCIPALS: readonly string[] = Object.freeze(['root', MQS_DEFAULT_PRINCIPAL]);
 
+/** Default and maximum page sizes for the decision audit chain. */
+export const MQS_DECISIONS_DEFAULT_LIMIT = 20;
+export const MQS_DECISIONS_MAX_LIMIT = 100;
+
 const DECISION_CHAIN_GENESIS = 'sha256:genesis';
 const DEFAULT_RESOURCE_ATTRIBUTES: Readonly<Record<string, unknown>> = Object.freeze({
   classification: 'internal',
@@ -237,11 +241,25 @@ export interface MqsGovernanceSummary {
   readonly chainValid: boolean;
 }
 
+export interface MqsDecisionsQuery {
+  readonly before?: number;
+  readonly limit?: number;
+}
+
+export interface MqsDecisionPage {
+  readonly entries: readonly MqsDecisionEntry[];
+  readonly limit: number;
+  readonly before: number | null;
+  readonly hasMore: boolean;
+  readonly nextBefore: number | null;
+}
+
 export interface MqsGovernance {
   resources(tenant: string): readonly MqsGovernedResource[];
   bindings(tenant: string): readonly MqsRoleBinding[];
   superAdmins(tenant: string): readonly string[];
   decisions(tenant: string): readonly MqsDecisionEntry[];
+  decisionsPage(tenant: string, query?: MqsDecisionsQuery): MqsDecisionPage;
   operationsForType(kind: string): readonly string[];
   registerResource(tenant: string, input: unknown): MqsGovernedResource;
   ensureResource(tenant: string, kind: string, resourceId: string, attributes: Readonly<Record<string, unknown>>): void;
@@ -331,6 +349,42 @@ function ruleMatches(rule: MqsPolicyRule, input: MqsDecisionInput): boolean {
   if (rule.operation !== undefined && rule.operation !== input.operation) return false;
   if (rule.resourceType !== undefined && rule.resourceType !== input.resourceType) return false;
   return true;
+}
+
+interface PolicyCombination {
+  readonly outcome: 'permit' | 'deny' | 'indeterminate' | 'not-applicable';
+  readonly ruleId: string | null;
+}
+
+/**
+ * Combine the matching rules of a policy with its XACML-style combining
+ * algorithm: `deny-overrides` (deny > indeterminate > permit),
+ * `permit-overrides` (permit > indeterminate > deny), `first-applicable`
+ * (first matching rule in order) and `only-one-applicable` (exactly one
+ * matching rule, otherwise indeterminate).
+ */
+function combinePolicy(policy: MqsGovernancePolicy, input: MqsDecisionInput): PolicyCombination {
+  const matched = policy.rules.filter((rule) => ruleMatches(rule, input));
+  const ruleIdOf = (rule: MqsPolicyRule): string | null => rule.id ?? null;
+  if (policy.combining === 'first-applicable') {
+    const first = matched[0];
+    return first === undefined
+      ? { outcome: 'not-applicable', ruleId: null }
+      : { outcome: first.effect, ruleId: ruleIdOf(first) };
+  }
+  if (policy.combining === 'only-one-applicable') {
+    if (matched.length === 0) return { outcome: 'not-applicable', ruleId: null };
+    if (matched.length > 1) return { outcome: 'indeterminate', ruleId: null };
+    const only = matched[0]!;
+    return { outcome: only.effect, ruleId: ruleIdOf(only) };
+  }
+  const order: readonly MqsPolicyRule['effect'][] =
+    policy.combining === 'permit-overrides' ? ['permit', 'indeterminate', 'deny'] : ['deny', 'indeterminate', 'permit'];
+  for (const effect of order) {
+    const hit = matched.find((rule) => rule.effect === effect);
+    if (hit !== undefined) return { outcome: effect, ruleId: ruleIdOf(hit) };
+  }
+  return { outcome: 'not-applicable', ruleId: null };
 }
 
 function parsePolicyRule(raw: unknown, index: number): MqsPolicyRule {
@@ -689,24 +743,14 @@ export function createMqsGovernance(store: MqsStore, primitives: MqsAuthzPrimiti
     }
     const policy = state.policy;
     if (policy !== null) {
-      for (const rule of policy.rules) {
-        if (!ruleMatches(rule, input)) continue;
-        if (rule.effect === 'deny') {
-          return {
-            allowed: false,
-            code: 'E_POLICY_DENY',
-            masked: [],
-            plan: { policyId: policy.id, ruleId: rule.id ?? null },
-          };
-        }
-        if (rule.effect === 'indeterminate') {
-          return {
-            allowed: false,
-            code: 'E_INDETERMINATE_DENY',
-            masked: [],
-            plan: { policyId: policy.id, ruleId: rule.id ?? null },
-          };
-        }
+      const combined = combinePolicy(policy, input);
+      if (combined.outcome === 'deny' || combined.outcome === 'indeterminate') {
+        return {
+          allowed: false,
+          code: combined.outcome === 'deny' ? 'E_POLICY_DENY' : 'E_INDETERMINATE_DENY',
+          masked: [],
+          plan: { policyId: policy.id, ruleId: combined.ruleId },
+        };
       }
     }
     const roleOperations: string[] = [];
@@ -776,6 +820,31 @@ export function createMqsGovernance(store: MqsStore, primitives: MqsAuthzPrimiti
     }
     return { valid: true, length: state.decisions.length, headDigest: previous };
   };
+  const decisionsPage = (tenant: string, query: MqsDecisionsQuery = {}): MqsDecisionPage => {
+    const state = stateOf(tenant);
+    const limit = query.limit === undefined ? MQS_DECISIONS_DEFAULT_LIMIT : query.limit;
+    if (!Number.isInteger(limit) || limit < 1 || limit > MQS_DECISIONS_MAX_LIMIT) {
+      throw new NovaError(
+        'E_MQS_BAD_REQUEST',
+        `decisions.limit must be an integer between 1 and ${MQS_DECISIONS_MAX_LIMIT}`,
+      );
+    }
+    const before = query.before;
+    if (before !== undefined && (!Number.isInteger(before) || before < 1)) {
+      throw new NovaError('E_MQS_BAD_REQUEST', 'decisions.before must be a positive integer');
+    }
+    const bounded = before === undefined ? state.decisions : state.decisions.filter((entry) => entry.seq < before);
+    const hasMore = bounded.length > limit;
+    const entries = bounded.slice(hasMore ? bounded.length - limit : 0);
+    return {
+      entries,
+      limit,
+      before: before ?? null,
+      hasMore,
+      nextBefore: hasMore ? entries[0]!.seq : null,
+    };
+  };
+  const decisions = (tenant: string): readonly MqsDecisionEntry[] => stateOf(tenant).decisions;
   const validate = (body: unknown): MqsValidationReport => {
     if (!isRecord(body)) {
       throw new NovaError('E_MQS_BAD_REQUEST', 'validate body must be an object');
@@ -841,9 +910,8 @@ export function createMqsGovernance(store: MqsStore, primitives: MqsAuthzPrimiti
     superAdmins(tenant) {
       return stateOf(tenant).superAdmins;
     },
-    decisions(tenant) {
-      return stateOf(tenant).decisions;
-    },
+    decisions,
+    decisionsPage,
     operationsForType,
     registerResource,
     ensureResource,

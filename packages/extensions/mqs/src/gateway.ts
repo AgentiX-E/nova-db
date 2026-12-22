@@ -111,7 +111,13 @@ const SUBSCRIPTION_ACTIONS: Readonly<
   },
 });
 
-const DECISIONS_PAGE = 20;
+function decisionPageNumber(raw: string | null, name: string): number | undefined {
+  if (raw === null) return undefined;
+  if (!/^\d+$/.test(raw)) {
+    throw new NovaError('E_MQS_BAD_REQUEST', `${name} must be a non-negative integer`);
+  }
+  return Number(raw);
+}
 
 function rawReply(reply: SqsWireReply, applied: number): MqsHttpReply {
   return {
@@ -320,14 +326,26 @@ export function createMqsGateway(
       });
       host.add('GET', '/control/mqs/decisions', (_params, ctx) => {
         requireSuperAdmin(ctx);
+        const query = ctx.url?.searchParams;
+        const limit = decisionPageNumber(query?.get('limit') ?? null, 'decisions.limit');
+        const before = decisionPageNumber(query?.get('before') ?? null, 'decisions.before');
         const chain = governance.auditChainValid(ctx.tenant);
-        const entries = governance.decisions(ctx.tenant).slice(-DECISIONS_PAGE);
+        const page = governance.decisionsPage(ctx.tenant, {
+          ...(limit === undefined ? {} : { limit }),
+          ...(before === undefined ? {} : { before }),
+        });
         return reply({
           chainValid: chain.valid,
           length: chain.length,
           headDigest: chain.headDigest,
-          entries,
-          ...(ctx.url?.searchParams.get('replay') === '1' ? { replayValid: chain.valid } : {}),
+          entries: page.entries,
+          page: {
+            limit: page.limit,
+            before: page.before,
+            hasMore: page.hasMore,
+            nextBefore: page.nextBefore,
+          },
+          ...(query?.get('replay') === '1' ? { replayValid: chain.valid } : {}),
         });
       });
       host.add('POST', '/control/mqs/validate', (_params, ctx) => {

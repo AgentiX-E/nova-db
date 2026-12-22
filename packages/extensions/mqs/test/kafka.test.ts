@@ -1132,6 +1132,118 @@ test('kafka listener reports bind failures and closes sockets cleanly', async ()
   await plain.listener.close();
 });
 
+test('kafka metadata, offsets and topic creation enforce governance checks', async () => {
+  const store = createMqsStore({ now: () => 20_000 });
+  const governance = createMqsGovernance(store, testAuthzPrimitives());
+  const plane = createMqsPlane(store, governance);
+  plane.createTopic('acme', 'default', 'orders');
+  const { listener, port } = await startPlain({
+    store,
+    governance,
+    principal: 'producer',
+    now: () => 20_000,
+  });
+  try {
+    const { client, socket } = await connectPlain(port);
+
+    const hiddenExplicit = parseMetadata(await client.request(3, 1, metadataBody(['orders'])), 1);
+    assert.deepEqual(hiddenExplicit.topics, []);
+    const hiddenAll = parseMetadata(await client.request(3, 1, metadataBody(null)), 1);
+    assert.deepEqual(hiddenAll.topics, []);
+
+    const deniedOffsetsV1 = parseListOffsets(
+      await client.request(2, 1, listOffsetsBody([{ topic: 'orders', partition: 0, timestamp: -1 }], false)),
+      1,
+    );
+    assert.equal(deniedOffsetsV1.entries[0]!.errorCode, 29);
+    assert.equal(deniedOffsetsV1.entries[0]!.offset, -1);
+    const deniedOffsetsV0 = parseListOffsets(
+      await client.request(2, 0, listOffsetsBody([{ topic: 'orders', partition: 0, timestamp: -1 }], true)),
+      0,
+    );
+    assert.equal(deniedOffsetsV0.entries[0]!.errorCode, 29);
+    assert.equal(deniedOffsetsV0.entries[0]!.offset, -1);
+
+    const deniedCreate = await client.request(19, 0, createTopicsBody([{ name: 'approvals' }]));
+    assert.equal(deniedCreate.i32(), 1);
+    assert.equal(deniedCreate.str(), 'approvals');
+    assert.equal(deniedCreate.i16(), 29);
+    assert.equal(deniedCreate.str(), 'not authorized');
+    assert.equal(store.queue('acme', 'default', 'approvals'), undefined);
+
+    const invalidCreate = await client.request(19, 0, createTopicsBody([{ name: 'bad name!' }]));
+    assert.equal(invalidCreate.i32(), 1);
+    assert.equal(invalidCreate.str(), 'bad name!');
+    assert.equal(invalidCreate.i16(), 42);
+
+    governance.bindOperations('acme', {
+      items: [
+        {
+          roleId: 'producer',
+          resourceId: 'mqs.queue:default:orders',
+          operationSet: ['mqs.queue:describe'],
+        },
+      ],
+    });
+    const visibleExplicit = parseMetadata(
+      await client.request(3, 1, metadataBody(['orders', 'ghost'])),
+      1,
+    );
+    assert.deepEqual(
+      visibleExplicit.topics.map((topic) => [topic.name, topic.errorCode]),
+      [['orders', 0]],
+    );
+    const visibleAll = parseMetadata(await client.request(3, 1, metadataBody(null)), 1);
+    assert.deepEqual(
+      visibleAll.topics.map((topic) => topic.name),
+      ['orders'],
+    );
+
+    const allowedOffsetsV1 = parseListOffsets(
+      await client.request(2, 1, listOffsetsBody([{ topic: 'orders', partition: 0, timestamp: -1 }], false)),
+      1,
+    );
+    assert.equal(allowedOffsetsV1.entries[0]!.errorCode, 0);
+    assert.equal(allowedOffsetsV1.entries[0]!.offset, 0);
+    const allowedOffsetsV0 = parseListOffsets(
+      await client.request(2, 0, listOffsetsBody([{ topic: 'orders', partition: 0, timestamp: 10 }], true)),
+      0,
+    );
+    assert.equal(allowedOffsetsV0.entries[0]!.errorCode, 0);
+    assert.equal(allowedOffsetsV0.entries[0]!.offset, 0);
+    const missingOffsets = parseListOffsets(
+      await client.request(2, 1, listOffsetsBody([{ topic: 'missing', partition: 0, timestamp: -1 }], false)),
+      1,
+    );
+    assert.equal(missingOffsets.entries[0]!.errorCode, 3);
+    assert.equal(missingOffsets.entries[0]!.offset, -1);
+
+    governance.registerResource('acme', {
+      resourceId: 'mqs.queue:default:approvals',
+      kind: 'mqs.queue',
+      attributes: { queue: 'approvals' },
+    });
+    governance.bindOperations('acme', {
+      items: [
+        {
+          roleId: 'producer',
+          resourceId: 'mqs.queue:default:approvals',
+          operationSet: ['mqs.queue:create'],
+        },
+      ],
+    });
+    const allowedCreate = await client.request(19, 0, createTopicsBody([{ name: 'approvals' }]));
+    assert.equal(allowedCreate.i32(), 1);
+    assert.equal(allowedCreate.str(), 'approvals');
+    assert.equal(allowedCreate.i16(), 0);
+    assert.equal(allowedCreate.str(), null);
+    assert.ok(store.queue('acme', 'default', 'approvals') !== undefined);
+    socket.destroy();
+  } finally {
+    await listener.close();
+  }
+});
+
 test('kafka produce and fetch enforce governance bindings per request', async () => {
   const store = createMqsStore({ now: () => 10_000 });
   const governance = createMqsGovernance(store, testAuthzPrimitives());

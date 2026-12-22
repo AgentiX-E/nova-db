@@ -417,7 +417,11 @@ function metadataBody(topic: string): Buffer {
   return new Writer().i32(1).str(topic).build();
 }
 
-function parseMetadata(reader: Reader): { brokerPort: number; errorCode: number } {
+function parseMetadata(reader: Reader): {
+  brokerPort: number;
+  errorCode: number;
+  topics: { name: string; errorCode: number }[];
+} {
   const brokerCount = reader.i32();
   let brokerPort = 0;
   for (let index = 0; index < brokerCount; index += 1) {
@@ -427,8 +431,47 @@ function parseMetadata(reader: Reader): { brokerPort: number; errorCode: number 
   }
   reader.i32();
   const topicCount = reader.i32();
-  const errorCode = topicCount > 0 ? reader.i16() : 0;
-  return { brokerPort, errorCode };
+  const topics: { name: string; errorCode: number }[] = [];
+  for (let index = 0; index < topicCount; index += 1) {
+    const errorCode = reader.i16();
+    const name = reader.str() ?? '';
+    reader.i8();
+    const partitions = reader.i32();
+    for (let partitionIndex = 0; partitionIndex < partitions; partitionIndex += 1) {
+      reader.i16();
+      reader.i32();
+      reader.i32();
+      const replicas = reader.i32();
+      for (let replica = 0; replica < replicas; replica += 1) reader.i32();
+      const isr = reader.i32();
+      for (let member = 0; member < isr; member += 1) reader.i32();
+    }
+    topics.push({ name, errorCode });
+  }
+  const errorCode = topics.length > 0 ? topics[0]!.errorCode : 0;
+  return { brokerPort, errorCode, topics };
+}
+
+function listOffsetsBody(topic: string): Buffer {
+  return new Writer().i32(-1).i32(1).str(topic).i32(1).i32(0).i64(-1).build();
+}
+
+function parseListOffsets(reader: Reader): { errorCode: number; offset: number }[] {
+  reader.i32();
+  const count = reader.i32();
+  const entries: { errorCode: number; offset: number }[] = [];
+  for (let topicIndex = 0; topicIndex < count; topicIndex += 1) {
+    reader.str();
+    const partitions = reader.i32();
+    for (let partitionIndex = 0; partitionIndex < partitions; partitionIndex += 1) {
+      reader.i32();
+      const errorCode = reader.i16();
+      reader.i64();
+      const offset = reader.i64();
+      entries.push({ errorCode, offset });
+    }
+  }
+  return entries;
 }
 
 interface SqsReply {
@@ -590,6 +633,15 @@ test('mqs kafka wire and mtls project onto the shared queue log', async () => {
       const meta = parseMetadata(await secure.client.request(3, 1, metadataBody('orders')));
       assert.equal(meta.brokerPort, tlsPort);
       assert.equal(meta.errorCode, 0);
+      assert.deepEqual(meta.topics, []);
+
+      const deniedCreate = await secure.client.request(19, 0, createTopicsBody(['approvals']));
+      assert.equal(deniedCreate.i32(), 1);
+      assert.equal(deniedCreate.str(), 'approvals');
+      assert.equal(deniedCreate.i16(), 29);
+      assert.equal(deniedCreate.str(), 'not authorized');
+      const deniedOffsets = parseListOffsets(await secure.client.request(2, 1, listOffsetsBody('orders')));
+      assert.deepEqual(deniedOffsets, [{ errorCode: 29, offset: -1 }]);
 
       const denied = parseProduce(
         await secure.client.request(0, 2, produceBody('orders', ['from-tls-denied'])),
@@ -603,12 +655,17 @@ test('mqs kafka wire and mtls project onto the shared queue log', async () => {
           {
             roleId: 'producer',
             resourceId: 'mqs.queue:default:orders',
-            operationSet: ['mqs.queue:send'],
+            operationSet: ['mqs.queue:send', 'mqs.queue:describe'],
           },
         ],
       });
       assert.equal(bound.status, 201);
       assert.deepEqual(bound.body['results'], { code: 'OK', materialized: 1 });
+
+      const visibleMeta = parseMetadata(await secure.client.request(3, 1, metadataBody('orders')));
+      assert.deepEqual(visibleMeta.topics, [{ name: 'orders', errorCode: 0 }]);
+      const visibleOffsets = parseListOffsets(await secure.client.request(2, 1, listOffsetsBody('orders')));
+      assert.deepEqual(visibleOffsets, [{ errorCode: 0, offset: 2 }]);
 
       const produced = parseProduce(
         await secure.client.request(0, 2, produceBody('orders', ['from-tls'])),
@@ -616,6 +673,27 @@ test('mqs kafka wire and mtls project onto the shared queue log', async () => {
       );
       assert.equal(produced[0]!.errorCode, 0);
       assert.equal(produced[0]!.baseOffset, 2);
+
+      const registered = await postJson(base, '/control/mqs/resources', {
+        resourceId: 'mqs.queue:default:approvals',
+        kind: 'mqs.queue',
+        attributes: { queue: 'approvals' },
+      });
+      assert.equal(registered.status, 201);
+      const createBound = await postJson(base, '/control/mqs/bindings', {
+        items: [
+          {
+            roleId: 'producer',
+            resourceId: 'mqs.queue:default:approvals',
+            operationSet: ['mqs.queue:create'],
+          },
+        ],
+      });
+      assert.equal(createBound.status, 201);
+      const createdApproval = await secure.client.request(19, 0, createTopicsBody(['approvals']));
+      assert.equal(createdApproval.i32(), 1);
+      assert.equal(createdApproval.str(), 'approvals');
+      assert.equal(createdApproval.i16(), 0);
     } finally {
       secure.client.close();
     }
