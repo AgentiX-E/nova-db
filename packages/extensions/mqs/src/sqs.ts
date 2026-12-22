@@ -25,6 +25,7 @@ import type {
 import {
   DEFAULT_QUEUE_ATTRIBUTES,
   DEFAULT_SUBSCRIPTION_ID,
+  MQS_DEFAULT_PROJECT,
   MQS_STATE_FILENAME,
   createMqsStore,
 } from './store.ts';
@@ -56,7 +57,6 @@ export interface SqsPlane {
   dispatch(tenant: string, host: string, action: string, params: Readonly<Record<string, unknown>>): unknown;
 }
 
-const DEFAULT_PROJECT = 'default';
 const QUEUE_NAME_PATTERN = /^[A-Za-z0-9_-]{1,76}(?:\.fifo)?$/;
 const BATCH_ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
 const NUMERIC_ATTRIBUTE_BOUNDS: Readonly<Record<string, readonly [number, number]>> = Object.freeze({
@@ -343,11 +343,15 @@ function batchEntries(
   return out;
 }
 
+export function isValidQueueName(raw: unknown): boolean {
+  return typeof raw === 'string' && QUEUE_NAME_PATTERN.test(raw);
+}
+
 export function validateQueueName(raw: unknown): string {
-  if (typeof raw !== 'string' || !QUEUE_NAME_PATTERN.test(raw)) {
+  if (!isValidQueueName(raw)) {
     fail('InvalidParameterValue', 'QueueName must match the SQS queue name grammar.');
   }
-  return raw;
+  return raw as string;
 }
 
 export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
@@ -379,7 +383,7 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         fail('InvalidAddress', 'QueueUrl is not a valid queue address.');
       }
     }
-    const queue = store.queue(tenant, DEFAULT_PROJECT, name);
+    const queue = store.queue(tenant, MQS_DEFAULT_PROJECT, name);
     if (queue === undefined) {
       fail('QueueDoesNotExist', `The specified queue ${name} does not exist for this tenant.`);
     }
@@ -470,25 +474,17 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
     } else if (params['MessageGroupId'] !== undefined) {
       fail('InvalidParameterValue', 'MessageGroupId is only valid for FIFO queues.');
     }
-    const seq = queue.nextSeq;
-    queue.nextSeq += 1;
-    const message: MqsMessageState = {
-      seq,
-      messageId: `msg-${queue.tenant}-${queue.name}-${seq}`,
+    const message = store.append(queue, {
       body: bodyRaw,
-      md5Body: md5Hex(bodyRaw),
+      sentAtMs: timestamp,
+      visibleAtMs: timestamp + delay * 1000,
       messageAttributes: attributes,
       md5MessageAttributes:
         attributes === undefined ? undefined : md5Hex(canonicalRecord(attributes)),
       systemAttributes,
-      sentAtMs: timestamp,
-      visibleAtMs: timestamp + delay * 1000,
       groupId,
       dedupId,
-      sequenceNumber: queue.fifo ? String(seq).padStart(20, '0') : undefined,
-    };
-    queue.messages.set(seq, message);
-    queue.modifiedAtMs = timestamp;
+    });
     return {
       MD5OfMessageBody: message.md5Body,
       ...(message.md5MessageAttributes === undefined
@@ -582,7 +578,7 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
       return { kind: 'time', timeMs: optionalInteger(params, 'Time', 0, Number.MAX_SAFE_INTEGER)! * 1000 };
     }
     const name = requireString(params, 'Snapshot');
-    const snapshot = store.snapshots(tenant, DEFAULT_PROJECT).get(name);
+    const snapshot = store.snapshots(tenant, MQS_DEFAULT_PROJECT).get(name);
     if (snapshot === undefined) {
       fail('SNAPSHOT_NOT_FOUND', `The snapshot ${name} does not exist.`);
     }
@@ -598,7 +594,7 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
     const maxResults = optionalInteger(params, 'MaxResults', 1, 1000) ?? 100;
     const nextToken = optionalString(params, 'NextToken');
     let names = store
-      .peekQueues(tenant, DEFAULT_PROJECT)
+      .peekQueues(tenant, MQS_DEFAULT_PROJECT)
       .map((queue) => queue.name)
       .filter((name) => name.startsWith(prefix))
       .sort();
@@ -624,7 +620,7 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         const requested = parseQueueAttributes(params['Attributes'], 'create');
         const tags = parseTags(params['Tags']);
         const fifo = name.endsWith('.fifo') || requested['FifoQueue'] === 'true';
-        const queues = store.queues(tenant, DEFAULT_PROJECT);
+        const queues = store.queues(tenant, MQS_DEFAULT_PROJECT);
         const existing = queues.get(name);
         if (existing !== undefined) {
           for (const [key, value] of Object.entries(requested)) {
@@ -637,13 +633,13 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
         const attributes = new Map<string, string>(Object.entries(DEFAULT_QUEUE_ATTRIBUTES));
         for (const [key, value] of Object.entries(requested)) attributes.set(key, value);
         attributes.set('FifoQueue', String(fifo));
-        store.addQueue(tenant, DEFAULT_PROJECT, name, fifo, attributes, new Map(Object.entries(tags)), timestamp);
+        store.addQueue(tenant, MQS_DEFAULT_PROJECT, name, fifo, attributes, new Map(Object.entries(tags)), timestamp);
         store.save();
         return { QueueUrl: queueUrl(host, tenant, name) };
       }
       case 'GetQueueUrl': {
         const name = validateQueueName(params['QueueName']);
-        if (store.queue(tenant, DEFAULT_PROJECT, name) === undefined) {
+        if (store.queue(tenant, MQS_DEFAULT_PROJECT, name) === undefined) {
           fail('QueueDoesNotExist', `The specified queue ${name} does not exist for this tenant.`);
         }
         return { QueueUrl: queueUrl(host, tenant, name) };

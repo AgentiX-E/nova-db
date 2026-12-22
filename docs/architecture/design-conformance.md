@@ -862,6 +862,74 @@ document faces over committed ontology records, with an `ontology` startup block
   integration/CDC, true long polling and data-plane governance bindings, and the Kafka wire
   remains open.
 
+## D-N8u corrections (MQS Kafka binary wire, mTLS and SASL PLAIN)
+
+- **Modules.** New `packages/extensions/mqs/src/kafka.ts` owns the non-flexible Kafka frame
+  codec (length-prefixed `apiKey`/`apiVersion`/`correlationId` headers, nullable client id,
+  magic-1 message sets with CRC32), eight ApiKey handlers (Produce, Fetch, ListOffsets,
+  Metadata, SaslHandshake, ApiVersions, CreateTopics, SaslAuthenticate), the SASL PLAIN
+  session state and the plaintext/TLS 1.3 listeners. `store.ts` gains
+  `MQS_DEFAULT_PROJECT` and a shared `append()` used by both `sqs.ts` and the Kafka
+  producer so message ids, MD5 digests, sequence numbers and persistence are identical;
+  `sqs.ts` exports `isValidQueueName` for topic validation; `gateway.ts` exposes the
+  shared `store` and `index.ts` re-exports the listener. `packages/specs` adds
+  `MqsKafkaConfig`/`MqsKafkaTlsConfig`/`MqsKafkaUserRecord` types, `config.ts` parses and
+  validates `mqs.kafka.*` (defaults stay disabled on `127.0.0.1:9092`, TLS port 9093,
+  tenant `default`, empty users), and the node composition root builds the listener only
+  when `extensions.mqs` and `mqs.kafka.enabled` are both true, starting and closing it
+  together with HTTP and PostgreSQL and returning the bound `kafka` ports from
+  `NovaServer.listen()`.
+- **Behavior.** Passwords are converted at parse time to SHA-256 hex digests and plaintext
+  is never retained; usernames follow `[A-Za-z0-9][A-Za-z0-9_.@-]{0,47}` with duplicates
+  rejected; the TLS block requires PEM key/cert/CA, checks that the key matches the
+  certificate and that CA parses as X.509, and fails as `invalid TLS material` otherwise;
+  `requireSasl` or a TLS block requires a non-empty user table. The listener advertises
+  exact ApiVersion ranges and rejects out-of-range versions with code 35; unknown topics
+  and non-zero partitions answer code 3; invalid topic names answer 42; SASL PLAIN uses
+  constant-time digest comparison, answers 33 for non-PLAIN mechanisms, 34 for business
+  requests before SASL, and 58 for malformed, unknown or wrong-password credentials. A
+  successful authentication switches the session to the user's tenant while unauthenticated
+  plaintext sessions use the configured tenant. The TLS 1.3 listener requires client
+  certificates signed by `mqs.kafka.tls.ca` and always requires SASL. Produce appends
+  records through the shared store (record timestamp becomes `sentAtMs`, zero uses server
+  time) and saves; Fetch returns at most 100 records from the requested offset with the
+  high watermark; ListOffsets returns `nextSeq - 1` for `-1`; CreateTopics creates and
+  persists queues, including `.fifo` detection.
+- **Defects found while implementing.** Three issues surfaced and were corrected without
+  relaxing any gate. First, a Kafka record produced with a 1970 timestamp became
+  immediately invisible to SQS and subscription consumers because `visibleFor` applies the
+  queue retention window to `sentAtMs`; the cross-protocol test now produces with the
+  current time, and the CreateTime-to-`sentAtMs` mapping (zero → server time) is documented
+  as the contract rather than silently clamped. Second, Node's TLS 1.3 server rejects a
+  missing or wrong-CA client certificate after the client has already emitted
+  `secureConnect` (post-handshake alert), so an assertion expecting the connect promise
+  itself to reject passed nothing; verification now listens for `error`/`close` and
+  confirms the server never attaches a session to the rejected socket. Third, the exported
+  `NovaServer.listen()` interface did not yet expose the `kafka` binding returned by the
+  implementation, so the real wire tests failed type-checking until the contract was
+  updated to report `{host, port, tls?}` for the Kafka listener.
+- **Evidence.** New `packages/extensions/mqs/test/kafka.test.ts` (5 tests: ApiVersions and
+  version gates, pipelined and fragmented frames, malformed and oversize framing, full
+  Metadata/CreateTopics/Produce/Fetch/ListOffsets/SASL matrix, SASL gating across API
+  versions, malformed record sets, bind failure, TLS failure and clean socket teardown),
+  new `packages/node/test/mqs-kafka-wire.test.ts` (2 real TCP/TLS 1.3 server tests with
+  generated CA, server and client certificates covering mTLS rejection of missing and
+  foreign-CA certificates, TLS-side SASL gating and tenant switch, both cross-protocol
+  directions and restart recovery) and an extended `packages/node/test/config.test.ts`
+  (defaults, full valid configuration with SHA-256 password hashing, TLS mismatch and
+  malformed material, validation matrix and the `extensions.mqs` dependency). Verified by
+  523 real tests, 112 source files at or above 95 percent in all four dimensions (98 at
+  100 percent; `kafka.ts` branches 99.52 percent), lint clean across 222 modules, the
+  layout gate (11 documented packages, 0 known deviations) and the documentation gate.
+  Cost is CNY 0.
+- **Honest gaps.** Records are single-record magic-1 message sets without compression,
+  v2 record batches, transactions, idempotent producers or consumer groups; each queue
+  maps to one logical partition; the listener maps authenticated identities and
+  certificates to tenants but does not yet evaluate per-resource governance authorization
+  (no broker error code 29 path) and has no public-client matrix or throughput benchmark
+  yet; the queue plane still lacks WAL/CDC integration, true long polling, `SetQueueAttributes`
+  policy upload and cross-account IAM evaluation.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -909,9 +977,10 @@ document faces over committed ontology records, with an `ontology` startup block
    seek and snapshot persistence by D-N8r, the virtualization extension was relocated to
    `packages/extensions/dvs` as `@agentix-e/novadb-extension-dvs` by D-N8s, and SQS queue
    permissions (`AddPermission`/`RemovePermission`, the `Policy` attribute and Query
-   permission parameter mapping) by D-N8t (Kafka wire, `SetQueueAttributes` policy upload,
-   cross-account evaluation, long polling, WAL integration/CDC and governance bindings
-   remain open).
+   permission parameter mapping) by D-N8t, and the Kafka non-flexible binary wire with
+   TLS 1.3 mTLS and SASL PLAIN by D-N8u (`SetQueueAttributes` policy upload, cross-account
+   evaluation, long polling, WAL integration/CDC, governance bindings and per-resource
+   Kafka authorization remain open).
 
 ## Rules for future iterations
 

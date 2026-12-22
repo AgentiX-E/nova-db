@@ -540,8 +540,9 @@ node HTTP composition root only when their capability switch is enabled:
   an AWS SQS-compatible protocol entry on `POST /` (AWS JSON 1.0 and Query/XML encodings);
   since D-N8r both faces share one queue log with filter-bearing named subscriptions,
   independent watermarks and leases, `:pull`/`:acknowledge`/`:modifyAckDeadline`/`:seek`
-  custom methods, an SQS `Seek` action and atomic `mqs-state.json` persistence (section
-  3.13).
+  custom methods, an SQS `Seek` action and atomic `mqs-state.json` persistence; since D-N8u
+  a Kafka non-flexible binary listener over plaintext TCP and TLS 1.3 mTLS with SASL PLAIN
+  shares that same store (section 3.13).
 - **DVS / Virtualization (`packages/extensions/dvs`, `@agentix-e/novadb-extension-dvs`).**
   Provides a deterministic connector registry accepting the built-in kinds
   (`novadb`, `postgres`, `mysql`, `duckdb`, `trino`, `aws-s3`, `gcp-gcs`) and `x-*`
@@ -623,7 +624,7 @@ and the condition-language authorization layer are not yet emitted; snapshots ar
 committed ontology records only, so catalog/binding/vocabulary commit artifacts, ABox
 generation from table rows and `ontology.mapping.sync` scanning remain open.
 
-### 3.13 MQS shared queue store, subscriptions and SQS protocol surface (D-N8q, D-N8r)
+### 3.13 MQS shared queue store, subscriptions, SQS protocol surface and Kafka binary wire (D-N8q, D-N8r, D-N8u)
 
 `packages/extensions/mqs/src/wire.ts` encodes and decodes the two AWS SQS wire protocols
 and `sqs.ts` owns the queue plane; the MQS gateway registers a single `POST /` route that
@@ -704,13 +705,39 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
   `RemovePermission` succeeds idempotently for unknown labels. The Query decoder maps
   `AWSAccountId.N`/`ActionName.N` onto `AWSAccountIds`/`Actions` so both encodings reach the
   same validation.
+- **Kafka binary wire (D-N8u).** `kafka.ts` exposes the same shared queue store through a
+  non-flexible Kafka binary listener on a plaintext TCP port and, when `mqs.kafka.tls` is
+  configured, a TLS 1.3 mTLS port (`minVersion: 'TLSv1.3'`, `requestCert: true`,
+  `rejectUnauthorized: true`, SASL required on that port). Requests are length-prefixed
+  frames (`int16 apiKey`, `int16 apiVersion`, `int32 correlationId`, nullable client id and
+  body) capped at 16 MiB; malformed lengths or framing close the socket. The advertised
+  ApiVersions table holds eight keys: Produce 0-2, Fetch 0-2, ListOffsets 0-1, Metadata
+  0-1, SaslHandshake 0, ApiVersions 0, CreateTopics 0 and SaslAuthenticate 0; unsupported
+  versions answer error code 35. Metadata reports broker/controller/partition data and
+  code 3 for unknown topics; CreateTopics validates SQS queue names (code 42 when invalid),
+  marks `.fifo` queues and persists new queues; Produce decodes magic-1 message sets with
+  CRC32 validation, appends records to the shared queue log using the record timestamp as
+  `sentAtMs` (zero falls back to server time), returns base offsets and persists; Fetch
+  returns slices of at most 100 records from the requested offset with the high watermark;
+  ListOffsets returns the latest offset for `-1` and 0 otherwise. SASL PLAIN parses
+  `\0user\0password`, compares SHA-256 password digests in constant time, switches the
+  session to the user's tenant, and answers error codes 34 (business request before SASL),
+  33 (unsupported mechanism) and 58 (authentication failure). Because both faces share
+  `MqsStore`, Kafka-produced records are visible to SQS `ReceiveMessage` and Pub/Sub
+  `:pull`, and SQS `SendMessage` records are visible to Kafka Fetch. The listener is
+  configured under `mqs.kafka` and starts only when `extensions.mqs` and `mqs.kafka.enabled`
+  are both true; `NovaServer.listen()` reports the bound Kafka ports alongside HTTP and
+  PostgreSQL.
 
 Honest limits: the queue plane is not integrated with the commit-chain WAL and has no CDC
 yet; `WaitTimeSeconds` is validated but receives do not long-poll; the root route and
 `/mqs/*` queue URLs have no `dataPlaneOperation` mapping or governance bindings; queue
 permission statements are recorded and projected as policy documents but cross-account IAM
-evaluation and `SetQueueAttributes` policy upload remain future work; the Kafka binary wire
-remains future work.
+evaluation and `SetQueueAttributes` policy upload remain future work; the Kafka wire
+listener does not yet evaluate per-resource governance authorization (no broker error code
+29 path), supports only single-record magic-1 message sets (no compressed or v2 record
+batches, transactions, idempotent producers or consumer groups) and maps one logical
+partition per queue.
 
 ## 4. Data model
 

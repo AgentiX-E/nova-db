@@ -923,3 +923,133 @@ test('ontology configuration rejects malformed and frozen-unsafe values', () => 
     assert.throws(() => parseUserConfig({ dataDir: '/tmp/nova', ontology }), { message });
   }
 });
+
+test('parseUserConfig validates the MQS Kafka listener block', () => {
+  const defaults = parseUserConfig({ dataDir: '/tmp/nova' });
+  assert.deepEqual(defaults.mqs, {
+    kafka: {
+      enabled: false,
+      host: '127.0.0.1',
+      port: 9092,
+      tenant: 'default',
+      requireSasl: false,
+      users: [],
+      tls: null,
+    },
+  });
+  assert.ok(Object.isFrozen(defaults.mqs));
+  assert.ok(Object.isFrozen(defaults.mqs.kafka));
+
+  const empty = parseUserConfig({ dataDir: '/tmp/nova', mqs: {} });
+  assert.equal(empty.mqs.kafka.enabled, false);
+
+  const configured = parseUserConfig({
+    dataDir: '/tmp/nova',
+    mqs: {
+      kafka: {
+        enabled: true,
+        host: '127.0.0.1',
+        port: 0,
+        tenant: 'acme',
+        requireSasl: true,
+        users: [{ username: 'producer', tenant: 'acme', password: 'secret' }],
+      },
+    },
+  });
+  assert.equal(configured.mqs.kafka.enabled, true);
+  assert.equal(configured.mqs.kafka.port, 0);
+  assert.equal(configured.mqs.kafka.tenant, 'acme');
+  assert.equal(configured.mqs.kafka.requireSasl, true);
+  assert.equal(configured.mqs.kafka.users.length, 1);
+  assert.equal(configured.mqs.kafka.users[0]!.tenant, 'acme');
+  assert.equal(
+    configured.mqs.kafka.users[0]!.passwordSha256,
+    '2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b',
+  );
+  assert.ok(Object.isFrozen(configured.mqs.kafka));
+  assert.ok(Object.isFrozen(configured.mqs.kafka.users));
+
+  const defaultTenantUser = parseUserConfig({
+    dataDir: '/tmp/nova',
+    mqs: {
+      kafka: { enabled: false, users: [{ username: 'worker', password: 'pw' }] },
+    },
+  });
+  assert.equal(defaultTenantUser.mqs.kafka.users[0]!.tenant, 'default');
+  assert.equal(defaultTenantUser.mqs.kafka.host, '127.0.0.1');
+
+  const cases: readonly [unknown, string][] = [
+    ['x', 'mqs: must be an object'],
+    [{ extra: true }, 'mqs.extra: unknown configuration key'],
+    [{ kafka: 'x' }, 'mqs.kafka: must be an object'],
+    [{ kafka: { extra: true } }, 'mqs.kafka.extra: unknown configuration key'],
+    [{ kafka: { enabled: 'yes' } }, 'mqs.kafka.enabled: must be a boolean'],
+    [{ kafka: { host: '' } }, 'mqs.kafka.host: must be a non-empty string'],
+    [{ kafka: { host: 7 } }, 'mqs.kafka.host: must be a non-empty string'],
+    [{ kafka: { port: 70000 } }, 'mqs.kafka.port: must be in [0, 65535]'],
+    [{ kafka: { port: '1' } }, 'mqs.kafka.port: must be an integer'],
+    [{ kafka: { tenant: 'Bad!' } }, 'mqs.kafka.tenant: must match [a-z0-9][a-z0-9-]{0,31}'],
+    [{ kafka: { tenant: 7 } }, 'mqs.kafka.tenant: must match [a-z0-9][a-z0-9-]{0,31}'],
+    [{ kafka: { requireSasl: 'yes' } }, 'mqs.kafka.requireSasl: must be a boolean'],
+    [{ kafka: { users: 'x' } }, 'mqs.kafka.users: must be an array'],
+    [{ kafka: { users: [{}] } }, 'mqs.kafka.users[0].username: must match [A-Za-z0-9][A-Za-z0-9_.@-]{0,47}'],
+    [{ kafka: { users: [{ username: '-bad', password: 'x' }] } }, 'mqs.kafka.users[0].username: must match [A-Za-z0-9][A-Za-z0-9_.@-]{0,47}'],
+    [{ kafka: { users: [{ username: 'user', tenant: 'Bad!', password: 'x' }] } }, 'mqs.kafka.users[0].tenant: must match [a-z0-9][a-z0-9-]{0,31}'],
+    [{ kafka: { users: [{ username: 'user' }] } }, 'mqs.kafka.users[0].password: is required and must be a non-empty string'],
+    [{ kafka: { users: [{ username: 'user', password: '' }] } }, 'mqs.kafka.users[0].password: is required and must be a non-empty string'],
+    [
+      { kafka: { users: [{ username: 'user', password: 'x' }, { username: 'user', password: 'y' }] } },
+      'mqs.kafka.users[1].username: duplicate user user',
+    ],
+    [{ kafka: { requireSasl: true, users: [] } }, 'mqs.kafka.users: must not be empty when SASL is required'],
+    [{ kafka: { tls: 'x' } }, 'mqs.kafka.tls: must be an object'],
+    [{ kafka: { tls: { key: 5 } } }, 'mqs.kafka.tls.key: must be a PEM block'],
+    [{ kafka: { tls: { key: 'nokey' } } }, 'mqs.kafka.tls.key: must be a PEM block'],
+    [{ kafka: { tls: { key: '-----BEGIN PRIVATE KEY-----', cert: 'x' } } }, 'mqs.kafka.tls.key: must be a PEM block'],
+    [
+      { kafka: { tls: { key: '-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----', cert: 'x' } } },
+      'mqs.kafka.tls.cert: must be a PEM block',
+    ],
+    [
+      { kafka: { tls: { key: '-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----', cert: '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----' } } },
+      'mqs.kafka.tls.ca: must be a PEM block',
+    ],
+    [
+      { kafka: { tls: { key: '-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----', cert: '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----', ca: 'x' } } },
+      'mqs.kafka.tls.ca: must be a PEM block',
+    ],
+    [
+      {
+        kafka: {
+          tls: {
+            key: '-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----',
+            cert: '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----',
+            ca: '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----',
+          },
+        },
+      },
+      'mqs.kafka.tls: invalid TLS material:',
+    ],
+    [{ kafka: { tls: { port: 70000 } } }, 'mqs.kafka.tls.port: must be in [0, 65535]'],
+    [{ kafka: { tls: { port: 0 } } }, 'mqs.kafka.tls.key: must be a PEM block'],
+  ];
+  for (const [mqs, message] of cases) {
+    if (message.endsWith(':')) {
+      assert.throws(() => parseUserConfig({ dataDir: '/tmp/nova', mqs }), {
+        message: new RegExp(`^${message}`),
+      });
+    } else {
+      assert.throws(() => parseUserConfig({ dataDir: '/tmp/nova', mqs }), { message });
+    }
+  }
+
+  assert.throws(
+    () =>
+      parseUserConfig({
+        dataDir: '/tmp/nova',
+        extensions: { mqs: false },
+        mqs: { kafka: { enabled: true } },
+      }),
+    { message: 'mqs.kafka.enabled: requires extensions.mqs' },
+  );
+});

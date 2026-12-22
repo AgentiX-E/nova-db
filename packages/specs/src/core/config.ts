@@ -104,6 +104,37 @@ export interface WorkbenchAuditConfig {
   readonly enabled: boolean;
 }
 
+/** SASL PLAIN account for the MQS Kafka wire listener. */
+export interface MqsKafkaUserRecord {
+  readonly username: string;
+  readonly tenant: string;
+  readonly passwordSha256: string;
+}
+
+/** TLS 1.3 client-certificate listener material for the MQS Kafka wire. */
+export interface MqsKafkaTlsConfig {
+  readonly port: number;
+  readonly key: string;
+  readonly cert: string;
+  readonly ca: string;
+}
+
+/** Kafka binary wire listener configuration owned by the MQS extension. */
+export interface MqsKafkaConfig {
+  readonly enabled: boolean;
+  readonly host: string;
+  readonly port: number;
+  readonly tenant: string;
+  readonly requireSasl: boolean;
+  readonly users: readonly MqsKafkaUserRecord[];
+  readonly tls: MqsKafkaTlsConfig | null;
+}
+
+/** MQS extension startup configuration. */
+export interface MqsConfig {
+  readonly kafka: MqsKafkaConfig;
+}
+
 /** Durable workbench session state switch (link buses and audit chains). */
 export interface WorkbenchPersistenceConfig {
   readonly enabled: boolean;
@@ -181,6 +212,7 @@ export interface UserConfig {
   readonly storage: StorageConfig;
   readonly limits: LimitsConfig;
   readonly pg: PgConfig;
+  readonly mqs: MqsConfig;
   readonly federation: ServiceFederationConfig;
   readonly workbench: WorkbenchConfig;
   readonly llm: LlmConfig;

@@ -930,8 +930,73 @@ Current limits: persistence is a node-local JSON file rather than a commit-chain
 and there is no CDC yet, `WaitTimeSeconds` is validated but receives do not long-poll,
 and the SQS and subscription routes have no data-plane tenancy operation mapping yet.
 Queue permissions are recorded and projected as policy documents, but cross-account IAM
-evaluation, `SetQueueAttribute` policy upload and the Kafka binary wire are not
-implemented.
+evaluation and `SetQueueAttribute` policy upload are not implemented.
+
+#### 7.7.2 MQS Kafka binary wire listener (D-N8u)
+
+When `config.extensions.mqs` is true and `config.mqs.kafka.enabled` is true, the server
+also opens a Kafka non-flexible binary listener on the shared queue store, so Kafka
+producers and consumers read and write the same queues as the SQS and Pub/Sub faces. The
+plaintext listener binds `mqs.kafka.host`/`mqs.kafka.port`; when `mqs.kafka.tls` is set
+the server additionally binds a TLS 1.3 listener on `mqs.kafka.tls.port` (default 9093)
+that requires a client certificate signed by the configured CA and always requires SASL
+PLAIN. Configuration is validated at startup:
+
+```json
+{
+  "extensions": { "mqs": true },
+  "mqs": {
+    "kafka": {
+      "enabled": true,
+      "host": "127.0.0.1",
+      "port": 9092,
+      "tenant": "default",
+      "requireSasl": false,
+      "users": [{ "username": "producer", "password": "mqs-secret", "tenant": "default" }],
+      "tls": { "port": 9093, "key": "<PEM>", "cert": "<PEM>", "ca": "<PEM>" }
+    }
+  }
+}
+```
+
+`mqs.kafka` accepts only `enabled`, `host`, `port`, `tenant`, `requireSasl`, `users` and
+`tls`. User passwords are converted to SHA-256 hex digests during configuration parsing;
+the plaintext password is never kept in the parsed configuration. Usernames must match
+`[A-Za-z0-9][A-Za-z0-9_.@-]{0,47}` and must be unique; a user's `tenant` defaults to
+`default`. `requireSasl` or a non-null `tls` block requires at least one user. TLS
+material must be parsable PEM and the private key must match the certificate, otherwise
+startup fails with `invalid TLS material` or a mismatch error.
+
+Protocol support (non-flexible requests and responses, 4-byte length prefix, `int16`
+apiKey, `int16` apiVersion, `int32` correlationId, nullable client id):
+
+| ApiKey | Versions | Behavior |
+|---|---|---|
+| ApiVersions (18) | 0 | Returns an error code (0) and the eight advertised ApiKeys with their version ranges |
+| Metadata (3) | 0–1 | Broker node (`mqs.kafka.host` and the listener port), controller id, partition leader and replicas; unknown topics answer error code 3, explicit `-1` lists all queues sorted |
+| CreateTopics (19) | 0 | Creates a queue with default attributes; `*.fifo` becomes a FIFO queue; invalid SQS queue names answer error code 42; new queues are persisted |
+| Produce (0) | 0–2 | Decodes magic-1 message sets with CRC32 validation; each record is appended through the shared queue store (record timestamp becomes `sentAtMs`, zero uses server time; null values become empty bodies) and persisted; per-partition base offset and error code 3 for unknown topics or non-zero partitions |
+| Fetch (1) | 0–2 | Returns records from the requested offset (at most 100) as a magic-1 message set with the high watermark; unknown topics or non-zero partitions answer error code 3 with an empty set |
+| ListOffsets (2) | 0–1 | `timestamp = -1` returns the latest offset; any other timestamp returns 0; unknown topics answer error code 3 with offset `-1` |
+| SaslHandshake (17) | 0 | Only `PLAIN` is accepted; other mechanisms answer error code 33 |
+| SaslAuthenticate (36) | 0 | Parses SASL PLAIN payload `\0user\0password`, verifies the stored SHA-256 digest in constant time, and switches the session to the user's tenant; malformed payloads, unknown users or wrong passwords answer error code 58 |
+| Any other | — | Unsupported API keys or versions answer error code 35 |
+
+SASL gating: when the listener (or the TLS port) requires SASL, every business request
+before a successful `SaslAuthenticate` answers error code 34; `SaslHandshake` and
+`SaslAuthenticate` remain available. Records written over Kafka appear to SQS
+`ReceiveMessage` and Pub/Sub `:pull` with the same message ordering and retention rules,
+and SQS `SendMessage` records appear in Kafka `Fetch`; because Kafka record timestamps
+become `sentAtMs`, a producer that supplies a timestamp older than the queue retention
+window creates an immediately expired record, so producers should send current
+timestamps or zero. Queues, records and offsets persist through `mqs-state.json` and
+survive restart.
+
+Current Kafka limits: the listener supports single-record magic-1 message sets only (no
+compressed or v2 record batches, transactions, idempotent producers or consumer group
+protocol), each queue has one logical partition, and authenticated identities are mapped
+to tenants without per-resource governance authorization (no broker error code 29 path)
+yet.
 
 ### 7.8 Ontology grounding plane
 
@@ -1009,6 +1074,7 @@ through the control plane).
 | Ontology grounding | `ontology.grounding.maxMentions`, `ontology.grounding.caseFold` | startup | `256` (`1`–`1000000`); case fold frozen `true` |
 | Request limits | `limits.maxBodyBytes`, `limits.maxItemBytes`, `limits.maxBatchItems`, `limits.defaultPageSize`, `limits.maxPageSize`, `limits.requestsPerMinute` | startup | `1048576`, `262144`, `1000`, `100`, `1000`, `600` |
 | PostgreSQL wire | `pg.enabled`, `pg.host`, `pg.port`, `pg.users`, `pg.hba`, `pg.tls`, `pg.requireTls` | startup | disabled, `127.0.0.1`, `5432`, `[]`, `[]`, `null`, `false` |
+| MQS Kafka wire | `mqs.kafka.enabled`, `mqs.kafka.host`, `mqs.kafka.port`, `mqs.kafka.tenant`, `mqs.kafka.requireSasl`, `mqs.kafka.users`, `mqs.kafka.tls` | startup | disabled, `127.0.0.1`, `9092`, `default`, `false`, `[]`, `null`; `tls` is `null` or `{port=9093, key, cert, ca}`; user `password` is hashed to SHA-256 at parse time; `enabled` requires `extensions.mqs` |
 | SPARQL SERVICE federation | `federation.allow`, `federation.authToken`, `federation.timeoutMs`, `federation.quotaPerMinute`, `federation.maxPathNodes` | startup | `[]`, `null`, `600`, `1000`, `64` |
 
 Secret material is never stored in configuration values: `llm.apiKeyRef` and

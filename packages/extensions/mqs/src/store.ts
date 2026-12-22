@@ -16,6 +16,7 @@ import { compileFilter, type MqsFilter } from './filter.ts';
 export type MqsMessageAttributes = Readonly<Record<string, Readonly<Record<string, string>>>>;
 
 export const DEFAULT_SUBSCRIPTION_ID = 'default';
+export const MQS_DEFAULT_PROJECT = 'default';
 export const MQS_STATE_FILENAME = 'mqs-state.json';
 
 export const DEFAULT_QUEUE_ATTRIBUTES: Readonly<Record<string, string>> = Object.freeze({
@@ -98,6 +99,17 @@ export interface MqsSnapshotState {
   readonly acked: readonly number[];
 }
 
+export interface MqsAppendInput {
+  readonly body: string;
+  readonly sentAtMs: number;
+  readonly visibleAtMs?: number | undefined;
+  readonly messageAttributes?: MqsMessageAttributes | undefined;
+  readonly md5MessageAttributes?: string | undefined;
+  readonly systemAttributes?: MqsMessageAttributes | undefined;
+  readonly groupId?: string | undefined;
+  readonly dedupId?: string | undefined;
+}
+
 export interface MqsNewSubscription {
   readonly id: string;
   readonly filterText: string | null;
@@ -137,6 +149,7 @@ export interface MqsStore {
   ): MqsQueueState;
   removeQueue(queue: MqsQueueState): void;
   defaultSubscription(queue: MqsQueueState): MqsSubscriptionState;
+  append(queue: MqsQueueState, input: MqsAppendInput): MqsMessageState;
   addSubscription(queue: MqsQueueState, input: MqsNewSubscription, timestamp: number): MqsSubscriptionState;
   snapshots(tenant: string, project: string): Map<string, MqsSnapshotState>;
   peekSnapshots(tenant: string, project: string): readonly MqsSnapshotState[];
@@ -354,6 +367,28 @@ export function createMqsStore(options: MqsStoreOptions = {}): MqsStore {
   const defaultSubscription = (queue: MqsQueueState): MqsSubscriptionState =>
     queue.subscriptions.get(DEFAULT_SUBSCRIPTION_ID)!;
 
+  const append = (queue: MqsQueueState, input: MqsAppendInput): MqsMessageState => {
+    const seq = queue.nextSeq;
+    queue.nextSeq += 1;
+    const message: MqsMessageState = {
+      seq,
+      messageId: `msg-${queue.tenant}-${queue.name}-${seq}`,
+      body: input.body,
+      md5Body: createHash('md5').update(input.body, 'utf8').digest('hex'),
+      messageAttributes: input.messageAttributes,
+      md5MessageAttributes: input.md5MessageAttributes,
+      systemAttributes: input.systemAttributes,
+      sentAtMs: input.sentAtMs,
+      visibleAtMs: input.visibleAtMs ?? input.sentAtMs,
+      groupId: input.groupId,
+      dedupId: input.dedupId,
+      sequenceNumber: queue.fifo ? String(seq).padStart(20, '0') : undefined,
+    };
+    queue.messages.set(seq, message);
+    queue.modifiedAtMs = input.sentAtMs;
+    return message;
+  };
+
   const visibleFor = (
     queue: MqsQueueState,
     sub: MqsSubscriptionState,
@@ -540,6 +575,7 @@ export function createMqsStore(options: MqsStoreOptions = {}): MqsStore {
       scopeOf(queue.tenant, queue.project).queues.delete(queue.name);
     },
     defaultSubscription,
+    append,
     addSubscription(queue, input, timestamp) {
       const sub: MqsSubscriptionState = {
         id: input.id,

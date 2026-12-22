@@ -46,6 +46,7 @@ import { createGcpGateway, type GcpHttpContext } from '@agentix-e/novadb-extensi
 import {
   MQS_STATE_FILENAME,
   createMqsGateway,
+  createMqsKafkaListener,
   type MqsHttpContext,
 } from '@agentix-e/novadb-extension-mqs';
 import {
@@ -168,6 +169,11 @@ export interface NovaServer {
     host: string;
     port: number;
     pg?: { readonly host: string; readonly port: number };
+    kafka?: {
+      readonly host: string;
+      readonly port: number;
+      readonly tls?: { readonly host: string; readonly port: number };
+    };
   }>;
   close(): Promise<void>;
 }
@@ -579,6 +585,17 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const mqsGateway = config.extensions.mqs
     ? createMqsGateway(undefined, undefined, { statePath: join(config.dataDir, MQS_STATE_FILENAME) })
     : null;
+  const mqsKafka =
+    mqsGateway !== null && config.mqs.kafka.enabled
+      ? createMqsKafkaListener(mqsGateway.store, {
+          host: config.mqs.kafka.host,
+          port: config.mqs.kafka.port,
+          tenant: config.mqs.kafka.tenant,
+          requireSasl: config.mqs.kafka.requireSasl,
+          users: config.mqs.kafka.users,
+          tls: config.mqs.kafka.tls,
+        })
+      : null;
   const virtualizationGateway = config.extensions.virtualization ? createVirtualizationGateway() : null;
   const capabilities: readonly string[] = Object.freeze([
     ...BASE_CAPABILITIES,
@@ -1840,6 +1857,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         });
         server.closeAllConnections();
       });
+      if (mqsKafka !== null) await mqsKafka.close();
       if (pgServer !== null) await pgServer.close();
       engine.close();
     })();
@@ -1855,6 +1873,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       host: string;
       port: number;
       pg?: { readonly host: string; readonly port: number };
+      kafka?: {
+        readonly host: string;
+        readonly port: number;
+        readonly tls?: { readonly host: string; readonly port: number };
+      };
     }> {
       return new Promise((resolve, reject) => {
         const onError = (error: Error): void => {
@@ -1865,17 +1888,25 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           server.off('error', onError);
           const address = server.address() as { port: number };
           const httpInfo = { host: config.listen.host, port: address.port };
-          if (pgServer === null) {
-            resolve(httpInfo);
-            return;
-          }
-          pgServer.listen().then(
-            (pgInfo) => {
-              resolve({ ...httpInfo, pg: pgInfo });
+          void (async () => {
+            const extra: {
+              pg?: { readonly host: string; readonly port: number };
+              kafka?: {
+                readonly host: string;
+                readonly port: number;
+                readonly tls?: { readonly host: string; readonly port: number };
+              };
+            } = {};
+            if (pgServer !== null) extra.pg = await pgServer.listen();
+            if (mqsKafka !== null) extra.kafka = await mqsKafka.listen();
+            return { ...httpInfo, ...extra };
+          })().then(
+            (info) => {
+              resolve(info);
             },
             (error: unknown) => {
               server.close();
-              reject(error instanceof Error ? error : new Error('pg listener failed'));
+              reject(error instanceof Error ? error : new Error('extension listener failed'));
             },
           );
         };

@@ -2,7 +2,7 @@ import type { MqsPlane } from './plane.ts';
 import { createMqsPlane } from './plane.ts';
 import type { SqsPlane } from './sqs.ts';
 import { SqsActionError, createSqsPlane } from './sqs.ts';
-import { createMqsStore } from './store.ts';
+import { createMqsStore, type MqsStore } from './store.ts';
 import type { HeaderBag, SqsProtocol, SqsWireReply } from './wire.ts';
 import {
   SqsWireError,
@@ -53,6 +53,7 @@ export interface MqsGateway {
   readonly capability: 'mqs';
   readonly plane: MqsPlane;
   readonly sqs: SqsPlane;
+  readonly store: MqsStore;
   register(host: MqsGatewayHost): void;
 }
 
@@ -102,6 +103,7 @@ export function createMqsGateway(
     capability: 'mqs',
     plane: resolvedPlane,
     sqs: resolvedSqs,
+    store,
     register(host: MqsGatewayHost): void {
       const reply = (results: unknown): MqsHttpReply => ({ status: 200, results, applied: host.lsn() });
       host.add('POST', '/v1/projects/:project/topics/:topic', (params, ctx) => {

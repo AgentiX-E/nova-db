@@ -1,4 +1,4 @@
-import { X509Certificate, createPrivateKey, randomBytes } from 'node:crypto';
+import { X509Certificate, createHash, createPrivateKey, randomBytes } from 'node:crypto';
 import type {
   AiConfig,
   AiBudgetConfig,
@@ -14,6 +14,10 @@ import type {
   LinkChannelDeclaration,
   LinkChannelType,
   ListenConfig,
+  MqsConfig,
+  MqsKafkaConfig,
+  MqsKafkaTlsConfig,
+  MqsKafkaUserRecord,
   OntologyConfig,
   OntologyEntailment,
   PgConfig,
@@ -45,6 +49,7 @@ const TOP_LEVEL_KEYS = new Set([
   'storage',
   'limits',
   'pg',
+  'mqs',
   'federation',
   'workbench',
   'llm',
@@ -154,6 +159,11 @@ const DEFAULT_FEDERATION_MAX_PATH_NODES = 64;
 const PG_TLS_KEYS = new Set(['key', 'cert', 'ca']);
 const PG_USER_KEYS = new Set(['name', 'tenant', 'password', 'salt', 'iterations']);
 const PG_USER_NAME = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
+const MQS_KEYS = new Set(['kafka']);
+const MQS_KAFKA_KEYS = new Set(['enabled', 'host', 'port', 'tenant', 'requireSasl', 'users', 'tls']);
+const MQS_KAFKA_USER_KEYS = new Set(['username', 'tenant', 'password']);
+const MQS_KAFKA_TLS_KEYS = new Set(['port', 'key', 'cert', 'ca']);
+const MQS_KAFKA_USERNAME = /^[A-Za-z0-9][A-Za-z0-9_.@-]{0,47}$/;
 const TENANT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const LIMITS_KEYS = new Set([
   'maxBodyBytes',
@@ -408,6 +418,115 @@ function parsePg(value: unknown): PgConfig {
     hba: Object.freeze(hba),
     tls,
     requireTls,
+  });
+}
+
+const DEFAULT_MQS_KAFKA: MqsKafkaConfig = Object.freeze({
+  enabled: false,
+  host: '127.0.0.1',
+  port: 9092,
+  tenant: 'default',
+  requireSasl: false,
+  users: Object.freeze([]),
+  tls: null,
+});
+
+function parseMqsKafkaUser(value: unknown, path: string): MqsKafkaUserRecord {
+  const raw = expectObject(value, path, MQS_KAFKA_USER_KEYS);
+  const username = raw.username;
+  if (typeof username !== 'string' || !MQS_KAFKA_USERNAME.test(username)) {
+    throw new ConfigError(`${path}.username`, 'must match [A-Za-z0-9][A-Za-z0-9_.@-]{0,47}');
+  }
+  const tenant = raw.tenant ?? 'default';
+  if (typeof tenant !== 'string' || !TENANT_ID_PATTERN.test(tenant)) {
+    throw new ConfigError(`${path}.tenant`, 'must match [a-z0-9][a-z0-9-]{0,31}');
+  }
+  const password = raw.password;
+  if (typeof password !== 'string' || password.length === 0) {
+    throw new ConfigError(`${path}.password`, 'is required and must be a non-empty string');
+  }
+  return Object.freeze({
+    username,
+    tenant,
+    passwordSha256: createHash('sha256').update(password, 'utf8').digest('hex'),
+  });
+}
+
+function parseMqsKafkaTls(value: unknown): MqsKafkaTlsConfig | null {
+  if (value === undefined || value === null) return null;
+  const raw = expectObject(value, 'mqs.kafka.tls', MQS_KAFKA_TLS_KEYS);
+  const port =
+    raw.port === undefined
+      ? 9093
+      : expectInteger(raw.port, 'mqs.kafka.tls.port', 0, 65535);
+  const key = parseTlsPem(raw.key, 'mqs.kafka.tls.key');
+  const cert = parseTlsPem(raw.cert, 'mqs.kafka.tls.cert');
+  const ca = parseTlsPem(raw.ca, 'mqs.kafka.tls.ca');
+  try {
+    const certificate = new X509Certificate(cert);
+    if (!certificate.checkPrivateKey(createPrivateKey(key))) {
+      throw new ConfigError('mqs.kafka.tls.cert', 'does not match mqs.kafka.tls.key');
+    }
+    new X509Certificate(ca);
+  } catch (error) {
+    if (error instanceof ConfigError) throw error;
+    throw new ConfigError('mqs.kafka.tls', `invalid TLS material: ${(error as Error).message}`);
+  }
+  return Object.freeze({ port, key, cert, ca });
+}
+
+function parseMqs(value: unknown): MqsConfig {
+  if (value === undefined) return Object.freeze({ kafka: DEFAULT_MQS_KAFKA });
+  const raw = expectObject(value, 'mqs', MQS_KEYS);
+  if (raw.kafka === undefined) return Object.freeze({ kafka: DEFAULT_MQS_KAFKA });
+  const kafkaRaw = expectObject(raw.kafka, 'mqs.kafka', MQS_KAFKA_KEYS);
+  const enabled = kafkaRaw.enabled ?? false;
+  if (typeof enabled !== 'boolean') {
+    throw new ConfigError('mqs.kafka.enabled', 'must be a boolean');
+  }
+  const host = kafkaRaw.host ?? '127.0.0.1';
+  if (typeof host !== 'string' || host.length === 0) {
+    throw new ConfigError('mqs.kafka.host', 'must be a non-empty string');
+  }
+  const port =
+    kafkaRaw.port === undefined
+      ? 9092
+      : expectInteger(kafkaRaw.port, 'mqs.kafka.port', 0, 65535);
+  const tenant = kafkaRaw.tenant ?? 'default';
+  if (typeof tenant !== 'string' || !TENANT_ID_PATTERN.test(tenant)) {
+    throw new ConfigError('mqs.kafka.tenant', 'must match [a-z0-9][a-z0-9-]{0,31}');
+  }
+  const requireSasl = kafkaRaw.requireSasl ?? false;
+  if (typeof requireSasl !== 'boolean') {
+    throw new ConfigError('mqs.kafka.requireSasl', 'must be a boolean');
+  }
+  const usersRaw = kafkaRaw.users ?? [];
+  if (!Array.isArray(usersRaw)) {
+    throw new ConfigError('mqs.kafka.users', 'must be an array');
+  }
+  const seen = new Set<string>();
+  const users = usersRaw.map((entry, index) => {
+    const record = parseMqsKafkaUser(entry, `mqs.kafka.users[${index}]`);
+    if (seen.has(record.username)) {
+      throw new ConfigError(`mqs.kafka.users[${index}].username`, `duplicate user ${record.username}`);
+    }
+    seen.add(record.username);
+    return record;
+  });
+  const tls = parseMqsKafkaTls(kafkaRaw.tls);
+  if ((requireSasl || tls !== null) && users.length === 0) {
+    throw new ConfigError('mqs.kafka.users', 'must not be empty when SASL is required');
+  }
+  return Object.freeze({
+    kafka: Object.freeze({
+      enabled,
+      host,
+      port,
+      tenant,
+      requireSasl,
+      users: Object.freeze(users),
+      tls,
+    }),
   });
 }
 
@@ -1149,6 +1268,11 @@ export function parseUserConfig(input: unknown): UserConfig {
   if (typeof profile !== 'string' || !PROFILES.includes(profile as Profile)) {
     throw new ConfigError('profile', "must be one of 'core', 'analytics', 'full'");
   }
+  const extensions = parseExtensions(raw.extensions);
+  const mqs = parseMqs(raw.mqs);
+  if (mqs.kafka.enabled && !extensions.mqs) {
+    throw new ConfigError('mqs.kafka.enabled', 'requires extensions.mqs');
+  }
   return Object.freeze({
     dataDir: raw.dataDir,
     buckets,
@@ -1161,12 +1285,13 @@ export function parseUserConfig(input: unknown): UserConfig {
     storage: Object.freeze(parseStorage(raw.storage)),
     limits: Object.freeze(parseLimits(raw.limits)),
     pg: parsePg(raw.pg),
+    mqs,
     federation: parseFederation(raw.federation),
     workbench: parseWorkbench(raw.workbench),
     llm: parseLlm(raw.llm),
     embedding: parseEmbedding(raw.embedding),
     ai: parseAi(raw.ai),
-    extensions: parseExtensions(raw.extensions),
+    extensions,
     ontology: parseOntology(raw.ontology),
   });
 }
