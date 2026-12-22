@@ -51,7 +51,7 @@ import {
 import {
   createVirtualizationGateway,
   type VirtualizationHttpContext,
-} from '@agentix-e/novadb-virtualization';
+} from '@agentix-e/novadb-extension-dvs';
 import {
   assertProjectionEpoch,
   assertedProjectionDigest,

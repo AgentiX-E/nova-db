@@ -15,7 +15,7 @@ import type { VirtualizationGatewayHost, VirtualizationHttpContext, Virtualizati
 
 test('virtualization manifest, catalogue and error problem statuses', () => {
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as Record<string, unknown>;
-  assert.equal(manifest['name'], '@agentix-e/novadb-virtualization');
+  assert.equal(manifest['name'], '@agentix-e/novadb-extension-dvs');
   assert.deepEqual(manifest['dependencies'], {});
   assert.equal(manifest['bin'], undefined);
   assert.deepEqual([...VIRTUALIZATION_CAPABILITIES], [

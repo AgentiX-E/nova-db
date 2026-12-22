@@ -65,7 +65,7 @@ const documented = {
   'packages/extensions/aws': '@agentix-e/novadb-extension-aws',
   'packages/extensions/gcp': '@agentix-e/novadb-extension-gcp',
   'packages/extensions/mqs': '@agentix-e/novadb-extension-mqs',
-  'packages/virtualization': '@agentix-e/novadb-virtualization',
+  'packages/extensions/dvs': '@agentix-e/novadb-extension-dvs',
 };
 for (const [dir, name] of Object.entries(documented)) {
   const manifest = `${dir}/package.json`;
@@ -170,8 +170,8 @@ for (const ext of ['workbench', 'ai', 'monitor', 'aws', 'gcp', 'mqs']) {
     fail(`node must depend on ${dep} via workspace:* as the composition root`);
   }
 }
-if (nodePkg.dependencies?.['@agentix-e/novadb-virtualization'] !== 'workspace:*') {
-  fail('node must depend on @agentix-e/novadb-virtualization via workspace:* as the composition root');
+if (nodePkg.dependencies?.['@agentix-e/novadb-extension-dvs'] !== 'workspace:*') {
+  fail('node must depend on @agentix-e/novadb-extension-dvs via workspace:* as the composition root');
 }
 const serverSource = existsSync(join(NODE_DIR, 'src', 'http', 'server.ts'))
   ? readFileSync(join(NODE_DIR, 'src', 'http', 'server.ts'), 'utf8')
@@ -287,15 +287,14 @@ if (existsSync(join(AI_DIR, 'package.json'))) {
   }
 }
 
-// 2c. Remaining extension packages (monitor, aws, gcp, mqs) and the
-// virtualization package own their runtime dependency closures and never
-// import the node package or each other.
+// 2c. Remaining extension packages (monitor, aws, gcp, mqs, dvs) own their
+// runtime dependency closures and never import the node package or each other.
 const EXTRA_EXTENSION_DIRS = [
   'packages/extensions/monitor',
   'packages/extensions/aws',
   'packages/extensions/gcp',
   'packages/extensions/mqs',
-  'packages/virtualization',
+  'packages/extensions/dvs',
 ];
 for (const dir of EXTRA_EXTENSION_DIRS) {
   const manifestPath = join(ROOT, dir, 'package.json');

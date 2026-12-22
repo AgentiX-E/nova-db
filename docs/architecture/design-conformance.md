@@ -561,8 +561,8 @@ The five remaining frozen-layout packages were created with their initial contro
 slices, reducing the layout gate ledger from two deviations to one.
 
 - **Packages and manifests.** `packages/extensions/{monitor,aws,gcp,mqs}` (named
-  `@agentix-e/novadb-extension-{monitor,aws,gcp,mqs}`) and `packages/virtualization`
-  (`@agentix-e/novadb-virtualization`) each declare `dependencies: {}` and
+  `@agentix-e/novadb-extension-{monitor,aws,gcp,mqs}`) and `packages/extensions/dvs`
+  (`@agentix-e/novadb-extension-dvs`, relocated from `packages/virtualization` by D-N8s) each declare `dependencies: {}` and
   `@agentix-e/novadb-specs` as a workspace dev dependency, export only `.` with
   `types`/`development`/`import` conditions, ship no bin, and contain no runtime imports
   outside relative modules and `node:` builtins.
@@ -594,7 +594,7 @@ slices, reducing the layout gate ledger from two deviations to one.
   dependencies, specs dev dependency and import isolation, and leaves one ledger entry:
   `ontology-grounding-missing`.
 - **Evidence.** New tests live in `packages/extensions/{monitor,aws,gcp,mqs}/test/*.test.ts`,
-  `packages/virtualization/test/virtualization.test.ts` and
+  `packages/extensions/dvs/test/virtualization.test.ts` and
   `packages/node/test/extension-packages-http.test.ts`; they start real HTTP servers with
   the packages enabled and disabled and exercise every route, error path, idempotency replay
   and capability bit. `packages/node/test/config.test.ts` covers the five new switches and
@@ -808,6 +808,23 @@ document faces over committed ontology records, with an `ontology` startup block
   `dataPlaneOperation` authorization; Kafka wire and `AddPermission`/`RemovePermission`
   remain open.
 
+## D-N8s corrections (DVS extension relocation)
+
+- **Package relocation.** The virtualization extension moved from `packages/virtualization`
+  (`@agentix-e/novadb-virtualization`) to `packages/extensions/dvs`
+  (`@agentix-e/novadb-extension-dvs`) so every optional extension lives under
+  `packages/extensions/*`. The package manifest name and description, its tsconfig base and
+  project references, the root and node tsconfig references, the node composition-root
+  dependency and import, `pnpm-lock.yaml`, the layout gate inventory and dependency checks,
+  and the manifest-name test assertion were updated together. The runtime contract is
+  unchanged: the `extensions.virtualization` switch, the `virtualization` capability name,
+  the three `/control/connectors*` routes, and the `E_VIRTUALIZATION_*`/`E_CONNECTOR_*`
+  error codes keep their published names.
+- **Evidence.** `npm run verify` passes with the same 512 real tests, 111 source files at
+  or above 95 percent in all four dimensions (98 at 100 percent), lint clean across 219
+  modules, the layout gate (11 documented packages, 0 known deviations) and the
+  documentation gate. Cost is CNY 0.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -852,8 +869,10 @@ document faces over committed ontology records, with an `ontology` startup block
    remaining extension surfaces listed in the README status table are still open; the
    cluster engine HTTP routes were completed by D-N8i and D-N8j, the SQS-compatible MQS
    protocol surface by D-N8q, and the shared queue store, Pub/Sub subscription control REST,
-   seek and snapshot persistence by D-N8r (Kafka wire, `AddPermission`/`RemovePermission`,
-   long polling, WAL integration/CDC and governance bindings remain open).
+   seek and snapshot persistence by D-N8r, and the virtualization extension was relocated to
+   `packages/extensions/dvs` as `@agentix-e/novadb-extension-dvs` by D-N8s (Kafka wire,
+   `AddPermission`/`RemovePermission`, long polling, WAL integration/CDC and governance
+   bindings remain open).
 
 ## Rules for future iterations
 

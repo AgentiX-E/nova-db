@@ -228,6 +228,12 @@ importers:
         specifier: workspace:*
         version: link:../../specs
 
+  packages/extensions/dvs:
+    devDependencies:
+      '@agentix-e/novadb-specs':
+        specifier: workspace:*
+        version: link:../../specs
+
   packages/extensions/gcp:
     devDependencies:
       '@agentix-e/novadb-specs':
@@ -290,6 +296,9 @@ importers:
       '@agentix-e/novadb-extension-aws':
         specifier: workspace:*
         version: link:../extensions/aws
+      '@agentix-e/novadb-extension-dvs':
+        specifier: workspace:*
+        version: link:../extensions/dvs
       '@agentix-e/novadb-extension-gcp':
         specifier: workspace:*
         version: link:../extensions/gcp
@@ -305,17 +314,8 @@ importers:
       '@agentix-e/novadb-specs':
         specifier: workspace:*
         version: link:../specs
-      '@agentix-e/novadb-virtualization':
-        specifier: workspace:*
-        version: link:../virtualization
 
   packages/specs: {}
-
-  packages/virtualization:
-    devDependencies:
-      '@agentix-e/novadb-specs':
-        specifier: workspace:*
-        version: link:../specs
 
 packages:
 

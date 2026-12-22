@@ -542,7 +542,7 @@ node HTTP composition root only when their capability switch is enabled:
   independent watermarks and leases, `:pull`/`:acknowledge`/`:modifyAckDeadline`/`:seek`
   custom methods, an SQS `Seek` action and atomic `mqs-state.json` persistence (section
   3.13).
-- **Virtualization (`packages/virtualization`, `@agentix-e/novadb-virtualization`).**
+- **DVS / Virtualization (`packages/extensions/dvs`, `@agentix-e/novadb-extension-dvs`).**
   Provides a deterministic connector registry accepting the built-in kinds
   (`novadb`, `postgres`, `mysql`, `duckdb`, `trino`, `aws-s3`, `gcp-gcs`) and `x-*`
   third-party kinds, rejecting unknown fields, ordering listings by kind, priority and id,

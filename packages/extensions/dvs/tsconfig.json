@@ -1,5 +1,5 @@
 {
-  "extends": "../../tsconfig.base.json",
+  "extends": "../../../tsconfig.base.json",
   "compilerOptions": {
     "rootDir": ".",
     "outDir": "dist",
@@ -11,7 +11,7 @@
   ],
   "references": [
     {
-      "path": "../specs"
+      "path": "../../specs"
     }
   ]
 }

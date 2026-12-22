@@ -33,6 +33,6 @@
     "@agentix-e/novadb-extension-aws": "workspace:*",
     "@agentix-e/novadb-extension-gcp": "workspace:*",
     "@agentix-e/novadb-extension-mqs": "workspace:*",
-    "@agentix-e/novadb-virtualization": "workspace:*"
+    "@agentix-e/novadb-extension-dvs": "workspace:*"
   }
 }

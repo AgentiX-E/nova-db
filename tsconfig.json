@@ -33,7 +33,7 @@
       "path": "./packages/extensions/mqs"
     },
     {
-      "path": "./packages/virtualization"
+      "path": "./packages/extensions/dvs"
     }
   ]
 }
