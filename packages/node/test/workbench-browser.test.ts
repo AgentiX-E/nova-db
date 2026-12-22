@@ -58,6 +58,98 @@ async function apiResults(base: string, method: string, path: string, body: unkn
   return parsed.results ?? {};
 }
 
+test('workbench reference page consumes AG-UI event streams and resumes from the last event', async () => {
+  const ts = await start();
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    await apiResults(ts.base, 'POST', '/workbench/views', {
+      viewId: 'stream-view-1',
+      kind: 'chart.board',
+      payload: { queryRef: 'query:stream', alt: 'width' },
+    });
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    const streamHeaders: Record<string, string>[] = [];
+    page.on('request', (request) => {
+      if (request.url().includes('/workbench/stream')) streamHeaders.push(request.headers());
+    });
+    await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('html[data-workbench="ready"]');
+    const runAxe = await attachAxe(page);
+
+    await page.click('#stream-form button[type="submit"]');
+    await page.waitForSelector('#stream-status[data-state="error"]');
+    assert.match((await page.locator('#stream-error').textContent()) ?? '', /E_VIEW_BAD_INPUT/);
+    assert.equal(await page.locator('#stream-events li').count(), 0);
+
+    await page.fill('#stream-view-id', 'stream-view-1');
+    await page.click('#stream-form button[type="submit"]');
+    await page.waitForSelector('#stream-status[data-state="complete"]');
+    assert.equal(await page.locator('#stream-status').textContent(), 'Stream complete: 8 events.');
+    const eventTypes = await page.locator('#stream-events li').evaluateAll((items) =>
+      items.map((item) => (item as { dataset: { eventType?: string } }).dataset.eventType),
+    );
+    assert.deepEqual(eventTypes, [
+      'RUN_STARTED',
+      'STEP_STARTED',
+      'STATE_SNAPSHOT',
+      'TEXT_MESSAGE_START',
+      'TEXT_MESSAGE_CONTENT',
+      'TEXT_MESSAGE_END',
+      'STEP_FINISHED',
+      'RUN_FINISHED',
+    ]);
+    assert.equal(await page.locator('#stream-text').textContent(), 'Rendered chart.board with chart-server');
+    assert.equal(await page.locator('#stream-resume').isVisible(), true);
+    assert.equal(streamHeaders.length, 1);
+    assert.equal(streamHeaders[0]?.['x-nova-tenant'], 'default');
+    assert.deepEqual(await runAxe(), []);
+
+    await page.click('#stream-resume');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#stream-status');
+      return node !== null && (node.textContent ?? '').startsWith('Stream resumed');
+    });
+    assert.equal(await page.locator('#stream-status').textContent(), 'Stream resumed: up to date.');
+    assert.equal(await page.locator('#stream-events li').count(), 8);
+    assert.equal(streamHeaders.length, 2);
+    assert.equal(streamHeaders[1]?.['last-event-id'], '8');
+
+    await page.setViewportSize({ width: 420, height: 900 });
+    const mobileScrollWidth = await page.evaluate(() => {
+      const doc = (
+        globalThis as unknown as {
+          document: { documentElement: { scrollWidth: number } };
+        }
+      ).document;
+      return doc.documentElement.scrollWidth;
+    });
+    assert.ok(mobileScrollWidth <= 420, `stream panel overflows the 420px viewport: ${mobileScrollWidth}`);
+    assert.deepEqual(await runAxe(), []);
+    await page.setViewportSize({ width: 1280, height: 900 });
+
+    await page.fill('#stream-view-id', 'missing-stream-view');
+    await page.click('#stream-form button[type="submit"]');
+    await page.waitForSelector('#stream-status[data-state="error"]');
+    assert.match((await page.locator('#stream-error').textContent()) ?? '', /E_VIEW_NOT_FOUND/);
+    assert.equal(await page.locator('#stream-events li').count(), 0);
+    assert.equal(await page.locator('#stream-resume').isVisible(), false);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await ts.close();
+  }
+});
+
 async function seedSales(base: string): Promise<void> {
   assert.equal(
     await api(base, 'POST', '/tables', { tableName: 'sales', key: { partitionKey: 'region' } }),

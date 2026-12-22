@@ -7,6 +7,15 @@ const tablesEl = document.querySelector('#tables');
 const tenantEl = document.querySelector('#tenant');
 const layoutIdEl = document.querySelector('#layout-id');
 const viewIdEl = document.querySelector('#view-id');
+const streamFormEl = document.querySelector('#stream-form');
+const streamViewIdEl = document.querySelector('#stream-view-id');
+const streamStatusEl = document.querySelector('#stream-status');
+const streamErrorEl = document.querySelector('#stream-error');
+const streamTextEl = document.querySelector('#stream-text');
+const streamEventsEl = document.querySelector('#stream-events');
+const streamResumeEl = document.querySelector('#stream-resume');
+let lastStreamEventId = null;
+let streamAbort = null;
 const statusEl = document.querySelector('#status');
 const errorEl = document.querySelector('#error');
 const resultEl = document.querySelector('#result');
@@ -126,6 +135,142 @@ async function renderView(view, tenant, negotiated) {
   return renderEntry(entry, view, tenant);
 }
 
+function parseStreamFrames(text) {
+  const events = [];
+  for (const frame of text.split('\n\n')) {
+    if (frame.trim().length === 0) continue;
+    let id = null;
+    let name = null;
+    const dataLines = [];
+    for (const line of frame.split('\n')) {
+      if (line.startsWith('id:')) id = line.slice(3).trim();
+      else if (line.startsWith('event:')) name = line.slice(6).trim();
+      else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+    }
+    if (dataLines.length === 0) continue;
+    const data = JSON.parse(dataLines.join('\n'));
+    events.push({ id, name: name ?? data.type, data });
+  }
+  return events;
+}
+
+function describeStreamEvent(name, data) {
+  if (name === 'RUN_STARTED') return `Run ${data.runId} on thread ${data.threadId}`;
+  if (name === 'STEP_STARTED') return `Step ${data.stepName} started`;
+  if (name === 'STEP_FINISHED') return `Step ${data.stepName} finished`;
+  if (name === 'STATE_SNAPSHOT') return 'State snapshot applied';
+  if (name === 'TEXT_MESSAGE_START') return `Message ${data.messageId} started`;
+  if (name === 'TEXT_MESSAGE_CONTENT') return typeof data.delta === 'string' ? data.delta : '';
+  if (name === 'TEXT_MESSAGE_END') return `Message ${data.messageId} ended`;
+  if (name === 'CUSTOM') return `Custom ${String(data.name)}`;
+  if (name === 'RUN_FINISHED') return 'Run finished';
+  if (name === 'RUN_ERROR') return `Run error: ${String(data.message)}`;
+  return '';
+}
+
+function clearStreamPanel() {
+  clearError();
+  streamErrorEl.hidden = true;
+  streamErrorEl.textContent = '';
+  streamEventsEl.replaceChildren();
+  streamTextEl.textContent = '';
+  streamResumeEl.hidden = true;
+}
+
+function showStreamError(message) {
+  streamStatusEl.dataset.state = 'error';
+  streamStatusEl.textContent = 'Stream could not be loaded.';
+  streamErrorEl.hidden = false;
+  streamErrorEl.textContent = message;
+}
+
+function appendStreamEvents(events) {
+  let transcript = streamTextEl.textContent ?? '';
+  for (const event of events) {
+    const item = document.createElement('li');
+    item.dataset.eventType = event.name;
+    const code = document.createElement('code');
+    code.textContent = event.name;
+    const summary = document.createElement('span');
+    const seq = event.data && typeof event.data.seq === 'number' ? `#${event.data.seq} ` : '';
+    const text = describeStreamEvent(event.name, event.data);
+    summary.textContent = ` ${seq}${text}`;
+    item.append(code, summary);
+    streamEventsEl.append(item);
+    if (event.name === 'TEXT_MESSAGE_CONTENT' && typeof event.data.delta === 'string') {
+      transcript += event.data.delta;
+    }
+  }
+  streamTextEl.textContent = transcript;
+}
+
+async function requestStream(viewId, resume) {
+  const tenant = tenantEl.value.trim() || 'default';
+  if (viewId.length === 0) throw new Error('E_VIEW_BAD_INPUT: view id is required');
+  if (streamAbort !== null) streamAbort.abort();
+  const controller = new AbortController();
+  streamAbort = controller;
+  const headers = { 'x-nova-tenant': tenant };
+  if (resume && lastStreamEventId !== null) headers['last-event-id'] = lastStreamEventId;
+  try {
+    const response = await fetch(`/workbench/stream?viewId=${encodeURIComponent(viewId)}`, {
+      headers,
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(`${body.code ?? `HTTP ${response.status}`}: ${body.detail ?? body.title ?? response.statusText}`);
+    }
+    const text = await response.text();
+    const events = parseStreamFrames(text);
+    for (const event of events) {
+      if (typeof event.id === 'string' && event.id.length > 0) lastStreamEventId = event.id;
+    }
+    appendStreamEvents(events);
+    streamResumeEl.hidden = lastStreamEventId === null;
+    streamStatusEl.dataset.state = 'complete';
+    streamStatusEl.textContent = resume
+      ? events.length === 0
+        ? 'Stream resumed: up to date.'
+        : `Stream resumed: ${events.length} events.`
+      : `Stream complete: ${events.length} events.`;
+  } finally {
+    if (streamAbort === controller) streamAbort = null;
+  }
+}
+
+async function openStream(event) {
+  event.preventDefault();
+  clearError();
+  clearStreamPanel();
+  lastStreamEventId = null;
+  streamStatusEl.dataset.state = 'loading';
+  streamStatusEl.textContent = 'Loading stream...';
+  const viewId = streamViewIdEl.value.trim();
+  try {
+    await requestStream(viewId, false);
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') return;
+    showStreamError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function resumeStream() {
+  clearError();
+  streamErrorEl.hidden = true;
+  streamErrorEl.textContent = '';
+  if (lastStreamEventId === null) return;
+  streamStatusEl.dataset.state = 'loading';
+  streamStatusEl.textContent = 'Resuming stream...';
+  const viewId = streamViewIdEl.value.trim();
+  try {
+    await requestStream(viewId, true);
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') return;
+    showStreamError(error instanceof Error ? error.message : String(error));
+  }
+}
+
 async function run(event) {
   event.preventDefault();
   const tenant = tenantEl.value.trim() || 'default';
@@ -209,6 +354,8 @@ async function runView(event) {
 }
 
 formEl.addEventListener('submit', run);
+streamFormEl.addEventListener('submit', openStream);
+streamResumeEl.addEventListener('click', resumeStream);
 layoutFormEl.addEventListener('submit', runLayout);
 viewFormEl.addEventListener('submit', runView);
 

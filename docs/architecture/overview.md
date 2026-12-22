@@ -426,7 +426,13 @@ priority order. The page renders an SVG figure and accessible data table for `ch
 sortable and optionally paged captioned tables for `workbench.table`, recursively composed
 regions for `workbench.layout` through a generic runtime context, stored views of any
 registered kind (including third-party kinds whose module is a served same-origin asset),
-and a layout form backed by `GET /workbench/layouts/{layoutId}`.
+and a layout form backed by `GET /workbench/layouts/{layoutId}`. The same page embeds an
+AG-UI 1.0 SSE client (D-N9d): an Event stream form opens `GET /workbench/stream?viewId=...`
+with the tenant header, parses `id:`/`event:`/`data:` frames, lists each event type with a
+summary, concatenates `TEXT_MESSAGE_CONTENT.delta` fragments into a transcript line,
+resumes with `Last-Event-ID` from the last seen event id, and shows protocol errors in an
+inline alert; transcript export to a file and a full reconnecting long-lived subscription
+remain open.
 
 ### 3.8 AI extension provider plane
 

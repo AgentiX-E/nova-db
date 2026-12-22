@@ -237,3 +237,40 @@ h3 {
 .table-status {
   color: #374151;
 }
+
+#stream-status {
+  margin: 12px 0;
+  color: #111827;
+  font-weight: 600;
+}
+
+#stream-error {
+  margin-bottom: 16px;
+  padding: 12px;
+  border: 1px solid #b91c1c;
+  border-radius: 6px;
+  background: #fef2f2;
+  color: #7f1d1d;
+}
+
+.stream-text {
+  min-height: 1.5em;
+  margin: 0 0 12px;
+  color: #111827;
+}
+
+.event-list {
+  margin: 0;
+  padding-left: 24px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.event-list li {
+  padding: 4px 0;
+}
+
+.event-list code {
+  font-weight: 600;
+}

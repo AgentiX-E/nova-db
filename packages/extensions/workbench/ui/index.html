@@ -53,6 +53,22 @@
           <button type="submit">Render view</button>
         </form>
       </section>
+      <section aria-labelledby="stream-heading">
+        <h2 id="stream-heading">Event stream</h2>
+        <p class="lede">Consume the AG-UI 1.0 SSE stream for a stored view directly in this page.</p>
+        <form id="stream-form" novalidate>
+          <div class="field">
+            <label for="stream-view-id">Stream view id</label>
+            <input id="stream-view-id" name="stream-view-id" type="text" spellcheck="false" required>
+          </div>
+          <button type="submit">Open stream</button>
+        </form>
+        <button id="stream-resume" type="button" hidden>Resume from last event</button>
+        <p id="stream-status" role="status" aria-live="polite" data-state="idle">No stream open.</p>
+        <div id="stream-error" role="alert" hidden></div>
+        <p id="stream-text" class="stream-text"></p>
+        <ol id="stream-events" class="event-list" aria-label="AG-UI events"></ol>
+      </section>
       <p id="status" role="status" aria-live="polite" data-state="idle">Ready</p>
       <div id="error" role="alert" hidden></div>
       <section id="result" aria-label="Rendered view" hidden></section>

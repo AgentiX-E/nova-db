@@ -1391,6 +1391,36 @@ document faces over committed ontology records, with an `ontology` startup block
   persisted result sets are snapshots taken at compile time and are not re-queried on
   restore; view deletion and result-cache eviction are still implicit.
 
+## D-N9d corrections (Workbench reference page embedded AG-UI stream client)
+
+- **Modules.** `packages/extensions/workbench/ui/index.html`, `app.mjs` and `style.css`
+  add the Event stream panel; `packages/node/test/workbench-browser.test.ts` adds the
+  browser evidence.
+- **Behavior.** The reference page opens `GET /workbench/stream?viewId=...` with the
+  `x-nova-tenant` header, parses SSE frames into `{id, name, data}` records, renders each
+  event as a list item carrying `data-event-type`, its sequence and a human-readable
+  summary, concatenates `TEXT_MESSAGE_CONTENT.delta` into the transcript paragraph, and
+  remembers the last seen id so "Resume from last event" repeats the request with
+  `Last-Event-ID` and reports whether new events arrived. Empty and unknown view ids show
+  `E_VIEW_BAD_INPUT` and `E_VIEW_NOT_FOUND` in an alert while clearing the list, transcript
+  and resume button; an in-flight request is aborted when a new one starts.
+- **Defect corrected during the iteration.** Earlier reference-page tests were run without
+  `--conditions=development`, so module resolution loaded stale `dist/` JavaScript whose
+  `../ui/` assets path does not exist and every asset route answered `500 E_INTERNAL`; the
+  documented test command sets `--conditions=development`. The initial assertion expected
+  an unnegotiated `chart-board` renderer while the server stream names the negotiated
+  `chart-server`, and the test now asserts the server-selected renderer text.
+- **Evidence.** `workbench-browser.test.ts` grows from 3 to 4 tests: empty submission error,
+  eight-event stream order and transcript, stream resume with `last-event-id: 8`, zero
+  axe-core violations at desktop and 420×900 mobile widths, and `E_VIEW_NOT_FOUND` for a
+  missing view with no page errors. Verified by 577 real tests, 116 source files at or above
+  95 percent in all four dimensions (100 at 100 percent), lint clean across 232 modules,
+  the layout gate (11 documented packages, 0 known deviations) and the documentation gate.
+  Cost is CNY 0.
+- **Honest gaps.** Transcript export to a file is still design-only; the browser client
+  performs one-shot requests and explicit resume rather than an automatic reconnecting SSE
+  subscription.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -1447,9 +1477,10 @@ document faces over committed ontology records, with an `ontology` startup block
    modifiers (`ForAnyValue:`/`ForAllValues:`/`IfExists`) plus HTTP request context keys by
    D-N9a, Kafka magic-2 record batches, gzip/zstd compression and multi-version
    Metadata/Produce/Fetch/ListOffsets framing with bounded long polling by D-N9b, and
-   Workbench view and result-set persistence on state schema version 2 by D-N9c (WAL
+   Workbench view and result-set persistence on state schema version 2 by D-N9c, and the
+   Workbench reference page embedded AG-UI stream client by D-N9d (WAL
    integration/CDC, transactions, consumer groups, snappy/lz4, service-supplied condition
-   keys, cross-process state file locking and view deletion remain open).
+   keys, cross-process state file locking, transcript export and view deletion remain open).
 
 ## Rules for future iterations
 
