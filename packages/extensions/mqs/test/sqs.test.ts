@@ -1,10 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   SqsActionError,
   SqsWireError,
   createMqsGateway,
+  createMqsGovernance,
   createMqsStore,
   createSqsPlane,
   encodeJsonError,
@@ -16,7 +20,7 @@ import {
   readHeader,
   validateQueueName,
 } from '../src/index.ts';
-import { mountMqsGateway, testGatewayOptions } from './authz-harness.ts';
+import { mountMqsGateway, testAuthzPrimitives, testGatewayOptions } from './authz-harness.ts';
 import type { MqsHttpContext, MqsHttpReply } from '../src/index.ts';
 
 function expectSqsError(fn: () => unknown, code: string): SqsActionError {
@@ -494,6 +498,7 @@ test('queue attribute validation rejects malformed values', () => {
   expectSqsError(() => create({ ContentBasedDeduplication: 'yes' }), 'InvalidAttributeValue');
   expectSqsError(() => create({ FifoQueue: 'yes' }), 'InvalidAttributeValue');
   expectSqsError(() => create({ Policy: '{}' }), 'InvalidAttributeName');
+  expectSqsError(() => create({ UnknownAttribute: 'x' }), 'InvalidAttributeName');
 
   plane.dispatch('acme', 'host', 'CreateQueue', { QueueName: 'std', Attributes: { FifoQueue: 'false' } });
   expectSqsError(
@@ -1492,4 +1497,274 @@ test('query protocol maps permission lists and encodes empty replies', () => {
   assert.ok(!xml.body.includes('<AddPermissionResult>'));
   assert.ok(xml.body.includes('<RequestId>req-00000000</RequestId>'));
   assert.equal(encodeJsonReply({}, 'req-00000000').body, '{}');
+});
+
+test('queue policy uploads validate, persist and authorize cross-account SQS actions', () => {
+  const clock = 1_000_000;
+  const store = createMqsStore({ now: () => clock });
+  const governance = createMqsGovernance(store, testAuthzPrimitives());
+  const plane = createSqsPlane({ now: () => clock, store, governance });
+  const partner = 'arn:aws:iam::123456789012:user/alice';
+  const arn = 'arn:aws:sqs:novadb:acme:shared';
+  plane.dispatch('acme', 'host', 'CreateQueue', { QueueName: 'shared' });
+
+  expectSqsError(
+    () => plane.dispatch('acme', 'host', 'SetQueueAttributes', { QueueUrl: 'shared', Attributes: { Policy: '{' } }),
+    'InvalidAttributeValue',
+  );
+  expectSqsError(
+    () =>
+      plane.dispatch('acme', 'host', 'SetQueueAttributes', {
+        QueueUrl: 'shared',
+        Attributes: { Policy: JSON.stringify({ Statement: [] }) },
+      }),
+    'InvalidAttributeValue',
+  );
+  expectSqsError(
+    () =>
+      plane.dispatch('acme', 'host', 'SetQueueAttributes', {
+        QueueUrl: 'shared',
+        Attributes: {
+          Policy: JSON.stringify({
+            Statement: {
+              Effect: 'Allow',
+              Principal: '*',
+              Action: 'SQS:SendMessage',
+              Resource: arn,
+              Padding: 'x'.repeat(9000),
+            },
+          }),
+        },
+      }),
+    'OverLimit',
+  );
+  expectSqsError(
+    () => plane.dispatch('acme', 'host', 'SendMessage', { QueueUrl: 'shared', MessageBody: 'x' }, partner),
+    'AccessDenied',
+  );
+
+  const allowPolicy = JSON.stringify({
+    Version: '2012-10-17',
+    Id: 'partner',
+    Statement: [
+      {
+        Sid: 'partner-send',
+        Effect: 'Allow',
+        Principal: { AWS: '123456789012' },
+        Action: 'SQS:SendMessage',
+        Resource: arn,
+      },
+    ],
+  });
+  assert.deepEqual(
+    plane.dispatch('acme', 'host', 'SetQueueAttributes', {
+      QueueUrl: 'shared',
+      Attributes: { Policy: allowPolicy },
+    }),
+    {},
+  );
+  assert.deepEqual(
+    plane.dispatch('acme', 'host', 'GetQueueAttributes', { QueueUrl: 'shared', AttributeNames: ['Policy'] }),
+    { Attributes: { Policy: allowPolicy } },
+  );
+  const sent = plane.dispatch(
+    'acme',
+    'host',
+    'SendMessage',
+    { QueueUrl: 'shared', MessageBody: 'hello' },
+    partner,
+  ) as Record<string, unknown>;
+  assert.equal(typeof sent['MessageId'], 'string');
+  expectSqsError(
+    () => plane.dispatch('acme', 'host', 'ReceiveMessage', { QueueUrl: 'shared' }, partner),
+    'AccessDenied',
+  );
+  const allowEntry = governance
+    .decisionsPage('acme')
+    .entries.find((entry) => entry.operation === 'mqs.queue:send' && entry.allowed);
+  assert.equal(allowEntry?.code, 'RESOURCE_POLICY_ALLOW');
+  assert.deepEqual(allowEntry?.plan['resourcePolicy'], { effect: 'allow', sid: 'partner-send' });
+
+  const denyPolicy = JSON.stringify({
+    Statement: [
+      {
+        Sid: 'explicit-deny',
+        Effect: 'Deny',
+        Principal: { AWS: partner },
+        Action: 'SQS:SendMessage',
+        Resource: arn,
+      },
+    ],
+  });
+  plane.dispatch('acme', 'host', 'SetQueueAttributes', {
+    QueueUrl: 'shared',
+    Attributes: { Policy: denyPolicy },
+  });
+  expectSqsError(
+    () => plane.dispatch('acme', 'host', 'SendMessage', { QueueUrl: 'shared', MessageBody: 'no' }, partner),
+    'AccessDenied',
+  );
+  const denyEntry = governance
+    .decisionsPage('acme')
+    .entries.filter((entry) => entry.operation === 'mqs.queue:send' && !entry.allowed)
+    .at(-1);
+  assert.equal(denyEntry?.code, 'E_RESOURCE_POLICY_DENY');
+  assert.deepEqual(denyEntry?.plan['resourcePolicy'], { effect: 'deny', sid: 'explicit-deny' });
+
+  plane.dispatch('acme', 'host', 'AddPermission', {
+    QueueUrl: 'shared',
+    Label: 'acl-send',
+    AWSAccountIds: ['123456789012'],
+    Actions: ['SendMessage'],
+  });
+  plane.dispatch('acme', 'host', 'SetQueueAttributes', {
+    QueueUrl: 'shared',
+    Attributes: {
+      Policy: JSON.stringify({
+        Statement: {
+          Sid: 'partner-receive',
+          Effect: 'Allow',
+          Principal: { AWS: 'arn:aws:iam::123456789012:root' },
+          Action: 'SQS:ReceiveMessage',
+          Resource: arn,
+        },
+      }),
+    },
+  });
+  assert.equal(
+    typeof (
+      plane.dispatch('acme', 'host', 'SendMessage', { QueueUrl: 'shared', MessageBody: 'acl' }, partner) as Record<
+        string,
+        unknown
+      >
+    )['MessageId'],
+    'string',
+  );
+  const received = plane.dispatch(
+    'acme',
+    'host',
+    'ReceiveMessage',
+    { QueueUrl: 'shared', MaxNumberOfMessages: 1 },
+    partner,
+  ) as { Messages: unknown[] };
+  assert.equal(received.Messages.length, 1);
+  plane.dispatch('acme', 'host', 'RemovePermission', { QueueUrl: 'shared', Label: 'acl-send' });
+  plane.dispatch('acme', 'host', 'SetQueueAttributes', {
+    QueueUrl: 'shared',
+    Attributes: {
+      Policy: JSON.stringify({
+        Statement: {
+          Sid: 'empty-scope',
+          Effect: 'Allow',
+          Principal: { AWS: 'arn:aws:iam::210987654321:root' },
+          Action: 'SQS:SendMessage',
+          Resource: 'arn:aws:sqs:novadb:other:shared',
+        },
+      }),
+    },
+  });
+  expectSqsError(
+    () => plane.dispatch('acme', 'host', 'SendMessage', { QueueUrl: 'shared', MessageBody: 'none' }, partner),
+    'AccessDenied',
+  );
+});
+
+test('queue policy documents persist across restarts and corrupt stored policies fail closed', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-mqs-policy-'));
+  try {
+    const statePath = join(dir, 'mqs-state.json');
+    const clock = 2_000_000;
+    const policy = JSON.stringify({
+      Statement: {
+        Sid: 'partner-send',
+        Effect: 'Allow',
+        Principal: { AWS: 'arn:aws:iam::123456789012:root' },
+        Action: 'SQS:SendMessage',
+        Resource: 'arn:aws:sqs:novadb:acme:stored',
+      },
+    });
+    const firstStore = createMqsStore({ now: () => clock, statePath });
+    const first = createSqsPlane({
+      now: () => clock,
+      statePath,
+      store: firstStore,
+      governance: createMqsGovernance(firstStore, testAuthzPrimitives()),
+    });
+    first.dispatch('acme', 'host', 'CreateQueue', { QueueName: 'stored' });
+    first.dispatch('acme', 'host', 'SetQueueAttributes', {
+      QueueUrl: 'stored',
+      Attributes: { Policy: policy },
+    });
+    const persisted = JSON.parse(readFileSync(statePath, 'utf8')) as { queues: { policy?: string }[] };
+    assert.equal(persisted.queues[0]?.policy, policy);
+
+    const secondStore = createMqsStore({ now: () => clock, statePath });
+    const second = createSqsPlane({
+      now: () => clock,
+      statePath,
+      store: secondStore,
+      governance: createMqsGovernance(secondStore, testAuthzPrimitives()),
+    });
+    assert.deepEqual(
+      second.dispatch('acme', 'host', 'GetQueueAttributes', { QueueUrl: 'stored', AttributeNames: ['Policy'] }),
+      { Attributes: { Policy: policy } },
+    );
+    assert.equal(
+      typeof (
+        second.dispatch(
+          'acme',
+          'host',
+          'SendMessage',
+          { QueueUrl: 'stored', MessageBody: 'ok' },
+          'arn:aws:iam::123456789012:user/alice',
+        ) as Record<string, unknown>
+      )['MessageId'],
+      'string',
+    );
+
+    const corrupted = JSON.parse(readFileSync(statePath, 'utf8')) as {
+      queues: { policy?: string; acl?: unknown }[];
+    };
+    corrupted.queues[0]!.policy = '{';
+    writeFileSync(statePath, JSON.stringify(corrupted));
+    const thirdStore = createMqsStore({ now: () => clock, statePath });
+    const third = createSqsPlane({
+      now: () => clock,
+      statePath,
+      store: thirdStore,
+      governance: createMqsGovernance(thirdStore, testAuthzPrimitives()),
+    });
+    assert.deepEqual(
+      third.dispatch('acme', 'host', 'GetQueueAttributes', { QueueUrl: 'stored', AttributeNames: ['Policy'] }),
+      { Attributes: {} },
+    );
+    expectSqsError(
+      () =>
+        third.dispatch(
+          'acme',
+          'host',
+          'SendMessage',
+          { QueueUrl: 'stored', MessageBody: 'no' },
+          'arn:aws:iam::123456789012:user/alice',
+        ),
+      'AccessDenied',
+    );
+
+    const legacy = JSON.parse(readFileSync(statePath, 'utf8')) as { queues: { policy?: string }[] };
+    delete legacy.queues[0]?.policy;
+    writeFileSync(statePath, JSON.stringify(legacy));
+    const fourthStore = createMqsStore({ now: () => clock, statePath });
+    const fourth = createSqsPlane({
+      now: () => clock,
+      statePath,
+      store: fourthStore,
+      governance: createMqsGovernance(fourthStore, testAuthzPrimitives()),
+    });
+    assert.deepEqual(
+      fourth.dispatch('acme', 'host', 'GetQueueAttributes', { QueueUrl: 'stored', AttributeNames: ['Policy'] }),
+      { Attributes: {} },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

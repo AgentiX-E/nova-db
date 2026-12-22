@@ -858,10 +858,10 @@ Queue attributes are a closed set: `VisibilityTimeout` (0-43200 seconds, default
 name). `GetQueueAttributes` also returns computed `QueueArn`
 (`arn:aws:sqs:novadb:<tenant>:<queue>`), `CreatedTimestamp`, `LastModifiedTimestamp` and
 `ApproximateNumberOfMessages`/`ApproximateNumberOfMessagesNotVisible`/
-`ApproximateNumberOfMessagesDelayed` plus a `Policy` document once queue permission
-statements exist. Omit `AttributeNames` or pass `["All"]` for all; requesting `Policy` on a
-queue without statements returns an empty attribute map, while other unsupported names
-answer `InvalidAttributeName`.
+`ApproximateNumberOfMessagesDelayed` plus a `Policy` document once an uploaded policy or
+queue permission statements exist. Omit `AttributeNames` or pass `["All"]` for all;
+requesting `Policy` on a queue without either returns an empty attribute map, while other
+unsupported names answer `InvalidAttributeName`.
 
 Message semantics:
 
@@ -912,6 +912,26 @@ Message semantics:
   and persist in `mqs-state.json`. `RemovePermission` removes a label idempotently. Query
   encoding uses `AWSAccountId.N` and `ActionName.N`; the decoder maps them onto
   `AWSAccountIds` and `Actions`.
+- **Queue resource policies (`SetQueueAttributes` `Policy`).** Upload a JSON document with
+  optional `Version` (`2008-10-17` or `2012-10-17`, default `2012-10-17`), optional `Id`
+  and a `Statement` object or non-empty array. Each statement accepts `Sid`
+  (`[A-Za-z0-9_-]{1,80}`), `Effect` (`Allow`/`Deny`), `Principal` (`*` or `{AWS: ...}` with
+  `*`, twelve-digit account ids or `arn:aws:iam::<account>:(root|user/<name>|role/<path>)`),
+  `Action` (`*`, `SQS:*` or a supported `SQS:<Action>`) and `Resource` (`*` or an
+  `arn:aws:sqs:` expression, with a trailing `*` wildcard). Unknown fields (including
+  `Condition`), unsupported principals, unknown actions and non-ARN resources answer
+  `InvalidAttributeValue`; documents over 8192 bytes answer `OverLimit` and `CreateQueue`
+  rejects `Policy` with `InvalidAttributeName`. The document persists in `mqs-state.json`
+  and `GetQueueAttributes` returns it verbatim for `Policy` (the ACL projection remains the
+  fallback when only `AddPermission` statements exist). During SQS authorization the
+  uploaded statements and ACL statements are evaluated together against the caller
+  principal, the action name and the queue ARN: an explicit `Deny` rejects even a bound
+  principal (`E_RESOURCE_POLICY_DENY` in the audit plan), otherwise a matching `Allow`
+  permits a caller without governance bindings (`RESOURCE_POLICY_ALLOW`), while
+  `ListQueues` still filters by governance bindings. An account id or `:root` principal
+  entry matches every principal of that account; callers may present IAM ARN principals
+  such as `arn:aws:iam::123456789012:user/partner` in `x-nova-principal`/
+  `x-novadb-principal`.
 
 Pub/Sub subscriptions share the same queue log. A topic is a queue in the default
 project; a named subscription created with `POST /v1/projects/{project}/subscriptions`
@@ -949,10 +969,10 @@ Common codes include `InvalidAction`, `InvalidAddress`, `MissingAction`,
 management routes), and `/capabilities` no longer lists `mqs`.
 
 Current limits: persistence is a node-local JSON file rather than a commit-chain WAL
-and there is no CDC yet. Queue permissions are recorded and projected as policy
-documents, but cross-account IAM evaluation and `SetQueueAttributes` policy upload are not
-implemented. Every Pub/Sub, SQS and Kafka request is authorized against the governance
-document (7.7.3).
+and there is no CDC yet. Queue resource policies evaluate SQS actions only and do not
+support `Condition` operators, `NotAction` or `NotPrincipal`; Pub/Sub and Kafka requests
+continue to rely on governance bindings. Every Pub/Sub, SQS and Kafka request is
+authorized against the governance document (7.7.3).
 
 #### 7.7.2 MQS Kafka binary wire listener (D-N8u)
 
@@ -1108,7 +1128,8 @@ select the returned page.
 
 SQS queue resource ids use the `default` project (`mqs.queue:default:<queue>`).
 The principal is the HTTP caller's `x-nova-principal` (or `x-novadb-principal`,
-default `root@platform`), the
+default `root@platform`; IAM ARN principals such as `arn:aws:iam::123456789012:user/<name>`
+are accepted for queue-policy evaluation), the
 Kafka SASL username after a successful `SaslAuthenticate`, or `mqs.kafka`'s configured
 `principal` default for plaintext sessions. Creating a topic/queue or a subscription
 registers its governed resource automatically, and deleting a queue/subscription
@@ -1131,9 +1152,16 @@ curl -s -X POST http://127.0.0.1:20324/ \
   -d '{"QueueUrl":"orders","MessageBody":"hello"}'
 ```
 
+For SQS actions the decision also evaluates the queue's effective resource-policy
+statements (an uploaded `Policy` document plus `AddPermission` grants): an explicit
+`Deny` rejects even a bound principal (`E_RESOURCE_POLICY_DENY`), otherwise a matching
+`Allow` can permit a principal without bindings (`RESOURCE_POLICY_ALLOW`), and the audit
+`plan` records `resourcePolicy: {effect, sid}`. Governance XACML `deny`/`indeterminate`
+and super-admin short-circuits keep precedence, and `ListQueues` remains binding-filtered.
+
 Current limits: masks report masked property names without rewriting payload fields;
-`SetQueueAttributes` policy upload and cross-account IAM evaluation remain
-unimplemented.
+queue resource policies evaluate SQS actions only and reject `Condition`, `NotAction`
+and `NotPrincipal` fail-closed.
 
 ### 7.8 Ontology grounding plane
 

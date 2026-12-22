@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { compileFilter, type MqsFilter } from './filter.ts';
+import { parseQueuePolicy, type MqsQueuePolicyDocument } from './policy.ts';
 import type { MqsGovernanceState } from './governance.ts';
 
 export type MqsMessageAttributes = Readonly<Record<string, Readonly<Record<string, string>>>>;
@@ -85,6 +86,7 @@ export interface MqsQueueState {
   readonly attributes: Map<string, string>;
   readonly tags: Map<string, string>;
   readonly acl: Map<string, MqsAclEntry>;
+  policy: MqsQueuePolicyDocument | null;
   readonly messages: Map<number, MqsMessageState>;
   readonly dedup: Map<string, { readonly seq: number; readonly atMs: number }>;
   readonly subscriptions: Map<string, MqsSubscriptionState>;
@@ -214,6 +216,7 @@ interface PersistedQueue {
   readonly attributes: readonly (readonly [string, string])[];
   readonly tags: readonly (readonly [string, string])[];
   readonly acl?: readonly MqsAclEntry[];
+  readonly policy?: string;
   readonly messages: readonly MqsMessageState[];
   readonly dedup: readonly (readonly [string, { readonly seq: number; readonly atMs: number }])[];
   readonly subscriptions: readonly PersistedSubscription[];
@@ -293,6 +296,7 @@ export function createMqsStore(options: MqsStoreOptions = {}): MqsStore {
           attributes: [...queue.attributes],
           tags: [...queue.tags],
           acl: [...queue.acl.values()].sort((left, right) => left.label.localeCompare(right.label)),
+          ...(queue.policy === null ? {} : { policy: queue.policy.raw }),
           messages: [...queue.messages.values()],
           dedup: [...queue.dedup],
           subscriptions: [...queue.subscriptions.values()].map((sub) => ({
@@ -331,6 +335,12 @@ export function createMqsStore(options: MqsStoreOptions = {}): MqsStore {
     renameSync(temporary, statePath);
   };
 
+  const loadPolicy = (raw: string | undefined): MqsQueuePolicyDocument | null => {
+    if (raw === undefined) return null;
+    const parsed = parseQueuePolicy(raw);
+    return parsed.ok ? parsed.document : null;
+  };
+
   if (statePath !== undefined && existsSync(statePath)) {
     const persisted = JSON.parse(readFileSync(statePath, 'utf8')) as PersistedState;
     for (const entry of persisted.queues) {
@@ -361,6 +371,7 @@ export function createMqsStore(options: MqsStoreOptions = {}): MqsStore {
         attributes: new Map(entry.attributes),
         tags: new Map(entry.tags),
         acl: new Map((entry.acl ?? []).map((grant) => [grant.label, grant])),
+        policy: loadPolicy(entry.policy),
         messages: new Map(entry.messages.map((message) => [message.seq, message])),
         dedup: new Map(entry.dedup),
         subscriptions,
@@ -560,6 +571,7 @@ export function createMqsStore(options: MqsStoreOptions = {}): MqsStore {
         attributes: new Map(attributes),
         tags: new Map(tags),
         acl: new Map(),
+        policy: null,
         messages: new Map(),
         dedup: new Map(),
         subscriptions: new Map(),

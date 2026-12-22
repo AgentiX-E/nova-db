@@ -11,6 +11,7 @@
  */
 
 import { NovaError } from './errors.ts';
+import type { MqsQueuePolicyVerdict } from './policy.ts';
 import type { MqsStore } from './store.ts';
 
 export const MQS_QUEUE_TYPE = 'mqs.queue';
@@ -204,6 +205,7 @@ export interface MqsDecisionInput {
   readonly resourceId: string;
   readonly resourceType: string;
   readonly resourceAttributes?: Readonly<Record<string, unknown>>;
+  readonly resourcePolicy?: MqsQueuePolicyVerdict;
 }
 
 export interface MqsDecision {
@@ -756,6 +758,15 @@ export function createMqsGovernance(store: MqsStore, primitives: MqsAuthzPrimiti
         };
       }
     }
+    const resourcePolicy = input.resourcePolicy;
+    if (resourcePolicy !== undefined && resourcePolicy.effect === 'deny') {
+      return {
+        allowed: false,
+        code: 'E_RESOURCE_POLICY_DENY',
+        masked: [],
+        plan: { resourcePolicy: { effect: resourcePolicy.effect, sid: resourcePolicy.sid } },
+      };
+    }
     const roleOperations: string[] = [];
     const tenancyBindings: MqsTenancyBinding[] = [];
     for (const binding of state.bindings) {
@@ -777,11 +788,26 @@ export function createMqsGovernance(store: MqsStore, primitives: MqsAuthzPrimiti
       roleOperations,
       bindings: tenancyBindings,
     });
+    const plan = {
+      roleOperations: [...new Set(roleOperations)],
+      bindingCount: tenancyBindings.length,
+      ...(resourcePolicy === undefined
+        ? {}
+        : { resourcePolicy: { effect: resourcePolicy.effect, sid: resourcePolicy.sid } }),
+    };
+    if (!verdict.allowed && resourcePolicy !== undefined && resourcePolicy.effect === 'allow') {
+      return {
+        allowed: true,
+        code: 'RESOURCE_POLICY_ALLOW',
+        masked: [],
+        plan,
+      };
+    }
     return {
       allowed: verdict.allowed,
       code: verdict.code ?? 'OK',
       masked: Object.freeze([...verdict.masked]),
-      plan: { roleOperations: [...new Set(roleOperations)], bindingCount: tenancyBindings.length },
+      plan,
     };
   };
   const enforce = (tenant: string, input: MqsDecisionInput): MqsEnforcedDecision => {

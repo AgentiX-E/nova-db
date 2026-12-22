@@ -479,3 +479,111 @@ test('governance HTTP routes and data-plane authorization share one persistent d
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('queue policy upload authorizes cross-account IAM principals and denies override bindings', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-mqs-policy-http-'));
+  const server = await start(dir);
+  const sqs = (action: string, body: unknown, principal?: string, extra: Record<string, string> = {}) =>
+    call(server.base, 'POST', '/', body, principal, {
+      'x-amz-target': `AmazonSQS.${action}`,
+      ...extra,
+    });
+  const partner = 'arn:aws:iam::123456789012:user/partner';
+  try {
+    assert.equal((await sqs('CreateQueue', { QueueName: 'orders' })).status, 200);
+    const bound = await call(server.base, 'POST', '/control/mqs/bindings', {
+      items: [
+        { roleId: 'producer', resourceId: 'mqs.queue:default:orders', operationSet: ['mqs.queue:send'] },
+      ],
+    });
+    assert.equal(bound.status, 201);
+    assert.equal(
+      (await sqs('SendMessage', { QueueUrl: 'orders', MessageBody: 'bound' }, 'producer')).status,
+      200,
+    );
+
+    const denyPolicy = JSON.stringify({
+      Version: '2012-10-17',
+      Statement: {
+        Sid: 'deny-send',
+        Effect: 'Deny',
+        Principal: '*',
+        Action: 'SQS:SendMessage',
+        Resource: 'arn:aws:sqs:novadb:default:orders',
+      },
+    });
+    const setDeny = await sqs('SetQueueAttributes', {
+      QueueUrl: 'orders',
+      Attributes: { Policy: denyPolicy },
+    });
+    assert.equal(setDeny.status, 200);
+    const denied = await sqs('SendMessage', { QueueUrl: 'orders', MessageBody: 'blocked' }, 'producer');
+    assert.equal(denied.status, 403);
+    assert.equal(denied.json?.['__type'], 'com.amazonaws.sqs#AccessDenied');
+
+    const allowPolicy = JSON.stringify({
+      Version: '2012-10-17',
+      Id: 'partner',
+      Statement: {
+        Sid: 'partner-io',
+        Effect: 'Allow',
+        Principal: { AWS: 'arn:aws:iam::123456789012:root' },
+        Action: ['SQS:SendMessage', 'SQS:ReceiveMessage', 'SQS:GetQueueAttributes'],
+        Resource: ['arn:aws:sqs:novadb:default:orders', 'arn:aws:sqs:novadb:*'],
+      },
+    });
+    assert.equal(
+      (
+        await sqs('SetQueueAttributes', {
+          QueueUrl: 'orders',
+          Attributes: { Policy: allowPolicy },
+        })
+      ).status,
+      200,
+    );
+    const sent = await sqs('SendMessage', { QueueUrl: 'orders', MessageBody: 'partner' }, partner);
+    assert.equal(sent.status, 200);
+    assert.equal(typeof sent.json?.['MessageId'], 'string');
+    const attrs = await sqs('GetQueueAttributes', { QueueUrl: 'orders', AttributeNames: ['Policy'] }, partner);
+    assert.equal(attrs.status, 200);
+    assert.equal((attrs.json?.['Attributes'] as Record<string, string>)['Policy'], allowPolicy);
+    const received = await sqs(
+      'ReceiveMessage',
+      { QueueUrl: 'orders', MaxNumberOfMessages: 1 },
+      partner,
+    );
+    assert.equal(received.status, 200);
+    const messages = received.json?.['Messages'] as { Body: string }[];
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0]?.Body, 'bound');
+    const receivedNext = await sqs(
+      'ReceiveMessage',
+      { QueueUrl: 'orders', MaxNumberOfMessages: 1 },
+      partner,
+    );
+    assert.equal(receivedNext.status, 200);
+    assert.equal((receivedNext.json?.['Messages'] as { Body: string }[])[0]?.Body, 'partner');
+    const partnerDelete = await sqs(
+      'DeleteMessage',
+      { QueueUrl: 'orders', ReceiptHandle: '' },
+      partner,
+    );
+    assert.equal(partnerDelete.status, 403);
+
+    const decisions = await call(server.base, 'GET', '/control/mqs/decisions?limit=100');
+    assert.equal(decisions.status, 200);
+    const entries = (decisions.json?.['results'] as { entries: { code: string; operation: string; allowed: boolean }[] })
+      .entries;
+    assert.equal(
+      entries.some((entry) => entry.code === 'E_RESOURCE_POLICY_DENY' && !entry.allowed),
+      true,
+    );
+    assert.equal(
+      entries.some((entry) => entry.code === 'RESOURCE_POLICY_ALLOW' && entry.allowed),
+      true,
+    );
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

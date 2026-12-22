@@ -1145,6 +1145,60 @@ document faces over committed ontology records, with an `ontology` startup block
   `dataPlaneOperation` mapping and Kafka v2 record batches/compression/transactions/
   idempotent producers/consumer groups/multiple partitions remain open.
 
+## D-N8y corrections (MQS queue resource policy upload and cross-account IAM evaluation)
+
+- **Modules.** New `packages/extensions/mqs/src/policy.ts` (eleventh source file, zero
+  runtime dependencies) parses and evaluates AWS-shaped queue resource policies;
+  `store.ts` persists an optional `policy` string beside `acl` and restores it through
+  `parseQueuePolicy` (corrupt documents are ignored so no grant survives);
+  `sqs.ts` accepts `Policy` in `SetQueueAttributes`, exposes it through
+  `GetQueueAttributes`, and passes each action name plus the effective statements into
+  the governance decision; `governance.ts` extends `MqsDecisionInput` with a resource
+  policy verdict and short-circuits explicit denies; `packages/node/src/http/server.ts`
+  extends `resolvePrincipal` to accept IAM ARN principals.
+- **Behavior.** `Policy` must be a JSON object with optional `Version`
+  (`2012-10-17` default or `2008-10-17`), optional non-empty `Id` and a `Statement`
+  object or non-empty array. Statements accept only `Sid`, `Effect`, `Principal`,
+  `Action` and `Resource`: unknown fields (including `Condition`), unsupported
+  principals (only `*`, twelve-digit accounts and
+  `arn:aws:iam::<account>:(root|user/<name>|role/<path>)`), unknown `SQS:` actions and
+  non-ARN resources answer `InvalidAttributeValue`; over 8192 bytes answers `OverLimit`
+  and `CreateQueue` rejects `Policy` with `InvalidAttributeName`. Evaluation combines
+  uploaded statements with `AddPermission` ACL statements and matches principal (account
+  id or `:root` covers the whole account; exact ARNs match exactly), action name
+  (case-insensitive `SQS:<Action>`/`SQS:*`/`*`) and the queue ARN (exact, `*` or a
+  trailing-`*` prefix). An explicit `Deny` wins (`E_RESOURCE_POLICY_DENY`, overriding
+  permitted bindings), otherwise bindings are checked and a matching `Allow` permits a
+  caller without bindings (`RESOURCE_POLICY_ALLOW`); governance XACML
+  deny/indeterminate and super-admin short-circuits keep precedence and the audit plan
+  records `resourcePolicy: {effect, sid}`. `ListQueues` stays binding-filtered and
+  Pub/Sub and Kafka paths remain binding-authorized.
+- **Defects and ambiguities resolved.** Uploading a policy whose `Statement` referenced
+  a tenant ARN did not match a differently scoped tenant in the first HTTP draft; the
+  real server tenant (`default`) is now asserted in
+  `packages/node/test/mqs-governance-http.test.ts`. `SetQueueAttributes` originally
+  routed `Policy` through the generic attribute map, which would have persisted an
+  unvalidated document and returned it through `QueueAttributes`; `Policy` is now
+  parsed, size-checked and stored on the queue state only. Missing `Statement` is
+  rejected as a document-level error instead of being misread as a per-statement
+  object failure.
+- **Evidence.** `packages/extensions/mqs/test/policy.test.ts` (4 tests) covers valid
+  documents, defaults, malformed/unsupported fields and evaluation precedence;
+  `packages/extensions/mqs/test/sqs.test.ts` adds upload validation, persistence,
+  corrupt and legacy state loading, cross-account allow, explicit deny, ACL combination
+  and audit codes; `packages/node/test/mqs-governance-http.test.ts` adds a real HTTP
+  lifecycle (binding permit, uploaded deny overriding the binding, cross-account IAM
+  ARN send/receive, partner delete denial, decision codes). Verified by 548 real tests,
+  115 source files at or above 95 percent in all four dimensions (99 at 100 percent;
+  `policy.ts` 100 percent, `sqs.ts` branches 99.78 percent, `governance.ts` branches
+  99.72 percent, `server.ts` branches 99.49 percent), lint clean across 229 modules,
+  the layout gate (11 documented packages, 0 known deviations) and the documentation
+  gate. Cost is CNY 0.
+- **Honest gaps.** Resource policies evaluate SQS actions only and do not support
+  `Condition`, `NotAction` or `NotPrincipal`; queue WAL/CDC integration, the
+  design-document queue URL shape, the `/mqs/*` `dataPlaneOperation` mapping and Kafka
+  v2 record batches/multiple partitions/transactions/consumer groups remain open.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -1195,9 +1249,9 @@ document faces over committed ontology records, with an `ontology` startup block
    permission parameter mapping) by D-N8t, the Kafka non-flexible binary wire with
    TLS 1.3 mTLS and SASL PLAIN by D-N8u, and the MQS governance plane with per-request
    authorization on Pub/Sub, SQS and Kafka by D-N8v and D-N8w, the long-polling SQS
-   receive and per-topic Metadata error codes by D-N8x (`SetQueueAttributes`
-   policy upload, cross-account IAM evaluation, queue URL alignment, WAL
-   integration/CDC and Kafka record-batch breadth remain open).
+   receive and per-topic Metadata error codes by D-N8x and queue resource policy upload
+   with cross-account evaluation by D-N8y (queue URL alignment, WAL integration/CDC and
+   Kafka record-batch breadth remain open).
 
 ## Rules for future iterations
 

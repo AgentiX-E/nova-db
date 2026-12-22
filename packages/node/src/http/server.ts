@@ -99,6 +99,8 @@ const BASE_CAPABILITIES: readonly string[] = [
 
 const TENANT_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const PRINCIPAL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.@-]{0,47}$/;
+const IAM_PRINCIPAL_PATTERN =
+  /^arn:aws:iam::\d{12}:(?:root|(?:user|role)\/[A-Za-z0-9+=,.@_-]+(?:\/[A-Za-z0-9+=,.@_-]+)*)$/;
 const IF_MATCH_PATTERN = /^"?v?(\d+)"?$/;
 const TABLE_QUERY_KEYS = new Set(['include']);
 const ITEMS_QUERY_KEYS = new Set(['partitionValue', 'sortFrom', 'sortTo', 'order', 'cursor', 'limit']);
@@ -374,7 +376,7 @@ function resolvePrincipal(config: UserConfig, headers: IncomingMessage['headers'
   if (config.auth.mode === 'none') {
     const principal = headerValue(headers['x-novadb-principal']) ?? headerValue(headers['x-nova-principal']);
     if (principal === undefined) return 'root@platform';
-    if (!PRINCIPAL_PATTERN.test(principal)) {
+    if (!PRINCIPAL_PATTERN.test(principal) && !IAM_PRINCIPAL_PATTERN.test(principal)) {
       throw new NovaError('E_VALIDATION_FAILED', 'X-Nova-Principal is malformed');
     }
     return principal;

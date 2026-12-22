@@ -545,8 +545,10 @@ node HTTP composition root only when their capability switch is enabled:
   shares that same store; since D-N8v a governance plane (resources, bindings, policies,
   super admins, decision chain) gates every Pub/Sub, SQS and Kafka request (section 3.13),
   extended since D-N8w with real combining-algorithm evaluation, cursor-paginated decision
-  pages and Metadata/ListOffsets/CreateTopics authorization, and since D-N8x with forward
-  decision paging, true SQS long polling and per-topic Kafka Metadata error codes.
+  pages and Metadata/ListOffsets/CreateTopics authorization, since D-N8x with forward
+  decision paging, true SQS long polling and per-topic Kafka Metadata error codes, and
+  since D-N8y with queue resource policy upload and cross-account resource-policy
+  evaluation.
 - **DVS / Virtualization (`packages/extensions/dvs`, `@agentix-e/novadb-extension-dvs`).**
   Provides a deterministic connector registry accepting the built-in kinds
   (`novadb`, `postgres`, `mysql`, `duckdb`, `trino`, `aws-s3`, `gcp-gcs`) and `x-*`
@@ -628,7 +630,7 @@ and the condition-language authorization layer are not yet emitted; snapshots ar
 committed ontology records only, so catalog/binding/vocabulary commit artifacts, ABox
 generation from table rows and `ontology.mapping.sync` scanning remain open.
 
-### 3.13 MQS shared queue store, subscriptions, SQS protocol surface, Kafka binary wire and governance plane (D-N8q, D-N8r, D-N8u, D-N8v, D-N8w, D-N8x)
+### 3.13 MQS shared queue store, subscriptions, SQS protocol surface, Kafka binary wire and governance plane (D-N8q, D-N8r, D-N8u, D-N8v, D-N8w, D-N8x, D-N8y)
 
 `packages/extensions/mqs/src/wire.ts` encodes and decodes the two AWS SQS wire protocols
 and `sqs.ts` owns the queue plane; the MQS gateway registers a single `POST /` route that
@@ -714,6 +716,31 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
   `RemovePermission` succeeds idempotently for unknown labels. The Query decoder maps
   `AWSAccountId.N`/`ActionName.N` onto `AWSAccountIds`/`Actions` so both encodings reach the
   same validation.
+- **Queue resource policies (D-N8y).** `SetQueueAttributes` accepts the `Policy`
+  attribute (at most 8192 bytes; `CreateQueue` still answers `InvalidAttributeName` for
+  it). `policy.ts` parses the JSON document strictly and fail-closed: top-level `Version`
+  (`2008-10-17` default or `2012-10-17`), optional `Id`, and a `Statement` object or
+  non-empty array whose entries carry an optional `Sid` (`[A-Za-z0-9_-]{1,80}`),
+  `Effect` `Allow`/`Deny`, `Principal` (`*` or `{AWS: ...}` listing `*`, twelve-digit
+  account ids or `arn:aws:iam::<account>:(root|user/<name>|role/<path>)`), `Action`
+  (`*`, `SQS:*` or a supported `SQS:<Action>` name) and `Resource` (`*` or an
+  `arn:aws:sqs:` expression). Unknown fields (including `Condition`), unsupported
+  principals, actions or resources answer `InvalidAttributeValue` instead of being
+  ignored; the raw document persists beside the ACL in `mqs-state.json`, legacy state
+  without `policy` loads without one, and a corrupt persisted document is ignored so no
+  policy grant survives. `GetQueueAttributes` returns the uploaded raw policy when
+  present, otherwise the ACL projection when statements exist, and omits `Policy`
+  when neither exists; `AddPermission`/`RemovePermission` continue to manage the ACL.
+  Authorization evaluates the effective statements (uploaded plus ACL-derived) against
+  the caller principal, the SQS action name and the queue ARN (exact, `*` or a
+  trailing-`*` prefix): an explicit `Deny` wins and returns `E_RESOURCE_POLICY_DENY` even
+  when bindings would permit, otherwise `checkAccess` runs and a matching resource-policy
+  `Allow` rescues a principal without bindings with code `RESOURCE_POLICY_ALLOW`; the
+  audit `plan` records `resourcePolicy: {effect, sid}` and governance XACML
+  deny/indeterminate plus super-admin short-circuits keep precedence. Matching an account
+  id or `:root` entry covers every principal of that account and exact ARNs match
+  exactly; `resolvePrincipal` accepts IAM ARN principals so cross-account callers reach
+  SQS through `x-novadb-principal`/`x-nova-principal`.
 - **Kafka binary wire (D-N8u).** `kafka.ts` exposes the same shared queue store through a
   non-flexible Kafka binary listener on a plaintext TCP port and, when `mqs.kafka.tls` is
   configured, a TLS 1.3 mTLS port (`minVersion: 'TLSv1.3'`, `requestCert: true`,
@@ -804,11 +831,11 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
 Honest limits: the queue plane is not integrated with the commit-chain WAL and has no CDC
 yet; the root route and `/mqs/*` queue URLs have no `dataPlaneOperation` mapping and the
 returned queue URL shape still differs from the design-document address form; queue
-permission statements are recorded and projected as policy documents but cross-account
-IAM evaluation and `SetQueueAttributes` policy upload remain future work; and the Kafka
-listener supports only single-record magic-1 message sets (no compressed or v2 record
-batches, transactions, idempotent producers or consumer groups) and maps one logical
-partition per queue.
+resource policies cover SQS actions only (Pub/Sub and Kafka paths stay on governance
+bindings) and do not evaluate `Condition` operators or `NotAction`/`NotPrincipal` forms;
+and the Kafka listener supports only single-record magic-1 message sets (no compressed or
+v2 record batches, transactions, idempotent producers or consumer groups) and maps one
+logical partition per queue.
 
 ## 4. Data model
 
