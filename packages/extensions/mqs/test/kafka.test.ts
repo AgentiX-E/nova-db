@@ -12,6 +12,7 @@ import {
   type MqsKafkaUser,
   type MqsStore,
 } from '../src/index.ts';
+import { crc32c, encodeKafkaRecordBatch } from '../src/kafka-records.ts';
 import { testAuthzPrimitives } from './authz-harness.ts';
 
 class TestWriter {
@@ -184,12 +185,73 @@ interface DecodedRecord {
   readonly value: string;
 }
 
+function readVarint(buffer: Buffer, state: { offset: number }): number {
+  let result = 0;
+  let shift = 0;
+  for (;;) {
+    const byte = buffer[state.offset]!;
+    state.offset += 1;
+    result |= (byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) break;
+    shift += 7;
+  }
+  return (result >>> 1) ^ -(result & 1);
+}
+
+function readVarlong(buffer: Buffer, state: { offset: number }): number {
+  let result = 0n;
+  let shift = 0n;
+  for (;;) {
+    const byte = buffer[state.offset]!;
+    state.offset += 1;
+    result |= BigInt(byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) break;
+    shift += 7n;
+  }
+  return Number((result >> 1n) ^ -(result & 1n));
+}
+
+function decodeRecordBatchEntries(batch: Buffer): DecodedRecord[] {
+  const records: DecodedRecord[] = [];
+  const baseOffset = Number(batch.readBigInt64BE(0));
+  const firstTimestamp = Number(batch.readBigInt64BE(27));
+  const count = batch.readInt32BE(57);
+  const state = { offset: 61 };
+  for (let index = 0; index < count; index += 1) {
+    const length = readVarint(batch, state);
+    const bodyStart = state.offset;
+    state.offset = bodyStart + length;
+    const body = { offset: bodyStart };
+    body.offset += 1;
+    const timestampDelta = readVarlong(batch, body);
+    const offsetDelta = readVarint(batch, body);
+    const keyLength = readVarint(batch, body);
+    if (keyLength > 0) body.offset += keyLength;
+    const valueLength = readVarint(batch, body);
+    const value =
+      valueLength < 0
+        ? ''
+        : batch.subarray(body.offset, body.offset + valueLength).toString('utf8');
+    records.push({
+      offset: baseOffset + offsetDelta,
+      timestamp: firstTimestamp + timestampDelta,
+      value,
+    });
+  }
+  return records;
+}
+
 function decodeRecords(buffer: Buffer): DecodedRecord[] {
   const records: DecodedRecord[] = [];
   let position = 0;
   while (position + 12 <= buffer.length) {
-    const offset = Number(buffer.readBigInt64BE(position));
     const size = buffer.readInt32BE(position + 8);
+    if (buffer[position + 16] === 2) {
+      records.push(...decodeRecordBatchEntries(buffer.subarray(position, position + 12 + size)));
+      position += 12 + size;
+      continue;
+    }
+    const offset = Number(buffer.readBigInt64BE(position));
     const message = buffer.subarray(position + 12, position + 12 + size);
     position += 12 + size;
     const reader = new TestReader(message);
@@ -383,6 +445,7 @@ interface ParsedProduce {
   readonly errorCode: number;
   readonly baseOffset: number;
   readonly logAppendTime: number | null;
+  readonly logStartOffset: number | null;
 }
 
 function parseProduce(
@@ -399,7 +462,8 @@ function parseProduce(
       const errorCode = reader.i16();
       const baseOffset = reader.i64();
       const logAppendTime = version >= 2 ? reader.i64() : null;
-      entries.push({ topic, partition, errorCode, baseOffset, logAppendTime });
+      const logStartOffset = version >= 5 ? reader.i64() : null;
+      entries.push({ topic, partition, errorCode, baseOffset, logAppendTime, logStartOffset });
     }
   }
   const throttle = version >= 1 ? reader.i32() : null;
@@ -428,7 +492,13 @@ function parseFetch(
       const partition = reader.i32();
       const errorCode = reader.i16();
       const highWatermark = reader.i64();
+      const lastStable = version >= 4 ? reader.i64() : null;
+      const logStartOffset = version >= 5 ? reader.i64() : null;
+      const aborted = version >= 4 ? reader.i32() : null;
       const recordSet = reader.bytes() ?? Buffer.alloc(0);
+      void lastStable;
+      void logStartOffset;
+      void aborted;
       entries.push({ topic, partition, errorCode, highWatermark, records: decodeRecords(recordSet) });
     }
   }
@@ -452,22 +522,30 @@ function parseMetadata(
   reader: TestReader,
   version: number,
 ): {
-  brokers: readonly { nodeId: number; host: string; port: number }[];
+  throttle: number | null;
+  brokers: readonly { nodeId: number; host: string; port: number; rack: string | null }[];
+  clusterId: string | null;
   controllerId: number | null;
   topics: readonly ParsedMetadataTopic[];
 } {
+  const throttle = version >= 3 ? reader.i32() : null;
   const brokerCount = reader.i32();
-  const brokers: { nodeId: number; host: string; port: number }[] = [];
+  const brokers: { nodeId: number; host: string; port: number; rack: string | null }[] = [];
   for (let index = 0; index < brokerCount; index += 1) {
-    brokers.push({ nodeId: reader.i32(), host: reader.str()!, port: reader.i32() });
+    const nodeId = reader.i32();
+    const host = reader.str()!;
+    const port = reader.i32();
+    const rack = version >= 1 ? reader.str() : null;
+    brokers.push({ nodeId, host, port, rack });
   }
+  const clusterId = version >= 2 ? reader.str() : null;
   const controllerId = version >= 1 ? reader.i32() : null;
   const topicCount = reader.i32();
   const topics: ParsedMetadataTopic[] = [];
   for (let topicIndex = 0; topicIndex < topicCount; topicIndex += 1) {
     const errorCode = reader.i16();
     const name = reader.str()!;
-    const isInternal = reader.bool();
+    const isInternal = version >= 1 ? reader.bool() : false;
     const partitionCount = reader.i32();
     const partitions: ParsedMetadataTopic['partitions'][number][] = [];
     for (let partitionIndex = 0; partitionIndex < partitionCount; partitionIndex += 1) {
@@ -484,7 +562,7 @@ function parseMetadata(
     }
     topics.push({ errorCode, name, isInternal, partitions });
   }
-  return { brokers, controllerId, topics };
+  return { throttle, brokers, clusterId, controllerId, topics };
 }
 
 interface ParsedListOffsets {
@@ -498,7 +576,7 @@ function parseListOffsets(
   reader: TestReader,
   version: number,
 ): { entries: ParsedListOffsets[]; throttle: number | null } {
-  const throttle = version >= 1 ? reader.i32() : null;
+  const throttle = version >= 2 ? reader.i32() : null;
   const count = reader.i32();
   const entries: ParsedListOffsets[] = [];
   for (let topicIndex = 0; topicIndex < count; topicIndex += 1) {
@@ -570,13 +648,26 @@ test('kafka wire advertises APIs, enforces version gates and guards framing', as
       const apiKey = versions.i16();
       advertised.set(apiKey, { min: versions.i16(), max: versions.i16() });
     }
-    assert.deepEqual(advertised.get(0), { min: 0, max: 2 });
-    assert.deepEqual(advertised.get(1), { min: 0, max: 2 });
+    assert.deepEqual(advertised.get(0), { min: 0, max: 7 });
+    assert.deepEqual(advertised.get(1), { min: 0, max: 5 });
+    assert.deepEqual(advertised.get(2), { min: 0, max: 3 });
+    assert.deepEqual(advertised.get(3), { min: 0, max: 4 });
+    assert.deepEqual(advertised.get(18), { min: 0, max: 2 });
     assert.deepEqual(advertised.get(36), { min: 0, max: 0 });
+
+    const versionsV2 = await client.request(18, 2, Buffer.alloc(0));
+    assert.equal(versionsV2.i16(), 0);
+    assert.equal(versionsV2.i32(), 8);
+    for (let index = 0; index < 8; index += 1) {
+      versionsV2.i16();
+      versionsV2.i16();
+      versionsV2.i16();
+    }
+    assert.equal(versionsV2.i32(), 0);
 
     const unknownApi = await client.request(99, 0, Buffer.alloc(0));
     assert.equal(unknownApi.i16(), 35);
-    const futureVersion = await client.request(0, 3, produceBody([]));
+    const futureVersion = await client.request(0, 8, produceBody([]));
     assert.equal(futureVersion.i16(), 35);
     const negativeVersion = await client.request(18, -1, Buffer.alloc(0));
     assert.equal(negativeVersion.i16(), 35);
@@ -738,6 +829,7 @@ test('kafka metadata, topics, produce, fetch, offsets and SASL share the MQS sto
         errorCode: 0,
         baseOffset: 0,
         logAppendTime: -1,
+        logStartOffset: null,
       },
     ]);
     assert.equal(produced.throttle, 0);
@@ -848,8 +940,20 @@ test('kafka metadata, topics, produce, fetch, offsets and SASL share the MQS sto
       await client.request(1, 1, fetchBody([{ topic: 'orders', partition: 0, offset: 99 }])),
       1,
     );
-    assert.equal(fetchedTail.entries[0]!.errorCode, 0);
+    assert.equal(fetchedTail.entries[0]!.errorCode, 1);
     assert.deepEqual(fetchedTail.entries[0]!.records, []);
+
+    const fetchedEdge = parseFetch(
+      await client.request(1, 2, fetchBody([{ topic: 'orders', partition: 0, offset: 3 }])),
+      2,
+    );
+    assert.equal(fetchedEdge.entries[0]!.errorCode, 0);
+    assert.deepEqual(fetchedEdge.entries[0]!.records, []);
+    const fetchedNegative = parseFetch(
+      await client.request(1, 2, fetchBody([{ topic: 'orders', partition: 0, offset: -1 }])),
+      2,
+    );
+    assert.equal(fetchedNegative.entries[0]!.errorCode, 1);
 
     const fetchedUnknown = parseFetch(
       await client.request(1, 0, fetchBody([{ topic: 'missing', partition: 0, offset: 0 }])),
@@ -890,6 +994,24 @@ test('kafka metadata, topics, produce, fetch, offsets and SASL share the MQS sto
       1,
     );
     assert.equal(offsetsEarly.entries[0]!.offset, 0);
+    const offsetsAfter = parseListOffsets(
+      await client.request(
+        2,
+        1,
+        listOffsetsBody(
+          [
+            { topic: 'orders', partition: 0, timestamp: 6000 },
+            { topic: 'orders', partition: 0, timestamp: -2 },
+          ],
+          false,
+        ),
+      ),
+      1,
+    );
+    assert.deepEqual(
+      offsetsAfter.entries.map((entry) => entry.offset),
+      [-1, 0],
+    );
     const offsetsV0 = parseListOffsets(
       await client.request(
         2,
@@ -985,6 +1107,12 @@ test('kafka listener enforces SASL before business requests across API shapes', 
     const metaEmpty = parseMetadata(await client.request(3, 1, metadataBody([])), 1);
     assert.equal(metaEmpty.topics[0]!.name, '');
     assert.equal(metaEmpty.topics[0]!.errorCode, 34);
+    const metaV4 = parseMetadata(
+      await client.request(3, 4, new TestWriter().i32(1).str('orders').i8(1).build()),
+      4,
+    );
+    assert.equal(metaV4.throttle, 0);
+    assert.equal(metaV4.topics[0]!.errorCode, 34);
 
     const produceV0 = parseProduce(
       await client.request(
@@ -1004,6 +1132,24 @@ test('kafka listener enforces SASL before business requests across API shapes', 
       2,
     );
     assert.equal(produceV2.entries[0]!.errorCode, 34);
+    const produceV7 = parseProduce(
+      await client.request(
+        0,
+        7,
+        new TestWriter()
+          .str(null)
+          .i16(1)
+          .i32(5000)
+          .i32(1)
+          .str('orders')
+          .i32(1)
+          .i32(0)
+          .bytes(encodeRecords([{ value: 'x', timestamp: 1 }]))
+          .build(),
+      ),
+      7,
+    );
+    assert.equal(produceV7.entries[0]!.errorCode, 34);
 
     const fetchV0 = parseFetch(
       await client.request(1, 0, fetchBody([{ topic: 'orders', partition: 0, offset: 0 }])),
@@ -1015,6 +1161,28 @@ test('kafka listener enforces SASL before business requests across API shapes', 
       2,
     );
     assert.equal(fetchV2.entries[0]!.errorCode, 34);
+    const fetchV5 = parseFetch(
+      await client.request(
+        1,
+        5,
+        new TestWriter()
+          .i32(-1)
+          .i32(100)
+          .i32(0)
+          .i32(1048576)
+          .i8(0)
+          .i32(1)
+          .str('orders')
+          .i32(1)
+          .i32(0)
+          .i64(0)
+          .i64(-1)
+          .i32(1048576)
+          .build(),
+      ),
+      5,
+    );
+    assert.equal(fetchV5.entries[0]!.errorCode, 34);
 
     const offsetsV0 = parseListOffsets(
       await client.request(2, 0, listOffsetsBody([{ topic: 'orders', partition: 0, timestamp: -1 }], true)),
@@ -1026,6 +1194,24 @@ test('kafka listener enforces SASL before business requests across API shapes', 
       1,
     );
     assert.equal(offsetsV1.entries[0]!.errorCode, 34);
+    const offsetsV3 = parseListOffsets(
+      await client.request(
+        2,
+        3,
+        new TestWriter()
+          .i32(-1)
+          .i8(0)
+          .i32(1)
+          .str('orders')
+          .i32(1)
+          .i32(0)
+          .i64(-1)
+          .build(),
+      ),
+      3,
+    );
+    assert.equal(offsetsV3.throttle, 0);
+    assert.equal(offsetsV3.entries[0]!.errorCode, 34);
 
     const gatedCreate = await client.request(19, 0, createTopicsBody([{ name: 'orders' }]));
     assert.equal(gatedCreate.i32(), 1);
@@ -1057,28 +1243,176 @@ test('kafka listener enforces SASL before business requests across API shapes', 
   }
 });
 
-test('kafka listener rejects malformed record sets and closes cleanly', async () => {
-  const { listener, port } = await startPlain({ now: () => 1000 });
+function encodeLegacyV0(values: readonly string[]): Buffer {
+  const parts: Buffer[] = [];
+  for (const value of values) {
+    const body = new TestWriter()
+      .i8(0)
+      .i8(0)
+      .bytes(null)
+      .bytes(Buffer.from(value, 'utf8'))
+      .build();
+    parts.push(
+      new TestWriter().i64(0).i32(body.length + 4).u32(crc32(body)).raw(body).build(),
+    );
+  }
+  return Buffer.concat(parts);
+}
+
+function encodeLegacyWithCodec(value: string, codec: number, magic = 1): Buffer {
+  const body = new TestWriter()
+    .i8(magic)
+    .i8(codec)
+    .i64(1)
+    .bytes(null)
+    .bytes(Buffer.from(value, 'utf8'))
+    .build();
+  return new TestWriter().i64(0).i32(body.length + 4).u32(crc32(body)).raw(body).build();
+}
+
+function encodeCorruptBatch(codec: number, checksum: boolean): Buffer {
+  const batch = Buffer.alloc(61);
+  batch.writeBigInt64BE(0n, 0);
+  batch.writeInt32BE(49, 8);
+  batch.writeInt8(2, 16);
+  batch.writeInt16BE(codec, 21);
+  batch.writeInt32BE(0, 23);
+  batch.writeBigInt64BE(1n, 27);
+  batch.writeBigInt64BE(1n, 35);
+  batch.writeBigInt64BE(-1n, 43);
+  batch.writeInt16BE(-1, 51);
+  batch.writeInt32BE(-1, 53);
+  batch.writeInt32BE(0, 57);
+  if (checksum) batch.writeUInt32BE(crc32c(batch.subarray(21)), 17);
+  return batch;
+}
+
+test('kafka listener reports corrupt and unsupported records per partition', async () => {
+  const { listener, port, store } = await startPlain({ now: () => 1000 });
   try {
-    const first = await connectPlain(port);
-    const created = await first.client.request(19, 0, createTopicsBody([{ name: 'orders' }]));
+    const { client, socket } = await connectPlain(port);
+    const created = await client.request(19, 0, createTopicsBody([{ name: 'orders' }]));
     assert.equal(created.i32(), 1);
     assert.equal(created.str(), 'orders');
     assert.equal(created.i16(), 0);
-    const badMagic = encodeRecords([{ value: 'x', timestamp: 1, magic: 0 }]);
-    first.client.sendRaw(
-      rawFrame(0, 2, 3, produceBody([{ topic: 'orders', partition: 0, records: badMagic }])),
-    );
-    await waitClosed(first.socket);
+    assert.equal(created.str(), null);
 
-    const second = await connectPlain(port);
+    const legacyZero = encodeLegacyV0(['legacy-zero']);
+    const accepted = parseProduce(
+      await client.request(
+        0,
+        2,
+        produceBody([{ topic: 'orders', partition: 0, records: legacyZero }]),
+      ),
+      2,
+    );
+    assert.equal(accepted.entries[0]!.errorCode, 0);
+    assert.equal(accepted.entries[0]!.baseOffset, 0);
+
+    const sent = [
+      [...store.queue('acme', 'default', 'orders')!.messages.values()].map(
+        (message) => [message.body, message.sentAtMs],
+      ),
+    ];
+    assert.deepEqual(sent[0], [['legacy-zero', 1000]]);
+
+    const badMagic = encodeRecords([{ value: 'x', timestamp: 1, magic: 9 }]);
+    const badMagicResult = parseProduce(
+      await client.request(
+        0,
+        2,
+        produceBody([{ topic: 'orders', partition: 0, records: badMagic }]),
+      ),
+      2,
+    );
+    assert.equal(badMagicResult.entries[0]!.errorCode, 2);
+    assert.equal(badMagicResult.entries[0]!.baseOffset, -1);
+
     const truncated = Buffer.alloc(12);
     truncated.writeBigInt64BE(0n, 0);
     truncated.writeInt32BE(50, 8);
-    second.client.sendRaw(
-      rawFrame(0, 2, 4, produceBody([{ topic: 'orders', partition: 0, records: truncated }])),
+    const truncatedResult = parseProduce(
+      await client.request(
+        0,
+        2,
+        produceBody([{ topic: 'orders', partition: 0, records: truncated }]),
+      ),
+      2,
     );
-    await waitClosed(second.socket);
+    assert.equal(truncatedResult.entries[0]!.errorCode, 2);
+
+    const valid = encodeRecords([{ value: 'crc', timestamp: 1 }]);
+    const corrupted = Buffer.from(valid);
+    corrupted[corrupted.length - 1] = corrupted[corrupted.length - 1]! ^ 0xff;
+    const crcResult = parseProduce(
+      await client.request(
+        0,
+        2,
+        produceBody([{ topic: 'orders', partition: 0, records: corrupted }]),
+      ),
+      2,
+    );
+    assert.equal(crcResult.entries[0]!.errorCode, 2);
+
+    const snappy = encodeLegacyWithCodec('snap', 2);
+    const snappyResult = parseProduce(
+      await client.request(
+        0,
+        2,
+        produceBody([{ topic: 'orders', partition: 0, records: snappy }]),
+      ),
+      2,
+    );
+    assert.equal(snappyResult.entries[0]!.errorCode, 76);
+
+    const corruptBatch = parseProduce(
+      await client.request(
+        0,
+        7,
+        new TestWriter()
+          .str(null)
+          .i16(1)
+          .i32(5000)
+          .i32(1)
+          .str('orders')
+          .i32(1)
+          .i32(0)
+          .bytes(encodeCorruptBatch(0, false))
+          .build(),
+      ),
+      7,
+    );
+    assert.equal(corruptBatch.entries[0]!.errorCode, 2);
+    assert.equal(corruptBatch.entries[0]!.logStartOffset, -1);
+
+    const unknownCodec = parseProduce(
+      await client.request(
+        0,
+        7,
+        new TestWriter()
+          .str(null)
+          .i16(1)
+          .i32(5000)
+          .i32(1)
+          .str('orders')
+          .i32(1)
+          .i32(0)
+          .bytes(encodeCorruptBatch(5, true))
+          .build(),
+      ),
+      7,
+    );
+    assert.equal(unknownCodec.entries[0]!.errorCode, 76);
+
+    const unchanged = [...store.queue('acme', 'default', 'orders')!.messages.values()].map(
+      (message) => message.body,
+    );
+    assert.deepEqual(unchanged, ['legacy-zero']);
+
+    const healthy = await client.request(18, 0, Buffer.alloc(0));
+    assert.equal(healthy.i16(), 0);
+    client.close();
+    await waitClosed(socket);
   } finally {
     await listener.close();
   }
@@ -1216,7 +1550,7 @@ test('kafka metadata, offsets and topic creation enforce governance checks', asy
       0,
     );
     assert.equal(allowedOffsetsV0.entries[0]!.errorCode, 0);
-    assert.equal(allowedOffsetsV0.entries[0]!.offset, 0);
+    assert.equal(allowedOffsetsV0.entries[0]!.offset, -1);
     const missingOffsets = parseListOffsets(
       await client.request(2, 1, listOffsetsBody([{ topic: 'missing', partition: 0, timestamp: -1 }], false)),
       1,
@@ -1336,6 +1670,452 @@ test('kafka produce and fetch enforce governance bindings per request', async ()
       ['allowed'],
     );
     socket.destroy();
+  } finally {
+    await listener.close();
+  }
+});
+
+test('kafka record batches, fetch versions and metadata versions interoperate over the wire', async () => {
+  const store = createMqsStore({ now: () => 9000 });
+  const { listener, port } = await startPlain({ store, now: () => 9000 });
+  try {
+    const { client, socket } = await connectPlain(port);
+    const created = await client.request(19, 0, createTopicsBody([{ name: 'orders' }]));
+    assert.equal(created.i32(), 1);
+    assert.equal(created.str(), 'orders');
+    assert.equal(created.i16(), 0);
+    assert.equal(created.str(), null);
+
+    const metaV4 = parseMetadata(
+      await client.request(3, 4, new TestWriter().i32(1).str('orders').i8(1).build()),
+      4,
+    );
+    assert.equal(metaV4.throttle, 0);
+    assert.equal(metaV4.clusterId, null);
+    assert.deepEqual(metaV4.brokers, [{ nodeId: 0, host: '127.0.0.1', port, rack: null }]);
+    assert.equal(metaV4.topics[0]!.errorCode, 0);
+    const metaV2 = parseMetadata(await client.request(3, 2, metadataBody(['orders'])), 2);
+    assert.equal(metaV2.clusterId, null);
+    assert.equal(metaV2.controllerId, 0);
+    const metaV3 = parseMetadata(await client.request(3, 3, metadataBody(['orders'])), 3);
+    assert.equal(metaV3.throttle, 0);
+    assert.equal(metaV3.clusterId, null);
+
+    const batch = encodeKafkaRecordBatch([
+      { offset: 0, timestampMs: 1234, value: 'batch-one' },
+      { offset: 1, timestampMs: 1234, value: 'batch-two' },
+    ]);
+    const produceV7 = parseProduce(
+      await client.request(
+        0,
+        7,
+        new TestWriter()
+          .str('tx-1')
+          .i16(1)
+          .i32(5000)
+          .i32(1)
+          .str('orders')
+          .i32(1)
+          .i32(0)
+          .bytes(batch)
+          .build(),
+      ),
+      7,
+    );
+    assert.deepEqual(produceV7.entries, [
+      {
+        topic: 'orders',
+        partition: 0,
+        errorCode: 0,
+        baseOffset: 0,
+        logAppendTime: -1,
+        logStartOffset: 0,
+      },
+    ]);
+    assert.equal(produceV7.throttle, 0);
+
+    const legacy = encodeRecords([{ value: 'legacy-five', timestamp: 1500 }]);
+    const produceV5 = parseProduce(
+      await client.request(
+        0,
+        5,
+        new TestWriter()
+          .str(null)
+          .i16(-1)
+          .i32(5000)
+          .i32(1)
+          .str('orders')
+          .i32(1)
+          .i32(0)
+          .bytes(legacy)
+          .build(),
+      ),
+      5,
+    );
+    assert.deepEqual(produceV5.entries, [
+      {
+        topic: 'orders',
+        partition: 0,
+        errorCode: 0,
+        baseOffset: 2,
+        logAppendTime: -1,
+        logStartOffset: 0,
+      },
+    ]);
+    const messages = [...store.queue('acme', 'default', 'orders')!.messages.values()];
+    assert.deepEqual(
+      messages.map((message) => [message.body, message.sentAtMs]),
+      [
+        ['batch-one', 1234],
+        ['batch-two', 1234],
+        ['legacy-five', 1500],
+      ],
+    );
+
+    const fetchV4 = parseFetch(
+      await client.request(
+        1,
+        4,
+        new TestWriter()
+          .i32(-1)
+          .i32(100)
+          .i32(0)
+          .i32(1048576)
+          .i8(1)
+          .i32(1)
+          .str('orders')
+          .i32(1)
+          .i32(0)
+          .i64(0)
+          .i32(1048576)
+          .build(),
+      ),
+      4,
+    );
+    assert.equal(fetchV4.throttle, 0);
+    assert.deepEqual(
+      fetchV4.entries[0]!.records.map((record) => [record.offset, record.value]),
+      [
+        [0, 'batch-one'],
+        [1, 'batch-two'],
+        [2, 'legacy-five'],
+      ],
+    );
+    assert.equal(fetchV4.entries[0]!.highWatermark, 3);
+
+    const fetchV5 = parseFetch(
+      await client.request(
+        1,
+        5,
+        new TestWriter()
+          .i32(-1)
+          .i32(100)
+          .i32(0)
+          .i32(1048576)
+          .i8(0)
+          .i32(1)
+          .str('orders')
+          .i32(1)
+          .i32(0)
+          .i64(1)
+          .i64(-1)
+          .i32(1048576)
+          .build(),
+      ),
+      5,
+    );
+    assert.deepEqual(
+      fetchV5.entries[0]!.records.map((record) => [record.offset, record.value]),
+      [
+        [1, 'batch-two'],
+        [2, 'legacy-five'],
+      ],
+    );
+
+    const tinyBudget = parseFetch(
+      await client.request(
+        1,
+        5,
+        new TestWriter()
+          .i32(-1)
+          .i32(100)
+          .i32(0)
+          .i32(1048576)
+          .i8(0)
+          .i32(1)
+          .str('orders')
+          .i32(1)
+          .i32(0)
+          .i64(0)
+          .i64(-1)
+          .i32(1)
+          .build(),
+      ),
+      5,
+    );
+    assert.deepEqual(tinyBudget.entries[0]!.records.map((record) => record.value), ['batch-one']);
+
+    const defaultBudget = parseFetch(
+      await client.request(
+        1,
+        5,
+        new TestWriter()
+          .i32(-1)
+          .i32(100)
+          .i32(0)
+          .i32(1048576)
+          .i8(0)
+          .i32(1)
+          .str('orders')
+          .i32(1)
+          .i32(0)
+          .i64(0)
+          .i64(-1)
+          .i32(0)
+          .build(),
+      ),
+      5,
+    );
+    assert.equal(defaultBudget.entries[0]!.records.length, 3);
+
+    const partialBudget = parseFetch(
+      await client.request(
+        1,
+        5,
+        new TestWriter()
+          .i32(-1)
+          .i32(100)
+          .i32(0)
+          .i32(1048576)
+          .i8(0)
+          .i32(1)
+          .str('orders')
+          .i32(1)
+          .i32(0)
+          .i64(0)
+          .i64(-1)
+          .i32(100)
+          .build(),
+      ),
+      5,
+    );
+    assert.deepEqual(
+      partialBudget.entries[0]!.records.map((record) => record.value),
+      ['batch-one', 'batch-two'],
+    );
+
+    client.close();
+    await waitClosed(socket);
+  } finally {
+    await listener.close();
+  }
+});
+
+test('kafka fetch long polls for new records and produce acks=0 stays silent', async () => {
+  const store = createMqsStore({ now: () => 5000 });
+  const { listener, port } = await startPlain({ store, now: () => 5000 });
+  try {
+    const { client, socket } = await connectPlain(port);
+    const created = await client.request(19, 0, createTopicsBody([{ name: 'orders' }]));
+    assert.equal(created.i32(), 1);
+    assert.equal(created.str(), 'orders');
+    assert.equal(created.i16(), 0);
+    assert.equal(created.str(), null);
+    const queue = store.queue('acme', 'default', 'orders')!;
+
+    const started = Date.now();
+    const pending = client.request(
+      1,
+      5,
+      new TestWriter()
+        .i32(-1)
+        .i32(2000)
+        .i32(0)
+        .i32(1048576)
+        .i8(0)
+        .i32(1)
+        .str('orders')
+        .i32(1)
+        .i32(0)
+        .i64(0)
+        .i64(-1)
+        .i32(1048576)
+        .build(),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    store.append(queue, { body: 'late', sentAtMs: 5000 });
+    const fetched = parseFetch(await pending, 5);
+    assert.ok(Date.now() - started >= 50);
+    assert.deepEqual(fetched.entries[0]!.records.map((record) => record.value), ['late']);
+
+    const timeoutStart = Date.now();
+    const empty = parseFetch(
+      await client.request(
+        1,
+        5,
+        new TestWriter()
+          .i32(-1)
+          .i32(40)
+          .i32(0)
+          .i32(1048576)
+          .i8(0)
+          .i32(1)
+          .str('orders')
+          .i32(1)
+          .i32(0)
+          .i64(1)
+          .i64(-1)
+          .i32(1048576)
+          .build(),
+      ),
+      5,
+    );
+    assert.ok(Date.now() - timeoutStart >= 30);
+    assert.deepEqual(empty.entries[0]!.records, []);
+
+    const raw = await rawConnect(port);
+    let responseBytes = 0;
+    raw.on('data', (chunk: Buffer) => {
+      responseBytes += chunk.length;
+    });
+    const silentBatch = encodeKafkaRecordBatch([{ offset: 0, timestampMs: 5000, value: 'silent' }]);
+    raw.write(
+      rawFrame(
+        0,
+        7,
+        901,
+        new TestWriter()
+          .str(null)
+          .i16(0)
+          .i32(5000)
+          .i32(1)
+          .str('orders')
+          .i32(1)
+          .i32(0)
+          .bytes(silentBatch)
+          .build(),
+      ),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(responseBytes, 0);
+    assert.deepEqual(
+      [...queue.messages.values()].map((message) => message.body),
+      ['late', 'silent'],
+    );
+    raw.destroy();
+    await waitClosed(raw);
+    client.close();
+    await waitClosed(socket);
+  } finally {
+    await listener.close();
+  }
+});
+
+test('kafka listener orders pipelined frames around a long poll and caps bulk fetches', async () => {
+  const store = createMqsStore({ now: () => 7000 });
+  const { listener, port } = await startPlain({ store, now: () => 7000 });
+  try {
+    const { client, socket } = await connectPlain(port);
+    const created = await client.request(19, 0, createTopicsBody([{ name: 'orders' }, { name: 'bulk' }]));
+    assert.equal(created.i32(), 2);
+    created.str();
+    created.i16();
+    created.str();
+    created.str();
+    created.i16();
+    created.str();
+
+    const longPoll = client.request(
+      1,
+      5,
+      new TestWriter()
+        .i32(-1)
+        .i32(120)
+        .i32(0)
+        .i32(1048576)
+        .i8(0)
+        .i32(1)
+        .str('orders')
+        .i32(1)
+        .i32(0)
+        .i64(0)
+        .i64(-1)
+        .i32(1048576)
+        .build(),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const versions = client.request(18, 0, Buffer.alloc(0));
+    const [fetched, versionReply] = await Promise.all([longPoll, versions]);
+    const parsedFetch = parseFetch(fetched, 5);
+    assert.deepEqual(parsedFetch.entries[0]!.records, []);
+    assert.equal(versionReply.i16(), 0);
+    assert.equal(versionReply.i32(), 8);
+
+    const queue = store.queue('acme', 'default', 'bulk')!;
+    for (let index = 0; index < 105; index += 1) {
+      store.append(queue, { body: `bulk-${index}`, sentAtMs: 7000 + index });
+    }
+    const bulk = parseFetch(
+      await client.request(
+        1,
+        5,
+        new TestWriter()
+          .i32(-1)
+          .i32(50)
+          .i32(0)
+          .i32(1048576)
+          .i8(0)
+          .i32(1)
+          .str('bulk')
+          .i32(1)
+          .i32(0)
+          .i64(0)
+          .i64(-1)
+          .i32(1048576)
+          .build(),
+      ),
+      5,
+    );
+    assert.equal(bulk.entries[0]!.records.length, 100);
+    assert.equal(bulk.entries[0]!.highWatermark, 105);
+    const remainder = parseFetch(
+      await client.request(
+        1,
+        5,
+        new TestWriter()
+          .i32(-1)
+          .i32(50)
+          .i32(0)
+          .i32(1048576)
+          .i8(0)
+          .i32(1)
+          .str('bulk')
+          .i32(1)
+          .i32(0)
+          .i64(100)
+          .i64(-1)
+          .i32(1048576)
+          .build(),
+      ),
+      5,
+    );
+    assert.deepEqual(
+      remainder.entries[0]!.records.map((record) => record.value),
+      ['bulk-100', 'bulk-101', 'bulk-102', 'bulk-103', 'bulk-104'],
+    );
+
+    const truncated = await rawConnect(port);
+    const body = produceBody([{ topic: 'orders', partition: 0, records: null }]);
+    truncated.write(rawFrame(0, 2, 300, body.subarray(0, body.length - 4)));
+    await waitClosed(truncated);
+
+    const healthy = await connectPlain(port);
+    const check = await healthy.client.request(18, 0, Buffer.alloc(0));
+    assert.equal(check.i16(), 0);
+    healthy.client.close();
+    await waitClosed(healthy.socket);
+    client.close();
+    await waitClosed(socket);
   } finally {
     await listener.close();
   }

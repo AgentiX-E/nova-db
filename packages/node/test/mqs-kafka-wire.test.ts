@@ -428,6 +428,7 @@ function parseMetadata(reader: Reader): {
     reader.i32();
     reader.str();
     brokerPort = reader.i32();
+    reader.str();
   }
   reader.i32();
   const topicCount = reader.i32();
@@ -457,7 +458,6 @@ function listOffsetsBody(topic: string): Buffer {
 }
 
 function parseListOffsets(reader: Reader): { errorCode: number; offset: number }[] {
-  reader.i32();
   const count = reader.i32();
   const entries: { errorCode: number; offset: number }[] = [];
   for (let topicIndex = 0; topicIndex < count; topicIndex += 1) {

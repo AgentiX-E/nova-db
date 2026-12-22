@@ -2,10 +2,13 @@
  * Kafka binary wire listener for the MQS extension.
  *
  * The listener speaks the non-flexible Kafka request/response framing over
- * real TCP and TLS 1.3 sockets: ApiVersions, Metadata, Produce, Fetch,
- * ListOffsets, CreateTopics and SASL PLAIN handshake/authentication. Records
- * land in the same shared queue store as the SQS and Pub/Sub faces so a
- * Kafka-produced record is visible to an SQS subscription and vice versa.
+ * real TCP and TLS 1.3 sockets: ApiVersions (v0-v2), Metadata (v0-v4),
+ * Produce (v0-v7, legacy message sets and magic-2 record batches with gzip
+ * and zstd compression), Fetch (v0-v5 with bounded long polling),
+ * ListOffsets (v0-v3), CreateTopics (v0) and SASL PLAIN handshake and
+ * authentication. Records land in the same shared queue store as the SQS
+ * and Pub/Sub faces so a Kafka-produced record is visible to an SQS
+ * subscription and vice versa.
  */
 
 import { createHash, timingSafeEqual } from 'node:crypto';
@@ -26,9 +29,17 @@ import {
 } from './governance.ts';
 import { isValidQueueName } from './sqs.ts';
 import {
+  decodeKafkaRecordSet,
+  encodeKafkaLegacyMessageSet,
+  encodeKafkaRecordBatch,
+  KafkaRecordSetError,
+  type KafkaLogRecord,
+} from './kafka-records.ts';
+import {
   DEFAULT_QUEUE_ATTRIBUTES,
   DEFAULT_SUBSCRIPTION_ID,
   MQS_DEFAULT_PROJECT,
+  type MqsQueueState,
   type MqsStore,
 } from './store.ts';
 
@@ -42,18 +53,21 @@ const API_CREATE_TOPICS = 19;
 const API_SASL_AUTHENTICATE = 36;
 
 const API_VERSION_RANGES: ReadonlyMap<number, readonly [number, number]> = new Map([
-  [API_PRODUCE, [0, 2]],
-  [API_FETCH, [0, 2]],
-  [API_LIST_OFFSETS, [0, 1]],
-  [API_METADATA, [0, 1]],
+  [API_PRODUCE, [0, 7]],
+  [API_FETCH, [0, 5]],
+  [API_LIST_OFFSETS, [0, 3]],
+  [API_METADATA, [0, 4]],
   [API_SASL_HANDSHAKE, [0, 0]],
-  [API_API_VERSIONS, [0, 0]],
+  [API_API_VERSIONS, [0, 2]],
   [API_CREATE_TOPICS, [0, 0]],
   [API_SASL_AUTHENTICATE, [0, 0]],
 ]);
 
 const MAX_KAFKA_FRAME_BYTES = 16 * 1024 * 1024;
 const FETCH_MAX_RECORDS = 100;
+const FETCH_DEFAULT_PARTITION_BYTES = 1024 * 1024;
+const MAX_FETCH_WAIT_MS = 5000;
+const FETCH_POLL_INTERVAL_MS = 25;
 
 export interface MqsKafkaUser {
   readonly username: string;
@@ -96,12 +110,6 @@ export interface MqsKafkaListener {
   close(): Promise<void>;
 }
 
-interface KafkaRecord {
-  readonly offset: number;
-  readonly timestampMs: number;
-  readonly value: string;
-}
-
 class FrameWriter {
   readonly #parts: Buffer[] = [];
 
@@ -126,22 +134,11 @@ class FrameWriter {
     return this;
   }
 
-  uint32(value: number): this {
-    const buffer = Buffer.alloc(4);
-    buffer.writeUInt32BE(value >>> 0, 0);
-    this.#parts.push(buffer);
-    return this;
-  }
-
   int64(value: number): this {
     const buffer = Buffer.alloc(8);
     buffer.writeBigInt64BE(BigInt(value), 0);
     this.#parts.push(buffer);
     return this;
-  }
-
-  bool(value: boolean): this {
-    return this.int8(value ? 1 : 0);
   }
 
   string(value: string | null): this {
@@ -150,8 +147,7 @@ class FrameWriter {
     return this.int16(encoded.length).raw(encoded);
   }
 
-  bytes(value: Buffer | null): this {
-    if (value === null) return this.int32(-1);
+  bytes(value: Buffer): this {
     return this.int32(value.length).raw(value);
   }
 
@@ -226,68 +222,6 @@ class FrameReader {
   }
 }
 
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let index = 0; index < 256; index += 1) {
-    let value = index;
-    for (let bit = 0; bit < 8; bit += 1) {
-      value = (value & 1) === 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
-    }
-    table[index] = value >>> 0;
-  }
-  return table;
-})();
-
-function crc32(buffer: Buffer): number {
-  let checksum = 0xffffffff;
-  for (const byte of buffer) {
-    checksum = CRC32_TABLE[(checksum ^ byte) & 0xff]! ^ (checksum >>> 8);
-  }
-  return (checksum ^ 0xffffffff) >>> 0;
-}
-
-function encodeRecordSet(records: readonly KafkaRecord[]): Buffer {
-  const parts: Buffer[] = [];
-  for (const record of records) {
-    const body = new FrameWriter()
-      .int8(1)
-      .int8(0)
-      .int64(record.timestampMs)
-      .bytes(null)
-      .bytes(Buffer.from(record.value, 'utf8'))
-      .build();
-    parts.push(
-      new FrameWriter()
-        .int64(record.offset)
-        .int32(4 + body.length)
-        .uint32(crc32(body))
-        .raw(body)
-        .build(),
-    );
-  }
-  return Buffer.concat(parts);
-}
-
-function decodeRecordSet(buffer: Buffer | null): readonly KafkaRecord[] {
-  if (buffer === null) return [];
-  const records: KafkaRecord[] = [];
-  const reader = new FrameReader(buffer);
-  while (reader.rest().length >= 12) {
-    const offset = reader.int64();
-    const size = reader.int32();
-    const message = new FrameReader(reader.take(size));
-    message.int32();
-    const magic = message.int8();
-    if (magic !== 1) throw new Error('unsupported Kafka record magic');
-    message.int8();
-    const timestampMs = message.int64();
-    message.bytes();
-    const value = message.bytes();
-    records.push({ offset, timestampMs, value: value === null ? '' : value.toString('utf8') });
-  }
-  return records;
-}
-
 function frameResponse(correlationId: number, body: Buffer): Buffer {
   const payload = new FrameWriter().int32(correlationId).raw(body).build();
   return new FrameWriter().int32(payload.length).raw(payload).build();
@@ -313,52 +247,83 @@ function decodeRequestHeader(frame: Buffer): RequestHeader {
   return { apiKey, apiVersion, correlationId, body: reader.rest() };
 }
 
-function firstTopic(apiKey: number, body: Buffer): string | null {
+function firstTopic(apiKey: number, apiVersion: number, body: Buffer): string | null {
   const reader = new FrameReader(body);
   if (apiKey === API_PRODUCE) {
+    if (apiVersion >= 3) reader.string();
     reader.int16();
     reader.int32();
   } else if (apiKey === API_FETCH) {
     reader.int32();
     reader.int32();
     reader.int32();
+    if (apiVersion >= 3) reader.int32();
+    if (apiVersion >= 4) reader.int8();
   } else if (apiKey === API_LIST_OFFSETS) {
     reader.int32();
+    if (apiVersion >= 2) reader.int8();
   }
   const count = reader.int32();
   if (count <= 0) return null;
   return reader.string();
 }
 
+interface MetadataEntry {
+  readonly name: string;
+  readonly errorCode: number;
+}
+
+function writeMetadataBody(
+  writer: FrameWriter,
+  apiVersion: number,
+  host: string,
+  port: number,
+  entries: readonly MetadataEntry[],
+): void {
+  if (apiVersion >= 3) writer.int32(0);
+  writer.int32(1).int32(0).string(host).int32(port);
+  if (apiVersion >= 1) writer.string(null);
+  if (apiVersion >= 2) writer.string(null);
+  if (apiVersion >= 1) writer.int32(0);
+  writer.int32(entries.length);
+  for (const entry of entries) {
+    writer.int16(entry.errorCode).string(entry.name);
+    if (apiVersion >= 1) writer.int8(0);
+    writer.int32(entry.errorCode === 0 ? 1 : 0);
+    if (entry.errorCode === 0) {
+      writer.int16(0).int32(0).int32(0).int32(1).int32(0).int32(1).int32(0);
+    }
+  }
+}
+
 function errorResponse(
+  state: SessionState,
   correlationId: number,
   apiKey: number,
   apiVersion: number,
   errorCode: number,
   body: Buffer,
 ): Buffer {
-  const topic = firstTopic(apiKey, body) ?? '';
+  const topic = firstTopic(apiKey, apiVersion, body) ?? '';
   const writer = new FrameWriter();
   if (apiKey === API_METADATA) {
-    writer.int32(0);
-    if (apiVersion >= 1) writer.int32(0);
-    writer.int32(1).int16(errorCode).string(topic).bool(false).int32(0);
+    writeMetadataBody(writer, apiVersion, state.localHost, state.localPort, [
+      { name: topic, errorCode },
+    ]);
   } else if (apiKey === API_PRODUCE) {
     writer.int32(1).string(topic).int32(1).int32(0).int16(errorCode).int64(-1);
     if (apiVersion >= 2) writer.int64(-1);
+    if (apiVersion >= 5) writer.int64(-1);
     if (apiVersion >= 1) writer.int32(0);
   } else if (apiKey === API_FETCH) {
     if (apiVersion >= 1) writer.int32(0);
-    writer
-      .int32(1)
-      .string(topic)
-      .int32(1)
-      .int32(0)
-      .int16(errorCode)
-      .int64(0)
-      .bytes(Buffer.alloc(0));
+    writer.int32(1).string(topic).int32(1).int32(0).int16(errorCode).int64(0);
+    if (apiVersion >= 4) writer.int64(0);
+    if (apiVersion >= 5) writer.int64(0);
+    if (apiVersion >= 4) writer.int32(0);
+    writer.bytes(Buffer.alloc(0));
   } else if (apiKey === API_LIST_OFFSETS) {
-    if (apiVersion >= 1) writer.int32(0);
+    if (apiVersion >= 2) writer.int32(0);
     writer.int32(1).string(topic).int32(1).int32(0).int16(errorCode);
     if (apiVersion >= 1) writer.int64(-1).int64(-1);
     else writer.int32(0);
@@ -423,11 +388,6 @@ function isAuthorized(
   }).allowed;
 }
 
-interface MetadataTopicEntry {
-  readonly name: string;
-  readonly errorCode: number;
-}
-
 function metadataResponse(
   state: SessionState,
   apiVersion: number,
@@ -436,7 +396,7 @@ function metadataResponse(
 ): Buffer {
   const reader = new FrameReader(body);
   const requestedCount = reader.int32();
-  const entries: MetadataTopicEntry[] = [];
+  const entries: MetadataEntry[] = [];
   if (requestedCount < 0) {
     const names: string[] = [];
     for (const queue of state.store.peekQueues(state.tenant, MQS_DEFAULT_PROJECT)) {
@@ -460,23 +420,8 @@ function metadataResponse(
       }
     }
   }
-  const writer = new FrameWriter()
-    .int32(1)
-    .int32(0)
-    .string(state.localHost)
-    .int32(state.localPort);
-  if (apiVersion >= 1) writer.int32(0);
-  writer.int32(entries.length);
-  for (const entry of entries) {
-    writer
-      .int16(entry.errorCode)
-      .string(entry.name)
-      .bool(false)
-      .int32(entry.errorCode === 0 ? 1 : 0);
-    if (entry.errorCode === 0) {
-      writer.int16(0).int32(0).int32(0).int32(1).int32(0).int32(1).int32(0);
-    }
-  }
+  const writer = new FrameWriter();
+  writeMetadataBody(writer, apiVersion, state.localHost, state.localPort, entries);
   return frameResponse(correlationId, writer.build());
 }
 
@@ -485,12 +430,14 @@ function produceResponse(
   apiVersion: number,
   correlationId: number,
   body: Buffer,
-): Buffer {
+): Buffer | null {
   const reader = new FrameReader(body);
-  reader.int16();
+  if (apiVersion >= 3) reader.string();
+  const acks = reader.int16();
   reader.int32();
   const topicCount = reader.int32();
   const writer = new FrameWriter().int32(topicCount);
+  let mutated = false;
   for (let topicIndex = 0; topicIndex < topicCount; topicIndex += 1) {
     const topic = reader.string() as string;
     const partitionCount = reader.int32();
@@ -499,94 +446,185 @@ function produceResponse(
     for (let partitionIndex = 0; partitionIndex < partitionCount; partitionIndex += 1) {
       const partition = reader.int32();
       const recordSet = reader.bytes();
-      if (queue === undefined || partition !== 0) {
-        writer.int32(partition).int16(3).int64(-1);
-        if (apiVersion >= 2) writer.int64(-1);
-        continue;
-      }
-      const allowed = isAuthorized(
-        state,
-        'mqs.queue:send',
-        MQS_QUEUE_TYPE,
-        queueResourceId(MQS_DEFAULT_PROJECT, topic),
-      );
-      if (!allowed) {
-        writer.int32(partition).int16(29).int64(-1);
-        if (apiVersion >= 2) writer.int64(-1);
-        continue;
-      }
-      const records = decodeRecordSet(recordSet);
+      let errorCode = 0;
       let baseOffset = -1;
-      for (const record of records) {
-        const message = state.store.append(queue, {
-          body: record.value,
-          sentAtMs: record.timestampMs > 0 ? record.timestampMs : state.now(),
-        });
-        if (baseOffset < 0) baseOffset = message.seq - 1;
+      if (queue === undefined || partition !== 0) {
+        errorCode = 3;
+      } else if (
+        !isAuthorized(
+          state,
+          'mqs.queue:send',
+          MQS_QUEUE_TYPE,
+          queueResourceId(MQS_DEFAULT_PROJECT, topic),
+        )
+      ) {
+        errorCode = 29;
+      } else {
+        try {
+          const records = decodeKafkaRecordSet(recordSet);
+          for (const record of records) {
+            const message = state.store.append(queue, {
+              body: record.value,
+              sentAtMs: record.timestampMs > 0 ? record.timestampMs : state.now(),
+            });
+            if (baseOffset < 0) baseOffset = message.seq - 1;
+            mutated = true;
+          }
+        } catch (error) {
+          if (!(error instanceof KafkaRecordSetError)) throw error;
+          errorCode = error.errorCode;
+          baseOffset = -1;
+        }
       }
-      if (records.length > 0) state.store.save();
-      writer.int32(partition).int16(0).int64(baseOffset);
+      writer.int32(partition).int16(errorCode).int64(baseOffset);
       if (apiVersion >= 2) writer.int64(-1);
+      if (apiVersion >= 5) writer.int64(errorCode === 0 ? 0 : -1);
     }
   }
+  if (mutated) state.store.save();
+  if (acks === 0) return null;
   if (apiVersion >= 1) writer.int32(0);
   return frameResponse(correlationId, writer.build());
 }
 
-function fetchResponse(
+interface FetchPartitionRequest {
+  readonly topic: string;
+  readonly partition: number;
+  readonly fetchOffset: number;
+  readonly maxBytes: number;
+}
+
+interface FetchRequest {
+  readonly maxWaitMs: number;
+  readonly partitions: readonly FetchPartitionRequest[];
+}
+
+function parseFetchRequest(apiVersion: number, body: Buffer): FetchRequest {
+  const reader = new FrameReader(body);
+  reader.int32();
+  const maxWaitMs = reader.int32();
+  reader.int32();
+  if (apiVersion >= 3) reader.int32();
+  if (apiVersion >= 4) reader.int8();
+  const topicCount = reader.int32();
+  const partitions: FetchPartitionRequest[] = [];
+  for (let topicIndex = 0; topicIndex < topicCount; topicIndex += 1) {
+    const topic = reader.string() as string;
+    const partitionCount = reader.int32();
+    for (let partitionIndex = 0; partitionIndex < partitionCount; partitionIndex += 1) {
+      const partition = reader.int32();
+      const fetchOffset = reader.int64();
+      if (apiVersion >= 5) reader.int64();
+      const maxBytes = reader.int32();
+      partitions.push({ topic, partition, fetchOffset, maxBytes });
+    }
+  }
+  return { maxWaitMs, partitions };
+}
+
+interface FetchEntryResult {
+  readonly topic: string;
+  readonly partition: number;
+  readonly errorCode: number;
+  readonly highWatermark: number;
+  readonly records: readonly KafkaLogRecord[];
+}
+
+function collectFetchEntries(
+  state: SessionState,
+  requests: readonly FetchPartitionRequest[],
+): readonly FetchEntryResult[] {
+  return requests.map((request) => {
+    const queue = state.store.queue(state.tenant, MQS_DEFAULT_PROJECT, request.topic);
+    if (queue === undefined || request.partition !== 0) {
+      return { topic: request.topic, partition: request.partition, errorCode: 3, highWatermark: 0, records: [] };
+    }
+    const highWatermark = queue.nextSeq - 1;
+    const allowed = isAuthorized(
+      state,
+      'mqs.subscription:receive',
+      MQS_SUBSCRIPTION_TYPE,
+      subscriptionResourceId(MQS_DEFAULT_PROJECT, request.topic, DEFAULT_SUBSCRIPTION_ID),
+    );
+    if (!allowed) {
+      return { topic: request.topic, partition: request.partition, errorCode: 29, highWatermark: 0, records: [] };
+    }
+    if (request.fetchOffset < 0 || request.fetchOffset > highWatermark) {
+      return {
+        topic: request.topic,
+        partition: request.partition,
+        errorCode: 1,
+        highWatermark,
+        records: [],
+      };
+    }
+    const budget = request.maxBytes > 0 ? request.maxBytes : FETCH_DEFAULT_PARTITION_BYTES;
+    const records: KafkaLogRecord[] = [];
+    let used = 0;
+    const ordered = [...queue.messages.values()].sort((left, right) => left.seq - right.seq);
+    for (const message of ordered) {
+      if (records.length >= FETCH_MAX_RECORDS) break;
+      const offset = message.seq - 1;
+      if (offset < request.fetchOffset) continue;
+      const size = Buffer.byteLength(message.body, 'utf8') + 32;
+      if (records.length > 0 && used + size > budget) break;
+      records.push({ offset, timestampMs: message.sentAtMs, value: message.body });
+      used += size;
+    }
+    return { topic: request.topic, partition: request.partition, errorCode: 0, highWatermark, records };
+  });
+}
+
+function encodeFetchBody(apiVersion: number, results: readonly FetchEntryResult[]): Buffer {
+  const writer = new FrameWriter();
+  if (apiVersion >= 1) writer.int32(0);
+  const grouped = new Map<string, FetchEntryResult[]>();
+  for (const result of results) {
+    const list = grouped.get(result.topic) ?? [];
+    list.push(result);
+    grouped.set(result.topic, list);
+  }
+  writer.int32(grouped.size);
+  for (const [topic, entries] of grouped) {
+    writer.string(topic).int32(entries.length);
+    for (const entry of entries) {
+      const recordSet =
+        entry.errorCode === 0
+          ? apiVersion >= 4
+            ? encodeKafkaRecordBatch(entry.records)
+            : encodeKafkaLegacyMessageSet(entry.records)
+          : Buffer.alloc(0);
+      writer.int32(entry.partition).int16(entry.errorCode).int64(entry.highWatermark);
+      if (apiVersion >= 4) writer.int64(entry.highWatermark);
+      if (apiVersion >= 5) writer.int64(0);
+      if (apiVersion >= 4) writer.int32(0);
+      writer.bytes(recordSet);
+    }
+  }
+  return writer.build();
+}
+
+async function fetchResponse(
   state: SessionState,
   apiVersion: number,
   correlationId: number,
   body: Buffer,
-): Buffer {
-  const reader = new FrameReader(body);
-  reader.int32();
-  reader.int32();
-  reader.int32();
-  const topicCount = reader.int32();
-  const writer = new FrameWriter();
-  if (apiVersion >= 1) writer.int32(0);
-  writer.int32(topicCount);
-  for (let topicIndex = 0; topicIndex < topicCount; topicIndex += 1) {
-    const topic = reader.string() as string;
-    const partitionCount = reader.int32();
-    writer.string(topic).int32(partitionCount);
-    const queue = state.store.queue(state.tenant, MQS_DEFAULT_PROJECT, topic);
-    for (let partitionIndex = 0; partitionIndex < partitionCount; partitionIndex += 1) {
-      const partition = reader.int32();
-      const fetchOffset = reader.int64();
-      reader.int32();
-      if (queue === undefined || partition !== 0) {
-        writer.int32(partition).int16(3).int64(0).bytes(Buffer.alloc(0));
-        continue;
-      }
-      const allowed = isAuthorized(
-        state,
-        'mqs.subscription:receive',
-        MQS_SUBSCRIPTION_TYPE,
-        subscriptionResourceId(MQS_DEFAULT_PROJECT, topic, DEFAULT_SUBSCRIPTION_ID),
-      );
-      if (!allowed) {
-        writer.int32(partition).int16(29).int64(0).bytes(Buffer.alloc(0));
-        continue;
-      }
-      const records: KafkaRecord[] = [...queue.messages.values()]
-        .sort((left, right) => left.seq - right.seq)
-        .filter((message) => message.seq - 1 >= fetchOffset)
-        .slice(0, FETCH_MAX_RECORDS)
-        .map((message) => ({
-          offset: message.seq - 1,
-          timestampMs: message.sentAtMs,
-          value: message.body,
-        }));
-      writer
-        .int32(partition)
-        .int16(0)
-        .int64(queue.nextSeq - 1)
-        .bytes(encodeRecordSet(records));
-    }
+): Promise<Buffer> {
+  const request = parseFetchRequest(apiVersion, body);
+  let results = collectFetchEntries(state, request.partitions);
+  const maxWaitMs = Math.min(Math.max(request.maxWaitMs, 0), MAX_FETCH_WAIT_MS);
+  const deadline = Date.now() + maxWaitMs;
+  while (
+    results.length > 0 &&
+    results.every((entry) => entry.errorCode === 0 && entry.records.length === 0) &&
+    Date.now() < deadline
+  ) {
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, FETCH_POLL_INTERVAL_MS);
+    });
+    results = collectFetchEntries(state, request.partitions);
   }
-  return frameResponse(correlationId, writer.build());
+  return frameResponse(correlationId, encodeFetchBody(apiVersion, results));
 }
 
 function listOffsetsResponse(
@@ -597,9 +635,10 @@ function listOffsetsResponse(
 ): Buffer {
   const reader = new FrameReader(body);
   reader.int32();
+  if (apiVersion >= 2) reader.int8();
   const topicCount = reader.int32();
   const writer = new FrameWriter();
-  if (apiVersion >= 1) writer.int32(0);
+  if (apiVersion >= 2) writer.int32(0);
   writer.int32(topicCount);
   for (let topicIndex = 0; topicIndex < topicCount; topicIndex += 1) {
     const topic = reader.string() as string;
@@ -624,7 +663,7 @@ function listOffsetsResponse(
       ) {
         errorCode = 29;
       } else {
-        offset = timestamp === -1 ? queue.nextSeq - 1 : 0;
+        offset = resolveOffset(queue, timestamp);
       }
       if (apiVersion === 0) {
         writer.int32(partition).int16(errorCode);
@@ -636,6 +675,16 @@ function listOffsetsResponse(
     }
   }
   return frameResponse(correlationId, writer.build());
+}
+
+function resolveOffset(queue: MqsQueueState, timestamp: number): number {
+  if (timestamp === -1) return queue.nextSeq - 1;
+  if (timestamp === -2) return 0;
+  const ordered = [...queue.messages.values()].sort((left, right) => left.seq - right.seq);
+  for (const message of ordered) {
+    if (message.sentAtMs >= timestamp) return message.seq - 1;
+  }
+  return -1;
 }
 
 function createTopicsResponse(
@@ -710,7 +759,7 @@ function createTopicsResponse(
   return frameResponse(correlationId, writer.build());
 }
 
-function respondToFrame(state: SessionState, frame: Buffer): Buffer {
+async function respondToFrame(state: SessionState, frame: Buffer): Promise<Buffer | null> {
   const header = decodeRequestHeader(frame);
   const { apiKey, apiVersion, correlationId, body } = header;
   const range = API_VERSION_RANGES.get(apiKey);
@@ -722,6 +771,7 @@ function respondToFrame(state: SessionState, frame: Buffer): Buffer {
     for (const [key, [min, max]] of API_VERSION_RANGES) {
       writer.int16(key).int16(min).int16(max);
     }
+    if (apiVersion >= 1) writer.int32(0);
     return frameResponse(correlationId, writer.build());
   }
   if (apiKey === API_SASL_HANDSHAKE) {
@@ -734,7 +784,7 @@ function respondToFrame(state: SessionState, frame: Buffer): Buffer {
     return authenticate(state, correlationId, body);
   }
   if (state.requireSasl && !state.authenticated) {
-    return errorResponse(correlationId, apiKey, apiVersion, 34, body);
+    return errorResponse(state, correlationId, apiKey, apiVersion, 34, body);
   }
   if (apiKey === API_METADATA) return metadataResponse(state, apiVersion, correlationId, body);
   if (apiKey === API_PRODUCE) return produceResponse(state, apiVersion, correlationId, body);
@@ -770,7 +820,28 @@ function attachSocket(socket: Socket, options: SessionOptions): void {
     principal: options.principal,
   };
   let buffer: Buffer = Buffer.alloc(0);
+  const pending: Buffer[] = [];
+  let draining = false;
   socket.on('error', () => {});
+  const drain = async (): Promise<void> => {
+    if (draining) return;
+    draining = true;
+    try {
+      while (pending.length > 0) {
+        const frame = pending.shift()!;
+        let response: Buffer | null;
+        try {
+          response = await respondToFrame(state, frame);
+        } catch {
+          socket.destroy();
+          return;
+        }
+        if (response !== null && !socket.destroyed) socket.write(response);
+      }
+    } finally {
+      draining = false;
+    }
+  };
   socket.on('data', (chunk: Buffer) => {
     buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
     while (buffer.length >= 4) {
@@ -780,17 +851,10 @@ function attachSocket(socket: Socket, options: SessionOptions): void {
         return;
       }
       if (buffer.length < 4 + length) return;
-      const frame = buffer.subarray(4, 4 + length);
+      pending.push(buffer.subarray(4, 4 + length));
       buffer = buffer.subarray(4 + length);
-      let response: Buffer;
-      try {
-        response = respondToFrame(state, frame);
-      } catch {
-        socket.destroy();
-        return;
-      }
-      socket.write(response);
     }
+    void drain();
   });
 }
 

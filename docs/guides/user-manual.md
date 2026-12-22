@@ -1026,7 +1026,7 @@ Kafka requests continue to rely on governance bindings. Policy conditions only s
 service-supplied AWS context keys such as `aws:SourceArn` are absent). Every Pub/Sub, SQS
 and Kafka request is authorized against the governance document (7.7.3).
 
-#### 7.7.2 MQS Kafka binary wire listener (D-N8u)
+#### 7.7.2 MQS Kafka binary wire listener (D-N8u, D-N9b)
 
 When `config.extensions.mqs` is true and `config.mqs.kafka.enabled` is true, the server
 also opens a Kafka non-flexible binary listener on the shared queue store, so Kafka
@@ -1066,15 +1066,21 @@ apiKey, `int16` apiVersion, `int32` correlationId, nullable client id):
 
 | ApiKey | Versions | Behavior |
 |---|---|---|
-| ApiVersions (18) | 0 | Returns an error code (0) and the eight advertised ApiKeys with their version ranges |
-| Metadata (3) | 0–1 | Broker node (`mqs.kafka.host` and the listener port), controller id, partition leader and replicas; explicit topics answer per-topic error codes (`0` authorized, `3` missing, `29` existing but unauthorized with zero partitions), explicit `-1` lists only authorized queues sorted by name |
+| ApiVersions (18) | 0–2 | Returns an error code (0) and the eight advertised ApiKeys with their version ranges; v1+ appends `throttle_time_ms` |
+| Metadata (3) | 0–4 | Broker node (`mqs.kafka.host` and the listener port), controller id, rack and `isInternal` (v1+), cluster id (v2+), throttle (v3+), partition leader and replicas; explicit topics answer per-topic error codes (`0` authorized, `3` missing, `29` existing but unauthorized with zero partitions), explicit `-1` lists only authorized queues sorted by name |
 | CreateTopics (19) | 0 | Creates a queue with default attributes; `*.fifo` becomes a FIFO queue; invalid SQS queue names answer error code 42; new queues are persisted |
-| Produce (0) | 0–2 | Decodes magic-1 message sets with CRC32 validation; each record is appended through the shared queue store (record timestamp becomes `sentAtMs`, zero uses server time; null values become empty bodies) and persisted; per-partition base offset and error code 3 for unknown topics or non-zero partitions |
-| Fetch (1) | 0–2 | Returns records from the requested offset (at most 100) as a magic-1 message set with the high watermark; unknown topics or non-zero partitions answer error code 3 with an empty set |
-| ListOffsets (2) | 0–1 | `timestamp = -1` returns the latest offset; any other timestamp returns 0; unknown topics answer error code 3 with offset `-1` |
+| Produce (0) | 0–7 | Accepts `transactionalId` (v3+), decodes legacy message sets (magic 0/1) and magic-2 record batches including gzip and zstd compression, appends each record through the shared queue store (record timestamp becomes `sentAtMs`, zero uses server time; null values become empty bodies) and persists; per-partition base offset and `logStartOffset` (v5+); error code 3 for unknown topics or non-zero partitions; `acks=0` produces no response |
+| Fetch (1) | 0–5 | Returns up to 100 records from the requested offset within a per-partition `maxBytes` budget (default 1 MiB, first record always fits) as legacy message sets (v0–v3) or magic-2 batches (v4+), with the high watermark, `lastStableOffset` and aborted transactions (v4+) and `logStartOffset` (v5+); long-polls up to `maxWaitMs` (capped at 5 s) for future offsets; negative offsets or offsets past the high watermark answer error code 1 (`OFFSET_OUT_OF_RANGE`); unknown topics or non-zero partitions answer error code 3 with an empty set |
+| ListOffsets (2) | 0–3 | `timestamp = -1` returns the latest offset, `-2` returns the earliest offset (0), other timestamps return the first record with `sentAtMs` at or after the timestamp or `-1`; v2/v3 prepend `throttle_time_ms` and accept `isolationLevel`; unknown topics answer error code 3 with offset `-1` |
 | SaslHandshake (17) | 0 | Only `PLAIN` is accepted; other mechanisms answer error code 33 |
 | SaslAuthenticate (36) | 0 | Parses SASL PLAIN payload `\0user\0password`, verifies the stored SHA-256 digest in constant time, and switches the session to the user's tenant; malformed payloads, unknown users or wrong passwords answer error code 58 |
 | Any other | — | Unsupported API keys or versions answer error code 35 |
+
+Record set decoding is shared with SQS and Pub/Sub through `kafka-records.ts`: CRC32
+covers legacy messages, CRC32C covers magic-2 batches, varints use zigzag encoding,
+control batches are skipped, and decompression is capped at 16 MiB. Corrupt record sets
+answer per-partition error code 2 (`CORRUPT_MESSAGE`); snappy, lz4 and unknown
+compression codecs answer error code 76 (`UNSUPPORTED_COMPRESSION_TYPE`).
 
 SASL gating: when the listener (or the TLS port) requires SASL, every business request
 before a successful `SaslAuthenticate` answers error code 34; `SaslHandshake` and
@@ -1102,9 +1108,10 @@ error code 29 with message `not authorized` and creates or registers nothing. Th
 username (or the configured `principal` for plaintext sessions) is the principal, and no
 identity is granted implicitly.
 
-Current Kafka limits: the listener supports single-record magic-1 message sets only (no
-compressed or v2 record batches, transactions, idempotent producers or consumer group
-protocol) and each queue has one logical partition.
+Current Kafka limits: the listener supports one logical partition per queue, legacy
+message sets (magic 0/1) and magic-2 record batches with gzip or zstd compression but
+not snappy or lz4; there are no transactions, idempotent-producer sequence checks,
+consumer-group coordinator APIs or multiple partitions.
 
 #### 7.7.3 MQS governance plane and per-request authorization (D-N8v)
 

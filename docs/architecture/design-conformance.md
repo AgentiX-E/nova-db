@@ -1295,6 +1295,62 @@ document faces over committed ontology records, with an `ontology` startup block
   can never report `aws:SecureTransport: true`; and Kafka v2 record batches, compression,
   transactions, idempotent producers, consumer groups and multiple partitions remain open.
 
+## D-N9b corrections (MQS Kafka record batches, compression and multi-version wire)
+
+- **Modules.** `packages/extensions/mqs/src/kafka-records.ts` is the twelfth MQS source
+  file and owns Kafka record codecs: `decodeKafkaRecordSet`, `encodeKafkaRecordBatch`,
+  `encodeKafkaLegacyMessageSet`, `crc32`, `crc32c`, `KafkaRecordSetError` and the
+  `KafkaLogRecord` shape. `packages/extensions/mqs/src/kafka.ts` replaces its embedded
+  magic-1 codec with this module and extends the wire surface to the version ranges
+  below; the node composition layer consumes the listener through its existing server
+  wiring.
+- **Behavior.** Legacy message sets (magic 0/1, CRC32) and magic-2 record batches
+  (CRC32C over attributes onward, zigzag varint/varlong records, control batches
+  skipped, log-append timestamps, gzip and zstd decompression capped at 16 MiB) decode
+  and encode; corrupt lengths, CRCs, varints, magic bytes or truncated payloads raise
+  `KafkaRecordSetError` with error code 2, while snappy, lz4 and unknown codecs raise
+  error code 76. The advertised ApiVersions table is Produce 0-7, Fetch 0-5, ListOffsets
+  0-3, Metadata 0-4, SaslHandshake 0, ApiVersions 0-2, CreateTopics 0 and
+  SaslAuthenticate 0; unsupported versions still answer 35, and SASL-gated errors are
+  shaped to the requesting API version. Metadata carries rack and `isInternal` (v1+),
+  cluster id (v2+), throttle (v3+) and ignores the trailing v4 auto-topic-creation flag. Produce
+  accepts the v3+ transactional id, honors `acks=0` by returning no frame, reports
+  `logStartOffset` (v5+) and `logAppendTime`/throttle fields per version. Fetch parses
+  the v3+ max-bytes and v4+ isolation-level fields, enforces per-partition `maxBytes`
+  (default 1 MiB, first record always emitted), caps results at 100 records, answers
+  `OFFSET_OUT_OF_RANGE` (1) for negative offsets or offsets past the high watermark,
+  emits magic-2 batches from v4 with `lastStableOffset` and empty aborted transactions,
+  emits `logStartOffset` at v5, and long-polls (up to `maxWaitMs` capped at 5 s,
+  polling every 25 ms) without blocking pipelined frames on the same socket.
+  ListOffsets supports v0-v3, resolves `-1` to the high watermark, `-2` to 0 and other
+  timestamps to the first record at or after the timestamp (or `-1`), and frames
+  `isolationLevel` and throttle for v2/v3. Produce v0-v7 and Fetch v0-v5 writes commit
+  once per changed request.
+- **Defect corrected during the iteration.** The first record encoder wrote
+  `body.length` instead of `9 + body.length` into the magic-2 batch length field and
+  the hand-written decoder mixed up varint cursor positions; cross-checking against
+  `kafkajs`' own `RecordBatch` encoder exposed the off-by-nine length, and rewriting the
+  codec around a strict `Cursor` made both `kafkajs` and the local decoder agree on
+  CRC32C and offsets. A test-only `ListOffsets` v1 parser in `mqs-kafka-wire.test.ts`
+  wrongly read a throttle field that v1 does not carry and a `Metadata` parser missed
+  the v1 rack string; both were corrected against observed `kafkajs` frames. Fetch on
+  an offset past the high watermark previously succeeded with an empty set; it now
+  returns error code 1 as Kafka specifies.
+- **Evidence.** New `packages/extensions/mqs/test/kafka-records.test.ts` (9 tests) covers
+  CRC vectors, record-batch round trips, compressed gzip and zstd batches and legacy
+  wrappers, and malformed batch/legacy matrices; `kafka.test.ts` grows to 11 tests with
+  multi-version Metadata/Fetch/Produce round trips, long polling, `acks=0`, pipelined
+  ordering and the 100-record/byte budgets; new
+  `packages/node/test/mqs-kafka-client.test.ts` drives a real `kafkajs` admin/producer
+  against the server and reads the produced gzip batch back through SQS. Verified by
+  575 real tests, 116 source files at or above 95 percent in all four dimensions (100
+  at 100 percent; `kafka-records.ts` 100 percent, `kafka.ts` branches 99.29 percent),
+  lint clean across 232 modules, the layout gate (11 documented packages, 0 known
+  deviations) and the documentation gate. Cost is CNY 0.
+- **Honest gaps.** No transactions, idempotent-producer sequence tracking, consumer-group
+  coordinator, snappy/lz4 decompression or multiple partitions per queue; queue
+  persistence remains node-local JSON rather than the commit-chain WAL with no CDC.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -1349,8 +1405,10 @@ document faces over committed ontology records, with an `ontology` startup block
    with cross-account evaluation by D-N8y, resource policy `Condition` operators plus
    `NotPrincipal`/`NotAction` by D-N8z, and the queue URL URN contract, condition set
    modifiers (`ForAnyValue:`/`ForAllValues:`/`IfExists`) plus HTTP request context keys by
-   D-N9a (WAL integration/CDC, service-supplied condition keys other than the documented
-   HTTP-derived ones, and Kafka record-batch breadth remain open).
+   D-N9a, and Kafka magic-2 record batches, gzip/zstd compression and multi-version
+   Metadata/Produce/Fetch/ListOffsets framing with bounded long polling by D-N9b (WAL
+   integration/CDC, transactions, consumer groups, snappy/lz4 and service-supplied
+   condition keys other than the documented HTTP-derived ones remain open).
 
 ## Rules for future iterations
 

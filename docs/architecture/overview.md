@@ -631,7 +631,7 @@ and the condition-language authorization layer are not yet emitted; snapshots ar
 committed ontology records only, so catalog/binding/vocabulary commit artifacts, ABox
 generation from table rows and `ontology.mapping.sync` scanning remain open.
 
-### 3.13 MQS shared queue store, subscriptions, SQS protocol surface, Kafka binary wire and governance plane (D-N8q, D-N8r, D-N8u, D-N8v, D-N8w, D-N8x, D-N8y, D-N8z, D-N9a)
+### 3.13 MQS shared queue store, subscriptions, SQS protocol surface, Kafka binary wire and governance plane (D-N8q, D-N8r, D-N8u, D-N8v, D-N8w, D-N8x, D-N8y, D-N8z, D-N9a, D-N9b)
 
 `packages/extensions/mqs/src/wire.ts` encodes and decodes the two AWS SQS wire protocols
 and `sqs.ts` owns the queue plane; the MQS gateway registers a single `POST /` route that
@@ -777,31 +777,49 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
   id or `:root` entry covers every principal of that account and exact ARNs match
   exactly; `resolvePrincipal` accepts IAM ARN principals so cross-account callers reach
   SQS through `x-novadb-principal`/`x-nova-principal`.
-- **Kafka binary wire (D-N8u).** `kafka.ts` exposes the same shared queue store through a
-  non-flexible Kafka binary listener on a plaintext TCP port and, when `mqs.kafka.tls` is
-  configured, a TLS 1.3 mTLS port (`minVersion: 'TLSv1.3'`, `requestCert: true`,
-  `rejectUnauthorized: true`, SASL required on that port). Requests are length-prefixed
-  frames (`int16 apiKey`, `int16 apiVersion`, `int32 correlationId`, nullable client id and
-  body) capped at 16 MiB; malformed lengths or framing close the socket. The advertised
-  ApiVersions table holds eight keys: Produce 0-2, Fetch 0-2, ListOffsets 0-1, Metadata
-  0-1, SaslHandshake 0, ApiVersions 0, CreateTopics 0 and SaslAuthenticate 0; unsupported
-  versions answer error code 35. Metadata reports broker/controller/partition data:
-  explicit topics answer per-topic error codes (`0` authorized, `3` missing, `29` existing
-  but unauthorized with zero partitions), while the `-1` listing returns only authorized
-  queues sorted by name; CreateTopics validates SQS queue names (code 42 when invalid),
-  marks `.fifo` queues and persists new queues; Produce decodes magic-1 message sets with
-  CRC32 validation, appends records to the shared queue log using the record timestamp as
-  `sentAtMs` (zero falls back to server time), returns base offsets and persists; Fetch
-  returns slices of at most 100 records from the requested offset with the high watermark;
-  ListOffsets returns the latest offset for `-1` and 0 otherwise. SASL PLAIN parses
-  `\0user\0password`, compares SHA-256 password digests in constant time, switches the
-  session to the user's tenant, and answers error codes 34 (business request before SASL),
-  33 (unsupported mechanism) and 58 (authentication failure). Because both faces share
-  `MqsStore`, Kafka-produced records are visible to SQS `ReceiveMessage` and Pub/Sub
-  `:pull`, and SQS `SendMessage` records are visible to Kafka Fetch. The listener is
-  configured under `mqs.kafka` and starts only when `extensions.mqs` and `mqs.kafka.enabled`
-  are both true; `NovaServer.listen()` reports the bound Kafka ports alongside HTTP and
-  PostgreSQL.
+- **Kafka binary wire (D-N8u, D-N9b).** `kafka.ts` exposes the same shared queue store
+  through a non-flexible Kafka binary listener on a plaintext TCP port and, when
+  `mqs.kafka.tls` is configured, a TLS 1.3 mTLS port (`minVersion: 'TLSv1.3'`,
+  `requestCert: true`, `rejectUnauthorized: true`, SASL required on that port). Requests
+  are length-prefixed frames (`int16 apiKey`, `int16 apiVersion`, `int32 correlationId`,
+  nullable client id and body) capped at 16 MiB; malformed lengths or framing close the
+  socket, and frames pipelined on one socket run serially through a queue so a long-poll
+  Fetch never blocks a following `ApiVersions` frame. The advertised ApiVersions table
+  (v0-v2, throttle field from v1) holds eight keys: Produce 0-7, Fetch 0-5, ListOffsets
+  0-3, Metadata 0-4, SaslHandshake 0, ApiVersions 0-2, CreateTopics 0 and
+  SaslAuthenticate 0; unsupported versions answer error code 35. Metadata reports
+  broker, controller, cluster id (v2+), rack/isInternal (v1+), throttle (v3+) and
+  partition data: explicit topics answer per-topic error codes (`0` authorized, `3`
+  missing, `29` existing but unauthorized with zero partitions), while the `-1` listing
+  returns only authorized queues sorted by name; CreateTopics validates SQS queue names
+  (code 42 when invalid), marks `.fifo` queues and persists new queues. Produce accepts
+  the v3+ transactional id, decodes legacy message sets (magic 0/1, CRC32) and magic-2
+  record batches (CRC32C, zigzag varint framing, gzip and zstd compression, 16 MiB cap)
+  from `kafka-records.ts`, skips control batches, appends records to the shared queue
+  log (timestamp becomes `sentAtMs`, zero falls back to server time), returns base
+  offsets and v5+ `logStartOffset`, persists, and stays silent when `acks = 0`.
+  Corrupt record sets answer error code 2 and unsupported compression codecs (snappy,
+  lz4, unknown) answer 76 per partition. Fetch returns at most 100 records from the
+  requested offset within a per-partition `maxBytes` budget (default 1 MiB, the first
+  record always fits) as legacy message sets for v0-v3 and magic-2 batches for v4+,
+  together with the high watermark, `lastStableOffset` and zero
+  `abortedTransactions` (v4+), `logStartOffset` (v5+), and `OFFSET_OUT_OF_RANGE` (1)
+  for negative offsets or offsets past the high watermark; it long-polls future
+  requests (up to `maxWaitMs` capped at 5 s, 25 ms poll interval) until a record
+  arrives, an error appears or the deadline passes. ListOffsets resolves `-1` to the
+  high watermark, `-2` to the earliest offset (`0`) and any other timestamp to the
+  first record with `sentAtMs >= timestamp` (or `-1`), with throttle and
+  isolation-level framing for v2/v3. SASL PLAIN parses `\0user\0password`, compares
+  SHA-256 password digests in constant time, switches the session to the user's
+  tenant, and answers error codes 34 (business request before SASL), 33 (unsupported
+  mechanism) and 58 (authentication failure), with error responses shaped to the
+  requesting API version. Because both faces share `MqsStore`, Kafka-produced records
+  are visible to SQS `ReceiveMessage` and Pub/Sub `:pull`, and SQS `SendMessage`
+  records are visible to Kafka Fetch; a real `kafkajs` admin/producer client creates
+  topics, produces compressed batches and reads them back through SQS. The listener is
+  configured under `mqs.kafka` and starts only when `extensions.mqs` and
+  `mqs.kafka.enabled` are both true; `NovaServer.listen()` reports the bound Kafka
+  ports alongside HTTP and PostgreSQL.
 - **Governance plane and per-request authorization (D-N8v).** `governance.ts` owns a
   per-tenant governance document persisted in `mqs-state.json`: declared resources, role
   bindings, an XACML-style policy, a log-materialized super-admin set and a decision chain.
@@ -871,9 +889,10 @@ actions only (Pub/Sub and Kafka paths stay on governance bindings) and populate 
 `aws:ResourceTag/<key>`, `aws:SourceIp`, `aws:SecureTransport` and `aws:UserAgent`
 (other service-supplied AWS context keys such as `aws:SourceArn` stay absent, so positive
 conditions on them fail and `Null` can test their absence); and the Kafka listener
-supports only single-record magic-1 message sets (no compressed or v2 record batches,
-transactions, idempotent producers or consumer groups) and maps one logical partition
-per queue.
+supports one logical partition per queue, no transactions (compressed and magic-2
+batches decode, control batches are skipped, but transactional coordinator APIs are not
+served), no idempotent-producer sequence tracking, no consumer-group coordinator
+protocol and no snappy or lz4 decompression.
 
 ## 4. Data model
 
