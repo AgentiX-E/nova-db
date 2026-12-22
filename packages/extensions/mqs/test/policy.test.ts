@@ -42,7 +42,17 @@ function statement(overrides: Partial<MqsQueuePolicyStatement>): MqsQueuePolicyS
 }
 
 function condition(operator: string, key: string, values: readonly string[]): MqsQueuePolicyCondition {
-  return { operator, entries: [{ key, values }] };
+  return { operator, setOperator: null, ifExists: false, entries: [{ key, values }] };
+}
+
+function modifiedCondition(
+  operator: string,
+  setOperator: 'ForAnyValue' | 'ForAllValues' | null,
+  ifExists: boolean,
+  key: string,
+  values: readonly string[],
+): MqsQueuePolicyCondition {
+  return { operator, setOperator, ifExists, entries: [{ key, values }] };
 }
 
 function evaluate(
@@ -265,7 +275,6 @@ test('queue policy parser rejects malformed Condition blocks and values', () => 
     });
   reject(withCondition('bad'), 'Condition must be an object');
   reject(withCondition({}), 'must contain at least one operator');
-  reject(withCondition({ 'ForAnyValue:StringEquals': { k: 'v' } }), 'not supported');
   reject(withCondition({ StringEquals: 'bad' }), 'StringEquals must be an object');
   reject(withCondition({ StringEquals: {} }), 'must contain at least one key');
   reject(withCondition({ StringEquals: { '!bad': 'v' } }), 'Condition key !bad is invalid');
@@ -483,6 +492,8 @@ test('queue policy Null, multi-key and multi-operator conditions combine with AN
 
   const twoKeys: MqsQueuePolicyCondition = {
     operator: 'StringEquals',
+    setOperator: null,
+    ifExists: false,
     entries: [
       { key: 'a', values: ['1'] },
       { key: 'b', values: ['2'] },
@@ -502,4 +513,114 @@ test('queue policy Null, multi-key and multi-operator conditions combine with AN
     evaluate([statement({ effect: 'Deny', conditions: [condition('StringEquals', 'a', ['1'])] })], { a: '1' }).effect,
     'deny',
   );
+});
+
+test('queue policy parser accepts ForAnyValue, ForAllValues and IfExists modifiers', () => {
+  const doc = parse(
+    JSON.stringify({
+      Statement: {
+        Effect: 'Allow',
+        Principal: '*',
+        Action: 'SQS:SendMessage',
+        Resource: QUEUE_ARN,
+        Condition: {
+          'ForAnyValue:StringEquals': { 'aws:TagKeys': ['a', 'b'] },
+          'ForAllValues:StringLikeIfExists': { 'aws:TagKeys': 'p-*' },
+          'NumericLessThanIfExists': { 'aws:EpochTime': 10 },
+        },
+      },
+    }),
+  );
+  const conditions = doc.statements[0]!.conditions;
+  assert.equal(conditions.length, 3);
+  const any = conditions.find((entry) => entry.setOperator === 'ForAnyValue')!;
+  assert.equal(any.operator, 'StringEquals');
+  assert.equal(any.ifExists, false);
+  assert.deepEqual(any.entries, [{ key: 'aws:TagKeys', values: ['a', 'b'] }]);
+  const all = conditions.find((entry) => entry.setOperator === 'ForAllValues')!;
+  assert.equal(all.operator, 'StringLike');
+  assert.equal(all.ifExists, true);
+  assert.deepEqual(all.entries, [{ key: 'aws:TagKeys', values: ['p-*'] }]);
+  const numeric = conditions.find((entry) => entry.operator === 'NumericLessThan')!;
+  assert.equal(numeric.setOperator, null);
+  assert.equal(numeric.ifExists, true);
+  assert.deepEqual(numeric.entries, [{ key: 'aws:EpochTime', values: ['10'] }]);
+});
+
+test('queue policy parser rejects malformed and unsupported condition modifiers', () => {
+  const withCondition = (conditionValue: unknown): string =>
+    JSON.stringify({
+      Statement: {
+        Effect: 'Allow',
+        Principal: '*',
+        Action: 'SQS:SendMessage',
+        Resource: QUEUE_ARN,
+        Condition: conditionValue,
+      },
+    });
+  reject(withCondition({ 'ForAnyValue:Null': { k: 'true' } }), 'not supported');
+  reject(withCondition({ 'ForAllValues:Null': { k: 'true' } }), 'not supported');
+  reject(withCondition({ NullIfExists: { k: 'true' } }), 'not supported');
+  reject(withCondition({ 'ForAllValues:Bogus': { k: 'v' } }), 'not supported');
+  reject(withCondition({ 'ForAllValues:StringEqualsIfExistsIfExists': { k: 'v' } }), 'not supported');
+  reject(withCondition({ 'foranyvalue:StringEquals': { k: 'v' } }), 'not supported');
+  reject(withCondition({ 'ForAllValues:ForAnyValue:StringEquals': { k: 'v' } }), 'not supported');
+  reject(withCondition({ 'StringEqualsifexists': { k: 'v' } }), 'not supported');
+});
+
+test('queue policy set modifiers quantify context values and IfExists skips absent keys', () => {
+  const anyMatch = modifiedCondition('StringEquals', 'ForAnyValue', false, 'k', ['a', 'b']);
+  assert.equal(evaluate([statement({ conditions: [anyMatch] })], { k: ['x', 'a'] }).effect, 'allow');
+  assert.equal(evaluate([statement({ conditions: [anyMatch] })], { k: ['a', 'b'] }).effect, 'allow');
+  assert.equal(evaluate([statement({ conditions: [anyMatch] })], { k: ['x', 'y', 'z'] }).effect, 'none');
+  assert.equal(evaluate([statement({ conditions: [anyMatch] })], { k: 'b' }).effect, 'allow');
+  assert.equal(evaluate([statement({ conditions: [anyMatch] })], { k: [] }).effect, 'none');
+  assert.equal(evaluate([statement({ conditions: [anyMatch] })], {}).effect, 'none');
+  assert.equal(evaluate([statement({ conditions: [anyMatch] })]).effect, 'none');
+
+  const allMatch = modifiedCondition('StringEquals', 'ForAllValues', false, 'k', ['a', 'b']);
+  assert.equal(evaluate([statement({ conditions: [allMatch] })], { k: ['a', 'b'] }).effect, 'allow');
+  assert.equal(evaluate([statement({ conditions: [allMatch] })], { k: ['a', 'x'] }).effect, 'none');
+  assert.equal(evaluate([statement({ conditions: [allMatch] })], { k: 'b' }).effect, 'allow');
+  assert.equal(evaluate([statement({ conditions: [allMatch] })], { k: 'x' }).effect, 'none');
+  assert.equal(evaluate([statement({ conditions: [allMatch] })], { k: [] }).effect, 'allow');
+  assert.equal(evaluate([statement({ conditions: [allMatch] })], {}).effect, 'allow');
+
+  const anyNegated = modifiedCondition('NumericNotEquals', 'ForAnyValue', false, 'n', ['10']);
+  assert.equal(evaluate([statement({ conditions: [anyNegated] })], { n: ['11', '10'] }).effect, 'allow');
+  assert.equal(evaluate([statement({ conditions: [anyNegated] })], { n: ['10', '10'] }).effect, 'none');
+  assert.equal(evaluate([statement({ conditions: [anyNegated] })], { n: ['abc', '11'] }).effect, 'allow');
+  assert.equal(evaluate([statement({ conditions: [anyNegated] })], {}).effect, 'none');
+
+  const allNegated = modifiedCondition('NumericNotEquals', 'ForAllValues', false, 'n', ['10']);
+  assert.equal(evaluate([statement({ conditions: [allNegated] })], { n: ['11', '12'] }).effect, 'allow');
+  assert.equal(evaluate([statement({ conditions: [allNegated] })], { n: ['11', '10'] }).effect, 'none');
+  assert.equal(evaluate([statement({ conditions: [allNegated] })], { n: ['11', 'abc'] }).effect, 'none');
+  assert.equal(evaluate([statement({ conditions: [allNegated] })], {}).effect, 'allow');
+
+  const ifExists = modifiedCondition('StringEquals', null, true, 'k', ['a']);
+  assert.equal(evaluate([statement({ conditions: [ifExists] })], {}).effect, 'allow');
+  assert.equal(evaluate([statement({ conditions: [ifExists] })], { k: 'a' }).effect, 'allow');
+  assert.equal(evaluate([statement({ conditions: [ifExists] })], { k: 'b' }).effect, 'none');
+  const negatedIfExists = modifiedCondition('StringNotEquals', null, true, 'k', ['a']);
+  assert.equal(evaluate([statement({ conditions: [negatedIfExists] })], {}).effect, 'allow');
+  assert.equal(evaluate([statement({ conditions: [negatedIfExists] })], { k: 'a' }).effect, 'none');
+  assert.equal(evaluate([statement({ conditions: [negatedIfExists] })], { k: 'b' }).effect, 'allow');
+  const anyIfExists = modifiedCondition('StringEquals', 'ForAnyValue', true, 'k', ['a']);
+  assert.equal(evaluate([statement({ conditions: [anyIfExists] })], {}).effect, 'allow');
+  assert.equal(evaluate([statement({ conditions: [anyIfExists] })], { k: 'b' }).effect, 'none');
+  const allIfExists = modifiedCondition('StringEquals', 'ForAllValues', true, 'k', ['a']);
+  assert.equal(evaluate([statement({ conditions: [allIfExists] })], {}).effect, 'allow');
+  assert.equal(evaluate([statement({ conditions: [allIfExists] })], { k: ['a', 'x'] }).effect, 'none');
+});
+
+test('queue policy modifiers combine across operators and keys with AND', () => {
+  const conditions = [
+    modifiedCondition('StringEquals', 'ForAnyValue', false, 'a', ['1', '2']),
+    modifiedCondition('StringEquals', 'ForAllValues', true, 'b', ['x']),
+  ];
+  assert.equal(evaluate([statement({ conditions })], { a: ['3', '2'], b: ['x', 'x'] }).effect, 'allow');
+  assert.equal(evaluate([statement({ conditions })], { a: ['3', '2'] }).effect, 'allow');
+  assert.equal(evaluate([statement({ conditions })], { a: ['3'], b: ['x'] }).effect, 'none');
+  assert.equal(evaluate([statement({ conditions })], { a: ['2'], b: ['x', 'y'] }).effect, 'none');
 });

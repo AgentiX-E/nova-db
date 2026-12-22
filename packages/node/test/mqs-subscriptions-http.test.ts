@@ -234,7 +234,7 @@ test('mqs queue state, subscriptions, snapshots and leases survive a server rest
     const second = await listen(dir);
     try {
       const listed = await sqs(second.base, 'ListQueues', {});
-      assert.deepEqual(listed.body['QueueUrls'], [`${second.base}/mqs/default/persist`]);
+      assert.deepEqual(listed.body['QueueUrls'], ['urn:novadb:mqs:persist:default']);
       const attrs = await sqs(second.base, 'GetQueueAttributes', { QueueUrl: 'persist' });
       const attributes = attrs.body['Attributes'] as Record<string, string>;
       assert.equal(attributes['ApproximateNumberOfMessagesNotVisible'], '2');

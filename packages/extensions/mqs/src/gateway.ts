@@ -22,7 +22,7 @@ import {
 } from './governance.ts';
 import type { MqsPlane } from './plane.ts';
 import { createMqsPlane } from './plane.ts';
-import type { SqsPlane } from './sqs.ts';
+import type { SqsPlane, SqsRequestContext } from './sqs.ts';
 import { SqsActionError, createSqsPlane } from './sqs.ts';
 import { createMqsStore, type MqsStore } from './store.ts';
 import type { HeaderBag, SqsProtocol, SqsWireReply } from './wire.ts';
@@ -42,6 +42,8 @@ export interface MqsHttpContext {
   readonly headers?: HeaderBag;
   readonly url?: URL;
   readonly principal?: string;
+  readonly remoteAddress?: string;
+  readonly secure?: boolean;
 }
 
 export interface MqsRawReply {
@@ -377,12 +379,19 @@ export function createMqsGateway(
           protocol = inbound.protocol;
           requestId = inbound.requestId;
           const requestHost = readHeader(ctx.headers, 'host') ?? 'localhost';
+          const userAgent = readHeader(ctx.headers, 'user-agent');
+          const sqsContext: SqsRequestContext = {
+            secure: ctx.secure === true,
+            ...(ctx.remoteAddress === undefined ? {} : { sourceIp: ctx.remoteAddress }),
+            ...(userAgent === undefined || userAgent.length === 0 ? {} : { userAgent }),
+          };
           const dispatched = resolvedSqs.dispatch(
             ctx.tenant,
             requestHost,
             inbound.action,
             inbound.params,
             actorOf(ctx),
+            sqsContext,
           );
           const encode = (result: unknown): MqsHttpReply => {
             const wire =

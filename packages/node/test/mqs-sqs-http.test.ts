@@ -85,7 +85,7 @@ test('official aws sdk speaks aws json to the mqs sqs surface', async () => {
       QueueName: 'orders',
       Attributes: { VisibilityTimeout: '20' },
     }));
-    const queueUrl = `${server.base}/mqs/default/orders`;
+    const queueUrl = 'urn:novadb:mqs:orders:default';
     assert.equal(created.QueueUrl, queueUrl);
     const again = await client.send(new CreateQueueCommand({ QueueName: 'orders' }));
     assert.equal(again.QueueUrl, queueUrl);
@@ -244,13 +244,13 @@ test('official aws sdk speaks aws json to the mqs sqs surface', async () => {
     await client.send(new CreateQueueCommand({ QueueName: 'tiny', Attributes: { MaximumMessageSize: '1024' } }));
     await expectSdkError(
       client.send(new SendMessageCommand({
-        QueueUrl: `${server.base}/mqs/default/tiny`,
+        QueueUrl: 'urn:novadb:mqs:tiny:default',
         MessageBody: 'x'.repeat(2000),
       })),
       'MessageTooLong',
       400,
     );
-    await client.send(new DeleteQueueCommand({ QueueUrl: `${server.base}/mqs/default/tiny` }));
+    await client.send(new DeleteQueueCommand({ QueueUrl: 'urn:novadb:mqs:tiny:default' }));
 
     const listed = await client.send(new ListQueuesCommand({ QueueNamePrefix: 'ord' }));
     assert.deepEqual(listed.QueueUrls, [queueUrl]);
@@ -279,9 +279,9 @@ test('sqs query xml wire shares state and isolates tenants over real http', asyn
     assert.equal(create.headers.get('content-type'), 'text/xml; charset=utf-8');
     assert.match(create.headers.get('x-amzn-requestid') ?? '', /^req-[0-9a-f]{8}$/);
     assert.ok(createText.startsWith('<?xml version="1.0"?><CreateQueueResponse'));
-    assert.ok(createText.includes(`<QueueUrl>${server.base}/mqs/acme/alpha</QueueUrl>`));
+    assert.ok(createText.includes('<QueueUrl>urn:novadb:mqs:alpha:default</QueueUrl>'));
 
-    const queueUrl = `${server.base}/mqs/acme/alpha`;
+    const queueUrl = 'urn:novadb:mqs:alpha:default';
     const send = await fetch(`${server.base}/`, {
       method: 'POST',
       headers: {

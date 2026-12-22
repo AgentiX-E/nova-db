@@ -591,8 +591,11 @@ test('queue policy upload authorizes cross-account IAM principals and denies ove
 test('queue policy conditions evaluate principal, time and tag context over real HTTP', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'novadb-mqs-policy-condition-http-'));
   const server = await start(dir);
-  const sqs = (action: string, body: unknown, principal?: string) =>
-    call(server.base, 'POST', '/', body, principal, { 'x-amz-target': `AmazonSQS.${action}` });
+  const sqs = (action: string, body: unknown, principal?: string, extraHeaders: Record<string, string> = {}) =>
+    call(server.base, 'POST', '/', body, principal, {
+      'x-amz-target': `AmazonSQS.${action}`,
+      ...extraHeaders,
+    });
   const partner = 'arn:aws:iam::123456789012:user/partner';
   const other = 'arn:aws:iam::210987654321:user/other';
   try {
@@ -617,8 +620,12 @@ test('queue policy conditions evaluate principal, time and tag context over real
           StringEquals: {
             'aws:PrincipalAccount': '123456789012',
             'aws:ResourceTag/env': 'prod',
+            'aws:SourceIp': '127.0.0.1',
           },
+          Bool: { 'aws:SecureTransport': false },
+          'ForAnyValue:StringLike': { 'aws:UserAgent': 'node*' },
           NumericGreaterThan: { 'aws:EpochTime': '0' },
+          'StringEqualsIfExists': { 'aws:SourceArn': 'arn:aws:sqs:novadb:default:conditioned' },
           Null: { 'aws:SourceArn': 'true' },
         },
       },
@@ -635,6 +642,17 @@ test('queue policy conditions evaluate principal, time and tag context over real
     assert.equal(
       (await sqs('SendMessage', { QueueUrl: 'conditioned', MessageBody: 'allowed' }, partner)).status,
       200,
+    );
+    assert.equal(
+      (
+        await sqs(
+          'SendMessage',
+          { QueueUrl: 'conditioned', MessageBody: 'wrong-agent' },
+          partner,
+          { 'user-agent': 'other-agent/1.0' },
+        )
+      ).status,
+      403,
     );
     assert.equal(
       (await sqs('SendMessage', { QueueUrl: 'conditioned', MessageBody: 'wrong-account' }, other)).status,

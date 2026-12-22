@@ -831,8 +831,12 @@ through `extensions.{monitor,aws,gcp,mqs,virtualization}`; a disabled package an
 
 The MQS extension accepts AWS SQS protocol requests on `POST /` and exposes a per-tenant
 queue store shared with the Pub/Sub management plane; queue URLs returned by the service
-have the form `http://<host>/mqs/<tenant>/<queueName>` (any path or bare queue name
-resolves for follow-up calls in the same tenant). Two encodings share the same state:
+use the design-document URN contract `urn:novadb:mqs:<queueName>:<subscriptionId>`
+(currently `urn:novadb:mqs:<queueName>:default`). Request parsing accepts that URN form
+(after validating its queue-name and subscription-id segments), a bare queue name and the
+legacy `http(s)://<host>/mqs/<tenant>/<queueName>` path for follow-up calls in the same
+tenant, and rejects malformed URNs with `InvalidAddress`. Two encodings share the same
+state:
 
 - **AWS JSON 1.0**: send `content-type: application/x-amz-json-1.0` and
   `x-amz-target: AmazonSQS.<Action>` with a JSON object body (or empty body). Official
@@ -927,21 +931,29 @@ Message semantics:
   `NumericNotEquals`, `NumericLessThan`, `NumericLessThanEquals`, `NumericGreaterThan`,
   `NumericGreaterThanEquals`, `ArnEquals`, `ArnNotEquals`, `ArnLike`, `ArnNotLike`,
   `DateEquals`, `DateNotEquals`, `DateLessThan`, `DateLessThanEquals`,
-  `DateGreaterThan`, `DateGreaterThanEquals` and `Null`. Unknown fields, unknown or
-  modified operators (including `ForAnyValue:`, `ForAllValues:` and `...IfExists`), empty
-  condition blocks, invalid keys, non-finite numerics, malformed dates or ARNs and
-  non-boolean `Bool`/`Null` values answer `InvalidAttributeValue`; documents over 8192
-  bytes answer `OverLimit` and `CreateQueue` rejects `Policy` with `InvalidAttributeName`.
-  Conditions are ANDed across operators and keys; positive operators match when any policy
-  value matches, negated operators match when no policy value matches, a missing context
-  key fails positive operators and passes negated operators, `Null` (`true`/`false`) tests
-  key absence/presence, and context values of the wrong type fail closed. `StringLike` and
-  `ArnLike` use `*` and `?` wildcards (matched linearly, without regular-expression
-  backtracking). Each SQS request supplies `aws:PrincipalAccount` and `aws:PrincipalArn`
-  for IAM callers (a bare twelve-digit account is treated as its `:root` ARN),
-  `aws:CurrentTime` (ISO-8601) and `aws:EpochTime` (seconds) from the request clock, and
-  `aws:ResourceTag/<tagKey>` for every queue tag; other AWS context keys are absent. For
-  example:
+  `DateGreaterThan`, `DateGreaterThanEquals` and `Null`. Operators accept the IAM set
+  prefix `ForAnyValue:` or `ForAllValues:` and the `IfExists` suffix (combinable, for
+  example `ForAnyValue:StringLikeIfExists`): `ForAnyValue:` passes when at least one
+  context value satisfies the operator, `ForAllValues:` passes when every context value
+  satisfies it (and for an absent key or empty value list), `IfExists` passes an absent
+  key, and an invalid context value never satisfies a comparison. Any set modifier or
+  `IfExists` on `Null` is rejected. Unknown fields, unknown operators, malformed modifier
+  combinations, empty condition blocks, invalid keys, non-finite numerics, malformed dates
+  or ARNs and non-boolean `Bool`/`Null` values answer `InvalidAttributeValue`; documents
+  over 8192 bytes answer `OverLimit` and `CreateQueue` rejects `Policy` with
+  `InvalidAttributeName`. Conditions are ANDed across operators and keys; positive
+  operators match when any policy value matches, negated operators match when no policy
+  value matches, a missing context key fails positive operators and passes negated
+  operators, `Null` (`true`/`false`) tests key absence/presence, and context values of the
+  wrong type fail closed. `StringLike` and `ArnLike` use `*` and `?` wildcards (matched
+  linearly, without regular-expression backtracking). Each SQS request supplies
+  `aws:PrincipalAccount` and `aws:PrincipalArn` for IAM callers (a bare twelve-digit
+  account is treated as its `:root` ARN), `aws:CurrentTime` (ISO-8601) and
+  `aws:EpochTime` (seconds) from the request clock, `aws:ResourceTag/<tagKey>` for every
+  queue tag, and the HTTP request facts `aws:SourceIp` (IPv4-mapped IPv6 addresses are
+  normalized to IPv4), `aws:SecureTransport` (`false` on the plain HTTP listener) and
+  `aws:UserAgent` when present; other AWS context keys such as `aws:SourceArn` are absent.
+  For example:
 
   ```json
   {
@@ -1009,10 +1021,10 @@ management routes), and `/capabilities` no longer lists `mqs`.
 Current limits: persistence is a node-local JSON file rather than a commit-chain WAL
 and there is no CDC yet. Queue resource policies evaluate SQS actions only; Pub/Sub and
 Kafka requests continue to rely on governance bindings. Policy conditions only see
-`aws:PrincipalAccount`, `aws:PrincipalArn`, `aws:CurrentTime`, `aws:EpochTime` and
-`aws:ResourceTag/<key>` (other AWS context keys are absent and condition set modifiers
-are rejected). Every Pub/Sub, SQS and Kafka request is authorized against the governance
-document (7.7.3).
+`aws:PrincipalAccount`, `aws:PrincipalArn`, `aws:CurrentTime`, `aws:EpochTime`,
+`aws:ResourceTag/<key>`, `aws:SourceIp`, `aws:SecureTransport` and `aws:UserAgent` (other
+service-supplied AWS context keys such as `aws:SourceArn` are absent). Every Pub/Sub, SQS
+and Kafka request is authorized against the governance document (7.7.3).
 
 #### 7.7.2 MQS Kafka binary wire listener (D-N8u)
 

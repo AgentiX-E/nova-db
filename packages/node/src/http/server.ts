@@ -138,6 +138,8 @@ interface RequestContext {
   readonly principal: string;
   readonly body: unknown;
   readonly idempotencyKey: string | undefined;
+  readonly remoteAddress: string | undefined;
+  readonly secure: boolean;
 }
 
 interface RawReply {
@@ -1822,6 +1824,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         principal,
         body,
         idempotencyKey: keyHeader,
+        remoteAddress: req.socket.remoteAddress,
+        secure: (req.socket as { readonly encrypted?: boolean }).encrypted === true,
       };
       const matched = router.match(method, pathname);
       if (matched === null) {

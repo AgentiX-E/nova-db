@@ -631,7 +631,7 @@ and the condition-language authorization layer are not yet emitted; snapshots ar
 committed ontology records only, so catalog/binding/vocabulary commit artifacts, ABox
 generation from table rows and `ontology.mapping.sync` scanning remain open.
 
-### 3.13 MQS shared queue store, subscriptions, SQS protocol surface, Kafka binary wire and governance plane (D-N8q, D-N8r, D-N8u, D-N8v, D-N8w, D-N8x, D-N8y, D-N8z)
+### 3.13 MQS shared queue store, subscriptions, SQS protocol surface, Kafka binary wire and governance plane (D-N8q, D-N8r, D-N8u, D-N8v, D-N8w, D-N8x, D-N8y, D-N8z, D-N9a)
 
 `packages/extensions/mqs/src/wire.ts` encodes and decodes the two AWS SQS wire protocols
 and `sqs.ts` owns the queue plane; the MQS gateway registers a single `POST /` route that
@@ -717,7 +717,14 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
   `RemovePermission` succeeds idempotently for unknown labels. The Query decoder maps
   `AWSAccountId.N`/`ActionName.N` onto `AWSAccountIds`/`Actions` so both encodings reach the
   same validation.
-- **Queue resource policies (D-N8y, D-N8z).** `SetQueueAttributes` accepts the `Policy`
+- **Queue address contract (D-N9a).** SQS responses that carry a queue address
+  (`CreateQueue`, `GetQueueUrl`, `ListQueues`) return the design-document URN form
+  `urn:novadb:mqs:<queueName>:<subscriptionId>` (currently `urn:novadb:mqs:<queue>:default`,
+  since the default subscription id is `default`). Request parsing accepts that URN form
+  after validating the queue-name and subscription-id segments, keeps accepting bare queue
+  names and the legacy `http(s)://<host>/mqs/<tenant>/<queueName>` path, and answers
+  `InvalidAddress` for malformed or unknown-scheme URNs.
+- **Queue resource policies (D-N8y, D-N8z, D-N9a).** `SetQueueAttributes` accepts the `Policy`
   attribute (at most 8192 bytes; `CreateQueue` still answers `InvalidAttributeName` for
   it). `policy.ts` parses the JSON document strictly and fail-closed: top-level `Version`
   (`2008-10-17` default or `2012-10-17`), optional `Id`, and a `Statement` object or
@@ -733,8 +740,14 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
   `NumericLessThanEquals`, `NumericGreaterThan`, `NumericGreaterThanEquals`, `ArnEquals`,
   `ArnNotEquals`, `ArnLike`, `ArnNotLike`, `DateEquals`, `DateNotEquals`, `DateLessThan`,
   `DateLessThanEquals`, `DateGreaterThan`, `DateGreaterThanEquals`, `Null`) to condition
-  keys and scalar or array string/number/boolean values; unknown fields, unknown or
-  modified operators (such as `ForAnyValue:StringEquals` or `...IfExists`), empty
+  keys and scalar or array string/number/boolean values. Operators may carry the IAM
+  set prefix `ForAnyValue:` or `ForAllValues:` and the `IfExists` suffix (combinable as
+  `ForAnyValue:StringLikeIfExists`); an absent key passes under `IfExists` and under
+  `ForAllValues:` (which also passes for an empty value list), while `ForAnyValue:`
+  requires at least one context value satisfying the operator and `ForAllValues:`
+  requires every context value to satisfy it. An invalid context value never satisfies a
+  comparison, so it fails the entry. Unknown fields, unknown operators, malformed or
+  ambiguous modifier combinations, any set modifier or `IfExists` on `Null`, empty
   condition blocks, malformed keys, non-finite numerics, malformed dates/ARNs and
   non-boolean `Bool`/`Null` values answer `InvalidAttributeValue` instead of being
   ignored. Conditions are ANDed across operators and keys; positive operators match when
@@ -745,8 +758,11 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
   regular expression. Each SQS request derives context from the request timestamp
   (`aws:CurrentTime` ISO-8601, `aws:EpochTime` seconds), the caller account and ARN
   (`aws:PrincipalAccount`, `aws:PrincipalArn`; a bare twelve-digit account synthesizes
-  its `:root` ARN) and the queue tags (`aws:ResourceTag/<key>`), so later requests observe
-  `TagQueue` updates. The raw document persists beside the ACL in `mqs-state.json`,
+  its `:root` ARN), the queue tags (`aws:ResourceTag/<key>`, so later requests observe
+  `TagQueue` updates), and the HTTP request itself: `aws:SourceIp` (IPv4-mapped IPv6
+  addresses normalized to IPv4), `aws:SecureTransport` (`true` only on a TLS socket,
+  `false` on the plain HTTP listener) and `aws:UserAgent` when a user-agent header is
+  present. The raw document persists beside the ACL in `mqs-state.json`,
   legacy state without `policy` loads without one, and a corrupt persisted document is
   ignored so no policy grant survives. `GetQueueAttributes` returns the uploaded raw
   policy when present, otherwise the ACL projection when statements exist, and omits
@@ -849,14 +865,12 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
   `DeleteQueue`/`DeleteSubscription` unregister them.
 
 Honest limits: the queue plane is not integrated with the commit-chain WAL and has no CDC
-yet; the root route and `/mqs/*` queue URLs have no `dataPlaneOperation` mapping and the
-returned queue URL shape still differs from the design-document address form; queue
-resource policies cover SQS actions only (Pub/Sub and Kafka paths stay on governance
-bindings), populate only `aws:PrincipalAccount`, `aws:PrincipalArn`, `aws:CurrentTime`,
-`aws:EpochTime` and `aws:ResourceTag/<key>` (other AWS context keys such as
-`aws:SourceArn`, `aws:SourceIp` and `aws:SecureTransport` stay absent, so positive
-conditions on them fail and `Null` can test their absence), and reject condition set
-modifiers (`ForAnyValue:`, `ForAllValues:`, `...IfExists`); and the Kafka listener
+yet; the root route has no `dataPlaneOperation` mapping; queue resource policies cover SQS
+actions only (Pub/Sub and Kafka paths stay on governance bindings) and populate only
+`aws:PrincipalAccount`, `aws:PrincipalArn`, `aws:CurrentTime`, `aws:EpochTime`,
+`aws:ResourceTag/<key>`, `aws:SourceIp`, `aws:SecureTransport` and `aws:UserAgent`
+(other service-supplied AWS context keys such as `aws:SourceArn` stay absent, so positive
+conditions on them fail and `Null` can test their absence); and the Kafka listener
 supports only single-record magic-1 message sets (no compressed or v2 record batches,
 transactions, idempotent producers or consumer groups) and maps one logical partition
 per queue.

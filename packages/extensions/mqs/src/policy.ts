@@ -4,11 +4,13 @@
  * `SetQueueAttributes` accepts a JSON policy document (`Version`, `Id`,
  * `Statement`) whose statements combine a principal (or `NotPrincipal`), an
  * `SQS:<Action>` list (or `NotAction`), a queue resource expression and an
- * optional `Condition` block. Parsing is strict and fail-closed: unknown
- * fields, unsupported principals, malformed action or resource entries and
- * unknown condition operators are rejected instead of being silently ignored.
- * Evaluation returns the decisive statement effect; an explicit `Deny` wins
- * over every `Allow`.
+ * optional `Condition` block. Condition operators accept the IAM
+ * `ForAnyValue:`/`ForAllValues:` set prefixes and the `IfExists` suffix (set
+ * quantifiers and `IfExists` are rejected on `Null`). Parsing is strict and
+ * fail-closed: unknown fields, unsupported principals, malformed action or
+ * resource entries and unknown or malformed condition operators are rejected
+ * instead of being silently ignored. Evaluation returns the decisive
+ * statement effect; an explicit `Deny` wins over every `Allow`.
  */
 
 export const SQS_PERMISSION_ACTIONS: ReadonlySet<string> = new Set([
@@ -112,8 +114,12 @@ export interface MqsQueuePolicyConditionEntry {
   readonly values: readonly string[];
 }
 
+export type MqsQueuePolicyConditionSetOperator = 'ForAnyValue' | 'ForAllValues';
+
 export interface MqsQueuePolicyCondition {
   readonly operator: string;
+  readonly setOperator: MqsQueuePolicyConditionSetOperator | null;
+  readonly ifExists: boolean;
   readonly entries: readonly MqsQueuePolicyConditionEntry[];
 }
 
@@ -266,12 +272,13 @@ function parseDate(raw: string): number | null {
 
 function readConditionValues(
   raw: unknown,
+  label: string,
   operator: string,
   key: string,
 ): { readonly list: readonly string[] } | { readonly message: string } {
   let slice: readonly unknown[];
   if (Array.isArray(raw)) {
-    if (raw.length === 0) return { message: `Statement Condition ${operator} ${key} values must not be empty` };
+    if (raw.length === 0) return { message: `Statement Condition ${label} ${key} values must not be empty` };
     slice = raw;
   } else {
     slice = [raw];
@@ -279,37 +286,63 @@ function readConditionValues(
   const values: string[] = [];
   for (const entry of slice) {
     if (typeof entry !== 'string' && typeof entry !== 'boolean' && typeof entry !== 'number') {
-      return { message: `Statement Condition ${operator} ${key} value must be a string, number or boolean` };
+      return { message: `Statement Condition ${label} ${key} value must be a string, number or boolean` };
     }
     let value = String(entry);
     if (operator === 'Bool' || operator === 'Null') {
       value = value.toLowerCase();
       if (value !== 'true' && value !== 'false') {
-        return { message: `Statement Condition ${operator} ${key} must be true or false` };
+        return { message: `Statement Condition ${label} ${key} must be true or false` };
       }
     } else if (NUMERIC_OPERATORS.has(operator)) {
       if (parseNumeric(value) === null) {
-        return { message: `Statement Condition ${operator} ${key} must be numeric` };
+        return { message: `Statement Condition ${label} ${key} must be numeric` };
       }
     } else if (DATE_OPERATORS.has(operator)) {
       if (parseDate(value) === null) {
-        return { message: `Statement Condition ${operator} ${key} must be a date` };
+        return { message: `Statement Condition ${label} ${key} must be a date` };
       }
     } else if (operator === 'ArnEquals' || operator === 'ArnNotEquals') {
       if (!ARN_PATTERN.test(value)) {
-        return { message: `Statement Condition ${operator} ${key} must be an ARN` };
+        return { message: `Statement Condition ${label} ${key} must be an ARN` };
       }
     } else if (operator === 'ArnLike' || operator === 'ArnNotLike') {
       if (!ARN_LIKE_PATTERN.test(value)) {
-        return { message: `Statement Condition ${operator} ${key} must be an ARN pattern` };
+        return { message: `Statement Condition ${label} ${key} must be an ARN pattern` };
       }
     }
     values.push(value);
   }
   if ((operator === 'Bool' || operator === 'Null') && values.length !== 1) {
-    return { message: `Statement Condition ${operator} ${key} must contain exactly one value` };
+    return { message: `Statement Condition ${label} ${key} must contain exactly one value` };
   }
   return { list: values };
+}
+
+interface ParsedConditionOperator {
+  readonly operator: string;
+  readonly setOperator: MqsQueuePolicyConditionSetOperator | null;
+  readonly ifExists: boolean;
+}
+
+function parseConditionOperator(raw: string): ParsedConditionOperator | null {
+  let rest = raw;
+  let ifExists = false;
+  if (rest.endsWith('IfExists')) {
+    ifExists = true;
+    rest = rest.slice(0, -'IfExists'.length);
+  }
+  let setOperator: MqsQueuePolicyConditionSetOperator | null = null;
+  if (rest.startsWith('ForAnyValue:')) {
+    setOperator = 'ForAnyValue';
+    rest = rest.slice('ForAnyValue:'.length);
+  } else if (rest.startsWith('ForAllValues:')) {
+    setOperator = 'ForAllValues';
+    rest = rest.slice('ForAllValues:'.length);
+  }
+  if (!SQS_POLICY_CONDITION_OPERATORS.has(rest)) return null;
+  if (rest === 'Null' && (setOperator !== null || ifExists)) return null;
+  return { operator: rest, setOperator, ifExists };
 }
 
 function parseCondition(
@@ -323,26 +356,32 @@ function parseCondition(
     return { message: `Statement ${index} Condition must contain at least one operator` };
   }
   const conditions: MqsQueuePolicyCondition[] = [];
-  for (const operator of operators) {
-    if (!SQS_POLICY_CONDITION_OPERATORS.has(operator)) {
-      return { message: `Statement ${index} Condition operator ${operator} is not supported` };
+  for (const label of operators) {
+    const parsedOperator = parseConditionOperator(label);
+    if (parsedOperator === null) {
+      return { message: `Statement ${index} Condition operator ${label} is not supported` };
     }
-    const body = raw[operator];
-    if (!isPlainObject(body)) return { message: `Statement ${index} Condition ${operator} must be an object` };
+    const body = raw[label];
+    if (!isPlainObject(body)) return { message: `Statement ${index} Condition ${label} must be an object` };
     const keys = Object.keys(body);
     if (keys.length === 0) {
-      return { message: `Statement ${index} Condition ${operator} must contain at least one key` };
+      return { message: `Statement ${index} Condition ${label} must contain at least one key` };
     }
     const entries: MqsQueuePolicyConditionEntry[] = [];
     for (const key of keys) {
       if (!CONDITION_KEY_PATTERN.test(key)) {
         return { message: `Statement ${index} Condition key ${key} is invalid` };
       }
-      const parsed = readConditionValues(body[key], operator, key);
+      const parsed = readConditionValues(body[key], label, parsedOperator.operator, key);
       if ('message' in parsed) return { message: `Statement ${index} ${parsed.message.slice('Statement '.length)}` };
       entries.push({ key, values: Object.freeze([...parsed.list]) });
     }
-    conditions.push({ operator, entries: Object.freeze(entries) });
+    conditions.push({
+      operator: parsedOperator.operator,
+      setOperator: parsedOperator.setOperator,
+      ifExists: parsedOperator.ifExists,
+      entries: Object.freeze(entries),
+    });
   }
   return { conditions: Object.freeze(conditions) };
 }
@@ -559,15 +598,40 @@ function contextValues(
   return raw;
 }
 
-function conditionEntryMatches(
+function singleValueMatches(
   operator: string,
+  negated: boolean,
+  expectedValues: readonly string[],
+  actual: string,
+): boolean | null {
+  let matched = false;
+  for (const expected of expectedValues) {
+    const result = compareCondition(operator, expected, actual);
+    if (result === null) return null;
+    if (result) matched = true;
+  }
+  return negated ? !matched : matched;
+}
+
+function conditionEntryMatches(
+  condition: MqsQueuePolicyCondition,
   entry: MqsQueuePolicyConditionEntry,
   context: Readonly<Record<string, MqsQueuePolicyContextValue>>,
 ): boolean {
+  const operator = condition.operator;
   const present = Object.prototype.hasOwnProperty.call(context, entry.key);
   if (operator === 'Null') return entry.values[0] === 'true' ? !present : present;
+  if (!present && condition.ifExists) return true;
   const values = contextValues(context, entry.key);
   const negated = NEGATED_OPERATORS.has(operator);
+  if (condition.setOperator === 'ForAllValues') {
+    if (values === undefined) return true;
+    return values.every((actual) => singleValueMatches(operator, negated, entry.values, actual) === true);
+  }
+  if (condition.setOperator === 'ForAnyValue') {
+    if (values === undefined) return false;
+    return values.some((actual) => singleValueMatches(operator, negated, entry.values, actual) === true);
+  }
   if (values === undefined) return negated;
   let matched = false;
   for (const actual of values) {
@@ -586,7 +650,7 @@ function conditionsMatch(
 ): boolean {
   for (const condition of conditions) {
     for (const entry of condition.entries) {
-      if (!conditionEntryMatches(condition.operator, entry, context)) return false;
+      if (!conditionEntryMatches(condition, entry, context)) return false;
     }
   }
   return true;

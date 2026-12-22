@@ -1543,7 +1543,7 @@ test('sqs dispatch authorizes every action against the governance document', () 
   const created = gateway.sqs.dispatch('acme', 'host', 'CreateQueue', { QueueName: 'orders' }) as {
     QueueUrl: string;
   };
-  assert.ok(created.QueueUrl.includes('/mqs/acme/orders'));
+  assert.equal(created.QueueUrl, 'urn:novadb:mqs:orders:default');
   const producer = (action: string, params: Record<string, unknown>): unknown =>
     gateway.sqs.dispatch('acme', 'host', action, params, 'producer');
 
@@ -1582,7 +1582,7 @@ test('sqs dispatch authorizes every action against the governance document', () 
   });
   const listed = producer('ListQueues', {}) as { QueueUrls: string[] };
   assert.equal(listed.QueueUrls.length, 1);
-  assert.ok(listed.QueueUrls[0]!.endsWith('/orders'));
+  assert.equal(listed.QueueUrls[0], 'urn:novadb:mqs:orders:default');
   assert.ok((producer('GetQueueUrl', { QueueName: 'orders' }) as { QueueUrl: string }).QueueUrl.includes('orders'));
   assert.deepEqual(
     Object.keys(producer('GetQueueAttributes', { QueueUrl: 'orders', AttributeNames: ['All'] }) as object),

@@ -321,9 +321,9 @@ test('sqs plane validates queue names and lifecycle actions', () => {
     },
     Tags: { team: 'core' },
   });
-  assert.deepEqual(created, { QueueUrl: 'http://gw.local:8080/mqs/acme/orders' });
+  assert.deepEqual(created, { QueueUrl: 'urn:novadb:mqs:orders:default' });
   assert.deepEqual(plane.dispatch('acme', 'gw.local:8080', 'CreateQueue', { QueueName: 'orders' }), {
-    QueueUrl: 'http://gw.local:8080/mqs/acme/orders',
+    QueueUrl: 'urn:novadb:mqs:orders:default',
   });
   expectSqsError(
     () => plane.dispatch('acme', 'gw.local:8080', 'CreateQueue', {
@@ -341,7 +341,7 @@ test('sqs plane validates queue names and lifecycle actions', () => {
   plane.dispatch('beta', 'gw.local:8080', 'CreateQueue', { QueueName: 'orders' });
 
   assert.deepEqual(plane.dispatch('acme', 'gw.local:8080', 'GetQueueUrl', { QueueName: 'orders' }), {
-    QueueUrl: 'http://gw.local:8080/mqs/acme/orders',
+    QueueUrl: 'urn:novadb:mqs:orders:default',
   });
   expectSqsError(() => plane.dispatch('acme', 'gw.local:8080', 'GetQueueUrl', { QueueName: 'missing' }), 'QueueDoesNotExist');
   expectSqsError(() => plane.dispatch('acme', 'gw.local:8080', 'GetQueueUrl', {}), 'InvalidParameterValue');
@@ -355,8 +355,8 @@ test('sqs plane validates queue names and lifecycle actions', () => {
     MaxResults: '2',
   }) as { QueueUrls: string[]; NextToken?: string };
   assert.deepEqual(prefixed.QueueUrls, [
-    'http://gw.local:8080/mqs/acme/alpha-1',
-    'http://gw.local:8080/mqs/acme/alpha-2',
+    'urn:novadb:mqs:alpha-1:default',
+    'urn:novadb:mqs:alpha-2:default',
   ]);
   assert.equal(prefixed.NextToken, 'alpha-2');
   const secondPage = plane.dispatch('acme', 'gw.local:8080', 'ListQueues', {
@@ -364,7 +364,7 @@ test('sqs plane validates queue names and lifecycle actions', () => {
     MaxResults: '2',
     NextToken: prefixed.NextToken,
   }) as { QueueUrls: string[]; NextToken?: string };
-  assert.deepEqual(secondPage.QueueUrls, ['http://gw.local:8080/mqs/acme/alpha-3']);
+  assert.deepEqual(secondPage.QueueUrls, ['urn:novadb:mqs:alpha-3:default']);
   assert.equal(secondPage.NextToken, undefined);
   expectSqsError(
     () => plane.dispatch('acme', 'gw.local:8080', 'ListQueues', { MaxResults: '0' }),
@@ -1111,7 +1111,7 @@ test('mqs gateway exposes the SQS protocol route with wire replies', () => {
   assert.equal(jsonCreate.applied, 23);
   assert.equal(jsonCreate.raw?.contentType, 'application/x-amz-json-1.0');
   assert.deepEqual(JSON.parse(jsonCreate.raw?.body ?? '{}'), {
-    QueueUrl: 'http://sdk.local:9000/mqs/acme/orders',
+    QueueUrl: 'urn:novadb:mqs:orders:default',
   });
   assert.equal(jsonCreate.raw?.headers?.['x-amzn-requestid']?.startsWith('req-'), true);
 
@@ -1121,7 +1121,7 @@ test('mqs gateway exposes the SQS protocol route with wire replies', () => {
   });
   assert.equal(xmlList.raw?.contentType, 'text/xml; charset=utf-8');
   assert.ok(xmlList.raw?.body.includes('<ListQueuesResponse'));
-  assert.ok(xmlList.raw?.body.includes('http://localhost/mqs/acme/orders'));
+  assert.ok(xmlList.raw?.body.includes('urn:novadb:mqs:orders:default'));
 
   const jsonError = root({}, {
     tenant: 'acme',
@@ -1665,6 +1665,169 @@ test('queue policy uploads validate, persist and authorize cross-account SQS act
   });
   expectSqsError(
     () => plane.dispatch('acme', 'host', 'SendMessage', { QueueUrl: 'shared', MessageBody: 'none' }, partner),
+    'AccessDenied',
+  );
+});
+
+test('sqs queue addresses use the URN contract and accept legacy HTTP forms', () => {
+  const { plane } = makePlane();
+  assert.deepEqual(plane.dispatch('acme', 'gw.local:8080', 'CreateQueue', { QueueName: 'orders' }), {
+    QueueUrl: 'urn:novadb:mqs:orders:default',
+  });
+  assert.deepEqual(plane.dispatch('acme', 'gw.local:8080', 'CreateQueue', { QueueName: 'jobs.fifo' }), {
+    QueueUrl: 'urn:novadb:mqs:jobs.fifo:default',
+  });
+  assert.equal(
+    typeof (
+      plane.dispatch('acme', 'gw.local:8080', 'SendMessage', {
+        QueueUrl: 'urn:novadb:mqs:orders:default',
+        MessageBody: 'via-urn',
+      }) as Record<string, unknown>
+    )['MessageId'],
+    'string',
+  );
+  assert.equal(
+    typeof (
+      plane.dispatch('acme', 'gw.local:8080', 'SendMessage', {
+        QueueUrl: 'http://gw.local:8080/mqs/acme/orders',
+        MessageBody: 'via-http',
+      }) as Record<string, unknown>
+    )['MessageId'],
+    'string',
+  );
+  assert.equal(
+    typeof (
+      plane.dispatch('acme', 'gw.local:8080', 'SendMessage', {
+        QueueUrl: 'urn:novadb:mqs:jobs.fifo:sub-custom',
+        MessageBody: 'via-subscription',
+        MessageGroupId: 'g1',
+      }) as Record<string, unknown>
+    )['MessageId'],
+    'string',
+  );
+  expectSqsError(
+    () => plane.dispatch('acme', 'gw.local:8080', 'GetQueueAttributes', { QueueUrl: 'urn:novadb:mqs:bad queue:default' }),
+    'InvalidAddress',
+  );
+  expectSqsError(
+    () => plane.dispatch('acme', 'gw.local:8080', 'GetQueueAttributes', { QueueUrl: 'urn:novadb:mqs:orders:' }),
+    'InvalidAddress',
+  );
+  expectSqsError(
+    () => plane.dispatch('acme', 'gw.local:8080', 'GetQueueAttributes', { QueueUrl: 'urn:other:mqs:orders:default' }),
+    'InvalidAddress',
+  );
+  expectSqsError(
+    () => plane.dispatch('acme', 'gw.local:8080', 'GetQueueAttributes', { QueueUrl: 'urn:novadb:mqs:orders:bad sub' }),
+    'InvalidAddress',
+  );
+  expectSqsError(
+    () => plane.dispatch('acme', 'gw.local:8080', 'GetQueueAttributes', { QueueUrl: 'urn:novadb:mqs:missing' }),
+    'InvalidAddress',
+  );
+  const listed = plane.dispatch('acme', 'gw.local:8080', 'ListQueues', {}) as { QueueUrls: string[] };
+  assert.deepEqual(listed.QueueUrls, ['urn:novadb:mqs:jobs.fifo:default', 'urn:novadb:mqs:orders:default']);
+});
+
+test('sqs policy conditions evaluate request source IP, transport, user agent and modifiers', () => {
+  const store = createMqsStore({ now: () => 1_700_000_000_000 });
+  const governance = createMqsGovernance(store, testAuthzPrimitives());
+  const plane = createSqsPlane({ store, governance });
+  const partner = 'arn:aws:iam::123456789012:user/alice';
+  const arn = 'arn:aws:sqs:novadb:acme:contextual';
+  plane.dispatch('acme', 'host', 'CreateQueue', { QueueName: 'contextual', Tags: { env: 'prod' } });
+  const policy = JSON.stringify({
+    Statement: {
+      Sid: 'contextual-send',
+      Effect: 'Allow',
+      Principal: { AWS: '123456789012' },
+      Action: 'SQS:SendMessage',
+      Resource: arn,
+      Condition: {
+        'ForAnyValue:StringEquals': { 'aws:ResourceTag/env': ['prod', 'staging'] },
+        'ForAllValues:StringLike': { 'aws:ResourceTag/env': 'p*' },
+        StringEquals: { 'aws:SourceIp': '203.0.113.7' },
+        Bool: { 'aws:SecureTransport': false },
+        StringLike: { 'aws:UserAgent': 'acme-client/*' },
+        StringEqualsIfExists: { 'aws:SourceArn': 'arn:aws:sqs:novadb:acme:contextual' },
+      },
+    },
+  });
+  plane.dispatch('acme', 'host', 'SetQueueAttributes', {
+    QueueUrl: 'urn:novadb:mqs:contextual:default',
+    Attributes: { Policy: policy },
+  });
+  const request = { sourceIp: '::ffff:203.0.113.7', secure: false, userAgent: 'acme-client/1.2' };
+  const allowed = plane.dispatch(
+    'acme',
+    'host',
+    'SendMessage',
+    { QueueUrl: 'urn:novadb:mqs:contextual:default', MessageBody: 'context-ok' },
+    partner,
+    request,
+  ) as Record<string, unknown>;
+  assert.equal(typeof allowed['MessageId'], 'string');
+  expectSqsError(
+    () =>
+      plane.dispatch(
+        'acme',
+        'host',
+        'SendMessage',
+        { QueueUrl: 'urn:novadb:mqs:contextual:default', MessageBody: 'no-request' },
+        partner,
+      ),
+    'AccessDenied',
+  );
+  expectSqsError(
+    () =>
+      plane.dispatch(
+        'acme',
+        'host',
+        'SendMessage',
+        { QueueUrl: 'urn:novadb:mqs:contextual:default', MessageBody: 'wrong-ip' },
+        partner,
+        { ...request, sourceIp: '198.51.100.9' },
+      ),
+    'AccessDenied',
+  );
+  expectSqsError(
+    () =>
+      plane.dispatch(
+        'acme',
+        'host',
+        'SendMessage',
+        { QueueUrl: 'urn:novadb:mqs:contextual:default', MessageBody: 'secure' },
+        partner,
+        { ...request, secure: true },
+      ),
+    'AccessDenied',
+  );
+  expectSqsError(
+    () =>
+      plane.dispatch(
+        'acme',
+        'host',
+        'SendMessage',
+        { QueueUrl: 'urn:novadb:mqs:contextual:default', MessageBody: 'wrong-agent' },
+        partner,
+        { ...request, userAgent: 'other/1.0' },
+      ),
+    'AccessDenied',
+  );
+  plane.dispatch('acme', 'host', 'TagQueue', {
+    QueueUrl: 'urn:novadb:mqs:contextual:default',
+    Tags: { env: 'dev' },
+  });
+  expectSqsError(
+    () =>
+      plane.dispatch(
+        'acme',
+        'host',
+        'SendMessage',
+        { QueueUrl: 'urn:novadb:mqs:contextual:default', MessageBody: 'wrong-tag' },
+        partner,
+        request,
+      ),
     'AccessDenied',
   );
 });

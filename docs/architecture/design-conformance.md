@@ -1252,6 +1252,49 @@ document faces over committed ontology records, with an `ontology` startup block
   documentation synchronization the previous status table had accidentally merged the
   D-N8y and Public release rows on one Markdown line; the rows were separated again.
 
+## D-N9a corrections (MQS queue URL URN contract, condition modifiers and request context)
+
+- **Modules.** `packages/extensions/mqs/src/sqs.ts` emits and parses the design-document
+  queue URN and normalizes HTTP request facts into policy context;
+  `packages/extensions/mqs/src/policy.ts` parses and evaluates IAM `ForAnyValue:`/
+  `ForAllValues:` prefixes and the `IfExists` suffix; `packages/extensions/mqs/src/gateway.ts`
+  and `packages/node/src/http/server.ts` forward the caller address, transport security
+  and user agent into SQS dispatch.
+- **Behavior.** `CreateQueue`, `GetQueueUrl` and `ListQueues` return
+  `urn:novadb:mqs:<queueName>:<subscriptionId>` (currently `urn:novadb:mqs:<queue>:default`).
+  Parsing validates that URN form, keeps accepting bare queue names and the legacy
+  `http(s)://<host>/mqs/<tenant>/<queueName>` path, and answers `InvalidAddress` for
+  malformed or unknown-scheme URNs. Condition operators may carry one set prefix and the
+  `IfExists` suffix; `ForAnyValue:` passes when some context value satisfies the operator,
+  `ForAllValues:` when every value does (and for absent keys or empty value lists),
+  `IfExists` passes absent keys, invalid context values fail the comparison, and any
+  modifier on `Null` is rejected. SQS context now includes `aws:SourceIp` (normalized),
+  `aws:SecureTransport` (`false` on the plain HTTP listener) and `aws:UserAgent` alongside
+  the existing principal, clock and tag keys.
+- **Defect corrected during the iteration.** The federation end-to-end recovery test read
+  the CDC ledger immediately after polling the replicated KV dump and intermittently raced
+  the watermark publication under concurrent test load; the test now polls the CDC endpoint
+  for the recovered watermark before asserting its format, keeping the same strict
+  assertions without weakening coverage. No production behavior changed.
+- **Evidence.** `packages/extensions/mqs/test/policy.test.ts` grows to 14 tests covering
+  modifier parsing, rejection of malformed modifiers and `Null` modifiers, set quantifiers
+  including negated operators and invalid values, `IfExists` combinations and multi-key
+  AND; `packages/extensions/mqs/test/sqs.test.ts` adds URN address-contract and
+  request-context/modifier integration tests and updates existing queue URL expectations;
+  the node HTTP tests update queue URL expectations to the URN form, exercise
+  `aws:SourceIp`, `aws:SecureTransport`, `aws:UserAgent` and `ForAnyValue:` over real HTTP,
+  and verify the official `@aws-sdk/client-sqs` client against URN queue URLs. Verified by
+  562 real tests, 115 source files at or above 95 percent in all four dimensions (99 at
+  100 percent; `policy.ts` and `gateway.ts` 100 percent, `sqs.ts` branches 99.79 percent,
+  `governance.ts` branches 99.72 percent, `kafka.ts` branches 99.55 percent, `server.ts`
+  branches 99.49 percent), lint clean across 229 modules, the layout gate (11 documented
+  packages, 0 known deviations) and the documentation gate. Cost is CNY 0.
+- **Honest gaps.** Queue persistence is still a node-local JSON file rather than the
+  commit-chain WAL and has no CDC integration; resource policies cover SQS actions only;
+  service-supplied keys such as `aws:SourceArn` remain absent; the plain HTTP listener
+  can never report `aws:SecureTransport: true`; and Kafka v2 record batches, compression,
+  transactions, idempotent producers, consumer groups and multiple partitions remain open.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -1303,9 +1346,11 @@ document faces over committed ontology records, with an `ontology` startup block
    TLS 1.3 mTLS and SASL PLAIN by D-N8u, and the MQS governance plane with per-request
    authorization on Pub/Sub, SQS and Kafka by D-N8v and D-N8w, the long-polling SQS
    receive and per-topic Metadata error codes by D-N8x, queue resource policy upload
-   with cross-account evaluation by D-N8y, and resource policy `Condition` operators plus
-   `NotPrincipal`/`NotAction` by D-N8z (queue URL alignment, WAL integration/CDC,
-   additional AWS condition context keys and Kafka record-batch breadth remain open).
+   with cross-account evaluation by D-N8y, resource policy `Condition` operators plus
+   `NotPrincipal`/`NotAction` by D-N8z, and the queue URL URN contract, condition set
+   modifiers (`ForAnyValue:`/`ForAllValues:`/`IfExists`) plus HTTP request context keys by
+   D-N9a (WAL integration/CDC, service-supplied condition keys other than the documented
+   HTTP-derived ones, and Kafka record-batch breadth remain open).
 
 ## Rules for future iterations
 

@@ -433,7 +433,7 @@ test('named subscriptions fan out independently with filters, leases and seek', 
     persisted.dispatch('acme', 'host', 'CreateQueue', { QueueName: 'stored' });
     const listed = createSqsPlane({ statePath: join(dir, 'mqs.json') });
     assert.deepEqual(listed.dispatch('acme', 'host', 'ListQueues', {}), {
-      QueueUrls: ['http://host/mqs/acme/stored'],
+      QueueUrls: ['urn:novadb:mqs:stored:default'],
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });

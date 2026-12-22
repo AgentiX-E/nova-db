@@ -759,10 +759,18 @@ test(
         return (dump['kv'] as Record<string, string>)['back'] === 'b-two' ? true : null;
       }, 'site-a to apply the post-recovery write from site-b');
 
-      const cdcA = await fedCall(baseA, 'GET', '/federation/cdc');
-      assert.equal(cdcA.status, 200);
-      assert.equal(resultRecord(cdcA)['origin'], 'site-a');
-      const watermarksA = resultRecord(cdcA)['watermarks'] as Array<Record<string, unknown>>;
+      const cdcResult = await waitFor(async () => {
+        const reply = await fedCall(baseA, 'GET', '/federation/cdc');
+        if (reply.status !== 200) return null;
+        const result = resultRecord(reply);
+        const watermarks = result['watermarks'] as Array<Record<string, unknown>>;
+        const match = watermarks.find(
+          (record) => record['dc'] === 'site-b' && record['uri'] === 'novadb://2/back',
+        );
+        return match === undefined ? null : result;
+      }, 'site-a CDC ledger to record the recovered write from site-b');
+      assert.equal(cdcResult['origin'], 'site-a');
+      const watermarksA = cdcResult['watermarks'] as Array<Record<string, unknown>>;
       const backOnA = watermarksA.find(
         (record) => record['dc'] === 'site-b' && record['uri'] === 'novadb://2/back',
       );
