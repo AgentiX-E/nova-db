@@ -548,7 +548,8 @@ node HTTP composition root only when their capability switch is enabled:
   pages and Metadata/ListOffsets/CreateTopics authorization, since D-N8x with forward
   decision paging, true SQS long polling and per-topic Kafka Metadata error codes, and
   since D-N8y with queue resource policy upload and cross-account resource-policy
-  evaluation.
+  evaluation, and since D-N8z with queue resource policy `Condition` operators and
+  `NotPrincipal`/`NotAction` forms.
 - **DVS / Virtualization (`packages/extensions/dvs`, `@agentix-e/novadb-extension-dvs`).**
   Provides a deterministic connector registry accepting the built-in kinds
   (`novadb`, `postgres`, `mysql`, `duckdb`, `trino`, `aws-s3`, `gcp-gcs`) and `x-*`
@@ -630,7 +631,7 @@ and the condition-language authorization layer are not yet emitted; snapshots ar
 committed ontology records only, so catalog/binding/vocabulary commit artifacts, ABox
 generation from table rows and `ontology.mapping.sync` scanning remain open.
 
-### 3.13 MQS shared queue store, subscriptions, SQS protocol surface, Kafka binary wire and governance plane (D-N8q, D-N8r, D-N8u, D-N8v, D-N8w, D-N8x, D-N8y)
+### 3.13 MQS shared queue store, subscriptions, SQS protocol surface, Kafka binary wire and governance plane (D-N8q, D-N8r, D-N8u, D-N8v, D-N8w, D-N8x, D-N8y, D-N8z)
 
 `packages/extensions/mqs/src/wire.ts` encodes and decodes the two AWS SQS wire protocols
 and `sqs.ts` owns the queue plane; the MQS gateway registers a single `POST /` route that
@@ -716,23 +717,42 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
   `RemovePermission` succeeds idempotently for unknown labels. The Query decoder maps
   `AWSAccountId.N`/`ActionName.N` onto `AWSAccountIds`/`Actions` so both encodings reach the
   same validation.
-- **Queue resource policies (D-N8y).** `SetQueueAttributes` accepts the `Policy`
+- **Queue resource policies (D-N8y, D-N8z).** `SetQueueAttributes` accepts the `Policy`
   attribute (at most 8192 bytes; `CreateQueue` still answers `InvalidAttributeName` for
   it). `policy.ts` parses the JSON document strictly and fail-closed: top-level `Version`
   (`2008-10-17` default or `2012-10-17`), optional `Id`, and a `Statement` object or
   non-empty array whose entries carry an optional `Sid` (`[A-Za-z0-9_-]{1,80}`),
-  `Effect` `Allow`/`Deny`, `Principal` (`*` or `{AWS: ...}` listing `*`, twelve-digit
-  account ids or `arn:aws:iam::<account>:(root|user/<name>|role/<path>)`), `Action`
-  (`*`, `SQS:*` or a supported `SQS:<Action>` name) and `Resource` (`*` or an
-  `arn:aws:sqs:` expression). Unknown fields (including `Condition`), unsupported
-  principals, actions or resources answer `InvalidAttributeValue` instead of being
-  ignored; the raw document persists beside the ACL in `mqs-state.json`, legacy state
-  without `policy` loads without one, and a corrupt persisted document is ignored so no
-  policy grant survives. `GetQueueAttributes` returns the uploaded raw policy when
-  present, otherwise the ACL projection when statements exist, and omits `Policy`
-  when neither exists; `AddPermission`/`RemovePermission` continue to manage the ACL.
-  Authorization evaluates the effective statements (uploaded plus ACL-derived) against
-  the caller principal, the SQS action name and the queue ARN (exact, `*` or a
+  `Effect` `Allow`/`Deny`, exactly one of `Principal` (`*` or `{AWS: ...}` listing `*`,
+  twelve-digit account ids or `arn:aws:iam::<account>:(root|user/<name>|role/<path>)`)
+  or `NotPrincipal`, exactly one of `Action` (`*`, `SQS:*` or a supported `SQS:<Action>`
+  name) or `NotAction`, `Resource` (`*` or an `arn:aws:sqs:` expression) and an optional
+  `Condition` block. `NotPrincipal` and `NotAction` negate the underlying principal or
+  action match. `Condition` maps a closed operator set (`StringEquals`,
+  `StringNotEquals`, `StringEqualsIgnoreCase`, `StringNotEqualsIgnoreCase`, `StringLike`,
+  `StringNotLike`, `Bool`, `NumericEquals`, `NumericNotEquals`, `NumericLessThan`,
+  `NumericLessThanEquals`, `NumericGreaterThan`, `NumericGreaterThanEquals`, `ArnEquals`,
+  `ArnNotEquals`, `ArnLike`, `ArnNotLike`, `DateEquals`, `DateNotEquals`, `DateLessThan`,
+  `DateLessThanEquals`, `DateGreaterThan`, `DateGreaterThanEquals`, `Null`) to condition
+  keys and scalar or array string/number/boolean values; unknown fields, unknown or
+  modified operators (such as `ForAnyValue:StringEquals` or `...IfExists`), empty
+  condition blocks, malformed keys, non-finite numerics, malformed dates/ARNs and
+  non-boolean `Bool`/`Null` values answer `InvalidAttributeValue` instead of being
+  ignored. Conditions are ANDed across operators and keys; positive operators match when
+  any policy value matches, negated operators match when no policy value matches, a
+  missing context key fails positive operators and passes negated operators, `Null` tests
+  key presence, and context values of the wrong type fail closed. `StringLike` and
+  `ArnLike` implement `*` and `?` with a linear wildcard matcher rather than a backtracking
+  regular expression. Each SQS request derives context from the request timestamp
+  (`aws:CurrentTime` ISO-8601, `aws:EpochTime` seconds), the caller account and ARN
+  (`aws:PrincipalAccount`, `aws:PrincipalArn`; a bare twelve-digit account synthesizes
+  its `:root` ARN) and the queue tags (`aws:ResourceTag/<key>`), so later requests observe
+  `TagQueue` updates. The raw document persists beside the ACL in `mqs-state.json`,
+  legacy state without `policy` loads without one, and a corrupt persisted document is
+  ignored so no policy grant survives. `GetQueueAttributes` returns the uploaded raw
+  policy when present, otherwise the ACL projection when statements exist, and omits
+  `Policy` when neither exists; `AddPermission`/`RemovePermission` continue to manage the
+  ACL. Authorization evaluates the effective statements (uploaded plus ACL-derived)
+  against the caller principal, the SQS action name and the queue ARN (exact, `*` or a
   trailing-`*` prefix): an explicit `Deny` wins and returns `E_RESOURCE_POLICY_DENY` even
   when bindings would permit, otherwise `checkAccess` runs and a matching resource-policy
   `Allow` rescues a principal without bindings with code `RESOURCE_POLICY_ALLOW`; the
@@ -832,10 +852,14 @@ Honest limits: the queue plane is not integrated with the commit-chain WAL and h
 yet; the root route and `/mqs/*` queue URLs have no `dataPlaneOperation` mapping and the
 returned queue URL shape still differs from the design-document address form; queue
 resource policies cover SQS actions only (Pub/Sub and Kafka paths stay on governance
-bindings) and do not evaluate `Condition` operators or `NotAction`/`NotPrincipal` forms;
-and the Kafka listener supports only single-record magic-1 message sets (no compressed or
-v2 record batches, transactions, idempotent producers or consumer groups) and maps one
-logical partition per queue.
+bindings), populate only `aws:PrincipalAccount`, `aws:PrincipalArn`, `aws:CurrentTime`,
+`aws:EpochTime` and `aws:ResourceTag/<key>` (other AWS context keys such as
+`aws:SourceArn`, `aws:SourceIp` and `aws:SecureTransport` stay absent, so positive
+conditions on them fail and `Null` can test their absence), and reject condition set
+modifiers (`ForAnyValue:`, `ForAllValues:`, `...IfExists`); and the Kafka listener
+supports only single-record magic-1 message sets (no compressed or v2 record batches,
+transactions, idempotent producers or consumer groups) and maps one logical partition
+per queue.
 
 ## 4. Data model
 

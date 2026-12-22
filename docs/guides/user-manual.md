@@ -915,23 +915,61 @@ Message semantics:
 - **Queue resource policies (`SetQueueAttributes` `Policy`).** Upload a JSON document with
   optional `Version` (`2008-10-17` or `2012-10-17`, default `2012-10-17`), optional `Id`
   and a `Statement` object or non-empty array. Each statement accepts `Sid`
-  (`[A-Za-z0-9_-]{1,80}`), `Effect` (`Allow`/`Deny`), `Principal` (`*` or `{AWS: ...}` with
-  `*`, twelve-digit account ids or `arn:aws:iam::<account>:(root|user/<name>|role/<path>)`),
-  `Action` (`*`, `SQS:*` or a supported `SQS:<Action>`) and `Resource` (`*` or an
-  `arn:aws:sqs:` expression, with a trailing `*` wildcard). Unknown fields (including
-  `Condition`), unsupported principals, unknown actions and non-ARN resources answer
-  `InvalidAttributeValue`; documents over 8192 bytes answer `OverLimit` and `CreateQueue`
-  rejects `Policy` with `InvalidAttributeName`. The document persists in `mqs-state.json`
-  and `GetQueueAttributes` returns it verbatim for `Policy` (the ACL projection remains the
-  fallback when only `AddPermission` statements exist). During SQS authorization the
-  uploaded statements and ACL statements are evaluated together against the caller
-  principal, the action name and the queue ARN: an explicit `Deny` rejects even a bound
-  principal (`E_RESOURCE_POLICY_DENY` in the audit plan), otherwise a matching `Allow`
-  permits a caller without governance bindings (`RESOURCE_POLICY_ALLOW`), while
-  `ListQueues` still filters by governance bindings. An account id or `:root` principal
-  entry matches every principal of that account; callers may present IAM ARN principals
-  such as `arn:aws:iam::123456789012:user/partner` in `x-nova-principal`/
-  `x-novadb-principal`.
+  (`[A-Za-z0-9_-]{1,80}`), `Effect` (`Allow`/`Deny`), exactly one of `Principal` (`*` or
+  `{AWS: ...}` with `*`, twelve-digit account ids or
+  `arn:aws:iam::<account>:(root|user/<name>|role/<path>)`) or `NotPrincipal`, exactly one
+  of `Action` (`*`, `SQS:*` or a supported `SQS:<Action>`) or `NotAction`, `Resource`
+  (`*` or an `arn:aws:sqs:` expression, with a trailing `*` wildcard) and an optional
+  `Condition` block. `NotPrincipal` and `NotAction` negate the principal or action match.
+  `Condition` maps one of the supported operators to condition keys and scalar or array
+  values: `StringEquals`, `StringNotEquals`, `StringEqualsIgnoreCase`,
+  `StringNotEqualsIgnoreCase`, `StringLike`, `StringNotLike`, `Bool`, `NumericEquals`,
+  `NumericNotEquals`, `NumericLessThan`, `NumericLessThanEquals`, `NumericGreaterThan`,
+  `NumericGreaterThanEquals`, `ArnEquals`, `ArnNotEquals`, `ArnLike`, `ArnNotLike`,
+  `DateEquals`, `DateNotEquals`, `DateLessThan`, `DateLessThanEquals`,
+  `DateGreaterThan`, `DateGreaterThanEquals` and `Null`. Unknown fields, unknown or
+  modified operators (including `ForAnyValue:`, `ForAllValues:` and `...IfExists`), empty
+  condition blocks, invalid keys, non-finite numerics, malformed dates or ARNs and
+  non-boolean `Bool`/`Null` values answer `InvalidAttributeValue`; documents over 8192
+  bytes answer `OverLimit` and `CreateQueue` rejects `Policy` with `InvalidAttributeName`.
+  Conditions are ANDed across operators and keys; positive operators match when any policy
+  value matches, negated operators match when no policy value matches, a missing context
+  key fails positive operators and passes negated operators, `Null` (`true`/`false`) tests
+  key absence/presence, and context values of the wrong type fail closed. `StringLike` and
+  `ArnLike` use `*` and `?` wildcards (matched linearly, without regular-expression
+  backtracking). Each SQS request supplies `aws:PrincipalAccount` and `aws:PrincipalArn`
+  for IAM callers (a bare twelve-digit account is treated as its `:root` ARN),
+  `aws:CurrentTime` (ISO-8601) and `aws:EpochTime` (seconds) from the request clock, and
+  `aws:ResourceTag/<tagKey>` for every queue tag; other AWS context keys are absent. For
+  example:
+
+  ```json
+  {
+    "Version": "2012-10-17",
+    "Statement": {
+      "Sid": "partner-send-prod",
+      "Effect": "Allow",
+      "Principal": { "AWS": "arn:aws:iam::123456789012:root" },
+      "Action": "SQS:SendMessage",
+      "Resource": "arn:aws:sqs:novadb:default:orders",
+      "Condition": {
+        "StringEquals": { "aws:ResourceTag/env": "prod" },
+        "ArnLike": { "aws:PrincipalArn": "arn:aws:iam::123456789012:user/*" }
+      }
+    }
+  }
+  ```
+
+  The document persists in `mqs-state.json` and `GetQueueAttributes` returns it verbatim
+  for `Policy` (the ACL projection remains the fallback when only `AddPermission`
+  statements exist). During SQS authorization the uploaded statements and ACL statements
+  are evaluated together against the caller principal, the action name, the queue ARN and
+  the request context: an explicit `Deny` rejects even a bound principal
+  (`E_RESOURCE_POLICY_DENY` in the audit plan), otherwise a matching `Allow` permits a
+  caller without governance bindings (`RESOURCE_POLICY_ALLOW`), while `ListQueues` still
+  filters by governance bindings. An account id or `:root` principal entry matches every
+  principal of that account; callers may present IAM ARN principals such as
+  `arn:aws:iam::123456789012:user/partner` in `x-nova-principal`/`x-novadb-principal`.
 
 Pub/Sub subscriptions share the same queue log. A topic is a queue in the default
 project; a named subscription created with `POST /v1/projects/{project}/subscriptions`
@@ -969,10 +1007,12 @@ Common codes include `InvalidAction`, `InvalidAddress`, `MissingAction`,
 management routes), and `/capabilities` no longer lists `mqs`.
 
 Current limits: persistence is a node-local JSON file rather than a commit-chain WAL
-and there is no CDC yet. Queue resource policies evaluate SQS actions only and do not
-support `Condition` operators, `NotAction` or `NotPrincipal`; Pub/Sub and Kafka requests
-continue to rely on governance bindings. Every Pub/Sub, SQS and Kafka request is
-authorized against the governance document (7.7.3).
+and there is no CDC yet. Queue resource policies evaluate SQS actions only; Pub/Sub and
+Kafka requests continue to rely on governance bindings. Policy conditions only see
+`aws:PrincipalAccount`, `aws:PrincipalArn`, `aws:CurrentTime`, `aws:EpochTime` and
+`aws:ResourceTag/<key>` (other AWS context keys are absent and condition set modifiers
+are rejected). Every Pub/Sub, SQS and Kafka request is authorized against the governance
+document (7.7.3).
 
 #### 7.7.2 MQS Kafka binary wire listener (D-N8u)
 
@@ -1160,8 +1200,8 @@ statements (an uploaded `Policy` document plus `AddPermission` grants): an expli
 and super-admin short-circuits keep precedence, and `ListQueues` remains binding-filtered.
 
 Current limits: masks report masked property names without rewriting payload fields;
-queue resource policies evaluate SQS actions only and reject `Condition`, `NotAction`
-and `NotPrincipal` fail-closed.
+queue resource policies evaluate SQS actions only, expose only the five documented request
+context keys and reject unsupported condition operators and set modifiers fail-closed.
 
 ### 7.8 Ontology grounding plane
 

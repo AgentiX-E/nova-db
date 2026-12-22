@@ -1199,6 +1199,59 @@ document faces over committed ontology records, with an `ontology` startup block
   design-document queue URL shape, the `/mqs/*` `dataPlaneOperation` mapping and Kafka
   v2 record batches/multiple partitions/transactions/consumer groups remain open.
 
+## D-N8z corrections (MQS queue resource policy conditions, NotPrincipal and NotAction)
+
+- **Modules.** `packages/extensions/mqs/src/policy.ts` parses and evaluates `NotPrincipal`
+  and `NotAction` statement forms plus an optional strict `Condition` block;
+  `packages/extensions/mqs/src/sqs.ts` builds per-request policy context from the request
+  clock, caller account/ARN and queue tags and passes it into `evaluateQueuePolicy`.
+- **Behavior.** A statement requires exactly one of `Principal`/`NotPrincipal` and exactly
+  one of `Action`/`NotAction`; both alternatives accept the same validated principal and
+  SQS-action values and negate the resulting match. `Condition` is a non-empty object of
+  supported operators (`StringEquals`, `StringNotEquals`, `StringEqualsIgnoreCase`,
+  `StringNotEqualsIgnoreCase`, `StringLike`, `StringNotLike`, `Bool`, `NumericEquals`,
+  `NumericNotEquals`, `NumericLessThan`, `NumericLessThanEquals`, `NumericGreaterThan`,
+  `NumericGreaterThanEquals`, `ArnEquals`, `ArnNotEquals`, `ArnLike`, `ArnNotLike`,
+  `DateEquals`, `DateNotEquals`, `DateLessThan`, `DateLessThanEquals`,
+  `DateGreaterThan`, `DateGreaterThanEquals`, `Null`) mapped to valid keys and scalar or
+  array values; unknown or modified operators (including `ForAnyValue:`, `ForAllValues:`
+  and `IfExists`), empty condition blocks, invalid keys, non-finite numeric values,
+  malformed dates/ARNs and non-boolean `Bool`/`Null` values answer
+  `InvalidAttributeValue`. Operators and keys are ANDed; positive operators match on any
+  policy value, negated operators require no policy value to match, missing context keys
+  fail positive operators and pass negated operators, `Null` tests presence, and type
+  mismatches fail closed. `StringLike`/`ArnLike` use a linear greedy `*`/`?` matcher, not
+  a regular expression. SQS context supplies `aws:PrincipalAccount`, `aws:PrincipalArn`
+  (a bare twelve-digit account synthesizes its `:root` ARN), `aws:CurrentTime`,
+  `aws:EpochTime` and `aws:ResourceTag/<key>` for every queue tag, so later requests see
+  `TagQueue` changes; other AWS keys are absent and documented as a limit. Raw policies
+  persist unchanged and `GetQueueAttributes` returns them verbatim.
+- **Defect corrected during the iteration.** The first wildcard implementation compiled
+  policy patterns (`StringLike`/`ArnLike`) into a regular expression; because policy
+  patterns and queue tag/principal values are user-controlled, that carried a
+  backtracking/ReDoS risk. It was replaced with a linear two-pointer wildcard matcher and
+  covered by consecutive-star, `?`, literal-metacharacter and backtracking tests.
+- **Evidence.** `packages/extensions/mqs/test/policy.test.ts` grows to 10 tests covering
+  every condition operator, parser rejection matrices, `NotPrincipal`/`NotAction`, missing
+  keys, multi-key/multi-operator AND, type-mismatch fail-closed and wildcard backtracking;
+  `packages/extensions/mqs/test/sqs.test.ts` adds a live condition/tag/time integration
+  test plus `NotPrincipal`/`NotAction` evaluation and audit plan assertions; the node
+  `mqs-governance-http.test.ts` adds a real HTTP lifecycle where account, tag and time
+  conditions allow, wrong account/tag deny, tag updates take effect and an unsupported
+  operator answers 400. Verified by 556 real tests, 115 source files at or above 95
+  percent in all four dimensions (99 at 100 percent; `policy.ts` 100 percent,
+  `governance.ts` branches 99.72 percent, `sqs.ts` branches 99.78 percent, `server.ts`
+  branches 99.49 percent), lint clean across 229 modules, the layout gate (11 documented
+  packages, 0 known deviations) and the documentation gate. Cost is CNY 0.
+- **Honest gaps.** Policy context does not include `aws:SourceArn`, `aws:SourceIp`,
+  `aws:SecureTransport` or other service-supplied AWS keys, condition set modifiers are
+  rejected rather than implemented, resource policies still evaluate SQS actions only,
+  and queue WAL/CDC integration, the design-document queue URL shape, the `/mqs/*`
+  `dataPlaneOperation` mapping and Kafka v2 record batches/compression/transactions/
+  idempotent producers/consumer groups/multiple partitions remain open. During
+  documentation synchronization the previous status table had accidentally merged the
+  D-N8y and Public release rows on one Markdown line; the rows were separated again.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -1249,9 +1302,10 @@ document faces over committed ontology records, with an `ontology` startup block
    permission parameter mapping) by D-N8t, the Kafka non-flexible binary wire with
    TLS 1.3 mTLS and SASL PLAIN by D-N8u, and the MQS governance plane with per-request
    authorization on Pub/Sub, SQS and Kafka by D-N8v and D-N8w, the long-polling SQS
-   receive and per-topic Metadata error codes by D-N8x and queue resource policy upload
-   with cross-account evaluation by D-N8y (queue URL alignment, WAL integration/CDC and
-   Kafka record-batch breadth remain open).
+   receive and per-topic Metadata error codes by D-N8x, queue resource policy upload
+   with cross-account evaluation by D-N8y, and resource policy `Condition` operators plus
+   `NotPrincipal`/`NotAction` by D-N8z (queue URL alignment, WAL integration/CDC,
+   additional AWS condition context keys and Kafka record-batch breadth remain open).
 
 ## Rules for future iterations
 

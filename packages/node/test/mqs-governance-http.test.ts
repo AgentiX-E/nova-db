@@ -587,3 +587,90 @@ test('queue policy upload authorizes cross-account IAM principals and denies ove
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('queue policy conditions evaluate principal, time and tag context over real HTTP', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-mqs-policy-condition-http-'));
+  const server = await start(dir);
+  const sqs = (action: string, body: unknown, principal?: string) =>
+    call(server.base, 'POST', '/', body, principal, { 'x-amz-target': `AmazonSQS.${action}` });
+  const partner = 'arn:aws:iam::123456789012:user/partner';
+  const other = 'arn:aws:iam::210987654321:user/other';
+  try {
+    assert.equal(
+      (
+        await sqs('CreateQueue', {
+          QueueName: 'conditioned',
+          Tags: { env: 'prod' },
+        })
+      ).status,
+      200,
+    );
+    const policy = JSON.stringify({
+      Version: '2012-10-17',
+      Statement: {
+        Sid: 'conditioned-partner',
+        Effect: 'Allow',
+        Principal: { AWS: ['123456789012', '210987654321'] },
+        Action: 'SQS:SendMessage',
+        Resource: 'arn:aws:sqs:novadb:default:conditioned',
+        Condition: {
+          StringEquals: {
+            'aws:PrincipalAccount': '123456789012',
+            'aws:ResourceTag/env': 'prod',
+          },
+          NumericGreaterThan: { 'aws:EpochTime': '0' },
+          Null: { 'aws:SourceArn': 'true' },
+        },
+      },
+    });
+    assert.equal(
+      (
+        await sqs('SetQueueAttributes', {
+          QueueUrl: 'conditioned',
+          Attributes: { Policy: policy },
+        })
+      ).status,
+      200,
+    );
+    assert.equal(
+      (await sqs('SendMessage', { QueueUrl: 'conditioned', MessageBody: 'allowed' }, partner)).status,
+      200,
+    );
+    assert.equal(
+      (await sqs('SendMessage', { QueueUrl: 'conditioned', MessageBody: 'wrong-account' }, other)).status,
+      403,
+    );
+    assert.equal(
+      (
+        await sqs('TagQueue', {
+          QueueUrl: 'conditioned',
+          Tags: { env: 'dev' },
+        })
+      ).status,
+      200,
+    );
+    assert.equal(
+      (await sqs('SendMessage', { QueueUrl: 'conditioned', MessageBody: 'wrong-tag' }, partner)).status,
+      403,
+    );
+    const invalid = await sqs('SetQueueAttributes', {
+      QueueUrl: 'conditioned',
+      Attributes: {
+        Policy: JSON.stringify({
+          Statement: {
+            Effect: 'Allow',
+            Principal: '*',
+            Action: 'SQS:SendMessage',
+            Resource: 'arn:aws:sqs:novadb:default:conditioned',
+            Condition: { UnknownOperator: { k: 'v' } },
+          },
+        }),
+      },
+    });
+    assert.equal(invalid.status, 400);
+    assert.ok(String(invalid.json?.['message']).includes('not supported'));
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

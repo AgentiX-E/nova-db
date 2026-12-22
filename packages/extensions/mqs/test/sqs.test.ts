@@ -1669,6 +1669,162 @@ test('queue policy uploads validate, persist and authorize cross-account SQS act
   );
 });
 
+test('queue policy conditions evaluate live IAM context keys, queue tags and negations', () => {
+  let clock = 1_700_000_000_000;
+  const store = createMqsStore({ now: () => clock });
+  const governance = createMqsGovernance(store, testAuthzPrimitives());
+  const plane = createSqsPlane({ now: () => clock, store, governance });
+  const partner = 'arn:aws:iam::123456789012:user/alice';
+  const otherAccount = 'arn:aws:iam::210987654321:user/eve';
+  const arn = 'arn:aws:sqs:novadb:acme:conditioned';
+  plane.dispatch('acme', 'host', 'CreateQueue', {
+    QueueName: 'conditioned',
+    Tags: { env: 'prod' },
+  });
+
+  expectSqsError(
+    () =>
+      plane.dispatch('acme', 'host', 'SetQueueAttributes', {
+        QueueUrl: 'conditioned',
+        Attributes: {
+          Policy: JSON.stringify({
+            Statement: {
+              Effect: 'Allow',
+              Principal: '*',
+              Action: 'SQS:SendMessage',
+              Resource: arn,
+              Condition: { Unsupported: { k: 'v' } },
+            },
+          }),
+        },
+      }),
+    'InvalidAttributeValue',
+  );
+
+  const conditionedPolicy = JSON.stringify({
+    Version: '2012-10-17',
+    Statement: {
+      Sid: 'conditioned-send',
+      Effect: 'Allow',
+      Principal: { AWS: ['123456789012', '210987654321'] },
+      Action: 'SQS:SendMessage',
+      Resource: arn,
+      Condition: {
+        StringEquals: {
+          'aws:PrincipalAccount': '123456789012',
+          'aws:ResourceTag/env': 'prod',
+        },
+        ArnLike: { 'aws:PrincipalArn': 'arn:aws:iam::123456789012:user/*' },
+        NumericLessThan: { 'aws:EpochTime': '1700000001' },
+        DateLessThan: { 'aws:CurrentTime': '2023-11-14T22:13:21.000Z' },
+        Null: { 'aws:SourceArn': 'true' },
+      },
+    },
+  });
+  assert.deepEqual(
+    plane.dispatch('acme', 'host', 'SetQueueAttributes', {
+      QueueUrl: 'conditioned',
+      Attributes: { Policy: conditionedPolicy },
+    }),
+    {},
+  );
+  const sent = plane.dispatch(
+    'acme',
+    'host',
+    'SendMessage',
+    { QueueUrl: 'conditioned', MessageBody: 'condition-ok' },
+    partner,
+  ) as Record<string, unknown>;
+  assert.equal(typeof sent['MessageId'], 'string');
+  const allowEntry = governance
+    .decisionsPage('acme')
+    .entries.find((entry) => entry.operation === 'mqs.queue:send' && entry.allowed);
+  assert.equal(allowEntry?.code, 'RESOURCE_POLICY_ALLOW');
+  assert.deepEqual(allowEntry?.plan['resourcePolicy'], { effect: 'allow', sid: 'conditioned-send' });
+
+  expectSqsError(
+    () => plane.dispatch('acme', 'host', 'SendMessage', { QueueUrl: 'conditioned', MessageBody: 'other' }, otherAccount),
+    'AccessDenied',
+  );
+  expectSqsError(
+    () =>
+      plane.dispatch(
+        'acme',
+        'host',
+        'SendMessage',
+        { QueueUrl: 'conditioned', MessageBody: 'root-account' },
+        '123456789012',
+      ),
+    'AccessDenied',
+  );
+
+  plane.dispatch('acme', 'host', 'TagQueue', {
+    QueueUrl: 'conditioned',
+    Tags: { env: 'dev' },
+  });
+  expectSqsError(
+    () => plane.dispatch('acme', 'host', 'SendMessage', { QueueUrl: 'conditioned', MessageBody: 'tag' }, partner),
+    'AccessDenied',
+  );
+  plane.dispatch('acme', 'host', 'TagQueue', {
+    QueueUrl: 'conditioned',
+    Tags: { env: 'prod' },
+  });
+  assert.equal(
+    typeof (
+      plane.dispatch(
+        'acme',
+        'host',
+        'SendMessage',
+        { QueueUrl: 'conditioned', MessageBody: 'tag-ok' },
+        partner,
+      ) as Record<string, unknown>
+    )['MessageId'],
+    'string',
+  );
+
+  clock += 1000;
+  expectSqsError(
+    () => plane.dispatch('acme', 'host', 'SendMessage', { QueueUrl: 'conditioned', MessageBody: 'late' }, partner),
+    'AccessDenied',
+  );
+  clock -= 1000;
+
+  const notPolicy = JSON.stringify({
+    Statement: {
+      Sid: 'not-principal-not-action',
+      Effect: 'Allow',
+      NotPrincipal: { AWS: 'arn:aws:iam::210987654321:root' },
+      NotAction: ['SQS:ReceiveMessage'],
+      Resource: arn,
+    },
+  });
+  plane.dispatch('acme', 'host', 'SetQueueAttributes', {
+    QueueUrl: 'conditioned',
+    Attributes: { Policy: notPolicy },
+  });
+  assert.equal(
+    typeof (
+      plane.dispatch(
+        'acme',
+        'host',
+        'SendMessage',
+        { QueueUrl: 'conditioned', MessageBody: 'not-ok' },
+        partner,
+      ) as Record<string, unknown>
+    )['MessageId'],
+    'string',
+  );
+  expectSqsError(
+    () => plane.dispatch('acme', 'host', 'ReceiveMessage', { QueueUrl: 'conditioned' }, partner),
+    'AccessDenied',
+  );
+  expectSqsError(
+    () => plane.dispatch('acme', 'host', 'SendMessage', { QueueUrl: 'conditioned', MessageBody: 'excluded' }, otherAccount),
+    'AccessDenied',
+  );
+});
+
 test('queue policy documents persist across restarts and corrupt stored policies fail closed', () => {
   const dir = mkdtempSync(join(tmpdir(), 'novadb-mqs-policy-'));
   try {
