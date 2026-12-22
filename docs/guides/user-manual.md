@@ -799,6 +799,29 @@ through `extensions.{monitor,aws,gcp,mqs,virtualization}`; a disabled package an
 | `GET`/`PUT /control/mqs/policies`, `GET`/`POST /control/mqs/principals` | MQS | Per-tenant queue/subscription quotas and principal allow-list management |
 | `GET`/`POST /control/connectors`, `POST /control/connectors/resolve` | Virtualization | List, register and resolve deterministic connectors (built-in kinds and `x-*` third-party kinds) by priority then id |
 
+### 7.8 Ontology grounding plane
+
+The deterministic grounding face lives in the node kernel module
+`src/ontology/grounding`; models are stored per tenant in `novadb_grounding_models`
+(created on the first publish). Model publishing uses the out-of-contract storage entry
+`POST /ontology/grounding/{model}` (the response mirrors the control-plane view and lists
+rejected bindings); a model whose `name` differs from the path parameter is rejected.
+
+| Route | Behavior |
+|---|---|
+| `POST /ontology/grounding/{model}` | Validate and store a model document `{name, sourceId, tables, terms, metrics?, entities?}`; `201` with `{model, rejected}`. Invalid tables/terms/metrics/entities, unknown fields, duplicate names or IRIs answer `422 E_ONTOLOGY_BAD_QUERY` |
+| `GET /ontology/grounding/{model}` | `200` with `{model, rejected}` where `model` has `name`, `sourceId`, `datasets` (`table`, `location`, `primaryKey`, `columns`), `fields`, `relationships` and `metrics`; unknown model `404 E_NOT_FOUND` |
+| `POST /ontology/grounding/{model}/rebind` | Body `{prefixMap}`; rewrites dataset locations by longest matching prefix, persists the new model and answers `200 {model, unbound}`; datasets matching no prefix are listed in `unbound`, never dropped. Empty or malformed `prefixMap` answers `422 E_ONTOLOGY_BAD_QUERY` |
+| `POST /v1/ontology/grounding/ground` | Body `{mentions, model?}`; grounds mentions against the declared identities of the selected model(s): `proposed` identifiers must be declared and label-consistent, otherwise `label` and `alias` matches apply. Responses are five-key envelopes with `explain.projection: "ontology"`; `results` carries `{grounded, held, fabricated: 0, total}` with closed held reasons and sorted candidates. More than 256 mentions answers `422 E_ONTOLOGY_BAD_QUERY`; a malformed mention object is held as `not-a-mention` |
+| `POST /v1/ontology/grounding/resolve` | Body `{iri, model?}`; returns `{iri, label, synonyms, kind, physical, modelFingerprint}` with `checks.catalogDigest`. Unknown terms answer `404 E_ONTOLOGY_UNKNOWN_IRI`; a term whose bound table or column is absent answers `422 E_MAPPING_UNKNOWN_TERM` |
+| `POST /v1/ontology/grounding/bridges` | Optional body `{model?}`; returns one row per catalog table `{table, verdict, reason, left, right, links, provenance}` with `checks.bridges` counting bridge tables. Reasons are closed: `no-foreign-key`, `single-foreign-key`, `three-or-more-foreign-keys`, `same-table-pair`, `foreign-keys-overlap`, `surrogate-primary-key`, `composite-key-not-covered` and `composite-key-of-two-foreign-keys` (the only `bridge` verdict) |
+
+Data-plane calls on this plane are authorized as `novadb.ontology.grounding:ground`,
+`novadb.ontology.grounding:resolve` and `novadb.ontology.grounding:read`; tenants outside
+the default tenant must hold a role carrying the corresponding operation. The kernel module
+also exports `detectDrift` for calibration loops (`column-missing`, `unknown-table`,
+`unbound-property`, `unbound-column`), which is not yet wired to an HTTP route.
+
 ## 8. Configuration
 
 Configuration follows a three-level permission model: **frozen** (immutable after startup),

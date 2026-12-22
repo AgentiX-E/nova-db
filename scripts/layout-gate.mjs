@@ -144,7 +144,7 @@ if (existsSync(join(NODE_DIR, 'package.json'))) {
       }
     }
   }
-  for (const dir of ['algebra', 'semantics', 'reasoning', 'shacl', 'federation']) {
+  for (const dir of ['algebra', 'semantics', 'reasoning', 'shacl', 'federation', 'grounding']) {
     if (!existsSync(join(ONTOLOGY_SRC, dir))) {
       fail(`node ontology projection is missing documented module directory src/ontology/${dir}`);
     }
@@ -335,13 +335,7 @@ for (const dir of EXTRA_EXTENSION_DIRS) {
 
 // 3. Known placement debt ledger. Every entry must describe a state that
 // still exists; fixing the deviation must delete the entry in the same change.
-const KNOWN_DEVIATIONS = [
-  {
-    id: 'ontology-grounding-missing',
-    detail: 'packages/node/src/ontology/grounding is not implemented yet',
-    active: () => !existsSync(join(ROOT, 'packages/node/src/ontology/grounding')),
-  },
-];
+const KNOWN_DEVIATIONS = [];
 for (const deviation of KNOWN_DEVIATIONS) {
   if (!deviation.active()) {
     fail(`stale deviation entry ${deviation.id}: delete it from scripts/layout-gate.mjs`);

@@ -47,6 +47,19 @@ import {
   createVirtualizationGateway,
   type VirtualizationHttpContext,
 } from '@agentix-e/novadb-virtualization';
+import {
+  compileModel,
+  declareIds,
+  enumerateBridges,
+  groundMentions,
+  modelView,
+  parseGroundingDocument,
+  rebindDocument,
+  resolveTerm,
+  type CompiledGroundingModel,
+  type GroundingDocument,
+  type GroundingTableDefinition,
+} from '../ontology/index.ts';
 
 const BASE_CAPABILITIES: readonly string[] = [
   'tables',
@@ -80,6 +93,7 @@ const CLUSTER_QUERY_KEYS = new Set(['include']);
 const BINDING_DELETE_QUERY_KEYS = new Set(['bindingId']);
 const AUDIT_QUERY_KEYS = new Set(['writer']);
 const CONSISTENCY_LEVELS: readonly string[] = ['EVENTUAL', 'STRONG', 'READ_YOUR_WRITES'];
+const GROUNDING_MODEL_TABLE = 'novadb_grounding_models';
 const CLUSTER_INCLUDES: readonly string[] = [
   'topology',
   'balance',
@@ -122,6 +136,7 @@ interface Reply {
   readonly duplicate?: boolean;
   readonly headers?: Readonly<Record<string, string>>;
   readonly barrier?: string;
+  readonly projection?: string;
   readonly shutdown?: boolean;
   readonly extraChecks?: Readonly<Record<string, unknown>>;
   readonly via?: string;
@@ -307,6 +322,9 @@ function resolvePrincipal(config: UserConfig, headers: IncomingMessage['headers'
 
 function dataPlaneOperation(method: string, pathname: string): string | null {
   if (pathname === '/queries') return 'novadb.query:execute';
+  if (pathname === '/v1/ontology/grounding/ground') return 'novadb.ontology.grounding:ground';
+  if (pathname === '/v1/ontology/grounding/resolve') return 'novadb.ontology.grounding:resolve';
+  if (pathname === '/v1/ontology/grounding/bridges') return 'novadb.ontology.grounding:read';
   if (pathname === '/views' || pathname.startsWith('/views/')) {
     return method === 'GET' ? 'novadb.view:read' : 'novadb.table:write';
   }
@@ -371,6 +389,7 @@ function writeEnvelope(res: ServerResponse, reply: Reply, capabilities: readonly
     capabilities,
     ...(reply.barrier === undefined ? {} : { readBarrier: reply.barrier }),
     ...(reply.via === undefined ? {} : { via: reply.via }),
+    ...(reply.projection === undefined ? {} : { projection: reply.projection }),
     ...(reply.extraChecks === undefined ? {} : { extraChecks: reply.extraChecks }),
   });
   const payload = Buffer.from(JSON.stringify(body), 'utf8');
@@ -624,6 +643,188 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     results: { profile: config.profile, capabilities },
     applied: engine.lsn,
   }));
+
+  const groundingTableExists = (tenant: string): boolean =>
+    engine
+      .listTables(config.limits.maxPageSize, undefined, tenant)
+      .tables.some((entry) => entry.tableName === GROUNDING_MODEL_TABLE);
+
+  const ensureGroundingTable = (tenant: string): void => {
+    if (groundingTableExists(tenant)) return;
+    engine.createTable(
+      {
+        tableName: GROUNDING_MODEL_TABLE,
+        key: { partitionKey: 'name' },
+        indexes: [],
+        analyticsPolicy: {},
+      },
+      undefined,
+      tenant,
+    );
+  };
+
+  const readGroundingDocument = (tenant: string, name: string): GroundingDocument | null => {
+    if (!groundingTableExists(tenant)) return null;
+    const item = engine.getItem(GROUNDING_MODEL_TABLE, { partitionKey: name }, tenant);
+    if (item === null) return null;
+    return parseGroundingDocument(item.value);
+  };
+
+  const listGroundingDocuments = (tenant: string): readonly GroundingDocument[] => {
+    if (!groundingTableExists(tenant)) return [];
+    const outcome = engine.scan(
+      GROUNDING_MODEL_TABLE,
+      { limit: config.limits.maxPageSize },
+      tenant,
+    );
+    const documents = outcome.rows.map((row) => parseGroundingDocument(row.value));
+    documents.sort((left, right) => (left.name < right.name ? -1 : 1));
+    return documents;
+  };
+
+  const selectedGroundingModels = (
+    tenant: string,
+    requested: unknown,
+  ): readonly CompiledGroundingModel[] => {
+    if (requested !== undefined) {
+      if (typeof requested !== 'string' || requested.length === 0) {
+        throw new NovaError('E_ONTOLOGY_BAD_QUERY', 'model must be a non-empty string');
+      }
+      const document = readGroundingDocument(tenant, requested);
+      if (document === null) {
+        throw new NovaError('E_NOT_FOUND', `grounding model ${requested} does not exist`);
+      }
+      return [compileModel(document)];
+    }
+    return listGroundingDocuments(tenant).map((document) => compileModel(document));
+  };
+
+  router.add('POST', '/ontology/grounding/:model', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const document = parseGroundingDocument(ctx.body);
+    if (document.name !== params.model) {
+      throw new NovaError('E_ONTOLOGY_BAD_QUERY', 'model name must match the path parameter');
+    }
+    ensureGroundingTable(ctx.tenant);
+    const outcome = engine.putItem(
+      GROUNDING_MODEL_TABLE,
+      { partitionKey: document.name },
+      document as unknown as JsonValue,
+      { tenant: ctx.tenant },
+    );
+    const compiled = compileModel(document);
+    return {
+      status: 201,
+      results: { model: modelView(compiled), rejected: compiled.rejected },
+      applied: outcome.applied,
+    };
+  });
+
+  router.add('GET', '/ontology/grounding/:model', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const document = readGroundingDocument(ctx.tenant, params.model!);
+    if (document === null) {
+      throw new NovaError('E_NOT_FOUND', `grounding model ${params.model!} does not exist`);
+    }
+    const compiled = compileModel(document);
+    return {
+      status: 200,
+      results: { model: modelView(compiled), rejected: compiled.rejected },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('POST', '/ontology/grounding/:model/rebind', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const document = readGroundingDocument(ctx.tenant, params.model!);
+    if (document === null) {
+      throw new NovaError('E_NOT_FOUND', `grounding model ${params.model!} does not exist`);
+    }
+    const body = requireObjectBody(ctx.body);
+    rejectUnknownKeys(body, ['prefixMap'], 'body');
+    const rebound = rebindDocument(document, body['prefixMap']);
+    const outcome = engine.putItem(
+      GROUNDING_MODEL_TABLE,
+      { partitionKey: rebound.document.name },
+      rebound.document as unknown as JsonValue,
+      { tenant: ctx.tenant },
+    );
+    const compiled = compileModel(rebound.document);
+    return {
+      status: 200,
+      results: { model: modelView(compiled), unbound: rebound.unbound },
+      applied: outcome.applied,
+    };
+  });
+
+  router.add('POST', '/v1/ontology/grounding/ground', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const body = requireObjectBody(ctx.body);
+    rejectUnknownKeys(body, ['mentions', 'model'], 'body');
+    const models = selectedGroundingModels(ctx.tenant, body['model']);
+    const identities = declareIds(models.flatMap((model) => [...model.entities]));
+    const report = groundMentions(identities, body['mentions']);
+    return {
+      status: 200,
+      results: report,
+      applied: engine.lsn,
+      projection: 'ontology',
+      extraChecks: {
+        face: 'grounding',
+        grounded: report.grounded.length,
+        held: report.held.length,
+      },
+    };
+  });
+
+  router.add('POST', '/v1/ontology/grounding/resolve', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const body = requireObjectBody(ctx.body);
+    rejectUnknownKeys(body, ['iri', 'model'], 'body');
+    const iri = body['iri'];
+    if (typeof iri !== 'string' || iri.length === 0) {
+      throw new NovaError('E_ONTOLOGY_BAD_QUERY', 'body.iri must be a non-empty string');
+    }
+    const models = selectedGroundingModels(ctx.tenant, body['model']);
+    const owner = models.find((model) => model.fields.some((field) => field.iri === iri));
+    if (owner === undefined) {
+      throw new NovaError('E_ONTOLOGY_UNKNOWN_IRI', `term ${iri} is not declared in any grounding model`, {
+        iri,
+      });
+    }
+    return {
+      status: 200,
+      results: resolveTerm(owner, iri),
+      applied: engine.lsn,
+      projection: 'ontology',
+      extraChecks: { catalogDigest: owner.catalogDigest },
+    };
+  });
+
+  router.add('POST', '/v1/ontology/grounding/bridges', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const body = ctx.body === undefined ? {} : requireObjectBody(ctx.body);
+    rejectUnknownKeys(body, ['model'], 'body');
+    const models = selectedGroundingModels(ctx.tenant, body['model']);
+    const seen = new Set<string>();
+    const tables: GroundingTableDefinition[] = [];
+    for (const model of models) {
+      for (const table of model.datasets) {
+        if (seen.has(table.name)) continue;
+        seen.add(table.name);
+        tables.push(table);
+      }
+    }
+    const verdicts = enumerateBridges(tables);
+    const bridges = verdicts.filter((entry) => entry.verdict === 'bridge').length;
+    return {
+      status: 200,
+      results: verdicts,
+      applied: engine.lsn,
+      projection: 'ontology',
+      extraChecks: { bridges },
+    };
+  });
 
   const jobAccepted = (job: JobRecord, duplicate: boolean): Reply => ({
     status: 202,

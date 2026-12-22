@@ -603,6 +603,42 @@ slices, reducing the layout gate ledger from two deviations to one.
   the layout gate (11 documented packages, 1 known deviation) and the documentation gate.
   Cost is CNY 0.
 
+## D-N8o corrections (kernel grounding module)
+
+`packages/node/src/ontology/grounding` closes the last layout gate ledger entry.
+
+- **Module.** Four files implement the deterministic grounding face without imports outside
+  `src/ontology` and `src/errors.ts`: vocabulary normalization and mention grounding
+  (`vocabulary.ts`), catalog/vocabulary validation, compilation, term resolution, rebinding
+  and bridge enumeration (`model.ts`), and drift detection (`drift.ts`). Every closed reason
+  set is exhaustively typed and every compiler rejection is reported rather than dropped.
+- **Errors and routes.** `NovaErrorCode` and the node catalog add `E_ONTOLOGY_BAD_QUERY`
+  (422), `E_ONTOLOGY_UNKNOWN_IRI` (404) and `E_MAPPING_UNKNOWN_TERM` (422). The HTTP gateway
+  adds `POST`/`GET /ontology/grounding/:model` (storage entries; `POST` is an out-of-contract
+  storage entry recorded here and in the API manual), `POST /ontology/grounding/:model/rebind`
+  and the data-plane routes `POST /v1/ontology/grounding/{ground,resolve,bridges}`. Models
+  are stored per tenant in the `novadb_grounding_models` table; rebinding persists the new
+  locations. Data-plane authorization maps each route to
+  `novadb.ontology.grounding:{ground,resolve,read}` and envelopes carry
+  `explain.projection: "ontology"`, with `checks.bridges` and `checks.catalogDigest` on the
+  corresponding routes.
+- **Gate.** `scripts/layout-gate.mjs` requires the `grounding` module directory and the
+  known-deviation ledger is now empty: 11 documented packages checked, 0 known deviations.
+- **Defect found by tests.** Normalized documents emitted explicit `table: null`/`column:
+  null` bindings that the parser rejected on re-entry (`compileModel` re-parses its input);
+  the parser now accepts explicit nulls for absent bindings and an idempotency test pins
+  `parseGroundingDocument(parseGroundingDocument(doc))` equality.
+- **Evidence.** New tests are `packages/node/test/grounding.test.ts` (10 unit tests covering
+  every parser rejection, grounding reason, resolution outcome, rebind branch, all eight
+  bridge reasons and deterministic drift sorting) and
+  `packages/node/test/grounding-http.test.ts` (4 real HTTP server tests covering model
+  storage, rebind with unbound reporting, grounding/resolve/bridges with and without
+  published models, unknown models, malformed bodies and foreign-tenant refusal). Verified
+  by 469 real tests, 105 source files at or above 95 percent in all four dimensions (93 at
+  100 percent, including all four grounding files and server.ts lines/statements/functions),
+  lint clean across 207 modules, the layout gate (11 documented packages, 0 known
+  deviations) and the documentation gate. Cost is CNY 0.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -631,7 +667,7 @@ slices, reducing the layout gate ledger from two deviations to one.
 4. **P1 transport and topology evidence.** Cluster consensus transport mTLS (federation mTLS
    is DONE in D-N8f), long-running public nemesis/Jepsen-style partition-heal reports and
    cross-DC latency/throughput measurements per the evaluation protocol.
-5. **P0 package layout remediation — DONE for package placement (D-N8l, D-N8m, D-N8n).**
+5. **P0 package layout remediation — DONE (D-N8l, D-N8m, D-N8n, D-N8o).**
    The kernel ontology projection is a node-local module with two worker bins and is gated
    by `scripts/layout-gate.mjs`. D-N8m moved the Workbench backend and browser assets into
    `packages/extensions/workbench` (one `workbench-gateway` bin, `./ui` exports) and the AI
@@ -639,9 +675,9 @@ slices, reducing the layout gate ledger from two deviations to one.
    dependency closure), removed all 27 Workbench and 8 AI routes, the UI assets and the
    nl2charts dependencies from `packages/node`, and added the `extensions` capability
    switches. D-N8n created the Monitor, AWS, GCP, MQS and Virtualization packages with their
-   initial control-plane slices and switches, leaving one recorded deviation:
-   `packages/node/src/ontology/grounding`; each completed item must delete its ledger entry
-   in the layout gate.
+   initial control-plane slices and switches. D-N8o implemented
+   `packages/node/src/ontology/grounding` and deleted the last ledger entry, leaving the
+   ledger empty (11 documented packages, 0 known deviations).
 6. **P1 remaining protocol surfaces.** Cross-group atomic coordinator, OWL 2 DL offline
    classification and frozen entailment sets, remaining PostgreSQL wire features and the
    remaining extension surfaces listed in the README status table are still open; the

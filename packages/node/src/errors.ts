@@ -181,6 +181,9 @@ export type NovaErrorCode =
   | 'E_VIRTUALIZATION_BAD_REQUEST'
   | 'E_CONNECTOR_KIND_UNKNOWN'
   | 'E_CONNECTOR_CONFLICT'
+  | 'E_ONTOLOGY_BAD_QUERY'
+  | 'E_ONTOLOGY_UNKNOWN_IRI'
+  | 'E_MAPPING_UNKNOWN_TERM'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -470,6 +473,9 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_VIRTUALIZATION_BAD_REQUEST: { status: 422, title: 'Virtualization request is malformed', retryable: false },
   E_CONNECTOR_KIND_UNKNOWN: { status: 404, title: 'Connector kind is unknown', retryable: false },
   E_CONNECTOR_CONFLICT: { status: 409, title: 'Connector id is already registered', retryable: false },
+  E_ONTOLOGY_BAD_QUERY: { status: 422, title: 'Ontology query or payload is malformed', retryable: false },
+  E_ONTOLOGY_UNKNOWN_IRI: { status: 404, title: 'Ontology term is unknown', retryable: false },
+  E_MAPPING_UNKNOWN_TERM: { status: 422, title: 'Mapping refers to an absent table or column', retryable: false },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };
 

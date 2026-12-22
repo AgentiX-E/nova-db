@@ -548,6 +548,39 @@ Each package owns its closed error catalogue (`E_MONITOR_*`, `E_AWS_*`, `E_GCP_*
 `NovaError` catalogue and `config.extensions` parser include the matching codes and switches.
 A disabled switch removes the routes and the `/capabilities` name (`404 E_NOT_FOUND`).
 
+### 3.11 Kernel grounding module (D-N8o)
+
+The last documented kernel ontology module directory, `packages/node/src/ontology/grounding`,
+is implemented as a deterministic, dependency-free module with four files:
+
+- **`vocabulary.ts`**: surface normalization (trim, collapse whitespace, lower-case, no
+  locale), the closed identifier set (`declareIds` rejects duplicate or malformed ids) and
+  `groundMentions`, which grounds mentions through `proposed`, `label` or `alias`, holds
+  ambiguous or unknown mentions with sorted candidates and closed reasons, enforces the
+  default 256-mention limit, never fabricates an identifier (`fabricated: 0`) and ignores
+  aliases that normalize to the empty string.
+- **`model.ts`**: `parseGroundingDocument` validates and normalizes catalogs, vocabulary
+  terms, metrics and entities (duplicate tables, terms, metrics and ids are rejected; the
+  parser is idempotent over its own normalized output), `compileModel` resolves table and
+  column bindings into physical addresses while reporting unbound terms in `rejected`,
+  emits relationships from foreign keys, and derives SHA-256 `catalogDigest` and model
+  `fingerprint`; `modelView` projects the control-plane shape; `resolveTerm` answers
+  `{iri,label,synonyms,kind,physical,modelFingerprint}`; `rebindDocument` rewrites dataset
+  locations by longest matching prefix and reports unmatched datasets as `unbound` without
+  touching logical IRIs; `enumerateBridges` classifies each table with one of eight closed
+  reasons and a `links` list.
+- **`drift.ts`**: `detectDrift` compares committed bindings with the current catalog and
+  reports sorted `column-missing`, `unknown-table`, `unbound-property` and `unbound-column`
+  items, skipping unbound class and metric terms.
+
+The node HTTP composition root stores models in the per-tenant `novadb_grounding_models`
+table (created on first write) and exposes `POST /ontology/grounding/:model`,
+`GET /ontology/grounding/:model`, `POST /ontology/grounding/:model/rebind`, and the data
+plane `POST /v1/ontology/grounding/{ground,resolve,bridges}`. Data-plane calls are
+authorized through `novadb.ontology.grounding:{ground,resolve,read}` and return envelopes
+with `explain.projection: "ontology"`; `bridges` adds `checks.bridges` and `resolve` adds
+`checks.catalogDigest`. The layout gate ledger is empty.
+
 ## 4. Data model
 
 Five user-facing concepts cover the entire API:
