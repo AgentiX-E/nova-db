@@ -28,6 +28,11 @@
     "@agentix-e/novadb-specs": "workspace:*",
     "@agentix-e/db-node": "3.0.0",
     "@agentix-e/novadb-extension-workbench": "workspace:*",
-    "@agentix-e/novadb-extension-ai": "workspace:*"
+    "@agentix-e/novadb-extension-ai": "workspace:*",
+    "@agentix-e/novadb-extension-monitor": "workspace:*",
+    "@agentix-e/novadb-extension-aws": "workspace:*",
+    "@agentix-e/novadb-extension-gcp": "workspace:*",
+    "@agentix-e/novadb-extension-mqs": "workspace:*",
+    "@agentix-e/novadb-virtualization": "workspace:*"
   }
 }

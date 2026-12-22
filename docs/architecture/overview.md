@@ -501,8 +501,52 @@ unknown capabilities with `E_VALIDATION_FAILED` and returns `{capability, worker
 records. The node gateway keeps thin adapters over the module and re-exports the federation
 client types. Ontology modules only import inside `src/ontology` or `src/errors.ts`, the two
 worker import graphs are asserted disjoint by tests, and `scripts/layout-gate.mjs` enforces
-the module directories, the three node bins and the absence of a separate `packages/core`
-package.
+the module directories, the three node bins, the extension package manifests and import
+isolation, and the absence of a separate `packages/core` package.
+
+### 3.10 Extension packages added by D-N8n
+
+Five dependency-free extension packages fill the frozen package layout and are injected by the
+node HTTP composition root only when their capability switch is enabled:
+
+- **Monitor (`packages/extensions/monitor`, `@agentix-e/novadb-extension-monitor`).** Registers
+  five ingest routes (`POST /ingestion/logs`, `/ingestion/metrics`, `/ingestion/otlp`,
+  `/ingestion/traces`, `/ingestion/alarms`) that adapt nested OTLP-shaped payloads or plain
+  arrays into `MonitorBatch` items for `obs_logs`, `obs_metrics`, `obs_spans` and
+  `obs_alarms`, derive deterministic SHA-256 based item ids, reject unsupported query
+  parameters and malformed payloads with `422 E_MONITOR_BAD_PAYLOAD`, and commit through the
+  node host. The host creates the observation table on first use and forwards the batch to
+  `engine.batchWrite` with the request idempotency key and a content digest, so replays set
+  `duplicate` and surface `checks.idempotentDuplicate`. The package exports five capability
+  bits, six read view names for the observation tables and a pure-probe health descriptor.
+- **AWS (`packages/extensions/aws`, `@agentix-e/novadb-extension-aws`).** Exposes
+  `GET`/`POST /admin/aws/credentials` over a closed provider chain (`default`, `env`, `ini`,
+  `instance-metadata`, `token-file`) with expiry bounds, refuses embedded access keys or
+  session tokens with `422 E_AWS_BAD_CREDENTIALS`, reports whether credentials come from the
+  default chain or configuration, and describes nine connectors with direction capabilities
+  (streaming for `kinesis`, CDC for `dynamodb`/`opensearch`, write-only for `sns`, batch
+  read/write for the rest).
+- **GCP (`packages/extensions/gcp`, `@agentix-e/novadb-extension-gcp`).** Mirrors the AWS
+  control-plane shape for `GET`/`POST /admin/gcp/credentials` with its own provider set
+  (`default`, `environment`, `service-account`, `metadata`), refuses embedded private keys or
+  client secrets with `422 E_GCP_BAD_CREDENTIALS`, and lists `pubsub`, `bigquery` and `gcs`
+  connectors with their direction capabilities.
+- **MQS (`packages/extensions/mqs`, `@agentix-e/novadb-extension-mqs`).** Keeps an in-memory
+  tenant/project plane for topics, subscriptions, snapshots, quotas and superseded principal
+  lists behind twelve routes under `/v1/projects/{project}/...` and `/control/mqs/...`;
+  names, numeric bounds, patch whitelists, quota caps and duplicate/conflict/not-found cases
+  raise catalogued `E_MQS_*`/`E_RESOURCE_*` errors (`409`/`404`/`422`).
+- **Virtualization (`packages/virtualization`, `@agentix-e/novadb-virtualization`).**
+  Provides a deterministic connector registry accepting the built-in kinds
+  (`novadb`, `postgres`, `mysql`, `duckdb`, `trino`, `aws-s3`, `gcp-gcs`) and `x-*`
+  third-party kinds, rejecting unknown fields, ordering listings by kind, priority and id,
+  naming conflicts and unknown kinds, and exposing `GET`/`POST /control/connectors` plus
+  `POST /control/connectors/resolve`.
+
+Each package owns its closed error catalogue (`E_MONITOR_*`, `E_AWS_*`, `E_GCP_*`, `E_MQS_*`,
+`E_RESOURCE_*`, `E_INVALID_POLICY`, `E_VIRTUALIZATION_*`, `E_CONNECTOR_*`), and the node
+`NovaError` catalogue and `config.extensions` parser include the matching codes and switches.
+A disabled switch removes the routes and the `/capabilities` name (`404 E_NOT_FOUND`).
 
 ## 4. Data model
 

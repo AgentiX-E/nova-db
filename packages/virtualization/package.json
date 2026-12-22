@@ -1,0 +1,26 @@
+{
+  "name": "@agentix-e/novadb-virtualization",
+  "version": "0.1.0",
+  "description": "NovaDB virtualization: connector registry and protocol gateway",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "development": "./src/index.ts",
+      "import": "./dist/src/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -b --pretty false"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@agentix-e/novadb-specs": "workspace:*"
+  }
+}

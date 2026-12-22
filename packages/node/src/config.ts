@@ -95,7 +95,7 @@ const AI_CACHE_KEYS = new Set(['enabled', 'scope', 'maxEntries']);
 const AI_AGENT_KEYS = new Set(['maxSteps', 'budgetChars']);
 const AI_USAGE_KEYS = new Set(['scope']);
 const AI_PERSISTENCE_KEYS = new Set(['enabled']);
-const EXTENSIONS_KEYS = new Set(['workbench', 'ai']);
+const EXTENSIONS_KEYS = new Set(['workbench', 'ai', 'monitor', 'aws', 'gcp', 'mqs', 'virtualization']);
 const AI_PROVIDER_NAME = /^(?:noop|openai-compatible|x-[a-z][a-z0-9-]{0,31})$/;
 const EMBEDDING_PROVIDER_NAME = /^(?:noop|http|local-hash|x-[a-z][a-z0-9-]{0,31})$/;
 const API_KEY_REF = /^(?:env:\/\/)?[A-Za-z_][A-Za-z0-9_]*$/;
@@ -976,15 +976,35 @@ function parseWorkbench(value: unknown): WorkbenchConfig {
 /** Parse the optional extension capability switches; both default to enabled. */
 function parseExtensions(value: unknown): ExtensionsConfig {
   const raw = value === undefined ? {} : expectObject(value, 'extensions', EXTENSIONS_KEYS);
-  const workbench = raw.workbench ?? true;
+  const workbench = raw.workbench === undefined ? true : raw.workbench;
   if (typeof workbench !== 'boolean') {
     throw new ConfigError('extensions.workbench', 'must be a boolean');
   }
-  const ai = raw.ai ?? true;
+  const ai = raw.ai === undefined ? true : raw.ai;
   if (typeof ai !== 'boolean') {
     throw new ConfigError('extensions.ai', 'must be a boolean');
   }
-  return Object.freeze({ workbench, ai });
+  const monitor = raw.monitor === undefined ? true : raw.monitor;
+  if (typeof monitor !== 'boolean') {
+    throw new ConfigError('extensions.monitor', 'must be a boolean');
+  }
+  const aws = raw.aws === undefined ? true : raw.aws;
+  if (typeof aws !== 'boolean') {
+    throw new ConfigError('extensions.aws', 'must be a boolean');
+  }
+  const gcp = raw.gcp === undefined ? true : raw.gcp;
+  if (typeof gcp !== 'boolean') {
+    throw new ConfigError('extensions.gcp', 'must be a boolean');
+  }
+  const mqs = raw.mqs === undefined ? true : raw.mqs;
+  if (typeof mqs !== 'boolean') {
+    throw new ConfigError('extensions.mqs', 'must be a boolean');
+  }
+  const virtualization = raw.virtualization === undefined ? true : raw.virtualization;
+  if (typeof virtualization !== 'boolean') {
+    throw new ConfigError('extensions.virtualization', 'must be a boolean');
+  }
+  return Object.freeze({ workbench, ai, monitor, aws, gcp, mqs, virtualization });
 }
 
 /**

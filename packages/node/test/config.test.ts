@@ -809,20 +809,34 @@ test('AI extension configuration rejects malformed llm, embedding and ai fields'
 
 test('parseUserConfig defaults extension switches to enabled and validates overrides', () => {
   const defaults = parseUserConfig({ dataDir: '/tmp/nova' });
-  assert.deepEqual(defaults.extensions, { workbench: true, ai: true });
+  const allEnabled = {
+    workbench: true,
+    ai: true,
+    monitor: true,
+    aws: true,
+    gcp: true,
+    mqs: true,
+    virtualization: true,
+  };
+  assert.deepEqual(defaults.extensions, allEnabled);
   assert.ok(Object.isFrozen(defaults.extensions));
 
   const disabled = parseUserConfig({ dataDir: '/tmp/nova', extensions: { workbench: false, ai: false } });
-  assert.deepEqual(disabled.extensions, { workbench: false, ai: false });
+  assert.deepEqual(disabled.extensions, { ...allEnabled, workbench: false, ai: false });
 
   const partial = parseUserConfig({ dataDir: '/tmp/nova', extensions: { ai: false } });
-  assert.deepEqual(partial.extensions, { workbench: true, ai: false });
+  assert.deepEqual(partial.extensions, { ...allEnabled, ai: false });
 
   const cases: readonly [unknown, string][] = [
     ['x', 'extensions: must be an object'],
     [{ extra: true }, 'extensions.extra: unknown configuration key'],
     [{ workbench: 'yes' }, 'extensions.workbench: must be a boolean'],
     [{ ai: 1 }, 'extensions.ai: must be a boolean'],
+    [{ monitor: 'yes' }, 'extensions.monitor: must be a boolean'],
+    [{ aws: 1 }, 'extensions.aws: must be a boolean'],
+    [{ gcp: 0 }, 'extensions.gcp: must be a boolean'],
+    [{ mqs: null }, 'extensions.mqs: must be a boolean'],
+    [{ virtualization: 'on' }, 'extensions.virtualization: must be a boolean'],
   ];
   for (const [extensions, message] of cases) {
     assert.throws(() => parseUserConfig({ dataDir: '/tmp/nova', extensions }), { message });

@@ -555,6 +555,54 @@ extension package locations, closing two P0 layout deviations.
   across 174 modules, the layout gate (6 documented packages, 2 known deviations) and the
   documentation gate. Cost is CNY 0.
 
+## D-N8n corrections (Monitor, AWS, GCP, MQS and Virtualization packages)
+
+The five remaining frozen-layout packages were created with their initial control-plane
+slices, reducing the layout gate ledger from two deviations to one.
+
+- **Packages and manifests.** `packages/extensions/{monitor,aws,gcp,mqs}` (named
+  `@agentix-e/novadb-extension-{monitor,aws,gcp,mqs}`) and `packages/virtualization`
+  (`@agentix-e/novadb-virtualization`) each declare `dependencies: {}` and
+  `@agentix-e/novadb-specs` as a workspace dev dependency, export only `.` with
+  `types`/`development`/`import` conditions, ship no bin, and contain no runtime imports
+  outside relative modules and `node:` builtins.
+- **Composition-root switches and error identity.** `UserConfig.extensions` adds boolean
+  switches `monitor`, `aws`, `gcp`, `mqs` and `virtualization` (all default `true`; any
+  non-boolean value including `null` fails with `extensions.<name>: must be a boolean`). The
+  node HTTP composition root creates each gateway only for enabled switches and registers
+  them through host adapters; disabled packages answer `404 E_NOT_FOUND` and disappear from
+  `/capabilities`. The node catalogue and `NovaErrorCode` union add the extension codes
+  (`E_MONITOR_BAD_PAYLOAD`, `E_AWS_BAD_CREDENTIALS`, `E_GCP_BAD_CREDENTIALS`,
+  `E_CAPABILITY_UNSUPPORTED`, `E_MQS_BAD_REQUEST`, `E_RESOURCE_NOT_FOUND`,
+  `E_RESOURCE_CONFLICT`, `E_INVALID_POLICY`, `E_VIRTUALIZATION_BAD_REQUEST`,
+  `E_CONNECTOR_KIND_UNKNOWN`, `E_CONNECTOR_CONFLICT`), and each package carries its own
+  catalogued `NovaError` class whose structured problem shape the node error conversion
+  recognises across the package boundary.
+- **Initial surfaces.** Monitor registers five ingest routes, adapts OTLP-shaped payloads
+  into observation tables created on first use, derives SHA-256 item ids, and commits
+  through `engine.batchWrite` with the idempotency key and content digest (replays set
+  `checks.idempotentDuplicate`). AWS and GCP expose credential descriptor admin routes with
+  closed provider sets and refuse embedded secret fields at validation time, and describe
+  connector direction capabilities. MQS keeps an in-memory topic/subscription/snapshot/policy
+  /principal plane with validated names, range checks, patch whitelists, quotas and conflict
+  errors behind twelve routes. Virtualization provides a deterministic connector registry
+  with built-in and `x-*` kinds, ordering by kind, priority and id, conflict and unknown-kind
+  errors behind three control routes.
+- **Gate.** `scripts/layout-gate.mjs` now documents all eleven delivery packages, verifies
+  the node dependency and tsconfig references for every extension package, checks the
+  new packages' manifests, single export condition set, absence of bins, empty runtime
+  dependencies, specs dev dependency and import isolation, and leaves one ledger entry:
+  `ontology-grounding-missing`.
+- **Evidence.** New tests live in `packages/extensions/{monitor,aws,gcp,mqs}/test/*.test.ts`,
+  `packages/virtualization/test/virtualization.test.ts` and
+  `packages/node/test/extension-packages-http.test.ts`; they start real HTTP servers with
+  the packages enabled and disabled and exercise every route, error path, idempotency replay
+  and capability bit. `packages/node/test/config.test.ts` covers the five new switches and
+  their invalid-value errors. Verified by 455 real tests, 101 source files at or above 95
+  percent in all four coverage dimensions (87 at 100 percent), lint clean across 201 modules,
+  the layout gate (11 documented packages, 1 known deviation) and the documentation gate.
+  Cost is CNY 0.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -583,15 +631,15 @@ extension package locations, closing two P0 layout deviations.
 4. **P1 transport and topology evidence.** Cluster consensus transport mTLS (federation mTLS
    is DONE in D-N8f), long-running public nemesis/Jepsen-style partition-heal reports and
    cross-DC latency/throughput measurements per the evaluation protocol.
-5. **P0 package layout remediation — IN PROGRESS (D-N8l, D-N8m).** The kernel ontology
-   projection is a node-local module with two worker bins and is gated by
-   `scripts/layout-gate.mjs`. D-N8m moved the Workbench backend and browser assets into
+5. **P0 package layout remediation — DONE for package placement (D-N8l, D-N8m, D-N8n).**
+   The kernel ontology projection is a node-local module with two worker bins and is gated
+   by `scripts/layout-gate.mjs`. D-N8m moved the Workbench backend and browser assets into
    `packages/extensions/workbench` (one `workbench-gateway` bin, `./ui` exports) and the AI
    provider plane into `packages/extensions/ai` (five capability bits, empty runtime
    dependency closure), removed all 27 Workbench and 8 AI routes, the UI assets and the
    nl2charts dependencies from `packages/node`, and added the `extensions` capability
-   switches. Two recorded deviations remain and must be closed before release: creating the
-   Monitor, AWS, GCP, MQS and Virtualization extension packages and implementing
+   switches. D-N8n created the Monitor, AWS, GCP, MQS and Virtualization packages with their
+   initial control-plane slices and switches, leaving one recorded deviation:
    `packages/node/src/ontology/grounding`; each completed item must delete its ledger entry
    in the layout gate.
 6. **P1 remaining protocol surfaces.** Cross-group atomic coordinator, OWL 2 DL offline

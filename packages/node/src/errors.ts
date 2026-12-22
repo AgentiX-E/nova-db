@@ -170,6 +170,17 @@ export type NovaErrorCode =
   | 'E_AI_BATCH_LIMIT'
   | 'E_AI_STATE_CORRUPT'
   | 'E_AI_STATE_PERSIST_FAILED'
+  | 'E_MONITOR_BAD_PAYLOAD'
+  | 'E_AWS_BAD_CREDENTIALS'
+  | 'E_GCP_BAD_CREDENTIALS'
+  | 'E_CAPABILITY_UNSUPPORTED'
+  | 'E_MQS_BAD_REQUEST'
+  | 'E_RESOURCE_NOT_FOUND'
+  | 'E_RESOURCE_CONFLICT'
+  | 'E_INVALID_POLICY'
+  | 'E_VIRTUALIZATION_BAD_REQUEST'
+  | 'E_CONNECTOR_KIND_UNKNOWN'
+  | 'E_CONNECTOR_CONFLICT'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -448,6 +459,17 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_AI_BATCH_LIMIT: { status: 422, title: 'Embedding batch exceeds the configured pending limit', retryable: false },
   E_AI_STATE_CORRUPT: { status: 500, title: 'Persisted AI state is invalid', retryable: false },
   E_AI_STATE_PERSIST_FAILED: { status: 500, title: 'Persisted AI state could not be written', retryable: true },
+  E_MONITOR_BAD_PAYLOAD: { status: 422, title: 'Monitor ingestion payload is malformed', retryable: false },
+  E_AWS_BAD_CREDENTIALS: { status: 422, title: 'AWS credential descriptor is malformed', retryable: false },
+  E_GCP_BAD_CREDENTIALS: { status: 422, title: 'GCP credential descriptor is malformed', retryable: false },
+  E_CAPABILITY_UNSUPPORTED: { status: 403, title: 'Connector capability is not supported', retryable: false },
+  E_MQS_BAD_REQUEST: { status: 422, title: 'MQS request is malformed', retryable: false },
+  E_RESOURCE_NOT_FOUND: { status: 404, title: 'MQS resource not found', retryable: false },
+  E_RESOURCE_CONFLICT: { status: 409, title: 'MQS resource already exists', retryable: false },
+  E_INVALID_POLICY: { status: 422, title: 'MQS policy is invalid', retryable: false },
+  E_VIRTUALIZATION_BAD_REQUEST: { status: 422, title: 'Virtualization request is malformed', retryable: false },
+  E_CONNECTOR_KIND_UNKNOWN: { status: 404, title: 'Connector kind is unknown', retryable: false },
+  E_CONNECTOR_CONFLICT: { status: 409, title: 'Connector id is already registered', retryable: false },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };
 

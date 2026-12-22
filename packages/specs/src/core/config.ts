@@ -134,6 +134,11 @@ export interface WorkbenchConfig {
 export interface ExtensionsConfig {
   readonly workbench: boolean;
   readonly ai: boolean;
+  readonly monitor: boolean;
+  readonly aws: boolean;
+  readonly gcp: boolean;
+  readonly mqs: boolean;
+  readonly virtualization: boolean;
 }
 
 /** Frozen, validated startup configuration (the only required field is dataDir). */

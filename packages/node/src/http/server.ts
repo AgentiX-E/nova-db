@@ -39,6 +39,14 @@ import {
   type AiHttpContext,
   type AiPlaneOptions,
 } from '@agentix-e/novadb-extension-ai';
+import { createMonitorGateway, type MonitorHttpContext } from '@agentix-e/novadb-extension-monitor';
+import { createAwsGateway, type AwsHttpContext } from '@agentix-e/novadb-extension-aws';
+import { createGcpGateway, type GcpHttpContext } from '@agentix-e/novadb-extension-gcp';
+import { createMqsGateway, type MqsHttpContext } from '@agentix-e/novadb-extension-mqs';
+import {
+  createVirtualizationGateway,
+  type VirtualizationHttpContext,
+} from '@agentix-e/novadb-virtualization';
 
 const BASE_CAPABILITIES: readonly string[] = [
   'tables',
@@ -465,10 +473,20 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           ...(options.ai === undefined ? {} : { options: options.ai }),
         })
       : null;
+  const monitorGateway = config.extensions.monitor ? createMonitorGateway() : null;
+  const awsGateway = config.extensions.aws ? createAwsGateway() : null;
+  const gcpGateway = config.extensions.gcp ? createGcpGateway() : null;
+  const mqsGateway = config.extensions.mqs ? createMqsGateway() : null;
+  const virtualizationGateway = config.extensions.virtualization ? createVirtualizationGateway() : null;
   const capabilities: readonly string[] = Object.freeze([
     ...BASE_CAPABILITIES,
     ...(workbenchGateway === null ? [] : ['workbench']),
     ...(aiGateway === null ? [] : ['ai']),
+    ...(monitorGateway === null ? [] : ['monitor']),
+    ...(awsGateway === null ? [] : ['aws']),
+    ...(gcpGateway === null ? [] : ['gcp']),
+    ...(mqsGateway === null ? [] : ['mqs']),
+    ...(virtualizationGateway === null ? [] : ['virtualization']),
   ]);
   const pgServer: PgServer | null = config.pg.enabled
     ? createPgServer({ engine, pg: config.pg, capabilities })
@@ -494,6 +512,87 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       add(method, pattern, handler) {
         router.add(method, pattern, async (params, ctx) =>
           (await handler(params, ctx as unknown as AiHttpContext)) as unknown as Reply,
+        );
+      },
+    });
+  }
+  if (monitorGateway !== null) {
+    monitorGateway.register({
+      lsn,
+      add(method, pattern, handler) {
+        router.add(method, pattern, async (params, ctx) =>
+          (await handler(params, ctx as unknown as MonitorHttpContext)) as unknown as Reply,
+        );
+      },
+      commit(table, items, idempotencyKey, ctx) {
+        const exists = engine
+          .listTables(1000, undefined, ctx.tenant)
+          .tables.some((entry) => entry.tableName === table);
+        if (!exists) {
+          engine.createTable(
+            { tableName: table, key: { partitionKey: 'id' }, indexes: [], analyticsPolicy: {} },
+            undefined,
+            ctx.tenant,
+          );
+        }
+        const mutations: BatchMutation[] = items.map((item) => ({
+          op: 'PUT',
+          key: { partitionKey: String(item['id']) },
+          value: item as unknown as JsonValue,
+        }));
+        const idem: IdempotencyContext | undefined =
+          idempotencyKey === undefined
+            ? undefined
+            : {
+                scope: `tenant:${ctx.tenant}`,
+                key: idempotencyKey,
+                digest: createHash('sha256').update(JSON.stringify(items)).digest('hex'),
+              };
+        const outcome = engine.batchWrite(table, { mutations, conditions: [] }, idem, ctx.tenant);
+        return {
+          applied: outcome.applied,
+          duplicate: outcome.duplicate,
+          committed: outcome.result.entriesAdded,
+        };
+      },
+    });
+  }
+  if (awsGateway !== null) {
+    awsGateway.register({
+      lsn,
+      add(method, pattern, handler) {
+        router.add(method, pattern, async (_params, ctx) =>
+          handler(ctx as unknown as AwsHttpContext) as unknown as Reply,
+        );
+      },
+    });
+  }
+  if (gcpGateway !== null) {
+    gcpGateway.register({
+      lsn,
+      add(method, pattern, handler) {
+        router.add(method, pattern, async (_params, ctx) =>
+          handler(ctx as unknown as GcpHttpContext) as unknown as Reply,
+        );
+      },
+    });
+  }
+  if (mqsGateway !== null) {
+    mqsGateway.register({
+      lsn,
+      add(method, pattern, handler) {
+        router.add(method, pattern, async (params, ctx) =>
+          handler(params, ctx as unknown as MqsHttpContext) as unknown as Reply,
+        );
+      },
+    });
+  }
+  if (virtualizationGateway !== null) {
+    virtualizationGateway.register({
+      lsn,
+      add(method, pattern, handler) {
+        router.add(method, pattern, async (_params, ctx) =>
+          handler(ctx as unknown as VirtualizationHttpContext) as unknown as Reply,
         );
       },
     });

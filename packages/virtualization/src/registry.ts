@@ -1,0 +1,132 @@
+import { NovaError } from './errors.ts';
+
+export const VIRTUALIZATION_CAPABILITIES = [
+  'virtualization.connectors',
+  'virtualization.trino',
+  'virtualization.spi',
+  'virtualization.duckdb',
+  'virtualization.federation',
+] as const;
+
+export const BUILTIN_CONNECTOR_KINDS = ['novadb', 'postgres', 'mysql', 'duckdb', 'trino', 'aws-s3', 'gcp-gcs'] as const;
+export type BuiltinConnectorKind = (typeof BUILTIN_CONNECTOR_KINDS)[number];
+
+const THIRD_PARTY_KIND = /^x-[a-z0-9][a-z0-9-]{0,63}$/;
+const CONNECTOR_FIELDS = ['id', 'kind', 'location', 'credentialsRef', 'priority'] as const;
+
+export interface ConnectorRegistration {
+  readonly id: string;
+  readonly kind: string;
+  readonly location: string;
+  readonly credentialsRef: string | null;
+  readonly priority: number;
+}
+
+export interface ConnectorListEntry extends ConnectorRegistration {
+  readonly capabilities: readonly string[];
+}
+
+export interface ConnectorResolution {
+  readonly selected: string;
+  readonly reason: string;
+  readonly candidates: readonly string[];
+}
+
+export interface ConnectorRegistry {
+  register(body: unknown): ConnectorRegistration;
+  list(kind: string | undefined): readonly ConnectorListEntry[];
+  resolve(kind: string): ConnectorResolution;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function requireNonEmpty(value: unknown, label: string): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', `${label} must be a non-empty string`);
+  }
+  return value;
+}
+
+function isValidKind(kind: string): boolean {
+  return (BUILTIN_CONNECTOR_KINDS as readonly string[]).includes(kind) || THIRD_PARTY_KIND.test(kind);
+}
+
+export function connectorCapabilities(kind: string): readonly string[] {
+  if (kind === 'novadb') return Object.freeze(['read']);
+  return Object.freeze(['read', 'write']);
+}
+
+export function parseConnectorRegistration(body: unknown): ConnectorRegistration {
+  if (!isRecord(body)) {
+    throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', 'connector registration must be an object');
+  }
+  for (const field of Object.keys(body)) {
+    if (!(CONNECTOR_FIELDS as readonly string[]).includes(field)) {
+      throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', `connector field ${field} is not declared`, { field });
+    }
+  }
+  const id = requireNonEmpty(body['id'], 'id');
+  const kind = requireNonEmpty(body['kind'], 'kind');
+  if (!isValidKind(kind)) {
+    throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', `kind ${kind} is neither builtin nor an x-* extension kind`);
+  }
+  const location = requireNonEmpty(body['location'], 'location');
+  const credentialsRefRaw = body['credentialsRef'];
+  let credentialsRef: string | null = null;
+  if (credentialsRefRaw !== undefined) {
+    credentialsRef = requireNonEmpty(credentialsRefRaw, 'credentialsRef');
+  }
+  const priorityRaw = body['priority'] === undefined ? 100 : body['priority'];
+  if (typeof priorityRaw !== 'number' || !Number.isInteger(priorityRaw) || priorityRaw < 0 || priorityRaw > 1000) {
+    throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', 'priority must be an integer between 0 and 1000');
+  }
+  return Object.freeze({ id, kind, location, credentialsRef, priority: priorityRaw });
+}
+
+export function createConnectorRegistry(): ConnectorRegistry {
+  const registry = new Map<string, ConnectorRegistration>();
+
+  const sorted = (entries: readonly ConnectorRegistration[]): ConnectorRegistration[] => {
+    return [...entries].sort((left, right) => {
+      if (left.kind !== right.kind) return left.kind < right.kind ? -1 : 1;
+      if (left.priority !== right.priority) return right.priority - left.priority;
+      return left.id < right.id ? -1 : 1;
+    });
+  };
+
+  return {
+    register(body) {
+      const registration = parseConnectorRegistration(body);
+      if (registry.has(registration.id)) {
+        throw new NovaError('E_CONNECTOR_CONFLICT', `connector ${registration.id} is already registered`, {
+          id: registration.id,
+        });
+      }
+      registry.set(registration.id, registration);
+      return registration;
+    },
+    list(kind) {
+      const entries = [...registry.values()].filter((entry) => kind === undefined || entry.kind === kind);
+      return Object.freeze(
+        sorted(entries).map((entry) => Object.freeze({ ...entry, capabilities: connectorCapabilities(entry.kind) })),
+      );
+    },
+    resolve(kind) {
+      const requested = requireNonEmpty(kind, 'kind');
+      const candidates = sorted([...registry.values()].filter((entry) => entry.kind === requested));
+      const selected = candidates[0];
+      if (selected === undefined) {
+        throw new NovaError('E_CONNECTOR_KIND_UNKNOWN', `no connector is registered for kind ${requested}`, {
+          kind: requested,
+        });
+      }
+      return Object.freeze({
+        selected: selected.id,
+        reason: `priority=${selected.priority}`,
+        candidates: Object.freeze(candidates.map((entry) => entry.id)),
+      });
+    },
+  };
+}

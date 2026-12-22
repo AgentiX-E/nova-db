@@ -61,6 +61,11 @@ const documented = {
   'packages/federation': '@agentix-e/novadb-federation',
   'packages/extensions/workbench': '@agentix-e/novadb-extension-workbench',
   'packages/extensions/ai': '@agentix-e/novadb-extension-ai',
+  'packages/extensions/monitor': '@agentix-e/novadb-extension-monitor',
+  'packages/extensions/aws': '@agentix-e/novadb-extension-aws',
+  'packages/extensions/gcp': '@agentix-e/novadb-extension-gcp',
+  'packages/extensions/mqs': '@agentix-e/novadb-extension-mqs',
+  'packages/virtualization': '@agentix-e/novadb-virtualization',
 };
 for (const [dir, name] of Object.entries(documented)) {
   const manifest = `${dir}/package.json`;
@@ -159,11 +164,14 @@ for (const dep of Object.keys(nodePkg.dependencies ?? {})) {
     fail(`node must not depend on chart packages: ${dep}`);
   }
 }
-for (const ext of ['workbench', 'ai']) {
+for (const ext of ['workbench', 'ai', 'monitor', 'aws', 'gcp', 'mqs']) {
   const dep = `@agentix-e/novadb-extension-${ext}`;
   if (nodePkg.dependencies?.[dep] !== 'workspace:*') {
     fail(`node must depend on ${dep} via workspace:* as the composition root`);
   }
+}
+if (nodePkg.dependencies?.['@agentix-e/novadb-virtualization'] !== 'workspace:*') {
+  fail('node must depend on @agentix-e/novadb-virtualization via workspace:* as the composition root');
 }
 const serverSource = existsSync(join(NODE_DIR, 'src', 'http', 'server.ts'))
   ? readFileSync(join(NODE_DIR, 'src', 'http', 'server.ts'), 'utf8')
@@ -279,16 +287,55 @@ if (existsSync(join(AI_DIR, 'package.json'))) {
   }
 }
 
+// 2c. Remaining extension packages (monitor, aws, gcp, mqs) and the
+// virtualization package own their runtime dependency closures and never
+// import the node package or each other.
+const EXTRA_EXTENSION_DIRS = [
+  'packages/extensions/monitor',
+  'packages/extensions/aws',
+  'packages/extensions/gcp',
+  'packages/extensions/mqs',
+  'packages/virtualization',
+];
+for (const dir of EXTRA_EXTENSION_DIRS) {
+  const manifestPath = join(ROOT, dir, 'package.json');
+  if (!existsSync(manifestPath)) {
+    fail(`documented package manifest missing: ${dir}/package.json`);
+    continue;
+  }
+  const pkg = readJson(`${dir}/package.json`);
+  const exportKeys = Object.keys(pkg.exports ?? {});
+  if (JSON.stringify(exportKeys) !== JSON.stringify(['.'])) {
+    fail(`${dir} must expose only the root export, found ${exportKeys.join(',')}`);
+  }
+  const conditions = Object.keys(pkg.exports?.['.'] ?? {}).sort();
+  if (JSON.stringify(conditions) !== JSON.stringify(['development', 'import', 'types'])) {
+    fail(`${dir} root export must expose development, import and types conditions`);
+  }
+  if (pkg.bin !== undefined) {
+    fail(`${dir} must not declare a bin`);
+  }
+  if (Object.keys(pkg.dependencies ?? {}).length !== 0) {
+    fail(`${dir} must declare an empty runtime dependency closure`);
+  }
+  if (pkg.devDependencies?.['@agentix-e/novadb-specs'] !== 'workspace:*') {
+    fail(`${dir} must declare @agentix-e/novadb-specs as a workspace devDependency`);
+  }
+  for (const file of walk(join(ROOT, dir, 'src'))) {
+    for (const specifier of runtimeImports(file)) {
+      if (!specifier.startsWith('.') && !specifier.startsWith('node:')) {
+        fail(`${dir} runtime import must be relative or node builtin: ${file} imports ${specifier}`);
+      }
+      if (specifier.startsWith('@agentix-e/')) {
+        fail(`${dir} must not import a NovaDB package at runtime: ${file} imports ${specifier}`);
+      }
+    }
+  }
+}
+
 // 3. Known placement debt ledger. Every entry must describe a state that
 // still exists; fixing the deviation must delete the entry in the same change.
 const KNOWN_DEVIATIONS = [
-  {
-    id: 'remaining-extension-packages-missing',
-    detail: 'packages/extensions/{monitor,aws,gcp,mqs} and packages/virtualization are not created yet',
-    active: () =>
-      ['monitor', 'aws', 'gcp', 'mqs'].some((name) => !existsSync(join(ROOT, 'packages/extensions', name))) ||
-      !existsSync(join(ROOT, 'packages/virtualization')),
-  },
   {
     id: 'ontology-grounding-missing',
     detail: 'packages/node/src/ontology/grounding is not implemented yet',

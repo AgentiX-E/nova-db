@@ -219,6 +219,30 @@ importers:
         specifier: workspace:*
         version: link:../../specs
 
+  packages/extensions/aws:
+    devDependencies:
+      '@agentix-e/novadb-specs':
+        specifier: workspace:*
+        version: link:../../specs
+
+  packages/extensions/gcp:
+    devDependencies:
+      '@agentix-e/novadb-specs':
+        specifier: workspace:*
+        version: link:../../specs
+
+  packages/extensions/monitor:
+    devDependencies:
+      '@agentix-e/novadb-specs':
+        specifier: workspace:*
+        version: link:../../specs
+
+  packages/extensions/mqs:
+    devDependencies:
+      '@agentix-e/novadb-specs':
+        specifier: workspace:*
+        version: link:../../specs
+
   packages/extensions/workbench:
     dependencies:
       '@agentix-e/db-node':
@@ -260,14 +284,35 @@ importers:
       '@agentix-e/novadb-extension-ai':
         specifier: workspace:*
         version: link:../extensions/ai
+      '@agentix-e/novadb-extension-aws':
+        specifier: workspace:*
+        version: link:../extensions/aws
+      '@agentix-e/novadb-extension-gcp':
+        specifier: workspace:*
+        version: link:../extensions/gcp
+      '@agentix-e/novadb-extension-monitor':
+        specifier: workspace:*
+        version: link:../extensions/monitor
+      '@agentix-e/novadb-extension-mqs':
+        specifier: workspace:*
+        version: link:../extensions/mqs
       '@agentix-e/novadb-extension-workbench':
         specifier: workspace:*
         version: link:../extensions/workbench
       '@agentix-e/novadb-specs':
         specifier: workspace:*
         version: link:../specs
+      '@agentix-e/novadb-virtualization':
+        specifier: workspace:*
+        version: link:../virtualization
 
   packages/specs: {}
+
+  packages/virtualization:
+    devDependencies:
+      '@agentix-e/novadb-specs':
+        specifier: workspace:*
+        version: link:../specs
 
 packages:
 

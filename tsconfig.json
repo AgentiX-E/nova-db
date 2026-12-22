@@ -19,6 +19,21 @@
     },
     {
       "path": "./packages/extensions/ai"
+    },
+    {
+      "path": "./packages/extensions/monitor"
+    },
+    {
+      "path": "./packages/extensions/aws"
+    },
+    {
+      "path": "./packages/extensions/gcp"
+    },
+    {
+      "path": "./packages/extensions/mqs"
+    },
+    {
+      "path": "./packages/virtualization"
     }
   ]
 }

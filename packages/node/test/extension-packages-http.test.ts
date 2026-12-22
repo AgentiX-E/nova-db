@@ -1,0 +1,201 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { parseUserConfig } from '../src/config.ts';
+import { createNovaServer, type NovaServer } from '../src/http/server.ts';
+
+interface TestServer {
+  base: string;
+  server: NovaServer;
+  dir: string;
+  close(): Promise<void>;
+}
+
+interface HttpResult {
+  status: number;
+  json: Record<string, unknown> | null;
+  text: string;
+}
+
+async function start(extensions?: Record<string, boolean>): Promise<TestServer> {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extpkg-'));
+  const config = parseUserConfig({
+    dataDir: dir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+    ...(extensions === undefined ? {} : { extensions }),
+  });
+  const server = createNovaServer(config);
+  const { host, port } = await server.listen();
+  return {
+    base: `http://${host}:${port}`,
+    server,
+    dir,
+    async close(): Promise<void> {
+      await server.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function call(
+  base: string,
+  method: string,
+  path: string,
+  body?: unknown,
+  headers: Record<string, string> = {},
+): Promise<HttpResult> {
+  const init: RequestInit = { method, headers: { ...headers } };
+  if (body !== undefined) {
+    (init.headers as Record<string, string>)['content-type'] = 'application/json';
+    init.body = JSON.stringify(body);
+  }
+  const response = await fetch(`${base}${path}`, init);
+  const text = await response.text();
+  let json: Record<string, unknown> | null = null;
+  if (text.length > 0) {
+    try {
+      json = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      json = null;
+    }
+  }
+  return { status: response.status, json, text };
+}
+
+function capabilitiesOf(result: HttpResult): readonly string[] {
+  const results = result.json?.['results'] as Record<string, unknown>;
+  const capabilities = results['capabilities'];
+  assert.ok(Array.isArray(capabilities));
+  return capabilities as string[];
+}
+
+test('new extension packages expose real HTTP routes when enabled', async () => {
+  const enabled = await start();
+  try {
+    const caps = capabilitiesOf(await call(enabled.base, 'GET', '/capabilities'));
+    for (const name of ['monitor', 'aws', 'gcp', 'mqs', 'virtualization']) {
+      assert.equal(caps.includes(name), true, name);
+    }
+
+    const log = await call(enabled.base, 'POST', '/ingestion/logs', [
+      { timeUnixNano: '1', severityText: 'WARN', body: { stringValue: 'first' } },
+    ], { 'idempotency-key': 'mon-1' });
+    assert.equal(log.status, 200);
+    assert.deepEqual(log.json?.['results'], { table: 'obs_logs', api: 'Logs', accepted: 1 });
+    const replay = await call(enabled.base, 'POST', '/ingestion/logs', [
+      { timeUnixNano: '1', severityText: 'WARN', body: { stringValue: 'first' } },
+    ], { 'idempotency-key': 'mon-1' });
+    assert.equal(replay.status, 200);
+    assert.equal((replay.json?.['checks'] as Record<string, unknown>)['idempotentDuplicate'], true);
+    const stored = await call(enabled.base, 'GET', '/tables/obs_logs/items');
+    assert.equal(stored.status, 200);
+    const rows = (stored.json?.['results'] as { rows: unknown[] }).rows;
+    assert.equal(rows.length, 1);
+    const alarm = await call(enabled.base, 'POST', '/ingestion/alarms', { name: 'cpu', expression: 'cpu > 0.9' });
+    assert.equal(alarm.status, 200);
+    const metrics = await call(enabled.base, 'POST', '/ingestion/metrics', [
+      { name: 'cpu', gauge: { dataPoints: [{ asDouble: 0.5 }] } },
+    ]);
+    assert.equal(metrics.status, 200);
+    const traces = await call(enabled.base, 'POST', '/ingestion/traces', [
+      { traceId: 't', spanId: 's', name: 'GET /' },
+    ]);
+    assert.equal(traces.status, 200);
+    const badIngest = await call(enabled.base, 'POST', '/ingestion/logs', [{ body: 1 }]);
+    assert.equal(badIngest.status, 422);
+    assert.equal(badIngest.json?.['code'], 'E_MONITOR_BAD_PAYLOAD');
+
+    const awsInitial = await call(enabled.base, 'GET', '/admin/aws/credentials');
+    assert.equal(awsInitial.status, 200);
+    assert.equal((awsInitial.json?.['results'] as Record<string, unknown>)['source'], 'default-chain');
+    const awsSecret = await call(enabled.base, 'POST', '/admin/aws/credentials', { accessKeyId: 'fake' });
+    assert.equal(awsSecret.status, 422);
+    assert.equal(awsSecret.json?.['code'], 'E_AWS_BAD_CREDENTIALS');
+    const awsUpdated = await call(enabled.base, 'POST', '/admin/aws/credentials', {
+      provider: 'token-file',
+      expireAfterMs: 60000,
+    });
+    assert.equal((awsUpdated.json?.['results'] as Record<string, unknown>)['source'], 'configured');
+    const gcpSecret = await call(enabled.base, 'POST', '/admin/gcp/credentials', { privateKey: 'fake' });
+    assert.equal(gcpSecret.status, 422);
+    assert.equal(gcpSecret.json?.['code'], 'E_GCP_BAD_CREDENTIALS');
+    const gcpUpdated = await call(enabled.base, 'POST', '/admin/gcp/credentials', { provider: 'metadata' });
+    assert.equal(gcpUpdated.status, 200);
+    assert.equal((gcpUpdated.json?.['results'] as Record<string, unknown>)['provider'], 'metadata');
+
+    const topic = await call(enabled.base, 'POST', '/v1/projects/proj/topics/orders', {});
+    assert.equal(topic.status, 200);
+    assert.deepEqual(topic.json?.['results'], { project: 'proj', topic: 'orders', created: true });
+    const topicAgain = await call(enabled.base, 'POST', '/v1/projects/proj/topics/orders', {});
+    assert.equal((topicAgain.json?.['results'] as Record<string, unknown>)['created'], false);
+    const sub = await call(enabled.base, 'POST', '/v1/projects/proj/subscriptions/sub-1', { topic: 'orders' });
+    assert.equal(sub.status, 200);
+    const subs = await call(enabled.base, 'GET', '/v1/projects/proj/subscriptions');
+    assert.equal((subs.json?.['results'] as { subscriptions: unknown[] }).subscriptions.length, 1);
+    const patch = await call(enabled.base, 'PATCH', '/v1/projects/proj/subscriptions/sub-1', {
+      ackDeadlineSeconds: 45,
+    });
+    assert.equal(patch.status, 200);
+    assert.equal((patch.json?.['results'] as Record<string, unknown>)['ackDeadlineSeconds'], 45);
+    const snapshot = await call(enabled.base, 'POST', '/v1/projects/proj/snapshots/snap-1', {
+      subscription: 'sub-1',
+    });
+    assert.equal(snapshot.status, 200);
+    const policy = await call(enabled.base, 'PUT', '/control/mqs/policies', { maxQueues: 5 });
+    assert.equal((policy.json?.['results'] as Record<string, unknown>)['maxQueues'], 5);
+    const principal = await call(enabled.base, 'POST', '/control/mqs/principals', { principal: 'u:ada' });
+    assert.deepEqual(principal.json?.['results'], { principals: ['u:ada'] });
+    const conflict = await call(enabled.base, 'POST', '/v1/projects/proj/subscriptions/sub-1', { topic: 'orders' });
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.json?.['code'], 'E_RESOURCE_CONFLICT');
+    const deleted = await call(enabled.base, 'DELETE', '/v1/projects/proj/subscriptions/sub-1');
+    assert.deepEqual(deleted.json?.['results'], { removed: true });
+
+    const connector = await call(enabled.base, 'POST', '/control/connectors', {
+      id: 'pg-1',
+      kind: 'postgres',
+      location: 'postgres://db1',
+    });
+    assert.equal(connector.status, 200);
+    const connectorConflict = await call(enabled.base, 'POST', '/control/connectors', {
+      id: 'pg-1',
+      kind: 'postgres',
+      location: 'postgres://db2',
+    });
+    assert.equal(connectorConflict.status, 409);
+    assert.equal(connectorConflict.json?.['code'], 'E_CONNECTOR_CONFLICT');
+    const resolved = await call(enabled.base, 'POST', '/control/connectors/resolve', { kind: 'postgres' });
+    assert.equal((resolved.json?.['results'] as Record<string, unknown>)['selected'], 'pg-1');
+    const missingKind = await call(enabled.base, 'POST', '/control/connectors/resolve', { kind: 'mysql' });
+    assert.equal(missingKind.status, 404);
+    assert.equal(missingKind.json?.['code'], 'E_CONNECTOR_KIND_UNKNOWN');
+  } finally {
+    await enabled.close();
+  }
+});
+
+test('disabling the new extension switches removes their routes and capabilities', async () => {
+  const disabled = await start({ monitor: false, aws: false, gcp: false, mqs: false, virtualization: false });
+  try {
+    const caps = capabilitiesOf(await call(disabled.base, 'GET', '/capabilities'));
+    for (const name of ['monitor', 'aws', 'gcp', 'mqs', 'virtualization']) {
+      assert.equal(caps.includes(name), false, name);
+    }
+    for (const [method, path, body] of [
+      ['POST', '/ingestion/logs', [{ body: 'x' }]],
+      ['GET', '/admin/aws/credentials', undefined],
+      ['GET', '/admin/gcp/credentials', undefined],
+      ['POST', '/v1/projects/proj/topics/orders', {}],
+      ['GET', '/control/connectors', undefined],
+    ] as const) {
+      const response = await call(disabled.base, method, path, body);
+      assert.equal(response.status, 404, `${method} ${path}`);
+      assert.equal(response.json?.['code'], 'E_NOT_FOUND');
+    }
+  } finally {
+    await disabled.close();
+  }
+});

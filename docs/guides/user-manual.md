@@ -784,6 +784,21 @@ and official OpenAI SDK clients are supported only through the OpenAI-compatible
 which refuses unsupported OpenAI fields such as `dimensions`, penalties, `n>1` and
 non-string content parts with `E_AI_BAD_REQUEST`.
 
+### 7.7 Monitor, AWS, GCP, MQS and virtualization extensions
+
+These dependency-free packages are enabled by default and can be switched off individually
+through `extensions.{monitor,aws,gcp,mqs,virtualization}`; a disabled package answers
+`404 E_NOT_FOUND` on its routes and disappears from `/capabilities`.
+
+| Route | Package | Behavior |
+|---|---|---|
+| `POST /ingestion/logs`, `/ingestion/metrics`, `/ingestion/otlp`, `/ingestion/traces`, `/ingestion/alarms` | Monitor | Adapt OTLP-shaped records or arrays into observation items committed through the node engine (tables created on first use); reject query parameters and malformed payloads with `422 E_MONITOR_BAD_PAYLOAD`; idempotent replays report `duplicate` |
+| `GET`/`POST /admin/aws/credentials` | AWS | Describe or update the credentials provider (`default`, `env`, `ini`, `instance-metadata`, `token-file`) and expiry (`1000`–`86400000` ms); embedded `accessKeyId`/`secretAccessKey`/`sessionToken` fail with `422 E_AWS_BAD_CREDENTIALS` |
+| `GET`/`POST /admin/gcp/credentials` | GCP | Describe or update the credentials provider (`default`, `environment`, `service-account`, `metadata`) and expiry; embedded `privateKey`/`clientSecret`/`accessToken` fail with `422 E_GCP_BAD_CREDENTIALS` |
+| `POST /v1/projects/{project}/topics/{topic}`, `POST`/`GET /v1/projects/{project}/subscriptions`, `GET`/`PATCH`/`DELETE /v1/projects/{project}/subscriptions/{id}`, `POST /v1/projects/{project}/snapshots/{name}` | MQS | In-memory topic, subscription, snapshot lifecycle with quota checks, filter/deadline/retention validation and `409`/`404`/`422` catalogued errors |
+| `GET`/`PUT /control/mqs/policies`, `GET`/`POST /control/mqs/principals` | MQS | Per-tenant queue/subscription quotas and principal allow-list management |
+| `GET`/`POST /control/connectors`, `POST /control/connectors/resolve` | Virtualization | List, register and resolve deterministic connectors (built-in kinds and `x-*` third-party kinds) by priority then id |
+
 ## 8. Configuration
 
 Configuration follows a three-level permission model: **frozen** (immutable after startup),
@@ -796,7 +811,7 @@ through the control plane).
 | Embeddings | `embedding.enabled`, `embedding.provider`, `embedding.baseUrl`, `embedding.apiKeyRef`, `embedding.model`, `embedding.dimensions`, `embedding.batchSize`, `embedding.waitTimeMillis`, `embedding.maxPending`, `embedding.priority` | startup | enabled, provider `noop`; batch `64`; wait `50`; max pending `1024`; priority `0` |
 | AI budget, routing and cache | `ai.budget.enabled`, `ai.budget.maxTokensPerTenant`, `ai.budget.maxTokensPerRun`, `ai.budget.promptPerMillionCny`, `ai.budget.completionPerMillionCny`, `ai.budget.embeddingPerMillionCny`, `ai.routing.enabled`, `ai.routing.strongModel`, `ai.routing.weakModel`, `ai.routing.strongReasoningStyle`, `ai.routing.weakReasoningStyle`, `ai.embedding.cache.enabled`, `ai.embedding.cache.scope`, `ai.embedding.cache.maxEntries`, `ai.usage.scope` | startup | budget disabled, caps `0`/`0`, prices `0`; routing disabled, models `null`; cache enabled, scope `tenant`, max entries `1024`; usage scope `tenant` |
 | AI state persistence | `ai.persistence.enabled` | startup | `true`; atomically writes ledger, cache and runtime providers to `ai-state.json` in `dataDir` (mode `0600`) and restores them on restart |
-| Extension switches | `extensions.workbench`, `extensions.ai` | startup | `true`, `true`; disabling a capability removes its routes, static assets, OpenAI facade and `/capabilities` entry (requests answer `404 E_NOT_FOUND`) |
+| Extension switches | `extensions.workbench`, `extensions.ai`, `extensions.monitor`, `extensions.aws`, `extensions.gcp`, `extensions.mqs`, `extensions.virtualization` | startup | all `true`; each value must be a boolean; disabling a capability removes its routes, static assets, OpenAI facade and `/capabilities` entry (requests answer `404 E_NOT_FOUND`) |
 | Ontology learning | `ontology.learning.enabled`, `ontology.learning.minCount`, `ontology.learning.maxWords`, `ontology.learning.minCohesion` | startup | disabled, `1`, `3`, `0.5` |
 | Workbench session | `workbench.link.maxHops`, `workbench.link.channels`, `workbench.transports.offered`, `workbench.transports.accept`, `workbench.transports.require`, `workbench.transports.mode`, `workbench.audit.enabled`, `workbench.actionForwarding` | startup | `16`, `[]`, `["sse","long-poll"]`, `[]`, `["transport.resume"]`, `"strict"`, `false`, `true` |
 | Workbench session persistence | `workbench.persistence.enabled` | startup | `true`; atomically writes link buses and audit chains to `workbench-state.json` in `dataDir` (mode `0600`) and restores them on restart |

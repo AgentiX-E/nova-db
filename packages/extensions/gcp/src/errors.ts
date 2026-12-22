@@ -1,0 +1,55 @@
+import type { ProblemBody } from '@agentix-e/novadb-specs';
+
+interface ErrorSpec {
+  readonly status: number;
+  readonly title: string;
+  readonly retryable: boolean;
+}
+
+const CATALOG: Readonly<Record<string, ErrorSpec>> = {
+  E_GCP_BAD_CREDENTIALS: { status: 422, title: 'GCP credential descriptor is malformed', retryable: false },
+  E_CAPABILITY_UNSUPPORTED: { status: 403, title: 'Connector capability is not supported', retryable: false },
+  E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
+};
+
+const FALLBACK: ErrorSpec = { status: 500, title: 'Internal error', retryable: true };
+
+export type GCPErrorCode = keyof typeof CATALOG & string;
+
+export function isGCPErrorCode(value: string): boolean {
+  return Object.prototype.hasOwnProperty.call(CATALOG, value);
+}
+
+export class NovaError extends Error {
+  readonly code: string;
+  readonly status: number;
+  readonly title: string;
+  readonly retryable: boolean;
+  readonly detail: string | undefined;
+  readonly context: Readonly<Record<string, unknown>> | undefined;
+
+  constructor(code: string, detail?: string, context?: Readonly<Record<string, unknown>>) {
+    const spec = CATALOG[code] ?? FALLBACK;
+    super(detail ?? spec.title);
+    this.name = 'NovaError';
+    this.code = code;
+    this.status = spec.status;
+    this.title = spec.title;
+    this.retryable = spec.retryable;
+    this.detail = detail;
+    this.context = context;
+  }
+
+  toProblem(): ProblemBody {
+    return {
+      type: `urn:novadb:error:${this.code}`,
+      title: this.title,
+      status: this.status,
+      code: this.code,
+      ...(this.detail === undefined ? {} : { detail: this.detail }),
+      retryable: this.retryable,
+      engineWriteDelta: 0,
+      ...(this.context === undefined ? {} : { context: this.context }),
+    };
+  }
+}

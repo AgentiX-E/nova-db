@@ -1,0 +1,282 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import {
+  MONITOR_CAPABILITIES,
+  MONITOR_DESCRIPTOR,
+  MONITOR_TABLES,
+  MONITOR_VIEWS,
+  NovaError,
+  adaptAlarms,
+  adaptLogs,
+  adaptMetrics,
+  adaptTraces,
+  createMonitorGateway,
+  isMonitorCapability,
+  isMonitorErrorCode,
+  normalizeMonitorCapabilities,
+} from '../src/index.ts';
+import type { MonitorHttpContext, MonitorGatewayHost, MonitorHttpReply } from '../src/index.ts';
+
+test('monitor extension manifest declares the documented placement', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as Record<string, unknown>;
+  assert.equal(manifest['name'], '@agentix-e/novadb-extension-monitor');
+  assert.deepEqual(manifest['dependencies'], {});
+  assert.equal(manifest['bin'], undefined);
+  assert.deepEqual(Object.keys(manifest['exports'] as Record<string, unknown>), ['.']);
+});
+
+test('monitor capabilities and descriptor are closed and de-duplicated', () => {
+  assert.deepEqual([...MONITOR_CAPABILITIES], [
+    'monitor.ingest.logs',
+    'monitor.ingest.metrics',
+    'monitor.ingest.otlp',
+    'monitor.ingest.traces',
+    'monitor.ingest.alarms',
+  ]);
+  assert.equal(isMonitorCapability('monitor.ingest.logs'), true);
+  assert.equal(isMonitorCapability('monitor.unknown'), false);
+  assert.deepEqual(
+    normalizeMonitorCapabilities(['monitor.ingest.logs', 'monitor.ingest.alarms', 'monitor.ingest.logs']),
+    ['monitor.ingest.logs', 'monitor.ingest.alarms'],
+  );
+  assert.throws(() => normalizeMonitorCapabilities(['monitor.bad']), NovaError);
+  assert.equal(MONITOR_DESCRIPTOR.slot, 'monitor');
+  assert.equal(MONITOR_DESCRIPTOR.healthCheck, 'PURE_PROBE');
+  assert.equal(MONITOR_DESCRIPTOR.capabilities.length, 5);
+  assert.equal(MONITOR_VIEWS.length, 6);
+  assert.deepEqual(MONITOR_VIEWS.map((view) => view.name), [
+    'obs_logs_sql',
+    'obs_metrics_sql',
+    'obs_spans_sql',
+    'obs_spans_graph',
+    'obs_alarms_sql',
+    'obs_forecasts_sql',
+  ]);
+  assert.equal(MONITOR_TABLES.forecasts, 'obs_forecasts');
+});
+
+test('monitor error catalogue keeps structured problem statuses', () => {
+  assert.equal(isMonitorErrorCode('E_MONITOR_BAD_PAYLOAD'), true);
+  assert.equal(isMonitorErrorCode('E_UNKNOWN'), false);
+  const known = new NovaError('E_MONITOR_BAD_PAYLOAD');
+  const problem = known.toProblem();
+  assert.equal(problem.status, 422);
+  assert.equal(problem.code, 'E_MONITOR_BAD_PAYLOAD');
+  assert.equal(problem.retryable, false);
+  assert.equal(problem.detail, undefined);
+  assert.equal(problem.context, undefined);
+  const detailed = new NovaError('E_NOT_FOUND', 'missing', { table: 'obs_logs' });
+  const withDetails = detailed.toProblem();
+  assert.equal(withDetails.detail, 'missing');
+  assert.deepEqual(withDetails.context, { table: 'obs_logs' });
+  const fallback = new NovaError('E_UNDECLARED', 'unknown code');
+  assert.equal(fallback.status, 500);
+  assert.equal(fallback.retryable, true);
+});
+
+test('adaptLogs maps OTLP resourceLogs and direct record arrays', () => {
+  const nested = adaptLogs({
+    resourceLogs: [
+      {
+        scopeLogs: [
+          {
+            logRecords: [
+              {
+                timeUnixNano: '1700000000000000000',
+                severityText: 'ERROR',
+                body: { stringValue: 'boom' },
+                attributes: [
+                  { key: 'service', value: { stringValue: 'api' } },
+                  { key: 'code', value: { intValue: 7 } },
+                  { key: 'ratio', value: { doubleValue: 0.5 } },
+                  { key: 'cached', value: { boolValue: true } },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(nested.table, 'obs_logs');
+  assert.equal(nested.api, 'Logs');
+  assert.equal(nested.items.length, 1);
+  const first = nested.items[0]!;
+  assert.match(String(first['id']), /^obs_logs:[0-9a-f]{16}-0$/);
+  assert.equal(first['body'], 'boom');
+  assert.equal(first['severity'], 'ERROR');
+  assert.equal(first['timestamp'], '1700000000000000000');
+  assert.deepEqual(first['attributes'], { service: 'api', code: 7, ratio: 0.5, cached: true });
+
+  const direct = adaptLogs([{ body: 'plain' }]);
+  assert.equal(direct.items.length, 1);
+  assert.equal(direct.items[0]!['severity'], 'INFO');
+  assert.equal(direct.items[0]!['timestamp'], '0');
+  assert.deepEqual(direct.items[0]!['attributes'], {});
+
+  assert.throws(() => adaptLogs(null), NovaError);
+  assert.throws(() => adaptLogs({ resourceLogs: 'no' }), NovaError);
+  assert.throws(() => adaptLogs({ resourceLogs: ['no'] }), NovaError);
+  assert.throws(() => adaptLogs({ resourceLogs: [{ scopeLogs: 'no' }] }), NovaError);
+  assert.throws(() => adaptLogs({ resourceLogs: [{ scopeLogs: ['no'] }] }), NovaError);
+  assert.throws(() => adaptLogs({ resourceLogs: [{ scopeLogs: [{ logRecords: 'no' }] }] }), NovaError);
+  assert.throws(() => adaptLogs({ resourceLogs: [{ scopeLogs: [{ logRecords: ['no'] }] }] }), NovaError);
+  assert.throws(() => adaptLogs([{ body: 5 }]), NovaError);
+  assert.throws(() => adaptLogs([{ body: 'x', attributes: 'no' }]), NovaError);
+  assert.throws(() => adaptLogs([{ body: 'x', attributes: [null] }]), NovaError);
+  assert.throws(() => adaptLogs([{ body: 'x', attributes: [{ key: '', value: { stringValue: 'a' } }] }]), NovaError);
+  assert.throws(() => adaptLogs([{ body: 'x', attributes: [{ key: 'k', value: null }] }]), NovaError);
+  assert.throws(() => adaptLogs([{ body: 'x', attributes: [{ key: 'k', value: { intValue: '7' } }] }]), NovaError);
+  assert.throws(() => adaptLogs([{ body: 'x', attributes: [{ key: 'k', value: {} }] }]), NovaError);
+  assert.throws(() => adaptLogs([{ body: 'x', severityText: 4 }]), NovaError);
+});
+
+test('adaptMetrics maps sum/gauge data points and rejects malformed points', () => {
+  const sum = adaptMetrics({
+    resourceMetrics: [
+      {
+        scopeMetrics: [
+          {
+            metrics: [
+              {
+                name: 'cpu.usage',
+                sum: {
+                  dataPoints: [
+                    {
+                      timeUnixNano: '10',
+                      asDouble: 0.75,
+                      attributes: [{ key: 'host', value: { stringValue: 'a' } }],
+                    },
+                  ],
+                },
+              },
+              { name: 'requests', gauge: { dataPoints: [{ asInt: 12 }] } },
+              { name: 'bytes', gauge: { dataPoints: [{ asInt: '42' }] } },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(sum.items.length, 3);
+  assert.equal(sum.items[0]!['value'], 0.75);
+  assert.equal(sum.items[0]!['timestamp'], '10');
+  assert.deepEqual(sum.items[0]!['attributes'], { host: 'a' });
+  assert.equal(sum.items[1]!['value'], 12);
+  assert.equal(sum.items[2]!['value'], 42);
+
+  assert.throws(() => adaptMetrics([{ name: '' }]), NovaError);
+  assert.throws(() => adaptMetrics([{ name: 'x' }]), NovaError);
+  assert.throws(() => adaptMetrics([{ name: 'x', sum: { dataPoints: [] } }]), NovaError);
+  assert.throws(() => adaptMetrics([{ name: 'x', sum: { dataPoints: [{ asInt: 'nope' }] } }]), NovaError);
+  assert.throws(() => adaptMetrics([{ name: 'x', sum: { dataPoints: [{ asInt: true }] } }]), NovaError);
+  assert.throws(() => adaptMetrics([{ name: 'x', sum: { dataPoints: ['no'] } }]), NovaError);
+});
+
+test('adaptTraces maps spans and adaptAlarms validates alarm definitions', () => {
+  const traces = adaptTraces({
+    resourceSpans: [
+      {
+        scopeSpans: [
+          {
+            spans: [
+              {
+                traceId: 'tr-1',
+                spanId: 'sp-1',
+                name: 'GET /orders',
+                startTimeUnixNano: '1',
+                endTimeUnixNano: '2',
+                attributes: [{ key: 'http.method', value: { stringValue: 'GET' } }],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(traces.table, 'obs_spans');
+  assert.equal(traces.items[0]!['traceId'], 'tr-1');
+  assert.equal(traces.items[0]!['start'], '1');
+  assert.equal(traces.items[0]!['end'], '2');
+  const directTraces = adaptTraces([{ traceId: 't', spanId: 's', name: 'n' }]);
+  assert.equal(directTraces.items[0]!['start'], '0');
+  assert.throws(() => adaptTraces([{ spanId: 's', name: 'n' }]), NovaError);
+  assert.throws(() => adaptTraces([{ traceId: 't', name: 'n' }]), NovaError);
+  assert.throws(() => adaptTraces([{ traceId: 't', spanId: 's' }]), NovaError);
+
+  const alarms = adaptAlarms({ name: 'high_cpu', expression: 'cpu > 0.9' });
+  assert.equal(alarms.table, 'obs_alarms');
+  assert.equal(alarms.items[0]!['forSeconds'], 0);
+  assert.equal(alarms.items[0]!['severity'], 'warning');
+  const explicit = adaptAlarms({ name: 'high_cpu', expression: 'cpu > 0.9', forSeconds: 60, severity: 'critical' });
+  assert.equal(explicit.items[0]!['forSeconds'], 60);
+  assert.equal(explicit.items[0]!['severity'], 'critical');
+  assert.throws(() => adaptAlarms(null), NovaError);
+  assert.throws(() => adaptAlarms({ expression: 'x' }), NovaError);
+  assert.throws(() => adaptAlarms({ name: 'a' }), NovaError);
+  assert.throws(() => adaptAlarms({ name: 'a', expression: 'x', forSeconds: -1 }), NovaError);
+  assert.throws(() => adaptAlarms({ name: 'a', expression: 'x', forSeconds: '60' }), NovaError);
+  assert.throws(() => adaptAlarms({ name: 'a', expression: 'x', severity: '' }), NovaError);
+});
+
+test('monitor gateway registers five ingestion endpoints and forwards commits', () => {
+  const gateway = createMonitorGateway();
+  assert.equal(gateway.capability, 'monitor');
+  assert.equal(gateway.capabilities.length, 5);
+  assert.equal(gateway.views.length, 6);
+  const routes = new Map<string, (params: Record<string, string>, ctx: MonitorHttpContext) => MonitorHttpReply>();
+  const commits: Array<{ table: string; count: number; key: string | undefined }> = [];
+  const host: MonitorGatewayHost = {
+    lsn: () => 42,
+    add(method, pattern, handler) {
+      routes.set(`${method} ${pattern}`, handler);
+    },
+    commit(table, items, idempotencyKey) {
+      commits.push({ table, count: items.length, key: idempotencyKey });
+      return { applied: 42, duplicate: commits.length === 5, committed: items.length };
+    },
+  };
+  gateway.register(host);
+  assert.deepEqual([...routes.keys()], [
+    'POST /ingestion/logs',
+    'POST /ingestion/metrics',
+    'POST /ingestion/otlp',
+    'POST /ingestion/traces',
+    'POST /ingestion/alarms',
+  ]);
+
+  const ctx = (body: unknown): MonitorHttpContext => ({
+    tenant: 'acme',
+    principal: 'u:ada',
+    body,
+    url: new URL('http://localhost/ingestion/logs'),
+    idempotencyKey: 'key-1',
+  });
+  const logs = routes.get('POST /ingestion/logs')!({}, ctx([{ body: 'hello' }]));
+  assert.equal(logs.status, 200);
+  assert.deepEqual(logs.results, { table: 'obs_logs', api: 'Logs', accepted: 1 });
+  assert.equal(logs.duplicate, undefined);
+  routes.get('POST /ingestion/metrics')!({}, ctx([{ name: 'm', gauge: { dataPoints: [{ asDouble: 1 }] } }]));
+  routes.get('POST /ingestion/otlp')!({}, ctx([{ traceId: 't', spanId: 's', name: 'n' }]));
+  routes.get('POST /ingestion/traces')!({}, ctx([{ traceId: 't', spanId: 's', name: 'n' }]));
+  const alarms = routes.get('POST /ingestion/alarms')!({}, ctx({ name: 'a', expression: 'x' }));
+  assert.equal(alarms.duplicate, true);
+  assert.deepEqual(commits.map((entry) => entry.table), [
+    'obs_logs',
+    'obs_metrics',
+    'obs_spans',
+    'obs_spans',
+    'obs_alarms',
+  ]);
+  assert.equal(commits[0]!.key, 'key-1');
+
+  const badUrl: MonitorHttpContext = {
+    tenant: 'acme',
+    principal: 'u:ada',
+    body: [{ body: 'x' }],
+    url: new URL('http://localhost/ingestion/logs?extra=1'),
+    idempotencyKey: undefined,
+  };
+  assert.throws(() => routes.get('POST /ingestion/logs')!({}, badUrl), NovaError);
+});
