@@ -82,6 +82,7 @@ const NUMERIC_ATTRIBUTE_BOUNDS: Readonly<Record<string, readonly [number, number
   ReceiveMessageWaitTimeSeconds: [0, 20],
 });
 const DEDUP_WINDOW_MS = 5 * 60 * 1000;
+const LONG_POLL_INTERVAL_MS = 25;
 const PURGE_COOLDOWN_MS = 60 * 1000;
 const LABEL_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
 const ACCOUNT_ID_PATTERN = /^\d{12}$/;
@@ -559,6 +560,16 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
     };
   };
 
+  const resolveWaitSeconds = (
+    queue: MqsQueueState,
+    params: Readonly<Record<string, unknown>>,
+  ): number => {
+    const explicit = optionalInteger(params, 'WaitTimeSeconds', 0, 20);
+    if (explicit !== undefined) return explicit;
+    const attribute = Number(queue.attributes.get('ReceiveMessageWaitTimeSeconds'));
+    return Number.isFinite(attribute) ? attribute : 0;
+  };
+
   const receive = (
     queue: MqsQueueState,
     sub: MqsSubscriptionState,
@@ -566,7 +577,6 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
     timestamp: number,
   ): unknown[] => {
     const maxMessages = optionalInteger(params, 'MaxNumberOfMessages', 1, 10) ?? 1;
-    optionalInteger(params, 'WaitTimeSeconds', 0, 20);
     const overrideVisibility = optionalInteger(params, 'VisibilityTimeout', 0, 43200);
     const visibility = overrideVisibility ?? Number(queue.attributes.get('VisibilityTimeout'));
     const selected = store.visibleFor(queue, sub, timestamp).slice(0, maxMessages);
@@ -593,6 +603,31 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
           : { MD5OfMessageAttributes: message.md5MessageAttributes }),
       };
     });
+  };
+
+  const waitForMessages = async (
+    tenant: string,
+    name: string,
+    params: Readonly<Record<string, unknown>>,
+    waitSeconds: number,
+  ): Promise<{ readonly Messages: unknown[] }> => {
+    const startedAt = Date.now();
+    const deadline = startedAt + waitSeconds * 1000;
+    for (;;) {
+      const queue = requireQueue(tenant, name);
+      const timestamp = now();
+      pruneExpired(queue, timestamp);
+      const messages = receive(queue, store.defaultSubscription(queue), params, timestamp);
+      if (messages.length > 0) {
+        store.save();
+        return { Messages: messages };
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return { Messages: [] };
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, Math.min(LONG_POLL_INTERVAL_MS, remaining));
+      });
+    }
   };
 
   const locateHandle = (queue: MqsQueueState, rawHandle: unknown): MqsLeaseHit => {
@@ -807,10 +842,14 @@ export function createSqsPlane(options: SqsPlaneOptions = {}): SqsPlane {
       }
       case 'ReceiveMessage': {
         const queue = authorizeSubscription(tenant, principal, 'mqs.subscription:receive', params['QueueUrl']);
+        const waitSeconds = resolveWaitSeconds(queue, params);
         pruneExpired(queue, timestamp);
         const messages = receive(queue, store.defaultSubscription(queue), params, timestamp);
-        store.save();
-        return { Messages: messages };
+        if (messages.length > 0 || waitSeconds === 0) {
+          store.save();
+          return { Messages: messages };
+        }
+        return waitForMessages(tenant, queue.name, params, waitSeconds);
       }
       case 'DeleteMessage': {
         const queue = authorizeSubscription(tenant, principal, 'mqs.subscription:ack', params['QueueUrl']);

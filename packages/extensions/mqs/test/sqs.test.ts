@@ -5,6 +5,7 @@ import {
   SqsActionError,
   SqsWireError,
   createMqsGateway,
+  createMqsStore,
   createSqsPlane,
   encodeJsonError,
   encodeJsonReply,
@@ -15,8 +16,8 @@ import {
   readHeader,
   validateQueueName,
 } from '../src/index.ts';
-import { testGatewayOptions } from './authz-harness.ts';
-import type { MqsGatewayHost, MqsHttpContext, MqsHttpReply } from '../src/index.ts';
+import { mountMqsGateway, testGatewayOptions } from './authz-harness.ts';
+import type { MqsHttpContext, MqsHttpReply } from '../src/index.ts';
 
 function expectSqsError(fn: () => unknown, code: string): SqsActionError {
   try {
@@ -1091,14 +1092,7 @@ test('retention, purge cooldown and attribute snapshots prune the log', () => {
 test('mqs gateway exposes the SQS protocol route with wire replies', () => {
   const gateway = createMqsGateway(undefined, undefined, testGatewayOptions());
   assert.equal(gateway.capability, 'mqs');
-  const routes = new Map<string, (params: Record<string, string>, ctx: MqsHttpContext) => MqsHttpReply>();
-  const host: MqsGatewayHost = {
-    lsn: () => 23,
-    add(method, pattern, handler) {
-      routes.set(`${method} ${pattern}`, handler);
-    },
-  };
-  gateway.register(host);
+  const routes = mountMqsGateway(gateway, 23);
   assert.equal(routes.size, 23);
   const root = routes.get('POST /')!;
 
@@ -1176,13 +1170,7 @@ test('mqs gateway exposes the SQS protocol route with wire replies', () => {
     },
     testGatewayOptions(),
   );
-  const brokenRoutes = new Map<string, (params: Record<string, string>, ctx: MqsHttpContext) => MqsHttpReply>();
-  brokenSqs.register({
-    lsn: () => 1,
-    add(method, pattern, handler) {
-      brokenRoutes.set(`${method} ${pattern}`, handler);
-    },
-  });
+  const brokenRoutes = mountMqsGateway(brokenSqs, 1);
   const broken = brokenRoutes.get('POST /')!({}, {
     tenant: 'acme',
     body: { Action: 'ListQueues' },
@@ -1201,13 +1189,7 @@ test('mqs gateway exposes the SQS protocol route with wire replies', () => {
     },
     testGatewayOptions(),
   );
-  const valueRoutes = new Map<string, (params: Record<string, string>, ctx: MqsHttpContext) => MqsHttpReply>();
-  thrownValue.register({
-    lsn: () => 1,
-    add(method, pattern, handler) {
-      valueRoutes.set(`${method} ${pattern}`, handler);
-    },
-  });
+  const valueRoutes = mountMqsGateway(thrownValue, 1);
   const nonError = valueRoutes.get('POST /')!({}, {
     tenant: 'acme',
     body: { QueueName: 'q' },
@@ -1225,19 +1207,67 @@ test('mqs gateway exposes the SQS protocol route with wire replies', () => {
     },
     testGatewayOptions(),
   );
-  const wireRoutes = new Map<string, (params: Record<string, string>, ctx: MqsHttpContext) => MqsHttpReply>();
-  wireThrown.register({
-    lsn: () => 1,
-    add(method, pattern, handler) {
-      wireRoutes.set(`${method} ${pattern}`, handler);
-    },
-  });
+  const wireRoutes = mountMqsGateway(wireThrown, 1);
   const wireFailure = wireRoutes.get('POST /')!({}, {
     tenant: 'acme',
     body: { Action: 'ListQueues' },
   });
   assert.equal(wireFailure.status, 429);
   assert.ok(wireFailure.raw?.body.includes('<Code>ThrottlingException</Code>'));
+});
+
+test('receive long-polls until a message arrives or the wait elapses', async () => {
+  const { plane } = makePlane();
+  plane.dispatch('acme', 'host', 'CreateQueue', { QueueName: 'orders' });
+  assert.deepEqual(plane.dispatch('acme', 'host', 'ReceiveMessage', { QueueUrl: 'orders' }), { Messages: [] });
+
+  plane.dispatch('acme', 'host', 'SetQueueAttributes', {
+    QueueUrl: 'orders',
+    Attributes: { ReceiveMessageWaitTimeSeconds: '2' },
+  });
+  assert.deepEqual(
+    plane.dispatch('acme', 'host', 'ReceiveMessage', { QueueUrl: 'orders', WaitTimeSeconds: 0 }),
+    { Messages: [] },
+  );
+
+  const started = Date.now();
+  const pending = plane.dispatch('acme', 'host', 'ReceiveMessage', { QueueUrl: 'orders' }) as Promise<{
+    Messages: Record<string, unknown>[];
+  }>;
+  assert.equal(pending instanceof Promise, true);
+  setTimeout(() => {
+    plane.dispatch('acme', 'host', 'SendMessage', { QueueUrl: 'orders', MessageBody: 'late' });
+  }, 60);
+  const delivered = await pending;
+  const elapsed = Date.now() - started;
+  assert.equal(delivered.Messages.length, 1);
+  assert.equal(delivered.Messages[0]?.['Body'], 'late');
+  assert.equal(elapsed >= 30 && elapsed < 3000, true);
+  assert.deepEqual(
+    plane.dispatch('acme', 'host', 'GetQueueAttributes', {
+      QueueUrl: 'orders',
+      AttributeNames: ['ApproximateNumberOfMessages'],
+    }),
+    { Attributes: { ApproximateNumberOfMessages: '0' } },
+  );
+
+  const timeoutStarted = Date.now();
+  const timedOut = (await plane.dispatch('acme', 'host', 'ReceiveMessage', {
+    QueueUrl: 'orders',
+    WaitTimeSeconds: 1,
+  })) as { Messages: unknown[] };
+  const timeoutElapsed = Date.now() - timeoutStarted;
+  assert.deepEqual(timedOut, { Messages: [] });
+  assert.equal(timeoutElapsed >= 900 && timeoutElapsed < 3000, true);
+
+  const store = createMqsStore({ now: () => 5000 });
+  const legacyPlane = createSqsPlane({ store, now: () => 5000 });
+  legacyPlane.dispatch('acme', 'host', 'CreateQueue', { QueueName: 'legacy' });
+  store.queues('acme', 'default').get('legacy')!.attributes.delete('ReceiveMessageWaitTimeSeconds');
+  assert.deepEqual(
+    legacyPlane.dispatch('acme', 'host', 'ReceiveMessage', { QueueUrl: 'legacy' }),
+    { Messages: [] },
+  );
 });
 
 test('queue permissions project a policy and enforce documented limits', () => {

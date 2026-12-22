@@ -1095,6 +1095,56 @@ document faces over committed ontology records, with an `ontology` startup block
   upload, cross-account IAM evaluation, true `WaitTimeSeconds` long polling, WAL/CDC
   integration and the `/mqs/*` `dataPlaneOperation` mapping remain open.
 
+## D-N8x corrections (MQS forward decision paging, true SQS long polling and per-topic Kafka Metadata errors)
+
+- **Modules.** `packages/extensions/mqs/src/governance.ts` extends `MqsDecisionsQuery` and
+  `MqsDecisionPage` with `after`, `after` and `nextAfter`, and implements forward/range
+  paging over the decision chain. `gateway.ts` parses `after` through `decisionPageNumber`
+  and returns `page: {limit, before, after, hasMore, nextBefore, nextAfter}`; its SQS root
+  route stays synchronous when `dispatch` returns a value and returns a promise only when
+  a long poll is pending, while `MqsGatewayHost` accepts either return shape and the node
+  composition root awaits it in `packages/node/src/http/server.ts`. `sqs.ts` resolves the
+  wait from `WaitTimeSeconds` or the queue's `ReceiveMessageWaitTimeSeconds` and awaits
+  visible messages in 25 ms steps with a monotonic deadline. `kafka.ts` emits per-topic
+  Metadata error codes for explicit topic requests while keeping the filtered `-1`
+  listing.
+- **Behavior.** `after` must be a non-negative integer (`0` includes the first entry);
+  `after` pages select `seq > after` (intersected with `seq < before` when both cursors
+  are supplied) and return the earliest `limit` entries in ascending order with
+  `nextAfter` set to the last returned `seq` while more remain; `after >= before`,
+  negative or fractional values, limits outside 1-100 and non-integer limits answer
+  `422 E_MQS_BAD_REQUEST`. Short polls and immediate hits return synchronously; pending
+  long polls wait until a message becomes visible or the deadline passes and return
+  `{Messages: []}` on timeout; explicit `WaitTimeSeconds: 0` overrides a non-zero queue
+  attribute, and a queue attribute absent from legacy state is treated as `0`. Kafka
+  Metadata evaluates existence before authorization for explicit topics: missing topics
+  answer `3` with zero partitions, unauthorized existing topics answer `29` with zero
+  partitions, authorized topics answer `0` with one partition replica, and the `-1`
+  listing still omits unauthorized queues.
+- **Defects found while implementing.** A queue state missing
+  `ReceiveMessageWaitTimeSeconds` produced a `NaN` wait deadline that would have spun the
+  long-poll loop without sleeping; the resolver now falls back to `0`. The first gateway
+  design made every `POST /` reply asynchronous, which broke synchronous host adapters;
+  the route now returns a plain reply for immediate results and a promise only for
+  pending long polls, and the node host awaits both shapes.
+- **Evidence.** `packages/extensions/mqs/test/governance.test.ts` extends the decision
+  page test with forward, exhausted, range and validation cases plus gateway
+  `after` page/error assertions; `packages/extensions/mqs/test/sqs.test.ts` gains a
+  long-poll test covering queue-attribute wait, explicit zero override, delayed message
+  delivery, timeout and legacy missing-attribute fallback; `kafka.test.ts` and
+  `packages/node/test/mqs-kafka-wire.test.ts` assert per-topic Metadata error codes before
+  and after binding; `packages/node/test/mqs-governance-http.test.ts` walks forward pages
+  over real HTTP and rejects `after=-1`; `packages/node/test/mqs-sqs-http.test.ts`
+  exercises a real official `@aws-sdk/client-sqs@3.1195.0` long poll over HTTP. Verified
+  by 541 real tests, 114 source files at or above 95 percent in all four dimensions (99 at
+  100 percent; `governance.ts` branches 99.71 percent, `kafka.ts` branches 99.55 percent,
+  `server.ts` branches 99.48 percent), lint clean across 227 modules, the layout gate
+  (11 documented packages, 0 known deviations) and the documentation gate. Cost is CNY 0.
+- **Honest gaps.** Queue WAL integration and CDC, cross-account IAM evaluation,
+  `SetQueueAttributes` policy upload, the design-document queue URL shape, the `/mqs/*`
+  `dataPlaneOperation` mapping and Kafka v2 record batches/compression/transactions/
+  idempotent producers/consumer groups/multiple partitions remain open.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -1144,9 +1194,10 @@ document faces over committed ontology records, with an `ontology` startup block
    permissions (`AddPermission`/`RemovePermission`, the `Policy` attribute and Query
    permission parameter mapping) by D-N8t, the Kafka non-flexible binary wire with
    TLS 1.3 mTLS and SASL PLAIN by D-N8u, and the MQS governance plane with per-request
-   authorization on Pub/Sub, SQS and Kafka by D-N8v and D-N8w (`SetQueueAttributes`
-   policy upload, cross-account IAM evaluation, long polling, queue URL alignment, WAL
-   integration/CDC and Kafka control-plane/record-batch breadth remain open).
+   authorization on Pub/Sub, SQS and Kafka by D-N8v and D-N8w, the long-polling SQS
+   receive and per-topic Metadata error codes by D-N8x (`SetQueueAttributes`
+   policy upload, cross-account IAM evaluation, queue URL alignment, WAL
+   integration/CDC and Kafka record-batch breadth remain open).
 
 ## Rules for future iterations
 

@@ -545,7 +545,8 @@ node HTTP composition root only when their capability switch is enabled:
   shares that same store; since D-N8v a governance plane (resources, bindings, policies,
   super admins, decision chain) gates every Pub/Sub, SQS and Kafka request (section 3.13),
   extended since D-N8w with real combining-algorithm evaluation, cursor-paginated decision
-  pages and Metadata/ListOffsets/CreateTopics authorization.
+  pages and Metadata/ListOffsets/CreateTopics authorization, and since D-N8x with forward
+  decision paging, true SQS long polling and per-topic Kafka Metadata error codes.
 - **DVS / Virtualization (`packages/extensions/dvs`, `@agentix-e/novadb-extension-dvs`).**
   Provides a deterministic connector registry accepting the built-in kinds
   (`novadb`, `postgres`, `mysql`, `duckdb`, `trino`, `aws-s3`, `gcp-gcs`) and `x-*`
@@ -627,7 +628,7 @@ and the condition-language authorization layer are not yet emitted; snapshots ar
 committed ontology records only, so catalog/binding/vocabulary commit artifacts, ABox
 generation from table rows and `ontology.mapping.sync` scanning remain open.
 
-### 3.13 MQS shared queue store, subscriptions, SQS protocol surface, Kafka binary wire and governance plane (D-N8q, D-N8r, D-N8u, D-N8v, D-N8w)
+### 3.13 MQS shared queue store, subscriptions, SQS protocol surface, Kafka binary wire and governance plane (D-N8q, D-N8r, D-N8u, D-N8v, D-N8w, D-N8x)
 
 `packages/extensions/mqs/src/wire.ts` encodes and decodes the two AWS SQS wire protocols
 and `sqs.ts` owns the queue plane; the MQS gateway registers a single `POST /` route that
@@ -661,7 +662,12 @@ expiry gate visibility and pruning; purge clears the log and dedup table behind 
 second cooldown (`PurgeQueueInProgress`). FIFO queues (name suffix `.fifo` or
 `FifoQueue=true`) require `MessageGroupId`, deduplicate within a five minute window by an
 explicit `MessageDeduplicationId` or the body hash when content-based deduplication is
-enabled, and return 20-digit sequence numbers. Message and system attributes validate
+enabled, and return 20-digit sequence numbers. Since D-N8x `ReceiveMessage` honors
+`WaitTimeSeconds` (0-20, overriding the queue's `ReceiveMessageWaitTimeSeconds`; explicit
+`0` forces a short poll) as a real long poll: when no message is visible the pending call
+awaits in 25 ms steps without blocking the event loop until a message is committed or the
+deadline expires and answers `{Messages: []}` on timeout, while immediate results stay
+synchronous and legacy state missing the wait attribute falls back to `0`. Message and system attributes validate
 `DataType` (`String`, `Number`, `Binary` with an optional `.custom` suffix) and report
 MD5 digests of body, attributes and system attributes; batches hold at most ten entries
 with distinct ids and report per-entry `Successful`/`Failed` results. Every rejection
@@ -716,8 +722,10 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
   body) capped at 16 MiB; malformed lengths or framing close the socket. The advertised
   ApiVersions table holds eight keys: Produce 0-2, Fetch 0-2, ListOffsets 0-1, Metadata
   0-1, SaslHandshake 0, ApiVersions 0, CreateTopics 0 and SaslAuthenticate 0; unsupported
-  versions answer error code 35. Metadata reports broker/controller/partition data and
-  code 3 for unknown topics; CreateTopics validates SQS queue names (code 42 when invalid),
+  versions answer error code 35. Metadata reports broker/controller/partition data:
+  explicit topics answer per-topic error codes (`0` authorized, `3` missing, `29` existing
+  but unauthorized with zero partitions), while the `-1` listing returns only authorized
+  queues sorted by name; CreateTopics validates SQS queue names (code 42 when invalid),
   marks `.fifo` queues and persists new queues; Produce decodes magic-1 message sets with
   CRC32 validation, appends records to the shared queue log using the record timestamp as
   `sentAtMs` (zero falls back to server time), returns base offsets and persists; Fetch
@@ -766,9 +774,13 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
   digest}` to the chain (`prevDigest` starts at `sha256:genesis`, `digest` is the
   canonical JSON digest from `@agentix-e/db-node/audit`); `GET /control/mqs/decisions`
   replays the chain (`?replay=1` adds `replayValid`) and pages backwards with `limit`
-  (1-100, default 20) and the `before` sequence cursor, returning ascending `entries`
-  plus `page: {limit, before, hasMore, nextBefore}` (malformed values answer
-  `422 E_MQS_BAD_REQUEST`). The fourteen governance routes
+  (1-100, default 20) and the `before` and `after` sequence cursors, returning ascending
+  `entries` plus `page: {limit, before, after, hasMore, nextBefore, nextAfter}` (malformed
+  values answer `422 E_MQS_BAD_REQUEST`). `before` selects entries with `seq < before` and
+  returns the newest `limit` matches; `after` (non-negative; `0` starts at the first
+  entry) selects `seq > after` and returns the earliest `limit` matches with `nextAfter`
+  set to the last returned `seq` while more remain; supplying both bounds the range to
+  `(after, before)` and `after >= before` is rejected. The fourteen governance routes
   (`/control/mqs/quotas`, `/policies`, `/principals`, `/resources[/:id]`, `/bindings`,
   `/decisions`, `/validate`, `/summary`) require a log-materialized super admin
   (`403 E_SUPERADMIN_REQUIRED` otherwise). Data-plane calls are authorized per request:
@@ -778,9 +790,10 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
   default subscription) and answer `403 AccessDenied` in both wire encodings, while
   `ListQueues` filters by per-queue `describe`; Kafka Produce checks `mqs.queue:send`,
   Fetch checks `mqs.subscription:receive`, ListOffsets checks `mqs.queue:describe`,
-  CreateTopics checks `mqs.queue:create` and Metadata filters requested and listed topics
-  by `mqs.queue:describe` (omitting unauthorized topics), with denials answering broker
-  error code 29. The extension owns the vocabulary constants and a `MqsAuthzPrimitives` port; the node
+  CreateTopics checks `mqs.queue:create` and Metadata checks explicit topics by
+  `mqs.queue:describe` (answering code 29 for unauthorized existing topics and code 3 for
+  missing ones, while the `-1` listing still omits unauthorized queues), with denials
+  answering broker error code 29. The extension owns the vocabulary constants and a `MqsAuthzPrimitives` port; the node
   composition root implements that port in `packages/node/src/mqs-authz.ts` over the
   installed `@agentix-e/db-node@3.0.0` `auth`/`audit` modules, so the extension keeps an
   empty runtime dependency closure. `createMqsGateway` requires the authorization port
@@ -789,16 +802,13 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
   `DeleteQueue`/`DeleteSubscription` unregister them.
 
 Honest limits: the queue plane is not integrated with the commit-chain WAL and has no CDC
-yet; `WaitTimeSeconds` is validated but receives do not long-poll; the root route and
-`/mqs/*` queue URLs have no `dataPlaneOperation` mapping and the returned queue URL shape
-still differs from the design-document address form; queue permission statements are
-recorded and projected as policy documents but cross-account IAM evaluation and
-`SetQueueAttributes` policy upload remain future work; `decisions` audit pages start from
-the tail with a `before` cursor (no forward `after` cursor); Kafka Metadata omits
-unauthorized topics instead of returning a per-topic error, and the listener supports
-only single-record magic-1 message sets (no compressed or v2 record batches,
-transactions, idempotent producers or consumer groups) and maps one logical partition
-per queue.
+yet; the root route and `/mqs/*` queue URLs have no `dataPlaneOperation` mapping and the
+returned queue URL shape still differs from the design-document address form; queue
+permission statements are recorded and projected as policy documents but cross-account
+IAM evaluation and `SetQueueAttributes` policy upload remain future work; and the Kafka
+listener supports only single-record magic-1 message sets (no compressed or v2 record
+batches, transactions, idempotent producers or consumer groups) and maps one logical
+partition per queue.
 
 ## 4. Data model
 

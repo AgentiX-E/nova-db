@@ -17,6 +17,11 @@ import {
   type TenancyBinding,
 } from '@agentix-e/db-node/auth';
 import { canonicalJson, chainDigest } from '@agentix-e/db-node/audit';
+import type {
+  MqsGateway,
+  MqsHttpContext,
+  MqsHttpReply,
+} from '../src/index.ts';
 import {
   MQS_QUEUE_ATTRIBUTES,
   MQS_QUEUE_OPERATIONS,
@@ -137,4 +142,29 @@ export function testGatewayOptions(extra: { readonly now?: () => number; readonl
   readonly statePath?: string;
 } {
   return { authorization: testAuthzPrimitives(), ...extra };
+}
+
+/**
+ * Mount a gateway on a synchronous host for route-level tests. Long-polling
+ * SQS receives return a Promise; synchronous tests assert that those paths
+ * are exercised through dedicated asynchronous tests instead.
+ */
+export function mountMqsGateway(
+  gateway: MqsGateway,
+  lsn = 1,
+): Map<string, (params: Record<string, string>, ctx: MqsHttpContext) => MqsHttpReply> {
+  const routes = new Map<string, (params: Record<string, string>, ctx: MqsHttpContext) => MqsHttpReply>();
+  gateway.register({
+    lsn: () => lsn,
+    add(method, pattern, handler) {
+      routes.set(`${method} ${pattern}`, (params, ctx) => {
+        const result = handler(params, ctx);
+        if (result instanceof Promise) {
+          throw new Error('async MQS route invoked through the synchronous test host');
+        }
+        return result;
+      });
+    },
+  });
+  return routes;
 }

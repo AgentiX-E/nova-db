@@ -1147,7 +1147,10 @@ test('kafka metadata, offsets and topic creation enforce governance checks', asy
     const { client, socket } = await connectPlain(port);
 
     const hiddenExplicit = parseMetadata(await client.request(3, 1, metadataBody(['orders'])), 1);
-    assert.deepEqual(hiddenExplicit.topics, []);
+    assert.deepEqual(
+      hiddenExplicit.topics.map((topic) => [topic.name, topic.errorCode, topic.partitions.length]),
+      [['orders', 29, 0]],
+    );
     const hiddenAll = parseMetadata(await client.request(3, 1, metadataBody(null)), 1);
     assert.deepEqual(hiddenAll.topics, []);
 
@@ -1191,7 +1194,10 @@ test('kafka metadata, offsets and topic creation enforce governance checks', asy
     );
     assert.deepEqual(
       visibleExplicit.topics.map((topic) => [topic.name, topic.errorCode]),
-      [['orders', 0]],
+      [
+        ['orders', 0],
+        ['ghost', 3],
+      ],
     );
     const visibleAll = parseMetadata(await client.request(3, 1, metadataBody(null)), 1);
     assert.deepEqual(

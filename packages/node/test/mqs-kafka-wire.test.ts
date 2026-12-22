@@ -632,8 +632,8 @@ test('mqs kafka wire and mtls project onto the shared queue log', async () => {
 
       const meta = parseMetadata(await secure.client.request(3, 1, metadataBody('orders')));
       assert.equal(meta.brokerPort, tlsPort);
-      assert.equal(meta.errorCode, 0);
-      assert.deepEqual(meta.topics, []);
+      assert.equal(meta.errorCode, 29);
+      assert.deepEqual(meta.topics, [{ name: 'orders', errorCode: 29 }]);
 
       const deniedCreate = await secure.client.request(19, 0, createTopicsBody(['approvals']));
       assert.equal(deniedCreate.i32(), 1);

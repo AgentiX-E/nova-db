@@ -422,6 +422,32 @@ test('governance HTTP routes and data-plane authorization share one persistent d
       (decisionResult['entries'] as unknown[]).length,
       Math.min(20, Number(summaryResult['chainLength'])),
     );
+    const forwardFirst = await call(first.base, 'GET', '/control/mqs/decisions?limit=2&after=0');
+    assert.equal(forwardFirst.status, 200);
+    const forwardResult = forwardFirst.json?.['results'] as {
+      entries: { seq: number }[];
+      page: Record<string, unknown>;
+    };
+    assert.deepEqual(forwardResult.entries.map((entry) => entry.seq), [1, 2]);
+    assert.deepEqual(forwardResult.page, {
+      limit: 2,
+      before: null,
+      after: 0,
+      hasMore: true,
+      nextBefore: null,
+      nextAfter: 2,
+    });
+    const forwardNext = await call(first.base, 'GET', '/control/mqs/decisions?limit=2&after=2');
+    const forwardNextResult = forwardNext.json?.['results'] as {
+      entries: { seq: number }[];
+      page: Record<string, unknown>;
+    };
+    assert.deepEqual(forwardNextResult.entries.map((entry) => entry.seq), [3, 4]);
+    assert.equal(forwardNextResult.page['after'], 2);
+    assert.equal(forwardNextResult.page['nextAfter'], 4);
+    const badForward = await call(first.base, 'GET', '/control/mqs/decisions?after=-1');
+    assert.equal(badForward.status, 422);
+    assert.equal(badForward.json?.['code'], 'E_MQS_BAD_REQUEST');
     const listedResources = await call(first.base, 'GET', '/control/mqs/resources');
     assert.equal(
       (listedResources.json?.['results'] as { total: number }).total >= 5,

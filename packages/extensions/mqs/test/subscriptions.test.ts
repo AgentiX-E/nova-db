@@ -12,8 +12,8 @@ import {
   createMqsStore,
   createSqsPlane,
 } from '../src/index.ts';
-import { testGatewayOptions } from './authz-harness.ts';
-import type { MqsGatewayHost, MqsHttpContext, MqsHttpReply } from '../src/index.ts';
+import { mountMqsGateway, testGatewayOptions } from './authz-harness.ts';
+import type { MqsHttpContext, MqsHttpReply } from '../src/index.ts';
 
 function expectSqsError(fn: () => unknown, code: string): SqsActionError {
   try {
@@ -594,14 +594,7 @@ test('sqs seek, retention pruning and out-of-order dedup release', () => {
 
 test('mqs gateway dispatches subscription custom methods over one shared store', () => {
   const gateway = createMqsGateway(undefined, undefined, testGatewayOptions());
-  const routes = new Map<string, (params: Record<string, string>, ctx: MqsHttpContext) => MqsHttpReply>();
-  const host: MqsGatewayHost = {
-    lsn: () => 7,
-    add(method, pattern, handler) {
-      routes.set(`${method} ${pattern}`, handler);
-    },
-  };
-  gateway.register(host);
+  const routes = mountMqsGateway(gateway, 7);
   const ctx = (body: unknown): MqsHttpContext => ({ tenant: 'acme', body });
   const sqsCreate = routes.get('POST /')!({}, {
     tenant: 'acme',

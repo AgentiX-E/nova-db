@@ -243,6 +243,7 @@ export interface MqsGovernanceSummary {
 
 export interface MqsDecisionsQuery {
   readonly before?: number;
+  readonly after?: number;
   readonly limit?: number;
 }
 
@@ -250,8 +251,10 @@ export interface MqsDecisionPage {
   readonly entries: readonly MqsDecisionEntry[];
   readonly limit: number;
   readonly before: number | null;
+  readonly after: number | null;
   readonly hasMore: boolean;
   readonly nextBefore: number | null;
+  readonly nextAfter: number | null;
 }
 
 export interface MqsGovernance {
@@ -833,6 +836,29 @@ export function createMqsGovernance(store: MqsStore, primitives: MqsAuthzPrimiti
     if (before !== undefined && (!Number.isInteger(before) || before < 1)) {
       throw new NovaError('E_MQS_BAD_REQUEST', 'decisions.before must be a positive integer');
     }
+    const after = query.after;
+    if (after !== undefined && (!Number.isInteger(after) || after < 0)) {
+      throw new NovaError('E_MQS_BAD_REQUEST', 'decisions.after must be a non-negative integer');
+    }
+    if (after !== undefined && before !== undefined && after >= before) {
+      throw new NovaError('E_MQS_BAD_REQUEST', 'decisions.after must be less than decisions.before');
+    }
+    if (after !== undefined) {
+      const bounded = state.decisions.filter(
+        (entry) => entry.seq > after && (before === undefined || entry.seq < before),
+      );
+      const hasMore = bounded.length > limit;
+      const entries = bounded.slice(0, limit);
+      return {
+        entries,
+        limit,
+        before: before ?? null,
+        after,
+        hasMore,
+        nextBefore: null,
+        nextAfter: hasMore ? entries[entries.length - 1]!.seq : null,
+      };
+    }
     const bounded = before === undefined ? state.decisions : state.decisions.filter((entry) => entry.seq < before);
     const hasMore = bounded.length > limit;
     const entries = bounded.slice(hasMore ? bounded.length - limit : 0);
@@ -840,8 +866,10 @@ export function createMqsGovernance(store: MqsStore, primitives: MqsAuthzPrimiti
       entries,
       limit,
       before: before ?? null,
+      after: null,
       hasMore,
       nextBefore: hasMore ? entries[0]!.seq : null,
+      nextAfter: null,
     };
   };
   const decisions = (tenant: string): readonly MqsDecisionEntry[] => stateOf(tenant).decisions;

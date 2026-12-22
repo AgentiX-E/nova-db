@@ -707,7 +707,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       lsn,
       add(method, pattern, handler) {
         router.add(method, pattern, async (params, ctx) =>
-          handler(params, ctx as unknown as MqsHttpContext) as unknown as Reply,
+          (await handler(params, ctx as unknown as MqsHttpContext)) as unknown as Reply,
         );
       },
     });

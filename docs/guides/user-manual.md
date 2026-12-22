@@ -877,7 +877,12 @@ Message semantics:
   visibility deadline; the message stays invisible until the deadline passes, after which
   a new receive increments `ApproximateReceiveCount` and issues a new handle. Old handles
   answer `ReceiptHandleIsInvalid`. `ChangeMessageVisibility` with timeout 0 makes the
-  message immediately visible again; `DeleteMessage` removes it.
+  message immediately visible again; `DeleteMessage` removes it. `WaitTimeSeconds` (0-20)
+  selects long polling and overrides the queue's `ReceiveMessageWaitTimeSeconds` (an
+  explicit `0` forces a short poll): when no message is visible the call waits in 25 ms
+  steps until a message is sent or the wait expires, returning `{Messages: []}` on
+  timeout; requests that can answer immediately still respond synchronously and the HTTP
+  server keeps the connection open only while a wait is pending.
 - FIFO queues require `MessageGroupId`. Sending with a `MessageDeduplicationId`, or with
   `ContentBasedDeduplication: "true"` (dedup id derived from the body SHA-256), returns
   the original `MessageId`/`SequenceNumber` for duplicates inside a five minute window;
@@ -944,10 +949,10 @@ Common codes include `InvalidAction`, `InvalidAddress`, `MissingAction`,
 management routes), and `/capabilities` no longer lists `mqs`.
 
 Current limits: persistence is a node-local JSON file rather than a commit-chain WAL
-and there is no CDC yet, and `WaitTimeSeconds` is validated but receives do not long-poll.
-Queue permissions are recorded and projected as policy documents, but cross-account IAM
-evaluation and `SetQueueAttribute` policy upload are not implemented. Every Pub/Sub,
-SQS and Kafka Produce/Fetch request is authorized against the governance document (7.7.3).
+and there is no CDC yet. Queue permissions are recorded and projected as policy
+documents, but cross-account IAM evaluation and `SetQueueAttributes` policy upload are not
+implemented. Every Pub/Sub, SQS and Kafka request is authorized against the governance
+document (7.7.3).
 
 #### 7.7.2 MQS Kafka binary wire listener (D-N8u)
 
@@ -990,7 +995,7 @@ apiKey, `int16` apiVersion, `int32` correlationId, nullable client id):
 | ApiKey | Versions | Behavior |
 |---|---|---|
 | ApiVersions (18) | 0 | Returns an error code (0) and the eight advertised ApiKeys with their version ranges |
-| Metadata (3) | 0–1 | Broker node (`mqs.kafka.host` and the listener port), controller id, partition leader and replicas; unknown topics answer error code 3, explicit `-1` lists all queues sorted |
+| Metadata (3) | 0–1 | Broker node (`mqs.kafka.host` and the listener port), controller id, partition leader and replicas; explicit topics answer per-topic error codes (`0` authorized, `3` missing, `29` existing but unauthorized with zero partitions), explicit `-1` lists only authorized queues sorted by name |
 | CreateTopics (19) | 0 | Creates a queue with default attributes; `*.fifo` becomes a FIFO queue; invalid SQS queue names answer error code 42; new queues are persisted |
 | Produce (0) | 0–2 | Decodes magic-1 message sets with CRC32 validation; each record is appended through the shared queue store (record timestamp becomes `sentAtMs`, zero uses server time; null values become empty bodies) and persisted; per-partition base offset and error code 3 for unknown topics or non-zero partitions |
 | Fetch (1) | 0–2 | Returns records from the requested offset (at most 100) as a magic-1 message set with the high watermark; unknown topics or non-zero partitions answer error code 3 with an empty set |
@@ -1014,8 +1019,10 @@ Kafka APIs are authorized against the governance document (see 7.7.3): Produce r
 `mqs.subscription:receive` on `mqs.subscription:default:<topic>:default`, ListOffsets
 requires `mqs.queue:describe` on `mqs.queue:default:<topic>`, CreateTopics requires
 `mqs.queue:create` on `mqs.queue:default:<topic>` (after the name check, which still
-answers 42) and Metadata filters both explicitly requested topics and the `-1` listing by
-`mqs.queue:describe`, omitting unauthorized topics from the response. A denied Produce
+answers 42), and Metadata answers explicit topics with per-topic error codes: `0` when
+`mqs.queue:describe` is allowed, `29` when the queue exists but describe is denied
+(zero partitions), and `3` when the topic does not exist; the `-1` listing returns only
+queues the principal may describe, sorted by name. A denied Produce
 partition answers error code 29 with baseOffset `-1`; a denied Fetch partition answers
 error code 29 with highWatermark `0` and an empty record set; a denied ListOffsets
 partition answers error code 29 with offset `-1`; a denied CreateTopics entry answers
@@ -1025,8 +1032,7 @@ identity is granted implicitly.
 
 Current Kafka limits: the listener supports single-record magic-1 message sets only (no
 compressed or v2 record batches, transactions, idempotent producers or consumer group
-protocol), each queue has one logical partition, and Metadata omits unauthorized topics
-rather than returning a per-topic error code.
+protocol) and each queue has one logical partition.
 
 #### 7.7.3 MQS governance plane and per-request authorization (D-N8v)
 
@@ -1066,7 +1072,7 @@ Grant or revoke with `POST /control/mqs/principals` `{principal, grant}`.
 | `DELETE /control/mqs/resources/:id` | - | `{removed}`; removing a resource also drops its bindings |
 | `GET /control/mqs/bindings` | - | `{bindings, total}` |
 | `POST /control/mqs/bindings` | `{items:[{roleId, resourceId, operationSet, effect?, condition?, mask?, grantorOperations?}]}` | `201 {code: "OK", materialized}`; the whole batch is judged before any change (`E_UNKNOWN_UNIT`, `E_MISSING_UNITS`, `E_ESCALATION_REFUSED`, `E_CONDITION_INVALID` with `materialized: 0`); a binding replaces any existing binding of the same `(roleId, resourceId)` |
-| `GET /control/mqs/decisions` | `?limit=&before=&replay=1` | `{chainValid, length, headDigest, entries, page: {limit, before, hasMore, nextBefore}, replayValid?}`; `limit` is 1-100 (default 20), `before` keeps entries with `seq < before` and the page is the newest `limit` matches in ascending order; `nextBefore` is the oldest `seq` in the page when `hasMore`; malformed numbers answer `422 E_MQS_BAD_REQUEST` |
+| `GET /control/mqs/decisions` | `?limit=&before=&after=&replay=1` | `{chainValid, length, headDigest, entries, page: {limit, before, after, hasMore, nextBefore, nextAfter}, replayValid?}`; `limit` is 1-100 (default 20); `before` keeps entries with `seq < before` and returns the newest `limit` matches with `nextBefore` set to the oldest returned `seq` while more remain; `after` (non-negative, `0` starts at the first entry) keeps `seq > after` and returns the earliest `limit` matches with `nextAfter` set to the last returned `seq` while more remain; both cursors bound the range to `(after, before)` and `after >= before` answers `422 E_MQS_BAD_REQUEST`; malformed numbers also answer `422 E_MQS_BAD_REQUEST` |
 | `POST /control/mqs/validate` | `{kind, attributes?, operations?, contiguous?}` | `{codes, unknownUnit, rangeHole, missingUnits, allOrNothing: true}` |
 | `GET /control/mqs/summary` | - | `{resources, bindings, policyId, chainLength, chainHead, chainValid}` |
 
@@ -1089,7 +1095,8 @@ binding wins (`E_EXPLICIT_DENY`), a binding condition that does not hold refuses
 appends `{seq, prevDigest, at, actor, operation, resourceId, type, allowed, code, masked,
 plan, digest}` to the audit chain (`prevDigest` starts at `sha256:genesis`; `digest` is
 64 lowercase hex characters from chained canonical JSON); `?replay=1` recomputes every
-link and digest, while `limit`/`before` select the returned page.
+link and digest, while `limit`, `before` (tail pages) and `after` (forward or range pages)
+select the returned page.
 
 **Data-plane authorization.** Every request is checked before any state change:
 
@@ -1097,7 +1104,7 @@ link and digest, while `limit`/`before` select the returned page.
 |---|---|---|
 | Pub/Sub project routes | topic create -> `mqs.queue:create`; subscription create -> `mqs.subscription:create`; GET subscription -> `describe`; PATCH -> `filter`; DELETE -> `delete`; snapshot -> `snapshot`; `:seek` -> `seek`; `:pull` -> `receive`; `:acknowledge`/`:modifyAckDeadline` -> `ack`; GET subscription list filters by `describe` | `403 E_ACCESS_DENIED` with `context.operation`, `context.resourceId` and `context.code` |
 | SQS actions | CreateQueue `mqs.queue:create`; GetQueueUrl/GetQueueAttributes `mqs.queue:describe`; SetQueueAttributes `mqs.queue:attributes`; SendMessage/Batch `mqs.queue:send`; PurgeQueue `mqs.queue:purge`; Tag/Untag/ListTags `mqs.queue:tag`; Add/RemovePermission `mqs.queue:acl`; DeleteQueue `mqs.queue:delete`; ReceiveMessage `mqs.subscription:receive`; Delete/ChangeVisibility (and Batch) `mqs.subscription:ack`; Seek `mqs.subscription:seek`; ListQueues filters by `mqs.queue:describe` | HTTP 403 `AccessDenied` (JSON `__type: com.amazonaws.sqs#AccessDenied` and `x-amzn-query-error: AccessDenied;Sender`, or XML `<Code>AccessDenied</Code>`) |
-| Kafka APIs | Produce checks `mqs.queue:send` on `mqs.queue:default:<topic>`; Fetch checks `mqs.subscription:receive` on `mqs.subscription:default:<topic>:default`; ListOffsets checks `mqs.queue:describe` on the queue; CreateTopics checks `mqs.queue:create` on the named queue; Metadata filters topics by `mqs.queue:describe` | partition error code 29 (baseOffset `-1` on Produce; highWatermark `0` and an empty record set on Fetch; offset `-1` on ListOffsets; message `not authorized` on CreateTopics); unauthorized Metadata topics are omitted |
+| Kafka APIs | Produce checks `mqs.queue:send` on `mqs.queue:default:<topic>`; Fetch checks `mqs.subscription:receive` on `mqs.subscription:default:<topic>:default`; ListOffsets checks `mqs.queue:describe` on the queue; CreateTopics checks `mqs.queue:create` on the named queue; Metadata checks explicit topics by `mqs.queue:describe` | partition error code 29 (baseOffset `-1` on Produce; highWatermark `0` and an empty record set on Fetch; offset `-1` on ListOffsets; message `not authorized` on CreateTopics); explicit Metadata topics answer `29` when unauthorized and `3` when missing, and the `-1` listing omits unauthorized queues |
 
 SQS queue resource ids use the `default` project (`mqs.queue:default:<queue>`).
 The principal is the HTTP caller's `x-nova-principal` (or `x-novadb-principal`,
@@ -1124,11 +1131,9 @@ curl -s -X POST http://127.0.0.1:20324/ \
   -d '{"QueueUrl":"orders","MessageBody":"hello"}'
 ```
 
-Current limits: `decisions` pages backwards from the tail with a `before` sequence cursor
-(there is no forward `after` cursor); masks report masked property names without
-rewriting payload fields; Kafka Metadata omits unauthorized topics rather than returning
-a per-topic error code; `SetQueueAttributes` policy upload and cross-account IAM
-evaluation remain unimplemented.
+Current limits: masks report masked property names without rewriting payload fields;
+`SetQueueAttributes` policy upload and cross-account IAM evaluation remain
+unimplemented.
 
 ### 7.8 Ontology grounding plane
 

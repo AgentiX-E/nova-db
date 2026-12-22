@@ -21,13 +21,12 @@ import {
 } from '../src/index.ts';
 import type {
   MqsGateway,
-  MqsGatewayHost,
   MqsGovernance,
   MqsHttpContext,
   MqsHttpReply,
   MqsStore,
 } from '../src/index.ts';
-import { testAuthzPrimitives, testGatewayOptions } from './authz-harness.ts';
+import { mountMqsGateway, testAuthzPrimitives, testGatewayOptions } from './authz-harness.ts';
 
 function expectNovaError(fn: () => unknown, code: string): NovaError {
   try {
@@ -60,18 +59,7 @@ function gatewayRoutes(gateway: MqsGateway): Map<
   string,
   (params: Record<string, string>, ctx: MqsHttpContext) => MqsHttpReply
 > {
-  const routes = new Map<
-    string,
-    (params: Record<string, string>, ctx: MqsHttpContext) => MqsHttpReply
-  >();
-  const host: MqsGatewayHost = {
-    lsn: () => 1,
-    add(method, pattern, handler) {
-      routes.set(`${method} ${pattern}`, handler);
-    },
-  };
-  gateway.register(host);
-  return routes;
+  return mountMqsGateway(gateway, 1);
 }
 
 test('governance resource ids encode names and expose derived operation tables', () => {
@@ -976,10 +964,14 @@ test('governance decision pages are cursor-bounded and validated', () => {
   assert.deepEqual(oldest.entries.map((entry) => entry.seq), [1]);
   assert.equal(oldest.hasMore, false);
   assert.equal(oldest.nextBefore, null);
+  assert.equal(latest.after, null);
+  assert.equal(latest.nextAfter, null);
   const defaults = governance.decisionsPage(tenant);
   assert.equal(defaults.limit, 20);
   assert.equal(defaults.entries.length, 5);
   assert.equal(defaults.hasMore, false);
+  assert.equal(defaults.after, null);
+  assert.equal(defaults.nextAfter, null);
   const empty = governance.decisionsPage(tenant, { before: 1 });
   assert.deepEqual(empty.entries, []);
   assert.equal(empty.hasMore, false);
@@ -987,11 +979,46 @@ test('governance decision pages are cursor-bounded and validated', () => {
   const fresh = governance.decisionsPage('fresh');
   assert.deepEqual(fresh.entries, []);
   assert.equal(fresh.hasMore, false);
+  const forward = governance.decisionsPage(tenant, { limit: 2, after: 0 });
+  assert.deepEqual(forward.entries.map((entry) => entry.seq), [1, 2]);
+  assert.equal(forward.after, 0);
+  assert.equal(forward.before, null);
+  assert.equal(forward.hasMore, true);
+  assert.equal(forward.nextAfter, 2);
+  assert.equal(forward.nextBefore, null);
+  const middle = governance.decisionsPage(tenant, { limit: 2, after: forward.nextAfter! });
+  assert.deepEqual(middle.entries.map((entry) => entry.seq), [3, 4]);
+  assert.equal(middle.after, 2);
+  assert.equal(middle.hasMore, true);
+  assert.equal(middle.nextAfter, 4);
+  const tail = governance.decisionsPage(tenant, { limit: 2, after: middle.nextAfter! });
+  assert.deepEqual(tail.entries.map((entry) => entry.seq), [5]);
+  assert.equal(tail.hasMore, false);
+  assert.equal(tail.nextAfter, null);
+  const range = governance.decisionsPage(tenant, { limit: 2, after: 1, before: 5 });
+  assert.deepEqual(range.entries.map((entry) => entry.seq), [2, 3]);
+  assert.equal(range.after, 1);
+  assert.equal(range.before, 5);
+  assert.equal(range.hasMore, true);
+  assert.equal(range.nextAfter, 3);
+  assert.equal(range.nextBefore, null);
+  const rangeDone = governance.decisionsPage(tenant, { limit: 5, after: 3, before: 5 });
+  assert.deepEqual(rangeDone.entries.map((entry) => entry.seq), [4]);
+  assert.equal(rangeDone.hasMore, false);
+  assert.equal(rangeDone.nextAfter, null);
+  const exhausted = governance.decisionsPage(tenant, { after: 5 });
+  assert.deepEqual(exhausted.entries, []);
+  assert.equal(exhausted.hasMore, false);
+  assert.equal(exhausted.nextAfter, null);
   expectNovaError(() => governance.decisionsPage(tenant, { limit: 0 }), 'E_MQS_BAD_REQUEST');
   expectNovaError(() => governance.decisionsPage(tenant, { limit: 101 }), 'E_MQS_BAD_REQUEST');
   expectNovaError(() => governance.decisionsPage(tenant, { limit: 1.5 }), 'E_MQS_BAD_REQUEST');
   expectNovaError(() => governance.decisionsPage(tenant, { before: 0 }), 'E_MQS_BAD_REQUEST');
   expectNovaError(() => governance.decisionsPage(tenant, { before: Number.NaN }), 'E_MQS_BAD_REQUEST');
+  expectNovaError(() => governance.decisionsPage(tenant, { after: -1 }), 'E_MQS_BAD_REQUEST');
+  expectNovaError(() => governance.decisionsPage(tenant, { after: 1.5 }), 'E_MQS_BAD_REQUEST');
+  expectNovaError(() => governance.decisionsPage(tenant, { after: 4, before: 4 }), 'E_MQS_BAD_REQUEST');
+  expectNovaError(() => governance.decisionsPage(tenant, { after: 5, before: 2 }), 'E_MQS_BAD_REQUEST');
 });
 
 test('governance decisions form a digest chain and detect tampering', () => {
@@ -1273,7 +1300,34 @@ test('gateway governance routes require a log-materialized super admin', () => {
   );
   const pagedResult = paged.results as Record<string, unknown>;
   assert.deepEqual(pagedResult['entries'], []);
-  assert.deepEqual(pagedResult['page'], { limit: 5, before: 10, hasMore: false, nextBefore: null });
+  assert.deepEqual(pagedResult['page'], {
+    limit: 5,
+    before: 10,
+    after: null,
+    hasMore: false,
+    nextBefore: null,
+    nextAfter: null,
+  });
+  expectNovaError(
+    () =>
+      routes.get('GET /control/mqs/decisions')!(
+        {},
+        { ...admin(undefined), url: new URL('http://localhost/control/mqs/decisions?after=-1') },
+      ),
+    'E_MQS_BAD_REQUEST',
+  );
+  const forwardPage = routes.get('GET /control/mqs/decisions')!(
+    {},
+    { ...admin(undefined), url: new URL('http://localhost/control/mqs/decisions?limit=5&after=0') },
+  );
+  assert.deepEqual((forwardPage.results as Record<string, unknown>)['page'], {
+    limit: 5,
+    before: null,
+    after: 0,
+    hasMore: false,
+    nextBefore: null,
+    nextAfter: null,
+  });
 });
 
 test('project plane routes enforce per-request governance checks', () => {

@@ -458,3 +458,27 @@ test('disabling the mqs extension removes the sqs protocol route', async () => {
     await server.close();
   }
 });
+
+test('official aws sdk receive long-polls over http until a message arrives', async () => {
+  const server = await start();
+  const client = clientFor(server.base);
+  try {
+    const created = await client.send(new CreateQueueCommand({ QueueName: 'orders' }));
+    const queueUrl = created.QueueUrl ?? '';
+    const started = Date.now();
+    const pending = client.send(new ReceiveMessageCommand({ QueueUrl: queueUrl, WaitTimeSeconds: 2 }));
+    setTimeout(() => {
+      void client.send(new SendMessageCommand({ QueueUrl: queueUrl, MessageBody: 'live' }));
+    }, 80);
+    const received = await pending;
+    const elapsed = Date.now() - started;
+    assert.equal(received.Messages?.length, 1);
+    assert.equal(received.Messages?.[0]?.Body, 'live');
+    assert.equal(elapsed >= 50 && elapsed < 2500, true);
+    const timedOut = await client.send(new ReceiveMessageCommand({ QueueUrl: queueUrl, WaitTimeSeconds: 1 }));
+    assert.equal((timedOut.Messages ?? []).length, 0);
+  } finally {
+    client.destroy();
+    await server.close();
+  }
+});

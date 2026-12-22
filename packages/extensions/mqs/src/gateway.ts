@@ -62,7 +62,7 @@ export interface MqsGatewayHost {
   add(
     method: string,
     pattern: string,
-    handler: (params: Record<string, string>, ctx: MqsHttpContext) => MqsHttpReply,
+    handler: (params: Record<string, string>, ctx: MqsHttpContext) => MqsHttpReply | Promise<MqsHttpReply>,
   ): void;
   lsn(): number;
 }
@@ -329,10 +329,12 @@ export function createMqsGateway(
         const query = ctx.url?.searchParams;
         const limit = decisionPageNumber(query?.get('limit') ?? null, 'decisions.limit');
         const before = decisionPageNumber(query?.get('before') ?? null, 'decisions.before');
+        const after = decisionPageNumber(query?.get('after') ?? null, 'decisions.after');
         const chain = governance.auditChainValid(ctx.tenant);
         const page = governance.decisionsPage(ctx.tenant, {
           ...(limit === undefined ? {} : { limit }),
           ...(before === undefined ? {} : { before }),
+          ...(after === undefined ? {} : { after }),
         });
         return reply({
           chainValid: chain.valid,
@@ -342,8 +344,10 @@ export function createMqsGateway(
           page: {
             limit: page.limit,
             before: page.before,
+            after: page.after,
             hasMore: page.hasMore,
             nextBefore: page.nextBefore,
+            nextAfter: page.nextAfter,
           },
           ...(query?.get('replay') === '1' ? { replayValid: chain.valid } : {}),
         });
@@ -360,30 +364,39 @@ export function createMqsGateway(
         const target = readHeader(ctx.headers, 'x-amz-target');
         let protocol: SqsProtocol = typeof target === 'string' && target.length > 0 ? 'json' : 'query';
         let requestId = 'req-00000000';
-        try {
-          const inbound = parseSqsInbound(ctx.headers, ctx.body, ctx.url);
-          protocol = inbound.protocol;
-          requestId = inbound.requestId;
-          const requestHost = readHeader(ctx.headers, 'host') ?? 'localhost';
-          const result = resolvedSqs.dispatch(
-            ctx.tenant,
-            requestHost,
-            inbound.action,
-            inbound.params,
-            actorOf(ctx),
-          );
-          const wire =
-            inbound.protocol === 'json'
-              ? encodeJsonReply(result, inbound.requestId)
-              : encodeXmlReply(inbound.action, result, inbound.requestId);
-          return rawReply(wire, host.lsn());
-        } catch (error) {
+        const failure = (error: unknown): MqsHttpReply => {
           const wireError = toWireError(error);
           const wire =
             protocol === 'json'
               ? encodeJsonError(wireError, requestId)
               : encodeXmlError(wireError, requestId);
           return rawReply(wire, host.lsn());
+        };
+        try {
+          const inbound = parseSqsInbound(ctx.headers, ctx.body, ctx.url);
+          protocol = inbound.protocol;
+          requestId = inbound.requestId;
+          const requestHost = readHeader(ctx.headers, 'host') ?? 'localhost';
+          const dispatched = resolvedSqs.dispatch(
+            ctx.tenant,
+            requestHost,
+            inbound.action,
+            inbound.params,
+            actorOf(ctx),
+          );
+          const encode = (result: unknown): MqsHttpReply => {
+            const wire =
+              inbound.protocol === 'json'
+                ? encodeJsonReply(result, inbound.requestId)
+                : encodeXmlReply(inbound.action, result, inbound.requestId);
+            return rawReply(wire, host.lsn());
+          };
+          if (dispatched instanceof Promise) {
+            return dispatched.then(encode, failure);
+          }
+          return encode(dispatched);
+        } catch (error) {
+          return failure(error);
         }
       });
     },

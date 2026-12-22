@@ -423,6 +423,11 @@ function isAuthorized(
   }).allowed;
 }
 
+interface MetadataTopicEntry {
+  readonly name: string;
+  readonly errorCode: number;
+}
+
 function metadataResponse(
   state: SessionState,
   apiVersion: number,
@@ -431,8 +436,9 @@ function metadataResponse(
 ): Buffer {
   const reader = new FrameReader(body);
   const requestedCount = reader.int32();
-  const names: string[] = [];
+  const entries: MetadataTopicEntry[] = [];
   if (requestedCount < 0) {
+    const names: string[] = [];
     for (const queue of state.store.peekQueues(state.tenant, MQS_DEFAULT_PROJECT)) {
       const resourceId = queueResourceId(MQS_DEFAULT_PROJECT, queue.name);
       if (isAuthorized(state, 'mqs.queue:describe', MQS_QUEUE_TYPE, resourceId)) {
@@ -440,12 +446,17 @@ function metadataResponse(
       }
     }
     names.sort();
+    for (const name of names) entries.push({ name, errorCode: 0 });
   } else {
     for (let index = 0; index < requestedCount; index += 1) {
       const name = reader.string() as string;
       const resourceId = queueResourceId(MQS_DEFAULT_PROJECT, name);
-      if (isAuthorized(state, 'mqs.queue:describe', MQS_QUEUE_TYPE, resourceId)) {
-        names.push(name);
+      if (state.store.queue(state.tenant, MQS_DEFAULT_PROJECT, name) === undefined) {
+        entries.push({ name, errorCode: 3 });
+      } else if (!isAuthorized(state, 'mqs.queue:describe', MQS_QUEUE_TYPE, resourceId)) {
+        entries.push({ name, errorCode: 29 });
+      } else {
+        entries.push({ name, errorCode: 0 });
       }
     }
   }
@@ -455,11 +466,14 @@ function metadataResponse(
     .string(state.localHost)
     .int32(state.localPort);
   if (apiVersion >= 1) writer.int32(0);
-  writer.int32(names.length);
-  for (const name of names) {
-    const exists = state.store.queue(state.tenant, MQS_DEFAULT_PROJECT, name) !== undefined;
-    writer.int16(exists ? 0 : 3).string(name).bool(false).int32(exists ? 1 : 0);
-    if (exists) {
+  writer.int32(entries.length);
+  for (const entry of entries) {
+    writer
+      .int16(entry.errorCode)
+      .string(entry.name)
+      .bool(false)
+      .int32(entry.errorCode === 0 ? 1 : 0);
+    if (entry.errorCode === 0) {
       writer.int16(0).int32(0).int32(0).int32(1).int32(0).int32(1).int32(0);
     }
   }

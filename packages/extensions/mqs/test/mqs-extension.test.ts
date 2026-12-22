@@ -8,8 +8,8 @@ import {
   createMqsPlane,
   isMqsErrorCode,
 } from '../src/index.ts';
-import { testGatewayOptions } from './authz-harness.ts';
-import type { MqsGatewayHost, MqsHttpContext, MqsHttpReply } from '../src/index.ts';
+import { mountMqsGateway, testGatewayOptions } from './authz-harness.ts';
+import type { MqsHttpContext, MqsHttpReply } from '../src/index.ts';
 
 test('mqs extension manifest and closed capability list', () => {
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as Record<string, unknown>;
@@ -154,17 +154,7 @@ test('mqs plane validates policies, principals and snapshots', () => {
 test('mqs gateway mounts the project, subscription, snapshot and control routes', () => {
   const gateway = createMqsGateway(undefined, undefined, testGatewayOptions());
   assert.equal(gateway.capability, 'mqs');
-  const routes = new Map<
-    string,
-    (params: Record<string, string>, ctx: MqsHttpContext) => MqsHttpReply
-  >();
-  const host: MqsGatewayHost = {
-    lsn: () => 11,
-    add(method, pattern, handler) {
-      routes.set(`${method} ${pattern}`, handler);
-    },
-  };
-  gateway.register(host);
+  const routes = mountMqsGateway(gateway, 11);
   assert.equal(routes.size, 23);
   const ctx = (body: unknown): MqsHttpContext => ({ tenant: 'acme', body });
   const topic = routes.get('POST /v1/projects/:project/topics/:topic')!({ project: 'proj', topic: 'orders' }, ctx({}));
