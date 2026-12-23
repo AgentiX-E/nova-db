@@ -162,11 +162,11 @@ Two layers are evaluated on every action:
 | `/ontology/candidates/{id}` | GET | control | Candidate detail with axioms and statistics |
 | `/ontology/candidates/{id}/review` | POST | control | Submit a review decision |
 | `/ontology/candidates/{id}/stream` | GET | event (SSE) | Live candidate event stream |
-| `/ontology/runs/{runId}/resume` | POST | event (SSE) | Resume a run with a decision |
-| `/ontology/ground` | POST | control | Create a grounding job |
+| `/ontology/jobs/{jobId}` | GET | control | Learning job status, result and failure detail |
+| `/ontology/runs/{runId}/resume` | POST | event (SSE) | Planned HITL resume surface; not routed yet |
+| `/ontology/ground` | POST | control | Planned grounding job surface; not routed yet |
 | `/ontology/grounding/{model}` | GET | control | Read a semantic model |
 | `/ontology/grounding/{model}/rebind` | POST | control | Rebind physical locations |
-| `/ontology/jobs/{jobId}` | GET | control | Job status and statistics |
 
 ### 6.1 Example: start learning and review a candidate
 
@@ -178,10 +178,27 @@ curl -sS -X POST https://novadb.example/ontology/learn \
 
 curl -sS https://novadb.example/ontology/candidates
 
-curl -sS -X POST https://novadb.example/ontology/candidates/cand-408ea5166211/review \
+curl -sS https://novadb.example/ontology/jobs/job-learn-1
+
+curl -sN https://novadb.example/ontology/candidates/<candidateId>/stream
+
+curl -sS -X POST https://novadb.example/ontology/candidates/<candidateId>/review \
   -H 'Content-Type: application/json' \
-  -d '{"decision": "approve", "reason": "matches domain glossary"}'
+  -d '{"decision": "approve", "note": "matches domain glossary"}'
 ```
+
+`POST /ontology/learn` validates a closed body (`sourceId`, `tables`, `texts`, `mode`
+`propose-and-ground`, `maxRepair`, `maxCandidates`, `reasoning`), answers `202` with
+`{jobId, state}` and `Location: /ontology/jobs/{jobId}`, and honours an `Idempotency-Key`
+(same digest replays with `duplicate: true`; different digest `409 E_IDEMPOTENCY_CONFLICT`).
+The job runs as `RUNNING` then `SUCCEEDED` or `FAILED` and persists one `IN_REVIEW`
+candidate; learning is deterministic and reports zero model calls in `stats`. Review accepts
+`decision` `approve`, `reject` or `edit` (`edit` requires `editedAxioms`; `approve`/`reject`
+refuse them) on `IN_REVIEW` candidates only, moving `IN_REVIEW -> APPROVED/REJECTED`, with
+`edit` creating a new `IN_REVIEW` candidate and marking the old one `SUPERSEDED`. Illegal
+transitions and lost concurrent writes answer `409 E_HITL_ILLEGAL_TRANSITION`; duplicate
+axiom IRIs answer `409 E_LEARNING_DUPLICATE_ENTITY`. The whole plane is disabled by default
+and answers `404 E_ONTOLOGY_LEARNING_DISABLED` until `ontology.learning.enabled` is true.
 
 ### 6.2 Agent and memory calls
 
@@ -231,6 +248,11 @@ unchanged.
 | `E_MEMORY_TENANT_SCOPE` | 403 | Cross-tenant memory command |
 | `E_EXPLICITLY_DENIED`, `E_APPROVAL_PENDING`, `E_NOT_PERMITTED` | 403 | Policy outcomes |
 | `E_APPROVAL_SELF`, `E_APPROVAL_ROLE`, `E_APPROVAL_EXPIRED`, `E_APPROVAL_STEP_MISMATCH`, `E_APPROVAL_PLAN_MISMATCH` | 403 | Approval binding refusals |
+| `E_ONTOLOGY_LEARNING_DISABLED` | 404 | Ontology learning route called while `ontology.learning.enabled` is false |
+| `E_CANDIDATE_NOT_FOUND` | 404 | Learning candidate id is unknown in the caller's tenant |
+| `E_LEARNING_DUPLICATE_ENTITY` | 409 | Edited candidate axioms repeat an IRI |
+| `E_HITL_ILLEGAL_TRANSITION` | 409 | Review decision on a non-`IN_REVIEW` candidate or a lost concurrent version race |
+| `E_IDEMPOTENCY_CONFLICT` | 409 | Same `Idempotency-Key` reused with a different request digest |
 
 ## 8. Cost control
 

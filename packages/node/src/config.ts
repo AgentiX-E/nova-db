@@ -104,13 +104,21 @@ const AI_AGENT_KEYS = new Set(['maxSteps', 'budgetChars']);
 const AI_USAGE_KEYS = new Set(['scope']);
 const AI_PERSISTENCE_KEYS = new Set(['enabled']);
 const EXTENSIONS_KEYS = new Set(['workbench', 'ai', 'monitor', 'aws', 'gcp', 'mqs', 'virtualization']);
-const ONTOLOGY_KEYS = new Set(['projection', 'grounding', 'mapping']);
+const ONTOLOGY_KEYS = new Set(['projection', 'grounding', 'mapping', 'learning']);
 const ONTOLOGY_PROJECTION_KEYS = new Set(['enabled', 'entailment', 'epochFence', 'closure']);
 const ONTOLOGY_ENTAILMENT_KEYS = new Set(['default']);
 const ONTOLOGY_CLOSURE_KEYS = new Set(['maxIterations']);
 const ONTOLOGY_GROUNDING_KEYS = new Set(['maxMentions', 'caseFold']);
 const ONTOLOGY_MAPPING_KEYS = new Set(['sync']);
 const ONTOLOGY_MAPPING_SYNC_KEYS = new Set(['enabled', 'intervalMillis', 'autoPublish']);
+const ONTOLOGY_LEARNING_KEYS = new Set([
+  'enabled',
+  'stopwords',
+  'minCount',
+  'maxWords',
+  'minCohesion',
+  'maxRepair',
+]);
 const ONTOLOGY_ENTAILMENTS: readonly OntologyEntailment[] = ['none', 'rdfs', 'rl'];
 const AI_PROVIDER_NAME = /^(?:noop|openai-compatible|x-[a-z][a-z0-9-]{0,31})$/;
 const EMBEDDING_PROVIDER_NAME = /^(?:noop|http|local-hash|x-[a-z][a-z0-9-]{0,31})$/;
@@ -1224,6 +1232,42 @@ function parseOntology(value: unknown): OntologyConfig {
   if (autoPublish) {
     throw new ConfigError('ontology.mapping.sync.autoPublish', 'is frozen and cannot be enabled');
   }
+  const learningRaw =
+    raw.learning === undefined
+      ? {}
+      : expectObject(raw.learning, 'ontology.learning', ONTOLOGY_LEARNING_KEYS);
+  const learningEnabled = learningRaw.enabled ?? false;
+  if (typeof learningEnabled !== 'boolean') {
+    throw new ConfigError('ontology.learning.enabled', 'must be a boolean');
+  }
+  const stopwordsRaw = learningRaw.stopwords ?? [];
+  if (
+    !Array.isArray(stopwordsRaw) ||
+    stopwordsRaw.some((word) => typeof word !== 'string' || word.length === 0)
+  ) {
+    throw new ConfigError('ontology.learning.stopwords', 'must be an array of non-empty strings');
+  }
+  const minCount =
+    learningRaw.minCount === undefined
+      ? 1
+      : expectInteger(learningRaw.minCount, 'ontology.learning.minCount', 1, 1_000_000);
+  const maxWords =
+    learningRaw.maxWords === undefined
+      ? 3
+      : expectInteger(learningRaw.maxWords, 'ontology.learning.maxWords', 1, 8);
+  const minCohesion = learningRaw.minCohesion ?? 0.5;
+  if (
+    typeof minCohesion !== 'number' ||
+    !Number.isFinite(minCohesion) ||
+    minCohesion < 0 ||
+    minCohesion > 1
+  ) {
+    throw new ConfigError('ontology.learning.minCohesion', 'must be a finite number in [0, 1]');
+  }
+  const maxRepair =
+    learningRaw.maxRepair === undefined
+      ? 0
+      : expectInteger(learningRaw.maxRepair, 'ontology.learning.maxRepair', 0, 16);
   return Object.freeze({
     projection: Object.freeze({
       enabled,
@@ -1238,6 +1282,14 @@ function parseOntology(value: unknown): OntologyConfig {
         intervalMillis,
         autoPublish,
       }),
+    }),
+    learning: Object.freeze({
+      enabled: learningEnabled,
+      stopwords: Object.freeze([...(stopwordsRaw as string[])]),
+      minCount,
+      maxWords,
+      minCohesion,
+      maxRepair,
     }),
   });
 }

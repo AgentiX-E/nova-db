@@ -79,16 +79,20 @@ export interface ForwardRequest {
 /**
  * Derive the control-plane target and its request body for a whitelisted view
  * action. Addressing fields consumed by the path (`candidateId`, `model`) are
- * removed from the body so the target handler receives only its payload.
+ * removed from the body so the target handler receives only its payload. For
+ * review actions the action id is authoritative and written into the body as
+ * `decision`, so a forwarded review always carries a decision.
  */
 export function forwardRequest(actionId: string, payload: JsonValue): ForwardRequest | undefined {
   const target = forwardTarget(actionId, payload);
   if (target === undefined) return undefined;
-  const addressing = ONTOLOGY_REVIEW_ACTIONS.includes(actionId) ? 'candidateId' : 'model';
+  const isReview = ONTOLOGY_REVIEW_ACTIONS.includes(actionId);
+  const addressing = isReview ? 'candidateId' : 'model';
   const source = isPlainObject(payload) ? (payload as Record<string, JsonValue>) : {};
   const body: Record<string, JsonValue> = {};
   for (const key of Object.keys(source)) {
     if (key !== addressing) body[key] = source[key]!;
   }
+  if (isReview) body['decision'] = actionId;
   return { target, body };
 }

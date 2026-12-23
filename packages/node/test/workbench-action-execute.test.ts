@@ -41,16 +41,23 @@ function expectCode(error: unknown, code: string, status?: number): void {
 test('forwardRequest addresses whitelisted actions and strips the path-addressing field from the body', () => {
   assert.deepEqual(forwardRequest('approve', { candidateId: 'cand-1', reason: 'ok' }), {
     target: { endpoint: '/ontology/candidates/cand-1/review', method: 'POST' },
-    body: { reason: 'ok' },
+    body: { reason: 'ok', decision: 'approve' },
   });
   assert.deepEqual(forwardRequest('reject', { candidateId: 'cand-2' }), {
     target: { endpoint: '/ontology/candidates/cand-2/review', method: 'POST' },
-    body: {},
+    body: { decision: 'reject' },
   });
   assert.deepEqual(forwardRequest('edit', { candidateId: 'a/b', patch: { x: 1 } }), {
     target: { endpoint: '/ontology/candidates/a%2Fb/review', method: 'POST' },
-    body: { patch: { x: 1 } },
+    body: { patch: { x: 1 }, decision: 'edit' },
   });
+  assert.deepEqual(
+    forwardRequest('approve', { candidateId: 'cand-3', decision: 'reject', note: 'ok' }),
+    {
+      target: { endpoint: '/ontology/candidates/cand-3/review', method: 'POST' },
+      body: { decision: 'approve', note: 'ok' },
+    },
+  );
   assert.deepEqual(forwardRequest('rebind', { model: 'm-1', prefixMap: { 'file:///a': 'file:///b' } }), {
     target: { endpoint: '/ontology/grounding/m-1/rebind', method: 'POST' },
     body: { prefixMap: { 'file:///a': 'file:///b' } },
@@ -108,7 +115,7 @@ test('executeAction runs whitelisted targets through the control plane and fails
       { viewId: 'view-actions', actionId: 'approve', payload: { candidateId: 'cand-1', reason: 'ok' } },
     );
     assert.equal(calls.length, 2);
-    assert.deepEqual(calls[1]?.payload, { reason: 'ok' });
+    assert.deepEqual(calls[1]?.payload, { reason: 'ok', decision: 'approve' });
     assert.equal(calls[1]?.principal, '');
     assert.deepEqual(calls[1]?.headers, {});
     assert.deepEqual(approved.execution, { status: 200, results: { target: '/ontology/candidates/cand-1/review' } });

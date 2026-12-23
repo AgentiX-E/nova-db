@@ -213,6 +213,8 @@ export type NovaErrorCode =
   | 'E_LEARNING_DANGLING_REFERENCE'
   | 'E_LEARNING_DUPLICATE_ENTITY'
   | 'E_HITL_ILLEGAL_TRANSITION'
+  | 'E_ONTOLOGY_LEARNING_DISABLED'
+  | 'E_CANDIDATE_NOT_FOUND'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -534,6 +536,8 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_LEARNING_DANGLING_REFERENCE: { status: 422, title: 'Learning proposal references an absent ontology class', retryable: false },
   E_LEARNING_DUPLICATE_ENTITY: { status: 409, title: 'Learning proposal duplicates an existing entity IRI', retryable: false },
   E_HITL_ILLEGAL_TRANSITION: { status: 409, title: 'HITL proposal transition is not permitted', retryable: false },
+  E_ONTOLOGY_LEARNING_DISABLED: { status: 404, title: 'Ontology learning is not enabled', retryable: false },
+  E_CANDIDATE_NOT_FOUND: { status: 404, title: 'Learning candidate not found', retryable: false },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };
 

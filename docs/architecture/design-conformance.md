@@ -674,9 +674,12 @@ document faces over committed ontology records, with an `ontology` startup block
 - **Errors.** `NovaErrorCode` and `CATALOG` add `E_ONTOLOGY_EPOCH_FENCED` (409),
   `E_ONTOLOGY_UNKNOWN_PROJECTION` (404), `E_MAPPING_BASE_MISMATCH` (412),
   `E_MAPPING_TYPE_INCOMPATIBLE` (422), `E_LEARNING_DANGLING_REFERENCE` (422),
-  `E_LEARNING_DUPLICATE_ENTITY` (409) and `E_HITL_ILLEGAL_TRANSITION` (409). Only the first
-  is emitted by a live route; the rest are catalogued for the still-open mapping, learning
-  and HITL routes.
+  `E_LEARNING_DUPLICATE_ENTITY` (409) and `E_HITL_ILLEGAL_TRANSITION` (409); D-N9k adds
+  `E_ONTOLOGY_LEARNING_DISABLED` (404) and `E_CANDIDATE_NOT_FOUND` (404). The projection
+  epoch fence, the D-N9k learning routes (`E_ONTOLOGY_LEARNING_DISABLED`,
+  `E_CANDIDATE_NOT_FOUND`, `E_LEARNING_DUPLICATE_ENTITY`, `E_HITL_ILLEGAL_TRANSITION`) are
+  emitted by live handlers; `E_ONTOLOGY_UNKNOWN_PROJECTION`, `E_MAPPING_BASE_MISMATCH`,
+  `E_MAPPING_TYPE_INCOMPATIBLE` and `E_LEARNING_DANGLING_REFERENCE` remain catalogued.
 - **Honest coverage.** `OWL2RL_IMPLEMENTED_RULES` lists the 17 rules the in-kernel
   materialiser applies, `OWL2RL_FALSE_HEADED_IMPLEMENTED` the single false-headed rule,
   and `OWL2RL_COVERAGE` reports 17/78 and 1/17 in every entailment and validation response;
@@ -1668,12 +1671,91 @@ document faces over committed ontology records, with an `ontology` startup block
   `node/http/control-plane.ts` at 100 percent), lint clean across 238 modules, the layout
   gate (11 documented packages, 0 known deviations) and the documentation gate. Cost is
   CNY 0.
-- **Honest gaps.** The ontology candidate review control-plane route is not implemented,
-  so `approve`/`reject`/`edit` fail closed rather than executing; internal control-plane
-  invocations reuse the caller's tenant-scoped tables without re-running
-  `dataPlaneOperation` authorization (none of the current whitelisted targets are mapped to
-  a data-plane operation); real OpenUI host rendering and multi-process state merging
-  remain open.
+- **Honest gaps.** The ontology candidate review control-plane route was not implemented by
+  D-N9j, so `approve`/`reject`/`edit` failed closed; D-N9k registers the review route and
+  makes those actions execute. Internal control-plane invocations reuse the caller's
+  tenant-scoped tables without re-running `dataPlaneOperation` authorization (none of the
+  current whitelisted targets are mapped to a data-plane operation); real OpenUI host
+  rendering and multi-process state merging remain open.
+
+## D-N9k corrections (Ontology learning control plane and candidate review)
+
+- **Modules.** `packages/specs/src/core/config.ts` (`OntologyLearningConfig` under
+  `OntologyConfig.learning`, exported from the specs index); `packages/node/src/config.ts`
+  (closed `ontology.learning.*` parsing and freezing); `packages/node/src/errors.ts`
+  (`E_ONTOLOGY_LEARNING_DISABLED` 404, `E_CANDIDATE_NOT_FOUND` 404);
+  `packages/node/src/ontology/learning/{axioms.ts,learner.ts,candidates.ts,index.ts}`;
+  `packages/node/src/ontology/index.ts`; `packages/node/src/service/ontology-learning.ts`;
+  `packages/node/src/http/server.ts` (six routes);
+  `packages/extensions/workbench/src/actions.ts` (review actions write the action id as the
+  authoritative `decision`); tests
+  `packages/node/test/{ontology-learning-units.test.ts,ontology-learning-service.test.ts,ontology-learning-http.test.ts}`
+  and updated `config.test.ts`, `workbench-action-execute.test.ts` and
+  `workbench-control-http.test.ts`.
+- **Behavior.** Learning is deterministic and model-free: `axioms.ts` parses closed
+  `class`/`property`/`term` axioms with provenance (`property` requires a table, duplicate
+  IRIs answer `409 E_LEARNING_DUPLICATE_ENTITY`), `learner.ts` extracts and folds n-gram
+  term axioms (`stopwords`, `minCount`, `maxWords`, `minCohesion`) and composes a candidate
+  from the requested tables only (coverage rounded to four decimals, missing tables
+  reported), and `candidates.ts` owns the candidate record shapes, SHA-256 `sha256:<hex>`
+  digest, deterministic `cand-<12hex>` id, `ZERO_LEARNING_STATS` (`llmCalls: 0`) and the
+  review state machine. `OntologyLearningService` accepts a validated learn request with an
+  optional 1..128 character `Idempotency-Key` (same digest replays the same job with
+  `duplicate: true`; different digest `409 E_IDEMPOTENCY_CONFLICT`), returns `202` with
+  `{jobId, state}` and `Location: /ontology/jobs/{jobId}`, completes the job on a queued
+  microtask (`RUNNING -> SUCCEEDED`, or `FAILED` with `{code, detail}`; non-Nova errors
+  normalise to `E_INTERNAL`), creates `novadb_learning_candidates` on first completion and
+  persists the candidate. `GET /ontology/jobs/{jobId}`, `GET /ontology/candidates`
+  (`cursor`/`limit` over ordinals), `GET /ontology/candidates/{id}`,
+  `POST /ontology/candidates/{id}/review` and `GET /ontology/candidates/{id}/stream` expose
+  the plane. Review accepts `IN_REVIEW` only: `approve` stores `APPROVED`/`provisional:
+  false` with epoch equal to the tenant approved count plus one; `reject` stores `REJECTED`;
+  `edit` requires `editedAxioms`, writes a new `IN_REVIEW` candidate and marks the old one
+  `SUPERSEDED` through one `batchWrite` with `VERSION_EQ`/`NOT_EXISTS` conditions while
+  `approve`/`reject` use `putItem` `ifMatch`; conditional-check failures map to
+  `409 E_HITL_ILLEGAL_TRANSITION`. The candidate stream emits seven dense AG-UI events
+  (`RUN_STARTED`, `STEP_STARTED learning`, one `connector.pull` tool-call pair per learned
+  table, `STEP_FINISHED learning`, `STATE_SNAPSHOT`, `CUSTOM on_interrupt`) as SSE frames.
+  Workbench `approve`/`reject`/`edit` actions now inject their action id as `decision`, so
+  the D-N9j control-plane execution reviews the candidate for real. Learning is disabled by
+  default (`ontology.learning.enabled: false`): every route answers
+  `404 E_ONTOLOGY_LEARNING_DISABLED` until enabled.
+- **Defects corrected during the iteration.** `composeCandidate` initially let learned
+  tables that were not requested leak into the composed axioms and coverage; it now filters
+  learned samples to the requested set (unit evidence asserts the stray table is excluded,
+  coverage 0.6667 and `missingTables: ["t"]`). `extractTermAxioms` had an unreachable
+  `shorter.length > longer.length` guard in `containsSequence` and an unreachable
+  `rarest === 0` branch; the guard was removed and the unigram/multi-word passes were merged
+  into one loop, with a folding test (`["a b c","x y"]`) covering the longest-match fold.
+  Review concurrency failures from the engine (`E_CONDITIONAL_CHECK_FAILED`,
+  `E_PRECONDITION_FAILED`) were initially unwrapped; they now map to
+  `409 E_HITL_ILLEGAL_TRANSITION`.
+- **Honest gaps.** Learning jobs and idempotency keys are process-local (not durable across
+  restarts or shared across processes); candidate listing scans the tenant candidate table
+  without a secondary index; `maxRepair` is accepted and recorded in job parameters but no
+  automatic re-proposal loop is wired; the candidate stream is a replayed snapshot rather
+  than a live subscription; `POST /ontology/runs/{runId}/resume` and `POST /ontology/ground`
+  remain unrouted; `E_LEARNING_DANGLING_REFERENCE`,
+  `E_ONTOLOGY_UNKNOWN_PROJECTION`, `E_MAPPING_BASE_MISMATCH` and
+  `E_MAPPING_TYPE_INCOMPATIBLE` remain unemitted by any handler.
+- **Evidence.** 15 new tests: `ontology-learning-units.test.ts` (7 tests over
+  tokenisation, field/string collection and IRI encoding; `parseLearnRequest` matrix;
+  `parseAxioms`/`parseReviewRequest` closed sets and error matrix; `composeCandidate` and
+  `extractTermAxioms` boundaries, folding and filtering; candidate records, digests and
+  review transitions; AG-UI sequence and SSE frames with plain-text sequences),
+  `ontology-learning-service.test.ts` (6 tests over disabled fail-closed routes, job
+  lifecycle and candidate persistence, idempotent replay/conflict and tenant isolation,
+  cursor paging across engine scans, approve/reject/edit with epoch accumulation and
+  concurrency-conflict mapping, and completion-failure `FAILED` jobs), and
+  `ontology-learning-http.test.ts` (2 real HTTP tests over the six routes, the duplicate
+  key `checks.idempotentDuplicate` envelope, SSE frame sequence, review state machine,
+  Workbench action execution with audit subject `approve`, tenant isolation, error matrix
+  and disabled routes), plus the updated config and Workbench action tests. Verified by
+  610 real tests, 123 source files at or above 95 percent in all four dimensions (104 at
+  100 percent; `ontology/learning/{axioms,candidates,index,learner}.ts` and
+  `service/ontology-learning.ts` at 100 percent in all four dimensions, worst file 96.25
+  percent branches), lint clean across 246 modules, the layout gate (11 documented packages,
+  0 known deviations) and the documentation gate. Cost is CNY 0.
 
 ## Remaining remediation sequence
 
@@ -1736,10 +1818,11 @@ document faces over committed ontology records, with an `ontology` startup block
    deletion, cache eviction and cross-process state file locking by D-N9e, and Workbench
    transcript export with bounded stream reconnection by D-N9f, table column widths with
    server-side sorting by D-N9g, benchmark provider retry hardening by D-N9h, long-lived
-   incremental subscriptions by D-N9i and Workbench control-plane action execution by D-N9j
-   (WAL integration/CDC, transactions, consumer groups, snappy/lz4, service-supplied
-   condition keys, multi-process state merging, the ontology candidate review control plane
-   and real OpenUI host rendering remain open).
+   incremental subscriptions by D-N9i, Workbench control-plane action execution by D-N9j and
+   the ontology learning control plane with candidate review by D-N9k (WAL integration/CDC,
+   transactions, consumer groups, snappy/lz4, service-supplied condition keys, multi-process
+   state merging, durable multi-process learning jobs, real OpenUI host rendering and the
+   unrouted `/ontology/runs/{runId}/resume` and `/ontology/ground` surfaces remain open).
 
 ## Rules for future iterations
 

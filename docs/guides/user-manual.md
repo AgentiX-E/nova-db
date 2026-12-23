@@ -220,7 +220,11 @@ Errors use `application/problem+json`:
 | `E_ROLE_RESERVED` | 409 | Attempt to overwrite or delete a reserved role |
 | `E_AUDIT_WRITER_ESCAPE` | 403 | Tenant caller requested the platform audit chain |
 | `E_MANIFEST_NOT_FOUND` | 404 | Frozen manifest id does not exist |
-| `E_ONTOLOGY_BAD_QUERY` | 422 | Malformed ontology query, projection or grounding request body or field; SPARQL parse, path-budget, poison-graph, write-statement or service refusals on `POST /v1/ontology/query` carry the original code in `context.cause` |
+| `E_ONTOLOGY_BAD_QUERY` | 422 | Malformed ontology query, projection, grounding or learning request body or field; SPARQL parse, path-budget, poison-graph, write-statement or service refusals on `POST /v1/ontology/query` carry the original code in `context.cause` |
+| `E_ONTOLOGY_LEARNING_DISABLED` | 404 | A learning or candidate route was called while `ontology.learning.enabled` is false (the default) |
+| `E_CANDIDATE_NOT_FOUND` | 404 | Learning candidate id does not exist in the caller's tenant |
+| `E_LEARNING_DUPLICATE_ENTITY` | 409 | An edited axiom set repeats an IRI |
+| `E_HITL_ILLEGAL_TRANSITION` | 409 | Review decision on a candidate that is not `IN_REVIEW`, or a review write lost a concurrent version race |
 | `E_ONTOLOGY_UNKNOWN_IRI` | 404 | A grounding term or a traversal start class is not declared in the selected model or ontology document |
 | `E_ONTOLOGY_EPOCH_FENCED` | 409 | A projection request pinned an `epoch` that differs from the published closure epoch; retryable, `context.publishedClosureEpoch` is current |
 | `E_MAPPING_UNKNOWN_TERM` | 422 | A grounded term's bound table or column is absent from the current catalog |
@@ -260,11 +264,11 @@ Errors use `application/problem+json`:
 | `E_AI_STATE_CORRUPT` | 500 | Persisted AI state failed schema, version, range or provider validation at startup |
 | `E_AI_STATE_PERSIST_FAILED` | 500 | Persisted AI state could not be written atomically; in-memory state is retained and the error is retryable |
 
-The node error catalog also reserves six codes for mapping, learning and HITL routes that are
-not yet wired (`E_ONTOLOGY_UNKNOWN_PROJECTION` 404, `E_MAPPING_BASE_MISMATCH` 412,
-`E_MAPPING_TYPE_INCOMPATIBLE` 422, `E_LEARNING_DANGLING_REFERENCE` 422,
-`E_LEARNING_DUPLICATE_ENTITY` 409 and `E_HITL_ILLEGAL_TRANSITION` 409); they are not
-emitted by any current handler.
+The node error catalog also reserves six codes for mapping, learning and HITL routes:
+`E_LEARNING_DUPLICATE_ENTITY` 409 and `E_HITL_ILLEGAL_TRANSITION` 409 are emitted by the
+learning review route (section 7.10), while `E_ONTOLOGY_UNKNOWN_PROJECTION` 404,
+`E_MAPPING_BASE_MISMATCH` 412, `E_MAPPING_TYPE_INCOMPATIBLE` 422 and
+`E_LEARNING_DANGLING_REFERENCE` 422 are not emitted by any current handler.
 
 ## 6. Idempotency, pagination, and limits
 
@@ -706,9 +710,13 @@ For `approve`, `reject`, `edit` (with a string `candidateId`) and `rebind` (with
 path-addressing field from the payload and executes the target in-process through the host
 router with the caller's tenant, principal and authorization headers, returning the
 target's reply as `execution: {status, results}`. `/ontology/grounding/{model}/rebind`
-therefore really persists the rebound model; `approve`/`reject`/`edit` refuse with
-`404 E_ACTION_TARGET_UNAVAILABLE` because the candidate review route is not registered,
-and target failures (`404 E_NOT_FOUND`, `422 E_ONTOLOGY_BAD_QUERY`, ...) propagate as
+therefore really persists the rebound model, and `approve`/`reject`/`edit` execute
+`POST /ontology/candidates/{candidateId}/review`: the action id is written into the
+forwarded body as the authoritative `decision` (overriding any `decision` in the payload),
+so the view action always reviews with its own decision. Because learning is disabled by
+default those actions answer `404 E_ONTOLOGY_LEARNING_DISABLED` until
+`ontology.learning.enabled` is true; other target failures (`404 E_CANDIDATE_NOT_FOUND`,
+`409 E_HITL_ILLEGAL_TRANSITION`, `422 E_ONTOLOGY_BAD_QUERY`, ...) propagate as
 problem+json. A refused or failed action writes no accepted audit entry. When audit is
 enabled the successful dispatch appends an `action.dispatch` entry whose `subject` is the
 action id and whose receipt `{seq, head}` accompanies the result; replay recomputes it and
@@ -1352,6 +1360,52 @@ masking and condition-language authorization (`checks.authz.bindingId` is not em
 projection input from catalog/binding/vocabulary commit artifacts, ABox generation from table
 rows, and the `ontology.mapping.sync` scanner.
 
+### 7.10 Ontology learning control plane
+
+The deterministic learning plane lives in `packages/node/src/ontology/learning` and
+`packages/node/src/service/ontology-learning.ts`. It proposes candidate ontology axioms
+from existing tables and optional literal texts with no model call: every candidate carries
+`stats: {llmCalls: 0, repairs: 0, judgeRejections: 0, fallbackToDirectMapping: 0}`.
+Learning is disabled by default (`ontology.learning.enabled: false`); while disabled every
+route in this section answers `404 E_ONTOLOGY_LEARNING_DISABLED`. Candidates persist in the
+tenant-scoped `novadb_learning_candidates` table (created on first successful completion);
+jobs and idempotency keys live in process memory.
+
+| Route | Contract |
+|---|---|
+| `POST /ontology/learn` | Closed body `{sourceId?, tables, texts?, mode?, maxRepair?, maxCandidates?, reasoning?}`: `sourceId` defaults to `default`, `tables` must be a non-empty string array (duplicates collapse), `texts` is an optional string array, `mode` is `propose-and-ground`, `maxRepair` is `0`–`16` (default from configuration), `maxCandidates` is `1`–`1000` (default `50`), `reasoning` is `{enabled?, effort?}`. Answers `202` with `results: {jobId, state}` (`state` is `RUNNING`), `duplicate: false` and `Location: /ontology/jobs/{jobId}`. A 1–128 character `Idempotency-Key` replays the same request digest with `duplicate: true` and the same job, while a different digest answers `409 E_IDEMPOTENCY_CONFLICT`. At least one requested table must exist, otherwise `422 E_ONTOLOGY_BAD_QUERY`; a valid request completes on a queued microtask and persists one `IN_REVIEW` candidate |
+| `GET /ontology/jobs/{jobId}` | `200` with `results: {job}`: `jobId`, `kind: "ONTOLOGY_LEARN"`, `state` (`RUNNING`, `SUCCEEDED` or `FAILED`), echoed `params`, `result` (on success `{candidateId, digest, axiomCount, coverage}`) and `error: {code, detail}` on failure. Unknown jobs answer `404 E_NOT_FOUND` |
+| `GET /ontology/candidates` | Query `cursor?` (decimal ordinal of the last row of the previous page) and `limit?`; answers `200` with `results: {candidates, nextCursor}`. Each summary carries `candidateId`, `sourceId`, `state`, `coverage`, `provisional`, `digest` and `axiomCount`; `nextCursor` is `null` on the last page |
+| `GET /ontology/candidates/{id}` | `200` with `results: {candidate}` adding `axioms` (each `{kind, iri, label, provenance}` with `kind` one of `class`, `property`, `term`), `stats` and `missingTables`. Unknown candidates answer `404 E_CANDIDATE_NOT_FOUND` |
+| `POST /ontology/candidates/{id}/review` | Closed body `{actor?, decision, note?, editedAxioms?}`; `actor` defaults to the request principal, `decision` is `approve`, `reject` or `edit`, `editedAxioms` is required for `edit` and refused otherwise. Answers `200` with `results: {candidateId, state, epoch, digest}` |
+| `GET /ontology/candidates/{id}/stream` | `200` `text/event-stream` with dense `id:` frames for seven AG-UI events: `RUN_STARTED`, `STEP_STARTED` (`learning`), one `TOOL_CALL_START`/`TOOL_CALL_END` pair named `connector.pull` per learned table, `STEP_FINISHED`, `STATE_SNAPSHOT` and `CUSTOM on_interrupt` handing the candidate to human review |
+
+Review is a state machine over `IN_REVIEW -> APPROVED`, `IN_REVIEW -> REJECTED` and
+`IN_REVIEW -> (new IN_REVIEW, old SUPERSEDED)`. Only `IN_REVIEW` candidates can be
+reviewed; any other state answers `409 E_HITL_ILLEGAL_TRANSITION`. `approve` sets
+`provisional: false` and returns `epoch` equal to the tenant's approved candidate count
+plus one; `reject` keeps the epoch count. `edit` atomically writes the new candidate and the
+`SUPERSEDED` old candidate in one `batchWrite` guarded by `VERSION_EQ` on the old item and
+`NOT_EXISTS` on the new id; a concurrent write race maps to
+`409 E_HITL_ILLEGAL_TRANSITION`. `editedAxioms` must be a non-empty array whose `provenance`
+carries a table for `property` axioms; malformed entries answer `422 E_ONTOLOGY_BAD_QUERY`
+and repeated IRIs answer `409 E_LEARNING_DUPLICATE_ENTITY`. `approve` and `reject` persist
+with `putItem` `ifMatch`.
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/ontology/learn \
+  -H 'content-type: application/json' -H 'Idempotency-Key: learn-1' \
+  -d '{"sourceId":"erp","tables":["orders"],"texts":["purchase order"]}'
+
+curl -s http://127.0.0.1:8080/ontology/jobs/job-learn-1
+curl -s 'http://127.0.0.1:8080/ontology/candidates?limit=10'
+curl -s http://127.0.0.1:8080/ontology/candidates/<candidateId>
+
+curl -sN http://127.0.0.1:8080/ontology/candidates/<candidateId>/stream
+curl -s -X POST http://127.0.0.1:8080/ontology/candidates/<candidateId>/review \
+  -H 'content-type: application/json' -d '{"decision":"approve"}'
+```
+
 ## 8. Configuration
 
 Configuration follows a three-level permission model: **frozen** (immutable after startup),
@@ -1365,7 +1419,7 @@ through the control plane).
 | AI budget, routing and cache | `ai.budget.enabled`, `ai.budget.maxTokensPerTenant`, `ai.budget.maxTokensPerRun`, `ai.budget.promptPerMillionCny`, `ai.budget.completionPerMillionCny`, `ai.budget.embeddingPerMillionCny`, `ai.routing.enabled`, `ai.routing.strongModel`, `ai.routing.weakModel`, `ai.routing.strongReasoningStyle`, `ai.routing.weakReasoningStyle`, `ai.embedding.cache.enabled`, `ai.embedding.cache.scope`, `ai.embedding.cache.maxEntries`, `ai.usage.scope` | startup | budget disabled, caps `0`/`0`, prices `0`; routing disabled, models `null`; cache enabled, scope `tenant`, max entries `1024`; usage scope `tenant` |
 | AI state persistence | `ai.persistence.enabled` | startup | `true`; atomically writes ledger, cache and runtime providers to `ai-state.json` in `dataDir` (mode `0600`) and restores them on restart |
 | Extension switches | `extensions.workbench`, `extensions.ai`, `extensions.monitor`, `extensions.aws`, `extensions.gcp`, `extensions.mqs`, `extensions.virtualization` | startup | all `true`; each value must be a boolean; disabling a capability removes its routes, static assets, OpenAI facade and `/capabilities` entry (requests answer `404 E_NOT_FOUND`) |
-| Ontology learning | `ontology.learning.enabled`, `ontology.learning.minCount`, `ontology.learning.maxWords`, `ontology.learning.minCohesion` | startup | disabled, `1`, `3`, `0.5` |
+| Ontology learning | `ontology.learning.enabled`, `ontology.learning.stopwords`, `ontology.learning.minCount`, `ontology.learning.maxWords`, `ontology.learning.minCohesion`, `ontology.learning.maxRepair` | startup | disabled, `[]`, `1` (`1`–`1000000`), `3` (`1`–`8`), `0.5` (`0`–`1`), `0` (`0`–`16`) |
 | Workbench session | `workbench.link.maxHops`, `workbench.link.channels`, `workbench.transports.offered`, `workbench.transports.accept`, `workbench.transports.require`, `workbench.transports.mode`, `workbench.audit.enabled`, `workbench.actionForwarding` | startup | `16`, `[]`, `["sse","long-poll"]`, `[]`, `["transport.resume"]`, `"strict"`, `false`, `true` |
 | Workbench session persistence | `workbench.persistence.enabled` | startup | `true`; atomically writes link buses, audit chains, stored views and cached result sets to `workbench-state.json` in `dataDir` (mode `0600`, schema version 2 with version 1 migration) and restores them on restart |
 | Workbench control plane | `workbench.copy.availableLocales`, `workbench.copy.defaultLocale`, `workbench.copy.fallbackLocale`, `workbench.copy.catalogs`, `workbench.supportedMajors`, `workbench.allowThirdPartyRenderers`, `workbench.rendererDefaultPriority` | startup | `["zh-CN"]`, `"zh-CN"`, `null`, `{}`, `[1]`, `false`, `100` |

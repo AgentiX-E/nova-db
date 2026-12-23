@@ -51,6 +51,7 @@ export type {
   OntologyConfig,
   OntologyEntailment,
   OntologyGroundingConfig,
+  OntologyLearningConfig,
   OntologyMappingSyncConfig,
   OntologyProjectionConfig,
   PgConfig,

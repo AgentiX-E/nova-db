@@ -942,6 +942,45 @@ batches decode, control batches are skipped, but transactional coordinator APIs 
 served), no idempotent-producer sequence tracking, no consumer-group coordinator
 protocol and no snappy or lz4 decompression.
 
+### 3.14 Ontology learning control plane (D-N9k)
+
+Deterministic ontology learning runs as a kernel service
+(`packages/node/src/service/ontology-learning.ts`) over three pure modules in
+`packages/node/src/ontology/learning`: `axioms.ts` validates closed `class`/`property`/`term`
+axioms with provenance, `learner.ts` extracts class, property and term axioms from table
+samples and literal texts (`extractTermAxioms` applies stop words, `minCount`, `maxWords`,
+`minCohesion` n-gram cohesion and longest-match folding) and composes one candidate with
+`coverage` and `missingTables`, and `candidates.ts` owns the candidate record shapes, the
+SHA-256 content digest, the deterministic `cand-<12hex>` id, the review state machine and
+the AG-UI candidate stream. Learning is deterministic and performs no model call; candidate
+statistics are frozen zero counters (`llmCalls`, `repairs`, `judgeRejections`,
+`fallbackToDirectMapping`).
+
+The node HTTP composition root registers six control routes on the five-key envelope:
+
+| Route | Contract |
+|---|---|
+| `POST /ontology/learn` | `202` with `results: {jobId, state}`, `duplicate` and `Location: /ontology/jobs/{jobId}`; validates the closed body and an optional `Idempotency-Key` (1..128 characters; same request digest replays, different digest answers `409 E_IDEMPOTENCY_CONFLICT`); the job is `RUNNING` when accepted and completes on a queued microtask into one persisted candidate |
+| `GET /ontology/jobs/{jobId}` | `200` with `results: {job}`; job states `RUNNING`, `SUCCEEDED` (result `{candidateId, digest, axiomCount, coverage}`) or `FAILED` (catalogued `error {code, detail}`) |
+| `GET /ontology/candidates` | `200` with `results: {candidates, nextCursor}`; `cursor` is the decimal ordinal of the last item of the previous page, `limit` defaults to `limits.defaultPageSize` and is bounded by `limits.maxPageSize` |
+| `GET /ontology/candidates/{id}` | `200` with `results: {candidate}` including `axioms`, `stats`, `missingTables`, `coverage`, `digest`, `state` and `provisional` |
+| `POST /ontology/candidates/{id}/review` | `200` with `results: {candidateId, state, epoch, digest}`; closed body `actor?`, `decision` (`approve`/`reject`/`edit`), `note?`, `editedAxioms?` (required for `edit`, refused otherwise) |
+| `GET /ontology/candidates/{id}/stream` | `text/event-stream` with dense `id:` frames carrying the AG-UI sequence `RUN_STARTED`, `STEP_STARTED learning`, one `TOOL_CALL_START`/`TOOL_CALL_END connector.pull` pair per learned table, `STEP_FINISHED learning`, `STATE_SNAPSHOT` and `CUSTOM on_interrupt` |
+
+Candidates persist in the per-tenant `novadb_learning_candidates` table, created on first
+successful completion, while jobs and idempotency keys stay in process memory. The review
+state machine accepts only `IN_REVIEW` as a source state: `approve` answers `APPROVED`,
+`provisional: false` and epoch equal to the tenant approved count plus one; `reject` ends
+the candidate as `REJECTED`; `edit` writes a new `IN_REVIEW` candidate and marks the old one
+`SUPERSEDED` in one `batchWrite` guarded by `VERSION_EQ` on the old item and `NOT_EXISTS` on
+the new id, while `approve`/`reject` use `putItem` with `ifMatch`. Any other transition and a
+concurrent version conflict answer `409 E_HITL_ILLEGAL_TRANSITION`; duplicate axiom IRIs
+answer `409 E_LEARNING_DUPLICATE_ENTITY`. Every route fails closed with
+`404 E_ONTOLOGY_LEARNING_DISABLED` while `ontology.learning.enabled` is false (the default),
+and unknown candidates answer `404 E_CANDIDATE_NOT_FOUND`. The Workbench action adapter
+writes the action id (`approve`/`reject`/`edit`) into the forwarded body as the
+authoritative `decision`, so those view actions execute this review route in process.
+
 ## 4. Data model
 
 Five user-facing concepts cover the entire API:

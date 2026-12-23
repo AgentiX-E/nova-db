@@ -79,6 +79,7 @@ import {
   type GroundingTableDefinition,
   type RdfTriple,
 } from '../ontology/index.ts';
+import { OntologyLearningService } from '../service/ontology-learning.ts';
 
 const BASE_CAPABILITIES: readonly string[] = [
   'tables',
@@ -109,6 +110,7 @@ const LIST_TABLES_QUERY_KEYS = new Set(['cursor', 'limit']);
 const ITEM_QUERY_KEYS = new Set(['sortKey']);
 const NO_QUERY_KEYS: ReadonlySet<string> = new Set();
 const VIEW_LIST_QUERY_KEYS = new Set(['cursor', 'limit']);
+const CANDIDATES_QUERY_KEYS = new Set(['cursor', 'limit']);
 const JOBS_QUERY_KEYS = new Set(['cursor', 'limit', 'state', 'kind']);
 const CLUSTER_QUERY_KEYS = new Set(['include']);
 const BINDING_DELETE_QUERY_KEYS = new Set(['bindingId']);
@@ -573,6 +575,16 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   });
   const router = new Router<RequestContext, Reply>();
   const lsn = (): number => engine.lsn;
+  const learningService = new OntologyLearningService(engine, {
+    enabled: config.ontology.learning.enabled,
+    stopwords: config.ontology.learning.stopwords,
+    minCount: config.ontology.learning.minCount,
+    maxWords: config.ontology.learning.maxWords,
+    minCohesion: config.ontology.learning.minCohesion,
+    maxRepair: config.ontology.learning.maxRepair,
+    defaultPageSize: config.limits.defaultPageSize,
+    maxPageSize: config.limits.maxPageSize,
+  });
   const staticAssets = new Map<string, WorkbenchAssetLoader>();
   const workbenchGateway =
     config.extensions.workbench
@@ -1122,6 +1134,73 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     };
   });
   }
+
+  router.add('POST', '/ontology/learn', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const outcome = learningService.learn(ctx.tenant, ctx.body, ctx.idempotencyKey);
+    return {
+      status: 202,
+      results: { jobId: outcome.job.jobId, state: outcome.job.state },
+      applied: engine.lsn,
+      duplicate: outcome.duplicate,
+      headers: { location: `/ontology/jobs/${outcome.job.jobId}` },
+    };
+  });
+
+  router.add('GET', '/ontology/candidates', (_params, ctx) => {
+    checkQueryKeys(ctx.url, CANDIDATES_QUERY_KEYS);
+    const cursor = ctx.url.searchParams.get('cursor');
+    const limit = parseLimitParam(ctx.url);
+    const outcome = learningService.listCandidates(ctx.tenant, {
+      ...(cursor === null ? {} : { cursor }),
+      ...(limit === undefined ? {} : { limit }),
+    });
+    return { status: 200, results: outcome, applied: engine.lsn };
+  });
+
+  router.add('GET', '/ontology/candidates/:id', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return {
+      status: 200,
+      results: { candidate: learningService.getCandidate(ctx.tenant, params.id!) },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('POST', '/ontology/candidates/:id/review', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return {
+      status: 200,
+      results: learningService.review(ctx.tenant, ctx.principal, params.id!, ctx.body),
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('GET', '/ontology/candidates/:id/stream', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const frames = learningService.candidateStream(ctx.tenant, params.id!);
+    return {
+      status: 200,
+      applied: engine.lsn,
+      stream: async (res) => {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-store',
+          'x-accel-buffering': 'no',
+        });
+        res.end(frames);
+      },
+    };
+  });
+
+  router.add('GET', '/ontology/jobs/:jobId', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return {
+      status: 200,
+      results: { job: learningService.getJob(ctx.tenant, params.jobId!) },
+      applied: engine.lsn,
+    };
+  });
 
   const jobAccepted = (job: JobRecord, duplicate: boolean): Reply => ({
     status: 202,

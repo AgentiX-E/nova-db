@@ -854,6 +854,14 @@ test('ontology configuration defaults, explicit values and frozen fields', () =>
     },
     grounding: { maxMentions: 256, caseFold: true },
     mapping: { sync: { enabled: false, intervalMillis: 60_000, autoPublish: false } },
+    learning: {
+      enabled: false,
+      stopwords: [],
+      minCount: 1,
+      maxWords: 3,
+      minCohesion: 0.5,
+      maxRepair: 0,
+    },
   });
   assert.ok(Object.isFrozen(defaults.ontology));
   assert.ok(Object.isFrozen(defaults.ontology.projection));
@@ -861,6 +869,8 @@ test('ontology configuration defaults, explicit values and frozen fields', () =>
   assert.ok(Object.isFrozen(defaults.ontology.projection.closure));
   assert.ok(Object.isFrozen(defaults.ontology.grounding));
   assert.ok(Object.isFrozen(defaults.ontology.mapping.sync));
+  assert.ok(Object.isFrozen(defaults.ontology.learning));
+  assert.ok(Object.isFrozen(defaults.ontology.learning.stopwords));
   const configured = parseUserConfig({
     dataDir: '/tmp/nova',
     ontology: {
@@ -871,6 +881,14 @@ test('ontology configuration defaults, explicit values and frozen fields', () =>
       },
       grounding: { maxMentions: 10 },
       mapping: { sync: { enabled: true, intervalMillis: 1000 } },
+      learning: {
+        enabled: true,
+        stopwords: ['the', 'of'],
+        minCount: 2,
+        maxWords: 4,
+        minCohesion: 0.25,
+        maxRepair: 2,
+      },
     },
   });
   assert.deepEqual(configured.ontology, {
@@ -882,14 +900,27 @@ test('ontology configuration defaults, explicit values and frozen fields', () =>
     },
     grounding: { maxMentions: 10, caseFold: true },
     mapping: { sync: { enabled: true, intervalMillis: 1000, autoPublish: false } },
+    learning: {
+      enabled: true,
+      stopwords: ['the', 'of'],
+      minCount: 2,
+      maxWords: 4,
+      minCohesion: 0.25,
+      maxRepair: 2,
+    },
   });
   const partial = parseUserConfig({
     dataDir: '/tmp/nova',
-    ontology: { projection: { entailment: {} }, grounding: {}, mapping: { sync: {} } },
+    ontology: { projection: { entailment: {} }, grounding: {}, mapping: { sync: {} }, learning: {} },
   });
   assert.equal(partial.ontology.projection.entailment.default, 'none');
   assert.equal(partial.ontology.grounding.maxMentions, 256);
   assert.equal(partial.ontology.mapping.sync.intervalMillis, 60_000);
+  assert.equal(partial.ontology.learning.enabled, false);
+  assert.equal(partial.ontology.learning.minCount, 1);
+  assert.equal(partial.ontology.learning.maxWords, 3);
+  assert.equal(partial.ontology.learning.minCohesion, 0.5);
+  assert.equal(partial.ontology.learning.maxRepair, 0);
 });
 
 test('ontology configuration rejects malformed and frozen-unsafe values', () => {
@@ -918,6 +949,20 @@ test('ontology configuration rejects malformed and frozen-unsafe values', () => 
     [{ mapping: { sync: { intervalMillis: 1.2 } } }, 'ontology.mapping.sync.intervalMillis: must be an integer'],
     [{ mapping: { sync: { autoPublish: 'yes' } } }, 'ontology.mapping.sync.autoPublish: must be a boolean'],
     [{ mapping: { sync: { autoPublish: true } } }, 'ontology.mapping.sync.autoPublish: is frozen and cannot be enabled'],
+    [{ learning: 'x' }, 'ontology.learning: must be an object'],
+    [{ learning: { extra: true } }, 'ontology.learning.extra: unknown configuration key'],
+    [{ learning: { enabled: 'yes' } }, 'ontology.learning.enabled: must be a boolean'],
+    [{ learning: { stopwords: 'x' } }, 'ontology.learning.stopwords: must be an array of non-empty strings'],
+    [{ learning: { stopwords: ['ok', ''] } }, 'ontology.learning.stopwords: must be an array of non-empty strings'],
+    [{ learning: { minCount: 0 } }, 'ontology.learning.minCount: must be in [1, 1000000]'],
+    [{ learning: { minCount: 1.5 } }, 'ontology.learning.minCount: must be an integer'],
+    [{ learning: { maxWords: 9 } }, 'ontology.learning.maxWords: must be in [1, 8]'],
+    [{ learning: { maxWords: '3' } }, 'ontology.learning.maxWords: must be an integer'],
+    [{ learning: { minCohesion: 1.5 } }, 'ontology.learning.minCohesion: must be a finite number in [0, 1]'],
+    [{ learning: { minCohesion: 'x' } }, 'ontology.learning.minCohesion: must be a finite number in [0, 1]'],
+    [{ learning: { minCohesion: Number.NaN } }, 'ontology.learning.minCohesion: must be a finite number in [0, 1]'],
+    [{ learning: { maxRepair: -1 } }, 'ontology.learning.maxRepair: must be in [0, 16]'],
+    [{ learning: { maxRepair: 1.5 } }, 'ontology.learning.maxRepair: must be an integer'],
   ];
   for (const [ontology, message] of cases) {
     assert.throws(() => parseUserConfig({ dataDir: '/tmp/nova', ontology }), { message });

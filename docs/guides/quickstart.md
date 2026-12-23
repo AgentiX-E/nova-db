@@ -501,13 +501,43 @@ View actions are dispatched with `POST /workbench/actions`; the response carries
 `CUSTOM workbench.action` event and, for `approve`/`reject`/`edit` (with `candidateId`)
 or `rebind` (with `model`), a `forwarded` control-plane target that the endpoint executes
 in-process and returns as `execution: {status, results}` (unregistered targets answer
-`404 E_ACTION_TARGET_UNAVAILABLE`; `rebind` really rewrites the stored grounding model). With `workbench.allowThirdPartyRenderers: true`,
+`404 E_ACTION_TARGET_UNAVAILABLE`; `rebind` really rewrites the stored grounding model and
+`approve`/`reject`/`edit` run the candidate review route with the action id as the body
+`decision`). With `workbench.allowThirdPartyRenderers: true`,
 `POST /workbench/renderers` registers a custom renderer and
 `DELETE /workbench/renderers/<name>?force=true` removes it; the reference page at
 `/workbench/ui/` renders any stored view id through `GET /workbench/views/{viewId}`
 (honoring the negotiated renderer), renders third-party kinds covered by the manifest, and
 lets `workbench.table` views sort by column and page with an optional `payload.pageSize`
 (integer 1–1000).
+
+## Ontology learning and review
+
+Enable deterministic learning at startup (`config.json`: `{"ontology": {"learning":
+{"enabled": true}}}`), then feed it one or more existing tables and optional literal texts:
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/ontology/learn \
+  -H 'content-type: application/json' \
+  -H 'Idempotency-Key: learn-1' \
+  -d '{"sourceId":"erp","tables":["orders"],"texts":["purchase order"]}'
+
+curl -s http://127.0.0.1:8080/ontology/jobs/job-learn-1
+curl -s 'http://127.0.0.1:8080/ontology/candidates?limit=10'
+curl -s http://127.0.0.1:8080/ontology/candidates/<candidateId>
+curl -sN http://127.0.0.1:8080/ontology/candidates/<candidateId>/stream
+curl -s -X POST http://127.0.0.1:8080/ontology/candidates/<candidateId>/review \
+  -H 'content-type: application/json' \
+  -d '{"decision":"approve","note":"matches domain glossary"}'
+```
+
+The job starts `RUNNING` and finishes on a microtask as `SUCCEEDED` with a persisted
+`IN_REVIEW` candidate (axioms carry `class`, `property` and `term` kinds with provenance;
+statistics report zero model calls). Review accepts only `IN_REVIEW` candidates: `approve`
+and `reject` end the candidate, `edit` requires `editedAxioms` and creates a new `IN_REVIEW`
+candidate while the old one becomes `SUPERSEDED`. A second decision answers
+`409 E_HITL_ILLEGAL_TRANSITION`; with learning disabled (the default) every route answers
+`404 E_ONTOLOGY_LEARNING_DISABLED`.
 
 ## Read-only PostgreSQL wire surface
 

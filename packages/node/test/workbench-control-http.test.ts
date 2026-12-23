@@ -462,7 +462,7 @@ test('workbench action dispatch executes whitelisted control-plane targets and r
     assert.equal(view.status, 201);
     assert.equal((await call(ts.base, 'POST', '/ontology/grounding/model-1', actionGroundingModel('model-1'))).status, 201);
 
-    // A whitelisted action whose control-plane route is not registered fails closed without an audit entry.
+    // A whitelisted action whose control-plane route is disabled fails closed without an audit entry.
     const approved = await call(
       ts.base,
       'POST',
@@ -470,7 +470,7 @@ test('workbench action dispatch executes whitelisted control-plane targets and r
       { viewId: 'view-actions', actionId: 'approve', payload: { candidateId: 'cand-1' } },
       { 'x-novadb-roles': 'auditor' },
     );
-    assertProblem(approved, 404, 'E_ACTION_TARGET_UNAVAILABLE');
+    assertProblem(approved, 404, 'E_ONTOLOGY_LEARNING_DISABLED');
     assert.equal(resultsOf(await call(ts.base, 'GET', '/workbench/audit')).length, 0);
 
     // The rebind action executes the real /ontology/grounding/:model/rebind control-plane route.

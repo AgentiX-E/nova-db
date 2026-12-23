@@ -193,10 +193,21 @@ export interface OntologyMappingSyncConfig {
   readonly autoPublish: boolean;
 }
 
+/** Deterministic schema-free ontology learning settings (schema snapshots and term folding). */
+export interface OntologyLearningConfig {
+  readonly enabled: boolean;
+  readonly stopwords: readonly string[];
+  readonly minCount: number;
+  readonly maxWords: number;
+  readonly minCohesion: number;
+  readonly maxRepair: number;
+}
+
 export interface OntologyConfig {
   readonly projection: OntologyProjectionConfig;
   readonly grounding: OntologyGroundingConfig;
   readonly mapping: { readonly sync: OntologyMappingSyncConfig };
+  readonly learning: OntologyLearningConfig;
 }
 
 /** Frozen, validated startup configuration (the only required field is dataDir). */
