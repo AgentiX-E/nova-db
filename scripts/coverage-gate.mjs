@@ -57,8 +57,13 @@ const run = spawnSync(process.execPath, args, {
   encoding: 'utf8',
   maxBuffer: 64 * 1024 * 1024,
 });
-process.stdout.write(run.stdout);
-process.stderr.write(run.stderr);
+if (run.stdout) process.stdout.write(run.stdout);
+if (run.stderr) process.stderr.write(run.stderr);
+if (run.error) {
+  process.stderr.write(`coverage: test runner failed to start: ${run.error.message}\n`);
+} else if (run.signal) {
+  process.stderr.write(`coverage: test runner terminated by signal ${run.signal}\n`);
+}
 if (run.status !== 0) {
   process.exit(run.status ?? 1);
 }
