@@ -1,6 +1,7 @@
 #!/usr/bin/env node
+import { readFileSync } from 'node:fs';
 import type { ClusterPeerConfig } from '@agentix-e/novadb-specs';
-import { ClusterNode, type ClusterNodeConfig, type RaftConfig } from '@agentix-e/novadb-cluster';
+import { ClusterNode, type ClusterNodeConfig, type ClusterTlsConfig, type RaftConfig } from '@agentix-e/novadb-cluster';
 
 function flagValue(argv: readonly string[], flag: string): string | undefined {
   const index = argv.indexOf(flag);
@@ -44,13 +45,35 @@ function parseRaftFlags(argv: readonly string[]): Partial<RaftConfig> {
   return raft;
 }
 
+function tlsFile(argv: readonly string[], flag: string): string | undefined {
+  const path = flagValue(argv, flag);
+  if (path === undefined) return undefined;
+  try {
+    return readFileSync(path, 'utf8');
+  } catch (error) {
+    throw new Error(`${flag}: cannot read ${path}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+function parseTlsFlags(argv: readonly string[]): ClusterTlsConfig | undefined {
+  const cert = tlsFile(argv, '--tls-cert');
+  const key = tlsFile(argv, '--tls-key');
+  const ca = tlsFile(argv, '--tls-ca');
+  const provided = [cert, key, ca].filter((value) => value !== undefined).length;
+  if (provided === 0) return undefined;
+  if (provided !== 3) {
+    throw new Error('--tls-cert, --tls-key and --tls-ca must be given together');
+  }
+  return { cert: cert as string, key: key as string, ca: ca as string };
+}
+
 function main(): void {
   const argv = process.argv.slice(2);
   const dataDir = flagValue(argv, '--data-dir');
   const nodeId = flagValue(argv, '--node-id');
   if (dataDir === undefined || nodeId === undefined) {
     process.stderr.write(
-      'usage: novadb-cluster --node-id <id> --data-dir <path> --raft-port <port> [--http-port 8080] [--host 127.0.0.1] [--groups 1] [--peers id@host:port,...]\n',
+      'usage: novadb-cluster --node-id <id> --data-dir <path> --raft-port <port> [--http-port 8080] [--host 127.0.0.1] [--groups 1] [--peers id@host:port,...] [--tls-cert <pem> --tls-key <pem> --tls-ca <pem>]\n',
     );
     process.exitCode = 2;
     return;
@@ -61,6 +84,7 @@ function main(): void {
     const httpPort = integerFlag(flagValue(argv, '--http-port'), '--http-port', 0, 65535) ?? 8080;
     const groups = integerFlag(flagValue(argv, '--groups'), '--groups', 1, 1024) ?? 1;
     const authToken = process.env.NOVADB_CLUSTER_AUTH_TOKEN;
+    const tls = parseTlsFlags(argv);
     config = {
       nodeId,
       dataDir,
@@ -71,6 +95,7 @@ function main(): void {
       peers: parsePeers(flagValue(argv, '--peers')),
       raft: parseRaftFlags(argv),
       ...(authToken === undefined || authToken.length === 0 ? {} : { authToken }),
+      ...(tls === undefined ? {} : { tls }),
     };
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : 'invalid cluster configuration'}\n`);

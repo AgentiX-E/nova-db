@@ -1758,14 +1758,14 @@ A federation extension is attached by
 
 | Route | Behavior |
 |---|---|
-| `GET /capabilities` | Cluster profile capabilities: `cluster`, `multi-raft`, `read-index`, `lease-read`, `snapshots`, `fencing`, `idempotency`, `kv`, plus `federation` when a federation block is configured |
+| `GET /capabilities` | Cluster profile capabilities: `cluster`, `multi-raft`, `read-index`, `lease-read`, `snapshots`, `fencing`, `idempotency`, `kv`, plus `mtls` when consensus TLS is configured and `federation` when a federation block is configured |
 | `GET /cluster?include=...` | `groups`, `topology`, `liveness`, `federation`, `capacity` or `all`; `include=federation` echoes `{allow, timeoutMs, quotaPerMinute, remoteKnowsLocalWatermark: false}` from the `federation` block without ever echoing `authToken` |
 | `POST /cluster` | `READ_BARRIER` (`201`, optional `consistencyLevel`, `groupId`), `SHUTDOWN` (`204`), `CROSS_GROUP_TX` (`409 E_CROSS_GROUP_ATOMIC_DISABLED`) |
 | `POST /barriers` | Read barrier with optional `{consistencyLevel, groupId}`; returns `201` with `barrierId`, `readBarrier: "READ_INDEX"`, `consistencyLevel`, `lsn`, `epoch`, `mode` |
 | `GET /control/cluster/groups` | Per-group role, term, leader, replica count and commit index |
 | `GET /control/cluster/groups/{groupId}` | Group status, replication cursors and partitioned peer ids |
 | `GET /control/cluster/groups/{groupId}/leader` | Leader id, leader Raft port, term and whether this node is partitioned from a majority |
-| `GET /control/cluster/replicas` | Local node identity, ports and per-group role summary |
+| `GET /control/cluster/replicas` | Local node identity, ports, `transport` (`tcp` or `mtls`) and per-group role summary |
 | `POST /control/cluster/checkpoint` | Compact a group's applied prefix into a snapshot; body `{"groupId":"1"}` |
 | `POST /control/cluster/partitions` | Inject or clear a bidirectional partition: `{"groupId":"1","nodeIds":["node-2"],"on":true}` |
 | `DELETE /control/cluster/partitions/{partitionId}` | Remove one partition record (`{groupId}-{nodeId}`) |
@@ -1797,6 +1797,20 @@ replace the single-node table/job/tenancy data plane. When a federation extensio
 attached, the node adds the federation capability and control routes described in section
 9.2, and a node configured with `federation.acceptLocalWrites: false` refuses local writes
 with `409 E_FEDERATION_READ_ONLY`.
+
+Consensus transport mutual TLS is configured through `ClusterNodeConfig.tls:
+{cert, key, ca}` (inline PEM strings) or the `novadb-cluster` / `novadb-federation` CLI
+flags `--tls-cert <pem>`, `--tls-key <pem>` and `--tls-ca <pem>` (all three together; the
+federation CLI keeps `--federation-tls-*` for its federation peer transport). The
+certificate common name must equal the node id, the private key must match the
+certificate, and the CA must parse as X.509. With TLS configured, both ends require TLS 1.3
+mutual authentication against that CA: a client certificate whose common name is not a
+configured peer node id is rejected, a server certificate whose common name differs from
+the dialled peer id is rejected, and an inbound frame whose `from` field differs from the
+authenticated certificate identity is answered with `E_UNAUTHORIZED` without calling the
+handler. `GET /capabilities` then advertises `mtls`, `GET /control/cluster/replicas`
+reports `transport: "mtls"` instead of `"tcp"`, and the HTTP surface still enforces its
+own bearer-token authentication.
 
 ### 9.2 Multi-cluster federation runtime
 

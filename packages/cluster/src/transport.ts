@@ -1,5 +1,7 @@
 import { createServer, connect } from 'node:net';
 import type { Server, Socket } from 'node:net';
+import { createServer as createTlsServer, connect as connectTls } from 'node:tls';
+import type { PeerCertificate } from 'node:tls';
 import {
   CLUSTER_PROTOCOL_VERSION,
   ClusterFrameDecoder,
@@ -25,22 +27,38 @@ export interface ClusterTransportPeer {
   readonly port: number;
 }
 
+/** Inline PEM material enabling mutual TLS on the cluster consensus transport. */
+export interface ClusterTransportTls {
+  readonly cert: string;
+  readonly key: string;
+  readonly ca: string;
+}
+
 export interface ClusterTransportOptions {
   readonly nodeId: string;
   readonly host: string;
   readonly port: number;
   readonly peers: readonly ClusterTransportPeer[];
   readonly handler: (from: string, message: ClusterMessage) => Promise<ClusterMessage | null>;
+  readonly tls?: ClusterTransportTls;
 }
 
 interface PendingCall {
   finish(error: ClusterTransportError | null, reply?: ClusterMessage): void;
 }
 
+function peerCommonName(certificate: PeerCertificate): string | null {
+  const commonName: unknown = certificate.subject?.['CN'];
+  return typeof commonName === 'string' && commonName.length > 0 ? commonName : null;
+}
+
 /**
  * Length-prefixed CRC32 frame transport over real TCP sockets. Requests are
  * multiplexed per peer by rpcId; a dropped connection fails every pending
- * call on that peer, and the next call reconnects.
+ * call on that peer, and the next call reconnects. When `tls` is supplied the
+ * listener and every dial require TLS 1.3 with CA-verified certificates whose
+ * common name equals the peer's node id, and inbound frames must carry that
+ * authenticated sender identity.
  */
 export class ClusterTransport {
   readonly #nodeId: string;
@@ -48,6 +66,7 @@ export class ClusterTransport {
   readonly #port: number;
   readonly #peers = new Map<string, ClusterTransportPeer>();
   readonly #handler: (from: string, message: ClusterMessage) => Promise<ClusterMessage | null>;
+  readonly #tls: ClusterTransportTls | null;
   readonly #sockets = new Set<Socket>();
   readonly #outgoing = new Map<string, Socket>();
   readonly #pending = new Map<string, Map<number, PendingCall>>();
@@ -60,6 +79,7 @@ export class ClusterTransport {
     this.#host = options.host;
     this.#port = options.port;
     this.#handler = options.handler;
+    this.#tls = options.tls ?? null;
     for (const peer of options.peers) {
       this.#peers.set(peer.nodeId, peer);
     }
@@ -74,11 +94,33 @@ export class ClusterTransport {
       return Promise.reject(new ClusterTransportError('E_ALREADY_STARTED', 'transport is already started'));
     }
     return new Promise((resolve, reject) => {
-      const server = createServer((socket) => {
+      const accept = (socket: Socket, peerId: string | null): void => {
         this.#sockets.add(socket);
         socket.on('close', () => this.#sockets.delete(socket));
-        this.#attachIncoming(socket);
-      });
+        this.#attachIncoming(socket, peerId);
+      };
+      const listener =
+        this.#tls === null
+          ? createServer((socket) => accept(socket, null))
+          : createTlsServer(
+              {
+                cert: this.#tls.cert,
+                key: this.#tls.key,
+                ca: this.#tls.ca,
+                requestCert: true,
+                rejectUnauthorized: true,
+                minVersion: 'TLSv1.3',
+              },
+              (socket) => {
+                const commonName = peerCommonName(socket.getPeerCertificate());
+                if (!socket.authorized || commonName === null || !this.#peers.has(commonName)) {
+                  socket.destroy();
+                  return;
+                }
+                accept(socket, commonName);
+              },
+            );
+      const server: Server = listener;
       const onError = (error: Error): void => {
         server.off('listening', onListening);
         reject(new ClusterTransportError('E_LISTEN_FAILED', `transport listen failed: ${error.message}`));
@@ -193,19 +235,41 @@ export class ClusterTransport {
     }
     const existing = this.#outgoing.get(peerId);
     if (existing !== undefined && !existing.destroyed) return Promise.resolve(existing);
+    const tls = this.#tls;
     return new Promise((resolve, reject) => {
-      const socket = connect({ host: peer.host, port: peer.port });
-      const onConnect = (): void => {
+      const onError = (error: Error): void => {
+        socket.off(readyEvent, onReady);
+        reject(
+          new ClusterTransportError(
+            tls === null ? 'E_CONNECT_FAILED' : 'E_TLS_FAILED',
+            `${tls === null ? 'connect to' : 'TLS handshake with'} ${peerId} failed: ${error.message}`,
+          ),
+        );
+      };
+      const onReady = (): void => {
         socket.off('error', onError);
         this.#outgoing.set(peerId, socket);
         this.#attachOutgoing(peerId, socket);
         resolve(socket);
       };
-      const onError = (error: Error): void => {
-        socket.off('connect', onConnect);
-        reject(new ClusterTransportError('E_CONNECT_FAILED', `connect to ${peerId} failed: ${error.message}`));
-      };
-      socket.once('connect', onConnect);
+      const socket: Socket =
+        tls === null
+          ? connect({ host: peer.host, port: peer.port })
+          : connectTls({
+              host: peer.host,
+              port: peer.port,
+              cert: tls.cert,
+              key: tls.key,
+              ca: tls.ca,
+              minVersion: 'TLSv1.3',
+              rejectUnauthorized: true,
+              checkServerIdentity: (_hostname, certificate) =>
+                peerCommonName(certificate) === peer.nodeId
+                  ? undefined
+                  : new Error(`certificate common name does not match peer ${peer.nodeId}`),
+            });
+      const readyEvent = tls === null ? 'connect' : 'secureConnect';
+      socket.once(readyEvent, onReady);
       socket.once('error', onError);
     });
   }
@@ -241,7 +305,7 @@ export class ClusterTransport {
     });
   }
 
-  #attachIncoming(socket: Socket): void {
+  #attachIncoming(socket: Socket, peerId: string | null): void {
     const decoder = new ClusterFrameDecoder();
     socket.on('data', (chunk: Buffer) => {
       let envelopes;
@@ -252,7 +316,7 @@ export class ClusterTransport {
         return;
       }
       for (const envelope of envelopes) {
-        void this.#dispatchIncoming(socket, envelope);
+        void this.#dispatchIncoming(socket, envelope, peerId);
       }
     });
     socket.on('error', () => {
@@ -260,7 +324,26 @@ export class ClusterTransport {
     });
   }
 
-  async #dispatchIncoming(socket: Socket, envelope: ClusterEnvelope): Promise<void> {
+  async #dispatchIncoming(
+    socket: Socket,
+    envelope: ClusterEnvelope,
+    peerId: string | null,
+  ): Promise<void> {
+    if (peerId !== null && envelope.from !== peerId) {
+      socket.write(
+        encodeClusterFrame({
+          version: CLUSTER_PROTOCOL_VERSION,
+          from: this.#nodeId,
+          rpcId: envelope.rpcId,
+          message: {
+            type: 'rpcError',
+            code: 'E_UNAUTHORIZED',
+            detail: 'cluster frame sender does not match the authenticated TLS peer',
+          },
+        }),
+      );
+      return;
+    }
     let reply: ClusterMessage | null;
     try {
       reply = await this.#handler(envelope.from, envelope.message);

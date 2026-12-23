@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, createPrivateKey, timingSafeEqual, X509Certificate } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type {
@@ -85,6 +85,12 @@ const ENGINE_FORWARD_HEADER_NAMES: readonly string[] = [
 ];
 
 /** Raised internally for a malformed cluster configuration; surfaced by the CLI. */
+export interface ClusterTlsConfig {
+  readonly cert: string;
+  readonly key: string;
+  readonly ca: string;
+}
+
 export interface ClusterNodeConfig {
   readonly nodeId: string;
   readonly host: string;
@@ -97,6 +103,7 @@ export interface ClusterNodeConfig {
   readonly authToken?: string;
   readonly operationTimeoutMs?: number;
   readonly federation?: ClusterFederationFactory;
+  readonly tls?: ClusterTlsConfig;
 }
 
 export interface ResolvedNodeConfig {
@@ -111,6 +118,7 @@ export interface ResolvedNodeConfig {
   readonly authToken?: string;
   readonly operationTimeoutMs: number;
   readonly federation?: ClusterFederationFactory;
+  readonly tls: ClusterTlsConfig | null;
 }
 
 interface HttpContext {
@@ -140,6 +148,47 @@ export interface ClusterNodeAddress {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function tlsPem(value: unknown, path: string): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new ClusterConfigError(`${path} must be a non-empty PEM string`);
+  }
+  return value;
+}
+
+function certificateCommonName(certificate: X509Certificate): string | null {
+  for (const line of certificate.subject.split('\n')) {
+    if (line.startsWith('CN=')) return line.slice(3);
+  }
+  return null;
+}
+
+function parseClusterTls(value: unknown, nodeId: string): ClusterTlsConfig | null {
+  if (value === undefined) return null;
+  if (!isRecord(value)) throw new ClusterConfigError('tls must be an object');
+  for (const key of Object.keys(value)) {
+    if (key !== 'cert' && key !== 'key' && key !== 'ca') {
+      throw new ClusterConfigError(`tls.${key} is not a supported field`);
+    }
+  }
+  const cert = tlsPem(value['cert'], 'tls.cert');
+  const key = tlsPem(value['key'], 'tls.key');
+  const ca = tlsPem(value['ca'], 'tls.ca');
+  try {
+    const certificate = new X509Certificate(cert);
+    new X509Certificate(ca);
+    if (!certificate.checkPrivateKey(createPrivateKey(key))) {
+      throw new ClusterConfigError('tls.cert does not match tls.key');
+    }
+    if (certificateCommonName(certificate) !== nodeId) {
+      throw new ClusterConfigError(`tls.cert common name must equal nodeId ${nodeId}`);
+    }
+  } catch (error) {
+    if (error instanceof ClusterConfigError) throw error;
+    throw new ClusterConfigError('tls must carry valid certificate, key and CA PEM blocks');
+  }
+  return Object.freeze({ cert, key, ca });
 }
 
 function expectNodeId(value: unknown, path: string): string {
@@ -215,6 +264,7 @@ export function parseClusterNodeConfig(config: ClusterNodeConfig): ResolvedNodeC
     ...(config.authToken === undefined ? {} : { authToken: config.authToken }),
     operationTimeoutMs,
     ...(config.federation === undefined ? {} : { federation: config.federation }),
+    tls: parseClusterTls(config.tls, nodeId),
   });
 }
 
@@ -227,6 +277,7 @@ export function mapTransportCode(code: string): NovaErrorCode {
     case 'E_STORAGE_EPOCH_FENCED':
     case 'E_VALIDATION_FAILED':
     case 'E_NOT_FOUND':
+    case 'E_UNAUTHORIZED':
       return code;
     default:
       return 'E_NO_QUORUM';
@@ -402,6 +453,7 @@ export class ClusterNode {
       port: this.config.raftPort,
       peers: this.config.peers,
       handler: (from, message) => this.#onMessage(from, message),
+      ...(this.config.tls === null ? {} : { tls: this.config.tls }),
     });
     const members = [this.config.nodeId, ...this.config.peers.map((peer) => peer.nodeId)];
     const identity = assignNodeNumbers(members);
@@ -412,10 +464,10 @@ export class ClusterNode {
       isPartitioned: (groupId, peerId) => this.#isPartitioned(groupId, peerId),
     });
     const groupIds = Array.from({ length: this.config.groups }, (_value, index) => String(index + 1));
-    this.#capabilities =
-      this.config.federation === undefined
-        ? CLUSTER_CAPABILITIES
-        : Object.freeze([...CLUSTER_CAPABILITIES, 'federation']);
+    const capabilities = [...CLUSTER_CAPABILITIES];
+    if (this.config.tls !== null) capabilities.push('mtls');
+    if (this.config.federation !== undefined) capabilities.push('federation');
+    this.#capabilities = Object.freeze(capabilities);
     this.#federation =
       this.config.federation === undefined
         ? null
@@ -861,6 +913,7 @@ export class ClusterNode {
       host: this.config.host,
       raftPort: this.#transport.boundPort,
       httpPort: this.#httpPort,
+      transport: this.config.tls === null ? 'tcp' : 'mtls',
       groups: this.groupStatuses().map((status) => ({
         groupId: status.groupId,
         role: status.role,

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
 import type { ClusterPeerConfig, FederationConfig, FederationTlsConfig } from '@agentix-e/novadb-specs';
-import { ClusterNode, type ClusterNodeConfig, type RaftConfig } from '@agentix-e/novadb-cluster';
+import { ClusterNode, type ClusterNodeConfig, type ClusterTlsConfig, type RaftConfig } from '@agentix-e/novadb-cluster';
 import { createFederationExtension } from '../src/extension.ts';
 
 function flagValue(argv: readonly string[], flag: string): string | undefined {
@@ -141,13 +141,25 @@ function parseFederationFlags(argv: readonly string[]): FederationConfig | undef
   };
 }
 
+function parseClusterTlsFlags(argv: readonly string[]): ClusterTlsConfig | undefined {
+  const cert = tlsFile(argv, '--tls-cert');
+  const key = tlsFile(argv, '--tls-key');
+  const ca = tlsFile(argv, '--tls-ca');
+  const provided = [cert, key, ca].filter((value) => value !== undefined).length;
+  if (provided === 0) return undefined;
+  if (provided !== 3) {
+    throw new Error('--tls-cert, --tls-key and --tls-ca must be given together');
+  }
+  return { cert: cert as string, key: key as string, ca: ca as string };
+}
+
 function main(): void {
   const argv = process.argv.slice(2);
   const dataDir = flagValue(argv, '--data-dir');
   const nodeId = flagValue(argv, '--node-id');
   if (dataDir === undefined || nodeId === undefined) {
     process.stderr.write(
-      'usage: novadb-federation --node-id <id> --data-dir <path> --raft-port <port> [--http-port 8080] [--host 127.0.0.1] [--groups 1] [--peers id@host:port,...] [--federation-cluster-id <id> [--federation-topology active-active|primary-standby] [--federation-accept-local-writes true|false] [--federation-peer id@http://host:port,...] [--federation-allow id,...] [--federation-transport-node-id <n>] [--federation-tls-cert <pem> --federation-tls-key <pem> --federation-tls-ca <pem> --federation-tls-port <port> [--federation-tls-host 127.0.0.1]]]\n',
+      'usage: novadb-federation --node-id <id> --data-dir <path> --raft-port <port> [--http-port 8080] [--host 127.0.0.1] [--groups 1] [--peers id@host:port,...] [--tls-cert <pem> --tls-key <pem> --tls-ca <pem>] [--federation-cluster-id <id> [--federation-topology active-active|primary-standby] [--federation-accept-local-writes true|false] [--federation-peer id@http://host:port,...] [--federation-allow id,...] [--federation-transport-node-id <n>] [--federation-tls-cert <pem> --federation-tls-key <pem> --federation-tls-ca <pem> --federation-tls-port <port> [--federation-tls-host 127.0.0.1]]]\n',
     );
     process.exitCode = 2;
     return;
@@ -159,6 +171,7 @@ function main(): void {
     const groups = integerFlag(flagValue(argv, '--groups'), '--groups', 1, 1024) ?? 1;
     const authToken = process.env.NOVADB_CLUSTER_AUTH_TOKEN;
     const federation = parseFederationFlags(argv);
+    const clusterTls = parseClusterTlsFlags(argv);
     config = {
       nodeId,
       dataDir,
@@ -169,6 +182,7 @@ function main(): void {
       peers: parsePeers(flagValue(argv, '--peers')),
       raft: parseRaftFlags(argv),
       ...(authToken === undefined || authToken.length === 0 ? {} : { authToken }),
+      ...(clusterTls === undefined ? {} : { tls: clusterTls }),
       ...(federation === undefined ? {} : { federation: createFederationExtension(federation) }),
     };
   } catch (error) {

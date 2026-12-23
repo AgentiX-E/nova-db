@@ -215,6 +215,7 @@ test('cluster configuration and helper parsers enforce every contract boundary',
     'E_STORAGE_EPOCH_FENCED',
     'E_VALIDATION_FAILED',
     'E_NOT_FOUND',
+    'E_UNAUTHORIZED',
   ]) {
     assert.equal(mapTransportCode(code), code);
   }

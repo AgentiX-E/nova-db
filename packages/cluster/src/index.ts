@@ -9,6 +9,7 @@ export {
   toNovaTransportError,
   type ClusterNodeAddress,
   type ClusterNodeConfig,
+  type ClusterTlsConfig,
 } from './node.ts';
 export type { ResolvedNodeConfig } from './node.ts';
 export type {
@@ -95,6 +96,7 @@ export {
   ClusterTransportError,
   type ClusterTransportOptions,
   type ClusterTransportPeer,
+  type ClusterTransportTls,
 } from './transport.ts';
 export {
   ClusterRaftTransport,

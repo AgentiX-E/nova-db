@@ -106,9 +106,9 @@ staging planner and shared group log; followers forward both over the typed
 `forwardEngine` message, catalog error codes survive the hop, and tenancy responses keep
 the single-node `via: tenancy` envelope with tenant epoch, authorizing principal and audit
 chain checks. Requests pass the single-node tenant data-plane authorization and concurrency
-gate. Cross-group atomic coordination, OWL 2 DL classification, the remaining PostgreSQL
-wire and extension surfaces and the cluster consensus transport mTLS remain open P1 items
-recorded in [design-conformance.md](design-conformance.md). A group is identified by a numeric id
+gate. Cross-group atomic coordination, OWL 2 DL classification and the remaining PostgreSQL
+wire and extension surfaces remain open P1 items recorded in
+[design-conformance.md](design-conformance.md). A group is identified by a numeric id
 (`1..1024`); applications map keys to groups deterministically with the exported FNV-1a
 helper, while every cluster HTTP route names its group explicitly. Each process hosts every
 group and connects the same peers over a real TCP transport.
@@ -152,6 +152,19 @@ group and connects the same peers over a real TCP transport.
   numeric member ids, embeds base Raft wire messages in SCDB `raftFrame` messages, preserves
   binary snapshot buffers across JSON framing, and applies the node's per-(group, peer)
   partition filter before sending or delivering a frame.
+- **Transport security (D-N11a).** `ClusterNodeConfig.tls` and `ClusterTransportOptions.tls`
+  accept inline `cert`, `key` and `ca` PEM strings. Configuration parsing rejects malformed
+  objects, unknown keys, unparsable PEM blocks, a private key that does not match the
+  certificate and a certificate whose common name differs from the node id; the cluster and
+  federation CLIs read the same material through `--tls-cert`, `--tls-key` and `--tls-ca`.
+  When configured, the consensus listener and every outbound dial require TLS 1.3 mutual
+  authentication against the configured CA: the server accepts only a client certificate
+  whose common name is a configured peer node id, the client verifies that the server
+  certificate common name equals the dialled peer id, and an inbound frame whose `from`
+  field differs from the authenticated certificate identity is answered with `E_UNAUTHORIZED`
+  without invoking the handler. The node advertises the `mtls` capability bit and reports
+  `transport: "mtls"` (otherwise `"tcp"`) in `GET /control/cluster/replicas`; the HTTP
+  surface keeps its own bearer-token gate.
 - **Partitions and forwarding.** A follower forwards writes and reads to its known leader.
   Injected partitions block both outbound and inbound traffic for named peers; without a
   reachable majority, writes fail with `E_NO_QUORUM` and linearizable reads fail with
@@ -172,8 +185,8 @@ last-writer-wins convergence (D-N8d), read-only standby watermark subscriptions 
 peer transport (D-N8f), and a persisted `(dc, uri, watermark)` CDC watermark ledger together
 with independent per-DC three-replica Raft group-set and multi-process fault-recovery
 evidence (D-N8g). The remaining open conformance items are recorded in
-[design-conformance.md](design-conformance.md): cluster consensus transport mTLS and
-unifying cluster groups with the single-node commit chain. A cluster declares a
+[design-conformance.md](design-conformance.md): unifying cluster groups with the single-node
+commit chain. A cluster declares a
 `federation` block with a `clusterId`, a dedicated bearer
 `authToken`, a `topology` (`active-active` or `primary-standby`, default
 `primary-standby`), `acceptLocalWrites` (default `true`; `active-active` requires `true`,
