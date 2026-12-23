@@ -25,6 +25,13 @@ import {
 } from '@agentix-e/novadb-extension-ai';
 import type { EmbeddingProvider, LlmCompletion, LlmProvider } from '@agentix-e/novadb-extension-ai';
 
+/** Base snapshot and append-only journal concatenated, for raw persistence assertions. */
+function readStateText(path: string): string {
+  const base = existsSync(path) ? readFileSync(path, 'utf8') : '';
+  const journalPath = `${path}.journal`;
+  return base + (existsSync(journalPath) ? readFileSync(journalPath, 'utf8') : '');
+}
+
 interface TestServer {
   readonly base: string;
   readonly server: NovaServer;
@@ -266,8 +273,8 @@ test('AiStateStore loads validated state, rejects corruption and writes atomical
     const renameStore = new AiStateStore({ enabled: true, path: renameTarget });
     assertNova(
       () => renameStore.save(state),
-      'E_AI_STATE_PERSIST_FAILED',
-      /unable to persist AI state/,
+      'E_AI_STATE_CORRUPT',
+      /state file cannot be read/,
     );
     assert.equal(existsSync(`${renameTarget}.tmp`), false);
   } finally {
@@ -717,7 +724,7 @@ test('AI plane persists ledger, cache, providers and budgets across restarts', a
     assert.deepEqual(asRecord(hit.usage), { tokens: 0, requests: 0, cacheHits: 1 });
     usageBefore = resultsOf(await call(first.base, 'GET', '/ai/usage'));
     assert.equal(existsSync(statePath), true);
-    const persistedText = readFileSync(statePath, 'utf8');
+    const persistedText = readStateText(statePath);
     assert.equal(persistedText.includes('PERSIST_KEY'), true);
     assert.equal(persistedText.includes('persist-secret'), false);
     assert.equal(upstream.requests.length, 2);

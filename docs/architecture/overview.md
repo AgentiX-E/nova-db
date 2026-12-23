@@ -574,6 +574,21 @@ exclusive lock file across processes (D-N9r).
   served and stale link rebases fail with `E_LINK_STALE_EPOCH`; pending merges still
   re-bound caches and reject malformed base tenants. `save()` updates the observed
   signature after its atomic rename, and read-only calls never rewrite the file.
+- **Delta journal for state writes (D-N9u).** `state.ts` (AI and Workbench) stores a
+  `journal: {id, seq}` lineage in the base snapshot and adds `append(delta)`, which under the
+  exclusive lock appends one `{seq, id, delta}` JSON line (mode `0600`) to
+  `ai-state.json.journal` / `workbench-state.json.journal` instead of rewriting the base, so
+  frequent ledger, cache, view and result-set updates no longer incur whole-file write
+  amplification. Reads materialize the base plus contiguous records of the matching lineage
+  above its sequence through the delta applier. The journal is compacted into a fresh base
+  (temporary file and atomic rename) and removed once it reaches `journalCompactBytes`
+  (default 64 KiB); a failed compaction leaves the durable record in the journal and the
+  next write retries. An unterminated tail record is discarded and rewritten cleanly, a
+  foreign lineage is ignored and cleaned, an orphan journal is dropped, a legacy base is
+  upgraded on first append, and `save()` keeps writing an atomic base snapshot without
+  journal metadata. `snapshot()` signatures combine base and journal stat signatures, and
+  the AI plane and Workbench service validate closed-key delta records (malformed records
+  fail with `E_AI_STATE_CORRUPT` / `E_WORKBENCH_STATE_CORRUPT`).
 - **Budget and routing.** `budget.ts` accumulates per-tenant LLM/embedding tokens, run
   tokens, saved cache tokens and CNY micro costs, enforcing tenant and run caps before each
   call. `service.ts` validates closed request bodies, selects models by tier and reasoning

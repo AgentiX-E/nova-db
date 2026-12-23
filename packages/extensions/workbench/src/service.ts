@@ -59,7 +59,9 @@ import {
   WORKBENCH_STATE_VERSION,
   WorkbenchStateStore,
   workbenchStateCorrupt,
+  workbenchStateCount,
   workbenchStateRecord,
+  workbenchStateText,
   type PersistedWorkbenchState,
 } from './state.ts';
 
@@ -151,9 +153,37 @@ export interface FollowStreamHandle {
   readonly close: () => void;
 }
 
-type PendingLinkOp =
+/** A link mutation replayed onto the persisted bus when a pending change or journal record merges. */
+export type PersistedWorkbenchLinkOp =
   | { readonly kind: 'publish'; readonly channel: string; readonly value: JsonValue }
   | { readonly kind: 'rebase'; readonly epoch: number };
+
+export interface PersistedWorkbenchViewChange {
+  readonly viewId: string;
+  readonly view: ViewDescriptor | null;
+}
+
+export interface PersistedWorkbenchDataChange {
+  readonly queryRef: string;
+  readonly result: {
+    readonly columns: readonly string[];
+    readonly rows: readonly Readonly<Record<string, unknown>>[];
+  } | null;
+}
+
+export interface PersistedWorkbenchTenantDelta {
+  readonly links?: readonly PersistedWorkbenchLinkOp[];
+  readonly views?: readonly PersistedWorkbenchViewChange[];
+  readonly data?: readonly PersistedWorkbenchDataChange[];
+  readonly audit?: readonly AuditAppendInput[];
+}
+
+/** One journal record: link operations, view and result-set changes and audit appends per tenant. */
+export interface PersistedWorkbenchDelta {
+  readonly tenants: Readonly<Record<string, PersistedWorkbenchTenantDelta>>;
+}
+
+type PendingLinkOp = PersistedWorkbenchLinkOp;
 
 interface FollowSubscriber {
   readonly tenant: string;
@@ -239,6 +269,13 @@ interface RestoredResultSet {
   readonly queryRef: string;
   readonly columns: readonly string[];
   readonly rows: readonly Readonly<Record<string, unknown>>[];
+}
+
+interface ParsedTenantDelta {
+  readonly links?: readonly PersistedWorkbenchLinkOp[];
+  readonly views?: ReadonlyMap<string, ViewDescriptor | null>;
+  readonly data?: ReadonlyMap<string, RestoredResultSet | null>;
+  readonly audit?: readonly AuditAppendInput[];
 }
 
 function collectQueryRefs(value: unknown, out: Set<string>): void {
@@ -358,6 +395,185 @@ function restoreResults(
   return results;
 }
 
+function parseDeltaLinks(raw: unknown, base: string): readonly PersistedWorkbenchLinkOp[] {
+  if (!Array.isArray(raw)) throw workbenchStateCorrupt(`${base}.links must be an array`);
+  const ops: PersistedWorkbenchLinkOp[] = [];
+  raw.forEach((entry, index) => {
+    const at = `${base}.links[${index}]`;
+    const op = workbenchStateRecord(entry, at);
+    if (op.kind === 'publish') {
+      for (const key of Object.keys(op)) {
+        if (key !== 'kind' && key !== 'channel' && key !== 'value') {
+          throw workbenchStateCorrupt(`unknown ${at} key ${key}`);
+        }
+      }
+      const channel = workbenchStateText(op.channel, `${at}.channel`);
+      if (!('value' in op)) throw workbenchStateCorrupt(`${at} is missing value`);
+      validateStoredJson(op.value, `${at}.value`);
+      ops.push({ kind: 'publish', channel, value: op.value as JsonValue });
+    } else if (op.kind === 'rebase') {
+      for (const key of Object.keys(op)) {
+        if (key !== 'kind' && key !== 'epoch') {
+          throw workbenchStateCorrupt(`unknown ${at} key ${key}`);
+        }
+      }
+      ops.push({ kind: 'rebase', epoch: workbenchStateCount(op.epoch, `${at}.epoch`) });
+    } else {
+      throw workbenchStateCorrupt(`${at}.kind must be publish or rebase`);
+    }
+  });
+  return ops;
+}
+
+function parseDeltaViews(raw: unknown, base: string): Map<string, ViewDescriptor | null> {
+  if (!Array.isArray(raw)) throw workbenchStateCorrupt(`${base}.views must be an array`);
+  const views = new Map<string, ViewDescriptor | null>();
+  raw.forEach((entry, index) => {
+    const at = `${base}.views[${index}]`;
+    const record = workbenchStateRecord(entry, at);
+    for (const key of Object.keys(record)) {
+      if (key !== 'viewId' && key !== 'view') {
+        throw workbenchStateCorrupt(`unknown ${at} key ${key}`);
+      }
+    }
+    const viewId = workbenchStateText(record.viewId, `${at}.viewId`);
+    if (!('view' in record)) throw workbenchStateCorrupt(`${at} is missing view`);
+    if (views.has(viewId)) throw workbenchStateCorrupt(`${at}.viewId is duplicated`);
+    if (record.view === null) {
+      views.set(viewId, null);
+      return;
+    }
+    let view: ViewDescriptor;
+    try {
+      view = validateViewDescriptor(record.view).view;
+    } catch (error) {
+      const message = String(error).replace(/^NovaError:\s+/, '');
+      throw workbenchStateCorrupt(`${at}.view: ${message}`);
+    }
+    if (view.viewId !== viewId) {
+      throw workbenchStateCorrupt(`${at}.view.viewId must match viewId`);
+    }
+    views.set(viewId, view);
+  });
+  return views;
+}
+
+function parseDeltaData(raw: unknown, base: string): Map<string, RestoredResultSet | null> {
+  if (!Array.isArray(raw)) throw workbenchStateCorrupt(`${base}.data must be an array`);
+  const entries = new Map<string, RestoredResultSet | null>();
+  raw.forEach((entry, index) => {
+    const at = `${base}.data[${index}]`;
+    const record = workbenchStateRecord(entry, at);
+    for (const key of Object.keys(record)) {
+      if (key !== 'queryRef' && key !== 'result') {
+        throw workbenchStateCorrupt(`unknown ${at} key ${key}`);
+      }
+    }
+    const queryRef = workbenchStateText(record.queryRef, `${at}.queryRef`);
+    if (!('result' in record)) throw workbenchStateCorrupt(`${at} is missing result`);
+    if (entries.has(queryRef)) throw workbenchStateCorrupt(`${at}.queryRef is duplicated`);
+    if (record.result === null) {
+      entries.set(queryRef, null);
+      return;
+    }
+    const resultRecord = workbenchStateRecord(record.result, `${at}.result`);
+    for (const key of Object.keys(resultRecord)) {
+      if (key !== 'columns' && key !== 'rows') {
+        throw workbenchStateCorrupt(`unknown ${at}.result key ${key}`);
+      }
+    }
+    try {
+      const restored = restoreResults(
+        [{ ...resultRecord, queryRef }],
+        1,
+        Number.MAX_SAFE_INTEGER,
+      );
+      entries.set(queryRef, restored[0] as RestoredResultSet);
+    } catch (error) {
+      const message = String(error).replace(/^NovaError:\s+/, '');
+      throw workbenchStateCorrupt(`${at}.result: ${message}`);
+    }
+  });
+  return entries;
+}
+
+function parseDeltaAudit(raw: unknown, base: string): readonly AuditAppendInput[] {
+  if (!Array.isArray(raw)) throw workbenchStateCorrupt(`${base}.audit must be an array`);
+  const appends: AuditAppendInput[] = [];
+  raw.forEach((entry, index) => {
+    const at = `${base}.audit[${index}]`;
+    const record = workbenchStateRecord(entry, at);
+    for (const key of Object.keys(record)) {
+      if (
+        key !== 'tick' &&
+        key !== 'op' &&
+        key !== 'target' &&
+        key !== 'subject' &&
+        key !== 'roles' &&
+        key !== 'result'
+      ) {
+        throw workbenchStateCorrupt(`unknown ${at} key ${key}`);
+      }
+    }
+    const tick = workbenchStateCount(record.tick, `${at}.tick`);
+    const op = workbenchStateText(record.op, `${at}.op`);
+    const target = workbenchStateText(record.target, `${at}.target`);
+    const subject =
+      record.subject === undefined
+        ? undefined
+        : workbenchStateText(record.subject, `${at}.subject`);
+    let roles: string[] | undefined;
+    if (record.roles !== undefined) {
+      if (!Array.isArray(record.roles) || record.roles.some((role) => typeof role !== 'string')) {
+        throw workbenchStateCorrupt(`${at}.roles must be an array of strings`);
+      }
+      roles = [...(record.roles as string[])];
+    }
+    if (!('result' in record)) throw workbenchStateCorrupt(`${at} is missing result`);
+    validateStoredJson(record.result, `${at}.result`);
+    appends.push({
+      tick,
+      op,
+      target,
+      ...(subject === undefined ? {} : { subject }),
+      ...(roles === undefined ? {} : { roles }),
+      result: record.result as JsonValue,
+    });
+  });
+  return appends;
+}
+
+function parseWorkbenchDelta(value: unknown): Map<string, ParsedTenantDelta> {
+  const root = workbenchStateRecord(value, 'delta');
+  for (const key of Object.keys(root)) {
+    if (key !== 'tenants') throw workbenchStateCorrupt(`unknown delta key ${key}`);
+  }
+  const tenants = workbenchStateRecord(root.tenants, 'delta.tenants');
+  const parsed = new Map<string, ParsedTenantDelta>();
+  for (const [tenant, rawTenant] of Object.entries(tenants)) {
+    workbenchStateText(tenant, 'delta.tenants key');
+    const base = `delta.tenants.${tenant}`;
+    const record = workbenchStateRecord(rawTenant, base);
+    for (const key of Object.keys(record)) {
+      if (key !== 'links' && key !== 'views' && key !== 'data' && key !== 'audit') {
+        throw workbenchStateCorrupt(`unknown ${base} key ${key}`);
+      }
+    }
+    const delta: {
+      links?: readonly PersistedWorkbenchLinkOp[];
+      views?: ReadonlyMap<string, ViewDescriptor | null>;
+      data?: ReadonlyMap<string, RestoredResultSet | null>;
+      audit?: readonly AuditAppendInput[];
+    } = {};
+    if ('links' in record) delta.links = parseDeltaLinks(record.links, base);
+    if ('views' in record) delta.views = parseDeltaViews(record.views, base);
+    if ('data' in record) delta.data = parseDeltaData(record.data, base);
+    if ('audit' in record) delta.audit = parseDeltaAudit(record.audit, base);
+    parsed.set(tenant, delta);
+  }
+  return parsed;
+}
+
 /**
  * Workbench capability service: owns the renderer registry, a bounded per-tenant
  * view store and a bounded result-set cache keyed by `queryRef`. Views carry
@@ -414,6 +630,7 @@ export class WorkbenchService {
         : new WorkbenchStateStore({
             enabled: options.persistenceEnabled !== false,
             path: options.statePath,
+            applyDelta: (current, delta) => this.#applyDelta(current, delta),
           });
     this.#restoreState();
   }
@@ -1126,32 +1343,74 @@ export class WorkbenchService {
    * mutations recorded since the last successful persist are replayed, so
    * stale snapshots never resurrect deleted views or clobber other tenants.
    */
-  #mergeState(current: PersistedWorkbenchState): PersistedWorkbenchState {
-    const tenantIds = new Set<string>([
-      ...Object.keys(current.tenants),
+  #pendingDelta(): PersistedWorkbenchDelta {
+    const ids = new Set<string>([
       ...this.#pendingLinks.keys(),
       ...this.#pendingViews.keys(),
       ...this.#pendingData.keys(),
       ...this.#pendingAudit.keys(),
     ]);
+    const tenants: Record<string, PersistedWorkbenchTenantDelta> = {};
+    for (const tenant of [...ids].sort()) {
+      const links = this.#pendingLinks.get(tenant);
+      const views = this.#pendingViews.get(tenant);
+      const data = this.#pendingData.get(tenant);
+      const audit = this.#pendingAudit.get(tenant);
+      tenants[tenant] = {
+        ...(links === undefined || links.length === 0 ? {} : { links }),
+        ...(views === undefined || views.size === 0
+          ? {}
+          : {
+              views: [...views.entries()].map(([viewId, view]) => ({ viewId, view })),
+            }),
+        ...(data === undefined || data.size === 0
+          ? {}
+          : {
+              data: [...data.entries()].map(([queryRef, entry]) => ({
+                queryRef,
+                result:
+                  entry === null
+                    ? null
+                    : { columns: [...entry.columns], rows: [...entry.rows] },
+              })),
+            }),
+        ...(audit === undefined || audit.length === 0 ? {} : { audit: [...audit] }),
+      };
+    }
+    return { tenants };
+  }
+
+  /**
+   * Apply a validated delta record from the journal (or the local pending
+   * delta) onto a base snapshot. Link operations replay on the persisted bus,
+   * audit appends extend the hash chain, and view and result-set changes are
+   * replayed in order within their configured bounds.
+   */
+  #applyDelta(
+    current: PersistedWorkbenchState | null,
+    rawDelta: unknown,
+  ): PersistedWorkbenchState {
+    const deltas = parseWorkbenchDelta(rawDelta);
+    const base: PersistedWorkbenchState =
+      current ?? { version: WORKBENCH_STATE_VERSION, tenants: {} };
+    const tenantIds = new Set<string>([...Object.keys(base.tenants), ...deltas.keys()]);
     const tenants: Record<string, unknown> = {};
     for (const tenant of [...tenantIds].sort()) {
-      const base =
-        current.tenants[tenant] ??
-        ({ links: { epoch: 0, seq: 0, channels: [] }, audit: [], views: [], data: [] } as const);
-      const touched =
-        this.#pendingLinks.has(tenant) ||
-        this.#pendingViews.has(tenant) ||
-        this.#pendingData.has(tenant) ||
-        this.#pendingAudit.has(tenant);
-      if (!touched) {
-        tenants[tenant] = base;
+      const rawBase = base.tenants[tenant];
+      const delta = deltas.get(tenant);
+      if (delta === undefined) {
+        tenants[tenant] = rawBase;
         continue;
       }
+      const fallback = {
+        links: { epoch: 0, seq: 0, channels: [] },
+        audit: [],
+      };
       try {
         tenants[tenant] = this.#mergeTenantRecord(
           tenant,
-          workbenchStateRecord(base, 'tenant'),
+          workbenchStateRecord(rawBase ?? fallback, 'tenant'),
+          delta,
         );
       } catch (error) {
         const message = String(error).replace(/^NovaError:\s+/, '');
@@ -1161,7 +1420,15 @@ export class WorkbenchService {
     return { version: WORKBENCH_STATE_VERSION, tenants };
   }
 
-  #mergeTenantRecord(tenant: string, raw: Record<string, unknown>): Record<string, unknown> {
+  #mergeState(current: PersistedWorkbenchState): PersistedWorkbenchState {
+    return this.#applyDelta(current, this.#pendingDelta());
+  }
+
+  #mergeTenantRecord(
+    tenant: string,
+    raw: Record<string, unknown>,
+    delta: ParsedTenantDelta,
+  ): Record<string, unknown> {
     for (const key of Object.keys(raw)) {
       if (key !== 'links' && key !== 'audit' && key !== 'views' && key !== 'data') {
         throw workbenchStateCorrupt(`unknown tenant key ${key}`);
@@ -1170,7 +1437,7 @@ export class WorkbenchService {
     if (!('links' in raw)) throw workbenchStateCorrupt('links is required');
     if (!Array.isArray(raw.audit)) throw workbenchStateCorrupt('audit must be an array');
     let links = raw.links;
-    const linkOps = this.#pendingLinks.get(tenant);
+    const linkOps = delta.links;
     if (linkOps !== undefined && linkOps.length > 0) {
       const bus = new LinkBus({
         ...(this.#linkMaxHops === undefined ? {} : { maxHops: this.#linkMaxHops }),
@@ -1191,7 +1458,7 @@ export class WorkbenchService {
       links = bus.exportState();
     }
     let audit: unknown = raw.audit;
-    const auditAppends = this.#pendingAudit.get(tenant);
+    const auditAppends = delta.audit;
     if (auditAppends !== undefined && auditAppends.length > 0) {
       const log = new WorkbenchAuditLog();
       log.restoreState(audit);
@@ -1200,7 +1467,7 @@ export class WorkbenchService {
     }
     let views: readonly ViewDescriptor[] | undefined;
     if ('views' in raw) views = restoreViews(raw.views, this.#maxViews);
-    const pendingViewEntries = this.#pendingViews.get(tenant);
+    const pendingViewEntries = delta.views;
     if (pendingViewEntries !== undefined && pendingViewEntries.size > 0) {
       const table = new Map<string, ViewDescriptor>();
       for (const view of views ?? []) table.set(view.viewId, view);
@@ -1216,7 +1483,7 @@ export class WorkbenchService {
     }
     let data: readonly RestoredResultSet[] | undefined;
     if ('data' in raw) data = restoreResults(raw.data, this.#maxCachedResults, this.#maxCachedRows);
-    const pendingDataEntries = this.#pendingData.get(tenant);
+    const pendingDataEntries = delta.data;
     if (pendingDataEntries !== undefined && pendingDataEntries.size > 0) {
       const table = new Map<string, CachedRows>();
       for (const entry of data ?? []) {
@@ -1253,39 +1520,7 @@ export class WorkbenchService {
   #persist(): void {
     const store = this.#stateStore;
     if (store === null || !store.enabled) return;
-    const tenants: Record<
-      string,
-      {
-        readonly links: PersistedLinkBusState;
-        readonly audit: readonly WorkbenchAuditEntry[];
-        readonly views: readonly ViewDescriptor[];
-        readonly data: readonly RestoredResultSet[];
-      }
-    > = {};
-    const ids = new Set<string>([
-      ...this.#links.keys(),
-      ...this.#audits.keys(),
-      ...this.#views.keys(),
-      ...this.#data.keys(),
-    ]);
-    for (const tenant of [...ids].sort()) {
-      const bus = this.#links.get(tenant);
-      const log = this.#audits.get(tenant);
-      const views = [...(this.#views.get(tenant)?.values() ?? [])];
-      const data = [...(this.#data.get(tenant)?.entries() ?? [])].map(([queryRef, cached]) => ({
-        queryRef,
-        columns: cached.columns,
-        rows: cached.rows,
-      }));
-      tenants[tenant] = {
-        links: bus === undefined ? { epoch: 0, seq: 0, channels: [] } : bus.exportState(),
-        audit: log === undefined ? [] : log.exportState(),
-        views,
-        data,
-      };
-    }
-    const incoming: PersistedWorkbenchState = { version: WORKBENCH_STATE_VERSION, tenants };
-    const merged = store.save(incoming, (current) => this.#mergeState(current));
+    const merged = store.append(this.#pendingDelta());
     this.#applyPersistedState(merged);
     this.#pendingLinks.clear();
     this.#pendingViews.clear();

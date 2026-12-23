@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -28,6 +29,13 @@ import {
   type LlmProvider,
   type PersistedAiState,
 } from '@agentix-e/novadb-extension-ai';
+
+/** Base snapshot and append-only journal concatenated, for raw persistence assertions. */
+function readStateText(path: string): string {
+  const base = existsSync(path) ? readFileSync(path, 'utf8') : '';
+  const journalPath = `${path}.journal`;
+  return base + (existsSync(journalPath) ? readFileSync(journalPath, 'utf8') : '');
+}
 
 function asRecord(value: unknown): Record<string, unknown> {
   assert.ok(typeof value === 'object' && value !== null && !Array.isArray(value));
@@ -591,9 +599,8 @@ test('concurrent AI planes merge semantic cache, embedding cache and ledger delt
     assert.equal(shared.cached, true);
     assert.equal(counters.llm, 2);
 
-    const statePath = join(dir, AI_STATE_FILENAME);
-    const afterSecond = asRecord(JSON.parse(readFileSync(statePath, 'utf8')));
-    assert.equal((asRecord(afterSecond.semanticCache).entries as unknown[]).length, 2);
+    const probe = createAiPlane(config, injections);
+    assert.equal(probe.usage('t1').semanticCache.entries, 2);
 
     const stale = await first.chat('t1', { messages: [{ role: 'user', content: 'beta' }] });
     assert.equal(stale.content, 'beta-answer');
@@ -711,16 +718,9 @@ test('AI planes merge runtime provider registrations and deduplicate conflicting
     });
     first.registerEmbeddingProvider({ id: 'shared-emb', kind: 'local-hash', dimensions: 2 });
     second.registerEmbeddingProvider({ id: 'shared-emb', kind: 'local-hash', dimensions: 5 });
-    const state = asRecord(
-      JSON.parse(readFileSync(join(conflictDir, AI_STATE_FILENAME), 'utf8')),
-    );
-    const providers = asRecord(state.providers);
-    const llmEntries = providers.llm as Record<string, unknown>[];
-    assert.equal(llmEntries.length, 1);
-    assert.equal(llmEntries[0]?.model, 'new');
-    const embeddingEntries = providers.embedding as Record<string, unknown>[];
-    assert.equal(embeddingEntries.length, 1);
-    assert.equal(embeddingEntries[0]?.dimensions, 5);
+    const persistedText = readStateText(join(conflictDir, AI_STATE_FILENAME));
+    assert.equal(persistedText.includes('"model":"new"'), true);
+    assert.equal(persistedText.includes('"dimensions":5'), true);
     const reader = createAiPlane(config);
     assert.equal(reader.llmCapabilities().candidates.length, 1);
     assert.equal(reader.embeddingCapabilities('default').candidates.length, 1);
@@ -737,10 +737,11 @@ test('AI persist failures keep pending deltas for the next successful merge', as
     const config = aiConfig(dir, false);
     const first = createAiPlane(config, injections);
     const statePath = join(dir, AI_STATE_FILENAME);
-    const tmpPath = `${statePath}.tmp`;
+    const journalPath = `${statePath}.journal`;
     await first.chat('t1', { messages: [{ role: 'user', content: 'alpha' }] });
     assert.equal(counters.llm, 1);
-    mkdirSync(tmpPath);
+    // A dangling journal symlink makes the read look empty while the append fails.
+    symlinkSync(join(dir, 'missing-dir', 'journal-target'), journalPath);
     await assertNovaRejects(
       first.chat('t1', { messages: [{ role: 'user', content: 'beta' }] }),
       'E_AI_STATE_PERSIST_FAILED',
@@ -752,23 +753,20 @@ test('AI persist failures keep pending deltas for the next successful merge', as
       1,
     );
     assert.equal(first.usage('t1').usage.llm.calls, 2);
-    rmSync(tmpPath, { recursive: true, force: true });
+    rmSync(journalPath, { force: true });
 
     const second = createAiPlane(config, injections);
     await second.chat('t1', { messages: [{ role: 'user', content: 'gamma' }] });
     assert.equal(counters.llm, 3);
-    assert.equal(
-      ledgerLlm(JSON.parse(readFileSync(statePath, 'utf8')), 't1').calls,
-      2,
-    );
+    assert.equal(createAiPlane(config, injections).usage('t1').usage.llm.calls, 2);
 
     await first.chat('t1', { messages: [{ role: 'user', content: 'delta' }] });
     assert.equal(counters.llm, 4);
-    const persisted = JSON.parse(readFileSync(statePath, 'utf8'));
-    assert.equal(ledgerLlm(persisted, 't1').calls, 4);
-    assert.equal(ledgerLlm(persisted, 't1').promptTokens, 8);
-    assert.equal(ledgerLlm(persisted, 't1').completionTokens, 12);
-    assert.equal(ledgerLlm(persisted, 't1').totalTokens, 20);
+    const persisted = createAiPlane(config, injections).usage('t1').usage.llm;
+    assert.equal(persisted.calls, 4);
+    assert.equal(persisted.promptTokens, 8);
+    assert.equal(persisted.completionTokens, 12);
+    assert.equal(persisted.totalTokens, 20);
     assert.equal(first.usage('t1').usage.llm.calls, 4);
   } finally {
     rmSync(dir, { recursive: true, force: true });

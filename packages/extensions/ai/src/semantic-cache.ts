@@ -349,7 +349,10 @@ export class SemanticCache {
     this.#pendingCounters.clear();
   }
 
-  #parse(value: unknown): {
+  #parse(
+    value: unknown,
+    maxEntries: number | null = this.#maxEntries,
+  ): {
     readonly entries: Map<string, StoredResponse>;
     readonly stats: Map<string, CacheCounters>;
   } {
@@ -358,7 +361,7 @@ export class SemanticCache {
     if (!Array.isArray(rawEntries)) {
       throw stateCorrupt('semanticCache.entries must be an array');
     }
-    if (rawEntries.length > this.#maxEntries) {
+    if (maxEntries !== null && rawEntries.length > maxEntries) {
       throw stateCorrupt('semanticCache.entries exceeds maxEntries');
     }
     const entries = new Map<string, StoredResponse>();
@@ -427,12 +430,15 @@ export class SemanticCache {
   /**
    * Merge pending local entries and counter deltas onto the state currently
    * persisted. A legacy state file without semantic cache data is treated as
-   * empty. Pending entries replay in LRU order within the entry bound.
+   * empty. Pending entries replay in LRU order within the entry bound. The
+   * pending delta is strictly validated first so corrupt journal records are
+   * rejected instead of merged.
    */
   mergeState(
     current: unknown,
     pending: PersistedSemanticCacheState,
   ): PersistedSemanticCacheState {
+    this.#parse(pending, null);
     const base = this.#parse(current === undefined ? { entries: [], stats: {} } : current);
     for (const raw of pending.entries) {
       base.entries.delete(raw.key);

@@ -1994,7 +1994,7 @@ document faces over committed ontology records, with an `ontology` startup block
   to exercise the write-failure path it intends to assert.
 - **Honest remaining.** Cross-process visibility still converges on the stale process's next
   successful write (no live in-process synchronization or file watching), the state file is
-  still rewritten whole on each persist (write amplification), and pair ablation against
+  still rewritten whole on each persist (write amplification; resolved by D-N9u), and pair ablation against
   real external LLM endpoints remains open pending Runner credentials.
 
 ## D-N9s corrections (Workbench streaming OpenUI program and React renderer)
@@ -2038,8 +2038,8 @@ document faces over committed ontology records, with an `ontology` startup block
   libraries and its chat surface are not wired in because `Nl2Chart` comes from the
   nl2charts host contract; chunking is fixed-slice rather than syntax-aware; there is no
   resumable compile stream (`Last-Event-ID`), and live multi-process state sync, state
-  rewrite amplification, external-endpoint pair ablation and the remaining P1/extension
-  data-plane items stay open.
+  rewrite amplification (resolved by D-N9u), external-endpoint pair ablation and the remaining
+  P1/extension data-plane items stay open.
 
 ## D-N9t corrections (AI and Workbench state refresh on external change)
 
@@ -2079,8 +2079,64 @@ document faces over committed ontology records, with an `ontology` startup block
   arrives between another process's rename and the local stat still reads the prior snapshot,
   and a corrupt file makes the next read naming the corrupt error instead of serving stale
   memory. Embedding-cache LRU order from other processes is not replayed (only entries and
-  counters), writes still rewrite the whole state file, and external-endpoint pair ablation
-  plus the remaining P1/extension data-plane items stay open.
+  counters), writes still rewrote the whole state file at D-N9t (resolved by D-N9u), and
+  external-endpoint pair ablation plus the remaining P1/extension data-plane items stay open.
+
+## D-N9u corrections (AI and Workbench state delta journal)
+
+- **Gap.** Every persisted AI usage/cache change and every Workbench view, result-set,
+  link or audit mutation rewrote the whole `ai-state.json` / `workbench-state.json`
+  through a temporary file and atomic rename, so sustained high-frequency embedding or
+  session traffic paid full-file write amplification under the lock (recorded as open
+  in D-N9r/D-N9p and the honest remaining lists).
+- **Implementation.** `AiStateStore` and `WorkbenchStateStore` store a
+  `journal: {id, seq}` lineage in the base snapshot and write ordinary mutations with
+  `append(delta)`: under the existing exclusive lock the base and matching journal
+  records are materialized, the new state is computed through the delta applier, and a
+  single `{seq, id, delta}` JSON line is appended to `ai-state.json.journal` /
+  `workbench-state.json.journal` (mode `0600`). Once the journal reaches
+  `journalCompactBytes` (default 64 KiB) the state is folded into a fresh base snapshot
+  (temporary file and atomic rename, writing the lineage) and the journal is removed; a
+  failed compaction keeps the durable journal record and is retried by the next write.
+  Readers replay contiguous records of the matching lineage with `seq > base.seq` and
+  skip records already folded into the base, so compaction is idempotent. An
+  unterminated tail record is dropped and the journal is rewritten cleanly on the next
+  append, a journal of another lineage is ignored and cleaned, an orphan journal without
+  a base is discarded, a legacy base without lineage is upgraded on first append, and
+  `save()` still writes an atomic base snapshot without journal metadata and deletes the
+  journal. `snapshot()` signatures combine both stat signatures (`b:<sig|->;j:<sig|->`).
+  `AiPlane.#persist()` and `WorkbenchService.#persist()` call `append(#pendingDelta())`;
+  delta records are validated with closed key sets and field types (`AiStateDelta`:
+  ledger/cache/semanticCache/providers; `PersistedWorkbenchDelta`: tenants with
+  links/views/data/audit) and malformed records fail with `E_AI_STATE_CORRUPT` /
+  `E_WORKBENCH_STATE_CORRUPT`. Pending merges validate pending ledgers and caches
+  (`parseLedgerState`, strict cache parsing) before combining.
+- **Evidence.** New `packages/node/test/state-journal.test.ts` (10 tests) and
+  `packages/node/test/workbench-journal.test.ts` (11 tests) cover disabled/missing
+  appliers, 40 appends without base rewrites, journal mode `0600`, lineage metadata,
+  threshold compaction and blocked-rename compaction failure with recovery, torn tails,
+  foreign lineages, legacy upgrade, orphan journals, sequence windows, malformed journal
+  lines and conflict deltas, unreadable journal paths, `save()` materialization and
+  merge callbacks, real-plane and real-service journal writes replayed across restarts,
+  malformed delta matrices for every AI and tenant field, valid delta replay, and
+  service-level torn-journal cleanup. Updated `ai-persistence.test.ts`,
+  `ai-state-merge.test.ts`, `state-refresh.test.ts` and `workbench-persistence.test.ts`
+  for the journal layout (combined state readers, directory-path corrupt errors, a
+  dangling journal symlink for persist-failure retries, lineage stripping on restored
+  bases and public-API readback). 684 real tests pass, 125/125 source files stay at or
+  above 95 percent in all four coverage dimensions with 104 at 100 percent (AI service
+  100 percent across all four, AI state branches 99.5 percent, Workbench service 100
+  percent across all four, Workbench state branches 99.47 percent, worst branches
+  `cluster/src/transport.ts` at 96.25 percent), lint is clean across 258 modules, the
+  layout gate reports 11 documented packages with 0 deviations and the documentation
+  gate passes. Cost is CNY 0.
+- **Honest remaining.** Compaction runs synchronously under the write lock and rewrites
+  the base once the journal threshold is reached (amortized, journal bounded by
+  `journalCompactBytes`, default 64 KiB) rather than in a background compactor; each
+  append materializes and replays the journal segment since the base, so cost grows with
+  the segment length until compaction; there is no push/watch notification (read
+  refresh stays opportunistic); and external-endpoint pair ablation plus the remaining
+  P1/extension data-plane items stay open.
 
 ## Rules for future iterations
 

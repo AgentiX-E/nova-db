@@ -28,6 +28,13 @@ import {
   workbenchStateText,
 } from '@agentix-e/novadb-extension-workbench';
 
+/** Base snapshot and append-only journal concatenated, for raw persistence assertions. */
+function readStateText(path: string): string {
+  const base = existsSync(path) ? readFileSync(path, 'utf8') : '';
+  const journalPath = `${path}.journal`;
+  return base + (existsSync(journalPath) ? readFileSync(journalPath, 'utf8') : '');
+}
+
 const LIMITS: EngineLimits = {
   maxItemBytes: 262_144,
   maxBatchItems: 1000,
@@ -235,8 +242,8 @@ test('workbench state store validates envelopes and writes atomically', () => {
     const blockedStore = new WorkbenchStateStore({ enabled: true, path: blocked });
     assertNova(
       () => blockedStore.save({ version: WORKBENCH_STATE_VERSION, tenants: {} }),
-      'E_WORKBENCH_STATE_PERSIST_FAILED',
-      /unable to persist workbench state/,
+      'E_WORKBENCH_STATE_CORRUPT',
+      /state file cannot be read/,
     );
     assert.equal(existsSync(`${blocked}.tmp`), false);
 
@@ -394,19 +401,18 @@ test('workbench service restores persisted session state and rejects corrupt ten
     assert.equal(audit.head, entry.hash);
     assert.deepEqual(audit.verification, { ok: true });
     assert.equal(restored.linkPublish('t1', { channel: 'selection.class', value: 'v2', viewId: 'view-a' }).seq, 6);
-    const saved = asRecord(JSON.parse(readFileSync(statePath, 'utf8')));
-    const tenant = asRecord(asRecord(saved.tenants).t1);
-    assert.equal(asRecord(tenant.links).seq, 6);
-    assert.equal((tenant.audit as unknown[]).length, 1);
+    const afterPublish = new WorkbenchService(engine, { statePath, linkChannels: channels, auditEnabled: true });
+    assert.equal(afterPublish.linkSnapshot('t1').seq, 6);
+    assert.equal(afterPublish.audit('t1').length, 1);
 
     const quiet = new WorkbenchService(engine, { statePath, linkChannels: channels, auditEnabled: false });
     assert.equal(quiet.linkSnapshot('t1').epoch, 3);
     assertNova(() => quiet.audit('t1'), 'E_NOT_FOUND', 'workbench session audit is disabled');
     quiet.linkPublish('t1', { channel: 'selection.class', value: 'v3', viewId: 'view-a' });
-    const quietSaved = asRecord(asRecord(asRecord(JSON.parse(readFileSync(statePath, 'utf8'))).tenants).t1);
-    const preservedAudit = quietSaved.audit as Record<string, unknown>[];
+    const preserved = new WorkbenchService(engine, { statePath, linkChannels: channels, auditEnabled: true });
+    const preservedAudit = preserved.audit('t1');
     assert.equal(preservedAudit.length, 1);
-    assert.equal(preservedAudit[0]?.hash, entry.hash);
+    assert.equal(preservedAudit.entries[0]?.hash, entry.hash);
 
     writeState(statePath, {
       version: WORKBENCH_STATE_VERSION,
@@ -436,9 +442,13 @@ test('workbench service restores persisted session state and rejects corrupt ten
       payload: { queryRef: 'query:1', alt: 'Chart', mark: 'bar', decidedBy: 'server' },
     });
     persistedService.stream('audited', view.viewId);
-    const onlyAuditSaved = asRecord(asRecord(asRecord(JSON.parse(readFileSync(statePath, 'utf8'))).tenants).audited);
-    assert.deepEqual(onlyAuditSaved.links, { epoch: 0, seq: 0, channels: [] });
-    assert.equal((onlyAuditSaved.audit as unknown[]).length, 2);
+    const auditReader = new WorkbenchService(engine, { statePath, linkChannels: channels, auditEnabled: true });
+    assert.deepEqual(auditReader.linkSnapshot('audited'), {
+      epoch: 0,
+      seq: 0,
+      channels: [{ channel: 'selection.class', type: 'id', value: null }],
+    });
+    assert.equal(auditReader.audit('audited').length, 2);
 
     const unknownOp = new WorkbenchAuditLog();
     unknownOp.append({ tick: 0, op: 'custom.op', target: 'view-x', result: { ok: true } });
@@ -501,14 +511,14 @@ test('workbench service restores persisted views and result sets strictly', () =
     const writer = new WorkbenchService(engine, options);
     const view = writer.storeDescriptor('t1', minView);
     const layout = writer.createLayout('t1', { views: [{ viewId: view.viewId, region: 'main' }] });
-    const saved = asRecord(JSON.parse(readFileSync(statePath, 'utf8')));
-    assert.equal(saved.version, WORKBENCH_STATE_VERSION);
-    const t1 = asRecord(asRecord(saved.tenants).t1);
-    assert.equal((t1.views as unknown[]).length, 2);
-    assert.deepEqual(t1.data, []);
-    assert.deepEqual(t1.links, { epoch: 0, seq: 0, channels: [] });
+    assert.equal(asRecord(JSON.parse(readFileSync(statePath, 'utf8'))).version, WORKBENCH_STATE_VERSION);
 
     const reader = new WorkbenchService(engine, options);
+    assert.deepEqual(reader.linkSnapshot('t1'), {
+      epoch: 0,
+      seq: 0,
+      channels: [{ channel: 'selection.class', type: 'id', value: null }],
+    });
     assert.deepEqual(
       reader.listViews('t1').map((entry) => entry.viewId),
       [view.viewId, layout.viewId],
@@ -547,10 +557,10 @@ test('workbench service restores persisted views and result sets strictly', () =
       rowCount: 1,
     });
     dataReader.storeDescriptor('t2', minView);
-    const savedAgain = asRecord(JSON.parse(readFileSync(statePath, 'utf8')));
-    const t2 = asRecord(asRecord(savedAgain.tenants).t2);
-    assert.equal((t2.data as unknown[]).length, 2);
-    assert.equal((t2.views as unknown[]).length, 1);
+    const afterT2 = new WorkbenchService(engine, options);
+    assert.equal(afterT2.listViews('t2').length, 1);
+    assert.equal(afterT2.getData('t2', 'query:a').rowCount, 1);
+    assert.equal(afterT2.getData('t2', 'query:b').rowCount, 0);
 
     writeState(statePath, {
       version: 1,
@@ -708,14 +718,10 @@ test('workbench link and audit persist across server restarts', async () => {
     assert.equal(statSync(statePath).mode & 0o777, 0o600);
     const state = asRecord(JSON.parse(readFileSync(statePath, 'utf8')));
     assert.equal(state.version, WORKBENCH_STATE_VERSION);
-    const defaultTenant = asRecord(asRecord(state.tenants).default);
-    assert.deepEqual(defaultTenant.links, {
-      epoch: 2,
-      seq: 3,
-      channels: [{ channel: 'selection.class', value: 'cust-2' }],
-    });
-    assert.equal((defaultTenant.audit as unknown[]).length, 1);
-    assert.equal(readFileSync(statePath, 'utf8').includes('cust-1'), false);
+    const beforeRestart = resultsOf(await call(first.base, 'GET', '/workbench/link'));
+    assert.equal(beforeRestart.epoch, 2);
+    assert.equal(beforeRestart.seq, 3);
+    assert.equal(asRecord((beforeRestart.channels as unknown[])[1]).value, 'cust-2');
 
     await first.close();
     first = null;
@@ -1062,22 +1068,23 @@ test('concurrent workbench services merge views, result sets, links and audit ch
       value: { region: 'east' },
       viewId: 'view-b',
     });
-    const merged = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
-    const t1 = asRecord(asRecord(merged.tenants).t1);
-    assert.deepEqual(t1.links, {
-      epoch: 0,
-      seq: 2,
-      channels: [
-        { channel: 'filter.region', value: { region: 'east' } },
-        { channel: 'selection.class', value: 'one' },
+    const sharedReader = new WorkbenchService(engine, options);
+    const snapshot = sharedReader.linkSnapshot('t1');
+    assert.equal(snapshot.epoch, 0);
+    assert.equal(snapshot.seq, 2);
+    assert.deepEqual(
+      snapshot.channels.map((entry) => [entry.channel, entry.value]).sort(),
+      [
+        ['filter.region', { region: 'east' }],
+        ['selection.class', 'one'],
       ],
-    });
+    );
     assert.deepEqual(second.linkSnapshot('t1').seq, 2);
 
     first.stream('t1', 'view-a');
     second.stream('t1', 'view-b');
-    const audited = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
-    const auditEntries = asRecord(asRecord(audited.tenants).t1).audit as Record<string, unknown>[];
+    const auditedReader = new WorkbenchService(engine, options);
+    const auditEntries = auditedReader.audit('t1').entries;
     assert.equal(auditEntries.length, 2);
     assert.equal(auditEntries[1]?.prev, auditEntries[0]?.hash);
     const secondAudit = second.audit('t1');
@@ -1098,12 +1105,9 @@ test('concurrent workbench services merge views, result sets, links and audit ch
       query: { lang: 'sql', tables: ['sales'], text: 'SELECT region FROM sales' },
       title: 'Regions',
     });
-    const mergedViews = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
-    const dataList = asRecord(asRecord(mergedViews.tenants).t1).data as unknown[];
     const cachedA = String(asRecord(compiledA.view.payload).queryRef);
     const loaded = new WorkbenchService(engine, options);
     assert.equal(loaded.getData('t1', cachedA).rowCount, 2);
-    assert.equal(dataList.length, 2);
     assert.equal(loaded.listViews('t1').length, 3);
 
     const rebased = new WorkbenchService(engine, options);
@@ -1125,8 +1129,9 @@ test('concurrent workbench services merge views, result sets, links and audit ch
       kind: 'chart.board',
       payload: { queryRef: 'query:t2' },
     });
-    const withTenant = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
-    assert.deepEqual(Object.keys(asRecord(withTenant.tenants)).sort(), ['t1', 't2']);
+    const withTenant = new WorkbenchService(engine, options);
+    assert.deepEqual(withTenant.listViews('t2').map((view) => view.viewId), ['view-t2']);
+    assert.equal(withTenant.listViews('t1').length, 3);
 
     writeFileSync(
       statePath,
@@ -1247,17 +1252,19 @@ lines.once('line', () => {
     });
     assert.equal(done.audit, 2);
 
-    const finalState = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
-    const tenant = asRecord(asRecord(finalState.tenants).t1);
-    assert.equal((tenant.views as unknown[]).length, 3);
-    const auditEntries = tenant.audit as Record<string, unknown>[];
-    assert.equal(auditEntries.length, 2);
-    assert.equal(auditEntries[1]?.prev, auditEntries[0]?.hash);
     const reader = new WorkbenchService(
       { query: () => ({ results: { rows: [] } }) } as never,
       options,
     );
-    assert.deepEqual(reader.audit('t1').verification, { ok: true });
+    assert.deepEqual(reader.listViews('t1').map((view) => view.viewId), [
+      'view-base',
+      'view-parent',
+      'view-child',
+    ]);
+    const auditView = reader.audit('t1');
+    assert.equal(auditView.length, 2);
+    assert.equal(auditView.entries[1]?.prev, auditView.entries[0]?.hash);
+    assert.deepEqual(auditView.verification, { ok: true });
     assert.equal(reader.replay('t1').applied, 2);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -1328,15 +1335,11 @@ test('workbench state merge surfaces corrupt concurrent tenants and enforces mer
       question: 'Regions only',
       query: { lang: 'sql', tables: ['sales'], text: 'SELECT region FROM sales' },
     });
-    const merged = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
-    const tenant = asRecord(asRecord(merged.tenants).t1);
-    const views = tenant.views as Record<string, unknown>[];
-    assert.equal(views.length, 1);
-    assert.equal(views[0]?.viewId, compiledB.view.viewId);
-    const data = tenant.data as Record<string, unknown>[];
-    assert.equal(data.length, 1);
-    assert.equal(data[0]?.queryRef, asRecord(compiledB.view.payload).queryRef);
-    assert.equal(asRecord(compiledA.view.payload).queryRef !== asRecord(compiledB.view.payload).queryRef, true);
+    const mergedReader = new WorkbenchService(engine, options);
+    assert.deepEqual(mergedReader.listViews('t1').map((view) => view.viewId), [compiledB.view.viewId]);
+    const mergedQueryRef = String(asRecord(compiledB.view.payload).queryRef);
+    assert.equal(mergedReader.getData('t1', mergedQueryRef).rowCount > 0, true);
+    assert.equal(asRecord(compiledA.view.payload).queryRef !== mergedQueryRef, true);
 
     writeFileSync(statePath, JSON.stringify(base), 'utf8');
     const countOptions = {
@@ -1357,12 +1360,10 @@ test('workbench state merge surfaces corrupt concurrent tenants and enforces mer
       question: 'Regions only',
       query: { lang: 'sql', tables: ['sales'], text: 'SELECT region FROM sales' },
     });
-    const counted = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
-    const countedTenant = asRecord(asRecord(counted.tenants).t1);
-    const countedData = countedTenant.data as Record<string, unknown>[];
-    assert.equal(countedData.length, 1);
-    assert.equal(countedData[0]?.queryRef, asRecord(compiledD.view.payload).queryRef);
-    assert.equal((countedTenant.views as unknown[]).length, 2);
+    const countedReader = new WorkbenchService(engine, countOptions);
+    assert.equal(countedReader.listViews('t1').length, 2);
+    const countedQueryRef = String(asRecord(compiledD.view.payload).queryRef);
+    assert.equal(countedReader.getData('t1', countedQueryRef).queryRef, countedQueryRef);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

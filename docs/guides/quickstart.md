@@ -480,7 +480,9 @@ Link buses, audit chains, stored views and cached result sets are persisted by d
 with an atomic replace and mode `0600`, so they survive a restart; set
 `workbench.persistence.enabled: false` to keep them in process memory only. Concurrent
 processes sharing one directory merge their pending link, view, result-set and audit
-changes onto the re-read state under the lock file instead of replacing the whole file.
+changes onto the re-read state under the lock file instead of replacing the whole file,
+and ordinary mutations append delta records to `workbench-state.json.journal` (compacted at
+64 KiB) instead of rewriting the base for every change (D-N9u).
 
 The control plane adds stored descriptors, layouts, window pagination, locale copy and
 action dispatch:

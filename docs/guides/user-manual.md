@@ -815,9 +815,11 @@ deleted with `DELETE /workbench/views/{viewId}` and cached result sets with
 `DELETE /workbench/data/{queryRef}`; deleting a view evicts its cached rows only when no
 remaining view (including a layout panel) still references that `queryRef`. Link buses,
 audit logs, stored view descriptors and cached result sets persist to
-`workbench-state.json` by default (`workbench.persistence.enabled: true`), rewriting the
-whole state file on every publish, rebase, audit append, view/layout store, deletion or
-chart compile; writers in different processes sharing one data directory are serialized
+`workbench-state.json` by default (`workbench.persistence.enabled: true`); each publish,
+rebase, audit append, view/layout store, deletion or chart compile appends one delta record
+to `workbench-state.json.journal` (mode `0600`, compacted into a fresh base snapshot and
+removed at `journalCompactBytes`, default 64 KiB) instead of rewriting the whole state file
+(D-N9u); writers in different processes sharing one data directory are serialized
 by an exclusive `workbench-state.json.lock` file (bounded wait, 409
 `E_WORKBENCH_STATE_LOCKED`, stale locks older than 30 s reclaimed); since D-N9p writers
 merge their pending link, view, result-set and audit changes onto the re-read on-disk
@@ -826,7 +828,10 @@ are re-chained onto the persisted head and views/result sets are re-bounded by t
 configured caps). Since D-N9t tenant-scoped reads stat `workbench-state.json` first and
 reload it only when another process replaced it, so views, cached rows, link channels and
 audit entries written elsewhere are served without a restart (a stale link rebase fails
-with `409 E_LINK_STALE_EPOCH`), while read-only calls never rewrite the file.
+with `409 E_LINK_STALE_EPOCH`), while read-only calls never rewrite the file. A torn journal
+tail is discarded and rewritten cleanly on the next append, a foreign lineage is ignored and
+cleaned, an orphan journal is dropped, and malformed delta records fail with
+`500 E_WORKBENCH_STATE_CORRUPT` (D-N9u).
 Cached
 result sets are snapshots of the rows at compile time rather than re-queried on restore,
 and a restarted server only serves `queryRef` rows that were cached before shutdown. Layout
@@ -926,8 +931,10 @@ streams, only after the stream ends successfully).
 
 Implementation limits: with `ai.persistence.enabled` (default `true`) the provider registry
 additions, usage ledger, embedding cache and semantic response cache are restored on restart from `ai-state.json` in
-the data directory, written atomically with mode `0600`; the whole file is rewritten after
-each recorded usage or runtime registration (write amplification for very high request rates);
+the data directory, written atomically with mode `0600`; each recorded usage or runtime
+registration appends one delta record to `ai-state.json.journal` (mode `0600`, compacted into
+a fresh base snapshot and removed at `journalCompactBytes`, default 64 KiB) instead of
+rewriting the whole state file (D-N9u);
 writes are serialized by an exclusive `ai-state.json.lock` file (stale locks older than 30 s
 reclaimed, lock timeout 409 `E_AI_STATE_LOCKED`) and merge pending usage deltas, cache
 entries/counters and runtime provider registrations onto the persisted state under the lock,
@@ -935,7 +942,10 @@ so concurrent servers sharing one data directory no longer clobber each other an
 merged state back into memory (a stale process converges on its next successful write);
 each read path stats `ai-state.json` and reloads it only when its signature changed, so
 shared usage, budget enforcement and cached completions and embeddings from another process
-become visible without a restart (D-N9t).
+become visible without a restart (D-N9t). Journal records share a lineage id with the base
+snapshot: a torn tail is discarded and rewritten cleanly, a foreign lineage is ignored and
+cleaned, an orphan journal is dropped, a legacy base is upgraded on first append, and
+malformed delta records fail with `500 E_AI_STATE_CORRUPT` (D-N9u).
 Restored providers whose id matches a startup-configured provider are skipped, and state files store
 only `apiKeyRef` names, never key material. Streams are not resumable and client
 disconnects do not cancel an in-flight upstream generation; the streaming semantic cache
@@ -1527,11 +1537,11 @@ through the control plane).
 | Embeddings | `embedding.enabled`, `embedding.provider`, `embedding.baseUrl`, `embedding.apiKeyRef`, `embedding.model`, `embedding.dimensions`, `embedding.batchSize`, `embedding.waitTimeMillis`, `embedding.maxPending`, `embedding.priority` | startup | enabled, provider `noop`; batch `64`; wait `50`; max pending `1024`; priority `0` |
 | AI budget, routing and cache | `ai.budget.enabled`, `ai.budget.maxTokensPerTenant`, `ai.budget.maxTokensPerRun`, `ai.budget.promptPerMillionCny`, `ai.budget.completionPerMillionCny`, `ai.budget.embeddingPerMillionCny`, `ai.routing.enabled`, `ai.routing.strongModel`, `ai.routing.weakModel`, `ai.routing.strongReasoningStyle`, `ai.routing.weakReasoningStyle`, `ai.embedding.cache.enabled`, `ai.embedding.cache.scope`, `ai.embedding.cache.maxEntries`, `ai.usage.scope` | startup | budget disabled, caps `0`/`0`, prices `0`; routing disabled, models `null`; cache enabled, scope `tenant`, max entries `1024`; usage scope `tenant` |
 | AI semantic cache | `ai.semanticCache.enabled`, `ai.semanticCache.scope`, `ai.semanticCache.threshold`, `ai.semanticCache.maxEntries` | startup | `false`, `tenant`, `0.92` (`(0, 1]`), `256` (`1`–`100000`); embedding-backed LRU cache of streaming and non-streaming chat completions bucketed by model/sampling/format/reasoning and matched by cosine similarity |
-| AI state persistence | `ai.persistence.enabled` | startup | `true`; atomically writes ledger, embedding cache, semantic cache and runtime providers to `ai-state.json` in `dataDir` (mode `0600`), merging concurrent processes' pending deltas under an exclusive `.lock` file (409 `E_AI_STATE_LOCKED` on timeout), reloading changed state on reads (D-N9t) and restoring them on restart |
+| AI state persistence | `ai.persistence.enabled` | startup | `true`; atomically writes ledger, embedding cache, semantic cache and runtime providers to `ai-state.json` in `dataDir` (mode `0600`), appends delta records to `ai-state.json.journal` and compacts at `journalCompactBytes` (64 KiB; D-N9u), merging concurrent processes' pending deltas under an exclusive `.lock` file (409 `E_AI_STATE_LOCKED` on timeout), reloading changed state on reads (D-N9t) and restoring them on restart |
 | Extension switches | `extensions.workbench`, `extensions.ai`, `extensions.monitor`, `extensions.aws`, `extensions.gcp`, `extensions.mqs`, `extensions.virtualization` | startup | all `true`; each value must be a boolean; disabling a capability removes its routes, static assets, OpenAI facade and `/capabilities` entry (requests answer `404 E_NOT_FOUND`) |
 | Ontology learning | `ontology.learning.enabled`, `ontology.learning.stopwords`, `ontology.learning.minCount`, `ontology.learning.maxWords`, `ontology.learning.minCohesion`, `ontology.learning.maxRepair` | startup | disabled, `[]`, `1` (`1`–`1000000`), `3` (`1`–`8`), `0.5` (`0`–`1`), `0` (`0`–`16`) |
 | Workbench session | `workbench.link.maxHops`, `workbench.link.channels`, `workbench.transports.offered`, `workbench.transports.accept`, `workbench.transports.require`, `workbench.transports.mode`, `workbench.audit.enabled`, `workbench.actionForwarding` | startup | `16`, `[]`, `["sse","long-poll"]`, `[]`, `["transport.resume"]`, `"strict"`, `false`, `true` |
-| Workbench session persistence | `workbench.persistence.enabled` | startup | `true`; atomically writes link buses, audit chains, stored views and cached result sets to `workbench-state.json` in `dataDir` (mode `0600`, schema version 2 with version 1 migration), merges concurrent processes' pending changes under the lock file instead of replacing the file, reloads changed state on tenant-scoped reads (D-N9t), and restores them on restart |
+| Workbench session persistence | `workbench.persistence.enabled` | startup | `true`; atomically writes link buses, audit chains, stored views and cached result sets to `workbench-state.json` in `dataDir` (mode `0600`, schema version 2 with version 1 migration), appends delta records to `workbench-state.json.journal` and compacts at `journalCompactBytes` (64 KiB; D-N9u), merges concurrent processes' pending changes under the lock file instead of replacing the file, reloads changed state on tenant-scoped reads (D-N9t), and restores them on restart |
 | Workbench control plane | `workbench.copy.availableLocales`, `workbench.copy.defaultLocale`, `workbench.copy.fallbackLocale`, `workbench.copy.catalogs`, `workbench.supportedMajors`, `workbench.allowThirdPartyRenderers`, `workbench.rendererDefaultPriority` | startup | `["zh-CN"]`, `"zh-CN"`, `null`, `{}`, `[1]`, `false`, `100` |
 | Mapping and calibration | `ontology.mapping.shortlistSize`, `ontology.mapping.sync.enabled`, `ontology.mapping.sync.intervalMillis`, `ontology.mapping.sync.autoPublish` | startup / HTTP | `8`, disabled, `60000` (`1`–`86400000`), frozen `false` |
 | Transport and retries | `ai.transport.maxRetries`, `ai.transport.timeoutMs`, `ai.transport.retryBudgetMs` | startup | `8`, `60000`, `120000` |

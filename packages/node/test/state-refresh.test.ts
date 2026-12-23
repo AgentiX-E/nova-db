@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -38,6 +39,13 @@ const LIMITS: EngineLimits = {
   defaultPageSize: 100,
   maxPageSize: 1000,
 };
+
+/** Base snapshot and append-only journal concatenated, for raw persistence assertions. */
+function readStateText(path: string): string {
+  const base = existsSync(path) ? readFileSync(path, 'utf8') : '';
+  const journalPath = `${path}.journal`;
+  return base + (existsSync(journalPath) ? readFileSync(journalPath, 'utf8') : '');
+}
 
 function asRecord(value: unknown): Record<string, unknown> {
   assert.ok(typeof value === 'object' && value !== null && !Array.isArray(value));
@@ -361,8 +369,13 @@ test('workbench services refresh shared views, result sets, links and audit on r
       'E_WORKBENCH_STATE_CORRUPT',
       'state file is not valid JSON',
     );
-    writeFileSync(statePath, settled, 'utf8');
-    assert.equal(first.listViews('t1').length, 2);
+    const snapshot = JSON.parse(settled) as Record<string, unknown>;
+    delete snapshot.journal;
+    writeFileSync(statePath, JSON.stringify(snapshot), 'utf8');
+    assert.deepEqual(
+      first.listViews('t1').map((view) => view.viewId),
+      ['view-a'],
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -512,14 +525,14 @@ lines.once('line', () => {
     const ready = await nextMessage();
     assert.deepEqual(ready.views, ['view-base']);
 
-    const paused = readFileSync(statePath, 'utf8');
+    const paused = readStateText(statePath);
     seed.storeDescriptor('t1', {
       viewId: 'view-late',
       kind: 'chart.board',
       payload: { queryRef: 'query:late' },
     });
     seed.linkPublish('t1', { channel: 'selection.class', value: 'late', viewId: 'view-late' });
-    const updated = readFileSync(statePath, 'utf8');
+    const updated = readStateText(statePath);
     assert.notEqual(updated, paused);
 
     const donePromise = nextMessage();
@@ -531,7 +544,7 @@ lines.once('line', () => {
     assert.equal(exitCode, 0);
     assert.deepEqual(done.views, ['view-base', 'view-late']);
     assert.deepEqual(done.link, ['late']);
-    assert.equal(readFileSync(statePath, 'utf8'), updated);
+    assert.equal(readStateText(statePath), updated);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

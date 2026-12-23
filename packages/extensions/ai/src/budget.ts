@@ -114,17 +114,23 @@ function parseLedgerTenants(value: unknown): Map<string, TenantLedger> {
   return restored;
 }
 
+/** Validate and normalize a persisted ledger state or additive ledger delta. */
+export function parseLedgerState(value: unknown): PersistedLedgerState {
+  return exportLedgerTenants(parseLedgerTenants(value));
+}
+
 /**
  * Merge ledger deltas recorded since the last successful persist onto the
  * state currently on disk. Counters are additive so concurrent processes do
- * not lose each other's token usage or cost attribution.
+ * not lose each other's token usage or cost attribution. Both sides are
+ * strictly validated so a corrupt delta is rejected instead of accumulated.
  */
 export function mergeLedgerState(
   current: unknown,
   pending: PersistedLedgerState,
 ): PersistedLedgerState {
   const merged = parseLedgerTenants(current);
-  for (const [tenant, delta] of Object.entries(pending.tenants)) {
+  for (const [tenant, delta] of parseLedgerTenants(pending)) {
     let base = merged.get(tenant);
     if (base === undefined) {
       base = emptyLedger();
@@ -140,7 +146,7 @@ export function mergeLedgerState(
     base.embedding.tokens += delta.embedding.tokens;
     base.embedding.cachedTokensSaved += delta.embedding.cachedTokensSaved;
     base.embedding.costMicros += delta.embedding.costMicros;
-    for (const [runId, tokens] of Object.entries(delta.runs)) {
+    for (const [runId, tokens] of delta.runs) {
       base.runs.set(runId, (base.runs.get(runId) ?? 0) + tokens);
     }
   }

@@ -465,9 +465,11 @@ responses and malformed JSON are not retried.
 
 Implementation limits: with `ai.persistence.enabled` (default `true`) the registry
 additions, token ledger, embedding cache and semantic response cache are persisted to `ai-state.json` in the data
-directory with a temporary-file write and atomic rename (`0600`); state is rewritten as a
-whole file after each recorded usage or runtime registration, so sustained high-frequency
-embedding traffic should account for the write amplification; writers are serialized by an
+directory with a temporary-file write and atomic rename (`0600`); frequent changes append
+single delta records to `ai-state.json.journal` (mode `0600`, folded into the base snapshot
+and removed at `journalCompactBytes`, default 64 KiB) so ordinary usage and cache updates no
+longer rewrite the whole state file (D-N9u), while a compacted rewrite still happens at the
+threshold; writers are serialized by an
 exclusive `ai-state.json.lock` file (stale locks older than 30 s are reclaimed and a lock
 wait timeout answers 409 `E_AI_STATE_LOCKED`), and each write merges pending ledger,
 embedding-cache, semantic-cache and provider-registration deltas onto the persisted
@@ -479,6 +481,10 @@ merging pending deltas onto the loaded document, so another process's usage coun
 tenant budgets, its cached completions and embeddings answer as hits, and a corrupt file
 surfaces `E_AI_STATE_CORRUPT` on read while memory state is kept until the file is restored
 or removed (D-N9t).
+The journal carries a lineage id shared with the base snapshot: a torn tail record is dropped
+and rewritten cleanly, a journal from another lineage is ignored and cleaned, and malformed
+records fail with `E_AI_STATE_CORRUPT`; `save()` still writes an atomic base snapshot without
+journal metadata and clears the journal (D-N9u).
 Restored providers whose id collides with a
 startup-configured provider are skipped in favour of configuration; state files carry only
 `apiKeyRef` names, never key material; streaming responses are not persisted or resumable and

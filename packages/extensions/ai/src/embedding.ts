@@ -445,14 +445,17 @@ export class EmbeddingCache {
     this.#pendingCounters.clear();
   }
 
-  #parse(value: unknown): {
+  #parse(
+    value: unknown,
+    maxEntries: number | null = this.#maxEntries,
+  ): {
     readonly entries: Map<string, { readonly tenant: string; readonly entry: EmbeddingCacheEntry }>;
     readonly stats: Map<string, CacheCounters>;
   } {
     const root = stateRecord(value, 'cache');
     const rawEntries = root.entries;
     if (!Array.isArray(rawEntries)) throw stateCorrupt('cache.entries must be an array');
-    if (rawEntries.length > this.#maxEntries) {
+    if (maxEntries !== null && rawEntries.length > maxEntries) {
       throw stateCorrupt('cache.entries exceeds maxEntries');
     }
     const entries = new Map<
@@ -523,12 +526,14 @@ export class EmbeddingCache {
   /**
    * Merge pending local entries and counter deltas onto the state currently
    * persisted. Pending entries replay in LRU order, evicting the oldest merged
-   * entries when the bound is exceeded.
+   * entries when the bound is exceeded. The pending delta is strictly
+   * validated first so corrupt journal records are rejected instead of merged.
    */
   mergeState(
     current: unknown,
     pending: PersistedEmbeddingCacheState,
   ): PersistedEmbeddingCacheState {
+    this.#parse(pending, null);
     const base = this.#parse(current);
     for (const raw of pending.entries) {
       base.entries.delete(raw.key);

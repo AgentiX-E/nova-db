@@ -14,7 +14,12 @@ import type {
 } from '@agentix-e/novadb-specs';
 import { isPlainObject } from './support/primitives.ts';
 import { NovaError } from './errors.ts';
-import { AiUsageLedger, mergeLedgerState } from './budget.ts';
+import {
+  AiUsageLedger,
+  mergeLedgerState,
+  parseLedgerState,
+  type PersistedLedgerState,
+} from './budget.ts';
 import {
   EmbeddingCache,
   HttpEmbeddingProvider,
@@ -36,14 +41,16 @@ import {
   type NormalizedLlmMessage,
   type NormalizedLlmRequest,
 } from './llm.ts';
-import { SemanticCache } from './semantic-cache.ts';
+import { SemanticCache, type PersistedSemanticCacheState } from './semantic-cache.ts';
 import {
   AI_STATE_FILENAME,
   AI_STATE_VERSION,
   AiStateStore,
   stateCorrupt,
+  stateRecord,
   type PersistedAiState,
 } from './state.ts';
+import type { PersistedEmbeddingCacheState } from './embedding.ts';
 import {
   EMBEDDING_TOKEN,
   EMBEDDING_TOKEN_ALIAS,
@@ -676,7 +683,7 @@ interface PersistedEmbeddingRegistration {
 
 function mergeProviderRegistrations(
   current: readonly unknown[],
-  pending: readonly PersistedLlmRegistration[] | readonly PersistedEmbeddingRegistration[],
+  pending: readonly unknown[],
 ): readonly unknown[] {
   const result: unknown[] = [];
   const indexById = new Map<string, number>();
@@ -692,6 +699,49 @@ function mergeProviderRegistrations(
     result.push(entry);
   }
   return result;
+}
+
+/** One journal record: pending ledger, cache and provider increments. */
+interface AiStateDelta {
+  readonly ledger: PersistedLedgerState;
+  readonly cache: PersistedEmbeddingCacheState;
+  readonly semanticCache: PersistedSemanticCacheState;
+  readonly providers: {
+    readonly llm: readonly unknown[];
+    readonly embedding: readonly unknown[];
+  };
+}
+
+function parseAiStateDelta(value: unknown): AiStateDelta {
+  const record = stateRecord(value, 'delta');
+  for (const key of Object.keys(record)) {
+    if (key !== 'ledger' && key !== 'cache' && key !== 'semanticCache' && key !== 'providers') {
+      throw stateCorrupt(`unknown delta key ${key}`);
+    }
+  }
+  if (!('ledger' in record) || !('cache' in record) || !('providers' in record)) {
+    throw stateCorrupt('delta requires ledger, cache and providers');
+  }
+  const providers = stateRecord(record.providers, 'delta.providers');
+  for (const key of Object.keys(providers)) {
+    if (key !== 'llm' && key !== 'embedding') {
+      throw stateCorrupt(`unknown delta.providers key ${key}`);
+    }
+  }
+  const llm = providers.llm;
+  const embedding = providers.embedding;
+  if (!Array.isArray(llm) || !Array.isArray(embedding)) {
+    throw stateCorrupt('delta.providers.llm and delta.providers.embedding must be arrays');
+  }
+  return {
+    ledger: parseLedgerState(record.ledger),
+    cache: record.cache as PersistedEmbeddingCacheState,
+    semanticCache: (record.semanticCache ?? {
+      entries: [],
+      stats: {},
+    }) as PersistedSemanticCacheState,
+    providers: { llm, embedding },
+  };
 }
 
 /** Product AI extension plane: providers, routing, budgets, cache and HTTP use cases. */
@@ -719,6 +769,7 @@ export class AiPlane {
     this.#store = new AiStateStore({
       enabled: config.ai.persistence.enabled,
       path: join(config.dataDir, AI_STATE_FILENAME),
+      applyDelta: (current, delta) => this.#applyDelta(current, delta),
     });
     this.#registerInitialLlm(config.llm, options.llmProvider);
     this.#registerInitialEmbedding(config.embedding, options.embeddingProvider);
@@ -814,23 +865,49 @@ export class AiPlane {
     for (const entry of restored) this.#persistedEmbedding.push(entry);
   }
 
-  #mergeState(current: PersistedAiState): PersistedAiState {
+  #pendingDelta(): AiStateDelta {
+    return {
+      ledger: this.#ledger.exportPendingState(),
+      cache: this.#cache.exportPendingState(),
+      semanticCache: this.#semanticCache.exportPendingState(),
+      providers: {
+        llm: [...this.#pendingLlm],
+        embedding: [...this.#pendingEmbedding],
+      },
+    };
+  }
+
+  /**
+   * Apply a validated delta record from the journal (or the local pending
+   * delta) onto the base snapshot. Counters accumulate, cache entries replay
+   * in LRU order within their bounds and provider registrations merge by id.
+   */
+  #applyDelta(current: PersistedAiState | null, rawDelta: unknown): PersistedAiState {
+    const delta = parseAiStateDelta(rawDelta);
+    const base: PersistedAiState = current ?? {
+      version: AI_STATE_VERSION,
+      ledger: { tenants: {} },
+      cache: { entries: [], stats: {} },
+      semanticCache: { entries: [], stats: {} },
+      providers: { llm: [], embedding: [] },
+    };
     return {
       version: AI_STATE_VERSION,
-      ledger: mergeLedgerState(current.ledger, this.#ledger.exportPendingState()),
-      cache: this.#cache.mergeState(current.cache, this.#cache.exportPendingState()),
-      semanticCache: this.#semanticCache.mergeState(
-        current.semanticCache,
-        this.#semanticCache.exportPendingState(),
-      ),
+      ledger: mergeLedgerState(base.ledger, delta.ledger),
+      cache: this.#cache.mergeState(base.cache, delta.cache),
+      semanticCache: this.#semanticCache.mergeState(base.semanticCache, delta.semanticCache),
       providers: {
-        llm: mergeProviderRegistrations(current.providers.llm, this.#pendingLlm),
+        llm: mergeProviderRegistrations(base.providers.llm, delta.providers.llm),
         embedding: mergeProviderRegistrations(
-          current.providers.embedding,
-          this.#pendingEmbedding,
+          base.providers.embedding,
+          delta.providers.embedding,
         ),
       },
     };
+  }
+
+  #mergeState(current: PersistedAiState): PersistedAiState {
+    return this.#applyDelta(current, this.#pendingDelta());
   }
 
   #clearPending(): void {
@@ -846,17 +923,7 @@ export class AiPlane {
       this.#clearPending();
       return;
     }
-    const incoming: PersistedAiState = {
-      version: AI_STATE_VERSION,
-      ledger: this.#ledger.exportState(),
-      cache: this.#cache.exportState(),
-      semanticCache: this.#semanticCache.exportState(),
-      providers: {
-        llm: [...this.#persistedLlm],
-        embedding: [...this.#persistedEmbedding],
-      },
-    };
-    const merged = this.#store.save(incoming, (current) => this.#mergeState(current));
+    const merged = this.#store.append(this.#pendingDelta());
     this.#applyState(merged);
     this.#clearPending();
   }
