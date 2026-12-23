@@ -3,6 +3,9 @@ import { canonicalJson } from '@agentix-e/db-node/audit';
 import { NovaError } from '../../errors.ts';
 import { declareIds, type DeclaredIdentity } from './vocabulary.ts';
 
+/** Tenant-scoped table storing semantic grounding model documents. */
+export const GROUNDING_MODEL_TABLE = 'novadb_grounding_models';
+
 /** Closed vocabulary term kinds accepted by the semantic model compiler. */
 export const GROUNDING_TERM_KINDS = ['class', 'property', 'metric'] as const;
 /** One kind of vocabulary term. */

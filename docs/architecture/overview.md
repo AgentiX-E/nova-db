@@ -981,6 +981,36 @@ and unknown candidates answer `404 E_CANDIDATE_NOT_FOUND`. The Workbench action 
 writes the action id (`approve`/`reject`/`edit`) into the forwarded body as the
 authoritative `decision`, so those view actions execute this review route in process.
 
+### 3.15 Ontology grounding jobs and HITL resume (D-N9l)
+
+`POST /ontology/ground` turns one approved learning candidate into a compiled semantic
+model. Its closed body `{ontologyRef, connectorId, model?, compiler?, metrics?}` requires
+an `APPROVED` candidate (any other state answers `409 E_HITL_ILLEGAL_TRANSITION`), defaults
+`model` to the candidate id, restricts `compiler` to `ossie`, accepts unique inline metrics
+`{name, expression, grain?}` and refuses an existing model with
+`409 E_GROUNDING_MODEL_EXISTS`; it answers `202` with `results: {jobId, state}` and
+`Location: /ontology/jobs/{jobId}`. The `ONTOLOGY_GROUND` job scans the candidate's
+learned tables on a queued microtask, infers column names and JSON types (mixed columns
+join sorted type names with `|`), keeps each table primary key (partition key plus
+optional sort key), sets `location` to `novadb://<connectorId>/<table>` and composes terms
+from candidate axioms: bound `property` axioms map to table columns, unbound `property`
+axioms stay unbound, and `class`/`term` axioms become unbound `class` vocabulary terms.
+`compileModel` rejects columns that are absent without failing the job; the rejection list
+stays on the stored model (`GET /ontology/grounding/{model}`) and the model remains
+rebindable. Table listing and row scanning paginate across cursors.
+
+`POST /ontology/runs/{runId}/resume` resolves the pending HITL interrupt of a learning run
+(`runId` `learn-{candidateId}`, `interruptId` `int-{candidateId}`, both advertised in the
+candidate stream's `CUSTOM on_interrupt` event). The closed body is
+`{interruptId, actor?, decision, note?, editedAxioms?}` with the review contract
+(`editedAxioms` only for `edit`). Unknown runs, candidates or interrupts answer
+`404 E_INTERRUPT_UNKNOWN`; a candidate that is no longer `IN_REVIEW` answers
+`409 E_HITL_ILLEGAL_TRANSITION`. The decision is applied through `decideReview` and the
+same conditional writes as the review route, then answered as `text/event-stream` with six
+dense SSE frames: `RUN_STARTED`, `CUSTOM on_interrupt_resolved`, `STEP_STARTED hitl`,
+`STATE_DELTA` replacing `/reviewState` and `/epoch`, `STEP_FINISHED hitl` and
+`RUN_FINISHED`.
+
 ## 4. Data model
 
 Five user-facing concepts cover the entire API:

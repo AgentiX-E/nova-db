@@ -447,6 +447,230 @@ test('ontology learning routes fail closed while the feature is disabled', async
       404,
       'E_ONTOLOGY_LEARNING_DISABLED',
     );
+    assertProblem(
+      await call(ts.base, 'POST', '/ontology/ground', {
+        ontologyRef: 'cand-1',
+        connectorId: 'site-a',
+      }),
+      404,
+      'E_ONTOLOGY_LEARNING_DISABLED',
+    );
+    assertProblem(
+      await call(ts.base, 'POST', '/ontology/runs/learn-cand-1/resume', {
+        interruptId: 'int-cand-1',
+        decision: 'approve',
+      }),
+      404,
+      'E_ONTOLOGY_LEARNING_DISABLED',
+    );
+  } finally {
+    await ts.close();
+  }
+});
+
+test('ontology learning HTTP surface grounds approved candidates and resumes interrupts', async () => {
+  const ts = await start(LEARNING);
+  try {
+    await seedOrders(ts.base);
+    const learn = await call(ts.base, 'POST', '/ontology/learn', {
+      sourceId: 'site-a',
+      tables: ['orders'],
+    });
+    assert.equal(learn.status, 202);
+    const firstJob = asRecord(resultsOf(await call(ts.base, 'GET', '/ontology/jobs/job-learn-1')).job);
+    const candidateId = String(asRecord(firstJob.result).candidateId);
+    assertProblem(
+      await call(ts.base, 'POST', '/ontology/ground', {
+        ontologyRef: candidateId,
+        connectorId: 'site-a-csv',
+      }),
+      409,
+      'E_HITL_ILLEGAL_TRANSITION',
+    );
+    const approved = await call(ts.base, 'POST', `/ontology/candidates/${candidateId}/review`, {
+      decision: 'approve',
+    });
+    assert.equal(approved.status, 200);
+
+    const groundAccepted = await call(ts.base, 'POST', '/ontology/ground', {
+      ontologyRef: candidateId,
+      connectorId: 'site-a-csv',
+      metrics: [{ name: 'revenue', expression: 'SUM(orders.amount)', grain: ['orders'] }],
+    });
+    assert.equal(groundAccepted.status, 202);
+    const groundJobId = String(resultsOf(groundAccepted).jobId);
+    assert.equal(groundAccepted.headers.get('location'), `/ontology/jobs/${groundJobId}`);
+    assert.equal(resultsOf(groundAccepted).state, 'RUNNING');
+    const groundJob = asRecord(
+      resultsOf(await call(ts.base, 'GET', `/ontology/jobs/${groundJobId}`)).job,
+    );
+    assert.equal(groundJob.state, 'SUCCEEDED');
+    assert.equal(groundJob.kind, 'ONTOLOGY_GROUND');
+    const groundResult = asRecord(groundJob.result);
+    assert.equal(groundResult.model, candidateId);
+    assert.equal(groundResult.datasets, 1);
+    assert.equal(groundResult.rejected, 0);
+
+    const modelResult = await call(ts.base, 'GET', `/ontology/grounding/${candidateId}`);
+    assert.equal(modelResult.status, 200);
+    const model = asRecord(resultsOf(modelResult).model);
+    assert.equal(model.name, candidateId);
+    assert.equal(model.sourceId, 'site-a');
+    assert.deepEqual(model.datasets, [
+      {
+        table: 'orders',
+        location: 'novadb://site-a-csv/orders',
+        primaryKey: ['id'],
+        columns: [
+          { name: 'amount', type: 'number' },
+          { name: 'title', type: 'string' },
+        ],
+      },
+    ]);
+    assert.deepEqual(model.metrics, [
+      { name: 'revenue', expression: 'SUM(orders.amount)', grain: ['orders'] },
+    ]);
+    assert.deepEqual(resultsOf(modelResult).rejected, []);
+
+    const rebound = await call(ts.base, 'POST', `/ontology/grounding/${candidateId}/rebind`, {
+      prefixMap: { 'novadb://site-a-csv/': 'novadb://site-b-csv/' },
+    });
+    assert.equal(rebound.status, 200);
+    assert.deepEqual(resultsOf(rebound).unbound, []);
+    assert.equal(
+      asRecord((asRecord(resultsOf(rebound).model).datasets as unknown[])[0]).location,
+      'novadb://site-b-csv/orders',
+    );
+
+    assertProblem(
+      await call(ts.base, 'POST', '/ontology/ground', {
+        ontologyRef: candidateId,
+        connectorId: 'site-a-csv',
+      }),
+      409,
+      'E_GROUNDING_MODEL_EXISTS',
+    );
+    assertProblem(
+      await call(ts.base, 'POST', '/ontology/ground', {
+        ontologyRef: 'cand-missing',
+        connectorId: 'site-a-csv',
+      }),
+      404,
+      'E_CANDIDATE_NOT_FOUND',
+    );
+    assertProblem(
+      await call(ts.base, 'POST', '/ontology/ground', { ontologyRef: candidateId }),
+      422,
+      'E_ONTOLOGY_BAD_QUERY',
+    );
+    assertProblem(
+      await call(ts.base, 'POST', '/ontology/ground?x=1', {
+        ontologyRef: candidateId,
+        connectorId: 'site-a-csv',
+      }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+
+    const learnSecond = await call(ts.base, 'POST', '/ontology/learn', {
+      sourceId: 'site-a',
+      tables: ['orders'],
+    });
+    assert.equal(learnSecond.status, 202);
+    const secondJobId = String(resultsOf(learnSecond).jobId);
+    const secondJob = asRecord(
+      resultsOf(await call(ts.base, 'GET', `/ontology/jobs/${secondJobId}`)).job,
+    );
+    const secondId = String(asRecord(secondJob.result).candidateId);
+    assertProblem(
+      await call(ts.base, 'POST', '/ontology/ground', {
+        ontologyRef: secondId,
+        connectorId: 'site-a-csv',
+      }),
+      409,
+      'E_HITL_ILLEGAL_TRANSITION',
+    );
+
+    const candidateStream = await call(ts.base, 'GET', `/ontology/candidates/${secondId}/stream`);
+    assert.equal(candidateStream.status, 200);
+    const candidateFrames = candidateStream.text
+      .split('\n\n')
+      .filter((frame) => frame.length > 0)
+      .map((frame) => asRecord(JSON.parse(frame.split('\n')[2]!.slice('data: '.length))));
+    const runId = `learn-${secondId}`;
+    const interruptId = `int-${secondId}`;
+    assert.deepEqual(candidateFrames.at(-1)?.value, {
+      candidateId: secondId,
+      state: 'IN_REVIEW',
+      runId,
+      interruptId,
+      decision: 'review',
+    });
+
+    assertProblem(
+      await call(ts.base, 'POST', '/ontology/runs/foo/resume', {
+        interruptId,
+        decision: 'approve',
+      }),
+      404,
+      'E_INTERRUPT_UNKNOWN',
+    );
+    assertProblem(
+      await call(ts.base, 'POST', `/ontology/runs/${runId}/resume`, {
+        interruptId: 'int-wrong',
+        decision: 'approve',
+      }),
+      404,
+      'E_INTERRUPT_UNKNOWN',
+    );
+    assertProblem(
+      await call(ts.base, 'POST', `/ontology/runs/${runId}/resume`, { interruptId }),
+      422,
+      'E_ONTOLOGY_BAD_QUERY',
+    );
+    const resumed = await call(ts.base, 'POST', `/ontology/runs/${runId}/resume`, {
+      interruptId,
+      decision: 'approve',
+      actor: 'alice',
+    });
+    assert.equal(resumed.status, 200, resumed.text);
+    assert.equal(resumed.headers.get('content-type'), 'text/event-stream; charset=utf-8');
+    assert.equal(resumed.headers.get('cache-control'), 'no-store');
+    assert.equal(resumed.headers.get('x-accel-buffering'), 'no');
+    const frames = resumed.text
+      .split('\n\n')
+      .filter((frame) => frame.length > 0);
+    assert.equal(frames.length, 6);
+    const events = frames.map((frame, index) => {
+      const lines = frame.split('\n');
+      assert.equal(lines.length, 3);
+      assert.equal(lines[0], `id: ${index + 1}`);
+      const parsed = asRecord(JSON.parse(lines[2]!.slice('data: '.length)));
+      assert.equal(lines[1], `event: ${String(parsed.type)}`);
+      return parsed;
+    });
+    assert.deepEqual(
+      events.map((event) => event.type),
+      ['RUN_STARTED', 'CUSTOM', 'STEP_STARTED', 'STATE_DELTA', 'STEP_FINISHED', 'RUN_FINISHED'],
+    );
+    assert.equal(events[1]?.name, 'on_interrupt_resolved');
+    assert.deepEqual(events[1]?.value, { interruptId, decision: 'approve' });
+    assert.deepEqual(events[3]?.delta, [
+      { op: 'replace', path: '/reviewState', value: 'APPROVED' },
+      { op: 'replace', path: '/epoch', value: 2 },
+    ]);
+    const secondDetail = asRecord(
+      resultsOf(await call(ts.base, 'GET', `/ontology/candidates/${secondId}`)).candidate,
+    );
+    assert.equal(secondDetail.state, 'APPROVED');
+    assertProblem(
+      await call(ts.base, 'POST', `/ontology/runs/${runId}/resume`, {
+        interruptId,
+        decision: 'approve',
+      }),
+      409,
+      'E_HITL_ILLEGAL_TRANSITION',
+    );
   } finally {
     await ts.close();
   }

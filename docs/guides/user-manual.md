@@ -223,6 +223,8 @@ Errors use `application/problem+json`:
 | `E_ONTOLOGY_BAD_QUERY` | 422 | Malformed ontology query, projection, grounding or learning request body or field; SPARQL parse, path-budget, poison-graph, write-statement or service refusals on `POST /v1/ontology/query` carry the original code in `context.cause` |
 | `E_ONTOLOGY_LEARNING_DISABLED` | 404 | A learning or candidate route was called while `ontology.learning.enabled` is false (the default) |
 | `E_CANDIDATE_NOT_FOUND` | 404 | Learning candidate id does not exist in the caller's tenant |
+| `E_GROUNDING_MODEL_EXISTS` | 409 | A grounding job targets a model name that already exists in the tenant |
+| `E_INTERRUPT_UNKNOWN` | 404 | Resume names an unknown learning run, candidate or pending interrupt |
 | `E_LEARNING_DUPLICATE_ENTITY` | 409 | An edited axiom set repeats an IRI |
 | `E_HITL_ILLEGAL_TRANSITION` | 409 | Review decision on a candidate that is not `IN_REVIEW`, or a review write lost a concurrent version race |
 | `E_ONTOLOGY_UNKNOWN_IRI` | 404 | A grounding term or a traversal start class is not declared in the selected model or ontology document |
@@ -264,11 +266,12 @@ Errors use `application/problem+json`:
 | `E_AI_STATE_CORRUPT` | 500 | Persisted AI state failed schema, version, range or provider validation at startup |
 | `E_AI_STATE_PERSIST_FAILED` | 500 | Persisted AI state could not be written atomically; in-memory state is retained and the error is retryable |
 
-The node error catalog also reserves six codes for mapping, learning and HITL routes:
-`E_LEARNING_DUPLICATE_ENTITY` 409 and `E_HITL_ILLEGAL_TRANSITION` 409 are emitted by the
-learning review route (section 7.10), while `E_ONTOLOGY_UNKNOWN_PROJECTION` 404,
-`E_MAPPING_BASE_MISMATCH` 412, `E_MAPPING_TYPE_INCOMPATIBLE` 422 and
-`E_LEARNING_DANGLING_REFERENCE` 422 are not emitted by any current handler.
+The node error catalog also reserves codes for mapping, learning and HITL routes:
+`E_LEARNING_DUPLICATE_ENTITY` 409, `E_HITL_ILLEGAL_TRANSITION` 409, `E_GROUNDING_MODEL_EXISTS`
+409 and `E_INTERRUPT_UNKNOWN` 404 are emitted by the learning, grounding and resume routes
+(sections 7.10 and 7.11), while `E_ONTOLOGY_UNKNOWN_PROJECTION` 404, `E_MAPPING_BASE_MISMATCH`
+412, `E_MAPPING_TYPE_INCOMPATIBLE` 422 and `E_LEARNING_DANGLING_REFERENCE` 422 are not
+emitted by any current handler.
 
 ## 6. Idempotency, pagination, and limits
 
@@ -1404,6 +1407,53 @@ curl -s http://127.0.0.1:8080/ontology/candidates/<candidateId>
 curl -sN http://127.0.0.1:8080/ontology/candidates/<candidateId>/stream
 curl -s -X POST http://127.0.0.1:8080/ontology/candidates/<candidateId>/review \
   -H 'content-type: application/json' -d '{"decision":"approve"}'
+```
+
+### 7.11 Ontology grounding jobs and HITL resume
+
+Grounding compiles an approved learning candidate into a semantic model stored in the
+tenant-scoped `novadb_grounding_models` table, and HITL resume answers the pending review
+interrupt of a learning run. Both routes belong to the learning control plane: while
+`ontology.learning.enabled` is false they answer `404 E_ONTOLOGY_LEARNING_DISABLED`.
+
+| Route | Contract |
+|---|---|
+| `POST /ontology/ground` | Closed body `{ontologyRef, connectorId, model?, compiler?, metrics?}`: `ontologyRef` is an `APPROVED` candidate (`409 E_HITL_ILLEGAL_TRANSITION` otherwise, `404 E_CANDIDATE_NOT_FOUND` when unknown), `connectorId` is the connector binding recorded in dataset locations, `model` defaults to the candidate id and is refused with `409 E_GROUNDING_MODEL_EXISTS` when it already exists, `compiler` is closed to `ossie`, and `metrics` is an array of unique `{name, expression, grain?}` definitions. Answers `202` with `results: {jobId, state}` and `Location: /ontology/jobs/{jobId}` |
+| `GET /ontology/jobs/{jobId}` | Also serves `ONTOLOGY_GROUND` jobs: `SUCCEEDED` carries `result: {model, fingerprint, datasets, fields, metrics, rejected}`; `FAILED` carries `error: {code, detail}` |
+| `GET /ontology/grounding/{model}` | Returns the model produced by a ground job with its compiler rejections (`{model, rejected}`); the model stays rebindable through `POST /ontology/grounding/{model}/rebind` |
+| `POST /ontology/runs/{runId}/resume` | Closed body `{interruptId, actor?, decision, note?, editedAxioms?}` with the review contract; `runId` is `learn-{candidateId}` and `interruptId` is `int-{candidateId}` as advertised by the candidate stream's `on_interrupt` event |
+
+The ground job completes on a queued microtask. It scans the candidate's learned tables
+(paginated across cursors, as is tenant table listing), infers each column name and JSON
+type from observed rows (mixed types join sorted names with `|`, e.g. `null|string`),
+keeps the table primary key (partition key plus optional sort key), sets dataset
+`location` to `novadb://<connectorId>/<table>` and composes terms from the candidate
+axioms: bound `property` axioms map to their table column, unbound `property` axioms stay
+unbound and `class`/`term` axioms become unbound `class` terms. Tables whose rows expose
+no column are omitted rather than invented, so their property terms surface in `rejected`
+(`E_MAPPING_UNKNOWN_TERM`) on the stored model while the job still succeeds.
+
+Resume validates the run (`learn-{candidateId}`), the candidate and the pending interrupt
+id; any mismatch answers `404 E_INTERRUPT_UNKNOWN`. It then applies the same
+`decideReview` state machine and conditional writes as `POST /ontology/candidates/{id}/review`
+and answers `text/event-stream` with six dense frames: `RUN_STARTED`,
+`CUSTOM on_interrupt_resolved` (`{interruptId, decision}`), `STEP_STARTED hitl`,
+`STATE_DELTA` with `replace` operations for `/reviewState` and `/epoch`, `STEP_FINISHED
+hitl` and `RUN_FINISHED`. A candidate that is no longer `IN_REVIEW` answers
+`409 E_HITL_ILLEGAL_TRANSITION`.
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/ontology/ground \
+  -H 'content-type: application/json' \
+  -d '{"ontologyRef":"<candidateId>","connectorId":"site-a-csv",
+       "metrics":[{"name":"revenue","expression":"SUM(orders.amount)","grain":["orders"]}]}'
+
+curl -s http://127.0.0.1:8080/ontology/jobs/job-ground-1
+curl -s http://127.0.0.1:8080/ontology/grounding/<candidateId>
+
+curl -sN -X POST http://127.0.0.1:8080/ontology/runs/learn-<candidateId>/resume \
+  -H 'content-type: application/json' \
+  -d '{"interruptId":"int-<candidateId>","decision":"approve","actor":"alice"}'
 ```
 
 ## 8. Configuration

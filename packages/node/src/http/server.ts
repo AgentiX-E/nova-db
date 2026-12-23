@@ -67,6 +67,7 @@ import {
   evaluateProjectionQuery,
   evaluateProjectionTraverse,
   evaluateProjectionValidate,
+  GROUNDING_MODEL_TABLE,
   groundMentions,
   modelView,
   parseGroundingDocument,
@@ -116,7 +117,6 @@ const CLUSTER_QUERY_KEYS = new Set(['include']);
 const BINDING_DELETE_QUERY_KEYS = new Set(['bindingId']);
 const AUDIT_QUERY_KEYS = new Set(['writer']);
 const CONSISTENCY_LEVELS: readonly string[] = ['EVENTUAL', 'STRONG', 'READ_YOUR_WRITES'];
-const GROUNDING_MODEL_TABLE = 'novadb_grounding_models';
 const CLUSTER_INCLUDES: readonly string[] = [
   'topology',
   'balance',
@@ -1144,6 +1144,34 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       applied: engine.lsn,
       duplicate: outcome.duplicate,
       headers: { location: `/ontology/jobs/${outcome.job.jobId}` },
+    };
+  });
+
+  router.add('POST', '/ontology/ground', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const outcome = learningService.ground(ctx.tenant, ctx.body);
+    return {
+      status: 202,
+      results: { jobId: outcome.job.jobId, state: outcome.job.state },
+      applied: engine.lsn,
+      headers: { location: `/ontology/jobs/${outcome.job.jobId}` },
+    };
+  });
+
+  router.add('POST', '/ontology/runs/:runId/resume', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const frames = learningService.resume(ctx.tenant, ctx.principal, params.runId!, ctx.body);
+    return {
+      status: 200,
+      applied: engine.lsn,
+      stream: async (res) => {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-store',
+          'x-accel-buffering': 'no',
+        });
+        res.end(frames);
+      },
     };
   });
 

@@ -5,19 +5,27 @@ import {
   candidateDetail,
   candidateDigest,
   candidateIdFor,
+  candidateInterruptId,
   candidateStreamEvents,
   candidateSummary,
   collectFields,
   collectStrings,
   composeCandidate,
+  composeGroundingDocument,
   createCandidateRecord,
   decideReview,
   extractTermAxioms,
+  formatAgUiStream,
   formatCandidateStream,
+  groundingLocation,
   learningIri,
+  learningRunId,
   parseAxioms,
+  parseGroundRequest,
   parseLearnRequest,
+  parseResumeRequest,
   parseReviewRequest,
+  resumeStreamEvents,
   tokeniseSurface,
   type CandidateRecord,
   type LearningAxiom,
@@ -583,6 +591,8 @@ test('candidateStreamEvents emit the documented AG-UI sequence and SSE frames', 
   assert.deepEqual(events[8]?.value, {
     candidateId: record.candidateId,
     state: 'IN_REVIEW',
+    runId: `learn-${record.candidateId}`,
+    interruptId: `int-${record.candidateId}`,
     decision: 'review',
   });
   const stream = formatCandidateStream(events);
@@ -609,4 +619,222 @@ test('candidateStreamEvents emit the documented AG-UI sequence and SSE frames', 
     candidateStreamEvents(textOnly).map((event) => event.type),
     ['RUN_STARTED', 'STEP_STARTED', 'STEP_FINISHED', 'STATE_SNAPSHOT', 'CUSTOM'],
   );
+});
+
+test('parseGroundRequest validates the closed grounding body and metrics', () => {
+  assert.deepEqual(parseGroundRequest({ ontologyRef: 'cand-1', connectorId: 'conn' }), {
+    ontologyRef: 'cand-1',
+    connectorId: 'conn',
+    model: 'cand-1',
+    compiler: 'ossie',
+    metrics: [],
+  });
+  assert.deepEqual(
+    parseGroundRequest({
+      ontologyRef: 'cand-1',
+      connectorId: 'site a',
+      model: 'sales_semantic',
+      compiler: 'ossie',
+      metrics: [
+        { name: 'revenue', expression: 'SUM(orders.amount)', grain: ['orders'] },
+        { name: 'count', expression: 'COUNT(*)' },
+      ],
+    }),
+    {
+      ontologyRef: 'cand-1',
+      connectorId: 'site a',
+      model: 'sales_semantic',
+      compiler: 'ossie',
+      metrics: [
+        { name: 'revenue', expression: 'SUM(orders.amount)', grain: ['orders'] },
+        { name: 'count', expression: 'COUNT(*)', grain: [] },
+      ],
+    },
+  );
+  expectBad(() => parseGroundRequest(null));
+  expectBad(() => parseGroundRequest([]));
+  expectBad(() => parseGroundRequest({ connectorId: 'c' }), /ontologyRef/);
+  expectBad(() => parseGroundRequest({ ontologyRef: '', connectorId: 'c' }));
+  expectBad(() => parseGroundRequest({ ontologyRef: 'cand-1' }), /connectorId/);
+  expectBad(() => parseGroundRequest({ ontologyRef: 'cand-1', connectorId: 'c', extra: 1 }), /extra/);
+  expectBad(() => parseGroundRequest({ ontologyRef: 'cand-1', connectorId: 'c', model: 5 }));
+  expectBad(
+    () => parseGroundRequest({ ontologyRef: 'cand-1', connectorId: 'c', compiler: 'dbt' }),
+    /compiler/,
+  );
+  expectBad(() => parseGroundRequest({ ontologyRef: 'cand-1', connectorId: 'c', compiler: 7 }));
+  expectBad(() => parseGroundRequest({ ontologyRef: 'cand-1', connectorId: 'c', metrics: {} }), /metrics/);
+  expectBad(() => parseGroundRequest({ ontologyRef: 'cand-1', connectorId: 'c', metrics: [null] }));
+  expectBad(() =>
+    parseGroundRequest({
+      ontologyRef: 'cand-1',
+      connectorId: 'c',
+      metrics: [{ name: 'm', expression: 'e', x: 1 }],
+    }),
+  );
+  expectBad(
+    () =>
+      parseGroundRequest({
+        ontologyRef: 'cand-1',
+        connectorId: 'c',
+        metrics: [
+          { name: 'm', expression: 'e' },
+          { name: 'm', expression: 'f' },
+        ],
+      }),
+    /more than once/,
+  );
+  expectBad(() =>
+    parseGroundRequest({
+      ontologyRef: 'cand-1',
+      connectorId: 'c',
+      metrics: [{ name: 'm', expression: '' }],
+    }),
+  );
+  expectBad(() =>
+    parseGroundRequest({
+      ontologyRef: 'cand-1',
+      connectorId: 'c',
+      metrics: [{ name: 'm', expression: 'e', grain: 'orders' }],
+    }),
+  );
+  expectBad(() =>
+    parseGroundRequest({
+      ontologyRef: 'cand-1',
+      connectorId: 'c',
+      metrics: [{ name: 'm', expression: 'e', grain: [3] }],
+    }),
+  );
+});
+
+test('composeGroundingDocument infers columns, locations and vocabulary terms', () => {
+  const axioms: LearningAxiom[] = [
+    { kind: 'class', iri: 'urn:c:orders', label: 'orders', provenance: { sourceId: 's', table: 'orders' } },
+    { kind: 'class', iri: 'urn:c:empty', label: 'empty', provenance: { sourceId: 's', table: 'empty' } },
+    { kind: 'class', iri: 'urn:c:ghost', label: 'ghost', provenance: { sourceId: 's', table: 'ghost' } },
+    {
+      kind: 'property',
+      iri: 'urn:p:amount',
+      label: 'amount',
+      provenance: { sourceId: 's', table: 'orders', field: 'amount' },
+    },
+    { kind: 'property', iri: 'urn:p:loose', label: 'loose', provenance: { sourceId: 's', table: 'orders' } },
+    { kind: 'term', iri: 'urn:t:credit', label: 'credit limit', provenance: { sourceId: 's', tables: ['orders'] } },
+  ];
+  const doc = composeGroundingDocument({
+    sourceId: 's',
+    axioms,
+    model: 'sales_semantic',
+    connectorId: 'site a',
+    tables: [
+      {
+        name: 'orders',
+        primaryKey: ['id'],
+        rows: [
+          42,
+          { id: 1, amount: 10.5, flag: true, tags: ['x'], meta: { a: 1 }, note: null },
+          { id: 2, amount: 3, note: 'ok' },
+        ],
+      },
+      { name: 'empty', primaryKey: ['id'], rows: [{}, 7] },
+      { name: 'stray', primaryKey: ['id'], rows: [{ id: 9 }] },
+    ],
+    metrics: [{ name: 'revenue', expression: 'SUM(orders.amount)', grain: ['orders'] }],
+  });
+  assert.equal(doc.name, 'sales_semantic');
+  assert.equal(doc.sourceId, 's');
+  assert.deepEqual(doc.tables, [
+    {
+      name: 'orders',
+      location: 'novadb://site%20a/orders',
+      primaryKey: ['id'],
+      columns: [
+        { name: 'amount', type: 'number' },
+        { name: 'flag', type: 'boolean' },
+        { name: 'id', type: 'number' },
+        { name: 'meta', type: 'object' },
+        { name: 'note', type: 'null|string' },
+        { name: 'tags', type: 'array' },
+      ],
+      foreignKeys: [],
+    },
+  ]);
+  assert.deepEqual(doc.terms, [
+    { iri: 'urn:c:orders', label: 'orders', synonyms: [], kind: 'class', table: null, column: null },
+    { iri: 'urn:c:empty', label: 'empty', synonyms: [], kind: 'class', table: null, column: null },
+    { iri: 'urn:c:ghost', label: 'ghost', synonyms: [], kind: 'class', table: null, column: null },
+    { iri: 'urn:p:amount', label: 'amount', synonyms: [], kind: 'property', table: 'orders', column: 'amount' },
+    { iri: 'urn:p:loose', label: 'loose', synonyms: [], kind: 'property', table: null, column: null },
+    { iri: 'urn:t:credit', label: 'credit limit', synonyms: [], kind: 'class', table: null, column: null },
+  ]);
+  assert.deepEqual(doc.metrics, [{ name: 'revenue', expression: 'SUM(orders.amount)', grain: ['orders'] }]);
+  assert.deepEqual(doc.entities, []);
+  assert.equal(groundingLocation('site a', 'order lines'), 'novadb://site%20a/order%20lines');
+});
+
+test('parseResumeRequest layers interruptId over the review contract', () => {
+  assert.deepEqual(parseResumeRequest({ interruptId: 'int-1', decision: 'approve' }, 'alice'), {
+    interruptId: 'int-1',
+    actor: 'alice',
+    decision: 'approve',
+    note: null,
+    editedAxioms: null,
+  });
+  const edit = parseResumeRequest(
+    { interruptId: 'int-1', decision: 'edit', actor: 'bob', note: 'n', editedAxioms: [CLASS_AXIOM] },
+    'alice',
+  );
+  assert.equal(edit.decision, 'edit');
+  assert.equal(edit.actor, 'bob');
+  assert.equal(edit.note, 'n');
+  if (edit.decision === 'edit') {
+    assert.deepEqual(edit.editedAxioms, [CLASS_AXIOM]);
+  }
+  const reject = parseResumeRequest({ interruptId: 'int-1', decision: 'reject' }, 'alice');
+  assert.equal(reject.decision, 'reject');
+  expectBad(() => parseResumeRequest({ decision: 'approve' }, 'alice'), /interruptId/);
+  expectBad(() => parseResumeRequest({ interruptId: 'int-1' }, 'alice'), /decision/);
+  expectBad(() => parseResumeRequest({ interruptId: 'int-1', decision: 'edit' }, 'alice'), /editedAxioms/);
+  expectBad(
+    () => parseResumeRequest({ interruptId: 'int-1', decision: 'reject', editedAxioms: [CLASS_AXIOM] }, 'alice'),
+    /editedAxioms/,
+  );
+  expectBad(
+    () => parseResumeRequest({ interruptId: 'int-1', decision: 'approve', extra: true }, 'alice'),
+    /extra/,
+  );
+});
+
+test('resume stream events resolve the interrupt and carry the state delta', () => {
+  const events = resumeStreamEvents('learn-cand-1', 'cand-1', 'int-cand-1', 'approve', {
+    state: 'APPROVED',
+    epoch: 2,
+  });
+  assert.deepEqual(
+    events.map((event) => [event.seq, event.type, event.stepName, event.name]),
+    [
+      [1, 'RUN_STARTED', undefined, undefined],
+      [2, 'CUSTOM', undefined, 'on_interrupt_resolved'],
+      [3, 'STEP_STARTED', 'hitl', undefined],
+      [4, 'STATE_DELTA', undefined, undefined],
+      [5, 'STEP_FINISHED', 'hitl', undefined],
+      [6, 'RUN_FINISHED', undefined, undefined],
+    ],
+  );
+  for (const event of events) {
+    assert.equal(event.threadId, 'cand-1');
+    assert.equal(event.runId, 'learn-cand-1');
+  }
+  assert.deepEqual(events[1]?.value, { interruptId: 'int-cand-1', decision: 'approve' });
+  assert.deepEqual(events[3]?.delta, [
+    { op: 'replace', path: '/reviewState', value: 'APPROVED' },
+    { op: 'replace', path: '/epoch', value: 2 },
+  ]);
+  const frames = formatAgUiStream(events)
+    .split('\n\n')
+    .filter((frame) => frame.length > 0);
+  assert.equal(frames.length, 6);
+  assert.equal(frames[0], `id: 1\nevent: RUN_STARTED\ndata: ${JSON.stringify(events[0])}`);
+  assert.equal(learningRunId('cand-1'), 'learn-cand-1');
+  assert.equal(candidateInterruptId('cand-1'), 'int-cand-1');
 });

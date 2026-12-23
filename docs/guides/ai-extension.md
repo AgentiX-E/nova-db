@@ -163,8 +163,8 @@ Two layers are evaluated on every action:
 | `/ontology/candidates/{id}/review` | POST | control | Submit a review decision |
 | `/ontology/candidates/{id}/stream` | GET | event (SSE) | Live candidate event stream |
 | `/ontology/jobs/{jobId}` | GET | control | Learning job status, result and failure detail |
-| `/ontology/runs/{runId}/resume` | POST | event (SSE) | Planned HITL resume surface; not routed yet |
-| `/ontology/ground` | POST | control | Planned grounding job surface; not routed yet |
+| `/ontology/runs/{runId}/resume` | POST | event (SSE) | Resolve a pending review interrupt; six dense SSE frames |
+| `/ontology/ground` | POST | control | Create a grounding job for an approved candidate |
 | `/ontology/grounding/{model}` | GET | control | Read a semantic model |
 | `/ontology/grounding/{model}/rebind` | POST | control | Rebind physical locations |
 
@@ -199,6 +199,21 @@ refuse them) on `IN_REVIEW` candidates only, moving `IN_REVIEW -> APPROVED/REJEC
 transitions and lost concurrent writes answer `409 E_HITL_ILLEGAL_TRANSITION`; duplicate
 axiom IRIs answer `409 E_LEARNING_DUPLICATE_ENTITY`. The whole plane is disabled by default
 and answers `404 E_ONTOLOGY_LEARNING_DISABLED` until `ontology.learning.enabled` is true.
+
+`POST /ontology/ground` accepts `{ontologyRef, connectorId, model?, compiler?, metrics?}`
+for an `APPROVED` candidate, defaults `model` to the candidate id, closes `compiler` to
+`ossie`, refuses an existing model with `409 E_GROUNDING_MODEL_EXISTS` and answers `202`
+with `{jobId, state}` plus `Location: /ontology/jobs/{jobId}`. The `ONTOLOGY_GROUND` job
+infers dataset columns and primary keys from the learned tables, stores dataset locations
+as `novadb://<connectorId>/<table>` and persists one document in
+`novadb_grounding_models`; compiler rejections stay on the model and are returned by
+`GET /ontology/grounding/{model}`. `POST /ontology/runs/{runId}/resume` takes
+`{interruptId, actor?, decision, note?, editedAxioms?}` for the `learn-{candidateId}` run
+and its `int-{candidateId}` interrupt (both advertised by the candidate stream's
+`on_interrupt` event), applies the review state machine and streams six dense SSE frames
+(`RUN_STARTED`, `CUSTOM on_interrupt_resolved`, `STEP_STARTED hitl`, `STATE_DELTA`,
+`STEP_FINISHED hitl`, `RUN_FINISHED`); unknown runs or interrupts answer
+`404 E_INTERRUPT_UNKNOWN`.
 
 ### 6.2 Agent and memory calls
 
@@ -250,6 +265,8 @@ unchanged.
 | `E_APPROVAL_SELF`, `E_APPROVAL_ROLE`, `E_APPROVAL_EXPIRED`, `E_APPROVAL_STEP_MISMATCH`, `E_APPROVAL_PLAN_MISMATCH` | 403 | Approval binding refusals |
 | `E_ONTOLOGY_LEARNING_DISABLED` | 404 | Ontology learning route called while `ontology.learning.enabled` is false |
 | `E_CANDIDATE_NOT_FOUND` | 404 | Learning candidate id is unknown in the caller's tenant |
+| `E_GROUNDING_MODEL_EXISTS` | 409 | Grounding job targets a model name that already exists in the tenant |
+| `E_INTERRUPT_UNKNOWN` | 404 | Resume names an unknown learning run, candidate or pending interrupt |
 | `E_LEARNING_DUPLICATE_ENTITY` | 409 | Edited candidate axioms repeat an IRI |
 | `E_HITL_ILLEGAL_TRANSITION` | 409 | Review decision on a non-`IN_REVIEW` candidate or a lost concurrent version race |
 | `E_IDEMPOTENCY_CONFLICT` | 409 | Same `Idempotency-Key` reused with a different request digest |

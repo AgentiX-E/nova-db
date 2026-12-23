@@ -32,6 +32,13 @@ const REVIEW_REQUEST_KEYS: ReadonlySet<string> = new Set([
   'note',
   'editedAxioms',
 ]);
+const RESUME_REQUEST_KEYS: ReadonlySet<string> = new Set([
+  'interruptId',
+  'actor',
+  'decision',
+  'note',
+  'editedAxioms',
+]);
 const MAX_REPAIR_LIMIT = 16;
 const MAX_CANDIDATES_LIMIT = 1000;
 const DEFAULT_MAX_CANDIDATES = 50;
@@ -123,6 +130,9 @@ export type ReviewRequest =
       readonly note: string | null;
       readonly editedAxioms: readonly LearningAxiom[];
     };
+
+/** Validated body of `POST /ontology/runs/{runId}/resume`: one decision for the pending interrupt. */
+export type ResumeRequest = ReviewRequest & { readonly interruptId: string };
 
 /** Context required to decide one review transition. */
 export interface ReviewContext {
@@ -259,6 +269,31 @@ export function parseReviewRequest(body: unknown, fallbackActor: string): Review
   }
   if (decision === 'approve') return { actor, decision: 'approve', note, editedAxioms: null };
   return { actor, decision: 'reject', note, editedAxioms: null };
+}
+
+/**
+ * Validate a HITL resume body. `interruptId` names the pending interrupt and
+ * the remaining keys follow the review contract (`editedAxioms` only for `edit`).
+ */
+export function parseResumeRequest(body: unknown, fallbackActor: string): ResumeRequest {
+  if (!isRecord(body)) bad('body must be an object');
+  rejectUnknownKeys(body, RESUME_REQUEST_KEYS, 'body');
+  const interruptId = requireText(body['interruptId'], 'body.interruptId');
+  const reviewBody: Record<string, unknown> = {};
+  for (const key of ['actor', 'decision', 'note', 'editedAxioms']) {
+    if (body[key] !== undefined) reviewBody[key] = body[key];
+  }
+  return { interruptId, ...parseReviewRequest(reviewBody, fallbackActor) };
+}
+
+/** Stable AG-UI run id of the learning run that produced a candidate. */
+export function learningRunId(candidateId: string): string {
+  return `learn-${candidateId}`;
+}
+
+/** Stable HITL interrupt id awaiting review of a candidate. */
+export function candidateInterruptId(candidateId: string): string {
+  return `int-${candidateId}`;
 }
 
 /** Content digest of a candidate, independent of creation order. */
@@ -404,7 +439,7 @@ export function decideReview(
  */
 export function candidateStreamEvents(record: CandidateRecord): readonly AgUiEvent[] {
   const threadId = record.candidateId;
-  const runId = `learn-${record.candidateId}`;
+  const runId = learningRunId(record.candidateId);
   const events: AgUiEvent[] = [];
   let seq = 0;
   const push = (body: Omit<AgUiEvent, 'seq' | 'threadId' | 'runId'>): void => {
@@ -440,14 +475,58 @@ export function candidateStreamEvents(record: CandidateRecord): readonly AgUiEve
   push({
     type: 'CUSTOM',
     name: 'on_interrupt',
-    value: { candidateId: record.candidateId, state: record.state, decision: 'review' },
+    value: {
+      candidateId: record.candidateId,
+      state: record.state,
+      runId,
+      interruptId: candidateInterruptId(record.candidateId),
+      decision: 'review',
+    },
   });
   return events;
 }
 
-/** Encode candidate stream events as SSE frames with dense numeric ids. */
-export function formatCandidateStream(events: readonly AgUiEvent[]): string {
+/**
+ * Build the deterministic AG-UI event sequence for one HITL resume: the run
+ * starts, the interrupt is resolved, the `hitl` step applies the decision as a
+ * `STATE_DELTA` and finishes, and the run finishes.
+ */
+export function resumeStreamEvents(
+  runId: string,
+  candidateId: string,
+  interruptId: string,
+  decision: ReviewDecision,
+  result: { readonly state: string; readonly epoch: number },
+): readonly AgUiEvent[] {
+  const events: AgUiEvent[] = [];
+  let seq = 0;
+  const push = (body: Omit<AgUiEvent, 'seq' | 'threadId' | 'runId'>): void => {
+    seq += 1;
+    events.push({ ...body, seq, threadId: candidateId, runId });
+  };
+  push({ type: 'RUN_STARTED' });
+  push({ type: 'CUSTOM', name: 'on_interrupt_resolved', value: { interruptId, decision } });
+  push({ type: 'STEP_STARTED', stepName: 'hitl' });
+  push({
+    type: 'STATE_DELTA',
+    delta: [
+      { op: 'replace', path: '/reviewState', value: result.state },
+      { op: 'replace', path: '/epoch', value: result.epoch },
+    ],
+  });
+  push({ type: 'STEP_FINISHED', stepName: 'hitl' });
+  push({ type: 'RUN_FINISHED' });
+  return events;
+}
+
+/** Encode AG-UI events as SSE frames with dense numeric ids. */
+export function formatAgUiStream(events: readonly AgUiEvent[]): string {
   return events
     .map((event) => `id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
     .join('');
+}
+
+/** Encode candidate stream events as SSE frames with dense numeric ids. */
+export function formatCandidateStream(events: readonly AgUiEvent[]): string {
+  return formatAgUiStream(events);
 }

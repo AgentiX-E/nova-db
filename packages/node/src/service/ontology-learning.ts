@@ -1,32 +1,48 @@
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '@agentix-e/db-node/audit';
-import type { JsonValue } from '@agentix-e/novadb-specs';
+import type { JsonValue, StoredItem } from '@agentix-e/novadb-specs';
 import { NovaError } from '../errors.ts';
+import { compileModel, GROUNDING_MODEL_TABLE } from '../ontology/grounding/model.ts';
 import {
   candidateDetail,
+  candidateInterruptId,
   candidateSummary,
   candidateStreamEvents,
   collectFields,
   collectStrings,
   composeCandidate,
+  composeGroundingDocument,
   createCandidateRecord,
   decideReview,
-  formatCandidateStream,
+  formatAgUiStream,
+  parseGroundRequest,
   parseLearnRequest,
+  parseResumeRequest,
   parseReviewRequest,
+  resumeStreamEvents,
   type CandidateDetail,
   type CandidateRecord,
   type CandidateSummary,
+  type GroundRequest,
+  type GroundTableSample,
   type LearnedTableSample,
+  type LearningAxiom,
   type LearnRequest,
+  type ReviewRequest,
 } from '../ontology/learning/index.ts';
 import type { CreateTableInput, Engine } from '../store/engine.ts';
-import type { StoredItem } from '@agentix-e/novadb-specs';
 
+/** Tenant-scoped table storing learning candidate records. */
 const CANDIDATE_TABLE = 'novadb_learning_candidates';
 const CANDIDATE_TABLE_DEFINITION: CreateTableInput = {
   tableName: CANDIDATE_TABLE,
   key: { partitionKey: 'candidateId' },
+  indexes: [],
+  analyticsPolicy: {},
+};
+const GROUNDING_TABLE_DEFINITION: CreateTableInput = {
+  tableName: GROUNDING_MODEL_TABLE,
+  key: { partitionKey: 'name' },
   indexes: [],
   analyticsPolicy: {},
 };
@@ -43,13 +59,16 @@ export interface OntologyLearningOptions {
   readonly maxPageSize: number;
 }
 
-/** Lifecycle state of one ontology learning job. */
+/** Kind of one ontology control-plane job. */
+export type LearningJobKind = 'ONTOLOGY_LEARN' | 'ONTOLOGY_GROUND';
+
+/** Lifecycle state of one ontology control-plane job. */
 export type LearningJobState = 'RUNNING' | 'SUCCEEDED' | 'FAILED';
 
-/** Public view of one ontology learning job. */
+/** Public view of one ontology control-plane job. */
 export interface LearningJobView {
   readonly jobId: string;
-  readonly kind: 'ONTOLOGY_LEARN';
+  readonly kind: LearningJobKind;
   readonly state: LearningJobState;
   readonly params: Readonly<Record<string, unknown>>;
   readonly result: Readonly<Record<string, unknown>>;
@@ -59,7 +78,7 @@ export interface LearningJobView {
 interface LearningJob {
   readonly jobId: string;
   readonly tenant: string;
-  readonly kind: 'ONTOLOGY_LEARN';
+  readonly kind: LearningJobKind;
   readonly params: Readonly<Record<string, unknown>>;
   state: LearningJobState;
   result: Readonly<Record<string, unknown>>;
@@ -86,10 +105,11 @@ function jobView(job: LearningJob): LearningJobView {
 }
 
 /**
- * Control plane for deterministic ontology learning and candidate review.
- * Candidates live in the tenant-scoped `novadb_learning_candidates` table so
- * they survive restarts; learning jobs and idempotency keys stay in process
- * memory and describe the current process lifetime.
+ * Control plane for deterministic ontology learning, candidate review,
+ * grounding jobs and HITL resume. Candidates and grounding models live in
+ * tenant-scoped tables so they survive restarts; learning and grounding jobs
+ * and idempotency keys stay in process memory and describe the current
+ * process lifetime.
  */
 export class OntologyLearningService {
   readonly #engine: Engine;
@@ -109,32 +129,57 @@ export class OntologyLearningService {
     }
   }
 
+  #tableNames(tenant: string): Set<string> {
+    const names = new Set<string>();
+    let cursor: string | undefined;
+    for (;;) {
+      const page = this.#engine.listTables(this.#options.maxPageSize, cursor, tenant);
+      for (const entry of page.tables) names.add(entry.tableName);
+      if (page.nextCursor === null) break;
+      cursor = page.nextCursor;
+    }
+    return names;
+  }
+
+  #scanRows(table: string, tenant: string): unknown[] {
+    const rows: unknown[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      const page = this.#engine.scan(
+        table,
+        { limit: this.#options.maxPageSize, ...(cursor === undefined ? {} : { cursor }) },
+        tenant,
+      );
+      for (const row of page.rows) rows.push(row.value);
+      if (page.nextCursor === null) break;
+      cursor = page.nextCursor;
+    }
+    return rows;
+  }
+
   #candidateTableExists(tenant: string): boolean {
-    return this.#engine
-      .listTables(this.#options.maxPageSize, undefined, tenant)
-      .tables.some((entry) => entry.tableName === CANDIDATE_TABLE);
+    return this.#tableNames(tenant).has(CANDIDATE_TABLE);
   }
 
   #ensureCandidateTable(tenant: string): void {
-    if (this.#candidateTableExists(tenant)) return;
+    if (this.#tableNames(tenant).has(CANDIDATE_TABLE)) return;
     this.#engine.createTable(CANDIDATE_TABLE_DEFINITION, undefined, tenant);
+  }
+
+  #groundingTableExists(tenant: string): boolean {
+    return this.#tableNames(tenant).has(GROUNDING_MODEL_TABLE);
+  }
+
+  #ensureGroundingTable(tenant: string): void {
+    if (this.#groundingTableExists(tenant)) return;
+    this.#engine.createTable(GROUNDING_TABLE_DEFINITION, undefined, tenant);
   }
 
   #scanCandidates(tenant: string): CandidateRecord[] {
     if (!this.#candidateTableExists(tenant)) return [];
-    const records: CandidateRecord[] = [];
-    let cursor: string | undefined;
-    for (;;) {
-      const page = this.#engine.scan(
-        CANDIDATE_TABLE,
-        { limit: this.#options.maxPageSize, ...(cursor === undefined ? {} : { cursor }) },
-        tenant,
-      );
-      for (const row of page.rows) records.push(row.value as unknown as CandidateRecord);
-      if (page.nextCursor === null) break;
-      cursor = page.nextCursor;
-    }
-    return records.sort((left, right) => left.ordinal - right.ordinal);
+    return (this.#scanRows(CANDIDATE_TABLE, tenant) as CandidateRecord[])
+      .slice()
+      .sort((left, right) => left.ordinal - right.ordinal);
   }
 
   #requireCandidateItem(tenant: string, candidateId: string): StoredItem {
@@ -157,6 +202,12 @@ export class OntologyLearningService {
       );
     }
     return limit;
+  }
+
+  #failJob(job: LearningJob, error: unknown): void {
+    const failure = error instanceof NovaError ? error : new NovaError('E_INTERNAL');
+    job.state = 'FAILED';
+    job.error = { code: failure.code, detail: failure.message };
   }
 
   /**
@@ -194,24 +245,20 @@ export class OntologyLearningService {
         return { job: jobView(job), duplicate: true };
       }
     }
-    const tableNames = new Set(
-      this.#engine
-        .listTables(this.#options.maxPageSize, undefined, tenant)
-        .tables.map((entry) => entry.tableName),
-    );
+    const tableNames = this.#tableNames(tenant);
     const present = request.tables.filter((name) => tableNames.has(name)).sort();
     if (present.length === 0) {
       throw new NovaError('E_ONTOLOGY_BAD_QUERY', 'none of the requested tables exist');
     }
     const tables: LearnedTableSample[] = present.map((name) => {
-      const outcome = this.#engine.scan(name, { limit: this.#options.maxPageSize }, tenant);
+      const values = this.#scanRows(name, tenant);
       const fields: string[] = [];
       const texts: string[] = [];
-      for (const row of outcome.rows) {
-        fields.push(...collectFields(row.value));
-        texts.push(...collectStrings(row.value));
+      for (const value of values) {
+        fields.push(...collectFields(value));
+        texts.push(...collectStrings(value));
       }
-      return { name, rowCount: outcome.rows.length, fields, texts };
+      return { name, rowCount: values.length, fields, texts };
     });
     this.#jobOrdinal += 1;
     const jobId = `job-learn-${this.#jobOrdinal}`;
@@ -279,9 +326,111 @@ export class OntologyLearningService {
         coverage: record.coverage,
       };
     } catch (error) {
-      const failure = error instanceof NovaError ? error : new NovaError('E_INTERNAL');
-      job.state = 'FAILED';
-      job.error = { code: failure.code, detail: failure.message };
+      this.#failJob(job, error);
+    }
+  }
+
+  /**
+   * Accept one grounding request for an approved candidate. The job compiles
+   * the candidate axioms plus the current rows of its learned tables into one
+   * semantic model persisted in `novadb_grounding_models`; compiler rejections
+   * stay on the stored model rather than failing the job.
+   */
+  ground(tenant: string, body: unknown): { readonly job: LearningJobView } {
+    this.#ensureEnabled();
+    const request = parseGroundRequest(body);
+    const item = this.#requireCandidateItem(tenant, request.ontologyRef);
+    const candidate = item.value as unknown as CandidateRecord;
+    if (candidate.state !== 'APPROVED') {
+      throw new NovaError(
+        'E_HITL_ILLEGAL_TRANSITION',
+        `candidate ${candidate.candidateId} is ${candidate.state}`,
+        { candidateId: candidate.candidateId, state: candidate.state },
+      );
+    }
+    if (this.#groundingTableExists(tenant) && this.#engine.getItem(
+      GROUNDING_MODEL_TABLE,
+      { partitionKey: request.model },
+      tenant,
+    ) !== null) {
+      throw new NovaError('E_GROUNDING_MODEL_EXISTS', `grounding model ${request.model} already exists`);
+    }
+    this.#jobOrdinal += 1;
+    const jobId = `job-ground-${this.#jobOrdinal}`;
+    const job: LearningJob = {
+      jobId,
+      tenant,
+      kind: 'ONTOLOGY_GROUND',
+      state: 'RUNNING',
+      params: {
+        ontologyRef: request.ontologyRef,
+        connectorId: request.connectorId,
+        model: request.model,
+        compiler: request.compiler,
+        metricCount: request.metrics.length,
+      },
+      result: {},
+    };
+    this.#jobs.set(`${tenant}\u0000${jobId}`, job);
+    queueMicrotask(() => {
+      this.#completeGround(job, candidate, request);
+    });
+    return { job: jobView(job) };
+  }
+
+  #groundTableSamples(tenant: string, axioms: readonly LearningAxiom[]): GroundTableSample[] {
+    const names = [
+      ...new Set(
+        axioms
+          .filter((axiom) => axiom.kind === 'class')
+          .map((axiom) => axiom.provenance.table)
+          .filter((table): table is string => table !== undefined),
+      ),
+    ].sort();
+    const present = this.#tableNames(tenant);
+    const samples: GroundTableSample[] = [];
+    for (const name of names) {
+      if (!present.has(name)) continue;
+      const key = this.#engine.getTable(name, tenant).key;
+      samples.push({
+        name,
+        primaryKey: key.sortKey === undefined ? [key.partitionKey] : [key.partitionKey, key.sortKey],
+        rows: this.#scanRows(name, tenant),
+      });
+    }
+    return samples;
+  }
+
+  #completeGround(job: LearningJob, candidate: CandidateRecord, request: GroundRequest): void {
+    try {
+      const tables = this.#groundTableSamples(job.tenant, candidate.axioms);
+      const document = composeGroundingDocument({
+        sourceId: candidate.sourceId,
+        axioms: candidate.axioms,
+        model: request.model,
+        connectorId: request.connectorId,
+        tables,
+        metrics: request.metrics,
+      });
+      const compiled = compileModel(document);
+      this.#ensureGroundingTable(job.tenant);
+      this.#engine.putItem(
+        GROUNDING_MODEL_TABLE,
+        { partitionKey: document.name },
+        document as unknown as JsonValue,
+        { tenant: job.tenant },
+      );
+      job.state = 'SUCCEEDED';
+      job.result = {
+        model: document.name,
+        fingerprint: compiled.fingerprint,
+        datasets: compiled.datasets.length,
+        fields: compiled.fields.length,
+        metrics: compiled.metrics.length,
+        rejected: compiled.rejected.length,
+      };
+    } catch (error) {
+      this.#failJob(job, error);
     }
   }
 
@@ -289,7 +438,7 @@ export class OntologyLearningService {
     this.#ensureEnabled();
     const job = this.#jobs.get(`${tenant}\u0000${jobId}`);
     if (job === undefined) {
-      throw new NovaError('E_NOT_FOUND', `learning job ${jobId} does not exist`);
+      throw new NovaError('E_NOT_FOUND', `ontology job ${jobId} does not exist`);
     }
     return jobView(job);
   }
@@ -324,7 +473,12 @@ export class OntologyLearningService {
     this.#ensureEnabled();
     const request = parseReviewRequest(body, principal);
     const item = this.#requireCandidateItem(tenant, candidateId);
+    return this.#applyReview(tenant, item, request);
+  }
+
+  #applyReview(tenant: string, item: StoredItem, request: ReviewRequest): ReviewResult {
     const existing = item.value as unknown as CandidateRecord;
+    const candidateId = existing.candidateId;
     const records = this.#scanCandidates(tenant);
     const approvedCount = records.filter((record) => record.state === 'APPROVED').length;
     const nextOrdinal = records.reduce((max, record) => Math.max(max, record.ordinal), 0) + 1;
@@ -374,6 +528,32 @@ export class OntologyLearningService {
   candidateStream(tenant: string, candidateId: string): string {
     this.#ensureEnabled();
     const item = this.#requireCandidateItem(tenant, candidateId);
-    return formatCandidateStream(candidateStreamEvents(item.value as unknown as CandidateRecord));
+    return formatAgUiStream(candidateStreamEvents(item.value as unknown as CandidateRecord));
+  }
+
+  /**
+   * Resume one pending review interrupt of a learning run and return the dense
+   * AG-UI SSE frames that resolve it. Unknown runs or interrupts fail closed
+   * with `E_INTERRUPT_UNKNOWN`; the decision is applied through the same
+   * review state machine as the review route.
+   */
+  resume(tenant: string, principal: string, runId: string, body: unknown): string {
+    this.#ensureEnabled();
+    const request = parseResumeRequest(body, principal);
+    const candidateId = runId.startsWith('learn-') ? runId.slice('learn-'.length) : '';
+    const item =
+      candidateId.length === 0 || !this.#candidateTableExists(tenant)
+        ? null
+        : this.#engine.getItem(CANDIDATE_TABLE, { partitionKey: candidateId }, tenant);
+    if (item === null || request.interruptId !== candidateInterruptId(candidateId)) {
+      throw new NovaError('E_INTERRUPT_UNKNOWN', `interrupt ${request.interruptId} on run ${runId} is unknown`, {
+        runId,
+        interruptId: request.interruptId,
+      });
+    }
+    const result = this.#applyReview(tenant, item, request);
+    return formatAgUiStream(
+      resumeStreamEvents(runId, candidateId, request.interruptId, request.decision, result),
+    );
   }
 }

@@ -675,9 +675,11 @@ document faces over committed ontology records, with an `ontology` startup block
   `E_ONTOLOGY_UNKNOWN_PROJECTION` (404), `E_MAPPING_BASE_MISMATCH` (412),
   `E_MAPPING_TYPE_INCOMPATIBLE` (422), `E_LEARNING_DANGLING_REFERENCE` (422),
   `E_LEARNING_DUPLICATE_ENTITY` (409) and `E_HITL_ILLEGAL_TRANSITION` (409); D-N9k adds
-  `E_ONTOLOGY_LEARNING_DISABLED` (404) and `E_CANDIDATE_NOT_FOUND` (404). The projection
-  epoch fence, the D-N9k learning routes (`E_ONTOLOGY_LEARNING_DISABLED`,
-  `E_CANDIDATE_NOT_FOUND`, `E_LEARNING_DUPLICATE_ENTITY`, `E_HITL_ILLEGAL_TRANSITION`) are
+  `E_ONTOLOGY_LEARNING_DISABLED` (404) and `E_CANDIDATE_NOT_FOUND` (404); D-N9l adds
+  `E_GROUNDING_MODEL_EXISTS` (409) and `E_INTERRUPT_UNKNOWN` (404). The projection epoch
+  fence, the D-N9k learning routes and the D-N9l grounding/resume routes
+  (`E_ONTOLOGY_LEARNING_DISABLED`, `E_CANDIDATE_NOT_FOUND`, `E_LEARNING_DUPLICATE_ENTITY`,
+  `E_HITL_ILLEGAL_TRANSITION`, `E_GROUNDING_MODEL_EXISTS`, `E_INTERRUPT_UNKNOWN`) are
   emitted by live handlers; `E_ONTOLOGY_UNKNOWN_PROJECTION`, `E_MAPPING_BASE_MISMATCH`,
   `E_MAPPING_TYPE_INCOMPATIBLE` and `E_LEARNING_DANGLING_REFERENCE` remain catalogued.
 - **Honest coverage.** `OWL2RL_IMPLEMENTED_RULES` lists the 17 rules the in-kernel
@@ -1757,6 +1759,69 @@ document faces over committed ontology records, with an `ontology` startup block
   percent branches), lint clean across 246 modules, the layout gate (11 documented packages,
   0 known deviations) and the documentation gate. Cost is CNY 0.
 
+## D-N9l corrections (Ontology grounding jobs and HITL resume)
+
+- **Modules.** `packages/node/src/ontology/learning/grounding.ts` (`parseGroundRequest`,
+  `composeGroundingDocument`, `groundingLocation`, `GROUND_COMPILERS`);
+  `packages/node/src/ontology/learning/candidates.ts` (`parseResumeRequest`,
+  `resumeStreamEvents`, `learningRunId`, `candidateInterruptId`, `formatAgUiStream`, and
+  `on_interrupt` now carries `runId` and `interruptId`); `packages/node/src/ontology/
+  grounding/model.ts` exports `GROUNDING_MODEL_TABLE` (shared with `http/server.ts`);
+  `packages/node/src/service/ontology-learning.ts` adds `ground`, `resume`, paginated
+  table listing and row scanning; `packages/node/src/errors.ts` adds
+  `E_GROUNDING_MODEL_EXISTS` (409) and `E_INTERRUPT_UNKNOWN` (404);
+  `packages/node/src/http/server.ts` registers `POST /ontology/ground` and
+  `POST /ontology/runs/{runId}/resume`; tests
+  `packages/node/test/ontology-learning-grounding.test.ts` and added cases in
+  `ontology-learning-units.test.ts` and `ontology-learning-http.test.ts`.
+- **Behavior.** `POST /ontology/ground` validates the closed body `{ontologyRef,
+  connectorId, model?, compiler?, metrics?}`, requires an `APPROVED` candidate (other
+  states answer `409 E_HITL_ILLEGAL_TRANSITION`), defaults `model` to the candidate id,
+  closes `compiler` to `ossie`, accepts unique `{name, expression, grain?}` metrics,
+  refuses existing models with `409 E_GROUNDING_MODEL_EXISTS` and answers `202` with
+  `{jobId, state}` plus `Location: /ontology/jobs/{jobId}`. The `ONTOLOGY_GROUND` job
+  scans learned tables across scan cursors, infers column names and JSON types (mixed
+  columns join sorted names with `|`), copies the primary key (partition key plus optional
+  sort key), sets locations to `novadb://<connectorId>/<table>`, composes terms from
+  candidate axioms (bound and unbound `property` terms, `class` and `term` axioms as
+  unbound `class` terms) and persists the document in `novadb_grounding_models` after
+  `compileModel`; compiler rejections stay on the stored model and are returned with
+  `GET /ontology/grounding/{model}`. `POST /ontology/runs/{runId}/resume` validates
+  `interruptId` against `int-{candidateId}` for `learn-{candidateId}` runs, applies the
+  review state machine (`approve`/`reject`/`edit`), answers `404 E_INTERRUPT_UNKNOWN` for
+  unknown runs, candidates or interrupts, `409 E_HITL_ILLEGAL_TRANSITION` when the
+  candidate is no longer in review, and streams six dense SSE frames (`RUN_STARTED`,
+  `CUSTOM on_interrupt_resolved`, `STEP_STARTED hitl`, `STATE_DELTA` replacing
+  `/reviewState` and `/epoch`, `STEP_FINISHED hitl`, `RUN_FINISHED`).
+- **Defects corrected during the iteration.** Tenant table listing in the learning service
+  previously read only the first `limits.maxPageSize` page, so tenants with more tables
+  (including the candidate table) were missed; `#tableNames` now paginates across table
+  cursors and `#scanRows` paginates scan cursors for both learning samples and grounding
+  samples. Grounding table creation and model lookup share `GROUNDING_MODEL_TABLE` from
+  the grounding module instead of duplicating the literal in the HTTP server.
+- **Honest gaps.** Grounding jobs, resume interrupts and learning jobs share the same
+  process-local job registry (not durable or shared across processes); candidate and model
+  tables depend on deterministic names (`model` defaults to the candidate id) with no
+  secondary index for listing; compiler support is limited to `ossie`; foreign keys are
+  not inferred from dynamic tables; `POST /ontology/ground` has no `Idempotency-Key`;
+  grounding datasets expose connector binding as a URI prefix rather than resolved
+  connector metadata; the HITL interrupt is one per candidate and cannot be addressed
+  independently of the review state machine.
+- **Evidence.** 9 new tests: added `parseGroundRequest` matrix, `composeGroundingDocument`
+  inference and term mapping, `parseResumeRequest`, `resumeStreamEvents` and helper tests
+  in `ontology-learning-units.test.ts`; four new tests in
+  `ontology-learning-grounding.test.ts` cover disabled routes, grounding validation and
+  persisted compiled models (including rejections for missing columns and tables),
+  approve/reject/edit resume streams with tenant isolation, and paginated table/row scans
+  plus job failure and retry; `ontology-learning-http.test.ts` adds one real HTTP test over
+  ground, rebound model reads, conflict/validation errors, candidate stream interrupt
+  advertisement, resume SSE frames and error matrix, and extends the disabled-route test.
+  Verified by 619 real tests, 124 source files at or above 95 percent in all four
+  coverage dimensions (104 at 100 percent; `ontology/learning/{axioms,grounding,index,
+  learner}.ts` and `service/ontology-learning.ts` at 100 percent in all four dimensions,
+  worst file 96.25 percent branches), lint clean across 248 modules, the layout gate
+  (11 documented packages, 0 known deviations) and the documentation gate. Cost is CNY 0.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -1818,11 +1883,12 @@ document faces over committed ontology records, with an `ontology` startup block
    deletion, cache eviction and cross-process state file locking by D-N9e, and Workbench
    transcript export with bounded stream reconnection by D-N9f, table column widths with
    server-side sorting by D-N9g, benchmark provider retry hardening by D-N9h, long-lived
-   incremental subscriptions by D-N9i, Workbench control-plane action execution by D-N9j and
-   the ontology learning control plane with candidate review by D-N9k (WAL integration/CDC,
-   transactions, consumer groups, snappy/lz4, service-supplied condition keys, multi-process
-   state merging, durable multi-process learning jobs, real OpenUI host rendering and the
-   unrouted `/ontology/runs/{runId}/resume` and `/ontology/ground` surfaces remain open).
+   incremental subscriptions by D-N9i, Workbench control-plane action execution by D-N9j,
+   the ontology learning control plane with candidate review by D-N9k and ontology
+   grounding jobs with HITL resume by D-N9l (WAL integration/CDC, transactions, consumer
+   groups, snappy/lz4, service-supplied condition keys, multi-process state merging, durable
+   multi-process learning and grounding jobs, real OpenUI host rendering and richer
+   grounding compilers remain open).
 
 ## Rules for future iterations
 

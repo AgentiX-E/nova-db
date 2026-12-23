@@ -215,6 +215,8 @@ export type NovaErrorCode =
   | 'E_HITL_ILLEGAL_TRANSITION'
   | 'E_ONTOLOGY_LEARNING_DISABLED'
   | 'E_CANDIDATE_NOT_FOUND'
+  | 'E_GROUNDING_MODEL_EXISTS'
+  | 'E_INTERRUPT_UNKNOWN'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -538,6 +540,8 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_HITL_ILLEGAL_TRANSITION: { status: 409, title: 'HITL proposal transition is not permitted', retryable: false },
   E_ONTOLOGY_LEARNING_DISABLED: { status: 404, title: 'Ontology learning is not enabled', retryable: false },
   E_CANDIDATE_NOT_FOUND: { status: 404, title: 'Learning candidate not found', retryable: false },
+  E_GROUNDING_MODEL_EXISTS: { status: 409, title: 'Grounding model already exists', retryable: false },
+  E_INTERRUPT_UNKNOWN: { status: 404, title: 'HITL interrupt is unknown', retryable: false },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };
 

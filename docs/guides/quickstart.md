@@ -539,6 +539,25 @@ candidate while the old one becomes `SUPERSEDED`. A second decision answers
 `409 E_HITL_ILLEGAL_TRANSITION`; with learning disabled (the default) every route answers
 `404 E_ONTOLOGY_LEARNING_DISABLED`.
 
+Once a candidate is `APPROVED`, compile it into a semantic model and resolve pending
+review interrupts over the event stream:
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/ontology/ground \
+  -H 'content-type: application/json' \
+  -d '{"ontologyRef":"<candidateId>","connectorId":"site-a-csv"}'
+
+curl -s http://127.0.0.1:8080/ontology/grounding/<candidateId>
+
+curl -sN -X POST http://127.0.0.1:8080/ontology/runs/learn-<candidateId>/resume \
+  -H 'content-type: application/json' \
+  -d '{"interruptId":"int-<candidateId>","decision":"approve"}'
+```
+
+The ground job records `novadb://<connectorId>/<table>` dataset locations with inferred
+column types and keeps compiler rejections on the stored model; the resume route answers
+six dense SSE frames ending in `RUN_FINISHED`.
+
 ## Read-only PostgreSQL wire surface
 
 The `pg` configuration block enables a PostgreSQL protocol v3.0 listener on its own port.
