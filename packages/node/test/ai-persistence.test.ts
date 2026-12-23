@@ -983,7 +983,7 @@ test('AI persistence write failures surface named errors without losing memory s
     { llmProvider: provider },
   );
   try {
-    mkdirSync(join(dir, AI_STATE_FILENAME), { recursive: true });
+    mkdirSync(join(dir, `${AI_STATE_FILENAME}.tmp`), { recursive: true });
     const chat = await call(server.base, 'POST', '/llm/chat', {
       messages: [{ role: 'user', content: 'hi' }],
     });

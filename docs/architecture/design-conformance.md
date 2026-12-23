@@ -1961,6 +1961,42 @@ document faces over committed ontology records, with an `ontology` startup block
   (`@openuidev/react-lang`/`react-ui`) and streaming program assembly are not wired into the
   product page, and the Workbench reference page still uses its own manifest renderers.
 
+
+## D-N9r corrections (AI state cross-process merge)
+
+- **Gap.** `ai-state.json` writes were serialized by nothing at all: each AI plane rewrote
+  the whole file with its own in-memory snapshot, so two servers sharing one data
+  directory silently lost each other's usage ledger increments, embedding/semantic cache
+  entries and runtime provider registrations.
+- **Implementation.** `packages/extensions/ai/src/state.ts` adds an exclusive
+  `ai-state.json.lock` file (pid/timestamp record, stale locks older than 30 s reclaimed,
+  lock timeout answers 409 `E_AI_STATE_LOCKED`, other lock errors map to
+  `E_AI_STATE_PERSIST_FAILED`) and `AiStateStore.save(state, merge?)` re-reads and
+  validates the persisted document under the lock, running the merge callback before the
+  atomic temporary-file rename; corrupt or unreadable current state fails with
+  `E_AI_STATE_CORRUPT` without overwriting the file. `budget.ts`, `embedding.ts` and
+  `semantic-cache.ts` track pending deltas since the last successful persist (additive
+  LLM/embedding/run counters and cost, LRU entry sets with touch order and hit/miss/saved
+  counters) and expose `exportPendingState`, `clearPending` and a merge function/state
+  method. `service.ts` merges ledger, embedding cache, semantic cache and provider
+  registrations (deduplicated by id, last definition wins) under the lock, re-bounds cache
+  entries, adopts the merged state back into memory and clears pending deltas only after
+  a successful write; failed persists retain deltas for the next write. `E_AI_STATE_LOCKED`
+  is registered in both the extension and node error catalogues.
+- **Evidence.** 649 real tests pass (640 to 649), 125/125 source files stay at or above 95
+  percent in all four coverage dimensions with 106 at 100 percent (`budget.ts`,
+  `embedding.ts`, `semantic-cache.ts`, `service.ts` and `state.ts` are all at 100 percent),
+  lint is clean across 253 modules, the layout gate reports 11 documented packages with 0
+  deviations and the documentation gate passes. Cost is CNY 0.
+- **Test fixture correction.** The pre-existing write-failure test placed a directory at
+  the state file path to fail the rename; with merge reads this is an unreadable state file
+  and correctly answers `E_AI_STATE_CORRUPT`, so the fixture now blocks the temporary path
+  to exercise the write-failure path it intends to assert.
+- **Honest remaining.** Cross-process visibility still converges on the stale process's next
+  successful write (no live in-process synchronization or file watching), the state file is
+  still rewritten whole on each persist (write amplification), and pair ablation against
+  real external LLM endpoints remains open pending Runner credentials.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

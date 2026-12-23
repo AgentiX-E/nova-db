@@ -263,7 +263,8 @@ Errors use `application/problem+json`:
 | `E_AI_BUDGET_EXCEEDED` | 429 | Tenant or run token budget is exhausted; `context.scope` is `tenant` or `run` |
 | `E_AI_DIMENSION_MISMATCH` | 422 | Embedding vector width differs from the configured or provider-declared width |
 | `E_AI_BATCH_LIMIT` | 422 | Embedding input length exceeds `embedding.maxPending` |
-| `E_AI_STATE_CORRUPT` | 500 | Persisted AI state failed schema, version, range or provider validation at startup |
+| `E_AI_STATE_CORRUPT` | 500 | Persisted AI state failed schema, version, range or provider validation at startup or merge |
+| `E_AI_STATE_LOCKED` | 409 | Another process holds a fresh `ai-state.json.lock` past the lock wait timeout; retryable |
 | `E_AI_STATE_PERSIST_FAILED` | 500 | Persisted AI state could not be written atomically; in-memory state is retained and the error is retryable |
 
 The node error catalog also reserves codes for mapping, learning and HITL routes:
@@ -908,9 +909,13 @@ streams, only after the stream ends successfully).
 Implementation limits: with `ai.persistence.enabled` (default `true`) the provider registry
 additions, usage ledger, embedding cache and semantic response cache are restored on restart from `ai-state.json` in
 the data directory, written atomically with mode `0600`; the whole file is rewritten after
-each recorded usage or runtime registration (write amplification for very high request rates)
-and there is no cross-process lock for multiple servers sharing one data directory. Restored
-providers whose id matches a startup-configured provider are skipped, and state files store
+each recorded usage or runtime registration (write amplification for very high request rates);
+writes are serialized by an exclusive `ai-state.json.lock` file (stale locks older than 30 s
+reclaimed, lock timeout 409 `E_AI_STATE_LOCKED`) and merge pending usage deltas, cache
+entries/counters and runtime provider registrations onto the persisted state under the lock,
+so concurrent servers sharing one data directory no longer clobber each other and adopt the
+merged state back into memory (a stale process converges on its next successful write).
+Restored providers whose id matches a startup-configured provider are skipped, and state files store
 only `apiKeyRef` names, never key material. Streams are not resumable and client
 disconnects do not cancel an in-flight upstream generation; the streaming semantic cache
 replays a hit as one synthetic delta rather than the original delta sequence; mid-stream failures do not
@@ -1501,7 +1506,7 @@ through the control plane).
 | Embeddings | `embedding.enabled`, `embedding.provider`, `embedding.baseUrl`, `embedding.apiKeyRef`, `embedding.model`, `embedding.dimensions`, `embedding.batchSize`, `embedding.waitTimeMillis`, `embedding.maxPending`, `embedding.priority` | startup | enabled, provider `noop`; batch `64`; wait `50`; max pending `1024`; priority `0` |
 | AI budget, routing and cache | `ai.budget.enabled`, `ai.budget.maxTokensPerTenant`, `ai.budget.maxTokensPerRun`, `ai.budget.promptPerMillionCny`, `ai.budget.completionPerMillionCny`, `ai.budget.embeddingPerMillionCny`, `ai.routing.enabled`, `ai.routing.strongModel`, `ai.routing.weakModel`, `ai.routing.strongReasoningStyle`, `ai.routing.weakReasoningStyle`, `ai.embedding.cache.enabled`, `ai.embedding.cache.scope`, `ai.embedding.cache.maxEntries`, `ai.usage.scope` | startup | budget disabled, caps `0`/`0`, prices `0`; routing disabled, models `null`; cache enabled, scope `tenant`, max entries `1024`; usage scope `tenant` |
 | AI semantic cache | `ai.semanticCache.enabled`, `ai.semanticCache.scope`, `ai.semanticCache.threshold`, `ai.semanticCache.maxEntries` | startup | `false`, `tenant`, `0.92` (`(0, 1]`), `256` (`1`–`100000`); embedding-backed LRU cache of streaming and non-streaming chat completions bucketed by model/sampling/format/reasoning and matched by cosine similarity |
-| AI state persistence | `ai.persistence.enabled` | startup | `true`; atomically writes ledger, embedding cache, semantic cache and runtime providers to `ai-state.json` in `dataDir` (mode `0600`) and restores them on restart |
+| AI state persistence | `ai.persistence.enabled` | startup | `true`; atomically writes ledger, embedding cache, semantic cache and runtime providers to `ai-state.json` in `dataDir` (mode `0600`), merging concurrent processes' pending deltas under an exclusive `.lock` file (409 `E_AI_STATE_LOCKED` on timeout) and restoring them on restart |
 | Extension switches | `extensions.workbench`, `extensions.ai`, `extensions.monitor`, `extensions.aws`, `extensions.gcp`, `extensions.mqs`, `extensions.virtualization` | startup | all `true`; each value must be a boolean; disabling a capability removes its routes, static assets, OpenAI facade and `/capabilities` entry (requests answer `404 E_NOT_FOUND`) |
 | Ontology learning | `ontology.learning.enabled`, `ontology.learning.stopwords`, `ontology.learning.minCount`, `ontology.learning.maxWords`, `ontology.learning.minCohesion`, `ontology.learning.maxRepair` | startup | disabled, `[]`, `1` (`1`–`1000000`), `3` (`1`–`8`), `0.5` (`0`–`1`), `0` (`0`–`16`) |
 | Workbench session | `workbench.link.maxHops`, `workbench.link.channels`, `workbench.transports.offered`, `workbench.transports.accept`, `workbench.transports.require`, `workbench.transports.mode`, `workbench.audit.enabled`, `workbench.actionForwarding` | startup | `16`, `[]`, `["sse","long-poll"]`, `[]`, `["transport.resume"]`, `"strict"`, `false`, `true` |

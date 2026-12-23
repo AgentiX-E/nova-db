@@ -27,6 +27,7 @@ const CATALOG: Readonly<Record<string, ErrorSpec>> = {
   E_AI_PROVIDER_NOT_FOUND: { status: 404, title: 'No provider is registered for the token', retryable: false },
   E_AI_PROVIDER_TIE: { status: 409, title: 'Provider priority tie requires explicit selection', retryable: true },
   E_AI_STATE_CORRUPT: { status: 500, title: 'Persisted AI state is invalid', retryable: false },
+  E_AI_STATE_LOCKED: { status: 409, title: 'AI state file is locked by another process', retryable: true },
   E_AI_STATE_PERSIST_FAILED: { status: 500, title: 'Persisted AI state could not be written', retryable: true },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
   E_METHOD_NOT_ALLOWED: { status: 405, title: 'Method not allowed', retryable: false },

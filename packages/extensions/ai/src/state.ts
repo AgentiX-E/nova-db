@@ -1,8 +1,11 @@
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -12,6 +15,16 @@ import { NovaError } from './errors.ts';
 
 export const AI_STATE_VERSION = 1;
 export const AI_STATE_FILENAME = 'ai-state.json';
+export const AI_STATE_LOCK_SUFFIX = '.lock';
+
+const DEFAULT_LOCK_TIMEOUT_MS = 2000;
+const DEFAULT_LOCK_STALE_MS = 30_000;
+const DEFAULT_LOCK_RETRY_MS = 5;
+const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms: number): void {
+  Atomics.wait(LOCK_SLEEP, 0, 0, ms);
+}
 
 /** Persisted AI state: usage ledger, embedding cache and API registrations. */
 export interface PersistedAiState {
@@ -25,6 +38,17 @@ export interface PersistedAiState {
     readonly embedding: readonly unknown[];
   };
 }
+
+export interface AiStateStoreOptions {
+  readonly enabled: boolean;
+  readonly path: string;
+  readonly lockTimeoutMs?: number;
+  readonly lockStaleMs?: number;
+  readonly lockRetryMs?: number;
+}
+
+/** Merge callback invoked under the write lock with the persisted state and the caller's state. */
+export type AiStateMerge = (current: PersistedAiState, incoming: PersistedAiState) => PersistedAiState;
 
 export function stateCorrupt(detail: string): NovaError {
   return new NovaError('E_AI_STATE_CORRUPT', detail);
@@ -52,14 +76,25 @@ export function stateText(value: unknown, field: string): string {
 /**
  * Atomic JSON state file for the AI plane. Reads reject malformed state and
  * writes replace the target through a temporary file in the same directory.
+ * Writes are serialized across processes by an exclusive lock file that records
+ * the holder pid and acquisition time; locks older than the stale window are
+ * reclaimed so a crashed holder cannot block persistence forever. When a merge
+ * callback is supplied and a state file exists, the callback runs under the
+ * lock so concurrent processes merge deltas instead of clobbering each other.
  */
 export class AiStateStore {
   readonly #enabled: boolean;
   readonly #path: string;
+  readonly #lockTimeoutMs: number;
+  readonly #lockStaleMs: number;
+  readonly #lockRetryMs: number;
 
-  constructor(options: { readonly enabled: boolean; readonly path: string }) {
+  constructor(options: AiStateStoreOptions) {
     this.#enabled = options.enabled;
     this.#path = options.path;
+    this.#lockTimeoutMs = options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
+    this.#lockStaleMs = options.lockStaleMs ?? DEFAULT_LOCK_STALE_MS;
+    this.#lockRetryMs = options.lockRetryMs ?? DEFAULT_LOCK_RETRY_MS;
   }
 
   get enabled(): boolean {
@@ -78,6 +113,10 @@ export class AiStateStore {
     } catch (error) {
       throw stateCorrupt(`state file cannot be read: ${String(error)}`);
     }
+    return this.#parse(text);
+  }
+
+  #parse(text: string): PersistedAiState {
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);
@@ -119,12 +158,32 @@ export class AiStateStore {
     };
   }
 
-  save(state: PersistedAiState): void {
-    if (!this.#enabled) return;
+  /**
+   * Write the state atomically under the cross-process lock. When a merge
+   * callback is supplied and a state file already exists, the callback runs
+   * while the lock is held and its result is written instead of the caller's
+   * snapshot. Returns the state that was actually persisted.
+   */
+  save(state: PersistedAiState, merge?: AiStateMerge): PersistedAiState {
+    if (!this.#enabled) return state;
     const temporary = `${this.#path}.tmp`;
+    let release: (() => void) | undefined;
+    let outcome = state;
     try {
       mkdirSync(dirname(this.#path), { recursive: true });
-      writeFileSync(temporary, `${JSON.stringify(state)}\n`, { encoding: 'utf8', mode: 0o600 });
+      release = this.#acquireLock();
+      if (merge !== undefined) {
+        let text: string | null = null;
+        try {
+          text = readFileSync(this.#path, 'utf8');
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+            throw stateCorrupt(`state file cannot be read: ${String(error)}`);
+          }
+        }
+        if (text !== null) outcome = merge(this.#parse(text), state);
+      }
+      writeFileSync(temporary, `${JSON.stringify(outcome)}\n`, { encoding: 'utf8', mode: 0o600 });
       renameSync(temporary, this.#path);
     } catch (error) {
       try {
@@ -132,10 +191,66 @@ export class AiStateStore {
       } catch {
         // The temporary path may not exist or may itself be a directory.
       }
+      if (error instanceof NovaError) throw error;
       throw new NovaError(
         'E_AI_STATE_PERSIST_FAILED',
         `unable to persist AI state: ${String(error)}`,
       );
+    } finally {
+      release?.();
     }
+    return outcome;
+  }
+
+  #acquireLock(): () => void {
+    const lockPath = `${this.#path}${AI_STATE_LOCK_SUFFIX}`;
+    const deadline = Date.now() + this.#lockTimeoutMs;
+    for (;;) {
+      try {
+        const fd = openSync(lockPath, 'wx', 0o600);
+        try {
+          writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }), 'utf8');
+        } finally {
+          closeSync(fd);
+        }
+        return () => {
+          rmSync(lockPath, { force: true });
+        };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+          throw new NovaError(
+            'E_AI_STATE_PERSIST_FAILED',
+            `unable to acquire AI state lock: ${String(error)}`,
+          );
+        }
+        this.#reclaimStaleLock(lockPath);
+        if (Date.now() >= deadline) {
+          throw new NovaError(
+            'E_AI_STATE_LOCKED',
+            'ai state file is locked by another process',
+          );
+        }
+        sleepSync(this.#lockRetryMs);
+      }
+    }
+  }
+
+  #reclaimStaleLock(lockPath: string): void {
+    let raw: string;
+    try {
+      raw = readFileSync(lockPath, 'utf8');
+    } catch {
+      return;
+    }
+    let stale = true;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      const at = isPlainObject(parsed) ? parsed.at : undefined;
+      stale = typeof at !== 'number' || !Number.isFinite(at) || Date.now() - at > this.#lockStaleMs;
+    } catch {
+      // Malformed lock content is treated as stale.
+    }
+    if (!stale) return;
+    rmSync(lockPath, { force: true });
   }
 }

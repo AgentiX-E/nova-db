@@ -14,7 +14,7 @@ import type {
 } from '@agentix-e/novadb-specs';
 import { isPlainObject } from './support/primitives.ts';
 import { NovaError } from './errors.ts';
-import { AiUsageLedger } from './budget.ts';
+import { AiUsageLedger, mergeLedgerState } from './budget.ts';
 import {
   EmbeddingCache,
   HttpEmbeddingProvider,
@@ -42,6 +42,7 @@ import {
   AI_STATE_VERSION,
   AiStateStore,
   stateCorrupt,
+  type PersistedAiState,
 } from './state.ts';
 import {
   EMBEDDING_TOKEN,
@@ -673,6 +674,26 @@ interface PersistedEmbeddingRegistration {
   readonly priority: number;
 }
 
+function mergeProviderRegistrations(
+  current: readonly unknown[],
+  pending: readonly PersistedLlmRegistration[] | readonly PersistedEmbeddingRegistration[],
+): readonly unknown[] {
+  const result: unknown[] = [];
+  const indexById = new Map<string, number>();
+  for (const entry of [...current, ...pending]) {
+    if (isPlainObject(entry) && typeof entry.id === 'string') {
+      const existingIndex = indexById.get(entry.id);
+      if (existingIndex !== undefined) {
+        result[existingIndex] = entry;
+        continue;
+      }
+      indexById.set(entry.id, result.length);
+    }
+    result.push(entry);
+  }
+  return result;
+}
+
 /** Product AI extension plane: providers, routing, budgets, cache and HTTP use cases. */
 export class AiPlane {
   readonly #config: UserConfig;
@@ -684,6 +705,10 @@ export class AiPlane {
   readonly #store: AiStateStore;
   readonly #persistedLlm: PersistedLlmRegistration[] = [];
   readonly #persistedEmbedding: PersistedEmbeddingRegistration[] = [];
+  readonly #pendingLlm: PersistedLlmRegistration[] = [];
+  readonly #pendingEmbedding: PersistedEmbeddingRegistration[] = [];
+  readonly #configuredLlmIds: ReadonlySet<string>;
+  readonly #configuredEmbeddingIds: ReadonlySet<string>;
 
   constructor(config: UserConfig, options: AiPlaneOptions = {}) {
     this.#config = config;
@@ -697,12 +722,22 @@ export class AiPlane {
     });
     this.#registerInitialLlm(config.llm, options.llmProvider);
     this.#registerInitialEmbedding(config.embedding, options.embeddingProvider);
+    this.#configuredLlmIds = new Set(
+      this.#registry.candidates(LLM_TOKEN).map((candidate) => candidate.id),
+    );
+    this.#configuredEmbeddingIds = new Set(
+      this.#registry.candidates(EMBEDDING_TOKEN).map((candidate) => candidate.id),
+    );
     this.#restoreState();
   }
 
   #restoreState(): void {
     const loaded = this.#store.load();
     if (loaded === null) return;
+    this.#applyState(loaded);
+  }
+
+  #applyState(loaded: PersistedAiState): void {
     this.#ledger.restoreState(loaded.ledger);
     this.#cache.restoreState(loaded.cache);
     if (loaded.semanticCache !== undefined) {
@@ -713,45 +748,106 @@ export class AiPlane {
   }
 
   #restoreLlmRegistrations(entries: readonly unknown[]): void {
-    const configured = new Set(
+    const known = new Set(
       this.#registry.candidates(LLM_TOKEN).map((candidate) => candidate.id),
     );
+    const restored: PersistedLlmRegistration[] = [];
     for (const [index, raw] of entries.entries()) {
-      if (isPlainObject(raw) && typeof raw.id === 'string' && configured.has(raw.id)) continue;
+      if (isPlainObject(raw) && typeof raw.id === 'string') {
+        if (this.#configuredLlmIds.has(raw.id)) continue;
+        if (known.has(raw.id)) {
+          const existing = this.#persistedLlm.find((entry) => entry.id === raw.id);
+          if (existing !== undefined) {
+            restored.push(existing);
+            continue;
+          }
+        }
+      }
       let applied: { readonly provider: Readonly<Record<string, unknown>>; readonly persisted: PersistedLlmRegistration };
       try {
         applied = this.#applyLlmRegistration(raw);
       } catch (error) {
         throw restoreFailure('providers.llm', index, error);
       }
-      this.#persistedLlm.push(applied.persisted);
+      restored.push(applied.persisted);
     }
+    this.#persistedLlm.length = 0;
+    for (const entry of restored) this.#persistedLlm.push(entry);
   }
 
   #restoreEmbeddingRegistrations(entries: readonly unknown[]): void {
-    const configured = new Set(
+    const known = new Set(
       this.#registry.candidates(EMBEDDING_TOKEN).map((candidate) => candidate.id),
     );
+    const restored: PersistedEmbeddingRegistration[] = [];
     for (const [index, raw] of entries.entries()) {
-      if (isPlainObject(raw) && typeof raw.id === 'string' && configured.has(raw.id)) continue;
+      if (isPlainObject(raw) && typeof raw.id === 'string') {
+        if (this.#configuredEmbeddingIds.has(raw.id)) continue;
+        if (known.has(raw.id)) {
+          const existing = this.#persistedEmbedding.find((entry) => entry.id === raw.id);
+          if (existing !== undefined) {
+            restored.push(existing);
+            continue;
+          }
+        }
+      }
       let applied: { readonly provider: Readonly<Record<string, unknown>>; readonly persisted: PersistedEmbeddingRegistration };
       try {
         applied = this.#applyEmbeddingRegistration(raw);
       } catch (error) {
         throw restoreFailure('providers.embedding', index, error);
       }
-      this.#persistedEmbedding.push(applied.persisted);
+      restored.push(applied.persisted);
     }
+    this.#persistedEmbedding.length = 0;
+    for (const entry of restored) this.#persistedEmbedding.push(entry);
+  }
+
+  #mergeState(current: PersistedAiState): PersistedAiState {
+    return {
+      version: AI_STATE_VERSION,
+      ledger: mergeLedgerState(current.ledger, this.#ledger.exportPendingState()),
+      cache: this.#cache.mergeState(current.cache, this.#cache.exportPendingState()),
+      semanticCache: this.#semanticCache.mergeState(
+        current.semanticCache,
+        this.#semanticCache.exportPendingState(),
+      ),
+      providers: {
+        llm: mergeProviderRegistrations(current.providers.llm, this.#pendingLlm),
+        embedding: mergeProviderRegistrations(
+          current.providers.embedding,
+          this.#pendingEmbedding,
+        ),
+      },
+    };
+  }
+
+  #clearPending(): void {
+    this.#ledger.clearPending();
+    this.#cache.clearPending();
+    this.#semanticCache.clearPending();
+    this.#pendingLlm.length = 0;
+    this.#pendingEmbedding.length = 0;
   }
 
   #persist(): void {
-    this.#store.save({
+    if (!this.#store.enabled) {
+      this.#clearPending();
+      return;
+    }
+    const incoming: PersistedAiState = {
       version: AI_STATE_VERSION,
       ledger: this.#ledger.exportState(),
       cache: this.#cache.exportState(),
       semanticCache: this.#semanticCache.exportState(),
-      providers: { llm: this.#persistedLlm, embedding: this.#persistedEmbedding },
-    });
+      providers: {
+        llm: [...this.#persistedLlm],
+        embedding: [...this.#persistedEmbedding],
+      },
+    };
+    const merged = this.#store.save(incoming, (current) => this.#mergeState(current));
+    this.#applyState(merged);
+    this.#clearPending();
   }
 
   #registerInitialLlm(llm: LlmConfig, injected: LlmProvider | undefined): void {
@@ -958,6 +1054,7 @@ export class AiPlane {
   registerLlmProvider(body: unknown): { provider: Readonly<Record<string, unknown>> } {
     const applied = this.#applyLlmRegistration(body);
     this.#persistedLlm.push(applied.persisted);
+    this.#pendingLlm.push(applied.persisted);
     this.#persist();
     return { provider: applied.provider };
   }
@@ -1035,6 +1132,7 @@ export class AiPlane {
   registerEmbeddingProvider(body: unknown): { provider: Readonly<Record<string, unknown>> } {
     const applied = this.#applyEmbeddingRegistration(body);
     this.#persistedEmbedding.push(applied.persisted);
+    this.#pendingEmbedding.push(applied.persisted);
     this.#persist();
     return { provider: applied.provider };
   }

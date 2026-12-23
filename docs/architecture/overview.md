@@ -500,7 +500,8 @@ from `/capabilities`. Calls never write to the
 commit log; the per-tenant usage counters, the LRU embedding cache, the semantic response
 cache and runtime provider registrations are held in process memory and persisted to an
 atomic `ai-state.json` state file under the data directory when `ai.persistence.enabled`
-is true (the default), with validated restoration on restart.
+is true (the default), with validated restoration on restart and delta merge under an
+exclusive lock file across processes (D-N9r).
 
 - **Transport.** `transport.ts` POSTs JSON over HTTP, retrying 429 and 5xx up to the
   configured attempt count and retry wall-clock budget, honoring `Retry-After` (seconds or
@@ -541,6 +542,18 @@ is true (the default), with validated restoration on restart.
   missing/failing embedding provider fail open. The cache is persisted under the optional
   `semanticCache` key of `ai-state.json` (older files without the key restore empty) and
   reported through the `semanticCache` block of `GET /ai/usage`.
+- **Multi-process state merge (D-N9r).** `state.ts` serializes `ai-state.json` writers
+  with an exclusive `ai-state.json.lock` file (holder pid and timestamp, stale locks older
+  than 30 s reclaimed, lock wait timeout answers 409 `E_AI_STATE_LOCKED`) and runs a merge
+  callback under the lock after re-reading and validating the persisted document. The
+  ledger, embedding cache and semantic response cache accumulate pending deltas since the
+  last successful persist (additive token/cost counters, LRU entry sets with touch order,
+  hit/miss/saved-token counters); `service.ts` merges those deltas onto the on-disk state
+  under the lock, re-bounds cache entries, deduplicates runtime provider registrations by
+  id (last definition wins), writes the merged document atomically, adopts it back into
+  memory and clears pending deltas only after success. Failed persists retain pending
+  deltas for the next write, merged budgets observe other processes' usage after adoption,
+  and corrupt concurrent state fails with `E_AI_STATE_CORRUPT` without overwriting the file.
 - **Budget and routing.** `budget.ts` accumulates per-tenant LLM/embedding tokens, run
   tokens, saved cache tokens and CNY micro costs, enforcing tenant and run caps before each
   call. `service.ts` validates closed request bodies, selects models by tier and reasoning

@@ -173,6 +173,7 @@ export type NovaErrorCode =
   | 'E_AI_DIMENSION_MISMATCH'
   | 'E_AI_BATCH_LIMIT'
   | 'E_AI_STATE_CORRUPT'
+  | 'E_AI_STATE_LOCKED'
   | 'E_AI_STATE_PERSIST_FAILED'
   | 'E_MONITOR_BAD_PAYLOAD'
   | 'E_AWS_BAD_CREDENTIALS'
@@ -499,6 +500,7 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_AI_DIMENSION_MISMATCH: { status: 422, title: 'Embedding dimensions differ from the configured width', retryable: false },
   E_AI_BATCH_LIMIT: { status: 422, title: 'Embedding batch exceeds the configured pending limit', retryable: false },
   E_AI_STATE_CORRUPT: { status: 500, title: 'Persisted AI state is invalid', retryable: false },
+  E_AI_STATE_LOCKED: { status: 409, title: 'AI state file is locked by another process', retryable: true },
   E_AI_STATE_PERSIST_FAILED: { status: 500, title: 'Persisted AI state could not be written', retryable: true },
   E_MONITOR_BAD_PAYLOAD: { status: 422, title: 'Monitor ingestion payload is malformed', retryable: false },
   E_AWS_BAD_CREDENTIALS: { status: 422, title: 'AWS credential descriptor is malformed', retryable: false },

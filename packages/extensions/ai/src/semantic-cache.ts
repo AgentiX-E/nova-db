@@ -184,8 +184,8 @@ function similarityOf(
 }
 
 function compareCacheTenants(
-  left: readonly [string, CacheCounters],
-  right: readonly [string, CacheCounters],
+  left: readonly [string, unknown],
+  right: readonly [string, unknown],
 ): number {
   return left[0] < right[0] ? -1 : 1;
 }
@@ -201,6 +201,8 @@ export class SemanticCache {
   readonly #maxEntries: number;
   readonly #entries = new Map<string, StoredResponse>();
   readonly #stats = new Map<string, CacheCounters>();
+  readonly #pendingEntries = new Map<string, StoredResponse>();
+  readonly #pendingCounters = new Map<string, { hits: number; misses: number; savedTokens: number }>();
 
   constructor(maxEntries: number) {
     this.#maxEntries = maxEntries;
@@ -213,6 +215,20 @@ export class SemanticCache {
       this.#stats.set(tenant, counters);
     }
     return counters;
+  }
+
+  #tally(tenant: string): { hits: number; misses: number; savedTokens: number } {
+    let counters = this.#pendingCounters.get(tenant);
+    if (counters === undefined) {
+      counters = { hits: 0, misses: 0, savedTokens: 0 };
+      this.#pendingCounters.set(tenant, counters);
+    }
+    return counters;
+  }
+
+  #recordPendingEntry(key: string, stored: StoredResponse): void {
+    this.#pendingEntries.delete(key);
+    this.#pendingEntries.set(key, stored);
   }
 
   #key(tenant: string, bucket: string, text: string): string {
@@ -238,14 +254,19 @@ export class SemanticCache {
       }
     }
     const counters = this.#stat(tenant);
+    const pending = this.#tally(tenant);
     if (match === null || match.similarity < threshold) {
       counters.misses += 1;
+      pending.misses += 1;
       return null;
     }
     counters.hits += 1;
     counters.savedTokens += match.stored.response.usage.totalTokens;
+    pending.hits += 1;
+    pending.savedTokens += match.stored.response.usage.totalTokens;
     this.#entries.delete(match.key);
     this.#entries.set(match.key, match.stored);
+    this.#recordPendingEntry(match.key, match.stored);
     return { response: cloneChatResponse(match.stored.response), similarity: match.similarity };
   }
 
@@ -267,16 +288,17 @@ export class SemanticCache {
     if (existing !== undefined) {
       this.#entries.delete(key);
       this.#entries.set(key, stored);
-      return;
+    } else {
+      if (this.#entries.size >= this.#maxEntries) {
+        const oldestKey = this.#entries.keys().next().value as string;
+        const oldest = this.#entries.get(oldestKey) as StoredResponse;
+        this.#entries.delete(oldestKey);
+        this.#stat(oldest.tenant).entries -= 1;
+      }
+      this.#entries.set(key, stored);
+      this.#stat(tenant).entries += 1;
     }
-    if (this.#entries.size >= this.#maxEntries) {
-      const oldestKey = this.#entries.keys().next().value as string;
-      const oldest = this.#entries.get(oldestKey) as StoredResponse;
-      this.#entries.delete(oldestKey);
-      this.#stat(oldest.tenant).entries -= 1;
-    }
-    this.#entries.set(key, stored);
-    this.#stat(tenant).entries += 1;
+    this.#recordPendingEntry(key, stored);
   }
 
   snapshot(tenant: string): SemanticCacheSnapshot {
@@ -289,9 +311,12 @@ export class SemanticCache {
     };
   }
 
-  exportState(): PersistedSemanticCacheState {
+  #exportFrom(
+    entriesMap: ReadonlyMap<string, StoredResponse>,
+    statsMap: ReadonlyMap<string, { readonly hits: number; readonly misses: number; readonly savedTokens: number }>,
+  ): PersistedSemanticCacheState {
     const entries: PersistedSemanticCacheEntry[] = [];
-    for (const [key, stored] of this.#entries) {
+    for (const [key, stored] of entriesMap) {
       entries.push({
         key,
         tenant: stored.tenant,
@@ -301,7 +326,7 @@ export class SemanticCache {
       });
     }
     const stats: Record<string, { hits: number; misses: number; savedTokens: number }> = {};
-    for (const [tenant, counters] of [...this.#stats.entries()].sort(compareCacheTenants)) {
+    for (const [tenant, counters] of [...statsMap.entries()].sort(compareCacheTenants)) {
       stats[tenant] = {
         hits: counters.hits,
         misses: counters.misses,
@@ -311,7 +336,23 @@ export class SemanticCache {
     return { entries, stats };
   }
 
-  restoreState(value: unknown): void {
+  exportState(): PersistedSemanticCacheState {
+    return this.#exportFrom(this.#entries, this.#stats);
+  }
+
+  exportPendingState(): PersistedSemanticCacheState {
+    return this.#exportFrom(this.#pendingEntries, this.#pendingCounters);
+  }
+
+  clearPending(): void {
+    this.#pendingEntries.clear();
+    this.#pendingCounters.clear();
+  }
+
+  #parse(value: unknown): {
+    readonly entries: Map<string, StoredResponse>;
+    readonly stats: Map<string, CacheCounters>;
+  } {
     const root = stateRecord(value, 'semanticCache');
     const rawEntries = root.entries;
     if (!Array.isArray(rawEntries)) {
@@ -372,9 +413,59 @@ export class SemanticCache {
         existing.entries = count;
       }
     }
+    return { entries, stats };
+  }
+
+  restoreState(value: unknown): void {
+    const parsed = this.#parse(value);
     this.#entries.clear();
     this.#stats.clear();
-    for (const [key, stored] of entries) this.#entries.set(key, stored);
-    for (const [tenant, counters] of stats) this.#stats.set(tenant, counters);
+    for (const [key, stored] of parsed.entries) this.#entries.set(key, stored);
+    for (const [tenant, counters] of parsed.stats) this.#stats.set(tenant, counters);
+  }
+
+  /**
+   * Merge pending local entries and counter deltas onto the state currently
+   * persisted. A legacy state file without semantic cache data is treated as
+   * empty. Pending entries replay in LRU order within the entry bound.
+   */
+  mergeState(
+    current: unknown,
+    pending: PersistedSemanticCacheState,
+  ): PersistedSemanticCacheState {
+    const base = this.#parse(current === undefined ? { entries: [], stats: {} } : current);
+    for (const raw of pending.entries) {
+      base.entries.delete(raw.key);
+      base.entries.set(raw.key, {
+        tenant: raw.tenant,
+        bucket: raw.bucket,
+        vector: [...raw.vector],
+        response: cloneChatResponse(raw.response),
+      });
+    }
+    while (base.entries.size > this.#maxEntries) {
+      const oldestKey = base.entries.keys().next().value as string;
+      base.entries.delete(oldestKey);
+    }
+    const stats = new Map<
+      string,
+      { readonly hits: number; readonly misses: number; readonly savedTokens: number }
+    >();
+    for (const [tenant, counters] of base.stats) {
+      stats.set(tenant, {
+        hits: counters.hits,
+        misses: counters.misses,
+        savedTokens: counters.savedTokens,
+      });
+    }
+    for (const [tenant, delta] of Object.entries(pending.stats)) {
+      const existing = stats.get(tenant);
+      stats.set(tenant, {
+        hits: (existing?.hits ?? 0) + delta.hits,
+        misses: (existing?.misses ?? 0) + delta.misses,
+        savedTokens: (existing?.savedTokens ?? 0) + delta.savedTokens,
+      });
+    }
+    return this.#exportFrom(base.entries, stats);
   }
 }

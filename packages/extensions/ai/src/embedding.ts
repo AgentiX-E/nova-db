@@ -297,8 +297,8 @@ export interface PersistedEmbeddingCacheState {
 }
 
 function compareCacheTenants(
-  left: readonly [string, CacheCounters],
-  right: readonly [string, CacheCounters],
+  left: readonly [string, unknown],
+  right: readonly [string, unknown],
 ): number {
   return left[0] < right[0] ? -1 : 1;
 }
@@ -311,9 +311,31 @@ export class EmbeddingCache {
     { readonly tenant: string; readonly entry: EmbeddingCacheEntry }
   >();
   readonly #stats = new Map<string, CacheCounters>();
+  readonly #pendingEntries = new Map<
+    string,
+    { readonly tenant: string; readonly entry: EmbeddingCacheEntry }
+  >();
+  readonly #pendingCounters = new Map<string, { hits: number; misses: number; savedTokens: number }>();
 
   constructor(maxEntries: number) {
     this.#maxEntries = maxEntries;
+  }
+
+  #tally(tenant: string): { hits: number; misses: number; savedTokens: number } {
+    let counters = this.#pendingCounters.get(tenant);
+    if (counters === undefined) {
+      counters = { hits: 0, misses: 0, savedTokens: 0 };
+      this.#pendingCounters.set(tenant, counters);
+    }
+    return counters;
+  }
+
+  #recordPendingEntry(
+    key: string,
+    stored: { readonly tenant: string; readonly entry: EmbeddingCacheEntry },
+  ): void {
+    this.#pendingEntries.delete(key);
+    this.#pendingEntries.set(key, stored);
   }
 
   #stat(tenant: string): CacheCounters {
@@ -340,14 +362,19 @@ export class EmbeddingCache {
     const key = this.#key(tenant, model, dimensions, text);
     const stored = this.#entries.get(key);
     const counters = this.#stat(tenant);
+    const pending = this.#tally(tenant);
     if (stored === undefined) {
       counters.misses += 1;
+      pending.misses += 1;
       return null;
     }
     counters.hits += 1;
     counters.savedTokens += stored.entry.tokens;
+    pending.hits += 1;
+    pending.savedTokens += stored.entry.tokens;
     this.#entries.delete(key);
     this.#entries.set(key, stored);
+    this.#recordPendingEntry(key, stored);
     return stored.entry;
   }
 
@@ -363,6 +390,7 @@ export class EmbeddingCache {
     if (existing !== undefined) {
       this.#entries.delete(key);
       this.#entries.set(key, { tenant, entry });
+      this.#recordPendingEntry(key, { tenant, entry });
       return;
     }
     if (this.#entries.size >= this.#maxEntries) {
@@ -376,11 +404,15 @@ export class EmbeddingCache {
     }
     this.#entries.set(key, { tenant, entry });
     this.#stat(tenant).entries += 1;
+    this.#recordPendingEntry(key, { tenant, entry });
   }
 
-  exportState(): PersistedEmbeddingCacheState {
+  #exportFrom(
+    entriesMap: ReadonlyMap<string, { readonly tenant: string; readonly entry: EmbeddingCacheEntry }>,
+    statsMap: ReadonlyMap<string, { readonly hits: number; readonly misses: number; readonly savedTokens: number }>,
+  ): PersistedEmbeddingCacheState {
     const entries: PersistedEmbeddingCacheEntry[] = [];
-    for (const [key, stored] of this.#entries) {
+    for (const [key, stored] of entriesMap) {
       entries.push({
         key,
         tenant: stored.tenant,
@@ -390,7 +422,7 @@ export class EmbeddingCache {
       });
     }
     const stats: Record<string, { hits: number; misses: number; savedTokens: number }> = {};
-    for (const [tenant, counters] of [...this.#stats.entries()].sort(compareCacheTenants)) {
+    for (const [tenant, counters] of [...statsMap.entries()].sort(compareCacheTenants)) {
       stats[tenant] = {
         hits: counters.hits,
         misses: counters.misses,
@@ -400,7 +432,23 @@ export class EmbeddingCache {
     return { entries, stats };
   }
 
-  restoreState(value: unknown): void {
+  exportState(): PersistedEmbeddingCacheState {
+    return this.#exportFrom(this.#entries, this.#stats);
+  }
+
+  exportPendingState(): PersistedEmbeddingCacheState {
+    return this.#exportFrom(this.#pendingEntries, this.#pendingCounters);
+  }
+
+  clearPending(): void {
+    this.#pendingEntries.clear();
+    this.#pendingCounters.clear();
+  }
+
+  #parse(value: unknown): {
+    readonly entries: Map<string, { readonly tenant: string; readonly entry: EmbeddingCacheEntry }>;
+    readonly stats: Map<string, CacheCounters>;
+  } {
     const root = stateRecord(value, 'cache');
     const rawEntries = root.entries;
     if (!Array.isArray(rawEntries)) throw stateCorrupt('cache.entries must be an array');
@@ -461,10 +509,54 @@ export class EmbeddingCache {
         existing.entries = count;
       }
     }
+    return { entries, stats };
+  }
+
+  restoreState(value: unknown): void {
+    const parsed = this.#parse(value);
     this.#entries.clear();
     this.#stats.clear();
-    for (const [key, stored] of entries) this.#entries.set(key, stored);
-    for (const [tenant, counters] of stats) this.#stats.set(tenant, counters);
+    for (const [key, stored] of parsed.entries) this.#entries.set(key, stored);
+    for (const [tenant, counters] of parsed.stats) this.#stats.set(tenant, counters);
+  }
+
+  /**
+   * Merge pending local entries and counter deltas onto the state currently
+   * persisted. Pending entries replay in LRU order, evicting the oldest merged
+   * entries when the bound is exceeded.
+   */
+  mergeState(
+    current: unknown,
+    pending: PersistedEmbeddingCacheState,
+  ): PersistedEmbeddingCacheState {
+    const base = this.#parse(current);
+    for (const raw of pending.entries) {
+      base.entries.delete(raw.key);
+      base.entries.set(raw.key, {
+        tenant: raw.tenant,
+        entry: { vector: [...raw.vector], dimensions: raw.dimensions, tokens: raw.tokens },
+      });
+    }
+    while (base.entries.size > this.#maxEntries) {
+      const oldestKey = base.entries.keys().next().value as string;
+      base.entries.delete(oldestKey);
+    }
+    const pendingStats = new Map<
+      string,
+      { readonly hits: number; readonly misses: number; readonly savedTokens: number }
+    >();
+    for (const [tenant, delta] of Object.entries(pending.stats)) {
+      const existing = base.stats.get(tenant);
+      pendingStats.set(tenant, {
+        hits: (existing?.hits ?? 0) + delta.hits,
+        misses: (existing?.misses ?? 0) + delta.misses,
+        savedTokens: (existing?.savedTokens ?? 0) + delta.savedTokens,
+      });
+    }
+    for (const [tenant, counters] of base.stats) {
+      if (!pendingStats.has(tenant)) pendingStats.set(tenant, counters);
+    }
+    return this.#exportFrom(base.entries, pendingStats);
   }
 
   snapshot(tenant: string): AiEmbeddingCacheSnapshot {
