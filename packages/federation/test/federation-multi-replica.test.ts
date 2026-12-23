@@ -13,10 +13,10 @@ import {
 import { createFederationExtension } from '../src/index.ts';
 
 const FAST_RAFT: Partial<RaftConfig> = {
-  electionTimeoutMs: 600,
+  electionTimeoutMs: 1500,
   heartbeatIntervalMs: 100,
-  leaseDurationMs: 360,
-  rpcTimeoutMs: 1200,
+  leaseDurationMs: 900,
+  rpcTimeoutMs: 500,
   snapshotThresholdEntries: 1000,
   tickIntervalMs: 20,
 };
