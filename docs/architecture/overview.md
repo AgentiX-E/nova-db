@@ -364,7 +364,13 @@ compiles rows through the npm-installed `@agentix-e/nl2charts-openui` kernel so 
 decided by the server. The resulting `chart.board` view descriptor carries only a `queryRef`,
 an alt text, the chosen mark, the decision authority and whether a preferred mark was
 adopted; rows live in a bounded per-tenant LRU cache served by
-`GET /workbench/data/{queryRef}` and are never embedded in a descriptor.
+`GET /workbench/data/{queryRef}` and are never embedded in a descriptor. Data reads
+accept an optional `sort` column and `order` (`asc`/`desc`, default `asc`) that return a
+deterministically ordered copy of the cached rows without mutating the cache: numbers
+compare numerically, other values by textual form, missing values always sort last and
+ties keep their original relative order. The resolved ordering is echoed beside the rows,
+malformed requests answer `E_DATA_SORT_MALFORMED` and columns absent from the result set
+answer `E_DATA_SORT_UNKNOWN_COLUMN`.
 
 Session state is deliberately kept out of descriptors. Cross-view linking is a
 per-tenant `LinkBus` whose channels are declared at startup with one of four closed types;
@@ -426,7 +432,15 @@ priority order. The page renders an SVG figure and accessible data table for `ch
 sortable and optionally paged captioned tables for `workbench.table`, recursively composed
 regions for `workbench.layout` through a generic runtime context, stored views of any
 registered kind (including third-party kinds whose module is a served same-origin asset),
-and a layout form backed by `GET /workbench/layouts/{layoutId}`. The same page embeds an
+and a layout form backed by `GET /workbench/layouts/{layoutId}`. A table view may declare
+`payload.columnWidths` (integer pixel widths per listed column, rendered as a fixed-layout
+`colgroup`); each width column carries an accessible vertical separator that resizes the
+column by pointer drag or `ArrowLeft`/`ArrowRight` and reports the width through
+`data-width` and `aria-valuenow`, while malformed widths fail with
+`E_UI_BAD_COLUMN_WIDTHS`. With `payload.serverSort` set, header clicks stop re-sorting in
+the browser and instead request `GET /workbench/data/{queryRef}?sort=<column>&order=<asc|desc>`
+through the runtime's row loader, render the returned rows, reset to the first page and
+report failures in a `role="alert"` inline message while keeping the previous ordering. The same page embeds an
 AG-UI 1.0 SSE client (D-N9d): an Event stream form opens `GET /workbench/stream?viewId=...`
 with the tenant header, parses `id:`/`event:`/`data:` frames, lists each event type with a
 summary, concatenates `TEXT_MESSAGE_CONTENT.delta` fragments into a transcript line,
@@ -441,8 +455,8 @@ an Export transcript button. Views and cached result sets can be deleted through
 evicts cached rows only when no remaining view or layout panel still references that `queryRef`,
 and whole-file state writes are serialized across processes by an exclusive lock file with
 stale-lock reclamation. A long-lived incremental subscription, a real OpenUI host rendering
-end-to-end, real control-plane action execution and table column widths/server-side sorting
-remain open.
+end-to-end, real control-plane action execution and multi-process state merging remain
+open.
 
 ### 3.8 AI extension provider plane
 

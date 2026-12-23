@@ -552,7 +552,7 @@ when it is not supplied explicitly.
 | `DELETE /workbench/renderers/{name}?force=true` | Remove a renderer (built-ins require `force=true`; missing names answer `409 E_NO_RENDERER`) |
 | `GET /workbench/charts/contract` | Installed nl2charts contract digests, mark count, component signatures and `presentedFrom: "server"` |
 | `POST /workbench/charts/compile` | Compile a chart from exactly one of `query` or `rowsRef`, with optional `preferredMark`, `title` and `queryRefOrder` |
-| `GET /workbench/data/{queryRef}` | Cached rows and column names for one result reference in the caller's tenant |
+| `GET /workbench/data/{queryRef}` | Cached rows and column names for one result reference in the caller's tenant; optional `sort` column and `order` (`asc`/`desc`, default `asc`) return a deterministically ordered copy with the resolved `sort` echoed |
 | `GET /workbench/views` | List stored views (`viewId`, `kind`, optional `title`) for the caller's tenant |
 | `POST /workbench/views` | Validate and store a descriptor (`201`, `{view}`) |
 | `GET /workbench/views/{viewId}` | Read one view after ACL redaction, optional window pagination, optional locale copy and renderer negotiation |
@@ -580,6 +580,16 @@ package, and returns `{view, numericProps}` with `numericProps` always `0`. The 
 result set still held in the caller's bounded LRU cache; expired or missing references
 answer `404 E_NOT_FOUND` on `GET /workbench/data/{queryRef}` and `422 E_VIEW_BAD_INPUT` when
 reused for compilation.
+
+`GET /workbench/data/{queryRef}?sort=<column>&order=<asc|desc>` returns a sorted copy of
+the cached rows and echoes `sort: {column, order}`; omitting `order` defaults to `asc`.
+Numbers compare numerically, other values by their textual form, missing values (`null` or
+absent) always sort last in both directions and ties keep their original relative order, so
+the server ordering matches the browser table comparator. The cached snapshot itself is
+never reordered. A malformed request (an `order` without `sort`, an empty `sort`, or an
+`order` other than `asc`/`desc`) answers `409 E_DATA_SORT_MALFORMED`, and a column that is
+not part of the result set answers `409 E_DATA_SORT_UNKNOWN_COLUMN`. Other query keys are
+rejected with `400 E_VALIDATION_FAILED`.
 
 `GET /workbench/views/{viewId}` negotiates a renderer. The built-in registry contains
 `chart-board` (priority 10, kind `chart.board`, requires payload keys `queryRef`, `alt`,
@@ -708,7 +718,20 @@ the same path when their module and export resolve to a same-origin served asset
 their rendered text with missing values last, and sorting returns to the first page. When
 `payload.pageSize` is set (integer 1–1000, otherwise `E_UI_BAD_PAGE_SIZE`) and rows exceed
 it, `Previous`/`Next` buttons are disabled at the ends and a polite live status reports
-`Page P of N (rows A-B of T)`. The page is covered by headless Chromium + axe-core tests
+`Page P of N (rows A-B of T)`. A table may also declare `payload.columnWidths`, an object
+mapping listed columns to integer pixel widths between 32 and 1200 (unknown columns or
+out-of-range widths fail closed with `E_UI_BAD_COLUMN_WIDTHS`); the table then renders a
+fixed-layout `colgroup`, exposes the starting width as `data-width` on the header and
+`aria-valuenow` on an accessible vertical separator (`role="separator"`), and lets a user
+resize a column by dragging the separator or focusing it and pressing `ArrowLeft` /
+`ArrowRight` (16 px steps; widths clamp to the same bounds and stay in session state, never
+in the descriptor). With `payload.serverSort: true` (a boolean, otherwise
+`E_UI_BAD_SERVER_SORT`) header clicks no longer sort rows in the browser: the renderer
+requests `GET /workbench/data/{queryRef}?sort=<column>&order=<asc|desc>` through the
+runtime row loader, renders the returned rows, echoes the active ordering as
+`data-sort-column`/`data-sort-order` on the table, resets to the first page and returns to
+the original rows on the third click. A failing sort request is reported in a
+`role="alert"` message beside the table while the previous ordering stays visible. The page is covered by headless Chromium + axe-core tests
 that render stored views of built-in and third-party kinds, assert negotiated renderer
 selection, exercise sorting and paging, and assert zero accessibility violations on
 desktop and 420×900 mobile viewports. An Event stream form embeds an AG-UI 1.0 SSE client

@@ -274,3 +274,31 @@ h3 {
 .event-list code {
   font-weight: 600;
 }
+
+th[data-column] {
+  position: relative;
+}
+
+.col-resize {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 8px;
+  height: 100%;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.col-resize:focus-visible {
+  outline: 2px solid #1d4ed8;
+  outline-offset: -2px;
+}
+
+.table-error {
+  margin: 12px 0 0;
+  padding: 12px;
+  border: 1px solid #b91c1c;
+  border-radius: 6px;
+  background: #fef2f2;
+  color: #7f1d1d;
+}

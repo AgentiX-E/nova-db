@@ -109,8 +109,12 @@ function rendererEntry(manifest, view, negotiated) {
   return serviceable[0];
 }
 
-async function fetchRows(tenant, queryRef) {
-  const response = await fetch(`/workbench/data/${encodeURIComponent(queryRef)}`, {
+async function fetchRows(tenant, queryRef, sort) {
+  const query =
+    sort === undefined
+      ? ''
+      : `?sort=${encodeURIComponent(sort.column)}&order=${encodeURIComponent(sort.order)}`;
+  const response = await fetch(`/workbench/data/${encodeURIComponent(queryRef)}${query}`, {
     headers: { 'x-nova-tenant': tenant },
   });
   const body = await response.json();
@@ -129,7 +133,10 @@ async function renderEntry(entry, view, tenant) {
   if (typeof render !== 'function') throw new Error(`E_UI_BAD_EXPORT: ${entry.export}`);
   const queryRef = view.payload && typeof view.payload.queryRef === 'string' ? view.payload.queryRef : null;
   const rows = queryRef === null ? [] : await fetchRows(tenant, queryRef);
-  const context = { renderView: (child) => renderView(child, tenant) };
+  const context = {
+    renderView: (child) => renderView(child, tenant),
+    loadRows: (ref, sort) => fetchRows(tenant, ref, sort),
+  };
   return render(view, rows, document, context);
 }
 

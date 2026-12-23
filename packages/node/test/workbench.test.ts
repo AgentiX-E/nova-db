@@ -37,6 +37,7 @@ import {
 import { buildUiManifest } from '@agentix-e/novadb-extension-workbench';
 import { UI_SECURITY_HEADERS, loadUiAsset } from '@agentix-e/novadb-extension-workbench';
 import { WorkbenchService, adaptView } from '@agentix-e/novadb-extension-workbench';
+import { parseDataSortQuery, resolveDataSort, sortRows } from '@agentix-e/novadb-extension-workbench';
 
 const LIMITS: EngineLimits = {
   maxItemBytes: 262_144,
@@ -1146,6 +1147,83 @@ test('workbench service exports audited AG-UI transcripts and replays them', () 
       mixed.trail.map((entry) => entry.op),
       ['view.transcript', 'view.stream'],
     );
+  } finally {
+    engine.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('workbench data reads sort rows deterministically by column and order', () => {
+  const readFrom = (query: Record<string, string>) => (name: string) => query[name] ?? null;
+  assert.equal(parseDataSortQuery(readFrom({})), undefined);
+  assert.deepEqual(parseDataSortQuery(readFrom({ sort: 'revenue' })), { column: 'revenue', order: 'asc' });
+  assert.deepEqual(parseDataSortQuery(readFrom({ sort: 'revenue', order: 'desc' })), {
+    column: 'revenue',
+    order: 'desc',
+  });
+  assertCode(() => parseDataSortQuery(readFrom({ order: 'asc' })), 'E_DATA_SORT_MALFORMED', 409);
+  assertCode(() => parseDataSortQuery(readFrom({ sort: '' })), 'E_DATA_SORT_MALFORMED', 409);
+  assertCode(() => parseDataSortQuery(readFrom({ sort: 'revenue', order: 'up' })), 'E_DATA_SORT_MALFORMED', 409);
+
+  const columns = ['region', 'revenue'];
+  assert.deepEqual(resolveDataSort(columns, { column: 'region' }), { column: 'region', order: 'asc' });
+  assert.deepEqual(resolveDataSort(columns, { column: 'region', order: 'desc' }), {
+    column: 'region',
+    order: 'desc',
+  });
+  assertCode(() => resolveDataSort(columns, { column: 'missing' }), 'E_DATA_SORT_UNKNOWN_COLUMN', 409);
+  assertCode(
+    () => resolveDataSort(columns, { column: 'revenue', order: 'sideways' as 'asc' }),
+    'E_DATA_SORT_MALFORMED',
+    409,
+  );
+
+  const rows = [
+    { id: 'b', revenue: 20, region: 'beta' },
+    { id: 'a', revenue: null, region: 'Alpha' },
+    { id: 'c', revenue: 10, region: 'alpha' },
+    { id: 'd', revenue: undefined, region: 'beta' },
+    { id: 'e', revenue: 20, region: 'Alpha' },
+  ];
+  const ids = (sorted: readonly { id: string }[]) => sorted.map((row) => row.id);
+  assert.deepEqual(ids(sortRows(rows, { column: 'revenue', order: 'asc' })), ['c', 'b', 'e', 'a', 'd']);
+  assert.deepEqual(ids(sortRows(rows, { column: 'revenue', order: 'desc' })), ['b', 'e', 'c', 'a', 'd']);
+  assert.deepEqual(ids(sortRows(rows, { column: 'region', order: 'asc' })), ['a', 'e', 'c', 'b', 'd']);
+  assert.deepEqual(ids(sortRows(rows, { column: 'region', order: 'desc' })), ['b', 'd', 'c', 'a', 'e']);
+  const objects = [
+    { id: 'x', payload: { b: 1 } },
+    { id: 'y', payload: { a: 1 } },
+  ];
+  assert.deepEqual(ids(sortRows(objects, { column: 'payload', order: 'asc' })), ['y', 'x']);
+
+  const dir = makeDir('novadb-wb-sort-');
+  const engine = openEngine(dir);
+  try {
+    const service = new WorkbenchService(engine);
+    engine.createTable({ tableName: 'sales', key: { partitionKey: 'region' } });
+    engine.putItem('sales', { partitionKey: 'East' }, { region: 'East', revenue: 120 });
+    engine.putItem('sales', { partitionKey: 'West' }, { region: 'West', revenue: 80 });
+    engine.putItem('sales', { partitionKey: 'North' }, { region: 'North', revenue: 60 });
+    const compiled = service.compileChart('default', {
+      question: 'Revenue by region',
+      query: { lang: 'sql', tables: ['sales'], text: 'SELECT region, revenue FROM sales' },
+    });
+    const queryRef = String(compiled.view.payload.queryRef);
+    const asc = service.getData('default', queryRef, { column: 'revenue' });
+    assert.deepEqual(asc.sort, { column: 'revenue', order: 'asc' });
+    assert.deepEqual(asc.rows.map((row) => row.region), ['North', 'West', 'East']);
+    assert.equal(asc.rowCount, 3);
+    assert.deepEqual(asc.columns, ['region', 'revenue']);
+    const desc = service.getData('default', queryRef, { column: 'revenue', order: 'desc' });
+    assert.deepEqual(desc.sort, { column: 'revenue', order: 'desc' });
+    assert.deepEqual(desc.rows.map((row) => row.region), ['East', 'West', 'North']);
+    const byRegion = service.getData('default', queryRef, { column: 'region', order: 'desc' });
+    assert.deepEqual(byRegion.rows.map((row) => row.region), ['West', 'North', 'East']);
+    const unsorted = service.getData('default', queryRef);
+    assert.equal(unsorted.sort, undefined);
+    assert.deepEqual(unsorted.rows.map((row) => row.region), ['East', 'North', 'West']);
+    assertCode(() => service.getData('default', queryRef, { column: 'missing' }), 'E_DATA_SORT_UNKNOWN_COLUMN', 409);
+    assertCode(() => service.getData('default', 'query:missing', { column: 'revenue' }), 'E_NOT_FOUND', 404);
   } finally {
     engine.close();
     rmSync(dir, { recursive: true, force: true });

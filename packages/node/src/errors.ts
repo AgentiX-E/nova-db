@@ -144,6 +144,8 @@ export type NovaErrorCode =
   | 'E_COPY_BAD_LOCALE'
   | 'E_COPY_LOCALE_REQUIRED'
   | 'E_COPY_BAD_CATALOG'
+  | 'E_DATA_SORT_MALFORMED'
+  | 'E_DATA_SORT_UNKNOWN_COLUMN'
   | 'E_AUDIT_BAD_ENTRY'
   | 'E_AUDIT_SEQ_GAP'
   | 'E_AUDIT_UNKNOWN_OP'
@@ -462,6 +464,8 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_COPY_BAD_LOCALE: { status: 409, title: 'Locale tag or formatting options are malformed', retryable: false },
   E_COPY_LOCALE_REQUIRED: { status: 409, title: 'Formatting requires an explicit locale', retryable: false },
   E_COPY_BAD_CATALOG: { status: 409, title: 'Copy catalogue structure or key shape is malformed', retryable: false },
+  E_DATA_SORT_MALFORMED: { status: 409, title: 'Result sort request is malformed', retryable: false },
+  E_DATA_SORT_UNKNOWN_COLUMN: { status: 409, title: 'Result sort column is not present in the result set', retryable: false },
   E_AUDIT_BAD_ENTRY: { status: 409, title: 'Audit entry lacks an op or target', retryable: false },
   E_AUDIT_SEQ_GAP: { status: 409, title: 'Audit sequence numbers are not dense', retryable: false },
   E_AUDIT_UNKNOWN_OP: { status: 409, title: 'Replay has no handler for this audit op', retryable: false },

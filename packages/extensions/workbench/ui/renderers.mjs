@@ -194,8 +194,51 @@ function sortedRows(rows, column, direction) {
   });
 }
 
-/** Render a `workbench.table` descriptor with sortable columns and optional paging. */
-export function renderTableBoard(view, rows, doc) {
+const COLUMN_MIN_WIDTH = 32;
+const COLUMN_MAX_WIDTH = 1200;
+const COLUMN_RESIZE_STEP = 16;
+
+function clampColumnWidth(value) {
+  return Math.min(COLUMN_MAX_WIDTH, Math.max(COLUMN_MIN_WIDTH, Math.round(value)));
+}
+
+function resolveColumnWidths(payload, columns) {
+  const raw = payload.columnWidths;
+  if (raw === undefined) return null;
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('E_UI_BAD_COLUMN_WIDTHS: columnWidths must be an object keyed by column');
+  }
+  const widths = new Map();
+  for (const [column, width] of Object.entries(raw)) {
+    if (!columns.includes(column)) {
+      throw new Error(`E_UI_BAD_COLUMN_WIDTHS: columnWidths references unknown column ${column}`);
+    }
+    if (
+      typeof width !== 'number' ||
+      !Number.isInteger(width) ||
+      width < COLUMN_MIN_WIDTH ||
+      width > COLUMN_MAX_WIDTH
+    ) {
+      throw new Error(
+        `E_UI_BAD_COLUMN_WIDTHS: width for ${column} must be an integer between ${COLUMN_MIN_WIDTH} and ${COLUMN_MAX_WIDTH}`,
+      );
+    }
+    widths.set(column, width);
+  }
+  return widths;
+}
+
+function resolveServerSort(payload) {
+  const raw = payload.serverSort;
+  if (raw === undefined) return false;
+  if (typeof raw !== 'boolean') {
+    throw new Error('E_UI_BAD_SERVER_SORT: serverSort must be a boolean');
+  }
+  return raw;
+}
+
+/** Render a `workbench.table` descriptor with sortable columns, resizable widths and optional paging. */
+export function renderTableBoard(view, rows, doc, context) {
   const payload = view.payload ?? {};
   const alt =
     typeof payload.alt === 'string' && payload.alt.length > 0
@@ -215,8 +258,19 @@ export function renderTableBoard(view, rows, doc) {
     throw new Error('E_UI_BAD_COLUMNS: table columns must be an array of non-empty strings');
   }
   const pageSize = resolvePageSize(payload);
+  const configuredWidths = resolveColumnWidths(payload, columns);
+  const serverSort = resolveServerSort(payload);
+  const queryRef = typeof payload.queryRef === 'string' ? payload.queryRef : '';
+  if (serverSort && queryRef.length === 0) {
+    throw new Error('E_UI_BAD_SERVER_SORT: serverSort requires a queryRef payload field');
+  }
+  if (serverSort && (context === undefined || context === null || typeof context.loadRows !== 'function')) {
+    throw new Error('E_UI_BAD_RUNTIME: serverSort requires a row loader');
+  }
 
   const state = { sortColumn: null, sortDirection: null, page: 0 };
+  let currentRows = rows;
+  let pendingSort = false;
   const section = doc.createElement('section');
   section.className = 'view';
   section.dataset.viewId = view.viewId;
@@ -228,9 +282,94 @@ export function renderTableBoard(view, rows, doc) {
   const caption = doc.createElement('caption');
   caption.textContent = `Data for ${alt}`;
   table.appendChild(caption);
+
+  const colElements = new Map();
+  const widthState = new Map();
+  if (configuredWidths !== null) {
+    const colgroup = doc.createElement('colgroup');
+    for (const column of columns) {
+      const col = doc.createElement('col');
+      col.dataset.column = column;
+      if (configuredWidths.has(column)) {
+        const width = configuredWidths.get(column);
+        widthState.set(column, width);
+        col.style.width = `${width}px`;
+      }
+      colElements.set(column, col);
+      colgroup.appendChild(col);
+    }
+    table.appendChild(colgroup);
+    table.style.tableLayout = 'fixed';
+  }
+
   const thead = doc.createElement('thead');
   const headRow = doc.createElement('tr');
   const headers = new Map();
+  const resizers = new Map();
+
+  function currentWidth(column) {
+    const known = widthState.get(column);
+    if (known !== undefined) return known;
+    const th = headers.get(column);
+    const measured = th === undefined ? 0 : Math.round(th.getBoundingClientRect().width);
+    return measured > 0 ? clampColumnWidth(measured) : 160;
+  }
+
+  function applyColumnWidth(column, rawWidth) {
+    const width = clampColumnWidth(rawWidth);
+    widthState.set(column, width);
+    const col = colElements.get(column);
+    if (col !== undefined) col.style.width = `${width}px`;
+    const th = headers.get(column);
+    if (th !== undefined) th.dataset.width = String(width);
+    const handle = resizers.get(column);
+    if (handle !== undefined) handle.setAttribute('aria-valuenow', String(width));
+  }
+
+  function attachResizer(th, column) {
+    const resizer = doc.createElement('span');
+    resizer.className = 'col-resize';
+    resizer.setAttribute('role', 'separator');
+    resizer.setAttribute('aria-orientation', 'vertical');
+    resizer.setAttribute('aria-label', `Resize ${column} column`);
+    resizer.setAttribute('aria-valuemin', String(COLUMN_MIN_WIDTH));
+    resizer.setAttribute('aria-valuemax', String(COLUMN_MAX_WIDTH));
+    resizer.tabIndex = 0;
+    resizers.set(column, resizer);
+    const configured = widthState.get(column);
+    if (configured !== undefined) {
+      th.dataset.width = String(configured);
+      resizer.setAttribute('aria-valuenow', String(configured));
+    }
+    resizer.addEventListener('keydown', (event) => {
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+      event.preventDefault();
+      const delta = event.key === 'ArrowLeft' ? -COLUMN_RESIZE_STEP : COLUMN_RESIZE_STEP;
+      applyColumnWidth(column, currentWidth(column) + delta);
+    });
+    resizer.addEventListener('pointerdown', (event) => {
+      if (typeof event.button === 'number' && event.button !== 0) return;
+      const win = doc.defaultView;
+      if (win === null) return;
+      const startX = event.clientX;
+      const startWidth = currentWidth(column);
+      const onMove = (moveEvent) => {
+        moveEvent.preventDefault();
+        applyColumnWidth(column, startWidth + (moveEvent.clientX - startX));
+      };
+      const onEnd = () => {
+        win.removeEventListener('pointermove', onMove);
+        win.removeEventListener('pointerup', onEnd);
+        win.removeEventListener('pointercancel', onEnd);
+      };
+      win.addEventListener('pointermove', onMove);
+      win.addEventListener('pointerup', onEnd);
+      win.addEventListener('pointercancel', onEnd);
+      event.preventDefault();
+    });
+    th.appendChild(resizer);
+  }
+
   for (const column of columns) {
     const th = doc.createElement('th');
     th.scope = 'col';
@@ -241,6 +380,10 @@ export function renderTableBoard(view, rows, doc) {
     button.className = 'sort-toggle';
     button.textContent = column;
     button.addEventListener('click', () => {
+      if (serverSort) {
+        void applyServerSort(column);
+        return;
+      }
       if (state.sortColumn !== column) {
         state.sortColumn = column;
         state.sortDirection = 'ascending';
@@ -254,6 +397,7 @@ export function renderTableBoard(view, rows, doc) {
       renderTableState();
     });
     th.appendChild(button);
+    if (configuredWidths !== null) attachResizer(th, column);
     headRow.appendChild(th);
     headers.set(column, th);
   }
@@ -264,6 +408,25 @@ export function renderTableBoard(view, rows, doc) {
   tableWrap.appendChild(table);
   section.appendChild(tableWrap);
 
+  let errorEl = null;
+
+  function clearTableError() {
+    if (errorEl !== null) {
+      errorEl.remove();
+      errorEl = null;
+    }
+  }
+
+  function showTableError(message) {
+    if (errorEl === null) {
+      errorEl = doc.createElement('p');
+      errorEl.className = 'table-error';
+      errorEl.setAttribute('role', 'alert');
+      section.appendChild(errorEl);
+    }
+    errorEl.textContent = message;
+  }
+
   let pager = null;
   let pageStatus = null;
   let prevButton = null;
@@ -271,14 +434,14 @@ export function renderTableBoard(view, rows, doc) {
 
   function totalPages() {
     if (pageSize === null) return 1;
-    return Math.max(1, Math.ceil(rows.length / pageSize));
+    return Math.max(1, Math.ceil(currentRows.length / pageSize));
   }
 
   function renderTableState() {
     for (const [column, th] of headers) {
       th.setAttribute('aria-sort', state.sortColumn === column ? state.sortDirection : 'none');
     }
-    const ordered = sortedRows(rows, state.sortColumn, state.sortDirection);
+    const ordered = serverSort ? currentRows : sortedRows(currentRows, state.sortColumn, state.sortDirection);
     const pages = totalPages();
     if (state.page >= pages) state.page = pages - 1;
     const start = pageSize === null ? 0 : state.page * pageSize;
@@ -297,6 +460,36 @@ export function renderTableBoard(view, rows, doc) {
       prevButton.disabled = state.page === 0;
       nextButton.disabled = state.page >= pages - 1;
       pageStatus.textContent = `Page ${state.page + 1} of ${pages} (rows ${start + 1}-${end} of ${ordered.length})`;
+    }
+  }
+
+  async function applyServerSort(column) {
+    if (pendingSort) return;
+    const active = state.sortColumn === column ? state.sortDirection : null;
+    const nextDirection = active === null ? 'ascending' : active === 'ascending' ? 'descending' : null;
+    const order = nextDirection === null ? null : nextDirection === 'ascending' ? 'asc' : 'desc';
+    pendingSort = true;
+    table.dataset.sortPending = 'true';
+    try {
+      const loaded = order === null ? rows : await context.loadRows(queryRef, { column, order });
+      currentRows = loaded;
+      clearTableError();
+      state.sortColumn = nextDirection === null ? null : column;
+      state.sortDirection = nextDirection;
+      state.page = 0;
+      if (order === null) {
+        delete table.dataset.sortColumn;
+        delete table.dataset.sortOrder;
+      } else {
+        table.dataset.sortColumn = column;
+        table.dataset.sortOrder = order;
+      }
+      renderTableState();
+    } catch (error) {
+      showTableError(error instanceof Error ? error.message : String(error));
+    } finally {
+      pendingSort = false;
+      delete table.dataset.sortPending;
     }
   }
 

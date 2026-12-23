@@ -2,6 +2,8 @@ import type {
   ActionDispatchResult,
   AgUiEvent,
   CopyReport,
+  DataSort,
+  DataSortRequest,
   JsonValue,
   LinkChannelDeclaration,
   LinkDelivery,
@@ -35,6 +37,7 @@ import { buildLayoutView, isLayoutView } from './layout.ts';
 import { LinkBus, type PersistedLinkBusState } from './link.ts';
 import { applyViewAcl, type RedactionReport } from './redact.ts';
 import { CORE_CAPABILITIES, createRendererRegistry, type RendererRegistry } from './registry.ts';
+import { resolveDataSort, sortRows } from './sort.ts';
 import { negotiateTransport, resumeFrom, transportCatalog, type TransportDeployment } from './transport.ts';
 import { buildUiManifest } from './ui.ts';
 import { paginateView } from './window.ts';
@@ -491,17 +494,32 @@ export class WorkbenchService {
     table.set(view.viewId, view);
   }
 
-  getData(tenant: string, queryRef: string): {
+  getData(
+    tenant: string,
+    queryRef: string,
+    request?: DataSortRequest,
+  ): {
     readonly queryRef: string;
     readonly columns: readonly string[];
     readonly rows: readonly Readonly<Record<string, unknown>>[];
     readonly rowCount: number;
+    readonly sort?: DataSort;
   } {
     const cached = this.#data.get(tenant)?.get(queryRef);
     if (cached === undefined) {
       throw new NovaError('E_NOT_FOUND', `result set ${queryRef} is not cached for this tenant`);
     }
-    return { queryRef, columns: cached.columns, rows: cached.rows, rowCount: cached.rows.length };
+    if (request === undefined) {
+      return { queryRef, columns: cached.columns, rows: cached.rows, rowCount: cached.rows.length };
+    }
+    const sort = resolveDataSort(cached.columns, request);
+    return {
+      queryRef,
+      columns: cached.columns,
+      rows: sortRows(cached.rows, sort),
+      rowCount: cached.rows.length,
+      sort,
+    };
   }
 
   evictData(tenant: string, queryRef: string): { readonly evicted: string; readonly rows: number } {

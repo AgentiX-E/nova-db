@@ -164,6 +164,8 @@ export type {
   AgUiEvent,
   AgUiTokenUsage,
   CopyReport,
+  DataSort,
+  DataSortRequest,
   EventClassification,
   FilteredStream,
   LinkChannelDeclaration,

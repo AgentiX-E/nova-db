@@ -6,6 +6,7 @@ import { UI_ASSET_PATHS, UI_SECURITY_HEADERS, loadUiAsset } from './assets.ts';
 import { WorkbenchService } from './service.ts';
 import { WORKBENCH_STATE_FILENAME } from './state.ts';
 import type { WorkbenchQueryEngine } from './support/engine.ts';
+import { parseDataSortQuery } from './sort.ts';
 import { parseWindowQuery } from './window.ts';
 
 /** Request context handed to Workbench route handlers by the host gateway. */
@@ -186,10 +187,11 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       });
 
       host.add('GET', '/workbench/data/:queryRef', (params, ctx) => {
-        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        checkQueryKeys(ctx.url, new Set(['sort', 'order']));
+        const sort = parseDataSortQuery((name) => ctx.url.searchParams.get(name));
         return {
           status: 200,
-          results: workbench.getData(ctx.tenant, params.queryRef!),
+          results: workbench.getData(ctx.tenant, params.queryRef!, sort),
           applied: lsn(),
         };
       });

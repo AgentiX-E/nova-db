@@ -22,6 +22,8 @@ const CATALOG: Readonly<Record<string, ErrorSpec>> = {
   E_COPY_BAD_CATALOG: { status: 409, title: 'Copy catalogue structure or key shape is malformed', retryable: false },
   E_COPY_BAD_LOCALE: { status: 409, title: 'Locale tag or formatting options are malformed', retryable: false },
   E_COPY_LOCALE_REQUIRED: { status: 409, title: 'Formatting requires an explicit locale', retryable: false },
+  E_DATA_SORT_MALFORMED: { status: 409, title: 'Result sort request is malformed', retryable: false },
+  E_DATA_SORT_UNKNOWN_COLUMN: { status: 409, title: 'Result sort column is not present in the result set', retryable: false },
   E_DESCRIPTOR_SCHEMA_MISMATCH: { status: 409, title: 'Renderer cannot accept this payload shape', retryable: false },
   E_EVENT_TYPE_MALFORMED: { status: 409, title: 'AG-UI event type is malformed', retryable: false },
   E_EVENT_TYPE_UNKNOWN: { status: 409, title: 'Unknown core-shaped AG-UI event type', retryable: false },

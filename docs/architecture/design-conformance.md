@@ -1487,6 +1487,56 @@ document faces over committed ontology records, with an `ontology` startup block
   end-to-end, real control-plane action execution and table column widths/server-side
   sorting remain open.
 
+## D-N9g corrections (Workbench table column widths and server-side sorting)
+
+- **Modules.** `packages/specs/src/core/workbench.ts` (`DataSortRequest`, `DataSort`),
+  `packages/extensions/workbench/src/{sort.ts,service.ts,gateway.ts,errors.ts,index.ts}`,
+  `packages/node/src/errors.ts`, and
+  `packages/extensions/workbench/ui/{renderers.mjs,app.mjs,style.css}`; evidence in
+  `packages/node/test/workbench.test.ts`, `workbench-http.test.ts` and
+  `workbench-browser.test.ts`.
+- **Behavior.** `GET /workbench/data/{queryRef}` accepts optional `sort` and `order`
+  (`asc` or `desc`, default `asc`). The read returns a deterministically ordered copy of the
+  cached rows and leaves the cache untouched: numbers compare numerically, other values by
+  their textual form, missing values (`null`/absent) always sort last and ties keep their
+  original relative order, matching the browser comparator; the resolved ordering is echoed
+  as `sort: {column, order}`. Malformed requests (an `order` without `sort`, an empty
+  `sort`, an unknown `order` value) answer 409 `E_DATA_SORT_MALFORMED` and a column absent
+  from the result set answers 409 `E_DATA_SORT_UNKNOWN_COLUMN`; both codes are registered in
+  the workbench and node catalogues so structured cross-package recognition keeps working.
+  The browser `table-board` renderer validates `payload.columnWidths` (an object mapping
+  listed columns to integer pixel widths between 32 and 1200; malformed maps, unknown
+  columns and out-of-range values fail closed with `E_UI_BAD_COLUMN_WIDTHS`), renders a
+  fixed-layout `colgroup`, exposes the starting width as `data-width` on the header and
+  `aria-valuenow` on an accessible vertical separator (`role="separator"`), and resizes a
+  column by pointer drag or `ArrowLeft`/`ArrowRight` (16 px steps, clamped to the same
+  bounds, session-only and never written to the descriptor). With `payload.serverSort: true`
+  (a boolean, otherwise `E_UI_BAD_SERVER_SORT`), header clicks delegate to the runtime row
+  loader, request `GET /workbench/data/{queryRef}?sort=<column>&order=<asc|desc>`, render
+  the returned rows, echo the ordering in `data-sort-column`/`data-sort-order`, reset to the
+  first page, restore the original rows on the third click and report failures in a
+  `role="alert"` message while keeping the previous ordering.
+- **Defects corrected during the iteration.** The `serverSort` guard that requires a
+  `queryRef` payload field is unreachable on the server path because `table-board`
+  negotiation already requires `queryRef` (`E_DESCRIPTOR_SCHEMA_MISMATCH`); the browser test
+  asserts the descriptor-level refusal instead of inventing a renderer path that cannot
+  exist. The first drag test moved the mouse to a point below the default 1280x720 viewport,
+  so no pointer event hit the separator; the test now scrolls the handle into view before
+  computing pointer coordinates.
+- **Evidence.** Service-level sort matrix (query parsing, column validation, numeric,
+  textual, object, missing-value and stability orderings, cache immutability), HTTP gateway
+  assertions for `sort`/`order` success and the four refusal paths, and a headless Chromium
+  test covering resizable columns (drag and keyboard), delegated server sorting requests,
+  reset to original rows, viewport overflow and axe-core at desktop and 420x900 mobile
+  viewports, plus the failing sort alert path. Verified by 585 real tests, 117 source files
+  at or above 95 percent in all four dimensions (99 at 100 percent), lint clean across 233
+  modules, the layout gate (11 documented packages, 0 known deviations) and the
+  documentation gate. Cost is CNY 0.
+- **Honest gaps.** Column widths and drag resizing are browser session state and are not
+  persisted; server sorting covers the cached snapshot (no re-execution against the store),
+  and a long-lived incremental subscription, real OpenUI host rendering end-to-end,
+  real control-plane action execution and multi-process state merging remain open.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -1546,10 +1596,10 @@ document faces over committed ontology records, with an `ontology` startup block
    Workbench view and result-set persistence on state schema version 2 by D-N9c, the
    Workbench reference page embedded AG-UI stream client by D-N9d, Workbench view
    deletion, cache eviction and cross-process state file locking by D-N9e, and Workbench
-   transcript export with bounded stream reconnection by D-N9f (WAL integration/CDC,
-   transactions, consumer groups, snappy/lz4, service-supplied condition keys,
-   multi-process state merging, a long-lived incremental subscription and real OpenUI
-   host rendering remain open).
+   transcript export with bounded stream reconnection by D-N9f, and table column widths with
+   server-side sorting by D-N9g (WAL integration/CDC, transactions, consumer groups,
+   snappy/lz4, service-supplied condition keys, multi-process state merging, a long-lived
+   incremental subscription and real OpenUI host rendering remain open).
 
 ## Rules for future iterations
 

@@ -678,3 +678,184 @@ test('workbench table views sort and page rows with accessible controls', async 
     await ts.close();
   }
 });
+
+test('workbench table views resize columns and delegate sorting to the server', async () => {
+  const ts = await start();
+  assert.equal(await api(ts.base, 'POST', '/tables', { tableName: 'orders', key: { partitionKey: 'region' } }), 202);
+  for (const [region, revenue] of [
+    ['East', 120],
+    ['West', 80],
+    ['North', 60],
+    ['South', 150],
+    ['Central', 95],
+  ] as const) {
+    assert.equal(await api(ts.base, 'PUT', `/tables/orders/items/${region}`, { region, revenue }), 200);
+  }
+  const compiled = await apiResults(ts.base, 'POST', '/workbench/charts/compile', {
+    question: 'Revenue by region',
+    query: { lang: 'sql', tables: ['orders'], text: 'SELECT region, revenue FROM orders' },
+  });
+  const queryRef = String((compiled.view as { payload: { queryRef: string } }).payload.queryRef);
+  await apiResults(ts.base, 'POST', '/workbench/views', {
+    viewId: 'orders-server-sort',
+    kind: 'workbench.table',
+    title: 'Orders',
+    payload: {
+      queryRef,
+      columns: ['region', 'revenue'],
+      alt: 'Orders rows',
+      pageSize: 2,
+      columnWidths: { region: 140, revenue: 90 },
+      serverSort: true,
+    },
+  });
+  await apiResults(ts.base, 'POST', '/workbench/views', {
+    viewId: 'bad-width-column',
+    kind: 'workbench.table',
+    payload: { queryRef, columnWidths: { missing: 100 } },
+  });
+  await apiResults(ts.base, 'POST', '/workbench/views', {
+    viewId: 'bad-width-value',
+    kind: 'workbench.table',
+    payload: { queryRef, columnWidths: { region: 12 } },
+  });
+  await apiResults(ts.base, 'POST', '/workbench/views', {
+    viewId: 'bad-width-shape',
+    kind: 'workbench.table',
+    payload: { queryRef, columnWidths: [140] },
+  });
+  await apiResults(ts.base, 'POST', '/workbench/views', {
+    viewId: 'bad-server-sort',
+    kind: 'workbench.table',
+    payload: { queryRef, serverSort: 'yes' },
+  });
+
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => pageErrors.push(error.message));
+    await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('html[data-workbench="ready"]');
+    const runAxe = await attachAxe(page);
+
+    for (const [viewId, expected] of [
+      ['bad-width-column', /E_UI_BAD_COLUMN_WIDTHS: columnWidths references unknown column missing/],
+      ['bad-width-value', /E_UI_BAD_COLUMN_WIDTHS: width for region must be an integer between 32 and 1200/],
+      ['bad-width-shape', /E_UI_BAD_COLUMN_WIDTHS: columnWidths must be an object keyed by column/],
+      ['bad-server-sort', /E_UI_BAD_SERVER_SORT: serverSort must be a boolean/],
+    ] as const) {
+      await renderStoredView(page, viewId);
+      assert.match((await page.locator('#error').textContent()) ?? '', expected);
+      assert.equal(await page.locator('#result').isVisible(), false);
+    }
+
+    await renderStoredView(page, 'orders-server-sort');
+    assert.equal(await page.getAttribute('#result', 'data-renderer'), 'table-board');
+    assert.equal(await page.locator('#result colgroup col').count(), 2);
+    assert.equal(
+      await page
+        .locator('#result col[data-column="region"]')
+        .evaluate((node) => (node as unknown as { style: { width: string } }).style.width),
+      '140px',
+    );
+    assert.equal(await page.locator('#result th[data-column="region"]').getAttribute('data-width'), '140');
+    const resizeHandle = page.locator('#result th[data-column="revenue"] .col-resize');
+    assert.equal(await resizeHandle.getAttribute('role'), 'separator');
+    assert.equal(await resizeHandle.getAttribute('aria-valuenow'), '90');
+    assert.equal(await resizeHandle.getAttribute('aria-label'), 'Resize revenue column');
+
+    const rowsText = async (): Promise<string[]> =>
+      page.locator('#result table tbody tr').allTextContents();
+    assert.deepEqual(await rowsText(), ['Central95', 'East120']);
+
+    await resizeHandle.scrollIntoViewIfNeeded();
+    const box = await resizeHandle.boundingBox();
+    assert.ok(box !== null);
+    const originX = Math.round(box.x + box.width / 2);
+    const originY = Math.round(box.y + box.height / 2);
+    await page.mouse.move(originX, originY);
+    await page.mouse.down();
+    await page.mouse.move(originX + 37, originY);
+    await page.mouse.up();
+    assert.equal(await page.locator('#result th[data-column="revenue"]').getAttribute('data-width'), '127');
+    assert.equal(await resizeHandle.getAttribute('aria-valuenow'), '127');
+
+    const regionHandle = page.locator('#result th[data-column="region"] .col-resize');
+    await regionHandle.focus();
+    await page.keyboard.press('ArrowLeft');
+    assert.equal(await page.locator('#result th[data-column="region"]').getAttribute('data-width'), '124');
+    await page.keyboard.press('ArrowRight');
+    assert.equal(await page.locator('#result th[data-column="region"]').getAttribute('data-width'), '140');
+    assert.deepEqual(await runAxe(), []);
+
+    const dataRequests: string[] = [];
+    page.on('request', (request) => {
+      if (request.url().includes('/workbench/data/')) dataRequests.push(request.url());
+    });
+    const revenueToggle = page.locator('#result th[data-column="revenue"] button');
+    await revenueToggle.click();
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as { document: { querySelector: (query: string) => unknown } };
+      return (
+        scope.document.querySelector('#result table[data-sort-column="revenue"][data-sort-order="asc"]') !==
+        null
+      );
+    });
+    assert.equal(await page.locator('#result th[data-column="revenue"]').getAttribute('aria-sort'), 'ascending');
+    assert.deepEqual(await rowsText(), ['North60', 'West80']);
+    assert.equal(await page.locator('#result .table-status').textContent(), 'Page 1 of 3 (rows 1-2 of 5)');
+    assert.ok(dataRequests.some((url) => url.includes('sort=revenue') && url.includes('order=asc')));
+
+    await revenueToggle.click();
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as { document: { querySelector: (query: string) => unknown } };
+      return (
+        scope.document.querySelector('#result table[data-sort-column="revenue"][data-sort-order="desc"]') !==
+        null
+      );
+    });
+    assert.equal(
+      await page.locator('#result th[data-column="revenue"]').getAttribute('aria-sort'),
+      'descending',
+    );
+    assert.deepEqual(await rowsText(), ['South150', 'East120']);
+    assert.ok(dataRequests.some((url) => url.includes('sort=revenue') && url.includes('order=desc')));
+
+    await revenueToggle.click();
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as { document: { querySelector: (query: string) => unknown } };
+      return scope.document.querySelector('#result table[data-sort-column]') === null;
+    });
+    assert.equal(await page.locator('#result th[data-column="revenue"]').getAttribute('aria-sort'), 'none');
+    assert.deepEqual(await rowsText(), ['Central95', 'East120']);
+
+    await page.setViewportSize({ width: 420, height: 900 });
+    const mobileScrollWidth = await page.evaluate(() => {
+      const doc = (
+        globalThis as unknown as {
+          document: { documentElement: { scrollWidth: number } };
+        }
+      ).document;
+      return doc.documentElement.scrollWidth;
+    });
+    assert.ok(mobileScrollWidth <= 420, `resizable table overflows the 420px viewport: ${mobileScrollWidth}`);
+    assert.deepEqual(await runAxe(), []);
+    await page.setViewportSize({ width: 1280, height: 900 });
+
+    assert.equal(await api(ts.base, 'DELETE', `/workbench/data/${encodeURIComponent(queryRef)}`), 200);
+    await revenueToggle.click();
+    await page.waitForSelector('#result .table-error[role="alert"]');
+    assert.match((await page.locator('#result .table-error').textContent()) ?? '', /E_NOT_FOUND/);
+    assert.equal(await page.locator('#result th[data-column="revenue"]').getAttribute('aria-sort'), 'none');
+    assert.deepEqual(await rowsText(), ['Central95', 'East120']);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await ts.close();
+  }
+});

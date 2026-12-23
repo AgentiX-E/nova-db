@@ -288,6 +288,18 @@ export interface WindowRequest {
   readonly limit?: number;
 }
 
+/** Request-context sort parameters for a cached result-set read. */
+export interface DataSortRequest {
+  readonly column: string;
+  readonly order?: 'asc' | 'desc';
+}
+
+/** Resolved server-side ordering echoed on a sorted data response. */
+export interface DataSort {
+  readonly column: string;
+  readonly order: 'asc' | 'desc';
+}
+
 /** Copy resolution report: chosen locale, direction, fallbacks and slot outcomes. */
 export interface CopyReport {
   readonly locale: string;

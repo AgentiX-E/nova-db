@@ -195,6 +195,41 @@ test('workbench HTTP gateway serves capabilities, charts, data refs, views, adap
     const dataResults = asRecord(assertEnvelope(data).results);
     assert.equal(dataResults.rowCount, 3);
     assert.deepEqual(dataResults.columns, ['region', 'revenue']);
+    const sortedData = await call(
+      ts.base,
+      'GET',
+      `/workbench/data/${encodeURIComponent(queryRef)}?sort=revenue&order=desc`,
+    );
+    assert.equal(sortedData.status, 200);
+    const sortedResults = asRecord(assertEnvelope(sortedData).results);
+    assert.deepEqual(sortedResults.sort, { column: 'revenue', order: 'desc' });
+    assert.deepEqual(
+      (sortedResults.rows as Record<string, unknown>[]).map((row) => row.region),
+      ['East', 'West', 'North'],
+    );
+    const ascData = await call(ts.base, 'GET', `/workbench/data/${encodeURIComponent(queryRef)}?sort=region`);
+    assert.equal(ascData.status, 200);
+    assert.deepEqual(asRecord(assertEnvelope(ascData).results).sort, { column: 'region', order: 'asc' });
+    assertProblem(
+      await call(ts.base, 'GET', `/workbench/data/${encodeURIComponent(queryRef)}?order=asc`),
+      409,
+      'E_DATA_SORT_MALFORMED',
+    );
+    assertProblem(
+      await call(ts.base, 'GET', `/workbench/data/${encodeURIComponent(queryRef)}?sort=`),
+      409,
+      'E_DATA_SORT_MALFORMED',
+    );
+    assertProblem(
+      await call(ts.base, 'GET', `/workbench/data/${encodeURIComponent(queryRef)}?sort=revenue&order=up`),
+      409,
+      'E_DATA_SORT_MALFORMED',
+    );
+    assertProblem(
+      await call(ts.base, 'GET', `/workbench/data/${encodeURIComponent(queryRef)}?sort=missing`),
+      409,
+      'E_DATA_SORT_UNKNOWN_COLUMN',
+    );
     assertProblem(await call(ts.base, 'GET', '/workbench/data/query:missing'), 404, 'E_NOT_FOUND');
     assertProblem(await call(ts.base, 'GET', `/workbench/data/${encodeURIComponent(queryRef)}?x=1`), 400, 'E_VALIDATION_FAILED');
 

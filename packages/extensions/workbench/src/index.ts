@@ -14,6 +14,7 @@ export * from './redact.ts';
 export * from './registry.ts';
 export * from './register.ts';
 export * from './service.ts';
+export * from './sort.ts';
 export * from './state.ts';
 export * from './transport.ts';
 export * from './ui.ts';
