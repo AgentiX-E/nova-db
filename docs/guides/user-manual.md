@@ -1025,9 +1025,32 @@ duplicate one-side signatures, one-to-one duplicate matches and group result-lab
 collisions are rejected with `400 bad_data`. Instant selectors use Prometheus'
 five-minute lookback with the latest matching sample; range selectors are left-open and
 right-closed; rate/increase/delta follow Prometheus counter-reset and boundary
-extrapolation rules. Subqueries, string literals and string functions (including
-`label_replace` and `label_join`), negative `offset`, an `@` modifier placed before a
-range selector, and `@` in `match[]` selectors are rejected with `400 bad_data`.
+extrapolation rules.
+
+Subqueries use `expr[range:step]` (for example `max_over_time(rate(job:requests[5m])[30m:1m])`);
+the step defaults to 60 seconds when omitted, the inner expression is evaluated on a
+grid aligned to step multiples independently of the outer evaluation time, and at most
+11,000 subquery points are evaluated per query. `offset` and `@ 1700000000` /
+`@ start()` / `@ end()` may follow the subquery in either order; `start()`/`end()` still
+resolve to the query-range bounds or the instant evaluation time. The inner expression
+must produce an instant vector, and its grid timestamps become the sample timestamps of
+the resulting matrix passed to range functions. String literals are accepted only as
+arguments to `label_replace(v, dst, replacement, src, regex)` and
+`label_join(v, dst, separator, src...)`. `label_replace` compiles the regex anchored to
+the full source label value (`(?P<name>...)` is accepted as `(?<name>...)`) and expands
+`$1`, `${1}`, `$name`, `${name}`, `$0` and `$$` in `replacement`; `label_join` joins the
+listed source labels with `separator`, treating missing labels as empty strings. Both
+functions keep the metric name unless `__name__` is the destination, delete the
+destination label when the resulting value is empty, and reject queries whose output
+would contain duplicate label sets (`vector cannot contain metrics with the same
+labelset`). Label names in these functions use the classic subset
+`[a-zA-Z_][a-zA-Z0-9_]*`; argument counts, string argument types, destination/source
+label names and regex syntax are validated when the query is parsed (label_replace regex
+length is capped at 256 characters), while scalar/matrix operands and duplicate result
+label sets are rejected during evaluation. All of these failures return `400 bad_data`.
+Negative `offset`, an `@` modifier placed before a range selector, a string literal outside a
+string-function argument, and `@` or non-selector expressions in `match[]` selectors are
+rejected with `400 bad_data`.
 Attributes from OTLP or Prometheus ingestion become labels (strings, finite numbers and
 booleans are stringified); malformed `obs_metrics` rows are skipped.
 

@@ -416,6 +416,84 @@ test('query API exposes @ modifiers, set operators and vector matching end to en
   );
 });
 
+test('query API exposes subqueries and label functions end to end', () => {
+  const counted = queryResult(request(QUERY, [['query', 'count_over_time(up[20s:5s])']]));
+  assert.equal(counted.resultType, 'vector');
+  assert.deepEqual(counted.result, [
+    { metric: { job: 'api' }, value: [1_700_000_020, '4'] },
+    { metric: { job: 'db' }, value: [1_700_000_020, '4'] },
+  ]);
+
+  const subqueryMatrix = queryResult(request(QUERY, [['query', 'up[20s:5s]']]));
+  assert.equal(subqueryMatrix.resultType, 'matrix');
+  assert.deepEqual(subqueryMatrix.result, [
+    {
+      metric: { __name__: 'up', job: 'api' },
+      values: [
+        [1_700_000_005, '1'],
+        [1_700_000_010, '1'],
+        [1_700_000_015, '1'],
+        [1_700_000_020, '1'],
+      ],
+    },
+    {
+      metric: { __name__: 'up', job: 'db' },
+      values: [
+        [1_700_000_005, '0'],
+        [1_700_000_010, '0'],
+        [1_700_000_015, '0'],
+        [1_700_000_020, '0'],
+      ],
+    },
+  ]);
+
+  const replaced = queryResult(
+    request(QUERY, [['query', 'label_replace(up, "host", "$1", "job", "(.*)")']]),
+  );
+  assert.deepEqual(replaced.result, [
+    { metric: { __name__: 'up', host: 'api', job: 'api' }, value: [1_700_000_020, '1'] },
+    { metric: { __name__: 'up', host: 'db', job: 'db' }, value: [1_700_000_020, '0'] },
+  ]);
+
+  const joined = queryResult(request(QUERY, [['query', 'label_join(up, "id", "-", "job", "missing")']]));
+  assert.deepEqual(joined.result, [
+    { metric: { __name__: 'up', id: 'api-', job: 'api' }, value: [1_700_000_020, '1'] },
+    { metric: { __name__: 'up', id: 'db-', job: 'db' }, value: [1_700_000_020, '0'] },
+  ]);
+
+  const ranged = queryResult(
+    request(RANGE, [
+      ['query', 'max_over_time(http_requests_total[20s:10s])'],
+      ['start', '1700000000'],
+      ['end', '1700000020'],
+      ['step', '10s'],
+    ]),
+  );
+  assert.deepEqual(ranged.result, [
+    {
+      metric: { job: 'api', method: 'GET' },
+      values: [
+        [1_700_000_000, '10'],
+        [1_700_000_010, '10'],
+        [1_700_000_020, '30'],
+      ],
+    },
+  ]);
+
+  expectBad(
+    request(QUERY, [['query', 'label_replace(up, "host", "$1", "job", "(")']]),
+    /invalid regular expression in label_replace/,
+  );
+  expectBad(
+    request(QUERY, [['query', '(1)[20s:5s]']]),
+    /subquery is only allowed on instant vector, got scalar instead/,
+  );
+  expectBad(
+    request(QUERY, [['query', 'label_replace(up, "job", "x", "job", ".*")']]),
+    /same labelset/,
+  );
+});
+
 test('unexpected failures from the row loader are rethrown unchanged', () => {
   const url = new URL('http://localhost/api/v1/query?query=up');
   assert.throws(

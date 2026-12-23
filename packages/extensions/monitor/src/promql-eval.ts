@@ -1,9 +1,11 @@
 import {
   PROMQL_LOOKBACK_MS,
+  PROMQL_MAX_RANGE_POINTS,
   badPromql,
   selectorMatches,
   type PromqlAggregateExpr,
   type PromqlAggregateOp,
+  type PromqlAtModifier,
   type PromqlBinaryExpr,
   type PromqlBinaryOp,
   type PromqlCallExpr,
@@ -12,10 +14,14 @@ import {
   type PromqlFunction,
   type PromqlGroupModifier,
   type PromqlGrouping,
+  type PromqlLabelFunction,
+  type PromqlLabelJoinExpr,
+  type PromqlLabelReplaceExpr,
   type PromqlMatchingMode,
   type PromqlSelectorExpr,
   type PromqlSetExpr,
   type PromqlSetMatching,
+  type PromqlSubqueryExpr,
   type PromqlUnaryExpr,
   type PromqlVectorMatching,
 } from './promql.ts';
@@ -140,15 +146,15 @@ export function compareText(a: string, b: string): number {
   return 0;
 }
 
-function selectorAnchorMs(
-  expr: PromqlSelectorExpr,
+function atAnchorMs(
+  at: PromqlAtModifier | null,
   evalTimeMs: number,
   bounds: PromqlQueryBounds,
 ): number {
-  if (expr.at === null) return evalTimeMs;
-  switch (expr.at.kind) {
+  if (at === null) return evalTimeMs;
+  switch (at.kind) {
     case 'timestamp':
-      return expr.at.timestampMs;
+      return at.timestampMs;
     case 'start':
       return bounds.startMs;
     case 'end':
@@ -162,7 +168,7 @@ function evalSelector(
   evalTimeMs: number,
   bounds: PromqlQueryBounds,
 ): PromqlValue {
-  const anchorMs = selectorAnchorMs(expr, evalTimeMs, bounds);
+  const anchorMs = atAnchorMs(expr.at, evalTimeMs, bounds);
   if (expr.rangeMs !== null) {
     const endMs = anchorMs - expr.offsetMs;
     const startMs = endMs - expr.rangeMs;
@@ -504,6 +510,175 @@ function evalSet(
   return { kind: 'vector', samples: sortInstantSamples(merged) };
 }
 
+function evalSubquery(
+  expr: PromqlSubqueryExpr,
+  series: readonly PromqlSeries[],
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): PromqlValue {
+  const anchorMs = atAnchorMs(expr.at, evalTimeMs, bounds) - expr.offsetMs;
+  const rangeStartMs = anchorMs - expr.rangeMs;
+  let firstMs = Math.trunc(rangeStartMs / expr.stepMs) * expr.stepMs;
+  if (firstMs <= rangeStartMs) firstMs += expr.stepMs;
+  const points = firstMs > anchorMs ? 0 : Math.floor((anchorMs - firstMs) / expr.stepMs) + 1;
+  if (points > PROMQL_MAX_RANGE_POINTS) {
+    throw badPromql(`subquery exceeds ${PROMQL_MAX_RANGE_POINTS} evaluation steps`);
+  }
+  const buckets = new Map<string, { labels: PromqlLabels; samples: PromqlSample[] }>();
+  for (let index = 0; index < points; index += 1) {
+    const timestampMs = firstMs + index * expr.stepMs;
+    const value = evaluateExpr(expr.expr, series, timestampMs, bounds);
+    if (value.kind === 'scalar') {
+      throw badPromql('subquery is only allowed on instant vector, got scalar instead');
+    }
+    if (value.kind === 'matrix') {
+      throw badPromql('subquery is only allowed on instant vector, got matrix instead');
+    }
+    for (const sample of value.samples) {
+      const key = labelsKey(sample.labels);
+      let bucket = buckets.get(key);
+      if (bucket === undefined) {
+        bucket = { labels: sample.labels, samples: [] };
+        buckets.set(key, bucket);
+      }
+      bucket.samples.push({ timestampMs, value: sample.value });
+    }
+  }
+  const out = [...buckets.values()].sort((left, right) =>
+    compareText(labelsKey(left.labels), labelsKey(right.labels)),
+  );
+  return { kind: 'matrix', series: out, windowMs: expr.rangeMs, endMs: anchorMs };
+}
+
+function requireLabelFunctionVector(
+  value: PromqlValue,
+  name: PromqlLabelFunction,
+): readonly PromqlInstantSample[] {
+  if (value.kind === 'vector') return value.samples;
+  const got = value.kind === 'scalar' ? 'scalar' : 'matrix';
+  throw badPromql(`expected type instant vector in call to function "${name}", got ${got}`);
+}
+
+function finishLabelFunction(samples: readonly PromqlInstantSample[]): PromqlValue {
+  const seen = new Set<string>();
+  for (const sample of samples) {
+    const key = labelsKey(sample.labels);
+    if (seen.has(key)) {
+      throw badPromql('vector cannot contain metrics with the same labelset');
+    }
+    seen.add(key);
+  }
+  return { kind: 'vector', samples: sortInstantSamples(samples) };
+}
+
+function isReplacementNameChar(ch: string): boolean {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch === '_';
+}
+
+function expandLabelReplacement(replacement: string, match: RegExpExecArray): string {
+  let out = '';
+  let index = 0;
+  while (index < replacement.length) {
+    const ch = replacement[index]!;
+    if (ch !== '$') {
+      out += ch;
+      index += 1;
+      continue;
+    }
+    if (replacement[index + 1] === '$') {
+      out += '$';
+      index += 2;
+      continue;
+    }
+    let cursor = index + 1;
+    let braced = false;
+    if (replacement[cursor] === '{') {
+      braced = true;
+      cursor += 1;
+    }
+    let name = '';
+    while (cursor < replacement.length && isReplacementNameChar(replacement[cursor]!)) {
+      name += replacement[cursor];
+      cursor += 1;
+    }
+    if (braced) {
+      if (replacement[cursor] !== '}' || name.length === 0) {
+        out += '$';
+        index += 1;
+        continue;
+      }
+      cursor += 1;
+    }
+    if (name.length === 0) {
+      out += '$';
+      index += 1;
+      continue;
+    }
+    let value: string | undefined;
+    if (/^\d+$/.test(name)) {
+      const capture = Number(name);
+      if (capture < match.length) value = match[capture];
+    } else {
+      value = match.groups?.[name];
+    }
+    out += value ?? '';
+    index = cursor;
+  }
+  return out;
+}
+
+function evalLabelReplace(
+  expr: PromqlLabelReplaceExpr,
+  series: readonly PromqlSeries[],
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): PromqlValue {
+  const samples = requireLabelFunctionVector(
+    evaluateExpr(expr.metric, series, evalTimeMs, bounds),
+    'label_replace',
+  );
+  const out: PromqlInstantSample[] = [];
+  for (const sample of samples) {
+    const raw = sample.labels[expr.src] ?? '';
+    const match = expr.regex.exec(raw);
+    if (match === null) {
+      out.push({ labels: sample.labels, value: sample.value });
+      continue;
+    }
+    const labels: Record<string, string> = { ...sample.labels };
+    const expanded = expandLabelReplacement(expr.replacement, match);
+    if (expanded.length > 0) labels[expr.dst] = expanded;
+    else delete labels[expr.dst];
+    out.push({ labels: sortLabels(labels), value: sample.value });
+  }
+  return finishLabelFunction(out);
+}
+
+function evalLabelJoin(
+  expr: PromqlLabelJoinExpr,
+  series: readonly PromqlSeries[],
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): PromqlValue {
+  const samples = requireLabelFunctionVector(
+    evaluateExpr(expr.metric, series, evalTimeMs, bounds),
+    'label_join',
+  );
+  const out: PromqlInstantSample[] = [];
+  for (const sample of samples) {
+    let joined = '';
+    for (let index = 0; index < expr.srcLabels.length; index += 1) {
+      if (index > 0) joined += expr.separator;
+      joined += sample.labels[expr.srcLabels[index]!] ?? '';
+    }
+    const labels: Record<string, string> = { ...sample.labels };
+    if (joined.length > 0) labels[expr.dst] = joined;
+    else delete labels[expr.dst];
+    out.push({ labels: sortLabels(labels), value: sample.value });
+  }
+  return finishLabelFunction(out);
+}
+
 function extrapolatedRate(
   samples: readonly PromqlSample[],
   windowMs: number,
@@ -708,6 +883,12 @@ function evaluateExpr(
       return evalCall(expr, series, evalTimeMs, bounds);
     case 'aggregate':
       return evalAggregate(expr, series, evalTimeMs, bounds);
+    case 'subquery':
+      return evalSubquery(expr, series, evalTimeMs, bounds);
+    case 'label_replace':
+      return evalLabelReplace(expr, series, evalTimeMs, bounds);
+    case 'label_join':
+      return evalLabelJoin(expr, series, evalTimeMs, bounds);
   }
 }
 

@@ -719,9 +719,9 @@ node HTTP composition root only when their capability switch is enabled:
   `X-Prometheus-Remote-Write-Exemplars-Written: 0` and `Accept-Encoding: snappy`; Remote-Write
   1.0 keeps its prior headers and error mappings. Honest limits: framed Snappy stays rejected
   (the specification mandates block format), native histograms, exemplars and metadata have
-  no storage, no subqueries or string functions in the PromQL subset, no TSBS throughput
-  numbers yet, classic metric/label regexes, and one JSON row per sample in `obs_metrics`
-  scanned per query. D-N10d extends `promql.ts`, `promql-eval.ts` and `query.ts` with set
+  no storage, no string functions beyond `label_replace`/`label_join` or trigonometric and
+  bitwise operators in the PromQL subset, no TSBS throughput numbers yet, classic
+  metric/label regexes, and one JSON row per sample in `obs_metrics` scanned per query. D-N10d extends `promql.ts`, `promql-eval.ts` and `query.ts` with set
   operators (`and`, `or`, `unless` with `on`/`ignoring`; `and`/`unless` bind tighter than
   `or`), vector matching modifiers (`on`/`ignoring` on arithmetic and comparisons,
   `group_left`/`group_right` with optional include lists), the selector `@ <seconds>` /
@@ -733,7 +733,18 @@ node HTTP composition root only when their capability switch is enabled:
   `group_right` keeps the right-side name; include labels come from the one side;
   duplicate one-side signatures, one-to-one duplicate matches and group result-label
   collisions are named errors. The label, duplicate and `@`/`Inf`/`NaN` cases were
-  differential-tested against Prometheus 3.17.0.
+  differential-tested against Prometheus 3.17.0. D-N10e adds subqueries and string
+  functions: `expr[range:step]` (default 60-second step) evaluates its inner expression on
+  a grid aligned to step multiples independently of the outer evaluation time, bounded to
+  11,000 points, with optional `offset` and `@` modifiers after the subquery; its result
+  feeds range functions such as `rate` and `*_over_time` with grid timestamps as sample
+  times. `label_replace(v, dst, replacement, src, regex)` applies a fully anchored regex
+  with `$n`/`${n}`/`$name`/`${name}`/`$$` expansion and `label_join(v, dst, separator,
+  src...)` joins source labels (missing labels become empty strings); both preserve the
+  metric name, delete the destination label when the result is empty, reject duplicate
+  result label sets, and validate classic label names, argument counts/types and regexes
+  (`(?P<name>...)` is accepted as an alias of `(?<name>...)`). Subquery operand type
+  errors and function type errors surface at evaluation time as `400 bad_data`.
 - **AWS (`packages/extensions/aws`, `@agentix-e/novadb-extension-aws`).** Exposes
   `GET`/`POST /admin/aws/credentials` over a closed provider chain (`default`, `env`, `ini`,
   `instance-metadata`, `token-file`) with expiry bounds, refuses embedded access keys or

@@ -456,7 +456,7 @@ test('parser rejects malformed matching modifiers, set grouping and @ clauses', 
   parseBad('time_series @ start(1)', /expected "\)"/);
   parseBad('time_series @ infinity', /@ modifier requires/);
   parseBad('time_series @ +1', /@ modifier requires/);
-  parseBad('time_series @ 1700000010[10s]', /unexpected token "\["/);
+  parseBad('time_series @ 1700000010[10s]', /no @ modifiers allowed before range/);
   parseBad('time_series offset 1m offset 2m', /offset modifier may not be set multiple times/);
   parseBad('time_series @ 1700000010 offset -1m', /negative offsets are not supported/);
 });

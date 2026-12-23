@@ -30,6 +30,13 @@ export const PROMQL_AGGREGATIONS = ['sum', 'avg', 'min', 'max', 'count'] as cons
 
 export type PromqlAggregateOp = (typeof PROMQL_AGGREGATIONS)[number];
 
+export const PROMQL_LABEL_FUNCTIONS = ['label_replace', 'label_join'] as const;
+
+export type PromqlLabelFunction = (typeof PROMQL_LABEL_FUNCTIONS)[number];
+
+/** Default subquery resolution when the `[range:step]` step is omitted. */
+export const PROMQL_DEFAULT_SUBQUERY_STEP_MS = 60_000;
+
 export type PromqlMatchOp = '=' | '!=' | '=~' | '!~';
 
 export type PromqlMatcher =
@@ -119,6 +126,32 @@ export interface PromqlAggregateExpr {
   readonly grouping: PromqlGrouping | null;
 }
 
+export interface PromqlSubqueryExpr {
+  readonly kind: 'subquery';
+  readonly expr: PromqlExpr;
+  readonly rangeMs: number;
+  readonly stepMs: number;
+  readonly offsetMs: number;
+  readonly at: PromqlAtModifier | null;
+}
+
+export interface PromqlLabelReplaceExpr {
+  readonly kind: 'label_replace';
+  readonly metric: PromqlExpr;
+  readonly dst: string;
+  readonly replacement: string;
+  readonly src: string;
+  readonly regex: RegExp;
+}
+
+export interface PromqlLabelJoinExpr {
+  readonly kind: 'label_join';
+  readonly metric: PromqlExpr;
+  readonly dst: string;
+  readonly separator: string;
+  readonly srcLabels: readonly string[];
+}
+
 export type PromqlExpr =
   | PromqlNumberExpr
   | PromqlSelectorExpr
@@ -126,7 +159,10 @@ export type PromqlExpr =
   | PromqlBinaryExpr
   | PromqlSetExpr
   | PromqlCallExpr
-  | PromqlAggregateExpr;
+  | PromqlAggregateExpr
+  | PromqlSubqueryExpr
+  | PromqlLabelReplaceExpr
+  | PromqlLabelJoinExpr;
 
 /** Largest millisecond timestamp representable as a signed 64-bit integer. */
 const PROMQL_MAX_TIMESTAMP_MS = 9_223_372_036_854_775_807;
@@ -223,10 +259,36 @@ const ONE_CHAR_OPS = new Set([
   ']',
   ',',
   '@',
+  ':',
 ]);
 const COMPARISON_OPS = new Set<string>(['==', '!=', '<', '<=', '>', '>=']);
 const SET_OPERATORS = new Set<string>(['and', 'or', 'unless']);
 const MATCH_OPS = new Set<string>(['=', '!=', '=~', '!~']);
+
+type LabelArgument =
+  | { readonly kind: 'string'; readonly value: string; readonly pos: number }
+  | { readonly kind: 'expr'; readonly expr: PromqlExpr };
+
+function describeLabelArgumentType(arg: LabelArgument): string {
+  if (arg.kind === 'string') return 'string';
+  if (arg.expr.kind === 'number') return 'scalar';
+  if (arg.expr.kind === 'selector' && arg.expr.rangeMs !== null) return 'range vector';
+  return 'instant vector';
+}
+
+function compileLabelRegex(pattern: string): RegExp {
+  if (pattern.length > PROMQL_MAX_REGEX_LENGTH) {
+    throw badPromql(
+      `regular expression in label_replace() exceeds ${PROMQL_MAX_REGEX_LENGTH} characters`,
+    );
+  }
+  const translated = pattern.replaceAll('(?P<', '(?<');
+  try {
+    return new RegExp(`^(?:${translated})$`, 's');
+  } catch {
+    throw badPromql(`invalid regular expression in label_replace(): ${pattern}`);
+  }
+}
 
 type TokenKind = 'number' | 'duration' | 'ident' | 'string' | 'op' | 'eof';
 
@@ -338,6 +400,14 @@ function tokenize(input: string): readonly Token[] {
       tokens.push({ kind: 'number', text: number.text, pos });
       pos = number.end;
       continue;
+    }
+    if (ch === ':') {
+      const previous = tokens[tokens.length - 1];
+      if (previous !== undefined && (previous.kind === 'duration' || previous.kind === 'number')) {
+        tokens.push({ kind: 'op', text: ':', pos });
+        pos += 1;
+        continue;
+      }
     }
     if (isIdentStart(ch)) {
       let end = pos + 1;
@@ -570,13 +640,75 @@ class Parser {
   }
 
   #parsePow(): PromqlExpr {
-    const base = this.#parsePrimary();
+    const base = this.#parsePostfix();
     const token = this.#peek();
     if (token.kind !== 'op' || token.text !== '^') return base;
     this.#next();
     const matching = this.#parseBinaryModifiers();
     const exponent = this.#parseUnary();
     return { kind: 'binary', op: '^', lhs: base, rhs: exponent, bool: false, matching };
+  }
+
+  #parsePostfix(): PromqlExpr {
+    let expr = this.#parsePrimary();
+    while (this.#isOp('[')) {
+      const afterDuration = this.#peek(2);
+      if (!(afterDuration.kind === 'op' && afterDuration.text === ':')) {
+        if (expr.kind === 'selector') {
+          if (expr.at !== null) throw badPromql('no @ modifiers allowed before range');
+          if (expr.offsetMs !== 0) throw badPromql('no offset modifiers allowed before range');
+        }
+        throw badPromql('ranges only allowed for vector selectors');
+      }
+      expr = this.#parseSubquery(expr);
+    }
+    return expr;
+  }
+
+  #parseSubquery(inner: PromqlExpr): PromqlSubqueryExpr {
+    this.#expectOp('[');
+    const rangeToken = this.#next();
+    if (rangeToken.kind !== 'duration') {
+      throw badPromql(`subquery range requires a duration at position ${rangeToken.pos}`);
+    }
+    const rangeMs = parsePromqlDuration(rangeToken.text);
+    if (rangeMs <= 0) throw badPromql('subquery range must be greater than zero');
+    this.#expectOp(':');
+    let stepMs = PROMQL_DEFAULT_SUBQUERY_STEP_MS;
+    if (!this.#isOp(']')) {
+      const stepToken = this.#next();
+      if (stepToken.kind !== 'duration') {
+        throw badPromql(`subquery step requires a duration at position ${stepToken.pos}`);
+      }
+      stepMs = parsePromqlDuration(stepToken.text);
+      if (stepMs <= 0) throw badPromql('subquery step must be greater than zero');
+    }
+    this.#expectOp(']');
+    let offsetMs = 0;
+    let offsetSet = false;
+    let at: PromqlAtModifier | null = null;
+    for (;;) {
+      if (this.#isIdent('offset')) {
+        if (offsetSet) throw badPromql('offset modifier may not be set multiple times');
+        this.#next();
+        if (this.#isOp('-')) throw badPromql('negative offsets are not supported');
+        const duration = this.#next();
+        if (duration.kind !== 'duration') {
+          throw badPromql(`offset requires a duration at position ${duration.pos}`);
+        }
+        offsetMs = parsePromqlDuration(duration.text);
+        offsetSet = true;
+        continue;
+      }
+      if (this.#isOp('@')) {
+        if (at !== null) throw badPromql('@ modifier may not be set multiple times');
+        this.#next();
+        at = this.#parseAtModifier();
+        continue;
+      }
+      break;
+    }
+    return { kind: 'subquery', expr: inner, rangeMs, stepMs, offsetMs, at };
   }
 
   #parsePrimary(): PromqlExpr {
@@ -627,6 +759,9 @@ class Parser {
     if ((PROMQL_AGGREGATIONS as readonly string[]).includes(name)) {
       return this.#parseAggregate(name as PromqlAggregateOp);
     }
+    if ((PROMQL_LABEL_FUNCTIONS as readonly string[]).includes(name)) {
+      return this.#parseLabelFunction(name as PromqlLabelFunction);
+    }
     if (!(PROMQL_FUNCTIONS as readonly string[]).includes(name)) {
       throw badPromql(`function "${name}" is not supported`);
     }
@@ -640,6 +775,88 @@ class Parser {
     }
     this.#expectOp(')');
     return { kind: 'call', func: name as PromqlFunction, arg };
+  }
+
+  #parseLabelFunction(name: PromqlLabelFunction): PromqlExpr {
+    this.#expectOp('(');
+    const args: LabelArgument[] = [];
+    const isClosing = (): boolean => this.#peek().kind === 'op' && this.#peek().text === ')';
+    if (!isClosing()) {
+      for (;;) {
+        const token = this.#peek();
+        if (token.kind === 'string') {
+          this.#next();
+          args.push({ kind: 'string', value: token.text, pos: token.pos });
+        } else {
+          args.push({ kind: 'expr', expr: this.#parseComparison() });
+        }
+        if (this.#isOp(',')) {
+          this.#next();
+          continue;
+        }
+        break;
+      }
+    }
+    this.#expectOp(')');
+    if (name === 'label_replace') {
+      if (args.length !== 5) {
+        throw badPromql(`expected 5 argument(s) in call to "label_replace", got ${args.length}`);
+      }
+      const metric = this.#labelMetricArgument(args[0]!, name);
+      const dst = this.#stringArgument(args[1]!, name);
+      const replacement = this.#stringArgument(args[2]!, name);
+      const src = this.#stringArgument(args[3]!, name);
+      const pattern = this.#stringArgument(args[4]!, name);
+      if (!LABEL_NAME.test(dst)) {
+        throw badPromql(`invalid destination label name in label_replace(): ${dst}`);
+      }
+      return {
+        kind: 'label_replace',
+        metric,
+        dst,
+        replacement,
+        src,
+        regex: compileLabelRegex(pattern),
+      };
+    }
+    if (args.length < 3) {
+      throw badPromql(`expected at least 3 argument(s) in call to "label_join", got ${args.length}`);
+    }
+    const metric = this.#labelMetricArgument(args[0]!, name);
+    const dst = this.#stringArgument(args[1]!, name);
+    const separator = this.#stringArgument(args[2]!, name);
+    if (!LABEL_NAME.test(dst)) {
+      throw badPromql(`invalid destination label name in label_join(): ${dst}`);
+    }
+    const srcLabels: string[] = [];
+    for (let index = 3; index < args.length; index += 1) {
+      const label = this.#stringArgument(args[index]!, name);
+      if (!LABEL_NAME.test(label)) {
+        throw badPromql(`invalid source label name in label_join(): ${label}`);
+      }
+      srcLabels.push(label);
+    }
+    return { kind: 'label_join', metric, dst, separator, srcLabels };
+  }
+
+  #labelMetricArgument(arg: LabelArgument, name: PromqlLabelFunction): PromqlExpr {
+    if (arg.kind !== 'expr') {
+      throw badPromql(
+        `expected type instant vector in call to function "${name}", got ${describeLabelArgumentType(arg)}`,
+      );
+    }
+    const typeName = describeLabelArgumentType(arg);
+    if (typeName !== 'instant vector') {
+      throw badPromql(`expected type instant vector in call to function "${name}", got ${typeName}`);
+    }
+    return arg.expr;
+  }
+
+  #stringArgument(arg: LabelArgument, name: PromqlLabelFunction): string {
+    if (arg.kind === 'string') return arg.value;
+    throw badPromql(
+      `expected type string in call to function "${name}", got ${describeLabelArgumentType(arg)}`,
+    );
   }
 
   #parseAggregate(op: PromqlAggregateOp): PromqlExpr {
@@ -735,7 +952,9 @@ class Parser {
       throw badPromql('vector selector must contain at least one non-empty matcher');
     }
     let rangeMs: number | null = null;
-    if (this.#peek().kind === 'op' && this.#peek().text === '[') {
+    const afterOpen = this.#peek(2);
+    const startsSubquery = afterOpen.kind === 'op' && afterOpen.text === ':';
+    if (this.#isOp('[') && !startsSubquery) {
       this.#next();
       const duration = this.#next();
       if (duration.kind !== 'duration') {

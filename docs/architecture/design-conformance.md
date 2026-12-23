@@ -2545,6 +2545,50 @@ document faces over committed ontology records, with an `ontology` startup block
   surface at evaluation time rather than parse time; each query still scans all
   `obs_metrics` rows.
 
+## D-N10e corrections (Monitor PromQL subqueries and string functions)
+
+- **Gap.** The D-N10d subset rejected subqueries and string literals/string functions, so
+  production expressions such as `max_over_time(rate(x[5m])[1h:1m])` and
+  `label_replace(up, "host", "$1", "instance", "(.*):.*")` failed with
+  `E_MONITOR_BAD_PROMQL`.
+- **Implementation.** `promql.ts` adds `PromqlSubqueryExpr`, `PROMQL_DEFAULT_SUBQUERY_STEP_MS`
+  (60,000 ms) and the `PROMQL_LABEL_FUNCTIONS` catalogue, parses `expr[range:step]` as a
+  postfix on any expression after `#parsePrimary` (selectors skip their own range parse
+  when the bracket is followed by a duration and a colon), parses subquery `offset`/`@`
+  modifiers in either order with duplicate and negative-offset diagnostics, and parses
+  string arguments directly inside `label_replace`/`label_join` calls. It validates
+  argument counts, string argument types, classic destination/source label names and
+  label_replace regexes (anchored, dotall, `(?P<` translated to `(?<`, 256-character cap)
+  at parse time. `promql-eval.ts` adds `atAnchorMs` shared by selectors and subqueries,
+  `evalSubquery` (aligned grid, 11,000-point cap, scalar/matrix operand diagnostics,
+  per-label buckets with grid timestamps), `evalLabelReplace` with Go-style replacement
+  expansion (`$n`, `${n}`, `$name`, `${name}`, `$$`), `evalLabelJoin`, and label-set
+  uniqueness enforcement. Label functions keep the metric name, delete an empty
+  destination label, and reject duplicate result label sets.
+- **Evidence.** `packages/extensions/monitor/test/promql-subquery-labels.test.ts` adds 10
+  tests and `promql-query.test.ts` adds an end-to-end endpoint test; expectations and
+  error messages were verified by differential queries against a real Prometheus 3.17.0
+  binary (`prometheus-3.17.0.linux-amd64`, revision `09044a3c117f4690a75518ae0ef591a9c7181939`,
+  2026-12-23) loaded with the same OpenMetrics fixture. Subquery checks cover independent
+  grid alignment, default step, empty grids, multiple series and parentheses, `@`/`offset`
+  combinations, `@ start()`/`@ end()` range bounds, `rate` feeding and malformed inputs;
+  label-function checks cover anchored matching, missing source labels, empty deletion,
+  `__name__` rewriting, all replacement template forms, collisions, argument validation
+  and composition with aggregates and subqueries. Coverage gate result: 774 real tests,
+  134 source files at or above 95 percent in all four dimensions with 112 at 100 percent
+  (`promql.ts`, `promql-eval.ts` and `query.ts` all 100 percent in every dimension),
+  lint clean across 278 modules, layout gate 11 documented packages with 0 deviations,
+  documentation gate passing; cost CNY 0.
+- **Honest remaining.** String literals outside string-function arguments, other string
+  functions (`label_join`/`label_replace` are the only ones), trigonometric and bitwise
+  operators, and negative `offset` remain unsupported; label-function validation and
+  regex compile happen at parse time and runtime failures return `400 bad_data` rather than
+  Prometheus's `422 execution`; label names stay in the classic subset (Prometheus 3 UTF-8
+  label names are rejected); regex syntax is ECMAScript with `(?P<name>...)` aliasing and a
+  256-character cap rather than Go RE2; subqueries are capped at 11,000 evaluation points;
+  scalar/matrix subquery operand errors surface at evaluation time; each query still scans
+  all `obs_metrics` rows.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

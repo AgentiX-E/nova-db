@@ -207,7 +207,7 @@ test('parser rejects malformed input with named PromQL errors', () => {
   expectBad('m[bad]', /range selector requires a duration/);
   expectBad('m offset -1m', /negative offsets are not supported/);
   expectBad('m offset x', /offset requires a duration/);
-  expectBad('m[5m:1m]', /expected "\]"/);
+  expectBad('m[5m:1m', /expected "\]"/);
   expectBad('1 + bool 2', /only valid on comparison operators/);
   expectBad('m{a=`raw}', /unterminated string/);
   expectBad('.', /unexpected character "\."/);
