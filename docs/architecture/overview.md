@@ -763,6 +763,20 @@ node HTTP composition root only when their capability switch is enabled:
   preserved). Values, label sets and errors were checked against a real Prometheus
   3.17.0 binary over the same OpenMetrics fixture (74 differential queries, zero
   mismatches); `formatPromqlValue` now renders `-0`.
+  D-N10g adds 13 more functions: range-vector `stddev_over_time`,
+  `stdvar_over_time`, `quantile_over_time`, `deriv` and `predict_linear`, and the UTC
+  calendar functions `day_of_month`, `day_of_week`, `day_of_year`,
+  `days_in_month`, `hour`, `minute`, `month` and `year` (an optional instant-vector
+  argument falls back to the evaluation time, and date outputs drop the metric
+  name). Variance and least-squares regression use Kahan-compensated sums;
+  `quantile_over_time` sorts values with Go float ordering (NaN first) and
+  interpolates ranks (`q < 0` yields `-Inf`, `q > 1` yields `+Inf`, NaN yields
+  NaN); `deriv` and `predict_linear` drop series with fewer than two samples and
+  anchor the intercept at the first sample or the evaluation time; the parse-time
+  signatures enforce the scalar/range argument positions of `quantile_over_time`
+  and `predict_linear`. Experimental Prometheus functions stay rejected. Values,
+  label sets and errors were checked against a real Prometheus 3.17.0 binary
+  over the same OpenMetrics fixture (140 differential queries, zero mismatches).
 - **AWS (`packages/extensions/aws`, `@agentix-e/novadb-extension-aws`).** Exposes
   `GET`/`POST /admin/aws/credentials` over a closed provider chain (`default`, `env`, `ini`,
   `instance-metadata`, `token-file`) with expiry bounds, refuses embedded access keys or

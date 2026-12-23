@@ -552,6 +552,59 @@ test('query API exposes math, sort, presence and counter helper functions end to
   );
 });
 
+test('query API exposes statistical, prediction and date functions end to end', () => {
+  const day = queryResult(request(QUERY, [['query', 'day_of_month(vector(1700000000))']]));
+  assert.deepEqual(day.result, [{ metric: {}, value: [1_700_000_020, '14'] }]);
+
+  const year = queryResult(request(QUERY, [['query', 'year(vector(1700000000))']]));
+  assert.deepEqual(year.result, [{ metric: {}, value: [1_700_000_020, '2023'] }]);
+
+  const implicit = queryResult(request(QUERY, [['query', 'day_of_month()']]));
+  assert.deepEqual(implicit.result, [{ metric: {}, value: [1_700_000_020, '14'] }]);
+
+  const stdvar = queryResult(
+    request(QUERY, [['query', 'stdvar_over_time(http_requests_total[1m])']]),
+  );
+  assert.deepEqual(stdvar.result, [
+    { metric: { job: 'api', method: 'GET' }, value: [1_700_000_020, '100'] },
+  ]);
+
+  const stddev = queryResult(
+    request(QUERY, [['query', 'stddev_over_time(http_requests_total[1m])']]),
+  );
+  assert.deepEqual(stddev.result, [
+    { metric: { job: 'api', method: 'GET' }, value: [1_700_000_020, '10'] },
+  ]);
+
+  const quantile = queryResult(
+    request(QUERY, [['query', 'quantile_over_time(0.5, http_requests_total[1m])']]),
+  );
+  assert.deepEqual(quantile.result, [
+    { metric: { job: 'api', method: 'GET' }, value: [1_700_000_020, '20'] },
+  ]);
+
+  const deriv = queryResult(request(QUERY, [['query', 'deriv(http_requests_total[1m])']]));
+  assert.deepEqual(deriv.result, [
+    { metric: { job: 'api', method: 'GET' }, value: [1_700_000_020, '1'] },
+  ]);
+
+  const predict = queryResult(
+    request(QUERY, [['query', 'predict_linear(http_requests_total[1m], 20)']]),
+  );
+  assert.deepEqual(predict.result, [
+    { metric: { job: 'api', method: 'GET' }, value: [1_700_000_020, '50'] },
+  ]);
+
+  expectBad(
+    request(QUERY, [['query', 'deriv(up)']]),
+    /expected type range vector in call to function "deriv", got instant vector/,
+  );
+  expectBad(
+    request(QUERY, [['query', 'day_of_month(1)']]),
+    /expected type instant vector in call to function "day_of_month", got scalar/,
+  );
+});
+
 test('unexpected failures from the row loader are rethrown unchanged', () => {
   const url = new URL('http://localhost/api/v1/query?query=up');
   assert.throws(

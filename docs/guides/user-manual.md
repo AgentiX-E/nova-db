@@ -1071,6 +1071,24 @@ in call to "clamp", got 1` and `expected type instant vector in call to function
 is rejected at parse time. `clamp`, `clamp_min` and `clamp_max` keep Prometheus'
 infinity-over-NaN and signed-zero behaviour, and formatted values render negative
 zero as `-0`.
+
+Range-vector statistics, regression and UTC calendar functions are also
+available (62 functions in total). `stddev_over_time` and `stdvar_over_time`
+return the sample standard deviation and variance over a range vector using
+compensated summation. `quantile_over_time(q, v[range])` computes the phi-quantile
+with linear interpolation between ranks, where `q < 0` yields `-Inf`, `q > 1`
+yields `+Inf` and a NaN `q` yields NaN. `deriv(v[range])` returns the
+least-squares slope per second and `predict_linear(v[range], t)` extrapolates
+from the evaluation time using that slope; both drop series with fewer than two
+samples. `day_of_month`, `day_of_week`, `day_of_year`, `days_in_month`, `hour`,
+`minute`, `month` and `year` read a sample value as Unix seconds in UTC (an
+optional instant-vector argument; omitted, `day_of_month()` uses the evaluation
+time and returns an unlabeled sample), and date outputs drop the metric name.
+Parse-time signatures enforce the scalar and range argument order of
+`quantile_over_time` and `predict_linear`, trailing commas remain rejected, and
+experimental Prometheus functions (`mad_over_time`, `sort_by_label`,
+`double_exponential_smoothing`, `limitk`, `limit_ratio`, `info` and others)
+stay unsupported with named errors.
 Negative `offset`, an `@` modifier placed before a range selector, a string literal outside a
 string-function argument, and `@` or non-selector expressions in `match[]` selectors are
 rejected with `400 bad_data`.

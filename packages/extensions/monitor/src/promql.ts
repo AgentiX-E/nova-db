@@ -28,9 +28,27 @@ export const PROMQL_RANGE_FUNCTIONS = [
   'idelta',
   'present_over_time',
   'absent_over_time',
+  'stddev_over_time',
+  'stdvar_over_time',
+  'quantile_over_time',
+  'deriv',
+  'predict_linear',
 ] as const;
 
 export type PromqlRangeFunction = (typeof PROMQL_RANGE_FUNCTIONS)[number];
+
+export const PROMQL_DATE_FUNCTIONS = [
+  'days_in_month',
+  'day_of_month',
+  'day_of_week',
+  'day_of_year',
+  'hour',
+  'minute',
+  'month',
+  'year',
+] as const;
+
+export type PromqlDateFunction = (typeof PROMQL_DATE_FUNCTIONS)[number];
 
 export const PROMQL_MATH_FUNCTIONS = [
   'abs',
@@ -86,6 +104,7 @@ export const PROMQL_FUNCTIONS = [
   ...PROMQL_SORT_FUNCTIONS,
   ...PROMQL_TIME_FUNCTIONS,
   ...PROMQL_ARGUMENT_FUNCTIONS,
+  ...PROMQL_DATE_FUNCTIONS,
 ] as const;
 
 export type PromqlFunction = (typeof PROMQL_FUNCTIONS)[number];
@@ -371,11 +390,20 @@ function staticType(expr: PromqlExpr): PromqlStaticType {
 }
 
 function functionSignature(func: PromqlFunction): PromqlFunctionSignature {
+  if (func === 'quantile_over_time') {
+    return { params: ['scalar', 'range vector'], minArgs: 2 };
+  }
+  if (func === 'predict_linear') {
+    return { params: ['range vector', 'scalar'], minArgs: 2 };
+  }
   if ((PROMQL_RANGE_FUNCTIONS as readonly string[]).includes(func)) {
     return { params: ['range vector'], minArgs: 1 };
   }
   if ((PROMQL_TIME_FUNCTIONS as readonly string[]).includes(func)) {
     return { params: [], minArgs: 0 };
+  }
+  if ((PROMQL_DATE_FUNCTIONS as readonly string[]).includes(func)) {
+    return { params: ['instant vector'], minArgs: 0 };
   }
   if (func === 'round') return { params: ['instant vector', 'scalar'], minArgs: 1 };
   if (func === 'clamp') return { params: ['instant vector', 'scalar', 'scalar'], minArgs: 3 };

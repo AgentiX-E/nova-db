@@ -2637,6 +2637,52 @@ document faces over committed ontology records, with an `ontology` startup block
   ECMAScript rather than Go RE2; subqueries stay capped at 11,000 evaluation points;
   every query still scans all `obs_metrics` rows.
 
+## D-N10g corrections (Monitor PromQL statistical, prediction and date functions)
+
+- **Gap.** The D-N10f subset rejected common production functions such as
+  `stddev_over_time`, `stdvar_over_time`, `quantile_over_time`, `deriv`,
+  `predict_linear` and the UTC calendar helpers (`day_of_month`, `day_of_week`,
+  `day_of_year`, `days_in_month`, `hour`, `minute`, `month`, `year`), and range-vector
+  signatures other than a single range argument were not representable.
+- **Implementation.** `promql.ts` adds `stddev_over_time`, `stdvar_over_time`,
+  `quantile_over_time`, `deriv` and `predict_linear` to `PROMQL_RANGE_FUNCTIONS`,
+  introduces `PROMQL_DATE_FUNCTIONS` (62 functions total), and extends
+  `functionSignature` with two-argument scalar/range positions for `quantile_over_time`
+  and `predict_linear` plus optional one-argument date signatures. `promql-eval.ts`
+  adds Kahan-compensated `timeVariance` and `linearRegression`, Go-ordered
+  `quantileValue` with rank interpolation, the range cases in `evalRangeFunction`, a
+  multi-argument `evalRangeCall`, the calendar helpers `utcDateFields`/`civilFromDays`/
+  `daysFromCivil` with `DATE_FIELD_SELECTORS`, and `evalDateFunction` (optional
+  argument defaulting to the evaluation time, metric name dropped).
+- **Evidence.** `packages/extensions/monitor/test/promql-stats-dates.test.ts` adds 9
+  tests and `promql-query.test.ts` adds an end-to-end endpoint test (10 new tests);
+  expectations and error messages were verified by 140 differential queries against a
+  real Prometheus 3.17.0 binary (`prometheus-3.17.0.linux-amd64`, revision
+  `09044a3c117f4690a75518ae0ef591a9c7181939`, 2026-12-23) loaded with the same
+  OpenMetrics fixture (zero mismatches). Checks cover every calendar field on epoch,
+  leap-day, new-year, negative and zero timestamps, no-argument and `vector()` forms,
+  variance/stddev and single-sample zeros, quantile ranks including fractional
+  interpolation, negative/over-one/NaN quantiles, duplicate values, signed zeros, NaN
+  ordering and infinities plus constant infinite regression, deriv/predict_linear
+  slopes with negative and zero durations, the parse-time arity/type error matrix,
+  experimental-function rejection and malformed AST diagnostics. Coverage gate result:
+  795 real tests, 134 source files at or above 95 percent in all four dimensions with
+  112 at 100 percent (`promql.ts`, `promql-eval.ts` and `query.ts` all 100 percent in
+  every dimension; monitor has 13 sources all at 100 percent), lint clean across 280
+  modules, layout gate 11 documented packages with 0 deviations, documentation gate
+  passing; cost CNY 0.
+- **Honest remaining.** Experimental Prometheus functions (`mad_over_time`,
+  `sort_by_label`, `double_exponential_smoothing`, `limitk`, `limit_ratio`, `info`,
+  histogram helpers) stay rejected as in Prometheus without the experimental feature
+  flag; string functions beyond `label_replace`/`label_join`, bitwise operators,
+  negative `offset` and native histograms stay unsupported; calendar fields for
+  non-finite sample values follow arithmetic NaN propagation rather than Go's int64
+  conversion; runtime failures return `400 bad_data` rather than `422 execution`;
+  regression and variance match Go Kahan accumulation but transcendental quantile
+  interpolation shares ECMAScript double rounding; label names stay classic, regexes
+  stay ECMAScript, subqueries stay capped at 11,000 points and every query still scans
+  all `obs_metrics` rows.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

@@ -11,6 +11,7 @@ import {
   type PromqlBinaryOp,
   type PromqlCallExpr,
   type PromqlComparisonOp,
+  type PromqlDateFunction,
   type PromqlExpr,
   type PromqlFunction,
   type PromqlGroupModifier,
@@ -810,11 +811,168 @@ function instantDelta(samples: readonly PromqlSample[], isRate: boolean): number
   return isRate ? delta / (intervalMs / 1000) : delta;
 }
 
+function kahanInc(inc: number, sum: number, c: number): readonly [number, number] {
+  const t = sum + inc;
+  let nextC = c;
+  if (Math.abs(t) === Infinity) nextC = 0;
+  else if (Math.abs(sum) >= Math.abs(inc)) nextC += sum - t + inc;
+  else nextC += inc - t + sum;
+  return [t, nextC];
+}
+
+function timeVariance(samples: readonly PromqlSample[]): number {
+  let count = 0;
+  let mean = 0;
+  let cMean = 0;
+  let aux = 0;
+  let cAux = 0;
+  for (const sample of samples) {
+    count += 1;
+    const delta = sample.value - (mean + cMean);
+    [mean, cMean] = kahanInc(delta / count, mean, cMean);
+    [aux, cAux] = kahanInc(delta * (sample.value - (mean + cMean)), aux, cAux);
+  }
+  return (aux + cAux) / count;
+}
+
+interface LinearFit {
+  readonly slope: number;
+  readonly intercept: number;
+}
+
+function linearRegression(samples: readonly PromqlSample[], interceptTimeMs: number): LinearFit {
+  let n = 0;
+  let sumX = 0;
+  let cX = 0;
+  let sumY = 0;
+  let cY = 0;
+  let sumXY = 0;
+  let cXY = 0;
+  let sumX2 = 0;
+  let cX2 = 0;
+  const initY = samples[0]!.value;
+  let constY = true;
+  for (let index = 0; index < samples.length; index += 1) {
+    const sample = samples[index]!;
+    if (constY && index > 0 && sample.value !== initY) constY = false;
+    n += 1;
+    const x = (sample.timestampMs - interceptTimeMs) / 1e3;
+    [sumX, cX] = kahanInc(x, sumX, cX);
+    [sumY, cY] = kahanInc(sample.value, sumY, cY);
+    [sumXY, cXY] = kahanInc(x * sample.value, sumXY, cXY);
+    [sumX2, cX2] = kahanInc(x * x, sumX2, cX2);
+  }
+  if (constY) {
+    if (Math.abs(initY) === Infinity) return { slope: NaN, intercept: NaN };
+    return { slope: 0, intercept: initY };
+  }
+  sumX += cX;
+  sumY += cY;
+  sumXY += cXY;
+  sumX2 += cX2;
+  const covXY = sumXY - (sumX * sumY) / n;
+  const varX = sumX2 - (sumX * sumX) / n;
+  const slope = covXY / varX;
+  const intercept = sumY / n - (slope * sumX) / n;
+  return { slope, intercept };
+}
+
+function compareGoFloat(lhs: number, rhs: number): number {
+  const lhsNaN = Number.isNaN(lhs);
+  const rhsNaN = Number.isNaN(rhs);
+  if (lhsNaN || rhsNaN) return lhsNaN === rhsNaN ? 0 : lhsNaN ? -1 : 1;
+  if (lhs < rhs) return -1;
+  if (lhs > rhs) return 1;
+  return 0;
+}
+
+function quantileValue(q: number, values: readonly number[]): number {
+  if (values.length === 0 || Number.isNaN(q)) return NaN;
+  if (q < 0) return -Infinity;
+  if (q > 1) return Infinity;
+  const sorted = [...values].sort(compareGoFloat);
+  const n = sorted.length;
+  const rank = q * (n - 1);
+  const lowerIndex = Math.max(0, Math.floor(rank));
+  const upperIndex = Math.min(n - 1, lowerIndex + 1);
+  const weight = rank - Math.floor(rank);
+  if (weight === 0) return sorted[lowerIndex]!;
+  const lower = sorted[lowerIndex]!;
+  const upper = sorted[upperIndex]!;
+  if (lower === upper && Object.is(lower, upper)) return lower;
+  return lower * (1 - weight) + upper * weight;
+}
+
+interface UtcDateFields {
+  readonly year: number;
+  readonly month: number;
+  readonly day: number;
+  readonly hour: number;
+  readonly minute: number;
+  readonly dayOfWeek: number;
+  readonly dayOfYear: number;
+  readonly daysInMonth: number;
+}
+
+function daysFromCivil(year: number, month: number, day: number): number {
+  const y = year - (month <= 2 ? 1 : 0);
+  const era = Math.floor(y / 400);
+  const yoe = y - era * 400;
+  const doy = Math.floor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + day - 1;
+  const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
+  return era * 146097 + doe - 719468;
+}
+
+function civilFromDays(days: number): { readonly year: number; readonly month: number; readonly day: number } {
+  const z = days + 719468;
+  const era = Math.floor(z / 146097);
+  const doe = z - era * 146097;
+  const yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365);
+  const y = yoe + era * 400;
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+  const mp = Math.floor((5 * doy + 2) / 153);
+  const day = doy - Math.floor((153 * mp + 2) / 5) + 1;
+  const month = mp + (mp < 10 ? 3 : -9);
+  return { year: y + (month <= 2 ? 1 : 0), month, day };
+}
+
+function utcDateFields(seconds: number): UtcDateFields {
+  const days = Math.floor(seconds / 86400);
+  const secondOfDay = seconds - days * 86400;
+  const { year, month, day } = civilFromDays(days);
+  const nextMonth = month === 12 ? 1 : month + 1;
+  const nextYear = month === 12 ? year + 1 : year;
+  return {
+    year,
+    month,
+    day,
+    hour: Math.floor(secondOfDay / 3600),
+    minute: Math.floor((secondOfDay % 3600) / 60),
+    dayOfWeek: (((days + 4) % 7) + 7) % 7,
+    dayOfYear: days - daysFromCivil(year, 1, 1) + 1,
+    daysInMonth: daysFromCivil(nextYear, nextMonth, 1) - daysFromCivil(year, month, 1),
+  };
+}
+
+const DATE_FIELD_SELECTORS: Readonly<Record<PromqlDateFunction, (fields: UtcDateFields) => number>> = {
+  days_in_month: (fields) => fields.daysInMonth,
+  day_of_month: (fields) => fields.day,
+  day_of_week: (fields) => fields.dayOfWeek,
+  day_of_year: (fields) => fields.dayOfYear,
+  hour: (fields) => fields.hour,
+  minute: (fields) => fields.minute,
+  month: (fields) => fields.month,
+  year: (fields) => fields.year,
+};
+
 function evalRangeFunction(
   func: PromqlPerSeriesRangeFunction,
   samples: readonly PromqlSample[],
   windowMs: number,
   endMs: number,
+  quantileArg: number,
+  durationArg: number,
+  evalTimeMs: number,
 ): number | null {
   switch (func) {
     case 'sum_over_time':
@@ -870,6 +1028,23 @@ function evalRangeFunction(
       return instantDelta(samples, false);
     case 'present_over_time':
       return 1;
+    case 'stdvar_over_time':
+      return timeVariance(samples);
+    case 'stddev_over_time':
+      return Math.sqrt(timeVariance(samples));
+    case 'quantile_over_time':
+      return quantileValue(
+        quantileArg,
+        samples.map((sample) => sample.value),
+      );
+    case 'deriv':
+      if (samples.length < 2) return null;
+      return linearRegression(samples, samples[0]!.timestampMs).slope;
+    case 'predict_linear': {
+      if (samples.length < 2) return null;
+      const fit = linearRegression(samples, evalTimeMs);
+      return fit.slope * durationArg + fit.intercept;
+    }
   }
 }
 
@@ -922,23 +1097,69 @@ function absentLabels(arg: PromqlExpr): PromqlLabels {
 
 function evalRangeCall(
   func: PromqlRangeFunction,
-  arg: PromqlExpr,
+  args: readonly PromqlExpr[],
   series: readonly PromqlSeries[],
   evalTimeMs: number,
   bounds: PromqlQueryBounds,
 ): PromqlValue {
-  const matrix = requireMatrixValue(evaluateExpr(arg, series, evalTimeMs, bounds), func);
+  const evaluateArg = (index: number): PromqlValue =>
+    evaluateExpr(args[index]!, series, evalTimeMs, bounds);
+  let rangeArg = args[0]!;
+  let quantileArg = 0;
+  let durationArg = 0;
+  if (func === 'quantile_over_time') {
+    quantileArg = requireScalarValue(evaluateArg(0), func);
+    rangeArg = args[1]!;
+  } else if (func === 'predict_linear') {
+    durationArg = requireScalarValue(evaluateArg(1), func);
+  }
+  const matrix = requireMatrixValue(evaluateExpr(rangeArg, series, evalTimeMs, bounds), func);
   if (func === 'absent_over_time') {
     if (matrix.series.length > 0) return { kind: 'vector', samples: [] };
-    return { kind: 'vector', samples: [{ labels: absentLabels(arg), value: 1 }] };
+    return { kind: 'vector', samples: [{ labels: absentLabels(rangeArg), value: 1 }] };
   }
   const samples: PromqlInstantSample[] = [];
   for (const entry of matrix.series) {
-    const result = evalRangeFunction(func, entry.samples, matrix.windowMs, matrix.endMs);
+    const result = evalRangeFunction(
+      func,
+      entry.samples,
+      matrix.windowMs,
+      matrix.endMs,
+      quantileArg,
+      durationArg,
+      evalTimeMs,
+    );
     if (result === null) continue;
     samples.push({ labels: dropName(entry.labels), value: result });
   }
   return { kind: 'vector', samples: dropNameSamples(samples) };
+}
+
+function evalDateFunction(
+  func: PromqlDateFunction,
+  args: readonly PromqlExpr[],
+  evaluateArg: (index: number) => PromqlValue,
+  evalTimeMs: number,
+): PromqlValue {
+  if (args.length === 0) {
+    return {
+      kind: 'vector',
+      samples: [
+        {
+          labels: {},
+          value: DATE_FIELD_SELECTORS[func](utcDateFields(evalTimeMs / 1000)),
+        },
+      ],
+    };
+  }
+  const samples = requireVectorValue(evaluateArg(0), func);
+  return {
+    kind: 'vector',
+    samples: samples.map((sample) => ({
+      labels: dropName(sample.labels),
+      value: DATE_FIELD_SELECTORS[func](utcDateFields(Math.floor(sample.value))),
+    })),
+  };
 }
 
 function evalCall(
@@ -1001,9 +1222,18 @@ function evalCall(
       const maximum = requireScalarValue(evaluateArg(1), func);
       return mapVectorSamples(samples, (value) => goMin(maximum, value));
     }
+    case 'days_in_month':
+    case 'day_of_month':
+    case 'day_of_week':
+    case 'day_of_year':
+    case 'hour':
+    case 'minute':
+    case 'month':
+    case 'year':
+      return evalDateFunction(func, expr.args, evaluateArg, evalTimeMs);
     default: {
       if (isRangeFunction(func)) {
-        return evalRangeCall(func, expr.args[0]!, series, evalTimeMs, bounds);
+        return evalRangeCall(func, expr.args, series, evalTimeMs, bounds);
       }
       return mapVectorSamples(
         requireVectorValue(evaluateArg(0), func),
