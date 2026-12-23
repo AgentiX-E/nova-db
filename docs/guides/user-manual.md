@@ -992,6 +992,9 @@ through `extensions.{monitor,aws,gcp,mqs,virtualization}`; a disabled package an
 | `POST /ingestion/logs`, `/ingestion/metrics`, `/ingestion/otlp`, `/ingestion/traces`, `/ingestion/alarms` | Monitor | Adapt OTLP-shaped records or arrays into observation items committed through the node engine (tables created on first use); reject query parameters and malformed payloads with `422 E_MONITOR_BAD_PAYLOAD`; idempotent replays report `duplicate` |
 | `POST /ingestion/prometheus/remote-write` | Monitor | Prometheus Remote-Write 1.0 receiver: requires `Content-Encoding: snappy`, `Content-Type: application/x-protobuf` and `X-Prometheus-Remote-Write-Version: 0.1.0`; decodes raw Snappy blocks wrapping a protobuf `WriteRequest` (framed Snappy rejected), canonicalises labels into deterministic `obs_metrics:` ids, skips non-finite samples, answers `204` with `X-Prometheus-Remote-Write-Version: 0.1.0`; malformed payloads return `400 E_MONITOR_BAD_PROMETHEUS` and wrong headers `415 E_MONITOR_UNSUPPORTED_MEDIA` |
 | `POST /ingestion/prometheus/text` | Monitor | Prometheus text exposition (`text/plain`) and OpenMetrics (`application/openmetrics-text`, trailing `# EOF` required) parser: `metric{label="value"} value [timestamp_ms]` with `\\`, `\n`, `\"` escapes; comments ignored, non-finite samples skipped, labels sorted into the same deterministic ids as remote-write; `400`/`415` errors as above |
+| `GET`/`POST /api/v1/query` | Monitor | PromQL instant query over `obs_metrics` with `query`, optional `time` (Unix seconds or RFC3339) and `timeout`; returns Prometheus JSON (`resultType` `vector`, `scalar` or `matrix`), not the NovaDB envelope; malformed queries return `400` `{"status":"error","errorType":"bad_data","error":"..."}` |
+| `GET`/`POST /api/v1/query_range` | Monitor | PromQL range query with `query`, `start`, `end`, `step` (seconds or duration) and optional `timeout`; returns a `matrix` with one series per label set and at most 11,000 evaluation steps |
+| `GET`/`POST /api/v1/labels`, `/api/v1/label/{name}/values`, `/api/v1/series` | Monitor | Metadata endpoints with optional `start`, `end` and repeatable `match[]` vector selectors; return sorted label names, label values or label sets (`series` requires at least one `match[]`). Query routes authorize as `novadb.table:read` |
 | `GET`/`POST /admin/aws/credentials` | AWS | Describe or update the credentials provider (`default`, `env`, `ini`, `instance-metadata`, `token-file`) and expiry (`1000`–`86400000` ms); embedded `accessKeyId`/`secretAccessKey`/`sessionToken` fail with `422 E_AWS_BAD_CREDENTIALS` |
 | `GET`/`POST /admin/gcp/credentials` | GCP | Describe or update the credentials provider (`default`, `environment`, `service-account`, `metadata`) and expiry; embedded `privateKey`/`clientSecret`/`accessToken` fail with `422 E_GCP_BAD_CREDENTIALS` |
 | `POST /v1/projects/{project}/topics/{topic}`, `POST`/`GET /v1/projects/{project}/subscriptions`, `GET`/`PATCH`/`DELETE /v1/projects/{project}/subscriptions/{id}`, `POST /v1/projects/{project}/subscriptions/{id}:{seek,pull,acknowledge,modifyAckDeadline}`, `POST /v1/projects/{project}/snapshots/{name}` | MQS | Shared-store topic, named-subscription, snapshot lifecycle with quota checks, filter/deadline/retention validation, per-subscription fan-out, pull/ack/deadline/seek control methods and `409`/`404`/`422` catalogued errors |
@@ -999,6 +1002,21 @@ through `extensions.{monitor,aws,gcp,mqs,virtualization}`; a disabled package an
 | `GET`/`PUT /control/mqs/policies`, `GET`/`POST /control/mqs/principals`, `GET`/`POST /control/mqs/resources`, `DELETE /control/mqs/resources/{id}`, `GET`/`POST /control/mqs/bindings`, `GET /control/mqs/decisions`, `POST /control/mqs/validate`, `GET /control/mqs/summary` | MQS | Governance plane over a persisted per-tenant document: XACML-style policies, log-materialized super admins, governed resources, all-or-nothing operation-set bindings, decision audit chain (`?replay=1`), validation reports and summary; super-admin only (`403 E_SUPERADMIN_REQUIRED`); see 7.7.3 |
 | `POST /` (SQS protocol entry) | MQS | AWS SQS-compatible action surface in AWS JSON 1.0 and Query/XML encodings, including `Seek`, over the shared queue store; each action is authorized against the governance document (403 `AccessDenied`); see 7.7.1 and 7.7.3 |
 | `GET`/`POST /control/connectors`, `POST /control/connectors/resolve` | Virtualization | List, register and resolve deterministic connectors (built-in kinds and `x-*` third-party kinds) by priority then id |
+
+The PromQL subset accepts vector selectors with `=`, `!=`, `=~` and `!~` matchers
+(fully anchored regexes, at least one matcher that does not match the empty string),
+range selectors such as `metric[5m]`, `offset`, unary `+`/`-`, arithmetic
+`+ - * / % ^`, comparisons `== != < <= > >=` with the `bool` modifier, aggregations
+`sum`, `avg`, `min`, `max`, `count` with leading or trailing `by`/`without` grouping,
+and range functions `rate`, `increase`, `delta`, `sum_over_time`, `avg_over_time`,
+`min_over_time`, `max_over_time`, `count_over_time` and `last_over_time`. Instant
+selectors use Prometheus' five-minute lookback with the latest matching sample; range
+selectors are left-open and right-closed; rate/increase/delta follow Prometheus
+counter-reset and boundary extrapolation rules. Subqueries, the `@` modifier, set
+operators (`and`, `or`, `unless`), vector matching modifiers (`on`, `ignoring`,
+`group_left`, `group_right`) and string functions are rejected with `400 bad_data`.
+Attributes from OTLP or Prometheus ingestion become labels (strings, finite numbers and
+booleans are stringified); malformed `obs_metrics` rows are skipped.
 
 #### 7.7.1 MQS message plane: SQS compatibility and Pub/Sub subscriptions (D-N8q, D-N8r, D-N8t)
 

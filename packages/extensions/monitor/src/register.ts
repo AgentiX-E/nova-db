@@ -7,6 +7,7 @@ export const MONITOR_CAPABILITIES = [
   'monitor.ingest.traces',
   'monitor.ingest.alarms',
   'monitor.ingest.prometheus',
+  'monitor.query.promql',
 ] as const;
 
 export type MonitorCapability = (typeof MONITOR_CAPABILITIES)[number];

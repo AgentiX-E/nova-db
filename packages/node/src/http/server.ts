@@ -698,6 +698,35 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           (await handler(params, ctx as unknown as MonitorHttpContext)) as unknown as Reply,
         );
       },
+      read(table, tenant) {
+        try {
+          engine.getTable(table, tenant);
+        } catch (error) {
+          if (error instanceof NovaError && error.code === 'E_TABLE_NOT_FOUND') return [];
+          throw error;
+        }
+        const rows: Record<string, unknown>[] = [];
+        let cursor: string | undefined;
+        for (;;) {
+          const scan = engine.scan(
+            table,
+            {
+              ...(cursor === undefined ? {} : { cursor }),
+              limit: config.limits.maxPageSize,
+            },
+            tenant,
+          );
+          for (const row of scan.rows) {
+            const value = row.value;
+            if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+              rows.push(value as Record<string, unknown>);
+            }
+          }
+          if (scan.nextCursor === null) break;
+          cursor = scan.nextCursor;
+        }
+        return rows;
+      },
       commit(table, items, idempotencyKey, ctx) {
         const exists = engine
           .listTables(1000, undefined, ctx.tenant)
@@ -1946,7 +1975,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       const operation =
         dataPlaneOperation(method, pathname, config.ontology.projection.enabled) ??
         (aiGateway === null ? null : aiGateway.dataPlaneOperation(method, pathname)) ??
-        (workbenchGateway === null ? null : workbenchGateway.dataPlaneOperation(method, pathname));
+        (workbenchGateway === null ? null : workbenchGateway.dataPlaneOperation(method, pathname)) ??
+      (monitorGateway === null ? null : monitorGateway.dataPlaneOperation(pathname));
       if (operation !== null) {
         engine.authorizeDataPlane(tenant, principal, operation);
         releaseTenant = engine.enterTenant(tenant);

@@ -34,6 +34,7 @@ test('monitor capabilities and descriptor are closed and de-duplicated', () => {
     'monitor.ingest.traces',
     'monitor.ingest.alarms',
     'monitor.ingest.prometheus',
+    'monitor.query.promql',
   ]);
   assert.equal(isMonitorCapability('monitor.ingest.logs'), true);
   assert.equal(isMonitorCapability('monitor.unknown'), false);
@@ -44,7 +45,7 @@ test('monitor capabilities and descriptor are closed and de-duplicated', () => {
   assert.throws(() => normalizeMonitorCapabilities(['monitor.bad']), NovaError);
   assert.equal(MONITOR_DESCRIPTOR.slot, 'monitor');
   assert.equal(MONITOR_DESCRIPTOR.healthCheck, 'PURE_PROBE');
-  assert.equal(MONITOR_DESCRIPTOR.capabilities.length, 6);
+  assert.equal(MONITOR_DESCRIPTOR.capabilities.length, 7);
   assert.equal(MONITOR_VIEWS.length, 6);
   assert.deepEqual(MONITOR_VIEWS.map((view) => view.name), [
     'obs_logs_sql',
@@ -76,6 +77,8 @@ test('monitor error catalogue keeps structured problem statuses', () => {
   assert.equal(fallback.retryable, true);
   assert.equal(isMonitorErrorCode('E_MONITOR_BAD_PROMETHEUS'), true);
   assert.equal(isMonitorErrorCode('E_MONITOR_UNSUPPORTED_MEDIA'), true);
+  assert.equal(isMonitorErrorCode('E_MONITOR_BAD_PROMQL'), true);
+  assert.equal(new NovaError('E_MONITOR_BAD_PROMQL').toProblem().status, 400);
   const protocol = new NovaError('E_MONITOR_BAD_PROMETHEUS').toProblem();
   assert.equal(protocol.status, 400);
   const media = new NovaError('E_MONITOR_UNSUPPORTED_MEDIA').toProblem();
@@ -227,17 +230,29 @@ test('adaptTraces maps spans and adaptAlarms validates alarm definitions', () =>
   assert.throws(() => adaptAlarms({ name: 'a', expression: 'x', severity: '' }), NovaError);
 });
 
-test('monitor gateway registers five ingestion endpoints and forwards commits', () => {
+test('monitor gateway registers ingestion and PromQL routes and forwards commits', () => {
   const gateway = createMonitorGateway();
   assert.equal(gateway.capability, 'monitor');
-  assert.equal(gateway.capabilities.length, 6);
+  assert.equal(gateway.capabilities.length, 7);
   assert.equal(gateway.views.length, 6);
   const routes = new Map<string, (params: Record<string, string>, ctx: MonitorHttpContext) => MonitorHttpReply>();
   const commits: Array<{ table: string; count: number; key: string | undefined }> = [];
+  const reads: string[] = [];
   const host: MonitorGatewayHost = {
     lsn: () => 42,
     add(method, pattern, handler) {
       routes.set(`${method} ${pattern}`, handler);
+    },
+    read(table, tenant) {
+      reads.push(`${tenant}:${table}`);
+      return [
+        {
+          name: 'up',
+          value: 1,
+          timestamp: '1700000000000000000',
+          attributes: { job: 'api' },
+        },
+      ];
     },
     commit(table, items, idempotencyKey) {
       commits.push({ table, count: items.length, key: idempotencyKey });
@@ -257,7 +272,27 @@ test('monitor gateway registers five ingestion endpoints and forwards commits', 
     'POST /ingestion/alarms',
     'POST /ingestion/prometheus/remote-write',
     'POST /ingestion/prometheus/text',
+    'GET /api/v1/query',
+    'POST /api/v1/query',
+    'GET /api/v1/query_range',
+    'POST /api/v1/query_range',
+    'GET /api/v1/labels',
+    'POST /api/v1/labels',
+    'GET /api/v1/label/:name/values',
+    'POST /api/v1/label/:name/values',
+    'GET /api/v1/series',
+    'POST /api/v1/series',
   ]);
+  for (const path of [
+    '/api/v1/query',
+    '/api/v1/query_range',
+    '/api/v1/labels',
+    '/api/v1/series',
+    '/api/v1/label/job/values',
+  ]) {
+    assert.equal(gateway.dataPlaneOperation(path), 'novadb.table:read', path);
+  }
+  assert.equal(gateway.dataPlaneOperation('/ingestion/metrics'), null);
 
   const ctx = (body: unknown): MonitorHttpContext => ({
     tenant: 'acme',

@@ -2424,6 +2424,45 @@ document faces over committed ontology records, with an `ontology` startup block
   regexes (no UTF-8 names), non-finite samples are dropped instead of being retained as
   markers, and one JSON row per sample is stored in `obs_metrics`.
 
+## D-N10b corrections (Monitor PromQL query API)
+
+- **Gap.** D-N10a made Prometheus ingestion possible, but there was no Prometheus query
+  surface: Grafana, `promtool` or any PromQL client could not read `obs_metrics`, and the
+  Monitor extension could only write rows.
+- **Implementation.** New `packages/extensions/monitor/src/promql.ts` tokenizes and parses
+  the documented PromQL subset (label matchers with directly compiled anchored regexes and
+  the non-empty matcher rule, range selectors, `offset`, precedence-correct unary/binary
+  arithmetic and comparisons with `bool`, one-argument functions, aggregations with leading
+  or trailing `by`/`without`), `promql-eval.ts` converts tenant-scoped `obs_metrics` rows to
+  series (string, finite number and boolean attributes, skipping malformed rows) and
+  evaluates selectors, five-minute instant lookback, left-open/right-closed range windows,
+  Prometheus counter-reset and boundary extrapolation for `rate`/`increase`/`delta`,
+  over-time reductions, aggregations and one-to-one binary matching that ignores `__name__`,
+  and `query.ts` implements the HTTP parameter and JSON response contracts. `gateway.ts`
+  mounts `GET`/`POST` for `/api/v1/query`, `/api/v1/query_range`, `/api/v1/labels`,
+  `/api/v1/label/{name}/values` and `/api/v1/series`; responses use the Prometheus JSON
+  envelope (`status`/`data`, or `status`/`error`/`errorType` `bad_data` with status `400`)
+  through the existing raw reply path rather than the NovaDB envelope. Query paths map to
+  the `novadb.table:read` data-plane operation, the capability list adds
+  `monitor.query.promql`, `errors.ts` adds `E_MONITOR_BAD_PROMQL` (`400`) mirrored in
+  `packages/node/src/errors.ts`, and the node composition root supplies a host `read` that
+  treats a missing table as empty and scans all pages up to `limits.maxPageSize`.
+- **Evidence.** `packages/extensions/monitor/test/promql.test.ts` covers grammar, malformed
+  inputs, escapes, matchers, selectors, extrapolation boundaries, aggregations and binary
+  operators; `promql-query.test.ts` covers all five endpoints, parameter validation, POST
+  form merging, error bodies and pagination-free formatting; `extension-packages-http.test.ts`
+  adds real HTTP instant/range/metadata queries, a POST form query, error mapping, a
+  non-object row and a 1,001-row paginated table read. Coverage-gate result: 746 real tests,
+  130 source files at or above 95 percent in all four dimensions with 108 at 100 percent
+  (`promql.ts`, `promql-eval.ts`, `query.ts` and `gateway.ts` all 100 percent in every
+  dimension), lint clean across 271 modules, layout gate 11 documented packages with 0
+  deviations, documentation gate passing; cost CNY 0.
+- **Honest remaining.** The Prometheus query API implements a documented subset only: no
+  subqueries, `@` modifier, set operators, vector matching modifiers, string functions,
+  `Inf`/`NaN` literals, Remote-Write 2.0 or framed Snappy; each query scans all rows of
+  `obs_metrics` through the host reader rather than an index; and no TSBS, high-cardinality
+  or Prometheus compatibility-differential benchmark numbers have been recorded yet.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

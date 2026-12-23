@@ -684,11 +684,22 @@ node HTTP composition root only when their capability switch is enabled:
   status survives the package boundary. All routes derive deterministic SHA-256 item ids,
   reject unsupported query parameters, create the observation table on first use and commit
   through `engine.batchWrite` with the request idempotency key and content digest, so replays
-  set `duplicate` and surface `checks.idempotentDuplicate`. The package exports six capability
-  bits, six read view names for the observation tables and a pure-probe health descriptor.
-  Honest limits: Remote-Write 1.0 only (no 2.0 or framed Snappy), no PromQL query endpoint or
-  TSBS throughput numbers, classic metric/label regexes, and one JSON row per sample in
-  `obs_metrics`.
+  set `duplicate` and surface `checks.idempotentDuplicate`. The package exports seven
+  capability bits, six read view names for the observation tables and a pure-probe health
+  descriptor. D-N10b adds a Prometheus-compatible query API: `GET`/`POST /api/v1/query`,
+  `/api/v1/query_range` (at most 11,000 steps), `/api/v1/labels`,
+  `/api/v1/label/{name}/values` and `/api/v1/series` answer raw Prometheus JSON
+  (`{status, data}` or `{status: "error", errorType: "bad_data", error}` with `400`) instead
+  of the NovaDB envelope. `promql.ts` parses a documented PromQL subset (label matchers with
+  anchored regexes and the non-empty-matcher rule, range vectors, `offset`, arithmetic,
+  comparisons with `bool`, aggregations with `by`/`without`, and nine range functions), while
+  `promql-eval.ts` evaluates it over `obs_metrics` rows with Prometheus lookback and
+  extrapolated counter-rate semantics; `query.ts` validates parameters, reads rows through a
+  paginated host reader and formats results. Query routes authorize as `novadb.table:read`
+  and expose the `monitor.query.promql` capability bit. Honest limits: Remote-Write 1.0 only
+  (no 2.0 or framed Snappy), no subqueries, `@` modifier, set operators, vector matching
+  modifiers or string functions in the PromQL subset, no TSBS throughput numbers yet, classic
+  metric/label regexes, and one JSON row per sample in `obs_metrics` scanned per query.
 - **AWS (`packages/extensions/aws`, `@agentix-e/novadb-extension-aws`).** Exposes
   `GET`/`POST /admin/aws/credentials` over a closed provider chain (`default`, `env`, `ini`,
   `instance-metadata`, `token-file`) with expiry bounds, refuses embedded access keys or

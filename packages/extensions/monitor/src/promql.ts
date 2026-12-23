@@ -1,0 +1,627 @@
+import { NovaError } from './errors.ts';
+
+/** Maximum PromQL query text length accepted by the parser. */
+export const PROMQL_MAX_QUERY_LENGTH = 8192;
+
+/** Instant vector lookback window in milliseconds (the Prometheus default). */
+export const PROMQL_LOOKBACK_MS = 300_000;
+
+/** Maximum number of evaluation steps a range query may request. */
+export const PROMQL_MAX_RANGE_POINTS = 11_000;
+
+/** Maximum label matcher regex length accepted by the parser. */
+export const PROMQL_MAX_REGEX_LENGTH = 256;
+
+export const PROMQL_FUNCTIONS = [
+  'rate',
+  'increase',
+  'delta',
+  'sum_over_time',
+  'avg_over_time',
+  'min_over_time',
+  'max_over_time',
+  'count_over_time',
+  'last_over_time',
+] as const;
+
+export type PromqlFunction = (typeof PROMQL_FUNCTIONS)[number];
+
+export const PROMQL_AGGREGATIONS = ['sum', 'avg', 'min', 'max', 'count'] as const;
+
+export type PromqlAggregateOp = (typeof PROMQL_AGGREGATIONS)[number];
+
+export type PromqlMatchOp = '=' | '!=' | '=~' | '!~';
+
+export type PromqlMatcher =
+  | { readonly name: string; readonly op: '=' | '!='; readonly value: string }
+  | { readonly name: string; readonly op: '=~' | '!~'; readonly value: string; readonly regex: RegExp };
+
+export interface PromqlGrouping {
+  readonly mode: 'by' | 'without';
+  readonly labels: readonly string[];
+}
+
+export interface PromqlNumberExpr {
+  readonly kind: 'number';
+  readonly value: number;
+}
+
+export interface PromqlSelectorExpr {
+  readonly kind: 'selector';
+  readonly matchers: readonly PromqlMatcher[];
+  readonly rangeMs: number | null;
+  readonly offsetMs: number;
+}
+
+export interface PromqlUnaryExpr {
+  readonly kind: 'unary';
+  readonly op: '-' | '+';
+  readonly operand: PromqlExpr;
+}
+
+export type PromqlArithmeticOp = '+' | '-' | '*' | '/' | '%' | '^';
+
+export type PromqlComparisonOp = '==' | '!=' | '<' | '<=' | '>' | '>=';
+
+export type PromqlBinaryOp = PromqlArithmeticOp | PromqlComparisonOp;
+
+export interface PromqlBinaryExpr {
+  readonly kind: 'binary';
+  readonly op: PromqlBinaryOp;
+  readonly lhs: PromqlExpr;
+  readonly rhs: PromqlExpr;
+  readonly bool: boolean;
+}
+
+export interface PromqlCallExpr {
+  readonly kind: 'call';
+  readonly func: PromqlFunction;
+  readonly arg: PromqlExpr;
+}
+
+export interface PromqlAggregateExpr {
+  readonly kind: 'aggregate';
+  readonly op: PromqlAggregateOp;
+  readonly arg: PromqlExpr;
+  readonly grouping: PromqlGrouping | null;
+}
+
+export type PromqlExpr =
+  | PromqlNumberExpr
+  | PromqlSelectorExpr
+  | PromqlUnaryExpr
+  | PromqlBinaryExpr
+  | PromqlCallExpr
+  | PromqlAggregateExpr;
+
+export function badPromql(detail: string): NovaError {
+  return new NovaError('E_MONITOR_BAD_PROMQL', detail);
+}
+
+const DURATION_UNITS: Readonly<Record<string, number>> = {
+  ms: 1,
+  s: 1000,
+  m: 60_000,
+  h: 3_600_000,
+  d: 86_400_000,
+  w: 604_800_000,
+  y: 31_536_000_000,
+};
+
+/** Parse a Prometheus duration such as `5m`, `1h30m` or `500ms` into milliseconds. */
+export function parsePromqlDuration(raw: string): number {
+  if (raw.length === 0) throw badPromql('duration must not be empty');
+  const pattern = new RegExp('(\\d+)(ms|s|m|h|d|w|y)', 'y');
+  let cursor = 0;
+  let total = 0;
+  while (cursor < raw.length) {
+    pattern.lastIndex = cursor;
+    const match = pattern.exec(raw);
+    if (match === null) throw badPromql(`duration "${raw}" is malformed`);
+    const amount = Number(match[1]);
+    const unit = DURATION_UNITS[match[2]!]!;
+    total += amount * unit;
+    if (!Number.isSafeInteger(total)) throw badPromql(`duration "${raw}" is too large`);
+    cursor = pattern.lastIndex;
+  }
+  return total;
+}
+
+function compileMatcher(name: string, op: PromqlMatchOp, value: string): PromqlMatcher {
+  if (op === '=' || op === '!=') return { name, op, value };
+  if (value.length > PROMQL_MAX_REGEX_LENGTH) {
+    throw badPromql(`regex matcher for ${name} exceeds ${PROMQL_MAX_REGEX_LENGTH} characters`);
+  }
+  let regex: RegExp;
+  try {
+    regex = new RegExp(`^(?:${value})$`);
+  } catch {
+    throw badPromql(`regex matcher "${value}" for ${name} is invalid`);
+  }
+  return { name, op, value, regex };
+}
+
+/** True when the matcher accepts the empty string (Prometheus non-empty matcher rule). */
+export function matcherMatchesEmpty(matcher: PromqlMatcher): boolean {
+  if (!('regex' in matcher)) return matcher.op === '=' ? matcher.value === '' : matcher.value !== '';
+  return matcher.op === '=~' ? matcher.regex.test('') : !matcher.regex.test('');
+}
+
+export function matcherAccepts(matcher: PromqlMatcher, actual: string): boolean {
+  if (!('regex' in matcher)) {
+    return matcher.op === '=' ? actual === matcher.value : actual !== matcher.value;
+  }
+  return matcher.op === '=~' ? matcher.regex.test(actual) : !matcher.regex.test(actual);
+}
+
+/** True when every matcher of the selector accepts the label set. */
+export function selectorMatches(
+  selector: PromqlSelectorExpr,
+  labels: Readonly<Record<string, string>>,
+): boolean {
+  for (const matcher of selector.matchers) {
+    const actual = labels[matcher.name] ?? '';
+    if (!matcherAccepts(matcher, actual)) return false;
+  }
+  return true;
+}
+
+const LABEL_NAME = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+const TWO_CHAR_OPS = new Set(['==', '!=', '<=', '>=', '=~', '!~']);
+const ONE_CHAR_OPS = new Set(['+', '-', '*', '/', '%', '^', '=', '<', '>', '(', ')', '{', '}', '[', ']', ',']);
+const COMPARISON_OPS = new Set<string>(['==', '!=', '<', '<=', '>', '>=']);
+const SET_OPS = new Set<string>(['and', 'or', 'unless']);
+const MATCHING_MODIFIERS = new Set<string>(['on', 'ignoring', 'group_left', 'group_right']);
+const MATCH_OPS = new Set<string>(['=', '!=', '=~', '!~']);
+
+type TokenKind = 'number' | 'duration' | 'ident' | 'string' | 'op' | 'eof';
+
+interface Token {
+  readonly kind: TokenKind;
+  readonly text: string;
+  readonly pos: number;
+}
+
+function isDigit(ch: string): boolean {
+  return ch >= '0' && ch <= '9';
+}
+
+function isIdentStart(ch: string): boolean {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_' || ch === ':';
+}
+
+function isIdentPart(ch: string): boolean {
+  return isIdentStart(ch) || isDigit(ch);
+}
+
+function lexString(input: string, start: number): { readonly value: string; readonly next: number } {
+  const quote = input[start]!;
+  if (quote === '`') {
+    const end = input.indexOf('`', start + 1);
+    if (end < 0) throw badPromql(`unterminated string at position ${start}`);
+    return { value: input.slice(start + 1, end), next: end + 1 };
+  }
+  let cursor = start + 1;
+  let value = '';
+  while (cursor < input.length) {
+    const ch = input[cursor]!;
+    cursor += 1;
+    if (ch === quote) return { value, next: cursor };
+    if (ch === '\n') throw badPromql(`unterminated string at position ${start}`);
+    if (ch === '\\') {
+      const escaped = input[cursor];
+      if (escaped === '\\' || escaped === quote) value += escaped;
+      else if (escaped === 'n') value += '\n';
+      else if (escaped === 't') value += '\t';
+      else if (escaped === 'r') value += '\r';
+      else throw badPromql(`unsupported escape sequence at position ${cursor - 1}`);
+      cursor += 1;
+      continue;
+    }
+    value += ch;
+  }
+  throw badPromql(`unterminated string at position ${start}`);
+}
+
+function scanNumber(input: string, start: number): { readonly text: string; readonly end: number } {
+  let cursor = start;
+  while (cursor < input.length && isDigit(input[cursor]!)) cursor += 1;
+  if (input[cursor] === '.') {
+    cursor += 1;
+    while (cursor < input.length && isDigit(input[cursor]!)) cursor += 1;
+  }
+  const exponent = input[cursor];
+  if (exponent === 'e' || exponent === 'E') {
+    cursor += 1;
+    const sign = input[cursor];
+    if (sign === '+' || sign === '-') cursor += 1;
+    const digitsStart = cursor;
+    while (cursor < input.length && isDigit(input[cursor]!)) cursor += 1;
+    if (cursor === digitsStart) throw badPromql(`malformed number at position ${start}`);
+  }
+  return { text: input.slice(start, cursor), end: cursor };
+}
+
+function scanDuration(input: string, start: number): { readonly text: string; readonly end: number } | null {
+  const pattern = new RegExp('(\\d+)(ms|s|m|h|d|w|y)', 'y');
+  let cursor = start;
+  while (cursor < input.length) {
+    pattern.lastIndex = cursor;
+    if (pattern.exec(input) === null) break;
+    cursor = pattern.lastIndex;
+  }
+  if (cursor === start) return null;
+  return { text: input.slice(start, cursor), end: cursor };
+}
+
+function tokenize(input: string): readonly Token[] {
+  const tokens: Token[] = [];
+  let pos = 0;
+  while (pos < input.length) {
+    const ch = input[pos]!;
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      pos += 1;
+      continue;
+    }
+    if (ch === '#') {
+      while (pos < input.length && input[pos] !== '\n') pos += 1;
+      continue;
+    }
+    if (isDigit(ch)) {
+      const duration = scanDuration(input, pos);
+      if (duration !== null) {
+        tokens.push({ kind: 'duration', text: duration.text, pos });
+        pos = duration.end;
+        continue;
+      }
+      const number = scanNumber(input, pos);
+      tokens.push({ kind: 'number', text: number.text, pos });
+      pos = number.end;
+      continue;
+    }
+    if (ch === '.' && isDigit(input[pos + 1] ?? '')) {
+      const number = scanNumber(input, pos);
+      tokens.push({ kind: 'number', text: number.text, pos });
+      pos = number.end;
+      continue;
+    }
+    if (isIdentStart(ch)) {
+      let end = pos + 1;
+      while (end < input.length && isIdentPart(input[end]!)) end += 1;
+      tokens.push({ kind: 'ident', text: input.slice(pos, end), pos });
+      pos = end;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const literal = lexString(input, pos);
+      tokens.push({ kind: 'string', text: literal.value, pos });
+      pos = literal.next;
+      continue;
+    }
+    const two = input.slice(pos, pos + 2);
+    if (TWO_CHAR_OPS.has(two)) {
+      tokens.push({ kind: 'op', text: two, pos });
+      pos += 2;
+      continue;
+    }
+    if (ONE_CHAR_OPS.has(ch)) {
+      tokens.push({ kind: 'op', text: ch, pos });
+      pos += 1;
+      continue;
+    }
+    throw badPromql(`unexpected character "${ch}" at position ${pos}`);
+  }
+  tokens.push({ kind: 'eof', text: '', pos: input.length });
+  return tokens;
+}
+
+function describeToken(token: Token): string {
+  if (token.kind === 'eof') return 'end of input';
+  return `"${token.text}"`;
+}
+
+class Parser {
+  readonly #tokens: readonly Token[];
+  #index = 0;
+
+  constructor(tokens: readonly Token[]) {
+    this.#tokens = tokens;
+  }
+
+  #peek(offset = 0): Token {
+    const index = Math.min(this.#index + offset, this.#tokens.length - 1);
+    return this.#tokens[index]!;
+  }
+
+  #next(): Token {
+    const token = this.#peek();
+    if (token.kind !== 'eof') this.#index += 1;
+    return token;
+  }
+
+  #expectOp(op: string): void {
+    const token = this.#next();
+    if (token.kind !== 'op' || token.text !== op) {
+      throw badPromql(`expected "${op}" but found ${describeToken(token)} at position ${token.pos}`);
+    }
+  }
+
+  #rejectModifiers(allowBool: boolean): boolean {
+    const token = this.#peek();
+    if (token.kind !== 'ident') return false;
+    if (token.text === 'bool') {
+      if (!allowBool) throw badPromql("'bool' modifier is only valid on comparison operators");
+      this.#next();
+      return true;
+    }
+    if (MATCHING_MODIFIERS.has(token.text)) {
+      throw badPromql(`vector matching modifier "${token.text}" is not supported`);
+    }
+    if (SET_OPS.has(token.text)) throw badPromql(`set operator "${token.text}" is not supported`);
+    return false;
+  }
+
+  parse(): PromqlExpr {
+    return this.#parseComparison();
+  }
+
+  trailing(): Token {
+    return this.#peek();
+  }
+
+  #parseComparison(): PromqlExpr {
+    let left = this.#parseAdditive();
+    for (;;) {
+      const token = this.#peek();
+      if (token.kind === 'op' && COMPARISON_OPS.has(token.text)) {
+        this.#next();
+        const bool = this.#rejectModifiers(true);
+        const right = this.#parseAdditive();
+        left = { kind: 'binary', op: token.text as PromqlComparisonOp, lhs: left, rhs: right, bool };
+        continue;
+      }
+      if (token.kind === 'ident' && SET_OPS.has(token.text)) {
+        throw badPromql(`set operator "${token.text}" is not supported`);
+      }
+      return left;
+    }
+  }
+
+  #parseAdditive(): PromqlExpr {
+    let left = this.#parseMultiplicative();
+    for (;;) {
+      const token = this.#peek();
+      if (token.kind !== 'op' || (token.text !== '+' && token.text !== '-')) return left;
+      this.#next();
+      this.#rejectModifiers(false);
+      const right = this.#parseMultiplicative();
+      left = { kind: 'binary', op: token.text, lhs: left, rhs: right, bool: false };
+    }
+  }
+
+  #parseMultiplicative(): PromqlExpr {
+    let left = this.#parseUnary();
+    for (;;) {
+      const token = this.#peek();
+      if (token.kind !== 'op' || (token.text !== '*' && token.text !== '/' && token.text !== '%')) {
+        return left;
+      }
+      this.#next();
+      this.#rejectModifiers(false);
+      const right = this.#parseUnary();
+      left = { kind: 'binary', op: token.text, lhs: left, rhs: right, bool: false };
+    }
+  }
+
+  #parseUnary(): PromqlExpr {
+    const token = this.#peek();
+    if (token.kind === 'op' && (token.text === '+' || token.text === '-')) {
+      this.#next();
+      return { kind: 'unary', op: token.text, operand: this.#parseUnary() };
+    }
+    return this.#parsePow();
+  }
+
+  #parsePow(): PromqlExpr {
+    const base = this.#parsePrimary();
+    const token = this.#peek();
+    if (token.kind !== 'op' || token.text !== '^') return base;
+    this.#next();
+    this.#rejectModifiers(false);
+    const exponent = this.#parseUnary();
+    return { kind: 'binary', op: '^', lhs: base, rhs: exponent, bool: false };
+  }
+
+  #parsePrimary(): PromqlExpr {
+    const token = this.#peek();
+    if (token.kind === 'number') {
+      this.#next();
+      const value = Number(token.text);
+      if (!Number.isFinite(value)) {
+        throw badPromql(`number literal "${token.text}" is out of range at position ${token.pos}`);
+      }
+      return { kind: 'number', value };
+    }
+    if (token.kind === 'string') {
+      throw badPromql('string literals are not supported in this PromQL subset');
+    }
+    if (token.kind === 'op' && token.text === '(') {
+      this.#next();
+      const inner = this.#parseComparison();
+      this.#expectOp(')');
+      return inner;
+    }
+    if (token.kind === 'op' && token.text === '{') return this.#parseSelector(null);
+    if (token.kind === 'ident') {
+      const next = this.#peek(1);
+      if (next.kind === 'op' && next.text === '(') return this.#parseCallOrAggregate();
+      if (
+        next.kind === 'ident' &&
+        (next.text === 'by' || next.text === 'without') &&
+        (PROMQL_AGGREGATIONS as readonly string[]).includes(token.text)
+      ) {
+        this.#next();
+        return this.#parseAggregate(token.text as PromqlAggregateOp);
+      }
+      this.#next();
+      return this.#parseSelector(token.text);
+    }
+    throw badPromql(`unexpected token ${describeToken(token)} at position ${token.pos}`);
+  }
+
+  #parseCallOrAggregate(): PromqlExpr {
+    const nameToken = this.#next();
+    const name = nameToken.text;
+    if ((PROMQL_AGGREGATIONS as readonly string[]).includes(name)) {
+      return this.#parseAggregate(name as PromqlAggregateOp);
+    }
+    if (!(PROMQL_FUNCTIONS as readonly string[]).includes(name)) {
+      throw badPromql(`function "${name}" is not supported`);
+    }
+    this.#next();
+    if (this.#peek().kind === 'op' && this.#peek().text === ')') {
+      throw badPromql(`function "${name}" takes exactly one argument`);
+    }
+    const arg = this.#parseComparison();
+    if (this.#peek().kind === 'op' && this.#peek().text === ',') {
+      throw badPromql(`function "${name}" takes exactly one argument`);
+    }
+    this.#expectOp(')');
+    return { kind: 'call', func: name as PromqlFunction, arg };
+  }
+
+  #parseAggregate(op: PromqlAggregateOp): PromqlExpr {
+    let grouping: PromqlGrouping | null = null;
+    let prefixGrouping = false;
+    const leading = this.#peek();
+    if (leading.kind === 'ident' && (leading.text === 'by' || leading.text === 'without')) {
+      grouping = this.#parseGrouping();
+      prefixGrouping = true;
+    }
+    this.#expectOp('(');
+    if (this.#peek().kind === 'op' && this.#peek().text === ')') {
+      throw badPromql(`aggregation "${op}" requires one argument`);
+    }
+    const arg = this.#parseComparison();
+    if (this.#peek().kind === 'op' && this.#peek().text === ',') {
+      throw badPromql(`aggregation "${op}" takes exactly one argument`);
+    }
+    this.#expectOp(')');
+    const trailing = this.#peek();
+    if (trailing.kind === 'ident' && (trailing.text === 'by' || trailing.text === 'without')) {
+      if (prefixGrouping) throw badPromql(`aggregation "${op}" has more than one grouping clause`);
+      grouping = this.#parseGrouping();
+    }
+    return { kind: 'aggregate', op, arg, grouping };
+  }
+
+  #parseGrouping(): PromqlGrouping {
+    const modeToken = this.#next();
+    const mode = modeToken.text as 'by' | 'without';
+    this.#expectOp('(');
+    const labels: string[] = [];
+    if (!(this.#peek().kind === 'op' && this.#peek().text === ')')) {
+      for (;;) {
+        const token = this.#next();
+        if (token.kind !== 'ident' || !LABEL_NAME.test(token.text)) {
+          throw badPromql(`invalid grouping label ${describeToken(token)} at position ${token.pos}`);
+        }
+        if (labels.includes(token.text)) {
+          throw badPromql(`duplicate grouping label "${token.text}"`);
+        }
+        labels.push(token.text);
+        const separator = this.#peek();
+        if (separator.kind === 'op' && separator.text === ',') {
+          this.#next();
+          continue;
+        }
+        break;
+      }
+    }
+    this.#expectOp(')');
+    return { mode, labels };
+  }
+
+  #parseMatchers(): readonly PromqlMatcher[] {
+    this.#expectOp('{');
+    const matchers: PromqlMatcher[] = [];
+    if (this.#peek().kind === 'op' && this.#peek().text === '}') {
+      this.#next();
+      return matchers;
+    }
+    for (;;) {
+      const nameToken = this.#next();
+      if (nameToken.kind !== 'ident' || !LABEL_NAME.test(nameToken.text)) {
+        throw badPromql(`invalid label name ${describeToken(nameToken)} at position ${nameToken.pos}`);
+      }
+      const opToken = this.#next();
+      if (opToken.kind !== 'op' || !MATCH_OPS.has(opToken.text)) {
+        throw badPromql(`label "${nameToken.text}" requires a matcher operator`);
+      }
+      const valueToken = this.#next();
+      if (valueToken.kind !== 'string') {
+        throw badPromql(`matcher for label "${nameToken.text}" requires a quoted string value`);
+      }
+      matchers.push(compileMatcher(nameToken.text, opToken.text as PromqlMatchOp, valueToken.text));
+      const separator = this.#next();
+      if (separator.kind === 'op' && separator.text === ',') {
+        if (this.#peek().kind === 'op' && this.#peek().text === '}') {
+          throw badPromql('trailing comma in label matchers is not supported');
+        }
+        continue;
+      }
+      if (separator.kind === 'op' && separator.text === '}') return matchers;
+      throw badPromql(`expected "," or "}" after label matcher at position ${separator.pos}`);
+    }
+  }
+
+  #parseSelector(metricName: string | null): PromqlExpr {
+    const matchers: PromqlMatcher[] = [];
+    if (metricName !== null) matchers.push({ name: '__name__', op: '=', value: metricName });
+    if (this.#peek().kind === 'op' && this.#peek().text === '{') matchers.push(...this.#parseMatchers());
+    if (matchers.length === 0 || matchers.every((matcher) => matcherMatchesEmpty(matcher))) {
+      throw badPromql('vector selector must contain at least one non-empty matcher');
+    }
+    let rangeMs: number | null = null;
+    if (this.#peek().kind === 'op' && this.#peek().text === '[') {
+      this.#next();
+      const duration = this.#next();
+      if (duration.kind !== 'duration') {
+        throw badPromql(`range selector requires a duration at position ${duration.pos}`);
+      }
+      rangeMs = parsePromqlDuration(duration.text);
+      if (rangeMs <= 0) throw badPromql('range duration must be greater than zero');
+      this.#expectOp(']');
+    }
+    let offsetMs = 0;
+    const offset = this.#peek();
+    if (offset.kind === 'ident' && offset.text === 'offset') {
+      this.#next();
+      const sign = this.#peek();
+      if (sign.kind === 'op' && sign.text === '-') {
+        throw badPromql('negative offsets are not supported');
+      }
+      const duration = this.#next();
+      if (duration.kind !== 'duration') {
+        throw badPromql(`offset requires a duration at position ${duration.pos}`);
+      }
+      offsetMs = parsePromqlDuration(duration.text);
+    }
+    return { kind: 'selector', matchers, rangeMs, offsetMs };
+  }
+}
+
+/** Parse a PromQL expression restricted to the documented NovaDB subset. */
+export function parsePromql(input: string): PromqlExpr {
+  if (input.length === 0) throw badPromql('query must not be empty');
+  if (input.length > PROMQL_MAX_QUERY_LENGTH) {
+    throw badPromql(`query exceeds ${PROMQL_MAX_QUERY_LENGTH} characters`);
+  }
+  const parser = new Parser(tokenize(input));
+  const expr = parser.parse();
+  const trailing = parser.trailing();
+  if (trailing.kind !== 'eof') {
+    throw badPromql(`unexpected token ${describeToken(trailing)} at position ${trailing.pos}`);
+  }
+  return expr;
+}

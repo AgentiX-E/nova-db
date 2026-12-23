@@ -1,0 +1,382 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { NovaError, runPromqlEndpoint } from '../src/index.ts';
+import type { PromqlEndpoint } from '../src/index.ts';
+
+type Row = Readonly<Record<string, unknown>>;
+
+const NOW_MS = 1_700_000_020_000;
+
+const ROWS: readonly Row[] = [
+  { name: 'up', value: 1, timestamp: '1700000000000000000', attributes: { job: 'api' } },
+  { name: 'up', value: 0, timestamp: '1700000000000000000', attributes: { job: 'db' } },
+  {
+    name: 'http_requests_total',
+    value: 10,
+    timestamp: '1700000000000000000',
+    attributes: { job: 'api', method: 'GET' },
+  },
+  {
+    name: 'http_requests_total',
+    value: 30,
+    timestamp: '1700000020000000000',
+    attributes: { job: 'api', method: 'GET' },
+  },
+];
+
+interface ApiBody {
+  readonly status: string;
+  readonly errorType?: string;
+  readonly error?: string;
+  readonly data?: unknown;
+}
+
+interface Reply {
+  readonly status: number;
+  readonly contentType: string;
+  readonly body: ApiBody;
+}
+
+function request(
+  endpoint: PromqlEndpoint,
+  params: ReadonlyArray<readonly [string, string]> = [],
+  body?: unknown,
+  rows: readonly Row[] = ROWS,
+): Reply {
+  const url = new URL('http://localhost/api/v1/query');
+  for (const [name, value] of params) url.searchParams.append(name, value);
+  const reply = runPromqlEndpoint(endpoint, url, body, () => rows, NOW_MS);
+  return {
+    status: reply.status,
+    contentType: reply.contentType,
+    body: JSON.parse(reply.body) as ApiBody,
+  };
+}
+
+function expectBad(reply: Reply, pattern: RegExp): void {
+  assert.equal(reply.status, 400);
+  assert.equal(reply.contentType, 'application/json; charset=utf-8');
+  assert.equal(reply.body.status, 'error');
+  assert.equal(reply.body.errorType, 'bad_data');
+  assert.match(reply.body.error ?? '', pattern);
+}
+
+const QUERY: PromqlEndpoint = { kind: 'query' };
+const RANGE: PromqlEndpoint = { kind: 'query_range' };
+const LABELS: PromqlEndpoint = { kind: 'labels' };
+const SERIES: PromqlEndpoint = { kind: 'series' };
+
+function queryResult(reply: Reply): { resultType: string; result: unknown } {
+  assert.equal(reply.status, 200);
+  const data = reply.body.data as { resultType: string; result: unknown };
+  return data;
+}
+
+test('instant query formats vectors, scalars and matrices', () => {
+  const vector = queryResult(request(QUERY, [['query', 'up']]));
+  assert.equal(vector.resultType, 'vector');
+  assert.deepEqual(vector.result, [
+    { metric: { __name__: 'up', job: 'api' }, value: [1_700_000_020, '1'] },
+    { metric: { __name__: 'up', job: 'db' }, value: [1_700_000_020, '0'] },
+  ]);
+
+  const scalar = queryResult(request(QUERY, [['query', '1 + 1']]));
+  assert.equal(scalar.resultType, 'scalar');
+  assert.deepEqual(scalar.result, [1_700_000_020, '2']);
+
+  const matrix = queryResult(request(QUERY, [['query', 'http_requests_total[1m]']]));
+  assert.equal(matrix.resultType, 'matrix');
+  assert.deepEqual(matrix.result, [
+    {
+      metric: { __name__: 'http_requests_total', job: 'api', method: 'GET' },
+      values: [
+        [1_700_000_000, '10'],
+        [1_700_000_020, '30'],
+      ],
+    },
+  ]);
+
+  const numericTime = queryResult(request(QUERY, [['query', 'up'], ['time', '1700000000']]));
+  assert.deepEqual(numericTime.result, [
+    { metric: { __name__: 'up', job: 'api' }, value: [1_700_000_000, '1'] },
+    { metric: { __name__: 'up', job: 'db' }, value: [1_700_000_000, '0'] },
+  ]);
+
+  const rfcTime = queryResult(
+    request(QUERY, [['query', 'up'], ['time', '2023-11-14T22:13:20Z']]),
+  );
+  assert.deepEqual(rfcTime.result, numericTime.result);
+
+  const timeout = queryResult(request(QUERY, [['query', 'up'], ['timeout', '5s']]));
+  assert.equal((timeout.result as unknown[]).length, 2);
+
+  const infinity = queryResult(request(QUERY, [['query', '1 / 0']]));
+  assert.deepEqual(infinity.result, [1_700_000_020, '+Inf']);
+  const nan = queryResult(request(QUERY, [['query', '0 / 0']]));
+  assert.deepEqual(nan.result, [1_700_000_020, 'NaN']);
+});
+
+test('instant query rejects bad parameters with Prometheus error bodies', () => {
+  expectBad(request(QUERY), /query parameter "query" is required/);
+  expectBad(request(QUERY, [['query', 'up'], ['bogus', '1']]), /query parameter "bogus" is not supported/);
+  expectBad(request(QUERY, [['query', '1 +']]), /expected/);
+  expectBad(request(QUERY, [['query', 'rate(up)']]), /expects a range vector argument/);
+  expectBad(request(QUERY, [['query', 'up'], ['time', 'abc']]), /time must be an RFC3339 timestamp/);
+  expectBad(
+    request(QUERY, [['query', 'up'], ['time', '2024-13-40T00:00:00Z']]),
+    /time must be an RFC3339 timestamp/,
+  );
+  expectBad(request(QUERY, [['query', 'up'], ['time', '1e306']]), /time is not a valid timestamp/);
+  expectBad(request(QUERY, [['query', 'up'], ['timeout', '0s']]), /timeout must be greater than zero/);
+  expectBad(request(QUERY, [['query', 'up'], ['timeout', 'bad']]), /duration "bad" is malformed/);
+});
+
+test('POST form bodies merge with URL parameters and reject non-string fields', () => {
+  const posted = queryResult(request(QUERY, [], { query: 'up', time: '1700000000' }));
+  assert.equal((posted.result as unknown[]).length, 2);
+  const merged = queryResult(
+    request(QUERY, [['time', '1700000000']], { query: 'up' }),
+  );
+  assert.equal((merged.result as unknown[]).length, 2);
+  expectBad(request(QUERY, [], { query: 1 }), /POST field "query" must be a string/);
+  expectBad(request(QUERY, [], 'query=up'), /POST body must be form fields/);
+  expectBad(request(QUERY, [], ['query=up']), /POST body must be form fields/);
+  expectBad(request(QUERY, [], new Uint8Array([1, 2])), /POST body must be form fields/);
+});
+
+test('range queries produce matrices across scalar and vector expressions', () => {
+  const range = queryResult(
+    request(RANGE, [
+      ['query', 'http_requests_total'],
+      ['start', '1700000000'],
+      ['end', '1700000020'],
+      ['step', '10'],
+    ]),
+  );
+  assert.equal(range.resultType, 'matrix');
+  assert.deepEqual(range.result, [
+    {
+      metric: { __name__: 'http_requests_total', job: 'api', method: 'GET' },
+      values: [
+        [1_700_000_000, '10'],
+        [1_700_000_010, '10'],
+        [1_700_000_020, '30'],
+      ],
+    },
+  ]);
+
+  const scalar = queryResult(
+    request(RANGE, [
+      ['query', '1'],
+      ['start', '1700000000'],
+      ['end', '1700000020'],
+      ['step', '10'],
+    ]),
+  );
+  assert.deepEqual(scalar.result, [
+    { metric: {}, values: [[1_700_000_000, '1'], [1_700_000_010, '1'], [1_700_000_020, '1']] },
+  ]);
+
+  const single = queryResult(
+    request(RANGE, [
+      ['query', 'up'],
+      ['start', '2023-11-14T22:13:20Z'],
+      ['end', '2023-11-14T22:13:20Z'],
+      ['step', '10s'],
+    ]),
+  );
+  assert.deepEqual(single.result, [
+    { metric: { __name__: 'up', job: 'api' }, values: [[1_700_000_000, '1']] },
+    { metric: { __name__: 'up', job: 'db' }, values: [[1_700_000_000, '0']] },
+  ]);
+
+  const twoSeries = queryResult(
+    request(RANGE, [
+      ['query', 'up'],
+      ['start', '1700000000'],
+      ['end', '1700000010'],
+      ['step', '10s'],
+    ]),
+  );
+  assert.equal((twoSeries.result as unknown[]).length, 2);
+});
+
+test('range queries reject malformed windows, steps and expression types', () => {
+  expectBad(
+    request(RANGE, [['query', 'up'], ['start', '1700000000'], ['end', '1700000020']]),
+    /query parameter "step" is required/,
+  );
+  expectBad(
+    request(RANGE, [
+      ['query', 'up'],
+      ['start', '1700000020'],
+      ['end', '1700000000'],
+      ['step', '10'],
+    ]),
+    /end timestamp must not be before start time/,
+  );
+  expectBad(
+    request(RANGE, [
+      ['query', 'up'],
+      ['start', '1700000000'],
+      ['end', '1700000020'],
+      ['step', '0'],
+    ]),
+    /step must be greater than zero/,
+  );
+  expectBad(
+    request(RANGE, [
+      ['query', 'up'],
+      ['start', '1700000000'],
+      ['end', '1700000020'],
+      ['step', '1e306'],
+    ]),
+    /step is not a valid duration/,
+  );
+  expectBad(
+    request(RANGE, [
+      ['query', 'up'],
+      ['start', '1700000000'],
+      ['end', '1700000020'],
+      ['step', 'nope'],
+    ]),
+    /duration "nope" is malformed/,
+  );
+  expectBad(
+    request(RANGE, [
+      ['query', 'up[5m]'],
+      ['start', '1700000000'],
+      ['end', '1700000020'],
+      ['step', '10'],
+    ]),
+    /range query expression must be a scalar or instant vector/,
+  );
+  expectBad(
+    request(RANGE, [
+      ['query', 'up'],
+      ['start', '0'],
+      ['end', '11000'],
+      ['step', '1'],
+    ]),
+    /exceeds 11000 evaluation steps/,
+  );
+  expectBad(
+    request(RANGE, [
+      ['query', 'up'],
+      ['start', '-1e305'],
+      ['end', '1e305'],
+      ['step', '1'],
+    ]),
+    /exceeds 11000 evaluation steps/,
+  );
+});
+
+test('label names respect time bounds and match selectors', () => {
+  const all = request(LABELS);
+  assert.equal(all.status, 200);
+  assert.deepEqual(all.body.data, ['__name__', 'job', 'method']);
+
+  const matched = request(LABELS, [['match[]', 'up']]);
+  assert.deepEqual(matched.body.data, ['__name__', 'job']);
+
+  const windowed = request(LABELS, [['start', '1700000010'], ['end', '1700000030']]);
+  assert.deepEqual(windowed.body.data, ['__name__', 'job', 'method']);
+
+  const empty = request(LABELS, [['start', '1700000010'], ['match[]', 'up']]);
+  assert.deepEqual(empty.body.data, []);
+
+  const unmatched = request(LABELS, [['match[]', 'missing_metric']]);
+  assert.deepEqual(unmatched.body.data, []);
+
+  const posted = request(LABELS, [], { 'match[]': 'up', start: '1700000000' });
+  assert.deepEqual(posted.body.data, ['__name__', 'job']);
+
+  expectBad(request(LABELS, [['match[]', '1']]), /match\[\] must be a plain vector selector/);
+  expectBad(request(LABELS, [['match[]', 'up[5m]']]), /match\[\] must be a plain vector selector/);
+  expectBad(request(LABELS, [['match[]', 'up offset 1m']]), /match\[\] must be a plain vector selector/);
+  expectBad(request(LABELS, [['start', '1700000020'], ['end', '1700000000']]), /must not be before start time/);
+  expectBad(request(LABELS, [['start', 'bad']]), /start must be an RFC3339 timestamp/);
+  expectBad(request(LABELS, [['bogus', '1']]), /query parameter "bogus" is not supported/);
+});
+
+test('label values list sorted unique values and validate the label name', () => {
+  const job = request({ kind: 'label_values', name: 'job' });
+  assert.deepEqual(job.body.data, ['api', 'db']);
+  const names = request({ kind: 'label_values', name: '__name__' });
+  assert.deepEqual(names.body.data, ['http_requests_total', 'up']);
+  const missing = request({ kind: 'label_values', name: 'region' });
+  assert.deepEqual(missing.body.data, []);
+  const filtered = request(
+    { kind: 'label_values', name: 'job' },
+    [['match[]', 'http_requests_total'], ['start', '1700000010']],
+  );
+  assert.deepEqual(filtered.body.data, ['api']);
+  const posted = request({ kind: 'label_values', name: 'job' }, [], { start: '1700000010' });
+  assert.deepEqual(posted.body.data, ['api']);
+  expectBad(
+    request({ kind: 'label_values', name: 'bad-name' }),
+    /invalid label name "bad-name"/,
+  );
+  expectBad(
+    request({ kind: 'label_values', name: 'job' }, [['bogus', '1']]),
+    /query parameter "bogus" is not supported/,
+  );
+});
+
+test('series endpoint requires match[], deduplicates and sorts label sets', () => {
+  const up = request(SERIES, [['match[]', 'up']]);
+  assert.equal(up.status, 200);
+  assert.deepEqual(up.body.data, [
+    { __name__: 'up', job: 'api' },
+    { __name__: 'up', job: 'db' },
+  ]);
+
+  const union = request(SERIES, [
+    ['match[]', 'up'],
+    ['match[]', 'http_requests_total'],
+    ['start', '1700000010'],
+  ]);
+  assert.deepEqual(union.body.data, [
+    { __name__: 'http_requests_total', job: 'api', method: 'GET' },
+  ]);
+
+  const posted = request(SERIES, [], { 'match[]': 'up' });
+  assert.deepEqual(posted.body.data, [
+    { __name__: 'up', job: 'api' },
+    { __name__: 'up', job: 'db' },
+  ]);
+
+  expectBad(request(SERIES), /no match\[\] parameter provided/);
+  expectBad(request(SERIES, [['match[]', 'bad((']]), /function "bad" is not supported/);
+  expectBad(request(SERIES, [['match[]', 'up'], ['bogus', '1']]), /is not supported/);
+});
+
+test('unexpected failures from the row loader are rethrown unchanged', () => {
+  const url = new URL('http://localhost/api/v1/query?query=up');
+  assert.throws(
+    () =>
+      runPromqlEndpoint(
+        QUERY,
+        url,
+        undefined,
+        () => {
+          throw new Error('storage unavailable');
+        },
+        NOW_MS,
+      ),
+    /storage unavailable/,
+  );
+  assert.throws(
+    () =>
+      runPromqlEndpoint(
+        QUERY,
+        url,
+        undefined,
+        () => {
+          throw new NovaError('E_INTERNAL', 'storage unavailable');
+        },
+        NOW_MS,
+      ),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_INTERNAL',
+  );
+});

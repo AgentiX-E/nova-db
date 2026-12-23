@@ -80,6 +80,13 @@ test('new extension packages expose real HTTP routes when enabled', async () => 
       assert.equal(caps.includes(name), true, name);
     }
 
+    const emptyQuery = await call(enabled.base, 'GET', '/api/v1/query?query=up');
+    assert.equal(emptyQuery.status, 200);
+    assert.deepEqual(emptyQuery.json, {
+      status: 'success',
+      data: { resultType: 'vector', result: [] },
+    });
+
     const log = await call(enabled.base, 'POST', '/ingestion/logs', [
       { timeUnixNano: '1', severityText: 'WARN', body: { stringValue: 'first' } },
     ], { 'idempotency-key': 'mon-1' });
@@ -155,6 +162,75 @@ test('new extension packages expose real HTTP routes when enabled', async () => 
       api: 'Metrics',
       accepted: 1,
     });
+
+    const scalarRow = await call(enabled.base, 'PUT', '/tables/obs_metrics/items/scalar-row', 'hello');
+    assert.equal(scalarRow.status, 200);
+    const instant = await fetch(
+      `${enabled.base}/api/v1/query?query=http_requests_total&time=1700000000`,
+    );
+    assert.equal(instant.status, 200);
+    assert.equal(instant.headers.get('content-type'), 'application/json; charset=utf-8');
+    assert.deepEqual(await instant.json(), {
+      status: 'success',
+      data: {
+        resultType: 'vector',
+        result: [
+          {
+            metric: {
+              __name__: 'http_requests_total',
+              job: 'api',
+              method: 'GET',
+            },
+            value: [1_700_000_000, '12.5'],
+          },
+        ],
+      },
+    });
+    const ranged = await fetch(
+      `${enabled.base}/api/v1/query_range?query=up&start=1700000000&end=1700000010&step=10`,
+    );
+    assert.equal(ranged.status, 200);
+    assert.deepEqual(await ranged.json(), {
+      status: 'success',
+      data: {
+        resultType: 'matrix',
+        result: [
+          {
+            metric: { __name__: 'up' },
+            values: [
+              [1_700_000_000, '1'],
+              [1_700_000_010, '1'],
+            ],
+          },
+        ],
+      },
+    });
+    const labelNames = await call(enabled.base, 'GET', '/api/v1/labels?match[]=http_requests_total');
+    assert.deepEqual(labelNames.json, { status: 'success', data: ['__name__', 'job', 'method'] });
+    const labelValues = await call(enabled.base, 'GET', '/api/v1/label/job/values');
+    assert.deepEqual(labelValues.json, { status: 'success', data: ['api'] });
+    const seriesResponse = await call(enabled.base, 'GET', '/api/v1/series?match[]=up');
+    assert.deepEqual(seriesResponse.json, {
+      status: 'success',
+      data: [{ __name__: 'up' }],
+    });
+    const postedQuery = await fetch(`${enabled.base}/api/v1/query`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'query=up&time=1700000000',
+    });
+    assert.equal(postedQuery.status, 200);
+    assert.deepEqual(await postedQuery.json(), {
+      status: 'success',
+      data: {
+        resultType: 'vector',
+        result: [{ metric: { __name__: 'up' }, value: [1_700_000_000, '1'] }],
+      },
+    });
+    const promqlError = await call(enabled.base, 'GET', '/api/v1/query?query=rate(up)');
+    assert.equal(promqlError.status, 400);
+    assert.equal(promqlError.json?.['status'], 'error');
+    assert.equal(promqlError.json?.['errorType'], 'bad_data');
 
     const mediaReject = await fetch(`${enabled.base}/ingestion/prometheus/remote-write`, {
       method: 'POST',
@@ -247,6 +323,33 @@ test('new extension packages expose real HTTP routes when enabled', async () => 
   }
 });
 
+test('monitor PromQL reads paginate across observation table scans', async () => {
+  const enabled = await start();
+  try {
+    const lines: string[] = [];
+    for (let index = 0; index < 1000; index += 1) {
+      lines.push(`page_metric{slot="${index}"} 1 1700000000000`);
+    }
+    const write = await fetch(`${enabled.base}/ingestion/prometheus/text`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: lines.join('\n'),
+    });
+    assert.equal(write.status, 200);
+    const secondWrite = await fetch(`${enabled.base}/ingestion/prometheus/text`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: 'page_metric{slot="1000"} 1 1700000000000',
+    });
+    assert.equal(secondWrite.status, 200);
+    const series = await call(enabled.base, 'GET', '/api/v1/series?match[]=page_metric');
+    assert.equal(series.status, 200);
+    assert.equal(((series.json?.['data'] as unknown[]).length), 1001);
+  } finally {
+    await enabled.close();
+  }
+});
+
 test('disabling the new extension switches removes their routes and capabilities', async () => {
   const disabled = await start({ monitor: false, aws: false, gcp: false, mqs: false, virtualization: false });
   try {
@@ -256,6 +359,7 @@ test('disabling the new extension switches removes their routes and capabilities
     }
     for (const [method, path, body] of [
       ['POST', '/ingestion/logs', [{ body: 'x' }]],
+      ['GET', '/api/v1/query?query=up', undefined],
       ['GET', '/admin/aws/credentials', undefined],
       ['GET', '/admin/gcp/credentials', undefined],
       ['POST', '/v1/projects/proj/topics/orders', {}],
