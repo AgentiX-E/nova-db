@@ -12,7 +12,9 @@ import {
 import { NovaError, isPlainObject } from '@agentix-e/novadb-node';
 import {
   FEDERATION_HEADER,
+  FederationConfigError,
   parseFederationConfig,
+  parseFederationTlsCredentials,
   type ResolvedFederationConfig,
 } from './federation.ts';
 import { FederationRuntime } from './federation-runtime.ts';
@@ -58,6 +60,20 @@ class FederationClusterExtension implements ClusterFederationExtension {
 
   stop(): Promise<void> {
     return this.#runtime.stop();
+  }
+
+  /**
+   * Validate replacement PEM credentials and rotate the federation peer
+   * transport. Rejects with a FederationConfigError when this federation is
+   * not configured with TLS, and with a named NovaError when the transport is
+   * not active.
+   */
+  async reloadTransportTls(input: unknown): Promise<{ readonly tlsReloads: number }> {
+    if (this.#config.tls === null) {
+      throw new FederationConfigError('federation is not configured with tls');
+    }
+    const credentials = parseFederationTlsCredentials(input);
+    return this.#runtime.reloadTransportTls(credentials);
   }
 
   onApplied(groupId: string, entry: RaftLogEntry, outcome: AppliedOutcome): void {

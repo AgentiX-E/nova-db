@@ -1916,6 +1916,24 @@ HTTP peer routes answer `403 E_FEDERATION_FORBIDDEN`; `GET /federation/status`,
 `GET /federation/cdc`, `POST /federation/sync` and `POST /federation/retry` remain HTTP
 control routes.
 
+Federation peer TLS credentials rotate without restarting (D-N11c). Library embeddings
+call `ClusterNode.reloadFederationTls({cert, key, ca})`; the certificate, key and CA are
+validated with the same closed key set and X.509/private-key checks as configuration, the
+transport builds the replacement listener before stopping the previous one (a rejected
+replacement keeps the old material serving), pending RPCs fail with
+`E_FEDERATION_UNAVAILABLE` and are retried by the durable outbox, the listener rebinds the
+same address and every peer channel re-arms. `GET /federation/status` reports `tlsReloads`
+(the number of successful rotations, `0` before any rotation or without TLS). The
+`novadb-federation` CLI re-reads `--federation-tls-cert`, `--federation-tls-key` and
+`--federation-tls-ca` from the same paths on `SIGHUP` and reloads the peer transport
+independently of the consensus TLS reload, printing `reloaded federation TLS credentials`
+or `federation TLS reload failed: ...` and keeping the previous material on failure. A
+non-TLS federation answers `FederationConfigError('federation is not configured with
+tls')`, and a node without a federation extension answers
+`ClusterConfigError('cluster node has no federation extension')`. `federation.tls` accepts
+only `cert`, `key`, `ca`, `host` and `port`; other keys (for example `verify` or `crl`)
+are rejected as unsupported fields.
+
 ### 9.3 Single-node implementation limits
 
 The `GET /capabilities` list advertises 23 capabilities with every switch at its default:

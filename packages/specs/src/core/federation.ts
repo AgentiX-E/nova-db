@@ -134,6 +134,8 @@ export interface FederationStatus {
   readonly topology: FederationTopology;
   readonly acceptLocalWrites: boolean;
   readonly transport: FederationTransport;
+  /** Number of successful federation peer mTLS credential rotations on this node. */
+  readonly tlsReloads?: number;
   readonly bucketCount: number;
   readonly allow: readonly string[];
   readonly timeoutMs: number;

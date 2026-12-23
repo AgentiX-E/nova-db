@@ -537,6 +537,22 @@ export class ClusterNode {
     this.#capabilities = this.#collectCapabilities();
   }
 
+  /**
+   * Validate and hot-rotate the federation peer transport credentials when the
+   * node hosts a federation extension. The extension owns validation and
+   * rotation; the node only rejects closed nodes and nodes without federation.
+   */
+  async reloadFederationTls(input: unknown): Promise<{ readonly tlsReloads: number }> {
+    if (this.#closing !== null) {
+      throw new ClusterConfigError('cluster node is closed');
+    }
+    const federation = this.#federation;
+    if (federation === null) {
+      throw new ClusterConfigError('cluster node has no federation extension');
+    }
+    return federation.reloadTransportTls(input);
+  }
+
   #collectCapabilities(): readonly string[] {
     const capabilities = [...CLUSTER_CAPABILITIES];
     if (this.#tls !== null) {

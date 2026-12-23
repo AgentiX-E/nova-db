@@ -76,6 +76,7 @@ function assertProblem(reply: Reply, code: string, status: number): void {
 interface FakeState {
   started: number;
   stopped: number;
+  reloadCalls: unknown[];
   authorizeCalls: number;
   applied: Array<{ readonly groupId: string; readonly index: number }>;
   host: ClusterFederationHost | null;
@@ -84,7 +85,7 @@ interface FakeState {
 function fakeExtension(
   acceptLocalWrites: boolean,
 ): { readonly state: FakeState; readonly factory: ClusterFederationFactory } {
-  const state: FakeState = { started: 0, stopped: 0, authorizeCalls: 0, applied: [], host: null };
+  const state: FakeState = { started: 0, stopped: 0, reloadCalls: [], authorizeCalls: 0, applied: [], host: null };
   const factory: ClusterFederationFactory = (host) => {
     state.host = host;
     const extension: ClusterFederationExtension = {
@@ -101,6 +102,10 @@ function fakeExtension(
       },
       stop: async () => {
         state.stopped += 1;
+      },
+      reloadTransportTls: async (input) => {
+        state.reloadCalls.push(input);
+        return { tlsReloads: state.reloadCalls.length };
       },
       onApplied: (groupId, entry) => {
         state.applied.push({ groupId, index: entry.index });

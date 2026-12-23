@@ -60,6 +60,13 @@ export interface ResolvedFederationPeer {
   readonly authToken: string;
 }
 
+/** Inline PEM credentials that authenticate the federation peer transport. */
+export interface FederationTlsCredentials {
+  readonly cert: string;
+  readonly key: string;
+  readonly ca: string;
+}
+
 export interface ResolvedFederationTls {
   readonly cert: string;
   readonly key: string;
@@ -163,18 +170,28 @@ function tlsPem(value: unknown, path: string): string {
   return value;
 }
 
-interface FederationTlsMaterial {
-  readonly cert: string;
-  readonly key: string;
-  readonly ca: string;
+interface FederationTlsMaterial extends FederationTlsCredentials {
   readonly host: string;
   readonly port: number;
 }
 
-function parseFederationTls(value: unknown): FederationTlsMaterial | null {
-  if (value === undefined) return null;
+const FEDERATION_TLS_FIELDS: readonly string[] = ['cert', 'key', 'ca'];
+
+/**
+ * Validate PEM credentials carried by `federation.tls` (or by a credential
+ * rotation call). The accepted key set is closed so a typo is reported instead
+ * of silently ignored, the certificate and CA must parse as X.509 and the
+ * private key must match the certificate. Returns an exact, frozen credential
+ * object usable for both initial configuration and hot rotation.
+ */
+export function parseFederationTlsCredentials(value: unknown): FederationTlsCredentials {
   if (!isPlainObject(value)) {
     throw new FederationConfigError('federation.tls must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!FEDERATION_TLS_FIELDS.includes(key)) {
+      throw new FederationConfigError(`federation.tls.${key} is not a supported field`);
+    }
   }
   const cert = tlsPem(value.cert, 'federation.tls.cert');
   const key = tlsPem(value.key, 'federation.tls.key');
@@ -189,15 +206,32 @@ function parseFederationTls(value: unknown): FederationTlsMaterial | null {
     if (error instanceof FederationConfigError) throw error;
     throw new FederationConfigError('federation.tls must carry valid certificate, key and CA PEM blocks');
   }
-  if (value.host !== undefined && (typeof value.host !== 'string' || value.host.length === 0)) {
+  return Object.freeze({ cert, key, ca });
+}
+
+function parseFederationTls(value: unknown): FederationTlsMaterial | null {
+  if (value === undefined) return null;
+  if (!isPlainObject(value)) {
+    throw new FederationConfigError('federation.tls must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!FEDERATION_TLS_FIELDS.includes(key) && key !== 'host' && key !== 'port') {
+      throw new FederationConfigError(`federation.tls.${key} is not a supported field`);
+    }
+  }
+  const credentials = parseFederationTlsCredentials({
+    cert: value.cert,
+    key: value.key,
+    ca: value.ca,
+  });
+  const record = value as Record<string, unknown>;
+  if (record.host !== undefined && (typeof record.host !== 'string' || record.host.length === 0)) {
     throw new FederationConfigError('federation.tls.host must be a non-empty string');
   }
   return {
-    cert,
-    key,
-    ca,
-    host: (value.host as string | undefined) ?? '127.0.0.1',
-    port: positiveInteger(value.port, 'federation.tls.port', 1, 65_535),
+    ...credentials,
+    host: (record.host as string | undefined) ?? '127.0.0.1',
+    port: positiveInteger(record.port, 'federation.tls.port', 1, 65_535),
   };
 }
 

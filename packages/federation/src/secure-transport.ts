@@ -6,6 +6,7 @@ import {
 import { NovaError, isPlainObject } from '@agentix-e/novadb-node';
 import {
   remoteStatusError,
+  type FederationTlsCredentials,
   type ResolvedFederationPeer,
   type ResolvedFederationTls,
 } from './federation.ts';
@@ -63,14 +64,22 @@ function peerEndpoint(url: string): { readonly host: string; readonly port: numb
  * correlated by message id; every request still carries the federation
  * bearer token and protocol header so the receiver applies the same origin,
  * allowlist and quota admission as the HTTP control bridge.
+ *
+ * The transport also supports an operator-driven credential rotation: the
+ * replacement certificate is built into a fresh transport before the live one
+ * is stopped, in-flight RPCs fail with `E_FEDERATION_UNAVAILABLE` (the durable
+ * outbox retries them), the listener is rebound with the new material and all
+ * peer channels are re-armed.
  */
 export class FederationSecureTransport {
   readonly #clusterId: string;
   readonly #timeoutMs: number;
   readonly #handler: FederationRpcHandler;
-  readonly #transport: TcpSecureTransport;
   readonly #peerIds: readonly string[];
   readonly #pending = new Map<string, PendingRpc>();
+  #transport: TcpSecureTransport;
+  #tls: ResolvedFederationTls;
+  #peers: TcpSecureTransportPeer[];
   #unsubscribe: (() => void) | null;
   #nextId = 1;
   #closed = false;
@@ -80,7 +89,8 @@ export class FederationSecureTransport {
     this.#timeoutMs = options.timeoutMs;
     this.#handler = options.handler;
     this.#peerIds = options.peers.map((peer) => peer.clusterId);
-    const peers: TcpSecureTransportPeer[] = options.peers.map((peer) => {
+    this.#tls = options.tls;
+    this.#peers = options.peers.map((peer) => {
       const endpoint = peerEndpoint(peer.url);
       return {
         nodeId: peer.clusterId,
@@ -89,16 +99,56 @@ export class FederationSecureTransport {
         transportNodeId: options.tls.peerNodeIds[peer.clusterId] as number,
       };
     });
-    this.#transport = new TcpSecureTransport({
-      nodeId: options.clusterId,
-      transportNodeId: options.tls.transportNodeId,
-      listen: { host: options.tls.host, port: options.tls.port },
-      peers,
-      tls: { cert: options.tls.cert, key: options.tls.key, ca: options.tls.ca },
-    });
+    this.#transport = this.#createTransport(this.#tls);
     this.#unsubscribe = this.#transport.onMessage((message) => {
       this.#onInbound(message.sourcePeerId, message.payload);
     });
+  }
+
+  #createTransport(tls: ResolvedFederationTls): TcpSecureTransport {
+    return new TcpSecureTransport({
+      nodeId: this.#clusterId,
+      transportNodeId: tls.transportNodeId,
+      listen: { host: tls.host, port: tls.port },
+      peers: this.#peers,
+      tls: { cert: tls.cert, key: tls.key, ca: tls.ca },
+    });
+  }
+
+  /**
+   * Rotate the PEM credentials used for federation peer mTLS. The replacement
+   * transport is constructed first (a rejected configuration leaves the live
+   * listener and channels untouched); in-flight requests then fail with
+   * `E_FEDERATION_UNAVAILABLE`, the previous listener is stopped, the new one
+   * binds the configured address and every peer channel is re-armed.
+   */
+  async reloadTls(credentials: FederationTlsCredentials): Promise<void> {
+    if (this.#closed) {
+      throw new NovaError('E_FEDERATION_UNAVAILABLE', 'federation mTLS transport is stopped');
+    }
+    const nextTls: ResolvedFederationTls = Object.freeze({ ...this.#tls, ...credentials });
+    const next = this.#createTransport(nextTls);
+    const previous = this.#transport;
+    const unsubscribe = this.#unsubscribe;
+    this.#unsubscribe = null;
+    if (unsubscribe !== null) unsubscribe();
+    for (const pending of this.#pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(
+        new NovaError('E_FEDERATION_UNAVAILABLE', 'federation mTLS transport credentials were rotated'),
+      );
+    }
+    this.#pending.clear();
+    await previous.stop();
+    this.#transport = next;
+    this.#tls = nextTls;
+    this.#unsubscribe = next.onMessage((message) => {
+      this.#onInbound(message.sourcePeerId, message.payload);
+    });
+    await next.start();
+    for (const peerId of this.#peerIds) {
+      await next.reconnect(peerId);
+    }
   }
 
   /** Bind the mTLS listener and arm a connection attempt to every peer. */

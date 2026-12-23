@@ -51,6 +51,12 @@ export interface ClusterFederationExtension {
   authorize(headers: IncomingMessage['headers']): void;
   start(): void | Promise<void>;
   stop(): Promise<void>;
+  /**
+   * Rotate the credentials of the layered federation peer transport when the
+   * extension runs one. The cluster forwards an operator-supplied value and
+   * returns the extension's reload summary; the extension validates it.
+   */
+  reloadTransportTls(input: unknown): Promise<{ readonly tlsReloads: number }>;
   onApplied(groupId: string, entry: RaftLogEntry, outcome: AppliedOutcome): void;
   summary(): ClusterFederationSummary;
   registerRoutes(registrar: ClusterRouteRegistrar): void;

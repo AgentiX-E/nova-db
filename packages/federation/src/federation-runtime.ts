@@ -51,6 +51,7 @@ import {
   validateBucketKeysReply,
   validateIngestReply,
   valueDigest,
+  type FederationTlsCredentials,
   type ResolvedFederationConfig,
   type ResolvedFederationPeer,
 } from './federation.ts';
@@ -152,6 +153,7 @@ export class FederationRuntime {
   #queue: Promise<void> = Promise.resolve();
   #timers: ReturnType<typeof setInterval>[] = [];
   #secure: FederationSecureTransport | null = null;
+  #tlsReloads = 0;
 
   constructor(options: FederationRuntimeOptions) {
     this.#config = options.config;
@@ -218,6 +220,25 @@ export class FederationRuntime {
     });
     await secure.start();
     this.#secure = secure;
+  }
+
+  /**
+   * Rotate the cross-datacenter mTLS credentials while the runtime keeps its
+   * outbox, inbox and timers. Rejects when the federation transport is not
+   * active (non-TLS configuration, not started or already stopped); the
+   * running transport keeps its previous credentials when the replacement
+   * fails validation or cannot be built.
+   */
+  async reloadTransportTls(
+    credentials: FederationTlsCredentials,
+  ): Promise<{ readonly tlsReloads: number }> {
+    const secure = this.#secure;
+    if (secure === null) {
+      throw new NovaError('E_FEDERATION_UNAVAILABLE', 'federation mTLS transport is not active');
+    }
+    await secure.reloadTls(credentials);
+    this.#tlsReloads += 1;
+    return { tlsReloads: this.#tlsReloads };
   }
 
   /** Dispatch one authenticated mTLS RPC request to the federation handlers. */
@@ -375,6 +396,7 @@ export class FederationRuntime {
       topology: this.#config.topology,
       acceptLocalWrites: this.#config.acceptLocalWrites,
       transport: this.#config.tls === null ? 'http' : 'mtls',
+      tlsReloads: this.#tlsReloads,
       bucketCount: this.#config.buckets,
       allow: this.#config.allow,
       timeoutMs: this.#config.timeoutMs,

@@ -175,12 +175,13 @@ function main(): void {
   }
   let config: ClusterNodeConfig;
   let clusterTls: ClusterTlsConfig | undefined;
+  let federation: FederationConfig | undefined;
   try {
     const raftPort = integerFlag(flagValue(argv, '--raft-port'), '--raft-port', 1, 65535) ?? 7100;
     const httpPort = integerFlag(flagValue(argv, '--http-port'), '--http-port', 0, 65535) ?? 8080;
     const groups = integerFlag(flagValue(argv, '--groups'), '--groups', 1, 1024) ?? 1;
     const authToken = process.env.NOVADB_CLUSTER_AUTH_TOKEN;
-    const federation = parseFederationFlags(argv);
+    federation = parseFederationFlags(argv);
     clusterTls = parseClusterTlsFlags(argv);
     config = {
       nodeId,
@@ -236,6 +237,26 @@ function main(): void {
           `novadb-federation TLS reload failed: ${error instanceof Error ? error.message : String(error)}\n`,
         );
       }
+    });
+  }
+  if (federation?.tls !== undefined) {
+    process.on('SIGHUP', () => {
+      void (async () => {
+        try {
+          const cert = tlsFile(argv, '--federation-tls-cert');
+          const key = tlsFile(argv, '--federation-tls-key');
+          const ca = tlsFile(argv, '--federation-tls-ca');
+          if (cert === undefined || key === undefined || ca === undefined) {
+            throw new Error('--federation-tls-cert/--federation-tls-key/--federation-tls-ca are required');
+          }
+          await node.reloadFederationTls({ cert, key, ca });
+          process.stdout.write('novadb-federation reloaded federation TLS credentials\n');
+        } catch (error) {
+          process.stderr.write(
+            `novadb-federation federation TLS reload failed: ${error instanceof Error ? error.message : String(error)}\n`,
+          );
+        }
+      })();
     });
   }
   process.once('SIGINT', shutdown);

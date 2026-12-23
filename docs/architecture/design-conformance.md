@@ -1848,10 +1848,10 @@ document faces over committed ontology records, with an `ontology` startup block
    three-replica Raft group sets with gateway federation and multi-process peer-loss,
    dead-letter and retry-recovery evidence are implemented and tested.
 4. **P1 transport and topology evidence.** Cluster consensus transport mTLS and runtime
-   credential rotation with revocation lists are DONE in D-N11a and D-N11b (federation
-   mTLS is DONE in D-N8f); long-running public nemesis/Jepsen-style
-   partition-heal reports and cross-DC latency/throughput measurements per the evaluation
-   protocol remain open.
+   credential rotation with revocation lists are DONE in D-N11a and D-N11b; federation
+   peer mTLS is DONE in D-N8f and its runtime credential rotation in D-N11c; long-running
+   public nemesis/Jepsen-style partition-heal reports and cross-DC latency/throughput
+   measurements per the evaluation protocol remain open.
 5. **P0 package layout remediation — DONE (D-N8l, D-N8m, D-N8n, D-N8o).**
    The kernel ontology projection is a node-local module with two worker bins and is gated
    by `scripts/layout-gate.mjs`. D-N8m moved the Workbench backend and browser assets into
@@ -2811,9 +2811,58 @@ document faces over committed ontology records, with an `ontology` startup block
 - **Honest remaining.** The cluster HTTP gateway still uses its HTTP-level bearer token
   (not TLS); CRL issuance and refresh cadence are the operator's responsibility (no OCSP
   stapling); rotation is in-memory and a restarted CLI re-reads its original file paths;
-  federation's own peer transport has no rotation or CRL hook yet; the three-process
-  federation plus cluster dual-mTLS run and cross-group atomic coordination, OWL 2 DL
-  classification, OGC/Trino and PostgreSQL remaining capabilities remain open P1 items.
+  federation's own peer transport has no CRL hook yet (runtime credential rotation is
+  D-N11c); cross-group atomic coordination, OWL 2 DL classification, OGC/Trino and
+  PostgreSQL remaining capabilities remain open P1 items.
+
+## D-N11c corrections (federation peer mTLS credential rotation)
+
+- **Gap.** D-N8f added mutual TLS to the federation peer transport and D-N11b added runtime
+  rotation and revocation for the cluster consensus transport, but the federation peer
+  transport still required a process restart to replace certificates, had no closed TLS
+  configuration key set and reported no rotation state. Its honest-remaining list named a
+  federation rotation hook as open.
+- **Implementation.** `parseFederationTlsCredentials` validates `{cert, key, ca}` with a
+  closed key set (any other key answers `federation.tls.<key> is not a supported field`),
+  requires parsable X.509 certificate and CA PEMs and enforces
+  `certificate.checkPrivateKey(createPrivateKey(key))`; `parseFederationConfig` applies the
+  same closed key set to `federation.tls` (allowing only `cert`, `key`, `ca`, `host` and
+  `port`). `FederationSecureTransport` builds the replacement `TcpSecureTransport` from a
+  fresh transport before touching live state, so a rejected configuration leaves the
+  running listener and channels serving; `reloadTls` then unsubscribes and fails pending
+  RPCs with `E_FEDERATION_UNAVAILABLE` (`credentials were rotated`), stops the previous
+  transport, swaps in the new credentials, binds the same listener address, re-arms every
+  peer channel and refuses calls on a stopped transport. `FederationRuntime` keeps an
+  active-TLS guard and rotation counter: `reloadTransportTls` rejects while the federation
+  transport is not active (`E_FEDERATION_UNAVAILABLE`) and reports the count as
+  `tlsReloads` in `GET /federation/status`. The federation extension validates credentials
+  and rejects non-TLS federations with `FederationConfigError('federation is not configured
+  with tls')`; `ClusterNode.reloadFederationTls` rejects closed nodes and nodes without a
+  federation extension before forwarding to the extension. `novadb-federation` registers a
+  second `SIGHUP` handler when `--federation-tls-*` is configured: it re-reads the cert,
+  key and CA files, awaits `reloadFederationTls`, writes `reloaded federation TLS
+  credentials` on success and `federation TLS reload failed: ...` on a named failure while
+  the previous credentials keep serving.
+
+- **Evidence.** `packages/federation/test/federation-mtls-reload.test.ts` adds four real
+  tests (closed-key parser and PEM matrix, secure transport rotation with an in-flight RPC
+  failing `E_FEDERATION_UNAVAILABLE` and a post-rotation round trip plus stopped-transport
+  refusal, two real `ClusterNode`s replicating in both directions across rotations of both
+  peers with invalid-material and unknown-key rejection, and the no-federation / non-TLS /
+  closed error branches); `packages/federation/test/federation-mtls-cli-reload.test.ts`
+  adds two real-process tests (one `novadb-federation` process with consensus and peer TLS
+  rotating both file sets on `SIGHUP` and surviving a bad peer key, and two independent
+  `novadb-federation` processes replicating over consensus plus federation mTLS through a
+  `SIGHUP` rotation). The fixtures gain a CA re-sign helper with the same common name.
+  Coverage gate result: 830 real tests (829 pass, one `psql` interoperability test skipped
+  because `psql` is absent in this sandbox), 134 source files at or above 95 percent in
+  all four dimensions with 112 at 100 percent, lint clean across 287 modules, layout gate
+  11 documented packages with 0 deviations, documentation gate passing; cost CNY 0.
+- **Honest remaining.** The base `TcpSecureTransport` exposes no revocation-list input, so
+  federation peer rotation swaps certificate, key and CA but has no CRL yet; the listener
+  is stopped and rebound during a rotation (a short window where in-flight calls fail and
+  are retried by the outbox) rather than swapped in place; rotation state is in memory and
+  a restarted CLI re-reads its original file paths.
 
 ## Rules for future iterations
 

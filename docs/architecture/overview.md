@@ -175,6 +175,23 @@ group and connects the same peers over a real TCP transport.
   Both CLIs accept `--tls-crl` and on `SIGHUP` re-read cert, key, CA and CRL files and call
   `reloadTls`, keeping the old context and logging a named failure if the new files are
   invalid.
+- **Federation credential rotation (D-N11c).** `FederationTlsCredentials` (`cert`, `key`,
+  `ca`) is validated by `parseFederationTlsCredentials`, which rejects any key outside the
+  closed set (`federation.tls.<key> is not a supported field`), unparsable X.509 PEMs and a
+  key that does not match the certificate; `parseFederationConfig` applies the same closed
+  key set to `federation.tls` (plus `host` and `port`). `FederationSecureTransport.reloadTls`
+  constructs the replacement transport (same transport node id, listener address and peer
+  wire ids) before touching live state, so an invalid replacement leaves the running
+  listener serving; it then fails pending RPCs with `E_FEDERATION_UNAVAILABLE`, stops the
+  previous listener, binds the new material on the same address and re-arms every peer
+  channel so the durable outbox retries over the new credentials. `FederationRuntime`
+  exposes `reloadTransportTls(credentials)` and reports the successful rotation count as
+  `tlsReloads` in `GET /federation/status`; the layered extension rejects non-TLS
+  federations with `FederationConfigError`, and `ClusterNode.reloadFederationTls` rejects
+  closed nodes and nodes without a federation extension before forwarding. `novadb-federation`
+  reloads `--federation-tls-cert`, `--federation-tls-key` and `--federation-tls-ca` on
+  `SIGHUP` (independently of the consensus TLS reload) and logs named failures while keeping
+  the previous material.
 - **Partitions and forwarding.** A follower forwards writes and reads to its known leader.
   Injected partitions block both outbound and inbound traffic for named peers; without a
   reachable majority, writes fail with `E_NO_QUORUM` and linearizable reads fail with
