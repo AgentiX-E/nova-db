@@ -691,7 +691,13 @@ result sets must carry `{queryRef, columns, rows}` with unique non-empty columns
 JSON row objects, finite numbers and the configured result/row caps. Corrupt
 state refuses startup with `500 E_WORKBENCH_STATE_CORRUPT`; a failed write answers
 `500 E_WORKBENCH_STATE_PERSIST_FAILED` while retaining the in-memory update; setting
-`workbench.persistence.enabled: false` keeps session state in process memory only. `POST /workbench/replay` verifies the chain first
+`workbench.persistence.enabled: false` keeps session state in process memory only. Since
+D-N9p a write from one process merges onto the file another process persisted instead of
+replacing it: only this process's pending link publishes/rebases, view and result-set
+changes and audit appends are replayed onto the re-read on-disk state under the exclusive
+lock, audit entries are re-chained onto the persisted head, views and result sets are
+re-bounded by the configured caps, and corrupt tenant state fails the write with
+`500 E_WORKBENCH_STATE_CORRUPT` without overwriting the file. `POST /workbench/replay` verifies the chain first
 (`409 E_AUDIT_CHAIN_BROKEN` with `brokenAt` and no recomputation when it is broken), then
 recomputes each audited stream against live views and compares digests, reporting the first
 divergence as `409 E_REPLAY_DIVERGED` with `seq`, `expected` and `actual`. Audit routes are
@@ -794,8 +800,11 @@ audit logs, stored view descriptors and cached result sets persist to
 whole state file on every publish, rebase, audit append, view/layout store, deletion or
 chart compile; writers in different processes sharing one data directory are serialized
 by an exclusive `workbench-state.json.lock` file (bounded wait, 409
-`E_WORKBENCH_STATE_LOCKED`, stale locks older than 30 s reclaimed), but the last writer's
-snapshot still replaces the whole file rather than merging concurrent processes' tenants.
+`E_WORKBENCH_STATE_LOCKED`, stale locks older than 30 s reclaimed); since D-N9p writers
+merge their pending link, view, result-set and audit changes onto the re-read on-disk
+state under that lock instead of replacing concurrent processes' tenants (audit entries
+are re-chained onto the persisted head and views/result sets are re-bounded by the
+configured caps).
 Cached
 result sets are snapshots of the rows at compile time rather than re-queried on restore,
 and a restarted server only serves `queryRef` rows that were cached before shutdown. Layout
@@ -1493,7 +1502,7 @@ through the control plane).
 | Extension switches | `extensions.workbench`, `extensions.ai`, `extensions.monitor`, `extensions.aws`, `extensions.gcp`, `extensions.mqs`, `extensions.virtualization` | startup | all `true`; each value must be a boolean; disabling a capability removes its routes, static assets, OpenAI facade and `/capabilities` entry (requests answer `404 E_NOT_FOUND`) |
 | Ontology learning | `ontology.learning.enabled`, `ontology.learning.stopwords`, `ontology.learning.minCount`, `ontology.learning.maxWords`, `ontology.learning.minCohesion`, `ontology.learning.maxRepair` | startup | disabled, `[]`, `1` (`1`–`1000000`), `3` (`1`–`8`), `0.5` (`0`–`1`), `0` (`0`–`16`) |
 | Workbench session | `workbench.link.maxHops`, `workbench.link.channels`, `workbench.transports.offered`, `workbench.transports.accept`, `workbench.transports.require`, `workbench.transports.mode`, `workbench.audit.enabled`, `workbench.actionForwarding` | startup | `16`, `[]`, `["sse","long-poll"]`, `[]`, `["transport.resume"]`, `"strict"`, `false`, `true` |
-| Workbench session persistence | `workbench.persistence.enabled` | startup | `true`; atomically writes link buses, audit chains, stored views and cached result sets to `workbench-state.json` in `dataDir` (mode `0600`, schema version 2 with version 1 migration) and restores them on restart |
+| Workbench session persistence | `workbench.persistence.enabled` | startup | `true`; atomically writes link buses, audit chains, stored views and cached result sets to `workbench-state.json` in `dataDir` (mode `0600`, schema version 2 with version 1 migration), merges concurrent processes' pending changes under the lock file instead of replacing the file, and restores them on restart |
 | Workbench control plane | `workbench.copy.availableLocales`, `workbench.copy.defaultLocale`, `workbench.copy.fallbackLocale`, `workbench.copy.catalogs`, `workbench.supportedMajors`, `workbench.allowThirdPartyRenderers`, `workbench.rendererDefaultPriority` | startup | `["zh-CN"]`, `"zh-CN"`, `null`, `{}`, `[1]`, `false`, `100` |
 | Mapping and calibration | `ontology.mapping.shortlistSize`, `ontology.mapping.sync.enabled`, `ontology.mapping.sync.intervalMillis`, `ontology.mapping.sync.autoPublish` | startup / HTTP | `8`, disabled, `60000` (`1`–`86400000`), frozen `false` |
 | Transport and retries | `ai.transport.maxRetries`, `ai.transport.timeoutMs`, `ai.transport.retryBudgetMs` | startup | `8`, `60000`, `120000` |

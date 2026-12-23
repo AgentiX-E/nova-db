@@ -5,6 +5,7 @@ import {
   openSync,
   readFileSync,
   renameSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -72,6 +73,12 @@ export function workbenchStateText(value: unknown, field: string): string {
  * holder pid and acquisition time; locks older than the stale window are
  * reclaimed so a crashed holder cannot block persistence forever.
  */
+/** Merge callback invoked under the write lock with the persisted state and the caller's state. */
+export type WorkbenchStateMerge = (
+  current: PersistedWorkbenchState,
+  incoming: PersistedWorkbenchState,
+) => PersistedWorkbenchState;
+
 export class WorkbenchStateStore {
   readonly #enabled: boolean;
   readonly #path: string;
@@ -103,6 +110,10 @@ export class WorkbenchStateStore {
     } catch (error) {
       throw workbenchStateCorrupt(`state file cannot be read: ${String(error)}`);
     }
+    return this.#parse(text);
+  }
+
+  #parse(text: string): PersistedWorkbenchState {
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);
@@ -122,14 +133,33 @@ export class WorkbenchStateStore {
     return { version: WORKBENCH_STATE_VERSION, tenants };
   }
 
-  save(state: PersistedWorkbenchState): void {
-    if (!this.#enabled) return;
+  /**
+   * Write the state atomically under the cross-process lock. When a merge
+   * callback is supplied and a state file already exists, the callback runs
+   * while the lock is held and its result is written instead of the caller's
+   * snapshot, so concurrent processes merge instead of clobbering each other.
+   * Returns the state that was actually persisted.
+   */
+  save(state: PersistedWorkbenchState, merge?: WorkbenchStateMerge): PersistedWorkbenchState {
+    if (!this.#enabled) return state;
     const temporary = `${this.#path}.tmp`;
     let release: (() => void) | undefined;
+    let outcome = state;
     try {
       mkdirSync(dirname(this.#path), { recursive: true });
       release = this.#acquireLock();
-      writeFileSync(temporary, `${JSON.stringify(state)}\n`, { encoding: 'utf8', mode: 0o600 });
+      if (merge !== undefined) {
+        let text: string | null = null;
+        try {
+          text = readFileSync(this.#path, 'utf8');
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+            throw workbenchStateCorrupt(`state file cannot be read: ${String(error)}`);
+          }
+        }
+        if (text !== null) outcome = merge(this.#parse(text), state);
+      }
+      writeFileSync(temporary, `${JSON.stringify(outcome)}\n`, { encoding: 'utf8', mode: 0o600 });
       renameSync(temporary, this.#path);
     } catch (error) {
       try {
@@ -145,6 +175,7 @@ export class WorkbenchStateStore {
     } finally {
       release?.();
     }
+    return outcome;
   }
 
   #acquireLock(): () => void {
@@ -159,11 +190,7 @@ export class WorkbenchStateStore {
           closeSync(fd);
         }
         return () => {
-          try {
-            unlinkSync(lockPath);
-          } catch {
-            // A stale-lock reclaimer may already have removed the lock file.
-          }
+          rmSync(lockPath, { force: true });
         };
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
@@ -200,10 +227,6 @@ export class WorkbenchStateStore {
       // Malformed lock content is treated as stale.
     }
     if (!stale) return;
-    try {
-      unlinkSync(lockPath);
-    } catch {
-      // Another process may have released or reclaimed the lock concurrently.
-    }
+    rmSync(lockPath, { force: true });
   }
 }

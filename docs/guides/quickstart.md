@@ -474,10 +474,12 @@ curl -s http://127.0.0.1:8080/workbench/audit
 curl -s -X POST http://127.0.0.1:8080/workbench/replay
 ```
 
-Link buses and audit chains are persisted by default (`workbench.persistence.enabled:
-true`) to `workbench-state.json` in the data directory with an atomic replace and mode
-`0600`, so they survive a restart; set `workbench.persistence.enabled: false` to keep them
-in process memory only. Stored view descriptors and result caches are not persisted.
+Link buses, audit chains, stored views and cached result sets are persisted by default
+(`workbench.persistence.enabled: true`) to `workbench-state.json` in the data directory
+with an atomic replace and mode `0600`, so they survive a restart; set
+`workbench.persistence.enabled: false` to keep them in process memory only. Concurrent
+processes sharing one directory merge their pending link, view, result-set and audit
+changes onto the re-read state under the lock file instead of replacing the whole file.
 
 The control plane adds stored descriptors, layouts, window pagination, locale copy and
 action dispatch:

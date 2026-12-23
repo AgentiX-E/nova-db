@@ -53,6 +53,7 @@ import {
   WorkbenchStateStore,
   workbenchStateCorrupt,
   workbenchStateRecord,
+  type PersistedWorkbenchState,
 } from './state.ts';
 
 const DEFAULT_MAX_CACHED_RESULTS = 64;
@@ -142,6 +143,10 @@ export interface FollowStreamOptions {
 export interface FollowStreamHandle {
   readonly close: () => void;
 }
+
+type PendingLinkOp =
+  | { readonly kind: 'publish'; readonly channel: string; readonly value: JsonValue }
+  | { readonly kind: 'rebase'; readonly epoch: number };
 
 interface FollowSubscriber {
   readonly tenant: string;
@@ -366,6 +371,10 @@ export class WorkbenchService {
   readonly #audits = new Map<string, WorkbenchAuditLog>();
   readonly #followers = new Set<FollowSubscriber>();
   readonly #stateStore: WorkbenchStateStore | null;
+  readonly #pendingLinks = new Map<string, PendingLinkOp[]>();
+  readonly #pendingViews = new Map<string, Map<string, ViewDescriptor | null>>();
+  readonly #pendingData = new Map<string, Map<string, RestoredResultSet | null>>();
+  readonly #pendingAudit = new Map<string, AuditAppendInput[]>();
 
   constructor(engine: WorkbenchQueryEngine, options: WorkbenchServiceOptions = {}) {
     this.#engine = engine;
@@ -519,6 +528,7 @@ export class WorkbenchService {
     columns: readonly string[],
     rows: readonly Readonly<Record<string, unknown>>[],
   ): void {
+    if (rows.length > this.#maxCachedRows) return;
     let table = this.#data.get(tenant);
     if (table === undefined) {
       table = new Map();
@@ -532,12 +542,15 @@ export class WorkbenchService {
       const evicted = table.get(oldestKey)!;
       table.delete(oldestKey);
       total -= evicted.rows.length;
+      this.#recordData(tenant, oldestKey, null);
     }
-    if (rows.length > this.#maxCachedRows) return;
     table.set(queryRef, { columns: [...columns], rows });
-    while (table.size > this.#maxCachedResults) {
+    this.#recordData(tenant, queryRef, { queryRef, columns: [...columns], rows });
+    for (;;) {
+      if (table.size <= this.#maxCachedResults) break;
       const oldestKey = table.keys().next().value as string;
       table.delete(oldestKey);
+      this.#recordData(tenant, oldestKey, null);
     }
   }
 
@@ -553,6 +566,54 @@ export class WorkbenchService {
       table.delete(oldestKey);
     }
     table.set(view.viewId, view);
+    this.#recordView(tenant, view.viewId, view);
+  }
+
+  #tracksPersistedChanges(): boolean {
+    const store = this.#stateStore;
+    return store !== null && store.enabled;
+  }
+
+  #recordView(tenant: string, viewId: string, view: ViewDescriptor | null): void {
+    if (!this.#tracksPersistedChanges()) return;
+    let table = this.#pendingViews.get(tenant);
+    if (table === undefined) {
+      table = new Map();
+      this.#pendingViews.set(tenant, table);
+    }
+    table.delete(viewId);
+    table.set(viewId, view);
+  }
+
+  #recordData(tenant: string, queryRef: string, entry: RestoredResultSet | null): void {
+    if (!this.#tracksPersistedChanges()) return;
+    let table = this.#pendingData.get(tenant);
+    if (table === undefined) {
+      table = new Map();
+      this.#pendingData.set(tenant, table);
+    }
+    table.delete(queryRef);
+    table.set(queryRef, entry);
+  }
+
+  #recordLink(tenant: string, op: PendingLinkOp): void {
+    if (!this.#tracksPersistedChanges()) return;
+    let ops = this.#pendingLinks.get(tenant);
+    if (ops === undefined) {
+      ops = [];
+      this.#pendingLinks.set(tenant, ops);
+    }
+    ops.push(op);
+  }
+
+  #recordAudit(tenant: string, input: AuditAppendInput): void {
+    if (!this.#tracksPersistedChanges()) return;
+    let entries = this.#pendingAudit.get(tenant);
+    if (entries === undefined) {
+      entries = [];
+      this.#pendingAudit.set(tenant, entries);
+    }
+    entries.push(input);
   }
 
   getData(
@@ -591,6 +652,7 @@ export class WorkbenchService {
     }
     table.delete(queryRef);
     if (table.size === 0) this.#data.delete(tenant);
+    this.#recordData(tenant, queryRef, null);
     this.#persist();
     return { evicted: queryRef, rows: cached.rows.length };
   }
@@ -611,6 +673,7 @@ export class WorkbenchService {
     }
     table.delete(viewId);
     if (table.size === 0) this.#views.delete(tenant);
+    this.#recordView(tenant, viewId, null);
     const ownRefs = new Set<string>();
     collectQueryRefs(view, ownRefs);
     const survivingRefs = new Set<string>();
@@ -623,6 +686,7 @@ export class WorkbenchService {
       for (const queryRef of [...ownRefs].sort()) {
         if (survivingRefs.has(queryRef) || !data.has(queryRef)) continue;
         data.delete(queryRef);
+        this.#recordData(tenant, queryRef, null);
         evictedQueryRefs.push(queryRef);
       }
       if (data.size === 0) this.#data.delete(tenant);
@@ -860,6 +924,7 @@ export class WorkbenchService {
       viewId,
       ...(body.epoch === undefined ? {} : { epoch: body.epoch as number }),
     });
+    this.#recordLink(tenant, { kind: 'publish', channel: delivery.channel, value: delivery.value });
     this.#persist();
     this.#notifyFollowers(tenant, {
       kind: 'publish',
@@ -885,6 +950,7 @@ export class WorkbenchService {
       throw new NovaError('E_LINK_BAD_INPUT', 'epoch must be an integer');
     }
     const result = this.#linkBus(tenant).rebase(epoch);
+    this.#recordLink(tenant, { kind: 'rebase', epoch });
     this.#persist();
     this.#notifyFollowers(tenant, {
       kind: 'rebase',
@@ -911,9 +977,11 @@ export class WorkbenchService {
   #appendAudit(tenant: string, input: Omit<AuditAppendInput, 'tick'>): WorkbenchAuditEntry | undefined {
     if (!this.#auditEnabled) return undefined;
     const log = this.#auditLog(tenant);
-    const entry = log.append({ tick: log.length, ...input });
+    const full: AuditAppendInput = { tick: log.length, ...input };
+    log.append(full);
+    this.#recordAudit(tenant, full);
     this.#persist();
-    return entry;
+    return this.#audits.get(tenant)?.entries().at(-1);
   }
 
   #restoreState(): void {
@@ -921,6 +989,14 @@ export class WorkbenchService {
     if (store === null) return;
     const loaded = store.load();
     if (loaded === null) return;
+    this.#applyPersistedState(loaded);
+  }
+
+  #applyPersistedState(loaded: PersistedWorkbenchState): void {
+    const links = new Map<string, LinkBus>();
+    const audits = new Map<string, WorkbenchAuditLog>();
+    const views = new Map<string, Map<string, ViewDescriptor>>();
+    const data = new Map<string, Map<string, CachedRows>>();
     for (const tenant of Object.keys(loaded.tenants).sort()) {
       try {
         if (tenant.length === 0) {
@@ -934,14 +1010,23 @@ export class WorkbenchService {
         }
         if (!('links' in raw)) throw workbenchStateCorrupt('links is required');
         if (!Array.isArray(raw.audit)) throw workbenchStateCorrupt('audit must be an array');
-        this.#linkBus(tenant).restoreState(raw.links);
-        if (this.#auditEnabled) this.#auditLog(tenant).restoreState(raw.audit);
+        const bus = new LinkBus({
+          ...(this.#linkMaxHops === undefined ? {} : { maxHops: this.#linkMaxHops }),
+          channels: this.#linkChannels,
+        });
+        bus.restoreState(raw.links);
+        links.set(tenant, bus);
+        if (this.#auditEnabled) {
+          const log = new WorkbenchAuditLog();
+          log.restoreState(raw.audit);
+          audits.set(tenant, log);
+        }
         if ('views' in raw) {
-          const views = restoreViews(raw.views, this.#maxViews);
-          if (views.length > 0) {
+          const restored = restoreViews(raw.views, this.#maxViews);
+          if (restored.length > 0) {
             const table = new Map<string, ViewDescriptor>();
-            for (const view of views) table.set(view.viewId, view);
-            this.#views.set(tenant, table);
+            for (const view of restored) table.set(view.viewId, view);
+            views.set(tenant, table);
           }
         }
         if ('data' in raw) {
@@ -951,7 +1036,7 @@ export class WorkbenchService {
             for (const result of results) {
               table.set(result.queryRef, { columns: result.columns, rows: result.rows });
             }
-            this.#data.set(tenant, table);
+            data.set(tenant, table);
           }
         }
       } catch (error) {
@@ -959,6 +1044,144 @@ export class WorkbenchService {
         throw workbenchStateCorrupt(`tenants.${tenant}: ${message}`);
       }
     }
+    this.#links.clear();
+    for (const [tenant, bus] of links) this.#links.set(tenant, bus);
+    this.#audits.clear();
+    for (const [tenant, log] of audits) this.#audits.set(tenant, log);
+    this.#views.clear();
+    for (const [tenant, table] of views) this.#views.set(tenant, table);
+    this.#data.clear();
+    for (const [tenant, table] of data) this.#data.set(tenant, table);
+  }
+
+  /**
+   * Merge this process's pending changes onto the state another process may
+   * have persisted while this one was holding an older snapshot. Only local
+   * mutations recorded since the last successful persist are replayed, so
+   * stale snapshots never resurrect deleted views or clobber other tenants.
+   */
+  #mergeState(current: PersistedWorkbenchState): PersistedWorkbenchState {
+    const tenantIds = new Set<string>([
+      ...Object.keys(current.tenants),
+      ...this.#pendingLinks.keys(),
+      ...this.#pendingViews.keys(),
+      ...this.#pendingData.keys(),
+      ...this.#pendingAudit.keys(),
+    ]);
+    const tenants: Record<string, unknown> = {};
+    for (const tenant of [...tenantIds].sort()) {
+      const base =
+        current.tenants[tenant] ??
+        ({ links: { epoch: 0, seq: 0, channels: [] }, audit: [], views: [], data: [] } as const);
+      const touched =
+        this.#pendingLinks.has(tenant) ||
+        this.#pendingViews.has(tenant) ||
+        this.#pendingData.has(tenant) ||
+        this.#pendingAudit.has(tenant);
+      if (!touched) {
+        tenants[tenant] = base;
+        continue;
+      }
+      try {
+        tenants[tenant] = this.#mergeTenantRecord(
+          tenant,
+          workbenchStateRecord(base, 'tenant'),
+        );
+      } catch (error) {
+        const message = String(error).replace(/^NovaError:\s+/, '');
+        throw workbenchStateCorrupt(`tenants.${tenant}: ${message}`);
+      }
+    }
+    return { version: WORKBENCH_STATE_VERSION, tenants };
+  }
+
+  #mergeTenantRecord(tenant: string, raw: Record<string, unknown>): Record<string, unknown> {
+    for (const key of Object.keys(raw)) {
+      if (key !== 'links' && key !== 'audit' && key !== 'views' && key !== 'data') {
+        throw workbenchStateCorrupt(`unknown tenant key ${key}`);
+      }
+    }
+    if (!('links' in raw)) throw workbenchStateCorrupt('links is required');
+    if (!Array.isArray(raw.audit)) throw workbenchStateCorrupt('audit must be an array');
+    let links = raw.links;
+    const linkOps = this.#pendingLinks.get(tenant);
+    if (linkOps !== undefined && linkOps.length > 0) {
+      const bus = new LinkBus({
+        ...(this.#linkMaxHops === undefined ? {} : { maxHops: this.#linkMaxHops }),
+        channels: this.#linkChannels,
+      });
+      bus.restoreState(links);
+      for (const op of linkOps) {
+        if (op.kind === 'publish') {
+          bus.publish({
+            channel: op.channel,
+            value: op.value,
+            viewId: 'novadb-workbench-merge',
+          });
+        } else if (op.epoch > bus.epoch) {
+          bus.rebase(op.epoch);
+        }
+      }
+      links = bus.exportState();
+    }
+    let audit: unknown = raw.audit;
+    const auditAppends = this.#pendingAudit.get(tenant);
+    if (auditAppends !== undefined && auditAppends.length > 0) {
+      const log = new WorkbenchAuditLog();
+      log.restoreState(audit);
+      for (const append of auditAppends) log.append(append);
+      audit = log.exportState();
+    }
+    let views: readonly ViewDescriptor[] | undefined;
+    if ('views' in raw) views = restoreViews(raw.views, this.#maxViews);
+    const pendingViewEntries = this.#pendingViews.get(tenant);
+    if (pendingViewEntries !== undefined && pendingViewEntries.size > 0) {
+      const table = new Map<string, ViewDescriptor>();
+      for (const view of views ?? []) table.set(view.viewId, view);
+      for (const [viewId, view] of pendingViewEntries) {
+        table.delete(viewId);
+        if (view !== null) table.set(viewId, view);
+      }
+      while (table.size > this.#maxViews) {
+        const oldest = table.keys().next().value as string;
+        table.delete(oldest);
+      }
+      views = [...table.values()];
+    }
+    let data: readonly RestoredResultSet[] | undefined;
+    if ('data' in raw) data = restoreResults(raw.data, this.#maxCachedResults, this.#maxCachedRows);
+    const pendingDataEntries = this.#pendingData.get(tenant);
+    if (pendingDataEntries !== undefined && pendingDataEntries.size > 0) {
+      const table = new Map<string, CachedRows>();
+      for (const entry of data ?? []) {
+        table.set(entry.queryRef, { columns: entry.columns, rows: entry.rows });
+      }
+      for (const [queryRef, entry] of pendingDataEntries) {
+        table.delete(queryRef);
+        if (entry !== null) table.set(queryRef, { columns: entry.columns, rows: entry.rows });
+      }
+      let totalRows = 0;
+      for (const cached of table.values()) totalRows += cached.rows.length;
+      while (table.size > 0 && totalRows > this.#maxCachedRows) {
+        const oldest = table.keys().next().value as string;
+        const evicted = table.get(oldest)!;
+        table.delete(oldest);
+        totalRows -= evicted.rows.length;
+      }
+      while (table.size > this.#maxCachedResults) {
+        const oldest = table.keys().next().value as string;
+        table.delete(oldest);
+      }
+      data = [...table.entries()].map(([queryRef, cached]) => ({
+        queryRef,
+        columns: cached.columns,
+        rows: cached.rows,
+      }));
+    }
+    const out: Record<string, unknown> = { links, audit };
+    if (views !== undefined) out.views = views;
+    if (data !== undefined) out.data = data;
+    return out;
   }
 
   #persist(): void {
@@ -995,7 +1218,13 @@ export class WorkbenchService {
         data,
       };
     }
-    store.save({ version: WORKBENCH_STATE_VERSION, tenants });
+    const incoming: PersistedWorkbenchState = { version: WORKBENCH_STATE_VERSION, tenants };
+    const merged = store.save(incoming, (current) => this.#mergeState(current));
+    this.#applyPersistedState(merged);
+    this.#pendingLinks.clear();
+    this.#pendingViews.clear();
+    this.#pendingData.clear();
+    this.#pendingAudit.clear();
   }
 
   audit(tenant: string): WorkbenchAuditView {

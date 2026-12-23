@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { parseUserConfig } from '../src/config.ts';
 import { NovaError } from '../src/errors.ts';
 import { createNovaServer, type NovaServer } from '../src/http/server.ts';
@@ -404,7 +404,9 @@ test('workbench service restores persisted session state and rejects corrupt ten
     assertNova(() => quiet.audit('t1'), 'E_NOT_FOUND', 'workbench session audit is disabled');
     quiet.linkPublish('t1', { channel: 'selection.class', value: 'v3', viewId: 'view-a' });
     const quietSaved = asRecord(asRecord(asRecord(JSON.parse(readFileSync(statePath, 'utf8'))).tenants).t1);
-    assert.deepEqual(quietSaved.audit, []);
+    const preservedAudit = quietSaved.audit as Record<string, unknown>[];
+    assert.equal(preservedAudit.length, 1);
+    assert.equal(preservedAudit[0]?.hash, entry.hash);
 
     writeState(statePath, {
       version: WORKBENCH_STATE_VERSION,
@@ -932,6 +934,432 @@ test('workbench state store serializes writers with a cross-process file lock', 
     );
   } finally {
     if (child.exitCode === null) child.kill();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('workbench state store merge runs under lock and never clobbers corrupt state', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-merge-store-'));
+  try {
+    const path = join(dir, WORKBENCH_STATE_FILENAME);
+    const store = new WorkbenchStateStore({ enabled: true, path });
+    const base = {
+      version: WORKBENCH_STATE_VERSION as typeof WORKBENCH_STATE_VERSION,
+      tenants: { a: { links: { epoch: 0, seq: 0, channels: [] }, audit: [] } },
+    };
+    let calls = 0;
+    const noMerge = store.save(base, () => {
+      calls += 1;
+      return base;
+    });
+    assert.equal(calls, 0);
+    assert.deepEqual(noMerge, base);
+
+    const incoming = {
+      version: WORKBENCH_STATE_VERSION as typeof WORKBENCH_STATE_VERSION,
+      tenants: { b: { links: { epoch: 0, seq: 0, channels: [] }, audit: [] } },
+    };
+    const mergedOutcome = store.save(incoming, (current, next) => {
+      calls += 1;
+      assert.deepEqual(current, base);
+      assert.deepEqual(next, incoming);
+      return {
+        version: WORKBENCH_STATE_VERSION,
+        tenants: { ...current.tenants, ...next.tenants },
+      };
+    });
+    assert.equal(calls, 1);
+    assert.deepEqual(Object.keys(mergedOutcome.tenants).sort(), ['a', 'b']);
+    assert.deepEqual(store.load(), mergedOutcome);
+
+    const disabled = new WorkbenchStateStore({ enabled: false, path: join(dir, 'off.json') });
+    const passthrough = disabled.save(incoming, () => {
+      calls += 1;
+      return base;
+    });
+    assert.equal(calls, 1);
+    assert.deepEqual(passthrough, incoming);
+
+    const sentinel = new WorkbenchStateStore({ enabled: true, path: join(dir, 'missing.json') });
+    const created = sentinel.save(base, (current) => current);
+    assert.deepEqual(created, base);
+
+    writeFileSync(path, '{bad', 'utf8');
+    assertNova(
+      () => store.save(incoming, (current) => current),
+      'E_WORKBENCH_STATE_CORRUPT',
+      'state file is not valid JSON',
+    );
+    assert.equal(readFileSync(path, 'utf8'), '{bad');
+    assert.equal(existsSync(`${path}.tmp`), false);
+
+    const boom = store.save.bind(store);
+    writeFileSync(path, JSON.stringify(base), 'utf8');
+    assertNova(
+      () =>
+        boom(incoming, () => {
+          throw new NovaError('E_VIEW_BAD_INPUT', 'merge failed');
+        }),
+      'E_VIEW_BAD_INPUT',
+      'merge failed',
+    );
+    assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), base);
+    assert.equal(existsSync(`${path}.tmp`), false);
+
+    const unreadableDir = join(dir, 'dir-current');
+    mkdirSync(unreadableDir);
+    const unreadable = new WorkbenchStateStore({ enabled: true, path: unreadableDir });
+    assertNova(
+      () => unreadable.save(incoming, (current) => current),
+      'E_WORKBENCH_STATE_CORRUPT',
+      /state file cannot be read/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('concurrent workbench services merge views, result sets, links and audit chains', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-concurrent-'));
+  const engineDir = join(dir, 'engine');
+  mkdirSync(engineDir);
+  const statePath = join(dir, 'state.json');
+  const channels = [
+    { channel: 'selection.class', type: 'id' as const },
+    { channel: 'filter.region', type: 'filter' as const },
+  ];
+  const options = {
+    statePath,
+    linkChannels: channels,
+    auditEnabled: true,
+    maxViewsPerTenant: 3,
+    maxCachedResultsPerTenant: 2,
+    maxCachedRowsPerTenant: 4,
+  };
+  try {
+    const engine = Engine.open({ dataDir: engineDir, fsync: false, limits: LIMITS });
+    engine.createTable({ tableName: 'sales', key: { partitionKey: 'region' } }, undefined, 't1');
+    engine.putItem('sales', { partitionKey: 'East' }, { region: 'East', revenue: 120 }, { tenant: 't1' });
+    engine.putItem('sales', { partitionKey: 'West' }, { region: 'West', revenue: 80 }, { tenant: 't1' });
+    const first = new WorkbenchService(engine, options);
+    const second = new WorkbenchService(engine, options);
+
+    first.storeDescriptor('t1', {
+      viewId: 'view-a',
+      kind: 'chart.board',
+      payload: { queryRef: 'query:a' },
+    });
+    second.storeDescriptor('t1', {
+      viewId: 'view-b',
+      kind: 'chart.board',
+      payload: { queryRef: 'query:b' },
+    });
+    assert.deepEqual(second.listViews('t1').map((view) => view.viewId), ['view-a', 'view-b']);
+    first.linkPublish('t1', { channel: 'selection.class', value: 'one', viewId: 'view-a' });
+    assert.deepEqual(first.listViews('t1').map((view) => view.viewId), ['view-a', 'view-b']);
+    second.linkPublish('t1', {
+      channel: 'filter.region',
+      value: { region: 'east' },
+      viewId: 'view-b',
+    });
+    const merged = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
+    const t1 = asRecord(asRecord(merged.tenants).t1);
+    assert.deepEqual(t1.links, {
+      epoch: 0,
+      seq: 2,
+      channels: [
+        { channel: 'filter.region', value: { region: 'east' } },
+        { channel: 'selection.class', value: 'one' },
+      ],
+    });
+    assert.deepEqual(second.linkSnapshot('t1').seq, 2);
+
+    first.stream('t1', 'view-a');
+    second.stream('t1', 'view-b');
+    const audited = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
+    const auditEntries = asRecord(asRecord(audited.tenants).t1).audit as Record<string, unknown>[];
+    assert.equal(auditEntries.length, 2);
+    assert.equal(auditEntries[1]?.prev, auditEntries[0]?.hash);
+    const secondAudit = second.audit('t1');
+    assert.equal(secondAudit.length, 2);
+    assert.deepEqual(secondAudit.verification, { ok: true });
+    const fresh = new WorkbenchService(engine, options);
+    assert.deepEqual(fresh.audit('t1').verification, { ok: true });
+    assert.equal(fresh.replay('t1').applied, 2);
+
+    const stale = new WorkbenchService(engine, options);
+    const writer = new WorkbenchService(engine, options);
+    const compiledA = writer.compileChart('t1', {
+      question: 'Revenue by region',
+      query: { lang: 'sql', tables: ['sales'], text: 'SELECT region, revenue FROM sales' },
+    });
+    stale.compileChart('t1', {
+      question: 'Total revenue by region',
+      query: { lang: 'sql', tables: ['sales'], text: 'SELECT region FROM sales' },
+      title: 'Regions',
+    });
+    const mergedViews = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
+    const dataList = asRecord(asRecord(mergedViews.tenants).t1).data as unknown[];
+    const cachedA = String(asRecord(compiledA.view.payload).queryRef);
+    const loaded = new WorkbenchService(engine, options);
+    assert.equal(loaded.getData('t1', cachedA).rowCount, 2);
+    assert.equal(dataList.length, 2);
+    assert.equal(loaded.listViews('t1').length, 3);
+
+    const rebased = new WorkbenchService(engine, options);
+    const staleRebase = new WorkbenchService(engine, options);
+    rebased.linkRebase('t1', { epoch: 2 });
+    staleRebase.linkRebase('t1', { epoch: 1 });
+    assert.equal(loaded.linkSnapshot('t1').epoch, 0);
+    const rebaseFresh = new WorkbenchService(engine, options);
+    assert.equal(rebaseFresh.linkSnapshot('t1').epoch, 2);
+    assert.equal(rebaseFresh.linkSnapshot('t1').seq, 2);
+
+    const freshTenant = new WorkbenchService(engine, options);
+    freshTenant.storeDescriptor('t2', {
+      viewId: 'view-t2',
+      kind: 'chart.board',
+      payload: { queryRef: 'query:t2' },
+    });
+    const withTenant = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(asRecord(withTenant.tenants)).sort(), ['t1', 't2']);
+
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        version: WORKBENCH_STATE_VERSION,
+        tenants: { t1: { links: { epoch: 0, seq: 0, channels: [] }, audit: [], bogus: 1 } },
+      }),
+      'utf8',
+    );
+    assertNova(
+      () => new WorkbenchService(engine, options),
+      'E_WORKBENCH_STATE_CORRUPT',
+      'tenants.t1: unknown tenant key bogus',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('separate workbench-gateway processes merge concurrent state without clobbering', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-multiproc-'));
+  const statePath = join(dir, WORKBENCH_STATE_FILENAME);
+  const channels = [
+    { channel: 'selection.class', type: 'id' as const },
+    { channel: 'filter.region', type: 'filter' as const },
+  ];
+  const options = { statePath, linkChannels: channels, auditEnabled: true };
+  const script = `
+import { WorkbenchService } from '@agentix-e/novadb-extension-workbench';
+import { createInterface } from 'node:readline';
+const service = new WorkbenchService({ query() { return { results: { rows: [] } }; } }, {
+  statePath: process.argv[1],
+  linkChannels: ${JSON.stringify(channels)},
+  auditEnabled: true,
+});
+process.stdout.write(JSON.stringify({ ready: true, views: service.listViews('t1').map((view) => view.viewId) }) + '\\n');
+const lines = createInterface({ input: process.stdin });
+lines.once('line', () => {
+  service.storeDescriptor('t1', { viewId: 'view-child', kind: 'chart.board', payload: { queryRef: 'query:child' } });
+  service.linkPublish('t1', { channel: 'filter.region', value: { region: 'east' }, viewId: 'view-child' });
+  service.stream('t1', 'view-base');
+  process.stdout.write(JSON.stringify({
+    done: true,
+    views: service.listViews('t1').map((view) => view.viewId),
+    snapshot: service.linkSnapshot('t1'),
+    audit: service.audit('t1').length,
+  }) + '\\n');
+  process.exit(0);
+});
+`;
+  try {
+    const seed = new WorkbenchService(
+      { query: () => ({ results: { rows: [] } }) } as never,
+      options,
+    );
+    seed.storeDescriptor('t1', {
+      viewId: 'view-base',
+      kind: 'chart.board',
+      payload: { queryRef: 'query:base' },
+    });
+    const child = spawn(
+      process.execPath,
+      ['--conditions=development', '--input-type=module', '-e', script, statePath],
+      { cwd: resolve(import.meta.dirname, '..'), stdio: ['pipe', 'pipe', 'pipe'] },
+    );
+    let buffer = '';
+    const waiters = new Map<string, (message: Record<string, unknown>) => void>();
+    child.stdout.on('data', (chunk: Buffer) => {
+      buffer += chunk.toString('utf8');
+      for (;;) {
+        const index = buffer.indexOf('\n');
+        if (index < 0) break;
+        const line = buffer.slice(0, index);
+        buffer = buffer.slice(index + 1);
+        if (line.trim().length === 0) continue;
+        const message = JSON.parse(line) as Record<string, unknown>;
+        const waiter = message.ready === true ? waiters.get('ready') : waiters.get('done');
+        if (message.ready === true) waiters.delete('ready');
+        if (message.done === true) waiters.delete('done');
+        waiter?.(message);
+      }
+    });
+    const ready = await new Promise<Record<string, unknown>>((resolvePromise) => {
+      waiters.set('ready', resolvePromise);
+    });
+    assert.deepEqual(ready.views, ['view-base']);
+
+    const parent = new WorkbenchService(
+      { query: () => ({ results: { rows: [] } }) } as never,
+      options,
+    );
+    parent.storeDescriptor('t1', {
+      viewId: 'view-parent',
+      kind: 'chart.board',
+      payload: { queryRef: 'query:parent' },
+    });
+    parent.linkPublish('t1', { channel: 'selection.class', value: 'parent', viewId: 'view-parent' });
+    const parentAudit = parent.stream('t1', 'view-parent');
+    assert.equal(parentAudit.includes('RUN_FINISHED'), true);
+
+    const donePromise = new Promise<Record<string, unknown>>((resolvePromise) => {
+      waiters.set('done', resolvePromise);
+    });
+    child.stdin.write('go\n');
+    const done = await donePromise;
+    const exitCode = await new Promise<number | null>((resolvePromise) => {
+      child.once('exit', (code) => resolvePromise(code));
+    });
+    assert.equal(exitCode, 0);
+    assert.deepEqual(done.views, ['view-base', 'view-parent', 'view-child']);
+    assert.deepEqual(done.snapshot, {
+      epoch: 0,
+      seq: 2,
+      channels: [
+        { channel: 'filter.region', type: 'filter', value: { region: 'east' } },
+        { channel: 'selection.class', type: 'id', value: 'parent' },
+      ],
+    });
+    assert.equal(done.audit, 2);
+
+    const finalState = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
+    const tenant = asRecord(asRecord(finalState.tenants).t1);
+    assert.equal((tenant.views as unknown[]).length, 3);
+    const auditEntries = tenant.audit as Record<string, unknown>[];
+    assert.equal(auditEntries.length, 2);
+    assert.equal(auditEntries[1]?.prev, auditEntries[0]?.hash);
+    const reader = new WorkbenchService(
+      { query: () => ({ results: { rows: [] } }) } as never,
+      options,
+    );
+    assert.deepEqual(reader.audit('t1').verification, { ok: true });
+    assert.equal(reader.replay('t1').applied, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('workbench state merge surfaces corrupt concurrent tenants and enforces merged bounds', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-merge-bounds-'));
+  const engineDir = join(dir, 'engine');
+  mkdirSync(engineDir);
+  const statePath = join(dir, 'state.json');
+  const channels = [{ channel: 'selection.class', type: 'id' as const }];
+  const options = {
+    statePath,
+    linkChannels: channels,
+    auditEnabled: true,
+    maxViewsPerTenant: 1,
+    maxCachedResultsPerTenant: 1,
+    maxCachedRowsPerTenant: 2,
+  };
+  const base = {
+    version: WORKBENCH_STATE_VERSION,
+    tenants: { t1: { links: { epoch: 0, seq: 0, channels: [] }, audit: [] } },
+  };
+  try {
+    const engine = Engine.open({ dataDir: engineDir, fsync: false, limits: LIMITS });
+    engine.createTable({ tableName: 'sales', key: { partitionKey: 'region' } }, undefined, 't1');
+    engine.putItem('sales', { partitionKey: 'East' }, { region: 'East', revenue: 120 }, { tenant: 't1' });
+    engine.putItem('sales', { partitionKey: 'West' }, { region: 'West', revenue: 80 }, { tenant: 't1' });
+    writeFileSync(statePath, JSON.stringify(base), 'utf8');
+    const live = new WorkbenchService(engine, options);
+    const corruptCases: readonly [unknown, string][] = [
+      [
+        { version: WORKBENCH_STATE_VERSION, tenants: { t1: { links: { epoch: 0, seq: 0, channels: [] }, audit: [], extra: 1 } } },
+        'tenants.t1: unknown tenant key extra',
+      ],
+      [
+        { version: WORKBENCH_STATE_VERSION, tenants: { t1: { audit: [] } } },
+        'tenants.t1: links is required',
+      ],
+      [
+        { version: WORKBENCH_STATE_VERSION, tenants: { t1: { links: { epoch: 0, seq: 0, channels: [] }, audit: 'x' } } },
+        'tenants.t1: audit must be an array',
+      ],
+    ];
+    for (const [state, detail] of corruptCases) {
+      writeFileSync(statePath, JSON.stringify(state), 'utf8');
+      assertNova(
+        () =>
+          live.storeDescriptor('t1', {
+            viewId: 'view-live',
+            kind: 'chart.board',
+            payload: { queryRef: 'query:live' },
+          }),
+        'E_WORKBENCH_STATE_CORRUPT',
+        detail,
+      );
+    }
+    writeFileSync(statePath, JSON.stringify(base), 'utf8');
+
+    const first = new WorkbenchService(engine, options);
+    const second = new WorkbenchService(engine, options);
+    const compiledA = first.compileChart('t1', {
+      question: 'Revenue by region',
+      query: { lang: 'sql', tables: ['sales'], text: 'SELECT region, revenue FROM sales' },
+    });
+    const compiledB = second.compileChart('t1', {
+      question: 'Regions only',
+      query: { lang: 'sql', tables: ['sales'], text: 'SELECT region FROM sales' },
+    });
+    const merged = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
+    const tenant = asRecord(asRecord(merged.tenants).t1);
+    const views = tenant.views as Record<string, unknown>[];
+    assert.equal(views.length, 1);
+    assert.equal(views[0]?.viewId, compiledB.view.viewId);
+    const data = tenant.data as Record<string, unknown>[];
+    assert.equal(data.length, 1);
+    assert.equal(data[0]?.queryRef, asRecord(compiledB.view.payload).queryRef);
+    assert.equal(asRecord(compiledA.view.payload).queryRef !== asRecord(compiledB.view.payload).queryRef, true);
+
+    writeFileSync(statePath, JSON.stringify(base), 'utf8');
+    const countOptions = {
+      statePath,
+      linkChannels: channels,
+      auditEnabled: true,
+      maxViewsPerTenant: 5,
+      maxCachedResultsPerTenant: 1,
+      maxCachedRowsPerTenant: 100,
+    };
+    const third = new WorkbenchService(engine, countOptions);
+    const fourth = new WorkbenchService(engine, countOptions);
+    third.compileChart('t1', {
+      question: 'Revenue by region',
+      query: { lang: 'sql', tables: ['sales'], text: 'SELECT region, revenue FROM sales' },
+    });
+    const compiledD = fourth.compileChart('t1', {
+      question: 'Regions only',
+      query: { lang: 'sql', tables: ['sales'], text: 'SELECT region FROM sales' },
+    });
+    const counted = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
+    const countedTenant = asRecord(asRecord(counted.tenants).t1);
+    const countedData = countedTenant.data as Record<string, unknown>[];
+    assert.equal(countedData.length, 1);
+    assert.equal(countedData[0]?.queryRef, asRecord(compiledD.view.payload).queryRef);
+    assert.equal((countedTenant.views as unknown[]).length, 2);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

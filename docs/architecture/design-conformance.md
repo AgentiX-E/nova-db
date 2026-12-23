@@ -1887,12 +1887,49 @@ document faces over committed ontology records, with an `ontology` startup block
    the ontology learning control plane with candidate review by D-N9k, ontology
    grounding jobs with HITL resume by D-N9l, and durable control-plane jobs with grounding
    idempotency by D-N9m, the embedding-backed semantic response cache for
-   non-streaming chat with restart persistence and usage reporting by D-N9n, and its
-   streaming replay/collection support by D-N9o (WAL
-   integration/CDC, transactions, consumer groups, snappy/lz4, service-supplied condition
-   keys, multi-process state merging, cross-process shared learning claims, pair ablation
-   against real external LLM endpoints, real OpenUI host rendering and richer grounding
-   compilers remain open).
+   non-streaming chat with restart persistence and usage reporting by D-N9n, its
+   streaming replay/collection support by D-N9o, and Workbench multi-process state
+   merging under the write lock by D-N9p (WAL integration/CDC, transactions, consumer
+   groups, snappy/lz4, service-supplied condition keys, cross-process shared learning
+   claims, pair ablation against real external LLM endpoints, real OpenUI host rendering
+   and richer grounding compilers remain open).
+
+## D-N9p corrections (Workbench multi-process state merge)
+
+- **Gap.** D-N9e serialized whole-file writes with an exclusive lock file, but each writer
+  still replaced the file with its own in-memory snapshot, so two live processes sharing
+  one data directory lost each other's views, result sets, link publishes and audit
+  entries; an audit-disabled process even wiped a persisted audit chain.
+- **Implementation.** `WorkbenchStateStore.save(state, merge?)` now reads and validates
+  the persisted document while holding the lock and passes it to the merge callback,
+  returning the persisted state; corrupt current files fail with
+  `E_WORKBENCH_STATE_CORRUPT` without being overwritten. `WorkbenchService` records
+  pending link operations (publish/rebase), view and result-set sets/deletes and audit
+  appends since the last successful write; the merge replays only those onto the on-disk
+  tenant records (links on a restored bus, audit entries re-chained onto the persisted
+  head, views and data re-bounded by `maxViewsPerTenant`, `maxCachedResultsPerTenant` and
+  `maxCachedRowsPerTenant`) and adopts the merged state back into memory. Lock release and
+  stale-lock reclamation use `rmSync(..., { force: true })`, removing untestable empty
+  catch blocks while keeping the missing-file race harmless.
+- **Defects corrected.** The audit-disabled wipe recorded by the D-N9e-era test became a
+  real merge defect: the old assertion expecting `audit: []` after a quiet process wrote
+  was corrected to expect the preserved hash-chained entry. An oversized single result
+  set previously evicted every cached entry before returning; `#cacheRows` now returns
+  before eviction when `rows.length > maxCachedRows`.
+- **Evidence.** Four new tests: store merge under lock/corrupt-file/merge-failure cases
+  (real temp files), stale pair merging views, data, links, audit chains and rebases
+  including bound enforcement, corrupt concurrent tenant rejection and result-count
+  eviction, and a real two-process test where a child process holding a stale snapshot
+  merges onto changes written by the parent and converges in memory and on disk.
+  636 real tests pass, 125/125 source files stay at or above 95 percent in all four
+  coverage dimensions with 106 at 100 percent (`workbench/src/service.ts` and
+  `workbench/src/state.ts` both at 100 percent in all four dimensions), lint is clean
+  across 250 modules, the layout gate reports 11 documented packages with 0 deviations
+  and the documentation gate passes. Cost is CNY 0.
+- **Honest remaining.** State is still a single JSON file rewritten per mutation (no
+  cross-process in-memory synchronization between writes: a stale process only converges
+  on its next write); a concurrent rebase can make a previously valid pending publish
+  apply at the newer epoch; real OpenUI host rendering end-to-end remains open.
 
 ## Rules for future iterations
 

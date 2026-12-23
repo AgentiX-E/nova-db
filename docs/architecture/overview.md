@@ -470,10 +470,19 @@ delivered as an attachment whose filename is sanitized, and the reference page d
 an Export transcript button. Views and cached result sets can be deleted through
 `DELETE /workbench/views/{viewId}` and `DELETE /workbench/data/{queryRef}` (D-N9e): deleting a view
 evicts cached rows only when no remaining view or layout panel still references that `queryRef`,
-and whole-file state writes are serialized across processes by an exclusive lock file with
-stale-lock reclamation. Long-lived incremental subscriptions are served by
-`GET /workbench/stream?follow=true`; a real OpenUI host rendering end-to-end and
-multi-process state merging remain open.
+and state writes are serialized across processes by an exclusive lock file with
+stale-lock reclamation. Since D-N9p each write also merges instead of replacing the file:
+`WorkbenchStateStore.save(state, merge?)` re-reads and validates the persisted document
+under the lock and hands it to the service's merge callback, which replays only the
+pending link publishes/rebases, view and result-set sets/deletes and audit appends
+recorded since the last successful write onto the on-disk tenant state (audit entries
+re-chained onto the persisted head, views and result sets re-bounded by
+`maxViewsPerTenant`, `maxCachedResultsPerTenant` and `maxCachedRowsPerTenant`), writes the
+merged document and adopts it back into memory; deletions stay deleted, concurrent
+processes converge without clobbering each other, and corrupt on-disk tenant state fails
+the merge with `E_WORKBENCH_STATE_CORRUPT` without overwriting the file. Long-lived
+incremental subscriptions are served by `GET /workbench/stream?follow=true`; a real OpenUI
+host rendering end-to-end remains open.
 
 ### 3.8 AI extension provider plane
 
