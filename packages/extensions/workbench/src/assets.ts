@@ -11,6 +11,7 @@ const ASSET_FILES: Readonly<Record<string, { readonly file: string; readonly con
   '/workbench/ui/': { file: 'index.html', contentType: 'text/html; charset=utf-8' },
   '/workbench/ui/app.mjs': { file: 'app.mjs', contentType: 'text/javascript; charset=utf-8' },
   '/workbench/ui/renderers.mjs': { file: 'renderers.mjs', contentType: 'text/javascript; charset=utf-8' },
+  '/workbench/ui/openui-runtime.js': { file: 'openui-runtime.js', contentType: 'text/javascript; charset=utf-8' },
   '/workbench/ui/style.css': { file: 'style.css', contentType: 'text/css; charset=utf-8' },
 };
 

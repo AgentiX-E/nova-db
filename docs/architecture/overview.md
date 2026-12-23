@@ -503,8 +503,17 @@ program pane, lists the AG-UI events, resumes from the last event id and retries
 transient failures at most 3 times; a real
 headless Chromium host bundles the official `@openuidev/react-lang` `Renderer` with React,
 feeds it streamed deltas while `isStreaming` is true and renders the injected `Nl2Chart`
-component from cached rows. `@openuidev/*` and React remain test-only devDependencies of
-the repository rather than product runtime dependencies.
+component from cached rows. Since D-N9x the reference page itself ships that host as a
+same-origin asset: `scripts/build-ui-vendor.mjs` bundles `ui/openui-runtime.mjs` with
+React, react-dom, `@openuidev/react-lang` and zod into `/workbench/ui/openui-runtime.js`,
+the page imports the bundle on demand behind the Render with OpenUI runtime toggle, reads
+the compile stream incrementally and feeds every delta into the official `Renderer`
+(`isStreaming` true until the stream completes), renders the injected `Nl2Chart` chart and
+table from `GET /workbench/data/{queryRef}` and exposes parse and streaming state through
+`data-openui-*` attributes. Stored views keep the framework-free manifest renderers.
+`@openuidev/*` and React remain devDependencies of the repository: server sources never
+import them, and the committed bundle is a generated static asset rather than a runtime
+dependency.
 
 ### 3.8 AI extension provider plane
 

@@ -751,6 +751,8 @@ test('UI manifest derives entries from renderers and validates modules, exports 
   assert.match(loadUiAsset('/workbench/ui/renderers.mjs')?.body ?? '', /renderChartBoard/);
   assert.match(loadUiAsset('/workbench/ui/renderers.mjs')?.body ?? '', /renderLayoutBoard/);
   assert.match(loadUiAsset('/workbench/ui/renderers.mjs')?.body ?? '', /renderTableBoard/);
+  assert.match(loadUiAsset('/workbench/ui/openui-runtime.js')?.contentType ?? '', /^text\/javascript/);
+  assert.match(loadUiAsset('/workbench/ui/openui-runtime.js')?.body ?? '', /mountOpenUiHost/);
   assert.match(loadUiAsset('/workbench/ui/style.css')?.contentType ?? '', /^text\/css/);
   assert.equal(loadUiAsset('/workbench/ui/missing.mjs'), null);
   assert.match(UI_SECURITY_HEADERS['content-security-policy'] ?? '', /default-src 'self'/);

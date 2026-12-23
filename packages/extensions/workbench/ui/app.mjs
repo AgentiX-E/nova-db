@@ -23,10 +23,17 @@ const compileStreamErrorEl = document.querySelector('#compile-stream-error');
 const compileStreamProgramEl = document.querySelector('#compile-stream-program');
 const compileStreamEventsEl = document.querySelector('#compile-stream-events');
 const compileStreamResumeEl = document.querySelector('#compile-stream-resume');
+const compileStreamRenderEl = document.querySelector('#compile-stream-render');
+const compileStreamRenderStatusEl = document.querySelector('#compile-stream-render-status');
+const compileStreamViewEl = document.querySelector('#compile-stream-view');
 let lastStreamEventId = null;
 let streamAbort = null;
 let lastCompileStreamEventId = null;
 let compileStreamAbort = null;
+let compileStreaming = false;
+let openUiProgram = '';
+let openUiHost = null;
+let openUiRuntimePromise = null;
 const STREAM_MAX_ATTEMPTS = 3;
 const STREAM_RETRY_DELAY_MS = 25;
 const statusEl = document.querySelector('#status');
@@ -155,22 +162,65 @@ async function renderView(view, tenant, negotiated) {
   return renderEntry(entry, view, tenant);
 }
 
+function parseSseFrame(frame) {
+  if (frame.trim().length === 0) return null;
+  let id = null;
+  let name = null;
+  const dataLines = [];
+  for (const line of frame.split('\n')) {
+    if (line.startsWith('id:')) id = line.slice(3).trim();
+    else if (line.startsWith('event:')) name = line.slice(6).trim();
+    else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+  }
+  if (dataLines.length === 0) return null;
+  const data = JSON.parse(dataLines.join('\n'));
+  return { id, name: name ?? data.type, data };
+}
+
 function parseStreamFrames(text) {
   const events = [];
   for (const frame of text.split('\n\n')) {
-    if (frame.trim().length === 0) continue;
-    let id = null;
-    let name = null;
-    const dataLines = [];
-    for (const line of frame.split('\n')) {
-      if (line.startsWith('id:')) id = line.slice(3).trim();
-      else if (line.startsWith('event:')) name = line.slice(6).trim();
-      else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
-    }
-    if (dataLines.length === 0) continue;
-    const data = JSON.parse(dataLines.join('\n'));
-    events.push({ id, name: name ?? data.type, data });
+    const event = parseSseFrame(frame);
+    if (event !== null) events.push(event);
   }
+  return events;
+}
+
+/**
+ * Read an SSE response incrementally so every decoded frame can be delivered
+ * as soon as it arrives; the complete list is still returned for callers that
+ * need the whole transcript. Responses without a readable body fall back to a
+ * single buffered parse.
+ */
+async function readSseBody(response, onEvent) {
+  if (response.body === undefined || response.body === null) {
+    const events = parseStreamFrames(await response.text());
+    for (const event of events) onEvent(event);
+    return events;
+  }
+  const events = [];
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  const emit = (frame) => {
+    const event = parseSseFrame(frame);
+    if (event === null) return;
+    events.push(event);
+    onEvent(event);
+  };
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    for (;;) {
+      const boundary = buffer.indexOf('\n\n');
+      if (boundary < 0) break;
+      emit(buffer.slice(0, boundary));
+      buffer = buffer.slice(boundary + 2);
+    }
+  }
+  buffer += decoder.decode();
+  if (buffer.trim().length > 0) emit(buffer);
   return events;
 }
 
@@ -242,10 +292,12 @@ function streamFailure(message, transient) {
  * with the last seen event id, while 4xx problem responses fail immediately
  * with any server hint attached to the message.
  */
-async function readSseWithRetry(url, tenant, controller, statusEl, label, resume, lastEventId) {
+async function readSseWithRetry(url, tenant, controller, statusEl, label, resume, lastEventId, onEvent) {
+  let latestId = lastEventId;
+  let retryId = lastEventId;
   for (let attempt = 1; ; attempt += 1) {
     const headers = { 'x-nova-tenant': tenant };
-    if ((resume || attempt > 1) && lastEventId !== null) headers['last-event-id'] = lastEventId;
+    if ((resume || attempt > 1) && retryId !== null) headers['last-event-id'] = retryId;
     let events;
     try {
       const response = await fetch(url, { headers, signal: controller.signal });
@@ -262,7 +314,13 @@ async function readSseWithRetry(url, tenant, controller, statusEl, label, resume
           transient,
         );
       }
-      events = parseStreamFrames(await response.text());
+      events = await readSseBody(response, (event) => {
+        if (typeof event.id === 'string' && event.id.length > 0) {
+          latestId = event.id;
+          if (onEvent !== undefined) retryId = event.id;
+        }
+        if (onEvent !== undefined) onEvent(event);
+      });
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') throw error;
       const retryable = error instanceof TypeError || (error instanceof Error && error.transient === true);
@@ -272,7 +330,7 @@ async function readSseWithRetry(url, tenant, controller, statusEl, label, resume
       await streamSleep(STREAM_RETRY_DELAY_MS * attempt);
       continue;
     }
-    return { events, retries: attempt - 1 };
+    return { events, retries: attempt - 1, lastEventId: latestId };
   }
 }
 
@@ -283,7 +341,7 @@ async function requestStream(viewId, resume) {
   const controller = new AbortController();
   streamAbort = controller;
   try {
-    const { events, retries } = await readSseWithRetry(
+    const { events, retries, lastEventId } = await readSseWithRetry(
       `/workbench/stream?viewId=${encodeURIComponent(viewId)}`,
       tenant,
       controller,
@@ -292,9 +350,7 @@ async function requestStream(viewId, resume) {
       resume,
       lastStreamEventId,
     );
-    for (const event of events) {
-      if (typeof event.id === 'string' && event.id.length > 0) lastStreamEventId = event.id;
-    }
+    lastStreamEventId = lastEventId;
     appendStreamEvents(events);
     streamResumeEl.hidden = lastStreamEventId === null;
     streamExportEl.hidden = streamEventsEl.childElementCount === 0;
@@ -317,6 +373,8 @@ function clearCompileStreamPanel() {
   compileStreamProgramEl.replaceChildren();
   compileStreamResumeEl.hidden = true;
   delete compileStreamStatusEl.dataset.reconnects;
+  openUiProgram = '';
+  compileStreaming = true;
 }
 
 function showCompileStreamError(message) {
@@ -326,20 +384,75 @@ function showCompileStreamError(message) {
   compileStreamErrorEl.textContent = message;
 }
 
-function appendCompileStreamEvents(events) {
-  for (const event of events) {
-    const item = document.createElement('li');
-    item.dataset.eventType = event.name;
-    const code = document.createElement('code');
-    code.textContent = event.name;
-    const summary = document.createElement('span');
-    const seq = event.data && typeof event.data.seq === 'number' ? `#${event.data.seq} ` : '';
-    summary.textContent = ` ${seq}${describeStreamEvent(event.name, event.data)}`;
-    item.append(code, summary);
-    compileStreamEventsEl.append(item);
-    if (event.name === 'TEXT_MESSAGE_CONTENT' && typeof event.data.delta === 'string') {
-      compileStreamProgramEl.append(document.createTextNode(event.data.delta));
-    }
+function appendCompileStreamEvent(event) {
+  const item = document.createElement('li');
+  item.dataset.eventType = event.name;
+  const code = document.createElement('code');
+  code.textContent = event.name;
+  const summary = document.createElement('span');
+  const seq = event.data && typeof event.data.seq === 'number' ? `#${event.data.seq} ` : '';
+  summary.textContent = ` ${seq}${describeStreamEvent(event.name, event.data)}`;
+  item.append(code, summary);
+  compileStreamEventsEl.append(item);
+  if (event.name === 'TEXT_MESSAGE_CONTENT' && typeof event.data.delta === 'string') {
+    compileStreamProgramEl.append(document.createTextNode(event.data.delta));
+    openUiProgram += event.data.delta;
+    if (openUiHost !== null) openUiHost.update(openUiProgram, true);
+  }
+}
+
+function loadOpenUiRuntime() {
+  if (openUiRuntimePromise === null) {
+    openUiRuntimePromise = import('/workbench/ui/openui-runtime.js').catch((error) => {
+      openUiRuntimePromise = null;
+      throw error;
+    });
+  }
+  return openUiRuntimePromise;
+}
+
+function stopOpenUiHost(message) {
+  if (openUiHost !== null) {
+    openUiHost.dispose();
+    openUiHost = null;
+  }
+  compileStreamViewEl.replaceChildren();
+  compileStreamViewEl.hidden = true;
+  delete compileStreamViewEl.dataset.openuiState;
+  delete compileStreamViewEl.dataset.openuiStreaming;
+  delete compileStreamViewEl.dataset.openuiUpdates;
+  delete compileStreamViewEl.dataset.openuiStatements;
+  delete compileStreamViewEl.dataset.openuiErrors;
+  delete compileStreamViewEl.dataset.openuiRoot;
+  compileStreamRenderEl.setAttribute('aria-pressed', 'false');
+  compileStreamRenderEl.textContent = 'Render with OpenUI runtime';
+  compileStreamRenderStatusEl.dataset.state = 'idle';
+  compileStreamRenderStatusEl.textContent = message;
+}
+
+async function toggleOpenUiRender() {
+  if (openUiHost !== null) {
+    stopOpenUiHost('OpenUI runtime stopped.');
+    return;
+  }
+  compileStreamRenderStatusEl.dataset.state = 'loading';
+  compileStreamRenderStatusEl.textContent = 'Loading OpenUI runtime...';
+  try {
+    const runtime = await loadOpenUiRuntime();
+    compileStreamViewEl.replaceChildren();
+    compileStreamViewEl.hidden = false;
+    openUiHost = runtime.mountOpenUiHost({
+      container: compileStreamViewEl,
+      tenant: tenantEl.value.trim() || 'default',
+    });
+    openUiHost.update(openUiProgram, compileStreaming);
+    compileStreamRenderEl.setAttribute('aria-pressed', 'true');
+    compileStreamRenderEl.textContent = 'Stop OpenUI rendering';
+    compileStreamRenderStatusEl.dataset.state = 'ready';
+    compileStreamRenderStatusEl.textContent = 'OpenUI runtime ready.';
+  } catch (error) {
+    stopOpenUiHost(`OpenUI runtime could not be loaded: ${error instanceof Error ? error.message : String(error)}`);
+    compileStreamRenderStatusEl.dataset.state = 'error';
   }
 }
 
@@ -350,8 +463,14 @@ async function requestCompileStream(viewId, adapter, resume) {
   if (compileStreamAbort !== null) compileStreamAbort.abort();
   const controller = new AbortController();
   compileStreamAbort = controller;
+  let received = 0;
+  compileStreaming = true;
+  if (openUiHost !== null) {
+    openUiHost.setTenant(tenant);
+    openUiHost.update(openUiProgram, true);
+  }
   try {
-    const { events, retries } = await readSseWithRetry(
+    const { retries, lastEventId } = await readSseWithRetry(
       `/workbench/compile/stream?viewId=${encodeURIComponent(viewId)}&adapter=${encodeURIComponent(adapter)}`,
       tenant,
       controller,
@@ -359,18 +478,25 @@ async function requestCompileStream(viewId, adapter, resume) {
       'compile stream',
       resume,
       lastCompileStreamEventId,
+      (event) => {
+        received += 1;
+        appendCompileStreamEvent(event);
+      },
     );
-    for (const event of events) {
-      if (typeof event.id === 'string' && event.id.length > 0) lastCompileStreamEventId = event.id;
-    }
-    appendCompileStreamEvents(events);
+    lastCompileStreamEventId = lastEventId;
+    compileStreaming = false;
+    if (openUiHost !== null) openUiHost.update(openUiProgram, false);
     compileStreamResumeEl.hidden = lastCompileStreamEventId === null;
     const prefix = resume ? 'Compile stream resumed' : 'Compile stream complete';
     const suffix = retries > 0 ? ` after reconnect (${retries})` : '';
-    const count = events.length === 0 ? 'up to date.' : `${events.length} events.`;
+    const count = received === 0 ? 'up to date.' : `${received} events.`;
     compileStreamStatusEl.dataset.state = 'complete';
     compileStreamStatusEl.dataset.reconnects = String(retries);
     compileStreamStatusEl.textContent = `${prefix}${suffix}: ${count}`;
+  } catch (error) {
+    compileStreaming = false;
+    if (openUiHost !== null) openUiHost.update(openUiProgram, false);
+    throw error;
   } finally {
     if (compileStreamAbort === controller) compileStreamAbort = null;
   }
@@ -560,6 +686,7 @@ streamResumeEl.addEventListener('click', resumeStream);
 streamExportEl.addEventListener('click', exportTranscript);
 compileStreamFormEl.addEventListener('submit', openCompileStream);
 compileStreamResumeEl.addEventListener('click', resumeCompileStream);
+compileStreamRenderEl.addEventListener('click', toggleOpenUiRender);
 layoutFormEl.addEventListener('submit', runLayout);
 viewFormEl.addEventListener('submit', runView);
 

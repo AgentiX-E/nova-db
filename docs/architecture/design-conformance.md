@@ -2032,7 +2032,9 @@ document faces over committed ontology records, with an `ontology` startup block
 - **Dependency boundary.** `@openuidev/react-lang@1.4.1`, `react@19.3.1`,
   `react-dom@19.3.1` and `esbuild@0.28.2` are root test-only devDependencies (esbuild
   postinstall allowed for its binary; no product source imports `@openuidev/*`, `react`,
-  `react-dom` or `esbuild`); the Workbench runtime dependency set is unchanged.
+  `react-dom` or `esbuild`); the Workbench runtime dependency set is unchanged. D-N9x
+  reuses those devDependencies through `scripts/build-ui-vendor.mjs` to generate the
+  committed browser bundle `ui/openui-runtime.js`; server sources still never import them.
 - **Honest remaining.** The Workbench reference page still uses its own manifest renderers
   and does not ship an OpenUI React runtime; `@openuidev/react-ui` prebuilt component
   libraries and its chat surface are not wired in because `Nl2Chart` comes from the
@@ -2214,10 +2216,67 @@ document faces over committed ontology records, with an `ontology` startup block
 - **Honest remaining.** The panel is a plain DOM program viewer: it does not parse or
   render the streamed OpenUI Lang program with a React/OpenUI runtime and does not use
   `@openuidev/react-ui` components (the `Nl2Chart` component still comes from the host
-  nl2charts contract); event ids remain positional, so resuming against a changed view
-  yields the suffix of the new program; a single token longer than the chunk window is
-  still hard-cut; external-endpoint pair ablation and the remaining P1/extension
-  data-plane items stay open.
+  nl2charts contract; rendering resolved by D-N9x); event ids remain positional, so
+  resuming against a changed view yields the suffix of the new program; a single token
+  longer than the chunk window is still hard-cut; external-endpoint pair ablation and the
+  remaining P1/extension data-plane items stay open.
+
+## D-N9x corrections (Workbench reference page OpenUI runtime streaming render)
+
+- **Gap.** D-N9w's Compiled program stream panel was a plain DOM viewer, and the official
+  `@openuidev/react-lang` `Renderer` plus its `Nl2Chart` component only existed inside
+  headless Chromium tests (D-N9s), so a browser user could watch the OpenUI Lang program
+  arrive but could not see the rendered chart or table.
+- **Implementation.** `ui/openui-runtime.mjs` defines the browser host: it creates the
+  `Nl2Chart` component from the nl2charts host props (`queryRef`, `alt`, optional `title`),
+  fetches rows from `GET /workbench/data/{queryRef}` with the tenant header, renders a
+  heading, an accessible SVG bar chart (`role="img"`, `aria-labelledby` title, one `rect`
+  per row, labels and values) and a captioned data table inside `div.table-wrap`, and
+  surfaces data failures as `role="alert"` text. `mountOpenUiHost({container, tenant})`
+  renders the official `Renderer` inside a tenant context and returns
+  `update(program, streaming)`, `setTenant(tenant)` and `dispose()`; the container exposes
+  `data-openui-state`, `data-openui-streaming`, `data-openui-updates`,
+  `data-openui-statements`, `data-openui-errors` and `data-openui-root`. The hooks are
+  called unconditionally (`ChartFigure` and `ChartTable` are real components, so `useId`
+  stays in the hook order) after a real bug where calling a plain helper that used
+  `useId` conditionally caused element-error-boundary remount loops. `scripts/build-ui-vendor.mjs`
+  bundles the module with React 19, react-dom, `@openuidev/react-lang@1.4.1` and zod into
+  the committed same-origin asset `ui/openui-runtime.js`, served by `assets.ts` at
+  `/workbench/ui/openui-runtime.js` (`text/javascript`, no-store, nosniff, the existing
+  `script-src 'self'` CSP) so the server still never imports `@openuidev/*`.
+  `ui/index.html` adds `#compile-stream-render` (`aria-pressed`), the live region
+  `#compile-stream-render-status` and the `#compile-stream-view` container; `ui/app.mjs`
+  splits frame parsing into `parseSseFrame`, reads SSE bodies incrementally with
+  `readSseBody` (fallback to buffered parsing when no body stream exists), updates the
+  renderer on every `TEXT_MESSAGE_CONTENT` delta while `compileStreaming` is true and once
+  more with streaming false when the stream completes or fails. The retry loop now
+  distinguishes the last seen event id (always returned to callers) from the resume id
+  used for mid-stream reconnects (only advanced when frames are delivered to an `onEvent`
+  consumer), which preserves the existing session stream's complete replay on failure and
+  still lets a partially consumed compile stream resume from the last delivered frame.
+  Toggling the button lazy-imports the bundle once, stops by disposing React and hides the
+  container, and republishes the render status; opening another stream keeps the toggle
+  active and swaps the rendered program.
+- **Evidence.** `packages/node/test/workbench-openui-page.test.ts` adds 4 real tests:
+  completed-stream rendering through the toggle (heading, figcaption, three bars, table
+  rows and headers, dataset attributes, stop toggle, axe-core zero violations at desktop
+  and 420x900, mobile overflow check), streaming updates (toggle enabled before the stream;
+  `data-openui-updates` equals deltas plus mount, start and completion updates; resume up
+  to date, view switch re-render and a stale-marker 409 keep the rendered view), a data
+  error rendered inside `Nl2Chart` (`E_NOT_FOUND` alert, zero bars), and the asset response
+  headers plus bundle markers. `packages/node/test/workbench.test.ts` asserts the asset
+  loader entry. 692 real tests pass, 125/125 source files stay at or above 95 percent in
+  all four coverage dimensions, lint is clean across 261 modules, the layout gate reports
+  11 documented packages with 0 deviations and the documentation gate passes. Cost is
+  CNY 0.
+- **Honest remaining.** `@openuidev/react-ui` prebuilt component libraries and its chat
+  shell are still not wired in; the runtime bundle is a single ~787 KB minified asset with
+  no code splitting or lazy component chunks; `Nl2Chart` only draws bar charts and tables
+  (line marks from the host mark set are not drawn by the React component yet); opening a
+  new stream while the runtime toggle is on clears the rendered view and re-renders from
+  the first delta of the new program; event ids remain positional; a single token longer
+  than the chunk window is still hard-cut; external-endpoint pair ablation and the
+  remaining P1/extension data-plane items stay open.
 
 ## Rules for future iterations
 

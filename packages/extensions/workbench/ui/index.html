@@ -85,10 +85,13 @@
           <button type="submit">Open compile stream</button>
         </form>
         <button id="compile-stream-resume" type="button" hidden>Resume compile stream</button>
+        <button id="compile-stream-render" type="button" aria-pressed="false">Render with OpenUI runtime</button>
         <p id="compile-stream-status" role="status" aria-live="polite" data-state="idle">No compile stream open.</p>
+        <p id="compile-stream-render-status" role="status" aria-live="polite" data-state="idle">OpenUI runtime idle.</p>
         <div id="compile-stream-error" role="alert" hidden></div>
         <pre id="compile-stream-program" class="program-text" role="region" aria-label="Compiled program"></pre>
         <ol id="compile-stream-events" class="event-list" aria-label="Compile stream events"></ol>
+        <section id="compile-stream-view" class="openui-host" aria-label="OpenUI rendered view" hidden></section>
       </section>
       <p id="status" role="status" aria-live="polite" data-state="idle">Ready</p>
       <div id="error" role="alert" hidden></div>

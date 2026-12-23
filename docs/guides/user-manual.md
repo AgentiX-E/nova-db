@@ -818,9 +818,18 @@ and 429/5xx failures at most 3 times and shows `(hint: resend-snapshot)` for a 4
 `E_RESUME_UNAVAILABLE` without retrying. A real
 headless Chromium host bundles the official `@openuidev/react-lang` `Renderer` with React,
 assembles those deltas while `isStreaming` is true and renders `Nl2Chart` from
-`GET /workbench/data/{queryRef}` rows. The reference page still uses its own manifest
-renderers without a React/OpenUI runtime, and `@openuidev/react-ui` prebuilt component
-libraries are not wired in because `Nl2Chart` is injected by the nl2charts host contract.
+`GET /workbench/data/{queryRef}` rows. The Compiled program stream panel's Render with
+OpenUI runtime toggle (D-N9x) lazily imports the same-origin bundle
+`/workbench/ui/openui-runtime.js` (built by `scripts/build-ui-vendor.mjs` from
+`ui/openui-runtime.mjs`, bundling React, react-dom, `@openuidev/react-lang` and zod),
+mounts the runtime on `#compile-stream-view`, feeds each streamed delta into the official
+`Renderer` while `isStreaming` is true, renders the injected `Nl2Chart` component (heading,
+accessible SVG bar chart and data table from `GET /workbench/data/{queryRef}`) and reports
+`data-openui-state`, `data-openui-streaming`, `data-openui-updates`, `data-openui-statements`,
+`data-openui-errors` and `data-openui-root` on the container; data failures render inside
+the component with `role="alert"`. Stored views keep the framework-free manifest renderers,
+and `@openuidev/react-ui` prebuilt component libraries are not wired in because `Nl2Chart`
+is injected by the nl2charts host contract.
 Views are
 deleted with `DELETE /workbench/views/{viewId}` and cached result sets with
 `DELETE /workbench/data/{queryRef}`; deleting a view evicts its cached rows only when no

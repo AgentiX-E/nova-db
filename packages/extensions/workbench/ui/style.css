@@ -239,10 +239,33 @@ h3 {
 }
 
 #stream-status,
-#compile-stream-status {
+#compile-stream-status,
+#compile-stream-render-status {
   margin: 12px 0;
   color: #111827;
   font-weight: 600;
+}
+
+#compile-stream-resume,
+#compile-stream-render {
+  margin: 0 8px 12px 0;
+}
+
+.openui-host {
+  margin: 0 0 16px;
+  padding: 16px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.openui-host .openui-view {
+  display: grid;
+  gap: 16px;
+}
+
+.openui-host figure.chart {
+  margin: 0;
 }
 
 #stream-error,

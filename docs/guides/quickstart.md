@@ -457,7 +457,11 @@ Open `http://127.0.0.1:8080/workbench/ui/` after creating the `sales` table and 
 then submit the form to see the accessible SVG chart and data table rendered from the
 server-compiled descriptor. The same page opens the session AG-UI stream and the compiled
 OpenUI Lang stream (Compiled program stream panel, D-N9w), listing events, assembling the
-program incrementally and resuming from the last event id. Static browser assets are served with a strict
+program incrementally and resuming from the last event id. Its Render with OpenUI runtime toggle
+lazily imports `/workbench/ui/openui-runtime.js` (a same-origin bundle built from
+`ui/openui-runtime.mjs` by `scripts/build-ui-vendor.mjs`) and renders the streamed program
+with the official `@openuidev/react-lang` `Renderer` and the injected `Nl2Chart` component.
+Static browser assets are served with a strict
 `Content-Security-Policy`; `/workbench/ui/manifest` reports the registry-derived renderer
 module. `POST /workbench/renderers` answers `403 E_THIRD_PARTY_RENDERER_DISABLED` unless
 `workbench.allowThirdPartyRenderers` is enabled, and the installed chart contract is
