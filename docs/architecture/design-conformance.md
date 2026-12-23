@@ -2683,6 +2683,41 @@ document faces over committed ontology records, with an `ontology` startup block
   stay ECMAScript, subqueries stay capped at 11,000 points and every query still scans
   all `obs_metrics` rows.
 
+## D-N10h corrections (Monitor PromQL aggregation operators and timestamp)
+
+- **Gap.** The D-N10g subset accepted only `sum`, `avg`, `min`, `max` and `count`
+  aggregations without parameters or grouping labels, and lacked the `timestamp`
+  function. Counter extrapolation also applied the zero-point limit before the
+  boundary-gap threshold clamp, which disagreed with Prometheus for sparse counters.
+- **Implementation.** `promql.ts` extends `PROMQL_AGGREGATIONS` to twelve operators,
+  adds a typed `param` field to aggregate expressions for scalar/string parameters,
+  validates parameter arity, type and grouping clauses at parse time, and registers
+  `timestamp` in the argument-function catalogue (63 functions). `promql-eval.ts` adds
+  incremental mean and squared-deviation buckets for `stddev`/`stdvar`, `group`,
+  `quantile`, grouped `topk`/`bottomk` with overflow and NaN diagnostics, grouped
+  `count_values` with Go fixed-notation label formatting, selector and evaluation-time
+  `timestamp` paths, and moves counter zero-point extrapolation after the 10 percent
+  boundary clamp in `extrapolatedRate`.
+- **Evidence.** `packages/extensions/monitor/test/promql-aggregations.test.ts` adds
+  10 tests and `promql-query.test.ts` adds an end-to-end endpoint test (11 new tests);
+  expectations, grouped label sets and error messages were verified by 141
+  differential queries against a real Prometheus 3.17.0 binary
+  (`prometheus-3.17.0.linux-amd64`, revision
+  `09044a3c117f4690a75518ae0ef591a9c7181939`, 2026-12-23) loaded with the same
+  OpenMetrics fixture (zero mismatches), including the parenthesised `timestamp`
+  selector path and sparse-counter rate extrapolation. Coverage gate result: 806 real
+  tests, 134 source files at or above 95 percent in all four dimensions with 112 at
+  100 percent (`promql.ts`, `promql-eval.ts` and `query.ts` all 100 percent in every
+  dimension; monitor has 13 sources all at 100 percent), lint clean across 281
+  modules, layout gate 11 documented packages with 0 deviations, documentation gate
+  passing; cost CNY 0.
+- **Honest remaining.** Two-argument syntax variants for new aggregations are not
+  accepted beyond the documented overloads, empty `count_values` label names return
+  `400 bad_data` rather than Prometheus' `422 execution`, UTF-8 label names are not
+  validated exhaustively, boundaries between bucket interpolation and Go unordered
+  quantile tie-breaking can differ by one unit in the last place, and every query
+  still scans all `obs_metrics` rows.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

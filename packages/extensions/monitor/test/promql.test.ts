@@ -217,8 +217,8 @@ test('parser rejects malformed input with named PromQL errors', () => {
   expectBad('foo(up)', /function "foo" is not supported/);
   expectBad('rate()', /expected 1 argument\(s\) in call to "rate", got 0/);
   expectBad('rate(up, 1)', /expected 1 argument\(s\) in call to "rate", got 2/);
-  expectBad('sum()', /requires one argument/);
-  expectBad('sum(1, 2)', /takes exactly one argument/);
+  expectBad('sum()', /no arguments for aggregate expression provided/);
+  expectBad('sum(1, 2)', /wrong number of arguments for aggregate expression provided, expected 1, got 2/);
   expectBad('sum by (a, a) (up)', /duplicate grouping label/);
   expectBad('sum by (1) (up)', /invalid grouping label/);
   expectBad('sum by (a) (up) by (b)', /more than one grouping clause/);
@@ -498,8 +498,8 @@ test('binary operators handle scalars, vectors and label matching', () => {
 test('type errors identify invalid operator and function signatures', () => {
   const cases: readonly [string, RegExp][] = [
     ['rate(http_requests_total)', /expected type range vector in call to function "rate", got instant vector/],
-    ['sum(1)', /expects an instant vector argument/],
-    ['sum(http_requests_total[5m])', /expects an instant vector argument/],
+    ['sum(1)', /expected type instant vector in aggregation expression, got scalar/],
+    ['sum(http_requests_total[5m])', /expected type instant vector in aggregation expression, got range vector/],
     ['-http_requests_total[5m]', /unary operator "-" expects/],
     ['+http_requests_total[5m]', /unary operator "\+" expects/],
     ['http_requests_total[5m] + 1', /binary operator "\+" expects/],
@@ -587,9 +587,10 @@ test('constant catalogues expose the closed function set and range limit', () =>
     'tan',
     'tanh',
     'time',
+    'timestamp',
     'vector',
     'year',
   ]);
-  assert.equal(PROMQL_FUNCTIONS.length, 62);
+  assert.equal(PROMQL_FUNCTIONS.length, 63);
   assert.equal(PROMQL_MAX_RANGE_POINTS, 11_000);
 });

@@ -605,6 +605,64 @@ test('query API exposes statistical, prediction and date functions end to end', 
   );
 });
 
+test('query API exposes aggregation operators and timestamp end to end', () => {
+  const topk = queryResult(request(QUERY, [['query', 'topk(1, up)']]));
+  assert.deepEqual(topk.result, [
+    { metric: { __name__: 'up', job: 'api' }, value: [1_700_000_020, '1'] },
+  ]);
+
+  const bottomk = queryResult(request(QUERY, [['query', 'bottomk(2, up)']]));
+  assert.deepEqual(bottomk.result, [
+    { metric: { __name__: 'up', job: 'db' }, value: [1_700_000_020, '0'] },
+    { metric: { __name__: 'up', job: 'api' }, value: [1_700_000_020, '1'] },
+  ]);
+
+  const stdvar = queryResult(request(QUERY, [['query', 'stdvar(up)']]));
+  assert.deepEqual(stdvar.result, [{ metric: {}, value: [1_700_000_020, '0.25'] }]);
+
+  const stddev = queryResult(request(QUERY, [['query', 'stddev(up)']]));
+  assert.deepEqual(stddev.result, [{ metric: {}, value: [1_700_000_020, '0.5'] }]);
+
+  const quantile = queryResult(request(QUERY, [['query', 'quantile(0.5, up)']]));
+  assert.deepEqual(quantile.result, [{ metric: {}, value: [1_700_000_020, '0.5'] }]);
+
+  const grouped = queryResult(request(QUERY, [['query', 'group by (job) (up)']]));
+  assert.deepEqual(grouped.result, [
+    { metric: { job: 'api' }, value: [1_700_000_020, '1'] },
+    { metric: { job: 'db' }, value: [1_700_000_020, '1'] },
+  ]);
+
+  const counted = queryResult(request(QUERY, [['query', 'count_values("val", up)']]));
+  assert.deepEqual(counted.result, [
+    { metric: { val: '0' }, value: [1_700_000_020, '1'] },
+    { metric: { val: '1' }, value: [1_700_000_020, '1'] },
+  ]);
+
+  const sampleTs = queryResult(request(QUERY, [['query', 'timestamp(up)']]));
+  assert.deepEqual(sampleTs.result, [
+    { metric: { job: 'api' }, value: [1_700_000_020, '1700000000'] },
+    { metric: { job: 'db' }, value: [1_700_000_020, '1700000000'] },
+  ]);
+
+  const latestTs = queryResult(request(QUERY, [['query', 'timestamp(http_requests_total)']]));
+  assert.deepEqual(latestTs.result, [
+    { metric: { job: 'api', method: 'GET' }, value: [1_700_000_020, '1700000020'] },
+  ]);
+
+  const evalTs = queryResult(request(QUERY, [['query', 'timestamp((up))']]));
+  assert.deepEqual(evalTs.result, [
+    { metric: { job: 'api' }, value: [1_700_000_020, '1700000000'] },
+    { metric: { job: 'db' }, value: [1_700_000_020, '1700000000'] },
+  ]);
+
+  expectBad(
+    request(QUERY, [['query', 'topk("x", up)']]),
+    /expected type scalar in aggregation parameter, got string/,
+  );
+  expectBad(request(QUERY, [['query', 'count_values("", up)']]), /invalid label name ""/);
+  expectBad(request(QUERY, [['query', 'topk(NaN, up)']]), /Parameter value is NaN/);
+});
+
 test('unexpected failures from the row loader are rethrown unchanged', () => {
   const url = new URL('http://localhost/api/v1/query?query=up');
   assert.throws(

@@ -200,6 +200,29 @@ function evalSelector(
   return { kind: 'vector', samples };
 }
 
+function evalSelectorTimestamps(
+  selector: PromqlSelectorExpr,
+  series: readonly PromqlSeries[],
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): readonly PromqlInstantSample[] {
+  const anchorMs = atAnchorMs(selector.at, evalTimeMs, bounds);
+  const endMs = anchorMs - selector.offsetMs;
+  const minMs = endMs - PROMQL_LOOKBACK_MS;
+  const samples: PromqlInstantSample[] = [];
+  for (const entry of series) {
+    if (!selectorMatches(selector, entry.labels)) continue;
+    let latest: PromqlSample | null = null;
+    for (const sample of entry.samples) {
+      if (sample.timestampMs <= endMs && sample.timestampMs > minMs) latest = sample;
+    }
+    if (latest !== null) {
+      samples.push({ labels: dropName(entry.labels), value: latest.timestampMs / 1000 });
+    }
+  }
+  return sortInstantSamples(samples);
+}
+
 function sortInstantSamples(samples: readonly PromqlInstantSample[]): readonly PromqlInstantSample[] {
   return [...samples].sort((a, b) => compareText(labelsKey(a.labels), labelsKey(b.labels)));
 }
@@ -730,20 +753,21 @@ function extrapolatedRate(
       if (current < previous) resultValue += previous;
       previous = current;
     }
-    if (resultValue > 0 && first.value >= 0) {
-      const durationToZero = sampledInterval * (first.value / resultValue);
-      if (durationToZero < durationToStart) durationToStart = durationToZero;
-    }
   } else {
     resultValue = last.value - first.value;
   }
   const extrapolationThreshold = averageDurationBetweenSamples * 1.1;
-  let extrapolateToInterval = sampledInterval;
-  if (durationToStart >= extrapolationThreshold) durationToStart = averageDurationBetweenSamples / 2;
-  extrapolateToInterval += durationToStart;
-  if (durationToEnd >= extrapolationThreshold) durationToEnd = averageDurationBetweenSamples / 2;
-  extrapolateToInterval += durationToEnd;
-  let factor = extrapolateToInterval / sampledInterval;
+  if (durationToStart >= extrapolationThreshold) {
+    durationToStart = averageDurationBetweenSamples / 2;
+  }
+  if (isCounter && resultValue > 0 && first.value >= 0) {
+    const durationToZero = sampledInterval * (first.value / resultValue);
+    if (durationToZero < durationToStart) durationToStart = durationToZero;
+  }
+  if (durationToEnd >= extrapolationThreshold) {
+    durationToEnd = averageDurationBetweenSamples / 2;
+  }
+  let factor = (sampledInterval + durationToStart + durationToEnd) / sampledInterval;
   if (isRate) factor /= windowMs / 1000;
   return resultValue * factor;
 }
@@ -1193,6 +1217,22 @@ function evalCall(
         samples: [{ labels: absentLabels(expr.args[0]!), value: 1 }],
       };
     }
+    case 'timestamp': {
+      const arg = expr.args[0]!;
+      if (arg.kind === 'selector' && arg.rangeMs === null) {
+        return { kind: 'vector', samples: evalSelectorTimestamps(arg, series, evalTimeMs, bounds) };
+      }
+      const samples = requireVectorValue(evaluateArg(0), 'timestamp');
+      return {
+        kind: 'vector',
+        samples: sortInstantSamples(
+          samples.map((sample) => ({
+            labels: dropName(sample.labels),
+            value: evalTimeMs / 1000,
+          })),
+        ),
+      };
+    }
     case 'sort':
     case 'sort_desc': {
       const samples = requireVectorValue(evaluateArg(0), func);
@@ -1261,12 +1301,11 @@ function groupLabels(labels: PromqlLabels, grouping: PromqlGrouping | null): Pro
   return sortLabels(out);
 }
 
-function aggregateValue(op: PromqlAggregateOp, bucket: {
-  readonly sum: number;
-  readonly count: number;
-  readonly minimum: number;
-  readonly maximum: number;
-}): number {
+function aggregateValue(
+  op: PromqlGroupedAggregateOp,
+  bucket: AggregateBucket,
+  quantile: number,
+): number {
   switch (op) {
     case 'sum':
       return bucket.sum;
@@ -1278,7 +1317,172 @@ function aggregateValue(op: PromqlAggregateOp, bucket: {
       return bucket.maximum;
     case 'count':
       return bucket.count;
+    case 'group':
+      return 1;
+    case 'stddev':
+      return Math.sqrt(bucket.m2 / bucket.count);
+    case 'stdvar':
+      return bucket.m2 / bucket.count;
+    case 'quantile':
+      return quantileValue(quantile, bucket.values);
   }
+}
+
+interface AggregateBucket {
+  readonly labels: PromqlLabels;
+  sum: number;
+  count: number;
+  minimum: number;
+  maximum: number;
+  mean: number;
+  m2: number;
+  readonly values: number[];
+}
+
+type PromqlGroupedAggregateOp = Exclude<PromqlAggregateOp, 'topk' | 'bottomk' | 'count_values'>;
+
+const PROMQL_MAX_INT64_FLOAT = 9_223_372_036_854_775_808;
+
+function formatGoFloatOverflow(value: number): string {
+  return value === Infinity ? '+Inf' : value.toExponential();
+}
+
+function formatGoFloatFixed(value: number): string {
+  if (Number.isNaN(value)) return 'NaN';
+  if (value === Infinity) return '+Inf';
+  if (value === -Infinity) return '-Inf';
+  if (Object.is(value, -0)) return '-0';
+  const text = String(value);
+  const marker = text.indexOf('e');
+  if (marker === -1) return text;
+  const negative = text.startsWith('-');
+  const digits = text.slice(negative ? 1 : 0, marker).replace('.', '');
+  const exponent = Number(text.slice(marker + 1));
+  if (exponent > 0) {
+    return `${negative ? '-' : ''}${digits}${'0'.repeat(exponent - digits.length + 1)}`;
+  }
+  return `${negative ? '-' : ''}0.${'0'.repeat(-exponent - 1)}${digits}`;
+}
+
+function createAggregateBucket(labels: PromqlLabels, value: number): AggregateBucket {
+  return {
+    labels,
+    sum: value,
+    count: 1,
+    minimum: value,
+    maximum: value,
+    mean: value,
+    m2: Number.isFinite(value) ? 0 : Number.NaN,
+    values: [value],
+  };
+}
+
+function addToAggregateBucket(bucket: AggregateBucket, value: number): void {
+  bucket.sum += value;
+  bucket.count += 1;
+  if (value < bucket.minimum) bucket.minimum = value;
+  if (value > bucket.maximum) bucket.maximum = value;
+  const delta = value - bucket.mean;
+  bucket.mean += delta / bucket.count;
+  bucket.m2 += delta * (value - bucket.mean);
+  bucket.values.push(value);
+}
+
+function evaluateScalarParameter(
+  expr: PromqlAggregateExpr,
+  series: readonly PromqlSeries[],
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): number {
+  const param = expr.param;
+  if (param === null || param.kind !== 'scalar') {
+    throw badPromql(`aggregation "${expr.op}" requires a scalar parameter`);
+  }
+  const value = evaluateExpr(param.expr, series, evalTimeMs, bounds);
+  if (value.kind !== 'scalar') {
+    throw badPromql(`expected type scalar in aggregation parameter, got ${valueTypeName(value)}`);
+  }
+  return value.value;
+}
+
+function countValuesLabelName(expr: PromqlAggregateExpr): string {
+  const param = expr.param;
+  if (param === null || param.kind !== 'string') {
+    throw badPromql('aggregation "count_values" requires a string label name');
+  }
+  if (param.value.length === 0) throw badPromql('invalid label name ""');
+  return param.value;
+}
+
+function evalTopK(
+  expr: PromqlAggregateExpr,
+  series: readonly PromqlSeries[],
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): PromqlValue {
+  const param = evaluateScalarParameter(expr, series, evalTimeMs, bounds);
+  if (Number.isNaN(param)) throw badPromql('Parameter value is NaN');
+  if (param < 1) return { kind: 'vector', samples: [] };
+  if (param >= PROMQL_MAX_INT64_FLOAT) {
+    throw badPromql(`Scalar value ${formatGoFloatOverflow(param)} overflows int64`);
+  }
+  const value = evaluateExpr(expr.arg, series, evalTimeMs, bounds);
+  if (value.kind !== 'vector') {
+    throw badPromql(`aggregation "${expr.op}" expects an instant vector argument`);
+  }
+  const limit = Math.min(Math.trunc(param), value.samples.length);
+  const buckets = new Map<string, PromqlInstantSample[]>();
+  for (const sample of value.samples) {
+    const key = labelsKey(groupLabels(sample.labels, expr.grouping));
+    const bucket = buckets.get(key);
+    if (bucket === undefined) buckets.set(key, [sample]);
+    else bucket.push(sample);
+  }
+  const descending = expr.op === 'topk';
+  const out: PromqlInstantSample[] = [];
+  for (const bucket of buckets.values()) {
+    const ordered = sortByValue(bucket, descending);
+    for (const sample of ordered.slice(0, limit)) out.push(sample);
+  }
+  return { kind: 'vector', samples: out };
+}
+
+function countValuesLabels(
+  metric: PromqlLabels,
+  labelName: string,
+  grouping: PromqlGrouping | null,
+): PromqlLabels {
+  if (grouping === null) return sortLabels({ [labelName]: metric[labelName]! });
+  const labels = groupLabels(metric, grouping);
+  if (grouping.mode === 'without') return labels;
+  return sortLabels({ ...labels, [labelName]: metric[labelName]! });
+}
+
+function evalCountValues(
+  expr: PromqlAggregateExpr,
+  series: readonly PromqlSeries[],
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): PromqlValue {
+  const labelName = countValuesLabelName(expr);
+  const value = evaluateExpr(expr.arg, series, evalTimeMs, bounds);
+  if (value.kind !== 'vector') {
+    throw badPromql(`aggregation "${expr.op}" expects an instant vector argument`);
+  }
+  const buckets = new Map<string, { readonly labels: PromqlLabels; count: number }>();
+  for (const sample of value.samples) {
+    const metric: PromqlLabels = { ...sample.labels, [labelName]: formatGoFloatFixed(sample.value) };
+    const labels = countValuesLabels(metric, labelName, expr.grouping);
+    const key = labelsKey(labels);
+    const bucket = buckets.get(key);
+    if (bucket === undefined) buckets.set(key, { labels, count: 1 });
+    else bucket.count += 1;
+  }
+  const out: PromqlInstantSample[] = [];
+  for (const bucket of buckets.values()) {
+    out.push({ labels: bucket.labels, value: bucket.count });
+  }
+  return { kind: 'vector', samples: sortInstantSamples(out) };
 }
 
 function evalAggregate(
@@ -1287,30 +1491,32 @@ function evalAggregate(
   evalTimeMs: number,
   bounds: PromqlQueryBounds,
 ): PromqlValue {
+  if (expr.op === 'topk' || expr.op === 'bottomk') {
+    return evalTopK(expr, series, evalTimeMs, bounds);
+  }
+  if (expr.op === 'count_values') {
+    return evalCountValues(expr, series, evalTimeMs, bounds);
+  }
+  const op = expr.op;
   const value = evaluateExpr(expr.arg, series, evalTimeMs, bounds);
   if (value.kind !== 'vector') {
-    throw badPromql(`aggregation "${expr.op}" expects an instant vector argument`);
+    throw badPromql(`aggregation "${op}" expects an instant vector argument`);
   }
-  const buckets = new Map<
-    string,
-    { labels: PromqlLabels; sum: number; count: number; minimum: number; maximum: number }
-  >();
+  const quantile = op === 'quantile' ? evaluateScalarParameter(expr, series, evalTimeMs, bounds) : 0;
+  const buckets = new Map<string, AggregateBucket>();
   for (const sample of value.samples) {
     const labels = groupLabels(sample.labels, expr.grouping);
     const key = labelsKey(labels);
-    let bucket = buckets.get(key);
+    const bucket = buckets.get(key);
     if (bucket === undefined) {
-      bucket = { labels, sum: 0, count: 0, minimum: Infinity, maximum: -Infinity };
-      buckets.set(key, bucket);
+      buckets.set(key, createAggregateBucket(labels, sample.value));
+      continue;
     }
-    bucket.sum += sample.value;
-    bucket.count += 1;
-    if (sample.value < bucket.minimum) bucket.minimum = sample.value;
-    if (sample.value > bucket.maximum) bucket.maximum = sample.value;
+    addToAggregateBucket(bucket, sample.value);
   }
   const out: PromqlInstantSample[] = [];
   for (const bucket of buckets.values()) {
-    out.push({ labels: bucket.labels, value: aggregateValue(expr.op, bucket) });
+    out.push({ labels: bucket.labels, value: aggregateValue(op, bucket, quantile) });
   }
   return { kind: 'vector', samples: sortInstantSamples(out) };
 }

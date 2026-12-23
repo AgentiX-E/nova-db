@@ -1089,6 +1089,23 @@ Parse-time signatures enforce the scalar and range argument order of
 experimental Prometheus functions (`mad_over_time`, `sort_by_label`,
 `double_exponential_smoothing`, `limitk`, `limit_ratio`, `info` and others)
 stay unsupported with named errors.
+
+The full Prometheus aggregation set is available (63 functions in total):
+`sum`, `avg`, `min`, `max`, `count`, `stddev`, `stdvar`, `topk`, `bottomk`,
+`quantile`, `count_values` and `group`, each with prefix or suffix `by (...)` or
+`without (...)` grouping and at most one grouping clause. `stddev` and `stdvar`
+use incremental mean and squared deviations (a non-finite first sample yields
+NaN); `quantile(q, v)` reuses Go-ordered rank interpolation; `topk(k, v)` and
+`bottomk(k, v)` keep original labels and order (NaN last), return an empty vector
+for `k < 1`, reject NaN `k` (`Parameter value is NaN`) and values at or above
+2^63 (`Scalar value ... overflows int64`); `count_values("label", v)` writes
+each sample value in Go fixed notation into the named label (an empty label name
+returns `invalid label name ""`); and `group` emits 1 per group. The `timestamp`
+function returns the sample timestamp for a direct selector (parentheses or
+`offset`/`@` modifiers included) and the evaluation time for any other instant
+vector, dropping the metric name. Aggregation parameter count, type and grouping
+errors use Prometheus wording such as `no arguments for aggregate expression
+provided` and `expected type scalar in aggregation parameter, got string`.
 Negative `offset`, an `@` modifier placed before a range selector, a string literal outside a
 string-function argument, and `@` or non-selector expressions in `match[]` selectors are
 rejected with `400 bad_data`.

@@ -777,6 +777,18 @@ node HTTP composition root only when their capability switch is enabled:
   and `predict_linear`. Experimental Prometheus functions stay rejected. Values,
   label sets and errors were checked against a real Prometheus 3.17.0 binary
   over the same OpenMetrics fixture (140 differential queries, zero mismatches).
+  D-N10h adds the remaining aggregation operators (`stddev`, `stdvar`, `topk`,
+  `bottomk`, `quantile`, `count_values`, `group`; twelve in total) with `by`/`without`
+  grouping and the `timestamp` function (63 functions). Parse-time validation follows
+  Prometheus wording for missing, extra and mistyped parameters; `stddev`/`stdvar`
+  accumulate incremental mean and squared deviations, `quantile` reuses the Go-ordered
+  rank interpolation, `topk`/`bottomk` keep original labels and order (NaN last) while
+  rejecting NaN or int64-overflowing k, `count_values` writes Go fixed-notation floats
+  into the chosen label, and `timestamp` reports sample timestamps for direct (also
+  parenthesised) selectors and the evaluation time for other vectors. Counter
+  extrapolation clamps the boundary gap before the zero-point limit, matching
+  Prometheus `extrapolatedRate`. Values, labels and errors were checked against the
+  same binary with 141 differential queries and zero mismatches.
 - **AWS (`packages/extensions/aws`, `@agentix-e/novadb-extension-aws`).** Exposes
   `GET`/`POST /admin/aws/credentials` over a closed provider chain (`default`, `env`, `ini`,
   `instance-metadata`, `token-file`) with expiry bounds, refuses embedded access keys or

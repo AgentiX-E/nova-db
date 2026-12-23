@@ -94,6 +94,7 @@ export const PROMQL_ARGUMENT_FUNCTIONS = [
   'scalar',
   'vector',
   'absent',
+  'timestamp',
 ] as const;
 
 export type PromqlArgumentFunction = (typeof PROMQL_ARGUMENT_FUNCTIONS)[number];
@@ -109,7 +110,20 @@ export const PROMQL_FUNCTIONS = [
 
 export type PromqlFunction = (typeof PROMQL_FUNCTIONS)[number];
 
-export const PROMQL_AGGREGATIONS = ['sum', 'avg', 'min', 'max', 'count'] as const;
+export const PROMQL_AGGREGATIONS = [
+  'sum',
+  'avg',
+  'min',
+  'max',
+  'count',
+  'stddev',
+  'stdvar',
+  'topk',
+  'bottomk',
+  'quantile',
+  'count_values',
+  'group',
+] as const;
 
 export type PromqlAggregateOp = (typeof PROMQL_AGGREGATIONS)[number];
 
@@ -205,9 +219,15 @@ export interface PromqlCallExpr {
 export interface PromqlAggregateExpr {
   readonly kind: 'aggregate';
   readonly op: PromqlAggregateOp;
+  readonly param: PromqlAggregateParam | null;
   readonly arg: PromqlExpr;
   readonly grouping: PromqlGrouping | null;
 }
+
+/** Parameter of an aggregation operator: a scalar expression or a string label name. */
+export type PromqlAggregateParam =
+  | { readonly kind: 'scalar'; readonly expr: PromqlExpr }
+  | { readonly kind: 'string'; readonly value: string };
 
 export interface PromqlSubqueryExpr {
   readonly kind: 'subquery';
@@ -246,6 +266,21 @@ export type PromqlExpr =
   | PromqlSubqueryExpr
   | PromqlLabelReplaceExpr
   | PromqlLabelJoinExpr;
+
+const AGGREGATION_PARAM_OPS = new Set<PromqlAggregateOp>([
+  'topk',
+  'bottomk',
+  'quantile',
+  'count_values',
+]);
+
+type AggregateArgument =
+  | { readonly kind: 'expr'; readonly expr: PromqlExpr; readonly typeName: PromqlStaticType }
+  | { readonly kind: 'string'; readonly value: string };
+
+function aggregateArgumentTypeName(arg: AggregateArgument): string {
+  return arg.kind === 'string' ? 'string' : arg.typeName;
+}
 
 /** Largest millisecond timestamp representable as a signed 64-bit integer. */
 const PROMQL_MAX_TIMESTAMP_MS = 9_223_372_036_854_775_807;
@@ -1040,20 +1075,71 @@ class Parser {
       prefixGrouping = true;
     }
     this.#expectOp('(');
-    if (this.#peek().kind === 'op' && this.#peek().text === ')') {
-      throw badPromql(`aggregation "${op}" requires one argument`);
+    if (this.#isOp(')')) {
+      throw badPromql('no arguments for aggregate expression provided');
     }
-    const arg = this.#parseOr();
-    if (this.#peek().kind === 'op' && this.#peek().text === ',') {
-      throw badPromql(`aggregation "${op}" takes exactly one argument`);
+    const args: AggregateArgument[] = [];
+    for (;;) {
+      args.push(this.#parseAggregateArgument());
+      if (!this.#isOp(',')) break;
+      this.#next();
+      if (this.#isOp(')')) throw badPromql('trailing commas not allowed in function call args');
     }
     this.#expectOp(')');
+    const withParam = AGGREGATION_PARAM_OPS.has(op);
+    const expectedArgs = withParam ? 2 : 1;
+    if (args.length !== expectedArgs) {
+      throw badPromql(
+        `wrong number of arguments for aggregate expression provided, expected ${expectedArgs}, got ${args.length}`,
+      );
+    }
+    let param: PromqlAggregateParam | null = null;
+    let arg: PromqlExpr;
+    if (withParam) {
+      const paramArg = args[0]!;
+      arg = this.#aggregateVectorArgument(args[1]!);
+      if (op === 'count_values') {
+        if (paramArg.kind !== 'string') {
+          throw badPromql(`expected type string in aggregation parameter, got ${paramArg.typeName}`);
+        }
+        param = { kind: 'string', value: paramArg.value };
+      } else {
+        if (paramArg.kind !== 'expr' || paramArg.typeName !== 'scalar') {
+          throw badPromql(
+            `expected type scalar in aggregation parameter, got ${aggregateArgumentTypeName(paramArg)}`,
+          );
+        }
+        param = { kind: 'scalar', expr: paramArg.expr };
+      }
+    } else {
+      arg = this.#aggregateVectorArgument(args[0]!);
+    }
     const trailing = this.#peek();
     if (trailing.kind === 'ident' && (trailing.text === 'by' || trailing.text === 'without')) {
       if (prefixGrouping) throw badPromql(`aggregation "${op}" has more than one grouping clause`);
       grouping = this.#parseGrouping();
     }
-    return { kind: 'aggregate', op, arg, grouping };
+    return { kind: 'aggregate', op, param, arg, grouping };
+  }
+
+  #parseAggregateArgument(): AggregateArgument {
+    const token = this.#peek();
+    if (token.kind === 'string') {
+      this.#next();
+      return { kind: 'string', value: token.text };
+    }
+    const expr = this.#parseOr();
+    return { kind: 'expr', expr, typeName: staticType(expr) };
+  }
+
+  #aggregateVectorArgument(arg: AggregateArgument): PromqlExpr {
+    if (arg.kind === 'string') {
+      throw badPromql('expected type instant vector in aggregation expression, got string');
+    }
+    if (arg.typeName !== 'instant vector') {
+      throw badPromql(`expected type instant vector in aggregation expression, got ${arg.typeName}`);
+    }
+    return arg.expr;
   }
 
   #parseGrouping(): PromqlGrouping {
