@@ -120,7 +120,7 @@ test('instant query rejects bad parameters with Prometheus error bodies', () => 
   expectBad(request(QUERY), /query parameter "query" is required/);
   expectBad(request(QUERY, [['query', 'up'], ['bogus', '1']]), /query parameter "bogus" is not supported/);
   expectBad(request(QUERY, [['query', '1 +']]), /expected/);
-  expectBad(request(QUERY, [['query', 'rate(up)']]), /expects a range vector argument/);
+  expectBad(request(QUERY, [['query', 'rate(up)']]), /expected type range vector in call to function "rate", got instant vector/);
   expectBad(request(QUERY, [['query', 'up'], ['time', 'abc']]), /time must be an RFC3339 timestamp/);
   expectBad(
     request(QUERY, [['query', 'up'], ['time', '2024-13-40T00:00:00Z']]),
@@ -491,6 +491,64 @@ test('query API exposes subqueries and label functions end to end', () => {
   expectBad(
     request(QUERY, [['query', 'label_replace(up, "job", "x", "job", ".*")']]),
     /same labelset/,
+  );
+});
+
+test('query API exposes math, sort, presence and counter helper functions end to end', () => {
+  const absolute = queryResult(request(QUERY, [['query', 'abs(up)']]));
+  assert.deepEqual(absolute.result, [
+    { metric: { job: 'api' }, value: [1_700_000_020, '1'] },
+    { metric: { job: 'db' }, value: [1_700_000_020, '0'] },
+  ]);
+
+  const rounded = queryResult(request(QUERY, [['query', 'round(up, 2)']]));
+  assert.deepEqual(rounded.result, [
+    { metric: { job: 'api' }, value: [1_700_000_020, '2'] },
+    { metric: { job: 'db' }, value: [1_700_000_020, '0'] },
+  ]);
+
+  const clamped = queryResult(request(QUERY, [['query', 'clamp(up, 0.5, 2)']]));
+  assert.deepEqual(clamped.result, [
+    { metric: { job: 'api' }, value: [1_700_000_020, '1'] },
+    { metric: { job: 'db' }, value: [1_700_000_020, '0.5'] },
+  ]);
+
+  const sorted = queryResult(request(QUERY, [['query', 'sort(up)']]));
+  assert.deepEqual(sorted.result, [
+    { metric: { __name__: 'up', job: 'db' }, value: [1_700_000_020, '0'] },
+    { metric: { __name__: 'up', job: 'api' }, value: [1_700_000_020, '1'] },
+  ]);
+
+  const now = queryResult(request(QUERY, [['query', 'vector(time())']]));
+  assert.deepEqual(now.result, [{ metric: {}, value: [1_700_000_020, '1700000020'] }]);
+
+  const changes = queryResult(
+    request(QUERY, [['query', 'changes(http_requests_total[1m])']]),
+  );
+  assert.deepEqual(changes.result, [
+    { metric: { job: 'api', method: 'GET' }, value: [1_700_000_020, '1'] },
+  ]);
+
+  const present = queryResult(request(QUERY, [['query', 'present_over_time(up[1m])']]));
+  assert.deepEqual(present.result, [
+    { metric: { job: 'api' }, value: [1_700_000_020, '1'] },
+    { metric: { job: 'db' }, value: [1_700_000_020, '1'] },
+  ]);
+
+  const absent = queryResult(request(QUERY, [['query', 'absent(up{job="web"})']]));
+  assert.deepEqual(absent.result, [{ metric: { job: 'web' }, value: [1_700_000_020, '1'] }]);
+
+  expectBad(
+    request(QUERY, [['query', 'abs(1)']]),
+    /expected type instant vector in call to function "abs", got scalar/,
+  );
+  expectBad(
+    request(QUERY, [['query', 'round(up, time(), 1)']]),
+    /expected at most 2 argument\(s\) in call to "round", got 3/,
+  );
+  expectBad(
+    request(QUERY, [['query', 'present_over_time(up)']]),
+    /expected type range vector in call to function "present_over_time", got instant vector/,
   );
 });
 

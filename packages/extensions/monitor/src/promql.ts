@@ -12,7 +12,7 @@ export const PROMQL_MAX_RANGE_POINTS = 11_000;
 /** Maximum label matcher regex length accepted by the parser. */
 export const PROMQL_MAX_REGEX_LENGTH = 256;
 
-export const PROMQL_FUNCTIONS = [
+export const PROMQL_RANGE_FUNCTIONS = [
   'rate',
   'increase',
   'delta',
@@ -22,6 +22,70 @@ export const PROMQL_FUNCTIONS = [
   'max_over_time',
   'count_over_time',
   'last_over_time',
+  'changes',
+  'resets',
+  'irate',
+  'idelta',
+  'present_over_time',
+  'absent_over_time',
+] as const;
+
+export type PromqlRangeFunction = (typeof PROMQL_RANGE_FUNCTIONS)[number];
+
+export const PROMQL_MATH_FUNCTIONS = [
+  'abs',
+  'ceil',
+  'floor',
+  'exp',
+  'ln',
+  'log2',
+  'log10',
+  'sqrt',
+  'sgn',
+  'deg',
+  'rad',
+  'sin',
+  'cos',
+  'tan',
+  'asin',
+  'acos',
+  'atan',
+  'sinh',
+  'cosh',
+  'tanh',
+  'asinh',
+  'acosh',
+  'atanh',
+] as const;
+
+export type PromqlMathFunction = (typeof PROMQL_MATH_FUNCTIONS)[number];
+
+export const PROMQL_SORT_FUNCTIONS = ['sort', 'sort_desc'] as const;
+
+export type PromqlSortFunction = (typeof PROMQL_SORT_FUNCTIONS)[number];
+
+export const PROMQL_TIME_FUNCTIONS = ['pi', 'time'] as const;
+
+export type PromqlTimeFunction = (typeof PROMQL_TIME_FUNCTIONS)[number];
+
+export const PROMQL_ARGUMENT_FUNCTIONS = [
+  'round',
+  'clamp',
+  'clamp_min',
+  'clamp_max',
+  'scalar',
+  'vector',
+  'absent',
+] as const;
+
+export type PromqlArgumentFunction = (typeof PROMQL_ARGUMENT_FUNCTIONS)[number];
+
+export const PROMQL_FUNCTIONS = [
+  ...PROMQL_RANGE_FUNCTIONS,
+  ...PROMQL_MATH_FUNCTIONS,
+  ...PROMQL_SORT_FUNCTIONS,
+  ...PROMQL_TIME_FUNCTIONS,
+  ...PROMQL_ARGUMENT_FUNCTIONS,
 ] as const;
 
 export type PromqlFunction = (typeof PROMQL_FUNCTIONS)[number];
@@ -116,7 +180,7 @@ export interface PromqlSetExpr {
 export interface PromqlCallExpr {
   readonly kind: 'call';
   readonly func: PromqlFunction;
-  readonly arg: PromqlExpr;
+  readonly args: readonly PromqlExpr[];
 }
 
 export interface PromqlAggregateExpr {
@@ -269,11 +333,62 @@ type LabelArgument =
   | { readonly kind: 'string'; readonly value: string; readonly pos: number }
   | { readonly kind: 'expr'; readonly expr: PromqlExpr };
 
+type PromqlStaticType = 'scalar' | 'instant vector' | 'range vector' | 'string';
+
+type PromqlParameterType = Exclude<PromqlStaticType, 'string'>;
+
+interface PromqlFunctionSignature {
+  readonly params: readonly PromqlParameterType[];
+  readonly minArgs: number;
+}
+
+function isScalarReturningFunction(func: PromqlFunction): boolean {
+  return func === 'pi' || func === 'time' || func === 'scalar';
+}
+
+function staticType(expr: PromqlExpr): PromqlStaticType {
+  switch (expr.kind) {
+    case 'number':
+      return 'scalar';
+    case 'selector':
+      return expr.rangeMs === null ? 'instant vector' : 'range vector';
+    case 'subquery':
+      return 'range vector';
+    case 'unary':
+      return staticType(expr.operand);
+    case 'binary':
+      return staticType(expr.lhs) === 'scalar' && staticType(expr.rhs) === 'scalar'
+        ? 'scalar'
+        : 'instant vector';
+    case 'set':
+    case 'aggregate':
+    case 'label_replace':
+    case 'label_join':
+      return 'instant vector';
+    case 'call':
+      return isScalarReturningFunction(expr.func) ? 'scalar' : 'instant vector';
+  }
+}
+
+function functionSignature(func: PromqlFunction): PromqlFunctionSignature {
+  if ((PROMQL_RANGE_FUNCTIONS as readonly string[]).includes(func)) {
+    return { params: ['range vector'], minArgs: 1 };
+  }
+  if ((PROMQL_TIME_FUNCTIONS as readonly string[]).includes(func)) {
+    return { params: [], minArgs: 0 };
+  }
+  if (func === 'round') return { params: ['instant vector', 'scalar'], minArgs: 1 };
+  if (func === 'clamp') return { params: ['instant vector', 'scalar', 'scalar'], minArgs: 3 };
+  if (func === 'clamp_min' || func === 'clamp_max') {
+    return { params: ['instant vector', 'scalar'], minArgs: 2 };
+  }
+  if (func === 'vector') return { params: ['scalar'], minArgs: 1 };
+  return { params: ['instant vector'], minArgs: 1 };
+}
+
 function describeLabelArgumentType(arg: LabelArgument): string {
   if (arg.kind === 'string') return 'string';
-  if (arg.expr.kind === 'number') return 'scalar';
-  if (arg.expr.kind === 'selector' && arg.expr.rangeMs !== null) return 'range vector';
-  return 'instant vector';
+  return staticType(arg.expr);
 }
 
 function compileLabelRegex(pattern: string): RegExp {
@@ -765,16 +880,44 @@ class Parser {
     if (!(PROMQL_FUNCTIONS as readonly string[]).includes(name)) {
       throw badPromql(`function "${name}" is not supported`);
     }
-    this.#next();
-    if (this.#peek().kind === 'op' && this.#peek().text === ')') {
-      throw badPromql(`function "${name}" takes exactly one argument`);
-    }
-    const arg = this.#parseComparison();
-    if (this.#peek().kind === 'op' && this.#peek().text === ',') {
-      throw badPromql(`function "${name}" takes exactly one argument`);
+    return this.#parseFunction(name as PromqlFunction);
+  }
+
+  #parseFunction(name: PromqlFunction): PromqlExpr {
+    this.#expectOp('(');
+    const args: PromqlExpr[] = [];
+    if (!this.#isOp(')')) {
+      for (;;) {
+        args.push(this.#parseOr());
+        if (!this.#isOp(',')) break;
+        this.#next();
+        if (this.#isOp(')')) throw badPromql('trailing commas not allowed in function call args');
+      }
     }
     this.#expectOp(')');
-    return { kind: 'call', func: name as PromqlFunction, arg };
+    this.#validateFunctionCall(name, args);
+    return { kind: 'call', func: name, args };
+  }
+
+  #validateFunctionCall(name: PromqlFunction, args: readonly PromqlExpr[]): void {
+    const signature = functionSignature(name);
+    const maxArgs = signature.params.length;
+    if (args.length < signature.minArgs || args.length > maxArgs) {
+      const expected =
+        signature.minArgs === maxArgs
+          ? `${signature.minArgs} argument(s)`
+          : args.length < signature.minArgs
+            ? `at least ${signature.minArgs} argument(s)`
+            : `at most ${maxArgs} argument(s)`;
+      throw badPromql(`expected ${expected} in call to "${name}", got ${args.length}`);
+    }
+    for (let index = 0; index < args.length; index += 1) {
+      const expected = signature.params[index]!;
+      const actual = staticType(args[index]!);
+      if (actual !== expected) {
+        throw badPromql(`expected type ${expected} in call to function "${name}", got ${actual}`);
+      }
+    }
   }
 
   #parseLabelFunction(name: PromqlLabelFunction): PromqlExpr {
@@ -788,10 +931,11 @@ class Parser {
           this.#next();
           args.push({ kind: 'string', value: token.text, pos: token.pos });
         } else {
-          args.push({ kind: 'expr', expr: this.#parseComparison() });
+          args.push({ kind: 'expr', expr: this.#parseOr() });
         }
         if (this.#isOp(',')) {
           this.#next();
+          if (this.#isOp(')')) throw badPromql('trailing commas not allowed in function call args');
           continue;
         }
         break;
@@ -871,7 +1015,7 @@ class Parser {
     if (this.#peek().kind === 'op' && this.#peek().text === ')') {
       throw badPromql(`aggregation "${op}" requires one argument`);
     }
-    const arg = this.#parseComparison();
+    const arg = this.#parseOr();
     if (this.#peek().kind === 'op' && this.#peek().text === ',') {
       throw badPromql(`aggregation "${op}" takes exactly one argument`);
     }

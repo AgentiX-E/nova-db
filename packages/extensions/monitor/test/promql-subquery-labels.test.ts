@@ -394,7 +394,7 @@ test('label_replace rejects collisions, bad arguments and non-vector inputs', ()
   expectParseBad('label_replace(up[5m], "foo", "x", "job", ".*")', /expected type instant vector in call to function "label_replace", got range vector/);
   expectParseBad('label_replace(1, "foo", "x", "job", ".*")', /expected type instant vector in call to function "label_replace", got scalar/);
   expectBad('label_replace(1 + 1, "foo", "x", "job", ".*")', /expected type instant vector in call to function "label_replace", got scalar/);
-  expectBad('label_replace(time_series[20s:5s], "foo", "x", "job", ".*")', /expected type instant vector in call to function "label_replace", got matrix/);
+  expectBad('label_replace(time_series[20s:5s], "foo", "x", "job", ".*")', /expected type instant vector in call to function "label_replace", got range vector/);
 });
 
 test('label_join concatenates source labels in order and handles empty results', () => {
@@ -436,7 +436,7 @@ test('label_join rejects collisions, bad arguments and non-vector inputs', () =>
   expectParseBad('label_join("abc", "foo", "-", "job")', /expected type instant vector in call to function "label_join", got string/);
   expectParseBad('label_join(up[5m], "foo", "-", "job")', /expected type instant vector in call to function "label_join", got range vector/);
   expectBad('label_join(1 + 1, "foo", "-", "job")', /expected type instant vector in call to function "label_join", got scalar/);
-  expectBad('label_join(time_series[20s:5s], "foo", "-", "job")', /expected type instant vector in call to function "label_join", got matrix/);
+  expectBad('label_join(time_series[20s:5s], "foo", "-", "job")', /expected type instant vector in call to function "label_join", got range vector/);
 });
 
 test('label functions compose with aggregates, range functions and subqueries', () => {

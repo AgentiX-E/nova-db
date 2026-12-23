@@ -2589,6 +2589,54 @@ document faces over committed ontology records, with an `ontology` startup block
   scalar/matrix subquery operand errors surface at evaluation time; each query still scans
   all `obs_metrics` rows.
 
+## D-N10f corrections (Monitor PromQL math, presence and counter-helper functions)
+
+- **Gap.** The D-N10e subset rejected the remaining Prometheus instant math/trigonometric
+  functions, `round`, `clamp` family, `sort`/`sort_desc`, `scalar`/`vector`, `pi()`,
+  `time()`, `absent`/`absent_over_time` and the counter-helper range functions
+  (`changes`, `resets`, `irate`, `idelta`, `present_over_time`), and validated function
+  arguments only inside selected functions, so production expressions such as
+  `round(rate(x[5m]), 0.01)`, `clamp(up, 0, 1)`, `absent(up{job="api"})` or
+  `changes(process_start_time_seconds[1h])` failed with `E_MONITOR_BAD_PROMQL`.
+- **Implementation.** `promql.ts` groups the catalogue into `PROMQL_RANGE_FUNCTIONS`,
+  `PROMQL_MATH_FUNCTIONS`, `PROMQL_SORT_FUNCTIONS`, `PROMQL_TIME_FUNCTIONS` and
+  `PROMQL_ARGUMENT_FUNCTIONS` (49 functions total), generalises `PromqlCallExpr` to
+  `{kind: 'call', func, args: readonly PromqlExpr[]}`, parses every call argument with
+  `#parseOr` (set operators included), and adds `functionSignature`/`staticType` so arity
+  and argument-type mismatches raise Prometheus diagnostics at parse time (a subquery is
+  statically a range vector). `promql-eval.ts` adds the `MATH_FUNCTIONS` table with Go
+  `math` semantics (`sgn`, single-multiply `deg`/`rad`), `goMax`/`goMin` for
+  infinity-over-NaN and signed zero, `mapVectorSamples` (drops `__name__`), `sortByValue`
+  (NaN last, label-set tie-break, keeps `__name__`), `absentLabels` (unique equality
+  matchers of a plain selector, ignoring `__name__` and non-equality matchers),
+  `instantDelta` (`irate`/`idelta` on the last two samples, zero-interval drop) and the
+  `abs`/`ceil`/`floor`/`exp`/`ln`/`log2`/`log10`/`sqrt`/trig, `round`, `clamp*`, `sort*`,
+  `scalar`, `vector`, `pi`, `time`, `absent*`, `changes`, `resets`, `irate`, `idelta` and
+  `present_over_time` branches. `formatPromqlValue` renders negative zero as `-0`.
+- **Evidence.** `packages/extensions/monitor/test/promql-functions.test.ts` adds 11
+  tests and `promql-query.test.ts` adds an end-to-end endpoint test; expectations and error
+  messages were verified by 74 differential queries against a real Prometheus 3.17.0
+  binary (`prometheus-3.17.0.linux-amd64`, revision `09044a3c117f4690a75518ae0ef591a9c7181939`,
+  2026-12-23) loaded with the same OpenMetrics fixture (zero mismatches). Checks cover
+  every math/trig function, rounding ties and negative/zero nearest, clamp edge cases
+  including infinities and NaN, sort stability with NaN and identical values,
+  `scalar`/`vector`/`pi`/`time`, absent label derivation for repeated/decreasing/empty
+  matchers and subquery arguments, `changes`/`resets`/`irate`/`idelta`/
+  `present_over_time` window boundaries and counter resets, the parse-time arity/type
+  error matrix and trailing commas, static type deduction, and malformed AST
+  diagnostics. Coverage gate result: 785 real tests, 134 source files at or above 95
+  percent in all four dimensions with 112 at 100 percent (`promql.ts`, `promql-eval.ts`
+  and `query.ts` all 100 percent in every dimension; monitor has 13 sources all at 100
+  percent), lint clean across 279 modules, layout gate 11 documented packages with 0
+  deviations, documentation gate passing; cost CNY 0.
+- **Honest remaining.** Remaining string functions beyond `label_replace`/`label_join`,
+  bitwise operators, negative `offset` and native histograms stay unsupported; runtime
+  evaluation failures return `400 bad_data` rather than Prometheus's `422 execution`;
+  transcendental functions use ECMAScript `Math` and may differ from Go libm in the last
+  ulp for extreme inputs; label names stay in the classic subset and regexes remain
+  ECMAScript rather than Go RE2; subqueries stay capped at 11,000 evaluation points;
+  every query still scans all `obs_metrics` rows.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

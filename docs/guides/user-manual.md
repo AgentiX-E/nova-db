@@ -1048,6 +1048,29 @@ labelset`). Label names in these functions use the classic subset
 label names and regex syntax are validated when the query is parsed (label_replace regex
 length is capped at 256 characters), while scalar/matrix operands and duplicate result
 label sets are rejected during evaluation. All of these failures return `400 bad_data`.
+
+The function library also covers instant math and trigonometric functions (`abs`,
+`ceil`, `floor`, `exp`, `ln`, `log2`, `log10`, `sqrt`, `sgn`, `deg`, `rad`, `sin`,
+`cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`,
+`atanh`), `round(v[, nearest])` (nearest defaults to 1; a zero nearest yields NaN),
+`clamp(v, min, max)` (an empty result when `max < min`), `clamp_min`, `clamp_max`,
+`sort` and `sort_desc` (ascending or descending value order with NaN last, keeping
+labels and the metric name), `scalar(v)` (the value only when exactly one sample
+remains, otherwise NaN), `vector(s)` (one unlabeled sample), `pi()`, `time()` (the
+evaluation time in seconds), `absent(v)` and `absent_over_time(v[r])` (value 1 and
+labels derived from unique equality matchers of a plain selector, ignoring
+`__name__`), and range-vector `changes`, `resets`, `irate`, `idelta` and
+`present_over_time`. Math, `round` and clamp functions drop the metric name;
+`changes`/`resets` count pairwise differences or decreases across a range vector;
+`irate`/`idelta` use the last two samples and drop series with fewer than two
+samples or a zero interval. Function arguments are parsed as full expressions
+(including set operators such as `abs(up and up)`), and arity plus argument types
+are validated while parsing with Prometheus messages such as `expected 2 argument(s)
+in call to "clamp", got 1` and `expected type instant vector in call to function
+"abs", got scalar`; a subquery is statically a range vector, so `abs(v[5m:1m])`
+is rejected at parse time. `clamp`, `clamp_min` and `clamp_max` keep Prometheus'
+infinity-over-NaN and signed-zero behaviour, and formatted values render negative
+zero as `-0`.
 Negative `offset`, an `@` modifier placed before a range selector, a string literal outside a
 string-function argument, and `@` or non-selector expressions in `match[]` selectors are
 rejected with `400 bad_data`.

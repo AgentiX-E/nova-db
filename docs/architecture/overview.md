@@ -719,8 +719,8 @@ node HTTP composition root only when their capability switch is enabled:
   `X-Prometheus-Remote-Write-Exemplars-Written: 0` and `Accept-Encoding: snappy`; Remote-Write
   1.0 keeps its prior headers and error mappings. Honest limits: framed Snappy stays rejected
   (the specification mandates block format), native histograms, exemplars and metadata have
-  no storage, no string functions beyond `label_replace`/`label_join` or trigonometric and
-  bitwise operators in the PromQL subset, no TSBS throughput numbers yet, classic
+  no storage, no string functions beyond `label_replace`/`label_join` or bitwise
+  operators in the PromQL subset, no TSBS throughput numbers yet, classic
   metric/label regexes, and one JSON row per sample in `obs_metrics` scanned per query. D-N10d extends `promql.ts`, `promql-eval.ts` and `query.ts` with set
   operators (`and`, `or`, `unless` with `on`/`ignoring`; `and`/`unless` bind tighter than
   `or`), vector matching modifiers (`on`/`ignoring` on arithmetic and comparisons,
@@ -745,6 +745,24 @@ node HTTP composition root only when their capability switch is enabled:
   result label sets, and validate classic label names, argument counts/types and regexes
   (`(?P<name>...)` is accepted as an alias of `(?<name>...)`). Subquery operand type
   errors and function type errors surface at evaluation time as `400 bad_data`.
+  D-N10f adds 40 more functions: math and trigonometric instant functions (`abs`,
+  `ceil`, `floor`, `exp`, `ln`, `log2`, `log10`, `sqrt`, `sgn`, `deg`, `rad`, `sin`,
+  `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`,
+  `atanh`), `round` with an optional nearest scalar, `clamp`, `clamp_min` and
+  `clamp_max`, `sort` and `sort_desc`, `scalar` and `vector`, `pi()` and `time()`,
+  `absent` and `absent_over_time`, plus range-vector `changes`, `resets`, `irate`,
+  `idelta` and `present_over_time`. Function arguments are parsed as full expressions
+  (set operators included), with parse-time signature checks emitting Prometheus
+  diagnostics (`expected N argument(s) in call to ...`, `expected at most/at least`,
+  `expected type instant vector in call to function ..., got scalar|range vector`).
+  Math, `round` and clamp functions drop the metric name, `sort` keeps labels with
+  NaNs last, `scalar` is NaN unless exactly one sample survives, `vector` yields an
+  unlabeled sample, `absent` copies only unique equality matchers from a plain
+  selector (ignoring `__name__`, duplicates and non-equality matchers), and `clamp`
+  mirrors Go `math.Max`/`math.Min` edge behaviour (an infinity beats NaN, signed zero
+  preserved). Values, label sets and errors were checked against a real Prometheus
+  3.17.0 binary over the same OpenMetrics fixture (74 differential queries, zero
+  mismatches); `formatPromqlValue` now renders `-0`.
 - **AWS (`packages/extensions/aws`, `@agentix-e/novadb-extension-aws`).** Exposes
   `GET`/`POST /admin/aws/credentials` over a closed provider chain (`default`, `env`, `ini`,
   `instance-metadata`, `token-file`) with expiry bounds, refuses embedded access keys or

@@ -1,6 +1,7 @@
 import {
   PROMQL_LOOKBACK_MS,
   PROMQL_MAX_RANGE_POINTS,
+  PROMQL_RANGE_FUNCTIONS,
   badPromql,
   selectorMatches,
   type PromqlAggregateExpr,
@@ -14,10 +15,11 @@ import {
   type PromqlFunction,
   type PromqlGroupModifier,
   type PromqlGrouping,
-  type PromqlLabelFunction,
   type PromqlLabelJoinExpr,
   type PromqlLabelReplaceExpr,
   type PromqlMatchingMode,
+  type PromqlMathFunction,
+  type PromqlRangeFunction,
   type PromqlSelectorExpr,
   type PromqlSetExpr,
   type PromqlSetMatching,
@@ -550,13 +552,36 @@ function evalSubquery(
   return { kind: 'matrix', series: out, windowMs: expr.rangeMs, endMs: anchorMs };
 }
 
-function requireLabelFunctionVector(
+function valueTypeName(value: PromqlValue): 'scalar' | 'instant vector' | 'range vector' {
+  if (value.kind === 'scalar') return 'scalar';
+  return value.kind === 'vector' ? 'instant vector' : 'range vector';
+}
+
+function requireVectorValue(
   value: PromqlValue,
-  name: PromqlLabelFunction,
+  name: string,
 ): readonly PromqlInstantSample[] {
-  if (value.kind === 'vector') return value.samples;
-  const got = value.kind === 'scalar' ? 'scalar' : 'matrix';
-  throw badPromql(`expected type instant vector in call to function "${name}", got ${got}`);
+  if (value.kind !== 'vector') {
+    throw badPromql(`expected type instant vector in call to function "${name}", got ${valueTypeName(value)}`);
+  }
+  return value.samples;
+}
+
+function requireScalarValue(value: PromqlValue, name: string): number {
+  if (value.kind !== 'scalar') {
+    throw badPromql(`expected type scalar in call to function "${name}", got ${valueTypeName(value)}`);
+  }
+  return value.value;
+}
+
+function requireMatrixValue(
+  value: PromqlValue,
+  name: string,
+): Extract<PromqlValue, { kind: 'matrix' }> {
+  if (value.kind !== 'matrix') {
+    throw badPromql(`expected type range vector in call to function "${name}", got ${valueTypeName(value)}`);
+  }
+  return value;
 }
 
 function finishLabelFunction(samples: readonly PromqlInstantSample[]): PromqlValue {
@@ -633,7 +658,7 @@ function evalLabelReplace(
   evalTimeMs: number,
   bounds: PromqlQueryBounds,
 ): PromqlValue {
-  const samples = requireLabelFunctionVector(
+  const samples = requireVectorValue(
     evaluateExpr(expr.metric, series, evalTimeMs, bounds),
     'label_replace',
   );
@@ -660,7 +685,7 @@ function evalLabelJoin(
   evalTimeMs: number,
   bounds: PromqlQueryBounds,
 ): PromqlValue {
-  const samples = requireLabelFunctionVector(
+  const samples = requireVectorValue(
     evaluateExpr(expr.metric, series, evalTimeMs, bounds),
     'label_join',
   );
@@ -722,8 +747,71 @@ function extrapolatedRate(
   return resultValue * factor;
 }
 
+const MATH_FUNCTIONS: Readonly<Record<PromqlMathFunction, (value: number) => number>> = {
+  abs: Math.abs,
+  ceil: Math.ceil,
+  floor: Math.floor,
+  exp: Math.exp,
+  ln: Math.log,
+  log2: Math.log2,
+  log10: Math.log10,
+  sqrt: Math.sqrt,
+  sgn: (value) => {
+    if (value < 0) return -1;
+    if (value > 0) return 1;
+    return value;
+  },
+  deg: (value) => value * (180 / Math.PI),
+  rad: (value) => value * (Math.PI / 180),
+  sin: Math.sin,
+  cos: Math.cos,
+  tan: Math.tan,
+  asin: Math.asin,
+  acos: Math.acos,
+  atan: Math.atan,
+  sinh: Math.sinh,
+  cosh: Math.cosh,
+  tanh: Math.tanh,
+  asinh: Math.asinh,
+  acosh: Math.acosh,
+  atanh: Math.atanh,
+};
+
+type PromqlPerSeriesRangeFunction = Exclude<PromqlRangeFunction, 'absent_over_time'>;
+
+function isRangeFunction(func: PromqlFunction): func is PromqlRangeFunction {
+  return (PROMQL_RANGE_FUNCTIONS as readonly string[]).includes(func);
+}
+
+// Go's math.Max/min let an infinity win over NaN and handle signed zeros
+// differently from ECMAScript Math.max/min; clamp functions rely on those edges.
+function goMax(x: number, y: number): number {
+  if (x === Infinity || y === Infinity) return Infinity;
+  if (Number.isNaN(x) || Number.isNaN(y)) return NaN;
+  if (x === 0 && x === y) return Object.is(x, -0) ? y : x;
+  return x > y ? x : y;
+}
+
+function goMin(x: number, y: number): number {
+  if (x === -Infinity || y === -Infinity) return -Infinity;
+  if (Number.isNaN(x) || Number.isNaN(y)) return NaN;
+  if (x === 0 && x === y) return Object.is(x, -0) ? x : y;
+  return x < y ? x : y;
+}
+
+function instantDelta(samples: readonly PromqlSample[], isRate: boolean): number | null {
+  if (samples.length < 2) return null;
+  const last = samples[samples.length - 1]!;
+  const previous = samples[samples.length - 2]!;
+  const intervalMs = last.timestampMs - previous.timestampMs;
+  if (intervalMs === 0) return null;
+  let delta = last.value - previous.value;
+  if (isRate && last.value < previous.value) delta = last.value;
+  return isRate ? delta / (intervalMs / 1000) : delta;
+}
+
 function evalRangeFunction(
-  func: PromqlFunction,
+  func: PromqlPerSeriesRangeFunction,
   samples: readonly PromqlSample[],
   windowMs: number,
   endMs: number,
@@ -758,7 +846,99 @@ function evalRangeFunction(
       return extrapolatedRate(samples, windowMs, endMs, false, true);
     case 'delta':
       return extrapolatedRate(samples, windowMs, endMs, false, false);
+    case 'changes': {
+      let changes = 0;
+      for (let index = 1; index < samples.length; index += 1) {
+        const previous = samples[index - 1]!.value;
+        const current = samples[index]!.value;
+        if (current !== previous && !(Number.isNaN(current) && Number.isNaN(previous))) {
+          changes += 1;
+        }
+      }
+      return changes;
+    }
+    case 'resets': {
+      let resets = 0;
+      for (let index = 1; index < samples.length; index += 1) {
+        if (samples[index]!.value < samples[index - 1]!.value) resets += 1;
+      }
+      return resets;
+    }
+    case 'irate':
+      return instantDelta(samples, true);
+    case 'idelta':
+      return instantDelta(samples, false);
+    case 'present_over_time':
+      return 1;
   }
+}
+
+function mapVectorSamples(
+  samples: readonly PromqlInstantSample[],
+  transform: (value: number) => number,
+): PromqlValue {
+  const out = samples.map((sample) => ({
+    labels: dropName(sample.labels),
+    value: transform(sample.value),
+  }));
+  return { kind: 'vector', samples: sortInstantSamples(out) };
+}
+
+function compareSortValues(lhs: number, rhs: number, descending: boolean): number {
+  const lhsNaN = Number.isNaN(lhs);
+  const rhsNaN = Number.isNaN(rhs);
+  if (lhsNaN || rhsNaN) return lhsNaN === rhsNaN ? 0 : lhsNaN ? 1 : -1;
+  if (lhs === rhs) return 0;
+  if (descending) return lhs > rhs ? -1 : 1;
+  return lhs < rhs ? -1 : 1;
+}
+
+function sortByValue(
+  samples: readonly PromqlInstantSample[],
+  descending: boolean,
+): readonly PromqlInstantSample[] {
+  return [...samples].sort(
+    (lhs, rhs) =>
+      compareSortValues(lhs.value, rhs.value, descending) ||
+      compareText(labelsKey(lhs.labels), labelsKey(rhs.labels)),
+  );
+}
+
+function absentLabels(arg: PromqlExpr): PromqlLabels {
+  if (arg.kind !== 'selector') return {};
+  const out: Record<string, string> = {};
+  const seen = new Set<string>();
+  for (const matcher of arg.matchers) {
+    if (matcher.name === '__name__') continue;
+    if (matcher.op === '=' && !seen.has(matcher.name)) {
+      if (matcher.value.length > 0) out[matcher.name] = matcher.value;
+      seen.add(matcher.name);
+    } else {
+      delete out[matcher.name];
+    }
+  }
+  return sortLabels(out);
+}
+
+function evalRangeCall(
+  func: PromqlRangeFunction,
+  arg: PromqlExpr,
+  series: readonly PromqlSeries[],
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): PromqlValue {
+  const matrix = requireMatrixValue(evaluateExpr(arg, series, evalTimeMs, bounds), func);
+  if (func === 'absent_over_time') {
+    if (matrix.series.length > 0) return { kind: 'vector', samples: [] };
+    return { kind: 'vector', samples: [{ labels: absentLabels(arg), value: 1 }] };
+  }
+  const samples: PromqlInstantSample[] = [];
+  for (const entry of matrix.series) {
+    const result = evalRangeFunction(func, entry.samples, matrix.windowMs, matrix.endMs);
+    if (result === null) continue;
+    samples.push({ labels: dropName(entry.labels), value: result });
+  }
+  return { kind: 'vector', samples: dropNameSamples(samples) };
 }
 
 function evalCall(
@@ -767,17 +947,70 @@ function evalCall(
   evalTimeMs: number,
   bounds: PromqlQueryBounds,
 ): PromqlValue {
-  const value = evaluateExpr(expr.arg, series, evalTimeMs, bounds);
-  if (value.kind !== 'matrix') {
-    throw badPromql(`function "${expr.func}" expects a range vector argument`);
+  const func = expr.func;
+  const evaluateArg = (index: number): PromqlValue =>
+    evaluateExpr(expr.args[index]!, series, evalTimeMs, bounds);
+  switch (func) {
+    case 'pi':
+      return { kind: 'scalar', value: Math.PI };
+    case 'time':
+      return { kind: 'scalar', value: evalTimeMs / 1000 };
+    case 'vector':
+      return {
+        kind: 'vector',
+        samples: [{ labels: {}, value: requireScalarValue(evaluateArg(0), 'vector') }],
+      };
+    case 'scalar': {
+      const samples = requireVectorValue(evaluateArg(0), 'scalar');
+      return { kind: 'scalar', value: samples.length === 1 ? samples[0]!.value : NaN };
+    }
+    case 'absent': {
+      const samples = requireVectorValue(evaluateArg(0), 'absent');
+      if (samples.length > 0) return { kind: 'vector', samples: [] };
+      return {
+        kind: 'vector',
+        samples: [{ labels: absentLabels(expr.args[0]!), value: 1 }],
+      };
+    }
+    case 'sort':
+    case 'sort_desc': {
+      const samples = requireVectorValue(evaluateArg(0), func);
+      return { kind: 'vector', samples: sortByValue(samples, func === 'sort_desc') };
+    }
+    case 'round': {
+      const samples = requireVectorValue(evaluateArg(0), func);
+      const toNearest =
+        expr.args.length === 2 ? requireScalarValue(evaluateArg(1), func) : 1;
+      const inverse = 1 / toNearest;
+      return mapVectorSamples(samples, (value) => Math.floor(value * inverse + 0.5) / inverse);
+    }
+    case 'clamp': {
+      const samples = requireVectorValue(evaluateArg(0), func);
+      const minimum = requireScalarValue(evaluateArg(1), func);
+      const maximum = requireScalarValue(evaluateArg(2), func);
+      if (maximum < minimum) return { kind: 'vector', samples: [] };
+      return mapVectorSamples(samples, (value) => goMax(minimum, goMin(maximum, value)));
+    }
+    case 'clamp_min': {
+      const samples = requireVectorValue(evaluateArg(0), func);
+      const minimum = requireScalarValue(evaluateArg(1), func);
+      return mapVectorSamples(samples, (value) => goMax(value, minimum));
+    }
+    case 'clamp_max': {
+      const samples = requireVectorValue(evaluateArg(0), func);
+      const maximum = requireScalarValue(evaluateArg(1), func);
+      return mapVectorSamples(samples, (value) => goMin(maximum, value));
+    }
+    default: {
+      if (isRangeFunction(func)) {
+        return evalRangeCall(func, expr.args[0]!, series, evalTimeMs, bounds);
+      }
+      return mapVectorSamples(
+        requireVectorValue(evaluateArg(0), func),
+        MATH_FUNCTIONS[func],
+      );
+    }
   }
-  const samples: PromqlInstantSample[] = [];
-  for (const entry of value.series) {
-    const result = evalRangeFunction(expr.func, entry.samples, value.windowMs, value.endMs);
-    if (result === null) continue;
-    samples.push({ labels: dropName(entry.labels), value: result });
-  }
-  return { kind: 'vector', samples: dropNameSamples(samples) };
 }
 
 function groupLabels(labels: PromqlLabels, grouping: PromqlGrouping | null): PromqlLabels {
@@ -897,6 +1130,7 @@ export function formatPromqlValue(value: number): string {
   if (Number.isNaN(value)) return 'NaN';
   if (value === Infinity) return '+Inf';
   if (value === -Infinity) return '-Inf';
+  if (Object.is(value, -0)) return '-0';
   return String(value);
 }
 

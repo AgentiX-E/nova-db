@@ -215,8 +215,8 @@ test('parser rejects malformed input with named PromQL errors', () => {
   expectBad('up and group_left up', /grouping is not allowed for "and" operator/);
   expectBad('up + group_left up', /requires "on" or "ignoring"/);
   expectBad('foo(up)', /function "foo" is not supported/);
-  expectBad('rate()', /takes exactly one argument/);
-  expectBad('rate(up, 1)', /takes exactly one argument/);
+  expectBad('rate()', /expected 1 argument\(s\) in call to "rate", got 0/);
+  expectBad('rate(up, 1)', /expected 1 argument\(s\) in call to "rate", got 2/);
   expectBad('sum()', /requires one argument/);
   expectBad('sum(1, 2)', /takes exactly one argument/);
   expectBad('sum by (a, a) (up)', /duplicate grouping label/);
@@ -492,11 +492,12 @@ test('binary operators handle scalars, vectors and label matching', () => {
   assert.equal(formatPromqlValue(-Infinity), '-Inf');
   assert.equal(formatPromqlValue(Number.NaN), 'NaN');
   assert.equal(formatPromqlValue(1.5), '1.5');
+  assert.equal(formatPromqlValue(-0), '-0');
 });
 
 test('type errors identify invalid operator and function signatures', () => {
   const cases: readonly [string, RegExp][] = [
-    ['rate(http_requests_total)', /expects a range vector argument/],
+    ['rate(http_requests_total)', /expected type range vector in call to function "rate", got instant vector/],
     ['sum(1)', /expects an instant vector argument/],
     ['sum(http_requests_total[5m])', /expects an instant vector argument/],
     ['-http_requests_total[5m]', /unary operator "-" expects/],
@@ -526,15 +527,56 @@ test('lexicographic comparison orders keys deterministically', () => {
 
 test('constant catalogues expose the closed function set and range limit', () => {
   assert.deepEqual([...PROMQL_FUNCTIONS].sort(), [
+    'abs',
+    'absent',
+    'absent_over_time',
+    'acos',
+    'acosh',
+    'asin',
+    'asinh',
+    'atan',
+    'atanh',
     'avg_over_time',
+    'ceil',
+    'changes',
+    'clamp',
+    'clamp_max',
+    'clamp_min',
+    'cos',
+    'cosh',
     'count_over_time',
+    'deg',
     'delta',
+    'exp',
+    'floor',
+    'idelta',
     'increase',
+    'irate',
     'last_over_time',
+    'ln',
+    'log10',
+    'log2',
     'max_over_time',
     'min_over_time',
+    'pi',
+    'present_over_time',
+    'rad',
     'rate',
+    'resets',
+    'round',
+    'scalar',
+    'sgn',
+    'sin',
+    'sinh',
+    'sort',
+    'sort_desc',
+    'sqrt',
     'sum_over_time',
+    'tan',
+    'tanh',
+    'time',
+    'vector',
   ]);
+  assert.equal(PROMQL_FUNCTIONS.length, 49);
   assert.equal(PROMQL_MAX_RANGE_POINTS, 11_000);
 });
