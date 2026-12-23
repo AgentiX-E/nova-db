@@ -164,7 +164,7 @@ group and connects the same peers over a real TCP transport.
   field differs from the authenticated certificate identity is answered with `E_UNAUTHORIZED`
   without invoking the handler. The node advertises the `mtls` capability bit and reports
   `transport: "mtls"` (otherwise `"tcp"`) in `GET /control/cluster/replicas`; the HTTP
-  surface keeps its own bearer-token gate. `tls.crl` (D-N11b) carries an optional PEM
+  surface keeps its own bearer-token gate, optionally wrapped in TLS (D-N11d). `tls.crl` (D-N11b) carries an optional PEM
   X.509 revocation list validated with `createSecureContext` and enforced on both
   handshake directions. Credentials rotate at runtime through `ClusterTransport.updateTls`
   and `ClusterNode.reloadTls`: the replacement passes the same validation, the listener
@@ -175,6 +175,22 @@ group and connects the same peers over a real TCP transport.
   Both CLIs accept `--tls-crl` and on `SIGHUP` re-read cert, key, CA and CRL files and call
   `reloadTls`, keeping the old context and logging a named failure if the new files are
   invalid.
+- **HTTP gateway TLS (D-N11d).** `ClusterNodeConfig.httpTls` accepts `{cert, key, ca?, crl?}`
+  with the same closed-key, PEM, private-key-match and `CN === nodeId` validation as the
+  consensus transport, plus a CA X.509 parse check and `httpTls.crl requires httpTls.ca`.
+  With `httpTls` configured the gateway listener is created as an HTTPS server requiring
+  TLS 1.3; when `ca` is present it additionally requires a CA-verified client certificate
+  (and enforces `crl` when supplied), while the bearer-token gate stays active in every
+  mode. The node advertises `https`, `http-mtls` and `http-mtls-crl` capability bits and
+  replica summaries add `httpTransport: "http"|"https"`, `httpTlsReloads` and
+  `httpClientAuth: "none"|"mtls"`. `ClusterNode.reloadHttpTls` validates replacement
+  material and swaps the listener secure context in place (before start it only stores the
+  new material; invalid material leaves the active context serving; closed or non-HTTP-TLS
+  nodes are rejected). Both CLIs accept `--http-tls-cert`/`--http-tls-key` with optional
+  `--http-tls-ca`/`--http-tls-crl` (a `crl` requires `ca`), print `https://` in their
+  listening line, and reload the HTTP TLS files independently on `SIGHUP` alongside the
+  consensus TLS reload.
+
 - **Federation credential rotation (D-N11c).** `FederationTlsCredentials` (`cert`, `key`,
   `ca`) is validated by `parseFederationTlsCredentials`, which rejects any key outside the
   closed set (`federation.tls.<key> is not a supported field`), unparsable X.509 PEMs and a

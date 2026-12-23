@@ -1827,6 +1827,22 @@ and keeps the previous credentials serving. Library embeddings call `reloadTls` 
 with `{cert, key, ca, crl?}` and get `ClusterConfigError` for closed nodes, non-TLS nodes
 or invalid material.
 
+The cluster HTTP gateway can serve TLS 1.3 as well (D-N11d) through `ClusterNodeConfig.
+httpTls: {cert, key, ca?, crl?}` or the `novadb-cluster` / `novadb-federation` CLI flags
+`--http-tls-cert <pem>` and `--http-tls-key <pem>` with optional `--http-tls-ca <pem>` and
+`--http-tls-crl <pem>` (`crl` requires `ca`). The certificate common name must equal the
+node id and the key must match the certificate. Without `ca` the gateway is server-
+authenticated HTTPS only; with `ca` it requires a client certificate signed by that CA
+(and enforces the optional CRL). The bearer-token gate remains active in every mode. The
+node then advertises `https` (plus `http-mtls` and, with a revocation list, `http-mtls-crl`),
+`GET /control/cluster/replicas` reports `httpTransport: "https"` with `httpTlsReloads` and
+`httpClientAuth`, and the CLI listening line uses `https://`. Library embeddings call
+`ClusterNode.reloadHttpTls({cert, key, ca?, crl?})`; the secure context is swapped in place
+so new connections use the replacement material, invalid material throws
+`ClusterConfigError` and keeps the old context serving, and a `SIGHUP` to a CLI process
+re-reads the `--http-tls-*` files independently of the consensus TLS reload (logging
+`reloaded HTTP TLS credentials` or `HTTP TLS reload failed: ...`).
+
 ### 9.2 Multi-cluster federation runtime
 
 A `federation` configuration block (`clusterId`, bearer `authToken`, `topology:

@@ -1,7 +1,13 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
 import type { ClusterPeerConfig } from '@agentix-e/novadb-specs';
-import { ClusterNode, type ClusterNodeConfig, type ClusterTlsConfig, type RaftConfig } from '@agentix-e/novadb-cluster';
+import {
+  ClusterNode,
+  type ClusterHttpTlsConfig,
+  type ClusterNodeConfig,
+  type ClusterTlsConfig,
+  type RaftConfig,
+} from '@agentix-e/novadb-cluster';
 
 function flagValue(argv: readonly string[], flag: string): string | undefined {
   const index = argv.indexOf(flag);
@@ -76,25 +82,55 @@ function parseTlsFlags(argv: readonly string[]): ClusterTlsConfig | undefined {
   };
 }
 
+function parseHttpTlsFlags(argv: readonly string[]): ClusterHttpTlsConfig | undefined {
+  const cert = tlsFile(argv, '--http-tls-cert');
+  const key = tlsFile(argv, '--http-tls-key');
+  const ca = tlsFile(argv, '--http-tls-ca');
+  const crl = tlsFile(argv, '--http-tls-crl');
+  if (cert === undefined && key === undefined && ca === undefined && crl === undefined) {
+    return undefined;
+  }
+  if (cert === undefined || key === undefined) {
+    throw new Error('--http-tls-cert and --http-tls-key must be given together');
+  }
+  if (crl !== undefined && ca === undefined) {
+    throw new Error('--http-tls-crl requires --http-tls-ca');
+  }
+  return {
+    cert,
+    key,
+    ...(ca === undefined ? {} : { ca }),
+    ...(crl === undefined ? {} : { crl }),
+  };
+}
+
+interface CliReload {
+  readonly onSuccess: string;
+  readonly onFailure: string;
+  readonly apply: () => void;
+}
+
 function main(): void {
   const argv = process.argv.slice(2);
   const dataDir = flagValue(argv, '--data-dir');
   const nodeId = flagValue(argv, '--node-id');
   if (dataDir === undefined || nodeId === undefined) {
     process.stderr.write(
-      'usage: novadb-cluster --node-id <id> --data-dir <path> --raft-port <port> [--http-port 8080] [--host 127.0.0.1] [--groups 1] [--peers id@host:port,...] [--tls-cert <pem> --tls-key <pem> --tls-ca <pem> [--tls-crl <pem>]]\n',
+      'usage: novadb-cluster --node-id <id> --data-dir <path> --raft-port <port> [--http-port 8080] [--host 127.0.0.1] [--groups 1] [--peers id@host:port,...] [--tls-cert <pem> --tls-key <pem> --tls-ca <pem> [--tls-crl <pem>]] [--http-tls-cert <pem> --http-tls-key <pem> [--http-tls-ca <pem> [--http-tls-crl <pem>]]]\n',
     );
     process.exitCode = 2;
     return;
   }
   let config: ClusterNodeConfig;
   let tls: ClusterTlsConfig | undefined;
+  let httpTls: ClusterHttpTlsConfig | undefined;
   try {
     const raftPort = integerFlag(flagValue(argv, '--raft-port'), '--raft-port', 1, 65535) ?? 7100;
     const httpPort = integerFlag(flagValue(argv, '--http-port'), '--http-port', 0, 65535) ?? 8080;
     const groups = integerFlag(flagValue(argv, '--groups'), '--groups', 1, 1024) ?? 1;
     const authToken = process.env.NOVADB_CLUSTER_AUTH_TOKEN;
     tls = parseTlsFlags(argv);
+    httpTls = parseHttpTlsFlags(argv);
     config = {
       nodeId,
       dataDir,
@@ -106,6 +142,7 @@ function main(): void {
       raft: parseRaftFlags(argv),
       ...(authToken === undefined || authToken.length === 0 ? {} : { authToken }),
       ...(tls === undefined ? {} : { tls }),
+      ...(httpTls === undefined ? {} : { httpTls }),
     };
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : 'invalid cluster configuration'}\n`);
@@ -122,8 +159,9 @@ function main(): void {
   }
   void node.start().then(
     (address) => {
+      const scheme = httpTls === undefined ? 'http' : 'https';
       process.stdout.write(
-        `novadb-cluster listening on http://${address.host}:${address.httpPort} raft port ${address.raftPort}\n`,
+        `novadb-cluster listening on ${scheme}://${address.host}:${address.httpPort} raft port ${address.raftPort}\n`,
       );
     },
     (error: unknown) => {
@@ -136,17 +174,40 @@ function main(): void {
       process.exit(0);
     });
   };
+  const reloads: CliReload[] = [];
   if (tls !== undefined) {
-    process.on('SIGHUP', () => {
-      try {
+    reloads.push({
+      onSuccess: 'novadb-cluster reloaded TLS credentials\n',
+      onFailure: 'novadb-cluster TLS reload failed: ',
+      apply: () => {
         const reloaded = parseTlsFlags(argv);
         if (reloaded === undefined) throw new Error('TLS flags are missing');
         node.reloadTls(reloaded);
-        process.stdout.write('novadb-cluster reloaded TLS credentials\n');
-      } catch (error) {
-        process.stderr.write(
-          `novadb-cluster TLS reload failed: ${error instanceof Error ? error.message : String(error)}\n`,
-        );
+      },
+    });
+  }
+  if (httpTls !== undefined) {
+    reloads.push({
+      onSuccess: 'novadb-cluster reloaded HTTP TLS credentials\n',
+      onFailure: 'novadb-cluster HTTP TLS reload failed: ',
+      apply: () => {
+        const reloaded = parseHttpTlsFlags(argv);
+        if (reloaded === undefined) throw new Error('HTTP TLS flags are missing');
+        node.reloadHttpTls(reloaded);
+      },
+    });
+  }
+  if (reloads.length > 0) {
+    process.on('SIGHUP', () => {
+      for (const reload of reloads) {
+        try {
+          reload.apply();
+          process.stdout.write(reload.onSuccess);
+        } catch (error) {
+          process.stderr.write(
+            `${reload.onFailure}${error instanceof Error ? error.message : String(error)}\n`,
+          );
+        }
       }
     });
   }

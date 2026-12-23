@@ -1849,7 +1849,8 @@ document faces over committed ontology records, with an `ontology` startup block
    dead-letter and retry-recovery evidence are implemented and tested.
 4. **P1 transport and topology evidence.** Cluster consensus transport mTLS and runtime
    credential rotation with revocation lists are DONE in D-N11a and D-N11b; federation
-   peer mTLS is DONE in D-N8f and its runtime credential rotation in D-N11c; long-running
+   peer mTLS is DONE in D-N8f and its runtime credential rotation in D-N11c; HTTP gateway
+   TLS with optional client certificates is DONE in D-N11d; long-running
    public nemesis/Jepsen-style partition-heal reports and cross-DC latency/throughput
    measurements per the evaluation protocol remain open.
 5. **P0 package layout remediation — DONE (D-N8l, D-N8m, D-N8n, D-N8o).**
@@ -2863,6 +2864,45 @@ document faces over committed ontology records, with an `ontology` startup block
   is stopped and rebound during a rotation (a short window where in-flight calls fail and
   are retried by the outbox) rather than swapped in place; rotation state is in memory and
   a restarted CLI re-reads its original file paths.
+
+## D-N11d corrections (cluster HTTP gateway TLS)
+
+- **Gap.** D-N11a and D-N11b protected the consensus transport and D-N8f/D-N11c protected
+  federation peers, but the cluster HTTP gateway stayed plaintext HTTP with only its bearer
+  token gate. Operators needed transport encryption and optional client certificates for the
+  external control and data plane, with the same runtime rotation story.
+- **Corrections.** `packages/cluster/src/node.ts` adds `ClusterHttpTlsConfig` and
+  `ClusterNodeConfig.httpTls` (closed key set `{cert, key, ca, crl}`, PEM and private-key
+  checks, `CN === nodeId`, CA X.509 parse, `httpTls.crl requires httpTls.ca`, CRL validated
+  with `createSecureContext`); `start()` builds an HTTPS server (`minVersion TLSv1.3`, and
+  when `ca` is present `requestCert` and `rejectUnauthorized`), the bearer check stays in
+  `#handleHttp`; `reloadHttpTls` validates and calls `setSecureContext` in place (before
+  start it only stores material; invalid material keeps the old context; closed and
+  non-HTTP-TLS nodes are rejected with named `ClusterConfigError`s); capabilities add
+  `https`, `http-mtls` and `http-mtls-crl`, and `replicaSummary` adds `httpTransport`,
+  `httpTlsReloads` and `httpClientAuth`. `packages/cluster/src/index.ts` exports the new
+  type. Both `novadb-cluster` and `novadb-federation` parse `--http-tls-cert`,
+  `--http-tls-key`, optional `--http-tls-ca` and `--http-tls-crl` (cert and key together;
+  crl requires ca), print `https://` when enabled and reload the HTTP TLS files on
+  `SIGHUP` independently of the consensus TLS reload, logging named failures and keeping
+  the old material.
+- **Evidence.** New `packages/cluster/test/cluster-http-tls.test.ts` with eight real tests:
+  config validation matrix; HTTPS serving with bearer auth, capability and summary fields
+  plus plain-HTTP refusal; mutual TLS accepting CA-signed clients and rejecting missing,
+  foreign-CA and revoked certificates; runtime rotation, invalid replacement retention and
+  closed/non-HTTP-TLS rejection; pre-start reload and capability refresh; two-node cluster
+  forwarding writes across HTTPS mutual-TLS gateways; real `novadb-cluster` CLI startup,
+  `SIGHUP` rotation success and failure, flag validation; and `novadb-federation` CLI HTTPS
+  startup. Coverage gate result: 838 real tests (837 pass, one `psql` interoperability test
+  skipped because `psql` is absent in this sandbox), 134 source files at or above 95 percent
+  in all four dimensions with 112 at 100 percent, lint clean across 288 modules, layout gate
+  11 documented packages with 0 deviations, documentation gate passing; cost CNY 0.
+- **Honest remaining.** The gateway supports HTTP/1.1 only (no HTTP/2 or HTTP/3), serves
+  the same routes and bearer semantics as before, has no per-client identity or CN
+  allowlist beyond CA trust, and rotation state is in memory (a restarted CLI re-reads its
+  original file paths); cross-group atomic coordination, OWL 2 DL classification,
+  PostgreSQL wire gaps, Monitor official compliance/TSBS readings and MQS multi-partition
+  governance remain open P1 items.
 
 ## Rules for future iterations
 

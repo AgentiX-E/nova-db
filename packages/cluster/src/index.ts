@@ -8,6 +8,7 @@ export {
   parseClusterNodeConfig,
   toNovaTransportError,
   type ClusterNodeAddress,
+  type ClusterHttpTlsConfig,
   type ClusterNodeConfig,
   type ClusterTlsConfig,
 } from './node.ts';

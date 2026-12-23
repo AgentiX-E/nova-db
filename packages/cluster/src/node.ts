@@ -2,6 +2,8 @@ import { createHash, createPrivateKey, timingSafeEqual, X509Certificate } from '
 import { createSecureContext } from 'node:tls';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import type { Server as HttpsServer } from 'node:https';
 import type {
   ClusterCheckpointResult,
   ClusterCommand,
@@ -94,6 +96,15 @@ export interface ClusterTlsConfig {
   readonly crl?: string;
 }
 
+export interface ClusterHttpTlsConfig {
+  readonly cert: string;
+  readonly key: string;
+  /** Optional trust anchors for client certificates; when present the gateway requires mTLS. */
+  readonly ca?: string;
+  /** Optional PEM-encoded X.509 revocation list enforced when client certificates are required. */
+  readonly crl?: string;
+}
+
 export interface ClusterNodeConfig {
   readonly nodeId: string;
   readonly host: string;
@@ -107,6 +118,7 @@ export interface ClusterNodeConfig {
   readonly operationTimeoutMs?: number;
   readonly federation?: ClusterFederationFactory;
   readonly tls?: ClusterTlsConfig;
+  readonly httpTls?: ClusterHttpTlsConfig;
 }
 
 export interface ResolvedNodeConfig {
@@ -122,6 +134,7 @@ export interface ResolvedNodeConfig {
   readonly operationTimeoutMs: number;
   readonly federation?: ClusterFederationFactory;
   readonly tls: ClusterTlsConfig | null;
+  readonly httpTls: ClusterHttpTlsConfig | null;
 }
 
 interface HttpContext {
@@ -202,6 +215,75 @@ function parseClusterTls(value: unknown, nodeId: string): ClusterTlsConfig | nul
   return Object.freeze({ cert, key, ca, ...(crl === undefined ? {} : { crl }) });
 }
 
+function parseClusterHttpTls(value: unknown, nodeId: string): ClusterHttpTlsConfig | null {
+  if (value === undefined) return null;
+  if (!isRecord(value)) throw new ClusterConfigError('httpTls must be an object');
+  for (const key of Object.keys(value)) {
+    if (key !== 'cert' && key !== 'key' && key !== 'ca' && key !== 'crl') {
+      throw new ClusterConfigError(`httpTls.${key} is not a supported field`);
+    }
+  }
+  const cert = tlsPem(value['cert'], 'httpTls.cert');
+  const key = tlsPem(value['key'], 'httpTls.key');
+  const ca = 'ca' in value ? tlsPem(value['ca'], 'httpTls.ca') : undefined;
+  const crl = 'crl' in value ? tlsPem(value['crl'], 'httpTls.crl') : undefined;
+  if (crl !== undefined && ca === undefined) {
+    throw new ClusterConfigError('httpTls.crl requires httpTls.ca');
+  }
+  try {
+    const certificate = new X509Certificate(cert);
+    if (!certificate.checkPrivateKey(createPrivateKey(key))) {
+      throw new ClusterConfigError('httpTls.cert does not match httpTls.key');
+    }
+    if (certificateCommonName(certificate) !== nodeId) {
+      throw new ClusterConfigError(`httpTls.cert common name must equal nodeId ${nodeId}`);
+    }
+  } catch (error) {
+    if (error instanceof ClusterConfigError) throw error;
+    throw new ClusterConfigError('httpTls must carry valid certificate and key PEM blocks');
+  }
+  if (ca !== undefined) {
+    try {
+      new X509Certificate(ca);
+    } catch {
+      throw new ClusterConfigError('httpTls.ca must be a valid PEM X.509 certificate');
+    }
+  }
+  if (crl !== undefined) {
+    try {
+      createSecureContext({ crl });
+    } catch {
+      throw new ClusterConfigError('httpTls.crl must be a valid PEM X.509 CRL');
+    }
+  }
+  return Object.freeze({
+    cert,
+    key,
+    ...(ca === undefined ? {} : { ca }),
+    ...(crl === undefined ? {} : { crl }),
+  });
+}
+
+function httpTlsOptions(tls: ClusterHttpTlsConfig): {
+  readonly cert: string;
+  readonly key: string;
+  readonly minVersion: 'TLSv1.3';
+  readonly ca?: string;
+  readonly crl?: string;
+  readonly requestCert?: boolean;
+  readonly rejectUnauthorized?: boolean;
+} {
+  return {
+    cert: tls.cert,
+    key: tls.key,
+    minVersion: 'TLSv1.3',
+    ...(tls.ca === undefined
+      ? {}
+      : { ca: tls.ca, requestCert: true, rejectUnauthorized: true }),
+    ...(tls.crl === undefined ? {} : { crl: tls.crl }),
+  };
+}
+
 function expectNodeId(value: unknown, path: string): string {
   if (typeof value !== 'string' || !NODE_ID_PATTERN.test(value)) {
     throw new ClusterConfigError(`${path} must match [A-Za-z0-9][A-Za-z0-9_-]{0,63}`);
@@ -276,6 +358,7 @@ export function parseClusterNodeConfig(config: ClusterNodeConfig): ResolvedNodeC
     operationTimeoutMs,
     ...(config.federation === undefined ? {} : { federation: config.federation }),
     tls: parseClusterTls(config.tls, nodeId),
+    httpTls: parseClusterHttpTls(config.httpTls, nodeId),
   });
 }
 
@@ -452,7 +535,9 @@ export class ClusterNode {
   #capabilities: readonly string[];
   #tls: ClusterTlsConfig | null;
   #tlsReloads = 0;
-  #httpServer: Server | null = null;
+  #httpTls: ClusterHttpTlsConfig | null;
+  #httpTlsReloads = 0;
+  #httpServer: Server | HttpsServer | null = null;
   #httpPort: number | null = null;
   #closing: Promise<void> | null = null;
   #started = false;
@@ -460,6 +545,7 @@ export class ClusterNode {
   constructor(config: ClusterNodeConfig) {
     this.config = parseClusterNodeConfig(config);
     this.#tls = this.config.tls;
+    this.#httpTls = this.config.httpTls;
     for (const peer of this.config.peers) this.#peerById.set(peer.nodeId, peer);
     this.#transport = new ClusterTransport({
       nodeId: this.config.nodeId,
@@ -538,6 +624,31 @@ export class ClusterNode {
   }
 
   /**
+   * Validate and hot-rotate the HTTP gateway TLS material. The gateway keeps
+   * its Bearer token check in every mode; configuring trust anchors additionally
+   * requires a CA-verified client certificate. Invalid material throws a
+   * ClusterConfigError while the active context keeps serving.
+   */
+  reloadHttpTls(input: ClusterHttpTlsConfig): void {
+    if (this.#closing !== null) {
+      throw new ClusterConfigError('cluster node is closed');
+    }
+    if (this.#httpTls === null) {
+      throw new ClusterConfigError('cluster node was not configured with http tls');
+    }
+    const next = parseClusterHttpTls(input, this.config.nodeId);
+    if (next === null) {
+      throw new ClusterConfigError('httpTls must be an object');
+    }
+    if (this.#httpServer !== null) {
+      (this.#httpServer as HttpsServer).setSecureContext(httpTlsOptions(next));
+    }
+    this.#httpTls = next;
+    this.#httpTlsReloads += 1;
+    this.#capabilities = this.#collectCapabilities();
+  }
+
+  /**
    * Validate and hot-rotate the federation peer transport credentials when the
    * node hosts a federation extension. The extension owns validation and
    * rotation; the node only rejects closed nodes and nodes without federation.
@@ -559,6 +670,13 @@ export class ClusterNode {
       capabilities.push('mtls');
       if (this.#tls.crl !== undefined) capabilities.push('mtls-crl');
     }
+    if (this.#httpTls !== null) {
+      capabilities.push('https');
+      if (this.#httpTls.ca !== undefined) {
+        capabilities.push('http-mtls');
+        if (this.#httpTls.crl !== undefined) capabilities.push('http-mtls-crl');
+      }
+    }
     if (this.config.federation !== undefined) capabilities.push('federation');
     return Object.freeze(capabilities);
   }
@@ -568,9 +686,13 @@ export class ClusterNode {
       throw new ClusterConfigError('cluster node is already started');
     }
     const raftPort = await this.#transport.start();
-    const server = createServer((req, res) => {
+    const handler = (req: IncomingMessage, res: ServerResponse): void => {
       void this.#handleHttp(req, res);
-    });
+    };
+    const server: Server | HttpsServer =
+      this.#httpTls === null
+        ? createServer(handler)
+        : createHttpsServer(httpTlsOptions(this.#httpTls), handler);
     let httpPort: number;
     try {
       httpPort = await new Promise<number>((resolve, reject) => {
@@ -980,6 +1102,13 @@ export class ClusterNode {
         : {
             tlsReloads: this.#tlsReloads,
             revocation: this.#tls.crl === undefined ? 'none' : 'crl',
+          }),
+      httpTransport: this.#httpTls === null ? 'http' : 'https',
+      ...(this.#httpTls === null
+        ? {}
+        : {
+            httpTlsReloads: this.#httpTlsReloads,
+            httpClientAuth: this.#httpTls.ca === undefined ? 'none' : 'mtls',
           }),
       groups: this.groupStatuses().map((status) => ({
         groupId: status.groupId,

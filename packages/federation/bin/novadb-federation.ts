@@ -1,7 +1,13 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
 import type { ClusterPeerConfig, FederationConfig, FederationTlsConfig } from '@agentix-e/novadb-specs';
-import { ClusterNode, type ClusterNodeConfig, type ClusterTlsConfig, type RaftConfig } from '@agentix-e/novadb-cluster';
+import {
+  ClusterNode,
+  type ClusterHttpTlsConfig,
+  type ClusterNodeConfig,
+  type ClusterTlsConfig,
+  type RaftConfig,
+} from '@agentix-e/novadb-cluster';
 import { createFederationExtension } from '../src/extension.ts';
 
 function flagValue(argv: readonly string[], flag: string): string | undefined {
@@ -162,6 +168,28 @@ function parseClusterTlsFlags(argv: readonly string[]): ClusterTlsConfig | undef
   };
 }
 
+function parseHttpTlsFlags(argv: readonly string[]): ClusterHttpTlsConfig | undefined {
+  const cert = tlsFile(argv, '--http-tls-cert');
+  const key = tlsFile(argv, '--http-tls-key');
+  const ca = tlsFile(argv, '--http-tls-ca');
+  const crl = tlsFile(argv, '--http-tls-crl');
+  if (cert === undefined && key === undefined && ca === undefined && crl === undefined) {
+    return undefined;
+  }
+  if (cert === undefined || key === undefined) {
+    throw new Error('--http-tls-cert and --http-tls-key must be given together');
+  }
+  if (crl !== undefined && ca === undefined) {
+    throw new Error('--http-tls-crl requires --http-tls-ca');
+  }
+  return {
+    cert,
+    key,
+    ...(ca === undefined ? {} : { ca }),
+    ...(crl === undefined ? {} : { crl }),
+  };
+}
+
 function main(): void {
   const argv = process.argv.slice(2);
   const dataDir = flagValue(argv, '--data-dir');
@@ -175,6 +203,7 @@ function main(): void {
   }
   let config: ClusterNodeConfig;
   let clusterTls: ClusterTlsConfig | undefined;
+  let httpTls: ClusterHttpTlsConfig | undefined;
   let federation: FederationConfig | undefined;
   try {
     const raftPort = integerFlag(flagValue(argv, '--raft-port'), '--raft-port', 1, 65535) ?? 7100;
@@ -183,6 +212,7 @@ function main(): void {
     const authToken = process.env.NOVADB_CLUSTER_AUTH_TOKEN;
     federation = parseFederationFlags(argv);
     clusterTls = parseClusterTlsFlags(argv);
+    httpTls = parseHttpTlsFlags(argv);
     config = {
       nodeId,
       dataDir,
@@ -194,6 +224,7 @@ function main(): void {
       raft: parseRaftFlags(argv),
       ...(authToken === undefined || authToken.length === 0 ? {} : { authToken }),
       ...(clusterTls === undefined ? {} : { tls: clusterTls }),
+      ...(httpTls === undefined ? {} : { httpTls }),
       ...(federation === undefined ? {} : { federation: createFederationExtension(federation) }),
     };
   } catch (error) {
@@ -211,8 +242,9 @@ function main(): void {
   }
   void node.start().then(
     (address) => {
+      const scheme = httpTls === undefined ? 'http' : 'https';
       process.stdout.write(
-        `novadb-federation listening on http://${address.host}:${address.httpPort} raft port ${address.raftPort}\n`,
+        `novadb-federation listening on ${scheme}://${address.host}:${address.httpPort} raft port ${address.raftPort}\n`,
       );
     },
     (error: unknown) => {
@@ -235,6 +267,20 @@ function main(): void {
       } catch (error) {
         process.stderr.write(
           `novadb-federation TLS reload failed: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+      }
+    });
+  }
+  if (httpTls !== undefined) {
+    process.on('SIGHUP', () => {
+      try {
+        const reloaded = parseHttpTlsFlags(argv);
+        if (reloaded === undefined) throw new Error('HTTP TLS flags are missing');
+        node.reloadHttpTls(reloaded);
+        process.stdout.write('novadb-federation reloaded HTTP TLS credentials\n');
+      } catch (error) {
+        process.stderr.write(
+          `novadb-federation HTTP TLS reload failed: ${error instanceof Error ? error.message : String(error)}\n`,
         );
       }
     });
