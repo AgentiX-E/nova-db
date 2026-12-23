@@ -1456,6 +1456,37 @@ document faces over committed ontology records, with an `ontology` startup block
   reconnecting subscriptions, real OpenUI host rendering end-to-end, real control-plane
   action execution and table column widths/server-side sorting remain open.
 
+## D-N9f corrections (Workbench transcript export and stream reconnection)
+
+- **Modules.** `packages/extensions/workbench/src/{agui.ts,service.ts,gateway.ts}` and
+  `packages/extensions/workbench/ui/{index.html,app.mjs}`; evidence in
+  `packages/node/test/workbench-session.test.ts`, `workbench.test.ts`,
+  `workbench-http.test.ts` and `workbench-browser.test.ts`.
+- **Behavior.** `summarizeAgUiEvent` gives a deterministic one-line summary per AG-UI event
+  type, and `formatTranscriptText` renders a Markdown transcript (view header, event table
+  with pipe-escaped summaries, then concatenated `TEXT_MESSAGE_CONTENT.delta` text).
+  `GET /workbench/transcript?viewId=...` answers `text/markdown; charset=utf-8` with
+  `cache-control: no-store` and an attachment filename whose view id is sanitized to
+  `[A-Za-z0-9._-]`, records a `view.transcript` audit entry, and replay recomputes the same
+  transcript so drift detection still applies. The reference page adds an Export transcript
+  button that fetches the endpoint with the tenant header and saves a download, and retries
+  failed stream requests up to three attempts (25 ms then 50 ms backoff), sending
+  `Last-Event-ID` once an event id has been seen and reporting retry counts in
+  `data-reconnects`.
+- **Evidence.** All-event-type summary and transcript branch matrix; audited service
+  transcript with replay alongside a stream entry; HTTP gateway transcript assertions
+  including filename sanitization for a colon-bearing view id and the 422/404/400 error
+  paths; a headless Chromium test that aborts the first stream request, asserts the retry
+  status and reconnects attribute, downloads the transcript through the browser and checks
+  its bytes, then asserts three failed attempts surface an error with no events or export
+  button. Verified by 583 real tests, 116 source files at or above 95 percent in all four
+  dimensions (99 at 100 percent), lint clean across 232 modules, the layout gate (11
+  documented packages, 0 known deviations) and the documentation gate. Cost is CNY 0.
+- **Honest gaps.** Reconnection is bounded per request and the stream is still a finite
+  compiled-view stream, so a long-lived incremental subscription, real OpenUI host rendering
+  end-to-end, real control-plane action execution and table column widths/server-side
+  sorting remain open.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -1513,11 +1544,12 @@ document faces over committed ontology records, with an `ontology` startup block
    D-N9a, Kafka magic-2 record batches, gzip/zstd compression and multi-version
    Metadata/Produce/Fetch/ListOffsets framing with bounded long polling by D-N9b, and
    Workbench view and result-set persistence on state schema version 2 by D-N9c, the
-   Workbench reference page embedded AG-UI stream client by D-N9d, and Workbench view
-   deletion, cache eviction and cross-process state file locking by D-N9e (WAL
-   integration/CDC, transactions, consumer groups, snappy/lz4, service-supplied condition
-   keys, multi-process state merging, transcript export and real OpenUI host rendering
-   remain open).
+   Workbench reference page embedded AG-UI stream client by D-N9d, Workbench view
+   deletion, cache eviction and cross-process state file locking by D-N9e, and Workbench
+   transcript export with bounded stream reconnection by D-N9f (WAL integration/CDC,
+   transactions, consumer groups, snappy/lz4, service-supplied condition keys,
+   multi-process state merging, a long-lived incremental subscription and real OpenUI
+   host rendering remain open).
 
 ## Rules for future iterations
 

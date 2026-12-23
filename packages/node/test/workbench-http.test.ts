@@ -285,6 +285,40 @@ test('workbench HTTP gateway serves capabilities, charts, data refs, views, adap
     assertProblem(await call(ts.base, 'GET', '/workbench/stream?viewId=missing'), 404, 'E_VIEW_NOT_FOUND');
     assertProblem(await call(ts.base, 'GET', `/workbench/stream?viewId=${viewId}&x=1`), 400, 'E_VALIDATION_FAILED');
 
+    const transcript = await call(ts.base, 'GET', `/workbench/transcript?viewId=${viewId}`, undefined, {
+      'x-novadb-roles': 'analyst',
+    });
+    assert.equal(transcript.status, 200);
+    assert.match(transcript.headers.get('content-type') ?? '', /^text\/markdown/);
+    assert.equal(transcript.headers.get('cache-control'), 'no-store');
+    assert.match(
+      transcript.headers.get('content-disposition') ?? '',
+      /^attachment; filename="workbench-transcript-[A-Za-z0-9._-]+\.md"$/,
+    );
+    assert.ok(transcript.text.includes(`- View: ${viewId}\n`));
+    assert.ok(transcript.text.includes('## Transcript\n\nRendered chart.board with'));
+    assert.equal(transcript.text.includes('"acl"'), false);
+    assertProblem(await call(ts.base, 'GET', '/workbench/transcript'), 422, 'E_VIEW_BAD_INPUT');
+    assertProblem(await call(ts.base, 'GET', '/workbench/transcript?viewId=missing'), 404, 'E_VIEW_NOT_FOUND');
+    assertProblem(
+      await call(ts.base, 'GET', `/workbench/transcript?viewId=${viewId}&x=1`),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+
+    const stored = await call(ts.base, 'POST', '/workbench/views', {
+      viewId: 'view:colon',
+      kind: 'chart.board',
+      payload: { queryRef: 'query:colon', alt: 'width' },
+    });
+    assert.equal(stored.status, 201);
+    const colonTranscript = await call(ts.base, 'GET', '/workbench/transcript?viewId=view%3Acolon');
+    assert.equal(colonTranscript.status, 200);
+    assert.equal(
+      colonTranscript.headers.get('content-disposition'),
+      'attachment; filename="workbench-transcript-view_colon.md"',
+    );
+
     const html = await call(ts.base, 'GET', '/workbench/ui/');
     assert.equal(html.status, 200);
     assert.match(html.headers.get('content-type') ?? '', /^text\/html/);

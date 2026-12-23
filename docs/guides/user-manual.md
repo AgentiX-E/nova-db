@@ -717,8 +717,15 @@ tenant header, lists each frame (`id:`, `event:`, `data:`) with its event type a
 human-readable summary, appends `TEXT_MESSAGE_CONTENT.delta` fragments to a transcript
 line, reveals "Resume from last event" once an event id has been seen, and sends that id
 as `Last-Event-ID` on click (reporting "Stream resumed: N events." or "Stream resumed: up
-to date."), while empty or unknown view ids show `E_VIEW_BAD_INPUT`/`E_VIEW_NOT_FOUND` in
-the alert element after resetting the event list and transcript.
+to date."). Interrupted stream requests are retried automatically up to three attempts with
+short bounded backoff, showing `Reconnecting stream (attempt N of 3)...` while retrying and
+reporting the retry count in `data-reconnects`; after a successful retry the status reads
+`Stream complete after reconnect (N): M events.` (or the resumed wording with the same
+suffix). Once events are present an Export transcript button fetches
+`GET /workbench/transcript?viewId=...` with the tenant header and downloads the returned
+Markdown attachment (event table plus concatenated text); empty or unknown view ids show
+`E_VIEW_BAD_INPUT`/`E_VIEW_NOT_FOUND` in the alert element after resetting the event list,
+transcript and export button.
 
 Implementation limits: this slice ships the `chart.board`, `workbench.table` and
 `workbench.layout` browser renderers and the `json` and `openui` adapters. Views are
@@ -743,8 +750,9 @@ routes itself; copy catalogues are supplied inline through `workbench.copy.catal
 external catalogue files). Third-party renderers render in the reference page only when
 their module/export names a same-origin asset the server actually serves (the bundled page
 ships only `/workbench/ui/` assets); the reference browser page keeps its manifest runtime
-for view rendering and embeds a same-origin AG-UI SSE client for event streams, while
-transcript export to a file remains design-only. The SSE event stream itself is
+for view rendering and embeds a same-origin AG-UI SSE client for event streams with
+bounded automatic reconnection and Markdown transcript export; a long-lived incremental
+subscription remains design-only. The SSE event stream itself is
 protocol-1.0 conformant (`TEXT_MESSAGE_CONTENT.delta`, `RUN_FINISHED.usage` as a
 `TokenUsage[]` array, JSON Patch ops `add`/`remove`/`replace`/`move`/`copy`/`test` with
 required `value`/`from` fields) and is consumed end-to-end in tests by the official

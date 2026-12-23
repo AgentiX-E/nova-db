@@ -1103,3 +1103,51 @@ test('workbench service deletes views, evicts unreferenced result sets and refus
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('workbench service exports audited AG-UI transcripts and replays them', () => {
+  const dir = makeDir('novadb-wb-transcript-');
+  const engine = openEngine(dir);
+  try {
+    const service = new WorkbenchService(engine, { auditEnabled: true });
+    assertCode(() => service.transcript('default', 'missing-view'), 'E_VIEW_NOT_FOUND');
+    assertCode(() => service.transcript('ghost', 'missing-view'), 'E_VIEW_NOT_FOUND');
+    engine.createTable({ tableName: 'sales', key: { partitionKey: 'region' } });
+    engine.putItem('sales', { partitionKey: 'East' }, { region: 'East', revenue: 120 });
+    const compiled = service.compileChart('default', {
+      question: 'Revenue by region',
+      query: { lang: 'sql', tables: ['sales'], text: 'SELECT region, revenue FROM sales' },
+    });
+    const viewId = compiled.view.viewId;
+    const text = service.transcript('default', viewId);
+    assert.ok(text.startsWith('# NovaDB Workbench AG-UI transcript\n'));
+    assert.ok(text.includes(`- View: ${viewId}\n`));
+    assert.ok(text.includes('| 1 | RUN_STARTED |'));
+    assert.ok(text.includes('| 8 | RUN_FINISHED | Run finished |'));
+    assert.match(text, /## Transcript\n\nRendered chart\.board with chart-[A-Za-z-]+/);
+    assert.equal(text.includes('"acl"'), false);
+
+    const audit = service.audit('default');
+    assert.deepEqual(audit.verification, { ok: true });
+    assert.deepEqual(
+      audit.entries.map((entry) => entry.op),
+      ['view.transcript'],
+    );
+    const replay = service.replay('default');
+    assert.equal(replay.ok, true);
+    assert.deepEqual(
+      replay.trail.map((entry) => entry.op),
+      ['view.transcript'],
+    );
+
+    service.stream('default', viewId);
+    const mixed = service.replay('default');
+    assert.equal(mixed.ok, true);
+    assert.deepEqual(
+      mixed.trail.map((entry) => entry.op),
+      ['view.transcript', 'view.stream'],
+    );
+  } finally {
+    engine.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

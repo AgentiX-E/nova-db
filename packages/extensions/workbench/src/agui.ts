@@ -57,6 +57,63 @@ export function parseSseFrames(text: string): readonly AgUiEvent[] {
   });
 }
 
+/**
+ * One-line human-readable summary of an AG-UI event. Deterministic and free of
+ * wall-clock fields so identical streams produce identical transcripts.
+ */
+export function summarizeAgUiEvent(event: AgUiEvent): string {
+  switch (event.type) {
+    case 'RUN_STARTED':
+      return `Run ${event.runId} on thread ${event.threadId}`;
+    case 'STEP_STARTED':
+      return `Step ${event.stepName ?? ''} started`;
+    case 'STEP_FINISHED':
+      return `Step ${event.stepName ?? ''} finished`;
+    case 'STATE_SNAPSHOT':
+      return 'State snapshot applied';
+    case 'STATE_DELTA':
+      return `State delta with ${Array.isArray(event.delta) ? event.delta.length : 0} ops`;
+    case 'TEXT_MESSAGE_START':
+      return `Message ${event.messageId ?? ''} started`;
+    case 'TEXT_MESSAGE_END':
+      return `Message ${event.messageId ?? ''} ended`;
+    case 'TEXT_MESSAGE_CONTENT':
+      return typeof event.delta === 'string' ? event.delta : '';
+    case 'CUSTOM':
+      return `Custom ${event.name ?? ''}`;
+    case 'RUN_FINISHED':
+      return 'Run finished';
+    case 'RUN_ERROR':
+      return `Run error: ${event.message ?? ''}`;
+    default:
+      return '';
+  }
+}
+
+/**
+ * Render a deterministic Markdown transcript of an AG-UI event stream: an event
+ * table (pipe-escaped summaries) followed by the concatenated text fragments.
+ */
+export function formatTranscriptText(viewId: string, events: readonly AgUiEvent[]): string {
+  const lines = [
+    '# NovaDB Workbench AG-UI transcript',
+    '',
+    `- View: ${viewId}`,
+    `- Events: ${events.length}`,
+    '',
+    '| Seq | Type | Summary |',
+    '| --- | --- | --- |',
+  ];
+  let transcript = '';
+  for (const event of events) {
+    const summary = summarizeAgUiEvent(event).replaceAll('|', '\\|');
+    lines.push(`| ${event.seq} | ${event.type} | ${summary} |`);
+    if (event.type === 'TEXT_MESSAGE_CONTENT' && typeof event.delta === 'string') transcript += event.delta;
+  }
+  lines.push('', '## Transcript', '', transcript, '');
+  return lines.join('\n');
+}
+
 const JSON_PATCH_OPS: ReadonlySet<string> = new Set(['add', 'remove', 'replace', 'move', 'copy', 'test']);
 const TOKEN_USAGE_KEYS: ReadonlySet<string> = new Set([
   'provider',

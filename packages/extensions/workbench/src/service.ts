@@ -26,7 +26,7 @@ import { isPlainObject } from './support/primitives.ts';
 import { NovaError } from './errors.ts';
 import type { WorkbenchQueryEngine } from './support/engine.ts';
 import { buildActionEvent, forwardTarget, parseActionRequest } from './actions.ts';
-import { AguiStream, formatSseStream } from './agui.ts';
+import { AguiStream, formatSseStream, formatTranscriptText } from './agui.ts';
 import { WorkbenchAuditLog, replayAudit, type AuditAppendInput } from './audit.ts';
 import { DENIED_CHART_INPUT_KEYS, chartContract, compileChartBoard, openUiProgram, type ChartContractReport } from './charts.ts';
 import { localizeView } from './copy.ts';
@@ -847,10 +847,12 @@ export class WorkbenchService {
   }
 
   #replayEntry(tenant: string, entry: WorkbenchAuditEntry): JsonValue {
-    if (entry.op === 'view.stream') {
+    if (entry.op === 'view.stream' || entry.op === 'view.transcript') {
       const view = this.#views.get(tenant)?.get(entry.target);
       if (view === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${entry.target} does not exist`);
-      return this.#streamText(view, entry.roles);
+      return entry.op === 'view.transcript'
+        ? formatTranscriptText(entry.target, this.#streamEvents(view, entry.roles))
+        : this.#streamText(view, entry.roles);
     }
     if (entry.op === 'action.dispatch') {
       const view = this.#views.get(tenant)?.get(entry.target);
@@ -896,5 +898,17 @@ export class WorkbenchService {
     this.#appendAudit(tenant, { op: 'view.stream', target: viewId, roles, result: full });
     if (options.lastEventId === undefined) return full;
     return formatSseStream(resumeFrom(events, options.lastEventId));
+  }
+
+  /**
+   * Deterministic Markdown transcript of a view's AG-UI stream. Appended to the
+   * audit log so replay recomputes the same text and detects drift.
+   */
+  transcript(tenant: string, viewId: string, roles: readonly string[] = []): string {
+    const view = this.#views.get(tenant)?.get(viewId);
+    if (view === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${viewId} does not exist`);
+    const text = formatTranscriptText(viewId, this.#streamEvents(view, roles));
+    this.#appendAudit(tenant, { op: 'view.transcript', target: viewId, roles, result: text });
+    return text;
   }
 }

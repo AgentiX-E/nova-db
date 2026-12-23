@@ -150,6 +150,93 @@ test('workbench reference page consumes AG-UI event streams and resumes from the
   }
 });
 
+test('workbench reference page exports transcripts and reconnects interrupted streams', async () => {
+  const ts = await start();
+  try {
+    await apiResults(ts.base, 'POST', '/workbench/views', {
+      viewId: 'stream-view-2',
+      kind: 'chart.board',
+      payload: { queryRef: 'query:stream-2', alt: 'width' },
+    });
+    const browser = await chromium.launch({
+      executablePath: resolveBrowser(),
+      headless: true,
+      args: ['--no-sandbox', '--disable-dev-shm-usage'],
+    });
+    try {
+      const page = await browser.newPage();
+      const pageErrors: string[] = [];
+      page.on('pageerror', (error) => {
+        pageErrors.push(error.message);
+      });
+      const streamHeaders: Record<string, string>[] = [];
+      let streamAttempts = 0;
+      await page.route('**/workbench/stream**', async (route) => {
+        streamAttempts += 1;
+        streamHeaders.push(route.request().headers());
+        if (streamAttempts === 1) await route.abort('failed');
+        else await route.continue();
+      });
+      await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+      await page.waitForSelector('html[data-workbench="ready"]');
+      const runAxe = await attachAxe(page);
+
+      await page.fill('#stream-view-id', 'stream-view-2');
+      await page.click('#stream-form button[type="submit"]');
+      await page.waitForSelector('#stream-status[data-state="complete"]');
+      assert.equal(
+        await page.locator('#stream-status').textContent(),
+        'Stream complete after reconnect (1): 8 events.',
+      );
+      assert.equal(await page.locator('#stream-status').getAttribute('data-reconnects'), '1');
+      assert.equal(streamAttempts, 2);
+      assert.equal(streamHeaders[0]?.['last-event-id'], undefined);
+      assert.equal(await page.locator('#stream-events li').count(), 8);
+      assert.equal(await page.locator('#stream-export').isVisible(), true);
+      assert.deepEqual(await runAxe(), []);
+
+      const [download] = await Promise.all([
+        page.waitForEvent('download'),
+        page.click('#stream-export'),
+      ]);
+      assert.equal(download.suggestedFilename(), 'workbench-transcript-stream-view-2.md');
+      const downloadPath = await download.path();
+      assert.ok(downloadPath !== null);
+      const transcript = readFileSync(downloadPath, 'utf8');
+      assert.ok(transcript.startsWith('# NovaDB Workbench AG-UI transcript\n'));
+      assert.ok(transcript.includes('- View: stream-view-2\n'));
+      assert.ok(transcript.includes('- Events: 8\n'));
+      assert.ok(
+        transcript.includes(
+          '| 1 | RUN_STARTED | Run run-stream-view-2 on thread thread-stream-view-2 |',
+        ),
+      );
+      assert.ok(transcript.includes('## Transcript\n\nRendered chart.board with chart-server'));
+      assert.equal(transcript.includes('"acl"'), false);
+
+      await page.unroute('**/workbench/stream**');
+      let failingAttempts = 0;
+      await page.route('**/workbench/stream**', async (route) => {
+        failingAttempts += 1;
+        await route.abort('failed');
+      });
+      await page.fill('#stream-view-id', 'stream-view-2');
+      await page.click('#stream-form button[type="submit"]');
+      await page.waitForSelector('#stream-status[data-state="error"]');
+      assert.equal(await page.locator('#stream-status').textContent(), 'Stream could not be loaded.');
+      assert.ok(((await page.locator('#stream-error').textContent()) ?? '').length > 0);
+      assert.equal(failingAttempts, 3);
+      assert.equal(await page.locator('#stream-events li').count(), 0);
+      assert.equal(await page.locator('#stream-export').isVisible(), false);
+      assert.deepEqual(pageErrors, []);
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    await ts.close();
+  }
+});
+
 async function seedSales(base: string): Promise<void> {
   assert.equal(
     await api(base, 'POST', '/tables', { tableName: 'sales', key: { partitionKey: 'region' } }),

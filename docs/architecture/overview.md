@@ -431,11 +431,16 @@ AG-UI 1.0 SSE client (D-N9d): an Event stream form opens `GET /workbench/stream?
 with the tenant header, parses `id:`/`event:`/`data:` frames, lists each event type with a
 summary, concatenates `TEXT_MESSAGE_CONTENT.delta` fragments into a transcript line,
 resumes with `Last-Event-ID` from the last seen event id, and shows protocol errors in an
-inline alert. Views and cached result sets can be deleted through `DELETE /workbench/views/{viewId}`
-and `DELETE /workbench/data/{queryRef}` (D-N9e): deleting a view evicts cached rows only when no
-remaining view or layout panel still references that `queryRef`, and whole-file state writes are
-serialized across processes by an exclusive lock file with stale-lock reclamation. Transcript
-export to a file, a full reconnecting long-lived subscription, a real OpenUI host rendering
+inline alert; interrupted requests are retried automatically up to three attempts with bounded
+backoff, replaying `Last-Event-ID` when an event id was already seen. The server exports a
+deterministic Markdown transcript at `GET /workbench/transcript?viewId=...` (event table with
+pipe-escaped summaries plus concatenated text deltas, audited as `view.transcript` and replayed),
+delivered as an attachment whose filename is sanitized, and the reference page downloads it through
+an Export transcript button. Views and cached result sets can be deleted through
+`DELETE /workbench/views/{viewId}` and `DELETE /workbench/data/{queryRef}` (D-N9e): deleting a view
+evicts cached rows only when no remaining view or layout panel still references that `queryRef`,
+and whole-file state writes are serialized across processes by an exclusive lock file with
+stale-lock reclamation. A long-lived incremental subscription, a real OpenUI host rendering
 end-to-end, real control-plane action execution and table column widths/server-side sorting
 remain open.
 

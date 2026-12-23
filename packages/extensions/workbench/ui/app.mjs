@@ -14,8 +14,11 @@ const streamErrorEl = document.querySelector('#stream-error');
 const streamTextEl = document.querySelector('#stream-text');
 const streamEventsEl = document.querySelector('#stream-events');
 const streamResumeEl = document.querySelector('#stream-resume');
+const streamExportEl = document.querySelector('#stream-export');
 let lastStreamEventId = null;
 let streamAbort = null;
+const STREAM_MAX_ATTEMPTS = 3;
+const STREAM_RETRY_DELAY_MS = 25;
 const statusEl = document.querySelector('#status');
 const errorEl = document.querySelector('#error');
 const resultEl = document.querySelector('#result');
@@ -175,6 +178,8 @@ function clearStreamPanel() {
   streamEventsEl.replaceChildren();
   streamTextEl.textContent = '';
   streamResumeEl.hidden = true;
+  streamExportEl.hidden = true;
+  delete streamStatusEl.dataset.reconnects;
 }
 
 function showStreamError(message) {
@@ -204,38 +209,99 @@ function appendStreamEvents(events) {
   streamTextEl.textContent = transcript;
 }
 
+function streamSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function streamFailure(message, transient) {
+  const error = new Error(message);
+  error.transient = transient;
+  return error;
+}
+
 async function requestStream(viewId, resume) {
   const tenant = tenantEl.value.trim() || 'default';
   if (viewId.length === 0) throw new Error('E_VIEW_BAD_INPUT: view id is required');
   if (streamAbort !== null) streamAbort.abort();
   const controller = new AbortController();
   streamAbort = controller;
-  const headers = { 'x-nova-tenant': tenant };
-  if (resume && lastStreamEventId !== null) headers['last-event-id'] = lastStreamEventId;
   try {
-    const response = await fetch(`/workbench/stream?viewId=${encodeURIComponent(viewId)}`, {
-      headers,
-      signal: controller.signal,
+    for (let attempt = 1; ; attempt += 1) {
+      const headers = { 'x-nova-tenant': tenant };
+      if ((resume || attempt > 1) && lastStreamEventId !== null) headers['last-event-id'] = lastStreamEventId;
+      let response;
+      let events;
+      try {
+        response = await fetch(`/workbench/stream?viewId=${encodeURIComponent(viewId)}`, {
+          headers,
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          const body = await response.json().catch(() => ({}));
+          const transient = response.status === 429 || response.status >= 500;
+          throw streamFailure(
+            `${body.code ?? `HTTP ${response.status}`}: ${body.detail ?? body.title ?? response.statusText}`,
+            transient,
+          );
+        }
+        const text = await response.text();
+        events = parseStreamFrames(text);
+      } catch (error) {
+        if (error instanceof DOMException && error.name === 'AbortError') throw error;
+        const retryable = error instanceof TypeError || (error instanceof Error && error.transient === true);
+        if (!retryable || attempt >= STREAM_MAX_ATTEMPTS) throw error;
+        streamStatusEl.dataset.state = 'reconnecting';
+        streamStatusEl.textContent = `Reconnecting stream (attempt ${attempt + 1} of ${STREAM_MAX_ATTEMPTS})...`;
+        await streamSleep(STREAM_RETRY_DELAY_MS * attempt);
+        continue;
+      }
+      for (const event of events) {
+        if (typeof event.id === 'string' && event.id.length > 0) lastStreamEventId = event.id;
+      }
+      appendStreamEvents(events);
+      streamResumeEl.hidden = lastStreamEventId === null;
+      streamExportEl.hidden = streamEventsEl.childElementCount === 0;
+      const retries = attempt - 1;
+      const prefix = resume ? 'Stream resumed' : 'Stream complete';
+      const suffix = retries > 0 ? ` after reconnect (${retries})` : '';
+      const count = events.length === 0 ? 'up to date.' : `${events.length} events.`;
+      streamStatusEl.dataset.state = 'complete';
+      streamStatusEl.dataset.reconnects = String(retries);
+      streamStatusEl.textContent = `${prefix}${suffix}: ${count}`;
+      return;
+    }
+  } finally {
+    if (streamAbort === controller) streamAbort = null;
+  }
+}
+
+async function exportTranscript() {
+  const tenant = tenantEl.value.trim() || 'default';
+  const viewId = streamViewIdEl.value.trim();
+  streamErrorEl.hidden = true;
+  streamErrorEl.textContent = '';
+  try {
+    const response = await fetch(`/workbench/transcript?viewId=${encodeURIComponent(viewId)}`, {
+      headers: { 'x-nova-tenant': tenant },
     });
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
       throw new Error(`${body.code ?? `HTTP ${response.status}`}: ${body.detail ?? body.title ?? response.statusText}`);
     }
-    const text = await response.text();
-    const events = parseStreamFrames(text);
-    for (const event of events) {
-      if (typeof event.id === 'string' && event.id.length > 0) lastStreamEventId = event.id;
-    }
-    appendStreamEvents(events);
-    streamResumeEl.hidden = lastStreamEventId === null;
-    streamStatusEl.dataset.state = 'complete';
-    streamStatusEl.textContent = resume
-      ? events.length === 0
-        ? 'Stream resumed: up to date.'
-        : `Stream resumed: ${events.length} events.`
-      : `Stream complete: ${events.length} events.`;
-  } finally {
-    if (streamAbort === controller) streamAbort = null;
+    const disposition = response.headers.get('content-disposition') ?? '';
+    const match = /filename="([^"]+)"/.exec(disposition);
+    const filename = match === null ? 'workbench-transcript.md' : match[1];
+    const blobUrl = URL.createObjectURL(await response.blob());
+    const anchor = document.createElement('a');
+    anchor.href = blobUrl;
+    anchor.download = filename;
+    anchor.click();
+    URL.revokeObjectURL(blobUrl);
+  } catch (error) {
+    streamStatusEl.dataset.state = 'error';
+    streamStatusEl.textContent = 'Transcript could not be exported.';
+    streamErrorEl.hidden = false;
+    streamErrorEl.textContent = error instanceof Error ? error.message : String(error);
   }
 }
 
@@ -356,6 +422,7 @@ async function runView(event) {
 formEl.addEventListener('submit', run);
 streamFormEl.addEventListener('submit', openStream);
 streamResumeEl.addEventListener('click', resumeStream);
+streamExportEl.addEventListener('click', exportTranscript);
 layoutFormEl.addEventListener('submit', runLayout);
 viewFormEl.addEventListener('submit', runView);
 

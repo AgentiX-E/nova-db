@@ -397,6 +397,29 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           },
         };
       });
+
+      host.add('GET', '/workbench/transcript', (_params, ctx) => {
+        checkQueryKeys(ctx.url, new Set(['viewId']));
+        const viewId = ctx.url.searchParams.get('viewId');
+        if (viewId === null || viewId.length === 0) {
+          throw new NovaError('E_VIEW_BAD_INPUT', 'viewId query parameter is required');
+        }
+        const safeId = viewId.replace(/[^A-Za-z0-9._-]/g, '_');
+        return {
+          status: 200,
+          applied: lsn(),
+          results: null,
+          raw: {
+            status: 200,
+            contentType: 'text/markdown; charset=utf-8',
+            headers: {
+              'cache-control': 'no-store',
+              'content-disposition': `attachment; filename="workbench-transcript-${safeId}.md"`,
+            },
+            body: workbench.transcript(ctx.tenant, viewId, parseRolesHeader(ctx.headers)),
+          },
+        };
+      });
     },
     dataPlaneOperation(method: string, pathname: string): string | null {
       if (pathname === '/workbench/charts/compile') return 'novadb.query:execute';

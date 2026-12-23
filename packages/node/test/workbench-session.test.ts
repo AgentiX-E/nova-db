@@ -4,7 +4,13 @@ import { EventType } from '@ag-ui/core';
 import { EventEncoder } from '@ag-ui/encoder';
 import type { AgUiEvent, JsonValue, LinkError, WorkbenchAuditEntry } from '@agentix-e/novadb-specs';
 import { NovaError } from '../src/errors.ts';
-import { AguiStream, formatSseFrame, parseSseFrames } from '@agentix-e/novadb-extension-workbench';
+import {
+  AguiStream,
+  formatSseFrame,
+  formatTranscriptText,
+  parseSseFrames,
+  summarizeAgUiEvent,
+} from '@agentix-e/novadb-extension-workbench';
 import { AGUI_CORE_EVENTS } from '@agentix-e/novadb-extension-workbench';
 import {
   AUDIT_GENESIS,
@@ -588,4 +594,72 @@ test('official AG-UI packages accept NovaDB event shapes and the reference SSE b
     filterEvents([startedEvent, deltaEvent], []).events.map((event) => event.type),
     ['RUN_STARTED', 'STATE_DELTA'],
   );
+});
+
+test('AG-UI event summaries and Markdown transcripts are deterministic and pipe-safe', () => {
+  const event = (overrides: Partial<AgUiEvent> & { type: string }, seq = 1): AgUiEvent => ({
+    seq,
+    threadId: 'thread-1',
+    runId: 'run-1',
+    ...overrides,
+  });
+  assert.equal(
+    summarizeAgUiEvent(event({ type: 'RUN_STARTED' })),
+    'Run run-1 on thread thread-1',
+  );
+  assert.equal(summarizeAgUiEvent(event({ type: 'STEP_STARTED', stepName: 'render' })), 'Step render started');
+  assert.equal(summarizeAgUiEvent(event({ type: 'STEP_STARTED' })), 'Step  started');
+  assert.equal(summarizeAgUiEvent(event({ type: 'STEP_FINISHED', stepName: 'render' })), 'Step render finished');
+  assert.equal(summarizeAgUiEvent(event({ type: 'STEP_FINISHED' })), 'Step  finished');
+  assert.equal(summarizeAgUiEvent(event({ type: 'STATE_SNAPSHOT', snapshot: {} })), 'State snapshot applied');
+  assert.equal(
+    summarizeAgUiEvent(event({ type: 'STATE_DELTA', delta: [{ op: 'add', path: '/a', value: 1 }] })),
+    'State delta with 1 ops',
+  );
+  assert.equal(summarizeAgUiEvent(event({ type: 'STATE_DELTA' })), 'State delta with 0 ops');
+  assert.equal(summarizeAgUiEvent(event({ type: 'TEXT_MESSAGE_START', messageId: 'msg-1' })), 'Message msg-1 started');
+  assert.equal(summarizeAgUiEvent(event({ type: 'TEXT_MESSAGE_START' })), 'Message  started');
+  assert.equal(summarizeAgUiEvent(event({ type: 'TEXT_MESSAGE_END', messageId: 'msg-1' })), 'Message msg-1 ended');
+  assert.equal(summarizeAgUiEvent(event({ type: 'TEXT_MESSAGE_END' })), 'Message  ended');
+  assert.equal(summarizeAgUiEvent(event({ type: 'TEXT_MESSAGE_CONTENT', delta: 'hello' })), 'hello');
+  assert.equal(
+    summarizeAgUiEvent(event({ type: 'TEXT_MESSAGE_CONTENT', delta: [{ op: 'add', path: '/a', value: 1 }] })),
+    '',
+  );
+  assert.equal(summarizeAgUiEvent(event({ type: 'CUSTOM', name: 'workbench.action' })), 'Custom workbench.action');
+  assert.equal(summarizeAgUiEvent(event({ type: 'CUSTOM' })), 'Custom ');
+  assert.equal(summarizeAgUiEvent(event({ type: 'RUN_FINISHED' })), 'Run finished');
+  assert.equal(summarizeAgUiEvent(event({ type: 'RUN_ERROR', message: 'boom' })), 'Run error: boom');
+  assert.equal(summarizeAgUiEvent(event({ type: 'RUN_ERROR' })), 'Run error: ');
+  assert.equal(summarizeAgUiEvent(event({ type: 'Namespace.VERB' })), '');
+
+  const transcript = formatTranscriptText('view-1', [
+    event({ type: 'RUN_STARTED' }, 1),
+    event({ type: 'TEXT_MESSAGE_CONTENT', delta: 'Hello ' }, 2),
+    event({ type: 'TEXT_MESSAGE_CONTENT', delta: 'world | wide' }, 3),
+    event({ type: 'RUN_ERROR', message: 'boom | bang' }, 4),
+  ]);
+  assert.equal(
+    transcript,
+    [
+      '# NovaDB Workbench AG-UI transcript',
+      '',
+      '- View: view-1',
+      '- Events: 4',
+      '',
+      '| Seq | Type | Summary |',
+      '| --- | --- | --- |',
+      '| 1 | RUN_STARTED | Run run-1 on thread thread-1 |',
+      '| 2 | TEXT_MESSAGE_CONTENT | Hello  |',
+      '| 3 | TEXT_MESSAGE_CONTENT | world \\| wide |',
+      '| 4 | RUN_ERROR | Run error: boom \\| bang |',
+      '',
+      '## Transcript',
+      '',
+      'Hello world | wide',
+      '',
+    ].join('\n'),
+  );
+  assert.equal(formatTranscriptText('empty', []).includes('- Events: 0'), true);
+  assert.equal(formatTranscriptText('empty', []).includes('## Transcript\n\n\n'), true);
 });
