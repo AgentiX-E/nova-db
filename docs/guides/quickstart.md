@@ -455,7 +455,9 @@ curl -s 'http://127.0.0.1:8080/workbench/stream?viewId=<viewId>'
 
 Open `http://127.0.0.1:8080/workbench/ui/` after creating the `sales` table and items above,
 then submit the form to see the accessible SVG chart and data table rendered from the
-server-compiled descriptor. Static browser assets are served with a strict
+server-compiled descriptor. The same page opens the session AG-UI stream and the compiled
+OpenUI Lang stream (Compiled program stream panel, D-N9w), listing events, assembling the
+program incrementally and resuming from the last event id. Static browser assets are served with a strict
 `Content-Security-Policy`; `/workbench/ui/manifest` reports the registry-derived renderer
 module. `POST /workbench/renderers` answers `403 E_THIRD_PARTY_RENDERER_DISABLED` unless
 `workbench.allowThirdPartyRenderers` is enabled, and the installed chart contract is

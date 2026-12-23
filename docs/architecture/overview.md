@@ -497,7 +497,10 @@ stream honors the SSE `Last-Event-ID` request header (D-N9v): the deterministic 
 sequence is replayed and only the events after the marker are sent (original sequence
 numbers preserved, an up-to-date marker yields an empty 200 stream), while malformed or
 absent markers fail before any headers with `409 E_RESUME_UNAVAILABLE` and `hint:
-resend-snapshot`; a real
+resend-snapshot`; the reference page's Compiled program stream panel consumes this endpoint
+(D-N9w): it opens the stream for a view id and adapter, appends each text delta to a
+program pane, lists the AG-UI events, resumes from the last event id and retries
+transient failures at most 3 times; a real
 headless Chromium host bundles the official `@openuidev/react-lang` `Renderer` with React,
 feeds it streamed deltas while `isStreaming` is true and renders the injected `Nl2Chart`
 component from cached rows. `@openuidev/*` and React remain test-only devDependencies of

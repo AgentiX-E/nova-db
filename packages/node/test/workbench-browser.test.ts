@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium, type Page } from 'playwright-core';
+import { parseSseFrames } from '@agentix-e/novadb-extension-workbench';
 import { parseUserConfig } from '../src/config.ts';
 import { createNovaServer, type NovaServer } from '../src/http/server.ts';
 
@@ -143,6 +144,182 @@ test('workbench reference page consumes AG-UI event streams and resumes from the
     assert.match((await page.locator('#stream-error').textContent()) ?? '', /E_VIEW_NOT_FOUND/);
     assert.equal(await page.locator('#stream-events li').count(), 0);
     assert.equal(await page.locator('#stream-resume').isVisible(), false);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await ts.close();
+  }
+});
+
+test('workbench reference page streams a compiled OpenUI program and resumes from the last event', async () => {
+  const ts = await start();
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    await seedSales(ts.base);
+    const longCompiled = await apiResults(ts.base, 'POST', '/workbench/charts/compile', {
+      question: 'Revenue by region with a deliberately long title',
+      title: 'Regional revenue across every operating region and channel',
+      query: { lang: 'sql', tables: ['sales'], text: 'SELECT region, revenue FROM sales' },
+    });
+    const longView = longCompiled.view as { viewId: string };
+    const longProgram = String(
+      (await apiResults(ts.base, 'POST', '/workbench/compile', { viewId: longView.viewId, adapter: 'openui' })).program,
+    );
+    const shortCompiled = await apiResults(ts.base, 'POST', '/workbench/charts/compile', {
+      question: 'Revenue by region',
+      query: { lang: 'sql', tables: ['sales'], text: 'SELECT region, revenue FROM sales' },
+    });
+    const shortView = shortCompiled.view as { viewId: string };
+    const streamEvents = async (viewId: string): Promise<number> => {
+      const response = await fetch(
+        `${ts.base}/workbench/compile/stream?viewId=${encodeURIComponent(viewId)}&adapter=openui`,
+      );
+      assert.equal(response.status, 200);
+      return parseSseFrames(await response.text()).length;
+    };
+    const longEvents = await streamEvents(longView.viewId);
+    const shortEvents = await streamEvents(shortView.viewId);
+    assert.ok(
+      longEvents > shortEvents,
+      `long program should emit more events (${longEvents}) than short (${shortEvents})`,
+    );
+
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    const compileHeaders: Record<string, string>[] = [];
+    page.on('request', (request) => {
+      if (request.url().includes('/workbench/compile/stream')) compileHeaders.push(request.headers());
+    });
+    await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('html[data-workbench="ready"]');
+    const runAxe = await attachAxe(page);
+
+    await page.click('#compile-stream-form button[type="submit"]');
+    await page.waitForSelector('#compile-stream-status[data-state="error"]');
+    assert.match((await page.locator('#compile-stream-error').textContent()) ?? '', /E_VIEW_BAD_INPUT/);
+    assert.equal(await page.locator('#compile-stream-events li').count(), 0);
+    assert.equal(compileHeaders.length, 0);
+
+    await page.fill('#compile-stream-view-id', longView.viewId);
+    await page.click('#compile-stream-form button[type="submit"]');
+    await page.waitForSelector('#compile-stream-status[data-state="complete"]');
+    assert.equal(
+      await page.locator('#compile-stream-status').textContent(),
+      `Compile stream complete: ${longEvents} events.`,
+    );
+    assert.equal(await page.locator('#compile-stream-program').textContent(), longProgram);
+    const eventTypes = await page.locator('#compile-stream-events li').evaluateAll((items) =>
+      items.map((item) => (item as { dataset: { eventType?: string } }).dataset.eventType),
+    );
+    assert.equal(eventTypes.length, longEvents);
+    assert.equal(eventTypes[0], 'RUN_STARTED');
+    assert.equal(eventTypes[1], 'STEP_STARTED');
+    assert.equal(eventTypes[eventTypes.length - 1], 'RUN_FINISHED');
+    assert.equal(eventTypes.filter((type) => type === 'TEXT_MESSAGE_CONTENT').length, longEvents - 6);
+    assert.equal(await page.locator('#compile-stream-resume').isVisible(), true);
+    assert.equal(compileHeaders.length, 1);
+    assert.equal(compileHeaders[0]?.['x-nova-tenant'], 'default');
+    assert.equal(compileHeaders[0]?.['last-event-id'], undefined);
+    assert.deepEqual(await runAxe(), []);
+
+    await page.setViewportSize({ width: 420, height: 900 });
+    const mobileScrollWidth = await page.evaluate(() => {
+      const doc = (
+        globalThis as unknown as {
+          document: { documentElement: { scrollWidth: number } };
+        }
+      ).document;
+      return doc.documentElement.scrollWidth;
+    });
+    assert.ok(mobileScrollWidth <= 420, `compile stream panel overflows the 420px viewport: ${mobileScrollWidth}`);
+    assert.deepEqual(await runAxe(), []);
+    await page.setViewportSize({ width: 1280, height: 900 });
+
+    await page.click('#compile-stream-resume');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#compile-stream-status');
+      return node !== null && (node.textContent ?? '').startsWith('Compile stream resumed');
+    });
+    assert.equal(await page.locator('#compile-stream-status').textContent(), 'Compile stream resumed: up to date.');
+    assert.equal(await page.locator('#compile-stream-program').textContent(), longProgram);
+    assert.equal(await page.locator('#compile-stream-events li').count(), longEvents);
+    assert.equal(compileHeaders.length, 2);
+    assert.equal(compileHeaders[1]?.['last-event-id'], String(longEvents));
+
+    await page.fill('#compile-stream-view-id', shortView.viewId);
+    await page.click('#compile-stream-resume');
+    await page.waitForSelector('#compile-stream-status[data-state="error"]');
+    assert.equal(await page.locator('#compile-stream-status').textContent(), 'Compile stream could not be loaded.');
+    const errorText = (await page.locator('#compile-stream-error').textContent()) ?? '';
+    assert.match(errorText, /E_RESUME_UNAVAILABLE/);
+    assert.match(errorText, /hint: resend-snapshot/);
+    assert.equal(await page.locator('#compile-stream-program').textContent(), longProgram);
+    assert.equal(compileHeaders.length, 3, 'a conflict marker must not be retried automatically');
+    assert.equal(compileHeaders[2]?.['last-event-id'], String(longEvents));
+    assert.deepEqual(await runAxe(), []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await ts.close();
+  }
+});
+
+test('workbench reference page reconnects an interrupted compile stream', async () => {
+  const ts = await start();
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    await seedSales(ts.base);
+    const compiled = await apiResults(ts.base, 'POST', '/workbench/charts/compile', {
+      question: 'Revenue by region',
+      query: { lang: 'sql', tables: ['sales'], text: 'SELECT region, revenue FROM sales' },
+    });
+    const view = compiled.view as { viewId: string };
+    const program = String(
+      (await apiResults(ts.base, 'POST', '/workbench/compile', { viewId: view.viewId, adapter: 'openui' })).program,
+    );
+    const events = parseSseFrames(
+      await (await fetch(`${ts.base}/workbench/compile/stream?viewId=${encodeURIComponent(view.viewId)}&adapter=openui`)).text(),
+    ).length;
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    const compileHeaders: Record<string, string>[] = [];
+    let attempts = 0;
+    await page.route('**/workbench/compile/stream**', async (route) => {
+      attempts += 1;
+      compileHeaders.push(route.request().headers());
+      if (attempts === 1) await route.abort('failed');
+      else await route.continue();
+    });
+    await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('html[data-workbench="ready"]');
+    await page.fill('#compile-stream-view-id', view.viewId);
+    await page.click('#compile-stream-form button[type="submit"]');
+    await page.waitForSelector('#compile-stream-status[data-state="complete"]');
+    assert.equal(
+      await page.locator('#compile-stream-status').textContent(),
+      `Compile stream complete after reconnect (1): ${events} events.`,
+    );
+    assert.equal(await page.locator('#compile-stream-status').getAttribute('data-reconnects'), '1');
+    assert.equal(await page.locator('#compile-stream-program').textContent(), program);
+    assert.equal(await page.locator('#compile-stream-events li').count(), events);
+    assert.equal(attempts, 2);
+    assert.equal(compileHeaders[0]?.['last-event-id'], undefined);
     assert.deepEqual(pageErrors, []);
   } finally {
     await browser.close();

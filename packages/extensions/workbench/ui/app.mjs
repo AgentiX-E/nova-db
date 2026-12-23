@@ -15,8 +15,18 @@ const streamTextEl = document.querySelector('#stream-text');
 const streamEventsEl = document.querySelector('#stream-events');
 const streamResumeEl = document.querySelector('#stream-resume');
 const streamExportEl = document.querySelector('#stream-export');
+const compileStreamFormEl = document.querySelector('#compile-stream-form');
+const compileStreamViewIdEl = document.querySelector('#compile-stream-view-id');
+const compileStreamAdapterEl = document.querySelector('#compile-stream-adapter');
+const compileStreamStatusEl = document.querySelector('#compile-stream-status');
+const compileStreamErrorEl = document.querySelector('#compile-stream-error');
+const compileStreamProgramEl = document.querySelector('#compile-stream-program');
+const compileStreamEventsEl = document.querySelector('#compile-stream-events');
+const compileStreamResumeEl = document.querySelector('#compile-stream-resume');
 let lastStreamEventId = null;
 let streamAbort = null;
+let lastCompileStreamEventId = null;
+let compileStreamAbort = null;
 const STREAM_MAX_ATTEMPTS = 3;
 const STREAM_RETRY_DELAY_MS = 25;
 const statusEl = document.querySelector('#status');
@@ -226,6 +236,46 @@ function streamFailure(message, transient) {
   return error;
 }
 
+/**
+ * Fetch an AG-UI SSE endpoint under the existing retry policy: transient
+ * network failures and 429/5xx responses are retried up to STREAM_MAX_ATTEMPTS
+ * with the last seen event id, while 4xx problem responses fail immediately
+ * with any server hint attached to the message.
+ */
+async function readSseWithRetry(url, tenant, controller, statusEl, label, resume, lastEventId) {
+  for (let attempt = 1; ; attempt += 1) {
+    const headers = { 'x-nova-tenant': tenant };
+    if ((resume || attempt > 1) && lastEventId !== null) headers['last-event-id'] = lastEventId;
+    let events;
+    try {
+      const response = await fetch(url, { headers, signal: controller.signal });
+      if (!response.ok) {
+        const parsed = await response.json().catch(() => ({}));
+        const body = parsed !== null && typeof parsed === 'object' ? parsed : {};
+        const transient = response.status === 429 || response.status >= 500;
+        const hint =
+          body.context !== null && typeof body.context === 'object' && typeof body.context.hint === 'string'
+            ? ` (hint: ${body.context.hint})`
+            : '';
+        throw streamFailure(
+          `${body.code ?? `HTTP ${response.status}`}: ${body.detail ?? body.title ?? response.statusText}${hint}`,
+          transient,
+        );
+      }
+      events = parseStreamFrames(await response.text());
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') throw error;
+      const retryable = error instanceof TypeError || (error instanceof Error && error.transient === true);
+      if (!retryable || attempt >= STREAM_MAX_ATTEMPTS) throw error;
+      statusEl.dataset.state = 'reconnecting';
+      statusEl.textContent = `Reconnecting ${label} (attempt ${attempt + 1} of ${STREAM_MAX_ATTEMPTS})...`;
+      await streamSleep(STREAM_RETRY_DELAY_MS * attempt);
+      continue;
+    }
+    return { events, retries: attempt - 1 };
+  }
+}
+
 async function requestStream(viewId, resume) {
   const tenant = tenantEl.value.trim() || 'default';
   if (viewId.length === 0) throw new Error('E_VIEW_BAD_INPUT: view id is required');
@@ -233,52 +283,130 @@ async function requestStream(viewId, resume) {
   const controller = new AbortController();
   streamAbort = controller;
   try {
-    for (let attempt = 1; ; attempt += 1) {
-      const headers = { 'x-nova-tenant': tenant };
-      if ((resume || attempt > 1) && lastStreamEventId !== null) headers['last-event-id'] = lastStreamEventId;
-      let response;
-      let events;
-      try {
-        response = await fetch(`/workbench/stream?viewId=${encodeURIComponent(viewId)}`, {
-          headers,
-          signal: controller.signal,
-        });
-        if (!response.ok) {
-          const body = await response.json().catch(() => ({}));
-          const transient = response.status === 429 || response.status >= 500;
-          throw streamFailure(
-            `${body.code ?? `HTTP ${response.status}`}: ${body.detail ?? body.title ?? response.statusText}`,
-            transient,
-          );
-        }
-        const text = await response.text();
-        events = parseStreamFrames(text);
-      } catch (error) {
-        if (error instanceof DOMException && error.name === 'AbortError') throw error;
-        const retryable = error instanceof TypeError || (error instanceof Error && error.transient === true);
-        if (!retryable || attempt >= STREAM_MAX_ATTEMPTS) throw error;
-        streamStatusEl.dataset.state = 'reconnecting';
-        streamStatusEl.textContent = `Reconnecting stream (attempt ${attempt + 1} of ${STREAM_MAX_ATTEMPTS})...`;
-        await streamSleep(STREAM_RETRY_DELAY_MS * attempt);
-        continue;
-      }
-      for (const event of events) {
-        if (typeof event.id === 'string' && event.id.length > 0) lastStreamEventId = event.id;
-      }
-      appendStreamEvents(events);
-      streamResumeEl.hidden = lastStreamEventId === null;
-      streamExportEl.hidden = streamEventsEl.childElementCount === 0;
-      const retries = attempt - 1;
-      const prefix = resume ? 'Stream resumed' : 'Stream complete';
-      const suffix = retries > 0 ? ` after reconnect (${retries})` : '';
-      const count = events.length === 0 ? 'up to date.' : `${events.length} events.`;
-      streamStatusEl.dataset.state = 'complete';
-      streamStatusEl.dataset.reconnects = String(retries);
-      streamStatusEl.textContent = `${prefix}${suffix}: ${count}`;
-      return;
+    const { events, retries } = await readSseWithRetry(
+      `/workbench/stream?viewId=${encodeURIComponent(viewId)}`,
+      tenant,
+      controller,
+      streamStatusEl,
+      'stream',
+      resume,
+      lastStreamEventId,
+    );
+    for (const event of events) {
+      if (typeof event.id === 'string' && event.id.length > 0) lastStreamEventId = event.id;
     }
+    appendStreamEvents(events);
+    streamResumeEl.hidden = lastStreamEventId === null;
+    streamExportEl.hidden = streamEventsEl.childElementCount === 0;
+    const prefix = resume ? 'Stream resumed' : 'Stream complete';
+    const suffix = retries > 0 ? ` after reconnect (${retries})` : '';
+    const count = events.length === 0 ? 'up to date.' : `${events.length} events.`;
+    streamStatusEl.dataset.state = 'complete';
+    streamStatusEl.dataset.reconnects = String(retries);
+    streamStatusEl.textContent = `${prefix}${suffix}: ${count}`;
   } finally {
     if (streamAbort === controller) streamAbort = null;
+  }
+}
+
+function clearCompileStreamPanel() {
+  clearError();
+  compileStreamErrorEl.hidden = true;
+  compileStreamErrorEl.textContent = '';
+  compileStreamEventsEl.replaceChildren();
+  compileStreamProgramEl.replaceChildren();
+  compileStreamResumeEl.hidden = true;
+  delete compileStreamStatusEl.dataset.reconnects;
+}
+
+function showCompileStreamError(message) {
+  compileStreamStatusEl.dataset.state = 'error';
+  compileStreamStatusEl.textContent = 'Compile stream could not be loaded.';
+  compileStreamErrorEl.hidden = false;
+  compileStreamErrorEl.textContent = message;
+}
+
+function appendCompileStreamEvents(events) {
+  for (const event of events) {
+    const item = document.createElement('li');
+    item.dataset.eventType = event.name;
+    const code = document.createElement('code');
+    code.textContent = event.name;
+    const summary = document.createElement('span');
+    const seq = event.data && typeof event.data.seq === 'number' ? `#${event.data.seq} ` : '';
+    summary.textContent = ` ${seq}${describeStreamEvent(event.name, event.data)}`;
+    item.append(code, summary);
+    compileStreamEventsEl.append(item);
+    if (event.name === 'TEXT_MESSAGE_CONTENT' && typeof event.data.delta === 'string') {
+      compileStreamProgramEl.append(document.createTextNode(event.data.delta));
+    }
+  }
+}
+
+async function requestCompileStream(viewId, adapter, resume) {
+  const tenant = tenantEl.value.trim() || 'default';
+  if (viewId.length === 0) throw new Error('E_VIEW_BAD_INPUT: view id is required');
+  if (adapter.length === 0) throw new Error('E_VIEW_BAD_INPUT: adapter is required');
+  if (compileStreamAbort !== null) compileStreamAbort.abort();
+  const controller = new AbortController();
+  compileStreamAbort = controller;
+  try {
+    const { events, retries } = await readSseWithRetry(
+      `/workbench/compile/stream?viewId=${encodeURIComponent(viewId)}&adapter=${encodeURIComponent(adapter)}`,
+      tenant,
+      controller,
+      compileStreamStatusEl,
+      'compile stream',
+      resume,
+      lastCompileStreamEventId,
+    );
+    for (const event of events) {
+      if (typeof event.id === 'string' && event.id.length > 0) lastCompileStreamEventId = event.id;
+    }
+    appendCompileStreamEvents(events);
+    compileStreamResumeEl.hidden = lastCompileStreamEventId === null;
+    const prefix = resume ? 'Compile stream resumed' : 'Compile stream complete';
+    const suffix = retries > 0 ? ` after reconnect (${retries})` : '';
+    const count = events.length === 0 ? 'up to date.' : `${events.length} events.`;
+    compileStreamStatusEl.dataset.state = 'complete';
+    compileStreamStatusEl.dataset.reconnects = String(retries);
+    compileStreamStatusEl.textContent = `${prefix}${suffix}: ${count}`;
+  } finally {
+    if (compileStreamAbort === controller) compileStreamAbort = null;
+  }
+}
+
+async function openCompileStream(event) {
+  event.preventDefault();
+  clearError();
+  clearCompileStreamPanel();
+  lastCompileStreamEventId = null;
+  compileStreamStatusEl.dataset.state = 'loading';
+  compileStreamStatusEl.textContent = 'Loading compile stream...';
+  const viewId = compileStreamViewIdEl.value.trim();
+  const adapter = compileStreamAdapterEl.value.trim();
+  try {
+    await requestCompileStream(viewId, adapter, false);
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') return;
+    showCompileStreamError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function resumeCompileStream() {
+  clearError();
+  compileStreamErrorEl.hidden = true;
+  compileStreamErrorEl.textContent = '';
+  if (lastCompileStreamEventId === null) return;
+  compileStreamStatusEl.dataset.state = 'loading';
+  compileStreamStatusEl.textContent = 'Resuming compile stream...';
+  const viewId = compileStreamViewIdEl.value.trim();
+  const adapter = compileStreamAdapterEl.value.trim();
+  try {
+    await requestCompileStream(viewId, adapter, true);
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') return;
+    showCompileStreamError(error instanceof Error ? error.message : String(error));
   }
 }
 
@@ -430,6 +558,8 @@ formEl.addEventListener('submit', run);
 streamFormEl.addEventListener('submit', openStream);
 streamResumeEl.addEventListener('click', resumeStream);
 streamExportEl.addEventListener('click', exportTranscript);
+compileStreamFormEl.addEventListener('submit', openCompileStream);
+compileStreamResumeEl.addEventListener('click', resumeCompileStream);
 layoutFormEl.addEventListener('submit', runLayout);
 viewFormEl.addEventListener('submit', runView);
 

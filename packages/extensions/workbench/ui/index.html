@@ -70,6 +70,26 @@
         <p id="stream-text" class="stream-text"></p>
         <ol id="stream-events" class="event-list" aria-label="AG-UI events"></ol>
       </section>
+      <section aria-labelledby="compile-stream-heading">
+        <h2 id="compile-stream-heading">Compiled program stream</h2>
+        <p class="lede">Stream a stored view's compiled OpenUI Lang program chunk by chunk and resume from the last event.</p>
+        <form id="compile-stream-form" novalidate>
+          <div class="field">
+            <label for="compile-stream-view-id">Compiled view id</label>
+            <input id="compile-stream-view-id" name="compile-stream-view-id" type="text" spellcheck="false" required>
+          </div>
+          <div class="field">
+            <label for="compile-stream-adapter">Adapter</label>
+            <input id="compile-stream-adapter" name="compile-stream-adapter" type="text" value="openui" spellcheck="false" required>
+          </div>
+          <button type="submit">Open compile stream</button>
+        </form>
+        <button id="compile-stream-resume" type="button" hidden>Resume compile stream</button>
+        <p id="compile-stream-status" role="status" aria-live="polite" data-state="idle">No compile stream open.</p>
+        <div id="compile-stream-error" role="alert" hidden></div>
+        <pre id="compile-stream-program" class="program-text" role="region" aria-label="Compiled program"></pre>
+        <ol id="compile-stream-events" class="event-list" aria-label="Compile stream events"></ol>
+      </section>
       <p id="status" role="status" aria-live="polite" data-state="idle">Ready</p>
       <div id="error" role="alert" hidden></div>
       <section id="result" aria-label="Rendered view" hidden></section>

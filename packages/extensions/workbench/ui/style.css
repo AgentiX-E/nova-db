@@ -238,19 +238,34 @@ h3 {
   color: #374151;
 }
 
-#stream-status {
+#stream-status,
+#compile-stream-status {
   margin: 12px 0;
   color: #111827;
   font-weight: 600;
 }
 
-#stream-error {
+#stream-error,
+#compile-stream-error {
   margin-bottom: 16px;
   padding: 12px;
   border: 1px solid #b91c1c;
   border-radius: 6px;
   background: #fef2f2;
   color: #7f1d1d;
+}
+
+.program-text {
+  min-height: 3em;
+  margin: 0 0 12px;
+  padding: 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #111827;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .stream-text {

@@ -811,7 +811,11 @@ E_ADAPTER_UNSUPPORTED`). Sending `Last-Event-ID` with the sequence number of a r
 event replays the deterministic stream and returns only the events after that marker with
 their original sequence numbers (a marker naming the final event returns an empty 200
 stream); a malformed or unknown marker answers `409 E_RESUME_UNAVAILABLE` with `hint:
-resend-snapshot` before SSE headers are sent. A real
+resend-snapshot` before SSE headers are sent. The reference page's Compiled program stream
+panel (D-N9w) opens this endpoint for a view id and adapter, appends each text delta to a
+program pane, lists the events, resumes from the last event id, retries transient network
+and 429/5xx failures at most 3 times and shows `(hint: resend-snapshot)` for a 409
+`E_RESUME_UNAVAILABLE` without retrying. A real
 headless Chromium host bundles the official `@openuidev/react-lang` `Renderer` with React,
 assembles those deltas while `isStreaming` is true and renders `Nl2Chart` from
 `GET /workbench/data/{queryRef}` rows. The reference page still uses its own manifest

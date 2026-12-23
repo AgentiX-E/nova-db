@@ -2175,8 +2175,49 @@ document faces over committed ontology records, with an `ontology` startup block
   so a changed view between connections yields the suffix of the new program rather than
   the bytes of the old one (clients that need byte-exact resumption must pin the view
   revision); a single token longer than `chunkChars` is still hard-cut at the window; the
-  reference page does not yet drive the streamed compile endpoint; external-endpoint pair
-  ablation and the remaining P1/extension data-plane items stay open.
+  reference page did not drive the streamed compile endpoint until D-N9w; external-endpoint
+  pair ablation and the remaining P1/extension data-plane items stay open.
+
+## D-N9w corrections (Workbench reference page compiled program stream)
+
+- **Gap.** The reference page could open the session `GET /workbench/stream` AG-UI stream
+  and export transcripts (D-N9d/D-N9f), but it did not drive
+  `GET /workbench/compile/stream`, so the streamed OpenUI Lang program could only be
+  consumed by tests or external clients (recorded as honest remaining in D-N9v).
+- **Implementation.** `ui/index.html` adds a Compiled program stream section with
+  `#compile-stream-form` (compiled view id and adapter, `openui` by default), a hidden
+  `#compile-stream-resume` button, `#compile-stream-status` (live region),
+  `#compile-stream-error` (alert), a `role="region"` `#compile-stream-program` pane and an
+  `#compile-stream-events` list. `ui/app.mjs` extracts the shared SSE retry loop into
+  `readSseWithRetry` (tenant header, `Last-Event-ID` on resume and reconnect attempts, at
+  most 3 attempts with 25 ms linear backoff for network errors and 429/5xx responses,
+  immediate failure for other 4xx problem responses, and server `context.hint` appended to
+  the failure message) and uses it from both `requestStream` and the new
+  `requestCompileStream`. Each `TEXT_MESSAGE_CONTENT` delta is appended to the program
+  pane as a text node as it arrives, events are listed with their type and sequence
+  summary, Resume compile stream replays from the last seen event id, and a real 409
+  `E_RESUME_UNAVAILABLE` (for example a stale marker from a longer program) shows
+  `(hint: resend-snapshot)` without retrying. `ui/style.css` styles the status, error and
+  wrapping monospace program pane.
+- **Evidence.** `packages/node/test/workbench-browser.test.ts` adds two headless Chromium
+  tests: one opens the compile stream for a long-title chart, compares the assembled
+  program with `POST /workbench/compile`, checks the event list, axe-core zero violations
+  at desktop and 420x900 viewports, resumes with the `Last-Event-ID` header showing
+  `Compile stream resumed: up to date.` without duplicating text, and then resumes a
+  shorter view with the stale marker to assert the real 409 `E_RESUME_UNAVAILABLE` hint
+  and that the conflict is not retried; the other aborts the first stream request and
+  asserts a bounded automatic reconnect that completes the same program with
+  `data-reconnects="1"`. 688 real tests pass, 125/125 source files stay at or above 95
+  percent in all four coverage dimensions with 104 at 100 percent, lint is clean across
+  258 modules, the layout gate reports 11 documented packages with 0 deviations and the
+  documentation gate passes. Cost is CNY 0.
+- **Honest remaining.** The panel is a plain DOM program viewer: it does not parse or
+  render the streamed OpenUI Lang program with a React/OpenUI runtime and does not use
+  `@openuidev/react-ui` components (the `Nl2Chart` component still comes from the host
+  nl2charts contract); event ids remain positional, so resuming against a changed view
+  yields the suffix of the new program; a single token longer than the chunk window is
+  still hard-cut; external-endpoint pair ablation and the remaining P1/extension
+  data-plane items stay open.
 
 ## Rules for future iterations
 
