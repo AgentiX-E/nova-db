@@ -656,10 +656,10 @@ test('chart board compiles through installed nl2charts packages with strict inpu
   assert.equal(sortedA.view.payload.queryRef, sortedB.view.payload.queryRef);
   assert.notEqual(givenA.view.payload.queryRef, givenB.view.payload.queryRef);
 
-  assert.equal(openUiProgram(compiled.view), `Nl2Chart(${JSON.stringify(compiled.view.payload.queryRef)}, "Revenue by region")`);
+  assert.equal(openUiProgram(compiled.view), `root = Nl2Chart(${JSON.stringify(compiled.view.payload.queryRef)}, "Revenue by region")`);
   assert.equal(
     openUiProgram(preferred.view),
-    `Nl2Chart("query:fixed", ${JSON.stringify(preferred.view.payload.alt)}, "Regional revenue")`,
+    `root = Nl2Chart("query:fixed", ${JSON.stringify(preferred.view.payload.alt)}, "Regional revenue")`,
   );
   const wrongKind = validateViewDescriptor({ kind: 'metric.card', payload: { label: 'x' } }).view;
   assertCode(() => openUiProgram(wrongKind), 'E_ADAPTER_UNSUPPORTED');
@@ -818,7 +818,7 @@ test('workbench service compiles, stores, caches, decrypts refs and streams dete
     const jsonCompiled = service.compileView('default', { viewId, adapter: 'json' });
     assert.deepEqual(jsonCompiled.program, compiled.view);
     const openUi = service.compileView('default', { viewId, adapter: 'openui' });
-    assert.match(String(openUi.program), /^Nl2Chart\("query:[0-9a-f]{16}", "Revenue by region"\)$/);
+    assert.match(String(openUi.program), /^root = Nl2Chart\("query:[0-9a-f]{16}", "Revenue by region"\)$/);
 
     const frames = service.stream('default', viewId);
     assert.equal(frames, service.stream('default', viewId));

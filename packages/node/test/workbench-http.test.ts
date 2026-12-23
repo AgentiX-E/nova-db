@@ -290,7 +290,7 @@ test('workbench HTTP gateway serves capabilities, charts, data refs, views, adap
     assert.equal(openUiCompiled.status, 200);
     assert.match(
       String(asRecord(assertEnvelope(openUiCompiled).results).program),
-      /^Nl2Chart\("query:[0-9a-f]{16}", "Revenue by region"\)$/,
+      /^root = Nl2Chart\("query:[0-9a-f]{16}", "Revenue by region"\)$/,
     );
     assertProblem(
       await call(ts.base, 'POST', '/workbench/compile', { viewId, adapter: 'svg' }),

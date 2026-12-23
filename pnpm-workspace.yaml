@@ -17,6 +17,7 @@ minimumReleaseAgeExclude:
   - "@ag-ui/proto@1.0.6"
   - "@ag-ui/client@1.0.6"
   - "@aws-sdk/client-sqs@3.1195.0"
+  - "@openuidev/lang-core@1.4.1"
 
 overrides:
   glob: 14.0.6
@@ -27,3 +28,4 @@ allowBuilds:
   "better-sqlite3": true
   "lmdb": true
   "msgpackr-extract": true
+  "@openuidev/lang-core": false

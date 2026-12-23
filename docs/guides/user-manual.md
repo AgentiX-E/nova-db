@@ -568,7 +568,7 @@ when it is not supplied explicitly.
 | `GET /workbench/layouts/{layoutId}` | Read a layout with recursive panel ACL redaction and the ACL removed (`409 E_NOT_A_LAYOUT` for non-layouts) |
 | `POST /workbench/actions` | Dispatch a view action (`viewId`, `actionId`, optional object `payload`); returns the `CUSTOM` event, an optional `forwarded` target, its in-process `execution: {status, results}` when the target route is registered, and, when audit is enabled, the audit receipt |
 | `GET /workbench/adapters` | Report the `json` and `openui` presentation adapters |
-| `POST /workbench/compile` | Adapt a stored view (`viewId`, `adapter`) into an OpenUI program or JSON descriptor |
+| `POST /workbench/compile` | Adapt a stored view (`viewId`, `adapter`) into a `root = Nl2Chart(...)` OpenUI Lang program or JSON descriptor |
 | `GET /workbench/ui/manifest` | Browser launch manifest derived from the renderer registry (no kind branching; entries include `requiredPayload` and `acceptsMajors` for payload/major-aware selection) |
 | `GET /workbench/stream?viewId=` | Server-Sent Events stream of AG-UI protocol-1.0 events with `seq` starting at 1 (`TEXT_MESSAGE_CONTENT.delta`, `RUN_FINISHED.usage` as a `TokenUsage[]` array); with `follow=true`, `maxEvents` (1-100, default 10) and `timeoutMs` (1-120000, default 30000) it stays open as a tenant-scoped incremental subscription |
 | `GET /workbench/transports` | Negotiate a session transport (`accept`, `require`, `prefer`, `mode`) against the deployment catalog |
@@ -791,7 +791,10 @@ Markdown attachment (event table plus concatenated text); empty or unknown view 
 transcript and export button.
 
 Implementation limits: this slice ships the `chart.board`, `workbench.table` and
-`workbench.layout` browser renderers and the `json` and `openui` adapters. Views are
+`workbench.layout` browser renderers and the `json` and `openui` adapters. The `openui`
+adapter emits a single `root = Nl2Chart(queryRef, alt[, title])` statement so an official
+OpenUI Lang parser resolves the chart as the root element; numbers never appear in the
+program and rows are read from the cached result set by `queryRef`. Views are
 deleted with `DELETE /workbench/views/{viewId}` and cached result sets with
 `DELETE /workbench/data/{queryRef}`; deleting a view evicts its cached rows only when no
 remaining view (including a layout panel) still references that `queryRef`. Link buses,

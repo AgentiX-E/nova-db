@@ -481,8 +481,12 @@ re-chained onto the persisted head, views and result sets re-bounded by
 merged document and adopts it back into memory; deletions stay deleted, concurrent
 processes converge without clobbering each other, and corrupt on-disk tenant state fails
 the merge with `E_WORKBENCH_STATE_CORRUPT` without overwriting the file. Long-lived
-incremental subscriptions are served by `GET /workbench/stream?follow=true`; a real OpenUI
-host rendering end-to-end remains open.
+incremental subscriptions are served by `GET /workbench/stream?follow=true`. The `openui`
+adapter emits a `root = Nl2Chart(...)` statement so the official OpenUI Lang parser resolves
+the chart as the root element (D-N9q); a real headless Chromium host loads
+`@openuidev/lang-core` through an import map, parses the compiled program and renders the
+`Nl2Chart` component from the cached result set, while framework component renderers such
+as `@openuidev/react-lang` remain outside the product runtime.
 
 ### 3.8 AI extension provider plane
 

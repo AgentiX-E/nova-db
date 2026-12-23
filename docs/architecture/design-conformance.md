@@ -1891,8 +1891,8 @@ document faces over committed ontology records, with an `ontology` startup block
    streaming replay/collection support by D-N9o, and Workbench multi-process state
    merging under the write lock by D-N9p (WAL integration/CDC, transactions, consumer
    groups, snappy/lz4, service-supplied condition keys, cross-process shared learning
-   claims, pair ablation against real external LLM endpoints, real OpenUI host rendering
-   and richer grounding compilers remain open).
+   claims, pair ablation against real external LLM endpoints, official framework
+   component renderers and richer grounding compilers remain open).
 
 ## D-N9p corrections (Workbench multi-process state merge)
 
@@ -1930,6 +1930,36 @@ document faces over committed ontology records, with an `ontology` startup block
   cross-process in-memory synchronization between writes: a stale process only converges
   on its next write); a concurrent rebase can make a previously valid pending publish
   apply at the newer epoch; real OpenUI host rendering end-to-end remains open.
+
+
+## D-N9q corrections (Workbench OpenUI host rendering)
+
+- **Gap.** D-N8m's `openui` adapter emitted a bare `Nl2Chart(queryRef, alt)` call. The
+  official `@openuidev/lang-core` parser treats a program without a `root =` assignment as
+  zero statements with a null root, so the compiled program could not be rendered by a
+  real OpenUI host; earlier tests asserted the program text rather than parsing it.
+- **Implementation.** `packages/extensions/workbench/src/charts.ts` now prefixes the
+  program with `root = `, keeping positional string arguments and the optional title.
+  `packages/extensions/workbench/test/openui-host.test.ts` defines the `Nl2Chart` component
+  with the official `defineComponent`/`createLibrary`/`createParser` APIs and asserts a
+  single resolved `Nl2Chart` root with string props and no numeric props, both with and
+  without a title, plus the rootless negative control. `packages/node/test/workbench-openui-host.test.ts`
+  drives a real headless Chromium host page that loads `@openuidev/lang-core` and `zod/v4`
+  through an import map, parses the program returned by `POST /workbench/compile`, fetches
+  rows from `GET /workbench/data/{queryRef}`, renders the `Nl2Chart` component as a captioned
+  chart table and reports `E_VIEW_NOT_FOUND` for a missing view.
+- **Dependency boundary.** `@openuidev/lang-core@1.4.1` is a root test-only devDependency;
+  its postinstall telemetry script is disabled through `allowBuilds` in
+  `pnpm-workspace.yaml`. No file under `packages/**/src` imports `@openuidev/*` and the
+  Workbench runtime dependency set is unchanged.
+- **Evidence.** 640 real tests pass (636 to 640), 125/125 source files stay at or above 95
+  percent in all four coverage dimensions with 106 at 100 percent, lint is clean across 252
+  modules, the layout gate reports 11 documented packages with 0 deviations and the
+  documentation gate passes. Cost is CNY 0.
+- **Honest remaining.** The test host renders `Nl2Chart` with a small DOM component and
+  imports the official parser locally; official framework component libraries
+  (`@openuidev/react-lang`/`react-ui`) and streaming program assembly are not wired into the
+  product page, and the Workbench reference page still uses its own manifest renderers.
 
 ## Rules for future iterations
 

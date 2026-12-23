@@ -219,5 +219,5 @@ export function openUiProgram(view: ViewDescriptor): string {
   }
   const args = [JSON.stringify(queryRef), JSON.stringify(alt)];
   if (view.title !== undefined) args.push(JSON.stringify(view.title));
-  return `Nl2Chart(${args.join(', ')})`;
+  return `root = Nl2Chart(${args.join(', ')})`;
 }
