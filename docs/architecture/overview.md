@@ -667,19 +667,23 @@ node HTTP composition root only when their capability switch is enabled:
   `/ingestion/otlp`, `/ingestion/traces`, `/ingestion/alarms`) that adapt nested payloads or
   plain arrays into `MonitorBatch` items for `obs_logs`, `obs_metrics`, `obs_spans` and
   `obs_alarms`, plus Prometheus protocol routes (`POST /ingestion/prometheus/remote-write`,
-  `POST /ingestion/prometheus/text`, D-N10a). `prometheus.ts` implements a pure TypeScript
-  raw Snappy block decoder (literal tags and copy tags 1/2/4, overlapping copies, 16 MiB
-  declared-length cap, framed Snappy rejected), a protobuf `prometheus.WriteRequest` decoder
-  (`TimeSeries`/`Label`/`Sample`, unknown fields skipped, negative int64 timestamps rejected)
-  and a Prometheus text/OpenMetrics parser (label escapes, optional millisecond timestamps,
-  comments, `# EOF` terminal and required for OpenMetrics). Both Prometheus paths canonicalise
-  labels so equal points produce one deterministic `obs_metrics:` id, skip non-finite samples
-  (including stale NaN markers) without rejecting the batch, and enforce media headers:
-  remote-write requires `Content-Encoding: snappy`, `Content-Type: application/x-protobuf` and
-  `X-Prometheus-Remote-Write-Version: 0.1.0`, answers `204` with the version header, and maps
-  malformed payloads to `400 E_MONITOR_BAD_PROMETHEUS` and unsupported headers to `415
-  E_MONITOR_UNSUPPORTED_MEDIA`; the text route accepts `text/plain` or
-  `application/openmetrics-text`. The node HTTP reader returns raw buffers for protobuf and
+  `POST /ingestion/prometheus/text`, D-N10a). `wire.ts` implements a pure TypeScript raw
+  Snappy block decoder (literal tags and copy tags 1/2/4, overlapping copies, 16 MiB
+  declared-length cap, framed Snappy rejected as the protocol mandates block format),
+  protobuf primitives (`readVarint`, `readKey`, `readDelimited`, `skipField`) and
+  Content-Type parameter parsing (`proto`, `mode`); `series.ts` holds the label
+  canonicalisation shared by all Prometheus formats (sorted attributes, deterministic
+  `obs_metrics:` SHA-256 ids, non-finite sample skipping, within-batch de-duplication).
+  `prometheus.ts` decodes the protobuf `prometheus.WriteRequest` (`TimeSeries`/`Label`/
+  `Sample`, unknown fields skipped, negative int64 timestamps rejected) and parses the
+  Prometheus text/OpenMetrics exposition (label escapes, optional millisecond timestamps,
+  comments, `# EOF` terminal and required for OpenMetrics). The text route accepts
+  `text/plain` or `application/openmetrics-text`. Remote-Write 1.0 requires
+  `Content-Encoding: snappy`, `Content-Type: application/x-protobuf` (optionally
+  `proto=prometheus.WriteRequest`) and `X-Prometheus-Remote-Write-Version: 0.1.0`, answers
+  `204` with that version header, and maps malformed payloads to `400
+  E_MONITOR_BAD_PROMETHEUS` and unsupported media or headers to `415
+  E_MONITOR_UNSUPPORTED_MEDIA`; the node HTTP reader returns raw buffers for protobuf and
   text media types, and extension error codes are registered in the node catalogue so their
   status survives the package boundary. All routes derive deterministic SHA-256 item ids,
   reject unsupported query parameters, create the observation table on first use and commit
@@ -696,10 +700,28 @@ node HTTP composition root only when their capability switch is enabled:
   `promql-eval.ts` evaluates it over `obs_metrics` rows with Prometheus lookback and
   extrapolated counter-rate semantics; `query.ts` validates parameters, reads rows through a
   paginated host reader and formats results. Query routes authorize as `novadb.table:read`
-  and expose the `monitor.query.promql` capability bit. Honest limits: Remote-Write 1.0 only
-  (no 2.0 or framed Snappy), no subqueries, `@` modifier, set operators, vector matching
-  modifiers or string functions in the PromQL subset, no TSBS throughput numbers yet, classic
-  metric/label regexes, and one JSON row per sample in `obs_metrics` scanned per query.
+  and expose the `monitor.query.promql` capability bit. D-N10c adds the Remote-Write 2.0
+  receiver on the same endpoint: `remote-write.ts` selects the schema strictly from the
+  `Content-Type` `proto` parameter (`io.prometheus.write.v2.Request` selects 2.0; absent or
+  `prometheus.WriteRequest` selects 1.0; the `X-Prometheus-Remote-Write-Version` header is
+  informational for 2.0 and remains required as `0.1.0` when no proto parameter is sent so a
+  2.0 payload can never be mis-decoded), while `remote-write-v2.ts` decodes the interned
+  `symbols` table (index 0 must be the empty string, strict UTF-8), packed or unpacked
+  `labels_refs` and exemplar references (even length, uint32 range, symbol bounds), samples
+  with `start_timestamp` validation, per-series metadata (`type`, `help_ref`, `unit_ref`) and
+  exemplars, skips unknown fields and requires at least one sample or exemplar per series.
+  Accepted modes are `none`, `stateless` and `stateless-st`; unsupported modes, proto names
+  or encodings return `415`. Requests must use Snappy blocks, native histograms are rejected
+  explicitly with `400 E_MONITOR_BAD_PROMETHEUS` instead of being silently dropped, and
+  exemplars and metadata are validated but not persisted. The `204` response reports
+  `X-Prometheus-Remote-Write-Samples-Written` (admitted finite samples),
+  `X-Prometheus-Remote-Write-Histograms-Written: 0`,
+  `X-Prometheus-Remote-Write-Exemplars-Written: 0` and `Accept-Encoding: snappy`; Remote-Write
+  1.0 keeps its prior headers and error mappings. Honest limits: framed Snappy stays rejected
+  (the specification mandates block format), native histograms, exemplars and metadata have
+  no storage, no subqueries, `@` modifier, set operators, vector matching modifiers or string
+  functions in the PromQL subset, no TSBS throughput numbers yet, classic metric/label
+  regexes, and one JSON row per sample in `obs_metrics` scanned per query.
 - **AWS (`packages/extensions/aws`, `@agentix-e/novadb-extension-aws`).** Exposes
   `GET`/`POST /admin/aws/credentials` over a closed provider chain (`default`, `env`, `ini`,
   `instance-metadata`, `token-file`) with expiry bounds, refuses embedded access keys or

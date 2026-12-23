@@ -257,7 +257,7 @@ test('monitor gateway registers ingestion and PromQL routes and forwards commits
     commit(table, items, idempotencyKey) {
       commits.push({ table, count: items.length, key: idempotencyKey });
       return {
-        applied: 42,
+        applied: items.length,
         duplicate: commits.length === 5 || idempotencyKey === 'dup',
         committed: items.length,
       };
@@ -348,6 +348,37 @@ test('monitor gateway registers ingestion and PromQL routes and forwards commits
   assert.equal(emptyWrite.duplicate, undefined);
   assert.equal(commits.at(-1)!.key, 'prom-1');
 
+  const v2Headers = {
+    'content-encoding': 'snappy',
+    'content-type': 'application/x-protobuf;proto=io.prometheus.write.v2.Request',
+    'x-prometheus-remote-write-version': '2.0.0',
+  };
+  const v2Body = Buffer.from(
+    '44f043220022085f5f6e616d655f5f22127277325f72657175657374735f746f74616c22036a6f622203617069' +
+      '2a180a04010203041210090000000000001c401088f795ffbc31',
+    'hex',
+  );
+  const v2Write = routes.get('POST /ingestion/prometheus/remote-write')!(
+    {},
+    { ...remoteWriteCtx, body: v2Body, headers: v2Headers, idempotencyKey: 'prom-2' },
+  );
+  assert.equal(v2Write.status, 204);
+  assert.deepEqual(v2Write.results, { table: 'obs_metrics', api: 'Metrics', accepted: 1 });
+  assert.deepEqual(v2Write.headers, {
+    'x-prometheus-remote-write-samples-written': '1',
+    'x-prometheus-remote-write-histograms-written': '0',
+    'x-prometheus-remote-write-exemplars-written': '0',
+    'accept-encoding': 'snappy',
+  });
+  assert.equal(v2Write.applied, 1);
+  assert.equal(v2Write.duplicate, undefined);
+  const v2Replay = routes.get('POST /ingestion/prometheus/remote-write')!(
+    {},
+    { ...remoteWriteCtx, body: v2Body, headers: v2Headers, idempotencyKey: 'dup' },
+  );
+  assert.equal(v2Replay.duplicate, true);
+  assert.deepEqual(v2Replay.headers, v2Write.headers);
+
   const textCtx: MonitorHttpContext = {
     tenant: 'acme',
     principal: 'u:ada',
@@ -366,6 +397,14 @@ test('monitor gateway registers ingestion and PromQL routes and forwards commits
       routes.get('POST /ingestion/prometheus/remote-write')!(
         {},
         { ...remoteWriteCtx, headers: {}, url: new URL('http://localhost/ingestion/prometheus/remote-write') },
+      ),
+    NovaError,
+  );
+  assert.throws(
+    () =>
+      routes.get('POST /ingestion/prometheus/remote-write')!(
+        {},
+        { ...remoteWriteCtx, headers: undefined, url: new URL('http://localhost/ingestion/prometheus/remote-write') },
       ),
     NovaError,
   );

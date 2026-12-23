@@ -6,7 +6,8 @@ import {
   adaptTraces,
   type MonitorBatch,
 } from './ingest.ts';
-import { adaptPrometheusRemoteWrite, adaptPrometheusText, type PrometheusHeaders } from './prometheus.ts';
+import { adaptPrometheusText, type PrometheusHeaders } from './prometheus.ts';
+import { adaptPrometheusRemoteWriteRequest } from './remote-write.ts';
 import { runPromqlEndpoint, type PromqlApiReply, type PromqlEndpoint } from './query.ts';
 import { MONITOR_CAPABILITIES } from './register.ts';
 
@@ -127,12 +128,28 @@ export function createMonitorGateway(): MonitorGateway {
           };
         });
       };
-      prometheus(
-        '/ingestion/prometheus/remote-write',
-        adaptPrometheusRemoteWrite,
-        204,
-        { 'x-prometheus-remote-write-version': '0.1.0' },
-      );
+      host.add('POST', '/ingestion/prometheus/remote-write', (params, ctx) => {
+        void params;
+        checkQueryKeys(ctx.url);
+        const write = adaptPrometheusRemoteWriteRequest(ctx.body, ctx.headers ?? {});
+        const result = host.commit(write.batch.table, write.batch.items, ctx.idempotencyKey, ctx);
+        const headers: Readonly<Record<string, string>> =
+          write.version === '2.0'
+            ? {
+                'x-prometheus-remote-write-samples-written': String(write.batch.items.length),
+                'x-prometheus-remote-write-histograms-written': '0',
+                'x-prometheus-remote-write-exemplars-written': '0',
+                'accept-encoding': 'snappy',
+              }
+            : { 'x-prometheus-remote-write-version': '0.1.0' };
+        return {
+          status: 204,
+          results: { table: write.batch.table, api: write.batch.api, accepted: write.batch.items.length },
+          applied: result.applied,
+          ...(result.duplicate ? { duplicate: true } : {}),
+          headers,
+        };
+      });
       prometheus('/ingestion/prometheus/text', adaptPrometheusText, 200, {});
       const queryRoute = (path: string, resolve: (params: Record<string, string>) => PromqlEndpoint): void => {
         for (const method of ['GET', 'POST'] as const) {

@@ -214,6 +214,62 @@ test('new extension packages expose real HTTP routes when enabled', async () => 
       status: 'success',
       data: [{ __name__: 'up' }],
     });
+
+    const v2Headers = {
+      'content-type': 'application/x-protobuf;proto=io.prometheus.write.v2.Request',
+      'content-encoding': 'snappy',
+      'x-prometheus-remote-write-version': '2.0.0',
+    };
+    const v2Body = new Uint8Array(
+      Buffer.from(
+        '44f043220022085f5f6e616d655f5f22127277325f72657175657374735f746f74616c22036a6f622203617069' +
+          '2a180a04010203041210090000000000001c401088f795ffbc31',
+        'hex',
+      ),
+    );
+    const v2Write = await fetch(`${enabled.base}/ingestion/prometheus/remote-write`, {
+      method: 'POST',
+      headers: v2Headers,
+      body: v2Body,
+    });
+    assert.equal(v2Write.status, 204);
+    assert.equal(v2Write.headers.get('x-prometheus-remote-write-samples-written'), '1');
+    assert.equal(v2Write.headers.get('x-prometheus-remote-write-histograms-written'), '0');
+    assert.equal(v2Write.headers.get('x-prometheus-remote-write-exemplars-written'), '0');
+    assert.equal(v2Write.headers.get('accept-encoding'), 'snappy');
+    assert.equal(await v2Write.text(), '');
+    const v2Query = await fetch(`${enabled.base}/api/v1/query?query=rw2_requests_total&time=1700000005`);
+    assert.equal(v2Query.status, 200);
+    assert.deepEqual(await v2Query.json(), {
+      status: 'success',
+      data: {
+        resultType: 'vector',
+        result: [
+          {
+            metric: { __name__: 'rw2_requests_total', job: 'api' },
+            value: [1_700_000_005, '7'],
+          },
+        ],
+      },
+    });
+    const v2ModeReject = await fetch(`${enabled.base}/ingestion/prometheus/remote-write`, {
+      method: 'POST',
+      headers: { ...v2Headers, 'content-type': `${v2Headers['content-type']};mode=stream` },
+      body: v2Body,
+    });
+    assert.equal(v2ModeReject.status, 415);
+    assert.equal(((await v2ModeReject.json()) as Record<string, unknown>)['code'], 'E_MONITOR_UNSUPPORTED_MEDIA');
+    const v2Histogram = new Uint8Array(
+      Buffer.from('1a64220022085f5f6e616d655f5f220275702a080a0201021a020801', 'hex'),
+    );
+    const v2HistogramReject = await fetch(`${enabled.base}/ingestion/prometheus/remote-write`, {
+      method: 'POST',
+      headers: v2Headers,
+      body: v2Histogram,
+    });
+    assert.equal(v2HistogramReject.status, 400);
+    assert.equal(((await v2HistogramReject.json()) as Record<string, unknown>)['code'], 'E_MONITOR_BAD_PROMETHEUS');
+
     const postedQuery = await fetch(`${enabled.base}/api/v1/query`, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },

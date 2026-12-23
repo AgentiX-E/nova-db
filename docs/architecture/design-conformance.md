@@ -2463,6 +2463,50 @@ document faces over committed ontology records, with an `ontology` startup block
   `obs_metrics` through the host reader rather than an index; and no TSBS, high-cardinality
   or Prometheus compatibility-differential benchmark numbers have been recorded yet.
 
+## D-N10c corrections (Monitor Remote-Write 2.0 ingestion)
+
+- **Gap.** D-N10a implemented Prometheus Remote-Write 1.0 only, so a Prometheus 3.x sender
+  configured with `protobuf_message: io.prometheus.write.v2.Request` (the protocol's
+  forward message with interned strings, metadata and exemplars) could not deliver data,
+  and the deprecated-message route forced operators to downgrade their senders.
+- **Implementation.** The wire layer was split into `wire.ts` (raw Snappy block decoder,
+  protobuf primitives `readVarint`/`readKey`/`readDelimited`/`skipField`, Content-Type
+  parameter parsing for `proto`/`mode`, snappy encoding requirement and media errors) and
+  `series.ts` (shared label validation, deterministic `obs_metrics:` ids, non-finite sample
+  skipping and within-batch de-duplication). `remote-write.ts` routes
+  `POST /ingestion/prometheus/remote-write` by the `Content-Type` `proto` parameter only:
+  `io.prometheus.write.v2.Request` selects 2.0; absent or `prometheus.WriteRequest` selects
+  1.0, which still requires `X-Prometheus-Remote-Write-Version: 0.1.0` so a 2.0 payload
+  cannot be decoded under the wrong schema (the specification notes that mis-decoding yields
+  an empty message). `remote-write-v2.ts` decodes `symbols` (non-empty table must start with
+  an empty string; strict UTF-8), `labels_refs` in packed or unpacked form (even length,
+  uint32 range, symbol bounds, name/value pairs), `samples` (double value, non-negative
+  int64 timestamps and `start_timestamp`), `exemplars` (label references, value bounds and
+  non-negative timestamps, counted and validated but not persisted), and `metadata` (`type`,
+  `help_ref`, `unit_ref` with bounds checks), while skipping unknown fields for forward
+  compatibility and requiring at least one sample or exemplar per `TimeSeries`. Native
+  histograms are rejected explicitly with `400 E_MONITOR_BAD_PROMETHEUS`; accepted modes are
+  `none`, `stateless` and `stateless-st` and anything else is `415`. Successful 2.0 writes
+  answer `204` with `X-Prometheus-Remote-Write-Samples-Written` (admitted finite samples),
+  `X-Prometheus-Remote-Write-Histograms-Written: 0`,
+  `X-Prometheus-Remote-Write-Exemplars-Written: 0` and `Accept-Encoding: snappy`; 1.0
+  responses keep `X-Prometheus-Remote-Write-Version: 0.1.0`.
+- **Evidence.** `packages/extensions/monitor/test/remote-write-v2.test.ts` covers symbol and
+  reference validation, packed/unpacked and interleaved fields, metadata and exemplar
+  decoding, unknown-field skipping, malformed payload matrices, non-finite/duplicate sample
+  filtering, Content-Type/mode/encoding negotiation and the 1.0 routing boundary;
+  `monitor-extension.test.ts` and `extension-packages-http.test.ts` exercise the v2
+  protocol end to end over real HTTP including response headers, an immediate PromQL read of
+  the written sample, a 415 unsupported-mode rejection and a 400 histogram rejection.
+  Coverage gate result: 754 real tests, 134 source files at or above 95 percent in all four
+  dimensions with 112 at 100 percent (all 13 monitor sources 100 percent in every
+  dimension), lint clean across 276 modules, layout gate 11 documented packages with 0
+  deviations, documentation gate passing; cost CNY 0.
+- **Honest remaining.** Framed Snappy remains rejected because the specification mandates
+  block format; native histograms, exemplars and metadata have no storage table; the
+  PromQL subset is unchanged; no TSBS, high-cardinality or Prometheus
+  compatibility-differential benchmark numbers have been recorded yet.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

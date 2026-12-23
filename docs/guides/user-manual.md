@@ -990,7 +990,7 @@ through `extensions.{monitor,aws,gcp,mqs,virtualization}`; a disabled package an
 | Route | Package | Behavior |
 |---|---|---|
 | `POST /ingestion/logs`, `/ingestion/metrics`, `/ingestion/otlp`, `/ingestion/traces`, `/ingestion/alarms` | Monitor | Adapt OTLP-shaped records or arrays into observation items committed through the node engine (tables created on first use); reject query parameters and malformed payloads with `422 E_MONITOR_BAD_PAYLOAD`; idempotent replays report `duplicate` |
-| `POST /ingestion/prometheus/remote-write` | Monitor | Prometheus Remote-Write 1.0 receiver: requires `Content-Encoding: snappy`, `Content-Type: application/x-protobuf` and `X-Prometheus-Remote-Write-Version: 0.1.0`; decodes raw Snappy blocks wrapping a protobuf `WriteRequest` (framed Snappy rejected), canonicalises labels into deterministic `obs_metrics:` ids, skips non-finite samples, answers `204` with `X-Prometheus-Remote-Write-Version: 0.1.0`; malformed payloads return `400 E_MONITOR_BAD_PROMETHEUS` and wrong headers `415 E_MONITOR_UNSUPPORTED_MEDIA` |
+| `POST /ingestion/prometheus/remote-write` | Monitor | Prometheus Remote-Write receiver. Schema is selected by `Content-Type`: `application/x-protobuf` (optionally `;proto=prometheus.WriteRequest`) selects 1.0, which requires `Content-Encoding: snappy` and `X-Prometheus-Remote-Write-Version: 0.1.0` and answers `204` with the version header; `application/x-protobuf;proto=io.prometheus.write.v2.Request` (optional `;mode=none`, `stateless` or `stateless-st`) selects 2.0, which requires `Content-Encoding: snappy`, accepts an interned `symbols` table with packed or unpacked label references, samples (validated `start_timestamp`), series metadata and exemplars, rejects native histograms with `400 E_MONITOR_BAD_PROMETHEUS`, and answers `204` with `X-Prometheus-Remote-Write-Samples-Written`, `...-Histograms-Written: 0`, `...-Exemplars-Written: 0` and `Accept-Encoding: snappy`. Both versions use raw Snappy blocks (framed Snappy rejected), canonicalise labels into deterministic `obs_metrics:` ids, skip non-finite samples and return `400 E_MONITOR_BAD_PROMETHEUS` / `415 E_MONITOR_UNSUPPORTED_MEDIA`; v2 metadata and exemplars are validated but not persisted |
 | `POST /ingestion/prometheus/text` | Monitor | Prometheus text exposition (`text/plain`) and OpenMetrics (`application/openmetrics-text`, trailing `# EOF` required) parser: `metric{label="value"} value [timestamp_ms]` with `\\`, `\n`, `\"` escapes; comments ignored, non-finite samples skipped, labels sorted into the same deterministic ids as remote-write; `400`/`415` errors as above |
 | `GET`/`POST /api/v1/query` | Monitor | PromQL instant query over `obs_metrics` with `query`, optional `time` (Unix seconds or RFC3339) and `timeout`; returns Prometheus JSON (`resultType` `vector`, `scalar` or `matrix`), not the NovaDB envelope; malformed queries return `400` `{"status":"error","errorType":"bad_data","error":"..."}` |
 | `GET`/`POST /api/v1/query_range` | Monitor | PromQL range query with `query`, `start`, `end`, `step` (seconds or duration) and optional `timeout`; returns a `matrix` with one series per label set and at most 11,000 evaluation steps |
@@ -1017,6 +1017,18 @@ operators (`and`, `or`, `unless`), vector matching modifiers (`on`, `ignoring`,
 `group_left`, `group_right`) and string functions are rejected with `400 bad_data`.
 Attributes from OTLP or Prometheus ingestion become labels (strings, finite numbers and
 booleans are stringified); malformed `obs_metrics` rows are skipped.
+
+Remote-Write 2.0 (`io.prometheus.write.v2.Request`) shares the
+`POST /ingestion/prometheus/remote-write` route: the `Content-Type` `proto` parameter alone
+selects the schema, so the informational `X-Prometheus-Remote-Write-Version` header is
+ignored for 2.0, while plain `application/x-protobuf` without a `proto` parameter still
+requires `0.1.0` so a 2.0 payload can never be decoded as 1.0. `symbols` must start with an
+empty string and be valid UTF-8; every reference must address an existing symbol and pair up
+as name/value; `labels_refs` may be packed or unpacked. Each `TimeSeries` must carry at
+least one sample or exemplar; unknown fields are skipped for forward compatibility and
+negative int64 timestamps are rejected. `exemplars` are syntactically validated and counted,
+`metadata` (`type`, `help_ref`, `unit_ref`) is decoded with bounds checks, and native
+histograms (`histograms`) are rejected with `400` rather than silently dropped.
 
 #### 7.7.1 MQS message plane: SQS compatibility and Pub/Sub subscriptions (D-N8q, D-N8r, D-N8t)
 

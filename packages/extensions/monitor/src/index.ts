@@ -2,6 +2,8 @@ export * from './errors.ts';
 export * from './gateway.ts';
 export * from './ingest.ts';
 export * from './prometheus.ts';
+export * from './remote-write.ts';
+export * from './remote-write-v2.ts';
 export * from './promql.ts';
 export * from './promql-eval.ts';
 export * from './query.ts';
