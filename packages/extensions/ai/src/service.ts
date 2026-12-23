@@ -36,6 +36,7 @@ import {
   type NormalizedLlmMessage,
   type NormalizedLlmRequest,
 } from './llm.ts';
+import { SemanticCache } from './semantic-cache.ts';
 import {
   AI_STATE_FILENAME,
   AI_STATE_VERSION,
@@ -670,6 +671,7 @@ export class AiPlane {
   readonly #registry = new ProviderRegistry();
   readonly #ledger: AiUsageLedger;
   readonly #cache: EmbeddingCache;
+  readonly #semanticCache: SemanticCache;
   readonly #credentialResolver: CredentialResolver;
   readonly #store: AiStateStore;
   readonly #persistedLlm: PersistedLlmRegistration[] = [];
@@ -679,6 +681,7 @@ export class AiPlane {
     this.#config = config;
     this.#ledger = new AiUsageLedger(config.ai.budget);
     this.#cache = new EmbeddingCache(config.ai.embedding.cache.maxEntries);
+    this.#semanticCache = new SemanticCache(config.ai.semanticCache.maxEntries);
     this.#credentialResolver = options.credentialResolver ?? defaultCredentialResolver;
     this.#store = new AiStateStore({
       enabled: config.ai.persistence.enabled,
@@ -694,6 +697,9 @@ export class AiPlane {
     if (loaded === null) return;
     this.#ledger.restoreState(loaded.ledger);
     this.#cache.restoreState(loaded.cache);
+    if (loaded.semanticCache !== undefined) {
+      this.#semanticCache.restoreState(loaded.semanticCache);
+    }
     this.#restoreLlmRegistrations(loaded.providers.llm);
     this.#restoreEmbeddingRegistrations(loaded.providers.embedding);
   }
@@ -735,6 +741,7 @@ export class AiPlane {
       version: AI_STATE_VERSION,
       ledger: this.#ledger.exportState(),
       cache: this.#cache.exportState(),
+      semanticCache: this.#semanticCache.exportState(),
       providers: { llm: this.#persistedLlm, embedding: this.#persistedEmbedding },
     });
   }
@@ -1174,9 +1181,94 @@ export class AiPlane {
     return { provider, request, runId: parsed.runId };
   }
 
+  #semanticBucket(
+    request: NormalizedLlmRequest,
+    embeddingModel: string,
+    widthKey: number | null,
+  ): string {
+    return JSON.stringify([
+      request.model ?? null,
+      request.reasoningStyle,
+      request.temperature ?? null,
+      request.topP ?? null,
+      request.maxTokens ?? null,
+      request.responseFormat ?? null,
+      request.reasoning.enabled,
+      request.reasoning.effort,
+      embeddingModel,
+      widthKey,
+    ]);
+  }
+
+  async #semanticProbe(
+    tenant: string,
+    request: NormalizedLlmRequest,
+  ): Promise<{ readonly bucket: string; readonly text: string; readonly vector: readonly number[] } | null> {
+    let text: string | null = null;
+    for (let index = request.messages.length - 1; index >= 0; index -= 1) {
+      const message = request.messages[index] as NormalizedLlmMessage;
+      if (message.role === 'user') {
+        text = message.content;
+        break;
+      }
+    }
+    if (text === null) return null;
+    const provider = this.#resolveEmbeddingProvider();
+    const effectiveModel = provider.model ?? provider.id;
+    const widthKey = this.#config.embedding.dimensions ?? provider.dimensions;
+    const cacheEnabled = this.#config.ai.embedding.cache.enabled;
+    let vector: readonly number[] | null = null;
+    if (cacheEnabled) {
+      const cached = this.#cache.get(tenant, effectiveModel, widthKey, text);
+      if (cached !== null) {
+        vector = [...cached.vector];
+        this.#ledger.recordEmbeddingCacheHit(tenant, cached.tokens);
+      }
+    }
+    if (vector === null) {
+      try {
+        const completion = await provider.embed([text]);
+        const validated = validateEmbeddingCompletion(completion, 1, widthKey, effectiveModel);
+        const raw = validated.vectors[0] as number[];
+        this.#ledger.recordEmbedding(tenant, validated.tokens);
+        if (cacheEnabled) {
+          this.#cache.set(tenant, effectiveModel, widthKey, text, {
+            vector: raw,
+            dimensions: validated.dimensions,
+            tokens: validated.tokens,
+          });
+        }
+        vector = raw;
+      } catch {
+        return null;
+      }
+    }
+    return { bucket: this.#semanticBucket(request, effectiveModel, widthKey), text, vector };
+  }
+
   async chat(tenant: string, body: unknown): Promise<LlmChatResponse> {
     const prepared = this.#prepareChat(body);
     this.#ledger.check(tenant, prepared.runId);
+    const semanticConfig = this.#config.ai.semanticCache;
+    const probe =
+      semanticConfig.enabled &&
+      this.#registry.has(EMBEDDING_TOKEN) &&
+      prepared.request.tools === undefined &&
+      prepared.request.toolChoice === undefined
+        ? await this.#semanticProbe(tenant, prepared.request)
+        : null;
+    if (probe !== null) {
+      const hit = this.#semanticCache.lookup(
+        tenant,
+        probe.bucket,
+        probe.vector,
+        semanticConfig.threshold,
+      );
+      if (hit !== null) {
+        this.#persist();
+        return { ...hit.response, cached: true };
+      }
+    }
     let completion: LlmCompletion;
     try {
       completion = await prepared.provider.complete(prepared.request);
@@ -1185,6 +1277,9 @@ export class AiPlane {
       throw new NovaError('E_AI_LLM_TRANSPORT', String(error));
     }
     const validated = validateLlmCompletion(completion);
+    if (probe !== null) {
+      this.#semanticCache.set(tenant, probe.bucket, probe.text, probe.vector, validated);
+    }
     this.#ledger.recordLlm(tenant, prepared.runId, validated.usage);
     this.#persist();
     return validated;
@@ -1328,11 +1423,23 @@ export class AiPlane {
 
   usage(tenant: string): AiUsageResponse {
     const snapshot = this.#cache.snapshot(tenant);
+    const semanticSnapshot = this.#semanticCache.snapshot(tenant);
+    const semanticConfig = this.#config.ai.semanticCache;
     return {
       usage: this.#ledger.snapshot(tenant),
       cache: {
         ...snapshot,
         enabled: this.#config.ai.embedding.cache.enabled,
+      },
+      semanticCache: {
+        enabled: semanticConfig.enabled,
+        scope: semanticConfig.scope,
+        threshold: semanticConfig.threshold,
+        maxEntries: semanticConfig.maxEntries,
+        entries: semanticSnapshot.entries,
+        hits: semanticSnapshot.hits,
+        misses: semanticSnapshot.misses,
+        savedTokens: semanticSnapshot.savedTokens,
       },
     };
   }

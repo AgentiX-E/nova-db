@@ -23,7 +23,7 @@ import {
   AiStateStore,
   type PersistedAiState,
 } from '@agentix-e/novadb-extension-ai';
-import type { LlmCompletion, LlmProvider } from '@agentix-e/novadb-extension-ai';
+import type { EmbeddingProvider, LlmCompletion, LlmProvider } from '@agentix-e/novadb-extension-ai';
 
 interface TestServer {
   readonly base: string;
@@ -996,6 +996,108 @@ test('AI persistence write failures surface named errors without losing memory s
     assert.equal(tenant.totalTokens, 2);
   } finally {
     await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AI semantic cache hits survive restarts and reject corrupt cache state', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-ai-semantic-state-'));
+  try {
+    let llmCalls = 0;
+    const llm: LlmProvider = {
+      id: 'sem-llm',
+      kind: 'fake',
+      model: 'm',
+      capabilities: () => ['chat'],
+      complete: () => {
+        llmCalls += 1;
+        return Promise.resolve({
+          content: 'cached-answer',
+          reasoningContent: null,
+          finishReason: 'stop',
+          model: 'm',
+          usage: { promptTokens: 2, completionTokens: 3, totalTokens: 5 },
+        });
+      },
+    };
+    const embed: EmbeddingProvider = {
+      id: 'sem-embed',
+      kind: 'fake',
+      model: 'e',
+      dimensions: 2,
+      capabilities: () => ['embed'],
+      embed: (texts) =>
+        Promise.resolve({
+          vectors: texts.map((text) => (text.includes('ship') ? [1, 0] : [0, 1])),
+          model: 'e',
+          dimensions: 2,
+          tokens: 1,
+        }),
+    };
+    const overrides = {
+      llm: { enabled: false },
+      embedding: { enabled: false },
+      ai: { semanticCache: { enabled: true, threshold: 0.9, maxEntries: 4 } },
+    };
+    const first = await start(dir, overrides, { llmProvider: llm, embeddingProvider: embed });
+    try {
+      const chat = resultsOf(
+        await call(first.base, 'POST', '/llm/chat', {
+          messages: [{ role: 'user', content: 'ship order' }],
+        }),
+      );
+      assert.equal(chat.content, 'cached-answer');
+      assert.equal(chat.cached, undefined);
+      assert.equal(llmCalls, 1);
+    } finally {
+      await first.close();
+    }
+
+    const second = await start(dir, overrides, { llmProvider: llm, embeddingProvider: embed });
+    try {
+      const afterRestart = resultsOf(
+        await call(second.base, 'POST', '/llm/chat', {
+          messages: [{ role: 'user', content: 'ship parcel' }],
+        }),
+      );
+      assert.equal(afterRestart.content, 'cached-answer');
+      assert.equal(afterRestart.cached, true);
+      assert.equal(llmCalls, 1);
+      const usage = resultsOf(await call(second.base, 'GET', '/ai/usage'));
+      assert.deepEqual(usage.semanticCache, {
+        enabled: true,
+        scope: 'tenant',
+        threshold: 0.9,
+        maxEntries: 4,
+        entries: 1,
+        hits: 1,
+        misses: 1,
+        savedTokens: 5,
+      });
+    } finally {
+      await second.close();
+    }
+
+    const statePath = join(dir, AI_STATE_FILENAME);
+    const persisted = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
+    assert.ok('semanticCache' in persisted);
+    writeFileSync(
+      statePath,
+      JSON.stringify({ ...persisted, semanticCache: { entries: 'x', stats: {} } }),
+      'utf8',
+    );
+    const config = parseUserConfig({
+      dataDir: dir,
+      llm: { enabled: false },
+      embedding: { enabled: false },
+      ai: { semanticCache: { enabled: true } },
+    });
+    assertNova(
+      () => createAiPlane(config, { llmProvider: llm, embeddingProvider: embed }),
+      'E_AI_STATE_CORRUPT',
+      'semanticCache.entries must be an array',
+    );
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

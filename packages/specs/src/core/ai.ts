@@ -57,6 +57,13 @@ export interface AiEmbeddingCacheConfig {
   readonly maxEntries: number;
 }
 
+export interface AiSemanticCacheConfig {
+  readonly enabled: boolean;
+  readonly scope: 'tenant';
+  readonly threshold: number;
+  readonly maxEntries: number;
+}
+
 export interface AiAgentConfig {
   readonly maxSteps: number;
   readonly budgetChars: number;
@@ -76,6 +83,7 @@ export interface AiConfig {
   readonly budget: AiBudgetConfig;
   readonly routing: AiRoutingConfig;
   readonly embedding: { readonly cache: AiEmbeddingCacheConfig };
+  readonly semanticCache: AiSemanticCacheConfig;
   readonly agent: AiAgentConfig;
   readonly usage: AiUsageConfig;
   readonly persistence: AiPersistenceConfig;
@@ -146,6 +154,8 @@ export interface LlmChatResponse {
   readonly model: string;
   readonly toolCalls?: readonly LlmToolCall[];
   readonly usage: LlmUsage;
+  /** True when the response was served from the semantic cache without a provider call. */
+  readonly cached?: boolean;
 }
 
 export interface AiProviderCandidate {
@@ -259,7 +269,19 @@ export interface AiEmbeddingCacheSnapshot {
   readonly savedTokens: number;
 }
 
+export interface AiSemanticCacheSnapshot {
+  readonly enabled: boolean;
+  readonly scope: 'tenant';
+  readonly threshold: number;
+  readonly maxEntries: number;
+  readonly entries: number;
+  readonly hits: number;
+  readonly misses: number;
+  readonly savedTokens: number;
+}
+
 export interface AiUsageResponse {
   readonly usage: AiTenantUsage;
   readonly cache: AiEmbeddingCacheSnapshot;
+  readonly semanticCache: AiSemanticCacheSnapshot;
 }

@@ -830,7 +830,7 @@ role carrying `novadb.extension.llm:invoke` for LLM, usage and LLM admin routes 
 | `POST /llm/chat` | Validate a closed chat body (`messages` with optional assistant `toolCalls`, optional `model`, `tier`, `temperature`, `topP`, `maxTokens`, `reasoning`, `tools`, `toolChoice`, `responseFormat`, `runId`), apply tier routing when enabled, call the resolved provider, return `toolCalls` when present and record usage |
 | `POST /llm/chat/stream` | Same closed chat body; answers `text/event-stream` (`Cache-Control: no-store`, `X-Accel-Buffering: no`) with `data: {content?, reasoningContent?, finishReason?, toolCalls?}` delta frames and a final `data: [DONE]`; `toolCalls` deltas carry `index` plus optional `id`/`type`/`function` fragments; mid-stream failures emit `data: {"error":{code, detail?, retryable}}` then `[DONE]`; built-in providers stream upstream SSE and aggregate tool-call fragments per index, injected providers without `stream` fall back to one completion frame |
 | `POST /embedding/embed` | Validate `{input, model?}`, deduplicate texts, serve per-tenant cached vectors, batch uncached texts by `embedding.batchSize`, record usage and return vectors in input order |
-| `GET /ai/usage` | Per-tenant LLM/embedding counters, budget snapshot (`usedTokens`, `costMicros`, `costCny`, `remainingTokens`, `exhausted`, per-run tokens) and embedding cache snapshot (`entries`, `hits`, `misses`, `savedTokens`) |
+| `GET /ai/usage` | Per-tenant LLM/embedding counters, budget snapshot (`usedTokens`, `costMicros`, `costCny`, `remainingTokens`, `exhausted`, per-run tokens) and embedding cache snapshot (`entries`, `hits`, `misses`, `savedTokens`) ; plus `semanticCache` (`enabled`, `scope`, `threshold`, `maxEntries`, `entries`, `hits`, `misses`, `savedTokens`) since D-N9n |
 | `GET /admin/llm/capabilities` | LLM configuration summary, top provider capabilities, candidate list, routing summary and budget summary |
 | `POST /admin/llm/resolve` | Resolve the token (`novadb.ai.llm` or alias `novadb.llm.provider`) to the selected provider, priority and candidates |
 | `POST /admin/llm/providers` | Register an OpenAI-compatible provider (`id`, `baseUrl`, `model`, optional `apiKeyRef`, `reasoningStyle`, `timeoutMs`, `headers`, `priority`); returns `{provider}` |
@@ -842,7 +842,8 @@ role carrying `novadb.extension.llm:invoke` for LLM, usage and LLM admin routes 
 | `GET /v1/models` | OpenAI-compatible model list of configured and registered LLM, routing and embedding model ids |
 
 `POST /llm/chat` returns `{content, reasoningContent, finishReason, model, toolCalls?,
-usage}`; `toolCalls` entries are `{id, type: "function", function: {name, arguments}}` and
+usage}` (plus `cached: true` when a semantic cache hit served the stored completion without
+calling the LLM, D-N9n); `toolCalls` entries are `{id, type: "function", function: {name, arguments}}` and
 reasoning usage includes `reasoningTokens` when the provider reports it. Reasoning-enabled
 assistant messages may carry `toolCalls` in requests, and tool results carry `toolCallId`.
 `POST /llm/chat/stream` emits delta frames (including `toolCalls` fragments) until
@@ -883,8 +884,14 @@ quota errors. When `ai.budget.enabled` is true, tenant and run token caps are ch
 each call and refusals answer `429 E_AI_BUDGET_EXCEEDED`; usage prices are recorded in CNY
 micros as `round(tokens * perMillionPrice)` and reported as `costCny = costMicros / 1e6`.
 
+Semantic response cache (D-N9n): set `ai.semanticCache.enabled: true` (default `false`) to
+reuse near-duplicate non-streaming chat requests. Requests with `tools` or `toolChoice`,
+requests without a user message, and a missing or failing embedding provider bypass the
+cache; hits answer with `cached: true` and record `savedTokens` in the `semanticCache`
+snapshot of `GET /ai/usage`.
+
 Implementation limits: with `ai.persistence.enabled` (default `true`) the provider registry
-additions, usage ledger and embedding cache are restored on restart from `ai-state.json` in
+additions, usage ledger, embedding cache and semantic response cache are restored on restart from `ai-state.json` in
 the data directory, written atomically with mode `0600`; the whole file is rewritten after
 each recorded usage or runtime registration (write amplification for very high request rates)
 and there is no cross-process lock for multiple servers sharing one data directory. Restored
@@ -1477,7 +1484,8 @@ through the control plane).
 | LLM provider | `llm.enabled`, `llm.provider`, `llm.baseUrl`, `llm.apiKeyRef`, `llm.model`, `llm.reasoningStyle`, `llm.timeoutMs`, `llm.headers`, `llm.priority` | startup | enabled, provider `openai-compatible`; key reference required for real calls; timeout `30000`; priority `0` |
 | Embeddings | `embedding.enabled`, `embedding.provider`, `embedding.baseUrl`, `embedding.apiKeyRef`, `embedding.model`, `embedding.dimensions`, `embedding.batchSize`, `embedding.waitTimeMillis`, `embedding.maxPending`, `embedding.priority` | startup | enabled, provider `noop`; batch `64`; wait `50`; max pending `1024`; priority `0` |
 | AI budget, routing and cache | `ai.budget.enabled`, `ai.budget.maxTokensPerTenant`, `ai.budget.maxTokensPerRun`, `ai.budget.promptPerMillionCny`, `ai.budget.completionPerMillionCny`, `ai.budget.embeddingPerMillionCny`, `ai.routing.enabled`, `ai.routing.strongModel`, `ai.routing.weakModel`, `ai.routing.strongReasoningStyle`, `ai.routing.weakReasoningStyle`, `ai.embedding.cache.enabled`, `ai.embedding.cache.scope`, `ai.embedding.cache.maxEntries`, `ai.usage.scope` | startup | budget disabled, caps `0`/`0`, prices `0`; routing disabled, models `null`; cache enabled, scope `tenant`, max entries `1024`; usage scope `tenant` |
-| AI state persistence | `ai.persistence.enabled` | startup | `true`; atomically writes ledger, cache and runtime providers to `ai-state.json` in `dataDir` (mode `0600`) and restores them on restart |
+| AI semantic cache | `ai.semanticCache.enabled`, `ai.semanticCache.scope`, `ai.semanticCache.threshold`, `ai.semanticCache.maxEntries` | startup | `false`, `tenant`, `0.92` (`(0, 1]`), `256` (`1`–`100000`); embedding-backed LRU cache of non-streaming chat completions bucketed by model/sampling/format/reasoning and matched by cosine similarity |
+| AI state persistence | `ai.persistence.enabled` | startup | `true`; atomically writes ledger, embedding cache, semantic cache and runtime providers to `ai-state.json` in `dataDir` (mode `0600`) and restores them on restart |
 | Extension switches | `extensions.workbench`, `extensions.ai`, `extensions.monitor`, `extensions.aws`, `extensions.gcp`, `extensions.mqs`, `extensions.virtualization` | startup | all `true`; each value must be a boolean; disabling a capability removes its routes, static assets, OpenAI facade and `/capabilities` entry (requests answer `404 E_NOT_FOUND`) |
 | Ontology learning | `ontology.learning.enabled`, `ontology.learning.stopwords`, `ontology.learning.minCount`, `ontology.learning.maxWords`, `ontology.learning.minCohesion`, `ontology.learning.maxRepair` | startup | disabled, `[]`, `1` (`1`–`1000000`), `3` (`1`–`8`), `0.5` (`0`–`1`), `0` (`0`–`16`) |
 | Workbench session | `workbench.link.maxHops`, `workbench.link.channels`, `workbench.transports.offered`, `workbench.transports.accept`, `workbench.transports.require`, `workbench.transports.mode`, `workbench.audit.enabled`, `workbench.actionForwarding` | startup | `16`, `[]`, `["sse","long-poll"]`, `[]`, `["transport.resume"]`, `"strict"`, `false`, `true` |

@@ -747,10 +747,13 @@ failures answer the OpenAI error envelope with the NovaDB error code in `error.c
 Assistant messages may carry `tool_calls` (with null content when a turn only calls tools),
 tool results use `tool_call_id`, and streamed `tool_calls` delta fragments are forwarded to
 SDK clients with `index`/`id`/`type`/`function` fields.
-Routing (`tier: "strong" | "weak"`), token budgets (`ai.budget.*`) and
-embedding cache settings come from the `llm`, `embedding` and `ai` startup configuration
-blocks; `POST /admin/llm/resolve` reports which provider wins by priority. The usage ledger,
-embedding cache and runtime-registered providers are persisted atomically to `ai-state.json`
+Routing (`tier: "strong" | "weak"`), token budgets (`ai.budget.*`), embedding cache and the
+opt-in semantic response cache (`ai.semanticCache.enabled: true`, `threshold` default `0.92`,
+`maxEntries` default `256`; a near-duplicate non-streaming chat request answers the stored
+completion with `cached: true` and no LLM call, reported as `semanticCache` in
+`/ai/usage`) come from the `llm`, `embedding` and `ai` startup configuration blocks;
+`POST /admin/llm/resolve` reports which provider wins by priority. The usage ledger,
+embedding cache, semantic response cache and runtime-registered providers are persisted atomically to `ai-state.json`
 in the server data directory (`--data-dir`) by default (`ai.persistence.enabled: true`) and
 restored on restart, so counters, cached vectors and registrations survive a shutdown; set
 `ai.persistence.enabled: false` to keep the plane in process memory only.

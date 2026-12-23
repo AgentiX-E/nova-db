@@ -9,6 +9,7 @@ export * from './openai.ts';
 export * from './register.ts';
 export * from './registry.ts';
 export * from './service.ts';
+export * from './semantic-cache.ts';
 export * from './sse.ts';
 export * from './state.ts';
 export * from './transport.ts';

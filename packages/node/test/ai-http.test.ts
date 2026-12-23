@@ -1788,3 +1788,264 @@ test('AI HTTP config-driven LLM translates deepseek wire payloads and credential
     await upstream.close();
   }
 });
+
+test('AI HTTP semantic cache reuses similar responses by embedding similarity', async () => {
+  let llmCalls = 0;
+  let embedCalls = 0;
+  const llm = fakeLlmProvider({
+    complete: (request) => {
+      llmCalls += 1;
+      const prompt = request.messages.at(-1)?.content ?? '';
+      return completion({
+        content: `answer:${prompt}`,
+        usage: { promptTokens: 4, completionTokens: 6, totalTokens: 10 },
+      });
+    },
+  });
+  const vectors = new Map<string, number[]>([
+    ['hello world', [1, 0, 0]],
+    ['hello there', [0.98, 0.2, 0]],
+    ['unrelated topic', [0, 0, 1]],
+  ]);
+  const embed = fakeEmbeddingProvider({
+    embed: (texts) => {
+      embedCalls += 1;
+      const vector = vectors.get(texts[0] as string) as number[];
+      return { vectors: [vector], model: 'fake-embed-model', dimensions: 3, tokens: 2 };
+    },
+  });
+  const ts = await start(
+    {
+      llm: { enabled: false },
+      embedding: { enabled: false },
+      ai: { semanticCache: { enabled: true, threshold: 0.9, maxEntries: 8 } },
+    },
+    { llmProvider: llm, embeddingProvider: embed },
+  );
+  try {
+    const first = resultsOf(
+      await call(ts.base, 'POST', '/llm/chat', {
+        model: 'fake-model',
+        messages: [{ role: 'user', content: 'hello world' }],
+      }),
+    );
+    assert.equal(first.content, 'answer:hello world');
+    assert.equal(first.cached, undefined);
+    assert.equal(llmCalls, 1);
+    assert.equal(embedCalls, 1);
+
+    const second = resultsOf(
+      await call(ts.base, 'POST', '/llm/chat', {
+        model: 'fake-model',
+        messages: [{ role: 'user', content: 'hello there' }],
+      }),
+    );
+    assert.equal(second.content, 'answer:hello world');
+    assert.equal(second.cached, true);
+    assert.equal(second.model, 'served-model');
+    assert.equal(llmCalls, 1);
+    assert.equal(embedCalls, 2);
+
+    const facade = await call(ts.base, 'POST', '/v1/chat/completions', {
+      model: 'fake-model',
+      messages: [{ role: 'user', content: 'hello there' }],
+    });
+    assert.equal(facade.status, 200, facade.text);
+    assert.match(facade.text, /answer:hello world/);
+    assert.equal(llmCalls, 1);
+    assert.equal(embedCalls, 2);
+
+    const third = resultsOf(
+      await call(ts.base, 'POST', '/llm/chat', {
+        messages: [{ role: 'user', content: 'unrelated topic' }],
+      }),
+    );
+    assert.equal(third.content, 'answer:unrelated topic');
+    assert.equal(third.cached, undefined);
+    assert.equal(llmCalls, 2);
+    assert.equal(embedCalls, 3);
+
+    const repeated = resultsOf(
+      await call(ts.base, 'POST', '/llm/chat', {
+        messages: [{ role: 'user', content: 'unrelated topic' }],
+      }),
+    );
+    assert.equal(repeated.cached, true);
+    assert.equal(llmCalls, 2);
+    assert.equal(embedCalls, 3);
+
+    const warmer = resultsOf(
+      await call(ts.base, 'POST', '/llm/chat', {
+        messages: [{ role: 'user', content: 'hello world' }],
+        temperature: 0.5,
+      }),
+    );
+    assert.equal(warmer.cached, undefined);
+    assert.equal(llmCalls, 3);
+    assert.equal(embedCalls, 3);
+
+    const tooled = resultsOf(
+      await call(ts.base, 'POST', '/llm/chat', {
+        messages: [{ role: 'user', content: 'hello world' }],
+        tools: [{ type: 'function' }],
+      }),
+    );
+    assert.equal(tooled.cached, undefined);
+    assert.equal(embedCalls, 3);
+    assert.equal(llmCalls, 4);
+
+    const forcedTool = resultsOf(
+      await call(ts.base, 'POST', '/llm/chat', {
+        messages: [{ role: 'user', content: 'hello world' }],
+        toolChoice: 'auto',
+      }),
+    );
+    assert.equal(forcedTool.cached, undefined);
+    assert.equal(embedCalls, 3);
+    assert.equal(llmCalls, 5);
+
+    const systemOnly = resultsOf(
+      await call(ts.base, 'POST', '/llm/chat', {
+        messages: [{ role: 'system', content: 'rules only' }],
+      }),
+    );
+    assert.equal(systemOnly.cached, undefined);
+    assert.equal(embedCalls, 3);
+    assert.equal(llmCalls, 6);
+
+    const usage = resultsOf(await call(ts.base, 'GET', '/ai/usage'));
+    assert.deepEqual(usage.semanticCache, {
+      enabled: true,
+      scope: 'tenant',
+      threshold: 0.9,
+      maxEntries: 8,
+      entries: 3,
+      hits: 3,
+      misses: 3,
+      savedTokens: 30,
+    });
+    const tenantUsage = asRecord(usage.usage);
+    assert.equal(asRecord(tenantUsage.llm).calls, 6);
+    assert.equal(asRecord(tenantUsage.llm).totalTokens, 60);
+  } finally {
+    await ts.close();
+    rmSync(ts.dir, { recursive: true, force: true });
+  }
+});
+
+test('AI HTTP semantic cache stays disabled by default and fails open without embeddings', async () => {
+  let calls = 0;
+  const llm = fakeLlmProvider({
+    complete: () => {
+      calls += 1;
+      return completion({ content: 'ok' });
+    },
+  });
+  const body = { messages: [{ role: 'user', content: 'repeat me' }] };
+  const disabled = await start(
+    { llm: { enabled: false }, embedding: { enabled: false } },
+    { llmProvider: llm },
+  );
+  try {
+    resultsOf(await call(disabled.base, 'POST', '/llm/chat', body));
+    resultsOf(await call(disabled.base, 'POST', '/llm/chat', body));
+    assert.equal(calls, 2);
+    const usage = resultsOf(await call(disabled.base, 'GET', '/ai/usage'));
+    assert.deepEqual(usage.semanticCache, {
+      enabled: false,
+      scope: 'tenant',
+      threshold: 0.92,
+      maxEntries: 256,
+      entries: 0,
+      hits: 0,
+      misses: 0,
+      savedTokens: 0,
+    });
+  } finally {
+    await disabled.close();
+    rmSync(disabled.dir, { recursive: true, force: true });
+  }
+
+  const noEmbedding = await start(
+    {
+      llm: { enabled: false },
+      embedding: { enabled: false },
+      ai: { semanticCache: { enabled: true } },
+    },
+    { llmProvider: llm },
+  );
+  try {
+    resultsOf(await call(noEmbedding.base, 'POST', '/llm/chat', body));
+    resultsOf(await call(noEmbedding.base, 'POST', '/llm/chat', body));
+    assert.equal(calls, 4);
+    const usage = resultsOf(await call(noEmbedding.base, 'GET', '/ai/usage'));
+    assert.equal(asRecord(usage.semanticCache).enabled, true);
+    assert.equal(asRecord(usage.semanticCache).entries, 0);
+  } finally {
+    await noEmbedding.close();
+    rmSync(noEmbedding.dir, { recursive: true, force: true });
+  }
+
+  const brokenEmbedding = fakeEmbeddingProvider({
+    embed: () => Promise.reject(new NovaError('E_AI_EMBEDDING_TIMEOUT', 'embedding timeout')),
+  });
+  const failing = await start(
+    {
+      llm: { enabled: false },
+      embedding: { enabled: false },
+      ai: { semanticCache: { enabled: true } },
+    },
+    { llmProvider: llm, embeddingProvider: brokenEmbedding },
+  );
+  try {
+    const answered = resultsOf(await call(failing.base, 'POST', '/llm/chat', body));
+    assert.equal(answered.content, 'ok');
+    assert.equal(answered.cached, undefined);
+    assert.equal(calls, 5);
+    const usage = resultsOf(await call(failing.base, 'GET', '/ai/usage'));
+    assert.equal(asRecord(usage.semanticCache).entries, 0);
+    assert.equal(asRecord(usage.semanticCache).misses, 0);
+  } finally {
+    await failing.close();
+    rmSync(failing.dir, { recursive: true, force: true });
+  }
+
+  let probeEmbedCalls = 0;
+  const constantEmbedding = fakeEmbeddingProvider({
+    model: null,
+    embed: (texts) => {
+      probeEmbedCalls += 1;
+      return {
+        vectors: texts.map(() => [1, 0]),
+        model: 'fake-embed',
+        dimensions: 2,
+        tokens: 2,
+      };
+    },
+  });
+  const uncachedProbe = await start(
+    {
+      llm: { enabled: false },
+      embedding: { enabled: false },
+      ai: {
+        embedding: { cache: { enabled: false } },
+        semanticCache: { enabled: true, threshold: 0.95 },
+      },
+    },
+    { llmProvider: llm, embeddingProvider: constantEmbedding },
+  );
+  try {
+    resultsOf(await call(uncachedProbe.base, 'POST', '/llm/chat', body));
+    const hit = resultsOf(await call(uncachedProbe.base, 'POST', '/llm/chat', body));
+    assert.equal(hit.cached, true);
+    assert.equal(probeEmbedCalls, 2);
+    assert.equal(calls, 6);
+    const usage = resultsOf(await call(uncachedProbe.base, 'GET', '/ai/usage'));
+    assert.equal(asRecord(usage.semanticCache).entries, 1);
+    assert.equal(asRecord(usage.semanticCache).hits, 1);
+    assert.equal(asRecord(usage.semanticCache).misses, 1);
+  } finally {
+    await uncachedProbe.close();
+    rmSync(uncachedProbe.dir, { recursive: true, force: true });
+  }
+});

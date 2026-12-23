@@ -59,6 +59,21 @@ is configured through `ai.embedding.cache.enabled` (default `true`), `scope` (on
 `tenant`) and `maxEntries` (default `1024`, range `1..100000`). Cache hits are recorded
 with saved token counts and never call the provider.
 
+Semantic response cache (D-N9n, `ai.semanticCache`) reuses near-duplicate non-streaming chat
+completions. It is disabled by default (`enabled: false`), scoped to `tenant`, matches
+vectors at or above `threshold` (default `0.92`, range `(0, 1]`) and keeps at most
+`maxEntries` completions (default `256`, range `1..100000`). For an eligible chat request
+(no `tools` or `toolChoice`, last user message present, an embedding provider registered)
+the last user message is embedded through the existing embedding cache and provider, its
+tokens are recorded in the ledger, and only completions stored in the same bucket -- model,
+reasoning style, sampling fields, response format, reasoning flags, embedding model and
+vector width -- are compared by cosine similarity. A hit returns the stored completion with
+`cached: true` without an LLM call, refreshes LRU order and adds its total tokens to
+`savedTokens`; a miss calls the LLM and stores the validated completion. Missing or failing
+embeddings fail open and skip the cache. Only non-streaming `POST /llm/chat` (including the
+non-stream path of `POST /v1/chat/completions`) participates; streams are never served from
+or written to the semantic cache.
+
 ### 2.3 Ontology and agent settings
 
 | Key | Level | Default | Notes |
@@ -83,10 +98,11 @@ with saved token counts and never call the provider.
 | `ai.routing.strongModel` / `ai.routing.weakModel` | startup | `null` | Model identifiers selected by `tier` or reasoning state |
 | `ai.routing.strongReasoningStyle` / `ai.routing.weakReasoningStyle` | startup | `null` | Optional reasoning style override per tier (`generic` or `deepseek` or `null` to keep the provider style) |
 | `ai.embedding.cache.enabled` / `scope` / `maxEntries` | startup | `true` / `tenant` / `1024` | Per-tenant content-addressed LRU embedding cache; `scope` is frozen to `tenant` |
+| `ai.semanticCache.enabled` / `scope` / `threshold` / `maxEntries` | startup | `false` / `tenant` / `0.92` / `256` | Per-tenant embedding-backed LRU response cache for non-streaming chat; `threshold` in `(0, 1]`, `maxEntries` in `1..100000`, `scope` frozen to `tenant` |
 | `ai.agent.maxSteps` | HTTP | `0` | Model calls per question; `0` performs seed retrieval only, zero model calls |
 | `ai.agent.budgetChars` | HTTP | `40000` | Total prompt character budget across multi-step retrieval |
 | `ai.usage.scope` | frozen | `tenant` | Usage tallies are per tenant and cannot be aggregated across tenants; other values are refused |
-| `ai.persistence.enabled` | startup | `true` | Atomically persists the usage ledger, embedding cache and runtime-registered providers to `ai-state.json` under the data directory (mode `0600`) and restores them on restart; when `false` the plane stays in process memory |
+| `ai.persistence.enabled` | startup | `true` | Atomically persists the usage ledger, embedding cache, semantic response cache and runtime-registered providers to `ai-state.json` under the data directory (mode `0600`) and restores them on restart; when `false` the plane stays in process memory |
 
 Provider configuration (`llm`, `embedding`, `ai`) is validated at startup with a closed
 key set: unknown keys, out-of-range values, credential headers, malformed key references
@@ -308,9 +324,9 @@ a tenant administrator must define a custom role and bind it.
 
 | Route | Purpose |
 |---|---|
-| `POST /llm/chat` | Validate a chat request, apply tier/model routing, call the resolved LLM provider, record usage and return the normalized completion |
+| `POST /llm/chat` | Validate a chat request, apply tier/model routing, consult the semantic response cache when enabled (returning `{...completion, cached: true}` on a hit), otherwise call the resolved LLM provider, record usage and return the normalized completion |
 | `POST /embedding/embed` | Deduplicate input texts, serve cached vectors, batch the rest through the resolved embedding provider, record usage and return vectors in input order |
-| `GET /ai/usage` | Per-tenant LLM and embedding counters, budget snapshot (used tokens, cost micros/CNY, remaining tokens, exhaustion flag, per-run tokens) and embedding cache counters |
+| `GET /ai/usage` | Per-tenant LLM and embedding counters, budget snapshot (used tokens, cost micros/CNY, remaining tokens, exhaustion flag, per-run tokens), embedding cache counters and the `semanticCache` snapshot (`enabled`, `scope`, `threshold`, `maxEntries`, `entries`, `hits`, `misses`, `savedTokens`) |
 | `GET /admin/llm/capabilities` | LLM configuration summary, top provider capabilities, priority-ordered candidates, routing summary and budget settings |
 | `POST /admin/llm/resolve` | Resolve the selected provider for a token (body `{"token": "novadb.ai.llm"}` or alias `novadb.llm.provider`); answers `409 E_AI_PROVIDER_TIE` on equal top priorities |
 | `POST /admin/llm/providers` | Register an OpenAI-compatible LLM provider at runtime (`id`, `baseUrl`, `model`, optional `kind`, `apiKeyRef`, `reasoningStyle`, `timeoutMs`, `headers`, `priority`); returns `{provider}` with the stored summary |
@@ -439,14 +455,16 @@ error with `Retry-After` context so the problem response carries that header. Ot
 responses and malformed JSON are not retried.
 
 Implementation limits: with `ai.persistence.enabled` (default `true`) the registry
-additions, token ledger and embedding cache are persisted to `ai-state.json` in the data
+additions, token ledger, embedding cache and semantic response cache are persisted to `ai-state.json` in the data
 directory with a temporary-file write and atomic rename (`0600`); state is rewritten as a
 whole file after each recorded usage or runtime registration, so sustained high-frequency
 embedding traffic should account for the write amplification, and there is no cross-process
 lock for two servers sharing one data directory. Restored providers whose id collides with a
 startup-configured provider are skipped in favour of configuration; state files carry only
 `apiKeyRef` names, never key material; streaming responses are not persisted or resumable and
-client disconnects do not cancel an in-flight upstream generation; a provider that requires
+client disconnects do not cancel an in-flight upstream generation; the semantic cache only
+covers non-streaming chat, compares vectors within a fixed attribute bucket and does not
+revalidate cached completions against `maxTokens` outside the bucket key; a provider that requires
 an older wire format may reject `stream_options`; with persistence disabled, registration at
 runtime mutates only the current process; custom provider headers may not carry credentials;
 and no vendor SDK or external library is required to call the plane; official OpenAI SDK

@@ -18,6 +18,8 @@ export interface PersistedAiState {
   readonly version: typeof AI_STATE_VERSION;
   readonly ledger: unknown;
   readonly cache: unknown;
+  /** Optional since semantic caching shipped after the initial state format. */
+  readonly semanticCache?: unknown;
   readonly providers: {
     readonly llm: readonly unknown[];
     readonly embedding: readonly unknown[];
@@ -84,7 +86,13 @@ export class AiStateStore {
     }
     if (!isPlainObject(parsed)) throw stateCorrupt('state must be a JSON object');
     for (const key of Object.keys(parsed)) {
-      if (key !== 'version' && key !== 'ledger' && key !== 'cache' && key !== 'providers') {
+      if (
+        key !== 'version' &&
+        key !== 'ledger' &&
+        key !== 'cache' &&
+        key !== 'semanticCache' &&
+        key !== 'providers'
+      ) {
         throw stateCorrupt(`unknown state key ${key}`);
       }
     }
@@ -106,6 +114,7 @@ export class AiStateStore {
       version: AI_STATE_VERSION,
       ledger: parsed.ledger,
       cache: parsed.cache,
+      ...(parsed.semanticCache === undefined ? {} : { semanticCache: parsed.semanticCache }),
       providers: { llm, embedding },
     };
   }

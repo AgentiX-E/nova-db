@@ -13,6 +13,8 @@ export type {
   AiProviderCandidate,
   AiResolveResult,
   AiRoutingConfig,
+  AiSemanticCacheConfig,
+  AiSemanticCacheSnapshot,
   AiTenantUsage,
   AiTransportConfig,
   AiUsageConfig,

@@ -560,6 +560,7 @@ test('AI extension configuration defaults, normalizes and freezes llm, embedding
       weakReasoningStyle: null,
     },
     embedding: { cache: { enabled: true, scope: 'tenant', maxEntries: 1024 } },
+    semanticCache: { enabled: false, scope: 'tenant', threshold: 0.92, maxEntries: 256 },
     agent: { maxSteps: 0, budgetChars: 40000 },
     usage: { scope: 'tenant' },
     persistence: { enabled: true },
@@ -573,6 +574,7 @@ test('AI extension configuration defaults, normalizes and freezes llm, embedding
   assert.ok(Object.isFrozen(defaults.ai.routing));
   assert.ok(Object.isFrozen(defaults.ai.embedding));
   assert.ok(Object.isFrozen(defaults.ai.embedding.cache));
+  assert.ok(Object.isFrozen(defaults.ai.semanticCache));
   assert.ok(Object.isFrozen(defaults.ai.agent));
   assert.ok(Object.isFrozen(defaults.ai.usage));
   assert.ok(Object.isFrozen(defaults.ai.persistence));
@@ -618,6 +620,7 @@ test('AI extension configuration defaults, normalizes and freezes llm, embedding
         weakReasoningStyle: 'generic',
       },
       embedding: { cache: { enabled: false, scope: 'tenant', maxEntries: 32 } },
+      semanticCache: { enabled: true, scope: 'tenant', threshold: 0.8, maxEntries: 12 },
       agent: { maxSteps: 8, budgetChars: 1024 },
       usage: { scope: 'tenant' },
       persistence: { enabled: false },
@@ -652,6 +655,9 @@ test('AI extension configuration defaults, normalizes and freezes llm, embedding
   assert.equal(custom.ai.routing.strongReasoningStyle, 'deepseek');
   assert.equal(custom.ai.embedding.cache.enabled, false);
   assert.equal(custom.ai.embedding.cache.maxEntries, 32);
+  assert.equal(custom.ai.semanticCache.enabled, true);
+  assert.equal(custom.ai.semanticCache.threshold, 0.8);
+  assert.equal(custom.ai.semanticCache.maxEntries, 12);
   assert.equal(custom.ai.agent.maxSteps, 8);
   assert.equal(custom.ai.usage.scope, 'tenant');
   assert.deepEqual(custom.ai.persistence, { enabled: false });
@@ -788,6 +794,16 @@ test('AI extension configuration rejects malformed llm, embedding and ai fields'
     [{ ai: { embedding: { cache: { scope: 'global' } } } }, "ai.embedding.cache.scope: must be 'tenant'"],
     [{ ai: { embedding: { cache: { maxEntries: 0 } } } }, 'ai.embedding.cache.maxEntries: must be in [1, 100000]'],
     [{ ai: { embedding: { cache: { maxEntries: 100001 } } } }, 'ai.embedding.cache.maxEntries: must be in [1, 100000]'],
+    [{ ai: { semanticCache: 'x' } }, 'ai.semanticCache: must be an object'],
+    [{ ai: { semanticCache: { extra: 1 } } }, 'ai.semanticCache.extra: unknown configuration key'],
+    [{ ai: { semanticCache: { enabled: 'yes' } } }, 'ai.semanticCache.enabled: must be a boolean'],
+    [{ ai: { semanticCache: { scope: 'global' } } }, "ai.semanticCache.scope: must be 'tenant'"],
+    [{ ai: { semanticCache: { threshold: 'x' } } }, 'ai.semanticCache.threshold: must be in (0, 1]'],
+    [{ ai: { semanticCache: { threshold: 0 } } }, 'ai.semanticCache.threshold: must be in (0, 1]'],
+    [{ ai: { semanticCache: { threshold: 1.01 } } }, 'ai.semanticCache.threshold: must be in (0, 1]'],
+    [{ ai: { semanticCache: { threshold: Number.NaN } } }, 'ai.semanticCache.threshold: must be in (0, 1]'],
+    [{ ai: { semanticCache: { maxEntries: 0 } } }, 'ai.semanticCache.maxEntries: must be in [1, 100000]'],
+    [{ ai: { semanticCache: { maxEntries: 100001 } } }, 'ai.semanticCache.maxEntries: must be in [1, 100000]'],
     [{ ai: { agent: 'x' } }, 'ai.agent: must be an object'],
     [{ ai: { agent: { extra: 1 } } }, 'ai.agent.extra: unknown configuration key'],
     [{ ai: { agent: { maxSteps: -1 } } }, 'ai.agent.maxSteps: must be in [0, 1000]'],

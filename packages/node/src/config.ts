@@ -5,6 +5,7 @@ import type {
   AiEmbeddingCacheConfig,
   AiPersistenceConfig,
   AiRoutingConfig,
+  AiSemanticCacheConfig,
   AiTransportConfig,
   AuthConfig,
   EmbeddingConfig,
@@ -81,7 +82,7 @@ const EMBEDDING_KEYS = new Set([
   'maxPending',
   'priority',
 ]);
-const AI_KEYS = new Set(['transport', 'budget', 'routing', 'embedding', 'agent', 'usage', 'persistence']);
+const AI_KEYS = new Set(['transport', 'budget', 'routing', 'embedding', 'semanticCache', 'agent', 'usage', 'persistence']);
 const AI_TRANSPORT_KEYS = new Set(['maxRetries', 'timeoutMs', 'retryBudgetMs']);
 const AI_BUDGET_KEYS = new Set([
   'enabled',
@@ -100,6 +101,7 @@ const AI_ROUTING_KEYS = new Set([
 ]);
 const AI_EMBEDDING_KEYS = new Set(['cache']);
 const AI_CACHE_KEYS = new Set(['enabled', 'scope', 'maxEntries']);
+const AI_SEMANTIC_CACHE_KEYS = new Set(['enabled', 'scope', 'threshold', 'maxEntries']);
 const AI_AGENT_KEYS = new Set(['maxSteps', 'budgetChars']);
 const AI_USAGE_KEYS = new Set(['scope']);
 const AI_PERSISTENCE_KEYS = new Set(['enabled']);
@@ -994,6 +996,36 @@ function parseAi(value: unknown): AiConfig {
         ? 1024
         : expectInteger(cacheRaw.maxEntries, 'ai.embedding.cache.maxEntries', 1, 100_000),
   });
+  const semanticRaw =
+    raw.semanticCache === undefined
+      ? {}
+      : expectObject(raw.semanticCache, 'ai.semanticCache', AI_SEMANTIC_CACHE_KEYS);
+  const semanticEnabled = semanticRaw.enabled ?? false;
+  if (typeof semanticEnabled !== 'boolean') {
+    throw new ConfigError('ai.semanticCache.enabled', 'must be a boolean');
+  }
+  const semanticScope = semanticRaw.scope ?? 'tenant';
+  if (semanticScope !== 'tenant') {
+    throw new ConfigError('ai.semanticCache.scope', "must be 'tenant'");
+  }
+  const threshold = semanticRaw.threshold ?? 0.92;
+  if (
+    typeof threshold !== 'number' ||
+    !Number.isFinite(threshold) ||
+    threshold <= 0 ||
+    threshold > 1
+  ) {
+    throw new ConfigError('ai.semanticCache.threshold', 'must be in (0, 1]');
+  }
+  const semanticCache: AiSemanticCacheConfig = Object.freeze({
+    enabled: semanticEnabled,
+    scope: 'tenant',
+    threshold,
+    maxEntries:
+      semanticRaw.maxEntries === undefined
+        ? 256
+        : expectInteger(semanticRaw.maxEntries, 'ai.semanticCache.maxEntries', 1, 100_000),
+  });
   const agentRaw =
     raw.agent === undefined ? {} : expectObject(raw.agent, 'ai.agent', AI_AGENT_KEYS);
   const agent = Object.freeze({
@@ -1026,6 +1058,7 @@ function parseAi(value: unknown): AiConfig {
     budget,
     routing,
     embedding: Object.freeze({ cache }),
+    semanticCache,
     agent,
     usage: Object.freeze({ scope: 'tenant' as const }),
     persistence,

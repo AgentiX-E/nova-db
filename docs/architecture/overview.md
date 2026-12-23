@@ -484,10 +484,10 @@ capability bits, four export entry points, no bin and an empty runtime dependenc
 The node HTTP composition root injects its gateway only when `extensions.ai` is true (the
 default); disabling it removes all AI routes, the OpenAI facade and the `ai` capability bit
 from `/capabilities`. Calls never write to the
-commit log; the per-tenant usage counters, the LRU embedding cache and runtime provider
-registrations are held in process memory and persisted to an atomic `ai-state.json` state
-file under the data directory when `ai.persistence.enabled` is true (the default), with
-validated restoration on restart.
+commit log; the per-tenant usage counters, the LRU embedding cache, the semantic response
+cache and runtime provider registrations are held in process memory and persisted to an
+atomic `ai-state.json` state file under the data directory when `ai.persistence.enabled`
+is true (the default), with validated restoration on restart.
 
 - **Transport.** `transport.ts` POSTs JSON over HTTP, retrying 429 and 5xx up to the
   configured attempt count and retry wall-clock budget, honoring `Retry-After` (seconds or
@@ -509,6 +509,22 @@ validated restoration on restart.
   deterministic offline `local-hash` provider and an HTTP embedding provider with batched
   requests and dimension validation, plus a content-addressed tenant-scoped LRU cache keyed
   by tenant, effective model, width and text.
+- **Semantic response cache (D-N9n).** `semantic-cache.ts` adds an embedding-backed,
+  tenant-scoped LRU cache of non-streaming LLM completions. `ai.semanticCache` is a closed
+  block defaulting to `{enabled: false, scope: 'tenant', threshold: 0.92, maxEntries: 256}`
+  (threshold in `(0, 1]`, entries in `1..100000`, scope frozen to `tenant`). When enabled,
+  with a registered embedding provider, and for `POST /llm/chat` requests that carry no
+  `tools` or `toolChoice`, the service embeds the last user message through the existing
+  embedding cache and provider (its tokens are recorded in the ledger), looks up only the
+  bucket that matches model, reasoning style, sampling fields, response format, reasoning
+  flags, embedding model and width by cosine similarity over unit-normalised vectors, and
+  on the closest entry at or above the threshold returns the stored completion with
+  `cached: true` without calling the LLM. Misses call the provider and store the completion
+  under the tenant/bucket/text hash; the global LRU is bounded by `maxEntries`, hits refresh
+  recency and accumulate `savedTokens`, and requests without a user message or with a
+  missing/failing embedding provider fail open. The cache is persisted under the optional
+  `semanticCache` key of `ai-state.json` (older files without the key restore empty) and
+  reported through the `semanticCache` block of `GET /ai/usage`.
 - **Budget and routing.** `budget.ts` accumulates per-tenant LLM/embedding tokens, run
   tokens, saved cache tokens and CNY micro costs, enforcing tenant and run caps before each
   call. `service.ts` validates closed request bodies, selects models by tier and reasoning
@@ -1173,8 +1189,9 @@ SDK interop, including assistant tool calls, tool results and streamed tool delt
 tested as a dev-only dependency; the runtime imports no external AI SDK). The
 `llm`, `embedding` and `ai` startup
 configuration blocks validate provider endpoints, credentials references, headers,
-priorities, retries, budgets, tier routing, cache scope and state persistence; runtime
-registries, token ledgers and embedding caches are persisted to `ai-state.json` under the
+priorities, retries, budgets, tier routing, cache scope, semantic cache settings and state
+persistence; runtime registries, token ledgers, embedding caches and the semantic response
+cache are persisted to `ai-state.json` under the
 data directory (mode `0600`, never containing API keys) by default and restored with schema
 validation on restart, while `ai.persistence.enabled: false` keeps them in process memory.
 Streams answer `text/event-stream` and are not persisted or resumable. The workbench
