@@ -2041,6 +2041,47 @@ document faces over committed ontology records, with an `ontology` startup block
   rewrite amplification, external-endpoint pair ablation and the remaining P1/extension
   data-plane items stay open.
 
+## D-N9t corrections (AI and Workbench state refresh on external change)
+
+- **Gap.** After D-N9r and D-N9p, concurrent writers merged their pending deltas under the
+  lock, but long-lived planes and services only converged when they wrote: reads such as
+  `GET /ai/usage`, semantic/embedding cache lookups, budget checks and Workbench view, data,
+  link and audit reads kept serving the in-memory snapshot from startup (or last persist),
+  so another process's writes were invisible until the next local mutation.
+- **Implementation.** `AiStateStore` and `WorkbenchStateStore` track the signature
+  (`dev:ino:size:mtimeMs`) of the file they last read or wrote and add `snapshot()`, which
+  returns parsed state only when the on-disk signature changed (absent files clear the
+  observation, stat failures other than `ENOENT` skip the refresh, unreadable changed files
+  fail with the existing corrupt error and leave the observation untouched so a later read
+  recovers). `load()` and `save()` record the observed signature. `AiPlane.#syncState()` runs
+  before `chat`, `chatStream`, `embed`, `usage`, `llmCapabilities`, `embeddingCapabilities`,
+  `resolveLlm`, `resolveEmbedding` and `openAiModels`, merges pending deltas onto the loaded
+  state and adopts it; provider registration keeps the persist-time merge so an id already
+  active stays a duplicate error. `WorkbenchService.#syncState()` runs before every
+  tenant-scoped public method (views, data, links, audit, replay, stream, follow, transcript,
+  compile, actions), applying the merged state; a stale `linkRebase` now fails with
+  `E_LINK_STALE_EPOCH` instead of being silently skipped during merge.
+- **Evidence.** `packages/node/test/state-refresh.test.ts` (7 tests) covers both stores'
+  snapshot matrix (disabled, absent, unchanged, external save, own save, load observation,
+  recreated file, directory read failure, `ENOTDIR` skip), cross-plane budget exhaustion
+  with `E_AI_BUDGET_EXCEEDED`, semantic and embedding cache hits from another process,
+  corrupt/removed files, Workbench cross-process views, result sets, link state, audit,
+  replay and deletion, merge-time result-cache re-bounding and malformed base tenants, and
+  two real subprocess tests (an AI child writes once and the parent serves the hit without a
+  provider call; a Workbench child observes views and links written after startup). Updated
+  `ai-state-merge.test.ts` (2 tests) and `workbench-persistence.test.ts` (1 test) encode the
+  new convergence semantics (cached hits across processes, shared ledger counts, stale
+  rebase refusal). 663 real tests pass, 125/125 source files stay at or above 95 percent in
+  all four coverage dimensions with 106 at 100 percent, lint is clean across 256 modules,
+  the layout gate reports 11 documented packages with 0 deviations and the documentation
+  gate passes. Cost is CNY 0.
+- **Honest remaining.** Refresh is opportunistic per call and not push-based: a request that
+  arrives between another process's rename and the local stat still reads the prior snapshot,
+  and a corrupt file makes the next read naming the corrupt error instead of serving stale
+  memory. Embedding-cache LRU order from other processes is not replayed (only entries and
+  counters), writes still rewrite the whole state file, and external-endpoint pair ablation
+  plus the remaining P1/extension data-plane items stay open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

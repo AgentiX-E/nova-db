@@ -731,6 +731,17 @@ export class AiPlane {
     this.#restoreState();
   }
 
+  /**
+   * Reload the persisted AI state when another process replaced the state
+   * file since this plane last read or wrote it, merging local pending
+   * deltas so usage, caches and registrations see shared state on read.
+   */
+  #syncState(): void {
+    const loaded = this.#store.snapshot();
+    if (loaded === null) return;
+    this.#applyState(this.#mergeState(loaded));
+  }
+
   #restoreState(): void {
     const loaded = this.#store.load();
     if (loaded === null) return;
@@ -969,6 +980,7 @@ export class AiPlane {
   }
 
   llmCapabilities(): AiLlmCapabilities {
+    this.#syncState();
     const top = this.#registry.first<LlmProvider>(LLM_TOKEN);
     return {
       enabled: this.#config.llm.enabled && this.#config.llm.provider !== 'noop',
@@ -995,6 +1007,7 @@ export class AiPlane {
   }
 
   embeddingCapabilities(tenant: string): AiEmbeddingCapabilities {
+    this.#syncState();
     const top = this.#registry.first<EmbeddingProvider>(EMBEDDING_TOKEN);
     const cache = this.#cache.snapshot(tenant);
     return {
@@ -1025,6 +1038,7 @@ export class AiPlane {
     priority: number;
     candidates: readonly { id: string; kind: string; priority: number }[];
   } {
+    this.#syncState();
     const token = parseResolveToken(body, LLM_TOKEN);
     const resolved = this.#registry.resolve<LlmProvider>(token);
     return {
@@ -1041,6 +1055,7 @@ export class AiPlane {
     priority: number;
     candidates: readonly { id: string; kind: string; priority: number }[];
   } {
+    this.#syncState();
     const token = parseResolveToken(body, EMBEDDING_TOKEN);
     const resolved = this.#registry.resolve<EmbeddingProvider>(token);
     return {
@@ -1362,6 +1377,7 @@ export class AiPlane {
   }
 
   async chat(tenant: string, body: unknown): Promise<LlmChatResponse> {
+    this.#syncState();
     const prepared = this.#prepareChat(body);
     this.#ledger.check(tenant, prepared.runId);
     const semanticConfig = this.#config.ai.semanticCache;
@@ -1397,6 +1413,7 @@ export class AiPlane {
   }
 
   async chatStream(tenant: string, body: unknown): Promise<ChatStreamSession> {
+    this.#syncState();
     const prepared = this.#prepareChat(body);
     this.#ledger.check(tenant, prepared.runId);
     const semanticConfig = this.#config.ai.semanticCache;
@@ -1453,6 +1470,7 @@ export class AiPlane {
   }
 
   async embed(tenant: string, body: unknown): Promise<AiEmbeddingResponse> {
+    this.#syncState();
     const parsed = parseEmbedRequest(body, this.#config.embedding.maxPending);
     const provider = this.#resolveEmbeddingProvider();
     this.#ledger.check(tenant, undefined);
@@ -1540,6 +1558,7 @@ export class AiPlane {
   }
 
   openAiModels(): readonly string[] {
+    this.#syncState();
     const llm = this.#registry.first<LlmProvider>(LLM_TOKEN);
     const embedding = this.#registry.first<EmbeddingProvider>(EMBEDDING_TOKEN);
     const routing = this.#config.ai.routing;
@@ -1559,6 +1578,7 @@ export class AiPlane {
   }
 
   usage(tenant: string): AiUsageResponse {
+    this.#syncState();
     const snapshot = this.#cache.snapshot(tenant);
     const semanticSnapshot = this.#semanticCache.snapshot(tenant);
     const semanticConfig = this.#config.ai.semanticCache;

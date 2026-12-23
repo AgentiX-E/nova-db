@@ -597,43 +597,43 @@ test('concurrent AI planes merge semantic cache, embedding cache and ledger delt
 
     const stale = await first.chat('t1', { messages: [{ role: 'user', content: 'beta' }] });
     assert.equal(stale.content, 'beta-answer');
-    assert.equal(stale.cached, undefined);
-    assert.equal(counters.llm, 3);
+    assert.equal(stale.cached, true);
+    assert.equal(counters.llm, 2);
 
     const hitBeta = await first.chat('t1', { messages: [{ role: 'user', content: 'beta' }] });
     assert.equal(hitBeta.content, 'beta-answer');
     assert.equal(hitBeta.cached, true);
-    assert.equal(counters.llm, 3);
+    assert.equal(counters.llm, 2);
 
     const hitAlpha = await first.chat('t1', { messages: [{ role: 'user', content: 'alpha' }] });
     assert.equal(hitAlpha.content, 'alpha-answer');
     assert.equal(hitAlpha.cached, true);
-    assert.equal(counters.llm, 3);
+    assert.equal(counters.llm, 2);
 
     const reader = createAiPlane(config, injections);
     const usage = reader.usage('t1');
     assert.deepEqual(usage.usage.llm, {
-      calls: 3,
-      promptTokens: 6,
-      completionTokens: 9,
-      totalTokens: 15,
-      costMicros: 240,
+      calls: 2,
+      promptTokens: 4,
+      completionTokens: 6,
+      totalTokens: 10,
+      costMicros: 160,
     });
     assert.deepEqual(usage.usage.embedding, {
-      requests: 3,
-      cachedRequests: 3,
-      tokens: 6,
-      cachedTokensSaved: 6,
-      costMicros: 30,
+      requests: 2,
+      cachedRequests: 4,
+      tokens: 4,
+      cachedTokensSaved: 8,
+      costMicros: 20,
     });
     assert.deepEqual(usage.cache, {
       enabled: true,
       scope: 'tenant',
       maxEntries: 8,
       entries: 2,
-      hits: 3,
-      misses: 3,
-      savedTokens: 6,
+      hits: 4,
+      misses: 2,
+      savedTokens: 8,
     });
     assert.deepEqual(usage.semanticCache, {
       enabled: true,
@@ -641,9 +641,9 @@ test('concurrent AI planes merge semantic cache, embedding cache and ledger delt
       threshold: 0.92,
       maxEntries: 4,
       entries: 2,
-      hits: 3,
-      misses: 3,
-      savedTokens: 15,
+      hits: 4,
+      misses: 2,
+      savedTokens: 20,
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -900,12 +900,12 @@ lines.once('line', async () => {
     });
     assert.equal(exitCode, 0, stderr);
     assert.equal(done.content, 'beta-answer');
-    assert.equal(done.cached, false);
-    assert.equal(done.calls, 2);
-    assert.equal(done.llmCalls, 3);
+    assert.equal(done.cached, true);
+    assert.equal(done.calls, 1);
+    assert.equal(done.llmCalls, 2);
     assert.equal(done.entries, 2);
-    assert.equal(done.hits, 0);
-    assert.equal(done.misses, 3);
+    assert.equal(done.hits, 1);
+    assert.equal(done.misses, 2);
 
     const hit = await parent.chat('t1', { messages: [{ role: 'user', content: 'alpha' }] });
     assert.equal(hit.content, 'alpha-answer');
@@ -914,11 +914,11 @@ lines.once('line', async () => {
 
     const reader = createAiPlane(config, injections);
     const usage = reader.usage('t1');
-    assert.equal(usage.usage.llm.calls, 3);
+    assert.equal(usage.usage.llm.calls, 2);
     assert.equal(usage.semanticCache.entries, 2);
-    assert.equal(usage.semanticCache.hits, 1);
-    assert.equal(usage.semanticCache.misses, 3);
-    assert.equal(usage.semanticCache.savedTokens, 5);
+    assert.equal(usage.semanticCache.hits, 2);
+    assert.equal(usage.semanticCache.misses, 2);
+    assert.equal(usage.semanticCache.savedTokens, 10);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

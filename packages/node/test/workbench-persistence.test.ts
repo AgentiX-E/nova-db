@@ -1109,8 +1109,12 @@ test('concurrent workbench services merge views, result sets, links and audit ch
     const rebased = new WorkbenchService(engine, options);
     const staleRebase = new WorkbenchService(engine, options);
     rebased.linkRebase('t1', { epoch: 2 });
-    staleRebase.linkRebase('t1', { epoch: 1 });
-    assert.equal(loaded.linkSnapshot('t1').epoch, 0);
+    assertNova(
+      () => staleRebase.linkRebase('t1', { epoch: 1 }),
+      'E_LINK_STALE_EPOCH',
+      /epoch 1 does not advance past 2/,
+    );
+    assert.equal(loaded.linkSnapshot('t1').epoch, 2);
     const rebaseFresh = new WorkbenchService(engine, options);
     assert.equal(rebaseFresh.linkSnapshot('t1').epoch, 2);
     assert.equal(rebaseFresh.linkSnapshot('t1').seq, 2);

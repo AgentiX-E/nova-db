@@ -473,6 +473,12 @@ wait timeout answers 409 `E_AI_STATE_LOCKED`), and each write merges pending led
 embedding-cache, semantic-cache and provider-registration deltas onto the persisted
 document under the lock so concurrent processes do not clobber each other; the merged state
 is adopted back into memory and a stale process converges on its next successful write.
+Each read path (`chat`, `chatStream`, `embed`, `usage`, capabilities, resolution and model
+listing) stats `ai-state.json` first and reloads it only when the file signature changed,
+merging pending deltas onto the loaded document, so another process's usage counts against
+tenant budgets, its cached completions and embeddings answer as hits, and a corrupt file
+surfaces `E_AI_STATE_CORRUPT` on read while memory state is kept until the file is restored
+or removed (D-N9t).
 Restored providers whose id collides with a
 startup-configured provider are skipped in favour of configuration; state files carry only
 `apiKeyRef` names, never key material; streaming responses are not persisted or resumable and

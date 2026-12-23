@@ -562,6 +562,18 @@ exclusive lock file across processes (D-N9r).
   memory and clears pending deltas only after success. Failed persists retain pending
   deltas for the next write, merged budgets observe other processes' usage after adoption,
   and corrupt concurrent state fails with `E_AI_STATE_CORRUPT` without overwriting the file.
+- **State refresh on external change (D-N9t).** `state.ts` (AI and Workbench) records the
+  signature (`dev:ino:size:mtimeMs`) of the file it last read or wrote and exposes
+  `snapshot()`, which re-parses `ai-state.json` / `workbench-state.json` only when the
+  on-disk signature differs. `AiPlane` refreshes before `chat`, `chatStream`, `embed`,
+  `usage`, capability, resolution and model-listing calls, merging pending deltas onto the
+  loaded state and adopting it into memory, so cross-process budgets, semantic/embedding
+  cache hits and runtime provider registrations become visible on the read path. `WorkbenchService`
+  refreshes before view, data, link, audit, stream, follow, transcript, action and compile
+  calls, so views, cached result sets, link state and audit chains from another process are
+  served and stale link rebases fail with `E_LINK_STALE_EPOCH`; pending merges still
+  re-bound caches and reject malformed base tenants. `save()` updates the observed
+  signature after its atomic rename, and read-only calls never rewrite the file.
 - **Budget and routing.** `budget.ts` accumulates per-tenant LLM/embedding tokens, run
   tokens, saved cache tokens and CNY micro costs, enforcing tenant and run caps before each
   call. `service.ts` validates closed request bodies, selects models by tier and reasoning

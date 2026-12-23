@@ -6,6 +6,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -80,6 +81,7 @@ export type WorkbenchStateMerge = (
 ) => PersistedWorkbenchState;
 
 export class WorkbenchStateStore {
+  #observedSignature: string | null | undefined = undefined;
   readonly #enabled: boolean;
   readonly #path: string;
   readonly #lockTimeoutMs: number;
@@ -103,14 +105,53 @@ export class WorkbenchStateStore {
   }
 
   load(): PersistedWorkbenchState | null {
-    if (!this.#enabled || !existsSync(this.#path)) return null;
+    if (!this.#enabled || !existsSync(this.#path)) {
+      this.#observedSignature = null;
+      return null;
+    }
     let text: string;
     try {
       text = readFileSync(this.#path, 'utf8');
     } catch (error) {
       throw workbenchStateCorrupt(`state file cannot be read: ${String(error)}`);
     }
-    return this.#parse(text);
+    const parsed = this.#parse(text);
+    this.#observedSignature = this.#peekSignature();
+    return parsed;
+  }
+
+  /**
+   * Read the persisted state only when the state file changed on disk since
+   * this store last read or wrote it. Long-lived planes call this before
+   * serving requests so writes from other processes become visible without a
+   * full parse when the file is unchanged.
+   */
+  snapshot(): PersistedWorkbenchState | null {
+    if (!this.#enabled) return null;
+    const signature = this.#peekSignature();
+    if (signature === undefined || signature === this.#observedSignature) return null;
+    if (signature === null) {
+      this.#observedSignature = null;
+      return null;
+    }
+    let text: string;
+    try {
+      text = readFileSync(this.#path, 'utf8');
+    } catch (error) {
+      throw workbenchStateCorrupt(`state file cannot be read: ${String(error)}`);
+    }
+    const parsed = this.#parse(text);
+    this.#observedSignature = signature;
+    return parsed;
+  }
+
+  #peekSignature(): string | null | undefined {
+    try {
+      const stat = statSync(this.#path);
+      return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'ENOENT' ? null : undefined;
+    }
   }
 
   #parse(text: string): PersistedWorkbenchState {
@@ -161,6 +202,7 @@ export class WorkbenchStateStore {
       }
       writeFileSync(temporary, `${JSON.stringify(outcome)}\n`, { encoding: 'utf8', mode: 0o600 });
       renameSync(temporary, this.#path);
+      this.#observedSignature = this.#peekSignature();
     } catch (error) {
       try {
         unlinkSync(temporary);

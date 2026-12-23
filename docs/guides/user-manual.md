@@ -699,7 +699,10 @@ replacing it: only this process's pending link publishes/rebases, view and resul
 changes and audit appends are replayed onto the re-read on-disk state under the exclusive
 lock, audit entries are re-chained onto the persisted head, views and result sets are
 re-bounded by the configured caps, and corrupt tenant state fails the write with
-`500 E_WORKBENCH_STATE_CORRUPT` without overwriting the file. `POST /workbench/replay` verifies the chain first
+`500 E_WORKBENCH_STATE_CORRUPT` without overwriting the file. Reads refresh from the file
+when another process replaced it (D-N9t): the file signature is checked before tenant-scoped
+calls and changed state is reloaded with pending changes merged, so shared views, cached
+rows, link state and audit chains converge without a restart. `POST /workbench/replay` verifies the chain first
 (`409 E_AUDIT_CHAIN_BROKEN` with `brokenAt` and no recomputation when it is broken), then
 recomputes each audited stream against live views and compares digests, reporting the first
 divergence as `409 E_REPLAY_DIVERGED` with `seq`, `expected` and `actual`. Audit routes are
@@ -820,7 +823,10 @@ by an exclusive `workbench-state.json.lock` file (bounded wait, 409
 merge their pending link, view, result-set and audit changes onto the re-read on-disk
 state under that lock instead of replacing concurrent processes' tenants (audit entries
 are re-chained onto the persisted head and views/result sets are re-bounded by the
-configured caps).
+configured caps). Since D-N9t tenant-scoped reads stat `workbench-state.json` first and
+reload it only when another process replaced it, so views, cached rows, link channels and
+audit entries written elsewhere are served without a restart (a stale link rebase fails
+with `409 E_LINK_STALE_EPOCH`), while read-only calls never rewrite the file.
 Cached
 result sets are snapshots of the rows at compile time rather than re-queried on restore,
 and a restarted server only serves `queryRef` rows that were cached before shutdown. Layout
@@ -926,7 +932,10 @@ writes are serialized by an exclusive `ai-state.json.lock` file (stale locks old
 reclaimed, lock timeout 409 `E_AI_STATE_LOCKED`) and merge pending usage deltas, cache
 entries/counters and runtime provider registrations onto the persisted state under the lock,
 so concurrent servers sharing one data directory no longer clobber each other and adopt the
-merged state back into memory (a stale process converges on its next successful write).
+merged state back into memory (a stale process converges on its next successful write);
+each read path stats `ai-state.json` and reloads it only when its signature changed, so
+shared usage, budget enforcement and cached completions and embeddings from another process
+become visible without a restart (D-N9t).
 Restored providers whose id matches a startup-configured provider are skipped, and state files store
 only `apiKeyRef` names, never key material. Streams are not resumable and client
 disconnects do not cancel an in-flight upstream generation; the streaming semantic cache
@@ -1518,11 +1527,11 @@ through the control plane).
 | Embeddings | `embedding.enabled`, `embedding.provider`, `embedding.baseUrl`, `embedding.apiKeyRef`, `embedding.model`, `embedding.dimensions`, `embedding.batchSize`, `embedding.waitTimeMillis`, `embedding.maxPending`, `embedding.priority` | startup | enabled, provider `noop`; batch `64`; wait `50`; max pending `1024`; priority `0` |
 | AI budget, routing and cache | `ai.budget.enabled`, `ai.budget.maxTokensPerTenant`, `ai.budget.maxTokensPerRun`, `ai.budget.promptPerMillionCny`, `ai.budget.completionPerMillionCny`, `ai.budget.embeddingPerMillionCny`, `ai.routing.enabled`, `ai.routing.strongModel`, `ai.routing.weakModel`, `ai.routing.strongReasoningStyle`, `ai.routing.weakReasoningStyle`, `ai.embedding.cache.enabled`, `ai.embedding.cache.scope`, `ai.embedding.cache.maxEntries`, `ai.usage.scope` | startup | budget disabled, caps `0`/`0`, prices `0`; routing disabled, models `null`; cache enabled, scope `tenant`, max entries `1024`; usage scope `tenant` |
 | AI semantic cache | `ai.semanticCache.enabled`, `ai.semanticCache.scope`, `ai.semanticCache.threshold`, `ai.semanticCache.maxEntries` | startup | `false`, `tenant`, `0.92` (`(0, 1]`), `256` (`1`–`100000`); embedding-backed LRU cache of streaming and non-streaming chat completions bucketed by model/sampling/format/reasoning and matched by cosine similarity |
-| AI state persistence | `ai.persistence.enabled` | startup | `true`; atomically writes ledger, embedding cache, semantic cache and runtime providers to `ai-state.json` in `dataDir` (mode `0600`), merging concurrent processes' pending deltas under an exclusive `.lock` file (409 `E_AI_STATE_LOCKED` on timeout) and restoring them on restart |
+| AI state persistence | `ai.persistence.enabled` | startup | `true`; atomically writes ledger, embedding cache, semantic cache and runtime providers to `ai-state.json` in `dataDir` (mode `0600`), merging concurrent processes' pending deltas under an exclusive `.lock` file (409 `E_AI_STATE_LOCKED` on timeout), reloading changed state on reads (D-N9t) and restoring them on restart |
 | Extension switches | `extensions.workbench`, `extensions.ai`, `extensions.monitor`, `extensions.aws`, `extensions.gcp`, `extensions.mqs`, `extensions.virtualization` | startup | all `true`; each value must be a boolean; disabling a capability removes its routes, static assets, OpenAI facade and `/capabilities` entry (requests answer `404 E_NOT_FOUND`) |
 | Ontology learning | `ontology.learning.enabled`, `ontology.learning.stopwords`, `ontology.learning.minCount`, `ontology.learning.maxWords`, `ontology.learning.minCohesion`, `ontology.learning.maxRepair` | startup | disabled, `[]`, `1` (`1`–`1000000`), `3` (`1`–`8`), `0.5` (`0`–`1`), `0` (`0`–`16`) |
 | Workbench session | `workbench.link.maxHops`, `workbench.link.channels`, `workbench.transports.offered`, `workbench.transports.accept`, `workbench.transports.require`, `workbench.transports.mode`, `workbench.audit.enabled`, `workbench.actionForwarding` | startup | `16`, `[]`, `["sse","long-poll"]`, `[]`, `["transport.resume"]`, `"strict"`, `false`, `true` |
-| Workbench session persistence | `workbench.persistence.enabled` | startup | `true`; atomically writes link buses, audit chains, stored views and cached result sets to `workbench-state.json` in `dataDir` (mode `0600`, schema version 2 with version 1 migration), merges concurrent processes' pending changes under the lock file instead of replacing the file, and restores them on restart |
+| Workbench session persistence | `workbench.persistence.enabled` | startup | `true`; atomically writes link buses, audit chains, stored views and cached result sets to `workbench-state.json` in `dataDir` (mode `0600`, schema version 2 with version 1 migration), merges concurrent processes' pending changes under the lock file instead of replacing the file, reloads changed state on tenant-scoped reads (D-N9t), and restores them on restart |
 | Workbench control plane | `workbench.copy.availableLocales`, `workbench.copy.defaultLocale`, `workbench.copy.fallbackLocale`, `workbench.copy.catalogs`, `workbench.supportedMajors`, `workbench.allowThirdPartyRenderers`, `workbench.rendererDefaultPriority` | startup | `["zh-CN"]`, `"zh-CN"`, `null`, `{}`, `[1]`, `false`, `100` |
 | Mapping and calibration | `ontology.mapping.shortlistSize`, `ontology.mapping.sync.enabled`, `ontology.mapping.sync.intervalMillis`, `ontology.mapping.sync.autoPublish` | startup / HTTP | `8`, disabled, `60000` (`1`–`86400000`), frozen `false` |
 | Transport and retries | `ai.transport.maxRetries`, `ai.transport.timeoutMs`, `ai.transport.retryBudgetMs` | startup | `8`, `60000`, `120000` |

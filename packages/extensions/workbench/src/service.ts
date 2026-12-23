@@ -478,6 +478,7 @@ export class WorkbenchService {
   }
 
   compileChart(tenant: string, body: unknown): ViewCompileResult {
+    this.#syncState();
     if (!isPlainObject(body)) throw new NovaError('E_VIEW_BAD_INPUT', 'chart compile body must be an object');
     for (const key of Object.keys(body)) {
       if (DENIED_CHART_INPUT_KEYS.includes(key)) {
@@ -641,6 +642,7 @@ export class WorkbenchService {
     readonly rowCount: number;
     readonly sort?: DataSort;
   } {
+    this.#syncState();
     const cached = this.#data.get(tenant)?.get(queryRef);
     if (cached === undefined) {
       throw new NovaError('E_NOT_FOUND', `result set ${queryRef} is not cached for this tenant`);
@@ -659,6 +661,7 @@ export class WorkbenchService {
   }
 
   evictData(tenant: string, queryRef: string): { readonly evicted: string; readonly rows: number } {
+    this.#syncState();
     const table = this.#data.get(tenant);
     const cached = table?.get(queryRef);
     if (table === undefined || cached === undefined) {
@@ -675,6 +678,7 @@ export class WorkbenchService {
     tenant: string,
     viewId: string,
   ): { readonly removed: string; readonly evictedQueryRefs: readonly string[] } {
+    this.#syncState();
     const table = this.#views.get(tenant);
     const view = table?.get(viewId);
     if (table === undefined || view === undefined) {
@@ -710,6 +714,7 @@ export class WorkbenchService {
   }
 
   listViews(tenant: string): readonly { readonly viewId: string; readonly kind: string; readonly title?: string }[] {
+    this.#syncState();
     const table = this.#views.get(tenant);
     if (table === undefined) return [];
     return [...table.values()].map((view) => ({
@@ -726,6 +731,7 @@ export class WorkbenchService {
     roles: readonly string[],
     options: ViewReadOptions = {},
   ): ViewReadResult {
+    this.#syncState();
     const stored = this.#views.get(tenant)?.get(viewId);
     if (stored === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${viewId} does not exist`);
     const redacted = applyViewAcl(stored, roles);
@@ -755,6 +761,7 @@ export class WorkbenchService {
   }
 
   storeDescriptor(tenant: string, body: unknown): ViewDescriptor {
+    this.#syncState();
     const { view } = validateViewDescriptor(body);
     this.#storeView(tenant, view);
     this.#persist();
@@ -762,6 +769,7 @@ export class WorkbenchService {
   }
 
   createLayout(tenant: string, body: unknown): ViewDescriptor {
+    this.#syncState();
     const descriptor = buildLayoutView(body, (viewId) => this.#views.get(tenant)?.get(viewId));
     this.#storeView(tenant, descriptor);
     this.#persist();
@@ -773,6 +781,7 @@ export class WorkbenchService {
     layoutId: string,
     roles: readonly string[] = [],
   ): { readonly view: ViewDescriptor; readonly redactions: RedactionReport } {
+    this.#syncState();
     const stored = this.#views.get(tenant)?.get(layoutId);
     if (stored === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${layoutId} does not exist`);
     if (!isLayoutView(stored)) {
@@ -783,6 +792,7 @@ export class WorkbenchService {
   }
 
   dispatchAction(tenant: string, body: unknown, roles: readonly string[] = []): ActionDispatchResult {
+    this.#syncState();
     if (!this.#actionForwarding) {
       throw new NovaError('E_ACTION_FORWARDING_DISABLED', 'view action forwarding is disabled');
     }
@@ -882,6 +892,7 @@ export class WorkbenchService {
   }
 
   compileView(tenant: string, body: unknown): { readonly adapter: string; readonly program: JsonValue } {
+    this.#syncState();
     if (!isPlainObject(body)) throw new NovaError('E_VIEW_BAD_INPUT', 'compile body must be an object');
     for (const key of Object.keys(body)) {
       if (!COMPILE_VIEW_KEYS.has(key)) {
@@ -901,6 +912,7 @@ export class WorkbenchService {
    * deltas reassemble the exact program in order.
    */
   compileStream(tenant: string, viewId: string, adapter: string): StreamCompileResult {
+    this.#syncState();
     const view = this.#views.get(tenant)?.get(viewId);
     if (view === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${viewId} does not exist`);
     const program = adaptView(view, adapter);
@@ -940,10 +952,12 @@ export class WorkbenchService {
   }
 
   linkSnapshot(tenant: string): LinkSnapshot {
+    this.#syncState();
     return this.#linkBus(tenant).snapshot();
   }
 
   linkPublish(tenant: string, body: unknown): LinkDelivery {
+    this.#syncState();
     if (!isPlainObject(body)) throw new NovaError('E_LINK_BAD_INPUT', 'link publish body must be an object');
     for (const key of Object.keys(body)) {
       if (!LINK_PUBLISH_KEYS.has(key)) {
@@ -977,6 +991,7 @@ export class WorkbenchService {
   }
 
   linkRebase(tenant: string, body: unknown): LinkRebaseResult {
+    this.#syncState();
     if (!isPlainObject(body)) throw new NovaError('E_LINK_BAD_INPUT', 'link rebase body must be an object');
     for (const key of Object.keys(body)) {
       if (!LINK_REBASE_KEYS.has(key)) {
@@ -1020,6 +1035,19 @@ export class WorkbenchService {
     this.#recordAudit(tenant, full);
     this.#persist();
     return this.#audits.get(tenant)?.entries().at(-1);
+  }
+
+  /**
+   * Re-read the persisted state when another process replaced the state file
+   * since this service last read or wrote it, merging any local pending
+   * changes so reads reflect the latest shared views, links and audit chain.
+   */
+  #syncState(): void {
+    const store = this.#stateStore;
+    if (store === null) return;
+    const loaded = store.snapshot();
+    if (loaded === null) return;
+    this.#applyPersistedState(this.#mergeState(loaded));
   }
 
   #restoreState(): void {
@@ -1266,6 +1294,7 @@ export class WorkbenchService {
   }
 
   audit(tenant: string): WorkbenchAuditView {
+    this.#syncState();
     const log = this.#auditLog(tenant);
     return {
       sessionId: `session-${tenant}`,
@@ -1277,6 +1306,7 @@ export class WorkbenchService {
   }
 
   replay(tenant: string): WorkbenchReplayResult {
+    this.#syncState();
     const appends = this.#auditLog(tenant).entries();
     return replayAudit(appends, (entry) => this.#replayEntry(tenant, entry));
   }
@@ -1340,6 +1370,7 @@ export class WorkbenchService {
   }
 
   stream(tenant: string, viewId: string, roles: readonly string[] = [], options: StreamOptions = {}): string {
+    this.#syncState();
     const view = this.#views.get(tenant)?.get(viewId);
     if (view === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${viewId} does not exist`);
     this.#requireSse(options.requirements);
@@ -1364,6 +1395,7 @@ export class WorkbenchService {
     options: FollowStreamOptions,
     sink: StreamSink,
   ): FollowStreamHandle {
+    this.#syncState();
     const view = this.#views.get(tenant)?.get(viewId);
     if (view === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${viewId} does not exist`);
     this.#requireSse(options.requirements);
@@ -1424,6 +1456,7 @@ export class WorkbenchService {
    * audit log so replay recomputes the same text and detects drift.
    */
   transcript(tenant: string, viewId: string, roles: readonly string[] = []): string {
+    this.#syncState();
     const view = this.#views.get(tenant)?.get(viewId);
     if (view === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${viewId} does not exist`);
     const text = formatTranscriptText(viewId, this.#streamEvents(view, roles));
