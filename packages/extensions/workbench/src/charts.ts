@@ -18,6 +18,9 @@ import { WORKBENCH_VIEW_CONTRACT, validateViewDescriptor } from './descriptor.ts
 /** Maximum rows accepted by one chart compilation. */
 export const MAX_CHART_ROWS = 50_000;
 
+/** Deterministic chunk size for streamed OpenUI Lang programs. */
+export const OPENUI_STREAM_CHUNK_CHARS = 24;
+
 /** Input keys that name a statement or executable text and are refused by name. */
 export const DENIED_CHART_INPUT_KEYS: readonly string[] = Object.freeze([
   'sql',
@@ -220,4 +223,26 @@ export function openUiProgram(view: ViewDescriptor): string {
   const args = [JSON.stringify(queryRef), JSON.stringify(alt)];
   if (view.title !== undefined) args.push(JSON.stringify(view.title));
   return `root = Nl2Chart(${args.join(', ')})`;
+}
+
+/**
+ * Split a compiled OpenUI Lang program into deterministic bounded chunks for
+ * incremental delivery. Chunk boundaries are fixed character slices so the
+ * concatenation always equals the program and repeated streams are identical.
+ */
+export function splitOpenUiChunks(
+  program: string,
+  chunkChars: number = OPENUI_STREAM_CHUNK_CHARS,
+): readonly string[] {
+  if (typeof program !== 'string' || program.length === 0) {
+    throw new NovaError('E_BAD_DESCRIPTOR', 'OpenUI program must be a non-empty string');
+  }
+  if (!Number.isInteger(chunkChars) || chunkChars < 1 || chunkChars > 1024) {
+    throw new NovaError('E_BAD_DESCRIPTOR', 'OpenUI stream chunk size must be an integer between 1 and 1024');
+  }
+  const chunks: string[] = [];
+  for (let index = 0; index < program.length; index += chunkChars) {
+    chunks.push(program.slice(index, index + chunkChars));
+  }
+  return chunks;
 }

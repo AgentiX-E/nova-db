@@ -37,7 +37,14 @@ import {
 } from './actions.ts';
 import { AguiStream, formatSseFrame, formatSseStream, formatTranscriptText } from './agui.ts';
 import { WorkbenchAuditLog, replayAudit, type AuditAppendInput } from './audit.ts';
-import { DENIED_CHART_INPUT_KEYS, chartContract, compileChartBoard, openUiProgram, type ChartContractReport } from './charts.ts';
+import {
+  DENIED_CHART_INPUT_KEYS,
+  chartContract,
+  compileChartBoard,
+  openUiProgram,
+  splitOpenUiChunks,
+  type ChartContractReport,
+} from './charts.ts';
 import { localizeView } from './copy.ts';
 import { validateViewDescriptor } from './descriptor.ts';
 import { buildLayoutView, isLayoutView } from './layout.ts';
@@ -175,6 +182,13 @@ interface CachedRows {
 export interface ViewCompileResult {
   readonly view: ViewDescriptor;
   readonly numericProps: number;
+}
+
+export interface StreamCompileResult {
+  readonly adapter: string;
+  readonly program: string;
+  readonly chunks: readonly string[];
+  readonly events: readonly AgUiEvent[];
 }
 
 export interface ViewReadResult {
@@ -879,6 +893,30 @@ export class WorkbenchService {
     const view = this.#views.get(tenant)?.get(viewId);
     if (view === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${viewId} does not exist`);
     return { adapter, program: adaptView(view, adapter) };
+  }
+
+  /**
+   * Compile a stored view through a text presentation adapter into a bounded
+   * AG-UI event stream: run/step bounds with one multi-delta text message whose
+   * deltas reassemble the exact program in order.
+   */
+  compileStream(tenant: string, viewId: string, adapter: string): StreamCompileResult {
+    const view = this.#views.get(tenant)?.get(viewId);
+    if (view === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${viewId} does not exist`);
+    const program = adaptView(view, adapter);
+    if (typeof program !== 'string') {
+      throw new NovaError('E_ADAPTER_UNSUPPORTED', `adapter ${adapter} does not produce streamable text`, {
+        adapter,
+      });
+    }
+    const chunks = splitOpenUiChunks(program);
+    const stream = new AguiStream(`thread-${viewId}`, `run-compile-${viewId}`);
+    stream.start();
+    stream.step('compile');
+    stream.textParts(chunks);
+    stream.stepFinished('compile');
+    stream.finish();
+    return { adapter, program, chunks, events: stream.events };
   }
 
   transportCatalog(): TransportCatalog {

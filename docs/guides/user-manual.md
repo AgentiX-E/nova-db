@@ -570,6 +570,7 @@ when it is not supplied explicitly.
 | `POST /workbench/actions` | Dispatch a view action (`viewId`, `actionId`, optional object `payload`); returns the `CUSTOM` event, an optional `forwarded` target, its in-process `execution: {status, results}` when the target route is registered, and, when audit is enabled, the audit receipt |
 | `GET /workbench/adapters` | Report the `json` and `openui` presentation adapters |
 | `POST /workbench/compile` | Adapt a stored view (`viewId`, `adapter`) into a `root = Nl2Chart(...)` OpenUI Lang program or JSON descriptor |
+| `GET /workbench/compile/stream?viewId=&adapter=` | Stream a text adapter program (OpenUI Lang) as AG-UI SSE frames: `RUN_STARTED`, `STEP_STARTED compile`, `TEXT_MESSAGE_START`, one `TEXT_MESSAGE_CONTENT` delta per chunk (at most 24 characters, reassembling the exact program), `TEXT_MESSAGE_END`, `STEP_FINISHED`, `RUN_FINISHED` |
 | `GET /workbench/ui/manifest` | Browser launch manifest derived from the renderer registry (no kind branching; entries include `requiredPayload` and `acceptsMajors` for payload/major-aware selection) |
 | `GET /workbench/stream?viewId=` | Server-Sent Events stream of AG-UI protocol-1.0 events with `seq` starting at 1 (`TEXT_MESSAGE_CONTENT.delta`, `RUN_FINISHED.usage` as a `TokenUsage[]` array); with `follow=true`, `maxEvents` (1-100, default 10) and `timeoutMs` (1-120000, default 30000) it stays open as a tenant-scoped incremental subscription |
 | `GET /workbench/transports` | Negotiate a session transport (`accept`, `require`, `prefer`, `mode`) against the deployment catalog |
@@ -795,7 +796,18 @@ Implementation limits: this slice ships the `chart.board`, `workbench.table` and
 `workbench.layout` browser renderers and the `json` and `openui` adapters. The `openui`
 adapter emits a single `root = Nl2Chart(queryRef, alt[, title])` statement so an official
 OpenUI Lang parser resolves the chart as the root element; numbers never appear in the
-program and rows are read from the cached result set by `queryRef`. Views are
+program and rows are read from the cached result set by `queryRef`.
+`GET /workbench/compile/stream?viewId=...&adapter=openui` streams the same text program as
+AG-UI SSE deltas (deterministic 24-character slices under one message id, `x-workbench-adapter`
+header, `cache-control: no-store`), closing query keys to `viewId` and `adapter` (missing or
+empty values answer `422 E_VIEW_BAD_INPUT`, extra keys `400 E_VALIDATION_FAILED`, unknown
+views `404 E_VIEW_NOT_FOUND` and non-text adapters `409 E_ADAPTER_UNSUPPORTED`); a real
+headless Chromium host bundles the official `@openuidev/react-lang` `Renderer` with React,
+assembles those deltas while `isStreaming` is true and renders `Nl2Chart` from
+`GET /workbench/data/{queryRef}` rows. The reference page still uses its own manifest
+renderers without a React/OpenUI runtime, and `@openuidev/react-ui` prebuilt component
+libraries are not wired in because `Nl2Chart` is injected by the nl2charts host contract.
+Views are
 deleted with `DELETE /workbench/views/{viewId}` and cached result sets with
 `DELETE /workbench/data/{queryRef}`; deleting a view evicts its cached rows only when no
 remaining view (including a layout panel) still references that `queryRef`. Link buses,

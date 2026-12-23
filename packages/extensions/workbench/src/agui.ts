@@ -266,17 +266,40 @@ export class AguiStream {
   }
 
   text(content: string): readonly AgUiEvent[] {
-    this.#ensureOpen();
     if (typeof content !== 'string') throw new NovaError('E_BAD_DESCRIPTOR', 'text content must be a string');
+    return this.textParts([content]);
+  }
+
+  /**
+   * Emit one text message whose content is delivered as an ordered sequence of
+   * non-empty deltas. Signal order is START followed by one CONTENT delta per
+   * part and a single END, all sharing one message id.
+   */
+  textParts(parts: readonly string[]): readonly AgUiEvent[] {
+    this.#ensureOpen();
+    if (!Array.isArray(parts) || parts.length === 0) {
+      throw new NovaError('E_BAD_DESCRIPTOR', 'text parts must be a non-empty array');
+    }
+    for (const part of parts) {
+      if (typeof part !== 'string' || part.length === 0) {
+        throw new NovaError('E_BAD_DESCRIPTOR', 'every text part must be a non-empty string');
+      }
+    }
     this.#messageCounter += 1;
     const messageId = `msg-${this.#messageCounter}`;
+    const events: AgUiEvent[] = [];
     const start: AgUiEvent = { ...this.#base('TEXT_MESSAGE_START'), messageId };
     this.#events.push(start);
-    const delta: AgUiEvent = { ...this.#base('TEXT_MESSAGE_CONTENT'), messageId, delta: content };
-    this.#events.push(delta);
+    events.push(start);
+    for (const part of parts) {
+      const delta: AgUiEvent = { ...this.#base('TEXT_MESSAGE_CONTENT'), messageId, delta: part };
+      this.#events.push(delta);
+      events.push(delta);
+    }
     const end: AgUiEvent = { ...this.#base('TEXT_MESSAGE_END'), messageId };
     this.#events.push(end);
-    return [start, delta, end];
+    events.push(end);
+    return events;
   }
 
   custom(name: string, value: JsonValue): AgUiEvent {

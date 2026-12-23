@@ -485,8 +485,16 @@ incremental subscriptions are served by `GET /workbench/stream?follow=true`. The
 adapter emits a `root = Nl2Chart(...)` statement so the official OpenUI Lang parser resolves
 the chart as the root element (D-N9q); a real headless Chromium host loads
 `@openuidev/lang-core` through an import map, parses the compiled program and renders the
-`Nl2Chart` component from the cached result set, while framework component renderers such
-as `@openuidev/react-lang` remain outside the product runtime.
+`Nl2Chart` component from the cached result set. `GET /workbench/compile/stream` (D-N9s)
+delivers the same text adapter program incrementally as an AG-UI SSE stream: the program is
+sliced into deterministic chunks of at most 24 characters and emitted as one
+`TEXT_MESSAGE_CONTENT` delta per chunk between message bounds (`RUN_STARTED`,
+`STEP_STARTED compile`, `TEXT_MESSAGE_START`, deltas, `TEXT_MESSAGE_END`,
+`STEP_FINISHED`, `RUN_FINISHED`) so a host can assemble and render progressively; a real
+headless Chromium host bundles the official `@openuidev/react-lang` `Renderer` with React,
+feeds it streamed deltas while `isStreaming` is true and renders the injected `Nl2Chart`
+component from cached rows. `@openuidev/*` and React remain test-only devDependencies of
+the repository rather than product runtime dependencies.
 
 ### 3.8 AI extension provider plane
 

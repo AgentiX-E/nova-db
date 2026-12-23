@@ -1997,6 +1997,50 @@ document faces over committed ontology records, with an `ontology` startup block
   still rewritten whole on each persist (write amplification), and pair ablation against
   real external LLM endpoints remains open pending Runner credentials.
 
+## D-N9s corrections (Workbench streaming OpenUI program and React renderer)
+
+- **Gap.** D-N9q verified parsing and rendering through `@openuidev/lang-core`, but the
+  compiled OpenUI program was only available as one whole JSON string from
+  `POST /workbench/compile`, and no official framework component renderer consumed it.
+  The design calls for streaming generative-UI output whose host renders progressively as
+  deltas arrive.
+- **Implementation.** `packages/extensions/workbench/src/charts.ts` adds
+  `splitOpenUiChunks(program, chunkChars = 24)` with strict program and chunk-size
+  validation; `agui.ts` adds `AguiStream.textParts(parts)` emitting one
+  `TEXT_MESSAGE_START`, one `TEXT_MESSAGE_CONTENT` delta per non-empty part and one
+  `TEXT_MESSAGE_END` sharing one message id (`text(content)` now delegates to it); `service.ts`
+  adds `compileStream(tenant, viewId, adapter)` which rejects non-text adapters with
+  `E_ADAPTER_UNSUPPORTED`, slices the text program and wraps the deltas in `RUN_STARTED`,
+  `STEP_STARTED compile`, message events, `STEP_FINISHED` and `RUN_FINISHED`;
+  `gateway.ts` registers `GET /workbench/compile/stream` with closed query keys
+  (`viewId`, `adapter`), pre-header validation (`422 E_VIEW_BAD_INPUT`, `400
+  E_VALIDATION_FAILED`, `404 E_VIEW_NOT_FOUND`, `409 E_ADAPTER_UNSUPPORTED`) and an SSE
+  response (`x-workbench-adapter`, `cache-control: no-store`) that writes each frame on a
+  separate event-loop turn.
+- **Evidence.** `packages/extensions/workbench/test/openui-stream.test.ts` (5 tests) covers
+  chunk reassembly/bounds/invalid inputs and `textParts`/`text` event shapes and guards.
+  `packages/node/test/workbench-openui-stream.test.ts` (2 tests) exercises the real HTTP
+  stream (deterministic bytes, sequence numbers, message ids, error matrix and 405) and
+  bundles the official `@openuidev/react-lang@1.4.1` `Renderer` with `react@19.3.1` /
+  `react-dom@19.3.1` via `esbuild@0.28.2` into a real headless Chromium page that
+  assembles SSE deltas while `isStreaming` is true, renders the injected `Nl2Chart`
+  component from `GET /workbench/data/{queryRef}` rows, reports a final `Nl2Chart` parse
+  result and surfaces `E_VIEW_NOT_FOUND`. 656 real tests pass, 125/125 source files stay
+  at or above 95 percent in all four coverage dimensions with 106 at 100 percent, lint is
+  clean across 255 modules, the layout gate reports 11 documented packages with 0
+  deviations and the documentation gate passes. Cost is CNY 0.
+- **Dependency boundary.** `@openuidev/react-lang@1.4.1`, `react@19.3.1`,
+  `react-dom@19.3.1` and `esbuild@0.28.2` are root test-only devDependencies (esbuild
+  postinstall allowed for its binary; no product source imports `@openuidev/*`, `react`,
+  `react-dom` or `esbuild`); the Workbench runtime dependency set is unchanged.
+- **Honest remaining.** The Workbench reference page still uses its own manifest renderers
+  and does not ship an OpenUI React runtime; `@openuidev/react-ui` prebuilt component
+  libraries and its chat surface are not wired in because `Nl2Chart` comes from the
+  nl2charts host contract; chunking is fixed-slice rather than syntax-aware; there is no
+  resumable compile stream (`Last-Event-ID`), and live multi-process state sync, state
+  rewrite amplification, external-endpoint pair ablation and the remaining P1/extension
+  data-plane items stay open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

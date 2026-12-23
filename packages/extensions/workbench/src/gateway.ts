@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import type { TransportRequirements, WorkbenchConfig } from '@agentix-e/novadb-specs';
 import { NovaError } from './errors.ts';
 import { UI_ASSET_PATHS, UI_SECURITY_HEADERS, loadUiAsset } from './assets.ts';
+import { formatSseFrame } from './agui.ts';
 import { WorkbenchService, type WorkbenchActionExecutionRequest } from './service.ts';
 import { WORKBENCH_STATE_FILENAME } from './state.ts';
 import type { WorkbenchQueryEngine } from './support/engine.ts';
@@ -334,6 +335,38 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         results: workbench.compileView(ctx.tenant, ctx.body),
         applied: lsn(),
       }));
+
+      host.add('GET', '/workbench/compile/stream', (_params, ctx) => {
+        checkQueryKeys(ctx.url, new Set(['viewId', 'adapter']));
+        const viewId = ctx.url.searchParams.get('viewId');
+        if (viewId === null || viewId.length === 0) {
+          throw new NovaError('E_VIEW_BAD_INPUT', 'viewId query parameter is required');
+        }
+        const adapter = ctx.url.searchParams.get('adapter');
+        if (adapter === null || adapter.length === 0) {
+          throw new NovaError('E_VIEW_BAD_INPUT', 'adapter query parameter is required');
+        }
+        const compiled = workbench.compileStream(ctx.tenant, viewId, adapter);
+        return {
+          status: 200,
+          applied: lsn(),
+          results: null,
+          stream: async (res: WorkbenchStreamResponse) => {
+            res.writeHead(200, {
+              'content-type': 'text/event-stream; charset=utf-8',
+              'cache-control': 'no-store',
+              'x-workbench-adapter': compiled.adapter,
+            });
+            for (const event of compiled.events) {
+              res.write(formatSseFrame(event));
+              await new Promise<void>((resolve) => {
+                setImmediate(resolve);
+              });
+            }
+            res.end();
+          },
+        };
+      });
 
       host.add('POST', '/workbench/layouts', (_params, ctx) => {
         checkQueryKeys(ctx.url, NO_QUERY_KEYS);

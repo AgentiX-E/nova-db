@@ -449,6 +449,7 @@ curl -s 'http://127.0.0.1:8080/workbench/data/<queryRef>'
 curl -s 'http://127.0.0.1:8080/workbench/views/<viewId>?require=render.a11y'
 curl -s -X POST http://127.0.0.1:8080/workbench/compile \
   -H 'content-type: application/json' -d '{"viewId":"<viewId>","adapter":"openui"}'
+curl -s -N 'http://127.0.0.1:8080/workbench/compile/stream?viewId=<viewId>&adapter=openui'
 curl -s 'http://127.0.0.1:8080/workbench/stream?viewId=<viewId>'
 ```
 
