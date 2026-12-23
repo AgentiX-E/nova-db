@@ -104,6 +104,73 @@ test('new extension packages expose real HTTP routes when enabled', async () => 
       { traceId: 't', spanId: 's', name: 'GET /' },
     ]);
     assert.equal(traces.status, 200);
+
+    const remoteWriteHeaders = {
+      'content-type': 'application/x-protobuf',
+      'content-encoding': 'snappy',
+      'x-prometheus-remote-write-version': '0.1.0',
+    };
+    const remoteWriteBody = new Uint8Array(
+      Buffer.from(
+        '50f0410a4e0a1f0a085f5f6e616d655f5f1213687474705f72657175657374735f746f74616c0a0a0a036a6f621203617069' +
+          '0a0d0a066d6574686f6412034745541210090005012029401080d095ffbc31',
+        'hex',
+      ),
+    );
+    const remoteWrite = await fetch(`${enabled.base}/ingestion/prometheus/remote-write`, {
+      method: 'POST',
+      headers: remoteWriteHeaders,
+      body: remoteWriteBody,
+    });
+    assert.equal(remoteWrite.status, 204);
+    assert.ok(Number(remoteWrite.headers.get('x-nova-applied')) > 0);
+    assert.equal(remoteWrite.headers.get('x-prometheus-remote-write-version'), '0.1.0');
+    assert.equal(await remoteWrite.text(), '');
+    const remoteReplay = await fetch(`${enabled.base}/ingestion/prometheus/remote-write`, {
+      method: 'POST',
+      headers: remoteWriteHeaders,
+      body: remoteWriteBody,
+    });
+    assert.equal(remoteReplay.status, 204);
+    const prometheusTable = await call(enabled.base, 'GET', '/tables/obs_metrics/items');
+    const prometheusRows = (
+      prometheusTable.json?.['results'] as { rows: Array<{ value: Record<string, unknown> }> }
+    ).rows;
+    const written = prometheusRows
+      .map((row) => row.value)
+      .filter((row) => row['name'] === 'http_requests_total');
+    assert.equal(written.length, 1);
+    assert.equal(written[0]!['value'], 12.5);
+    assert.equal(written[0]!['timestamp'], '1700000000000000000');
+    assert.deepEqual(written[0]!['attributes'], { job: 'api', method: 'GET' });
+
+    const textWrite = await fetch(`${enabled.base}/ingestion/prometheus/text`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain; version=0.0.4' },
+      body: 'up 1 1700000000000\n',
+    });
+    assert.equal(textWrite.status, 200);
+    assert.deepEqual(((await textWrite.json()) as Record<string, unknown>)['results'], {
+      table: 'obs_metrics',
+      api: 'Metrics',
+      accepted: 1,
+    });
+
+    const mediaReject = await fetch(`${enabled.base}/ingestion/prometheus/remote-write`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-protobuf' },
+      body: remoteWriteBody,
+    });
+    assert.equal(mediaReject.status, 415);
+    assert.equal(((await mediaReject.json()) as Record<string, unknown>)['code'], 'E_MONITOR_UNSUPPORTED_MEDIA');
+    const malformedWrite = await fetch(`${enabled.base}/ingestion/prometheus/remote-write`, {
+      method: 'POST',
+      headers: remoteWriteHeaders,
+      body: new Uint8Array([0x04, 0x00]),
+    });
+    assert.equal(malformedWrite.status, 400);
+    assert.equal(((await malformedWrite.json()) as Record<string, unknown>)['code'], 'E_MONITOR_BAD_PROMETHEUS');
+
     const badIngest = await call(enabled.base, 'POST', '/ingestion/logs', [{ body: 1 }]);
     assert.equal(badIngest.status, 422);
     assert.equal(badIngest.json?.['code'], 'E_MONITOR_BAD_PAYLOAD');

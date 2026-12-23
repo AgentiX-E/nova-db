@@ -33,6 +33,7 @@ test('monitor capabilities and descriptor are closed and de-duplicated', () => {
     'monitor.ingest.otlp',
     'monitor.ingest.traces',
     'monitor.ingest.alarms',
+    'monitor.ingest.prometheus',
   ]);
   assert.equal(isMonitorCapability('monitor.ingest.logs'), true);
   assert.equal(isMonitorCapability('monitor.unknown'), false);
@@ -43,7 +44,7 @@ test('monitor capabilities and descriptor are closed and de-duplicated', () => {
   assert.throws(() => normalizeMonitorCapabilities(['monitor.bad']), NovaError);
   assert.equal(MONITOR_DESCRIPTOR.slot, 'monitor');
   assert.equal(MONITOR_DESCRIPTOR.healthCheck, 'PURE_PROBE');
-  assert.equal(MONITOR_DESCRIPTOR.capabilities.length, 5);
+  assert.equal(MONITOR_DESCRIPTOR.capabilities.length, 6);
   assert.equal(MONITOR_VIEWS.length, 6);
   assert.deepEqual(MONITOR_VIEWS.map((view) => view.name), [
     'obs_logs_sql',
@@ -73,6 +74,12 @@ test('monitor error catalogue keeps structured problem statuses', () => {
   const fallback = new NovaError('E_UNDECLARED', 'unknown code');
   assert.equal(fallback.status, 500);
   assert.equal(fallback.retryable, true);
+  assert.equal(isMonitorErrorCode('E_MONITOR_BAD_PROMETHEUS'), true);
+  assert.equal(isMonitorErrorCode('E_MONITOR_UNSUPPORTED_MEDIA'), true);
+  const protocol = new NovaError('E_MONITOR_BAD_PROMETHEUS').toProblem();
+  assert.equal(protocol.status, 400);
+  const media = new NovaError('E_MONITOR_UNSUPPORTED_MEDIA').toProblem();
+  assert.equal(media.status, 415);
 });
 
 test('adaptLogs maps OTLP resourceLogs and direct record arrays', () => {
@@ -223,7 +230,7 @@ test('adaptTraces maps spans and adaptAlarms validates alarm definitions', () =>
 test('monitor gateway registers five ingestion endpoints and forwards commits', () => {
   const gateway = createMonitorGateway();
   assert.equal(gateway.capability, 'monitor');
-  assert.equal(gateway.capabilities.length, 5);
+  assert.equal(gateway.capabilities.length, 6);
   assert.equal(gateway.views.length, 6);
   const routes = new Map<string, (params: Record<string, string>, ctx: MonitorHttpContext) => MonitorHttpReply>();
   const commits: Array<{ table: string; count: number; key: string | undefined }> = [];
@@ -234,7 +241,11 @@ test('monitor gateway registers five ingestion endpoints and forwards commits', 
     },
     commit(table, items, idempotencyKey) {
       commits.push({ table, count: items.length, key: idempotencyKey });
-      return { applied: 42, duplicate: commits.length === 5, committed: items.length };
+      return {
+        applied: 42,
+        duplicate: commits.length === 5 || idempotencyKey === 'dup',
+        committed: items.length,
+      };
     },
   };
   gateway.register(host);
@@ -244,6 +255,8 @@ test('monitor gateway registers five ingestion endpoints and forwards commits', 
     'POST /ingestion/otlp',
     'POST /ingestion/traces',
     'POST /ingestion/alarms',
+    'POST /ingestion/prometheus/remote-write',
+    'POST /ingestion/prometheus/text',
   ]);
 
   const ctx = (body: unknown): MonitorHttpContext => ({
@@ -279,4 +292,60 @@ test('monitor gateway registers five ingestion endpoints and forwards commits', 
     idempotencyKey: undefined,
   };
   assert.throws(() => routes.get('POST /ingestion/logs')!({}, badUrl), NovaError);
+
+  const prometheusHeaders = {
+    'content-encoding': 'snappy',
+    'content-type': 'application/x-protobuf',
+    'x-prometheus-remote-write-version': '0.1.0',
+  };
+  const remoteWriteCtx: MonitorHttpContext = {
+    tenant: 'acme',
+    principal: 'u:ada',
+    body: Buffer.from('00', 'hex'),
+    url: new URL('http://localhost/ingestion/prometheus/remote-write'),
+    idempotencyKey: 'prom-1',
+    headers: prometheusHeaders,
+  };
+  const emptyWrite = routes.get('POST /ingestion/prometheus/remote-write')!({}, remoteWriteCtx);
+  assert.equal(emptyWrite.status, 204);
+  assert.deepEqual(emptyWrite.results, { table: 'obs_metrics', api: 'Metrics', accepted: 0 });
+  assert.deepEqual(emptyWrite.headers, { 'x-prometheus-remote-write-version': '0.1.0' });
+  assert.equal(emptyWrite.duplicate, undefined);
+  assert.equal(commits.at(-1)!.key, 'prom-1');
+
+  const textCtx: MonitorHttpContext = {
+    tenant: 'acme',
+    principal: 'u:ada',
+    body: 'up 1 1700000000000\n',
+    url: new URL('http://localhost/ingestion/prometheus/text'),
+    idempotencyKey: undefined,
+    headers: { 'content-type': 'text/plain; version=0.0.4' },
+  };
+  const textReply = routes.get('POST /ingestion/prometheus/text')!({}, textCtx);
+  assert.equal(textReply.status, 200);
+  assert.deepEqual(textReply.results, { table: 'obs_metrics', api: 'Metrics', accepted: 1 });
+  assert.deepEqual(textReply.headers, {});
+
+  assert.throws(
+    () =>
+      routes.get('POST /ingestion/prometheus/remote-write')!(
+        {},
+        { ...remoteWriteCtx, headers: {}, url: new URL('http://localhost/ingestion/prometheus/remote-write') },
+      ),
+    NovaError,
+  );
+  assert.throws(
+    () =>
+      routes.get('POST /ingestion/prometheus/text')!(
+        {},
+        { ...textCtx, url: new URL('http://localhost/ingestion/prometheus/text?extra=1') },
+      ),
+    NovaError,
+  );
+  assert.throws(
+    () => routes.get('POST /ingestion/prometheus/text')!({}, { ...textCtx, headers: undefined }),
+    NovaError,
+  );
+  const duplicateText = routes.get('POST /ingestion/prometheus/text')!({}, { ...textCtx, idempotencyKey: 'dup' });
+  assert.equal(duplicateText.duplicate, true);
 });

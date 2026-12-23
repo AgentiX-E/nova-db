@@ -361,8 +361,17 @@ async function readBody(req: IncomingMessage, maxBytes: number): Promise<unknown
     chunks.push(buffer);
   }
   if (total === 0) return undefined;
-  const text = Buffer.concat(chunks).toString('utf8');
   const contentType = headerValue(req.headers['content-type']);
+  const mediaType = contentType === undefined ? '' : contentType.split(';')[0]!.trim().toLowerCase();
+  if (
+    mediaType === 'application/x-protobuf' ||
+    mediaType === 'application/openmetrics-text' ||
+    mediaType === 'text/plain' ||
+    mediaType === 'application/octet-stream'
+  ) {
+    return Buffer.concat(chunks);
+  }
+  const text = Buffer.concat(chunks).toString('utf8');
   if (contentType !== undefined && contentType.toLowerCase().startsWith('application/x-www-form-urlencoded')) {
     const form: Record<string, string> = {};
     for (const [key, value] of new URLSearchParams(text)) {

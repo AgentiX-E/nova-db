@@ -6,6 +6,7 @@ export const MONITOR_CAPABILITIES = [
   'monitor.ingest.otlp',
   'monitor.ingest.traces',
   'monitor.ingest.alarms',
+  'monitor.ingest.prometheus',
 ] as const;
 
 export type MonitorCapability = (typeof MONITOR_CAPABILITIES)[number];

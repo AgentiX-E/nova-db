@@ -6,6 +6,7 @@ import {
   adaptTraces,
   type MonitorBatch,
 } from './ingest.ts';
+import { adaptPrometheusRemoteWrite, adaptPrometheusText, type PrometheusHeaders } from './prometheus.ts';
 import { MONITOR_CAPABILITIES } from './register.ts';
 
 export interface MonitorHttpContext {
@@ -14,6 +15,7 @@ export interface MonitorHttpContext {
   readonly body: unknown;
   readonly url: URL;
   readonly idempotencyKey: string | undefined;
+  readonly headers?: PrometheusHeaders | undefined;
 }
 
 export interface MonitorHttpReply {
@@ -21,6 +23,7 @@ export interface MonitorHttpReply {
   readonly results: unknown;
   readonly applied: number;
   readonly duplicate?: boolean;
+  readonly headers?: Readonly<Record<string, string>> | undefined;
 }
 
 export interface MonitorCommitResult {
@@ -86,6 +89,33 @@ export function createMonitorGateway(): MonitorGateway {
       mount('/ingestion/otlp', adaptTraces);
       mount('/ingestion/traces', adaptTraces);
       mount('/ingestion/alarms', adaptAlarms);
+      const prometheus = (
+        path: string,
+        adapt: (body: unknown, headers: PrometheusHeaders) => MonitorBatch,
+        status: number,
+        replyHeaders: Readonly<Record<string, string>>,
+      ): void => {
+        host.add('POST', path, (params, ctx) => {
+          void params;
+          checkQueryKeys(ctx.url);
+          const batch = adapt(ctx.body, ctx.headers ?? {});
+          const result = host.commit(batch.table, batch.items, ctx.idempotencyKey, ctx);
+          return {
+            status,
+            results: { table: batch.table, api: batch.api, accepted: batch.items.length },
+            applied: result.applied,
+            ...(result.duplicate ? { duplicate: true } : {}),
+            headers: replyHeaders,
+          };
+        });
+      };
+      prometheus(
+        '/ingestion/prometheus/remote-write',
+        adaptPrometheusRemoteWrite,
+        204,
+        { 'x-prometheus-remote-write-version': '0.1.0' },
+      );
+      prometheus('/ingestion/prometheus/text', adaptPrometheusText, 200, {});
     },
   };
 }

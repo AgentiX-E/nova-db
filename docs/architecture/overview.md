@@ -663,15 +663,32 @@ Five dependency-free extension packages fill the frozen package layout and are i
 node HTTP composition root only when their capability switch is enabled:
 
 - **Monitor (`packages/extensions/monitor`, `@agentix-e/novadb-extension-monitor`).** Registers
-  five ingest routes (`POST /ingestion/logs`, `/ingestion/metrics`, `/ingestion/otlp`,
-  `/ingestion/traces`, `/ingestion/alarms`) that adapt nested OTLP-shaped payloads or plain
-  arrays into `MonitorBatch` items for `obs_logs`, `obs_metrics`, `obs_spans` and
-  `obs_alarms`, derive deterministic SHA-256 based item ids, reject unsupported query
-  parameters and malformed payloads with `422 E_MONITOR_BAD_PAYLOAD`, and commit through the
-  node host. The host creates the observation table on first use and forwards the batch to
-  `engine.batchWrite` with the request idempotency key and a content digest, so replays set
-  `duplicate` and surface `checks.idempotentDuplicate`. The package exports five capability
+  seven ingest routes: five OTLP-shaped ones (`POST /ingestion/logs`, `/ingestion/metrics`,
+  `/ingestion/otlp`, `/ingestion/traces`, `/ingestion/alarms`) that adapt nested payloads or
+  plain arrays into `MonitorBatch` items for `obs_logs`, `obs_metrics`, `obs_spans` and
+  `obs_alarms`, plus Prometheus protocol routes (`POST /ingestion/prometheus/remote-write`,
+  `POST /ingestion/prometheus/text`, D-N10a). `prometheus.ts` implements a pure TypeScript
+  raw Snappy block decoder (literal tags and copy tags 1/2/4, overlapping copies, 16 MiB
+  declared-length cap, framed Snappy rejected), a protobuf `prometheus.WriteRequest` decoder
+  (`TimeSeries`/`Label`/`Sample`, unknown fields skipped, negative int64 timestamps rejected)
+  and a Prometheus text/OpenMetrics parser (label escapes, optional millisecond timestamps,
+  comments, `# EOF` terminal and required for OpenMetrics). Both Prometheus paths canonicalise
+  labels so equal points produce one deterministic `obs_metrics:` id, skip non-finite samples
+  (including stale NaN markers) without rejecting the batch, and enforce media headers:
+  remote-write requires `Content-Encoding: snappy`, `Content-Type: application/x-protobuf` and
+  `X-Prometheus-Remote-Write-Version: 0.1.0`, answers `204` with the version header, and maps
+  malformed payloads to `400 E_MONITOR_BAD_PROMETHEUS` and unsupported headers to `415
+  E_MONITOR_UNSUPPORTED_MEDIA`; the text route accepts `text/plain` or
+  `application/openmetrics-text`. The node HTTP reader returns raw buffers for protobuf and
+  text media types, and extension error codes are registered in the node catalogue so their
+  status survives the package boundary. All routes derive deterministic SHA-256 item ids,
+  reject unsupported query parameters, create the observation table on first use and commit
+  through `engine.batchWrite` with the request idempotency key and content digest, so replays
+  set `duplicate` and surface `checks.idempotentDuplicate`. The package exports six capability
   bits, six read view names for the observation tables and a pure-probe health descriptor.
+  Honest limits: Remote-Write 1.0 only (no 2.0 or framed Snappy), no PromQL query endpoint or
+  TSBS throughput numbers, classic metric/label regexes, and one JSON row per sample in
+  `obs_metrics`.
 - **AWS (`packages/extensions/aws`, `@agentix-e/novadb-extension-aws`).** Exposes
   `GET`/`POST /admin/aws/credentials` over a closed provider chain (`default`, `env`, `ini`,
   `instance-metadata`, `token-file`) with expiry bounds, refuses embedded access keys or
