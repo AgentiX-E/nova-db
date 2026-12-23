@@ -31,6 +31,7 @@ import {
 } from '../service/federation.ts';
 import { createMqsAuthzPrimitives } from '../mqs-authz.ts';
 import { Router } from './router.ts';
+import { executeControlPlaneRoute, resolveControlPlaneRoute } from './control-plane.ts';
 import {
   createWorkbenchGateway,
   type WorkbenchAssetLoader,
@@ -632,6 +633,29 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       },
       addStaticAsset(pathname, load) {
         staticAssets.set(pathname, load);
+      },
+      async invoke(invocation) {
+        const url = new URL(invocation.pathname, 'http://workbench-action.invalid');
+        const matched = resolveControlPlaneRoute(router, invocation.method, url.pathname, (failure) => {
+          throw new NovaError(
+            'E_ACTION_TARGET_UNAVAILABLE',
+            `control-plane target ${failure.endpoint} is not registered`,
+            { endpoint: failure.endpoint, method: failure.method },
+          );
+        });
+        const ctx: RequestContext = {
+          method: invocation.method,
+          pathname: url.pathname,
+          url,
+          headers: invocation.headers,
+          tenant: invocation.tenant,
+          principal: invocation.principal,
+          body: invocation.body,
+          idempotencyKey: undefined,
+          remoteAddress: undefined,
+          secure: false,
+        };
+        return executeControlPlaneRoute(matched, ctx);
       },
     });
   }

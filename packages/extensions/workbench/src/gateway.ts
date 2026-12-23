@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import type { TransportRequirements, WorkbenchConfig } from '@agentix-e/novadb-specs';
 import { NovaError } from './errors.ts';
 import { UI_ASSET_PATHS, UI_SECURITY_HEADERS, loadUiAsset } from './assets.ts';
-import { WorkbenchService } from './service.ts';
+import { WorkbenchService, type WorkbenchActionExecutionRequest } from './service.ts';
 import { WORKBENCH_STATE_FILENAME } from './state.ts';
 import type { WorkbenchQueryEngine } from './support/engine.ts';
 import { parseDataSortQuery } from './sort.ts';
@@ -55,6 +55,23 @@ export type WorkbenchAssetLoader = () => {
   readonly headers: Readonly<Record<string, string>>;
 } | null;
 
+/** Internal control-plane invocation issued for a forwarded view action. */
+export interface WorkbenchControlInvocation {
+  readonly method: string;
+  readonly pathname: string;
+  readonly tenant: string;
+  readonly principal: string;
+  readonly roles: readonly string[];
+  readonly headers: IncomingMessage['headers'];
+  readonly body: unknown;
+}
+
+/** Envelope returned by an executed control-plane target. */
+export interface WorkbenchControlReply {
+  readonly status: number;
+  readonly results?: unknown;
+}
+
 /** Host services the Workbench extension needs from the composition root. */
 export interface WorkbenchGatewayHost {
   add(
@@ -68,6 +85,7 @@ export interface WorkbenchGatewayHost {
   addStaticAsset(pathname: string, load: WorkbenchAssetLoader): void;
   readonly engine: WorkbenchQueryEngine;
   lsn(): number;
+  invoke?(invocation: WorkbenchControlInvocation): WorkbenchControlReply | Promise<WorkbenchControlReply>;
 }
 
 export interface WorkbenchGatewayOptions {
@@ -149,6 +167,26 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         copy: options.workbench.copy,
         statePath: join(options.dataDir, WORKBENCH_STATE_FILENAME),
         persistenceEnabled: options.workbench.persistence.enabled,
+        ...(host.invoke === undefined
+          ? {}
+          : {
+              controlPlane: {
+                execute(request: WorkbenchActionExecutionRequest): Promise<WorkbenchControlReply> {
+                  const invocation = host.invoke!;
+                  return Promise.resolve(
+                    invocation({
+                      method: request.target.method,
+                      pathname: request.target.endpoint,
+                      tenant: request.tenant,
+                      principal: request.principal,
+                      roles: request.roles,
+                      headers: request.headers as IncomingMessage['headers'],
+                      body: request.payload,
+                    }),
+                  );
+                },
+              },
+            }),
       });
       service = workbench;
       const lsn = (): number => host.lsn();
@@ -315,11 +353,14 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         };
       });
 
-      host.add('POST', '/workbench/actions', (_params, ctx) => {
+      host.add('POST', '/workbench/actions', async (_params, ctx) => {
         checkQueryKeys(ctx.url, NO_QUERY_KEYS);
         return {
           status: 200,
-          results: workbench.dispatchAction(ctx.tenant, ctx.body, parseRolesHeader(ctx.headers)),
+          results: await workbench.executeAction(ctx.tenant, ctx.body, parseRolesHeader(ctx.headers), {
+            principal: ctx.principal,
+            headers: ctx.headers,
+          }),
           applied: lsn(),
         };
       });

@@ -10,6 +10,7 @@ const CATALOG: Readonly<Record<string, ErrorSpec>> = {
   E_ACL_BAD_SHAPE: { status: 409, title: 'ACL shape is malformed', retryable: false },
   E_ACL_UNKNOWN_FIELD: { status: 409, title: 'ACL references a field absent from the payload', retryable: false },
   E_ACTION_FORWARDING_DISABLED: { status: 403, title: 'View action forwarding is disabled', retryable: false },
+  E_ACTION_TARGET_UNAVAILABLE: { status: 404, title: 'View action control-plane target is not registered', retryable: false },
   E_ADAPTER_UNSUPPORTED: { status: 409, title: 'Presentation adapter does not support this view', retryable: false },
   E_AUDIT_CHAIN_BROKEN: { status: 409, title: 'Session audit chain is broken', retryable: false },
   E_AUDIT_UNKNOWN_OP: { status: 409, title: 'Replay has no handler for this audit op', retryable: false },

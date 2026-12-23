@@ -1619,6 +1619,62 @@ document faces over committed ontology records, with an `ontology` startup block
   per view), there is no multi-process subscriber merge, and real OpenUI host rendering
   end-to-end and real control-plane action execution remain open.
 
+## D-N9j corrections (Workbench control-plane action execution)
+
+- **Modules.** `packages/specs/src/core/workbench.ts` (`ActionExecutionResult`,
+  `ActionDispatchResult.execution`, exported from the package index);
+  `packages/extensions/workbench/src/{actions.ts,service.ts,gateway.ts,errors.ts}`;
+  `packages/node/src/{errors.ts,http/control-plane.ts,http/server.ts}`; new tests
+  `packages/node/test/workbench-action-execute.test.ts` and
+  `packages/node/test/control-plane.test.ts`; updated
+  `packages/node/test/workbench-control-http.test.ts`.
+- **Behavior.** `forwardRequest` derives the whitelisted target and returns its request body
+  with the path-addressing field (`candidateId`/`model`) removed. The gateway registers a
+  `controlPlane` port on `WorkbenchService` when the host exposes `invoke`;
+  `executeAction` calls the port and records one `action.dispatch` audit entry after the
+  call succeeds (the recorded digest stays `{accepted, actionId}` so replay stays
+  deterministic), while `dispatchAction` retains the planning-only synchronous contract.
+  `POST /workbench/actions` answers `200` with `forwarded` and `execution: {status,
+  results}` (results omitted when the target returns none). The node host implements
+  `invoke` through `resolveControlPlaneRoute` and `executeControlPlaneRoute`, which reuse
+  the host router, build a request context from the caller's tenant/principal/headers and
+  answer `404 E_ACTION_TARGET_UNAVAILABLE` when the path is unregistered or the method does
+  not match. Consequently `rebind` really executes `/ontology/grounding/{model}/rebind`
+  (rebound locations persist and are visible on `GET /ontology/grounding/{model}`);
+  `approve`/`reject`/`edit` refuse with `E_ACTION_TARGET_UNAVAILABLE` because the candidate
+  review target is not registered, and control-plane validation errors
+  (`E_NOT_FOUND`, `E_ONTOLOGY_BAD_QUERY`) propagate as problem+json. Refused or failed
+  actions write no accepted audit entry.
+- **Defects corrected during the iteration.** The first execution attempt forwarded the raw
+  action payload including `model` to the control-plane handler, which rejected the unknown
+  body field with `400`; `forwardRequest` now strips addressing fields. Branch coverage in
+  `gateway.ts` and `node/http/server.ts` dropped below 100 percent because the
+  `headers ?? {}` fallback and the `'allowed' in matched` route guard were unreachable;
+  the fallback moved into `WorkbenchActionExecutionRequest` (headers are always present)
+  and the router guard was extracted to `node/http/control-plane.ts` with dedicated unit
+  tests.
+- **Evidence.** `workbench-action-execute.test.ts` (2 tests: `forwardRequest` matrix and
+  `executeAction` with an injected port covering success, headers/principal propagation,
+  no-target actions, control-plane failure propagation, missing/unknown actions, a
+  results-less reply, a configured-but-absent control plane, and
+  `E_ACTION_FORWARDING_DISABLED`), `control-plane.test.ts` (2 tests: route resolution for
+  matched, mismatched-method and missing paths; handler awaiting and results omission),
+  and the rewritten HTTP test (approve -> 404 `E_ACTION_TARGET_UNAVAILABLE` with no audit
+  entry, rebind executing the real grounding route and persisting the rebound location,
+  a payload without `model` skipping execution, missing model -> 404, empty `prefixMap`
+  -> 422, drilldown without a target, audit counts and replay, parameter validation).
+  Verified by 595 real tests, 118 source files at or above 95 percent in all four
+  dimensions (99 at 100 percent; workbench `service.ts`/`gateway.ts` and
+  `node/http/control-plane.ts` at 100 percent), lint clean across 238 modules, the layout
+  gate (11 documented packages, 0 known deviations) and the documentation gate. Cost is
+  CNY 0.
+- **Honest gaps.** The ontology candidate review control-plane route is not implemented,
+  so `approve`/`reject`/`edit` fail closed rather than executing; internal control-plane
+  invocations reuse the caller's tenant-scoped tables without re-running
+  `dataPlaneOperation` authorization (none of the current whitelisted targets are mapped to
+  a data-plane operation); real OpenUI host rendering and multi-process state merging
+  remain open.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -1679,10 +1735,11 @@ document faces over committed ontology records, with an `ontology` startup block
    Workbench reference page embedded AG-UI stream client by D-N9d, Workbench view
    deletion, cache eviction and cross-process state file locking by D-N9e, and Workbench
    transcript export with bounded stream reconnection by D-N9f, table column widths with
-   server-side sorting by D-N9g, benchmark provider retry hardening by D-N9h and long-lived
-   incremental subscriptions by D-N9i (WAL integration/CDC, transactions, consumer groups,
-   snappy/lz4, service-supplied condition keys, multi-process state merging and real OpenUI
-   host rendering remain open).
+   server-side sorting by D-N9g, benchmark provider retry hardening by D-N9h, long-lived
+   incremental subscriptions by D-N9i and Workbench control-plane action execution by D-N9j
+   (WAL integration/CDC, transactions, consumer groups, snappy/lz4, service-supplied
+   condition keys, multi-process state merging, the ontology candidate review control plane
+   and real OpenUI host rendering remain open).
 
 ## Rules for future iterations
 

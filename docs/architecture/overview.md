@@ -432,8 +432,11 @@ parameters (`field`, `cursor`, `limit`) that slice one payload array without reo
 report next-cursor metadata, and a `locale` that resolves through configured copy catalogues
 with counted untranslated slots and direction metadata, leaving payload and ACL untouched.
 View actions dispatch as a single `CUSTOM` event and, for whitelisted ontology actions,
-report a control-plane forwarding target without executing it; dispatches join the same
-hash-chained audit log with the action id recorded as the entry subject. Third-party
+execute the forwarding target in-process through the host router (path-addressing fields
+removed from the body) and return its reply as `execution`; unregistered targets fail
+closed with `404 E_ACTION_TARGET_UNAVAILABLE`, so a refused action leaves no accepted audit
+entry. Successful dispatches join the same hash-chained audit log with the action id
+recorded as the entry subject. Third-party
 renderers are registered and removed at runtime only when the deployment enables the opt-in
 switch, and contract majors are bounded by configuration. The browser asset surface is a
 registry-derived manifest plus static modules under `/workbench/ui/` delivered with a strict
@@ -469,8 +472,8 @@ an Export transcript button. Views and cached result sets can be deleted through
 evicts cached rows only when no remaining view or layout panel still references that `queryRef`,
 and whole-file state writes are serialized across processes by an exclusive lock file with
 stale-lock reclamation. Long-lived incremental subscriptions are served by
-`GET /workbench/stream?follow=true`; a real OpenUI host rendering end-to-end, real
-control-plane action execution and multi-process state merging remain open.
+`GET /workbench/stream?follow=true`; a real OpenUI host rendering end-to-end and
+multi-process state merging remain open.
 
 ### 3.8 AI extension provider plane
 

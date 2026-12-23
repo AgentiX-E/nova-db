@@ -1,5 +1,6 @@
 import type {
   ActionDispatchResult,
+  ActionExecutionResult,
   AgUiEvent,
   CopyReport,
   DataSort,
@@ -27,7 +28,13 @@ import type {
 import { isPlainObject } from './support/primitives.ts';
 import { NovaError } from './errors.ts';
 import type { WorkbenchQueryEngine } from './support/engine.ts';
-import { buildActionEvent, forwardTarget, parseActionRequest } from './actions.ts';
+import {
+  buildActionEvent,
+  forwardRequest,
+  parseActionRequest,
+  type ActionTarget,
+  type ParsedActionRequest,
+} from './actions.ts';
 import { AguiStream, formatSseFrame, formatSseStream, formatTranscriptText } from './agui.ts';
 import { WorkbenchAuditLog, replayAudit, type AuditAppendInput } from './audit.ts';
 import { DENIED_CHART_INPUT_KEYS, chartContract, compileChartBoard, openUiProgram, type ChartContractReport } from './charts.ts';
@@ -83,6 +90,28 @@ export interface WorkbenchServiceOptions {
   readonly copy?: WorkbenchCopyConfig;
   readonly statePath?: string;
   readonly persistenceEnabled?: boolean;
+  readonly controlPlane?: WorkbenchControlPlane;
+}
+
+/** Candidate execution context carried from the HTTP request into a control-plane call. */
+export interface ActionExecutionContext {
+  readonly principal?: string;
+  readonly headers?: Readonly<Record<string, string | string[] | undefined>>;
+}
+
+/** Control-plane target executed for a whitelisted view action. */
+export interface WorkbenchActionExecutionRequest {
+  readonly tenant: string;
+  readonly principal: string;
+  readonly roles: readonly string[];
+  readonly target: ActionTarget;
+  readonly payload: JsonValue;
+  readonly headers: Readonly<Record<string, string | string[] | undefined>>;
+}
+
+/** Port that executes a view action's forwarded control-plane target. */
+export interface WorkbenchControlPlane {
+  execute(request: WorkbenchActionExecutionRequest): ActionExecutionResult | Promise<ActionExecutionResult>;
 }
 
 /** Per-request exit options for reading one view. */
@@ -331,6 +360,7 @@ export class WorkbenchService {
   readonly #allowThirdParty: boolean;
   readonly #rendererDefaultPriority: number;
   readonly #actionForwarding: boolean;
+  readonly #controlPlane: WorkbenchControlPlane | undefined;
   readonly #copy: WorkbenchCopyConfig;
   readonly #links = new Map<string, LinkBus>();
   readonly #audits = new Map<string, WorkbenchAuditLog>();
@@ -353,6 +383,7 @@ export class WorkbenchService {
     this.#allowThirdParty = options.allowThirdPartyRenderers === true;
     this.#rendererDefaultPriority = options.rendererDefaultPriority ?? 100;
     this.#actionForwarding = options.actionForwarding !== false;
+    this.#controlPlane = options.controlPlane;
     this.#copy = options.copy ?? DEFAULT_COPY_CONFIG;
     this.#stateStore =
       options.statePath === undefined
@@ -677,6 +708,51 @@ export class WorkbenchService {
     if (!this.#actionForwarding) {
       throw new NovaError('E_ACTION_FORWARDING_DISABLED', 'view action forwarding is disabled');
     }
+    const { request, event, forwarded } = this.#planAction(tenant, body);
+    return this.#recordDispatch(tenant, request, event, forwarded, roles, undefined);
+  }
+
+  /**
+   * Dispatch a view action and, when a control plane is wired and the action
+   * has a whitelisted forwarding target, execute that target before recording
+   * the audit entry. A target whose control-plane route is not registered
+   * fails closed with `E_ACTION_TARGET_UNAVAILABLE` and writes no accepted
+   * audit entry.
+   */
+  async executeAction(
+    tenant: string,
+    body: unknown,
+    roles: readonly string[] = [],
+    context: ActionExecutionContext = {},
+  ): Promise<ActionDispatchResult> {
+    if (!this.#actionForwarding) {
+      throw new NovaError('E_ACTION_FORWARDING_DISABLED', 'view action forwarding is disabled');
+    }
+    const { request, event, forwarded, forwardBody } = this.#planAction(tenant, body);
+    const controlPlane = this.#controlPlane;
+    if (forwarded === undefined || controlPlane === undefined) {
+      return this.#recordDispatch(tenant, request, event, forwarded, roles, undefined);
+    }
+    const execution = await controlPlane.execute({
+      tenant,
+      principal: context.principal ?? '',
+      roles,
+      target: forwarded,
+      payload: forwardBody,
+      headers: context.headers ?? {},
+    });
+    return this.#recordDispatch(tenant, request, event, forwarded, roles, execution);
+  }
+
+  #planAction(
+    tenant: string,
+    body: unknown,
+  ): {
+    readonly request: ParsedActionRequest;
+    readonly event: ReturnType<typeof buildActionEvent>;
+    readonly forwarded: ActionTarget | undefined;
+    readonly forwardBody: JsonValue;
+  } {
     const request = parseActionRequest(body);
     const view = this.#views.get(tenant)?.get(request.viewId);
     const action = view?.actions?.find((entry) => entry.id === request.actionId);
@@ -687,8 +763,23 @@ export class WorkbenchService {
         { viewId: request.viewId, actionId: request.actionId },
       );
     }
-    const event = buildActionEvent(request.viewId, request.actionId, request.payload);
-    const forwarded = forwardTarget(request.actionId, request.payload);
+    const forward = forwardRequest(request.actionId, request.payload);
+    return {
+      request,
+      event: buildActionEvent(request.viewId, request.actionId, request.payload),
+      forwarded: forward?.target,
+      forwardBody: forward?.body ?? {},
+    };
+  }
+
+  #recordDispatch(
+    tenant: string,
+    request: ParsedActionRequest,
+    event: ReturnType<typeof buildActionEvent>,
+    forwarded: ActionTarget | undefined,
+    roles: readonly string[],
+    execution: ActionExecutionResult | undefined,
+  ): ActionDispatchResult {
     const entry = this.#appendAudit(tenant, {
       op: 'action.dispatch',
       target: request.viewId,
@@ -700,6 +791,14 @@ export class WorkbenchService {
       accepted: true,
       event,
       ...(forwarded === undefined ? {} : { forwarded }),
+      ...(execution === undefined
+        ? {}
+        : {
+            execution: {
+              status: execution.status,
+              ...(execution.results === undefined ? {} : { results: execution.results }),
+            },
+          }),
       ...(entry === undefined ? {} : { audit: { seq: entry.seq, head: entry.hash } }),
     };
   }

@@ -43,11 +43,14 @@ export function buildActionEvent(viewId: string, actionId: string, payload: Json
   return { type: 'CUSTOM', name: 'workbench.action', value: { viewId, actionId, payload } };
 }
 
+/** Control-plane endpoint a whitelisted view action forwards to. */
+export interface ActionTarget {
+  readonly endpoint: string;
+  readonly method: 'POST';
+}
+
 /** Derive the control-plane endpoint for the whitelisted ontology actions, when identifiable. */
-export function forwardTarget(
-  actionId: string,
-  payload: JsonValue,
-): { readonly endpoint: string; readonly method: 'POST' } | undefined {
+export function forwardTarget(actionId: string, payload: JsonValue): ActionTarget | undefined {
   if (ONTOLOGY_REVIEW_ACTIONS.includes(actionId)) {
     const candidateId = isPlainObject(payload) ? payload.candidateId : undefined;
     if (typeof candidateId !== 'string' || candidateId.length === 0) return undefined;
@@ -65,4 +68,27 @@ export function forwardTarget(
     };
   }
   return undefined;
+}
+
+/** Forwarded control-plane target plus the request body with addressing fields removed. */
+export interface ForwardRequest {
+  readonly target: ActionTarget;
+  readonly body: JsonValue;
+}
+
+/**
+ * Derive the control-plane target and its request body for a whitelisted view
+ * action. Addressing fields consumed by the path (`candidateId`, `model`) are
+ * removed from the body so the target handler receives only its payload.
+ */
+export function forwardRequest(actionId: string, payload: JsonValue): ForwardRequest | undefined {
+  const target = forwardTarget(actionId, payload);
+  if (target === undefined) return undefined;
+  const addressing = ONTOLOGY_REVIEW_ACTIONS.includes(actionId) ? 'candidateId' : 'model';
+  const source = isPlainObject(payload) ? (payload as Record<string, JsonValue>) : {};
+  const body: Record<string, JsonValue> = {};
+  for (const key of Object.keys(source)) {
+    if (key !== addressing) body[key] = source[key]!;
+  }
+  return { target, body };
 }

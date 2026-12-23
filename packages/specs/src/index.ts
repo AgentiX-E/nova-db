@@ -161,6 +161,7 @@ export type {
 export type {
   ActionDispatchEvent,
   ActionDispatchResult,
+  ActionExecutionResult,
   AgUiEvent,
   AgUiTokenUsage,
   CopyReport,

@@ -329,10 +329,17 @@ export interface ActionDispatchEvent {
   readonly value: JsonValue;
 }
 
-/** Outcome of `POST /workbench/actions`: one event, optional control-plane target and audit head. */
+/** Result of executing a forwarded control-plane target for a view action. */
+export interface ActionExecutionResult {
+  readonly status: number;
+  readonly results?: unknown;
+}
+
+/** Outcome of `POST /workbench/actions`: one event, optional control-plane target, execution and audit head. */
 export interface ActionDispatchResult {
   readonly accepted: true;
   readonly event: ActionDispatchEvent;
   readonly forwarded?: { readonly endpoint: string; readonly method: 'POST' };
+  readonly execution?: ActionExecutionResult;
   readonly audit?: { readonly seq: number; readonly head: string };
 }

@@ -499,8 +499,9 @@ curl -s http://127.0.0.1:8080/workbench/layouts/<layoutId>
 
 View actions are dispatched with `POST /workbench/actions`; the response carries a
 `CUSTOM workbench.action` event and, for `approve`/`reject`/`edit` (with `candidateId`)
-or `rebind` (with `model`), a `forwarded` control-plane target that is reported, not
-called, by this endpoint. With `workbench.allowThirdPartyRenderers: true`,
+or `rebind` (with `model`), a `forwarded` control-plane target that the endpoint executes
+in-process and returns as `execution: {status, results}` (unregistered targets answer
+`404 E_ACTION_TARGET_UNAVAILABLE`; `rebind` really rewrites the stored grounding model). With `workbench.allowThirdPartyRenderers: true`,
 `POST /workbench/renderers` registers a custom renderer and
 `DELETE /workbench/renderers/<name>?force=true` removes it; the reference page at
 `/workbench/ui/` renders any stored view id through `GET /workbench/views/{viewId}`

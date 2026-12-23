@@ -191,6 +191,7 @@ Errors use `application/problem+json`:
 | `E_WORKBENCH_STATE_PERSIST_FAILED` | 500 | Persisted workbench session state could not be written atomically; in-memory state is retained and the error is retryable |
 | `E_UI_UNKNOWN_ACTION` | 409 | The addressed view has no action with that id |
 | `E_ACTION_FORWARDING_DISABLED` | 403 | View action dispatch is disabled by `workbench.actionForwarding` |
+| `E_ACTION_TARGET_UNAVAILABLE` | 404 | A whitelisted view action's control-plane target route is not registered (or rejects the method); no accepted audit entry is written |
 | `E_LAYOUT_EMPTY` | 409 | A layout body declares no panels |
 | `E_LAYOUT_NESTED` | 409 | A layout panel names another layout view |
 | `E_LAYOUT_BAD_PANEL` | 409 | A layout panel is malformed (unknown key, bad viewId, region or weight) |
@@ -558,7 +559,7 @@ when it is not supplied explicitly.
 | `GET /workbench/views/{viewId}` | Read one view after ACL redaction, optional window pagination, optional locale copy and renderer negotiation |
 | `POST /workbench/layouts` | Compose existing views into a `workbench.layout` descriptor (`201`, `{viewId, kind, payload, contract}`) |
 | `GET /workbench/layouts/{layoutId}` | Read a layout with recursive panel ACL redaction and the ACL removed (`409 E_NOT_A_LAYOUT` for non-layouts) |
-| `POST /workbench/actions` | Dispatch a view action (`viewId`, `actionId`, optional object `payload`); returns the `CUSTOM` event, an optional `forwarded` target and, when audit is enabled, the audit receipt |
+| `POST /workbench/actions` | Dispatch a view action (`viewId`, `actionId`, optional object `payload`); returns the `CUSTOM` event, an optional `forwarded` target, its in-process `execution: {status, results}` when the target route is registered, and, when audit is enabled, the audit receipt |
 | `GET /workbench/adapters` | Report the `json` and `openui` presentation adapters |
 | `POST /workbench/compile` | Adapt a stored view (`viewId`, `adapter`) into an OpenUI program or JSON descriptor |
 | `GET /workbench/ui/manifest` | Browser launch manifest derived from the renderer registry (no kind branching; entries include `requiredPayload` and `acceptsMajors` for payload/major-aware selection) |
@@ -699,14 +700,20 @@ reads recurses into each panel and reports nested fields and removed rows; row s
 only filters the outer layout's own `rows` field. `POST /workbench/actions` accepts the
 closed body `{viewId, actionId, payload?}` (payload defaults to `{}`), requires the action
 to exist on the stored view (`E_UI_UNKNOWN_ACTION`), returns the single
-`{type: "CUSTOM", name: "workbench.action", value: {viewId, actionId, payload}}` event,
-and reports a `forwarded: {endpoint, method}` control-plane target for `approve`,
-`reject`, `edit` (with a string `candidateId`) and `rebind` (with a string `model`) without
-executing that call itself. When audit is enabled the dispatch appends an
-`action.dispatch` entry whose `subject` is the action id and whose receipt
-`{seq, head}` accompanies the result; replay recomputes it and answers `E_VIEW_NOT_FOUND`
-if the view or action disappeared, while an audit entry with no replay handler fails with
-`E_AUDIT_UNKNOWN_OP`. `DELETE /workbench/renderers/{name}` removes a registered renderer
+`{type: "CUSTOM", name: "workbench.action", value: {viewId, actionId, payload}}` event.
+For `approve`, `reject`, `edit` (with a string `candidateId`) and `rebind` (with a string
+`model`) it derives a `forwarded: {endpoint, method}` control-plane target, removes the
+path-addressing field from the payload and executes the target in-process through the host
+router with the caller's tenant, principal and authorization headers, returning the
+target's reply as `execution: {status, results}`. `/ontology/grounding/{model}/rebind`
+therefore really persists the rebound model; `approve`/`reject`/`edit` refuse with
+`404 E_ACTION_TARGET_UNAVAILABLE` because the candidate review route is not registered,
+and target failures (`404 E_NOT_FOUND`, `422 E_ONTOLOGY_BAD_QUERY`, ...) propagate as
+problem+json. A refused or failed action writes no accepted audit entry. When audit is
+enabled the successful dispatch appends an `action.dispatch` entry whose `subject` is the
+action id and whose receipt `{seq, head}` accompanies the result; replay recomputes it and
+answers `E_VIEW_NOT_FOUND` if the view or action disappeared, while an audit entry with no
+replay handler fails with `E_AUDIT_UNKNOWN_OP`. `DELETE /workbench/renderers/{name}` removes a registered renderer
 and echoes `{removed, kinds, acceptsMajors, builtin}`; built-ins need `force=true`.
 
 `GET /workbench/ui/` serves the reference browser page with a strict

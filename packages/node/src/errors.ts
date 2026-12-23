@@ -132,6 +132,7 @@ export type NovaErrorCode =
   | 'E_REPLAY_DIVERGED'
   | 'E_UI_UNKNOWN_ACTION'
   | 'E_ACTION_FORWARDING_DISABLED'
+  | 'E_ACTION_TARGET_UNAVAILABLE'
   | 'E_LAYOUT_EMPTY'
   | 'E_LAYOUT_NESTED'
   | 'E_LAYOUT_BAD_PANEL'
@@ -452,6 +453,7 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_REPLAY_DIVERGED: { status: 409, title: 'Replay result digest diverged from the audit log', retryable: false },
   E_UI_UNKNOWN_ACTION: { status: 409, title: 'View has no such action', retryable: false },
   E_ACTION_FORWARDING_DISABLED: { status: 403, title: 'View action forwarding is disabled', retryable: false },
+  E_ACTION_TARGET_UNAVAILABLE: { status: 404, title: 'View action control-plane target is not registered', retryable: false },
   E_LAYOUT_EMPTY: { status: 409, title: 'Layout has no panels', retryable: false },
   E_LAYOUT_NESTED: { status: 409, title: 'Layouts cannot nest layouts', retryable: false },
   E_LAYOUT_BAD_PANEL: { status: 409, title: 'Layout panel is malformed', retryable: false },

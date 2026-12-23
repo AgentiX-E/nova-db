@@ -42,6 +42,42 @@ const CONTROL_WORKBENCH = {
   },
 };
 
+function actionGroundingModel(name: string): Record<string, unknown> {
+  return {
+    name,
+    sourceId: 'site-a',
+    tables: [
+      {
+        name: 'customers',
+        location: 'file:///site-a/customers.csv',
+        primaryKey: ['id'],
+        columns: [
+          { name: 'id', type: 'text' },
+          { name: 'segment', type: 'text' },
+        ],
+      },
+      {
+        name: 'orders',
+        location: 'file:///site-a/orders.csv',
+        primaryKey: ['id'],
+        columns: [{ name: 'id', type: 'text' }],
+      },
+    ],
+    terms: [
+      {
+        iri: 'urn:novadb:onto:retail#customerSegment',
+        label: 'Customer Segment',
+        synonyms: ['segment'],
+        kind: 'property',
+        table: 'customers',
+        column: 'segment',
+      },
+    ],
+    metrics: [{ name: 'revenue', expression: 'SUM(orders.amount)', grain: ['orders'] }],
+    entities: [],
+  };
+}
+
 async function start(overrides: Record<string, unknown> = {}): Promise<TestServer> {
   const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-control-http-'));
   const config = parseUserConfig({
@@ -410,7 +446,7 @@ test('workbench control plane pages windows, localizes copy, composes redacted l
   }
 });
 
-test('workbench action dispatch records audit entries, forwards ontology targets and replays digests', async () => {
+test('workbench action dispatch executes whitelisted control-plane targets and records replayable audits', async () => {
   const ts = await start({ workbench: { ...CONTROL_WORKBENCH, copy: undefined } });
   try {
     const view = await call(ts.base, 'POST', '/workbench/views', {
@@ -424,7 +460,9 @@ test('workbench action dispatch records audit entries, forwards ontology targets
       ],
     });
     assert.equal(view.status, 201);
+    assert.equal((await call(ts.base, 'POST', '/ontology/grounding/model-1', actionGroundingModel('model-1'))).status, 201);
 
+    // A whitelisted action whose control-plane route is not registered fails closed without an audit entry.
     const approved = await call(
       ts.base,
       'POST',
@@ -432,38 +470,85 @@ test('workbench action dispatch records audit entries, forwards ontology targets
       { viewId: 'view-actions', actionId: 'approve', payload: { candidateId: 'cand-1' } },
       { 'x-novadb-roles': 'auditor' },
     );
-    assert.equal(approved.status, 200);
-    const approvedResults = resultsOf(approved);
-    assert.equal(approvedResults.accepted, true);
-    assert.deepEqual(approvedResults.event, {
-      type: 'CUSTOM',
-      name: 'workbench.action',
-      value: { viewId: 'view-actions', actionId: 'approve', payload: { candidateId: 'cand-1' } },
-    });
-    assert.deepEqual(approvedResults.forwarded, {
-      endpoint: '/ontology/candidates/cand-1/review',
-      method: 'POST',
-    });
-    const firstAudit = asRecord(approvedResults.audit);
-    assert.equal(firstAudit.seq, 1);
-    assert.match(String(firstAudit.head), /^[0-9a-f]{64}$/);
+    assertProblem(approved, 404, 'E_ACTION_TARGET_UNAVAILABLE');
+    assert.equal(resultsOf(await call(ts.base, 'GET', '/workbench/audit')).length, 0);
 
+    // The rebind action executes the real /ontology/grounding/:model/rebind control-plane route.
     const rebound = await call(ts.base, 'POST', '/workbench/actions', {
       viewId: 'view-actions',
       actionId: 'rebind',
-      payload: { model: 'model-1' },
+      payload: { model: 'model-1', prefixMap: { 'file:///site-a/customers': 'file:///long/customers' } },
     });
     assert.equal(rebound.status, 200);
-    assert.deepEqual(resultsOf(rebound).forwarded, {
+    const reboundResults = resultsOf(rebound);
+    assert.equal(reboundResults.accepted, true);
+    assert.deepEqual(reboundResults.event, {
+      type: 'CUSTOM',
+      name: 'workbench.action',
+      value: {
+        viewId: 'view-actions',
+        actionId: 'rebind',
+        payload: { model: 'model-1', prefixMap: { 'file:///site-a/customers': 'file:///long/customers' } },
+      },
+    });
+    assert.deepEqual(reboundResults.forwarded, {
       endpoint: '/ontology/grounding/model-1/rebind',
       method: 'POST',
     });
+    const execution = asRecord(reboundResults.execution);
+    assert.equal(execution.status, 200);
+    const executionResults = asRecord(execution.results);
+    assert.deepEqual(executionResults.unbound, ['orders']);
+    const reboundModel = asRecord(executionResults.model);
+    const reboundDatasets = reboundModel.datasets as Record<string, unknown>[];
+    assert.equal(reboundDatasets[0]?.['location'], 'file:///long/customers.csv');
+    assert.equal(reboundDatasets[1]?.['location'], 'file:///site-a/orders.csv');
+    // The executed call persisted: reading the model back shows the rebound location.
+    const loaded = resultsOf(await call(ts.base, 'GET', '/ontology/grounding/model-1'));
+    const loadedDatasets = asRecord(loaded.model).datasets as Record<string, unknown>[];
+    assert.equal(loadedDatasets[0]?.['location'], 'file:///long/customers.csv');
+    const firstAudit = asRecord(reboundResults.audit);
+    assert.equal(firstAudit.seq, 1);
+    assert.match(String(firstAudit.head), /^[0-9a-f]{64}$/);
+
+    // A rebind payload without a model has no forwarding target and therefore no execution.
+    const noTarget = await call(ts.base, 'POST', '/workbench/actions', {
+      viewId: 'view-actions',
+      actionId: 'rebind',
+      payload: {},
+    });
+    assert.equal(noTarget.status, 200);
+    assert.equal(resultsOf(noTarget).forwarded, undefined);
+    assert.equal(resultsOf(noTarget).execution, undefined);
+
+    // A target that exists but fails in the control plane surfaces the control-plane error.
+    assertProblem(
+      await call(ts.base, 'POST', '/workbench/actions', {
+        viewId: 'view-actions',
+        actionId: 'rebind',
+        payload: { model: 'missing-model', prefixMap: { 'file:///site-a/': 'file:///site-b/' } },
+      }),
+      404,
+      'E_NOT_FOUND',
+    );
+    // A target that exists but rejects its input surfaces the control-plane validation error.
+    assertProblem(
+      await call(ts.base, 'POST', '/workbench/actions', {
+        viewId: 'view-actions',
+        actionId: 'rebind',
+        payload: { model: 'model-1', prefixMap: {} },
+      }),
+      422,
+      'E_ONTOLOGY_BAD_QUERY',
+    );
+
     const drilled = await call(ts.base, 'POST', '/workbench/actions', {
       viewId: 'view-actions',
       actionId: 'drilldown',
     });
     assert.equal(drilled.status, 200);
     assert.equal(resultsOf(drilled).forwarded, undefined);
+    assert.equal(resultsOf(drilled).execution, undefined);
     assert.deepEqual(asRecord(resultsOf(drilled).event).value, {
       viewId: 'view-actions',
       actionId: 'drilldown',
@@ -479,7 +564,7 @@ test('workbench action dispatch records audit entries, forwards ontology targets
         entry.roles,
       ]),
       [
-        ['action.dispatch', 'approve', ['auditor']],
+        ['action.dispatch', 'rebind', []],
         ['action.dispatch', 'rebind', []],
         ['action.dispatch', 'drilldown', []],
       ],
