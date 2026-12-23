@@ -214,6 +214,10 @@ export interface ViewCompileResult {
   readonly numericProps: number;
 }
 
+export interface StreamCompileOptions {
+  readonly lastEventId?: string;
+}
+
 export interface StreamCompileResult {
   readonly adapter: string;
   readonly program: string;
@@ -1126,9 +1130,16 @@ export class WorkbenchService {
   /**
    * Compile a stored view through a text presentation adapter into a bounded
    * AG-UI event stream: run/step bounds with one multi-delta text message whose
-   * deltas reassemble the exact program in order.
+   * deltas reassemble the exact program in order. With `lastEventId` the stream
+   * resumes after the event carrying that sequence number; a marker that is
+   * malformed or absent from this stream fails with `E_RESUME_UNAVAILABLE`.
    */
-  compileStream(tenant: string, viewId: string, adapter: string): StreamCompileResult {
+  compileStream(
+    tenant: string,
+    viewId: string,
+    adapter: string,
+    options: StreamCompileOptions = {},
+  ): StreamCompileResult {
     this.#syncState();
     const view = this.#views.get(tenant)?.get(viewId);
     if (view === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${viewId} does not exist`);
@@ -1145,7 +1156,9 @@ export class WorkbenchService {
     stream.textParts(chunks);
     stream.stepFinished('compile');
     stream.finish();
-    return { adapter, program, chunks, events: stream.events };
+    const events =
+      options.lastEventId === undefined ? stream.events : resumeFrom(stream.events, options.lastEventId);
+    return { adapter, program, chunks, events };
   }
 
   transportCatalog(): TransportCatalog {

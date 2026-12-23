@@ -225,10 +225,47 @@ export function openUiProgram(view: ViewDescriptor): string {
   return `root = Nl2Chart(${args.join(', ')})`;
 }
 
+/** Characters that end a token when they appear outside a string literal. */
+const TOKEN_BOUNDARY = /[^A-Za-z0-9_$]/;
+
+/**
+ * Collect every position where a chunk may be cut without splitting a token:
+ * positions after whitespace or punctuation that lie outside a double-quoted
+ * OpenUI Lang string literal (escaped quotes stay inside the literal, and the
+ * closing quote itself is punctuation).
+ */
+function tokenBoundaries(program: string): readonly number[] {
+  const boundaries: number[] = [];
+  let inString = false;
+  let escaped = false;
+  for (let index = 0; index < program.length; index += 1) {
+    const char = program[index]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (char === '\\') {
+        escaped = true;
+      } else if (char === '"') {
+        inString = false;
+        boundaries.push(index + 1);
+      }
+    } else if (char === '"') {
+      inString = true;
+    } else if (TOKEN_BOUNDARY.test(char)) {
+      boundaries.push(index + 1);
+    }
+  }
+  return boundaries;
+}
+
 /**
  * Split a compiled OpenUI Lang program into deterministic bounded chunks for
- * incremental delivery. Chunk boundaries are fixed character slices so the
- * concatenation always equals the program and repeated streams are identical.
+ * incremental delivery. Each chunk is at most `chunkChars` characters and the
+ * concatenation always equals the program, so repeated streams are identical.
+ * Boundaries prefer token edges after whitespace or punctuation outside string
+ * literals, so identifiers, numbers and string literals stay whole whenever a
+ * token boundary fits in the window; a single token longer than the window is
+ * cut at the bound as a fallback.
  */
 export function splitOpenUiChunks(
   program: string,
@@ -240,9 +277,23 @@ export function splitOpenUiChunks(
   if (!Number.isInteger(chunkChars) || chunkChars < 1 || chunkChars > 1024) {
     throw new NovaError('E_BAD_DESCRIPTOR', 'OpenUI stream chunk size must be an integer between 1 and 1024');
   }
+  const boundaries = tokenBoundaries(program);
   const chunks: string[] = [];
-  for (let index = 0; index < program.length; index += chunkChars) {
-    chunks.push(program.slice(index, index + chunkChars));
+  let start = 0;
+  let pointer = 0;
+  while (start < program.length) {
+    const limit = Math.min(program.length, start + chunkChars);
+    let cut = limit;
+    if (limit < program.length) {
+      while (pointer < boundaries.length && boundaries[pointer]! <= start) pointer += 1;
+      let look = pointer;
+      while (look < boundaries.length && boundaries[look]! <= limit) {
+        cut = boundaries[look]!;
+        look += 1;
+      }
+    }
+    chunks.push(program.slice(start, cut));
+    start = cut;
   }
   return chunks;
 }

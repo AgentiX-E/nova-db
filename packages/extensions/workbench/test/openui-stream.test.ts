@@ -30,12 +30,45 @@ test('splitOpenUiChunks reassembles the exact OpenUI program with bounded chunks
   }
   assert.deepEqual(splitOpenUiChunks('root = Nl2Chart("q", "a")', 5), [
     'root ',
-    '= Nl2',
-    'Chart',
-    '("q",',
-    ' "a")',
+    '= ',
+    'Nl2Ch',
+    'art(',
+    '"q", ',
+    '"a")',
   ]);
   assert.deepEqual(splitOpenUiChunks('short', 24), ['short']);
+});
+
+test('splitOpenUiChunks prefers token edges outside string literals', () => {
+  assert.deepEqual(splitOpenUiChunks('root = Nl2Chart("q", "a")', 14), [
+    'root = ',
+    'Nl2Chart("q", ',
+    '"a")',
+  ]);
+  assert.deepEqual(splitOpenUiChunks('a = "x\\"y\\nz"\nb = 2\n', 12), [
+    'a = ',
+    '"x\\"y\\nz"\nb ',
+    '= 2\n',
+  ]);
+  const longToken = '"abcdefghijklmnopqrstuvwxyz"';
+  const longChunks = splitOpenUiChunks(longToken, 8);
+  assert.deepEqual(longChunks, ['"abcdefg', 'hijklmno', 'pqrstuvw', 'xyz"']);
+  assert.equal(longChunks.join(''), longToken);
+  assert.deepEqual(splitOpenUiChunks('"abc', 2), ['"a', 'bc']);
+  assert.deepEqual(splitOpenUiChunks('ab', 1), ['a', 'b']);
+  const boundaryPattern = /[^A-Za-z0-9_$]$/;
+  for (const program of [
+    'root = Nl2Chart("q", "a")',
+    'a = "x\\"y\\nz"\nb = 2\n',
+    'root = Stack([Text("alpha"), Nl2Chart("q", "a", "T")])',
+  ]) {
+    const chunks = splitOpenUiChunks(program, 10);
+    assert.equal(chunks.join(''), program);
+    for (const chunk of chunks) {
+      assert.ok(chunk.length > 0 && chunk.length <= 10);
+      assert.ok(chunk.length === 10 || boundaryPattern.test(chunk), `chunk ${JSON.stringify(chunk)} is not a token edge`);
+    }
+  }
 });
 
 test('splitOpenUiChunks rejects non-program inputs and malformed chunk sizes', () => {

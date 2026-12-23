@@ -346,7 +346,13 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         if (adapter === null || adapter.length === 0) {
           throw new NovaError('E_VIEW_BAD_INPUT', 'adapter query parameter is required');
         }
-        const compiled = workbench.compileStream(ctx.tenant, viewId, adapter);
+        const lastEventId = headerValue(ctx.headers['last-event-id']);
+        const compiled = workbench.compileStream(
+          ctx.tenant,
+          viewId,
+          adapter,
+          lastEventId === undefined ? {} : { lastEventId },
+        );
         return {
           status: 200,
           applied: lsn(),

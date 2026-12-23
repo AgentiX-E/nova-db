@@ -2036,10 +2036,10 @@ document faces over committed ontology records, with an `ontology` startup block
 - **Honest remaining.** The Workbench reference page still uses its own manifest renderers
   and does not ship an OpenUI React runtime; `@openuidev/react-ui` prebuilt component
   libraries and its chat surface are not wired in because `Nl2Chart` comes from the
-  nl2charts host contract; chunking is fixed-slice rather than syntax-aware; there is no
-  resumable compile stream (`Last-Event-ID`), and live multi-process state sync, state
-  rewrite amplification (resolved by D-N9u), external-endpoint pair ablation and the remaining
-  P1/extension data-plane items stay open.
+  nl2charts host contract; chunking was fixed-slice rather than syntax-aware and there was
+  no resumable compile stream (`Last-Event-ID`; both resolved by D-N9v), and live
+  multi-process state sync, state rewrite amplification (resolved by D-N9u),
+  external-endpoint pair ablation and the remaining P1/extension data-plane items stay open.
 
 ## D-N9t corrections (AI and Workbench state refresh on external change)
 
@@ -2135,8 +2135,48 @@ document faces over committed ontology records, with an `ontology` startup block
   `journalCompactBytes`, default 64 KiB) rather than in a background compactor; each
   append materializes and replays the journal segment since the base, so cost grows with
   the segment length until compaction; there is no push/watch notification (read
-  refresh stays opportunistic); and external-endpoint pair ablation plus the remaining
-  P1/extension data-plane items stay open.
+  refresh stays opportunistic); the compile stream slice and resume gaps were closed by
+  D-N9v; and external-endpoint pair ablation plus the remaining P1/extension data-plane
+  items stay open.
+
+## D-N9v corrections (Workbench compile stream token slicing and resume)
+
+- **Gap.** `splitOpenUiChunks` cut the OpenUI Lang program into fixed character windows,
+  so chunks could split identifiers, numbers or string literals in half; and
+  `GET /workbench/compile/stream` emitted `id:` lines without honoring the SSE
+  `Last-Event-ID` request header, so an interrupted compile stream had to restart from
+  `RUN_STARTED` instead of resuming (recorded as honest remaining in D-N9s).
+- **Implementation.** `charts.ts` computes token boundaries in one scan over the program
+  (positions after whitespace or punctuation that lie outside double-quoted string literals,
+  honoring backslash escapes and treating the closing quote as punctuation) and each chunk
+  ends at the last boundary inside the `chunkChars` window, falling back to a hard cut only
+  when a single token exceeds the window; concatenation still equals the program and
+  repeated streams are byte-identical. `service.ts` adds `StreamCompileOptions` and
+  `compileStream(tenant, viewId, adapter, {lastEventId})`, which rebuilds the deterministic
+  events and slices them with `resumeFrom`, preserving original sequence numbers; a marker
+  naming the final event yields no events (empty 200 stream) and a malformed or absent
+  marker throws `E_RESUME_UNAVAILABLE` with `hint: resend-snapshot`. `gateway.ts` reads the
+  lowercased `last-event-id` request header and forwards it only when present, so resume
+  errors surface as `409 E_RESUME_UNAVAILABLE` problem responses before SSE headers.
+- **Evidence.** `packages/extensions/workbench/test/openui-stream.test.ts` adds one test
+  covering syntax-aware chunk boundaries (punctuation and newline edges, escaped quotes,
+  long-token fallback, 1-character chunks and an unclosed string) and updates the fixed
+  expectation. `packages/node/test/workbench-openui-stream.test.ts` adds one real HTTP test
+  resuming after an interior event (suffix sequence numbers, delta reassembly, final-event
+  marker returning an empty 200 stream and `409 E_RESUME_UNAVAILABLE` for `abc`, `0`,
+  `9999` and an empty header). 686 real tests pass, 125/125 source files stay at or above
+  95 percent in all four coverage dimensions with 104 at 100 percent (`charts.ts`,
+  `service.ts` and `gateway.ts` are 100 percent across all four, worst branches
+  `cluster/src/transport.ts` at 96.25 percent), lint is clean across 258 modules, the layout
+  gate reports 11 documented packages with 0 deviations and the documentation gate passes.
+  Cost is CNY 0.
+- **Honest remaining.** Slicing and resume are deterministic per compiled program: a marker
+  from an older program still resumes by sequence number because event ids are positional,
+  so a changed view between connections yields the suffix of the new program rather than
+  the bytes of the old one (clients that need byte-exact resumption must pin the view
+  revision); a single token longer than `chunkChars` is still hard-cut at the window; the
+  reference page does not yet drive the streamed compile endpoint; external-endpoint pair
+  ablation and the remaining P1/extension data-plane items stay open.
 
 ## Rules for future iterations
 

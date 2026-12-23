@@ -431,6 +431,48 @@ test('Workbench compile stream emits deterministic AG-UI program chunks and repo
   }
 });
 
+test('Workbench compile stream resumes after Last-Event-ID and rejects stale markers', async () => {
+  const ts = await start();
+  try {
+    await seedSales(ts.base);
+    const { viewId, program } = await compileChart(ts.base);
+    const url = `${ts.base}/workbench/compile/stream?viewId=${encodeURIComponent(viewId)}&adapter=openui`;
+    const fullText = await (await fetch(url)).text();
+    const events = parseSseFrames(fullText);
+    assert.ok(events.length >= 8, 'stream should carry several events');
+    const resumed = await fetch(url, { headers: { 'last-event-id': String(events[3]!.seq) } });
+    assert.equal(resumed.status, 200);
+    assert.match(resumed.headers.get('content-type') ?? '', /^text\/event-stream/);
+    assert.equal(resumed.headers.get('x-workbench-adapter'), 'openui');
+    const suffix = parseSseFrames(await resumed.text());
+    assert.deepEqual(
+      suffix.map((event) => event.seq),
+      events.slice(4).map((event) => event.seq),
+    );
+    assert.equal(suffix[0]!.type, events[4]!.type);
+    assert.equal(suffix[suffix.length - 1]!.type, 'RUN_FINISHED');
+    const allDeltas: string[] = [];
+    for (const event of [...events.slice(0, 4), ...suffix]) {
+      if (event.type === 'TEXT_MESSAGE_CONTENT') allDeltas.push((event as { delta?: string }).delta ?? '');
+    }
+    assert.equal(allDeltas.join(''), program);
+    const finalMarker = String(events[events.length - 1]!.seq);
+    const upToDate = await fetch(url, { headers: { 'last-event-id': finalMarker } });
+    assert.equal(upToDate.status, 200);
+    assert.equal(await upToDate.text(), '');
+    for (const bad of ['abc', '0', '9999', '']) {
+      const rejected = await fetch(url, { headers: { 'last-event-id': bad } });
+      assert.equal(rejected.status, 409, `marker ${JSON.stringify(bad)} should be rejected`);
+      assert.match(rejected.headers.get('content-type') ?? '', /problem\+json/);
+      const problem = (await rejected.json()) as { code?: unknown; context?: { hint?: unknown } };
+      assert.equal(problem.code, 'E_RESUME_UNAVAILABLE');
+      assert.equal(problem.context?.hint, 'resend-snapshot');
+    }
+  } finally {
+    await ts.close();
+  }
+});
+
 test('official React OpenUI Renderer assembles the streamed program and renders the chart', async () => {
   const ts = await start();
   await seedSales(ts.base);
