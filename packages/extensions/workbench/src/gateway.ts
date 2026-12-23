@@ -1,6 +1,6 @@
 import type { IncomingMessage } from 'node:http';
 import { join } from 'node:path';
-import type { WorkbenchConfig } from '@agentix-e/novadb-specs';
+import type { TransportRequirements, WorkbenchConfig } from '@agentix-e/novadb-specs';
 import { NovaError } from './errors.ts';
 import { UI_ASSET_PATHS, UI_SECURITY_HEADERS, loadUiAsset } from './assets.ts';
 import { WorkbenchService } from './service.ts';
@@ -29,6 +29,14 @@ export interface WorkbenchRawReply {
   readonly body: string;
 }
 
+/** Minimal response surface used by long-lived streaming replies. */
+export interface WorkbenchStreamResponse {
+  writeHead(status: number, headers: Readonly<Record<string, string>>): unknown;
+  write(chunk: string): boolean;
+  end(): void;
+  on(event: 'close', listener: () => void): unknown;
+}
+
 /** Reply shape understood by the host gateway envelope writer. */
 export interface WorkbenchHttpReply {
   readonly status: number;
@@ -37,6 +45,7 @@ export interface WorkbenchHttpReply {
   readonly duplicate?: boolean;
   readonly headers?: Readonly<Record<string, string>>;
   readonly raw?: WorkbenchRawReply;
+  readonly stream?: (res: WorkbenchStreamResponse) => void;
 }
 
 /** Static asset loader registered by the extension for a same-origin path. */
@@ -85,6 +94,19 @@ function checkQueryKeys(url: URL, allowed: ReadonlySet<string>): void {
       throw new NovaError('E_VALIDATION_FAILED', `query parameter ${name} is not supported here`);
     }
   }
+}
+
+function parseBoundedInt(url: URL, name: string, fallback: number, min: number, max: number): number {
+  const raw = url.searchParams.get(name);
+  if (raw === null) return fallback;
+  if (!/^[0-9]+$/.test(raw)) {
+    throw new NovaError('E_VIEW_BAD_INPUT', `${name} must be an integer between ${min} and ${max}`);
+  }
+  const value = Number(raw);
+  if (value < min || value > max) {
+    throw new NovaError('E_VIEW_BAD_INPUT', `${name} must be an integer between ${min} and ${max}`);
+  }
+  return value;
 }
 
 function parseCapabilityParam(url: URL, name: string): readonly string[] | undefined {
@@ -364,7 +386,10 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       }));
 
       host.add('GET', '/workbench/stream', (_params, ctx) => {
-        checkQueryKeys(ctx.url, new Set(['viewId', 'transport', 'accept', 'require', 'prefer', 'mode']));
+        checkQueryKeys(
+          ctx.url,
+          new Set(['viewId', 'transport', 'accept', 'require', 'prefer', 'mode', 'follow', 'maxEvents', 'timeoutMs']),
+        );
         const viewId = ctx.url.searchParams.get('viewId');
         if (viewId === null || viewId.length === 0) {
           throw new NovaError('E_VIEW_BAD_INPUT', 'viewId query parameter is required');
@@ -377,8 +402,71 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         if (mode !== null && mode !== 'strict' && mode !== 'degrade') {
           throw new NovaError('E_TRANSPORT_MALFORMED', "mode must be 'strict' or 'degrade'");
         }
+        const followRaw = ctx.url.searchParams.get('follow');
+        if (followRaw !== null && followRaw !== 'true' && followRaw !== 'false') {
+          throw new NovaError('E_VIEW_BAD_INPUT', "follow must be 'true' or 'false'");
+        }
+        const follow = followRaw === 'true';
+        if (
+          !follow &&
+          (ctx.url.searchParams.has('maxEvents') || ctx.url.searchParams.has('timeoutMs'))
+        ) {
+          throw new NovaError('E_VIEW_BAD_INPUT', 'maxEvents and timeoutMs require follow=true');
+        }
         const effectiveAccept = accept ?? (transportName === null ? undefined : [transportName]);
         const lastEventId = headerValue(ctx.headers['last-event-id']);
+        const requirements: TransportRequirements = {
+          ...(effectiveAccept === undefined ? {} : { accept: effectiveAccept }),
+          ...(required === undefined ? {} : { require: required }),
+          ...(preferred === undefined ? {} : { prefer: preferred }),
+          ...(mode === null ? {} : { mode }),
+        };
+        const roles = parseRolesHeader(ctx.headers);
+        if (follow) {
+          const maxEvents = parseBoundedInt(ctx.url, 'maxEvents', 10, 1, 100);
+          const timeoutMs = parseBoundedInt(ctx.url, 'timeoutMs', 30000, 1, 120000);
+          return {
+            status: 200,
+            applied: lsn(),
+            results: null,
+            stream: (res: WorkbenchStreamResponse) => {
+              let started = false;
+              const open = (): void => {
+                if (started) return;
+                started = true;
+                res.writeHead(200, {
+                  'content-type': 'text/event-stream; charset=utf-8',
+                  'cache-control': 'no-store',
+                  'x-workbench-transport': 'sse',
+                });
+              };
+              workbench.follow(
+                ctx.tenant,
+                viewId,
+                roles,
+                {
+                  requirements,
+                  maxEvents,
+                  timeoutMs,
+                  ...(lastEventId === undefined ? {} : { lastEventId }),
+                },
+                {
+                  write(chunk) {
+                    open();
+                    res.write(chunk);
+                  },
+                  end() {
+                    open();
+                    res.end();
+                  },
+                  onClose(listener) {
+                    res.on('close', listener);
+                  },
+                },
+              );
+            },
+          };
+        }
         return {
           status: 200,
           applied: lsn(),
@@ -387,13 +475,8 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             status: 200,
             contentType: 'text/event-stream; charset=utf-8',
             headers: { 'cache-control': 'no-store', 'x-workbench-transport': 'sse' },
-            body: workbench.stream(ctx.tenant, viewId, parseRolesHeader(ctx.headers), {
-              requirements: {
-                ...(effectiveAccept === undefined ? {} : { accept: effectiveAccept }),
-                ...(required === undefined ? {} : { require: required }),
-                ...(preferred === undefined ? {} : { prefer: preferred }),
-                ...(mode === null ? {} : { mode }),
-              },
+            body: workbench.stream(ctx.tenant, viewId, roles, {
+              requirements,
               ...(lastEventId === undefined ? {} : { lastEventId }),
             }),
           },

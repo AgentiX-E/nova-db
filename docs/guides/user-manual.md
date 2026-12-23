@@ -562,7 +562,7 @@ when it is not supplied explicitly.
 | `GET /workbench/adapters` | Report the `json` and `openui` presentation adapters |
 | `POST /workbench/compile` | Adapt a stored view (`viewId`, `adapter`) into an OpenUI program or JSON descriptor |
 | `GET /workbench/ui/manifest` | Browser launch manifest derived from the renderer registry (no kind branching; entries include `requiredPayload` and `acceptsMajors` for payload/major-aware selection) |
-| `GET /workbench/stream?viewId=` | Server-Sent Events stream of AG-UI protocol-1.0 events with `seq` starting at 1 (`TEXT_MESSAGE_CONTENT.delta`, `RUN_FINISHED.usage` as a `TokenUsage[]` array) |
+| `GET /workbench/stream?viewId=` | Server-Sent Events stream of AG-UI protocol-1.0 events with `seq` starting at 1 (`TEXT_MESSAGE_CONTENT.delta`, `RUN_FINISHED.usage` as a `TokenUsage[]` array); with `follow=true`, `maxEvents` (1-100, default 10) and `timeoutMs` (1-120000, default 30000) it stays open as a tenant-scoped incremental subscription |
 | `GET /workbench/transports` | Negotiate a session transport (`accept`, `require`, `prefer`, `mode`) against the deployment catalog |
 | `GET /workbench/link` | Read the deterministic link snapshot (epoch, `seq`, channels ordered by name) |
 | `POST /workbench/link` | Publish a typed value on a declared channel (`channel`, `value`, `viewId`, optional `epoch`) |
@@ -621,7 +621,23 @@ was removed.
 `GET /workbench/stream?viewId=` returns `text/event-stream` with `Cache-Control: no-store`
 and `X-Workbench-Transport: sse`; each frame carries `id: <seq>`, an `event:` line equal to
 `data.type` and the JSON event, sequence numbers are dense and deterministic with no
-wall-clock fields, so identical views produce identical bytes. Data-plane authorization
+wall-clock fields, so identical views produce identical bytes.
+With `follow=true` (D-N9i) the endpoint becomes a long-lived incremental subscription. It
+first writes the seven open-snapshot events (`RUN_STARTED` through `STEP_FINISHED`),
+optionally resumed with `Last-Event-ID` using the same marker rules as a finite stream,
+and then pushes one `CUSTOM workbench.link` event for every matching-tenant link publish
+(`{kind: "publish", channel, value, linkSeq, delivered, skipped, errors}`) or epoch
+rebase (`{kind: "rebase", from, epoch, cleared, linkSeq}`). `maxEvents` bounds emitted
+link events from 1 to 100 (default 10) and `timeoutMs` bounds the connection from 1 to
+120000 ms (default 30000). Reaching either limit, deleting the view or closing the stream
+from the server writes `RUN_FINISHED` and ends the response; a client disconnect simply
+removes the subscription. Malformed `follow` values, non-integer or out-of-range limits,
+and `maxEvents`/`timeoutMs` without `follow=true` answer `422 E_VIEW_BAD_INPUT`; a missing
+view (`404 E_VIEW_NOT_FOUND`), non-SSE transport negotiation (`409
+E_TRANSPORT_NOT_ACCEPTABLE`/`E_TRANSPORT_CAPABILITY_UNSATISFIED`) and an invalid resume
+marker (`409 E_RESUME_UNAVAILABLE`) fail before response headers are sent. Each
+subscription appends a `view.subscribe` audit entry storing the digest of the open
+snapshot, which `POST /workbench/replay` recomputes. Data-plane authorization
 maps `POST /workbench/charts/compile` to `novadb.query:execute` and every other
 `/workbench/*` route to `novadb.view:read`; the static browser assets under `/workbench/ui/`
 are public GET resources protected by the security headers below.
@@ -774,8 +790,9 @@ external catalogue files). Third-party renderers render in the reference page on
 their module/export names a same-origin asset the server actually serves (the bundled page
 ships only `/workbench/ui/` assets); the reference browser page keeps its manifest runtime
 for view rendering and embeds a same-origin AG-UI SSE client for event streams with
-bounded automatic reconnection and Markdown transcript export; a long-lived incremental
-subscription remains design-only. The SSE event stream itself is
+bounded automatic reconnection, Markdown transcript export and a long-lived incremental
+subscription (`GET /workbench/stream?follow=true`) whose events are tenant-scoped link
+publishes/rebases rather than per-view filtered. The SSE event stream itself is
 protocol-1.0 conformant (`TEXT_MESSAGE_CONTENT.delta`, `RUN_FINISHED.usage` as a
 `TokenUsage[]` array, JSON Patch ops `add`/`remove`/`replace`/`move`/`copy`/`test` with
 required `value`/`from` fields) and is consumed end-to-end in tests by the official

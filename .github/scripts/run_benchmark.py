@@ -3,7 +3,9 @@
 
 Reads docs/benchmarks/probes.json, calls an OpenAI-compatible chat completions
 endpoint, scores each answer against its fixed reference, records token usage
-and cost, and writes a JSON report plus a Markdown summary.
+and cost, and writes a JSON report plus a Markdown summary. Provider HTTP 429
+rate limits are retried with bounded backoff and `Retry-After` support, and a
+pacer spaces consecutive calls so a burst does not trigger the limiter.
 """
 
 from __future__ import annotations
@@ -14,9 +16,9 @@ import os
 import pathlib
 import re
 import sys
-import time
-import urllib.error
 import urllib.request
+
+from retry_policy import ProviderFailure, RequestPacer, RetryPolicy, request_with_retry
 
 # Pinned CNY price table per million tokens. Update together with the provider
 # price list; overridable per run through environment variables. The defaults
@@ -54,7 +56,15 @@ def score(item: dict, content: str) -> bool:
     raise ValueError(f"unknown match mode: {mode}")
 
 
-def call_model(base_url: str, api_key: str, model: str, prompt: str, temperature: float) -> tuple[str, dict]:
+def call_model(
+    base_url: str,
+    api_key: str,
+    model: str,
+    prompt: str,
+    temperature: float,
+    policy: RetryPolicy,
+    pacer: RequestPacer,
+) -> tuple[str, dict, int]:
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -64,31 +74,23 @@ def call_model(base_url: str, api_key: str, model: str, prompt: str, temperature
     }
     body = json.dumps(payload).encode("utf-8")
     url = base_url.rstrip("/") + "/chat/completions"
-    last_error: Exception | None = None
-    for attempt in range(4):
+
+    def build_request() -> urllib.request.Request:
         req = urllib.request.Request(url, data=body, method="POST")
         req.add_header("Content-Type", "application/json")
         req.add_header("Authorization", f"Bearer {api_key}")
-        try:
-            with urllib.request.urlopen(req, timeout=90) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            content = data["choices"][0]["message"]["content"]
-            usage = data.get("usage", {})
-            return content, usage
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:300]
-            last_error = RuntimeError(f"HTTP {exc.code}: {detail}")
-            if exc.code in (429, 500, 502, 503, 504) and attempt < 3:
-                time.sleep(2 * (attempt + 1))
-                continue
-            raise last_error
-        except (urllib.error.URLError, TimeoutError, KeyError, IndexError, json.JSONDecodeError) as exc:
-            last_error = exc
-            if attempt < 3:
-                time.sleep(2 * (attempt + 1))
-                continue
-            raise
-    raise RuntimeError(f"request failed: {last_error}")
+        return req
+
+    raw, attempts = request_with_retry(build_request, policy, pacer=pacer)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        content = data["choices"][0]["message"]["content"]
+        usage = data.get("usage", {})
+        if not isinstance(content, str) or not isinstance(usage, dict):
+            raise TypeError("content must be a string and usage an object")
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise ProviderFailure(f"malformed provider response: {exc}", attempts=attempts) from exc
+    return content, usage, attempts
 
 
 def main() -> int:
@@ -99,6 +101,17 @@ def main() -> int:
     parser.add_argument("--max-items", type=int, default=0)
     parser.add_argument("--budget-cny", type=float, default=float(os.environ.get("BENCH_BUDGET_CNY", "5.0")))
     parser.add_argument("--report", default="benchmark-report.json")
+    parser.add_argument("--max-attempts", type=int, default=int(os.environ.get("BENCH_MAX_ATTEMPTS", "5")))
+    parser.add_argument(
+        "--min-interval-ms",
+        type=float,
+        default=float(os.environ.get("BENCH_MIN_INTERVAL_MS", "200")),
+    )
+    parser.add_argument(
+        "--retry-budget-seconds",
+        type=float,
+        default=float(os.environ.get("BENCH_RETRY_BUDGET_SECONDS", "60")),
+    )
     args = parser.parse_args()
 
     api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
@@ -106,6 +119,16 @@ def main() -> int:
         print("ERROR: DEEPSEEK_API_KEY is not configured", file=sys.stderr)
         return 2
     base_url = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+
+    policy = RetryPolicy(
+        max_attempts=args.max_attempts,
+        base_seconds=float(os.environ.get("BENCH_RETRY_BASE_SECONDS", "0.5")),
+        cap_seconds=float(os.environ.get("BENCH_RETRY_CAP_SECONDS", "8")),
+        budget_seconds=args.retry_budget_seconds,
+        timeout_seconds=float(os.environ.get("BENCH_TIMEOUT_SECONDS", "90")),
+        min_interval_seconds=args.min_interval_ms / 1000.0,
+    )
+    pacer = RequestPacer(policy.min_interval_seconds)
 
     suite_path = pathlib.Path(args.suite)
     suite = json.loads(suite_path.read_text(encoding="utf-8"))
@@ -118,9 +141,21 @@ def main() -> int:
     input_tokens = 0
     output_tokens = 0
     passed = 0
+    request_attempts = 0
     stopped: str | None = None
+    failure_detail: str | None = None
     for item in items:
-        content, usage = call_model(base_url, api_key, args.model, item["prompt"], args.temperature)
+        try:
+            content, usage, attempts = call_model(
+                base_url, api_key, args.model, item["prompt"], args.temperature, policy, pacer
+            )
+        except ProviderFailure as exc:
+            request_attempts += exc.attempts
+            stopped = "rate_limited" if exc.rate_limited else "provider_error"
+            failure_detail = str(exc)
+            print(f"ERROR: {failure_detail}", file=sys.stderr)
+            break
+        request_attempts += attempts
         ok = score(item, content)
         passed += int(ok)
         input_tokens += int(usage.get("prompt_tokens", 0))
@@ -163,6 +198,14 @@ def main() -> int:
         "cost_cny": round(cost_cny, 6),
         "budget_cny": args.budget_cny,
         "stopped": stopped,
+        "request_attempts": request_attempts,
+        "retry_policy": {
+            "max_attempts": policy.max_attempts,
+            "base_seconds": policy.base_seconds,
+            "cap_seconds": policy.cap_seconds,
+            "budget_seconds": policy.budget_seconds,
+            "min_interval_ms": args.min_interval_ms,
+        },
         "price_table": {
             "date": PINNED_PRICE_DATE,
             "input_cny_per_mtok": PINNED_PRICE_CNY_PER_MTOK["input"],
@@ -170,6 +213,8 @@ def main() -> int:
         },
         "results": results,
     }
+    if failure_detail is not None:
+        report["error"] = failure_detail
     pathlib.Path(args.report).write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -181,8 +226,10 @@ def main() -> int:
             f"- model: `{report['model']}` (temperature {report['temperature']})",
             f"- accuracy: **{passed}/{total} ({accuracy:.1%})**",
             f"- tokens: {input_tokens} in / {output_tokens} out",
+            f"- provider attempts: {request_attempts}",
             f"- estimated cost: CNY {cost_cny:.6f} (price table {PINNED_PRICE_DATE}, budget CNY {args.budget_cny:.2f})",
             *([f"- stopped: {stopped}"] if stopped is not None else []),
+            *([f"- error: {failure_detail}"] if failure_detail is not None else []),
             "",
             "| id | category | result |",
             "|---|---|---|",
@@ -191,10 +238,15 @@ def main() -> int:
             lines.append(f"| {row['id']} | {row['category']} | {'PASS' if row['passed'] else 'FAIL'} |")
         pathlib.Path(summary).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    print(f"accuracy {passed}/{total} ({accuracy:.1%}), cost CNY {cost_cny:.6f}")
+    print(
+        f"accuracy {passed}/{total} ({accuracy:.1%}), cost CNY {cost_cny:.6f}, "
+        f"provider attempts {request_attempts}"
+    )
     if stopped == "budget_exceeded":
         print(f"ERROR: cost CNY {cost_cny:.6f} exceeded budget CNY {args.budget_cny:.6f}", file=sys.stderr)
         return 3
+    if stopped in ("rate_limited", "provider_error"):
+        return 4
     return 0 if total > 0 else 1
 
 

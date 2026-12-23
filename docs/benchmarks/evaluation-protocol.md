@@ -104,10 +104,18 @@ Configuration:
   inputs; defaults are pinned in the workflow.
 - Secrets are supplied only through repository or organization secrets and are never
   printed, echoed, or written to reports.
-- Missing credentials fail the workflow with a clear message; a provider quota response
-  (HTTP 429) is recorded as a quota-exhausted status with the retry time when available.
+- Missing credentials fail the workflow with a clear message. HTTP 429 responses are
+  treated as provider rate limiting: calls retry with exponential backoff plus bounded
+  jitter inside a wall-clock retry budget, `Retry-After` (delta-seconds or an HTTP date) is
+  honored, two consecutive calls are spaced by a configured minimum interval, and HTTP
+  500/502/503/504 and transient transport failures use the same policy. Persistent rate
+  limiting after the attempt limit still writes the partial report and exits with a
+  distinct `rate_limited` status and error message instead of being recorded as success.
 - The embedding provider is checked with a single probe call when its secret is present;
-  the reported vector dimension is validated against the configured value.
+  the reported vector dimension is validated against the configured value and the report
+  records the attempt count. Persistent HTTP 429 responses after the same bounded retry
+  policy are reported as `rate_limited` with the HTTP status and attempts, never as a
+  degraded success or a balance-exhaustion diagnosis.
 
 ## 6. Reporting format
 

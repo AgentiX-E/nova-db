@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Single-call embedding provider check for the NovaDB benchmark workflow.
 
-Records the returned vector dimension. A quota response (HTTP 429) is
-reported as a degraded status with a warning annotation rather than disguised
-as success or as an infrastructure failure.
+Records the returned vector dimension. HTTP 429 responses are treated as provider
+rate limiting: the call is retried with bounded backoff and `Retry-After` support,
+and only a persistently rate-limited or malformed call is reported as a failure.
 """
 
 from __future__ import annotations
@@ -12,14 +12,36 @@ import json
 import os
 import pathlib
 import sys
-import urllib.error
 import urllib.request
+
+from retry_policy import ProviderFailure, RequestPacer, RetryPolicy, request_with_retry
 
 BASE_URL = os.environ.get("ZHIPU_BASE_URL", "https://open.bigmodel.cn/api/paas/v4")
 MODEL = os.environ.get("ZHIPU_EMBEDDING_MODEL", "embedding-3")
 PRICE_CNY_PER_MTOK = float(os.environ.get("ZHIPU_EMBEDDING_PRICE_CNY_PER_MTOK", "0.5"))
 PRICE_TABLE_DATE = "2026-12"
 REPORT = "embedding-report.json"
+
+
+def env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    return default if raw is None or not raw.strip() else float(raw)
+
+
+def env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    return default if raw is None or not raw.strip() else int(raw)
+
+
+def build_policy() -> RetryPolicy:
+    return RetryPolicy(
+        max_attempts=env_int("ZHIPU_MAX_ATTEMPTS", 5),
+        base_seconds=env_float("ZHIPU_RETRY_BASE_SECONDS", 0.5),
+        cap_seconds=env_float("ZHIPU_RETRY_CAP_SECONDS", 8.0),
+        budget_seconds=env_float("ZHIPU_RETRY_BUDGET_SECONDS", 60.0),
+        timeout_seconds=env_float("ZHIPU_TIMEOUT_SECONDS", 60.0),
+        min_interval_seconds=env_float("ZHIPU_MIN_INTERVAL_MS", 0.0) / 1000.0,
+    )
 
 
 def write_report(status: str, **extra: object) -> None:
@@ -34,29 +56,49 @@ def main() -> int:
         write_report("not_configured")
         return 0
 
-    payload = {"model": MODEL, "input": ["nova-db embedding health probe"]}
-    req = urllib.request.Request(
-        BASE_URL.rstrip("/") + "/embeddings",
-        data=json.dumps(payload).encode("utf-8"),
-        method="POST",
-    )
-    req.add_header("Content-Type", "application/json")
-    req.add_header("Authorization", f"Bearer {api_key}")
+    payload = json.dumps({"model": MODEL, "input": ["nova-db embedding health probe"]}).encode("utf-8")
+
+    def build_request() -> urllib.request.Request:
+        request = urllib.request.Request(
+            BASE_URL.rstrip("/") + "/embeddings",
+            data=payload,
+            method="POST",
+        )
+        request.add_header("Content-Type", "application/json")
+        request.add_header("Authorization", f"Bearer {api_key}")
+        return request
+
+    policy = build_policy()
+    pacer = RequestPacer(policy.min_interval_seconds)
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:300]
-        if exc.code == 429:
-            print("::warning::embedding provider quota exhausted (HTTP 429); recorded as degraded")
-            write_report("quota_exhausted", http_status=429, detail=detail)
-            return 0
-        print(f"ERROR: embedding provider returned HTTP {exc.code}: {detail}", file=sys.stderr)
-        write_report("error", http_status=exc.code, detail=detail)
+        raw, attempts = request_with_retry(build_request, policy, pacer=pacer)
+        data = json.loads(raw.decode("utf-8"))
+    except ProviderFailure as exc:
+        if exc.rate_limited:
+            retry_after = None if exc.retry_after_seconds is None else round(exc.retry_after_seconds, 3)
+            print(
+                f"::error::embedding provider rate limited after {exc.attempts} attempt(s) "
+                f"(HTTP {exc.status}): {exc.detail}",
+                file=sys.stderr,
+            )
+            extra = {
+                "http_status": exc.status,
+                "attempts": exc.attempts,
+                "detail": exc.detail,
+            }
+            if retry_after is not None:
+                extra["retry_after_seconds"] = retry_after
+            write_report("rate_limited", **extra)
+            return 1
+        print(f"ERROR: {exc}", file=sys.stderr)
+        extra = {"attempts": exc.attempts, "detail": exc.detail or str(exc)}
+        if exc.status is not None:
+            extra["http_status"] = exc.status
+        write_report("error", **extra)
         return 1
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-        print(f"ERROR: embedding provider call failed: {exc}", file=sys.stderr)
-        write_report("error", detail=str(exc))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        print(f"ERROR: unexpected embedding response: {exc}", file=sys.stderr)
+        write_report("error", detail="malformed response")
         return 1
 
     try:
@@ -64,11 +106,11 @@ def main() -> int:
         dimension = len(vector)
     except (KeyError, IndexError, TypeError) as exc:
         print(f"ERROR: unexpected embedding response: {exc}", file=sys.stderr)
-        write_report("error", detail="malformed response")
+        write_report("error", detail="malformed response", attempts=attempts)
         return 1
     if dimension <= 0:
         print("ERROR: empty embedding vector", file=sys.stderr)
-        write_report("error", detail="empty vector")
+        write_report("error", detail="empty vector", attempts=attempts)
         return 1
     usage = data.get("usage") if isinstance(data, dict) else None
     raw_tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
@@ -79,9 +121,13 @@ def main() -> int:
         dimension=dimension,
         total_tokens=tokens,
         cost_cny=cost_cny,
+        attempts=attempts,
         price_table={"date": PRICE_TABLE_DATE, "cny_per_mtok": PRICE_CNY_PER_MTOK},
     )
-    print(f"embedding ok: model={MODEL} dimension={dimension} tokens={tokens} cost CNY {cost_cny}")
+    print(
+        f"embedding ok: model={MODEL} dimension={dimension} tokens={tokens} "
+        f"attempts={attempts} cost CNY {cost_cny}"
+    )
     return 0
 
 

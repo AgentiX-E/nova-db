@@ -396,6 +396,20 @@ and malformed names. When audit is enabled, every stream appends a hash-chained 
 entry (result digests and logical ticks only, never payload copies); replay verifies the
 chain before recomputing anything and names the first diverging sequence.
 
+`GET /workbench/stream` also accepts `follow=true` (D-N9i) with bounded `maxEvents`
+(1-100, default 10) and `timeoutMs` (1-120000, default 30000). A follow stream first
+writes the seven open-snapshot events (optionally resumed after `Last-Event-ID`) and then
+stays open, pushing one `CUSTOM workbench.link` event per matching-tenant link publish
+(`{kind: "publish", channel, value, linkSeq, delivered, skipped, errors}`) or epoch
+rebase (`{kind: "rebase", from, epoch, cleared, linkSeq}`). Reaching `maxEvents`, the
+timeout, deletion of the view or an explicit close writes `RUN_FINISHED` and ends the SSE
+response, while a client disconnect silently drops the subscriber; closing is idempotent
+and tenant-scoped. Malformed `follow`/limit parameters answer 422 `E_VIEW_BAD_INPUT`, and
+missing views, non-SSE negotiation and invalid resume markers fail before response
+headers are written as 404/409 problem+json. Every subscription appends a
+`view.subscribe` audit entry carrying the digest of the open snapshot, which replay
+recomputes.
+
 Descriptors use a closed key set, JSON-only payloads that reject backend field names at any
 depth, content-derived view ids, and an optional ACL that is applied on read and removed from
 the response. Rendering is negotiated through a deterministic `RendererRegistry`:
@@ -454,9 +468,9 @@ an Export transcript button. Views and cached result sets can be deleted through
 `DELETE /workbench/views/{viewId}` and `DELETE /workbench/data/{queryRef}` (D-N9e): deleting a view
 evicts cached rows only when no remaining view or layout panel still references that `queryRef`,
 and whole-file state writes are serialized across processes by an exclusive lock file with
-stale-lock reclamation. A long-lived incremental subscription, a real OpenUI host rendering
-end-to-end, real control-plane action execution and multi-process state merging remain
-open.
+stale-lock reclamation. Long-lived incremental subscriptions are served by
+`GET /workbench/stream?follow=true`; a real OpenUI host rendering end-to-end, real
+control-plane action execution and multi-process state merging remain open.
 
 ### 3.8 AI extension provider plane
 

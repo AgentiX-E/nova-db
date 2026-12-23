@@ -1537,6 +1537,88 @@ document faces over committed ontology records, with an `ontology` startup block
   and a long-lived incremental subscription, real OpenUI host rendering end-to-end,
   real control-plane action execution and multi-process state merging remain open.
 
+## D-N9h corrections (benchmark provider 429 retry hardening and pacing)
+
+- **Modules.** New `.github/scripts/retry_policy.py` and `.github/scripts/test_retry_policy.py`;
+  rewritten `.github/scripts/check_embedding.py` and `.github/scripts/run_benchmark.py`;
+  updated `.github/workflows/ci.yml` (`py_compile` includes the new scripts) and
+  `.github/workflows/sota-benchmarks.yml` (bounded retry/pacing environment);
+  `packages/node/test/benchmark-scripts.test.ts` and the rate-limit section of
+  `docs/benchmarks/evaluation-protocol.md`.
+- **Behavior.** `RetryPolicy` bounds attempts (`max_attempts`, default 5), exponential
+  base/cap, wall-clock retry budget, per-attempt timeout and minimum request interval.
+  `parse_retry_after` accepts delta-seconds (clamped at zero) or an HTTP date relative to
+  a supplied clock and rejects NaN/infinite/malformed values. `backoff_seconds` honors
+  `Retry-After` when present and otherwise uses capped exponential backoff with
+  decorrelated full jitter in `[raw/2, raw]`. `RequestPacer` enforces the minimum interval
+  on a monotonic clock, and `request_with_retry` retries HTTP 429/500/502/503/504 and
+  transport failures up to the attempt limit and inside the wall-clock budget before
+  raising `ProviderFailure` with attempts, status, retry-after hints, detail and a
+  `rate_limited` flag. Persistent 429 responses are reported as `rate_limited` (embedding
+  exit 1 with attempts/status/retry-after; benchmark exit 4 and a partial report), never
+  as `quota_exhausted` or a balance/top-up diagnosis. Benchmark reports add
+  `request_attempts` and the effective `retry_policy`; budget stops exit 3; API keys never
+  appear in reports, summaries or stderr.
+- **Defects corrected during the iteration.** The previous benchmark runner used a fixed
+  `2*(attempt+1)` sleep with no `Retry-After`, jitter, pacing or wall-clock budget, and the
+  embedding probe had no retry at all while recording HTTP 429 as a degraded
+  quota-exhausted result. Both now share one bounded policy, and a stale duplicated
+  return/dead assignment in the rewritten scripts was removed. The document wording that
+  treated a 429 as evidence of an exhausted balance was retracted.
+- **Evidence.** 11 deterministic Python unit tests in `test_retry_policy.py` (injected
+  opener/clock/sleep/rng: policy validation, `Retry-After` seconds and HTTP dates,
+  jitter bounds, pacer spacing, 429+500 retry success, persistent 429 `rate_limited`,
+  non-retriable 4xx, budget stop before sleeping, transport-failure retry) run via a
+  subprocess from `benchmark-scripts.test.ts`, alongside 4 real local-HTTP Node tests
+  (embedding 429/429/200 -> attempts 3 and dimension/cost, persistent 429 report without
+  quota wording, benchmark 429 retry success with `request_attempts=3`, persistent 429
+  exit 4 and budget stop exit 3, no API key in reports). Verified by 591 real tests, 117
+  source files at or above 95 percent in all four dimensions (99 at 100 percent), lint
+  clean across 235 modules, the layout gate (11 documented packages, 0 known deviations)
+  and the documentation gate. Cost is CNY 0.
+
+## D-N9i corrections (Workbench long-lived incremental subscription)
+
+- **Modules.** `packages/extensions/workbench/src/{service.ts,gateway.ts}` and
+  `packages/node/test/workbench-follow.test.ts`.
+- **Behavior.** `GET /workbench/stream?viewId=...&follow=true&maxEvents=&timeoutMs=`
+  opens a long-lived SSE subscription. The response starts with the seven open view
+  snapshot events (`RUN_STARTED`, `STEP_STARTED`, `STATE_SNAPSHOT`, text start/content/end,
+  `STEP_FINISHED`), resumed after `Last-Event-ID` when supplied, and then emits one
+  `CUSTOM workbench.link` event for each tenant link publish
+  (`{kind: "publish", channel, value, linkSeq, delivered, skipped, errors}`) or epoch
+  rebase (`{kind: "rebase", from, epoch, cleared, linkSeq}`). Subscriptions are scoped by
+  tenant; `maxEvents` (1-100, default 10) and `timeoutMs` (1-120000, default 30000) bound
+  the lifetime. Reaching the limit, timing out, deleting the view or calling the returned
+  close handle writes `RUN_FINISHED` and ends the stream; a client disconnect removes the
+  subscriber without a finish frame; closing is idempotent. Invalid `follow`, limits
+  without `follow=true`, non-integer or out-of-range limits answer 422
+  `E_VIEW_BAD_INPUT`; missing views (404), non-SSE negotiation (409) and invalid resume
+  markers (409) fail before headers are written because the gateway writes the response
+  head lazily on the first frame. Each subscription audits `view.subscribe` with the
+  initial open-stream digest and replay recomputes it.
+- **Defects corrected during the iteration.** Writing the SSE response headers before
+  validating the view/transport would have turned a validation failure into a
+  headers-already-sent crash; the gateway now opens the response lazily on the first
+  sink write. A mapping-table view was initially used as the second view in the
+  service test and correctly failed closed with `E_NO_RENDERER`; the test now compiles a
+  second chart view.
+- **Evidence.** Two new tests: a service-level lifecycle test (missing view, non-SSE
+  negotiation, invalid resume marker, initial 7 events, tenant isolation, publish/rebase
+  payloads, maxEvents close, hidden publish after close, idempotent explicit close,
+  timeout close, client disconnect, resume from `Last-Event-ID`, deletion of a view
+  closing its subscribers while an unrelated view stays open, `view.subscribe` audit and
+  replay) and a real `createNovaServer` HTTP test using fetch streaming (initial frames,
+  `POST /workbench/link` publish and rebase delivered live, maxEvents end with
+  `RUN_FINISHED`, timeout + `Last-Event-ID` resume, client cancel, audit/replay and the
+  422/404/409 error matrix). Verified by 591 real tests, 117 source files at or above 95
+  percent in all four dimensions (99 at 100 percent; workbench `service.ts` and
+  `gateway.ts` 100 percent), lint clean across 235 modules, the layout gate (11
+  documented packages, 0 known deviations) and the documentation gate. Cost is CNY 0.
+- **Honest gaps.** The subscription is a tenant-scoped link feed (events are not filtered
+  per view), there is no multi-process subscriber merge, and real OpenUI host rendering
+  end-to-end and real control-plane action execution remain open.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -1596,10 +1678,11 @@ document faces over committed ontology records, with an `ontology` startup block
    Workbench view and result-set persistence on state schema version 2 by D-N9c, the
    Workbench reference page embedded AG-UI stream client by D-N9d, Workbench view
    deletion, cache eviction and cross-process state file locking by D-N9e, and Workbench
-   transcript export with bounded stream reconnection by D-N9f, and table column widths with
-   server-side sorting by D-N9g (WAL integration/CDC, transactions, consumer groups,
-   snappy/lz4, service-supplied condition keys, multi-process state merging, a long-lived
-   incremental subscription and real OpenUI host rendering remain open).
+   transcript export with bounded stream reconnection by D-N9f, table column widths with
+   server-side sorting by D-N9g, benchmark provider retry hardening by D-N9h and long-lived
+   incremental subscriptions by D-N9i (WAL integration/CDC, transactions, consumer groups,
+   snappy/lz4, service-supplied condition keys, multi-process state merging and real OpenUI
+   host rendering remain open).
 
 ## Rules for future iterations
 

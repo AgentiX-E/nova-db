@@ -28,7 +28,7 @@ import { isPlainObject } from './support/primitives.ts';
 import { NovaError } from './errors.ts';
 import type { WorkbenchQueryEngine } from './support/engine.ts';
 import { buildActionEvent, forwardTarget, parseActionRequest } from './actions.ts';
-import { AguiStream, formatSseStream, formatTranscriptText } from './agui.ts';
+import { AguiStream, formatSseFrame, formatSseStream, formatTranscriptText } from './agui.ts';
 import { WorkbenchAuditLog, replayAudit, type AuditAppendInput } from './audit.ts';
 import { DENIED_CHART_INPUT_KEYS, chartContract, compileChartBoard, openUiProgram, type ChartContractReport } from './charts.ts';
 import { localizeView } from './copy.ts';
@@ -94,6 +94,35 @@ export interface ViewReadOptions {
 export interface StreamOptions {
   readonly requirements?: TransportRequirements;
   readonly lastEventId?: string;
+}
+
+/** Transport sink for a long-lived incremental subscription stream. */
+export interface StreamSink {
+  write(chunk: string): void;
+  end(): void;
+  onClose(listener: () => void): void;
+}
+
+export interface FollowStreamOptions {
+  readonly requirements?: TransportRequirements;
+  readonly lastEventId?: string;
+  readonly maxEvents: number;
+  readonly timeoutMs: number;
+}
+
+export interface FollowStreamHandle {
+  readonly close: () => void;
+}
+
+interface FollowSubscriber {
+  readonly tenant: string;
+  readonly viewId: string;
+  readonly stream: AguiStream;
+  readonly sink: StreamSink;
+  readonly maxEvents: number;
+  emitted: number;
+  closed: boolean;
+  timer: ReturnType<typeof setTimeout> | undefined;
 }
 
 export interface WorkbenchAuditView {
@@ -305,6 +334,7 @@ export class WorkbenchService {
   readonly #copy: WorkbenchCopyConfig;
   readonly #links = new Map<string, LinkBus>();
   readonly #audits = new Map<string, WorkbenchAuditLog>();
+  readonly #followers = new Set<FollowSubscriber>();
   readonly #stateStore: WorkbenchStateStore | null;
 
   constructor(engine: WorkbenchQueryEngine, options: WorkbenchServiceOptions = {}) {
@@ -543,6 +573,11 @@ export class WorkbenchService {
     if (table === undefined || view === undefined) {
       throw new NovaError('E_VIEW_NOT_FOUND', `view ${viewId} does not exist`);
     }
+    for (const subscriber of [...this.#followers]) {
+      if (subscriber.tenant === tenant && subscriber.viewId === viewId) {
+        this.#closeFollow(subscriber, true);
+      }
+    }
     table.delete(viewId);
     if (table.size === 0) this.#views.delete(tenant);
     const ownRefs = new Set<string>();
@@ -727,6 +762,15 @@ export class WorkbenchService {
       ...(body.epoch === undefined ? {} : { epoch: body.epoch as number }),
     });
     this.#persist();
+    this.#notifyFollowers(tenant, {
+      kind: 'publish',
+      channel: delivery.channel,
+      value: delivery.value,
+      linkSeq: delivery.seq,
+      delivered: [...delivery.delivered],
+      skipped: [...delivery.skipped],
+      errors: delivery.errors as unknown as JsonValue,
+    });
     return delivery;
   }
 
@@ -743,6 +787,13 @@ export class WorkbenchService {
     }
     const result = this.#linkBus(tenant).rebase(epoch);
     this.#persist();
+    this.#notifyFollowers(tenant, {
+      kind: 'rebase',
+      from: result.from,
+      epoch: result.epoch,
+      cleared: [...result.cleared],
+      linkSeq: result.seq,
+    });
     return result;
   }
 
@@ -865,12 +916,14 @@ export class WorkbenchService {
   }
 
   #replayEntry(tenant: string, entry: WorkbenchAuditEntry): JsonValue {
-    if (entry.op === 'view.stream' || entry.op === 'view.transcript') {
+    if (entry.op === 'view.stream' || entry.op === 'view.transcript' || entry.op === 'view.subscribe') {
       const view = this.#views.get(tenant)?.get(entry.target);
       if (view === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${entry.target} does not exist`);
-      return entry.op === 'view.transcript'
-        ? formatTranscriptText(entry.target, this.#streamEvents(view, entry.roles))
-        : this.#streamText(view, entry.roles);
+      if (entry.op === 'view.transcript') {
+        return formatTranscriptText(entry.target, this.#streamEvents(view, entry.roles));
+      }
+      if (entry.op === 'view.subscribe') return this.#streamOpenText(view, entry.roles);
+      return this.#streamText(view, entry.roles);
     }
     if (entry.op === 'action.dispatch') {
       const view = this.#views.get(tenant)?.get(entry.target);
@@ -887,7 +940,11 @@ export class WorkbenchService {
     return formatSseStream(this.#streamEvents(view, roles));
   }
 
-  #streamEvents(view: ViewDescriptor, roles: readonly string[]): readonly AgUiEvent[] {
+  #streamOpenText(view: ViewDescriptor, roles: readonly string[]): string {
+    return formatSseStream(this.#openStream(view, roles).events);
+  }
+
+  #openStream(view: ViewDescriptor, roles: readonly string[]): AguiStream {
     const decision = this.#registry.negotiate(view, {});
     const redacted = applyViewAcl(view, roles).view;
     const stream = new AguiStream(`thread-${view.viewId}`, `run-${view.viewId}`);
@@ -896,14 +953,17 @@ export class WorkbenchService {
     stream.snapshot({ view: redacted as unknown as JsonValue });
     stream.text(`Rendered ${view.kind} with ${decision.renderer}`);
     stream.stepFinished('render');
+    return stream;
+  }
+
+  #streamEvents(view: ViewDescriptor, roles: readonly string[]): readonly AgUiEvent[] {
+    const stream = this.#openStream(view, roles);
     stream.finish();
     return stream.events;
   }
 
-  stream(tenant: string, viewId: string, roles: readonly string[] = [], options: StreamOptions = {}): string {
-    const view = this.#views.get(tenant)?.get(viewId);
-    if (view === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${viewId} does not exist`);
-    const decision = this.negotiateTransport(options.requirements ?? {});
+  #requireSse(requirements: TransportRequirements | undefined): void {
+    const decision = this.negotiateTransport(requirements ?? {});
     if (decision.transport.name !== 'sse') {
       throw new NovaError(
         'E_TRANSPORT_NOT_ACCEPTABLE',
@@ -911,11 +971,86 @@ export class WorkbenchService {
         { negotiated: decision.transport.name },
       );
     }
+  }
+
+  stream(tenant: string, viewId: string, roles: readonly string[] = [], options: StreamOptions = {}): string {
+    const view = this.#views.get(tenant)?.get(viewId);
+    if (view === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${viewId} does not exist`);
+    this.#requireSse(options.requirements);
     const events = this.#streamEvents(view, roles);
     const full = formatSseStream(events);
     this.#appendAudit(tenant, { op: 'view.stream', target: viewId, roles, result: full });
     if (options.lastEventId === undefined) return full;
     return formatSseStream(resumeFrom(events, options.lastEventId));
+  }
+
+  /**
+   * Open a long-lived incremental subscription: emit the initial snapshot
+   * (optionally after a `Last-Event-ID` marker) and then stream one
+   * `CUSTOM workbench.link` event per tenant link publish or rebase until the
+   * caller closes, the view is deleted, `maxEvents` live events were sent or
+   * `timeoutMs` elapses. Closing with a run finish event appends `RUN_FINISHED`.
+   */
+  follow(
+    tenant: string,
+    viewId: string,
+    roles: readonly string[],
+    options: FollowStreamOptions,
+    sink: StreamSink,
+  ): FollowStreamHandle {
+    const view = this.#views.get(tenant)?.get(viewId);
+    if (view === undefined) throw new NovaError('E_VIEW_NOT_FOUND', `view ${viewId} does not exist`);
+    this.#requireSse(options.requirements);
+    const stream = this.#openStream(view, roles);
+    const initial = stream.events;
+    const pending = options.lastEventId === undefined ? initial : resumeFrom(initial, options.lastEventId);
+    this.#appendAudit(tenant, {
+      op: 'view.subscribe',
+      target: viewId,
+      roles,
+      result: formatSseStream(initial),
+    });
+    for (const event of pending) sink.write(formatSseFrame(event));
+    const subscriber: FollowSubscriber = {
+      tenant,
+      viewId,
+      stream,
+      sink,
+      maxEvents: options.maxEvents,
+      emitted: 0,
+      closed: false,
+      timer: undefined,
+    };
+    sink.onClose(() => {
+      this.#closeFollow(subscriber, false);
+    });
+    subscriber.timer = setTimeout(() => {
+      this.#closeFollow(subscriber, true);
+    }, options.timeoutMs);
+    this.#followers.add(subscriber);
+    return { close: () => this.#closeFollow(subscriber, true) };
+  }
+
+  #notifyFollowers(tenant: string, value: JsonValue): void {
+    for (const subscriber of [...this.#followers]) {
+      if (subscriber.tenant !== tenant) continue;
+      const event = subscriber.stream.custom('workbench.link', value);
+      subscriber.sink.write(formatSseFrame(event));
+      subscriber.emitted += 1;
+      if (subscriber.emitted >= subscriber.maxEvents) this.#closeFollow(subscriber, true);
+    }
+  }
+
+  #closeFollow(subscriber: FollowSubscriber, emitFinish: boolean): void {
+    if (subscriber.closed) return;
+    subscriber.closed = true;
+    this.#followers.delete(subscriber);
+    clearTimeout(subscriber.timer);
+    if (emitFinish) {
+      const event = subscriber.stream.finish();
+      subscriber.sink.write(formatSseFrame(event));
+    }
+    subscriber.sink.end();
   }
 
   /**
