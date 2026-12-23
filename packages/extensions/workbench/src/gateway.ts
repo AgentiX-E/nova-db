@@ -194,6 +194,15 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         };
       });
 
+      host.add('DELETE', '/workbench/data/:queryRef', (params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        return {
+          status: 200,
+          results: workbench.evictData(ctx.tenant, params.queryRef!),
+          applied: lsn(),
+        };
+      });
+
       host.add('GET', '/workbench/views', (_params, ctx) => {
         checkQueryKeys(ctx.url, NO_QUERY_KEYS);
         return {
@@ -208,6 +217,15 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         return {
           status: 201,
           results: { view: workbench.storeDescriptor(ctx.tenant, ctx.body) },
+          applied: lsn(),
+        };
+      });
+
+      host.add('DELETE', '/workbench/views/:viewId', (params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        return {
+          status: 200,
+          results: workbench.deleteView(ctx.tenant, params.viewId!),
           applied: lsn(),
         };
       });

@@ -335,3 +335,64 @@ test('workbench routes enforce bearer auth while browser assets stay public', as
     await ts.close();
   }
 });
+
+test('workbench HTTP deletes views and evicts cached result sets while preserving shared references', async () => {
+  const ts = await start();
+  try {
+    await seedSales(ts.base);
+    const compiled = await call(ts.base, 'POST', '/workbench/charts/compile', {
+      question: 'Revenue by region',
+      query: { lang: 'sql', tables: ['sales'], text: 'SELECT region, revenue FROM sales' },
+    });
+    assert.equal(compiled.status, 200);
+    const view = asRecord(asRecord(assertEnvelope(compiled).results).view);
+    const viewId = String(view.viewId);
+    const queryRef = String(asRecord(view.payload).queryRef);
+
+    assertProblem(
+      await call(ts.base, 'DELETE', `/workbench/views/${viewId}?force=true`),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(await call(ts.base, 'DELETE', `/workbench/data/${queryRef}?x=1`), 400, 'E_VALIDATION_FAILED');
+    assertProblem(await call(ts.base, 'DELETE', '/workbench/views/missing'), 404, 'E_VIEW_NOT_FOUND');
+    assertProblem(await call(ts.base, 'DELETE', '/workbench/data/missing'), 404, 'E_NOT_FOUND');
+
+    const layout = await call(ts.base, 'POST', '/workbench/layouts', {
+      views: [{ viewId, region: 'main', weight: 1 }],
+    });
+    assert.equal(layout.status, 201);
+    const layoutId = String(asRecord(assertEnvelope(layout).results).viewId);
+
+    const deletedChart = await call(ts.base, 'DELETE', `/workbench/views/${viewId}`);
+    assert.equal(deletedChart.status, 200);
+    assert.deepEqual(asRecord(assertEnvelope(deletedChart).results), {
+      removed: viewId,
+      evictedQueryRefs: [],
+    });
+    assertProblem(await call(ts.base, 'GET', `/workbench/views/${viewId}`), 404, 'E_VIEW_NOT_FOUND');
+    assert.equal((await call(ts.base, 'GET', `/workbench/data/${queryRef}`)).status, 200);
+
+    const deletedLayout = await call(ts.base, 'DELETE', `/workbench/views/${layoutId}`);
+    assert.equal(deletedLayout.status, 200);
+    assert.deepEqual(asRecord(assertEnvelope(deletedLayout).results), {
+      removed: layoutId,
+      evictedQueryRefs: [queryRef],
+    });
+    assertProblem(await call(ts.base, 'GET', `/workbench/data/${queryRef}`), 404, 'E_NOT_FOUND');
+
+    const recompiled = await call(ts.base, 'POST', '/workbench/charts/compile', {
+      question: 'Revenue by region',
+      query: { lang: 'sql', tables: ['sales'], text: 'SELECT region, revenue FROM sales' },
+    });
+    assert.equal(recompiled.status, 200);
+    const recompiledView = asRecord(asRecord(assertEnvelope(recompiled).results).view);
+    const recompiledRef = String(asRecord(recompiledView.payload).queryRef);
+    const evicted = await call(ts.base, 'DELETE', `/workbench/data/${recompiledRef}`);
+    assert.equal(evicted.status, 200);
+    assert.deepEqual(asRecord(assertEnvelope(evicted).results), { evicted: recompiledRef, rows: 3 });
+    assertProblem(await call(ts.base, 'GET', `/workbench/data/${recompiledRef}`), 404, 'E_NOT_FOUND');
+  } finally {
+    await ts.close();
+  }
+});

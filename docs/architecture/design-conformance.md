@@ -1421,6 +1421,41 @@ document faces over committed ontology records, with an `ontology` startup block
   performs one-shot requests and explicit resume rather than an automatic reconnecting SSE
   subscription.
 
+## D-N9e corrections (Workbench view deletion, cache eviction, state lock)
+
+- **Modules.** `packages/extensions/workbench/src/{gateway.ts,service.ts,state.ts,errors.ts}`
+  and `packages/node/src/errors.ts`; evidence in `packages/node/test/workbench.test.ts`,
+  `workbench-http.test.ts` and `workbench-persistence.test.ts`.
+- **Behavior.** `DELETE /workbench/views/{viewId}` removes a stored descriptor, rejects
+  unknown views with 404 `E_VIEW_NOT_FOUND` and query strings with 400, and returns
+  `{removed, evictedQueryRefs}`: a `queryRef` found anywhere in the deleted payload is
+  evicted from the tenant cache only when no surviving view (layouts embed panel descriptors
+  and are scanned recursively) still references it. `DELETE /workbench/data/{queryRef}`
+  explicitly evicts one cached result set and returns `{evicted, rows}` or 404 `E_NOT_FOUND`.
+  `WorkbenchStateStore` now takes an exclusive lock file (`workbench-state.json.lock`,
+  pid and timestamp) around the temporary-file write and rename, waits up to a bounded
+  timeout and answers 409 `E_WORKBENCH_STATE_LOCKED` while another process holds a fresh
+  lock, reclaims locks older than the stale window or carrying malformed/non-finite
+  payloads, and always releases the lock. The new error code is registered in the node
+  catalog so structured cross-package recognition keeps working.
+- **Defects corrected during the iteration.** The first cross-process lock test failed
+  because extension errors are only recognised by the node `NovaError` through the
+  structured code catalogue; adding `E_WORKBENCH_STATE_LOCKED` to both catalogues fixed
+  the five-point structured recognition. The lock-holding child left its lock file behind
+  on `SIGTERM`, so the test child now unlinks the lock on termination.
+- **Evidence.** Three new tests: service deletion/eviction branch matrix (shared nested
+  reference, non-string `queryRef`, uncached ref, absent data table), HTTP delete routes
+  with a layout preserving a shared cache entry until the layout is deleted, and a real
+  second process holding the lock until killed followed by stale/malformed lock reclamation
+  and long-path/parent-file persistence failures. Verified by 580 real tests, 116 source
+  files at or above 95 percent in all four dimensions (99 at 100 percent), lint clean
+  across 232 modules, the layout gate (11 documented packages, 0 known deviations) and the
+  documentation gate. Cost is CNY 0.
+- **Honest gaps.** The lock serializes writes but does not merge separate processes'
+  in-memory tenants (last writer replaces the file); transcript export to a file, automatic
+  reconnecting subscriptions, real OpenUI host rendering end-to-end, real control-plane
+  action execution and table column widths/server-side sorting remain open.
+
 ## Remaining remediation sequence
 
 1. **P0 package and base-dependency restoration — DONE (D-N8b).** Workspace packages exist,
@@ -1477,10 +1512,12 @@ document faces over committed ontology records, with an `ontology` startup block
    modifiers (`ForAnyValue:`/`ForAllValues:`/`IfExists`) plus HTTP request context keys by
    D-N9a, Kafka magic-2 record batches, gzip/zstd compression and multi-version
    Metadata/Produce/Fetch/ListOffsets framing with bounded long polling by D-N9b, and
-   Workbench view and result-set persistence on state schema version 2 by D-N9c, and the
-   Workbench reference page embedded AG-UI stream client by D-N9d (WAL
+   Workbench view and result-set persistence on state schema version 2 by D-N9c, the
+   Workbench reference page embedded AG-UI stream client by D-N9d, and Workbench view
+   deletion, cache eviction and cross-process state file locking by D-N9e (WAL
    integration/CDC, transactions, consumer groups, snappy/lz4, service-supplied condition
-   keys, cross-process state file locking, transcript export and view deletion remain open).
+   keys, multi-process state merging, transcript export and real OpenUI host rendering
+   remain open).
 
 ## Rules for future iterations
 

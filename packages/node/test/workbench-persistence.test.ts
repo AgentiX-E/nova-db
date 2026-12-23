@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -826,6 +827,111 @@ test('workbench persistence can be disabled and reports write failures without l
     assert.equal(asRecord((rebased.channels as unknown[])[1]).value, null);
   } finally {
     if (running !== null) await running.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('workbench state store serializes writers with a cross-process file lock', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-lock-'));
+  const path = join(dir, WORKBENCH_STATE_FILENAME);
+  const lockPath = `${path}.lock`;
+  const child = spawn(
+    process.execPath,
+    [
+      '-e',
+      `const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(lockPath)}, JSON.stringify({ pid: process.pid, at: Date.now() })); process.on('SIGTERM', () => { fs.unlinkSync(${JSON.stringify(lockPath)}); process.exit(0); }); process.stdout.write('locked'); setTimeout(() => {}, 15000);`,
+    ],
+    { stdio: ['ignore', 'pipe', 'inherit'] },
+  );
+  try {
+    await new Promise<void>((resolve, reject) => {
+      child.stdout.once('data', () => resolve());
+      child.once('error', reject);
+    });
+    const store = new WorkbenchStateStore({ enabled: true, path, lockTimeoutMs: 40, lockRetryMs: 5 });
+    const started = Date.now();
+    assertNova(
+      () => store.save({ version: WORKBENCH_STATE_VERSION, tenants: {} }),
+      'E_WORKBENCH_STATE_LOCKED',
+      'workbench state file is locked by another process',
+    );
+    assert.equal(Date.now() - started >= 30, true);
+    assert.equal(existsSync(lockPath), true);
+    assert.equal(existsSync(path), false);
+    child.kill();
+    await new Promise<void>((resolve) => child.once('exit', () => resolve()));
+    store.save({
+      version: WORKBENCH_STATE_VERSION,
+      tenants: { default: { links: { epoch: 0, seq: 0, channels: [] }, audit: [] } },
+    });
+    assert.equal(existsSync(lockPath), false);
+    assert.deepEqual(store.load()?.tenants, {
+      default: { links: { epoch: 0, seq: 0, channels: [] }, audit: [] },
+    });
+
+    const lockedContents = [
+      JSON.stringify({ pid: 1, at: Date.now() - 60_000 }),
+      'not json',
+      '[]',
+      JSON.stringify({ pid: 1 }),
+      JSON.stringify({ at: null }),
+      '{"at":1e999}',
+    ];
+    const reclaim = new WorkbenchStateStore({
+      enabled: true,
+      path,
+      lockStaleMs: 1000,
+      lockTimeoutMs: 60,
+      lockRetryMs: 5,
+    });
+    for (const content of lockedContents) {
+      writeFileSync(lockPath, content, 'utf8');
+      reclaim.save({ version: WORKBENCH_STATE_VERSION, tenants: {} });
+      assert.equal(existsSync(lockPath), false);
+    }
+    writeFileSync(lockPath, JSON.stringify({ pid: 1, at: Date.now() }), 'utf8');
+    assertNova(
+      () => reclaim.save({ version: WORKBENCH_STATE_VERSION, tenants: {} }),
+      'E_WORKBENCH_STATE_LOCKED',
+      'workbench state file is locked by another process',
+    );
+    rmSync(lockPath, { force: true });
+
+    const directoryLock = join(dir, 'dir-lock.json.lock');
+    mkdirSync(directoryLock);
+    const dirLockStore = new WorkbenchStateStore({
+      enabled: true,
+      path: join(dir, 'dir-lock.json'),
+      lockTimeoutMs: 20,
+      lockRetryMs: 5,
+    });
+    assertNova(
+      () => dirLockStore.save({ version: WORKBENCH_STATE_VERSION, tenants: {} }),
+      'E_WORKBENCH_STATE_LOCKED',
+      'workbench state file is locked by another process',
+    );
+
+    const longPath = join(dir, `${'x'.repeat(252)}.json`);
+    const longStore = new WorkbenchStateStore({ enabled: true, path: longPath, lockTimeoutMs: 10 });
+    assertNova(
+      () => longStore.save({ version: WORKBENCH_STATE_VERSION, tenants: {} }),
+      'E_WORKBENCH_STATE_PERSIST_FAILED',
+      /unable to acquire workbench state lock|unable to persist workbench state/,
+    );
+
+    const fileParent = join(dir, 'not-a-directory');
+    writeFileSync(fileParent, 'x', 'utf8');
+    const parentStore = new WorkbenchStateStore({
+      enabled: true,
+      path: join(fileParent, WORKBENCH_STATE_FILENAME),
+    });
+    assertNova(
+      () => parentStore.save({ version: WORKBENCH_STATE_VERSION, tenants: {} }),
+      'E_WORKBENCH_STATE_PERSIST_FAILED',
+      /unable to persist workbench state/,
+    );
+  } finally {
+    if (child.exitCode === null) child.kill();
     rmSync(dir, { recursive: true, force: true });
   }
 });

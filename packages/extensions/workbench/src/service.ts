@@ -161,6 +161,21 @@ interface RestoredResultSet {
   readonly rows: readonly Readonly<Record<string, unknown>>[];
 }
 
+function collectQueryRefs(value: unknown, out: Set<string>): void {
+  if (Array.isArray(value)) {
+    for (const item of value) collectQueryRefs(item, out);
+    return;
+  }
+  if (!isPlainObject(value)) return;
+  for (const [key, child] of Object.entries(value)) {
+    if (key === 'queryRef') {
+      if (typeof child === 'string') out.add(child);
+    } else {
+      collectQueryRefs(child, out);
+    }
+  }
+}
+
 function restoreViews(raw: unknown, maxViews: number): readonly ViewDescriptor[] {
   if (!Array.isArray(raw)) throw workbenchStateCorrupt('views must be an array');
   if (raw.length > maxViews) {
@@ -487,6 +502,49 @@ export class WorkbenchService {
       throw new NovaError('E_NOT_FOUND', `result set ${queryRef} is not cached for this tenant`);
     }
     return { queryRef, columns: cached.columns, rows: cached.rows, rowCount: cached.rows.length };
+  }
+
+  evictData(tenant: string, queryRef: string): { readonly evicted: string; readonly rows: number } {
+    const table = this.#data.get(tenant);
+    const cached = table?.get(queryRef);
+    if (table === undefined || cached === undefined) {
+      throw new NovaError('E_NOT_FOUND', `result set ${queryRef} is not cached for this tenant`);
+    }
+    table.delete(queryRef);
+    if (table.size === 0) this.#data.delete(tenant);
+    this.#persist();
+    return { evicted: queryRef, rows: cached.rows.length };
+  }
+
+  deleteView(
+    tenant: string,
+    viewId: string,
+  ): { readonly removed: string; readonly evictedQueryRefs: readonly string[] } {
+    const table = this.#views.get(tenant);
+    const view = table?.get(viewId);
+    if (table === undefined || view === undefined) {
+      throw new NovaError('E_VIEW_NOT_FOUND', `view ${viewId} does not exist`);
+    }
+    table.delete(viewId);
+    if (table.size === 0) this.#views.delete(tenant);
+    const ownRefs = new Set<string>();
+    collectQueryRefs(view, ownRefs);
+    const survivingRefs = new Set<string>();
+    for (const remaining of this.#views.get(tenant)?.values() ?? []) {
+      collectQueryRefs(remaining, survivingRefs);
+    }
+    const data = this.#data.get(tenant);
+    const evictedQueryRefs: string[] = [];
+    if (data !== undefined) {
+      for (const queryRef of [...ownRefs].sort()) {
+        if (survivingRefs.has(queryRef) || !data.has(queryRef)) continue;
+        data.delete(queryRef);
+        evictedQueryRefs.push(queryRef);
+      }
+      if (data.size === 0) this.#data.delete(tenant);
+    }
+    this.#persist();
+    return { removed: viewId, evictedQueryRefs };
   }
 
   listViews(tenant: string): readonly { readonly viewId: string; readonly kind: string; readonly title?: string }[] {

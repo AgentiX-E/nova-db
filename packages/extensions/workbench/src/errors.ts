@@ -73,6 +73,7 @@ const CATALOG: Readonly<Record<string, ErrorSpec>> = {
   E_WINDOW_NOT_ARRAY: { status: 409, title: 'Window field is not an array', retryable: false },
   E_WINDOW_OUT_OF_RANGE: { status: 409, title: 'Window cursor is beyond the collection', retryable: false },
   E_WORKBENCH_STATE_CORRUPT: { status: 500, title: 'Persisted workbench session state is invalid', retryable: false },
+  E_WORKBENCH_STATE_LOCKED: { status: 409, title: 'Workbench state file is locked by another process', retryable: true },
   E_WORKBENCH_STATE_PERSIST_FAILED: { status: 500, title: 'Persisted workbench session state could not be written', retryable: true },
 };
 

@@ -721,11 +721,18 @@ to date."), while empty or unknown view ids show `E_VIEW_BAD_INPUT`/`E_VIEW_NOT_
 the alert element after resetting the event list and transcript.
 
 Implementation limits: this slice ships the `chart.board`, `workbench.table` and
-`workbench.layout` browser renderers and the `json` and `openui` adapters; link buses,
+`workbench.layout` browser renderers and the `json` and `openui` adapters. Views are
+deleted with `DELETE /workbench/views/{viewId}` and cached result sets with
+`DELETE /workbench/data/{queryRef}`; deleting a view evicts its cached rows only when no
+remaining view (including a layout panel) still references that `queryRef`. Link buses,
 audit logs, stored view descriptors and cached result sets persist to
 `workbench-state.json` by default (`workbench.persistence.enabled: true`), rewriting the
-whole state file on every publish, rebase, audit append, view/layout store or chart
-compile with no cross-process file lock for servers sharing one data directory. Cached
+whole state file on every publish, rebase, audit append, view/layout store, deletion or
+chart compile; writers in different processes sharing one data directory are serialized
+by an exclusive `workbench-state.json.lock` file (bounded wait, 409
+`E_WORKBENCH_STATE_LOCKED`, stale locks older than 30 s reclaimed), but the last writer's
+snapshot still replaces the whole file rather than merging concurrent processes' tenants.
+Cached
 result sets are snapshots of the rows at compile time rather than re-queried on restore,
 and a restarted server only serves `queryRef` rows that were cached before shutdown. Layout
 panels are composed in the browser but their data is fetched independently by `queryRef`;

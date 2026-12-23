@@ -1042,3 +1042,64 @@ test('workbench service session defaults, resume and audit replay drift detectio
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('workbench service deletes views, evicts unreferenced result sets and refuses missing resources', () => {
+  const dir = makeDir('novadb-wb-delete-');
+  const engine = openEngine(dir);
+  try {
+    engine.createTable({ tableName: 'sales', key: { partitionKey: 'region' } });
+    engine.putItem('sales', { partitionKey: 'East' }, { region: 'East', revenue: 120 });
+    engine.putItem('sales', { partitionKey: 'West' }, { region: 'West', revenue: 80 });
+    const service = new WorkbenchService(engine);
+    assertCode(() => service.deleteView('default', 'missing'), 'E_VIEW_NOT_FOUND');
+    assertCode(() => service.deleteView('ghost', 'missing'), 'E_VIEW_NOT_FOUND');
+    assertCode(() => service.evictData('default', 'missing'), 'E_NOT_FOUND');
+
+    const query = { lang: 'sql', tables: ['sales'], text: 'SELECT region, revenue FROM sales' };
+    const compiled = service.compileChart('default', { question: 'Revenue by region', query });
+    const queryRef = String(compiled.view.payload.queryRef);
+    const viewId = compiled.view.viewId;
+
+    service.storeDescriptor('default', {
+      viewId: 'view-nested-ref',
+      kind: 'mapping.table',
+      payload: { rows: [], extras: [5, { queryRef }] },
+    });
+    assert.deepEqual(service.deleteView('default', viewId), { removed: viewId, evictedQueryRefs: [] });
+    assert.equal(service.getData('default', queryRef).rowCount, 2);
+    assert.deepEqual(service.deleteView('default', 'view-nested-ref'), {
+      removed: 'view-nested-ref',
+      evictedQueryRefs: [queryRef],
+    });
+    assertCode(() => service.getData('default', queryRef), 'E_NOT_FOUND');
+    assert.deepEqual(service.listViews('default'), []);
+
+    const other = service.compileChart('default', { question: 'Revenue by region', query });
+    const otherRef = String(other.view.payload.queryRef);
+    service.storeDescriptor('default', {
+      viewId: 'view-non-string-ref',
+      kind: 'mapping.table',
+      payload: { queryRef: 7, items: [{ queryRef: 'not-cached' }] },
+    });
+    assert.deepEqual(service.deleteView('default', 'view-non-string-ref'), {
+      removed: 'view-non-string-ref',
+      evictedQueryRefs: [],
+    });
+    assert.equal(service.getData('default', otherRef).rowCount, 2);
+    assert.deepEqual(service.evictData('default', otherRef), { evicted: otherRef, rows: 2 });
+    assertCode(() => service.evictData('default', otherRef), 'E_NOT_FOUND');
+    assert.deepEqual(service.deleteView('default', other.view.viewId), {
+      removed: other.view.viewId,
+      evictedQueryRefs: [],
+    });
+
+    service.storeDescriptor('fresh', { viewId: 'view-no-data', kind: 'mapping.table', payload: {} });
+    assert.deepEqual(service.deleteView('fresh', 'view-no-data'), {
+      removed: 'view-no-data',
+      evictedQueryRefs: [],
+    });
+  } finally {
+    engine.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

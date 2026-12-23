@@ -1,10 +1,37 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname } from 'node:path';
 import { isPlainObject } from './support/primitives.ts';
 import { NovaError } from './errors.ts';
 
 export const WORKBENCH_STATE_VERSION = 2;
 export const WORKBENCH_STATE_FILENAME = 'workbench-state.json';
+export const WORKBENCH_STATE_LOCK_SUFFIX = '.lock';
+
+const DEFAULT_LOCK_TIMEOUT_MS = 2000;
+const DEFAULT_LOCK_STALE_MS = 30_000;
+const DEFAULT_LOCK_RETRY_MS = 5;
+const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms: number): void {
+  Atomics.wait(LOCK_SLEEP, 0, 0, ms);
+}
+
+export interface WorkbenchStateStoreOptions {
+  readonly enabled: boolean;
+  readonly path: string;
+  readonly lockTimeoutMs?: number;
+  readonly lockStaleMs?: number;
+  readonly lockRetryMs?: number;
+}
 
 /** Persisted workbench state: per-tenant link buses, audit chains, views and cached result sets. */
 export interface PersistedWorkbenchState {
@@ -40,15 +67,24 @@ export function workbenchStateText(value: unknown, field: string): string {
 /**
  * Atomic JSON state file for workbench session state. Reads reject malformed
  * envelopes and writes replace the target through a temporary file in the same
- * directory so a crash never leaves a half-written state file in place.
+ * directory so a crash never leaves a half-written state file in place. Writes
+ * are serialized across processes by an exclusive lock file that records the
+ * holder pid and acquisition time; locks older than the stale window are
+ * reclaimed so a crashed holder cannot block persistence forever.
  */
 export class WorkbenchStateStore {
   readonly #enabled: boolean;
   readonly #path: string;
+  readonly #lockTimeoutMs: number;
+  readonly #lockStaleMs: number;
+  readonly #lockRetryMs: number;
 
-  constructor(options: { readonly enabled: boolean; readonly path: string }) {
+  constructor(options: WorkbenchStateStoreOptions) {
     this.#enabled = options.enabled;
     this.#path = options.path;
+    this.#lockTimeoutMs = options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
+    this.#lockStaleMs = options.lockStaleMs ?? DEFAULT_LOCK_STALE_MS;
+    this.#lockRetryMs = options.lockRetryMs ?? DEFAULT_LOCK_RETRY_MS;
   }
 
   get enabled(): boolean {
@@ -89,8 +125,10 @@ export class WorkbenchStateStore {
   save(state: PersistedWorkbenchState): void {
     if (!this.#enabled) return;
     const temporary = `${this.#path}.tmp`;
+    let release: (() => void) | undefined;
     try {
       mkdirSync(dirname(this.#path), { recursive: true });
+      release = this.#acquireLock();
       writeFileSync(temporary, `${JSON.stringify(state)}\n`, { encoding: 'utf8', mode: 0o600 });
       renameSync(temporary, this.#path);
     } catch (error) {
@@ -99,10 +137,73 @@ export class WorkbenchStateStore {
       } catch {
         // The temporary path may not exist or may itself be a directory.
       }
+      if (error instanceof NovaError) throw error;
       throw new NovaError(
         'E_WORKBENCH_STATE_PERSIST_FAILED',
         `unable to persist workbench state: ${String(error)}`,
       );
+    } finally {
+      release?.();
+    }
+  }
+
+  #acquireLock(): () => void {
+    const lockPath = `${this.#path}${WORKBENCH_STATE_LOCK_SUFFIX}`;
+    const deadline = Date.now() + this.#lockTimeoutMs;
+    for (;;) {
+      try {
+        const fd = openSync(lockPath, 'wx', 0o600);
+        try {
+          writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }), 'utf8');
+        } finally {
+          closeSync(fd);
+        }
+        return () => {
+          try {
+            unlinkSync(lockPath);
+          } catch {
+            // A stale-lock reclaimer may already have removed the lock file.
+          }
+        };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+          throw new NovaError(
+            'E_WORKBENCH_STATE_PERSIST_FAILED',
+            `unable to acquire workbench state lock: ${String(error)}`,
+          );
+        }
+        this.#reclaimStaleLock(lockPath);
+        if (Date.now() >= deadline) {
+          throw new NovaError(
+            'E_WORKBENCH_STATE_LOCKED',
+            'workbench state file is locked by another process',
+          );
+        }
+        sleepSync(this.#lockRetryMs);
+      }
+    }
+  }
+
+  #reclaimStaleLock(lockPath: string): void {
+    let raw: string;
+    try {
+      raw = readFileSync(lockPath, 'utf8');
+    } catch {
+      return;
+    }
+    let stale = true;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      const at = isPlainObject(parsed) ? parsed.at : undefined;
+      stale = typeof at !== 'number' || !Number.isFinite(at) || Date.now() - at > this.#lockStaleMs;
+    } catch {
+      // Malformed lock content is treated as stale.
+    }
+    if (!stale) return;
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      // Another process may have released or reclaimed the lock concurrently.
     }
   }
 }
