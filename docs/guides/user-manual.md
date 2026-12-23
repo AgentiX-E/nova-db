@@ -1758,14 +1758,14 @@ A federation extension is attached by
 
 | Route | Behavior |
 |---|---|
-| `GET /capabilities` | Cluster profile capabilities: `cluster`, `multi-raft`, `read-index`, `lease-read`, `snapshots`, `fencing`, `idempotency`, `kv`, plus `mtls` when consensus TLS is configured and `federation` when a federation block is configured |
+| `GET /capabilities` | Cluster profile capabilities: `cluster`, `multi-raft`, `read-index`, `lease-read`, `snapshots`, `fencing`, `idempotency`, `kv`, plus `mtls` when consensus TLS is configured, `mtls-crl` when that TLS carries a revocation list and `federation` when a federation block is configured |
 | `GET /cluster?include=...` | `groups`, `topology`, `liveness`, `federation`, `capacity` or `all`; `include=federation` echoes `{allow, timeoutMs, quotaPerMinute, remoteKnowsLocalWatermark: false}` from the `federation` block without ever echoing `authToken` |
 | `POST /cluster` | `READ_BARRIER` (`201`, optional `consistencyLevel`, `groupId`), `SHUTDOWN` (`204`), `CROSS_GROUP_TX` (`409 E_CROSS_GROUP_ATOMIC_DISABLED`) |
 | `POST /barriers` | Read barrier with optional `{consistencyLevel, groupId}`; returns `201` with `barrierId`, `readBarrier: "READ_INDEX"`, `consistencyLevel`, `lsn`, `epoch`, `mode` |
 | `GET /control/cluster/groups` | Per-group role, term, leader, replica count and commit index |
 | `GET /control/cluster/groups/{groupId}` | Group status, replication cursors and partitioned peer ids |
 | `GET /control/cluster/groups/{groupId}/leader` | Leader id, leader Raft port, term and whether this node is partitioned from a majority |
-| `GET /control/cluster/replicas` | Local node identity, ports, `transport` (`tcp` or `mtls`) and per-group role summary |
+| `GET /control/cluster/replicas` | Local node identity, ports, `transport` (`tcp` or `mtls`), and for TLS nodes `tlsReloads` and `revocation` (`none` or `crl`), plus per-group role summary |
 | `POST /control/cluster/checkpoint` | Compact a group's applied prefix into a snapshot; body `{"groupId":"1"}` |
 | `POST /control/cluster/partitions` | Inject or clear a bidirectional partition: `{"groupId":"1","nodeIds":["node-2"],"on":true}` |
 | `DELETE /control/cluster/partitions/{partitionId}` | Remove one partition record (`{groupId}-{nodeId}`) |
@@ -1799,18 +1799,33 @@ attached, the node adds the federation capability and control routes described i
 with `409 E_FEDERATION_READ_ONLY`.
 
 Consensus transport mutual TLS is configured through `ClusterNodeConfig.tls:
-{cert, key, ca}` (inline PEM strings) or the `novadb-cluster` / `novadb-federation` CLI
-flags `--tls-cert <pem>`, `--tls-key <pem>` and `--tls-ca <pem>` (all three together; the
+{cert, key, ca, crl?}` (inline PEM strings) or the `novadb-cluster` / `novadb-federation`
+CLI flags `--tls-cert <pem>`, `--tls-key <pem>`, `--tls-ca <pem>` and optional
+`--tls-crl <pem>` (the first three always together; the
 federation CLI keeps `--federation-tls-*` for its federation peer transport). The
 certificate common name must equal the node id, the private key must match the
-certificate, and the CA must parse as X.509. With TLS configured, both ends require TLS 1.3
+certificate, and the CA must parse as X.509. An optional `crl` must parse as a PEM X.509
+revocation list and is enforced on both handshake directions. With TLS configured, both
+ends require TLS 1.3
 mutual authentication against that CA: a client certificate whose common name is not a
 configured peer node id is rejected, a server certificate whose common name differs from
-the dialled peer id is rejected, and an inbound frame whose `from` field differs from the
+the dialled peer id is rejected, a certificate serial listed in the configured CRL is
+rejected in either direction, and an inbound frame whose `from` field differs from the
 authenticated certificate identity is answered with `E_UNAUTHORIZED` without calling the
-handler. `GET /capabilities` then advertises `mtls`, `GET /control/cluster/replicas`
-reports `transport: "mtls"` instead of `"tcp"`, and the HTTP surface still enforces its
-own bearer-token authentication.
+handler. `GET /capabilities` then advertises `mtls` (and `mtls-crl` when a revocation list
+is configured), `GET /control/cluster/replicas` reports `transport: "mtls"` with
+`tlsReloads` and `revocation`, and the HTTP surface still enforces its own bearer-token
+authentication.
+
+Credentials rotate without restarting: send `SIGHUP` to a `novadb-cluster` or
+`novadb-federation` process after replacing the certificate, key, CA or CRL files on disk.
+The process re-reads the same paths, validates the new material and calls
+`ClusterNode.reloadTls`, which swaps both the listener secure context and dial material,
+drops existing connections so every peer re-authenticates, fails pending calls with
+`E_CLOSED` and increments `tlsReloads`; an invalid file set logs `TLS reload failed: ...`
+and keeps the previous credentials serving. Library embeddings call `reloadTls` directly
+with `{cert, key, ca, crl?}` and get `ClusterConfigError` for closed nodes, non-TLS nodes
+or invalid material.
 
 ### 9.2 Multi-cluster federation runtime
 

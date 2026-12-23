@@ -1,4 +1,5 @@
 import { createHash, createPrivateKey, timingSafeEqual, X509Certificate } from 'node:crypto';
+import { createSecureContext } from 'node:tls';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type {
@@ -89,6 +90,8 @@ export interface ClusterTlsConfig {
   readonly cert: string;
   readonly key: string;
   readonly ca: string;
+  /** Optional PEM-encoded X.509 revocation list enforced on both directions. */
+  readonly crl?: string;
 }
 
 export interface ClusterNodeConfig {
@@ -168,13 +171,14 @@ function parseClusterTls(value: unknown, nodeId: string): ClusterTlsConfig | nul
   if (value === undefined) return null;
   if (!isRecord(value)) throw new ClusterConfigError('tls must be an object');
   for (const key of Object.keys(value)) {
-    if (key !== 'cert' && key !== 'key' && key !== 'ca') {
+    if (key !== 'cert' && key !== 'key' && key !== 'ca' && key !== 'crl') {
       throw new ClusterConfigError(`tls.${key} is not a supported field`);
     }
   }
   const cert = tlsPem(value['cert'], 'tls.cert');
   const key = tlsPem(value['key'], 'tls.key');
   const ca = tlsPem(value['ca'], 'tls.ca');
+  const crl = 'crl' in value ? tlsPem(value['crl'], 'tls.crl') : undefined;
   try {
     const certificate = new X509Certificate(cert);
     new X509Certificate(ca);
@@ -188,7 +192,14 @@ function parseClusterTls(value: unknown, nodeId: string): ClusterTlsConfig | nul
     if (error instanceof ClusterConfigError) throw error;
     throw new ClusterConfigError('tls must carry valid certificate, key and CA PEM blocks');
   }
-  return Object.freeze({ cert, key, ca });
+  if (crl !== undefined) {
+    try {
+      createSecureContext({ crl });
+    } catch {
+      throw new ClusterConfigError('tls.crl must be a valid PEM X.509 CRL');
+    }
+  }
+  return Object.freeze({ cert, key, ca, ...(crl === undefined ? {} : { crl }) });
 }
 
 function expectNodeId(value: unknown, path: string): string {
@@ -438,7 +449,9 @@ export class ClusterNode {
   readonly #partitions = new Map<string, ClusterPartitionRecord>();
   readonly #router = new Router<HttpContext, ClusterReply>();
   readonly #federation: ClusterFederationExtension | null;
-  readonly #capabilities: readonly string[];
+  #capabilities: readonly string[];
+  #tls: ClusterTlsConfig | null;
+  #tlsReloads = 0;
   #httpServer: Server | null = null;
   #httpPort: number | null = null;
   #closing: Promise<void> | null = null;
@@ -446,6 +459,7 @@ export class ClusterNode {
 
   constructor(config: ClusterNodeConfig) {
     this.config = parseClusterNodeConfig(config);
+    this.#tls = this.config.tls;
     for (const peer of this.config.peers) this.#peerById.set(peer.nodeId, peer);
     this.#transport = new ClusterTransport({
       nodeId: this.config.nodeId,
@@ -453,7 +467,7 @@ export class ClusterNode {
       port: this.config.raftPort,
       peers: this.config.peers,
       handler: (from, message) => this.#onMessage(from, message),
-      ...(this.config.tls === null ? {} : { tls: this.config.tls }),
+      ...(this.#tls === null ? {} : { tls: this.#tls }),
     });
     const members = [this.config.nodeId, ...this.config.peers.map((peer) => peer.nodeId)];
     const identity = assignNodeNumbers(members);
@@ -464,10 +478,7 @@ export class ClusterNode {
       isPartitioned: (groupId, peerId) => this.#isPartitioned(groupId, peerId),
     });
     const groupIds = Array.from({ length: this.config.groups }, (_value, index) => String(index + 1));
-    const capabilities = [...CLUSTER_CAPABILITIES];
-    if (this.config.tls !== null) capabilities.push('mtls');
-    if (this.config.federation !== undefined) capabilities.push('federation');
-    this.#capabilities = Object.freeze(capabilities);
+    this.#capabilities = this.#collectCapabilities();
     this.#federation =
       this.config.federation === undefined
         ? null
@@ -500,6 +511,40 @@ export class ClusterNode {
 
   get raftPort(): number | null {
     return this.#transport.boundPort;
+  }
+
+  /**
+   * Validate and hot-rotate the consensus transport TLS material (certificate,
+   * private key, trust anchors and optional revocation list). The listener and
+   * every new dial switch to the new material and existing connections are
+   * dropped so all peers re-authenticate. Invalid material throws a
+   * ClusterConfigError while the active credentials keep serving.
+   */
+  reloadTls(tls: ClusterTlsConfig): void {
+    if (this.#closing !== null) {
+      throw new ClusterConfigError('cluster node is closed');
+    }
+    if (this.#tls === null) {
+      throw new ClusterConfigError('cluster node was not configured with tls');
+    }
+    const next = parseClusterTls(tls, this.config.nodeId);
+    if (next === null) {
+      throw new ClusterConfigError('tls must be an object');
+    }
+    this.#transport.updateTls(next);
+    this.#tls = next;
+    this.#tlsReloads += 1;
+    this.#capabilities = this.#collectCapabilities();
+  }
+
+  #collectCapabilities(): readonly string[] {
+    const capabilities = [...CLUSTER_CAPABILITIES];
+    if (this.#tls !== null) {
+      capabilities.push('mtls');
+      if (this.#tls.crl !== undefined) capabilities.push('mtls-crl');
+    }
+    if (this.config.federation !== undefined) capabilities.push('federation');
+    return Object.freeze(capabilities);
   }
 
   async start(): Promise<ClusterNodeAddress> {
@@ -913,7 +958,13 @@ export class ClusterNode {
       host: this.config.host,
       raftPort: this.#transport.boundPort,
       httpPort: this.#httpPort,
-      transport: this.config.tls === null ? 'tcp' : 'mtls',
+      transport: this.#tls === null ? 'tcp' : 'mtls',
+      ...(this.#tls === null
+        ? {}
+        : {
+            tlsReloads: this.#tlsReloads,
+            revocation: this.#tls.crl === undefined ? 'none' : 'crl',
+          }),
       groups: this.groupStatuses().map((status) => ({
         groupId: status.groupId,
         role: status.role,

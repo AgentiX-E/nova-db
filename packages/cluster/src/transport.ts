@@ -1,7 +1,7 @@
 import { createServer, connect } from 'node:net';
 import type { Server, Socket } from 'node:net';
 import { createServer as createTlsServer, connect as connectTls } from 'node:tls';
-import type { PeerCertificate } from 'node:tls';
+import type { PeerCertificate, Server as TlsServer } from 'node:tls';
 import {
   CLUSTER_PROTOCOL_VERSION,
   ClusterFrameDecoder,
@@ -32,6 +32,8 @@ export interface ClusterTransportTls {
   readonly cert: string;
   readonly key: string;
   readonly ca: string;
+  /** Optional PEM-encoded X.509 revocation list enforced on both handshake directions. */
+  readonly crl?: string;
 }
 
 export interface ClusterTransportOptions {
@@ -52,13 +54,28 @@ function peerCommonName(certificate: PeerCertificate): string | null {
   return typeof commonName === 'string' && commonName.length > 0 ? commonName : null;
 }
 
+function tlsMaterial(tls: ClusterTransportTls): {
+  readonly cert: string;
+  readonly key: string;
+  readonly ca: string;
+  readonly crl?: string;
+} {
+  return {
+    cert: tls.cert,
+    key: tls.key,
+    ca: tls.ca,
+    ...(tls.crl === undefined ? {} : { crl: tls.crl }),
+  };
+}
+
 /**
  * Length-prefixed CRC32 frame transport over real TCP sockets. Requests are
  * multiplexed per peer by rpcId; a dropped connection fails every pending
  * call on that peer, and the next call reconnects. When `tls` is supplied the
  * listener and every dial require TLS 1.3 with CA-verified certificates whose
  * common name equals the peer's node id, and inbound frames must carry that
- * authenticated sender identity.
+ * authenticated sender identity. TLS credentials may be hot-rotated through
+ * `updateTls`, which swaps the listener context and drops existing connections.
  */
 export class ClusterTransport {
   readonly #nodeId: string;
@@ -66,7 +83,7 @@ export class ClusterTransport {
   readonly #port: number;
   readonly #peers = new Map<string, ClusterTransportPeer>();
   readonly #handler: (from: string, message: ClusterMessage) => Promise<ClusterMessage | null>;
-  readonly #tls: ClusterTransportTls | null;
+  #tls: ClusterTransportTls | null;
   readonly #sockets = new Set<Socket>();
   readonly #outgoing = new Map<string, Socket>();
   readonly #pending = new Map<string, Map<number, PendingCall>>();
@@ -104,9 +121,7 @@ export class ClusterTransport {
           ? createServer((socket) => accept(socket, null))
           : createTlsServer(
               {
-                cert: this.#tls.cert,
-                key: this.#tls.key,
-                ca: this.#tls.ca,
+                ...tlsMaterial(this.#tls),
                 requestCert: true,
                 rejectUnauthorized: true,
                 minVersion: 'TLSv1.3',
@@ -156,6 +171,31 @@ export class ClusterTransport {
         server.close(() => resolve());
       });
     }
+  }
+
+  /**
+   * Atomically rotate TLS credentials on a TLS-enabled transport. The listener
+   * switches to a fresh secure context, new dials use the updated material and
+   * every existing socket is dropped so peers must re-authenticate. Pending
+   * calls fail with `E_CLOSED`; a secure-context rejection leaves the previous
+   * credentials active.
+   */
+  updateTls(tls: ClusterTransportTls): void {
+    if (this.#tls === null) {
+      throw new ClusterTransportError('E_TLS_NOT_CONFIGURED', 'transport is not configured with TLS');
+    }
+    const server = this.#server;
+    if (server !== null) {
+      (server as TlsServer).setSecureContext(tlsMaterial(tls));
+    }
+    this.#tls = tls;
+    for (const pending of this.#pending.values()) {
+      for (const call of pending.values()) {
+        call.finish(new ClusterTransportError('E_CLOSED', 'TLS credentials were rotated'));
+      }
+    }
+    for (const socket of this.#sockets) socket.destroy();
+    this.#outgoing.clear();
   }
 
   request(peerId: string, message: ClusterMessage, timeoutMs: number): Promise<ClusterMessage> {
@@ -258,9 +298,7 @@ export class ClusterTransport {
           : connectTls({
               host: peer.host,
               port: peer.port,
-              cert: tls.cert,
-              key: tls.key,
-              ca: tls.ca,
+              ...tlsMaterial(tls),
               minVersion: 'TLSv1.3',
               rejectUnauthorized: true,
               checkServerIdentity: (_hostname, certificate) =>
@@ -268,9 +306,19 @@ export class ClusterTransport {
                   ? undefined
                   : new Error(`certificate common name does not match peer ${peer.nodeId}`),
             });
+      this.#sockets.add(socket);
+      socket.once('close', () => this.#sockets.delete(socket));
       const readyEvent = tls === null ? 'connect' : 'secureConnect';
       socket.once(readyEvent, onReady);
       socket.once('error', onError);
+      socket.once('close', () => {
+        reject(
+          new ClusterTransportError(
+            tls === null ? 'E_CONNECT_FAILED' : 'E_TLS_FAILED',
+            `connection to ${peerId} closed before it was ready`,
+          ),
+        );
+      });
     });
   }
 
@@ -300,7 +348,8 @@ export class ClusterTransport {
       // Errors surface through the close handler below.
     });
     socket.on('close', () => {
-      if (this.#outgoing.get(peerId) === socket) this.#outgoing.delete(peerId);
+      if (this.#outgoing.get(peerId) !== socket) return;
+      this.#outgoing.delete(peerId);
       this.#failPeer(peerId, new ClusterTransportError('E_CLOSED', `connection to ${peerId} closed`));
     });
   }

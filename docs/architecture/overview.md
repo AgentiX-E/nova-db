@@ -164,7 +164,17 @@ group and connects the same peers over a real TCP transport.
   field differs from the authenticated certificate identity is answered with `E_UNAUTHORIZED`
   without invoking the handler. The node advertises the `mtls` capability bit and reports
   `transport: "mtls"` (otherwise `"tcp"`) in `GET /control/cluster/replicas`; the HTTP
-  surface keeps its own bearer-token gate.
+  surface keeps its own bearer-token gate. `tls.crl` (D-N11b) carries an optional PEM
+  X.509 revocation list validated with `createSecureContext` and enforced on both
+  handshake directions. Credentials rotate at runtime through `ClusterTransport.updateTls`
+  and `ClusterNode.reloadTls`: the replacement passes the same validation, the listener
+  secure context is swapped atomically, existing and in-flight sockets are dropped and
+  pending calls fail with `E_CLOSED`, and a secure-context failure leaves the old
+  credentials serving. A node with active TLS advertises `mtls-crl` when a revocation list
+  is configured, and replica summaries add `tlsReloads` and `revocation: "none"|"crl"`.
+  Both CLIs accept `--tls-crl` and on `SIGHUP` re-read cert, key, CA and CRL files and call
+  `reloadTls`, keeping the old context and logging a named failure if the new files are
+  invalid.
 - **Partitions and forwarding.** A follower forwards writes and reads to its known leader.
   Injected partitions block both outbound and inbound traffic for named peers; without a
   reachable majority, writes fail with `E_NO_QUORUM` and linearizable reads fail with

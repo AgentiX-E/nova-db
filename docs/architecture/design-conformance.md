@@ -1847,8 +1847,9 @@ document faces over committed ontology records, with an `ontology` startup block
    rows, mTLS peer transport over the base `TcpSecureTransport`, independent per-DC
    three-replica Raft group sets with gateway federation and multi-process peer-loss,
    dead-letter and retry-recovery evidence are implemented and tested.
-4. **P1 transport and topology evidence.** Cluster consensus transport mTLS is DONE in
-   D-N11a (federation mTLS is DONE in D-N8f); long-running public nemesis/Jepsen-style
+4. **P1 transport and topology evidence.** Cluster consensus transport mTLS and runtime
+   credential rotation with revocation lists are DONE in D-N11a and D-N11b (federation
+   mTLS is DONE in D-N8f); long-running public nemesis/Jepsen-style
    partition-heal reports and cross-DC latency/throughput measurements per the evaluation
    protocol remain open.
 5. **P0 package layout remediation — DONE (D-N8l, D-N8m, D-N8n, D-N8o).**
@@ -2768,6 +2769,51 @@ document faces over committed ontology records, with an `ontology` startup block
   capability test rather than a full three-process federation TLS run; cross-group atomic
   coordination, OWL 2 DL classification, OGC/Trino and PostgreSQL remaining capabilities
   are unchanged open P1 items.
+
+## D-N11b corrections (cluster consensus transport credential rotation and revocation)
+
+- **Gap.** D-N11a enabled mutual TLS on the cluster consensus transport but required a
+  restart to replace certificates, had no way to revoke a compromised peer certificate and
+  recorded no rotation or revocation state. Its honest-remaining list named rotation and
+  revocation as open.
+- **Implementation.** `ClusterTransportTls` gains optional `crl` (PEM X.509 revocation
+  list); `createTlsServer` and `connectTls` pass it to both handshake directions, so a
+  serial revoked by the CA-signed list is refused on inbound and outbound connections.
+  `ClusterTransport.updateTls` rejects plain transports with `E_TLS_NOT_CONFIGURED`,
+  builds the replacement secure context first via `setSecureContext` (so invalid material
+  throws before anything changes), swaps the dial material, fails all pending calls with
+  `E_CLOSED`, destroys every tracked incoming, outgoing and in-flight socket and clears
+  the outgoing map. Outgoing socket close handlers now fail the peer only while that
+  socket is still the current one, so a stale close cannot reject calls placed after a
+  rotation. `ClusterNodeConfig` accepts `tls.crl`, validated as a non-empty PEM string and
+  parsed with `createSecureContext` (named error `tls.crl must be a valid PEM X.509 CRL`).
+  `ClusterNode.reloadTls` refuses closed nodes and nodes without TLS, validates replacement
+  material through the same parser (`CN === nodeId`, private-key match, CRL parse), calls
+  `updateTls`, and refreshes capabilities (`mtls`, plus `mtls-crl` when a CRL is active)
+  and replica summary fields `tlsReloads` and `revocation: "none"|"crl"`. Both
+  `novadb-cluster` and `novadb-federation` accept `--tls-crl` (requires cert/key/ca) and
+  register a `SIGHUP` handler that re-reads the PEM files and calls `reloadTls`, logging
+  `TLS reload failed: ...` and keeping the active material when validation fails.
+
+- **Evidence.** `packages/cluster/test/cluster-mtls-rotation.test.ts` adds 8 real tests:
+  bidirectional CRL refusal (a revoked client never reaches the handler; a client whose
+  CRL revokes the server certificate fails with `E_TLS_FAILED`), hot rotation that revokes
+  the old client serial and recovers with a replacement certificate, plain-transport
+  refusal, a pre-start update, an invalid CRL leaving the active context serving, the node
+  reload validation/counter/capability matrix, a real `novadb-cluster` process rotating
+  files on `SIGHUP` and surviving a bad reload, CLI flag and material validation for both
+  binaries, and federation CLI startup with `--tls-crl`. The fixture generates CA-signed
+  CRLs with `openssl ca -gencrl` from a revoked-serial index. Coverage gate result: 824
+  real tests (823 pass, one `psql` interoperability test skipped because `psql` is absent
+  in this sandbox), 134 source files at or above 95 percent in all four dimensions with
+  112 at 100 percent, lint clean across 284 modules, layout gate 11 documented packages
+  with 0 deviations, documentation gate passing; cost CNY 0.
+- **Honest remaining.** The cluster HTTP gateway still uses its HTTP-level bearer token
+  (not TLS); CRL issuance and refresh cadence are the operator's responsibility (no OCSP
+  stapling); rotation is in-memory and a restarted CLI re-reads its original file paths;
+  federation's own peer transport has no rotation or CRL hook yet; the three-process
+  federation plus cluster dual-mTLS run and cross-group atomic coordination, OWL 2 DL
+  classification, OGC/Trino and PostgreSQL remaining capabilities remain open P1 items.
 
 ## Rules for future iterations
 
