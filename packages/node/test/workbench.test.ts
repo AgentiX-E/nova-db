@@ -749,6 +749,9 @@ test('UI manifest derives entries from renderers and validates modules, exports 
   assert.equal(loadUiAsset('/workbench/ui')?.body, html.body);
   assert.match(loadUiAsset('/workbench/ui/app.mjs')?.contentType ?? '', /^text\/javascript/);
   assert.match(loadUiAsset('/workbench/ui/renderers.mjs')?.body ?? '', /renderChartBoard/);
+  assert.match(loadUiAsset('/workbench/ui/renderers.mjs')?.body ?? '', /buildChartShape/);
+  assert.match(loadUiAsset('/workbench/ui/chart-shape.mjs')?.body ?? '', /buildChartShape/);
+  assert.match(loadUiAsset('/workbench/ui/chart-shape.mjs')?.contentType ?? '', /^text\/javascript/);
   assert.match(loadUiAsset('/workbench/ui/renderers.mjs')?.body ?? '', /renderLayoutBoard/);
   assert.match(loadUiAsset('/workbench/ui/renderers.mjs')?.body ?? '', /renderTableBoard/);
   assert.match(loadUiAsset('/workbench/ui/openui-runtime.js')?.contentType ?? '', /^text\/javascript/);

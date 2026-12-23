@@ -510,7 +510,13 @@ the page imports the bundle on demand behind the Render with OpenUI runtime togg
 the compile stream incrementally and feeds every delta into the official `Renderer`
 (`isStreaming` true until the stream completes), renders the injected `Nl2Chart` chart and
 table from `GET /workbench/data/{queryRef}` and exposes parse and streaming state through
-`data-openui-*` attributes. Stored views keep the framework-free manifest renderers.
+`data-openui-*` attributes. Since D-N9y `ui/chart-shape.mjs` is the single geometry source
+for both renderers: it turns the server-chosen mark (`bar`, `line`, `pie` or `scatter`, with
+an unknown mark falling back to bars) and the rows into an SVG shape list, the manifest
+renderer and the React `Nl2Chart` component both map that list into elements, and the page
+reads `payload.mark` from the stored view descriptor before streaming so
+`mountOpenUiHost` can switch marks through `setMark(mark)` and publish `data-openui-mark`
+without refetching rows. Stored views keep the framework-free manifest renderers.
 `@openuidev/*` and React remain devDependencies of the repository: server sources never
 import them, and the committed bundle is a generated static asset rather than a runtime
 dependency.

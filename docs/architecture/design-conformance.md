@@ -2216,7 +2216,7 @@ document faces over committed ontology records, with an `ontology` startup block
 - **Honest remaining.** The panel is a plain DOM program viewer: it does not parse or
   render the streamed OpenUI Lang program with a React/OpenUI runtime and does not use
   `@openuidev/react-ui` components (the `Nl2Chart` component still comes from the host
-  nl2charts contract; rendering resolved by D-N9x); event ids remain positional, so
+  nl2charts contract; rendering resolved by D-N9x, mark fidelity resolved by D-N9y); event ids remain positional, so
   resuming against a changed view yields the suffix of the new program; a single token
   longer than the chunk window is still hard-cut; external-endpoint pair ablation and the
   remaining P1/extension data-plane items stay open.
@@ -2271,12 +2271,59 @@ document faces over committed ontology records, with an `ontology` startup block
   CNY 0.
 - **Honest remaining.** `@openuidev/react-ui` prebuilt component libraries and its chat
   shell are still not wired in; the runtime bundle is a single ~787 KB minified asset with
-  no code splitting or lazy component chunks; `Nl2Chart` only draws bar charts and tables
-  (line marks from the host mark set are not drawn by the React component yet); opening a
+  no code splitting or lazy component chunks; `Nl2Chart` only drew bar charts and tables
+  (mark-aware bar, line, pie and scatter rendering resolved by D-N9y); opening a
   new stream while the runtime toggle is on clears the rendered view and re-renders from
   the first delta of the new program; event ids remain positional; a single token longer
   than the chunk window is still hard-cut; external-endpoint pair ablation and the
   remaining P1/extension data-plane items stay open.
+
+## D-N9y corrections (Workbench mark-aware chart rendering across both renderers)
+
+- **Gap.** The chart kernel chooses `bar`, `line`, `pie` or `scatter` and records it as
+  `payload.mark`, but the framework-free manifest renderer only distinguished `line` from
+  bars and the D-N9x React `Nl2Chart` component always drew bars: a server-chosen pie or
+  scatter (and a line view rendered through the OpenUI runtime) silently looked like a bar
+  chart, and a hand-written descriptor with an unknown mark rendered the same way without
+  telling anyone which mark was requested.
+- **Implementation.** `ui/chart-shape.mjs` is a pure browser module shared by both
+  renderers: `buildChartShape({mark, rows, columns, alt, titleId})` normalises the mark
+  (`normalizeChartMark`, unknown marks fall back to `bar`), returns an accessible `<title>`
+  plus a flat list of SVG shape descriptions and a `note` when there is nothing to plot.
+  Bars produce `rect.bar`, lines add `polyline.line` with `circle.point` markers, pie slices
+  become arc `path.slice` elements with a six-colour palette (a full-circle slice is drawn
+  with two arcs), and scatter picks the first two numeric columns (rather than treating a
+  leading text column as the x axis, a real bug found by the new test) and draws points,
+  labels and both axes. `renderFigure` in `renderers.mjs` maps shapes to DOM nodes and keeps
+  `data-mark` (requested) while adding `data-chart` (drawn); the React `ChartFigure` maps the
+  same list through a small attribute adapter, reads the mark from `MarkContext` and sets
+  `data-openui-chart`. `mountOpenUiHost({container, tenant, mark})` exposes `setMark(mark)`
+  (no row refetch, no `data-openui-updates` bump) and publishes `data-openui-mark`. The
+  reference page resolves the mark from `GET /workbench/views/{viewId}` before opening a
+  compile stream, calls `setMark` when the runtime is mounted, and restores the previous
+  mark when a stream fails. `assets.ts` serves `/workbench/ui/chart-shape.mjs` under the
+  same security headers and the vendor bundle inlines it. No product source imports
+  `@openuidev/*`; the runtime dependency set is unchanged.
+- **Evidence.** `packages/node/test/workbench-openui-page.test.ts` adds one real browser
+  test that compiles bar, line, pie and scatter views against seeded tables, renders each
+  through the streaming OpenUI runtime and then through the manifest `Render view` panel,
+  asserts the mark attributes, element counts per shape class and table rows, axe-core zero
+  violations, and stores a `mark: "radar"` descriptor to prove unknown marks fall back to
+  bars while reporting `radar` as the requested mark. `workbench.test.ts` asserts the
+  shared asset and `buildChartShape` wiring; the extension and layout gates require the new
+  asset. 693 real tests pass, 125/125 source files stay at or above 95 percent in all four
+  coverage dimensions with 104 at 100 percent, lint is clean across 262 modules, the layout
+  gate reports 11 documented packages with 0 deviations and the documentation gate passes.
+  Cost is CNY 0.
+- **Honest remaining.** `@openuidev/react-ui` prebuilt component libraries and its chat
+  shell are still not wired in; the runtime bundle is a single ~790 KB minified asset with
+  no code splitting or lazy component chunks; marks outside the four the compile kernel
+  recommends (radar, treemap, sankey, heatmap, gauge and the rest of the 24-mark host set)
+  fall back to bars rather than drawing; scatter draws a single series and does not label
+  axes with units; opening a new stream while the runtime toggle is on clears the rendered
+  view and re-renders from the first delta of the new program; event ids remain positional;
+  a single token longer than the chunk window is still hard-cut; external-endpoint pair
+  ablation and the remaining P1/extension data-plane items stay open.
 
 ## Rules for future iterations
 

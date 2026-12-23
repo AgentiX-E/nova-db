@@ -34,6 +34,7 @@ let compileStreaming = false;
 let openUiProgram = '';
 let openUiHost = null;
 let openUiRuntimePromise = null;
+let compileStreamMark = 'bar';
 const STREAM_MAX_ATTEMPTS = 3;
 const STREAM_RETRY_DELAY_MS = 25;
 const statusEl = document.querySelector('#status');
@@ -424,6 +425,7 @@ function stopOpenUiHost(message) {
   delete compileStreamViewEl.dataset.openuiStatements;
   delete compileStreamViewEl.dataset.openuiErrors;
   delete compileStreamViewEl.dataset.openuiRoot;
+  delete compileStreamViewEl.dataset.openuiMark;
   compileStreamRenderEl.setAttribute('aria-pressed', 'false');
   compileStreamRenderEl.textContent = 'Render with OpenUI runtime';
   compileStreamRenderStatusEl.dataset.state = 'idle';
@@ -444,6 +446,7 @@ async function toggleOpenUiRender() {
     openUiHost = runtime.mountOpenUiHost({
       container: compileStreamViewEl,
       tenant: tenantEl.value.trim() || 'default',
+      mark: compileStreamMark,
     });
     openUiHost.update(openUiProgram, compileStreaming);
     compileStreamRenderEl.setAttribute('aria-pressed', 'true');
@@ -456,6 +459,26 @@ async function toggleOpenUiRender() {
   }
 }
 
+async function resolveCompileStreamMark(tenant, viewId, signal) {
+  if (viewId.length === 0) return 'bar';
+  try {
+    const response = await fetch(`/workbench/views/${encodeURIComponent(viewId)}`, {
+      headers: { 'x-nova-tenant': tenant },
+      signal,
+    });
+    if (!response.ok) return 'bar';
+    const body = await response.json().catch(() => null);
+    const results = body !== null && typeof body === 'object' ? body.results : null;
+    const view = results !== null && typeof results === 'object' ? results.view : null;
+    const payload = view !== null && typeof view === 'object' ? view.payload : null;
+    const mark = payload !== null && typeof payload === 'object' ? payload.mark : undefined;
+    return typeof mark === 'string' && mark.length > 0 ? mark : 'bar';
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') throw error;
+    return 'bar';
+  }
+}
+
 async function requestCompileStream(viewId, adapter, resume) {
   const tenant = tenantEl.value.trim() || 'default';
   if (viewId.length === 0) throw new Error('E_VIEW_BAD_INPUT: view id is required');
@@ -465,8 +488,17 @@ async function requestCompileStream(viewId, adapter, resume) {
   compileStreamAbort = controller;
   let received = 0;
   compileStreaming = true;
+  const previousMark = compileStreamMark;
+  try {
+    compileStreamMark = await resolveCompileStreamMark(tenant, viewId, controller.signal);
+  } catch (error) {
+    compileStreaming = false;
+    if (compileStreamAbort === controller) compileStreamAbort = null;
+    throw error;
+  }
   if (openUiHost !== null) {
     openUiHost.setTenant(tenant);
+    openUiHost.setMark(compileStreamMark);
     openUiHost.update(openUiProgram, true);
   }
   try {
@@ -495,7 +527,11 @@ async function requestCompileStream(viewId, adapter, resume) {
     compileStreamStatusEl.textContent = `${prefix}${suffix}: ${count}`;
   } catch (error) {
     compileStreaming = false;
-    if (openUiHost !== null) openUiHost.update(openUiProgram, false);
+    compileStreamMark = previousMark;
+    if (openUiHost !== null) {
+      openUiHost.setMark(previousMark);
+      openUiHost.update(openUiProgram, false);
+    }
     throw error;
   } finally {
     if (compileStreamAbort === controller) compileStreamAbort = null;

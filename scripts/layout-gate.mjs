@@ -209,7 +209,7 @@ if (existsSync(join(WORKBENCH_DIR, 'package.json'))) {
   if (pkg.exports?.['./ui/*'] !== './ui/*') {
     fail('workbench ./ui/* export must resolve to ./ui/*');
   }
-  for (const asset of ['app.mjs', 'index.html', 'renderers.mjs', 'style.css']) {
+  for (const asset of ['app.mjs', 'chart-shape.mjs', 'index.html', 'renderers.mjs', 'style.css']) {
     if (!existsSync(join(WORKBENCH_DIR, 'ui', asset))) {
       fail(`workbench UI asset missing: ui/${asset}`);
     }

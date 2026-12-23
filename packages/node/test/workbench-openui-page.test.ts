@@ -76,17 +76,52 @@ async function seedSales(base: string): Promise<void> {
   }
 }
 
-async function compileChart(
-  base: string,
-): Promise<{ readonly viewId: string; readonly program: string; readonly queryRef: string }> {
+interface CompileChartOptions {
+  readonly question?: string;
+  readonly title?: string;
+  readonly tables?: readonly string[];
+  readonly sql?: string;
+  readonly preferredMark?: string;
+}
+
+interface CompiledChart {
+  readonly viewId: string;
+  readonly program: string;
+  readonly queryRef: string;
+  readonly mark: string;
+}
+
+async function compileChart(base: string, options: CompileChartOptions = {}): Promise<CompiledChart> {
   const compiled = await apiResults(base, 'POST', '/workbench/charts/compile', {
-    question: 'Revenue by region',
-    title: 'Regional revenue',
-    query: { lang: 'sql', tables: ['sales'], text: 'SELECT region, revenue FROM sales' },
+    question: options.question ?? 'Revenue by region',
+    title: options.title ?? 'Regional revenue',
+    query: {
+      lang: 'sql',
+      tables: options.tables ?? ['sales'],
+      text: options.sql ?? 'SELECT region, revenue FROM sales',
+    },
+    ...(options.preferredMark === undefined ? {} : { preferredMark: options.preferredMark }),
   });
-  const view = compiled.view as { viewId: string; payload: { queryRef: string } };
+  const view = compiled.view as { viewId: string; payload: { queryRef: string; mark: string } };
   const preview = await apiResults(base, 'POST', '/workbench/compile', { viewId: view.viewId, adapter: 'openui' });
-  return { viewId: view.viewId, program: String(preview.program), queryRef: view.payload.queryRef };
+  return {
+    viewId: view.viewId,
+    program: String(preview.program),
+    queryRef: view.payload.queryRef,
+    mark: view.payload.mark,
+  };
+}
+
+async function seedTable(
+  base: string,
+  tableName: string,
+  partitionKey: string,
+  items: readonly (readonly [string, Record<string, unknown>])[],
+): Promise<void> {
+  assert.equal((await call(base, 'POST', '/tables', { tableName, key: { partitionKey } })).status, 202);
+  for (const [id, item] of items) {
+    assert.equal((await call(base, 'PUT', `/tables/${tableName}/items/${encodeURIComponent(id)}`, item)).status, 200);
+  }
 }
 
 function resolveBrowser(): string {
@@ -324,6 +359,132 @@ test('OpenUI runtime surfaces data errors inside the rendered view', async () =>
     assert.equal(await alert.textContent(), 'E_NOT_FOUND');
     assert.equal(await page.locator('#compile-stream-view svg.chart-svg').count(), 0);
     assert.equal(await page.locator('#compile-stream-view h3').textContent(), 'Missing data');
+    assert.deepEqual(await runAxe(), []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await ts.close();
+  }
+});
+
+test('reference page renders server-chosen bar, line, pie and scatter marks in both renderers', async () => {
+  const ts = await start();
+  const browser = await launchBrowser();
+  try {
+    await seedSales(ts.base);
+    await seedTable(ts.base, 'trend', 'month', [
+      ['2024-01', { month: '2024-01', revenue: 120 }],
+      ['2024-02', { month: '2024-02', revenue: 140 }],
+      ['2024-03', { month: '2024-03', revenue: 90 }],
+    ]);
+    await seedTable(ts.base, 'spend', 'tier', [
+      ['A', { tier: 'A', spend: 10, revenue: 120 }],
+      ['B', { tier: 'B', spend: 20, revenue: 80 }],
+      ['C', { tier: 'C', spend: 30, revenue: 60 }],
+    ]);
+    const cases = [
+      {
+        label: 'bar',
+        view: await compileChart(ts.base, { title: 'Regional revenue' }),
+        shapes: { rect: 3, polyline: 0, circle: 0, slice: 0 },
+      },
+      {
+        label: 'line',
+        view: await compileChart(ts.base, {
+          question: 'Monthly revenue trend',
+          title: 'Monthly revenue',
+          tables: ['trend'],
+          sql: 'SELECT month, revenue FROM trend',
+        }),
+        shapes: { rect: 0, polyline: 1, circle: 3, slice: 0 },
+      },
+      {
+        label: 'pie',
+        view: await compileChart(ts.base, { question: 'Region share of revenue', title: 'Revenue share' }),
+        shapes: { rect: 0, polyline: 0, circle: 0, slice: 3 },
+      },
+      {
+        label: 'scatter',
+        view: await compileChart(ts.base, {
+          question: 'Correlation between spend and revenue',
+          title: 'Spend vs revenue',
+          tables: ['spend'],
+          sql: 'SELECT tier, spend, revenue FROM spend',
+        }),
+        shapes: { rect: 0, polyline: 0, circle: 3, slice: 0 },
+      },
+    ];
+    for (const item of cases) {
+      assert.equal(item.view.mark, item.label, `compiled mark for ${item.label}`);
+    }
+
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('html[data-workbench="ready"]');
+    const runAxe = await attachAxe(page);
+
+    await page.click('#compile-stream-render');
+    await page.waitForSelector('#compile-stream-view[data-openui-state="ready"]');
+    for (const item of cases) {
+      await page.fill('#compile-stream-view-id', item.view.viewId);
+      await page.click('#compile-stream-form button[type="submit"]');
+      await page.waitForSelector('#compile-stream-status[data-state="complete"]');
+      await page.waitForSelector(
+        `#compile-stream-view[data-openui-mark="${item.label}"] [data-openui-component="Nl2Chart"]`,
+      );
+      const host = page.locator('#compile-stream-view');
+      assert.equal(await host.getAttribute('data-openui-mark'), item.label);
+      assert.equal(
+        await host.locator('figure.chart').getAttribute('data-openui-chart'),
+        item.label,
+        `drawn mark for ${item.label}`,
+      );
+      assert.equal(await host.locator('svg.chart-svg rect.bar').count(), item.shapes.rect);
+      assert.equal(await host.locator('svg.chart-svg polyline.line').count(), item.shapes.polyline);
+      assert.equal(await host.locator('svg.chart-svg circle.point').count(), item.shapes.circle);
+      assert.equal(await host.locator('svg.chart-svg path.slice').count(), item.shapes.slice);
+      assert.equal(await host.locator('table tr').count(), 4);
+      assert.equal(await host.locator('p[role="alert"]').count(), 0);
+      assert.deepEqual(await runAxe(), []);
+    }
+
+    for (const item of cases) {
+      await page.fill('#view-id', item.view.viewId);
+      await page.click('#view-form button[type="submit"]');
+      await page.waitForSelector(`#result[data-view-id="${item.view.viewId}"]`);
+      const figure = page.locator('#result figure.chart');
+      assert.equal(await figure.getAttribute('data-mark'), item.label);
+      assert.equal(await figure.getAttribute('data-chart'), item.label, `manifest mark for ${item.label}`);
+      assert.equal(await page.locator('#result svg.chart-svg rect.bar').count(), item.shapes.rect);
+      assert.equal(await page.locator('#result svg.chart-svg polyline.line').count(), item.shapes.polyline);
+      assert.equal(await page.locator('#result svg.chart-svg circle.point').count(), item.shapes.circle);
+      assert.equal(await page.locator('#result svg.chart-svg path.slice').count(), item.shapes.slice);
+      assert.equal(await page.locator('#result table tbody tr').count(), 3);
+      assert.deepEqual(await runAxe(), []);
+    }
+
+    await apiResults(ts.base, 'POST', '/workbench/views', {
+      viewId: 'mark-fallback',
+      kind: 'chart.board',
+      title: 'Fallback chart',
+      payload: { queryRef: cases[0]!.view.queryRef, alt: 'Fallback chart', mark: 'radar', decidedBy: 'server' },
+    });
+    await page.fill('#compile-stream-view-id', 'mark-fallback');
+    await page.click('#compile-stream-form button[type="submit"]');
+    await page.waitForSelector('#compile-stream-status[data-state="complete"]');
+    await page.waitForSelector('#compile-stream-view[data-openui-mark="bar"] [data-openui-component="Nl2Chart"]');
+    assert.equal(await page.locator('#compile-stream-view figure.chart').getAttribute('data-openui-chart'), 'bar');
+    assert.equal(await page.locator('#compile-stream-view svg.chart-svg rect.bar').count(), 3);
+    await page.fill('#view-id', 'mark-fallback');
+    await page.click('#view-form button[type="submit"]');
+    await page.waitForSelector('#result[data-view-id="mark-fallback"]');
+    assert.equal(await page.locator('#result figure.chart').getAttribute('data-mark'), 'radar');
+    assert.equal(await page.locator('#result figure.chart').getAttribute('data-chart'), 'bar');
+    assert.equal(await page.locator('#result svg.chart-svg rect.bar').count(), 3);
     assert.deepEqual(await runAxe(), []);
     assert.deepEqual(pageErrors, []);
   } finally {

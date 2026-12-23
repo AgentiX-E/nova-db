@@ -824,10 +824,14 @@ OpenUI runtime toggle (D-N9x) lazily imports the same-origin bundle
 `ui/openui-runtime.mjs`, bundling React, react-dom, `@openuidev/react-lang` and zod),
 mounts the runtime on `#compile-stream-view`, feeds each streamed delta into the official
 `Renderer` while `isStreaming` is true, renders the injected `Nl2Chart` component (heading,
-accessible SVG bar chart and data table from `GET /workbench/data/{queryRef}`) and reports
+accessible SVG chart and data table from `GET /workbench/data/{queryRef}`) and reports
 `data-openui-state`, `data-openui-streaming`, `data-openui-updates`, `data-openui-statements`,
-`data-openui-errors` and `data-openui-root` on the container; data failures render inside
-the component with `role="alert"`. Stored views keep the framework-free manifest renderers,
+`data-openui-errors`, `data-openui-root` and `data-openui-mark` on the container; data
+failures render inside the component with `role="alert"`. Since D-N9y the chart draws the
+mark chosen by the server (bar, line, pie or scatter; unknown marks fall back to bars) from
+the shared `ui/chart-shape.mjs` geometry, so the streaming runtime and the manifest
+`Render view` panel draw the same picture; the page reads the mark from the stored view
+descriptor and the runtime exposes it through `setMark(mark)` and `data-openui-mark`. Stored views keep the framework-free manifest renderers,
 and `@openuidev/react-ui` prebuilt component libraries are not wired in because `Nl2Chart`
 is injected by the nl2charts host contract.
 Views are

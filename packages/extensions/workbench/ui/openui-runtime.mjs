@@ -2,6 +2,7 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { Renderer, createLibrary, defineComponent } from '@openuidev/react-lang';
 import { z } from 'zod/v4';
+import { buildChartShape, normalizeChartMark } from './chart-shape.mjs';
 
 /**
  * Browser host for streamed OpenUI Lang programs. scripts/build-ui-vendor.mjs
@@ -12,6 +13,21 @@ import { z } from 'zod/v4';
  */
 
 const TenantContext = React.createContext('default');
+const MarkContext = React.createContext('bar');
+
+const REACT_ATTRS = Object.freeze({
+  class: 'className',
+  'text-anchor': 'textAnchor',
+  'stroke-width': 'strokeWidth',
+});
+
+function shapeElement(shape, index) {
+  const attrs = { key: `${shape.tag}-${index}` };
+  for (const [name, value] of Object.entries(shape.attrs ?? {})) {
+    attrs[REACT_ATTRS[name] ?? name] = value;
+  }
+  return React.createElement(shape.tag, attrs, shape.text === undefined ? null : shape.text);
+}
 
 function formatCell(value) {
   if (value === null || value === undefined) return '';
@@ -19,90 +35,29 @@ function formatCell(value) {
   return String(value);
 }
 
-function measureColumn(rows, columns, category) {
-  for (const column of columns) {
-    if (column === category) continue;
-    const sample = rows.find((row) => row[column] !== null && row[column] !== undefined);
-    if (sample !== undefined && typeof sample[column] === 'number') return column;
-  }
-  return columns.find((column) => column !== category);
-}
-
 function ChartFigure({ alt, rows, columns }) {
   const titleId = React.useId();
-  const figureProps = { className: 'chart', 'data-openui-chart': 'bars' };
+  const mark = React.useContext(MarkContext);
+  const shape = buildChartShape({ mark, rows, columns, alt, titleId });
+  const figureProps = { className: 'chart', 'data-openui-chart': shape.mark };
   const caption = React.createElement('figcaption', null, alt);
-  const category = columns[0];
-  const measure = measureColumn(rows, columns, category);
-  if (category === undefined || measure === undefined || rows.length === 0) {
+  if (shape.shapes.length === 0) {
     return React.createElement(
       'figure',
       figureProps,
       caption,
-      React.createElement('p', null, 'The result set has no numeric measure to draw.'),
+      React.createElement('p', null, shape.note ?? 'The result set has no numeric measure to draw.'),
     );
   }
-  const labels = rows.map((row) => String(row[category]));
-  const values = rows.map((row) => {
-    const raw = row[measure];
-    return typeof raw === 'number' && Number.isFinite(raw) ? raw : Number(raw) || 0;
-  });
-  const max = Math.max(1, ...values.map((value) => Math.abs(value)));
-  const plotX = 64;
-  const plotY = 32;
-  const plotW = 536;
-  const plotH = 196;
-  const slot = plotW / Math.max(1, values.length);
-  const zeroY = plotY + plotH;
-  const bars = values.map((value, index) => {
-    const height = (Math.max(0, value) / max) * plotH;
-    const x = plotX + slot * index + slot * 0.18;
-    const width = slot * 0.64;
-    return React.createElement('rect', {
-      key: `bar-${index}`,
-      x,
-      y: zeroY - height,
-      width,
-      height,
-      rx: 2,
-      className: 'bar',
-    });
-  });
-  const marks = values.map((value, index) => {
-    const cx = plotX + slot * (index + 0.5);
-    const label = labels[index].slice(0, 12);
-    return React.createElement(
-      'g',
-      { key: `label-${index}` },
-      React.createElement(
-        'text',
-        { x: cx, y: zeroY + 20, textAnchor: 'middle', className: 'tick-label' },
-        label,
-      ),
-      React.createElement(
-        'text',
-        {
-          x: cx,
-          y: zeroY - (Math.max(0, value) / max) * plotH - 8,
-          textAnchor: 'middle',
-          className: 'value-label',
-        },
-        formatCell(value),
-      ),
-    );
-  });
   const svg = React.createElement(
     'svg',
     {
-      viewBox: '0 0 640 300',
+      viewBox: shape.viewBox,
       role: 'img',
       'aria-labelledby': titleId,
       className: 'chart-svg',
     },
-    React.createElement('title', { id: titleId }, alt),
-    React.createElement('line', { x1: plotX, y1: zeroY, x2: plotX + plotW, y2: zeroY, className: 'axis' }),
-    ...bars,
-    ...marks,
+    shape.shapes.map(shapeElement),
   );
   return React.createElement('figure', figureProps, caption, svg);
 }
@@ -220,16 +175,20 @@ const Nl2Chart = defineComponent({
 
 const library = createLibrary({ components: [Nl2Chart], root: 'Nl2Chart' });
 
-function Host({ program, streaming, tenant, onParseResult }) {
+function Host({ program, streaming, tenant, mark, onParseResult }) {
   return React.createElement(
     TenantContext.Provider,
     { value: tenant },
-    React.createElement(Renderer, {
-      response: program,
-      library,
-      isStreaming: streaming,
-      onParseResult,
-    }),
+    React.createElement(
+      MarkContext.Provider,
+      { value: mark },
+      React.createElement(Renderer, {
+        response: program,
+        library,
+        isStreaming: streaming,
+        onParseResult,
+      }),
+    ),
   );
 }
 
@@ -237,8 +196,10 @@ function Host({ program, streaming, tenant, onParseResult }) {
  * Mount the OpenUI runtime on a container element. The returned handle is a
  * small imperative surface: `update(program, streaming)` replaces the program
  * and parse state, `setTenant(tenant)` refreshes the tenant used for data
- * requests and `dispose()` unmounts React. Container `data-openui-*`
- * attributes expose parse and streaming state for styling and inspection.
+ * requests, `setMark(mark)` supplies the server-chosen mark (bar, line, pie or
+ * scatter; unknown marks fall back to bars) and `dispose()` unmounts React.
+ * Container `data-openui-*` attributes expose parse, streaming and mark state
+ * for styling and inspection.
  */
 export function mountOpenUiHost(options) {
   if (options === null || typeof options !== 'object' || options.container === undefined || options.container === null) {
@@ -246,6 +207,7 @@ export function mountOpenUiHost(options) {
   }
   const container = options.container;
   let tenant = typeof options.tenant === 'string' && options.tenant.length > 0 ? options.tenant : 'default';
+  let mark = normalizeChartMark(options.mark);
   let program = '';
   let streaming = true;
   let updates = 0;
@@ -258,6 +220,7 @@ export function mountOpenUiHost(options) {
     container.dataset.openuiStatements = String(summary.statements);
     container.dataset.openuiErrors = String(summary.errors);
     container.dataset.openuiRoot = summary.root === null ? '' : summary.root;
+    container.dataset.openuiMark = mark;
   };
   const onParseResult = (result) => {
     const meta = result !== null && typeof result === 'object' ? result.meta : null;
@@ -276,7 +239,7 @@ export function mountOpenUiHost(options) {
   };
   const draw = () => {
     root.render(
-      React.createElement(Host, { program, streaming, tenant, onParseResult }),
+      React.createElement(Host, { program, streaming, tenant, mark, onParseResult }),
     );
   };
   publish();
@@ -291,6 +254,13 @@ export function mountOpenUiHost(options) {
     },
     setTenant(nextTenant) {
       tenant = typeof nextTenant === 'string' && nextTenant.length > 0 ? nextTenant : 'default';
+      draw();
+    },
+    setMark(nextMark) {
+      const normalized = normalizeChartMark(nextMark);
+      if (normalized === mark) return;
+      mark = normalized;
+      publish();
       draw();
     },
     dispose() {

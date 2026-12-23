@@ -135,6 +135,11 @@ svg .point {
   fill: #1d4ed8;
 }
 
+svg .slice {
+  stroke: #ffffff;
+  stroke-width: 1;
+}
+
 svg .axis {
   stroke: #374151;
   stroke-width: 1;

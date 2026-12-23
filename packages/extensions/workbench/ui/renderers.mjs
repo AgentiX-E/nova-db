@@ -1,3 +1,5 @@
+import { buildChartShape } from './chart-shape.mjs';
+
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 function svgElement(doc, name, attributes = {}) {
@@ -14,108 +16,35 @@ function formatCell(value) {
   return String(value);
 }
 
-function measureColumn(rows, columns, category) {
-  for (const column of columns) {
-    if (column === category) continue;
-    const sample = rows.find((row) => row[column] !== null && row[column] !== undefined);
-    if (sample !== undefined && typeof sample[column] === 'number') return column;
-  }
-  return columns.find((column) => column !== category);
-}
-
 function renderFigure(doc, view, rows, columns) {
   const alt = typeof view.payload.alt === 'string' ? view.payload.alt : 'Chart';
-  const mark = typeof view.payload.mark === 'string' ? view.payload.mark : 'bar';
+  const requested = typeof view.payload.mark === 'string' ? view.payload.mark : 'bar';
+  const titleId = `${view.viewId}-svg-title`;
+  const shape = buildChartShape({ mark: requested, rows, columns, alt, titleId });
   const figure = doc.createElement('figure');
   figure.className = 'chart';
-  figure.dataset.mark = mark;
+  figure.dataset.mark = requested;
+  figure.dataset.chart = shape.mark;
   const caption = doc.createElement('figcaption');
   caption.textContent = typeof view.title === 'string' ? view.title : alt;
   figure.appendChild(caption);
-  const category = columns[0];
-  const measure = measureColumn(rows, columns, category);
-  if (category === undefined || measure === undefined) {
+  if (shape.shapes.length === 0) {
     const note = doc.createElement('p');
-    note.textContent = 'The result set has no numeric measure to draw.';
+    note.textContent = shape.note ?? 'The result set has no numeric measure to draw.';
     figure.appendChild(note);
     return figure;
   }
-  const titleId = `${view.viewId}-svg-title`;
   const svg = svgElement(doc, 'svg', {
-    viewBox: '0 0 640 300',
+    viewBox: shape.viewBox,
     role: 'img',
     'aria-labelledby': titleId,
     class: 'chart-svg',
   });
-  const title = svgElement(doc, 'title', { id: titleId });
-  title.textContent = alt;
-  svg.appendChild(title);
-  const labels = rows.map((row) => String(row[category]));
-  const values = rows.map((row) => {
-    const raw = row[measure];
-    return typeof raw === 'number' && Number.isFinite(raw) ? raw : Number(raw) || 0;
-  });
-  const max = Math.max(1, ...values.map((value) => Math.abs(value)));
-  const plotX = 64;
-  const plotY = 32;
-  const plotW = 536;
-  const plotH = 196;
-  const slot = plotW / Math.max(1, values.length);
-  const zeroY = plotY + plotH;
-  const axis = svgElement(doc, 'line', {
-    x1: plotX,
-    y1: zeroY,
-    x2: plotX + plotW,
-    y2: zeroY,
-    class: 'axis',
-  });
-  svg.appendChild(axis);
-  if (mark === 'line') {
-    const points = values
-      .map((value, index) => `${plotX + slot * (index + 0.5)},${zeroY - (Math.max(0, value) / max) * plotH}`)
-      .join(' ');
-    svg.appendChild(svgElement(doc, 'polyline', { points, class: 'line', fill: 'none' }));
-    values.forEach((value, index) => {
-      const cx = plotX + slot * (index + 0.5);
-      const cy = zeroY - (Math.max(0, value) / max) * plotH;
-      svg.appendChild(svgElement(doc, 'circle', { cx, cy, r: 4, class: 'point' }));
-    });
-  } else {
-    values.forEach((value, index) => {
-      const height = (Math.max(0, value) / max) * plotH;
-      const x = plotX + slot * index + slot * 0.18;
-      const width = slot * 0.64;
-      svg.appendChild(
-        svgElement(doc, 'rect', {
-          x,
-          y: zeroY - height,
-          width,
-          height,
-          rx: 2,
-          class: 'bar',
-        }),
-      );
-    });
+  for (const item of shape.shapes) {
+    const node = svgElement(doc, item.tag, item.attrs ?? {});
+    if (item.text !== undefined) node.textContent = item.text;
+    svg.appendChild(node);
   }
-  values.forEach((value, index) => {
-    const cx = plotX + slot * (index + 0.5);
-    const label = svgElement(doc, 'text', {
-      x: cx,
-      y: zeroY + 20,
-      'text-anchor': 'middle',
-      class: 'tick-label',
-    });
-    label.textContent = labels[index].slice(0, 12);
-    svg.appendChild(label);
-    const reading = svgElement(doc, 'text', {
-      x: cx,
-      y: zeroY - (Math.max(0, value) / max) * plotH - 8,
-      'text-anchor': 'middle',
-      class: 'value-label',
-    });
-    reading.textContent = formatCell(value);
-    svg.appendChild(reading);
-  });
   figure.appendChild(svg);
   return figure;
 }

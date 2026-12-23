@@ -461,6 +461,9 @@ program incrementally and resuming from the last event id. Its Render with OpenU
 lazily imports `/workbench/ui/openui-runtime.js` (a same-origin bundle built from
 `ui/openui-runtime.mjs` by `scripts/build-ui-vendor.mjs`) and renders the streamed program
 with the official `@openuidev/react-lang` `Renderer` and the injected `Nl2Chart` component.
+Chart drawings honour the server-chosen mark: bar, line, pie and scatter views render from
+the shared `ui/chart-shape.mjs` geometry in both the OpenUI runtime and the manifest
+renderers, and an unknown mark falls back to bars.
 Static browser assets are served with a strict
 `Content-Security-Policy`; `/workbench/ui/manifest` reports the registry-derived renderer
 module. `POST /workbench/renderers` answers `403 E_THIRD_PARTY_RENDERER_DISABLED` unless

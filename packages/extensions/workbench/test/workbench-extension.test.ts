@@ -69,7 +69,7 @@ test('Workbench extension manifest matches the documented delivery unit', () => 
   }
   assert.equal('@agentix-e/novadb-node' in (manifest.dependencies ?? {}), false);
   assert.equal('@agentix-e/novadb-extension-ai' in (manifest.dependencies ?? {}), false);
-  for (const asset of ['app.mjs', 'index.html', 'renderers.mjs', 'style.css']) {
+  for (const asset of ['app.mjs', 'chart-shape.mjs', 'index.html', 'renderers.mjs', 'style.css']) {
     assert.equal(existsSync(join(pkgRoot, 'ui', asset)), true, asset);
   }
   assert.equal(existsSync(join(pkgRoot, 'bin', 'workbench-gateway.mjs')), true);
