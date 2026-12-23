@@ -211,12 +211,9 @@ test('parser rejects malformed input with named PromQL errors', () => {
   expectBad('1 + bool 2', /only valid on comparison operators/);
   expectBad('m{a=`raw}', /unterminated string/);
   expectBad('.', /unexpected character "\."/);
-  expectBad('1 + on(x) 2', /vector matching modifier "on" is not supported/);
-  expectBad('1 + ignoring 2', /vector matching modifier "ignoring" is not supported/);
-  expectBad('1 and 2', /set operator "and" is not supported/);
-  expectBad('1 + and 2', /set operator "and" is not supported/);
-  expectBad('1 or 2', /set operator "or" is not supported/);
-  expectBad('1 unless 2', /set operator "unless" is not supported/);
+  expectBad('1 + ignoring 2', /expected "\("/);
+  expectBad('up and group_left up', /grouping is not allowed for "and" operator/);
+  expectBad('up + group_left up', /requires "on" or "ignoring"/);
   expectBad('foo(up)', /function "foo" is not supported/);
   expectBad('rate()', /takes exactly one argument/);
   expectBad('rate(up, 1)', /takes exactly one argument/);

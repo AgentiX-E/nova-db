@@ -221,7 +221,7 @@ function handleRangeQuery(
   const buckets = new Map<string, RangeBucket>();
   for (let index = 0; index < points; index += 1) {
     const timestampMs = startMs + index * stepMs;
-    const value = evaluatePromql(expr, series, timestampMs);
+    const value = evaluatePromql(expr, series, timestampMs, { startMs, endMs });
     if (value.kind === 'matrix') {
       throw badPromql('range query expression must be a scalar or instant vector');
     }
@@ -252,7 +252,7 @@ function parseMatchSelectors(params: Params): readonly PromqlSelectorExpr[] {
   const selectors: PromqlSelectorExpr[] = [];
   for (const raw of paramMany(params, 'match[]')) {
     const expr = parsePromql(raw);
-    if (expr.kind !== 'selector' || expr.rangeMs !== null || expr.offsetMs !== 0) {
+    if (expr.kind !== 'selector' || expr.rangeMs !== null || expr.offsetMs !== 0 || expr.at !== null) {
       throw badPromql('match[] must be a plain vector selector');
     }
     selectors.push(expr);

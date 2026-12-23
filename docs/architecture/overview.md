@@ -719,9 +719,21 @@ node HTTP composition root only when their capability switch is enabled:
   `X-Prometheus-Remote-Write-Exemplars-Written: 0` and `Accept-Encoding: snappy`; Remote-Write
   1.0 keeps its prior headers and error mappings. Honest limits: framed Snappy stays rejected
   (the specification mandates block format), native histograms, exemplars and metadata have
-  no storage, no subqueries, `@` modifier, set operators, vector matching modifiers or string
-  functions in the PromQL subset, no TSBS throughput numbers yet, classic metric/label
-  regexes, and one JSON row per sample in `obs_metrics` scanned per query.
+  no storage, no subqueries or string functions in the PromQL subset, no TSBS throughput
+  numbers yet, classic metric/label regexes, and one JSON row per sample in `obs_metrics`
+  scanned per query. D-N10d extends `promql.ts`, `promql-eval.ts` and `query.ts` with set
+  operators (`and`, `or`, `unless` with `on`/`ignoring`; `and`/`unless` bind tighter than
+  `or`), vector matching modifiers (`on`/`ignoring` on arithmetic and comparisons,
+  `group_left`/`group_right` with optional include lists), the selector `@ <seconds>` /
+  `@ start()` / `@ end()` modifier with signed-64-bit millisecond bounds (range queries
+  pass their start/end bounds, instant queries use the evaluation time, and `match[]`
+  rejects `@`), and case-insensitive `Inf`/`NaN` literals. Matching follows Prometheus:
+  default signatures ignore `__name__`; arithmetic and `bool` comparisons drop the metric
+  name; filtered comparisons keep the left name unless `on(...)` filters it out and
+  `group_right` keeps the right-side name; include labels come from the one side;
+  duplicate one-side signatures, one-to-one duplicate matches and group result-label
+  collisions are named errors. The label, duplicate and `@`/`Inf`/`NaN` cases were
+  differential-tested against Prometheus 3.17.0.
 - **AWS (`packages/extensions/aws`, `@agentix-e/novadb-extension-aws`).** Exposes
   `GET`/`POST /admin/aws/credentials` over a closed provider chain (`default`, `env`, `ini`,
   `instance-metadata`, `token-file`) with expiry bounds, refuses embedded access keys or

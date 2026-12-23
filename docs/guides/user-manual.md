@@ -1005,16 +1005,29 @@ through `extensions.{monitor,aws,gcp,mqs,virtualization}`; a disabled package an
 
 The PromQL subset accepts vector selectors with `=`, `!=`, `=~` and `!~` matchers
 (fully anchored regexes, at least one matcher that does not match the empty string),
-range selectors such as `metric[5m]`, `offset`, unary `+`/`-`, arithmetic
-`+ - * / % ^`, comparisons `== != < <= > >=` with the `bool` modifier, aggregations
-`sum`, `avg`, `min`, `max`, `count` with leading or trailing `by`/`without` grouping,
-and range functions `rate`, `increase`, `delta`, `sum_over_time`, `avg_over_time`,
-`min_over_time`, `max_over_time`, `count_over_time` and `last_over_time`. Instant
-selectors use Prometheus' five-minute lookback with the latest matching sample; range
-selectors are left-open and right-closed; rate/increase/delta follow Prometheus
-counter-reset and boundary extrapolation rules. Subqueries, the `@` modifier, set
-operators (`and`, `or`, `unless`), vector matching modifiers (`on`, `ignoring`,
-`group_left`, `group_right`) and string functions are rejected with `400 bad_data`.
+range selectors such as `metric[5m]`, `offset`, the `@` modifier (`@ 1700000000`,
+`@ start()` or `@ end()`; `start()`/`end()` resolve to the query-range bounds in range
+queries and to the evaluation time in instant queries), parentheses, unary `+`/`-`,
+arithmetic `+ - * / % ^`, comparisons `== != < <= > >=` with the `bool` modifier,
+aggregations `sum`, `avg`, `min`, `max`, `count` with leading or trailing `by`/`without`
+grouping, range functions `rate`, `increase`, `delta`, `sum_over_time`, `avg_over_time`,
+`min_over_time`, `max_over_time`, `count_over_time` and `last_over_time`, and the
+case-insensitive `Inf` and `NaN` number literals. Binary operators accept Prometheus
+vector matching modifiers: `on(labels)` or `ignoring(labels)` choose the matching
+signature, and `group_left(include...)` / `group_right(include...)` enable many-to-one or
+one-to-many matching and copy the listed labels from the one side. Set operators `and`,
+`or` and `unless` work on instant vectors with default, `on` or `ignoring` matching and
+preserve labels from the retained side; `and`/`unless` bind tighter than `or`. Matching
+and result-label rules follow Prometheus: default matching ignores `__name__`; arithmetic
+and `bool` comparisons drop the metric name; filtered comparisons retain the left-side
+name unless `on(...)` filters it out, and `group_right` retains the right-side name;
+duplicate one-side signatures, one-to-one duplicate matches and group result-label
+collisions are rejected with `400 bad_data`. Instant selectors use Prometheus'
+five-minute lookback with the latest matching sample; range selectors are left-open and
+right-closed; rate/increase/delta follow Prometheus counter-reset and boundary
+extrapolation rules. Subqueries, string literals and string functions (including
+`label_replace` and `label_join`), negative `offset`, an `@` modifier placed before a
+range selector, and `@` in `match[]` selectors are rejected with `400 bad_data`.
 Attributes from OTLP or Prometheus ingestion become labels (strings, finite numbers and
 booleans are stringified); malformed `obs_metrics` rows are skipped.
 

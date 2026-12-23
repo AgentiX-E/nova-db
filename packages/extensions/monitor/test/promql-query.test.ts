@@ -294,6 +294,7 @@ test('label names respect time bounds and match selectors', () => {
   expectBad(request(LABELS, [['match[]', '1']]), /match\[\] must be a plain vector selector/);
   expectBad(request(LABELS, [['match[]', 'up[5m]']]), /match\[\] must be a plain vector selector/);
   expectBad(request(LABELS, [['match[]', 'up offset 1m']]), /match\[\] must be a plain vector selector/);
+  expectBad(request(LABELS, [['match[]', 'up @ 1700000000']]), /match\[\] must be a plain vector selector/);
   expectBad(request(LABELS, [['start', '1700000020'], ['end', '1700000000']]), /must not be before start time/);
   expectBad(request(LABELS, [['start', 'bad']]), /start must be an RFC3339 timestamp/);
   expectBad(request(LABELS, [['bogus', '1']]), /query parameter "bogus" is not supported/);
@@ -349,6 +350,70 @@ test('series endpoint requires match[], deduplicates and sorts label sets', () =
   expectBad(request(SERIES), /no match\[\] parameter provided/);
   expectBad(request(SERIES, [['match[]', 'bad((']]), /function "bad" is not supported/);
   expectBad(request(SERIES, [['match[]', 'up'], ['bogus', '1']]), /is not supported/);
+});
+
+test('query API exposes @ modifiers, set operators and vector matching end to end', () => {
+  const pinned = queryResult(request(QUERY, [['query', 'up @ 1700000000']]));
+  assert.equal(pinned.resultType, 'vector');
+  assert.deepEqual(pinned.result, [
+    { metric: { __name__: 'up', job: 'api' }, value: [1_700_000_020, '1'] },
+    { metric: { __name__: 'up', job: 'db' }, value: [1_700_000_020, '0'] },
+  ]);
+
+  const startPinned = queryResult(
+    request(RANGE, [
+      ['query', 'http_requests_total @ start()'],
+      ['start', '1700000000'],
+      ['end', '1700000020'],
+      ['step', '10'],
+    ]),
+  );
+  assert.equal(startPinned.resultType, 'matrix');
+  assert.deepEqual(startPinned.result, [
+    {
+      metric: { __name__: 'http_requests_total', job: 'api', method: 'GET' },
+      values: [
+        [1_700_000_000, '10'],
+        [1_700_000_010, '10'],
+        [1_700_000_020, '10'],
+      ],
+    },
+  ]);
+
+  const endPinned = queryResult(
+    request(RANGE, [
+      ['query', 'http_requests_total @ end()'],
+      ['start', '1700000000'],
+      ['end', '1700000020'],
+      ['step', '10'],
+    ]),
+  );
+  assert.deepEqual(endPinned.result, [
+    {
+      metric: { __name__: 'http_requests_total', job: 'api', method: 'GET' },
+      values: [
+        [1_700_000_000, '30'],
+        [1_700_000_010, '30'],
+        [1_700_000_020, '30'],
+      ],
+    },
+  ]);
+
+  const set = queryResult(request(QUERY, [['query', 'up unless on(job) http_requests_total']]));
+  assert.deepEqual(set.result, [
+    { metric: { __name__: 'up', job: 'db' }, value: [1_700_000_020, '0'] },
+  ]);
+
+  const grouped = queryResult(request(QUERY, [['query', 'http_requests_total + on(job) group_left() up']]));
+  assert.deepEqual(grouped.result, [
+    { metric: { job: 'api', method: 'GET' }, value: [1_700_000_020, '31'] },
+  ]);
+
+  expectBad(request(QUERY, [['query', 'up and 1']]), /set operator "and" requires instant vector operands/);
+  expectBad(
+    request(QUERY, [['query', 'up + on(job) 1']]),
+    /vector matching modifiers require instant vector operands/,
+  );
 });
 
 test('unexpected failures from the row loader are rethrown unchanged', () => {

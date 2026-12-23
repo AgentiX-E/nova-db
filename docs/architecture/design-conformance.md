@@ -2459,9 +2459,11 @@ document faces over committed ontology records, with an `ontology` startup block
   deviations, documentation gate passing; cost CNY 0.
 - **Honest remaining.** The Prometheus query API implements a documented subset only: no
   subqueries, `@` modifier, set operators, vector matching modifiers, string functions,
-  `Inf`/`NaN` literals, Remote-Write 2.0 or framed Snappy; each query scans all rows of
-  `obs_metrics` through the host reader rather than an index; and no TSBS, high-cardinality
-  or Prometheus compatibility-differential benchmark numbers have been recorded yet.
+  `Inf`/`NaN` literals, Remote-Write 2.0 or framed Snappy (the `@` modifier, set operators,
+  vector matching modifiers and `Inf`/`NaN` literals were subsequently closed by D-N10d);
+  each query scans all rows of `obs_metrics` through the host reader rather than an index;
+  and no TSBS, high-cardinality or Prometheus compatibility-differential benchmark numbers
+  have been recorded yet.
 
 ## D-N10c corrections (Monitor Remote-Write 2.0 ingestion)
 
@@ -2504,8 +2506,44 @@ document faces over committed ontology records, with an `ontology` startup block
   deviations, documentation gate passing; cost CNY 0.
 - **Honest remaining.** Framed Snappy remains rejected because the specification mandates
   block format; native histograms, exemplars and metadata have no storage table; the
-  PromQL subset is unchanged; no TSBS, high-cardinality or Prometheus
-  compatibility-differential benchmark numbers have been recorded yet.
+  PromQL subset is unchanged in D-N10c (extended by D-N10d); no TSBS, high-cardinality or
+  Prometheus compatibility-differential benchmark numbers have been recorded yet.
+
+## D-N10d corrections (Monitor PromQL vector matching, set operators and `@` modifier)
+
+- **Gap.** The D-N10b subset rejected set operators (`and`/`or`/`unless`), vector matching
+  modifiers (`on`/`ignoring`/`group_left`/`group_right`), the `@` modifier and
+  `Inf`/`NaN` literals, so common production expressions such as
+  `errors / ignoring(code) group_left requests` failed with `E_MONITOR_BAD_PROMQL`.
+- **Implementation.** `promql.ts` adds `PromqlSetExpr`, `PromqlVectorMatching` (`mode`,
+  `labels`, `group`, `include`) and `PromqlAtModifier` (`timestamp`, `start`, `end`). It
+  parses `or`/`and`/`unless` with Prometheus precedence, accepts `on(...)`/`ignoring(...)`
+  after arithmetic and comparison operators, optional `group_left(...)`/`group_right(...)`
+  include lists (parse errors when `on` and the group list name the same label, when a
+  group modifier is used without `on`/`ignoring`, or for set operators), selector `@`
+  suffixes in either order with `offset` (duplicate `@` or `offset` rejected; `@`
+  timestamps bounded by signed 64-bit milliseconds), and case-insensitive `Inf`/`NaN`
+  literals. `promql-eval.ts` adds `PromqlQueryBounds`, resolves `@` timestamps and
+  `start()`/`end()`, evaluates set operators over signature sets, implements one-to-one
+  and grouped vector matching with Prometheus label-drop/keep/include rules plus duplicate
+  diagnostics and result-label collision detection, and `query.ts` forwards range bounds
+  for `@ start()`/`@ end()` and rejects `@` in `match[]`.
+- **Evidence.** `packages/extensions/monitor/test/promql-matching.test.ts` adds 8 tests
+  whose expected results and error diagnostics were verified by differential queries
+  against a real Prometheus 3.17.0 binary (`prometheus-3.17.0.linux-amd64`, revision
+  `09044a3c117f4690a75518ae0ef591a9c7181939`, 2026-12-23) loaded with the same
+  OpenMetrics fixture; `promql-query.test.ts` adds an end-to-end endpoint test for `@`,
+  set operators and `group_left`, plus the `match[]` `@` rejection. Coverage gate result:
+  763 real tests, 134 source files at or above 95 percent in all four dimensions with 112
+  at 100 percent (`promql.ts`, `promql-eval.ts` and `query.ts` all 100 percent in every
+  dimension), lint clean across 277 modules, layout gate 11 documented packages with 0
+  deviations, documentation gate passing; cost CNY 0.
+- **Honest remaining.** Subqueries remain unsupported; string literals and string
+  functions (`label_replace`, `label_join`, trigonometric and bitwise operators) remain
+  unsupported; negative `offset` remains rejected even though Prometheus accepts it in
+  some positions; scalar-operand type errors for matching modifiers and set operators
+  surface at evaluation time rather than parse time; each query still scans all
+  `obs_metrics` rows.
 
 ## Rules for future iterations
 

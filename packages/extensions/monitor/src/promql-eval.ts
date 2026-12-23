@@ -10,10 +10,21 @@ import {
   type PromqlComparisonOp,
   type PromqlExpr,
   type PromqlFunction,
+  type PromqlGroupModifier,
   type PromqlGrouping,
+  type PromqlMatchingMode,
   type PromqlSelectorExpr,
+  type PromqlSetExpr,
+  type PromqlSetMatching,
   type PromqlUnaryExpr,
+  type PromqlVectorMatching,
 } from './promql.ts';
+
+/** Evaluation range bounds used by the `@ start()` and `@ end()` modifiers. */
+export interface PromqlQueryBounds {
+  readonly startMs: number;
+  readonly endMs: number;
+}
 
 export type PromqlLabels = Readonly<Record<string, string>>;
 
@@ -129,13 +140,31 @@ export function compareText(a: string, b: string): number {
   return 0;
 }
 
+function selectorAnchorMs(
+  expr: PromqlSelectorExpr,
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): number {
+  if (expr.at === null) return evalTimeMs;
+  switch (expr.at.kind) {
+    case 'timestamp':
+      return expr.at.timestampMs;
+    case 'start':
+      return bounds.startMs;
+    case 'end':
+      return bounds.endMs;
+  }
+}
+
 function evalSelector(
   expr: PromqlSelectorExpr,
   series: readonly PromqlSeries[],
   evalTimeMs: number,
+  bounds: PromqlQueryBounds,
 ): PromqlValue {
+  const anchorMs = selectorAnchorMs(expr, evalTimeMs, bounds);
   if (expr.rangeMs !== null) {
-    const endMs = evalTimeMs - expr.offsetMs;
+    const endMs = anchorMs - expr.offsetMs;
     const startMs = endMs - expr.rangeMs;
     const out: PromqlSeries[] = [];
     for (const entry of series) {
@@ -148,7 +177,7 @@ function evalSelector(
     }
     return { kind: 'matrix', series: out, windowMs: expr.rangeMs, endMs };
   }
-  const endMs = evalTimeMs - expr.offsetMs;
+  const endMs = anchorMs - expr.offsetMs;
   const minMs = endMs - PROMQL_LOOKBACK_MS;
   const samples: PromqlInstantSample[] = [];
   for (const entry of series) {
@@ -216,8 +245,9 @@ function evalUnary(
   expr: PromqlUnaryExpr,
   series: readonly PromqlSeries[],
   evalTimeMs: number,
+  bounds: PromqlQueryBounds,
 ): PromqlValue {
-  const operand = evaluatePromql(expr.operand, series, evalTimeMs);
+  const operand = evaluateExpr(expr.operand, series, evalTimeMs, bounds);
   if (operand.kind === 'matrix') {
     throw badPromql(`unary operator "${expr.op}" expects a scalar or instant vector`);
   }
@@ -260,28 +290,155 @@ function applyVectorScalar(
   return { kind: 'vector', samples: sortInstantSamples(out) };
 }
 
+interface MatchingSpec {
+  readonly mode: PromqlMatchingMode | null;
+  readonly labels: readonly string[];
+  readonly group: PromqlGroupModifier | null;
+  readonly include: readonly string[];
+}
+
+function matchingSpec(matching: PromqlVectorMatching | PromqlSetMatching | null): MatchingSpec {
+  if (matching === null) return { mode: null, labels: [], group: null, include: [] };
+  if ('group' in matching) {
+    return { mode: matching.mode, labels: matching.labels, group: matching.group, include: matching.include };
+  }
+  return { mode: matching.mode, labels: matching.labels, group: null, include: [] };
+}
+
+function signatureFor(labels: PromqlLabels, matching: MatchingSpec): string {
+  const pairs: Array<readonly [string, string]> = [];
+  if (matching.mode === 'on') {
+    for (const name of [...matching.labels].sort()) pairs.push([name, labels[name] ?? '']);
+  } else {
+    const ignored = new Set(matching.labels);
+    for (const name of Object.keys(labels).sort()) {
+      if (name === '__name__' || ignored.has(name)) continue;
+      pairs.push([name, labels[name]!]);
+    }
+  }
+  return JSON.stringify(pairs);
+}
+
+function labelSetString(labels: PromqlLabels): string {
+  const entries = Object.keys(labels)
+    .sort()
+    .map((key) => `${key}="${labels[key]!}"`);
+  return `{${entries.join(', ')}}`;
+}
+
+function matchedLabelsString(labels: PromqlLabels, matching: MatchingSpec): string {
+  if (matching.mode === 'on') {
+    const entries: string[] = [];
+    for (const name of [...matching.labels].sort()) {
+      const value = labels[name];
+      if (value !== undefined) entries.push(`${name}="${value}"`);
+    }
+    return `{${entries.join(', ')}}`;
+  }
+  const ignored = new Set(matching.labels);
+  const entries: string[] = [];
+  for (const name of Object.keys(labels).sort()) {
+    if (name === '__name__' || ignored.has(name)) continue;
+    entries.push(`${name}="${labels[name]!}"`);
+  }
+  return `{${entries.join(', ')}}`;
+}
+
+function duplicateOneSide(
+  matched: PromqlInstantSample,
+  duplicate: PromqlInstantSample,
+  side: 'left' | 'right',
+  matching: MatchingSpec,
+): never {
+  const formatted = [labelSetString(matched.labels), labelSetString(duplicate.labels)].sort();
+  throw badPromql(
+    `found duplicate series for the match group ${matchedLabelsString(matched.labels, matching)} on the ` +
+      `${side} hand-side of the operation: [${formatted.join(', ')}];many-to-many matching not allowed: ` +
+      'matching labels must be unique on one side',
+  );
+}
+
+function binaryResultLabels(
+  baseline: PromqlLabels,
+  one: PromqlLabels,
+  matching: MatchingSpec,
+  op: PromqlBinaryOp,
+  bool: boolean,
+): PromqlLabels {
+  const out: Record<string, string> = { ...baseline };
+  if (bool || !isComparison(op)) delete out['__name__'];
+  if (matching.group === null) {
+    if (matching.mode === 'on') {
+      const keep = new Set(matching.labels);
+      for (const name of Object.keys(out)) {
+        if (!keep.has(name)) delete out[name];
+      }
+    } else {
+      for (const name of matching.labels) delete out[name];
+    }
+  } else {
+    for (const name of matching.include) {
+      const value = one[name];
+      if (value !== undefined && value !== '') out[name] = value;
+      else delete out[name];
+    }
+  }
+  return sortLabels(out);
+}
+
 function applyVectorVector(
   op: PromqlBinaryOp,
   lhsSamples: readonly PromqlInstantSample[],
   rhsSamples: readonly PromqlInstantSample[],
   bool: boolean,
+  matchingDirective: PromqlVectorMatching | null,
 ): PromqlValue {
-  const rightByKey = new Map<string, PromqlInstantSample>();
-  for (const sample of rhsSamples) rightByKey.set(labelsKey(dropName(sample.labels)), sample);
+  if (lhsSamples.length === 0 || rhsSamples.length === 0) {
+    return { kind: 'vector', samples: [] };
+  }
+  const matching = matchingSpec(matchingDirective);
+  const swapped = matching.group === 'right';
+  const manySamples = swapped ? rhsSamples : lhsSamples;
+  const oneSamples = swapped ? lhsSamples : rhsSamples;
+  const oneSide = swapped ? 'left' : 'right';
+  const oneBySignature = new Map<string, PromqlInstantSample>();
+  for (const sample of oneSamples) {
+    const key = signatureFor(sample.labels, matching);
+    const existing = oneBySignature.get(key);
+    if (existing !== undefined) duplicateOneSide(existing, sample, oneSide, matching);
+    oneBySignature.set(key, sample);
+  }
   const out: PromqlInstantSample[] = [];
-  for (const lhsSample of lhsSamples) {
-    const key = labelsKey(dropName(lhsSample.labels));
-    const rhsSample = rightByKey.get(key);
-    if (rhsSample === undefined) continue;
+  const matchedOneToOne = new Set<string>();
+  const seenResults = new Set<string>();
+  for (const baseline of manySamples) {
+    const key = signatureFor(baseline.labels, matching);
+    const one = oneBySignature.get(key);
+    if (one === undefined) continue;
+    if (matching.group === null) {
+      if (matchedOneToOne.has(key)) {
+        throw badPromql(
+          'multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)',
+        );
+      }
+      matchedOneToOne.add(key);
+    }
+    const lhs = swapped ? one : baseline;
+    const rhs = swapped ? baseline : one;
+    const labels = binaryResultLabels(baseline.labels, one.labels, matching, op, bool);
+    if (matching.group !== null) {
+      const resultKey = labelsKey(labels);
+      if (seenResults.has(resultKey)) {
+        throw badPromql('multiple matches for labels: grouping labels must ensure unique matches');
+      }
+      seenResults.add(resultKey);
+    }
     if (isComparison(op)) {
-      const passed = compare(op, lhsSample.value, rhsSample.value);
-      if (bool) out.push({ labels: dropName(lhsSample.labels), value: passed ? 1 : 0 });
-      else if (passed) out.push({ labels: lhsSample.labels, value: lhsSample.value });
+      const passed = compare(op, lhs.value, rhs.value);
+      if (bool) out.push({ labels, value: passed ? 1 : 0 });
+      else if (passed) out.push({ labels, value: lhs.value });
     } else {
-      out.push({
-        labels: dropName(lhsSample.labels),
-        value: arithmetic(op, lhsSample.value, rhsSample.value),
-      });
+      out.push({ labels, value: arithmetic(op, lhs.value, rhs.value) });
     }
   }
   return { kind: 'vector', samples: sortInstantSamples(out) };
@@ -291,22 +448,60 @@ function evalBinary(
   expr: PromqlBinaryExpr,
   series: readonly PromqlSeries[],
   evalTimeMs: number,
+  bounds: PromqlQueryBounds,
 ): PromqlValue {
-  const lhs = evaluatePromql(expr.lhs, series, evalTimeMs);
-  const rhs = evaluatePromql(expr.rhs, series, evalTimeMs);
+  const lhs = evaluateExpr(expr.lhs, series, evalTimeMs, bounds);
+  const rhs = evaluateExpr(expr.rhs, series, evalTimeMs, bounds);
   if (lhs.kind === 'matrix' || rhs.kind === 'matrix') {
     throw badPromql(`binary operator "${expr.op}" expects scalar or instant vector operands`);
+  }
+  if (expr.matching !== null && (lhs.kind === 'scalar' || rhs.kind === 'scalar')) {
+    throw badPromql('vector matching modifiers require instant vector operands');
   }
   if (lhs.kind === 'vector') {
     if (rhs.kind === 'scalar') {
       return applyVectorScalar(expr.op, lhs.samples, rhs.value, expr.bool, false);
     }
-    return applyVectorVector(expr.op, lhs.samples, rhs.samples, expr.bool);
+    return applyVectorVector(expr.op, lhs.samples, rhs.samples, expr.bool, expr.matching);
   }
   if (rhs.kind === 'vector') {
     return applyVectorScalar(expr.op, rhs.samples, lhs.value, expr.bool, true);
   }
   return { kind: 'scalar', value: applyScalarComparison(expr.op, lhs.value, rhs.value, expr.bool) };
+}
+
+function evalSet(
+  expr: PromqlSetExpr,
+  series: readonly PromqlSeries[],
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): PromqlValue {
+  const lhs = evaluateExpr(expr.lhs, series, evalTimeMs, bounds);
+  const rhs = evaluateExpr(expr.rhs, series, evalTimeMs, bounds);
+  if (lhs.kind !== 'vector' || rhs.kind !== 'vector') {
+    throw badPromql(`set operator "${expr.op}" requires instant vector operands`);
+  }
+  const matching = matchingSpec(expr.matching);
+  const signatureOf = (sample: PromqlInstantSample): string => signatureFor(sample.labels, matching);
+  const rightSignatures = new Set(rhs.samples.map(signatureOf));
+  if (expr.op === 'and') {
+    return {
+      kind: 'vector',
+      samples: sortInstantSamples(lhs.samples.filter((sample) => rightSignatures.has(signatureOf(sample)))),
+    };
+  }
+  if (expr.op === 'unless') {
+    return {
+      kind: 'vector',
+      samples: sortInstantSamples(lhs.samples.filter((sample) => !rightSignatures.has(signatureOf(sample)))),
+    };
+  }
+  const leftSignatures = new Set(lhs.samples.map(signatureOf));
+  const merged = [...lhs.samples];
+  for (const sample of rhs.samples) {
+    if (!leftSignatures.has(signatureOf(sample))) merged.push(sample);
+  }
+  return { kind: 'vector', samples: sortInstantSamples(merged) };
 }
 
 function extrapolatedRate(
@@ -395,8 +590,9 @@ function evalCall(
   expr: PromqlCallExpr,
   series: readonly PromqlSeries[],
   evalTimeMs: number,
+  bounds: PromqlQueryBounds,
 ): PromqlValue {
-  const value = evaluatePromql(expr.arg, series, evalTimeMs);
+  const value = evaluateExpr(expr.arg, series, evalTimeMs, bounds);
   if (value.kind !== 'matrix') {
     throw badPromql(`function "${expr.func}" expects a range vector argument`);
   }
@@ -451,8 +647,9 @@ function evalAggregate(
   expr: PromqlAggregateExpr,
   series: readonly PromqlSeries[],
   evalTimeMs: number,
+  bounds: PromqlQueryBounds,
 ): PromqlValue {
-  const value = evaluatePromql(expr.arg, series, evalTimeMs);
+  const value = evaluateExpr(expr.arg, series, evalTimeMs, bounds);
   if (value.kind !== 'vector') {
     throw badPromql(`aggregation "${expr.op}" expects an instant vector argument`);
   }
@@ -485,20 +682,32 @@ export function evaluatePromql(
   expr: PromqlExpr,
   series: readonly PromqlSeries[],
   evalTimeMs: number,
+  bounds?: PromqlQueryBounds,
+): PromqlValue {
+  return evaluateExpr(expr, series, evalTimeMs, bounds ?? { startMs: evalTimeMs, endMs: evalTimeMs });
+}
+
+function evaluateExpr(
+  expr: PromqlExpr,
+  series: readonly PromqlSeries[],
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
 ): PromqlValue {
   switch (expr.kind) {
     case 'number':
       return { kind: 'scalar', value: expr.value };
     case 'selector':
-      return evalSelector(expr, series, evalTimeMs);
+      return evalSelector(expr, series, evalTimeMs, bounds);
     case 'unary':
-      return evalUnary(expr, series, evalTimeMs);
+      return evalUnary(expr, series, evalTimeMs, bounds);
     case 'binary':
-      return evalBinary(expr, series, evalTimeMs);
+      return evalBinary(expr, series, evalTimeMs, bounds);
+    case 'set':
+      return evalSet(expr, series, evalTimeMs, bounds);
     case 'call':
-      return evalCall(expr, series, evalTimeMs);
+      return evalCall(expr, series, evalTimeMs, bounds);
     case 'aggregate':
-      return evalAggregate(expr, series, evalTimeMs);
+      return evalAggregate(expr, series, evalTimeMs, bounds);
   }
 }
 

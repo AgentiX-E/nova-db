@@ -46,11 +46,35 @@ export interface PromqlNumberExpr {
   readonly value: number;
 }
 
+export type PromqlSetOp = 'and' | 'or' | 'unless';
+
+export type PromqlMatchingMode = 'on' | 'ignoring';
+
+export type PromqlGroupModifier = 'left' | 'right';
+
+export interface PromqlVectorMatching {
+  readonly mode: PromqlMatchingMode;
+  readonly labels: readonly string[];
+  readonly group: PromqlGroupModifier | null;
+  readonly include: readonly string[];
+}
+
+export interface PromqlSetMatching {
+  readonly mode: PromqlMatchingMode;
+  readonly labels: readonly string[];
+}
+
+export type PromqlAtModifier =
+  | { readonly kind: 'timestamp'; readonly timestampMs: number }
+  | { readonly kind: 'start' }
+  | { readonly kind: 'end' };
+
 export interface PromqlSelectorExpr {
   readonly kind: 'selector';
   readonly matchers: readonly PromqlMatcher[];
   readonly rangeMs: number | null;
   readonly offsetMs: number;
+  readonly at: PromqlAtModifier | null;
 }
 
 export interface PromqlUnaryExpr {
@@ -71,6 +95,15 @@ export interface PromqlBinaryExpr {
   readonly lhs: PromqlExpr;
   readonly rhs: PromqlExpr;
   readonly bool: boolean;
+  readonly matching: PromqlVectorMatching | null;
+}
+
+export interface PromqlSetExpr {
+  readonly kind: 'set';
+  readonly op: PromqlSetOp;
+  readonly lhs: PromqlExpr;
+  readonly rhs: PromqlExpr;
+  readonly matching: PromqlSetMatching | null;
 }
 
 export interface PromqlCallExpr {
@@ -91,8 +124,12 @@ export type PromqlExpr =
   | PromqlSelectorExpr
   | PromqlUnaryExpr
   | PromqlBinaryExpr
+  | PromqlSetExpr
   | PromqlCallExpr
   | PromqlAggregateExpr;
+
+/** Largest millisecond timestamp representable as a signed 64-bit integer. */
+const PROMQL_MAX_TIMESTAMP_MS = 9_223_372_036_854_775_807;
 
 export function badPromql(detail: string): NovaError {
   return new NovaError('E_MONITOR_BAD_PROMQL', detail);
@@ -168,10 +205,27 @@ export function selectorMatches(
 
 const LABEL_NAME = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 const TWO_CHAR_OPS = new Set(['==', '!=', '<=', '>=', '=~', '!~']);
-const ONE_CHAR_OPS = new Set(['+', '-', '*', '/', '%', '^', '=', '<', '>', '(', ')', '{', '}', '[', ']', ',']);
+const ONE_CHAR_OPS = new Set([
+  '+',
+  '-',
+  '*',
+  '/',
+  '%',
+  '^',
+  '=',
+  '<',
+  '>',
+  '(',
+  ')',
+  '{',
+  '}',
+  '[',
+  ']',
+  ',',
+  '@',
+]);
 const COMPARISON_OPS = new Set<string>(['==', '!=', '<', '<=', '>', '>=']);
-const SET_OPS = new Set<string>(['and', 'or', 'unless']);
-const MATCHING_MODIFIERS = new Set<string>(['on', 'ignoring', 'group_left', 'group_right']);
+const SET_OPERATORS = new Set<string>(['and', 'or', 'unless']);
 const MATCH_OPS = new Set<string>(['=', '!=', '=~', '!~']);
 
 type TokenKind = 'number' | 'duration' | 'ident' | 'string' | 'op' | 'eof';
@@ -346,27 +400,115 @@ class Parser {
     }
   }
 
-  #rejectModifiers(allowBool: boolean): boolean {
+  #isIdent(text: string): boolean {
     const token = this.#peek();
-    if (token.kind !== 'ident') return false;
-    if (token.text === 'bool') {
-      if (!allowBool) throw badPromql("'bool' modifier is only valid on comparison operators");
+    return token.kind === 'ident' && token.text === text;
+  }
+
+  #isOp(text: string): boolean {
+    const token = this.#peek();
+    return token.kind === 'op' && token.text === text;
+  }
+
+  #parseBoolModifier(allow: boolean): boolean {
+    if (!this.#isIdent('bool')) return false;
+    if (!allow) throw badPromql("'bool' modifier is only valid on comparison operators");
+    this.#next();
+    return true;
+  }
+
+  #parseBinaryModifiers(): PromqlVectorMatching | null {
+    this.#parseBoolModifier(false);
+    return this.#parseVectorMatching(null);
+  }
+
+  #parseVectorMatching(setOp: PromqlSetOp | null): PromqlVectorMatching | null {
+    const token = this.#peek();
+    if (token.kind === 'ident' && (token.text === 'group_left' || token.text === 'group_right')) {
+      if (setOp !== null) throw badPromql(`grouping is not allowed for "${setOp}" operator`);
+      throw badPromql(`vector matching modifier "${token.text}" requires "on" or "ignoring"`);
+    }
+    if (token.kind !== 'ident' || (token.text !== 'on' && token.text !== 'ignoring')) return null;
+    this.#next();
+    const mode = token.text as PromqlMatchingMode;
+    const labels = this.#parseMatchingLabels(mode);
+    const groupToken = this.#peek();
+    if (
+      groupToken.kind === 'ident' &&
+      (groupToken.text === 'group_left' || groupToken.text === 'group_right')
+    ) {
+      if (setOp !== null) throw badPromql(`grouping is not allowed for "${setOp}" operator`);
       this.#next();
-      return true;
+      const group: PromqlGroupModifier = groupToken.text === 'group_left' ? 'left' : 'right';
+      const include = this.#isOp('(') ? this.#parseMatchingLabels(groupToken.text) : [];
+      if (mode === 'on') {
+        for (const name of include) {
+          if (labels.includes(name)) {
+            throw badPromql(`label "${name}" must not occur in on and group clauses at once`);
+          }
+        }
+      }
+      return { mode, labels, group, include };
     }
-    if (MATCHING_MODIFIERS.has(token.text)) {
-      throw badPromql(`vector matching modifier "${token.text}" is not supported`);
+    return { mode, labels, group: null, include: [] };
+  }
+
+  #parseMatchingLabels(clause: string): readonly string[] {
+    this.#expectOp('(');
+    const labels: string[] = [];
+    for (;;) {
+      if (this.#isOp(')')) break;
+      const token = this.#next();
+      if (token.kind !== 'ident' || !LABEL_NAME.test(token.text)) {
+        throw badPromql(`invalid label ${describeToken(token)} in ${clause} clause at position ${token.pos}`);
+      }
+      if (!labels.includes(token.text)) labels.push(token.text);
+      if (this.#isOp(',')) {
+        this.#next();
+        continue;
+      }
+      break;
     }
-    if (SET_OPS.has(token.text)) throw badPromql(`set operator "${token.text}" is not supported`);
-    return false;
+    this.#expectOp(')');
+    return labels;
+  }
+
+  #parseSetModifiers(op: PromqlSetOp): PromqlSetMatching | null {
+    if (this.#isIdent('bool')) throw badPromql("'bool' modifier is only valid on comparison operators");
+    const matching = this.#parseVectorMatching(op);
+    if (matching === null) return null;
+    return { mode: matching.mode, labels: matching.labels };
   }
 
   parse(): PromqlExpr {
-    return this.#parseComparison();
+    return this.#parseOr();
   }
 
   trailing(): Token {
     return this.#peek();
+  }
+
+  #parseOr(): PromqlExpr {
+    let left = this.#parseAnd();
+    while (this.#isIdent('or')) {
+      this.#next();
+      const matching = this.#parseSetModifiers('or');
+      const right = this.#parseAnd();
+      left = { kind: 'set', op: 'or', lhs: left, rhs: right, matching };
+    }
+    return left;
+  }
+
+  #parseAnd(): PromqlExpr {
+    let left = this.#parseComparison();
+    for (;;) {
+      const token = this.#peek();
+      if (token.kind !== 'ident' || (token.text !== 'and' && token.text !== 'unless')) return left;
+      this.#next();
+      const matching = this.#parseSetModifiers(token.text as PromqlSetOp);
+      const right = this.#parseComparison();
+      left = { kind: 'set', op: token.text as PromqlSetOp, lhs: left, rhs: right, matching };
+    }
   }
 
   #parseComparison(): PromqlExpr {
@@ -375,13 +517,18 @@ class Parser {
       const token = this.#peek();
       if (token.kind === 'op' && COMPARISON_OPS.has(token.text)) {
         this.#next();
-        const bool = this.#rejectModifiers(true);
+        const bool = this.#parseBoolModifier(true);
+        const matching = this.#parseVectorMatching(null);
         const right = this.#parseAdditive();
-        left = { kind: 'binary', op: token.text as PromqlComparisonOp, lhs: left, rhs: right, bool };
+        left = {
+          kind: 'binary',
+          op: token.text as PromqlComparisonOp,
+          lhs: left,
+          rhs: right,
+          bool,
+          matching,
+        };
         continue;
-      }
-      if (token.kind === 'ident' && SET_OPS.has(token.text)) {
-        throw badPromql(`set operator "${token.text}" is not supported`);
       }
       return left;
     }
@@ -393,9 +540,9 @@ class Parser {
       const token = this.#peek();
       if (token.kind !== 'op' || (token.text !== '+' && token.text !== '-')) return left;
       this.#next();
-      this.#rejectModifiers(false);
+      const matching = this.#parseBinaryModifiers();
       const right = this.#parseMultiplicative();
-      left = { kind: 'binary', op: token.text, lhs: left, rhs: right, bool: false };
+      left = { kind: 'binary', op: token.text, lhs: left, rhs: right, bool: false, matching };
     }
   }
 
@@ -407,9 +554,9 @@ class Parser {
         return left;
       }
       this.#next();
-      this.#rejectModifiers(false);
+      const matching = this.#parseBinaryModifiers();
       const right = this.#parseUnary();
-      left = { kind: 'binary', op: token.text, lhs: left, rhs: right, bool: false };
+      left = { kind: 'binary', op: token.text, lhs: left, rhs: right, bool: false, matching };
     }
   }
 
@@ -427,9 +574,9 @@ class Parser {
     const token = this.#peek();
     if (token.kind !== 'op' || token.text !== '^') return base;
     this.#next();
-    this.#rejectModifiers(false);
+    const matching = this.#parseBinaryModifiers();
     const exponent = this.#parseUnary();
-    return { kind: 'binary', op: '^', lhs: base, rhs: exponent, bool: false };
+    return { kind: 'binary', op: '^', lhs: base, rhs: exponent, bool: false, matching };
   }
 
   #parsePrimary(): PromqlExpr {
@@ -453,6 +600,11 @@ class Parser {
     }
     if (token.kind === 'op' && token.text === '{') return this.#parseSelector(null);
     if (token.kind === 'ident') {
+      const lower = token.text.toLowerCase();
+      if (lower === 'inf' || lower === 'nan') {
+        this.#next();
+        return { kind: 'number', value: lower === 'inf' ? Infinity : NaN };
+      }
       const next = this.#peek(1);
       if (next.kind === 'op' && next.text === '(') return this.#parseCallOrAggregate();
       if (
@@ -594,20 +746,64 @@ class Parser {
       this.#expectOp(']');
     }
     let offsetMs = 0;
-    const offset = this.#peek();
-    if (offset.kind === 'ident' && offset.text === 'offset') {
-      this.#next();
-      const sign = this.#peek();
-      if (sign.kind === 'op' && sign.text === '-') {
-        throw badPromql('negative offsets are not supported');
+    let offsetSet = false;
+    let at: PromqlAtModifier | null = null;
+    for (;;) {
+      if (this.#isIdent('offset')) {
+        if (offsetSet) throw badPromql('offset modifier may not be set multiple times');
+        this.#next();
+        if (this.#isOp('-')) throw badPromql('negative offsets are not supported');
+        const duration = this.#next();
+        if (duration.kind !== 'duration') {
+          throw badPromql(`offset requires a duration at position ${duration.pos}`);
+        }
+        offsetMs = parsePromqlDuration(duration.text);
+        offsetSet = true;
+        continue;
       }
-      const duration = this.#next();
-      if (duration.kind !== 'duration') {
-        throw badPromql(`offset requires a duration at position ${duration.pos}`);
+      if (this.#isOp('@')) {
+        if (at !== null) throw badPromql('@ modifier may not be set multiple times');
+        this.#next();
+        at = this.#parseAtModifier();
+        continue;
       }
-      offsetMs = parsePromqlDuration(duration.text);
+      break;
     }
-    return { kind: 'selector', matchers, rangeMs, offsetMs };
+    return { kind: 'selector', matchers, rangeMs, offsetMs, at };
+  }
+
+  #parseAtModifier(): PromqlAtModifier {
+    let negative = false;
+    if (this.#isOp('-')) {
+      this.#next();
+      negative = true;
+    }
+    const token = this.#peek();
+    if (token.kind === 'number') {
+      this.#next();
+      const sign = negative ? -1 : 1;
+      const seconds = Number(token.text) * sign;
+      const ms = Math.round(seconds * 1_000);
+      if (!Number.isFinite(ms) || Math.abs(ms) > PROMQL_MAX_TIMESTAMP_MS) {
+        throw badPromql(`timestamp out of bounds for @ modifier: ${negative ? '-' : ''}${token.text}`);
+      }
+      return { kind: 'timestamp', timestampMs: ms };
+    }
+    if (token.kind === 'ident') {
+      const lower = token.text.toLowerCase();
+      if (lower === 'inf' || lower === 'nan') {
+        throw badPromql(`timestamp out of bounds for @ modifier: ${negative ? '-' : ''}${token.text}`);
+      }
+      if (!negative && (token.text === 'start' || token.text === 'end')) {
+        this.#next();
+        if (!this.#isOp('(')) throw badPromql('@ modifier requires "start()" or "end()"');
+        this.#next();
+        this.#expectOp(')');
+        const kind: 'start' | 'end' = token.text === 'start' ? 'start' : 'end';
+        return { kind };
+      }
+    }
+    throw badPromql('@ modifier requires a timestamp, "start()" or "end()"');
   }
 }
 
