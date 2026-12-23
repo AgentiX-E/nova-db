@@ -509,18 +509,21 @@ is true (the default), with validated restoration on restart.
   deterministic offline `local-hash` provider and an HTTP embedding provider with batched
   requests and dimension validation, plus a content-addressed tenant-scoped LRU cache keyed
   by tenant, effective model, width and text.
-- **Semantic response cache (D-N9n).** `semantic-cache.ts` adds an embedding-backed,
-  tenant-scoped LRU cache of non-streaming LLM completions. `ai.semanticCache` is a closed
+- **Semantic response cache (D-N9n, streaming D-N9o).** `semantic-cache.ts` adds an
+  embedding-backed, tenant-scoped LRU cache of LLM completions shared by streaming and
+  non-streaming chat requests. `ai.semanticCache` is a closed
   block defaulting to `{enabled: false, scope: 'tenant', threshold: 0.92, maxEntries: 256}`
   (threshold in `(0, 1]`, entries in `1..100000`, scope frozen to `tenant`). When enabled,
-  with a registered embedding provider, and for `POST /llm/chat` requests that carry no
-  `tools` or `toolChoice`, the service embeds the last user message through the existing
+  with a registered embedding provider, and for `POST /llm/chat` and `POST /llm/chat/stream`
+  requests that carry no `tools` or `toolChoice`, the service embeds the last user message through the existing
   embedding cache and provider (its tokens are recorded in the ledger), looks up only the
   bucket that matches model, reasoning style, sampling fields, response format, reasoning
   flags, embedding model and width by cosine similarity over unit-normalised vectors, and
   on the closest entry at or above the threshold returns the stored completion with
-  `cached: true` without calling the LLM. Misses call the provider and store the completion
-  under the tenant/bucket/text hash; the global LRU is bounded by `maxEntries`, hits refresh
+  `cached: true` without calling the LLM (streaming hits replay one synthetic delta with
+  `cached: true`). Misses call the provider and store the completion under the
+  tenant/bucket/text hash (streaming misses store the validated terminal completion when
+  the stream ends); the global LRU is bounded by `maxEntries`, hits refresh
   recency and accumulate `savedTokens`, and requests without a user message or with a
   missing/failing embedding provider fail open. The cache is persisted under the optional
   `semanticCache` key of `ai-state.json` (older files without the key restore empty) and

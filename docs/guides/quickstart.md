@@ -749,9 +749,9 @@ tool results use `tool_call_id`, and streamed `tool_calls` delta fragments are f
 SDK clients with `index`/`id`/`type`/`function` fields.
 Routing (`tier: "strong" | "weak"`), token budgets (`ai.budget.*`), embedding cache and the
 opt-in semantic response cache (`ai.semanticCache.enabled: true`, `threshold` default `0.92`,
-`maxEntries` default `256`; a near-duplicate non-streaming chat request answers the stored
-completion with `cached: true` and no LLM call, reported as `semanticCache` in
-`/ai/usage`) come from the `llm`, `embedding` and `ai` startup configuration blocks;
+`maxEntries` default `256`; a near-duplicate chat request -- streaming or non-streaming --
+answers the stored completion with `cached: true` and no LLM call, streaming hits replaying
+one delta, reported as `semanticCache` in `/ai/usage`) come from the `llm`, `embedding` and `ai` startup configuration blocks;
 `POST /admin/llm/resolve` reports which provider wins by priority. The usage ledger,
 embedding cache, semantic response cache and runtime-registered providers are persisted atomically to `ai-state.json`
 in the server data directory (`--data-dir`) by default (`ai.persistence.enabled: true`) and

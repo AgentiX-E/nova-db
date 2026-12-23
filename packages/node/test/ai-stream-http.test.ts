@@ -9,6 +9,8 @@ import { createNovaServer, type NovaServer } from '../src/http/server.ts';
 import { NovaError } from '../src/errors.ts';
 import type { AiPlaneOptions } from '@agentix-e/novadb-extension-ai';
 import type {
+  EmbeddingCompletion,
+  EmbeddingProvider,
   LlmCompletion,
   LlmProvider,
   LlmStreamDelta,
@@ -687,6 +689,298 @@ test('AI HTTP v1 prefix aliases cover embedding and per-tenant RBAC', async () =
     assert.equal(asRecord(asRecord(usage.usage).llm).calls, 2);
     assert.equal(asRecord(asRecord(usage.usage).embedding).requests, 1);
     assert.equal(completeCalls, 4);
+  } finally {
+    await ts.close();
+  }
+});
+
+test('AI HTTP streaming semantic cache stores completed streams and replays hits', async () => {
+  let streamCalls = 0;
+  let embedCalls = 0;
+  const provider: LlmProvider = {
+    id: 'cache-stream',
+    kind: 'custom',
+    model: 'm',
+    capabilities: () => ['chat', 'stream'],
+    complete: async () => validCompletion,
+    stream: async (): Promise<LlmStreamHandle> => {
+      streamCalls += 1;
+      const deltas: LlmStreamDelta[] = [
+        { content: 'hel' },
+        { reasoningContent: 'why' },
+        { content: 'lo', finishReason: 'stop' },
+      ];
+      let index = 0;
+      return {
+        next: async () => {
+          if (index >= deltas.length) return null;
+          const value = deltas[index] as LlmStreamDelta;
+          index += 1;
+          return value;
+        },
+        completion: () => validCompletion,
+        cancel: async () => {},
+      };
+    },
+  };
+  const vectors = new Map<string, number[]>([
+    ['hello world', [1, 0, 0]],
+    ['hello there', [0.99, 0.1, 0]],
+  ]);
+  const embed: EmbeddingProvider = {
+    id: 'cache-embed',
+    kind: 'fake',
+    model: 'fake-embed-model',
+    dimensions: null,
+    capabilities: () => ['embed'],
+    embed: async (texts): Promise<EmbeddingCompletion> => {
+      embedCalls += 1;
+      return {
+        vectors: texts.map((text) => [...(vectors.get(text) as number[])]),
+        model: 'fake-embed-model',
+        dimensions: 3,
+        tokens: 2,
+      };
+    },
+  };
+  const ts = await start(
+    {
+      llm: { enabled: false },
+      embedding: { enabled: false },
+      ai: { semanticCache: { enabled: true, threshold: 0.9, maxEntries: 8 } },
+    },
+    { llmProvider: provider, embeddingProvider: embed },
+  );
+  try {
+    const first = await callText(ts.base, 'POST', '/llm/chat/stream', {
+      model: 'm',
+      messages: [{ role: 'user', content: 'hello world' }],
+    });
+    assert.equal(first.status, 200, first.text);
+    assert.deepEqual(ssePayloads(first.text), [
+      '{"content":"hel"}',
+      '{"reasoningContent":"why"}',
+      '{"content":"lo","finishReason":"stop"}',
+      '[DONE]',
+    ]);
+    assert.equal(streamCalls, 1);
+    assert.equal(embedCalls, 1);
+
+    const hit = await callText(ts.base, 'POST', '/llm/chat/stream', {
+      model: 'm',
+      messages: [{ role: 'user', content: 'hello there' }],
+    });
+    assert.equal(hit.status, 200, hit.text);
+    assert.deepEqual(ssePayloads(hit.text), [
+      '{"content":"hello","reasoningContent":"why","finishReason":"stop","cached":true}',
+      '[DONE]',
+    ]);
+    assert.equal(streamCalls, 1);
+    assert.equal(embedCalls, 2);
+
+    const nonStreamHit = resultsOf(
+      await call(ts.base, 'POST', '/llm/chat', {
+        model: 'm',
+        messages: [{ role: 'user', content: 'hello there' }],
+      }),
+    );
+    assert.equal(nonStreamHit.cached, true);
+    assert.equal(nonStreamHit.content, 'hello');
+    assert.equal(streamCalls, 1);
+    assert.equal(embedCalls, 2);
+
+    const facade = await callText(ts.base, 'POST', '/v1/chat/completions', {
+      model: 'm',
+      stream: true,
+      messages: [{ role: 'user', content: 'hello there' }],
+    });
+    assert.equal(facade.status, 200, facade.text);
+    const frames = ssePayloads(facade.text);
+    assert.equal(frames.length, 3);
+    const chunk = JSON.parse(frames[1] as string) as Record<string, unknown>;
+    const choice = (chunk.choices as Record<string, unknown>[])[0] as Record<string, unknown>;
+    assert.deepEqual(choice.delta, { content: 'hello', reasoning_content: 'why' });
+    assert.equal(choice.finish_reason, 'stop');
+    assert.equal(streamCalls, 1);
+    assert.equal(embedCalls, 2);
+
+    const tooled = await callText(ts.base, 'POST', '/llm/chat/stream', {
+      model: 'm',
+      messages: [{ role: 'user', content: 'hello world' }],
+      tools: [{ type: 'function' }],
+    });
+    assert.equal(tooled.status, 200, tooled.text);
+    assert.equal(embedCalls, 2);
+    assert.equal(streamCalls, 2);
+
+    const usage = resultsOf(await call(ts.base, 'GET', '/ai/usage'));
+    assert.equal(asRecord(usage.semanticCache).entries, 1);
+    assert.equal(asRecord(usage.semanticCache).hits, 3);
+    assert.equal(asRecord(usage.semanticCache).misses, 1);
+    assert.equal(asRecord(usage.semanticCache).savedTokens, 15);
+    assert.equal(asRecord(asRecord(usage.usage).llm).calls, 2);
+    assert.equal(asRecord(asRecord(usage.usage).llm).totalTokens, 10);
+  } finally {
+    await ts.close();
+  }
+});
+
+test('AI HTTP streaming semantic cache covers complete-only providers and failures', async () => {
+  let calls = 0;
+  let embedCalls = 0;
+  let fail = false;
+  const provider: LlmProvider = {
+    id: 'cache-complete',
+    kind: 'custom',
+    model: 'm',
+    capabilities: () => ['chat'],
+    complete: async () => {
+      calls += 1;
+      if (fail) throw new Error('upstream down');
+      return {
+        content: 'whole',
+        reasoningContent: null,
+        finishReason: 'stop',
+        model: 'm',
+        usage: { promptTokens: 4, completionTokens: 6, totalTokens: 10 },
+      };
+    },
+  };
+  const embedVectors = new Map<string, number[]>([
+    ['alpha', [1, 0]],
+    ['beta', [0.99, 0.1]],
+    ['gamma', [0, 1]],
+  ]);
+  const embed: EmbeddingProvider = {
+    id: 'constant-embed',
+    kind: 'fake',
+    model: 'constant-model',
+    dimensions: null,
+    capabilities: () => ['embed'],
+    embed: async (texts): Promise<EmbeddingCompletion> => {
+      embedCalls += 1;
+      return {
+        vectors: texts.map((text) => [...(embedVectors.get(text) as number[])]),
+        model: 'constant-model',
+        dimensions: 2,
+        tokens: 2,
+      };
+    },
+  };
+  const ts = await start(
+    {
+      llm: { enabled: false },
+      embedding: { enabled: false },
+      ai: {
+        embedding: { cache: { enabled: false } },
+        semanticCache: { enabled: true, threshold: 0.95 },
+      },
+    },
+    { llmProvider: provider, embeddingProvider: embed },
+  );
+  try {
+    const first = await callText(ts.base, 'POST', '/llm/chat/stream', {
+      messages: [{ role: 'user', content: 'alpha' }],
+    });
+    assert.equal(first.status, 200, first.text);
+    assert.deepEqual(ssePayloads(first.text), [
+      '{"content":"whole","finishReason":"stop"}',
+      '[DONE]',
+    ]);
+    assert.equal(calls, 1);
+    assert.equal(embedCalls, 1);
+
+    const hit = await callText(ts.base, 'POST', '/llm/chat/stream', {
+      messages: [{ role: 'user', content: 'beta' }],
+    });
+    assert.equal(hit.status, 200, hit.text);
+    assert.deepEqual(ssePayloads(hit.text), [
+      '{"content":"whole","finishReason":"stop","cached":true}',
+      '[DONE]',
+    ]);
+    assert.equal(calls, 1);
+    assert.equal(embedCalls, 2);
+
+    fail = true;
+    assertProblem(
+      await callText(ts.base, 'POST', '/llm/chat/stream', {
+        messages: [{ role: 'user', content: 'gamma' }],
+      }),
+      502,
+      'E_AI_LLM_TRANSPORT',
+    );
+    assert.equal(calls, 2);
+    const usage = resultsOf(await call(ts.base, 'GET', '/ai/usage'));
+    assert.equal(asRecord(usage.semanticCache).entries, 1);
+    assert.equal(asRecord(usage.semanticCache).hits, 1);
+    assert.equal(asRecord(usage.semanticCache).misses, 2);
+    assert.equal(asRecord(usage.semanticCache).savedTokens, 10);
+    assert.equal(asRecord(asRecord(usage.usage).llm).calls, 1);
+    assert.equal(asRecord(asRecord(usage.usage).llm).totalTokens, 10);
+  } finally {
+    await ts.close();
+  }
+});
+
+test('AI HTTP streaming semantic cache skips storage when the completed stream is invalid', async () => {
+  let streamCalls = 0;
+  const provider: LlmProvider = {
+    id: 'broken-stream',
+    kind: 'custom',
+    model: 'm',
+    capabilities: () => ['chat', 'stream'],
+    complete: async () => validCompletion,
+    stream: async (): Promise<LlmStreamHandle> => {
+      streamCalls += 1;
+      let emitted = false;
+      return {
+        next: async () => {
+          if (emitted) return null;
+          emitted = true;
+          return { content: 'part' };
+        },
+        completion: () => ({ content: 7 }) as unknown as LlmCompletion,
+        cancel: async () => {},
+      };
+    },
+  };
+  const embed: EmbeddingProvider = {
+    id: 'broken-embed',
+    kind: 'fake',
+    model: 'broken-model',
+    dimensions: null,
+    capabilities: () => ['embed'],
+    embed: async (texts): Promise<EmbeddingCompletion> => ({
+      vectors: texts.map(() => [1, 0]),
+      model: 'broken-model',
+      dimensions: 2,
+      tokens: 2,
+    }),
+  };
+  const ts = await start(
+    {
+      llm: { enabled: false },
+      embedding: { enabled: false },
+      ai: { semanticCache: { enabled: true, threshold: 0.9 } },
+    },
+    { llmProvider: provider, embeddingProvider: embed },
+  );
+  try {
+    const bad = await callText(ts.base, 'POST', '/llm/chat/stream', {
+      messages: [{ role: 'user', content: 'alpha' }],
+    });
+    assert.equal(bad.status, 200, bad.text);
+    assert.deepEqual(ssePayloads(bad.text), [
+      '{"content":"part"}',
+      '{"error":{"code":"E_AI_LLM_BAD_RESPONSE","detail":"provider completion content must be a string","retryable":true}}',
+      '[DONE]',
+    ]);
+    assert.equal(streamCalls, 1);
+    const usage = resultsOf(await call(ts.base, 'GET', '/ai/usage'));
+    assert.equal(asRecord(usage.semanticCache).entries, 0);
+    assert.equal(asRecord(usage.semanticCache).hits, 0);
+    assert.equal(asRecord(usage.semanticCache).misses, 1);
+    assert.equal(asRecord(asRecord(usage.usage).llm).calls, 0);
   } finally {
     await ts.close();
   }

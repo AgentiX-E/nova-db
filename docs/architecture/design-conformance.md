@@ -1886,8 +1886,9 @@ document faces over committed ontology records, with an `ontology` startup block
    incremental subscriptions by D-N9i, Workbench control-plane action execution by D-N9j,
    the ontology learning control plane with candidate review by D-N9k, ontology
    grounding jobs with HITL resume by D-N9l, and durable control-plane jobs with grounding
-   idempotency by D-N9m, and the embedding-backed semantic response cache for
-   non-streaming chat with restart persistence and usage reporting by D-N9n (WAL
+   idempotency by D-N9m, the embedding-backed semantic response cache for
+   non-streaming chat with restart persistence and usage reporting by D-N9n, and its
+   streaming replay/collection support by D-N9o (WAL
    integration/CDC, transactions, consumer groups, snappy/lz4, service-supplied condition
    keys, multi-process state merging, cross-process shared learning claims, pair ablation
    against real external LLM endpoints, real OpenUI host rendering and richer grounding

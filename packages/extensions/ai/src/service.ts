@@ -522,6 +522,7 @@ class SingleShotChatStream implements ChatStreamSession {
             })),
           }),
       finishReason: this.#completion.finishReason,
+      ...(this.#completion.cached === true ? { cached: true } : {}),
     };
     return Promise.resolve(delta);
   }
@@ -538,12 +539,18 @@ class SingleShotChatStream implements ChatStreamSession {
 class ProviderChatStream implements ChatStreamSession {
   readonly #handle: LlmStreamHandle;
   readonly #onUsage: (usage: LlmUsage) => void;
+  readonly #onComplete: (completion: LlmChatResponse) => void;
   #finished = false;
   #usage: LlmUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
 
-  constructor(handle: LlmStreamHandle, onUsage: (usage: LlmUsage) => void) {
+  constructor(
+    handle: LlmStreamHandle,
+    onUsage: (usage: LlmUsage) => void,
+    onComplete: (completion: LlmChatResponse) => void,
+  ) {
     this.#handle = handle;
     this.#onUsage = onUsage;
+    this.#onComplete = onComplete;
   }
 
   async next(): Promise<LlmStreamDelta | null> {
@@ -558,6 +565,7 @@ class ProviderChatStream implements ChatStreamSession {
     if (delta === null) {
       this.#finished = true;
       const completion = validateLlmCompletion(this.#handle.completion());
+      this.#onComplete(completion);
       this.#usage = completion.usage;
       this.#onUsage(completion.usage);
       return null;
@@ -1246,17 +1254,22 @@ export class AiPlane {
     return { bucket: this.#semanticBucket(request, effectiveModel, widthKey), text, vector };
   }
 
+  #semanticEligible(request: NormalizedLlmRequest): boolean {
+    return (
+      this.#config.ai.semanticCache.enabled &&
+      this.#registry.has(EMBEDDING_TOKEN) &&
+      request.tools === undefined &&
+      request.toolChoice === undefined
+    );
+  }
+
   async chat(tenant: string, body: unknown): Promise<LlmChatResponse> {
     const prepared = this.#prepareChat(body);
     this.#ledger.check(tenant, prepared.runId);
     const semanticConfig = this.#config.ai.semanticCache;
-    const probe =
-      semanticConfig.enabled &&
-      this.#registry.has(EMBEDDING_TOKEN) &&
-      prepared.request.tools === undefined &&
-      prepared.request.toolChoice === undefined
-        ? await this.#semanticProbe(tenant, prepared.request)
-        : null;
+    const probe = this.#semanticEligible(prepared.request)
+      ? await this.#semanticProbe(tenant, prepared.request)
+      : null;
     if (probe !== null) {
       const hit = this.#semanticCache.lookup(
         tenant,
@@ -1288,6 +1301,27 @@ export class AiPlane {
   async chatStream(tenant: string, body: unknown): Promise<ChatStreamSession> {
     const prepared = this.#prepareChat(body);
     this.#ledger.check(tenant, prepared.runId);
+    const semanticConfig = this.#config.ai.semanticCache;
+    const probe = this.#semanticEligible(prepared.request)
+      ? await this.#semanticProbe(tenant, prepared.request)
+      : null;
+    if (probe !== null) {
+      const hit = this.#semanticCache.lookup(
+        tenant,
+        probe.bucket,
+        probe.vector,
+        semanticConfig.threshold,
+      );
+      if (hit !== null) {
+        this.#persist();
+        return new SingleShotChatStream({ ...hit.response, cached: true });
+      }
+    }
+    const remember = (completion: LlmChatResponse): void => {
+      if (probe !== null) {
+        this.#semanticCache.set(tenant, probe.bucket, probe.text, probe.vector, completion);
+      }
+    };
     const stream = prepared.provider.stream;
     if (stream === undefined) {
       let completion: LlmCompletion;
@@ -1298,6 +1332,7 @@ export class AiPlane {
         throw new NovaError('E_AI_LLM_TRANSPORT', String(error));
       }
       const validated = validateLlmCompletion(completion);
+      remember(validated);
       this.#ledger.recordLlm(tenant, prepared.runId, validated.usage);
       this.#persist();
       return new SingleShotChatStream(validated);
@@ -1309,10 +1344,14 @@ export class AiPlane {
       if (error instanceof NovaError) throw error;
       throw new NovaError('E_AI_LLM_TRANSPORT', String(error));
     }
-    return new ProviderChatStream(handle, (usage) => {
-      this.#ledger.recordLlm(tenant, prepared.runId, usage);
-      this.#persist();
-    });
+    return new ProviderChatStream(
+      handle,
+      (usage) => {
+        this.#ledger.recordLlm(tenant, prepared.runId, usage);
+        this.#persist();
+      },
+      remember,
+    );
   }
 
   async embed(tenant: string, body: unknown): Promise<AiEmbeddingResponse> {

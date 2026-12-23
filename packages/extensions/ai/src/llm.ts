@@ -72,6 +72,8 @@ export interface LlmStreamDelta {
   readonly reasoningContent?: string;
   readonly finishReason?: string;
   readonly toolCalls?: readonly LlmToolCallDelta[];
+  /** True when the delta replays a chat response served from the semantic cache. */
+  readonly cached?: boolean;
 }
 
 export interface LlmStreamHandle {
