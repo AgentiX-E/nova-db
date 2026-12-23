@@ -102,6 +102,14 @@ export interface MqsSnapshotState {
   readonly acked: readonly number[];
 }
 
+export interface MqsCommittedOffset {
+  readonly topic: string;
+  readonly partition: number;
+  readonly offset: number;
+  readonly metadata: string;
+  readonly committedAtMs: number;
+}
+
 export interface MqsAppendInput {
   readonly body: string;
   readonly sentAtMs: number;
@@ -181,6 +189,16 @@ export interface MqsStore {
   ack(sub: MqsSubscriptionState, seq: number): void;
   seek(queue: MqsQueueState, sub: MqsSubscriptionState, target: MqsSeekTarget, timestamp: number): MqsSeekOutcome | null;
   purge(queue: MqsQueueState, timestamp: number): void;
+  commitOffset(
+    tenant: string,
+    group: string,
+    topic: string,
+    partition: number,
+    offset: number,
+    metadata: string,
+    committedAtMs: number,
+  ): MqsCommittedOffset;
+  groupOffsets(tenant: string, group: string): readonly MqsCommittedOffset[];
   governanceStates(): Readonly<Record<string, MqsGovernanceState>>;
   setGovernanceStates(states: Readonly<Record<string, MqsGovernanceState>>): void;
   save(): void;
@@ -229,10 +247,16 @@ interface PersistedSnapshot extends MqsSnapshotState {
   readonly project: string;
 }
 
+interface PersistedOffset extends MqsCommittedOffset {
+  readonly tenant: string;
+  readonly group: string;
+}
+
 interface PersistedState {
   readonly version: number;
   readonly queues: readonly PersistedQueue[];
   readonly snapshots: readonly PersistedSnapshot[];
+  readonly offsets?: readonly PersistedOffset[];
   readonly governance?: Readonly<Record<string, MqsGovernanceState>>;
 }
 
@@ -256,7 +280,22 @@ export function createMqsStore(options: MqsStoreOptions = {}): MqsStore {
   const now = options.now ?? ((): number => Date.now());
   const statePath = options.statePath;
   const scopes = new Map<string, MqsScope>();
+  const offsetGroups = new Map<string, Map<string, Map<string, MqsCommittedOffset>>>();
   let governanceStates: Readonly<Record<string, MqsGovernanceState>> = {};
+
+  const offsetMap = (tenant: string, group: string): Map<string, MqsCommittedOffset> => {
+    let groups = offsetGroups.get(tenant);
+    if (groups === undefined) {
+      groups = new Map<string, Map<string, MqsCommittedOffset>>();
+      offsetGroups.set(tenant, groups);
+    }
+    let offsets = groups.get(group);
+    if (offsets === undefined) {
+      offsets = new Map<string, MqsCommittedOffset>();
+      groups.set(group, offsets);
+    }
+    return offsets;
+  };
 
   const scopeOf = (tenant: string, project: string): MqsScope => {
     const key = scopeKey(tenant, project);
@@ -319,10 +358,19 @@ export function createMqsStore(options: MqsStoreOptions = {}): MqsStore {
         snapshots.push({ tenant: scope.tenant, project: scope.project, ...snapshot });
       }
     }
+    const offsets: PersistedOffset[] = [];
+    for (const [tenant, groups] of offsetGroups) {
+      for (const [group, entries] of groups) {
+        for (const offset of entries.values()) {
+          offsets.push({ tenant, group, ...offset });
+        }
+      }
+    }
     return {
       version: 1,
       queues,
       snapshots,
+      ...(offsets.length === 0 ? {} : { offsets }),
       ...(Object.keys(governanceStates).length === 0 ? {} : { governance: governanceStates }),
     };
   };
@@ -382,6 +430,10 @@ export function createMqsStore(options: MqsStoreOptions = {}): MqsStore {
     for (const snapshot of persisted.snapshots) {
       const { tenant, project, ...state } = snapshot;
       scopeOf(tenant, project).snapshots.set(state.name, state);
+    }
+    for (const offset of persisted.offsets ?? []) {
+      const { tenant, group, ...entry } = offset;
+      offsetMap(tenant, group).set(`${entry.topic}\u0000${entry.partition}`, entry);
     }
     governanceStates = persisted.governance ?? {};
   }
@@ -631,6 +683,26 @@ export function createMqsStore(options: MqsStoreOptions = {}): MqsStore {
     ack,
     seek,
     purge,
+    commitOffset(
+      tenant: string,
+      group: string,
+      topic: string,
+      partition: number,
+      offset: number,
+      metadata: string,
+      committedAtMs: number,
+    ): MqsCommittedOffset {
+      const record: MqsCommittedOffset = { topic, partition, offset, metadata, committedAtMs };
+      offsetMap(tenant, group).set(`${topic}\u0000${partition}`, record);
+      return record;
+    },
+    groupOffsets(tenant: string, group: string): readonly MqsCommittedOffset[] {
+      const entries = offsetGroups.get(tenant)?.get(group);
+      if (entries === undefined) return [];
+      return [...entries.values()].sort(
+        (left, right) => left.topic.localeCompare(right.topic) || left.partition - right.partition,
+      );
+    },
     governanceStates() {
       return governanceStates;
     },

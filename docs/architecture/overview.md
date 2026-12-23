@@ -784,7 +784,7 @@ and the condition-language authorization layer are not yet emitted; snapshots ar
 committed ontology records only, so catalog/binding/vocabulary commit artifacts, ABox
 generation from table rows and `ontology.mapping.sync` scanning remain open.
 
-### 3.13 MQS shared queue store, subscriptions, SQS protocol surface, Kafka binary wire and governance plane (D-N8q, D-N8r, D-N8u, D-N8v, D-N8w, D-N8x, D-N8y, D-N8z, D-N9a, D-N9b)
+### 3.13 MQS shared queue store, subscriptions, SQS protocol surface, Kafka binary wire and governance plane (D-N8q, D-N8r, D-N8u, D-N8v, D-N8w, D-N8x, D-N8y, D-N8z, D-N9a, D-N9b, D-N9z)
 
 `packages/extensions/mqs/src/wire.ts` encodes and decodes the two AWS SQS wire protocols
 and `sqs.ts` owns the queue plane; the MQS gateway registers a single `POST /` route that
@@ -936,11 +936,15 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
   `requestCert: true`, `rejectUnauthorized: true`, SASL required on that port). Requests
   are length-prefixed frames (`int16 apiKey`, `int16 apiVersion`, `int32 correlationId`,
   nullable client id and body) capped at 16 MiB; malformed lengths or framing close the
-  socket, and frames pipelined on one socket run serially through a queue so a long-poll
-  Fetch never blocks a following `ApiVersions` frame. The advertised ApiVersions table
-  (v0-v2, throttle field from v1) holds eight keys: Produce 0-7, Fetch 0-5, ListOffsets
-  0-3, Metadata 0-4, SaslHandshake 0, ApiVersions 0-2, CreateTopics 0 and
-  SaslAuthenticate 0; unsupported versions answer error code 35. Metadata reports
+  socket, and frames pipelined on one socket are dispatched concurrently and answered as
+  they complete (each response echoes its correlation id), so a pending JoinGroup,
+  SyncGroup or long-poll Fetch never blocks a following `ApiVersions` frame. The
+  advertised ApiVersions table (v0-v2, throttle field from v1) holds seventeen keys:
+  Produce 0-7, Fetch 0-5, ListOffsets 0-3, Metadata 0-4, OffsetCommit 8 (0-2),
+  OffsetFetch 9 (0-2), FindCoordinator 10 (0-1), JoinGroup 11 (0-2), Heartbeat 12
+  (0-2), LeaveGroup 13 (0-1), SyncGroup 14 (0-2), DescribeGroups 15 (0-1), ListGroups
+  16 (0-1), SaslHandshake 0, ApiVersions 0-2, CreateTopics 0 and SaslAuthenticate 0;
+  unsupported versions answer error code 35. Metadata reports
   broker, controller, cluster id (v2+), rack/isInternal (v1+), throttle (v3+) and
   partition data: explicit topics answer per-topic error codes (`0` authorized, `3`
   missing, `29` existing but unauthorized with zero partitions), while the `-1` listing
@@ -966,10 +970,22 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
   SHA-256 password digests in constant time, switches the session to the user's
   tenant, and answers error codes 34 (business request before SASL), 33 (unsupported
   mechanism) and 58 (authentication failure), with error responses shaped to the
-  requesting API version. Because both faces share `MqsStore`, Kafka-produced records
+  requesting API version. The classic consumer-group coordinator in `groups.ts` keeps
+  tenant-scoped groups in `Empty`, `PreparingRebalance`, `CompletingRebalance` or
+  `Stable` states, assigns anonymous member ids, elects the first joined member as
+  leader, picks the first leader protocol every member supports, increments the
+  generation, drops members that miss a 5 s rebalance grace window, relays the leader's
+  assignments through `SyncGroup`, resolves follower `SyncGroup` requests on leader
+  completion or after the member rebalance timeout, sweeps expired sessions and answers
+  error codes 22 (illegal generation), 23 (inconsistent group protocol), 25 (unknown
+  member) and 27 (rebalance in progress); committed offsets are persisted by `store.ts`
+  under an optional `offsets` array in `mqs-state.json` while group membership stays in
+  memory. Because both faces share `MqsStore`, Kafka-produced records
   are visible to SQS `ReceiveMessage` and Pub/Sub `:pull`, and SQS `SendMessage`
-  records are visible to Kafka Fetch; a real `kafkajs` admin/producer client creates
-  topics, produces compressed batches and reads them back through SQS. The listener is
+  records are visible to Kafka Fetch; a real `kafkajs` admin/producer creates
+  topics, produces compressed batches and reads them back through SQS, and real
+  `kafkajs` consumers commit offsets, resume after a server restart and rebalance
+  partitions between members. The listener is
   configured under `mqs.kafka` and starts only when `extensions.mqs` and
   `mqs.kafka.enabled` are both true; `NovaServer.listen()` reports the bound Kafka
   ports alongside HTTP and PostgreSQL.
@@ -1044,8 +1060,10 @@ actions only (Pub/Sub and Kafka paths stay on governance bindings) and populate 
 conditions on them fail and `Null` can test their absence); and the Kafka listener
 supports one logical partition per queue, no transactions (compressed and magic-2
 batches decode, control batches are skipped, but transactional coordinator APIs are not
-served), no idempotent-producer sequence tracking, no consumer-group coordinator
-protocol and no snappy or lz4 decompression.
+served), no idempotent-producer sequence tracking, classic non-flexible consumer groups
+only (in-memory membership, persistent committed offsets, no static membership or
+OffsetDelete/DeleteGroups, and group control APIs are SASL-gated but not yet checked
+against governance bindings) and no snappy or lz4 decompression.
 
 ### 3.14 Ontology learning control plane (D-N9k)
 

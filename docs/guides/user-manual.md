@@ -1197,7 +1197,7 @@ Kafka requests continue to rely on governance bindings. Policy conditions only s
 service-supplied AWS context keys such as `aws:SourceArn` are absent). Every Pub/Sub, SQS
 and Kafka request is authorized against the governance document (7.7.3).
 
-#### 7.7.2 MQS Kafka binary wire listener (D-N8u, D-N9b)
+#### 7.7.2 MQS Kafka binary wire listener (D-N8u, D-N9b, D-N9z)
 
 When `config.extensions.mqs` is true and `config.mqs.kafka.enabled` is true, the server
 also opens a Kafka non-flexible binary listener on the shared queue store, so Kafka
@@ -1237,12 +1237,21 @@ apiKey, `int16` apiVersion, `int32` correlationId, nullable client id):
 
 | ApiKey | Versions | Behavior |
 |---|---|---|
-| ApiVersions (18) | 0–2 | Returns an error code (0) and the eight advertised ApiKeys with their version ranges; v1+ appends `throttle_time_ms` |
+| ApiVersions (18) | 0–2 | Returns an error code (0) and the seventeen advertised ApiKeys with their version ranges; v1+ appends `throttle_time_ms` |
 | Metadata (3) | 0–4 | Broker node (`mqs.kafka.host` and the listener port), controller id, rack and `isInternal` (v1+), cluster id (v2+), throttle (v3+), partition leader and replicas; explicit topics answer per-topic error codes (`0` authorized, `3` missing, `29` existing but unauthorized with zero partitions), explicit `-1` lists only authorized queues sorted by name |
 | CreateTopics (19) | 0 | Creates a queue with default attributes; `*.fifo` becomes a FIFO queue; invalid SQS queue names answer error code 42; new queues are persisted |
 | Produce (0) | 0–7 | Accepts `transactionalId` (v3+), decodes legacy message sets (magic 0/1) and magic-2 record batches including gzip and zstd compression, appends each record through the shared queue store (record timestamp becomes `sentAtMs`, zero uses server time; null values become empty bodies) and persists; per-partition base offset and `logStartOffset` (v5+); error code 3 for unknown topics or non-zero partitions; `acks=0` produces no response |
 | Fetch (1) | 0–5 | Returns up to 100 records from the requested offset within a per-partition `maxBytes` budget (default 1 MiB, first record always fits) as legacy message sets (v0–v3) or magic-2 batches (v4+), with the high watermark, `lastStableOffset` and aborted transactions (v4+) and `logStartOffset` (v5+); long-polls up to `maxWaitMs` (capped at 5 s) for future offsets; negative offsets or offsets past the high watermark answer error code 1 (`OFFSET_OUT_OF_RANGE`); unknown topics or non-zero partitions answer error code 3 with an empty set |
 | ListOffsets (2) | 0–3 | `timestamp = -1` returns the latest offset, `-2` returns the earliest offset (0), other timestamps return the first record with `sentAtMs` at or after the timestamp or `-1`; v2/v3 prepend `throttle_time_ms` and accept `isolationLevel`; unknown topics answer error code 3 with offset `-1` |
+| OffsetCommit (8) | 0–2 | Commits per-topic/partition group offsets into `mqs-state.json` (v0 has no generation/member fields; v1/v2 validate the member generation when `generationId >= 0`, with `-1` and an empty member for simple commits and `KAFKA_UNKNOWN_MEMBER_ID`/`KAFKA_ILLEGAL_GENERATION`/`KAFKA_REBALANCE_IN_PROGRESS` otherwise); unknown topics or non-zero partitions answer per-partition error code 3 |
+| OffsetFetch (9) | 0–2 | Returns committed offsets, metadata and `committedAtMs` (as a string) for the requested topic/partitions, `-1` with empty metadata for uncommitted partitions, all committed offsets of the group when the topic list is null (`-1`), and an empty result for unknown groups; v2 appends a group-level error code |
+| FindCoordinator (10) | 0–1 | Validates the group key and answers the broker host, port and node id (`0`), or error code 24 (`INVALID_GROUP_ID`) for an empty key |
+| JoinGroup (11) | 0–2 | Joins a classic consumer group with protocol type and candidate assignor protocols: the first member starts a rebalance, anonymous members receive `<clientId or member>-<16 hex>` ids, protocol types must match, and known members are awaited up to a 5 s rebalance grace window; the leader response carries the generation, chosen protocol and member metadata, followers receive an empty member list |
+| SyncGroup (14) | 0–2 | The leader's assignment list is applied and broadcast to waiting followers; followers block until the leader syncs or their rebalance timeout elapses, and duplicate follower syncs resolve the earlier request with `KAFKA_REBALANCE_IN_PROGRESS` |
+| Heartbeat (12) | 0–2 | Validates group membership and generation (error codes 22/25/27) and refreshes the member's session deadline |
+| LeaveGroup (13) | 0–1 | Removes a member, resolves its pending join/sync with `KAFKA_UNKNOWN_MEMBER_ID` and starts a rebalance for the remaining members; an unknown group answers 0 and an unknown member answers 25 |
+| DescribeGroups (15) | 0–1 | Reports each requested group's state, protocol type, protocol, members (id, client id, host, metadata, assignment) or `Dead` with no members for unknown groups |
+| ListGroups (16) | 0–1 | Lists the tenant's groups with their protocol type |
 | SaslHandshake (17) | 0 | Only `PLAIN` is accepted; other mechanisms answer error code 33 |
 | SaslAuthenticate (36) | 0 | Parses SASL PLAIN payload `\0user\0password`, verifies the stored SHA-256 digest in constant time, and switches the session to the user's tenant; malformed payloads, unknown users or wrong passwords answer error code 58 |
 | Any other | — | Unsupported API keys or versions answer error code 35 |
@@ -1263,6 +1272,16 @@ window creates an immediately expired record, so producers should send current
 timestamps or zero. Queues, records and offsets persist through `mqs-state.json` and
 survive restart.
 
+Consumer groups coordinate in memory per listener tenant: group state moves
+`Empty → PreparingRebalance → CompletingRebalance → Stable`, the first member in a
+round becomes leader, the first leader-assigned protocol supported by every member is
+chosen, generation ids increase per completed rebalance, members whose session timeout
+passes are swept and a 5 s rebalance grace window drops known members that do not rejoin.
+Committed offsets live in `mqs-state.json` and survive restart; group membership does
+not. Group APIs require SASL when the listener requires it (an unauthenticated request
+answers error code 34 shaped to the API version) but are not yet checked against
+governance resource bindings.
+
 Kafka APIs are authorized against the governance document (see 7.7.3): Produce requires
 `mqs.queue:send` on `mqs.queue:default:<topic>`, Fetch requires
 `mqs.subscription:receive` on `mqs.subscription:default:<topic>:default`, ListOffsets
@@ -1282,7 +1301,10 @@ identity is granted implicitly.
 Current Kafka limits: the listener supports one logical partition per queue, legacy
 message sets (magic 0/1) and magic-2 record batches with gzip or zstd compression but
 not snappy or lz4; there are no transactions, idempotent-producer sequence checks,
-consumer-group coordinator APIs or multiple partitions.
+flexible protocol versions or static membership (`group.instance.id`), consumer groups
+are classic non-flexible versions only with in-memory membership (offsets persist),
+assignments are opaque bytes, and there are no OffsetDelete/DeleteGroups APIs or
+multiple partitions.
 
 #### 7.7.3 MQS governance plane and per-request authorization (D-N8v)
 

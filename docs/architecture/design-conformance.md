@@ -2325,6 +2325,61 @@ document faces over committed ontology records, with an `ontology` startup block
   a single token longer than the chunk window is still hard-cut; external-endpoint pair
   ablation and the remaining P1/extension data-plane items stay open.
 
+## D-N9z corrections (MQS Kafka classic consumer groups and committed offsets)
+
+- **Gap.** The Kafka wire listener covered records, metadata, offsets lookup and SASL,
+  but had no consumer-group coordinator and no committed offsets, so real Kafka consumers
+  could not join a group, receive assignments or resume after a restart.
+- **Implementation.** New `packages/extensions/mqs/src/groups.ts` owns a classic
+  (non-flexible) coordinator: `createKafkaGroupCoordinator({ now?, rebalanceGraceMs? })`
+  returns `join`, `sync`, `heartbeat`, `leave`, `validateCommit`, `describe`, `list` and
+  `close` over tenant-scoped `Empty` / `PreparingRebalance` / `CompletingRebalance` /
+  `Stable` groups. Anonymous members get `<clientId or member>-<16 hex>` ids; empty
+  protocol lists, mismatched protocol types and unknown member ids return the matching
+  Kafka codes (23/25); the first joined member is leader and `pickProtocol` chooses the
+  first protocol in the leader's candidate list that every member offers; each completed
+  round increments the generation and relays the leader's assignments via `SyncGroup`
+  (followers wait until the leader syncs or their rebalance timeout elapses; a duplicate
+  follower sync resolves the earlier one with `REBALANCE_IN_PROGRESS`); a rebalance grace
+  timer (`rebalanceGraceMs`, default 5000 ms) drops known members that did not rejoin;
+  `sweep` expires sessions by `sessionTimeoutMs`, and `close` resolves waiters. `kafka.ts`
+  advertises 17 ApiKeys and implements OffsetCommit 8 (v0-2, generation/member checks via
+  `validateCommit`, per-partition error 3 for unknown topics or non-zero partitions),
+  OffsetFetch 9 (v0-2, requested partitions or every committed offset for the group,
+  group-level error in v2), FindCoordinator 10 (v0-1, error 24 for an empty key),
+  JoinGroup 11 (v0-2), Heartbeat 12 (v0-2), LeaveGroup 13 (v0-1), SyncGroup 14 (v0-2),
+  DescribeGroups 15 (v0-1, `Dead` for unknown groups) and ListGroups 16 (v0-1); the
+  SASL-unauthenticated path shapes error 34 for every group API version. The wire
+  listener's previous serial `drain` awaited each response before decoding the next
+  frame, so a suspended JoinGroup or SyncGroup blocked later requests on the same
+  connection; `attachSocket` now dispatches each frame concurrently and writes responses
+  as they resolve (correlation ids keep client matching intact) and destroys the socket
+  when an async frame cannot be decoded. `store.ts` adds `MqsCommittedOffset`,
+  `commitOffset`, `groupOffsets` and an optional `offsets` array in `mqs-state.json`
+  (omitted when empty) sorted by topic then partition, persisting offsets across
+  restarts.
+- **Evidence.** `packages/extensions/mqs/test/groups.test.ts` adds 15 tests covering a
+  full single-member lifecycle, rejection matrix, multi-member rebalance and leader
+  handoff, sync errors and follower timeout, grace-window stragglers, session sweeps in
+  stable and rebalancing states, protocol mismatch reset, leave during rebalance, close
+  cleanup, every wire API version (including SASL error 34 shapes for all versions and
+  malformed async frame socket destruction), and store persistence;
+  `packages/node/test/mqs-kafka-client.test.ts` adds real `kafkajs@2.2.4` tests for a
+  single consumer committing offsets and resuming after a full server restart, and a
+  two-member group rebalancing and handing off the partition after one leaves (3 tests
+  total). 710 real tests pass, 126 source files are at or above 95 percent in all four
+  dimensions with 104 at 100 percent (`groups.ts` lines/statements 98.27, branches
+  97.48, functions 100; `kafka.ts` branches 99.24; `store.ts` 100), lint is clean across
+  264 modules, the layout gate reports 11 documented packages with 0 deviations and the
+  documentation gate passes. Cost is CNY 0.
+- **Honest remaining.** Classic non-flexible protocol versions only (no flexible
+  compact encodings or `group.instance.id` static membership); group membership is
+  in-memory per listener and lost on restart while committed offsets persist; assignments
+  are opaque client metadata with no server-side validation; queue storage still has one
+  logical partition per queue; there are no OffsetDelete/DeleteGroups APIs; group control
+  APIs are gated by SASL but are not yet evaluated against governance resource bindings;
+  and transactions/idempotent producers remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

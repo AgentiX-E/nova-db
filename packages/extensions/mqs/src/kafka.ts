@@ -5,10 +5,14 @@
  * real TCP and TLS 1.3 sockets: ApiVersions (v0-v2), Metadata (v0-v4),
  * Produce (v0-v7, legacy message sets and magic-2 record batches with gzip
  * and zstd compression), Fetch (v0-v5 with bounded long polling),
- * ListOffsets (v0-v3), CreateTopics (v0) and SASL PLAIN handshake and
- * authentication. Records land in the same shared queue store as the SQS
- * and Pub/Sub faces so a Kafka-produced record is visible to an SQS
- * subscription and vice versa.
+ * ListOffsets (v0-v3), CreateTopics (v0), FindCoordinator (v0-v1), the
+ * classic consumer-group protocol (JoinGroup v0-v2, SyncGroup v0-v2,
+ * Heartbeat v0-v2, LeaveGroup v0-v1), OffsetCommit (v0-v2), OffsetFetch
+ * (v0-v2), DescribeGroups (v0-v1), ListGroups (v0-v1) and SASL PLAIN
+ * handshake and authentication. Records land in the same shared queue store
+ * as the SQS and Pub/Sub faces so a Kafka-produced record is visible to an
+ * SQS subscription and vice versa; committed group offsets persist with the
+ * store.
  */
 
 import { createHash, timingSafeEqual } from 'node:crypto';
@@ -29,6 +33,13 @@ import {
 } from './governance.ts';
 import { isValidQueueName } from './sqs.ts';
 import {
+  createKafkaGroupCoordinator,
+  EMPTY_ASSIGNMENT,
+  type KafkaGroupCoordinator,
+  type KafkaGroupProtocol,
+} from './groups.ts';
+import type { MqsCommittedOffset } from './store.ts';
+import {
   decodeKafkaRecordSet,
   encodeKafkaLegacyMessageSet,
   encodeKafkaRecordBatch,
@@ -47,6 +58,15 @@ const API_PRODUCE = 0;
 const API_FETCH = 1;
 const API_LIST_OFFSETS = 2;
 const API_METADATA = 3;
+const API_OFFSET_COMMIT = 8;
+const API_OFFSET_FETCH = 9;
+const API_FIND_COORDINATOR = 10;
+const API_JOIN_GROUP = 11;
+const API_HEARTBEAT = 12;
+const API_LEAVE_GROUP = 13;
+const API_SYNC_GROUP = 14;
+const API_DESCRIBE_GROUPS = 15;
+const API_LIST_GROUPS = 16;
 const API_SASL_HANDSHAKE = 17;
 const API_API_VERSIONS = 18;
 const API_CREATE_TOPICS = 19;
@@ -57,6 +77,15 @@ const API_VERSION_RANGES: ReadonlyMap<number, readonly [number, number]> = new M
   [API_FETCH, [0, 5]],
   [API_LIST_OFFSETS, [0, 3]],
   [API_METADATA, [0, 4]],
+  [API_OFFSET_COMMIT, [0, 2]],
+  [API_OFFSET_FETCH, [0, 2]],
+  [API_FIND_COORDINATOR, [0, 1]],
+  [API_JOIN_GROUP, [0, 2]],
+  [API_HEARTBEAT, [0, 2]],
+  [API_LEAVE_GROUP, [0, 1]],
+  [API_SYNC_GROUP, [0, 2]],
+  [API_DESCRIBE_GROUPS, [0, 1]],
+  [API_LIST_GROUPS, [0, 1]],
   [API_SASL_HANDSHAKE, [0, 0]],
   [API_API_VERSIONS, [0, 2]],
   [API_CREATE_TOPICS, [0, 0]],
@@ -92,6 +121,8 @@ export interface MqsKafkaListenerOptions {
   readonly now?: () => number;
   readonly governance?: MqsGovernance;
   readonly principal?: string;
+  /** Upper bound in milliseconds for waiting on known members to rejoin. */
+  readonly rebalanceGraceMs?: number;
 }
 
 export interface MqsKafkaTlsBound {
@@ -235,6 +266,7 @@ interface RequestHeader {
   readonly apiKey: number;
   readonly apiVersion: number;
   readonly correlationId: number;
+  readonly clientId: string;
   readonly body: Buffer;
 }
 
@@ -243,8 +275,14 @@ function decodeRequestHeader(frame: Buffer): RequestHeader {
   const apiKey = reader.int16();
   const apiVersion = reader.int16();
   const correlationId = reader.int32();
-  reader.string();
-  return { apiKey, apiVersion, correlationId, body: reader.rest() };
+  const clientId = reader.string();
+  return {
+    apiKey,
+    apiVersion,
+    correlationId,
+    clientId: clientId === null ? '' : clientId,
+    body: reader.rest(),
+  };
 }
 
 function firstTopic(apiKey: number, apiVersion: number, body: Buffer): string | null {
@@ -339,8 +377,10 @@ interface SessionState {
   readonly now: () => number;
   readonly localHost: string;
   readonly localPort: number;
+  readonly clientHost: string;
   readonly requireSasl: boolean;
   readonly governance: MqsGovernance | undefined;
+  readonly groups: KafkaGroupCoordinator;
   authenticated: boolean;
   tenant: string;
   principal: string;
@@ -759,9 +799,394 @@ function createTopicsResponse(
   return frameResponse(correlationId, writer.build());
 }
 
+function groupErrorResponse(
+  apiKey: number,
+  apiVersion: number,
+  correlationId: number,
+  errorCode: number,
+  body: Buffer,
+): Buffer {
+  const writer = new FrameWriter();
+  const reader = new FrameReader(body);
+  if (apiKey === API_OFFSET_COMMIT) {
+    reader.string();
+    if (apiVersion >= 1) {
+      reader.int32();
+      reader.string();
+    }
+    if (apiVersion >= 2) reader.int64();
+    const topicCount = reader.int32();
+    writer.int32(topicCount);
+    for (let topicIndex = 0; topicIndex < topicCount; topicIndex += 1) {
+      const topic = reader.string() as string;
+      const partitionCount = reader.int32();
+      writer.string(topic).int32(partitionCount);
+      for (let partitionIndex = 0; partitionIndex < partitionCount; partitionIndex += 1) {
+        const partition = reader.int32();
+        reader.int64();
+        if (apiVersion === 1) reader.int64();
+        reader.string();
+        writer.int32(partition).int16(errorCode);
+      }
+    }
+    return frameResponse(correlationId, writer.build());
+  }
+  if (apiKey === API_OFFSET_FETCH) {
+    reader.string();
+    const topicCount = reader.int32();
+    if (topicCount < 0) {
+      writer.int32(0);
+      if (apiVersion >= 2) writer.int16(errorCode);
+      return frameResponse(correlationId, writer.build());
+    }
+    writer.int32(topicCount);
+    for (let topicIndex = 0; topicIndex < topicCount; topicIndex += 1) {
+      const topic = reader.string() as string;
+      const partitionCount = reader.int32();
+      writer.string(topic).int32(partitionCount);
+      for (let partitionIndex = 0; partitionIndex < partitionCount; partitionIndex += 1) {
+        const partition = reader.int32();
+        writer.int32(partition).int64(-1).string(null);
+        if (apiVersion >= 1) writer.int16(errorCode);
+      }
+    }
+    if (apiVersion >= 2) writer.int16(errorCode);
+    return frameResponse(correlationId, writer.build());
+  }
+  if (apiKey === API_FIND_COORDINATOR) {
+    if (apiVersion >= 1) writer.int32(0);
+    writer.int16(errorCode);
+    if (apiVersion >= 1) writer.string('authentication required');
+    writer.int32(-1).string('').int32(0);
+    return frameResponse(correlationId, writer.build());
+  }
+  if (apiKey === API_JOIN_GROUP) {
+    reader.string();
+    reader.int32();
+    if (apiVersion >= 1) reader.int32();
+    const memberId = reader.string() as string;
+    if (apiVersion >= 2) writer.int32(0);
+    writer.int16(errorCode).int32(-1).string('').string('').string(memberId).int32(0);
+    return frameResponse(correlationId, writer.build());
+  }
+  if (apiKey === API_SYNC_GROUP) {
+    if (apiVersion >= 1) writer.int32(0);
+    writer.int16(errorCode).bytes(EMPTY_ASSIGNMENT);
+    return frameResponse(correlationId, writer.build());
+  }
+  if (apiKey === API_HEARTBEAT || apiKey === API_LEAVE_GROUP) {
+    if (apiVersion >= 1) writer.int32(0);
+    writer.int16(errorCode);
+    return frameResponse(correlationId, writer.build());
+  }
+  if (apiKey === API_DESCRIBE_GROUPS) {
+    const count = reader.int32();
+    if (apiVersion >= 1) writer.int32(0);
+    writer.int32(count);
+    for (let index = 0; index < count; index += 1) {
+      const groupId = reader.string() as string;
+      writer.int16(errorCode).string(groupId).string('Dead').string('').string('').int32(0);
+    }
+    return frameResponse(correlationId, writer.build());
+  }
+  if (apiVersion >= 1) writer.int32(0);
+  writer.int16(errorCode).int32(0);
+  return frameResponse(correlationId, writer.build());
+}
+
+function findCoordinatorResponse(
+  state: SessionState,
+  apiVersion: number,
+  correlationId: number,
+  body: Buffer,
+): Buffer {
+  const reader = new FrameReader(body);
+  const key = reader.string() as string;
+  if (apiVersion >= 1) reader.int8();
+  const valid = key.length > 0;
+  const writer = new FrameWriter();
+  if (apiVersion >= 1) writer.int32(0);
+  writer.int16(valid ? 0 : 24);
+  if (apiVersion >= 1) writer.string(valid ? null : 'invalid group id');
+  writer.int32(valid ? 0 : -1).string(valid ? state.localHost : '').int32(valid ? state.localPort : 0);
+  return frameResponse(correlationId, writer.build());
+}
+
+async function joinGroupResponse(
+  state: SessionState,
+  apiVersion: number,
+  correlationId: number,
+  clientId: string,
+  body: Buffer,
+): Promise<Buffer> {
+  const reader = new FrameReader(body);
+  const groupId = reader.string() as string;
+  const sessionTimeoutMs = reader.int32();
+  const rebalanceTimeoutMs = apiVersion >= 1 ? reader.int32() : sessionTimeoutMs;
+  const memberId = reader.string() as string;
+  const protocolType = reader.string() as string;
+  const protocolCount = reader.int32();
+  const protocols: KafkaGroupProtocol[] = [];
+  for (let index = 0; index < protocolCount; index += 1) {
+    const name = reader.string() as string;
+    const metadata = reader.bytes();
+    protocols.push({ name, metadata: metadata === null ? EMPTY_ASSIGNMENT : metadata });
+  }
+  const result = await state.groups.join(state.tenant, {
+    groupId,
+    clientId,
+    clientHost: state.clientHost,
+    sessionTimeoutMs,
+    rebalanceTimeoutMs,
+    memberId,
+    protocolType,
+    protocols,
+  });
+  const writer = new FrameWriter();
+  if (apiVersion >= 2) writer.int32(0);
+  writer
+    .int16(result.errorCode)
+    .int32(result.generationId)
+    .string(result.protocolName)
+    .string(result.leaderId)
+    .string(result.memberId)
+    .int32(result.members.length);
+  for (const member of result.members) {
+    writer.string(member.memberId).bytes(member.metadata);
+  }
+  return frameResponse(correlationId, writer.build());
+}
+
+async function syncGroupResponse(
+  state: SessionState,
+  apiVersion: number,
+  correlationId: number,
+  body: Buffer,
+): Promise<Buffer> {
+  const reader = new FrameReader(body);
+  const groupId = reader.string() as string;
+  const generationId = reader.int32();
+  const memberId = reader.string() as string;
+  const assignmentCount = reader.int32();
+  const assignments = [];
+  for (let index = 0; index < assignmentCount; index += 1) {
+    const target = reader.string() as string;
+    const assignment = reader.bytes();
+    assignments.push({ memberId: target, assignment: assignment === null ? EMPTY_ASSIGNMENT : assignment });
+  }
+  const result = await state.groups.sync(state.tenant, {
+    groupId,
+    generationId,
+    memberId,
+    assignments,
+  });
+  const writer = new FrameWriter();
+  if (apiVersion >= 1) writer.int32(0);
+  writer.int16(result.errorCode).bytes(result.assignment);
+  return frameResponse(correlationId, writer.build());
+}
+
+function heartbeatResponse(
+  state: SessionState,
+  apiVersion: number,
+  correlationId: number,
+  body: Buffer,
+): Buffer {
+  const reader = new FrameReader(body);
+  const groupId = reader.string() as string;
+  const generationId = reader.int32();
+  const memberId = reader.string() as string;
+  const errorCode = state.groups.heartbeat(state.tenant, { groupId, generationId, memberId });
+  const writer = new FrameWriter();
+  if (apiVersion >= 1) writer.int32(0);
+  writer.int16(errorCode);
+  return frameResponse(correlationId, writer.build());
+}
+
+function leaveGroupResponse(
+  state: SessionState,
+  apiVersion: number,
+  correlationId: number,
+  body: Buffer,
+): Buffer {
+  const reader = new FrameReader(body);
+  const groupId = reader.string() as string;
+  const memberId = reader.string() as string;
+  const errorCode = state.groups.leave(state.tenant, { groupId, memberId });
+  const writer = new FrameWriter();
+  if (apiVersion >= 1) writer.int32(0);
+  writer.int16(errorCode);
+  return frameResponse(correlationId, writer.build());
+}
+
+function offsetCommitResponse(
+  state: SessionState,
+  apiVersion: number,
+  correlationId: number,
+  body: Buffer,
+): Buffer {
+  const reader = new FrameReader(body);
+  const groupId = reader.string() as string;
+  let generationId = -1;
+  let memberId = '';
+  if (apiVersion >= 1) {
+    generationId = reader.int32();
+    memberId = reader.string() as string;
+  }
+  if (apiVersion >= 2) reader.int64();
+  const groupError =
+    apiVersion >= 1
+      ? state.groups.validateCommit(state.tenant, groupId, memberId, generationId)
+      : 0;
+  const topicCount = reader.int32();
+  const writer = new FrameWriter().int32(topicCount);
+  let mutated = false;
+  const committedAtMs = state.now();
+  for (let topicIndex = 0; topicIndex < topicCount; topicIndex += 1) {
+    const topic = reader.string() as string;
+    const partitionCount = reader.int32();
+    writer.string(topic).int32(partitionCount);
+    const queue = state.store.queue(state.tenant, MQS_DEFAULT_PROJECT, topic);
+    for (let partitionIndex = 0; partitionIndex < partitionCount; partitionIndex += 1) {
+      const partition = reader.int32();
+      const offset = reader.int64();
+      if (apiVersion === 1) reader.int64();
+      const metadata = reader.string();
+      let errorCode = groupError;
+      if (errorCode === 0) {
+        if (queue === undefined || partition !== 0) {
+          errorCode = 3;
+        } else {
+          state.store.commitOffset(
+            state.tenant,
+            groupId,
+            topic,
+            partition,
+            offset,
+            metadata ?? '',
+            committedAtMs,
+          );
+          mutated = true;
+        }
+      }
+      writer.int32(partition).int16(errorCode);
+    }
+  }
+  if (mutated) state.store.save();
+  return frameResponse(correlationId, writer.build());
+}
+
+function writeFetchedOffset(
+  writer: FrameWriter,
+  apiVersion: number,
+  partition: number,
+  entry: MqsCommittedOffset | undefined,
+): void {
+  writer
+    .int32(partition)
+    .int64(entry === undefined ? -1 : entry.offset)
+    .string(entry === undefined ? '' : entry.metadata);
+  if (apiVersion >= 1) writer.int16(0);
+}
+
+function offsetFetchResponse(
+  state: SessionState,
+  apiVersion: number,
+  correlationId: number,
+  body: Buffer,
+): Buffer {
+  const reader = new FrameReader(body);
+  const groupId = reader.string() as string;
+  const topicCount = reader.int32();
+  const stored = state.store.groupOffsets(state.tenant, groupId);
+  const writer = new FrameWriter();
+  if (topicCount < 0) {
+    const byTopic = new Map<string, MqsCommittedOffset[]>();
+    for (const entry of stored) {
+      const list = byTopic.get(entry.topic) ?? [];
+      list.push(entry);
+      byTopic.set(entry.topic, list);
+    }
+    writer.int32(byTopic.size);
+    for (const [topic, entries] of byTopic) {
+      writer.string(topic).int32(entries.length);
+      for (const entry of entries) {
+        writer.int32(entry.partition).int64(entry.offset).string(entry.metadata);
+        if (apiVersion >= 1) writer.int16(0);
+      }
+    }
+    if (apiVersion >= 2) writer.int16(0);
+    return frameResponse(correlationId, writer.build());
+  }
+  writer.int32(topicCount);
+  for (let topicIndex = 0; topicIndex < topicCount; topicIndex += 1) {
+    const topic = reader.string() as string;
+    const partitionCount = reader.int32();
+    writer.string(topic).int32(partitionCount);
+    for (let partitionIndex = 0; partitionIndex < partitionCount; partitionIndex += 1) {
+      const partition = reader.int32();
+      const entry = stored.find((item) => item.topic === topic && item.partition === partition);
+      writeFetchedOffset(writer, apiVersion, partition, entry);
+    }
+  }
+  if (apiVersion >= 2) writer.int16(0);
+  return frameResponse(correlationId, writer.build());
+}
+
+function describeGroupsResponse(
+  state: SessionState,
+  apiVersion: number,
+  correlationId: number,
+  body: Buffer,
+): Buffer {
+  const reader = new FrameReader(body);
+  const count = reader.int32();
+  const groupIds: string[] = [];
+  for (let index = 0; index < count; index += 1) {
+    groupIds.push(reader.string() as string);
+  }
+  const writer = new FrameWriter();
+  if (apiVersion >= 1) writer.int32(0);
+  writer.int32(groupIds.length);
+  for (const groupId of groupIds) {
+    const described = state.groups.describe(state.tenant, groupId);
+    writer
+      .int16(described.errorCode)
+      .string(described.groupId)
+      .string(described.state)
+      .string(described.protocolType)
+      .string(described.protocol)
+      .int32(described.members.length);
+    for (const member of described.members) {
+      writer
+        .string(member.memberId)
+        .string(member.clientId)
+        .string(member.clientHost)
+        .bytes(member.metadata)
+        .bytes(member.assignment);
+    }
+  }
+  return frameResponse(correlationId, writer.build());
+}
+
+function listGroupsResponse(
+  state: SessionState,
+  apiVersion: number,
+  correlationId: number,
+): Buffer {
+  const summaries = state.groups.list(state.tenant);
+  const writer = new FrameWriter();
+  if (apiVersion >= 1) writer.int32(0);
+  writer.int16(0).int32(summaries.length);
+  for (const summary of summaries) {
+    writer.string(summary.groupId).string(summary.protocolType);
+  }
+  return frameResponse(correlationId, writer.build());
+}
+
 async function respondToFrame(state: SessionState, frame: Buffer): Promise<Buffer | null> {
   const header = decodeRequestHeader(frame);
-  const { apiKey, apiVersion, correlationId, body } = header;
+  const { apiKey, apiVersion, correlationId, clientId, body } = header;
   const range = API_VERSION_RANGES.get(apiKey);
   if (range === undefined || apiVersion < range[0] || apiVersion > range[1]) {
     return simpleErrorFrame(correlationId, 35);
@@ -784,6 +1209,9 @@ async function respondToFrame(state: SessionState, frame: Buffer): Promise<Buffe
     return authenticate(state, correlationId, body);
   }
   if (state.requireSasl && !state.authenticated) {
+    if (apiKey >= API_OFFSET_COMMIT && apiKey <= API_LIST_GROUPS) {
+      return groupErrorResponse(apiKey, apiVersion, correlationId, 34, body);
+    }
     return errorResponse(state, correlationId, apiKey, apiVersion, 34, body);
   }
   if (apiKey === API_METADATA) return metadataResponse(state, apiVersion, correlationId, body);
@@ -792,6 +1220,31 @@ async function respondToFrame(state: SessionState, frame: Buffer): Promise<Buffe
   if (apiKey === API_LIST_OFFSETS) {
     return listOffsetsResponse(state, apiVersion, correlationId, body);
   }
+  if (apiKey === API_OFFSET_COMMIT) {
+    return offsetCommitResponse(state, apiVersion, correlationId, body);
+  }
+  if (apiKey === API_OFFSET_FETCH) {
+    return offsetFetchResponse(state, apiVersion, correlationId, body);
+  }
+  if (apiKey === API_FIND_COORDINATOR) {
+    return findCoordinatorResponse(state, apiVersion, correlationId, body);
+  }
+  if (apiKey === API_JOIN_GROUP) {
+    return joinGroupResponse(state, apiVersion, correlationId, clientId, body);
+  }
+  if (apiKey === API_SYNC_GROUP) {
+    return syncGroupResponse(state, apiVersion, correlationId, body);
+  }
+  if (apiKey === API_HEARTBEAT) {
+    return heartbeatResponse(state, apiVersion, correlationId, body);
+  }
+  if (apiKey === API_LEAVE_GROUP) {
+    return leaveGroupResponse(state, apiVersion, correlationId, body);
+  }
+  if (apiKey === API_DESCRIBE_GROUPS) {
+    return describeGroupsResponse(state, apiVersion, correlationId, body);
+  }
+  if (apiKey === API_LIST_GROUPS) return listGroupsResponse(state, apiVersion, correlationId);
   return createTopicsResponse(state, correlationId, body);
 }
 
@@ -804,6 +1257,7 @@ interface SessionOptions {
   readonly requireSasl: boolean;
   readonly governance: MqsGovernance | undefined;
   readonly principal: string;
+  readonly groups: KafkaGroupCoordinator;
 }
 
 function attachSocket(socket: Socket, options: SessionOptions): void {
@@ -813,8 +1267,10 @@ function attachSocket(socket: Socket, options: SessionOptions): void {
     now: options.now,
     localHost: options.host,
     localPort: socket.localPort as number,
+    clientHost: `${socket.remoteAddress as string}:${socket.remotePort as number}`,
     requireSasl: options.requireSasl,
     governance: options.governance,
+    groups: options.groups,
     authenticated: !options.requireSasl,
     tenant: options.tenant,
     principal: options.principal,
@@ -823,21 +1279,20 @@ function attachSocket(socket: Socket, options: SessionOptions): void {
   const pending: Buffer[] = [];
   let draining = false;
   socket.on('error', () => {});
-  const drain = async (): Promise<void> => {
+  const dispatch = (frame: Buffer): void => {
+    void respondToFrame(state, frame)
+      .then((response) => {
+        if (response !== null) socket.write(response);
+      })
+      .catch(() => {
+        socket.destroy();
+      });
+  };
+  const drain = (): void => {
     if (draining) return;
     draining = true;
     try {
-      while (pending.length > 0) {
-        const frame = pending.shift()!;
-        let response: Buffer | null;
-        try {
-          response = await respondToFrame(state, frame);
-        } catch {
-          socket.destroy();
-          return;
-        }
-        if (response !== null && !socket.destroyed) socket.write(response);
-      }
+      while (pending.length > 0) dispatch(pending.shift() as Buffer);
     } finally {
       draining = false;
     }
@@ -854,7 +1309,7 @@ function attachSocket(socket: Socket, options: SessionOptions): void {
       pending.push(buffer.subarray(4, 4 + length));
       buffer = buffer.subarray(4 + length);
     }
-    void drain();
+    drain();
   });
 }
 
@@ -897,6 +1352,7 @@ export function createMqsKafkaListener(
   const sockets = new Set<Socket>();
   let plainServer: NetServer | null = null;
   let tlsServer: NetServer | null = null;
+  const groups = createKafkaGroupCoordinator({ now, rebalanceGraceMs: options.rebalanceGraceMs });
   const base = {
     store,
     users,
@@ -905,6 +1361,7 @@ export function createMqsKafkaListener(
     now,
     governance: options.governance,
     principal: options.principal ?? MQS_DEFAULT_PRINCIPAL,
+    groups,
   };
   const attach = (socket: Socket, requireSasl: boolean): void => {
     sockets.add(socket);
@@ -947,6 +1404,7 @@ export function createMqsKafkaListener(
       }
     },
     close(): Promise<void> {
+      groups.close();
       for (const socket of sockets) socket.destroy();
       sockets.clear();
       const closing = [closeServer(plainServer), closeServer(tlsServer)];

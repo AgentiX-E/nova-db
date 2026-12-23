@@ -642,7 +642,7 @@ test('kafka wire advertises APIs, enforces version gates and guards framing', as
     const versions = await client.request(18, 0, Buffer.alloc(0), null);
     assert.equal(versions.i16(), 0);
     const count = versions.i32();
-    assert.equal(count, 8);
+    assert.equal(count, 17);
     const advertised = new Map<number, { min: number; max: number }>();
     for (let index = 0; index < count; index += 1) {
       const apiKey = versions.i16();
@@ -657,8 +657,8 @@ test('kafka wire advertises APIs, enforces version gates and guards framing', as
 
     const versionsV2 = await client.request(18, 2, Buffer.alloc(0));
     assert.equal(versionsV2.i16(), 0);
-    assert.equal(versionsV2.i32(), 8);
-    for (let index = 0; index < 8; index += 1) {
+    assert.equal(versionsV2.i32(), 17);
+    for (let index = 0; index < 17; index += 1) {
       versionsV2.i16();
       versionsV2.i16();
       versionsV2.i16();
@@ -2049,7 +2049,7 @@ test('kafka listener orders pipelined frames around a long poll and caps bulk fe
     const parsedFetch = parseFetch(fetched, 5);
     assert.deepEqual(parsedFetch.entries[0]!.records, []);
     assert.equal(versionReply.i16(), 0);
-    assert.equal(versionReply.i32(), 8);
+    assert.equal(versionReply.i32(), 17);
 
     const queue = store.queue('acme', 'default', 'bulk')!;
     for (let index = 0; index < 105; index += 1) {
