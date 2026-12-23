@@ -24,6 +24,8 @@ const LIMITS: EngineLimits = {
 interface EngineHook {
   error: Error | null;
   methods: readonly string[];
+  match?: (args: readonly unknown[]) => boolean;
+  sideEffect?: (method: string, args: readonly unknown[]) => void;
 }
 
 interface Fixture {
@@ -54,7 +56,10 @@ function guardedEngine(real: Engine, hook: EngineHook): Engine {
       if (typeof value !== 'function') return value;
       if (typeof property === 'string' && hook.methods.includes(property)) {
         return (...args: unknown[]): unknown => {
-          if (hook.error !== null) throw hook.error;
+          if (hook.match === undefined || hook.match(args)) {
+            if (hook.sideEffect !== undefined) hook.sideEffect(property, args);
+            if (hook.error !== null) throw hook.error;
+          }
           return (value as (...inner: unknown[]) => unknown).apply(target, args);
         };
       }
@@ -462,7 +467,11 @@ test('HITL resume resolves pending interrupts through the review state machine',
 });
 
 test('grounding paginates table and row scans and fails jobs without wedging', async () => {
-  const hook: EngineHook = { error: null, methods: ['putItem'] };
+  const hook: EngineHook = {
+    error: null,
+    methods: ['putItem'],
+    match: (args) => args[0] === GROUNDING_MODEL_TABLE,
+  };
   const fx = fixture({}, hook);
   try {
     seedOrders(fx.engine);

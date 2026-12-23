@@ -968,7 +968,8 @@ The node HTTP composition root registers six control routes on the five-key enve
 | `GET /ontology/candidates/{id}/stream` | `text/event-stream` with dense `id:` frames carrying the AG-UI sequence `RUN_STARTED`, `STEP_STARTED learning`, one `TOOL_CALL_START`/`TOOL_CALL_END connector.pull` pair per learned table, `STEP_FINISHED learning`, `STATE_SNAPSHOT` and `CUSTOM on_interrupt` |
 
 Candidates persist in the per-tenant `novadb_learning_candidates` table, created on first
-successful completion, while jobs and idempotency keys stay in process memory. The review
+successful completion; jobs and idempotency claims persist in the per-tenant
+`novadb_ontology_control` table (D-N9m), so job state and replay survive restarts. The review
 state machine accepts only `IN_REVIEW` as a source state: `approve` answers `APPROVED`,
 `provisional: false` and epoch equal to the tenant approved count plus one; `reject` ends
 the candidate as `REJECTED`; `edit` writes a new `IN_REVIEW` candidate and marks the old one
@@ -988,8 +989,10 @@ model. Its closed body `{ontologyRef, connectorId, model?, compiler?, metrics?}`
 an `APPROVED` candidate (any other state answers `409 E_HITL_ILLEGAL_TRANSITION`), defaults
 `model` to the candidate id, restricts `compiler` to `ossie`, accepts unique inline metrics
 `{name, expression, grain?}` and refuses an existing model with
-`409 E_GROUNDING_MODEL_EXISTS`; it answers `202` with `results: {jobId, state}` and
-`Location: /ontology/jobs/{jobId}`. The `ONTOLOGY_GROUND` job scans the candidate's
+`409 E_GROUNDING_MODEL_EXISTS`; it answers `202` with `results: {jobId, state}`, the
+`duplicate` flag and `Location: /ontology/jobs/{jobId}`. Since D-N9m the route also
+accepts a 1..128 character `Idempotency-Key` with the same replay and
+`409 E_IDEMPOTENCY_CONFLICT` semantics as learning. The `ONTOLOGY_GROUND` job scans the candidate's
 learned tables on a queued microtask, infers column names and JSON types (mixed columns
 join sorted type names with `|`), keeps each table primary key (partition key plus
 optional sort key), sets `location` to `novadb://<connectorId>/<table>` and composes terms
@@ -1010,6 +1013,31 @@ same conditional writes as the review route, then answered as `text/event-stream
 dense SSE frames: `RUN_STARTED`, `CUSTOM on_interrupt_resolved`, `STEP_STARTED hitl`,
 `STATE_DELTA` replacing `/reviewState` and `/epoch`, `STEP_FINISHED hitl` and
 `RUN_FINISHED`.
+
+### 3.16 Durable ontology control plane and grounding idempotency (D-N9m)
+
+Control-plane jobs and idempotency claims live in the tenant-scoped
+`novadb_ontology_control` table (created before the first claim) under normalised keys:
+`job:{jobId}` stores the job entry (`entry: "job"`, `ordinal`, `kind`, `state`, `params`,
+`result` and an optional `error: {code, detail}`) and
+`idem:{scope}:{sha256(Idempotency-Key)}` stores the claim (`entry: "idem"`, `scope`,
+`digest`, `jobId`). Both `POST /ontology/learn` (`scope: "learn"`) and
+`POST /ontology/ground` (`scope: "ground"`) accept an `Idempotency-Key` of 1..128
+characters: the digest is the SHA-256 of the canonical JSON request, a replay is resolved
+before body validation with `duplicate: true` and the original job, and a different digest
+answers `409 E_IDEMPOTENCY_CONFLICT`. A malformed key answers `400 E_VALIDATION_FAILED`.
+
+Job identifiers are allocated per kind from the maximum stored ordinal plus one
+(`job-learn-N`, `job-ground-N`). The job entry and any idempotency claim are written
+together in one `batchWrite` guarded by `NOT_EXISTS` conditions; a lost race re-reads a
+competing claim (replaying or conflicting with it) or retries ordinal allocation, and four
+contended attempts answer `409 E_ONTOLOGY_JOB_CONTENTION` (`retryable: true`). The queued
+microtask completion persists the terminal `SUCCEEDED` state and result (or `FAILED` with
+its catalogued error) back to the job entry, so `GET /ontology/jobs/{jobId}`, replay,
+candidates and compiled models survive an engine restart. When the terminal write also
+fails the job keeps its last durable `RUNNING` state. The control table is the shared
+authority for a single engine; sharing claims across concurrently running processes still
+requires the cluster data plane.
 
 ## 4. Data model
 

@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Engine, type EngineLimits } from '../src/store/engine.ts';
+import { Engine, type BatchWriteInput, type EngineLimits } from '../src/store/engine.ts';
 import { NovaError } from '../src/errors.ts';
+import { GROUNDING_MODEL_TABLE } from '../src/ontology/index.ts';
 import {
   OntologyLearningService,
   type OntologyLearningOptions,
@@ -20,6 +21,8 @@ const LIMITS: EngineLimits = {
 interface EngineHook {
   error: Error | null;
   methods: readonly string[];
+  match?: (args: readonly unknown[]) => boolean;
+  sideEffect?: (method: string, args: readonly unknown[]) => void;
 }
 
 interface Fixture {
@@ -50,7 +53,10 @@ function guardedEngine(real: Engine, hook: EngineHook): Engine {
       if (typeof value !== 'function') return value;
       if (typeof property === 'string' && hook.methods.includes(property)) {
         return (...args: unknown[]): unknown => {
-          if (hook.error !== null) throw hook.error;
+          if (hook.match === undefined || hook.match(args)) {
+            if (hook.sideEffect !== undefined) hook.sideEffect(property, args);
+            if (hook.error !== null) throw hook.error;
+          }
           return (value as (...inner: unknown[]) => unknown).apply(target, args);
         };
       }
@@ -489,7 +495,11 @@ test('review maps concurrent write conflicts and propagates unrelated storage fa
 });
 
 test('a learning completion failure marks the job FAILED and later jobs still succeed', async () => {
-  const hook: EngineHook = { error: null, methods: ['putItem'] };
+  const hook: EngineHook = {
+    error: null,
+    methods: ['putItem'],
+    match: (args) => args[0] === 'novadb_learning_candidates',
+  };
   const fx = fixture(FOLD_OPTIONS, hook);
   try {
     seedOrders(fx.engine);
@@ -515,7 +525,150 @@ test('a learning completion failure marks the job FAILED and later jobs still su
     const succeeded = fx.service.getJob('acme', third.job.jobId);
     assert.equal(succeeded.state, 'SUCCEEDED');
     assert.equal(fx.service.listCandidates('acme').candidates.length, 1);
+
+    hook.match = () => true;
+    hook.error = new Error('storage down');
+    const unpersisted = fx.service.learn('acme', { sourceId: 'site-a', tables: ['orders'] });
+    await settle();
+    const stuck = fx.service.getJob('acme', unpersisted.job.jobId);
+    assert.equal(stuck.state, 'RUNNING');
+    assert.deepEqual(stuck.result, {});
+    hook.error = null;
+    delete hook.match;
+    const recovered = fx.service.learn('acme', { sourceId: 'site-a', tables: ['orders'] });
+    await settle();
+    assert.equal(fx.service.getJob('acme', recovered.job.jobId).state, 'SUCCEEDED');
+    assert.equal(fx.service.listCandidates('acme').candidates.length, 2);
   } finally {
     fx.close();
+  }
+});
+
+test('control-plane jobs, models and idempotency claims survive engine restarts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-learning-restart-'));
+  let engine: Engine | null = Engine.open({ dataDir: dir, fsync: false, limits: LIMITS });
+  try {
+    seedOrders(engine);
+    const first = new OntologyLearningService(engine, options(FOLD_OPTIONS));
+    const learnBody = { sourceId: 'site-a', tables: ['orders'], texts: ['Credit limit glossary'] };
+    const started = first.learn('acme', learnBody, 'restart-learn');
+    assert.equal(started.duplicate, false);
+    assert.equal(started.job.jobId, 'job-learn-1');
+    await settle();
+    const finished = first.getJob('acme', 'job-learn-1');
+    assert.equal(finished.state, 'SUCCEEDED');
+    const candidateId = String(finished.result.candidateId);
+    first.review('acme', 'alice', candidateId, { decision: 'approve' });
+    const groundBody = { ontologyRef: candidateId, connectorId: 'site-a' };
+    const grounded = first.ground('acme', groundBody, 'restart-ground');
+    assert.equal(grounded.duplicate, false);
+    assert.equal(grounded.job.jobId, 'job-ground-1');
+    await settle();
+    assert.equal(first.getJob('acme', 'job-ground-1').state, 'SUCCEEDED');
+    engine.close();
+    engine = Engine.open({ dataDir: dir, fsync: false, limits: LIMITS });
+
+    const second = new OntologyLearningService(engine, options(FOLD_OPTIONS));
+    assert.deepEqual(second.getJob('acme', 'job-learn-1'), finished);
+    const replayedLearn = second.learn('acme', learnBody, 'restart-learn');
+    assert.equal(replayedLearn.duplicate, true);
+    assert.equal(replayedLearn.job.jobId, 'job-learn-1');
+    assertThrowsCode(
+      () => second.learn('acme', { sourceId: 'site-a', tables: ['customers'], texts: ['Credit limit glossary'] }, 'restart-learn'),
+      'E_IDEMPOTENCY_CONFLICT',
+      409,
+    );
+    const replayedGround = second.ground('acme', groundBody, 'restart-ground');
+    assert.equal(replayedGround.duplicate, true);
+    assert.equal(replayedGround.job.jobId, 'job-ground-1');
+    assertThrowsCode(
+      () => second.ground('acme', { ...groundBody, model: 'other_model' }, 'restart-ground'),
+      'E_IDEMPOTENCY_CONFLICT',
+      409,
+    );
+    const next = second.learn('acme', { sourceId: 'site-b', tables: ['customers'] });
+    assert.equal(next.job.jobId, 'job-learn-2');
+    await settle();
+    assert.equal(second.getJob('acme', 'job-learn-2').state, 'SUCCEEDED');
+    assert.equal(second.listCandidates('acme').candidates.length, 2);
+    assert.equal(second.getCandidate('acme', candidateId).state, 'APPROVED');
+    assert.equal(
+      engine.getItem(GROUNDING_MODEL_TABLE, { partitionKey: candidateId }, 'acme') !== null,
+      true,
+    );
+    assertThrowsCode(() => second.getJob('beta', 'job-learn-1'), 'E_NOT_FOUND', 404);
+  } finally {
+    engine?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('control-plane contention is bounded and idempotency races replay or conflict', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-learning-race-'));
+  const real = Engine.open({ dataDir: dir, fsync: false, limits: LIMITS });
+  try {
+    seedOrders(real);
+    const hook: EngineHook = { error: null, methods: ['batchWrite'] };
+    const service = new OntologyLearningService(guardedEngine(real, hook), options(FOLD_OPTIONS));
+    const body = { sourceId: 'site-a', tables: ['orders'] };
+
+    hook.error = new NovaError('E_CONDITIONAL_CHECK_FAILED', 'busy');
+    assertThrowsCode(() => service.learn('acme', body), 'E_ONTOLOGY_JOB_CONTENTION', 409);
+    assertThrowsCode(() => service.learn('acme', body, 'contended-key'), 'E_ONTOLOGY_JOB_CONTENTION', 409);
+    hook.error = new Error('disk down');
+    assert.throws(() => service.learn('acme', body), { message: 'disk down' });
+    hook.error = null;
+
+    let trips = 0;
+    hook.sideEffect = (_method, args) => {
+      if (trips > 0) return;
+      trips += 1;
+      real.batchWrite(args[0] as string, args[1] as BatchWriteInput, undefined, 'acme');
+    };
+    hook.error = new NovaError('E_CONDITIONAL_CHECK_FAILED', 'lost race');
+    const claimed = service.learn('acme', body, 'race-key');
+    assert.equal(claimed.duplicate, true);
+    assert.equal(claimed.job.jobId, 'job-learn-1');
+    assert.equal(service.getJob('acme', 'job-learn-1').state, 'RUNNING');
+
+    hook.sideEffect = (_method, args) => {
+      const input = args[1] as BatchWriteInput;
+      const forged: BatchWriteInput = {
+        ...input,
+        mutations: input.mutations.map((mutation) =>
+          mutation.op === 'PUT' && mutation.key.partitionKey.startsWith('idem:')
+            ? {
+                ...mutation,
+                value: {
+                  ...(mutation.value as Record<string, unknown>),
+                  digest: 'forged',
+                } as never,
+              }
+            : mutation,
+        ),
+      };
+      real.batchWrite(args[0] as string, forged, undefined, 'acme');
+    };
+    assertThrowsCode(
+      () => service.learn('acme', body, 'race-conflict'),
+      'E_IDEMPOTENCY_CONFLICT',
+      409,
+    );
+    hook.error = null;
+    delete hook.sideEffect;
+
+    const first = service.learn('acme', body, 'dangling-key');
+    await settle();
+    assert.equal(service.getJob('acme', first.job.jobId).state, 'SUCCEEDED');
+    real.batchWrite(
+      'novadb_ontology_control',
+      { mutations: [{ op: 'DELETE', key: { partitionKey: `job:${first.job.jobId}` } }] },
+      undefined,
+      'acme',
+    );
+    assertThrowsCode(() => service.learn('acme', body, 'dangling-key'), 'E_INTERNAL', 500);
+  } finally {
+    real.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

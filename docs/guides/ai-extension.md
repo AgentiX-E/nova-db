@@ -202,8 +202,12 @@ and answers `404 E_ONTOLOGY_LEARNING_DISABLED` until `ontology.learning.enabled`
 
 `POST /ontology/ground` accepts `{ontologyRef, connectorId, model?, compiler?, metrics?}`
 for an `APPROVED` candidate, defaults `model` to the candidate id, closes `compiler` to
-`ossie`, refuses an existing model with `409 E_GROUNDING_MODEL_EXISTS` and answers `202`
-with `{jobId, state}` plus `Location: /ontology/jobs/{jobId}`. The `ONTOLOGY_GROUND` job
+`ossie`, refuses an existing model with `409 E_GROUNDING_MODEL_EXISTS`, honours a 1..128
+character `Idempotency-Key` (same digest replays with `duplicate: true`, a different digest
+answers `409 E_IDEMPOTENCY_CONFLICT`) and answers `202` with `{jobId, state}` plus
+`Location: /ontology/jobs/{jobId}`. Jobs and idempotency claims are stored in the
+tenant-scoped `novadb_ontology_control` table, so they survive restarts and a contended
+ordinal allocation answers `409 E_ONTOLOGY_JOB_CONTENTION`. The `ONTOLOGY_GROUND` job
 infers dataset columns and primary keys from the learned tables, stores dataset locations
 as `novadb://<connectorId>/<table>` and persists one document in
 `novadb_grounding_models`; compiler rejections stay on the model and are returned by
@@ -270,6 +274,7 @@ unchanged.
 | `E_LEARNING_DUPLICATE_ENTITY` | 409 | Edited candidate axioms repeat an IRI |
 | `E_HITL_ILLEGAL_TRANSITION` | 409 | Review decision on a non-`IN_REVIEW` candidate or a lost concurrent version race |
 | `E_IDEMPOTENCY_CONFLICT` | 409 | Same `Idempotency-Key` reused with a different request digest |
+| `E_ONTOLOGY_JOB_CONTENTION` | 409 | Four conditional job ordinal allocation attempts failed; retryable |
 
 ## 8. Cost control
 

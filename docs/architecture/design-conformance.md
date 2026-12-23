@@ -1884,11 +1884,12 @@ document faces over committed ontology records, with an `ontology` startup block
    transcript export with bounded stream reconnection by D-N9f, table column widths with
    server-side sorting by D-N9g, benchmark provider retry hardening by D-N9h, long-lived
    incremental subscriptions by D-N9i, Workbench control-plane action execution by D-N9j,
-   the ontology learning control plane with candidate review by D-N9k and ontology
-   grounding jobs with HITL resume by D-N9l (WAL integration/CDC, transactions, consumer
-   groups, snappy/lz4, service-supplied condition keys, multi-process state merging, durable
-   multi-process learning and grounding jobs, real OpenUI host rendering and richer
-   grounding compilers remain open).
+   the ontology learning control plane with candidate review by D-N9k, ontology
+   grounding jobs with HITL resume by D-N9l, and durable control-plane jobs with grounding
+   idempotency by D-N9m (WAL integration/CDC, transactions, consumer groups, snappy/lz4,
+   service-supplied condition keys, multi-process state merging, cross-process shared
+   learning claims, real OpenUI host rendering and richer grounding compilers remain
+   open).
 
 ## Rules for future iterations
 

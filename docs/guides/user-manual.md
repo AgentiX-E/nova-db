@@ -1372,7 +1372,9 @@ from existing tables and optional literal texts with no model call: every candid
 Learning is disabled by default (`ontology.learning.enabled: false`); while disabled every
 route in this section answers `404 E_ONTOLOGY_LEARNING_DISABLED`. Candidates persist in the
 tenant-scoped `novadb_learning_candidates` table (created on first successful completion);
-jobs and idempotency keys live in process memory.
+jobs and idempotency claims persist in the tenant-scoped `novadb_ontology_control` table
+under `job:{jobId}` and `idem:{scope}:{sha256(key)}` keys, so job state and replay survive
+restarts.
 
 | Route | Contract |
 |---|---|
@@ -1418,10 +1420,18 @@ interrupt of a learning run. Both routes belong to the learning control plane: w
 
 | Route | Contract |
 |---|---|
-| `POST /ontology/ground` | Closed body `{ontologyRef, connectorId, model?, compiler?, metrics?}`: `ontologyRef` is an `APPROVED` candidate (`409 E_HITL_ILLEGAL_TRANSITION` otherwise, `404 E_CANDIDATE_NOT_FOUND` when unknown), `connectorId` is the connector binding recorded in dataset locations, `model` defaults to the candidate id and is refused with `409 E_GROUNDING_MODEL_EXISTS` when it already exists, `compiler` is closed to `ossie`, and `metrics` is an array of unique `{name, expression, grain?}` definitions. Answers `202` with `results: {jobId, state}` and `Location: /ontology/jobs/{jobId}` |
+| `POST /ontology/ground` | Closed body `{ontologyRef, connectorId, model?, compiler?, metrics?}`: `ontologyRef` is an `APPROVED` candidate (`409 E_HITL_ILLEGAL_TRANSITION` otherwise, `404 E_CANDIDATE_NOT_FOUND` when unknown), `connectorId` is the connector binding recorded in dataset locations, `model` defaults to the candidate id and is refused with `409 E_GROUNDING_MODEL_EXISTS` when it already exists, `compiler` is closed to `ossie`, and `metrics` is an array of unique `{name, expression, grain?}` definitions. Accepts a 1..128 character `Idempotency-Key` (same digest replays with `duplicate: true`, a different digest answers `409 E_IDEMPOTENCY_CONFLICT`, replay preflight runs before candidate and model validation) and answers `202` with `results: {jobId, state}` and `Location: /ontology/jobs/{jobId}` |
 | `GET /ontology/jobs/{jobId}` | Also serves `ONTOLOGY_GROUND` jobs: `SUCCEEDED` carries `result: {model, fingerprint, datasets, fields, metrics, rejected}`; `FAILED` carries `error: {code, detail}` |
 | `GET /ontology/grounding/{model}` | Returns the model produced by a ground job with its compiler rejections (`{model, rejected}`); the model stays rebindable through `POST /ontology/grounding/{model}/rebind` |
 | `POST /ontology/runs/{runId}/resume` | Closed body `{interruptId, actor?, decision, note?, editedAxioms?}` with the review contract; `runId` is `learn-{candidateId}` and `interruptId` is `int-{candidateId}` as advertised by the candidate stream's `on_interrupt` event |
+
+Job entries and idempotency claims are written to `novadb_ontology_control` in one
+conditional `batchWrite`: the next per-kind ordinal is allocated from the stored maximum
+(`job-learn-N`, `job-ground-N`), a lost race re-reads a competing claim or retries, and
+four contended attempts answer `409 E_ONTOLOGY_JOB_CONTENTION` (`retryable: true`). The
+terminal `SUCCEEDED`/`FAILED` state and result are written back to the job entry, so jobs,
+duplicate replays, candidates and compiled models survive an engine restart; if the
+terminal write also fails the job keeps its last durable `RUNNING` state.
 
 The ground job completes on a queued microtask. It scans the candidate's learned tables
 (paginated across cursors, as is tenant table listing), infers each column name and JSON

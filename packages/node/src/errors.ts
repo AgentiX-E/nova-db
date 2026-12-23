@@ -217,6 +217,7 @@ export type NovaErrorCode =
   | 'E_CANDIDATE_NOT_FOUND'
   | 'E_GROUNDING_MODEL_EXISTS'
   | 'E_INTERRUPT_UNKNOWN'
+  | 'E_ONTOLOGY_JOB_CONTENTION'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -542,6 +543,11 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_CANDIDATE_NOT_FOUND: { status: 404, title: 'Learning candidate not found', retryable: false },
   E_GROUNDING_MODEL_EXISTS: { status: 409, title: 'Grounding model already exists', retryable: false },
   E_INTERRUPT_UNKNOWN: { status: 404, title: 'HITL interrupt is unknown', retryable: false },
+  E_ONTOLOGY_JOB_CONTENTION: {
+    status: 409,
+    title: 'Ontology job allocation contended',
+    retryable: true,
+  },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };
 

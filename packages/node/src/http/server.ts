@@ -1149,11 +1149,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
 
   router.add('POST', '/ontology/ground', (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    const outcome = learningService.ground(ctx.tenant, ctx.body);
+    const outcome = learningService.ground(ctx.tenant, ctx.body, ctx.idempotencyKey);
     return {
       status: 202,
       results: { jobId: outcome.job.jobId, state: outcome.job.state },
       applied: engine.lsn,
+      duplicate: outcome.duplicate,
       headers: { location: `/ontology/jobs/${outcome.job.jobId}` },
     };
   });

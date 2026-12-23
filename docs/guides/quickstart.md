@@ -545,6 +545,7 @@ review interrupts over the event stream:
 ```bash
 curl -s -X POST http://127.0.0.1:8080/ontology/ground \
   -H 'content-type: application/json' \
+  -H 'Idempotency-Key: ground-1' \
   -d '{"ontologyRef":"<candidateId>","connectorId":"site-a-csv"}'
 
 curl -s http://127.0.0.1:8080/ontology/grounding/<candidateId>
@@ -556,7 +557,10 @@ curl -sN -X POST http://127.0.0.1:8080/ontology/runs/learn-<candidateId>/resume 
 
 The ground job records `novadb://<connectorId>/<table>` dataset locations with inferred
 column types and keeps compiler rejections on the stored model; the resume route answers
-six dense SSE frames ending in `RUN_FINISHED`.
+six dense SSE frames ending in `RUN_FINISHED`. Both `learn` and `ground` accept an
+`Idempotency-Key` (replaying the stored job with `duplicate: true` or answering
+`409 E_IDEMPOTENCY_CONFLICT` for a different body), and jobs plus claims are stored in
+`novadb_ontology_control` so `GET /ontology/jobs/{jobId}` and replays survive a restart.
 
 ## Read-only PostgreSQL wire surface
 

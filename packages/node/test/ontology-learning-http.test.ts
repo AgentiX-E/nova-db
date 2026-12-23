@@ -21,6 +21,28 @@ interface HttpResult {
   text: string;
 }
 
+async function startOn(
+  dir: string,
+  ontology?: UserConfig['ontology'],
+): Promise<TestServer> {
+  const config = parseUserConfig({
+    dataDir: dir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+    ...(ontology === undefined ? {} : { ontology }),
+  });
+  const server = createNovaServer(config);
+  const { host, port } = await server.listen();
+  return {
+    base: `http://${host}:${port}`,
+    server,
+    dir,
+    async close(): Promise<void> {
+      await server.close();
+    },
+  };
+}
+
 async function start(
   ontology?: UserConfig['ontology'],
   workbench?: Record<string, unknown>,
@@ -673,5 +695,110 @@ test('ontology learning HTTP surface grounds approved candidates and resumes int
     );
   } finally {
     await ts.close();
+  }
+});
+
+test('ontology jobs, models and idempotency claims survive server restarts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-learning-restart-http-'));
+  try {
+    const first = await startOn(dir, LEARNING);
+    const learnBody = {
+      sourceId: 'site-a',
+      tables: ['orders'],
+      texts: ['Credit limit glossary'],
+    };
+    const groundBody = { ontologyRef: '', connectorId: 'site-a' };
+    let candidateId = '';
+    let learnJobId = '';
+    let groundJobId = '';
+    try {
+      await seedOrders(first.base);
+      const learned = await call(first.base, 'POST', '/ontology/learn', learnBody, {
+        'idempotency-key': 'http-restart-learn',
+      });
+      assert.equal(learned.status, 202);
+      learnJobId = String(resultsOf(learned).jobId);
+      assert.equal(learnJobId, 'job-learn-1');
+      const learnedJob = asRecord(
+        resultsOf(await call(first.base, 'GET', `/ontology/jobs/${learnJobId}`)).job,
+      );
+      assert.equal(learnedJob.state, 'SUCCEEDED');
+      candidateId = String(asRecord(learnedJob.result).candidateId);
+      groundBody.ontologyRef = candidateId;
+      const reviewed = await call(
+        first.base,
+        'POST',
+        `/ontology/candidates/${candidateId}/review`,
+        { decision: 'approve' },
+      );
+      assert.equal(reviewed.status, 200);
+      const grounded = await call(first.base, 'POST', '/ontology/ground', groundBody, {
+        'idempotency-key': 'http-restart-ground',
+      });
+      assert.equal(grounded.status, 202);
+      groundJobId = String(resultsOf(grounded).jobId);
+      assert.equal(groundJobId, 'job-ground-1');
+      assert.equal(asRecord(asRecord(grounded.json).checks).idempotentDuplicate, false);
+      const duplicate = await call(first.base, 'POST', '/ontology/ground', groundBody, {
+        'idempotency-key': 'http-restart-ground',
+      });
+      assert.equal(duplicate.status, 202);
+      assert.equal(resultsOf(duplicate).jobId, groundJobId);
+      assert.equal(asRecord(asRecord(duplicate.json).checks).idempotentDuplicate, true);
+      assertProblem(
+        await call(
+          first.base,
+          'POST',
+          '/ontology/ground',
+          { ...groundBody, model: 'other_model' },
+          { 'idempotency-key': 'http-restart-ground' },
+        ),
+        409,
+        'E_IDEMPOTENCY_CONFLICT',
+      );
+      assertProblem(
+        await call(first.base, 'POST', '/ontology/ground', groundBody, {
+          'idempotency-key': 'k'.repeat(129),
+        }),
+        400,
+        'E_VALIDATION_FAILED',
+      );
+      const groundJob = asRecord(
+        resultsOf(await call(first.base, 'GET', `/ontology/jobs/${groundJobId}`)).job,
+      );
+      assert.equal(groundJob.state, 'SUCCEEDED');
+    } finally {
+      await first.close();
+    }
+
+    const second = await startOn(dir, LEARNING);
+    try {
+      const learnedJob = asRecord(
+        resultsOf(await call(second.base, 'GET', `/ontology/jobs/${learnJobId}`)).job,
+      );
+      assert.equal(learnedJob.state, 'SUCCEEDED');
+      const groundJob = asRecord(
+        resultsOf(await call(second.base, 'GET', `/ontology/jobs/${groundJobId}`)).job,
+      );
+      assert.equal(groundJob.state, 'SUCCEEDED');
+      const replayed = await call(second.base, 'POST', '/ontology/learn', learnBody, {
+        'idempotency-key': 'http-restart-learn',
+      });
+      assert.equal(replayed.status, 202);
+      assert.equal(resultsOf(replayed).jobId, learnJobId);
+      assert.equal(asRecord(asRecord(replayed.json).checks).idempotentDuplicate, true);
+      const candidate = asRecord(
+        resultsOf(await call(second.base, 'GET', `/ontology/candidates/${candidateId}`)).candidate,
+      );
+      assert.equal(candidate.state, 'APPROVED');
+      const listed = await call(second.base, 'GET', '/ontology/candidates');
+      assert.equal((resultsOf(listed).candidates as unknown[]).length, 1);
+      const model = await call(second.base, 'GET', `/ontology/grounding/${candidateId}`);
+      assert.equal(model.status, 200);
+    } finally {
+      await second.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
