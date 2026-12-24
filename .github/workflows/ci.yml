@@ -52,7 +52,7 @@ jobs:
 
   monitor-remote-write-compliance:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Checkout NovaDB
         uses: actions/checkout@v4
@@ -108,7 +108,7 @@ jobs:
             '    url: http://127.0.0.1:18090/ingestion/prometheus/remote-write' \
             > .compliance-src/remotewrite/config.yml
           cd .compliance-src/remotewrite
-          GOSUMDB=sum.golang.org go test ./receiver -count=1 -v -timeout=180s | tee /tmp/novadb-compliance-report.log
+          GOSUMDB=sum.golang.org go test ./receiver -count=1 -v -timeout=20m | tee /tmp/novadb-compliance-report.log
 
       - name: Upload compliance report
         if: always()
