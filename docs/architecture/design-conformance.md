@@ -3163,6 +3163,56 @@ document faces over committed ontology records, with an `ontology` startup block
   `0`), and native histograms, exemplars and metadata are not persisted. These are
   planned gaps, not design targets.
 
+## D-M5 corrections (Monitor incremental index refresh and grouped aggregation pushdown)
+
+- **Gap.** After D-M4 the node server rebuilt the whole metrics index from `readAll` whenever
+  `tableRevision` moved, so append-only remote-write streams that interleaved writes and
+  queries paid O(rows) work per batch even though rows are never mutated in place; grouped
+  aggregates (`sum by (job) (...)`, `... without (...)`) and every `query_range` request
+  still materialized one labeled sample per matching series, and range queries repeated the
+  candidate-series scan for every evaluation step.
+- **Corrections.** `engine.ts` keeps a bounded per-table change log
+  (`TABLE_CHANGE_LOG_LIMIT = 4096`, oldest entries dropped while advancing `base`) and adds
+  `tableChangesSince(tableName, tenant, sinceRevision)`: `PUT_ITEM` on a previously absent
+  key logs `{revision, kind: 'insert', key, value}`; overwrites, deletes, `CREATE_TABLE` and
+  `UPDATE_TABLE` log `{revision, kind: 'invalidate'}`; `sinceRevision === current` returns an
+  empty list, while an ahead revision, a missing log or a point before the retained base
+  returns `null`. The node monitor cache applies insert-only deltas through
+  `MetricsIndex.insertRows` and rebuilds from `readAll` on invalidations or log misses.
+  `promqlRowEntry` is now a shared row decoder used by `rowsToPromqlSeries` and
+  `MetricsIndex.insertRows`; the index indexes new series incrementally, inserts new samples
+  into existing series in timestamp order (upper-bound binary search, stable for equal
+  timestamps), maintains label names in sorted order and lazily caches canonical series
+  order. `MetricsIndex.query` pushes down the eight scalar aggregations (`count`, `sum`,
+  `avg`, `min`, `max`, `group`, `stddev`, `stdvar`) with `by`/`without` grouping, sharing
+  `groupLabels` and `sortInstantSamples` with the evaluator, and `canEvaluateDirectly(expr)`
+  lets `handleRangeQuery` evaluate each step directly on the index instead of materializing
+  candidate series.
+- **Evidence.** New `packages/node/test/engine-changes.test.ts` (2 tests) covers change
+  ordering, delta slicing, empty/out-of-range/unknown-table cases, overwrite/delete/table
+  update invalidations, log trimming with moved base revision and log derivation after WAL
+  replay. `packages/extensions/monitor/test/metrics-index.test.ts` adds grouped pushdown
+  parity across all eight ops with `by`/`without`, missing grouping labels, NaN buckets,
+  lookback and `@`/offset anchors, plus incremental-insert parity with a rebuild for series
+  counts, samples, label names/values, canonical order, queries and four endpoints; range
+  parity cases now include a grouped pushdown and a non-pushable expression.
+  `packages/node/test/monitor-index.test.ts` now exercises real HTTP insert deltas, PUT
+  overwrite invalidation, DELETE invalidation, label listing after deletion, restart
+  rebuild and grouped range queries through the index. Full verify: 865 real tests (864 pass,
+  one `psql` skip), 135/135 source files at or above 95 percent in all four dimensions with
+  109 at 100 percent (`metrics-index.ts` and `query.ts` at 100 percent in all four,
+  `promql-eval.ts` branches 99.48 percent, `engine.ts` branches 98.84 percent, `server.ts`
+  branches 98.91 percent), lint clean across 295 modules, layout gate 11/0, docs gate
+  passing. No new benchmark workload was introduced in D-M5, so the D-M4 Tier A/B readings
+  and the existing public baseline comparison remain current.
+- **Honest remaining.** The index is still process memory: not persisted across restarts,
+  not shared across replicas, and inherited sequentially on WAL replay; append-only writes
+  are incremental, but overwrites and deletes still trigger a full rebuild. Grouping
+  pushdown covers only the eight scalar aggregations (`topk`, `quantile`, `count_values`
+  and arbitrary subexpressions still fall back), there is no columnar segment storage,
+  compression or persisted time-range pruning, and native histograms, exemplars and
+  metadata are still not persisted. These are planned gaps, not design targets.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

@@ -817,10 +817,18 @@ node HTTP composition root only when their capability switch is enabled:
   within the window behind a series watermark; the TSBS benchmark now uses `--workers 4`
   inside a one-hour window (local Tier B 31,474.01 samples/s, query p50 1.519 ms; runner Tier A
   39,887.07 samples/s, query p50 1.331 ms; runner 1.34M-series count query p50 288.772 ms
-  from 1.182 s). Honest limits:
-  Strict out-of-order rejection remains the default, only ungrouped scalar aggregations
-  are pushed down, PromQL still evaluates matching series in JavaScript without columnar
-  storage, and local container numbers are not a SOTA claim. D-N10d extends `promql.ts`, `promql-eval.ts` and `query.ts` with set
+  from 1.182 s). D-M5 makes the metrics index incrementally maintainable: the engine keeps a
+  bounded per-table change log (insert entries carry the row value, overwrites and deletes
+  are invalidations) and `tableChangesSince` returns the delta or `null` when a rebuild is
+  required; the node cache appends insert-only deltas through `MetricsIndex.insertRows` and
+  rebuilds on invalidations, while `MetricsIndex` also pushes `by`/`without` grouped
+  aggregations down and `query_range` evaluates pushdown-eligible expressions directly from
+  the index. Honest limits:
+  Strict out-of-order rejection remains the default, the index is still process memory
+  without persistence or cross-replica sharing and overwrites/deletes still rebuild it,
+  grouping pushdown covers only the eight scalar aggregations, PromQL still evaluates
+  matching series in JavaScript without columnar storage or compression, and local
+  container numbers are not a SOTA claim. D-N10d extends `promql.ts`, `promql-eval.ts` and `query.ts` with set
   operators (`and`, `or`, `unless` with `on`/`ignoring`; `and`/`unless` bind tighter than
   `or`), vector matching modifiers (`on`/`ignoring` on arithmetic and comparisons,
   `group_left`/`group_right` with optional include lists), the selector `@ <seconds>` /

@@ -1142,7 +1142,13 @@ unions are cached per tenant/table and rebuilt after writes or restart via
 `min`, `max`, `group`, `stddev`, `stdvar`) over a plain instant selector onto postings
 and samples without materializing labeled vectors, using a single-equality posting fast
 path and a single-sample fast path; every other query still evaluates matching series in
-JavaScript, and there is no columnar storage or persisted index. Local 1.34M-series count
+JavaScript, and there is no columnar storage or persisted index. D-M5 keeps the cached index
+current without a full rebuild for append-only ingestion: the engine records a bounded
+per-table change log and `tableChangesSince` reports row inserts (and invalidations for
+overwrites, deletes and table changes), which the node server applies through
+`MetricsIndex.insertRows`; grouped `by`/`without` versions of the same eight aggregations
+are also pushed down, and `query_range` evaluates those expressions directly on the index at
+each step. Local 1.34M-series count
 p50 dropped from 11.731 s (D-M2) to 1.329 s (D-M3) and 119.24 ms (D-M4), which is an
 improvement but not a SOTA claim.
 

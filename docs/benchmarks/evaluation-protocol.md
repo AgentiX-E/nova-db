@@ -190,9 +190,15 @@ Numbers from different tiers are never combined into a single figure without a l
   (47,293.06 samples/s, p50 15.713 ms, p95 18.674 ms, p99 35.544 ms, max 139.57 ms) with the
   count query p50 288.772 ms (p95 291.538 ms, result `1340000`), 4.1x faster than D-M3's
   1.182 s; TSBS cpu-only with 4 workers ingest 9.025 s (39,887.07 samples/s) with the count
-  query p50 1.331 ms returning `1000`. The index is in-memory per
-  process and rebuilt after writes or restart; ungrouped scalar aggregations are pushed
-  down, while other queries still materialize matching series in JavaScript. These runs use `fsync: false`,
+  query p50 1.331 ms returning `1000`. D-M5 adds no new workload or workflow input: it changes
+  index maintenance (append-only insert deltas from `engine.tableChangesSince` applied through
+  `MetricsIndex.insertRows`, with rebuilds only on overwrites, deletes, table updates or log
+  misses) and extends pushdown to `by`/`without` grouped scalar aggregations plus
+  `query_range` steps that evaluate directly on the index, so the D-M4 Tier A/B numbers above
+  remain the current baseline for the unchanged count workload. The index is in-memory per
+  process and rebuilt after restart; ungrouped and grouped scalar aggregations over instant
+  selectors are pushed down, while other queries still materialize matching series in
+  JavaScript. These runs use `fsync: false`,
   the default query iteration count rather than the release-protocol 30-iteration warm-up,
-  and a whole-table PromQL scan with no inverted index; they are not a SOTA claim and do not
+  and no columnar storage; they are not a SOTA claim and do not
   substitute for the target-topology measurements required by G6.
