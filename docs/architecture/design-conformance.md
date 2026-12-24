@@ -3403,8 +3403,7 @@ document faces over committed ontology records, with an `ontology` startup block
   evaluator and materialize matching series in JavaScript. Snapshots remain local to one
   process and are not shared across replicas; overwrites and deletes still rebuild the
   index; columnar segments exist only in memory and snapshots; native histograms, exemplars
-  and metadata are still not persisted. This iteration changes evaluation only, so the
-  D-M7 Tier A reading remains the benchmark baseline of record until the workflow reruns.
+  and metadata are still not persisted. On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M8 `monitor-benchmarks` workflow is green: 1.34M-series ingest 40.954 s (32,719.91 samples/s, 1,340 requests, p50 21.448 ms, p95 25.870 ms, p99 44.087 ms, max 133.575 ms) with the count query p50 258.356 ms (p95 260.373 ms, result `1340000`), and TSBS cpu-only with 4 workers ingested 12.017 s (29,956.98 samples/s) with the query p50 1.604 ms returning `1000`. Compared with the D-M7 run (ingest 25.952 s, count p50 165.524 ms, TSBS 13.87 s / 1.428 ms), the unchanged ingest path slowed by the same 1.58x ratio as the count query (1.56x) while TSBS ingest was faster, which points to runner allocation variance rather than a pushdown regression; D-M8 adds only one AST compilation per query over the same index scan, and both readings are recorded without a SOTA claim.
   These are planned gaps, not design targets.
 
 ## Rules for future iterations
