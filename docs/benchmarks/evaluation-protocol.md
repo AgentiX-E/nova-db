@@ -215,7 +215,12 @@ smaller than the 127.4 MB v1 snapshot), a first count after a v2-snapshot restar
 environment (2.68x faster), and count queries of 68–73 ms while the snapshot was written in
 the background. D-M6 and D-M7 local absolute readings were taken under different host load
 and are only comparable within the same run; the `monitor-benchmarks` workflow on the
-GitHub runner remains the Tier A baseline of record. The index remains
+GitHub runner remains the Tier A baseline of record. The D-M7 workflow run is green and
+reports 1.34M-series ingest 25.952 s (51,633.54 samples/s, p50 14.249 ms, p95 17.495 ms,
+p99 36.007 ms, max 114.522 ms) with the count query p50 165.524 ms (p95 173.271 ms,
+result `1340000`), 1.74x faster than D-M4's 288.772 ms; TSBS cpu-only with 4 workers
+ingested 13.87 s (25,953.77 samples/s) with the query p50 1.428 ms returning `1000` (TSBS
+ingest varies across runner allocations). The index remains
 per process and is not shared across replicas; ungrouped and grouped scalar aggregations
 over instant selectors are pushed down, while other queries still materialize matching
 series in JavaScript. These runs use `fsync: false`,

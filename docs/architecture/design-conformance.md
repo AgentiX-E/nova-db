@@ -3327,7 +3327,14 @@ document faces over committed ontology records, with an `ontology` startup block
   266.482 ms returning `1340000`, a snapshot of 9,656,693 bytes (9.21 MiB, 13.8x smaller
   than the 127.4 MB v1 snapshot), a first count after a v2-snapshot restart of 7.130 s
   versus 19.132 s rebuilding without a snapshot in the same environment, and count queries
-  of 68–73 ms while a snapshot was being written in the background.
+  of 68–73 ms while a snapshot was being written in the background. The `monitor-benchmarks`
+  workflow is green on the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) with D-M7:
+  1.34M-series ingest 25.952 s (51,633.54 samples/s, 1,340 requests, p50 14.249 ms, p95
+  17.495 ms, p99 36.007 ms, max 114.522 ms) and a count query p50 165.524 ms (p95 173.271
+  ms, result `1340000`), 1.74x faster than D-M4's 288.772 ms and the fastest runner count
+  latency so far; TSBS cpu-only with 4 workers ingested 13.87 s (25,953.77 samples/s) with
+  the query p50 1.428 ms returning `1000` (TSBS ingest varies across runner allocations:
+  D-M2/D-M3/D-M4 recorded 14.43 s / 9.535 s / 9.025 s).
 - **Honest remaining.** Snapshots are local to one process and are not shared across
   replicas; overwrites and deletes still rebuild the index and rewrite the snapshot;
   columnar segments exist only in memory and in snapshots rather than as an on-disk

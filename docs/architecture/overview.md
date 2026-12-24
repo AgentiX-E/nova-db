@@ -846,7 +846,11 @@ yields to the event loop every 16 lines (`MONITOR_INDEX_SNAPSHOT_YIELD_LINES`). 
 Tier B, the 1.34M-series v2 snapshot is 9,656,693 bytes (9.21 MiB, 13.8x smaller than the
 127.4 MB v1 file) and a restart served the first count query in 7.130 s versus 19.132 s
 rebuilding without a snapshot (2.68x faster in the same environment), while count queries
-stayed at 68–73 ms during background snapshot writes. Honest limits:
+stayed at 68–73 ms during background snapshot writes. On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the
+`monitor-benchmarks` workflow reports 1.34M-series ingest 25.952 s (51,633.54 samples/s,
+p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms returning
+`1340000` (1.74x faster than D-M4's 288.772 ms), plus TSBS cpu-only ingest 13.87 s
+(25,953.77 samples/s) with the query p50 1.428 ms. Honest limits:
   Strict out-of-order rejection remains the default, snapshots are per process and not
   shared across replicas, overwrites/deletes still rebuild the index (and rewrite its
   snapshot), grouping pushdown covers only the eight scalar aggregations, columnar segments
