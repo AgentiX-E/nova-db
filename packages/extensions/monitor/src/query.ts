@@ -19,6 +19,7 @@ import {
   type PromqlInstantSample,
   type PromqlLabels,
   type PromqlSeries,
+  type PromqlValue,
 } from './promql-eval.ts';
 
 export interface PromqlApiReply {
@@ -220,6 +221,23 @@ function appendRangePoint(
   bucket.values.push([promqlTimestampSeconds(timestampMs), formatPromqlValue(value)]);
 }
 
+function appendRangeResult(
+  buckets: Map<string, RangeBucket>,
+  value: PromqlValue,
+  timestampMs: number,
+): void {
+  if (value.kind === 'matrix') {
+    throw badPromql('range query expression must be a scalar or instant vector');
+  }
+  if (value.kind === 'scalar') {
+    appendRangePoint(buckets, {}, timestampMs, value.value);
+    return;
+  }
+  for (const sample of value.samples) {
+    appendRangePoint(buckets, sample.labels, timestampMs, sample.value);
+  }
+}
+
 function handleRangeQuery(
   params: Params,
   loadRows: () => readonly Readonly<Record<string, unknown>>[],
@@ -236,20 +254,20 @@ function handleRangeQuery(
   if (points > PROMQL_MAX_RANGE_POINTS) {
     throw badPromql(`range query exceeds ${PROMQL_MAX_RANGE_POINTS} evaluation steps`);
   }
-  const series = loadSeries(loadRows, loadIndex, (index) => index.candidates(expr));
+  const bounds = { startMs, endMs };
   const buckets = new Map<string, RangeBucket>();
-  for (let index = 0; index < points; index += 1) {
-    const timestampMs = startMs + index * stepMs;
-    const value = evaluatePromql(expr, series, timestampMs, { startMs, endMs });
-    if (value.kind === 'matrix') {
-      throw badPromql('range query expression must be a scalar or instant vector');
+  const index = loadIndex?.() ?? null;
+  if (index !== null && index.canEvaluateDirectly(expr)) {
+    for (let point = 0; point < points; point += 1) {
+      const timestampMs = startMs + point * stepMs;
+      appendRangeResult(buckets, index.query(expr, timestampMs, bounds), timestampMs);
     }
-    if (value.kind === 'scalar') {
-      appendRangePoint(buckets, {}, timestampMs, value.value);
-      continue;
-    }
-    for (const sample of value.samples) {
-      appendRangePoint(buckets, sample.labels, timestampMs, sample.value);
+  } else {
+    const series =
+      index !== null ? index.candidates(expr) : rowsToPromqlSeries(loadRows());
+    for (let point = 0; point < points; point += 1) {
+      const timestampMs = startMs + point * stepMs;
+      appendRangeResult(buckets, evaluatePromql(expr, series, timestampMs, bounds), timestampMs);
     }
   }
   const result = [...buckets.entries()]

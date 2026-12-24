@@ -3,14 +3,20 @@ import {
   matcherAccepts,
   type PromqlAggregateOp,
   type PromqlExpr,
+  type PromqlGrouping,
   type PromqlMatcher,
   type PromqlSelectorExpr,
 } from './promql.ts';
 import {
   compareText,
   evaluatePromql,
+  groupLabels,
+  labelsKey,
+  promqlRowEntry,
   rowsToPromqlSeries,
+  sortInstantSamples,
   type PromqlInstantSample,
+  type PromqlLabels,
   type PromqlQueryBounds,
   type PromqlSample,
   type PromqlSeries,
@@ -29,6 +35,41 @@ const PUSHABLE_AGGREGATIONS = new Set<PromqlAggregateOp>([
   'stddev',
   'stdvar',
 ]);
+
+interface IndexedSeries {
+  readonly key: string;
+  readonly labels: PromqlLabels;
+  readonly samples: PromqlSample[];
+}
+
+interface AggregateBucket {
+  readonly labels: PromqlLabels;
+  sum: number;
+  count: number;
+  minimum: number;
+  maximum: number;
+  mean: number;
+  m2: number;
+}
+
+interface PushdownAggregate {
+  readonly op: PushableAggregation;
+  readonly selector: PromqlSelectorExpr;
+  readonly grouping: PromqlGrouping | null;
+}
+
+function pushdownAggregate(expr: PromqlExpr): PushdownAggregate | null {
+  if (
+    expr.kind === 'aggregate' &&
+    expr.param === null &&
+    PUSHABLE_AGGREGATIONS.has(expr.op) &&
+    expr.arg.kind === 'selector' &&
+    expr.arg.rangeMs === null
+  ) {
+    return { op: expr.op as PushableAggregation, selector: expr.arg, grouping: expr.grouping };
+  }
+  return null;
+}
 
 /** Rightmost sample at or before `endMs`, or null when it falls outside the lookback window. */
 function latestSampleInWindow(
@@ -51,6 +92,76 @@ function latestSampleInWindow(
   if (found < 0) return null;
   const sample = samples[found]!;
   return sample.timestampMs > minMs ? sample : null;
+}
+
+/** Value of the latest sample in the instant lookback window, or null when absent. */
+function latestValue(
+  samples: readonly PromqlSample[],
+  endMs: number,
+  minMs: number,
+): number | null {
+  if (samples.length === 1) {
+    const only = samples[0]!;
+    return only.timestampMs > endMs || only.timestampMs <= minMs ? null : only.value;
+  }
+  const sample = latestSampleInWindow(samples, endMs, minMs);
+  return sample === null ? null : sample.value;
+}
+
+/** Insert a sample keeping the series sorted by timestamp (stable for equal timestamps). */
+function insertSample(samples: PromqlSample[], sample: PromqlSample): void {
+  let low = 0;
+  let high = samples.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (samples[middle]!.timestampMs <= sample.timestampMs) low = middle + 1;
+    else high = middle;
+  }
+  if (low === samples.length) samples.push(sample);
+  else samples.splice(low, 0, sample);
+}
+
+function createBucket(labels: PromqlLabels, value: number): AggregateBucket {
+  return {
+    labels,
+    sum: value,
+    count: 1,
+    minimum: value,
+    maximum: value,
+    mean: value,
+    m2: Number.isFinite(value) ? 0 : Number.NaN,
+  };
+}
+
+function addToBucket(bucket: AggregateBucket, value: number): void {
+  bucket.sum += value;
+  bucket.count += 1;
+  if (value < bucket.minimum) bucket.minimum = value;
+  if (value > bucket.maximum) bucket.maximum = value;
+  const delta = value - bucket.mean;
+  bucket.mean += delta / bucket.count;
+  bucket.m2 += delta * (value - bucket.mean);
+}
+
+function aggregateValue(op: PushableAggregation, bucket: AggregateBucket): number {
+  switch (op) {
+    case 'count':
+      return bucket.count;
+    case 'sum':
+      return bucket.sum;
+    case 'avg':
+      return bucket.sum / bucket.count;
+    case 'min':
+      return bucket.minimum;
+    case 'max':
+      return bucket.maximum;
+    case 'group':
+      return 1;
+    case 'stddev':
+      return Math.sqrt(bucket.m2 / bucket.count);
+    case 'stdvar':
+      return bucket.m2 / bucket.count;
+  }
 }
 
 function anchorMsFor(
@@ -93,47 +204,83 @@ function collectSelectors(node: unknown, out: PromqlSelectorExpr[]): void {
 }
 
 /**
- * Immutable inverted index over one tenant's `obs_metrics` rows. Series are
- * grouped once (sorted labels, sorted samples) and postings map every label
- * value to the series that carry it, so selector matching can start from the
- * smallest equality posting list instead of scanning the whole table.
+ * Inverted index over one tenant's `obs_metrics` rows. Series are grouped once
+ * (sorted labels, sorted samples) and postings map every label value to the
+ * series that carry it, so selector matching can start from the smallest
+ * equality posting list instead of scanning the whole table. The index is a
+ * single-writer cache: `insertRows` appends rows for series created after the
+ * build, while overwrites and deletes require rebuilding a fresh index.
  */
 export class MetricsIndex {
-  readonly #series: readonly PromqlSeries[];
-  readonly #postings: ReadonlyMap<string, ReadonlyMap<string, readonly number[]>>;
-  readonly #labelNames: readonly string[];
-  readonly #sampleCount: number;
-  readonly #allIndices: readonly number[];
+  readonly #series: IndexedSeries[] = [];
+  readonly #seriesByKey = new Map<string, number>();
+  readonly #postings = new Map<string, Map<string, number[]>>();
+  readonly #labelNames: string[] = [];
+  readonly #labelNameSet = new Set<string>();
+  readonly #allIndices: number[] = [];
+  #sorted: number[] | null = null;
+  #sampleCount = 0;
 
   constructor(series: readonly PromqlSeries[]) {
-    this.#series = series;
-    this.#sampleCount = series.reduce((total, entry) => total + entry.samples.length, 0);
-    const postings = new Map<string, Map<string, number[]>>();
-    const names = new Set<string>();
-    for (let index = 0; index < series.length; index += 1) {
-      const labels = series[index]!.labels;
-      for (const [name, value] of Object.entries(labels)) {
-        names.add(name);
-        let values = postings.get(name);
-        if (values === undefined) {
-          values = new Map<string, number[]>();
-          postings.set(name, values);
-        }
-        let list = values.get(value);
-        if (list === undefined) {
-          list = [];
-          values.set(value, list);
-        }
-        list.push(index);
-      }
-    }
-    this.#postings = postings;
-    this.#labelNames = [...names].sort(compareText);
-    this.#allIndices = series.map((_, index) => index);
+    for (const entry of series) this.#addSeries(entry.labels, entry.samples);
   }
 
   static fromRows(rows: readonly Readonly<Record<string, unknown>>[]): MetricsIndex {
     return new MetricsIndex(rowsToPromqlSeries(rows));
+  }
+
+  /**
+   * Append rows that were inserted after this index was built. Samples for an
+   * existing series merge in timestamp order, so the observable result matches
+   * rebuilding from all rows. Overwrites and deletes must use a fresh index.
+   */
+  insertRows(rows: readonly Readonly<Record<string, unknown>>[]): void {
+    for (const row of rows) {
+      const entry = promqlRowEntry(row);
+      if (entry === null) continue;
+      this.#addSeries(entry.labels, [{ timestampMs: entry.timestampMs, value: entry.value }]);
+    }
+  }
+
+  #addSeries(labels: PromqlLabels, samples: readonly PromqlSample[]): void {
+    const key = labelsKey(labels);
+    const existing = this.#seriesByKey.get(key);
+    if (existing === undefined) {
+      const id = this.#series.length;
+      const copy = [...samples].sort((left, right) => left.timestampMs - right.timestampMs);
+      this.#series.push({ key, labels, samples: copy });
+      this.#seriesByKey.set(key, id);
+      this.#allIndices.push(id);
+      this.#indexLabels(id, labels);
+      this.#sorted = null;
+      this.#sampleCount += copy.length;
+      return;
+    }
+    const target = this.#series[existing]!.samples;
+    for (const sample of samples) insertSample(target, sample);
+    this.#sampleCount += samples.length;
+  }
+
+  #indexLabels(id: number, labels: PromqlLabels): void {
+    for (const [name, value] of Object.entries(labels)) {
+      if (!this.#labelNameSet.has(name)) {
+        this.#labelNameSet.add(name);
+        let at = this.#labelNames.length;
+        while (at > 0 && compareText(this.#labelNames[at - 1]!, name) > 0) at -= 1;
+        this.#labelNames.splice(at, 0, name);
+      }
+      let values = this.#postings.get(name);
+      if (values === undefined) {
+        values = new Map<string, number[]>();
+        this.#postings.set(name, values);
+      }
+      let list = values.get(value);
+      if (list === undefined) {
+        list = [];
+        values.set(value, list);
+      }
+      list.push(id);
+    }
   }
 
   get seriesCount(): number {
@@ -144,8 +291,25 @@ export class MetricsIndex {
     return this.#sampleCount;
   }
 
+  #sortedSeries(): readonly PromqlSeries[] {
+    if (this.#sorted === null) {
+      this.#sorted = this.#allIndices
+        .slice()
+        .sort((left, right) => compareText(this.#series[left]!.key, this.#series[right]!.key));
+    }
+    return this.#sorted.map((index) => this.#series[index]!);
+  }
+
+  #orderedSeries(indices: readonly number[]): readonly PromqlSeries[] {
+    if (indices.length === this.#series.length) return this.#sortedSeries();
+    return indices
+      .slice()
+      .sort((left, right) => compareText(this.#series[left]!.key, this.#series[right]!.key))
+      .map((index) => this.#series[index]!);
+  }
+
   allSeries(): readonly PromqlSeries[] {
-    return this.#series;
+    return this.#sortedSeries();
   }
 
   labelNames(): readonly string[] {
@@ -196,113 +360,81 @@ export class MetricsIndex {
     return out;
   }
 
+  /** True when `query` can evaluate this expression without materializing series. */
+  canEvaluateDirectly(expr: PromqlExpr): boolean {
+    return pushdownAggregate(expr) !== null;
+  }
+
   /**
-   * Evaluate an ungrouped scalar aggregation directly over selector postings
-   * and per-series sample columns. This skips building one labeled vector
-   * sample per series (and sorting them) for the common `count(selector)` or
-   * `sum(selector)` instant query; every other expression falls back to the
-   * shared evaluator over the candidate series.
+   * Evaluate an ungrouped or `by`/`without` grouped scalar aggregation directly
+   * over selector postings and per-series sample columns, and fall back to the
+   * shared evaluator over candidate series for every other expression. The
+   * pushdown skips building one labeled vector sample per series (and sorting
+   * it) for common instant and range queries.
    */
   query(
     expr: PromqlExpr,
     evalTimeMs: number,
     bounds: PromqlQueryBounds = { startMs: evalTimeMs, endMs: evalTimeMs },
   ): PromqlValue {
-    if (
-      expr.kind === 'aggregate' &&
-      expr.grouping === null &&
-      expr.param === null &&
-      PUSHABLE_AGGREGATIONS.has(expr.op) &&
-      expr.arg.kind === 'selector' &&
-      expr.arg.rangeMs === null
-    ) {
-      return this.#evaluateAggregate(expr.op, expr.arg, evalTimeMs, bounds);
+    const pushdown = pushdownAggregate(expr);
+    if (pushdown !== null) {
+      return this.#evaluateAggregate(
+        pushdown.op,
+        pushdown.selector,
+        pushdown.grouping,
+        evalTimeMs,
+        bounds,
+      );
     }
     return evaluatePromql(expr, this.candidates(expr), evalTimeMs, bounds);
   }
 
   #evaluateAggregate(
-    op: PromqlAggregateOp,
+    op: PushableAggregation,
     selector: PromqlSelectorExpr,
+    grouping: PromqlGrouping | null,
     evalTimeMs: number,
     bounds: PromqlQueryBounds,
   ): PromqlValue {
     const endMs = anchorMsFor(selector, evalTimeMs, bounds) - selector.offsetMs;
     const minMs = endMs - PROMQL_LOOKBACK_MS;
     const indices = this.#matchIndices(selector);
-    let count = 0;
-    let sum = 0;
-    let minimum = 0;
-    let maximum = 0;
-    let mean = 0;
-    let m2 = 0;
+    if (grouping === null) {
+      let bucket: AggregateBucket | null = null;
+      for (const index of indices) {
+        const value = latestValue(this.#series[index]!.samples, endMs, minMs);
+        if (value === null) continue;
+        if (bucket === null) bucket = createBucket({}, value);
+        else addToBucket(bucket, value);
+      }
+      if (bucket === null) return { kind: 'vector', samples: [] };
+      return {
+        kind: 'vector',
+        samples: [{ labels: bucket.labels, value: aggregateValue(op, bucket) }],
+      };
+    }
+    const buckets = new Map<string, AggregateBucket>();
     for (const index of indices) {
-      const samples = this.#series[index]!.samples;
-      let value: number;
-      if (samples.length === 1) {
-        const timestampMs = samples[0]!.timestampMs;
-        if (timestampMs > endMs || timestampMs <= minMs) continue;
-        value = samples[0]!.value;
-      } else {
-        const sample = latestSampleInWindow(samples, endMs, minMs);
-        if (sample === null) continue;
-        value = sample.value;
-      }
-      if (count === 0) {
-        sum = value;
-        minimum = value;
-        maximum = value;
-        mean = value;
-        m2 = Number.isFinite(value) ? 0 : Number.NaN;
-        count = 1;
-        continue;
-      }
-      sum += value;
-      count += 1;
-      if (value < minimum) minimum = value;
-      if (value > maximum) maximum = value;
-      const delta = value - mean;
-      mean += delta / count;
-      m2 += delta * (value - mean);
+      const entry = this.#series[index]!;
+      const value = latestValue(entry.samples, endMs, minMs);
+      if (value === null) continue;
+      const labels = groupLabels(entry.labels, grouping);
+      const key = labelsKey(labels);
+      const bucket = buckets.get(key);
+      if (bucket === undefined) buckets.set(key, createBucket(labels, value));
+      else addToBucket(bucket, value);
     }
-    if (count === 0) return { kind: 'vector', samples: [] };
-    const pushable = op as PushableAggregation;
-    let aggregated: number;
-    switch (pushable) {
-      case 'count':
-        aggregated = count;
-        break;
-      case 'sum':
-        aggregated = sum;
-        break;
-      case 'avg':
-        aggregated = sum / count;
-        break;
-      case 'min':
-        aggregated = minimum;
-        break;
-      case 'max':
-        aggregated = maximum;
-        break;
-      case 'group':
-        aggregated = 1;
-        break;
-      case 'stddev':
-        aggregated = Math.sqrt(m2 / count);
-        break;
-      case 'stdvar':
-        aggregated = m2 / count;
-        break;
+    const samples: PromqlInstantSample[] = [];
+    for (const bucket of buckets.values()) {
+      samples.push({ labels: bucket.labels, value: aggregateValue(op, bucket) });
     }
-    const sample: PromqlInstantSample = { labels: {}, value: aggregated };
-    return { kind: 'vector', samples: [sample] };
+    return { kind: 'vector', samples: sortInstantSamples(samples) };
   }
 
   /** Series matching one selector, in canonical series order. */
   match(selector: PromqlSelectorExpr): readonly PromqlSeries[] {
-    const indices = this.#matchIndices(selector);
-    if (indices.length === this.#series.length) return this.#series;
-    return indices.map((index) => this.#series[index]!);
+    return this.#orderedSeries(this.#matchIndices(selector));
   }
 
   /**
@@ -311,12 +443,12 @@ export class MetricsIndex {
    * endpoints consistent with the unfiltered row path.
    */
   matchAny(selectors: readonly PromqlSelectorExpr[]): readonly PromqlSeries[] {
-    if (selectors.length === 0) return this.#series;
+    if (selectors.length === 0) return this.#sortedSeries();
     const chosen = new Set<number>();
     for (const selector of selectors) {
       for (const index of this.#matchIndices(selector)) chosen.add(index);
     }
-    return [...chosen].sort((left, right) => left - right).map((index) => this.#series[index]!);
+    return this.#orderedSeries([...chosen]);
   }
 
   /** Narrow an expression to the union of every selector it contains. */

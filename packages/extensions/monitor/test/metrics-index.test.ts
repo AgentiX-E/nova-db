@@ -115,11 +115,31 @@ test('query endpoints produce identical replies with and without an index', () =
     { endpoint: { kind: 'query' }, params: [['query', 'count(up)']] },
     { endpoint: { kind: 'query' }, params: [['query', 'sum(http_requests_total)']] },
     { endpoint: { kind: 'query' }, params: [['query', 'count({__name__=~".+"})']] },
+    { endpoint: { kind: 'query' }, params: [['query', 'count by (job) (up)']] },
+    { endpoint: { kind: 'query' }, params: [['query', 'sum without (job) (http_requests_total)']] },
     { endpoint: { kind: 'query' }, params: [['query', 'http_requests_total[1m]']] },
     {
       endpoint: { kind: 'query_range' },
       params: [
         ['query', 'sum(up)'],
+        ['start', '1700000000'],
+        ['end', '1700000020'],
+        ['step', '20'],
+      ],
+    },
+    {
+      endpoint: { kind: 'query_range' },
+      params: [
+        ['query', 'sum by (job) (http_requests_total)'],
+        ['start', '1700000000'],
+        ['end', '1700000020'],
+        ['step', '20'],
+      ],
+    },
+    {
+      endpoint: { kind: 'query_range' },
+      params: [
+        ['query', 'sum(up * 2)'],
         ['start', '1700000000'],
         ['end', '1700000020'],
         ['step', '20'],
@@ -199,6 +219,139 @@ test('monitor gateway query routes use the host index when available', () => {
   });
 });
 
+
+test('metrics index pushes grouped aggregations down with shared grouping semantics', () => {
+  const rows: readonly Row[] = [
+    ...ROWS,
+    {
+      name: 'up',
+      value: 5,
+      timestamp: '1700000020000000000',
+      attributes: { job: 'api', zone: 'a' },
+    },
+    { name: 'up', value: 'NaN', timestamp: '1700000020000000000', attributes: { job: 'db' } },
+    { name: 'up', value: 2, timestamp: '1600000000000000000', attributes: { job: 'stale' } },
+  ];
+  const index = MetricsIndex.fromRows(rows);
+  const rowsSeries = rowsToPromqlSeries(rows);
+  const evalTimeMs = 1_700_000_020_000;
+  const bounds = { startMs: 1_700_000_000_000, endMs: evalTimeMs };
+  for (const source of [
+    'count by (job) (up)',
+    'sum by (job) (up)',
+    'avg by (job) (http_requests_total)',
+    'min by (job) (up)',
+    'max by (job) (up)',
+    'group by (job) (up)',
+    'stddev by (job) (http_requests_total)',
+    'stdvar without (job) (up)',
+    'sum by (__name__) ({__name__=~".+"})',
+    'count by (missing) (up)',
+    'sum without (method) (http_requests_total)',
+    'count by (job) (up offset 20s)',
+    'sum by (job) (up @ 1700000000)',
+    'sum by (job) (up @ start())',
+  ]) {
+    assert.deepEqual(
+      index.query(exprOf(source), evalTimeMs, bounds),
+      evaluatePromql(exprOf(source), rowsSeries, evalTimeMs, bounds),
+      source,
+    );
+  }
+  const grouped = index.query(exprOf('sum by (job) (up)'), evalTimeMs, bounds);
+  assert.deepEqual(grouped, {
+    kind: 'vector',
+    samples: [
+      { labels: { job: 'api' }, value: 6 },
+      { labels: { job: 'db' }, value: Number.NaN },
+    ],
+  });
+});
+
+test('metrics index applies incremental inserts identically to a rebuild', () => {
+  const base = MetricsIndex.fromRows(ROWS);
+  const delta: readonly Row[] = [
+    { name: 'up', value: 4, timestamp: '1700000010000000000', attributes: { job: 'api' } },
+    {
+      name: 'up',
+      value: 8,
+      timestamp: '1700000020000000000',
+      attributes: { job: 'api', aaa: 'first', extra: true },
+    },
+    {
+      name: 'http_requests_total',
+      value: 20,
+      timestamp: '1700000010000000000',
+      attributes: { job: 'api', method: 'GET' },
+    },
+    {
+      name: 'http_requests_total',
+      value: 40,
+      timestamp: '1700000190000000000',
+      attributes: { job: 'api', method: 'GET' },
+    },
+    { name: 'new_metric', value: 1, timestamp: '1700000020000000000', attributes: { job: 'worker' } },
+    { name: 'malformed', value: 'nope', timestamp: '1700000000000000000', attributes: {} },
+  ];
+  base.insertRows(delta);
+  const rebuilt = MetricsIndex.fromRows([...ROWS, ...delta]);
+  assert.equal(base.seriesCount, rebuilt.seriesCount);
+  assert.equal(base.sampleCount, rebuilt.sampleCount);
+  assert.deepEqual(base.labelNames(), rebuilt.labelNames());
+  assert.deepEqual(base.labelValues('aaa'), ['first']);
+  assert.deepEqual(base.labelValues('job'), rebuilt.labelValues('job'));
+  assert.deepEqual(base.allSeries(), rebuilt.allSeries());
+  assert.deepEqual(base.allSeries(), base.allSeries());
+  const evalTimeMs = 1_700_000_020_000;
+  for (const source of [
+    'up',
+    'count(up)',
+    'sum by (job) (up)',
+    'http_requests_total',
+    'sum(http_requests_total)',
+    '{__name__=~".+"}',
+    'count({__name__=~".+"})',
+  ]) {
+    assert.deepEqual(
+      base.query(exprOf(source), evalTimeMs),
+      rebuilt.query(exprOf(source), evalTimeMs),
+      source,
+    );
+  }
+  const selectors = [exprOf('up{job="api"}'), exprOf('new_metric')].map((expr) => {
+    assert.equal(expr.kind, 'selector');
+    return expr as Extract<PromqlExpr, { kind: 'selector' }>;
+  });
+  assert.deepEqual(
+    base.matchAny(selectors).map((entry) => entry.labels),
+    rebuilt.matchAny(selectors).map((entry) => entry.labels),
+  );
+  const rows: readonly Row[] = [...ROWS, ...delta];
+  const endpointCases: ReadonlyArray<{
+    endpoint: PromqlEndpoint;
+    params: ReadonlyArray<readonly [string, string]>;
+  }> = [
+    { endpoint: { kind: 'query' }, params: [['query', 'sum by (job) (up)']] },
+    { endpoint: { kind: 'labels' }, params: [] },
+    { endpoint: { kind: 'label_values', name: 'aaa' }, params: [] },
+    { endpoint: { kind: 'series' }, params: [['match[]', '{__name__=~".+"}']] },
+  ];
+  for (const entry of endpointCases) {
+    const url = new URL('http://localhost/api/v1/query');
+    for (const [name, value] of entry.params) url.searchParams.append(name, value);
+    const fromRows = runPromqlEndpoint(entry.endpoint, url, undefined, () => rows, evalTimeMs);
+    const fromIndex = runPromqlEndpoint(
+      entry.endpoint,
+      url,
+      undefined,
+      () => [],
+      evalTimeMs,
+      () => base,
+    );
+    assert.deepEqual(fromIndex, fromRows, JSON.stringify(entry));
+  }
+  assert.deepEqual(MetricsIndex.fromRows([]).labelNames(), []);
+});
 
 test('metrics index pushes ungrouped aggregations down to postings and samples', () => {
   const index = MetricsIndex.fromRows(ROWS);
@@ -316,8 +469,8 @@ test('metrics index falls back to the shared evaluator for non-pushable expressi
   const evalTimeMs = 1_700_000_020_000;
   for (const source of [
     'up',
-    'count by (job) (up)',
-    'sum without (job) (http_requests_total)',
+    'count by (job) (up * 2)',
+    'quantile by (job) (0.5, up)',
     'sum(up * 2)',
     'topk(1, up)',
     'quantile(0.5, up)',

@@ -110,45 +110,63 @@ function attributeLabelValue(raw: unknown): string | null {
   return null;
 }
 
+/** Canonical identity and sample decoded from one `obs_metrics` row. */
+export interface PromqlRowEntry {
+  readonly key: string;
+  readonly labels: PromqlLabels;
+  readonly timestampMs: number;
+  readonly value: number;
+}
+
 /**
- * Convert `obs_metrics` rows (name, value, nanosecond timestamp, attributes)
- * into queryable series. Malformed rows are skipped instead of failing a query.
+ * Decode a single `obs_metrics` row (name, value, nanosecond timestamp,
+ * attributes) into its canonical series identity and sample. Malformed rows
+ * return null so row-based and incremental index paths agree exactly.
+ */
+export function promqlRowEntry(row: Readonly<Record<string, unknown>>): PromqlRowEntry | null {
+  const name = row['name'];
+  if (typeof name !== 'string' || name.length === 0) return null;
+  const value = sampleValue(row['value']);
+  if (value === null || value === undefined) return null;
+  const timestampMs = parseTimestampMs(row['timestamp']);
+  if (timestampMs === null) return null;
+  const pairs: Array<readonly [string, string]> = [['__name__', name]];
+  const attributes = row['attributes'];
+  if (typeof attributes === 'object' && attributes !== null && !Array.isArray(attributes)) {
+    for (const [key, raw] of Object.entries(attributes as Record<string, unknown>)) {
+      if (key === '__name__' || key.length === 0) continue;
+      const text = attributeLabelValue(raw);
+      if (text === null) continue;
+      pairs.push([key, text]);
+    }
+  }
+  pairs.sort(([left], [right]) => compareText(left, right));
+  const labels: Record<string, string> = {};
+  for (const [key, text] of pairs) labels[key] = text;
+  return { key: JSON.stringify(pairs), labels, timestampMs, value };
+}
+
+/**
+ * Convert `obs_metrics` rows into queryable series. Malformed rows are skipped
+ * instead of failing a query.
  */
 export function rowsToPromqlSeries(
   rows: readonly Readonly<Record<string, unknown>>[],
 ): readonly PromqlSeries[] {
-  const buckets = new Map<string, { key: string; labels: PromqlLabels; samples: PromqlSample[] }>();
+  const buckets = new Map<string, { labels: PromqlLabels; samples: PromqlSample[] }>();
   for (const row of rows) {
-    const name = row['name'];
-    if (typeof name !== 'string' || name.length === 0) continue;
-    const value = sampleValue(row['value']);
-    if (value === null || value === undefined) continue;
-    const timestampMs = parseTimestampMs(row['timestamp']);
-    if (timestampMs === null) continue;
-    const pairs: Array<readonly [string, string]> = [['__name__', name]];
-    const attributes = row['attributes'];
-    if (typeof attributes === 'object' && attributes !== null && !Array.isArray(attributes)) {
-      for (const [key, raw] of Object.entries(attributes as Record<string, unknown>)) {
-        if (key === '__name__' || key.length === 0) continue;
-        const text = attributeLabelValue(raw);
-        if (text === null) continue;
-        pairs.push([key, text]);
-      }
-    }
-    pairs.sort(([left], [right]) => compareText(left, right));
-    const labels: Record<string, string> = {};
-    for (const [key, text] of pairs) labels[key] = text;
-    const key = JSON.stringify(pairs);
-    let bucket = buckets.get(key);
+    const entry = promqlRowEntry(row);
+    if (entry === null) continue;
+    let bucket = buckets.get(entry.key);
     if (bucket === undefined) {
-      bucket = { key, labels, samples: [] };
-      buckets.set(key, bucket);
+      bucket = { labels: entry.labels, samples: [] };
+      buckets.set(entry.key, bucket);
     }
-    bucket.samples.push({ timestampMs, value });
+    bucket.samples.push({ timestampMs: entry.timestampMs, value: entry.value });
   }
-  const ordered = [...buckets.values()].sort((left, right) => compareText(left.key, right.key));
+  const ordered = [...buckets.entries()].sort(([left], [right]) => compareText(left, right));
   const out: PromqlSeries[] = [];
-  for (const bucket of ordered) {
+  for (const [, bucket] of ordered) {
     bucket.samples.sort((a, b) => a.timestampMs - b.timestampMs);
     out.push({ labels: bucket.labels, samples: bucket.samples });
   }
@@ -235,7 +253,8 @@ function evalSelectorTimestamps(
   return sortInstantSamples(samples);
 }
 
-function sortInstantSamples(samples: readonly PromqlInstantSample[]): readonly PromqlInstantSample[] {
+/** Sort instant vector samples by canonical label key, matching Prometheus output order. */
+export function sortInstantSamples(samples: readonly PromqlInstantSample[]): readonly PromqlInstantSample[] {
   return [...samples].sort((a, b) => compareText(labelsKey(a.labels), labelsKey(b.labels)));
 }
 
@@ -1295,7 +1314,8 @@ function evalCall(
   }
 }
 
-function groupLabels(labels: PromqlLabels, grouping: PromqlGrouping | null): PromqlLabels {
+/** Derive the grouping label set of one sample for an aggregation `by`/`without` clause. */
+export function groupLabels(labels: PromqlLabels, grouping: PromqlGrouping | null): PromqlLabels {
   if (grouping === null) return {};
   const out: Record<string, string> = {};
   if (grouping.mode === 'by') {

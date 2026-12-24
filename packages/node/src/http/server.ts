@@ -23,6 +23,7 @@ import {
   type JobListQuery,
   type OperationResult,
   type ScanQuery,
+  type TableChange,
 } from '../store/engine.ts';
 import { createPgServer, type PgServer } from '../pg/server.ts';
 import {
@@ -225,6 +226,12 @@ function idemContext(ctx: RequestContext): IdempotencyContext | undefined {
     key: ctx.idempotencyKey,
     digest: requestDigest(ctx.method, ctx.pathname, ctx.url.search, ctx.body),
   };
+}
+
+type InsertTableChange = Extract<TableChange, { kind: 'insert' }>;
+
+function isInsertOnly(changes: readonly TableChange[]): changes is readonly InsertTableChange[] {
+  return changes.every((change) => change.kind === 'insert');
 }
 
 function parseIfMatch(header: string | string[] | undefined): number | undefined {
@@ -718,6 +725,21 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       const cacheKey = `${tenant}\u0000${table}`;
       const cached = metricsIndexes.get(cacheKey);
       if (cached !== undefined && cached.revision === revision) return cached.index;
+      if (cached !== undefined) {
+        const changes = engine.tableChangesSince(table, tenant, cached.revision);
+        if (changes !== null && isInsertOnly(changes)) {
+          const rows: Record<string, unknown>[] = [];
+          for (const change of changes) {
+            const value = change.value;
+            if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+              rows.push(value as Record<string, unknown>);
+            }
+          }
+          cached.index.insertRows(rows);
+          cached.revision = revision;
+          return cached.index;
+        }
+      }
       const rows: Record<string, unknown>[] = [];
       for (const item of engine.readAll(table, tenant)) {
         const value = item.value;

@@ -78,6 +78,28 @@ const NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const FIELD_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const MAX_KEY_LENGTH = 1024;
 const BILLING_MODES: readonly string[] = ['PROVISIONED', 'PAY_PER_REQUEST'];
+
+/** Maximum number of per-table change records retained for derived cache catch-up. */
+export const TABLE_CHANGE_LOG_LIMIT = 4096;
+
+/**
+ * One per-table change between consecutive revisions. A row inserted into a
+ * previously absent key reports its value so derived indexes can append it;
+ * every other mutation only reports that the table must be re-read.
+ */
+export type TableChange =
+  | {
+      readonly revision: number;
+      readonly kind: 'insert';
+      readonly key: ItemKey;
+      readonly value: JsonValue;
+    }
+  | { readonly revision: number; readonly kind: 'invalidate' };
+
+interface TableChangeLog {
+  base: number;
+  readonly entries: TableChange[];
+}
 const CONSISTENCY_LEVELS: readonly string[] = ['EVENTUAL', 'STRONG', 'READ_YOUR_WRITES'];
 const JOB_KINDS: readonly JobKind[] = [
   'CREATE_TABLE',
@@ -583,6 +605,7 @@ export class Engine {
   readonly #limits: EngineLimits;
   readonly #tables = new Map<string, TableState>();
   readonly #tableRevisions = new Map<string, number>();
+  readonly #tableChanges = new Map<string, TableChangeLog>();
   readonly #views = new Map<string, StoredView>();
   readonly #jobs = new Map<string, JobRecord>();
   readonly #tenants = new Map<string, TenantCell>();
@@ -2432,9 +2455,54 @@ export class Engine {
     return this.#tableRevisions.get(tenantKey(tenant, tableName)) ?? 0;
   }
 
-  #bumpTableRevision(tenant: string, tableName: string): void {
+  /**
+   * Replayable change list for one table after `sinceRevision`. Returns null
+   * when the caller must rebuild (revision is ahead, or the bounded log no
+   * longer covers the requested point); an empty list means up to date.
+   */
+  tableChangesSince(
+    tableName: string,
+    tenant = 'default',
+    sinceRevision = 0,
+  ): readonly TableChange[] | null {
+    const current = this.tableRevision(tableName, tenant);
+    if (sinceRevision === current) return [];
+    if (sinceRevision < 0 || sinceRevision > current) return null;
+    const log = this.#tableChanges.get(tenantKey(tenant, tableName));
+    if (log === undefined || sinceRevision < log.base) return null;
+    return log.entries.slice(sinceRevision - log.base);
+  }
+
+  #bumpTableRevision(tenant: string, tableName: string): number {
     const key = tenantKey(tenant, tableName);
-    this.#tableRevisions.set(key, (this.#tableRevisions.get(key) ?? 0) + 1);
+    const revision = (this.#tableRevisions.get(key) ?? 0) + 1;
+    this.#tableRevisions.set(key, revision);
+    return revision;
+  }
+
+  #logTableChange(
+    tenant: string,
+    tableName: string,
+    change:
+      | { readonly kind: 'insert'; readonly key: ItemKey; readonly value: JsonValue }
+      | { readonly kind: 'invalidate' },
+    revision: number,
+  ): void {
+    const key = tenantKey(tenant, tableName);
+    let log = this.#tableChanges.get(key);
+    if (log === undefined) {
+      log = { base: revision - 1, entries: [] };
+      this.#tableChanges.set(key, log);
+    }
+    log.entries.push(
+      change.kind === 'insert'
+        ? { revision, kind: 'insert', key: change.key, value: change.value }
+        : { revision, kind: 'invalidate' },
+    );
+    if (log.entries.length > TABLE_CHANGE_LOG_LIMIT) {
+      const dropped = log.entries.shift()!;
+      log.base = dropped.revision;
+    }
   }
 
   scan(tableName: string, query: ScanQuery = {}, tenant = 'default'): ScanOutcome {
@@ -3142,7 +3210,12 @@ export class Engine {
           definition: mutation.table,
           entries: new Map(),
         });
-        this.#bumpTableRevision(mutation.tenant, mutation.table.name);
+        this.#logTableChange(
+          mutation.tenant,
+          mutation.table.name,
+          { kind: 'invalidate' },
+          this.#bumpTableRevision(mutation.tenant, mutation.table.name),
+        );
         break;
       }
       case 'PUT_ITEM': {
@@ -3162,7 +3235,14 @@ export class Engine {
           previous === null ? 1 : 0,
           nextBytes - previousBytes,
         );
-        this.#bumpTableRevision(mutation.tenant, mutation.table);
+        this.#logTableChange(
+          mutation.tenant,
+          mutation.table,
+          previous === null
+            ? { kind: 'insert', key: mutation.key, value: mutation.value }
+            : { kind: 'invalidate' },
+          this.#bumpTableRevision(mutation.tenant, mutation.table),
+        );
         break;
       }
       case 'DELETE_ITEM': {
@@ -3178,7 +3258,12 @@ export class Engine {
           version: mutation.version,
           lsn,
         });
-        this.#bumpTableRevision(mutation.tenant, mutation.table);
+        this.#logTableChange(
+          mutation.tenant,
+          mutation.table,
+          { kind: 'invalidate' },
+          this.#bumpTableRevision(mutation.tenant, mutation.table),
+        );
         break;
       }
       case 'UPDATE_TABLE': {
@@ -3186,7 +3271,12 @@ export class Engine {
         const state = this.#tables.get(key);
         if (state === undefined) throw new Error(`WAL update references unknown table ${mutation.table.name}`);
         this.#tables.set(key, { tenant: state.tenant, definition: mutation.table, entries: state.entries });
-        this.#bumpTableRevision(mutation.tenant, mutation.table.name);
+        this.#logTableChange(
+          mutation.tenant,
+          mutation.table.name,
+          { kind: 'invalidate' },
+          this.#bumpTableRevision(mutation.tenant, mutation.table.name),
+        );
         break;
       }
       case 'PUT_VIEW': {
