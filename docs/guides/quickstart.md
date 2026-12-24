@@ -377,7 +377,7 @@ SPARQL supports BGP, `OPTIONAL`, `UNION`, `FILTER`, `BIND` with arithmetic, comp
 logical and SPARQL value functions (`STR`, `LANG`, `DATATYPE`, `STRLEN`, `UCASE`, `LCASE`,
 `CONCAT`, `IF`, `COALESCE`, `ISIRI`, `ISLITERAL`, `BOUND`, `REGEX`, `STRDT`, `STRLANG`,
 `STRSTARTS`, `STRENDS`, `CONTAINS`, `STRBEFORE`, `STRAFTER`, `SUBSTR`, `REPLACE`,
-`ENCODE_FOR_URI`, `LANGMATCHES`, `SAMETERM`, `ISNUMERIC`, `ABS`, `CEIL`, `FLOOR`, `ROUND`),
+`ENCODE_FOR_URI`, `LANGMATCHES`, `SAMETERM`, `ISNUMERIC`, `ABS`, `CEIL`, `FLOOR`, `ROUND`, `MD5`, `SHA1`, `SHA256`, `SHA384`, `SHA512`, `YEAR`, `MONTH`, `DAY`, `HOURS`, `MINUTES`, `SECONDS`, `TIMEZONE`, `TZ`, `NOW`, `RAND`, `UUID`, `STRUUID`, `IRI`, `URI`),
 inline `VALUES` data blocks (single and multi-variable, `UNDEF`), trailing `VALUES` clauses,
 `MINUS`, aggregates `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`GROUP_CONCAT`/`SAMPLE` with `DISTINCT`
 and typed value-expression arguments, expression projections `(expr AS ?v)`, `GROUP BY` variables and expressions,

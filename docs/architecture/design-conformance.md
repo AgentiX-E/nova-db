@@ -3678,6 +3678,60 @@ document faces over committed ontology records, with an `ontology` startup block
   matrices and selector-bearing scalar operands still fall back to the shared evaluator.
   Workloads and workflow inputs are unchanged. On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M13 `monitor-benchmarks` workflow is green: 1.34M-series ingest 24.732 s (54,180.3 samples/s, 1,340 requests, p50 13.459 ms, p95 15.878 ms, p99 33.713 ms, max 109.586 ms) with the count query p50 166.837 ms (p95 169.682 ms, result `1340000`), and TSBS cpu-only with 4 workers ingested 14.545 s (24,749.88 samples/s) with the query p50 1.861 ms (p95 2.683 ms) returning `1000`. The benchmark server keeps the in-memory metrics index warm and never restarts, so these unchanged workloads do not exercise the new columnar table; compared with the D-M12 run (ingest 28.339 s, count p50 107.486 ms, TSBS 11.100 s / 1.306 ms), ingest was faster while both queries slowed, which points to runner allocation variance rather than a query-path regression (D-M13 only adds an optional columnar load on cold cache and leaves the warm index path unchanged), and no SOTA claim is made.
 
+## D-N6m corrections (pinned W3C SPARQL 1.1 conformance gate and semantics fixes)
+
+- **Objective.** Turn the ad-hoc W3C SPARQL 1.1 reading into a repository-owned,
+  pinned-revision gate and fix every parser and evaluator defect it exposes. The suite is
+  checked out at `w3c/rdf-tests` revision `dfc065739624865bf58f1aa608bfdbc8b0850345`; the
+  local entry is `pnpm run verify:sparql` (`scripts/verify-sparql-conformance.mjs`) and the
+  CI job `sparql-conformance` checks the same revision into `.rdf-tests-src`.
+- **Harness.** The script walks `sparql/sparql11/**/manifest.ttl`, loads `.ttl`/`.nt` data
+  through `parseTurtle`/`parseNTriples`, evaluates queries with `evaluateSparql`, compares
+  `.srx`/`.srj` SELECT/ASK results by term-exact multiset and compares CONSTRUCT `.ttl`
+  results as triple multisets. It prints separate positive-syntax, negative-syntax and
+  query-evaluation counts plus an `UNSUPPORTED BY REASON` breakdown; parse errors and
+  mismatches are failures, never silently counted as unsupported.
+- **Syntax and parser additions.** Single-, double- and triple-quoted strings with
+  `\b`/`\t`/`\n`/`\r`/`\f`/`\"`/`\'`/`\\` and `\uXXXX`/`\UXXXXXXXX` escapes
+  (surrogate and out-of-range code points rejected); blank-node labels, `[...]` property
+  lists and `(...)` RDF collections in query patterns; `GRAPH [SILENT]` patterns and
+  `FROM`/`FROM NAMED` dataset clauses parsed and then refused by name with
+  `E_SEMANTIC_UNSUPPORTED` (`NAMED_GRAPH`/`DATASET_CLAUSE`); zero-variable `VALUES () { () }`;
+  empty `IN ()`/`NOT IN ()`; extension-function calls parsed and then refused by name with
+  `EXTENSION_FUNCTION`; subqueries required to start a group; unique projection aliases
+  that do not collide with variables in scope; `GROUP BY` validation that accounts for
+  trailing `VALUES` variables.
+- **Evaluator semantics fixes (real product bugs).** Plain literals and `xsd:string`
+  compare equal in `termEquals`; trailing `VALUES` in aggregate queries joins per group
+  after grouping instead of before grouping; `AVG` over an empty group returns
+  `xsd:integer` `0`; `CONCAT` rejects non-string arguments instead of stringifying them;
+  `ENCODE_FOR_URI` accepts language-tagged string literals. New built-ins: `MD5`, `SHA1`,
+  `SHA256`, `SHA384`, `SHA512`, `YEAR`, `MONTH`, `DAY`, `HOURS`, `MINUTES`, `SECONDS`,
+  `TIMEZONE`, `TZ`, `NOW`, `RAND`, `UUID`, `STRUUID`, `IRI`/`URI`, plus zero-argument
+  `CONCAT()`/`COALESCE()`, multiple `HAVING` constraints, trailing `VALUES` on `ASK` and
+  `CONSTRUCT`, and `CONSTRUCT` `GROUP BY`/`HAVING`/trailing `VALUES` modifiers.
+- **Algebra coverage.** `SPARQL_ALGEBRA_COVERAGE` grows from 26 to 28 entries with
+  `DATASET` and `GRAPH`; both parse and fail with named refusals at evaluation time.
+- **Readings.** Positive syntax 68/68, negative syntax 41/41, query evaluation 201/201 with
+  zero mismatches. 114 query-evaluation cases are classified unsupported by reason:
+  70 entailment-regime, 14 named-graph data, 8 Turtle blank-node data, 7 extension
+  functions (including six XSD casts), 6 SERVICE allowlist, 3 TriG data, 3 TSV result
+  format, 2 blank-node results, 1 RDF-collection result.
+- **Tests and gate evidence.** `packages/node/test/sparql-conformance.test.ts` adds 8 real
+  tests for string escapes, blank-node/collection patterns, subquery and alias scoping,
+  `GRAPH`/`FROM`/extension-function refusals, hash/date-time/UUID/IRI built-ins, zero-arg
+  functions, multiple `HAVING`, `ASK`/`CONSTRUCT` trailing `VALUES` and `CONSTRUCT`
+  grouping. Full `pnpm run verify`: 926 real tests (925 pass, one `psql` skip, 0 fail),
+  139/139 source files at or above 95 percent in all four dimensions (114 at 100 percent),
+  `sparql.ts` 99.76 percent lines/statements, 100 percent functions, 98.14 percent
+  branches, lint clean across 306 modules, layout gate 11/0, docs gate passing.
+- **Honest remaining.** Named graph storage (`FROM`/`GRAPH` evaluation, TriG), the Turtle
+  blank-node data model (still refused with `RDF_BLANK_NODE`; 8 query-evaluation
+  fixtures and 2 blank-node results are skipped), XSD casts and extension functions, configured `SERVICE` federation,
+  entailment-regime manifests, and the harness's TSV/blank-node-identity/RDF-collection
+  result comparison limits remain outside the pinned gate's passing profile; every skipped
+  case is listed by reason.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
