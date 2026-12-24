@@ -251,6 +251,7 @@ test('metrics index pushes grouped aggregations down with shared grouping semant
     'count by (job) (up offset 20s)',
     'sum by (job) (up @ 1700000000)',
     'sum by (job) (up @ start())',
+    'sum by (job) (http_requests_total @ 1600000000)',
   ]) {
     assert.deepEqual(
       index.query(exprOf(source), evalTimeMs, bounds),

@@ -401,14 +401,51 @@ export class MetricsIndex {
     const minMs = endMs - PROMQL_LOOKBACK_MS;
     const indices = this.#matchIndices(selector);
     if (grouping === null) {
-      let bucket: AggregateBucket | null = null;
+      let count = 0;
+      let sum = 0;
+      let minimum = 0;
+      let maximum = 0;
+      let mean = 0;
+      let m2 = 0;
       for (const index of indices) {
-        const value = latestValue(this.#series[index]!.samples, endMs, minMs);
-        if (value === null) continue;
-        if (bucket === null) bucket = createBucket({}, value);
-        else addToBucket(bucket, value);
+        const samples = this.#series[index]!.samples;
+        let value: number;
+        if (samples.length === 1) {
+          const sample = samples[0]!;
+          if (sample.timestampMs > endMs || sample.timestampMs <= minMs) continue;
+          value = sample.value;
+        } else {
+          const sample = latestSampleInWindow(samples, endMs, minMs);
+          if (sample === null) continue;
+          value = sample.value;
+        }
+        if (count === 0) {
+          sum = value;
+          minimum = value;
+          maximum = value;
+          mean = value;
+          m2 = Number.isFinite(value) ? 0 : Number.NaN;
+          count = 1;
+          continue;
+        }
+        sum += value;
+        count += 1;
+        if (value < minimum) minimum = value;
+        if (value > maximum) maximum = value;
+        const delta = value - mean;
+        mean += delta / count;
+        m2 += delta * (value - mean);
       }
-      if (bucket === null) return { kind: 'vector', samples: [] };
+      if (count === 0) return { kind: 'vector', samples: [] };
+      const bucket: AggregateBucket = {
+        labels: {},
+        sum,
+        count,
+        minimum,
+        maximum,
+        mean,
+        m2,
+      };
       return {
         kind: 'vector',
         samples: [{ labels: bucket.labels, value: aggregateValue(op, bucket) }],
