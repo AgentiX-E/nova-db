@@ -164,10 +164,15 @@ Numbers from different tiers are never combined into a single figure without a l
   `series` and `shard`, measures per-request p50/p95/p99, then runs a warm-up plus the
   configured query iterations of `count({__name__="hc_metric"})` and fails unless the result
   equals the ingested series count.
-- **Evidence tier and boundaries.** Local container readings (8 GB / 5 vCPU) are Tier B:
-  1.34M-series ingest 32.945 s (40,673.87 samples/s, p99 26.631 ms) and an 11.731 s
-  full-table count query; TSBS scale 100 / one hour ingest 11.479 s (31,360.22 samples/s).
-  GitHub-hosted runner artifacts are the Tier A CI baseline. These runs use `fsync: false`,
+- **Evidence tier and boundaries.** The `monitor-benchmarks` workflow is green on the
+  GitHub-hosted runner (16 GB / 4 vCPU), which is the Tier A CI baseline: TSBS cpu-only
+  scale 100 / one hour ingest 14.43 s (24,947.3 samples/s) with the count query p50
+  2,269.149 ms returning `1000`; 1.34M-series ingest 29.221 s (45,856.81 samples/s, 1,340
+  requests, p50 16.103 ms, p95 19.36 ms, p99 38.273 ms, max 228.748 ms) with the count
+  query p50 10,111.858 ms returning `1340000`. Local container readings (8 GB / 5 vCPU)
+  are Tier B: 1.34M-series ingest 32.945 s (40,673.87 samples/s, p99 26.631 ms) and an
+  11.731 s full-table count query; TSBS scale 100 / one hour ingest 11.479 s (31,360.22
+  samples/s). These runs use `fsync: false`,
   the default query iteration count rather than the release-protocol 30-iteration warm-up,
   and a whole-table PromQL scan with no inverted index; they are not a SOTA claim and do not
   substitute for the target-topology measurements required by G6.

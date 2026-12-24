@@ -3037,7 +3037,11 @@ document faces over committed ontology records, with an `ontology` startup block
   26.631 ms, max 217.721 ms) and the `count({__name__="hc_metric"})` query returned
   `1340000` in 11.731 s; TSBS cpu-only scale 100 / one hour loaded 360,000 samples in
   11.479 s (31,360.22 samples/s) and `count({__name__=~".+"})` returned `1000` with p50
-  2,173.527 ms. Full verify after the change: 852 real tests (851 pass, one `psql` skip),
+  2,173.527 ms. The `monitor-benchmarks` workflow is green on the GitHub-hosted runner
+  (16 GB / 4 vCPU, Tier A): TSBS cpu-only ingest 14.43 s (24,947.3 samples/s) with the
+  count query p50 2,269.149 ms returning `1000`; 1.34M-series ingest 29.221 s (45,856.81
+  samples/s, 1,340 requests, p50 16.103 ms, p95 19.36 ms, p99 38.273 ms, max 228.748 ms)
+  with the count query p50 10,111.858 ms returning `1340000`. Full verify after the change: 852 real tests (851 pass, one `psql` skip),
   134/134 source files at or above 95 percent in all four coverage dimensions with 109 at
   100 percent, lint clean across 292 modules, layout gate 11 documented packages with 0
   deviations, documentation gate passing; cost CNY 0.
@@ -3046,9 +3050,10 @@ document faces over committed ontology records, with an `ontology` startup block
   receive `400`. The PromQL query path still scans the whole `obs_metrics` table with no
   inverted index; the 11.731 s count over 1.34M rows is far slower than Prometheus,
   VictoriaMetrics or OpenObserve. Local container readings are Tier B evidence and are not a
-  SOTA claim; CI runner artifacts are the Tier A baseline. The workflow does not yet run a
-  larger TSBS scale by default, and query latency uses the configured iteration count rather
-  than the release-protocol 30-iteration warm-up.
+  SOTA claim; CI runner artifacts are the Tier A baseline, and both runner and local numbers
+  remain far behind the public SOTA baselines. The workflow does not yet run a larger TSBS
+  scale by default, and query latency uses the configured iteration count rather than the
+  release-protocol 30-iteration warm-up.
 
 ## Rules for future iterations
 

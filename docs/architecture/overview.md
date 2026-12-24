@@ -792,8 +792,11 @@ node HTTP composition root only when their capability switch is enabled:
   `monitor-benchmarks` workflow runs `tsbs-cpu-only` (pinned TSBS `e0bac4d8`, Go 1.21.x,
   cpu-only Prometheus format, default scale 100 / one hour / 10-second interval) and
   `high-cardinality` (1.34M series) jobs against real `novadb` processes started through
-  `--config`, uploads JSON artifacts and records local reference readings of 40,673.87
-  samples/s ingest (p99 26.631 ms) and an 11.731 s full-table count query. Repeated mTLS
+  `--config`, uploads JSON artifacts, and is green on the GitHub-hosted runner with Tier A
+  readings of 24,947.3 samples/s for TSBS cpu-only and 45,856.81 samples/s (p99 38.273 ms)
+  for 1.34M series, plus 10,111.858 ms p50 for the 1.34M-row count query; local Tier B
+  reference readings are 40,673.87 samples/s ingest (p99 26.631 ms) and an 11.731 s
+  full-table count query. Repeated mTLS
   cluster runs exposed an upstream Raft liveness bug (a timed-out candidate skipped
   pre-vote and could block election with a stale log, tracked in AgentiX-E/db-stack#27);
   `packages/cluster/src/raft.ts` installs `installCandidatePreVoteGuard` after
