@@ -462,3 +462,36 @@ test('label functions compose with aggregates, range functions and subqueries', 
     { atSeconds: 20 },
   );
 });
+
+test('parenthesized set operators parse and evaluate inside binary expressions', () => {
+  expectVector(
+    'sum((up or probe_success) * 2)',
+    [{ labels: {}, value: 2 }],
+    { atSeconds: 20 },
+  );
+  expectVector(
+    'sum((up and probe_success) + up)',
+    [{ labels: {}, value: 2 }],
+    { atSeconds: 20 },
+  );
+  expectVector(
+    'sum((up unless probe_success) or probe_success)',
+    [{ labels: {}, value: 3 }],
+    { atSeconds: 20 },
+  );
+  expectVector(
+    'sum(probe_success or (up and probe_success))',
+    [{ labels: {}, value: 3 }],
+    { atSeconds: 20 },
+  );
+  expectVector(
+    'sum(((up or on(job) probe_success)) * 2)',
+    [{ labels: {}, value: 2 }],
+    { atSeconds: 20 },
+  );
+  expectVector(
+    'count((up or probe_success) > bool 1)',
+    [{ labels: {}, value: 2 }],
+    { atSeconds: 20 },
+  );
+});

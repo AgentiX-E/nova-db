@@ -25,6 +25,7 @@ import {
   type PromqlSelectorExpr,
   type PromqlSetExpr,
   type PromqlSetMatching,
+  type PromqlSetOp,
   type PromqlSubqueryExpr,
   type PromqlUnaryExpr,
   type PromqlVectorMatching,
@@ -538,6 +539,38 @@ function evalBinary(
   return { kind: 'scalar', value: applyScalarComparison(expr.op, lhs.value, rhs.value, expr.bool) };
 }
 
+/**
+ * Apply a set operator (`and`/`or`/`unless`) to two instant vectors with the
+ * shared matching signatures and output ordering. Exported so the metrics
+ * index evaluates pushed-down set expressions with identical membership rules.
+ */
+export function applyVectorSet(
+  op: PromqlSetOp,
+  lhsSamples: readonly PromqlInstantSample[],
+  rhsSamples: readonly PromqlInstantSample[],
+  matchingDirective: PromqlSetMatching | null,
+): readonly PromqlInstantSample[] {
+  const matching = matchingSpec(matchingDirective);
+  const signatureOf = (sample: PromqlInstantSample): string => signatureFor(sample.labels, matching);
+  const rightSignatures = new Set(rhsSamples.map(signatureOf));
+  if (op === 'and') {
+    return sortInstantSamples(
+      lhsSamples.filter((sample) => rightSignatures.has(signatureOf(sample))),
+    );
+  }
+  if (op === 'unless') {
+    return sortInstantSamples(
+      lhsSamples.filter((sample) => !rightSignatures.has(signatureOf(sample))),
+    );
+  }
+  const leftSignatures = new Set(lhsSamples.map(signatureOf));
+  const merged = [...lhsSamples];
+  for (const sample of rhsSamples) {
+    if (!leftSignatures.has(signatureOf(sample))) merged.push(sample);
+  }
+  return sortInstantSamples(merged);
+}
+
 function evalSet(
   expr: PromqlSetExpr,
   series: readonly PromqlSeries[],
@@ -549,27 +582,10 @@ function evalSet(
   if (lhs.kind !== 'vector' || rhs.kind !== 'vector') {
     throw badPromql(`set operator "${expr.op}" requires instant vector operands`);
   }
-  const matching = matchingSpec(expr.matching);
-  const signatureOf = (sample: PromqlInstantSample): string => signatureFor(sample.labels, matching);
-  const rightSignatures = new Set(rhs.samples.map(signatureOf));
-  if (expr.op === 'and') {
-    return {
-      kind: 'vector',
-      samples: sortInstantSamples(lhs.samples.filter((sample) => rightSignatures.has(signatureOf(sample)))),
-    };
-  }
-  if (expr.op === 'unless') {
-    return {
-      kind: 'vector',
-      samples: sortInstantSamples(lhs.samples.filter((sample) => !rightSignatures.has(signatureOf(sample)))),
-    };
-  }
-  const leftSignatures = new Set(lhs.samples.map(signatureOf));
-  const merged = [...lhs.samples];
-  for (const sample of rhs.samples) {
-    if (!leftSignatures.has(signatureOf(sample))) merged.push(sample);
-  }
-  return { kind: 'vector', samples: sortInstantSamples(merged) };
+  return {
+    kind: 'vector',
+    samples: applyVectorSet(expr.op, lhs.samples, rhs.samples, expr.matching),
+  };
 }
 
 function evalSubquery(
@@ -644,7 +660,9 @@ function requireMatrixValue(
   return value;
 }
 
-function finishLabelFunction(samples: readonly PromqlInstantSample[]): PromqlValue {
+function checkLabelFunction(
+  samples: readonly PromqlInstantSample[],
+): readonly PromqlInstantSample[] {
   const seen = new Set<string>();
   for (const sample of samples) {
     const key = labelsKey(sample.labels);
@@ -653,7 +671,7 @@ function finishLabelFunction(samples: readonly PromqlInstantSample[]): PromqlVal
     }
     seen.add(key);
   }
-  return { kind: 'vector', samples: sortInstantSamples(samples) };
+  return sortInstantSamples(samples);
 }
 
 function isReplacementNameChar(ch: string): boolean {
@@ -712,16 +730,15 @@ function expandLabelReplacement(replacement: string, match: RegExpExecArray): st
   return out;
 }
 
-function evalLabelReplace(
+/**
+ * Apply `label_replace` to an instant vector with the shared duplicate-label
+ * check and ordering. Exported so the metrics index evaluates pushed-down
+ * label rewrites identically to the shared evaluator.
+ */
+export function applyLabelReplace(
   expr: PromqlLabelReplaceExpr,
-  series: readonly PromqlSeries[],
-  evalTimeMs: number,
-  bounds: PromqlQueryBounds,
-): PromqlValue {
-  const samples = requireVectorValue(
-    evaluateExpr(expr.metric, series, evalTimeMs, bounds),
-    'label_replace',
-  );
+  samples: readonly PromqlInstantSample[],
+): readonly PromqlInstantSample[] {
   const out: PromqlInstantSample[] = [];
   for (const sample of samples) {
     const raw = sample.labels[expr.src] ?? '';
@@ -736,19 +753,18 @@ function evalLabelReplace(
     else delete labels[expr.dst];
     out.push({ labels: sortLabels(labels), value: sample.value });
   }
-  return finishLabelFunction(out);
+  return checkLabelFunction(out);
 }
 
-function evalLabelJoin(
+/**
+ * Apply `label_join` to an instant vector with the shared duplicate-label
+ * check and ordering. Exported so the metrics index evaluates pushed-down
+ * label rewrites identically to the shared evaluator.
+ */
+export function applyLabelJoin(
   expr: PromqlLabelJoinExpr,
-  series: readonly PromqlSeries[],
-  evalTimeMs: number,
-  bounds: PromqlQueryBounds,
-): PromqlValue {
-  const samples = requireVectorValue(
-    evaluateExpr(expr.metric, series, evalTimeMs, bounds),
-    'label_join',
-  );
+  samples: readonly PromqlInstantSample[],
+): readonly PromqlInstantSample[] {
   const out: PromqlInstantSample[] = [];
   for (const sample of samples) {
     let joined = '';
@@ -761,7 +777,33 @@ function evalLabelJoin(
     else delete labels[expr.dst];
     out.push({ labels: sortLabels(labels), value: sample.value });
   }
-  return finishLabelFunction(out);
+  return checkLabelFunction(out);
+}
+
+function evalLabelReplace(
+  expr: PromqlLabelReplaceExpr,
+  series: readonly PromqlSeries[],
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): PromqlValue {
+  const samples = requireVectorValue(
+    evaluateExpr(expr.metric, series, evalTimeMs, bounds),
+    'label_replace',
+  );
+  return { kind: 'vector', samples: applyLabelReplace(expr, samples) };
+}
+
+function evalLabelJoin(
+  expr: PromqlLabelJoinExpr,
+  series: readonly PromqlSeries[],
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): PromqlValue {
+  const samples = requireVectorValue(
+    evaluateExpr(expr.metric, series, evalTimeMs, bounds),
+    'label_join',
+  );
+  return { kind: 'vector', samples: applyLabelJoin(expr, samples) };
 }
 
 function extrapolatedRate(

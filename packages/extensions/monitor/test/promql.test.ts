@@ -594,3 +594,15 @@ test('constant catalogues expose the closed function set and range limit', () =>
   assert.equal(PROMQL_FUNCTIONS.length, 63);
   assert.equal(PROMQL_MAX_RANGE_POINTS, 11_000);
 });
+
+test('row decoding skips stale markers and non-finite numeric values', () => {
+  const series = rowsToPromqlSeries([
+    { name: 'm', value: 'StaleNaN', timestamp: '1700000010000000000' },
+    { name: 'm', value: Number.NaN, timestamp: '1700000010000000000' },
+    { name: 'm', value: Number.POSITIVE_INFINITY, timestamp: '1700000010000000000' },
+    { name: 'm', value: null, timestamp: '1700000010000000000' },
+    { name: 'm', value: 3, timestamp: '1700000010000000000' },
+  ]);
+  assert.equal(series.length, 1);
+  assert.deepEqual(series[0]!.samples, [{ timestampMs: 1_700_000_010_000, value: 3 }]);
+});

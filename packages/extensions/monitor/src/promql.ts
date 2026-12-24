@@ -904,7 +904,7 @@ class Parser {
     }
     if (token.kind === 'op' && token.text === '(') {
       this.#next();
-      const inner = this.#parseComparison();
+      const inner = this.#parseOr();
       this.#expectOp(')');
       return inner;
     }

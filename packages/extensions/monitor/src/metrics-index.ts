@@ -11,12 +11,18 @@ import {
   type PromqlDateFunction,
   type PromqlExpr,
   type PromqlGrouping,
+  type PromqlLabelJoinExpr,
+  type PromqlLabelReplaceExpr,
   type PromqlMatcher,
   type PromqlMathFunction,
   type PromqlSelectorExpr,
+  type PromqlSetExpr,
 } from './promql.ts';
 import {
   applyArithmetic,
+  applyLabelJoin,
+  applyLabelReplace,
+  applyVectorSet,
   applyVectorVector,
   compareText,
   compareValues,
@@ -106,7 +112,8 @@ interface PushdownSource {
 /**
  * Compiled vector expression. A single-selector chain stays a `series` plan;
  * vector-vector operations become `binary` nodes evaluated through the shared
- * matching function; scalar wrappers become `map` nodes.
+ * matching function; set operators become `set` nodes; scalar wrappers become
+ * `map` nodes; label rewrites and value sorts keep their own node kinds.
  */
 type PushdownPlan =
   | { readonly kind: 'series'; readonly source: PushdownSource }
@@ -116,6 +123,18 @@ type PushdownPlan =
       readonly lhs: PushdownPlan;
       readonly rhs: PushdownPlan;
     }
+  | {
+      readonly kind: 'set';
+      readonly expr: PromqlSetExpr;
+      readonly lhs: PushdownPlan;
+      readonly rhs: PushdownPlan;
+    }
+  | {
+      readonly kind: 'label';
+      readonly input: PushdownPlan;
+      readonly apply: (samples: readonly PromqlInstantSample[]) => readonly PromqlInstantSample[];
+    }
+  | { readonly kind: 'sort'; readonly input: PushdownPlan; readonly descending: boolean }
   | {
       readonly kind: 'map';
       readonly input: PushdownPlan;
@@ -397,6 +416,32 @@ function compileBinaryPlan(
   return null;
 }
 
+function compileSetPlan(
+  expr: PromqlSetExpr,
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): PushdownPlan | null {
+  const lhs = compilePlan(expr.lhs, evalTimeMs, bounds);
+  if (lhs === null) return null;
+  const rhs = compilePlan(expr.rhs, evalTimeMs, bounds);
+  if (rhs === null) return null;
+  return { kind: 'set', expr, lhs, rhs };
+}
+
+function compileLabelPlan(
+  expr: PromqlLabelReplaceExpr | PromqlLabelJoinExpr,
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): PushdownPlan | null {
+  const input = compilePlan(expr.metric, evalTimeMs, bounds);
+  if (input === null) return null;
+  const apply =
+    expr.kind === 'label_replace'
+      ? (samples: readonly PromqlInstantSample[]) => applyLabelReplace(expr, samples)
+      : (samples: readonly PromqlInstantSample[]) => applyLabelJoin(expr, samples);
+  return { kind: 'label', input, apply };
+}
+
 function compileCallPlan(
   expr: PromqlCallExpr,
   evalTimeMs: number,
@@ -404,6 +449,12 @@ function compileCallPlan(
 ): PushdownPlan | null {
   const func = expr.func;
   const args = expr.args;
+  if (func === 'sort' || func === 'sort_desc') {
+    if (args.length !== 1) return null;
+    const input = compilePlan(args[0]!, evalTimeMs, bounds);
+    if (input === null) return null;
+    return { kind: 'sort', input, descending: func === 'sort_desc' };
+  }
   if (func === 'timestamp') {
     if (args.length !== 1) return null;
     const input = compilePlan(args[0]!, evalTimeMs, bounds);
@@ -478,8 +529,13 @@ function compilePlan(
     }
     case 'binary':
       return compileBinaryPlan(expr, evalTimeMs, bounds);
+    case 'set':
+      return compileSetPlan(expr, evalTimeMs, bounds);
     case 'call':
       return compileCallPlan(expr, evalTimeMs, bounds);
+    case 'label_replace':
+    case 'label_join':
+      return compileLabelPlan(expr, evalTimeMs, bounds);
     default:
       return null;
   }
@@ -1156,6 +1212,15 @@ export class MetricsIndex {
         const rhs = this.#evaluatePlan(plan.rhs, evalTimeMs, bounds);
         return applyVectorVector(plan.expr.op, lhs, rhs, plan.expr.bool, plan.expr.matching);
       }
+      case 'set': {
+        const lhs = this.#evaluatePlan(plan.lhs, evalTimeMs, bounds);
+        const rhs = this.#evaluatePlan(plan.rhs, evalTimeMs, bounds);
+        return applyVectorSet(plan.expr.op, lhs, rhs, plan.expr.matching);
+      }
+      case 'label':
+        return plan.apply(this.#evaluatePlan(plan.input, evalTimeMs, bounds));
+      case 'sort':
+        return sortByValue(this.#evaluatePlan(plan.input, evalTimeMs, bounds), plan.descending);
       case 'map': {
         const out: PromqlInstantSample[] = [];
         for (const sample of this.#evaluatePlan(plan.input, evalTimeMs, bounds)) {

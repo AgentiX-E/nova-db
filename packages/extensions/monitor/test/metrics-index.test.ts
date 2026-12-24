@@ -849,6 +849,108 @@ test('metrics index pushes vector-vector expressions with evaluator parity', () 
   );
 });
 
+test('metrics index pushes set operators, label rewrites and sorts with evaluator parity', () => {
+  const index = MetricsIndex.fromRows(PUSH_ROWS);
+  const rowsSeries = rowsToPromqlSeries(PUSH_ROWS);
+  const evalTimeMs = 1_700_000_020_000;
+  const bounds = { startMs: 1_700_000_000_000, endMs: evalTimeMs };
+  const pushed = [
+    'sum(g_metric and h_metric)',
+    'sum(g_metric or h_metric)',
+    'sum(g_metric unless h_metric)',
+    'count(g_metric and h_metric)',
+    'avg(g_metric or h_metric)',
+    'min(g_metric and on(job) h_metric)',
+    'max(g_metric unless on(job) h_metric)',
+    'group(g_metric or ignoring(zone) h_metric)',
+    'stddev(g_metric and on(job) h_metric)',
+    'stdvar(g_metric or h_metric)',
+    'quantile(0.5, g_metric and on(job) h_metric)',
+    'topk(2, g_metric or h_metric)',
+    'bottomk(1, g_metric unless on(job) h_metric)',
+    'count_values("v", g_metric and on(job) h_metric)',
+    'topk(0, g_metric or h_metric)',
+    'sum by (job) (g_metric and on(job) h_metric)',
+    'count_values by (job) ("v", g_metric or h_metric)',
+    'sum(g_metric and on(job) (h_metric * 2))',
+    'sum((g_metric and on(job) h_metric) or h_metric)',
+    'sum((g_metric or h_metric) unless on(job) h_metric)',
+    'sum((g_metric or h_metric) * 2)',
+    'sum(rate(g_metric[1m]) and on(job) h_metric)',
+    'sum(g_metric unless on(job) rate(h_metric[1m]))',
+    'sum(g_metric and on(job) (h_metric + 1))',
+    'sum(g_metric + (h_metric or on(job) g_metric))',
+    'sum(g_metric{job="none"} or h_metric)',
+    'sum(g_metric{job="none"} and h_metric)',
+    'topk(1, g_metric{job="none"} or h_metric)',
+    'topk(1, g_metric{job="none"} and h_metric)',
+    'sum(g_metric{job=~"api|db"} unless on(job) h_metric)',
+    'sum(g_metric @ 1700000000 or h_metric)',
+    'sum(g_metric offset 10s unless h_metric)',
+    'sum(label_replace(g_metric, "team", "core", "job", "(.*)"))',
+    'sum(label_replace(g_metric, "zone", "$1-x", "zone", "(.*)"))',
+    'sum(label_replace(g_metric, "copy", "$0", "job", ".*"))',
+    'sum(label_replace(g_metric{job="api", zone="a"}, "zone", "", "zone", ".*"))',
+    'sum(label_replace(g_metric{job="api"}, "team", "core", "job", "api"))',
+    'sum(label_replace(g_metric, "job", "renamed", "job", "api"))',
+    'sum by (__name__) (label_replace(g_metric, "__name__", "renamed", "__name__", ".*"))',
+    'sum(label_replace(g_metric, "dst", "$1", "job", "(.*)") * 2)',
+    'sum(label_replace(g_metric + h_metric, "x", "y", "job", ".*"))',
+    'sum(label_replace(rate(g_metric[1m]), "lane", "fast", "job", "api"))',
+    'sum by (lane) (label_replace(rate(g_metric[1m]), "lane", "fast", "job", "api"))',
+    'sum(label_replace(g_metric, "job", "renamed", "job", ""))',
+    'sum(label_replace(g_metric, "k", "$1", "job", "(api)"))',
+    'sum(label_replace(g_metric, "x", "y", "missing", ".*"))',
+    'topk(1, label_replace(g_metric, "lane", "x", "job", ".*"))',
+    'quantile(0.5, label_join(g_metric, "k", ",", "job", "zone"))',
+    'count_values by (job) ("v", label_replace(h_metric, "job", "$1", "job", "(.*)"))',
+    'sum(label_join(g_metric, "key", "-", "job", "zone"))',
+    'sum by (key) (label_join(g_metric, "key", "-", "job", "zone"))',
+    'sum(label_join(g_metric, "job", "", "job"))',
+    'sum(label_join(g_metric, "x", "-", "missing"))',
+    'sum(label_replace(label_join(g_metric, "key", "-", "job", "zone"), "job", "$1", "key", "(.*)"))',
+    'sum(label_replace(g_metric, "x", "y", "job", ".*") * 2)',
+    'sum(-(label_replace(g_metric + h_metric, "x", "y", "job", ".*")))',
+    'sum(abs(label_replace(g_metric + h_metric, "x", "y", "job", ".*")))',
+    'sum(timestamp(label_replace(g_metric + h_metric, "x", "y", "job", ".*")))',
+    'sum(round(label_replace(g_metric + h_metric, "x", "y", "job", ".*")))',
+    'sum(clamp(label_replace(g_metric + h_metric, "x", "y", "job", ".*"), 0, 1))',
+    'sum(day_of_month(label_replace(g_metric + h_metric, "x", "y", "job", ".*")))',
+    'sum(label_replace(g_metric + h_metric, "x", "y", "job", ".*") * 2)',
+    'sum(sort(h_metric))',
+    'sum(sort_desc(h_metric))',
+    'topk(2, sort_desc(g_metric))',
+    'bottomk(2, sort(g_metric))',
+    'sum(sort(g_metric + h_metric))',
+    'sum(sort(h_metric * 2))',
+    'sum(sort_desc(rate(g_metric[1m])))',
+    'quantile(0.5, sort(g_metric))',
+    'sum(sort({__name__=~"g_metric|h_metric"}))',
+    'sum(sort_desc(g_metric - h_metric))',
+  ];
+  for (const source of pushed) {
+    const expr = exprOf(source);
+    assert.equal(index.canEvaluateDirectly(expr), true, source);
+    assert.deepEqual(
+      index.query(expr, evalTimeMs, bounds),
+      evaluatePromql(expr, rowsSeries, evalTimeMs, bounds),
+      source,
+    );
+  }
+  assert.deepEqual(index.query(exprOf('sum(g_metric and h_metric)'), evalTimeMs, bounds), {
+    kind: 'vector',
+    samples: [{ labels: {}, value: 7 }],
+  });
+  assert.deepEqual(index.query(exprOf('sum(g_metric and on(job) h_metric)'), evalTimeMs, bounds), {
+    kind: 'vector',
+    samples: [{ labels: {}, value: 21 }],
+  });
+  assert.deepEqual(
+    index.query(exprOf('sum(g_metric{job=~"api|db"} unless on(job) h_metric)'), evalTimeMs, bounds),
+    { kind: 'vector', samples: [] },
+  );
+});
+
 test('metrics index pushes range-vector functions and range windows with evaluator parity', () => {
   const index = MetricsIndex.fromRows(PUSH_ROWS);
   const rowsSeries = rowsToPromqlSeries(PUSH_ROWS);
@@ -926,8 +1028,6 @@ test('metrics index falls back to the shared evaluator for unsupported shapes', 
     'sum(clamp(h_metric, 0, scalar(g_metric)))',
     'quantile(scalar(g_metric), h_metric)',
     'sum(day_of_month())',
-    'sum(sort(h_metric))',
-    'sum(label_replace(g_metric, "x", "y", "job", ".*"))',
     'sum(absent_over_time(g_metric[1m]))',
     'sum(rate(g_metric[1m:20s]))',
     'sum(quantile_over_time(scalar(g_metric), g_metric[1m]))',
@@ -943,15 +1043,20 @@ test('metrics index falls back to the shared evaluator for unsupported shapes', 
     'sum(clamp(g_metric + h_metric, scalar(g_metric), 1))',
     'sum(clamp(g_metric + h_metric, 0, scalar(g_metric)))',
     'sum(clamp_min(g_metric + h_metric, scalar(g_metric)))',
-    'sum(sort(g_metric + h_metric))',
-    'sum((g_metric + h_metric) or h_metric)',
-    'sum(-(label_replace(g_metric + h_metric, "x", "y", "job", ".*")))',
-    'sum(abs(label_replace(g_metric + h_metric, "x", "y", "job", ".*")))',
-    'sum(timestamp(label_replace(g_metric + h_metric, "x", "y", "job", ".*")))',
-    'sum(round(label_replace(g_metric + h_metric, "x", "y", "job", ".*")))',
-    'sum(clamp(label_replace(g_metric + h_metric, "x", "y", "job", ".*"), 0, 1))',
-    'sum(day_of_month(label_replace(g_metric + h_metric, "x", "y", "job", ".*")))',
-    'sum(label_replace(g_metric + h_metric, "x", "y", "job", ".*") * 2)',
+    'sum(label_replace(g_metric * scalar(h_metric), "x", "y", "job", ".*"))',
+    'sum(label_join(g_metric * scalar(h_metric), "k", "-", "job"))',
+    'sum(label_replace(absent_over_time(g_metric[1m]), "x", "y", "job", ".*"))',
+    'sum(sort(rate(g_metric[1m:20s])))',
+    'sum((g_metric or absent_over_time(g_metric[1m])) * 2)',
+    'sum(label_replace(g_metric, "x", "y", "job", ".*") + scalar(h_metric))',
+    'sum(sort(label_replace(g_metric, "x", "y", "job", ".*") * scalar(h_metric)))',
+    'sum(timestamp(g_metric * scalar(h_metric)))',
+    'sum(round(g_metric * scalar(h_metric)))',
+    'sum(clamp(g_metric * scalar(h_metric), 0, 1))',
+    'sum(abs(g_metric * scalar(h_metric)))',
+    'sum(day_of_month(g_metric * scalar(h_metric)))',
+    'sum(-(g_metric * scalar(h_metric)))',
+    'sum(sort(g_metric * scalar(h_metric)))',
   ];
   for (const source of fallbacks) {
     const expr = exprOf(source);
@@ -976,6 +1081,9 @@ test('metrics index pushdown matches evaluator errors for invalid parameters', (
     'sum(h_metric * on(job) 2)',
     'sum((g_metric + h_metric) * on(job) 2)',
     'topk(scalar(g_metric), g_metric)',
+    'sum(g_metric and 2)',
+    'sum(g_metric or 2)',
+    'sum(g_metric unless 2)',
   ]) {
     const expr = exprOf(source);
     const fromIndex = errorMessage(() => index.query(expr, evalTimeMs, bounds));
@@ -987,6 +1095,8 @@ test('metrics index pushdown matches evaluator errors for invalid parameters', (
     'sum(g_metric + on(job) group_left(zone) h_metric)',
     'sum(g_metric + on(zone) h_metric)',
     'sum(h_metric + on(zone) group_right() g_metric)',
+    'sum(label_replace(g_metric, "job", "same", "job", ".*"))',
+    'sum(label_join(g_metric, "zone", "", "job"))',
   ]) {
     const expr = exprOf(source);
     assert.equal(index.canEvaluateDirectly(expr), true, source);
@@ -1001,6 +1111,14 @@ test('metrics index pushdown matches evaluator errors for invalid parameters', (
   assert.throws(
     () => index.query(exprOf('sum(g_metric + on(job) group_left(zone) h_metric)'), evalTimeMs, bounds),
     /grouping labels must ensure unique matches/,
+  );
+  assert.throws(
+    () => index.query(exprOf('sum(label_replace(g_metric, "job", "same", "job", ".*"))'), evalTimeMs, bounds),
+    /same labelset/,
+  );
+  assert.throws(
+    () => index.query(exprOf('sum(label_join(g_metric, "zone", "", "job"))'), evalTimeMs, bounds),
+    /same labelset/,
   );
   assert.throws(() => index.query(exprOf('topk(NaN, g_metric)'), evalTimeMs, bounds), /Parameter value is NaN/);
   assert.throws(() => index.query(exprOf('count_values("", g_metric)'), evalTimeMs, bounds), /invalid label name ""/);
@@ -1024,6 +1142,12 @@ test('metrics index range queries evaluate pushed aggregations step by step', ()
     'sum by (job) (g_metric > bool h_metric)',
     'topk(1, rate(g_metric[1m]) + on(job) group_left() h_metric)',
     'count_values("v", (g_metric + h_metric) * 2)',
+    'sum(g_metric and on(job) h_metric)',
+    'sum by (job) (g_metric or h_metric)',
+    'topk(1, g_metric unless on(job) h_metric)',
+    'sum(label_replace(g_metric, "team", "core", "job", "api"))',
+    'topk(1, label_join(g_metric, "key", "-", "job", "zone"))',
+    'sum(sort_desc(g_metric))',
   ]) {
     assert.equal(index.canEvaluateDirectly(exprOf(source)), true, source);
     const url = new URL('http://localhost/api/v1/query_range');
@@ -1220,6 +1344,69 @@ test('metrics index pushdown rejects malformed AST shapes defensively', () => {
         grouping: null,
       },
       false,
+    ],
+    [
+      {
+        kind: 'aggregate',
+        op: 'sum',
+        param: null,
+        arg: { kind: 'call', func: 'sort', args: [selector, number] },
+        grouping: null,
+      },
+      false,
+    ],
+    [
+      {
+        kind: 'aggregate',
+        op: 'sum',
+        param: null,
+        arg: {
+          kind: 'label_replace',
+          metric: number,
+          dst: 'x',
+          replacement: 'y',
+          src: 'job',
+          regex: /.*/,
+        },
+        grouping: null,
+      },
+      true,
+    ],
+    [
+      {
+        kind: 'aggregate',
+        op: 'sum',
+        param: null,
+        arg: {
+          kind: 'label_join',
+          metric: number,
+          dst: 'x',
+          separator: '-',
+          srcLabels: ['job'],
+        },
+        grouping: null,
+      },
+      true,
+    ],
+    [
+      {
+        kind: 'aggregate',
+        op: 'sum',
+        param: null,
+        arg: { kind: 'set', op: 'and', lhs: number, rhs: selector, matching: null },
+        grouping: null,
+      },
+      true,
+    ],
+    [
+      {
+        kind: 'aggregate',
+        op: 'sum',
+        param: null,
+        arg: { kind: 'set', op: 'or', lhs: selector, rhs: number, matching: null },
+        grouping: null,
+      },
+      true,
     ],
   ];
   for (const [expr, throws] of cases) {
