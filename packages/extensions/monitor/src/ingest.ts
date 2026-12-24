@@ -7,10 +7,18 @@ export interface MonitorItem {
   readonly [key: string]: unknown;
 }
 
+export interface MonitorWriteCounts {
+  readonly samples: number;
+  readonly exemplars: number;
+  readonly histograms: number;
+}
+
 export interface MonitorBatch {
   readonly table: string;
   readonly api: 'Logs' | 'Metrics' | 'Traces' | 'Alarms';
   readonly items: readonly MonitorItem[];
+  /** Accepted element counts for protocols whose responses report them (Remote-Write 2.0). */
+  readonly stats?: MonitorWriteCounts | undefined;
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {

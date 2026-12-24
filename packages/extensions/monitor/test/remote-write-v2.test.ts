@@ -6,6 +6,7 @@ import {
   adaptPrometheusRemoteWriteV2,
   decodePrometheusWriteRequestV2,
   NovaError,
+  parsePrometheusContentType,
 } from '../src/index.ts';
 import type { PrometheusHeaders } from '../src/index.ts';
 
@@ -132,7 +133,7 @@ test('remote write 2 decodes symbols, packed label references and samples', () =
     { name: 'job', value: 'api' },
   ]);
   assert.deepEqual(decoded.series[0]!.samples, [
-    { value: 12.5, timestampMs: 1_700_000_000_000n },
+    { value: 12.5, timestampMs: 1_700_000_000_000n, startTimestampMs: 1_699_999_999_000n },
     { value: 13, timestampMs: 1_700_000_001_000n },
   ]);
   assert.equal(decoded.series[0]!.exemplars, 0);
@@ -301,12 +302,12 @@ test('remote write 2 rejects malformed symbol tables and label references', () =
     /symbol reference 99 is out of range/,
   );
 
-  // Label content rules are shared with the 1.0 adapter and still enforced on decoded 2.0 series.
+  // Remote-Write 2.0 accepts UTF-8 label and metric names but still enforces structure.
   badAdapt(
-    requestBytes(['', '__name__', 'up', '1bad', 'x'], [seriesWithRefs([1, 2, 3, 4], [sampleBytes(1, 1000n)])]),
-    /label name 1bad is invalid/,
+    requestBytes(['', '', 'up', 'job', 'api'], [seriesWithRefs([1, 2, 3, 4], [sampleBytes(1, 1000n)])]),
+    /label name is empty/,
   );
-  badAdapt(requestBytes(['', '__name__', '9bad'], [seriesWithRefs([1, 2], [sampleBytes(1, 1000n)])]), /metric name 9bad is invalid/);
+  badAdapt(requestBytes(['', '__name__', ''], [seriesWithRefs([1, 2], [sampleBytes(1, 1000n)])]), /metric name is empty/);
   badAdapt(requestBytes(['', '__name__', 'up'], [seriesWithRefs([1, 2, 1, 2], [sampleBytes(1, 1000n)])]), /duplicated __name__/);
   badAdapt(
     requestBytes(['', '__name__', 'up', 'job', 'a', 'b'], [seriesWithRefs([1, 2, 3, 4, 3, 5], [sampleBytes(1, 1000n)])]),
@@ -380,7 +381,7 @@ test('remote write 2 rejects malformed series payloads and native histograms', (
   });
 });
 
-test('remote write 2 drops non-finite and duplicate samples', () => {
+test('remote write 2 preserves non-finite samples and collapses duplicates', () => {
   const series = Buffer.concat([
     packedRefs(UP_REFS),
     delimited(2, sampleBytes(Number.NaN, 1000n)),
@@ -393,10 +394,13 @@ test('remote write 2 drops non-finite and duplicate samples', () => {
   assert.deepEqual(
     batch.items.map((item) => [item['value'], item['timestamp']]),
     [
+      ['NaN', '1000000000'],
+      ['+Inf', '1000000000'],
       [5, '1000000000'],
       [6, '2000000000'],
     ],
   );
+  assert.deepEqual(batch.stats, { samples: 4, exemplars: 0, histograms: 0 });
 });
 
 test('remote write 2 selects the schema from Content-Type and validates encodings', () => {
@@ -415,7 +419,7 @@ test('remote write 2 selects the schema from Content-Type and validates encoding
     'application/x-protobuf; proto="io.prometheus.write.v2.Request"; mode=stateless',
     'application/x-protobuf;proto=io.prometheus.write.v2.Request;mode=none',
     'application/x-protobuf;PROTO=io.prometheus.write.v2.Request;MODE=stateless-st',
-    'application/x-protobuf;flag;proto=io.prometheus.write.v2.Request;charset=utf-8',
+    'application/x-protobuf;mode="stateless-st";proto=io.prometheus.write.v2.Request',
   ]) {
     const routed = adaptPrometheusRemoteWriteRequest(body, v2Headers({ 'content-type': contentType }));
     assert.equal(routed.version, '2.0', contentType);
@@ -442,6 +446,11 @@ test('remote write 2 selects the schema from Content-Type and validates encoding
     v2Headers({ 'content-type': `${V2_MEDIA};mode=stream` }),
     /remote-write 2\.0 mode stream is not supported/,
   );
+  expectUnsupported(v2Headers({ 'content-type': `${V2_MEDIA};mode=` }), /mode  is not supported/);
+  expectUnsupported(v2Headers({ 'content-type': `${V2_MEDIA};unknown=param` }), /parameter unknown is not supported/);
+  expectUnsupported(v2Headers({ 'content-type': `${V2_MEDIA};flag` }), /parameters are malformed/);
+  expectUnsupported(v2Headers({ 'content-type': `${V2_MEDIA};proto=prometheus.WriteRequest` }), /parameters are malformed/);
+  expectUnsupported(v2Headers({ 'content-type': 'application/x-protobuf;proto=' }), /remote-write 2\.0 requires Content-Type/);
   expectUnsupported(
     v2Headers({ 'content-type': 'text/plain;proto=io.prometheus.write.v2.Request' }),
     /remote-write requires Content-Type/,
@@ -495,4 +504,127 @@ test('remote write router keeps 1.0 routing for the deprecated WriteRequest', ()
   const v2Empty = adaptPrometheusRemoteWriteRequest(emptyBody, v2Headers({ 'x-prometheus-remote-write-version': undefined }));
   assert.equal(v2Empty.version, '2.0');
   assert.equal(v2Empty.batch.items.length, 0);
+});
+
+test('remote write 2 enforces stateless mode semantics and counts exemplars', () => {
+  const symbols = ['', '__name__', 'metric_total', 'job', 'api', 'trace_id', 'abc123'];
+  const refs = [1, 2, 3, 4];
+  const series = (parts: {
+    samples?: readonly Buffer[];
+    metadataType?: number;
+    exemplars?: readonly Buffer[];
+  }): Buffer =>
+    Buffer.concat([
+      packedRefs(refs),
+      ...(parts.samples ?? []).map((sample) => delimited(2, sample)),
+      ...(parts.exemplars ?? []).map((exemplar) => delimited(4, exemplar)),
+      ...(parts.metadataType === undefined ? [] : [delimited(5, metadataBytes(parts.metadataType, 0, 0))]),
+    ]);
+  const staleFixed64 = Buffer.from('020000000000f07f', 'hex');
+  const staleSample = (timestampMs: bigint): Buffer =>
+    Buffer.concat([fieldTag(1, 1), staleFixed64, fieldTag(2, 0), varint(timestampMs)]);
+  const adapt = (entry: Buffer, mode: string): ReturnType<typeof adaptPrometheusRemoteWriteV2> =>
+    adaptPrometheusRemoteWriteV2(
+      snappyBlock(requestBytes(symbols, [entry])),
+      v2Headers({ 'content-type': `${V2_MEDIA};mode=${mode}` }),
+    );
+  const expectBad = (entry: Buffer, mode: string, pattern: RegExp): void => {
+    expectNovaError(() => adapt(entry, mode), {
+      code: 'E_MONITOR_BAD_PROMETHEUS',
+      status: 400,
+      pattern,
+    });
+  };
+
+  expectBad(series({ samples: [sampleBytes(1, 1000n)], metadataType: 0 }), 'stateless', /type must be specified/);
+  expectBad(series({ samples: [sampleBytes(1, 1000n)], metadataType: 3 }), 'stateless', /classic histogram/);
+  expectBad(series({ samples: [sampleBytes(1, 1000n)], metadataType: 1 }), 'stateless-st', /start_timestamp/);
+  expectBad(series({ samples: [sampleBytes(1, 1000n)], metadataType: 0 }), 'stateless-st', /type must be specified/);
+  expectBad(series({ exemplars: [exemplarBytes(packedRefs([5, 6]), 1, 1000n)] }), 'stateless', /must carry samples/);
+
+  const statelessCounter = adapt(series({ samples: [sampleBytes(1, 1000n)], metadataType: 1 }), 'stateless');
+  assert.equal(statelessCounter.items.length, 1);
+  const statelessStCounter = adapt(
+    series({ samples: [sampleBytes(1, 1000n, 500n)], metadataType: 1 }),
+    'stateless-st',
+  );
+  assert.equal(statelessStCounter.items.length, 1);
+  const staleCounter = adapt(series({ samples: [staleSample(1000n)], metadataType: 1 }), 'stateless-st');
+  assert.equal(staleCounter.items[0]!['value'], 'StaleNaN');
+  const mixed = adapt(
+    series({ samples: [sampleBytes(1, 1000n, 500n), staleSample(2000n)], metadataType: 1 }),
+    'stateless-st',
+  );
+  assert.deepEqual(
+    mixed.items.map((item) => item['value']),
+    [1, 'StaleNaN'],
+  );
+
+  const withExemplar = adapt(
+    series({
+      samples: [sampleBytes(5, 1000n)],
+      exemplars: [exemplarBytes(packedRefs([5, 6]), 5, 1000n)],
+    }),
+    'none',
+  );
+  assert.deepEqual(withExemplar.stats, { samples: 1, exemplars: 1, histograms: 0 });
+
+  const utf8Symbols = ['', '__name__', 'resource cpu usage', 'job.name', 'x'];
+  const utf8Series = Buffer.concat([
+    packedRefs([1, 2, 3, 4]),
+    delimited(2, sampleBytes(2, 1000n)),
+  ]);
+  const utf8 = adaptPrometheusRemoteWriteV2(
+    snappyBlock(requestBytes(utf8Symbols, [utf8Series])),
+    v2Headers(),
+  );
+  assert.equal(utf8.items[0]!['name'], 'resource cpu usage');
+  assert.deepEqual(utf8.items[0]!['attributes'], { 'job.name': 'x' });
+});
+
+test('Content-Type parser handles RFC 9110 quoting and malformed parameters', () => {
+  const parsed = parsePrometheusContentType({
+    'content-type': ' Application/X-Protobuf ; Proto="io.prometheus.write.v2.Request"; MODE="Stateless-ST" ',
+  });
+  assert.equal(parsed.mediaType, 'application/x-protobuf');
+  assert.equal(parsed.proto, 'io.prometheus.write.v2.Request');
+  assert.equal(parsed.mode, 'stateless-st');
+  assert.equal(parsed.malformed, false);
+  assert.deepEqual(parsed.parameters, [
+    { name: 'proto', value: 'io.prometheus.write.v2.Request' },
+    { name: 'mode', value: 'Stateless-ST' },
+  ]);
+
+  const escaped = parsePrometheusContentType({
+    'content-type': 'application/x-protobuf;proto="a\\"b";mode=stateless',
+  });
+  assert.equal(escaped.proto, 'a"b');
+  assert.equal(escaped.malformed, false);
+
+  for (const header of [
+    'application/x-protobuf;flag',
+    'application/x-protobuf;;proto=v2',
+    'application/x-protobuf;=x;proto=v2',
+    'application/x-protobuf;proto="unterminated',
+    'application/x-protobuf;proto="v2"junk',
+    'application/x-protobuf;proto=v2;proto=v3',
+    'application/x-protobuf;proto=v2;',
+  ]) {
+    const result = parsePrometheusContentType({ 'content-type': header });
+    assert.equal(result.malformed, true, header);
+  }
+  assert.equal(
+    parsePrometheusContentType({ 'content-type': 'application/x-protobuf;proto=v2;' }).malformed,
+    true,
+    'trailing semicolon is malformed',
+  );
+  const noParameters = parsePrometheusContentType({ 'content-type': 'application/x-protobuf' });
+  assert.deepEqual(noParameters, {
+    mediaType: 'application/x-protobuf',
+    proto: null,
+    mode: null,
+    parameters: [],
+    malformed: false,
+  });
+  assert.equal(parsePrometheusContentType({}).mediaType, '');
 });

@@ -8,3 +8,4 @@ export * from './promql.ts';
 export * from './promql-eval.ts';
 export * from './query.ts';
 export * from './register.ts';
+export * from './wire.ts';

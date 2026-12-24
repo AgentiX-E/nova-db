@@ -2945,6 +2945,48 @@ document faces over committed ontology records, with an `ontology` startup block
   atomic coordination, OWL 2 DL classification, PostgreSQL wire gaps and Monitor official
   compliance/TSBS readings remain open P1 items.
 
+## D-N12b corrections (Monitor Prometheus receiver compliance hardening)
+
+- **Gap.** The Monitor receiver answered `400 E_BAD_JSON` for unsupported remote-write media
+  types, accepted malformed or unknown `Content-Type` parameters, omitted RFC 7694 `Accept`
+  headers on `415`, did not enforce Remote-Write 2.0 `stateless`/`stateless-st` semantics or
+  `start_timestamp` for counters, rejected valid UTF-8 names, dropped non-finite and stale
+  samples, always reported zero written exemplars, accepted out-of-order samples, and could
+  not pass the official `prometheus/compliance` receiver suite beyond tolerant 4xx checks.
+- **Corrections.** `wire.ts` implements RFC 9110 parameter parsing with malformed detection
+  and a closed `proto`/`mode` parameter set; `errors.ts` carries response headers across the
+  package boundary and `unsupportedMedia` sets RFC 7694 `Accept` and `Accept-Encoding:
+  snappy`; `packages/node/src/http/server.ts` reads the remote-write path as a raw buffer,
+  copies error headers in `writeProblem()` and short-circuits empty commits. `prometheus.ts`
+  makes the 1.0 version header optional (explicit non-`0.1.0` values are `400`), preserves
+  non-finite samples and detects the Prometheus stale NaN bit pattern. `series.ts` records
+  `stale`/`startTimestampMs`, encodes specials as tagged strings and accepts UTF-8 names for
+  Remote-Write 2.0. `remote-write-v2.ts` validates mode rules, counts exemplars and returns
+  write statistics; `gateway.ts` enforces per-tenant out-of-order rejection from persisted
+  high-watermarks and reports actual sample/exemplar/histogram counts in response headers;
+  `promql-eval.ts` restores tagged specials. CI adds the `monitor-remote-write-compliance`
+  job that runs the pinned official compliance receiver suite against a real NovaDB
+  process.
+- **Evidence.** New `packages/extensions/monitor/test/gateway-ordering.test.ts` covers
+  persisted watermark loading, cached tenant watermarks, same-batch ordering, duplicate and
+  equal timestamps and rejection without commit; `remote-write-v2.test.ts` adds mode
+  validation and RFC 9110 parser tests; `prometheus.test.ts` covers optional version headers,
+  preserved specials and text specials. Official `prometheus/compliance` receiver suite
+  (commit `1f3b4785fcf68ec1375ca5ca2d60f74db43cb7b4`, Go 1.26.0, real HTTP to a NovaDB
+  process) exits 0: 204 requests total, 89 answered `204`, 21 `415`, 3 `405`, and 91 `400` of
+  which 39 are native-histogram rejections and 52 are expected negative cases (invalid
+  names, symbols, metadata, modes, out-of-order and corrupted bodies). Because the suite
+  tolerates `400` for some positive cases, native histograms and exemplar/metadata
+  persistence remain explicit gaps. Local verification after the change: 847 real tests
+  (846 pass, one `psql` skip), 134/134 source files at or above 95 percent in all four
+  coverage dimensions with 109 at 100 percent, lint clean across 290 modules, layout gate 11
+  documented packages with 0 deviations, documentation gate passing; cost CNY 0.
+- **Honest remaining.** Native histogram storage, exemplar persistence and metadata storage
+  are unimplemented (headers count validated exemplars only); framed Snappy stays rejected;
+  TSBS and 1.34M-series high-cardinality throughput/p99 readings remain open P1 work; the
+  PromQL subset, whole-table scan per query and classic metric/label validation for 1.0
+  remain unchanged.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

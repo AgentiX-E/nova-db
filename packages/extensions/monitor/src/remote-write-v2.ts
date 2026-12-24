@@ -1,5 +1,6 @@
 import {
   asBytes,
+  assertRemoteWriteContentType,
   badPayload,
   INT64_LIMIT,
   parsePrometheusContentType,
@@ -14,7 +15,12 @@ import {
   unsupportedMedia,
   type PrometheusHeaders,
 } from './wire.ts';
-import { collectItems, type PrometheusLabel, type PrometheusSample } from './series.ts';
+import {
+  collectItems,
+  PROMETHEUS_STALE_NAN_BITS,
+  type PrometheusLabel,
+  type PrometheusSample,
+} from './series.ts';
 import type { MonitorBatch } from './ingest.ts';
 
 export interface RemoteWriteV2Metadata {
@@ -38,6 +44,8 @@ export interface RemoteWriteV2Request {
 
 /** Modes defined by Remote-Write 2.0-rc.x; any of them is accepted by this receiver. */
 const REMOTE_WRITE_V2_MODES: readonly string[] = ['none', 'stateless', 'stateless-st'];
+const METRIC_TYPE_COUNTER = 1;
+const METRIC_TYPE_HISTOGRAM = 3;
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 const MAX_UINT32 = 0xffff_ffffn;
 
@@ -95,14 +103,18 @@ function decodeLabelRefs(refs: readonly number[], symbols: readonly string[], ta
 
 function decodeSampleV2(data: Uint8Array): PrometheusSample {
   let value = 0;
+  let stale = false;
   let timestampMs = 0n;
+  let startTimestampMs: bigint | undefined;
   let position = 0;
   while (position < data.length) {
     const key = readKey(data, position);
     position = key.next;
     if (key.field === 1 && key.wire === 1) {
       if (position + 8 > data.length) throw badPayload('truncated sample value');
-      value = new DataView(data.buffer, data.byteOffset + position, 8).getFloat64(0, true);
+      const view = new DataView(data.buffer, data.byteOffset + position, 8);
+      value = view.getFloat64(0, true);
+      stale = view.getBigUint64(0, true) === PROMETHEUS_STALE_NAN_BITS;
       position += 8;
     } else if (key.field === 2 && key.wire === 0) {
       const stamp = readVarint(data, position);
@@ -113,13 +125,19 @@ function decodeSampleV2(data: Uint8Array): PrometheusSample {
       if (start.value >= INT64_LIMIT) {
         throw badPayload('sample start_timestamp must be a non-negative int64 millisecond value');
       }
+      startTimestampMs = start.value;
       position = start.next;
     } else {
       position = skipField(data, position, key.wire);
     }
   }
   if (timestampMs >= INT64_LIMIT) throw badPayload('sample timestamp must be a non-negative int64 millisecond value');
-  return { value, timestampMs };
+  return {
+    value,
+    timestampMs,
+    ...(startTimestampMs === undefined ? {} : { startTimestampMs }),
+    ...(stale ? { stale: true } : {}),
+  };
 }
 
 function decodeExemplarV2(data: Uint8Array, symbols: readonly string[]): void {
@@ -241,6 +259,28 @@ export function decodePrometheusWriteRequestV2(input: Uint8Array): RemoteWriteV2
   return { symbols, series };
 }
 
+function validateMode(series: readonly RemoteWriteV2Series[], mode: string): void {
+  if (mode === 'none') return;
+  for (const entry of series) {
+    if (entry.metadata !== null && entry.metadata.type === 0) {
+      throw badPayload(`metadata type must be specified in ${mode} mode`);
+    }
+    if (entry.metadata?.type === METRIC_TYPE_HISTOGRAM && entry.samples.length > 0) {
+      throw badPayload(`classic histogram samples are not allowed with HISTOGRAM metadata in ${mode} mode`);
+    }
+    if (entry.samples.length === 0) {
+      throw badPayload(`series must carry samples in ${mode} mode`);
+    }
+    if (mode === 'stateless-st' && entry.metadata?.type === METRIC_TYPE_COUNTER) {
+      for (const sample of entry.samples) {
+        if (sample.stale !== true && sample.startTimestampMs === undefined) {
+          throw badPayload('counter samples require start_timestamp in stateless-st mode');
+        }
+      }
+    }
+  }
+}
+
 /**
  * Adapt a Prometheus Remote-Write 2.0 request. The schema is selected exclusively by
  * `Content-Type: application/x-protobuf;proto=io.prometheus.write.v2.Request` (the
@@ -253,6 +293,7 @@ export function adaptPrometheusRemoteWriteV2(body: unknown, headers: PrometheusH
   if (contentType.mediaType !== PROMETHEUS_PROTOBUF_TYPE) {
     throw unsupportedMedia(`remote-write requires Content-Type: ${PROMETHEUS_PROTOBUF_TYPE}`);
   }
+  assertRemoteWriteContentType(contentType);
   if (contentType.proto !== PROMETHEUS_PROTO_V2) {
     throw unsupportedMedia(`remote-write 2.0 requires Content-Type: ${PROMETHEUS_PROTOBUF_TYPE};proto=${PROMETHEUS_PROTO_V2}`);
   }
@@ -263,5 +304,15 @@ export function adaptPrometheusRemoteWriteV2(body: unknown, headers: PrometheusH
   const raw = asBytes(body);
   if (raw.length === 0) throw badPayload('Prometheus remote-write body is empty');
   const request = decodePrometheusWriteRequestV2(snappyDecompress(raw));
-  return { table: 'obs_metrics', api: 'Metrics', items: collectItems(request.series) };
+  const mode = contentType.mode ?? 'none';
+  validateMode(request.series, mode);
+  const items = collectItems(request.series, { allowUtf8Names: true });
+  let exemplars = 0;
+  for (const entry of request.series) exemplars += entry.exemplars;
+  return {
+    table: 'obs_metrics',
+    api: 'Metrics',
+    items,
+    stats: { samples: items.length, exemplars, histograms: 0 },
+  };
 }

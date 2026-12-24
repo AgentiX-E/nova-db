@@ -150,10 +150,10 @@ test('snappy block decoder matches independent reference vectors', () => {
   assert.deepEqual(unsorted.items[0]!['attributes'], { zone: 'b' });
 });
 
-test('remote write adapter deduplicates samples and skips non-finite values', () => {
+test('remote write adapter deduplicates samples and preserves non-finite values', () => {
   const headers: PrometheusHeaders = {
     'Content-Encoding': ['snappy'],
-    'Content-Type': 'application/x-protobuf; charset=x',
+    'Content-Type': 'application/x-protobuf',
     'X-Prometheus-Remote-Write-Version': ['0.1.0'],
   };
   const first = seriesBytes(
@@ -173,7 +173,11 @@ test('remote write adapter deduplicates samples and skips non-finite values', ()
     [sampleBytes(2, 1700000000000n)],
   );
   const items = adaptPrometheusRemoteWrite(snappyBlock(writeRequest([first, reordered])), headers).items;
-  assert.equal(items.length, 1);
+  assert.equal(items.length, 2);
+  assert.deepEqual(
+    items.map((item) => item['value']),
+    [2, 'NaN'],
+  );
   assert.deepEqual(items[0]!['attributes'], { job: 'api', method: 'GET' });
   assert.match(String(items[0]!['id']), /^obs_metrics:[0-9a-f]{16}$/);
   const again = adaptPrometheusRemoteWrite(snappyBlock(writeRequest([first])), headers).items;
@@ -369,8 +373,10 @@ test('remote write validates headers and body types', () => {
   expectUnsupported(remoteWriteHeaders({ 'content-encoding': 'gzip' }), /Content-Encoding: snappy/);
   expectUnsupported(remoteWriteHeaders({ 'content-type': undefined }), /Content-Type/);
   expectUnsupported(remoteWriteHeaders({ 'content-type': 'text/plain' }), /Content-Type/);
-  expectUnsupported(remoteWriteHeaders({ 'x-prometheus-remote-write-version': undefined }), /0\.1\.0/);
-  expectUnsupported(remoteWriteHeaders({ 'x-prometheus-remote-write-version': '2.0.0' }), /0\.1\.0/);
+  expectUnsupported(remoteWriteHeaders({ 'content-type': 'application/x-protobuf;proto=prometheus.WriteRequest;mode=none' }), /mode parameter/);
+  expectUnsupported(remoteWriteHeaders({ 'content-type': 'application/x-protobuf;unknown=1' }), /parameter unknown/);
+  expectUnsupported(remoteWriteHeaders({ 'content-type': 'application/x-protobuf;flag' }), /parameters are malformed/);
+  expectUnsupported(remoteWriteHeaders({ 'content-type': 'application/x-protobuf;proto=' }), /protobuf message/);
 
   const expectBad = (input: unknown, headers: PrometheusHeaders, pattern: RegExp): void => {
     assert.throws(
@@ -385,6 +391,12 @@ test('remote write validates headers and body types', () => {
     );
   };
   expectUnsupported(remoteWriteHeaders({ 'content-encoding': [] }), /Content-Encoding: snappy/);
+  const withoutVersion = adaptPrometheusRemoteWrite(
+    hex(VECTOR_SINGLE),
+    remoteWriteHeaders({ 'x-prometheus-remote-write-version': undefined }),
+  );
+  assert.equal(withoutVersion.items.length, 1);
+  expectBad(hex(VECTOR_SINGLE), remoteWriteHeaders({ 'x-prometheus-remote-write-version': '2.0.0' }), /0\.1\.0/);
   expectBad('not-a-buffer', remoteWriteHeaders(), /binary buffer/);
   expectBad(Buffer.alloc(0), remoteWriteHeaders(), /body is empty/);
   expectBad(Buffer.from([0x01, 0x04, 0x61, 0x61]), remoteWriteHeaders(), /literal exceeds declared length/);
@@ -462,10 +474,18 @@ test('text exposition parses labels, escapes, comments and timestamps', () => {
   assert.equal(text.items[0]!['id'], wire.items[0]!['id']);
 });
 
-test('text exposition drops non-finite samples and honours BOM, EOF and binary bodies', () => {
-  const dropped = adaptPrometheusText('gauge_a NaN\ngauge_b +Inf\ngauge_c -Inf\ngauge_d 1e999\ngauge_e 1\n', TEXT_HEADERS);
-  assert.equal(dropped.items.length, 1);
-  assert.equal(dropped.items[0]!['name'], 'gauge_e');
+test('text exposition preserves non-finite samples and honours BOM, EOF and binary bodies', () => {
+  const specials = adaptPrometheusText('gauge_a NaN\ngauge_b +Inf\ngauge_c -Inf\ngauge_d 1e999\ngauge_e 1\n', TEXT_HEADERS);
+  assert.deepEqual(
+    specials.items.map((item) => [item['name'], item['value']]),
+    [
+      ['gauge_a', 'NaN'],
+      ['gauge_b', '+Inf'],
+      ['gauge_c', '-Inf'],
+      ['gauge_d', '+Inf'],
+      ['gauge_e', 1],
+    ],
+  );
 
   const bom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('up 1\n')]);
   assert.equal(adaptPrometheusText(bom, TEXT_HEADERS).items.length, 1);

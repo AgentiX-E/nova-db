@@ -93,6 +93,16 @@ function parseTimestampMs(value: unknown): number | null {
   return Number(nanos / 1_000_000n);
 }
 
+function sampleValue(raw: unknown): number | null | undefined {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  if (typeof raw !== 'string') return undefined;
+  if (raw === 'NaN') return Number.NaN;
+  if (raw === '+Inf') return Number.POSITIVE_INFINITY;
+  if (raw === '-Inf') return Number.NEGATIVE_INFINITY;
+  if (raw === 'StaleNaN') return null;
+  return undefined;
+}
+
 function attributeLabelValue(raw: unknown): string | null {
   if (typeof raw === 'string') return raw;
   if (typeof raw === 'number') return Number.isFinite(raw) ? String(raw) : null;
@@ -110,9 +120,9 @@ export function rowsToPromqlSeries(
   const buckets = new Map<string, { labels: PromqlLabels; samples: PromqlSample[] }>();
   for (const row of rows) {
     const name = row['name'];
-    const value = row['value'];
     if (typeof name !== 'string' || name.length === 0) continue;
-    if (typeof value !== 'number' || !Number.isFinite(value)) continue;
+    const value = sampleValue(row['value']);
+    if (value === null || value === undefined) continue;
     const timestampMs = parseTimestampMs(row['timestamp']);
     if (timestampMs === null) continue;
     const rawLabels: Record<string, string> = { __name__: name };

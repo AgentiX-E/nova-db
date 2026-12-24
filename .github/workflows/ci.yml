@@ -49,3 +49,74 @@ jobs:
 
       - name: Typecheck, lint, test and enforce coverage gate
         run: pnpm run verify
+
+  monitor-remote-write-compliance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout NovaDB
+        uses: actions/checkout@v4
+
+      - name: Checkout official Prometheus compliance suite
+        uses: actions/checkout@v4
+        with:
+          repository: prometheus/compliance
+          ref: 1f3b4785fcf68ec1375ca5ca2d60f74db43cb7b4
+          path: .compliance-src
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache-dependency-path: .compliance-src/go.sum
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --registry=https://registry.npmjs.org
+
+      - name: Run receiver compliance differential against a real NovaDB process
+        run: |
+          set -euo pipefail
+          DATA_DIR="$(mktemp -d)"
+          node --conditions=development packages/node/bin/novadb.ts \
+            --data-dir "$DATA_DIR" --host 127.0.0.1 --port 18090 --no-fsync \
+            > /tmp/novadb-compliance-server.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+          READY=0
+          for _ in $(seq 1 60); do
+            if curl -s -o /dev/null http://127.0.0.1:18090/; then READY=1; break; fi
+            sleep 0.5
+          done
+          if [ "$READY" -ne 1 ]; then
+            cat /tmp/novadb-compliance-server.log >&2
+            exit 1
+          fi
+          printf '%s\n' \
+            'remote_write:' \
+            '  - name: novadb' \
+            '    url: http://127.0.0.1:18090/ingestion/prometheus/remote-write' \
+            > .compliance-src/remotewrite/config.yml
+          cd .compliance-src/remotewrite
+          GOSUMDB=sum.golang.org go test ./receiver -count=1 -v -timeout=180s | tee /tmp/novadb-compliance-report.log
+
+      - name: Upload compliance report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: monitor-remote-write-compliance
+          path: |
+            /tmp/novadb-compliance-report.log
+            /tmp/novadb-compliance-server.log
+          if-no-files-found: warn
+          retention-days: 30

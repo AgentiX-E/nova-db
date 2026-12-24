@@ -30,8 +30,14 @@ export class NovaError extends Error {
   readonly retryable: boolean;
   readonly detail: string | undefined;
   readonly context: Readonly<Record<string, unknown>> | undefined;
+  readonly headers: Readonly<Record<string, string>> | undefined;
 
-  constructor(code: string, detail?: string, context?: Readonly<Record<string, unknown>>) {
+  constructor(
+    code: string,
+    detail?: string,
+    context?: Readonly<Record<string, unknown>>,
+    headers?: Readonly<Record<string, string>>,
+  ) {
     const spec = CATALOG[code] ?? FALLBACK;
     super(detail ?? spec.title);
     this.name = 'NovaError';
@@ -41,6 +47,7 @@ export class NovaError extends Error {
     this.retryable = spec.retryable;
     this.detail = detail;
     this.context = context;
+    this.headers = headers;
   }
 
   toProblem(): ProblemBody {

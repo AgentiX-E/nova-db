@@ -23,8 +23,13 @@ export function badPayload(detail: string): NovaError {
   return new NovaError('E_MONITOR_BAD_PROMETHEUS', detail);
 }
 
+const UNSUPPORTED_MEDIA_HEADERS: Readonly<Record<string, string>> = Object.freeze({
+  accept: 'application/x-protobuf;proto=io.prometheus.write.v2.Request',
+  'accept-encoding': 'snappy',
+});
+
 export function unsupportedMedia(detail: string): NovaError {
-  return new NovaError('E_MONITOR_UNSUPPORTED_MEDIA', detail);
+  return new NovaError('E_MONITOR_UNSUPPORTED_MEDIA', detail, undefined, UNSUPPORTED_MEDIA_HEADERS);
 }
 
 export function headerValue(headers: PrometheusHeaders, name: string): string | undefined {
@@ -35,34 +40,122 @@ export function headerValue(headers: PrometheusHeaders, name: string): string | 
   return undefined;
 }
 
+export interface PrometheusContentTypeParameter {
+  readonly name: string;
+  readonly value: string;
+}
+
 export interface PrometheusContentType {
   readonly mediaType: string;
   /** Fully qualified protobuf message name from the `;proto=` parameter, if present. */
   readonly proto: string | null;
   /** Lower-cased write mode from the `;mode=` parameter, if present. */
   readonly mode: string | null;
+  /** Parsed parameter list in wire order (names are lower-cased). */
+  readonly parameters: readonly PrometheusContentTypeParameter[];
+  /** True when a parameter is flag-shaped, duplicated, or has an unterminated quoted value. */
+  readonly malformed: boolean;
 }
 
-/** Parse a Content-Type header including its `proto` and `mode` parameters. */
+/**
+ * Parse a Content-Type header including its RFC 9110 parameters. Parameter names
+ * are case-insensitive, values may be quoted with backslash escapes, and the
+ * order of parameters is irrelevant. A flag-shaped parameter (`;flag`), duplicate
+ * parameter name, or unterminated quote marks the header malformed instead of
+ * being silently discarded.
+ */
 export function parsePrometheusContentType(headers: PrometheusHeaders): PrometheusContentType {
   const raw = headerValue(headers, 'content-type') ?? '';
   const separator = raw.indexOf(';');
-  const head = separator < 0 ? raw : raw.slice(0, separator);
-  const params = separator < 0 ? [] : raw.slice(separator + 1).split(';');
+  const mediaType = (separator < 0 ? raw : raw.slice(0, separator)).trim().toLowerCase();
+  const parameters: PrometheusContentTypeParameter[] = [];
+  const seen = new Set<string>();
+  let malformed = false;
+  let cursor = separator < 0 ? raw.length : separator + 1;
+  let expectParameter = separator >= 0;
+  while (cursor < raw.length) {
+    while (cursor < raw.length && (raw[cursor] === ' ' || raw[cursor] === '\t')) cursor += 1;
+    if (cursor >= raw.length) break;
+    expectParameter = false;
+    if (raw[cursor] === ';') {
+      malformed = true;
+      expectParameter = true;
+      cursor += 1;
+      continue;
+    }
+    const keyStart = cursor;
+    while (cursor < raw.length && raw[cursor] !== '=' && raw[cursor] !== ';') cursor += 1;
+    const name = raw.slice(keyStart, cursor).trim().toLowerCase();
+    if (cursor >= raw.length || raw[cursor] !== '=' || name.length === 0) {
+      malformed = true;
+      while (cursor < raw.length && raw[cursor] !== ';') cursor += 1;
+      if (cursor < raw.length) {
+        expectParameter = true;
+        cursor += 1;
+      }
+      continue;
+    }
+    cursor += 1;
+    while (cursor < raw.length && (raw[cursor] === ' ' || raw[cursor] === '\t')) cursor += 1;
+    let value = '';
+    if (raw[cursor] === '"') {
+      cursor += 1;
+      let closed = false;
+      while (cursor < raw.length) {
+        const ch = raw[cursor]!;
+        cursor += 1;
+        if (ch === '"') {
+          closed = true;
+          break;
+        }
+        if (ch === '\\') {
+          if (cursor >= raw.length) break;
+          value += raw[cursor]!;
+          cursor += 1;
+          continue;
+        }
+        value += ch;
+      }
+      if (!closed) malformed = true;
+      while (cursor < raw.length && (raw[cursor] === ' ' || raw[cursor] === '\t')) cursor += 1;
+      if (cursor < raw.length && raw[cursor] !== ';') malformed = true;
+      while (cursor < raw.length && raw[cursor] !== ';') cursor += 1;
+    } else {
+      const valueStart = cursor;
+      while (cursor < raw.length && raw[cursor] !== ';') cursor += 1;
+      value = raw.slice(valueStart, cursor).trim();
+    }
+    if (cursor < raw.length && raw[cursor] === ';') {
+      expectParameter = true;
+      cursor += 1;
+    }
+    if (seen.has(name)) {
+      malformed = true;
+      continue;
+    }
+    seen.add(name);
+    parameters.push({ name, value });
+  }
+  if (expectParameter) malformed = true;
   let proto: string | null = null;
   let mode: string | null = null;
-  for (const param of params) {
-    const equals = param.indexOf('=');
-    if (equals < 0) continue;
-    const key = param.slice(0, equals).trim().toLowerCase();
-    let value = param.slice(equals + 1).trim();
-    if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
-      value = value.slice(1, -1);
-    }
-    if (key === 'proto' && value.length > 0) proto = value;
-    else if (key === 'mode' && value.length > 0) mode = value.toLowerCase();
+  for (const parameter of parameters) {
+    if (parameter.name === 'proto') proto = parameter.value;
+    else if (parameter.name === 'mode') mode = parameter.value.toLowerCase();
   }
-  return { mediaType: head.trim().toLowerCase(), proto, mode };
+  return { mediaType, proto, mode, parameters, malformed };
+}
+
+/** Reject parameters outside the Remote-Write closed set (`proto` and `mode`). */
+export function assertRemoteWriteContentType(contentType: PrometheusContentType): void {
+  if (contentType.malformed) {
+    throw unsupportedMedia('remote-write Content-Type parameters are malformed');
+  }
+  for (const parameter of contentType.parameters) {
+    if (parameter.name !== 'proto' && parameter.name !== 'mode') {
+      throw unsupportedMedia(`remote-write Content-Type parameter ${parameter.name} is not supported`);
+    }
+  }
 }
 
 export function requireSnappyEncoding(headers: PrometheusHeaders): void {

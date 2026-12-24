@@ -130,3 +130,12 @@ Every evaluation report contains:
 
 Reports are uploaded as workflow artifacts; summaries are written to the job summary.
 Numbers from different tiers are never combined into a single figure without a label.
+
+## Protocol conformance differential
+
+- The Monitor Prometheus Remote-Write receiver is differentially checked in CI by the
+  official `prometheus/compliance` receiver suite at pinned commit
+  `1f3b4785fcf68ec1375ca5ca2d60f74db43cb7b4` against a real `novadb` process
+  (`monitor-remote-write-compliance` job). Record the per-status counts and every tolerated
+  `4xx` positive case (currently native histograms) alongside the run; a suite exit code of
+  zero does not by itself prove full data-plane support.

@@ -990,7 +990,7 @@ through `extensions.{monitor,aws,gcp,mqs,virtualization}`; a disabled package an
 | Route | Package | Behavior |
 |---|---|---|
 | `POST /ingestion/logs`, `/ingestion/metrics`, `/ingestion/otlp`, `/ingestion/traces`, `/ingestion/alarms` | Monitor | Adapt OTLP-shaped records or arrays into observation items committed through the node engine (tables created on first use); reject query parameters and malformed payloads with `422 E_MONITOR_BAD_PAYLOAD`; idempotent replays report `duplicate` |
-| `POST /ingestion/prometheus/remote-write` | Monitor | Prometheus Remote-Write receiver. Schema is selected by `Content-Type`: `application/x-protobuf` (optionally `;proto=prometheus.WriteRequest`) selects 1.0, which requires `Content-Encoding: snappy` and `X-Prometheus-Remote-Write-Version: 0.1.0` and answers `204` with the version header; `application/x-protobuf;proto=io.prometheus.write.v2.Request` (optional `;mode=none`, `stateless` or `stateless-st`) selects 2.0, which requires `Content-Encoding: snappy`, accepts an interned `symbols` table with packed or unpacked label references, samples (validated `start_timestamp`), series metadata and exemplars, rejects native histograms with `400 E_MONITOR_BAD_PROMETHEUS`, and answers `204` with `X-Prometheus-Remote-Write-Samples-Written`, `...-Histograms-Written: 0`, `...-Exemplars-Written: 0` and `Accept-Encoding: snappy`. Both versions use raw Snappy blocks (framed Snappy rejected), canonicalise labels into deterministic `obs_metrics:` ids, skip non-finite samples and return `400 E_MONITOR_BAD_PROMETHEUS` / `415 E_MONITOR_UNSUPPORTED_MEDIA`; v2 metadata and exemplars are validated but not persisted |
+| `POST /ingestion/prometheus/remote-write` | Monitor | Prometheus Remote-Write receiver. Schema is selected by `Content-Type`: `application/x-protobuf` (optionally `;proto=prometheus.WriteRequest`) selects 1.0, which accepts an absent or `0.1.0` `X-Prometheus-Remote-Write-Version` header and answers `204` with the version header; `application/x-protobuf;proto=io.prometheus.write.v2.Request` (optional `;mode=none`, `stateless` or `stateless-st`) selects 2.0, which requires `Content-Encoding: snappy`, accepts an interned `symbols` table with packed or unpacked label references, UTF-8 names, samples (validated `start_timestamp`), series metadata and exemplars, rejects native histograms with `400 E_MONITOR_BAD_PROMETHEUS`, and answers `204` with `X-Prometheus-Remote-Write-Samples-Written`, `...-Histograms-Written: 0`, actual `...-Exemplars-Written` and `Accept-Encoding: snappy`. Both versions use raw Snappy blocks (framed Snappy rejected), parse RFC 9110 `Content-Type` parameters from a closed `proto`/`mode` set, preserve non-finite values as tagged strings restored by PromQL, reject out-of-order samples per series with `400`, canonicalise labels into deterministic `obs_metrics:` ids and return `400 E_MONITOR_BAD_PROMETHEUS` / `415 E_MONITOR_UNSUPPORTED_MEDIA` (with RFC 7694 `Accept` and `Accept-Encoding: snappy`); v2 metadata and exemplars are validated and counted but not persisted |
 | `POST /ingestion/prometheus/text` | Monitor | Prometheus text exposition (`text/plain`) and OpenMetrics (`application/openmetrics-text`, trailing `# EOF` required) parser: `metric{label="value"} value [timestamp_ms]` with `\\`, `\n`, `\"` escapes; comments ignored, non-finite samples skipped, labels sorted into the same deterministic ids as remote-write; `400`/`415` errors as above |
 | `GET`/`POST /api/v1/query` | Monitor | PromQL instant query over `obs_metrics` with `query`, optional `time` (Unix seconds or RFC3339) and `timeout`; returns Prometheus JSON (`resultType` `vector`, `scalar` or `matrix`), not the NovaDB envelope; malformed queries return `400` `{"status":"error","errorType":"bad_data","error":"..."}` |
 | `GET`/`POST /api/v1/query_range` | Monitor | PromQL range query with `query`, `start`, `end`, `step` (seconds or duration) and optional `timeout`; returns a `matrix` with one series per label set and at most 11,000 evaluation steps |
@@ -1116,13 +1116,23 @@ Remote-Write 2.0 (`io.prometheus.write.v2.Request`) shares the
 `POST /ingestion/prometheus/remote-write` route: the `Content-Type` `proto` parameter alone
 selects the schema, so the informational `X-Prometheus-Remote-Write-Version` header is
 ignored for 2.0, while plain `application/x-protobuf` without a `proto` parameter still
-requires `0.1.0` so a 2.0 payload can never be decoded as 1.0. `symbols` must start with an
+accepts an absent or `0.1.0` version header (any other value is rejected with `400`) so a 2.0 payload can never be decoded as 1.0. `symbols` must start with an
 empty string and be valid UTF-8; every reference must address an existing symbol and pair up
 as name/value; `labels_refs` may be packed or unpacked. Each `TimeSeries` must carry at
 least one sample or exemplar; unknown fields are skipped for forward compatibility and
 negative int64 timestamps are rejected. `exemplars` are syntactically validated and counted,
 `metadata` (`type`, `help_ref`, `unit_ref`) is decoded with bounds checks, and native
-histograms (`histograms`) are rejected with `400` rather than silently dropped.
+histograms (`histograms`) are rejected with `400` rather than silently dropped. In
+`stateless` and `stateless-st` modes metadata type must be present, metadata-only or
+exemplar-only series and classic histogram samples under `HISTOGRAM` metadata are rejected,
+and non-stale counter samples require `start_timestamp`; UTF-8 metric and label names are
+accepted for 2.0. Non-finite values (`NaN`, `+Inf`, `-Inf` and the Prometheus `StaleNaN`
+marker) are stored as tagged strings and restored by PromQL evaluation. Per-series
+high-watermarks loaded from `obs_metrics` reject older samples with `400`; the
+`monitor-remote-write-compliance` CI job runs the pinned official
+`prometheus/compliance` receiver suite against a real NovaDB process. Native histograms,
+metadata and exemplars are still not persisted, and TSBS/1.34M-series benchmark numbers
+remain open.
 
 #### 7.7.1 MQS message plane: SQS compatibility and Pub/Sub subscriptions (D-N8q, D-N8r, D-N8t)
 

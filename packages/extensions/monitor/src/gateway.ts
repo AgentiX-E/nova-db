@@ -67,6 +67,42 @@ function checkQueryKeys(url: URL): void {
   }
 }
 
+function timestampNanoseconds(value: unknown): bigint | null {
+  if (typeof value !== 'string' || !/^\d+$/.test(value)) return null;
+  return BigInt(value);
+}
+
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+interface SamplePoint {
+  readonly name: string;
+  readonly key: string;
+  readonly timestamp: bigint;
+}
+
+function samplePoint(record: Readonly<Record<string, unknown>>): SamplePoint | null {
+  const name = record['name'];
+  if (typeof name !== 'string' || name.length === 0) return null;
+  const timestamp = timestampNanoseconds(record['timestamp']);
+  if (timestamp === null) return null;
+  const attributes = record['attributes'];
+  const entries: Array<readonly [string, unknown]> =
+    isRecord(attributes) ? Object.entries(attributes).sort(([a], [b]) => (a < b ? -1 : 1)) : [];
+  return { name, key: JSON.stringify([name, entries]), timestamp };
+}
+
+function samplePoints(records: readonly Readonly<Record<string, unknown>>[]): SamplePoint[] {
+  const points: SamplePoint[] = [];
+  for (const record of records) {
+    const point = samplePoint(record);
+    if (point === null) continue;
+    points.push(point);
+  }
+  return points;
+}
+
 function reply(batch: MonitorBatch, result: MonitorCommitResult): MonitorHttpReply {
   return {
     status: 200,
@@ -77,6 +113,39 @@ function reply(batch: MonitorBatch, result: MonitorCommitResult): MonitorHttpRep
 }
 
 export function createMonitorGateway(): MonitorGateway {
+  const watermarks = new Map<string, Map<string, bigint>>();
+  const watermarkMap = (host: MonitorGatewayHost, tenant: string): Map<string, bigint> => {
+    const cached = watermarks.get(tenant);
+    if (cached !== undefined) return cached;
+    const loaded = new Map<string, bigint>();
+    for (const point of samplePoints(host.read('obs_metrics', tenant))) {
+      const current = loaded.get(point.key);
+      if (current === undefined || point.timestamp > current) loaded.set(point.key, point.timestamp);
+    }
+    watermarks.set(tenant, loaded);
+    return loaded;
+  };
+  const checkSampleOrder = (
+    host: MonitorGatewayHost,
+    tenant: string,
+    items: readonly Readonly<Record<string, unknown>>[],
+  ): (() => void) => {
+    const existing = watermarkMap(host, tenant);
+    const pending = new Map<string, bigint>();
+    for (const point of samplePoints(items)) {
+      const floor = pending.get(point.key) ?? existing.get(point.key);
+      if (floor !== undefined && point.timestamp < floor) {
+        throw new NovaError(
+          'E_MONITOR_BAD_PROMETHEUS',
+          `sample for series ${point.name} is out of order: ${point.timestamp.toString()} is older than ${floor.toString()}`,
+        );
+      }
+      if (floor === undefined || point.timestamp > floor) pending.set(point.key, point.timestamp);
+    }
+    return (): void => {
+      for (const [key, timestamp] of pending) existing.set(key, timestamp);
+    };
+  };
   return {
     capability: 'monitor',
     capabilities: MONITOR_CAPABILITIES,
@@ -132,13 +201,16 @@ export function createMonitorGateway(): MonitorGateway {
         void params;
         checkQueryKeys(ctx.url);
         const write = adaptPrometheusRemoteWriteRequest(ctx.body, ctx.headers ?? {});
+        const commitOrder = checkSampleOrder(host, ctx.tenant, write.batch.items);
         const result = host.commit(write.batch.table, write.batch.items, ctx.idempotencyKey, ctx);
+        commitOrder();
+        const stats = write.batch.stats ?? { samples: write.batch.items.length, exemplars: 0, histograms: 0 };
         const headers: Readonly<Record<string, string>> =
           write.version === '2.0'
             ? {
-                'x-prometheus-remote-write-samples-written': String(write.batch.items.length),
-                'x-prometheus-remote-write-histograms-written': '0',
-                'x-prometheus-remote-write-exemplars-written': '0',
+                'x-prometheus-remote-write-samples-written': String(stats.samples),
+                'x-prometheus-remote-write-histograms-written': String(stats.histograms),
+                'x-prometheus-remote-write-exemplars-written': String(stats.exemplars),
                 'accept-encoding': 'snappy',
               }
             : { 'x-prometheus-remote-write-version': '0.1.0' };

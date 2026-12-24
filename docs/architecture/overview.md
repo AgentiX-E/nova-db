@@ -729,15 +729,17 @@ node HTTP composition root only when their capability switch is enabled:
   protobuf primitives (`readVarint`, `readKey`, `readDelimited`, `skipField`) and
   Content-Type parameter parsing (`proto`, `mode`); `series.ts` holds the label
   canonicalisation shared by all Prometheus formats (sorted attributes, deterministic
-  `obs_metrics:` SHA-256 ids, non-finite sample skipping, within-batch de-duplication).
+  `obs_metrics:` SHA-256 ids, non-finite values preserved as tagged strings, within-batch
+  de-duplication).
   `prometheus.ts` decodes the protobuf `prometheus.WriteRequest` (`TimeSeries`/`Label`/
   `Sample`, unknown fields skipped, negative int64 timestamps rejected) and parses the
   Prometheus text/OpenMetrics exposition (label escapes, optional millisecond timestamps,
   comments, `# EOF` terminal and required for OpenMetrics). The text route accepts
   `text/plain` or `application/openmetrics-text`. Remote-Write 1.0 requires
   `Content-Encoding: snappy`, `Content-Type: application/x-protobuf` (optionally
-  `proto=prometheus.WriteRequest`) and `X-Prometheus-Remote-Write-Version: 0.1.0`, answers
-  `204` with that version header, and maps malformed payloads to `400
+  `proto=prometheus.WriteRequest`) and `X-Prometheus-Remote-Write-Version: 0.1.0` when
+  supplied (a missing header is accepted for older senders; any other value is rejected
+  with `400`), answers `204` with that version header, and maps malformed payloads to `400
   E_MONITOR_BAD_PROMETHEUS` and unsupported media or headers to `415
   E_MONITOR_UNSUPPORTED_MEDIA`; the node HTTP reader returns raw buffers for protobuf and
   text media types, and extension error codes are registered in the node catalogue so their
@@ -760,7 +762,7 @@ node HTTP composition root only when their capability switch is enabled:
   receiver on the same endpoint: `remote-write.ts` selects the schema strictly from the
   `Content-Type` `proto` parameter (`io.prometheus.write.v2.Request` selects 2.0; absent or
   `prometheus.WriteRequest` selects 1.0; the `X-Prometheus-Remote-Write-Version` header is
-  informational for 2.0 and remains required as `0.1.0` when no proto parameter is sent so a
+  informational for 2.0 and must be absent or `0.1.0` when no proto parameter is sent so a
   2.0 payload can never be mis-decoded), while `remote-write-v2.ts` decodes the interned
   `symbols` table (index 0 must be the empty string, strict UTF-8), packed or unpacked
   `labels_refs` and exemplar references (even length, uint32 range, symbol bounds), samples
@@ -770,10 +772,10 @@ node HTTP composition root only when their capability switch is enabled:
   or encodings return `415`. Requests must use Snappy blocks, native histograms are rejected
   explicitly with `400 E_MONITOR_BAD_PROMETHEUS` instead of being silently dropped, and
   exemplars and metadata are validated but not persisted. The `204` response reports
-  `X-Prometheus-Remote-Write-Samples-Written` (admitted finite samples),
+  `X-Prometheus-Remote-Write-Samples-Written` (admitted samples),
   `X-Prometheus-Remote-Write-Histograms-Written: 0`,
-  `X-Prometheus-Remote-Write-Exemplars-Written: 0` and `Accept-Encoding: snappy`; Remote-Write
-  1.0 keeps its prior headers and error mappings. Honest limits: framed Snappy stays rejected
+  `X-Prometheus-Remote-Write-Exemplars-Written` (validated exemplars) and
+  `Accept-Encoding: snappy`; Remote-Write 1.0 keeps its prior headers and error mappings. Honest limits: framed Snappy stays rejected
   (the specification mandates block format), native histograms, exemplars and metadata have
   no storage, no string functions beyond `label_replace`/`label_join` or bitwise
   operators in the PromQL subset, no TSBS throughput numbers yet, classic
@@ -845,6 +847,31 @@ node HTTP composition root only when their capability switch is enabled:
   extrapolation clamps the boundary gap before the zero-point limit, matching
   Prometheus `extrapolatedRate`. Values, labels and errors were checked against the
   same binary with 141 differential queries and zero mismatches.
+  D-N12b hardens the Prometheus receiver against the official `prometheus/compliance`
+  Remote-Write v2 suite. `wire.ts` parses RFC 9110 `Content-Type` parameters
+  (case-insensitive names, quoted and escaped values, order independence, duplicate, flag,
+  unterminated and trailing-semicolon malformed detection), rejects parameters outside the
+  closed `proto`/`mode` set, and every `415` error carries RFC 7694 `Accept:
+  application/x-protobuf;proto=io.prometheus.write.v2.Request` and `Accept-Encoding: snappy`
+  through the package error headers into `writeProblem()`. The node HTTP server reads the
+  remote-write path as a raw buffer even for unknown media types so unsupported
+  `Content-Type` values reach the adapter and answer `415` instead of a JSON parse `400`.
+  Remote-Write 2.0 validates mode semantics (`stateless` and `stateless-st` require metadata
+  type, reject metadata-only/exemplar-only series and classic histogram samples under
+  `HISTOGRAM` metadata, and `stateless-st` requires `start_timestamp` on non-stale counter
+  samples), allows UTF-8 metric and label names (surfacing them in items instead of relying
+  on `400` rejection), preserves `NaN`/`+Inf`/`-Inf`/`StaleNaN` as tagged strings restored by
+  PromQL evaluation, reports exemplar counts in `X-Prometheus-Remote-Write-Exemplars-Written`,
+  and rejects out-of-order samples with `400` using per-tenant per-series high-watermarks
+  loaded from `obs_metrics` and updated only after a successful commit; empty batches
+  short-circuit the engine commit. Native histograms, metadata and exemplars still have no
+  storage table. The official compliance receiver suite runs in CI in the
+  `monitor-remote-write-compliance` job against a real `novadb` process (pinned
+  `prometheus/compliance` commit `1f3b4785`). Honest limits: framed Snappy stays rejected,
+  native histogram requests are still refused with `400` (the compliance suite's 4xx branch
+  tolerates this, so its PASS does not imply histogram support), exemplar/metadata writes
+  are counted but not persisted, and TSBS/1.34M series throughput and p99 readings remain
+  open.
 - **AWS (`packages/extensions/aws`, `@agentix-e/novadb-extension-aws`).** Exposes
   `GET`/`POST /admin/aws/credentials` over a closed provider chain (`default`, `env`, `ini`,
   `instance-metadata`, `token-file`) with expiry bounds, refuses embedded access keys or

@@ -345,7 +345,7 @@ function checkQueryKeys(url: URL, allowed: ReadonlySet<string>): void {
   }
 }
 
-async function readBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
+async function readBody(req: IncomingMessage, maxBytes: number, raw = false): Promise<unknown> {
   const declared = req.headers['content-length'];
   if (declared !== undefined && Number(declared) > maxBytes) {
     throw new NovaError('E_PAYLOAD_TOO_LARGE', `request body exceeds ${maxBytes} bytes`);
@@ -364,6 +364,7 @@ async function readBody(req: IncomingMessage, maxBytes: number): Promise<unknown
   const contentType = headerValue(req.headers['content-type']);
   const mediaType = contentType === undefined ? '' : contentType.split(';')[0]!.trim().toLowerCase();
   if (
+    raw ||
     mediaType === 'application/x-protobuf' ||
     mediaType === 'application/openmetrics-text' ||
     mediaType === 'text/plain' ||
@@ -448,9 +449,17 @@ function dataPlaneOperation(method: string, pathname: string, ontologyEnabled: b
 function writeProblem(res: ServerResponse, error: NovaError): void {
   const body = Buffer.from(JSON.stringify(error.toProblem()), 'utf8');
   const retryAfter = error.context?.retryAfterSeconds;
+  const headers = (error as { readonly headers?: unknown }).headers;
+  const extraHeaders: Record<string, string> = {};
+  if (typeof headers === 'object' && headers !== null && !Array.isArray(headers)) {
+    for (const [name, value] of Object.entries(headers as Record<string, unknown>)) {
+      if (typeof value === 'string') extraHeaders[name] = value;
+    }
+  }
   res.writeHead(error.status, {
     'content-type': 'application/problem+json; charset=utf-8',
     'content-length': String(body.length),
+    ...extraHeaders,
     ...(typeof retryAfter === 'number' ? { 'retry-after': String(retryAfter) } : {}),
   });
   res.end(body);
@@ -728,6 +737,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         return rows;
       },
       commit(table, items, idempotencyKey, ctx) {
+        if (items.length === 0) {
+          return { applied: 0, duplicate: false, committed: 0 };
+        }
         const exists = engine
           .listTables(1000, undefined, ctx.tenant)
           .tables.some((entry) => entry.tableName === table);
@@ -1984,7 +1996,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       const keyHeader = headerValue(req.headers['idempotency-key']);
       let body: unknown;
       if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
-        body = await readBody(req, config.limits.maxBodyBytes);
+        body = await readBody(
+          req,
+          config.limits.maxBodyBytes,
+          pathname === '/ingestion/prometheus/remote-write',
+        );
       }
       const ctx: RequestContext = {
         method,
