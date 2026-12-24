@@ -72,6 +72,9 @@ const API_API_VERSIONS = 18;
 const API_CREATE_TOPICS = 19;
 const API_SASL_AUTHENTICATE = 36;
 
+/** Upper bound for partitions created through CreateTopics. */
+const KAFKA_MAX_PARTITIONS = 64;
+
 const API_VERSION_RANGES: ReadonlyMap<number, readonly [number, number]> = new Map([
   [API_PRODUCE, [0, 7]],
   [API_FETCH, [0, 5]],
@@ -309,6 +312,7 @@ function firstTopic(apiKey: number, apiVersion: number, body: Buffer): string | 
 interface MetadataEntry {
   readonly name: string;
   readonly errorCode: number;
+  readonly partitions: number;
 }
 
 function writeMetadataBody(
@@ -327,9 +331,10 @@ function writeMetadataBody(
   for (const entry of entries) {
     writer.int16(entry.errorCode).string(entry.name);
     if (apiVersion >= 1) writer.int8(0);
-    writer.int32(entry.errorCode === 0 ? 1 : 0);
-    if (entry.errorCode === 0) {
-      writer.int16(0).int32(0).int32(0).int32(1).int32(0).int32(1).int32(0);
+    const partitionCount = entry.errorCode === 0 ? entry.partitions : 0;
+    writer.int32(partitionCount);
+    for (let partition = 0; partition < partitionCount; partition += 1) {
+      writer.int16(0).int32(partition).int32(0).int32(1).int32(0).int32(1).int32(0);
     }
   }
 }
@@ -346,7 +351,7 @@ function errorResponse(
   const writer = new FrameWriter();
   if (apiKey === API_METADATA) {
     writeMetadataBody(writer, apiVersion, state.localHost, state.localPort, [
-      { name: topic, errorCode },
+      { name: topic, errorCode, partitions: 0 },
     ]);
   } else if (apiKey === API_PRODUCE) {
     writer.int32(1).string(topic).int32(1).int32(0).int16(errorCode).int64(-1);
@@ -446,17 +451,21 @@ function metadataResponse(
       }
     }
     names.sort();
-    for (const name of names) entries.push({ name, errorCode: 0 });
+    for (const name of names) {
+      const queue = state.store.queue(state.tenant, MQS_DEFAULT_PROJECT, name)!;
+      entries.push({ name, errorCode: 0, partitions: queue.partitions });
+    }
   } else {
     for (let index = 0; index < requestedCount; index += 1) {
       const name = reader.string() as string;
       const resourceId = queueResourceId(MQS_DEFAULT_PROJECT, name);
-      if (state.store.queue(state.tenant, MQS_DEFAULT_PROJECT, name) === undefined) {
-        entries.push({ name, errorCode: 3 });
+      const queue = state.store.queue(state.tenant, MQS_DEFAULT_PROJECT, name);
+      if (queue === undefined) {
+        entries.push({ name, errorCode: 3, partitions: 0 });
       } else if (!isAuthorized(state, 'mqs.queue:describe', MQS_QUEUE_TYPE, resourceId)) {
-        entries.push({ name, errorCode: 29 });
+        entries.push({ name, errorCode: 29, partitions: 0 });
       } else {
-        entries.push({ name, errorCode: 0 });
+        entries.push({ name, errorCode: 0, partitions: queue.partitions });
       }
     }
   }
@@ -488,7 +497,7 @@ function produceResponse(
       const recordSet = reader.bytes();
       let errorCode = 0;
       let baseOffset = -1;
-      if (queue === undefined || partition !== 0) {
+      if (queue === undefined || partition < 0 || partition >= queue.partitions) {
         errorCode = 3;
       } else if (
         !isAuthorized(
@@ -506,8 +515,9 @@ function produceResponse(
             const message = state.store.append(queue, {
               body: record.value,
               sentAtMs: record.timestampMs > 0 ? record.timestampMs : state.now(),
+              partition,
             });
-            if (baseOffset < 0) baseOffset = message.seq - 1;
+            if (baseOffset < 0) baseOffset = message.offset;
             mutated = true;
           }
         } catch (error) {
@@ -576,10 +586,10 @@ function collectFetchEntries(
 ): readonly FetchEntryResult[] {
   return requests.map((request) => {
     const queue = state.store.queue(state.tenant, MQS_DEFAULT_PROJECT, request.topic);
-    if (queue === undefined || request.partition !== 0) {
+    if (queue === undefined || request.partition < 0 || request.partition >= queue.partitions) {
       return { topic: request.topic, partition: request.partition, errorCode: 3, highWatermark: 0, records: [] };
     }
-    const highWatermark = queue.nextSeq - 1;
+    const highWatermark = queue.partitionNext[request.partition] as number;
     const allowed = isAuthorized(
       state,
       'mqs.subscription:receive',
@@ -601,14 +611,15 @@ function collectFetchEntries(
     const budget = request.maxBytes > 0 ? request.maxBytes : FETCH_DEFAULT_PARTITION_BYTES;
     const records: KafkaLogRecord[] = [];
     let used = 0;
-    const ordered = [...queue.messages.values()].sort((left, right) => left.seq - right.seq);
+    const ordered = [...queue.messages.values()]
+      .filter((message) => message.partition === request.partition)
+      .sort((left, right) => left.offset - right.offset);
     for (const message of ordered) {
       if (records.length >= FETCH_MAX_RECORDS) break;
-      const offset = message.seq - 1;
-      if (offset < request.fetchOffset) continue;
+      if (message.offset < request.fetchOffset) continue;
       const size = Buffer.byteLength(message.body, 'utf8') + 32;
       if (records.length > 0 && used + size > budget) break;
-      records.push({ offset, timestampMs: message.sentAtMs, value: message.body });
+      records.push({ offset: message.offset, timestampMs: message.sentAtMs, value: message.body });
       used += size;
     }
     return { topic: request.topic, partition: request.partition, errorCode: 0, highWatermark, records };
@@ -691,7 +702,7 @@ function listOffsetsResponse(
       if (apiVersion === 0) reader.int32();
       let errorCode = 0;
       let offset = -1;
-      if (queue === undefined || partition !== 0) {
+      if (queue === undefined || partition < 0 || partition >= queue.partitions) {
         errorCode = 3;
       } else if (
         !isAuthorized(
@@ -703,7 +714,7 @@ function listOffsetsResponse(
       ) {
         errorCode = 29;
       } else {
-        offset = resolveOffset(queue, timestamp);
+        offset = resolveOffset(queue, partition, timestamp);
       }
       if (apiVersion === 0) {
         writer.int32(partition).int16(errorCode);
@@ -717,12 +728,14 @@ function listOffsetsResponse(
   return frameResponse(correlationId, writer.build());
 }
 
-function resolveOffset(queue: MqsQueueState, timestamp: number): number {
-  if (timestamp === -1) return queue.nextSeq - 1;
+function resolveOffset(queue: MqsQueueState, partition: number, timestamp: number): number {
+  if (timestamp === -1) return queue.partitionNext[partition] as number;
   if (timestamp === -2) return 0;
-  const ordered = [...queue.messages.values()].sort((left, right) => left.seq - right.seq);
+  const ordered = [...queue.messages.values()]
+    .filter((message) => message.partition === partition)
+    .sort((left, right) => left.offset - right.offset);
   for (const message of ordered) {
-    if (message.sentAtMs >= timestamp) return message.seq - 1;
+    if (message.sentAtMs >= timestamp) return message.offset;
   }
   return -1;
 }
@@ -734,10 +747,11 @@ function createTopicsResponse(
 ): Buffer {
   const reader = new FrameReader(body);
   const count = reader.int32();
-  const topics: string[] = [];
+  const topics: { readonly name: string; readonly numPartitions: number }[] = [];
   for (let topicIndex = 0; topicIndex < count; topicIndex += 1) {
-    topics.push(reader.string() as string);
-    reader.int32();
+    const name = reader.string() as string;
+    const numPartitions = reader.int32();
+    topics.push({ name, numPartitions });
     reader.int16();
     const assignments = reader.int32();
     for (let assignment = 0; assignment < assignments; assignment += 1) {
@@ -754,9 +768,10 @@ function createTopicsResponse(
   reader.int32();
   const writer = new FrameWriter().int32(topics.length);
   const timestamp = state.now();
-  for (const name of topics) {
+  for (const { name, numPartitions } of topics) {
     let errorCode = 0;
     let message: string | null = null;
+    const partitions = numPartitions === -1 ? 1 : numPartitions;
     if (!isValidQueueName(name)) {
       errorCode = 42;
       message = 'invalid topic name';
@@ -770,7 +785,12 @@ function createTopicsResponse(
     ) {
       errorCode = 29;
       message = 'not authorized';
-    } else if (state.store.queue(state.tenant, MQS_DEFAULT_PROJECT, name) === undefined) {
+    } else if (state.store.queue(state.tenant, MQS_DEFAULT_PROJECT, name) !== undefined) {
+      errorCode = 0;
+    } else if (partitions < 1 || partitions > KAFKA_MAX_PARTITIONS) {
+      errorCode = 37;
+      message = 'invalid partitions';
+    } else {
       const attributes = new Map<string, string>(Object.entries(DEFAULT_QUEUE_ATTRIBUTES));
       const fifo = name.endsWith('.fifo');
       attributes.set('FifoQueue', String(fifo));
@@ -782,6 +802,7 @@ function createTopicsResponse(
         attributes,
         new Map(),
         timestamp,
+        partitions,
       );
       state.store.save();
       state.governance?.ensureResource(state.tenant, MQS_QUEUE_TYPE, queueResourceId(MQS_DEFAULT_PROJECT, name), {
@@ -1054,7 +1075,7 @@ function offsetCommitResponse(
       const metadata = reader.string();
       let errorCode = groupError;
       if (errorCode === 0) {
-        if (queue === undefined || partition !== 0) {
+        if (queue === undefined || partition < 0 || partition >= queue.partitions) {
           errorCode = 3;
         } else {
           state.store.commitOffset(

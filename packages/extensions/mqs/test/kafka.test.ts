@@ -387,11 +387,11 @@ function metadataBody(topics: readonly string[] | null): Buffer {
 }
 
 function createTopicsBody(
-  topics: readonly { name: string; assignment?: boolean; config?: boolean }[],
+  topics: readonly { name: string; partitions?: number; assignment?: boolean; config?: boolean }[],
 ): Buffer {
   const writer = new TestWriter().i32(topics.length);
   for (const topic of topics) {
-    writer.str(topic.name).i32(1).i16(1);
+    writer.str(topic.name).i32(topic.partitions ?? 1).i16(1);
     if (topic.assignment === true) {
       writer.i32(1).i32(0).i32(1).i32(0);
     } else {
@@ -2115,6 +2115,279 @@ test('kafka listener orders pipelined frames around a long poll and caps bulk fe
     healthy.client.close();
     await waitClosed(healthy.socket);
     client.close();
+    await waitClosed(socket);
+  } finally {
+    await listener.close();
+  }
+});
+
+test('kafka multi-partition topics route produce, fetch, offsets and commits per partition', async () => {
+  let clock = 1000;
+  const store = createMqsStore({ now: () => clock });
+  const { listener, port } = await startPlain({ store, now: () => clock });
+  try {
+    const { client, socket } = await connectPlain(port);
+
+const invalid = await client.request(
+      19,
+      0,
+      createTopicsBody([
+        { name: 'zero', partitions: 0 },
+        { name: 'huge', partitions: 65 },
+      ]),
+    );
+    assert.equal(invalid.i32(), 2);
+    assert.deepEqual(
+      { topic: invalid.str(), error: invalid.i16(), message: invalid.str() },
+      { topic: 'zero', error: 37, message: 'invalid partitions' },
+    );
+    assert.deepEqual(
+      { topic: invalid.str(), error: invalid.i16(), message: invalid.str() },
+      { topic: 'huge', error: 37, message: 'invalid partitions' },
+    );
+    assert.equal(store.queue('acme', 'default', 'zero'), undefined);
+    assert.equal(store.queue('acme', 'default', 'huge'), undefined);
+
+const created = await client.request(
+      19,
+      0,
+      createTopicsBody([
+        { name: 'fanout', partitions: 3 },
+        { name: 'auto' },
+      ]),
+    );
+    assert.equal(created.i32(), 2);
+    assert.deepEqual(
+      { topic: created.str(), error: created.i16(), message: created.str() },
+      { topic: 'fanout', error: 0, message: null },
+    );
+    assert.deepEqual(
+      { topic: created.str(), error: created.i16(), message: created.str() },
+      { topic: 'auto', error: 0, message: null },
+    );
+    assert.equal(store.queue('acme', 'default', 'fanout')?.partitions, 3);
+    assert.equal(store.queue('acme', 'default', 'auto')?.partitions, 1);
+
+const meta = parseMetadata(
+      await client.request(3, 1, metadataBody(['fanout', 'auto'])),
+      1,
+    );
+    assert.deepEqual(
+      meta.topics[0]!.partitions.map((entry) => [
+        entry.partition,
+        entry.leader,
+        entry.replicas,
+        entry.isr,
+      ]),
+      [
+        [0, 0, [0], [0]],
+        [1, 0, [0], [0]],
+        [2, 0, [0], [0]],
+      ],
+    );
+    assert.equal(meta.topics[1]!.partitions.length, 1);
+    const listMeta = parseMetadata(await client.request(3, 1, metadataBody(null)), 1);
+    assert.equal(listMeta.topics.find((topic) => topic.name === 'fanout')!.partitions.length, 3);
+
+const first = parseProduce(
+      await client.request(
+        0,
+        2,
+        produceBody([
+          {
+            topic: 'fanout',
+            partition: 0,
+            records: encodeRecords([
+              { value: 'p0-a', timestamp: 10 },
+              { value: 'p0-b', timestamp: 20 },
+            ]),
+          },
+          { topic: 'fanout', partition: 1, records: encodeRecords([{ value: 'p1-a', timestamp: 15 }]) },
+          { topic: 'fanout', partition: 2, records: encodeRecords([{ value: 'p2-a', timestamp: 30 }]) },
+        ]),
+      ),
+      2,
+    );
+    assert.deepEqual(
+      first.entries.map((entry) => [entry.partition, entry.errorCode, entry.baseOffset]),
+      [
+        [0, 0, 0],
+        [1, 0, 0],
+        [2, 0, 0],
+      ],
+    );
+const second = parseProduce(
+      await client.request(
+        0,
+        2,
+        produceBody([
+          { topic: 'fanout', partition: 0, records: encodeRecords([{ value: 'p0-c', timestamp: 40 }]) },
+        ]),
+      ),
+      2,
+    );
+    assert.equal(second.entries[0]!.baseOffset, 2);
+    const outOfRange = parseProduce(
+      await client.request(
+        0,
+        2,
+        produceBody([
+          { topic: 'fanout', partition: 3, records: encodeRecords([{ value: 'bad', timestamp: 50 }]) },
+        ]),
+      ),
+      2,
+    );
+    assert.equal(outOfRange.entries[0]!.errorCode, 3);
+    assert.equal(outOfRange.entries[0]!.baseOffset, -1);
+
+const fetched = parseFetch(
+      await client.request(
+        1,
+        2,
+        fetchBody([
+          { topic: 'fanout', partition: 0, offset: 0 },
+          { topic: 'fanout', partition: 1, offset: 0 },
+          { topic: 'fanout', partition: 3, offset: 0 },
+        ]),
+      ),
+      2,
+    );
+    assert.deepEqual(
+      fetched.entries.map((entry) => ({
+        partition: entry.partition,
+        errorCode: entry.errorCode,
+        highWatermark: entry.highWatermark,
+        records: entry.records.map((record) => [record.offset, record.value]),
+      })),
+      [
+        {
+          partition: 0,
+          errorCode: 0,
+          highWatermark: 3,
+          records: [
+            [0, 'p0-a'],
+            [1, 'p0-b'],
+            [2, 'p0-c'],
+          ],
+        },
+        { partition: 1, errorCode: 0, highWatermark: 1, records: [[0, 'p1-a']] },
+        { partition: 3, errorCode: 3, highWatermark: 0, records: [] },
+      ],
+    );
+const tail = parseFetch(
+      await client.request(1, 1, fetchBody([{ topic: 'fanout', partition: 0, offset: 2 }])),
+      1,
+    );
+    assert.deepEqual(
+      tail.entries[0]!.records.map((record) => [record.offset, record.value]),
+      [[2, 'p0-c']],
+    );
+    const past = parseFetch(
+      await client.request(1, 1, fetchBody([{ topic: 'fanout', partition: 0, offset: 4 }])),
+      1,
+    );
+    assert.equal(past.entries[0]!.errorCode, 1);
+    assert.equal(past.entries[0]!.highWatermark, 3);
+
+const latest = parseListOffsets(
+      await client.request(
+        2,
+        1,
+        listOffsetsBody(
+          [
+            { topic: 'fanout', partition: 0, timestamp: -1 },
+            { topic: 'fanout', partition: 1, timestamp: -1 },
+            { topic: 'fanout', partition: 2, timestamp: -1 },
+            { topic: 'fanout', partition: 3, timestamp: -1 },
+          ],
+          false,
+        ),
+      ),
+      1,
+    );
+    assert.deepEqual(
+      latest.entries.map((entry) => [entry.partition, entry.errorCode, entry.offset]),
+      [
+        [0, 0, 3],
+        [1, 0, 1],
+        [2, 0, 1],
+        [3, 3, -1],
+      ],
+    );
+const earliest = parseListOffsets(
+      await client.request(
+        2,
+        0,
+        listOffsetsBody([{ topic: 'fanout', partition: 0, timestamp: -2 }], true),
+      ),
+      0,
+    );
+    assert.equal(earliest.entries[0]!.offset, 0);
+const byTime = parseListOffsets(
+      await client.request(
+        2,
+        1,
+        listOffsetsBody(
+          [
+            { topic: 'fanout', partition: 0, timestamp: 30 },
+            { topic: 'fanout', partition: 1, timestamp: 100 },
+          ],
+          false,
+        ),
+      ),
+      1,
+    );
+    assert.deepEqual(
+      byTime.entries.map((entry) => [entry.partition, entry.offset]),
+      [
+        [0, 2],
+        [1, -1],
+      ],
+    );
+
+const commitBody = new TestWriter()
+      .str('workers')
+      .i32(1)
+      .str('fanout')
+      .i32(2)
+      .i32(1)
+      .i64(1)
+      .str('done')
+      .i32(3)
+      .i64(0)
+      .str('bad')
+      .build();
+    const commit = await client.request(8, 0, commitBody);
+    assert.equal(commit.i32(), 1);
+    assert.equal(commit.str(), 'fanout');
+    assert.equal(commit.i32(), 2);
+    assert.deepEqual(
+      [commit.i32(), commit.i16(), commit.i32(), commit.i16()],
+      [1, 0, 3, 3],
+    );
+const committed = store.groupOffsets('acme', 'workers');
+    assert.deepEqual(
+      committed.map((entry) => [entry.topic, entry.partition, entry.offset, entry.metadata]),
+      [['fanout', 1, 1, 'done']],
+    );
+const fetchedOffsets = await client.request(
+      9,
+      1,
+      new TestWriter().str('workers').i32(1).str('fanout').i32(2).i32(1).i32(3).build(),
+    );
+    assert.equal(fetchedOffsets.i32(), 1);
+    assert.equal(fetchedOffsets.str(), 'fanout');
+    assert.equal(fetchedOffsets.i32(), 2);
+    assert.equal(fetchedOffsets.i32(), 1);
+    assert.equal(fetchedOffsets.i64(), 1);
+    assert.equal(fetchedOffsets.str(), 'done');
+    assert.equal(fetchedOffsets.i16(), 0);
+    assert.equal(fetchedOffsets.i32(), 3);
+    assert.equal(fetchedOffsets.i64(), -1);
+    assert.equal(fetchedOffsets.str(), '');
+    assert.equal(fetchedOffsets.i16(), 0);
+
+client.close();
     await waitClosed(socket);
   } finally {
     await listener.close();

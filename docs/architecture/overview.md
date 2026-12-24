@@ -957,7 +957,7 @@ and the condition-language authorization layer are not yet emitted; snapshots ar
 committed ontology records only, so catalog/binding/vocabulary commit artifacts, ABox
 generation from table rows and `ontology.mapping.sync` scanning remain open.
 
-### 3.13 MQS shared queue store, subscriptions, SQS protocol surface, Kafka binary wire and governance plane (D-N8q, D-N8r, D-N8u, D-N8v, D-N8w, D-N8x, D-N8y, D-N8z, D-N9a, D-N9b, D-N9z)
+### 3.13 MQS shared queue store, subscriptions, SQS protocol surface, Kafka binary wire, multi-partition topics and governance plane (D-N8q, D-N8r, D-N8u, D-N8v, D-N8w, D-N8x, D-N8y, D-N8z, D-N9a, D-N9b, D-N9z, D-N12a)
 
 `packages/extensions/mqs/src/wire.ts` encodes and decodes the two AWS SQS wire protocols
 and `sqs.ts` owns the queue plane; the MQS gateway registers a single `POST /` route that
@@ -1224,6 +1224,28 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
   the Pub/Sub topic route and subscription creation register governed resources, and
   `DeleteQueue`/`DeleteSubscription` unregister them.
 
+**Multi-partition Kafka topics (D-N12a).** A queue carries a `partitions` count (1-64,
+default 1) and a mutable `partitionNext` offset counter array, and every message records
+the `partition` it belongs to plus a per-partition `offset` that starts at 0 and is never
+reused after purge or restart. `CreateTopics` reads `numPartitions` from the request:
+`-1` means 1, values below 1 or above 64 answer error code 37 (`invalid partitions`)
+without creating the queue, and existing topics still answer success without changes.
+`Metadata` reports one partition entry per partition (partition index, leader 0, replicas
+`[0]`, ISR `[0]`). `Produce` validates `0 <= partition < partitions` (code 3 otherwise),
+appends the decoded records to that partition and returns the first assigned offset as
+`baseOffset`. `Fetch` validates the partition, uses that partition's next offset as the
+high watermark, filters and orders records by per-partition offset and keeps the 100
+record and `maxBytes` budgets. `ListOffsets` resolves `-1` to the partition's next offset,
+`-2` to 0 and other timestamps to the first record in the partition whose `sentAtMs` is at
+or after the timestamp. `OffsetCommit` validates the partition range and stores the
+committed offset per `(topic, partition)`; `OffsetFetch` already returns stored offsets
+per partition. Queues created through SQS or Pub/Sub keep `partitions = 1` and messages
+without an explicit partition default to partition 0, so SQS sequence ordering and
+Pub/Sub subscriptions are unchanged. Legacy `mqs-state.json` queues without `partitions`
+or `partitionNext` load as one partition with `partitionNext = [nextSeq - 1]`, and legacy
+messages load with `partition = 0` and `offset = seq - 1`. The store rejects out-of-range
+partitions and non-positive partition counts with `RangeError`.
+
 Honest limits: the queue plane is not integrated with the commit-chain WAL and has no CDC
 yet; the root route has no `dataPlaneOperation` mapping; queue resource policies cover SQS
 actions only (Pub/Sub and Kafka paths stay on governance bindings) and populate only
@@ -1231,7 +1253,8 @@ actions only (Pub/Sub and Kafka paths stay on governance bindings) and populate 
 `aws:ResourceTag/<key>`, `aws:SourceIp`, `aws:SecureTransport` and `aws:UserAgent`
 (other service-supplied AWS context keys such as `aws:SourceArn` stay absent, so positive
 conditions on them fail and `Null` can test their absence); and the Kafka listener
-supports one logical partition per queue, no transactions (compressed and magic-2
+supports 1-64 partitions per queue created through CreateTopics `numPartitions` (SQS and
+Pub/Sub queues stay single-partition), no transactions (compressed and magic-2
 batches decode, control batches are skipped, but transactional coordinator APIs are not
 served), no idempotent-producer sequence tracking, classic non-flexible consumer groups
 only (in-memory membership, persistent committed offsets, no static membership or

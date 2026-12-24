@@ -2901,8 +2901,49 @@ document faces over committed ontology records, with an `ontology` startup block
   the same routes and bearer semantics as before, has no per-client identity or CN
   allowlist beyond CA trust, and rotation state is in memory (a restarted CLI re-reads its
   original file paths); cross-group atomic coordination, OWL 2 DL classification,
-  PostgreSQL wire gaps, Monitor official compliance/TSBS readings and MQS multi-partition
-  governance remain open P1 items.
+  PostgreSQL wire gaps, Monitor official compliance/TSBS readings and MQS group-control
+  governance bindings remain open P1 items.
+
+## D-N12a corrections (MQS Kafka multi-partition topics)
+
+- **Gap.** D-N9b and D-N9z brought Kafka record batches and classic consumer groups, but
+  every queue still had exactly one logical partition: Metadata always advertised
+  partition 0, Produce/Fetch/ListOffsets/OffsetCommit rejected any other partition with
+  error code 3, and CreateTopics ignored `numPartitions`. Kafka clients therefore could
+  not fan a topic out across partitions or balance a consumer group over more than one
+  partition.
+- **Corrections.** `store.ts` adds `partitions`, `partitionNext`, per-message `partition`
+  and `offset`, an optional `addQueue(..., partitions)` argument, `partition` on
+  `MqsAppendInput`, out-of-range `RangeError` guards, persisted partition state and legacy
+  state normalization (one partition, `partitionNext = [nextSeq - 1]`, message offset
+  `seq - 1`). `kafka.ts` reads `numPartitions` in CreateTopics (rejecting `< 1` and `> 64`
+  with error code 37), emits one Metadata partition entry per partition, enforces
+  `0 <= partition < partitions` in Produce/Fetch/ListOffsets/OffsetCommit, writes and reads
+  per-partition offsets and high watermarks, and resolves `ListOffsets` per partition.
+- **Evidence.** `packages/extensions/mqs/test/kafka.test.ts` gains a raw-wire test covering
+  create validation (0 and 65 partitions answer 37), three-partition Metadata, Produce to
+  partitions 0/1/2 with per-partition base offsets, out-of-range Produce error 3, Fetch
+  per partition with high watermarks and `OFFSET_OUT_OF_RANGE`, ListOffsets latest/earliest
+  and timestamp per partition, OffsetCommit partition validation and OffsetFetch per
+  partition. New `packages/extensions/mqs/test/partitions.test.ts` covers store offset
+  assignment, out-of-range and invalid-count `RangeError`s, monotonic offsets across purge
+  and restart, and legacy state upgrade. `packages/node/test/mqs-kafka-client.test.ts`
+  adds a real `kafkajs@2.2.4` test: three-partition topic metadata, explicit-partition
+  produce, `fetchTopicOffsets` high watermarks, two consumers sharing the group and
+  consuming 11 messages exactly once with per-partition commits summing to 11. Coverage
+  gate result: 843 real tests (842 pass, one `psql` skip), 134 source files at or above
+  95 percent in all four dimensions with 112 at 100 percent (`store.ts` 100 percent,
+  `kafka.ts` 99.05 percent branches), lint clean across 289 modules, layout gate 11
+  documented packages with 0 deviations, documentation gate passing; cost CNY 0.
+- **Honest remaining.** Partition counts are fixed at creation (no CreatePartitions or
+  automatic partition assignment/healing), records are still not keyed by the broker
+  (clients pick a partition; no broker-side murmur2 partitioning of keyed records),
+  replication factor and assignment lists in CreateTopics are ignored (single broker,
+  replicas `[0]`), consumer-group assignments remain opaque client-computed metadata, SQS
+  and Pub/Sub queues remain single-partition, and non-flexible protocol versions,
+  transactions, idempotent producers and snappy/lz4 remain unsupported. Cross-group
+  atomic coordination, OWL 2 DL classification, PostgreSQL wire gaps and Monitor official
+  compliance/TSBS readings remain open P1 items.
 
 ## Rules for future iterations
 

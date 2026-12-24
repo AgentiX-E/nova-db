@@ -1323,7 +1323,7 @@ Kafka requests continue to rely on governance bindings. Policy conditions only s
 service-supplied AWS context keys such as `aws:SourceArn` are absent). Every Pub/Sub, SQS
 and Kafka request is authorized against the governance document (7.7.3).
 
-#### 7.7.2 MQS Kafka binary wire listener (D-N8u, D-N9b, D-N9z)
+#### 7.7.2 MQS Kafka binary wire listener (D-N8u, D-N9b, D-N9z, D-N12a)
 
 When `config.extensions.mqs` is true and `config.mqs.kafka.enabled` is true, the server
 also opens a Kafka non-flexible binary listener on the shared queue store, so Kafka
@@ -1364,12 +1364,12 @@ apiKey, `int16` apiVersion, `int32` correlationId, nullable client id):
 | ApiKey | Versions | Behavior |
 |---|---|---|
 | ApiVersions (18) | 0–2 | Returns an error code (0) and the seventeen advertised ApiKeys with their version ranges; v1+ appends `throttle_time_ms` |
-| Metadata (3) | 0–4 | Broker node (`mqs.kafka.host` and the listener port), controller id, rack and `isInternal` (v1+), cluster id (v2+), throttle (v3+), partition leader and replicas; explicit topics answer per-topic error codes (`0` authorized, `3` missing, `29` existing but unauthorized with zero partitions), explicit `-1` lists only authorized queues sorted by name |
-| CreateTopics (19) | 0 | Creates a queue with default attributes; `*.fifo` becomes a FIFO queue; invalid SQS queue names answer error code 42; new queues are persisted |
-| Produce (0) | 0–7 | Accepts `transactionalId` (v3+), decodes legacy message sets (magic 0/1) and magic-2 record batches including gzip and zstd compression, appends each record through the shared queue store (record timestamp becomes `sentAtMs`, zero uses server time; null values become empty bodies) and persists; per-partition base offset and `logStartOffset` (v5+); error code 3 for unknown topics or non-zero partitions; `acks=0` produces no response |
-| Fetch (1) | 0–5 | Returns up to 100 records from the requested offset within a per-partition `maxBytes` budget (default 1 MiB, first record always fits) as legacy message sets (v0–v3) or magic-2 batches (v4+), with the high watermark, `lastStableOffset` and aborted transactions (v4+) and `logStartOffset` (v5+); long-polls up to `maxWaitMs` (capped at 5 s) for future offsets; negative offsets or offsets past the high watermark answer error code 1 (`OFFSET_OUT_OF_RANGE`); unknown topics or non-zero partitions answer error code 3 with an empty set |
-| ListOffsets (2) | 0–3 | `timestamp = -1` returns the latest offset, `-2` returns the earliest offset (0), other timestamps return the first record with `sentAtMs` at or after the timestamp or `-1`; v2/v3 prepend `throttle_time_ms` and accept `isolationLevel`; unknown topics answer error code 3 with offset `-1` |
-| OffsetCommit (8) | 0–2 | Commits per-topic/partition group offsets into `mqs-state.json` (v0 has no generation/member fields; v1/v2 validate the member generation when `generationId >= 0`, with `-1` and an empty member for simple commits and `KAFKA_UNKNOWN_MEMBER_ID`/`KAFKA_ILLEGAL_GENERATION`/`KAFKA_REBALANCE_IN_PROGRESS` otherwise); unknown topics or non-zero partitions answer per-partition error code 3 |
+| Metadata (3) | 0–4 | Broker node (`mqs.kafka.host` and the listener port), controller id, rack and `isInternal` (v1+), cluster id (v2+), throttle (v3+), one partition entry per queue partition (leader 0, replicas `[0]`, ISR `[0]`); explicit topics answer per-topic error codes (`0` authorized, `3` missing, `29` existing but unauthorized with zero partitions), explicit `-1` lists only authorized queues sorted by name |
+| CreateTopics (19) | 0 | Creates a queue with default attributes and `numPartitions` partitions (1-64; `-1` or omitted means 1; values below 1 or above 64 answer error code 37 `invalid partitions` and create nothing; existing topics answer success unchanged); `*.fifo` becomes a FIFO queue; invalid SQS queue names answer error code 42; new queues are persisted |
+| Produce (0) | 0–7 | Accepts `transactionalId` (v3+), decodes legacy message sets (magic 0/1) and magic-2 record batches including gzip and zstd compression, appends each record through the shared queue store (record timestamp becomes `sentAtMs`, zero uses server time; null values become empty bodies) and persists; per-partition base offset (`baseOffset` is the first assigned offset of that partition) and `logStartOffset` (v5+); error code 3 for unknown topics or partitions outside `0..partitions-1`; `acks=0` produces no response |
+| Fetch (1) | 0–5 | Returns up to 100 records from the requested offset within a per-partition `maxBytes` budget (default 1 MiB, first record always fits) as legacy message sets (v0–v3) or magic-2 batches (v4+), with the high watermark, `lastStableOffset` and aborted transactions (v4+) and `logStartOffset` (v5+); long-polls up to `maxWaitMs` (capped at 5 s) for future offsets; negative offsets or offsets past the per-partition high watermark answer error code 1 (`OFFSET_OUT_OF_RANGE`); records are filtered and ordered by per-partition offset; unknown topics or partitions outside `0..partitions-1` answer error code 3 with an empty set |
+| ListOffsets (2) | 0–3 | per partition, `timestamp = -1` returns the partition's next offset (high watermark), `-2` returns the earliest offset (0), other timestamps return the first record in that partition with `sentAtMs` at or after the timestamp or `-1`; v2/v3 prepend `throttle_time_ms` and accept `isolationLevel`; unknown topics or partitions outside `0..partitions-1` answer error code 3 with offset `-1` |
+| OffsetCommit (8) | 0–2 | Commits per-topic/partition group offsets into `mqs-state.json` (v0 has no generation/member fields; v1/v2 validate the member generation when `generationId >= 0`, with `-1` and an empty member for simple commits and `KAFKA_UNKNOWN_MEMBER_ID`/`KAFKA_ILLEGAL_GENERATION`/`KAFKA_REBALANCE_IN_PROGRESS` otherwise); unknown topics or partitions outside `0..partitions-1` answer per-partition error code 3 |
 | OffsetFetch (9) | 0–2 | Returns committed offsets, metadata and `committedAtMs` (as a string) for the requested topic/partitions, `-1` with empty metadata for uncommitted partitions, all committed offsets of the group when the topic list is null (`-1`), and an empty result for unknown groups; v2 appends a group-level error code |
 | FindCoordinator (10) | 0–1 | Validates the group key and answers the broker host, port and node id (`0`), or error code 24 (`INVALID_GROUP_ID`) for an empty key |
 | JoinGroup (11) | 0–2 | Joins a classic consumer group with protocol type and candidate assignor protocols: the first member starts a rebalance, anonymous members receive `<clientId or member>-<16 hex>` ids, protocol types must match, and known members are awaited up to a 5 s rebalance grace window; the leader response carries the generation, chosen protocol and member metadata, followers receive an empty member list |
@@ -1408,6 +1408,19 @@ not. Group APIs require SASL when the listener requires it (an unauthenticated r
 answers error code 34 shaped to the API version) but are not yet checked against
 governance resource bindings.
 
+Multi-partition topics: `CreateTopics` creates a queue with `numPartitions` partitions
+(1-64, default 1; `-1` means 1). `Metadata` lists every partition (leader 0, replicas
+`[0]`, ISR `[0]`), and `Produce`, `Fetch`, `ListOffsets` and `OffsetCommit` accept
+partitions `0..partitions-1`; any other partition answers error code 3 and creates
+nothing. Each partition has its own offset sequence starting at 0; offsets stay monotonic
+after `PurgeQueue` and across restarts because the store persists `partitionNext`.
+Messages produced through Kafka carry their partition and offset, while messages written
+through SQS or Pub/Sub default to partition 0 with offsets following the queue sequence;
+SQS/Pub/Sub queues created outside Kafka keep one partition. Legacy `mqs-state.json`
+files without partition metadata load as a single partition with offsets equal to
+`seq - 1`. Partition counts cannot be changed after creation (no CreatePartitions API),
+and the broker does not re-hash record keys: Kafka clients choose the partition.
+
 Kafka APIs are authorized against the governance document (see 7.7.3): Produce requires
 `mqs.queue:send` on `mqs.queue:default:<topic>`, Fetch requires
 `mqs.subscription:receive` on `mqs.subscription:default:<topic>:default`, ListOffsets
@@ -1424,7 +1437,9 @@ error code 29 with message `not authorized` and creates or registers nothing. Th
 username (or the configured `principal` for plaintext sessions) is the principal, and no
 identity is granted implicitly.
 
-Current Kafka limits: the listener supports one logical partition per queue, legacy
+Current Kafka limits: the listener supports 1-64 partitions per queue created through
+CreateTopics `numPartitions` (SQS and Pub/Sub queues stay single-partition) with no
+CreatePartitions or broker-side key hashing, legacy
 message sets (magic 0/1) and magic-2 record batches with gzip or zstd compression but
 not snappy or lz4; there are no transactions, idempotent-producer sequence checks,
 flexible protocol versions or static membership (`group.instance.id`), consumer groups

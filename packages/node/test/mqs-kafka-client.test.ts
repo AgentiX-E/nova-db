@@ -402,3 +402,153 @@ test('kafkajs consumer group rebalances between members', async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('kafkajs consumers share a multi-partition topic and commit offsets per partition', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-mqs-partitions-'));
+  const config = consumerConfig(dir);
+  const server = createNovaServer(config);
+  try {
+    const info = await server.listen();
+    assert.ok(info.kafka !== undefined);
+    const kafka = kafkaClient(info.kafka.port, 'novadb-partition-test');
+    const admin = kafka.admin();
+    const producer = kafka.producer();
+    const consumerA = kafka.consumer({
+      groupId: 'shards',
+      sessionTimeout: 8000,
+      heartbeatInterval: 300,
+      rebalanceTimeout: 6000,
+      maxWaitTimeInMs: 100,
+    });
+    const consumerB = kafka.consumer({
+      groupId: 'shards',
+      sessionTimeout: 8000,
+      heartbeatInterval: 300,
+      rebalanceTimeout: 6000,
+      maxWaitTimeInMs: 100,
+    });
+    try {
+      await admin.connect();
+      await admin.createTopics({
+        topics: [{ topic: 'shards', numPartitions: 3, replicationFactor: 1 }],
+        waitForLeaders: false,
+      });
+      const metadata = await admin.fetchTopicMetadata({ topics: ['shards'] });
+      assert.deepEqual(
+        metadata.topics[0]!.partitions.map((partition) => partition.partitionId),
+        [0, 1, 2],
+      );
+      await producer.connect();
+      const explicit = await producer.send({
+        topic: 'shards',
+        messages: [
+          { partition: 0, value: 'p0-a' },
+          { partition: 0, value: 'p0-b' },
+          { partition: 1, value: 'p1-a' },
+          { partition: 2, value: 'p2-a' },
+          { partition: 2, value: 'p2-b' },
+        ],
+      });
+      assert.deepEqual(
+        explicit
+          .map((entry) => [entry.partition, entry.errorCode, entry.baseOffset])
+          .sort((left, right) => Number(left[0]) - Number(right[0])),
+        [
+          [0, 0, '0'],
+          [1, 0, '0'],
+          [2, 0, '0'],
+        ],
+      );
+      const initialOffsets = await admin.fetchTopicOffsets('shards');
+      assert.deepEqual(
+        initialOffsets.map((entry) => [entry.partition, entry.high, entry.low]),
+        [
+          [0, '2', '0'],
+          [1, '1', '0'],
+          [2, '2', '0'],
+        ],
+      );
+
+      const seen: string[] = [];
+      let committed = 0;
+      await consumerA.connect();
+      await consumerA.subscribe({ topic: 'shards', fromBeginning: true });
+      await consumerA.run({
+        autoCommit: false,
+        eachMessage: async ({ topic, partition, message }) => {
+          const body = message.value === null ? '' : message.value.toString();
+          seen.push(`${partition}:${body}`);
+          await consumerA.commitOffsets([
+            { topic, partition, offset: String(Number(message.offset) + 1) },
+          ]);
+          committed += 1;
+        },
+      });
+      await waitFor(() => committed >= 5);
+      assert.deepEqual(
+        [...seen].sort(),
+        ['0:p0-a', '0:p0-b', '1:p1-a', '2:p2-a', '2:p2-b'],
+      );
+
+      await consumerB.connect();
+      await consumerB.subscribe({ topic: 'shards', fromBeginning: true });
+      await consumerB.run({
+        autoCommit: false,
+        eachMessage: async ({ topic, partition, message }) => {
+          const body = message.value === null ? '' : message.value.toString();
+          seen.push(`${partition}:${body}`);
+          await consumerB.commitOffsets([
+            { topic, partition, offset: String(Number(message.offset) + 1) },
+          ]);
+          committed += 1;
+        },
+      });
+      await waitFor(async () => {
+        const described = await admin.describeGroups(['shards']);
+        return (
+          described.groups[0]?.state === 'Stable' &&
+          described.groups[0]?.members.length === 2
+        );
+      });
+      const keyed = Array.from({ length: 6 }, (_, index) => ({
+        key: `key-${index}`,
+        value: `keyed-${index}`,
+      }));
+      await producer.send({ topic: 'shards', messages: keyed });
+      await waitFor(() => committed >= 11);
+      assert.equal(seen.length, 11);
+      assert.equal(new Set(seen).size, 11);
+      const keyedSeen = seen
+        .filter((entry) => entry.includes(':keyed-'))
+        .map((entry) => entry.split(':'))
+        .sort((left, right) => (left[1] as string).localeCompare(right[1] as string));
+      assert.deepEqual(
+        keyedSeen.map((entry) => entry[1]),
+        ['keyed-0', 'keyed-1', 'keyed-2', 'keyed-3', 'keyed-4', 'keyed-5'],
+      );
+      for (const entry of keyedSeen) {
+        assert.ok(['0', '1', '2'].includes(entry[0] as string));
+      }
+      const stored = await admin.fetchOffsets({ groupId: 'shards', topics: ['shards'] });
+      const perPartition = stored[0]!.partitions
+        .map((partition) => [partition.partition, Number(partition.offset)])
+        .sort((left, right) => Number(left[0]) - Number(right[0]));
+      assert.deepEqual(
+        perPartition.map((entry) => entry[0]),
+        [0, 1, 2],
+      );
+      assert.equal(
+        perPartition.reduce((total, entry) => total + (entry[1] as number), 0),
+        11,
+      );
+    } finally {
+      await consumerB.disconnect().catch(() => undefined);
+      await consumerA.disconnect().catch(() => undefined);
+      await producer.disconnect().catch(() => undefined);
+      await admin.disconnect().catch(() => undefined);
+    }
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

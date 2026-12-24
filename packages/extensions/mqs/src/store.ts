@@ -32,6 +32,10 @@ export const DEFAULT_QUEUE_ATTRIBUTES: Readonly<Record<string, string>> = Object
 
 export interface MqsMessageState {
   readonly seq: number;
+  /** Kafka partition the message belongs to; single-partition queues use 0. */
+  readonly partition: number;
+  /** Per-partition offset assigned at append time, starting at 0 and never reused. */
+  readonly offset: number;
   readonly messageId: string;
   readonly body: string;
   readonly md5Body: string;
@@ -81,6 +85,10 @@ export interface MqsQueueState {
   readonly project: string;
   readonly name: string;
   readonly fifo: boolean;
+  /** Number of Kafka partitions; queues created through SQS or Pub/Sub keep the default of 1. */
+  partitions: number;
+  /** Next offset to assign per partition; survives purge and restart so offsets stay monotonic. */
+  partitionNext: number[];
   readonly createdAtMs: number;
   modifiedAtMs: number;
   readonly attributes: Map<string, string>;
@@ -113,6 +121,8 @@ export interface MqsCommittedOffset {
 export interface MqsAppendInput {
   readonly body: string;
   readonly sentAtMs: number;
+  /** Target partition; defaults to 0 for single-partition queues. */
+  readonly partition?: number | undefined;
   readonly visibleAtMs?: number | undefined;
   readonly messageAttributes?: MqsMessageAttributes | undefined;
   readonly md5MessageAttributes?: string | undefined;
@@ -157,6 +167,7 @@ export interface MqsStore {
     attributes: ReadonlyMap<string, string>,
     tags: ReadonlyMap<string, string>,
     timestamp: number,
+    partitions?: number,
   ): MqsQueueState;
   removeQueue(queue: MqsQueueState): void;
   defaultSubscription(queue: MqsQueueState): MqsSubscriptionState;
@@ -229,6 +240,8 @@ interface PersistedQueue {
   readonly project: string;
   readonly name: string;
   readonly fifo: boolean;
+  readonly partitions?: number;
+  readonly partitionNext?: readonly number[];
   readonly createdAtMs: number;
   readonly modifiedAtMs: number;
   readonly attributes: readonly (readonly [string, string])[];
@@ -330,6 +343,8 @@ export function createMqsStore(options: MqsStoreOptions = {}): MqsStore {
           project: scope.project,
           name: queue.name,
           fifo: queue.fifo,
+          partitions: queue.partitions,
+          partitionNext: [...queue.partitionNext],
           createdAtMs: queue.createdAtMs,
           modifiedAtMs: queue.modifiedAtMs,
           attributes: [...queue.attributes],
@@ -414,13 +429,28 @@ export function createMqsStore(options: MqsStoreOptions = {}): MqsStore {
         project: entry.project,
         name: entry.name,
         fifo: entry.fifo,
+        partitions: entry.partitions ?? 1,
+        partitionNext:
+          entry.partitionNext !== undefined
+            ? [...entry.partitionNext]
+            : [entry.nextSeq - 1, ...Array.from({ length: (entry.partitions ?? 1) - 1 }, () => 0)],
         createdAtMs: entry.createdAtMs,
         modifiedAtMs: entry.modifiedAtMs,
         attributes: new Map(entry.attributes),
         tags: new Map(entry.tags),
         acl: new Map((entry.acl ?? []).map((grant) => [grant.label, grant])),
         policy: loadPolicy(entry.policy),
-        messages: new Map(entry.messages.map((message) => [message.seq, message])),
+        messages: new Map(
+          entry.messages.map((message) => {
+            const partition = message.partition ?? 0;
+            const normalized: MqsMessageState = {
+              ...message,
+              partition,
+              offset: message.offset ?? message.seq - 1,
+            };
+            return [normalized.seq, normalized];
+          }),
+        ),
         dedup: new Map(entry.dedup),
         subscriptions,
         nextSeq: entry.nextSeq,
@@ -442,10 +472,20 @@ export function createMqsStore(options: MqsStoreOptions = {}): MqsStore {
     queue.subscriptions.get(DEFAULT_SUBSCRIPTION_ID)!;
 
   const append = (queue: MqsQueueState, input: MqsAppendInput): MqsMessageState => {
+    const partition = input.partition ?? 0;
+    if (!Number.isInteger(partition) || partition < 0 || partition >= queue.partitions) {
+      throw new RangeError(
+        `message partition ${partition} is out of range for queue ${queue.name} (${queue.partitions} partitions)`,
+      );
+    }
+    const offset = queue.partitionNext[partition] as number;
+    queue.partitionNext[partition] = offset + 1;
     const seq = queue.nextSeq;
     queue.nextSeq += 1;
     const message: MqsMessageState = {
       seq,
+      partition,
+      offset,
       messageId: `msg-${queue.tenant}-${queue.name}-${seq}`,
       body: input.body,
       md5Body: createHash('md5').update(input.body, 'utf8').digest('hex'),
@@ -612,12 +652,17 @@ export function createMqsStore(options: MqsStoreOptions = {}): MqsStore {
     queue(tenant, project, name) {
       return scopes.get(scopeKey(tenant, project))?.queues.get(name);
     },
-    addQueue(tenant, project, name, fifo, attributes, tags, timestamp) {
+    addQueue(tenant, project, name, fifo, attributes, tags, timestamp, partitions = 1) {
+      if (!Number.isInteger(partitions) || partitions < 1) {
+        throw new RangeError(`queue ${name} requires at least one partition`);
+      }
       const queue: MqsQueueState = {
         tenant,
         project,
         name,
         fifo,
+        partitions,
+        partitionNext: Array.from({ length: partitions }, () => 0),
         createdAtMs: timestamp,
         modifiedAtMs: timestamp,
         attributes: new Map(attributes),
