@@ -31,6 +31,10 @@ import {
   queryWithServiceFederation,
 } from '../service/federation.ts';
 import { createMqsAuthzPrimitives } from '../mqs-authz.ts';
+import {
+  MONITOR_INDEX_SNAPSHOT_DIR,
+  MonitorIndexSnapshotStore,
+} from './monitor-index-snapshots.ts';
 import { Router } from './router.ts';
 import { executeControlPlaneRoute, resolveControlPlaneRoute } from './control-plane.ts';
 import {
@@ -590,6 +594,8 @@ function parseClusterIncludes(url: URL): ReadonlySet<string> {
 
 export interface NovaServerOptions {
   readonly ai?: AiPlaneOptions;
+  /** Optional tuning for the monitor metrics-index snapshot store. */
+  readonly monitorIndexSnapshots?: { readonly debounceMs?: number | undefined };
 }
 
 /**
@@ -629,6 +635,13 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const monitorGateway = config.extensions.monitor
     ? createMonitorGateway({ outOfOrderWindowMs: config.limits.monitorOutOfOrderWindowMs })
     : null;
+  const monitorIndexSnapshots =
+    monitorGateway === null
+      ? null
+      : new MonitorIndexSnapshotStore({
+          dir: join(config.dataDir, MONITOR_INDEX_SNAPSHOT_DIR),
+          debounceMs: options.monitorIndexSnapshots?.debounceMs,
+        });
   const awsGateway = config.extensions.aws ? createAwsGateway() : null;
   const gcpGateway = config.extensions.gcp ? createGcpGateway() : null;
   const mqsGateway = config.extensions.mqs
@@ -725,7 +738,13 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       const cacheKey = `${tenant}\u0000${table}`;
       const cached = metricsIndexes.get(cacheKey);
       if (cached !== undefined && cached.revision === revision) return cached.index;
-      if (cached !== undefined) {
+      if (cached === undefined) {
+        const restored = monitorIndexSnapshots!.load(tenant, table, revision);
+        if (restored !== null) {
+          metricsIndexes.set(cacheKey, { revision, index: restored });
+          return restored;
+        }
+      } else {
         const changes = engine.tableChangesSince(table, tenant, cached.revision);
         if (changes !== null && isInsertOnly(changes)) {
           const rows: Record<string, unknown>[] = [];
@@ -737,6 +756,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           }
           cached.index.insertRows(rows);
           cached.revision = revision;
+          monitorIndexSnapshots!.schedule(tenant, table, revision, cached.index);
           return cached.index;
         }
       }
@@ -749,6 +769,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       }
       const index = MetricsIndex.fromRows(rows);
       metricsIndexes.set(cacheKey, { revision, index });
+      monitorIndexSnapshots!.schedule(tenant, table, revision, index);
       return index;
     };
     monitorGateway.register({
@@ -2096,6 +2117,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       });
       if (mqsKafka !== null) await mqsKafka.close();
       if (pgServer !== null) await pgServer.close();
+      await monitorIndexSnapshots?.flush();
       engine.close();
     })();
     return closing;
