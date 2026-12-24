@@ -823,12 +823,18 @@ node HTTP composition root only when their capability switch is enabled:
   required; the node cache appends insert-only deltas through `MetricsIndex.insertRows` and
   rebuilds on invalidations, while `MetricsIndex` also pushes `by`/`without` grouped
   aggregations down and `query_range` evaluates pushdown-eligible expressions directly from
-  the index. Honest limits:
-  Strict out-of-order rejection remains the default, the index is still process memory
-  without persistence or cross-replica sharing and overwrites/deletes still rebuild it,
-  grouping pushdown covers only the eight scalar aggregations, PromQL still evaluates
-  matching series in JavaScript without columnar storage or compression, and local
-  container numbers are not a SOTA claim. D-N10d extends `promql.ts`, `promql-eval.ts` and `query.ts` with set
+  the index. D-M6 persists the index as a checksummed NDJSON snapshot per tenant and table
+  under `dataDir/monitor-index` (format version, table revision, series/sample counts,
+  FNV-1a trailer, explicit `NaN`/`±Inf` encoding, atomic chunked asynchronous writes after a
+  two-second idle debounce, flushed on `close()`); the first query after a restart loads it
+  only when its revision matches `engine.tableRevision`, otherwise it rebuilds and
+  reschedules, and locally a 1.34M-series restart served the first count query in 79.259 ms
+  from a 127.4 MB snapshot versus 216.629 ms rebuilding without one. Honest limits:
+  Strict out-of-order rejection remains the default, snapshots are per process and not
+  shared across replicas, overwrites/deletes still rebuild the index (and rewrite its
+  snapshot), grouping pushdown covers only the eight scalar aggregations, PromQL still
+  evaluates matching series in JavaScript without columnar storage, compression or
+  persisted time-range pruning, and local container numbers are not a SOTA claim. D-N10d extends `promql.ts`, `promql-eval.ts` and `query.ts` with set
   operators (`and`, `or`, `unless` with `on`/`ignoring`; `and`/`unless` bind tighter than
   `or`), vector matching modifiers (`on`/`ignoring` on arithmetic and comparisons,
   `group_left`/`group_right` with optional include lists), the selector `@ <seconds>` /

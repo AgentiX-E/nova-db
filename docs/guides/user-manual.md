@@ -1142,15 +1142,21 @@ unions are cached per tenant/table and rebuilt after writes or restart via
 `min`, `max`, `group`, `stddev`, `stdvar`) over a plain instant selector onto postings
 and samples without materializing labeled vectors, using a single-equality posting fast
 path and a single-sample fast path; every other query still evaluates matching series in
-JavaScript, and there is no columnar storage or persisted index. D-M5 keeps the cached index
+JavaScript, and there is no columnar storage. D-M5 keeps the cached index
 current without a full rebuild for append-only ingestion: the engine records a bounded
 per-table change log and `tableChangesSince` reports row inserts (and invalidations for
 overwrites, deletes and table changes), which the node server applies through
 `MetricsIndex.insertRows`; grouped `by`/`without` versions of the same eight aggregations
 are also pushed down, and `query_range` evaluates those expressions directly on the index at
-each step. Local 1.34M-series count
-p50 dropped from 11.731 s (D-M2) to 1.329 s (D-M3) and 119.24 ms (D-M4), which is an
-improvement but not a SOTA claim.
+each step. D-M6 persists the index per tenant and table as a
+checksummed NDJSON snapshot under `dataDir/monitor-index` (format version, table revision,
+series/sample counts, FNV-1a trailer, atomic chunked async writes after a two-second idle
+debounce, flushed on server close); on the first query after a restart the snapshot is
+loaded only when its revision matches the engine table revision, otherwise the index is
+rebuilt and a fresh snapshot is scheduled. Local 1.34M-series count
+p50 dropped from 11.731 s (D-M2) to 1.329 s (D-M3) and 119.24 ms (D-M4), and a D-M6 restart
+served the first count query in 79.259 ms from a 127.4 MB snapshot versus 216.629 ms
+rebuilding without one; these are improvements but not a SOTA claim.
 
 #### 7.7.1 MQS message plane: SQS compatibility and Pub/Sub subscriptions (D-N8q, D-N8r, D-N8t)
 

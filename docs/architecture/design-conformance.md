@@ -3213,6 +3213,55 @@ document faces over committed ontology records, with an `ontology` startup block
   compression or persisted time-range pruning, and native histograms, exemplars and
   metadata are still not persisted. These are planned gaps, not design targets.
 
+## D-M6 corrections (Monitor persisted metrics-index snapshots)
+
+- **Gap.** After D-M5 the metrics index was still process memory: every restart rebuilt it
+  from `obs_metrics` rows and no replica could reuse another's work, so restart latency grew
+  with table size and index-building cost was paid on each process start.
+- **Corrections.** `packages/extensions/monitor/src/index-snapshot.ts` defines a versioned
+  NDJSON snapshot (`METRICS_INDEX_SNAPSHOT_VERSION = 1`): a header
+  (`{v, revision, series, samples}`), one line per series in canonical label order
+  (`{l: [[name, value], ...], s: [[timestampMs, value], ...]}` with `NaN`/`+Inf`/`-Inf`
+  encoded as strings) and a trailer `{checksum}` computed with FNV-1a over the header and
+  every series line. `parseMetricsIndexSnapshot(text, expectedRevision)` rejects empty input,
+  version/revision mismatches, non-record rows, invalid labels (empty, duplicate key, wrong
+  arity, non-string key/value), invalid samples (non-finite timestamp, unknown encoded value),
+  missing or trailing trailers, checksum mismatches and declared-count mismatches, returning
+  `null` so callers rebuild instead of trusting corrupt or stale data.
+  `packages/node/src/http/monitor-index-snapshots.ts` adds `MonitorIndexSnapshotStore`: paths
+  are collision-free base64url encodings of tenant and table under `dataDir/monitor-index`;
+  `schedule` merges updates behind a two-second idle debounce (each refresh resets the
+  timer), writes run serially as chunked asynchronous `FileHandle` writes (1 MiB chunks) into
+  a `.tmp` file followed by an atomic rename, and failures are swallowed so persistence stays
+  best effort; `flush()` cancels timers, drains pending snapshots and is awaited by
+  `NovaServer.close()`. The node monitor cache tries `load(tenant, table, revision)` only on a
+  cold cache and compares the snapshot revision with `engine.tableRevision(table, tenant)`;
+  hits restore the index without reading rows, while rebuilds and incremental refreshes
+  schedule a new snapshot.
+- **Evidence.** New `packages/extensions/monitor/test/index-snapshot.test.ts` covers the
+  round trip for finite and non-finite values, empty indexes, canonical order parity, query
+  parity for pushdown and grouped expressions, invalid revision arguments and every parser
+  rejection branch. New `packages/node/test/monitor-index-snapshots.test.ts` uses real HTTP
+  servers and restarts: a poisoned snapshot (value edited with a recomputed checksum while
+  counts stay valid) proves the restarted server takes the snapshot fast path; a stale
+  revision is ignored, rebuilt and overwritten; a corrupt file falls back to a rebuild and is
+  replaced; PUT overwrites and DELETEs refresh the snapshot across restarts; per-tenant
+  snapshots stay isolated; and the store unit test covers path separation, missing loads,
+  schedule merging, timer-driven writes, 20,000-series chunked writes, directory-creation
+  failure tolerance and rename-failure cleanup. Full verify: 873 real tests (872 pass, one
+  `psql` skip), 137/137 source files at or above 95 percent in all four dimensions with 110
+  at 100 percent (`index-snapshot.ts` at 100 percent in all four,
+  `monitor-index-snapshots.ts` branches 96.55 percent), lint clean across 299 modules,
+  layout gate 11/0, docs gate passing. Local Tier B 1.34M-series restart: first
+  `count({__name__="hc_metric"})` returned `1340000` in 79.259 ms from a 127.4 MB snapshot
+  (revision 1340001) versus 216.629 ms rebuilding without the snapshot (ingest 33.982 s,
+  39,432.58 samples/s, p99 27.906 ms).
+- **Honest remaining.** Snapshots are local to one process and are not shared across
+  replicas; overwrites and deletes still rebuild the index and rewrite the snapshot; there is
+  no columnar segment storage, compression or persisted time-range pruning; grouping pushdown
+  still covers only the eight scalar aggregations; native histograms, exemplars and metadata
+  are still not persisted. These are planned gaps, not design targets.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

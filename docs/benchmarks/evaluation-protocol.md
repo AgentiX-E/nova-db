@@ -195,10 +195,16 @@ Numbers from different tiers are never combined into a single figure without a l
   `MetricsIndex.insertRows`, with rebuilds only on overwrites, deletes, table updates or log
   misses) and extends pushdown to `by`/`without` grouped scalar aggregations plus
   `query_range` steps that evaluate directly on the index, so the D-M4 Tier A/B numbers above
-  remain the current baseline for the unchanged count workload. The index is in-memory per
-  process and rebuilt after restart; ungrouped and grouped scalar aggregations over instant
-  selectors are pushed down, while other queries still materialize matching series in
-  JavaScript. These runs use `fsync: false`,
+  remain the current baseline for the unchanged count workload. D-M6 adds no new workload or
+  workflow input either: it persists the index as a checksummed NDJSON snapshot per tenant
+  and table (`dataDir/monitor-index`) and loads it on the first query after a restart when
+  the snapshot revision matches `engine.tableRevision`. A local Tier B 1.34M-series restart
+  measured the first `count({__name__="hc_metric"})` query at 79.259 ms returning `1340000`
+  from a 127.4 MB snapshot, versus 216.629 ms rebuilding from `obs_metrics` with the snapshot
+  removed (same data directory, ingest 33.982 s / 39,432.58 samples/s). The index remains
+  per process and is not shared across replicas; ungrouped and grouped scalar aggregations
+  over instant selectors are pushed down, while other queries still materialize matching
+  series in JavaScript. These runs use `fsync: false`,
   the default query iteration count rather than the release-protocol 30-iteration warm-up,
   and no columnar storage; they are not a SOTA claim and do not
   substitute for the target-topology measurements required by G6.
