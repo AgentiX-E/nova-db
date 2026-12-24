@@ -72,7 +72,6 @@ export type NovaErrorCode =
   | 'SERVICE_UNAUTHORIZED'
   | 'SERVICE_TIMEOUT'
   | 'FEDERATED_REMOTE_FAILED'
-  | 'FEDERATED_SILENT_REJECTED'
   | 'SERVICE_QUOTA_EXCEEDED'
   | 'WRITE_STATEMENT_REJECTED'
   | 'BAD_CODEC'
@@ -381,11 +380,6 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   FEDERATED_REMOTE_FAILED: {
     status: 503,
     title: 'FEDERATED_REMOTE_FAILED',
-    retryable: true,
-  },
-  FEDERATED_SILENT_REJECTED: {
-    status: 503,
-    title: 'FEDERATED_SILENT_REJECTED',
     retryable: true,
   },
   SERVICE_QUOTA_EXCEEDED: {

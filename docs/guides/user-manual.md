@@ -239,11 +239,10 @@ Errors use `application/problem+json`:
 | `BAD_FEDERATED_RESPONSE` | 422 | Remote SPARQL response was not valid JSON or not a valid SPARQL JSON result set; `context.reason` names the defect |
 | `SERVICE_TIMEOUT` | 503 | Remote `SERVICE` fetch exceeded `federation.timeoutMs`; retryable |
 | `FEDERATED_REMOTE_FAILED` | 503 | Remote `SERVICE` endpoint was unreachable or returned a non-200 status; retryable, `context.status` is the status or `null` |
-| `FEDERATED_SILENT_REJECTED` | 503 | `SERVICE SILENT` remote failure; `context.degraded` is `true`, `context.cause` is the underlying code; no `rows` are returned |
 | `SERVICE_QUOTA_EXCEEDED` | 429 | Sliding one-minute `federation.quotaPerMinute` window is exhausted; `Retry-After` and `context.retryAfterSeconds` are present |
 | `SPARQL_POISON_GRAPH` | 422 | Property path visited more than 1024 distinct nodes, or a remote `SERVICE` slice exceeded `federation.maxPathNodes` bindings |
 | `WRITE_STATEMENT_REJECTED` | 422 | SPARQL update statement (`INSERT`, `DELETE`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD`) sent to the read-only query endpoint |
-| `BAD_CODEC` | 400 | `ONTOLOGY_LOAD` requested an unsupported `encodingTag`; accepted tags are `nt`, `ttl` and `trig` |
+| `BAD_CODEC` | 400 | `ONTOLOGY_LOAD` requested an unsupported `encodingTag`; accepted tags are `nt`, `ttl`, `trig` and `rdfxml` |
 | `E_STALE_RULESET` | 409 | `assess` pinned a `closureEpoch` older than the stored rule set; `context.publishedClosureEpoch` is current |
 | `ONTOLOGY_INCONSISTENT` | 422 | Closure derived a node typed as two disjoint classes; `context.disjointPair` names the pair |
 | `ONTOLOGY_CLOSURE_BUDGET_EXCEEDED` | 422 | Saturation exceeded `maxIterations` or `maxFacts`; `context` carries `iterations`, `facts` and `budget` |
@@ -361,7 +360,7 @@ projections `(expression AS ?alias)` alongside variable projections; aggregate p
 (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP_CONCAT` with optional `SEPARATOR`, `SAMPLE`,
 each accepting `DISTINCT`, typed value-expression arguments such as `SUM(?age + 1)`, and `COUNT(*)`/`COUNT(DISTINCT *)`), `GROUP BY` over variables or
 expressions (`GROUP BY (expression AS ?alias)`, including trailing `VALUES` variables), and one or more `HAVING` constraints
-evaluated over the group binding and aggregate values; single-, double- and triple-quoted strings with `\\b`/`\\t`/`\\n`/`\\r`/`\\f`/`\\"`/`\\'`/`\\\\` and `\\uXXXX`/`\\UXXXXXXXX` escapes; blank-node labels, `[...]` property lists and `(...)` RDF collections in query patterns, `CONSTRUCT` templates and N-Triples/Turtle/TriG data (blank nodes compare by label and serialize as `{"bnode":"label"}` rows); `GRAPH <iri>` and `GRAPH ?g` evaluate over named graphs persisted by TriG `ONTOLOGY_LOAD`, and `FROM`/`FROM NAMED` select default and named graph data from the same dataset (a missing fixed graph yields an empty solution set); non-cast extension-function calls parse and are refused with `EXTENSION_FUNCTION`; aggregate expressions in projections, `HAVING` and
+evaluated over the group binding and aggregate values; single-, double- and triple-quoted strings with `\\b`/`\\t`/`\\n`/`\\r`/`\\f`/`\\"`/`\\'`/`\\\\` and `\\uXXXX`/`\\UXXXXXXXX` escapes; blank-node labels, `[...]` property lists and `(...)` RDF collections in query patterns, `CONSTRUCT` templates and N-Triples/Turtle/TriG/RDF-XML data (blank nodes compare by label and serialize as `{"bnode":"label"}` rows); `GRAPH <iri>` and `GRAPH ?g` evaluate over named graphs persisted by TriG `ONTOLOGY_LOAD`, and `FROM`/`FROM NAMED` select default and named graph data from the same dataset (a missing fixed graph yields an empty solution set); non-cast extension-function calls parse and are refused with `EXTENSION_FUNCTION`; aggregate expressions in projections, `HAVING` and
 `ORDER BY`, where integer and decimal `SUM`/`AVG` use scaled BigInt arithmetic and only fall
 back to binary floating point when a `double` or `float` term is present; forward, inverse
 and negated property paths (`/`, `|`, `+`, `*`, `?`,
@@ -413,8 +412,12 @@ SILENT` and non-instant-federation notes to `boundary.uncovered`; `watermark` re
 local watermark at fetch time. Remote failures are named errors (`SERVICE_UNAUTHORIZED`,
 `SERVICE_TIMEOUT`, `FEDERATED_REMOTE_FAILED`, `BAD_FEDERATED_RESPONSE`,
 `FEDERATED_SNAPSHOT_UNANCHORED`, `SERVICE_QUOTA_EXCEEDED`, `SERVICE_IRI_NOT_ALLOWED`);
-`SERVICE SILENT` failures answer `503 FEDERATED_SILENT_REJECTED` with `context.degraded:
-true` and never return empty `rows`. Fan-out slices cannot be summed directly: if a `SUM`
+A `SERVICE SILENT` clause follows the SPARQL 1.1 semantics for a failed silent service:
+the failed call is treated as a single empty solution joined with the left-hand side, so the
+local solutions are returned with every remote variable unbound; when no slice was ever
+fetched the response keeps `federated: false`, an empty `anchors[]` and `verdict:
+"UNVERIFIED"`, and the query answers `200`. A non-`SILENT` clause still surfaces the
+underlying named error with its details. Fan-out slices cannot be summed directly: if a `SUM`
 aggregate's group members carry any variable bound by a joined `SERVICE` slice, evaluation
 fails closed with `422 FANOUT_SUM_REJECTED` (`context: {function: "SUM",
 federatedVariables, boundary}`); local `SUM` and other aggregates such as `COUNT` are
@@ -2098,14 +2101,20 @@ platform token or `principal:secret`, which binds the bearer secret to that prin
 
 The current single-node build implements the following job kinds durably:
 `CREATE_TABLE`, `CREATE_INDEX`, `DROP_INDEX`, `ANALYTICS_BACKFILL` and `ONTOLOGY_LOAD`.
-`ONTOLOGY_LOAD` accepts `ruleSetId`, optional `shapeId`, `encodingTag: "nt"`, `"ttl"` or
-`"trig"` and non-empty `content`; `nt` parses N-Triples (including blank-node subjects and
-objects), `ttl` parses Turtle 1.1 (IRIs, prefixed names with full local escapes and percent
+`ONTOLOGY_LOAD` accepts `ruleSetId`, optional `shapeId`, `encodingTag: "nt"`, "`ttl`",
+`"trig"` or `"rdfxml"` and non-empty `content`; `nt` parses N-Triples (including blank-node
+subjects and objects), `ttl` parses Turtle 1.1 (IRIs, prefixed names with full local escapes and percent
 encoding, string escapes, language tags, typed, numeric and boolean literals, `@prefix`/`@base`
 and case-insensitive `PREFIX`/`BASE` directives, predicate and object lists, comments,
-`_:label` blank nodes, `[...]` property lists and `(...)` RDF collections), and `trig` parses
+`_:label` blank nodes, `[...]` property lists and `(...)` RDF collections), `trig` parses
 TriG datasets whose default-graph triples are stored as the rule set and whose named graphs
-are persisted alongside it (`namedGraphs` on the immutable ontology record). It validates and
+are persisted alongside it (`namedGraphs` on the immutable ontology record), and `rdfxml`
+parses RDF/XML (`rdf:RDF` with `rdf:Description` and typed node elements, `rdf:about`,
+`rdf:ID`, `rdf:nodeID`, `rdf:resource`, `rdf:datatype`, `xml:base`/`xml:lang` scoping,
+`rdf:parseType="Resource"`/"Collection", property attributes, nested node elements and
+CDATA; `rdf:parseType="Literal"` is refused with `422 E_SEMANTIC_UNSUPPORTED` and feature
+`RDF_XML_LITERAL`). Absolute IRIs in Turtle and RDF/XML are preserved verbatim while
+relative references resolve against `@base`, `xml:base` or the document base. It validates and
 parses the document, stores an immutable ontology record with a monotonic `closureEpoch`, a
 deterministic `sha256:` content digest and the normalized triple list via a WAL mutation that
 is replayed on restart, and returns `ruleSetId`, `shapeId`, `closureEpoch`, `digest`,

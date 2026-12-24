@@ -62,7 +62,7 @@ import {
   type ProjectionOntologyRecord,
   type RdfTriple,
 } from '../ontology/index.ts';
-import { parseTrig, parseTurtle } from '../ontology/index.ts';
+import { parseRdfXml, parseTrig, parseTurtle } from '../ontology/index.ts';
 import {
   DELEGABLE_OPERATIONS,
   RESERVED_ROLES,
@@ -2909,10 +2909,15 @@ export class Engine {
     if (typeof encodingTag !== 'string' || encodingTag.length === 0) {
       throw new NovaError('E_VALIDATION_FAILED', 'encodingTag must be a non-empty string');
     }
-    if (encodingTag !== 'nt' && encodingTag !== 'ttl' && encodingTag !== 'trig') {
+    if (
+      encodingTag !== 'nt' &&
+      encodingTag !== 'ttl' &&
+      encodingTag !== 'trig' &&
+      encodingTag !== 'rdfxml'
+    ) {
       throw new NovaError(
         'BAD_CODEC',
-        `encodingTag ${encodingTag} is not supported; accepted tags are nt, ttl and trig`,
+        `encodingTag ${encodingTag} is not supported; accepted tags are nt, ttl, trig and rdfxml`,
         { encodingTag },
       );
     }
@@ -2924,7 +2929,12 @@ export class Engine {
       encodingTag === 'trig'
         ? parseTrig(content)
         : {
-            defaultGraph: encodingTag === 'ttl' ? parseTurtle(content) : parseNTriples(content),
+            defaultGraph:
+              encodingTag === 'ttl'
+                ? parseTurtle(content)
+                : encodingTag === 'rdfxml'
+                  ? parseRdfXml(content)
+                  : parseNTriples(content),
             namedGraphs: new Map<string, readonly RdfTriple[]>(),
           };
     const triples = dataset.defaultGraph;

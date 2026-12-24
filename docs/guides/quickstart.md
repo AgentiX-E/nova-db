@@ -355,7 +355,8 @@ The SQL subset accepts `SELECT *`, column lists, `COUNT(*)`, a conjunction of
 `MATCH (n) [WHERE ...] RETURN n|* [LIMIT k]`. Both return the full watermarked response
 (rows, nextCursor, operators, algebraCoverage, snapshot, verdict, boundary). Load an ontology
 graph as a durable job (`encodingTag: "nt"` for N-Triples, `"ttl"` for Turtle 1.1 with
-blank nodes and RDF collections, or `"trig"` for TriG named graph datasets) and query it with the local SPARQL SELECT
+blank nodes and RDF collections, `"trig"` for TriG named graph datasets, or `"rdfxml"` for
+RDF/XML documents) and query it with the local SPARQL SELECT
 algebra, or run local vector `nearest` search over an item field:
 
 ```bash
@@ -425,8 +426,8 @@ curl -s -X POST http://127.0.0.1:8080/queries \
 Not allowlisted endpoints answer `422 SERVICE_IRI_NOT_ALLOWED`; remote 401 answers `400
 SERVICE_UNAUTHORIZED`; a missing ETag answers `422 FEDERATED_SNAPSHOT_UNANCHORED`; malformed
 JSON or binding payloads answer `422 BAD_FEDERATED_RESPONSE`; timeouts answer `503
-SERVICE_TIMEOUT`; other remote failures answer `503 FEDERATED_REMOTE_FAILED`; `SERVICE
-SILENT` failures answer `503 FEDERATED_SILENT_REJECTED` with `context.degraded: true`;
+SERVICE_TIMEOUT`; other remote failures answer `503 FEDERATED_REMOTE_FAILED`; a `SERVICE SILENT` failure evaluates as the SPARQL 1.1 identity join with a single empty
+solution, returning the local rows with remote variables unbound and `federated: false`;
 quota exhaustion answers `429 SERVICE_QUOTA_EXCEEDED` with `Retry-After`. Variable service
 endpoints (`SERVICE ?var`) answer `422 E_SEMANTIC_UNSUPPORTED`.
 

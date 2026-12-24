@@ -11,7 +11,6 @@ import {
 } from '../ontology/index.ts';
 import {
   FEDERATED_INSTANT_BOUNDARY,
-  SERVICE_SILENT_BOUNDARY,
   collectSparqlServices,
   evaluateSparql,
   SPARQL_ALGEBRA_COVERAGE,
@@ -655,11 +654,7 @@ function executeSparqlQuery(
     verdict: 'UNVERIFIED',
     anchors: evaluation.anchors,
     boundary: {
-      uncovered: [
-        ...base.results.boundary.uncovered,
-        SERVICE_SILENT_BOUNDARY,
-        FEDERATED_INSTANT_BOUNDARY,
-      ],
+      uncovered: [...base.results.boundary.uncovered, FEDERATED_INSTANT_BOUNDARY],
     },
   };
   return { results, applied: base.applied };

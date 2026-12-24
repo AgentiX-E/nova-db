@@ -481,7 +481,7 @@ npm-installed `@agentix-e/db-federation@3.1.1` HLC primitives:
   handling, SPARQL error status mapping, the federated worker against a real local HTTP
   SPARQL endpoint with ETag anchor, allowlist refusal, digest checks, the import-graph
   disjointness assertions, the three-entry node bin manifest and the `planOntologySpawns`
-  matrix. `packages/node/test/ontology-worker-errors.test.ts` covers the 22 ontology codes,
+  matrix. `packages/node/test/ontology-worker-errors.test.ts` covers every ontology code in the catalogue (22 at this step, 21 after D-N6o removed `FEDERATED_SILENT_REJECTED`),
   `toProblem()` and `instanceof` rejection of ordinary or forged errors. Verified by 413 real
   tests, 69 source files at or above 95 percent in all four coverage dimensions (57 at 100
   percent), lint clean across 158 modules, the layout gate (4 packages, 4 known deviations)
@@ -3795,6 +3795,78 @@ document faces over committed ontology records, with an `ontology` startup block
   entailment-regime manifests remain outside the passing profile; `GRAPH SILENT` parses but
   is not distinguishable from strict empty-graph semantics; `listOntologies` does not yet
   project named graph summaries to API clients even though records persist them.
+
+## D-N6o corrections (fixed-suite harness gaps, IRI fidelity, `SERVICE SILENT` semantics and RDF/XML)
+
+- **Objective.** Keep the pinned W3C gate honest and close the next correctness gaps it exposes:
+  every manifest entry must actually run, absolute IRIs must survive parsing verbatim,
+  `SERVICE SILENT` must follow the SPARQL 1.1 identity-join rule, and RDF/XML must be a real
+  loadable input format.
+- **Harness defects fixed.** `parseManifest` anchored entries with `^:` so the thirteen indented
+  ` :subqueryNN` entries in `subquery/manifest.ttl` were silently skipped; the pattern now allows
+  leading spaces and tabs, which immediately uncovered new comparable cases. `inspectEntry` no
+  longer counts the `qt:data` inside a `qt:serviceData [...]` block as a local data reference
+  (it strips those blocks first), which previously produced doubled row counts for federated
+  cases. The harness now parses `.tsv` result tables (`?var` header, unbound empty cells,
+  IRI/blank-node/escaped strings with language tags and datatypes, bare integers, decimals,
+  doubles and booleans), loads `.rdf` data through `parseRdfXml`, and evaluates every
+  referenced `SERVICE` request against its `qt:serviceData` fixture (recursively, including
+  nested `SERVICE`) to build a real frozen remote slice keyed by the request; fixture queries
+  that cannot be evaluated (variable endpoints) degrade to an empty remote so the product
+  classification still applies. Numeric comparison of expected terms reuses the shared
+  `numericValue` helper so TSV literals compare by value rather than syntax.
+- **Turtle IRI fidelity bug.** `resolveIri` and `setBase` normalized every resolved reference
+  through `new URL(...).href`, so a prefixed expansion such as `<http://www.example.org>`
+  concatenated with local name `a` became `http://www.example.org/a` and truncated bases gained
+  a trailing slash. Absolute IRIs (`^[A-Za-z][A-Za-z0-9+.-]*:`) are now validated and returned
+  verbatim, and only relative references resolve against the base through the placeholder
+  origin `http://document.invalid/` (stripped again for relative document bases).
+- **`SERVICE SILENT` semantics bug.** A rejected silent fetch used to be rewritten into
+  `503 FEDERATED_SILENT_REJECTED`, contradicting SPARQL 1.1 where `SILENT` substitutes a
+  single empty solution joined with the left-hand side. The evaluator now leaves left solutions
+  intact with remote variables unbound; a missing, non-allowlisted or failed slice under
+  `SILENT` does not raise, non-`SILENT` failures still throw the underlying named error with its
+  details, and a response with no fetched slice keeps `federated: false` and `anchors: []`.
+  `FEDERATED_SILENT_REJECTED` and `SERVICE_SILENT_BOUNDARY` are removed; the ontology error
+  catalogue has 21 codes.
+- **RDF/XML.** New `packages/node/src/ontology/semantics/rdfxml.ts` exports
+  `parseRdfXml(content, baseIri)`: a self-contained XML lexer and recursive-descent parser
+  (entities, CDATA, comments, processing instructions, namespaces, attribute decoding) mapped
+  to RDF triples — `rdf:RDF`, `rdf:Description`, typed node elements, `rdf:about`/`ID`/`nodeID`/
+  `resource`/`datatype`, `xml:base`/`xml:lang` scoping and reset, property attributes, nested
+  node elements, `rdf:parseType="Resource"`/`"Collection"`, empty property elements writing the
+  empty string, collision-free `bN` relabelling of anonymous nodes and `rdf:ID` resolved to
+  `base#ID`. `rdf:parseType="Literal"` is refused with `422 E_SEMANTIC_UNSUPPORTED`
+  (`feature: RDF_XML_LITERAL`); malformed documents fail with `SPARQL_PARSE_ERROR`. It is
+  re-exported from `packages/node/src/ontology/index.ts` and `ONTOLOGY_LOAD` accepts
+  `encodingTag: "rdfxml"` (stored as the default graph with no named graphs, persisted and
+  replayed through WAL exactly like `ttl`); `BAD_CODEC` now lists `nt`, `ttl`, `trig` and
+  `rdfxml`.
+- **Readings.** Positive syntax 68/68, negative syntax 41/41, query evaluation 258/258 with
+  zero mismatches (was 234/234 with 81 unsupported). 71 query-evaluation cases remain
+  unsupported by named reason: 70 entailment-regime and 1 variable `SERVICE` endpoint.
+- **Tests and gate evidence.** New `rdfxml.test.ts` (5 tests: description/typed literal/
+  resource/`xml:base`/relative and protocol-relative IRI/no-base, absolute IRI fidelity,
+  typed nodes, property attributes, language scoping, `nodeID` self-reference, `rdf:ID`,
+  Collection/Resource/nested/empty elements/CDATA/anonymous relabelling, entities, default
+  namespaces, comments/PIs and the full malformed/unsupported rejection matrix, 100 percent in
+  all four dimensions); `turtle.test.ts` adds verbatim absolute IRI, relative/protocol-relative
+  IRI and invalid base coverage plus an HTTP `ONTOLOGY_LOAD` `rdfxml` round trip and a 422
+  malformed request; `service-federation.test.ts` and `sparql-query-forms.test.ts` assert the
+  identity-join behaviour at evaluator and HTTP level (local rows survive with `?rn` unbound,
+  `federated: false`, `anchors: []`, one fetch) and that non-`SILENT` failures still raise.
+  Local `pnpm run verify`: 940 real tests (939 pass, one `psql` skip, 0 fail), 140/140 source
+  files at or above 95 percent in all four dimensions (112 at 100 percent), `rdfxml.ts`
+  100/100/100/100, `turtle.ts` 100/100/100/98.08, `sparql.ts` 99.29/99.29/100/96.6,
+  `ontology.ts` 99.56/99.56/100/98.42, `engine.ts` 99.94/99.94/100/98.7, `query.ts`
+  100/100/100/99.54; lint clean across 308 modules. `pnpm run verify:sparql` prints the
+  68/41/258 readback with 71 named unsupported cases.
+- **Honest remaining.** The entailment-regime manifests (70 cases) and variable `SERVICE` endpoints
+  remain outside the passing profile; TSV support is a harness result-format capability while
+  the HTTP query response stays JSON; the federated W3C cases use the harness's local
+  `qt:serviceData` simulations and a real deployment still needs `federation.allow` entries;
+  and the harness still bridges expected SPARQL JSON terms into internal terms through
+  `jsonToTerm` rather than binding them directly.
 
 ## Rules for future iterations
 

@@ -96,8 +96,17 @@ function readHex(state: TurtleState, start: number, digits: number): number {
 }
 
 const RELATIVE_BASE_ORIGIN = 'http://document.invalid/';
+const ABSOLUTE_IRI = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 
 function resolveIri(state: TurtleState, ref: string): string {
+  if (ABSOLUTE_IRI.test(ref)) {
+    try {
+      void new URL(ref);
+    } catch {
+      parseFailure(state, 'valid IRI');
+    }
+    return ref;
+  }
   if (state.base === null) return ref;
   try {
     if (state.base.includes('://')) return new URL(ref, state.base).href;
@@ -110,7 +119,7 @@ function resolveIri(state: TurtleState, ref: string): string {
 
 function setBase(state: TurtleState, ref: string): void {
   if (state.base === null) {
-    if (!ref.includes('://')) {
+    if (!ABSOLUTE_IRI.test(ref)) {
       try {
         state.base = new URL(ref, RELATIVE_BASE_ORIGIN).href.slice(RELATIVE_BASE_ORIGIN.length);
         return;
@@ -119,10 +128,11 @@ function setBase(state: TurtleState, ref: string): void {
       }
     }
     try {
-      state.base = new URL(ref).href;
+      void new URL(ref);
     } catch {
       parseFailure(state, 'absolute base IRI');
     }
+    state.base = ref;
     return;
   }
   state.base = resolveIri(state, ref);

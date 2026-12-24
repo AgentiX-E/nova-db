@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import process from 'node:process';
-import { parseNTriples, parseTurtle, parseTrig, evaluateSparql, collectSparqlServices, termToJson } from '../packages/node/src/ontology/index.ts';
+import { parseNTriples, parseTurtle, parseTrig, parseRdfXml, evaluateSparql, collectSparqlServices, termToJson, numericValue } from '../packages/node/src/ontology/index.ts';
 
 const XSD = 'http://www.w3.org/2001/XMLSchema#';
 
@@ -89,14 +89,152 @@ function parseJsonResults(text) {
   return { vars, rows };
 }
 
+function unescapeTsv(text) {
+  return text.replace(/\\(.)/g, (match, ch) => {
+    if (ch === 't') return '\t';
+    if (ch === 'n') return '\n';
+    if (ch === 'r') return '\r';
+    if (ch === 'b') return '\b';
+    if (ch === 'f') return '\f';
+    if (ch === '\\' || ch === '"' || ch === "'") return ch;
+    return match;
+  });
+}
+
+function parseTsvTerm(raw) {
+  if (raw.startsWith('<') && raw.endsWith('>') && raw.length >= 2) {
+    return { type: 'uri', value: raw.slice(1, -1) };
+  }
+  if (raw.startsWith('_:')) return { type: 'bnode', value: raw.slice(2) };
+  if (raw.startsWith('"')) {
+    let end = -1;
+    for (let index = 1; index < raw.length; index += 1) {
+      const ch = raw[index];
+      if (ch === '\\') {
+        index += 1;
+        continue;
+      }
+      if (ch === '"') {
+        end = index;
+        break;
+      }
+    }
+    if (end < 0) throw new Error(`unterminated TSV literal: ${raw}`);
+    const value = unescapeTsv(raw.slice(1, end));
+    const suffix = raw.slice(end + 1);
+    if (suffix === '') return { type: 'literal', value };
+    if (suffix.startsWith('@')) return { type: 'literal', value, language: suffix.slice(1) };
+    if (suffix.startsWith('^^<') && suffix.endsWith('>')) {
+      return { type: 'literal', value, datatype: suffix.slice(3, -1) };
+    }
+    throw new Error(`unsupported TSV literal suffix: ${suffix}`);
+  }
+  if (raw === 'true' || raw === 'false') {
+    return { type: 'literal', value: raw, datatype: `${XSD}boolean` };
+  }
+  if (/^[+-]?[0-9]+$/.test(raw)) return { type: 'literal', value: raw, datatype: `${XSD}integer` };
+  if (/^[+-]?(?:[0-9]*\.[0-9]+|[0-9]+)$/.test(raw)) {
+    return { type: 'literal', value: raw, datatype: `${XSD}decimal` };
+  }
+  if (/^[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+|[0-9]+)[eE][+-]?[0-9]+$/.test(raw)) {
+    return { type: 'literal', value: raw, datatype: `${XSD}double` };
+  }
+  throw new Error(`unsupported TSV term: ${raw}`);
+}
+
+function parseTsvResults(text) {
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  while (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop();
+  if (lines.length === 0) return { vars: [], rows: [] };
+  const header = lines[0].split('\t');
+  if (!header.every((cell) => cell.startsWith('?'))) throw new Error('TSV header must list ?variables');
+  const vars = header.map((cell) => cell.slice(1));
+  const rows = [];
+  for (const line of lines.slice(1)) {
+    const cells = line.split('\t');
+    if (cells.length !== vars.length) {
+      throw new Error(`TSV row has ${cells.length} cells for ${vars.length} variables`);
+    }
+    const binding = {};
+    for (let index = 0; index < vars.length; index += 1) {
+      const cell = cells[index];
+      if (cell === '') continue;
+      binding[vars[index]] = parseTsvTerm(cell);
+    }
+    rows.push(binding);
+  }
+  return { vars, rows };
+}
+
+const HARNESS_ANCHOR = {
+  etag: '"harness-service"',
+  bodyDigest: 'sha256:0',
+  fetchSnapshotDigest: 'sha256:0',
+  fetchLsn: 1,
+  localWatermark: { groupId: 'harness', lsn: 1, publishedWatermark: 1 },
+  federated: true,
+  remoteKnowsLocalWatermark: false,
+};
+
+function jsonToTerm(value) {
+  if (value !== null && typeof value === 'object' && typeof value.bnode === 'string') {
+    return { kind: 'bnode', label: value.bnode };
+  }
+  if (typeof value === 'string') {
+    if (value.startsWith('<') && value.endsWith('>') && value.length >= 2) {
+      return { kind: 'iri', iri: value.slice(1, -1) };
+    }
+    return { kind: 'literal', value, datatype: null, language: null };
+  }
+  if (typeof value === 'boolean') {
+    return { kind: 'literal', value: value ? 'true' : 'false', datatype: `${XSD}boolean`, language: null };
+  }
+  if (typeof value === 'number') {
+    return {
+      kind: 'literal',
+      value: String(value),
+      datatype: Number.isInteger(value) ? `${XSD}integer` : `${XSD}decimal`,
+      language: null,
+    };
+  }
+  throw new Error(`unsupported service binding value: ${String(value)}`);
+}
+
+function buildServiceRemote(queryText, endpointData) {
+  const remote = new Map();
+  for (const request of collectSparqlServices(queryText)) {
+    const triples = endpointData.get(request.iri);
+    if (triples === undefined) continue;
+    const nested = buildServiceRemote(request.query, endpointData);
+    const evaluation = evaluateSparql(request.query, triples, {
+      maxPathSteps: 10000,
+      namedGraphs: new Map(),
+      remote: nested,
+    });
+    const bindings = evaluation.rows.map((row) => {
+      const binding = new Map();
+      for (const [key, value] of Object.entries(row)) {
+        if (!key.startsWith('?') || value === null || value === undefined) continue;
+        binding.set(key.slice(1), jsonToTerm(value));
+      }
+      return binding;
+    });
+    remote.set(request.key, { ok: true, bindings, anchor: HARNESS_ANCHOR });
+  }
+  return remote;
+}
+
 function normalizeExpectedTerm(term) {
   if (term.type === 'uri') return `<${term.value}>`;
   if (term.type === 'bnode') return { bnode: term.value };
   if (term.datatype === `${XSD}boolean`) return term.value === 'true' || term.value === '1';
-  if (term.datatype === `${XSD}integer` || term.datatype === `${XSD}decimal` || term.datatype === `${XSD}double` || term.datatype === `${XSD}float`) {
-    const numeric = Number(term.value);
-    if (Number.isFinite(numeric)) return numeric;
-  }
+  const numeric = numericValue({
+    kind: 'literal',
+    value: term.value,
+    datatype: term.datatype ?? null,
+    language: term.language ?? null,
+  });
+  if (numeric !== null) return numeric;
   return term.value;
 }
 
@@ -191,7 +329,7 @@ function rowsEquivalent(expectedRows, actualRows) {
 function parseManifest(manifestPath) {
   const text = readFileSync(manifestPath, 'utf8');
   const entries = [];
-  const matches = [...text.matchAll(/^:([A-Za-z0-9_-]+)\s+rdf:type\s+mf:([A-Za-z0-9]+)\s*;?/gm)];
+  const matches = [...text.matchAll(/^[ \t]*:([A-Za-z0-9_-]+)\s+rdf:type\s+mf:([A-Za-z0-9]+)\s*;?/gm)];
   for (let index = 0; index < matches.length; index += 1) {
     const match = matches[index];
     const end = index + 1 < matches.length ? matches[index + 1].index : text.length;
@@ -202,7 +340,17 @@ function parseManifest(manifestPath) {
 }
 
 function inspectEntry(entry) {
-  const refs = (property) => [...entry.block.matchAll(new RegExp(`${property}\\s*<([^>]+)>`, 'g'))].map((m) => m[1]);
+  const serviceData = [];
+  let actionBlock = entry.block;
+  for (const match of entry.block.matchAll(/qt:serviceData\s*\[([\s\S]*?)\]/g)) {
+    const endpoint = /qt:endpoint\s*<([^>]+)>/.exec(match[1]);
+    const data = /qt:data\s*<([^>]+)>/.exec(match[1]);
+    if (endpoint !== null && data !== null) {
+      serviceData.push({ endpoint: endpoint[1], data: data[1] });
+    }
+    actionBlock = actionBlock.replace(match[0], '');
+  }
+  const refs = (property) => [...actionBlock.matchAll(new RegExp(`${property}\\s*<([^>]+)>`, 'g'))].map((m) => m[1]);
   return {
     id: entry.id,
     type: entry.type,
@@ -210,8 +358,9 @@ function inspectEntry(entry) {
     query: refs('qt:query')[0] ?? refs('mf:action')[0] ?? null,
     data: refs('qt:data'),
     graphData: refs('qt:graphData'),
+    serviceData,
     result: refs('mf:result')[0] ?? null,
-    hasGraphData: /qt:graph\b|sd:defaultGraph/.test(entry.block),
+    hasGraphData: /qt:graph\b|sd:defaultGraph/.test(actionBlock),
   };
 }
 
@@ -220,6 +369,7 @@ function readTermFile(path, baseIri = null) {
   const text = readFileSync(path, 'utf8');
   if (lower.endsWith('.ttl')) return { triples: parseTurtle(text, baseIri), reason: null };
   if (lower.endsWith('.nt')) return { triples: parseNTriples(text), reason: null };
+  if (lower.endsWith('.rdf')) return { triples: parseRdfXml(text, baseIri), reason: null };
   return { triples: [], reason: `data-format:${path.slice(path.lastIndexOf('.'))}` };
 }
 
@@ -358,7 +508,7 @@ function run(suiteDir) {
         continue;
       }
       const resultExt = resultPath.slice(resultPath.lastIndexOf('.')).toLowerCase();
-      if (resultExt !== '.srx' && resultExt !== '.srj' && resultExt !== '.ttl') {
+      if (resultExt !== '.srx' && resultExt !== '.srj' && resultExt !== '.ttl' && resultExt !== '.tsv') {
         counts.queryEvaluation.unsupported += 1;
         unsupported.push(`${relative(root, queryPath)}: result-format:${resultExt}`);
         continue;
@@ -435,6 +585,21 @@ function run(suiteDir) {
         continue;
       }
       const queryText = readFileSync(queryPath, 'utf8');
+      let serviceRemote = new Map();
+      if (info.serviceData.length > 0) {
+        const endpointData = new Map();
+        for (const service of info.serviceData) {
+          const servicePath = join(info.dir, service.data);
+          if (!existsSync(servicePath)) continue;
+          const loaded = readTermFile(servicePath, service.data);
+          if (loaded.reason === null) endpointData.set(service.endpoint, loaded.triples);
+        }
+        try {
+          serviceRemote = buildServiceRemote(queryText, endpointData);
+        } catch {
+          serviceRemote = new Map();
+        }
+      }
       if (resultExt === '.ttl') {
         let expectedTriples;
         try {
@@ -450,7 +615,7 @@ function run(suiteDir) {
         try {
           const dawg = parseDawgResults(expectedTriples);
           if (dawg !== null) {
-            const actual = evaluateSparql(queryText, triples, { maxPathSteps: 10000, namedGraphs });
+            const actual = evaluateSparql(queryText, triples, { maxPathSteps: 10000, namedGraphs, remote: serviceRemote });
             if (dawg.boolean !== undefined) {
               if (actual.rows[0]?.boolean === dawg.boolean) counts.queryEvaluation.pass += 1;
               else {
@@ -468,7 +633,7 @@ function run(suiteDir) {
             }
             continue;
           }
-          const actual = evaluateSparql(queryText, triples, { maxPathSteps: 10000, namedGraphs });
+          const actual = evaluateSparql(queryText, triples, { maxPathSteps: 10000, namedGraphs, remote: serviceRemote });
           const actualValues = actual.rows.map((row) => [row.subject ?? null, row.predicate ?? null, row.object ?? null]);
           const expectedValues = expectedTriples.map((triple) => [
             termToJson(triple.subject),
@@ -493,8 +658,14 @@ function run(suiteDir) {
         continue;
       }
       try {
-        const expected = resultExt === '.srx' ? parseXmlResults(readFileSync(resultPath, 'utf8')) : parseJsonResults(readFileSync(resultPath, 'utf8'));
-        const actual = evaluateSparql(queryText, triples, { maxPathSteps: 10000, namedGraphs });
+        const expectedText = readFileSync(resultPath, 'utf8');
+        const expected =
+          resultExt === '.srx'
+            ? parseXmlResults(expectedText)
+            : resultExt === '.srj'
+              ? parseJsonResults(expectedText)
+              : parseTsvResults(expectedText);
+        const actual = evaluateSparql(queryText, triples, { maxPathSteps: 10000, namedGraphs, remote: serviceRemote });
         if (expected.boolean !== undefined) {
           const actualBoolean = actual.rows[0]?.boolean;
           if (actualBoolean === expected.boolean) counts.queryEvaluation.pass += 1;

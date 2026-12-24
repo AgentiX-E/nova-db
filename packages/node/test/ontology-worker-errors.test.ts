@@ -11,7 +11,6 @@ const ONTOLOGY_CODES = [
   'E_VALIDATION_FAILED',
   'FANOUT_SUM_REJECTED',
   'FEDERATED_REMOTE_FAILED',
-  'FEDERATED_SILENT_REJECTED',
   'FEDERATED_SNAPSHOT_UNANCHORED',
   'ONTOLOGY_CLOSURE_BUDGET_EXCEEDED',
   'ONTOLOGY_INCONSISTENT',
@@ -28,7 +27,7 @@ const ONTOLOGY_CODES = [
 ] as const;
 
 test('every ontology projection error code maps to a catalog problem body', () => {
-  assert.equal(ONTOLOGY_CODES.length, 22);
+  assert.equal(ONTOLOGY_CODES.length, 21);
   for (const code of ONTOLOGY_CODES) {
     assert.equal(isNovaErrorCode(code), true, code);
     const error = new NovaError(code);

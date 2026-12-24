@@ -67,6 +67,20 @@ test('Turtle directives resolve prefixes, bases and relative IRIs', () => {
   assert.deepEqual(empty, []);
 });
 
+test('Turtle preserves absolute IRIs verbatim and resolves relative ones against a document base', () => {
+  assert.deepEqual(terms(['@prefix : <http://www.example.org> .', ':a :p :o .']), [
+    '<http://www.example.orga> <http://www.example.orgp> <http://www.example.orgo>',
+  ]);
+  const withBase = parseTurtle('@prefix : <http://www.example.org> .\n:a :p <rel> .', 'doc.ttl');
+  assert.equal(serializeTerm(withBase[0]!.subject), '<http://www.example.orga>');
+  assert.equal(serializeTerm(withBase[0]!.object), '<rel>');
+  const absoluteBase = parseTurtle('<http://www.example.org/> <urn:p> <urn:o> .', 'doc.ttl');
+  assert.equal(serializeTerm(absoluteBase[0]!.subject), '<http://www.example.org/>');
+  const schemeRelative = parseTurtle('<urn:s> <urn:p> <//other.example/x> .', 'doc.ttl');
+  assert.equal(serializeTerm(schemeRelative[0]!.object), '<http://other.example/x>');
+  expectError(() => parseTurtle('<x> <urn:p> <urn:o> .', 'http://[bad'), 'SPARQL_PARSE_ERROR');
+});
+
 test('Turtle and TriG parse blank-node records and named graph datasets', () => {
   const nt = parseNTriples('_:b1 <urn:p> "x" .\n_:b1 <urn:q> _:b1 .');
   assert.deepEqual(nt, [
@@ -584,6 +598,52 @@ test('ONTOLOGY_LOAD accepts TriG named graphs, serves GRAPH/FROM and replays the
   } finally {
     await ts.close().catch(() => undefined);
     if (reopened !== undefined) await reopened.close();
+    rmSync(ts.dir, { recursive: true, force: true });
+  }
+});
+
+test('ONTOLOGY_LOAD accepts RDF/XML documents and serves them through SPARQL', async () => {
+  const rdfxml = [
+    '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ex="urn:rx#">',
+    '  <rdf:Description rdf:about="urn:rx#a">',
+    '    <ex:name>Ada</ex:name>',
+    '    <ex:child rdf:resource="urn:rx#b"/>',
+    '  </rdf:Description>',
+    '</rdf:RDF>',
+  ].join('\n');
+  const ts = await start();
+  try {
+    const loaded = await call(ts.base, 'POST', '/jobs', {
+      kind: 'ONTOLOGY_LOAD',
+      ruleSetId: 'rdfxml-rs',
+      encodingTag: 'rdfxml',
+      content: rdfxml,
+    });
+    assert.equal(loaded.status, 202, JSON.stringify(loaded.json));
+    const jobId = asRecord(asRecord(loaded.json!.results)).jobId as string;
+    const job = asRecord(
+      asRecord((await call(ts.base, 'GET', `/jobs/${jobId}`)).json).results,
+    ).job as Record<string, unknown>;
+    assert.equal(asRecord(job.result).tripleCount, 2);
+
+    const response = await call(ts.base, 'POST', '/queries', {
+      lang: 'sparql',
+      ruleSetId: 'rdfxml-rs',
+      text: 'SELECT ?name WHERE { ?s <urn:rx#child> ?c . ?s <urn:rx#name> ?name }',
+    });
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    assert.deepEqual(asRecord(asRecord(response.json!.results)).rows, [{ '?name': 'Ada' }]);
+
+    const bad = await call(ts.base, 'POST', '/jobs', {
+      kind: 'ONTOLOGY_LOAD',
+      ruleSetId: 'rdfxml-bad',
+      encodingTag: 'rdfxml',
+      content: '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description></rdf:RDF>',
+    });
+    assert.equal(bad.status, 422, JSON.stringify(bad.json));
+    assert.equal(bad.json!.code, 'SPARQL_PARSE_ERROR');
+  } finally {
+    await ts.close();
     rmSync(ts.dir, { recursive: true, force: true });
   }
 });

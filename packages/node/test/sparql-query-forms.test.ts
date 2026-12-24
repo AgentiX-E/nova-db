@@ -490,15 +490,13 @@ test('SERVICE failure slices without details surface the named federation error'
     'E_FEDERATION_UNAVAILABLE',
   );
   assert.equal(error.context?.degraded, false);
-  const silent = expectError(
-    () =>
-      evaluateSparql('SELECT ?s WHERE { SERVICE SILENT <urn:x> { ?s ?p ?o } }', [], {
-        maxPathSteps: 10,
-        remote,
-      }),
-    'FEDERATED_SILENT_REJECTED',
+  const silent = evaluateSparql(
+    'SELECT ?s WHERE { SERVICE SILENT <urn:x> { ?s ?p ?o } }',
+    [],
+    { maxPathSteps: 10, remote },
   );
-  assert.equal(silent.context?.degraded, true);
+  assert.deepEqual(silent.rows, [{ '?s': null }]);
+  assert.equal(silent.federated, false);
   const variableEndpoint = expectError(
     () => run('SELECT ?s WHERE { SERVICE ?endpoint { ?s ?p ?o } }'),
     'E_SEMANTIC_UNSUPPORTED',

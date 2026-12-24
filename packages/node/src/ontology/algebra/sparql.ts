@@ -54,8 +54,6 @@ export const SPARQL_ALGEBRA_COVERAGE: readonly string[] = [
 export const SPARQL_MAX_PATH_NODES = 1024;
 
 /** Boundary note attached to every federated result. */
-export const SERVICE_SILENT_BOUNDARY =
-  'SERVICE SILENT silent-empty semantics are rewritten to a named rejection';
 export const FEDERATED_INSTANT_BOUNDARY =
   'federated live results are not guaranteed to be at the same instant as local business rows and are excluded from cross-DC sums and fan-out';
 
@@ -3455,24 +3453,14 @@ function evaluateGroup(group: PatternGroup, initial: readonly Binding[], ctx: Ev
       case 'service': {
         const slice = ctx.remote?.get(element.key);
         if (slice === undefined) {
+          if (element.silent) break;
           throw new NovaError('SERVICE_IRI_NOT_ALLOWED', `service endpoint ${element.iri} is not allowed`, {
             allowKey: element.iri,
           });
         }
         if (!slice.ok) {
+          if (element.silent) break;
           const failure = slice.error;
-          if (element.silent) {
-            throw new NovaError(
-              'FEDERATED_SILENT_REJECTED',
-              `SERVICE SILENT ${element.iri} failed: ${failure.message}`,
-              {
-                iri: element.iri,
-                cause: failure.code,
-                degraded: true,
-                boundaryUncovered: [SERVICE_SILENT_BOUNDARY],
-              },
-            );
-          }
           throw new NovaError(failure.code, failure.message, {
             ...(failure.details ?? {}),
             iri: element.iri,

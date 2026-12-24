@@ -10,7 +10,6 @@ import { createNovaServer, type NovaServer } from '../src/http/server.ts';
 import { normalizeServiceEndpoint } from '../src/service/federation.ts';
 import {
   FEDERATED_INSTANT_BOUNDARY,
-  SERVICE_SILENT_BOUNDARY,
   collectSparqlServices,
   evaluateSparql,
   type SparqlRemoteSlice,
@@ -268,25 +267,27 @@ test('SERVICE evaluation joins frozen slices and rejects missing or failing slic
     { code: 'FEDERATED_REMOTE_FAILED', context: { status: 500, iri: 'urn:svc', degraded: false } },
   );
   const silentText = 'SELECT ?s WHERE { ?s <urn:p> ?o . SERVICE SILENT <urn:svc> { ?s <urn:q> ?rn } }';
-  assert.throws(
-    () => evaluateSparql(silentText, triples, { maxPathSteps: 10, remote: new Map([['service-1', failed]]) }),
-    {
-      code: 'FEDERATED_SILENT_REJECTED',
-      context: {
-        iri: 'urn:svc',
-        cause: 'FEDERATED_REMOTE_FAILED',
-        degraded: true,
-        boundaryUncovered: [SERVICE_SILENT_BOUNDARY],
-      },
-    },
+  const silent = evaluateSparql(silentText, triples, {
+    maxPathSteps: 10,
+    remote: new Map([['service-1', failed]]),
+  });
+  assert.deepEqual(silent.rows, [{ '?s': '<urn:a>' }]);
+  assert.equal(silent.federated, false);
+  assert.deepEqual(
+    evaluateSparql(
+      'SELECT ?s WHERE { ?s <urn:p> ?o . SERVICE SILENT <urn:svc> { ?s <urn:q> ?rn } }',
+      triples,
+      { maxPathSteps: 10 },
+    ).rows,
+    [{ '?s': '<urn:a>' }],
   );
   const degradedFailure: SparqlRemoteSlice = {
     ok: false,
-    error: { code: 'FEDERATED_SILENT_REJECTED', message: 'x', details: { degraded: true } },
+    error: { code: 'FEDERATED_REMOTE_FAILED', message: 'x', details: { degraded: true } },
   };
   assert.throws(
     () => evaluateSparql(text, triples, { maxPathSteps: 10, remote: new Map([['service-1', degradedFailure]]) }),
-    { code: 'FEDERATED_SILENT_REJECTED', context: { iri: 'urn:svc', degraded: true } },
+    { code: 'FEDERATED_REMOTE_FAILED', context: { iri: 'urn:svc', degraded: true } },
   );
 
   const localSum = evaluateSparql('SELECT (SUM(?n) AS ?total) WHERE { VALUES ?n { 1 2 3 } }', [], {
@@ -340,7 +341,7 @@ test('SERVICE query joins a real remote endpoint and returns a frozen anchor wit
     assert.deepEqual(results.operators, ['BGP', 'SERVICE']);
     assert.equal((results.algebraCoverage as unknown[]).length, 28);
     assert.deepEqual(results.boundary, {
-      uncovered: [SERVICE_SILENT_BOUNDARY, FEDERATED_INSTANT_BOUNDARY],
+      uncovered: [FEDERATED_INSTANT_BOUNDARY],
     });
 
     const anchors = results.anchors as Record<string, unknown>[];
@@ -452,24 +453,23 @@ test('two distinct SERVICE patterns to the same endpoint keep two anchors and tw
   }
 });
 
-test('SERVICE SILENT still fails closed with FEDERATED_SILENT_REJECTED on remote failure', async () => {
+test('SERVICE SILENT degrades a failed remote endpoint to an identity join', async () => {
   const remote = await startRemote(() => ({ status: 500 }));
   const url = `${remote.url}/sparql`;
   const ts = await start({ allow: [url] });
   try {
     await seedOntology(ts);
-    const problem = assertProblem(
-      await sparql(ts, remoteQuery(remote.url, '?s <urn:remoteName> ?rn', true)),
-      503,
-      'FEDERATED_SILENT_REJECTED',
-    );
-    assert.equal(problem.retryable, true);
-    assert.equal('rows' in problem, false);
-    const context = asRecord(problem.context);
-    assert.equal(context.degraded, true);
-    assert.equal(context.cause, 'FEDERATED_REMOTE_FAILED');
-    assert.equal(context.iri, `${remote.url}/sparql`);
-    assert.deepEqual(context.boundaryUncovered, [SERVICE_SILENT_BOUNDARY]);
+    const response = await sparql(ts, remoteQuery(remote.url, '?s <urn:remoteName> ?rn', true));
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    const results = resultsOf(response);
+    assert.deepEqual(results.rows, [
+      { '?s': '<urn:alice>', '?rn': null },
+      { '?s': '<urn:bob>', '?rn': null },
+      { '?s': '<urn:carol>', '?rn': null },
+    ]);
+    assert.equal(results.federated, false);
+    assert.deepEqual(results.anchors, []);
+    assert.equal(remote.requests.length, 1);
   } finally {
     await ts.close();
     await remote.close();
