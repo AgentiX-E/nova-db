@@ -1,4 +1,5 @@
 import { NovaError } from './errors.ts';
+import type { MetricsIndex } from './metrics-index.ts';
 import {
   adaptAlarms,
   adaptLogs,
@@ -43,6 +44,12 @@ export interface MonitorGatewayHost {
   ): void;
   lsn(): number;
   read(table: string, tenant: string): readonly Readonly<Record<string, unknown>>[];
+  /**
+   * Optional cached metrics index for the query plane. When a host provides
+   * it, PromQL endpoints read pre-grouped series and inverted postings instead
+   * of rebuilding them from rows on every request.
+   */
+  readIndex?(table: string, tenant: string): MetricsIndex | null;
   commit(
     table: string,
     items: readonly Readonly<Record<string, unknown>>[],
@@ -232,6 +239,9 @@ export function createMonitorGateway(): MonitorGateway {
               method === 'POST' ? ctx.body : undefined,
               () => host.read('obs_metrics', ctx.tenant),
               Date.now(),
+              host.readIndex === undefined
+                ? undefined
+                : () => host.readIndex!('obs_metrics', ctx.tenant),
             );
             return { status: raw.status, results: null, applied: host.lsn(), raw };
           });

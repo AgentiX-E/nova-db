@@ -170,9 +170,12 @@ Numbers from different tiers are never combined into a single figure without a l
   2,269.149 ms returning `1000`; 1.34M-series ingest 29.221 s (45,856.81 samples/s, 1,340
   requests, p50 16.103 ms, p95 19.36 ms, p99 38.273 ms, max 228.748 ms) with the count
   query p50 10,111.858 ms returning `1340000`. Local container readings (8 GB / 5 vCPU)
-  are Tier B: 1.34M-series ingest 32.945 s (40,673.87 samples/s, p99 26.631 ms) and an
-  11.731 s full-table count query; TSBS scale 100 / one hour ingest 11.479 s (31,360.22
-  samples/s). These runs use `fsync: false`,
+  are Tier B: before D-M3, 1.34M-series ingest 32.945 s (40,673.87 samples/s, p99 26.631
+  ms) and an 11.731 s full-table count query; TSBS scale 100 / one hour ingest 11.479 s
+  (31,360.22 samples/s). After the D-M3 metrics index, the same local 1.34M-series run
+  ingests 31.242 s (42,891.01 samples/s, p99 25.469 ms) and the count query returns
+  `1340000` in 1.329 s p50 (p95 2.181 s). The index is in-memory per process and rebuilt
+  after writes or restart; the query still scans matching series in JavaScript. These runs use `fsync: false`,
   the default query iteration count rather than the release-protocol 30-iteration warm-up,
   and a whole-table PromQL scan with no inverted index; they are not a SOTA claim and do not
   substitute for the target-topology measurements required by G6.

@@ -1,4 +1,5 @@
 import { NovaError } from './errors.ts';
+import type { MetricsIndex } from './metrics-index.ts';
 import {
   PROMQL_MAX_RANGE_POINTS,
   badPromql,
@@ -159,17 +160,34 @@ function formatMatrix(
   }));
 }
 
+type LoadIndex = () => MetricsIndex | null;
+
+function loadSeries(
+  loadRows: () => readonly Readonly<Record<string, unknown>>[],
+  loadIndex: LoadIndex | undefined,
+  select: (index: MetricsIndex) => readonly PromqlSeries[],
+): readonly PromqlSeries[] {
+  const index = loadIndex?.() ?? null;
+  if (index === null) return rowsToPromqlSeries(loadRows());
+  return select(index);
+}
+
 function handleInstantQuery(
   params: Params,
   loadRows: () => readonly Readonly<Record<string, unknown>>[],
   nowMs: number,
+  loadIndex?: LoadIndex,
 ): PromqlApiReply {
   checkAllowed(params, ['query', 'time', 'timeout']);
   const expr: PromqlExpr = parsePromql(requireParam(params, 'query'));
   const timeRaw = paramOne(params, 'time');
   const evaluationMs = timeRaw === undefined ? nowMs : parseTimeParam(timeRaw, 'time');
   validateTimeout(params);
-  const value = evaluatePromql(expr, rowsToPromqlSeries(loadRows()), evaluationMs);
+  const value = evaluatePromql(
+    expr,
+    loadSeries(loadRows, loadIndex, (index) => index.candidates(expr)),
+    evaluationMs,
+  );
   if (value.kind === 'scalar') {
     return successReply({
       resultType: 'scalar',
@@ -205,6 +223,7 @@ function appendRangePoint(
 function handleRangeQuery(
   params: Params,
   loadRows: () => readonly Readonly<Record<string, unknown>>[],
+  loadIndex?: LoadIndex,
 ): PromqlApiReply {
   checkAllowed(params, ['query', 'start', 'end', 'step', 'timeout']);
   const expr = parsePromql(requireParam(params, 'query'));
@@ -217,7 +236,7 @@ function handleRangeQuery(
   if (points > PROMQL_MAX_RANGE_POINTS) {
     throw badPromql(`range query exceeds ${PROMQL_MAX_RANGE_POINTS} evaluation steps`);
   }
-  const series = rowsToPromqlSeries(loadRows());
+  const series = loadSeries(loadRows, loadIndex, (index) => index.candidates(expr));
   const buckets = new Map<string, RangeBucket>();
   for (let index = 0; index < points; index += 1) {
     const timestampMs = startMs + index * stepMs;
@@ -287,12 +306,13 @@ function filterSeries(
 function handleLabels(
   params: Params,
   loadRows: () => readonly Readonly<Record<string, unknown>>[],
+  loadIndex?: LoadIndex,
 ): PromqlApiReply {
   checkAllowed(params, ['start', 'end', 'match[]']);
   const bounds = parseBounds(params);
   const selectors = parseMatchSelectors(params);
   const filtered = filterSeries(
-    rowsToPromqlSeries(loadRows()),
+    loadSeries(loadRows, loadIndex, (index) => index.matchAny(selectors)),
     selectors,
     bounds.startMs,
     bounds.endMs,
@@ -308,13 +328,14 @@ function handleLabelValues(
   name: string,
   params: Params,
   loadRows: () => readonly Readonly<Record<string, unknown>>[],
+  loadIndex?: LoadIndex,
 ): PromqlApiReply {
   if (!LABEL_NAME.test(name)) throw badPromql(`invalid label name "${name}"`);
   checkAllowed(params, ['start', 'end', 'match[]']);
   const bounds = parseBounds(params);
   const selectors = parseMatchSelectors(params);
   const filtered = filterSeries(
-    rowsToPromqlSeries(loadRows()),
+    loadSeries(loadRows, loadIndex, (index) => index.matchAny(selectors)),
     selectors,
     bounds.startMs,
     bounds.endMs,
@@ -330,6 +351,7 @@ function handleLabelValues(
 function handleSeries(
   params: Params,
   loadRows: () => readonly Readonly<Record<string, unknown>>[],
+  loadIndex?: LoadIndex,
 ): PromqlApiReply {
   checkAllowed(params, ['start', 'end', 'match[]']);
   const rawMatches = paramMany(params, 'match[]');
@@ -337,7 +359,7 @@ function handleSeries(
   const selectors = parseMatchSelectors(params);
   const bounds = parseBounds(params);
   const filtered = filterSeries(
-    rowsToPromqlSeries(loadRows()),
+    loadSeries(loadRows, loadIndex, (index) => index.matchAny(selectors)),
     selectors,
     bounds.startMs,
     bounds.endMs,
@@ -353,18 +375,19 @@ function executeEndpoint(
   params: Params,
   loadRows: () => readonly Readonly<Record<string, unknown>>[],
   nowMs: number,
+  loadIndex?: LoadIndex,
 ): PromqlApiReply {
   switch (endpoint.kind) {
     case 'query':
-      return handleInstantQuery(params, loadRows, nowMs);
+      return handleInstantQuery(params, loadRows, nowMs, loadIndex);
     case 'query_range':
-      return handleRangeQuery(params, loadRows);
+      return handleRangeQuery(params, loadRows, loadIndex);
     case 'labels':
-      return handleLabels(params, loadRows);
+      return handleLabels(params, loadRows, loadIndex);
     case 'label_values':
-      return handleLabelValues(endpoint.name, params, loadRows);
+      return handleLabelValues(endpoint.name, params, loadRows, loadIndex);
     case 'series':
-      return handleSeries(params, loadRows);
+      return handleSeries(params, loadRows, loadIndex);
   }
 }
 
@@ -378,10 +401,11 @@ export function runPromqlEndpoint(
   body: unknown,
   loadRows: () => readonly Readonly<Record<string, unknown>>[],
   nowMs: number,
+  loadIndex?: LoadIndex,
 ): PromqlApiReply {
   try {
     const params = collectParams(url, body);
-    return executeEndpoint(endpoint, params, loadRows, nowMs);
+    return executeEndpoint(endpoint, params, loadRows, nowMs, loadIndex);
   } catch (error) {
     if (error instanceof NovaError && error.code === 'E_MONITOR_BAD_PROMQL') {
       return errorReply(error.message);

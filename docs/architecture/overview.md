@@ -800,7 +800,13 @@ node HTTP composition root only when their capability switch is enabled:
   cluster runs exposed an upstream Raft liveness bug (a timed-out candidate skipped
   pre-vote and could block election with a stale log, tracked in AgentiX-E/db-stack#27);
   `packages/cluster/src/raft.ts` installs `installCandidatePreVoteGuard` after
-  `RaftGroup.init()` to step down and start pre-vote on candidate timeout. Honest limits:
+  `RaftGroup.init()` to step down and start pre-vote on candidate timeout. D-M3 adds the
+  Monitor metrics index: `metrics-index.ts` groups `obs_metrics` rows into canonical
+  series once, keeps label-value postings for equality/regex and missing-label selectors,
+  and unions selectors found in a PromQL AST; `query.ts` accepts an optional index loader
+  with a row-conversion fallback; `engine.tableRevision` bumps on every table mutation so
+  the node server caches one index per tenant/table and rebuilds it after writes or
+  restart. Local Tier B 1.34M-series count query p50 fell from 11.731 s to 1.329 s. Honest limits:
   TSBS uses `--workers 1` because per-tenant out-of-order rejection refuses reordered parallel
   batches, PromQL still scans the whole table, and local container numbers are not a SOTA
   claim. D-N10d extends `promql.ts`, `promql-eval.ts` and `query.ts` with set

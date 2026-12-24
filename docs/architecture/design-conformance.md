@@ -3055,6 +3055,48 @@ document faces over committed ontology records, with an `ontology` startup block
   scale by default, and query latency uses the configured iteration count rather than the
   release-protocol 30-iteration warm-up.
 
+
+## D-M3 corrections (Monitor metrics index)
+
+- **Gap.** After D-M2 the 1.34M-series count query still took 11.731 s p50 because every
+  request loaded all rows, rebuilt label pairs and sorted series, and selector matching
+  scanned the whole table with no inverted index. The evaluation protocol and Monitor
+  design both call for time/label indexing before claiming SOTA-class query latency.
+- **Corrections.** New `packages/extensions/monitor/src/metrics-index.ts` builds an
+  immutable `MetricsIndex` from rows: canonical sorted series, postings from every label
+  value (including `__name__`) to series indices, label names/values, equality/regex and
+  missing-label matching that starts from the smallest equality posting list, a union over
+  every selector found in a PromQL AST, and a universal `__name__` `=~".+"`/`".*"` fast
+  path. `query.ts` accepts an optional index loader on query, range, labels, label-values
+  and series endpoints and falls back to `rowsToPromqlSeries` when absent. `engine.ts`
+  exposes `tableRevision(table, tenant)`, bumped on every applied item mutation and table
+  update (including WAL replay); the node server caches one index per tenant/table keyed
+  by that revision and rebuilds it lazily after writes or restarts. The gateway host
+  interface gains optional `readIndex`, so the query plane uses cached series while
+  existing hosts and tests keep working.
+- **Evidence.** New `packages/extensions/monitor/test/metrics-index.test.ts` covers series
+  and sample counts, label names/values, equality, inequality, regex, missing-label and
+  universal-name selectors, nested selector unions, deterministic order, indexed/row
+  parity across all five endpoints (including a null index fallback), and a gateway query
+  route that must use the host index. New `packages/node/test/monitor-index.test.ts`
+  drives a real server over HTTP: empty table, text ingestion, cache refresh after a
+  second write, label/series endpoints, and restart recovery from the WAL. Full verify:
+  858 real tests (857 pass, one `psql` skip), 135/135 source files at or above 95 percent
+  in all four dimensions with 109 at 100 percent (new `metrics-index.ts` at 100 percent in
+  all four), lint clean across 295 modules, layout gate 11/0, docs gate passing. Local
+  Tier B benchmark on the 8 GB / 5 vCPU container after the change: 1.34M-series ingest
+  31.242 s (42,891.01 samples/s, p50 17.824 ms, p95 20.664 ms, p99 25.469 ms) and the
+  `count({__name__="hc_metric"})` query p50 1.329 s (p95 2.181 s, result `1340000`),
+  compared with 11.731 s p50 before the index (about 8.8x faster).
+- **Honest remaining.** The index lives in process memory and is rebuilt from rows after
+  restart or on the first query after a write; it is not persisted, shared across replicas
+  or updated incrementally per sample. Selector pruning uses equality postings and the
+  universal-name fast path, but regex-heavy or label-free queries still iterate matching
+  series in JavaScript; there is no columnar storage, compression, time-range pruning in
+  the index, or query pushdown. The 1.329 s count query remains far slower than OpenObserve,
+  VictoriaMetrics, Mimir and Prometheus baselines, so this is a reproducible improvement
+  and not a SOTA claim.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

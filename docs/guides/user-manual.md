@@ -1134,8 +1134,12 @@ high-watermarks loaded from `obs_metrics` reject older samples with `400`; the
 metadata and exemplars are still not persisted. The `monitor-benchmarks` workflow records
 TSBS cpu-only and 1.34M-series high-cardinality readings against real processes started
 with `--config`; TSBS runs with `--workers 1` because NovaDB rejects out-of-order
-remote-write timestamps per tenant, and PromQL still scans the whole observation table
-(no inverted index), so local reference readings are not a SOTA claim.
+remote-write timestamps per tenant. D-M3 adds an in-memory per-process `MetricsIndex`
+over `obs_metrics`: canonical series, label-value postings and selector unions are cached
+per tenant/table and rebuilt after writes or restart via `engine.tableRevision`, while
+queries still iterate matching series in JavaScript with no columnar storage or persisted
+index. Local 1.34M-series count p50 dropped from 11.731 s to 1.329 s, which is an
+improvement but not a SOTA claim.
 
 #### 7.7.1 MQS message plane: SQS compatibility and Pub/Sub subscriptions (D-N8q, D-N8r, D-N8t)
 

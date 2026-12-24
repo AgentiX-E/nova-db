@@ -582,6 +582,7 @@ export class Engine {
   readonly #staged: StagedCapture | null;
   readonly #limits: EngineLimits;
   readonly #tables = new Map<string, TableState>();
+  readonly #tableRevisions = new Map<string, number>();
   readonly #views = new Map<string, StoredView>();
   readonly #jobs = new Map<string, JobRecord>();
   readonly #tenants = new Map<string, TenantCell>();
@@ -2421,6 +2422,21 @@ export class Engine {
     return rows;
   }
 
+  /**
+   * Monotonic revision of one table. Every applied item mutation and table
+   * update increments it so derived caches (for example the monitor metrics
+   * index) can detect stale snapshots without rescanning rows.
+   */
+  tableRevision(tableName: string, tenant = 'default'): number {
+    this.#requireTable(tableName, tenant);
+    return this.#tableRevisions.get(tenantKey(tenant, tableName)) ?? 0;
+  }
+
+  #bumpTableRevision(tenant: string, tableName: string): void {
+    const key = tenantKey(tenant, tableName);
+    this.#tableRevisions.set(key, (this.#tableRevisions.get(key) ?? 0) + 1);
+  }
+
   scan(tableName: string, query: ScanQuery = {}, tenant = 'default'): ScanOutcome {
     const state = this.#requireTable(tableName, tenant);
     const limit = this.#resolveLimit(query.limit);
@@ -3126,6 +3142,7 @@ export class Engine {
           definition: mutation.table,
           entries: new Map(),
         });
+        this.#bumpTableRevision(mutation.tenant, mutation.table.name);
         break;
       }
       case 'PUT_ITEM': {
@@ -3145,6 +3162,7 @@ export class Engine {
           previous === null ? 1 : 0,
           nextBytes - previousBytes,
         );
+        this.#bumpTableRevision(mutation.tenant, mutation.table);
         break;
       }
       case 'DELETE_ITEM': {
@@ -3160,6 +3178,7 @@ export class Engine {
           version: mutation.version,
           lsn,
         });
+        this.#bumpTableRevision(mutation.tenant, mutation.table);
         break;
       }
       case 'UPDATE_TABLE': {
@@ -3167,6 +3186,7 @@ export class Engine {
         const state = this.#tables.get(key);
         if (state === undefined) throw new Error(`WAL update references unknown table ${mutation.table.name}`);
         this.#tables.set(key, { tenant: state.tenant, definition: mutation.table, entries: state.entries });
+        this.#bumpTableRevision(mutation.tenant, mutation.table.name);
         break;
       }
       case 'PUT_VIEW': {

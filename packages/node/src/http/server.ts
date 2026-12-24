@@ -42,7 +42,11 @@ import {
   type AiHttpContext,
   type AiPlaneOptions,
 } from '@agentix-e/novadb-extension-ai';
-import { createMonitorGateway, type MonitorHttpContext } from '@agentix-e/novadb-extension-monitor';
+import {
+  MetricsIndex,
+  createMonitorGateway,
+  type MonitorHttpContext,
+} from '@agentix-e/novadb-extension-monitor';
 import { createAwsGateway, type AwsHttpContext } from '@agentix-e/novadb-extension-aws';
 import { createGcpGateway, type GcpHttpContext } from '@agentix-e/novadb-extension-gcp';
 import {
@@ -700,8 +704,32 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     });
   }
   if (monitorGateway !== null) {
+    const metricsIndexes = new Map<string, { revision: number; index: MetricsIndex }>();
+    const readMetricsIndex = (table: string, tenant: string): MetricsIndex | null => {
+      let revision: number;
+      try {
+        revision = engine.tableRevision(table, tenant);
+      } catch (error) {
+        if (error instanceof NovaError && error.code === 'E_TABLE_NOT_FOUND') return null;
+        throw error;
+      }
+      const cacheKey = `${tenant}\u0000${table}`;
+      const cached = metricsIndexes.get(cacheKey);
+      if (cached !== undefined && cached.revision === revision) return cached.index;
+      const rows: Record<string, unknown>[] = [];
+      for (const item of engine.readAll(table, tenant)) {
+        const value = item.value;
+        if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+          rows.push(value as Record<string, unknown>);
+        }
+      }
+      const index = MetricsIndex.fromRows(rows);
+      metricsIndexes.set(cacheKey, { revision, index });
+      return index;
+    };
     monitorGateway.register({
       lsn,
+      readIndex: readMetricsIndex,
       add(method, pattern, handler) {
         router.add(method, pattern, async (params, ctx) =>
           (await handler(params, ctx as unknown as MonitorHttpContext)) as unknown as Reply,
