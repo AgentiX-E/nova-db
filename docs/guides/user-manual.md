@@ -1128,17 +1128,22 @@ exemplar-only series and classic histogram samples under `HISTOGRAM` metadata ar
 and non-stale counter samples require `start_timestamp`; UTF-8 metric and label names are
 accepted for 2.0. Non-finite values (`NaN`, `+Inf`, `-Inf` and the Prometheus `StaleNaN`
 marker) are stored as tagged strings and restored by PromQL evaluation. Per-series
-high-watermarks loaded from `obs_metrics` reject older samples with `400`; the
-`monitor-remote-write-compliance` CI job runs the pinned official
-`prometheus/compliance` receiver suite against a real NovaDB process. Native histograms,
-metadata and exemplars are still not persisted. The `monitor-benchmarks` workflow records
-TSBS cpu-only and 1.34M-series high-cardinality readings against real processes started
-with `--config`; TSBS runs with `--workers 1` because NovaDB rejects out-of-order
-remote-write timestamps per tenant. D-M3 adds an in-memory per-process `MetricsIndex`
-over `obs_metrics`: canonical series, label-value postings and selector unions are cached
-per tenant/table and rebuilt after writes or restart via `engine.tableRevision`, while
-queries still iterate matching series in JavaScript with no columnar storage or persisted
-index. Local 1.34M-series count p50 dropped from 11.731 s to 1.329 s, which is an
+high-watermarks loaded from `obs_metrics` reject older samples with `400` unless
+`limits.monitorOutOfOrderWindowMs` (default `0`, range `0..86400000` ms) allows samples
+that far behind the watermark; the `monitor-remote-write-compliance` CI job runs the
+pinned official `prometheus/compliance` receiver suite against a real NovaDB process.
+Native histograms, metadata and exemplars are still not persisted. The
+`monitor-benchmarks` workflow records TSBS cpu-only and 1.34M-series high-cardinality
+readings against real processes started with `--config`; the TSBS job sets a one-hour
+out-of-order window and loads with `--workers 4`. D-M3 adds an in-memory per-process
+`MetricsIndex` over `obs_metrics`: canonical series, label-value postings and selector
+unions are cached per tenant/table and rebuilt after writes or restart via
+`engine.tableRevision`. D-M4 pushes ungrouped scalar aggregations (`count`, `sum`, `avg`,
+`min`, `max`, `group`, `stddev`, `stdvar`) over a plain instant selector onto postings
+and samples without materializing labeled vectors, using a single-equality posting fast
+path and a single-sample fast path; every other query still evaluates matching series in
+JavaScript, and there is no columnar storage or persisted index. Local 1.34M-series count
+p50 dropped from 11.731 s (D-M2) to 1.329 s (D-M3) and 119.24 ms (D-M4), which is an
 improvement but not a SOTA claim.
 
 #### 7.7.1 MQS message plane: SQS compatibility and Pub/Sub subscriptions (D-N8q, D-N8r, D-N8t)
@@ -1470,7 +1475,7 @@ Each tenant owns a governance document persisted in the same `mqs-state.json` fi
 queues. The document contains declared resources, role bindings, one policy, the
 super-admin set and the decision chain. The extension owns the vocabularies and a
 primitive port; the node composition root binds it to the installed
-`@agentix-e/db-node@3.0.0` `auth`/`audit` primitives (`packages/node/src/mqs-authz.ts`).
+`@agentix-e/db-node@3.1.0` `auth`/`audit` primitives (`packages/node/src/mqs-authz.ts`).
 
 **Vocabulary.** Two host resource types are enforced:
 
@@ -1751,7 +1756,7 @@ through the control plane).
 | Transport and retries | `ai.transport.maxRetries`, `ai.transport.timeoutMs`, `ai.transport.retryBudgetMs` | startup | `8`, `60000`, `120000` |
 | Ontology projection | `ontology.projection.enabled`, `ontology.projection.entailment.default`, `ontology.projection.epochFence`, `ontology.projection.closure.maxIterations` | startup | enabled `true`; default entailment `none` (one of `none`, `rdfs`, `rl`); epoch fence frozen `true` (disabling answers a configuration error); max iterations `64` (`1`–`10000`) |
 | Ontology grounding | `ontology.grounding.maxMentions`, `ontology.grounding.caseFold` | startup | `256` (`1`–`1000000`); case fold frozen `true` |
-| Request limits | `limits.maxBodyBytes`, `limits.maxItemBytes`, `limits.maxBatchItems`, `limits.defaultPageSize`, `limits.maxPageSize`, `limits.requestsPerMinute` | startup | `1048576`, `262144`, `1000`, `100`, `1000`, `600` |
+| Request limits | `limits.maxBodyBytes`, `limits.maxItemBytes`, `limits.maxBatchItems`, `limits.defaultPageSize`, `limits.maxPageSize`, `limits.requestsPerMinute`, `limits.monitorOutOfOrderWindowMs` | startup | `1048576`, `262144`, `1000`, `100`, `1000`, `600`, `0` (out-of-order window `0`–`86400000` ms) |
 | PostgreSQL wire | `pg.enabled`, `pg.host`, `pg.port`, `pg.users`, `pg.hba`, `pg.tls`, `pg.requireTls` | startup | disabled, `127.0.0.1`, `5432`, `[]`, `[]`, `null`, `false` |
 | MQS Kafka wire | `mqs.kafka.enabled`, `mqs.kafka.host`, `mqs.kafka.port`, `mqs.kafka.tenant`, `mqs.kafka.requireSasl`, `mqs.kafka.users`, `mqs.kafka.tls` | startup | disabled, `127.0.0.1`, `9092`, `default`, `false`, `[]`, `null`; `tls` is `null` or `{port=9093, key, cert, ca}`; user `password` is hashed to SHA-256 at parse time; `enabled` requires `extensions.mqs` |
 | SPARQL SERVICE federation | `federation.allow`, `federation.authToken`, `federation.timeoutMs`, `federation.quotaPerMinute`, `federation.maxPathNodes` | startup | `[]`, `null`, `600`, `1000`, `64` |
@@ -1786,7 +1791,7 @@ a `configuration: ...` error on stderr.
 The cluster profile is delivered by `@agentix-e/novadb-cluster` (`novadb-cluster` CLI for a
 single cluster) and exposes a separate HTTP surface plus a deterministic replicated key-value
 state machine per consensus group (`1..1024`). Each group runs on the npm-installed
-`@agentix-e/db-cluster@3.0.0` base consensus runtime (`RaftGroup`/`RaftAdapter`), durable
+`@agentix-e/db-cluster@3.1.0` base consensus runtime (`RaftGroup`/`RaftAdapter`), durable
 per-group `SqliteStorage` (SQLite WAL, `synchronous = FULL`), base chunked snapshot transfer
 and base fencing token admission; NovaDB adds the deterministic KV state machine and outcome
 ledger, command validation, election NOOP barrier, group routing and the HTTP surface.
@@ -2172,6 +2177,6 @@ an explicit refusal rather than silent degradation.
   never ignored.
 - The PostgreSQL wire surface is read-only and shares the query kernel with `POST /queries`;
   it has no write path, and `engineWriteDelta` stays `0` on every refusal.
-- The single-node package depends on `@agentix-e/db-node@3.0.0` from the npm registry; the
+- The single-node package depends on `@agentix-e/db-node@3.1.0` from the npm registry; the
   exact version and lockfile integrity digest are pinned in `upstream.lock.json`, and no
   upstream source is vendored or linked from a local checkout.

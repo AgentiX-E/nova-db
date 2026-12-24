@@ -76,7 +76,10 @@ const HEADERS = {
   'x-prometheus-remote-write-version': '0.1.0',
 };
 
-function setup(rows: readonly Readonly<Record<string, unknown>>[]): {
+function setup(
+  rows: readonly Readonly<Record<string, unknown>>[],
+  options?: { outOfOrderWindowMs?: number },
+): {
   route: (ctx: MonitorHttpContext) => MonitorHttpReply;
   commits: number;
   reads: number;
@@ -97,7 +100,7 @@ function setup(rows: readonly Readonly<Record<string, unknown>>[]): {
       return { applied: items.length, duplicate: false, committed: items.length };
     },
   };
-  createMonitorGateway().register(host);
+  createMonitorGateway(options).register(host);
   const handler = routes.get('POST /ingestion/prometheus/remote-write')!;
   return {
     route: (ctx) => handler({}, ctx),
@@ -172,4 +175,20 @@ test('remote-write rejects out-of-order samples within a single batch', () => {
   assert.equal(gateway.route(writeCtx('acme', repeated)).status, 204);
   assert.equal(gateway.commits, 1);
   assert.equal(gateway.reads, 1);
+});
+
+test('remote-write accepts out-of-order samples within the configured window', () => {
+  const gateway = setup([], { outOfOrderWindowMs: 10 });
+  const body = (timestampMs: bigint, value = 1): Buffer =>
+    writeBody([seriesBytes([['__name__', 'up']], [sampleBytes(value, timestampMs)])]);
+  assert.equal(gateway.route(writeCtx('acme', body(200n))).status, 204);
+  assert.equal(gateway.route(writeCtx('acme', body(190n, 2))).status, 204);
+  assert.equal(gateway.route(writeCtx('acme', body(196n, 3))).status, 204);
+  assert.throws(
+    () => gateway.route(writeCtx('acme', body(189n, 4))),
+    (error: unknown) => error instanceof NovaError && (error.detail ?? '').includes('out of order'),
+  );
+  const batch = writeBody([seriesBytes([['__name__', 'lag']], [sampleBytes(1, 200n), sampleBytes(2, 195n)])]);
+  assert.equal(gateway.route(writeCtx('acme', batch)).status, 204);
+  assert.equal(gateway.commits, 4);
 });

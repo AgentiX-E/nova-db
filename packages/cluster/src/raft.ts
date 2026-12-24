@@ -343,37 +343,6 @@ interface SyncRaftNode {
   getLastLogIndex(): number;
 }
 
-interface ElectionGuardStateMachine {
-  currentState: string;
-  preVoteInProgress: boolean;
-  persistentState: { getCurrentTerm(): number };
-  becomeFollowerUnlocked(term: number, leaderId: number | null): Promise<void>;
-  startPreVoteUnlocked(): Promise<void>;
-  handleElectionTimeoutUnlocked(): Promise<void>;
-}
-
-/**
- * Keep a timed-out candidate from bumping terms without a pre-vote round.
- *
- * The base Raft core routes a candidate timeout straight into another election,
- * so a candidate with a stale log can keep raising the term, force up-to-date
- * peers back to follower, and block a cluster from electing a leader. Running
- * the pre-vote phase after stepping down preserves Raft liveness without
- * changing any protocol message or persisted state; the base runtime can drop
- * this guard once it performs the same transition itself.
- */
-export function installCandidatePreVoteGuard(stateMachine: ElectionGuardStateMachine): void {
-  const original = stateMachine.handleElectionTimeoutUnlocked.bind(stateMachine);
-  stateMachine.handleElectionTimeoutUnlocked = async () => {
-    if (stateMachine.currentState === 'Candidate' && !stateMachine.preVoteInProgress) {
-      await stateMachine.becomeFollowerUnlocked(stateMachine.persistentState.getCurrentTerm(), null);
-      await stateMachine.startPreVoteUnlocked();
-      return;
-    }
-    await original();
-  };
-}
-
 const ROLE_BY_STATE: Readonly<Record<string, ClusterRole>> = {
   leader: 'leader',
   candidate: 'candidate',
@@ -499,14 +468,6 @@ export class RaftGroup {
         storage.close();
       }
       throw mapRaftFailure(error, this.groupId);
-    }
-    const electionNode = (
-      base.getRaftAdapter() as unknown as {
-        node?: { stateMachine?: ElectionGuardStateMachine };
-      }
-    ).node;
-    if (electionNode?.stateMachine !== undefined) {
-      installCandidatePreVoteGuard(electionNode.stateMachine);
     }
     this.#storage = storage;
     this.#base = base;

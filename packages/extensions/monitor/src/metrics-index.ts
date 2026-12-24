@@ -1,14 +1,74 @@
 import {
+  PROMQL_LOOKBACK_MS,
   matcherAccepts,
+  type PromqlAggregateOp,
   type PromqlExpr,
   type PromqlMatcher,
   type PromqlSelectorExpr,
 } from './promql.ts';
 import {
   compareText,
+  evaluatePromql,
   rowsToPromqlSeries,
+  type PromqlInstantSample,
+  type PromqlQueryBounds,
+  type PromqlSample,
   type PromqlSeries,
+  type PromqlValue,
 } from './promql-eval.ts';
+
+type PushableAggregation = 'count' | 'sum' | 'avg' | 'min' | 'max' | 'group' | 'stddev' | 'stdvar';
+
+const PUSHABLE_AGGREGATIONS = new Set<PromqlAggregateOp>([
+  'count',
+  'sum',
+  'avg',
+  'min',
+  'max',
+  'group',
+  'stddev',
+  'stdvar',
+]);
+
+/** Rightmost sample at or before `endMs`, or null when it falls outside the lookback window. */
+function latestSampleInWindow(
+  samples: readonly PromqlSample[],
+  endMs: number,
+  minMs: number,
+): PromqlSample | null {
+  let low = 0;
+  let high = samples.length - 1;
+  let found = -1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    if (samples[middle]!.timestampMs <= endMs) {
+      found = middle;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  if (found < 0) return null;
+  const sample = samples[found]!;
+  return sample.timestampMs > minMs ? sample : null;
+}
+
+function anchorMsFor(
+  selector: PromqlSelectorExpr,
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): number {
+  const at = selector.at;
+  if (at === null) return evalTimeMs;
+  switch (at.kind) {
+    case 'timestamp':
+      return at.timestampMs;
+    case 'start':
+      return bounds.startMs;
+    case 'end':
+      return bounds.endMs;
+  }
+}
 
 function isUniversalNameMatcher(matcher: PromqlMatcher): boolean {
   return (
@@ -100,11 +160,23 @@ export class MetricsIndex {
 
   #matchIndices(selector: PromqlSelectorExpr): readonly number[] {
     let candidate: readonly number[] | null = null;
+    let equalityCount = 0;
+    let needsFiltering = false;
     for (const matcher of selector.matchers) {
+      if (isUniversalNameMatcher(matcher)) continue;
+      if (matcher.op === '=' && matcher.value !== '') {
+        equalityCount += 1;
+      } else {
+        needsFiltering = true;
+      }
       if (matcher.op !== '=' || matcher.value === '') continue;
       const list = this.#postings.get(matcher.name)?.get(matcher.value);
       if (list === undefined) return [];
       if (candidate === null || list.length < candidate.length) candidate = list;
+    }
+    if (!needsFiltering && equalityCount === 1) {
+      // The single equality matcher resolved its posting list in the loop above.
+      return candidate as readonly number[];
     }
     const base = candidate ?? this.#allIndices;
     const out: number[] = [];
@@ -120,7 +192,110 @@ export class MetricsIndex {
       }
       if (accepted) out.push(index);
     }
+    if (candidate === null && out.length === this.#series.length) return this.#allIndices;
     return out;
+  }
+
+  /**
+   * Evaluate an ungrouped scalar aggregation directly over selector postings
+   * and per-series sample columns. This skips building one labeled vector
+   * sample per series (and sorting them) for the common `count(selector)` or
+   * `sum(selector)` instant query; every other expression falls back to the
+   * shared evaluator over the candidate series.
+   */
+  query(
+    expr: PromqlExpr,
+    evalTimeMs: number,
+    bounds: PromqlQueryBounds = { startMs: evalTimeMs, endMs: evalTimeMs },
+  ): PromqlValue {
+    if (
+      expr.kind === 'aggregate' &&
+      expr.grouping === null &&
+      expr.param === null &&
+      PUSHABLE_AGGREGATIONS.has(expr.op) &&
+      expr.arg.kind === 'selector' &&
+      expr.arg.rangeMs === null
+    ) {
+      return this.#evaluateAggregate(expr.op, expr.arg, evalTimeMs, bounds);
+    }
+    return evaluatePromql(expr, this.candidates(expr), evalTimeMs, bounds);
+  }
+
+  #evaluateAggregate(
+    op: PromqlAggregateOp,
+    selector: PromqlSelectorExpr,
+    evalTimeMs: number,
+    bounds: PromqlQueryBounds,
+  ): PromqlValue {
+    const endMs = anchorMsFor(selector, evalTimeMs, bounds) - selector.offsetMs;
+    const minMs = endMs - PROMQL_LOOKBACK_MS;
+    const indices = this.#matchIndices(selector);
+    let count = 0;
+    let sum = 0;
+    let minimum = 0;
+    let maximum = 0;
+    let mean = 0;
+    let m2 = 0;
+    for (const index of indices) {
+      const samples = this.#series[index]!.samples;
+      let value: number;
+      if (samples.length === 1) {
+        const timestampMs = samples[0]!.timestampMs;
+        if (timestampMs > endMs || timestampMs <= minMs) continue;
+        value = samples[0]!.value;
+      } else {
+        const sample = latestSampleInWindow(samples, endMs, minMs);
+        if (sample === null) continue;
+        value = sample.value;
+      }
+      if (count === 0) {
+        sum = value;
+        minimum = value;
+        maximum = value;
+        mean = value;
+        m2 = Number.isFinite(value) ? 0 : Number.NaN;
+        count = 1;
+        continue;
+      }
+      sum += value;
+      count += 1;
+      if (value < minimum) minimum = value;
+      if (value > maximum) maximum = value;
+      const delta = value - mean;
+      mean += delta / count;
+      m2 += delta * (value - mean);
+    }
+    if (count === 0) return { kind: 'vector', samples: [] };
+    const pushable = op as PushableAggregation;
+    let aggregated: number;
+    switch (pushable) {
+      case 'count':
+        aggregated = count;
+        break;
+      case 'sum':
+        aggregated = sum;
+        break;
+      case 'avg':
+        aggregated = sum / count;
+        break;
+      case 'min':
+        aggregated = minimum;
+        break;
+      case 'max':
+        aggregated = maximum;
+        break;
+      case 'group':
+        aggregated = 1;
+        break;
+      case 'stddev':
+        aggregated = Math.sqrt(m2 / count);
+        break;
+      case 'stdvar':
+        aggregated = m2 / count;
+        break;
+    }
+    const sample: PromqlInstantSample = { labels: {}, value: aggregated };
+    return { kind: 'vector', samples: [sample] };
   }
 
   /** Series matching one selector, in canonical series order. */

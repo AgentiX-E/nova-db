@@ -17,7 +17,7 @@ reading the repositories and the documentation set.
 
 | Area | Frozen design | State found at audit | Severity |
 |---|---|---|---|
-| Deployment packages | Three installable packages `@agentix-e/novadb-node`, `@agentix-e/novadb-cluster` and `@agentix-e/novadb-federation` in the one-way chain `node <- cluster <- federation`; cluster builds on `@agentix-e/db-cluster`, federation on `@agentix-e/db-federation` | Cluster and federation runtimes live in `packages/node/src/cluster`; no cluster or federation workspace package exists; the published `@agentix-e/db-cluster@3.0.0` and `@agentix-e/db-federation@3.0.0` packages are not dependencies | P0 |
+| Deployment packages | Three installable packages `@agentix-e/novadb-node`, `@agentix-e/novadb-cluster` and `@agentix-e/novadb-federation` in the one-way chain `node <- cluster <- federation`; cluster builds on `@agentix-e/db-cluster`, federation on `@agentix-e/db-federation` | Cluster and federation runtimes live in `packages/node/src/cluster`; no cluster or federation workspace package exists; the published `@agentix-e/db-cluster@3.1.0` and `@agentix-e/db-federation@3.1.0` packages are not dependencies | P0 |
 | Upstream primitive reuse | Consensus, transport, WAL, snapshots, fencing, idempotency, sharding, CDC, anti-entropy and retention algorithms are taken from the base packages and wrapped with authority boundaries, not reimplemented | The in-package runtime reimplements Raft, storage, envelopes, outbox, anti-entropy and quota; the base packages are not imported | P0 |
 | Cluster-to-engine relationship | One commit chain and one write authority serve the table, item, job, query and tenancy surfaces; consensus groups are the fault-domain unit of the same kernel | The cluster profile is a separate deterministic KV runtime that does not share state with the single-node table, item, view and tenancy engine | P0 |
 | Federation topology and protocol | Independent Raft groups per data center, asynchronous exchange of immutable object references, dual deduplication on `(origin, lsn)` and `(dc, uri, watermark)`, mTLS transport, active-active and primary/standby topologies, no cross-DC sum | One-way home-to-mirror envelope replication; mirror refuses local writes with `E_FEDERATION_READ_ONLY`; no DC-scoped URI/watermark key, no mTLS transport, no dual-active topology | P0 |
@@ -44,10 +44,10 @@ The first P0 item is closed; the runtime replacement items are not.
 - `packages/cluster` (`@agentix-e/novadb-cluster`) and `packages/federation`
   (`@agentix-e/novadb-federation`) exist as workspace packages. `packages/node` no longer
   contains or exports the cluster and federation runtime; `@agentix-e/novadb-node` depends on
-  `@agentix-e/db-node@3.0.0` only.
+  `@agentix-e/db-node@3.1.0` only.
 - Dependency edges follow the frozen chain: `novadb-cluster` depends on the npm-registered
-  `@agentix-e/db-cluster@3.0.0` and lower delivery packages, and `novadb-federation` depends
-  on the npm-registered `@agentix-e/db-federation@3.0.0` and `@agentix-e/novadb-cluster`.
+  `@agentix-e/db-cluster@3.1.0` and lower delivery packages, and `novadb-federation` depends
+  on the npm-registered `@agentix-e/db-federation@3.1.0` and `@agentix-e/novadb-cluster`.
   `packages/cluster/test/package-boundaries.test.ts` scans declarations and source imports to
   refuse upward edges and to prove each package reaches its mapped base package.
 - The cluster layer defines the federation extension port (`src/extension.ts`): the cluster
@@ -66,7 +66,7 @@ The first P0 item is closed; the runtime replacement items are not.
 ## D-N8c corrections (cluster consensus runtime on db-cluster)
 
 The consensus/storage/transport/snapshot/fencing runtime of `packages/cluster` now delegates
-to the npm-installed `@agentix-e/db-cluster@3.0.0` primitives instead of the previous
+to the npm-installed `@agentix-e/db-cluster@3.1.0` primitives instead of the previous
 in-package implementation (the first half of P0-2):
 
 - `RaftGroup` (`packages/cluster/src/raft.ts`) constructs a base `RaftGroup` with the base
@@ -106,7 +106,7 @@ in-package implementation (the first half of P0-2):
 ## D-N8d corrections (symmetric HLC federation contract)
 
 The first stage of the P0-3 federation contract replacement is implemented on the
-npm-installed `@agentix-e/db-federation@3.0.0` HLC primitives:
+npm-installed `@agentix-e/db-federation@3.1.0` HLC primitives:
 
 - **Topology contract.** `FederationConfig` replaces the `home`/`mirror` role with a
   `topology` (`active-active` or `primary-standby`, default `primary-standby`) and an
@@ -504,7 +504,7 @@ extension package locations, closing two P0 layout deviations.
   `bin/workbench-gateway.mjs` (`ping`, `spawn-plan`, `validate-descriptor`,
   `chart-contract`, `compile-chart`, `transport-catalog`, `negotiate-transport`). Its
   manifest exposes `"."`, `"./ui"` and `"./ui/*"` with `types`/`development`/`import`
-  conditions, and declares only `@agentix-e/db-node@3.0.0`,
+  conditions, and declares only `@agentix-e/db-node@3.1.0`,
   `@agentix-e/novadb-specs`, and the three directly imported chart kernel packages
   `@agentix-e/nl2charts-{core,openui,spec}@1.0.0` (`@agentix-e/nl2charts-chart` is
   transitive). `register.ts` defines the closed `workbench` capability bit and
@@ -955,11 +955,11 @@ document faces over committed ontology records, with an `ontology` startup block
   (`/control/mqs/{quotas,policies,principals,resources,bindings,decisions,validate,summary}`)
   and guards every project route; `kafka.ts` evaluates Produce (`mqs.queue:send`) and
   Fetch (`mqs.subscription:receive`) and answers error code 29. `packages/node/src/mqs-authz.ts`
-  binds `MQS_VOCABULARY` and the port to the installed `@agentix-e/db-node@3.0.0`
+  binds `MQS_VOCABULARY` and the port to the installed `@agentix-e/db-node@3.1.0`
   `auth`/`audit` primitives, and `server.ts` injects it together with the Kafka governance
   reference. `packages/node/src/errors.ts` and the extension catalogue add the sixteen
   governance error codes plus `E_ESCALATION_REFUSED`. The extension keeps
-  `dependencies: {}`; only a `devDependencies` entry on `@agentix-e/db-node@3.0.0` backs
+  `dependencies: {}`; only a `devDependencies` entry on `@agentix-e/db-node@3.1.0` backs
   the test adapter `packages/extensions/mqs/test/authz-harness.ts`.
 - **Behavior.** Resource ids encode project, queue and subscription segments reversibly
   (lowercase letters, digits, `.` and `-` stay literal; everything else becomes `_xx`
@@ -1829,7 +1829,7 @@ document faces over committed ontology records, with an `ontology` startup block
    upper runtimes, and the one-way chain is enforced by tests.
 2. **P0 cluster runtime replacement and shared commit chain — DONE (D-N8c and D-N8h).**
    Consensus, storage, transport bridging, snapshots and fencing run on
-   `@agentix-e/db-cluster@3.0.0` primitives, and consensus groups now embed the same
+   `@agentix-e/db-cluster@3.1.0` primitives, and consensus groups now embed the same
    deterministic table, item, view, job and tenancy engine data plane used by
    `@agentix-e/novadb-node`: engine records travel through the group Raft log, snapshots and
    replica digest alongside KV commands. Exposing the cluster HTTP gateway routes for those
@@ -3012,7 +3012,7 @@ document faces over committed ontology records, with an `ontology` startup block
   self-contained Remote-Write 1.0 protobuf/Snappy literal encoder with `high-cardinality`,
   `query`, `tsbs` and `merge` modes, recording throughput, request latency quantiles,
   query latency, verification counts and environment metadata. Repeated mTLS cluster test
-  runs also exposed an upstream Raft liveness bug in `@agentix-e/db-cluster@3.0.0`:
+  runs also exposed an upstream Raft liveness bug in `@agentix-e/db-cluster@3.1.0`:
   `handleElectionTimeoutUnlocked()` sent a timed-out candidate straight to
   `becomeCandidateUnlocked()` without pre-vote, letting a stale candidate raise terms and
   block up-to-date peers from electing a leader (reproduced 3 of 5 runs). `raft.ts` now
@@ -3101,6 +3101,61 @@ document faces over committed ontology records, with an `ontology` startup block
   the index, or query pushdown. The 1.329 s count query remains far slower than OpenObserve,
   VictoriaMetrics, Mimir and Prometheus baselines, so this is a reproducible improvement
   and not a SOTA claim.
+
+## D-M4 corrections (Monitor aggregation pushdown and out-of-order window)
+
+- **Gap.** After D-M3 the 1.34M-series `count({__name__="hc_metric"})` query still took
+  1.182 s on the runner and 1.329 s locally because evaluation built one labeled vector
+  sample per matching series and sorted 1.34M samples for an output that has no labels;
+  TSBS also had to run with `--workers 1` because the receiver rejected every sample older
+  than the per-series watermark, so parallel loaders received `400` on reordered batches.
+  `@agentix-e/db-cluster@3.1.0` (released 2026-12-24) fixed the candidate-timeout pre-vote
+  bug from AgentiX-E/db-stack#27 and added CRL and live TLS reload, making the NovaDB
+  compatibility guard obsolete.
+- **Corrections.** `@agentix-e/db-{node,cluster,federation,extension}` were upgraded from
+  `3.0.0` to `3.1.0` (`pnpm-workspace.yaml`, `upstream.lock.json` with the new integrity
+  digest), and `installCandidatePreVoteGuard` plus `raft-election-guard.test.ts` were
+  deleted from `packages/cluster/src/raft.ts`. `MetricsIndex.query(expr, evalTimeMs,
+  bounds)` pushes ungrouped scalar aggregations (`count`, `sum`, `avg`, `min`, `max`,
+  `group`, `stddev`, `stdvar`) over a plain instant selector directly onto postings and
+  samples: it walks matching series indices, resolves the latest sample with a binary
+  search over the lookback window `(endMs - 300000, endMs]`, uses a single-sample fast
+  path, replicates the Welford accumulator exactly, and returns one unlabeled sample; a
+  single equality matcher now returns its posting list directly without copying or
+  re-matching, and the universal-name path returns the all-series view. Every other
+  expression falls back to `evaluatePromql` over `candidates(expr)`, and the instant
+  query endpoint calls `index.query` when a host index exists. `createMonitorGateway`
+  accepts `outOfOrderWindowMs` (default `0`); the watermark check rejects only samples
+  more than that window behind the watermark, `LimitsConfig` and the config parser add
+  `limits.monitorOutOfOrderWindowMs` (integer `0..86400000`), and the node server passes
+  it to the gateway. The `monitor-benchmarks` workflow's TSBS job sets
+  `monitorOutOfOrderWindowMs=3600000` and loads with `--workers` (default `4`).
+- **Evidence.** New tests in `metrics-index.test.ts` assert parity with the row evaluator
+  for all eight pushed aggregations, `@ start()`, `@ end()`, `@ <Seconds>`, offsets and
+  `{__name__=~".+"}`, lookback boundary inclusion/exclusion, multi-sample binary search,
+  NaN-first buckets, ascending/descending min/max updates, empty results, and fallback
+  parity for grouped aggregations, `topk`, `quantile`, `count_values` and arithmetic
+  arguments; endpoint parity cases add `count(up)`, `sum(http_requests_total)` and
+  `count({__name__=~".+"})`. `gateway-ordering.test.ts` adds a configured-window test
+  (accepts exactly the window, rejects one millisecond beyond it, keeps the watermark
+  monotonic and accepts an out-of-order pair inside one batch); `config.test.ts` covers the
+  default, explicit value and negative rejection. Full verify: 861 real tests (860 pass,
+  one `psql` skip), 135/135 source files at or above 95 percent in all four dimensions
+  with 109 at 100 percent (`metrics-index.ts` at 100 percent in all four), lint clean
+  across 294 modules, layout gate 11/0, docs gate passing. Local Tier B benchmark on the
+  8 GB / 5 vCPU container: 1.34M-series ingest 38.004 s (35,259.75 samples/s, 1,340
+  requests, p50 22.814 ms, p95 27.277 ms, p99 33.965 ms) and the count query p50 119.24 ms
+  (p95 353.825 ms, result `1340000`), down from 1.329 s after D-M3 and 11.731 s after
+  D-M2; TSBS cpu-only scale 100 / one hour with 4 workers ingested 360,000 samples in
+  11.438 s (31,474.01 samples/s) with the count query p50 1.519 ms returning `1000`.
+- **Honest remaining.** The index is still process memory rebuilt lazily after writes or
+  restart, not persisted, not shared across replicas and not updated per sample; only
+  ungrouped scalar aggregations over a plain instant selector are pushed down, while grouped
+  aggregations, range selectors, functions and binary expressions still materialize vectors
+  in JavaScript. There is still no columnar storage, compression, persisted time-range
+  pruning or scan-level pushdown; remote-write out-of-order acceptance is opt-in (default
+  `0`), and native histograms, exemplars and metadata are not persisted. These are
+  planned gaps, not design targets.
 
 ## Rules for future iterations
 

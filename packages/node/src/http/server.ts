@@ -619,7 +619,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           ...(options.ai === undefined ? {} : { options: options.ai }),
         })
       : null;
-  const monitorGateway = config.extensions.monitor ? createMonitorGateway() : null;
+  const monitorGateway = config.extensions.monitor
+    ? createMonitorGateway({ outOfOrderWindowMs: config.limits.monitorOutOfOrderWindowMs })
+    : null;
   const awsGateway = config.extensions.aws ? createAwsGateway() : null;
   const gcpGateway = config.extensions.gcp ? createGcpGateway() : null;
   const mqsGateway = config.extensions.mqs

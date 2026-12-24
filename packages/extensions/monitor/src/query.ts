@@ -183,11 +183,11 @@ function handleInstantQuery(
   const timeRaw = paramOne(params, 'time');
   const evaluationMs = timeRaw === undefined ? nowMs : parseTimeParam(timeRaw, 'time');
   validateTimeout(params);
-  const value = evaluatePromql(
-    expr,
-    loadSeries(loadRows, loadIndex, (index) => index.candidates(expr)),
-    evaluationMs,
-  );
+  const index = loadIndex?.() ?? null;
+  const value =
+    index === null
+      ? evaluatePromql(expr, rowsToPromqlSeries(loadRows()), evaluationMs)
+      : index.query(expr, evaluationMs);
   if (value.kind === 'scalar') {
     return successReply({
       resultType: 'scalar',

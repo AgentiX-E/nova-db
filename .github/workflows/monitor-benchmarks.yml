@@ -21,6 +21,10 @@ on:
         description: "Remote-write batch size in series"
         required: false
         default: "1000"
+      tsbs_workers:
+        description: "TSBS Prometheus loader workers"
+        required: false
+        default: "4"
       query_iterations:
         description: "Measured PromQL query iterations after warm-up"
         required: false
@@ -39,6 +43,7 @@ env:
   TSBS_HOURS: ${{ inputs.tsbs_hours || '1' }}
   HIGH_CARDINALITY_SERIES: ${{ inputs.high_cardinality_series || '1340000' }}
   BATCH_SIZE: ${{ inputs.batch_size || '1000' }}
+  TSBS_WORKERS: ${{ inputs.tsbs_workers || '4' }}
   QUERY_ITERATIONS: ${{ inputs.query_iterations || '5' }}
 
 jobs:
@@ -100,7 +105,8 @@ jobs:
               "maxBatchItems": 100000,
               "defaultPageSize": 1000,
               "maxPageSize": 10000,
-              "requestsPerMinute": 1000000
+              "requestsPerMinute": 1000000,
+              "monitorOutOfOrderWindowMs": 3600000
             }
           }
           EOF
@@ -132,7 +138,7 @@ jobs:
             --file "$RUNNER_TEMP/tsbs-cpu-only.dat" \
             --adapter-write-url http://127.0.0.1:18091/ingestion/prometheus/remote-write \
             --batch-size "$BATCH_SIZE" \
-            --workers 1 \
+            --workers "$TSBS_WORKERS" \
             --results-file "$RUNNER_TEMP/tsbs-results.json"
           node scripts/benchmark-monitor.mjs \
             --mode query \
@@ -148,7 +154,7 @@ jobs:
             --scale "$TSBS_SCALE" \
             --hours "$TSBS_HOURS" \
             --batch-size "$BATCH_SIZE" \
-            --workers 1 \
+            --workers "$TSBS_WORKERS" \
             --seed 123 \
             --tsbs-commit "$TSBS_COMMIT" \
             --output "$RUNNER_TEMP/tsbs-report.json"
@@ -170,7 +176,7 @@ jobs:
             `- parameters: scale=${report.parameters.scale}, hours=${report.parameters.hours}, batchSize=${report.parameters.batchSize}, workers=${report.parameters.workers}, tsbsCommit=${report.parameters.tsbsCommit}`,
             `- ingest: ${report.ingest.samplesPerSecond} samples/s over ${report.ingest.durationSeconds}s (${report.dataset.expectedSamples} samples, ${report.dataset.expectedSeries} series)`,
             `- query: p50=${report.query.query.latency.p50Ms}ms p99=${report.query.query.latency.p99Ms}ms result=${report.query.query.resultValue}`,
-            "- boundary: GitHub-hosted ubuntu-latest runner; not a SOTA claim; TSBS loader uses workers=1 because NovaDB rejects out-of-order remote-write timestamps per tenant",
+            "- boundary: GitHub-hosted ubuntu-latest runner; not a SOTA claim; TSBS loader runs with configured workers inside the 1h out-of-order window (limits.monitorOutOfOrderWindowMs=3600000)",
           ];
           fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
           '

@@ -157,7 +157,10 @@ Numbers from different tiers are never combined into a single figure without a l
   `scale * 10`. `scripts/benchmark-monitor.mjs --mode tsbs` validates `DurationMillis`,
   `Totals.metricRate`, `Totals.rowRate` and the series count before emitting a report.
   `--workers 1` is mandatory because NovaDB rejects out-of-order remote-write timestamps per
-  tenant, so parallel loader workers can deliver later batches first and receive `400`.
+  tenant, so parallel loader workers can deliver later batches first and receive `400`; D-M4
+  adds `limits.monitorOutOfOrderWindowMs` (default `0`, strict) and the workflow sets it to
+  `3600000` so the loader runs with `--workers 4` while keeping bounded rejection outside the
+  window.
 - **High-cardinality job.** `scripts/benchmark-monitor.mjs --mode high-cardinality` encodes
   Remote-Write 1.0 protobuf with Snappy literal blocks and ingests the configured series
   count (default `1340000`) in 1,000-series batches with labels `__name__="hc_metric"`,
@@ -178,8 +181,13 @@ Numbers from different tiers are never combined into a single figure without a l
   ms) and an 11.731 s full-table count query; TSBS scale 100 / one hour ingest 11.479 s
   (31,360.22 samples/s). After the D-M3 metrics index, the same local 1.34M-series run
   ingests 31.242 s (42,891.01 samples/s, p99 25.469 ms) and the count query returns
-  `1340000` in 1.329 s p50 (p95 2.181 s). The index is in-memory per process and rebuilt
-  after writes or restart; the query still scans matching series in JavaScript. These runs use `fsync: false`,
+  `1340000` in 1.329 s p50 (p95 2.181 s). After the D-M4 aggregation pushdown the same
+  local 1.34M-series run takes 38.004 s to ingest (35,259.75 samples/s, p99 33.965 ms) and
+  returns `1340000` in 119.24 ms p50 (p95 353.825 ms); a local TSBS cpu-only run with 4
+  workers inside a one-hour out-of-order window ingests 360,000 samples in 11.438 s
+  (31,474.01 samples/s) with the count query p50 1.519 ms. The index is in-memory per
+  process and rebuilt after writes or restart; ungrouped scalar aggregations are pushed
+  down, while other queries still materialize matching series in JavaScript. These runs use `fsync: false`,
   the default query iteration count rather than the release-protocol 30-iteration warm-up,
   and a whole-table PromQL scan with no inverted index; they are not a SOTA claim and do not
   substitute for the target-topology measurements required by G6.

@@ -119,7 +119,17 @@ function reply(batch: MonitorBatch, result: MonitorCommitResult): MonitorHttpRep
   };
 }
 
-export function createMonitorGateway(): MonitorGateway {
+export interface MonitorGatewayOptions {
+  /**
+   * How far behind a series watermark an out-of-order sample may arrive, in
+   * milliseconds. Zero keeps the strict Prometheus receiver behavior where any
+   * sample older than the watermark is rejected.
+   */
+  readonly outOfOrderWindowMs?: number | undefined;
+}
+
+export function createMonitorGateway(options: MonitorGatewayOptions = {}): MonitorGateway {
+  const outOfOrderWindowNs = BigInt(options.outOfOrderWindowMs ?? 0) * 1_000_000n;
   const watermarks = new Map<string, Map<string, bigint>>();
   const watermarkMap = (host: MonitorGatewayHost, tenant: string): Map<string, bigint> => {
     const cached = watermarks.get(tenant);
@@ -141,7 +151,7 @@ export function createMonitorGateway(): MonitorGateway {
     const pending = new Map<string, bigint>();
     for (const point of samplePoints(items)) {
       const floor = pending.get(point.key) ?? existing.get(point.key);
-      if (floor !== undefined && point.timestamp < floor) {
+      if (floor !== undefined && floor - point.timestamp > outOfOrderWindowNs) {
         throw new NovaError(
           'E_MONITOR_BAD_PROMETHEUS',
           `sample for series ${point.name} is out of order: ${point.timestamp.toString()} is older than ${floor.toString()}`,

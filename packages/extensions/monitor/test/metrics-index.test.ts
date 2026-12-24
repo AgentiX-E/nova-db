@@ -11,6 +11,7 @@ import {
   type PromqlExpr,
 } from '../src/index.ts';
 import { parsePromql } from '../src/promql.ts';
+import { evaluatePromql, rowsToPromqlSeries } from '../src/promql-eval.ts';
 
 type Row = Readonly<Record<string, unknown>>;
 
@@ -111,6 +112,9 @@ test('query endpoints produce identical replies with and without an index', () =
     params: ReadonlyArray<readonly [string, string]>;
   }> = [
     { endpoint: { kind: 'query' }, params: [['query', 'up']] },
+    { endpoint: { kind: 'query' }, params: [['query', 'count(up)']] },
+    { endpoint: { kind: 'query' }, params: [['query', 'sum(http_requests_total)']] },
+    { endpoint: { kind: 'query' }, params: [['query', 'count({__name__=~".+"})']] },
     { endpoint: { kind: 'query' }, params: [['query', 'http_requests_total[1m]']] },
     {
       endpoint: { kind: 'query_range' },
@@ -193,4 +197,136 @@ test('monitor gateway query routes use the host index when available', () => {
       },
     }),
   });
+});
+
+
+test('metrics index pushes ungrouped aggregations down to postings and samples', () => {
+  const index = MetricsIndex.fromRows(ROWS);
+  const rowsSeries = rowsToPromqlSeries(ROWS);
+  const evalAt = (source: string, evalTimeMs: number): unknown =>
+    index.query(exprOf(source), evalTimeMs);
+  const rowAt = (source: string, evalTimeMs: number): unknown =>
+    evaluatePromql(exprOf(source), rowsSeries, evalTimeMs);
+  const evalTimeMs = 1_700_000_020_000;
+  const expressions = [
+    'count(up)',
+    'count(http_requests_total)',
+    'sum(up)',
+    'sum(http_requests_total)',
+    'avg(http_requests_total)',
+    'min(up)',
+    'max(up)',
+    'group(up)',
+    'stddev(http_requests_total)',
+    'stdvar(http_requests_total)',
+    'count({__name__=~".+"})',
+    'sum(up{job="api"} offset 20s)',
+    'count(up @ 1700000000)',
+    'sum(up offset 1m)',
+    'count(missing_metric)',
+  ];
+  for (const source of expressions) {
+    assert.deepEqual(evalAt(source, evalTimeMs), rowAt(source, evalTimeMs), source);
+  }
+  assert.deepEqual(evalAt('count(missing_metric)', evalTimeMs), { kind: 'vector', samples: [] });
+});
+
+test('metrics index pushdown honours lookback boundaries and @ start/end anchors', () => {
+  const rows: readonly Row[] = [
+    { name: 'gauge', value: 4, timestamp: '1000000000', attributes: { job: 'a' } },
+    { name: 'gauge', value: 9, timestamp: '1700000000000000000', attributes: { job: 'a' } },
+    { name: 'gauge', value: 7, timestamp: '1700000280000000000', attributes: { job: 'a' } },
+  ];
+  const index = MetricsIndex.fromRows(rows);
+  const rowsSeries = rowsToPromqlSeries(rows);
+  const endMs = 1_700_000_300_000;
+  const bounds = { startMs: 1_700_000_000_000, endMs: 1_700_000_280_000 };
+  for (const source of [
+    'sum(gauge)',
+    'max(gauge)',
+    'min(gauge)',
+    'avg(gauge)',
+    'stddev(gauge)',
+    'stdvar(gauge)',
+    'sum(gauge @ start())',
+    'sum(gauge @ end())',
+    'sum(gauge offset 20s)',
+  ]) {
+    assert.deepEqual(
+      index.query(exprOf(source), endMs, bounds),
+      evaluatePromql(exprOf(source), rowsSeries, endMs, bounds),
+      source,
+    );
+  }
+  // At the exact lookback lower edge the sample is excluded; one millisecond later it is visible.
+  const boundary = 1_700_000_300_000;
+  const probeRows: readonly Row[] = [
+    { name: 'edge', value: 1, timestamp: '1700000000000000000', attributes: {} },
+  ];
+  const probe = MetricsIndex.fromRows(probeRows);
+  assert.deepEqual(probe.query(exprOf('count(edge)'), 1_700_000_300_000), {
+    kind: 'vector',
+    samples: [],
+  });
+  assert.deepEqual(probe.query(exprOf('count(edge)'), boundary - 1), {
+    kind: 'vector',
+    samples: [{ labels: {}, value: 1 }],
+  });
+  assert.deepEqual(probe.query(exprOf('sum(edge)'), 1_699_999_999_999), {
+    kind: 'vector',
+    samples: [],
+  });
+  // Multi-sample series: no sample at or before the evaluation time, then a
+  // rightmost sample older than the lookback window, then a NaN-first bucket.
+  const multiRows: readonly Row[] = [
+    { name: 'late', value: 2, timestamp: '2000000000000000000', attributes: {} },
+    { name: 'late', value: 3, timestamp: '2100000000000000000', attributes: {} },
+    { name: 'early', value: 2, timestamp: '1700000000000000000', attributes: {} },
+    { name: 'early', value: 3, timestamp: '1700000900000000000', attributes: {} },
+    { name: 'nan_first', value: 'NaN', timestamp: '1700000900000000000', attributes: {} },
+    { name: 'nan_first', value: 5, timestamp: '1700000901000000000', attributes: {} },
+    { name: 'asc', value: 2, timestamp: '1700000900000000000', attributes: { i: '1' } },
+    { name: 'asc', value: 7, timestamp: '1700000900000000000', attributes: { i: '2' } },
+  ];
+  const multi = MetricsIndex.fromRows(multiRows);
+  assert.deepEqual(multi.query(exprOf('count(late)'), 1_000_000_000_000), {
+    kind: 'vector',
+    samples: [],
+  });
+  assert.deepEqual(multi.query(exprOf('count(early)'), 1_700_001_200_000), {
+    kind: 'vector',
+    samples: [],
+  });
+  assert.deepEqual(
+    multi.query(exprOf('sum(early)'), 1_700_000_901_000),
+    evaluatePromql(exprOf('sum(early)'), rowsToPromqlSeries(multiRows), 1_700_000_901_000),
+  );
+  const nanSum = multi.query(exprOf('sum(nan_first)'), 1_700_000_900_000);
+  assert.equal(nanSum.kind, 'vector');
+  if (nanSum.kind === 'vector') assert.ok(Number.isNaN(nanSum.samples[0]!.value));
+  assert.deepEqual(
+    multi.query(exprOf('sum(asc)'), 1_700_000_900_000),
+    evaluatePromql(exprOf('sum(asc)'), rowsToPromqlSeries(multiRows), 1_700_000_900_000),
+  );
+});
+
+test('metrics index falls back to the shared evaluator for non-pushable expressions', () => {
+  const index = MetricsIndex.fromRows(ROWS);
+  const rowsSeries = rowsToPromqlSeries(ROWS);
+  const evalTimeMs = 1_700_000_020_000;
+  for (const source of [
+    'up',
+    'count by (job) (up)',
+    'sum without (job) (http_requests_total)',
+    'sum(up * 2)',
+    'topk(1, up)',
+    'quantile(0.5, up)',
+    'count_values("value", up)',
+  ]) {
+    assert.deepEqual(
+      index.query(exprOf(source), evalTimeMs),
+      evaluatePromql(exprOf(source), rowsSeries, evalTimeMs),
+      source,
+    );
+  }
 });

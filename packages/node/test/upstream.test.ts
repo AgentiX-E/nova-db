@@ -80,7 +80,7 @@ test('upstream lock pins the installed db-stack npm package and registry integri
   };
   assert.equal(lock.repository, 'AgentiX-E/db-stack');
   assert.equal(lock.package, '@agentix-e/db-node');
-  assert.equal(lock.packageVersion, '3.0.0');
+  assert.equal(lock.packageVersion, '3.1.0');
   assert.equal(lock.registry, 'https://registry.npmjs.org');
   const manifest = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8')) as {
     name: string;

@@ -83,6 +83,8 @@ export interface LimitsConfig {
   readonly defaultPageSize: number;
   readonly maxPageSize: number;
   readonly requestsPerMinute: number;
+  /** How far behind a series watermark an out-of-order sample may arrive, in milliseconds. */
+  readonly monitorOutOfOrderWindowMs?: number;
 }
 
 /** Deployment-time link bus configuration: hop budget and declared channels. */

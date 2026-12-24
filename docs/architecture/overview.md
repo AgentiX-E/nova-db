@@ -82,7 +82,7 @@ than returning partial data.
 
 The cluster runtime realizes one cluster as a set of consensus groups. It is delivered by
 `@agentix-e/novadb-cluster` in `packages/cluster` over the npm-installed
-`@agentix-e/db-cluster@3.0.0`; the package boundary, the one-way dependency chain and the wire
+`@agentix-e/db-cluster@3.1.0`; the package boundary, the one-way dependency chain and the wire
 CRC32 helper from the base package are in place (D-N8b), and D-N8c replaces the self-authored
 consensus, storage, transport-bridge, snapshot and fencing primitives with the base runtime:
 each group is driven by the base `RaftGroup`/`RaftAdapter` over a base `SqliteStorage`, base
@@ -218,7 +218,7 @@ group and connects the same peers over a real TCP transport.
 
 A second federation layer links independent single-cluster runtimes. It is delivered by
 `@agentix-e/novadb-federation` in `packages/federation` over the npm-installed
-`@agentix-e/db-federation@3.0.0`; the federation package injects its runtime factory into the
+`@agentix-e/db-federation@3.1.0`; the federation package injects its runtime factory into the
 cluster through the cluster-owned extension port, so the cluster never imports upward. The
 target topology is per-DC independent Raft groups exchanging immutable object references with
 dual deduplication on `(origin, lsn)` and `(dc, uri, watermark)`. The current runtime
@@ -799,8 +799,8 @@ node HTTP composition root only when their capability switch is enabled:
   full-table count query. Repeated mTLS
   cluster runs exposed an upstream Raft liveness bug (a timed-out candidate skipped
   pre-vote and could block election with a stale log, tracked in AgentiX-E/db-stack#27);
-  `packages/cluster/src/raft.ts` installs `installCandidatePreVoteGuard` after
-  `RaftGroup.init()` to step down and start pre-vote on candidate timeout. D-M3 adds the
+  a temporary `installCandidatePreVoteGuard` was removed in D-M4 once
+  `@agentix-e/db-cluster@3.1.0` shipped the candidate-timeout pre-vote fix itself. D-M3 adds the
   Monitor metrics index: `metrics-index.ts` groups `obs_metrics` rows into canonical
   series once, keeps label-value postings for equality/regex and missing-label selectors,
   and unions selectors found in a PromQL AST; `query.ts` accepts an optional index loader
@@ -808,10 +808,17 @@ node HTTP composition root only when their capability switch is enabled:
   the node server caches one index per tenant/table and rebuilds it after writes or
   restart. Tier A runner 1.34M-series count query p50 fell from 10.112 s to 1.182 s
   (TSBS count query 2,269.149 ms to 7.798 ms); local Tier B fell from 11.731 s to
-  1.329 s. Honest limits:
-  TSBS uses `--workers 1` because per-tenant out-of-order rejection refuses reordered parallel
-  batches, PromQL still scans the whole table, and local container numbers are not a SOTA
-  claim. D-N10d extends `promql.ts`, `promql-eval.ts` and `query.ts` with set
+  1.329 s. D-M4 pushes ungrouped scalar aggregations (`count`, `sum`, `avg`, `min`, `max`,
+  `group`, `stddev`, `stdvar`) over a plain instant selector into `MetricsIndex`
+  (`query(expr, evalTimeMs, bounds)`), using equality postings, a single-sample fast path
+  and the shared evaluator for every other expression; local Tier B 1.34M-series count p50
+  dropped from 1.329 s to 119.24 ms. D-M4 also adds `limits.monitorOutOfOrderWindowMs`
+  (default `0`, range `0..86400000`) so parallel remote-write loaders can deliver samples
+  within the window behind a series watermark; the TSBS benchmark now uses `--workers 4`
+  inside a one-hour window (local Tier B 31,474.01 samples/s, query p50 1.519 ms). Honest limits:
+  Strict out-of-order rejection remains the default, only ungrouped scalar aggregations
+  are pushed down, PromQL still evaluates matching series in JavaScript without columnar
+  storage, and local container numbers are not a SOTA claim. D-N10d extends `promql.ts`, `promql-eval.ts` and `query.ts` with set
   operators (`and`, `or`, `unless` with `on`/`ignoring`; `and`/`unless` bind tighter than
   `or`), vector matching modifiers (`on`/`ignoring` on arithmetic and comparisons,
   `group_left`/`group_right` with optional include lists), the selector `@ <seconds>` /
@@ -1278,7 +1285,7 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
   missing ones, while the `-1` listing still omits unauthorized queues), with denials
   answering broker error code 29. The extension owns the vocabulary constants and a `MqsAuthzPrimitives` port; the node
   composition root implements that port in `packages/node/src/mqs-authz.ts` over the
-  installed `@agentix-e/db-node@3.0.0` `auth`/`audit` modules, so the extension keeps an
+  installed `@agentix-e/db-node@3.1.0` `auth`/`audit` modules, so the extension keeps an
   empty runtime dependency closure. `createMqsGateway` requires the authorization port
   and throws `422 E_MQS_BAD_REQUEST` without it; SQS `CreateQueue`, Kafka `CreateTopics`,
   the Pub/Sub topic route and subscription creation register governed resources, and

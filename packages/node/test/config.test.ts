@@ -21,6 +21,7 @@ test('parseUserConfig applies documented defaults', () => {
     defaultPageSize: 100,
     maxPageSize: 1000,
     requestsPerMinute: 600,
+    monitorOutOfOrderWindowMs: 0,
   });
   assert.deepEqual(config.federation, {
     allow: [],
@@ -55,6 +56,7 @@ test('parseUserConfig accepts explicit values', () => {
       defaultPageSize: 2,
       maxPageSize: 5,
       requestsPerMinute: 120,
+      monitorOutOfOrderWindowMs: 60000,
     },
   });
   assert.equal(config.profile, 'full');
@@ -67,6 +69,16 @@ test('parseUserConfig accepts explicit values', () => {
   assert.equal(config.storage.fsync, false);
   assert.equal(config.limits.maxPageSize, 5);
   assert.equal(config.limits.requestsPerMinute, 120);
+  assert.equal(config.limits.monitorOutOfOrderWindowMs, 60000);
+});
+
+test('parseUserConfig rejects an out-of-range monitor out-of-order window', () => {
+  assert.throws(
+    () => parseUserConfig({ dataDir: '/tmp', limits: { monitorOutOfOrderWindowMs: -1 } }),
+    {
+      message: 'limits.monitorOutOfOrderWindowMs: must be in [0, 86400000]',
+    },
+  );
 });
 
 test('parseUserConfig accepts partial nested objects', () => {

@@ -23,7 +23,7 @@
     "build": "tsc -b --pretty false"
   },
   "dependencies": {
-    "@agentix-e/db-federation": "3.0.0",
+    "@agentix-e/db-federation": "3.1.0",
     "@agentix-e/novadb-cluster": "workspace:*",
     "@agentix-e/novadb-node": "workspace:*",
     "@agentix-e/novadb-specs": "workspace:*"
