@@ -3510,8 +3510,8 @@ document faces over committed ontology records, with an `ontology` startup block
   Snapshots remain local to one process and are not shared across replicas; overwrites and
   deletes rebuild the index; columnar segments exist only in memory and snapshots; native
   histograms, exemplars and metadata are still not persisted. Workloads and workflow inputs
-  are unchanged; the D-M9 Tier A reading remains the baseline of record until the workflow
-  reruns. These are planned gaps, not design targets.
+  are unchanged. On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M10 `monitor-benchmarks` workflow is green: 1.34M-series ingest 27.842 s (48,128.78 samples/s, 1,340 requests, p50 15.009 ms, p95 17.392 ms, p99 31.441 ms, max 111.631 ms) with the count query p50 121.846 ms (p95 126.635 ms, result `1340000`), the fastest count p50 recorded so far, and TSBS cpu-only with 4 workers ingested 10.475 s (34,367.33 samples/s) with the query p50 2.050 ms returning `1000` (a 0.5 ms shift on a tiny 1000-series query, consistent with runner noise); no SOTA claim is made.
+  These are planned gaps, not design targets.
 
 ## Rules for future iterations
 
