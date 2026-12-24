@@ -91,10 +91,18 @@ export interface QueryExecution {
   readonly applied: number;
 }
 
+/** A variable SERVICE endpoint bound while probing a federated query. */
+export interface ServiceEndpointBinding {
+  readonly key: string;
+  readonly iri: string;
+}
+
 /** Execution options supplied by the SERVICE federation orchestrator. */
 export interface QueryExecuteOptions {
   readonly remote?: ReadonlyMap<string, SparqlRemoteSlice>;
   readonly collectServices?: SparqlServiceRequest[];
+  /** When present, runs a deterministic discovery pass that reports bound endpoints. */
+  readonly probeEndpoints?: ServiceEndpointBinding[];
 }
 
 function unsupported(message: string): never {
@@ -639,10 +647,14 @@ function executeSparqlQuery(
     );
   }
   const maxPathSteps = body.maxPathSteps === undefined ? DEFAULT_MAX_PATH_STEPS : (body.maxPathSteps as number);
+  const probe = options?.probeEndpoints;
   const evaluation = evaluateSparql(text, env.ontologiesOf(ruleSetId), {
     maxPathSteps,
     namedGraphs: env.namedGraphsOf(ruleSetId),
     ...(options?.remote === undefined ? {} : { remote: options.remote }),
+    ...(probe === undefined
+      ? {}
+      : { probeServices: (key: string, iri: string) => probe.push({ key, iri }) }),
   });
   const limit = bodyLimit ?? env.defaultPageSize;
   const page = paginateByIndex(evaluation.rows as readonly JsonValue[], body.cursor as string | undefined, limit, env);
@@ -904,6 +916,27 @@ export function executeQuery(
     snapshot,
     boundary,
   );
+}
+
+/**
+ * Run a deterministic discovery pass over a federated SPARQL request and return
+ * every endpoint bound to a variable SERVICE clause. Constant endpoints are not
+ * reported. The returned list may repeat an endpoint; callers deduplicate.
+ */
+export function probeQueryServices(
+  body: unknown,
+  env: QueryEnvironment,
+  remote?: ReadonlyMap<string, SparqlRemoteSlice>,
+): readonly ServiceEndpointBinding[] {
+  const endpoints: ServiceEndpointBinding[] = [];
+  if (!isPlainObject(body) || body.lang !== 'sparql' || typeof body.text !== 'string') {
+    return endpoints;
+  }
+  executeQuery(body, env, {
+    ...(remote === undefined ? {} : { remote }),
+    probeEndpoints: endpoints,
+  });
+  return endpoints;
 }
 
 /**

@@ -270,7 +270,8 @@ type GroupElement =
   | {
       readonly kind: 'service';
       readonly key: string;
-      readonly iri: string;
+      readonly iri: string | null;
+      readonly variable: string | null;
       readonly silent: boolean;
       readonly scope: PatternGroup;
     };
@@ -354,7 +355,8 @@ interface SelectQuery {
 
 interface ServiceDraft {
   readonly key: string;
-  readonly iri: string;
+  readonly iri: string | null;
+  readonly variable: string | null;
   readonly raw: string;
   readonly silent: boolean;
 }
@@ -375,9 +377,20 @@ interface ParserState {
 /** A SERVICE endpoint that must be fetched before deterministic evaluation. */
 export interface SparqlServiceRequest {
   readonly key: string;
-  readonly iri: string;
+  /** Static endpoint IRI, or null when the endpoint is a variable bound per solution. */
+  readonly iri: string | null;
+  /** Endpoint variable name for `SERVICE ?var { ... }`; null for constant endpoints. */
+  readonly variable: string | null;
   readonly query: string;
   readonly silent: boolean;
+}
+
+/**
+ * Key of a frozen remote slice in the evaluator's remote table. Constant
+ * endpoints use the request key; variable endpoints append the bound IRI.
+ */
+export function serviceSliceKey(requestKey: string, endpointIri: string | null): string {
+  return endpointIri === null ? requestKey : `${requestKey}\u0000${endpointIri}`;
 }
 
 /** A frozen remote solution table or a named fetch failure. */
@@ -444,6 +457,7 @@ interface EvalContext {
   steps: number;
   readonly visited: Set<string>;
   readonly remote: ReadonlyMap<string, SparqlRemoteSlice> | undefined;
+  readonly probeServices: ((key: string, endpointIri: string) => void) | undefined;
   readonly anchors: QueryAnchor[];
   readonly federatedVariables: Set<string>;
   readonly aggregateMembers?: readonly Binding[];
@@ -456,6 +470,12 @@ export interface SparqlOptions {
   readonly maxPathSteps: number;
   readonly remote?: ReadonlyMap<string, SparqlRemoteSlice>;
   readonly namedGraphs?: ReadonlyMap<string, readonly RdfTriple[]>;
+  /**
+   * Discovery callback for variable SERVICE endpoints. When set, evaluation is
+   * a deterministic probe: bound endpoints are reported and slices that are not
+   * yet frozen are treated as the identity join instead of raising.
+   */
+  readonly probeServices?: (key: string, endpointIri: string) => void;
 }
 
 /** Evaluation result: projected rows plus the operators actually exercised. */
@@ -1663,15 +1683,16 @@ function parseGroupBody(state: ParserState): PatternGroup {
         silent = true;
       }
       const endpointToken = current(state);
+      let iri: string | null = null;
+      let variable: string | null = null;
       if (endpointToken.kind === 'var') {
-        throw new NovaError('E_SEMANTIC_UNSUPPORTED', 'SERVICE with a variable endpoint is not supported', {
-          feature: 'SERVICE_ENDPOINT_VARIABLE',
-        });
+        variable = endpointToken.value;
+      } else {
+        if (endpointToken.kind !== 'iri' && endpointToken.kind !== 'pname') {
+          sparqlParseError('service endpoint IRI or variable', tokenLabel(endpointToken));
+        }
+        iri = termIri(endpointToken, state.prefixes, state.baseIri).iri;
       }
-      if (endpointToken.kind !== 'iri' && endpointToken.kind !== 'pname') {
-        sparqlParseError('service endpoint IRI', tokenLabel(endpointToken));
-      }
-      const iri = termIri(endpointToken, state.prefixes, state.baseIri).iri;
       advance(state);
       const open = expectPunct(state, '{');
       const savedOperators = new Set(state.operators);
@@ -1685,6 +1706,7 @@ function parseGroupBody(state: ParserState): PatternGroup {
       state.services.push({
         key: `service-${state.serviceCounter}`,
         iri,
+        variable,
         raw: state.source.slice(open.pos + 1, close.pos),
         silent,
       });
@@ -1693,6 +1715,7 @@ function parseGroupBody(state: ParserState): PatternGroup {
         kind: 'service',
         key: `service-${state.serviceCounter}`,
         iri,
+        variable,
         silent,
         scope,
       });
@@ -2408,6 +2431,7 @@ function parseQuery(text: string): ParsedProgram {
   const services: SparqlServiceRequest[] = state.services.map((draft) => ({
     key: draft.key,
     iri: draft.iri,
+    variable: draft.variable,
     silent: draft.silent,
     query: `${prefixHeader.length === 0 ? '' : `${prefixHeader}\n`}SELECT * WHERE { ${draft.raw} }`,
   }));
@@ -3451,29 +3475,76 @@ function evaluateGroup(group: PatternGroup, initial: readonly Binding[], ctx: Ev
         break;
       }
       case 'service': {
-        const slice = ctx.remote?.get(element.key);
-        if (slice === undefined) {
-          if (element.silent) break;
-          throw new NovaError('SERVICE_IRI_NOT_ALLOWED', `service endpoint ${element.iri} is not allowed`, {
-            allowKey: element.iri,
-          });
+        if (element.iri !== null) {
+          const slice = ctx.remote?.get(element.key);
+          if (slice === undefined) {
+            if (element.silent) break;
+            throw new NovaError('SERVICE_IRI_NOT_ALLOWED', `service endpoint ${element.iri} is not allowed`, {
+              allowKey: element.iri,
+            });
+          }
+          if (!slice.ok) {
+            if (element.silent) break;
+            const failure = slice.error;
+            throw new NovaError(failure.code, failure.message, {
+              ...(failure.details ?? {}),
+              iri: element.iri,
+              degraded: failure.details?.degraded === true,
+            });
+          }
+          for (const binding of slice.bindings) {
+            for (const name of binding.keys()) ctx.federatedVariables.add(name);
+          }
+          if (!ctx.anchors.some((anchor) => anchor.fetchSnapshotDigest === slice.anchor.fetchSnapshotDigest)) {
+            ctx.anchors.push(slice.anchor);
+          }
+          solutions = joinSolutionSets(solutions, slice.bindings);
+          break;
         }
-        if (!slice.ok) {
-          if (element.silent) break;
-          const failure = slice.error;
-          throw new NovaError(failure.code, failure.message, {
-            ...(failure.details ?? {}),
-            iri: element.iri,
-            degraded: failure.details?.degraded === true,
-          });
+        const variable = element.variable;
+        if (variable === null) break;
+        const joined: Binding[] = [];
+        for (const solution of solutions) {
+          const endpoint = solution.get(variable);
+          if (endpoint === undefined || endpoint.kind !== 'iri') {
+            if (element.silent) joined.push(solution);
+            continue;
+          }
+          const endpointIri = endpoint.iri;
+          ctx.probeServices?.(element.key, endpointIri);
+          const slice = ctx.remote?.get(serviceSliceKey(element.key, endpointIri));
+          if (slice === undefined) {
+            if (element.silent || ctx.probeServices !== undefined) {
+              joined.push(solution);
+              continue;
+            }
+            throw new NovaError('SERVICE_IRI_NOT_ALLOWED', `service endpoint ${endpointIri} is not allowed`, {
+              allowKey: endpointIri,
+              iri: endpointIri,
+              degraded: false,
+            });
+          }
+          if (!slice.ok) {
+            if (element.silent || ctx.probeServices !== undefined) {
+              joined.push(solution);
+              continue;
+            }
+            const failure = slice.error;
+            throw new NovaError(failure.code, failure.message, {
+              ...(failure.details ?? {}),
+              iri: endpointIri,
+              degraded: failure.details?.degraded === true,
+            });
+          }
+          for (const binding of slice.bindings) {
+            for (const name of binding.keys()) ctx.federatedVariables.add(name);
+          }
+          if (!ctx.anchors.some((anchor) => anchor.fetchSnapshotDigest === slice.anchor.fetchSnapshotDigest)) {
+            ctx.anchors.push(slice.anchor);
+          }
+          joined.push(...joinSolutionSets([solution], slice.bindings));
         }
-        if (!ctx.anchors.some((anchor) => anchor.fetchSnapshotDigest === slice.anchor.fetchSnapshotDigest)) {
-          ctx.anchors.push(slice.anchor);
-        }
-        for (const binding of slice.bindings) {
-          for (const name of binding.keys()) ctx.federatedVariables.add(name);
-        }
-        solutions = joinSolutionSets(solutions, slice.bindings);
+        solutions = joined;
         break;
       }
       case 'graph': {
@@ -4099,6 +4170,7 @@ export function evaluateSparql(
     steps: 0,
     visited: new Set(),
     remote: options.remote,
+    probeServices: options.probeServices,
     anchors: [],
     federatedVariables: new Set(),
     bnodeCounter: 0,

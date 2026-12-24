@@ -3865,11 +3865,81 @@ document faces over committed ontology records, with an `ontology` startup block
   `monitor-remote-write-compliance`, `docs-gate` and `sparql-conformance` all green;
   `Push on master` run `51593295815` and `monitor-benchmarks` run `51593296480` also succeed.
 - **Honest remaining.** The entailment-regime manifests (70 cases) and variable `SERVICE` endpoints
-  remain outside the passing profile; TSV support is a harness result-format capability while
+  remained outside the passing profile at this step (variable endpoints are implemented in D-N6p below); TSV support is a harness result-format capability while
   the HTTP query response stays JSON; the federated W3C cases use the harness's local
   `qt:serviceData` simulations and a real deployment still needs `federation.allow` entries;
   and the harness still bridges expected SPARQL JSON terms into internal terms through
   `jsonToTerm` rather than binding them directly.
+
+## D-N6p corrections (variable `SERVICE` endpoints, deterministic endpoint discovery and projection refusal)
+
+- **Objective.** Close the last non-entailment gap in the pinned W3C query-evaluation profile:
+  `SERVICE ?var { ... }` endpoints must resolve per solution without introducing network I/O
+  into the deterministic evaluator, while keeping the federation allowlist, quota, timeout,
+  ETag anchoring and read-only projection rules unchanged.
+- **Parser and request model.** `SERVICE [SILENT] ?var { ... }` parses into a service element
+  and a `SparqlServiceRequest` carrying `variable: "var"` and `iri: null` (constant endpoints
+  keep their IRI and `variable: null`). `serviceSliceKey(requestKey, endpointIri)` returns
+  the request key for constant endpoints and `${key}\u0000${iri}` for variable endpoints so a
+  single request can own one frozen slice per bound endpoint. The parse error for an invalid
+  endpoint token now reads `service endpoint IRI or variable`.
+- **Deterministic evaluator.** Constant endpoints keep their existing slice lookup. Variable
+  endpoints are resolved per left-hand solution: solutions whose endpoint variable is unbound
+  or bound to a non-IRI match nothing, unless `SILENT` keeps the solution with remote variables
+  unbound; an IRI binding looks up only the slice keyed by that request and bound IRI, adds
+  its anchor once, records its remote variables for the cross-DC `SUM` guard, and joins that
+  solution with the slice rows. Missing or failed slices raise the existing named errors
+  (`SERVICE_IRI_NOT_ALLOWED` with `allowKey` plus `iri`/`degraded`, or the failure's code and
+  details) unless `SILENT` reduces them to the identity join. `SparqlOptions.probeServices`
+  enables a discovery pass that reports every `(key, boundIri)` pair and treats not-yet-frozen
+  endpoints as the identity join. `probeQueryServices(body, env, remote)` validates a body
+  exactly like execution and returns the discovered bindings; `Engine.probeServices` exposes
+  it, and `engine.inspectServices` still returns the parsed requests.
+- **Federation orchestration and admission.** `queryWithServiceFederation` fetches constant
+  endpoints once, then runs a fixed-point discovery loop for variable endpoints: each probe
+  pass reports bound endpoints, unseen `(request, IRI)` pairs are fetched as concrete requests
+  through `ServiceFederationClient.fetchAll` under the existing allowlist, quota, timeout,
+  ETag and `maxPathNodes` admission, and the loop stops when a round produces no new endpoint
+  or after eight discovery rounds (`MAX_SERVICE_DISCOVERY_ROUNDS`). An endpoint still
+  unresolved at the cap fails the final evaluation with `SERVICE_IRI_NOT_ALLOWED` carrying the
+  bound IRI. `fetchAll` itself refuses an unresolved variable request with a named failure
+  instead of guessing an endpoint.
+- **Projection boundary.** `evaluateProjectionQuery` now rejects any query containing a
+  `SERVICE` clause up front through `collectSparqlServices` with
+  `422 E_ONTOLOGY_BAD_QUERY` and `context.cause: "SERVICE_IRI_NOT_ALLOWED"`, so variable
+  endpoints cannot weaken the read-only projection's refusal of federation.
+- **Behavior change.** `SERVICE ?var` previously failed with `422 E_SEMANTIC_UNSUPPORTED`
+  (`feature: "SERVICE_ENDPOINT_VARIABLE"`); that refusal is removed. Existing static endpoint
+  semantics, message-free normal responses and error shapes are unchanged, and the old tests
+  that asserted the refusal were updated to assert the new per-solution behavior.
+- **Readings.** Pinned W3C `rdf-tests` revision `dfc065739624865bf58f1aa608bfdbc8b0850345`
+  (`pnpm run verify:sparql`): positive syntax 68/68, negative syntax 41/41, query evaluation
+  **259/259** with zero mismatches (was 258/258); **70** cases remain unsupported by name and
+  they are all entailment-regime manifests. Local gate: 952 real tests (951 pass, one `psql`
+  skip, 0 fail; +12 new tests), 140/140 source files at or above 95 percent in all four
+  dimensions (112 at 100 percent), with `sparql.ts` 99.31/99.31/100/96.57, ontology
+  `federation.ts` 100/100/100/97, `service/federation.ts` 100/100/100/100, `query.ts`
+  100/100/100/99.55 and `projection.ts` 100/100/100/96.96; lint clean across 309 modules;
+  layout gate 11 documented packages with 0 known deviations; documentation gate passing.
+- **Tests and evidence.** New `packages/node/test/service-variable.test.ts` (12 tests): parse
+  and `collectSparqlServices` for `SERVICE ?var` / `SILENT ?var`, per-solution slice selection
+  with per-endpoint anchors, unbound and non-IRI endpoint handling with and without `SILENT`,
+  missing and failed slice raising with `iri`/`degraded` context, probe-mode recording and
+  identity joins, `probeQueryServices` non-SPARQL and with/without remote, unresolved dynamic
+  `fetchAll` failure, two real HTTP endpoints resolved per local binding, a real two-round
+  discovery where the second endpoint comes from a first remote slice, per-endpoint allowlist
+  refusal with `SILENT` identity, unbound endpoint over HTTP, and a nine-endpoint chain that
+  stops after the eight-round discovery bound with a named failure. `service-federation.test.ts`,
+  `sparql-query-forms.test.ts`, `sparql-vector.test.ts` and `projection.test.ts` updated for
+  the new behavior and the projection refusal; `scripts/verify-sparql-conformance.mjs` now
+  simulates every fixture endpoint for a variable endpoint request and keys slices with
+  `serviceSliceKey`, so the W3C `service05` case runs through the real evaluator.
+- **Honest remaining.** The 70 entailment-regime manifests remain outside the passing
+  profile; binding push-down (sending local `VALUES` or early-bound variables into the remote
+  query) is not implemented and remote queries remain `SELECT * WHERE { pattern }`; discovery
+  is bounded to eight rounds and a longer dependency chain fails closed; the W3C federated
+  cases still use local `qt:serviceData` simulations rather than live endpoints; and the
+  production projection still refuses all `SERVICE` clauses by design.
 
 ## Rules for future iterations
 

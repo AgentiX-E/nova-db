@@ -16,7 +16,7 @@ import {
   type RuleCoverage,
   type RuntimeProfile,
 } from '../reasoning/reasoning.ts';
-import { evaluateSparql } from '../algebra/sparql.ts';
+import { collectSparqlServices, evaluateSparql } from '../algebra/sparql.ts';
 import { validateShapeSet } from '../shacl/shacl.ts';
 import { at, groupByPredicate, objectIri, subjectIri } from '../support/rdf-index.ts';
 
@@ -317,6 +317,11 @@ export function evaluateProjectionQuery(
   const closure = materializeProjection(snapshot, request.entailment, request.maxIterations);
   let evaluation: ReturnType<typeof evaluateSparql>;
   try {
+    if (collectSparqlServices(request.query).length > 0) {
+      throw new NovaError('SERVICE_IRI_NOT_ALLOWED', 'projection queries do not allow SERVICE clauses', {
+        allowKey: null,
+      });
+    }
     evaluation = evaluateSparql(request.query, closure.closure, {
       maxPathSteps: ONTOLOGY_QUERY_MAX_PATH_STEPS,
     });

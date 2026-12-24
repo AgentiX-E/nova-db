@@ -497,11 +497,9 @@ test('SERVICE failure slices without details surface the named federation error'
   );
   assert.deepEqual(silent.rows, [{ '?s': null }]);
   assert.equal(silent.federated, false);
-  const variableEndpoint = expectError(
-    () => run('SELECT ?s WHERE { SERVICE ?endpoint { ?s ?p ?o } }'),
-    'E_SEMANTIC_UNSUPPORTED',
-  );
-  assert.equal(variableEndpoint.context?.feature, 'SERVICE_ENDPOINT_VARIABLE');
+  const variableEndpoint = run('SELECT ?s WHERE { SERVICE ?endpoint { ?s ?p ?o } }');
+  assert.deepEqual(variableEndpoint.rows, []);
+  assert.equal(variableEndpoint.federated, false);
   expectParseError('SELECT ?s WHERE { SERVICE "urn:x" { ?s ?p ?o } }');
 });
 

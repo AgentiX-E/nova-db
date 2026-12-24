@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import process from 'node:process';
-import { parseNTriples, parseTurtle, parseTrig, parseRdfXml, evaluateSparql, collectSparqlServices, termToJson, numericValue } from '../packages/node/src/ontology/index.ts';
+import { parseNTriples, parseTurtle, parseTrig, parseRdfXml, evaluateSparql, collectSparqlServices, serviceSliceKey, termToJson, numericValue } from '../packages/node/src/ontology/index.ts';
 
 const XSD = 'http://www.w3.org/2001/XMLSchema#';
 
@@ -203,23 +203,36 @@ function jsonToTerm(value) {
 function buildServiceRemote(queryText, endpointData) {
   const remote = new Map();
   for (const request of collectSparqlServices(queryText)) {
-    const triples = endpointData.get(request.iri);
-    if (triples === undefined) continue;
+    // A constant endpoint maps to its fixture directly; a variable endpoint
+    // (`SERVICE ?svc`) is simulated against every fixture endpoint so the
+    // evaluator can select the slice bound per solution.
+    const targets = request.iri === null
+      ? [...endpointData.entries()]
+      : endpointData.has(request.iri)
+        ? [[request.iri, endpointData.get(request.iri)]]
+        : [];
+    if (targets.length === 0) continue;
     const nested = buildServiceRemote(request.query, endpointData);
-    const evaluation = evaluateSparql(request.query, triples, {
-      maxPathSteps: 10000,
-      namedGraphs: new Map(),
-      remote: nested,
-    });
-    const bindings = evaluation.rows.map((row) => {
-      const binding = new Map();
-      for (const [key, value] of Object.entries(row)) {
-        if (!key.startsWith('?') || value === null || value === undefined) continue;
-        binding.set(key.slice(1), jsonToTerm(value));
-      }
-      return binding;
-    });
-    remote.set(request.key, { ok: true, bindings, anchor: HARNESS_ANCHOR });
+    for (const [endpointIri, triples] of targets) {
+      const evaluation = evaluateSparql(request.query, triples, {
+        maxPathSteps: 10000,
+        namedGraphs: new Map(),
+        remote: nested,
+      });
+      const bindings = evaluation.rows.map((row) => {
+        const binding = new Map();
+        for (const [key, value] of Object.entries(row)) {
+          if (!key.startsWith('?') || value === null || value === undefined) continue;
+          binding.set(key.slice(1), jsonToTerm(value));
+        }
+        return binding;
+      });
+      remote.set(serviceSliceKey(request.key, request.iri === null ? endpointIri : null), {
+        ok: true,
+        bindings,
+        anchor: HARNESS_ANCHOR,
+      });
+    }
   }
   return remote;
 }

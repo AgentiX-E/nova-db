@@ -235,6 +235,20 @@ test('SPARQL error mapper preserves non-SPARQL failures', () => {
     () => mapSparqlError(original),
     (error: unknown) => error === original,
   );
+  const snapshot = buildProjectionSnapshot([record('rs', BASE_ONTOLOGY)]);
+  assert.throws(
+    () => evaluateProjectionQuery(snapshot, {
+      query: 'SELECT ?s WHERE { ?s ?p ?o . SERVICE ?svc { ?s ?p ?o } }',
+      entailment: 'none',
+      maxIterations: 64,
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof NovaError);
+      assert.equal(error.code, 'E_ONTOLOGY_BAD_QUERY');
+      assert.deepEqual(error.context, { cause: 'SERVICE_IRI_NOT_ALLOWED' });
+      return true;
+    },
+  );
   assert.throws(
     () => mapSparqlError(new NovaError('SERVICE_IRI_NOT_ALLOWED', 'blocked')),
     (error: unknown) => error instanceof NovaError && error.code === 'E_ONTOLOGY_BAD_QUERY',

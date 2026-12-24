@@ -47,11 +47,13 @@ import { tableManifest } from './manifest.ts';
 import {
   executeQuery,
   inspectQueryServices,
+  probeQueryServices,
   type QueryEnvironment,
   type QueryExecuteOptions,
   type QueryExecution,
+  type ServiceEndpointBinding,
 } from './query.ts';
-import type { SparqlServiceRequest } from '../ontology/index.ts';
+import type { SparqlRemoteSlice, SparqlServiceRequest } from '../ontology/index.ts';
 import {
   ontologyDatasetDigest,
   ontologyDigest,
@@ -1192,6 +1194,15 @@ export class Engine {
 
   inspectServices(body: unknown, tenant = 'default'): readonly SparqlServiceRequest[] {
     return inspectQueryServices(body, this.#queryEnvironment(tenant));
+  }
+
+  /** Resolve the endpoint IRIs bound to variable SERVICE clauses in a federated query. */
+  probeServices(
+    body: unknown,
+    tenant = 'default',
+    remote?: ReadonlyMap<string, SparqlRemoteSlice>,
+  ): readonly ServiceEndpointBinding[] {
+    return probeQueryServices(body, this.#queryEnvironment(tenant), remote);
   }
 
   /** Committed ontology revisions for one tenant, sorted by rule set id. */

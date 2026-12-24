@@ -230,10 +230,10 @@ Errors use `application/problem+json`:
 | `E_ONTOLOGY_UNKNOWN_IRI` | 404 | A grounding term or a traversal start class is not declared in the selected model or ontology document |
 | `E_ONTOLOGY_EPOCH_FENCED` | 409 | A projection request pinned an `epoch` that differs from the published closure epoch; retryable, `context.publishedClosureEpoch` is current |
 | `E_MAPPING_UNKNOWN_TERM` | 422 | A grounded term's bound table or column is absent from the current catalog |
-| `E_SEMANTIC_UNSUPPORTED` | 422 | Language, operator or vector intent outside the core profile (including SPARQL `SERVICE ?var` endpoints, `GRAPH` patterns, `FROM`/`FROM NAMED` dataset clauses, extension function calls including XSD casts, and Turtle blank nodes or RDF collections) |
+| `E_SEMANTIC_UNSUPPORTED` | 422 | Language, operator or vector intent outside the core profile (including `GRAPH` patterns, `FROM`/`FROM NAMED` dataset clauses, extension function calls including XSD casts, and Turtle blank nodes or RDF collections) |
 | `SPARQL_PARSE_ERROR` | 422 | Malformed SPARQL text, term, escape, prefix or projection; `context` carries `expected` and `got` |
 | `SPARQL_PATH_BUDGET_EXCEEDED` | 422 | Property path exceeded `maxPathSteps`; `context` carries `budget` and `steps` |
-| `SERVICE_IRI_NOT_ALLOWED` | 422 | SPARQL `SERVICE` endpoint is malformed or not in `federation.allow`; `context.allowKey` is the endpoint IRI |
+| `SERVICE_IRI_NOT_ALLOWED` | 422 | SPARQL `SERVICE` endpoint is malformed, bound to an endpoint not in `federation.allow`, or left unresolved after the variable-endpoint discovery bound; `context.allowKey` is the endpoint IRI and `context.iri` is set for per-solution variable endpoints |
 | `SERVICE_UNAUTHORIZED` | 400 | Remote SPARQL endpoint answered 401; `context.reason` explains the refusal |
 | `FEDERATED_SNAPSHOT_UNANCHORED` | 422 | Remote SPARQL response carried no `ETag` snapshot anchor |
 | `BAD_FEDERATED_RESPONSE` | 422 | Remote SPARQL response was not valid JSON or not a valid SPARQL JSON result set; `context.reason` names the defect |
@@ -383,8 +383,16 @@ returning a single boolean row; `CONSTRUCT { template } [WHERE] { ... }` and
 templates (`_:label`, `[...]`, `(...)` with fresh per-solution labels) and
 `GROUP BY`/`HAVING`/`ORDER BY`/`LIMIT`/`OFFSET`/trailing `VALUES`; and `DESCRIBE <iri> ... | ?var ... | * [WHERE] { ... }`
 returning the concatenated outgoing triples of every described IRI. A `.` may separate any two group elements. Update statements
-are refused with `422 WRITE_STATEMENT_REJECTED`; `SERVICE ?var` variable endpoints with
-`422 E_SEMANTIC_UNSUPPORTED`. Path evaluation is bounded by `maxPathSteps` (default 256) and
+are refused with `422 WRITE_STATEMENT_REJECTED`. A `SERVICE [SILENT] ?var { ... }` clause
+takes its endpoint IRI from the `?var` binding of each solution: solutions whose `?var` is
+unbound or bound to a non-IRI match nothing (or survive with remote variables unbound under
+`SILENT`), and each IRI binding is checked against `federation.allow`, fetched through the
+same quota, timeout, ETag and `maxPathNodes` admission as a constant endpoint, and frozen as
+a slice keyed by request and bound IRI. Bound endpoints are discovered deterministically by
+a probe pass that reports each binding while treating unresolved endpoints as the identity
+join; fresh endpoints are fetched and the probe repeats until a round reports no new endpoint,
+bounded to eight rounds (an endpoint still unresolved at the cap fails with
+`422 SERVICE_IRI_NOT_ALLOWED` carrying `context.iri`). Path evaluation is bounded by `maxPathSteps` (default 256) and
 a 1024-node poison-graph guard, and every response echoes the operators exercised in
 `operators` plus the fixed twenty-eight-entry `algebraCoverage` list (`BGP`, `OPTIONAL`,
 `UNION`, `FILTER`, `BIND`, `VALUES`, `MINUS`, `AGGREGATE`, `PROPERTY_PATH`, `INVERSE_PATH`,

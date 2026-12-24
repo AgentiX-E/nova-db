@@ -775,12 +775,13 @@ test('SPARQL rejects invalid bodies, update statements, SERVICE and malformed qu
       'SERVICE_IRI_NOT_ALLOWED',
     );
     assert.deepEqual(service.context, { allowKey: 'urn:x', iri: 'urn:x', degraded: false });
-    const variableEndpoint = assertProblem(
-      await sparql(ts, 'SELECT ?s WHERE { ?s <urn:p> ?o . SERVICE ?endpoint { ?s <urn:p> ?o } }'),
-      422,
-      'E_SEMANTIC_UNSUPPORTED',
+    const variableEndpoint = await sparql(
+      ts,
+      'SELECT ?s WHERE { ?s <urn:p> ?o . SERVICE ?endpoint { ?s <urn:p> ?o } }',
     );
-    assert.deepEqual(variableEndpoint.context, { feature: 'SERVICE_ENDPOINT_VARIABLE' });
+    assert.equal(variableEndpoint.status, 200, JSON.stringify(variableEndpoint.json));
+    assert.deepEqual(resultsOf(variableEndpoint).rows, []);
+    assert.equal(resultsOf(variableEndpoint).federated, false);
 
     const parseErrors = [
       '',

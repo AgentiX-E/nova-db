@@ -181,12 +181,20 @@ export class ServiceFederationClient {
     request: SparqlServiceRequest,
     localWatermark: QueryWatermark,
   ): Promise<SparqlRemoteSlice> {
-    const endpointKey = normalizeServiceEndpoint(request.iri);
+    const iri = request.iri;
+    if (iri === null) {
+      return sliceFailure(
+        'SERVICE_IRI_NOT_ALLOWED',
+        `service endpoint variable ?${request.variable ?? '?'} was not resolved to an IRI`,
+        { endpointVariable: request.variable },
+      );
+    }
+    const endpointKey = normalizeServiceEndpoint(iri);
     if (endpointKey === null || !this.#config.allow.includes(endpointKey)) {
       return sliceFailure(
         'SERVICE_IRI_NOT_ALLOWED',
-        `service endpoint ${request.iri} is not allowed`,
-        { allowKey: request.iri },
+        `service endpoint ${iri} is not allowed`,
+        { allowKey: iri },
       );
     }
     const now = Date.now();

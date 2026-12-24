@@ -221,7 +221,7 @@ test('collectSparqlServices parses endpoints, prefixes, raw patterns and silent 
   assert.deepEqual(collectSparqlServices('SELECT ?s WHERE { ?s <urn:p> ?o }'), []);
   assert.throws(
     () => collectSparqlServices('SELECT ?s WHERE { ?s <urn:p> ?o . SERVICE "x" { ?s <urn:p> ?o } }'),
-    { code: 'SPARQL_PARSE_ERROR', context: { expected: 'service endpoint IRI', got: 'x' } },
+    { code: 'SPARQL_PARSE_ERROR', context: { expected: 'service endpoint IRI or variable', got: 'x' } },
   );
 });
 
