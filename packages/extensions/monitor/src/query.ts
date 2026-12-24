@@ -1,5 +1,5 @@
 import { NovaError } from './errors.ts';
-import type { MetricsIndex } from './metrics-index.ts';
+import type { MetricTimeRange } from './metrics-index.ts';
 import {
   PROMQL_MAX_RANGE_POINTS,
   badPromql,
@@ -18,9 +18,25 @@ import {
   rowsToPromqlSeries,
   type PromqlInstantSample,
   type PromqlLabels,
+  type PromqlQueryBounds,
   type PromqlSeries,
   type PromqlValue,
 } from './promql-eval.ts';
+
+/**
+ * Read-side query surface shared by the in-memory metrics index and the
+ * on-disk columnar segment table, so query endpoints work identically over
+ * either source.
+ */
+export interface MetricsQuerySource {
+  canEvaluateDirectly(expr: PromqlExpr): boolean;
+  query(expr: PromqlExpr, evalTimeMs: number, bounds?: PromqlQueryBounds): PromqlValue;
+  matchAny(
+    selectors: readonly PromqlSelectorExpr[],
+    range?: MetricTimeRange,
+  ): readonly PromqlSeries[];
+  candidates(expr: PromqlExpr): readonly PromqlSeries[];
+}
 
 export interface PromqlApiReply {
   readonly status: number;
@@ -161,12 +177,12 @@ function formatMatrix(
   }));
 }
 
-type LoadIndex = () => MetricsIndex | null;
+type LoadIndex = () => MetricsQuerySource | null;
 
 function loadSeries(
   loadRows: () => readonly Readonly<Record<string, unknown>>[],
   loadIndex: LoadIndex | undefined,
-  select: (index: MetricsIndex) => readonly PromqlSeries[],
+  select: (index: MetricsQuerySource) => readonly PromqlSeries[],
 ): readonly PromqlSeries[] {
   const index = loadIndex?.() ?? null;
   if (index === null) return rowsToPromqlSeries(loadRows());

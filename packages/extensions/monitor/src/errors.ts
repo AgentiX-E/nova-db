@@ -11,6 +11,7 @@ const CATALOG: Readonly<Record<string, ErrorSpec>> = {
   E_MONITOR_BAD_PROMETHEUS: { status: 400, title: 'Prometheus ingestion payload is malformed', retryable: false },
   E_MONITOR_BAD_PROMQL: { status: 400, title: 'Prometheus query is malformed', retryable: false },
   E_MONITOR_UNSUPPORTED_MEDIA: { status: 415, title: 'Prometheus ingestion media type is unsupported', retryable: false },
+  E_MONITOR_COLUMNAR_CORRUPT: { status: 500, title: 'Monitor columnar segment is corrupt', retryable: true },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
   E_NOT_FOUND: { status: 404, title: 'Resource not found', retryable: false },
 };

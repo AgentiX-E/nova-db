@@ -64,13 +64,16 @@ async function start(
   dir: string,
   debounceMs = 0,
   readDirs?: readonly string[],
+  columnar = false,
 ): Promise<RunningServer> {
   const config = parseUserConfig({
     dataDir: dir,
     listen: { host: '127.0.0.1', port: 0 },
     storage: { fsync: false },
   });
-  const server = createNovaServer(config, { monitorIndexSnapshots: { debounceMs, readDirs } });
+  const server = createNovaServer(config, {
+    monitorIndexSnapshots: { debounceMs, readDirs, columnar },
+  });
   const { host, port } = await server.listen();
   return { base: `http://${host}:${port}`, server, dir };
 }

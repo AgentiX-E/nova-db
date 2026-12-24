@@ -1393,7 +1393,7 @@ export function groupLabels(labels: PromqlLabels, grouping: PromqlGrouping | nul
   return sortLabels(out);
 }
 
-function aggregateValue(
+export function aggregateValue(
   op: PromqlGroupedAggregateOp,
   bucket: AggregateBucket,
   quantile: number,
@@ -1420,7 +1420,7 @@ function aggregateValue(
   }
 }
 
-interface AggregateBucket {
+export interface AggregateBucket {
   readonly labels: PromqlLabels;
   sum: number;
   count: number;
@@ -1431,7 +1431,7 @@ interface AggregateBucket {
   readonly values: number[];
 }
 
-type PromqlGroupedAggregateOp = Exclude<PromqlAggregateOp, 'topk' | 'bottomk' | 'count_values'>;
+export type PromqlGroupedAggregateOp = Exclude<PromqlAggregateOp, 'topk' | 'bottomk' | 'count_values'>;
 
 const PROMQL_MAX_INT64_FLOAT = 9_223_372_036_854_775_808;
 
@@ -1456,7 +1456,7 @@ export function formatGoFloatFixed(value: number): string {
   return `${negative ? '-' : ''}0.${'0'.repeat(-exponent - 1)}${digits}`;
 }
 
-function createAggregateBucket(labels: PromqlLabels, value: number): AggregateBucket {
+export function createAggregateBucket(labels: PromqlLabels, value: number): AggregateBucket {
   return {
     labels,
     sum: value,
@@ -1469,7 +1469,7 @@ function createAggregateBucket(labels: PromqlLabels, value: number): AggregateBu
   };
 }
 
-function addToAggregateBucket(bucket: AggregateBucket, value: number): void {
+export function addToAggregateBucket(bucket: AggregateBucket, value: number): void {
   bucket.sum += value;
   bucket.count += 1;
   if (value < bucket.minimum) bucket.minimum = value;

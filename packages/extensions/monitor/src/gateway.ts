@@ -1,5 +1,4 @@
 import { NovaError } from './errors.ts';
-import type { MetricsIndex } from './metrics-index.ts';
 import {
   adaptAlarms,
   adaptLogs,
@@ -9,7 +8,12 @@ import {
 } from './ingest.ts';
 import { adaptPrometheusText, type PrometheusHeaders } from './prometheus.ts';
 import { adaptPrometheusRemoteWriteRequest } from './remote-write.ts';
-import { runPromqlEndpoint, type PromqlApiReply, type PromqlEndpoint } from './query.ts';
+import {
+  runPromqlEndpoint,
+  type MetricsQuerySource,
+  type PromqlApiReply,
+  type PromqlEndpoint,
+} from './query.ts';
 import { MONITOR_CAPABILITIES } from './register.ts';
 
 export interface MonitorHttpContext {
@@ -49,7 +53,7 @@ export interface MonitorGatewayHost {
    * it, PromQL endpoints read pre-grouped series and inverted postings instead
    * of rebuilding them from rows on every request.
    */
-  readIndex?(table: string, tenant: string): MetricsIndex | null;
+  readIndex?(table: string, tenant: string): MetricsQuerySource | null;
   commit(
     table: string,
     items: readonly Readonly<Record<string, unknown>>[],

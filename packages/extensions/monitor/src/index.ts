@@ -1,3 +1,4 @@
+export * from './columnar-store.ts';
 export * from './errors.ts';
 export * from './gateway.ts';
 export * from './index-snapshot.ts';

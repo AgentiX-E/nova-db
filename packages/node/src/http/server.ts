@@ -32,6 +32,7 @@ import {
 } from '../service/federation.ts';
 import { createMqsAuthzPrimitives } from '../mqs-authz.ts';
 import {
+  MONITOR_COLUMNAR_DIR,
   MONITOR_INDEX_SNAPSHOT_DIR,
   MonitorIndexSnapshotStore,
 } from './monitor-index-snapshots.ts';
@@ -50,6 +51,8 @@ import {
 import {
   MetricsIndex,
   createMonitorGateway,
+  type ColumnarMetricsTable,
+  type MetricsQuerySource,
   type MonitorHttpContext,
 } from '@agentix-e/novadb-extension-monitor';
 import { createAwsGateway, type AwsHttpContext } from '@agentix-e/novadb-extension-aws';
@@ -598,6 +601,7 @@ export interface NovaServerOptions {
   readonly monitorIndexSnapshots?: {
     readonly debounceMs?: number | undefined;
     readonly readDirs?: readonly string[] | undefined;
+    readonly columnar?: boolean | undefined;
   };
 }
 
@@ -645,6 +649,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           dir: join(config.dataDir, MONITOR_INDEX_SNAPSHOT_DIR),
           debounceMs: options.monitorIndexSnapshots?.debounceMs,
           readDirs: options.monitorIndexSnapshots?.readDirs,
+          columnar: options.monitorIndexSnapshots?.columnar,
+          columnarDir: join(config.dataDir, MONITOR_COLUMNAR_DIR),
         });
   const awsGateway = config.extensions.aws ? createAwsGateway() : null;
   const gcpGateway = config.extensions.gcp ? createGcpGateway() : null;
@@ -730,8 +736,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     });
   }
   if (monitorGateway !== null) {
-    const metricsIndexes = new Map<string, { revision: number; index: MetricsIndex }>();
-    const readMetricsIndex = (table: string, tenant: string): MetricsIndex | null => {
+    type CachedMetricsSource =
+      | { readonly kind: 'index'; revision: number; readonly index: MetricsIndex }
+      | { readonly kind: 'columnar'; revision: number; readonly table: ColumnarMetricsTable };
+    const metricsIndexes = new Map<string, CachedMetricsSource>();
+    const readMetricsIndex = (table: string, tenant: string): MetricsQuerySource | null => {
       let revision: number;
       try {
         revision = engine.tableRevision(table, tenant);
@@ -741,14 +750,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       }
       const cacheKey = `${tenant}\u0000${table}`;
       const cached = metricsIndexes.get(cacheKey);
-      if (cached !== undefined && cached.revision === revision) return cached.index;
-      if (cached === undefined) {
-        const restored = monitorIndexSnapshots!.load(tenant, table, revision);
-        if (restored !== null) {
-          metricsIndexes.set(cacheKey, { revision, index: restored });
-          return restored;
-        }
-      } else {
+      if (cached !== undefined && cached.revision === revision) {
+        if (cached.kind === 'index') return cached.index;
+        if (!cached.table.corrupt) return cached.table;
+      }
+      if (cached !== undefined && cached.kind === 'index') {
         const changes = engine.tableChangesSince(table, tenant, cached.revision);
         if (changes !== null && isInsertOnly(changes)) {
           const rows: Record<string, unknown>[] = [];
@@ -764,6 +770,21 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           return cached.index;
         }
       }
+      const corruptColumnar =
+        cached !== undefined && cached.kind === 'columnar' && cached.table.corrupt;
+      if (!corruptColumnar) {
+        const columnar = monitorIndexSnapshots!.loadColumnar(tenant, table, revision);
+        if (columnar !== null) {
+          metricsIndexes.set(cacheKey, { kind: 'columnar', revision, table: columnar });
+          return columnar;
+        }
+      }
+      const restored = monitorIndexSnapshots!.load(tenant, table, revision);
+      if (restored !== null) {
+        metricsIndexes.set(cacheKey, { kind: 'index', revision, index: restored });
+        if (corruptColumnar) monitorIndexSnapshots!.schedule(tenant, table, revision, restored);
+        return restored;
+      }
       const rows: Record<string, unknown>[] = [];
       for (const item of engine.readAll(table, tenant)) {
         const value = item.value;
@@ -772,7 +793,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         }
       }
       const index = MetricsIndex.fromRows(rows);
-      metricsIndexes.set(cacheKey, { revision, index });
+      metricsIndexes.set(cacheKey, { kind: 'index', revision, index });
       monitorIndexSnapshots!.schedule(tenant, table, revision, index);
       return index;
     };

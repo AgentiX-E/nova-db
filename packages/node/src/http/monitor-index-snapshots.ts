@@ -1,16 +1,22 @@
 import { readFileSync } from 'node:fs';
-import { mkdir, open, rename, unlink } from 'node:fs/promises';
+import { mkdir, open, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
+  buildMetricColumnarFiles,
   metricsIndexSnapshotDelta,
   metricsIndexSnapshotLines,
+  openMetricColumnarTable,
   parseMetricsIndexSnapshotChain,
+  type ColumnarMetricsTable,
   type MetricsIndex,
 } from '@agentix-e/novadb-extension-monitor';
 
 /** Directory inside `dataDir` holding per-table metrics index snapshots. */
 export const MONITOR_INDEX_SNAPSHOT_DIR = 'monitor-index';
+
+/** Sibling directory holding columnar metric segment tables. */
+export const MONITOR_COLUMNAR_DIR = 'monitor-columnar';
 
 /**
  * Idle delay before a refreshed index is written back to disk. Writes are
@@ -41,6 +47,18 @@ export interface MonitorIndexSnapshotStoreOptions {
    * from them is cached in memory and the next write publishes a local base.
    */
   readonly readDirs?: readonly string[] | undefined;
+  /**
+   * Also persist a columnar segment table for each base snapshot and prefer it
+   * when loading a table at the current revision. Defaults to true; disabling
+   * it falls back to the NDJSON snapshot path only.
+   */
+  readonly columnar?: boolean | undefined;
+  /**
+   * Directory holding columnar tables; defaults to the `monitor-columnar`
+   * sibling of `dir`. Shared `readDirs` are looked up through the same sibling
+   * layout.
+   */
+  readonly columnarDir?: string | undefined;
 }
 
 interface SnapshotTask {
@@ -77,6 +95,8 @@ function keyFor(tenant: string, table: string): string {
 export class MonitorIndexSnapshotStore {
   readonly #dir: string;
   readonly #readDirs: readonly string[];
+  readonly #columnarDir: string;
+  readonly #columnar: boolean;
   readonly #debounceMs: number;
   readonly #pending = new Map<string, SnapshotTask>();
   readonly #timers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -87,6 +107,8 @@ export class MonitorIndexSnapshotStore {
   constructor(options: MonitorIndexSnapshotStoreOptions) {
     this.#dir = options.dir;
     this.#readDirs = options.readDirs ?? [];
+    this.#columnarDir = options.columnarDir ?? join(dirname(options.dir), MONITOR_COLUMNAR_DIR);
+    this.#columnar = options.columnar ?? true;
     this.#debounceMs = options.debounceMs ?? MONITOR_INDEX_SNAPSHOT_DEBOUNCE_MS;
   }
 
@@ -95,10 +117,14 @@ export class MonitorIndexSnapshotStore {
     return this.#pathIn(this.#dir, tenant, table);
   }
 
-  #pathIn(dir: string, tenant: string, table: string): string {
+  #baseName(tenant: string, table: string): string {
     const tenantPart = Buffer.from(tenant, 'utf8').toString('base64url');
     const tablePart = Buffer.from(table, 'utf8').toString('base64url');
-    return join(dir, `${tenantPart}.${tablePart}.ndjson`);
+    return `${tenantPart}.${tablePart}`;
+  }
+
+  #pathIn(dir: string, tenant: string, table: string): string {
+    return join(dir, `${this.#baseName(tenant, table)}.ndjson`);
   }
 
   /**
@@ -125,6 +151,31 @@ export class MonitorIndexSnapshotStore {
         });
       }
       return parsed.index;
+    }
+    return null;
+  }
+
+  /**
+   * Open the columnar segment table for `tenant`/`table` when one exists at
+   * `revision`. The local columnar directory is tried first, then the sibling
+   * columnar directory of each shared snapshot directory. A missing, stale or
+   * structurally invalid table returns `null` so the caller falls back to the
+   * snapshot chain or a rebuild. Disabled columnar persistence never reads.
+   */
+  loadColumnar(tenant: string, table: string, revision: number): ColumnarMetricsTable | null {
+    if (!this.#columnar) return null;
+    const base = this.#baseName(tenant, table);
+    const dirs = [
+      this.#columnarDir,
+      ...this.#readDirs.map((dir) => join(dirname(dir), MONITOR_COLUMNAR_DIR)),
+    ];
+    for (const dir of dirs) {
+      const opened = openMetricColumnarTable({
+        manifestPath: join(dir, `${base}.manifest.json`),
+        segmentsPath: join(dir, `${base}.segments.bin`),
+        expectedRevision: revision,
+      });
+      if (opened !== null) return opened;
     }
     return null;
   }
@@ -265,5 +316,30 @@ export class MonitorIndexSnapshotStore {
       checksum,
       deltas: 0,
     });
+    if (this.#columnar) await this.#writeColumnar(task);
+  }
+
+  async #writeColumnar(task: SnapshotTask): Promise<void> {
+    try {
+      const files = buildMetricColumnarFiles(task.index, task.revision);
+      await mkdir(this.#columnarDir, { recursive: true });
+      const base = this.#baseName(task.tenant, task.table);
+      await this.#replaceFile(join(this.#columnarDir, `${base}.segments.bin`), files.segments);
+      await this.#replaceFile(join(this.#columnarDir, `${base}.manifest.json`), files.manifest);
+    } catch {
+      // Columnar persistence is best effort: snapshots remain authoritative.
+    }
+  }
+
+  async #replaceFile(target: string, data: Buffer | string): Promise<void> {
+    const temp = `${target}.${process.pid}.${this.#sequence}.tmp`;
+    this.#sequence += 1;
+    try {
+      await writeFile(temp, data);
+      await rename(temp, target);
+    } catch (error) {
+      await rm(temp, { force: true });
+      throw error;
+    }
   }
 }

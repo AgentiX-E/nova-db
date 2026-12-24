@@ -55,9 +55,9 @@ import {
   type PromqlValue,
 } from './promql-eval.ts';
 
-type ScalarAggregation = 'count' | 'sum' | 'avg' | 'min' | 'max' | 'group' | 'stddev' | 'stdvar';
+export type ScalarAggregation = 'count' | 'sum' | 'avg' | 'min' | 'max' | 'group' | 'stddev' | 'stdvar';
 
-const SCALAR_AGGREGATIONS = new Set<PromqlAggregateOp>([
+export const SCALAR_AGGREGATIONS = new Set<PromqlAggregateOp>([
   'count',
   'sum',
   'avg',
@@ -725,7 +725,7 @@ function anchorMsFor(
   }
 }
 
-function seriesIdentity(labels: PromqlLabels): string {
+export function seriesIdentity(labels: PromqlLabels): string {
   const keys = Object.keys(labels);
   let sorted = true;
   for (let index = 1; index < keys.length; index += 1) {
@@ -747,7 +747,7 @@ function postingCount(posting: number | readonly number[]): number {
   return typeof posting === 'number' ? 1 : posting.length;
 }
 
-function isUniversalNameMatcher(matcher: PromqlMatcher): boolean {
+export function isUniversalNameMatcher(matcher: PromqlMatcher): boolean {
   return (
     matcher.name === '__name__' &&
     matcher.op === '=~' &&
@@ -755,7 +755,7 @@ function isUniversalNameMatcher(matcher: PromqlMatcher): boolean {
   );
 }
 
-function collectSelectors(node: unknown, out: PromqlSelectorExpr[]): void {
+export function collectSelectors(node: unknown, out: PromqlSelectorExpr[]): void {
   if (Array.isArray(node)) {
     for (const item of node) collectSelectors(item, out);
     return;
