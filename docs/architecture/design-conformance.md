@@ -3083,11 +3083,16 @@ document faces over committed ontology records, with an `ontology` startup block
   second write, label/series endpoints, and restart recovery from the WAL. Full verify:
   858 real tests (857 pass, one `psql` skip), 135/135 source files at or above 95 percent
   in all four dimensions with 109 at 100 percent (new `metrics-index.ts` at 100 percent in
-  all four), lint clean across 295 modules, layout gate 11/0, docs gate passing. Local
-  Tier B benchmark on the 8 GB / 5 vCPU container after the change: 1.34M-series ingest
+  all four), lint clean across 295 modules, layout gate 11/0, docs gate passing. The
+  `monitor-benchmarks` workflow is green on the GitHub-hosted runner (16 GB / 4 vCPU,
+  Tier A): 1.34M-series ingest 31.742 s (42,215.51 samples/s, p50 17.132 ms, p95
+  21.327 ms, p99 34.769 ms) and the `count({__name__="hc_metric"})` query p50 1.182 s
+  (p95 2.051 s, result `1340000`), down from 10.112 s p50 before the index; TSBS cpu-only
+  ingest 9.535 s (37,754.19 samples/s) with the series-count query p50 7.798 ms returning
+  `1000`. Local Tier B benchmark on the 8 GB / 5 vCPU container: 1.34M-series ingest
   31.242 s (42,891.01 samples/s, p50 17.824 ms, p95 20.664 ms, p99 25.469 ms) and the
-  `count({__name__="hc_metric"})` query p50 1.329 s (p95 2.181 s, result `1340000`),
-  compared with 11.731 s p50 before the index (about 8.8x faster).
+  count query p50 1.329 s (p95 2.181 s), compared with 11.731 s p50 before the index
+  (about 8.8x faster).
 - **Honest remaining.** The index lives in process memory and is rebuilt from rows after
   restart or on the first query after a write; it is not persisted, shared across replicas
   or updated incrementally per sample. Selector pruning uses equality postings and the

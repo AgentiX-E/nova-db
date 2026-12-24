@@ -165,11 +165,15 @@ Numbers from different tiers are never combined into a single figure without a l
   configured query iterations of `count({__name__="hc_metric"})` and fails unless the result
   equals the ingested series count.
 - **Evidence tier and boundaries.** The `monitor-benchmarks` workflow is green on the
-  GitHub-hosted runner (16 GB / 4 vCPU), which is the Tier A CI baseline: TSBS cpu-only
-  scale 100 / one hour ingest 14.43 s (24,947.3 samples/s) with the count query p50
-  2,269.149 ms returning `1000`; 1.34M-series ingest 29.221 s (45,856.81 samples/s, 1,340
-  requests, p50 16.103 ms, p95 19.36 ms, p99 38.273 ms, max 228.748 ms) with the count
-  query p50 10,111.858 ms returning `1340000`. Local container readings (8 GB / 5 vCPU)
+  GitHub-hosted runner (16 GB / 4 vCPU), which is the Tier A CI baseline. Before D-M3:
+  TSBS cpu-only scale 100 / one hour ingest 14.43 s (24,947.3 samples/s) with the count
+  query p50 2,269.149 ms returning `1000`; 1.34M-series ingest 29.221 s (45,856.81
+  samples/s, 1,340 requests, p50 16.103 ms, p95 19.36 ms, p99 38.273 ms, max 228.748 ms)
+  with the count query p50 10,111.858 ms returning `1340000`. After D-M3 the same runner
+  reports TSBS cpu-only ingest 9.535 s (37,754.19 samples/s) with the count query p50
+  7.798 ms returning `1000`; 1.34M-series ingest 31.742 s (42,215.51 samples/s, p50
+  17.132 ms, p95 21.327 ms, p99 34.769 ms, max 143.802 ms) with the count query p50
+  1.182 s (p95 2.051 s) returning `1340000`. Local container readings (8 GB / 5 vCPU)
   are Tier B: before D-M3, 1.34M-series ingest 32.945 s (40,673.87 samples/s, p99 26.631
   ms) and an 11.731 s full-table count query; TSBS scale 100 / one hour ingest 11.479 s
   (31,360.22 samples/s). After the D-M3 metrics index, the same local 1.34M-series run
