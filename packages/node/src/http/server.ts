@@ -100,6 +100,7 @@ import {
   isSparqlProtocolPath,
   rejectGraphStoreWrite,
   renderGraphStoreGraph,
+  renderRdfDataset,
   renderSparqlResult,
   renderSparqlServiceDescription,
   resolveGraphStoreTarget,
@@ -1642,6 +1643,23 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     };
   };
 
+  const toHeadReply = (reply: Reply): Reply => {
+    const raw = reply.raw;
+    if (raw === undefined) return reply;
+    return {
+      ...reply,
+      raw: {
+        status: raw.status,
+        contentType: raw.contentType,
+        headers: {
+          ...(raw.headers ?? {}),
+          'content-length': String(Buffer.byteLength(raw.body, 'utf8')),
+        },
+        body: '',
+      },
+    };
+  };
+
   const sparqlServiceDescription = (ctx: RequestContext): Reply => {
     const host = headerValue(ctx.headers.host) ?? 'localhost';
     const counts = engine.ontologyGraphCounts(ctx.tenant);
@@ -1669,12 +1687,52 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   router.add('GET', '/sparql', (_params, ctx) =>
     ctx.url.searchParams.size === 0 ? sparqlServiceDescription(ctx) : executeSparqlProtocol(ctx),
   );
+  router.add('HEAD', '/sparql', async (_params, ctx) =>
+    toHeadReply(
+      ctx.url.searchParams.size === 0
+        ? sparqlServiceDescription(ctx)
+        : await executeSparqlProtocol(ctx),
+    ),
+  );
   router.add('POST', '/sparql', (_params, ctx) => executeSparqlProtocol(ctx));
   router.add('OPTIONS', '/sparql', () => ({
     status: 204,
     applied: engine.lsn,
     headers: {
-      allow: 'GET, POST, OPTIONS',
+      allow: 'GET, HEAD, POST, OPTIONS',
+      [SPARQL_PROTOCOL_ROUTE_HEADER]: SPARQL_PROTOCOL_ROUTE,
+    },
+  }));
+
+  const serveDataset = (ctx: RequestContext, head: boolean): Reply => {
+    const rendered = renderRdfDataset(
+      engine.readOntologyDataset(ctx.tenant),
+      headerValue(ctx.headers.accept),
+    );
+    return {
+      status: 200,
+      applied: engine.lsn,
+      barrier: 'READ_INDEX',
+      raw: {
+        status: 200,
+        contentType: rendered.contentType,
+        headers: {
+          ...rendered.headers,
+          'x-nova-applied': String(engine.lsn),
+          ...(head ? { 'content-length': String(Buffer.byteLength(rendered.body, 'utf8')) } : {}),
+        },
+        body: head ? '' : rendered.body,
+      },
+    };
+  };
+
+  router.add('GET', '/sparql/dataset', (_params, ctx) => serveDataset(ctx, false));
+  router.add('HEAD', '/sparql/dataset', (_params, ctx) => serveDataset(ctx, true));
+  router.add('OPTIONS', '/sparql/dataset', () => ({
+    status: 204,
+    applied: engine.lsn,
+    headers: {
+      allow: 'GET, HEAD, OPTIONS',
       [SPARQL_PROTOCOL_ROUTE_HEADER]: SPARQL_PROTOCOL_ROUTE,
     },
   }));

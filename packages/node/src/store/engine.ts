@@ -1254,6 +1254,20 @@ export class Engine {
   }
 
   /**
+   * Read the whole asserted ontology dataset of a tenant: the merged default
+   * graph of every rule set plus each named graph keyed by graph IRI.
+   */
+  readOntologyDataset(tenant: string): {
+    readonly defaultGraph: readonly RdfTriple[];
+    readonly namedGraphs: ReadonlyMap<string, readonly RdfTriple[]>;
+  } {
+    return {
+      defaultGraph: this.#ontologyTriples(tenant, undefined),
+      namedGraphs: this.#ontologyNamedGraphs(tenant, undefined),
+    };
+  }
+
+  /**
    * Asserted ontology triple counts for one tenant: the merged default graph
    * and every named graph, sorted by graph IRI. Used by the SPARQL Service
    * Description surface.

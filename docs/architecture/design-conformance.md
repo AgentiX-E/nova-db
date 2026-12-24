@@ -4264,6 +4264,66 @@ document faces over committed ontology records, with an `ontology` startup block
   reordering and cross-query slice caching remain future work; OWL-Direct/OWL-RDF-Based/RIF
   entailment and the 30 outside-profile query cases are still unimplemented.
 
+## D-N6v corrections (RDF/XML graph output, dataset export and HEAD /sparql)
+
+- **Gap.** D-N6u completed the SPARQL Results and protocol dataset surface, but graph results,
+  Graph Store payloads and the Service Description could only be serialized as N-Triples or
+  Turtle, `HEAD /sparql` was unavailable, and the merged tenant dataset (default graph plus
+  named graphs) had no quad export. Competitors and W3C clients expect `application/rdf+xml`
+  for graph documents and a dataset-level quad representation.
+- **Implementation.** `packages/node/src/ontology/algebra/sparql-results.ts` adds
+  `RDF_XML_MEDIA_TYPE` (`application/rdf+xml`), `RDF_NQUADS_MEDIA_TYPE`
+  (`application/n-quads`), `RDF_TRIG_MEDIA_TYPE` (`application/trig`) and `RdfDataset`.
+  `formatRdfXmlGraph` serializes triples deterministically: subjects are grouped into
+  `rdf:Description` elements (`rdf:about` or `rdf:nodeID`), predicates are split into a
+  namespace and an XML NCName using the longest valid suffix, known prefixes (`rdf`, `rdfs`,
+  `xsd`, `owl`, `sd`, `void`) are reused and other namespaces receive deterministic `nsN`
+  prefixes declared on the root, IRIs and blank nodes become `rdf:resource`/`rdf:nodeID`,
+  literals carry `xml:lang` or `rdf:datatype`, text and attributes are XML-escaped, blank-node
+  labels that are not valid NCNames are relabeled consistently, and predicates that cannot be
+  split into a QName are refused with `406 SPARQL_NOT_ACCEPTABLE`
+  (`context: {mediaType, predicate}`). `formatNQuadsDataset` writes default-graph statements
+  without a graph label and named-graph statements with the graph IRI, deduplicated and sorted;
+  `formatTrigDataset` writes default statements followed by one `{ ... }` block per sorted graph
+  IRI. `packages/node/src/http/sparql-protocol.ts` adds RDF/XML to graph, Graph Store and
+  Service Description candidates, adds `RDF_XML` to the advertised Service Description result
+  formats, adds `renderRdfDataset` with N-Quads (default) and TriG candidates, and accepts
+  `method: "HEAD"` in `resolveSparqlQueryRequest` with the same semantics as `GET`.
+  `packages/node/src/store/engine.ts` adds `readOntologyDataset`. `packages/node/src/http/server.ts`
+  adds `HEAD /sparql` (Service Description or query response headers with exact
+  `Content-Length` and no body), `GET`/`HEAD`/`OPTIONS /sparql/dataset` and `HEAD` in the
+  `OPTIONS /sparql` `Allow` list.
+- **Correctness.** RDF/XML output is deterministic and round-trips through the product
+  `parseRdfXml` parser (including language, datatype, IRIs, blank nodes and control-character
+  escaping as numeric entities); a graph whose predicate has no QName form fails closed instead
+  of emitting invalid XML. N-Quads and TriG round-trip through `parseTrig` with identical
+  default and named graphs. `HEAD /sparql` executes exactly the same resolution, negotiation
+  and authorization path as `GET`, so error statuses match, while successful responses carry
+  the same route, `Vary`, content type and `x-nova-applied` headers with a `Content-Length`
+  equal to the GET byte length and no body. Dataset export only reads the tenant's merged
+  ontology dataset and is covered by the same `novadb.query:execute` operation.
+- **Tests and gate evidence.** `packages/node/test/sparql-protocol.test.ts` grows to 19 real
+  tests: RDF/XML output and parser round-trip (QName splitting, escaping, duplicate collapse,
+  empty graph), blank-node relabeling and non-QName predicate refusal, N-Quads/TriG exact
+  output, empty named graph blocks and `parseTrig` round-trip, RDF/XML negotiation for graph
+  results and Graph Store payloads, `HEAD /sparql` for Service Description and queries
+  (`Content-Length`, empty body, 406), `GET`/`HEAD`/`OPTIONS /sparql/dataset` (N-Quads/TriG,
+  406, `Allow`), RDF/XML Graph Store and CONSTRUCT responses, Service Description RDF/XML with
+  `RDF_XML` result format and parser-level equality with `describeSparqlService`. Local
+  `pnpm run verify` exits 0: 985 real tests (984 pass, one `psql` skip, zero fail), 142/142
+  source files at or above 95 percent in all four dimensions (116 at 100 percent;
+  `sparql-protocol.ts` and `sparql-results.ts` 100/100/100/100, `sparql.ts`
+  98.65/98.65/100/96.48, `store/query.ts` 98.5/98.5/97.22/99.38, `http/server.ts`
+  99.54/99.54/100/98.29, `store/engine.ts` 99.94/99.94/100/98.63, `service/federation.ts`
+  100/100/100/100), lint clean across 313 modules and layout gate 11 packages with zero
+  deviations. `pnpm run verify:sparql` readback is unchanged: 68/68 positive syntax, 41/41
+  negative syntax, 299/299 query evaluation, 30 named unsupported, per-regime 36/36, 3/3, 1/1.
+- **Honest remaining.** Graph Store still has no write surface (all write methods remain
+  refused), no quad input/update path, no per-rule-set selector and no external dereferencing
+  of protocol datasets; chunked remote fetching, join reordering and cross-query slice caching
+  remain future work; OWL-Direct/OWL-RDF-Based/RIF entailment and the 30 outside-profile query
+  cases are still unimplemented.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

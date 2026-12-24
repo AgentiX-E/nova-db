@@ -1,19 +1,26 @@
 import { isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
 import {
+  RDF_NQUADS_MEDIA_TYPE,
   RDF_NTRIPLES_MEDIA_TYPE,
+  RDF_TRIG_MEDIA_TYPE,
   RDF_TURTLE_MEDIA_TYPE,
+  RDF_XML_MEDIA_TYPE,
   SPARQL_RESULTS_CSV_MEDIA_TYPE,
   SPARQL_RESULTS_JSON_MEDIA_TYPE,
   SPARQL_RESULTS_TEXT_TSV_MEDIA_TYPE,
   SPARQL_RESULTS_TSV_MEDIA_TYPE,
   SPARQL_RESULTS_XML_MEDIA_TYPE,
+  formatNQuadsDataset,
   formatNTriplesGraph,
+  formatRdfXmlGraph,
   formatSparqlResultsCsv,
   formatSparqlResultsJson,
   formatSparqlResultsTsv,
   formatSparqlResultsXml,
+  formatTrigDataset,
   type RdfBnode,
+  type RdfDataset,
   type RdfIri,
   type RdfLiteral,
   type RdfTriple,
@@ -76,10 +83,16 @@ const ASK_CANDIDATES: readonly MediaChoice[] = [
 const GRAPH_CANDIDATES: readonly MediaChoice[] = [
   { mediaType: RDF_NTRIPLES_MEDIA_TYPE, format: 'ntriples' },
   { mediaType: RDF_TURTLE_MEDIA_TYPE, format: 'turtle' },
+  { mediaType: RDF_XML_MEDIA_TYPE, format: 'rdfxml' },
 ];
 const SERVICE_DESCRIPTION_CANDIDATES: readonly MediaChoice[] = [
   { mediaType: RDF_TURTLE_MEDIA_TYPE, format: 'turtle' },
   { mediaType: RDF_NTRIPLES_MEDIA_TYPE, format: 'ntriples' },
+  { mediaType: RDF_XML_MEDIA_TYPE, format: 'rdfxml' },
+];
+const DATASET_CANDIDATES: readonly MediaChoice[] = [
+  { mediaType: RDF_NQUADS_MEDIA_TYPE, format: 'nquads' },
+  { mediaType: RDF_TRIG_MEDIA_TYPE, format: 'trig' },
 ];
 
 /** Rendered SPARQL protocol response: media type, headers and exact body text. */
@@ -189,8 +202,8 @@ function response(contentType: string, body: string): SparqlProtocolResponse {
 
 /**
  * Negotiate and render a SPARQL query result: SELECT answers JSON, XML, TSV
- * or CSV, ASK answers JSON or XML, and CONSTRUCT/DESCRIBE answers N-Triples
- * or Turtle.
+ * or CSV, ASK answers JSON or XML, and CONSTRUCT/DESCRIBE answers N-Triples,
+ * Turtle or RDF/XML.
  */
 export function renderSparqlResult(
   result: SparqlResult,
@@ -198,7 +211,12 @@ export function renderSparqlResult(
 ): SparqlProtocolResponse {
   if (result.kind === 'graph') {
     const choice = chooseMedia(accept, GRAPH_CANDIDATES);
-    return response(choice.mediaType, formatNTriplesGraph(result.triples));
+    return response(
+      choice.mediaType,
+      choice.format === 'rdfxml'
+        ? formatRdfXmlGraph(result.triples)
+        : formatNTriplesGraph(result.triples),
+    );
   }
   if (result.kind === 'ask') {
     const choice = chooseMedia(accept, ASK_CANDIDATES);
@@ -221,13 +239,28 @@ export function renderSparqlResult(
   return response(choice.mediaType, body);
 }
 
-/** Negotiate and render a Graph Store GET payload. */
+/** Negotiate and render a Graph Store GET payload as N-Triples, Turtle or RDF/XML. */
 export function renderGraphStoreGraph(
   triples: readonly RdfTriple[],
   accept: string | undefined,
 ): SparqlProtocolResponse {
   const choice = chooseMedia(accept, GRAPH_CANDIDATES);
-  return response(choice.mediaType, formatNTriplesGraph(triples));
+  return response(
+    choice.mediaType,
+    choice.format === 'rdfxml' ? formatRdfXmlGraph(triples) : formatNTriplesGraph(triples),
+  );
+}
+
+/** Negotiate and render a tenant RDF dataset as N-Quads or TriG. */
+export function renderRdfDataset(
+  dataset: RdfDataset,
+  accept: string | undefined,
+): SparqlProtocolResponse {
+  const choice = chooseMedia(accept, DATASET_CANDIDATES);
+  return response(
+    choice.mediaType,
+    choice.format === 'trig' ? formatTrigDataset(dataset) : formatNQuadsDataset(dataset),
+  );
 }
 
 function rejectSparqlWrite(
@@ -298,8 +331,8 @@ function formDatasetValues(name: string, raw: unknown): string[] {
 }
 
 /**
- * Resolve the SPARQL query text and optional dataset selection of a GET or
- * POST protocol request. Update requests are refused with
+ * Resolve the SPARQL query text and optional dataset selection of a GET, HEAD
+ * or POST protocol request. Update requests are refused with
  * WRITE_STATEMENT_REJECTED on every channel: application/sparql-update
  * bodies, form update fields and update query parameters. Dataset parameters
  * are accepted on GET, on direct POST via the query string and on form POST
@@ -322,7 +355,7 @@ export function resolveSparqlQueryRequest(request: SparqlProtocolRequest): Resol
     'named-graph-uri',
     request.url.searchParams.getAll('named-graph-uri'),
   );
-  if (request.method === 'GET') {
+  if (request.method === 'GET' || request.method === 'HEAD') {
     const query = request.url.searchParams.get('query');
     if (query === null) {
       throw new NovaError('E_VALIDATION_FAILED', 'SPARQL Protocol query parameter is required');
@@ -437,6 +470,7 @@ const RESULT_FORMAT_NAMES = [
   'SPARQL_Results_XML',
   'SPARQL_Results_TSV',
   'SPARQL_Results_CSV',
+  'RDF_XML',
   'Turtle',
   'N-Triples',
 ] as const;
@@ -528,11 +562,15 @@ export function describeSparqlService(descriptor: SparqlServiceDescriptor): read
   return triples;
 }
 
-/** Negotiate and render a Service Description graph as Turtle or N-Triples. */
+/** Negotiate and render a Service Description graph as Turtle, N-Triples or RDF/XML. */
 export function renderSparqlServiceDescription(
   descriptor: SparqlServiceDescriptor,
   accept: string | undefined,
 ): SparqlProtocolResponse {
   const choice = chooseMedia(accept, SERVICE_DESCRIPTION_CANDIDATES);
-  return response(choice.mediaType, formatNTriplesGraph(describeSparqlService(descriptor)));
+  const triples = describeSparqlService(descriptor);
+  return response(
+    choice.mediaType,
+    choice.format === 'rdfxml' ? formatRdfXmlGraph(triples) : formatNTriplesGraph(triples),
+  );
 }

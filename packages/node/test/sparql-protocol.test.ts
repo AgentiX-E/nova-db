@@ -8,18 +8,26 @@ import { parseUserConfig } from '../src/config.ts';
 import { createNovaServer, type NovaServer } from '../src/http/server.ts';
 import { NovaError } from '../src/errors.ts';
 import {
+  RDF_NQUADS_MEDIA_TYPE,
   RDF_NTRIPLES_MEDIA_TYPE,
+  RDF_TRIG_MEDIA_TYPE,
   RDF_TURTLE_MEDIA_TYPE,
+  RDF_XML_MEDIA_TYPE,
   SPARQL_RESULTS_CSV_MEDIA_TYPE,
   SPARQL_RESULTS_JSON_MEDIA_TYPE,
   SPARQL_RESULTS_TEXT_TSV_MEDIA_TYPE,
   SPARQL_RESULTS_TSV_MEDIA_TYPE,
   SPARQL_RESULTS_XML_MEDIA_TYPE,
+  formatNQuadsDataset,
   formatNTriplesGraph,
+  formatRdfXmlGraph,
   formatSparqlResultsCsv,
   formatSparqlResultsJson,
   formatSparqlResultsTsv,
   formatSparqlResultsXml,
+  formatTrigDataset,
+  parseRdfXml,
+  parseTrig,
   type RdfTerm,
   type RdfTriple,
   type SparqlAskResult,
@@ -234,6 +242,144 @@ test('formatNTriplesGraph deduplicates, sorts and emits empty graphs as empty te
   assert.equal(formatNTriplesGraph([]), '');
 });
 
+test('formatRdfXmlGraph groups descriptions, splits QNames and round-trips through the parser', () => {
+  const triples: RdfTriple[] = [
+    triple('urn:alice', 'http://example.org/ns#name', literal('Alice & <Bob>')),
+    {
+      subject: { kind: 'iri', iri: 'urn:alice' },
+      predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
+      object: iri('http://example.org/ns#Person'),
+    },
+    triple('urn:alice', 'http://example.org/ns#greeting', literal('hola', { language: 'es' })),
+    triple('urn:alice', 'http://example.org/ns#age', literal('30', { datatype: xsd('integer') })),
+    triple('urn:alice', 'http://example.org/ns#knows', iri('urn:bob')),
+    triple('urn:alice', 'http://example.org/ns#name', literal('Alice & <Bob>')),
+  ];
+  const xml = formatRdfXmlGraph(triples);
+  assert.equal(
+    xml,
+    [
+      '<?xml version="1.0" encoding="utf-8"?>',
+      '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ns1="http://example.org/ns#">',
+      '  <rdf:Description rdf:about="urn:alice">',
+      '    <ns1:age rdf:datatype="http://www.w3.org/2001/XMLSchema#integer">30</ns1:age>',
+      '    <ns1:greeting xml:lang="es">hola</ns1:greeting>',
+      '    <ns1:knows rdf:resource="urn:bob"/>',
+      '    <ns1:name>Alice &amp; &lt;Bob&gt;</ns1:name>',
+      '    <rdf:type rdf:resource="http://example.org/ns#Person"/>',
+      '  </rdf:Description>',
+      '</rdf:RDF>',
+      '',
+    ].join('\n'),
+  );
+  assert.equal(formatNTriplesGraph(parseRdfXml(xml)), formatNTriplesGraph(triples));
+
+  const controlLiteral = 'line\r\nbreak\ttab & <tag>';
+  const escaped = formatRdfXmlGraph([triple('urn:a', 'urn:label', literal(controlLiteral))]);
+  assert.ok(escaped.includes('>line&#13;\nbreak\ttab &amp; &lt;tag&gt;</ns1:label>'));
+  assert.equal(
+    formatNTriplesGraph(parseRdfXml(escaped)),
+    formatNTriplesGraph([triple('urn:a', 'urn:label', literal(controlLiteral))]),
+  );
+
+  const empty = formatRdfXmlGraph([]);
+  assert.equal(
+    empty,
+    '<?xml version="1.0" encoding="utf-8"?>\n<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n</rdf:RDF>\n',
+  );
+  assert.deepEqual(parseRdfXml(empty), []);
+});
+
+test('formatRdfXmlGraph relabels blank nodes and rejects predicates without a QName', () => {
+  const invalid = { kind: 'bnode' as const, label: '1bad' };
+  const valid = { kind: 'bnode' as const, label: 'nb0' };
+  const xml = formatRdfXmlGraph([
+    { subject: invalid, predicate: 'urn:p', object: literal('v') },
+    { subject: { kind: 'iri', iri: 'urn:a' }, predicate: 'urn:has', object: invalid },
+    { subject: valid, predicate: 'urn:p', object: literal('w') },
+  ]);
+  assert.equal(
+    xml,
+    [
+      '<?xml version="1.0" encoding="utf-8"?>',
+      '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ns1="urn:">',
+      '  <rdf:Description rdf:about="urn:a">',
+      '    <ns1:has rdf:nodeID="nb1"/>',
+      '  </rdf:Description>',
+      '  <rdf:Description rdf:nodeID="nb1">',
+      '    <ns1:p>v</ns1:p>',
+      '  </rdf:Description>',
+      '  <rdf:Description rdf:nodeID="nb0">',
+      '    <ns1:p>w</ns1:p>',
+      '  </rdf:Description>',
+      '</rdf:RDF>',
+      '',
+    ].join('\n'),
+  );
+  const error = expectNovaError(
+    () => formatRdfXmlGraph([triple('urn:a', 'urn:trailing/', literal('v'))]),
+    'SPARQL_NOT_ACCEPTABLE',
+    406,
+  );
+  assert.deepEqual(error.context, { mediaType: RDF_XML_MEDIA_TYPE, predicate: 'urn:trailing/' });
+});
+
+test('formatNQuadsDataset and formatTrigDataset serialize default and named graphs deterministically', () => {
+  const dataset = {
+    defaultGraph: [
+      triple('urn:d', 'urn:p', literal('default')),
+      triple('urn:d', 'urn:p', literal('default')),
+    ],
+    namedGraphs: new Map<string, readonly RdfTriple[]>([
+      ['urn:g2', [triple('urn:y', 'urn:p', literal('two'))]],
+      [
+        'urn:g1',
+        [
+          triple('urn:x', 'urn:p', iri('urn:o')),
+          triple('urn:x', 'urn:p', iri('urn:o')),
+        ],
+      ],
+    ]),
+  };
+  assert.equal(
+    formatNQuadsDataset(dataset),
+    [
+      '<urn:d> <urn:p> "default" .',
+      '<urn:x> <urn:p> <urn:o> <urn:g1> .',
+      '<urn:y> <urn:p> "two" <urn:g2> .',
+      '',
+    ].join('\n'),
+  );
+  const trig = formatTrigDataset(dataset);
+  assert.equal(
+    trig,
+    [
+      '<urn:d> <urn:p> "default" .',
+      '<urn:g1> {',
+      '  <urn:x> <urn:p> <urn:o> .',
+      '}',
+      '<urn:g2> {',
+      '  <urn:y> <urn:p> "two" .',
+      '}',
+      '',
+    ].join('\n'),
+  );
+  const reparsed = parseTrig(trig);
+  assert.equal(formatNTriplesGraph(reparsed.defaultGraph), '<urn:d> <urn:p> "default" .\n');
+  assert.equal(formatNTriplesGraph(reparsed.namedGraphs.get('urn:g1')!), '<urn:x> <urn:p> <urn:o> .\n');
+  assert.equal(formatNTriplesGraph(reparsed.namedGraphs.get('urn:g2')!), '<urn:y> <urn:p> "two" .\n');
+  assert.equal(formatNQuadsDataset({ defaultGraph: [], namedGraphs: new Map() }), '');
+  assert.equal(formatTrigDataset({ defaultGraph: [], namedGraphs: new Map() }), '');
+  assert.equal(
+    formatTrigDataset({ defaultGraph: [], namedGraphs: new Map([['urn:empty', []]]) }),
+    '<urn:empty> {\n}\n',
+  );
+  assert.equal(
+    formatNQuadsDataset({ defaultGraph: [], namedGraphs: new Map([['urn:empty', []]]) }),
+    '',
+  );
+});
+
 test('renderSparqlResult negotiates select, ask and graph representations', () => {
   const select: SparqlSelectResult = {
     kind: 'select',
@@ -359,6 +505,12 @@ test('renderSparqlResult negotiates select, ask and graph representations', () =
   assert.equal(ntriples.body, '<urn:a> <urn:p> "x" .\n');
   const turtle = renderSparqlResult(graph, `${RDF_TURTLE_MEDIA_TYPE};q=0.9`);
   assert.equal(turtle.contentType, `${RDF_TURTLE_MEDIA_TYPE}; charset=utf-8`);
+  const rdfXml = renderSparqlResult(graph, RDF_XML_MEDIA_TYPE);
+  assert.equal(rdfXml.contentType, `${RDF_XML_MEDIA_TYPE}; charset=utf-8`);
+  assert.equal(
+    formatNTriplesGraph(parseRdfXml(rdfXml.body)),
+    '<urn:a> <urn:p> "x" .\n',
+  );
   expectNovaError(
     () => renderSparqlResult(graph, SPARQL_RESULTS_JSON_MEDIA_TYPE),
     'SPARQL_NOT_ACCEPTABLE',
@@ -370,6 +522,9 @@ test('renderSparqlResult negotiates select, ask and graph representations', () =
   assert.equal(storeDefault.headers[SPARQL_PROTOCOL_ROUTE_HEADER], SPARQL_PROTOCOL_ROUTE);
   const storeTurtle = renderGraphStoreGraph(graph.triples, RDF_TURTLE_MEDIA_TYPE);
   assert.equal(storeTurtle.contentType, `${RDF_TURTLE_MEDIA_TYPE}; charset=utf-8`);
+  const storeRdfXml = renderGraphStoreGraph(graph.triples, RDF_XML_MEDIA_TYPE);
+  assert.equal(storeRdfXml.contentType, `${RDF_XML_MEDIA_TYPE}; charset=utf-8`);
+  assert.equal(storeRdfXml.body, rdfXml.body);
   expectNovaError(
     () => renderGraphStoreGraph(graph.triples, 'text/html'),
     'SPARQL_NOT_ACCEPTABLE',
@@ -388,6 +543,15 @@ test('resolveSparqlQueryRequest normalizes query channels, datasets and update r
       body: undefined,
     }),
     { text: select, dataset: null },
+  );
+  assert.deepEqual(
+    resolveSparqlQueryRequest({
+      method: 'HEAD',
+      url: new URL(`http://h/sparql?query=${encodeURIComponent(select)}&named-graph-uri=urn:n1`),
+      contentType: undefined,
+      body: undefined,
+    }),
+    { text: select, dataset: { defaultGraphUris: [], namedGraphUris: ['urn:n1'] } },
   );
   assert.deepEqual(
     resolveSparqlQueryRequest({
@@ -1198,6 +1362,7 @@ test('protocol datasets, Service Description and Graph Store HEAD/OPTIONS', asyn
       'SPARQL_Results_XML',
       'SPARQL_Results_TSV',
       'SPARQL_Results_CSV',
+      'RDF_XML',
       'Turtle',
       'N-Triples',
     ]) {
@@ -1232,7 +1397,7 @@ test('protocol datasets, Service Description and Graph Store HEAD/OPTIONS', asyn
     assert.equal(sdRejected.json!['code'], 'SPARQL_NOT_ACCEPTABLE');
     assert.deepEqual(sdRejected.json!['context'], {
       accept: SPARQL_RESULTS_JSON_MEDIA_TYPE,
-      supported: [RDF_TURTLE_MEDIA_TYPE, RDF_NTRIPLES_MEDIA_TYPE],
+      supported: [RDF_TURTLE_MEDIA_TYPE, RDF_NTRIPLES_MEDIA_TYPE, RDF_XML_MEDIA_TYPE],
     });
     assert.equal(sdRejected.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
 
@@ -1244,7 +1409,7 @@ test('protocol datasets, Service Description and Graph Store HEAD/OPTIONS', asyn
     assert.ok(emptyDescription.body.includes('<http://rdfs.org/ns/void#triples> "0"^^<http://www.w3.org/2001/XMLSchema#integer> .'));
     assert.equal(
       describeSparqlService({ endpoint: 'http://h/sparql', defaultTriples: 0, namedGraphs: [] }).length,
-      20,
+      21,
     );
 
     // Graph Store HEAD mirrors GET headers without a body; OPTIONS advertises methods.
@@ -1278,7 +1443,7 @@ test('protocol datasets, Service Description and Graph Store HEAD/OPTIONS', asyn
     assert.equal(optionsMalformed.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
     const optionsSparql = await request(ts.base, 'OPTIONS', '/sparql');
     assert.equal(optionsSparql.status, 204);
-    assert.equal(optionsSparql.headers.get('allow'), 'GET, POST, OPTIONS');
+    assert.equal(optionsSparql.headers.get('allow'), 'GET, HEAD, POST, OPTIONS');
   } finally {
     await ts.close();
   }
@@ -1443,5 +1608,171 @@ test('protocol queries thread SERVICE federation through the captured result', a
   } finally {
     await ts.close();
     await remote.close();
+  }
+});
+
+test('RDF/XML output, dataset export and HEAD /sparql', async () => {
+  const ts = await startServer();
+  try {
+    const trig = [
+      '<urn:d> <urn:label> "default & one" .',
+      '<urn:g1> { <urn:x> <urn:label> "g1 one" . <urn:x> <urn:label> "g1 two" . }',
+      '<urn:g2> { <urn:y> <urn:label> "g2 one" . }',
+    ].join('\n');
+    await loadOntology(ts.base, { ruleSetId: 'rs-v', encodingTag: 'trig', content: trig });
+    const lsn = String(ts.server.engine.lsn);
+
+    const nquads = await request(ts.base, 'GET', '/sparql/dataset');
+    assert.equal(nquads.status, 200, nquads.text);
+    assert.equal(nquads.headers.get('content-type'), `${RDF_NQUADS_MEDIA_TYPE}; charset=utf-8`);
+    assert.equal(nquads.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
+    assert.equal(nquads.headers.get('vary'), 'accept');
+    assert.equal(nquads.headers.get('x-nova-applied'), lsn);
+    assert.equal(
+      nquads.text,
+      [
+        '<urn:d> <urn:label> "default & one" .',
+        '<urn:x> <urn:label> "g1 one" <urn:g1> .',
+        '<urn:x> <urn:label> "g1 two" <urn:g1> .',
+        '<urn:y> <urn:label> "g2 one" <urn:g2> .',
+        '',
+      ].join('\n'),
+    );
+
+    const trigResponse = await request(ts.base, 'GET', '/sparql/dataset', {
+      accept: RDF_TRIG_MEDIA_TYPE,
+    });
+    assert.equal(trigResponse.status, 200, trigResponse.text);
+    assert.equal(trigResponse.headers.get('content-type'), `${RDF_TRIG_MEDIA_TYPE}; charset=utf-8`);
+    assert.equal(
+      trigResponse.text,
+      [
+        '<urn:d> <urn:label> "default & one" .',
+        '<urn:g1> {',
+        '  <urn:x> <urn:label> "g1 one" .',
+        '  <urn:x> <urn:label> "g1 two" .',
+        '}',
+        '<urn:g2> {',
+        '  <urn:y> <urn:label> "g2 one" .',
+        '}',
+        '',
+      ].join('\n'),
+    );
+
+    const headDataset = await request(ts.base, 'HEAD', '/sparql/dataset', {
+      accept: RDF_TRIG_MEDIA_TYPE,
+    });
+    assert.equal(headDataset.status, 200);
+    assert.equal(headDataset.text, '');
+    assert.equal(headDataset.headers.get('content-type'), `${RDF_TRIG_MEDIA_TYPE}; charset=utf-8`);
+    assert.equal(
+      headDataset.headers.get('content-length'),
+      String(Buffer.byteLength(trigResponse.text, 'utf8')),
+    );
+    const datasetRejected = await request(ts.base, 'GET', '/sparql/dataset', {
+      accept: SPARQL_RESULTS_JSON_MEDIA_TYPE,
+    });
+    assert.equal(datasetRejected.status, 406, datasetRejected.text);
+    assert.equal(datasetRejected.json!['code'], 'SPARQL_NOT_ACCEPTABLE');
+    assert.deepEqual(datasetRejected.json!['context'], {
+      accept: SPARQL_RESULTS_JSON_MEDIA_TYPE,
+      supported: [RDF_NQUADS_MEDIA_TYPE, RDF_TRIG_MEDIA_TYPE],
+    });
+    const datasetOptions = await request(ts.base, 'OPTIONS', '/sparql/dataset');
+    assert.equal(datasetOptions.status, 204);
+    assert.equal(datasetOptions.headers.get('allow'), 'GET, HEAD, OPTIONS');
+    assert.equal(datasetOptions.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
+
+    const g1Xml = await request(ts.base, 'GET', '/sparql/graph?graph=urn:g1', {
+      accept: RDF_XML_MEDIA_TYPE,
+    });
+    assert.equal(g1Xml.status, 200, g1Xml.text);
+    assert.equal(g1Xml.headers.get('content-type'), `${RDF_XML_MEDIA_TYPE}; charset=utf-8`);
+    assert.equal(g1Xml.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
+    assert.equal(
+      g1Xml.text,
+      [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ns1="urn:">',
+        '  <rdf:Description rdf:about="urn:x">',
+        '    <ns1:label>g1 one</ns1:label>',
+        '    <ns1:label>g1 two</ns1:label>',
+        '  </rdf:Description>',
+        '</rdf:RDF>',
+        '',
+      ].join('\n'),
+    );
+    const headGraphXml = await request(ts.base, 'HEAD', '/sparql/graph?graph=urn:g1', {
+      accept: RDF_XML_MEDIA_TYPE,
+    });
+    assert.equal(headGraphXml.status, 200);
+    assert.equal(headGraphXml.text, '');
+    assert.equal(headGraphXml.headers.get('content-type'), `${RDF_XML_MEDIA_TYPE}; charset=utf-8`);
+    assert.equal(
+      headGraphXml.headers.get('content-length'),
+      String(Buffer.byteLength(g1Xml.text, 'utf8')),
+    );
+
+    const constructXml = await request(ts.base, 'POST', '/sparql', {
+      contentType: 'application/sparql-query',
+      accept: RDF_XML_MEDIA_TYPE,
+      body: 'CONSTRUCT { ?s <urn:tag> ?l } WHERE { GRAPH <urn:g2> { ?s <urn:label> ?l } }',
+    });
+    assert.equal(constructXml.status, 200, constructXml.text);
+    assert.equal(constructXml.headers.get('content-type'), `${RDF_XML_MEDIA_TYPE}; charset=utf-8`);
+    assert.equal(
+      formatNTriplesGraph(parseRdfXml(constructXml.text)),
+      '<urn:y> <urn:tag> "g2 one" .\n',
+    );
+
+    const sdGet = await request(ts.base, 'GET', '/sparql');
+    const sdXml = await request(ts.base, 'GET', '/sparql', { accept: RDF_XML_MEDIA_TYPE });
+    assert.equal(sdXml.status, 200, sdXml.text);
+    assert.equal(sdXml.headers.get('content-type'), `${RDF_XML_MEDIA_TYPE}; charset=utf-8`);
+    assert.equal(sdXml.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
+    assert.equal(
+      formatNTriplesGraph(parseRdfXml(sdXml.text)),
+      formatNTriplesGraph(
+        describeSparqlService({
+          endpoint: `${ts.base}/sparql`,
+          defaultTriples: 1,
+          namedGraphs: [
+            { iri: 'urn:g1', triples: 2 },
+            { iri: 'urn:g2', triples: 1 },
+          ],
+        }),
+      ),
+    );
+
+    const headSd = await request(ts.base, 'HEAD', '/sparql');
+    assert.equal(headSd.status, 200);
+    assert.equal(headSd.text, '');
+    assert.equal(headSd.headers.get('content-type'), `${RDF_TURTLE_MEDIA_TYPE}; charset=utf-8`);
+    assert.equal(headSd.headers.get('x-nova-applied'), lsn);
+    assert.equal(
+      headSd.headers.get('content-length'),
+      String(Buffer.byteLength(sdGet.text, 'utf8')),
+    );
+
+    const query = 'SELECT ?s ?l WHERE { ?s <urn:label> ?l } ORDER BY ?s ?l';
+    const queryGet = await request(ts.base, 'GET', `/sparql?query=${encodeURIComponent(query)}`, {
+      accept: SPARQL_RESULTS_XML_MEDIA_TYPE,
+    });
+    assert.equal(queryGet.status, 200, queryGet.text);
+    const queryHead = await request(ts.base, 'HEAD', `/sparql?query=${encodeURIComponent(query)}`, {
+      accept: SPARQL_RESULTS_XML_MEDIA_TYPE,
+    });
+    assert.equal(queryHead.status, 200);
+    assert.equal(queryHead.text, '');
+    assert.equal(queryHead.headers.get('content-type'), `${SPARQL_RESULTS_XML_MEDIA_TYPE}; charset=utf-8`);
+    assert.equal(
+      queryHead.headers.get('content-length'),
+      String(Buffer.byteLength(queryGet.text, 'utf8')),
+    );
+    const headRejected = await request(ts.base, 'HEAD', '/sparql', { accept: 'text/html' });
+    assert.equal(headRejected.status, 406);
+    assert.equal(headRejected.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
+  } finally {
+    await ts.close();
   }
 });

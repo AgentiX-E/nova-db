@@ -242,7 +242,7 @@ Errors use `application/problem+json`:
 | `SERVICE_QUOTA_EXCEEDED` | 429 | Sliding one-minute `federation.quotaPerMinute` window is exhausted; `Retry-After` and `context.retryAfterSeconds` are present |
 | `SPARQL_POISON_GRAPH` | 422 | Property path visited more than 1024 distinct nodes, or a remote `SERVICE` slice exceeded `federation.maxPathNodes` bindings |
 | `WRITE_STATEMENT_REJECTED` | 422 | SPARQL update statement (`INSERT`, `DELETE`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD`, `WITH`), `application/sparql-update` body, form `update=` field, `?update=` parameter or any Graph Store write method |
-| `SPARQL_NOT_ACCEPTABLE` | 406 | The `Accept` header matches no representation offered for the result kind (SELECT: JSON, XML, TSV or CSV; ASK: JSON or XML; CONSTRUCT/DESCRIBE, Graph Store and Service Description: N-Triples or Turtle) |
+| `SPARQL_NOT_ACCEPTABLE` | 406 | The `Accept` header matches no representation offered for the result kind (SELECT: JSON, XML, TSV or CSV; ASK: JSON or XML; CONSTRUCT/DESCRIBE, Graph Store and Service Description: N-Triples, Turtle or RDF/XML; dataset export: N-Quads or TriG) |
 | `SPARQL_UNSUPPORTED_MEDIA_TYPE` | 415 | `POST /sparql` content type is not `application/sparql-query`, `application/x-www-form-urlencoded` or `application/sparql-update` |
 | `BAD_CODEC` | 400 | `ONTOLOGY_LOAD` requested an unsupported `encodingTag`; accepted tags are `nt`, `ttl`, `trig` and `rdfxml` |
 | `E_STALE_RULESET` | 409 | `assess` pinned a `closureEpoch` older than the stored rule set; `context.publishedClosureEpoch` is current |
@@ -491,10 +491,10 @@ Every committed table definition also emits a content-addressed table manifest
 (`tm-<hash16>`) under `GET /manifests` and `GET /manifests/{id}`; the same record is echoed by
 `GET /cluster?include=manifests`.
 
-#### 7.2.1 SPARQL 1.1 Protocol surface (D-N6u)
+#### 7.2.1 SPARQL 1.1 Protocol surface (D-N6v)
 
-Beyond `POST /queries`, NovaDB exposes a SPARQL 1.1 Protocol surface on `/sparql` and
-`/sparql/graph` under the same tenant, authorization and `SERVICE` federation pipeline. Every
+Beyond `POST /queries`, NovaDB exposes a SPARQL 1.1 Protocol surface on `/sparql`,
+`/sparql/dataset` and `/sparql/graph` under the same tenant, authorization and `SERVICE` federation pipeline. Every
 response (including protocol errors) carries `x-novadb-route: novadb/sparql`; successful
 protocol responses are not wrapped in the NovaDB envelope and include `x-nova-applied` with the
 applied LSN.
@@ -510,13 +510,15 @@ curl -sS -X POST https://novadb.example/sparql \
 curl -sS 'https://novadb.example/sparql?query=SELECT%20%3Fs%20WHERE%20%7B%20%3Fs%20%3Curn%3Aname%3E%20%3Fname%20%7D&default-graph-uri=urn:g1' \
   -H 'Accept: application/sparql-results+xml'
 
-# ASK returns JSON or XML; CONSTRUCT/DESCRIBE return N-Triples or Turtle
+# ASK returns JSON or XML; CONSTRUCT/DESCRIBE return N-Triples, Turtle or RDF/XML
 curl -sS -X POST https://novadb.example/sparql \
-  -H 'Content-Type: application/sparql-query' -H 'Accept: text/turtle' \
+  -H 'Content-Type: application/sparql-query' -H 'Accept: application/rdf+xml' \
   --data 'CONSTRUCT { ?s <urn:label> ?name } WHERE { ?s <urn:name> ?name }'
 
-# Service Description (bare GET with no query parameters) and Graph Store reads
+# Service Description (bare GET), HEAD, dataset export and Graph Store reads
 curl -sS https://novadb.example/sparql -H 'Accept: text/turtle'
+curl -sS -I https://novadb.example/sparql
+curl -sS https://novadb.example/sparql/dataset -H 'Accept: application/n-quads'
 curl -sS -I 'https://novadb.example/sparql/graph?graph=urn:g1'
 curl -sS -X OPTIONS 'https://novadb.example/sparql/graph?graph=urn:g1'
 ```
@@ -524,16 +526,19 @@ curl -sS -X OPTIONS 'https://novadb.example/sparql/graph?graph=urn:g1'
 | Request | Result |
 |---|---|
 | `GET /sparql?query=...` | Query text comes from the URL; `?update=` is refused |
-| `GET /sparql` (no query parameters) | `200` `sd:Service` Service Description in Turtle or N-Triples |
+| `GET /sparql` (no query parameters) | `200` `sd:Service` Service Description in Turtle, N-Triples or RDF/XML |
+| `HEAD /sparql` | `200` headers and exact `Content-Length` of the corresponding Service Description or query response, with no body |
 | `POST /sparql` with `application/sparql-query` | Query text is the raw UTF-8 body; dataset parameters may appear in the URL |
 | `POST /sparql` with `application/x-www-form-urlencoded` | Form field `query=` carries the text; dataset parameters must be form fields |
 | `default-graph-uri` / `named-graph-uri` (repeatable) | Select the query dataset, overriding `FROM`/`FROM NAMED`; an absent graph is `404 E_NOT_FOUND`; only named graphs leaves the default graph empty |
 | `POST /sparql` with `application/sparql-update` or form `update=` | `422 WRITE_STATEMENT_REJECTED` (`context.protocol: "sparql"`, `context.channel`) |
 | Query text starting with `INSERT`, `DELETE`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD` or `WITH` | `422 WRITE_STATEMENT_REJECTED` (`context.hint: "mutate items through the item API"`) |
 | Unsupported request media type | `415 SPARQL_UNSUPPORTED_MEDIA_TYPE` with the supported list |
-| `Accept` with no matching representation | `406 SPARQL_NOT_ACCEPTABLE` with the supported list |
-| `GET`/`HEAD /sparql/graph?default` or `?graph=<iri>` | `200` N-Triples (default) or Turtle; `HEAD` returns the same headers and `Content-Length` with no body; `404 E_NOT_FOUND` for an absent named graph |
-| `OPTIONS /sparql/graph` | `204` with `Allow: GET, HEAD, OPTIONS` after target validation (`OPTIONS /sparql`: `Allow: GET, POST, OPTIONS`) |
+| `Accept` with no matching representation | `406 SPARQL_NOT_ACCEPTABLE` with the supported list (an RDF/XML graph containing a predicate that cannot be split into an XML QName is refused the same way with `context.predicate`) |
+| `GET`/`HEAD /sparql/dataset` | `200` `application/n-quads` (default) or `application/trig` of the tenant dataset: default graph plus all named graphs |
+| `OPTIONS /sparql/dataset` | `204` with `Allow: GET, HEAD, OPTIONS` |
+| `GET`/`HEAD /sparql/graph?default` or `?graph=<iri>` | `200` N-Triples (default), Turtle or RDF/XML; `HEAD` returns the same headers and `Content-Length` with no body; `404 E_NOT_FOUND` for an absent named graph |
+| `OPTIONS /sparql/graph` | `204` with `Allow: GET, HEAD, OPTIONS` after target validation (`OPTIONS /sparql`: `Allow: GET, HEAD, POST, OPTIONS`) |
 | `PUT`/`POST`/`DELETE`/`PATCH /sparql/graph` | `422 WRITE_STATEMENT_REJECTED` (`context.protocol: "graph-store"`, `context.method`); zero writes |
 
 Result serialization follows the W3C formats: JSON bindings carry typed terms (`uri`,
@@ -542,7 +547,12 @@ Result serialization follows the W3C formats: JSON bindings carry typed terms (`
 CSV writes a header without `?`, term text (`IRI`, lexical literal value or `_:label`), RFC
 4180 quoting and CRLF rows, TSV uses a `?var` header line with N-Triples term syntax and empty
 unbound cells, and graph results are deterministically sorted and deduplicated N-Triples (also
-valid Turtle). Protocol results are the complete term-level multiset captured before NovaDB
+valid Turtle) or RDF/XML (grouped `rdf:Description` elements, QName property elements with
+namespace declarations, `rdf:resource`/`rdf:nodeID`, `xml:lang`/`rdf:datatype` and escaped text and
+attributes; blank-node labels that are not valid XML NCNames are relabeled consistently).
+Dataset export answers N-Quads (default graph statements without a graph label, named graph
+statements ending in the graph IRI) or TriG (default statements followed by one `{ ... }` block per
+sorted graph IRI). Protocol results are the complete term-level multiset captured before NovaDB
 envelope pagination, so they are not truncated by `limits.defaultPageSize`; a query's own
 `LIMIT`/`OFFSET` still applies. `SELECT *` reports the sorted union of bound variables; an
 explicit projection keeps its declared order and duplicate projection names collapse to their
@@ -550,7 +560,7 @@ first occurrence. `Accept` negotiation honours q-values, range specificity
 (`type/subtype` over `type/*` over `*/*`) and the earliest client range, falling back to JSON
 for SELECT/ASK, N-Triples for graphs and Turtle for the Service Description when `Accept` is
 absent. The Service Description reports `sd:SPARQL11Query`, `sd:BasicFederatedQuery`, JSON,
-XML, TSV, CSV, Turtle and N-Triples result formats, Turtle/TriG/RDF-XML/N-Triples/N-Quads
+XML, TSV, CSV, RDF/XML, Turtle and N-Triples result formats, Turtle/TriG/RDF-XML/N-Triples/N-Quads
 input formats and `void:triples` counts for the default graph and each named graph. Graph
 Store reads cover only `GET`/`HEAD`/`OPTIONS` and return the merged default graph of the
 tenant's ontology rule sets (or the selected named graph); loading ontology data stays on
