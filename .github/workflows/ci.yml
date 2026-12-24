@@ -106,7 +106,7 @@ jobs:
             'remote_write:' \
             '  - name: novadb' \
             '    url: http://127.0.0.1:18090/ingestion/prometheus/remote-write' \
-            > .compliance-src/remotewrite/config.yml
+            > .compliance-src/remotewrite/receiver/config.yml
           cd .compliance-src/remotewrite
           GOSUMDB=sum.golang.org go test ./receiver -count=1 -v -timeout=20m | tee /tmp/novadb-compliance-report.log
 
