@@ -832,9 +832,11 @@ const MATH_FUNCTIONS: Readonly<Record<PromqlMathFunction, (value: number) => num
   atanh: Math.atanh,
 };
 
-type PromqlPerSeriesRangeFunction = Exclude<PromqlRangeFunction, 'absent_over_time'>;
+/** Range functions evaluated independently per series, excluding `absent_over_time`. */
+export type PromqlPerSeriesRangeFunction = Exclude<PromqlRangeFunction, 'absent_over_time'>;
 
-function isRangeFunction(func: PromqlFunction): func is PromqlRangeFunction {
+/** True when `func` is one of the PromQL range-vector functions. */
+export function isRangeFunction(func: PromqlFunction): func is PromqlRangeFunction {
   return (PROMQL_RANGE_FUNCTIONS as readonly string[]).includes(func);
 }
 
@@ -1029,7 +1031,8 @@ export function mathFunction(func: PromqlMathFunction, value: number): number {
   return MATH_FUNCTIONS[func](value);
 }
 
-function evalRangeFunction(
+/** Evaluate a per-series range function over one window of ordered samples. */
+export function evalRangeFunction(
   func: PromqlPerSeriesRangeFunction,
   samples: readonly PromqlSample[],
   windowMs: number,

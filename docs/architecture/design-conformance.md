@@ -3406,6 +3406,55 @@ document faces over committed ontology records, with an `ontology` startup block
   and metadata are still not persisted. On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M8 `monitor-benchmarks` workflow is green: 1.34M-series ingest 40.954 s (32,719.91 samples/s, 1,340 requests, p50 21.448 ms, p95 25.870 ms, p99 44.087 ms, max 133.575 ms) with the count query p50 258.356 ms (p95 260.373 ms, result `1340000`), and TSBS cpu-only with 4 workers ingested 12.017 s (29,956.98 samples/s) with the query p50 1.604 ms returning `1000`. Compared with the D-M7 run (ingest 25.952 s, count p50 165.524 ms, TSBS 13.87 s / 1.428 ms), the unchanged ingest path slowed by the same 1.58x ratio as the count query (1.56x) while TSBS ingest was faster, which points to runner allocation variance rather than a pushdown regression; D-M8 adds only one AST compilation per query over the same index scan, and both readings are recorded without a SOTA claim.
   These are planned gaps, not design targets.
 
+## D-M9 corrections (Monitor range-vector function pushdown)
+
+- **Gap.** D-M8 pushed all twelve aggregations and series-local scalar expressions down to
+  the index but still fell back to the shared evaluator whenever the aggregated expression
+  contained a range-vector function such as `rate` or `avg_over_time`, so those common
+  queries materialized every matching series and every window sample in JavaScript.
+- **Corrections.** `packages/extensions/monitor/src/promql-eval.ts` exports
+  `isRangeFunction`, `evalRangeFunction` and the `PromqlPerSeriesRangeFunction` type so the
+  index evaluates range windows with the exact shared semantics. `packages/extensions/monitor/src/metrics-index.ts`
+  adds a `range` evaluator to `PushdownSource`; `compileCallSource` compiles the 19
+  per-series range functions (`rate`, `increase`, `delta`, `sum_over_time`
+  `avg_over_time`, `min_over_time`, `max_over_time`, `count_over_time`, `last_over_time`,
+  `changes`, `resets`, `irate`, `idelta`, `present_over_time`, `stddev_over_time`,
+  `stdvar_over_time`, `quantile_over_time`, `deriv`, `predict_linear`) when the matrix
+  argument is one range selector, evaluating `quantile_over_time` and `predict_linear`
+  scalar arguments once through `evaluatePromql` and preserving `offset` and `@`. The
+  composed transform chain (unary, vector-scalar arithmetic/comparison with `bool`,
+  `round`, `clamp`/`clamp_min`/`clamp_max`, unary math and date functions, `timestamp`)
+  carries the underlying `range` evaluator through every wrapper. `samplesInWindow`
+  binary-searches the half-open `(endMs - rangeMs, endMs]` window, `evaluateSourceValue`
+  prunes series whose span misses the window using `minTimestampMs`/`maxTimestampMs`,
+  treats the window end as the result timestamp and skips windows whose function yields
+  no value. All twelve aggregation operators, grouping, ordering and label handling flow
+  through the existing aggregate paths.
+- **Evidence.** `packages/extensions/monitor/test/metrics-index.test.ts` now has 18 tests.
+  The new range-window parity test asserts `canEvaluateDirectly === true` and identical
+  output against `evaluatePromql` for every per-series range function, `offset` and
+  `@ 1700000000` / `@ start()` / `@ end()`, windows that cut earlier samples or leave a
+  gap, nested unary/binary/round/clamp/math/date/`timestamp` transforms, comparisons with
+  and without `bool`, grouping, `topk`, `quantile` and `count_values`. Fallback tests
+  cover `absent_over_time`, range functions over subqueries, scalar arguments containing
+  selectors, vector-vector inputs, a bare range function and a scalar second argument, and
+  a malformed-AST matrix covers wrong argument counts, an instant selector as matrix and
+  an extra argument. `query_range` parity now includes `rate`, grouped `increase`, `topk`
+  of `rate` and `quantile` of `avg_over_time`. Full verify: 888 real tests (887 pass, one
+  `psql` skip), 138/138 source files at or above 95 percent in all four dimensions with
+  112 at 100 percent (`metrics-index.ts` at 100 percent in all four, `promql-eval.ts` at
+  99.74 percent branches), lint clean across 301 modules, layout gate 11/0, docs gate
+  passing.
+- **Honest remaining.** `absent_over_time`, range functions whose matrix argument is not
+  one range selector (subqueries, expressions or scalar arguments containing selectors),
+  vector-vector operations with matching modifiers, set operators and label-rewriting
+  calls still fall back to the shared evaluator and materialize matching series. Snapshots
+  remain local to one process and are not shared across replicas; overwrites and deletes
+  still rebuild the index; columnar segments exist only in memory and snapshots; native
+  histograms, exemplars and metadata are still not persisted. The benchmark workloads and
+  workflow inputs are unchanged, so the D-M8 Tier A reading remains the baseline of record.
+  These are planned gaps, not design targets.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

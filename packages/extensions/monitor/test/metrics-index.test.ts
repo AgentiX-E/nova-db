@@ -737,6 +737,71 @@ test('metrics index pushes all aggregations and series-local expressions with ev
   });
 });
 
+test('metrics index pushes range-vector functions and range windows with evaluator parity', () => {
+  const index = MetricsIndex.fromRows(PUSH_ROWS);
+  const rowsSeries = rowsToPromqlSeries(PUSH_ROWS);
+  const evalTimeMs = 1_700_000_020_000;
+  const bounds = { startMs: 1_700_000_000_000, endMs: evalTimeMs };
+  const pushed = [
+    'sum(rate(g_metric[1m]))',
+    'sum(increase(g_metric[1m]))',
+    'sum(delta(h_metric[1m]))',
+    'sum(delta(g_metric[1m]))',
+    'sum(changes(g_metric[1m]))',
+    'sum(resets(g_metric[1m]))',
+    'sum(irate(g_metric[1m]))',
+    'sum(idelta(g_metric[1m]))',
+    'sum(present_over_time(g_metric[1m]))',
+    'sum(stddev_over_time(g_metric[1m]))',
+    'sum(stdvar_over_time(g_metric[1m]))',
+    'sum(quantile_over_time(0.5, g_metric[1m]))',
+    'sum(quantile_over_time(0.9, g_metric[1m]))',
+    'sum(deriv(g_metric[1m]))',
+    'sum(predict_linear(g_metric[1m], 60))',
+    'sum(sum_over_time(g_metric[1m]))',
+    'sum(avg_over_time(g_metric[1m]))',
+    'sum(min_over_time(g_metric[1m]))',
+    'sum(max_over_time(g_metric[1m]))',
+    'sum(count_over_time(g_metric[1m]))',
+    'sum(last_over_time(g_metric[1m]))',
+    'sum(rate(g_metric[1m] offset 20s))',
+    'sum(count_over_time(g_metric[1m] @ 1700000000))',
+    'sum(max_over_time(g_metric[1m] @ start()))',
+    'sum(last_over_time(g_metric[1m] @ end()))',
+    'sum(rate(g_metric[1m]) * 2)',
+    'sum(-increase(h_metric[1m]))',
+    'sum(round(rate(g_metric[1m]), 0.5))',
+    'sum(clamp(rate(g_metric[1m]), 0, 1))',
+    'sum(abs(idelta(h_metric[1m])))',
+    'sum(timestamp(rate(g_metric[1m])))',
+    'sum(day_of_month(rate(g_metric[1m])))',
+    'sum(rate(g_metric[1m]) > 0)',
+    'sum(rate(g_metric[1m]) > bool 0)',
+    'sum by (job) (rate(g_metric[1m]))',
+    'topk(1, rate(g_metric[1m]))',
+    'quantile(0.5, rate(g_metric[1m]))',
+    'count_values("v", rate(g_metric[1m]))',
+    'sum(last_over_time(h_metric[1m]))',
+    'sum(count_over_time(g_metric[5m]))',
+    'sum(count_over_time(g_metric[15s]))',
+    'sum(last_over_time(g_metric[15s]))',
+    'sum(count_over_time(g_metric[15s] offset 5s))',
+  ];
+  for (const source of pushed) {
+    const expr = exprOf(source);
+    assert.equal(index.canEvaluateDirectly(expr), true, source);
+    assert.deepEqual(
+      index.query(expr, evalTimeMs, bounds),
+      evaluatePromql(expr, rowsSeries, evalTimeMs, bounds),
+      source,
+    );
+  }
+  assert.deepEqual(index.query(exprOf('sum(count_over_time(g_metric[1m] @ 1700000000))'), evalTimeMs, bounds), {
+    kind: 'vector',
+    samples: [{ labels: {}, value: 1 }],
+  });
+});
+
 test('metrics index falls back to the shared evaluator for unsupported shapes', () => {
   const index = MetricsIndex.fromRows(PUSH_ROWS);
   const rowsSeries = rowsToPromqlSeries(PUSH_ROWS);
@@ -758,7 +823,13 @@ test('metrics index falls back to the shared evaluator for unsupported shapes', 
     'sum(day_of_month())',
     'sum(sort(h_metric))',
     'sum(label_replace(g_metric, "x", "y", "job", ".*"))',
-    'sum(rate(h_metric[1m]))',
+    'sum(absent_over_time(g_metric[1m]))',
+    'sum(rate(g_metric[1m:20s]))',
+    'sum(quantile_over_time(scalar(g_metric), g_metric[1m]))',
+    'sum(predict_linear(g_metric[1m], scalar(g_metric)))',
+    'sum(rate(g_metric[1m]) + g_metric)',
+    'rate(g_metric[1m])',
+    'sum(round(rate(g_metric[1m]), scalar(h_metric)))',
     'h_metric * 2',
     'clamp(h_metric, -1, 1)',
     'sum(g_metric) + 3',
@@ -805,6 +876,10 @@ test('metrics index range queries evaluate pushed aggregations step by step', ()
     'sum by (job) (timestamp(g_metric))',
     'bottomk(2, g_metric)',
     'sum(clamp(h_metric, 0, 1))',
+    'sum(rate(g_metric[1m]))',
+    'sum by (job) (increase(g_metric[1m]))',
+    'topk(1, rate(g_metric[1m]))',
+    'quantile(0.5, avg_over_time(g_metric[1m]))',
   ]) {
     assert.equal(index.canEvaluateDirectly(exprOf(source)), true, source);
     const url = new URL('http://localhost/api/v1/query_range');
@@ -897,6 +972,50 @@ test('metrics index pushdown rejects malformed AST shapes defensively', () => {
         grouping: null,
       },
       true,
+    ],
+    [
+      {
+        kind: 'aggregate',
+        op: 'sum',
+        param: null,
+        arg: { kind: 'call', func: 'rate', args: [] },
+        grouping: null,
+      },
+      true,
+    ],
+    [
+      {
+        kind: 'aggregate',
+        op: 'sum',
+        param: null,
+        arg: { kind: 'call', func: 'quantile_over_time', args: [number] },
+        grouping: null,
+      },
+      true,
+    ],
+    [
+      {
+        kind: 'aggregate',
+        op: 'sum',
+        param: null,
+        arg: { kind: 'call', func: 'rate', args: [selector] },
+        grouping: null,
+      },
+      true,
+    ],
+    [
+      {
+        kind: 'aggregate',
+        op: 'sum',
+        param: null,
+        arg: {
+          kind: 'call',
+          func: 'rate',
+          args: [{ ...selector, rangeMs: 60_000 }, number],
+        },
+        grouping: null,
+      },
+      false,
     ],
   ];
   for (const [expr, throws] of cases) {

@@ -233,7 +233,24 @@ inputs. Pushdown now covers all twelve PromQL aggregations plus series-local sca
 expressions rooted at one instant selector, reusing the shared evaluator helpers so the
 results and error messages match the general path. Expressions that still require the
 general evaluator (vector-vector operations, matching modifiers, set operators, subqueries,
-range-vector functions and label rewriting) continue to materialize matching series. The
+range-vector functions such as `absent_over_time`, and label rewriting) continue to
+materialize matching series. The
 `count({__name__="hc_metric"})` and TSBS query workloads take the pushed-down path, so the
 Tier A `monitor-benchmarks` workflow remains the baseline of record for regression checks;
 D-M8 adds no new workload and makes no SOTA claim. On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M8 `monitor-benchmarks` workflow is green: 1.34M-series ingest 40.954 s (32,719.91 samples/s, 1,340 requests, p50 21.448 ms, p95 25.870 ms, p99 44.087 ms, max 133.575 ms) with the count query p50 258.356 ms (p95 260.373 ms, result `1340000`), and TSBS cpu-only with 4 workers ingested 12.017 s (29,956.98 samples/s) with the query p50 1.604 ms returning `1000`. Compared with the D-M7 run (ingest 25.952 s, count p50 165.524 ms, TSBS 13.87 s / 1.428 ms), the unchanged ingest path slowed by the same 1.58x ratio as the count query (1.56x) while TSBS ingest was faster, which points to runner allocation variance rather than a pushdown regression; D-M8 adds only one AST compilation per query over the same index scan, and both readings are recorded without a SOTA claim.
+
+D-M9 extends the same evaluation path to the 19 per-series range-vector functions
+(`rate`, `increase`, `delta`, `*_over_time`, `changes`, `resets`, `irate`, `idelta`,
+`present_over_time`, `stddev_over_time`, `stdvar_over_time`, `quantile_over_time`,
+`deriv`, `predict_linear`): they compile from a single range selector with `offset`/`@`,
+reuse the exported `evalRangeFunction` and flow into all twelve aggregations. Workloads
+and workflow inputs are unchanged; `absent_over_time`, subqueries, vector-vector
+operations, matching modifiers, set operators and label rewriting still fall back.
+
+The `sota-benchmarks` workflow was also dispatched with the repository's real provider
+secrets as a harness smoke baseline (run 51565726113, `probe-v1`, `deepseek-flash`,
+temperature 0): 8/8 probes passed with 385 prompt and 175 completion tokens for CNY
+0.00217 in 8 requests; the Zhipu `embedding-3` check returned a 2048-dimensional vector
+for 10 tokens at CNY 0.000005. This validates the real LLM and embedding endpoints and
+the retry/cost accounting, but `probe-v1` is a deterministic smoke suite, not a public
+leaderboard; G8 remains NOT-RUN.
