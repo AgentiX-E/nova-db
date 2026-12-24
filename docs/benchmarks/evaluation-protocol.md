@@ -244,8 +244,16 @@ D-M9 extends the same evaluation path to the 19 per-series range-vector function
 `present_over_time`, `stddev_over_time`, `stdvar_over_time`, `quantile_over_time`,
 `deriv`, `predict_linear`): they compile from a single range selector with `offset`/`@`,
 reuse the exported `evalRangeFunction` and flow into all twelve aggregations. Workloads
-and workflow inputs are unchanged; `absent_over_time`, subqueries, vector-vector
-operations, matching modifiers, set operators and label rewriting still fall back.
+and workflow inputs are unchanged; `absent_over_time`, subqueries, set operators and
+label rewriting still fall back.
+
+D-M10 adds vector-vector pushdown for aggregations over `on`/`ignoring`,
+`group_left`/`group_right` and `bool` comparisons, reusing the exported
+`applyVectorVector` for exact matching, labels and errors; pushed rows also follow the
+shared evaluator's canonical accumulation order. Workloads and workflow inputs are
+unchanged, so the D-M9 Tier A reading remains the baseline of record until the workflow
+reruns; set operators, `label_replace`/`label_join`, `sort`, subqueries,
+`absent_over_time` and selector-bearing scalar operands still fall back.
 
 On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M9 `monitor-benchmarks` workflow is green: 1.34M-series ingest 23.190 s (57,784.41 samples/s, 1,340 requests, p50 12.122 ms, p95 15.549 ms, p99 31.821 ms, max 103.091 ms) with the count query p50 171.360 ms (p95 174.194 ms, result `1340000`), and TSBS cpu-only with 4 workers ingested 11.503 s (31,294.56 samples/s) with the query p50 1.534 ms returning `1000`. This is the fastest runner ingest so far and confirms the D-M8 slowdown was runner allocation variance rather than a pushdown regression; no SOTA claim is made.
 

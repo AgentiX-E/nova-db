@@ -448,16 +448,19 @@ function binaryResultLabels(
   return sortLabels(out);
 }
 
-function applyVectorVector(
+/**
+ * Apply a vector-vector binary operation with Prometheus matching semantics,
+ * including `on`/`ignoring`, one-to-many group modifiers and duplicate errors.
+ * Shared with the metrics index so pushed-down expressions match exactly.
+ */
+export function applyVectorVector(
   op: PromqlBinaryOp,
   lhsSamples: readonly PromqlInstantSample[],
   rhsSamples: readonly PromqlInstantSample[],
   bool: boolean,
   matchingDirective: PromqlVectorMatching | null,
-): PromqlValue {
-  if (lhsSamples.length === 0 || rhsSamples.length === 0) {
-    return { kind: 'vector', samples: [] };
-  }
+): readonly PromqlInstantSample[] {
+  if (lhsSamples.length === 0 || rhsSamples.length === 0) return [];
   const matching = matchingSpec(matchingDirective);
   const swapped = matching.group === 'right';
   const manySamples = swapped ? rhsSamples : lhsSamples;
@@ -503,7 +506,7 @@ function applyVectorVector(
       out.push({ labels, value: applyArithmetic(op, lhs.value, rhs.value) });
     }
   }
-  return { kind: 'vector', samples: sortInstantSamples(out) };
+  return sortInstantSamples(out);
 }
 
 function evalBinary(
@@ -524,7 +527,10 @@ function evalBinary(
     if (rhs.kind === 'scalar') {
       return applyVectorScalar(expr.op, lhs.samples, rhs.value, expr.bool, false);
     }
-    return applyVectorVector(expr.op, lhs.samples, rhs.samples, expr.bool, expr.matching);
+    return {
+      kind: 'vector',
+      samples: applyVectorVector(expr.op, lhs.samples, rhs.samples, expr.bool, expr.matching),
+    };
   }
   if (rhs.kind === 'vector') {
     return applyVectorScalar(expr.op, rhs.samples, lhs.value, expr.bool, true);

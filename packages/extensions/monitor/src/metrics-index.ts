@@ -6,6 +6,7 @@ import {
   type PromqlAggregateExpr,
   type PromqlAggregateOp,
   type PromqlBinaryExpr,
+  type PromqlBinaryOp,
   type PromqlCallExpr,
   type PromqlDateFunction,
   type PromqlExpr,
@@ -16,6 +17,7 @@ import {
 } from './promql.ts';
 import {
   applyArithmetic,
+  applyVectorVector,
   compareText,
   compareValues,
   countValuesLabelName,
@@ -97,12 +99,44 @@ interface PushdownSource {
   readonly dropsName: boolean;
   readonly transform: ((value: number, timestampMs: number) => number | null) | null;
   readonly range: RangeSourceEvaluator | null;
+  /** Rows are ordered by the final label key, matching the shared evaluator's sort. */
+  readonly sortedByFinal: boolean;
 }
+
+/**
+ * Compiled vector expression. A single-selector chain stays a `series` plan;
+ * vector-vector operations become `binary` nodes evaluated through the shared
+ * matching function; scalar wrappers become `map` nodes.
+ */
+type PushdownPlan =
+  | { readonly kind: 'series'; readonly source: PushdownSource }
+  | {
+      readonly kind: 'binary';
+      readonly expr: PromqlBinaryExpr;
+      readonly lhs: PushdownPlan;
+      readonly rhs: PushdownPlan;
+    }
+  | {
+      readonly kind: 'map';
+      readonly input: PushdownPlan;
+      readonly dropsName: boolean;
+      readonly sorted: boolean;
+      readonly transform: (value: number) => number | null;
+    };
 
 interface PushdownAggregate {
   readonly expr: PromqlAggregateExpr;
-  readonly source: PushdownSource;
+  readonly plan: PushdownPlan;
   readonly scalarParam: number | null;
+}
+
+function mapPlan(
+  input: PushdownPlan,
+  dropsName: boolean,
+  sorted: boolean,
+  transform: (value: number) => number | null,
+): PushdownPlan {
+  return { kind: 'map', input, dropsName, sorted, transform };
 }
 
 function applyTransform(source: PushdownSource, value: number, timestampMs: number): number | null {
@@ -151,6 +185,7 @@ function compileBinarySource(
       return applyArithmetic(op, lhs, rhs);
     },
     range: operand.range,
+    sortedByFinal: true,
   };
 }
 
@@ -168,6 +203,7 @@ function compileCallSource(
         dropsName: true,
         transform: (_value, timestampMs) => timestampMs / 1000,
         range: null,
+        sortedByFinal: true,
       };
     }
     const inner = compileSource(arg, evalTimeMs, bounds);
@@ -179,6 +215,7 @@ function compileCallSource(
       transform: (value, timestampMs) =>
         applyTransform(inner, value, timestampMs) === null ? null : seconds,
       range: inner.range,
+      sortedByFinal: true,
     };
   }
   if (func === 'round') {
@@ -199,6 +236,7 @@ function compileCallSource(
         return current === null ? null : Math.floor(current * inverse + 0.5) / inverse;
       },
       range: inner.range,
+      sortedByFinal: true,
     };
   }
   if (func === 'clamp' || func === 'clamp_min' || func === 'clamp_max') {
@@ -218,6 +256,7 @@ function compileCallSource(
         return func === 'clamp_min' ? goMax(current, bound) : goMin(bound, current);
       },
       range: inner.range,
+      sortedByFinal: true,
     };
   }
   const args = expr.args;
@@ -248,6 +287,7 @@ function compileCallSource(
       transform: null,
       range: (samples, windowMs, endMs) =>
         evalRangeFunction(rangeFunc, samples, windowMs, endMs, quantileArg, durationArg, evalTimeMs),
+      sortedByFinal: true,
     };
   }
   if ((PROMQL_MATH_FUNCTIONS as readonly string[]).includes(func)) {
@@ -261,6 +301,7 @@ function compileCallSource(
         return current === null ? null : mathFunction(func as PromqlMathFunction, current);
       },
       range: inner.range,
+      sortedByFinal: true,
     };
   }
   if (args.length === 1 && (PROMQL_DATE_FUNCTIONS as readonly string[]).includes(func)) {
@@ -274,6 +315,7 @@ function compileCallSource(
         return current === null ? null : dateFieldValue(func as PromqlDateFunction, current);
       },
       range: inner.range,
+      sortedByFinal: true,
     };
   }
   return null;
@@ -287,7 +329,7 @@ function compileSource(
   switch (expr.kind) {
     case 'selector':
       return expr.rangeMs === null
-        ? { selector: expr, dropsName: false, transform: null, range: null }
+        ? { selector: expr, dropsName: false, transform: null, range: null, sortedByFinal: true }
         : null;
     case 'unary': {
       const operand = compileSource(expr.operand, evalTimeMs, bounds);
@@ -301,6 +343,7 @@ function compileSource(
           return inner === null ? null : -inner;
         },
         range: operand.range,
+        sortedByFinal: operand.dropsName ? operand.sortedByFinal : false,
       };
     }
     case 'binary':
@@ -312,24 +355,154 @@ function compileSource(
   }
 }
 
+function scalarMapPlan(
+  input: PushdownPlan,
+  op: PromqlBinaryOp,
+  bool: boolean,
+  scalar: number,
+  scalarFirst: boolean,
+): PushdownPlan {
+  const preserve = isComparisonOp(op) && !bool;
+  return mapPlan(input, !preserve, true, (value) => {
+    const lhs = scalarFirst ? scalar : value;
+    const rhs = scalarFirst ? value : scalar;
+    if (isComparisonOp(op)) {
+      const passed = compareValues(op, lhs, rhs);
+      if (preserve) return passed ? value : null;
+      return passed ? 1 : 0;
+    }
+    return applyArithmetic(op, lhs, rhs);
+  });
+}
+
+function compileBinaryPlan(
+  expr: PromqlBinaryExpr,
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): PushdownPlan | null {
+  const lhs = compilePlan(expr.lhs, evalTimeMs, bounds);
+  const rhs = compilePlan(expr.rhs, evalTimeMs, bounds);
+  if (lhs !== null && rhs !== null) return { kind: 'binary', expr, lhs, rhs };
+  // Vector matching with a scalar operand is invalid in PromQL; leave it to
+  // the shared evaluator so the error message stays identical.
+  if (expr.matching !== null) return null;
+  if (lhs !== null) {
+    const scalar = compileScalarValue(expr.rhs, evalTimeMs, bounds);
+    return scalar === null ? null : scalarMapPlan(lhs, expr.op, expr.bool, scalar, false);
+  }
+  if (rhs !== null) {
+    const scalar = compileScalarValue(expr.lhs, evalTimeMs, bounds);
+    return scalar === null ? null : scalarMapPlan(rhs, expr.op, expr.bool, scalar, true);
+  }
+  return null;
+}
+
+function compileCallPlan(
+  expr: PromqlCallExpr,
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): PushdownPlan | null {
+  const func = expr.func;
+  const args = expr.args;
+  if (func === 'timestamp') {
+    if (args.length !== 1) return null;
+    const input = compilePlan(args[0]!, evalTimeMs, bounds);
+    if (input === null) return null;
+    const seconds = evalTimeMs / 1000;
+    return mapPlan(input, true, true, () => seconds);
+  }
+  if (func === 'round') {
+    if (args.length !== 1 && args.length !== 2) return null;
+    const input = compilePlan(args[0]!, evalTimeMs, bounds);
+    if (input === null) return null;
+    let toNearest = 1;
+    if (args.length === 2) {
+      const parsed = compileScalarValue(args[1]!, evalTimeMs, bounds);
+      if (parsed === null) return null;
+      toNearest = parsed;
+    }
+    const inverse = 1 / toNearest;
+    return mapPlan(input, true, true, (value) => Math.floor(value * inverse + 0.5) / inverse);
+  }
+  if (func === 'clamp' || func === 'clamp_min' || func === 'clamp_max') {
+    const expected = func === 'clamp' ? 3 : 2;
+    if (args.length !== expected) return null;
+    const input = compilePlan(args[0]!, evalTimeMs, bounds);
+    if (input === null) return null;
+    const bound = compileScalarValue(args[1]!, evalTimeMs, bounds);
+    if (bound === null) return null;
+    let upper = 0;
+    if (func === 'clamp') {
+      const parsed = compileScalarValue(args[2]!, evalTimeMs, bounds);
+      if (parsed === null) return null;
+      upper = parsed;
+    }
+    return mapPlan(input, true, true, (value) => {
+      if (func === 'clamp') return upper < bound ? null : goMax(bound, goMin(upper, value));
+      return func === 'clamp_min' ? goMax(value, bound) : goMin(bound, value);
+    });
+  }
+  if ((PROMQL_MATH_FUNCTIONS as readonly string[]).includes(func)) {
+    if (args.length !== 1) return null;
+    const input = compilePlan(args[0]!, evalTimeMs, bounds);
+    if (input === null) return null;
+    return mapPlan(input, true, true, (value) => mathFunction(func as PromqlMathFunction, value));
+  }
+  if ((PROMQL_DATE_FUNCTIONS as readonly string[]).includes(func)) {
+    if (args.length !== 1) return null;
+    const input = compilePlan(args[0]!, evalTimeMs, bounds);
+    if (input === null) return null;
+    return mapPlan(input, true, true, (value) => dateFieldValue(func as PromqlDateFunction, value));
+  }
+  return null;
+}
+
+/**
+ * Compile any expression the index can evaluate without materializing series:
+ * a single-selector chain first, then vector-vector binary expressions wrapped
+ * in scalar functions or vector-scalar operations.
+ */
+function compilePlan(
+  expr: PromqlExpr,
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): PushdownPlan | null {
+  const source = compileSource(expr, evalTimeMs, bounds);
+  if (source !== null) return { kind: 'series', source };
+  switch (expr.kind) {
+    case 'unary': {
+      const input = compilePlan(expr.operand, evalTimeMs, bounds);
+      if (input === null) return null;
+      if (expr.op === '+') return input;
+      return mapPlan(input, true, false, (value) => -value);
+    }
+    case 'binary':
+      return compileBinaryPlan(expr, evalTimeMs, bounds);
+    case 'call':
+      return compileCallPlan(expr, evalTimeMs, bounds);
+    default:
+      return null;
+  }
+}
+
 function compileAggregate(
   expr: PromqlExpr,
   evalTimeMs: number,
   bounds: PromqlQueryBounds,
 ): PushdownAggregate | null {
   if (expr.kind !== 'aggregate') return null;
-  const source = compileSource(expr.arg, evalTimeMs, bounds);
-  if (source === null) return null;
+  const plan = compilePlan(expr.arg, evalTimeMs, bounds);
+  if (plan === null) return null;
   const op = expr.op;
   if (SCALAR_AGGREGATIONS.has(op)) {
-    return expr.param === null ? { expr, source, scalarParam: null } : null;
+    return expr.param === null ? { expr, plan, scalarParam: null } : null;
   }
   if (op === 'count_values') {
-    return expr.param?.kind === 'string' ? { expr, source, scalarParam: null } : null;
+    return expr.param?.kind === 'string' ? { expr, plan, scalarParam: null } : null;
   }
   if (expr.param?.kind !== 'scalar') return null;
   const scalarParam = compileScalarValue(expr.param.expr, evalTimeMs, bounds);
-  return scalarParam === null ? null : { expr, source, scalarParam };
+  return scalarParam === null ? null : { expr, plan, scalarParam };
 }
 
 /** Rightmost sample at or before `endMs`, or null when it falls outside the lookback window. */
@@ -757,16 +930,18 @@ export class MetricsIndex {
     evalTimeMs: number,
     bounds: PromqlQueryBounds,
   ): PromqlValue {
-    const { expr, source, scalarParam } = compiled;
+    const { expr, plan, scalarParam } = compiled;
+    if (plan.kind !== 'series') return this.#evaluatePlanAggregate(compiled, evalTimeMs, bounds);
+    const source = plan.source;
     const op = expr.op;
     const endMs = anchorMsFor(source.selector, evalTimeMs, bounds) - source.selector.offsetMs;
     const minMs = endMs - PROMQL_LOOKBACK_MS;
     if (op === 'topk' || op === 'bottomk') {
-      return this.#evaluateTopK(compiled, scalarParam!, endMs, minMs);
+      return this.#evaluateTopK(compiled.expr, source, scalarParam!, endMs, minMs);
     }
-    if (op === 'count_values') return this.#evaluateCountValues(compiled, endMs, minMs);
-    if (op === 'quantile') return this.#evaluateQuantile(compiled, scalarParam!, endMs, minMs);
-    const indices = this.#matchIndices(source.selector);
+    if (op === 'count_values') return this.#evaluateCountValues(compiled.expr, source, endMs, minMs);
+    if (op === 'quantile') return this.#evaluateQuantile(compiled.expr, source, scalarParam!, endMs, minMs);
+    const indices = this.#sourceIndices(source);
     const grouping = expr.grouping;
     if (grouping === null) {
       let count = 0;
@@ -830,16 +1005,16 @@ export class MetricsIndex {
   }
 
   #evaluateTopK(
-    compiled: PushdownAggregate,
+    expr: PromqlAggregateExpr,
+    source: PushdownSource,
     param: number,
     endMs: number,
     minMs: number,
   ): PromqlValue {
     const limit = topkLimit(param);
     if (limit === 0) return { kind: 'vector', samples: [] };
-    const { expr, source } = compiled;
     const descending = expr.op === 'topk';
-    const indices = this.#orderedIndices(this.#matchIndices(source.selector));
+    const indices = this.#sourceIndices(source);
     const buckets = new Map<string, PromqlInstantSample[]>();
     for (const index of indices) {
       const entry = this.#series[index]!;
@@ -860,13 +1035,13 @@ export class MetricsIndex {
   }
 
   #evaluateQuantile(
-    compiled: PushdownAggregate,
+    expr: PromqlAggregateExpr,
+    source: PushdownSource,
     param: number,
     endMs: number,
     minMs: number,
   ): PromqlValue {
-    const { expr, source } = compiled;
-    const indices = this.#matchIndices(source.selector);
+    const indices = this.#sourceIndices(source);
     const grouping = expr.grouping;
     if (grouping === null) {
       const values: number[] = [];
@@ -900,13 +1075,13 @@ export class MetricsIndex {
   }
 
   #evaluateCountValues(
-    compiled: PushdownAggregate,
+    expr: PromqlAggregateExpr,
+    source: PushdownSource,
     endMs: number,
     minMs: number,
   ): PromqlValue {
-    const { expr, source } = compiled;
     const labelName = countValuesLabelName(expr);
-    const indices = this.#matchIndices(source.selector);
+    const indices = this.#sourceIndices(source);
     const buckets = new Map<string, { readonly labels: PromqlLabels; count: number }>();
     for (const index of indices) {
       const entry = this.#series[index]!;
@@ -925,6 +1100,146 @@ export class MetricsIndex {
       samples.push({ labels: bucket.labels, value: bucket.count });
     }
     return { kind: 'vector', samples: sortInstantSamples(samples) };
+  }
+
+  /**
+   * Indices in the order the shared evaluator emits the source's rows. The
+   * canonical order already equals the sorted order unless a transform drops
+   * `__name__` across several metric names.
+   */
+  #sourceIndices(source: PushdownSource): readonly number[] {
+    const indices = this.#orderedIndices(this.#matchIndices(source.selector));
+    if (!source.dropsName || !source.sortedByFinal || indices.length === 0) return indices;
+    const firstName = this.#series[indices[0]!]!.labels['__name__'];
+    for (let position = 1; position < indices.length; position += 1) {
+      if (this.#series[indices[position]!]!.labels['__name__'] !== firstName) {
+        return indices
+          .slice()
+          .sort((left, right) =>
+            compareText(
+              labelsKey(dropName(this.#series[left]!.labels)),
+              labelsKey(dropName(this.#series[right]!.labels)),
+            ),
+          );
+      }
+    }
+    return indices;
+  }
+
+  #evaluateSeriesSamples(
+    source: PushdownSource,
+    evalTimeMs: number,
+    bounds: PromqlQueryBounds,
+  ): PromqlInstantSample[] {
+    const endMs = anchorMsFor(source.selector, evalTimeMs, bounds) - source.selector.offsetMs;
+    const minMs = endMs - PROMQL_LOOKBACK_MS;
+    const samples: PromqlInstantSample[] = [];
+    for (const index of this.#sourceIndices(source)) {
+      const entry = this.#series[index]!;
+      const value = evaluateSourceValue(entry, source, endMs, minMs);
+      if (value === null) continue;
+      samples.push({ labels: source.dropsName ? dropName(entry.labels) : entry.labels, value });
+    }
+    return samples;
+  }
+
+  #evaluatePlan(
+    plan: PushdownPlan,
+    evalTimeMs: number,
+    bounds: PromqlQueryBounds,
+  ): readonly PromqlInstantSample[] {
+    switch (plan.kind) {
+      case 'series':
+        return this.#evaluateSeriesSamples(plan.source, evalTimeMs, bounds);
+      case 'binary': {
+        const lhs = this.#evaluatePlan(plan.lhs, evalTimeMs, bounds);
+        const rhs = this.#evaluatePlan(plan.rhs, evalTimeMs, bounds);
+        return applyVectorVector(plan.expr.op, lhs, rhs, plan.expr.bool, plan.expr.matching);
+      }
+      case 'map': {
+        const out: PromqlInstantSample[] = [];
+        for (const sample of this.#evaluatePlan(plan.input, evalTimeMs, bounds)) {
+          const value = plan.transform(sample.value);
+          if (value === null) continue;
+          out.push({ labels: plan.dropsName ? dropName(sample.labels) : sample.labels, value });
+        }
+        return plan.sorted ? sortInstantSamples(out) : out;
+      }
+    }
+  }
+
+  /** Aggregate a compiled plan that contains a vector-vector operation. */
+  #evaluatePlanAggregate(
+    compiled: PushdownAggregate,
+    evalTimeMs: number,
+    bounds: PromqlQueryBounds,
+  ): PromqlValue {
+    const { expr, plan, scalarParam } = compiled;
+    const op = expr.op;
+    if (op === 'topk' || op === 'bottomk') {
+      const limit = topkLimit(scalarParam!);
+      if (limit === 0) return { kind: 'vector', samples: [] };
+      const samples = this.#evaluatePlan(plan, evalTimeMs, bounds);
+      const maxCount = Math.min(limit, samples.length);
+      const buckets = new Map<string, PromqlInstantSample[]>();
+      for (const sample of samples) {
+        const key = labelsKey(groupLabels(sample.labels, expr.grouping));
+        const bucket = buckets.get(key);
+        if (bucket === undefined) buckets.set(key, [sample]);
+        else bucket.push(sample);
+      }
+      const descending = op === 'topk';
+      const out: PromqlInstantSample[] = [];
+      for (const bucket of buckets.values()) {
+        for (const sample of sortByValue(bucket, descending).slice(0, maxCount)) out.push(sample);
+      }
+      return { kind: 'vector', samples: out };
+    }
+    if (op === 'count_values') {
+      const labelName = countValuesLabelName(expr);
+      const samples = this.#evaluatePlan(plan, evalTimeMs, bounds);
+      const buckets = new Map<string, { readonly labels: PromqlLabels; count: number }>();
+      for (const sample of samples) {
+        const metric: PromqlLabels = { ...sample.labels, [labelName]: formatGoFloatFixed(sample.value) };
+        const labels = countValuesLabels(metric, labelName, expr.grouping);
+        const key = labelsKey(labels);
+        const bucket = buckets.get(key);
+        if (bucket === undefined) buckets.set(key, { labels, count: 1 });
+        else bucket.count += 1;
+      }
+      const out: PromqlInstantSample[] = [];
+      for (const bucket of buckets.values()) out.push({ labels: bucket.labels, value: bucket.count });
+      return { kind: 'vector', samples: sortInstantSamples(out) };
+    }
+    const samples = this.#evaluatePlan(plan, evalTimeMs, bounds);
+    if (op === 'quantile') {
+      const buckets = new Map<string, { readonly labels: PromqlLabels; readonly values: number[] }>();
+      for (const sample of samples) {
+        const labels = groupLabels(sample.labels, expr.grouping);
+        const key = labelsKey(labels);
+        const bucket = buckets.get(key);
+        if (bucket === undefined) buckets.set(key, { labels, values: [sample.value] });
+        else bucket.values.push(sample.value);
+      }
+      const out: PromqlInstantSample[] = [];
+      for (const bucket of buckets.values()) {
+        out.push({ labels: bucket.labels, value: quantileValue(scalarParam!, bucket.values) });
+      }
+      return { kind: 'vector', samples: sortInstantSamples(out) };
+    }
+    const buckets = new Map<string, AggregateBucket>();
+    for (const sample of samples) {
+      const labels = groupLabels(sample.labels, expr.grouping);
+      const key = labelsKey(labels);
+      const bucket = buckets.get(key);
+      if (bucket === undefined) buckets.set(key, createBucket(labels, sample.value));
+      else addToBucket(bucket, sample.value);
+    }
+    const out: PromqlInstantSample[] = [];
+    for (const bucket of buckets.values()) {
+      out.push({ labels: bucket.labels, value: aggregateValue(op, bucket) });
+    }
+    return { kind: 'vector', samples: sortInstantSamples(out) };
   }
 
   /** Series matching one selector, in canonical series order. */

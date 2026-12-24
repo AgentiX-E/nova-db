@@ -3454,6 +3454,65 @@ document faces over committed ontology records, with an `ontology` startup block
   histograms, exemplars and metadata are still not persisted. The benchmark workloads and
   workflow inputs are unchanged. On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M9 `monitor-benchmarks` workflow is green: 1.34M-series ingest 23.190 s (57,784.41 samples/s, 1,340 requests, p50 12.122 ms, p95 15.549 ms, p99 31.821 ms, max 103.091 ms) with the count query p50 171.360 ms (p95 174.194 ms, result `1340000`), and TSBS cpu-only with 4 workers ingested 11.503 s (31,294.56 samples/s) with the query p50 1.534 ms returning `1000`. This is the fastest runner ingest so far and confirms the D-M8 slowdown was runner allocation variance rather than a pushdown regression; no SOTA claim is made. These are planned gaps, not design targets.
 
+## D-M10 corrections (Monitor vector-vector pushdown and exact row order)
+
+- **Gap.** D-M8 and D-M9 pushed all twelve aggregations, series-local scalar expressions and
+  the 19 per-series range functions down to the index, but any vector-vector binary
+  expression inside an aggregation (`sum(a / b)`, `sum(a + on(job) b)`, `topk(2, a * b)`)
+  still fell back to the shared evaluator and materialized every matching series. A second
+  gap surfaced during review: pushed single-source rows iterated in index insertion order
+  while the shared evaluator accumulates in canonical series order, and transforms that
+  drop `__name__` across several metric names reorder by the remaining labels, so
+  non-associative float sums and equal-value ordering could drift in the last bits.
+- **Corrections.** `packages/extensions/monitor/src/promql-eval.ts` exports
+  `applyVectorVector` returning the matched instant samples; `evalBinary` wraps that array,
+  so the index shares the exact matching, label, `group_left`/`group_right` include,
+  `bool` comparison and duplicate-error implementation instead of copying it.
+  `packages/extensions/monitor/src/metrics-index.ts` introduces a `PushdownPlan` union:
+  `series` (the existing single-selector chain), `binary` (vector-vector with the original
+  `PromqlBinaryExpr`) and `map` (per-sample wrappers with `dropsName` and `sorted` flags).
+  `compilePlan` tries `compileSource` first and otherwise compiles unary signs, nested
+  binaries (vector-vector or vector-scalar over a plan) and plan wrappers (`timestamp`,
+  `round`, `clamp`/`clamp_min`/`clamp_max`, every unary math and date function) with
+  selector-free operands evaluated once; matching modifiers with a scalar operand and
+  selector-bearing scalar operands return `null` so the shared evaluator keeps its error
+  text. `#evaluatePlan` evaluates leaves through `#evaluateSeriesSamples` (per-selector
+  `offset`/`@`, lookback, range windows), delegates `binary` nodes to `applyVectorVector`
+  and applies `map` transforms (sorting unless the node is a unary minus, dropping names
+  except non-`bool` comparisons). `#evaluatePlanAggregate` runs all twelve aggregations
+  over plan rows, calling `topkLimit` and `countValuesLabelName` before evaluation so
+  error precedence matches, and grouping with `groupLabels` on the already-final labels.
+  `PushdownSource.sortedByFinal` records whether the shared evaluator sorts the source
+  output by the final label key; `#sourceIndices` returns canonical order, keeps unary
+  minus order, and stable-sorts by dropped-name labels only when a selector spans multiple
+  metric names (the common single-name case stays linear). All single-source aggregation
+  loops now use `#sourceIndices`, aligning accumulation order with the shared evaluator.
+- **Evidence.** `packages/extensions/monitor/test/metrics-index.test.ts` now has 20 tests.
+  The new vector-vector parity test asserts `canEvaluateDirectly === true` and identical
+  output against `evaluatePromql` for about 85 expressions: every aggregation grouped and
+  ungrouped over `g_metric + h_metric`, `on`/`ignoring`, `group_left`/`group_right` with and
+  without include lists, arithmetic and `bool`/non-`bool` comparisons, nested binary plans,
+  scalar maps on either side, `round`/`clamp*`/math/date/`timestamp` wrappers, unary signs,
+  range-function operands, per-side `offset`/`@ start()`/`@ end()`, empty and stale sides, and
+  `topk(0, ...)`. Error parity covers many-to-one, duplicate one-side right and left, and
+  duplicate result labels, plus matching-with-scalar fallback. Seven malformed call-plan ASTs
+  are rejected or match fallback behaviour, 30 fallback shapes remain false, `query_range`
+  parity adds plan expressions, and a mixed-metric-name test shows `sum(m * 2)` equals 2
+  instead of the 0 a raw canonical accumulation would produce. Full verify: 890 real tests
+  (889 pass, one `psql` skip), 138/138 source files at or above 95 percent in all four
+  dimensions with 112 at 100 percent (`metrics-index.ts` 100 percent all four,
+  `promql-eval.ts` 99.74 percent branches), lint clean across 301 modules, layout gate 11/0,
+  docs gate passing.
+- **Honest remaining.** Set operators (`and`/`or`/`unless`), `label_replace`/`label_join`,
+  `sort`/`sort_desc`, subqueries, `absent_over_time`, range functions over subqueries or
+  non-selector matrices, scalar operands containing selectors and vector matching with
+  scalar operands still fall back to the shared evaluator and materialize matching series.
+  Snapshots remain local to one process and are not shared across replicas; overwrites and
+  deletes rebuild the index; columnar segments exist only in memory and snapshots; native
+  histograms, exemplars and metadata are still not persisted. Workloads and workflow inputs
+  are unchanged; the D-M9 Tier A reading remains the baseline of record until the workflow
+  reruns. These are planned gaps, not design targets.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
