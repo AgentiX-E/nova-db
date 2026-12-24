@@ -434,16 +434,27 @@ federatedVariables, boundary}`); local `SUM` and other aggregates such as `COUNT
 unaffected.
 
 `SERVICE` clauses push their left-hand join bindings to the remote endpoint (D-N6r,
-D-N6s). Before fetching, a deterministic seed pass evaluates the query with every `SERVICE`
+D-N6s, D-N6w). Before fetching, a deterministic seed pass evaluates the query with every `SERVICE`
 clause as the identity join and collects, per clause, the distinct tuples of variables that
 are guaranteed to be bound by the inner group and are bound to an IRI or literal in every
-left-hand solution (at most 64 distinct tuples); blank-node bindings, variables that only
+left-hand solution (at most 512 distinct tuples); blank-node bindings, variables that only
 appear under `OPTIONAL`/`BIND`/`MINUS`/nested `SERVICE` or only in some left solutions are
 never pushed, and a clause whose observed variable sets disagree across evaluations (for
-example inside a `GRAPH ?g` loop) skips pushdown. Constant clauses receive one seed; variable
+example inside a `GRAPH ?g` loop) skips pushdown. Seed sets above 64 tuples are split into
+disjoint chunks of at most 64 tuples, each sent as its own quota-checked request; the chunk
+responses merge into one frozen slice, all per-chunk snapshot anchors appear in `anchors[]`
+and the merged anchor composes their digests (a different `ETag` per chunk yields a weak
+`W/"chunked-<hex>"` anchor). A set above 512 tuples skips pushdown instead of truncating, and
+a chunk that cannot be admitted by the quota fails closed with `429 SERVICE_QUOTA_EXCEEDED`.
+Constant clauses receive one seed; variable
 `SERVICE ?var` clauses receive one seed per bound endpoint IRI, computed only from the left
 solutions that bind that IRI, while endpoint IRIs discovered only from an earlier remote slice
-fall back to the unscoped pattern. The columns are appended to the outbound request as a
+fall back to the unscoped pattern. Within each contiguous commutative join segment (triples,
+`VALUES` and `SERVICE`), local triples and `VALUES` run before adjacent `SERVICE` clauses
+while preserving relative order inside each group; `FILTER`, `BIND`, `OPTIONAL`, `MINUS`,
+`UNION`, `GRAPH`, groups and subqueries terminate a segment and are never crossed, so
+multi-set join results are unchanged while `SERVICE` clauses placed first in the query text
+still push and probe with local bindings. The columns are appended to the outbound request as a
 trailing `VALUES (?v ...) { (...) }` clause, and only rows the local join would discard are
 filtered remotely, so result multisets are unchanged; because remote admission runs on the
 filtered result set, a federated query can now pass `maxPathNodes` where the unscoped request
@@ -452,7 +463,13 @@ matches, the outbound request grew from 44 to 100 bytes while remote rows served
 100 to 3, the response shrank from 9,431 to 313 bytes and the local join stayed at four
 rows; a variable-endpoint ablation with 100 remote rows and one bound subject grows the
 request from 44 to 74 bytes while remote rows served fall from 100 to 1 and the remote JSON
-payload from 9,431 to 141 bytes, keeping the same two-row join.
+payload from 9,431 to 141 bytes, keeping the same two-row join. With 70 local seed tuples and
+100 remote rows (two matches) the seeds split into two requests carrying 64 and 6 tuples; the
+remote served 1 + 1 rows across the two fetches, both chunk anchors were returned, and the
+`FILTER`-barrier baseline sent one unscoped request, served all 100 rows and returned the
+identical two-row join. A `SERVICE` clause ahead of local triples now pushes the same seeds as
+the explicit service-last query and returns identical rows, while a `BIND` barrier leaves the
+request unscoped.
 
 Vector search uses `lang: "sql"` either with `nearest: {field, vector, k?, scoring?}` or with
 the equivalent text form `SELECT ... ORDER BY cosine(field, $param) DESC [LIMIT n]`

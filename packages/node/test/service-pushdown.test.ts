@@ -7,7 +7,10 @@ import { join } from 'node:path';
 import { parseUserConfig } from '../src/config.ts';
 import { createNovaServer, type NovaServer } from '../src/http/server.ts';
 import {
+  SERVICE_PUSHDOWN_MAX_CHUNKS,
   SERVICE_PUSHDOWN_MAX_ROWS,
+  SERVICE_PUSHDOWN_MAX_SEED_ROWS,
+  applyServiceSeedChunks,
   applyServiceSeeds,
   evaluateSparql,
   parseNTriples,
@@ -179,6 +182,65 @@ test('certain variable analysis covers triples, VALUES, GRAPH, UNION and subquer
   assert.deepEqual(optionalInner[0]!.seeds[0]!.variables, ['x']);
 });
 
+test('applyServiceSeedChunks splits large seeds into bounded deterministic chunks', () => {
+  const base = 'SELECT * WHERE { ?s <urn:p> ?o }';
+  assert.deepEqual(applyServiceSeedChunks(base, undefined), [base]);
+  assert.deepEqual(applyServiceSeedChunks(base, { variables: ['s'], rows: [] }), [base]);
+
+  const rows: RdfTerm[][] = Array.from({ length: SERVICE_PUSHDOWN_MAX_SEED_ROWS }, (_, index) => [
+    iri(`urn:s${String(index).padStart(3, '0')}`),
+  ]);
+  const chunks = applyServiceSeedChunks(base, { variables: ['s'], rows });
+  assert.equal(chunks.length, SERVICE_PUSHDOWN_MAX_CHUNKS);
+  const pushed = chunks.map((chunk) => readPushedValues(chunk)!);
+  assert.deepEqual(pushed.map((entry) => entry.tuples.length), Array.from({ length: SERVICE_PUSHDOWN_MAX_CHUNKS }, () => SERVICE_PUSHDOWN_MAX_ROWS));
+  assert.deepEqual(pushed[0]!.tuples[0], ['<urn:s000>']);
+  assert.deepEqual(pushed.at(-1)!.tuples.at(-1), ['<urn:s511>']);
+  assert.equal(chunks.every((chunk) => readPushedValues(chunk)!.variables[0] === 's'), true);
+});
+
+test('join reordering runs local triples and VALUES ahead of adjacent SERVICE clauses', () => {
+  const data = [triple('urn:a', 'urn:p', 'urn:b')];
+  const serviceFirst = unitSeeds(
+    'SELECT * WHERE { SERVICE <urn:ep> { ?s <urn:q> ?r } ?s <urn:p> ?o }',
+    data,
+  );
+  assert.equal(serviceFirst.length, 1);
+  assert.deepEqual(serviceFirst[0]!.seeds[0]!.variables, ['s']);
+  assert.deepEqual(serviceFirst[0]!.seeds[0]!.rows, [[iri('urn:a')]]);
+
+  const valuesAfter = unitSeeds(
+    'SELECT * WHERE { SERVICE <urn:ep> { ?s <urn:q> ?r } VALUES ?s { <urn:x> } }',
+  );
+  assert.equal(valuesAfter.length, 1);
+  assert.deepEqual(valuesAfter[0]!.seeds[0]!.rows, [[iri('urn:x')]]);
+
+  // Order-sensitive operators stay barriers: a SERVICE never moves across them.
+  assert.deepEqual(
+    unitSeeds(
+      'SELECT * WHERE { SERVICE <urn:ep> { ?s <urn:q> ?r } BIND(?r AS ?label) ?s <urn:p> ?o }',
+      data,
+    ),
+    [],
+  );
+  assert.deepEqual(
+    unitSeeds(
+      'SELECT * WHERE { SERVICE <urn:ep> { ?s <urn:q> ?r } OPTIONAL { ?s <urn:p> ?o } }',
+      data,
+    ),
+    [],
+  );
+
+  // Adjacent service clauses keep their relative order after the local triple.
+  const pair = unitSeeds(
+    'SELECT * WHERE { SERVICE <urn:ep1> { ?s <urn:q> ?r } SERVICE <urn:ep2> { ?s <urn:z> ?w } ?s <urn:p> ?o }',
+    data,
+  );
+  assert.equal(pair.length, 2);
+  assert.deepEqual(pair.map((call) => call.key), ['service-1', 'service-2']);
+  assert.deepEqual(pair[0]!.seeds[0]!.rows, [[iri('urn:a')]]);
+});
+
 test('certainty excludes OPTIONAL, BIND and MINUS bindings and skips empty or blank-node seeds', () => {
   const mixed = unitSeeds(
     [
@@ -231,11 +293,19 @@ test('certainty excludes OPTIONAL, BIND and MINUS bindings and skips empty or bl
     [],
   );
 
-  // More than SERVICE_PUSHDOWN_MAX_ROWS distinct tuples disables the pushdown.
+  // More than SERVICE_PUSHDOWN_MAX_ROWS tuples stay pushable as several chunks;
+  // only a set above SERVICE_PUSHDOWN_MAX_SEED_ROWS disables the pushdown.
   const many = Array.from({ length: SERVICE_PUSHDOWN_MAX_ROWS + 1 }, (_, index) =>
     triple(`urn:s${String(index).padStart(3, '0')}`, 'urn:p', 'urn:o'),
   );
-  assert.deepEqual(unitSeeds('SELECT * WHERE { ?s <urn:p> ?o . SERVICE <urn:ep> { ?s <urn:q> ?r } }', many), []);
+  const chunked = unitSeeds('SELECT * WHERE { ?s <urn:p> ?o . SERVICE <urn:ep> { ?s <urn:q> ?r } }', many);
+  assert.equal(chunked.length, 1);
+  assert.deepEqual(chunked[0]!.seeds[0]!.variables, ['s']);
+  assert.equal(chunked[0]!.seeds[0]!.rows.length, SERVICE_PUSHDOWN_MAX_ROWS + 1);
+  const tooMany = Array.from({ length: SERVICE_PUSHDOWN_MAX_SEED_ROWS + 1 }, (_, index) =>
+    triple(`urn:s${String(index).padStart(3, '0')}`, 'urn:p', 'urn:o'),
+  );
+  assert.deepEqual(unitSeeds('SELECT * WHERE { ?s <urn:p> ?o . SERVICE <urn:ep> { ?s <urn:q> ?r } }', tooMany), []);
 });
 
 test('collectQueryServiceSeeds merges repeated service evaluations across named graphs', () => {
@@ -283,8 +353,8 @@ test('collectQueryServiceSeeds merges repeated service evaluations across named 
   );
   assert.deepEqual(mismatchSeeds, []);
 
-  // Union across evaluations exceeding the tuple cap disables pushdown.
-  const rowsPerGraph = SERVICE_PUSHDOWN_MAX_ROWS / 2 + 1;
+  // Union across evaluations exceeding the seed cap disables pushdown.
+  const rowsPerGraph = SERVICE_PUSHDOWN_MAX_SEED_ROWS / 2 + 1;
   const half = (prefix: string): string =>
     Array.from({ length: rowsPerGraph }, (_, index) =>
       `<urn:${prefix}${String(index).padStart(3, '0')}> <urn:p> <urn:x> .`,
@@ -356,13 +426,25 @@ test('variable SERVICE endpoints are seeded per bound endpoint IRI', () => {
     [],
   );
 
-  // Per-endpoint tuple cap: only the endpoint over the cap loses its seed.
+  // Per-endpoint seed cap: a bucket above SERVICE_PUSHDOWN_MAX_ROWS still
+  // chunks, and only a bucket above SERVICE_PUSHDOWN_MAX_SEED_ROWS loses its seed.
   const many = Array.from({ length: SERVICE_PUSHDOWN_MAX_ROWS + 1 }, (_, index) =>
+    triple(`urn:s${String(index).padStart(3, '0')}`, 'urn:endpoint', 'urn:ep1'),
+  );
+  const chunked = unitSeeds(
+    'SELECT * WHERE { ?s <urn:endpoint> ?ep . SERVICE ?ep { ?s <urn:q> ?r } }',
+    [...many, triple('urn:other', 'urn:endpoint', 'urn:ep2')],
+  );
+  assert.equal(chunked.length, 2);
+  const chunkedByEndpoint = new Map(chunked.map((call) => [call.endpointIri, call.seeds[0]!]));
+  assert.equal(chunkedByEndpoint.get('urn:ep1')!.rows.length, SERVICE_PUSHDOWN_MAX_ROWS + 1);
+  assert.deepEqual(chunkedByEndpoint.get('urn:ep2')!.rows, [[iri('urn:other')]]);
+  const tooMany = Array.from({ length: SERVICE_PUSHDOWN_MAX_SEED_ROWS + 1 }, (_, index) =>
     triple(`urn:s${String(index).padStart(3, '0')}`, 'urn:endpoint', 'urn:ep1'),
   );
   const capped = unitSeeds(
     'SELECT * WHERE { ?s <urn:endpoint> ?ep . SERVICE ?ep { ?s <urn:q> ?r } }',
-    [...many, triple('urn:other', 'urn:endpoint', 'urn:ep2')],
+    [...tooMany, triple('urn:other', 'urn:endpoint', 'urn:ep2')],
   );
   assert.equal(capped.length, 1);
   assert.equal(capped[0]!.endpointIri, 'urn:ep2');
@@ -492,7 +574,10 @@ function remoteRow(values: Readonly<Record<string, RdfTerm>>): RemoteRow {
   return { terms: values, json };
 }
 
-async function startRemote(rows: readonly RemoteRow[]): Promise<RemoteServer> {
+async function startRemote(
+  rows: readonly RemoteRow[],
+  etagFor: (index: number) => string = () => '"pushdown-1"',
+): Promise<RemoteServer> {
   const requests: RemoteRequest[] = [];
   const servedRows: { count: number }[] = [];
   const server: Server = createServer((request: IncomingMessage, response) => {
@@ -514,7 +599,7 @@ async function startRemote(rows: readonly RemoteRow[]): Promise<RemoteServer> {
           );
       servedRows.push({ count: filtered.length });
       const vars = [...new Set(filtered.flatMap((row) => Object.keys(row.terms)))].sort();
-      response.setHeader('etag', '"pushdown-1"');
+      response.setHeader('etag', etagFor(requests.length - 1));
       response.writeHead(200, { 'content-type': 'application/sparql-results+json' });
       response.end(
         JSON.stringify({
@@ -631,10 +716,11 @@ test('SERVICE binding pushdown filters remote rows with identical query results'
     assert.equal(remote.servedRows[0]!.count, 3);
     const pushedRows = (pushed.json!.results as Record<string, unknown>).rows as unknown[];
 
-    // Same join with the remote clause first: no left-hand seeds exist, so no pushdown.
+    // Same join with the remote clause first behind a FILTER barrier: no seed is pushed.
     const unscopedQuery = [
       'SELECT ?s ?rn ?n WHERE {',
       `  SERVICE <${remote.url}/sparql> { ?s <urn:remoteName> ?rn }`,
+      '  FILTER(BOUND(?s))',
       '  ?s <urn:name> ?n .',
       '}',
     ].join('\n');
@@ -727,7 +813,7 @@ test('SERVICE pushdown keeps remote admission under maxPathNodes on large remote
 
     const unscoped = await sparql(
       ts,
-      `SELECT ?s ?rn WHERE { SERVICE <${remote.url}/sparql> { ?s <urn:remoteName> ?rn } ?s <urn:name> ?n }`,
+      `SELECT ?s ?rn WHERE { SERVICE <${remote.url}/sparql> { ?s <urn:remoteName> ?rn } FILTER(BOUND(?s)) ?s <urn:name> ?n }`,
     );
     assert.equal(unscoped.status, 422);
     assert.equal(unscoped.json!.code, 'SPARQL_POISON_GRAPH');
@@ -831,5 +917,220 @@ test('variable SERVICE endpoints discovered from remote data fall back to unscop
     await ts.close();
     await remoteOne.close();
     await remoteTwo.close();
+  }
+});
+
+function literal(value: string): RdfTerm {
+  return { kind: 'literal', value, datatype: null, language: null };
+}
+
+test('chunked SERVICE pushdown filters seeds above one chunk and records every chunk anchor', async () => {
+  const subjects = Array.from({ length: SERVICE_PUSHDOWN_MAX_ROWS + 6 }, (_, index) =>
+    `urn:cs${String(index).padStart(3, '0')}`,
+  );
+  const remoteRows: RemoteRow[] = [
+    remoteRow({ s: iri(subjects[3]!), rn: literal('Chunk three') }),
+    remoteRow({ s: iri(subjects[66]!), rn: literal('Chunk forty') }),
+  ];
+  for (let index = 0; index < 98; index += 1) {
+    remoteRows.push(remoteRow({ s: iri(`urn:other${String(index).padStart(3, '0')}`), rn: literal(`Other ${index}`) }));
+  }
+  const remote = await startRemote(remoteRows, (index) => `"chunk-${index}"`);
+  const ts = await start({ allow: [`${remote.url}/sparql`], timeoutMs: 2000, quotaPerMinute: 10, maxPathNodes: 128 });
+  try {
+    const loaded = await call(ts.base, 'POST', '/jobs', {
+      kind: 'ONTOLOGY_LOAD',
+      ruleSetId: 'rs-p',
+      encodingTag: 'nt',
+      content: subjects.map((subject, index) => `<${subject}> <urn:name> "name-${index}" .`).join('\n'),
+    });
+    assert.equal(loaded.status, 202, JSON.stringify(loaded.json));
+    const pushed = await sparql(
+      ts,
+      `SELECT ?s ?rn WHERE { ?s <urn:name> ?n . SERVICE <${remote.url}/sparql> { ?s <urn:remoteName> ?rn } }`,
+    );
+    assert.equal(pushed.status, 200, JSON.stringify(pushed.json));
+    const pushedRows = ((pushed.json!.results as Record<string, unknown>).rows as Record<string, unknown>[])
+      .map((row) => [row['?s'], row['?rn']])
+      .sort((left, right) => String(left[0]).localeCompare(String(right[0])));
+    assert.deepEqual(pushedRows, [
+      ['<urn:cs003>', 'Chunk three'],
+      ['<urn:cs066>', 'Chunk forty'],
+    ]);
+
+    // 70 distinct seeds split into a full 64-row chunk and a 6-row remainder.
+    assert.equal(remote.requests.length, 2);
+    const first = readPushedValues(remote.requests[0]!.body)!;
+    const second = readPushedValues(remote.requests[1]!.body)!;
+    assert.equal(first.tuples.length, SERVICE_PUSHDOWN_MAX_ROWS);
+    assert.deepEqual(first.tuples[0], ['<urn:cs000>']);
+    assert.deepEqual(first.tuples.at(-1), ['<urn:cs063>']);
+    assert.equal(second.tuples.length, 6);
+    assert.deepEqual(second.tuples[0], ['<urn:cs064>']);
+    assert.deepEqual(second.tuples.at(-1), ['<urn:cs069>']);
+    assert.deepEqual(remote.servedRows.map((entry) => entry.count), [1, 1]);
+
+    // Every chunk keeps its own snapshot anchor instead of hiding the second fetch.
+    const anchors = (pushed.json!.results as Record<string, unknown>).anchors as Record<string, unknown>[];
+    assert.equal(anchors.length, 2);
+    assert.deepEqual(anchors.map((anchor) => anchor.fetchLsn), [1, 2]);
+    assert.deepEqual(anchors.map((anchor) => anchor.etag), ['"chunk-0"', '"chunk-1"']);
+    assert.notEqual(anchors[0]!.bodyDigest, anchors[1]!.bodyDigest);
+
+    // Ablation: a FILTER barrier keeps the SERVICE first, so no seed is pushed
+    // and the remote returns every row while the local join result is identical.
+    const baseline = await sparql(
+      ts,
+      [
+        'SELECT ?s ?rn WHERE {',
+        `  SERVICE <${remote.url}/sparql> { ?s <urn:remoteName> ?rn }`,
+        '  FILTER(BOUND(?s))',
+        '  ?s <urn:name> ?n',
+        '}',
+      ].join('\n'),
+    );
+    assert.equal(baseline.status, 200, JSON.stringify(baseline.json));
+    const baselineRows = ((baseline.json!.results as Record<string, unknown>).rows as Record<string, unknown>[])
+      .map((row) => [row['?s'], row['?rn']])
+      .sort((left, right) => String(left[0]).localeCompare(String(right[0])));
+    assert.deepEqual(baselineRows, pushedRows);
+    assert.equal(remote.requests.length, 3);
+    assert.equal(readPushedValues(remote.requests[2]!.body), null);
+    assert.equal(remote.servedRows[2]!.count, 100);
+  } finally {
+    await ts.close();
+    await remote.close();
+  }
+});
+
+test('SERVICE clauses ahead of local triples are reordered into pushed slices with identical results', async () => {
+  const remote = await startRemote(REMOTE_ROWS);
+  const ts = await start({ allow: [`${remote.url}/sparql`], timeoutMs: 2000, quotaPerMinute: 50 });
+  try {
+    await loadLocal(ts);
+    const reordered = await sparql(
+      ts,
+      [
+        'SELECT ?s ?rn ?n WHERE {',
+        `  SERVICE <${remote.url}/sparql> { ?s <urn:remoteName> ?rn }`,
+        '  ?s <urn:name> ?n',
+        '}',
+      ].join('\n'),
+    );
+    assert.equal(reordered.status, 200, JSON.stringify(reordered.json));
+    assert.deepEqual(readPushedValues(remote.requests[0]!.body)?.tuples, [
+      ['<urn:alice>'],
+      ['<urn:bob>'],
+      ['<urn:carol>'],
+    ]);
+    assert.equal(remote.servedRows[0]!.count, 3);
+
+    // Same query with the SERVICE already last: identical result rows.
+    const explicit = await sparql(
+      ts,
+      [
+        'SELECT ?s ?rn ?n WHERE {',
+        '  ?s <urn:name> ?n',
+        `  SERVICE <${remote.url}/sparql> { ?s <urn:remoteName> ?rn }`,
+        '}',
+      ].join('\n'),
+    );
+    assert.equal(explicit.status, 200, JSON.stringify(explicit.json));
+    assert.deepEqual(
+      (reordered.json!.results as Record<string, unknown>).rows,
+      (explicit.json!.results as Record<string, unknown>).rows,
+    );
+
+    // BIND is not commutative: the SERVICE stays unscoped instead of moving past it.
+    const bindBarrier = await sparql(
+      ts,
+      [
+        'SELECT ?s ?rn WHERE {',
+        `  SERVICE <${remote.url}/sparql> { ?s <urn:remoteName> ?rn }`,
+        '  BIND(?rn AS ?label)',
+        '  ?s <urn:name> ?n',
+        '}',
+      ].join('\n'),
+    );
+    assert.equal(bindBarrier.status, 200, JSON.stringify(bindBarrier.json));
+    assert.equal(readPushedValues(remote.requests[2]!.body), null);
+    assert.equal(remote.servedRows[2]!.count, 4);
+    const bindRows = (bindBarrier.json!.results as Record<string, unknown>).rows as Record<string, unknown>[];
+    assert.equal(bindRows.length, 4);
+  } finally {
+    await ts.close();
+    await remote.close();
+  }
+});
+
+test('chunked SERVICE pushdown fails closed when the quota cannot admit every chunk', async () => {
+  const subjects = Array.from({ length: SERVICE_PUSHDOWN_MAX_ROWS + 2 }, (_, index) =>
+    `urn:qs${String(index).padStart(3, '0')}`,
+  );
+  const remoteRows = subjects.map((subject) => remoteRow({ s: iri(subject), rn: literal('Quota row') }));
+  const remote = await startRemote(remoteRows);
+  const ts = await start({ allow: [`${remote.url}/sparql`], timeoutMs: 2000, quotaPerMinute: 1 });
+  try {
+    const loaded = await call(ts.base, 'POST', '/jobs', {
+      kind: 'ONTOLOGY_LOAD',
+      ruleSetId: 'rs-p',
+      encodingTag: 'nt',
+      content: subjects.map((subject) => `<${subject}> <urn:name> "q" .`).join('\n'),
+    });
+    assert.equal(loaded.status, 202, JSON.stringify(loaded.json));
+    const result = await sparql(
+      ts,
+      `SELECT ?s ?rn WHERE { ?s <urn:name> ?n . SERVICE <${remote.url}/sparql> { ?s <urn:remoteName> ?rn } }`,
+    );
+    assert.equal(result.status, 429, JSON.stringify(result.json));
+    assert.equal(result.json!.code, 'SERVICE_QUOTA_EXCEEDED');
+    assert.equal((result.json!.context as Record<string, unknown>).quotaPerMinute, 1);
+    // The second chunk is rejected by the local quota before any HTTP request.
+    assert.equal(remote.requests.length, 1);
+  } finally {
+    await ts.close();
+    await remote.close();
+  }
+});
+
+test('variable SERVICE endpoints chunk each endpoint bucket independently', async () => {
+  const subjects = Array.from({ length: SERVICE_PUSHDOWN_MAX_ROWS + 3 }, (_, index) =>
+    `urn:vs${String(index).padStart(3, '0')}`,
+  );
+  const remoteRows: RemoteRow[] = subjects.map((subject) =>
+    remoteRow({ s: iri(subject), rn: literal('Variable chunk') }),
+  );
+  remoteRows.push(remoteRow({ s: iri('urn:outside'), rn: literal('Outside') }));
+  const remote = await startRemote(remoteRows);
+  const endpoint = `${remote.url}/sparql`;
+  const ts = await start({ allow: [endpoint], timeoutMs: 2000, quotaPerMinute: 10 });
+  try {
+    const loaded = await call(ts.base, 'POST', '/jobs', {
+      kind: 'ONTOLOGY_LOAD',
+      ruleSetId: 'rs-p',
+      encodingTag: 'nt',
+      content: subjects.map((subject) => `<${subject}> <urn:endpoint> <${endpoint}> .`).join('\n'),
+    });
+    assert.equal(loaded.status, 202, JSON.stringify(loaded.json));
+    const result = await sparql(
+      ts,
+      'SELECT ?s ?rn WHERE { ?s <urn:endpoint> ?ep . SERVICE ?ep { ?s <urn:remoteName> ?rn } }',
+    );
+    assert.equal(result.status, 200, JSON.stringify(result.json));
+    const rows = (result.json!.results as Record<string, unknown>).rows as Record<string, unknown>[];
+    assert.equal(rows.length, subjects.length);
+    assert.equal(remote.requests.length, 2);
+    assert.deepEqual(remote.requests.map((request) => readPushedValues(request.body)!.tuples.length), [
+      SERVICE_PUSHDOWN_MAX_ROWS,
+      3,
+    ]);
+    assert.deepEqual(remote.servedRows.map((entry) => entry.count), [
+      SERVICE_PUSHDOWN_MAX_ROWS,
+      3,
+    ]);
+    assert.equal((((result.json!.results as Record<string, unknown>).anchors as unknown[]).length), 2);
+  } finally {
+    await ts.close();
+    await remote.close();
   }
 });

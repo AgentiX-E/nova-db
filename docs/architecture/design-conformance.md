@@ -4324,6 +4324,61 @@ document faces over committed ontology records, with an `ontology` startup block
   remain future work; OWL-Direct/OWL-RDF-Based/RIF entailment and the 30 outside-profile query
   cases are still unimplemented.
 
+## D-N6w corrections (chunked SERVICE pushdown, join reordering and ablation)
+
+- **Gap.** D-N6s pushed left-hand bindings into constant and variable `SERVICE` requests
+  only when the seed set fit in one `VALUES` clause (64 distinct tuples); larger sets dropped
+  pushdown entirely, and a `SERVICE` clause written before its local join partner saw only
+  the empty binding, so no seed was produced. Federated engines such as FedX bind-join
+  multiple source batches and reorder joins to feed bindings into remote calls.
+- **Implementation.** `packages/node/src/ontology/algebra/sparql.ts` adds
+  `SERVICE_PUSHDOWN_MAX_CHUNKS` (8) and `SERVICE_PUSHDOWN_MAX_SEED_ROWS` (512) and
+  `applyServiceSeedChunks`, which splits a seed into disjoint `VALUES` chunks of at most
+  `SERVICE_PUSHDOWN_MAX_ROWS` (64) tuples. `computeServiceSeed` and
+  `collectQueryServiceSeeds` now cap at 512 tuples instead of 64 so chunkable seeds are
+  retained. `evaluateGroup` applies `reorderServiceJoins`: inside each contiguous
+  commutative join segment (`triple`, `values`, `service`), local triples and `VALUES` run
+  before the segment's `SERVICE` clauses while preserving relative order inside each group;
+  `filter`, `bind`, `optional`, `minus`, `union`, `graph`, groups and subqueries terminate a
+  segment and are never crossed. `SparqlRemoteSlice` gains optional `chunkAnchors`, and the
+  evaluator records every chunk anchor in `anchors[]`. `packages/node/src/service/federation.ts`
+  expands each logical slice into fetch parts (`addServiceFetchParts`), batches them through
+  the existing allowlist/quota/timeout/`maxPathNodes` client, and merges chunk slices with
+  `mergeServiceChunkSlices`: any failed chunk fails the slice, bindings concatenate, the
+  anchor composes every chunk digest (`W/"chunked-<hex>"` when chunk `ETag`s differ), and the
+  individual anchors stay in `chunkAnchors`.
+- **Correctness.** Within a commutative segment, multi-set join is associative and
+  commutative, so reordering triples/`VALUES` before `SERVICE` preserves the result multiset;
+  order-sensitive operators stay barriers (verified by `BIND` and `OPTIONAL` unit tests and a
+  real-HTTP `BIND` barrier). Chunk tuples are disjoint and every pushed variable is bound by
+  every remote solution, so each remote solution matches at most one chunk and concatenation
+  cannot duplicate or drop a row; a chunk over quota fails closed with
+  `SERVICE_QUOTA_EXCEEDED` before its HTTP request, and merged slices surface every chunk
+  anchor instead of hiding extra fetches. `FILTER` barriers provide an unscoped ablation
+  baseline with identical join rows.
+- **Tests and gate evidence.** `packages/node/test/service-pushdown.test.ts` grows from 13
+  to 19 real tests: chunk splitting exactness and the 512-tuple cap, seed retention above 64
+  tuples, join reordering over triples and `VALUES` with `BIND`/`OPTIONAL` barriers and
+  preserved service order, a real-HTTP chunked slice (70 seeds -> 64 + 6 tuples, 1 + 1 remote
+  rows served, two anchors with `fetchLsn` 1 and 2, weak merged ETag with differing chunk
+  `ETag`s) with a `FILTER`-barrier baseline (one request, 100 rows served, identical rows),
+  real-HTTP reordering (SERVICE first equals SERVICE last, `BIND` stays unscoped), quota
+  fail-closed across chunks (429 with one HTTP request) and per-endpoint variable chunking.
+  Local `pnpm run verify` exits 0: 991 real tests (990 pass, one `psql` skip, zero fail),
+  142/142 source files at or above 95 percent in all four dimensions (116 at 100 percent;
+  `service/federation.ts` 100/100/100/100, `sparql.ts` 98.68/98.68/100/96.53,
+  `store/query.ts` 98.5/98.5/97.22/99.38, `http/server.ts` 99.54/99.54/100/98.29,
+  `store/engine.ts` 99.94/99.94/100/98.63), lint clean across 313 modules and layout gate 11
+  packages with zero deviations. `pnpm run verify:sparql` readback is unchanged: 68/68
+  positive syntax, 41/41 negative syntax, 299/299 query evaluation, 30 named unsupported,
+  per-regime 36/36, 3/3, 1/1.
+- **Honest remaining.** No cross-query slice cache and no adaptive join-order cost model
+  beyond the local commutativity rule; chunk size and chunk cap are constants rather than
+  configuration; remote endpoints must accept SPARQL 1.1 trailing `VALUES` for pushdown;
+  Graph Store still has no write surface, quad input path or external dataset dereferencing;
+  OWL-Direct/OWL-RDF-Based/RIF entailment and the 30 outside-profile query cases remain
+  unimplemented.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

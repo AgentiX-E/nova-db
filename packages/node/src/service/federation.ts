@@ -1,14 +1,16 @@
-import type { QueryWatermark } from '@agentix-e/novadb-specs';
+import { createHash } from 'node:crypto';
+import type { QueryAnchor, QueryWatermark } from '@agentix-e/novadb-specs';
 import type { Engine } from '../store/engine.ts';
 import type { QueryExecution, QueryExecuteOptions } from '../store/query.ts';
 import {
-  applyServiceSeeds,
+  applyServiceSeedChunks,
   serviceSliceKey,
   type ServiceFederationClient,
   type SparqlDatasetSelection,
   type SparqlRemoteSlice,
   type SparqlResult,
   type SparqlServiceRequest,
+  type SparqlServiceSeed,
 } from '../ontology/index.ts';
 
 export {
@@ -28,6 +30,97 @@ export interface ServiceFederationOptions {
   readonly dataset?: SparqlDatasetSelection;
 }
 
+interface FetchPart {
+  readonly partKey: string;
+  readonly request: SparqlServiceRequest;
+}
+
+function sha256Hex(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+/**
+ * Combine the slices fetched for disjoint seed chunks of one SERVICE slice.
+ * Any failed chunk fails the whole slice. The merged anchor composes every
+ * chunk digest deterministically and keeps the individual anchors in
+ * `chunkAnchors`; a single-chunk slice is returned unchanged.
+ */
+export function mergeServiceChunkSlices(parts: readonly SparqlRemoteSlice[]): SparqlRemoteSlice {
+  if (parts.length === 1) return parts[0]!;
+  const okParts: Extract<SparqlRemoteSlice, { readonly ok: true }>[] = [];
+  for (const part of parts) {
+    if (!part.ok) return part;
+    okParts.push(part);
+  }
+  const anchors = okParts.map((part) => part.anchor);
+  const first = anchors[0]!;
+  const last = anchors.at(-1)!;
+  const digestOf = (values: readonly string[]): string =>
+    `sha256:${sha256Hex(JSON.stringify(values))}`;
+  const fetchSnapshotDigest = digestOf(anchors.map((anchor) => anchor.fetchSnapshotDigest));
+  const sameEtag = anchors.every((anchor) => anchor.etag === first.etag);
+  const anchor: QueryAnchor = {
+    etag: sameEtag ? first.etag : `W/"chunked-${fetchSnapshotDigest.slice('sha256:'.length, 'sha256:'.length + 16)}"`,
+    bodyDigest: digestOf(anchors.map((entry) => entry.bodyDigest)),
+    fetchSnapshotDigest,
+    fetchLsn: last.fetchLsn,
+    localWatermark: first.localWatermark,
+    federated: true,
+    remoteKnowsLocalWatermark: false,
+  };
+  return {
+    ok: true,
+    bindings: okParts.flatMap((part) => part.bindings),
+    anchor,
+    chunkAnchors: anchors,
+  };
+}
+
+/**
+ * Expand one logical SERVICE slice into fetch parts. A seed that fits in one
+ * chunk (or no seed) keeps the slice key as the request key; larger seeds
+ * produce one request per chunk so each response stays admissible under the
+ * remote row cap and the local quota.
+ */
+function addServiceFetchParts(
+  parts: FetchPart[],
+  groups: Map<string, readonly string[]>,
+  request: SparqlServiceRequest,
+  sliceKey: string,
+  seed: SparqlServiceSeed | undefined,
+): void {
+  const queries = applyServiceSeedChunks(request.query, seed);
+  if (queries.length === 1) {
+    parts.push({ partKey: sliceKey, request: { ...request, key: sliceKey, query: queries[0]! } });
+    groups.set(sliceKey, [sliceKey]);
+    return;
+  }
+  const partKeys: string[] = [];
+  for (let index = 0; index < queries.length; index += 1) {
+    const partKey = `${sliceKey}\u0001chunk-${index}`;
+    partKeys.push(partKey);
+    parts.push({ partKey, request: { ...request, key: partKey, query: queries[index]! } });
+  }
+  groups.set(sliceKey, partKeys);
+}
+
+async function fetchServiceGroups(
+  client: ServiceFederationClient,
+  parts: readonly FetchPart[],
+  groups: ReadonlyMap<string, readonly string[]>,
+  remote: Map<string, SparqlRemoteSlice>,
+  localWatermark: QueryWatermark,
+): Promise<void> {
+  const slices = await client.fetchAll(
+    parts.map((part) => part.request),
+    localWatermark,
+  );
+  for (const [sliceKey, partKeys] of groups) {
+    const fetched = partKeys.map((partKey) => slices.get(partKey)!);
+    remote.set(sliceKey, mergeServiceChunkSlices(fetched));
+  }
+}
+
 /**
  * Execute a query request, prefetching frozen SERVICE slices when the request
  * is a validated SPARQL query that references one or more remote endpoints.
@@ -39,6 +132,8 @@ export interface ServiceFederationOptions {
  * clause when the seed pass can prove every remote solution binds the pushed
  * variables; variable endpoints receive per-bound-endpoint seeds computed only from
  * the left solutions that bind that endpoint IRI, falling back to the unscoped pattern.
+ * Seed sets above one chunk are fetched as several disjoint VALUES chunks and
+ * merged into one frozen slice carrying every chunk anchor.
  */
 export async function queryWithServiceFederation(
   engine: Engine,
@@ -64,43 +159,39 @@ export async function queryWithServiceFederation(
   };
   const remote = new Map<string, SparqlRemoteSlice>();
   const seeds = engine.serviceSeeds(body, tenant, datasetOptions);
-  const constant = requests
-    .filter((request) => request.variable === null)
-    .map((request) => {
-      const seed = seeds.get(request.key);
-      return seed === undefined ? request : { ...request, query: applyServiceSeeds(request.query, seed) };
-    });
-  const dynamic = requests.filter((request) => request.variable !== null);
+  const constant = requests.filter((request) => request.variable === null);
   if (constant.length > 0) {
-    for (const [key, slice] of await client.fetchAll(constant, localWatermark)) {
-      remote.set(key, slice);
+    const parts: FetchPart[] = [];
+    const groups = new Map<string, readonly string[]>();
+    for (const request of constant) {
+      addServiceFetchParts(parts, groups, request, request.key, seeds.get(request.key));
     }
+    await fetchServiceGroups(client, parts, groups, remote, localWatermark);
   }
+  const dynamic = requests.filter((request) => request.variable !== null);
   if (dynamic.length > 0) {
     const patterns = new Map<string, SparqlServiceRequest>();
     for (const request of dynamic) patterns.set(request.key, request);
     const fetched = new Set<string>();
     for (let round = 0; round < MAX_SERVICE_DISCOVERY_ROUNDS; round += 1) {
       const bindings = engine.probeServices(body, tenant, remote, datasetOptions);
-      const concrete: SparqlServiceRequest[] = [];
+      const parts: FetchPart[] = [];
+      const groups = new Map<string, readonly string[]>();
       for (const binding of bindings) {
         const pattern = patterns.get(binding.key)!;
         const sliceKey = serviceSliceKey(binding.key, binding.iri);
         if (fetched.has(sliceKey)) continue;
         fetched.add(sliceKey);
-        const seed = seeds.get(sliceKey);
-        concrete.push({
-          ...pattern,
-          key: sliceKey,
-          iri: binding.iri,
-          variable: null,
-          query: seed === undefined ? pattern.query : applyServiceSeeds(pattern.query, seed),
-        });
+        addServiceFetchParts(
+          parts,
+          groups,
+          { ...pattern, key: sliceKey, iri: binding.iri, variable: null },
+          sliceKey,
+          seeds.get(sliceKey),
+        );
       }
-      if (concrete.length === 0) break;
-      for (const [key, slice] of await client.fetchAll(concrete, localWatermark)) {
-        remote.set(key, slice);
-      }
+      if (groups.size === 0) break;
+      await fetchServiceGroups(client, parts, groups, remote, localWatermark);
     }
   }
   return engine.query(body, tenant, {

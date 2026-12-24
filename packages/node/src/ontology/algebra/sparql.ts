@@ -395,11 +395,20 @@ export function serviceSliceKey(requestKey: string, endpointIri: string | null):
 }
 
 /**
- * Upper bound on distinct seed tuples pushed into one SERVICE query.
- * Larger seed sets skip the pushdown instead of truncating, because dropping a
- * tuple could drop a locally reachable remote row.
+ * Upper bound on distinct seed tuples carried by one pushed VALUES chunk.
+ * A larger seed set is split into several requests instead of being truncated.
  */
 export const SERVICE_PUSHDOWN_MAX_ROWS = 64;
+
+/** Upper bound on chunk requests for one SERVICE slice. */
+export const SERVICE_PUSHDOWN_MAX_CHUNKS = 8;
+
+/**
+ * Upper bound on distinct seed tuples pushed for one SERVICE slice. Larger
+ * sets skip the pushdown instead of truncating, because dropping a tuple could
+ * drop a locally reachable remote row.
+ */
+export const SERVICE_PUSHDOWN_MAX_SEED_ROWS = SERVICE_PUSHDOWN_MAX_ROWS * SERVICE_PUSHDOWN_MAX_CHUNKS;
 
 /**
  * Pushdown seed for one SERVICE clause: variables that every remote solution
@@ -426,12 +435,40 @@ export function applyServiceSeeds(query: string, seed: SparqlServiceSeed | undef
   return `${query}\nVALUES (${columns}) { ${rows} }`;
 }
 
+/**
+ * Split one pushdown seed into bounded chunk requests of at most
+ * SERVICE_PUSHDOWN_MAX_ROWS tuples. Chunk tuples are disjoint, so a compliant
+ * remote returns each matching solution in at most one chunk. An absent seed or
+ * an empty seed set returns the unmodified query as a single request.
+ */
+export function applyServiceSeedChunks(
+  query: string,
+  seed: SparqlServiceSeed | undefined,
+): readonly string[] {
+  if (seed === undefined || seed.variables.length === 0 || seed.rows.length === 0) return [query];
+  const chunks: string[] = [];
+  for (let offset = 0; offset < seed.rows.length; offset += SERVICE_PUSHDOWN_MAX_ROWS) {
+    chunks.push(
+      applyServiceSeeds(query, {
+        variables: seed.variables,
+        rows: seed.rows.slice(offset, offset + SERVICE_PUSHDOWN_MAX_ROWS),
+      }),
+    );
+  }
+  return chunks;
+}
+
 /** A frozen remote solution table or a named fetch failure. */
 export type SparqlRemoteSlice =
   | {
       readonly ok: true;
       readonly bindings: readonly ReadonlyMap<string, RdfTerm>[];
       readonly anchor: QueryAnchor;
+      /**
+       * Per-request snapshot anchors when the slice was fetched as several
+       * chunks; the merged anchor is a deterministic composition of them.
+       */
+      readonly chunkAnchors?: readonly QueryAnchor[];
     }
   | {
       readonly ok: false;
@@ -3572,7 +3609,7 @@ function certainPatternVars(group: PatternGroup, out: Set<string>): void {
  * solutions at the join point. Returns null when nothing can be pushed without
  * risking lost rows or unbounded query growth: empty left side, no shared
  * certainly-bound variable, a blank-node term, or more than
- * SERVICE_PUSHDOWN_MAX_ROWS distinct tuples.
+ * SERVICE_PUSHDOWN_MAX_SEED_ROWS distinct tuples (larger sets are chunked).
  */
 function computeServiceSeed(
   scope: PatternGroup,
@@ -3598,16 +3635,54 @@ function computeServiceSeed(
     const key = tuple.map((term) => serializeTerm(term)).join('\u0000');
     if (seen.has(key)) continue;
     seen.add(key);
-    if (rows.length >= SERVICE_PUSHDOWN_MAX_ROWS) return null;
+    if (rows.length >= SERVICE_PUSHDOWN_MAX_SEED_ROWS) return null;
     rows.push(tuple);
   }
   return { variables, rows };
 }
 
+function isCommutativeJoin(element: GroupElement): boolean {
+  return element.kind === 'triple' || element.kind === 'values' || element.kind === 'service';
+}
+
+/**
+ * Within each contiguous commutative-join segment (triples, VALUES and SERVICE
+ * clauses), run triples and VALUES before SERVICE clauses while preserving the
+ * relative order inside each group. Multi-set join is commutative, so results
+ * are unchanged; order-sensitive operators (FILTER, BIND, OPTIONAL, MINUS,
+ * UNION, GRAPH, groups and subqueries) terminate a segment and are never
+ * crossed. This lets pushdown seeds and endpoint probes observe local left-hand
+ * bindings even when the SERVICE clause appears first in the query text.
+ */
+function reorderServiceJoins(elements: readonly GroupElement[]): readonly GroupElement[] {
+  const ordered: GroupElement[] = [];
+  let index = 0;
+  while (index < elements.length) {
+    let end = index;
+    while (end < elements.length && isCommutativeJoin(elements[end]!)) end += 1;
+    if (end === index) {
+      ordered.push(elements[index]!);
+      index += 1;
+      continue;
+    }
+    const segment = elements.slice(index, end);
+    if (segment.some((element) => element.kind === 'service')) {
+      ordered.push(
+        ...segment.filter((element) => element.kind !== 'service'),
+        ...segment.filter((element) => element.kind === 'service'),
+      );
+    } else {
+      ordered.push(...segment);
+    }
+    index = end;
+  }
+  return ordered;
+}
+
 function evaluateGroup(group: PatternGroup, initial: readonly Binding[], ctx: EvalContext): Binding[] {
   let solutions: Binding[] = [...initial];
   const filters: ValueExpr[] = [];
-  for (const element of group.elements) {
+  for (const element of reorderServiceJoins(group.elements)) {
     switch (element.kind) {
       case 'triple':
         solutions = joinTriple(solutions, element.subject, element.path, element.object, ctx);
@@ -3710,8 +3785,10 @@ function evaluateGroup(group: PatternGroup, initial: readonly Binding[], ctx: Ev
           for (const binding of slice.bindings) {
             for (const name of binding.keys()) ctx.federatedVariables.add(name);
           }
-          if (!ctx.anchors.some((anchor) => anchor.fetchSnapshotDigest === slice.anchor.fetchSnapshotDigest)) {
-            ctx.anchors.push(slice.anchor);
+          for (const anchor of slice.chunkAnchors ?? [slice.anchor]) {
+            if (!ctx.anchors.some((existing) => existing.fetchSnapshotDigest === anchor.fetchSnapshotDigest)) {
+              ctx.anchors.push(anchor);
+            }
           }
           solutions = joinSolutionSets(solutions, slice.bindings);
           break;
@@ -3754,8 +3831,10 @@ function evaluateGroup(group: PatternGroup, initial: readonly Binding[], ctx: Ev
           for (const binding of slice.bindings) {
             for (const name of binding.keys()) ctx.federatedVariables.add(name);
           }
-          if (!ctx.anchors.some((anchor) => anchor.fetchSnapshotDigest === slice.anchor.fetchSnapshotDigest)) {
-            ctx.anchors.push(slice.anchor);
+          for (const anchor of slice.chunkAnchors ?? [slice.anchor]) {
+            if (!ctx.anchors.some((existing) => existing.fetchSnapshotDigest === anchor.fetchSnapshotDigest)) {
+              ctx.anchors.push(anchor);
+            }
           }
           joined.push(...joinSolutionSets([solution], slice.bindings));
         }

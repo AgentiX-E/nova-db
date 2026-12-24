@@ -11,7 +11,7 @@ import {
 } from '../ontology/index.ts';
 import {
   FEDERATED_INSTANT_BOUNDARY,
-  SERVICE_PUSHDOWN_MAX_ROWS,
+  SERVICE_PUSHDOWN_MAX_SEED_ROWS,
   collectSparqlServices,
   evaluateSparql,
   serializeTerm,
@@ -1006,8 +1006,8 @@ function seedRowKey(row: readonly RdfTerm[]): string {
  * request key for constant endpoints, request key plus bound endpoint IRI for
  * variable endpoints), the distinct left-hand tuples that can be pushed into the
  * remote request. A slice whose observed variable sets disagree across
- * evaluations, or whose distinct tuple union exceeds SERVICE_PUSHDOWN_MAX_ROWS,
- * is omitted.
+ * evaluations, or whose distinct tuple union exceeds SERVICE_PUSHDOWN_MAX_SEED_ROWS,
+ * is omitted. Larger sets below that cap are split into chunk requests later.
  */
 export function collectQueryServiceSeeds(
   body: unknown,
@@ -1038,7 +1038,7 @@ export function collectQueryServiceSeeds(
       for (const row of seed.rows) {
         const rowKey = seedRowKey(row);
         if (seen.has(rowKey)) continue;
-        if (rows.length >= SERVICE_PUSHDOWN_MAX_ROWS) {
+        if (rows.length >= SERVICE_PUSHDOWN_MAX_SEED_ROWS) {
           collected.set(sliceKey, null);
           return;
         }

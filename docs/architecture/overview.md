@@ -1606,13 +1606,21 @@ the federation client fetches fresh endpoints under the same allowlist, quota, t
 and payload admission and keys each slice by request and bound IRI, and probing repeats
 until a round finds no new endpoint (bounded to eight rounds). `SERVICE` clauses also
 receive left-hand join seeds as a trailing `VALUES` clause on the outbound request (D-N6r,
-D-N6s): a deterministic seed pass evaluates the query with every `SERVICE` as the identity
+D-N6s, D-N6w): a deterministic seed pass evaluates the query with every `SERVICE` as the identity
 join and reports, per clause, the distinct tuples of variables that the inner group always
-binds and that every left-hand solution binds to an IRI or literal, capped at 64 tuples, with
-blank nodes, optional or derived bindings excluded. Constant clauses report one seed; variable
+binds and that every left-hand solution binds to an IRI or literal, capped at 512 tuples, with
+blank nodes, optional or derived bindings excluded. Seed sets above 64 tuples are split into
+disjoint chunks of at most 64 tuples, fetched as separate quota-checked requests and merged
+into one frozen slice whose per-chunk snapshot anchors are all recorded in `anchors[]` and
+composed into the slice anchor; a set above 512 tuples skips pushdown instead of truncating.
+Constant clauses report one seed; variable
 `SERVICE ?var` clauses report one seed per bound endpoint IRI, computed only from the left
 solutions that bind that IRI, and endpoint IRIs discovered only from an earlier remote slice
-fall back to the unscoped pattern. The seeds only filter remote rows the local join would
+fall back to the unscoped pattern. Inside each contiguous commutative join segment (triples,
+`VALUES` and `SERVICE`), local triples and `VALUES` run before adjacent `SERVICE` clauses;
+`FILTER`, `BIND`, `OPTIONAL`, `MINUS`, `UNION`, `GRAPH`, groups and subqueries terminate a
+segment, so multi-set join results are unchanged while pushdown and endpoint probing observe
+local bindings even when the query text puts `SERVICE` first. The seeds only filter remote rows the local join would
 discard, so result multisets are unchanged while remote work and payload shrink. Updates and online or frozen OWL 2 DL reasoning are refused by name rather
 than approximated. The parser also accepts single-, double- and triple-quoted strings with `\u`/`\U` escapes, blank-node labels, `[...]` property lists and `(...)` collections in query patterns and `CONSTRUCT` templates, RDF/XML documents through the built-in `parseRdfXml` parser (`rdf:RDF`/`rdf:Description`/typed node elements, `rdf:about`/`ID`/`nodeID`/`resource`/`datatype`, `xml:base`/`xml:lang` scoping, `rdf:parseType="Resource"`/`"Collection"`, property attributes and named refusal of `rdf:parseType="Literal"`), `GRAPH` patterns and `FROM [NAMED]` dataset clauses evaluated over persisted named graphs, zero-variable `VALUES`, empty `IN`/`NOT IN`, multiple `HAVING` constraints, trailing `VALUES` on `ASK`/`CONSTRUCT`, `CONSTRUCT` `GROUP BY`/`HAVING` modifiers, and projection-alias scope checks. It evaluates `MD5`/`SHA1`/`SHA256`/`SHA384`/`SHA512`, `YEAR`/`MONTH`/`DAY`/`HOURS`/`MINUTES`/`SECONDS`/`TIMEZONE`/`TZ`, `NOW`/`RAND`/`UUID`/`STRUUID`, `IRI`/`URI`, `BNODE`, the XSD `boolean`/`integer`/`decimal`/`double`/`float`/`string` casts and zero-argument `CONCAT()`/`COALESCE()`, while non-cast extension-function calls are refused by name. Against the pinned W3C `rdf-tests` revision `dfc065739624865bf58f1aa608bfdbc8b0850345` (CI job `sparql-conformance`, `pnpm run verify:sparql`) the harness passes 68/68 positive-syntax, 41/41 negative-syntax and 299/299 comparable query-evaluation tests with zero mismatches; 30 query-evaluation tests remain classified unsupported by name (26 declaring only OWL-Direct/OWL-RDF-Based and 4 declaring RIF), while entailment-regime manifests close under the declared supported regime (`RDFS` 36/36, `RDF` 3/3, `D` 1/1). The harness loads `.rdf` data through `parseRdfXml`, parses `.tsv` result tables, and evaluates `qt:serviceData` fixtures as local simulated endpoints for every referenced `SERVICE` request. Turtle/XML absolute IRIs are preserved verbatim, so a prefixed expansion such as `<http://www.example.org>` concatenated with `a` keeps the exact RDF IRI instead of a URL-normalized one.
 
