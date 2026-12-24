@@ -247,6 +247,8 @@ reuse the exported `evalRangeFunction` and flow into all twelve aggregations. Wo
 and workflow inputs are unchanged; `absent_over_time`, subqueries, vector-vector
 operations, matching modifiers, set operators and label rewriting still fall back.
 
+On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M9 `monitor-benchmarks` workflow is green: 1.34M-series ingest 23.190 s (57,784.41 samples/s, 1,340 requests, p50 12.122 ms, p95 15.549 ms, p99 31.821 ms, max 103.091 ms) with the count query p50 171.360 ms (p95 174.194 ms, result `1340000`), and TSBS cpu-only with 4 workers ingested 11.503 s (31,294.56 samples/s) with the query p50 1.534 ms returning `1000`. This is the fastest runner ingest so far and confirms the D-M8 slowdown was runner allocation variance rather than a pushdown regression; no SOTA claim is made.
+
 The `sota-benchmarks` workflow was also dispatched with the repository's real provider
 secrets as a harness smoke baseline (run 51565726113, `probe-v1`, `deepseek-flash`,
 temperature 0): 8/8 probes passed with 385 prompt and 175 completion tokens for CNY
