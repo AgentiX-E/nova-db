@@ -3724,7 +3724,10 @@ document faces over committed ontology records, with an `ontology` startup block
   grouping. Full `pnpm run verify`: 926 real tests (925 pass, one `psql` skip, 0 fail),
   139/139 source files at or above 95 percent in all four dimensions (114 at 100 percent),
   `sparql.ts` 99.76 percent lines/statements, 100 percent functions, 98.14 percent
-  branches, lint clean across 306 modules, layout gate 11/0, docs gate passing.
+  branches, lint clean across 306 modules, layout gate 11/0, docs gate passing. The
+  GitHub-hosted CI run `51582747576` is green: `product-verify`, `docs-gate`,
+  `monitor-remote-write-compliance` and `sparql-conformance` jobs all succeed; `Push on
+  master` run `51582746714` and `monitor-benchmarks` run `51582747501` also succeed.
 - **Honest remaining.** Named graph storage (`FROM`/`GRAPH` evaluation, TriG), the Turtle
   blank-node data model (still refused with `RDF_BLANK_NODE`; 8 query-evaluation
   fixtures and 2 blank-node results are skipped), XSD casts and extension functions, configured `SERVICE` federation,
