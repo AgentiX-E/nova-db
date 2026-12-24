@@ -18,6 +18,8 @@ import {
   serviceSliceKey,
   SPARQL_ALGEBRA_COVERAGE,
   type RdfTerm,
+  type SparqlDataset,
+  type SparqlDatasetSelection,
   type SparqlRemoteSlice,
   type SparqlResult,
   type SparqlServiceRequest,
@@ -120,6 +122,11 @@ export interface QueryExecuteOptions {
    * run a discovery pass pass this only to the final evaluation.
    */
   readonly captureResult?: (result: SparqlResult) => void;
+  /**
+   * Protocol-level dataset selection. When set, the evaluation uses the
+   * selected graph IRIs as its dataset and ignores query FROM clauses.
+   */
+  readonly dataset?: SparqlDatasetSelection;
 }
 
 function unsupported(message: string): never {
@@ -621,6 +628,33 @@ function executeVectorSql(
   return buildResponse(page, ['SCAN', 'VECTOR_SEARCH'], env, manifestId, snapshot, boundary);
 }
 
+function ontologyGraphOf(
+  graphs: ReadonlyMap<string, readonly RdfTriple[]>,
+  iri: string,
+): readonly RdfTriple[] {
+  const graph = graphs.get(iri);
+  if (graph === undefined) {
+    throw new NovaError('E_NOT_FOUND', `named graph ${iri} is not present`, { graph: iri });
+  }
+  return graph;
+}
+
+function resolveDatasetOverride(
+  selection: SparqlDatasetSelection | undefined,
+  graphs: ReadonlyMap<string, readonly RdfTriple[]>,
+): SparqlDataset | undefined {
+  if (selection === undefined) return undefined;
+  const defaultGraph: RdfTriple[] = [];
+  for (const iri of selection.defaultGraphUris) {
+    defaultGraph.push(...ontologyGraphOf(graphs, iri));
+  }
+  const namedGraphs = new Map<string, readonly RdfTriple[]>();
+  for (const iri of selection.namedGraphUris) {
+    namedGraphs.set(iri, ontologyGraphOf(graphs, iri));
+  }
+  return { defaultGraph, namedGraphs };
+}
+
 function executeSparqlQuery(
   body: Record<string, unknown>,
   env: QueryEnvironment,
@@ -665,9 +699,12 @@ function executeSparqlQuery(
   }
   const maxPathSteps = body.maxPathSteps === undefined ? DEFAULT_MAX_PATH_STEPS : (body.maxPathSteps as number);
   const probe = options?.probeEndpoints;
+  const namedGraphs = env.namedGraphsOf(ruleSetId);
+  const dataset = resolveDatasetOverride(options?.dataset, namedGraphs);
   const evaluation = evaluateSparql(text, env.ontologiesOf(ruleSetId), {
     maxPathSteps,
-    namedGraphs: env.namedGraphsOf(ruleSetId),
+    namedGraphs,
+    ...(dataset === undefined ? {} : { dataset }),
     ...(options?.remote === undefined ? {} : { remote: options.remote }),
     ...(probe === undefined
       ? {}
@@ -946,12 +983,14 @@ export function probeQueryServices(
   body: unknown,
   env: QueryEnvironment,
   remote?: ReadonlyMap<string, SparqlRemoteSlice>,
+  options?: QueryExecuteOptions,
 ): readonly ServiceEndpointBinding[] {
   const endpoints: ServiceEndpointBinding[] = [];
   if (!isPlainObject(body) || body.lang !== 'sparql' || typeof body.text !== 'string') {
     return endpoints;
   }
   executeQuery(body, env, {
+    ...options,
     ...(remote === undefined ? {} : { remote }),
     probeEndpoints: endpoints,
   });
@@ -973,10 +1012,12 @@ function seedRowKey(row: readonly RdfTerm[]): string {
 export function collectQueryServiceSeeds(
   body: unknown,
   env: QueryEnvironment,
+  options?: QueryExecuteOptions,
 ): ReadonlyMap<string, SparqlServiceSeed> {
   const collected = new Map<string, SparqlServiceSeed | null>();
   if (!isPlainObject(body) || body.lang !== 'sparql' || typeof body.text !== 'string') return new Map();
   executeQuery(body, env, {
+    ...options,
     seedServices: (key, seed, endpointIri) => {
       const sliceKey = serviceSliceKey(key, endpointIri);
       const previous = collected.get(sliceKey);

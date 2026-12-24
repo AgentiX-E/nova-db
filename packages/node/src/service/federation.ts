@@ -1,10 +1,11 @@
 import type { QueryWatermark } from '@agentix-e/novadb-specs';
 import type { Engine } from '../store/engine.ts';
-import type { QueryExecution } from '../store/query.ts';
+import type { QueryExecution, QueryExecuteOptions } from '../store/query.ts';
 import {
   applyServiceSeeds,
   serviceSliceKey,
   type ServiceFederationClient,
+  type SparqlDatasetSelection,
   type SparqlRemoteSlice,
   type SparqlResult,
   type SparqlServiceRequest,
@@ -19,6 +20,13 @@ export {
 
 /** Upper bound on fixed-point discovery rounds for variable SERVICE endpoints. */
 export const MAX_SERVICE_DISCOVERY_ROUNDS = 8;
+
+/** Options forwarded to every local evaluation pass of a federated query. */
+export interface ServiceFederationOptions {
+  readonly captureResult?: (result: SparqlResult) => void;
+  /** Protocol dataset selection applied to local graph patterns on every pass. */
+  readonly dataset?: SparqlDatasetSelection;
+}
 
 /**
  * Execute a query request, prefetching frozen SERVICE slices when the request
@@ -37,15 +45,17 @@ export async function queryWithServiceFederation(
   client: ServiceFederationClient,
   body: unknown,
   tenant: string,
-  captureResult?: (result: SparqlResult) => void,
+  options?: ServiceFederationOptions,
 ): Promise<QueryExecution> {
+  const captureResult = options?.captureResult;
+  const datasetOptions: QueryExecuteOptions =
+    options?.dataset === undefined ? {} : { dataset: options.dataset };
   const requests = engine.inspectServices(body, tenant);
   if (requests.length === 0) {
-    return engine.query(
-      body,
-      tenant,
-      captureResult === undefined ? undefined : { captureResult },
-    );
+    return engine.query(body, tenant, {
+      ...datasetOptions,
+      ...(captureResult === undefined ? {} : { captureResult }),
+    });
   }
   const localWatermark: QueryWatermark = {
     groupId: '1',
@@ -53,7 +63,7 @@ export async function queryWithServiceFederation(
     publishedWatermark: engine.lsn,
   };
   const remote = new Map<string, SparqlRemoteSlice>();
-  const seeds = engine.serviceSeeds(body, tenant);
+  const seeds = engine.serviceSeeds(body, tenant, datasetOptions);
   const constant = requests
     .filter((request) => request.variable === null)
     .map((request) => {
@@ -71,7 +81,7 @@ export async function queryWithServiceFederation(
     for (const request of dynamic) patterns.set(request.key, request);
     const fetched = new Set<string>();
     for (let round = 0; round < MAX_SERVICE_DISCOVERY_ROUNDS; round += 1) {
-      const bindings = engine.probeServices(body, tenant, remote);
+      const bindings = engine.probeServices(body, tenant, remote, datasetOptions);
       const concrete: SparqlServiceRequest[] = [];
       for (const binding of bindings) {
         const pattern = patterns.get(binding.key)!;
@@ -94,6 +104,7 @@ export async function queryWithServiceFederation(
     }
   }
   return engine.query(body, tenant, {
+    ...datasetOptions,
     remote,
     ...(captureResult === undefined ? {} : { captureResult }),
   });

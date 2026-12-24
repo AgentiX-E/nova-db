@@ -3,13 +3,21 @@ import { NovaError } from '../errors.ts';
 import {
   RDF_NTRIPLES_MEDIA_TYPE,
   RDF_TURTLE_MEDIA_TYPE,
+  SPARQL_RESULTS_CSV_MEDIA_TYPE,
   SPARQL_RESULTS_JSON_MEDIA_TYPE,
   SPARQL_RESULTS_TEXT_TSV_MEDIA_TYPE,
   SPARQL_RESULTS_TSV_MEDIA_TYPE,
+  SPARQL_RESULTS_XML_MEDIA_TYPE,
   formatNTriplesGraph,
+  formatSparqlResultsCsv,
   formatSparqlResultsJson,
   formatSparqlResultsTsv,
+  formatSparqlResultsXml,
+  type RdfBnode,
+  type RdfIri,
+  type RdfLiteral,
   type RdfTriple,
+  type SparqlDatasetSelection,
   type SparqlResult,
   type SparqlResultsFormat,
 } from '../ontology/index.ts';
@@ -56,15 +64,22 @@ interface MatchScore {
 
 const SELECT_CANDIDATES: readonly MediaChoice[] = [
   { mediaType: SPARQL_RESULTS_JSON_MEDIA_TYPE, format: 'json' },
+  { mediaType: SPARQL_RESULTS_XML_MEDIA_TYPE, format: 'xml' },
   { mediaType: SPARQL_RESULTS_TSV_MEDIA_TYPE, format: 'tsv' },
   { mediaType: SPARQL_RESULTS_TEXT_TSV_MEDIA_TYPE, format: 'tsv' },
+  { mediaType: SPARQL_RESULTS_CSV_MEDIA_TYPE, format: 'csv' },
 ];
 const ASK_CANDIDATES: readonly MediaChoice[] = [
   { mediaType: SPARQL_RESULTS_JSON_MEDIA_TYPE, format: 'json' },
+  { mediaType: SPARQL_RESULTS_XML_MEDIA_TYPE, format: 'xml' },
 ];
 const GRAPH_CANDIDATES: readonly MediaChoice[] = [
   { mediaType: RDF_NTRIPLES_MEDIA_TYPE, format: 'ntriples' },
   { mediaType: RDF_TURTLE_MEDIA_TYPE, format: 'turtle' },
+];
+const SERVICE_DESCRIPTION_CANDIDATES: readonly MediaChoice[] = [
+  { mediaType: RDF_TURTLE_MEDIA_TYPE, format: 'turtle' },
+  { mediaType: RDF_NTRIPLES_MEDIA_TYPE, format: 'ntriples' },
 ];
 
 /** Rendered SPARQL protocol response: media type, headers and exact body text. */
@@ -173,8 +188,9 @@ function response(contentType: string, body: string): SparqlProtocolResponse {
 }
 
 /**
- * Negotiate and render a SPARQL query result: SELECT answers JSON or TSV,
- * ASK answers JSON, and CONSTRUCT/DESCRIBE answers N-Triples or Turtle.
+ * Negotiate and render a SPARQL query result: SELECT answers JSON, XML, TSV
+ * or CSV, ASK answers JSON or XML, and CONSTRUCT/DESCRIBE answers N-Triples
+ * or Turtle.
  */
 export function renderSparqlResult(
   result: SparqlResult,
@@ -186,11 +202,22 @@ export function renderSparqlResult(
   }
   if (result.kind === 'ask') {
     const choice = chooseMedia(accept, ASK_CANDIDATES);
-    return response(choice.mediaType, formatSparqlResultsJson(result));
+    const body =
+      choice.format === 'xml'
+        ? formatSparqlResultsXml(result)
+        : formatSparqlResultsJson(result);
+    return response(choice.mediaType, body);
   }
   const choice = chooseMedia(accept, SELECT_CANDIDATES);
-  const format: SparqlResultsFormat = choice.format === 'tsv' ? 'tsv' : 'json';
-  const body = format === 'tsv' ? formatSparqlResultsTsv(result) : formatSparqlResultsJson(result);
+  const format: SparqlResultsFormat = choice.format as SparqlResultsFormat;
+  const body =
+    format === 'xml'
+      ? formatSparqlResultsXml(result)
+      : format === 'tsv'
+        ? formatSparqlResultsTsv(result)
+        : format === 'csv'
+          ? formatSparqlResultsCsv(result)
+          : formatSparqlResultsJson(result);
   return response(choice.mediaType, body);
 }
 
@@ -214,14 +241,6 @@ function rejectSparqlWrite(
   );
 }
 
-function rejectDatasetParameter(name: string): never {
-  throw new NovaError(
-    'E_SEMANTIC_UNSUPPORTED',
-    `SPARQL Protocol dataset parameter ${name} is not supported`,
-    { feature: 'PROTOCOL_DATASET_PARAMS', parameter: name },
-  );
-}
-
 function nonEmptyQuery(text: string, source: string): string {
   if (text.trim().length === 0) {
     throw new NovaError('E_VALIDATION_FAILED', `SPARQL query from ${source} must not be empty`);
@@ -234,6 +253,12 @@ function mediaTypeOf(contentType: string | undefined): string {
   return contentType.split(';')[0]!.trim().toLowerCase();
 }
 
+/** Resolved SPARQL Protocol query: text plus optional protocol dataset selection. */
+export interface ResolvedSparqlQuery {
+  readonly text: string;
+  readonly dataset: SparqlDatasetSelection | null;
+}
+
 /** Inputs needed to resolve a SPARQL Protocol query or update request. */
 export interface SparqlProtocolRequest {
   readonly method: string;
@@ -242,28 +267,70 @@ export interface SparqlProtocolRequest {
   readonly body: unknown;
 }
 
+function datasetValues(name: string, values: readonly string[]): string[] {
+  for (const value of values) {
+    if (!ABSOLUTE_IRI_PATTERN.test(value)) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `SPARQL Protocol parameter ${name} must be an absolute IRI`,
+        { parameter: name },
+      );
+    }
+  }
+  return [...values];
+}
+
+function datasetSelection(
+  defaultGraphs: readonly string[],
+  namedGraphs: readonly string[],
+): SparqlDatasetSelection | null {
+  if (defaultGraphs.length === 0 && namedGraphs.length === 0) return null;
+  return { defaultGraphUris: defaultGraphs, namedGraphUris: namedGraphs };
+}
+
+function formDatasetValues(name: string, raw: unknown): string[] {
+  if (raw === undefined) return [];
+  if (typeof raw === 'string') return [raw];
+  if (Array.isArray(raw) && raw.every((entry) => typeof entry === 'string')) {
+    return raw as string[];
+  }
+  throw new NovaError('E_VALIDATION_FAILED', `form field ${name} must be a string`);
+}
+
 /**
- * Resolve the SPARQL query text of a GET or POST protocol request. Update
- * requests are refused with WRITE_STATEMENT_REJECTED on every channel:
- * application/sparql-update bodies, form update fields and update query
- * parameters. Dataset parameters are refused by name.
+ * Resolve the SPARQL query text and optional dataset selection of a GET or
+ * POST protocol request. Update requests are refused with
+ * WRITE_STATEMENT_REJECTED on every channel: application/sparql-update
+ * bodies, form update fields and update query parameters. Dataset parameters
+ * are accepted on GET, on direct POST via the query string and on form POST
+ * via form fields; they replace the dataset named by FROM clauses.
  */
-export function resolveSparqlQueryRequest(request: SparqlProtocolRequest): string {
+export function resolveSparqlQueryRequest(request: SparqlProtocolRequest): ResolvedSparqlQuery {
   for (const name of request.url.searchParams.keys()) {
     if (!SPARQL_QUERY_PARAMS.has(name)) {
       throw new NovaError('E_VALIDATION_FAILED', `query parameter ${name} is not supported here`);
     }
-    if (DATASET_PARAMS.has(name)) rejectDatasetParameter(name);
   }
   if (request.url.searchParams.has('update')) {
     rejectSparqlWrite('update-parameter', { method: request.method });
   }
+  const urlDefaults = datasetValues(
+    'default-graph-uri',
+    request.url.searchParams.getAll('default-graph-uri'),
+  );
+  const urlNamed = datasetValues(
+    'named-graph-uri',
+    request.url.searchParams.getAll('named-graph-uri'),
+  );
   if (request.method === 'GET') {
     const query = request.url.searchParams.get('query');
     if (query === null) {
       throw new NovaError('E_VALIDATION_FAILED', 'SPARQL Protocol query parameter is required');
     }
-    return nonEmptyQuery(query, 'query parameter');
+    return {
+      text: nonEmptyQuery(query, 'query parameter'),
+      dataset: datasetSelection(urlDefaults, urlNamed),
+    };
   }
   if (request.url.searchParams.has('query')) {
     throw new NovaError('E_VALIDATION_FAILED', 'POST requests must carry the query in the request body');
@@ -273,28 +340,47 @@ export function resolveSparqlQueryRequest(request: SparqlProtocolRequest): strin
     if (!(request.body instanceof Buffer)) {
       throw new NovaError('E_VALIDATION_FAILED', 'SPARQL query body is required');
     }
-    return nonEmptyQuery(request.body.toString('utf8'), 'application/sparql-query body');
+    return {
+      text: nonEmptyQuery(request.body.toString('utf8'), 'application/sparql-query body'),
+      dataset: datasetSelection(urlDefaults, urlNamed),
+    };
   }
   if (mediaType === SPARQL_UPDATE_MEDIA_TYPE) {
     rejectSparqlWrite('update-body', { contentType: mediaType });
   }
   if (mediaType === FORM_MEDIA_TYPE) {
+    if (urlDefaults.length > 0 || urlNamed.length > 0) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        'SPARQL form requests must carry dataset parameters in the form body',
+      );
+    }
     if (!isPlainObject(request.body)) {
       throw new NovaError('E_VALIDATION_FAILED', 'SPARQL form body is required');
     }
     for (const name of Object.keys(request.body)) {
-      if (name === 'query' || name === 'update') continue;
-      if (DATASET_PARAMS.has(name)) rejectDatasetParameter(name);
+      if (name === 'query' || name === 'update' || DATASET_PARAMS.has(name)) continue;
       throw new NovaError('E_VALIDATION_FAILED', `form field ${name} is not supported here`);
     }
     if (Object.prototype.hasOwnProperty.call(request.body, 'update')) {
       rejectSparqlWrite('update-form', {});
     }
+    const formDefaults = datasetValues(
+      'default-graph-uri',
+      formDatasetValues('default-graph-uri', request.body['default-graph-uri']),
+    );
+    const formNamed = datasetValues(
+      'named-graph-uri',
+      formDatasetValues('named-graph-uri', request.body['named-graph-uri']),
+    );
     const query = request.body['query'];
     if (typeof query !== 'string') {
       throw new NovaError('E_VALIDATION_FAILED', 'SPARQL form field query is required');
     }
-    return nonEmptyQuery(query, 'query form field');
+    return {
+      text: nonEmptyQuery(query, 'query form field'),
+      dataset: datasetSelection(formDefaults, formNamed),
+    };
   }
   throw new NovaError(
     'SPARQL_UNSUPPORTED_MEDIA_TYPE',
@@ -339,4 +425,114 @@ export function rejectGraphStoreWrite(method: string): never {
     'Graph Store writes are refused; mutate items through the item API',
     { protocol: 'graph-store', method },
   );
+}
+
+const SD_NAMESPACE = 'http://www.w3.org/ns/sparql-service-description#';
+const RDF_TYPE_IRI = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
+const VOID_TRIPLES_IRI = 'http://rdfs.org/ns/void#triples';
+const FORMATS_NAMESPACE = 'http://www.w3.org/ns/formats/';
+const XSD_INTEGER_IRI = 'http://www.w3.org/2001/XMLSchema#integer';
+const RESULT_FORMAT_NAMES = [
+  'SPARQL_Results_JSON',
+  'SPARQL_Results_XML',
+  'SPARQL_Results_TSV',
+  'SPARQL_Results_CSV',
+  'Turtle',
+  'N-Triples',
+] as const;
+const INPUT_FORMAT_NAMES = ['Turtle', 'TriG', 'RDF_XML', 'N-Triples', 'N-Quads'] as const;
+
+/** Inputs describing a tenant dataset in a SPARQL Service Description document. */
+export interface SparqlServiceDescriptor {
+  readonly endpoint: string;
+  readonly defaultTriples: number;
+  readonly namedGraphs: readonly { readonly iri: string; readonly triples: number }[];
+}
+
+function iriNode(iri: string): RdfIri {
+  return { kind: 'iri', iri };
+}
+
+function bnodeNode(label: string): RdfBnode {
+  return { kind: 'bnode', label };
+}
+
+function countLiteral(value: number): RdfLiteral {
+  return { kind: 'literal', value: String(value), datatype: XSD_INTEGER_IRI, language: null };
+}
+
+/**
+ * Build the sd:Service description graph for one tenant: supported language
+ * and formats, federated query feature, dataset default graph and named graph
+ * triple counts.
+ */
+export function describeSparqlService(descriptor: SparqlServiceDescriptor): readonly RdfTriple[] {
+  const service = bnodeNode('service');
+  const dataset = bnodeNode('dataset');
+  const defaultGraph = bnodeNode('defaultGraph');
+  const triples: RdfTriple[] = [
+    { subject: service, predicate: RDF_TYPE_IRI, object: iriNode(`${SD_NAMESPACE}Service`) },
+    { subject: service, predicate: `${SD_NAMESPACE}endpoint`, object: iriNode(descriptor.endpoint) },
+    {
+      subject: service,
+      predicate: `${SD_NAMESPACE}supportedLanguage`,
+      object: iriNode(`${SD_NAMESPACE}SPARQL11Query`),
+    },
+    {
+      subject: service,
+      predicate: `${SD_NAMESPACE}feature`,
+      object: iriNode(`${SD_NAMESPACE}BasicFederatedQuery`),
+    },
+  ];
+  for (const name of RESULT_FORMAT_NAMES) {
+    triples.push({
+      subject: service,
+      predicate: `${SD_NAMESPACE}resultFormat`,
+      object: iriNode(`${FORMATS_NAMESPACE}${name}`),
+    });
+  }
+  for (const name of INPUT_FORMAT_NAMES) {
+    triples.push({
+      subject: service,
+      predicate: `${SD_NAMESPACE}inputFormat`,
+      object: iriNode(`${FORMATS_NAMESPACE}${name}`),
+    });
+  }
+  triples.push(
+    { subject: service, predicate: `${SD_NAMESPACE}defaultDataset`, object: dataset },
+    { subject: dataset, predicate: RDF_TYPE_IRI, object: iriNode(`${SD_NAMESPACE}Dataset`) },
+    { subject: dataset, predicate: `${SD_NAMESPACE}defaultGraph`, object: defaultGraph },
+    { subject: defaultGraph, predicate: RDF_TYPE_IRI, object: iriNode(`${SD_NAMESPACE}Graph`) },
+    {
+      subject: defaultGraph,
+      predicate: VOID_TRIPLES_IRI,
+      object: countLiteral(descriptor.defaultTriples),
+    },
+  );
+  descriptor.namedGraphs.forEach((graph, index) => {
+    const namedGraph = bnodeNode(`namedGraph${index}`);
+    const graphNode = bnodeNode(`graph${index}`);
+    triples.push(
+      { subject: dataset, predicate: `${SD_NAMESPACE}namedGraph`, object: namedGraph },
+      {
+        subject: namedGraph,
+        predicate: RDF_TYPE_IRI,
+        object: iriNode(`${SD_NAMESPACE}NamedGraph`),
+      },
+      { subject: namedGraph, predicate: `${SD_NAMESPACE}name`, object: iriNode(graph.iri) },
+      { subject: namedGraph, predicate: `${SD_NAMESPACE}graph`, object: graphNode },
+      { subject: graphNode, predicate: RDF_TYPE_IRI, object: iriNode(`${SD_NAMESPACE}Graph`) },
+      { subject: graphNode, predicate: VOID_TRIPLES_IRI, object: countLiteral(graph.triples) },
+    );
+  });
+  return triples;
+}
+
+/** Negotiate and render a Service Description graph as Turtle or N-Triples. */
+export function renderSparqlServiceDescription(
+  descriptor: SparqlServiceDescriptor,
+  accept: string | undefined,
+): SparqlProtocolResponse {
+  const choice = chooseMedia(accept, SERVICE_DESCRIPTION_CANDIDATES);
+  return response(choice.mediaType, formatNTriplesGraph(describeSparqlService(descriptor)));
 }

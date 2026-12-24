@@ -527,6 +527,23 @@ export interface SparqlOptions {
   ) => void;
   /** Receives the term-level result of the evaluation that produced this return value. */
   readonly captureResult?: (result: SparqlResult) => void;
+  /**
+   * Resolved dataset override. When set, the evaluation ignores FROM and
+   * FROM NAMED clauses and uses these graphs as the query dataset.
+   */
+  readonly dataset?: SparqlDataset;
+}
+
+/** Protocol-level dataset selection: graph IRIs that replace query FROM clauses. */
+export interface SparqlDatasetSelection {
+  readonly defaultGraphUris: readonly string[];
+  readonly namedGraphUris: readonly string[];
+}
+
+/** Resolved dataset override: graphs used regardless of query FROM clauses. */
+export interface SparqlDataset {
+  readonly defaultGraph: readonly RdfTriple[];
+  readonly namedGraphs: ReadonlyMap<string, readonly RdfTriple[]>;
 }
 
 /** Evaluation result: projected rows plus the operators actually exercised. */
@@ -561,6 +578,14 @@ export type SparqlResult = SparqlSelectResult | SparqlAskResult | SparqlGraphRes
 
 function sparqlParseError(expected: string, got: string): never {
   throw new NovaError('SPARQL_PARSE_ERROR', `expected ${expected} but found ${got}`, { expected, got });
+}
+
+function resolveOverrideDataset(
+  dataset: SparqlDataset,
+): { readonly defaultGraph: GraphIndex; readonly namedGraphs: Map<string, GraphIndex> } {
+  const named = new Map<string, GraphIndex>();
+  for (const [iri, triples] of dataset.namedGraphs) named.set(iri, buildGraph(triples));
+  return { defaultGraph: buildGraph(dataset.defaultGraph), namedGraphs: named };
 }
 
 function resolveDataset(
@@ -4369,17 +4394,20 @@ export function evaluateSparql(
   options: SparqlOptions,
 ): SparqlEvaluation {
   const parsed = parseQuery(text);
-  const dataset = resolveDataset(
-    parsed.parsed.kind === 'ask'
-      ? parsed.parsed.dataset
-      : parsed.parsed.kind === 'construct'
-        ? parsed.parsed.query.dataset
-        : parsed.parsed.kind === 'describe'
-          ? parsed.parsed.query.dataset
-          : parsed.parsed.query.dataset,
-    triples,
-    options.namedGraphs,
-  );
+  const dataset =
+    options.dataset !== undefined
+      ? resolveOverrideDataset(options.dataset)
+      : resolveDataset(
+          parsed.parsed.kind === 'ask'
+            ? parsed.parsed.dataset
+            : parsed.parsed.kind === 'construct'
+              ? parsed.parsed.query.dataset
+              : parsed.parsed.kind === 'describe'
+                ? parsed.parsed.query.dataset
+                : parsed.parsed.query.dataset,
+          triples,
+          options.namedGraphs,
+        );
   const ctx: EvalContext = {
     graph: dataset.defaultGraph,
     namedGraphs: dataset.namedGraphs,

@@ -10,12 +10,16 @@ import { NovaError } from '../src/errors.ts';
 import {
   RDF_NTRIPLES_MEDIA_TYPE,
   RDF_TURTLE_MEDIA_TYPE,
+  SPARQL_RESULTS_CSV_MEDIA_TYPE,
   SPARQL_RESULTS_JSON_MEDIA_TYPE,
   SPARQL_RESULTS_TEXT_TSV_MEDIA_TYPE,
   SPARQL_RESULTS_TSV_MEDIA_TYPE,
+  SPARQL_RESULTS_XML_MEDIA_TYPE,
   formatNTriplesGraph,
+  formatSparqlResultsCsv,
   formatSparqlResultsJson,
   formatSparqlResultsTsv,
+  formatSparqlResultsXml,
   type RdfTerm,
   type RdfTriple,
   type SparqlAskResult,
@@ -24,10 +28,12 @@ import {
 import {
   SPARQL_PROTOCOL_ROUTE,
   SPARQL_PROTOCOL_ROUTE_HEADER,
+  describeSparqlService,
   isSparqlProtocolPath,
   rejectGraphStoreWrite,
   renderGraphStoreGraph,
   renderSparqlResult,
+  renderSparqlServiceDescription,
   resolveGraphStoreTarget,
   resolveSparqlQueryRequest,
 } from '../src/http/sparql-protocol.ts';
@@ -131,6 +137,90 @@ test('formatSparqlResultsTsv writes headers, escapes literals and leaves unbound
   assert.equal(formatSparqlResultsTsv(result), expected);
 });
 
+test('formatSparqlResultsXml renders SELECT and ASK with XML escaping', () => {
+  const select: SparqlSelectResult = {
+    kind: 'select',
+    variables: ['s', 'o', 'n', 'typed', 'missing'],
+    rows: [
+      [
+        iri('urn:a?x=1&y=2'),
+        literal('a < b & c > d "q" \r\n\t\u0008'),
+        literal('hola', { language: 'es' }),
+        literal('30', { datatype: xsd('integer') }),
+        undefined,
+      ],
+      [{ kind: 'bnode', label: 'b1' }, literal('plain'), undefined, undefined, undefined],
+    ],
+  };
+  const xml = formatSparqlResultsXml(select);
+  assert.ok(
+    xml.startsWith(
+      '<?xml version="1.0"?>\n<sparql xmlns="http://www.w3.org/2005/sparql-results#">\n  <head>\n',
+    ),
+  );
+  assert.ok(xml.includes('    <variable name="s"/>\n'));
+  assert.ok(xml.includes('    <variable name="missing"/>\n'));
+  assert.ok(xml.includes('      <binding name="s"><uri>urn:a?x=1&amp;y=2</uri></binding>'));
+  assert.ok(
+    xml.includes(
+      '      <binding name="o"><literal>a &lt; b &amp; c &gt; d "q" &#13;\n\t&#8;</literal></binding>',
+    ),
+  );
+  assert.ok(xml.includes('      <binding name="n"><literal xml:lang="es">hola</literal></binding>'));
+  assert.ok(
+    xml.includes(
+      `      <binding name="typed"><literal datatype="${xsd('integer')}">30</literal></binding>`,
+    ),
+  );
+  assert.equal(xml.includes('<binding name="missing">'), false);
+  assert.ok(xml.includes('      <binding name="s"><bnode>b1</bnode></binding>'));
+  assert.ok(xml.includes('      <binding name="o"><literal>plain</literal></binding>'));
+  assert.ok(xml.endsWith('  </results>\n</sparql>\n'));
+
+  // Attribute escaping covers ampersand, angle brackets, quotes and control characters.
+  const attributes = formatSparqlResultsXml({
+    kind: 'select',
+    variables: ['v&<>"\t'],
+    rows: [],
+  });
+  assert.ok(attributes.includes('    <variable name="v&amp;&lt;&gt;&quot;&#9;"/>\n'));
+  assert.ok(attributes.includes('  <results/>\n'));
+
+  // An empty variable list still emits head and results elements.
+  const noVariables = formatSparqlResultsXml({ kind: 'select', variables: [], rows: [[]] });
+  assert.ok(noVariables.includes('  <head/>\n'));
+  assert.ok(noVariables.includes('    <result>\n    </result>\n'));
+
+  assert.equal(
+    formatSparqlResultsXml({ kind: 'ask', boolean: true }),
+    '<?xml version="1.0"?>\n<sparql xmlns="http://www.w3.org/2005/sparql-results#">\n  <head/>\n  <boolean>true</boolean>\n</sparql>\n',
+  );
+  assert.ok(formatSparqlResultsXml({ kind: 'ask', boolean: false }).includes('<boolean>false</boolean>'));
+});
+
+test('formatSparqlResultsCsv writes RFC 4180 fields and CRLF rows', () => {
+  const result: SparqlSelectResult = {
+    kind: 'select',
+    variables: ['s', 'label', 'n'],
+    rows: [
+      [iri('urn:a'), literal('plain'), literal('7', { datatype: xsd('integer') })],
+      [{ kind: 'bnode', label: 'b1' }, literal('has, comma'), undefined],
+      [iri('urn:b'), literal('say "hi"'), literal('line\nbreak\r\nend')],
+    ],
+  };
+  assert.equal(
+    formatSparqlResultsCsv(result),
+    [
+      's,label,n',
+      'urn:a,plain,7',
+      '_:b1,"has, comma",',
+      'urn:b,"say ""hi""","line\nbreak\r\nend"',
+      '',
+    ].join('\r\n'),
+  );
+  assert.equal(formatSparqlResultsCsv({ kind: 'select', variables: ['x'], rows: [] }), 'x\r\n');
+});
+
 test('formatNTriplesGraph deduplicates, sorts and emits empty graphs as empty text', () => {
   const triples: RdfTriple[] = [
     triple('urn:b', 'urn:p', literal('two')),
@@ -181,12 +271,20 @@ test('renderSparqlResult negotiates select, ask and graph representations', () =
   );
   assert.equal(withParams.contentType, `${SPARQL_RESULTS_TSV_MEDIA_TYPE}; charset=utf-8`);
 
+  const xmlChoice = renderSparqlResult(select, SPARQL_RESULTS_XML_MEDIA_TYPE);
+  assert.equal(xmlChoice.contentType, `${SPARQL_RESULTS_XML_MEDIA_TYPE}; charset=utf-8`);
+  assert.equal(xmlChoice.body, formatSparqlResultsXml(select));
+
+  const csvChoice = renderSparqlResult(select, SPARQL_RESULTS_CSV_MEDIA_TYPE);
+  assert.equal(csvChoice.contentType, `${SPARQL_RESULTS_CSV_MEDIA_TYPE}; charset=utf-8`);
+  assert.equal(csvChoice.body, formatSparqlResultsCsv(select));
+
   // More specific ranges decide acceptability: an exact q=0 excludes JSON.
   const exactZero = renderSparqlResult(
     select,
     `${SPARQL_RESULTS_JSON_MEDIA_TYPE};q=0, */*;q=0.5`,
   );
-  assert.equal(exactZero.contentType, `${SPARQL_RESULTS_TSV_MEDIA_TYPE}; charset=utf-8`);
+  assert.equal(exactZero.contentType, `${SPARQL_RESULTS_XML_MEDIA_TYPE}; charset=utf-8`);
 
   // A type wildcard matches JSON before the server tries TSV.
   assert.equal(renderSparqlResult(select, 'application/*').contentType, `${SPARQL_RESULTS_JSON_MEDIA_TYPE}; charset=utf-8`);
@@ -242,8 +340,16 @@ test('renderSparqlResult negotiates select, ask and graph representations', () =
 
   assert.equal(renderSparqlResult(ask, undefined).body, '{"head":{},"boolean":true}');
   assert.equal(renderSparqlResult(ask, 'application/*').contentType, `${SPARQL_RESULTS_JSON_MEDIA_TYPE}; charset=utf-8`);
+  const askXml = renderSparqlResult(ask, SPARQL_RESULTS_XML_MEDIA_TYPE);
+  assert.equal(askXml.contentType, `${SPARQL_RESULTS_XML_MEDIA_TYPE}; charset=utf-8`);
+  assert.ok(askXml.body.includes('<boolean>true</boolean>'));
   expectNovaError(
     () => renderSparqlResult(ask, SPARQL_RESULTS_TSV_MEDIA_TYPE),
+    'SPARQL_NOT_ACCEPTABLE',
+    406,
+  );
+  expectNovaError(
+    () => renderSparqlResult(ask, SPARQL_RESULTS_CSV_MEDIA_TYPE),
     'SPARQL_NOT_ACCEPTABLE',
     406,
   );
@@ -271,67 +377,71 @@ test('renderSparqlResult negotiates select, ask and graph representations', () =
   );
 });
 
-test('resolveSparqlQueryRequest normalizes query channels and refuses update channels', () => {
+test('resolveSparqlQueryRequest normalizes query channels, datasets and update refusals', () => {
   const select = 'SELECT * WHERE { ?s ?p ?o }';
 
-  assert.equal(
+  assert.deepEqual(
     resolveSparqlQueryRequest({
       method: 'GET',
       url: new URL(`http://h/sparql?query=${encodeURIComponent(select)}`),
       contentType: undefined,
       body: undefined,
     }),
-    select,
+    { text: select, dataset: null },
   );
-  expectNovaError(
-    () =>
-      resolveSparqlQueryRequest({
-        method: 'GET',
-        url: new URL('http://h/sparql'),
-        contentType: undefined,
-        body: undefined,
-      }),
-    'E_VALIDATION_FAILED',
-    400,
+  assert.deepEqual(
+    resolveSparqlQueryRequest({
+      method: 'GET',
+      url: new URL(
+        `http://h/sparql?query=${encodeURIComponent(select)}&default-graph-uri=urn:g1&default-graph-uri=urn:g2&named-graph-uri=urn:n1`,
+      ),
+      contentType: undefined,
+      body: undefined,
+    }),
+    {
+      text: select,
+      dataset: { defaultGraphUris: ['urn:g1', 'urn:g2'], namedGraphUris: ['urn:n1'] },
+    },
   );
-  expectNovaError(
-    () =>
-      resolveSparqlQueryRequest({
-        method: 'GET',
-        url: new URL('http://h/sparql?query=%20%20'),
-        contentType: undefined,
-        body: undefined,
-      }),
-    'E_VALIDATION_FAILED',
-    400,
+  assert.deepEqual(
+    resolveSparqlQueryRequest({
+      method: 'GET',
+      url: new URL(`http://h/sparql?query=${encodeURIComponent(select)}&named-graph-uri=urn:n1`),
+      contentType: undefined,
+      body: undefined,
+    }),
+    { text: select, dataset: { defaultGraphUris: [], namedGraphUris: ['urn:n1'] } },
   );
-  expectNovaError(
-    () =>
-      resolveSparqlQueryRequest({
-        method: 'GET',
-        url: new URL('http://h/sparql?limit=1'),
-        contentType: undefined,
-        body: undefined,
-      }),
-    'E_VALIDATION_FAILED',
-    400,
-  );
+  for (const url of [
+    'http://h/sparql',
+    `http://h/sparql?query=${encodeURIComponent('   ')}`,
+    'http://h/sparql?limit=1',
+  ]) {
+    expectNovaError(
+      () =>
+        resolveSparqlQueryRequest({
+          method: 'GET',
+          url: new URL(url),
+          contentType: undefined,
+          body: undefined,
+        }),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+  }
   for (const parameter of ['default-graph-uri', 'named-graph-uri']) {
     const error = expectNovaError(
       () =>
         resolveSparqlQueryRequest({
           method: 'GET',
-          url: new URL(`http://h/sparql?query=x&${parameter}=urn:g`),
+          url: new URL(`http://h/sparql?query=x&${parameter}=relative%20graph`),
           contentType: undefined,
           body: undefined,
         }),
-      'E_SEMANTIC_UNSUPPORTED',
-      422,
+      'E_VALIDATION_FAILED',
+      400,
     );
-    assert.deepEqual(error.context, {
-      feature: 'PROTOCOL_DATASET_PARAMS',
-      parameter,
-    });
+    assert.deepEqual(error.context, { parameter });
   }
   const updateParameter = expectNovaError(
     () =>
@@ -362,14 +472,23 @@ test('resolveSparqlQueryRequest normalizes query channels and refuses update cha
     400,
   );
 
-  assert.equal(
+  assert.deepEqual(
     resolveSparqlQueryRequest({
       method: 'POST',
       url: new URL('http://h/sparql'),
       contentType: 'application/sparql-query; charset=utf-8',
       body: Buffer.from(select),
     }),
-    select,
+    { text: select, dataset: null },
+  );
+  assert.deepEqual(
+    resolveSparqlQueryRequest({
+      method: 'POST',
+      url: new URL('http://h/sparql?default-graph-uri=urn:g1&named-graph-uri=urn:n1'),
+      contentType: 'application/sparql-query',
+      body: Buffer.from(select),
+    }),
+    { text: select, dataset: { defaultGraphUris: ['urn:g1'], namedGraphUris: ['urn:n1'] } },
   );
   expectNovaError(
     () =>
@@ -410,14 +529,64 @@ test('resolveSparqlQueryRequest normalizes query channels and refuses update cha
     contentType: 'application/sparql-update',
   });
 
-  assert.equal(
+  assert.deepEqual(
     resolveSparqlQueryRequest({
       method: 'POST',
       url: new URL('http://h/sparql'),
       contentType: 'application/x-www-form-urlencoded',
       body: { query: select },
     }),
-    select,
+    { text: select, dataset: null },
+  );
+  assert.deepEqual(
+    resolveSparqlQueryRequest({
+      method: 'POST',
+      url: new URL('http://h/sparql'),
+      contentType: 'application/x-www-form-urlencoded',
+      body: {
+        query: select,
+        'default-graph-uri': 'urn:g1',
+        'named-graph-uri': ['urn:n1', 'urn:n2'],
+      },
+    }),
+    {
+      text: select,
+      dataset: { defaultGraphUris: ['urn:g1'], namedGraphUris: ['urn:n1', 'urn:n2'] },
+    },
+  );
+  const badFormIri = expectNovaError(
+    () =>
+      resolveSparqlQueryRequest({
+        method: 'POST',
+        url: new URL('http://h/sparql'),
+        contentType: 'application/x-www-form-urlencoded',
+        body: { query: select, 'named-graph-uri': 'relative' },
+      }),
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  assert.deepEqual(badFormIri.context, { parameter: 'named-graph-uri' });
+  expectNovaError(
+    () =>
+      resolveSparqlQueryRequest({
+        method: 'POST',
+        url: new URL('http://h/sparql'),
+        contentType: 'application/x-www-form-urlencoded',
+        body: { query: select, 'default-graph-uri': 1 },
+      }),
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  expectNovaError(
+    () =>
+      resolveSparqlQueryRequest({
+        method: 'POST',
+        url: new URL('http://h/sparql?default-graph-uri=urn:g1'),
+        contentType: 'application/x-www-form-urlencoded',
+        body: { query: select },
+      }),
+    'E_VALIDATION_FAILED',
+    400,
   );
   const updateForm = expectNovaError(
     () =>
@@ -431,14 +600,7 @@ test('resolveSparqlQueryRequest normalizes query channels and refuses update cha
     422,
   );
   assert.deepEqual(updateForm.context, { protocol: 'sparql', channel: 'update-form' });
-  for (const [body, code] of [
-    [undefined, 'E_VALIDATION_FAILED'],
-    [{}, 'E_VALIDATION_FAILED'],
-    [{ query: '   ' }, 'E_VALIDATION_FAILED'],
-    [{ query: select, extra: 'x' }, 'E_VALIDATION_FAILED'],
-    [{ query: select, 'default-graph-uri': 'urn:g' }, 'E_SEMANTIC_UNSUPPORTED'],
-  ] as const) {
-    const status = code === 'E_SEMANTIC_UNSUPPORTED' ? 422 : 400;
+  for (const body of [undefined, {}, { query: '   ' }, { query: select, extra: 'x' }]) {
     expectNovaError(
       () =>
         resolveSparqlQueryRequest({
@@ -447,8 +609,8 @@ test('resolveSparqlQueryRequest normalizes query channels and refuses update cha
           contentType: 'application/x-www-form-urlencoded',
           body,
         }),
-      code,
-      status,
+      'E_VALIDATION_FAILED',
+      400,
     );
   }
 
@@ -644,6 +806,33 @@ test('POST and GET /sparql return SPARQL Results JSON and TSV with protocol head
     assert.equal(legacy.status, 200, legacy.text);
     assert.equal(legacy.headers.get('content-type'), `${SPARQL_RESULTS_TEXT_TSV_MEDIA_TYPE}; charset=utf-8`);
     assert.equal(legacy.text, tsv.text);
+
+    const xmlResponse = await request(ts.base, 'GET', `/sparql?query=${encodeURIComponent(JOIN_QUERY)}`, {
+      accept: SPARQL_RESULTS_XML_MEDIA_TYPE,
+    });
+    assert.equal(xmlResponse.status, 200, xmlResponse.text);
+    assert.equal(xmlResponse.headers.get('content-type'), `${SPARQL_RESULTS_XML_MEDIA_TYPE}; charset=utf-8`);
+    assert.equal(xmlResponse.headers.get('vary'), 'accept');
+    assert.ok(xmlResponse.text.includes('<variable name="name"/>'));
+    assert.ok(xmlResponse.text.includes('<literal xml:lang="es">hola</literal>'));
+
+    const csvResponse = await request(ts.base, 'POST', '/sparql', {
+      contentType: 'application/sparql-query',
+      accept: SPARQL_RESULTS_CSV_MEDIA_TYPE,
+      body: JOIN_QUERY,
+    });
+    assert.equal(csvResponse.status, 200, csvResponse.text);
+    assert.equal(csvResponse.headers.get('content-type'), `${SPARQL_RESULTS_CSV_MEDIA_TYPE}; charset=utf-8`);
+    assert.equal(csvResponse.text, 's,name,age,greeting\r\nurn:alice,Alice,30,hola\r\nurn:bob,Bob,,\r\n');
+
+    const askXml = await request(ts.base, 'POST', '/sparql', {
+      contentType: 'application/sparql-query',
+      accept: SPARQL_RESULTS_XML_MEDIA_TYPE,
+      body: 'ASK WHERE { <urn:alice> <urn:name> "Alice" }',
+    });
+    assert.equal(askXml.status, 200, askXml.text);
+    assert.equal(askXml.headers.get('content-type'), `${SPARQL_RESULTS_XML_MEDIA_TYPE}; charset=utf-8`);
+    assert.ok(askXml.text.includes('<boolean>true</boolean>'));
 
     const askTrue = await request(ts.base, 'POST', '/sparql', {
       contentType: 'application/sparql-query',
@@ -874,6 +1063,222 @@ test('Graph Store GET reads default and named graphs while writes are refused', 
     assert.equal(ts.server.engine.lsn, lsn);
     const unchanged = await request(ts.base, 'GET', '/sparql/graph?graph=urn:g1');
     assert.equal(unchanged.text, '<urn:x> <urn:p> <urn:y> .\n');
+  } finally {
+    await ts.close();
+  }
+});
+
+test('protocol datasets, Service Description and Graph Store HEAD/OPTIONS', async () => {
+  const ts = await startServer();
+  try {
+    const trig = [
+      '<urn:d1> <urn:label> "default one" .',
+      '<urn:g1> { <urn:x> <urn:label> "g1 one" . <urn:x> <urn:label> "g1 two" . }',
+      '<urn:g2> { <urn:y> <urn:label> "g2 one" . }',
+    ].join('\n');
+    await loadOntology(ts.base, { ruleSetId: 'rs-d', encodingTag: 'trig', content: trig });
+    const lsn = String(ts.server.engine.lsn);
+    const selectValues = 'SELECT ?s ?l WHERE { ?s <urn:label> ?l } ORDER BY ?s ?l';
+    const subjects = (response: RawResponse): string[] =>
+      (response.json!['results'] as { bindings: { s: { value: string } }[] }).bindings.map(
+        (row) => row.s.value,
+      );
+
+    const oneDefault = await request(
+      ts.base,
+      'GET',
+      `/sparql?query=${encodeURIComponent(selectValues)}&default-graph-uri=urn:g1`,
+    );
+    assert.equal(oneDefault.status, 200, oneDefault.text);
+    assert.deepEqual(subjects(oneDefault), ['urn:x', 'urn:x']);
+    assert.equal(oneDefault.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
+
+    const bothDefaults = await request(ts.base, 'POST', '/sparql', {
+      contentType: 'application/x-www-form-urlencoded',
+      body: new URLSearchParams([
+        ['query', selectValues],
+        ['default-graph-uri', 'urn:g1'],
+        ['default-graph-uri', 'urn:g2'],
+      ]).toString(),
+    });
+    assert.equal(bothDefaults.status, 200, bothDefaults.text);
+    assert.deepEqual(subjects(bothDefaults), ['urn:x', 'urn:x', 'urn:y']);
+
+    const directPosted = await request(ts.base, 'POST', '/sparql?default-graph-uri=urn:g2', {
+      contentType: 'application/sparql-query',
+      body: selectValues,
+    });
+    assert.equal(directPosted.status, 200, directPosted.text);
+    assert.deepEqual(subjects(directPosted), ['urn:y']);
+
+    // Only named-graph-uri leaves the default graph empty.
+    const namedOnly = await request(
+      ts.base,
+      'GET',
+      `/sparql?query=${encodeURIComponent(selectValues)}&named-graph-uri=urn:g1`,
+    );
+    assert.equal(namedOnly.status, 200, namedOnly.text);
+    assert.deepEqual(subjects(namedOnly), []);
+
+    // The protocol dataset overrides FROM and restricts visible named graphs.
+    const fromQuery = 'SELECT ?s FROM <urn:g2> WHERE { ?s <urn:label> ?l }';
+    const fromOnly = await request(ts.base, 'POST', '/sparql', {
+      contentType: 'application/sparql-query',
+      body: fromQuery,
+    });
+    assert.equal(fromOnly.status, 200, fromOnly.text);
+    assert.deepEqual(subjects(fromOnly), ['urn:y']);
+    const fromOverridden = await request(ts.base, 'POST', '/sparql?default-graph-uri=urn:g1', {
+      contentType: 'application/sparql-query',
+      body: fromQuery,
+    });
+    assert.equal(fromOverridden.status, 200, fromOverridden.text);
+    assert.deepEqual(subjects(fromOverridden), ['urn:x', 'urn:x']);
+
+    const graphQuery = 'SELECT ?s WHERE { GRAPH <urn:g2> { ?s ?p ?o } }';
+    const graphDefault = await request(ts.base, 'POST', '/sparql', {
+      contentType: 'application/sparql-query',
+      body: graphQuery,
+    });
+    assert.equal(graphDefault.status, 200, graphDefault.text);
+    assert.deepEqual(subjects(graphDefault), ['urn:y']);
+    const graphRestricted = await request(ts.base, 'POST', '/sparql?named-graph-uri=urn:g1', {
+      contentType: 'application/sparql-query',
+      body: graphQuery,
+    });
+    assert.equal(graphRestricted.status, 200, graphRestricted.text);
+    assert.deepEqual(subjects(graphRestricted), []);
+    const graphBoth = await request(
+      ts.base,
+      'POST',
+      '/sparql?named-graph-uri=urn:g1&named-graph-uri=urn:g2',
+      { contentType: 'application/sparql-query', body: graphQuery },
+    );
+    assert.equal(graphBoth.status, 200, graphBoth.text);
+    assert.deepEqual(subjects(graphBoth), ['urn:y']);
+
+    for (const parameter of ['default-graph-uri', 'named-graph-uri']) {
+      const missingGraph = await request(
+        ts.base,
+        'GET',
+        `/sparql?query=${encodeURIComponent(selectValues)}&${parameter}=urn:missing`,
+      );
+      assert.equal(missingGraph.status, 404, missingGraph.text);
+      assert.equal(missingGraph.json!['code'], 'E_NOT_FOUND');
+      assert.deepEqual(missingGraph.json!['context'], { graph: 'urn:missing' });
+      assert.equal(missingGraph.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
+    }
+    const badIri = await request(
+      ts.base,
+      'GET',
+      `/sparql?query=${encodeURIComponent(selectValues)}&default-graph-uri=relative`,
+    );
+    assert.equal(badIri.status, 400, badIri.text);
+    assert.equal(badIri.json!['code'], 'E_VALIDATION_FAILED');
+    assert.deepEqual(badIri.json!['context'], { parameter: 'default-graph-uri' });
+    const mixedForm = await request(ts.base, 'POST', '/sparql?default-graph-uri=urn:g1', {
+      contentType: 'application/x-www-form-urlencoded',
+      body: `query=${encodeURIComponent(selectValues)}`,
+    });
+    assert.equal(mixedForm.status, 400, mixedForm.text);
+
+    // Service Description is served by bare GET /sparql with RDF negotiation.
+    const sd = await request(ts.base, 'GET', '/sparql', { accept: RDF_TURTLE_MEDIA_TYPE });
+    assert.equal(sd.status, 200, sd.text);
+    assert.equal(sd.headers.get('content-type'), `${RDF_TURTLE_MEDIA_TYPE}; charset=utf-8`);
+    assert.equal(sd.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
+    assert.equal(sd.headers.get('vary'), 'accept');
+    assert.equal(sd.headers.get('x-nova-applied'), lsn);
+    assert.ok(sd.text.includes(' <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/sparql-service-description#Service> .'));
+    assert.ok(sd.text.includes(`#endpoint> <${ts.base}/sparql> .`));
+    assert.ok(sd.text.includes('#supportedLanguage> <http://www.w3.org/ns/sparql-service-description#SPARQL11Query> .'));
+    assert.ok(sd.text.includes('#feature> <http://www.w3.org/ns/sparql-service-description#BasicFederatedQuery> .'));
+    for (const formatName of [
+      'SPARQL_Results_JSON',
+      'SPARQL_Results_XML',
+      'SPARQL_Results_TSV',
+      'SPARQL_Results_CSV',
+      'Turtle',
+      'N-Triples',
+    ]) {
+      assert.ok(
+        sd.text.includes(`#resultFormat> <http://www.w3.org/ns/formats/${formatName}> .`),
+        formatName,
+      );
+    }
+    for (const formatName of ['Turtle', 'TriG', 'RDF_XML', 'N-Triples', 'N-Quads']) {
+      assert.ok(
+        sd.text.includes(`#inputFormat> <http://www.w3.org/ns/formats/${formatName}> .`),
+        formatName,
+      );
+    }
+    assert.match(sd.text, /#name> <urn:g1> \./);
+    assert.match(sd.text, /#name> <urn:g2> \./);
+    assert.ok(sd.text.includes('<http://rdfs.org/ns/void#triples> "1"^^<http://www.w3.org/2001/XMLSchema#integer> .'));
+    assert.ok(sd.text.includes('<http://rdfs.org/ns/void#triples> "2"^^<http://www.w3.org/2001/XMLSchema#integer> .'));
+
+    const sdDefault = await request(ts.base, 'GET', '/sparql');
+    assert.equal(sdDefault.headers.get('content-type'), `${RDF_TURTLE_MEDIA_TYPE}; charset=utf-8`);
+    assert.equal(sdDefault.text, sd.text);
+    const sdNtriples = await request(ts.base, 'GET', '/sparql', {
+      accept: RDF_NTRIPLES_MEDIA_TYPE,
+    });
+    assert.equal(sdNtriples.headers.get('content-type'), `${RDF_NTRIPLES_MEDIA_TYPE}; charset=utf-8`);
+    assert.equal(sdNtriples.text, sd.text);
+    const sdRejected = await request(ts.base, 'GET', '/sparql', {
+      accept: SPARQL_RESULTS_JSON_MEDIA_TYPE,
+    });
+    assert.equal(sdRejected.status, 406, sdRejected.text);
+    assert.equal(sdRejected.json!['code'], 'SPARQL_NOT_ACCEPTABLE');
+    assert.deepEqual(sdRejected.json!['context'], {
+      accept: SPARQL_RESULTS_JSON_MEDIA_TYPE,
+      supported: [RDF_TURTLE_MEDIA_TYPE, RDF_NTRIPLES_MEDIA_TYPE],
+    });
+    assert.equal(sdRejected.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
+
+    const emptyDescription = renderSparqlServiceDescription(
+      { endpoint: 'http://h/sparql', defaultTriples: 0, namedGraphs: [] },
+      RDF_NTRIPLES_MEDIA_TYPE,
+    );
+    assert.equal(emptyDescription.contentType, `${RDF_NTRIPLES_MEDIA_TYPE}; charset=utf-8`);
+    assert.ok(emptyDescription.body.includes('<http://rdfs.org/ns/void#triples> "0"^^<http://www.w3.org/2001/XMLSchema#integer> .'));
+    assert.equal(
+      describeSparqlService({ endpoint: 'http://h/sparql', defaultTriples: 0, namedGraphs: [] }).length,
+      20,
+    );
+
+    // Graph Store HEAD mirrors GET headers without a body; OPTIONS advertises methods.
+    const head = await request(ts.base, 'HEAD', '/sparql/graph?graph=urn:g1');
+    assert.equal(head.status, 200);
+    assert.equal(head.text, '');
+    assert.equal(head.headers.get('content-type'), `${RDF_NTRIPLES_MEDIA_TYPE}; charset=utf-8`);
+    assert.equal(head.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
+    assert.equal(head.headers.get('x-nova-applied'), lsn);
+    assert.equal(
+      head.headers.get('content-length'),
+      String(Buffer.byteLength('<urn:x> <urn:label> "g1 one" .\n<urn:x> <urn:label> "g1 two" .\n', 'utf8')),
+    );
+    const headDefault = await request(ts.base, 'HEAD', '/sparql/graph?default');
+    assert.equal(headDefault.status, 200);
+    assert.equal(headDefault.text, '');
+    assert.equal(
+      headDefault.headers.get('content-length'),
+      String(Buffer.byteLength('<urn:d1> <urn:label> "default one" .\n', 'utf8')),
+    );
+    const headMissing = await request(ts.base, 'HEAD', '/sparql/graph?graph=urn:missing');
+    assert.equal(headMissing.status, 404);
+    assert.equal(headMissing.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
+
+    const optionsGraph = await request(ts.base, 'OPTIONS', '/sparql/graph?graph=urn:g1');
+    assert.equal(optionsGraph.status, 204);
+    assert.equal(optionsGraph.headers.get('allow'), 'GET, HEAD, OPTIONS');
+    assert.equal(optionsGraph.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
+    const optionsMalformed = await request(ts.base, 'OPTIONS', '/sparql/graph');
+    assert.equal(optionsMalformed.status, 400, optionsMalformed.text);
+    assert.equal(optionsMalformed.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
+    const optionsSparql = await request(ts.base, 'OPTIONS', '/sparql');
+    assert.equal(optionsSparql.status, 204);
+    assert.equal(optionsSparql.headers.get('allow'), 'GET, POST, OPTIONS');
   } finally {
     await ts.close();
   }

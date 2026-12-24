@@ -4192,6 +4192,78 @@ document faces over committed ontology records, with an `ontology` startup block
   future work; OWL-Direct/OWL-RDF-Based/RIF entailment and the 30 outside-profile query
   cases are still unimplemented.
 
+## D-N6u corrections (SPARQL Results XML/CSV, Service Description, protocol datasets and Graph Store HEAD/OPTIONS)
+
+- **Gap.** D-N6t delivered the core protocol surface but left four protocol-profile gaps: SPARQL
+  Results XML and CSV were unavailable, ASK answered JSON only, `default-graph-uri` and
+  `named-graph-uri` were refused instead of selecting a dataset (W3C SPARQL 1.1 Protocol
+  section 2.1.4 requires protocol datasets to override query `FROM`/`FROM NAMED`), the bare
+  `GET /sparql` Service Description discovery endpoint was absent, and Graph Store supported
+  only `GET` (no `HEAD` or `OPTIONS`).
+- **Implementation.** `packages/node/src/ontology/algebra/sparql-results.ts` adds the
+  `SPARQL_RESULTS_XML_MEDIA_TYPE` (`application/sparql-results+xml`) and
+  `SPARQL_RESULTS_CSV_MEDIA_TYPE` (`text/csv`) constants plus `formatSparqlResultsXml`
+  (`http://www.w3.org/2005/sparql-results#` root, `<head>` with ordered `<variable>` or empty
+  `<head/>`, `<results>`/`<result>`/`<binding>` with unbound bindings omitted, `<uri>`,
+  `<bnode>`, `<literal xml:lang=...>`/`<literal datatype=...>`, XML text and attribute
+  escaping) and `formatSparqlResultsCsv` (`?`-free header, CRLF rows, term text as IRI, lexical
+  literal or `_:label`, RFC 4180 quoting). `packages/node/src/http/sparql-protocol.ts` adds XML
+  and CSV to SELECT candidates, XML to ASK candidates, dispatches all four result formats, and
+  adds `describeSparqlService`/`renderSparqlServiceDescription` building the `sd:Service`
+  graph (`sd:supportedLanguage sd:SPARQL11Query`, `sd:feature sd:BasicFederatedQuery`, JSON,
+  XML, TSV, CSV, Turtle and N-Triples result formats, Turtle/TriG/RDF-XML/N-Triples/N-Quads
+  input formats, `sd:defaultDataset` with `sd:defaultGraph`/`sd:namedGraph` and `void:triples`
+  counts) rendered deterministically as N-Triples (valid Turtle) under `Accept` negotiation.
+  `resolveSparqlQueryRequest` now returns `{ text, dataset }` and parses repeatable
+  `default-graph-uri`/`named-graph-uri` values on `GET`, on direct `POST` via the query string
+  and on form `POST` via form fields (relative IRIs fail validation, cross-channel mixing is
+  rejected, form fields may repeat). `packages/node/src/ontology/algebra/sparql.ts` adds
+  `SparqlDatasetSelection`, `SparqlDataset` and `SparqlOptions.dataset`, and
+  `resolveOverrideDataset` so a resolved dataset bypasses `FROM`/`FROM NAMED`.
+  `packages/node/src/store/query.ts` resolves graph IRIs from the tenant's merged named graphs
+  (`404 E_NOT_FOUND { graph }` when absent; only named graphs leaves the default graph empty)
+  and threads the selection through `probeQueryServices`/`collectQueryServiceSeeds`;
+  `packages/node/src/service/federation.ts` switches to a `ServiceFederationOptions` object and
+  forwards `dataset` and `captureResult` to every local evaluation pass. `packages/node/src/store/engine.ts`
+  adds `ontologyGraphCounts` and forwards query options to `serviceSeeds`/`probeServices`.
+  `packages/node/src/http/server.ts` serves the Service Description on bare `GET /sparql`,
+  adds `HEAD`/`OPTIONS` for `/sparql/graph` and `OPTIONS /sparql` (with `Allow` and route
+  header), computes `HEAD` `Content-Length` from the GET body while sending no body, and keeps
+  repeated form fields (arrays) for dataset parameters.
+- **Correctness.** XML and CSV follow the W3C formats (XML namespace, ordered variables,
+  omitted unbound bindings, `xml:lang`/`datatype` attributes, text/attribute escaping; CSV
+  `STR()`-style term text, RFC 4180 quoting for quotes/commas/newlines, CRLF rows, numeric and
+  language literals reduced to lexical text). Protocol datasets override query dataset clauses
+  on every pass, including federated seed/probe passes, so `SERVICE` query results stay
+  consistent; an absent selected graph fails with `404 E_NOT_FOUND` before any result is
+  rendered. Graph Store `HEAD` returns exactly the GET headers (content type, `Vary`, route
+  header, LSN, full `Content-Length`) without a body; `OPTIONS` validates the target first and
+  advertises only the supported read methods. Service Description reflects live tenant graph
+  counts and endpoints derived from the request host.
+- **Tests and gate evidence.** `packages/node/test/sparql-protocol.test.ts` grows to 15 real
+  tests: XML rendering of typed/language/blank-node/escaped terms, empty results and empty
+  variable lists, ASK XML, attribute escaping, CSV quoting and CRLF, negotiation for XML/CSV
+  and ASK XML, all resolver dataset channels and validation errors, real-HTTP XML/CSV/ASK-XML
+  responses, dataset overrides across GET/direct-POST/form-POST (repeated fields), `FROM`
+  override, named-graph restriction, default graph empty with only named graphs, absent graph
+  404s, cross-channel rejection, Service Description content and negotiation (`text/turtle`,
+  `application/n-triples`, default, 406), Graph Store `HEAD` (content length, empty body, 404)
+  and `OPTIONS` (204 `Allow`, malformed 400, `/sparql` 204). Local `pnpm run verify` exits 0:
+  981 real tests (980 pass, one `psql` skip, zero fail), 142/142 source files at or above 95
+  percent in all four dimensions (116 at 100 percent; `sparql-protocol.ts` and
+  `sparql-results.ts` 100/100/100/100, `sparql.ts` 98.65/98.65/100/96.48, `store/query.ts`
+  98.5/98.5/97.22/99.38, `http/server.ts` 99.53/99.53/100/98.54, `store/engine.ts`
+  99.94/99.94/100/98.63, `service/federation.ts` 100/100/100/100), lint clean across 313
+  modules and layout gate 11 packages with zero deviations. `pnpm run verify:sparql` readback
+  is unchanged: 68/68 positive syntax, 41/41 negative syntax, 299/299 query evaluation, 30
+  named unsupported, per-regime 36/36, 3/3, 1/1.
+- **Honest remaining.** No RDF/XML serializer for results, Service Description or Graph Store
+  (only N-Triples and Turtle/N-Triples subset output); no `HEAD /sparql`; Graph Store still
+  has no write surface, quads endpoint or per-rule-set selector; protocol datasets select
+  tenant-merged named graphs only (no external dereferencing); chunked remote fetching, join
+  reordering and cross-query slice caching remain future work; OWL-Direct/OWL-RDF-Based/RIF
+  entailment and the 30 outside-profile query cases are still unimplemented.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

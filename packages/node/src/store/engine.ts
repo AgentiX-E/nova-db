@@ -1206,8 +1206,12 @@ export class Engine {
    * keyed by SERVICE request key. Empty for non-SPARQL requests and queries
    * without constant SERVICE clauses.
    */
-  serviceSeeds(body: unknown, tenant = 'default'): ReadonlyMap<string, SparqlServiceSeed> {
-    return collectQueryServiceSeeds(body, this.#queryEnvironment(tenant));
+  serviceSeeds(
+    body: unknown,
+    tenant = 'default',
+    options?: QueryExecuteOptions,
+  ): ReadonlyMap<string, SparqlServiceSeed> {
+    return collectQueryServiceSeeds(body, this.#queryEnvironment(tenant), options);
   }
 
   /** Resolve the endpoint IRIs bound to variable SERVICE clauses in a federated query. */
@@ -1215,8 +1219,9 @@ export class Engine {
     body: unknown,
     tenant = 'default',
     remote?: ReadonlyMap<string, SparqlRemoteSlice>,
+    options?: QueryExecuteOptions,
   ): readonly ServiceEndpointBinding[] {
-    return probeQueryServices(body, this.#queryEnvironment(tenant), remote);
+    return probeQueryServices(body, this.#queryEnvironment(tenant), remote, options);
   }
 
   /** Committed ontology revisions for one tenant, sorted by rule set id. */
@@ -1246,6 +1251,24 @@ export class Engine {
       throw new NovaError('E_NOT_FOUND', `named graph ${graphIri} is not present`, { graph: graphIri });
     }
     return triples;
+  }
+
+  /**
+   * Asserted ontology triple counts for one tenant: the merged default graph
+   * and every named graph, sorted by graph IRI. Used by the SPARQL Service
+   * Description surface.
+   */
+  ontologyGraphCounts(tenant = 'default'): {
+    readonly defaultTriples: number;
+    readonly namedGraphs: readonly { readonly iri: string; readonly triples: number }[];
+  } {
+    const defaultTriples = this.#ontologyTriples(tenant, undefined).length;
+    const named = this.#ontologyNamedGraphs(tenant, undefined);
+    const iris = [...named.keys()].sort((left, right) => (left < right ? -1 : 1));
+    return {
+      defaultTriples,
+      namedGraphs: iris.map((iri) => ({ iri, triples: named.get(iri)!.length })),
+    };
   }
 
   #queryEnvironment(tenant: string): QueryEnvironment {

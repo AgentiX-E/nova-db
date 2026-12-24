@@ -101,6 +101,7 @@ import {
   rejectGraphStoreWrite,
   renderGraphStoreGraph,
   renderSparqlResult,
+  renderSparqlServiceDescription,
   resolveGraphStoreTarget,
   resolveSparqlQueryRequest,
 } from './sparql-protocol.ts';
@@ -410,9 +411,12 @@ async function readBody(req: IncomingMessage, maxBytes: number, raw = false): Pr
   }
   const text = Buffer.concat(chunks).toString('utf8');
   if (contentType !== undefined && contentType.toLowerCase().startsWith('application/x-www-form-urlencoded')) {
-    const form: Record<string, string> = {};
+    const form: Record<string, string | string[]> = {};
     for (const [key, value] of new URLSearchParams(text)) {
-      form[key] = value;
+      const existing = form[key];
+      if (existing === undefined) form[key] = value;
+      else if (Array.isArray(existing)) existing.push(value);
+      else form[key] = [existing, value];
     }
     return form;
   }
@@ -1604,7 +1608,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   });
 
   const executeSparqlProtocol = async (ctx: RequestContext): Promise<Reply> => {
-    const text = resolveSparqlQueryRequest({
+    const resolved = resolveSparqlQueryRequest({
       method: ctx.method,
       url: ctx.url,
       contentType: headerValue(ctx.headers['content-type']),
@@ -1614,10 +1618,13 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const outcome = await queryWithServiceFederation(
       engine,
       serviceFederation,
-      { lang: 'sparql', text },
+      { lang: 'sparql', text: resolved.text },
       ctx.tenant,
-      (captured) => {
-        result = captured;
+      {
+        captureResult: (captured) => {
+          result = captured;
+        },
+        ...(resolved.dataset === null ? {} : { dataset: resolved.dataset }),
       },
     );
     // The final evaluation always runs with the capture callback above.
@@ -1635,10 +1642,44 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     };
   };
 
-  router.add('GET', '/sparql', (_params, ctx) => executeSparqlProtocol(ctx));
-  router.add('POST', '/sparql', (_params, ctx) => executeSparqlProtocol(ctx));
+  const sparqlServiceDescription = (ctx: RequestContext): Reply => {
+    const host = headerValue(ctx.headers.host) ?? 'localhost';
+    const counts = engine.ontologyGraphCounts(ctx.tenant);
+    const rendered = renderSparqlServiceDescription(
+      {
+        endpoint: `${ctx.secure ? 'https' : 'http'}://${host}${ctx.pathname}`,
+        defaultTriples: counts.defaultTriples,
+        namedGraphs: counts.namedGraphs,
+      },
+      headerValue(ctx.headers.accept),
+    );
+    return {
+      status: 200,
+      applied: engine.lsn,
+      barrier: 'READ_INDEX',
+      raw: {
+        status: 200,
+        contentType: rendered.contentType,
+        headers: { ...rendered.headers, 'x-nova-applied': String(engine.lsn) },
+        body: rendered.body,
+      },
+    };
+  };
 
-  router.add('GET', '/sparql/graph', (_params, ctx) => {
+  router.add('GET', '/sparql', (_params, ctx) =>
+    ctx.url.searchParams.size === 0 ? sparqlServiceDescription(ctx) : executeSparqlProtocol(ctx),
+  );
+  router.add('POST', '/sparql', (_params, ctx) => executeSparqlProtocol(ctx));
+  router.add('OPTIONS', '/sparql', () => ({
+    status: 204,
+    applied: engine.lsn,
+    headers: {
+      allow: 'GET, POST, OPTIONS',
+      [SPARQL_PROTOCOL_ROUTE_HEADER]: SPARQL_PROTOCOL_ROUTE,
+    },
+  }));
+
+  const serveGraphStore = (ctx: RequestContext, head: boolean): Reply => {
     const graph = resolveGraphStoreTarget(ctx.url);
     const rendered = renderGraphStoreGraph(
       engine.readOntologyGraph(ctx.tenant, graph),
@@ -1651,8 +1692,26 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       raw: {
         status: 200,
         contentType: rendered.contentType,
-        headers: { ...rendered.headers, 'x-nova-applied': String(engine.lsn) },
-        body: rendered.body,
+        headers: {
+          ...rendered.headers,
+          'x-nova-applied': String(engine.lsn),
+          ...(head ? { 'content-length': String(Buffer.byteLength(rendered.body, 'utf8')) } : {}),
+        },
+        body: head ? '' : rendered.body,
+      },
+    };
+  };
+
+  router.add('GET', '/sparql/graph', (_params, ctx) => serveGraphStore(ctx, false));
+  router.add('HEAD', '/sparql/graph', (_params, ctx) => serveGraphStore(ctx, true));
+  router.add('OPTIONS', '/sparql/graph', (_params, ctx) => {
+    resolveGraphStoreTarget(ctx.url);
+    return {
+      status: 204,
+      applied: engine.lsn,
+      headers: {
+        allow: 'GET, HEAD, OPTIONS',
+        [SPARQL_PROTOCOL_ROUTE_HEADER]: SPARQL_PROTOCOL_ROUTE,
       },
     };
   });
