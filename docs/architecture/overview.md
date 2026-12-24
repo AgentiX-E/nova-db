@@ -815,7 +815,9 @@ node HTTP composition root only when their capability switch is enabled:
   dropped from 1.329 s to 119.24 ms. D-M4 also adds `limits.monitorOutOfOrderWindowMs`
   (default `0`, range `0..86400000`) so parallel remote-write loaders can deliver samples
   within the window behind a series watermark; the TSBS benchmark now uses `--workers 4`
-  inside a one-hour window (local Tier B 31,474.01 samples/s, query p50 1.519 ms). Honest limits:
+  inside a one-hour window (local Tier B 31,474.01 samples/s, query p50 1.519 ms; runner Tier A
+  39,887.07 samples/s, query p50 1.331 ms; runner 1.34M-series count query p50 288.772 ms
+  from 1.182 s). Honest limits:
   Strict out-of-order rejection remains the default, only ungrouped scalar aggregations
   are pushed down, PromQL still evaluates matching series in JavaScript without columnar
   storage, and local container numbers are not a SOTA claim. D-N10d extends `promql.ts`, `promql-eval.ts` and `query.ts` with set

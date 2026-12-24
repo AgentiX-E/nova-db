@@ -3148,6 +3148,12 @@ document faces over committed ontology records, with an `ontology` startup block
   (p95 353.825 ms, result `1340000`), down from 1.329 s after D-M3 and 11.731 s after
   D-M2; TSBS cpu-only scale 100 / one hour with 4 workers ingested 360,000 samples in
   11.438 s (31,474.01 samples/s) with the count query p50 1.519 ms returning `1000`.
+  The `monitor-benchmarks` workflow is green on the GitHub-hosted runner (16 GB / 4 vCPU,
+  Tier A): 1.34M-series ingest 28.334 s (47,293.06 samples/s, 1,340 requests, p50 15.713 ms,
+  p95 18.674 ms, p99 35.544 ms, max 139.57 ms) with the count query p50 288.772 ms (p95
+  291.538 ms, result `1340000`), 4.1x faster than D-M3's 1.182 s; TSBS cpu-only with 4
+  workers ingest 9.025 s (39,887.07 samples/s) with the count query p50 1.331 ms returning
+  `1000`.
 - **Honest remaining.** The index is still process memory rebuilt lazily after writes or
   restart, not persisted, not shared across replicas and not updated per sample; only
   ungrouped scalar aggregations over a plain instant selector are pushed down, while grouped

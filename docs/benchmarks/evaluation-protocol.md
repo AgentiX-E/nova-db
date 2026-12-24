@@ -185,7 +185,12 @@ Numbers from different tiers are never combined into a single figure without a l
   local 1.34M-series run takes 38.004 s to ingest (35,259.75 samples/s, p99 33.965 ms) and
   returns `1340000` in 119.24 ms p50 (p95 353.825 ms); a local TSBS cpu-only run with 4
   workers inside a one-hour out-of-order window ingests 360,000 samples in 11.438 s
-  (31,474.01 samples/s) with the count query p50 1.519 ms. The index is in-memory per
+  (31,474.01 samples/s) with the count query p50 1.519 ms. On the GitHub-hosted runner
+  (16 GB / 4 vCPU, Tier A) the D-M4 workflow reports 1.34M-series ingest 28.334 s
+  (47,293.06 samples/s, p50 15.713 ms, p95 18.674 ms, p99 35.544 ms, max 139.57 ms) with the
+  count query p50 288.772 ms (p95 291.538 ms, result `1340000`), 4.1x faster than D-M3's
+  1.182 s; TSBS cpu-only with 4 workers ingest 9.025 s (39,887.07 samples/s) with the count
+  query p50 1.331 ms returning `1000`. The index is in-memory per
   process and rebuilt after writes or restart; ungrouped scalar aggregations are pushed
   down, while other queries still materialize matching series in JavaScript. These runs use `fsync: false`,
   the default query iteration count rather than the release-protocol 30-iteration warm-up,
