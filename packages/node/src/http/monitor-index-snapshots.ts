@@ -3,8 +3,9 @@ import { mkdir, open, rename, unlink } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
+  metricsIndexSnapshotDelta,
   metricsIndexSnapshotLines,
-  parseMetricsIndexSnapshot,
+  parseMetricsIndexSnapshotChain,
   type MetricsIndex,
 } from '@agentix-e/novadb-extension-monitor';
 
@@ -23,9 +24,23 @@ export const MONITOR_INDEX_SNAPSHOT_CHUNK_BYTES = 1 << 20;
 /** Snapshot lines encoded before yielding back to the event loop. */
 export const MONITOR_INDEX_SNAPSHOT_YIELD_LINES = 16;
 
+/**
+ * Delta documents appended after a base snapshot before the store rewrites a
+ * compact base. Bounded chains keep load time proportional to one base plus a
+ * few row chunks while avoiding a full rewrite on every ingest burst.
+ */
+export const MONITOR_INDEX_SNAPSHOT_MAX_DELTAS = 16;
+
 export interface MonitorIndexSnapshotStoreOptions {
   readonly dir: string;
   readonly debounceMs?: number | undefined;
+  /**
+   * Additional snapshot directories consulted after `dir` when the local
+   * snapshot is missing or stale (for example a shared volume written by
+   * another replica). Shared snapshots are read-only for this store: a restore
+   * from them is cached in memory and the next write publishes a local base.
+   */
+  readonly readDirs?: readonly string[] | undefined;
 }
 
 interface SnapshotTask {
@@ -33,55 +48,109 @@ interface SnapshotTask {
   readonly table: string;
   readonly revision: number;
   readonly index: MetricsIndex;
+  /** Inserted rows since the last published revision, or null for a full rewrite. */
+  readonly rows: readonly Readonly<Record<string, unknown>>[] | null;
+}
+
+interface PublishedSnapshot {
+  readonly revision: number;
+  readonly checksum: string;
+  readonly deltas: number;
 }
 
 async function releaseFile(handle: FileHandle): Promise<void> {
   await handle.close();
 }
 
+function keyFor(tenant: string, table: string): string {
+  return `${tenant}\u0000${table}`;
+}
+
 /**
  * Persist metrics index snapshots next to the WAL. Snapshots are validated
- * against the engine table revision and a checksum on load, so a stale,
- * truncated or corrupt file only costs a rebuild and never returns wrong data.
+ * against the engine table revision and an unbroken checksum chain on load, so
+ * a stale, truncated or corrupt file only costs a rebuild and never returns
+ * wrong data. Insert-only refreshes append compact row deltas to the base
+ * snapshot; rebuilds, overwrites, deletes and full chains compact with one
+ * atomic base rewrite.
  */
 export class MonitorIndexSnapshotStore {
   readonly #dir: string;
+  readonly #readDirs: readonly string[];
   readonly #debounceMs: number;
   readonly #pending = new Map<string, SnapshotTask>();
   readonly #timers = new Map<string, ReturnType<typeof setTimeout>>();
+  readonly #published = new Map<string, PublishedSnapshot>();
   #queue: Promise<void> = Promise.resolve();
   #sequence = 0;
 
   constructor(options: MonitorIndexSnapshotStoreOptions) {
     this.#dir = options.dir;
+    this.#readDirs = options.readDirs ?? [];
     this.#debounceMs = options.debounceMs ?? MONITOR_INDEX_SNAPSHOT_DEBOUNCE_MS;
   }
 
   /** Deterministic, collision-free file name for one tenant/table pair. */
   pathFor(tenant: string, table: string): string {
-    const tenantPart = Buffer.from(tenant, 'utf8').toString('base64url');
-    const tablePart = Buffer.from(table, 'utf8').toString('base64url');
-    return join(this.#dir, `${tenantPart}.${tablePart}.ndjson`);
+    return this.#pathIn(this.#dir, tenant, table);
   }
 
-  /** Load a snapshot when it exists and matches the expected revision. */
+  #pathIn(dir: string, tenant: string, table: string): string {
+    const tenantPart = Buffer.from(tenant, 'utf8').toString('base64url');
+    const tablePart = Buffer.from(table, 'utf8').toString('base64url');
+    return join(dir, `${tenantPart}.${tablePart}.ndjson`);
+  }
+
+  /**
+   * Load a snapshot when it exists and its chain ends at `revision`. The local
+   * directory is tried first; configured shared directories are consulted in
+   * order when the local snapshot is missing or stale.
+   */
   load(tenant: string, table: string, revision: number): MetricsIndex | null {
-    let text: string;
-    try {
-      text = readFileSync(this.pathFor(tenant, table), 'utf8');
-    } catch {
-      return null;
+    const candidates = [this.#dir, ...this.#readDirs];
+    for (let index = 0; index < candidates.length; index += 1) {
+      let text: string;
+      try {
+        text = readFileSync(this.#pathIn(candidates[index]!, tenant, table), 'utf8');
+      } catch {
+        continue;
+      }
+      const parsed = parseMetricsIndexSnapshotChain(text, revision);
+      if (parsed === null) continue;
+      if (index === 0) {
+        this.#published.set(keyFor(tenant, table), {
+          revision: parsed.revision,
+          checksum: parsed.checksum,
+          deltas: parsed.documents - 1,
+        });
+      }
+      return parsed.index;
     }
-    return parseMetricsIndexSnapshot(text, revision);
+    return null;
   }
 
   /**
    * Queue `index` to be written after a short idle delay. Repeated calls for
-   * the same table collapse into one write of the latest index.
+   * the same table collapse into one write of the latest index. `rows` are the
+   * rows inserted since the previous published revision, letting the write
+   * append a delta document; calls without rows (or after a rebuild) rewrite
+   * the base snapshot atomically.
    */
-  schedule(tenant: string, table: string, revision: number, index: MetricsIndex): void {
-    const key = `${tenant}\u0000${table}`;
-    this.#pending.set(key, { tenant, table, revision, index });
+  schedule(
+    tenant: string,
+    table: string,
+    revision: number,
+    index: MetricsIndex,
+    rows?: readonly Readonly<Record<string, unknown>>[],
+  ): void {
+    const key = keyFor(tenant, table);
+    const existing = this.#pending.get(key);
+    const rowsGiven = rows !== undefined && rows.length > 0;
+    const mergedRows =
+      rowsGiven && (existing === undefined || existing.rows !== null)
+        ? [...(existing?.rows ?? []), ...rows]
+        : null;
+    this.#pending.set(key, { tenant, table, revision, index, rows: mergedRows });
     const armed = this.#timers.get(key);
     if (armed !== undefined) clearTimeout(armed);
     const timer = setTimeout(() => {
@@ -115,15 +184,62 @@ export class MonitorIndexSnapshotStore {
 
   async #write(task: SnapshotTask): Promise<void> {
     await mkdir(this.#dir, { recursive: true });
+    const key = keyFor(task.tenant, task.table);
+    const published = this.#published.get(key);
+    if (
+      task.rows !== null &&
+      published !== undefined &&
+      published.deltas < MONITOR_INDEX_SNAPSHOT_MAX_DELTAS &&
+      task.revision > published.revision
+    ) {
+      const delta = metricsIndexSnapshotDelta({
+        revision: task.revision,
+        baseRevision: published.revision,
+        baseChecksum: published.checksum,
+        rows: task.rows,
+        series: task.index.seriesCount,
+        samples: task.index.sampleCount,
+      });
+      if (await this.#appendDelta(task, delta.lines)) {
+        this.#published.set(key, {
+          revision: task.revision,
+          checksum: delta.checksum,
+          deltas: published.deltas + 1,
+        });
+        return;
+      }
+    }
+    await this.#writeBase(task);
+  }
+
+  async #appendDelta(task: SnapshotTask, lines: readonly string[]): Promise<boolean> {
+    const target = this.pathFor(task.tenant, task.table);
+    try {
+      const handle = await open(target, 'a');
+      try {
+        await handle.write(`${lines.join('\n')}\n`);
+      } finally {
+        await handle.close();
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async #writeBase(task: SnapshotTask): Promise<void> {
     const target = this.pathFor(task.tenant, task.table);
     const temp = `${target}.${process.pid}.${this.#sequence}.tmp`;
     this.#sequence += 1;
     const handle = await open(temp, 'w');
+    let checksum = '';
     try {
+      const sequence = metricsIndexSnapshotLines(task.index, task.revision);
       let chunk = '';
       let linesInBatch = 0;
-      for (const line of metricsIndexSnapshotLines(task.index, task.revision)) {
-        chunk += `${line}\n`;
+      let step = sequence.next();
+      while (!step.done) {
+        chunk += `${step.value}\n`;
         linesInBatch += 1;
         if (linesInBatch >= MONITOR_INDEX_SNAPSHOT_YIELD_LINES) {
           linesInBatch = 0;
@@ -133,7 +249,9 @@ export class MonitorIndexSnapshotStore {
           await handle.write(chunk);
           chunk = '';
         }
+        step = sequence.next();
       }
+      checksum = step.value;
       if (chunk.length > 0) await handle.write(chunk);
       await handle.close();
       await rename(temp, target);
@@ -142,5 +260,10 @@ export class MonitorIndexSnapshotStore {
       await unlink(temp);
       throw error;
     }
+    this.#published.set(keyFor(task.tenant, task.table), {
+      revision: task.revision,
+      checksum,
+      deltas: 0,
+    });
   }
 }

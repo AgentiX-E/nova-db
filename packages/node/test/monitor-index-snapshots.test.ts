@@ -15,11 +15,13 @@ import {
   MetricsIndex,
   metricsIndexSnapshotLines,
   parseMetricsIndexSnapshot,
+  parseMetricsIndexSnapshotChain,
 } from '@agentix-e/novadb-extension-monitor';
 import { parseUserConfig } from '../src/config.ts';
 import { createNovaServer, type NovaServer } from '../src/http/server.ts';
 import {
   MONITOR_INDEX_SNAPSHOT_DIR,
+  MONITOR_INDEX_SNAPSHOT_MAX_DELTAS,
   MonitorIndexSnapshotStore,
 } from '../src/http/monitor-index-snapshots.ts';
 
@@ -58,13 +60,17 @@ interface RunningServer {
   dir: string;
 }
 
-async function start(dir: string, debounceMs = 0): Promise<RunningServer> {
+async function start(
+  dir: string,
+  debounceMs = 0,
+  readDirs?: readonly string[],
+): Promise<RunningServer> {
   const config = parseUserConfig({
     dataDir: dir,
     listen: { host: '127.0.0.1', port: 0 },
     storage: { fsync: false },
   });
-  const server = createNovaServer(config, { monitorIndexSnapshots: { debounceMs } });
+  const server = createNovaServer(config, { monitorIndexSnapshots: { debounceMs, readDirs } });
   const { host, port } = await server.listen();
   return { base: `http://${host}:${port}`, server, dir };
 }
@@ -396,5 +402,295 @@ test('snapshot store merges schedules, flushes chunks and tolerates write failur
     assert.equal(failureStore.load('t', 'tbl', 1), null);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('snapshot store appends delta chains, compacts them and falls back to base rewrites', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-monitor-delta-'));
+  try {
+    const store = new MonitorIndexSnapshotStore({ dir: join(dir, 'snaps') });
+    const rows1 = [{ id: '1', name: 'up', value: 1, timestamp: '1000000000', attributes: { job: 'a' } }];
+    const index = MetricsIndex.fromRows(rows1);
+    store.schedule('t', 'delta', 3, index);
+    await store.flush();
+    const file = store.pathFor('t', 'delta');
+    const baseLines = readFileSync(file, 'utf8').split('\n').filter((line) => line.length > 0);
+    assert.equal(baseLines.length, 3);
+    assert.equal(store.load('t', 'delta', 3)!.seriesCount, 1);
+
+    // A delta schedule appends one row document after the base snapshot.
+    const rows2 = [
+      { id: '2', name: 'up', value: 2, timestamp: '2000000000', attributes: { job: 'b' } },
+      { id: '3', name: 'up', value: 5, timestamp: '2000000000', attributes: { job: 'a' } },
+    ];
+    index.insertRows(rows2);
+    store.schedule('t', 'delta', 4, index, rows2);
+    await store.flush();
+    const chained = readFileSync(file, 'utf8');
+    assert.match(chained, /"kind":"delta"/);
+    const restored = store.load('t', 'delta', 4);
+    assert.notEqual(restored, null);
+    assert.equal(restored!.seriesCount, 2);
+    assert.deepEqual(restored!.allSeries(), index.allSeries());
+    assert.equal(store.load('t', 'delta', 3), null);
+
+    // Pending schedules merge their rows into one delta covering both revisions.
+    const rows3 = [{ id: '4', name: 'up', value: 3, timestamp: '3000000000', attributes: { job: 'c' } }];
+    const rows4 = [{ id: '5', name: 'up', value: 4, timestamp: '4000000000', attributes: { job: 'd' } }];
+    index.insertRows(rows3);
+    index.insertRows(rows4);
+    store.schedule('t', 'delta', 5, index, rows3);
+    store.schedule('t', 'delta', 6, index, rows4);
+    await store.flush();
+    const merged = store.load('t', 'delta', 6);
+    assert.notEqual(merged, null);
+    assert.equal(merged!.seriesCount, 4);
+
+    // Fill the chain up to the delta limit, then observe one compacting base rewrite.
+    let revision = 6;
+    let appended = 0;
+    while (appended < MONITOR_INDEX_SNAPSHOT_MAX_DELTAS - 2) {
+      revision += 1;
+      appended += 1;
+      const rows = [
+        {
+          id: `m${appended}`,
+          name: 'up',
+          value: appended,
+          timestamp: String((revision + 10) * 1_000_000_000),
+          attributes: { job: `j${appended}` },
+        },
+      ];
+      index.insertRows(rows);
+      store.schedule('t', 'delta', revision, index, rows);
+      await store.flush();
+    }
+    assert.match(readFileSync(file, 'utf8'), /"kind":"delta"/);
+    revision += 1;
+    const compactRows = [
+      {
+        id: 'compact',
+        name: 'up',
+        value: 9,
+        timestamp: String((revision + 10) * 1_000_000_000),
+        attributes: { job: 'compact' },
+      },
+    ];
+    index.insertRows(compactRows);
+    store.schedule('t', 'delta', revision, index, compactRows);
+    await store.flush();
+    const compacted = readFileSync(file, 'utf8');
+    assert.doesNotMatch(compacted, /"kind":"delta"/);
+    const compactRestored = store.load('t', 'delta', revision);
+    assert.notEqual(compactRestored, null);
+    assert.equal(compactRestored!.seriesCount, index.seriesCount);
+
+    // Non-increasing revisions and empty row lists rewrite the base atomically.
+    store.schedule('t', 'delta', revision, index, compactRows);
+    await store.flush();
+    assert.doesNotMatch(readFileSync(file, 'utf8'), /"kind":"delta"/);
+    store.schedule('t', 'delta', revision + 1, index, []);
+    await store.flush();
+    assert.doesNotMatch(readFileSync(file, 'utf8'), /"kind":"delta"/);
+    assert.notEqual(store.load('t', 'delta', revision + 1), null);
+
+    // A full schedule queued after a delta schedule wins; a delta queued after
+    // a full schedule also keeps the full rewrite.
+    const fullRows = [
+      {
+        id: 'full',
+        name: 'up',
+        value: 12,
+        timestamp: String((revision + 20) * 1_000_000_000),
+        attributes: { job: 'full' },
+      },
+    ];
+    index.insertRows(fullRows);
+    revision += 2;
+    store.schedule('t', 'delta', revision, index, fullRows);
+    store.schedule('t', 'delta', revision, index);
+    await store.flush();
+    assert.doesNotMatch(readFileSync(file, 'utf8'), /"kind":"delta"/);
+    assert.equal(store.load('t', 'delta', revision)!.seriesCount, index.seriesCount);
+    revision += 1;
+    store.schedule('t', 'delta', revision, index);
+    store.schedule('t', 'delta', revision, index, fullRows);
+    await store.flush();
+    assert.doesNotMatch(readFileSync(file, 'utf8'), /"kind":"delta"/);
+    assert.equal(store.load('t', 'delta', revision)!.seriesCount, index.seriesCount);
+
+    // A delta append failure (target replaced by a directory) falls back to the
+    // base rewrite, which also fails on the same target and is swallowed.
+    rmSync(file);
+    mkdirSync(file, { recursive: true });
+    const failedRows = [
+      {
+        id: 'failed',
+        name: 'up',
+        value: 13,
+        timestamp: String((revision + 30) * 1_000_000_000),
+        attributes: { job: 'failed' },
+      },
+    ];
+    index.insertRows(failedRows);
+    store.schedule('t', 'delta', revision + 1, index, failedRows);
+    await store.flush();
+    assert.deepEqual(
+      readdirSync(join(dir, 'snaps')).filter((name) => name.endsWith('.tmp')),
+      [],
+    );
+    assert.equal(store.load('t', 'delta', revision + 1), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('snapshot store restores from shared directories and keeps local snapshots authoritative', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-monitor-readdirs-'));
+  try {
+    const sharedDir = join(dir, 'shared');
+    const writer = new MonitorIndexSnapshotStore({ dir: sharedDir });
+    const rows = [{ id: '1', name: 'up', value: 1, timestamp: '1000000000', attributes: { job: 'a' } }];
+    const index = MetricsIndex.fromRows(rows);
+    writer.schedule('t', 'shared', 1, index);
+    await writer.flush();
+
+    const local = new MonitorIndexSnapshotStore({
+      dir: join(dir, 'local'),
+      readDirs: [join(dir, 'missing'), sharedDir],
+    });
+    const fromShared = local.load('t', 'shared', 1);
+    assert.notEqual(fromShared, null);
+    assert.equal(fromShared!.seriesCount, 1);
+
+    // A shared restore does not claim a local chain; the next delta schedule
+    // publishes a local base snapshot.
+    const rowsB = [{ id: '2', name: 'up', value: 9, timestamp: '9000000000', attributes: { job: 'z' } }];
+    index.insertRows(rowsB);
+    local.schedule('t', 'shared', 2, index, rowsB);
+    await local.flush();
+    assert.doesNotMatch(readFileSync(local.pathFor('t', 'shared'), 'utf8'), /"kind":"delta"/);
+    assert.equal(local.load('t', 'shared', 2)!.seriesCount, 2);
+
+    // A valid local snapshot wins over a shared one at the same revision.
+    assert.equal(local.load('t', 'shared', 2)!.allSeries()[1]!.labels['job'], 'z');
+
+    // When neither a local nor a shared snapshot matches, load returns null.
+    assert.equal(local.load('t', 'shared', 3), null);
+    assert.equal(local.load('t', 'other', 1), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('insert-only refresh appends a delta document and restores the chain after restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-monitor-delta-server-'));
+  let running = await start(dir);
+  try {
+    await writeText(running.base, 'm{job="a"} 1 1700000000000\n');
+    assert.equal(
+      vectorValue(await query(running.base, '/api/v1/query?query=m&time=1700000000'), 'a'),
+      '1',
+    );
+    const firstRevision = running.server.engine.tableRevision('obs_metrics', 'default');
+    await running.server.close();
+
+    const path = snapshotPath(dir, 'default', 'obs_metrics');
+    assert.equal(parseMetricsIndexSnapshotChain(readFileSync(path, 'utf8'), firstRevision)!.documents, 1);
+
+    running = await start(dir);
+    assert.equal(
+      vectorValue(await query(running.base, '/api/v1/query?query=m&time=1700000000'), 'a'),
+      '1',
+    );
+    await writeText(running.base, 'm{job="b"} 2 1700000000000\n');
+    assert.equal(
+      vectorValue(await query(running.base, '/api/v1/query?query=m&time=1700000000'), 'b'),
+      '2',
+    );
+    const secondRevision = running.server.engine.tableRevision('obs_metrics', 'default');
+    assert.ok(secondRevision > firstRevision);
+    await running.server.close();
+
+    const chain = parseMetricsIndexSnapshotChain(readFileSync(path, 'utf8'), secondRevision);
+    assert.notEqual(chain, null);
+    assert.equal(chain!.documents, 2);
+    assert.equal(chain!.index.seriesCount, 2);
+
+    running = await start(dir);
+    const restored = await query(running.base, '/api/v1/query?query=m&time=1700000000');
+    assert.equal(vectorValue(restored, 'a'), '1');
+    assert.equal(vectorValue(restored, 'b'), '2');
+    await running.server.close();
+  } finally {
+    await running.server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('replica restores another replica snapshot from a shared directory', async () => {
+  const sharedDir = mkdtempSync(join(tmpdir(), 'novadb-monitor-shared-'));
+  const replicaDir = mkdtempSync(join(tmpdir(), 'novadb-monitor-replica-'));
+  let writer = await start(sharedDir);
+  let replica = await start(replicaDir);
+  try {
+    const body = 'm{job="a"} 1 1700000000000\n';
+    await writeText(writer.base, body);
+    assert.equal(
+      vectorValue(await query(writer.base, '/api/v1/query?query=m&time=1700000000'), 'a'),
+      '1',
+    );
+    const revision = writer.server.engine.tableRevision('obs_metrics', 'default');
+    await writer.server.close();
+
+    await writeText(replica.base, body);
+    await query(replica.base, '/api/v1/query?query=m&time=1700000000');
+    await replica.server.close();
+    const localPath = snapshotPath(replicaDir, 'default', 'obs_metrics');
+    const sharedPath = snapshotPath(sharedDir, 'default', 'obs_metrics');
+    // Remove the replica's own snapshot and poison the writer's shared copy:
+    // serving 999 proves the replica restored the shared document instead of
+    // rebuilding from its own rows.
+    rmSync(localPath);
+    rewriteSnapshot(sharedPath, revision, revision, (series) => {
+      seriesByJob(series, 'a').samples[0]!.value = 999;
+    });
+    const readDirs = [join(sharedDir, MONITOR_INDEX_SNAPSHOT_DIR)];
+    replica = await start(replicaDir, 0, readDirs);
+    assert.equal(
+      vectorValue(await query(replica.base, '/api/v1/query?query=m&time=1700000000'), 'a'),
+      '999',
+    );
+    await replica.server.close();
+
+    // A stale local snapshot falls through to the shared copy.
+    const stale = new MetricsIndex([
+      { labels: { __name__: 'm', job: 'a' }, samples: [{ timestampMs: 1_700_000_000_000, value: 555 }] },
+    ]);
+    writeFileSync(
+      localPath,
+      `${[...metricsIndexSnapshotLines(stale, revision + 5)].join('\n')}\n`,
+      'utf8',
+    );
+    replica = await start(replicaDir, 0, readDirs);
+    assert.equal(
+      vectorValue(await query(replica.base, '/api/v1/query?query=m&time=1700000000'), 'a'),
+      '999',
+    );
+    await replica.server.close();
+
+    // With the shared copy corrupt, the replica rebuilds from its engine rows.
+    writeFileSync(sharedPath, 'corrupt\n', 'utf8');
+    replica = await start(replicaDir, 0, readDirs);
+    assert.equal(
+      vectorValue(await query(replica.base, '/api/v1/query?query=m&time=1700000000'), 'a'),
+      '1',
+    );
+    await replica.server.close();
+  } finally {
+    await writer.server.close();
+    await replica.server.close();
+    rmSync(sharedDir, { recursive: true, force: true });
+    rmSync(replicaDir, { recursive: true, force: true });
   }
 });

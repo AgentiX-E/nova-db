@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import { deflateRawSync } from 'node:zlib';
 import {
   METRICS_INDEX_SNAPSHOT_CHUNK_SERIES,
+  METRICS_INDEX_SNAPSHOT_DELTA_CHUNK_ROWS,
   METRICS_INDEX_SNAPSHOT_VERSION,
   MetricsIndex,
   encodeMetricSeriesChunk,
+  metricsIndexSnapshotDelta,
   metricsIndexSnapshotLines,
   parseMetricsIndexSnapshot,
+  parseMetricsIndexSnapshotChain,
 } from '../src/index.ts';
 import { parsePromql } from '../src/promql.ts';
 import type { PromqlSeries } from '../src/promql-eval.ts';
@@ -283,3 +286,294 @@ test('metrics index snapshot rejects invalid revisions and malformed input', () 
 function lineWithBlank(headerLine: string, chunk: string): string {
   return `${headerLine}\n\n${chunk}\n`;
 }
+
+function serializeWithChecksum(
+  index: MetricsIndex,
+  revision: number,
+): { readonly lines: readonly string[]; readonly checksum: string } {
+  const iterator = metricsIndexSnapshotLines(index, revision);
+  const lines: string[] = [];
+  let step = iterator.next();
+  while (!step.done) {
+    lines.push(step.value);
+    step = iterator.next();
+  }
+  return { lines, checksum: step.value };
+}
+
+function rowsChunkLine(rows: readonly unknown[]): string {
+  const compressed = deflateRawSync(Buffer.from(JSON.stringify(rows), 'utf8'));
+  return JSON.stringify({ r: compressed.toString('base64') });
+}
+
+function deltaHeader(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    v: METRICS_INDEX_SNAPSHOT_VERSION,
+    kind: 'delta',
+    revision: 8,
+    baseRevision: 7,
+    baseChecksum: 'deadbeef',
+    rows: 1,
+    series: 1,
+    samples: 1,
+    chunks: 1,
+    ...overrides,
+  };
+}
+
+test('metrics index snapshot appends delta documents and restores the chain', () => {
+  const index = sampleIndex();
+  const base = serializeWithChecksum(index, 7);
+  assert.match(base.checksum, /^[0-9a-f]{8}$/);
+
+  const rows = [
+    { name: 'up', value: 7, timestamp: '2000000000', attributes: { job: 'cache' } },
+    { name: 'up', value: 9, timestamp: '6000000000', attributes: { job: 'api' } },
+  ];
+  const expected = new MetricsIndex(index.allSeries());
+  expected.insertRows(rows);
+  const first = metricsIndexSnapshotDelta({
+    revision: 8,
+    baseRevision: 7,
+    baseChecksum: base.checksum,
+    rows,
+    series: expected.seriesCount,
+    samples: expected.sampleCount,
+  });
+  assert.deepEqual(JSON.parse(first.lines[0]!), deltaHeader({
+    baseChecksum: base.checksum,
+    rows: 2,
+    series: expected.seriesCount,
+    samples: expected.sampleCount,
+  }));
+  assert.match(first.checksum, /^[0-9a-f]{8}$/);
+  assert.equal(JSON.parse(first.lines.at(-1)!).checksum, first.checksum);
+
+  const chainText = `${base.lines.join('\n')}\n${first.lines.join('\n')}\n`;
+  for (const text of [chainText, chainText.slice(0, -1)]) {
+    const parsed = parseMetricsIndexSnapshotChain(text, 8);
+    assert.notEqual(parsed, null);
+    assert.equal(parsed!.revision, 8);
+    assert.equal(parsed!.checksum, first.checksum);
+    assert.equal(parsed!.documents, 2);
+    assert.equal(parsed!.index.seriesCount, expected.seriesCount);
+    assert.equal(parsed!.index.sampleCount, expected.sampleCount);
+    assert.deepEqual(parsed!.index.allSeries(), expected.allSeries());
+    assert.notEqual(parseMetricsIndexSnapshot(text, 8), null);
+    assert.equal(parseMetricsIndexSnapshotChain(text, 7), null);
+    assert.equal(parseMetricsIndexSnapshotChain(text, 9), null);
+  }
+
+  const rows2 = [{ name: 'up', value: 11, timestamp: '7000000000', attributes: { job: 'api' } }];
+  const expected2 = new MetricsIndex(expected.allSeries());
+  expected2.insertRows(rows2);
+  const second = metricsIndexSnapshotDelta({
+    revision: 9,
+    baseRevision: 8,
+    baseChecksum: first.checksum,
+    rows: rows2,
+    series: expected2.seriesCount,
+    samples: expected2.sampleCount,
+  });
+  const twoDeltas = `${chainText}${second.lines.join('\n')}\n`;
+  const parsedTwo = parseMetricsIndexSnapshotChain(twoDeltas, 9);
+  assert.notEqual(parsedTwo, null);
+  assert.equal(parsedTwo!.documents, 3);
+  assert.deepEqual(parsedTwo!.index.allSeries(), expected2.allSeries());
+
+  // Empty deltas keep the chain valid without carrying rows.
+  const emptyDelta = metricsIndexSnapshotDelta({
+    revision: 10,
+    baseRevision: 9,
+    baseChecksum: second.checksum,
+    rows: [],
+    series: expected2.seriesCount,
+    samples: expected2.sampleCount,
+  });
+  assert.deepEqual(JSON.parse(emptyDelta.lines[0]!), deltaHeader({
+    revision: 10,
+    baseRevision: 9,
+    baseChecksum: second.checksum,
+    rows: 0,
+    series: expected2.seriesCount,
+    samples: expected2.sampleCount,
+    chunks: 0,
+  }));
+  assert.equal(emptyDelta.lines.length, 2);
+  const parsedEmpty = parseMetricsIndexSnapshotChain(
+    `${twoDeltas}${emptyDelta.lines.join('\n')}\n`,
+    10,
+  );
+  assert.notEqual(parsedEmpty, null);
+  assert.equal(parsedEmpty!.documents, 4);
+  assert.deepEqual(parsedEmpty!.index.allSeries(), expected2.allSeries());
+});
+
+test('metrics index delta spans row chunks and rejects invalid inputs', () => {
+  const index = new MetricsIndex([]);
+  const base = serializeWithChecksum(index, 1);
+  const rows = Array.from({ length: METRICS_INDEX_SNAPSHOT_DELTA_CHUNK_ROWS + 1 }, (_, i) => ({
+    name: 'hc',
+    value: i,
+    timestamp: String((i + 1) * 1_000_000_000),
+    attributes: { id: `id_${i % 300}` },
+  }));
+  const expected = new MetricsIndex([]);
+  expected.insertRows(rows);
+  const delta = metricsIndexSnapshotDelta({
+    revision: 2,
+    baseRevision: 1,
+    baseChecksum: base.checksum,
+    rows,
+    series: expected.seriesCount,
+    samples: expected.sampleCount,
+  });
+  assert.equal(JSON.parse(delta.lines[0]!).chunks, 2);
+  assert.equal(delta.lines.length, 4);
+  const parsed = parseMetricsIndexSnapshotChain(
+    `${base.lines.join('\n')}\n${delta.lines.join('\n')}\n`,
+    2,
+  );
+  assert.notEqual(parsed, null);
+  assert.equal(parsed!.index.seriesCount, expected.seriesCount);
+  assert.equal(parsed!.index.sampleCount, expected.sampleCount);
+
+  const valid = {
+    revision: 8,
+    baseRevision: 7,
+    baseChecksum: 'deadbeef',
+    rows: [],
+    series: 0,
+    samples: 0,
+  };
+  for (const bad of [
+    { ...valid, revision: 7 },
+    { ...valid, revision: 6 },
+    { ...valid, revision: 8.5 },
+    { ...valid, baseRevision: 7.5 },
+    { ...valid, baseRevision: -1 },
+    { ...valid, baseChecksum: 'DEADBEEF' },
+    { ...valid, baseChecksum: 'xyz' },
+    { ...valid, series: -1 },
+    { ...valid, samples: 1.5 },
+  ]) {
+    assert.throws(() => metricsIndexSnapshotDelta(bad), RangeError);
+  }
+});
+
+test('metrics index snapshot chain rejects broken links, headers and bodies', () => {
+  const index = sampleIndex();
+  const base = serializeWithChecksum(index, 7);
+  const baseText = `${base.lines.join('\n')}\n`;
+  const rows = [{ name: 'up', value: 3, timestamp: '1000000', attributes: { job: 'a' } }];
+  const rowsChunk = rowsChunkLine(rows);
+  const linked = deltaHeader({ baseChecksum: base.checksum });
+  const linkedLine = JSON.stringify(linked);
+  const expected = new MetricsIndex(index.allSeries());
+  expected.insertRows(rows);
+  const goodDelta = withTrailer(
+    JSON.stringify(deltaHeader({
+      baseChecksum: base.checksum,
+      series: expected.seriesCount,
+      samples: expected.sampleCount,
+    })),
+    [rowsChunk],
+  );
+  const validChain = `${baseText}${goodDelta}\n`;
+  assert.notEqual(parseMetricsIndexSnapshotChain(validChain, 8), null);
+
+  const rejects = (text: string, expectedRevision = 8): void => {
+    assert.equal(parseMetricsIndexSnapshotChain(text, expectedRevision), null, text.slice(0, 80));
+  };
+
+  // A file must start with a base document and may only append deltas.
+  rejects(withTrailer(linkedLine, [rowsChunk]));
+  rejects(`${baseText}${baseText}`);
+  // Broken chain links and non-increasing revisions.
+  rejects(`${baseText}${withTrailer(JSON.stringify({ ...linked, baseRevision: 6 }), [rowsChunk])}\n`);
+  rejects(`${baseText}${withTrailer(JSON.stringify({ ...linked, baseChecksum: '00000000' }), [rowsChunk])}\n`);
+  rejects(`${baseText}${withTrailer(JSON.stringify(deltaHeader({ revision: 7 })), [rowsChunk])}\n`);
+  // Header validation.
+  for (const bad of [
+    { v: 1 },
+    { kind: 'other' },
+    { revision: -1 },
+    { revision: 1.5 },
+    { revision: '8' },
+    { baseRevision: -1 },
+    { baseRevision: '7' },
+    { baseChecksum: 5 },
+    { baseChecksum: 'XYZ' },
+    { baseChecksum: 'DEADBEEF' },
+    { rows: -1 },
+    { rows: '1' },
+    { series: -1 },
+    { series: 1.5 },
+    { samples: -1 },
+    { samples: '1' },
+    { chunks: -1 },
+    { chunks: '1' },
+  ]) {
+    const header = deltaHeader({ baseChecksum: base.checksum, ...bad });
+    rejects(`${baseText}${withTrailer(JSON.stringify(header), [rowsChunk])}\n`);
+  }
+  // Base header revision validation.
+  assert.equal(
+    parseMetricsIndexSnapshot(
+      withTrailer(
+        JSON.stringify({
+          v: METRICS_INDEX_SNAPSHOT_VERSION,
+          revision: -1,
+          series: 1,
+          samples: 1,
+          segments: 1,
+          chunks: 1,
+        }),
+        [chunkLine([{ labels: { __name__: 'up' }, samples: [{ timestampMs: 1_000, value: 1 }] }])],
+      ),
+      0,
+    ),
+    null,
+  );
+  // Document boundary validation.
+  rejects('{"checksum":"00000000"}\n');
+  rejects(`${baseText}{"checksum":"00000000"}\n`);
+  const headerOnly = JSON.stringify(deltaHeader({ baseChecksum: base.checksum }));
+  rejects(`${baseText}${headerOnly}\n`);
+  rejects(`${baseText}${headerOnly}\n${rowsChunk}\n{"checksum":5}\n`);
+  rejects(`${baseText}${headerOnly}\n${rowsChunk}\n{"checksum":"00000000"}\n`);
+  rejects(`${baseText}${headerOnly}\n${rowsChunk}\nnot json\n`);
+  rejects(`${baseText}${headerOnly}\n[]\n{"checksum":"00000000"}\n`);
+  rejects(`${baseText}${withTrailer(headerOnly, [JSON.stringify({ r: 5 })])}\n`);
+  rejects(`${baseText}${withTrailer(headerOnly, ['{}'])}\n`);
+  // Row chunk decoding and counts.
+  for (const encoded of ['abc', '!!!!', JSON.stringify({ r: deflateRawSync(Buffer.from('{', 'utf8')).toString('base64') }), JSON.stringify({ r: deflateRawSync(Buffer.from('{}', 'utf8')).toString('base64') }), rowsChunkLine([1])]) {
+    const body = encoded.startsWith('{') ? encoded : JSON.stringify({ r: encoded });
+    rejects(`${baseText}${withTrailer(headerOnly, [body])}\n`);
+  }
+  rejects(`${baseText}${withTrailer(JSON.stringify(deltaHeader({ baseChecksum: base.checksum, chunks: 2 })), [rowsChunk])}\n`);
+  rejects(`${baseText}${withTrailer(JSON.stringify(deltaHeader({ baseChecksum: base.checksum, chunks: 0 })), [rowsChunk])}\n`);
+  rejects(`${baseText}${withTrailer(headerOnly, [rowsChunk, rowsChunk])}\n`);
+  rejects(`${baseText}${withTrailer(JSON.stringify(deltaHeader({ baseChecksum: base.checksum, rows: 2 })), [rowsChunk])}\n`);
+  // Replayed rows must reproduce the header counts.
+  const wrongSeries = withTrailer(
+    JSON.stringify(deltaHeader({
+      baseChecksum: base.checksum,
+      series: expected.seriesCount + 1,
+      samples: expected.sampleCount,
+    })),
+    [rowsChunk],
+  );
+  rejects(`${baseText}${wrongSeries}\n`);
+  const wrongSamples = withTrailer(
+    JSON.stringify(deltaHeader({
+      baseChecksum: base.checksum,
+      series: expected.seriesCount,
+      samples: expected.sampleCount + 1,
+    })),
+    [rowsChunk],
+  );
+  rejects(`${baseText}${wrongSamples}\n`);
+  // Garbage tail after a valid chain rejects the whole file.
+  rejects(validChain + '{}\n');
+});

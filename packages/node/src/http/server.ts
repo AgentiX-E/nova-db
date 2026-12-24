@@ -595,7 +595,10 @@ function parseClusterIncludes(url: URL): ReadonlySet<string> {
 export interface NovaServerOptions {
   readonly ai?: AiPlaneOptions;
   /** Optional tuning for the monitor metrics-index snapshot store. */
-  readonly monitorIndexSnapshots?: { readonly debounceMs?: number | undefined };
+  readonly monitorIndexSnapshots?: {
+    readonly debounceMs?: number | undefined;
+    readonly readDirs?: readonly string[] | undefined;
+  };
 }
 
 /**
@@ -641,6 +644,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       : new MonitorIndexSnapshotStore({
           dir: join(config.dataDir, MONITOR_INDEX_SNAPSHOT_DIR),
           debounceMs: options.monitorIndexSnapshots?.debounceMs,
+          readDirs: options.monitorIndexSnapshots?.readDirs,
         });
   const awsGateway = config.extensions.aws ? createAwsGateway() : null;
   const gcpGateway = config.extensions.gcp ? createGcpGateway() : null;
@@ -756,7 +760,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           }
           cached.index.insertRows(rows);
           cached.revision = revision;
-          monitorIndexSnapshots!.schedule(tenant, table, revision, cached.index);
+          monitorIndexSnapshots!.schedule(tenant, table, revision, cached.index, rows);
           return cached.index;
         }
       }
