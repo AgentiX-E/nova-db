@@ -3860,7 +3860,10 @@ document faces over committed ontology records, with an `ontology` startup block
   100/100/100/100, `turtle.ts` 100/100/100/98.08, `sparql.ts` 99.29/99.29/100/96.6,
   `ontology.ts` 99.56/99.56/100/98.42, `engine.ts` 99.94/99.94/100/98.7, `query.ts`
   100/100/100/99.54; lint clean across 308 modules. `pnpm run verify:sparql` prints the
-  68/41/258 readback with 71 named unsupported cases.
+  68/41/258 readback with 71 named unsupported cases. Pushed commit `59de050`; GitHub-hosted
+  workflow `docs-gate` run `51593296474` succeeds with `product-verify`,
+  `monitor-remote-write-compliance`, `docs-gate` and `sparql-conformance` all green;
+  `Push on master` run `51593295815` and `monitor-benchmarks` run `51593296480` also succeed.
 - **Honest remaining.** The entailment-regime manifests (70 cases) and variable `SERVICE` endpoints
   remain outside the passing profile; TSV support is a harness result-format capability while
   the HTTP query response stays JSON; the federated W3C cases use the harness's local
