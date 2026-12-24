@@ -28,7 +28,8 @@ export const MAX_SERVICE_DISCOVERY_ROUNDS = 8;
  * until no new endpoint appears (bounded by MAX_SERVICE_DISCOVERY_ROUNDS).
  * Constant endpoints also receive left-hand join seeds as a trailing VALUES
  * clause when the seed pass can prove every remote solution binds the pushed
- * variables; variable endpoints keep the unscoped pattern.
+ * variables; variable endpoints receive per-bound-endpoint seeds computed only from
+ * the left solutions that bind that endpoint IRI, falling back to the unscoped pattern.
  */
 export async function queryWithServiceFederation(
   engine: Engine,
@@ -69,7 +70,14 @@ export async function queryWithServiceFederation(
         const sliceKey = serviceSliceKey(binding.key, binding.iri);
         if (fetched.has(sliceKey)) continue;
         fetched.add(sliceKey);
-        concrete.push({ ...pattern, key: sliceKey, iri: binding.iri, variable: null });
+        const seed = seeds.get(sliceKey);
+        concrete.push({
+          ...pattern,
+          key: sliceKey,
+          iri: binding.iri,
+          variable: null,
+          query: seed === undefined ? pattern.query : applyServiceSeeds(pattern.query, seed),
+        });
       }
       if (concrete.length === 0) break;
       for (const [key, slice] of await client.fetchAll(concrete, localWatermark)) {

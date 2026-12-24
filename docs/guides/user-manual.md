@@ -431,22 +431,26 @@ fails closed with `422 FANOUT_SUM_REJECTED` (`context: {function: "SUM",
 federatedVariables, boundary}`); local `SUM` and other aggregates such as `COUNT` are
 unaffected.
 
-Constant `SERVICE <IRI> { ... }` clauses push their left-hand join bindings to the remote
-endpoint (D-N6r). Before fetching, a deterministic seed pass evaluates the query with every
-`SERVICE` clause as the identity join and collects, per clause, the distinct tuples of
-variables that are guaranteed to be bound by the inner group and are bound to an IRI or
-literal in every left-hand solution (at most 64 distinct tuples); blank-node bindings,
-variables that only appear under `OPTIONAL`/`BIND`/`MINUS`/nested `SERVICE` or only in some
-left solutions, and variable `SERVICE ?var` clauses are never pushed, and a clause whose
-observed variable sets disagree across evaluations (for example inside a `GRAPH ?g` loop)
-skips pushdown. The columns are appended to the outbound request as a trailing
-`VALUES (?v ...) { (...) }` clause, and only rows the local join would discard are filtered
-remotely, so result multisets are unchanged; because remote admission runs on the filtered
-result set, a federated query can now pass `maxPathNodes` where the unscoped request would
-trip `SPARQL_POISON_GRAPH`. In a local ablation with 100 remote rows and three local
+`SERVICE` clauses push their left-hand join bindings to the remote endpoint (D-N6r,
+D-N6s). Before fetching, a deterministic seed pass evaluates the query with every `SERVICE`
+clause as the identity join and collects, per clause, the distinct tuples of variables that
+are guaranteed to be bound by the inner group and are bound to an IRI or literal in every
+left-hand solution (at most 64 distinct tuples); blank-node bindings, variables that only
+appear under `OPTIONAL`/`BIND`/`MINUS`/nested `SERVICE` or only in some left solutions are
+never pushed, and a clause whose observed variable sets disagree across evaluations (for
+example inside a `GRAPH ?g` loop) skips pushdown. Constant clauses receive one seed; variable
+`SERVICE ?var` clauses receive one seed per bound endpoint IRI, computed only from the left
+solutions that bind that IRI, while endpoint IRIs discovered only from an earlier remote slice
+fall back to the unscoped pattern. The columns are appended to the outbound request as a
+trailing `VALUES (?v ...) { (...) }` clause, and only rows the local join would discard are
+filtered remotely, so result multisets are unchanged; because remote admission runs on the
+filtered result set, a federated query can now pass `maxPathNodes` where the unscoped request
+would trip `SPARQL_POISON_GRAPH`. In a local ablation with 100 remote rows and three local
 matches, the outbound request grew from 44 to 100 bytes while remote rows served fell from
 100 to 3, the response shrank from 9,431 to 313 bytes and the local join stayed at four
-rows.
+rows; a variable-endpoint ablation with 100 remote rows and one bound subject grows the
+request from 44 to 74 bytes while remote rows served fall from 100 to 1 and the remote JSON
+payload from 9,431 to 141 bytes, keeping the same two-row join.
 
 Vector search uses `lang: "sql"` either with `nearest: {field, vector, k?, scoring?}` or with
 the equivalent text form `SELECT ... ORDER BY cosine(field, $param) DESC [LIMIT n]`
@@ -2116,8 +2120,9 @@ Table creation
 and table policy changes seal a content-addressed table manifest; the query surface evaluates
 the SQL, Cypher, SPARQL (including allowlisted `SERVICE` federation) and runtime `assess`
 profiles described in section 7.2, local vector `nearest` search and durable
-`ONTOLOGY_LOAD`, and refuses variable `SERVICE` endpoints, online or frozen OWL 2 DL
-profiles and unsupported syntax with named errors. Tenant administration covers all 17 methods
+`ONTOLOGY_LOAD`, resolves variable `SERVICE` endpoints through bounded deterministic
+discovery, and refuses online or frozen OWL 2 DL profiles and unsupported syntax with named
+errors. Tenant administration covers all 17 methods
 listed in section 7.4 with governance epochs, dual audit chains and WAL replay. The
 single-node data plane enforces the tenant key space, membership and per-route RBAC
 operations, the tenant root quota (`rows`, `bytes`, `concurrency`) and the per-caller request

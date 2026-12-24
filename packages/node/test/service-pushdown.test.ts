@@ -52,18 +52,26 @@ function seedsFor(
   return [...collectQueryServiceSeeds({ lang: 'sparql', text }, environment(defaultTriples, namedGraphs)).values()];
 }
 
+interface UnitSeedCall {
+  readonly key: string;
+  readonly endpointIri: string | null;
+  readonly seeds: readonly SparqlServiceSeed[];
+}
+
 function unitSeeds(
   text: string,
   triples: readonly RdfTriple[] = [],
   namedGraphs?: ReadonlyMap<string, readonly RdfTriple[]>,
-): { readonly key: string; readonly seeds: readonly SparqlServiceSeed[] }[] {
-  const calls: { key: string; seeds: SparqlServiceSeed[] }[] = [];
+): UnitSeedCall[] {
+  const calls: { key: string; endpointIri: string | null; seeds: SparqlServiceSeed[] }[] = [];
   evaluateSparql(text, triples, {
     maxPathSteps: 64,
     ...(namedGraphs === undefined ? {} : { namedGraphs }),
-    seedServices: (key, seed) => {
-      const existing = calls.find((entry) => entry.key === key);
-      if (existing === undefined) calls.push({ key, seeds: [seed] });
+    seedServices: (key, seed, endpointIri) => {
+      const existing = calls.find(
+        (entry) => entry.key === key && entry.endpointIri === endpointIri,
+      );
+      if (existing === undefined) calls.push({ key, endpointIri, seeds: [seed] });
       else existing.seeds.push(seed);
     },
   });
@@ -200,14 +208,14 @@ test('certainty excludes OPTIONAL, BIND and MINUS bindings and skips empty or bl
   // SERVICE first: the left side is only the empty binding.
   assert.deepEqual(unitSeeds('SELECT * WHERE { SERVICE <urn:ep> { ?s <urn:q> ?r } }'), []);
 
-  // A variable SERVICE endpoint is not seeded: the seed pass treats it as the identity join.
-  assert.deepEqual(
-    unitSeeds(
-      'SELECT * WHERE { VALUES ?ep { <urn:ep> } ?s <urn:p> ?o . SERVICE ?ep { ?s <urn:q> ?r } }',
-      [triple('urn:a', 'urn:p', 'urn:b')],
-    ),
-    [],
+  // A variable SERVICE endpoint is reported per bound endpoint IRI, seeded only from
+  // the left solutions that bind that IRI.
+  const variable = unitSeeds(
+    'SELECT * WHERE { VALUES ?ep { <urn:ep> } ?s <urn:p> ?o . SERVICE ?ep { ?s <urn:q> ?r } }',
+    [triple('urn:a', 'urn:p', 'urn:b')],
   );
+  assert.equal(variable.length, 1);
+  assert.equal(variable[0]!.endpointIri, 'urn:ep');
 
   // Empty left side and empty VALUES table.
   assert.deepEqual(
@@ -294,6 +302,119 @@ test('collectQueryServiceSeeds ignores non-SPARQL requests', () => {
   assert.deepEqual([...collectQueryServiceSeeds(null, environment([])).values()], []);
   assert.deepEqual([...collectQueryServiceSeeds({ lang: 'sql', text: 'SELECT * FROM t' }, environment([])).values()], []);
   assert.deepEqual([...collectQueryServiceSeeds({ lang: 'sparql' }, environment([])).values()], []);
+});
+
+test('variable SERVICE endpoints are seeded per bound endpoint IRI', () => {
+  const data = [
+    triple('urn:a', 'urn:endpoint', 'urn:ep1'),
+    triple('urn:b', 'urn:endpoint', 'urn:ep1'),
+    triple('urn:c', 'urn:endpoint', 'urn:ep2'),
+    triple('urn:d', 'urn:endpoint', 'urn:ep3'),
+  ];
+  const seeded = unitSeeds(
+    'SELECT * WHERE { ?s <urn:endpoint> ?ep . SERVICE ?ep { ?s <urn:q> ?r } }',
+    data,
+  );
+  assert.equal(seeded.length, 3);
+  assert.deepEqual(
+    seeded.map((call) => [call.endpointIri, call.seeds[0]!.variables, call.seeds[0]!.rows]),
+    [
+      ['urn:ep1', ['s'], [[iri('urn:a')], [iri('urn:b')]]],
+      ['urn:ep2', ['s'], [[iri('urn:c')]]],
+      ['urn:ep3', ['s'], [[iri('urn:d')]]],
+    ],
+  );
+
+  // Solutions with an unbound or non-IRI endpoint never produce a seed; optional
+  // variables stay out of the pushed columns.
+  const mixed = unitSeeds(
+    [
+      'SELECT * WHERE {',
+      '  ?s <urn:endpoint> ?ep .',
+      '  OPTIONAL { ?s <urn:maybe> ?m }',
+      '  SERVICE ?ep { ?s <urn:q> ?m }',
+      '}',
+    ].join('\n'),
+    [
+      triple('urn:a', 'urn:endpoint', 'urn:ep1'),
+      triple('urn:b', 'urn:endpoint', 'urn:ep1'),
+      triple('urn:b', 'urn:maybe', 'urn:ep2'),
+      { subject: { kind: 'iri', iri: 'urn:c' }, predicate: 'urn:endpoint', object: { kind: 'literal', value: 'ep2', datatype: null, language: null } },
+    ],
+  );
+  assert.equal(mixed.length, 1);
+  assert.equal(mixed[0]!.endpointIri, 'urn:ep1');
+  assert.deepEqual(mixed[0]!.seeds[0]!.variables, ['s']);
+  assert.deepEqual(mixed[0]!.seeds[0]!.rows, [[iri('urn:a')], [iri('urn:b')]]);
+
+  // No shared certainly-bound variable: the clause is not seeded.
+  assert.deepEqual(
+    unitSeeds(
+      'SELECT * WHERE { ?s <urn:endpoint> ?ep . SERVICE ?ep { <urn:a> <urn:b> <urn:c> } }',
+      [triple('urn:a', 'urn:endpoint', 'urn:ep1')],
+    ),
+    [],
+  );
+
+  // Per-endpoint tuple cap: only the endpoint over the cap loses its seed.
+  const many = Array.from({ length: SERVICE_PUSHDOWN_MAX_ROWS + 1 }, (_, index) =>
+    triple(`urn:s${String(index).padStart(3, '0')}`, 'urn:endpoint', 'urn:ep1'),
+  );
+  const capped = unitSeeds(
+    'SELECT * WHERE { ?s <urn:endpoint> ?ep . SERVICE ?ep { ?s <urn:q> ?r } }',
+    [...many, triple('urn:other', 'urn:endpoint', 'urn:ep2')],
+  );
+  assert.equal(capped.length, 1);
+  assert.equal(capped[0]!.endpointIri, 'urn:ep2');
+  assert.deepEqual(capped[0]!.seeds[0]!.rows, [[iri('urn:other')]]);
+});
+
+test('collectQueryServiceSeeds keys variable endpoint seeds by request key and endpoint IRI', () => {
+  const merged = parseTrig(
+    [
+      '<urn:g1> { <urn:a> <urn:p> <urn:ep1> . <urn:c> <urn:p> <urn:ep2> . }',
+      '<urn:g2> { <urn:b> <urn:p> <urn:ep1> . }',
+    ].join('\n'),
+  );
+  const seeds = collectQueryServiceSeeds(
+    {
+      lang: 'sparql',
+      text: 'SELECT * WHERE { GRAPH ?g { ?s <urn:p> ?ep } SERVICE ?ep { ?s <urn:q> ?r } }',
+    },
+    environment(merged.defaultGraph, merged.namedGraphs),
+  );
+  assert.equal(seeds.size, 2);
+  const entries = [...seeds.entries()].map(([key, seed]) => [key, seed.variables, seed.rows]);
+  assert.deepEqual(entries, [
+    ['service-1\u0000urn:ep1', ['s'], [[iri('urn:a')], [iri('urn:b')]]],
+    ['service-1\u0000urn:ep2', ['s'], [[iri('urn:c')]]],
+  ]);
+
+  // Disagreeing variable sets across graph evaluations disable only that endpoint slice.
+  const mismatch = parseTrig(
+    [
+      '<urn:g1> { <urn:a> <urn:p> <urn:x> . }',
+      '<urn:g2> { <urn:b> <urn:q> <urn:y> . }',
+      '<urn:g3> { <urn:c> <urn:p> <urn:z> . }',
+    ].join('\n'),
+  );
+  const mismatchSeeds = collectQueryServiceSeeds(
+    {
+      lang: 'sparql',
+      text: [
+        'SELECT * WHERE {',
+        '  VALUES (?ep ?g) { (<urn:ep1> <urn:g1>) (<urn:ep1> <urn:g2>) (<urn:ep2> <urn:g3>) }',
+        '  GRAPH ?g { { ?s <urn:p> ?x } UNION { ?s <urn:q> ?y } }',
+        '  SERVICE ?ep { ?x <urn:r> ?y }',
+        '}',
+      ].join('\n'),
+    },
+    environment(mismatch.defaultGraph, mismatch.namedGraphs),
+  );
+  assert.deepEqual(
+    [...mismatchSeeds.entries()].map(([key, seed]) => [key, seed.variables, seed.rows]),
+    [['service-1\u0000urn:ep2', ['x'], [[iri('urn:z')]]]],
+  );
 });
 
 interface RemoteRow {
@@ -614,5 +735,101 @@ test('SERVICE pushdown keeps remote admission under maxPathNodes on large remote
   } finally {
     await ts.close();
     await remote.close();
+  }
+});
+
+test('variable SERVICE endpoint pushdown seeds each endpoint slice from its own left bindings', async () => {
+  const remoteOne = await startRemote([
+    remoteRow({ s: iri('urn:alice'), rn: { kind: 'literal', value: 'Remote Alice', datatype: null, language: null } }),
+    remoteRow({ s: iri('urn:bob'), rn: { kind: 'literal', value: 'Remote Bob', datatype: null, language: null } }),
+    remoteRow({ s: iri('urn:dave'), rn: { kind: 'literal', value: 'Remote Dave', datatype: null, language: null } }),
+  ]);
+  const remoteTwo = await startRemote([
+    remoteRow({ s: iri('urn:carol'), rn: { kind: 'literal', value: 'Remote Carol', datatype: null, language: null } }),
+    remoteRow({ s: iri('urn:frank'), rn: { kind: 'literal', value: 'Remote Frank', datatype: null, language: null } }),
+  ]);
+  const endpointOne = `${remoteOne.url}/sparql`;
+  const endpointTwo = `${remoteTwo.url}/sparql`;
+  const ts = await start({ allow: [endpointOne, endpointTwo], timeoutMs: 2000, quotaPerMinute: 50 });
+  try {
+    const loaded = await call(ts.base, 'POST', '/jobs', {
+      kind: 'ONTOLOGY_LOAD',
+      ruleSetId: 'rs-p',
+      encodingTag: 'nt',
+      content: [
+        `<urn:alice> <urn:endpoint> <${endpointOne}> .`,
+        `<urn:bob> <urn:endpoint> <${endpointOne}> .`,
+        `<urn:carol> <urn:endpoint> <${endpointTwo}> .`,
+      ].join('\n'),
+    });
+    assert.equal(loaded.status, 202, JSON.stringify(loaded.json));
+
+    const result = await sparql(
+      ts,
+      'SELECT ?s ?rn WHERE { ?s <urn:endpoint> ?ep . SERVICE ?ep { ?s <urn:remoteName> ?rn } }',
+    );
+    assert.equal(result.status, 200, JSON.stringify(result.json));
+    const rows = (result.json!.results as Record<string, unknown>).rows as Record<string, unknown>[];
+    assert.deepEqual(
+      rows.map((row) => row['?s']).sort(),
+      ['<urn:alice>', '<urn:bob>', '<urn:carol>'],
+    );
+
+    // One request per endpoint; each carries only the left bindings for that endpoint.
+    assert.equal(remoteOne.requests.length, 1);
+    assert.equal(remoteTwo.requests.length, 1);
+    assert.deepEqual(readPushedValues(remoteOne.requests[0]!.body), {
+      variables: ['s'],
+      tuples: [['<urn:alice>'], ['<urn:bob>']],
+    });
+    assert.deepEqual(readPushedValues(remoteTwo.requests[0]!.body), {
+      variables: ['s'],
+      tuples: [['<urn:carol>']],
+    });
+    assert.equal(remoteOne.servedRows[0]!.count, 2);
+    assert.equal(remoteTwo.servedRows[0]!.count, 1);
+  } finally {
+    await ts.close();
+    await remoteOne.close();
+    await remoteTwo.close();
+  }
+});
+
+test('variable SERVICE endpoints discovered from remote data fall back to unscoped requests', async () => {
+  const remoteTwo = await startRemote([
+    remoteRow({ s: iri('urn:alice'), rn: { kind: 'literal', value: 'Remote Alice', datatype: null, language: null } }),
+    remoteRow({ s: iri('urn:dave'), rn: { kind: 'literal', value: 'Remote Dave', datatype: null, language: null } }),
+  ]);
+  const endpointTwo = `${remoteTwo.url}/sparql`;
+  const remoteOne = await startRemote([
+    remoteRow({ s: iri('urn:alice'), ep: iri(endpointTwo) }),
+    remoteRow({ s: iri('urn:dave'), ep: iri(endpointTwo) }),
+  ]);
+  const endpointOne = `${remoteOne.url}/sparql`;
+  const ts = await start({ allow: [endpointOne, endpointTwo], timeoutMs: 2000, quotaPerMinute: 50 });
+  try {
+    await loadLocal(ts);
+    const result = await sparql(
+      ts,
+      [
+        'SELECT ?s ?rn WHERE {',
+        '  ?s <urn:name> ?n .',
+        `  SERVICE <${endpointOne}> { ?s <urn:target> ?ep }`,
+        '  SERVICE ?ep { ?s <urn:remoteName> ?rn }',
+        '}',
+      ].join('\n'),
+    );
+    assert.equal(result.status, 200, JSON.stringify(result.json));
+    const rows = (result.json!.results as Record<string, unknown>).rows as Record<string, unknown>[];
+    assert.equal(rows.length, 2);
+    assert.deepEqual(rows.map((row) => row['?s']), ['<urn:alice>', '<urn:alice>']);
+    // The seed pass never sees an endpoint IRI bound only by the earlier remote slice.
+    assert.equal(remoteTwo.requests.length, 1);
+    assert.equal(readPushedValues(remoteTwo.requests[0]!.body), null);
+    assert.equal(remoteTwo.servedRows[0]!.count, 2);
+  } finally {
+    await ts.close();
+    await remoteOne.close();
+    await remoteTwo.close();
   }
 });

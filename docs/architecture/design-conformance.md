@@ -4058,19 +4058,68 @@ document faces over committed ontology records, with an `ontology` startup block
   federation tests (pushed rows equal unscoped results with remote rows reduced from four to
   three, duplicate left rows and optional variables preserved, disagreeing graph evaluations
   disable pushdown, and the 80-row admission test showing pushed 200 versus unscoped
-  `SPARQL_POISON_GRAPH`). Local `pnpm run verify` exits 0: 962 real tests (961 pass, one
-  `psql` skip, zero fail), 140/140 source files at or above 95 percent in all four
-  dimensions (114 at 100 percent, `service/federation.ts` and `ontology/federation/federation.ts`
-  at 100 percent, `sparql.ts` 98.62 lines / 100 functions / 96.4 branches), lint clean
-  across 310 modules and layout gate 11 packages with zero deviations. `pnpm run
+  `SPARQL_POISON_GRAPH`). Local `pnpm run verify` exits 0: 966 real tests (965 pass, one
+  `psql` skip, zero fail; thirteen tests in this file after D-N6s), 140/140 source files at or
+  above 95 percent in all four dimensions (114 at 100 percent, `service/federation.ts` at 100
+  percent, `sparql.ts` 98.63 lines / 100 functions / 96.43 branches), lint clean across 310
+  modules and layout gate 11 packages with zero deviations. `pnpm run
   verify:sparql` readback is unchanged: 68/68 positive syntax, 41/41 negative syntax,
   299/299 query evaluation, 30 named unsupported cases and per-regime 36/36, 3/3, 1/1.
-- **Honest remaining.** Variable `SERVICE ?var` endpoints are not seeded; clauses whose
-  left-hand side does not bind every certain inner variable (service-first joins, unbound
-  outer variables, blank-node bindings or more than 64 distinct tuples) fall back to the
-  unscoped query; there is no join reordering to move local patterns ahead of a leading
-  `SERVICE` and no cross-query slice cache; remote endpoints must accept the standard SPARQL
-  1.1 trailing `VALUES` clause.
+- **Honest remaining.** Variable `SERVICE ?var` endpoint seeds were added in D-N6s below;
+  clauses whose left-hand side does not bind every certain inner variable (service-first
+  joins, unbound outer variables, blank-node bindings or more than 64 distinct tuples) fall
+  back to the unscoped query; there is no join reordering to move local patterns ahead of a
+  leading `SERVICE` and no cross-query slice cache; remote endpoints must accept the standard
+  SPARQL 1.1 trailing `VALUES` clause.
+
+## D-N6s corrections (variable SERVICE endpoint push-down seeds and ablation)
+
+- **Objective.** Extend the D-N6r left-hand pushdown to variable `SERVICE ?var` clauses so
+  each bound endpoint receives the join bindings that only its own left solutions contribute,
+  without changing result multisets or the discovery-round determinism boundary.
+- **Per-endpoint seeds.** The seed pass already treats every `SERVICE` as the identity join.
+  For a variable clause it now groups the left solutions by the IRI bound to the endpoint
+  variable, skips solutions whose endpoint variable is unbound or non-IRI, and runs the same
+  `computeServiceSeed` on each bucket: only variables certain in the inner group and bound to
+  an IRI or literal in every solution of that bucket are pushed, blank nodes are excluded and
+  more than `SERVICE_PUSHDOWN_MAX_ROWS` (64) distinct tuples drops that endpoint's seed.
+  `seedServices` carries the endpoint IRI (`null` for constant clauses) and
+  `collectQueryServiceSeeds` keys the result map by `serviceSliceKey` (`requestKey` for
+  constants, `requestKey\0endpointIri` for variables), so repeated `GRAPH ?g` evaluations
+  merge per endpoint slice and disable only the slice whose variable set disagrees or whose
+  union exceeds the cap.
+- **Fetch path.** `queryWithServiceFederation` applies the seed for each discovered
+  `(request key, bound IRI)` slice before calling the client; endpoint IRIs that appear only
+  in a later probe round (for example bound by an earlier remote slice) have no entry in the
+  seed map and fall back to the unscoped request.
+- **Soundness.** Each endpoint bucket's left solutions in the seed pass are a superset of the
+  actual left solutions that bind that endpoint IRI, because every `SERVICE` is identity in
+  the seed pass and endpoint bindings derived from a prior slice are unbound there (excluded
+  from the pushed columns). A slice seeded from that bucket therefore still contains every
+  value an actual left solution can supply, and the D-N6r argument (certain remote bindings,
+  fully bound distinct tuples, filter-only `VALUES`) applies per slice, so result multisets
+  including duplicate left rows are unchanged.
+- **Ablation (local, real HTTP endpoint).** One endpoint with 100 remote rows, local endpoint
+  triples for three subjects and two name rows for one of them: the unscoped request is 44
+  bytes and receives 100 rows (9,431-byte JSON), while the seeded variable-endpoint request
+  is 74 bytes (`VALUES (?s) { (<urn:alice>) }`, +30 bytes) and receives 1 row (141-byte
+  JSON); the join returns the same two rows. An end-to-end two-endpoint test shows each
+  endpoint receives only its own bound subjects (2 of 3 rows and 1 of 2 rows served).
+- **Tests and gate evidence.** `packages/node/test/service-pushdown.test.ts` grows from nine
+  to thirteen tests, adding per-endpoint grouping, unbound/non-IRI endpoint refusal, optional
+  variable exclusion, per-endpoint cap isolation, slice-keyed merging and mismatch disabling,
+  a two-endpoint real-HTTP pushdown test, and a chained fallback test where an endpoint IRI
+  discovered from a remote slice stays unscoped. Local `pnpm run verify` exits 0: 966 real
+  tests (965 pass, one `psql` skip, zero fail), 140/140 source files at or above 95 percent in
+  all four dimensions (114 at 100 percent, `service/federation.ts` 100/100/100/100,
+  `sparql.ts` 98.63/100/96.43), lint clean across 310 modules and layout gate 11 packages with
+  zero deviations. `pnpm run verify:sparql` readback is unchanged: 68/68, 41/41, 299/299, 30
+  named unsupported, per-regime 36/36, 3/3, 1/1.
+- **Honest remaining.** Endpoints discovered only from an earlier remote slice are not
+  seeded; variable clauses whose left side binds the endpoint only after a remote join, or
+  whose per-endpoint seed exceeds the cap, stay unscoped; join reordering, chunked fetching
+  and cross-query slice caching are not implemented; TSV product output, SPARQL Update/Graph
+  Store and OWL-Direct/OWL-RDF-Based/RIF entailment remain future work.
 
 ## Rules for future iterations
 

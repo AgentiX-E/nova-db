@@ -394,16 +394,16 @@ export function serviceSliceKey(requestKey: string, endpointIri: string | null):
 }
 
 /**
- * Upper bound on distinct seed tuples pushed into one constant SERVICE query.
+ * Upper bound on distinct seed tuples pushed into one SERVICE query.
  * Larger seed sets skip the pushdown instead of truncating, because dropping a
  * tuple could drop a locally reachable remote row.
  */
 export const SERVICE_PUSHDOWN_MAX_ROWS = 64;
 
 /**
- * Pushdown seed for one constant SERVICE clause: variables that every remote
- * solution is guaranteed to bind and the distinct tuples of those variables
- * observed on the left-hand side of the join.
+ * Pushdown seed for one SERVICE clause: variables that every remote solution
+ * is guaranteed to bind and the distinct tuples of those variables observed on
+ * the left-hand side of the join.
  */
 export interface SparqlServiceSeed {
   readonly variables: readonly string[];
@@ -491,7 +491,9 @@ interface EvalContext {
   readonly remote: ReadonlyMap<string, SparqlRemoteSlice> | undefined;
   readonly probeServices: ((key: string, endpointIri: string) => void) | undefined;
   /** Seed collector; when set, every SERVICE clause evaluates as the identity join. */
-  readonly seedServices: ((key: string, seed: SparqlServiceSeed) => void) | undefined;
+  readonly seedServices:
+    | ((key: string, seed: SparqlServiceSeed, endpointIri: string | null) => void)
+    | undefined;
   readonly anchors: QueryAnchor[];
   readonly federatedVariables: Set<string>;
   readonly aggregateMembers?: readonly Binding[];
@@ -512,10 +514,16 @@ export interface SparqlOptions {
   readonly probeServices?: (key: string, endpointIri: string) => void;
   /**
    * Discovery callback for pushdown seeds. When set, evaluation runs a
-   * deterministic pass in which every SERVICE clause is the identity join, and
-   * constant SERVICE clauses report the left-hand seed tuples they observe.
+   * deterministic pass in which every SERVICE clause is the identity join and
+   * reports the left-hand seed tuples it observes. Constant clauses report
+   * `endpointIri: null`; variable clauses report one seed per bound endpoint
+   * IRI, computed only from the left solutions that bind that IRI.
    */
-  readonly seedServices?: (key: string, seed: SparqlServiceSeed) => void;
+  readonly seedServices?: (
+    key: string,
+    seed: SparqlServiceSeed,
+    endpointIri: string | null,
+  ) => void;
 }
 
 /** Evaluation result: projected rows plus the operators actually exercised. */
@@ -3613,7 +3621,22 @@ function evaluateGroup(group: PatternGroup, initial: readonly Binding[], ctx: Ev
         if (ctx.seedServices !== undefined) {
           if (element.iri !== null) {
             const seed = computeServiceSeed(element.scope, solutions);
-            if (seed !== null) ctx.seedServices(element.key, seed);
+            if (seed !== null) ctx.seedServices(element.key, seed, null);
+            break;
+          }
+          // The parser guarantees exactly one of iri or variable is set.
+          const endpointVariable = element.variable!;
+          const byEndpoint = new Map<string, Binding[]>();
+          for (const solution of solutions) {
+            const endpoint = solution.get(endpointVariable);
+            if (endpoint === undefined || endpoint.kind !== 'iri') continue;
+            const bucket = byEndpoint.get(endpoint.iri);
+            if (bucket === undefined) byEndpoint.set(endpoint.iri, [solution]);
+            else bucket.push(solution);
+          }
+          for (const [endpointIri, bucket] of byEndpoint) {
+            const seed = computeServiceSeed(element.scope, bucket);
+            if (seed !== null) ctx.seedServices(element.key, seed, endpointIri);
           }
           break;
         }

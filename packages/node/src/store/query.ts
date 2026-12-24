@@ -15,6 +15,7 @@ import {
   collectSparqlServices,
   evaluateSparql,
   serializeTerm,
+  serviceSliceKey,
   SPARQL_ALGEBRA_COVERAGE,
   type RdfTerm,
   type SparqlRemoteSlice,
@@ -108,7 +109,11 @@ export interface QueryExecuteOptions {
   /** When present, runs a deterministic discovery pass that reports bound endpoints. */
   readonly probeEndpoints?: ServiceEndpointBinding[];
   /** When present, runs a seed-discovery pass in which every SERVICE is the identity join. */
-  readonly seedServices?: (key: string, seed: SparqlServiceSeed) => void;
+  readonly seedServices?: (
+    key: string,
+    seed: SparqlServiceSeed,
+    endpointIri: string | null,
+  ) => void;
 }
 
 function unsupported(message: string): never {
@@ -951,10 +956,12 @@ function seedRowKey(row: readonly RdfTerm[]): string {
 }
 
 /**
- * Run a deterministic seed-discovery pass and return, per constant SERVICE
- * clause, the distinct left-hand tuples that can be pushed into the remote
- * request. A clause whose observed variable sets disagree across evaluations,
- * or whose distinct tuple union exceeds SERVICE_PUSHDOWN_MAX_ROWS, is omitted.
+ * Run a deterministic seed-discovery pass and return, per SERVICE slice (the
+ * request key for constant endpoints, request key plus bound endpoint IRI for
+ * variable endpoints), the distinct left-hand tuples that can be pushed into the
+ * remote request. A slice whose observed variable sets disagree across
+ * evaluations, or whose distinct tuple union exceeds SERVICE_PUSHDOWN_MAX_ROWS,
+ * is omitted.
  */
 export function collectQueryServiceSeeds(
   body: unknown,
@@ -963,10 +970,11 @@ export function collectQueryServiceSeeds(
   const collected = new Map<string, SparqlServiceSeed | null>();
   if (!isPlainObject(body) || body.lang !== 'sparql' || typeof body.text !== 'string') return new Map();
   executeQuery(body, env, {
-    seedServices: (key, seed) => {
-      const previous = collected.get(key);
+    seedServices: (key, seed, endpointIri) => {
+      const sliceKey = serviceSliceKey(key, endpointIri);
+      const previous = collected.get(sliceKey);
       if (previous === undefined) {
-        collected.set(key, seed);
+        collected.set(sliceKey, seed);
         return;
       }
       if (previous === null) return;
@@ -974,22 +982,22 @@ export function collectQueryServiceSeeds(
         previous.variables.length !== seed.variables.length ||
         previous.variables.some((name, index) => name !== seed.variables[index])
       ) {
-        collected.set(key, null);
+        collected.set(sliceKey, null);
         return;
       }
       const seen = new Set(previous.rows.map(seedRowKey));
       const rows = [...previous.rows];
       for (const row of seed.rows) {
-        const key2 = seedRowKey(row);
-        if (seen.has(key2)) continue;
+        const rowKey = seedRowKey(row);
+        if (seen.has(rowKey)) continue;
         if (rows.length >= SERVICE_PUSHDOWN_MAX_ROWS) {
-          collected.set(key, null);
+          collected.set(sliceKey, null);
           return;
         }
-        seen.add(key2);
+        seen.add(rowKey);
         rows.push(row);
       }
-      collected.set(key, { variables: previous.variables, rows });
+      collected.set(sliceKey, { variables: previous.variables, rows });
     },
   });
   const seeds = new Map<string, SparqlServiceSeed>();
