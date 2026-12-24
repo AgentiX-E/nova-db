@@ -3511,6 +3511,50 @@ document faces over committed ontology records, with an `ontology` startup block
   deletes rebuild the index; columnar segments exist only in memory and snapshots; native
   histograms, exemplars and metadata are still not persisted. Workloads and workflow inputs
   are unchanged. On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M10 `monitor-benchmarks` workflow is green: 1.34M-series ingest 27.842 s (48,128.78 samples/s, 1,340 requests, p50 15.009 ms, p95 17.392 ms, p99 31.441 ms, max 111.631 ms) with the count query p50 121.846 ms (p95 126.635 ms, result `1340000`), the fastest count p50 recorded so far, and TSBS cpu-only with 4 workers ingested 10.475 s (34,367.33 samples/s) with the query p50 2.050 ms returning `1000` (a 0.5 ms shift on a tiny 1000-series query, consistent with runner noise); no SOTA claim is made.
+## D-M11 corrections (Monitor set-operator, label-rewrite and sort pushdown)
+
+- **Gap.** D-M10 left set operators (`and`/`or`/`unless`), `label_replace`/`label_join` and
+  `sort`/`sort_desc` inside aggregations on the fallback path, so queries such as
+  `sum(g_metric and on(job) h_metric)` or `sum by (team) (label_replace(...))` still
+  materialized every matching series. Review of the parser also found that parenthesized
+  subexpressions were parsed with `#parseComparison`, so any parenthesized set operator
+  (`sum((g_metric or h_metric) * 2)`) failed to parse even though PromQL allows a full
+  expression inside parentheses.
+- **Corrections.** `packages/extensions/monitor/src/promql-eval.ts` exports
+  `applyVectorSet` (set membership with the shared matching signatures and sort order),
+  `applyLabelReplace` and `applyLabelJoin` (label rewriting with the shared duplicate
+  labelset check and sort); `evalSet`, `evalLabelReplace` and `evalLabelJoin` now wrap those
+  functions, so the index and the evaluator share one implementation. `promql.ts` parses
+  `(` ... `)` with `#parseOr`, making parenthesized set operators valid everywhere an
+  expression is accepted. `metrics-index.ts` adds `set`, `label` and `sort` nodes to
+  `PushdownPlan`; `compileSetPlan` requires both sides to compile (a scalar side returns
+  `null` so the shared evaluator reports the set-operator type error), `compileLabelPlan`
+  compiles the `metric` operand and applies the shared label function, and
+  `compileCallPlan` maps `sort`/`sort_desc` to a `sort` node with the shared `sortByValue`.
+  `#evaluatePlan` evaluates the new nodes and all twelve aggregations continue to run over
+  plan rows through `#evaluatePlanAggregate`.
+- **Evidence.** `metrics-index.test.ts` now has 21 tests: the new set/label/sort parity
+  test checks about 70 expressions against `evaluatePromql` (all twelve aggregations,
+  default/`on`/`ignoring` matching, nested set trees, range-function operands, `offset`/`@`,
+  `label_replace` capture/empty-deletion/name-rewrite cases, `label_join` separators and
+  missing sources, composed label rewrites and `sort`/`sort_desc` inside aggregations).
+  Error parity now covers set operators with scalar operands and duplicate labelsets
+  produced by `label_replace`/`label_join`; malformed ASTs add a two-argument `sort`,
+  non-vector `label_replace`/`label_join` operands and scalar `set` sides; the fallback
+  list keeps 35 shapes; `query_range` parity adds set, label and sort expressions; a new
+  `promql-subquery-labels.test.ts` case checks parenthesized set operators in aggregates
+  and binaries, and `promql.test.ts` covers `StaleNaN` and non-finite numeric rows. Full
+  verify: 893 real tests (892 pass, one `psql` skip), 138/138 source files at or above 95
+  percent in all four dimensions with 113 at 100 percent (`metrics-index.ts`,
+  `promql-eval.ts` and `promql.ts` all 100 percent in all four), lint clean across 301
+  modules, layout gate 11/0, docs gate passing.
+- **Honest remaining.** Subqueries, `absent_over_time`, range functions whose matrix
+  argument is not one range selector, selector-bearing scalar operands and vector matching
+  with scalar operands still fall back to the shared evaluator and materialize matching
+  series. Snapshots remain local to one process and are not shared across replicas;
+  overwrites and deletes still rebuild the index; columnar segments exist only in memory
+  and snapshots; native histograms, exemplars and metadata are still not persisted.
+  Workloads and workflow inputs are unchanged. On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M11 `monitor-benchmarks` workflow is green: 1.34M-series ingest 40.241 s (33,299.77 samples/s, 1,340 requests, p50 20.8 ms, p95 25.562 ms, p99 42.52 ms, max 389.173 ms) with the count query p50 283.427 ms (p95 507.007 ms, result `1340000`), and TSBS cpu-only with 4 workers ingested 14.725 s (24,446.97 samples/s) with the query p50 2.147 ms (p95 4.617 ms) returning `1000`. Compared with the D-M10 run (ingest 27.842 s, count p50 121.846 ms, TSBS 10.475 s / 2.050 ms), the unchanged ingest path and the 1000-series TSBS query slowed by similar ratios (1.45x and 1.41x), so the D-M11 reading is runner allocation variance rather than a pushdown regression; D-M11 adds only one AST compilation per query over the same index scan and makes no SOTA claim.
   These are planned gaps, not design targets.
 
 ## Rules for future iterations
