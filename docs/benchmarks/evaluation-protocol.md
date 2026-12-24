@@ -263,6 +263,16 @@ reading remains the baseline of record until this workflow reruns; subqueries,
 `absent_over_time`, range functions over non-selector matrices and selector-bearing scalar
 operands still fall back.
 
+D-M12 makes monitor snapshots incremental and shareable across replicas: snapshot files are a
+base document plus appended row-delta documents linked by revision and checksum, replayed via
+`MetricsIndex.insertRows`, with compaction at 16 deltas and read-only `readDirs` for shared
+directory restores. The monitor benchmark workloads and workflow inputs are unchanged, so the
+snapshot path is not part of the recorded Tier A readings; snapshots stay local to one writer
+unless a shared read-only directory is configured. Overwrites, deletes and rebuilds still
+rewrite the base and columnar segments persist only inside snapshot chunks.
+
+On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M12 `monitor-benchmarks` workflow is green: 1.34M-series ingest 28.339 s (47,284.15 samples/s, 1,340 requests, p50 15.153 ms, p95 17.835 ms, p99 33.264 ms, max 180.943 ms) with the count query p50 107.486 ms (p95 109.989 ms, result `1340000`), and TSBS cpu-only with 4 workers ingested 11.100 s (32,431.96 samples/s) with the query p50 1.306 ms (p95 2.797 ms) returning `1000`. Snapshot delta writes are not on the query path and the workloads are unchanged from D-M11; the count query p50 is the fastest recorded so far and no SOTA claim is made.
+
 On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M11 `monitor-benchmarks` workflow is green: 1.34M-series ingest 40.241 s (33,299.77 samples/s, 1,340 requests, p50 20.8 ms, p95 25.562 ms, p99 42.52 ms, max 389.173 ms) with the count query p50 283.427 ms (p95 507.007 ms, result `1340000`), and TSBS cpu-only with 4 workers ingested 14.725 s (24,446.97 samples/s) with the query p50 2.147 ms (p95 4.617 ms) returning `1000`. Compared with the D-M10 run (ingest 27.842 s, count p50 121.846 ms, TSBS 10.475 s / 2.050 ms), the unchanged ingest path and the 1000-series TSBS query slowed by similar ratios (1.45x and 1.41x), so the D-M11 reading is runner allocation variance rather than a pushdown regression; D-M11 adds only one AST compilation per query over the same index scan and makes no SOTA claim.
 
 On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M10 `monitor-benchmarks` workflow is green: 1.34M-series ingest 27.842 s (48,128.78 samples/s, 1,340 requests, p50 15.009 ms, p95 17.392 ms, p99 31.441 ms, max 111.631 ms) with the count query p50 121.846 ms (p95 126.635 ms, result `1340000`), the fastest count p50 recorded so far, and TSBS cpu-only with 4 workers ingested 10.475 s (34,367.33 samples/s) with the query p50 2.050 ms returning `1000` (a 0.5 ms shift on a tiny 1000-series query, consistent with runner noise); no SOTA claim is made.

@@ -3555,6 +3555,52 @@ document faces over committed ontology records, with an `ontology` startup block
   overwrites and deletes still rebuild the index; columnar segments exist only in memory
   and snapshots; native histograms, exemplars and metadata are still not persisted.
   Workloads and workflow inputs are unchanged. On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M11 `monitor-benchmarks` workflow is green: 1.34M-series ingest 40.241 s (33,299.77 samples/s, 1,340 requests, p50 20.8 ms, p95 25.562 ms, p99 42.52 ms, max 389.173 ms) with the count query p50 283.427 ms (p95 507.007 ms, result `1340000`), and TSBS cpu-only with 4 workers ingested 14.725 s (24,446.97 samples/s) with the query p50 2.147 ms (p95 4.617 ms) returning `1000`. Compared with the D-M10 run (ingest 27.842 s, count p50 121.846 ms, TSBS 10.475 s / 2.050 ms), the unchanged ingest path and the 1000-series TSBS query slowed by similar ratios (1.45x and 1.41x), so the D-M11 reading is runner allocation variance rather than a pushdown regression; D-M11 adds only one AST compilation per query over the same index scan and makes no SOTA claim.
+## D-M12 corrections (Monitor incremental delta snapshots and shared snapshot directories)
+
+- **Gap.** D-M11 left every insert-only refresh rewriting the whole metrics index snapshot
+  (one atomic base file per tenant/table) and restricted snapshots to the replica that wrote
+  them, so a large table paid a full rewrite per ingest burst and a second replica could not
+  reuse a snapshot even when both pointed at a shared volume.
+- **Corrections.** `packages/extensions/monitor/src/index-snapshot.ts` adds delta documents:
+  `metricsIndexSnapshotDelta` encodes the inserted `obs_metrics` rows in deflate-compressed
+  chunks under a `kind: "delta"` header linked to the previous document by `baseRevision` and
+  `baseChecksum`, and returns the checksum chaining the next delta;
+  `parseMetricsIndexSnapshotChain` parses a base document plus zero or more delta documents,
+  replays each delta through `MetricsIndex.insertRows` (the exact row path used by live
+  ingest) and rejects any chain whose link, header, chunk, row, count, checksum or final
+  revision does not match; `parseMetricsIndexSnapshot` remains the index-only wrapper, and
+  `metricsIndexSnapshotLines` returns its trailer checksum so the store can chain deltas.
+  `packages/node/src/http/monitor-index-snapshots.ts` appends a delta whenever a schedule
+  carries rows for a higher revision than the last published document, merges pending delta
+  rows across the debounce window, tracks the published revision/checksum/delta count, and
+  compacts with one atomic base rewrite at `MONITOR_INDEX_SNAPSHOT_MAX_DELTAS = 16`, on any
+  rebuild/overwrite/delete schedule, on non-increasing revisions, on an append failure, or
+  when the pending rows cannot cover the gap to the published base. `load` consults the local
+  directory first and then configured read-only `readDirs`; a restore from a shared directory
+  records no local chain so the next write publishes a local base. `server.ts` passes the
+  rows from the insert-only change log into `schedule` and forwards `readDirs`.
+- **Evidence.** `index-snapshot.test.ts` gains 3 tests: delta chain round-trips with empty
+  and multi-chunk deltas and exact restored series/samples parity, delta producer input
+  validation, and a rejection matrix covering broken chain links, non-increasing revisions,
+  every delta header field, document boundaries, row-chunk decoding and replayed count
+  mismatches. `monitor-index-snapshots.test.ts` gains 4 tests: store-level delta append,
+  merged pending rows, chain fill and compaction, non-increasing/empty/full-override
+  schedules and append failure fallback; shared-directory restore precedence with local
+  snapshot authoritative; a real server insert-only refresh appending a delta restored across
+  restart; and a replica restoring a poisoned shared snapshot (999), falling through from a
+  stale local snapshot and rebuilding when the shared copy is corrupt. Full verify: 900 real
+  tests (899 pass, one `psql` skip), 138/138 source files at or above 95 percent in all four
+  dimensions with 113 at 100 percent (`index-snapshot.ts` and
+  `monitor-index-snapshots.ts` all 100 percent; `server.ts` 99.49 percent lines and 98.92
+  percent branches), lint clean across 301 modules, layout gate 11/0,
+  docs gate passing.
+- **Honest remaining.** Shared directories are read-only for the restoring replica and
+  concurrent writers to one snapshot file are not coordinated; overwrites, deletes and
+  rebuilds still rewrite the base; columnar segments persist only inside snapshot chunks;
+  native histograms, exemplars and metadata are still not persisted. Subqueries,
+  `absent_over_time`, range functions over non-selector matrices and selector-bearing scalar
+  operands still fall back to the shared evaluator. Workloads and workflow inputs are
+  unchanged. On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M12 `monitor-benchmarks` workflow is green: 1.34M-series ingest 28.339 s (47,284.15 samples/s, 1,340 requests, p50 15.153 ms, p95 17.835 ms, p99 33.264 ms, max 180.943 ms) with the count query p50 107.486 ms (p95 109.989 ms, result `1340000`), and TSBS cpu-only with 4 workers ingested 11.100 s (32,431.96 samples/s) with the query p50 1.306 ms (p95 2.797 ms) returning `1000`. Snapshot delta writes are not on the query path and the workloads are unchanged from D-M11; the count query p50 is the fastest recorded so far and no SOTA claim is made.
   These are planned gaps, not design targets.
 
 ## Rules for future iterations
