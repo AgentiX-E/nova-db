@@ -857,7 +857,18 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   exist in memory and snapshots rather than as an on-disk storage engine, time-range pruning
   applies to index matching and pushed-down aggregations while other PromQL expressions
   still materialize matching series in JavaScript, and local container numbers are not a
-  SOTA claim. D-N10d extends `promql.ts`, `promql-eval.ts` and `query.ts` with set
+  SOTA claim. D-M8 extends pushed-down aggregations from the eight scalar operators to all
+  twelve PromQL aggregations (`quantile`, `topk`, `bottomk` and `count_values` included)
+  and compiles series-local scalar expressions rooted at one instant selector into a
+  per-sample transform: unary `+`/`-`, vector-scalar arithmetic and comparisons with
+  optional `bool`, `round`, `clamp`/`clamp_min`/`clamp_max`, every unary math and date
+  function, `timestamp` and nesting. Selector-free operands are evaluated once through the
+  shared evaluator, and the index reproduces comparison, clamping, `topk` limit, sorting
+  order, `count_values` label formatting, `quantile` interpolation and grouping-name
+  semantics exactly, reusing helpers exported from `promql-eval.ts`. Expressions with
+  vector-vector operations, matching modifiers, set operators, subqueries, range-vector
+  functions or label rewriting still fall back to the shared evaluator.
+  D-N10d extends `promql.ts`, `promql-eval.ts` and `query.ts` with set
   operators (`and`, `or`, `unless` with `on`/`ignoring`; `and`/`unless` bind tighter than
   `or`), vector matching modifiers (`on`/`ignoring` on arithmetic and comparisons,
   `group_left`/`group_right` with optional include lists), the selector `@ <seconds>` /

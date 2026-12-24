@@ -5,6 +5,7 @@ import {
   badPromql,
   selectorMatches,
   type PromqlAggregateExpr,
+  type PromqlArithmeticOp,
   type PromqlAggregateOp,
   type PromqlAtModifier,
   type PromqlBinaryExpr,
@@ -264,13 +265,11 @@ function dropNameSamples(samples: readonly PromqlInstantSample[]): readonly Prom
   );
 }
 
-function isComparison(op: PromqlBinaryOp): op is PromqlComparisonOp {
+export function isComparisonOp(op: PromqlBinaryOp): op is PromqlComparisonOp {
   return op === '==' || op === '!=' || op === '<' || op === '<=' || op === '>' || op === '>=';
 }
 
-type PromqlArithmeticOp = Exclude<PromqlBinaryOp, PromqlComparisonOp>;
-
-function arithmetic(op: PromqlArithmeticOp, lhs: number, rhs: number): number {
+export function applyArithmetic(op: PromqlArithmeticOp, lhs: number, rhs: number): number {
   switch (op) {
     case '+':
       return lhs + rhs;
@@ -287,7 +286,7 @@ function arithmetic(op: PromqlArithmeticOp, lhs: number, rhs: number): number {
   }
 }
 
-function compare(op: PromqlComparisonOp, lhs: number, rhs: number): boolean {
+export function compareValues(op: PromqlComparisonOp, lhs: number, rhs: number): boolean {
   switch (op) {
     case '==':
       return lhs === rhs;
@@ -326,9 +325,9 @@ function evalUnary(
 }
 
 function applyScalarComparison(op: PromqlBinaryOp, lhs: number, rhs: number, bool: boolean): number {
-  if (!isComparison(op)) return arithmetic(op, lhs, rhs);
+  if (!isComparisonOp(op)) return applyArithmetic(op, lhs, rhs);
   if (!bool) throw badPromql('comparisons between scalars must use the bool modifier');
-  return compare(op, lhs, rhs) ? 1 : 0;
+  return compareValues(op, lhs, rhs) ? 1 : 0;
 }
 
 function applyVectorScalar(
@@ -342,12 +341,12 @@ function applyVectorScalar(
   for (const sample of samples) {
     const lhs = scalarFirst ? scalar : sample.value;
     const rhs = scalarFirst ? sample.value : scalar;
-    if (isComparison(op)) {
-      const passed = compare(op, lhs, rhs);
+    if (isComparisonOp(op)) {
+      const passed = compareValues(op, lhs, rhs);
       if (bool) out.push({ labels: dropName(sample.labels), value: passed ? 1 : 0 });
       else if (passed) out.push({ labels: sample.labels, value: sample.value });
     } else {
-      out.push({ labels: dropName(sample.labels), value: arithmetic(op, lhs, rhs) });
+      out.push({ labels: dropName(sample.labels), value: applyArithmetic(op, lhs, rhs) });
     }
   }
   return { kind: 'vector', samples: sortInstantSamples(out) };
@@ -429,7 +428,7 @@ function binaryResultLabels(
   bool: boolean,
 ): PromqlLabels {
   const out: Record<string, string> = { ...baseline };
-  if (bool || !isComparison(op)) delete out['__name__'];
+  if (bool || !isComparisonOp(op)) delete out['__name__'];
   if (matching.group === null) {
     if (matching.mode === 'on') {
       const keep = new Set(matching.labels);
@@ -496,12 +495,12 @@ function applyVectorVector(
       }
       seenResults.add(resultKey);
     }
-    if (isComparison(op)) {
-      const passed = compare(op, lhs.value, rhs.value);
+    if (isComparisonOp(op)) {
+      const passed = compareValues(op, lhs.value, rhs.value);
       if (bool) out.push({ labels, value: passed ? 1 : 0 });
       else if (passed) out.push({ labels, value: lhs.value });
     } else {
-      out.push({ labels, value: arithmetic(op, lhs.value, rhs.value) });
+      out.push({ labels, value: applyArithmetic(op, lhs.value, rhs.value) });
     }
   }
   return { kind: 'vector', samples: sortInstantSamples(out) };
@@ -841,14 +840,14 @@ function isRangeFunction(func: PromqlFunction): func is PromqlRangeFunction {
 
 // Go's math.Max/min let an infinity win over NaN and handle signed zeros
 // differently from ECMAScript Math.max/min; clamp functions rely on those edges.
-function goMax(x: number, y: number): number {
+export function goMax(x: number, y: number): number {
   if (x === Infinity || y === Infinity) return Infinity;
   if (Number.isNaN(x) || Number.isNaN(y)) return NaN;
   if (x === 0 && x === y) return Object.is(x, -0) ? y : x;
   return x > y ? x : y;
 }
 
-function goMin(x: number, y: number): number {
+export function goMin(x: number, y: number): number {
   if (x === -Infinity || y === -Infinity) return -Infinity;
   if (Number.isNaN(x) || Number.isNaN(y)) return NaN;
   if (x === 0 && x === y) return Object.is(x, -0) ? x : y;
@@ -941,7 +940,7 @@ function compareGoFloat(lhs: number, rhs: number): number {
   return 0;
 }
 
-function quantileValue(q: number, values: readonly number[]): number {
+export function quantileValue(q: number, values: readonly number[]): number {
   if (values.length === 0 || Number.isNaN(q)) return NaN;
   if (q < 0) return -Infinity;
   if (q > 1) return Infinity;
@@ -1019,6 +1018,16 @@ const DATE_FIELD_SELECTORS: Readonly<Record<PromqlDateFunction, (fields: UtcDate
   month: (fields) => fields.month,
   year: (fields) => fields.year,
 };
+
+/** Date field value for a sample value in seconds, shared by the evaluator and pushdown. */
+export function dateFieldValue(func: PromqlDateFunction, seconds: number): number {
+  return DATE_FIELD_SELECTORS[func](utcDateFields(seconds));
+}
+
+/** One-argument math function applied to a sample value, shared by the evaluator and pushdown. */
+export function mathFunction(func: PromqlMathFunction, value: number): number {
+  return MATH_FUNCTIONS[func](value);
+}
 
 function evalRangeFunction(
   func: PromqlPerSeriesRangeFunction,
@@ -1123,7 +1132,7 @@ function compareSortValues(lhs: number, rhs: number, descending: boolean): numbe
   return lhs < rhs ? -1 : 1;
 }
 
-function sortByValue(
+export function sortByValue(
   samples: readonly PromqlInstantSample[],
   descending: boolean,
 ): readonly PromqlInstantSample[] {
@@ -1379,7 +1388,7 @@ function formatGoFloatOverflow(value: number): string {
   return value === Infinity ? '+Inf' : value.toExponential();
 }
 
-function formatGoFloatFixed(value: number): string {
+export function formatGoFloatFixed(value: number): string {
   if (Number.isNaN(value)) return 'NaN';
   if (value === Infinity) return '+Inf';
   if (value === -Infinity) return '-Inf';
@@ -1437,13 +1446,22 @@ function evaluateScalarParameter(
   return value.value;
 }
 
-function countValuesLabelName(expr: PromqlAggregateExpr): string {
+export function countValuesLabelName(expr: PromqlAggregateExpr): string {
   const param = expr.param;
   if (param === null || param.kind !== 'string') {
     throw badPromql('aggregation "count_values" requires a string label name');
   }
   if (param.value.length === 0) throw badPromql('invalid label name ""');
   return param.value;
+}
+
+export function topkLimit(param: number): number {
+  if (Number.isNaN(param)) throw badPromql('Parameter value is NaN');
+  if (param < 1) return 0;
+  if (param >= PROMQL_MAX_INT64_FLOAT) {
+    throw badPromql(`Scalar value ${formatGoFloatOverflow(param)} overflows int64`);
+  }
+  return Math.trunc(param);
 }
 
 function evalTopK(
@@ -1453,16 +1471,13 @@ function evalTopK(
   bounds: PromqlQueryBounds,
 ): PromqlValue {
   const param = evaluateScalarParameter(expr, series, evalTimeMs, bounds);
-  if (Number.isNaN(param)) throw badPromql('Parameter value is NaN');
-  if (param < 1) return { kind: 'vector', samples: [] };
-  if (param >= PROMQL_MAX_INT64_FLOAT) {
-    throw badPromql(`Scalar value ${formatGoFloatOverflow(param)} overflows int64`);
-  }
+  const maxCount = topkLimit(param);
+  if (maxCount === 0) return { kind: 'vector', samples: [] };
   const value = evaluateExpr(expr.arg, series, evalTimeMs, bounds);
   if (value.kind !== 'vector') {
     throw badPromql(`aggregation "${expr.op}" expects an instant vector argument`);
   }
-  const limit = Math.min(Math.trunc(param), value.samples.length);
+  const limit = Math.min(maxCount, value.samples.length);
   const buckets = new Map<string, PromqlInstantSample[]>();
   for (const sample of value.samples) {
     const key = labelsKey(groupLabels(sample.labels, expr.grouping));
@@ -1479,7 +1494,7 @@ function evalTopK(
   return { kind: 'vector', samples: out };
 }
 
-function countValuesLabels(
+export function countValuesLabels(
   metric: PromqlLabels,
   labelName: string,
   grouping: PromqlGrouping | null,

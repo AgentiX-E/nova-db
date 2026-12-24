@@ -577,3 +577,337 @@ test('metrics index accepts unsorted labels and empty series metadata', () => {
     ['a', 'b'],
   );
 });
+
+const PUSH_ROWS: readonly Row[] = [
+  { name: 'g_metric', value: 4, timestamp: '1700000020000000000', attributes: { job: 'api', zone: 'a' } },
+  { name: 'g_metric', value: 99, timestamp: '1700000010000000000', attributes: { job: 'api', zone: 'a' } },
+  { name: 'g_metric', value: 10, timestamp: '1700000020000000000', attributes: { job: 'api', zone: 'b' } },
+  { name: 'g_metric', value: 7, timestamp: '1700000020000000000', attributes: { job: 'db' } },
+  { name: 'g_metric', value: 'NaN', timestamp: '1700000020000000000', attributes: { job: 'nan' } },
+  { name: 'g_metric', value: '+Inf', timestamp: '1700000020000000000', attributes: { job: 'inf' } },
+  { name: 'g_metric', value: '-Inf', timestamp: '1700000020000000000', attributes: { job: 'ninf' } },
+  { name: 'g_metric', value: 2, timestamp: '1600000000000000000', attributes: { job: 'stale' } },
+  { name: 'g_metric', value: 3, timestamp: '1700000000000000000', attributes: {} },
+  { name: 'g_metric', value: 6, timestamp: '1700000020000000000', attributes: {} },
+  { name: 'h_metric', value: -2, timestamp: '1700000010000000000', attributes: { job: 'api' } },
+  { name: 'h_metric', value: 0, timestamp: '1700000020000000000', attributes: { job: 'api' } },
+  { name: 'h_metric', value: 0, timestamp: '1700000020000000000', attributes: { job: 'db' } },
+  { name: 'h_metric', value: '-0', timestamp: '1700000020000000000', attributes: { job: 'zero' } },
+];
+
+function errorMessage(run: () => unknown): string {
+  try {
+    run();
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+  assert.fail('expected an error');
+}
+
+test('metrics index pushes all aggregations and series-local expressions with evaluator parity', () => {
+  const index = MetricsIndex.fromRows(PUSH_ROWS);
+  const rowsSeries = rowsToPromqlSeries(PUSH_ROWS);
+  const evalTimeMs = 1_700_000_020_000;
+  const bounds = { startMs: 1_700_000_000_000, endMs: evalTimeMs };
+  const pushed = [
+    'count(g_metric)',
+    'sum(g_metric)',
+    'avg(g_metric)',
+    'min(g_metric)',
+    'max(g_metric)',
+    'group(g_metric)',
+    'stddev(g_metric)',
+    'stdvar(g_metric)',
+    'quantile(0, g_metric)',
+    'quantile(0.25, g_metric)',
+    'quantile(0.5, g_metric)',
+    'quantile(1, g_metric)',
+    'quantile(-0.5, g_metric)',
+    'quantile(1.5, g_metric)',
+    'quantile(0.5, g_metric{job=~"api|db"})',
+    'quantile by (job) (0.5, g_metric)',
+    'quantile(0.5, g_metric{job="missing"})',
+    'topk(2, g_metric)',
+    'bottomk(2, g_metric)',
+    'topk(0.5, g_metric)',
+    'topk(100, g_metric)',
+    'topk(2.9, g_metric)',
+    'topk by (job) (1, g_metric)',
+    'bottomk without (zone) (1, g_metric)',
+    'topk(2, {__name__=~".+"})',
+    'count_values("value", g_metric)',
+    'count_values("job", g_metric)',
+    'count_values without (zone) ("v", g_metric)',
+    'count_values by (job) ("v", g_metric)',
+    'sum(abs(h_metric))',
+    'sum(ceil(h_metric))',
+    'sum(floor(h_metric))',
+    'sum(exp(h_metric))',
+    'sum(ln(abs(h_metric)))',
+    'sum(log2(abs(h_metric)))',
+    'sum(log10(abs(h_metric)))',
+    'sum(sqrt(abs(h_metric)))',
+    'sum(sgn(h_metric))',
+    'sum(deg(h_metric))',
+    'sum(rad(h_metric))',
+    'sum(sin(h_metric))',
+    'sum(cos(h_metric))',
+    'sum(tan(h_metric))',
+    'sum(asin(h_metric))',
+    'sum(acos(h_metric))',
+    'sum(atan(h_metric))',
+    'sum(sinh(h_metric))',
+    'sum(cosh(h_metric))',
+    'sum(tanh(h_metric))',
+    'sum(asinh(h_metric))',
+    'sum(acosh(abs(h_metric) + 1))',
+    'sum(atanh(h_metric / 2))',
+    'sum(round(h_metric))',
+    'sum(round(h_metric, 0.5))',
+    'sum(clamp(h_metric, -1, 1))',
+    'sum(clamp(h_metric, 2, 1))',
+    'sum(clamp_min(h_metric, 0))',
+    'sum(clamp_max(h_metric, 0))',
+    'sum(timestamp(g_metric))',
+    'sum(timestamp(h_metric * 2))',
+    'sum(day_of_month(h_metric))',
+    'sum(days_in_month(h_metric))',
+    'sum(day_of_week(h_metric))',
+    'sum(day_of_year(h_metric))',
+    'sum(hour(h_metric))',
+    'sum(minute(h_metric))',
+    'sum(month(h_metric))',
+    'sum(year(h_metric))',
+    'sum(h_metric + 5)',
+    'sum(5 + h_metric)',
+    'sum(h_metric - 5)',
+    'sum(5 - h_metric)',
+    'sum(h_metric * 2)',
+    'sum(2 * h_metric)',
+    'sum(h_metric / 2)',
+    'sum(2 / (h_metric + 10))',
+    'sum(h_metric % 2)',
+    'sum(2 % (h_metric + 10))',
+    'sum(h_metric ^ 2)',
+    'sum(2 ^ h_metric)',
+    'sum(h_metric > 0)',
+    'sum(h_metric == bool 0)',
+    'sum(2 > h_metric)',
+    'sum(2 <= bool h_metric)',
+    'sum(+h_metric)',
+    'sum(-h_metric)',
+    'sum(-(h_metric * 2))',
+    'count by (__name__) (g_metric * 2)',
+    'sum by (job) (round(clamp(h_metric, 0, 10) * 2, 0.5) + 1)',
+    'topk(2, abs(g_metric - 5))',
+    'quantile(0.5, timestamp(g_metric))',
+    'count_values by (job) ("v", round(h_metric * 2))',
+    'sum(g_metric offset 20s)',
+    'sum(g_metric @ 1700000000)',
+    'topk(1, g_metric @ start())',
+    'quantile(0.5, g_metric @ end())',
+    'topk(2 * 1, g_metric)',
+    'bottomk(-1, g_metric)',
+    'sum((h_metric > 0) * 2)',
+    'sum(h_metric > 0)',
+    'sum by (job) (h_metric > 0)',
+    'sum(timestamp(h_metric > 0))',
+    'sum(round(h_metric > 0))',
+    'sum(clamp(h_metric > 0, 0, 1))',
+    'sum(abs(h_metric > 0))',
+    'sum(day_of_month(h_metric > 0))',
+    'sum(-(h_metric > 0))',
+    'topk(1, h_metric > 0)',
+    'quantile(0.5, h_metric > 0)',
+    'quantile by (job) (0.5, h_metric > 0)',
+    'count_values("v", h_metric > 0)',
+  ];
+  for (const source of pushed) {
+    const expr = exprOf(source);
+    assert.equal(index.canEvaluateDirectly(expr), true, source);
+    assert.deepEqual(
+      index.query(expr, evalTimeMs, bounds),
+      evaluatePromql(expr, rowsSeries, evalTimeMs, bounds),
+      source,
+    );
+  }
+  assert.deepEqual(index.query(exprOf('quantile(0.5, g_metric)'), evalTimeMs, bounds), {
+    kind: 'vector',
+    samples: [{ labels: {}, value: 6 }],
+  });
+});
+
+test('metrics index falls back to the shared evaluator for unsupported shapes', () => {
+  const index = MetricsIndex.fromRows(PUSH_ROWS);
+  const rowsSeries = rowsToPromqlSeries(PUSH_ROWS);
+  const evalTimeMs = 1_700_000_020_000;
+  const bounds = { startMs: 1_700_000_000_000, endMs: evalTimeMs };
+  const fallbacks = [
+    'sum(h_metric + g_metric)',
+    'sum(abs(h_metric + g_metric))',
+    'sum(h_metric * scalar(g_metric))',
+    'sum(clamp(g_metric, scalar(h_metric), 1))',
+    'sum(round(h_metric, scalar(g_metric)))',
+    'sum(clamp(h_metric, 0, scalar(g_metric)))',
+    'sum(timestamp(h_metric + g_metric))',
+    'sum(round(h_metric + g_metric))',
+    'sum(clamp(h_metric + g_metric, 0, 1))',
+    'sum(day_of_month(h_metric + g_metric))',
+    'sum(-(h_metric + g_metric))',
+    'quantile(scalar(g_metric), h_metric)',
+    'sum(day_of_month())',
+    'sum(sort(h_metric))',
+    'sum(label_replace(g_metric, "x", "y", "job", ".*"))',
+    'sum(rate(h_metric[1m]))',
+    'h_metric * 2',
+    'clamp(h_metric, -1, 1)',
+    'sum(g_metric) + 3',
+  ];
+  for (const source of fallbacks) {
+    const expr = exprOf(source);
+    assert.equal(index.canEvaluateDirectly(expr), false, source);
+    assert.deepEqual(
+      index.query(expr, evalTimeMs, bounds),
+      evaluatePromql(expr, rowsSeries, evalTimeMs, bounds),
+      source,
+    );
+  }
+});
+
+test('metrics index pushdown matches evaluator errors for invalid parameters', () => {
+  const index = MetricsIndex.fromRows(PUSH_ROWS);
+  const rowsSeries = rowsToPromqlSeries(PUSH_ROWS);
+  const evalTimeMs = 1_700_000_020_000;
+  const bounds = { startMs: 1_700_000_000_000, endMs: evalTimeMs };
+  for (const source of [
+    'topk(NaN, g_metric)',
+    'bottomk(1e20, g_metric)',
+    'count_values("", g_metric)',
+    'sum(h_metric * on(job) 2)',
+    'topk(scalar(g_metric), g_metric)',
+  ]) {
+    const expr = exprOf(source);
+    const fromIndex = errorMessage(() => index.query(expr, evalTimeMs, bounds));
+    const fromEvaluator = errorMessage(() => evaluatePromql(expr, rowsSeries, evalTimeMs, bounds));
+    assert.equal(fromIndex, fromEvaluator, source);
+  }
+  assert.throws(() => index.query(exprOf('topk(NaN, g_metric)'), evalTimeMs, bounds), /Parameter value is NaN/);
+  assert.throws(() => index.query(exprOf('count_values("", g_metric)'), evalTimeMs, bounds), /invalid label name ""/);
+});
+
+test('metrics index range queries evaluate pushed aggregations step by step', () => {
+  const index = MetricsIndex.fromRows(PUSH_ROWS);
+  const nowMs = 1_700_000_020_000;
+  for (const source of [
+    'topk(1, g_metric * 2)',
+    'quantile(0.5, h_metric)',
+    'count_values("v", round(h_metric))',
+    'sum by (job) (timestamp(g_metric))',
+    'bottomk(2, g_metric)',
+    'sum(clamp(h_metric, 0, 1))',
+  ]) {
+    assert.equal(index.canEvaluateDirectly(exprOf(source)), true, source);
+    const url = new URL('http://localhost/api/v1/query_range');
+    url.searchParams.set('query', source);
+    url.searchParams.set('start', '1700000000');
+    url.searchParams.set('end', '1700000020');
+    url.searchParams.set('step', '20');
+    const fromRows = runPromqlEndpoint(
+      { kind: 'query_range' },
+      url,
+      undefined,
+      () => PUSH_ROWS,
+      nowMs,
+    );
+    const fromIndex = runPromqlEndpoint(
+      { kind: 'query_range' },
+      url,
+      undefined,
+      () => [],
+      nowMs,
+      () => index,
+    );
+    assert.equal(fromIndex.status, 200, source);
+    assert.deepEqual(fromIndex, fromRows, source);
+  }
+});
+
+test('metrics index pushdown rejects malformed AST shapes defensively', () => {
+  const index = MetricsIndex.fromRows(PUSH_ROWS);
+  const evalTimeMs = 1_700_000_020_000;
+  const selector = exprOf('g_metric') as Extract<PromqlExpr, { kind: 'selector' }>;
+  const number = { kind: 'number', value: 1 } as const;
+  const cases: ReadonlyArray<readonly [PromqlExpr, boolean]> = [
+    [
+      {
+        kind: 'aggregate',
+        op: 'sum',
+        param: { kind: 'scalar', expr: number },
+        arg: selector,
+        grouping: null,
+      },
+      false,
+    ],
+    [
+      {
+        kind: 'aggregate',
+        op: 'count_values',
+        param: { kind: 'scalar', expr: number },
+        arg: selector,
+        grouping: null,
+      },
+      true,
+    ],
+    [
+      {
+        kind: 'aggregate',
+        op: 'topk',
+        param: { kind: 'string', value: 'k' },
+        arg: selector,
+        grouping: null,
+      },
+      true,
+    ],
+    [
+      {
+        kind: 'aggregate',
+        op: 'sum',
+        arg: { ...selector, rangeMs: 60_000 },
+        param: null,
+        grouping: null,
+      },
+      true,
+    ],
+    [
+      {
+        kind: 'aggregate',
+        op: 'sum',
+        param: null,
+        arg: { kind: 'binary', op: '+', lhs: number, rhs: number, bool: false, matching: null },
+        grouping: null,
+      },
+      true,
+    ],
+    [
+      {
+        kind: 'aggregate',
+        op: 'topk',
+        param: { kind: 'scalar', expr: { kind: 'call', func: 'vector', args: [number] } },
+        arg: selector,
+        grouping: null,
+      },
+      true,
+    ],
+  ];
+  for (const [expr, throws] of cases) {
+    assert.equal(index.canEvaluateDirectly(expr), false);
+    if (throws) {
+      assert.throws(() => index.query(expr, evalTimeMs));
+    } else {
+      assert.deepEqual(
+        index.query(expr, evalTimeMs),
+        evaluatePromql(expr, index.candidates(expr), evalTimeMs),
+      );
+    }
+  }
+});

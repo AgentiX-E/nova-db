@@ -227,3 +227,13 @@ series in JavaScript. These runs use `fsync: false`,
   the default query iteration count rather than the release-protocol 30-iteration warm-up,
   and no columnar storage; they are not a SOTA claim and do not
   substitute for the target-topology measurements required by G6.
+
+D-M8 changes only how aggregations are evaluated, not the benchmark workloads or workflow
+inputs. Pushdown now covers all twelve PromQL aggregations plus series-local scalar
+expressions rooted at one instant selector, reusing the shared evaluator helpers so the
+results and error messages match the general path. Expressions that still require the
+general evaluator (vector-vector operations, matching modifiers, set operators, subqueries,
+range-vector functions and label rewriting) continue to materialize matching series. The
+`count({__name__="hc_metric"})` and TSBS query workloads take the pushed-down path, so the
+Tier A `monitor-benchmarks` workflow remains the baseline of record for regression checks;
+D-M8 adds no new workload and makes no SOTA claim.

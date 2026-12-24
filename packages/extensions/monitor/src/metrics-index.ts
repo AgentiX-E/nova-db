@@ -1,20 +1,41 @@
 import {
+  PROMQL_DATE_FUNCTIONS,
   PROMQL_LOOKBACK_MS,
+  PROMQL_MATH_FUNCTIONS,
   matcherAccepts,
+  type PromqlAggregateExpr,
   type PromqlAggregateOp,
+  type PromqlBinaryExpr,
+  type PromqlCallExpr,
+  type PromqlDateFunction,
   type PromqlExpr,
   type PromqlGrouping,
   type PromqlMatcher,
+  type PromqlMathFunction,
   type PromqlSelectorExpr,
 } from './promql.ts';
 import {
+  applyArithmetic,
   compareText,
+  compareValues,
+  countValuesLabelName,
+  countValuesLabels,
+  dateFieldValue,
+  dropName,
   evaluatePromql,
+  formatGoFloatFixed,
+  goMax,
+  goMin,
   groupLabels,
+  isComparisonOp,
   labelsKey,
+  mathFunction,
   promqlRowEntry,
+  quantileValue,
   rowsToPromqlSeries,
+  sortByValue,
   sortInstantSamples,
+  topkLimit,
   type PromqlInstantSample,
   type PromqlLabels,
   type PromqlQueryBounds,
@@ -23,9 +44,9 @@ import {
   type PromqlValue,
 } from './promql-eval.ts';
 
-type PushableAggregation = 'count' | 'sum' | 'avg' | 'min' | 'max' | 'group' | 'stddev' | 'stdvar';
+type ScalarAggregation = 'count' | 'sum' | 'avg' | 'min' | 'max' | 'group' | 'stddev' | 'stdvar';
 
-const PUSHABLE_AGGREGATIONS = new Set<PromqlAggregateOp>([
+const SCALAR_AGGREGATIONS = new Set<PromqlAggregateOp>([
   'count',
   'sum',
   'avg',
@@ -61,23 +82,204 @@ interface AggregateBucket {
   m2: number;
 }
 
-interface PushdownAggregate {
-  readonly op: PushableAggregation;
+interface PushdownSource {
   readonly selector: PromqlSelectorExpr;
-  readonly grouping: PromqlGrouping | null;
+  readonly dropsName: boolean;
+  readonly transform: ((value: number, timestampMs: number) => number | null) | null;
 }
 
-function pushdownAggregate(expr: PromqlExpr): PushdownAggregate | null {
-  if (
-    expr.kind === 'aggregate' &&
-    expr.param === null &&
-    PUSHABLE_AGGREGATIONS.has(expr.op) &&
-    expr.arg.kind === 'selector' &&
-    expr.arg.rangeMs === null
-  ) {
-    return { op: expr.op as PushableAggregation, selector: expr.arg, grouping: expr.grouping };
+interface PushdownAggregate {
+  readonly expr: PromqlAggregateExpr;
+  readonly source: PushdownSource;
+  readonly scalarParam: number | null;
+}
+
+function applyTransform(source: PushdownSource, value: number, timestampMs: number): number | null {
+  return source.transform === null ? value : source.transform(value, timestampMs);
+}
+
+function compileScalarValue(
+  expr: PromqlExpr,
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): number | null {
+  const selectors: PromqlSelectorExpr[] = [];
+  collectSelectors(expr, selectors);
+  if (selectors.length > 0) return null;
+  const value = evaluatePromql(expr, [], evalTimeMs, bounds);
+  return value.kind === 'scalar' ? value.value : null;
+}
+
+function compileBinarySource(
+  expr: PromqlBinaryExpr,
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): PushdownSource | null {
+  if (expr.matching !== null) return null;
+  const left = compileSource(expr.lhs, evalTimeMs, bounds);
+  const right = compileSource(expr.rhs, evalTimeMs, bounds);
+  if ((left === null) === (right === null)) return null;
+  const operand = left ?? right!;
+  const scalar = compileScalarValue(left === null ? expr.lhs : expr.rhs, evalTimeMs, bounds);
+  if (scalar === null) return null;
+  const scalarFirst = left === null;
+  const op = expr.op;
+  const preserve = isComparisonOp(op) && !expr.bool;
+  return {
+    selector: operand.selector,
+    dropsName: preserve ? operand.dropsName : true,
+    transform: (value, timestampMs) => {
+      const inner = applyTransform(operand, value, timestampMs);
+      if (inner === null) return null;
+      const lhs = scalarFirst ? scalar : inner;
+      const rhs = scalarFirst ? inner : scalar;
+      if (isComparisonOp(op)) {
+        const passed = compareValues(op, lhs, rhs);
+        return preserve ? (passed ? inner : null) : passed ? 1 : 0;
+      }
+      return applyArithmetic(op, lhs, rhs);
+    },
+  };
+}
+
+function compileCallSource(
+  expr: PromqlCallExpr,
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): PushdownSource | null {
+  const func = expr.func;
+  if (func === 'timestamp') {
+    const arg = expr.args[0]!;
+    if (arg.kind === 'selector' && arg.rangeMs === null) {
+      return {
+        selector: arg,
+        dropsName: true,
+        transform: (_value, timestampMs) => timestampMs / 1000,
+      };
+    }
+    const inner = compileSource(arg, evalTimeMs, bounds);
+    if (inner === null) return null;
+    const seconds = evalTimeMs / 1000;
+    return {
+      selector: inner.selector,
+      dropsName: true,
+      transform: (value, timestampMs) =>
+        applyTransform(inner, value, timestampMs) === null ? null : seconds,
+    };
+  }
+  if (func === 'round') {
+    const inner = compileSource(expr.args[0]!, evalTimeMs, bounds);
+    if (inner === null) return null;
+    let toNearest = 1;
+    if (expr.args.length === 2) {
+      const bound = compileScalarValue(expr.args[1]!, evalTimeMs, bounds);
+      if (bound === null) return null;
+      toNearest = bound;
+    }
+    const inverse = 1 / toNearest;
+    return {
+      selector: inner.selector,
+      dropsName: true,
+      transform: (value, timestampMs) => {
+        const current = applyTransform(inner, value, timestampMs);
+        return current === null ? null : Math.floor(current * inverse + 0.5) / inverse;
+      },
+    };
+  }
+  if (func === 'clamp' || func === 'clamp_min' || func === 'clamp_max') {
+    const inner = compileSource(expr.args[0]!, evalTimeMs, bounds);
+    if (inner === null) return null;
+    const bound = compileScalarValue(expr.args[1]!, evalTimeMs, bounds);
+    if (bound === null) return null;
+    const upper = func === 'clamp' ? compileScalarValue(expr.args[2]!, evalTimeMs, bounds) : 0;
+    if (upper === null) return null;
+    return {
+      selector: inner.selector,
+      dropsName: true,
+      transform: (value, timestampMs) => {
+        const current = applyTransform(inner, value, timestampMs);
+        if (current === null) return null;
+        if (func === 'clamp') return upper < bound ? null : goMax(bound, goMin(upper, current));
+        return func === 'clamp_min' ? goMax(current, bound) : goMin(bound, current);
+      },
+    };
+  }
+  const args = expr.args;
+  if ((PROMQL_MATH_FUNCTIONS as readonly string[]).includes(func)) {
+    const inner = compileSource(args[0]!, evalTimeMs, bounds);
+    if (inner === null) return null;
+    return {
+      selector: inner.selector,
+      dropsName: true,
+      transform: (value, timestampMs) => {
+        const current = applyTransform(inner, value, timestampMs);
+        return current === null ? null : mathFunction(func as PromqlMathFunction, current);
+      },
+    };
+  }
+  if (args.length === 1 && (PROMQL_DATE_FUNCTIONS as readonly string[]).includes(func)) {
+    const inner = compileSource(args[0]!, evalTimeMs, bounds);
+    if (inner === null) return null;
+    return {
+      selector: inner.selector,
+      dropsName: true,
+      transform: (value, timestampMs) => {
+        const current = applyTransform(inner, value, timestampMs);
+        return current === null ? null : dateFieldValue(func as PromqlDateFunction, current);
+      },
+    };
   }
   return null;
+}
+
+function compileSource(
+  expr: PromqlExpr,
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): PushdownSource | null {
+  switch (expr.kind) {
+    case 'selector':
+      return expr.rangeMs === null ? { selector: expr, dropsName: false, transform: null } : null;
+    case 'unary': {
+      const operand = compileSource(expr.operand, evalTimeMs, bounds);
+      if (operand === null) return null;
+      if (expr.op === '+') return operand;
+      return {
+        selector: operand.selector,
+        dropsName: true,
+        transform: (value, timestampMs) => {
+          const inner = applyTransform(operand, value, timestampMs);
+          return inner === null ? null : -inner;
+        },
+      };
+    }
+    case 'binary':
+      return compileBinarySource(expr, evalTimeMs, bounds);
+    case 'call':
+      return compileCallSource(expr, evalTimeMs, bounds);
+    default:
+      return null;
+  }
+}
+
+function compileAggregate(
+  expr: PromqlExpr,
+  evalTimeMs: number,
+  bounds: PromqlQueryBounds,
+): PushdownAggregate | null {
+  if (expr.kind !== 'aggregate') return null;
+  const source = compileSource(expr.arg, evalTimeMs, bounds);
+  if (source === null) return null;
+  const op = expr.op;
+  if (SCALAR_AGGREGATIONS.has(op)) {
+    return expr.param === null ? { expr, source, scalarParam: null } : null;
+  }
+  if (op === 'count_values') {
+    return expr.param?.kind === 'string' ? { expr, source, scalarParam: null } : null;
+  }
+  if (expr.param?.kind !== 'scalar') return null;
+  const scalarParam = compileScalarValue(expr.param.expr, evalTimeMs, bounds);
+  return scalarParam === null ? null : { expr, source, scalarParam };
 }
 
 /** Rightmost sample at or before `endMs`, or null when it falls outside the lookback window. */
@@ -104,15 +306,27 @@ function latestSampleInWindow(
   return sample.timestampMs > minMs ? sample : null;
 }
 
-/** Value of the latest sample in the instant lookback window, or null when absent. */
-function latestValue(
-  samples: readonly PromqlSample[],
+/** Latest sample in the instant lookback window, or null when absent or pruned. */
+function latestSeriesSample(
+  entry: IndexedSeries,
   endMs: number,
   minMs: number,
-): number | null {
-  if (samples.length === 1) return samples[0]!.value;
-  const sample = latestSampleInWindow(samples, endMs, minMs);
-  return sample === null ? null : sample.value;
+): PromqlSample | null {
+  if (entry.maxTimestampMs <= minMs || entry.minTimestampMs > endMs) return null;
+  if (entry.samples.length === 1) return entry.samples[0]!;
+  return latestSampleInWindow(entry.samples, endMs, minMs);
+}
+
+function groupedLabels(
+  entry: IndexedSeries,
+  source: PushdownSource,
+  grouping: PromqlGrouping,
+): PromqlLabels {
+  if (!source.dropsName) return groupLabels(entry.labels, grouping);
+  if (grouping.mode === 'by' && !grouping.labels.includes('__name__')) {
+    return groupLabels(entry.labels, grouping);
+  }
+  return groupLabels(dropName(entry.labels), grouping);
 }
 
 /** Insert a sample keeping the series sorted by timestamp (stable for equal timestamps). */
@@ -150,7 +364,7 @@ function addToBucket(bucket: AggregateBucket, value: number): void {
   bucket.m2 += delta * (value - bucket.mean);
 }
 
-function aggregateValue(op: PushableAggregation, bucket: AggregateBucket): number {
+function aggregateValue(op: ScalarAggregation, bucket: AggregateBucket): number {
   switch (op) {
     case 'count':
       return bucket.count;
@@ -333,7 +547,7 @@ export class MetricsIndex {
     return entry.sortKey;
   }
 
-  #sortedSeries(): readonly PromqlSeries[] {
+  #sortedOrder(): readonly number[] {
     if (this.#sorted === null) {
       const sortKeys = new Array<string>(this.#series.length);
       for (let index = 0; index < this.#series.length; index += 1) {
@@ -343,19 +557,26 @@ export class MetricsIndex {
         .slice()
         .sort((left, right) => compareText(sortKeys[left]!, sortKeys[right]!));
     }
-    return this.#sorted.map((index) => this.#series[index]!);
+    return this.#sorted;
   }
 
-  #orderedSeries(indices: readonly number[]): readonly PromqlSeries[] {
-    if (indices.length === this.#series.length) return this.#sortedSeries();
+  #sortedSeries(): readonly PromqlSeries[] {
+    return this.#sortedOrder().map((index) => this.#series[index]!);
+  }
+
+  #orderedIndices(indices: readonly number[]): readonly number[] {
+    if (indices.length === this.#series.length) return this.#sortedOrder();
     const sortKeys = new Map<number, string>();
     for (const index of indices) sortKeys.set(index, this.#sortKey(this.#series[index]!));
     return indices
       .slice()
       .sort((left, right) =>
         compareText(sortKeys.get(left)!, sortKeys.get(right)!),
-      )
-      .map((index) => this.#series[index]!);
+      );
+  }
+
+  #orderedSeries(indices: readonly number[]): readonly PromqlSeries[] {
+    return this.#orderedIndices(indices).map((index) => this.#series[index]!);
   }
 
   allSeries(): readonly PromqlSeries[] {
@@ -417,44 +638,42 @@ export class MetricsIndex {
 
   /** True when `query` can evaluate this expression without materializing series. */
   canEvaluateDirectly(expr: PromqlExpr): boolean {
-    return pushdownAggregate(expr) !== null;
+    return compileAggregate(expr, 0, { startMs: 0, endMs: 0 }) !== null;
   }
 
   /**
-   * Evaluate an ungrouped or `by`/`without` grouped scalar aggregation directly
-   * over selector postings and per-series sample columns, and fall back to the
-   * shared evaluator over candidate series for every other expression. The
-   * pushdown skips building one labeled vector sample per series (and sorting
-   * it) for common instant and range queries.
+   * Evaluate an aggregation directly over selector postings and per-series
+   * sample columns. All twelve aggregation operators are pushed down together
+   * with scalar functions and vector-scalar binary expressions rooted at one
+   * instant selector; every other expression falls back to the shared
+   * evaluator over candidate series.
    */
   query(
     expr: PromqlExpr,
     evalTimeMs: number,
     bounds: PromqlQueryBounds = { startMs: evalTimeMs, endMs: evalTimeMs },
   ): PromqlValue {
-    const pushdown = pushdownAggregate(expr);
-    if (pushdown !== null) {
-      return this.#evaluateAggregate(
-        pushdown.op,
-        pushdown.selector,
-        pushdown.grouping,
-        evalTimeMs,
-        bounds,
-      );
-    }
+    const pushdown = compileAggregate(expr, evalTimeMs, bounds);
+    if (pushdown !== null) return this.#evaluateAggregate(pushdown, evalTimeMs, bounds);
     return evaluatePromql(expr, this.candidates(expr), evalTimeMs, bounds);
   }
 
   #evaluateAggregate(
-    op: PushableAggregation,
-    selector: PromqlSelectorExpr,
-    grouping: PromqlGrouping | null,
+    compiled: PushdownAggregate,
     evalTimeMs: number,
     bounds: PromqlQueryBounds,
   ): PromqlValue {
-    const endMs = anchorMsFor(selector, evalTimeMs, bounds) - selector.offsetMs;
+    const { expr, source, scalarParam } = compiled;
+    const op = expr.op;
+    const endMs = anchorMsFor(source.selector, evalTimeMs, bounds) - source.selector.offsetMs;
     const minMs = endMs - PROMQL_LOOKBACK_MS;
-    const indices = this.#matchIndices(selector);
+    if (op === 'topk' || op === 'bottomk') {
+      return this.#evaluateTopK(compiled, scalarParam!, endMs, minMs);
+    }
+    if (op === 'count_values') return this.#evaluateCountValues(compiled, endMs, minMs);
+    if (op === 'quantile') return this.#evaluateQuantile(compiled, scalarParam!, endMs, minMs);
+    const indices = this.#matchIndices(source.selector);
+    const grouping = expr.grouping;
     if (grouping === null) {
       let count = 0;
       let sum = 0;
@@ -464,16 +683,10 @@ export class MetricsIndex {
       let m2 = 0;
       for (const index of indices) {
         const entry = this.#series[index]!;
-        if (entry.maxTimestampMs <= minMs || entry.minTimestampMs > endMs) continue;
-        const samples = entry.samples;
-        let value: number;
-        if (samples.length === 1) {
-          value = samples[0]!.value;
-        } else {
-          const sample = latestSampleInWindow(samples, endMs, minMs);
-          if (sample === null) continue;
-          value = sample.value;
-        }
+        const sample = latestSeriesSample(entry, endMs, minMs);
+        if (sample === null) continue;
+        const value = applyTransform(source, sample.value, sample.timestampMs);
+        if (value === null) continue;
         if (count === 0) {
           sum = value;
           minimum = value;
@@ -509,10 +722,11 @@ export class MetricsIndex {
     const buckets = new Map<string, AggregateBucket>();
     for (const index of indices) {
       const entry = this.#series[index]!;
-      if (entry.maxTimestampMs <= minMs || entry.minTimestampMs > endMs) continue;
-      const value = latestValue(entry.samples, endMs, minMs);
+      const sample = latestSeriesSample(entry, endMs, minMs);
+      if (sample === null) continue;
+      const value = applyTransform(source, sample.value, sample.timestampMs);
       if (value === null) continue;
-      const labels = groupLabels(entry.labels, grouping);
+      const labels = groupedLabels(entry, source, grouping);
       const key = labelsKey(labels);
       const bucket = buckets.get(key);
       if (bucket === undefined) buckets.set(key, createBucket(labels, value));
@@ -521,6 +735,112 @@ export class MetricsIndex {
     const samples: PromqlInstantSample[] = [];
     for (const bucket of buckets.values()) {
       samples.push({ labels: bucket.labels, value: aggregateValue(op, bucket) });
+    }
+    return { kind: 'vector', samples: sortInstantSamples(samples) };
+  }
+
+  #evaluateTopK(
+    compiled: PushdownAggregate,
+    param: number,
+    endMs: number,
+    minMs: number,
+  ): PromqlValue {
+    const limit = topkLimit(param);
+    if (limit === 0) return { kind: 'vector', samples: [] };
+    const { expr, source } = compiled;
+    const descending = expr.op === 'topk';
+    const indices = this.#orderedIndices(this.#matchIndices(source.selector));
+    const buckets = new Map<string, PromqlInstantSample[]>();
+    for (const index of indices) {
+      const entry = this.#series[index]!;
+      const sample = latestSeriesSample(entry, endMs, minMs);
+      if (sample === null) continue;
+      const value = applyTransform(source, sample.value, sample.timestampMs);
+      if (value === null) continue;
+      const labels = source.dropsName ? dropName(entry.labels) : entry.labels;
+      const key = labelsKey(groupLabels(labels, expr.grouping));
+      const item: PromqlInstantSample = { labels, value };
+      const bucket = buckets.get(key);
+      if (bucket === undefined) buckets.set(key, [item]);
+      else bucket.push(item);
+    }
+    const out: PromqlInstantSample[] = [];
+    for (const bucket of buckets.values()) {
+      for (const item of sortByValue(bucket, descending).slice(0, limit)) out.push(item);
+    }
+    return { kind: 'vector', samples: out };
+  }
+
+  #evaluateQuantile(
+    compiled: PushdownAggregate,
+    param: number,
+    endMs: number,
+    minMs: number,
+  ): PromqlValue {
+    const { expr, source } = compiled;
+    const indices = this.#matchIndices(source.selector);
+    const grouping = expr.grouping;
+    if (grouping === null) {
+      const values: number[] = [];
+      for (const index of indices) {
+        const entry = this.#series[index]!;
+        const sample = latestSeriesSample(entry, endMs, minMs);
+        if (sample === null) continue;
+        const value = applyTransform(source, sample.value, sample.timestampMs);
+        if (value !== null) values.push(value);
+      }
+      if (values.length === 0) return { kind: 'vector', samples: [] };
+      return {
+        kind: 'vector',
+        samples: [{ labels: {}, value: quantileValue(param, values) }],
+      };
+    }
+    const buckets = new Map<string, { readonly labels: PromqlLabels; readonly values: number[] }>();
+    for (const index of indices) {
+      const entry = this.#series[index]!;
+      const sample = latestSeriesSample(entry, endMs, minMs);
+      if (sample === null) continue;
+      const value = applyTransform(source, sample.value, sample.timestampMs);
+      if (value === null) continue;
+      const labels = groupedLabels(entry, source, grouping);
+      const key = labelsKey(labels);
+      const bucket = buckets.get(key);
+      if (bucket === undefined) buckets.set(key, { labels, values: [value] });
+      else bucket.values.push(value);
+    }
+    const samples: PromqlInstantSample[] = [];
+    for (const bucket of buckets.values()) {
+      samples.push({ labels: bucket.labels, value: quantileValue(param, bucket.values) });
+    }
+    return { kind: 'vector', samples: sortInstantSamples(samples) };
+  }
+
+  #evaluateCountValues(
+    compiled: PushdownAggregate,
+    endMs: number,
+    minMs: number,
+  ): PromqlValue {
+    const { expr, source } = compiled;
+    const labelName = countValuesLabelName(expr);
+    const indices = this.#matchIndices(source.selector);
+    const buckets = new Map<string, { readonly labels: PromqlLabels; count: number }>();
+    for (const index of indices) {
+      const entry = this.#series[index]!;
+      const sample = latestSeriesSample(entry, endMs, minMs);
+      if (sample === null) continue;
+      const value = applyTransform(source, sample.value, sample.timestampMs);
+      if (value === null) continue;
+      const base = source.dropsName ? dropName(entry.labels) : entry.labels;
+      const metric: PromqlLabels = { ...base, [labelName]: formatGoFloatFixed(value) };
+      const labels = countValuesLabels(metric, labelName, expr.grouping);
+      const key = labelsKey(labels);
+      const bucket = buckets.get(key);
+      if (bucket === undefined) buckets.set(key, { labels, count: 1 });
+      else bucket.count += 1;
+    }
+    const samples: PromqlInstantSample[] = [];
+    for (const bucket of buckets.values()) {
+      samples.push({ labels: bucket.labels, value: bucket.count });
     }
     return { kind: 'vector', samples: sortInstantSamples(samples) };
   }

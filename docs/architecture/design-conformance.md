@@ -3345,6 +3345,68 @@ document faces over committed ontology records, with an `ontology` startup block
   SOTA claim, so the GitHub runner workflow remains the baseline of record. These are
   planned gaps, not design targets.
 
+## D-M8 corrections (Monitor aggregation pushdown for all aggregators and series-local expressions)
+
+- **Gap.** Pushed-down aggregations stopped at the eight scalar aggregations over
+  instant selectors, so grouped `quantile`, `topk`, `bottomk` and `count_values` and any
+  series-local arithmetic, comparison, rounding, clamping, math, date or `timestamp`
+  expression inside an aggregation still fell back to the shared evaluator over
+  materialized candidate series. The D-M7 honest-remaining note recorded this exclusion.
+- **Corrections.** `packages/extensions/monitor/src/metrics-index.ts` compiles an
+  aggregate expression into `PushdownAggregate { expr, source, scalarParam }` where
+  `PushdownSource { selector, dropsName, transform }` describes one instant selector and an
+  optional per-sample transform; compilation returns `null` for any unsupported shape so
+  `query`, `query_range` and `canEvaluateDirectly` fall back unchanged. All twelve PromQL
+  aggregations are pushed down (`sum`, `avg`, `min`, `max`, `count`, `stddev`, `stdvar`,
+  `group`, `quantile`, `topk`, `bottomk`, `count_values`), with or without `by`/`without`
+  grouping, and the source expression may be unary `+`/`-`, vector-scalar arithmetic or
+  comparison (including `bool`) without matching modifiers, `round` with an optional scalar
+  argument, `clamp`/`clamp_min`/`clamp_max` with scalar bounds, every unary math function,
+  every unary date function, `timestamp(selector)` (sample timestamp in seconds) and nested
+  combinations of these forms. Any selector-free operand is evaluated once through
+  `evaluatePromql` to a scalar. The index reproduces shared evaluator semantics:
+  non-boolean comparisons preserve the sample value, `bool` comparisons produce 0/1,
+  arithmetic and comparisons through `applyArithmetic`/`compareValues`, `clamp` yields
+  nothing when the upper bound is below the lower bound, `timestamp(expr)` evaluates to the
+  evaluation time in seconds, `topk`/`bottomk` use `topkLimit` (NaN rejects, `k < 1` is
+  empty, values at or above 2^63 reject, `k` truncates), sort inside each group bucket with
+  `sortByValue` while keeping the original series order, `count_values` uses Go `%v` float
+  formatting through `formatGoFloatFixed` and merges the `v` label, and `quantile` uses the
+  shared sort and `quantileValue` interpolation. `groupedLabels` drops `__name__` when the
+  transform drops the name, so `by (__name__)` produces no bucket and `without` removes the
+  name before grouping, matching the evaluator. Shared helpers (`isComparisonOp`,
+  `applyArithmetic`, `compareValues`, `goMax`, `goMin`, `quantileValue`, `sortByValue`,
+  `formatGoFloatFixed`, `countValuesLabelName`, `countValuesLabels`, `topkLimit`,
+  `dateFieldValue`, `mathFunction`) are exported from
+  `packages/extensions/monitor/src/promql-eval.ts` and reused instead of copied.
+- **Evidence.** `packages/extensions/monitor/test/metrics-index.test.ts` now has 17 tests.
+  The new parity test asserts `canEvaluateDirectly === true` and identical output between
+  `index.query` and `evaluatePromql` for about 120 expressions covering every aggregation
+  (grouped and ungrouped), unary and vector-scalar arithmetic and comparisons with and
+  without `bool`, `round` with one and two arguments, `clamp`/`clamp_min`/`clamp_max`,
+  all math and date functions, `timestamp` fast and nested forms, `-0`/`NaN`/`±Inf`
+  samples, stale and out-of-window samples, and nested combinations. A fallback test proves
+  unsupported shapes (set operators, matching modifiers, range selectors, `rate`,
+  `label_replace`, `sort`, scalar-vector binary roots and vector-vector aggregation
+  inputs) return `false` and match the shared evaluator. An error-parity test checks
+  identical messages for NaN and int64-overflow `topk` parameters, empty `count_values`
+  labels and invalid matching modifiers. A range test checks `query_range` endpoint parity
+  for `topk`, `quantile`, `count_values`, `sum by (job) (timestamp(...))`, `bottomk` and
+  clamped expressions, and a defensive test feeds six malformed AST shapes and verifies
+  either rejection or exact fallback behavior. Full verify: 887 real tests (886 pass, one
+  `psql` skip), 138/138 source files at or above 95 percent in all four dimensions with 112
+  at 100 percent (`metrics-index.ts` at 100 percent in all four, `promql-eval.ts` at 99.74
+  percent branches), lint clean across 301 modules, layout gate 11/0, docs gate passing.
+- **Honest remaining.** Pushdown still requires a single instant selector root; vector-vector
+  operations, `on`/`ignoring` matching modifiers, set operators, subqueries, range-vector
+  functions such as `rate`, and label-rewriting calls still fall back to the shared
+  evaluator and materialize matching series in JavaScript. Snapshots remain local to one
+  process and are not shared across replicas; overwrites and deletes still rebuild the
+  index; columnar segments exist only in memory and snapshots; native histograms, exemplars
+  and metadata are still not persisted. This iteration changes evaluation only, so the
+  D-M7 Tier A reading remains the benchmark baseline of record until the workflow reruns.
+  These are planned gaps, not design targets.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

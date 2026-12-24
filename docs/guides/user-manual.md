@@ -1168,8 +1168,18 @@ the same environment; D-M4 local count p50 was 119.24 ms and D-M6 first post-res
 was 79.259 ms from a 127.4 MB snapshot under lighter host load, while the D-M7 local count
 p50 was 266.482 ms under a busier host, so compare readings only within the same run.
 On the GitHub-hosted runner the D-M7 workflow reports 1.34M-series count p50 165.524 ms
-(1.74x faster than D-M4's 288.772 ms) and TSBS query p50 1.428 ms. These are improvements
-but not a SOTA claim.
+(1.74x faster than D-M4's 288.772 ms) and TSBS query p50 1.428 ms. D-M8 widens index
+pushdown beyond the eight scalar aggregations: all twelve aggregations (`sum`, `avg`,
+`min`, `max`, `count`, `stddev`, `stdvar`, `group`, `quantile`, `topk`, `bottomk`,
+`count_values`) are evaluated directly from selector postings and per-series samples, and
+the aggregated expression may be a series-local transform of one instant selector — unary
+signs, vector-scalar arithmetic or comparison (`bool` included), `round`, `clamp`/
+`clamp_min`/`clamp_max`, unary math and date functions, `timestamp`, and nested
+combinations. Results match the shared evaluator value for value, including error messages
+for invalid `topk`/`count_values` parameters; expressions that use vector-vector
+operations, `on`/`ignoring`, set operators, subqueries, range-vector functions such as
+`rate`, or label rewriting are still evaluated by the general engine over materialized
+series. These are improvements but not a SOTA claim.
 
 #### 7.7.1 MQS message plane: SQS compatibility and Pub/Sub subscriptions (D-N8q, D-N8r, D-N8t)
 
