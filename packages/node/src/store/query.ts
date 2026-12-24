@@ -11,11 +11,15 @@ import {
 } from '../ontology/index.ts';
 import {
   FEDERATED_INSTANT_BOUNDARY,
+  SERVICE_PUSHDOWN_MAX_ROWS,
   collectSparqlServices,
   evaluateSparql,
+  serializeTerm,
   SPARQL_ALGEBRA_COVERAGE,
+  type RdfTerm,
   type SparqlRemoteSlice,
   type SparqlServiceRequest,
+  type SparqlServiceSeed,
 } from '../ontology/index.ts';
 import { assertJsonValue } from './tenancy.ts';
 
@@ -103,6 +107,8 @@ export interface QueryExecuteOptions {
   readonly collectServices?: SparqlServiceRequest[];
   /** When present, runs a deterministic discovery pass that reports bound endpoints. */
   readonly probeEndpoints?: ServiceEndpointBinding[];
+  /** When present, runs a seed-discovery pass in which every SERVICE is the identity join. */
+  readonly seedServices?: (key: string, seed: SparqlServiceSeed) => void;
 }
 
 function unsupported(message: string): never {
@@ -655,6 +661,7 @@ function executeSparqlQuery(
     ...(probe === undefined
       ? {}
       : { probeServices: (key: string, iri: string) => probe.push({ key, iri }) }),
+    ...(options?.seedServices === undefined ? {} : { seedServices: options.seedServices }),
   });
   const limit = bodyLimit ?? env.defaultPageSize;
   const page = paginateByIndex(evaluation.rows as readonly JsonValue[], body.cursor as string | undefined, limit, env);
@@ -937,6 +944,57 @@ export function probeQueryServices(
     probeEndpoints: endpoints,
   });
   return endpoints;
+}
+
+function seedRowKey(row: readonly RdfTerm[]): string {
+  return row.map((term) => serializeTerm(term)).join('\u0000');
+}
+
+/**
+ * Run a deterministic seed-discovery pass and return, per constant SERVICE
+ * clause, the distinct left-hand tuples that can be pushed into the remote
+ * request. A clause whose observed variable sets disagree across evaluations,
+ * or whose distinct tuple union exceeds SERVICE_PUSHDOWN_MAX_ROWS, is omitted.
+ */
+export function collectQueryServiceSeeds(
+  body: unknown,
+  env: QueryEnvironment,
+): ReadonlyMap<string, SparqlServiceSeed> {
+  const collected = new Map<string, SparqlServiceSeed | null>();
+  if (!isPlainObject(body) || body.lang !== 'sparql' || typeof body.text !== 'string') return new Map();
+  executeQuery(body, env, {
+    seedServices: (key, seed) => {
+      const previous = collected.get(key);
+      if (previous === undefined) {
+        collected.set(key, seed);
+        return;
+      }
+      if (previous === null) return;
+      if (
+        previous.variables.length !== seed.variables.length ||
+        previous.variables.some((name, index) => name !== seed.variables[index])
+      ) {
+        collected.set(key, null);
+        return;
+      }
+      const seen = new Set(previous.rows.map(seedRowKey));
+      const rows = [...previous.rows];
+      for (const row of seed.rows) {
+        const key2 = seedRowKey(row);
+        if (seen.has(key2)) continue;
+        if (rows.length >= SERVICE_PUSHDOWN_MAX_ROWS) {
+          collected.set(key, null);
+          return;
+        }
+        seen.add(key2);
+        rows.push(row);
+      }
+      collected.set(key, { variables: previous.variables, rows });
+    },
+  });
+  const seeds = new Map<string, SparqlServiceSeed>();
+  for (const [key, seed] of collected) if (seed !== null) seeds.set(key, seed);
+  return seeds;
 }
 
 /**

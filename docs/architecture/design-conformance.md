@@ -4006,6 +4006,72 @@ document faces over committed ontology records, with an `ontology` startup block
   profile; TSV remains a harness result format; and binding push-down, SPARQL Update and
   Graph Store remain future work.
 
+## D-N6r corrections (SERVICE binding push-down seeds and ablation)
+
+- **Objective.** Reduce the work a federated `SERVICE` request asks of a remote endpoint by
+  pushing the left-hand join bindings the local evaluation already knows, without changing
+  result multisets, preserving the frozen-slice determinism boundary and keeping remote
+  admission under `maxPathNodes`.
+- **Seed discovery.** `evaluateSparql` accepts a `seedServices` callback. When present, every
+  `SERVICE` clause (constant and variable) evaluates as the identity join and constant clauses
+  report a `SparqlServiceSeed` computed by `computeServiceSeed` from the current left-hand
+  solutions. `certainPatternVars` under-approximates the variables every solution of the
+  inner group binds: triple variables, fully bound `VALUES` columns, nested groups and `GRAPH`
+  variables count; `UNION` keeps only the intersection of its branches; subquery projections
+  keep plain projected variables whose inner group is certain; `OPTIONAL`, `MINUS`, `FILTER`,
+  `BIND` and nested `SERVICE` contribute nothing because they can leave a variable unbound.
+  A variable is pushed only when it is certain in the inner group and every left-hand solution
+  binds it to an IRI or literal (blank nodes are excluded), tuples are deduplicated, and
+  more than `SERVICE_PUSHDOWN_MAX_ROWS` (64) distinct tuples disables the pushdown instead of
+  truncating it.
+- **Determinism and merging.** `collectQueryServiceSeeds` (`packages/node/src/store/query.ts`)
+  runs one seed pass, merges repeated evaluations of the same clause (such as a `SERVICE`
+  inside a `GRAPH ?g` loop) by unioning rows when the observed variable list matches, and
+  drops the clause entirely when variable lists disagree or the union exceeds the row cap.
+  `Engine.serviceSeeds` exposes the pass, `applyServiceSeeds` appends a trailing
+  `VALUES (?v ...) { (...) }` clause to the cached request query, and
+  `queryWithServiceFederation` (`packages/node/src/service/federation.ts`) applies seeds to
+  constant endpoints only; variable `SERVICE ?var` endpoints keep the unscoped pattern.
+- **Soundness argument.** Every pushed variable is bound in every remote solution, so a
+  remote row can never be removed for lacking the variable, and distinct fully bound tuples
+  cannot both match the same remote row, so trailing `VALUES` neither drops reachable rows
+  nor duplicates surviving rows; it only filters remote rows whose pushed values match no
+  left-hand solution, which the local compatibility join discards anyway. The seed pass
+  treats services as identity, so its left-hand solutions are a superset of the actual ones
+  and the pushed tuple set remains a superset of the values reaching the join. Result
+  multisets (including duplicate left rows) are therefore unchanged, which the end-to-end
+  test asserts by comparing pushed and unscoped answers.
+- **Ablation (local, real HTTP remote endpoint).** Query joining four local name rows
+  (three subjects) with a 100-row remote endpoint under the default `maxPathNodes` of 64:
+  without pushdown the unscoped query is refused with `422 SPARQL_POISON_GRAPH`
+  (`seen: 80`/`seen: 100` above 64 in the admission test and ablation), and with the
+  admission limit raised to 200 the unscoped request sends 44 bytes, receives 100 remote rows
+  and a 9,431-byte response, while the pushed request sends 100 bytes (56-byte `VALUES`
+  clause), receives 3 remote rows and a 313-byte response; both produce the identical
+  four-row join multiset. Remote rows served fall by 97 percent and remote response payload
+  by 96.7 percent for a 56-byte outbound overhead.
+- **Tests and gate evidence.** `packages/node/test/service-pushdown.test.ts` adds nine tests:
+  unit coverage of `applyServiceSeeds`, certainty analysis across triples, `VALUES`, `GRAPH`,
+  `UNION`, subqueries and aliases, exclusion of `OPTIONAL`/`BIND`/`MINUS`/blank nodes/empty
+  left sides/over-cap seeds, variable-endpoint seeding refusal, merging, deduplication,
+  mismatch and cap handling across named graphs, non-SPARQL inputs, and three real-HTTP
+  federation tests (pushed rows equal unscoped results with remote rows reduced from four to
+  three, duplicate left rows and optional variables preserved, disagreeing graph evaluations
+  disable pushdown, and the 80-row admission test showing pushed 200 versus unscoped
+  `SPARQL_POISON_GRAPH`). Local `pnpm run verify` exits 0: 962 real tests (961 pass, one
+  `psql` skip, zero fail), 140/140 source files at or above 95 percent in all four
+  dimensions (114 at 100 percent, `service/federation.ts` and `ontology/federation/federation.ts`
+  at 100 percent, `sparql.ts` 98.62 lines / 100 functions / 96.4 branches), lint clean
+  across 310 modules and layout gate 11 packages with zero deviations. `pnpm run
+  verify:sparql` readback is unchanged: 68/68 positive syntax, 41/41 negative syntax,
+  299/299 query evaluation, 30 named unsupported cases and per-regime 36/36, 3/3, 1/1.
+- **Honest remaining.** Variable `SERVICE ?var` endpoints are not seeded; clauses whose
+  left-hand side does not bind every certain inner variable (service-first joins, unbound
+  outer variables, blank-node bindings or more than 64 distinct tuples) fall back to the
+  unscoped query; there is no join reordering to move local patterns ahead of a leading
+  `SERVICE` and no cross-query slice cache; remote endpoints must accept the standard SPARQL
+  1.1 trailing `VALUES` clause.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

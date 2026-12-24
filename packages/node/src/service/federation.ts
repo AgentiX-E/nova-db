@@ -2,6 +2,7 @@ import type { QueryWatermark } from '@agentix-e/novadb-specs';
 import type { Engine } from '../store/engine.ts';
 import type { QueryExecution } from '../store/query.ts';
 import {
+  applyServiceSeeds,
   serviceSliceKey,
   type ServiceFederationClient,
   type SparqlRemoteSlice,
@@ -25,6 +26,9 @@ export const MAX_SERVICE_DISCOVERY_ROUNDS = 8;
  * discovered deterministically: a probe pass reports every endpoint bound to
  * the endpoint variable, the fresh endpoints are frozen, and the probe repeats
  * until no new endpoint appears (bounded by MAX_SERVICE_DISCOVERY_ROUNDS).
+ * Constant endpoints also receive left-hand join seeds as a trailing VALUES
+ * clause when the seed pass can prove every remote solution binds the pushed
+ * variables; variable endpoints keep the unscoped pattern.
  */
 export async function queryWithServiceFederation(
   engine: Engine,
@@ -40,7 +44,13 @@ export async function queryWithServiceFederation(
     publishedWatermark: engine.lsn,
   };
   const remote = new Map<string, SparqlRemoteSlice>();
-  const constant = requests.filter((request) => request.variable === null);
+  const seeds = engine.serviceSeeds(body, tenant);
+  const constant = requests
+    .filter((request) => request.variable === null)
+    .map((request) => {
+      const seed = seeds.get(request.key);
+      return seed === undefined ? request : { ...request, query: applyServiceSeeds(request.query, seed) };
+    });
   const dynamic = requests.filter((request) => request.variable !== null);
   if (constant.length > 0) {
     for (const [key, slice] of await client.fetchAll(constant, localWatermark)) {

@@ -45,6 +45,7 @@ import { type Mutation, type WalRecord, WalWriter, readWalFile } from './wal.ts'
 import { normalizeView } from './view.ts';
 import { tableManifest } from './manifest.ts';
 import {
+  collectQueryServiceSeeds,
   executeQuery,
   inspectQueryServices,
   probeQueryServices,
@@ -53,7 +54,11 @@ import {
   type QueryExecution,
   type ServiceEndpointBinding,
 } from './query.ts';
-import type { SparqlRemoteSlice, SparqlServiceRequest } from '../ontology/index.ts';
+import type {
+  SparqlRemoteSlice,
+  SparqlServiceRequest,
+  SparqlServiceSeed,
+} from '../ontology/index.ts';
 import {
   ontologyDatasetDigest,
   ontologyDigest,
@@ -1194,6 +1199,15 @@ export class Engine {
 
   inspectServices(body: unknown, tenant = 'default'): readonly SparqlServiceRequest[] {
     return inspectQueryServices(body, this.#queryEnvironment(tenant));
+  }
+
+  /**
+   * Left-hand pushdown seeds for constant SERVICE clauses of a federated query,
+   * keyed by SERVICE request key. Empty for non-SPARQL requests and queries
+   * without constant SERVICE clauses.
+   */
+  serviceSeeds(body: unknown, tenant = 'default'): ReadonlyMap<string, SparqlServiceSeed> {
+    return collectQueryServiceSeeds(body, this.#queryEnvironment(tenant));
   }
 
   /** Resolve the endpoint IRIs bound to variable SERVICE clauses in a federated query. */

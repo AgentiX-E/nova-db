@@ -393,6 +393,38 @@ export function serviceSliceKey(requestKey: string, endpointIri: string | null):
   return endpointIri === null ? requestKey : `${requestKey}\u0000${endpointIri}`;
 }
 
+/**
+ * Upper bound on distinct seed tuples pushed into one constant SERVICE query.
+ * Larger seed sets skip the pushdown instead of truncating, because dropping a
+ * tuple could drop a locally reachable remote row.
+ */
+export const SERVICE_PUSHDOWN_MAX_ROWS = 64;
+
+/**
+ * Pushdown seed for one constant SERVICE clause: variables that every remote
+ * solution is guaranteed to bind and the distinct tuples of those variables
+ * observed on the left-hand side of the join.
+ */
+export interface SparqlServiceSeed {
+  readonly variables: readonly string[];
+  readonly rows: readonly (readonly RdfTerm[])[];
+}
+
+/**
+ * Append a trailing VALUES clause carrying left-hand join seeds to a cached
+ * SERVICE request query. The evaluator only pushes variables that the inner
+ * group always binds, so the added join is a filter on remote solutions that
+ * the local join would discard anyway.
+ */
+export function applyServiceSeeds(query: string, seed: SparqlServiceSeed | undefined): string {
+  if (seed === undefined || seed.variables.length === 0 || seed.rows.length === 0) return query;
+  const columns = seed.variables.map((name) => `?${name}`).join(' ');
+  const rows = seed.rows
+    .map((row) => `(${row.map((term) => serializeTerm(term)).join(' ')})`)
+    .join(' ');
+  return `${query}\nVALUES (${columns}) { ${rows} }`;
+}
+
 /** A frozen remote solution table or a named fetch failure. */
 export type SparqlRemoteSlice =
   | {
@@ -458,6 +490,8 @@ interface EvalContext {
   readonly visited: Set<string>;
   readonly remote: ReadonlyMap<string, SparqlRemoteSlice> | undefined;
   readonly probeServices: ((key: string, endpointIri: string) => void) | undefined;
+  /** Seed collector; when set, every SERVICE clause evaluates as the identity join. */
+  readonly seedServices: ((key: string, seed: SparqlServiceSeed) => void) | undefined;
   readonly anchors: QueryAnchor[];
   readonly federatedVariables: Set<string>;
   readonly aggregateMembers?: readonly Binding[];
@@ -476,6 +510,12 @@ export interface SparqlOptions {
    * yet frozen are treated as the identity join instead of raising.
    */
   readonly probeServices?: (key: string, endpointIri: string) => void;
+  /**
+   * Discovery callback for pushdown seeds. When set, evaluation runs a
+   * deterministic pass in which every SERVICE clause is the identity join, and
+   * constant SERVICE clauses report the left-hand seed tuples they observe.
+   */
+  readonly seedServices?: (key: string, seed: SparqlServiceSeed) => void;
 }
 
 /** Evaluation result: projected rows plus the operators actually exercised. */
@@ -3411,6 +3451,101 @@ function joinSolutionSets(
   return out;
 }
 
+/**
+ * Collect variables that every solution of a group graph pattern is guaranteed
+ * to bind. Used to decide which SERVICE variables can be pushed down safely:
+ * filtering a remote solution that leaves a variable unbound would lose rows
+ * that the local join keeps. UNION keeps only the intersection of its branches;
+ * OPTIONAL, MINUS, FILTER, BIND (whose expression may error) and nested SERVICE
+ * clauses contribute nothing.
+ */
+function certainPatternVars(group: PatternGroup, out: Set<string>): void {
+  for (const element of group.elements) {
+    switch (element.kind) {
+      case 'triple':
+        if (element.subject.kind === 'var') out.add(element.subject.name);
+        if (element.path.kind === 'var') out.add(element.path.name);
+        if (element.object.kind === 'var') out.add(element.object.name);
+        break;
+      case 'values':
+        for (let column = 0; column < element.variables.length; column += 1) {
+          if (element.rows.length === 0) break;
+          if (element.rows.every((row) => row[column] !== null)) out.add(element.variables[column]!);
+        }
+        break;
+      case 'group':
+        certainPatternVars(element.group, out);
+        break;
+      case 'graph':
+        if (element.name.kind === 'var') out.add(element.name.name);
+        certainPatternVars(element.group, out);
+        break;
+      case 'union': {
+        if (element.branches.length === 0) break;
+        const branches = element.branches.map((branch) => {
+          const vars = new Set<string>();
+          certainPatternVars(branch, vars);
+          return vars;
+        });
+        for (const name of branches[0]!) {
+          if (branches.every((vars) => vars.has(name))) out.add(name);
+        }
+        break;
+      }
+      case 'subquery': {
+        const inner = new Set<string>();
+        certainPatternVars(element.query.group, inner);
+        if (element.query.star) {
+          for (const name of inner) out.add(name);
+        }
+        for (const item of element.query.projection) {
+          if (item.kind === 'var' && inner.has(item.name)) out.add(item.name);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+}
+
+/**
+ * Build the pushdown seed for one constant SERVICE clause from the left-hand
+ * solutions at the join point. Returns null when nothing can be pushed without
+ * risking lost rows or unbounded query growth: empty left side, no shared
+ * certainly-bound variable, a blank-node term, or more than
+ * SERVICE_PUSHDOWN_MAX_ROWS distinct tuples.
+ */
+function computeServiceSeed(
+  scope: PatternGroup,
+  solutions: readonly ReadonlyMap<string, RdfTerm>[],
+): SparqlServiceSeed | null {
+  if (solutions.length === 0) return null;
+  const certain = new Set<string>();
+  certainPatternVars(scope, certain);
+  if (certain.size === 0) return null;
+  const variables = [...certain]
+    .filter((name) =>
+      solutions.every((solution) => {
+        const term = solution.get(name);
+        return term !== undefined && term.kind !== 'bnode';
+      }),
+    )
+    .sort();
+  if (variables.length === 0) return null;
+  const seen = new Set<string>();
+  const rows: (readonly RdfTerm[])[] = [];
+  for (const solution of solutions) {
+    const tuple = variables.map((name) => solution.get(name)!);
+    const key = tuple.map((term) => serializeTerm(term)).join('\u0000');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (rows.length >= SERVICE_PUSHDOWN_MAX_ROWS) return null;
+    rows.push(tuple);
+  }
+  return { variables, rows };
+}
+
 function evaluateGroup(group: PatternGroup, initial: readonly Binding[], ctx: EvalContext): Binding[] {
   let solutions: Binding[] = [...initial];
   const filters: ValueExpr[] = [];
@@ -3475,6 +3610,13 @@ function evaluateGroup(group: PatternGroup, initial: readonly Binding[], ctx: Ev
         break;
       }
       case 'service': {
+        if (ctx.seedServices !== undefined) {
+          if (element.iri !== null) {
+            const seed = computeServiceSeed(element.scope, solutions);
+            if (seed !== null) ctx.seedServices(element.key, seed);
+          }
+          break;
+        }
         if (element.iri !== null) {
           const slice = ctx.remote?.get(element.key);
           if (slice === undefined) {
@@ -4171,6 +4313,7 @@ export function evaluateSparql(
     visited: new Set(),
     remote: options.remote,
     probeServices: options.probeServices,
+    seedServices: options.seedServices,
     anchors: [],
     federatedVariables: new Set(),
     bnodeCounter: 0,

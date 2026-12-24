@@ -431,6 +431,23 @@ fails closed with `422 FANOUT_SUM_REJECTED` (`context: {function: "SUM",
 federatedVariables, boundary}`); local `SUM` and other aggregates such as `COUNT` are
 unaffected.
 
+Constant `SERVICE <IRI> { ... }` clauses push their left-hand join bindings to the remote
+endpoint (D-N6r). Before fetching, a deterministic seed pass evaluates the query with every
+`SERVICE` clause as the identity join and collects, per clause, the distinct tuples of
+variables that are guaranteed to be bound by the inner group and are bound to an IRI or
+literal in every left-hand solution (at most 64 distinct tuples); blank-node bindings,
+variables that only appear under `OPTIONAL`/`BIND`/`MINUS`/nested `SERVICE` or only in some
+left solutions, and variable `SERVICE ?var` clauses are never pushed, and a clause whose
+observed variable sets disagree across evaluations (for example inside a `GRAPH ?g` loop)
+skips pushdown. The columns are appended to the outbound request as a trailing
+`VALUES (?v ...) { (...) }` clause, and only rows the local join would discard are filtered
+remotely, so result multisets are unchanged; because remote admission runs on the filtered
+result set, a federated query can now pass `maxPathNodes` where the unscoped request would
+trip `SPARQL_POISON_GRAPH`. In a local ablation with 100 remote rows and three local
+matches, the outbound request grew from 44 to 100 bytes while remote rows served fell from
+100 to 3, the response shrank from 9,431 to 313 bytes and the local join stayed at four
+rows.
+
 Vector search uses `lang: "sql"` either with `nearest: {field, vector, k?, scoring?}` or with
 the equivalent text form `SELECT ... ORDER BY cosine(field, $param) DESC [LIMIT n]`
 (`$param` bound in `params`). `scoring` is one of `cosine` (default), `l2`, `l2sq` or
