@@ -52,14 +52,14 @@ test('delivery packages declare the one-way node <- cluster <- federation depend
 
   assert.equal('@agentix-e/novadb-cluster' in (node.dependencies ?? {}), false);
   assert.equal('@agentix-e/novadb-federation' in (node.dependencies ?? {}), false);
-  assert.equal(node.dependencies?.['@agentix-e/db-node'], '3.1.0');
+  assert.equal(node.dependencies?.['@agentix-e/db-node'], '3.1.1');
 
-  assert.equal(cluster.dependencies?.['@agentix-e/db-cluster'], '3.1.0');
+  assert.equal(cluster.dependencies?.['@agentix-e/db-cluster'], '3.1.1');
   assert.equal(cluster.dependencies?.['@agentix-e/novadb-node'], 'workspace:*');
   assert.equal(cluster.dependencies?.['@agentix-e/novadb-specs'], 'workspace:*');
   assert.equal('@agentix-e/novadb-federation' in (cluster.dependencies ?? {}), false);
 
-  assert.equal(federation.dependencies?.['@agentix-e/db-federation'], '3.1.0');
+  assert.equal(federation.dependencies?.['@agentix-e/db-federation'], '3.1.1');
   assert.equal(federation.dependencies?.['@agentix-e/novadb-cluster'], 'workspace:*');
   assert.equal(federation.dependencies?.['@agentix-e/novadb-node'], 'workspace:*');
   assert.equal(federation.dependencies?.['@agentix-e/novadb-specs'], 'workspace:*');

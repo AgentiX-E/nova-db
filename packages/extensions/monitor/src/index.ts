@@ -2,6 +2,7 @@ export * from './errors.ts';
 export * from './gateway.ts';
 export * from './index-snapshot.ts';
 export * from './ingest.ts';
+export * from './metric-segments.ts';
 export * from './metrics-index.ts';
 export * from './prometheus.ts';
 export * from './remote-write.ts';

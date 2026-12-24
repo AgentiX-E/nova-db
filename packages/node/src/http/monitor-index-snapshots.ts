@@ -20,6 +20,9 @@ export const MONITOR_INDEX_SNAPSHOT_DEBOUNCE_MS = 2000;
 /** Serialized bytes buffered before one asynchronous snapshot write. */
 export const MONITOR_INDEX_SNAPSHOT_CHUNK_BYTES = 1 << 20;
 
+/** Snapshot lines encoded before yielding back to the event loop. */
+export const MONITOR_INDEX_SNAPSHOT_YIELD_LINES = 16;
+
 export interface MonitorIndexSnapshotStoreOptions {
   readonly dir: string;
   readonly debounceMs?: number | undefined;
@@ -118,8 +121,14 @@ export class MonitorIndexSnapshotStore {
     const handle = await open(temp, 'w');
     try {
       let chunk = '';
+      let linesInBatch = 0;
       for (const line of metricsIndexSnapshotLines(task.index, task.revision)) {
         chunk += `${line}\n`;
+        linesInBatch += 1;
+        if (linesInBatch >= MONITOR_INDEX_SNAPSHOT_YIELD_LINES) {
+          linesInBatch = 0;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
         if (chunk.length >= MONITOR_INDEX_SNAPSHOT_CHUNK_BYTES) {
           await handle.write(chunk);
           chunk = '';

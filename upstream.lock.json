@@ -1,7 +1,7 @@
 {
   "repository": "AgentiX-E/db-stack",
   "package": "@agentix-e/db-node",
-  "packageVersion": "3.1.0",
+  "packageVersion": "3.1.1",
   "registry": "https://registry.npmjs.org",
-  "integrity": "sha512-0P4ia4zi/bqUmPveFJHa6ryiqPY1vjn9xct3VfFQHvaSivizP8vc3FCnTM08X4SHP7qBDQHRSvwy8a2dUPWmCw=="
+  "integrity": "sha512-xLXoELRRZrH82uZ7gTf7Z9cDxQjjiFhvaWM/57ojhtDPIfR74HB1zvHSx6XrycQOBDfbtmzP6abq/qZF1TETxg=="
 }

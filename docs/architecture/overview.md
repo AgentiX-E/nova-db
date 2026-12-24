@@ -82,7 +82,7 @@ than returning partial data.
 
 The cluster runtime realizes one cluster as a set of consensus groups. It is delivered by
 `@agentix-e/novadb-cluster` in `packages/cluster` over the npm-installed
-`@agentix-e/db-cluster@3.1.0`; the package boundary, the one-way dependency chain and the wire
+`@agentix-e/db-cluster@3.1.1`; the package boundary, the one-way dependency chain and the wire
 CRC32 helper from the base package are in place (D-N8b), and D-N8c replaces the self-authored
 consensus, storage, transport-bridge, snapshot and fencing primitives with the base runtime:
 each group is driven by the base `RaftGroup`/`RaftAdapter` over a base `SqliteStorage`, base
@@ -218,7 +218,7 @@ group and connects the same peers over a real TCP transport.
 
 A second federation layer links independent single-cluster runtimes. It is delivered by
 `@agentix-e/novadb-federation` in `packages/federation` over the npm-installed
-`@agentix-e/db-federation@3.1.0`; the federation package injects its runtime factory into the
+`@agentix-e/db-federation@3.1.1`; the federation package injects its runtime factory into the
 cluster through the cluster-owned extension port, so the cluster never imports upward. The
 target topology is per-DC independent Raft groups exchanging immutable object references with
 dual deduplication on `(origin, lsn)` and `(dc, uri, watermark)`. The current runtime
@@ -829,12 +829,31 @@ node HTTP composition root only when their capability switch is enabled:
   two-second idle debounce, flushed on `close()`); the first query after a restart loads it
   only when its revision matches `engine.tableRevision`, otherwise it rebuilds and
   reschedules, and locally a 1.34M-series restart served the first count query in 79.259 ms
-  from a 127.4 MB snapshot versus 216.629 ms rebuilding without one. Honest limits:
+  from a 127.4 MB snapshot versus 216.629 ms rebuilding without one. D-M7 replaces that v1
+JSON snapshot with compressed columnar segments and persists time-range metadata. Each
+series keeps one-hour segments of parallel `Float64Array` timestamps and values: zigzag
+varint first timestamp, varint short delta, zigzag delta-of-delta timestamps and Gorilla XOR
+values with an 8-byte big-endian fast path for single samples; decoders reject malformed
+counts, overflows, negative deltas, out-of-hour timestamps, unsafe integers, invalid XOR
+windows and trailing bytes. Snapshot version 2 stores a
+`{v, revision, series, samples, segments, chunks}` header, up to 512 series per binary chunk
+compressed with raw DEFLATE and carried as base64 NDJSON lines, and a FNV-1a checksum
+trailer, validating every count, structure and decoded segment on load. `IndexedSeries`
+records `minTimestampMs`/`maxTimestampMs`, so `match`/`matchAny` prune by an optional time
+range, the label, label-values and series endpoints forward their parsed bounds, and
+pushed-down aggregations skip series that do not overlap the window. The snapshot writer
+yields to the event loop every 16 lines (`MONITOR_INDEX_SNAPSHOT_YIELD_LINES`). Locally on
+Tier B, the 1.34M-series v2 snapshot is 9,656,693 bytes (9.21 MiB, 13.8x smaller than the
+127.4 MB v1 file) and a restart served the first count query in 7.130 s versus 19.132 s
+rebuilding without a snapshot (2.68x faster in the same environment), while count queries
+stayed at 68–73 ms during background snapshot writes. Honest limits:
   Strict out-of-order rejection remains the default, snapshots are per process and not
   shared across replicas, overwrites/deletes still rebuild the index (and rewrite its
-  snapshot), grouping pushdown covers only the eight scalar aggregations, PromQL still
-  evaluates matching series in JavaScript without columnar storage, compression or
-  persisted time-range pruning, and local container numbers are not a SOTA claim. D-N10d extends `promql.ts`, `promql-eval.ts` and `query.ts` with set
+  snapshot), grouping pushdown covers only the eight scalar aggregations, columnar segments
+  exist in memory and snapshots rather than as an on-disk storage engine, time-range pruning
+  applies to index matching and pushed-down aggregations while other PromQL expressions
+  still materialize matching series in JavaScript, and local container numbers are not a
+  SOTA claim. D-N10d extends `promql.ts`, `promql-eval.ts` and `query.ts` with set
   operators (`and`, `or`, `unless` with `on`/`ignoring`; `and`/`unless` bind tighter than
   `or`), vector matching modifiers (`on`/`ignoring` on arithmetic and comparisons,
   `group_left`/`group_right` with optional include lists), the selector `@ <seconds>` /
@@ -1301,7 +1320,7 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
   missing ones, while the `-1` listing still omits unauthorized queues), with denials
   answering broker error code 29. The extension owns the vocabulary constants and a `MqsAuthzPrimitives` port; the node
   composition root implements that port in `packages/node/src/mqs-authz.ts` over the
-  installed `@agentix-e/db-node@3.1.0` `auth`/`audit` modules, so the extension keeps an
+  installed `@agentix-e/db-node@3.1.1` `auth`/`audit` modules, so the extension keeps an
   empty runtime dependency closure. `createMqsGateway` requires the authorization port
   and throws `422 E_MQS_BAD_REQUEST` without it; SQS `CreateQueue`, Kafka `CreateTopics`,
   the Pub/Sub topic route and subscription creation register governed resources, and

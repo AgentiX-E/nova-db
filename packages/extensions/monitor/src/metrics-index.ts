@@ -40,6 +40,15 @@ interface IndexedSeries {
   readonly key: string;
   readonly labels: PromqlLabels;
   readonly samples: PromqlSample[];
+  minTimestampMs: number;
+  maxTimestampMs: number;
+  sortKey: string | null;
+}
+
+/** Inclusive timestamp interval used to prune series before scanning samples. */
+export interface MetricTimeRange {
+  readonly startMs: number;
+  readonly endMs: number;
 }
 
 interface AggregateBucket {
@@ -77,9 +86,11 @@ function latestSampleInWindow(
   endMs: number,
   minMs: number,
 ): PromqlSample | null {
+  // Callers prune series whose minimum timestamp is after `endMs`, so the
+  // first sample is always at or before the evaluation time.
   let low = 0;
   let high = samples.length - 1;
-  let found = -1;
+  let found = 0;
   while (low <= high) {
     const middle = (low + high) >> 1;
     if (samples[middle]!.timestampMs <= endMs) {
@@ -89,7 +100,6 @@ function latestSampleInWindow(
       high = middle - 1;
     }
   }
-  if (found < 0) return null;
   const sample = samples[found]!;
   return sample.timestampMs > minMs ? sample : null;
 }
@@ -100,10 +110,7 @@ function latestValue(
   endMs: number,
   minMs: number,
 ): number | null {
-  if (samples.length === 1) {
-    const only = samples[0]!;
-    return only.timestampMs > endMs || only.timestampMs <= minMs ? null : only.value;
-  }
+  if (samples.length === 1) return samples[0]!.value;
   const sample = latestSampleInWindow(samples, endMs, minMs);
   return sample === null ? null : sample.value;
 }
@@ -181,6 +188,28 @@ function anchorMsFor(
   }
 }
 
+function seriesIdentity(labels: PromqlLabels): string {
+  const keys = Object.keys(labels);
+  let sorted = true;
+  for (let index = 1; index < keys.length; index += 1) {
+    if (keys[index - 1]! > keys[index]!) {
+      sorted = false;
+      break;
+    }
+  }
+  if (!sorted) keys.sort();
+  let key = '';
+  for (const name of keys) {
+    const value = labels[name]!;
+    key += `${name.length}:${name}=${value.length}:${value};`;
+  }
+  return key;
+}
+
+function postingCount(posting: number | readonly number[]): number {
+  return typeof posting === 'number' ? 1 : posting.length;
+}
+
 function isUniversalNameMatcher(matcher: PromqlMatcher): boolean {
   return (
     matcher.name === '__name__' &&
@@ -214,9 +243,8 @@ function collectSelectors(node: unknown, out: PromqlSelectorExpr[]): void {
 export class MetricsIndex {
   readonly #series: IndexedSeries[] = [];
   readonly #seriesByKey = new Map<string, number>();
-  readonly #postings = new Map<string, Map<string, number[]>>();
+  readonly #postings = new Map<string, Map<string, number | number[]>>();
   readonly #labelNames: string[] = [];
-  readonly #labelNameSet = new Set<string>();
   readonly #allIndices: number[] = [];
   #sorted: number[] | null = null;
   #sampleCount = 0;
@@ -243,12 +271,21 @@ export class MetricsIndex {
   }
 
   #addSeries(labels: PromqlLabels, samples: readonly PromqlSample[]): void {
-    const key = labelsKey(labels);
+    const key = seriesIdentity(labels);
     const existing = this.#seriesByKey.get(key);
     if (existing === undefined) {
       const id = this.#series.length;
       const copy = [...samples].sort((left, right) => left.timestampMs - right.timestampMs);
-      this.#series.push({ key, labels, samples: copy });
+      const minTimestampMs = copy.length === 0 ? Number.POSITIVE_INFINITY : copy[0]!.timestampMs;
+      const maxTimestampMs = copy.length === 0 ? Number.NEGATIVE_INFINITY : copy[copy.length - 1]!.timestampMs;
+      this.#series.push({
+        key,
+        labels,
+        samples: copy,
+        minTimestampMs,
+        maxTimestampMs,
+        sortKey: null,
+      });
       this.#seriesByKey.set(key, id);
       this.#allIndices.push(id);
       this.#indexLabels(id, labels);
@@ -256,30 +293,30 @@ export class MetricsIndex {
       this.#sampleCount += copy.length;
       return;
     }
-    const target = this.#series[existing]!.samples;
-    for (const sample of samples) insertSample(target, sample);
+    const entry = this.#series[existing]!;
+    for (const sample of samples) {
+      insertSample(entry.samples, sample);
+      if (sample.timestampMs < entry.minTimestampMs) entry.minTimestampMs = sample.timestampMs;
+      if (sample.timestampMs > entry.maxTimestampMs) entry.maxTimestampMs = sample.timestampMs;
+    }
     this.#sampleCount += samples.length;
   }
 
   #indexLabels(id: number, labels: PromqlLabels): void {
-    for (const [name, value] of Object.entries(labels)) {
-      if (!this.#labelNameSet.has(name)) {
-        this.#labelNameSet.add(name);
+    for (const name of Object.keys(labels)) {
+      let values = this.#postings.get(name);
+      if (values === undefined) {
+        values = new Map<string, number | number[]>();
+        this.#postings.set(name, values);
         let at = this.#labelNames.length;
         while (at > 0 && compareText(this.#labelNames[at - 1]!, name) > 0) at -= 1;
         this.#labelNames.splice(at, 0, name);
       }
-      let values = this.#postings.get(name);
-      if (values === undefined) {
-        values = new Map<string, number[]>();
-        this.#postings.set(name, values);
-      }
-      let list = values.get(value);
-      if (list === undefined) {
-        list = [];
-        values.set(value, list);
-      }
-      list.push(id);
+      const value = labels[name]!;
+      const list = values.get(value);
+      if (list === undefined) values.set(value, id);
+      else if (typeof list === 'number') values.set(value, [list, id]);
+      else list.push(id);
     }
   }
 
@@ -291,20 +328,33 @@ export class MetricsIndex {
     return this.#sampleCount;
   }
 
+  #sortKey(entry: IndexedSeries): string {
+    if (entry.sortKey === null) entry.sortKey = labelsKey(entry.labels);
+    return entry.sortKey;
+  }
+
   #sortedSeries(): readonly PromqlSeries[] {
     if (this.#sorted === null) {
+      const sortKeys = new Array<string>(this.#series.length);
+      for (let index = 0; index < this.#series.length; index += 1) {
+        sortKeys[index] = this.#sortKey(this.#series[index]!);
+      }
       this.#sorted = this.#allIndices
         .slice()
-        .sort((left, right) => compareText(this.#series[left]!.key, this.#series[right]!.key));
+        .sort((left, right) => compareText(sortKeys[left]!, sortKeys[right]!));
     }
     return this.#sorted.map((index) => this.#series[index]!);
   }
 
   #orderedSeries(indices: readonly number[]): readonly PromqlSeries[] {
     if (indices.length === this.#series.length) return this.#sortedSeries();
+    const sortKeys = new Map<number, string>();
+    for (const index of indices) sortKeys.set(index, this.#sortKey(this.#series[index]!));
     return indices
       .slice()
-      .sort((left, right) => compareText(this.#series[left]!.key, this.#series[right]!.key))
+      .sort((left, right) =>
+        compareText(sortKeys.get(left)!, sortKeys.get(right)!),
+      )
       .map((index) => this.#series[index]!);
   }
 
@@ -323,7 +373,7 @@ export class MetricsIndex {
   }
 
   #matchIndices(selector: PromqlSelectorExpr): readonly number[] {
-    let candidate: readonly number[] | null = null;
+    let candidate: number | readonly number[] | null = null;
     let equalityCount = 0;
     let needsFiltering = false;
     for (const matcher of selector.matchers) {
@@ -336,13 +386,18 @@ export class MetricsIndex {
       if (matcher.op !== '=' || matcher.value === '') continue;
       const list = this.#postings.get(matcher.name)?.get(matcher.value);
       if (list === undefined) return [];
-      if (candidate === null || list.length < candidate.length) candidate = list;
+      if (candidate === null || postingCount(list) < postingCount(candidate)) candidate = list;
     }
     if (!needsFiltering && equalityCount === 1) {
       // The single equality matcher resolved its posting list in the loop above.
-      return candidate as readonly number[];
+      return typeof candidate === 'number' ? [candidate] : (candidate as readonly number[]);
     }
-    const base = candidate ?? this.#allIndices;
+    const base: readonly number[] =
+      candidate === null
+        ? this.#allIndices
+        : typeof candidate === 'number'
+          ? [candidate]
+          : candidate;
     const out: number[] = [];
     for (const index of base) {
       const labels = this.#series[index]!.labels;
@@ -408,12 +463,12 @@ export class MetricsIndex {
       let mean = 0;
       let m2 = 0;
       for (const index of indices) {
-        const samples = this.#series[index]!.samples;
+        const entry = this.#series[index]!;
+        if (entry.maxTimestampMs <= minMs || entry.minTimestampMs > endMs) continue;
+        const samples = entry.samples;
         let value: number;
         if (samples.length === 1) {
-          const sample = samples[0]!;
-          if (sample.timestampMs > endMs || sample.timestampMs <= minMs) continue;
-          value = sample.value;
+          value = samples[0]!.value;
         } else {
           const sample = latestSampleInWindow(samples, endMs, minMs);
           if (sample === null) continue;
@@ -454,6 +509,7 @@ export class MetricsIndex {
     const buckets = new Map<string, AggregateBucket>();
     for (const index of indices) {
       const entry = this.#series[index]!;
+      if (entry.maxTimestampMs <= minMs || entry.minTimestampMs > endMs) continue;
       const value = latestValue(entry.samples, endMs, minMs);
       if (value === null) continue;
       const labels = groupLabels(entry.labels, grouping);
@@ -470,8 +526,8 @@ export class MetricsIndex {
   }
 
   /** Series matching one selector, in canonical series order. */
-  match(selector: PromqlSelectorExpr): readonly PromqlSeries[] {
-    return this.#orderedSeries(this.#matchIndices(selector));
+  match(selector: PromqlSelectorExpr, range?: MetricTimeRange): readonly PromqlSeries[] {
+    return this.#orderedSeries(this.#withinTimeRange(this.#matchIndices(selector), range));
   }
 
   /**
@@ -479,13 +535,31 @@ export class MetricsIndex {
    * caller asked for the whole tenant, which keeps `labels` and `series`
    * endpoints consistent with the unfiltered row path.
    */
-  matchAny(selectors: readonly PromqlSelectorExpr[]): readonly PromqlSeries[] {
-    if (selectors.length === 0) return this.#sortedSeries();
+  matchAny(
+    selectors: readonly PromqlSelectorExpr[],
+    range?: MetricTimeRange,
+  ): readonly PromqlSeries[] {
+    if (selectors.length === 0) {
+      if (range === undefined) return this.#sortedSeries();
+      return this.#orderedSeries(this.#withinTimeRange(this.#allIndices, range));
+    }
     const chosen = new Set<number>();
     for (const selector of selectors) {
       for (const index of this.#matchIndices(selector)) chosen.add(index);
     }
-    return this.#orderedSeries([...chosen]);
+    return this.#orderedSeries(this.#withinTimeRange([...chosen], range));
+  }
+
+  #withinTimeRange(indices: readonly number[], range: MetricTimeRange | undefined): readonly number[] {
+    if (range === undefined) return indices;
+    const out: number[] = [];
+    for (const index of indices) {
+      const entry = this.#series[index]!;
+      if (entry.maxTimestampMs >= range.startMs && entry.minTimestampMs <= range.endMs) {
+        out.push(index);
+      }
+    }
+    return out;
   }
 
   /** Narrow an expression to the union of every selector it contains. */

@@ -17,7 +17,7 @@ reading the repositories and the documentation set.
 
 | Area | Frozen design | State found at audit | Severity |
 |---|---|---|---|
-| Deployment packages | Three installable packages `@agentix-e/novadb-node`, `@agentix-e/novadb-cluster` and `@agentix-e/novadb-federation` in the one-way chain `node <- cluster <- federation`; cluster builds on `@agentix-e/db-cluster`, federation on `@agentix-e/db-federation` | Cluster and federation runtimes live in `packages/node/src/cluster`; no cluster or federation workspace package exists; the published `@agentix-e/db-cluster@3.1.0` and `@agentix-e/db-federation@3.1.0` packages are not dependencies | P0 |
+| Deployment packages | Three installable packages `@agentix-e/novadb-node`, `@agentix-e/novadb-cluster` and `@agentix-e/novadb-federation` in the one-way chain `node <- cluster <- federation`; cluster builds on `@agentix-e/db-cluster`, federation on `@agentix-e/db-federation` | Cluster and federation runtimes live in `packages/node/src/cluster`; no cluster or federation workspace package exists; the published `@agentix-e/db-cluster@3.1.1` and `@agentix-e/db-federation@3.1.1` packages are not dependencies | P0 |
 | Upstream primitive reuse | Consensus, transport, WAL, snapshots, fencing, idempotency, sharding, CDC, anti-entropy and retention algorithms are taken from the base packages and wrapped with authority boundaries, not reimplemented | The in-package runtime reimplements Raft, storage, envelopes, outbox, anti-entropy and quota; the base packages are not imported | P0 |
 | Cluster-to-engine relationship | One commit chain and one write authority serve the table, item, job, query and tenancy surfaces; consensus groups are the fault-domain unit of the same kernel | The cluster profile is a separate deterministic KV runtime that does not share state with the single-node table, item, view and tenancy engine | P0 |
 | Federation topology and protocol | Independent Raft groups per data center, asynchronous exchange of immutable object references, dual deduplication on `(origin, lsn)` and `(dc, uri, watermark)`, mTLS transport, active-active and primary/standby topologies, no cross-DC sum | One-way home-to-mirror envelope replication; mirror refuses local writes with `E_FEDERATION_READ_ONLY`; no DC-scoped URI/watermark key, no mTLS transport, no dual-active topology | P0 |
@@ -44,10 +44,10 @@ The first P0 item is closed; the runtime replacement items are not.
 - `packages/cluster` (`@agentix-e/novadb-cluster`) and `packages/federation`
   (`@agentix-e/novadb-federation`) exist as workspace packages. `packages/node` no longer
   contains or exports the cluster and federation runtime; `@agentix-e/novadb-node` depends on
-  `@agentix-e/db-node@3.1.0` only.
+  `@agentix-e/db-node@3.1.1` only.
 - Dependency edges follow the frozen chain: `novadb-cluster` depends on the npm-registered
-  `@agentix-e/db-cluster@3.1.0` and lower delivery packages, and `novadb-federation` depends
-  on the npm-registered `@agentix-e/db-federation@3.1.0` and `@agentix-e/novadb-cluster`.
+  `@agentix-e/db-cluster@3.1.1` and lower delivery packages, and `novadb-federation` depends
+  on the npm-registered `@agentix-e/db-federation@3.1.1` and `@agentix-e/novadb-cluster`.
   `packages/cluster/test/package-boundaries.test.ts` scans declarations and source imports to
   refuse upward edges and to prove each package reaches its mapped base package.
 - The cluster layer defines the federation extension port (`src/extension.ts`): the cluster
@@ -66,7 +66,7 @@ The first P0 item is closed; the runtime replacement items are not.
 ## D-N8c corrections (cluster consensus runtime on db-cluster)
 
 The consensus/storage/transport/snapshot/fencing runtime of `packages/cluster` now delegates
-to the npm-installed `@agentix-e/db-cluster@3.1.0` primitives instead of the previous
+to the npm-installed `@agentix-e/db-cluster@3.1.1` primitives instead of the previous
 in-package implementation (the first half of P0-2):
 
 - `RaftGroup` (`packages/cluster/src/raft.ts`) constructs a base `RaftGroup` with the base
@@ -106,7 +106,7 @@ in-package implementation (the first half of P0-2):
 ## D-N8d corrections (symmetric HLC federation contract)
 
 The first stage of the P0-3 federation contract replacement is implemented on the
-npm-installed `@agentix-e/db-federation@3.1.0` HLC primitives:
+npm-installed `@agentix-e/db-federation@3.1.1` HLC primitives:
 
 - **Topology contract.** `FederationConfig` replaces the `home`/`mirror` role with a
   `topology` (`active-active` or `primary-standby`, default `primary-standby`) and an
@@ -504,7 +504,7 @@ extension package locations, closing two P0 layout deviations.
   `bin/workbench-gateway.mjs` (`ping`, `spawn-plan`, `validate-descriptor`,
   `chart-contract`, `compile-chart`, `transport-catalog`, `negotiate-transport`). Its
   manifest exposes `"."`, `"./ui"` and `"./ui/*"` with `types`/`development`/`import`
-  conditions, and declares only `@agentix-e/db-node@3.1.0`,
+  conditions, and declares only `@agentix-e/db-node@3.1.1`,
   `@agentix-e/novadb-specs`, and the three directly imported chart kernel packages
   `@agentix-e/nl2charts-{core,openui,spec}@1.0.0` (`@agentix-e/nl2charts-chart` is
   transitive). `register.ts` defines the closed `workbench` capability bit and
@@ -955,11 +955,11 @@ document faces over committed ontology records, with an `ontology` startup block
   (`/control/mqs/{quotas,policies,principals,resources,bindings,decisions,validate,summary}`)
   and guards every project route; `kafka.ts` evaluates Produce (`mqs.queue:send`) and
   Fetch (`mqs.subscription:receive`) and answers error code 29. `packages/node/src/mqs-authz.ts`
-  binds `MQS_VOCABULARY` and the port to the installed `@agentix-e/db-node@3.1.0`
+  binds `MQS_VOCABULARY` and the port to the installed `@agentix-e/db-node@3.1.1`
   `auth`/`audit` primitives, and `server.ts` injects it together with the Kafka governance
   reference. `packages/node/src/errors.ts` and the extension catalogue add the sixteen
   governance error codes plus `E_ESCALATION_REFUSED`. The extension keeps
-  `dependencies: {}`; only a `devDependencies` entry on `@agentix-e/db-node@3.1.0` backs
+  `dependencies: {}`; only a `devDependencies` entry on `@agentix-e/db-node@3.1.1` backs
   the test adapter `packages/extensions/mqs/test/authz-harness.ts`.
 - **Behavior.** Resource ids encode project, queue and subscription segments reversibly
   (lowercase letters, digits, `.` and `-` stay literal; everything else becomes `_xx`
@@ -1829,7 +1829,7 @@ document faces over committed ontology records, with an `ontology` startup block
    upper runtimes, and the one-way chain is enforced by tests.
 2. **P0 cluster runtime replacement and shared commit chain — DONE (D-N8c and D-N8h).**
    Consensus, storage, transport bridging, snapshots and fencing run on
-   `@agentix-e/db-cluster@3.1.0` primitives, and consensus groups now embed the same
+   `@agentix-e/db-cluster@3.1.1` primitives, and consensus groups now embed the same
    deterministic table, item, view, job and tenancy engine data plane used by
    `@agentix-e/novadb-node`: engine records travel through the group Raft log, snapshots and
    replica digest alongside KV commands. Exposing the cluster HTTP gateway routes for those
@@ -3261,6 +3261,82 @@ document faces over committed ontology records, with an `ontology` startup block
   no columnar segment storage, compression or persisted time-range pruning; grouping pushdown
   still covers only the eight scalar aggregations; native histograms, exemplars and metadata
   are still not persisted. These are planned gaps, not design targets.
+
+## D-M7 corrections (Monitor columnar metric segments, compressed snapshots and time-range pruning)
+
+- **Gap.** After D-M6 snapshots were large v1 NDJSON rows that grew linearly with samples
+  and series count, the index kept every sample as JSON-compatible arrays, and neither the
+  index nor the HTTP label endpoints could prune series by time range, so label and series
+  queries still moved every matching series through JavaScript.
+- **Corrections.** `packages/extensions/monitor/src/metric-segments.ts` adds time-bucketed
+  columnar segments: samples of a series are split into one-hour blocks
+  (`METRIC_SEGMENT_DURATION_MS = 3_600_000`) stored as parallel `Float64Array` timestamps
+  and values. Timestamps encode the first value as a zigzag varint, the second as a varint
+  short delta and later deltas as zigzag varints of delta-of-delta; values use Gorilla XOR
+  with an 8-byte big-endian fast path for single samples and re-used windows. Decoders
+  validate sample counts, varint overflow, non-negative deltas, safe-integer timestamps,
+  that every timestamp falls inside the segment's hour block, XOR window bounds and zero
+  padding, and reject trailing bytes. `encodeMetricSeriesChunk`/`decodeMetricSeriesChunk`
+  pack up to a configurable series range into one binary chunk with shared string tables
+  and per-segment byte lengths, and include a single-sample fast path on both ends.
+  `packages/extensions/monitor/src/index-snapshot.ts` bumps the format to
+  `METRICS_INDEX_SNAPSHOT_VERSION = 2`: the header is
+  `{v, revision, series, samples, segments, chunks}`, each chunk of at most
+  `METRICS_INDEX_SNAPSHOT_CHUNK_SERIES = 512` series is compressed with `deflateRawSync`
+  and written as a base64 `{c}` NDJSON line (inflate is bounded by
+  `METRICS_INDEX_SNAPSHOT_CHUNK_MAX_BYTES = 64 MiB`), and the FNV-1a trailer `{checksum}`
+  covers the header and every chunk line. `parseMetricsIndexSnapshot(text,
+  expectedRevision)` rejects version or revision mismatches, malformed headers or trailers,
+  wrong sample/series/segment/chunk counts, bad base64, deflate failures, missing or extra
+  chunks and any segment that fails decoding, returning `null` so callers rebuild.
+  `packages/extensions/monitor/src/metrics-index.ts` stores `minTimestampMs` and
+  `maxTimestampMs` per series (empty series keep the empty bounds), adds an optional time
+  range to `match` and `matchAny`, filters postings by range overlap, and makes
+  `#evaluateAggregate` skip series whose span ends before the window start or starts after
+  the window end. `packages/extensions/monitor/src/query.ts` passes the parsed query bounds
+  into the index for `/api/v1/labels`, `/api/v1/label/<name>/values` and `/api/v1/series`
+  before the exact filter. The index also keeps a lightweight canonical series key for
+  lookups, caches the sort key lazily, stores single-element postings as plain numbers,
+  derives ordered label names from first-seen postings, reads aligned 64-bit bit windows
+  through `DataView.getBigUint64` and yields to the event loop every 16 snapshot lines
+  (`MONITOR_INDEX_SNAPSHOT_YIELD_LINES = 16` in
+  `packages/node/src/http/monitor-index-snapshots.ts`).
+- **Evidence.** New `packages/extensions/monitor/test/metric-segments.test.ts` covers
+  hour segmentation with negative and out-of-order timestamps, encoding round trips for
+  `±0`, `NaN`, `±Inf` and long series, a decoder rejection matrix (truncated input, varint
+  overflow, negative delta, cross-hour timestamp, unsafe integer, invalid XOR window,
+  non-zero padding, trailing bytes), chunk round trips with label and segment order, and
+  single-sample fast-path rejections. `index-snapshot.test.ts` asserts the v2 header, chunk
+  and trailer layout, a multi-chunk round trip above 512 series, invalid revision, empty
+  label and empty sample arguments, and every malformed format, count, base64, deflate and
+  checksum branch. `metrics-index.test.ts` adds endpoint parity with start/end bounds,
+  time-range pruning for `match`, `matchAny` and aggregations, incremental min/max updates,
+  empty-series metadata and unsorted labels. `monitor-index-snapshots.test.ts` exercises
+  v2 poisoning, stale and corrupt fallback, overwrite/delete refresh, tenant isolation,
+  20,000-series chunked writes, concurrent flushes and write-failure tolerance. Full
+  verify: 882 real tests (881 pass, one `psql` skip), 138/138 source files at or above 95
+  percent in all four dimensions with 112 at 100 percent (`metric-segments.ts`,
+  `index-snapshot.ts`, `metrics-index.ts`, `query.ts` and `monitor-index-snapshots.ts` at
+  100 percent in all four), lint clean across 301 modules, layout gate 11/0, docs gate
+  passing. The same iteration bumps `@agentix-e/db-{node,cluster,federation,extension}`
+  from 3.1.0 to 3.1.1 (patch release closing live TLS rotation mutation survivors with no
+  interface changes), with `upstream.lock.json` integrity, `pnpm-workspace.yaml`
+  `minimumReleaseAgeExclude` and `pnpm-lock.yaml` updated. Local Tier B 1.34M-series run
+  (`fsync: false`): ingest 34.883 s (38,414.66
+  samples/s, request p50 20.308 ms, p95 24.923 ms, p99 31.311 ms), the count query p50
+  266.482 ms returning `1340000`, a snapshot of 9,656,693 bytes (9.21 MiB, 13.8x smaller
+  than the 127.4 MB v1 snapshot), a first count after a v2-snapshot restart of 7.130 s
+  versus 19.132 s rebuilding without a snapshot in the same environment, and count queries
+  of 68–73 ms while a snapshot was being written in the background.
+- **Honest remaining.** Snapshots are local to one process and are not shared across
+  replicas; overwrites and deletes still rebuild the index and rewrite the snapshot;
+  columnar segments exist only in memory and in snapshots rather than as an on-disk
+  storage engine; time-range pruning applies to index matching and pushed-down aggregations
+  while other PromQL expressions still materialize matching series; grouping pushdown still
+  excludes `topk`/`quantile`/`count_values`; native histograms, exemplars and metadata are
+  still not persisted; local Tier B absolute numbers vary with host load and are not a
+  SOTA claim, so the GitHub runner workflow remains the baseline of record. These are
+  planned gaps, not design targets.
 
 ## Rules for future iterations
 

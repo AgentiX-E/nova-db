@@ -330,7 +330,7 @@ function handleLabels(
   const bounds = parseBounds(params);
   const selectors = parseMatchSelectors(params);
   const filtered = filterSeries(
-    loadSeries(loadRows, loadIndex, (index) => index.matchAny(selectors)),
+    loadSeries(loadRows, loadIndex, (index) => index.matchAny(selectors, bounds)),
     selectors,
     bounds.startMs,
     bounds.endMs,
@@ -353,7 +353,7 @@ function handleLabelValues(
   const bounds = parseBounds(params);
   const selectors = parseMatchSelectors(params);
   const filtered = filterSeries(
-    loadSeries(loadRows, loadIndex, (index) => index.matchAny(selectors)),
+    loadSeries(loadRows, loadIndex, (index) => index.matchAny(selectors, bounds)),
     selectors,
     bounds.startMs,
     bounds.endMs,
@@ -377,7 +377,7 @@ function handleSeries(
   const selectors = parseMatchSelectors(params);
   const bounds = parseBounds(params);
   const filtered = filterSeries(
-    loadSeries(loadRows, loadIndex, (index) => index.matchAny(selectors)),
+    loadSeries(loadRows, loadIndex, (index) => index.matchAny(selectors, bounds)),
     selectors,
     bounds.startMs,
     bounds.endMs,

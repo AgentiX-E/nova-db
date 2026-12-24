@@ -146,9 +146,18 @@ test('query endpoints produce identical replies with and without an index', () =
       ],
     },
     { endpoint: { kind: 'labels' }, params: [['match[]', 'http_requests_total']] },
+    { endpoint: { kind: 'labels' }, params: [['start', '1700000010'], ['end', '1700000030']] },
     { endpoint: { kind: 'label_values', name: 'job' }, params: [] },
+    {
+      endpoint: { kind: 'label_values', name: 'job' },
+      params: [['start', '1700000010'], ['end', '1700000030']],
+    },
     { endpoint: { kind: 'series' }, params: [['match[]', 'up{job="api"}']] },
     { endpoint: { kind: 'series' }, params: [['match[]', '{__name__=~".+"}']] },
+    {
+      endpoint: { kind: 'series' },
+      params: [['match[]', '{__name__=~".+"}'], ['start', '1700000010'], ['end', '1700000030']],
+    },
   ];
   for (const entry of cases) {
     const url = new URL('http://localhost/api/v1/query');
@@ -433,6 +442,8 @@ test('metrics index pushdown honours lookback boundaries and @ start/end anchors
   // Multi-sample series: no sample at or before the evaluation time, then a
   // rightmost sample older than the lookback window, then a NaN-first bucket.
   const multiRows: readonly Row[] = [
+    { name: 'gap', value: 4, timestamp: '1600000000000000000', attributes: { job: 'gap' } },
+    { name: 'gap', value: 5, timestamp: '1800000000000000000', attributes: { job: 'gap' } },
     { name: 'late', value: 2, timestamp: '2000000000000000000', attributes: {} },
     { name: 'late', value: 3, timestamp: '2100000000000000000', attributes: {} },
     { name: 'early', value: 2, timestamp: '1700000000000000000', attributes: {} },
@@ -462,6 +473,18 @@ test('metrics index pushdown honours lookback boundaries and @ start/end anchors
     multi.query(exprOf('sum(asc)'), 1_700_000_900_000),
     evaluatePromql(exprOf('sum(asc)'), rowsToPromqlSeries(multiRows), 1_700_000_900_000),
   );
+  assert.deepEqual(
+    multi.query(exprOf('count(gap)'), 1_700_000_000_000),
+    evaluatePromql(exprOf('count(gap)'), rowsToPromqlSeries(multiRows), 1_700_000_000_000),
+  );
+  assert.deepEqual(
+    multi.query(exprOf('sum by (job) (gap)'), 1_700_000_000_000),
+    evaluatePromql(exprOf('sum by (job) (gap)'), rowsToPromqlSeries(multiRows), 1_700_000_000_000),
+  );
+  assert.deepEqual(
+    multi.query(exprOf('count by (job) (late)'), 1_000_000_000_000),
+    evaluatePromql(exprOf('count by (job) (late)'), rowsToPromqlSeries(multiRows), 1_000_000_000_000),
+  );
 });
 
 test('metrics index falls back to the shared evaluator for non-pushable expressions', () => {
@@ -483,4 +506,74 @@ test('metrics index falls back to the shared evaluator for non-pushable expressi
       source,
     );
   }
+});
+
+test('metrics index prunes series by time range metadata', () => {
+  const rows: readonly Row[] = [
+    { name: 'gauge', value: 1, timestamp: '1000000000000000000', attributes: { job: 'early' } },
+    { name: 'gauge', value: 2, timestamp: '2000000000000000000', attributes: { job: 'late' } },
+    { name: 'gauge', value: 3, timestamp: '1500000000000000000', attributes: { job: 'span' } },
+    { name: 'gauge', value: 4, timestamp: '2100000000000000000', attributes: { job: 'span' } },
+  ];
+  const index = MetricsIndex.fromRows(rows);
+  const selector = exprOf('gauge') as Extract<PromqlExpr, { kind: 'selector' }>;
+  const range = { startMs: 1_800_000_000_000, endMs: 2_000_000_000_000 };
+  const jobs = (entries: readonly { readonly labels: Readonly<Record<string, string>> }[]): readonly string[] =>
+    entries.map((entry) => entry.labels['job'] ?? '');
+  assert.deepEqual(jobs(index.match(selector, range)), ['late', 'span']);
+  assert.deepEqual(jobs(index.matchAny([], range)), ['late', 'span']);
+  assert.deepEqual(jobs(index.matchAny([selector], range)), ['late', 'span']);
+  assert.deepEqual(
+    jobs(index.match(selector, { startMs: 1_000_000_000_000, endMs: 1_000_000_000_000 })),
+    ['early'],
+  );
+  assert.deepEqual(
+    jobs(index.matchAny([], { startMs: Number.NEGATIVE_INFINITY, endMs: Number.POSITIVE_INFINITY })),
+    ['early', 'late', 'span'],
+  );
+  assert.deepEqual(jobs(index.match(selector, { startMs: 3_000_000_000_000, endMs: 4_000_000_000_000 })), []);
+
+  const emptySeries = new MetricsIndex([{ labels: { __name__: 'empty' }, samples: [] }]);
+  assert.equal(emptySeries.seriesCount, 1);
+  assert.equal(emptySeries.sampleCount, 0);
+  assert.equal(
+    emptySeries.matchAny([], { startMs: Number.NEGATIVE_INFINITY, endMs: Number.POSITIVE_INFINITY }).length,
+    1,
+  );
+  assert.equal(emptySeries.match(selector, range).length, 0);
+
+  const incremental = MetricsIndex.fromRows([
+    { name: 'gauge', value: 1, timestamp: '1500000000000000000', attributes: { job: 'g' } },
+  ]);
+  incremental.insertRows([
+    { name: 'gauge', value: 2, timestamp: '1000000000000000000', attributes: { job: 'g' } },
+    { name: 'gauge', value: 3, timestamp: '2000000000000000000', attributes: { job: 'g' } },
+  ]);
+  assert.deepEqual(
+    jobs(incremental.match(selector, { startMs: 1_000_000_000_000, endMs: 1_000_000_000_000 })),
+    ['g'],
+  );
+  assert.deepEqual(
+    jobs(incremental.match(selector, { startMs: 2_000_000_000_000, endMs: 2_000_000_000_000 })),
+    ['g'],
+  );
+});
+
+test('metrics index accepts unsorted labels and empty series metadata', () => {
+  const index = new MetricsIndex([
+    {
+      labels: { zone: 'b', __name__: 'unsorted' },
+      samples: [{ timestampMs: 2, value: 2 }],
+    },
+    {
+      labels: { __name__: 'unsorted', zone: 'a' },
+      samples: [{ timestampMs: 1, value: 1 }],
+    },
+  ]);
+  assert.deepEqual(index.labelNames(), ['__name__', 'zone']);
+  assert.deepEqual(index.labelValues('zone'), ['a', 'b']);
+  assert.deepEqual(
+    index.allSeries().map((entry) => entry.labels['zone']),
+    ['a', 'b'],
+  );
 });

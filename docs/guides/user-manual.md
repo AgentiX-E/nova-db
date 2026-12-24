@@ -1153,10 +1153,21 @@ checksummed NDJSON snapshot under `dataDir/monitor-index` (format version, table
 series/sample counts, FNV-1a trailer, atomic chunked async writes after a two-second idle
 debounce, flushed on server close); on the first query after a restart the snapshot is
 loaded only when its revision matches the engine table revision, otherwise the index is
-rebuilt and a fresh snapshot is scheduled. Local 1.34M-series count
-p50 dropped from 11.731 s (D-M2) to 1.329 s (D-M3) and 119.24 ms (D-M4), and a D-M6 restart
-served the first count query in 79.259 ms from a 127.4 MB snapshot versus 216.629 ms
-rebuilding without one; these are improvements but not a SOTA claim.
+rebuilt and a fresh snapshot is scheduled. D-M7 moves the snapshot to version 2: samples
+are stored per series in one-hour columnar segments (delta-of-delta timestamps and Gorilla
+XOR values), chunks of up to 512 series are raw-DEFLATE compressed and base64-encoded in
+NDJSON lines with a `{v, revision, series, samples, segments, chunks}` header and an
+FNV-1a checksum trailer; invalid versions, revisions, counts, chunks or decoded segments
+are rejected and the index is rebuilt. The index also remembers each series'
+`minTimestampMs`/`maxTimestampMs`, so `/api/v1/labels`, `/api/v1/label/<name>/values` and
+`/api/v1/series` accept the `start`/`end` range and skip series outside it, matching
+pushed-down aggregations prune non-overlapping series as well. Local 1.34M-series restart
+readings moved from a 127.4 MB v1 snapshot to a 9,656,693-byte (9.21 MiB) v2 snapshot with
+the first count query served in 7.130 s versus 19.132 s rebuilding without a snapshot in
+the same environment; D-M4 local count p50 was 119.24 ms and D-M6 first post-restart count
+was 79.259 ms from a 127.4 MB snapshot under lighter host load, while the D-M7 local count
+p50 was 266.482 ms under a busier host, so compare readings only within the same run.
+These are improvements but not a SOTA claim.
 
 #### 7.7.1 MQS message plane: SQS compatibility and Pub/Sub subscriptions (D-N8q, D-N8r, D-N8t)
 
@@ -1487,7 +1498,7 @@ Each tenant owns a governance document persisted in the same `mqs-state.json` fi
 queues. The document contains declared resources, role bindings, one policy, the
 super-admin set and the decision chain. The extension owns the vocabularies and a
 primitive port; the node composition root binds it to the installed
-`@agentix-e/db-node@3.1.0` `auth`/`audit` primitives (`packages/node/src/mqs-authz.ts`).
+`@agentix-e/db-node@3.1.1` `auth`/`audit` primitives (`packages/node/src/mqs-authz.ts`).
 
 **Vocabulary.** Two host resource types are enforced:
 
@@ -1803,7 +1814,7 @@ a `configuration: ...` error on stderr.
 The cluster profile is delivered by `@agentix-e/novadb-cluster` (`novadb-cluster` CLI for a
 single cluster) and exposes a separate HTTP surface plus a deterministic replicated key-value
 state machine per consensus group (`1..1024`). Each group runs on the npm-installed
-`@agentix-e/db-cluster@3.1.0` base consensus runtime (`RaftGroup`/`RaftAdapter`), durable
+`@agentix-e/db-cluster@3.1.1` base consensus runtime (`RaftGroup`/`RaftAdapter`), durable
 per-group `SqliteStorage` (SQLite WAL, `synchronous = FULL`), base chunked snapshot transfer
 and base fencing token admission; NovaDB adds the deterministic KV state machine and outcome
 ledger, command validation, election NOOP barrier, group routing and the HTTP surface.
@@ -2189,6 +2200,6 @@ an explicit refusal rather than silent degradation.
   never ignored.
 - The PostgreSQL wire surface is read-only and shares the query kernel with `POST /queries`;
   it has no write path, and `engineWriteDelta` stays `0` on every refusal.
-- The single-node package depends on `@agentix-e/db-node@3.1.0` from the npm registry; the
+- The single-node package depends on `@agentix-e/db-node@3.1.1` from the npm registry; the
   exact version and lockfile integrity digest are pinned in `upstream.lock.json`, and no
   upstream source is vendored or linked from a local checkout.

@@ -200,11 +200,25 @@ Numbers from different tiers are never combined into a single figure without a l
   and table (`dataDir/monitor-index`) and loads it on the first query after a restart when
   the snapshot revision matches `engine.tableRevision`. A local Tier B 1.34M-series restart
   measured the first `count({__name__="hc_metric"})` query at 79.259 ms returning `1340000`
-  from a 127.4 MB snapshot, versus 216.629 ms rebuilding from `obs_metrics` with the snapshot
-  removed (same data directory, ingest 33.982 s / 39,432.58 samples/s). The index remains
-  per process and is not shared across replicas; ungrouped and grouped scalar aggregations
-  over instant selectors are pushed down, while other queries still materialize matching
-  series in JavaScript. These runs use `fsync: false`,
+from a 127.4 MB snapshot, versus 216.629 ms rebuilding from `obs_metrics` with the snapshot
+removed (same data directory, ingest 33.982 s / 39,432.58 samples/s). D-M7 changes the
+snapshot format and the index matching path without adding a workload or workflow input:
+snapshot version 2 stores one-hour columnar segments (delta-of-delta timestamps, Gorilla
+XOR values) in raw-DEFLATE-compressed chunks of up to 512 series carried as base64 NDJSON
+lines, and the index prunes series by persisted `minTimestampMs`/`maxTimestampMs` for
+`match`, `matchAny`, the label/series endpoints and pushed-down aggregations. A local
+Tier B 1.34M-series run (`fsync: false`, five iterations) measured ingest 34.883 s
+(38,414.66 samples/s, request p50 20.308 ms, p95 24.923 ms, p99 31.311 ms), the count
+query p50 266.482 ms returning `1340000`, a 9,656,693-byte snapshot (9.21 MiB, 13.8x
+smaller than the 127.4 MB v1 snapshot), a first count after a v2-snapshot restart of
+7.130 s versus 19.132 s rebuilding from `obs_metrics` without a snapshot in the same
+environment (2.68x faster), and count queries of 68–73 ms while the snapshot was written in
+the background. D-M6 and D-M7 local absolute readings were taken under different host load
+and are only comparable within the same run; the `monitor-benchmarks` workflow on the
+GitHub runner remains the Tier A baseline of record. The index remains
+per process and is not shared across replicas; ungrouped and grouped scalar aggregations
+over instant selectors are pushed down, while other queries still materialize matching
+series in JavaScript. These runs use `fsync: false`,
   the default query iteration count rather than the release-protocol 30-iteration warm-up,
   and no columnar storage; they are not a SOTA claim and do not
   substitute for the target-topology measurements required by G6.

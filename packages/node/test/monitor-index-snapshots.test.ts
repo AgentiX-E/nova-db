@@ -11,7 +11,11 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MetricsIndex, parseMetricsIndexSnapshot } from '@agentix-e/novadb-extension-monitor';
+import {
+  MetricsIndex,
+  metricsIndexSnapshotLines,
+  parseMetricsIndexSnapshot,
+} from '@agentix-e/novadb-extension-monitor';
 import { parseUserConfig } from '../src/config.ts';
 import { createNovaServer, type NovaServer } from '../src/http/server.ts';
 import {
@@ -19,36 +23,33 @@ import {
   MonitorIndexSnapshotStore,
 } from '../src/http/monitor-index-snapshots.ts';
 
-const FNV_OFFSET = 0x811c9dc5;
-const FNV_PRIME = 0x01000193;
-
-function fnv1a(hash: number, text: string): number {
-  let next = hash;
-  for (let index = 0; index < text.length; index += 1) {
-    next ^= text.charCodeAt(index);
-    next = Math.imul(next, FNV_PRIME);
-  }
-  return next >>> 0;
+interface MutableSeries {
+  readonly labels: Readonly<Record<string, string>>;
+  readonly samples: Array<{ timestampMs: number; value: number }>;
 }
 
 function rewriteSnapshot(
   path: string,
-  mutate: (header: Record<string, unknown>, rows: Record<string, unknown>[]) => void,
+  currentRevision: number,
+  nextRevision: number,
+  mutate: (series: MutableSeries[]) => void,
 ): void {
-  const lines = readFileSync(path, 'utf8').trimEnd().split('\n');
-  const header = JSON.parse(lines[0]!) as Record<string, unknown>;
-  const rows = lines.slice(1, -1).map((line) => JSON.parse(line) as Record<string, unknown>);
-  mutate(header, rows);
-  const headerLine = JSON.stringify(header);
-  const seriesLines = rows.map((row) => JSON.stringify(row));
-  let hash = fnv1a(FNV_OFFSET, headerLine);
-  for (const line of seriesLines) hash = fnv1a(hash, line);
-  const checksum = (hash >>> 0).toString(16).padStart(8, '0');
-  writeFileSync(
-    path,
-    `${[headerLine, ...seriesLines, JSON.stringify({ checksum })].join('\n')}\n`,
-    'utf8',
-  );
+  const parsed = parseMetricsIndexSnapshot(readFileSync(path, 'utf8'), currentRevision);
+  assert.notEqual(parsed, null);
+  const series: MutableSeries[] = parsed!.allSeries().map((entry) => ({
+    labels: entry.labels,
+    samples: entry.samples.map((sample) => ({ ...sample })),
+  }));
+  mutate(series);
+  const mutant = new MetricsIndex(series);
+  const text = `${[...metricsIndexSnapshotLines(mutant, nextRevision)].join('\n')}\n`;
+  writeFileSync(path, text, 'utf8');
+}
+
+function seriesByJob(series: MutableSeries[], job: string): MutableSeries {
+  const found = series.find((entry) => entry.labels['job'] === job);
+  assert.notEqual(found, undefined, `missing series ${job}`);
+  return found!;
 }
 
 interface RunningServer {
@@ -128,8 +129,8 @@ test('metrics index snapshot is loaded after restart instead of rebuilding', asy
     // Poison the persisted value while keeping counts and checksum valid: if
     // the restarted server serves 999 it must have loaded the snapshot instead
     // of rebuilding from the engine rows.
-    rewriteSnapshot(path, (_header, rows) => {
-      (rows[0]!['s'] as Array<[number, number]>)[0]![1] = 999;
+    rewriteSnapshot(path, revision, revision, (series) => {
+      seriesByJob(series, 'a').samples[0]!.value = 999;
     });
     running = await start(dir);
     const restored = await query(running.base, '/api/v1/query?query=m&time=1700000000');
@@ -152,9 +153,8 @@ test('stale snapshot revision is ignored, rebuilt and overwritten', async () => 
     await running.server.close();
 
     const path = snapshotPath(dir, 'default', 'obs_metrics');
-    rewriteSnapshot(path, (header, rows) => {
-      header['revision'] = revision + 1;
-      (rows[0]!['s'] as Array<[number, number]>)[0]![1] = 777;
+    rewriteSnapshot(path, revision, revision + 1, (series) => {
+      seriesByJob(series, 'a').samples[0]!.value = 777;
     });
     running = await start(dir);
     const rebuilt = await query(running.base, '/api/v1/query?query=m&time=1700000000');
@@ -294,8 +294,8 @@ test('snapshots are isolated per tenant', async () => {
     const twoPath = snapshotPath(dir, 'tenant-two', 'obs_metrics');
     assert.notEqual(onePath, twoPath);
     assert.notEqual(parseMetricsIndexSnapshot(readFileSync(onePath, 'utf8'), oneRevision), null);
-    rewriteSnapshot(onePath, (_header, rows) => {
-      (rows[0]!['s'] as Array<[number, number]>)[0]![1] = 999;
+    rewriteSnapshot(onePath, oneRevision, oneRevision, (series) => {
+      seriesByJob(series, 'a').samples[0]!.value = 999;
     });
 
     running = await start(dir);
@@ -332,6 +332,11 @@ test('snapshot store merges schedules, flushes chunks and tolerates write failur
     store.schedule('tenant', 'table', 4, first);
     store.schedule('tenant', 'table', 5, second);
     await store.flush();
+    // Concurrent flushes enqueue the same key twice; the second task observes
+    // an empty slot and exits cleanly.
+    store.schedule('dup', 'table', 1, first);
+    await Promise.all([store.flush(), store.flush()]);
+    assert.notEqual(store.load('dup', 'table', 1), null);
     const merged = store.load('tenant', 'table', 5);
     assert.notEqual(merged, null);
     assert.equal(merged!.allSeries()[0]!.samples[0]!.value, 2);
@@ -355,10 +360,10 @@ test('snapshot store merges schedules, flushes chunks and tolerates write failur
     // Large snapshot exercises chunked writes.
     const bigSeries = Array.from({ length: 20_000 }, (_, i) => ({
       labels: { __name__: 'hc', id: `id_${i}`, zone: 'z' },
-      samples: [
-        { timestampMs: 1_000 + i, value: i },
-        { timestampMs: 2_000 + i, value: i + 1 },
-      ],
+      samples: Array.from({ length: 8 }, (__, j) => ({
+        timestampMs: 1_000 + j * 1_000 + i,
+        value: Math.sin(i * 0.7 + j * 1.3) * 1e6 + i,
+      })),
     }));
     const big = new MetricsIndex(bigSeries);
     const bigStore = new MonitorIndexSnapshotStore({ dir: join(dir, 'big') });

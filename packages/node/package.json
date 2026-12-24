@@ -26,7 +26,7 @@
   },
   "dependencies": {
     "@agentix-e/novadb-specs": "workspace:*",
-    "@agentix-e/db-node": "3.1.0",
+    "@agentix-e/db-node": "3.1.1",
     "@agentix-e/novadb-extension-workbench": "workspace:*",
     "@agentix-e/novadb-extension-ai": "workspace:*",
     "@agentix-e/novadb-extension-monitor": "workspace:*",
