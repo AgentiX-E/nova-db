@@ -428,6 +428,29 @@ test('batchWrite is atomic, evaluates conditions and handles repeated keys', () 
   });
 });
 
+test('readAll returns live items in key order and isolates tenants', () => {
+  withEngine((engine) => {
+    engine.createTable(tableInput('t'));
+    engine.putItem('t', { partitionKey: 'p', sortKey: '2' }, { n: 2 });
+    engine.putItem('t', { partitionKey: 'p', sortKey: '1' }, { n: 1 });
+    engine.putItem('t', { partitionKey: 'q', sortKey: '1' }, { n: 3 });
+    engine.deleteItem('t', { partitionKey: 'q', sortKey: '1' });
+    const all = engine.readAll('t');
+    assert.deepEqual(
+      all.map((item) => [item.key.partitionKey, item.key.sortKey, item.value]),
+      [
+        ['p', '1', { n: 1 }],
+        ['p', '2', { n: 2 }],
+      ],
+    );
+    engine.createTable({ tableName: 't', key: { partitionKey: 'pk' } }, undefined, 'tenant-b');
+    engine.putItem('t', { partitionKey: 'only-b' }, { n: 9 }, { tenant: 'tenant-b' });
+    assert.deepEqual(engine.readAll('t', 'tenant-b').map((item) => item.value), [{ n: 9 }]);
+    assert.equal(engine.readAll('t').length, 2);
+    assert.throws(() => engine.readAll('missing'), { code: 'E_TABLE_NOT_FOUND' });
+  });
+});
+
 test('scan paginates deterministically in both orders with range filters', () => {
   withEngine((engine) => {
     engine.createTable(tableInput('t'));

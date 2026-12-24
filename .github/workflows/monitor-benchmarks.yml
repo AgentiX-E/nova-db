@@ -1,0 +1,290 @@
+name: monitor-benchmarks
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      tsbs_scale:
+        description: "TSBS cpu-only scale (hosts)"
+        required: false
+        default: "100"
+      tsbs_hours:
+        description: "TSBS cpu-only time window in hours"
+        required: false
+        default: "1"
+      high_cardinality_series:
+        description: "Number of high-cardinality series to ingest"
+        required: false
+        default: "1340000"
+      batch_size:
+        description: "Remote-write batch size in series"
+        required: false
+        default: "1000"
+      query_iterations:
+        description: "Measured PromQL query iterations after warm-up"
+        required: false
+        default: "5"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: monitor-benchmarks-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TSBS_COMMIT: e0bac4d8fe421b61b75cdf1a3d0d93901b3942b5
+  TSBS_SCALE: ${{ inputs.tsbs_scale || '100' }}
+  TSBS_HOURS: ${{ inputs.tsbs_hours || '1' }}
+  HIGH_CARDINALITY_SERIES: ${{ inputs.high_cardinality_series || '1340000' }}
+  BATCH_SIZE: ${{ inputs.batch_size || '1000' }}
+  QUERY_ITERATIONS: ${{ inputs.query_iterations || '5' }}
+
+jobs:
+  tsbs-cpu-only:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout NovaDB
+        uses: actions/checkout@v4
+
+      - name: Checkout pinned TSBS
+        uses: actions/checkout@v4
+        with:
+          repository: timescale/tsbs
+          ref: ${{ env.TSBS_COMMIT }}
+          path: .tsbs-src
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.21.x"
+          cache-dependency-path: .tsbs-src/go.sum
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --registry=https://registry.npmjs.org
+
+      - name: Build TSBS Prometheus tools
+        run: |
+          set -euo pipefail
+          cd .tsbs-src
+          go build -o "$RUNNER_TEMP/tsbs_generate_data" ./cmd/tsbs_generate_data
+          go build -o "$RUNNER_TEMP/tsbs_load_prometheus" ./cmd/tsbs_load_prometheus
+
+      - name: Run TSBS cpu-only benchmark against a real NovaDB process
+        run: |
+          set -euo pipefail
+          DATA_DIR="$RUNNER_TEMP/novadb-tsbs-data"
+          CONFIG="$RUNNER_TEMP/novadb-tsbs-config.json"
+          mkdir -p "$DATA_DIR"
+          cat > "$CONFIG" <<EOF
+          {
+            "dataDir": "$DATA_DIR",
+            "listen": { "host": "127.0.0.1", "port": 18091 },
+            "storage": { "fsync": false },
+            "limits": {
+              "maxBodyBytes": 67108864,
+              "maxItemBytes": 16777216,
+              "maxBatchItems": 100000,
+              "defaultPageSize": 1000,
+              "maxPageSize": 10000,
+              "requestsPerMinute": 1000000
+            }
+          }
+          EOF
+          NODE_OPTIONS=--max-old-space-size=6144 node --conditions=development packages/node/bin/novadb.ts \
+            --config "$CONFIG" > "$RUNNER_TEMP/novadb-tsbs-server.log" 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+          READY=0
+          for _ in $(seq 1 60); do
+            if curl -s -o /dev/null http://127.0.0.1:18091/; then READY=1; break; fi
+            sleep 0.5
+          done
+          if [ "$READY" -ne 1 ]; then
+            cat "$RUNNER_TEMP/novadb-tsbs-server.log" >&2
+            exit 1
+          fi
+          END_TIME="$(date -u -d "2024-01-01T00:00:00Z + ${TSBS_HOURS} hours" +%Y-%m-%dT%H:%M:%SZ)"
+          END_EPOCH="$((1704067200 + TSBS_HOURS * 3600))"
+          "$RUNNER_TEMP/tsbs_generate_data" \
+            --use-case cpu-only \
+            --format prometheus \
+            --scale "$TSBS_SCALE" \
+            --seed 123 \
+            --timestamp-start 2024-01-01T00:00:00Z \
+            --timestamp-end "$END_TIME" \
+            --log-interval 10s \
+            --file "$RUNNER_TEMP/tsbs-cpu-only.dat"
+          "$RUNNER_TEMP/tsbs_load_prometheus" \
+            --file "$RUNNER_TEMP/tsbs-cpu-only.dat" \
+            --adapter-write-url http://127.0.0.1:18091/ingestion/prometheus/remote-write \
+            --batch-size "$BATCH_SIZE" \
+            --workers 1 \
+            --results-file "$RUNNER_TEMP/tsbs-results.json"
+          node scripts/benchmark-monitor.mjs \
+            --mode query \
+            --base-url http://127.0.0.1:18091 \
+            --query 'count({__name__=~".+"})' \
+            --time "$END_EPOCH" \
+            --iterations "$QUERY_ITERATIONS" \
+            --output "$RUNNER_TEMP/tsbs-query.json"
+          node scripts/benchmark-monitor.mjs \
+            --mode tsbs \
+            --tsbs-results "$RUNNER_TEMP/tsbs-results.json" \
+            --query-file "$RUNNER_TEMP/tsbs-query.json" \
+            --scale "$TSBS_SCALE" \
+            --hours "$TSBS_HOURS" \
+            --batch-size "$BATCH_SIZE" \
+            --workers 1 \
+            --seed 123 \
+            --tsbs-commit "$TSBS_COMMIT" \
+            --output "$RUNNER_TEMP/tsbs-report.json"
+
+      - name: Summarize TSBS result
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ ! -f "$RUNNER_TEMP/tsbs-report.json" ]; then
+            echo "TSBS benchmark did not produce a report" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          node -e '
+          const fs = require("node:fs");
+          const report = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/tsbs-report.json", "utf8"));
+          const lines = [
+            "## Monitor TSBS cpu-only",
+            "",
+            `- parameters: scale=${report.parameters.scale}, hours=${report.parameters.hours}, batchSize=${report.parameters.batchSize}, workers=${report.parameters.workers}, tsbsCommit=${report.parameters.tsbsCommit}`,
+            `- ingest: ${report.ingest.samplesPerSecond} samples/s over ${report.ingest.durationSeconds}s (${report.dataset.expectedSamples} samples, ${report.dataset.expectedSeries} series)`,
+            `- query: p50=${report.query.query.latency.p50Ms}ms p99=${report.query.query.latency.p99Ms}ms result=${report.query.query.resultValue}`,
+            "- boundary: GitHub-hosted ubuntu-latest runner; not a SOTA claim; TSBS loader uses workers=1 because NovaDB rejects out-of-order remote-write timestamps per tenant",
+          ];
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+          '
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+
+      - name: Upload TSBS benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: monitor-tsbs-cpu-only
+          path: |
+            ${{ runner.temp }}/tsbs-report.json
+            ${{ runner.temp }}/tsbs-results.json
+            ${{ runner.temp }}/tsbs-query.json
+            ${{ runner.temp }}/novadb-tsbs-server.log
+          if-no-files-found: warn
+          retention-days: 30
+
+  high-cardinality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout NovaDB
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --registry=https://registry.npmjs.org
+
+      - name: Run 1.34M-series high-cardinality benchmark against a real NovaDB process
+        run: |
+          set -euo pipefail
+          DATA_DIR="$RUNNER_TEMP/novadb-hc-data"
+          CONFIG="$RUNNER_TEMP/novadb-hc-config.json"
+          mkdir -p "$DATA_DIR"
+          cat > "$CONFIG" <<EOF
+          {
+            "dataDir": "$DATA_DIR",
+            "listen": { "host": "127.0.0.1", "port": 18092 },
+            "storage": { "fsync": false },
+            "limits": {
+              "maxBodyBytes": 67108864,
+              "maxItemBytes": 16777216,
+              "maxBatchItems": 100000,
+              "defaultPageSize": 1000,
+              "maxPageSize": 10000,
+              "requestsPerMinute": 1000000
+            }
+          }
+          EOF
+          NODE_OPTIONS=--max-old-space-size=6144 node --conditions=development packages/node/bin/novadb.ts \
+            --config "$CONFIG" > "$RUNNER_TEMP/novadb-hc-server.log" 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+          READY=0
+          for _ in $(seq 1 60); do
+            if curl -s -o /dev/null http://127.0.0.1:18092/; then READY=1; break; fi
+            sleep 0.5
+          done
+          if [ "$READY" -ne 1 ]; then
+            cat "$RUNNER_TEMP/novadb-hc-server.log" >&2
+            exit 1
+          fi
+          NODE_OPTIONS=--max-old-space-size=6144 node scripts/benchmark-monitor.mjs \
+            --mode high-cardinality \
+            --base-url http://127.0.0.1:18092 \
+            --series "$HIGH_CARDINALITY_SERIES" \
+            --batch-size "$BATCH_SIZE" \
+            --seed 1 \
+            --iterations "$QUERY_ITERATIONS" \
+            --output "$RUNNER_TEMP/high-cardinality-report.json"
+
+      - name: Summarize high-cardinality result
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ ! -f "$RUNNER_TEMP/high-cardinality-report.json" ]; then
+            echo "High-cardinality benchmark did not produce a report" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          node -e '
+          const fs = require("node:fs");
+          const report = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/high-cardinality-report.json", "utf8"));
+          const lines = [
+            "## Monitor high-cardinality",
+            "",
+            `- parameters: series=${report.parameters.series}, batchSize=${report.parameters.batchSize}, iterations=${report.parameters.iterations}`,
+            `- ingest: ${report.ingest.samplesPerSecond} samples/s over ${report.ingest.durationSeconds}s (${report.ingest.requests} requests, p50=${report.ingest.requestLatency.p50Ms}ms p99=${report.ingest.requestLatency.p99Ms}ms)`,
+            `- query: p50=${report.query.latency.p50Ms}ms p99=${report.query.latency.p99Ms}ms result=${report.query.resultValue}`,
+            "- boundary: GitHub-hosted ubuntu-latest runner; not a SOTA claim",
+          ];
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+          '
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+
+      - name: Upload high-cardinality benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: monitor-high-cardinality
+          path: |
+            ${{ runner.temp }}/high-cardinality-report.json
+            ${{ runner.temp }}/novadb-hc-server.log
+          if-no-files-found: warn
+          retention-days: 30

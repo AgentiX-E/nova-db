@@ -1131,8 +1131,11 @@ marker) are stored as tagged strings and restored by PromQL evaluation. Per-seri
 high-watermarks loaded from `obs_metrics` reject older samples with `400`; the
 `monitor-remote-write-compliance` CI job runs the pinned official
 `prometheus/compliance` receiver suite against a real NovaDB process. Native histograms,
-metadata and exemplars are still not persisted, and TSBS/1.34M-series benchmark numbers
-remain open.
+metadata and exemplars are still not persisted. The `monitor-benchmarks` workflow records
+TSBS cpu-only and 1.34M-series high-cardinality readings against real processes started
+with `--config`; TSBS runs with `--workers 1` because NovaDB rejects out-of-order
+remote-write timestamps per tenant, and PromQL still scans the whole observation table
+(no inverted index), so local reference readings are not a SOTA claim.
 
 #### 7.7.1 MQS message plane: SQS compatibility and Pub/Sub subscriptions (D-N8q, D-N8r, D-N8t)
 
@@ -1752,6 +1755,12 @@ through the control plane).
 Secret material is never stored in configuration values: `llm.apiKeyRef` and
 `embedding.apiKeyRef` name an environment variable or secret-store key. The value is
 resolved at call time and never written to logs, tables, or response bodies.
+
+The single-node CLI loads a JSON configuration object from `--config <file>` or
+`NOVADB_CONFIG`; `--data-dir` (or `NOVADB_DATA_DIR`), `--host`, `--port`, `--profile`,
+`--no-fsync` and `NOVADB_AUTH_TOKENS` override the corresponding file sections. An empty
+path, unreadable file, non-object JSON document or missing `dataDir` exits with code 2 and
+a `configuration: ...` error on stderr.
 
 ## 9. Operational surface
 

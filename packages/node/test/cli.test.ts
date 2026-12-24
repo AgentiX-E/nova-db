@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -83,3 +83,67 @@ test('CLI rejects missing data dir and invalid flags', async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('CLI loads a JSON config file and lets flags override sections', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-cli-config-'));
+  const configPath = join(dir, 'config.json');
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      dataDir: join(dir, 'data'),
+      listen: { host: '127.0.0.1', port: 0 },
+      storage: { fsync: false },
+      limits: { maxBodyBytes: 2_097_152, maxBatchItems: 2000 },
+    }),
+  );
+  try {
+    const proc = spawnCli(['--config', configPath]);
+    const match = await waitForLine(proc.stdout, /novadb listening on (http:\/\/[^:\s]+:\d+)/);
+    const response = await fetch(`${match[1]}/capabilities`);
+    assert.equal(response.status, 200);
+    proc.child.kill('SIGTERM');
+    assert.equal(await proc.exit(), 0);
+
+    const override = spawnCli(['--config', configPath, '--data-dir', join(dir, 'override'), '--port', '0', '--no-fsync']);
+    const overrideMatch = await waitForLine(override.stdout, /novadb listening on (http:\/\/[^:\s]+:\d+)/);
+    assert.equal((await fetch(`${overrideMatch[1]}/capabilities`)).status, 200);
+    override.child.kill('SIGTERM');
+    assert.equal(await override.exit(), 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI rejects unreadable, non-object and incomplete config files', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-cli-config-bad-'));
+  const badJson = join(dir, 'bad.json');
+  const arrayJson = join(dir, 'array.json');
+  const noDataDir = join(dir, 'nodata.json');
+  writeFileSync(badJson, '{');
+  writeFileSync(arrayJson, '[]');
+  writeFileSync(noDataDir, JSON.stringify({ listen: { port: 0 } }));
+  try {
+    const missing = spawnCli(['--config', join(dir, 'missing.json')]);
+    assert.equal(await missing.exit(), 2);
+    assert.match(missing.stderr(), /configuration: cannot read/);
+
+    const malformed = spawnCli(['--config', badJson]);
+    assert.equal(await malformed.exit(), 2);
+    assert.match(malformed.stderr(), /configuration: cannot read/);
+
+    const array = spawnCli(['--config', arrayJson]);
+    assert.equal(await array.exit(), 2);
+    assert.match(array.stderr(), /configuration: config file must contain a JSON object/);
+
+    const incomplete = spawnCli(['--config', noDataDir]);
+    assert.equal(await incomplete.exit(), 2);
+    assert.match(incomplete.stderr(), /usage: novadb --data-dir/);
+
+    const empty = spawnCli(['--config', '']);
+    assert.equal(await empty.exit(), 2);
+    assert.match(empty.stderr(), /configuration: --config requires a file path/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

@@ -41,6 +41,27 @@ directory. A token entry may be written as `principal:secret` to bind that beare
 a named principal; a plain entry is the platform token and authenticates as
 `root@platform`.
 
+A JSON configuration file is accepted through `--config <file>` or the `NOVADB_CONFIG`
+environment variable. Explicit flags and `NOVADB_DATA_DIR` override the corresponding
+sections:
+
+```json
+{
+  "dataDir": "./nova-data",
+  "listen": { "host": "127.0.0.1", "port": 8080 },
+  "storage": { "fsync": true },
+  "limits": { "maxPageSize": 1000 }
+}
+```
+
+```bash
+pnpm run start -- --config ./nova-config.json
+```
+
+`--data-dir`, `--host`, `--port`, `--profile`, `--no-fsync` and `NOVADB_AUTH_TOKENS`
+override the file's values. An empty path, unreadable file, non-object JSON document or
+missing `dataDir` exits with code 2 and a `configuration: ...` message on stderr.
+
 ## First table and item
 
 Create a table:

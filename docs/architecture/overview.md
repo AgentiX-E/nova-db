@@ -778,8 +778,29 @@ node HTTP composition root only when their capability switch is enabled:
   `Accept-Encoding: snappy`; Remote-Write 1.0 keeps its prior headers and error mappings. Honest limits: framed Snappy stays rejected
   (the specification mandates block format), native histograms, exemplars and metadata have
   no storage, no string functions beyond `label_replace`/`label_join` or bitwise
-  operators in the PromQL subset, no TSBS throughput numbers yet, classic
-  metric/label regexes, and one JSON row per sample in `obs_metrics` scanned per query. D-N10d extends `promql.ts`, `promql-eval.ts` and `query.ts` with set
+  operators in the PromQL subset, classic
+  metric/label regexes, and one JSON row per sample in `obs_metrics` scanned per query.
+  D-M2 adds the reproducible benchmark harness and the fixes it exposed: `novadb` accepts a
+  JSON configuration file through `--config <file>` or `NOVADB_CONFIG` with flag/environment
+  overrides and named `configuration: ...` failures (exit code 2), `engine.batchWrite` uses a
+  lazy per-batch planned map instead of copying `state.entries` on every commit, a new
+  `engine.readAll(table, tenant)` returns all live rows in key order in one pass for the
+  monitor gateway (replacing the paginated `scan()` loop with a full sort per page), and
+  `rowsToPromqlSeries` sorts each row's label pairs once with a serialized-pair bucket key.
+  `scripts/benchmark-monitor.mjs` encodes Remote-Write 1.0 protobuf/Snappy literals and runs
+  `high-cardinality`, `query`, `tsbs` and `merge` benchmark modes; the
+  `monitor-benchmarks` workflow runs `tsbs-cpu-only` (pinned TSBS `e0bac4d8`, Go 1.21.x,
+  cpu-only Prometheus format, default scale 100 / one hour / 10-second interval) and
+  `high-cardinality` (1.34M series) jobs against real `novadb` processes started through
+  `--config`, uploads JSON artifacts and records local reference readings of 40,673.87
+  samples/s ingest (p99 26.631 ms) and an 11.731 s full-table count query. Repeated mTLS
+  cluster runs exposed an upstream Raft liveness bug (a timed-out candidate skipped
+  pre-vote and could block election with a stale log, tracked in AgentiX-E/db-stack#27);
+  `packages/cluster/src/raft.ts` installs `installCandidatePreVoteGuard` after
+  `RaftGroup.init()` to step down and start pre-vote on candidate timeout. Honest limits:
+  TSBS uses `--workers 1` because per-tenant out-of-order rejection refuses reordered parallel
+  batches, PromQL still scans the whole table, and local container numbers are not a SOTA
+  claim. D-N10d extends `promql.ts`, `promql-eval.ts` and `query.ts` with set
   operators (`and`, `or`, `unless` with `on`/`ignoring`; `and`/`unless` bind tighter than
   `or`), vector matching modifiers (`on`/`ignoring` on arithmetic and comparisons,
   `group_left`/`group_right` with optional include lists), the selector `@ <seconds>` /
@@ -871,7 +892,8 @@ node HTTP composition root only when their capability switch is enabled:
   native histogram requests are still refused with `400` (the compliance suite's 4xx branch
   tolerates this, so its PASS does not imply histogram support), exemplar/metadata writes
   are counted but not persisted, and TSBS/1.34M series throughput and p99 readings remain
-  open.
+  open at this step (delivered in D-M2 above, which also records the TSBS `--workers 1`
+  ordering constraint and the whole-table query scan limit).
 - **AWS (`packages/extensions/aws`, `@agentix-e/novadb-extension-aws`).** Exposes
   `GET`/`POST /admin/aws/credentials` over a closed provider chain (`default`, `env`, `ini`,
   `instance-metadata`, `token-file`) with expiry bounds, refuses embedded access keys or

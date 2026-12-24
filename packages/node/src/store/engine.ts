@@ -2364,14 +2364,19 @@ export class Engine {
         }
       }
       const planned = new Map<string, { version: number; live: boolean }>();
-      for (const [id, entry] of state.entries) {
-        planned.set(id, { version: entry.version, live: entry.item !== null });
-      }
       const walMutations: Mutation[] = [];
       let entriesAdded = 0;
       for (const mutation of mutations) {
         const id = encodeItemId(mutation.key);
-        const prev = planned.get(id) ?? { version: 0, live: false };
+        const tracked = planned.get(id);
+        const prev =
+          tracked ??
+          (() => {
+            const existing = state.entries.get(id);
+            return existing === undefined
+              ? { version: 0, live: false }
+              : { version: existing.version, live: existing.item !== null };
+          })();
         if (mutation.op === 'PUT') {
           const version = prev.version + 1;
           walMutations.push({
@@ -2404,6 +2409,16 @@ export class Engine {
       };
       return { mutations: walMutations, result };
     });
+  }
+
+  readAll(tableName: string, tenant = 'default'): readonly StoredItem[] {
+    const state = this.#requireTable(tableName, tenant);
+    const rows: StoredItem[] = [];
+    for (const entry of state.entries.values()) {
+      if (entry.item !== null) rows.push(entry.item);
+    }
+    rows.sort((a, b) => compareKeys(a.key, b.key));
+    return rows;
   }
 
   scan(tableName: string, query: ScanQuery = {}, tenant = 'default'): ScanOutcome {

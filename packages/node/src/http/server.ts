@@ -715,24 +715,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           throw error;
         }
         const rows: Record<string, unknown>[] = [];
-        let cursor: string | undefined;
-        for (;;) {
-          const scan = engine.scan(
-            table,
-            {
-              ...(cursor === undefined ? {} : { cursor }),
-              limit: config.limits.maxPageSize,
-            },
-            tenant,
-          );
-          for (const row of scan.rows) {
-            const value = row.value;
-            if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-              rows.push(value as Record<string, unknown>);
-            }
+        for (const item of engine.readAll(table, tenant)) {
+          const value = item.value;
+          if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+            rows.push(value as Record<string, unknown>);
           }
-          if (scan.nextCursor === null) break;
-          cursor = scan.nextCursor;
         }
         return rows;
       },

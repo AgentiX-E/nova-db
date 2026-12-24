@@ -2983,9 +2983,72 @@ document faces over committed ontology records, with an `ontology` startup block
   documented packages with 0 deviations, documentation gate passing; cost CNY 0.
 - **Honest remaining.** Native histogram storage, exemplar persistence and metadata storage
   are unimplemented (headers count validated exemplars only); framed Snappy stays rejected;
-  TSBS and 1.34M-series high-cardinality throughput/p99 readings remain open P1 work; the
-  PromQL subset, whole-table scan per query and classic metric/label validation for 1.0
-  remain unchanged.
+  TSBS and 1.34M-series high-cardinality throughput/p99 readings remain open P1 work at
+  this step (delivered in D-M2 below); the PromQL subset, whole-table scan per query and
+  classic metric/label validation for 1.0 remain unchanged.
+
+## D-M2 corrections (Monitor TSBS and high-cardinality benchmark baseline)
+
+- **Gap.** The evaluation protocol named TSBS-style time-series ingest and ClickBench-style
+  analytical throughput, but the repository had no reproducible Monitor benchmark runner and
+  no CI readings for TSBS cpu-only or 1.34M-series high cardinality. Attempting the first
+  1.34M-series run exposed two real engine defects: `engine.batchWrite` copied the whole
+  `state.entries` map into a fresh `planned` map on every commit (O(N) per commit, O(N^2)
+  overall, leaving a 1.34M-series ingest unfinished after 15 minutes), and the monitor
+  gateway read path looped `engine.scan()` with `maxPageSize` so every page re-sorted the
+  whole table (queries exceeded 200 seconds). `rowsToPromqlSeries` also re-sorted labels and
+  re-serialized a JSON key for every row. Separately, `docs/guides/quickstart.md` and
+  configuration docs referenced a JSON `config.json`, while `novadb` only accepted flags and
+  environment variables.
+- **Corrections.** `novadb.ts` adds `--config <file>` and `NOVADB_CONFIG` loading of a JSON
+  configuration object with `--data-dir`, `--host`, `--port`, `--profile`, `--no-fsync` and
+  `NOVADB_AUTH_TOKENS` overriding merged `listen`/`storage`/profile/auth sections; empty
+  paths, unreadable files, non-object JSON and missing `dataDir` exit with code 2 and named
+  `configuration: ...` messages. `engine.batchWrite` keeps a lazy per-batch planned map that
+  falls back to `state.entries.get(id)`, and `engine.readAll(table, tenant)` returns all live
+  rows in key order in one pass; the node monitor gateway uses `readAll` instead of the
+  paginated `scan()` loop, and `rowsToPromqlSeries` builds one sorted label-pair list per
+  row and keys buckets by its serialized form.   `scripts/benchmark-monitor.mjs` implements a
+  self-contained Remote-Write 1.0 protobuf/Snappy literal encoder with `high-cardinality`,
+  `query`, `tsbs` and `merge` modes, recording throughput, request latency quantiles,
+  query latency, verification counts and environment metadata. Repeated mTLS cluster test
+  runs also exposed an upstream Raft liveness bug in `@agentix-e/db-cluster@3.0.0`:
+  `handleElectionTimeoutUnlocked()` sent a timed-out candidate straight to
+  `becomeCandidateUnlocked()` without pre-vote, letting a stale candidate raise terms and
+  block up-to-date peers from electing a leader (reproduced 3 of 5 runs). `raft.ts` now
+  installs `installCandidatePreVoteGuard` after `RaftGroup.init()` to step down at the
+  current term and start pre-vote on candidate timeout; the proper upstream fix is tracked
+  in AgentiX-E/db-stack#27.
+  `.github/workflows/monitor-benchmarks.yml` runs two parallel jobs on pushes to `master`
+  and `workflow_dispatch` against real NovaDB processes started with `--config`:
+  `tsbs-cpu-only` builds TSBS at pinned commit `e0bac4d8fe421b61b75cdf1a3d0d93901b3942b5`
+  with Go 1.21.x, generates cpu-only Prometheus data (default scale 100, one hour,
+  10-second interval, 360,000 samples / 1,000 series), loads with
+  `tsbs_load_prometheus --batch-size 1000 --workers 1`, verifies the PromQL series count and
+  uploads the report; `high-cardinality` ingests 1.34M series in 1,000-series batches,
+  verifies the exact count and uploads its report.
+- **Evidence.** New `engine.test.ts` test covers `readAll` key ordering, deleted-row
+  exclusion, tenant isolation and missing-table errors; new `cli.test.ts` tests cover real
+  CLI processes loading a JSON config, flag overrides and unreadable/non-object/incomplete
+  config rejection; new `packages/cluster/test/raft-election-guard.test.ts` covers the
+  candidate step-down/pre-vote transition and the unchanged follower/pre-vote-timeout
+  paths. Local reference readings on an 8 GB / 5 vCPU container: 1.34M-series
+  ingest 32.945 s (40,673.87 samples/s, 1,340 requests, p50 19.237 ms, p95 22.744 ms, p99
+  26.631 ms, max 217.721 ms) and the `count({__name__="hc_metric"})` query returned
+  `1340000` in 11.731 s; TSBS cpu-only scale 100 / one hour loaded 360,000 samples in
+  11.479 s (31,360.22 samples/s) and `count({__name__=~".+"})` returned `1000` with p50
+  2,173.527 ms. Full verify after the change: 852 real tests (851 pass, one `psql` skip),
+  134/134 source files at or above 95 percent in all four coverage dimensions with 109 at
+  100 percent, lint clean across 292 modules, layout gate 11 documented packages with 0
+  deviations, documentation gate passing; cost CNY 0.
+- **Honest remaining.** TSBS must use `--workers 1`: NovaDB enforces per-tenant out-of-order
+  remote-write rejection, so parallel TSBS loader workers can deliver later batches first and
+  receive `400`. The PromQL query path still scans the whole `obs_metrics` table with no
+  inverted index; the 11.731 s count over 1.34M rows is far slower than Prometheus,
+  VictoriaMetrics or OpenObserve. Local container readings are Tier B evidence and are not a
+  SOTA claim; CI runner artifacts are the Tier A baseline. The workflow does not yet run a
+  larger TSBS scale by default, and query latency uses the configured iteration count rather
+  than the release-protocol 30-iteration warm-up.
 
 ## Rules for future iterations
 

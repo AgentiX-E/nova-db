@@ -69,7 +69,7 @@ half of the release permit.
 | Agent and skill runtime | Task success under fixed tool budget; skill lift with holdout | Public agent benchmarks (SWE-bench Verified, GAIA, BFCL v4, SkillsBench-style tasks) as applicable | Task success at or above the strongest reference with equal or lower cost; skill publication refused without measured lift |
 | Memory | Long-horizon recall accuracy | LongMemEval and LoCoMo-style dialogue memory sets | Accuracy at or above the strongest published memory system, with latency and cost reported |
 | Vector search | Recall@k vs QPS sweep | VectorDBBench-style workloads and MTEB retrieval tasks | Recall ≥ 0.95 at the reported QPS point, or Pareto-dominance stated explicitly |
-| Analytical throughput | Click-benchmark style scans and time-series ingestion | ClickBench-style query set; TSBS-style ingest | Throughput and query latency reported with CV ≤ 0.05 against named baselines |
+| Analytical throughput | Click-benchmark style scans and time-series ingestion | ClickBench-style query set; TSBS-style ingest | Throughput and query latency reported with CV ≤ 0.05 against named baselines; Monitor CI baseline uses TSBS cpu-only and 1.34M-series high-cardinality jobs |
 | Messaging | Producer/consumer latency and throughput; delivery semantics | Kafka-wire and SQS-style workloads; Jepsen-style consistency checks | No duplicate or lost message under the stated delivery contract; latency within the stated envelope |
 
 ## 4. Cross-cutting quality gates
@@ -139,3 +139,35 @@ Numbers from different tiers are never combined into a single figure without a l
   (`monitor-remote-write-compliance` job). Record the per-status counts and every tolerated
   `4xx` positive case (currently native histograms) alongside the run; a suite exit code of
   zero does not by itself prove full data-plane support.
+
+## Monitor benchmark workflow (D-M2)
+
+- **Workflow.** `.github/workflows/monitor-benchmarks.yml` runs on pushes to `master` and
+  `workflow_dispatch` with two parallel jobs against real `novadb` processes started through
+  `--config <json>` with `storage.fsync: false` and raised request limits. It uploads
+  `monitor-tsbs-cpu-only` and `monitor-high-cardinality` artifacts containing the normalized
+  JSON reports, raw TSBS loader results, query reports and server logs, and writes the key
+  readings to the job summary.
+- **TSBS cpu-only job.** Builds `timescale/tsbs` at pinned commit
+  `e0bac4d8fe421b61b75cdf1a3d0d93901b3942b5` with Go 1.21.x, generates Prometheus-format
+  `cpu-only` data with `--seed 123 --log-interval 10s --timestamp-start 2024-01-01T00:00:00Z`
+  and default inputs `scale=100`, `hours=1` (360,000 samples, 1,000 series), loads it through
+  `tsbs_load_prometheus` with `--batch-size 1000 --workers 1`, then queries
+  `count({__name__=~".+"})` at the dataset end time and requires the result to equal
+  `scale * 10`. `scripts/benchmark-monitor.mjs --mode tsbs` validates `DurationMillis`,
+  `Totals.metricRate`, `Totals.rowRate` and the series count before emitting a report.
+  `--workers 1` is mandatory because NovaDB rejects out-of-order remote-write timestamps per
+  tenant, so parallel loader workers can deliver later batches first and receive `400`.
+- **High-cardinality job.** `scripts/benchmark-monitor.mjs --mode high-cardinality` encodes
+  Remote-Write 1.0 protobuf with Snappy literal blocks and ingests the configured series
+  count (default `1340000`) in 1,000-series batches with labels `__name__="hc_metric"`,
+  `series` and `shard`, measures per-request p50/p95/p99, then runs a warm-up plus the
+  configured query iterations of `count({__name__="hc_metric"})` and fails unless the result
+  equals the ingested series count.
+- **Evidence tier and boundaries.** Local container readings (8 GB / 5 vCPU) are Tier B:
+  1.34M-series ingest 32.945 s (40,673.87 samples/s, p99 26.631 ms) and an 11.731 s
+  full-table count query; TSBS scale 100 / one hour ingest 11.479 s (31,360.22 samples/s).
+  GitHub-hosted runner artifacts are the Tier A CI baseline. These runs use `fsync: false`,
+  the default query iteration count rather than the release-protocol 30-iteration warm-up,
+  and a whole-table PromQL scan with no inverted index; they are not a SOTA claim and do not
+  substitute for the target-topology measurements required by G6.
