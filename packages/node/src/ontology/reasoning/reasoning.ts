@@ -9,6 +9,7 @@ import {
   serializeTriple,
   termEquals,
   type RdfIri,
+  type RdfSubject,
   type RdfTerm,
   type RdfTriple,
 } from '../semantics/ontology.ts';
@@ -175,20 +176,25 @@ function iri(value: string): RdfIri {
   return { kind: 'iri', iri: value };
 }
 
+function node(value: string): RdfSubject {
+  if (value.startsWith('_:')) return { kind: 'bnode', label: value.slice(2) };
+  return iri(value);
+}
+
 function typeTriple(subject: string, cls: string): RdfTriple {
-  return { subject: iri(subject), predicate: RDF.type, object: iri(cls) };
+  return { subject: node(subject), predicate: RDF.type, object: iri(cls) };
 }
 
 function subClassTriple(child: string, parent: string): RdfTriple {
-  return { subject: iri(child), predicate: RDFS.subClassOf, object: iri(parent) };
+  return { subject: node(child), predicate: RDFS.subClassOf, object: iri(parent) };
 }
 
 function subPropertyTriple(child: string, parent: string): RdfTriple {
-  return { subject: iri(child), predicate: RDFS.subPropertyOf, object: iri(parent) };
+  return { subject: node(child), predicate: RDFS.subPropertyOf, object: iri(parent) };
 }
 
 function edgeTriple(subject: string, predicate: string, object: RdfTerm): RdfTriple {
-  return { subject: iri(subject), predicate, object };
+  return { subject: node(subject), predicate, object };
 }
 
 class FactGraph {
@@ -208,7 +214,7 @@ class FactGraph {
     if (this.#keys.has(key)) return false;
     this.#keys.add(key);
     this.triples.push(triple);
-    this.#noteNode(triple.subject.iri);
+    this.#noteNode(subjectIri(triple));
     if (triple.object.kind === 'iri') this.#noteNode(triple.object.iri);
     if (this.triples.length > this.#maxFacts) {
       throw new NovaError(
@@ -235,7 +241,7 @@ class FactGraph {
 
 function singleIriObject(list: readonly RdfTriple[] | undefined, subject: string): string | null {
   if (list === undefined) return null;
-  const matches = list.filter((triple) => triple.subject.iri === subject);
+  const matches = list.filter((triple) => triple.subject.kind === 'iri' && triple.subject.iri === subject);
   if (matches.length !== 1) return null;
   const value = matches[0]!.object;
   return value.kind === 'iri' ? value.iri : null;

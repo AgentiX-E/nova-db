@@ -163,33 +163,85 @@ test('SPARQL IN empty lists, zero-variable VALUES and GROUP_CONCAT separators', 
   );
 });
 
-test('SPARQL GRAPH and dataset clauses parse but reject unsupported evaluation', () => {
-  for (const query of [
-    'SELECT * WHERE { GRAPH ?g { ?s ?p ?o } }',
-    'SELECT * WHERE { GRAPH SILENT <urn:g> { ?s ?p ?o } }',
-    'SELECT * FROM <urn:g> WHERE { ?s ?p ?o }',
-    'SELECT * FROM NAMED <urn:g> WHERE { ?s ?p ?o }',
-    'ASK FROM <urn:g> WHERE { ?s ?p ?o }',
-    'CONSTRUCT { ?s ?p ?o } FROM <urn:g> WHERE { ?s ?p ?o }',
-    'CONSTRUCT FROM <urn:g> WHERE { ?s ?p ?o }',
-    'DESCRIBE ?s FROM <urn:g> WHERE { ?s ?p ?o }',
-  ]) {
-    assert.doesNotThrow(() => collectSparqlServices(query), query);
-    const feature = query.includes('GRAPH') ? 'NAMED_GRAPH' : 'DATASET_CLAUSE';
-    expectError(() => run(query), 'E_SEMANTIC_UNSUPPORTED', feature);
-  }
-  expectError(
-    () => run('SELECT * WHERE { GRAPH <urn:g> { ?s ?p ?o } }'),
-    'E_SEMANTIC_UNSUPPORTED',
-    'NAMED_GRAPH',
+test('SPARQL GRAPH and FROM dataset clauses evaluate named graphs and dataset selection', () => {
+  const defaults = graph([`<urn:d> <urn:p> "default" .`]);
+  const namedGraphs = new Map([
+    ['urn:g1', graph([`<urn:a> <urn:p> "one" .`])],
+    ['urn:g2', graph([`<urn:a> <urn:p> "two" .`, `<urn:b> <urn:p> "two-b" .`])],
+  ]);
+  const evaluate = (text: string): SparqlEvaluation =>
+    evaluateSparql(text, defaults, { maxPathSteps: 100, namedGraphs });
+
+  assert.deepEqual(
+    evaluate('SELECT ?o WHERE { GRAPH <urn:g1> { ?s <urn:p> ?o } }').rows,
+    [{ '?o': 'one' }],
   );
-  expectError(() => run('SELECT * WHERE { GRAPH { ?s ?p ?o } }'), 'SPARQL_PARSE_ERROR');
-  expectError(() => run('SELECT * FROM WHERE { ?s ?p ?o }'), 'SPARQL_PARSE_ERROR');
+  assert.deepEqual(evaluate('SELECT * WHERE { GRAPH <urn:missing> { ?s ?p ?o } }').rows, []);
+  assert.deepEqual(
+    evaluate('SELECT ?g ?o WHERE { GRAPH ?g { <urn:a> <urn:p> ?o } } ORDER BY ?g').rows,
+    [
+      { '?g': '<urn:g1>', '?o': 'one' },
+      { '?g': '<urn:g2>', '?o': 'two' },
+    ],
+  );
+  assert.deepEqual(
+    evaluate('SELECT ?o WHERE { GRAPH ?g { ?s <urn:p> ?o } FILTER(?g = <urn:g2>) } ORDER BY ?o').rows,
+    [{ '?o': 'two' }, { '?o': 'two-b' }],
+  );
+  assert.deepEqual(
+    evaluate('SELECT ?o WHERE { VALUES ?g { <urn:g1> } GRAPH ?g { ?s <urn:p> ?o } }').rows,
+    [{ '?o': 'one' }],
+  );
+  assert.deepEqual(
+    evaluate('SELECT ?o WHERE { ?s <urn:p> ?o }').rows,
+    [{ '?o': 'default' }],
+  );
+  assert.deepEqual(
+    evaluate('SELECT ?o FROM <urn:g1> WHERE { ?s <urn:p> ?o }').rows,
+    [{ '?o': 'one' }],
+  );
+  assert.equal(
+    evaluate('SELECT ?o FROM <urn:g1> FROM <urn:g2> WHERE { ?s <urn:p> ?o }').rows.length,
+    3,
+  );
+  assert.deepEqual(
+    evaluate('SELECT * FROM NAMED <urn:g2> WHERE { ?s ?p ?o }').rows,
+    [],
+  );
+  assert.equal(
+    evaluate('SELECT ?g ?o FROM NAMED <urn:g2> WHERE { GRAPH ?g { ?s <urn:p> ?o } }').rows.length,
+    2,
+  );
+  assert.equal(
+    evaluate(
+      'SELECT ?o FROM <urn:g1> FROM NAMED <urn:g2> WHERE { GRAPH <urn:g2> { ?s <urn:p> ?o } }',
+    ).rows.length,
+    2,
+  );
+  assert.deepEqual(
+    evaluate(
+      'SELECT ?o FROM <urn:g1> FROM NAMED <urn:g2> WHERE { GRAPH <urn:g1> { ?s <urn:p> ?o } }',
+    ).rows,
+    [],
+  );
+  assert.deepEqual(evaluate('ASK FROM <urn:g1> WHERE { ?s <urn:p> ?o }').rows, [
+    { boolean: true },
+  ]);
+  assert.equal(
+    evaluate('CONSTRUCT { ?s <urn:p> ?o } FROM <urn:g1> WHERE { ?s <urn:p> ?o }').rows.length,
+    1,
+  );
+  assert.equal(
+    evaluate('DESCRIBE <urn:a> FROM <urn:g1> WHERE { ?s <urn:p> ?o }').rows.length,
+    1,
+  );
   assert.doesNotThrow(() =>
     collectSparqlServices('PREFIX : <urn:> SELECT (:function(?x +?y) AS ?F) ?z {}'),
   );
+  expectError(() => evaluate('SELECT * WHERE { GRAPH { ?s ?p ?o } }'), 'SPARQL_PARSE_ERROR');
+  expectError(() => evaluate('SELECT * FROM WHERE { ?s ?p ?o }'), 'SPARQL_PARSE_ERROR');
   expectError(
-    () => run('PREFIX : <urn:> SELECT (:function(?x +?y) AS ?F) ?z {}'),
+    () => evaluate('PREFIX : <urn:> SELECT (:function(?x +?y) AS ?F) ?z {}'),
     'E_SEMANTIC_UNSUPPORTED',
     'EXTENSION_FUNCTION',
   );
@@ -394,4 +446,104 @@ test('SPARQL CONSTRUCT supports trailing VALUES, grouping and HAVING modifiers',
     () => run('CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o } GROUP BY }', data),
     'SPARQL_PARSE_ERROR',
   );
+});
+
+test('SPARQL XSD casts convert literals with XPath semantics', () => {
+  const evaluate = (expr: string): unknown =>
+    run(`PREFIX xsd: <${XSD}> SELECT (${expr} AS ?v) {}`).rows[0]?.['?v'];
+  assert.equal(evaluate('xsd:boolean("true")'), true);
+  assert.equal(evaluate('xsd:boolean(" false ")'), false);
+  assert.equal(evaluate('xsd:boolean(0)'), false);
+  assert.equal(evaluate('xsd:boolean(2)'), true);
+  assert.equal(evaluate('xsd:boolean("maybe")'), null);
+  assert.equal(evaluate('xsd:boolean("NaN")'), null);
+  assert.equal(evaluate('xsd:boolean("x"@en)'), null);
+  assert.equal(evaluate('xsd:integer(" 42 ")'), 42);
+  assert.equal(evaluate('xsd:integer("-7")'), -7);
+  assert.equal(evaluate('xsd:integer("3.9"^^xsd:decimal)'), 3);
+  assert.equal(evaluate('xsd:integer(3.9)'), 3);
+  assert.equal(evaluate('xsd:integer("bad")'), null);
+  assert.equal(evaluate('xsd:integer(true)'), 1);
+  assert.equal(evaluate('xsd:integer(0.0)'), 0);
+  assert.equal(evaluate('xsd:decimal("1.50")'), 1.5);
+  assert.equal(evaluate('xsd:decimal("2")'), 2);
+  assert.equal(evaluate('xsd:decimal(true)'), 1);
+  assert.equal(evaluate('xsd:decimal("x")'), null);
+  assert.equal(evaluate('xsd:double("1.5")'), 1.5);
+  assert.equal(evaluate('xsd:double("INF")'), 'INF');
+  assert.equal(evaluate('xsd:float("-INF")'), '-INF');
+  assert.equal(evaluate('xsd:double("NaN")'), 'NaN');
+  assert.equal(evaluate('xsd:double("2e2")'), 200);
+  assert.equal(evaluate('xsd:double("bad")'), null);
+  assert.equal(evaluate('xsd:string(2)'), '2');
+  assert.equal(evaluate('xsd:string(true)'), 'true');
+  assert.equal(evaluate('xsd:string(<urn:a>)'), 'urn:a');
+  assert.equal(evaluate('xsd:string("lit"@en)'), 'lit');
+  assert.equal(evaluate('xsd:string(BNODE())'), null);
+  expectError(
+    () => run(`PREFIX xsd: <${XSD}> SELECT (xsd:dateTime("2020-01-01T00:00:00Z") AS ?v) {}`),
+    'E_SEMANTIC_UNSUPPORTED',
+    'EXTENSION_FUNCTION',
+  );
+});
+
+test('SPARQL BNODE allocates fresh nodes and reuses labels inside a solution', () => {
+  const data = graph([`<urn:a> <urn:p> "1" .`, `<urn:b> <urn:p> "2" .`]);
+  const result = run(
+    'SELECT (BNODE() AS ?fresh1) (BNODE() AS ?fresh2) (BNODE("shared") AS ?shared1) ' +
+      '(BNODE("shared") AS ?shared2) WHERE { ?s <urn:p> ?o }',
+    data,
+  );
+  assert.equal(result.rows.length, 2);
+  for (const row of result.rows) {
+    const fresh1 = (row['?fresh1'] as { bnode: string }).bnode;
+    const fresh2 = (row['?fresh2'] as { bnode: string }).bnode;
+    const shared1 = (row['?shared1'] as { bnode: string }).bnode;
+    const shared2 = (row['?shared2'] as { bnode: string }).bnode;
+    assert.match(fresh1, /^q[0-9]+$/);
+    assert.match(fresh2, /^q[0-9]+$/);
+    assert.notEqual(fresh1, fresh2);
+    assert.equal(shared1, shared2);
+  }
+  assert.notEqual(
+    (result.rows[0]!['?shared1'] as { bnode: string }).bnode,
+    (result.rows[1]!['?shared1'] as { bnode: string }).bnode,
+  );
+  assert.deepEqual(run('SELECT (BNODE(1) AS ?v) {}', data).rows, [{ '?v': null }]);
+});
+
+test('SPARQL matches blank-node triples and instantiates blank-node CONSTRUCT templates', () => {
+  const data = graph([
+    `_:b1 <urn:p> "x" .`,
+    `_:b1 <urn:q> _:b1 .`,
+    `<urn:s> <urn:knows> _:b1 .`,
+  ]);
+  assert.deepEqual(run('SELECT ?s ?o WHERE { ?s <urn:q> ?o }', data).rows, [
+    { '?s': { bnode: 'b1' }, '?o': { bnode: 'b1' } },
+  ]);
+  assert.deepEqual(run('SELECT ?o WHERE { _:s <urn:p> ?o }', data).rows, [{ '?o': 'x' }]);
+  assert.deepEqual(run('SELECT ?s WHERE { ?s <urn:knows> _:b1 }', data).rows, [
+    { '?s': '<urn:s>' },
+  ]);
+  assert.deepEqual(run('ASK { _:a <urn:p> "x" }', data).rows, [{ boolean: true }]);
+
+  const constructed = run(
+    'PREFIX : <urn:> CONSTRUCT { _:t :p ?o ; :q [ :r ?o ] . ?s :items (?s ?o) } ' +
+      'WHERE { ?s <urn:p> ?o }',
+    graph([`<urn:a> <urn:p> "v" .`, `<urn:b> <urn:p> "w" .`]),
+  );
+  assert.equal(constructed.rows.length, 16);
+  const pTriples = constructed.rows.filter((row) => row.predicate === '<urn:p>');
+  assert.equal(pTriples.length, 2);
+  const pSubjects = pTriples.map((row) => (row.subject as { bnode: string }).bnode);
+  assert.notEqual(pSubjects[0], pSubjects[1]);
+  for (const subject of pSubjects) assert.match(subject, /^c[0-9]+$/);
+  const qTriples = constructed.rows.filter((row) => row.predicate === '<urn:q>');
+  assert.equal(qTriples.length, 2);
+  for (const [index, q] of qTriples.entries()) {
+    assert.equal((q.subject as { bnode: string }).bnode, pSubjects[index]);
+  }
+  const rTriples = constructed.rows.filter((row) => row.predicate === '<urn:r>');
+  assert.equal(rTriples.length, 2);
+  assert.deepEqual(rTriples.map((row) => row.object).sort(), ['v', 'w']);
 });

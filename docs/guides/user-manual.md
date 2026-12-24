@@ -243,7 +243,7 @@ Errors use `application/problem+json`:
 | `SERVICE_QUOTA_EXCEEDED` | 429 | Sliding one-minute `federation.quotaPerMinute` window is exhausted; `Retry-After` and `context.retryAfterSeconds` are present |
 | `SPARQL_POISON_GRAPH` | 422 | Property path visited more than 1024 distinct nodes, or a remote `SERVICE` slice exceeded `federation.maxPathNodes` bindings |
 | `WRITE_STATEMENT_REJECTED` | 422 | SPARQL update statement (`INSERT`, `DELETE`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD`) sent to the read-only query endpoint |
-| `BAD_CODEC` | 400 | `ONTOLOGY_LOAD` requested an unsupported `encodingTag`; accepted tags are `nt` and `ttl` |
+| `BAD_CODEC` | 400 | `ONTOLOGY_LOAD` requested an unsupported `encodingTag`; accepted tags are `nt`, `ttl` and `trig` |
 | `E_STALE_RULESET` | 409 | `assess` pinned a `closureEpoch` older than the stored rule set; `context.publishedClosureEpoch` is current |
 | `ONTOLOGY_INCONSISTENT` | 422 | Closure derived a node typed as two disjoint classes; `context.disjointPair` names the pair |
 | `ONTOLOGY_CLOSURE_BUDGET_EXCEEDED` | 422 | Saturation exceeded `maxIterations` or `maxFacts`; `context` carries `iterations`, `facts` and `budget` |
@@ -350,7 +350,7 @@ an unbound result), comparison (`=`, `!=`, `<`, `<=`, `>`, `>=`), logical `&&`/`
 `BOUND`, `REGEX` (with optional flags), `STR`, `LANG`, `DATATYPE`, `STRLEN`, `UCASE`, `LCASE`,
 `CONCAT`, `IF`, `COALESCE`, `ISIRI`, `ISLITERAL`, `STRDT`, `STRLANG`, `STRSTARTS`, `STRENDS`,
 `CONTAINS`, `STRBEFORE`, `STRAFTER`, `SUBSTR`, `REPLACE`, `ENCODE_FOR_URI`, `LANGMATCHES`,
-`SAMETERM`, `ISNUMERIC`, `ABS`, `CEIL`, `FLOOR`, `ROUND`, `MD5`, `SHA1`, `SHA256`, `SHA384`, `SHA512`, `YEAR`, `MONTH`, `DAY`, `HOURS`, `MINUTES`, `SECONDS`, `TIMEZONE`, `TZ`, `NOW`, `RAND`, `UUID`, `STRUUID`, `IRI` and `URI`, with zero-argument `CONCAT()`/`COALESCE()` accepted; inline data `VALUES ?v { ... }`
+`SAMETERM`, `ISNUMERIC`, `ABS`, `CEIL`, `FLOOR`, `ROUND`, `MD5`, `SHA1`, `SHA256`, `SHA384`, `SHA512`, `YEAR`, `MONTH`, `DAY`, `HOURS`, `MINUTES`, `SECONDS`, `TIMEZONE`, `TZ`, `NOW`, `RAND`, `UUID`, `STRUUID`, `IRI`, `URI` and `BNODE`, plus the XSD cast functions `xsd:boolean`, `xsd:integer`, `xsd:decimal`, `xsd:double`, `xsd:float` and `xsd:string`, with zero-argument `CONCAT()`/`COALESCE()` accepted; inline data `VALUES ?v { ... }`
 and `VALUES (?a ?b) { (...) ... }` with `UNDEF`, arity checks and empty tables; trailing
 `VALUES` clauses after the solution modifiers; `MINUS` with the SPARQL disjoint-domain rule
 (a solution is removed only when it is compatible with a right solution and shares at least
@@ -361,7 +361,7 @@ projections `(expression AS ?alias)` alongside variable projections; aggregate p
 (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP_CONCAT` with optional `SEPARATOR`, `SAMPLE`,
 each accepting `DISTINCT`, typed value-expression arguments such as `SUM(?age + 1)`, and `COUNT(*)`/`COUNT(DISTINCT *)`), `GROUP BY` over variables or
 expressions (`GROUP BY (expression AS ?alias)`, including trailing `VALUES` variables), and one or more `HAVING` constraints
-evaluated over the group binding and aggregate values; single-, double- and triple-quoted strings with `\\b`/`\\t`/`\\n`/`\\r`/`\\f`/`\\"`/`\\'`/`\\\\` and `\\uXXXX`/`\\UXXXXXXXX` escapes; blank-node labels, `[...]` property lists and `(...)` RDF collections in query patterns; `GRAPH [SILENT]` patterns and `FROM`/`FROM NAMED` dataset clauses that parse and are refused by name with `E_SEMANTIC_UNSUPPORTED` (`NAMED_GRAPH`/`DATASET_CLAUSE`); extension-function calls parse and are refused with `EXTENSION_FUNCTION`; aggregate expressions in projections, `HAVING` and
+evaluated over the group binding and aggregate values; single-, double- and triple-quoted strings with `\\b`/`\\t`/`\\n`/`\\r`/`\\f`/`\\"`/`\\'`/`\\\\` and `\\uXXXX`/`\\UXXXXXXXX` escapes; blank-node labels, `[...]` property lists and `(...)` RDF collections in query patterns, `CONSTRUCT` templates and N-Triples/Turtle/TriG data (blank nodes compare by label and serialize as `{"bnode":"label"}` rows); `GRAPH <iri>` and `GRAPH ?g` evaluate over named graphs persisted by TriG `ONTOLOGY_LOAD`, and `FROM`/`FROM NAMED` select default and named graph data from the same dataset (a missing fixed graph yields an empty solution set); non-cast extension-function calls parse and are refused with `EXTENSION_FUNCTION`; aggregate expressions in projections, `HAVING` and
 `ORDER BY`, where integer and decimal `SUM`/`AVG` use scaled BigInt arithmetic and only fall
 back to binary floating point when a `double` or `float` term is present; forward, inverse
 and negated property paths (`/`, `|`, `+`, `*`, `?`,
@@ -380,7 +380,8 @@ parentheses in `FILTER`); predicate/object lists (`;` and `,`, including repeate
 trailing `;`); language-tagged literals matched by `@lang`; `ASK [WHERE] { ... }` with optional trailing `VALUES`
 returning a single boolean row; `CONSTRUCT { template } [WHERE] { ... }` and
 `CONSTRUCT WHERE { ... }` returning a deduplicated RDF graph whose rows are
-`{subject, predicate, object}` term values with template predicate/object lists and
+`{subject, predicate, object}` term values with template predicate/object lists, blank-node
+templates (`_:label`, `[...]`, `(...)` with fresh per-solution labels) and
 `GROUP BY`/`HAVING`/`ORDER BY`/`LIMIT`/`OFFSET`/trailing `VALUES`; and `DESCRIBE <iri> ... | ?var ... | * [WHERE] { ... }`
 returning the concatenated outgoing triples of every described IRI. A `.` may separate any two group elements. Update statements
 are refused with `422 WRITE_STATEMENT_REJECTED`; `SERVICE ?var` variable endpoints with
@@ -2097,17 +2098,20 @@ platform token or `principal:secret`, which binds the bearer secret to that prin
 
 The current single-node build implements the following job kinds durably:
 `CREATE_TABLE`, `CREATE_INDEX`, `DROP_INDEX`, `ANALYTICS_BACKFILL` and `ONTOLOGY_LOAD`.
-`ONTOLOGY_LOAD` accepts `ruleSetId`, optional `shapeId`, `encodingTag: "nt"` or `"ttl"`
-and non-empty `content`; `nt` parses N-Triples and `ttl` parses Turtle 1.1 (IRIs, prefixed
-names with full local escapes and percent encoding, string escapes, language tags, typed,
-numeric and boolean literals, `@prefix`/`@base` and case-insensitive `PREFIX`/`BASE`
-directives, predicate and object lists, comments), while Turtle blank nodes and collections
-are refused by name with `422 E_SEMANTIC_UNSUPPORTED` (`feature: RDF_BLANK_NODE` or
-`RDF_COLLECTION`) because the ontology model stores IRI terms only;
-it validates and parses the document, stores an immutable ontology record with a monotonic
-`closureEpoch`, a deterministic `sha256:` content digest and the normalized triple list via a
-WAL mutation that is replayed on restart, and returns `ruleSetId`, `shapeId`, `closureEpoch`,
-`digest` and `tripleCount` in the job result. Ontology graphs are tenant-scoped: a query on
+`ONTOLOGY_LOAD` accepts `ruleSetId`, optional `shapeId`, `encodingTag: "nt"`, `"ttl"` or
+`"trig"` and non-empty `content`; `nt` parses N-Triples (including blank-node subjects and
+objects), `ttl` parses Turtle 1.1 (IRIs, prefixed names with full local escapes and percent
+encoding, string escapes, language tags, typed, numeric and boolean literals, `@prefix`/`@base`
+and case-insensitive `PREFIX`/`BASE` directives, predicate and object lists, comments,
+`_:label` blank nodes, `[...]` property lists and `(...)` RDF collections), and `trig` parses
+TriG datasets whose default-graph triples are stored as the rule set and whose named graphs
+are persisted alongside it (`namedGraphs` on the immutable ontology record). It validates and
+parses the document, stores an immutable ontology record with a monotonic `closureEpoch`, a
+deterministic `sha256:` content digest and the normalized triple list via a WAL mutation that
+is replayed on restart, and returns `ruleSetId`, `shapeId`, `closureEpoch`, `digest`,
+`tripleCount` (default plus named graph triples) and, when named graphs are present,
+`namedGraphCount` in the job result. Named graphs are merged per tenant (or taken from the
+selected `ruleSetId`) for SPARQL `GRAPH` and `FROM [NAMED]` evaluation. Ontology graphs are tenant-scoped: a query on
 `ruleSetId` that does not exist returns `404 E_NOT_FOUND`, while a query without `ruleSetId`
 merges all rule sets of the caller's tenant. All other kinds in the public vocabulary
 (`ARCHIVE_UNIT`, `COMPACT`, `RESHARD`, `PURGE`,

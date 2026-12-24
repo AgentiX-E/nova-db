@@ -354,8 +354,8 @@ The SQL subset accepts `SELECT *`, column lists, `COUNT(*)`, a conjunction of
 `field op literal` predicates bound with `$name` parameters, and `LIMIT`. Cypher accepts
 `MATCH (n) [WHERE ...] RETURN n|* [LIMIT k]`. Both return the full watermarked response
 (rows, nextCursor, operators, algebraCoverage, snapshot, verdict, boundary). Load an ontology
-graph as a durable job (`encodingTag: "nt"` for N-Triples or `"ttl"` for Turtle 1.1; blank
-nodes and RDF collections are refused by name) and query it with the local SPARQL SELECT
+graph as a durable job (`encodingTag: "nt"` for N-Triples, `"ttl"` for Turtle 1.1 with
+blank nodes and RDF collections, or `"trig"` for TriG named graph datasets) and query it with the local SPARQL SELECT
 algebra, or run local vector `nearest` search over an item field:
 
 ```bash

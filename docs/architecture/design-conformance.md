@@ -3735,6 +3735,63 @@ document faces over committed ontology records, with an `ontology` startup block
   result comparison limits remain outside the pinned gate's passing profile; every skipped
   case is listed by reason.
 
+## D-N6n corrections (named graph datasets, TriG, blank-node data model and XSD casts)
+
+- **Objective.** Close the highest-value gaps left by D-N6m without leaving the pinned W3C gate:
+  persistent named graph datasets with real `FROM`/`FROM NAMED`/`GRAPH` evaluation, TriG
+  loading, an RDF blank-node data model across parsing, persistence, reasoning and query
+  results, XSD cast functions, `BNODE`, and blank-node/collection `CONSTRUCT` templates.
+- **Data model and storage.** `RdfBnode` joins `RdfTerm` and `RdfSubject`; `serializeTerm`
+  emits `_:label`, `termToJson` emits `{"bnode":"label"}`, `termEquals` compares labels and
+  `parseStoredTriples` accepts node subjects while rejecting literal subjects. Ontology
+  records gain optional `namedGraphs: { iri, triples }[]` (`OntologyNamedGraph` in
+  `@agentix-e/novadb-specs`); `ontologyDatasetDigest` hashes default and named graphs
+  canonically, `parseStoredNamedGraphs` validates replay and `ONTOLOGY_LOAD` adds
+  `encodingTag: "trig"` (persisted through WAL, replayed on restart, tenant-merged or scoped
+  by `ruleSetId`, with `tripleCount` counting the whole dataset and `namedGraphCount` when
+  named graphs exist). `QueryEnvironment` exposes `namedGraphsOf` so the HTTP query path
+  passes persisted named graphs into the evaluator.
+- **Turtle, TriG and parsing.** Turtle 1.1 parses `_:label`, `[...]` property lists and
+  `(...)` collections expanded through `rdf:first`/`rdf:rest`/`rdf:nil`, assigning
+  collision-free deterministic anonymous labels and supporting relative document bases.
+  `parseTrig(content, baseIri)` returns `{ defaultGraph, namedGraphs }` for `GRAPH <iri>`,
+  prefixed/blank graph labels, bare blocks and default-graph triples, tolerating omitted
+  statement dots before `}` and reopening existing named graphs.
+- **SPARQL evaluation.** `resolveDataset` implements `FROM` (merged default graph) and
+  `FROM NAMED` (named-only selection) over provided named graphs; `GRAPH <iri>` yields empty
+  solutions for a missing graph, `GRAPH ?g` iterates dataset graph names and handles already
+  bound variables; all query forms (`SELECT`/`ASK`/`CONSTRUCT`/`DESCRIBE`) share the dataset
+  resolution. `xsd:boolean|integer|decimal|double|float|string` casts implement XPath lexical
+  rules with whitespace collapse and `INF`/`-INF`/`NaN`; non-cast extension functions remain
+  refused with `EXTENSION_FUNCTION`. `BNODE()` allocates fresh `qN` labels, `BNODE(str)` is
+  scoped per solution, and `CONSTRUCT` templates instantiate `_:label`/`[...]`/`(...)` with
+  fresh per-solution `cN` labels and RDF list expansion.
+- **Harness.** The pinned script loads `.trig` through `parseTrig`, loads `qt:graphData`
+  into named graphs keyed by the declared reference IRI, compares blank-node result rows by
+  bijection isomorphism, parses DAWG `rs:ResultSet` Turtle results and passes each row's
+  base IRI to Turtle/N-Triples parsing.
+- **Readings.** Positive syntax 68/68, negative syntax 41/41, query evaluation 234/234 with
+  zero mismatches (was 201/201 with 114 unsupported). 81 query-evaluation cases remain
+  classified unsupported by named reason: 70 entailment-regime, 6 SERVICE allowlist,
+  1 variable SERVICE endpoint, 3 TSV result format and 1 RDF/XML data format.
+- **Tests and gate evidence.** `turtle.test.ts` now has 11 tests (Turtle blank-node/collection/
+  relative-base parsing, TriG datasets and malformed blocks, and an HTTP `ONTOLOGY_LOAD`
+  `trig` test covering `GRAPH <iri>`, `GRAPH ?g`, `FROM`, `FROM NAMED`, tenant merge and
+  restart replay); `sparql-conformance.test.ts` covers named graph datasets, XSD cast matrix,
+  `BNODE`, blank-node matching and `CONSTRUCT` templates; `sparql-vector.test.ts` covers
+  ontology dataset digests and stored named graph validation. Local `pnpm run verify`: 933
+  real tests (932 pass, one `psql` skip, 0 fail), 139/139 source files at or above 95 percent
+  in all four dimensions (111 at 100 percent in all four), `sparql.ts` 99.3/99.3/100/96.6,
+  `turtle.ts` 100/100/100/98.05, `ontology.ts` 99.56/99.56/100/98.42, `engine.ts`
+  99.94/99.94/100/98.7, `reasoning.ts` 100/100/100/99.49, `rdf-index.ts` 100/100/100/96.42;
+  lint clean across 306 modules, layout gate 11 documented packages with 0 deviations.
+  `pnpm run verify:sparql` prints the 68/41/234 readback with 81 named unsupported cases.
+- **Honest remaining.** Configured `SERVICE` federation beyond the allowlist, variable
+  `SERVICE` endpoints, the harness's TSV result format and RDF/XML data fixtures, and
+  entailment-regime manifests remain outside the passing profile; `GRAPH SILENT` parses but
+  is not distinguishable from strict empty-graph semantics; `listOntologies` does not yet
+  project named graph summaries to API clients even though records persist them.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

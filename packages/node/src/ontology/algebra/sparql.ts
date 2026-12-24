@@ -11,6 +11,7 @@ import {
   serializeTerm,
   termEquals,
   termToJson,
+  type RdfBnode,
   type RdfIri,
   type RdfLiteral,
   type RdfTerm,
@@ -119,6 +120,7 @@ const BUILTIN_ARITY: ReadonlyMap<string, readonly [number, number]> = new Map([
   ['STRUUID', [0, 0]],
   ['IRI', [1, 1]],
   ['URI', [1, 1]],
+  ['BNODE', [0, 1]],
 ]);
 const COMPARE_OPERATORS: ReadonlySet<string> = new Set(['=', '!=', '<', '<=', '>', '>=']);
 
@@ -137,7 +139,7 @@ interface VarTerm {
   readonly name: string;
 }
 
-type SubjectTerm = VarTerm | RdfIri;
+type SubjectTerm = VarTerm | RdfIri | RdfBnode;
 type ObjectTerm = VarTerm | RdfTerm;
 type ExprTerm =
   | { readonly kind: 'var'; readonly name: string }
@@ -212,7 +214,8 @@ type BuiltinName =
   | 'UUID'
   | 'STRUUID'
   | 'IRI'
-  | 'URI';
+  | 'URI'
+  | 'BNODE';
 
 type AggregateFn = 'COUNT' | 'SUM' | 'AVG' | 'MIN' | 'MAX' | 'GROUP_CONCAT' | 'SAMPLE';
 
@@ -402,13 +405,13 @@ interface PathEdge {
 
 interface IncomingEdge {
   readonly predicate: string;
-  readonly subject: RdfIri;
+  readonly subject: RdfTerm;
 }
 
 interface GraphIndex {
   readonly triples: readonly RdfTriple[];
   readonly byPredicate: ReadonlyMap<string, readonly RdfTriple[]>;
-  readonly subjects: readonly RdfIri[];
+  readonly subjects: readonly RdfTerm[];
   readonly nodes: readonly RdfTerm[];
   readonly outgoing: ReadonlyMap<string, readonly PathEdge[]>;
   readonly incoming: ReadonlyMap<string, readonly IncomingEdge[]>;
@@ -435,6 +438,7 @@ type Binding = Map<string, RdfTerm>;
 
 interface EvalContext {
   readonly graph: GraphIndex;
+  readonly namedGraphs: ReadonlyMap<string, GraphIndex>;
   readonly baseIri: string | null;
   now: string | null;
   readonly maxPathSteps: number;
@@ -445,12 +449,15 @@ interface EvalContext {
   readonly anchors: QueryAnchor[];
   readonly federatedVariables: Set<string>;
   readonly aggregateMembers?: readonly Binding[];
+  bnodeCounter: number;
+  readonly bnodeScopes: WeakMap<Binding, Map<string, RdfBnode>>;
 }
 
-/** Options controlling property-path evaluation budgets and frozen remote slices. */
+/** Options controlling property-path evaluation budgets, named graphs and frozen remote slices. */
 export interface SparqlOptions {
   readonly maxPathSteps: number;
   readonly remote?: ReadonlyMap<string, SparqlRemoteSlice>;
+  readonly namedGraphs?: ReadonlyMap<string, readonly RdfTriple[]>;
 }
 
 /** Evaluation result: projected rows plus the operators actually exercised. */
@@ -465,13 +472,33 @@ function sparqlParseError(expected: string, got: string): never {
   throw new NovaError('SPARQL_PARSE_ERROR', `expected ${expected} but found ${got}`, { expected, got });
 }
 
-function assertNoDataset(dataset: readonly DatasetClause[]): void {
-  if (dataset.length === 0) return;
-  throw new NovaError(
-    'E_SEMANTIC_UNSUPPORTED',
-    'FROM and FROM NAMED dataset clauses require named graph storage that is not available',
-    { feature: 'DATASET_CLAUSE', clauses: dataset.length },
-  );
+function resolveDataset(
+  clauses: readonly DatasetClause[],
+  defaultTriples: readonly RdfTriple[],
+  providedNamed: ReadonlyMap<string, readonly RdfTriple[]> | undefined,
+): { readonly defaultGraph: GraphIndex; readonly namedGraphs: Map<string, GraphIndex> } {
+  const named = new Map<string, GraphIndex>();
+  if (clauses.length === 0) {
+    if (providedNamed !== undefined) {
+      for (const [iri, triples] of providedNamed) named.set(iri, buildGraph(triples));
+    }
+    return { defaultGraph: buildGraph(defaultTriples), namedGraphs: named };
+  }
+  const defaultParts: RdfTriple[] = [];
+  const fromNamed = new Set<string>();
+  for (const clause of clauses) {
+    if (clause.named) {
+      fromNamed.add(clause.iri);
+      continue;
+    }
+    const graph = providedNamed?.get(clause.iri);
+    if (graph !== undefined) defaultParts.push(...graph);
+  }
+  for (const iri of fromNamed) {
+    const graph = providedNamed?.get(iri);
+    if (graph !== undefined) named.set(iri, buildGraph(graph));
+  }
+  return { defaultGraph: buildGraph(defaultParts), namedGraphs: named };
 }
 
 function readString(text: string, start: number): { value: string; next: number } {
@@ -1886,6 +1913,94 @@ function parseTemplatePredicate(state: ParserState): PathIri | PathVar {
   return sparqlParseError('template predicate', tokenLabel(token));
 }
 
+function freshTemplateBnode(state: ParserState): RdfBnode {
+  state.blankCounter += 1;
+  return { kind: 'bnode', label: `\u0000t${state.blankCounter}` };
+}
+
+function parseTemplateSubjectTerm(state: ParserState, triples: TemplateTriple[]): SubjectTerm {
+  const token = current(state);
+  if (token.kind === 'blank') {
+    advance(state);
+    return { kind: 'bnode', label: token.value };
+  }
+  if (isPunct(token, '[')) return parseTemplatePropertyList(state, triples);
+  if (isPunct(token, '(')) return parseTemplateCollection(state, triples);
+  return parseSubjectTerm(state);
+}
+
+function parseTemplateObjectTerm(state: ParserState, triples: TemplateTriple[]): ObjectTerm {
+  const token = current(state);
+  if (token.kind === 'blank') {
+    advance(state);
+    return { kind: 'bnode', label: token.value };
+  }
+  if (isPunct(token, '[')) return parseTemplatePropertyList(state, triples);
+  if (isPunct(token, '(')) return parseTemplateCollection(state, triples);
+  return parseObjectTerm(state);
+}
+
+function parseTemplatePropertyList(state: ParserState, triples: TemplateTriple[]): RdfBnode {
+  expectPunct(state, '[');
+  const node = freshTemplateBnode(state);
+  if (isPunct(current(state), ']')) {
+    advance(state);
+    return node;
+  }
+  parseTemplatePredicateObjectList(state, node, triples);
+  expectPunct(state, ']');
+  return node;
+}
+
+function parseTemplateCollection(state: ParserState, triples: TemplateTriple[]): RdfIri | RdfBnode {
+  expectPunct(state, '(');
+  const items: ObjectTerm[] = [];
+  while (!isPunct(current(state), ')')) {
+    if (current(state).kind === 'eof') sparqlParseError("')'", 'end of query');
+    items.push(parseTemplateObjectTerm(state, triples));
+  }
+  advance(state);
+  if (items.length === 0) return { kind: 'iri', iri: RDF_NIL_IRI };
+  const head = freshTemplateBnode(state);
+  let previous = head;
+  for (let index = 0; index < items.length; index += 1) {
+    triples.push({
+      subject: previous,
+      predicate: { kind: 'iri', iri: RDF_FIRST_IRI },
+      object: items[index]!,
+    });
+    const next: RdfIri | RdfBnode =
+      index === items.length - 1 ? { kind: 'iri', iri: RDF_NIL_IRI } : freshTemplateBnode(state);
+    triples.push({ subject: previous, predicate: { kind: 'iri', iri: RDF_REST_IRI }, object: next });
+    if (next.kind === 'bnode') previous = next;
+  }
+  return head;
+}
+
+function parseTemplatePredicateObjectList(
+  state: ParserState,
+  subject: SubjectTerm,
+  triples: TemplateTriple[],
+): void {
+  for (;;) {
+    const predicate = parseTemplatePredicate(state);
+    for (;;) {
+      triples.push({ subject, predicate, object: parseTemplateObjectTerm(state, triples) });
+      if (!isPunct(current(state), ',')) break;
+      advance(state);
+    }
+    if (!isPunct(current(state), ';')) return;
+    while (isPunct(current(state), ';')) advance(state);
+    if (
+      isPunct(current(state), '.') ||
+      isPunct(current(state), '}') ||
+      isPunct(current(state), ']')
+    ) {
+      return;
+    }
+  }
+}
+
 function parseTemplateBody(state: ParserState): TemplateTriple[] {
   const triples: TemplateTriple[] = [];
   while (!isPunct(current(state), '}')) {
@@ -1895,23 +2010,13 @@ function parseTemplateBody(state: ParserState): TemplateTriple[] {
       advance(state);
       continue;
     }
-    const subject = parseSubjectTerm(state);
-    const predicate = parseTemplatePredicate(state);
-    const object = parseObjectTerm(state);
-    triples.push({ subject, predicate, object });
-    for (;;) {
-      if (isPunct(current(state), ',')) {
-        advance(state);
-        triples.push({ subject, predicate, object: parseObjectTerm(state) });
-        continue;
-      }
-      if (!isPunct(current(state), ';')) break;
-      advance(state);
-      if (isPunct(current(state), ';')) continue;
-      if (isPunct(current(state), '.') || isPunct(current(state), '}')) break;
-      const nextPredicate = parseTemplatePredicate(state);
-      triples.push({ subject, predicate: nextPredicate, object: parseObjectTerm(state) });
+    const standalone = isPunct(current(state), '[') || isPunct(current(state), '(');
+    const subject = parseTemplateSubjectTerm(state, triples);
+    if (standalone && (isPunct(current(state), '.') || isPunct(current(state), '}'))) {
+      if (isPunct(current(state), '.')) advance(state);
+      continue;
     }
+    parseTemplatePredicateObjectList(state, subject, triples);
     if (isPunct(current(state), '.')) advance(state);
   }
   if (triples.length === 0) sparqlParseError('template triple', '}');
@@ -2321,7 +2426,7 @@ function buildGraph(input: readonly RdfTriple[]): GraphIndex {
   const byPredicate = new Map<string, RdfTriple[]>();
   const outgoing = new Map<string, PathEdge[]>();
   const incoming = new Map<string, IncomingEdge[]>();
-  const subjectMap = new Map<string, RdfIri>();
+  const subjectMap = new Map<string, RdfTerm>();
   for (const triple of triples) {
     const bucket = byPredicate.get(triple.predicate);
     if (bucket === undefined) byPredicate.set(triple.predicate, [triple]);
@@ -2500,7 +2605,9 @@ function bindTerm(pattern: SubjectTerm | ObjectTerm, value: RdfTerm, binding: Bi
     next.set(pattern.name, value);
     return next;
   }
-  if (pattern.kind === 'literal') return termEquals(pattern, value) ? binding : null;
+  if (pattern.kind === 'literal' || pattern.kind === 'bnode') {
+    return termEquals(pattern, value) ? binding : null;
+  }
   return pattern.iri === (value.kind === 'iri' ? value.iri : null) ? binding : null;
 }
 
@@ -2719,6 +2826,7 @@ function evalValue(expr: ValueExpr, binding: Binding, ctx: EvalContext): RdfTerm
     case 'regex': {
       const term = evalValue(expr.expr, binding, ctx);
       if (term === undefined) return undefined;
+      if (term.kind === 'bnode') return undefined;
       const lexical = term.kind === 'iri' ? term.iri : term.value;
       return booleanLiteral(new RegExp(expr.pattern, expr.flags).test(lexical));
     }
@@ -2738,7 +2846,7 @@ function evalValue(expr: ValueExpr, binding: Binding, ctx: EvalContext): RdfTerm
     }
     case 'str': {
       const term = evalValue(expr.expr, binding, ctx);
-      if (term === undefined) return undefined;
+      if (term === undefined || term.kind === 'bnode') return undefined;
       return { kind: 'literal', value: term.kind === 'iri' ? term.iri : term.value, datatype: null, language: null };
     }
     case 'lang': {
@@ -2819,18 +2927,182 @@ function evalValue(expr: ValueExpr, binding: Binding, ctx: EvalContext): RdfTerm
       return booleanLiteral(term.kind === 'literal');
     }
     case 'builtin': {
+      if (expr.name === 'BNODE') {
+        if (expr.args.length === 0) {
+          ctx.bnodeCounter += 1;
+          return { kind: 'bnode', label: `q${ctx.bnodeCounter}` };
+        }
+        const arg = evalValue(expr.args[0]!, binding, ctx);
+        if (arg === undefined || !isSimpleStringLiteral(arg)) return undefined;
+        let scope = ctx.bnodeScopes.get(binding);
+        if (scope === undefined) {
+          scope = new Map<string, RdfBnode>();
+          ctx.bnodeScopes.set(binding, scope);
+        }
+        let node = scope.get(arg.value);
+        if (node === undefined) {
+          ctx.bnodeCounter += 1;
+          node = { kind: 'bnode', label: `q${ctx.bnodeCounter}` };
+          scope.set(arg.value, node);
+        }
+        return node;
+      }
       const args: (RdfTerm | undefined)[] = expr.args.map((arg) => evalValue(arg, binding, ctx));
       if (args.some((arg) => arg === undefined)) return undefined;
       return evaluateBuiltin(expr.name, args as RdfTerm[], ctx);
     }
-    case 'call':
-      throw new NovaError('E_SEMANTIC_UNSUPPORTED', `extension function ${expr.iri} is not supported`, {
-        feature: 'EXTENSION_FUNCTION',
-        function: expr.iri,
-      });
+    case 'call': {
+      const cast = castFunction(expr.iri);
+      if (cast === null) {
+        throw new NovaError('E_SEMANTIC_UNSUPPORTED', `extension function ${expr.iri} is not supported`, {
+          feature: 'EXTENSION_FUNCTION',
+          function: expr.iri,
+        });
+      }
+      const args: (RdfTerm | undefined)[] = expr.args.map((arg) => evalValue(arg, binding, ctx));
+      if (args.length !== 1 || args[0] === undefined) return undefined;
+      return evaluateCast(cast, args[0]);
+    }
     case 'agg':
       return aggregateValue(expr, ctx.aggregateMembers ?? [], ctx);
   }
+}
+
+function termLexical(term: RdfTerm): string {
+  if (term.kind === 'iri') return term.iri;
+  if (term.kind === 'bnode') return serializeTerm(term);
+  return term.value;
+}
+
+const XSD_CASTS: ReadonlySet<string> = new Set([
+  'boolean',
+  'integer',
+  'decimal',
+  'double',
+  'float',
+  'string',
+]);
+
+function castFunction(iri: string): string | null {
+  if (!iri.startsWith(XSD_NAMESPACE)) return null;
+  const local = iri.slice(XSD_NAMESPACE.length);
+  return XSD_CASTS.has(local) ? local : null;
+}
+
+const XSD_INTEGER_LEXICAL = /^[+-]?[0-9]+$/;
+const XSD_DECIMAL_LEXICAL = /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$/;
+const XSD_DOUBLE_LEXICAL = /^(?:[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|[+-]?INF|NaN)$/;
+const NUMERIC_CAST_IRIS: ReadonlySet<string> = new Set([
+  `${XSD_NAMESPACE}integer`,
+  `${XSD_NAMESPACE}decimal`,
+  `${XSD_NAMESPACE}double`,
+  `${XSD_NAMESPACE}float`,
+]);
+
+function canonicalDouble(value: number): string {
+  if (Number.isNaN(value)) return 'NaN';
+  if (value === Number.POSITIVE_INFINITY) return 'INF';
+  if (value === Number.NEGATIVE_INFINITY) return '-INF';
+  if (value === 0) return '0.0E0';
+  const [mantissa, exponent] = value.toExponential().split('e') as [string, string];
+  const normalized = mantissa.includes('.') ? mantissa : `${mantissa}.0`;
+  return `${normalized}E${Number(exponent)}`;
+}
+
+function canonicalDecimal(value: number): string {
+  if (Number.isInteger(value)) return `${value}.0`;
+  return String(value);
+}
+
+function castFromString(raw: string, target: string): number | null {
+  const lexical = raw.trim();
+  switch (target) {
+    case 'integer':
+      return XSD_INTEGER_LEXICAL.test(lexical) ? Number(lexical) : null;
+    case 'decimal':
+      return XSD_DECIMAL_LEXICAL.test(lexical) ? Number(lexical) : null;
+    default:
+      if (!XSD_DOUBLE_LEXICAL.test(lexical)) return null;
+      if (lexical === 'INF' || lexical === '+INF') return Number.POSITIVE_INFINITY;
+      if (lexical === '-INF') return Number.NEGATIVE_INFINITY;
+      if (lexical === 'NaN') return Number.NaN;
+      return Number(lexical);
+  }
+}
+
+function evaluateCast(target: string, term: RdfTerm): RdfTerm | undefined {
+  const literalCast = (value: string, datatype: string | null): RdfTerm => ({
+    kind: 'literal',
+    value,
+    datatype,
+    language: null,
+  });
+  if (target === 'string') {
+    if (term.kind === 'iri') return literalCast(term.iri, null);
+    if (term.kind === 'bnode') return undefined;
+    if (term.datatype === `${XSD_NAMESPACE}boolean`) {
+      const truthy = term.value === 'true' || term.value === '1';
+      return literalCast(truthy ? 'true' : 'false', null);
+    }
+    if (term.datatype !== null && NUMERIC_CAST_IRIS.has(term.datatype)) {
+      const numeric = Number(term.value);
+      if (!Number.isFinite(numeric)) return literalCast(term.value, null);
+      return literalCast(String(numeric), null);
+    }
+    return literalCast(term.value, null);
+  }
+  if (term.kind !== 'literal' || term.language !== null) return undefined;
+  if (term.datatype === `${XSD_NAMESPACE}boolean`) {
+    const truthy = term.value === 'true' || term.value === '1';
+    if (target === 'boolean') return booleanLiteral(truthy);
+    const numeric = truthy ? 1 : 0;
+    if (target === 'integer') return literalCast(String(numeric), `${XSD_NAMESPACE}integer`);
+    if (target === 'decimal') return literalCast(canonicalDecimal(numeric), `${XSD_NAMESPACE}decimal`);
+    return literalCast(canonicalDouble(numeric), `${XSD_NAMESPACE}${target}`);
+  }
+  if (term.datatype === null || term.datatype === XSD_STRING_IRI) {
+    if (target === 'boolean') {
+      const lexical = term.value.trim();
+      if (lexical === 'true' || lexical === '1') return booleanLiteral(true);
+      if (lexical === 'false' || lexical === '0') return booleanLiteral(false);
+      return undefined;
+    }
+    const parsed = castFromString(term.value, target);
+    if (parsed === null) return undefined;
+    if (target === 'integer') return literalCast(String(parsed), `${XSD_NAMESPACE}integer`);
+    if (target === 'decimal') return literalCast(canonicalDecimal(parsed), `${XSD_NAMESPACE}decimal`);
+    return literalCast(canonicalDouble(parsed), `${XSD_NAMESPACE}${target}`);
+  }
+  if (term.datatype === null || !NUMERIC_CAST_IRIS.has(term.datatype)) return undefined;
+  const lexical = term.value.trim();
+  const numeric =
+    lexical === 'INF' || lexical === '+INF'
+      ? Number.POSITIVE_INFINITY
+      : lexical === '-INF'
+        ? Number.NEGATIVE_INFINITY
+        : lexical === 'NaN'
+          ? Number.NaN
+          : Number(lexical);
+  if (Number.isNaN(numeric) && lexical !== 'NaN') return undefined;
+  if (target === 'boolean') return booleanLiteral(numeric !== 0 && !Number.isNaN(numeric));
+  if (target === 'integer') {
+    if (!Number.isFinite(numeric)) return undefined;
+    const truncated = Math.trunc(numeric);
+    return literalCast(String(truncated === 0 ? 0 : truncated), `${XSD_NAMESPACE}integer`);
+  }
+  if (target === 'decimal') {
+    if (!Number.isFinite(numeric)) return undefined;
+    return literalCast(canonicalDecimal(numeric), `${XSD_NAMESPACE}decimal`);
+  }
+  return literalCast(canonicalDouble(numeric), `${XSD_NAMESPACE}${target}`);
+}
+
+function isSimpleStringLiteral(term: RdfTerm): term is RdfLiteral {
+  return (
+    term.kind === 'literal' &&
+    term.language === null &&
+    (term.datatype === null || term.datatype === XSD_STRING_IRI)
+  );
 }
 
 function simpleString(term: RdfTerm): string | null {
@@ -3045,6 +3317,7 @@ function evaluateBuiltin(name: BuiltinName, args: readonly RdfTerm[], ctx: EvalC
     case 'IRI':
     case 'URI': {
       if (first.kind === 'iri') return first;
+      if (first.kind !== 'literal') return undefined;
       if (first.language !== null) return undefined;
       if (first.datatype !== null && first.datatype !== XSD_STRING_IRI) return undefined;
       return { kind: 'iri', iri: resolveIri(first.value, ctx.baseIri) };
@@ -3215,10 +3488,36 @@ function evaluateGroup(group: PatternGroup, initial: readonly Binding[], ctx: Ev
         solutions = joinSolutionSets(solutions, slice.bindings);
         break;
       }
-      case 'graph':
-        throw new NovaError('E_SEMANTIC_UNSUPPORTED', 'GRAPH named graph patterns are not supported on the flat ontology graph', {
-          feature: 'NAMED_GRAPH',
-        });
+      case 'graph': {
+        if (element.name.kind === 'iri') {
+          const target = ctx.namedGraphs.get(element.name.iri);
+          if (target === undefined) {
+            solutions = [];
+            break;
+          }
+          solutions = evaluateGroup(element.group, solutions, { ...ctx, graph: target });
+          break;
+        }
+        const variable = element.name.name;
+        const combined: Binding[] = [];
+        for (const [iri, target] of ctx.namedGraphs) {
+          const seeded: Binding[] = [];
+          for (const solution of solutions) {
+            const bound = solution.get(variable);
+            if (bound !== undefined) {
+              if (bound.kind === 'iri' && bound.iri === iri) seeded.push(solution);
+              continue;
+            }
+            const extended = new Map(solution);
+            extended.set(variable, { kind: 'iri', iri });
+            seeded.push(extended);
+          }
+          if (seeded.length === 0) continue;
+          combined.push(...evaluateGroup(element.group, seeded, { ...ctx, graph: target }));
+        }
+        solutions = combined;
+        break;
+      }
     }
   }
   if (filters.length > 0) {
@@ -3336,7 +3635,7 @@ function aggregateValue(
   if (call.fn === 'SAMPLE') return terms.length === 0 ? undefined : terms[0];
   if (call.fn === 'GROUP_CONCAT') {
     const separator = call.separator ?? ' ';
-    const joined = terms.map((term) => (term.kind === 'iri' ? term.iri : term.value)).join(separator);
+    const joined = terms.map(termLexical).join(separator);
     return { kind: 'literal', value: joined, datatype: XSD_STRING_IRI, language: null };
   }
   if (call.fn === 'MIN' || call.fn === 'MAX') {
@@ -3508,12 +3807,12 @@ function compareLiteralOrder(left: RdfLiteral, right: RdfLiteral): number {
 function compareOrderTerms(left: RdfTerm | undefined, right: RdfTerm | undefined): number {
   if (left === undefined) return right === undefined ? 0 : -1;
   if (right === undefined) return 1;
-  if (left.kind === 'iri') {
-    if (right.kind === 'iri') return compareStrings(left.iri, right.iri);
-    return -1;
-  }
-  if (right.kind === 'iri') return 1;
-  return compareLiteralOrder(left, right);
+  const rank = (term: RdfTerm): number => (term.kind === 'bnode' ? 0 : term.kind === 'iri' ? 1 : 2);
+  if (rank(left) !== rank(right)) return rank(left) - rank(right);
+  if (left.kind === 'bnode' && right.kind === 'bnode') return compareStrings(left.label, right.label);
+  if (left.kind === 'iri' && right.kind === 'iri') return compareStrings(left.iri, right.iri);
+  if (left.kind === 'literal' && right.kind === 'literal') return compareLiteralOrder(left, right);
+  return 0;
 }
 
 function orderSolutions(solutions: readonly Binding[], orderBy: readonly OrderCondition[], ctx: EvalContext): Binding[] {
@@ -3619,7 +3918,6 @@ function sliceSolutions(query: SelectQuery, solutions: readonly Binding[]): Bind
 }
 
 function selectSolutions(query: SelectQuery, ctx: EvalContext): Binding[] {
-  assertNoDataset(query.dataset);
   let matched = evaluateGroup(query.group, [new Map()], ctx);
   if (query.trailingValues !== null && !query.aggregate) {
     matched = joinSolutionSets(matched, evaluateValues(query.trailingValues));
@@ -3667,14 +3965,22 @@ function applySolutionModifiers(
   return ordered.slice(start, end);
 }
 
-function constructTermValue(term: ObjectTerm, solution: Binding): RdfTerm | undefined {
+function instantiateTemplateTerm(
+  term: SubjectTerm | ObjectTerm,
+  solution: Binding,
+  nodes: Map<string, RdfBnode>,
+  alloc: () => RdfBnode,
+): RdfTerm | undefined {
   if (term.kind === 'var') return solution.get(term.name);
+  if (term.kind === 'bnode') {
+    let mapped = nodes.get(term.label);
+    if (mapped === undefined) {
+      mapped = alloc();
+      nodes.set(term.label, mapped);
+    }
+    return mapped;
+  }
   return term;
-}
-
-function constructSubjectValue(term: SubjectTerm, solution: Binding): RdfIri | undefined {
-  const value = term.kind === 'var' ? solution.get(term.name) : term;
-  return value !== undefined && value.kind === 'iri' ? value : undefined;
 }
 
 function constructPredicateValue(predicate: PathIri | PathVar, solution: Binding): string | undefined {
@@ -3684,7 +3990,6 @@ function constructPredicateValue(predicate: PathIri | PathVar, solution: Binding
 }
 
 function evaluateConstruct(query: ConstructQuery, ctx: EvalContext): RdfTriple[] {
-  assertNoDataset(query.dataset);
   const matched = evaluateGroup(query.group, [new Map()], ctx);
   let solutions: Binding[];
   if (query.groupBy.length > 0 || query.having.length > 0) {
@@ -3706,12 +4011,19 @@ function evaluateConstruct(query: ConstructQuery, ctx: EvalContext): RdfTriple[]
   }
   solutions = applySolutionModifiers(solutions, query.orderBy, query.limit, query.offset, ctx);
   const triples: RdfTriple[] = [];
+  let counter = 0;
   for (const solution of solutions) {
+    const nodes = new Map<string, RdfBnode>();
+    const alloc = (): RdfBnode => {
+      counter += 1;
+      return { kind: 'bnode', label: `c${counter}` };
+    };
     for (const template of query.template) {
-      const subject = constructSubjectValue(template.subject, solution);
+      const subject = instantiateTemplateTerm(template.subject, solution, nodes, alloc);
       const predicate = constructPredicateValue(template.predicate, solution);
-      const object = constructTermValue(template.object, solution);
+      const object = instantiateTemplateTerm(template.object, solution, nodes, alloc);
       if (subject === undefined || predicate === undefined || object === undefined) continue;
+      if (subject.kind === 'literal') continue;
       triples.push({ subject, predicate, object });
     }
   }
@@ -3746,7 +4058,6 @@ function describeFromBindings(
 }
 
 function evaluateDescribe(query: DescribeQuery, ctx: EvalContext): RdfTriple[] {
-  assertNoDataset(query.dataset);
   let bindings: Binding[];
   if (query.group === null) {
     bindings = applySolutionModifiers([new Map()], query.orderBy, query.limit, query.offset, ctx);
@@ -3779,9 +4090,20 @@ export function evaluateSparql(
   options: SparqlOptions,
 ): SparqlEvaluation {
   const parsed = parseQuery(text);
-  const graph = buildGraph(triples);
+  const dataset = resolveDataset(
+    parsed.parsed.kind === 'ask'
+      ? parsed.parsed.dataset
+      : parsed.parsed.kind === 'construct'
+        ? parsed.parsed.query.dataset
+        : parsed.parsed.kind === 'describe'
+          ? parsed.parsed.query.dataset
+          : parsed.parsed.query.dataset,
+    triples,
+    options.namedGraphs,
+  );
   const ctx: EvalContext = {
-    graph,
+    graph: dataset.defaultGraph,
+    namedGraphs: dataset.namedGraphs,
     baseIri: parsed.baseIri,
     now: null,
     maxPathSteps: options.maxPathSteps,
@@ -3791,9 +4113,10 @@ export function evaluateSparql(
     remote: options.remote,
     anchors: [],
     federatedVariables: new Set(),
+    bnodeCounter: 0,
+    bnodeScopes: new WeakMap(),
   };
   if (parsed.parsed.kind === 'ask') {
-    assertNoDataset(parsed.parsed.dataset);
     const base = evaluateGroup(parsed.parsed.group, [new Map()], ctx);
     const bound = parsed.parsed.trailingValues === null ? base : joinSolutionSets(base, evaluateValues(parsed.parsed.trailingValues));
     const found = bound.length > 0;

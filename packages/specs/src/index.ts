@@ -132,6 +132,7 @@ export type {
   ViewUsage,
 } from './core/control.ts';
 export type {
+  OntologyNamedGraph,
   OntologyRecord,
   OntologyTripleTuple,
 } from './core/ontology.ts';

@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import process from 'node:process';
-import { parseNTriples, parseTurtle, evaluateSparql, collectSparqlServices, termToJson } from '../packages/node/src/ontology/index.ts';
+import { parseNTriples, parseTurtle, parseTrig, evaluateSparql, collectSparqlServices, termToJson } from '../packages/node/src/ontology/index.ts';
 
 const XSD = 'http://www.w3.org/2001/XMLSchema#';
 
@@ -91,7 +91,7 @@ function parseJsonResults(text) {
 
 function normalizeExpectedTerm(term) {
   if (term.type === 'uri') return `<${term.value}>`;
-  if (term.type === 'bnode') return `_:${term.value}`;
+  if (term.type === 'bnode') return { bnode: term.value };
   if (term.datatype === `${XSD}boolean`) return term.value === 'true' || term.value === '1';
   if (term.datatype === `${XSD}integer` || term.datatype === `${XSD}decimal` || term.datatype === `${XSD}double` || term.datatype === `${XSD}float`) {
     const numeric = Number(term.value);
@@ -100,18 +100,92 @@ function normalizeExpectedTerm(term) {
   return term.value;
 }
 
-function rowKey(vars, row) {
-  return JSON.stringify(vars.map((name) => {
-    const value = row[name];
+function actualRowValues(vars, row) {
+  return vars.map((name) => {
+    const key = `?${name}`;
+    if (!Object.hasOwn(row, key)) return null;
+    const value = row[key];
     return value === undefined || value === null ? null : value;
-  }));
+  });
 }
 
-function expectedKey(vars, binding) {
-  return JSON.stringify(vars.map((name) => {
+function expectedRowValues(vars, binding) {
+  return vars.map((name) => {
     const term = binding[name];
     return term === undefined ? null : normalizeExpectedTerm(term);
-  }));
+  });
+}
+
+function isBnodeValue(value) {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    typeof value.bnode === 'string'
+  );
+}
+
+function rowsEquivalent(expectedRows, actualRows) {
+  const plainExpected = [];
+  const plainActual = [];
+  const bnodeExpected = [];
+  const bnodeActual = [];
+  for (const row of expectedRows) {
+    (row.some(isBnodeValue) ? bnodeExpected : plainExpected).push(JSON.stringify(row));
+  }
+  for (const row of actualRows) {
+    (row.some(isBnodeValue) ? bnodeActual : plainActual).push(JSON.stringify(row));
+  }
+  plainExpected.sort();
+  plainActual.sort();
+  if (JSON.stringify(plainExpected) !== JSON.stringify(plainActual)) return false;
+  if (bnodeExpected.length !== bnodeActual.length) return false;
+  const expected = bnodeExpected.map((key) => JSON.parse(key));
+  const actual = bnodeActual.map((key) => JSON.parse(key));
+  const useActual = new Array(actual.length).fill(false);
+  const forward = new Map();
+  const reverse = new Map();
+  const search = (index) => {
+    if (index === expected.length) return true;
+    for (let candidate = 0; candidate < actual.length; candidate += 1) {
+      if (useActual[candidate]) continue;
+      const additions = [];
+      let matched = true;
+      for (let position = 0; position < expected[index].length && matched; position += 1) {
+        const left = expected[index][position];
+        const right = actual[candidate][position];
+        if (isBnodeValue(left)) {
+          if (!isBnodeValue(right)) {
+            matched = false;
+            break;
+          }
+          const bound = forward.get(left.bnode);
+          if (bound !== undefined) {
+            if (bound !== right.bnode) matched = false;
+          } else if (reverse.has(right.bnode)) {
+            matched = false;
+          } else {
+            forward.set(left.bnode, right.bnode);
+            reverse.set(right.bnode, left.bnode);
+            additions.push([left.bnode, right.bnode]);
+          }
+        } else if (JSON.stringify(left) !== JSON.stringify(right)) {
+          matched = false;
+        }
+      }
+      if (matched) {
+        useActual[candidate] = true;
+        if (search(index + 1)) return true;
+        useActual[candidate] = false;
+      }
+      for (const [left, right] of additions) {
+        forward.delete(left);
+        reverse.delete(right);
+      }
+    }
+    return false;
+  };
+  return search(0);
 }
 
 function parseManifest(manifestPath) {
@@ -135,17 +209,82 @@ function inspectEntry(entry) {
     dir: entry.dir,
     query: refs('qt:query')[0] ?? refs('mf:action')[0] ?? null,
     data: refs('qt:data'),
+    graphData: refs('qt:graphData'),
     result: refs('mf:result')[0] ?? null,
-    hasGraphData: /qt:graphData|qt:graph\b|sd:defaultGraph/.test(entry.block),
+    hasGraphData: /qt:graph\b|sd:defaultGraph/.test(entry.block),
   };
 }
 
-function readTermFile(path) {
+function readTermFile(path, baseIri = null) {
   const lower = path.toLowerCase();
   const text = readFileSync(path, 'utf8');
-  if (lower.endsWith('.ttl')) return { triples: parseTurtle(text), reason: null };
+  if (lower.endsWith('.ttl')) return { triples: parseTurtle(text, baseIri), reason: null };
   if (lower.endsWith('.nt')) return { triples: parseNTriples(text), reason: null };
   return { triples: [], reason: `data-format:${path.slice(path.lastIndexOf('.'))}` };
+}
+
+const DAWG_RESULT_NS = 'http://www.w3.org/2001/sw/DataAccess/tests/result-set#';
+
+function rdfTermKey(term) {
+  if (term.kind === 'iri') return `<${term.iri}>`;
+  if (term.kind === 'bnode') return `_:${term.label}`;
+  if (term.language !== null) return `${JSON.stringify(term.value)}@${term.language}`;
+  if (term.datatype !== null) return `${JSON.stringify(term.value)}^^<${term.datatype}>`;
+  return JSON.stringify(term.value);
+}
+
+function describeRdfTerm(term) {
+  if (term.kind === 'iri') return { type: 'uri', value: term.iri };
+  if (term.kind === 'bnode') return { type: 'bnode', value: term.label };
+  return {
+    type: 'literal',
+    value: term.value,
+    ...(term.datatype === null ? {} : { datatype: term.datatype }),
+    ...(term.language === null ? {} : { language: term.language }),
+  };
+}
+
+function parseDawgResults(triples) {
+  const bySubject = new Map();
+  for (const triple of triples) {
+    const key = rdfTermKey(triple.subject);
+    const list = bySubject.get(key);
+    const entry = { predicate: triple.predicate, object: triple.object };
+    if (list === undefined) bySubject.set(key, [entry]);
+    else list.push(entry);
+  }
+  const objectsOf = (subjectKey, predicate) =>
+    (bySubject.get(subjectKey) ?? []).filter((entry) => entry.predicate === predicate).map((entry) => entry.object);
+  let resultSetKey = null;
+  for (const [key, entries] of bySubject) {
+    if (entries.some((entry) => entry.predicate === `${DAWG_RESULT_NS}resultVariable` || entry.predicate === `${DAWG_RESULT_NS}solution` || entry.predicate === `${DAWG_RESULT_NS}boolean`)) {
+      resultSetKey = key;
+      break;
+    }
+  }
+  if (resultSetKey === null) return null;
+  const booleanValues = objectsOf(resultSetKey, `${DAWG_RESULT_NS}boolean`);
+  if (booleanValues.length > 0) {
+    const raw = booleanValues[0];
+    return { boolean: raw.kind === 'literal' && (raw.value === 'true' || raw.value === '1'), vars: [], rows: [] };
+  }
+  const vars = objectsOf(resultSetKey, `${DAWG_RESULT_NS}resultVariable`)
+    .map((term) => (term.kind === 'literal' ? term.value : ''))
+    .filter((name) => name.length > 0);
+  const rows = [];
+  for (const solutionTerm of objectsOf(resultSetKey, `${DAWG_RESULT_NS}solution`)) {
+    const solutionKey = rdfTermKey(solutionTerm);
+    const binding = {};
+    for (const bindingTerm of objectsOf(solutionKey, `${DAWG_RESULT_NS}binding`)) {
+      const bindingKey = rdfTermKey(bindingTerm);
+      const variable = objectsOf(bindingKey, `${DAWG_RESULT_NS}variable`)[0];
+      const value = objectsOf(bindingKey, `${DAWG_RESULT_NS}value`)[0];
+      if (variable === undefined || value === undefined || variable.kind !== 'literal') continue;
+      binding[variable.value] = describeRdfTerm(value);
+    }
+    rows.push(binding);
+  }
+  return { vars, rows };
 }
 
 function classifyError(error) {
@@ -226,22 +365,68 @@ function run(suiteDir) {
       }
       let triples = [];
       let dataReason = null;
-      for (const dataRef of info.data) {
+      const namedGraphs = new Map();
+      const mergeGraph = (iri, graphTriples) => {
+        const existing = namedGraphs.get(iri);
+        namedGraphs.set(iri, existing === undefined ? [...graphTriples] : [...existing, ...graphTriples]);
+      };
+      const loadRef = (dataRef) => {
         const dataPath = join(info.dir, dataRef);
-        if (!existsSync(dataPath)) continue;
+        if (!existsSync(dataPath)) return null;
+        const lower = dataRef.toLowerCase();
+        if (lower.endsWith('.trig')) {
+          const dataset = parseTrig(readFileSync(dataPath, 'utf8'), dataRef);
+          if (dataset.defaultGraph.length > 0) triples.push(...dataset.defaultGraph);
+          for (const [iri, graphTriples] of dataset.namedGraphs) mergeGraph(iri, graphTriples);
+          return null;
+        }
+        const loaded = readTermFile(dataPath, dataRef);
+        if (loaded.reason !== null) return loaded.reason;
+        return loaded.triples;
+      };
+      for (const dataRef of info.data) {
         try {
-          const loaded = readTermFile(dataPath);
-          if (loaded.reason !== null) {
-            dataReason = loaded.reason;
+          const loaded = loadRef(dataRef);
+          if (loaded === null) continue;
+          if (typeof loaded === 'string') {
+            dataReason = loaded;
             break;
           }
-          triples.push(...loaded.triples);
+          triples.push(...loaded);
         } catch (error) {
           if (error && error.code === 'E_SEMANTIC_UNSUPPORTED') {
             dataReason = `data:${error.context?.feature ?? 'unsupported'}`;
             break;
           }
           throw error;
+        }
+      }
+      if (dataReason === null) {
+        for (const dataRef of info.graphData) {
+          try {
+            const dataPath = join(info.dir, dataRef);
+            if (!existsSync(dataPath)) continue;
+            if (dataRef.toLowerCase().endsWith('.trig')) {
+              const loaded = loadRef(dataRef);
+              if (typeof loaded === 'string') {
+                dataReason = loaded;
+                break;
+              }
+            } else {
+              const loaded = readTermFile(dataPath, dataRef);
+              if (loaded.reason !== null) {
+                dataReason = loaded.reason;
+                break;
+              }
+              mergeGraph(dataRef, loaded.triples);
+            }
+          } catch (error) {
+            if (error && error.code === 'E_SEMANTIC_UNSUPPORTED') {
+              dataReason = `data:${error.context?.feature ?? 'unsupported'}`;
+              break;
+            }
+            throw error;
+          }
         }
       }
       if (dataReason !== null) {
@@ -262,30 +447,54 @@ function run(suiteDir) {
           }
           throw error;
         }
-        const actual = evaluateSparql(queryText, triples, { maxPathSteps: 10000 });
-        const actualKeys = actual.rows
-          .map((row) => JSON.stringify([row.subject, row.predicate, row.object]))
-          .sort();
-        const expectedKeys = expectedTriples
-          .map((triple) =>
-            JSON.stringify([termToJson(triple.subject), termToJson({ kind: 'iri', iri: triple.predicate }), termToJson(triple.object)]),
-          )
-          .sort();
-        if (JSON.stringify(actualKeys) === JSON.stringify(expectedKeys)) counts.queryEvaluation.pass += 1;
-        else {
-          counts.queryEvaluation.fail += 1;
-          failures.push(`${relative(root, queryPath)}: triples ${actual.rows.length} vs ${expectedTriples.length}`);
+        try {
+          const dawg = parseDawgResults(expectedTriples);
+          if (dawg !== null) {
+            const actual = evaluateSparql(queryText, triples, { maxPathSteps: 10000, namedGraphs });
+            if (dawg.boolean !== undefined) {
+              if (actual.rows[0]?.boolean === dawg.boolean) counts.queryEvaluation.pass += 1;
+              else {
+                counts.queryEvaluation.fail += 1;
+                failures.push(`${relative(root, queryPath)}: ask mismatch`);
+              }
+              continue;
+            }
+            const actualRows = actual.rows.map((row) => actualRowValues(dawg.vars, row));
+            const expectedRows = dawg.rows.map((binding) => expectedRowValues(dawg.vars, binding));
+            if (rowsEquivalent(expectedRows, actualRows)) counts.queryEvaluation.pass += 1;
+            else {
+              counts.queryEvaluation.fail += 1;
+              failures.push(`${relative(root, queryPath)}: rows ${actualRows.length} vs ${dawg.rows.length}`);
+            }
+            continue;
+          }
+          const actual = evaluateSparql(queryText, triples, { maxPathSteps: 10000, namedGraphs });
+          const actualValues = actual.rows.map((row) => [row.subject ?? null, row.predicate ?? null, row.object ?? null]);
+          const expectedValues = expectedTriples.map((triple) => [
+            termToJson(triple.subject),
+            termToJson({ kind: 'iri', iri: triple.predicate }),
+            termToJson(triple.object),
+          ]);
+          if (rowsEquivalent(expectedValues, actualValues)) counts.queryEvaluation.pass += 1;
+          else {
+            counts.queryEvaluation.fail += 1;
+            failures.push(`${relative(root, queryPath)}: triples ${actual.rows.length} vs ${expectedTriples.length}`);
+          }
+        } catch (error) {
+          const reason = classifyError(error);
+          if (reason === null) {
+            counts.queryEvaluation.fail += 1;
+            failures.push(`${relative(root, queryPath)}: ${error.message}`);
+          } else {
+            counts.queryEvaluation.unsupported += 1;
+            unsupported.push(`${relative(root, queryPath)}: ${reason}`);
+          }
         }
         continue;
       }
       try {
         const expected = resultExt === '.srx' ? parseXmlResults(readFileSync(resultPath, 'utf8')) : parseJsonResults(readFileSync(resultPath, 'utf8'));
-        if (expected.rows.some((binding) => Object.values(binding).some((term) => term.type === 'bnode'))) {
-          counts.queryEvaluation.unsupported += 1;
-          unsupported.push(`${relative(root, queryPath)}: bnode-result`);
-          continue;
-        }
-        const actual = evaluateSparql(queryText, triples, { maxPathSteps: 10000 });
+        const actual = evaluateSparql(queryText, triples, { maxPathSteps: 10000, namedGraphs });
         if (expected.boolean !== undefined) {
           const actualBoolean = actual.rows[0]?.boolean;
           if (actualBoolean === expected.boolean) counts.queryEvaluation.pass += 1;
@@ -295,17 +504,9 @@ function run(suiteDir) {
           }
           continue;
         }
-        const actualRows = actual.rows.map((row) => {
-          const mapped = {};
-          for (const name of expected.vars) {
-            const key = `?${name}`;
-            if (Object.hasOwn(row, key)) mapped[name] = row[key];
-          }
-          return mapped;
-        });
-        const actualKeys = actualRows.map((row) => rowKey(expected.vars, row)).sort();
-        const expectedKeys = expected.rows.map((binding) => expectedKey(expected.vars, binding)).sort();
-        if (JSON.stringify(actualKeys) === JSON.stringify(expectedKeys)) counts.queryEvaluation.pass += 1;
+        const actualRows = actual.rows.map((row) => actualRowValues(expected.vars, row));
+        const expectedRows = expected.rows.map((binding) => expectedRowValues(expected.vars, binding));
+        if (rowsEquivalent(expectedRows, actualRows)) counts.queryEvaluation.pass += 1;
         else {
           counts.queryEvaluation.fail += 1;
           failures.push(`${relative(root, queryPath)}: rows ${actualRows.length} vs ${expected.rows.length}`);

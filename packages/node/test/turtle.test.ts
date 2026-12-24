@@ -7,7 +7,7 @@ import { parseUserConfig } from '../src/config.ts';
 import { NovaError } from '../src/errors.ts';
 import { createNovaServer, type NovaServer } from '../src/http/server.ts';
 import { RDF_TYPE_IRI, XSD_NAMESPACE, serializeTerm } from '../src/ontology/index.ts';
-import { parseTurtle } from '../src/ontology/index.ts';
+import { parseNTriples, parseTrig, parseTurtle } from '../src/ontology/index.ts';
 
 function terms(lines: readonly string[]): string[] {
   return parseTurtle(lines.join('\n')).map(
@@ -60,8 +60,81 @@ test('Turtle directives resolve prefixes, bases and relative IRIs', () => {
   const relative = terms(['<rel> <urn:p> <urn:o> .']);
   assert.deepEqual(relative, ['<rel> <urn:p> <urn:o>']);
 
+  const relativeBase = terms(['@base <rel/> .', '<x> <urn:p> <urn:o> .']);
+  assert.deepEqual(relativeBase, ['<rel/x> <urn:p> <urn:o>']);
+
   const empty = parseTurtle('# only comments\n\n  # trailing\n');
   assert.deepEqual(empty, []);
+});
+
+test('Turtle and TriG parse blank-node records and named graph datasets', () => {
+  const nt = parseNTriples('_:b1 <urn:p> "x" .\n_:b1 <urn:q> _:b1 .');
+  assert.deepEqual(nt, [
+    {
+      subject: { kind: 'bnode', label: 'b1' },
+      predicate: 'urn:p',
+      object: { kind: 'literal', value: 'x', datatype: null, language: null },
+    },
+    {
+      subject: { kind: 'bnode', label: 'b1' },
+      predicate: 'urn:q',
+      object: { kind: 'bnode', label: 'b1' },
+    },
+  ]);
+
+  const dataset = parseTrig(
+    [
+      '@prefix : <urn:x> .',
+      ':g1 { :a :p :o ; :q "lit" }',
+      'GRAPH <urn:g2> { _:b :p ( 1 2 ) . }',
+      '{ :d :p :o . }',
+      'GRAPH :empty { }',
+      'GRAPH <urn:g3> { :c :p :o . }',
+    ].join('\n'),
+    'http://base.example/doc.ttl',
+  );
+  assert.equal(dataset.defaultGraph.length, 1);
+  assert.equal(serializeTerm(dataset.defaultGraph[0]!.subject), '<urn:xd>');
+  assert.equal(dataset.namedGraphs.get('urn:xg1')?.length, 2);
+  assert.equal(dataset.namedGraphs.get('urn:g2')?.length, 5);
+  assert.deepEqual(dataset.namedGraphs.get('urn:xempty'), []);
+  assert.equal(dataset.namedGraphs.get('urn:g3')?.length, 1);
+
+  const reopened = parseTrig(
+    [
+      '@prefix : <urn:x> .',
+      ':g1 { :a :p :o . } .',
+      ':g1 { :b :p :o }',
+      ':d :p :o .',
+      '_:g { :x :p :o . }',
+    ].join('\n'),
+  );
+  assert.equal(reopened.namedGraphs.get('urn:xg1')?.length, 2);
+  assert.equal(reopened.defaultGraph.length, 1);
+  assert.equal(reopened.namedGraphs.get('_:g')?.length, 1);
+
+  const emptyProperty = parseTurtle('@prefix : <urn:x> . :s :p [] .');
+  assert.equal(emptyProperty.length, 1);
+  assert.equal(emptyProperty[0]!.object.kind, 'bnode');
+  const emptySubject = parseTurtle('@prefix : <urn:x> . [] :p :o . :s :p _:b1.');
+  assert.equal(emptySubject.length, 2);
+  assert.ok(emptySubject.some((triple) => triple.subject.kind === 'bnode'));
+  const trailing = emptySubject.find((triple) => triple.object.kind === 'bnode')?.object;
+  assert.ok(trailing !== undefined && trailing.kind === 'bnode' && trailing.label === 'b1');
+});
+
+test('TriG rejects malformed graph blocks with named parse failures', () => {
+  for (const doc of [
+    'GRAPH { :a :p :o }',
+    'GRAPH <urn:g> :a :p :o .',
+    '@prefix : <urn:x> .\n:g { :a :p :o .',
+    '@prefix : <urn:x> .\n:g { :a :p :o :b :p :o }',
+    '<bad space> { :a :p :o }',
+    '@base <http://[bad> .',
+    '@base <//[bad> .',
+  ]) {
+    expectError(() => parseTrig(doc), 'SPARQL_PARSE_ERROR');
+  }
 });
 
 test('Turtle predicate and object lists expand with a, separators and trailing semicolons', () => {
@@ -196,18 +269,15 @@ test('Turtle rejects malformed documents with named parse failures', () => {
     ['<urn:s> <urn:p> 12abc .', 'numeric with name suffix'],
     ['<urn:s> <urn:p> truex .', 'boolean-like bare word'],
     ['<urn:s> <urn:p> .', 'dot as object'],
-    ['@prefix : <urn:x> .\n:s :p (:a) .', 'collection object'],
-    ['@prefix : <urn:x> . ( ) :p :o .', 'collection subject'],
-    ['@prefix : <urn:x> . _:b :p :o .', 'blank node subject'],
-    ['@prefix : <urn:x> . [ ] :p :o .', 'blank node property list subject'],
     ['@prefix : <urn:x> . :s _:b :o .', 'blank node predicate'],
-    ['@prefix : <urn:x> . :s :p _:b .', 'blank node object'],
-    ['@prefix : <urn:x> . :s :p [ :q :o ] .', 'blank node property list object'],
+    ['@prefix : <urn:x> . :s :p _: .', 'empty blank node label'],
+    ['@prefix : <urn:x> . :s :p _:. .', 'dot-only blank node label'],
+    ['@prefix : <urn:x> . :s :p [ :q :o ]', 'missing final dot'],
+    ['@prefix : <urn:x> . :s :p ( :a .', 'unterminated collection'],
     ['@prefix : <urn:x> . @prefix a.: <urn:y> .', 'bad prefix inside document'],
     ['@prefix : <urn:x> .\n<bad sp> <urn:p> <urn:o> .', 'space inside IRI'],
     ['@base <urn:x>', 'base without dot'],
     ['@base : <urn:x> .', 'base without IRI'],
-    ['@base <rel> .', 'relative base without prior base'],
     ['@base <http://base.example/> .\n<http://[bad> <urn:p> <urn:o> .', 'unresolvable IRI'],
     ['@prefix : <urn:x> .\n:s :p "a\\', 'trailing backslash string'],
     ['@prefix : <urn:x> .\n:s :p ex:a\\ .', 'dangling local escape'],
@@ -216,24 +286,60 @@ test('Turtle rejects malformed documents with named parse failures', () => {
     ['@prefix : <urn:x> .\n:s :p "x"@ .', 'empty language tag'],
   ];
   for (const [doc, label] of bad) {
-    const shouldBeUnsupported = label.includes('blank node') || label.includes('collection');
-    if (shouldBeUnsupported) continue;
     const error = expectError(() => parseTurtle(doc), 'SPARQL_PARSE_ERROR');
     assert.ok(error.message.length > 0, label);
   }
+});
 
-  const unsupported: readonly [string, string, string][] = [
-    ['@prefix : <urn:x> . _:b :p :o .', 'RDF_BLANK_NODE', 'blank label subject'],
-    ['@prefix : <urn:x> . [] :p :o .', 'RDF_BLANK_NODE', 'empty bnode subject'],
-    ['@prefix : <urn:x> . :s :p [ :q :o ] .', 'RDF_BLANK_NODE', 'nested bnode object'],
-    ['@prefix : <urn:x> . :s :p _:b .', 'RDF_BLANK_NODE', 'blank label object'],
-    ['@prefix : <urn:x> . :s _:p :o .', 'RDF_BLANK_NODE', 'blank predicate'],
-    ['@prefix : <urn:x> . :s :p (:a :b) .', 'RDF_COLLECTION', 'collection object'],
-    ['@prefix : <urn:x> . ( ) :p :o .', 'RDF_COLLECTION', 'empty collection subject'],
-  ];
-  for (const [doc, feature] of unsupported) {
-    expectError(() => parseTurtle(doc), 'E_SEMANTIC_UNSUPPORTED', feature);
+test('Turtle parses blank-node labels, property lists and collections deterministically', () => {
+  const labelled = parseTurtle('@prefix : <urn:x> . _:b1 :p _:b1 ; :q :o .');
+  assert.deepEqual(labelled, [
+    { subject: { kind: 'bnode', label: 'b1' }, predicate: 'urn:xp', object: { kind: 'bnode', label: 'b1' } },
+    { subject: { kind: 'bnode', label: 'b1' }, predicate: 'urn:xq', object: { kind: 'iri', iri: 'urn:xo' } },
+  ]);
+
+  const list = parseTurtle('@prefix : <urn:x> . :s :p ( :a "b" 3 ) .');
+  const first = list.find((triple) => triple.predicate.endsWith('#first') && triple.subject.kind === 'bnode');
+  assert.ok(first !== undefined);
+  assert.equal(serializeTerm(first.object), '<urn:xa>');
+  const rest = list.find((triple) => triple.predicate.endsWith('#rest'));
+  assert.ok(rest !== undefined && rest.object.kind === 'bnode');
+  const tailRest = list.find(
+    (triple) => triple.predicate.endsWith('#rest') && triple.object.kind === 'iri',
+  );
+  assert.equal(serializeTerm(tailRest!.object), '<http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>');
+  assert.equal(list.length, 7);
+
+  assert.deepEqual(parseTurtle('@prefix : <urn:x> . :s :p () .'), [
+    {
+      subject: { kind: 'iri', iri: 'urn:xs' },
+      predicate: 'urn:xp',
+      object: { kind: 'iri', iri: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#nil' },
+    },
+  ]);
+
+  const propertyList = parseTurtle('@prefix : <urn:x> . :s :p [ :q :o ] . [ :r :t ] .');
+  const anonymousSubjects = propertyList.filter((triple) => triple.subject.kind === 'bnode');
+  assert.equal(anonymousSubjects.length, 2);
+  const labels = new Set(propertyList.flatMap((triple) => [
+    triple.subject.kind === 'bnode' ? triple.subject.label : null,
+    triple.object.kind === 'bnode' ? triple.object.label : null,
+  ].filter((label): label is string => label !== null)));
+  assert.equal(labels.size, 2);
+
+  const collision = parseTurtle('@prefix : <urn:x> . :s :p [ :q :o ] . _:b1 :r :t .');
+  const collisionLabels = new Set(collision.flatMap((triple) => [
+    triple.subject.kind === 'bnode' ? triple.subject.label : null,
+    triple.object.kind === 'bnode' ? triple.object.label : null,
+  ].filter((label): label is string => label !== null)));
+  assert.equal(collisionLabels.size, 2);
+  assert.ok(collisionLabels.has('b1'));
+  for (const label of collisionLabels) {
+    if (label !== 'b1') assert.notEqual(label, 'b1');
   }
+
+  const nested = parseTurtle('@prefix : <urn:x> . :s :p [ :q ( 1 2 ) ] .');
+  assert.equal(nested.length, 6);
 });
 
 interface TestServer {
@@ -358,10 +464,18 @@ test('ONTOLOGY_LOAD accepts Turtle, persists it and serves SPARQL over it', asyn
       kind: 'ONTOLOGY_LOAD',
       ruleSetId: 'turtle-blank',
       encodingTag: 'ttl',
-      content: '@prefix : <urn:x> . _:b :p :o .',
+      content: '@prefix : <urn:x> . _:b :p [ :q :o ] ; :r ( 1 2 ) .',
     });
-    assert.equal(blank.status, 422, JSON.stringify(blank.json));
-    assert.equal(blank.json!.code, 'E_SEMANTIC_UNSUPPORTED');
+    assert.equal(blank.status, 202, JSON.stringify(blank.json));
+    const blankQuery = await call(reopened.base, 'POST', '/queries', {
+      lang: 'sparql',
+      ruleSetId: 'turtle-blank',
+      text: 'SELECT ?v WHERE { ?s <urn:xr> ?v . ?v <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> ?tail }',
+    });
+    assert.equal(blankQuery.status, 200, JSON.stringify(blankQuery.json));
+    const blankRows = asRecord(asRecord(blankQuery.json!.results)).rows as Record<string, unknown>[];
+    assert.equal(blankRows.length, 1);
+    assert.match(JSON.stringify(blankRows[0]!['?v']), /^\{"bnode":"b[0-9]+"\}$/);
 
     for (const encodingTag of ['xml', 'nq']) {
       const bad = await call(reopened.base, 'POST', '/jobs', {
@@ -373,6 +487,100 @@ test('ONTOLOGY_LOAD accepts Turtle, persists it and serves SPARQL over it', asyn
       assert.equal(bad.status, 400, JSON.stringify(bad.json));
       assert.equal(bad.json!.code, 'BAD_CODEC');
     }
+  } finally {
+    await ts.close().catch(() => undefined);
+    if (reopened !== undefined) await reopened.close();
+    rmSync(ts.dir, { recursive: true, force: true });
+  }
+});
+
+test('ONTOLOGY_LOAD accepts TriG named graphs, serves GRAPH/FROM and replays them', async () => {
+  const trig = [
+    '@prefix : <urn:x> .',
+    ':g1 { :a :p "one" . }',
+    'GRAPH :g2 { :b :p "two" . }',
+    ':default :p "d" .',
+  ].join('\n');
+  const ts = await start();
+  let reopened: TestServer | undefined;
+  try {
+    const loaded = await call(ts.base, 'POST', '/jobs', {
+      kind: 'ONTOLOGY_LOAD',
+      ruleSetId: 'trig-rs',
+      encodingTag: 'trig',
+      content: trig,
+    });
+    assert.equal(loaded.status, 202, JSON.stringify(loaded.json));
+    const jobId = asRecord(asRecord(loaded.json!.results)).jobId as string;
+    const job = asRecord(
+      asRecord((await call(ts.base, 'GET', `/jobs/${jobId}`)).json).results,
+    ).job as Record<string, unknown>;
+    const result = asRecord(job.result);
+    assert.equal(result.tripleCount, 3);
+    assert.equal(result.namedGraphCount, 2);
+
+    const graphQuery = async (base: string, text: string): Promise<Record<string, unknown>[]> => {
+      const response = await call(base, 'POST', '/queries', {
+        lang: 'sparql',
+        ruleSetId: 'trig-rs',
+        text,
+      });
+      assert.equal(response.status, 200, JSON.stringify(response.json));
+      return asRecord(asRecord(response.json!.results)).rows as Record<string, unknown>[];
+    };
+
+    assert.deepEqual(
+      await graphQuery(ts.base, 'SELECT ?o WHERE { GRAPH <urn:xg1> { ?s <urn:xp> ?o } }'),
+      [{ '?o': 'one' }],
+    );
+    assert.deepEqual(
+      await graphQuery(
+        ts.base,
+        'SELECT ?g ?o WHERE { GRAPH ?g { ?s <urn:xp> ?o } } ORDER BY ?g',
+      ),
+      [
+        { '?g': '<urn:xg1>', '?o': 'one' },
+        { '?g': '<urn:xg2>', '?o': 'two' },
+      ],
+    );
+    assert.deepEqual(
+      await graphQuery(ts.base, 'SELECT ?o WHERE { ?s <urn:xp> ?o }'),
+      [{ '?o': 'd' }],
+    );
+    assert.deepEqual(
+      await graphQuery(ts.base, 'SELECT ?o FROM <urn:xg2> WHERE { ?s <urn:xp> ?o }'),
+      [{ '?o': 'two' }],
+    );
+    assert.deepEqual(
+      await graphQuery(
+        ts.base,
+        'SELECT ?g ?o FROM NAMED <urn:xg1> WHERE { GRAPH ?g { ?s <urn:xp> ?o } }',
+      ),
+      [{ '?g': '<urn:xg1>', '?o': 'one' }],
+    );
+    const second = await call(ts.base, 'POST', '/jobs', {
+      kind: 'ONTOLOGY_LOAD',
+      ruleSetId: 'trig-rs-2',
+      encodingTag: 'trig',
+      content: '@prefix : <urn:x> . :g2 { :c :p "three" . }',
+    });
+    assert.equal(second.status, 202, JSON.stringify(second.json));
+    const merged = await call(ts.base, 'POST', '/queries', {
+      lang: 'sparql',
+      text: 'SELECT ?o WHERE { GRAPH <urn:xg2> { ?s <urn:xp> ?o } } ORDER BY ?o',
+    });
+    assert.equal(merged.status, 200, JSON.stringify(merged.json));
+    assert.deepEqual(asRecord(asRecord(merged.json!.results)).rows, [
+      { '?o': 'three' },
+      { '?o': 'two' },
+    ]);
+
+    await ts.close();
+    reopened = await start(ts.dir);
+    assert.deepEqual(
+      await graphQuery(reopened.base, 'SELECT ?o WHERE { GRAPH <urn:xg2> { ?s <urn:xp> ?o } }'),
+      [{ '?o': 'two' }],
+    );
   } finally {
     await ts.close().catch(() => undefined);
     if (reopened !== undefined) await reopened.close();

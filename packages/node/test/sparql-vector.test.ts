@@ -13,8 +13,10 @@ import {
   integerTerm,
   normalizeTriples,
   numericValue,
+  ontologyDatasetDigest,
   ontologyDigest,
   parseNTriples,
+  parseStoredNamedGraphs,
   parseStoredTriples,
   parseTermString,
   serializeTerm,
@@ -149,7 +151,7 @@ test('ontology term parsing, serialization, digests and JSON conversion are dete
     `# comment line\n  <urn:a\\u0062> <urn:p> "x\\ty\\u0041\\U0001F600"@en-US . # trailing\n<urn:a\\u0062> <urn:p> "x\\ty\\u0041\\U0001F600"@en-US .\n<urn:c> <urn:q> <urn:d> .\n<urn:c> <urn:q> <urn:d> .`,
   );
   assert.equal(parsed.length, 2);
-  assert.equal(parsed[0]!.subject.iri, 'urn:ab');
+  assert.equal(parsed[0]!.subject.kind === 'iri' ? parsed[0]!.subject.iri : null, 'urn:ab');
   assert.equal(parsed[0]!.object.kind, 'literal');
   if (parsed[0]!.object.kind !== 'literal') throw new Error('expected literal');
   assert.equal(parsed[0]!.object.value, 'x\tyA\u{1F600}');
@@ -165,11 +167,17 @@ test('ontology term parsing, serialization, digests and JSON conversion are dete
   assert.equal(escapeTriples[0]!.object.value, '\b\f\r\'');
   assert.equal(serializeTerm(escapeTriples[0]!.object), '"\\b\\f\\r\'"');
   assert.deepEqual(parseTermString(serializeTerm(escapeTriples[0]!.object)), escapeTriples[0]!.object);
-  assert.equal(escapeTriples[1]!.subject.iri, 'urn:u\u{1F600}');
+  assert.equal(escapeTriples[1]!.subject.kind === 'iri' ? escapeTriples[1]!.subject.iri : null, 'urn:u\u{1F600}');
   assert.equal(parseTermString('"a"^^<urn:dt>').kind, 'literal');
   assert.equal(parseTermString('<urn:x>').kind, 'iri');
   assert.equal(ontologyDigest(parsed), ontologyDigest([...parsed].reverse()));
   assert.notEqual(ontologyDigest(parsed), ontologyDigest(parsed.slice(0, 1)));
+  const named = new Map([['urn:g', parsed.slice(0, 1)]]);
+  assert.equal(
+    ontologyDatasetDigest(parsed, named),
+    ontologyDatasetDigest([...parsed].reverse(), new Map([['urn:g', parsed.slice(0, 1)]])),
+  );
+  assert.notEqual(ontologyDigest(parsed), ontologyDatasetDigest(parsed, named));
   assert.equal(normalizeTriples([]).length, 0);
   assert.equal(SPARQL_MAX_PATH_NODES, 1024);
 
@@ -214,7 +222,6 @@ test('ontology term parsing, serialization, digests and JSON conversion are dete
 test('ontology parser rejects malformed terms, triples and persisted records by name', () => {
   const badContent = [
     '"lit" <urn:p> <urn:o> .',
-    '_:b <urn:p> <urn:o> .',
     '<urn:s> _:p <urn:o> .',
     '<urn:s> <urn:p> .',
     '<urn:s> <urn:p> <urn:o>',
@@ -248,9 +255,25 @@ test('ontology parser rejects malformed terms, triples and persisted records by 
     () => parseStoredTriples([['<urn:s>', 5, '<urn:o>'] as unknown as [string, string, string]]),
     /malformed/,
   );
-  assert.throws(() => parseStoredTriples([['"lit"', '<urn:p>', '<urn:o>']]), /not an IRI/);
+  assert.throws(() => parseStoredTriples([['"lit"', '<urn:p>', '<urn:o>']]), /not a node/);
   assert.throws(() => parseStoredTriples([['<urn:s>', 'not-an-iri', '<urn:o>']]), { code: 'SPARQL_PARSE_ERROR' });
   assert.throws(() => parseStoredTriples([['<urn:s>', '<urn:p>', '<urn:o>x']]), { code: 'SPARQL_PARSE_ERROR' });
+  assert.throws(
+    () => parseStoredNamedGraphs([{ iri: 5 as unknown as string, triples: [] }]),
+    /malformed/,
+  );
+  assert.throws(
+    () =>
+      parseStoredNamedGraphs([
+        { iri: 'urn:g', triples: 'x' as unknown as readonly [string, string, string][] },
+      ]),
+    /malformed/,
+  );
+  assert.throws(
+    () => parseStoredNamedGraphs([{ iri: 'urn:bad space', triples: [] }]),
+    { code: 'SPARQL_PARSE_ERROR' },
+  );
+  assert.deepEqual([...parseStoredNamedGraphs(undefined).entries()], []);
 });
 
 test('ONTOLOGY_LOAD jobs validate inputs, persist across restart and fence idempotency', async () => {
@@ -269,7 +292,7 @@ test('ONTOLOGY_LOAD jobs validate inputs, persist across restart and fence idemp
     for (const encodingTag of [undefined, 5, '']) {
       assertProblem(await loadOntology(ts, { ...base, encodingTag }), 400, 'E_VALIDATION_FAILED');
     }
-    for (const encodingTag of ['xml', 'trig']) {
+    for (const encodingTag of ['xml', 'nq']) {
       assertProblem(await loadOntology(ts, { ...base, encodingTag }), 400, 'BAD_CODEC');
     }
     for (const content of [undefined, 5, '']) {

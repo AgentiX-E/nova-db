@@ -52,8 +52,17 @@ import {
   type QueryExecution,
 } from './query.ts';
 import type { SparqlServiceRequest } from '../ontology/index.ts';
-import { ontologyDigest, parseNTriples, parseStoredTriples, serializeTriple, type ProjectionOntologyRecord, type RdfTriple } from '../ontology/index.ts';
-import { parseTurtle } from '../ontology/index.ts';
+import {
+  ontologyDatasetDigest,
+  ontologyDigest,
+  parseNTriples,
+  parseStoredNamedGraphs,
+  parseStoredTriples,
+  serializeTriple,
+  type ProjectionOntologyRecord,
+  type RdfTriple,
+} from '../ontology/index.ts';
+import { parseTrig, parseTurtle } from '../ontology/index.ts';
 import {
   DELEGABLE_OPERATIONS,
   RESERVED_ROLES,
@@ -457,6 +466,7 @@ interface StoredOntology {
   readonly tenant: string;
   readonly record: OntologyRecord;
   readonly triples: readonly RdfTriple[];
+  readonly namedGraphs: ReadonlyMap<string, readonly RdfTriple[]>;
 }
 
 interface StoredManifest {
@@ -894,6 +904,7 @@ export class Engine {
         tenant: ontology.tenant,
         record: ontology.record,
         triples: parseStoredTriples(ontology.record.triples),
+        namedGraphs: parseStoredNamedGraphs(ontology.record.namedGraphs),
       });
     }
     this.#usage.clear();
@@ -1207,6 +1218,7 @@ export class Engine {
       rowsOf: (table) => this.#sortedItems(table, tenant),
       hasManifest: (manifestId) => this.#manifests.has(tenantKey(tenant, manifestId)),
       ontologiesOf: (ruleSetId) => this.#ontologyTriples(tenant, ruleSetId),
+      namedGraphsOf: (ruleSetId) => this.#ontologyNamedGraphs(tenant, ruleSetId),
       ontologyOf: (ruleSetId) => this.#ontologies.get(tenantKey(tenant, ruleSetId)),
     };
   }
@@ -2897,10 +2909,10 @@ export class Engine {
     if (typeof encodingTag !== 'string' || encodingTag.length === 0) {
       throw new NovaError('E_VALIDATION_FAILED', 'encodingTag must be a non-empty string');
     }
-    if (encodingTag !== 'nt' && encodingTag !== 'ttl') {
+    if (encodingTag !== 'nt' && encodingTag !== 'ttl' && encodingTag !== 'trig') {
       throw new NovaError(
         'BAD_CODEC',
-        `encodingTag ${encodingTag} is not supported; accepted tags are nt and ttl`,
+        `encodingTag ${encodingTag} is not supported; accepted tags are nt, ttl and trig`,
         { encodingTag },
       );
     }
@@ -2908,9 +2920,30 @@ export class Engine {
     if (typeof content !== 'string' || content.length === 0) {
       throw new NovaError('E_VALIDATION_FAILED', 'content must be a non-empty string');
     }
-    const triples = encodingTag === 'ttl' ? parseTurtle(content) : parseNTriples(content);
-    const digest = ontologyDigest(triples);
+    const dataset =
+      encodingTag === 'trig'
+        ? parseTrig(content)
+        : {
+            defaultGraph: encodingTag === 'ttl' ? parseTurtle(content) : parseNTriples(content),
+            namedGraphs: new Map<string, readonly RdfTriple[]>(),
+          };
+    const triples = dataset.defaultGraph;
+    const namedGraphs = dataset.namedGraphs;
+    const namedTripleCount = [...namedGraphs.values()].reduce(
+      (total, graphTriples) => total + graphTriples.length,
+      0,
+    );
+    const digest =
+      namedGraphs.size === 0
+        ? ontologyDigest(triples)
+        : ontologyDatasetDigest(triples, namedGraphs);
     const serialized = triples.map((triple) => serializeTriple(triple));
+    const serializedNamedGraphs = [...namedGraphs.entries()]
+      .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+      .map(([iri, graphTriples]) => ({
+        iri,
+        triples: graphTriples.map((triple) => serializeTriple(triple)),
+      }));
     return this.#commit(idem, (lsn) => {
       const existing = this.#ontologies.get(tenantKey(tenant, ruleSetId));
       const closureEpoch = (existing === undefined ? 0 : existing.record.closureEpoch) + 1;
@@ -2920,6 +2953,7 @@ export class Engine {
         closureEpoch,
         digest,
         triples: serialized,
+        ...(serializedNamedGraphs.length === 0 ? {} : { namedGraphs: serializedNamedGraphs }),
       };
       const job = this.#jobRecord(
         'ONTOLOGY_LOAD',
@@ -2936,7 +2970,8 @@ export class Engine {
           ...(shapeId === undefined ? {} : { shapeId }),
           closureEpoch,
           digest,
-          tripleCount: triples.length,
+          tripleCount: triples.length + namedTripleCount,
+          ...(namedGraphs.size === 0 ? {} : { namedGraphCount: namedGraphs.size }),
         },
       );
       return {
@@ -2964,6 +2999,33 @@ export class Engine {
       .map((entry) => entry[1]);
     const merged: RdfTriple[] = [];
     for (const stored of records) merged.push(...stored.triples);
+    return merged;
+  }
+
+  #ontologyNamedGraphs(
+    tenant: string,
+    ruleSetId: string | undefined,
+  ): Map<string, readonly RdfTriple[]> {
+    if (ruleSetId !== undefined) {
+      const stored = this.#ontologies.get(tenantKey(tenant, ruleSetId));
+      if (stored === undefined) {
+        throw new NovaError('E_NOT_FOUND', `rule set ${ruleSetId} does not exist`);
+      }
+      return new Map(stored.namedGraphs);
+    }
+    const prefix = `${tenant}\u0000`;
+    const records = [...this.#ontologies.entries()]
+      .filter(([key]) => key.startsWith(prefix))
+      .sort((a, b) => (a[0] < b[0] ? -1 : 1))
+      .map((entry) => entry[1]);
+    const merged = new Map<string, RdfTriple[]>();
+    for (const stored of records) {
+      for (const [iri, graphTriples] of stored.namedGraphs) {
+        const existing = merged.get(iri);
+        if (existing === undefined) merged.set(iri, [...graphTriples]);
+        else existing.push(...graphTriples);
+      }
+    }
     return merged;
   }
 
@@ -3349,6 +3411,7 @@ export class Engine {
           tenant: mutation.tenant,
           record: mutation.ontology,
           triples: parseStoredTriples(mutation.ontology.triples),
+          namedGraphs: parseStoredNamedGraphs(mutation.ontology.namedGraphs),
         });
         break;
       }

@@ -45,12 +45,21 @@ export interface RdfLiteral {
   readonly language: string | null;
 }
 
-/** An RDF term: IRI or literal. */
-export type RdfTerm = RdfIri | RdfLiteral;
+/** An RDF blank node identified by its document-local label. */
+export interface RdfBnode {
+  readonly kind: 'bnode';
+  readonly label: string;
+}
 
-/** An RDF triple with an IRI subject and predicate. */
+/** An RDF term: IRI, literal or blank node. */
+export type RdfTerm = RdfIri | RdfLiteral | RdfBnode;
+
+/** An RDF subject: IRI or blank node. */
+export type RdfSubject = RdfIri | RdfBnode;
+
+/** An RDF triple with an IRI or blank-node subject and an IRI predicate. */
 export interface RdfTriple {
-  readonly subject: RdfIri;
+  readonly subject: RdfSubject;
   readonly predicate: string;
   readonly object: RdfTerm;
 }
@@ -193,19 +202,40 @@ function parseLiteralAt(text: string, pos: number): { term: RdfLiteral; next: nu
   return { term: { kind: 'literal', value, datatype, language }, next: i };
 }
 
+const BLANK_LABEL_START = /^[A-Za-z0-9_\u00c0-\uffff]/;
+const BLANK_LABEL_BODY = /^[A-Za-z0-9_.\-\u00c0-\uffff]/;
+
+function parseBnodeAt(text: string, pos: number): { term: RdfBnode; next: number } | null {
+  if (text[pos] !== '_' || text[pos + 1] !== ':') return null;
+  let i = pos + 2;
+  if (i >= text.length || !BLANK_LABEL_START.test(text[i]!)) {
+    return parseFailure('blank node label', text, pos);
+  }
+  i += 1;
+  while (i < text.length && BLANK_LABEL_BODY.test(text[i]!)) i += 1;
+  while (i > pos + 3 && text[i - 1] === '.') i -= 1;
+  return { term: { kind: 'bnode', label: text.slice(pos + 2, i) }, next: i };
+}
+
 function parseObjectAt(text: string, pos: number): { term: RdfTerm; next: number } {
   if (text[pos] === '"') return parseLiteralAt(text, pos);
   if (text[pos] === '<') {
     const parsed = parseIriAt(text, pos);
     return { term: { kind: 'iri', iri: parsed.iri }, next: parsed.next };
   }
+  const blank = parseBnodeAt(text, pos);
+  if (blank !== null) return blank;
   return parseFailure('RDF term', text, pos);
 }
 
-function parseSubjectAt(text: string, pos: number): { term: RdfIri; next: number } {
-  if (text[pos] !== '<') parseFailure('IRI subject', text, pos);
-  const parsed = parseIriAt(text, pos);
-  return { term: { kind: 'iri', iri: parsed.iri }, next: parsed.next };
+function parseSubjectAt(text: string, pos: number): { term: RdfSubject; next: number } {
+  if (text[pos] === '<') {
+    const parsed = parseIriAt(text, pos);
+    return { term: { kind: 'iri', iri: parsed.iri }, next: parsed.next };
+  }
+  const blank = parseBnodeAt(text, pos);
+  if (blank !== null) return blank;
+  return parseFailure('IRI or blank node subject', text, pos);
 }
 
 function parsePredicateAt(text: string, pos: number): { iri: string; next: number } {
@@ -250,6 +280,7 @@ function escapeLiteral(value: string): string {
 /** Serialize an RDF term to its canonical N-Triples token form. */
 export function serializeTerm(term: RdfTerm): string {
   if (term.kind === 'iri') return `<${term.iri}>`;
+  if (term.kind === 'bnode') return `_:${term.label}`;
   const base = `"${escapeLiteral(term.value)}"`;
   if (term.language !== null) return `${base}@${term.language}`;
   if (term.datatype !== null) return `${base}^^<${term.datatype}>`;
@@ -309,7 +340,7 @@ export function parseStoredTriples(tuples: readonly OntologyTripleTuple[]): RdfT
       throw new Error('stored ontology triple is malformed');
     }
     const subject = parseTermString(rawSubject);
-    if (subject.kind !== 'iri') throw new Error('stored ontology subject is not an IRI');
+    if (subject.kind === 'literal') throw new Error('stored ontology subject is not a node');
     out.push({
       subject,
       predicate: parseIriString(rawPredicate),
@@ -341,6 +372,42 @@ export function ontologyDigest(triples: readonly RdfTriple[]): string {
   return `sha256:${chainDigest(canonicalJson(normalizeTriples(triples).map((triple) => serializeTriple(triple))))}`;
 }
 
+/** Parse persisted named graph records back into a dataset keyed by graph IRI. */
+export function parseStoredNamedGraphs(
+  graphs:
+    | readonly {
+        readonly iri: string;
+        readonly triples: readonly OntologyTripleTuple[];
+      }[]
+    | undefined,
+): Map<string, RdfTriple[]> {
+  const out = new Map<string, RdfTriple[]>();
+  if (graphs === undefined) return out;
+  for (const graph of graphs) {
+    if (!Array.isArray(graph.triples) || typeof graph.iri !== 'string') {
+      throw new Error('stored named graph is malformed');
+    }
+    parseIriString(`<${graph.iri}>`);
+    out.set(graph.iri, parseStoredTriples(graph.triples));
+  }
+  return out;
+}
+
+/** Content digest over the canonical default graph and named graph dataset. */
+export function ontologyDatasetDigest(
+  defaultTriples: readonly RdfTriple[],
+  namedGraphs: ReadonlyMap<string, readonly RdfTriple[]>,
+): string {
+  const named = [...namedGraphs.entries()]
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+    .map(([iri, triples]) => [iri, normalizeTriples(triples).map((triple) => serializeTriple(triple))]);
+  const payload = [
+    normalizeTriples(defaultTriples).map((triple) => serializeTriple(triple)),
+    named,
+  ];
+  return `sha256:${chainDigest(canonicalJson(payload))}`;
+}
+
 /** Parse a lexical value as a finite number when its term is numeric. */
 export function numericValue(term: RdfTerm): number | null {
   if (term.kind !== 'literal' || term.language !== null || term.datatype === null) return null;
@@ -352,6 +419,7 @@ export function numericValue(term: RdfTerm): number | null {
 /** Convert an RDF term to the JSON form used in query rows. */
 export function termToJson(term: RdfTerm): JsonValue {
   if (term.kind === 'iri') return `<${term.iri}>`;
+  if (term.kind === 'bnode') return { bnode: term.label };
   if (term.language !== null) return term.value;
   if (term.datatype !== null) {
     if (term.datatype === BOOLEAN_DATATYPE) {
@@ -368,6 +436,7 @@ export function termToJson(term: RdfTerm): JsonValue {
 /** RDF term equality (kind, lexical value, datatype and language). */
 export function termEquals(a: RdfTerm, b: RdfTerm): boolean {
   if (a.kind === 'iri' && b.kind === 'iri') return a.iri === b.iri;
+  if (a.kind === 'bnode' && b.kind === 'bnode') return a.label === b.label;
   if (a.kind === 'literal' && b.kind === 'literal') {
     const langA = a.language === null ? null : a.language.toLowerCase();
     const langB = b.language === null ? null : b.language.toLowerCase();

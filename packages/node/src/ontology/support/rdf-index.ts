@@ -1,4 +1,4 @@
-import { RDF_TYPE_IRI, type RdfTriple } from '../semantics/ontology.ts';
+import { RDF_TYPE_IRI, serializeTerm, type RdfTriple } from '../semantics/ontology.ts';
 
 /** Predicate index used by derivation and shape validation. */
 export type DerivationIndex = ReadonlyMap<string, readonly RdfTriple[]>;
@@ -10,7 +10,7 @@ export interface IndexMaps {
 }
 
 export function subjectIri(triple: RdfTriple): string {
-  return triple.subject.iri;
+  return triple.subject.kind === 'iri' ? triple.subject.iri : serializeTerm(triple.subject);
 }
 
 export function objectIri(triple: RdfTriple): string | null {
@@ -55,5 +55,5 @@ export function countFor(
   subject: string,
 ): readonly RdfTriple[] {
   if (list === undefined) return [];
-  return list.filter((triple) => triple.subject.iri === subject);
+  return list.filter((triple) => triple.subject.kind === 'iri' && triple.subject.iri === subject);
 }

@@ -64,7 +64,7 @@ function assess(
 function hasTriple(result: AssessmentResult, subject: string, predicate: string, object: string): boolean {
   return result.closure.some(
     (triple) =>
-      triple.subject.iri === subject &&
+      triple.subject.kind === 'iri' && triple.subject.iri === subject &&
       triple.predicate === predicate &&
       triple.object.kind === 'iri' &&
       triple.object.iri === object,
@@ -409,7 +409,7 @@ test('OWL EL closure expands equivalence, transitivity, chains, restrictions and
   assert.ok(hasType(result, 'urn:byOther', 'urn:WithHas') === false);
   assert.ok(hasType(result, 'urn:litHolder', 'urn:WithHasLit'));
   assert.ok(result.closure.some((triple) => {
-    if (triple.subject.iri !== 'urn:litHolder' || triple.predicate !== 'urn:p') return false;
+    if (triple.subject.kind !== 'iri' || triple.subject.iri !== 'urn:litHolder' || triple.predicate !== 'urn:p') return false;
     return triple.object.kind === 'literal' && triple.object.value === '1';
   }));
   assert.ok(hasType(result, 'urn:litByValue2', 'urn:WithHasLit'));

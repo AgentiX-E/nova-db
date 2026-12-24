@@ -79,6 +79,9 @@ export interface QueryEnvironment {
   readonly rowsOf: (table: string) => readonly StoredItem[];
   readonly hasManifest: (manifestId: string) => boolean;
   readonly ontologiesOf: (ruleSetId: string | undefined) => readonly RdfTriple[];
+  readonly namedGraphsOf: (
+    ruleSetId: string | undefined,
+  ) => ReadonlyMap<string, readonly RdfTriple[]>;
   readonly ontologyOf: (
     ruleSetId: string,
   ) => { readonly record: OntologyRecord; readonly triples: readonly RdfTriple[] } | undefined;
@@ -639,6 +642,7 @@ function executeSparqlQuery(
   const maxPathSteps = body.maxPathSteps === undefined ? DEFAULT_MAX_PATH_STEPS : (body.maxPathSteps as number);
   const evaluation = evaluateSparql(text, env.ontologiesOf(ruleSetId), {
     maxPathSteps,
+    namedGraphs: env.namedGraphsOf(ruleSetId),
     ...(options?.remote === undefined ? {} : { remote: options.remote }),
   });
   const limit = bodyLimit ?? env.defaultPageSize;
