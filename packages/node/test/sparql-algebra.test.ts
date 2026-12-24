@@ -358,6 +358,17 @@ test('SPARQL VALUES joins inline data tables with UNDEF and arity checks', () =>
     [],
   );
   assert.deepEqual(
+    run('SELECT ?s ?v WHERE { ?s <urn:p> ?v . VALUES () { () } }', VALUES_POOL).rows,
+    [
+      { '?s': '<urn:a>', '?v': '1' },
+      { '?s': '<urn:b>', '?v': '2' },
+    ],
+  );
+  assert.deepEqual(
+    run('SELECT ?s WHERE { ?s <urn:p> ?v . VALUES () { } }', VALUES_POOL).rows,
+    [],
+  );
+  assert.deepEqual(
     run('SELECT ?v WHERE { VALUES ?v { ("1") ("2") } <urn:b> <urn:p> ?v }', VALUES_POOL).rows,
     [{ '?v': '2' }],
   );
@@ -376,7 +387,6 @@ test('SPARQL VALUES joins inline data tables with UNDEF and arity checks', () =>
   const malformed = [
     'SELECT ?s WHERE { ?s <urn:p> ?v . VALUES (?a ?b) { ("1") } }',
     'SELECT ?s WHERE { ?s <urn:p> ?v . VALUES (?a ?b) { ("1" "2" "3") } }',
-    'SELECT ?s WHERE { VALUES () { () } }',
     'SELECT ?s WHERE { VALUES ?v { ?other } }',
     'SELECT ?s WHERE { VALUES ?v { "1" ',
     'SELECT ?s WHERE { VALUES (?a ?b) { ("1" ',
@@ -525,7 +535,7 @@ test('SPARQL algebra extensions serialize through the HTTP query endpoint', asyn
     const body = (await query.json()) as { results: Record<string, unknown> };
     assert.deepEqual(body.results.rows, [{ '?s': '<urn:alice>', '?x': 31 }]);
     assert.deepEqual(body.results.operators, ['BGP', 'BIND', 'VALUES', 'MINUS']);
-    assert.equal((body.results.algebraCoverage as unknown[]).length, 26);
+    assert.equal((body.results.algebraCoverage as unknown[]).length, 28);
     const invalid = await fetch(`${base}/queries`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

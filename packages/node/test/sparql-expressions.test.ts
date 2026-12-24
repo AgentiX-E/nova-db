@@ -135,7 +135,7 @@ test('aggregate DISTINCT, GROUP_CONCAT, SAMPLE and HAVING operate per group', ()
   assert.deepEqual(column(orderAggregate, '?team'), ['beta', 'alpha']);
 
   const empty = ok('SELECT (AVG(?missing) AS ?avg) (MIN(?missing) AS ?min) WHERE { ?s <urn:team> ?t }');
-  assert.deepEqual(empty.rows, [{ '?avg': null, '?min': null }]);
+  assert.deepEqual(empty.rows, [{ '?avg': 0, '?min': null }]);
 
   const countVar = ok('SELECT (COUNT(?missing) AS ?n) WHERE { <urn:a> <urn:team> ?t }');
   assert.deepEqual(countVar.rows, [{ '?n': 0 }]);

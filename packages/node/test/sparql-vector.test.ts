@@ -365,6 +365,8 @@ test('SPARQL local algebra evaluates BGP, OPTIONAL, UNION, FILTER, aggregates, p
       'SAMPLE',
       'GROUP_EXPRESSION',
       'BASE',
+      'DATASET',
+      'GRAPH',
       'CONSTRUCT',
       'DESCRIBE',
     ]);
@@ -482,7 +484,7 @@ test('SPARQL local algebra evaluates BGP, OPTIONAL, UNION, FILTER, aggregates, p
     const emptyAggregate = resultsOf(
       await sparql(ts, 'SELECT (SUM(?v) AS ?sum) (AVG(?v) AS ?avg) WHERE { <urn:missing> <urn:missing> ?v }'),
     );
-    assert.deepEqual(emptyAggregate.rows, [{ '?sum': 0, '?avg': null }]);
+    assert.deepEqual(emptyAggregate.rows, [{ '?sum': 0, '?avg': 0 }]);
     const nonNumericAggregate = resultsOf(
       await sparql(ts, 'SELECT (AVG(?n) AS ?avg) WHERE { ?s <urn:name> ?n }'),
     );

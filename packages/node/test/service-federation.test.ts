@@ -338,7 +338,7 @@ test('SERVICE query joins a real remote endpoint and returns a frozen anchor wit
     assert.equal(results.verdict, 'UNVERIFIED');
     assert.equal(results.degraded, false);
     assert.deepEqual(results.operators, ['BGP', 'SERVICE']);
-    assert.equal((results.algebraCoverage as unknown[]).length, 26);
+    assert.equal((results.algebraCoverage as unknown[]).length, 28);
     assert.deepEqual(results.boundary, {
       uncovered: [SERVICE_SILENT_BOUNDARY, FEDERATED_INSTANT_BOUNDARY],
     });
@@ -404,7 +404,7 @@ test('SUM over SERVICE fan-out rows is rejected with FANOUT_SUM_REJECTED before 
     assert.equal(remote.requests.length, 1);
     const count = await sparql(
       ts,
-      `SELECT (COUNT(?rn) AS ?n) WHERE { ?s <urn:name> ?n . SERVICE <${url}> { ?s <urn:remoteName> ?rn } }`,
+      `SELECT (COUNT(?rn) AS ?count) WHERE { ?s <urn:name> ?n . SERVICE <${url}> { ?s <urn:remoteName> ?rn } }`,
     );
     assert.equal(count.status, 200, JSON.stringify(count.json));
     assert.equal(resultsOf(count).total, 1);

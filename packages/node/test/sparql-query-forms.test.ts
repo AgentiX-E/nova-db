@@ -383,6 +383,8 @@ test('new SPARQL query forms serialize through the HTTP query endpoint', async (
       'SAMPLE',
       'GROUP_EXPRESSION',
       'BASE',
+      'DATASET',
+      'GRAPH',
       'CONSTRUCT',
       'DESCRIBE',
     ]);

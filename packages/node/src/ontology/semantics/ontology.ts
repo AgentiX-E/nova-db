@@ -29,6 +29,7 @@ const NUMERIC_DATATYPES: ReadonlySet<string> = new Set([
 const NUMERIC_PATTERN = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 const BOOLEAN_DATATYPE = `${XSD_NAMESPACE}boolean`;
 const INTEGER_DATATYPE = `${XSD_NAMESPACE}integer`;
+const STRING_DATATYPE = `${XSD_NAMESPACE}string`;
 
 /** An RDF IRI node. */
 export interface RdfIri {
@@ -370,7 +371,9 @@ export function termEquals(a: RdfTerm, b: RdfTerm): boolean {
   if (a.kind === 'literal' && b.kind === 'literal') {
     const langA = a.language === null ? null : a.language.toLowerCase();
     const langB = b.language === null ? null : b.language.toLowerCase();
-    return a.value === b.value && a.datatype === b.datatype && langA === langB;
+    const datatypeA = a.language === null ? (a.datatype ?? STRING_DATATYPE) : a.datatype;
+    const datatypeB = b.language === null ? (b.datatype ?? STRING_DATATYPE) : b.datatype;
+    return a.value === b.value && datatypeA === datatypeB && langA === langB;
   }
   return false;
 }

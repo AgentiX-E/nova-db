@@ -16,6 +16,7 @@
     "test": "tsc -b --pretty false && node --conditions=development --test --test-concurrency=2 --experimental-test-coverage=false packages/*/test/*.test.ts packages/extensions/*/test/*.test.ts",
     "coverage": "node scripts/coverage-gate.mjs",
     "verify": "npm run typecheck && npm run lint && node scripts/layout-gate.mjs && npm run coverage",
+    "verify:sparql": "node --conditions=development scripts/verify-sparql-conformance.mjs --suite .rdf-tests-src",
     "start": "node packages/node/bin/novadb.ts",
     "start:cluster": "node packages/cluster/bin/novadb-cluster.ts",
     "start:federation": "node packages/federation/bin/novadb-federation.ts",

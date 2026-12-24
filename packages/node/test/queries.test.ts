@@ -167,6 +167,8 @@ test('SQL subset evaluates projections, filters, aggregates and named rejections
       'SAMPLE',
       'GROUP_EXPRESSION',
       'BASE',
+      'DATASET',
+      'GRAPH',
       'CONSTRUCT',
       'DESCRIBE',
     ]);

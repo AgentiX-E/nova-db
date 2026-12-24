@@ -246,7 +246,7 @@ test('CONSTRUCT and DESCRIBE stream through the HTTP query endpoint with graph c
       { subject: '<urn:bob>', predicate: '<urn:memberOf>', object: 'beta' },
     ]);
     const coverage = body.results.algebraCoverage as string[];
-    assert.equal(coverage.length, 26);
+    assert.equal(coverage.length, 28);
     assert.ok(coverage.includes('CONSTRUCT'));
     assert.ok(coverage.includes('DESCRIBE'));
 

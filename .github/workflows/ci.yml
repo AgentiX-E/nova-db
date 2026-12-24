@@ -120,3 +120,35 @@ jobs:
             /tmp/novadb-compliance-server.log
           if-no-files-found: warn
           retention-days: 30
+
+  sparql-conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout NovaDB
+        uses: actions/checkout@v4
+
+      - name: Checkout W3C SPARQL 1.1 test suite
+        uses: actions/checkout@v4
+        with:
+          repository: w3c/rdf-tests
+          ref: dfc065739624865bf58f1aa608bfdbc8b0850345
+          path: .rdf-tests-src
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --registry=https://registry.npmjs.org
+
+      - name: Run pinned W3C SPARQL 1.1 conformance suite
+        run: pnpm run verify:sparql
