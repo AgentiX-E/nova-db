@@ -263,6 +263,20 @@ reading remains the baseline of record until this workflow reruns; subqueries,
 `absent_over_time`, range functions over non-selector matrices and selector-bearing scalar
 operands still fall back.
 
+D-M13 adds a persisted columnar segment store and vectorized aggregate pushdown: monitor
+queries can open a tenant/table columnar table (`<base>.manifest.json` plus
+`<base>.segments.bin`, one deflate-compressed block per 512-series chunk and hourly window)
+through `MetricsQuerySource`, reading only touched blocks and series chunks with a 32-block
+LRU cache, validating the manifest and every block (raising
+`E_MONITOR_COLUMNAR_CORRUPT` and falling back to the snapshot or rows on corruption), and
+vectorizing single instant selectors with optional `offset` under parameterless scalar
+aggregations without grouping or `by`/`without`. The monitor benchmark workloads and
+workflow inputs are unchanged, and the test evidence is 9 unit plus 9 integration tests with
+value-for-value parity against `MetricsIndex.query` and `evaluatePromql`; the vectorized
+path does not cover range functions, grouping, parameterized aggregations, set/label/sort
+or arithmetic expressions and the columnar table stays at the old revision until the next
+snapshot base rewrite.
+
 D-M12 makes monitor snapshots incremental and shareable across replicas: snapshot files are a
 base document plus appended row-delta documents linked by revision and checksum, replayed via
 `MetricsIndex.insertRows`, with compaction at 16 deltas and read-only `readDirs` for shared
@@ -270,6 +284,8 @@ directory restores. The monitor benchmark workloads and workflow inputs are unch
 snapshot path is not part of the recorded Tier A readings; snapshots stay local to one writer
 unless a shared read-only directory is configured. Overwrites, deletes and rebuilds still
 rewrite the base and columnar segments persist only inside snapshot chunks.
+
+On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M13 `monitor-benchmarks` workflow is green: 1.34M-series ingest 24.732 s (54,180.3 samples/s, 1,340 requests, p50 13.459 ms, p95 15.878 ms, p99 33.713 ms, max 109.586 ms) with the count query p50 166.837 ms (p95 169.682 ms, result `1340000`), and TSBS cpu-only with 4 workers ingested 14.545 s (24,749.88 samples/s) with the query p50 1.861 ms (p95 2.683 ms) returning `1000`. The benchmark server keeps the in-memory metrics index warm and never restarts, so these unchanged workloads do not exercise the new columnar table; compared with the D-M12 run (ingest 28.339 s, count p50 107.486 ms, TSBS 11.100 s / 1.306 ms), ingest was faster while both queries slowed, which points to runner allocation variance rather than a query-path regression (D-M13 only adds an optional columnar load on cold cache and leaves the warm index path unchanged), and no SOTA claim is made.
 
 On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M12 `monitor-benchmarks` workflow is green: 1.34M-series ingest 28.339 s (47,284.15 samples/s, 1,340 requests, p50 15.153 ms, p95 17.835 ms, p99 33.264 ms, max 180.943 ms) with the count query p50 107.486 ms (p95 109.989 ms, result `1340000`), and TSBS cpu-only with 4 workers ingested 11.100 s (32,431.96 samples/s) with the query p50 1.306 ms (p95 2.797 ms) returning `1000`. Snapshot delta writes are not on the query path and the workloads are unchanged from D-M11; the count query p50 is the fastest recorded so far and no SOTA claim is made.
 

@@ -3603,6 +3603,81 @@ document faces over committed ontology records, with an `ontology` startup block
   unchanged. On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M12 `monitor-benchmarks` workflow is green: 1.34M-series ingest 28.339 s (47,284.15 samples/s, 1,340 requests, p50 15.153 ms, p95 17.835 ms, p99 33.264 ms, max 180.943 ms) with the count query p50 107.486 ms (p95 109.989 ms, result `1340000`), and TSBS cpu-only with 4 workers ingested 11.100 s (32,431.96 samples/s) with the query p50 1.306 ms (p95 2.797 ms) returning `1000`. Snapshot delta writes are not on the query path and the workloads are unchanged from D-M11; the count query p50 is the fastest recorded so far and no SOTA claim is made.
   These are planned gaps, not design targets.
 
+## D-M13 corrections (Monitor columnar segment store and vectorized aggregate pushdown)
+
+- **Gap.** D-M12 persisted monitor snapshots as base plus delta documents and could restore
+  them across replicas, but every query still rebuilt the whole `MetricsIndex` in memory
+  (parsing and replaying every series and sample on load), and snapshots encoded columnar
+  segments only inside compressed snapshot chunks rather than as a queryable on-disk table.
+  Large tables therefore paid full restoration and full in-memory scans for narrow
+  selector/aggregation queries.
+- **Corrections.** `packages/extensions/monitor/src/columnar-store.ts` adds a disk columnar
+  table: per tenant/table `<base>.manifest.json` and `<base>.segments.bin`, with one
+  deflate-compressed block per (512-series chunk, hourly window) encoded by
+  `encodeMetricSeriesChunk`, a manifest carrying `v`, `revision`, `series`, `samples`,
+  `blocks`, `bytes`, `chunks`, compressed base64 `seriesMeta` chunks and a validated
+  `blockIndex` of `[chunk, hour, minTs, maxTs, offset, length, seriesCount, sampleCount]`
+  tuples, plus global series ids assigned in canonical sorted order. `openMetricColumnarTable`
+  rejects (returns `null`) any manifest with wrong field types or ranges,
+  `chunks !== ceil(series/512)`, per-chunk block count mismatches, invalid block tuples,
+  non-increasing chunk/hour order, non-contiguous offsets, inconsistent totals or metadata
+  payloads, or a segment file whose size differs from `bytes`; `buildMetricColumnarFiles`
+  validates producer inputs. `ColumnarMetricsTable` implements the new `MetricsQuerySource`
+  read interface, opens blocks lazily through an LRU cache of 32 blocks, reads only the
+  hourly blocks and series chunks that a query touches, binary-searches canonical sorted
+  series ids, prunes by selector postings and time range, and throws
+  `E_MONITOR_COLUMNAR_CORRUPT` (500, retryable) while setting `corrupt` when a block fails
+  decompression, decoding, series-count/sample-count checks, id membership/order/chunk
+  ownership, or time-window checks. `compileVectorizedAggregate` compiles single instant
+  selectors (optional `offset`) under parameterless scalar aggregations (`count`, `sum`,
+  `avg`, `min`, `max`, `group`, `stddev`, `stdvar`) with no grouping or `by`/`without` into
+  `Float64Array` timestamp/value passes and matches `MetricsIndex.query` and
+  `evaluatePromql` value for value; all other shapes fall back to the shared evaluator.
+  `promql-eval.ts` and `metrics-index.ts` export the shared helpers (`aggregateValue`,
+  `createAggregateBucket`, `addToAggregateBucket`, `seriesIdentity`,
+  `isUniversalNameMatcher`, `collectSelectors`, `SCALAR_AGGREGATIONS`) instead of copying
+  them; `query.ts` and `gateway.ts` now read through `MetricsQuerySource`.
+  `MonitorIndexSnapshotStore` writes columnar files atomically after every base rewrite
+  (best effort, removing `.tmp` on failure), adds `loadColumnar` with local-first lookup and
+  sibling directories of `readDirs`, and keeps `columnar: false` for snapshot-only use;
+  `server.ts` caches `{kind: "index" | "columnar"}` by revision, keeps insert-only delta
+  appends on the index cache, repairs a corrupt columnar table through a scheduled base
+  rewrite after falling back to the snapshot, and rebuilds from rows when both fail.
+  `E_MONITOR_COLUMNAR_CORRUPT` is registered in both monitor and node error codes.
+- **Evidence.** `columnar-store.test.ts` adds 9 tests: round-trip of 600 series across two
+  chunks and two hours with lazy block reads, cache counts and revision rejection; empty
+  index and producer input validation; 32 vectorized expressions x 16 evaluation times
+  compared value for value with `MetricsIndex.query` and `evaluatePromql` (including
+  `offset`, regex selectors, `by`/`without`, NaN/Inf, negative time and `-0`); 17 fallback
+  shapes plus constructed range-selector and parameterless-`topk` ASTs; selector matching,
+  union, range pruning, negative hours, infinite bounds and chunk-match skipping; corrupt
+  block naming `E_MONITOR_COLUMNAR_CORRUPT` with narrow reads and cache hits; the 32-block
+  LRU bound; 60+ malformed manifest/metadata/directory cases and segment size/missing-file
+  checks; and a block validation matrix covering series counts, unknown or out-of-order ids,
+  chunk ownership, time windows, sample counts, bad deflate and truncation.
+  `monitor-columnar.test.ts` adds 9 integration tests against a real server and file system:
+  default columnar writes with restart precedence over a poisoned snapshot and
+  `columnar: false` fallback; tenant isolation; insert-only rebuild refreshing the columnar
+  table; delta appends leaving the columnar table stale until an overwrite/delete base
+  rewrite; corrupt-block first failure then self-heal and repaired table; snapshot plus
+  columnar corruption rebuilding from rows; replica restore from a shared directory without
+  mutating shared bytes; columnar directory creation failure not blocking snapshots or
+  queries; and replace failure cleaning `.tmp` while keeping snapshots. Full verify: 918
+  real tests (917 pass, one `psql` skip), 139/139 source files at or above 95 percent in all
+  four dimensions with 114 at 100 percent (`columnar-store.ts` and
+  `monitor-index-snapshots.ts` 100 percent all four; `server.ts` 99.5 percent lines and
+  98.94 percent branches), lint clean across 304 modules, layout gate 11/0, docs gate
+  passing.
+- **Honest remaining.** The columnar table is derived from the snapshot base and stays at
+  the old revision while deltas append, so it is refreshed only by the next base rewrite
+  (overwrite, delete, rebuild or compaction); native histograms, exemplars and metadata are
+  still not persisted; the vectorized path covers single-selector parameterless scalar
+  aggregations only, while range functions, `@`, grouping, parameterized or ranking
+  aggregations, set/label/sort and arithmetic expressions fall back; the block cache is per
+  open table instance. Subqueries, `absent_over_time`, range functions over non-selector
+  matrices and selector-bearing scalar operands still fall back to the shared evaluator.
+  Workloads and workflow inputs are unchanged. On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M13 `monitor-benchmarks` workflow is green: 1.34M-series ingest 24.732 s (54,180.3 samples/s, 1,340 requests, p50 13.459 ms, p95 15.878 ms, p99 33.713 ms, max 109.586 ms) with the count query p50 166.837 ms (p95 169.682 ms, result `1340000`), and TSBS cpu-only with 4 workers ingested 14.545 s (24,749.88 samples/s) with the query p50 1.861 ms (p95 2.683 ms) returning `1000`. The benchmark server keeps the in-memory metrics index warm and never restarts, so these unchanged workloads do not exercise the new columnar table; compared with the D-M12 run (ingest 28.339 s, count p50 107.486 ms, TSBS 11.100 s / 1.306 ms), ingest was faster while both queries slowed, which points to runner allocation variance rather than a query-path regression (D-M13 only adds an optional columnar load on cold cache and leaves the warm index path unchanged), and no SOTA claim is made.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

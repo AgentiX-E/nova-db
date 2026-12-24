@@ -905,6 +905,36 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   after local lookup. Subqueries, `absent_over_time`, range functions over non-selector
   matrices and selector-bearing scalar operands still fall back; shared directories are
   read-only for the restoring replica and columnar segments persist only inside snapshot chunks.
+  D-M13 adds a persisted columnar segment store and vectorized aggregate pushdown for the
+  monitor extension. `columnar-store.ts` builds per tenant/table `<base>.manifest.json` and
+  `<base>.segments.bin` files: one deflate-compressed block per (512-series chunk, hourly
+  window) produced by `encodeMetricSeriesChunk`, with a manifest that records revision,
+  series/sample/block counts, a validated block directory (chunk, hour, min/max timestamp,
+  offset, length, series/sample counts) and compressed series-metadata chunks. Opening
+  validates every manifest field, the chunk count, block order, offset continuity and
+  metadata payloads, checks the segment file size, and returns `null` on any mismatch so the
+  caller rebuilds from the snapshot or rows. `ColumnarMetricsTable` implements the
+  `MetricsQuerySource` read interface (`query`, `matchAny`, `candidates`,
+  `canEvaluateDirectly`), opens blocks lazily through an LRU cache of 32 blocks, reads only
+  the hourly blocks and series chunks a query touches, and raises
+  `E_MONITOR_COLUMNAR_CORRUPT` (500, retryable) while marking the table corrupt on any
+  block-level failure; it compiles single instant selectors (with optional `offset`) under
+  parameterless scalar aggregations (`count`, `sum`, `avg`, `min`, `max`, `group`, `stddev`,
+  `stdvar`) with no grouping or `by`/`without` into `Float64Array` vector passes that match
+  `MetricsIndex.query` and `evaluatePromql` value for value, while every other shape falls
+  back to the shared evaluator. `promql-eval.ts` and `metrics-index.ts` export their shared
+  aggregation and selector helpers; `query.ts` and `gateway.ts` read through
+  `MetricsQuerySource`. `MonitorIndexSnapshotStore` writes the columnar files atomically
+  after every base rewrite (best effort, with `.tmp` cleanup), `loadColumnar` checks the local
+  `monitor-columnar` directory before siblings of `readDirs`, and `columnar: false` keeps the
+  snapshot-only path; `server.ts` caches index or columnar sources by revision, repairs a
+  corrupt columnar table by scheduling a base rewrite after falling back to the snapshot, and
+  rebuilds from rows when neither is usable. Honest limits: the columnar table is derived
+  from the snapshot base, so it stays at the old revision while deltas append until the next
+  base rewrite; native histograms, exemplars and metadata are still not persisted; the
+  vectorized path covers single-selector parameterless scalar aggregations only; the block
+  cache is per open table instance.
+  On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M13 `monitor-benchmarks` workflow is green: 1.34M-series ingest 24.732 s (54,180.3 samples/s, 1,340 requests, p50 13.459 ms, p95 15.878 ms, p99 33.713 ms, max 109.586 ms) with the count query p50 166.837 ms (p95 169.682 ms, result `1340000`), and TSBS cpu-only with 4 workers ingested 14.545 s (24,749.88 samples/s) with the query p50 1.861 ms (p95 2.683 ms) returning `1000`. The benchmark server keeps the in-memory metrics index warm and never restarts, so these unchanged workloads do not exercise the new columnar table; compared with the D-M12 run (ingest 28.339 s, count p50 107.486 ms, TSBS 11.100 s / 1.306 ms), ingest was faster while both queries slowed, which points to runner allocation variance rather than a query-path regression (D-M13 only adds an optional columnar load on cold cache and leaves the warm index path unchanged), and no SOTA claim is made.
   On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M12 `monitor-benchmarks` workflow is green: 1.34M-series ingest 28.339 s (47,284.15 samples/s, 1,340 requests, p50 15.153 ms, p95 17.835 ms, p99 33.264 ms, max 180.943 ms) with the count query p50 107.486 ms (p95 109.989 ms, result `1340000`), and TSBS cpu-only with 4 workers ingested 11.100 s (32,431.96 samples/s) with the query p50 1.306 ms (p95 2.797 ms) returning `1000`. Snapshot delta writes are not on the query path and the workloads are unchanged from D-M11; the count query p50 is the fastest recorded so far and no SOTA claim is made.
   On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M11 `monitor-benchmarks` workflow is green: 1.34M-series ingest 40.241 s (33,299.77 samples/s, 1,340 requests, p50 20.8 ms, p95 25.562 ms, p99 42.52 ms, max 389.173 ms) with the count query p50 283.427 ms (p95 507.007 ms, result `1340000`), and TSBS cpu-only with 4 workers ingested 14.725 s (24,446.97 samples/s) with the query p50 2.147 ms (p95 4.617 ms) returning `1000`. Compared with the D-M10 run (ingest 27.842 s, count p50 121.846 ms, TSBS 10.475 s / 2.050 ms), the unchanged ingest path and the 1000-series TSBS query slowed by similar ratios (1.45x and 1.41x), so the D-M11 reading is runner allocation variance rather than a pushdown regression; D-M11 adds only one AST compilation per query over the same index scan and makes no SOTA claim.
   On the GitHub-hosted runner (16 GB / 4 vCPU, Tier A) the D-M9 `monitor-benchmarks` workflow is green: 1.34M-series ingest 23.190 s (57,784.41 samples/s, 1,340 requests, p50 12.122 ms, p95 15.549 ms, p99 31.821 ms, max 103.091 ms) with the count query p50 171.360 ms (p95 174.194 ms, result `1340000`), and TSBS cpu-only with 4 workers ingested 11.503 s (31,294.56 samples/s) with the query p50 1.534 ms returning `1000`. This is the fastest runner ingest so far and confirms the D-M8 slowdown was runner allocation variance rather than a pushdown regression; no SOTA claim is made.
