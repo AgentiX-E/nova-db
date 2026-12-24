@@ -19,6 +19,7 @@ import {
   SPARQL_ALGEBRA_COVERAGE,
   type RdfTerm,
   type SparqlRemoteSlice,
+  type SparqlResult,
   type SparqlServiceRequest,
   type SparqlServiceSeed,
 } from '../ontology/index.ts';
@@ -114,6 +115,11 @@ export interface QueryExecuteOptions {
     seed: SparqlServiceSeed,
     endpointIri: string | null,
   ) => void;
+  /**
+   * Receives the term-level SPARQL result of the evaluated query. Callers that
+   * run a discovery pass pass this only to the final evaluation.
+   */
+  readonly captureResult?: (result: SparqlResult) => void;
 }
 
 function unsupported(message: string): never {
@@ -667,6 +673,7 @@ function executeSparqlQuery(
       ? {}
       : { probeServices: (key: string, iri: string) => probe.push({ key, iri }) }),
     ...(options?.seedServices === undefined ? {} : { seedServices: options.seedServices }),
+    ...(options?.captureResult === undefined ? {} : { captureResult: options.captureResult }),
   });
   const limit = bodyLimit ?? env.defaultPageSize;
   const page = paginateByIndex(evaluation.rows as readonly JsonValue[], body.cursor as string | undefined, limit, env);

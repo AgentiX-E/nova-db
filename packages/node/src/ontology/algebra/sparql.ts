@@ -71,6 +71,7 @@ const WRITE_KEYWORDS: ReadonlySet<string> = new Set([
   'COPY',
   'MOVE',
   'ADD',
+  'WITH',
 ]);
 const AGGREGATE_FUNCTIONS: ReadonlySet<string> = new Set([
   'COUNT',
@@ -524,6 +525,8 @@ export interface SparqlOptions {
     seed: SparqlServiceSeed,
     endpointIri: string | null,
   ) => void;
+  /** Receives the term-level result of the evaluation that produced this return value. */
+  readonly captureResult?: (result: SparqlResult) => void;
 }
 
 /** Evaluation result: projected rows plus the operators actually exercised. */
@@ -533,6 +536,28 @@ export interface SparqlEvaluation {
   readonly federated: boolean;
   readonly anchors: readonly QueryAnchor[];
 }
+
+/** Term-level SELECT result: projected variable order plus one optional cell per row. */
+export interface SparqlSelectResult {
+  readonly kind: 'select';
+  readonly variables: readonly string[];
+  readonly rows: readonly (readonly (RdfTerm | undefined)[])[];
+}
+
+/** Term-level ASK result. */
+export interface SparqlAskResult {
+  readonly kind: 'ask';
+  readonly boolean: boolean;
+}
+
+/** Term-level graph result for CONSTRUCT and DESCRIBE queries. */
+export interface SparqlGraphResult {
+  readonly kind: 'graph';
+  readonly triples: readonly RdfTriple[];
+}
+
+/** Term-level query result before NovaDB row projection and pagination. */
+export type SparqlResult = SparqlSelectResult | SparqlAskResult | SparqlGraphResult;
 
 function sparqlParseError(expected: string, got: string): never {
   throw new NovaError('SPARQL_PARSE_ERROR', `expected ${expected} but found ${got}`, { expected, got });
@@ -4176,6 +4201,36 @@ function bindingToRow(query: SelectQuery, binding: Binding): Record<string, Json
   return row;
 }
 
+/**
+ * Build the term-level SELECT result. Explicit projections keep their declared
+ * order (first occurrence wins for duplicate names); `SELECT *` reports the
+ * sorted union of variables bound by at least one solution.
+ */
+function selectProjection(
+  query: SelectQuery,
+  bindings: readonly Binding[],
+): { readonly variables: readonly string[]; readonly rows: readonly (readonly (RdfTerm | undefined)[])[] } {
+  let variables: string[];
+  if (query.star) {
+    const names = new Set<string>();
+    for (const binding of bindings) {
+      for (const name of binding.keys()) if (!isInternalVar(name)) names.add(name);
+    }
+    variables = [...names].sort(compareStrings);
+  } else {
+    const seen = new Set<string>();
+    variables = [];
+    for (const item of query.projection) {
+      const name = item.kind === 'var' ? item.name : item.alias;
+      if (seen.has(name)) continue;
+      seen.add(name);
+      variables.push(name);
+    }
+  }
+  const rows = bindings.map((binding) => variables.map((name) => binding.get(name)));
+  return { variables, rows };
+}
+
 function applySolutionModifiers(
   solutions: readonly Binding[],
   orderBy: readonly OrderCondition[],
@@ -4346,6 +4401,7 @@ export function evaluateSparql(
     const base = evaluateGroup(parsed.parsed.group, [new Map()], ctx);
     const bound = parsed.parsed.trailingValues === null ? base : joinSolutionSets(base, evaluateValues(parsed.parsed.trailingValues));
     const found = bound.length > 0;
+    options.captureResult?.({ kind: 'ask', boolean: found });
     return {
       rows: [{ boolean: found }],
       operators: parsed.operators,
@@ -4354,16 +4410,20 @@ export function evaluateSparql(
     };
   }
   if (parsed.parsed.kind === 'construct') {
+    const triples = evaluateConstruct(parsed.parsed.query, ctx);
+    options.captureResult?.({ kind: 'graph', triples });
     return {
-      rows: triplesToRows(evaluateConstruct(parsed.parsed.query, ctx)),
+      rows: triplesToRows(triples),
       operators: parsed.operators,
       federated: ctx.anchors.length > 0,
       anchors: ctx.anchors,
     };
   }
   if (parsed.parsed.kind === 'describe') {
+    const triples = evaluateDescribe(parsed.parsed.query, ctx);
+    options.captureResult?.({ kind: 'graph', triples });
     return {
-      rows: triplesToRows(evaluateDescribe(parsed.parsed.query, ctx)),
+      rows: triplesToRows(triples),
       operators: parsed.operators,
       federated: ctx.anchors.length > 0,
       anchors: ctx.anchors,
@@ -4371,6 +4431,12 @@ export function evaluateSparql(
   }
   const query = parsed.parsed.query;
   const bindings = selectSolutions(query, ctx);
+  const projection = selectProjection(query, bindings);
+  options.captureResult?.({
+    kind: 'select',
+    variables: projection.variables,
+    rows: projection.rows,
+  });
   return {
     rows: bindings.map((binding) => bindingToRow(query, binding)),
     operators: parsed.operators,

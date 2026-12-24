@@ -241,7 +241,9 @@ Errors use `application/problem+json`:
 | `FEDERATED_REMOTE_FAILED` | 503 | Remote `SERVICE` endpoint was unreachable or returned a non-200 status; retryable, `context.status` is the status or `null` |
 | `SERVICE_QUOTA_EXCEEDED` | 429 | Sliding one-minute `federation.quotaPerMinute` window is exhausted; `Retry-After` and `context.retryAfterSeconds` are present |
 | `SPARQL_POISON_GRAPH` | 422 | Property path visited more than 1024 distinct nodes, or a remote `SERVICE` slice exceeded `federation.maxPathNodes` bindings |
-| `WRITE_STATEMENT_REJECTED` | 422 | SPARQL update statement (`INSERT`, `DELETE`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD`) sent to the read-only query endpoint |
+| `WRITE_STATEMENT_REJECTED` | 422 | SPARQL update statement (`INSERT`, `DELETE`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD`, `WITH`), `application/sparql-update` body, form `update=` field, `?update=` parameter or any Graph Store write method |
+| `SPARQL_NOT_ACCEPTABLE` | 406 | The `Accept` header matches no representation offered for the result kind (SELECT: JSON or TSV; ASK: JSON; CONSTRUCT/DESCRIBE and Graph Store: N-Triples or Turtle) |
+| `SPARQL_UNSUPPORTED_MEDIA_TYPE` | 415 | `POST /sparql` content type is not `application/sparql-query`, `application/x-www-form-urlencoded` or `application/sparql-update` |
 | `BAD_CODEC` | 400 | `ONTOLOGY_LOAD` requested an unsupported `encodingTag`; accepted tags are `nt`, `ttl`, `trig` and `rdfxml` |
 | `E_STALE_RULESET` | 409 | `assess` pinned a `closureEpoch` older than the stored rule set; `context.publishedClosureEpoch` is current |
 | `ONTOLOGY_INCONSISTENT` | 422 | Closure derived a node typed as two disjoint classes; `context.disjointPair` names the pair |
@@ -488,6 +490,62 @@ carries the watermark that produced it.
 Every committed table definition also emits a content-addressed table manifest
 (`tm-<hash16>`) under `GET /manifests` and `GET /manifests/{id}`; the same record is echoed by
 `GET /cluster?include=manifests`.
+
+#### 7.2.1 SPARQL 1.1 Protocol surface (D-N6t)
+
+Beyond `POST /queries`, NovaDB exposes a SPARQL 1.1 Protocol surface on `/sparql` and
+`/sparql/graph` under the same tenant, authorization and `SERVICE` federation pipeline. Every
+response (including protocol errors) carries `x-novadb-route: novadb/sparql`; successful
+protocol responses are not wrapped in the NovaDB envelope and include `x-nova-applied` with the
+applied LSN.
+
+```bash
+# POST query body (application/sparql-query); default is SPARQL Results JSON
+curl -sS -X POST https://novadb.example/sparql \
+  -H 'Content-Type: application/sparql-query' \
+  -H 'Accept: application/sparql-results+json' \
+  --data 'SELECT ?s ?name WHERE { ?s <urn:name> ?name } ORDER BY ?s'
+
+# GET query with tab-separated results
+curl -sS 'https://novadb.example/sparql?query=SELECT%20%3Fs%20WHERE%20%7B%20%3Fs%20%3Curn%3Aname%3E%20%3Fname%20%7D' \
+  -H 'Accept: application/sparql-results+tsv'
+
+# ASK returns {"head":{},"boolean":...}; CONSTRUCT/DESCRIBE return N-Triples or Turtle
+curl -sS -X POST https://novadb.example/sparql \
+  -H 'Content-Type: application/sparql-query' -H 'Accept: text/turtle' \
+  --data 'CONSTRUCT { ?s <urn:label> ?name } WHERE { ?s <urn:name> ?name }'
+
+# Graph Store read (GET only): merged default graph or one persisted named graph
+curl -sS 'https://novadb.example/sparql/graph?default'
+curl -sS 'https://novadb.example/sparql/graph?graph=urn:g1' -H 'Accept: text/turtle'
+```
+
+| Request | Result |
+|---|---|
+| `GET /sparql?query=...` | Query text comes from the URL; `?update=` is refused |
+| `POST /sparql` with `application/sparql-query` | Query text is the raw UTF-8 body |
+| `POST /sparql` with `application/x-www-form-urlencoded` | Form field `query=` carries the text |
+| `POST /sparql` with `application/sparql-update` or form `update=` | `422 WRITE_STATEMENT_REJECTED` (`context.protocol: "sparql"`, `context.channel`) |
+| Query text starting with `INSERT`, `DELETE`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD` or `WITH` | `422 WRITE_STATEMENT_REJECTED` (`context.hint: "mutate items through the item API"`) |
+| `default-graph-uri` or `named-graph-uri` parameter or form field | `422 E_SEMANTIC_UNSUPPORTED` (`context.feature: "PROTOCOL_DATASET_PARAMS"`) |
+| Unsupported request media type | `415 SPARQL_UNSUPPORTED_MEDIA_TYPE` with the supported list |
+| `Accept` with no matching representation | `406 SPARQL_NOT_ACCEPTABLE` with the supported list |
+| `GET /sparql/graph?default` or `?graph=<iri>` | `200` N-Triples (default) or Turtle; `404 E_NOT_FOUND` for an absent named graph |
+| `PUT`/`POST`/`DELETE`/`PATCH /sparql/graph` | `422 WRITE_STATEMENT_REJECTED` (`context.protocol: "graph-store"`, `context.method`); zero writes |
+
+Result serialization follows the W3C formats: JSON bindings carry typed terms (`uri`,
+`bnode`, `literal` with `xml:lang` or `datatype`; unbound cells are omitted), TSV uses a
+`?var` header line with N-Triples term syntax and empty unbound cells, and graph results are
+deterministically sorted and deduplicated N-Triples (also valid Turtle). Protocol results are
+the complete term-level multiset captured before NovaDB envelope pagination, so they are not
+truncated by `limits.defaultPageSize`; a query's own `LIMIT`/`OFFSET` still applies. `SELECT *`
+reports the sorted union of bound variables; an explicit projection keeps its declared order
+and duplicate projection names collapse to their first occurrence. `Accept` negotiation honours
+q-values, range specificity (`type/subtype` over `type/*` over `*/*`) and the earliest client
+range, falling back to JSON for SELECT/ASK and N-Triples for graphs when `Accept` is absent.
+Graph Store reads cover only the `GET` subset and return the merged default graph of the
+tenant's ontology rule sets (or the selected named graph); loading ontology data stays on
+`POST /jobs` with `kind: "ONTOLOGY_LOAD"`.
 
 ### 7.3 Run a background job
 

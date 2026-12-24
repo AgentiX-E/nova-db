@@ -4121,6 +4121,77 @@ document faces over committed ontology records, with an `ontology` startup block
   and cross-query slice caching are not implemented; TSV product output, SPARQL Update/Graph
   Store and OWL-Direct/OWL-RDF-Based/RIF entailment remain future work.
 
+## D-N6t corrections (SPARQL 1.1 Protocol surface, TSV results and rejection matrix)
+
+- **Gap addressed.** The pinned query-evaluation suite and the `/queries` envelope exposed
+  complete SPARQL semantics over a JSON envelope, but no SPARQL 1.1 Protocol surface: no
+  `/sparql` endpoint, no W3C result formats, and no explicit HTTP refusal matrix for Update
+  and Graph Store writes. Competitors publish Protocol/Graph Store conformance, so clients
+  could not use standard SPARQL clients or result parsers against NovaDB.
+- **Implementation.** `packages/node/src/ontology/algebra/sparql.ts` now returns a
+  term-level `SparqlResult` (`select` with ordered variables and optional term cells, `ask`
+  with a boolean, `graph` with triples) through an optional `captureResult` callback on the
+  final evaluation; `selectProjection` keeps explicit projection order and collapses
+  duplicate names, while `SELECT *` reports the sorted union of bound variables. The
+  evaluator's existing row shape and pagination are unchanged. `WRITE_KEYWORDS` gains `WITH`
+  so every SPARQL Update leading form is refused with `WRITE_STATEMENT_REJECTED` instead of
+  a parse error.
+  `packages/node/src/ontology/algebra/sparql-results.ts` serializes SPARQL Results JSON
+  (`uri`/`bnode`/`literal` terms with `xml:lang` or `datatype`, unbound cells omitted),
+  SPARQL Results TSV (`?var` header, N-Triples lexical terms, escaped literals, empty
+  unbound cells) and deterministic deduplicated sorted N-Triples graphs (also valid Turtle).
+  `packages/node/src/http/sparql-protocol.ts` implements Accept negotiation (q-values,
+  specificity `type/subtype` over `type/*` over `*/*`, earliest client range, server
+  preference, invalid ranges skipped, `406 SPARQL_NOT_ACCEPTABLE` when nothing matches),
+  request resolution for GET `?query=`, `application/sparql-query` bodies and
+  `application/x-www-form-urlencoded` forms, named refusal of `application/sparql-update`
+  bodies, form `update=`, `?update=` and `default-graph-uri`/`named-graph-uri` dataset
+  parameters, `415 SPARQL_UNSUPPORTED_MEDIA_TYPE` for other media types, Graph Store target
+  validation (`?default` or `?graph=<absolute IRI>`), and Graph Store write refusal.
+  `packages/node/src/http/server.ts` registers `GET`/`POST /sparql`, `GET /sparql/graph` and
+  `PUT`/`POST`/`DELETE`/`PATCH /sparql/graph`, adds raw-body media types for SPARQL/RDF
+  payloads, maps the paths to `novadb.query:execute` authorization, returns raw protocol
+  responses with `x-nova-applied` and `x-novadb-route: novadb/sparql` (also on errors), and
+  routes protocol queries through `queryWithServiceFederation` with the final result captured
+  before envelope pagination. `packages/node/src/store/engine.ts` adds `readOntologyGraph`
+  for merged default-graph and named-graph reads (`404 E_NOT_FOUND` for an absent named
+  graph). `packages/node/src/errors.ts` adds `SPARQL_NOT_ACCEPTABLE` (406) and
+  `SPARQL_UNSUPPORTED_MEDIA_TYPE` (415).
+- **Correctness.** Protocol results are the complete term-level multiset captured from the
+  same deterministic evaluation used by `/queries`, so `SERVICE` federation, seeds, anchors,
+  tenant isolation and authorization are identical; pagination is bypassed so protocol
+  clients never silently receive a truncated result set. `ORDER BY`-free queries keep the
+  evaluator's deterministic order, and graph serialization deduplicates and sorts lines.
+  Accept matching follows RFC 7231 precedence: the most specific matching range determines a
+  candidate's quality (an exact `q=0` excludes that type even when `*/*` has a positive
+  quality), then candidates are compared by quality, specificity, client order and server
+  preference. Every write refusal is raised before any engine call, and tests assert an
+  unchanged LSN and unchanged graph content after the matrix.
+- **Tests and gate evidence.** `packages/node/test/sparql-protocol.test.ts` adds 12 real
+  tests: formatter unit tests (typed JSON terms, TSV escaping and unbound cells, graph
+  deduplication/sorting), the full Accept negotiation matrix, request-channel resolution
+  including dataset parameters and unsupported media types, Graph Store target validation,
+  real-HTTP JSON/TSV/ASK/star/duplicate-projection responses with protocol headers, 406 and
+  415 paths, CONSTRUCT/DESCRIBE N-Triples/Turtle serialization, the 11-form update-text
+  refusal matrix plus `application/sparql-update`/form/URL channels, Graph Store default and
+  named graph reads with write refusals and absent-graph 404, pagination bypass with tenant
+  isolation, and a real-HTTP `SERVICE` query through the protocol endpoint. Local
+  `pnpm run verify` exits 0: 978 real tests (977 pass, one `psql` skip, zero fail), 142/142
+  source files at or above 95 percent in all four dimensions (116 at 100 percent;
+  `sparql-results.ts` 100/100/100/100, `sparql-protocol.ts` 100/100/100/100,
+  `sparql.ts` 98.65/98.65/100/96.47, `store/query.ts` 98.44/98.44/97.05/99.36,
+  `http/server.ts` 99.52/99.52/100/98.95), lint clean across 313 modules and layout gate 11
+  packages with zero deviations. `pnpm run verify:sparql` readback
+  is unchanged: 68/68 positive syntax, 41/41 negative syntax, 299/299 query evaluation, 30
+  named unsupported, per-regime 36/36, 3/3, 1/1.
+- **Honest remaining.** The protocol profile omits SPARQL Results XML and CSV and the
+  Service Description document; Graph Store covers only `GET` of the merged default graph
+  and persisted named graphs (no per-rule-set selector, no quads endpoint, no `HEAD`/`OPTIONS`
+  negotiation); `POST /sparql` accepts no `default-graph-uri`/`named-graph-uri` dataset
+  overrides; chunked remote fetching, join reordering and cross-query slice caching remain
+  future work; OWL-Direct/OWL-RDF-Based/RIF entailment and the 30 outside-profile query
+  cases are still unimplemented.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

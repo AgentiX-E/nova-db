@@ -6,6 +6,7 @@ import {
   serviceSliceKey,
   type ServiceFederationClient,
   type SparqlRemoteSlice,
+  type SparqlResult,
   type SparqlServiceRequest,
 } from '../ontology/index.ts';
 
@@ -36,9 +37,16 @@ export async function queryWithServiceFederation(
   client: ServiceFederationClient,
   body: unknown,
   tenant: string,
+  captureResult?: (result: SparqlResult) => void,
 ): Promise<QueryExecution> {
   const requests = engine.inspectServices(body, tenant);
-  if (requests.length === 0) return engine.query(body, tenant);
+  if (requests.length === 0) {
+    return engine.query(
+      body,
+      tenant,
+      captureResult === undefined ? undefined : { captureResult },
+    );
+  }
   const localWatermark: QueryWatermark = {
     groupId: '1',
     lsn: engine.lsn,
@@ -85,5 +93,8 @@ export async function queryWithServiceFederation(
       }
     }
   }
-  return engine.query(body, tenant, { remote });
+  return engine.query(body, tenant, {
+    remote,
+    ...(captureResult === undefined ? {} : { captureResult }),
+  });
 }

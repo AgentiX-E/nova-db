@@ -91,8 +91,19 @@ import {
   type GroundingDocument,
   type GroundingTableDefinition,
   type RdfTriple,
+  type SparqlResult,
 } from '../ontology/index.ts';
 import { OntologyLearningService } from '../service/ontology-learning.ts';
+import {
+  SPARQL_PROTOCOL_ROUTE,
+  SPARQL_PROTOCOL_ROUTE_HEADER,
+  isSparqlProtocolPath,
+  rejectGraphStoreWrite,
+  renderGraphStoreGraph,
+  renderSparqlResult,
+  resolveGraphStoreTarget,
+  resolveSparqlQueryRequest,
+} from './sparql-protocol.ts';
 
 const BASE_CAPABILITIES: readonly string[] = [
   'tables',
@@ -118,6 +129,19 @@ const IAM_PRINCIPAL_PATTERN =
   /^arn:aws:iam::\d{12}:(?:root|(?:user|role)\/[A-Za-z0-9+=,.@_-]+(?:\/[A-Za-z0-9+=,.@_-]+)*)$/;
 const IF_MATCH_PATTERN = /^"?v?(\d+)"?$/;
 const TABLE_QUERY_KEYS = new Set(['include']);
+const RAW_REQUEST_MEDIA_TYPES: ReadonlySet<string> = new Set([
+  'application/x-protobuf',
+  'application/openmetrics-text',
+  'text/plain',
+  'application/octet-stream',
+  'application/sparql-query',
+  'application/sparql-update',
+  'text/turtle',
+  'application/n-triples',
+  'application/rdf+xml',
+  'application/trig',
+  'application/n-quads',
+]);
 const ITEMS_QUERY_KEYS = new Set(['partitionValue', 'sortFrom', 'sortTo', 'order', 'cursor', 'limit']);
 const LIST_TABLES_QUERY_KEYS = new Set(['cursor', 'limit']);
 const ITEM_QUERY_KEYS = new Set(['sortKey']);
@@ -381,13 +405,7 @@ async function readBody(req: IncomingMessage, maxBytes: number, raw = false): Pr
   if (total === 0) return undefined;
   const contentType = headerValue(req.headers['content-type']);
   const mediaType = contentType === undefined ? '' : contentType.split(';')[0]!.trim().toLowerCase();
-  if (
-    raw ||
-    mediaType === 'application/x-protobuf' ||
-    mediaType === 'application/openmetrics-text' ||
-    mediaType === 'text/plain' ||
-    mediaType === 'application/octet-stream'
-  ) {
+  if (raw || RAW_REQUEST_MEDIA_TYPES.has(mediaType)) {
     return Buffer.concat(chunks);
   }
   const text = Buffer.concat(chunks).toString('utf8');
@@ -437,6 +455,7 @@ function resolvePrincipal(config: UserConfig, headers: IncomingMessage['headers'
 
 function dataPlaneOperation(method: string, pathname: string, ontologyEnabled: boolean): string | null {
   if (pathname === '/queries') return 'novadb.query:execute';
+  if (isSparqlProtocolPath(pathname)) return 'novadb.query:execute';
   if (ontologyEnabled) {
     if (pathname === '/v1/ontology/query') return 'novadb.ontology.projection:query';
     if (pathname === '/v1/ontology/reasoning/entail') return 'novadb.ontology.projection:entail';
@@ -464,7 +483,11 @@ function dataPlaneOperation(method: string, pathname: string, ontologyEnabled: b
   return null;
 }
 
-function writeProblem(res: ServerResponse, error: NovaError): void {
+function writeProblem(
+  res: ServerResponse,
+  error: NovaError,
+  routeHeaders: Readonly<Record<string, string>>,
+): void {
   const body = Buffer.from(JSON.stringify(error.toProblem()), 'utf8');
   const retryAfter = error.context?.retryAfterSeconds;
   const headers = (error as { readonly headers?: unknown }).headers;
@@ -475,6 +498,7 @@ function writeProblem(res: ServerResponse, error: NovaError): void {
     }
   }
   res.writeHead(error.status, {
+    ...routeHeaders,
     'content-type': 'application/problem+json; charset=utf-8',
     'content-length': String(body.length),
     ...extraHeaders,
@@ -1579,6 +1603,67 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     return { status: 200, results: outcome.results, applied: outcome.applied, barrier: 'READ_INDEX' };
   });
 
+  const executeSparqlProtocol = async (ctx: RequestContext): Promise<Reply> => {
+    const text = resolveSparqlQueryRequest({
+      method: ctx.method,
+      url: ctx.url,
+      contentType: headerValue(ctx.headers['content-type']),
+      body: ctx.body,
+    });
+    let result: SparqlResult | undefined;
+    const outcome = await queryWithServiceFederation(
+      engine,
+      serviceFederation,
+      { lang: 'sparql', text },
+      ctx.tenant,
+      (captured) => {
+        result = captured;
+      },
+    );
+    // The final evaluation always runs with the capture callback above.
+    const rendered = renderSparqlResult(result!, headerValue(ctx.headers.accept));
+    return {
+      status: 200,
+      applied: outcome.applied,
+      barrier: 'READ_INDEX',
+      raw: {
+        status: 200,
+        contentType: rendered.contentType,
+        headers: { ...rendered.headers, 'x-nova-applied': String(outcome.applied) },
+        body: rendered.body,
+      },
+    };
+  };
+
+  router.add('GET', '/sparql', (_params, ctx) => executeSparqlProtocol(ctx));
+  router.add('POST', '/sparql', (_params, ctx) => executeSparqlProtocol(ctx));
+
+  router.add('GET', '/sparql/graph', (_params, ctx) => {
+    const graph = resolveGraphStoreTarget(ctx.url);
+    const rendered = renderGraphStoreGraph(
+      engine.readOntologyGraph(ctx.tenant, graph),
+      headerValue(ctx.headers.accept),
+    );
+    return {
+      status: 200,
+      applied: engine.lsn,
+      barrier: 'READ_INDEX',
+      raw: {
+        status: 200,
+        contentType: rendered.contentType,
+        headers: { ...rendered.headers, 'x-nova-applied': String(engine.lsn) },
+        body: rendered.body,
+      },
+    };
+  });
+
+  for (const method of ['PUT', 'POST', 'DELETE', 'PATCH'] as const) {
+    router.add(method, '/sparql/graph', (_params, ctx) => {
+      resolveGraphStoreTarget(ctx.url);
+      rejectGraphStoreWrite(method);
+    });
+  }
+
   router.add('GET', '/manifests', (_params, ctx) => {
     checkQueryKeys(ctx.url, VIEW_LIST_QUERY_KEYS);
     const page = engine.listManifests(
@@ -2042,12 +2127,14 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     let releaseTenant: (() => void) | null = null;
     let openAiFacade = false;
+    let sparqlRoute = false;
     try {
       const url = new URL(req.url as string, 'http://localhost');
       openAiFacade = aiGateway !== null && aiGateway.isOpenAiPath(url.pathname);
       const method = req.method as string;
       let pathname = url.pathname;
       if (aiGateway !== null) pathname = aiGateway.normalizePath(pathname);
+      sparqlRoute = isSparqlProtocolPath(pathname);
       const assetLoader = staticAssets.get(url.pathname);
       if (assetLoader !== undefined) {
         if (method !== 'GET') {
@@ -2124,7 +2211,13 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     } catch (error) {
       const failure = error instanceof NovaError ? error : new NovaError('E_INTERNAL');
       if (openAiFacade && aiGateway !== null) writeOpenAiError(res, aiGateway.formatError(failure));
-      else writeProblem(res, failure);
+      else {
+        writeProblem(
+          res,
+          failure,
+          sparqlRoute ? { [SPARQL_PROTOCOL_ROUTE_HEADER]: SPARQL_PROTOCOL_ROUTE } : {},
+        );
+      }
     } finally {
       if (releaseTenant !== null) releaseTenant();
     }

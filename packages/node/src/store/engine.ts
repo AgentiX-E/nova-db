@@ -1234,6 +1234,20 @@ export class Engine {
       }));
   }
 
+  /**
+   * Asserted ontology triples for a Graph Store read: null selects the merged
+   * default graph of every rule set in the tenant, while a graph IRI selects
+   * that named graph and fails with E_NOT_FOUND when it is absent.
+   */
+  readOntologyGraph(tenant: string, graphIri: string | null): readonly RdfTriple[] {
+    if (graphIri === null) return this.#ontologyTriples(tenant, undefined);
+    const triples = this.#ontologyNamedGraphs(tenant, undefined).get(graphIri);
+    if (triples === undefined) {
+      throw new NovaError('E_NOT_FOUND', `named graph ${graphIri} is not present`, { graph: graphIri });
+    }
+    return triples;
+  }
+
   #queryEnvironment(tenant: string): QueryEnvironment {
     return {
       lsn: this.#lsn,

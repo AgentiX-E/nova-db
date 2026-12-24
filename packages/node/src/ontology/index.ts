@@ -3,6 +3,7 @@ export * from './semantics/turtle.ts';
 export * from './semantics/rdfxml.ts';
 export * from './reasoning/reasoning.ts';
 export * from './algebra/sparql.ts';
+export * from './algebra/sparql-results.ts';
 export * from './shacl/shacl.ts';
 export * from './federation/federation.ts';
 export * from './register.ts';

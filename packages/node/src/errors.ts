@@ -66,6 +66,8 @@ export type NovaErrorCode =
   | 'SPARQL_OFFSET_FORBIDDEN'
   | 'SPARQL_PATH_BUDGET_EXCEEDED'
   | 'SPARQL_POISON_GRAPH'
+  | 'SPARQL_NOT_ACCEPTABLE'
+  | 'SPARQL_UNSUPPORTED_MEDIA_TYPE'
   | 'SERVICE_IRI_NOT_ALLOWED'
   | 'FEDERATED_SNAPSHOT_UNANCHORED'
   | 'BAD_FEDERATED_RESPONSE'
@@ -360,6 +362,16 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
     retryable: false,
   },
   SPARQL_POISON_GRAPH: { status: 422, title: 'SPARQL_POISON_GRAPH', retryable: false },
+  SPARQL_NOT_ACCEPTABLE: {
+    status: 406,
+    title: 'SPARQL_NOT_ACCEPTABLE',
+    retryable: false,
+  },
+  SPARQL_UNSUPPORTED_MEDIA_TYPE: {
+    status: 415,
+    title: 'SPARQL_UNSUPPORTED_MEDIA_TYPE',
+    retryable: false,
+  },
   SERVICE_IRI_NOT_ALLOWED: {
     status: 422,
     title: 'SERVICE_IRI_NOT_ALLOWED',
