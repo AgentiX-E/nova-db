@@ -1137,6 +1137,14 @@ Data-plane calls are authorized through `novadb.ontology.projection:{query,entai
 and `novadb.ontology.document:read`; these five resource types join the delegated tenancy
 vocabulary.
 
+Both materialised closures (`rdfs` and `rl`) share the same vocabulary axioms before the
+profile rules fire (D-N6q): every predicate is typed `rdf:Property` (rdf1), every property is
+its own `rdfs:subPropertyOf` (rdfs6) and every class its own `rdfs:subClassOf` (rdfs10), and
+every `rdfs:domain`/`rdfs:range` declaration of a property fires (rdfs2/rdfs3) rather than
+only the first one. The vocabulary axioms apply to the graph's own vocabulary terms, so
+`rdf:type`, `rdfs:subClassOf`, `rdfs:subPropertyOf` and `rdf:Property` are themselves typed
+and reflexive.
+
 Honest limits: the in-kernel RL materialiser implements 17 of the 78 OWL 2 RL rules and 1 of
 the 17 false-headed rules (reported exactly in `coverage`, never as 78/78); the document face
 performs no attribute-level masking (`redacted: false`, `masked: []`); `checks.authz.bindingId`

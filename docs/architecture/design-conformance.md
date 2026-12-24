@@ -3941,6 +3941,71 @@ document faces over committed ontology records, with an `ontology` startup block
   cases still use local `qt:serviceData` simulations rather than live endpoints; and the
   production projection still refuses all `SERVICE` clauses by design.
 
+## D-N6q corrections (entailment regime scoring and RDFS closure completeness)
+
+- **Objective.** Score the 70 W3C entailment-regime manifests instead of skipping the whole
+  `entailment` directory, and use that scoring to find and fix real gaps in the product
+  closure rather than in the harness.
+- **Harness regime selection.** `inspectEntry` now parses `regimes` through
+  `readEntailmentRegimes`, which reads both `sd:entailmentRegime ent:X` and the list form
+  `sd:entailmentRegime ( ent:X ent:Y )`. `selectEntailmentRegime` picks the strongest regime
+  the product implements from the declared set (`RDFS`, then `D`, then `RDF`) and returns
+  `simple` when a case declares none. Cases whose declared set contains no supported regime
+  stay unsupported and are reported as `entailment-regime:<declared list>` instead of the
+  former blanket `entailment-regime`.
+- **Closure per regime.** `closeUnderRegime` closes the loaded data graph before evaluation:
+  `RDFS` calls `evaluateAssessment({profile: "rdfs", onInconsistency: "report"})`, `RDF`
+  adds the rdf1 typing of every predicate in the harness, and `D` keeps the value-space
+  equality of the shared term layer without materialising literal surrogates. The closed
+  graph goes through the real `evaluateSparql` evaluator and the existing multiset and
+  blank-node-isomorphism comparison.
+- **Product defects found and fixed in `packages/node/src/ontology/reasoning/reasoning.ts`.**
+  1. **rdfs2/rdfs3 dropped declarations.** `mapIriObjects` kept only the first
+     `rdfs:domain`/`rdfs:range` object per property, so a property with several
+     declarations only typed instances with one of them (the old `duplicateDomain` test
+     pinned the dropped declaration). `mapIriObjectLists` now groups every IRI object and
+     all declarations fire.
+  2. **Missing vocabulary axioms.** The closure never fired rdf1, rdfs6 or rdfs10, so
+     `rdf01` (ASK `ex:b rdf:type rdf:Property`), `rdfs05` and `rdfs11` (reflexive
+     subClassOf/subPropertyOf rows), `sparqldl-02`, `sparqldl-03` and
+     `paper-sparqldl-Q1-rdfs` missed expected answers. `applyVocabularyRules` now adds
+     `p rdf:type rdf:Property`, `p rdfs:subPropertyOf p` and `c rdfs:subClassOf c` for
+     every predicate and class in the snapshot under every runtime profile; the axioms
+     apply to the graph's own vocabulary too, so `rdf:type`, `rdfs:subClassOf`,
+     `rdfs:subPropertyOf` and `rdf:Property` are themselves typed and reflexive.
+- **Behavior changes.** `assess` and both projection closures now carry the vocabulary
+  axioms, so fact counts and closure digests differ from earlier builds. In
+  `packages/node/test/assess.test.ts` the `shared` budget case counts nine distinct nodes
+  (five data nodes plus the four vocabulary IRIs) instead of four, and the `duplicateDomain`
+  case expects both declared domain classes to type the subject. In
+  `packages/node/test/projection.test.ts` `evaluateProjectionEntail` reports derived facts
+  on an inconsistent graph while still reporting inconsistency instead of throwing.
+- **Readings.** Pinned W3C `rdf-tests` revision `dfc065739624865bf58f1aa608bfdbc8b0850345`
+  (`pnpm run verify:sparql`): positive syntax 68/68, negative syntax 41/41, query evaluation
+  **299/299** with zero mismatches (was 259/259), and **30** cases remain unsupported by
+  name: 26 declare only OWL-Direct and/or OWL-RDF-Based and 4 declare RIF. Per-regime score
+  printed as `ENTAILMENT SCORING` and stored by `--report`: `rdfs` 36/36, `rdf` 3/3,
+  `d` 1/1, `simple` 0.
+- **Diagnostic only.** Running the 26 OWL-only cases under the bounded OWL RL and OWL EL
+  closures matches the expected answer for 3 of them (`lang`, `plainLit`,
+  `paper-sparqldl-Q4`) in both profiles. They are not counted as passes because the
+  declared regime has no engine and 23 of 26 disagree.
+- **Tests and gate evidence.** `packages/node/test/assess.test.ts` gains one test that
+  drives multiple domains/ranges, rdf1, rdfs6, rdfs10 and blank-node subjects through the
+  `rdfs`, `owl2rl` and `owl2el` profiles, and updates the `duplicateDomain` and node-budget
+  expectations; `packages/node/test/projection.test.ts` accepts derived vocabulary facts on
+  a conflicting graph. Local `pnpm run verify`: 953 real tests (952 pass, one `psql` skip,
+  0 fail), 140/140 source files at or above 95 percent in all four dimensions (114 at
+  100 percent, `reasoning.ts` 100/100/100/100), lint clean across 309 modules, layout gate
+  11 documented packages with 0 deviations. `pnpm run verify:sparql` prints the 68/41/299
+  readback with 30 named unsupported cases and the per-regime scores.
+- **Honest remaining.** OWL Direct, OWL RDF-Based and RIF entailment are unimplemented and
+  reported by name; the RDFS closure still does not materialise the remaining RDFS/RDF
+  axiomatic triples (rdfs4a/rdfs4b, rdfs8, rdfs12, rdfs13, rdfs1, rdf2) and D-entailment
+  emits no literal surrogates; RDF entailment lives in the harness rather than a product
+  profile; TSV remains a harness result format; and binding push-down, SPARQL Update and
+  Graph Store remain future work.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

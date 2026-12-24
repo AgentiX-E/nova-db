@@ -164,7 +164,8 @@ test('reasoning inconsistency is reported rather than thrown by materialization'
   const report = evaluateProjectionEntail(snapshot, 64);
   assert.equal(report.consistent, false);
   assert.equal(report.inconsistencies, 1);
-  assert.equal(report.derived, 0);
+  // Vocabulary axioms (rdf1, rdfs6, rdfs10) still fire; inconsistency is only reported.
+  assert.ok(report.derived > 0);
   assert.deepEqual(report.coverage, OWL2RL_COVERAGE);
   assert.equal(report.coverage.implemented, OWL2RL_IMPLEMENTED_RULES.length);
   assert.equal(report.coverage.declared, OWL2RL_DECLARED_RULES);

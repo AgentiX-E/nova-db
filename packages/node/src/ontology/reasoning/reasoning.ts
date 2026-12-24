@@ -282,6 +282,61 @@ function mapIriObjects(triples: readonly RdfTriple[]): Map<string, string> {
   return map;
 }
 
+/**
+ * Group every IRI object per subject without collapsing duplicates, so rules
+ * that can fire once per statement (rdfs2, rdfs3) see all declarations.
+ */
+function mapIriObjectLists(triples: readonly RdfTriple[]): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  for (const triple of triples) {
+    const object = objectIri(triple);
+    if (object === null) continue;
+    const subject = subjectIri(triple);
+    const list = map.get(subject);
+    if (list === undefined) map.set(subject, [object]);
+    else list.push(object);
+  }
+  return map;
+}
+
+const RDF_PROPERTY_IRI = `${RDF_NAMESPACE}Property`;
+
+/**
+ * Vocabulary closure shared by every runtime profile: rdf1 (every predicate is
+ * an rdf:Property), rdfs6 (a property is its own sub-property) and rdfs10 (a
+ * class is its own subclass). These are the reflexive and typing axioms that
+ * W3C RDF/RDFS entailment tests expect and that keep the saturation fixed
+ * point closed under the remaining rules.
+ */
+function applyVocabularyRules(
+  graph: FactGraph,
+  snapshot: readonly RdfTriple[],
+  iteration: number,
+): void {
+  const classes = new Set<string>();
+  const properties = new Set<string>();
+  for (const triple of snapshot) {
+    properties.add(triple.predicate);
+    if (triple.object.kind !== 'iri') continue;
+    if (triple.predicate === RDF.type) {
+      classes.add(triple.object.iri);
+    } else if (triple.predicate === RDFS.subClassOf) {
+      classes.add(triple.object.iri);
+      if (triple.subject.kind === 'iri') classes.add(triple.subject.iri);
+    } else if (triple.predicate === RDFS.domain || triple.predicate === RDFS.range) {
+      classes.add(triple.object.iri);
+    } else if (triple.predicate === RDFS.subPropertyOf) {
+      properties.add(triple.object.iri);
+      if (triple.subject.kind === 'iri') properties.add(triple.subject.iri);
+    }
+  }
+  for (const property of properties) {
+    graph.add(typeTriple(property, RDF_PROPERTY_IRI), iteration);
+    graph.add(subPropertyTriple(property, property), iteration);
+  }
+  for (const cls of classes) graph.add(subClassTriple(cls, cls), iteration);
+}
+
 function applySubClassRules(
   graph: FactGraph,
   snapshot: readonly RdfTriple[],
@@ -329,15 +384,17 @@ function applyDomainRangeRules(
   index: DerivationIndex,
   iteration: number,
 ): void {
-  const domains = mapIriObjects(at(index, RDFS.domain));
-  const ranges = mapIriObjects(at(index, RDFS.range));
+  const domains = mapIriObjectLists(at(index, RDFS.domain));
+  const ranges = mapIriObjectLists(at(index, RDFS.range));
   for (const triple of snapshot) {
-    const domain = domains.get(triple.predicate);
-    if (domain !== undefined) graph.add(typeTriple(subjectIri(triple), domain), iteration);
-    const range = ranges.get(triple.predicate);
-    if (range === undefined) continue;
+    for (const domain of domains.get(triple.predicate) ?? []) {
+      graph.add(typeTriple(subjectIri(triple), domain), iteration);
+    }
     const object = objectIri(triple);
-    if (object !== null) graph.add(typeTriple(object, range), iteration);
+    if (object === null) continue;
+    for (const range of ranges.get(triple.predicate) ?? []) {
+      graph.add(typeTriple(object, range), iteration);
+    }
   }
 }
 
@@ -482,6 +539,7 @@ function derive(
 ): void {
   const subClassPairs = iriPairs(at(index, RDFS.subClassOf));
   const subPropertyPairs = iriPairs(at(index, RDFS.subPropertyOf));
+  applyVocabularyRules(graph, snapshot, iteration);
   if (profile !== 'rdfs') {
     for (const triple of at(index, OWL.equivalentClass)) {
       const other = objectIri(triple);

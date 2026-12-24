@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import process from 'node:process';
-import { parseNTriples, parseTurtle, parseTrig, parseRdfXml, evaluateSparql, collectSparqlServices, serviceSliceKey, termToJson, numericValue } from '../packages/node/src/ontology/index.ts';
+import { parseNTriples, parseTurtle, parseTrig, parseRdfXml, evaluateSparql, collectSparqlServices, serviceSliceKey, termToJson, numericValue, evaluateAssessment } from '../packages/node/src/ontology/index.ts';
 
 const XSD = 'http://www.w3.org/2001/XMLSchema#';
 
@@ -374,6 +374,7 @@ function inspectEntry(entry) {
     serviceData,
     result: refs('mf:result')[0] ?? null,
     hasGraphData: /qt:graph\b|sd:defaultGraph/.test(actionBlock),
+    regimes: readEntailmentRegimes(entry.block),
   };
 }
 
@@ -450,6 +451,66 @@ function parseDawgResults(triples) {
   return { vars, rows };
 }
 
+const RDF_TYPE_PREDICATE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
+const RDF_PROPERTY_IRI = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#Property';
+
+/**
+ * Entailment regimes the product scores honestly today, strongest first. The
+ * remaining declared regimes (OWL Direct, OWL RDF-Based, RIF) have no engine
+ * and stay reported as unsupported instead of being approximated.
+ */
+const SCORED_ENTAILMENT_REGIMES = ['RDFS', 'D', 'RDF'];
+
+function readEntailmentRegimes(block) {
+  const match = /sd:entailmentRegime\s*(?:\(\s*([^)]*)\)|(ent:[A-Za-z-]+))/.exec(block);
+  if (match === null) return [];
+  const text = match[1] ?? match[2] ?? '';
+  return [...new Set([...text.matchAll(/ent:([A-Za-z-]+)/g)].map((entry) => entry[1]))];
+}
+
+function selectEntailmentRegime(declared) {
+  if (declared.length === 0) return 'simple';
+  for (const regime of SCORED_ENTAILMENT_REGIMES) {
+    if (declared.includes(regime)) return regime.toLowerCase();
+  }
+  return null;
+}
+
+/** rdf1: every predicate of the graph is an rdf:Property. */
+function rdfEntailmentClosure(triples) {
+  const present = new Set(
+    triples.map((triple) => `${rdfTermKey(triple.subject)} ${triple.predicate} ${rdfTermKey(triple.object)}`),
+  );
+  const closed = [...triples];
+  for (const triple of triples) {
+    const fact = {
+      subject: { kind: 'iri', iri: triple.predicate },
+      predicate: RDF_TYPE_PREDICATE,
+      object: { kind: 'iri', iri: RDF_PROPERTY_IRI },
+    };
+    const key = `${rdfTermKey(fact.subject)} ${fact.predicate} ${rdfTermKey(fact.object)}`;
+    if (present.has(key)) continue;
+    present.add(key);
+    closed.push(fact);
+  }
+  return closed;
+}
+
+/** Close the data graph under the selected regime with the product saturator. */
+function closeUnderRegime(triples, regime) {
+  if (regime === 'rdfs') {
+    return evaluateAssessment({
+      ruleSetId: 'w3c-entailment',
+      triples,
+      assertions: [],
+      profile: 'rdfs',
+      onInconsistency: 'report',
+    }).closure;
+  }
+  if (regime === 'rdf') return rdfEntailmentClosure(triples);
+  return triples;
+}
+
 function classifyError(error) {
   if (error && typeof error === 'object') {
     if (typeof error.code === 'string') {
@@ -470,6 +531,21 @@ function run(suiteDir) {
   const counts = { positiveSyntax: { pass: 0, fail: 0, unsupported: 0 }, negativeSyntax: { pass: 0, fail: 0, unsupported: 0 }, queryEvaluation: { pass: 0, fail: 0, unsupported: 0 } };
   const failures = [];
   const unsupported = [];
+  const entailmentScores = {
+    simple: { declared: 0, pass: 0, fail: 0 },
+    rdf: { declared: 0, pass: 0, fail: 0 },
+    rdfs: { declared: 0, pass: 0, fail: 0 },
+    d: { declared: 0, pass: 0, fail: 0 },
+  };
+  const recordPass = (regime) => {
+    counts.queryEvaluation.pass += 1;
+    if (regime !== null) entailmentScores[regime].pass += 1;
+  };
+  const recordFail = (regime, message) => {
+    counts.queryEvaluation.fail += 1;
+    failures.push(message);
+    if (regime !== null) entailmentScores[regime].fail += 1;
+  };
   for (const manifest of manifests) {
     for (const entry of parseManifest(manifest)) {
       const info = inspectEntry(entry);
@@ -515,10 +591,15 @@ function run(suiteDir) {
         unsupported.push(`${relative(root, queryPath)}: named-graph-data`);
         continue;
       }
-      if (entry.block.includes('entailmentRegime') || info.dir.includes('/entailment')) {
+      const isEntailmentCase = info.regimes.length > 0 || info.dir.includes('/entailment');
+      const entailmentRegime = isEntailmentCase ? selectEntailmentRegime(info.regimes) : null;
+      if (isEntailmentCase && entailmentRegime === null) {
         counts.queryEvaluation.unsupported += 1;
-        unsupported.push(`${relative(root, queryPath)}: entailment-regime`);
+        unsupported.push(`${relative(root, queryPath)}: entailment-regime:${info.regimes.join('+')}`);
         continue;
+      }
+      if (entailmentRegime !== null) {
+        entailmentScores[entailmentRegime].declared += 1;
       }
       const resultExt = resultPath.slice(resultPath.lastIndexOf('.')).toLowerCase();
       if (resultExt !== '.srx' && resultExt !== '.srj' && resultExt !== '.ttl' && resultExt !== '.tsv') {
@@ -597,6 +678,7 @@ function run(suiteDir) {
         unsupported.push(`${relative(root, queryPath)}: ${dataReason}`);
         continue;
       }
+      if (entailmentRegime !== null) triples = closeUnderRegime(triples, entailmentRegime);
       const queryText = readFileSync(queryPath, 'utf8');
       let serviceRemote = new Map();
       if (info.serviceData.length > 0) {
@@ -630,19 +712,17 @@ function run(suiteDir) {
           if (dawg !== null) {
             const actual = evaluateSparql(queryText, triples, { maxPathSteps: 10000, namedGraphs, remote: serviceRemote });
             if (dawg.boolean !== undefined) {
-              if (actual.rows[0]?.boolean === dawg.boolean) counts.queryEvaluation.pass += 1;
+              if (actual.rows[0]?.boolean === dawg.boolean) recordPass(entailmentRegime);
               else {
-                counts.queryEvaluation.fail += 1;
-                failures.push(`${relative(root, queryPath)}: ask mismatch`);
+                recordFail(entailmentRegime, `${relative(root, queryPath)}: ask mismatch`);
               }
               continue;
             }
             const actualRows = actual.rows.map((row) => actualRowValues(dawg.vars, row));
             const expectedRows = dawg.rows.map((binding) => expectedRowValues(dawg.vars, binding));
-            if (rowsEquivalent(expectedRows, actualRows)) counts.queryEvaluation.pass += 1;
+            if (rowsEquivalent(expectedRows, actualRows)) recordPass(entailmentRegime);
             else {
-              counts.queryEvaluation.fail += 1;
-              failures.push(`${relative(root, queryPath)}: rows ${actualRows.length} vs ${dawg.rows.length}`);
+              recordFail(entailmentRegime, `${relative(root, queryPath)}: rows ${actualRows.length} vs ${dawg.rows.length}`);
             }
             continue;
           }
@@ -653,16 +733,14 @@ function run(suiteDir) {
             termToJson({ kind: 'iri', iri: triple.predicate }),
             termToJson(triple.object),
           ]);
-          if (rowsEquivalent(expectedValues, actualValues)) counts.queryEvaluation.pass += 1;
+          if (rowsEquivalent(expectedValues, actualValues)) recordPass(entailmentRegime);
           else {
-            counts.queryEvaluation.fail += 1;
-            failures.push(`${relative(root, queryPath)}: triples ${actual.rows.length} vs ${expectedTriples.length}`);
+            recordFail(entailmentRegime, `${relative(root, queryPath)}: triples ${actual.rows.length} vs ${expectedTriples.length}`);
           }
         } catch (error) {
           const reason = classifyError(error);
           if (reason === null) {
-            counts.queryEvaluation.fail += 1;
-            failures.push(`${relative(root, queryPath)}: ${error.message}`);
+            recordFail(entailmentRegime, `${relative(root, queryPath)}: ${error.message}`);
           } else {
             counts.queryEvaluation.unsupported += 1;
             unsupported.push(`${relative(root, queryPath)}: ${reason}`);
@@ -681,25 +759,22 @@ function run(suiteDir) {
         const actual = evaluateSparql(queryText, triples, { maxPathSteps: 10000, namedGraphs, remote: serviceRemote });
         if (expected.boolean !== undefined) {
           const actualBoolean = actual.rows[0]?.boolean;
-          if (actualBoolean === expected.boolean) counts.queryEvaluation.pass += 1;
+          if (actualBoolean === expected.boolean) recordPass(entailmentRegime);
           else {
-            counts.queryEvaluation.fail += 1;
-            failures.push(`${relative(root, queryPath)}: ask ${String(actualBoolean)} !== ${String(expected.boolean)}`);
+            recordFail(entailmentRegime, `${relative(root, queryPath)}: ask ${String(actualBoolean)} !== ${String(expected.boolean)}`);
           }
           continue;
         }
         const actualRows = actual.rows.map((row) => actualRowValues(expected.vars, row));
         const expectedRows = expected.rows.map((binding) => expectedRowValues(expected.vars, binding));
-        if (rowsEquivalent(expectedRows, actualRows)) counts.queryEvaluation.pass += 1;
+        if (rowsEquivalent(expectedRows, actualRows)) recordPass(entailmentRegime);
         else {
-          counts.queryEvaluation.fail += 1;
-          failures.push(`${relative(root, queryPath)}: rows ${actualRows.length} vs ${expected.rows.length}`);
+          recordFail(entailmentRegime, `${relative(root, queryPath)}: rows ${actualRows.length} vs ${expected.rows.length}`);
         }
       } catch (error) {
         const reason = classifyError(error);
         if (reason === null) {
-          counts.queryEvaluation.fail += 1;
-          failures.push(`${relative(root, queryPath)}: ${error.message}`);
+          recordFail(entailmentRegime, `${relative(root, queryPath)}: ${error.message}`);
         } else {
           counts.queryEvaluation.unsupported += 1;
           unsupported.push(`${relative(root, queryPath)}: ${reason}`);
@@ -707,7 +782,7 @@ function run(suiteDir) {
       }
     }
   }
-  return { counts, failures, unsupported };
+  return { counts, failures, unsupported, entailment: entailmentScores };
 }
 
 function main() {
@@ -731,6 +806,7 @@ function main() {
     }
     process.stdout.write(`UNSUPPORTED BY REASON (${result.unsupported.length}):\n${JSON.stringify(byReason, null, 2)}\n`);
   }
+  process.stdout.write(`ENTAILMENT SCORING:\n${JSON.stringify(result.entailment, null, 2)}\n`);
   if (reportPath !== null) {
     writeFileSync(reportPath, `${JSON.stringify(result, null, 2)}\n`);
   }

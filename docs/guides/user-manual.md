@@ -1716,7 +1716,11 @@ call answers `409 E_ONTOLOGY_EPOCH_FENCED` (`retryable: true`,
 Data-plane calls are authorized as `novadb.ontology.projection:query` (query and traverse),
 `novadb.ontology.projection:entail`, `novadb.ontology.projection:validate` and
 `novadb.ontology.document:read`. Tenants outside the default tenant must hold a role that
-carries the corresponding operation. Not yet implemented on this plane: per-attribute
+carries the corresponding operation. Both the `rdfs` and `rl` closures start from the shared
+vocabulary axioms (D-N6q): every predicate is typed `rdf:Property` (rdf1), every property is
+its own `rdfs:subPropertyOf` (rdfs6), every class is its own `rdfs:subClassOf` (rdfs10) and
+every `rdfs:domain`/`rdfs:range` declaration fires (rdfs2/rdfs3), so `derived`, `factCount`
+and the closure digests include those triples. Not yet implemented on this plane: per-attribute
 masking and condition-language authorization (`checks.authz.bindingId` is not emitted),
 projection input from catalog/binding/vocabulary commit artifacts, ABox generation from table
 rows, and the `ontology.mapping.sync` scanner.

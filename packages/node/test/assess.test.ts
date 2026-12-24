@@ -289,7 +289,52 @@ test('RDFS closure derives subclass, subproperty, domain and range facts determi
     profile: 'rdfs',
   });
   assert.ok(hasType(duplicateDomain, 'urn:s', 'urn:First'));
-  assert.ok(hasType(duplicateDomain, 'urn:s', 'urn:Second') === false);
+  assert.ok(hasType(duplicateDomain, 'urn:s', 'urn:Second'));
+});
+
+test('RDFS closure fires every domain and range declaration and adds rdf1, rdfs6 and rdfs10 axioms', () => {
+  const rules = graph([
+    tnode('urn:worksAt', `${RDFS}domain`, 'urn:EmployerA'),
+    tnode('urn:worksAt', `${RDFS}domain`, 'urn:EmployerB'),
+    tnode('urn:worksAt', `${RDFS}range`, 'urn:OrgA'),
+    tnode('urn:worksAt', `${RDFS}range`, 'urn:OrgB'),
+    tnode('urn:teammate', `${RDFS}subPropertyOf`, 'urn:worksAt'),
+    tnode('urn:Student', `${RDFS}subClassOf`, 'urn:Person'),
+    `_:blank <${RDFS}subClassOf> <urn:AnonClass> .`,
+    `_:blank <${RDFS}subPropertyOf> <urn:anonProp> .`,
+  ]);
+  const assertions = graph([tnode('urn:alice', 'urn:teammate', 'urn:acme')]);
+  for (const profile of ['rdfs', 'owl2rl', 'owl2el'] as const) {
+    const closed = assess({ triples: rules, assertions, profile });
+    assert.ok(hasType(closed, 'urn:alice', 'urn:EmployerA'), `${profile} first domain`);
+    assert.ok(hasType(closed, 'urn:alice', 'urn:EmployerB'), `${profile} second domain`);
+    assert.ok(hasType(closed, 'urn:acme', 'urn:OrgA'), `${profile} first range`);
+    assert.ok(hasType(closed, 'urn:acme', 'urn:OrgB'), `${profile} second range`);
+    assert.ok(
+      hasType(closed, 'urn:worksAt', `${RDF}Property`),
+      `${profile} types every predicate as rdf:Property`,
+    );
+    assert.ok(
+      hasEdge(closed, 'urn:worksAt', `${RDFS}subPropertyOf`, 'urn:worksAt'),
+      `${profile} makes a property its own sub-property`,
+    );
+    assert.ok(
+      hasEdge(closed, 'urn:Student', `${RDFS}subClassOf`, 'urn:Student'),
+      `${profile} makes a class its own subclass`,
+    );
+    assert.ok(
+      hasEdge(closed, 'urn:EmployerA', `${RDFS}subClassOf`, 'urn:EmployerA'),
+      `${profile} makes a domain class its own subclass`,
+    );
+    assert.ok(
+      hasEdge(closed, 'urn:AnonClass', `${RDFS}subClassOf`, 'urn:AnonClass'),
+      `${profile} types the object of a blank-node subclass statement`,
+    );
+    assert.ok(
+      hasEdge(closed, 'urn:anonProp', `${RDFS}subPropertyOf`, 'urn:anonProp'),
+      `${profile} types the object of a blank-node subproperty statement`,
+    );
+  }
 });
 
 test('OWL EL closure expands equivalence, transitivity, chains, restrictions and intersections', () => {
@@ -547,9 +592,25 @@ test('disjointness conflicts and closure budgets fail with named errors', () => 
       tnode('urn:shared', 'urn:p1', 'urn:target'),
       tnode('urn:shared', 'urn:p2', 'urn:other'),
     ]),
-    limits: { maxNodes: 4, maxFacts: 100 },
+    limits: { maxNodes: 9, maxFacts: 100 },
   });
   assert.equal(shared.conforms, true);
+  assert.throws(
+    () =>
+      assess({
+        triples: graph([
+          tnode('urn:shared', 'urn:p1', 'urn:target'),
+          tnode('urn:shared', 'urn:p2', 'urn:other'),
+        ]),
+        limits: { maxNodes: 8, maxFacts: 100 },
+      }),
+    (error: unknown) => {
+      const problem = error as { code: string; context: Record<string, unknown> };
+      assert.equal(problem.code, 'ONTOLOGY_POISON_GRAPH');
+      assert.deepEqual(problem.context, { seen: 9, maxNodes: 8 });
+      return true;
+    },
+  );
   assert.equal(ONTOLOGY_MAX_ITERATIONS, 64);
   assert.equal(ONTOLOGY_MAX_FACTS, 10_000);
   assert.equal(ONTOLOGY_MAX_NODES, 4_096);
