@@ -3786,6 +3786,10 @@ document faces over committed ontology records, with an `ontology` startup block
   99.94/99.94/100/98.7, `reasoning.ts` 100/100/100/99.49, `rdf-index.ts` 100/100/100/96.42;
   lint clean across 306 modules, layout gate 11 documented packages with 0 deviations.
   `pnpm run verify:sparql` prints the 68/41/234 readback with 81 named unsupported cases.
+  Pushed commit `5ffa0fc`; GitHub-hosted workflow `docs-gate` run `51587824558` succeeds
+  with `product-verify`, `monitor-remote-write-compliance`, `docs-gate` and
+  `sparql-conformance` all green; `Push on master` run `51587822816` and
+  `monitor-benchmarks` run `51587824574` also succeed (both TSBS and high-cardinality).
 - **Honest remaining.** Configured `SERVICE` federation beyond the allowlist, variable
   `SERVICE` endpoints, the harness's TSV result format and RDF/XML data fixtures, and
   entailment-regime manifests remain outside the passing profile; `GRAPH SILENT` parses but
