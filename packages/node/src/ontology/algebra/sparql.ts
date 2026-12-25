@@ -3863,15 +3863,39 @@ function isCommutativeJoin(element: GroupElement): boolean {
 }
 
 /**
- * Within each contiguous commutative-join segment (triples, VALUES and SERVICE
- * clauses), run triples and VALUES before SERVICE clauses while preserving the
- * relative order inside each group. Multi-set join is commutative, so results
- * are unchanged; order-sensitive operators (FILTER, BIND, OPTIONAL, MINUS,
- * UNION, GRAPH, groups and subqueries) terminate a segment and are never
- * crossed. This lets pushdown seeds and endpoint probes observe local left-hand
- * bindings even when the SERVICE clause appears first in the query text.
+ * Cardinality estimate of one constant-endpoint SERVICE clause used as its join
+ * cost: the number of prefetched slice bindings when every constant SERVICE in
+ * the segment has a successful slice. Missing, failed or variable-endpoint
+ * slices return null so the scheduler keeps the source order for that segment.
  */
-function reorderServiceJoins(elements: readonly GroupElement[]): readonly GroupElement[] {
+function serviceJoinCost(
+  element: GroupElement,
+  remote: ReadonlyMap<string, SparqlRemoteSlice> | undefined,
+): number | null {
+  if (element.kind !== 'service' || element.iri === null || remote === undefined) return null;
+  const slice = remote.get(element.key);
+  if (slice === undefined || !slice.ok) return null;
+  return slice.bindings.length;
+}
+
+/**
+ * Within each contiguous commutative-join segment (triples, VALUES and SERVICE
+ * clauses), run triples and VALUES before SERVICE clauses. Constant-endpoint
+ * SERVICE clauses are then ordered by ascending joined slice cardinality (ties
+ * keep source order), so the smaller remote result participates in the
+ * multi-set join first and intermediate solutions stay bounded. The cardinality
+ * model only applies when every SERVICE clause in the segment is a constant
+ * endpoint with a successful slice; otherwise the source order is preserved.
+ * Multi-set join is commutative, so the resulting multiset is unchanged;
+ * order-sensitive operators (FILTER, BIND, OPTIONAL, MINUS, UNION, GRAPH,
+ * groups and subqueries) terminate a segment and are never crossed. This lets
+ * pushdown seeds and endpoint probes observe local left-hand bindings even
+ * when the SERVICE clause appears first in the query text.
+ */
+function reorderServiceJoins(
+  elements: readonly GroupElement[],
+  remote?: ReadonlyMap<string, SparqlRemoteSlice>,
+): readonly GroupElement[] {
   const ordered: GroupElement[] = [];
   let index = 0;
   while (index < elements.length) {
@@ -3884,10 +3908,20 @@ function reorderServiceJoins(elements: readonly GroupElement[]): readonly GroupE
     }
     const segment = elements.slice(index, end);
     if (segment.some((element) => element.kind === 'service')) {
-      ordered.push(
-        ...segment.filter((element) => element.kind !== 'service'),
-        ...segment.filter((element) => element.kind === 'service'),
-      );
+      const plain = segment.filter((element) => element.kind !== 'service');
+      const services = segment.filter((element) => element.kind === 'service');
+      const costs = services.map((element) => serviceJoinCost(element, remote));
+      if (services.length > 1 && costs.every((cost) => cost !== null)) {
+        ordered.push(
+          ...plain,
+          ...services
+            .map((element, order) => ({ element, cost: costs[order]!, order }))
+            .sort((left, right) => left.cost - right.cost || left.order - right.order)
+            .map((entry) => entry.element),
+        );
+      } else {
+        ordered.push(...plain, ...services);
+      }
     } else {
       ordered.push(...segment);
     }
@@ -3899,7 +3933,7 @@ function reorderServiceJoins(elements: readonly GroupElement[]): readonly GroupE
 function evaluateGroup(group: PatternGroup, initial: readonly Binding[], ctx: EvalContext): Binding[] {
   let solutions: Binding[] = [...initial];
   const filters: ValueExpr[] = [];
-  for (const element of reorderServiceJoins(group.elements)) {
+  for (const element of reorderServiceJoins(group.elements, ctx.remote)) {
     switch (element.kind) {
       case 'triple':
         solutions = joinTriple(solutions, element.subject, element.path, element.object, ctx);

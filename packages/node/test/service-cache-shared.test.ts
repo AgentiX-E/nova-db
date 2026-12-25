@@ -432,7 +432,7 @@ test('adaptivePushdownLimits shrinks against latency, row and error risk without
   assert.deepEqual(
     adaptivePushdownLimits(
       configured,
-      { samples: 0, avgLatencyMs: 0, avgRows: 0, errorRate: 0 },
+      { samples: 0, avgLatencyMs: 0, latencyP50Ms: 0, latencyP95Ms: 0, latencyP99Ms: 0, avgRows: 0, errorRate: 0 },
       1000,
       10,
     ),
@@ -441,7 +441,7 @@ test('adaptivePushdownLimits shrinks against latency, row and error risk without
   assert.deepEqual(
     adaptivePushdownLimits(
       configured,
-      { samples: 1, avgLatencyMs: 900, avgRows: 1, errorRate: 0 },
+      { samples: 1, avgLatencyMs: 900, latencyP50Ms: 900, latencyP95Ms: 900, latencyP99Ms: 900, avgRows: 1, errorRate: 0 },
       1000,
       10,
     ),
@@ -450,7 +450,7 @@ test('adaptivePushdownLimits shrinks against latency, row and error risk without
   assert.deepEqual(
     adaptivePushdownLimits(
       configured,
-      { samples: 1, avgLatencyMs: 10, avgRows: 8, errorRate: 0 },
+      { samples: 1, avgLatencyMs: 10, latencyP50Ms: 10, latencyP95Ms: 10, latencyP99Ms: 10, avgRows: 8, errorRate: 0 },
       1000,
       10,
     ),
@@ -459,7 +459,7 @@ test('adaptivePushdownLimits shrinks against latency, row and error risk without
   assert.deepEqual(
     adaptivePushdownLimits(
       configured,
-      { samples: 1, avgLatencyMs: 10, avgRows: 1, errorRate: 0.6 },
+      { samples: 1, avgLatencyMs: 10, latencyP50Ms: 10, latencyP95Ms: 10, latencyP99Ms: 10, avgRows: 1, errorRate: 0.6 },
       1000,
       10,
     ),
@@ -468,7 +468,7 @@ test('adaptivePushdownLimits shrinks against latency, row and error risk without
   assert.deepEqual(
     adaptivePushdownLimits(
       configured,
-      { samples: 1, avgLatencyMs: 5000, avgRows: 1, errorRate: 0 },
+      { samples: 1, avgLatencyMs: 5000, latencyP50Ms: 5000, latencyP95Ms: 5000, latencyP99Ms: 5000, avgRows: 1, errorRate: 0 },
       1000,
       10,
     ),
@@ -477,7 +477,7 @@ test('adaptivePushdownLimits shrinks against latency, row and error risk without
   assert.deepEqual(
     adaptivePushdownLimits(
       { maxRows: 1, maxChunks: 4 },
-      { samples: 1, avgLatencyMs: 10, avgRows: 1, errorRate: 0 },
+      { samples: 1, avgLatencyMs: 10, latencyP50Ms: 10, latencyP95Ms: 10, latencyP99Ms: 10, avgRows: 1, errorRate: 0 },
       1000,
       10,
     ),
@@ -486,7 +486,7 @@ test('adaptivePushdownLimits shrinks against latency, row and error risk without
   assert.deepEqual(
     adaptivePushdownLimits(
       configured,
-      { samples: 1, avgLatencyMs: 0, avgRows: 0, errorRate: 0 },
+      { samples: 1, avgLatencyMs: 0, latencyP50Ms: 0, latencyP95Ms: 0, latencyP99Ms: 0, avgRows: 0, errorRate: 0 },
       0,
       0,
     ),
@@ -597,5 +597,80 @@ test('adaptive client aggregates cost samples across multiple endpoints', async 
     assert.deepEqual(client.pushdownLimits, { maxRows: 4, maxChunks: 4 });
   } finally {
     await remote.close();
+  }
+});
+
+test('costStats reports nearest-rank latency percentiles over a bounded window', async () => {
+  const remote = await startRemote(() => ({ etag: '"lat"', body: REMOTE_BODY }));
+  const endpoint = `${remote.url}/sparql`;
+  let tick = 0;
+  const percentiles = [10, 20, 30, 40, 50];
+  let sample = 0;
+  const clock = (): number => {
+    tick += 1;
+    if (tick % 2 === 1) return 0;
+    const value = percentiles[Math.min(sample, percentiles.length - 1)]!;
+    sample += 1;
+    return value;
+  };
+  try {
+    const client = new ServiceFederationClient(
+      clientConfig(endpoint, {
+        cache: { enabled: false, maxEntries: 2, ttlMs: 0, directory: null },
+      }),
+      undefined,
+      clock,
+    );
+    assert.deepEqual(client.costStats(), {
+      samples: 0,
+      avgLatencyMs: 0,
+      latencyP50Ms: 0,
+      latencyP95Ms: 0,
+      latencyP99Ms: 0,
+      avgRows: 0,
+      errorRate: 0,
+    });
+    for (let index = 0; index < percentiles.length; index += 1) {
+      const request = serviceRequest(endpoint, `p-${index}`);
+      assert.ok((await client.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    }
+    const stats = client.costStats();
+    assert.equal(stats.samples, 5);
+    assert.equal(stats.latencyP50Ms, 30);
+    assert.equal(stats.latencyP95Ms, 50);
+    assert.equal(stats.latencyP99Ms, 50);
+    assert.equal(stats.errorRate, 0);
+  } finally {
+    await remote.close();
+  }
+
+  let ticks = 0;
+  let current = 0;
+  const growing = (): number => {
+    ticks += 1;
+    if (ticks % 2 === 1) return 0;
+    current += 10;
+    return current;
+  };
+  const windowRemote = await startRemote(() => ({ etag: '"win"', body: REMOTE_BODY }));
+  try {
+    const windowed = new ServiceFederationClient(
+      clientConfig(`${windowRemote.url}/sparql`, {
+        cache: { enabled: false, maxEntries: 2, ttlMs: 0, directory: null },
+      }),
+      undefined,
+      growing,
+    );
+    for (let index = 0; index < 70; index += 1) {
+      const request = serviceRequest(`${windowRemote.url}/sparql`, `w-${index}`);
+      assert.ok((await windowed.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    }
+    const windowStats = windowed.costStats();
+    assert.equal(windowStats.samples, 70);
+    assert.equal(windowStats.latencyP50Ms, 380);
+    assert.equal(windowStats.latencyP95Ms, 670);
+    assert.equal(windowStats.latencyP99Ms, 700);
+  } finally {
+    await windowRemote.close();
   }
 });

@@ -144,6 +144,12 @@ interface CachedServiceSlice {
 export interface ServiceFederationCostStats {
   readonly samples: number;
   readonly avgLatencyMs: number;
+  /** Nearest-rank 50th percentile latency across all retained endpoint samples. */
+  readonly latencyP50Ms: number;
+  /** Nearest-rank 95th percentile latency across all retained endpoint samples. */
+  readonly latencyP95Ms: number;
+  /** Nearest-rank 99th percentile latency across all retained endpoint samples. */
+  readonly latencyP99Ms: number;
   readonly avgRows: number;
   readonly errorRate: number;
 }
@@ -153,9 +159,19 @@ interface EndpointCostAccumulator {
   avgLatencyMs: number;
   avgRows: number;
   errorRate: number;
+  /** Sliding window of raw latency samples retained for percentile estimates. */
+  readonly latencies: number[];
 }
 
 const COST_EWMA_WEIGHT = 0.3;
+/** Maximum raw latency samples retained per endpoint for percentile estimates. */
+export const SERVICE_COST_LATENCY_WINDOW = 64;
+
+function nearestRankPercentile(sorted: readonly number[], percentile: number): number {
+  if (sorted.length === 0) return 0;
+  const rank = Math.ceil((percentile / 100) * sorted.length);
+  return sorted[Math.min(sorted.length - 1, Math.max(0, rank - 1))]!;
+}
 
 /**
  * Select pushdown chunk rows for the next request from observed endpoint cost
@@ -358,6 +374,14 @@ export class ServiceFederationClient {
   }
 
   /**
+   * Snapshot of observed per-endpoint cost aggregates, including nearest-rank
+   * latency percentiles over the retained sample window of each endpoint.
+   */
+  costStats(): ServiceFederationCostStats {
+    return this.#aggregateCost();
+  }
+
+  /**
    * Drop cached SERVICE slices. A shared cache directory receives a new
    * invalidation generation atomically, so every client sharing the directory
    * clears its in-memory entries on its next lookup and ignores slices
@@ -407,6 +431,7 @@ export class ServiceFederationClient {
         avgLatencyMs: latencyMs,
         avgRows: rows,
         errorRate: failed ? 1 : 0,
+        latencies: [latencyMs],
       });
       return;
     }
@@ -415,6 +440,8 @@ export class ServiceFederationClient {
       prior.avgLatencyMs * (1 - COST_EWMA_WEIGHT) + latencyMs * COST_EWMA_WEIGHT;
     prior.avgRows = prior.avgRows * (1 - COST_EWMA_WEIGHT) + rows * COST_EWMA_WEIGHT;
     prior.errorRate = prior.errorRate * (1 - COST_EWMA_WEIGHT) + (failed ? 1 : 0) * COST_EWMA_WEIGHT;
+    prior.latencies.push(latencyMs);
+    if (prior.latencies.length > SERVICE_COST_LATENCY_WINDOW) prior.latencies.shift();
   }
 
   #aggregateCost(): ServiceFederationCostStats {
@@ -422,18 +449,32 @@ export class ServiceFederationClient {
     let latency = 0;
     let rows = 0;
     let errors = 0;
+    const latencies: number[] = [];
     for (const entry of this.#cost.values()) {
       samples += entry.samples;
       latency += entry.avgLatencyMs * entry.samples;
       rows += entry.avgRows * entry.samples;
       errors += entry.errorRate * entry.samples;
+      latencies.push(...entry.latencies);
     }
     if (samples === 0) {
-      return { samples: 0, avgLatencyMs: 0, avgRows: 0, errorRate: 0 };
+      return {
+        samples: 0,
+        avgLatencyMs: 0,
+        latencyP50Ms: 0,
+        latencyP95Ms: 0,
+        latencyP99Ms: 0,
+        avgRows: 0,
+        errorRate: 0,
+      };
     }
+    latencies.sort((left, right) => left - right);
     return {
       samples,
       avgLatencyMs: latency / samples,
+      latencyP50Ms: nearestRankPercentile(latencies, 50),
+      latencyP95Ms: nearestRankPercentile(latencies, 95),
+      latencyP99Ms: nearestRankPercentile(latencies, 99),
       avgRows: rows / samples,
       errorRate: errors / samples,
     };

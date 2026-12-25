@@ -6075,6 +6075,48 @@ document faces over committed ontology records, with an `ontology` startup block
   classification cache, RIF, cross-volume cache protocol and cost models, the remaining
   D-O3 coverage packages and Workbench/AI endpoint ablations remain open.
 
+## D-N6ax corrections (federated latency percentiles and SERVICE join-order cost model)
+
+- **Gap.** D-N6ag collected only EWMA averages per endpoint (`avgLatencyMs`, `avgRows`,
+  `errorRate`) and D-N6ah left "latency percentiles, connection selection or join-order cost
+  models" open. `ServiceFederationCostStats` exposed no tail latency, and adjacent constant
+  `SERVICE` clauses always evaluated in source order, so a large remote slice could multiply
+  intermediate solutions before a selective slice cut them down.
+- **Implementation.** `packages/node/src/ontology/federation/federation.ts` adds
+  `SERVICE_COST_LATENCY_WINDOW = 64`, a per-endpoint sliding raw latency window
+  (`EndpointCostAccumulator.latencies`), a nearest-rank percentile helper and required
+  `latencyP50Ms`/`latencyP95Ms`/`latencyP99Ms` fields on `ServiceFederationCostStats`;
+  `ServiceFederationClient.costStats()` returns the aggregate snapshot (zeroes before the
+  first sample). `packages/node/src/ontology/algebra/sparql.ts` adds `serviceJoinCost` and
+  passes the prefetched slices to `reorderServiceJoins`: within a commutative join segment,
+  constant-endpoint `SERVICE` clauses are stably sorted by joined slice binding count when
+  every such clause has an `ok` slice; ties, variable endpoints, missing slices and failed
+  slices keep source order.
+- **Semantics.** Multi-set join is commutative, so the result multiset is unchanged; only
+  deterministic row order follows the cheaper join when slices have different cardinalities.
+  Percentiles are nearest-rank over pooled retained samples of all endpoints, so the
+  p-th percentile is the value at rank `ceil(p/100 * n)` (index `rank - 1`). The adaptive
+  pushdown formula still uses the EWMA averages and its behavior is unchanged.
+- **Tests and evidence.** `packages/node/test/service-cache-shared.test.ts` adds 1 real test
+  (8 total) checking `costStats()` zeroes, the `[10,20,30,40,50]` percentiles (p50 30, p95/p99
+  50) and the 70-fetch window overflow (p50 380, p95 670, p99 700).
+  `packages/node/test/service-federation.test.ts` adds 1 real test proving the 3-bar vs 2-bar
+  slice joins the 2-bar slice first (asserted row order), equal-size tie stability, and
+  source-order fallback when the second slice is missing under `SERVICE SILENT`.
+  Local `npm run verify` exits 0 with **1133** tests (1132 pass, one `psql` skip, zero fail),
+  all 145 source files at or above 95 percent in every dimension (**117** at 100 percent;
+  `ontology/federation/federation.ts` 99.31/99.31/100/96.73, `ontology/algebra/sparql.ts`
+  98.91/98.91/100/97.34), lint clean across 333 modules and layout gate 11 packages with zero
+  deviations.
+- **Honest remaining.** Percentiles are process-local, per-client window estimates (not
+  persisted or shared across mounts); no network invalidation protocol between nodes with
+  separate volumes; adaptive pushdown still uses EWMA averages rather than tail percentiles;
+  the join cost model uses prefetched slice binding cardinality only (no endpoint latency or
+  selectivity statistics), and covers only constant-endpoint SERVICE clauses within one
+  commutative segment. Other gaps stay as recorded above: `owl-rdf-based` independent rule
+  sets and classification cache, RIF, the remaining D-O3 coverage packages and Workbench/AI
+  endpoint ablations.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

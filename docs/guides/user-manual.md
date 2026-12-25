@@ -603,8 +603,10 @@ example inside a `GRAPH ?g` loop) skips pushdown. Seed sets above `federation.pu
 tuples (default 64, in `[1, 4096]`) are split into disjoint chunks of at most `maxRows` tuples
 for at most `maxChunks` requests (default 8, in `[1, 64]`), each sent as its own
 quota-checked request; with `federation.pushdown.adaptive: true` the client tracks an EWMA per
-endpoint of latency, returned rows and error rate, computes `risk = min(1,
-max(avgLatencyMs / timeoutMs, avgRows / maxPathNodes, errorRate))` and shrinks chunk rows to
+endpoint of latency, returned rows and error rate plus a 64-sample sliding latency window
+(`SERVICE_COST_LATENCY_WINDOW`); `client.costStats()` reports nearest-rank
+`latencyP50Ms`/`latencyP95Ms`/`latencyP99Ms` pooled over the retained samples (D-N6ax).
+It computes `risk = min(1, max(avgLatencyMs / timeoutMs, avgRows / maxPathNodes, errorRate))` and shrinks chunk rows to
 `max(1, ceil(maxRows * max(0.25, 1 - risk)))` while `maxChunks` stays the configured cap (the
 configured values are upper bounds and apply before the first sample); the chunk
 responses merge into one frozen slice, all per-chunk snapshot anchors appear in `anchors[]`
@@ -616,8 +618,10 @@ Constant clauses receive one seed; variable
 `SERVICE ?var` clauses receive one seed per bound endpoint IRI, computed only from the left
 solutions that bind that IRI, while endpoint IRIs discovered only from an earlier remote slice
 fall back to the unscoped pattern. Within each contiguous commutative join segment (triples,
-`VALUES` and `SERVICE`), local triples and `VALUES` run before adjacent `SERVICE` clauses
-while preserving relative order inside each group; `FILTER`, `BIND`, `OPTIONAL`, `MINUS`,
+`VALUES` and `SERVICE`), local triples and `VALUES` run before adjacent `SERVICE` clauses;
+constant-endpoint clauses with prefetched slices are then ordered by ascending joined slice
+cardinality (ties keep source order) so the smaller remote result joins first (D-N6ax),
+while other cases preserve relative order; `FILTER`, `BIND`, `OPTIONAL`, `MINUS`,
 `UNION`, `GRAPH`, groups and subqueries terminate a segment and are never crossed, so
 multi-set join results are unchanged while `SERVICE` clauses placed first in the query text
 still push and probe with local bindings. The columns are appended to the outbound request as a

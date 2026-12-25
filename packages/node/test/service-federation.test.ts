@@ -1005,3 +1005,78 @@ test('ServiceFederationClient TTL hits bypass the outbound quota while distinct 
     await remote.close();
   }
 });
+
+test('SERVICE join ordering prefers smaller slices and keeps ties and fallbacks stable', () => {
+  const anchor = {
+    etag: '"j1"',
+    bodyDigest: 'sha256:ja',
+    fetchSnapshotDigest: 'sha256:jb',
+    fetchLsn: 1,
+    localWatermark: { groupId: '1', lsn: 3, publishedWatermark: 3 },
+    federated: true as const,
+    remoteKnowsLocalWatermark: false as const,
+  };
+  const subject = { kind: 'iri' as const, iri: 'urn:a' };
+  const rowOf = (
+    variable: string,
+    value: string,
+  ): ReadonlyMap<string, import('../src/ontology/index.ts').RdfTerm> => {
+    const row = new Map<string, import('../src/ontology/index.ts').RdfTerm>();
+    row.set('s', subject);
+    row.set(variable, { kind: 'literal', value, datatype: null, language: null });
+    return row;
+  };
+  const local = [
+    { subject, predicate: 'urn:p', object: { kind: 'iri' as const, iri: 'urn:o' } },
+  ];
+  const large: SparqlRemoteSlice = {
+    ok: true,
+    bindings: ['x1', 'x2', 'x3'].map((value) => rowOf('x', value)),
+    anchor,
+  };
+  const medium: SparqlRemoteSlice = {
+    ok: true,
+    bindings: ['y1', 'y2'].map((value) => rowOf('y', value)),
+    anchor,
+  };
+  const query =
+    'SELECT ?x ?y WHERE { ?s <urn:p> ?o . ' +
+    'SERVICE <urn:s1> { ?s <urn:q> ?x } SERVICE <urn:s2> { ?s <urn:r> ?y } }';
+  const reordered = evaluateSparql(query, local, {
+    maxPathSteps: 10,
+    remote: new Map<string, SparqlRemoteSlice>([
+      ['service-1', large],
+      ['service-2', medium],
+    ]),
+  });
+  assert.deepEqual(reordered.rows, [
+    { '?x': 'x1', '?y': 'y1' },
+    { '?x': 'x2', '?y': 'y1' },
+    { '?x': 'x3', '?y': 'y1' },
+    { '?x': 'x1', '?y': 'y2' },
+    { '?x': 'x2', '?y': 'y2' },
+    { '?x': 'x3', '?y': 'y2' },
+  ]);
+
+  const tie = evaluateSparql(
+    'SELECT ?x ?y WHERE { ?s <urn:p> ?o . ' +
+      'SERVICE <urn:s1> { ?s <urn:q> ?x } SERVICE <urn:s2> { ?s <urn:r> ?y } }',
+    local,
+    {
+      maxPathSteps: 10,
+      remote: new Map<string, SparqlRemoteSlice>([
+        ['service-1', { ok: true, bindings: [rowOf('x', 'x1')], anchor }],
+        ['service-2', { ok: true, bindings: [rowOf('y', 'y1')], anchor }],
+      ]),
+    },
+  );
+  assert.deepEqual(tie.rows, [{ '?x': 'x1', '?y': 'y1' }]);
+
+  const fallback = evaluateSparql(
+    'SELECT ?x WHERE { ?s <urn:p> ?o . ' +
+      'SERVICE <urn:s1> { ?s <urn:q> ?x } SERVICE SILENT <urn:missing> { ?s <urn:r> ?y } }',
+    local,
+    { maxPathSteps: 10, remote: new Map<string, SparqlRemoteSlice>([['service-1', large]]) },
+  );
+  assert.deepEqual(fallback.rows, [{ '?x': 'x1' }, { '?x': 'x2' }, { '?x': 'x3' }]);
+});

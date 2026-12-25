@@ -1628,9 +1628,13 @@ Constant clauses report one seed; variable
 solutions that bind that IRI, and endpoint IRIs discovered only from an earlier remote slice
 fall back to the unscoped pattern. Inside each contiguous commutative join segment (triples,
 `VALUES` and `SERVICE`), local triples and `VALUES` run before adjacent `SERVICE` clauses;
+when every adjacent `SERVICE` clause is a constant endpoint with a successful prefetched slice,
+they are additionally ordered by ascending joined slice cardinality (`serviceJoinCost`, ties
+keep source order) so the smaller remote result joins first (D-N6ax);
 `FILTER`, `BIND`, `OPTIONAL`, `MINUS`, `UNION`, `GRAPH`, groups and subqueries terminate a
-segment, so multi-set join results are unchanged while pushdown and endpoint probing observe
-local bindings even when the query text puts `SERVICE` first. The seeds only filter remote rows the local join would
+segment, so multi-set join results are unchanged (only deterministic row order may follow the
+cheaper join) while pushdown and endpoint probing observe local bindings even when the query
+text puts `SERVICE` first. The seeds only filter remote rows the local join would
 discard, so result multisets are unchanged while remote work and payload shrink. Update statements sent to the query channels and online or frozen OWL 2 DL assessment profiles
 (`owl2dl`/`owl2dl-frozen`) are refused by name rather than approximated (query-time entailment
 under the `owl-direct`/`owl-rdf-based` regimes is evaluated by the D-N6ad tableau evaluator); SPARQL 1.1 Update executes on the protocol update channel
@@ -1796,8 +1800,12 @@ caching without failing the query; with the cache disabled no directory is creat
 returned rows and error rate. Risk is `min(1, max(avgLatencyMs / timeoutMs, avgRows /
 maxPathNodes, errorRate))` and chunk rows become `max(1, ceil(maxRows * max(0.25, 1 - risk)))`
 while `maxChunks` stays the configured cap; the configured values remain upper bounds and are
-used before the first sample. The cost model only shrinks chunk rows, never the seed cap, and
-requests still fail closed on quota, timeout, malformed payloads and poison row counts.
+used before the first sample. Each endpoint also retains a sliding window of the last 64 raw
+latency samples (`SERVICE_COST_LATENCY_WINDOW`); `ServiceFederationCostStats` and the exported
+`ServiceFederationClient.costStats()` report nearest-rank `latencyP50Ms`, `latencyP95Ms` and
+`latencyP99Ms` pooled over every retained endpoint sample (D-N6ax). The cost model only shrinks
+chunk rows, never the seed cap, and requests still fail closed on quota, timeout, malformed
+payloads and poison row counts.
 
 External graph references (D-N6ac). `FROM <iri>` and `FROM NAMED <iri>` resolve a named graph
 locally first; when the graph is absent and the IRI is `http(s)`, the node dereferences it through
