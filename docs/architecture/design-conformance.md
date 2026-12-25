@@ -6117,6 +6117,56 @@ document faces over committed ontology records, with an `ontology` startup block
   sets and classification cache, RIF, the remaining D-O3 coverage packages and Workbench/AI
   endpoint ablations.
 
+## D-N6ay corrections (independent OWL 2 RDF-Based rule set and classification cache)
+
+- **Gap.** D-N6ad routed both `owl-direct` and `owl-rdf-based` through the same
+  completion-graph tableau and left "`owl-rdf-based` independent rule sets and classification
+  cache" open. There was no forward-chaining RDF-Based closure, no cache of classified
+  knowledge bases, and the knowledge base dropped blank-node individuals (`owlds02`
+  returned one row instead of two).
+- **Implementation.** `packages/node/src/ontology/reasoning/owl-rdf-based.ts` adds
+  `OWL_RDF_BASED_MAX_DERIVATIONS = 20_000`, `OWL_RDF_BASED_RULES` (35 named rules: `rdf1`,
+  `rdfs2/3/5/7/9/11`, `scm-cls/eqc1/eqc2/eqp1/eqp2`, `prp-inv1/inv2/symp/trp/spo2/fp/ifp`,
+  `cax-dw`, `cls-com/int1/int2/uni/svf1/svf2/avf/hv1/hv2/oo`, `eq-sym/trans/rep-s/rep-p/rep-o`),
+  `OwlRdfBasedOptions`, `OwlRdfBasedClosure` and `closeOwlRdfBased(triples, options?)`.
+  `packages/node/src/ontology/reasoning/owl-direct.ts` adds `buildOwlKnowledgeBase`,
+  `OWL_CLASSIFICATION_CACHE_ENTRIES = 8`, `OwlClassificationCache`,
+  `DEFAULT_OWL_CLASSIFICATION_CACHE` and `OwlDirectQueryOptions.classificationCache`; it
+  also gives `OwlKnowledgeBase` blank-node individual keys (`individualKey`/`individualTerm`)
+  across role assertions, type assertions, `rolePairs`, `typeRelation` and `sameAsRelation`.
+  `scripts/verify-sparql-conformance.mjs` moves `OWL-RDF-Based` ahead of `OWL-Direct` in
+  `SCORED_ENTAILMENT_REGIMES` so tests declaring both run the independent closure.
+- **Semantics.** The closure saturates the normalized graph to a fixed point, deriving only
+  over terms present in the input graph, and returns canonically sorted triples with
+  `{ closure, derived, iterations }`; exceeding `maxDerivedFacts` (or `limits.maxSteps`
+  through the evaluator) throws `ONTOLOGY_CLOSURE_BUDGET_EXCEEDED` with
+  `context.ruleSet: "owl-rdf-based"`. `owl:Nothing` instances receive every class type
+  through `scm-cls` rather than raising an inconsistency; class-position predicates and
+  class-object predicates (`domain`/`range`) are classified separately so properties are not
+  treated as classes. Classification caches reuse immutable knowledge bases by
+  `regime + ontologyDigest(triples) + maxNodes + maxSteps`, hit/miss/eviction counts stay
+  exact, and `classificationCache: null` bypasses caching. Blank-node individuals remain
+  first-class in role and type patterns without disturbing IRI individuals.
+- **Tests and evidence.** `packages/node/test/owl-rdf-based.test.ts` adds 9 real tests
+  (rules and canonical output, RDFS/schema/domain/range, inverse/symmetric/transitive/
+  property-chain/functional rules, intersections/unions/restrictions/`oneOf`, `sameAs`
+  propagation, malformed lists and literal types, blank-node individuals and joins, budget
+  failure and cache accounting). `packages/node/test/entailment-http.test.ts` adds one real
+  HTTP test (7 total). `owl-rdf-based.ts` covers 100/100/100/100 and `owl-direct.ts`
+  100/100/100/99.25. `npm run verify` exits 0 with **1143** tests (1142 pass, one `psql`
+  skip, zero fail), all 146 source files at or above 95 percent in every dimension (**118**
+  at 100 percent), lint clean across 335 modules and layout gate 11 packages with zero
+  deviations. `npm run verify:sparql` passes 68/68 positive syntax, 41/41 negative syntax,
+  327/327 query evaluation (4 RIF unsupported), 42/42 positive update syntax, 21/21 negative
+  update syntax and 94/94 update evaluation, with `rdf` 3/3, `rdfs` 36/36, `d` 1/1,
+  `owl-direct` 18/18 and `owl-rdf-based` 8/8.
+- **Honest remaining.** The closure implements the listed 35 rules over the supported
+  fragment only (no `owl:hasKey` or full axiomatic datatype/RIF semantics), remains bounded
+  by the derivation budget, and classification cache entries are process-local and
+  LRU-evicted. Cross-volume cache invalidation protocols, p95-driven pushdown/endpoint
+  selection, the D-O3 coverage packages and Workbench/AI endpoint ablations stay as recorded
+  above.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

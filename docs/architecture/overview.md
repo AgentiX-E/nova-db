@@ -1642,10 +1642,12 @@ described below (`POST /sparql` with `application/sparql-update` or a form `upda
 
 OWL 2 Direct entailment queries (D-N6ad). The exported evaluator `evaluateOwlDirectQuery`
 (`packages/node/src/ontology/reasoning/owl-direct.ts`, re-exported from the ontology index)
-evaluates queries under the `owl-direct` and `owl-rdf-based` entailment regimes with a
-completion-graph tableau over the flat SPARQL-DL query slice parsed by `parseSparqlDlQuery`
-(`ontology/algebra/sparql.ts`); the W3C conformance harness routes OWL-regime cases through
-it, and the HTTP `/queries` and `/sparql` surfaces reach it through the entailment selector
+evaluates queries under the `owl-direct` and `owl-rdf-based` entailment regimes over the
+flat SPARQL-DL query slice parsed by `parseSparqlDlQuery` (`ontology/algebra/sparql.ts`):
+`owl-direct` runs a completion-graph tableau directly, while `owl-rdf-based` first closes the
+graph under its independent forward-chaining rule set and then classifies the closure with
+the same tableau (D-N6ay); the W3C conformance harness routes OWL-regime cases through it,
+and the HTTP `/queries` and `/sparql` surfaces reach it through the entailment selector
 added by D-N6ae below. The
 tableau supports concept NNF (`top`, `bottom`, named, complement, `and`, `or`, `some`, `all`,
 `min`, `max`, `oneOf`, `notOneOf`), GCI axioms (`rdfs:subClassOf`, `owl:equivalentClass`,
@@ -1661,9 +1663,34 @@ feature refusals use `E_SEMANTIC_UNSUPPORTED` with a named `context.feature`
 `owl-direct-predicate`, `owl-direct-concept`, `owl-direct-list`). The assessment operation
 (`evaluateAssessment`) keeps refusing the `owl2dl`/`owl2dl-frozen` profiles by name; the new
 engine is a query-time entailment evaluator under the W3C entailment regimes, not an
-assessment profile. The W3C entailment-regime readback now closes 26/26 `OWL-Direct` cases
-with only the 4 RIF cases remaining unsupported; `owl-rdf-based`-specific rule evaluation
-remains pending (the regime selector is served on the live HTTP query surfaces by D-N6ae).
+assessment profile. The W3C entailment-regime readback closes 26/26 OWL cases with only the
+4 RIF cases remaining unsupported: under the D-N6ay scoring order `OWL-RDF-Based` 8/8 run
+the independent closure and `OWL-Direct` 18/18 run the tableau (the regime selector is
+served on the live HTTP query surfaces by D-N6ae).
+
+OWL 2 RDF-Based closure and classification cache (D-N6ay).
+`packages/node/src/ontology/reasoning/owl-rdf-based.ts` exports `closeOwlRdfBased(triples,
+{ maxDerivedFacts })`, the 35-rule `OWL_RDF_BASED_RULES` table (`rdf1`, `rdfs2/3/5/7/9/11`,
+`scm-cls/eqc1/eqc2/eqp1/eqp2`, `prp-inv1/inv2/symp/trp/spo2/fp/ifp`, `cax-dw`,
+`cls-com/int1/int2/uni/svf1/svf2/avf/hv1/hv2/oo`, `eq-sym/trans/rep-s/rep-p/rep-o`),
+`OwlRdfBasedOptions`, `OwlRdfBasedClosure` and `OWL_RDF_BASED_MAX_DERIVATIONS = 20_000`.
+Saturation runs to a fixed point over the normalized graph and only derives triples whose
+terms already occur in the input graph; each productive round is deterministic, the result
+is sorted canonically with `{ closure, derived, iterations }`, and the derivation budget
+fails closed with `ONTOLOGY_CLOSURE_BUDGET_EXCEEDED` (`context.ruleSet: "owl-rdf-based"`).
+Instances of `owl:Nothing` receive every class type through `scm-cls` instead of throwing an
+inconsistency error, and `applySchemaRules` separate class-position predicates
+(`subClassOf`, `equivalentClass`, `disjointWith`, `complementOf`) from class-object
+predicates (`domain`, `range`) so property declarations are not treated as classes.
+`owl-direct.ts` builds `owl-rdf-based` knowledge bases from the closure and shares the
+tableau classification with `owl-direct`; blank-node individuals are carried through role
+assertions, type assertions and term-level query rows, so `owlds02` returns both the IRI and
+blank-node rows. Classification reuse is governed by `OwlClassificationCache` (bounded LRU,
+default `OWL_CLASSIFICATION_CACHE_ENTRIES = 8`, `stats()` reporting `size`, `maxEntries`,
+`hits`, `misses` and `evictions`, `clear()`) and `DEFAULT_OWL_CLASSIFICATION_CACHE`; the
+cache key combines the regime, `ontologyDigest(triples)`, `maxNodes` and `maxSteps`, and
+`OwlDirectQueryOptions.classificationCache` accepts an isolated cache or `null` to disable
+caching. The cache is process-local and bounded; each closure remains capped by `maxSteps`.
 
 HTTP entailment regime selection (D-N6ae). `POST /queries` with `lang: "sparql"` accepts an
 optional `entailment` field, and the SPARQL Protocol surface (`GET`/`POST /sparql`: URL query

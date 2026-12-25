@@ -242,6 +242,41 @@ test('POST /queries evaluates owl-direct and owl-rdf-based entailment regimes', 
   }
 });
 
+test('POST /queries applies the independent OWL RDF-based rule set', async () => {
+  const ts = await start();
+  try {
+    const ontology = [
+      nt('urn:knows', `${RDF}type`, `${OWL}ObjectProperty`),
+      nt('urn:knows', `${RDF}type`, `${OWL}SymmetricProperty`),
+      nt('urn:alice', `${RDF}type`, `${OWL}NamedIndividual`),
+      nt('urn:bob', `${RDF}type`, `${OWL}NamedIndividual`),
+      nt('urn:alice', 'urn:knows', 'urn:bob'),
+    ].join('\n');
+    await loadOntology(ts, 'sym', ontology);
+    const query = 'ASK { <urn:bob> <urn:knows> <urn:alice> }';
+    const directResponse = await call(ts.base, 'POST', '/queries', {
+      lang: 'sparql',
+      text: query,
+      ruleSetId: 'sym',
+      entailment: 'owl-direct',
+    });
+    assert.deepEqual(resultsOf(directResponse)['rows'], [{ boolean: false }]);
+
+    const rdfBasedResponse = await call(ts.base, 'POST', '/queries', {
+      lang: 'sparql',
+      text: query,
+      ruleSetId: 'sym',
+      entailment: 'owl-rdf-based',
+    });
+    const rdfBased = resultsOf(rdfBasedResponse);
+    assert.deepEqual(rdfBased['rows'], [{ boolean: true }]);
+    assert.equal(rdfBased['entailmentRegime'], 'owl-rdf-based');
+    assert.deepEqual(rdfBased['operators'], ['OWL_ENTAILMENT', 'OWL_RDF_BASED_SEMANTICS']);
+  } finally {
+    await ts.close();
+  }
+});
+
 test('rdfs and rl entailment close default and named graphs before evaluation', async () => {
   const ts = await start();
   try {

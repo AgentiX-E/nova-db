@@ -522,12 +522,28 @@ reported by name in the conformance harness; the assessment `owl2dl`/`owl2dl-fro
 profiles remain refused separately. Live counts of the W3C entailment-regime manifests are in
 the evaluation protocol.
 
+OWL 2 RDF-Based evaluation (D-N6ay). Under regime `owl-rdf-based` the evaluator first runs
+`closeOwlRdfBased(triples, { maxDerivedFacts: limits.maxSteps })` from
+`packages/node/src/ontology/reasoning/owl-rdf-based.ts`, the 35-rule forward-chaining set
+(`rdf1`, `rdfs2/3/5/7/9/11`, `scm-cls/eqc1/eqc2/eqp1/eqp2`, `prp-inv1/inv2/symp/trp/spo2/fp/ifp`,
+`cax-dw`, `cls-com/int1/int2/uni/svf1/svf2/avf/hv1/hv2/oo`, `eq-sym/trans/rep-s/rep-p/rep-o`)
+bounded by `OWL_RDF_BASED_MAX_DERIVATIONS = 20_000` (derivation overrun answers `422
+ONTOLOGY_CLOSURE_BUDGET_EXCEEDED`), and then classifies the closure with the tableau. The
+closure derives only over terms already present in the input graph, gives `owl:Nothing`
+instances every class type via `scm-cls`, and preserves blank-node individuals in query
+results (`owlds02` returns both rows). Classified knowledge bases are reused through
+`OwlClassificationCache` (a bounded LRU, default 8 entries, keyed by regime, graph digest
+and limits); pass `classificationCache` to `evaluateOwlDirectQuery`/`evaluateOwlDirectResult`
+to isolate accounting, or `null` to disable caching. The default process-wide cache is
+`DEFAULT_OWL_CLASSIFICATION_CACHE`.
+
 HTTP entailment regime selection (D-N6ae). `POST /queries` with `lang: "sparql"` accepts an
 optional `entailment` field, and the SPARQL Protocol surface accepts the same name as an
 extension parameter (URL query parameter for `GET` and direct `POST` with
 `application/sparql-query`, form field for `application/x-www-form-urlencoded`). Accepted
 values are `none` (the default plain graph matching), `rdfs` (RDFS closure), `rl` (OWL 2 RL
-closure), `owl-direct` and `owl-rdf-based` (the flat SPARQL-DL tableau fragment). W3C SPARQL
+closure), `owl-direct` (the flat SPARQL-DL tableau fragment) and `owl-rdf-based` (the
+independent forward-chaining RDF-Based closure followed by tableau classification, D-N6ay). W3C SPARQL
 1.1 Entailment Regimes declares regimes through Service Description predicates
 (`sd:defaultEntailmentRegime`), not a protocol parameter, so `entailment` is a documented
 NovaDB extension; D-N6af below advertises the selectable regimes and OWL 2 RL profile through

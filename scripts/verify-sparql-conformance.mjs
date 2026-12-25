@@ -610,11 +610,12 @@ const RDF_PROPERTY_IRI = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#Property';
 /**
  * Entailment regimes the product scores. The rule-based regimes (RDFS, D,
  * RDF) stay preferred for tests that declare them so existing readings remain
- * comparable; tests that only declare OWL regimes run the OWL Direct
- * tableau, which also serves the OWL RDF-Based tests over the supported
- * fragment. RIF has no engine and stays reported as unsupported.
+ * comparable. OWL RDF-Based is selected before OWL Direct so tests that
+ * accept both exercise the independent forward-chaining closure; OWL
+ * Direct-only tests still use the tableau. RIF has no engine and stays
+ * reported as unsupported.
  */
-const SCORED_ENTAILMENT_REGIMES = ['RDFS', 'D', 'RDF', 'OWL-Direct', 'OWL-RDF-Based'];
+const SCORED_ENTAILMENT_REGIMES = ['RDFS', 'D', 'RDF', 'OWL-RDF-Based', 'OWL-Direct'];
 
 function isOwlRegime(regime) {
   return regime === 'owl-direct' || regime === 'owl-rdf-based';

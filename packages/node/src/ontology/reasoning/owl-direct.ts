@@ -13,14 +13,18 @@ import {
 import {
   RDF_TYPE_IRI,
   normalizeTriples,
+  ontologyDigest,
   termEquals,
   termToJson,
+  type RdfBnode,
   type RdfIri,
   type RdfLiteral,
+  type RdfSubject,
   type RdfTerm,
   type RdfTriple,
 } from '../semantics/ontology.ts';
 import { OWL_NAMESPACE, RDF_NAMESPACE, RDFS_NAMESPACE } from './reasoning.ts';
+import { closeOwlRdfBased } from './owl-rdf-based.ts';
 
 const RDF = RDF_NAMESPACE;
 const RDFS = RDFS_NAMESPACE;
@@ -99,6 +103,12 @@ export interface OwlDirectQueryOptions {
   readonly limits?: Partial<OwlDirectLimits>;
   /** Receives the term-level SELECT or ASK result before JSON row encoding. */
   readonly captureResult?: (result: SparqlResult) => void;
+  /**
+   * Classification cache reused across queries. Defaults to the process-wide
+   * cache; pass an isolated cache for deterministic accounting or `null` to
+   * disable caching.
+   */
+  readonly classificationCache?: OwlClassificationCache | null;
 }
 
 /** Entailment query result: projected rows encoded like SPARQL JSON rows. */
@@ -251,13 +261,27 @@ function negate(concept: Concept): Concept {
   }
 }
 
-function termKey(term: RdfIri | RdfLiteral): string {
+function termKey(term: RdfIri | RdfLiteral | RdfBnode): string {
   if (term.kind === 'iri') return `i:${term.iri}`;
+  if (term.kind === 'bnode') return `b:${term.label}`;
   return `l:${term.value}:${term.datatype ?? ''}:${term.language ?? ''}`;
 }
 
 function iriTerm(iri: string): RdfIri {
   return { kind: 'iri', iri };
+}
+
+const BNODE_INDIVIDUAL_PREFIX = '\u0000b:';
+
+function individualKey(subject: RdfSubject): string {
+  return subject.kind === 'iri' ? subject.iri : `${BNODE_INDIVIDUAL_PREFIX}${subject.label}`;
+}
+
+function individualTerm(key: string): RdfIri | RdfBnode {
+  if (key.startsWith(BNODE_INDIVIDUAL_PREFIX)) {
+    return { kind: 'bnode', label: key.slice(BNODE_INDIVIDUAL_PREFIX.length) };
+  }
+  return iriTerm(key);
 }
 
 function namedClassesOf(concept: Concept, out: Set<string>): void {
@@ -630,19 +654,20 @@ class OwlKnowledgeBase {
         continue;
       }
       if (VOCABULARY_PREDICATES.has(triple.predicate)) continue;
-      if (subjectIri !== null) roleAssertions.push({ subject: subjectIri, triple });
+      roleAssertions.push({ subject: individualKey(triple.subject), triple });
       roleIris.add(triple.predicate);
     }
 
     const individualSet = new Set<string>(declaredIndividuals);
     for (const entry of roleAssertions) {
       individualSet.add(entry.subject);
-      if (entry.triple.object.kind === 'iri') individualSet.add(entry.triple.object.iri);
+      if (entry.triple.object.kind !== 'literal') {
+        individualSet.add(individualKey(entry.triple.object));
+      }
     }
     for (const triple of typeAssertions) {
-      if (triple.subject.kind !== 'iri') continue;
       if (triple.object.kind === 'bnode' || (triple.object.kind === 'iri' && !DECLARATION_TYPES.has(triple.object.iri))) {
-        individualSet.add(triple.subject.iri);
+        individualSet.add(individualKey(triple.subject));
       }
     }
     for (const [left, right] of sameAsPairs) {
@@ -753,8 +778,7 @@ class OwlKnowledgeBase {
 
     const typesOf = new Map<string, Concept[]>();
     for (const triple of typeAssertions) {
-      if (triple.subject.kind !== 'iri') continue;
-      const rep = repOf(triple.subject.iri);
+      const rep = repOf(individualKey(triple.subject));
       const concept = conceptOf(parseRef(triple.object));
       const bucket = typesOf.get(rep);
       if (bucket === undefined) typesOf.set(rep, [concept]);
@@ -833,11 +857,14 @@ class OwlKnowledgeBase {
     for (const entry of roleAssertions) {
       const triple = entry.triple;
       const subject = repOf(entry.subject);
-      if (triple.object.kind === 'bnode') continue;
-      if (triple.object.kind === 'iri') {
-        assertions.push({ subject, role: triple.predicate, object: { kind: 'individual', rep: repOf(triple.object.iri) } });
-      } else {
+      if (triple.object.kind === 'literal') {
         assertions.push({ subject, role: triple.predicate, object: { kind: 'literal', term: triple.object } });
+      } else {
+        assertions.push({
+          subject,
+          role: triple.predicate,
+          object: { kind: 'individual', rep: repOf(individualKey(triple.object)) },
+        });
       }
     }
     this.#assertions = assertions;
@@ -905,7 +932,7 @@ class OwlKnowledgeBase {
     const requested: Role = { iri: role, inverse: false };
     const seen = new Set<string>();
     const pairs: RolePair[] = [];
-    const addPair = (subject: RdfIri | RdfLiteral, object: RdfIri | RdfLiteral): void => {
+    const addPair = (subject: RdfIri | RdfLiteral | RdfBnode, object: RdfIri | RdfLiteral | RdfBnode): void => {
       const key = `${termKey(subject)}|${termKey(object)}`;
       if (seen.has(key)) return;
       seen.add(key);
@@ -917,18 +944,18 @@ class OwlKnowledgeBase {
       const subjectMembers = this.membersOf(assertion.subject);
       if (assertion.object.kind === 'literal') {
         if (!this.roleImplies(assertionRole, requested)) continue;
-        for (const member of subjectMembers) addPair(iriTerm(member), assertion.object.term);
+        for (const member of subjectMembers) addPair(individualTerm(member), assertion.object.term);
         continue;
       }
       const objectMembers = this.membersOf(assertion.object.rep);
       if (this.roleImplies(assertionRole, requested)) {
         for (const member of subjectMembers) {
-          for (const target of objectMembers) addPair(iriTerm(member), iriTerm(target));
+          for (const target of objectMembers) addPair(individualTerm(member), individualTerm(target));
         }
       }
       if (this.roleImplies(inverseRole, requested)) {
         for (const member of objectMembers) {
-          for (const target of subjectMembers) addPair(iriTerm(member), iriTerm(target));
+          for (const target of subjectMembers) addPair(individualTerm(member), individualTerm(target));
         }
       }
     }
@@ -1354,8 +1381,105 @@ type StepOutcome =
   | { readonly kind: 'branch'; readonly states: readonly TableauState[] };
 
 interface RolePair {
-  readonly subject: RdfIri | RdfLiteral;
-  readonly object: RdfIri | RdfLiteral;
+  readonly subject: RdfIri | RdfBnode | RdfLiteral;
+  readonly object: RdfIri | RdfBnode | RdfLiteral;
+}
+
+/** Default maximum number of classified knowledge bases kept by a cache. */
+export const OWL_CLASSIFICATION_CACHE_ENTRIES = 8;
+
+/** Observable counters for one {@link OwlClassificationCache}. */
+export interface OwlClassificationCacheStats {
+  readonly size: number;
+  readonly maxEntries: number;
+  readonly hits: number;
+  readonly misses: number;
+  readonly evictions: number;
+}
+
+/**
+ * Bounded LRU cache of classified OWL knowledge bases keyed by regime, graph
+ * digest and resource limits. Cached bases are immutable after construction;
+ * their subsumption and instance tables are shared by later queries over the
+ * same ontology.
+ */
+export class OwlClassificationCache {
+  readonly maxEntries: number;
+  readonly #entries = new Map<string, OwlKnowledgeBase>();
+  #hits = 0;
+  #misses = 0;
+  #evictions = 0;
+
+  constructor(maxEntries: number = OWL_CLASSIFICATION_CACHE_ENTRIES) {
+    if (!Number.isInteger(maxEntries) || maxEntries < 1) {
+      throw new RangeError(
+        `OWL classification cache size must be a positive integer, got ${String(maxEntries)}`,
+      );
+    }
+    this.maxEntries = maxEntries;
+  }
+
+  get(key: string): OwlKnowledgeBase | undefined {
+    const kb = this.#entries.get(key);
+    if (kb === undefined) {
+      this.#misses += 1;
+      return undefined;
+    }
+    this.#entries.delete(key);
+    this.#entries.set(key, kb);
+    this.#hits += 1;
+    return kb;
+  }
+
+  set(key: string, kb: OwlKnowledgeBase): void {
+    this.#entries.delete(key);
+    if (this.#entries.size >= this.maxEntries) {
+      const oldest = this.#entries.keys().next().value!;
+      this.#entries.delete(oldest);
+      this.#evictions += 1;
+    }
+    this.#entries.set(key, kb);
+  }
+
+  clear(): void {
+    this.#entries.clear();
+    this.#hits = 0;
+    this.#misses = 0;
+    this.#evictions = 0;
+  }
+
+  stats(): OwlClassificationCacheStats {
+    return {
+      size: this.#entries.size,
+      maxEntries: this.maxEntries,
+      hits: this.#hits,
+      misses: this.#misses,
+      evictions: this.#evictions,
+    };
+  }
+}
+
+/** Process-wide classification cache used when callers do not pass one. */
+export const DEFAULT_OWL_CLASSIFICATION_CACHE = new OwlClassificationCache();
+
+function classificationKey(
+  regime: OwlEntailmentRegime,
+  triples: readonly RdfTriple[],
+  limits: OwlDirectLimits,
+): string {
+  return `${regime}\u0000${ontologyDigest(triples)}\u0000${limits.maxNodes}\u0000${limits.maxSteps}`;
+}
+
+function buildOwlKnowledgeBase(
+  regime: OwlEntailmentRegime,
+  triples: readonly RdfTriple[],
+  limits: OwlDirectLimits,
+): OwlKnowledgeBase {
+  if (regime === 'owl-direct') {
+    return new OwlKnowledgeBase(normalizeTriples(triples), limits);
+  }
+  const closure = closeOwlRdfBased(triples, { maxDerivedFacts: limits.maxSteps }).closure;
+  return new OwlKnowledgeBase(closure, limits);
 }
 
 /* ------------------------------------------------------------------------- *
@@ -1537,15 +1661,15 @@ function typeRelation(kb: OwlKnowledgeBase, atom: QueryAtom & { readonly kind: '
   const rows: Row[] = [];
   const individuals =
     atom.subject.kind === 'term'
-      ? atom.subject.term.kind === 'iri' && kb.isIndividual(atom.subject.term.iri)
-        ? [atom.subject.term.iri]
+      ? atom.subject.term.kind !== 'literal' && kb.isIndividual(individualKey(atom.subject.term))
+        ? [individualKey(atom.subject.term)]
         : []
       : kb.individuals;
   if (atom.target.kind === 'concept') {
     for (const individual of individuals) {
       if (!kb.entailsInstance(individual, atom.target.concept)) continue;
       const row: Row = {};
-      slotMatches(row, atom.subject, iriTerm(individual));
+      slotMatches(row, atom.subject, individualTerm(individual));
       rows.push(row);
     }
     return rows;
@@ -1554,7 +1678,7 @@ function typeRelation(kb: OwlKnowledgeBase, atom: QueryAtom & { readonly kind: '
     for (const candidate of kb.classSignature) {
       if (!kb.entailsInstance(individual, conceptOfIri(candidate))) continue;
       const row: Row = {};
-      slotMatches(row, atom.subject, iriTerm(individual));
+      slotMatches(row, atom.subject, individualTerm(individual));
       if (!assignTerm(row, atom.target.name, iriTerm(candidate))) continue;
       rows.push(row);
     }
@@ -1622,8 +1746,8 @@ function sameAsRelation(kb: OwlKnowledgeBase, atom: QueryAtom & { readonly kind:
   for (const individual of kb.individuals) {
     for (const other of kb.membersOf(individual)) {
       const row: Row = {};
-      if (!slotMatches(row, atom.subject, iriTerm(individual))) continue;
-      if (!slotMatches(row, atom.object, iriTerm(other))) continue;
+      if (!slotMatches(row, atom.subject, individualTerm(individual))) continue;
+      if (!slotMatches(row, atom.object, individualTerm(other))) continue;
       rows.push(row);
     }
   }
@@ -1658,13 +1782,17 @@ function atomRelation(kb: OwlKnowledgeBase, atom: QueryAtom): Row[] {
 }
 
 /**
- * Evaluate a SELECT or ASK query under OWL 2 Direct entailment and return the
- * term-level SPARQL result. The supported query fragment covers class
- * assertions (including anonymous class expressions), subclass, domain/range
- * and `owl:sameAs` patterns plus property assertions, joined as a basic graph
- * pattern and filtered by the supported filter subset. Any construct outside
- * the fragment is refused with `E_SEMANTIC_UNSUPPORTED`; budget exhaustion
- * raises `ONTOLOGY_CLOSURE_BUDGET_EXCEEDED`.
+ * Evaluate a SELECT or ASK query under OWL 2 Direct or RDF-Based entailment
+ * and return the term-level SPARQL result. Direct entailment uses the
+ * completion-graph tableau; RDF-Based entailment first closes the graph under
+ * its independent forward-chaining rule set. Both regimes share the supported
+ * query fragment: class assertions (including anonymous class expressions),
+ * subclass, domain/range and `owl:sameAs` patterns plus property assertions,
+ * joined as a basic graph pattern and filtered by the supported filter subset.
+ * Classified knowledge bases are reused through a bounded classification
+ * cache. Any construct outside the fragment is refused with
+ * `E_SEMANTIC_UNSUPPORTED`; budget exhaustion raises
+ * `ONTOLOGY_CLOSURE_BUDGET_EXCEEDED`.
  */
 export function evaluateOwlDirectResult(
   text: string,
@@ -1680,7 +1808,16 @@ export function evaluateOwlDirectResult(
     maxNodes: options.limits?.maxNodes ?? DEFAULT_OWL_DIRECT_LIMITS.maxNodes,
     maxSteps: options.limits?.maxSteps ?? DEFAULT_OWL_DIRECT_LIMITS.maxSteps,
   };
-  const kb = new OwlKnowledgeBase(triples, limits);
+  const cache =
+    options.classificationCache === undefined
+      ? DEFAULT_OWL_CLASSIFICATION_CACHE
+      : options.classificationCache;
+  const key = classificationKey(regime, triples, limits);
+  let kb = cache === null ? undefined : cache.get(key);
+  if (kb === undefined) {
+    kb = buildOwlKnowledgeBase(regime, triples, limits);
+    if (cache !== null) cache.set(key, kb);
+  }
   const prepared = prepareQuery(query, kb);
   let solutions: Row[] = [{}];
   for (const atom of prepared.atoms) {
