@@ -1549,6 +1549,41 @@ function parseMultipartContainer(contentType: string | undefined): MultipartCont
   };
 }
 
+/**
+ * Decode one raw part header line into text. Header field bodies are US-ASCII
+ * with RFC 2047 encoded-words for non-ASCII, but senders also emit raw UTF-8
+ * (RFC 6532) or legacy ISO-8859-1 octets. Each line decodes as strict UTF-8
+ * when every octet forms a valid UTF-8 sequence and falls back to ISO-8859-1
+ * otherwise, so raw non-ASCII names and filenames survive verbatim instead of
+ * collapsing into U+FFFD replacement characters.
+ */
+function decodeHeaderLineBytes(line: Buffer): string {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(line);
+  } catch {
+    return line.toString('latin1');
+  }
+}
+
+/**
+ * Decode the raw bytes of one part header block, splitting CRLF-terminated
+ * lines at the byte level so mixed UTF-8 and ISO-8859-1 lines in the same
+ * block each decode losslessly.
+ */
+function decodePartHeaders(bytes: Buffer): string {
+  const lines: string[] = [];
+  let start = 0;
+  for (let index = 0; index < bytes.length; index += 1) {
+    if (bytes[index] === 0x0d && bytes[index + 1] === 0x0a) {
+      lines.push(decodeHeaderLineBytes(bytes.subarray(start, index)));
+      start = index + 2;
+      index += 1;
+    }
+  }
+  lines.push(decodeHeaderLineBytes(bytes.subarray(start)));
+  return lines.join('\r\n');
+}
+
 function splitMultipartBody(body: Buffer, boundary: string): readonly MultipartRawPart[] {
   if (body.length === 0) return [];
   const delimiter = Buffer.from(`--${boundary}`, 'latin1');
@@ -1563,7 +1598,7 @@ function splitMultipartBody(body: Buffer, boundary: string): readonly MultipartR
     cursor += 2;
     const headerEnd = body.indexOf('\r\n\r\n', cursor);
     if (headerEnd < 0) multipartMalformed('unterminated part headers');
-    const headers = body.subarray(cursor, headerEnd).toString('utf8');
+    const headers = decodePartHeaders(body.subarray(cursor, headerEnd));
     const bodyStart = headerEnd + 4;
     const next = body.indexOf(delimiter, bodyStart);
     if (next < 0) multipartMalformed('unterminated part body');
@@ -2073,7 +2108,7 @@ class StreamFrame {
       if (this.#state === 'headers') {
         const end = this.#pending.indexOf('\r\n\r\n');
         if (end < 0) return;
-        const headers = this.#pending.subarray(0, end).toString('utf8');
+        const headers = decodePartHeaders(this.#pending.subarray(0, end));
         this.#pending = this.#pending.subarray(end + 4);
         this.#part = this.#beginPart(headers);
         this.#state = 'body';

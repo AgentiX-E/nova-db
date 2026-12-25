@@ -651,3 +651,49 @@ test('multipart/related and multipart/mixed Graph Store POST merge over HTTP wit
     await ts.close();
   }
 });
+
+test('raw non-ASCII part headers decode strict UTF-8 per line with ISO-8859-1 fallback', () => {
+  const boundary = 'rawh';
+  const utf8Name = Buffer.concat([
+    Buffer.from('Content-Disposition: form-data; name="urn:r', 'latin1'),
+    Buffer.from('\u00e9', 'utf8'),
+    Buffer.from('sum', 'latin1'),
+    Buffer.from('\u00e9', 'utf8'),
+    Buffer.from('"\r\nContent-Type: text/turtle', 'latin1'),
+  ]);
+  const latin1Name = Buffer.concat([
+    Buffer.from('Content-Disposition: form-data; name="urn:caf', 'latin1'),
+    Buffer.from([0xe9]),
+    Buffer.from('"\r\nContent-Type: text/turtle', 'latin1'),
+  ]);
+  const mixedBlock = Buffer.concat([
+    Buffer.from('X-Legacy: caf', 'latin1'),
+    Buffer.from([0xe9]),
+    Buffer.from('\r\nContent-Disposition: form-data; name="urn:na', 'latin1'),
+    Buffer.from('\u00ef', 'utf8'),
+    Buffer.from('ve"\r\nContent-Type: text/turtle', 'latin1'),
+  ]);
+  const body = Buffer.concat([
+    Buffer.from(`--${boundary}\r\n`, 'latin1'),
+    utf8Name,
+    Buffer.from('\r\n\r\n<urn:a> <urn:p> <urn:o> .\r\n', 'latin1'),
+    Buffer.from(`--${boundary}\r\n`, 'latin1'),
+    latin1Name,
+    Buffer.from('\r\n\r\n<urn:b> <urn:p> <urn:o> .\r\n', 'latin1'),
+    Buffer.from(`--${boundary}\r\n`, 'latin1'),
+    mixedBlock,
+    Buffer.from('\r\n\r\n<urn:c> <urn:p> <urn:o> .\r\n', 'latin1'),
+    Buffer.from(`--${boundary}--\r\n`, 'latin1'),
+  ]);
+  const parts = parse(`multipart/form-data; boundary=${boundary}`, body);
+  assert.deepEqual(
+    parts.map((part) => part.target),
+    ['urn:r\u00e9sum\u00e9', 'urn:caf\u00e9', 'urn:na\u00efve'],
+  );
+  assert.deepEqual(
+    parts.map((part) => part.triples.length),
+    [1, 1, 1],
+  );
+  const joined = parts.map((part) => part.target).join('|');
+  assert.ok(!joined.includes('\ufffd'));
+});

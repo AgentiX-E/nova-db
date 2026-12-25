@@ -5511,7 +5511,8 @@ document faces over committed ontology records, with an `ontology` startup block
   syntax, 94/94 update evaluation; regimes 3/3 `RDF`, 36/36 `RDFS`, 1/1 `D`, 26/26
   `OWL-Direct`).
 - **Honest remaining.** Streaming MIME parsing was subsequently implemented by D-N6ao; `multipart/related` `start-info` was accepted and ignored (now validated as a media type by D-N6as below); raw non-ASCII
-  header bytes are decoded as UTF-8 rather than RFC 2047; root `multipart/form-data` parts still
+  header bytes were decoded as UTF-8 rather than RFC 2047 (addressed by D-N6av below); root
+  `multipart/form-data` parts still
   require a `form-data` disposition; named-graph dataset import, update OWL entailment, update
   `SERVICE ?var` (addressed by D-N6an below), `owl-rdf-based` independent rule sets, RIF,
   cross-volume cache protocol and cost models, the remaining D-O3 coverage packages and
@@ -5913,7 +5914,7 @@ document faces over committed ontology records, with an `ontology` startup block
 - **Honest remaining.** RDF/XML leaf bodies were still buffered until the part boundary
   because XML well-formedness needs the complete document (their transfer encoding and
   charset were still validated incrementally; addressed by D-N6au below). Raw non-ASCII
-  header bytes are decoded as UTF-8 rather than RFC 2047. `start-info` is validated as a media type with nested
+  header bytes were decoded as UTF-8 rather than RFC 2047 (addressed by D-N6av below). `start-info` is validated as a media type with nested
   parameters but not otherwise acted on. The W3C suite has no multipart streaming cases, so
   this surface is proven by the local equivalence matrix rather than an external manifest.
   `owl-rdf-based` independent rule sets and classification cache, RIF, cross-volume cache
@@ -5980,12 +5981,59 @@ document faces over committed ontology records, with an `ontology` startup block
   reported when the text is consumed rather than at the exact byte. The tokenizer accepts
   minor well-formedness laxities inherited from `parseRdfXml` (no DTD/entity declaration
   support, no namespace-prefix undeclaration, no duplicate-expanded-attribute check beyond
-  literal names). Raw non-ASCII part header bytes are decoded as UTF-8 rather than RFC 2047.
-  `start-info` is validated as a media type with nested parameters but not otherwise acted on.
+  literal names). Raw non-ASCII part header bytes were decoded as UTF-8 rather than RFC 2047
+  (addressed by D-N6av below). `start-info` is validated as a media type with nested parameters but not otherwise acted on.
   The W3C suite has no multipart streaming cases, so this surface is proven by the local
   equivalence matrix rather than an external manifest. `owl-rdf-based` independent rule sets
   and classification cache, RIF, cross-volume cache protocol and cost models, the remaining
   D-O3 coverage packages and Workbench/AI endpoint ablations remain open.
+
+## D-N6av corrections (raw non-ASCII multipart part headers)
+
+- **Gap.** D-N6am decoded folded headers, RFC 2231 parameters and RFC 2047 words, but raw part
+  header bytes were converted with `Buffer.toString('utf8')` in both `splitMultipartBody` and
+  the streaming frames. Valid raw UTF-8 names worked by accident while any legacy ISO-8859-1
+  octet (for example `name="urn:caf\xE9"` or a Latin-1 `filename`) became U+FFFD, so the
+  part silently targeted a corrupted graph name; a block mixing a UTF-8 line and a Latin-1
+  line could not be decoded losslessly either.
+- **Implementation.** `packages/node/src/http/sparql-protocol.ts` adds `decodeHeaderLineBytes`
+  and `decodePartHeaders`. `decodePartHeaders` splits the raw header block at CRLF bytes and
+  `decodeHeaderLineBytes` decodes each line with `new TextDecoder('utf-8', { fatal: true })`,
+  falling back to ISO-8859-1 when the line contains an invalid UTF-8 sequence. Both the
+  buffered resolver (`splitMultipartBody`) and the streaming container frame (the headers
+  state) call `decodePartHeaders`; RFC 2047 `B`/`Q` encoded words in `name`/`filename` still
+  decode afterwards through `mimeParameters`, and folded continuation lines fold after line
+  decoding.
+- **Semantics.** Valid UTF-8 header lines decode as UTF-8 (RFC 6532), legacy Latin-1 lines
+  decode byte-for-byte as ISO-8859-1, and a header block mixing both kinds of lines decodes
+  every line independently, so no line's encoding affects another. Streaming and buffered
+  results stay deep-equal for every byte split point of a multipart body whose part header
+  block is cut inside a multi-byte UTF-8 sequence (both buffered resolution and streaming
+  wait for the complete header block before decoding), including a nested `multipart/mixed`
+  container whose leaf part carries a Latin-1 line before a UTF-8 `name`.
+- **Tests and evidence.** `packages/node/test/multipart-mime-extensions.test.ts` adds 1 real
+  test (no mocks) with a raw UTF-8 `name`, a Latin-1 `name` and a mixed UTF-8/Latin-1 header
+  block and asserts the three target graphs (`urn:r\u00e9sum\u00e9`, `urn:caf\u00e9`,
+  `urn:na\u00efve`) with no U+FFFD. `packages/node/test/streaming-bodies.test.ts` adds 1 real
+  test asserting buffered and streaming results agree at every split point, per byte and at
+  mixed chunk sizes for a top-level UTF-8 part, a top-level Latin-1 part and a nested
+  container leaf part. Local `npm run verify` exits 0 with **1129** tests (1128 pass, one
+  `psql` skip, zero fail), all 145 source files at or above 95 percent in every dimension
+  (**117** at 100 percent; `http/sparql-protocol.ts` 100/100/100/100), lint clean across 333
+  modules and layout gate 11 packages with zero deviations. `npm run verify:sparql` readings
+  are unchanged (68/68 positive syntax, 41/41 negative syntax, 327/327 query evaluation with 4
+  named unsupported RIF, 42/42 positive update syntax, 21/21 negative update syntax, 94/94
+  update evaluation; regimes 3/3 `RDF`, 36/36 `RDFS`, 1/1 `D`, 26/26 `OWL-Direct`).
+- **Honest remaining.** Header octets that are valid UTF-8 are always read as UTF-8, so a
+  legacy Latin-1 line that happens to be valid UTF-8 byte sequences is not reinterpreted;
+  NUL and other control octets in part header lines are not rejected beyond the existing
+  structure checks; top-level HTTP request headers are decoded by the HTTP server rather than
+  this helper. `start-info` is validated as a media type with nested parameters but not
+  otherwise acted on. The W3C suite has no multipart streaming cases, so this surface is
+  proven by the local equivalence matrix rather than an external manifest. `owl-rdf-based`
+  independent rule sets and classification cache, RIF, cross-volume cache protocol and cost
+  models, the remaining D-O3 coverage packages and Workbench/AI endpoint ablations remain
+  open.
 
 ## Rules for future iterations
 

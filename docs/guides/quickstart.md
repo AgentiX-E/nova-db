@@ -446,7 +446,7 @@ graph of the document (default graph plus every named graph, shared blank nodes)
 `LOAD` imports the whole dataset into the Graph Store (default graph plus each named graph into the
 graph of the same name); failed updates leave the dataset and LSN unchanged. Graph Store multipart bodies may use `multipart/form-data`,
 `multipart/related` (`type` required, `start` Content-ID ordering) or `multipart/mixed`, with
-folded part headers, RFC 2231/2047 parameter decoding, US-ASCII charsets and `Content-Location`
+folded part headers, RFC 2231/2047 parameter decoding, raw UTF-8 or ISO-8859-1 part header octets, US-ASCII charsets and `Content-Location`
 base IRIs; malformed parameters or locations answer `400 E_VALIDATION_FAILED` with no write. The multipart body is parsed incrementally: a malformed part header answers `400` before the part body or the request completes, while valid parts commit atomically.
 
 Assessment queries take `ruleSetId`, optional `shapeId` and `closureEpoch`, a `profile` of

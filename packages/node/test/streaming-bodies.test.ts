@@ -1310,3 +1310,43 @@ test('HTTP multipart rejects malformed nested part content before the request bo
     await ts.close();
   }
 });
+
+test('streaming multipart decodes raw UTF-8 and ISO-8859-1 headers identically at every split point', () => {
+  const contentType = 'multipart/form-data; boundary=hb';
+  const body = Buffer.concat([
+    Buffer.from('--hb\r\nContent-Disposition: form-data; name="urn:r', 'latin1'),
+    Buffer.from('\u00e9', 'utf8'),
+    Buffer.from('sum', 'latin1'),
+    Buffer.from('\u00e9', 'utf8'),
+    Buffer.from('"\r\nContent-Type: text/turtle\r\n\r\n<urn:a> <urn:p> <urn:o> .\r\n', 'latin1'),
+    Buffer.from('--hb\r\nContent-Disposition: form-data; name="urn:caf', 'latin1'),
+    Buffer.from([0xe9]),
+    Buffer.from('"\r\nContent-Type: text/turtle\r\n\r\n<urn:b> <urn:p> <urn:o> .\r\n', 'latin1'),
+    Buffer.from(
+      '--hb\r\nContent-Disposition: form-data; name="urn:outer"\r\nContent-Type: multipart/mixed; boundary=nb\r\n\r\n',
+      'latin1',
+    ),
+    Buffer.from('--nb\r\nX-Legacy: caf', 'latin1'),
+    Buffer.from([0xe9]),
+    Buffer.from('\r\nContent-Disposition: attachment; name="urn:n', 'latin1'),
+    Buffer.from('\u00e9', 'utf8'),
+    Buffer.from('st"\r\nContent-Type: text/turtle\r\n\r\n', 'latin1'),
+    Buffer.from('<urn:c> <urn:p> <urn:o> .\r\n--nb--\r\n\r\n', 'latin1'),
+    Buffer.from('--hb--\r\n', 'latin1'),
+  ]);
+  const expected = bufferedMultipart(contentType, body);
+  assert.deepEqual(
+    expected.map((part) => part.target),
+    ['urn:r\u00e9sum\u00e9', 'urn:caf\u00e9', 'urn:n\u00e9st'],
+  );
+  assert.deepEqual(
+    expected.map((part) => part.triples.length),
+    [1, 1, 1],
+  );
+  for (let cut = 1; cut < body.length; cut += 1) {
+    const actual = streamMultipart(contentType, body, [cut, body.length - cut]);
+    assert.deepEqual(actual, expected, `split ${cut}`);
+  }
+  assert.deepEqual(streamMultipart(contentType, body, [1]), expected);
+  assert.deepEqual(streamMultipart(contentType, body, [3, 5, 7, 11]), expected);
+});
