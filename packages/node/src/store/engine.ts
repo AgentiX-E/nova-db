@@ -66,6 +66,7 @@ import type {
 import {
   applySparqlUpdate,
   collectSparqlUpdateLoads,
+  evaluateOwlDirectResult,
   collectSparqlUpdateServices,
   normalizeTriples,
   ontologyDatasetDigest,
@@ -1624,6 +1625,8 @@ export class Engine {
       ...(options.using === undefined ? {} : { using: options.using }),
       ...(options.usingGraphs === undefined ? {} : { usingGraphs: options.usingGraphs }),
       ...(options.entailment === undefined ? {} : { entailment: options.entailment }),
+      evaluateOwl: (queryText, triples, regime) =>
+        evaluateOwlDirectResult(queryText, triples, { regime }),
       ...(loaded === undefined ? {} : { loaded }),
     };
     const remote = new Map<string, SparqlRemoteSlice>(options.remote ?? []);

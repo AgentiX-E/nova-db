@@ -2770,11 +2770,16 @@ function parseQuery(text: string): ParsedProgram {
   return { parsed, operators, services: serviceRequests(state), baseIri: state.baseIri };
 }
 
-function serviceRequests(state: ParserState): readonly SparqlServiceRequest[] {
-  const prefixHeader = [
+/** Rebuild the BASE and PREFIX prologue declared by a request. */
+function prologueHeader(state: ParserState): string {
+  return [
     ...(state.baseIri === null ? [] : [`BASE <${state.baseIri}>`]),
     ...[...state.prefixes.entries()].map(([prefix, iri]) => `PREFIX ${prefix}: <${iri}>`),
   ].join('\n');
+}
+
+function serviceRequests(state: ParserState): readonly SparqlServiceRequest[] {
+  const prefixHeader = prologueHeader(state);
   return state.services.map((draft) => ({
     key: draft.key,
     iri: draft.iri,
@@ -4798,6 +4803,13 @@ type UpdateOperation =
       readonly insertQuads: readonly UpdateQuadGroup[];
       readonly using: readonly DatasetClause[];
       readonly group: PatternGroup;
+      /**
+       * Source text of the WHERE group including its braces, sliced from the
+       * update request. OWL entailment regimes wrap it into a flat SPARQL-DL
+       * SELECT query so the completion-graph evaluator sees the same syntax as
+       * a query; the other regimes evaluate the parsed group directly.
+       */
+      readonly patternText: string;
     }
   | { readonly kind: 'clear'; readonly silent: boolean; readonly target: UpdateGraphTarget }
   | { readonly kind: 'drop'; readonly silent: boolean; readonly target: UpdateGraphTarget }
@@ -4858,11 +4870,33 @@ export interface SparqlUpdateOptions {
    * Entailment regime applied to the dataset observed by every WHERE group.
    * `rdfs` and `rl` materialize the corresponding closure before matching;
    * `none` (default) matches explicit triples only. `owl-direct` and
-   * `owl-rdf-based` are refused because the completion-graph evaluator accepts
-   * only the flat SPARQL-DL query fragment.
+   * `owl-rdf-based` evaluate each WHERE group in the flat SPARQL-DL query
+   * fragment through {@link SparqlUpdateOptions.evaluateOwl} over the current
+   * default graph; they refuse WITH, USING, protocol dataset selection and
+   * SERVICE clauses.
    */
   readonly entailment?: QueryEntailmentRegime;
+  /**
+   * Completion-graph evaluator injected by the runtime for `owl-direct` and
+   * `owl-rdf-based` update WHERE groups. It receives a self-contained
+   * `SELECT * WHERE { ... }` query text built from the group source and the
+   * request prologue, the current default graph triples, and the regime. When
+   * omitted the two OWL regimes stay refused with
+   * `422 E_SEMANTIC_UNSUPPORTED {feature:"update-entailment-owl"}`.
+   */
+  readonly evaluateOwl?: SparqlOwlUpdateEvaluator;
 }
+
+/**
+ * Completion-graph evaluator used by SPARQL Update under the OWL entailment
+ * regimes. It must parse and evaluate the wrapped flat SPARQL-DL SELECT query
+ * and return a term-level SELECT result.
+ */
+export type SparqlOwlUpdateEvaluator = (
+  queryText: string,
+  triples: readonly RdfTriple[],
+  regime: 'owl-direct' | 'owl-rdf-based',
+) => SparqlResult;
 
 /** Resulting dataset and operator summary of one SPARQL Update request. */
 export interface SparqlUpdateResult {
@@ -5005,8 +5039,17 @@ function finishUpdateModify(
     using.push({ named, iri: parseUpdateIri(state) });
   }
   if (isWord(current(state), 'WHERE')) advance(state);
+  const start = current(state).pos;
   const group = parseBraceGroup(state);
-  return { kind: 'modify', with: withIri, deleteQuads, insertQuads, using, group };
+  return {
+    kind: 'modify',
+    with: withIri,
+    deleteQuads,
+    insertQuads,
+    using,
+    group,
+    patternText: state.source.slice(start, current(state).pos),
+  };
 }
 
 function parseUpdateEndpoint(state: ParserState): UpdateEndpoint {
@@ -5059,6 +5102,7 @@ function parseUpdateOperation(state: ParserState): UpdateOperation {
     if (keyword === 'DELETE' && isWord(current(state), 'WHERE')) {
       if (withIri !== null) return sparqlParseError('DELETE clause after WITH', 'DELETE WHERE');
       advance(state);
+      const start = current(state).pos;
       const quads = parseUpdateQuadBlock(state, true, false);
       return {
         kind: 'modify',
@@ -5067,6 +5111,7 @@ function parseUpdateOperation(state: ParserState): UpdateOperation {
         insertQuads: [],
         using: [],
         group: quadGroupsToPattern(quads),
+        patternText: state.source.slice(start, current(state).pos),
       };
     }
     if (keyword === 'DELETE') {
@@ -5143,6 +5188,72 @@ function groundTriple(triple: TemplateTriple): RdfTriple {
   };
 }
 
+/**
+ * Refuse SERVICE and dataset clauses that the OWL entailment regimes cannot
+ * observe. `WITH`/`USING` select a graph dataset, while OWL regimes evaluate
+ * the flat SPARQL-DL WHERE group against the current default graph only;
+ * SERVICE joins are outside the fragment. Reports the same feature names as
+ * the query faces.
+ */
+function checkOwlUpdateEntailment(
+  state: ParserState,
+  operations: readonly UpdateOperation[],
+  entailment: QueryEntailmentRegime,
+): void {
+  if (state.services.length > 0) {
+    throw new NovaError(
+      'E_SEMANTIC_UNSUPPORTED',
+      `SERVICE clauses are not supported with entailment regime ${entailment}`,
+      { feature: 'entailment-service' },
+    );
+  }
+  for (const operation of operations) {
+    if (operation.kind !== 'modify') continue;
+    if (operation.with !== null || operation.using.length > 0) {
+      throw new NovaError(
+        'E_SEMANTIC_UNSUPPORTED',
+        `update dataset clauses are not supported with entailment regime ${entailment}`,
+        { feature: 'entailment-dataset' },
+      );
+    }
+  }
+}
+
+/**
+ * Validate an update request against the OWL entailment restrictions before
+ * any remote dataset or SERVICE fetch happens. Non-OWL regimes return without
+ * parsing; `owl-direct` and `owl-rdf-based` reject WITH, USING and SERVICE
+ * with `422 E_SEMANTIC_UNSUPPORTED` (`entailment-dataset` / `entailment-service`).
+ */
+export function validateSparqlUpdateEntailment(
+  text: string,
+  entailment: QueryEntailmentRegime,
+): void {
+  if (entailment !== 'owl-direct' && entailment !== 'owl-rdf-based') return;
+  const { state, operations } = parseUpdateProgram(text);
+  checkOwlUpdateEntailment(state, operations, entailment);
+}
+
+function owlBindings(result: SparqlResult): Binding[] {
+  if (result.kind !== 'select') {
+    throw new NovaError(
+      'E_SEMANTIC_UNSUPPORTED',
+      'update WHERE OWL evaluator must return a SELECT result',
+      { feature: 'update-entailment-owl' },
+    );
+  }
+  const bindings: Binding[] = [];
+  for (const row of result.rows) {
+    const binding: Binding = new Map();
+    result.variables.forEach((name, index) => {
+      const term = row[index];
+      if (term !== undefined) binding.set(name, term);
+    });
+    bindings.push(binding);
+  }
+  return bindings;
+}
+
 function evaluateUpdateGroup(
   group: PatternGroup,
   defaultGraph: readonly RdfTriple[],
@@ -5155,7 +5266,21 @@ function evaluateUpdateGroup(
   remote: ReadonlyMap<string, SparqlRemoteSlice> | undefined,
   probeServices: ((key: string, endpointIri: string) => void) | undefined,
   entailment: QueryEntailmentRegime,
+  patternText: string,
+  prologue: string,
+  evaluateOwl: SparqlOwlUpdateEvaluator | undefined,
 ): Binding[] {
+  if (entailment === 'owl-direct' || entailment === 'owl-rdf-based') {
+    if (protocolUsing !== undefined) {
+      throw new NovaError(
+        'E_SEMANTIC_UNSUPPORTED',
+        `update dataset clauses are not supported with entailment regime ${entailment}`,
+        { feature: 'entailment-dataset' },
+      );
+    }
+    const queryText = `${prologue.length === 0 ? '' : `${prologue}\n`}SELECT * WHERE ${patternText}`;
+    return owlBindings(evaluateOwl!(queryText, defaultGraph, entailment));
+  }
   const close =
     entailment === 'rdfs' || entailment === 'rl'
       ? (triples: readonly RdfTriple[]): readonly RdfTriple[] =>
@@ -5325,14 +5450,17 @@ export function applySparqlUpdate(
       { parameter: 'entailment' },
     );
   }
-  if (entailment === 'owl-direct' || entailment === 'owl-rdf-based') {
+  const owlRegime = entailment === 'owl-direct' || entailment === 'owl-rdf-based';
+  if (owlRegime && options.evaluateOwl === undefined) {
     throw new NovaError(
       'E_SEMANTIC_UNSUPPORTED',
-      `update WHERE entailment regime ${entailment} is not supported`,
+      `update WHERE entailment regime ${entailment} requires an OWL evaluator`,
       { feature: 'update-entailment-owl', regime: entailment },
     );
   }
   const { state, operations } = parseUpdateProgram(text);
+  if (owlRegime) checkOwlUpdateEntailment(state, operations, entailment);
+  const prologue = prologueHeader(state);
 
   let defaultGraph = normalizeTriples(dataset.defaultGraph);
   const namedGraphs = new Map<string, RdfTriple[]>();
@@ -5439,6 +5567,9 @@ export function applySparqlUpdate(
           options.remote,
           options.probeServices,
           entailment,
+          operation.patternText,
+          prologue,
+          options.evaluateOwl,
         );
         const deletions: { graph: string | null; triples: RdfTriple[] }[] = [];
         const insertions: { graph: string | null; triples: RdfTriple[] }[] = [];

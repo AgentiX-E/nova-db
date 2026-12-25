@@ -1751,9 +1751,16 @@ against the dataset closed under the selected entailment regime: `rdfs` and `rl`
 RDFS / OWL 2 RL closure per graph with the same `evaluateAssessment` saturation used by query
 entailment, covering the default graph, every named graph, `WITH`, protocol `USING`/`USING NAMED`
 and prefetched remote `USING` graphs, while `none` matches explicit triples only. `owl-direct` and
-`owl-rdf-based` are refused with `E_SEMANTIC_UNSUPPORTED` and `context.feature:
-"update-entailment-owl"` because the completion-graph evaluator accepts only the flat SPARQL-DL
-query fragment. The regime is selected on the update channel with the `entailment` URL parameter
+`owl-rdf-based` (D-N6ap) evaluate each modify `WHERE` group as a wrapped flat SPARQL-DL
+`SELECT * WHERE { ... }` query over the current default graph through the injected
+completion-graph evaluator (`SparqlUpdateOptions.evaluateOwl`, wired to `evaluateOwlDirectResult`
+by the engine), then instantiate the templates from the returned bindings; the group source text
+and request prologue are preserved for the wrapped query, anonymous class expressions and the
+`FILTER` subset are supported, and `DELETE WHERE` works from its raw quad block. `WITH`,
+`USING`/`USING NAMED`, protocol dataset selection and `SERVICE` are refused with
+`E_SEMANTIC_UNSUPPORTED` (`context.feature: "entailment-dataset"` / `"entailment-service"`)
+before any remote fetch via `validateSparqlUpdateEntailment`, and fragment violations keep the
+`owl-direct-*` feature names. The regime is selected on the update channel with the `entailment` URL parameter
 on `application/sparql-update` bodies or the `entailment` form field on form `update=` requests;
 duplicates, unknown values and mixing URL entailment with a form body are `400
 E_VALIDATION_FAILED`. The update response keeps `204` with `x-nova-applied` and echoes the

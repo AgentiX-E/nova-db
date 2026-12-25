@@ -436,7 +436,8 @@ group are fetched before evaluation without pushdown seeds (each discovery round
 on a working copy so earlier operations contribute bindings), share one request for identical
 endpoint and query text, keep atomic rollback on hard failures, and leave the dataset and LSN
 unchanged for a non-allowlisted bound endpoint. Update `WHERE` groups accept an `entailment` selector
-(`none`/`rdfs`/`rl` materialize closure before matching; `owl-direct`/`owl-rdf-based` answer
+(`none`/`rdfs`/`rl` materialize closure before matching; `owl-direct`/`owl-rdf-based` evaluate the flat
+SPARQL-DL fragment over the current default graph and refuse `WITH`/`USING`/`SERVICE` datasets with
 `422 E_SEMANTIC_UNSUPPORTED`), passed as a URL parameter on `application/sparql-update` bodies or as a
 form field on form `update=` requests and echoed in `x-nova-entailment`. Remote graph dereferencing
 for `FROM`/`FROM NAMED`, `USING`/`USING NAMED` and `LOAD` also accepts `application/n-quads` and

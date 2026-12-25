@@ -279,7 +279,7 @@ test('applySparqlUpdate materializes RDFS and RL closure over default, WITH and 
   );
 });
 
-test('HTTP SPARQL Update applies entailment regimes, echoes headers and keeps rollback atomic', async () => {
+test('HTTP SPARQL Update applies RDFS/RL/OWL entailment regimes, echoes headers and keeps rollback atomic', async () => {
   const ts = await startNova();
   try {
     const seed = await request(
@@ -339,27 +339,21 @@ test('HTTP SPARQL Update applies entailment regimes, echoes headers and keeps ro
     assert.equal(form.status, 204, form.text);
     assert.equal(form.headers.get('x-nova-entailment'), 'rl');
 
-    const beforeFailure = await request(ts.base, 'GET', '/sparql/graph?default', {
-      accept: RDF_NTRIPLES_MEDIA_TYPE,
-    });
     const appliedBefore = ts.server.engine.lsn;
-    const owlFailure = await request(
+    const owlUpdate = await request(
       ts.base,
       'POST',
       '/sparql?entailment=owl-direct',
       { 'content-type': 'application/sparql-update' },
       'INSERT { <urn:never> <urn:status> "x" } WHERE { <urn:a> <urn:status> ?s }',
     );
-    assert.equal(owlFailure.status, 422, owlFailure.text);
-    assert.equal(owlFailure.json!['code'], 'E_SEMANTIC_UNSUPPORTED');
-    assert.equal(ts.server.engine.lsn, appliedBefore);
-    const afterFailure = await request(ts.base, 'GET', '/sparql/graph?default', {
+    assert.equal(owlUpdate.status, 204, owlUpdate.text);
+    assert.equal(owlUpdate.headers.get('x-nova-entailment'), 'owl-direct');
+    assert.ok(ts.server.engine.lsn > appliedBefore);
+    const afterOwl = await request(ts.base, 'GET', '/sparql/graph?default', {
       accept: RDF_NTRIPLES_MEDIA_TYPE,
     });
-    assert.deepEqual(
-      tripleText(parseNTriples(afterFailure.text)),
-      tripleText(parseNTriples(beforeFailure.text)),
-    );
+    assert.equal(statusOf(parseNTriples(afterOwl.text), 'urn:never'), 'x');
 
     for (const bad of [
       await request(

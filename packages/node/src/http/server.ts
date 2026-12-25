@@ -91,6 +91,7 @@ import {
   rebindDocument,
   resolveOntologyEntailment,
   resolveTerm,
+  validateSparqlUpdateEntailment,
   type CompiledGroundingModel,
   type GroundingDocument,
   type GroundingTableDefinition,
@@ -1690,6 +1691,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     };
     if (ctx.method === 'POST' && sparqlProtocolOperation(protocolRequest) === 'update') {
       const resolvedUpdate = resolveSparqlUpdateRequest(protocolRequest);
+      if (resolvedUpdate.entailment !== undefined) {
+        validateSparqlUpdateEntailment(resolvedUpdate.text, resolvedUpdate.entailment);
+      }
       const localWatermark = {
         groupId: '1',
         lsn: engine.lsn,

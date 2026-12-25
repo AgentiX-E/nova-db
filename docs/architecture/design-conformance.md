@@ -5397,8 +5397,8 @@ document faces over committed ontology records, with an `ontology` startup block
   syntax, 327/327 query evaluation with 4 named unsupported RIF, 42/42 positive update syntax, 21/21
   negative update syntax, 94/94 update evaluation; regimes 36/36 `RDFS`, 3/3 `RDF`, 1/1 `D`, 26/26
   `OWL-Direct`).
-- **Honest remaining.** Update-time OWL entailment (`owl-direct`/`owl-rdf-based`) remains refused;
-  update-time `SERVICE ?var` remains refused; update `FROM`/`FROM NAMED` dereferencing, remote
+- **Honest remaining.** Update-time OWL entailment (`owl-direct`/`owl-rdf-based`) remains refused (addressed by D-N6ap below);
+  update-time `SERVICE ?var` was subsequently implemented by D-N6an; update `FROM`/`FROM NAMED` dereferencing, remote
   N-Quads/TriG dataset media, an independent `owl-rdf-based` rule set, classification cache and RIF
   stay unchanged.
 
@@ -5622,11 +5622,73 @@ document faces over committed ontology records, with an `ontology` startup block
   remaining lists that paired "update-time `FROM`/`FROM NAMED`" with streaming MIME parsing
   were stale and are removed; update-time `USING`/`USING NAMED` dereferencing was already
   implemented.
-- **Honest remaining.** Named-graph dataset import, update-time OWL entailment,
+- **Honest remaining.** Named-graph dataset import, update-time OWL entailment (addressed by D-N6ap below),
   `owl-rdf-based` independent rule sets, RIF, cross-volume cache protocol and cost models, the
   remaining D-O3 coverage packages and Workbench/AI endpoint ablations remain open; part bodies
   are still buffered per part until the atomic commit (the raw request is no longer buffered as
   one body and headers/limits reject early).
+
+## D-N6ap corrections (SPARQL Update OWL entailment regimes)
+
+- **Gap.** D-N6ak added the update entailment selector for `rdfs`/`rl` but refused
+  `owl-direct` and `owl-rdf-based` with `E_SEMANTIC_UNSUPPORTED` and
+  `context.feature: "update-entailment-owl"`, because the completion-graph evaluator accepts only
+  the flat SPARQL-DL query fragment and the update parser did not retain WHERE source text.
+  Update-time OWL entailment stayed in the honest remaining list from D-N6ak through D-N6ao,
+  leaving the query and update faces asymmetric.
+- **Implementation.** `packages/node/src/ontology/algebra/sparql.ts` adds
+  `SparqlOwlUpdateEvaluator` and `SparqlUpdateOptions.evaluateOwl`, keeps each modify operation's
+  source text as `patternText` (both for `DELETE`/`INSERT ... WHERE` from the parsed `{ ... }`
+  block and for `DELETE WHERE` from its raw quad block), and factors the BASE/PREFIX prologue
+  builder out of `serviceRequests` as `prologueHeader`. `evaluateUpdateGroup` now evaluates
+  `owl-direct` and `owl-rdf-based` WHERE groups by wrapping the stored text and prologue as
+  `SELECT * WHERE { ... }` and calling the injected evaluator over the current default graph,
+  then converts the term-level SELECT rows into bindings; the tableaux, fragment parser and
+  `owl-direct-*` refusal feature names are exactly those of the query faces.
+  `checkOwlUpdateEntailment` and the exported `validateSparqlUpdateEntailment` refuse `SERVICE`
+  (`context.feature: "entailment-service"`) and `WITH`/`USING`/protocol dataset selection
+  (`context.feature: "entailment-dataset"`) before any remote fetch; `applySparqlUpdate` stays
+  fail-closed without an evaluator (`context.feature: "update-entailment-owl"`).
+  `packages/node/src/store/engine.ts` wires `evaluateOwlDirectResult` into
+  `OntologyUpdateOptions` transfers for every graph-store update, and
+  `packages/node/src/http/server.ts` calls `validateSparqlUpdateEntailment` right after the
+  update request is resolved so remote `USING` dereferencing and `SERVICE` prefetching never
+  start for a request that will be refused.
+- **Correctness.** OWL update semantics mirror query-side `owl-direct`/`owl-rdf-based`: the
+  ontology graph is the current default graph, which reflects all earlier operations of the same
+  program because each modify evaluates against the working dataset; templates are instantiated
+  from the returned bindings with the existing fresh blank-node allotment and the program commits
+  atomically as before, so any refusal or evaluator failure leaves data and LSN unchanged.
+  `WITH`/`USING`/protocol datasets cannot be observed by the completion-graph evaluator and are
+  refused rather than silently ignored; `SERVICE` joins are refused with the same feature name
+  as queries. A misbehaving evaluator that returns a non-SELECT result is refused with
+  `context.feature: "update-entailment-owl"`, and missing row cells are skipped instead of
+  binding undefined terms. `DELETE WHERE` uses the same fragment rules, so `GRAPH` blocks inside
+  it are refused with `owl-direct-query`.
+- **Tests and gate evidence.** `packages/node/test/update-entailment-owl.test.ts` (4 tests, no
+  mocks) covers direct and HTTP `owl-direct`/`owl-rdf-based` promotion over `rdfs:subClassOf`,
+  anonymous `owl:hasValue` restrictions, `FILTER` subsets, chained `INSERT DATA; DELETE/INSERT
+  WHERE` programs proving per-operation dataset visibility, `DELETE WHERE`, `WITH`/`USING`/`USING
+  NAMED`/protocol-`USING`/`SERVICE` refusals, fragment refusals (`OPTIONAL` -> `owl-direct-query`,
+  property path -> `owl-direct-path`, `FILTER(?o > 1)` -> `owl-direct-filter`), ask and sparse
+  stub evaluators, and real HTTP updates (URL and form selectors, `x-nova-entailment`, atomic
+  rollback) where a counting remote server proves zero requests for refused `USING` and
+  `SERVICE` updates. The D-N6ak HTTP test now accepts the `owl-direct` update instead of
+  asserting a refusal and verifies `x-nova-entailment: owl-direct` plus the inserted triple. Local `pnpm run verify` exits 0 with 1101 tests (1100 pass,
+  one `psql` skip, zero fail), all 145 source files at or above 95 percent in all four
+  dimensions (116 at 100 percent; `ontology/algebra/sparql.ts` 98.89/97.32/100/98.89,
+  `http/server.ts` 99.5/98.34/100/99.5, `store/engine.ts` 99.94/98.87/100/99.94,
+  `http/sparql-protocol.ts` 100/100/100/100), lint clean across 330 modules and layout gate 11
+  packages with zero deviations. `pnpm run verify:sparql` exits 0 with unchanged readings (68/68
+  positive syntax, 41/41 negative syntax, 327/327 query evaluation with 4 named unsupported RIF,
+  42/42 positive update syntax, 21/21 negative update syntax, 94/94 update evaluation; regimes
+  3/3 `RDF`, 36/36 `RDFS`, 1/1 `D`, 26/26 `OWL-Direct`).
+- **Honest remaining.** Named-graph dataset import, `owl-rdf-based` independent rule sets and
+  classification cache, RIF, cross-volume cache protocol and cost models, the remaining D-O3
+  coverage packages and Workbench/AI endpoint ablations remain open; part bodies are still
+  buffered per part until the atomic commit. OWL update evaluation shares the query-side flat
+  SPARQL-DL fragment, so `OPTIONAL`, `UNION`, `GRAPH`, property paths, subqueries and dataset
+  clauses remain outside it by design.
 
 ## Rules for future iterations
 
