@@ -1621,8 +1621,9 @@ fall back to the unscoped pattern. Inside each contiguous commutative join segme
 `FILTER`, `BIND`, `OPTIONAL`, `MINUS`, `UNION`, `GRAPH`, groups and subqueries terminate a
 segment, so multi-set join results are unchanged while pushdown and endpoint probing observe
 local bindings even when the query text puts `SERVICE` first. The seeds only filter remote rows the local join would
-discard, so result multisets are unchanged while remote work and payload shrink. Updates and online or frozen OWL 2 DL reasoning are refused by name rather
-than approximated. The parser also accepts single-, double- and triple-quoted strings with `\u`/`\U` escapes, blank-node labels, `[...]` property lists and `(...)` collections in query patterns and `CONSTRUCT` templates, RDF/XML documents through the built-in `parseRdfXml` parser (`rdf:RDF`/`rdf:Description`/typed node elements, `rdf:about`/`ID`/`nodeID`/`resource`/`datatype`, `xml:base`/`xml:lang` scoping, `rdf:parseType="Resource"`/`"Collection"`, property attributes and named refusal of `rdf:parseType="Literal"`), `GRAPH` patterns and `FROM [NAMED]` dataset clauses evaluated over persisted named graphs, zero-variable `VALUES`, empty `IN`/`NOT IN`, multiple `HAVING` constraints, trailing `VALUES` on `ASK`/`CONSTRUCT`, `CONSTRUCT` `GROUP BY`/`HAVING` modifiers, and projection-alias scope checks. It evaluates `MD5`/`SHA1`/`SHA256`/`SHA384`/`SHA512`, `YEAR`/`MONTH`/`DAY`/`HOURS`/`MINUTES`/`SECONDS`/`TIMEZONE`/`TZ`, `NOW`/`RAND`/`UUID`/`STRUUID`, `IRI`/`URI`, `BNODE`, the XSD `boolean`/`integer`/`decimal`/`double`/`float`/`string` casts and zero-argument `CONCAT()`/`COALESCE()`, while non-cast extension-function calls are refused by name. Against the pinned W3C `rdf-tests` revision `dfc065739624865bf58f1aa608bfdbc8b0850345` (CI job `sparql-conformance`, `pnpm run verify:sparql`) the harness passes 68/68 positive-syntax, 41/41 negative-syntax and 299/299 comparable query-evaluation tests with zero mismatches; 30 query-evaluation tests remain classified unsupported by name (26 declaring only OWL-Direct/OWL-RDF-Based and 4 declaring RIF), while entailment-regime manifests close under the declared supported regime (`RDFS` 36/36, `RDF` 3/3, `D` 1/1). The harness loads `.rdf` data through `parseRdfXml`, parses `.tsv` result tables, and evaluates `qt:serviceData` fixtures as local simulated endpoints for every referenced `SERVICE` request. Turtle/XML absolute IRIs are preserved verbatim, so a prefixed expansion such as `<http://www.example.org>` concatenated with `a` keeps the exact RDF IRI instead of a URL-normalized one.
+discard, so result multisets are unchanged while remote work and payload shrink. Update statements sent to the query channels and online or frozen OWL 2 DL reasoning are refused
+by name rather than approximated; SPARQL 1.1 Update executes on the protocol update channel
+described below (`POST /sparql` with `application/sparql-update` or a form `update=` field). The parser also accepts single-, double- and triple-quoted strings with `\u`/`\U` escapes, blank-node labels, `[...]` property lists and `(...)` collections in query patterns and `CONSTRUCT` templates, RDF/XML documents through the built-in `parseRdfXml` parser (`rdf:RDF`/`rdf:Description`/typed node elements, `rdf:about`/`ID`/`nodeID`/`resource`/`datatype`, `xml:base`/`xml:lang` scoping, `rdf:parseType="Resource"`/`"Collection"`, property attributes and named refusal of `rdf:parseType="Literal"`), `GRAPH` patterns and `FROM [NAMED]` dataset clauses evaluated over persisted named graphs, zero-variable `VALUES`, empty `IN`/`NOT IN`, multiple `HAVING` constraints, trailing `VALUES` on `ASK`/`CONSTRUCT`, `CONSTRUCT` `GROUP BY`/`HAVING` modifiers, and projection-alias scope checks. It evaluates `MD5`/`SHA1`/`SHA256`/`SHA384`/`SHA512`, `YEAR`/`MONTH`/`DAY`/`HOURS`/`MINUTES`/`SECONDS`/`TIMEZONE`/`TZ`, `NOW`/`RAND`/`UUID`/`STRUUID`, `IRI`/`URI`, `BNODE`, the XSD `boolean`/`integer`/`decimal`/`double`/`float`/`string` casts and zero-argument `CONCAT()`/`COALESCE()`, while non-cast extension-function calls are refused by name. Against the pinned W3C `rdf-tests` revision `dfc065739624865bf58f1aa608bfdbc8b0850345` (CI job `sparql-conformance`, `pnpm run verify:sparql`) the harness passes 68/68 positive-syntax, 41/41 negative-syntax and 299/299 comparable query-evaluation tests with zero mismatches; 30 query-evaluation tests remain classified unsupported by name (26 declaring only OWL-Direct/OWL-RDF-Based and 4 declaring RIF), while entailment-regime manifests close under the declared supported regime (`RDFS` 36/36, `RDF` 3/3, `D` 1/1). The harness loads `.rdf` data through `parseRdfXml`, parses `.tsv` result tables, and evaluates `qt:serviceData` fixtures as local simulated endpoints for every referenced `SERVICE` request. Turtle/XML absolute IRIs are preserved verbatim, so a prefixed expansion such as `<http://www.example.org>` concatenated with `a` keeps the exact RDF IRI instead of a URL-normalized one.
 
 SPARQL 1.1 Protocol clients reach the same evaluator through `/sparql`, `/sparql/dataset` and `/sparql/graph` (D-N6v, D-N6x).
 `GET /sparql?query=...` and `POST /sparql` (with an `application/sparql-query` body or an
@@ -1643,9 +1644,37 @@ counts; `HEAD /sparql` mirrors either response with an exact `Content-Length` an
 `GET`/`HEAD /sparql/dataset` export the tenant dataset as N-Quads (default) or TriG, with
 `OPTIONS` advertising `GET, HEAD, OPTIONS`. `default-graph-uri` and `named-graph-uri` select the
 protocol dataset and override query `FROM`/`FROM NAMED` clauses; an absent selected graph fails with
-`404 E_NOT_FOUND`. SPARQL Update addressed to `/sparql` stays strict: `application/sparql-update` bodies, form
-`update=` fields, `?update=` parameters and update-keyword query text (including `WITH` prefixes)
-are refused with `422 WRITE_STATEMENT_REJECTED`. `GET`/`HEAD /sparql/graph?default` and
+`404 E_NOT_FOUND`. SPARQL 1.1 Update is served by `POST /sparql` when the request is an
+`application/sparql-update` body or a form with an `update=` field (D-N6y); the query channels stay
+strict and refuse `application/sparql-query` update-keyword text (including `WITH` prefixes), form
+`update=`/`query=` fields and `?update=` on GET with `422 WRITE_STATEMENT_REJECTED`.
+`sparqlProtocolOperation` classifies a request as `query` or `update`, and
+`resolveSparqlUpdateRequest` resolves the update text plus optional `using-graph-uri` and
+`using-named-graph-uri` dataset selections; non-POST update requests fail with
+`405 E_METHOD_NOT_ALLOWED` advertising `POST`, mixing URL and form parameters or carrying query
+fields fails with `400 E_VALIDATION_FAILED`, non-string or empty updates fail with
+`400 E_VALIDATION_FAILED`, and unsupported media types fail with
+`415 SPARQL_UNSUPPORTED_MEDIA_TYPE` advertising `[application/sparql-update,
+application/x-www-form-urlencoded]`. Update requests require `novadb.table:write` (readers get
+`403`, write-only roles succeed with both body forms) and commit as one `graphstore` revision with
+the exact applied LSN and `Idempotency-Key` replay (`409 E_IDEMPOTENCY_CONFLICT` on a conflicting
+body). `applySparqlUpdate` evaluates a parsed update program over the merged dataset in one
+snapshot: `INSERT DATA` and `DELETE DATA` (`GRAPH <g> {}` does not create an empty graph; DELETE
+DATA rejects variables and blank nodes), `DELETE`/`INSERT ... WHERE` and `DELETE WHERE`
+(delete-before-insert, fresh blank nodes per solution, ground delete templates, `WITH` as the
+default graph for templates and `WHERE`, `USING`/`USING NAMED` defining the `WHERE` dataset), `LOAD [SILENT] IRI [INTO GRAPH IRI]`, `CLEAR`, `CREATE`,
+`DROP`, `COPY`, `MOVE` and `ADD` with `[SILENT]` and `DEFAULT`/`NAMED`/`ALL`/`GRAPH` targets.
+Multi-operation programs are separated by `;` and are atomic: any failure aborts the request
+before the engine commits. `LOAD` sources are pre-fetched by `collectSparqlUpdateLoads` through
+`createSparqlGraphLoader` over the `federation` allowlist (non-allowlisted IRIs fail before any
+network I/O with `422 SERVICE_IRI_NOT_ALLOWED`; accepted endpoints receive a GET with RDF accept
+headers, the optional bearer token and the federation timeout; non-2xx answers raise
+`409 SPARQL_UPDATE_FAILED` with `status`; unsupported response media types raise
+`415 SPARQL_UNSUPPORTED_MEDIA_TYPE`; transport timeout and errors raise `409 SPARQL_UPDATE_FAILED`
+with `reason` `timeout` or `network`). Graph-management and transfer failures (`missing` or
+`exists`), unavailable or failed loaders and conflicting `USING` graphs raise `409
+SPARQL_UPDATE_FAILED` with `operation` and `graph`/`iri` context; `SILENT` suppresses those
+failures, and an absent protocol `using` graph raises `404 E_NOT_FOUND`. `GET`/`HEAD /sparql/graph?default` and
 `?graph=<iri>` return the merged default graph or one persisted named graph (`404 E_NOT_FOUND`
 when absent), while `PUT`/`POST`/`DELETE`/`PATCH /sparql/graph` write the tenant dataset
 (D-N6x): PUT replaces the target graph, POST merges into it, DELETE empties the default graph or

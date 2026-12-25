@@ -77,6 +77,7 @@ export type NovaErrorCode =
   | 'SERVICE_QUOTA_EXCEEDED'
   | 'WRITE_STATEMENT_REJECTED'
   | 'SPARQL_UPDATE_UNSUPPORTED'
+  | 'SPARQL_UPDATE_FAILED'
   | 'BAD_CODEC'
   | 'E_STALE_RULESET'
   | 'OWL_DL_FULL_REASONING_UNSUPPORTED'
@@ -404,6 +405,11 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   SPARQL_UPDATE_UNSUPPORTED: {
     status: 422,
     title: 'SPARQL_UPDATE_UNSUPPORTED',
+    retryable: false,
+  },
+  SPARQL_UPDATE_FAILED: {
+    status: 409,
+    title: 'SPARQL_UPDATE_FAILED',
     retryable: false,
   },
   BAD_CODEC: { status: 400, title: 'BAD_CODEC', retryable: false },

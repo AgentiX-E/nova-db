@@ -60,6 +60,8 @@ import type {
   SparqlServiceSeed,
 } from '../ontology/index.ts';
 import {
+  applySparqlUpdate,
+  collectSparqlUpdateLoads,
   normalizeTriples,
   ontologyDatasetDigest,
   ontologyDigest,
@@ -69,6 +71,8 @@ import {
   serializeTriple,
   type ProjectionOntologyRecord,
   type RdfTriple,
+  type SparqlLoadResult,
+  type SparqlUpdateOptions,
 } from '../ontology/index.ts';
 import { parseRdfXml, parseTrig, parseTurtle } from '../ontology/index.ts';
 import {
@@ -115,6 +119,21 @@ export interface GraphStoreWriteResult {
   readonly ruleSetId: string;
   readonly graph: string | null;
   readonly tripleCount: number;
+}
+
+/** Committed SPARQL Update result exposed to protocol callers. */
+export interface OntologyUpdateResult {
+  readonly ruleSetId: string;
+  readonly operations: readonly string[];
+  readonly defaultTriples: number;
+  readonly namedGraphs: number;
+}
+
+/** Options accepted by {@link Engine.applyOntologyUpdate}. */
+export interface OntologyUpdateOptions {
+  readonly using?: SparqlUpdateOptions['using'];
+  /** Resolves one LOAD document IRI into flat triples. */
+  readonly load?: (iri: string) => Promise<readonly RdfTriple[]>;
 }
 
 const TRIPLE_KEY_SEPARATOR = '\u0000';
@@ -1409,6 +1428,95 @@ export class Engine {
         break;
       }
     }
+    const tripleCount =
+      graphIri === null ? defaultTriples.length : (namedGraphs.get(graphIri)?.length ?? 0);
+    return this.#commitGraphStoreRecord(
+      tenant,
+      existing,
+      ownsDefault,
+      ownedGraphs,
+      deletedGraphs,
+      defaultTriples,
+      namedGraphs,
+      { ruleSetId: GRAPH_STORE_RULE_SET_ID, graph: graphIri, tripleCount },
+      idem,
+    );
+  }
+
+  /**
+   * Atomically apply a SPARQL 1.1 Update request to a tenant's ontology
+   * dataset. LOAD documents are fetched before the dataset snapshot is read so
+   * the evaluation and the single graphstore commit observe one consistent
+   * state. Any failing operation aborts without committing.
+   */
+  async applyOntologyUpdate(
+    tenant: string,
+    text: string,
+    options: OntologyUpdateOptions = {},
+    idem?: IdempotencyContext,
+  ): Promise<OperationResult<OntologyUpdateResult>> {
+    const replay = this.#idempotentReplay<OntologyUpdateResult>(idem);
+    if (replay !== null) return replay;
+    const sources = collectSparqlUpdateLoads(text);
+    let loaded: Map<string, SparqlLoadResult> | undefined;
+    if (sources.length > 0 && options.load !== undefined) {
+      loaded = new Map();
+      for (const iri of sources) {
+        try {
+          loaded.set(iri, { ok: true, triples: await options.load(iri) });
+        } catch (error) {
+          loaded.set(iri, { ok: false, error });
+        }
+      }
+    }
+    const before = this.readOntologyDataset(tenant);
+    const existing = this.#ontologies.get(tenantKey(tenant, GRAPH_STORE_RULE_SET_ID));
+    const applied = applySparqlUpdate(
+      text,
+      { defaultGraph: before.defaultGraph, namedGraphs: before.namedGraphs },
+      {
+        ...(options.using === undefined ? {} : { using: options.using }),
+        ...(loaded === undefined ? {} : { loaded }),
+      },
+    );
+    const deletedGraphs = new Set<string>();
+    for (const iri of before.namedGraphs.keys()) {
+      if (!applied.namedGraphs.has(iri)) deletedGraphs.add(iri);
+    }
+    const namedGraphs = new Map<string, readonly RdfTriple[]>();
+    for (const [iri, triples] of applied.namedGraphs) {
+      namedGraphs.set(iri, normalizeTriples(triples));
+    }
+    const defaultTriples = normalizeTriples(applied.defaultGraph);
+    return this.#commitGraphStoreRecord(
+      tenant,
+      existing,
+      true,
+      new Set(namedGraphs.keys()),
+      deletedGraphs,
+      defaultTriples,
+      namedGraphs,
+      {
+        ruleSetId: GRAPH_STORE_RULE_SET_ID,
+        operations: applied.operators,
+        defaultTriples: defaultTriples.length,
+        namedGraphs: namedGraphs.size,
+      },
+      idem,
+    );
+  }
+
+  #commitGraphStoreRecord<T>(
+    tenant: string,
+    existing: { readonly record: OntologyRecord } | undefined,
+    ownsDefault: boolean,
+    ownedGraphs: ReadonlySet<string>,
+    deletedGraphs: ReadonlySet<string>,
+    defaultTriples: readonly RdfTriple[],
+    namedGraphs: ReadonlyMap<string, readonly RdfTriple[]>,
+    result: T,
+    idem: IdempotencyContext | undefined,
+  ): OperationResult<T> {
     const ownedSorted = [...ownedGraphs].sort((left, right) => (left < right ? -1 : 1));
     const deletedSorted = [...deletedGraphs].sort((left, right) => (left < right ? -1 : 1));
     const namedSerialized = [...namedGraphs.entries()]
@@ -1432,11 +1540,9 @@ export class Engine {
         ...(deletedSorted.length === 0 ? {} : { deletedNamedGraphs: deletedSorted }),
       },
     };
-    const tripleCount =
-      graphIri === null ? defaultTriples.length : (namedGraphs.get(graphIri)?.length ?? 0);
     return this.#commit(idem, () => ({
       mutations: [{ type: 'PUT_ONTOLOGY', tenant, ontology: record }],
-      result: { ruleSetId: GRAPH_STORE_RULE_SET_ID, graph: graphIri, tripleCount },
+      result,
     }));
   }
 
@@ -3462,6 +3568,16 @@ export class Engine {
     }
   }
 
+  #idempotentReplay<T>(idem: IdempotencyContext | undefined): OperationResult<T> | null {
+    if (idem === undefined) return null;
+    const existing = this.#idempotency.get(this.#idemId(idem));
+    if (existing === undefined) return null;
+    if (existing.digest !== idem.digest) {
+      throw new NovaError('E_IDEMPOTENCY_CONFLICT', 'Idempotency-Key was used with a different request');
+    }
+    return { result: existing.result as T, applied: existing.applied, duplicate: true };
+  }
+
   #commit<T>(
     idem: IdempotencyContext | undefined,
     build: (lsn: number) => { mutations: readonly Mutation[]; result: T },
@@ -3469,15 +3585,8 @@ export class Engine {
     if (this.#wal === null) {
       throw new NovaError('E_INTERNAL', 'engine replica does not accept local commits');
     }
-    if (idem !== undefined) {
-      const existing = this.#idempotency.get(this.#idemId(idem));
-      if (existing !== undefined) {
-        if (existing.digest !== idem.digest) {
-          throw new NovaError('E_IDEMPOTENCY_CONFLICT', 'Idempotency-Key was used with a different request');
-        }
-        return { result: existing.result as T, applied: existing.applied, duplicate: true };
-      }
-    }
+    const replay = this.#idempotentReplay<T>(idem);
+    if (replay !== null) return replay;
     const lsn = this.#lsn + 1;
     const { mutations, result } = build(lsn);
     this.#assertQuota(mutations);

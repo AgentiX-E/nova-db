@@ -106,7 +106,10 @@ import {
   resolveGraphStoreTarget,
   resolveGraphStoreWrite,
   resolveSparqlQueryRequest,
+  resolveSparqlUpdateRequest,
+  sparqlProtocolOperation,
 } from './sparql-protocol.ts';
+import { createSparqlGraphLoader } from './sparql-loader.ts';
 
 const BASE_CAPABILITIES: readonly string[] = [
   'tables',
@@ -459,9 +462,22 @@ function resolvePrincipal(config: UserConfig, headers: IncomingMessage['headers'
   return matched;
 }
 
-function dataPlaneOperation(method: string, pathname: string, ontologyEnabled: boolean): string | null {
+function dataPlaneOperation(
+  method: string,
+  pathname: string,
+  ontologyEnabled: boolean,
+  contentType: string | undefined,
+): string | null {
   if (pathname === '/queries') return 'novadb.query:execute';
   if (pathname === '/sparql/graph' && method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    return 'novadb.table:write';
+  }
+  if (
+    pathname === '/sparql' &&
+    method === 'POST' &&
+    contentType !== undefined &&
+    contentType.split(';')[0]!.trim().toLowerCase() === 'application/sparql-update'
+  ) {
     return 'novadb.table:write';
   }
   if (isSparqlProtocolPath(pathname)) return 'novadb.query:execute';
@@ -721,6 +737,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     ? createPgServer({ engine, pg: config.pg, capabilities })
     : null;
   const serviceFederation = new ServiceFederationClient(config.federation);
+  const sparqlGraphLoader = createSparqlGraphLoader(config.federation);
   if (workbenchGateway !== null) {
     workbenchGateway.register({
       engine: engine as unknown as Parameters<typeof workbenchGateway.register>[0]['engine'],
@@ -1613,12 +1630,31 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   });
 
   const executeSparqlProtocol = async (ctx: RequestContext): Promise<Reply> => {
-    const resolved = resolveSparqlQueryRequest({
+    const protocolRequest = {
       method: ctx.method,
       url: ctx.url,
       contentType: headerValue(ctx.headers['content-type']),
       body: ctx.body,
-    });
+    };
+    if (ctx.method === 'POST' && sparqlProtocolOperation(protocolRequest) === 'update') {
+      const resolvedUpdate = resolveSparqlUpdateRequest(protocolRequest);
+      const outcome = await engine.applyOntologyUpdate(
+        ctx.tenant,
+        resolvedUpdate.text,
+        {
+          ...(resolvedUpdate.using === null ? {} : { using: resolvedUpdate.using }),
+          load: sparqlGraphLoader,
+        },
+        idemContext(ctx),
+      );
+      return {
+        status: 204,
+        applied: outcome.applied,
+        duplicate: outcome.duplicate,
+        headers: { [SPARQL_PROTOCOL_ROUTE_HEADER]: SPARQL_PROTOCOL_ROUTE },
+      };
+    }
+    const resolved = resolveSparqlQueryRequest(protocolRequest);
     let result: SparqlResult | undefined;
     const outcome = await queryWithServiceFederation(
       engine,
@@ -2293,7 +2329,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       const tenant = parseTenant(headerValue(req.headers['x-nova-tenant']));
       consumeRate(tenant, principal);
       const operation =
-        dataPlaneOperation(method, pathname, config.ontology.projection.enabled) ??
+        dataPlaneOperation(
+          method,
+          pathname,
+          config.ontology.projection.enabled,
+          headerValue(req.headers['content-type']),
+        ) ??
         (aiGateway === null ? null : aiGateway.dataPlaneOperation(method, pathname)) ??
         (workbenchGateway === null ? null : workbenchGateway.dataPlaneOperation(method, pathname)) ??
       (monitorGateway === null ? null : monitorGateway.dataPlaneOperation(pathname));
@@ -2309,6 +2350,18 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           config.limits.maxBodyBytes,
           pathname === '/ingestion/prometheus/remote-write',
         );
+      }
+      if (
+        pathname === '/sparql' &&
+        method === 'POST' &&
+        sparqlProtocolOperation({
+          method,
+          url,
+          contentType: headerValue(req.headers['content-type']),
+          body,
+        }) === 'update'
+      ) {
+        engine.authorizeDataPlane(tenant, principal, 'novadb.table:write');
       }
       const ctx: RequestContext = {
         method,

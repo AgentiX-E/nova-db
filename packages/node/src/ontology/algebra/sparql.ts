@@ -9,6 +9,7 @@ import {
   normalizeTriples,
   numericValue,
   serializeTerm,
+  serializeTriple,
   termEquals,
   termToJson,
   type RdfBnode,
@@ -2499,11 +2500,10 @@ interface ParsedProgram {
   readonly baseIri: string | null;
 }
 
-function parseQuery(text: string): ParsedProgram {
-  const tokens = tokenize(text);
-  const state: ParserState = {
+function newParserState(text: string): ParserState {
+  return {
     source: text,
-    tokens,
+    tokens: tokenize(text),
     index: 0,
     prefixes: new Map(),
     baseIri: null,
@@ -2513,6 +2513,9 @@ function parseQuery(text: string): ParsedProgram {
     blankCounter: 0,
     blankLabels: new Map(),
   };
+}
+
+function parsePrologue(state: ParserState): void {
   while (isWord(current(state), 'PREFIX') || isWord(current(state), 'BASE')) {
     if (isWord(current(state), 'BASE')) {
       advance(state);
@@ -2534,6 +2537,11 @@ function parseQuery(text: string): ParsedProgram {
     advance(state);
     state.prefixes.set(prefixToken.value.slice(0, -1), resolveIri(iriToken.value, state.baseIri));
   }
+}
+
+function parseQuery(text: string): ParsedProgram {
+  const state = newParserState(text);
+  parsePrologue(state);
   let parsed: ParsedQuery;
   if (isWord(current(state), 'ASK')) {
     advance(state);
@@ -4550,4 +4558,711 @@ export function evaluateSparql(
     federated: ctx.anchors.length > 0,
     anchors: ctx.anchors,
   };
+}
+
+/* ------------------------------------------------------------------------- *
+ * SPARQL 1.1 Update
+ * ------------------------------------------------------------------------- */
+
+const SPARQL_UPDATE_MAX_PATH_STEPS = 256;
+
+type UpdateGraphName =
+  | { readonly kind: 'iri'; readonly iri: string }
+  | { readonly kind: 'var'; readonly name: string };
+
+interface UpdateQuadGroup {
+  readonly graph: UpdateGraphName | null;
+  readonly triples: readonly TemplateTriple[];
+}
+
+type UpdateGraphTarget =
+  | { readonly kind: 'default' }
+  | { readonly kind: 'named' }
+  | { readonly kind: 'all' }
+  | { readonly kind: 'iri'; readonly iri: string };
+
+type UpdateEndpoint = { readonly kind: 'default' } | { readonly kind: 'iri'; readonly iri: string };
+
+type UpdateOperation =
+  | { readonly kind: 'insert-data'; readonly quads: readonly UpdateQuadGroup[] }
+  | { readonly kind: 'delete-data'; readonly quads: readonly UpdateQuadGroup[] }
+  | {
+      readonly kind: 'modify';
+      readonly with: string | null;
+      readonly deleteQuads: readonly UpdateQuadGroup[];
+      readonly insertQuads: readonly UpdateQuadGroup[];
+      readonly using: readonly DatasetClause[];
+      readonly group: PatternGroup;
+    }
+  | { readonly kind: 'clear'; readonly silent: boolean; readonly target: UpdateGraphTarget }
+  | { readonly kind: 'drop'; readonly silent: boolean; readonly target: UpdateGraphTarget }
+  | { readonly kind: 'create'; readonly silent: boolean; readonly iri: string }
+  | {
+      readonly kind: 'transfer';
+      readonly transfer: 'copy' | 'move' | 'add';
+      readonly silent: boolean;
+      readonly source: UpdateEndpoint;
+      readonly destination: UpdateEndpoint;
+    }
+  | {
+      readonly kind: 'load';
+      readonly silent: boolean;
+      readonly source: string;
+      readonly target: string | null;
+    };
+
+/** Mutable working dataset accepted by {@link applySparqlUpdate}. */
+export interface SparqlUpdateDataset {
+  readonly defaultGraph: readonly RdfTriple[];
+  readonly namedGraphs: ReadonlyMap<string, readonly RdfTriple[]>;
+}
+
+/** Outcome of pre-fetching one LOAD document. */
+export type SparqlLoadResult =
+  | { readonly ok: true; readonly triples: readonly RdfTriple[] }
+  | { readonly ok: false; readonly error: unknown };
+
+/** Options controlling SPARQL Update execution. */
+export interface SparqlUpdateOptions {
+  /** Protocol-supplied USING dataset; overrides USING clauses in the update text. */
+  readonly using?: SparqlDatasetSelection;
+  /** Pre-fetched LOAD documents keyed by their source IRI. */
+  readonly loaded?: ReadonlyMap<string, SparqlLoadResult>;
+}
+
+/** Resulting dataset and operator summary of one SPARQL Update request. */
+export interface SparqlUpdateResult {
+  readonly defaultGraph: readonly RdfTriple[];
+  readonly namedGraphs: ReadonlyMap<string, readonly RdfTriple[]>;
+  readonly operators: readonly string[];
+}
+
+function parseUpdateIri(state: ParserState): string {
+  const token = current(state);
+  if (token.kind !== 'iri' && token.kind !== 'pname') {
+    return sparqlParseError('IRI', tokenLabel(token));
+  }
+  advance(state);
+  return termIri(token, state.prefixes, state.baseIri).iri;
+}
+
+function parseUpdateGraphName(state: ParserState, allowVar: boolean): UpdateGraphName {
+  const token = current(state);
+  if (allowVar && token.kind === 'var') {
+    advance(state);
+    return { kind: 'var', name: token.value };
+  }
+  if (token.kind === 'iri' || token.kind === 'pname') {
+    advance(state);
+    return { kind: 'iri', iri: termIri(token, state.prefixes, state.baseIri).iri };
+  }
+  return sparqlParseError('graph name', tokenLabel(token));
+}
+
+function parseUpdateTriples(state: ParserState, stopAtGraph: boolean): TemplateTriple[] {
+  const triples: TemplateTriple[] = [];
+  while (
+    !isPunct(current(state), '}') &&
+    !(stopAtGraph && isWord(current(state), 'GRAPH'))
+  ) {
+    if (current(state).kind === 'eof') sparqlParseError("'}'", 'end of update');
+    if (isPunct(current(state), '.')) {
+      if (triples.length === 0) sparqlParseError('triple template', '.');
+      advance(state);
+      continue;
+    }
+    const standalone = isPunct(current(state), '[') || isPunct(current(state), '(');
+    const subject = parseTemplateSubjectTerm(state, triples);
+    if (standalone && (isPunct(current(state), '.') || isPunct(current(state), '}'))) {
+      if (isPunct(current(state), '.')) advance(state);
+      continue;
+    }
+    parseTemplatePredicateObjectList(state, subject, triples);
+    if (isPunct(current(state), '.')) advance(state);
+  }
+  return triples;
+}
+
+function tripleHasVariable(triple: TemplateTriple): boolean {
+  return triple.subject.kind === 'var' || triple.predicate.kind === 'var' || triple.object.kind === 'var';
+}
+
+function tripleHasBlankNode(triple: TemplateTriple): boolean {
+  return triple.subject.kind === 'bnode' || triple.object.kind === 'bnode';
+}
+
+function parseUpdateQuadBlock(
+  state: ParserState,
+  allowVariables: boolean,
+  allowBlankNodes: boolean,
+): UpdateQuadGroup[] {
+  expectPunct(state, '{');
+  const groups: UpdateQuadGroup[] = [];
+  let pending: TemplateTriple[] = [];
+  while (!isPunct(current(state), '}')) {
+    if (current(state).kind === 'eof') sparqlParseError("'}'", 'end of update');
+    if (isWord(current(state), 'GRAPH')) {
+      if (pending.length > 0) {
+        groups.push({ graph: null, triples: pending });
+        pending = [];
+      }
+      advance(state);
+      const graph = parseUpdateGraphName(state, allowVariables);
+      expectPunct(state, '{');
+      const triples = parseUpdateTriples(state, false);
+      expectPunct(state, '}');
+      if (isPunct(current(state), '.')) advance(state);
+      groups.push({ graph, triples });
+      continue;
+    }
+    pending.push(...parseUpdateTriples(state, true));
+  }
+  expectPunct(state, '}');
+  if (pending.length > 0) groups.push({ graph: null, triples: pending });
+  for (const group of groups) {
+    for (const triple of group.triples) {
+      if (!allowVariables && tripleHasVariable(triple)) sparqlParseError('ground triple', 'variable');
+      if (!allowBlankNodes && tripleHasBlankNode(triple)) {
+        throw new NovaError('SPARQL_PARSE_ERROR', 'blank nodes are not allowed in this update template', {
+          reason: 'blank-node',
+        });
+      }
+    }
+  }
+  return groups;
+}
+
+function quadGroupsToPattern(groups: readonly UpdateQuadGroup[]): PatternGroup {
+  const elements: GroupElement[] = [];
+  for (const group of groups) {
+    const triples: GroupElement[] = group.triples.map((triple) => ({
+      kind: 'triple',
+      subject: triple.subject,
+      path: triple.predicate,
+      object: triple.object,
+    }));
+    if (group.graph === null) elements.push(...triples);
+    else {
+      elements.push({
+        kind: 'graph',
+        name: group.graph,
+        silent: false,
+        group: { elements: triples },
+      });
+    }
+  }
+  return { elements };
+}
+
+function finishUpdateModify(
+  state: ParserState,
+  withIri: string | null,
+  deleteQuads: readonly UpdateQuadGroup[],
+  insertQuads: readonly UpdateQuadGroup[],
+): UpdateOperation {
+  const using: DatasetClause[] = [];
+  while (isWord(current(state), 'USING')) {
+    advance(state);
+    let named = false;
+    if (isWord(current(state), 'NAMED')) {
+      advance(state);
+      named = true;
+    }
+    using.push({ named, iri: parseUpdateIri(state) });
+  }
+  if (isWord(current(state), 'WHERE')) advance(state);
+  const group = parseBraceGroup(state);
+  return { kind: 'modify', with: withIri, deleteQuads, insertQuads, using, group };
+}
+
+function parseUpdateEndpoint(state: ParserState): UpdateEndpoint {
+  if (isWord(current(state), 'DEFAULT')) {
+    advance(state);
+    return { kind: 'default' };
+  }
+  if (isWord(current(state), 'GRAPH')) advance(state);
+  return { kind: 'iri', iri: parseUpdateIri(state) };
+}
+
+function parseUpdateTarget(state: ParserState): UpdateGraphTarget {
+  if (isWord(current(state), 'GRAPH')) {
+    advance(state);
+    return { kind: 'iri', iri: parseUpdateIri(state) };
+  }
+  const token = current(state);
+  if (isWord(token, 'DEFAULT')) {
+    advance(state);
+    return { kind: 'default' };
+  }
+  if (isWord(token, 'NAMED')) {
+    advance(state);
+    return { kind: 'named' };
+  }
+  if (isWord(token, 'ALL')) {
+    advance(state);
+    return { kind: 'all' };
+  }
+  return sparqlParseError('graph target', tokenLabel(token));
+}
+
+function parseUpdateOperation(state: ParserState): UpdateOperation {
+  let withIri: string | null = null;
+  if (isWord(current(state), 'WITH')) {
+    advance(state);
+    withIri = parseUpdateIri(state);
+  }
+  const head = current(state);
+  if (head.kind !== 'word') return sparqlParseError('update operation', tokenLabel(head));
+  const keyword = head.value.toUpperCase();
+  if (keyword === 'INSERT' || keyword === 'DELETE') {
+    advance(state);
+    if (isWord(current(state), 'DATA')) {
+      if (withIri !== null) return sparqlParseError('DELETE or INSERT clause after WITH', 'WITH');
+      advance(state);
+      const quads = parseUpdateQuadBlock(state, false, keyword === 'INSERT');
+      return keyword === 'INSERT' ? { kind: 'insert-data', quads } : { kind: 'delete-data', quads };
+    }
+    if (keyword === 'DELETE' && isWord(current(state), 'WHERE')) {
+      if (withIri !== null) return sparqlParseError('DELETE clause after WITH', 'DELETE WHERE');
+      advance(state);
+      const quads = parseUpdateQuadBlock(state, true, false);
+      return {
+        kind: 'modify',
+        with: null,
+        deleteQuads: quads,
+        insertQuads: [],
+        using: [],
+        group: quadGroupsToPattern(quads),
+      };
+    }
+    if (keyword === 'DELETE') {
+      const deleteQuads = parseUpdateQuadBlock(state, true, false);
+      const insertQuads: UpdateQuadGroup[] = [];
+      if (isWord(current(state), 'INSERT')) {
+        advance(state);
+        insertQuads.push(...parseUpdateQuadBlock(state, true, true));
+      }
+      return finishUpdateModify(state, withIri, deleteQuads, insertQuads);
+    }
+    const insertQuads = parseUpdateQuadBlock(state, true, true);
+    return finishUpdateModify(state, withIri, [], insertQuads);
+  }
+  if (withIri !== null) return sparqlParseError('INSERT or DELETE clause after WITH', tokenLabel(head));
+  if (keyword === 'LOAD') {
+    advance(state);
+    let silent = false;
+    if (isWord(current(state), 'SILENT')) {
+      advance(state);
+      silent = true;
+    }
+    const source = parseUpdateIri(state);
+    let target: string | null = null;
+    if (isWord(current(state), 'INTO')) {
+      advance(state);
+      expectWord(state, 'GRAPH');
+      target = parseUpdateIri(state);
+    }
+    return { kind: 'load', silent, source, target };
+  }
+  if (keyword === 'CLEAR' || keyword === 'DROP') {
+    advance(state);
+    let silent = false;
+    if (isWord(current(state), 'SILENT')) {
+      advance(state);
+      silent = true;
+    }
+    const target = parseUpdateTarget(state);
+    return { kind: keyword === 'CLEAR' ? 'clear' : 'drop', silent, target };
+  }
+  if (keyword === 'CREATE') {
+    advance(state);
+    let silent = false;
+    if (isWord(current(state), 'SILENT')) {
+      advance(state);
+      silent = true;
+    }
+    expectWord(state, 'GRAPH');
+    const iri = parseUpdateIri(state);
+    return { kind: 'create', silent, iri };
+  }
+  if (keyword === 'COPY' || keyword === 'MOVE' || keyword === 'ADD') {
+    advance(state);
+    let silent = false;
+    if (isWord(current(state), 'SILENT')) {
+      advance(state);
+      silent = true;
+    }
+    const source = parseUpdateEndpoint(state);
+    expectWord(state, 'TO');
+    const destination = parseUpdateEndpoint(state);
+    const transfer = keyword.toLowerCase() as 'copy' | 'move' | 'add';
+    return { kind: 'transfer', transfer, silent, source, destination };
+  }
+  return sparqlParseError('update operation', tokenLabel(head));
+}
+
+function groundTriple(triple: TemplateTriple): RdfTriple {
+  return {
+    subject: triple.subject as RdfIri | RdfBnode,
+    predicate: (triple.predicate as PathIri).iri,
+    object: triple.object as RdfTerm,
+  };
+}
+
+function evaluateUpdateGroup(
+  group: PatternGroup,
+  defaultGraph: readonly RdfTriple[],
+  namedGraphs: ReadonlyMap<string, readonly RdfTriple[]>,
+  withIri: string | null,
+  clauses: readonly DatasetClause[],
+  protocolUsing: SparqlDatasetSelection | undefined,
+  baseIri: string | null,
+): Binding[] {
+  let graph: GraphIndex;
+  let named: Map<string, GraphIndex>;
+  if (protocolUsing !== undefined) {
+    const defaults: RdfTriple[] = [];
+    for (const iri of protocolUsing.defaultGraphUris) {
+      const found = namedGraphs.get(iri);
+      if (found === undefined) {
+        throw new NovaError('E_NOT_FOUND', `named graph ${iri} is not present`, { graph: iri });
+      }
+      defaults.push(...found);
+    }
+    graph = buildGraph(defaults);
+    named = new Map();
+    for (const iri of protocolUsing.namedGraphUris) {
+      const found = namedGraphs.get(iri);
+      if (found === undefined) {
+        throw new NovaError('E_NOT_FOUND', `named graph ${iri} is not present`, { graph: iri });
+      }
+      named.set(iri, buildGraph(found));
+    }
+  } else if (clauses.length > 0) {
+    const resolved = resolveDataset(clauses, defaultGraph, namedGraphs);
+    graph = resolved.defaultGraph;
+    named = resolved.namedGraphs;
+  } else {
+    graph = buildGraph(withIri === null ? defaultGraph : (namedGraphs.get(withIri) ?? []));
+    named = new Map();
+    for (const [iri, triples] of namedGraphs) named.set(iri, buildGraph(triples));
+  }
+  const ctx: EvalContext = {
+    graph,
+    namedGraphs: named,
+    baseIri,
+    now: null,
+    maxPathSteps: SPARQL_UPDATE_MAX_PATH_STEPS,
+    maxPathNodes: SPARQL_MAX_PATH_NODES,
+    steps: 0,
+    visited: new Set(),
+    remote: undefined,
+    probeServices: undefined,
+    seedServices: undefined,
+    anchors: [],
+    federatedVariables: new Set(),
+    bnodeCounter: 0,
+    bnodeScopes: new WeakMap(),
+  };
+  return evaluateGroup(group, [new Map()], ctx);
+}
+
+function parseUpdateProgram(text: string): {
+  readonly state: ParserState;
+  readonly operations: readonly UpdateOperation[];
+} {
+  const state = newParserState(text);
+  parsePrologue(state);
+  if (current(state).kind === 'eof') sparqlParseError('update operation', 'end of update');
+  const operations: UpdateOperation[] = [];
+  for (;;) {
+    operations.push(parseUpdateOperation(state));
+    if (!isPunct(current(state), ';')) break;
+    advance(state);
+    if (current(state).kind === 'eof') break;
+  }
+  if (current(state).kind !== 'eof') sparqlParseError('end of update', tokenLabel(current(state)));
+  return { state, operations };
+}
+
+/**
+ * List the distinct LOAD source IRIs referenced by a SPARQL 1.1 Update
+ * request, in request order. Parsing errors surface before any fetch happens.
+ */
+export function collectSparqlUpdateLoads(text: string): readonly string[] {
+  const { operations } = parseUpdateProgram(text);
+  const sources: string[] = [];
+  for (const operation of operations) {
+    if (operation.kind === 'load' && !sources.includes(operation.source)) {
+      sources.push(operation.source);
+    }
+  }
+  return sources;
+}
+
+/**
+ * Parse and atomically apply a SPARQL 1.1 Update request over a working copy
+ * of the supplied dataset. Supported operations are INSERT DATA, DELETE DATA,
+ * DELETE/INSERT WHERE (with optional WITH, USING and USING NAMED), DELETE
+ * WHERE, LOAD, CLEAR, CREATE, DROP, COPY, MOVE and ADD. Any failing operation
+ * aborts the request without returning a partial dataset.
+ */
+export function applySparqlUpdate(
+  text: string,
+  dataset: SparqlUpdateDataset,
+  options: SparqlUpdateOptions = {},
+): SparqlUpdateResult {
+  const { state, operations } = parseUpdateProgram(text);
+
+  let defaultGraph = normalizeTriples(dataset.defaultGraph);
+  const namedGraphs = new Map<string, RdfTriple[]>();
+  for (const [iri, triples] of dataset.namedGraphs) {
+    namedGraphs.set(iri, normalizeTriples(triples));
+  }
+  const usedBnodes = new Set<string>();
+  const rememberBnodes = (triples: readonly RdfTriple[]): void => {
+    for (const triple of triples) {
+      if (triple.subject.kind === 'bnode') usedBnodes.add(triple.subject.label);
+      if (triple.object.kind === 'bnode') usedBnodes.add(triple.object.label);
+    }
+  };
+  rememberBnodes(defaultGraph);
+  for (const triples of namedGraphs.values()) rememberBnodes(triples);
+  let freshCounter = 0;
+  const freshBnode = (): RdfBnode => {
+    let label: string;
+    do {
+      freshCounter += 1;
+      label = `u${freshCounter}`;
+    } while (usedBnodes.has(label));
+    usedBnodes.add(label);
+    return { kind: 'bnode', label };
+  };
+  const freshenTriples = (triples: readonly RdfTriple[]): RdfTriple[] => {
+    const mapping = new Map<string, RdfBnode>();
+    const remap = (term: RdfTerm): RdfTerm => {
+      if (term.kind !== 'bnode') return term;
+      let mapped = mapping.get(term.label);
+      if (mapped === undefined) {
+        mapped = freshBnode();
+        mapping.set(term.label, mapped);
+      }
+      return mapped;
+    };
+    return triples.map((triple) => ({
+      subject: remap(triple.subject) as RdfIri | RdfBnode,
+      predicate: triple.predicate,
+      object: remap(triple.object),
+    }));
+  };
+  const normalizeAll = (): void => {
+    defaultGraph = normalizeTriples(defaultGraph);
+    for (const [iri, triples] of [...namedGraphs]) {
+      namedGraphs.set(iri, normalizeTriples(triples));
+    }
+  };
+  const tripleKey = (triple: RdfTriple): string => serializeTriple(triple).join('\u0000');
+  const updateFailed = (operation: string, iri: string, reason: string): never => {
+    throw new NovaError('SPARQL_UPDATE_FAILED', `SPARQL Update ${operation} failed for graph ${iri}`, {
+      operation,
+      graph: iri,
+      reason,
+    });
+  };
+  const operators = new Set<string>(['UPDATE']);
+  for (const operation of operations) {
+    operators.add(operation.kind.toUpperCase().replace('-', '_'));
+    switch (operation.kind) {
+      case 'insert-data': {
+        for (const group of operation.quads) {
+          const fresh = freshenTriples(group.triples.map(groundTriple));
+          if (fresh.length === 0) continue;
+          if (group.graph === null) defaultGraph.push(...fresh);
+          else {
+            const iri = (group.graph as { readonly kind: 'iri'; readonly iri: string }).iri;
+            namedGraphs.set(iri, [...(namedGraphs.get(iri) ?? []), ...fresh]);
+          }
+        }
+        normalizeAll();
+        break;
+      }
+      case 'delete-data': {
+        for (const group of operation.quads) {
+          const keys = new Set(group.triples.map((triple) => tripleKey(groundTriple(triple))));
+          if (keys.size === 0) continue;
+          if (group.graph === null) {
+            defaultGraph = defaultGraph.filter((triple) => !keys.has(tripleKey(triple)));
+          } else {
+            const iri = (group.graph as { readonly kind: 'iri'; readonly iri: string }).iri;
+            const existing = namedGraphs.get(iri);
+            if (existing !== undefined) {
+              namedGraphs.set(iri, existing.filter((triple) => !keys.has(tripleKey(triple))));
+            }
+          }
+        }
+        normalizeAll();
+        break;
+      }
+      case 'modify': {
+        const bindings = evaluateUpdateGroup(
+          operation.group,
+          defaultGraph,
+          namedGraphs,
+          operation.with,
+          operation.using,
+          options.using,
+          state.baseIri,
+        );
+        const deletions: { graph: string | null; triples: RdfTriple[] }[] = [];
+        const insertions: { graph: string | null; triples: RdfTriple[] }[] = [];
+        const instantiate = (
+          out: { graph: string | null; triples: RdfTriple[] }[],
+          quads: readonly UpdateQuadGroup[],
+          solution: Binding,
+        ): void => {
+          const nodes = new Map<string, RdfBnode>();
+          const alloc = (): RdfBnode => freshBnode();
+          for (const group of quads) {
+            let graph: string | null;
+            if (group.graph === null) graph = operation.with;
+            else if (group.graph.kind === 'iri') graph = group.graph.iri;
+            else {
+              const term = solution.get(group.graph.name);
+              if (term === undefined || term.kind !== 'iri') continue;
+              graph = term.iri;
+            }
+            let bucket = out.find((edit) => edit.graph === graph);
+            if (bucket === undefined) {
+              bucket = { graph, triples: [] };
+              out.push(bucket);
+            }
+            for (const template of group.triples) {
+              const subject = instantiateTemplateTerm(template.subject, solution, nodes, alloc);
+              const predicate = constructPredicateValue(template.predicate, solution);
+              const object = instantiateTemplateTerm(template.object, solution, nodes, alloc);
+              if (subject === undefined || predicate === undefined || object === undefined) continue;
+              bucket.triples.push({ subject: subject as RdfIri | RdfBnode, predicate, object });
+            }
+          }
+        };
+        for (const solution of bindings) {
+          instantiate(deletions, operation.deleteQuads, solution);
+          instantiate(insertions, operation.insertQuads, solution);
+        }
+        for (const edit of deletions) {
+          const keys = new Set(edit.triples.map(tripleKey));
+          if (edit.graph === null) {
+            defaultGraph = defaultGraph.filter((triple) => !keys.has(tripleKey(triple)));
+          } else {
+            const existing = namedGraphs.get(edit.graph);
+            if (existing !== undefined) {
+              namedGraphs.set(edit.graph, existing.filter((triple) => !keys.has(tripleKey(triple))));
+            }
+          }
+        }
+        for (const edit of insertions) {
+          if (edit.triples.length === 0) continue;
+          if (edit.graph === null) defaultGraph.push(...edit.triples);
+          else namedGraphs.set(edit.graph, [...(namedGraphs.get(edit.graph) ?? []), ...edit.triples]);
+        }
+        normalizeAll();
+        break;
+      }
+      case 'clear': {
+        if (operation.target.kind === 'default') defaultGraph = [];
+        else if (operation.target.kind === 'named') {
+          for (const iri of [...namedGraphs.keys()]) namedGraphs.set(iri, []);
+        } else if (operation.target.kind === 'all') {
+          defaultGraph = [];
+          for (const iri of [...namedGraphs.keys()]) namedGraphs.set(iri, []);
+        } else if (!namedGraphs.has(operation.target.iri)) {
+          if (!operation.silent) updateFailed('clear', operation.target.iri, 'missing');
+        } else namedGraphs.set(operation.target.iri, []);
+        normalizeAll();
+        break;
+      }
+      case 'create': {
+        if (namedGraphs.has(operation.iri)) {
+          if (!operation.silent) updateFailed('create', operation.iri, 'exists');
+        } else namedGraphs.set(operation.iri, []);
+        break;
+      }
+      case 'drop': {
+        const target = operation.target;
+        if (target.kind === 'default') defaultGraph = [];
+        else if (target.kind === 'named') namedGraphs.clear();
+        else if (target.kind === 'all') {
+          defaultGraph = [];
+          namedGraphs.clear();
+        } else if (!namedGraphs.has(target.iri)) {
+          if (!operation.silent) updateFailed('drop', target.iri, 'missing');
+        } else namedGraphs.delete(target.iri);
+        break;
+      }
+      case 'transfer': {
+        const source = operation.source;
+        const destination = operation.destination;
+        if (source.kind === 'default' && destination.kind === 'default') break;
+        if (
+          source.kind === 'iri' &&
+          destination.kind === 'iri' &&
+          source.iri === destination.iri
+        ) {
+          break;
+        }
+        if (source.kind === 'iri' && !namedGraphs.has(source.iri)) {
+          if (!operation.silent) updateFailed(operation.transfer, source.iri, 'missing');
+          break;
+        }
+        const sourceTriples = [
+          ...(source.kind === 'default' ? defaultGraph : namedGraphs.get(source.iri)!),
+        ];
+        if (operation.transfer === 'add') {
+          if (destination.kind === 'default') defaultGraph.push(...sourceTriples);
+          else {
+            namedGraphs.set(destination.iri, [
+              ...(namedGraphs.get(destination.iri) ?? []),
+              ...sourceTriples,
+            ]);
+          }
+        } else {
+          if (destination.kind === 'default') defaultGraph = [...sourceTriples];
+          else namedGraphs.set(destination.iri, [...sourceTriples]);
+          if (operation.transfer === 'move') {
+            if (source.kind === 'default') defaultGraph = [];
+            else namedGraphs.delete(source.iri);
+          }
+        }
+        normalizeAll();
+        break;
+      }
+      case 'load': {
+        const entry = options.loaded?.get(operation.source);
+        if (entry === undefined) {
+          if (!operation.silent) updateFailed('load', operation.source, 'loader-unavailable');
+          break;
+        }
+        if (!entry.ok) {
+          if (operation.silent) break;
+          if (entry.error instanceof NovaError) throw entry.error;
+          throw new NovaError('SPARQL_UPDATE_FAILED', `SPARQL Update load failed for ${operation.source}`, {
+            operation: 'load',
+            iri: operation.source,
+            reason: 'load-failed',
+          });
+        }
+        const fresh = freshenTriples(normalizeTriples(entry.triples));
+        if (operation.target === null) defaultGraph.push(...fresh);
+        else {
+          namedGraphs.set(operation.target, [
+            ...(namedGraphs.get(operation.target) ?? []),
+            ...fresh,
+          ]);
+        }
+        normalizeAll();
+        break;
+      }
+    }
+  }
+  return { defaultGraph, namedGraphs, operators: [...operators] };
 }

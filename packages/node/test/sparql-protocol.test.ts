@@ -1267,7 +1267,7 @@ test('CONSTRUCT and DESCRIBE return deterministic N-Triples or Turtle', async ()
   }
 });
 
-test('SPARQL Update and query-channel write statements are refused without writes', async () => {
+test('SPARQL Update runs on POST update bodies while query-channel write statements stay refused', async () => {
   const ts = await startServer();
   try {
     await loadOntology(ts.base, { ruleSetId: 'rs-1', encodingTag: 'nt', content: BASE_DATA });
@@ -1275,23 +1275,30 @@ test('SPARQL Update and query-channel write statements are refused without write
 
     const updateBody = await request(ts.base, 'POST', '/sparql', {
       contentType: 'application/sparql-update',
-      body: 'INSERT DATA { <urn:z> <urn:p> "v" }',
+      body: 'INSERT DATA { <urn:z> <urn:p> "v" . }',
     });
-    assert.equal(updateBody.status, 422);
-    assert.equal(updateBody.json!['code'], 'WRITE_STATEMENT_REJECTED');
+    assert.equal(updateBody.status, 204, updateBody.text);
     assert.equal(updateBody.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
-    assert.deepEqual(updateBody.json!['context'], {
-      protocol: 'sparql',
-      channel: 'update-body',
-      contentType: 'application/sparql-update',
+    assert.equal(updateBody.headers.get('x-nova-applied'), String(lsn + 1));
+    const inserted = await request(ts.base, 'POST', '/sparql', {
+      contentType: 'application/sparql-query',
+      body: 'SELECT ?o WHERE { <urn:z> <urn:p> ?o }',
     });
+    assert.equal(inserted.status, 200, inserted.text);
+    assert.deepEqual((inserted.json!['results'] as Record<string, unknown>)['bindings'], [
+      { o: { type: 'literal', value: 'v' } },
+    ]);
 
     const updateForm = await request(ts.base, 'POST', '/sparql', {
       contentType: 'application/x-www-form-urlencoded',
       body: 'update=CLEAR%20DEFAULT',
     });
-    assert.equal(updateForm.status, 422);
-    assert.deepEqual(updateForm.json!['context'], { protocol: 'sparql', channel: 'update-form' });
+    assert.equal(updateForm.status, 204, updateForm.text);
+    const cleared = await request(ts.base, 'POST', '/sparql', {
+      contentType: 'application/sparql-query',
+      body: 'ASK { <urn:alice> <urn:name> "Alice" }',
+    });
+    assert.equal(cleared.json!['boolean'], false);
 
     const updateParam = await request(ts.base, 'GET', '/sparql?update=DROP%20ALL');
     assert.equal(updateParam.status, 422);
@@ -1315,6 +1322,7 @@ test('SPARQL Update and query-channel write statements are refused without write
       'ADD DEFAULT TO <urn:g>',
       'WITH <urn:g> DELETE { ?s ?p ?o } WHERE { ?s ?p ?o }',
     ];
+    const afterUpdateLsn = ts.server.engine.lsn;
     for (const text of writes) {
       const refused = await request(ts.base, 'POST', '/sparql', {
         contentType: 'application/sparql-query',
@@ -1325,7 +1333,7 @@ test('SPARQL Update and query-channel write statements are refused without write
       assert.deepEqual(refused.json!['context'], { hint: 'mutate items through the item API' });
     }
 
-    assert.equal(ts.server.engine.lsn, lsn);
+    assert.equal(ts.server.engine.lsn, afterUpdateLsn);
     const after = await request(ts.base, 'POST', '/sparql', {
       contentType: 'application/sparql-query',
       body: 'SELECT ?s WHERE { ?s <urn:p> ?o }',

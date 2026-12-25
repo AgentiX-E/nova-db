@@ -50,6 +50,8 @@ const SPARQL_QUERY_PARAMS: ReadonlySet<string> = new Set([
   'named-graph-uri',
 ]);
 const DATASET_PARAMS: ReadonlySet<string> = new Set(['default-graph-uri', 'named-graph-uri']);
+const USING_PARAMS: ReadonlySet<string> = new Set(['using-graph-uri', 'using-named-graph-uri']);
+const SPARQL_UPDATE_PARAMS: ReadonlySet<string> = USING_PARAMS;
 const GRAPH_STORE_PARAMS: ReadonlySet<string> = new Set(['default', 'graph']);
 const ABSOLUTE_IRI_PATTERN = /^[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"]*$/;
 
@@ -286,6 +288,13 @@ function nonEmptyQuery(text: string, source: string): string {
   return text;
 }
 
+function nonEmptyUpdate(text: string, source: string): string {
+  if (text.trim().length === 0) {
+    throw new NovaError('E_VALIDATION_FAILED', `SPARQL update from ${source} must not be empty`);
+  }
+  return text;
+}
+
 function mediaTypeOf(contentType: string | undefined): string {
   if (contentType === undefined) return '';
   return contentType.split(';')[0]!.trim().toLowerCase();
@@ -426,6 +435,108 @@ export function resolveSparqlQueryRequest(request: SparqlProtocolRequest): Resol
     {
       contentType: request.contentType ?? null,
       supported: [SPARQL_QUERY_MEDIA_TYPE, FORM_MEDIA_TYPE, SPARQL_UPDATE_MEDIA_TYPE],
+    },
+  );
+}
+
+/** Resolved SPARQL Protocol update request: update text plus optional USING dataset. */
+export interface ResolvedSparqlUpdate {
+  readonly text: string;
+  readonly using: SparqlDatasetSelection | null;
+}
+
+/**
+ * Classify a SPARQL Protocol request as a read-only query or a SPARQL Update.
+ * Only POST requests carrying application/sparql-update or a form body with an
+ * `update` field are update requests.
+ */
+export function sparqlProtocolOperation(request: SparqlProtocolRequest): 'query' | 'update' {
+  if (request.method !== 'POST') return 'query';
+  const mediaType = mediaTypeOf(request.contentType);
+  if (mediaType === SPARQL_UPDATE_MEDIA_TYPE) return 'update';
+  if (
+    mediaType === FORM_MEDIA_TYPE &&
+    isPlainObject(request.body) &&
+    Object.prototype.hasOwnProperty.call(request.body, 'update')
+  ) {
+    return 'update';
+  }
+  return 'query';
+}
+
+/**
+ * Resolve a SPARQL Protocol update request: POST with application/sparql-update
+ * or a urlencoded form update field, with optional using-graph-uri and
+ * using-named-graph-uri parameters that select the WHERE dataset.
+ */
+export function resolveSparqlUpdateRequest(request: SparqlProtocolRequest): ResolvedSparqlUpdate {
+  if (request.method !== 'POST') {
+    throw new NovaError(
+      'E_METHOD_NOT_ALLOWED',
+      `${request.method} is not allowed for SPARQL Update`,
+      { allowed: ['POST'] },
+    );
+  }
+  for (const name of request.url.searchParams.keys()) {
+    if (!SPARQL_UPDATE_PARAMS.has(name)) {
+      throw new NovaError('E_VALIDATION_FAILED', `query parameter ${name} is not supported here`);
+    }
+  }
+  const urlUsing = datasetValues(
+    'using-graph-uri',
+    request.url.searchParams.getAll('using-graph-uri'),
+  );
+  const urlUsingNamed = datasetValues(
+    'using-named-graph-uri',
+    request.url.searchParams.getAll('using-named-graph-uri'),
+  );
+  const mediaType = mediaTypeOf(request.contentType);
+  if (mediaType === SPARQL_UPDATE_MEDIA_TYPE) {
+    if (!(request.body instanceof Buffer)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'SPARQL update body is required');
+    }
+    return {
+      text: nonEmptyUpdate(request.body.toString('utf8'), 'application/sparql-update body'),
+      using: datasetSelection(urlUsing, urlUsingNamed),
+    };
+  }
+  if (mediaType === FORM_MEDIA_TYPE) {
+    if (urlUsing.length > 0 || urlUsingNamed.length > 0) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        'SPARQL Update form requests must carry using parameters in the form body',
+      );
+    }
+    if (!isPlainObject(request.body)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'SPARQL form body is required');
+    }
+    for (const name of Object.keys(request.body)) {
+      if (name === 'update' || USING_PARAMS.has(name)) continue;
+      throw new NovaError('E_VALIDATION_FAILED', `form field ${name} is not supported here`);
+    }
+    const formUsing = datasetValues(
+      'using-graph-uri',
+      formDatasetValues('using-graph-uri', request.body['using-graph-uri']),
+    );
+    const formUsingNamed = datasetValues(
+      'using-named-graph-uri',
+      formDatasetValues('using-named-graph-uri', request.body['using-named-graph-uri']),
+    );
+    const update = request.body['update'];
+    if (typeof update !== 'string') {
+      throw new NovaError('E_VALIDATION_FAILED', 'SPARQL form field update is required');
+    }
+    return {
+      text: nonEmptyUpdate(update, 'update form field'),
+      using: datasetSelection(formUsing, formUsingNamed),
+    };
+  }
+  throw new NovaError(
+    'SPARQL_UNSUPPORTED_MEDIA_TYPE',
+    'SPARQL Update request media type is not supported',
+    {
+      contentType: request.contentType ?? null,
+      supported: [SPARQL_UPDATE_MEDIA_TYPE, FORM_MEDIA_TYPE],
     },
   );
 }

@@ -4471,6 +4471,121 @@ document faces over committed ontology records, with an `ontology` startup block
   OWL-Direct/OWL-RDF-Based/RIF entailment with the 30 outside-profile query cases remain
   unimplemented.
 
+## D-N6y corrections (full SPARQL 1.1 Update, WITH/USING and LOAD)
+
+- **Gap.** D-N6x closed Graph Store writes and single-block PATCH data updates, but the W3C
+  SPARQL 1.1 Update request protocol was still closed: `POST /sparql` refused every
+  `application/sparql-update` body and form `update=` field with
+  `422 WRITE_STATEMENT_REJECTED`, so clients could not run `DELETE`/`INSERT ... WHERE`,
+  `DELETE WHERE`, `WITH`, `USING`/`USING NAMED`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`,
+  `MOVE`, `ADD`, or `;`-separated atomic operation programs. W3C SPARQL 1.1 Update
+  (<https://www.w3.org/TR/sparql11-update/>) defines the request form, graph-management
+  operations, `LOAD` dereferencing and single-request semantics; GraphDB, Stardog, Virtuoso,
+  Apache Jena Fuseki and Oxigraph all implement it.
+- **Implementation.** `packages/node/src/ontology/algebra/sparql.ts` adds the update parser
+  and evaluator: `UpdateOperation` (`insert-data`, `delete-data`, `modify`, `clear`, `drop`,
+  `create`, `transfer`, `load`), `SparqlUpdateDataset`, `SparqlLoadResult`,
+  `SparqlUpdateOptions` (`using`, pre-fetched `loaded`), `SparqlUpdateResult`,
+  `collectSparqlUpdateLoads` and the synchronous `applySparqlUpdate(text, dataset, options)`;
+  `parseQuery` now shares `newParserState`/`parsePrologue` with the update parser.
+  `INSERT DATA` and `DELETE DATA` accept ground triples only (DELETE DATA rejects variables
+  with `SPARQL_PARSE_ERROR` and blank nodes with `SPARQL_PARSE_ERROR`
+  `{reason: "blank-node"}`; an empty `GRAPH <g> {}` creates no graph). `modify` evaluates
+  `WHERE` once — protocol `using` (an absent selected graph is `404 E_NOT_FOUND`) wins over
+  `USING`/`USING NAMED`, which wins over `WITH` or the default graph — deletes before it
+  inserts, allocates fresh blank nodes per solution, skips unbound variables and non-IRI
+  graph variables, and rejects blank nodes in DELETE templates. `CLEAR`, `CREATE`, `DROP`,
+  `COPY`, `MOVE` and `ADD` support `[SILENT]`, `DEFAULT`/`NAMED`/`ALL`/`GRAPH`, same-graph
+  no-ops, source-clearing `MOVE`, target-replacing `COPY` and merging `ADD`. `LOAD [SILENT]
+  <iri> [INTO GRAPH <iri>]` appends freshened triples from `options.loaded`, re-throws a
+  `NovaError` failure unchanged and wraps other failures; `SILENT` suppresses loader
+  absence and failures. Multi-operation programs evaluate on one mutable snapshot and are
+  returned only on success, so any failing operation aborts the whole request.
+  `packages/node/src/http/sparql-protocol.ts` adds `sparqlProtocolOperation`,
+  `resolveSparqlUpdateRequest` and `USING_PARAMS`: updates are `POST` only
+  (`405 E_METHOD_NOT_ALLOWED`, `Allow: POST`) with an `application/sparql-update` body or a
+  form `update=` field plus `using-graph-uri`/`using-named-graph-uri` (URL parameters with a
+  raw body, form fields with a form body; mixing URL and form parameters or adding `query=`
+  is `400 E_VALIDATION_FAILED`, an empty update is `400 E_VALIDATION_FAILED`, and another
+  media type is `415 SPARQL_UNSUPPORTED_MEDIA_TYPE` advertising
+  `[application/sparql-update, application/x-www-form-urlencoded]`). Query channels keep
+  their strictness: update-keyword query text, form `query=`/`update=` fields and `?update=`
+  on GET stay refused with `422 WRITE_STATEMENT_REJECTED`.
+  `packages/node/src/http/sparql-loader.ts` adds `createSparqlGraphLoader(federation)`:
+  `normalizeServiceEndpoint` and the allowlist are checked before any network I/O
+  (`422 SERVICE_IRI_NOT_ALLOWED`); accepted endpoints get an HTTP(S) GET with RDF accept
+  headers, the optional bearer token and `federation.timeoutMs`; the response content type
+  selects N-Triples, Turtle or RDF/XML (missing defaults to Turtle); non-2xx answers raise
+  `409 SPARQL_UPDATE_FAILED` (`{status}`), unsupported media types raise
+  `415 SPARQL_UNSUPPORTED_MEDIA_TYPE`, and transport errors or the abort timer raise
+  `409 SPARQL_UPDATE_FAILED` with `reason: "network"` or `"timeout"`.
+  `packages/node/src/errors.ts` adds `SPARQL_UPDATE_FAILED` (409, non-retryable).
+  `packages/node/src/store/engine.ts` adds `OntologyUpdateResult`,
+  `OntologyUpdateOptions` and `Engine.applyOntologyUpdate(tenant, text, options, idem)`: it
+  reuses the idempotency replay check, pre-fetches every `collectSparqlUpdateLoads` source
+  through `options.load`, evaluates `applySparqlUpdate` over `readOntologyDataset`, and
+  commits one `graphstore` revision through the extracted `#commitGraphStoreRecord`
+  (shared with `editOntologyGraph`), deleting named graphs absent from the result and owning
+  the default graph; `#idempotentReplay` is shared with `#commit`.
+  `packages/node/src/http/server.ts` routes POST update requests to `applyOntologyUpdate`
+  with the shared `sparqlGraphLoader` and returns `204` with `x-nova-applied` and
+  `x-novadb-route: novadb/sparql`; updates require `novadb.table:write` for both body forms
+  (raw `application/sparql-update` through the data-plane operation gate, form `update=`
+  through an explicit post-parse authorization), while query reads keep
+  `novadb.query:execute`.
+- **Correctness.** Update evaluation never mutates a loaded rule set: the merged dataset is
+  evaluated in one deterministic snapshot and committed as one `graphstore` revision, so
+  LSN, `Idempotency-Key` replay/conflict, tenant isolation and audit are inherited and a
+  partial program cannot commit. `applySparqlUpdate` is synchronous so every operation
+  (including `LOAD` pre-fetch) observes the same snapshot, matching the single-request
+  semantics of the specification. `DELETE`/`INSERT ... WHERE` evaluates the pattern exactly
+  once before deleting, inserts only after all deletes, and allocates fresh blank-node
+  labels per solution and per LOAD document, so no two solutions or documents share a blank
+  node. Graph-management failures (`missing`/`exists`), unavailable or failed loaders and
+  protocol `using` misses are named errors; `SILENT` suppresses exactly the operations the
+  specification marks silent. `LOAD` sources outside `federation.allow` fail before any
+  socket is opened; timeouts and network errors map to named reasons and a non-`SILENT`
+  `NovaError` from the loader propagates unchanged. Form `update=` requests are authorized
+  explicitly after the body is read, closing the authorization gap that a query-channel
+  form body would otherwise leave open.
+- **Tests and gate evidence.** `packages/node/test/sparql-update.test.ts` (10 tests) covers
+  `INSERT DATA`/`DELETE DATA` (prefixes, BASE, blank-node freshening, graphs, empty graph
+  blocks, ground-triple errors), modify semantics (`WITH`, templates, fresh blank nodes,
+  delete-before-insert, unbound and non-IRI graph variables, `DELETE WHERE`),
+  `USING`/`USING NAMED`/protocol `using` overrides and absent-graph `404`, every
+  `CLEAR`/`CREATE`/`DROP`/`COPY`/`MOVE`/`ADD` target including `SILENT` and same-graph
+  no-ops, `LOAD` pre-fetch collection, loader errors and `SILENT`, multi-operation
+  atomicity, 24 invalid-syntax cases, `resolveSparqlUpdateRequest` unit cases, real-HTTP
+  update integration (LSN, route header, `/sparql/graph` and dataset visibility, idempotent
+  replay and conflict, rollback on failure, parse `422`, form `using` parameters, tenant
+  isolation, RBAC), a real HTTP document server exercising `createSparqlGraphLoader`
+  (Turtle/N-Triples/RDF-XML/missing content type, bearer token, accept header, unsupported
+  media, 404, timeout, disallowed IRI, connection refused over HTTP and HTTPS) and an
+  end-to-end `LOAD ... INTO GRAPH` update through the HTTP endpoint.
+  `packages/node/test/sparql-protocol.test.ts` (22 tests) rewrites the old refusal test as
+  `SPARQL Update runs on POST update bodies while query-channel write statements stay
+  refused`: update bodies and form `update=` return `204`, advance the applied LSN and are
+  visible to queries, while `?update=` on GET and all update keywords sent through
+  `application/sparql-query` still fail with `422 WRITE_STATEMENT_REJECTED` and an unchanged
+  LSN. Local `pnpm run verify` exits 0: 1004 real tests (1003 pass, one `psql` skip, zero
+  fail), all 143 source files at or above 95 percent in all four dimensions (116 at 100 percent;
+  `http/sparql-loader.ts` 100/100/100/100, `http/sparql-protocol.ts`
+  100/100/100/99.69, `ontology/algebra/sparql.ts` 98.8/98.8/100/96.96, `http/server.ts`
+  99.55/99.55/100/98.34, `store/engine.ts` 99.94/99.94/100/98.43,
+  `ontology/semantics/ontology.ts` 99.61/99.61/100/98.9, `store/query.ts`
+  98.5/98.5/97.22/99.38, `service/federation.ts` 100/100/100/100), lint clean across 315
+  modules and layout gate 11 packages with zero deviations. `pnpm run verify:sparql` readback
+  is unchanged: 68/68 positive syntax, 41/41 negative syntax, 299/299 query evaluation, 30
+  named unsupported, per-regime 36/36, 3/3, 1/1.
+- **Honest remaining.** The W3C SPARQL 1.1 Update manifest suite (`sparql11/update`) is not
+  wired into the local conformance harness, so update conformance is proven by local
+  semantic and integration tests rather than the W3C manifest runner. `LOAD` is a
+  synchronous allowlisted HTTP(S) fetch with no content negotiation loop, no conditional
+  ETag caching and no dereferencing of arbitrary IRIs; updates have no remote `SERVICE`
+  execution; the query-algebra items outside the profile (30 W3C cases), cross-query slice
+  caching, adaptive federated cost prediction, configurable chunk caps and OWL
+  entailment regimes (`owl2dl`/RIF) remain unimplemented.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
