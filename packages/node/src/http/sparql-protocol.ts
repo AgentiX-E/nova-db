@@ -881,90 +881,22 @@ const GRAPH_STORE_MULTIPART_TYPES: readonly string[] = [
   RDF_TRIG_MEDIA_TYPE,
 ];
 
-/** True for a POST /sparql/graph request carrying multipart/form-data. */
+const GRAPH_STORE_MULTIPART_CONTAINERS: readonly string[] = [
+  'multipart/form-data',
+  'multipart/related',
+  'multipart/mixed',
+];
+
+/** True for a POST /sparql/graph request carrying a multipart container body. */
 export function isGraphStoreMultipart(request: SparqlProtocolRequest): boolean {
-  return request.method === 'POST' && mediaTypeOf(request.contentType) === 'multipart/form-data';
+  return (
+    request.method === 'POST' &&
+    GRAPH_STORE_MULTIPART_CONTAINERS.includes(mediaTypeOf(request.contentType))
+  );
 }
 
 function multipartMalformed(detail: string): never {
   throw new NovaError('E_VALIDATION_FAILED', `malformed multipart Graph Store body: ${detail}`);
-}
-
-function multipartBoundary(contentType: string | undefined): string {
-  const match = /;\s*boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType ?? '');
-  const boundary = match?.[1] ?? match?.[2];
-  if (boundary === undefined || boundary.length === 0) {
-    throw new NovaError(
-      'E_VALIDATION_FAILED',
-      'multipart body requires a boundary parameter',
-    );
-  }
-  return boundary;
-}
-
-interface MultipartRawPart {
-  readonly headers: string;
-  readonly body: Buffer;
-}
-
-function splitMultipartBody(body: Buffer, boundary: string): readonly MultipartRawPart[] {
-  if (body.length === 0) return [];
-  const delimiter = Buffer.from(`--${boundary}`, 'latin1');
-  const parts: MultipartRawPart[] = [];
-  let cursor = body.indexOf(delimiter);
-  if (cursor < 0) multipartMalformed('missing boundary delimiter');
-  cursor += delimiter.length;
-  for (;;) {
-    const marker = body.subarray(cursor, cursor + 2).toString('latin1');
-    if (marker === '--') break;
-    if (marker !== '\r\n') multipartMalformed('expected CRLF after boundary');
-    cursor += 2;
-    const headerEnd = body.indexOf('\r\n\r\n', cursor);
-    if (headerEnd < 0) multipartMalformed('unterminated part headers');
-    const headers = body.subarray(cursor, headerEnd).toString('utf8');
-    const bodyStart = headerEnd + 4;
-    const next = body.indexOf(delimiter, bodyStart);
-    if (next < 0) multipartMalformed('unterminated part body');
-    let bodyEnd = next;
-    if (bodyEnd >= bodyStart + 2 && body.subarray(bodyEnd - 2, bodyEnd).toString('latin1') === '\r\n') {
-      bodyEnd -= 2;
-    }
-    parts.push({ headers, body: body.subarray(bodyStart, bodyEnd) });
-    cursor = next + delimiter.length;
-  }
-  return parts;
-}
-
-function parseMultipartHeaders(text: string): {
-  readonly disposition: string | undefined;
-  readonly contentType: string | undefined;
-  readonly transferEncoding: string | undefined;
-} {
-  let disposition: string | undefined;
-  let contentType: string | undefined;
-  let transferEncoding: string | undefined;
-  for (const line of text.split('\r\n')) {
-    const colon = line.indexOf(':');
-    if (colon <= 0) continue;
-    const name = line.slice(0, colon).trim().toLowerCase();
-    const value = line.slice(colon + 1).trim();
-    if (name === 'content-disposition') disposition = value;
-    else if (name === 'content-type') contentType = value;
-    else if (name === 'content-transfer-encoding') transferEncoding = value;
-  }
-  return { disposition, contentType, transferEncoding };
-}
-
-function multipartPartName(disposition: string | undefined, nested: boolean): string | null {
-  if (disposition === undefined) return null;
-  if (!/^form-data\b/i.test(disposition)) {
-    if (nested) return null;
-    multipartMalformed('Content-Disposition must be form-data');
-  }
-  const match = /;\s*name=(?:"((?:[^"\\]|\\.)*)"|([^;\s]+))/i.exec(disposition);
-  if (match === null) return null;
-  const raw = match[1] ?? match[2]!;
-  return raw.replace(/\\(.)/g, '$1');
 }
 
 const MULTIPART_TRANSFER_ENCODINGS: readonly string[] = [
@@ -981,6 +913,7 @@ const MULTIPART_CHARSETS: readonly string[] = [
   'utf-16be',
   'iso-8859-1',
   'windows-1252',
+  'us-ascii',
 ];
 const MULTIPART_CHARSET_ALIASES: ReadonlyMap<string, string> = new Map([
   ['utf-8', 'utf-8'],
@@ -993,8 +926,16 @@ const MULTIPART_CHARSET_ALIASES: ReadonlyMap<string, string> = new Map([
   ['latin1', 'iso-8859-1'],
   ['windows-1252', 'windows-1252'],
   ['cp1252', 'windows-1252'],
+  ['us-ascii', 'us-ascii'],
+  ['ascii', 'us-ascii'],
 ]);
-const MULTIPART_NESTED_TYPES: readonly string[] = ['multipart/mixed', 'multipart/form-data'];
+const MULTIPART_NESTED_TYPES: readonly string[] = [
+  'multipart/mixed',
+  'multipart/form-data',
+  'multipart/related',
+];
+const MULTIPART_DISPOSITIONS: readonly string[] = ['form-data', 'attachment', 'inline'];
+const MULTIPART_WORD_DECODED_PARAMETERS: ReadonlySet<string> = new Set(['name', 'filename']);
 const MAX_MULTIPART_NESTING = 8;
 
 function hexNibble(byte: number): number | null {
@@ -1004,12 +945,41 @@ function hexNibble(byte: number): number | null {
   return null;
 }
 
-function decodeBase64Part(raw: Buffer): Buffer {
-  const compact = raw.toString('latin1').replace(/[\t\n\r ]+/g, '');
+function decodeCharsetBytes(bytes: Buffer, label: string, subject: string): string {
+  const codec = MULTIPART_CHARSET_ALIASES.get(label);
+  if (codec === undefined) {
+    throw new NovaError(
+      'SPARQL_UNSUPPORTED_MEDIA_TYPE',
+      `multipart ${subject} charset ${label} is not supported`,
+      { charset: label, supported: MULTIPART_CHARSETS },
+    );
+  }
+  if (codec === 'iso-8859-1') return bytes.toString('latin1');
+  if (codec === 'us-ascii') {
+    for (const byte of bytes) {
+      if (byte > 0x7f) multipartMalformed(`multipart ${subject} is not valid us-ascii text`);
+    }
+    return bytes.toString('latin1');
+  }
+  try {
+    return new TextDecoder(codec, { fatal: true }).decode(bytes);
+  } catch {
+    multipartMalformed(`multipart ${subject} is not valid ${codec} text`);
+  }
+}
+
+function decodeBase64Strict(compact: string, subject: string): Buffer {
   if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(compact)) {
-    multipartMalformed('invalid base64 Content-Transfer-Encoding');
+    multipartMalformed(`invalid base64 ${subject}`);
   }
   return Buffer.from(compact, 'base64');
+}
+
+function decodeBase64Part(raw: Buffer): Buffer {
+  return decodeBase64Strict(
+    raw.toString('latin1').replace(/[\t\n\r ]+/g, ''),
+    'Content-Transfer-Encoding',
+  );
 }
 
 function decodeQuotedPrintablePart(raw: Buffer): Buffer {
@@ -1059,41 +1029,430 @@ function decodeTransferEncoding(raw: Buffer, encoding: string | undefined): Buff
   );
 }
 
+/**
+ * Split a header value on semicolons that are outside quoted strings. An
+ * unterminated quoted string is malformed.
+ */
+function splitHeaderValue(header: string): readonly string[] {
+  const segments: string[] = [];
+  let current = '';
+  let quoted = false;
+  let escaped = false;
+  for (const char of header) {
+    if (escaped) {
+      current += char;
+      escaped = false;
+      continue;
+    }
+    if (quoted && char === '\\') {
+      current += char;
+      escaped = true;
+      continue;
+    }
+    if (char === '"') {
+      quoted = !quoted;
+      current += char;
+      continue;
+    }
+    if (char === ';' && !quoted) {
+      segments.push(current);
+      current = '';
+      continue;
+    }
+    current += char;
+  }
+  if (quoted) multipartMalformed('unterminated quoted parameter value');
+  segments.push(current);
+  return segments;
+}
+
+function headerMainValue(header: string): string {
+  return splitHeaderValue(header)[0]!.trim().toLowerCase();
+}
+
+function decodeParameterValue(raw: string): string {
+  if (!raw.startsWith('"')) return raw;
+  let out = '';
+  let index = 1;
+  for (; index < raw.length; index += 1) {
+    const char = raw[index]!;
+    if (char === '\\') {
+      index += 1;
+      out += raw[index]!;
+      continue;
+    }
+    if (char === '"') break;
+    out += char;
+  }
+  if (raw.slice(index + 1).trim().length > 0) {
+    multipartMalformed('unexpected characters after quoted parameter value');
+  }
+  return out;
+}
+
+type ParameterKey =
+  | { readonly kind: 'plain'; readonly name: string }
+  | { readonly kind: 'extended'; readonly name: string }
+  | {
+      readonly kind: 'section';
+      readonly name: string;
+      readonly index: number;
+      readonly encoded: boolean;
+    };
+
+function parseParameterKey(raw: string): ParameterKey {
+  const star = raw.indexOf('*');
+  if (star < 0) return { kind: 'plain', name: raw };
+  const name = raw.slice(0, star).trim();
+  if (name.length === 0) multipartMalformed('empty RFC 2231 parameter name');
+  const rest = raw.slice(star + 1);
+  if (rest.length === 0) return { kind: 'extended', name };
+  const encoded = rest.endsWith('*');
+  const digits = encoded ? rest.slice(0, -1) : rest;
+  if (!/^\d+$/.test(digits)) multipartMalformed(`invalid RFC 2231 parameter name ${raw}`);
+  return { kind: 'section', name, index: Number(digits), encoded };
+}
+
+function splitExtendedValue(value: string): {
+  readonly charset: string;
+  readonly encoded: string;
+} {
+  const first = value.indexOf("'");
+  const second = first < 0 ? -1 : value.indexOf("'", first + 1);
+  if (first < 0 || second < 0) {
+    multipartMalformed('RFC 2231 parameter value requires charset and language');
+  }
+  const charset = value.slice(0, first).trim().toLowerCase();
+  return {
+    charset: charset.length === 0 ? 'us-ascii' : charset,
+    encoded: value.slice(second + 1),
+  };
+}
+
+function percentDecode(value: string, subject: string): Buffer {
+  const bytes: number[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code > 0x7e || code < 0x20) {
+      multipartMalformed(`${subject} contains a non-ASCII character`);
+    }
+    if (value[index] === '%') {
+      const high = hexNibble(value.charCodeAt(index + 1));
+      const low = hexNibble(value.charCodeAt(index + 2));
+      if (high === null || low === null) {
+        multipartMalformed(`invalid percent escape in ${subject}`);
+      }
+      bytes.push(high * 16 + low);
+      index += 2;
+      continue;
+    }
+    bytes.push(code);
+  }
+  return Buffer.from(bytes);
+}
+
+function decodeQEncodedWord(text: string): Buffer {
+  const bytes: number[] = [];
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index]!;
+    if (char === '_') {
+      bytes.push(0x20);
+      continue;
+    }
+    if (char === '=') {
+      const high = hexNibble(text.charCodeAt(index + 1));
+      const low = hexNibble(text.charCodeAt(index + 2));
+      if (index + 2 >= text.length || high === null || low === null) {
+        multipartMalformed('invalid Q encoded-word');
+      }
+      bytes.push(high * 16 + low);
+      index += 2;
+      continue;
+    }
+    const code = text.charCodeAt(index);
+    if (code < 0x20 || code > 0x7e) multipartMalformed('invalid Q encoded-word');
+    bytes.push(code);
+  }
+  return Buffer.from(bytes);
+}
+
+/**
+ * Decode RFC 2047 encoded-words (`=?charset?B?...?=` and `=?charset?Q?...?=`)
+ * in a parameter value. Whitespace between adjacent encoded-words is dropped
+ * and any other text is preserved literally.
+ */
+function decodeEncodedWords(value: string): string {
+  if (!value.includes('=?')) return value;
+  const pattern = /=\?([^?\s]+)\?([bBqQ])\?([^?]*)\?=/g;
+  let out = '';
+  let cursor = 0;
+  let previousEnd: number | null = null;
+  for (let match = pattern.exec(value); match !== null; match = pattern.exec(value)) {
+    const between = value.slice(cursor, match.index);
+    if (previousEnd === null || between.trim().length > 0) out += between;
+    const charset = match[1]!.split('*')[0]!.trim().toLowerCase();
+    if (charset.length === 0) multipartMalformed('encoded-word requires a charset');
+    const encoding = match[2]!.toLowerCase();
+    const text = match[3]!;
+    const bytes =
+      encoding === 'b'
+        ? decodeBase64Strict(text.replace(/\s+/g, ''), 'encoded-word')
+        : decodeQEncodedWord(text);
+    out += decodeCharsetBytes(bytes, charset, 'encoded-word');
+    cursor = match.index + match[0].length;
+    previousEnd = cursor;
+  }
+  out += value.slice(cursor);
+  return out;
+}
+
+interface MimeParameterBuilder {
+  plain?: string;
+  single?: { readonly charset: string; readonly encoded: string };
+  readonly sections: Map<number, { readonly value: string; readonly encoded: boolean }>;
+}
+
+/**
+ * Parse the parameters of a header value, resolving RFC 2231 charset/language
+ * extended values and continuation sections, and decoding RFC 2047 encoded
+ * words in `name` and `filename`. For a parameter that carries both a plain
+ * and an extended form, the extended form wins; duplicate plain values keep
+ * the first occurrence.
+ */
+function mimeParameters(header: string | undefined): ReadonlyMap<string, string> {
+  const params = new Map<string, string>();
+  if (header === undefined) return params;
+  const builders = new Map<string, MimeParameterBuilder>();
+  const segments = splitHeaderValue(header);
+  for (const segment of segments.slice(1)) {
+    const trimmed = segment.trim();
+    if (trimmed.length === 0) continue;
+    const equals = trimmed.indexOf('=');
+    if (equals < 0) continue;
+    const rawKey = trimmed.slice(0, equals).trim().toLowerCase();
+    if (rawKey.length === 0) multipartMalformed('empty parameter name');
+    const rawValue = decodeParameterValue(trimmed.slice(equals + 1).trim());
+    const key = parseParameterKey(rawKey);
+    let builder = builders.get(key.name);
+    if (builder === undefined) {
+      builder = { sections: new Map() };
+      builders.set(key.name, builder);
+    }
+    if (key.kind === 'plain') {
+      if (builder.plain === undefined) builder.plain = rawValue;
+    } else if (key.kind === 'extended') {
+      if (builder.single !== undefined) {
+        multipartMalformed(`duplicate RFC 2231 parameter ${key.name}`);
+      }
+      builder.single = splitExtendedValue(rawValue);
+    } else {
+      if (builder.sections.has(key.index)) {
+        multipartMalformed(`duplicate RFC 2231 section for ${key.name}`);
+      }
+      builder.sections.set(key.index, { value: rawValue, encoded: key.encoded });
+    }
+  }
+  for (const [name, builder] of builders) {
+    const resolved = resolveParameter(name, builder);
+    params.set(
+      name,
+      MULTIPART_WORD_DECODED_PARAMETERS.has(name) ? decodeEncodedWords(resolved) : resolved,
+    );
+  }
+  return params;
+}
+
+function resolveParameter(name: string, builder: MimeParameterBuilder): string {
+  if (builder.single !== undefined) {
+    if (builder.sections.size > 0) {
+      multipartMalformed(`conflicting RFC 2231 parameters for ${name}`);
+    }
+    const bytes = percentDecode(builder.single.encoded, `RFC 2231 parameter ${name}`);
+    return decodeCharsetBytes(bytes, builder.single.charset, 'part charset');
+  }
+  if (builder.sections.size > 0) {
+    const indexes = [...builder.sections.keys()].sort((left, right) => left - right);
+    for (const [position, index] of indexes.entries()) {
+      if (index !== position) {
+        multipartMalformed(`RFC 2231 parameter ${name} sections must start at 0 and be contiguous`);
+      }
+    }
+    const chunks: Buffer[] = [];
+    let charset = 'us-ascii';
+    for (const index of indexes) {
+      const section = builder.sections.get(index)!;
+      if (section.encoded) {
+        if (index === 0) {
+          const parsed = splitExtendedValue(section.value);
+          charset = parsed.charset;
+          chunks.push(percentDecode(parsed.encoded, `RFC 2231 parameter ${name}`));
+        } else {
+          chunks.push(percentDecode(section.value, `RFC 2231 parameter ${name}`));
+        }
+      } else {
+        chunks.push(Buffer.from(section.value, 'latin1'));
+      }
+    }
+    return decodeCharsetBytes(Buffer.concat(chunks), charset, 'part charset');
+  }
+  return builder.plain!;
+}
+
+function multipartBoundary(contentType: string | undefined): string {
+  const boundary = mimeParameters(contentType).get('boundary');
+  if (boundary === undefined || boundary.length === 0) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      'multipart body requires a boundary parameter',
+    );
+  }
+  return boundary;
+}
+
+interface MultipartRawPart {
+  readonly headers: string;
+  readonly body: Buffer;
+}
+
+interface MultipartContainer {
+  readonly mediaType: string;
+  readonly boundary: string;
+  readonly start: string | null;
+  readonly type: string | null;
+}
+
+function normalizeContentId(value: string | null, header: string): string | null {
+  if (value === null) return null;
+  const trimmed = value.trim();
+  const inner =
+    trimmed.startsWith('<') && trimmed.endsWith('>') ? trimmed.slice(1, -1).trim() : trimmed;
+  if (inner.length === 0 || /\s/.test(inner)) multipartMalformed(`invalid ${header} value`);
+  return inner;
+}
+
+function parseMultipartContainer(contentType: string | undefined): MultipartContainer {
+  const mediaType = mediaTypeOf(contentType);
+  const boundary = multipartBoundary(contentType);
+  if (mediaType !== 'multipart/related') {
+    return { mediaType, boundary, start: null, type: null };
+  }
+  const params = mimeParameters(contentType);
+  const typeParameter = params.get('type');
+  const type = typeParameter === undefined ? '' : mediaTypeOf(typeParameter);
+  if (type.length === 0) multipartMalformed('multipart/related requires a type parameter');
+  const startRaw = params.get('start');
+  return {
+    mediaType,
+    boundary,
+    start: startRaw === undefined ? null : normalizeContentId(startRaw, 'start parameter'),
+    type,
+  };
+}
+
+function splitMultipartBody(body: Buffer, boundary: string): readonly MultipartRawPart[] {
+  if (body.length === 0) return [];
+  const delimiter = Buffer.from(`--${boundary}`, 'latin1');
+  const parts: MultipartRawPart[] = [];
+  let cursor = body.indexOf(delimiter);
+  if (cursor < 0) multipartMalformed('missing boundary delimiter');
+  cursor += delimiter.length;
+  for (;;) {
+    const marker = body.subarray(cursor, cursor + 2).toString('latin1');
+    if (marker === '--') break;
+    if (marker !== '\r\n') multipartMalformed('expected CRLF after boundary');
+    cursor += 2;
+    const headerEnd = body.indexOf('\r\n\r\n', cursor);
+    if (headerEnd < 0) multipartMalformed('unterminated part headers');
+    const headers = body.subarray(cursor, headerEnd).toString('utf8');
+    const bodyStart = headerEnd + 4;
+    const next = body.indexOf(delimiter, bodyStart);
+    if (next < 0) multipartMalformed('unterminated part body');
+    let bodyEnd = next;
+    if (bodyEnd >= bodyStart + 2 && body.subarray(bodyEnd - 2, bodyEnd).toString('latin1') === '\r\n') {
+      bodyEnd -= 2;
+    }
+    parts.push({ headers, body: body.subarray(bodyStart, bodyEnd) });
+    cursor = next + delimiter.length;
+  }
+  return parts;
+}
+
+interface ParsedPartHeaders {
+  readonly disposition: string | undefined;
+  readonly contentType: string | undefined;
+  readonly transferEncoding: string | undefined;
+  readonly contentId: string | undefined;
+  readonly contentLocation: string | undefined;
+}
+
+function parseMultipartHeaders(text: string): ParsedPartHeaders {
+  const lines: string[] = [];
+  for (const rawLine of text.split('\r\n')) {
+    if (rawLine.startsWith(' ') || rawLine.startsWith('\t')) {
+      if (lines.length === 0) multipartMalformed('header continuation without a header');
+      lines[lines.length - 1] = `${lines[lines.length - 1]} ${rawLine.trim()}`;
+      continue;
+    }
+    lines.push(rawLine);
+  }
+  let disposition: string | undefined;
+  let contentType: string | undefined;
+  let transferEncoding: string | undefined;
+  let contentId: string | undefined;
+  let contentLocation: string | undefined;
+  for (const line of lines) {
+    const colon = line.indexOf(':');
+    if (colon <= 0) continue;
+    const name = line.slice(0, colon).trim().toLowerCase();
+    const value = line.slice(colon + 1).trim();
+    if (name === 'content-disposition') disposition = value;
+    else if (name === 'content-type') contentType = value;
+    else if (name === 'content-transfer-encoding') transferEncoding = value;
+    else if (name === 'content-id') contentId = value;
+    else if (name === 'content-location') contentLocation = value;
+  }
+  return { disposition, contentType, transferEncoding, contentId, contentLocation };
+}
+
+function multipartPartName(
+  headers: ParsedPartHeaders,
+  containerMediaType: string,
+  depth: number,
+): string | null {
+  if (headers.disposition === undefined) return null;
+  const kind = headerMainValue(headers.disposition);
+  if (!MULTIPART_DISPOSITIONS.includes(kind)) {
+    if (depth > 0) return null;
+    multipartMalformed('Content-Disposition must be form-data');
+  }
+  if (kind !== 'form-data' && depth === 0 && containerMediaType === 'multipart/form-data') {
+    multipartMalformed('Content-Disposition must be form-data');
+  }
+  return mimeParameters(headers.disposition).get('name') ?? null;
+}
+
 function multipartPartCharset(contentType: string | undefined): string {
-  const match = /;\s*charset=(?:"((?:[^"\\]|\\.)*)"|([^;\s]+))/i.exec(contentType ?? '');
-  const raw = match?.[1] ?? match?.[2];
+  const raw = mimeParameters(contentType).get('charset');
   if (raw === undefined) return 'utf-8';
-  const charset = raw.replace(/\\(.)/g, '$1').trim().toLowerCase();
+  const charset = raw.trim().toLowerCase();
   if (charset.length === 0) multipartMalformed('empty charset parameter');
   return charset;
 }
 
 function decodeMultipartText(bytes: Buffer, contentType: string | undefined): string {
-  const label = multipartPartCharset(contentType);
-  const codec = MULTIPART_CHARSET_ALIASES.get(label);
-  if (codec === undefined) {
-    throw new NovaError(
-      'SPARQL_UNSUPPORTED_MEDIA_TYPE',
-      `multipart part charset ${label} is not supported`,
-      { charset: label, supported: MULTIPART_CHARSETS },
-    );
-  }
-  if (codec === 'iso-8859-1') return bytes.toString('latin1');
-  try {
-    return new TextDecoder(codec, { fatal: true }).decode(bytes);
-  } catch {
-    multipartMalformed(`part body is not valid ${codec} text`);
-  }
+  return decodeCharsetBytes(bytes, multipartPartCharset(contentType), 'part');
 }
 
 function multipartPartMediaType(
   contentType: string | undefined,
   disposition: string | undefined,
+  fallback: string | null,
 ): string {
   const declared = mediaTypeOf(contentType);
   if (declared.length > 0) return declared;
-  const filename = /filename=(?:"([^"]*)"|([^;\s]+))/i.exec(disposition ?? '');
-  const lower = (filename?.[1] ?? filename?.[2] ?? '').toLowerCase();
+  if (fallback !== null) return fallback;
+  const filename = mimeParameters(disposition).get('filename') ?? '';
+  const lower = filename.toLowerCase();
   if (lower.endsWith('.ttl')) return RDF_TURTLE_MEDIA_TYPE;
   if (lower.endsWith('.nt')) return RDF_NTRIPLES_MEDIA_TYPE;
   if (lower.endsWith('.nq') || lower.endsWith('.nquads')) return RDF_NQUADS_MEDIA_TYPE;
@@ -1106,8 +1465,9 @@ function parseMultipartRdf(
   text: string,
   contentType: string | undefined,
   target: string | null,
+  base: string | null,
 ): readonly RdfTriple[] {
-  const parsed = parseRdfDocument(mediaType, text);
+  const parsed = parseRdfDocument(mediaType, text, base);
   if (parsed.kind === 'unsupported') {
     unsupportedGraphStoreMedia(contentType, GRAPH_STORE_MULTIPART_TYPES);
   }
@@ -1145,54 +1505,112 @@ function resolveMultipartTarget(name: string | null, inheritedTarget: string | n
   return name;
 }
 
-function unsupportedNestedMultipart(contentType: string | undefined): never {
+function unsupportedNestedMultipart(contentType: string): never {
   throw new NovaError(
     'SPARQL_UNSUPPORTED_MEDIA_TYPE',
     'nested multipart Graph Store part media type is not supported',
-    { contentType: contentType ?? null, supported: MULTIPART_NESTED_TYPES },
+    { contentType, supported: MULTIPART_NESTED_TYPES },
   );
+}
+
+function resolvePartBase(
+  location: string | undefined,
+  inheritedBase: string | null,
+  requestUrl: URL,
+): string | null {
+  if (location === undefined) return inheritedBase;
+  const trimmed = location.trim();
+  if (trimmed.length === 0) multipartMalformed('empty Content-Location header');
+  let resolved: URL;
+  try {
+    resolved = new URL(trimmed, inheritedBase ?? requestUrl);
+  } catch {
+    multipartMalformed('invalid Content-Location header');
+  }
+  if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+    multipartMalformed('Content-Location must be an HTTP URL');
+  }
+  return resolved.toString();
+}
+
+function orderRelatedParts(
+  rawParts: readonly MultipartRawPart[],
+  container: MultipartContainer,
+): readonly MultipartRawPart[] {
+  if (container.start === null) return rawParts;
+  const rootIndex = rawParts.findIndex((raw) => {
+    const contentId = normalizeContentId(
+      parseMultipartHeaders(raw.headers).contentId ?? null,
+      'Content-ID',
+    );
+    return contentId === container.start;
+  });
+  if (rootIndex < 0) multipartMalformed('multipart/related start part is missing');
+  if (rootIndex === 0) return rawParts;
+  const root = rawParts[rootIndex]!;
+  return [root, ...rawParts.slice(0, rootIndex), ...rawParts.slice(rootIndex + 1)];
+}
+
+interface MultipartWalk {
+  readonly requestUrl: URL;
+  readonly out: ResolvedGraphStorePart[];
 }
 
 function collectMultipartParts(
   rawParts: readonly MultipartRawPart[],
   inheritedTarget: string | null,
+  inheritedBase: string | null,
   depth: number,
-  out: ResolvedGraphStorePart[],
+  container: MultipartContainer,
+  walk: MultipartWalk,
 ): void {
   if (depth > MAX_MULTIPART_NESTING) multipartMalformed('multipart nesting is too deep');
-  for (const raw of rawParts) {
+  const ordered = orderRelatedParts(rawParts, container);
+  for (const [index, raw] of ordered.entries()) {
     const headers = parseMultipartHeaders(raw.headers);
-    const nested = depth > 0;
-    const name = multipartPartName(headers.disposition, nested);
+    const name = multipartPartName(headers, container.mediaType, depth);
     const target = resolveMultipartTarget(name, inheritedTarget);
     const body = decodeTransferEncoding(raw.body, headers.transferEncoding);
+    const partBase = resolvePartBase(headers.contentLocation, inheritedBase, walk.requestUrl);
     const mediaType = mediaTypeOf(headers.contentType);
     if (mediaType.startsWith('multipart/')) {
-      if (!MULTIPART_NESTED_TYPES.includes(mediaType)) unsupportedNestedMultipart(headers.contentType);
-      const boundary = multipartBoundary(headers.contentType);
-      const children = splitMultipartBody(body, boundary);
-      collectMultipartParts(children, target, depth + 1, out);
+      if (!MULTIPART_NESTED_TYPES.includes(mediaType)) {
+        unsupportedNestedMultipart(headers.contentType!);
+      }
+      const nested = parseMultipartContainer(headers.contentType);
+      const children = splitMultipartBody(body, nested.boundary);
+      collectMultipartParts(children, target, partBase, depth + 1, nested, walk);
       continue;
     }
-    const rdfMediaType = multipartPartMediaType(headers.contentType, headers.disposition);
+    const fallback = container.mediaType === 'multipart/related' && index === 0 ? container.type : null;
+    const rdfMediaType = multipartPartMediaType(headers.contentType, headers.disposition, fallback);
     const text = decodeMultipartText(body, headers.contentType);
-    const triples = parseMultipartRdf(rdfMediaType, text, headers.contentType, target);
-    out.push({ target, triples: separatePartBlankNodes(triples, out.length) });
+    const triples = parseMultipartRdf(rdfMediaType, text, headers.contentType, target, partBase);
+    walk.out.push({ target, triples: separatePartBlankNodes(triples, walk.out.length) });
   }
 }
 
 /**
- * Resolve a multipart/form-data Graph Store POST into one RDF merge edit per
- * part. Each top-level part is an RDF document identified by the
- * Content-Disposition `name` parameter: an absolute graph IRI, `default` or an
- * absent name for the default graph. Parts may declare a `Content-Type`
- * charset (UTF-8 by default, plus UTF-16LE/BE, ISO-8859-1 and Windows-1252), a
+ * Resolve a multipart Graph Store POST into one RDF merge edit per leaf part.
+ *
+ * The request body may be `multipart/form-data`, `multipart/related`,
+ * `multipart/mixed` or nested containers of those types. A part targets the
+ * default graph when its Content-Disposition `name` is absent (at the top
+ * level), empty or `default`, an absolute graph IRI otherwise; nested parts
+ * inherit the enclosing target graph unless they name their own. Header
+ * fields may be folded across lines, and parameter values accept RFC 2231
+ * charset/language extended values and continuation sections as well as RFC
+ * 2047 encoded words in `name` and `filename`. A `multipart/related` container
+ * requires a `type` parameter, uses it as the default media type of the root
+ * part and moves the part selected by its `start` Content-ID parameter to the
+ * front. Each part may declare a `Content-Type` charset (UTF-8 by default,
+ * plus UTF-16LE/BE, ISO-8859-1, Windows-1252 and US-ASCII), a
  * `Content-Transfer-Encoding` (`7bit`, `8bit`, `binary`, `base64` or
- * `quoted-printable`) and may be `multipart/mixed` or `multipart/form-data`
- * containers whose child parts inherit the enclosing target graph unless they
- * name their own. Parts are flattened in document order and blank nodes are
- * standardized apart per leaf part. All parts must parse before the caller
- * commits a revision.
+ * `quoted-printable`) and a `Content-Location` (absolute or relative to the
+ * request URL, inherited by child parts) that serves as the base IRI for
+ * relative IRI references. Parts are flattened in document order and blank
+ * nodes are standardized apart per leaf part. All parts must parse before the
+ * caller commits a revision.
  */
 export function resolveGraphStoreMultipart(
   request: SparqlProtocolRequest,
@@ -1200,7 +1618,7 @@ export function resolveGraphStoreMultipart(
   if (!isGraphStoreMultipart(request)) {
     throw new NovaError(
       'E_VALIDATION_FAILED',
-      'Graph Store multipart requests must be POST with multipart/form-data',
+      'Graph Store multipart requests must be POST with multipart/form-data, multipart/related or multipart/mixed',
     );
   }
   for (const name of request.url.searchParams.keys()) {
@@ -1209,12 +1627,12 @@ export function resolveGraphStoreMultipart(
       `query parameter ${name} is not supported with multipart Graph Store requests`,
     );
   }
-  const boundary = multipartBoundary(request.contentType);
+  const container = parseMultipartContainer(request.contentType);
   const body = request.body instanceof Buffer ? request.body : Buffer.alloc(0);
-  const rawParts = splitMultipartBody(body, boundary);
-  const parts: ResolvedGraphStorePart[] = [];
-  collectMultipartParts(rawParts, null, 0, parts);
-  return parts;
+  const rawParts = splitMultipartBody(body, container.boundary);
+  const walk: MultipartWalk = { requestUrl: request.url, out: [] };
+  collectMultipartParts(rawParts, null, null, 0, container, walk);
+  return walk.out;
 }
 
 const SD_NAMESPACE = 'http://www.w3.org/ns/sparql-service-description#';

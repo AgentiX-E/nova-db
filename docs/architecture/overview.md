@@ -1871,21 +1871,33 @@ with `422 SPARQL_UPDATE_UNSUPPORTED`/`422 SPARQL_PARSE_ERROR`). Payload media ty
 N-Triples, Turtle, RDF/XML or, for quad input, N-Quads/TriG restricted to the target graph (any
 other graph label fails with `400 E_VALIDATION_FAILED`; unsupported types fail with
 `415 SPARQL_UNSUPPORTED_MEDIA_TYPE`). `POST /sparql/graph` also accepts
-`multipart/form-data` (D-N6z): every part is one RDF document whose
-`Content-Disposition: form-data; name="..."` selects the target — an absolute graph IRI or
-`default` (also an absent or empty name) — and the part media type is the part `Content-Type`
-or, when absent, is inferred from a `filename` suffix (`.ttl` Turtle, `.nt` N-Triples, anything
-else RDF/XML); an unsupported part media type is `415 SPARQL_UNSUPPORTED_MEDIA_TYPE`, a
-relative or query-carrying target and malformed multipart framing are `400 E_VALIDATION_FAILED`,
-and malformed RDF is `422 SPARQL_PARSE_ERROR`. Part bodies are decoded before parsing: the
-`Content-Type` `charset` parameter selects UTF-8 (default), UTF-16LE/BE, ISO-8859-1 or
-Windows-1252 with fatal decoding (an unsupported charset is `415`, invalid bytes are `400`), and
-`Content-Transfer-Encoding` selects identity (`7bit`/`8bit`/`binary`), strict padded `base64` or
-`quoted-printable` with soft line breaks (unsupported encodings are `415`, malformed encodings
-are `400`). A part whose media type is `multipart/mixed` or `multipart/form-data` is recursively
-split and its children are flattened in document order; children inherit the enclosing target
-graph unless they name their own, other nested multipart subtypes are `415`, and nesting deeper
-than eight containers or a missing nested boundary is `400` (D-N6ab). Every leaf part is parsed
+multipart container bodies — `multipart/form-data` (D-N6z), `multipart/related` and
+`multipart/mixed` (D-N6am): every leaf part is one RDF document whose part name
+(`Content-Disposition` `name` on `form-data`, `attachment` or `inline` parts) selects the
+target — an absolute graph IRI or `default` (also an absent or empty name) — and the part media
+type is the part `Content-Type` or, when absent, is inferred from a `filename` suffix
+(`.ttl` Turtle, `.nt` N-Triples, `.nq`/`.nquads` N-Quads, `.trig` TriG, otherwise RDF/XML); an
+unsupported part media type is `415 SPARQL_UNSUPPORTED_MEDIA_TYPE`, a relative or
+query-carrying target and malformed multipart framing are `400 E_VALIDATION_FAILED`, and
+malformed RDF is `422 SPARQL_PARSE_ERROR`. Part bodies are decoded before parsing: the
+`Content-Type` `charset` parameter selects UTF-8 (default), UTF-16LE/BE, ISO-8859-1,
+Windows-1252 or US-ASCII with fatal decoding (an unsupported charset is `415`, invalid bytes
+are `400`), and `Content-Transfer-Encoding` selects identity (`7bit`/`8bit`/`binary`), strict
+padded `base64` or `quoted-printable` with soft line breaks (unsupported encodings are `415`,
+malformed encodings are `400`). Part header fields may be folded across lines; parameter values
+decode RFC 2231 charset/language extended values (`name*=charset'lang'percent-encoded`) and
+continuation sections (`name*0=...; name*1=...`), and `name`/`filename` decode RFC 2047 `B`/`Q`
+encoded words, with the extended form winning over a plain parameter. A `multipart/related`
+container requires a `type` parameter, uses it as the default media type of its root part and
+moves the part selected by its `start` parameter (matched against the part `Content-ID`) to the
+front; `attachment`/`inline` dispositions are accepted in `related`/`mixed` containers. Part
+`Content-ID` values are validated, and a part `Content-Location` (absolute or relative to the
+request URL, inherited by child parts) is the base IRI for relative references; an empty,
+non-HTTP or malformed `Content-Location` is `400`. A part whose media type is `multipart/mixed`,
+`multipart/form-data` or `multipart/related` is recursively split and its children are flattened
+in document order; children inherit the enclosing target graph and base IRI unless they name
+their own, other nested multipart subtypes are `415`, and nesting deeper than eight containers
+or a missing nested boundary is `400` (D-N6ab, D-N6am). Every leaf part is parsed
 before anything is applied, blank nodes are standardized apart per leaf part
 (`mp<index>_<label>`), each leaf merges into its target graph (RDF merge, never replace) and all
 parts commit as one `graphstore` revision through `Engine.editOntologyGraphs`, so a late parse

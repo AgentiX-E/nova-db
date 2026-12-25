@@ -153,6 +153,8 @@ const RAW_REQUEST_MEDIA_TYPES: ReadonlySet<string> = new Set([
   'application/trig',
   'application/n-quads',
   'multipart/form-data',
+  'multipart/related',
+  'multipart/mixed',
 ]);
 const ITEMS_QUERY_KEYS = new Set(['partitionValue', 'sortFrom', 'sortTo', 'order', 'cursor', 'limit']);
 const LIST_TABLES_QUERY_KEYS = new Set(['cursor', 'limit']);

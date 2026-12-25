@@ -2751,7 +2751,7 @@ test('resolveGraphStoreMultipart decodes transfer encodings, charsets and nested
   );
   assert.deepEqual(unsupportedCharset.context, {
     charset: 'x-unknown',
-    supported: ['utf-8', 'utf-16le', 'utf-16be', 'iso-8859-1', 'windows-1252'],
+    supported: ['utf-8', 'utf-16le', 'utf-16be', 'iso-8859-1', 'windows-1252', 'us-ascii'],
   });
   expectNovaError(
     () =>
@@ -2779,7 +2779,7 @@ test('resolveGraphStoreMultipart decodes transfer encodings, charsets and nested
   );
   assert.deepEqual(unsupportedNested.context, {
     contentType: 'multipart/alternative; boundary=x',
-    supported: ['multipart/mixed', 'multipart/form-data'],
+    supported: ['multipart/mixed', 'multipart/form-data', 'multipart/related'],
   });
   expectNovaError(
     () =>

@@ -439,7 +439,10 @@ form field on form `update=` requests and echoed in `x-nova-entailment`. Remote 
 for `FROM`/`FROM NAMED`, `USING`/`USING NAMED` and `LOAD` also accepts `application/n-quads` and
 `application/trig` documents without named graphs (their default graph is used); a named-graph
 dataset is refused with `BAD_FEDERATED_RESPONSE` or `SPARQL_UPDATE_FAILED` and abort leaves the
-dataset and LSN unchanged.
+dataset and LSN unchanged. Graph Store multipart bodies may use `multipart/form-data`,
+`multipart/related` (`type` required, `start` Content-ID ordering) or `multipart/mixed`, with
+folded part headers, RFC 2231/2047 parameter decoding, US-ASCII charsets and `Content-Location`
+base IRIs; malformed parameters or locations answer `400 E_VALIDATION_FAILED` with no write.
 
 Assessment queries take `ruleSetId`, optional `shapeId` and `closureEpoch`, a `profile` of
 `rdfs`, `owl2rl` or `owl2el` (default `owl2el`) and optional N-Triples `text`, and return

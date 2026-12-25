@@ -5447,9 +5447,73 @@ document faces over committed ontology records, with an `ontology` startup block
   `FROM NAMED`/`LOAD INTO GRAPH` across multiple graphs) are refused rather than imported; update
   `SERVICE ?var` remains refused, update OWL entailment remains refused, `owl-rdf-based` has no
   independent rule set, `FROM`/`FROM NAMED` are not accepted inside update programs (SPARQL 1.1
-  Update uses `USING`/`USING NAMED`), and RIF, classification cache, `multipart/related`, RFC 2231,
-  encoded-words, header folding, `Content-ID`/`Content-Location` part targets and streaming MIME
-  parsing remain open.
+  Update uses `USING`/`USING NAMED`), and RIF, classification cache and streaming MIME parsing
+  remain open; `multipart/related`, RFC 2231, encoded-words, header folding and
+  `Content-ID`/`Content-Location` part handling are addressed by D-N6am below.
+
+## D-N6am corrections (multipart MIME extensions: related/mixed containers, RFC 2231/2047, folded headers, Content-ID and Content-Location)
+
+- **Gap.** The multipart Graph Store support added by D-N6z and extended by D-N6ab/D-N6al
+  accepted only `multipart/form-data` at the top level (plus nested `multipart/mixed` and
+  `multipart/form-data`), parsed parameters with single regular expressions, did not support
+  folded part headers, RFC 2231 extended or continuation parameters, RFC 2047 encoded words,
+  US-ASCII charsets, `multipart/related` containers or part `Content-ID`/`Content-Location`
+  semantics. These gaps were recorded as honest remaining since D-N6ab.
+- **Implementation.** `packages/node/src/http/sparql-protocol.ts` now accepts
+  `multipart/form-data`, `multipart/related` and `multipart/mixed` Graph Store bodies
+  (`isGraphStoreMultipart`, `GRAPH_STORE_MULTIPART_CONTAINERS`). Part headers fold continuation
+  lines (`parseMultipartHeaders`), and parameters are parsed by a quoted-string-aware splitter
+  (`splitHeaderValue`, `decodeParameterValue`, `parseParameterKey`, `splitExtendedValue`,
+  `percentDecode`, `mimeParameters`, `resolveParameter`): RFC 2231 single extended values
+  (`name*=charset'lang'percent-encoded`) and contiguous 0-based continuation sections
+  (`name*0=...; name*1*=...`) are resolved with the section-0 charset (US-ASCII by default),
+  extended values win over a plain duplicate, the first duplicate plain value is kept and
+  duplicate sections are rejected, and `name`/`filename` decode RFC 2047 `B`/`Q` encoded words
+  (`decodeEncodedWords`, `decodeQEncodedWord`, `decodeBase64Strict`, adjacent-word whitespace
+  folded). `MULTIPART_CHARSETS` adds `us-ascii` (alias `ascii`) with strict byte validation.
+  `parseMultipartContainer` requires a non-empty `type` on `multipart/related`, resolves its
+  optional `start` against normalized `Content-ID` headers (`normalizeContentId`), and
+  `orderRelatedParts` moves the selected root part to the front; the container `type` is the
+  root part's default media type (`multipartPartMediaType`). `resolvePartBase` turns a part
+  `Content-Location` (absolute, or relative to the inherited base or request URL) into the base
+  IRI passed to `parseRdfDocument`, and `collectMultipartParts` propagates both the inherited
+  target graph and base through nested containers. `attachment`/`inline` dispositions are
+  accepted in `related`/`mixed` containers while a root `multipart/form-data` part still
+  requires `form-data`. `packages/node/src/http/server.ts` adds `multipart/related` and
+  `multipart/mixed` to `RAW_REQUEST_MEDIA_TYPES`.
+- **Correctness.** All parameter, header, container and base validation happens before any
+  write, so a malformed part leaves the dataset and LSN unchanged. Parameter errors (empty name,
+  unterminated quotes, trailing characters, bad RFC 2231 section indexes, missing charset and
+  language, invalid percent escapes, non-ASCII extension values, invalid base64/Q words, empty
+  encoded-word charset, `start`/`Content-ID` syntax, empty or non-HTTP `Content-Location`) are
+  `400 E_VALIDATION_FAILED`; unknown parameter or encoded-word charsets are `415
+  SPARQL_UNSUPPORTED_MEDIA_TYPE` with the six-entry charset list. `multipart/related` without
+  `type`, with an empty media type, or whose `start` does not match a part `Content-ID` is
+  `400`. A dataset part still follows the single-document four-tuple target rule, and blank
+  nodes are standardized apart per leaf part in flattened order (the related root moves to the
+  front, changing only `mp<index>_` labels). Relative IRIs in part documents resolve against the
+  part `Content-Location` chain and otherwise stay absolute.
+- **Tests and gate evidence.** `packages/node/test/multipart-mime-extensions.test.ts` (4 tests, no
+  mocks) covers RFC 2231 extended/continuation parameters, RFC 2047 `B`/`Q` words, folded
+  headers, us-ascii and ISO-8859-1 parameters, `multipart/related`/`multipart/mixed` and nested
+  containers, `Content-ID` start ordering, `Content-Location` absolute/relative/inherited
+  bases, a 36-case error matrix plus two unsupported-charset cases and an update-media
+  assertion, and real HTTP `POST /sparql/graph` merges with atomic 400 rollback. Existing
+  assertions in `sparql-protocol.test.ts` are updated to the six-entry charset list and the
+  three nested multipart subtypes. Local `pnpm run verify` exits 0 with 1085 tests (1084 pass,
+  one `psql` skip, zero fail), all 145 source files at or above 95 percent in every dimension
+  (116 at 100 percent; `http/sparql-protocol.ts` 100/100/100/100), lint clean across 327
+  modules and layout gate 11 packages with zero deviations. `pnpm run verify:sparql` exits 0
+  with unchanged readings (68/68 positive syntax, 41/41 negative syntax, 327/327 query
+  evaluation with 4 named unsupported RIF, 42/42 positive update syntax, 21/21 negative update
+  syntax, 94/94 update evaluation; regimes 3/3 `RDF`, 36/36 `RDFS`, 1/1 `D`, 26/26
+  `OWL-Direct`).
+- **Honest remaining.** Streaming MIME parsing remains open (request bodies are still buffered
+  before parsing); `multipart/related` `start-info` is accepted and ignored; raw non-ASCII
+  header bytes are decoded as UTF-8 rather than RFC 2047; root `multipart/form-data` parts still
+  require a `form-data` disposition; named-graph dataset import, update OWL entailment, update
+  `SERVICE ?var`, `owl-rdf-based` independent rule sets, RIF, cross-volume cache protocol and cost
+  models, the remaining D-O3 coverage packages and Workbench/AI endpoint ablations remain open.
 
 ## Rules for future iterations
 
