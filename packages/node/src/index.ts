@@ -32,7 +32,16 @@ export {
   type Mutation,
   type WalRecord,
 } from './store/wal.ts';
-export { createNovaServer, type NovaServer } from './http/server.ts';
+export { createNovaServer, type NovaServer, type NovaServerOptions } from './http/server.ts';
+export {
+  EXTENSION_SLOT_IDS,
+  ExtensionUpgradeSurface,
+  parseExtensionUpgradeBody,
+  parseExtensionUpgradePorts,
+  translateExtensionUpgradeError,
+  type ExtensionUpgradeBody,
+  type ExtensionUpgradePorts,
+} from './http/extension-upgrades.ts';
 export { Router, type RouteMatch, type RouteMiss } from './http/router.ts';
 export { chainDigest, nodeDurableFileSystem } from '@agentix-e/db-node/audit';
 export { createMonotonicClock } from '@agentix-e/db-node/core';

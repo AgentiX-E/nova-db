@@ -6329,6 +6329,83 @@ document faces over committed ontology records, with an `ontology` startup block
   extension upgrade orchestrator, RIF, the remaining D-O3 coverage packages,
   Workbench/AI endpoint ablations and the npm release stay as recorded above.
 
+## D-N6bc corrections (extension upgrade orchestration and control endpoints)
+
+- **Gap.** D-N6aq recorded that the 3.2.0 `ExtensionUpgradeOrchestrator` and its
+  `/control/extensions` endpoints were not wired into NovaDB: the node server had no
+  two-version extension lease, no closed upgrade request contract and no HTTP way to
+  promote, roll back or finish retiring an extension slot, and its options exposed no host
+  ports for configuration, loading or reference liveness.
+- **Implementation.** `packages/node/src/http/extension-upgrades.ts` exports
+  `EXTENSION_SLOT_IDS` (the seven extension families in capability order),
+  `parseExtensionUpgradePorts` (closed key set: required functions `configuredVersion` and
+  `load`, optional `inUse` and `sleep`, integer `retireTimeoutMs` in `[0, 600000]` and
+  integer `retirePollMs` in `[1, 60000]`; invalid input raises `ConfigError` naming the
+  `extensionUpgrades.<field>` path; the result is frozen), `parseExtensionUpgradeBody`
+  (closed `{version, retireTimeoutMs?}` with version pattern
+  `[A-Za-z0-9][A-Za-z0-9._+-]{0,63}` and timeout in `[0, 600000]`, violations answer `400
+  E_VALIDATION_FAILED`), `translateExtensionUpgradeError` (upstream
+  `ExtensionUpgradeError` becomes `NovaError('E_EXTENSION_LOAD_FAILED')` carrying
+  `context {slotId, version}`; everything else passes through) and `ExtensionUpgradeSurface`
+  (upstream `ExtensionRegistry` with a closed-set config source and optional guard wrapped
+  around `inUse` defaulting to false, upstream `ExtensionUpgradeOrchestrator` with an
+  awaited load port and injected sleep/timeouts, and the upstream `extensionUpgradesPort`
+  adapter; per-slot single-flight refuses concurrent upgrade, rollback and retire with
+  `409 E_UPGRADE_IN_PROGRESS`; `upgrade` validates the body before slot lookup, `rollback`
+  awaits the adapter and `retire` requires an active lease or configured version).
+  `packages/node/src/http/server.ts` accepts optional
+  `NovaServerOptions.extensionUpgrades`, constructs the surface before `Engine.open` so an
+  invalid port object leaves `dataDir` without files, advertises `extension-upgrade` only
+  when configured, and registers `POST /control/extensions/:slotId/upgrade` (C-47),
+  `POST /control/extensions/:slotId/rollback` (C-48) and the NovaDB-specific
+  `POST /control/extensions/:slotId/retire` completion route, each returning `{extension}`
+  and using the engine LSN as `applied`. `packages/node/src/errors.ts` adds
+  `E_EXTENSION_LOAD_FAILED` (500, retryable) and generalizes the `E_UPGRADE_UNAVAILABLE`
+  (503) and `E_UPGRADE_IN_PROGRESS` (409) titles to cover both upgrade controls.
+  `packages/node/src/index.ts` exports the surface, parsers, slot list, types and
+  `NovaServerOptions`.
+- **Semantics.** A slot outside the seven extension families is absent even if the host
+  callback returns a version for it; the config-source wrapper returns `undefined` for
+  non-slot ids and rejects a non-string or malformed version with `500 E_INTERNAL`. An
+  upgrade validates its closed body first (`400`), returns `404 E_NOT_FOUND` with
+  `context.slotId` when neither a lease nor a configured version names the slot, and is
+  idempotent when the requested version is already active (`loaded: false`, `reason:
+  "already-active"`, `fromVersion` equal to `toVersion` as the upstream orchestrator
+  reports it). A load failure is translated to `500 E_EXTENSION_LOAD_FAILED` after the
+  orchestrator has restored the previous active version; a retire that outlives the window
+  leaves the new version active with the old one retiring and `reason:
+  "E_EXTENSION_RETIRE_TIMEOUT"`, and the retire route finalizes it once `inUse` reports the
+  old references drained (or answers `E_REFERENCES_LIVE`). Rollback swaps the active lease
+  back to the retiring version or answers `no-retiring-version`. Mutations of one slot are
+  serialised: a concurrent upgrade, rollback or retire while an upgrade awaits `load`
+  answers `409 E_UPGRADE_IN_PROGRESS` with `context.slotId`.
+- **Tests and evidence.** `packages/node/test/extension-upgrades.test.ts` adds 7 real HTTP
+  tests against temporary directories with no mocks: absent ports and capability;
+  `parseExtensionUpgradePorts` closed matrix, frozen result and invalid options leaving
+  `dataDir` empty; `parseExtensionUpgradeBody` closed matrix; activation, idempotent replay,
+  second upgrade with immediate retire, rollback/retire empty-lease responses, unknown and
+  unconfigured slot 404s, query/body 400s, invalid configured version 500 and retire known
+  by lease or configured version; retire timeout with injected sleep, `E_REFERENCES_LIVE`,
+  retire, rollback swap and per-request `retireTimeoutMs: 0`; load failure restore,
+  concurrent mutation 409s and failed-version retirement; synchronous load throw and error
+  translation. `npm run verify` exits 0 with **1168** tests (1167 pass, one `psql` skip,
+  zero fail), all 148 source files at or above 95 percent in every dimension (**120** at
+  100 percent; `packages/node/src/http/extension-upgrades.ts` 100/100/100/100,
+  `packages/node/src/http/server.ts` 99.51/99.51/100/98.38, `packages/node/src/errors.ts`
+  100/100/100/100), lint clean across 339 modules and layout gate 11 packages with zero
+  deviations. `npm run verify:sparql` readback is unchanged: 68/68, 41/41, 327/327 (4 RIF
+  unsupported), 42/42, 21/21, 94/94, with `rdf` 3/3, `rdfs` 36/36, `d` 1/1, `owl-direct`
+  18/18 and `owl-rdf-based` 8/8.
+- **Honest remaining.** Activation and loading stay host callbacks (no module loader or
+  artifact store in the node packages), leases, revoked history and events live in memory
+  only (a restart forgets them and there is no durable audit trail or cluster-wide
+  coordination across nodes), `inUse` is polled only inside an upgrade call (no background
+  drain loop; a timed-out retirement waits for an explicit retire or the next upgrade), the
+  retire route is NovaDB-specific rather than upstream, and slot ids are limited to the
+  seven built-in extension families. RIF, the remaining D-O3 coverage packages,
+  Workbench/AI endpoint ablations, cross-volume invalidation extras and the npm release
+  stay as recorded above.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

@@ -137,8 +137,9 @@ Errors use `application/problem+json`:
 | `E_FEDERATION_BUCKET_MISMATCH` | 409 | Peer digest bucket count does not match the local Merkle bucket count |
 | `E_FEDERATION_UNAVAILABLE` | 503 | Federation peer is unreachable or answered with a server failure; retryable |
 | `E_FEDERATION_BAD_RESPONSE` | 422 | Federation peer answered with malformed JSON or an unexpected reply shape |
-| `E_UPGRADE_UNAVAILABLE` | 503 | Rolling upgrade control called on a cluster node without `upgrade` ports; not retryable |
-| `E_UPGRADE_IN_PROGRESS` | 409 | Another rolling upgrade plan is still running on this node; retryable |
+| `E_UPGRADE_UNAVAILABLE` | 503 | Upgrade control (cluster rolling upgrade or extension upgrade) called on a node without its ports; not retryable |
+| `E_UPGRADE_IN_PROGRESS` | 409 | Another upgrade (cluster rollout or extension slot mutation) is still running on this node; retryable |
+| `E_EXTENSION_LOAD_FAILED` | 500 | The host `load` port failed for an extension slot version; the previous active version is restored; retryable |
 | `FANOUT_SUM_REJECTED` | 422 | SPARQL `SUM` aggregate over rows joined from a cross-DC `SERVICE` fan-out slice; `context.function` is `SUM`, `context.federatedVariables` lists the remote variables and `context.boundary` carries the instant-federation note |
 | `E_ANALYTICS_UNAVAILABLE` | 503 | Externalized consistency detail; inspect `/jobs/{jobId}` |
 | `E_SUPERADMIN_REQUIRED` | 403 | Platform-only operation called by a non-Super-Admin principal |
@@ -2350,6 +2351,32 @@ a `configuration: ...` error on stderr.
 - `DELETE /runtime` — graceful shutdown (`204`; alias of `POST /cluster {"kind":"SHUTDOWN","drain":true}`).
 - `GET /tenants/{tenant}/audit` — hash-chained audit entries for the tenant.
 
+Extension upgrade control (D-N6bc) is optional and configured through
+`NovaServerOptions.extensionUpgrades` (`extensionUpgrades` in the library API):
+`configuredVersion` and `load` are the required callbacks, alongside optional `inUse`,
+`sleep`, integer `retireTimeoutMs` in `[0, 600000]` (default 30000) and integer
+`retirePollMs` in `[1, 60000]` (default 100). The object is validated and frozen before the
+engine opens, so an invalid port object raises `ConfigError('extensionUpgrades...')`
+without creating data files. Slots are the closed set of seven extension families
+(`workbench`, `ai`, `monitor`, `aws`, `gcp`, `mqs`, `virtualization`): the config-source
+wrapper answers `undefined` for any other id, so a host callback cannot create a slot from
+a typo, and refuses an invalid version string with `500 E_INTERNAL`. A server with ports
+advertises `extension-upgrade` in `GET /capabilities` and registers three routes; without
+ports it omits the capability and all three answer `503 E_UPGRADE_UNAVAILABLE`.
+
+| Route | Behavior |
+|---|---|
+| `POST /control/extensions/{slotId}/upgrade` | C-47. Closed body `{version, retireTimeoutMs?}` (version `[A-Za-z0-9][A-Za-z0-9._+-]{0,63}`, timeout integer in `[0, 600000]`); registers the version, awaits `load` and drains the previous lease; returns `{extension}` with `slotId`, `fromVersion?`, `toVersion`, `loaded`, `retired`, `phase` (`completed` or `retiring`), `pendingVersion?` and `reason?` (`already-active` or `E_EXTENSION_RETIRE_TIMEOUT`). Replaying the active version is idempotent (`loaded: false`); a failed load restores the previous active lease and answers `500 E_EXTENSION_LOAD_FAILED` with `context {slotId, version}` |
+| `POST /control/extensions/{slotId}/rollback` | C-48. Swaps the active lease back to the retiring version; returns `{extension}` with `slotId`, `rolledBack`, `fromVersion?`, `toVersion?` and `reason?` (`no-retiring-version` when nothing retires) |
+| `POST /control/extensions/{slotId}/retire` | Finalize a timed-out retirement once `inUse` reports the old version drained; returns `{extension}` with `slotId`, `retired` and `reason?` (`E_REFERENCES_LIVE` or `no-retiring-version`). This completion route is NovaDB-specific because the upstream control surface exposes only C-47 and C-48 |
+
+Unknown or unconfigured slots answer `404 E_NOT_FOUND` with `context.slotId`, unknown query
+keys and malformed bodies answer `400 E_VALIDATION_FAILED`, and concurrent mutations of a
+slot while an upgrade awaits `load` answer `409 E_UPGRADE_IN_PROGRESS` with
+`context.slotId`. Leases, revoked history and events live in memory only (a restart forgets
+them), version discovery and code loading stay in the host `load` port, and `inUse` is
+polled with the injected `sleep` only inside an upgrade call.
+
 ### 9.1 Multi-Raft single-cluster runtime
 
 The cluster profile is delivered by `@agentix-e/novadb-cluster` (`novadb-cluster` CLI for a
@@ -2601,7 +2628,9 @@ fifteen base names (`tables`, `items`, `batch-write`, `range-scan`, `idempotency
 `persistent-wal`, `jobs`, `views`, `transactions`, `read-barrier`, `cluster`, `runtime`,
 `queries`, `manifests`, `tenancy`), `ontology` when `ontology.projection.enabled` is true,
 and the seven extension names `workbench`, `ai`, `monitor`, `aws`, `gcp`, `mqs` and
-`virtualization` when the matching `extensions.*` switch is true.
+`virtualization` when the matching `extensions.*` switch is true. `extension-upgrade` is
+advertised in addition only when `NovaServerOptions.extensionUpgrades` ports are
+configured; it is a server-option capability rather than a configuration-file switch.
 Table creation
 and table policy changes seal a content-addressed table manifest; the query surface evaluates
 the SQL, Cypher, SPARQL (including allowlisted `SERVICE` federation) and runtime `assess`

@@ -117,6 +117,7 @@ import {
   sparqlProtocolOperation,
 } from './sparql-protocol.ts';
 import { createSparqlGraphLoader } from './sparql-loader.ts';
+import { ExtensionUpgradeSurface, type ExtensionUpgradePorts } from './extension-upgrades.ts';
 
 const BASE_CAPABILITIES: readonly string[] = [
   'tables',
@@ -694,6 +695,12 @@ export interface NovaServerOptions {
     readonly readDirs?: readonly string[] | undefined;
     readonly columnar?: boolean | undefined;
   };
+  /**
+   * Host ports that make extension upgrade control real. Without them the
+   * server omits the `extension-upgrade` capability and every
+   * `/control/extensions` route answers `503 E_UPGRADE_UNAVAILABLE`.
+   */
+  readonly extensionUpgrades?: ExtensionUpgradePorts;
 }
 
 /**
@@ -701,6 +708,10 @@ export interface NovaServerOptions {
  * Every success is a five-key envelope; every failure is problem+json.
  */
 export function createNovaServer(config: UserConfig, options: NovaServerOptions = {}): NovaServer {
+  const extensionUpgrades =
+    options.extensionUpgrades === undefined
+      ? null
+      : new ExtensionUpgradeSurface(options.extensionUpgrades);
   const engine = Engine.open({
     dataDir: config.dataDir,
     fsync: config.storage.fsync,
@@ -774,6 +785,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     ...(gcpGateway === null ? [] : ['gcp']),
     ...(mqsGateway === null ? [] : ['mqs']),
     ...(virtualizationGateway === null ? [] : ['virtualization']),
+    ...(extensionUpgrades === null ? [] : ['extension-upgrade']),
   ]);
   const pgServer: PgServer | null = config.pg.enabled
     ? createPgServer({ engine, pg: config.pg, capabilities })
@@ -2415,6 +2427,54 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     return { status: 204, applied: outcome.applied, duplicate: outcome.duplicate };
   });
 
+  const extensionUpgradeOrThrow = (): ExtensionUpgradeSurface => {
+    if (extensionUpgrades === null) {
+      throw new NovaError(
+        'E_UPGRADE_UNAVAILABLE',
+        'extension upgrade control requires extensionUpgrades ports on this server',
+      );
+    }
+    return extensionUpgrades;
+  };
+
+  const extensionOutcomeOrNotFound = <T>(outcome: T | null, slotId: string): T => {
+    if (outcome === null) {
+      throw new NovaError('E_NOT_FOUND', `extension slot ${slotId} is not configured or leased`, {
+        slotId,
+      });
+    }
+    return outcome;
+  };
+
+  router.add('POST', '/control/extensions/:slotId/upgrade', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const slotId = params.slotId!;
+    const outcome = extensionOutcomeOrNotFound(
+      await extensionUpgradeOrThrow().upgrade(slotId, ctx.body),
+      slotId,
+    );
+    return { status: 200, results: { extension: outcome }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/control/extensions/:slotId/rollback', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const slotId = params.slotId!;
+    const outcome = extensionOutcomeOrNotFound(
+      await extensionUpgradeOrThrow().rollback(slotId),
+      slotId,
+    );
+    return { status: 200, results: { extension: outcome }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/control/extensions/:slotId/retire', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const slotId = params.slotId!;
+    const outcome = extensionOutcomeOrNotFound(
+      extensionUpgradeOrThrow().retire(slotId),
+      slotId,
+    );
+    return { status: 200, results: { extension: outcome }, applied: engine.lsn };
+  });
 
   const server = createServer((req, res) => {
     void handle(req, res);

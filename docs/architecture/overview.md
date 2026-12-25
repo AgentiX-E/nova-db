@@ -1875,6 +1875,32 @@ quorum liveness treats a peer named in any injected partition record as unreacha
 other nodes, and the host supplies process restart and rollback mechanics through the
 ports.
 
+Extension upgrade orchestration and control endpoints (D-N6bc). The node package now uses
+the upstream `@agentix-e/db-node@3.2.0` `ExtensionRegistry`, `ExtensionUpgradeOrchestrator`
+and `extensionUpgradesPort` through `packages/node/src/http/extension-upgrades.ts`. Slots
+are the closed set of seven extension families (`workbench`, `ai`, `monitor`, `aws`, `gcp`,
+`mqs`, `virtualization`); the registry's config-source wrapper answers `undefined` outside
+that set, so a host callback cannot create a slot from a typo, and refuses an invalid
+version string with `500 E_INTERNAL`. Host side effects enter through the closed
+`NovaServerOptions.extensionUpgrades` ports (required `configuredVersion` and `load`;
+optional `inUse`, `sleep`, `retireTimeoutMs` in `[0, 600000]` and `retirePollMs` in
+`[1, 60000]`), validated and frozen before the engine opens. The server advertises
+`extension-upgrade` only when ports are configured and offers `POST
+/control/extensions/{slotId}/upgrade` (C-47), `POST /control/extensions/{slotId}/rollback`
+(C-48) and a NovaDB-specific `POST /control/extensions/{slotId}/retire` route that
+finalizes a timed-out retirement, because the upstream HTTP surface exposes no retire
+endpoint while the orchestrator documents `retire(slotId)` as the later completion step.
+Upgrade bodies are a closed `{version, retireTimeoutMs?}` shape; an upgrade registers the
+new version, awaits the host `load` port and polls `inUse` for the old version to drain,
+returning `phase: "retiring"` with `pendingVersion` and `reason:
+"E_EXTENSION_RETIRE_TIMEOUT"` when references outlive the window. A failed load restores
+the previous active lease and answers `500 E_EXTENSION_LOAD_FAILED` with `context {slotId,
+version}`; replaying the active version is idempotent (`loaded: false`, `reason:
+"already-active"`); rollback swaps the active and retiring leases; unknown or unconfigured
+slots answer `404 E_NOT_FOUND`, and concurrent mutations of a slot during an in-flight
+upgrade answer `409 E_UPGRADE_IN_PROGRESS`. A server without ports omits the capability
+and answers `503 E_UPGRADE_UNAVAILABLE` on all three routes.
+
 Persistent shared SERVICE slice cache and adaptive pushdown (D-N6ag). `federation.cache.directory`
 persists every frozen SERVICE slice as a JSON file keyed by `sha256(endpoint + query)`: the write
 goes through a unique temp file with mode `0600` and an atomic rename inside a `0700` directory,

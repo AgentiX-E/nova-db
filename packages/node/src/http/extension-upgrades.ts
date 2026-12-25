@@ -1,0 +1,291 @@
+/**
+ * Extension-upgrade control for a NovaDB single-node server.
+ *
+ * The upstream `ExtensionRegistry` owns a two-version lease per slot and
+ * `ExtensionUpgradeOrchestrator` turns register, load, drain and retire into one
+ * call. What those primitives cannot know is which extension families this
+ * server ships, which version each slot is configured to run, how a version is
+ * loaded and whether old references are still live. Those are the
+ * `ExtensionUpgradePorts` callbacks supplied with the server options, mirroring
+ * the way a cluster node takes its rolling-upgrade probe ports.
+ *
+ * Slot ids are a closed set: the seven extension families the node server can
+ * advertise. The config-source wrapper refuses a slot outside that set, so a
+ * host callback cannot create lease state by answering a version for a typo,
+ * and a request for an unknown or unconfigured slot is answered as absent.
+ */
+import {
+  extensionUpgradesPort,
+  type ExtensionRollbackOutcome,
+  type ExtensionUpgradeOutcome,
+} from '@agentix-e/db-node/control';
+import {
+  ExtensionRegistry,
+  ExtensionUpgradeError,
+  ExtensionUpgradeOrchestrator,
+  type ExtensionRetireResult,
+} from '@agentix-e/db-node/extension';
+import { isPlainObject } from '../envelope.ts';
+import { ConfigError, NovaError } from '../errors.ts';
+
+/** The extension families a NovaDB node server can run, in capability order. */
+export const EXTENSION_SLOT_IDS: readonly string[] = Object.freeze([
+  'workbench',
+  'ai',
+  'monitor',
+  'aws',
+  'gcp',
+  'mqs',
+  'virtualization',
+]);
+
+const PORT_KEYS = new Set([
+  'configuredVersion',
+  'load',
+  'inUse',
+  'sleep',
+  'retireTimeoutMs',
+  'retirePollMs',
+]);
+const BODY_KEYS = new Set(['version', 'retireTimeoutMs']);
+const VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
+const MAX_TIMEOUT_MS = 600_000;
+const MAX_POLL_MS = 60_000;
+
+/**
+ * Host callbacks that make extension-upgrade orchestration real.
+ *
+ * `configuredVersion` names the version a slot is configured to run, or
+ * `undefined` when this deployment does not run the slot; `load` activates one
+ * version. `inUse` reports whether live references to a slot version remain, so
+ * the orchestrator can wait for a retiring version to drain; without it a retire
+ * poll succeeds immediately. `sleep` is injectable for deterministic retire
+ * windows and defaults to a real timer.
+ */
+export interface ExtensionUpgradePorts {
+  readonly configuredVersion: (slotId: string) => string | undefined;
+  readonly load: (slotId: string, version: string) => Promise<void> | void;
+  readonly inUse?: (slotId: string, version: string) => boolean;
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly retireTimeoutMs?: number;
+  readonly retirePollMs?: number;
+}
+
+/** One validated `POST /control/extensions/{slotId}/upgrade` request body. */
+export interface ExtensionUpgradeBody {
+  readonly version: string;
+  readonly retireTimeoutMs?: number;
+}
+
+function expectFunction(
+  record: Record<string, unknown>,
+  key: string,
+): ((...args: never[]) => unknown) | undefined {
+  const value = record[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'function') {
+    throw new ConfigError(`extensionUpgrades.${key}`, 'must be a function');
+  }
+  return value as (...args: never[]) => unknown;
+}
+
+function expectIntegerInRange(value: unknown, path: string, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+    throw new ConfigError(path, `must be an integer in [${min}, ${max}]`);
+  }
+  return value;
+}
+
+/** Validate and freeze the host extension-upgrade ports; `load` and config are mandatory. */
+export function parseExtensionUpgradePorts(value: unknown): ExtensionUpgradePorts {
+  if (!isPlainObject(value)) throw new ConfigError('extensionUpgrades', 'must be an object');
+  for (const key of Object.keys(value)) {
+    if (!PORT_KEYS.has(key)) {
+      throw new ConfigError(`extensionUpgrades.${key}`, 'is not a supported field');
+    }
+  }
+  const configuredVersion = expectFunction(value, 'configuredVersion');
+  if (configuredVersion === undefined) {
+    throw new ConfigError('extensionUpgrades.configuredVersion', 'must be a function');
+  }
+  const load = expectFunction(value, 'load');
+  if (load === undefined) {
+    throw new ConfigError('extensionUpgrades.load', 'must be a function');
+  }
+  const inUse = expectFunction(value, 'inUse');
+  const sleep = expectFunction(value, 'sleep');
+  const retireTimeoutMs = value['retireTimeoutMs'];
+  const retirePollMs = value['retirePollMs'];
+  return Object.freeze({
+    configuredVersion: configuredVersion as ExtensionUpgradePorts['configuredVersion'],
+    load: load as ExtensionUpgradePorts['load'],
+    ...(inUse === undefined
+      ? {}
+      : { inUse: inUse as NonNullable<ExtensionUpgradePorts['inUse']> }),
+    ...(sleep === undefined
+      ? {}
+      : { sleep: sleep as NonNullable<ExtensionUpgradePorts['sleep']> }),
+    ...(retireTimeoutMs === undefined
+      ? {}
+      : {
+          retireTimeoutMs: expectIntegerInRange(
+            retireTimeoutMs,
+            'extensionUpgrades.retireTimeoutMs',
+            0,
+            MAX_TIMEOUT_MS,
+          ),
+        }),
+    ...(retirePollMs === undefined
+      ? {}
+      : {
+          retirePollMs: expectIntegerInRange(
+            retirePollMs,
+            'extensionUpgrades.retirePollMs',
+            1,
+            MAX_POLL_MS,
+          ),
+        }),
+  });
+}
+
+function invalid(detail: string): never {
+  throw new NovaError('E_VALIDATION_FAILED', detail);
+}
+
+/** Validate an upgrade request body against the closed request shape. */
+export function parseExtensionUpgradeBody(body: unknown): ExtensionUpgradeBody {
+  if (!isPlainObject(body)) invalid('request body must be a JSON object');
+  for (const key of Object.keys(body)) {
+    if (!BODY_KEYS.has(key)) invalid(`body.${key} is not a supported field`);
+  }
+  const version = body['version'];
+  if (typeof version !== 'string' || !VERSION_PATTERN.test(version)) {
+    invalid('body.version must match [A-Za-z0-9][A-Za-z0-9._+-]{0,63}');
+  }
+  const retireTimeoutMs = body['retireTimeoutMs'];
+  if (
+    retireTimeoutMs !== undefined &&
+    (typeof retireTimeoutMs !== 'number' ||
+      !Number.isInteger(retireTimeoutMs) ||
+      retireTimeoutMs < 0 ||
+      retireTimeoutMs > MAX_TIMEOUT_MS)
+  ) {
+    invalid(`body.retireTimeoutMs must be an integer in [0, ${MAX_TIMEOUT_MS}]`);
+  }
+  return {
+    version,
+    ...(retireTimeoutMs === undefined ? {} : { retireTimeoutMs: retireTimeoutMs as number }),
+  };
+}
+
+/**
+ * Normalise a refusal raised by the upstream orchestrator: a failed load
+ * becomes the catalogue's `E_EXTENSION_LOAD_FAILED` with the slot and version
+ * it named, anything else is passed through unchanged so an unexpected failure
+ * is never disguised as a load failure.
+ */
+export function translateExtensionUpgradeError(error: unknown): unknown {
+  if (error instanceof ExtensionUpgradeError) {
+    return new NovaError('E_EXTENSION_LOAD_FAILED', error.message, {
+      slotId: error.slotId,
+      version: error.version,
+    });
+  }
+  return error;
+}
+
+/**
+ * One extension-slot lifecycle exposed to the control routes. The surface owns
+ * the upstream registry, orchestrator and control port adapter, validates each
+ * request before the lease moves and serialises mutations per slot so two
+ * concurrent upgrades of the same slot cannot interleave their two-version
+ * leases.
+ */
+export class ExtensionUpgradeSurface {
+  readonly #registry: ExtensionRegistry;
+  readonly #orchestrator: ExtensionUpgradeOrchestrator;
+  readonly #upgrade: NonNullable<ReturnType<typeof extensionUpgradesPort>['upgrade']>;
+  readonly #rollback: NonNullable<ReturnType<typeof extensionUpgradesPort>['rollback']>;
+  readonly #inFlight = new Set<string>();
+
+  constructor(ports: ExtensionUpgradePorts) {
+    const parsed = parseExtensionUpgradePorts(ports);
+    this.#registry = new ExtensionRegistry(
+      {
+        version: (slotId) => {
+          if (!EXTENSION_SLOT_IDS.includes(slotId)) return undefined;
+          const version = parsed.configuredVersion(slotId);
+          if (version === undefined) return undefined;
+          if (typeof version !== 'string' || !VERSION_PATTERN.test(version)) {
+            throw new NovaError(
+              'E_INTERNAL',
+              'extensionUpgrades.configuredVersion must return a version string or undefined',
+              { slotId },
+            );
+          }
+          return version;
+        },
+      },
+      { inUse: (slotId, version) => parsed.inUse?.(slotId, version) ?? false },
+    );
+    this.#orchestrator = new ExtensionUpgradeOrchestrator({
+      registry: this.#registry,
+      load: async (slotId, version) => {
+        await parsed.load(slotId, version);
+      },
+      ...(parsed.retireTimeoutMs === undefined ? {} : { retireTimeoutMs: parsed.retireTimeoutMs }),
+      ...(parsed.retirePollMs === undefined ? {} : { retirePollMs: parsed.retirePollMs }),
+      ...(parsed.sleep === undefined ? {} : { sleep: parsed.sleep }),
+    });
+    const port = extensionUpgradesPort({ registry: this.#registry, orchestrator: this.#orchestrator });
+    this.#upgrade = port.upgrade!;
+    this.#rollback = port.rollback!;
+  }
+
+  #assertIdle(slotId: string): void {
+    if (this.#inFlight.has(slotId)) {
+      throw new NovaError(
+        'E_UPGRADE_IN_PROGRESS',
+        `extension slot ${slotId} already has an upgrade in flight`,
+        { slotId },
+      );
+    }
+  }
+
+  /**
+   * Register, load and drain one slot onto the requested version. Returns
+   * `null` when this server neither configures nor leases the slot.
+   */
+  async upgrade(slotId: string, body: unknown): Promise<ExtensionUpgradeOutcome | null> {
+    const request = parseExtensionUpgradeBody(body);
+    this.#assertIdle(slotId);
+    this.#inFlight.add(slotId);
+    let outcome: ExtensionUpgradeOutcome | null;
+    try {
+      outcome = await this.#upgrade(slotId, request);
+    } catch (error) {
+      this.#inFlight.delete(slotId);
+      throw translateExtensionUpgradeError(error);
+    }
+    this.#inFlight.delete(slotId);
+    return outcome;
+  }
+
+  /** Swap the active lease back to the retiring version, if one exists. */
+  async rollback(slotId: string): Promise<ExtensionRollbackOutcome | null> {
+    this.#assertIdle(slotId);
+    return this.#rollback(slotId);
+  }
+
+  /** Finalize a timed-out retirement once the reference guard reports it drained. */
+  retire(slotId: string): ExtensionRetireResult | null {
+    this.#assertIdle(slotId);
+    if (
+      this.#registry.resolve(slotId) === undefined &&
+      this.#registry.configuredVersion(slotId) === undefined
+    ) {
+      return null;
+    }
+    return this.#orchestrator.retire(slotId);
+  }
+}
