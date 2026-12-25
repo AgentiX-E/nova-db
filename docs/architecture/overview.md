@@ -1707,6 +1707,21 @@ Description (no simple-entailment IRI is defined); `sd:EntailmentRegime` and
 `sd:EntailmentProfile` are `sd:Feature` subclasses, which is why `sd:feature` is used to
 advertise selectable regimes and the OWL 2 RL profile.
 
+Persistent shared SERVICE slice cache and adaptive pushdown (D-N6ag). `federation.cache.directory`
+persists every frozen SERVICE slice as a JSON file keyed by `sha256(endpoint + query)`: the write
+goes through a unique temp file with mode `0600` and an atomic rename inside a `0700` directory,
+and a reloading process rebuilds the same slice, `bodyDigest` and `fetchSnapshotDigest`, so TTL
+hits and `If-None-Match` revalidation work across independent processes or nodes mounting the
+same directory. `maxEntries` prunes the oldest files by mtime; malformed or mismatched entries are
+ignored and overwritten by the next fetch; filesystem errors degrade to process-local memory
+caching without failing the query; with the cache disabled no directory is created or read.
+`federation.pushdown.adaptive: true` enables an EWMA per-endpoint cost model over latency,
+returned rows and error rate. Risk is `min(1, max(avgLatencyMs / timeoutMs, avgRows /
+maxPathNodes, errorRate))` and chunk rows become `max(1, ceil(maxRows * max(0.25, 1 - risk)))`
+while `maxChunks` stays the configured cap; the configured values remain upper bounds and are
+used before the first sample. The cost model only shrinks chunk rows, never the seed cap, and
+requests still fail closed on quota, timeout, malformed payloads and poison row counts.
+
 External graph references (D-N6ac). `FROM <iri>` and `FROM NAMED <iri>` resolve a named graph
 locally first; when the graph is absent and the IRI is `http(s)`, the node dereferences it through
 `RemoteGraphClient` under the `federation` configuration block. The IRI must match an entry of

@@ -73,6 +73,12 @@ export interface ServiceFederationPushdownConfig {
   readonly maxRows: number;
   /** Maximum chunk requests for one SERVICE slice (`maxRows * maxChunks` caps a seed). */
   readonly maxChunks: number;
+  /**
+   * Adapt chunk rows to observed endpoint latency and row-count risk. The
+   * configured `maxRows`/`maxChunks` remain upper bounds; the model may only
+   * shrink the chunk rows, never raise the seed cap. Disabled when omitted.
+   */
+  readonly adaptive?: boolean;
 }
 
 /** Cross-query frozen SERVICE slice cache and conditional revalidation settings. */
@@ -83,6 +89,12 @@ export interface ServiceFederationCacheConfig {
   readonly maxEntries: number;
   /** Replay a cached slice without a network request for this many milliseconds (0 disables). */
   readonly ttlMs: number;
+  /**
+   * Shared cache directory. When set, cache entries are persisted atomically
+   * and shared by every process or node that mounts the same directory. Null
+   * or omitted keeps the cache process-local.
+   */
+  readonly directory?: string | null;
 }
 
 /** Outbound SPARQL SERVICE federation admission and budget configuration. */

@@ -5169,6 +5169,56 @@ document faces over committed ontology records, with an `ontology` startup block
   stays unset by design (simple entailment is the default), `owl-rdf-based` has no separate rule set,
   RIF remains unsupported, and there is no classification cache or cross-node cache sharing.
 
+## D-N6ag corrections (persistent shared SERVICE slice cache and adaptive pushdown cost model)
+
+- **Gap.** The SERVICE slice cache added in D-N6aa lived only in one process; a restart or a second
+  node on the same network repeated every fetch and lost all `If-None-Match` validators. Pushdown
+  chunk rows were also fixed at `federation.pushdown.maxRows`, ignoring observed endpoint latency,
+  response row counts and failure rates.
+- **Implementation.** `packages/node/src/ontology/federation/federation.ts` adds exported
+  `ServiceFederationCostStats` and `adaptivePushdownLimits`, a per-endpoint EWMA accumulator for
+  latency, returned rows and error rate, a `pushdownLimits` getter, and a shared/persistent slice
+  store keyed by `federation.cache.directory`. Persisted entries are written to a unique temp file
+  (mode `0600`, directory `0700`) and atomically renamed to `<sha256(endpoint + query)>.json`; a
+  reloading client validates the cache key, etag, body, `storedAt`, `fetchLsn` and watermark,
+  re-parses the body through `parseRemoteBindings`, recomputes `bodyDigest` and
+  `fetchSnapshotDigest`, and repopulates the in-memory LRU. `maxEntries` prunes the oldest files by
+  mtime; malformed or mismatched files are ignored and overwritten; filesystem errors fall back to
+  process-local caching; a disabled cache neither reads nor creates the directory.
+  `federation.pushdown.adaptive: true` computes `risk = min(1, max(avgLatencyMs / timeoutMs,
+  avgRows / maxPathNodes, errorRate))` and shrinks chunk rows to `max(1, ceil(maxRows *
+  max(0.25, 1 - risk)))`, with `maxChunks` and the configured values kept as upper bounds;
+  `packages/specs/src/core/config.ts` and `packages/node/src/config.ts` expose `adaptive`
+  (boolean, default `false`) and `directory` (non-empty string or null, default null), both frozen
+  in the closed configuration set.
+- **Correctness.** Shared files carry the exact frozen bindings, anchor and TTL timestamp, so a
+  hit cannot invent a new snapshot; a `304` from a persisted entry refreshes `fetchLsn` and
+  `fetchSnapshotDigest` while preserving `bodyDigest`, matching the in-process contract. Conflicts
+  between writers are resolved by atomic rename (last writer wins) and pruning compares mtimes;
+  cache I/O is best effort and never fails a query. Corrupt or foreign files fail closed into a
+  network fetch and are replaced, so a tampered shared directory cannot inject bindings. The cost
+  model only shrinks chunk rows, never raises configured caps, ignores samples before the first
+  fetch, and tracks failures with EWMA weight 0.3.
+- **Tests and gate evidence.** `packages/node/test/service-cache-shared.test.ts` adds 7 tests with
+  real HTTP SPARQL servers and fresh temp directories: cross-client replay and conditional
+  revalidation through a shared directory, pruning to `maxEntries` with 14 malformed persisted-entry
+  variants, unwritable directory fallback, disabled-cache isolation, pure `adaptivePushdownLimits`
+  risk bounds, adaptive client shrink/recovery across slow, failing and fast fetches, and
+  multi-endpoint aggregation. `packages/node/test/config.test.ts` extends the validation matrix.
+  Local `pnpm run verify` exits 0: 1063 real tests (1062 pass, one `psql` skip, zero fail), all 145
+  source files at or above 95 percent in all four dimensions (116 at 100 percent;
+  `ontology/federation/federation.ts` 100/100/100/98.46, `service/federation.ts`
+  100/100/100/100), lint clean across 322 modules and layout gate 11 packages with zero
+  deviations. `pnpm run verify:sparql` still reads 68/68 positive syntax, 41/41 negative syntax,
+  327/327 query evaluation with 4 named unsupported (all RIF), 42/42 positive update syntax,
+  21/21 negative update syntax, 94/94 update evaluation, and per-regime 36/36 `RDFS`, 3/3 `RDF`,
+  1/1 `D`, 26/26 `OWL-Direct`.
+- **Honest remaining.** Shared caching assumes a common filesystem; there is no network cache
+  protocol or invalidation bus between nodes. Concurrent writers may replace the same entry and
+  pruning is mtime based without a cross-process lock. The adaptive model covers pushdown chunk
+  rows only; there is no join-order or endpoint selection cost model, no per-endpoint quota, and
+  no latency percentiles beyond EWMA means.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

@@ -416,8 +416,7 @@ and never carry local watermark, manifest, group or epoch fields. Each fetch has
 `422 FEDERATED_SNAPSHOT_UNANCHORED`. Remote bindings are parsed as SPARQL JSON results into
 IRI and literal terms (blank nodes and unknown term types are rejected with
 `422 BAD_FEDERATED_RESPONSE`); more than `federation.maxPathNodes` bindings (default 64) are
-refused with `422 SPARQL_POISON_GRAPH`. Each endpoint/query slice is cached in-process
-according to `federation.cache` (`enabled` default `true`, `maxEntries` default 128 in
+refused with `422 SPARQL_POISON_GRAPH`. Each endpoint/query slice is cached according to `federation.cache` (`enabled` default `true`, `maxEntries` default 128 in
 `[1, 4096]`, `ttlMs` default 0 in `[0, 600000]`): a hit inside `ttlMs` replays the frozen
 slice without a network request or quota slot, an expired entry is revalidated with an
 `if-none-match` conditional request, and a `304 Not Modified` keeps the cached bindings and
@@ -426,7 +425,13 @@ with `422 BAD_FEDERATED_RESPONSE` (`context.reason: "etag-mismatch"`) and an unc
 fails with `503 FEDERATED_REMOTE_FAILED` (`context.status: 304`), both keeping any cached
 entry intact. Entries beyond `maxEntries` are evicted least-recently-used, failed fetches are
 never cached, and `ServiceFederationClient.cacheStats()` reports
-`{ttlHits, revalidations, fetches, evictions, entries}`. The frozen slice is joined
+`{ttlHits, revalidations, fetches, evictions, entries}`. Setting `federation.cache.directory`
+persists each entry as an atomically renamed JSON file (mode `0600` in a `0700` directory, keyed
+by `sha256(endpoint + query)`) so independent processes or nodes mounting the same directory
+share TTL hits and `If-None-Match` validators; `maxEntries` prunes the oldest files by mtime,
+malformed or mismatched entries are ignored and overwritten on the next fetch, filesystem
+errors fall back to process-local caching without failing the query, and a disabled cache never
+creates or reads the directory. The frozen slice is joined
 deterministically with the local solutions by shared-variable compatibility, so repeated
 identical service patterns share one fetch. A federated response sets `federated: true`, `verdict: "UNVERIFIED"` and
 `anchors[]` entries `{etag, bodyDigest, fetchSnapshotDigest, fetchLsn, localWatermark,
@@ -581,7 +586,11 @@ never pushed, and a clause whose observed variable sets disagree across evaluati
 example inside a `GRAPH ?g` loop) skips pushdown. Seed sets above `federation.pushdown.maxRows`
 tuples (default 64, in `[1, 4096]`) are split into disjoint chunks of at most `maxRows` tuples
 for at most `maxChunks` requests (default 8, in `[1, 64]`), each sent as its own
-quota-checked request; the chunk
+quota-checked request; with `federation.pushdown.adaptive: true` the client tracks an EWMA per
+endpoint of latency, returned rows and error rate, computes `risk = min(1,
+max(avgLatencyMs / timeoutMs, avgRows / maxPathNodes, errorRate))` and shrinks chunk rows to
+`max(1, ceil(maxRows * max(0.25, 1 - risk)))` while `maxChunks` stays the configured cap (the
+configured values are upper bounds and apply before the first sample); the chunk
 responses merge into one frozen slice, all per-chunk snapshot anchors appear in `anchors[]`
 and the merged anchor composes their digests (a different `ETag` per chunk yields a weak
 `W/"chunked-<hex>"` anchor). A set above the `maxRows * maxChunks` cap skips pushdown
@@ -2197,7 +2206,7 @@ through the control plane).
 | Request limits | `limits.maxBodyBytes`, `limits.maxItemBytes`, `limits.maxBatchItems`, `limits.defaultPageSize`, `limits.maxPageSize`, `limits.requestsPerMinute`, `limits.monitorOutOfOrderWindowMs` | startup | `1048576`, `262144`, `1000`, `100`, `1000`, `600`, `0` (out-of-order window `0`–`86400000` ms) |
 | PostgreSQL wire | `pg.enabled`, `pg.host`, `pg.port`, `pg.users`, `pg.hba`, `pg.tls`, `pg.requireTls` | startup | disabled, `127.0.0.1`, `5432`, `[]`, `[]`, `null`, `false` |
 | MQS Kafka wire | `mqs.kafka.enabled`, `mqs.kafka.host`, `mqs.kafka.port`, `mqs.kafka.tenant`, `mqs.kafka.requireSasl`, `mqs.kafka.users`, `mqs.kafka.tls` | startup | disabled, `127.0.0.1`, `9092`, `default`, `false`, `[]`, `null`; `tls` is `null` or `{port=9093, key, cert, ca}`; user `password` is hashed to SHA-256 at parse time; `enabled` requires `extensions.mqs` |
-| SPARQL SERVICE federation | `federation.allow`, `federation.authToken`, `federation.timeoutMs`, `federation.quotaPerMinute`, `federation.maxPathNodes`, `federation.pushdown.maxRows`, `federation.pushdown.maxChunks`, `federation.cache.enabled`, `federation.cache.maxEntries`, `federation.cache.ttlMs` | startup | `[]`, `null`, `600`, `1000`, `64`, `64` (`1`–`4096`), `8` (`1`–`64`), `true`, `128` (`1`–`4096`), `0` (`0`–`600000` ms) |
+| SPARQL SERVICE federation | `federation.allow`, `federation.authToken`, `federation.timeoutMs`, `federation.quotaPerMinute`, `federation.maxPathNodes`, `federation.pushdown.maxRows`, `federation.pushdown.maxChunks`, `federation.pushdown.adaptive`, `federation.cache.enabled`, `federation.cache.maxEntries`, `federation.cache.ttlMs`, `federation.cache.directory` | startup | `[]`, `null`, `600`, `1000`, `64`, `64` (`1`–`4096`), `8` (`1`–`64`), `false`, `true`, `128` (`1`–`4096`), `0` (`0`–`600000` ms), `null` (non-empty path to share the cache across processes on a common volume) |
 
 Secret material is never stored in configuration values: `llm.apiKeyRef` and
 `embedding.apiKeyRef` name an environment variable or secret-store key. The value is

@@ -29,8 +29,8 @@ test('parseUserConfig applies documented defaults', () => {
     timeoutMs: 600,
     quotaPerMinute: 1000,
     maxPathNodes: 64,
-    pushdown: { maxRows: 64, maxChunks: 8 },
-    cache: { enabled: true, maxEntries: 128, ttlMs: 0 },
+    pushdown: { maxRows: 64, maxChunks: 8, adaptive: false },
+    cache: { enabled: true, maxEntries: 128, ttlMs: 0, directory: null },
   });
   assert.ok(Object.isFrozen(config.federation.pushdown));
   assert.ok(Object.isFrozen(config.federation.cache));
@@ -337,8 +337,8 @@ test('parseUserConfig validates and normalizes the federation service block', ()
       timeoutMs: 50,
       quotaPerMinute: 7,
       maxPathNodes: 12,
-      pushdown: { maxRows: 16, maxChunks: 4 },
-      cache: { enabled: false, maxEntries: 32, ttlMs: 250 },
+      pushdown: { maxRows: 16, maxChunks: 4, adaptive: true },
+      cache: { enabled: false, maxEntries: 32, ttlMs: 250, directory: '/tmp/shared-cache' },
     },
   });
   assert.deepEqual(parsed.federation, {
@@ -347,23 +347,44 @@ test('parseUserConfig validates and normalizes the federation service block', ()
     timeoutMs: 50,
     quotaPerMinute: 7,
     maxPathNodes: 12,
-    pushdown: { maxRows: 16, maxChunks: 4 },
-    cache: { enabled: false, maxEntries: 32, ttlMs: 250 },
+    pushdown: { maxRows: 16, maxChunks: 4, adaptive: true },
+    cache: { enabled: false, maxEntries: 32, ttlMs: 250, directory: '/tmp/shared-cache' },
   });
   const defaults = parseUserConfig({ ...base, federation: { allow: [] } });
   assert.equal(defaults.federation.authToken, null);
   assert.equal(defaults.federation.timeoutMs, 600);
-  assert.deepEqual(defaults.federation.pushdown, { maxRows: 64, maxChunks: 8 });
-  assert.deepEqual(defaults.federation.cache, { enabled: true, maxEntries: 128, ttlMs: 0 });
+  assert.deepEqual(defaults.federation.pushdown, { maxRows: 64, maxChunks: 8, adaptive: false });
+  assert.deepEqual(defaults.federation.cache, {
+    enabled: true,
+    maxEntries: 128,
+    ttlMs: 0,
+    directory: null,
+  });
   const partial = parseUserConfig({
     ...base,
     federation: { pushdown: { maxRows: 2 }, cache: { ttlMs: 50 } },
   });
-  assert.deepEqual(partial.federation.pushdown, { maxRows: 2, maxChunks: 8 });
-  assert.deepEqual(partial.federation.cache, { enabled: true, maxEntries: 128, ttlMs: 50 });
+  assert.deepEqual(partial.federation.pushdown, { maxRows: 2, maxChunks: 8, adaptive: false });
+  assert.deepEqual(partial.federation.cache, {
+    enabled: true,
+    maxEntries: 128,
+    ttlMs: 50,
+    directory: null,
+  });
   const empty = parseUserConfig({ ...base, federation: { pushdown: {}, cache: {} } });
-  assert.deepEqual(empty.federation.pushdown, { maxRows: 64, maxChunks: 8 });
-  assert.deepEqual(empty.federation.cache, { enabled: true, maxEntries: 128, ttlMs: 0 });
+  assert.deepEqual(empty.federation.pushdown, { maxRows: 64, maxChunks: 8, adaptive: false });
+  assert.deepEqual(empty.federation.cache, {
+    enabled: true,
+    maxEntries: 128,
+    ttlMs: 0,
+    directory: null,
+  });
+  const nullDirectory = parseUserConfig({
+    ...base,
+    federation: { pushdown: { adaptive: false }, cache: { directory: null } },
+  });
+  assert.equal(nullDirectory.federation.cache.directory, null);
+  assert.equal(nullDirectory.federation.pushdown.adaptive, false);
   const nullToken = parseUserConfig({ ...base, federation: { authToken: null } });
   assert.equal(nullToken.federation.authToken, null);
   assert.ok(Object.isFrozen(nullToken.federation.allow));
@@ -400,6 +421,10 @@ test('parseUserConfig validates and normalizes the federation service block', ()
     [{ cache: { maxEntries: 4097 } }, 'federation.cache.maxEntries: must be in [1, 4096]'],
     [{ cache: { ttlMs: -1 } }, 'federation.cache.ttlMs: must be in [0, 600000]'],
     [{ cache: { ttlMs: 600001 } }, 'federation.cache.ttlMs: must be in [0, 600000]'],
+    [{ pushdown: { adaptive: 'yes' } }, 'federation.pushdown.adaptive: must be a boolean'],
+    [{ cache: { directory: '' } }, 'federation.cache.directory: must be a non-empty string or null'],
+    [{ cache: { directory: '   ' } }, 'federation.cache.directory: must be a non-empty string or null'],
+    [{ cache: { directory: 5 } }, 'federation.cache.directory: must be a non-empty string or null'],
   ];
   for (const [federation, message] of cases) {
     assert.throws(() => parseUserConfig({ ...base, federation }), { message });

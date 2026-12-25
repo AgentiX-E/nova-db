@@ -1,6 +1,16 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import { join } from 'node:path';
 import type {
   QueryWatermark,
   ServiceFederationConfig,
@@ -82,6 +92,49 @@ interface CachedServiceSlice {
   readonly slice: Extract<SparqlRemoteSlice, { readonly ok: true }>;
   readonly etag: string;
   readonly storedAt: number;
+  readonly body: string;
+}
+
+/** Observed per-endpoint cost samples driving adaptive SERVICE pushdown. */
+export interface ServiceFederationCostStats {
+  readonly samples: number;
+  readonly avgLatencyMs: number;
+  readonly avgRows: number;
+  readonly errorRate: number;
+}
+
+interface EndpointCostAccumulator {
+  samples: number;
+  avgLatencyMs: number;
+  avgRows: number;
+  errorRate: number;
+}
+
+const COST_EWMA_WEIGHT = 0.3;
+
+/**
+ * Select pushdown chunk rows for the next request from observed endpoint cost
+ * samples. Risk is the maximum of latency-to-timeout, rows-to-path-node and
+ * error-rate ratios; the configured chunk rows shrink by `1 - risk` down to a
+ * quarter of the configured value. Samples are empty before the first fetch,
+ * in which case the configured limits are returned unchanged.
+ */
+export function adaptivePushdownLimits(
+  configured: SparqlServicePushdownLimits,
+  stats: ServiceFederationCostStats,
+  timeoutMs: number,
+  maxPathNodes: number,
+): SparqlServicePushdownLimits {
+  if (stats.samples === 0) return { maxRows: configured.maxRows, maxChunks: configured.maxChunks };
+  const latencyRisk = stats.avgLatencyMs / Math.max(1, timeoutMs);
+  const rowRisk = stats.avgRows / Math.max(1, maxPathNodes);
+  const risk = Math.min(1, Math.max(latencyRisk, rowRisk, stats.errorRate));
+  const factor = Math.max(0.25, 1 - risk);
+  const maxRows = Math.max(
+    1,
+    Math.min(configured.maxRows, Math.ceil(configured.maxRows * factor)),
+  );
+  return { maxRows, maxChunks: configured.maxChunks };
 }
 
 function sha256Hex(text: string): string {
@@ -216,22 +269,85 @@ export class ServiceFederationClient {
   readonly #config: ServiceFederationConfig;
   readonly #state: FederationOutboundState;
   readonly #cache = new Map<string, CachedServiceSlice>();
+  readonly #cost = new Map<string, EndpointCostAccumulator>();
+  readonly #directory: string | null;
+  readonly #monotonic: () => number;
   #stats = { ttlHits: 0, revalidations: 0, fetches: 0, evictions: 0 };
-  /** Pushdown limits applied to SERVICE seed chunking for this configuration. */
-  readonly pushdownLimits: SparqlServicePushdownLimits;
 
   constructor(
     config: ServiceFederationConfig,
     state = new FederationOutboundState(config.quotaPerMinute),
+    monotonic: () => number = () => performance.now(),
   ) {
     this.#config = config;
     this.#state = state;
-    this.pushdownLimits = config.pushdown;
+    this.#directory = config.cache.directory ?? null;
+    this.#monotonic = monotonic;
+  }
+
+  /**
+   * Pushdown limits applied to SERVICE seed chunking. With adaptive pushdown
+   * enabled the chunk rows shrink when observed latency, row counts or error
+   * rates approach the configured budgets; the configured values are upper
+   * bounds and are returned unchanged before the first sample.
+   */
+  get pushdownLimits(): SparqlServicePushdownLimits {
+    const configured: SparqlServicePushdownLimits = {
+      maxRows: this.#config.pushdown.maxRows,
+      maxChunks: this.#config.pushdown.maxChunks,
+    };
+    if (this.#config.pushdown.adaptive !== true) return configured;
+    return adaptivePushdownLimits(
+      configured,
+      this.#aggregateCost(),
+      this.#config.timeoutMs,
+      this.#config.maxPathNodes,
+    );
   }
 
   /** Snapshot of the cross-query slice cache counters and current entry count. */
   cacheStats(): ServiceFederationCacheStats {
     return { ...this.#stats, entries: this.#cache.size };
+  }
+
+  #observe(endpointKey: string, latencyMs: number, rows: number, failed: boolean): void {
+    const prior = this.#cost.get(endpointKey);
+    if (prior === undefined) {
+      this.#cost.set(endpointKey, {
+        samples: 1,
+        avgLatencyMs: latencyMs,
+        avgRows: rows,
+        errorRate: failed ? 1 : 0,
+      });
+      return;
+    }
+    prior.samples += 1;
+    prior.avgLatencyMs =
+      prior.avgLatencyMs * (1 - COST_EWMA_WEIGHT) + latencyMs * COST_EWMA_WEIGHT;
+    prior.avgRows = prior.avgRows * (1 - COST_EWMA_WEIGHT) + rows * COST_EWMA_WEIGHT;
+    prior.errorRate = prior.errorRate * (1 - COST_EWMA_WEIGHT) + (failed ? 1 : 0) * COST_EWMA_WEIGHT;
+  }
+
+  #aggregateCost(): ServiceFederationCostStats {
+    let samples = 0;
+    let latency = 0;
+    let rows = 0;
+    let errors = 0;
+    for (const entry of this.#cost.values()) {
+      samples += entry.samples;
+      latency += entry.avgLatencyMs * entry.samples;
+      rows += entry.avgRows * entry.samples;
+      errors += entry.errorRate * entry.samples;
+    }
+    if (samples === 0) {
+      return { samples: 0, avgLatencyMs: 0, avgRows: 0, errorRate: 0 };
+    }
+    return {
+      samples,
+      avgLatencyMs: latency / samples,
+      avgRows: rows / samples,
+      errorRate: errors / samples,
+    };
   }
 
   async fetchAll(
@@ -257,14 +373,146 @@ export class ServiceFederationClient {
     this.#cache.set(cacheKey, entry);
   }
 
-  #store(cacheKey: string, entry: CachedServiceSlice): void {
-    if (!this.#config.cache.enabled) return;
+  #remember(cacheKey: string, entry: CachedServiceSlice): void {
     this.#touch(cacheKey, entry);
     while (this.#cache.size > this.#config.cache.maxEntries) {
       const oldest = this.#cache.keys().next().value!;
       this.#cache.delete(oldest);
       this.#stats.evictions += 1;
     }
+  }
+
+  #cacheFile(cacheKey: string): string {
+    return join(this.#directory!, `${sha256Hex(cacheKey)}.json`);
+  }
+
+  #readPersisted(cacheKey: string, endpointKey: string): CachedServiceSlice | undefined {
+    if (this.#directory === null) return undefined;
+    let raw: string;
+    try {
+      raw = readFileSync(this.#cacheFile(cacheKey), 'utf8');
+    } catch {
+      return undefined;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw) as unknown;
+    } catch {
+      return undefined;
+    }
+    if (
+      !isPlainObject(parsed) ||
+      parsed.cacheKey !== cacheKey ||
+      typeof parsed.etag !== 'string' ||
+      typeof parsed.body !== 'string' ||
+      typeof parsed.storedAt !== 'number' ||
+      !Number.isFinite(parsed.storedAt) ||
+      typeof parsed.fetchLsn !== 'number' ||
+      !Number.isInteger(parsed.fetchLsn)
+    ) {
+      return undefined;
+    }
+    const watermark = parsed.localWatermark;
+    if (
+      !isPlainObject(watermark) ||
+      typeof watermark.groupId !== 'string' ||
+      typeof watermark.lsn !== 'number' ||
+      typeof watermark.publishedWatermark !== 'number'
+    ) {
+      return undefined;
+    }
+    let payload: unknown;
+    try {
+      payload = JSON.parse(parsed.body) as unknown;
+    } catch {
+      return undefined;
+    }
+    const parsedBindings = parseRemoteBindings(payload);
+    if (!parsedBindings.ok) return undefined;
+    const bodyDigest = `sha256:${sha256Hex(parsed.body)}`;
+    const localWatermark: QueryWatermark = {
+      groupId: watermark.groupId,
+      lsn: watermark.lsn,
+      publishedWatermark: watermark.publishedWatermark,
+    };
+    const fetchSnapshotDigest = `sha256:${sha256Hex(
+      JSON.stringify({
+        iri: endpointKey,
+        etag: parsed.etag,
+        bodyDigest,
+        fetchLsn: parsed.fetchLsn,
+        localWatermark,
+      }),
+    )}`;
+    const slice: Extract<SparqlRemoteSlice, { readonly ok: true }> = {
+      ok: true,
+      bindings: parsedBindings.bindings,
+      anchor: {
+        etag: parsed.etag,
+        bodyDigest,
+        fetchSnapshotDigest,
+        fetchLsn: parsed.fetchLsn,
+        localWatermark,
+        federated: true,
+        remoteKnowsLocalWatermark: false,
+      },
+    };
+    return { slice, etag: parsed.etag, storedAt: parsed.storedAt, body: parsed.body };
+  }
+
+  #writePersisted(cacheKey: string, entry: CachedServiceSlice): void {
+    if (this.#directory === null) return;
+    const file = this.#cacheFile(cacheKey);
+    const payload = JSON.stringify({
+      cacheKey,
+      etag: entry.etag,
+      storedAt: entry.storedAt,
+      body: entry.body,
+      fetchLsn: entry.slice.anchor.fetchLsn,
+      localWatermark: entry.slice.anchor.localWatermark,
+    });
+    try {
+      mkdirSync(this.#directory!, { recursive: true, mode: 0o700 });
+      const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+      writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600 });
+      renameSync(tmp, file);
+      this.#prunePersisted();
+    } catch {
+      // Shared caching is best effort; a filesystem error must not fail a query.
+    }
+  }
+
+  #prunePersisted(): void {
+    const names = readdirSync(this.#directory!).filter((name) => name.endsWith('.json'));
+    const excess = names.length - this.#config.cache.maxEntries;
+    if (excess <= 0) return;
+    const aged = names
+      .map((name) => {
+        const path = join(this.#directory!, name);
+        return { path, mtime: statSync(path).mtimeMs };
+      })
+      .sort((left, right) => left.mtime - right.mtime);
+    for (let index = 0; index < excess; index += 1) {
+      unlinkSync(aged[index]!.path);
+    }
+  }
+
+  #lookup(cacheKey: string, endpointKey: string): CachedServiceSlice | undefined {
+    const memory = this.#cache.get(cacheKey);
+    if (memory !== undefined) {
+      this.#touch(cacheKey, memory);
+      return memory;
+    }
+    const persisted = this.#readPersisted(cacheKey, endpointKey);
+    if (persisted === undefined) return undefined;
+    this.#remember(cacheKey, persisted);
+    return persisted;
+  }
+
+  #store(cacheKey: string, entry: CachedServiceSlice): void {
+    if (!this.#config.cache.enabled) return;
+    this.#remember(cacheKey, entry);
+    this.#writePersisted(cacheKey, entry);
   }
 
   async #fetchOne(
@@ -288,7 +536,7 @@ export class ServiceFederationClient {
       );
     }
     const cacheKey = `${endpointKey}\u0000${request.query}`;
-    const cached = this.#config.cache.enabled ? this.#cache.get(cacheKey) : undefined;
+    const cached = this.#config.cache.enabled ? this.#lookup(cacheKey, endpointKey) : undefined;
     const now = Date.now();
     if (
       cached !== undefined &&
@@ -296,7 +544,6 @@ export class ServiceFederationClient {
       now - cached.storedAt < this.#config.cache.ttlMs
     ) {
       this.#stats.ttlHits += 1;
-      this.#touch(cacheKey, cached);
       return cached.slice;
     }
     const retryAfterSeconds = this.#state.reserve(now);
@@ -311,6 +558,9 @@ export class ServiceFederationClient {
     const ifNoneMatch = cached === undefined ? null : cached.etag;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.#config.timeoutMs);
+    const startedAt = this.#monotonic();
+    let observedRows = 0;
+    let observedFailed = true;
     try {
       const response = await postSparqlQuery(
         new URL(endpointKey),
@@ -352,7 +602,14 @@ export class ServiceFederationClient {
           },
         };
         this.#stats.revalidations += 1;
-        this.#store(cacheKey, { slice, etag: cached.etag, storedAt: Date.now() });
+        observedRows = cached.slice.bindings.length;
+        observedFailed = false;
+        this.#store(cacheKey, {
+          slice,
+          etag: cached.etag,
+          storedAt: Date.now(),
+          body: cached.body,
+        });
         return slice;
       }
       if (response.status === 401) {
@@ -420,7 +677,14 @@ export class ServiceFederationClient {
           remoteKnowsLocalWatermark: false,
         },
       };
-      this.#store(cacheKey, { slice, etag: response.etag, storedAt: Date.now() });
+      observedRows = bindings.length;
+      observedFailed = false;
+      this.#store(cacheKey, {
+        slice,
+        etag: response.etag,
+        storedAt: Date.now(),
+        body: response.body,
+      });
       return slice;
     } catch (error) {
       if (controller.signal.aborted) {
@@ -437,6 +701,12 @@ export class ServiceFederationClient {
       );
     } finally {
       clearTimeout(timer);
+      this.#observe(
+        endpointKey,
+        Math.max(0, this.#monotonic() - startedAt),
+        observedRows,
+        observedFailed,
+      );
     }
   }
 }

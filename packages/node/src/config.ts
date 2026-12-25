@@ -173,8 +173,8 @@ const FEDERATION_KEYS = new Set([
   'pushdown',
   'cache',
 ]);
-const FEDERATION_PUSHDOWN_KEYS = new Set(['maxRows', 'maxChunks']);
-const FEDERATION_CACHE_KEYS = new Set(['enabled', 'maxEntries', 'ttlMs']);
+const FEDERATION_PUSHDOWN_KEYS = new Set(['maxRows', 'maxChunks', 'adaptive']);
+const FEDERATION_CACHE_KEYS = new Set(['enabled', 'maxEntries', 'ttlMs', 'directory']);
 const DEFAULT_FEDERATION_TIMEOUT_MS = 600;
 const DEFAULT_FEDERATION_QUOTA_PER_MINUTE = 1000;
 const DEFAULT_FEDERATION_MAX_PATH_NODES = 64;
@@ -590,6 +590,7 @@ function parseFederationPushdown(value: unknown): ServiceFederationPushdownConfi
     return Object.freeze({
       maxRows: DEFAULT_FEDERATION_PUSHDOWN_MAX_ROWS,
       maxChunks: DEFAULT_FEDERATION_PUSHDOWN_MAX_CHUNKS,
+      adaptive: false,
     });
   }
   const raw = expectObject(value, 'federation.pushdown', FEDERATION_PUSHDOWN_KEYS);
@@ -601,7 +602,14 @@ function parseFederationPushdown(value: unknown): ServiceFederationPushdownConfi
     raw.maxChunks === undefined
       ? DEFAULT_FEDERATION_PUSHDOWN_MAX_CHUNKS
       : expectInteger(raw.maxChunks, 'federation.pushdown.maxChunks', 1, 64);
-  return Object.freeze({ maxRows, maxChunks });
+  let adaptive = false;
+  if (raw.adaptive !== undefined) {
+    if (typeof raw.adaptive !== 'boolean') {
+      throw new ConfigError('federation.pushdown.adaptive', 'must be a boolean');
+    }
+    adaptive = raw.adaptive;
+  }
+  return Object.freeze({ maxRows, maxChunks, adaptive });
 }
 
 function parseFederationCache(value: unknown): ServiceFederationCacheConfig {
@@ -610,6 +618,7 @@ function parseFederationCache(value: unknown): ServiceFederationCacheConfig {
       enabled: true,
       maxEntries: DEFAULT_FEDERATION_CACHE_MAX_ENTRIES,
       ttlMs: DEFAULT_FEDERATION_CACHE_TTL_MS,
+      directory: null,
     });
   }
   const raw = expectObject(value, 'federation.cache', FEDERATION_CACHE_KEYS);
@@ -628,7 +637,14 @@ function parseFederationCache(value: unknown): ServiceFederationCacheConfig {
     raw.ttlMs === undefined
       ? DEFAULT_FEDERATION_CACHE_TTL_MS
       : expectInteger(raw.ttlMs, 'federation.cache.ttlMs', 0, 600_000);
-  return Object.freeze({ enabled, maxEntries, ttlMs });
+  let directory: string | null = null;
+  if (raw.directory !== undefined && raw.directory !== null) {
+    if (typeof raw.directory !== 'string' || raw.directory.trim().length === 0 || raw.directory.includes('\u0000')) {
+      throw new ConfigError('federation.cache.directory', 'must be a non-empty string or null');
+    }
+    directory = raw.directory;
+  }
+  return Object.freeze({ enabled, maxEntries, ttlMs, directory });
 }
 
 function parseFederation(value: unknown): ServiceFederationConfig {
