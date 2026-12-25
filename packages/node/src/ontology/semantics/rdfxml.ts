@@ -547,3 +547,503 @@ export function parseRdfXml(content: string, baseIri: string | null = null): Rdf
   }
   return normalizeTriples(relabelAnonymous(sink));
 }
+
+type StreamFrame = RdfRootFrame | NodeFrame | ResourceFrame | PropertyFrame;
+
+interface RdfRootFrame {
+  readonly kind: 'rdfRoot';
+  readonly name: string;
+  readonly namespaces: ReadonlyMap<string, string>;
+  readonly ctx: XmlContext;
+}
+
+interface NodeFrame {
+  readonly kind: 'node';
+  readonly name: string;
+  readonly namespaces: ReadonlyMap<string, string>;
+  readonly ctx: XmlContext;
+  readonly subject: RdfSubject;
+}
+
+interface ResourceFrame {
+  readonly kind: 'resource';
+  readonly name: string;
+  readonly namespaces: ReadonlyMap<string, string>;
+  readonly ctx: XmlContext;
+  readonly subject: RdfSubject;
+}
+
+interface PropertyFrame {
+  readonly kind: 'property';
+  readonly name: string;
+  readonly namespaces: ReadonlyMap<string, string>;
+  readonly ctx: XmlContext;
+  readonly subject: RdfSubject;
+  readonly predicate: string;
+  readonly mode: 'resource' | 'emptyNode' | 'typed' | 'collection' | 'default';
+  readonly resource: string | undefined;
+  readonly nodeId: string | undefined;
+  readonly datatype: string | undefined;
+  text: string;
+  textNonSpace: boolean;
+  hasElement: boolean;
+  nestedSubject: RdfSubject | null;
+  collectionHead: RdfBnode | null;
+  collectionPrevious: RdfBnode | null;
+}
+
+function tagEnd(text: string): number {
+  let quote: string | null = null;
+  for (let index = 1; index < text.length; index += 1) {
+    const char = text[index]!;
+    if (quote !== null) {
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === '"' || char === "'") quote = char;
+    else if (char === '>') return index;
+  }
+  return -1;
+}
+
+/**
+ * Incremental RDF/XML parser for streaming multipart leaf parts. The XML
+ * tokenizer consumes complete markup tokens as chunks arrive and the semantic
+ * state machine emits triples when each element closes, so malformed markup,
+ * entities, namespaces and RDF/XML attribute errors are reported as soon as
+ * the offending token arrives instead of buffering the whole document.
+ * Character data within one text node between markup tokens is held until the
+ * next markup token so entity references and literal values stay exact.
+ */
+export class RdfXmlStreamParser {
+  readonly #sink: RdfXmlSink = {
+    triples: [],
+    anonymous: [],
+    explicitLabels: new Set(),
+    anonymousCounter: 0,
+  };
+  readonly #base: string | null;
+  readonly #stack: StreamFrame[] = [];
+  #pending = '';
+  #afterRoot = false;
+
+  constructor(baseIri: string | null = null) {
+    this.#base = baseIri;
+  }
+
+  push(text: string): void {
+    if (text.length === 0) return;
+    this.#pending += text;
+    this.#drain(false);
+  }
+
+  finish(): RdfTriple[] {
+    this.#drain(true);
+    return normalizeTriples(relabelAnonymous(this.#sink));
+  }
+
+  #fail(expected: string): never {
+    parseFailure({ text: this.#pending, pos: 0 }, expected);
+  }
+
+  #state(): XmlState {
+    return { text: this.#pending, pos: 0 };
+  }
+
+  #drain(final: boolean): void {
+    for (;;) {
+      const open = this.#pending.indexOf('<');
+      if (open < 0) {
+        if (!final) return;
+        this.#finishTextOnly(this.#pending);
+        this.#pending = '';
+        return;
+      }
+      if (open > 0) {
+        const raw = this.#pending.slice(0, open);
+        this.#pending = this.#pending.slice(open);
+        this.#consumeText(raw);
+        continue;
+      }
+      if (this.#pending.startsWith('<!--')) {
+        const end = this.#pending.indexOf('-->', 4);
+        if (end < 0) {
+          if (final) this.#fail('closing comment delimiter');
+          return;
+        }
+        this.#pending = this.#pending.slice(end + 3);
+        continue;
+      }
+      if (this.#pending.startsWith('<?')) {
+        const end = this.#pending.indexOf('?>', 2);
+        if (end < 0) {
+          if (final) this.#fail('closing processing instruction');
+          return;
+        }
+        this.#pending = this.#pending.slice(end + 2);
+        continue;
+      }
+      if (this.#afterRoot) {
+        if (!final && (this.#pending === '<' || this.#pending === '<!' || this.#pending === '<!-')) return;
+        this.#fail('end of document');
+      }
+      if (this.#stack.length === 0) {
+        const cdata = this.#pending.startsWith('<![CDATA[');
+        if (this.#pending.startsWith('</') || cdata) this.#fail('XML name');
+        const end = tagEnd(this.#pending);
+        if (end < 0) {
+          if (final) this.#parseStartToken(this.#pending);
+          return;
+        }
+        const token = this.#pending.slice(0, end + 1);
+        this.#pending = this.#pending.slice(end + 1);
+        this.#startTag(token);
+        continue;
+      }
+      if (this.#pending.startsWith('<![CDATA[')) {
+        const end = this.#pending.indexOf(']]>', 9);
+        if (end < 0) {
+          if (final) this.#fail('closing CDATA delimiter');
+          return;
+        }
+        const value = this.#pending.slice(9, end);
+        this.#pending = this.#pending.slice(end + 3);
+        this.#handleText(value);
+        continue;
+      }
+      if (this.#pending.startsWith('</')) {
+        const end = this.#pending.indexOf('>', 2);
+        if (end < 0) {
+          if (final) this.#closeToken(this.#pending);
+          return;
+        }
+        const token = this.#pending.slice(0, end + 1);
+        this.#pending = this.#pending.slice(end + 1);
+        this.#closeToken(token);
+        continue;
+      }
+      const end = tagEnd(this.#pending);
+      if (end < 0) {
+        if (final) this.#parseStartToken(this.#pending);
+        return;
+      }
+      const token = this.#pending.slice(0, end + 1);
+      this.#pending = this.#pending.slice(end + 1);
+      this.#startTag(token);
+    }
+  }
+
+  #finishTextOnly(raw: string): void {
+    if (this.#stack.length > 0) {
+      decodeEntities(raw, this.#state());
+      this.#fail(`closing tag for ${this.#stack[this.#stack.length - 1]!.name}`);
+    }
+    if (this.#afterRoot) {
+      if (raw.trim().length > 0) this.#fail('end of document');
+      return;
+    }
+    this.#fail('root element');
+  }
+
+  #consumeText(raw: string): void {
+    if (this.#stack.length > 0) {
+      this.#handleText(decodeEntities(raw, this.#state()));
+      return;
+    }
+    if (raw.trim().length === 0) return;
+    this.#fail(this.#afterRoot ? 'end of document' : 'root element');
+  }
+
+  #handleText(value: string): void {
+    const frame = this.#stack[this.#stack.length - 1]!;
+    if (frame.kind === 'rdfRoot') {
+      if (value.trim().length > 0) this.#fail('node element');
+      return;
+    }
+    if (frame.kind === 'node' || frame.kind === 'resource') {
+      if (value.trim().length > 0) this.#fail('property element');
+      return;
+    }
+    const nonspace = value.trim().length > 0;
+    if (frame.mode === 'typed') {
+      frame.text += value;
+      return;
+    }
+    if (frame.mode === 'collection') {
+      if (nonspace) this.#fail('node element');
+      return;
+    }
+    if (frame.mode === 'resource' || frame.mode === 'emptyNode') {
+      if (nonspace) this.#fail('empty resource property element');
+      return;
+    }
+    if (frame.hasElement) {
+      if (nonspace) this.#fail('single nested node element');
+      return;
+    }
+    if (nonspace) frame.textNonSpace = true;
+    frame.text += value;
+  }
+
+  #parseComplex(token: string): { readonly name: string; readonly element: XmlElement; readonly selfClosing: boolean; readonly namespaces: Map<string, string> } {
+    const state: XmlState = { text: token, pos: 1 };
+    const name = readName(state);
+    const { attributes, selfClosing } = parseAttributes(state);
+    const parentNamespaces =
+      this.#stack.length === 0
+        ? initialNamespaces()
+        : this.#stack[this.#stack.length - 1]!.namespaces;
+    const namespaces = withNamespaces(parentNamespaces, attributes);
+    const element: XmlElement = {
+      kind: 'element',
+      name,
+      attributes,
+      children: [],
+      namespaces,
+    };
+    return { name, element, selfClosing, namespaces };
+  }
+
+  #parseStartToken(token: string): void {
+    const state: XmlState = { text: token, pos: 1 };
+    readName(state);
+    parseAttributes(state);
+  }
+
+  #startTag(token: string): void {
+    const { element, selfClosing } = this.#parseComplex(token);
+    const state = this.#state();
+    const parent = this.#stack[this.#stack.length - 1];
+    let frame: StreamFrame;
+    if (parent === undefined) {
+      const iri = elementIri(element, state);
+      if (iri === `${RDF_NS}RDF`) {
+        const attributes = classifyAttributes(element, state);
+        const scope = scopeOf(attributes, this.#base, null, state, []);
+        frame = {
+          kind: 'rdfRoot',
+          name: element.name,
+          namespaces: element.namespaces,
+          ctx: { base: scope.base, lang: scope.lang, sink: this.#sink },
+        };
+      } else {
+        frame = this.#openNode(element, { base: this.#base, lang: null, sink: this.#sink }, state);
+      }
+    } else {
+      frame = this.#openChild(parent, element, state);
+    }
+    this.#stack.push(frame);
+    if (selfClosing) this.#closeTop(state);
+  }
+
+  #openChild(parent: StreamFrame, element: XmlElement, state: XmlState): StreamFrame {
+    if (parent.kind === 'rdfRoot') {
+      return this.#openNode(element, parent.ctx, state);
+    }
+    if (parent.kind === 'node' || parent.kind === 'resource') {
+      return this.#openProperty(element, parent.subject, parent.ctx, state);
+    }
+    if (parent.mode === 'collection') {
+      const cell = freshBnode(this.#sink);
+      if (parent.collectionHead === null) parent.collectionHead = cell;
+      if (parent.collectionPrevious !== null) {
+        this.#sink.triples.push({
+          subject: parent.collectionPrevious,
+          predicate: RDF_REST,
+          object: cell,
+        });
+      }
+      parent.collectionPrevious = cell;
+      parent.hasElement = true;
+      const node = this.#openNode(element, parent.ctx, state);
+      this.#sink.triples.push({
+        subject: cell,
+        predicate: RDF_FIRST,
+        object: node.subject,
+      });
+      return node;
+    }
+    if (parent.mode === 'typed') parseFailure(state, 'typed literal text');
+    if (parent.mode === 'resource' || parent.mode === 'emptyNode') {
+      parseFailure(state, 'resource property element without child elements');
+    }
+    if (parent.hasElement || parent.textNonSpace) {
+      parseFailure(state, 'single nested node element');
+    }
+    const node = this.#openNode(element, parent.ctx, state);
+    parent.hasElement = true;
+    parent.nestedSubject = node.subject;
+    return node;
+  }
+
+  #openNode(element: XmlElement, ctx: XmlContext, state: XmlState): NodeFrame {
+    const attributes = classifyAttributes(element, state);
+    const scope = scopeOf(attributes, ctx.base, ctx.lang, state, ['about', 'ID', 'nodeID']);
+    const about = rdfAttributeOf(attributes, 'about');
+    const id = rdfAttributeOf(attributes, 'ID');
+    const nodeId = rdfAttributeOf(attributes, 'nodeID');
+    if (Number(about !== undefined) + Number(id !== undefined) + Number(nodeId !== undefined) > 1) {
+      parseFailure(state, 'single node subject attribute');
+    }
+    let subject: RdfSubject;
+    if (about !== undefined) subject = { kind: 'iri', iri: resolveXmlIri(about, scope.base, state) };
+    else if (id !== undefined) subject = { kind: 'iri', iri: resolveXmlIri(`#${id}`, scope.base, state) };
+    else if (nodeId !== undefined) subject = labelledBnode(nodeId, this.#sink, state);
+    else subject = freshBnode(this.#sink);
+    const iri = elementIri(element, state);
+    if (iri !== `${RDF_NS}Description`) {
+      this.#sink.triples.push({ subject, predicate: RDF_TYPE_IRI, object: { kind: 'iri', iri } });
+    }
+    for (const attribute of attributes) {
+      if (attribute.kind !== 'property') continue;
+      this.#sink.triples.push({
+        subject,
+        predicate: attribute.iri,
+        object: literalTerm(attribute.value, scope.lang),
+      });
+    }
+    return {
+      kind: 'node',
+      name: element.name,
+      namespaces: element.namespaces,
+      ctx: { base: scope.base, lang: scope.lang, sink: this.#sink },
+      subject,
+    };
+  }
+
+  #openProperty(
+    element: XmlElement,
+    subject: RdfSubject,
+    ctx: XmlContext,
+    state: XmlState,
+  ): StreamFrame {
+    const attributes = classifyAttributes(element, state);
+    const scope = scopeOf(attributes, ctx.base, ctx.lang, state, [
+      'resource',
+      'nodeID',
+      'datatype',
+      'parseType',
+    ]);
+    if (attributes.some((attribute) => attribute.kind === 'property')) {
+      parseFailure(state, 'supported property element attributes');
+    }
+    const resource = rdfAttributeOf(attributes, 'resource');
+    const nodeId = rdfAttributeOf(attributes, 'nodeID');
+    const datatype = rdfAttributeOf(attributes, 'datatype');
+    const parseType = rdfAttributeOf(attributes, 'parseType');
+    const predicate = elementIri(element, state);
+    const childCtx: XmlContext = { base: scope.base, lang: scope.lang, sink: this.#sink };
+    if (parseType !== undefined) {
+      if (resource !== undefined || nodeId !== undefined || datatype !== undefined) {
+        parseFailure(state, 'exclusive rdf:parseType');
+      }
+      if (parseType === 'Literal') {
+        throw new NovaError('E_SEMANTIC_UNSUPPORTED', 'rdf:parseType="Literal" is not supported', {
+          feature: 'RDF_XML_LITERAL',
+        });
+      }
+      if (parseType === 'Resource') {
+        const object = freshBnode(this.#sink);
+        this.#sink.triples.push({ subject, predicate, object });
+        return {
+          kind: 'resource',
+          name: element.name,
+          namespaces: element.namespaces,
+          ctx: childCtx,
+          subject: object,
+        };
+      }
+      if (parseType === 'Collection') {
+        return {
+          kind: 'property',
+          name: element.name,
+          namespaces: element.namespaces,
+          ctx: childCtx,
+          subject,
+          predicate,
+          mode: 'collection',
+          resource: undefined,
+          nodeId: undefined,
+          datatype: undefined,
+          text: '',
+          textNonSpace: false,
+          hasElement: false,
+          nestedSubject: null,
+          collectionHead: null,
+          collectionPrevious: null,
+        };
+      }
+      parseFailure(state, 'supported rdf:parseType value');
+    }
+    let mode: PropertyFrame['mode'];
+    if (resource !== undefined) mode = 'resource';
+    else if (nodeId !== undefined) mode = 'emptyNode';
+    else if (datatype !== undefined) mode = 'typed';
+    else mode = 'default';
+    return {
+      kind: 'property',
+      name: element.name,
+      namespaces: element.namespaces,
+      ctx: childCtx,
+      subject,
+      predicate,
+      mode,
+      resource,
+      nodeId,
+      datatype,
+      text: '',
+      textNonSpace: false,
+      hasElement: false,
+      nestedSubject: null,
+      collectionHead: null,
+      collectionPrevious: null,
+    };
+  }
+
+  #closeToken(token: string): void {
+    const state: XmlState = { text: token, pos: 2 };
+    const name = readName(state);
+    skipWhitespace(state);
+    const frame = this.#stack[this.#stack.length - 1]!;
+    if (name !== frame.name) parseFailure(state, `closing tag for ${frame.name}`);
+    if (state.text[state.pos] !== '>') parseFailure(state, 'closing tag end');
+    this.#closeTop(this.#state());
+  }
+
+  #closeTop(state: XmlState): void {
+    const frame = this.#stack.pop()!;
+    if (frame.kind !== 'property') {
+      if (this.#stack.length === 0) this.#afterRoot = true;
+      return;
+    }
+    let object: RdfTerm;
+    if (frame.mode === 'resource') {
+      object = { kind: 'iri', iri: resolveXmlIri(frame.resource as string, frame.ctx.base, state) };
+    } else if (frame.mode === 'emptyNode') {
+      object = labelledBnode(frame.nodeId as string, this.#sink, state);
+    } else if (frame.mode === 'typed') {
+      object = {
+        kind: 'literal',
+        value: frame.text,
+        datatype: resolveXmlIri(frame.datatype as string, frame.ctx.base, state),
+        language: null,
+      };
+    } else if (frame.mode === 'collection') {
+      if (frame.collectionHead === null) {
+        object = { kind: 'iri', iri: RDF_NIL };
+      } else {
+        this.#sink.triples.push({
+          subject: frame.collectionPrevious as RdfBnode,
+          predicate: RDF_REST,
+          object: { kind: 'iri', iri: RDF_NIL },
+        });
+        object = frame.collectionHead;
+      }
+    } else if (frame.hasElement) {
+      object = frame.nestedSubject as RdfSubject;
+    } else {
+      object = literalTerm(frame.text, frame.ctx.lang);
+    }
+    this.#sink.triples.push({ subject: frame.subject, predicate: frame.predicate, object });
+  }
+}

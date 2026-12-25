@@ -1913,9 +1913,12 @@ are `400`), and `Content-Transfer-Encoding` selects identity (`7bit`/`8bit`/`bin
 padded `base64` or `quoted-printable` with soft line breaks (unsupported encodings are `415`,
 malformed encodings are `400`). Each leaf part body is decoded incrementally through
 its transfer encoding, charset and RDF parser (incremental `TurtleStreamParser`,
-`TrigStreamParser`, `NTriplesStreamParser` and `NQuadsStreamParser` in `ontology/semantics`;
-RDF/XML leaf bodies buffer until the part boundary), so malformed body content fails as soon as
-the offending bytes arrive before the part or request completes (D-N6as); nested multipart
+`TrigStreamParser`, `NTriplesStreamParser`, `NQuadsStreamParser` and `RdfXmlStreamParser` in
+`ontology/semantics`; the RDF/XML tokenizer holds character data inside one text node until the
+next markup token so entities and literals stay exact while still reporting malformed markup,
+entities, namespaces and RDF/XML constructs as soon as the offending token arrives), so malformed
+body content fails as soon as
+the offending bytes arrive before the part or request completes (D-N6as, D-N6au); nested multipart
 containers stream recursively through per-container frames with their own boundary state,
 inherited target graph and base, transfer decoding and depth cap, so nested leaves also fail as
 soon as they arrive, and only final ordering and blank-node separation wait for `finish`

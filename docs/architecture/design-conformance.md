@@ -5853,8 +5853,9 @@ document faces over committed ontology records, with an `ontology` startup block
   `RDFS`, 1/1 `D`, 26/26 `OWL-Direct`).
 - **Honest remaining.** Nested multipart container part bodies were buffered until `finish`
   and resolved by the buffered collector (their leaves did not stream; addressed by D-N6at
-  below); RDF/XML leaf bodies are buffered until the part boundary because XML well-formedness needs the complete
-  document (their transfer encoding and charset are still validated incrementally). `start-info`
+  below); RDF/XML leaf bodies were buffered until the part boundary because XML well-formedness
+  needs the complete document (their transfer encoding and charset were still validated
+  incrementally; addressed by D-N6au below). `start-info`
   is validated as a media type with nested parameters but not otherwise acted on (no
   `start-info`-selected root interpretation). The W3C suite has no multipart streaming cases, so
   this surface is proven by the local equivalence matrix rather than an external manifest.
@@ -5909,15 +5910,82 @@ document faces over committed ontology records, with an `ontology` startup block
   syntax, 327/327 query evaluation with 4 named unsupported RIF, 42/42 positive update
   syntax, 21/21 negative update syntax, 94/94 update evaluation; regimes 3/3 `RDF`, 36/36
   `RDFS`, 1/1 `D`, 26/26 `OWL-Direct`).
-- **Honest remaining.** RDF/XML leaf bodies are still buffered until the part boundary
+- **Honest remaining.** RDF/XML leaf bodies were still buffered until the part boundary
   because XML well-formedness needs the complete document (their transfer encoding and
-  charset are still validated incrementally). Raw non-ASCII header bytes are decoded as
-  UTF-8 rather than RFC 2047. `start-info` is validated as a media type with nested
+  charset were still validated incrementally; addressed by D-N6au below). Raw non-ASCII
+  header bytes are decoded as UTF-8 rather than RFC 2047. `start-info` is validated as a media type with nested
   parameters but not otherwise acted on. The W3C suite has no multipart streaming cases, so
   this surface is proven by the local equivalence matrix rather than an external manifest.
   `owl-rdf-based` independent rule sets and classification cache, RIF, cross-volume cache
   protocol and cost models, the remaining D-O3 coverage packages and Workbench/AI endpoint
   ablations remain open.
+
+## D-N6au corrections (streaming RDF/XML leaf parts)
+
+- **Gap.** D-N6as and D-N6at streamed multipart leaf parts for N-Triples, Turtle, N-Quads and
+  TriG, but `application/rdf+xml` leaves still buffered their whole body in `PART_RDF_FACTORIES`
+  and called `parseRdfXml` at `finish`, so a malformed RDF/XML document (broken tag, bad entity,
+  undeclared prefix, unsupported `rdf:parseType="Literal"`, invalid `rdf:about`/`nodeID` or
+  trailing garbage) could not fail until the part boundary or request end and the document
+  stayed in memory as one string.
+- **Implementation.** `packages/node/src/ontology/semantics/rdfxml.ts` adds
+  `RdfXmlStreamParser(baseIri)`: `push(text)` appends to a pending buffer and `#drain` consumes
+  complete markup tokens, while `finish()` drains the remainder with whole-document final
+  semantics. The tokenizer recognizes comments (`<!-- -->`), processing instructions (`<? ?>`),
+  CDATA (`<![CDATA[ ]]>`), close tags and start tags (quote-aware `tagEnd`, so `>` inside
+  attribute values does not terminate a tag), holds any token split across chunks until it
+  completes, and rejects truncated tokens, invalid names/attributes/entities and XML or
+  RDF/XML attribute errors as soon as the offending token is available. Character data between
+  markup tokens is decoded per text node and held until the next markup token so entity
+  references and literal values stay exact. Semantic frames (`rdfRoot`, `node`, `resource`,
+  `property`) keep the namespace map, base/language context, subject/predicate and property
+  mode; `rdf:RDF` applies root scope, node elements honor `rdf:about`/`ID`/`nodeID` and property
+  attributes, property elements implement `rdf:resource`/`nodeID`/`datatype`, `parseType`
+  Resource and Collection (emitting `rdf:first`/`rdf:rest` as children arrive and `rdf:nil` at
+  close), single nested node elements and literal text, and `rdf:parseType="Literal"` throws
+  `E_SEMANTIC_UNSUPPORTED { feature: 'RDF_XML_LITERAL' }` at the offending start tag.
+  `PART_RDF_FACTORIES` in `packages/node/src/http/sparql-protocol.ts` now returns the streaming
+  parser for `RDF_XML_MEDIA_TYPE`, so multipart leaf parts at every nesting depth report
+  malformed RDF/XML during `push`.
+- **Semantics.** `parseRdfXml` is unchanged. `RdfXmlStreamParser` matches `parseRdfXml` on
+  every split point for the equivalence corpus (full document with XML declaration, comments,
+  PIs, CDATA, entities, relative/empty IRIs, `xml:base`/`xml:lang`, `parseType`
+  Resource/Collection, nested nodes; collection document; root node element; default namespace
+  document; plus root-only, relative-base and IRI-resolution cases), and the malformed matrix
+  (empty/whitespace/text-only documents, unterminated comments/PIs/CDATA/quotes, bad names,
+  duplicate attributes, unquoted values, undeclared prefixes, unsupported XML/RDF attributes,
+  multiple subject attributes, bad `nodeID`/IRI, `parseType` conflicts and unknown values,
+  `Literal` refusal, child elements/content inside resource/typed/collection/default
+  properties, stray text inside root/node/resource frames, root and trailing garbage, mismatched
+  and unterminated tags, bad entities) is compared on `code`, `context.expected` and
+  `context.feature`. Truncating 300 generated documents at random offsets (2377 error cases)
+  also matches the whole parser's error fields exactly, and 3000 generated valid documents at
+  three chunk patterns (9000 parses) produced identical triples.
+- **Tests and evidence.** `packages/node/test/rdfxml-stream.test.ts` adds 3 real tests (no
+  mocks): `streaming RDF/XML matches whole-document parsing for every split point`, `streaming
+  RDF/XML reports every malformed construct like the whole parser`, and `streaming RDF/XML
+  rejects errors during push before the document ends`.
+  `packages/node/test/streaming-bodies.test.ts` extends the early-error test with malformed
+  RDF/XML and `parseType="Literal"` leaf failures raised during `push`. Local `npm run verify`
+  exits 0 with 1127 tests (1126 pass, one `psql` skip, zero fail), all 145 source files at or
+  above 95 percent in every dimension (`ontology/semantics/rdfxml.ts` 100/100/100/100), lint
+  clean across 333 modules and layout gate 11 packages with zero deviations.
+  `npm run verify:sparql` readings are unchanged (68/68 positive syntax, 41/41 negative
+  syntax, 327/327 query evaluation with 4 named unsupported RIF, 42/42 positive update
+  syntax, 21/21 negative update syntax, 94/94 update evaluation; regimes 3/3 `RDF`, 36/36
+  `RDFS`, 1/1 `D`, 26/26 `OWL-Direct`).
+- **Honest remaining.** Character data inside one RDF/XML text node is held until the next
+  markup token (entity references may span chunk boundaries), so a text-only leaf part cannot
+  emit triples before a closing tag or `finish`; malformed entity references in such text are
+  reported when the text is consumed rather than at the exact byte. The tokenizer accepts
+  minor well-formedness laxities inherited from `parseRdfXml` (no DTD/entity declaration
+  support, no namespace-prefix undeclaration, no duplicate-expanded-attribute check beyond
+  literal names). Raw non-ASCII part header bytes are decoded as UTF-8 rather than RFC 2047.
+  `start-info` is validated as a media type with nested parameters but not otherwise acted on.
+  The W3C suite has no multipart streaming cases, so this surface is proven by the local
+  equivalence matrix rather than an external manifest. `owl-rdf-based` independent rule sets
+  and classification cache, RIF, cross-volume cache protocol and cost models, the remaining
+  D-O3 coverage packages and Workbench/AI endpoint ablations remain open.
 
 ## Rules for future iterations
 

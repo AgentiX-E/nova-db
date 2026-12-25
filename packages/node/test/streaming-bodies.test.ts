@@ -699,6 +699,32 @@ test('streaming multipart reports malformed leaf content as soon as the bytes ar
     400,
   );
   assert.match(ascii.message, /us-ascii/);
+  const rdfXmlHeaders = [
+    'Content-Disposition: form-data; name="urn:g"',
+    'Content-Type: application/rdf+xml',
+  ];
+  const rdfXmlPrefix =
+    '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ex="urn:ex:">' +
+    '<rdf:Description rdf:about="urn:x">';
+  const badRdfXml = expectNovaError(
+    () =>
+      start(rdfXmlHeaders).push(
+        Buffer.from(`${rdfXmlPrefix}<ex:p>x</ex:wrong>${' '.repeat(32)}`),
+      ),
+    'SPARQL_PARSE_ERROR',
+    422,
+  );
+  assert.match(badRdfXml.message, /closing tag for ex:p/);
+  expectNovaError(
+    () =>
+      start(rdfXmlHeaders).push(
+        Buffer.from(
+          `${rdfXmlPrefix}<ex:p rdf:parseType="Literal">x</ex:p>${' '.repeat(32)}`,
+        ),
+      ),
+    'E_SEMANTIC_UNSUPPORTED',
+    422,
+  );
   expectNovaError(
     () =>
       start([

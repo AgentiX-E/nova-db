@@ -24,7 +24,7 @@ import {
   NQuadsStreamParser,
   NTriplesStreamParser,
   parseRdfDocument,
-  parseRdfXml,
+  RdfXmlStreamParser,
   parseTurtle,
   TrigStreamParser,
   TurtleStreamParser,
@@ -1213,13 +1213,8 @@ const PART_RDF_FACTORIES: ReadonlyMap<string, PartRdfFactory> = new Map<string, 
   [
     RDF_XML_MEDIA_TYPE,
     (base) => {
-      const chunks: string[] = [];
-      return {
-        push: (text) => {
-          chunks.push(text);
-        },
-        finish: () => parseRdfXml(chunks.join(''), base),
-      };
+      const parser = new RdfXmlStreamParser(base);
+      return { push: (text) => parser.push(text), finish: () => parser.finish() };
     },
   ],
 ]);
@@ -2155,8 +2150,9 @@ class GraphStoreMultipartParser implements GraphStoreMultipartStream {
  * completes. Each leaf part body at every nesting level is decoded
  * incrementally through its Content-Transfer-Encoding, charset and RDF parser,
  * so malformed content is reported as soon as the offending bytes arrive
- * (RDF/XML leaf bodies are still buffered because XML syntax needs the
- * complete document). Nested multipart container parts use recursive frames
+ * (RDF/XML streams complete markup tokens and element semantics incrementally;
+ * character data inside one text node is held until the next markup token so
+ * entities and literals stay exact). Nested multipart container parts use recursive frames
  * with their own boundary state, inherited target graph and base IRI, transfer
  * decoding and nesting cap, so nested leaves fail as soon as they arrive and
  * the result is identical to {@link resolveGraphStoreMultipart}. Only
