@@ -34,14 +34,29 @@ export {
 } from './store/wal.ts';
 export { createNovaServer, type NovaServer, type NovaServerOptions } from './http/server.ts';
 export {
+  EXTENSION_AUDIT_QUERY_KEYS,
   EXTENSION_SLOT_IDS,
+  EXTENSION_UPGRADE_AUDIT_FILE,
   ExtensionUpgradeSurface,
+  parseExtensionAuditLimit,
   parseExtensionUpgradeBody,
   parseExtensionUpgradePorts,
   translateExtensionUpgradeError,
   type ExtensionUpgradeBody,
   type ExtensionUpgradePorts,
+  type ExtensionUpgradeSurfaceOptions,
 } from './http/extension-upgrades.ts';
+export {
+  DEFAULT_EXTENSION_AUDIT_LIMIT,
+  ExtensionUpgradeAuditLog,
+  MAX_EXTENSION_AUDIT_LIMIT,
+  type ExtensionUpgradeAuditAction,
+  type ExtensionUpgradeAuditEntry,
+  type ExtensionUpgradeAuditError,
+  type ExtensionUpgradeAuditLogOptions,
+  type ExtensionUpgradeAuditPage,
+  type ExtensionUpgradeAuditRecord,
+} from './http/upgrade-audit.ts';
 export { Router, type RouteMatch, type RouteMiss } from './http/router.ts';
 export { chainDigest, nodeDurableFileSystem } from '@agentix-e/db-node/audit';
 export { createMonotonicClock } from '@agentix-e/db-node/core';

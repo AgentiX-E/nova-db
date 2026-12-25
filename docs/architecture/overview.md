@@ -1901,6 +1901,27 @@ slots answer `404 E_NOT_FOUND`, and concurrent mutations of a slot during an in-
 upgrade answer `409 E_UPGRADE_IN_PROGRESS`. A server without ports omits the capability
 and answers `503 E_UPGRADE_UNAVAILABLE` on all three routes.
 
+Durable extension upgrade audit trail (D-N6bd). The extension-upgrade control routes now
+record every completed or refused operation in a JSON-lines file under the node data
+directory (`<dataDir>/extension-upgrade-audit.jsonl`) through
+`packages/node/src/http/upgrade-audit.ts`. `ExtensionUpgradeAuditLog` appends one line per
+upgrade, rollback or retire carrying the next `seq` (continued across restarts from the
+highest readable entry), integer `timestamp`, `action`, `slotId`, `ok`, `outcome`, an
+optional structured `error {code, message, details?}` and the orchestrator's `events`
+trail; writes are best effort so an unreadable audit path never fails the upgrade it
+describes, and reads skip malformed or truncated lines, sort by sequence and return the
+newest `limit` entries for one slot oldest-first with the slot's total. The surface records
+after body validation and single-flight admission, so invalid bodies, in-flight `409`
+conflicts and unknown slots leave the audit unchanged; a failed load records
+`ok: false` with the translated `E_EXTENSION_LOAD_FAILED` error and its automatic-rollback
+events before the error is rethrown. `GET /control/extensions/:slotId/audit` accepts the
+closed query key `limit` (integer in `[1, 1000]`, default 100) and answers `{audit:
+{slotId, total, entries}}` with the applied LSN; a known slot answers even when no longer
+configured or when persistence is disabled, an id outside the seven-slot set answers `404
+E_NOT_FOUND`, a malformed limit answers `400 E_VALIDATION_FAILED` and a server without
+ports answers `503 E_UPGRADE_UNAVAILABLE`. Leases and revoked history remain in memory and
+are still forgotten on restart; only the audit trail is durable.
+
 Persistent shared SERVICE slice cache and adaptive pushdown (D-N6ag). `federation.cache.directory`
 persists every frozen SERVICE slice as a JSON file keyed by `sha256(endpoint + query)`: the write
 goes through a unique temp file with mode `0600` and an atomic rename inside a `0700` directory,

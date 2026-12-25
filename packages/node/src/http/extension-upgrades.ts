@@ -27,6 +27,16 @@ import {
 } from '@agentix-e/db-node/extension';
 import { isPlainObject } from '../envelope.ts';
 import { ConfigError, NovaError } from '../errors.ts';
+import {
+  DEFAULT_EXTENSION_AUDIT_LIMIT,
+  EXTENSION_UPGRADE_AUDIT_FILE,
+  ExtensionUpgradeAuditLog,
+  MAX_EXTENSION_AUDIT_LIMIT,
+  type ExtensionUpgradeAuditAction,
+  type ExtensionUpgradeAuditError,
+  type ExtensionUpgradeAuditPage,
+  type ExtensionUpgradeAuditRecord,
+} from './upgrade-audit.ts';
 
 /** The extension families a NovaDB node server can run, in capability order. */
 export const EXTENSION_SLOT_IDS: readonly string[] = Object.freeze([
@@ -75,6 +85,55 @@ export interface ExtensionUpgradePorts {
 export interface ExtensionUpgradeBody {
   readonly version: string;
   readonly retireTimeoutMs?: number;
+}
+
+/** Optional durable audit destination for an extension-upgrade surface. */
+export interface ExtensionUpgradeSurfaceOptions {
+  /**
+   * JSON-lines audit file. Omitted or `null` disables persistence while the
+   * control routes still work in memory.
+   */
+  readonly auditFile?: string | null;
+}
+
+/** Closed query-parameter set accepted by `GET /control/extensions/{slotId}/audit`. */
+export const EXTENSION_AUDIT_QUERY_KEYS: ReadonlySet<string> = new Set(['limit']);
+export { EXTENSION_UPGRADE_AUDIT_FILE };
+
+/**
+ * Parse the `limit` query parameter of an audit read: an integer in
+ * `[1, MAX_EXTENSION_AUDIT_LIMIT]`, defaulting to the page size when absent.
+ */
+export function parseExtensionAuditLimit(url: URL): number {
+  const raw = url.searchParams.get('limit');
+  if (raw === null) return DEFAULT_EXTENSION_AUDIT_LIMIT;
+  if (!/^\d+$/.test(raw)) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `limit must be an integer in [1, ${MAX_EXTENSION_AUDIT_LIMIT}]`,
+    );
+  }
+  const limit = Number(raw);
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_EXTENSION_AUDIT_LIMIT) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `limit must be an integer in [1, ${MAX_EXTENSION_AUDIT_LIMIT}]`,
+    );
+  }
+  return limit;
+}
+
+function describeAuditError(error: unknown): ExtensionUpgradeAuditError {
+  if (error instanceof Error) {
+    const coded = error as Error & { readonly code?: unknown; readonly context?: unknown };
+    const details = isPlainObject(coded.context) ? coded.context : undefined;
+    return {
+      code: typeof coded.code === 'string' ? coded.code : 'E_INTERNAL',
+      message: error.message,
+      ...(details === undefined ? {} : { details }),
+    };
+  }
+  return { code: 'E_INTERNAL', message: String(error) };
 }
 
 function expectFunction(
@@ -207,9 +266,14 @@ export class ExtensionUpgradeSurface {
   readonly #upgrade: NonNullable<ReturnType<typeof extensionUpgradesPort>['upgrade']>;
   readonly #rollback: NonNullable<ReturnType<typeof extensionUpgradesPort>['rollback']>;
   readonly #inFlight = new Set<string>();
+  readonly #audit: ExtensionUpgradeAuditLog | null;
 
-  constructor(ports: ExtensionUpgradePorts) {
+  constructor(ports: ExtensionUpgradePorts, options: ExtensionUpgradeSurfaceOptions = {}) {
     const parsed = parseExtensionUpgradePorts(ports);
+    this.#audit =
+      options.auditFile === undefined || options.auditFile === null
+        ? null
+        : new ExtensionUpgradeAuditLog({ file: options.auditFile });
     this.#registry = new ExtensionRegistry(
       {
         version: (slotId) => {
@@ -242,6 +306,27 @@ export class ExtensionUpgradeSurface {
     this.#rollback = port.rollback!;
   }
 
+  #record(
+    action: ExtensionUpgradeAuditAction,
+    slotId: string,
+    ok: boolean,
+    outcome: Readonly<Record<string, unknown>>,
+    error?: ExtensionUpgradeAuditError,
+  ): void {
+    const audit = this.#audit;
+    if (audit === null) return;
+    const record: ExtensionUpgradeAuditRecord = {
+      action,
+      slotId,
+      timestamp: Date.now(),
+      ok,
+      outcome,
+      ...(error === undefined ? {} : { error }),
+      events: this.#orchestrator.getEvents(),
+    };
+    audit.append(record);
+  }
+
   #assertIdle(slotId: string): void {
     if (this.#inFlight.has(slotId)) {
       throw new NovaError(
@@ -265,16 +350,25 @@ export class ExtensionUpgradeSurface {
       outcome = await this.#upgrade(slotId, request);
     } catch (error) {
       this.#inFlight.delete(slotId);
-      throw translateExtensionUpgradeError(error);
+      const translated = translateExtensionUpgradeError(error);
+      this.#record('upgrade', slotId, false, {}, describeAuditError(translated));
+      throw translated;
     }
     this.#inFlight.delete(slotId);
+    if (outcome !== null) {
+      this.#record('upgrade', slotId, true, outcome as unknown as Record<string, unknown>);
+    }
     return outcome;
   }
 
   /** Swap the active lease back to the retiring version, if one exists. */
   async rollback(slotId: string): Promise<ExtensionRollbackOutcome | null> {
     this.#assertIdle(slotId);
-    return this.#rollback(slotId);
+    const outcome = await this.#rollback(slotId);
+    if (outcome !== null) {
+      this.#record('rollback', slotId, true, outcome as unknown as Record<string, unknown>);
+    }
+    return outcome;
   }
 
   /** Finalize a timed-out retirement once the reference guard reports it drained. */
@@ -286,6 +380,23 @@ export class ExtensionUpgradeSurface {
     ) {
       return null;
     }
-    return this.#orchestrator.retire(slotId);
+    const result = this.#orchestrator.retire(slotId);
+    this.#record('retire', slotId, true, result as unknown as Record<string, unknown>);
+    return result;
+  }
+
+  /**
+   * Read the durable audit history for one slot. Any slot in the closed
+   * extension set answers even when this deployment no longer configures it,
+   * because history outlives the configuration that produced it.
+   */
+  audit(slotId: string, limit = DEFAULT_EXTENSION_AUDIT_LIMIT): ExtensionUpgradeAuditPage {
+    if (!EXTENSION_SLOT_IDS.includes(slotId)) {
+      throw new NovaError('E_NOT_FOUND', `extension slot ${slotId} is not a known slot`, {
+        slotId,
+      });
+    }
+    if (this.#audit === null) return { slotId, total: 0, entries: [] };
+    return this.#audit.read(slotId, limit);
   }
 }

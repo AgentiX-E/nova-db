@@ -6406,6 +6406,66 @@ document faces over committed ontology records, with an `ontology` startup block
   Workbench/AI endpoint ablations, cross-volume invalidation extras and the npm release
   stay as recorded above.
 
+## D-N6bd corrections (durable extension upgrade audit trail)
+
+- **Gap.** D-N6bc recorded that extension upgrade leases and events lived in memory only:
+  a restart erased the event trail, an operator could not reconstruct which version
+  loaded, failed or retired, and there was no read route over upgrade history even though
+  the orchestrator already produced an event list for every operation.
+- **Implementation.** `packages/node/src/http/upgrade-audit.ts` adds
+  `EXTENSION_UPGRADE_AUDIT_FILE` (`extension-upgrade-audit.jsonl`),
+  `DEFAULT_EXTENSION_AUDIT_LIMIT` (100), `MAX_EXTENSION_AUDIT_LIMIT` (1000),
+  `ExtensionUpgradeAuditLog` and the `ExtensionUpgradeAuditAction`/`Error`/`Record`/
+  `Entry`/`Page`/`LogOptions` types. `append` assigns the next `seq` after the highest
+  readable entry, creates the parent directory, writes one JSON line with mode `0600` and
+  returns the stored entry, or `null` when the file cannot be written (the operation still
+  succeeds). `read` treats a missing or unreadable file as empty history, ignores blank,
+  malformed, truncated and type-invalid lines, sorts by `seq` and returns the newest
+  `limit` entries for one slot oldest-first together with the total count.
+  `packages/node/src/http/extension-upgrades.ts` adds `ExtensionUpgradeSurfaceOptions`
+  (`auditFile` omitted or `null` disables persistence), `EXTENSION_AUDIT_QUERY_KEYS`
+  (`limit`), `parseExtensionAuditLimit` and `ExtensionUpgradeSurface.audit`. Each
+  successful upgrade, rollback and retire appends one record with the orchestrator's
+  `getEvents()` trail as `events`; a failed upgrade appends `ok: false` with the
+  translated error `{code, message, details?}` before rethrowing; requests rejected before
+  execution (malformed body, in-flight conflict, unknown slot) are not recorded. `audit`
+  answers an empty page for a known slot when persistence is disabled, reads history for
+  a known slot even when no longer configured, and answers `404 E_NOT_FOUND` for an id
+  outside the seven-slot set. `packages/node/src/http/server.ts` passes
+  `<dataDir>/extension-upgrade-audit.jsonl` when ports are configured and registers
+  `GET /control/extensions/:slotId/audit` with closed query key `limit`, returning
+  `{audit: {slotId, total, entries}}` and the applied LSN; `packages/node/src/index.ts`
+  exports the new module, constants, parser, surface options and types.
+- **Semantics and boundaries.** Audit persistence is best effort: losing history never
+  fails a healthy handover, and an unreadable audit path makes reads empty rather than
+  erroring. Sequence numbers continue across restarts from the highest readable entry so
+  lines can be ordered; a crash-truncated tail is ignored. `limit` is closed to integers
+  in `[1, 1000]` with default 100; `abc`, `1.5`, `-1`, `0`, `1001`, `1e2` and overflow all
+  answer `400 E_VALIDATION_FAILED`. The audit route requires ports (`503` otherwise),
+  answers `404` for slot ids outside the closed set and does not require the slot to be
+  currently configured, because history outlives configuration. Leases, revoked history
+  and `inUse` polling remain as recorded by D-N6bc; only the operation trail is durable.
+- **Tests and evidence.** `packages/node/test/extension-upgrade-audit.test.ts` adds 6 real
+  HTTP and unit tests with no mocks: the route absence/unknown-slot/limit matrix and
+  `parseExtensionAuditLimit` boundaries, the ordered upgrade/timeout-retire/blocked-retire/
+  rollback/final-retire trail with event types and `limit` pagination plus per-slot
+  filtering, failed-load audit with translated error and automatic-rollback events while
+  rejected and in-flight requests stay unaudited, direct surface error shapes (no context,
+  contextual error, non-`Error` throw, no-audit surface), restart persistence and sequence
+  continuation on the same data directory, and a malformed-line matrix alongside
+  best-effort write/read failure paths. `npm run verify` exits 0 with 1174 tests (1173
+  pass, one `psql` skip, zero fail), 149/149 files at or above 95 percent in every
+  dimension (121 at 100 percent; `http/upgrade-audit.ts` and
+  `http/extension-upgrades.ts` both 100/100/100/100, `http/server.ts`
+  99.51/99.51/100/98.38), lint clean across 341 modules and layout gate 11 packages with
+  zero deviations; `npm run verify:sparql` readback is unchanged.
+- **Honest remaining.** The audit file is a single local append-only log with no rotation,
+  compaction, fsync guarantee, tenant scoping or cross-node aggregation; it records
+  control operations, not the underlying host load side effects; leases and retired
+  versions still live in memory, so a restart cannot roll back a lease from the audit;
+  and rolling-upgrade plans/events in the cluster node are still memory-only. RIF, the
+  remaining D-O3 packages, Workbench/AI endpoint ablations and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

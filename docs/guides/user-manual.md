@@ -2361,21 +2361,28 @@ without creating data files. Slots are the closed set of seven extension familie
 (`workbench`, `ai`, `monitor`, `aws`, `gcp`, `mqs`, `virtualization`): the config-source
 wrapper answers `undefined` for any other id, so a host callback cannot create a slot from
 a typo, and refuses an invalid version string with `500 E_INTERNAL`. A server with ports
-advertises `extension-upgrade` in `GET /capabilities` and registers three routes; without
-ports it omits the capability and all three answer `503 E_UPGRADE_UNAVAILABLE`.
+advertises `extension-upgrade` in `GET /capabilities` and registers four routes; without
+ports it omits the capability and all four answer `503 E_UPGRADE_UNAVAILABLE`.
 
 | Route | Behavior |
 |---|---|
 | `POST /control/extensions/{slotId}/upgrade` | C-47. Closed body `{version, retireTimeoutMs?}` (version `[A-Za-z0-9][A-Za-z0-9._+-]{0,63}`, timeout integer in `[0, 600000]`); registers the version, awaits `load` and drains the previous lease; returns `{extension}` with `slotId`, `fromVersion?`, `toVersion`, `loaded`, `retired`, `phase` (`completed` or `retiring`), `pendingVersion?` and `reason?` (`already-active` or `E_EXTENSION_RETIRE_TIMEOUT`). Replaying the active version is idempotent (`loaded: false`); a failed load restores the previous active lease and answers `500 E_EXTENSION_LOAD_FAILED` with `context {slotId, version}` |
 | `POST /control/extensions/{slotId}/rollback` | C-48. Swaps the active lease back to the retiring version; returns `{extension}` with `slotId`, `rolledBack`, `fromVersion?`, `toVersion?` and `reason?` (`no-retiring-version` when nothing retires) |
 | `POST /control/extensions/{slotId}/retire` | Finalize a timed-out retirement once `inUse` reports the old version drained; returns `{extension}` with `slotId`, `retired` and `reason?` (`E_REFERENCES_LIVE` or `no-retiring-version`). This completion route is NovaDB-specific because the upstream control surface exposes only C-47 and C-48 |
+| `GET /control/extensions/{slotId}/audit` | Read the durable operation trail for one slot; closed query key `limit` (integer in `[1, 1000]`, default 100). Returns `{audit}` with `slotId`, `total` and `entries` ordered oldest to newest (`{seq, action, slotId, timestamp, ok, outcome, error?, events}`). Unknown query keys and out-of-range limits answer `400 E_VALIDATION_FAILED`; an id outside the closed slot set answers `404 E_NOT_FOUND`; a known slot answers even when currently unconfigured or when persistence is disabled (`entries: []`) |
 
 Unknown or unconfigured slots answer `404 E_NOT_FOUND` with `context.slotId`, unknown query
 keys and malformed bodies answer `400 E_VALIDATION_FAILED`, and concurrent mutations of a
 slot while an upgrade awaits `load` answer `409 E_UPGRADE_IN_PROGRESS` with
-`context.slotId`. Leases, revoked history and events live in memory only (a restart forgets
-them), version discovery and code loading stay in the host `load` port, and `inUse` is
-polled with the injected `sleep` only inside an upgrade call.
+`context.slotId`. Leases and revoked history live in memory only (a restart forgets them),
+while every completed or refused upgrade, rollback and retire is appended best effort to
+`<dataDir>/extension-upgrade-audit.jsonl` as one JSON line per operation with the
+orchestrator's `events` trail (D-N6bd): sequence numbers continue across restarts from the
+highest readable entry, malformed or crash-truncated lines are ignored when reading, and a
+write failure never fails the operation. Requests rejected before execution (bad body,
+in-flight conflict, unknown slot) are not audited. Version discovery and code loading stay
+in the host `load` port, and `inUse` is polled with the injected `sleep` only inside an
+upgrade call.
 
 ### 9.1 Multi-Raft single-cluster runtime
 

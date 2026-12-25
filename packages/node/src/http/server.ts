@@ -117,7 +117,13 @@ import {
   sparqlProtocolOperation,
 } from './sparql-protocol.ts';
 import { createSparqlGraphLoader } from './sparql-loader.ts';
-import { ExtensionUpgradeSurface, type ExtensionUpgradePorts } from './extension-upgrades.ts';
+import {
+  EXTENSION_AUDIT_QUERY_KEYS,
+  EXTENSION_UPGRADE_AUDIT_FILE,
+  ExtensionUpgradeSurface,
+  parseExtensionAuditLimit,
+  type ExtensionUpgradePorts,
+} from './extension-upgrades.ts';
 
 const BASE_CAPABILITIES: readonly string[] = [
   'tables',
@@ -711,7 +717,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const extensionUpgrades =
     options.extensionUpgrades === undefined
       ? null
-      : new ExtensionUpgradeSurface(options.extensionUpgrades);
+      : new ExtensionUpgradeSurface(options.extensionUpgrades, {
+          auditFile: join(config.dataDir, EXTENSION_UPGRADE_AUDIT_FILE),
+        });
   const engine = Engine.open({
     dataDir: config.dataDir,
     fsync: config.storage.fsync,
@@ -2474,6 +2482,14 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       slotId,
     );
     return { status: 200, results: { extension: outcome }, applied: engine.lsn };
+  });
+
+  router.add('GET', '/control/extensions/:slotId/audit', (params, ctx) => {
+    checkQueryKeys(ctx.url, EXTENSION_AUDIT_QUERY_KEYS);
+    const slotId = params.slotId!;
+    const surface = extensionUpgradeOrThrow();
+    const audit = surface.audit(slotId, parseExtensionAuditLimit(ctx.url));
+    return { status: 200, results: { audit }, applied: engine.lsn };
   });
 
   const server = createServer((req, res) => {
