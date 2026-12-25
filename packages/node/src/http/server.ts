@@ -101,14 +101,15 @@ import { OntologyLearningService } from '../service/ontology-learning.ts';
 import {
   SPARQL_PROTOCOL_ROUTE,
   SPARQL_PROTOCOL_ROUTE_HEADER,
+  createGraphStoreMultipartStream,
   isGraphStoreMultipart,
   isSparqlProtocolPath,
   renderGraphStoreGraph,
   renderRdfDataset,
   renderSparqlResult,
   renderSparqlServiceDescription,
-  resolveGraphStoreMultipart,
   resolveGraphStoreTarget,
+  type ResolvedGraphStorePart,
   resolveGraphStoreWrite,
   resolveSparqlQueryRequest,
   resolveSparqlUpdateRequest,
@@ -190,6 +191,8 @@ interface RequestContext {
   readonly tenant: string;
   readonly principal: string;
   readonly body: unknown;
+  readonly bodyDigest?: string;
+  readonly multipartParts?: readonly ResolvedGraphStorePart[];
   readonly idempotencyKey: string | undefined;
   readonly remoteAddress: string | undefined;
   readonly secure: boolean;
@@ -269,7 +272,7 @@ function idemContext(ctx: RequestContext): IdempotencyContext | undefined {
   return {
     scope: `tenant:${ctx.tenant}`,
     key: ctx.idempotencyKey,
-    digest: requestDigest(ctx.method, ctx.pathname, ctx.url.search, ctx.body),
+    digest: requestDigest(ctx.method, ctx.pathname, ctx.url.search, ctx.bodyDigest ?? ctx.body),
   };
 }
 
@@ -438,6 +441,36 @@ async function readBody(req: IncomingMessage, maxBytes: number, raw = false): Pr
   } catch {
     throw new NovaError('E_BAD_JSON', 'request body is not valid JSON');
   }
+}
+
+interface MultipartBodyResult {
+  readonly parts: readonly ResolvedGraphStorePart[];
+  readonly digest: string;
+}
+
+async function readGraphStoreMultipart(
+  req: IncomingMessage,
+  url: URL,
+  contentType: string | undefined,
+  maxBytes: number,
+): Promise<MultipartBodyResult> {
+  const declared = req.headers['content-length'];
+  if (declared !== undefined && Number(declared) > maxBytes) {
+    throw new NovaError('E_PAYLOAD_TOO_LARGE', `request body exceeds ${maxBytes} bytes`);
+  }
+  const parser = createGraphStoreMultipartStream(contentType, url);
+  const hash = createHash('sha256');
+  let total = 0;
+  for await (const chunk of req) {
+    const buffer = Buffer.from(chunk as Uint8Array);
+    total += buffer.length;
+    if (total > maxBytes) {
+      throw new NovaError('E_PAYLOAD_TOO_LARGE', `request body exceeds ${maxBytes} bytes`);
+    }
+    hash.update(buffer);
+    parser.push(buffer);
+  }
+  return { parts: parser.finish(), digest: hash.digest('hex') };
 }
 
 function resolvePrincipal(config: UserConfig, headers: IncomingMessage['headers']): string {
@@ -1884,8 +1917,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         contentType: headerValue(ctx.headers['content-type']),
         body: ctx.body,
       };
-      if (method === 'POST' && isGraphStoreMultipart(protocolRequest)) {
-        const parts = resolveGraphStoreMultipart(protocolRequest);
+      if (method === 'POST' && ctx.multipartParts !== undefined) {
+        const parts = ctx.multipartParts;
         if (parts.length === 0) {
           return {
             status: 204,
@@ -2430,8 +2463,23 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         releaseTenant = engine.enterTenant(tenant);
       }
       const keyHeader = headerValue(req.headers['idempotency-key']);
+      const contentTypeHeader = headerValue(req.headers['content-type']);
       let body: unknown;
-      if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
+      let bodyDigest: string | undefined;
+      let multipartParts: readonly ResolvedGraphStorePart[] | undefined;
+      if (
+        pathname === '/sparql/graph' &&
+        isGraphStoreMultipart({ method, url, contentType: contentTypeHeader, body: undefined })
+      ) {
+        const multipart = await readGraphStoreMultipart(
+          req,
+          url,
+          contentTypeHeader,
+          config.limits.maxBodyBytes,
+        );
+        multipartParts = multipart.parts;
+        bodyDigest = multipart.digest;
+      } else if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
         body = await readBody(
           req,
           config.limits.maxBodyBytes,
@@ -2458,6 +2506,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         tenant,
         principal,
         body,
+        ...(bodyDigest === undefined ? {} : { bodyDigest }),
+        ...(multipartParts === undefined ? {} : { multipartParts }),
         idempotencyKey: keyHeader,
         remoteAddress: req.socket.remoteAddress,
         secure: (req.socket as { readonly encrypted?: boolean }).encrypted === true,

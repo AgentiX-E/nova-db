@@ -1635,6 +1635,174 @@ export function resolveGraphStoreMultipart(
   return walk.out;
 }
 
+/** Incremental consumer for a multipart Graph Store request body. */
+export interface GraphStoreMultipartStream {
+  /** Feed the next slice of request bytes; malformed input throws immediately. */
+  push(chunk: Uint8Array): void;
+  /** Finish the body and return the resolved leaf parts in document order. */
+  finish(): readonly ResolvedGraphStorePart[];
+}
+
+type MultipartStreamState = 'preamble' | 'boundary-tail' | 'headers' | 'body' | 'done';
+
+/**
+ * Validate one top-level part header block as soon as its terminator arrives,
+ * before the part body has been received. Uses the same checks as the buffered
+ * resolver so an early rejection reports the same error.
+ */
+function validateStreamPartHeaders(
+  headersText: string,
+  container: MultipartContainer,
+  requestUrl: URL,
+): void {
+  const headers = parseMultipartHeaders(headersText);
+  const name = multipartPartName(headers, container.mediaType, 0);
+  resolveMultipartTarget(name, null);
+  resolvePartBase(headers.contentLocation, null, requestUrl);
+  decodeTransferEncoding(Buffer.alloc(0), headers.transferEncoding);
+  const mediaType = mediaTypeOf(headers.contentType);
+  if (mediaType.startsWith('multipart/')) {
+    if (!MULTIPART_NESTED_TYPES.includes(mediaType)) {
+      unsupportedNestedMultipart(headers.contentType!);
+    }
+    parseMultipartContainer(headers.contentType);
+    return;
+  }
+  multipartPartCharset(headers.contentType);
+  if (mediaType.length > 0 && !GRAPH_STORE_MULTIPART_TYPES.includes(mediaType)) {
+    unsupportedGraphStoreMedia(headers.contentType, GRAPH_STORE_MULTIPART_TYPES);
+  }
+}
+
+class GraphStoreMultipartParser implements GraphStoreMultipartStream {
+  readonly #container: MultipartContainer;
+  readonly #requestUrl: URL;
+  readonly #delimiter: Buffer;
+  readonly #parts: MultipartRawPart[] = [];
+  #bodyChunks: Buffer[] = [];
+  #headers: string | null = null;
+  #pending: Buffer = Buffer.alloc(0);
+  #state: MultipartStreamState = 'preamble';
+  #sawBytes = false;
+
+  constructor(container: MultipartContainer, requestUrl: URL) {
+    this.#container = container;
+    this.#requestUrl = requestUrl;
+    this.#delimiter = Buffer.from(`--${container.boundary}`, 'latin1');
+  }
+
+  push(chunk: Uint8Array): void {
+    if (chunk.length === 0) return;
+    this.#sawBytes = true;
+    const incoming = Buffer.from(chunk);
+    this.#pending =
+      this.#pending.length === 0 ? incoming : Buffer.concat([this.#pending, incoming]);
+    this.#advance();
+  }
+
+  finish(): readonly ResolvedGraphStorePart[] {
+    if (!this.#sawBytes) return [];
+    if (this.#state === 'preamble') multipartMalformed('missing boundary delimiter');
+    if (this.#state === 'boundary-tail') multipartMalformed('expected CRLF after boundary');
+    if (this.#state === 'headers') multipartMalformed('unterminated part headers');
+    if (this.#state === 'body') multipartMalformed('unterminated part body');
+    const walk: MultipartWalk = { requestUrl: this.#requestUrl, out: [] };
+    collectMultipartParts(this.#parts, null, null, 0, this.#container, walk);
+    return walk.out;
+  }
+
+  #advance(): void {
+    for (;;) {
+      if (this.#state === 'preamble') {
+        const index = this.#pending.indexOf(this.#delimiter);
+        if (index < 0) {
+          const keep = Math.min(this.#pending.length, this.#delimiter.length - 1);
+          this.#pending = this.#pending.subarray(this.#pending.length - keep);
+          return;
+        }
+        this.#pending = this.#pending.subarray(index + this.#delimiter.length);
+        this.#state = 'boundary-tail';
+        continue;
+      }
+      if (this.#state === 'boundary-tail') {
+        if (this.#pending.length < 2) return;
+        const marker = this.#pending.subarray(0, 2).toString('latin1');
+        if (marker === '--') {
+          this.#state = 'done';
+          this.#pending = Buffer.alloc(0);
+          return;
+        }
+        if (marker !== '\r\n') multipartMalformed('expected CRLF after boundary');
+        this.#pending = this.#pending.subarray(2);
+        this.#state = 'headers';
+        continue;
+      }
+      if (this.#state === 'headers') {
+        const end = this.#pending.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        const headers = this.#pending.subarray(0, end).toString('utf8');
+        this.#pending = this.#pending.subarray(end + 4);
+        validateStreamPartHeaders(headers, this.#container, this.#requestUrl);
+        this.#headers = headers;
+        this.#state = 'body';
+        continue;
+      }
+      if (this.#state === 'body') {
+        const index = this.#pending.indexOf(this.#delimiter);
+        if (index < 0) {
+          const keep = Math.min(this.#pending.length, this.#delimiter.length + 1);
+          const flush = this.#pending.length - keep;
+          if (flush > 0) {
+            this.#bodyChunks.push(this.#pending.subarray(0, flush));
+            this.#pending = this.#pending.subarray(flush);
+          }
+          return;
+        }
+        let body = this.#pending.subarray(0, index);
+        if (body.length >= 2 && body[body.length - 2] === 0x0d && body[body.length - 1] === 0x0a) {
+          body = body.subarray(0, body.length - 2);
+        }
+        this.#parts.push({
+          headers: this.#headers!,
+          body: Buffer.concat([...this.#bodyChunks, body]),
+        });
+        this.#bodyChunks = [];
+        this.#headers = null;
+        this.#pending = this.#pending.subarray(index + this.#delimiter.length);
+        this.#state = 'boundary-tail';
+        continue;
+      }
+      return;
+    }
+  }
+}
+
+/**
+ * Create an incremental parser for a multipart Graph Store request body. The
+ * container type, query-parameter rejection and each part's headers are
+ * validated as bytes arrive, so a malformed body fails before the request
+ * completes; part bodies are fed through the same resolver as
+ * {@link resolveGraphStoreMultipart} at {@link GraphStoreMultipartStream.finish}.
+ */
+export function createGraphStoreMultipartStream(
+  contentType: string | undefined,
+  requestUrl: URL,
+): GraphStoreMultipartStream {
+  if (!GRAPH_STORE_MULTIPART_CONTAINERS.includes(mediaTypeOf(contentType))) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      'Graph Store multipart requests must be POST with multipart/form-data, multipart/related or multipart/mixed',
+    );
+  }
+  for (const name of requestUrl.searchParams.keys()) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `query parameter ${name} is not supported with multipart Graph Store requests`,
+    );
+  }
+  return new GraphStoreMultipartParser(parseMultipartContainer(contentType), requestUrl);
+}
+
 const SD_NAMESPACE = 'http://www.w3.org/ns/sparql-service-description#';
 const ENTAILMENT_NAMESPACE = 'http://www.w3.org/ns/entailment/';
 const OWL_PROFILE_NAMESPACE = 'http://www.w3.org/ns/owl-profile/';

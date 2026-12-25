@@ -1883,7 +1883,11 @@ N-Triples, Turtle, RDF/XML or, for quad input, N-Quads/TriG restricted to the ta
 other graph label fails with `400 E_VALIDATION_FAILED`; unsupported types fail with
 `415 SPARQL_UNSUPPORTED_MEDIA_TYPE`). `POST /sparql/graph` also accepts
 multipart container bodies — `multipart/form-data` (D-N6z), `multipart/related` and
-`multipart/mixed` (D-N6am): every leaf part is one RDF document whose part name
+`multipart/mixed` (D-N6am) — parsed incrementally by `createGraphStoreMultipartStream`
+(D-N6ao): the container type, query parameters and each part header are validated when the
+header terminator arrives, so a malformed header answers `400` before the part body or the
+request completes, and the server hashes the raw body while streaming for idempotency instead
+of buffering the whole request; every leaf part is one RDF document whose part name
 (`Content-Disposition` `name` on `form-data`, `attachment` or `inline` parts) selects the
 target — an absolute graph IRI or `default` (also an absent or empty name) — and the part media
 type is the part `Content-Type` or, when absent, is inferred from a `filename` suffix

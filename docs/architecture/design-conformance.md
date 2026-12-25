@@ -5509,8 +5509,7 @@ document faces over committed ontology records, with an `ontology` startup block
   evaluation with 4 named unsupported RIF, 42/42 positive update syntax, 21/21 negative update
   syntax, 94/94 update evaluation; regimes 3/3 `RDF`, 36/36 `RDFS`, 1/1 `D`, 26/26
   `OWL-Direct`).
-- **Honest remaining.** Streaming MIME parsing remains open (request bodies are still buffered
-  before parsing); `multipart/related` `start-info` is accepted and ignored; raw non-ASCII
+- **Honest remaining.** Streaming MIME parsing was subsequently implemented by D-N6ao; `multipart/related` `start-info` is accepted and ignored; raw non-ASCII
   header bytes are decoded as UTF-8 rather than RFC 2047; root `multipart/form-data` parts still
   require a `form-data` disposition; named-graph dataset import, update OWL entailment, update
   `SERVICE ?var` (addressed by D-N6an below), `owl-rdf-based` independent rule sets, RIF,
@@ -5561,10 +5560,73 @@ document faces over committed ontology records, with an `ontology` startup block
   readings (68/68 positive syntax, 41/41 negative syntax, 327/327 query evaluation with 4 named
   unsupported RIF, 42/42 positive update syntax, 21/21 negative update syntax, 94/94 update
   evaluation; regimes 3/3 `RDF`, 36/36 `RDFS`, 1/1 `D`, 26/26 `OWL-Direct`).
-- **Honest remaining.** Streaming MIME parsing, named-graph dataset import, update OWL entailment,
+- **Honest remaining.** Streaming MIME parsing (addressed by D-N6ao below), named-graph dataset
+  import, update OWL entailment, `owl-rdf-based` independent rule sets, RIF, cross-volume cache
+  protocol and cost models, the remaining D-O3 coverage packages and Workbench/AI endpoint
+  ablations remain open; update-time variable SERVICE still has no pushdown seeds by design.
+
+## D-N6ao corrections (streaming multipart Graph Store parsing)
+
+- **Gap.** D-N6am completed the multipart MIME grammar, but `http/server.ts` still buffered the
+  whole request body through `readBody` before `resolveGraphStoreMultipart` parsed it: a
+  malformed part header could not be rejected until the client finished sending, and the raw
+  body plus the parsed parts were held together in memory. Streaming MIME parsing was recorded
+  as the first `boundary.uncovered` item since D-N6z.
+- **Implementation.** `packages/node/src/http/sparql-protocol.ts` adds the
+  `GraphStoreMultipartStream` interface and `createGraphStoreMultipartStream(contentType,
+  requestUrl)`. The parser validates the container type, query-parameter rejection and every
+  top-level part header (`Content-Disposition`, target name, `Content-Location`, transfer
+  encoding, charset, media type, nested container) as soon as the `CRLF CRLF` header terminator
+  arrives, then scans for the next boundary incrementally while buffering only the current
+  part body. `finish()` feeds the collected raw parts through the existing
+  `collectMultipartParts` path, so `multipart/related` start ordering, nested flattening,
+  transfer/charset decoding, blank-node separation and atomically validated parts are identical
+  to the buffered resolver. `packages/node/src/http/server.ts` routes `POST /sparql/graph`
+  multipart requests through `readGraphStoreMultipart`, which streams request chunks into the
+  parser, enforces `limits.maxBodyBytes` against the declared `Content-Length` and received
+  bytes, and computes a SHA-256 digest of the raw body incrementally; the route handler consumes
+  `ctx.multipartParts` directly instead of re-resolving a buffered body, and `idemContext` uses
+  the streaming digest so `Idempotency-Key` replays and conflicts keep their former semantics
+  without retaining the body. The bug caught by the existing idempotency test during
+  development was exactly this: passing an undefined body to `requestDigest` made every
+  multipart body share one digest; the streaming SHA-256 fixes it.
+- **Correctness.** The parser rejects with the same named errors and messages as the buffered
+  resolver because both paths share the validation helpers and `collectMultipartParts`; a
+  malformed part header now throws during `push` while the request is still open, which the
+  HTTP layer turns into a `400`/`415` response before the body completes. Boundary detection
+  keeps a `delimiter.length + 1` byte tail in body state and `delimiter.length - 1` bytes in
+  preamble state so delimiters, CRLFs and preamble bytes split across chunk boundaries behave
+  byte-for-byte like the whole-buffer parser; an empty body still resolves to zero parts and
+  `204`, and trailing epilogue bytes after the closing delimiter are ignored. No commit happens
+  until `finish()` returns all parsed parts, so a late parse error leaves the dataset and LSN
+  unchanged.
+- **Tests and gate evidence.** `packages/node/test/multipart-stream.test.ts` (7 tests, no mocks)
+  covers byte-wise chunking parity with `resolveGraphStoreMultipart` for every tested chunk
+  shape including preamble, epilogue, nested containers, `multipart/related` `start` ordering
+  and a missing CRLF before the delimiter; empty bodies, truncated headers/bodies/delimiters,
+  malformed boundary tails and missing delimiters; early header rejection for invalid
+  disposition, relative target, non-HTTP `Content-Location`, empty charset, bad continuation,
+  unsupported transfer encoding, unsupported nested subtype, unsupported media type and a
+  nested container without boundary; real HTTP chunked upload committing both graphs; real HTTP
+  `400` delivered while the request body is still open; and `413` on declared and streamed
+  body limits plus empty-multipart `204` and query-parameter `400`. Local `pnpm run verify`
+  exits 0 with 1097 tests (1096 pass, one `psql` skip, zero fail), all 145 source files at or
+  above 95 percent in every dimension (116 at 100 percent; `http/sparql-protocol.ts`
+  100/100/100/100, `http/server.ts` 99.5/98.33/100/99.5), lint clean across 329 modules and
+  layout gate 11 packages with zero deviations. `pnpm run verify:sparql` exits 0 with unchanged
+  readings (68/68 positive syntax, 41/41 negative syntax, 327/327 query evaluation with 4 named
+  unsupported RIF, 42/42 positive update syntax, 21/21 negative update syntax, 94/94 update
+  evaluation; regimes 3/3 `RDF`, 36/36 `RDFS`, 1/1 `D`, 26/26 `OWL-Direct`).
+- **Documentation correction.** `FROM`/`FROM NAMED` are query dataset clauses; SPARQL 1.1
+  Update modify operations use `USING`/`USING NAMED`, which D-N6af dereferences. Earlier
+  remaining lists that paired "update-time `FROM`/`FROM NAMED`" with streaming MIME parsing
+  were stale and are removed; update-time `USING`/`USING NAMED` dereferencing was already
+  implemented.
+- **Honest remaining.** Named-graph dataset import, update-time OWL entailment,
   `owl-rdf-based` independent rule sets, RIF, cross-volume cache protocol and cost models, the
-  remaining D-O3 coverage packages and Workbench/AI endpoint ablations remain open; update-time
-  variable SERVICE still has no pushdown seeds by design.
+  remaining D-O3 coverage packages and Workbench/AI endpoint ablations remain open; part bodies
+  are still buffered per part until the atomic commit (the raw request is no longer buffered as
+  one body and headers/limits reject early).
 
 ## Rules for future iterations
 
