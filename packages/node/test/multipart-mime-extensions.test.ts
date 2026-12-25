@@ -236,7 +236,7 @@ test('multipart containers resolve related roots, Content-ID ordering, Content-L
   );
 
   const related = parse(
-    'multipart/related; boundary=rel; type="text/turtle"; start="<root>"; start-info="ignored"',
+    'multipart/related; boundary=rel; type="text/turtle"; start="<root>"; start-info="application/x-root; version=2"',
     multipartBody('rel', [
       {
         headers: [

@@ -21,8 +21,13 @@ import {
   formatSparqlResultsTsv,
   formatSparqlResultsXml,
   formatTrigDataset,
+  NQuadsStreamParser,
+  NTriplesStreamParser,
   parseRdfDocument,
+  parseRdfXml,
   parseTurtle,
+  TrigStreamParser,
+  TurtleStreamParser,
   type RdfBnode,
   type RdfDataset,
   type RdfDocumentPayload,
@@ -945,7 +950,7 @@ function hexNibble(byte: number): number | null {
   return null;
 }
 
-function decodeCharsetBytes(bytes: Buffer, label: string, subject: string): string {
+function charsetCodec(label: string, subject: string): string {
   const codec = MULTIPART_CHARSET_ALIASES.get(label);
   if (codec === undefined) {
     throw new NovaError(
@@ -954,6 +959,11 @@ function decodeCharsetBytes(bytes: Buffer, label: string, subject: string): stri
       { charset: label, supported: MULTIPART_CHARSETS },
     );
   }
+  return codec;
+}
+
+function decodeCharsetBytes(bytes: Buffer, label: string, subject: string): string {
+  const codec = charsetCodec(label, subject);
   if (codec === 'iso-8859-1') return bytes.toString('latin1');
   if (codec === 'us-ascii') {
     for (const byte of bytes) {
@@ -975,59 +985,244 @@ function decodeBase64Strict(compact: string, subject: string): Buffer {
   return Buffer.from(compact, 'base64');
 }
 
-function decodeBase64Part(raw: Buffer): Buffer {
-  return decodeBase64Strict(
-    raw.toString('latin1').replace(/[\t\n\r ]+/g, ''),
-    'Content-Transfer-Encoding',
+/** Incremental charset decoder for one multipart part body. */
+interface PartCharsetDecoder {
+  push(bytes: Buffer): string;
+  end(): string;
+}
+
+function createPartCharsetDecoder(contentType: string | undefined): PartCharsetDecoder {
+  const codec = charsetCodec(multipartPartCharset(contentType), 'part');
+  if (codec === 'iso-8859-1') {
+    return { push: (bytes) => bytes.toString('latin1'), end: () => '' };
+  }
+  if (codec === 'us-ascii') {
+    return {
+      push: (bytes) => {
+        for (const byte of bytes) {
+          if (byte > 0x7f) multipartMalformed('multipart part is not valid us-ascii text');
+        }
+        return bytes.toString('latin1');
+      },
+      end: () => '',
+    };
+  }
+  const decoder = new TextDecoder(codec, { fatal: true });
+  const decode = (bytes: Buffer, stream: boolean): string => {
+    try {
+      return decoder.decode(bytes, { stream });
+    } catch {
+      multipartMalformed(`multipart part is not valid ${codec} text`);
+    }
+  };
+  return {
+    push: (bytes) => decode(bytes, true),
+    end: () => decode(Buffer.alloc(0), false),
+  };
+}
+
+/** Incremental Content-Transfer-Encoding decoder for one multipart part body. */
+interface PartTransferDecoder {
+  push(chunk: Buffer): Buffer;
+  end(): void;
+}
+
+function isBase64Byte(code: number): boolean {
+  return (
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    (code >= 0x30 && code <= 0x39) ||
+    code === 0x2b ||
+    code === 0x2f ||
+    code === 0x3d
   );
 }
 
-function decodeQuotedPrintablePart(raw: Buffer): Buffer {
-  const out: number[] = [];
-  let index = 0;
-  while (index < raw.length) {
-    const byte = raw[index]!;
-    if (byte !== 0x3d) {
-      out.push(byte);
-      index += 1;
-      continue;
-    }
-    const first = raw[index + 1];
-    const second = raw[index + 2];
-    if (first === 0x0d && second === 0x0a) {
-      index += 3;
-      continue;
-    }
-    if (first === 0x0a) {
-      index += 2;
-      continue;
-    }
-    if (first === undefined || second === undefined) {
-      multipartMalformed('invalid quoted-printable Content-Transfer-Encoding');
-    }
-    const high = hexNibble(first);
-    const low = hexNibble(second);
-    if (high === null || low === null) {
-      multipartMalformed('invalid quoted-printable Content-Transfer-Encoding');
-    }
-    out.push(high * 16 + low);
-    index += 3;
-  }
-  return Buffer.from(out);
+function createBase64TransferDecoder(): PartTransferDecoder {
+  let group = '';
+  let finished = false;
+  return {
+    push(chunk) {
+      const out: Buffer[] = [];
+      for (const byte of chunk) {
+        if (byte === 0x20 || byte === 0x09 || byte === 0x0d || byte === 0x0a) continue;
+        if (!isBase64Byte(byte) || finished) {
+          multipartMalformed('invalid base64 Content-Transfer-Encoding');
+        }
+        group += String.fromCharCode(byte);
+        if (group.length === 4) {
+          if (!/^(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)$/.test(group)) {
+            multipartMalformed('invalid base64 Content-Transfer-Encoding');
+          }
+          out.push(Buffer.from(group, 'base64'));
+          finished = group.includes('=');
+          group = '';
+        }
+      }
+      return out.length === 0 ? Buffer.alloc(0) : Buffer.concat(out);
+    },
+    end() {
+      if (group.length > 0) multipartMalformed('invalid base64 Content-Transfer-Encoding');
+    },
+  };
 }
 
-function decodeTransferEncoding(raw: Buffer, encoding: string | undefined): Buffer {
-  if (encoding === undefined) return raw;
+function createQuotedPrintableTransferDecoder(): PartTransferDecoder {
+  let pending: Buffer = Buffer.alloc(0);
+  return {
+    push(chunk) {
+      const input = pending.length === 0 ? chunk : Buffer.concat([pending, chunk]);
+      const out: number[] = [];
+      pending = Buffer.alloc(0);
+      let index = 0;
+      while (index < input.length) {
+        const byte = input[index]!;
+        if (byte !== 0x3d) {
+          out.push(byte);
+          index += 1;
+          continue;
+        }
+        const first = input[index + 1];
+        if (first === undefined) {
+          pending = input.subarray(index);
+          break;
+        }
+        if (first === 0x0d) {
+          const second = input[index + 2];
+          if (second === undefined) {
+            pending = input.subarray(index);
+            break;
+          }
+          if (second !== 0x0a) multipartMalformed('invalid quoted-printable Content-Transfer-Encoding');
+          index += 3;
+          continue;
+        }
+        if (first === 0x0a) {
+          index += 2;
+          continue;
+        }
+        const second = input[index + 2];
+        if (second === undefined) {
+          pending = input.subarray(index);
+          break;
+        }
+        const high = hexNibble(first);
+        const low = hexNibble(second);
+        if (high === null || low === null) multipartMalformed('invalid quoted-printable Content-Transfer-Encoding');
+        out.push(high * 16 + low);
+        index += 3;
+      }
+      return out.length === 0 ? Buffer.alloc(0) : Buffer.from(out);
+    },
+    end() {
+      if (pending.length > 0) multipartMalformed('invalid quoted-printable Content-Transfer-Encoding');
+    },
+  };
+}
+
+const IDENTITY_TRANSFER_DECODER: PartTransferDecoder = {
+  push: (chunk) => chunk,
+  end: () => undefined,
+};
+
+function createPartTransferDecoder(encoding: string | undefined): PartTransferDecoder {
+  if (encoding === undefined) return IDENTITY_TRANSFER_DECODER;
   const normalized = encoding.trim().toLowerCase();
-  if (IDENTITY_TRANSFER_ENCODINGS.has(normalized)) return raw;
-  if (normalized === 'base64') return decodeBase64Part(raw);
-  if (normalized === 'quoted-printable') return decodeQuotedPrintablePart(raw);
+  if (IDENTITY_TRANSFER_ENCODINGS.has(normalized)) return IDENTITY_TRANSFER_DECODER;
+  if (normalized === 'base64') return createBase64TransferDecoder();
+  if (normalized === 'quoted-printable') return createQuotedPrintableTransferDecoder();
   throw new NovaError(
     'SPARQL_UNSUPPORTED_MEDIA_TYPE',
     `multipart part transfer encoding ${encoding} is not supported`,
     { transferEncoding: encoding, supported: MULTIPART_TRANSFER_ENCODINGS },
   );
 }
+
+function decodeTransferEncoding(raw: Buffer, encoding: string | undefined): Buffer {
+  const decoder = createPartTransferDecoder(encoding);
+  const decoded = decoder.push(raw);
+  decoder.end();
+  return decoded;
+}
+
+/** Incremental RDF document decoder for one Graph Store multipart leaf part. */
+interface PartRdfDecoder {
+  push(text: string): void;
+  finish(): readonly RdfTriple[];
+}
+
+type PartRdfFactory = (base: string | null, target: string | null) => PartRdfDecoder;
+
+const PART_RDF_FACTORIES: ReadonlyMap<string, PartRdfFactory> = new Map<string, PartRdfFactory>([
+  [
+    RDF_NTRIPLES_MEDIA_TYPE,
+    () => {
+      const parser = new NTriplesStreamParser();
+      return { push: (text) => parser.push(text), finish: () => parser.finish() };
+    },
+  ],
+  [
+    RDF_TURTLE_MEDIA_TYPE,
+    (base) => {
+      const parser = new TurtleStreamParser(base);
+      return { push: (text) => parser.push(text), finish: () => parser.finish() };
+    },
+  ],
+  [
+    RDF_NQUADS_MEDIA_TYPE,
+    (_base, target) => {
+      const parser = new NQuadsStreamParser();
+      return {
+        push: (text) => parser.push(text),
+        finish: () => {
+          const dataset = parser.finish();
+          return selectGraphStoreGraph(
+            {
+              kind: 'dataset',
+              defaultTriples: dataset.defaultGraph,
+              namedGraphs: dataset.namedGraphs,
+            },
+            RDF_NQUADS_MEDIA_TYPE,
+            target,
+          );
+        },
+      };
+    },
+  ],
+  [
+    RDF_TRIG_MEDIA_TYPE,
+    (base, target) => {
+      const parser = new TrigStreamParser(base);
+      return {
+        push: (text) => parser.push(text),
+        finish: () => {
+          const dataset = parser.finish();
+          return selectGraphStoreGraph(
+            {
+              kind: 'dataset',
+              defaultTriples: dataset.defaultGraph,
+              namedGraphs: dataset.namedGraphs,
+            },
+            RDF_TRIG_MEDIA_TYPE,
+            target,
+          );
+        },
+      };
+    },
+  ],
+  [
+    RDF_XML_MEDIA_TYPE,
+    (base) => {
+      const chunks: string[] = [];
+      return {
+        push: (text) => {
+          chunks.push(text);
+        },
+        finish: () => parseRdfXml(chunks.join(''), base),
+      };
+    },
+  ],
+]);
 
 /**
  * Split a header value on semicolons that are outside quoted strings. An
@@ -1333,10 +1528,20 @@ function normalizeContentId(value: string | null, header: string): string | null
 function parseMultipartContainer(contentType: string | undefined): MultipartContainer {
   const mediaType = mediaTypeOf(contentType);
   const boundary = multipartBoundary(contentType);
+  const params = mimeParameters(contentType);
+  const startInfo = params.get('start-info');
+  if (startInfo !== undefined) {
+    if (mediaType !== 'multipart/related') {
+      multipartMalformed('start-info is only valid on multipart/related');
+    }
+    if (!/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(mediaTypeOf(startInfo))) {
+      multipartMalformed('multipart/related start-info must be a media type');
+    }
+    mimeParameters(startInfo);
+  }
   if (mediaType !== 'multipart/related') {
     return { mediaType, boundary, start: null, type: null };
   }
-  const params = mimeParameters(contentType);
   const typeParameter = params.get('type');
   const type = typeParameter === undefined ? '' : mediaTypeOf(typeParameter);
   if (type.length === 0) multipartMalformed('multipart/related requires a type parameter');
@@ -1533,10 +1738,10 @@ function resolvePartBase(
   return resolved.toString();
 }
 
-function orderRelatedParts(
-  rawParts: readonly MultipartRawPart[],
+function orderRelatedParts<T extends { readonly headers: string }>(
+  rawParts: readonly T[],
   container: MultipartContainer,
-): readonly MultipartRawPart[] {
+): readonly T[] {
   if (container.start === null) return rawParts;
   const rootIndex = rawParts.findIndex((raw) => {
     const contentId = normalizeContentId(
@@ -1608,9 +1813,11 @@ function collectMultipartParts(
  * `Content-Transfer-Encoding` (`7bit`, `8bit`, `binary`, `base64` or
  * `quoted-printable`) and a `Content-Location` (absolute or relative to the
  * request URL, inherited by child parts) that serves as the base IRI for
- * relative IRI references. Parts are flattened in document order and blank
- * nodes are standardized apart per leaf part. All parts must parse before the
- * caller commits a revision.
+ * relative IRI references. A `multipart/related` container may also carry an
+ * RFC 2387 `start-info` parameter, which must be a valid media type with valid
+ * nested parameters and is rejected on other container types. Parts are
+ * flattened in document order and blank nodes are standardized apart per leaf
+ * part. All parts must parse before the caller commits a revision.
  */
 export function resolveGraphStoreMultipart(
   request: SparqlProtocolRequest,
@@ -1645,42 +1852,77 @@ export interface GraphStoreMultipartStream {
 
 type MultipartStreamState = 'preamble' | 'boundary-tail' | 'headers' | 'body' | 'done';
 
-/**
- * Validate one top-level part header block as soon as its terminator arrives,
- * before the part body has been received. Uses the same checks as the buffered
- * resolver so an early rejection reports the same error.
- */
-function validateStreamPartHeaders(
-  headersText: string,
-  container: MultipartContainer,
-  requestUrl: URL,
-): void {
-  const headers = parseMultipartHeaders(headersText);
-  const name = multipartPartName(headers, container.mediaType, 0);
-  resolveMultipartTarget(name, null);
-  resolvePartBase(headers.contentLocation, null, requestUrl);
-  decodeTransferEncoding(Buffer.alloc(0), headers.transferEncoding);
-  const mediaType = mediaTypeOf(headers.contentType);
-  if (mediaType.startsWith('multipart/')) {
-    if (!MULTIPART_NESTED_TYPES.includes(mediaType)) {
-      unsupportedNestedMultipart(headers.contentType!);
+interface StreamLeafPart {
+  readonly kind: 'leaf';
+  readonly headers: string;
+  readonly target: string | null;
+  readonly decoder: StreamLeafDecoder;
+}
+
+interface StreamContainerPart {
+  readonly kind: 'container';
+  readonly headers: string;
+  readonly chunks: Buffer[];
+}
+
+type ActiveStreamPart = StreamLeafPart | StreamContainerPart;
+
+type StreamPartNode =
+  | {
+      readonly kind: 'leaf';
+      readonly headers: string;
+      readonly target: string | null;
+      readonly triples: readonly RdfTriple[];
     }
-    parseMultipartContainer(headers.contentType);
-    return;
+  | {
+      readonly kind: 'container';
+      readonly headers: string;
+      readonly body: Buffer;
+    };
+
+/** Decode one leaf part body: transfer encoding, charset and RDF incrementally. */
+class StreamLeafDecoder {
+  readonly #transfer: PartTransferDecoder;
+  readonly #charset: PartCharsetDecoder;
+  readonly #rdf: PartRdfDecoder;
+
+  constructor(
+    mediaType: string,
+    contentType: string | undefined,
+    transferEncoding: string | undefined,
+    base: string | null,
+    target: string | null,
+  ) {
+    this.#transfer = createPartTransferDecoder(transferEncoding);
+    this.#charset = createPartCharsetDecoder(contentType);
+    this.#rdf = PART_RDF_FACTORIES.get(mediaType)!(base, target);
   }
-  multipartPartCharset(headers.contentType);
-  if (mediaType.length > 0 && !GRAPH_STORE_MULTIPART_TYPES.includes(mediaType)) {
-    unsupportedGraphStoreMedia(headers.contentType, GRAPH_STORE_MULTIPART_TYPES);
+
+  push(bytes: Buffer): void {
+    const decoded = this.#transfer.push(bytes);
+    if (decoded.length > 0) this.#rdf.push(this.#charset.push(decoded));
+  }
+
+  finish(): readonly RdfTriple[] {
+    this.#transfer.end();
+    this.#charset.end();
+    return this.#rdf.finish();
   }
 }
 
+/**
+ * Streaming multipart Graph Store body parser. Leaf part bodies are decoded
+ * incrementally as they arrive; nested multipart container bodies are kept
+ * until `finish` and then resolved with the buffered collector.
+ */
 class GraphStoreMultipartParser implements GraphStoreMultipartStream {
   readonly #container: MultipartContainer;
   readonly #requestUrl: URL;
   readonly #delimiter: Buffer;
-  readonly #parts: MultipartRawPart[] = [];
-  #bodyChunks: Buffer[] = [];
-  #headers: string | null = null;
+  readonly #nodes: StreamPartNode[] = [];
+  #part: ActiveStreamPart | null = null;
+  #partCount = 0;
+  #rootSeen = false;
   #pending: Buffer = Buffer.alloc(0);
   #state: MultipartStreamState = 'preamble';
   #sawBytes = false;
@@ -1707,8 +1949,91 @@ class GraphStoreMultipartParser implements GraphStoreMultipartStream {
     if (this.#state === 'headers') multipartMalformed('unterminated part headers');
     if (this.#state === 'body') multipartMalformed('unterminated part body');
     const walk: MultipartWalk = { requestUrl: this.#requestUrl, out: [] };
-    collectMultipartParts(this.#parts, null, null, 0, this.#container, walk);
+    this.#walkNodes(walk);
     return walk.out;
+  }
+
+  #beginPart(headersText: string): ActiveStreamPart {
+    const headers = parseMultipartHeaders(headersText);
+    const name = multipartPartName(headers, this.#container.mediaType, 0);
+    const target = resolveMultipartTarget(name, null);
+    const base = resolvePartBase(headers.contentLocation, null, this.#requestUrl);
+    const mediaType = mediaTypeOf(headers.contentType);
+    const first = this.#partCount === 0;
+    this.#partCount += 1;
+    if (mediaType.startsWith('multipart/')) {
+      if (!MULTIPART_NESTED_TYPES.includes(mediaType)) {
+        unsupportedNestedMultipart(headers.contentType!);
+      }
+      parseMultipartContainer(headers.contentType);
+      return { kind: 'container', headers: headersText, chunks: [] };
+    }
+    let isRoot = false;
+    if (this.#container.mediaType === 'multipart/related') {
+      if (this.#container.start === null) {
+        isRoot = first;
+      } else if (
+        !this.#rootSeen &&
+        normalizeContentId(headers.contentId ?? null, 'Content-ID') === this.#container.start
+      ) {
+        isRoot = true;
+        this.#rootSeen = true;
+      }
+    }
+    const fallback = isRoot ? this.#container.type : null;
+    const rdfMediaType = multipartPartMediaType(headers.contentType, headers.disposition, fallback);
+    if (!GRAPH_STORE_MULTIPART_TYPES.includes(rdfMediaType)) {
+      unsupportedGraphStoreMedia(headers.contentType, GRAPH_STORE_MULTIPART_TYPES);
+    }
+    const decoder = new StreamLeafDecoder(
+      rdfMediaType,
+      headers.contentType,
+      headers.transferEncoding,
+      base,
+      target,
+    );
+    return { kind: 'leaf', headers: headersText, target, decoder };
+  }
+
+  #completePart(body: Buffer): void {
+    const active = this.#part!;
+    this.#part = null;
+    if (active.kind === 'leaf') {
+      if (body.length > 0) active.decoder.push(body);
+      this.#nodes.push({
+        kind: 'leaf',
+        headers: active.headers,
+        target: active.target,
+        triples: active.decoder.finish(),
+      });
+      return;
+    }
+    active.chunks.push(body);
+    this.#nodes.push({
+      kind: 'container',
+      headers: active.headers,
+      body: Buffer.concat(active.chunks),
+    });
+  }
+
+  #walkNodes(walk: MultipartWalk): void {
+    for (const node of orderRelatedParts(this.#nodes, this.#container)) {
+      if (node.kind === 'leaf') {
+        walk.out.push({
+          target: node.target,
+          triples: separatePartBlankNodes(node.triples, walk.out.length),
+        });
+        continue;
+      }
+      const headers = parseMultipartHeaders(node.headers);
+      const name = multipartPartName(headers, this.#container.mediaType, 0);
+      const target = resolveMultipartTarget(name, null);
+      const partBase = resolvePartBase(headers.contentLocation, null, this.#requestUrl);
+      const nested = parseMultipartContainer(headers.contentType);
+      const body = decodeTransferEncoding(node.body, headers.transferEncoding);
+      const children = splitMultipartBody(body, nested.boundary);
+      collectMultipartParts(children, target, partBase, 1, nested, walk);
+    }
   }
 
   #advance(): void {
@@ -1742,8 +2067,7 @@ class GraphStoreMultipartParser implements GraphStoreMultipartStream {
         if (end < 0) return;
         const headers = this.#pending.subarray(0, end).toString('utf8');
         this.#pending = this.#pending.subarray(end + 4);
-        validateStreamPartHeaders(headers, this.#container, this.#requestUrl);
-        this.#headers = headers;
+        this.#part = this.#beginPart(headers);
         this.#state = 'body';
         continue;
       }
@@ -1753,7 +2077,9 @@ class GraphStoreMultipartParser implements GraphStoreMultipartStream {
           const keep = Math.min(this.#pending.length, this.#delimiter.length + 1);
           const flush = this.#pending.length - keep;
           if (flush > 0) {
-            this.#bodyChunks.push(this.#pending.subarray(0, flush));
+            const bytes = this.#pending.subarray(0, flush);
+            if (this.#part!.kind === 'leaf') this.#part!.decoder.push(bytes);
+            else this.#part!.chunks.push(bytes);
             this.#pending = this.#pending.subarray(flush);
           }
           return;
@@ -1762,12 +2088,7 @@ class GraphStoreMultipartParser implements GraphStoreMultipartStream {
         if (body.length >= 2 && body[body.length - 2] === 0x0d && body[body.length - 1] === 0x0a) {
           body = body.subarray(0, body.length - 2);
         }
-        this.#parts.push({
-          headers: this.#headers!,
-          body: Buffer.concat([...this.#bodyChunks, body]),
-        });
-        this.#bodyChunks = [];
-        this.#headers = null;
+        this.#completePart(body);
         this.#pending = this.#pending.subarray(index + this.#delimiter.length);
         this.#state = 'boundary-tail';
         continue;
@@ -1781,8 +2102,14 @@ class GraphStoreMultipartParser implements GraphStoreMultipartStream {
  * Create an incremental parser for a multipart Graph Store request body. The
  * container type, query-parameter rejection and each part's headers are
  * validated as bytes arrive, so a malformed body fails before the request
- * completes; part bodies are fed through the same resolver as
- * {@link resolveGraphStoreMultipart} at {@link GraphStoreMultipartStream.finish}.
+ * completes. Each top-level leaf part body is decoded incrementally through
+ * its Content-Transfer-Encoding, charset and RDF parser, so malformed content
+ * is reported as soon as the offending bytes arrive (RDF/XML leaf bodies are
+ * still buffered because XML syntax needs the complete document). Nested
+ * multipart container parts are buffered until
+ * {@link GraphStoreMultipartStream.finish} and resolved with the same rules as
+ * {@link resolveGraphStoreMultipart}; the result is identical to the buffered
+ * resolver.
  */
 export function createGraphStoreMultipartStream(
   contentType: string | undefined,

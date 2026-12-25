@@ -5510,7 +5510,7 @@ document faces over committed ontology records, with an `ontology` startup block
   evaluation with 4 named unsupported RIF, 42/42 positive update syntax, 21/21 negative update
   syntax, 94/94 update evaluation; regimes 3/3 `RDF`, 36/36 `RDFS`, 1/1 `D`, 26/26
   `OWL-Direct`).
-- **Honest remaining.** Streaming MIME parsing was subsequently implemented by D-N6ao; `multipart/related` `start-info` is accepted and ignored; raw non-ASCII
+- **Honest remaining.** Streaming MIME parsing was subsequently implemented by D-N6ao; `multipart/related` `start-info` was accepted and ignored (now validated as a media type by D-N6as below); raw non-ASCII
   header bytes are decoded as UTF-8 rather than RFC 2047; root `multipart/form-data` parts still
   require a `form-data` disposition; named-graph dataset import, update OWL entailment, update
   `SERVICE ?var` (addressed by D-N6an below), `owl-rdf-based` independent rule sets, RIF,
@@ -5561,8 +5561,8 @@ document faces over committed ontology records, with an `ontology` startup block
   readings (68/68 positive syntax, 41/41 negative syntax, 327/327 query evaluation with 4 named
   unsupported RIF, 42/42 positive update syntax, 21/21 negative update syntax, 94/94 update
   evaluation; regimes 3/3 `RDF`, 36/36 `RDFS`, 1/1 `D`, 26/26 `OWL-Direct`).
-- **Honest remaining.** Streaming MIME parsing (addressed by D-N6ao below), named-graph dataset
-  import, update OWL entailment, `owl-rdf-based` independent rule sets, RIF, cross-volume cache
+- **Honest remaining.** Streaming MIME parsing (addressed by D-N6ao below) and per-part streaming
+  multipart bodies (addressed by D-N6as below), named-graph dataset import, update OWL entailment, `owl-rdf-based` independent rule sets, RIF, cross-volume cache
   protocol and cost models, the remaining D-O3 coverage packages and Workbench/AI endpoint
   ablations remain open; update-time variable SERVICE still has no pushdown seeds by design.
 
@@ -5626,8 +5626,9 @@ document faces over committed ontology records, with an `ontology` startup block
 - **Honest remaining.** Named-graph dataset import (addressed by D-N6ar below), update-time OWL entailment (addressed by D-N6ap below),
   `owl-rdf-based` independent rule sets, RIF, cross-volume cache protocol and cost models, the
   remaining D-O3 coverage packages and Workbench/AI endpoint ablations remain open; part bodies
-  are still buffered per part until the atomic commit (the raw request is no longer buffered as
-  one body and headers/limits reject early).
+  were still buffered per part until the atomic commit (the raw request is no longer buffered as
+  one body and headers/limits reject early; per-part streaming bodies are addressed by D-N6as
+  below).
 
 ## D-N6ap corrections (SPARQL Update OWL entailment regimes)
 
@@ -5686,8 +5687,8 @@ document faces over committed ontology records, with an `ontology` startup block
   3/3 `RDF`, 36/36 `RDFS`, 1/1 `D`, 26/26 `OWL-Direct`).
 - **Honest remaining.** Named-graph dataset import (addressed by D-N6ar below), `owl-rdf-based` independent rule sets and
   classification cache, RIF, cross-volume cache protocol and cost models, the remaining D-O3
-  coverage packages and Workbench/AI endpoint ablations remain open; part bodies are still
-  buffered per part until the atomic commit. OWL update evaluation shares the query-side flat
+  coverage packages and Workbench/AI endpoint ablations remain open; part bodies were still
+  buffered per part until the atomic commit (addressed by D-N6as below). OWL update evaluation shares the query-side flat
   SPARQL-DL fragment, so `OPTIONAL`, `UNION`, `GRAPH`, property paths, subqueries and dataset
   clauses remain outside it by design.
 
@@ -5784,10 +5785,82 @@ document faces over committed ontology records, with an `ontology` startup block
 - **Honest remaining.** The W3C suite has no dataset-document graph-slot cases, so the union
   projection is documented as NovaDB's resolution rather than a spec-mandated behavior; dataset
   clauses still never expose a document's named graphs under their own names, and `LOAD` now
-  imports them only when no `INTO GRAPH` target is given. `owl-rdf-based` independent rule sets
-  and classification cache, RIF, per-part streaming multipart bodies with the remaining MIME
-  parameters, cross-volume cache protocol and cost models, the remaining D-O3 coverage packages
-  and Workbench/AI endpoint ablations remain open.
+  imports them only when no `INTO GRAPH` target is given. Per-part streaming multipart bodies
+  (addressed by D-N6as below), `owl-rdf-based` independent rule sets and classification cache,
+  RIF, cross-volume cache protocol and cost models, the remaining D-O3 coverage packages and
+  Workbench/AI endpoint ablations remain open.
+
+## D-N6as corrections (streaming multipart part bodies)
+
+- **Design gap.** D-N6ao validated headers early but accumulated each part body in memory and
+  parsed it only at `finish()`, so a syntax error deep inside a part was reported only after the
+  whole request arrived and a part body was buffered in full. The remaining MIME parameter
+  `multipart/related` `start-info` was accepted and ignored, and the incremental RDF parsers
+  needed for streaming did not exist.
+- **Implementation.** `packages/node/src/ontology/semantics/turtle.ts` adds
+  `TurtleStreamParser` and `TrigStreamParser`; `packages/node/src/ontology/semantics/ontology.ts`
+  adds `NTriplesStreamParser` and `NQuadsStreamParser`. Turtle/TriG keep a checkpoint before each
+  top-level item and roll back position, base IRI, prefix/blank-node maps, anonymous-node order,
+  triples and named-graph lengths when the buffered text ends inside an item (a private
+  `TurtleTruncated` signal), then retry the pending slice with the next chunk; `finish()` parses
+  the remainder with end-of-input errors and normalizes/remaps blank nodes. N-Triples/N-Quads
+  scan complete statements (IRIs, literals, blank labels, comments) with a pending offset and
+  absorb each statement through `parseNTriples`/`parseNQuads`; `finish()` validates the remainder.
+  Every split point was tested against whole-document parsing; the exhaustive tests exposed and
+  fixed three boundary bugs: an integer followed by a trailing `.` split across chunks (wait for
+  a possible decimal/exponent continuation), a literal followed by the first `^` of a `^^`
+  datatype split across chunks, and the optional `.` after a TriG graph block split from the
+  closing `}`.
+  `packages/node/src/http/sparql-protocol.ts` builds a per-leaf decoder chain
+  (`Content-Transfer-Encoding` -> charset -> RDF) inside `StreamLeafDecoder`: the base64 and
+  quoted-printable decoders are incremental (`=` / `=\r` / `=X` pending state, strict group
+  padding and invalid-character rejection), charset decoding uses streaming `TextDecoder` with
+  fatal errors for UTF-8/UTF-16LE/BE/Windows-1252 and direct byte checks for US-ASCII and
+  ISO-8859-1, and the RDF factories stream Turtle/TriG/N-Triples/N-Quads while buffering
+  RDF/XML until the part boundary. `GraphStoreMultipartParser` feeds each body slice to the
+  active leaf as it arrives (`#completePart` finishes the decoder at the boundary); nested
+  container parts still store their bytes and are resolved by the buffered collector at
+  `finish()`, in `multipart/related` `start` order with container `type` fallback for the root
+  part. `parseMultipartContainer` now requires `start-info` to appear only on
+  `multipart/related`, must match a `type/subtype` media type and must have valid nested
+  parameters.
+- **Semantics.** The container state machine, `\r\n` stripping before boundaries, blank-node
+  separation (`mp<index>_<label>`), target/base resolution and final part order are unchanged;
+  the streamed result is deep-equal to `resolveGraphStoreMultipart` for every chunk pattern
+  tested. Malformed transfer encodings, charset bytes and RDF syntax are rejected at the push
+  that delivers the offending bytes (HTTP `400 E_VALIDATION_FAILED`, `415
+  SPARQL_UNSUPPORTED_MEDIA_TYPE` or `422 SPARQL_PARSE_ERROR` before the request completes).
+  Incomplete encodings are rejected when the part boundary completes the part. A streaming
+  parser never interprets a truncated token as complete: it rolls back and waits, and `finish()`
+  reports the same `SPARQL_PARSE_ERROR` expected feature as the whole-document parser.
+- **Tests and evidence.** `packages/node/test/streaming-bodies.test.ts` adds 14 real tests (no
+  mocks): every-split-point and one-character chunk equivalence for Turtle, TriG, N-Triples and
+  N-Quads (including comments, prefixes/BASE, collections, property lists, escapes, numeric and
+  language-tag boundaries, named graphs, blank-node remapping and duplicate normalization),
+  malformed-input error equivalence across splits, streaming multipart equivalence across all
+  five RDF media types and transfer/charset encodings, early malformed leaf rejection, complete
+  part rejection of truncated encodings, `start-info` validation matrix, deferred nested
+  container bodies and a real-HTTP test proving malformed Turtle content answers `422` before
+  the request body ends. `packages/node/test/multipart-mime-extensions.test.ts` updates the
+  `start-info` fixture to a valid media type. Local `pnpm run verify` exits 0 with 1121 tests
+  (1120 pass, one `psql` skip, zero fail), all 145 source files at or above 95 percent in all
+  four dimensions (117 at 100 percent; `http/sparql-protocol.ts` 100/100/100/100,
+  `ontology/semantics/turtle.ts` 100/100/100/100, `ontology/semantics/ontology.ts`
+  100/100/100/99.74), lint clean across 332 modules and layout gate 11 packages with zero
+  deviations. `pnpm run verify:sparql` exits 0 with unchanged readings (68/68 positive syntax,
+  41/41 negative syntax, 327/327 query evaluation with 4 named unsupported RIF, 42/42 positive
+  update syntax, 21/21 negative update syntax, 94/94 update evaluation; regimes 3/3 `RDF`, 36/36
+  `RDFS`, 1/1 `D`, 26/26 `OWL-Direct`).
+- **Honest remaining.** Nested multipart container part bodies are still buffered until
+  `finish` and resolved by the buffered collector (their leaves do not stream); RDF/XML leaf
+  bodies are buffered until the part boundary because XML well-formedness needs the complete
+  document (their transfer encoding and charset are still validated incrementally). `start-info`
+  is validated as a media type with nested parameters but not otherwise acted on (no
+  `start-info`-selected root interpretation). The W3C suite has no multipart streaming cases, so
+  this surface is proven by the local equivalence matrix rather than an external manifest.
+  `owl-rdf-based` independent rule sets and classification cache, RIF, cross-volume cache
+  protocol and cost models, the remaining D-O3 coverage packages and Workbench/AI endpoint
+  ablations remain open.
 
 ## Rules for future iterations
 

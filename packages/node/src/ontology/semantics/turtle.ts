@@ -35,15 +35,48 @@ interface TurtleState {
   readonly prefixes: Map<string, string>;
   readonly bnodes: Map<string, RdfBnode>;
   readonly anonymous: RdfBnode[];
+  /**
+   * True when `text` is the complete input. While streaming, a failure at the
+   * end of the buffered text is reported as {@link TurtleTruncated} so the
+   * incremental parser can wait for the next chunk instead of rejecting input
+   * that is merely incomplete.
+   */
+  readonly final: boolean;
 }
 
-function parseFailure(state: TurtleState, expected: string): never {
-  const got =
-    state.pos < state.text.length ? state.text.slice(state.pos, state.pos + 16) : '<end of input>';
-  throw new NovaError('SPARQL_PARSE_ERROR', `expected ${expected} but found ${got}`, {
+/** Signals that the input ended in the middle of a statement while streaming. */
+class TurtleTruncated extends Error {
+  readonly reason: NovaError;
+
+  constructor(reason: NovaError) {
+    super(reason.message);
+    this.reason = reason;
+  }
+}
+
+function parseErrorMessage(expected: string, got: string): NovaError {
+  return new NovaError('SPARQL_PARSE_ERROR', `expected ${expected} but found ${got}`, {
     expected,
     got,
   });
+}
+
+function parseFailure(state: TurtleState, expected: string): never {
+  const atEnd = state.pos >= state.text.length;
+  const got = atEnd ? '<end of input>' : state.text.slice(state.pos, state.pos + 16);
+  const error = parseErrorMessage(expected, got);
+  if (!state.final && atEnd) throw new TurtleTruncated(error);
+  throw error;
+}
+
+/**
+ * Report an incomplete construct: a streaming parser waits for more input,
+ * while a complete document reports the same error as {@link parseFailure}.
+ */
+function truncated(state: TurtleState, expected: string): never {
+  const error = parseErrorMessage(expected, '<end of input>');
+  if (state.final) throw error;
+  throw new TurtleTruncated(error);
 }
 
 function labelledBnode(state: TurtleState, label: string): RdfBnode {
@@ -64,11 +97,13 @@ function readBlankNodeLabel(state: TurtleState): RdfBnode {
   const text = state.text;
   let i = state.pos + 2;
   const start = text[i];
-  if (start === undefined || !/[A-Za-z0-9_:]|[^\x00-\x7f]/.test(start)) {
+  if (start === undefined) truncated(state, 'blank node label');
+  if (!/[A-Za-z0-9_:]|[^\x00-\x7f]/.test(start)) {
     parseFailure(state, 'blank node label');
   }
   i += 1;
   while (i < text.length && /[A-Za-z0-9_:.-]|[^\x00-\x7f]/.test(text[i]!)) i += 1;
+  if (i >= text.length && !state.final) truncated(state, 'blank node label');
   while (i > state.pos + 3 && text[i - 1] === '.') i -= 1;
   const label = text.slice(state.pos + 2, i);
   state.pos = i;
@@ -88,6 +123,7 @@ function skipWs(state: TurtleState): void {
 }
 
 function readHex(state: TurtleState, start: number, digits: number): number {
+  if (start + digits > state.text.length && !state.final) truncated(state, 'unicode escape');
   const hex = state.text.slice(start, start + digits);
   if (hex.length !== digits || !/^[0-9A-Fa-f]+$/.test(hex)) parseFailure(state, 'unicode escape');
   const code = Number.parseInt(hex, 16);
@@ -144,13 +180,20 @@ function readIriRef(state: TurtleState, resolve: boolean): string {
   let raw = '';
   for (;;) {
     const ch = text[i];
-    if (ch === undefined) parseFailure(state, 'closing >');
+    if (ch === undefined) {
+      if (!state.final) truncated(state, 'closing >');
+      parseFailure(state, 'closing >');
+    }
     if (ch === '>') {
       i += 1;
       break;
     }
     if (ch === '\\') {
       const marker = text[i + 1];
+      if (marker === undefined) {
+        if (!state.final) truncated(state, 'unicode escape');
+        parseFailure(state, 'unicode escape');
+      }
       const digits = marker === 'u' ? 4 : marker === 'U' ? 8 : 0;
       if (digits === 0) parseFailure(state, 'unicode escape');
       raw += String.fromCodePoint(readHex(state, i + 2, digits));
@@ -170,6 +213,10 @@ function readIriRef(state: TurtleState, resolve: boolean): string {
 function readStringEscape(state: TurtleState): string {
   const text = state.text;
   const marker = text[state.pos + 1];
+  if (marker === undefined) {
+    if (!state.final) truncated(state, 'escape sequence');
+    return parseFailure(state, 'escape sequence');
+  }
   switch (marker) {
     case 't':
       state.pos += 2;
@@ -244,7 +291,10 @@ function readPrefixName(state: TurtleState): string {
     if (!PN_CHAR.test(ch) && ch !== '.') break;
     end += 1;
   }
-  if (text[end] !== ':') parseFailure(state, 'prefix name');
+  if (text[end] !== ':') {
+    if (end >= text.length && !state.final) truncated(state, 'prefix name');
+    parseFailure(state, 'prefix name');
+  }
   const prefix = text.slice(start, end);
   if (prefix.length > 0 && (!PN_START.test(prefix[0]!) || prefix.endsWith('.'))) {
     parseFailure(state, 'prefix name');
@@ -254,8 +304,7 @@ function readPrefixName(state: TurtleState): string {
 }
 
 function hasLocalContinuation(text: string, index: number): boolean {
-  const ch = text[index];
-  if (ch === undefined) return false;
+  const ch = text[index]!;
   return PN_CHAR.test(ch) || ch === ':' || ch === '%' || ch === '\\';
 }
 
@@ -270,7 +319,11 @@ function readPrefixedName(state: TurtleState): string {
     if (ch === undefined) break;
     if (ch === '\\') {
       const escaped = text[state.pos + 1];
-      if (escaped === undefined || !LOCAL_ESCAPES.includes(escaped)) {
+      if (escaped === undefined) {
+        if (!state.final) truncated(state, 'prefixed name escape');
+        parseFailure(state, 'prefixed name escape');
+      }
+      if (!LOCAL_ESCAPES.includes(escaped)) {
         parseFailure(state, 'prefixed name escape');
       }
       local += escaped;
@@ -279,6 +332,7 @@ function readPrefixedName(state: TurtleState): string {
       continue;
     }
     if (ch === '%') {
+      if (state.pos + 3 > text.length && !state.final) truncated(state, 'percent escape');
       const hex = text.slice(state.pos + 1, state.pos + 3);
       if (!/^[0-9A-Fa-f]{2}$/.test(hex)) parseFailure(state, 'percent escape');
       local += `%${hex}`;
@@ -289,6 +343,10 @@ function readPrefixedName(state: TurtleState): string {
     if (ch === '.' && local.length > 0) {
       let lookahead = state.pos + 1;
       while (text[lookahead] === '.') lookahead += 1;
+      if (lookahead >= text.length) {
+        if (!state.final) truncated(state, 'prefixed name');
+        break;
+      }
       if (!hasLocalContinuation(text, lookahead)) break;
       local += '.';
       state.pos += 1;
@@ -304,6 +362,7 @@ function readPrefixedName(state: TurtleState): string {
     state.pos += 1;
     continueLocal = true;
   }
+  if (state.pos >= text.length && !state.final) truncated(state, 'prefixed name');
   const namespace = state.prefixes.get(prefix);
   if (namespace === undefined) parseFailure(state, `declared prefix ${prefix}`);
   return `${namespace}${local}`;
@@ -318,7 +377,16 @@ function readLiteral(state: TurtleState): RdfLiteral {
   const value = readString(state);
   const text = state.text;
   if (text[state.pos] === '@') {
-    const match = LANGTAG_PATTERN.exec(text.slice(state.pos));
+    const rest = text.slice(state.pos);
+    const match = LANGTAG_PATTERN.exec(rest);
+    if (!state.final) {
+      if (match === null) {
+        if (/^@[A-Za-z]*(?:-[A-Za-z0-9]*)?$/.test(rest)) truncated(state, 'language tag');
+      } else {
+        const remainder = rest.slice(match[0].length);
+        if (remainder.length === 0 || remainder === '-') truncated(state, 'language tag');
+      }
+    }
     if (match === null) parseFailure(state, 'language tag');
     state.pos += match[0].length;
     return { kind: 'literal', value, datatype: null, language: match[1]! };
@@ -328,16 +396,41 @@ function readLiteral(state: TurtleState): RdfLiteral {
     skipWs(state);
     return { kind: 'literal', value, datatype: readIriOrPrefixedName(state), language: null };
   }
+  if (!state.final && text[state.pos] === '^' && state.pos + 1 >= text.length) {
+    truncated(state, 'datatype');
+  }
   return { kind: 'literal', value, datatype: null, language: null };
 }
 
 function readNumeric(state: TurtleState): RdfLiteral {
-  const match = NUMERIC_PATTERN.exec(state.text.slice(state.pos));
-  if (match === null) parseFailure(state, 'numeric literal');
+  const rest = state.text.slice(state.pos);
+  const match = NUMERIC_PATTERN.exec(rest);
+  if (match === null) {
+    if (!state.final && /^[+-]?(?:[0-9]*\.?[0-9]*)(?:[eE][+-]?[0-9]*)?$/.test(rest)) {
+      truncated(state, 'numeric literal');
+    }
+    parseFailure(state, 'numeric literal');
+  }
   const raw = match[0];
-  const next = state.text[state.pos + raw.length];
-  if (next !== undefined && NAME_CHAR.test(next)) parseFailure(state, 'numeric literal');
-  state.pos += raw.length;
+  const nextIndex = state.pos + raw.length;
+  if (nextIndex >= state.text.length && !state.final) truncated(state, 'numeric literal');
+  const next = state.text[nextIndex];
+  if (next !== undefined && NAME_CHAR.test(next)) {
+    if (!state.final && /^[eE][+-]?[0-9]*$/.test(rest.slice(raw.length))) {
+      truncated(state, 'numeric literal');
+    }
+    parseFailure(state, 'numeric literal');
+  }
+  // An integer at the end of a stream chunk followed by "." may still grow
+  // into a decimal or exponent literal (for example `1.` followed by `5`).
+  if (
+    !state.final &&
+    next === '.' &&
+    /^\.[0-9]*(?:[eE][+-]?[0-9]*)?$/.test(rest.slice(raw.length))
+  ) {
+    truncated(state, 'numeric literal');
+  }
+  state.pos = nextIndex;
   const datatype = /[eE]/.test(raw)
     ? XSD_DOUBLE
     : raw.includes('.')
@@ -514,6 +607,13 @@ function readDirective(state: TurtleState): boolean {
     readBaseDeclaration(state, false);
     return true;
   }
+  if (
+    !state.final &&
+    rest.length > 0 &&
+    (rest.startsWith('@') ? '@prefix'.startsWith(rest) || '@base'.startsWith(rest) : false)
+  ) {
+    truncated(state, 'directive');
+  }
   return false;
 }
 
@@ -547,6 +647,7 @@ export function parseTurtle(content: string, baseIri: string | null = null): Rdf
     prefixes: new Map<string, string>(),
     bnodes: new Map<string, RdfBnode>(),
     anonymous: [],
+    final: true,
   };
   const triples: RdfTriple[] = [];
   for (;;) {
@@ -556,6 +657,143 @@ export function parseTurtle(content: string, baseIri: string | null = null): Rdf
     readTriplesStatement(state, triples);
   }
   return normalizeTriples(remapAnonymousNodes(state, triples));
+}
+
+/** Mutable parser state carried across incremental Turtle/TriG pushes. */
+interface TurtleStreamCore {
+  base: string | null;
+  readonly prefixes: Map<string, string>;
+  readonly bnodes: Map<string, RdfBnode>;
+  readonly anonymous: RdfBnode[];
+}
+
+/** Snapshot used to roll an incomplete trailing item back before the next chunk. */
+interface TurtleCheckpoint {
+  readonly pos: number;
+  readonly base: string | null;
+  readonly prefixes: number;
+  readonly bnodes: number;
+  readonly anonymous: number;
+}
+
+function streamState(core: TurtleStreamCore, text: string, final: boolean): TurtleState {
+  return {
+    text,
+    pos: 0,
+    base: core.base,
+    prefixes: core.prefixes,
+    bnodes: core.bnodes,
+    anonymous: core.anonymous,
+    final,
+  };
+}
+
+function checkpoint(state: TurtleState): TurtleCheckpoint {
+  return {
+    pos: state.pos,
+    base: state.base,
+    prefixes: state.prefixes.size,
+    bnodes: state.bnodes.size,
+    anonymous: state.anonymous.length,
+  };
+}
+
+function shrinkMap<K, V>(map: Map<K, V>, size: number): void {
+  while (map.size > size) {
+    let last: K | undefined;
+    for (const key of map.keys()) last = key;
+    map.delete(last as K);
+  }
+}
+
+function restoreCheckpoint(state: TurtleState, mark: TurtleCheckpoint): void {
+  state.pos = mark.pos;
+  state.base = mark.base;
+  shrinkMap(state.prefixes, mark.prefixes);
+  shrinkMap(state.bnodes, mark.bnodes);
+  state.anonymous.length = mark.anonymous;
+}
+
+/**
+ * Skip whitespace and comments at the top level of a streamed document. An
+ * unterminated trailing comment while streaming leaves the position at the
+ * `#` marker and returns false so the caller keeps it pending.
+ */
+function skipStreamTrivia(state: TurtleState): boolean {
+  for (;;) {
+    while (state.pos < state.text.length && isWhitespace(state.text[state.pos])) state.pos += 1;
+    if (state.text[state.pos] !== '#') return true;
+    const newline = state.text.indexOf('\n', state.pos);
+    if (newline < 0) {
+      if (state.final) {
+        state.pos = state.text.length;
+        return true;
+      }
+      return false;
+    }
+    state.pos = newline + 1;
+  }
+}
+
+/**
+ * Incremental Turtle parser: each pushed chunk is validated and parsed as far
+ * as complete statements allow, and an incomplete trailing statement (or
+ * unterminated trailing comment) is rolled back and kept pending for the next
+ * chunk. `finish` parses the remainder with end-of-input semantics and returns
+ * the normalized triples.
+ */
+export class TurtleStreamParser {
+  readonly #core: TurtleStreamCore = {
+    base: null,
+    prefixes: new Map<string, string>(),
+    bnodes: new Map<string, RdfBnode>(),
+    anonymous: [],
+  };
+  readonly #triples: RdfTriple[] = [];
+  #pending = '';
+
+  constructor(baseIri: string | null = null) {
+    this.#core.base = baseIri;
+  }
+
+  /** Feed the next decoded text slice; throws as soon as syntax is invalid. */
+  push(text: string): void {
+    if (text.length === 0) return;
+    this.#drain(text, false);
+  }
+
+  /** Finish the stream, validate the remainder and return normalized triples. */
+  finish(): RdfTriple[] {
+    this.#drain('', true);
+    return normalizeTriples(remapAnonymousNodes(streamState(this.#core, '', true), this.#triples));
+  }
+
+  #drain(text: string, final: boolean): void {
+    const state = streamState(this.#core, this.#pending + text, final);
+    for (;;) {
+      if (!skipStreamTrivia(state)) {
+        this.#core.base = state.base;
+        this.#pending = state.text.slice(state.pos);
+        return;
+      }
+      if (state.pos >= state.text.length) break;
+      const mark = checkpoint(state);
+      const triplesBefore = this.#triples.length;
+      try {
+        if (readDirective(state)) continue;
+        readTriplesStatement(state, this.#triples);
+      } catch (error) {
+        if (!(error instanceof TurtleTruncated)) throw error;
+        restoreCheckpoint(state, mark);
+        this.#triples.length = triplesBefore;
+        this.#core.base = state.base;
+        this.#pending = state.text.slice(state.pos);
+        return;
+      }
+    }
+    this.#core.base = state.base;
+    this.#pending = '';
+  }
 }
 
 function anonymousLabelMapping(state: TurtleState): Map<RdfBnode, RdfBnode> {
@@ -621,6 +859,107 @@ function readGraphLabel(state: TurtleState): string | null {
   return readPrefixedName(state);
 }
 
+function trigGraphTarget(named: Map<string, RdfTriple[]>, iri: string): RdfTriple[] {
+  const existing = named.get(iri);
+  if (existing !== undefined) return existing;
+  const created: RdfTriple[] = [];
+  named.set(iri, created);
+  return created;
+}
+
+function parseTrigBlock(state: TurtleState, target: RdfTriple[]): void {
+  skipWs(state);
+  if (state.text[state.pos] !== '{') parseFailure(state, "'{'");
+  state.pos += 1;
+  for (;;) {
+    skipWs(state);
+    if (state.pos >= state.text.length) parseFailure(state, "'}'");
+    if (state.text[state.pos] === '}') {
+      state.pos += 1;
+      return;
+    }
+    const { subject } = readSubject(state, target);
+    readPredicateObjectList(state, subject, target);
+    skipWs(state);
+    if (state.text[state.pos] === '.') {
+      state.pos += 1;
+    } else if (state.text[state.pos] !== '}') {
+      parseFailure(state, "'.' or '}'");
+    }
+  }
+}
+
+/** Parse one top-level TriG item: a directive, a graph block or bare triples. */
+/**
+ * Consume the optional `.` that may follow a graph block. While streaming,
+ * reaching the end of the buffered text after the block is ambiguous: a `.`
+ * may still arrive in the next chunk, so wait for it instead of treating the
+ * block as finished and rejecting the dot as a fresh statement.
+ */
+function finishTrigBlock(state: TurtleState): void {
+  skipWs(state);
+  if (state.text[state.pos] === '.') {
+    state.pos += 1;
+    return;
+  }
+  if (state.pos >= state.text.length && !state.final) truncated(state, "'.' or next item");
+}
+
+function readTrigItem(
+  state: TurtleState,
+  defaultTriples: RdfTriple[],
+  named: Map<string, RdfTriple[]>,
+): void {
+  if (readDirective(state)) return;
+  if (peekWord(state, 'GRAPH')) {
+    state.pos += 5;
+    const label = readGraphLabel(state);
+    if (label === null) parseFailure(state, 'graph label');
+    parseTrigBlock(state, trigGraphTarget(named, label));
+    finishTrigBlock(state);
+    return;
+  }
+  if (state.text[state.pos] === '{') {
+    parseTrigBlock(state, defaultTriples);
+    finishTrigBlock(state);
+    return;
+  }
+  const saved = state.pos;
+  let label: string | null = null;
+  try {
+    label = readGraphLabel(state);
+  } catch (error) {
+    if (error instanceof TurtleTruncated) throw error;
+    label = null;
+  }
+  if (label !== null) {
+    skipWs(state);
+    if (state.text[state.pos] === '{') {
+      parseTrigBlock(state, trigGraphTarget(named, label));
+      finishTrigBlock(state);
+      return;
+    }
+  }
+  state.pos = saved;
+  readTriplesStatement(state, defaultTriples);
+}
+
+function finalizeTrig(
+  state: TurtleState,
+  defaultTriples: readonly RdfTriple[],
+  named: ReadonlyMap<string, readonly RdfTriple[]>,
+): TrigDataset {
+  const mapping = anonymousLabelMapping(state);
+  const namedOut = new Map<string, readonly RdfTriple[]>();
+  for (const [iri, triples] of named) {
+    namedOut.set(iri, normalizeTriples(remapAnonymousNodes(state, triples, mapping)));
+  }
+  return {
+    defaultGraph: normalizeTriples(remapAnonymousNodes(state, defaultTriples, mapping)),
+    namedGraphs: namedOut,
+  };
+}
+
 /**
  * Parse TriG content (named graph blocks over the same Turtle statement
  * syntax). Graph labels are resolved against the document base or prefixes;
@@ -635,82 +974,102 @@ export function parseTrig(content: string, baseIri: string | null = null): TrigD
     prefixes: new Map<string, string>(),
     bnodes: new Map<string, RdfBnode>(),
     anonymous: [],
+    final: true,
   };
   const defaultTriples: RdfTriple[] = [];
   const named = new Map<string, RdfTriple[]>();
-  const graphTarget = (iri: string): RdfTriple[] => {
-    const existing = named.get(iri);
-    if (existing !== undefined) return existing;
-    const created: RdfTriple[] = [];
-    named.set(iri, created);
-    return created;
-  };
-  const parseBlock = (target: RdfTriple[]): void => {
-    skipWs(state);
-    if (state.text[state.pos] !== '{') parseFailure(state, "'{'");
-    state.pos += 1;
-    for (;;) {
-      skipWs(state);
-      if (state.pos >= state.text.length) parseFailure(state, "'}'");
-      if (state.text[state.pos] === '}') {
-        state.pos += 1;
-        return;
-      }
-      const { subject } = readSubject(state, target);
-      readPredicateObjectList(state, subject, target);
-      skipWs(state);
-      if (state.text[state.pos] === '.') {
-        state.pos += 1;
-      } else if (state.text[state.pos] !== '}') {
-        parseFailure(state, "'.' or '}'");
-      }
-    }
-  };
   for (;;) {
     skipWs(state);
-    if (state.pos >= state.text.length) break;
-    if (readDirective(state)) continue;
-    if (peekWord(state, 'GRAPH')) {
-      state.pos += 5;
-      const label = readGraphLabel(state);
-      if (label === null) parseFailure(state, 'graph label');
-      parseBlock(graphTarget(label));
-      skipWs(state);
-      if (state.text[state.pos] === '.') state.pos += 1;
-      continue;
-    }
-    if (state.text[state.pos] === '{') {
-      parseBlock(defaultTriples);
-      skipWs(state);
-      if (state.text[state.pos] === '.') state.pos += 1;
-      continue;
-    }
-    const saved = state.pos;
-    let label: string | null = null;
-    try {
-      label = readGraphLabel(state);
-    } catch {
-      label = null;
-    }
-    if (label !== null) {
-      skipWs(state);
-      if (state.text[state.pos] === '{') {
-        parseBlock(graphTarget(label));
-        skipWs(state);
-        if (state.text[state.pos] === '.') state.pos += 1;
-        continue;
+    if (state.pos >= content.length) break;
+    readTrigItem(state, defaultTriples, named);
+  }
+  return finalizeTrig(state, defaultTriples, named);
+}
+
+/** Checkpoint of a TriG push, covering the dataset graphs in addition to state. */
+interface TrigCheckpoint extends TurtleCheckpoint {
+  readonly defaultTriples: number;
+  readonly named: ReadonlyMap<string, number>;
+}
+
+function trigCheckpoint(
+  state: TurtleState,
+  defaultTriples: readonly RdfTriple[],
+  named: ReadonlyMap<string, readonly RdfTriple[]>,
+): TrigCheckpoint {
+  const lengths = new Map<string, number>();
+  for (const [iri, triples] of named) lengths.set(iri, triples.length);
+  return { ...checkpoint(state), defaultTriples: defaultTriples.length, named: lengths };
+}
+
+function restoreTrigCheckpoint(
+  state: TurtleState,
+  defaultTriples: RdfTriple[],
+  named: Map<string, RdfTriple[]>,
+  mark: TrigCheckpoint,
+): void {
+  restoreCheckpoint(state, mark);
+  defaultTriples.length = mark.defaultTriples;
+  for (const [iri, triples] of named) {
+    const length = mark.named.get(iri);
+    if (length === undefined) named.delete(iri);
+    else triples.length = length;
+  }
+}
+
+/**
+ * Incremental TriG parser with the same rollback model as
+ * {@link TurtleStreamParser}: complete top-level items are parsed eagerly and
+ * the incomplete trailing item is retried when the next chunk arrives.
+ */
+export class TrigStreamParser {
+  readonly #core: TurtleStreamCore = {
+    base: null,
+    prefixes: new Map<string, string>(),
+    bnodes: new Map<string, RdfBnode>(),
+    anonymous: [],
+  };
+  readonly #defaultTriples: RdfTriple[] = [];
+  readonly #named = new Map<string, RdfTriple[]>();
+  #pending = '';
+
+  constructor(baseIri: string | null = null) {
+    this.#core.base = baseIri;
+  }
+
+  /** Feed the next decoded text slice; throws as soon as syntax is invalid. */
+  push(text: string): void {
+    if (text.length === 0) return;
+    this.#drain(text, false);
+  }
+
+  /** Finish the stream, validate the remainder and return the dataset. */
+  finish(): TrigDataset {
+    this.#drain('', true);
+    return finalizeTrig(streamState(this.#core, '', true), this.#defaultTriples, this.#named);
+  }
+
+  #drain(text: string, final: boolean): void {
+    const state = streamState(this.#core, this.#pending + text, final);
+    for (;;) {
+      if (!skipStreamTrivia(state)) {
+        this.#core.base = state.base;
+        this.#pending = state.text.slice(state.pos);
+        return;
+      }
+      if (state.pos >= state.text.length) break;
+      const mark = trigCheckpoint(state, this.#defaultTriples, this.#named);
+      try {
+        readTrigItem(state, this.#defaultTriples, this.#named);
+      } catch (error) {
+        if (!(error instanceof TurtleTruncated)) throw error;
+        restoreTrigCheckpoint(state, this.#defaultTriples, this.#named, mark);
+        this.#core.base = state.base;
+        this.#pending = state.text.slice(state.pos);
+        return;
       }
     }
-    state.pos = saved;
-    readTriplesStatement(state, defaultTriples);
+    this.#core.base = state.base;
+    this.#pending = '';
   }
-  const mapping = anonymousLabelMapping(state);
-  const namedOut = new Map<string, readonly RdfTriple[]>();
-  for (const [iri, triples] of named) {
-    namedOut.set(iri, normalizeTriples(remapAnonymousNodes(state, triples, mapping)));
-  }
-  return {
-    defaultGraph: normalizeTriples(remapAnonymousNodes(state, defaultTriples, mapping)),
-    namedGraphs: namedOut,
-  };
 }

@@ -376,6 +376,202 @@ export function parseNQuads(content: string): {
   return { defaultGraph: normalizeTriples(defaultTriples), namedGraphs: namedOut };
 }
 
+interface StatementScan {
+  readonly start: number;
+  readonly end: number;
+}
+
+/**
+ * Locate the next complete N-Triples/N-Quads statement starting at `from`.
+ * Returns `empty` when only whitespace and complete comments remain,
+ * `incomplete` when a token or the terminating `.` is truncated by the end of
+ * the buffered text, or the slice bounds of a statement ending in `.`.
+ */
+function scanStatement(text: string, from: number): StatementScan | 'incomplete' | 'empty' {
+  let i = from;
+  for (;;) {
+    while (i < text.length && isWhitespace(text[i])) i += 1;
+    if (text[i] === '#') {
+      const newline = text.indexOf('\n', i);
+      if (newline < 0) return 'incomplete';
+      i = newline + 1;
+      continue;
+    }
+    break;
+  }
+  const start = i;
+  if (i >= text.length) return 'empty';
+  for (;;) {
+    if (i >= text.length) return 'incomplete';
+    const ch = text[i]!;
+    if (ch === '#') {
+      const newline = text.indexOf('\n', i);
+      if (newline < 0) return 'incomplete';
+      i = newline + 1;
+      continue;
+    }
+    if (ch === '<') {
+      i += 1;
+      let closed = false;
+      while (i < text.length) {
+        const current = text[i]!;
+        if (current === '>') {
+          i += 1;
+          closed = true;
+          break;
+        }
+        if (current === '\\') {
+          if (i + 1 >= text.length) return 'incomplete';
+          i += 2;
+          continue;
+        }
+        if (isWhitespace(current)) break;
+        i += 1;
+      }
+      if (!closed && i >= text.length) return 'incomplete';
+      continue;
+    }
+    if (ch === '"') {
+      i += 1;
+      let closed = false;
+      while (i < text.length) {
+        const current = text[i]!;
+        if (current === '"') {
+          i += 1;
+          closed = true;
+          break;
+        }
+        if (current === '\\') {
+          if (i + 1 >= text.length) return 'incomplete';
+          i += 2;
+          continue;
+        }
+        if (current === '\n' || current === '\r') break;
+        i += 1;
+      }
+      if (!closed && i >= text.length) return 'incomplete';
+      continue;
+    }
+    if (ch === '_' && text[i + 1] === ':') {
+      let end = i + 2;
+      while (end < text.length && BLANK_LABEL_BODY.test(text[end]!)) end += 1;
+      if (end >= text.length) return 'incomplete';
+      while (end > i + 2 && text[end - 1] === '.') end -= 1;
+      if (end === i + 2) {
+        i += 1;
+        continue;
+      }
+      i = end;
+      continue;
+    }
+    if (ch === '.') return { start, end: i + 1 };
+    i += 1;
+  }
+}
+
+/** Incremental N-Triples parser: complete statements are parsed as they arrive. */
+export class NTriplesStreamParser {
+  readonly #triples: RdfTriple[] = [];
+  #pending = '';
+  #offset = 0;
+
+  /** Feed the next decoded text slice; malformed statements throw immediately. */
+  push(text: string): void {
+    if (text.length === 0) return;
+    this.#drain(text, false);
+  }
+
+  /** Finish the stream, validate the remainder and return normalized triples. */
+  finish(): RdfTriple[] {
+    this.#drain('', true);
+    return normalizeTriples(this.#triples);
+  }
+
+  #drain(text: string, final: boolean): void {
+    if (this.#offset > 0) {
+      this.#pending = this.#pending.slice(this.#offset);
+      this.#offset = 0;
+    }
+    this.#pending += text;
+    for (;;) {
+      const scan = scanStatement(this.#pending, this.#offset);
+      if (scan === 'empty') {
+        this.#pending = '';
+        this.#offset = 0;
+        return;
+      }
+      if (scan === 'incomplete') {
+        if (final) {
+          this.#triples.push(...parseNTriples(this.#pending.slice(this.#offset)));
+          this.#pending = '';
+          this.#offset = 0;
+        }
+        return;
+      }
+      this.#triples.push(...parseNTriples(this.#pending.slice(scan.start, scan.end)));
+      this.#offset = scan.end;
+    }
+  }
+}
+
+/** Incremental N-Quads parser: complete statements are parsed as they arrive. */
+export class NQuadsStreamParser {
+  readonly #defaultTriples: RdfTriple[] = [];
+  readonly #named = new Map<string, RdfTriple[]>();
+  #pending = '';
+  #offset = 0;
+
+  /** Feed the next decoded text slice; malformed statements throw immediately. */
+  push(text: string): void {
+    if (text.length === 0) return;
+    this.#drain(text, false);
+  }
+
+  /** Finish the stream, validate the remainder and return the dataset. */
+  finish(): { readonly defaultGraph: readonly RdfTriple[]; readonly namedGraphs: ReadonlyMap<string, readonly RdfTriple[]> } {
+    this.#drain('', true);
+    const namedGraphs = new Map<string, readonly RdfTriple[]>();
+    for (const [iri, triples] of this.#named) namedGraphs.set(iri, normalizeTriples(triples));
+    return { defaultGraph: normalizeTriples(this.#defaultTriples), namedGraphs };
+  }
+
+  #absorb(statement: string): void {
+    const parsed = parseNQuads(statement);
+    this.#defaultTriples.push(...parsed.defaultGraph);
+    for (const [iri, triples] of parsed.namedGraphs) {
+      const bucket = this.#named.get(iri);
+      if (bucket === undefined) this.#named.set(iri, [...triples]);
+      else bucket.push(...triples);
+    }
+  }
+
+  #drain(text: string, final: boolean): void {
+    if (this.#offset > 0) {
+      this.#pending = this.#pending.slice(this.#offset);
+      this.#offset = 0;
+    }
+    this.#pending += text;
+    for (;;) {
+      const scan = scanStatement(this.#pending, this.#offset);
+      if (scan === 'empty') {
+        this.#pending = '';
+        this.#offset = 0;
+        return;
+      }
+      if (scan === 'incomplete') {
+        if (final) {
+          this.#absorb(this.#pending.slice(this.#offset));
+          this.#pending = '';
+          this.#offset = 0;
+        }
+        return;
+      }
+      this.#absorb(this.#pending.slice(scan.start, scan.end));
+      this.#offset = scan.end;
+    }
+  }
+}
+
 /** Restore a persisted ontology record's tuple list, rejecting corruption. */
 export function parseStoredTriples(tuples: readonly OntologyTripleTuple[]): RdfTriple[] {
   const out: RdfTriple[] = [];

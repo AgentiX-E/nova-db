@@ -1911,13 +1911,19 @@ malformed RDF is `422 SPARQL_PARSE_ERROR`. Part bodies are decoded before parsin
 Windows-1252 or US-ASCII with fatal decoding (an unsupported charset is `415`, invalid bytes
 are `400`), and `Content-Transfer-Encoding` selects identity (`7bit`/`8bit`/`binary`), strict
 padded `base64` or `quoted-printable` with soft line breaks (unsupported encodings are `415`,
-malformed encodings are `400`). Part header fields may be folded across lines; parameter values
+malformed encodings are `400`). Each top-level leaf part body is decoded incrementally through
+its transfer encoding, charset and RDF parser (incremental `TurtleStreamParser`,
+`TrigStreamParser`, `NTriplesStreamParser` and `NQuadsStreamParser` in `ontology/semantics`;
+RDF/XML leaf bodies buffer until the part boundary), so malformed body content fails as soon as
+the offending bytes arrive before the part or request completes (D-N6as); nested multipart
+container bodies are still buffered until `finish` and resolved with the buffered collector. Part header fields may be folded across lines; parameter values
 decode RFC 2231 charset/language extended values (`name*=charset'lang'percent-encoded`) and
 continuation sections (`name*0=...; name*1=...`), and `name`/`filename` decode RFC 2047 `B`/`Q`
 encoded words, with the extended form winning over a plain parameter. A `multipart/related`
 container requires a `type` parameter, uses it as the default media type of its root part and
 moves the part selected by its `start` parameter (matched against the part `Content-ID`) to the
-front; `attachment`/`inline` dispositions are accepted in `related`/`mixed` containers. Part
+front, and its optional RFC 2387 `start-info` parameter must be a media type with valid nested
+parameters (rejected on other container types, D-N6as); `attachment`/`inline` dispositions are accepted in `related`/`mixed` containers. Part
 `Content-ID` values are validated, and a part `Content-Location` (absolute or relative to the
 request URL, inherited by child parts) is the base IRI for relative references; an empty,
 non-HTTP or malformed `Content-Location` is `400`. A part whose media type is `multipart/mixed`,
