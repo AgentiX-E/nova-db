@@ -230,7 +230,7 @@ Errors use `application/problem+json`:
 | `E_ONTOLOGY_UNKNOWN_IRI` | 404 | A grounding term or a traversal start class is not declared in the selected model or ontology document |
 | `E_ONTOLOGY_EPOCH_FENCED` | 409 | A projection request pinned an `epoch` that differs from the published closure epoch; retryable, `context.publishedClosureEpoch` is current |
 | `E_MAPPING_UNKNOWN_TERM` | 422 | A grounded term's bound table or column is absent from the current catalog |
-| `E_SEMANTIC_UNSUPPORTED` | 422 | Language, operator or vector intent outside the core profile (unsupported SQL/Cypher statements and predicates, non-cast extension function calls, `rdf:parseType="Literal"`, vector ordering combined with aggregate projection, a job kind unavailable in the single-node core profile, or SPARQL-DL/OWL entailment query constructs outside the flat `owl-direct` slice; `context.feature` names the refused feature) |
+| `E_SEMANTIC_UNSUPPORTED` | 422 | Language, operator or vector intent outside the core profile (unsupported SQL/Cypher statements and predicates, non-cast extension function calls, `rdf:parseType="Literal"`, vector ordering combined with aggregate projection, a job kind unavailable in the single-node core profile, or SPARQL-DL/OWL entailment query constructs outside the flat `owl-direct` slice; `context.feature` names the refused feature, including `entailment-service` and `entailment-dataset` for entailment-regime queries) |
 | `SPARQL_PARSE_ERROR` | 422 | Malformed SPARQL text, term, escape, prefix or projection; `context` carries `expected` and `got` |
 | `SPARQL_PATH_BUDGET_EXCEEDED` | 422 | Property path exceeded `maxPathSteps`; `context` carries `budget` and `steps` |
 | `SERVICE_IRI_NOT_ALLOWED` | 422 | SPARQL `SERVICE` endpoint or remote `FROM`/`FROM NAMED` graph source (including a redirect target) is malformed or not in `federation.allow`, or a variable endpoint is left unresolved after the discovery bound; `context.allowKey` is the IRI and `context.iri` is set for per-solution variable endpoints |
@@ -478,9 +478,9 @@ query whose dataset includes a remote graph is marked `federated: true`, `verdic
 and `FEDERATED_INSTANT_BOUNDARY` in `boundary.uncovered`, even without a `SERVICE` clause.
 
 OWL 2 Direct entailment queries (D-N6ad) are evaluated by the exported
-`evaluateOwlDirectQuery` (and by the W3C conformance harness) when called with regime
-`owl-direct` or `owl-rdf-based`; the HTTP `/queries` and `/sparql` request bodies do not yet
-accept an entailment-regime selector and continue to use the default SPARQL evaluator. The
+`evaluateOwlDirectQuery` (by the W3C conformance harness, and by the HTTP `/queries` and
+`/sparql` surfaces through the `entailment` selector added by D-N6ae below) when called with
+regime `owl-direct` or `owl-rdf-based`. The
 accepted query slice is a flat SPARQL-DL `SELECT`/`ASK` pattern: `rdf:type`,
 `rdfs:subClassOf`, `rdfs:domain`, `rdfs:range`, `owl:sameAs` and role-assertion triple
 patterns, with `FILTER` limited to `=`, `!=`, `and`, `or`, `not` and `bound`; anonymous
@@ -503,6 +503,49 @@ E_SEMANTIC_UNSUPPORTED` with `context.feature` naming the refusal (`owl-direct-q
 reported by name in the conformance harness; the assessment `owl2dl`/`owl2dl-frozen`
 profiles remain refused separately. Live counts of the W3C entailment-regime manifests are in
 the evaluation protocol.
+
+HTTP entailment regime selection (D-N6ae). `POST /queries` with `lang: "sparql"` accepts an
+optional `entailment` field, and the SPARQL Protocol surface accepts the same name as an
+extension parameter (URL query parameter for `GET` and direct `POST` with
+`application/sparql-query`, form field for `application/x-www-form-urlencoded`). Accepted
+values are `none` (the default plain graph matching), `rdfs` (RDFS closure), `rl` (OWL 2 RL
+closure), `owl-direct` and `owl-rdf-based` (the flat SPARQL-DL tableau fragment). W3C SPARQL
+1.1 Entailment Regimes declares regimes through Service Description predicates
+(`sd:defaultEntailmentRegime`), not a protocol parameter, so `entailment` is a documented
+NovaDB extension and the service description is unchanged. `rdfs` and `rl` materialize the
+bounded closure for the default ontology graph, every named graph and any resolved dataset
+graph independently, then evaluate the query over the closed graphs (so `GRAPH`, `FROM`,
+`FROM NAMED` and protocol dataset selections observe entailed triples per graph).
+`owl-direct` and `owl-rdf-based` evaluate the flat SPARQL-DL fragment over the selected
+ontology graph (or all ontology graphs when `ruleSetId` is omitted) and refuse `SERVICE`,
+query datasets and protocol datasets. Every non-`none` regime refuses `SERVICE` clauses with
+`422 E_SEMANTIC_UNSUPPORTED` and `context.feature: "entailment-service"`; the OWL regimes
+refuse query or protocol datasets with `context.feature: "entailment-dataset"`. An invalid
+regime or a duplicated protocol parameter answers `400 E_VALIDATION_FAILED`
+(`context.parameter: "entailment"`; form requests must carry the field in the form body). An
+inconsistent `rdfs`/`rl` closure answers `422 ONTOLOGY_INCONSISTENT`, closure or tableau
+budget exhaustion answers `422 ONTOLOGY_CLOSURE_BUDGET_EXCEEDED`, and a tableau construct
+outside the slice keeps its named `E_SEMANTIC_UNSUPPORTED` feature. `/queries` responses add
+`entailmentRegime` to `results` (omitted for `none`) and report the operators
+`OWL_ENTAILMENT` plus `OWL_DIRECT_SEMANTICS` or `OWL_RDF_BASED_SEMANTICS` for the OWL regimes;
+`/sparql` responses add the `x-nova-entailment` header when a regime is explicitly selected.
+`POST /v1/ontology/query` keeps its materialized-closure `entailment` vocabulary
+`none`/`rdfs`/`rl`.
+
+```bash
+curl -sS -X POST https://novadb.example/queries \
+  -H 'Content-Type: application/json' \
+  -d '{"lang": "sparql", "ruleSetId": "retail", "entailment": "owl-direct",
+       "text": "SELECT ?x WHERE { ?x a <urn:Order> }"}'
+
+curl -sS 'https://novadb.example/sparql?entailment=rdfs&query=SELECT%20%3Fx%20WHERE%20%7B%20%3Fx%20a%20%3Curn%3AOrder%3E%20%7D' \
+  -H 'Accept: application/sparql-results+json'
+
+curl -sS -X POST https://novadb.example/sparql \
+  -H 'Content-Type: application/x-www-form-urlencoded' \
+  --data-urlencode 'query=ASK { <urn:o1> a <urn:Order> }' \
+  --data-urlencode 'entailment=owl-rdf-based'
+```
 
 `SERVICE` clauses push their left-hand join bindings to the remote endpoint (D-N6r,
 D-N6s, D-N6w). Before fetching, a deterministic seed pass evaluates the query with every `SERVICE`
@@ -589,7 +632,8 @@ Beyond `POST /queries`, NovaDB exposes a SPARQL 1.1 Protocol surface on `/sparql
 `/sparql/dataset` and `/sparql/graph` under the same tenant, authorization and `SERVICE` federation pipeline, including full SPARQL 1.1 Update on `POST /sparql` (D-N6y). Every
 response (including protocol errors) carries `x-novadb-route: novadb/sparql`; successful
 protocol responses are not wrapped in the NovaDB envelope and include `x-nova-applied` with the
-applied LSN.
+applied LSN; query responses that selected an entailment regime also include
+`x-nova-entailment`.
 
 ```bash
 # POST query body (application/sparql-query); default is SPARQL Results JSON
@@ -652,6 +696,7 @@ curl -sS -X POST https://novadb.example/sparql \
 | `POST /sparql` with `application/sparql-query` | Query text is the raw UTF-8 body; dataset parameters may appear in the URL |
 | `POST /sparql` with `application/x-www-form-urlencoded` | Form field `query=` carries the text; dataset parameters must be form fields |
 | `default-graph-uri` / `named-graph-uri` (repeatable) | Select the query dataset, overriding `FROM`/`FROM NAMED`; an absent graph is `404 E_NOT_FOUND`; only named graphs leaves the default graph empty |
+| `entailment` (NovaDB extension, optional) | Selects a query entailment regime: `none` (default), `rdfs`, `rl`, `owl-direct` or `owl-rdf-based`. It is a URL parameter on `GET` and direct `POST` (`application/sparql-query`) and a form field on form `POST`; an invalid or duplicated value is `400 E_VALIDATION_FAILED` (`context.parameter: "entailment"`). `rdfs`/`rl` close the default graph, each named graph and protocol-selected graphs; the OWL regimes refuse protocol datasets (`context.feature: "entailment-dataset"`) and every non-`none` regime refuses `SERVICE` (`context.feature: "entailment-service"`); responses carry `x-nova-entailment` when a regime is selected |
 | `POST /sparql` with `application/sparql-update` or form `update=` | `204` with `x-nova-applied` LSN: full SPARQL 1.1 Update (`INSERT DATA`, `DELETE DATA`, `DELETE`/`INSERT ... WHERE`, `DELETE WHERE`, `WITH`, `USING`/`USING NAMED`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD`, `[SILENT]` and `;`-separated atomic programs); requires `novadb.table:write` (readers `403`), honours `Idempotency-Key` (`409 E_IDEMPOTENCY_CONFLICT` on a conflicting body) and rolls back on any failure |
 | Update request with `using-graph-uri`/`using-named-graph-uri` | Form fields (with a form `update=`) or URL query parameters (with an `application/sparql-update` body) define the `WHERE` dataset, overriding `USING`/`USING NAMED` and `WITH`; an absent selected graph is `404 E_NOT_FOUND`; mixing URL and form parameters or adding `query=` fields is `400 E_VALIDATION_FAILED` |
 | Query-channel update text (`POST /queries`, `application/sparql-query` body starting with `INSERT`, `DELETE`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD` or `WITH`, form `query=`, `?update=` on GET) | `422 WRITE_STATEMENT_REJECTED` (`context.hint: "mutate items through the item API"`; `?update=` carries `context.channel: "update-parameter"`) |

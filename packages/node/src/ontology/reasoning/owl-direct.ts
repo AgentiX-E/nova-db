@@ -2,10 +2,13 @@ import type { JsonValue } from '@agentix-e/novadb-specs';
 import { NovaError } from '../../errors.ts';
 import {
   parseSparqlDlQuery,
+  type SparqlAskResult,
   type SparqlDlFilter,
   type SparqlDlPattern,
   type SparqlDlQuery,
   type SparqlDlSlot,
+  type SparqlResult,
+  type SparqlSelectResult,
 } from '../algebra/sparql.ts';
 import {
   RDF_TYPE_IRI,
@@ -94,6 +97,8 @@ export interface OwlDirectQueryOptions {
   readonly regime?: OwlEntailmentRegime;
   /** Resource limits for each entailment check. */
   readonly limits?: Partial<OwlDirectLimits>;
+  /** Receives the term-level SELECT or ASK result before JSON row encoding. */
+  readonly captureResult?: (result: SparqlResult) => void;
 }
 
 /** Entailment query result: projected rows encoded like SPARQL JSON rows. */
@@ -1653,19 +1658,19 @@ function atomRelation(kb: OwlKnowledgeBase, atom: QueryAtom): Row[] {
 }
 
 /**
- * Evaluate a SELECT or ASK query under OWL 2 Direct entailment using the
- * bounded completion-graph tableau. The supported query fragment covers
- * class assertions (including anonymous class expressions), subclass,
- * domain/range and `owl:sameAs` patterns plus property assertions, joined as
- * a basic graph pattern and filtered by the supported filter subset. Any
- * construct outside the fragment is refused with `E_SEMANTIC_UNSUPPORTED`;
- * budget exhaustion raises `ONTOLOGY_CLOSURE_BUDGET_EXCEEDED`.
+ * Evaluate a SELECT or ASK query under OWL 2 Direct entailment and return the
+ * term-level SPARQL result. The supported query fragment covers class
+ * assertions (including anonymous class expressions), subclass, domain/range
+ * and `owl:sameAs` patterns plus property assertions, joined as a basic graph
+ * pattern and filtered by the supported filter subset. Any construct outside
+ * the fragment is refused with `E_SEMANTIC_UNSUPPORTED`; budget exhaustion
+ * raises `ONTOLOGY_CLOSURE_BUDGET_EXCEEDED`.
  */
-export function evaluateOwlDirectQuery(
+export function evaluateOwlDirectResult(
   text: string,
   triples: readonly RdfTriple[],
   options: OwlDirectQueryOptions = {},
-): OwlEntailmentQueryResult {
+): SparqlSelectResult | SparqlAskResult {
   const regime = options.regime ?? 'owl-direct';
   if (!(OWL_ENTAILMENT_REGIMES as readonly string[]).includes(regime)) {
     return unsupportedOwl('owl-direct-regime', `entailment regime ${String(regime)} is not supported`);
@@ -1686,19 +1691,38 @@ export function evaluateOwlDirectQuery(
     solutions = solutions.filter((row) => query.filters.every((filter) => evaluateFilter(filter, row)));
   }
   if (query.kind === 'ask') {
-    return { variables: [], rows: [{ boolean: solutions.length > 0 }] };
+    return { kind: 'ask', boolean: solutions.length > 0 };
   }
   const variables = query.star
     ? [...new Set(solutions.flatMap((row) => Object.keys(row)))]
         .filter((name) => !name.startsWith('\u0000'))
         .sort()
     : query.variables;
-  const rows = solutions.map((row) => {
+  const rows = solutions.map((row) => variables.map((name) => row[name]));
+  return { kind: 'select', variables, rows };
+}
+
+/**
+ * Evaluate a SELECT or ASK query under OWL 2 Direct entailment and encode the
+ * projected rows in the NovaDB query-row JSON shape.
+ */
+export function evaluateOwlDirectQuery(
+  text: string,
+  triples: readonly RdfTriple[],
+  options: OwlDirectQueryOptions = {},
+): OwlEntailmentQueryResult {
+  const result = evaluateOwlDirectResult(text, triples, options);
+  options.captureResult?.(result);
+  if (result.kind === 'ask') {
+    return { variables: [], rows: [{ boolean: result.boolean }] };
+  }
+  const variables = result.variables;
+  const rows = result.rows.map((row) => {
     const encoded: Record<string, JsonValue> = {};
-    for (const name of variables) {
-      const term = row[name];
+    variables.forEach((name, index) => {
+      const term = row[index];
       encoded[`?${name}`] = term === undefined ? null : termToJson(term);
-    }
+    });
     return encoded;
   });
   return { variables, rows };

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { JsonValue, QueryAnchor } from '@agentix-e/novadb-specs';
+import type { JsonValue, QueryAnchor, QueryEntailmentRegime } from '@agentix-e/novadb-specs';
 import { NovaError, type NovaErrorCode } from '../../errors.ts';
 import {
   RDF_TYPE_IRI,
@@ -50,6 +50,34 @@ export const SPARQL_ALGEBRA_COVERAGE: readonly string[] = [
   'CONSTRUCT',
   'DESCRIBE',
 ];
+
+/**
+ * Entailment regimes accepted by the query faces. `none` is simple graph
+ * matching, `rdfs` and `rl` materialize the RDFS / OWL 2 RL closure, and
+ * `owl-direct` / `owl-rdf-based` evaluate the flat SPARQL-DL fragment with the
+ * query-time completion-graph tableau.
+ */
+export const SPARQL_ENTAILMENT_REGIMES: readonly QueryEntailmentRegime[] = [
+  'none',
+  'rdfs',
+  'rl',
+  'owl-direct',
+  'owl-rdf-based',
+];
+
+/** Parse and validate an entailment regime name accepted by the query faces. */
+export function resolveSparqlEntailment(raw: unknown): QueryEntailmentRegime {
+  if (
+    typeof raw !== 'string' ||
+    !(SPARQL_ENTAILMENT_REGIMES as readonly string[]).includes(raw)
+  ) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `entailment must be one of ${SPARQL_ENTAILMENT_REGIMES.join(', ')}`,
+    );
+  }
+  return raw as QueryEntailmentRegime;
+}
 
 /** Maximum distinct path nodes visited before the poison-graph guard trips. */
 export const SPARQL_MAX_PATH_NODES = 1024;

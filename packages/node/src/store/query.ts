@@ -2,6 +2,7 @@ import type {
   JsonValue,
   OntologyRecord,
   QueryAnchor,
+  QueryEntailmentRegime,
   QueryResponse,
   StoredItem,
 } from '@agentix-e/novadb-specs';
@@ -12,7 +13,9 @@ import {
   ASSESS_PROFILES,
   DEFAULT_REASONING_PROFILE,
   evaluateAssessment,
+  evaluateOwlDirectQuery,
   resolveAssessmentProfile,
+  resolveSparqlEntailment,
   type AssessProfile,
 } from '../ontology/index.ts';
 import {
@@ -27,6 +30,7 @@ import {
   type RdfTerm,
   type SparqlDataset,
   type SparqlDatasetSelection,
+  type SparqlEvaluation,
   type SparqlRemoteSlice,
   type SparqlResult,
   type SparqlServicePushdownLimits,
@@ -58,6 +62,7 @@ const QUERY_BODY_KEYS: readonly string[] = [
   'closureEpoch',
   'consistencyLevel',
   'profile',
+  'entailment',
 ];
 const FIELD_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const MAX_PATH_STEPS_LIMIT = 4096;
@@ -737,6 +742,82 @@ export function assembleQueryDataset(
   return { defaultGraph, namedGraphs };
 }
 
+function entailmentServiceRefusal(text: string, entailment: QueryEntailmentRegime): void {
+  if (collectSparqlServices(text).length > 0) {
+    throw new NovaError(
+      'E_SEMANTIC_UNSUPPORTED',
+      `SERVICE clauses are not supported with entailment regime ${entailment}`,
+      { feature: 'entailment-service' },
+    );
+  }
+}
+
+function entailmentClosure(
+  triples: readonly RdfTriple[],
+  entailment: QueryEntailmentRegime,
+): readonly RdfTriple[] {
+  return evaluateAssessment({
+    ruleSetId: 'query',
+    triples,
+    assertions: [],
+    profile: entailment === 'rdfs' ? 'rdfs' : 'owl2rl',
+  }).closure;
+}
+
+function evaluateSparqlUnderEntailment(
+  text: string,
+  entailment: Exclude<QueryEntailmentRegime, 'none'>,
+  env: QueryEnvironment,
+  ruleSetId: string | undefined,
+  maxPathSteps: number,
+  options: QueryExecuteOptions | undefined,
+): SparqlEvaluation {
+  if (entailment === 'owl-direct' || entailment === 'owl-rdf-based') {
+    if (options?.resolvedDataset !== undefined || options?.dataset !== undefined) {
+      throw new NovaError(
+        'E_SEMANTIC_UNSUPPORTED',
+        `query datasets are not supported with entailment regime ${entailment}`,
+        { feature: 'entailment-dataset' },
+      );
+    }
+    const owl = evaluateOwlDirectQuery(text, env.ontologiesOf(ruleSetId), {
+      regime: entailment,
+      ...(options?.captureResult === undefined ? {} : { captureResult: options.captureResult }),
+    });
+    return {
+      rows: owl.rows,
+      operators: [
+        'OWL_ENTAILMENT',
+        entailment === 'owl-direct' ? 'OWL_DIRECT_SEMANTICS' : 'OWL_RDF_BASED_SEMANTICS',
+      ],
+      federated: false,
+      anchors: [],
+    };
+  }
+  const triples = entailmentClosure(env.ontologiesOf(ruleSetId), entailment);
+  const namedGraphs = new Map<string, readonly RdfTriple[]>();
+  for (const [iri, graph] of env.namedGraphsOf(ruleSetId)) {
+    namedGraphs.set(iri, entailmentClosure(graph, entailment));
+  }
+  const resolved = options?.resolvedDataset;
+  const closedResolved: SparqlDataset | undefined =
+    resolved === undefined
+      ? undefined
+      : {
+          defaultGraph: entailmentClosure(resolved.defaultGraph, entailment),
+          namedGraphs: new Map(
+            [...resolved.namedGraphs].map(([iri, graph]) => [iri, entailmentClosure(graph, entailment)]),
+          ),
+        };
+  const dataset = closedResolved ?? resolveDatasetOverride(options?.dataset, namedGraphs);
+  return evaluateSparql(text, triples, {
+    maxPathSteps,
+    namedGraphs,
+    ...(dataset === undefined ? {} : { dataset }),
+    ...(options?.captureResult === undefined ? {} : { captureResult: options.captureResult }),
+  });
+}
+
 function executeSparqlQuery(
   body: Record<string, unknown>,
   env: QueryEnvironment,
@@ -768,6 +849,9 @@ function executeSparqlQuery(
   }
   const manifestId = requireManifestExists(body, env);
   const { boundary, snapshot } = snapshotOf(body, manifestId);
+  const entailment =
+    body.entailment === undefined ? 'none' : resolveSparqlEntailment(body.entailment);
+  if (entailment !== 'none') entailmentServiceRefusal(text, entailment);
   if (options?.collectServices !== undefined) {
     options.collectServices.push(...collectSparqlServices(text));
     return buildResponse(
@@ -784,33 +868,47 @@ function executeSparqlQuery(
   const namedGraphs = env.namedGraphsOf(ruleSetId);
   const dataset =
     options?.resolvedDataset ?? resolveDatasetOverride(options?.dataset, namedGraphs);
-  const evaluation = evaluateSparql(text, env.ontologiesOf(ruleSetId), {
-    maxPathSteps,
-    namedGraphs,
-    ...(dataset === undefined ? {} : { dataset }),
-    ...(options?.remote === undefined ? {} : { remote: options.remote }),
-    ...(probe === undefined
-      ? {}
-      : { probeServices: (key: string, iri: string) => probe.push({ key, iri }) }),
-    ...(options?.seedServices === undefined ? {} : { seedServices: options.seedServices }),
-    ...(options?.captureResult === undefined ? {} : { captureResult: options.captureResult }),
-    ...(options?.pushdown === undefined ? {} : { pushdown: options.pushdown }),
-  });
+  const evaluation =
+    entailment === 'none'
+      ? evaluateSparql(text, env.ontologiesOf(ruleSetId), {
+          maxPathSteps,
+          namedGraphs,
+          ...(dataset === undefined ? {} : { dataset }),
+          ...(options?.remote === undefined ? {} : { remote: options.remote }),
+          ...(probe === undefined
+            ? {}
+            : { probeServices: (key: string, iri: string) => probe.push({ key, iri }) }),
+          ...(options?.seedServices === undefined ? {} : { seedServices: options.seedServices }),
+          ...(options?.captureResult === undefined ? {} : { captureResult: options.captureResult }),
+          ...(options?.pushdown === undefined ? {} : { pushdown: options.pushdown }),
+        })
+      : evaluateSparqlUnderEntailment(
+          text,
+          entailment,
+          env,
+          ruleSetId,
+          maxPathSteps,
+          options,
+        );
   const limit = bodyLimit ?? env.defaultPageSize;
   const page = paginateByIndex(evaluation.rows as readonly JsonValue[], body.cursor as string | undefined, limit, env);
   const base = buildResponse(page, evaluation.operators, env, manifestId, snapshot, boundary);
+  const resulted: QueryExecution =
+    entailment === 'none'
+      ? base
+      : { results: { ...base.results, entailmentRegime: entailment }, applied: base.applied };
   const graphAnchors = options?.remoteGraphAnchors ?? [];
-  if (!evaluation.federated && graphAnchors.length === 0) return base;
+  if (!evaluation.federated && graphAnchors.length === 0) return resulted;
   const results: QueryResponse = {
-    ...base.results,
+    ...resulted.results,
     federated: true,
     verdict: 'UNVERIFIED',
     anchors: [...graphAnchors, ...evaluation.anchors],
     boundary: {
-      uncovered: [...base.results.boundary.uncovered, FEDERATED_INSTANT_BOUNDARY],
+      uncovered: [...resulted.results.boundary.uncovered, FEDERATED_INSTANT_BOUNDARY],
     },
   };
-  return { results, applied: base.applied };
+  return { results, applied: resulted.applied };
 }
 
 const ONTOLOGY_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
@@ -935,6 +1033,9 @@ export function executeQuery(
   const lang = body.lang;
   if (typeof lang !== 'string' || !QUERY_LANGS.includes(lang)) {
     throw new NovaError('E_VALIDATION_FAILED', `lang must be one of ${QUERY_LANGS.join(', ')}`);
+  }
+  if (body.entailment !== undefined && lang !== 'sparql') {
+    throw new NovaError('E_VALIDATION_FAILED', 'entailment is only supported with lang sparql');
   }
   if (body.freshness !== undefined && !FRESHNESS.includes(String(body.freshness))) {
     throw new NovaError('E_VALIDATION_FAILED', `freshness must be one of ${FRESHNESS.join(', ')}`);

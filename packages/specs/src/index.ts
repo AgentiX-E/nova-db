@@ -141,6 +141,7 @@ export type {
 } from './core/ontology.ts';
 export type {
   QueryAnchor,
+  QueryEntailmentRegime,
   QueryFreshness,
   QueryLang,
   QueryPerGroupWatermark,

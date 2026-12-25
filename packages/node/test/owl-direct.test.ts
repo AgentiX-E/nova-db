@@ -7,10 +7,12 @@ import {
   OWL_DIRECT_MAX_STEPS,
   OWL_ENTAILMENT_REGIMES,
   evaluateOwlDirectQuery,
+  evaluateOwlDirectResult,
   parseNTriples,
   parseSparqlDlQuery,
   type OwlEntailmentQueryResult,
   type RdfTriple,
+  type SparqlResult,
 } from '../src/ontology/index.ts';
 
 const RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#';
@@ -1307,4 +1309,39 @@ test('empty oneOf, merged anonymous witnesses and duplicate role targets are cov
     variables: [],
     rows: [{ boolean: false }],
   });
+});
+
+test('evaluateOwlDirectResult returns term rows and captureResult mirrors encoded rows', () => {
+  const triples = graph([
+    t(ex('C'), `${RDF}type`, `<${OWL}Class>`),
+    t(ex('D'), `${RDF}type`, `<${OWL}Class>`),
+    t(ex('C'), `${RDFS}subClassOf`, ex('D')),
+    t(ex('a'), `${RDF}type`, ex('C')),
+  ]);
+  const selectQuery = `${STANDARD_PREFIXES}SELECT ?x WHERE { ?x a ex:D }`;
+  const select = evaluateOwlDirectResult(selectQuery, triples);
+  assert.equal(select.kind, 'select');
+  if (select.kind === 'select') {
+    assert.deepEqual(select.variables, ['x']);
+    assert.equal(select.rows.length, 1);
+    assert.deepEqual(select.rows[0]?.[0], { kind: 'iri', iri: `${EX}a` });
+  }
+  const ask = evaluateOwlDirectResult(`${STANDARD_PREFIXES}ASK { ex:a a ex:D }`, triples);
+  assert.deepEqual(ask, { kind: 'ask', boolean: true });
+
+  let captured: SparqlResult | undefined;
+  const encoded = evaluateOwlDirectQuery(selectQuery, triples, {
+    captureResult: (result) => {
+      captured = result;
+    },
+  });
+  assert.deepEqual(captured, select);
+  assert.deepEqual(encoded, { variables: ['x'], rows: [{ '?x': `<${EX}a>` }] });
+
+  const captures: SparqlResult[] = [];
+  const encodedAsk = evaluateOwlDirectQuery(`${STANDARD_PREFIXES}ASK { ex:a a ex:C }`, triples, {
+    captureResult: (result) => captures.push(result),
+  });
+  assert.deepEqual(captures, [{ kind: 'ask', boolean: true }]);
+  assert.deepEqual(encodedAsk, { variables: [], rows: [{ boolean: true }] });
 });

@@ -1,6 +1,18 @@
 /** Languages accepted by the unified POST /queries entry point. */
 export type QueryLang = 'sql' | 'cypher' | 'sparql' | 'assess';
 
+/**
+ * Entailment regime selectable on a SPARQL query: plain graph matching
+ * (`none`), RDFS or OWL 2 RL materialized closure, or the query-time OWL 2
+ * Direct / RDF-Based tableau regimes.
+ */
+export type QueryEntailmentRegime =
+  | 'none'
+  | 'rdfs'
+  | 'rl'
+  | 'owl-direct'
+  | 'owl-rdf-based';
+
 export type QueryFreshness = 'LATEST' | 'READ_YOUR_WRITES';
 export type QueryScope = 'GROUP' | 'ALL_GROUPS';
 
@@ -49,4 +61,6 @@ export interface QueryResponse {
   readonly closureEpoch?: number;
   readonly closureDigest?: string;
   readonly reasoningProfile?: string;
+  /** Entailment regime applied to a SPARQL query; omitted for simple entailment. */
+  readonly entailmentRegime?: QueryEntailmentRegime;
 }

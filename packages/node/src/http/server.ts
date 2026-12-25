@@ -1673,7 +1673,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       engine,
       serviceFederation,
       remoteGraphs,
-      { lang: 'sparql', text: resolved.text },
+      {
+        lang: 'sparql',
+        text: resolved.text,
+        ...(resolved.entailment === undefined ? {} : { entailment: resolved.entailment }),
+      },
       ctx.tenant,
       {
         captureResult: (captured) => {
@@ -1691,7 +1695,13 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       raw: {
         status: 200,
         contentType: rendered.contentType,
-        headers: { ...rendered.headers, 'x-nova-applied': String(outcome.applied) },
+        headers: {
+          ...rendered.headers,
+          'x-nova-applied': String(outcome.applied),
+          ...(resolved.entailment === undefined
+            ? {}
+            : { 'x-nova-entailment': resolved.entailment }),
+        },
         body: rendered.body,
       },
     };

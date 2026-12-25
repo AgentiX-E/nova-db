@@ -1,3 +1,4 @@
+import type { QueryEntailmentRegime } from '@agentix-e/novadb-specs';
 import { isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
 import {
@@ -6,6 +7,7 @@ import {
   RDF_TRIG_MEDIA_TYPE,
   RDF_TURTLE_MEDIA_TYPE,
   RDF_XML_MEDIA_TYPE,
+  SPARQL_ENTAILMENT_REGIMES,
   SPARQL_RESULTS_CSV_MEDIA_TYPE,
   SPARQL_RESULTS_JSON_MEDIA_TYPE,
   SPARQL_RESULTS_TEXT_TSV_MEDIA_TYPE,
@@ -48,6 +50,7 @@ const SPARQL_QUERY_PARAMS: ReadonlySet<string> = new Set([
   'update',
   'default-graph-uri',
   'named-graph-uri',
+  'entailment',
 ]);
 const DATASET_PARAMS: ReadonlySet<string> = new Set(['default-graph-uri', 'named-graph-uri']);
 const USING_PARAMS: ReadonlySet<string> = new Set(['using-graph-uri', 'using-named-graph-uri']);
@@ -300,10 +303,11 @@ function mediaTypeOf(contentType: string | undefined): string {
   return contentType.split(';')[0]!.trim().toLowerCase();
 }
 
-/** Resolved SPARQL Protocol query: text plus optional protocol dataset selection. */
+/** Resolved SPARQL Protocol query: text plus optional dataset and entailment. */
 export interface ResolvedSparqlQuery {
   readonly text: string;
   readonly dataset: SparqlDatasetSelection | null;
+  readonly entailment?: QueryEntailmentRegime;
 }
 
 /** Inputs needed to resolve a SPARQL Protocol query or update request. */
@@ -344,6 +348,38 @@ function formDatasetValues(name: string, raw: unknown): string[] {
   throw new NovaError('E_VALIDATION_FAILED', `form field ${name} must be a string`);
 }
 
+function entailmentValue(raw: string): QueryEntailmentRegime {
+  if (!(SPARQL_ENTAILMENT_REGIMES as readonly string[]).includes(raw)) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `entailment must be one of ${SPARQL_ENTAILMENT_REGIMES.join(', ')}`,
+      { parameter: 'entailment' },
+    );
+  }
+  return raw as QueryEntailmentRegime;
+}
+
+function urlEntailment(params: URLSearchParams): QueryEntailmentRegime | undefined {
+  const values = params.getAll('entailment');
+  if (values.length === 0) return undefined;
+  if (values.length > 1) {
+    throw new NovaError('E_VALIDATION_FAILED', 'entailment must be supplied at most once', {
+      parameter: 'entailment',
+    });
+  }
+  return entailmentValue(values[0]!);
+}
+
+function formEntailment(raw: unknown): QueryEntailmentRegime | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') {
+    throw new NovaError('E_VALIDATION_FAILED', 'form field entailment must be a string', {
+      parameter: 'entailment',
+    });
+  }
+  return entailmentValue(raw);
+}
+
 /**
  * Resolve the SPARQL query text and optional dataset selection of a GET, HEAD
  * or POST protocol request. Update requests are refused with
@@ -369,6 +405,7 @@ export function resolveSparqlQueryRequest(request: SparqlProtocolRequest): Resol
     'named-graph-uri',
     request.url.searchParams.getAll('named-graph-uri'),
   );
+  const urlEntailmentRegime = urlEntailment(request.url.searchParams);
   if (request.method === 'GET' || request.method === 'HEAD') {
     const query = request.url.searchParams.get('query');
     if (query === null) {
@@ -377,6 +414,7 @@ export function resolveSparqlQueryRequest(request: SparqlProtocolRequest): Resol
     return {
       text: nonEmptyQuery(query, 'query parameter'),
       dataset: datasetSelection(urlDefaults, urlNamed),
+      ...(urlEntailmentRegime === undefined ? {} : { entailment: urlEntailmentRegime }),
     };
   }
   if (request.url.searchParams.has('query')) {
@@ -390,6 +428,7 @@ export function resolveSparqlQueryRequest(request: SparqlProtocolRequest): Resol
     return {
       text: nonEmptyQuery(request.body.toString('utf8'), 'application/sparql-query body'),
       dataset: datasetSelection(urlDefaults, urlNamed),
+      ...(urlEntailmentRegime === undefined ? {} : { entailment: urlEntailmentRegime }),
     };
   }
   if (mediaType === SPARQL_UPDATE_MEDIA_TYPE) {
@@ -402,11 +441,25 @@ export function resolveSparqlQueryRequest(request: SparqlProtocolRequest): Resol
         'SPARQL form requests must carry dataset parameters in the form body',
       );
     }
+    if (urlEntailmentRegime !== undefined) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        'SPARQL form requests must carry entailment in the form body',
+        { parameter: 'entailment' },
+      );
+    }
     if (!isPlainObject(request.body)) {
       throw new NovaError('E_VALIDATION_FAILED', 'SPARQL form body is required');
     }
     for (const name of Object.keys(request.body)) {
-      if (name === 'query' || name === 'update' || DATASET_PARAMS.has(name)) continue;
+      if (
+        name === 'query' ||
+        name === 'update' ||
+        name === 'entailment' ||
+        DATASET_PARAMS.has(name)
+      ) {
+        continue;
+      }
       throw new NovaError('E_VALIDATION_FAILED', `form field ${name} is not supported here`);
     }
     if (Object.prototype.hasOwnProperty.call(request.body, 'update')) {
@@ -424,9 +477,11 @@ export function resolveSparqlQueryRequest(request: SparqlProtocolRequest): Resol
     if (typeof query !== 'string') {
       throw new NovaError('E_VALIDATION_FAILED', 'SPARQL form field query is required');
     }
+    const formEntailmentRegime = formEntailment(request.body['entailment']);
     return {
       text: nonEmptyQuery(query, 'query form field'),
       dataset: datasetSelection(formDefaults, formNamed),
+      ...(formEntailmentRegime === undefined ? {} : { entailment: formEntailmentRegime }),
     };
   }
   throw new NovaError(

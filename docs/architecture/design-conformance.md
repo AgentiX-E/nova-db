@@ -4967,8 +4967,9 @@ document faces over committed ontology records, with an `ontology` startup block
   `scripts/verify-sparql-conformance.mjs` routes `owl-direct` and `owl-rdf-based` declarations
   through `evaluateOwlDirectQuery` instead of the RDFS saturator and reports per-regime
   `declared`/`pass`/`fail` counts for `owl-direct` and `owl-rdf-based`. The evaluator is exported
-  from the ontology index, but the HTTP `/queries` and `/sparql` request surfaces do not yet
-  accept an entailment-regime selector and continue to run `evaluateSparql`.
+  from the ontology index; at the D-N6ad readback the HTTP `/queries` and `/sparql` request
+  surfaces did not yet accept an entailment-regime selector and ran `evaluateSparql` (the
+  selector is added by D-N6ae below).
 - **Correctness.** `rdfs:domain` and `rdfs:range` now participate in instance entailment as
   GCIs, so an individual typed only through a domain/range axiom is derived correctly (the
   previous omission was a real semantic gap). Negation of `owl:oneOf`/`owl:hasValue` is
@@ -5020,12 +5021,90 @@ document faces over committed ontology records, with an `ontology` startup block
   unique names (`owl:differentFrom` is not used to keep nodes apart in an open world). There
   is no persistent precomputed OWL classification cache, no update-time OWL entailment
   (`INSERT`/`DELETE` with entailment regimes), no OWL-RDF-Based-specific rule set beyond
-  routing those declarations through the same evaluator, and no HTTP query-request parameter
-  exposing the regime selector yet (the evaluator is currently reached through the package
-  export and the W3C conformance harness). Cases that also declare
+  routing those declarations through the same evaluator; the HTTP regime selector was not yet
+  exposed at the D-N6ad readback (it is added by D-N6ae below). Cases that also declare
   `D`/`RDFS`/`RDF` are scored under those wider regimes by the harness's fixed regime
   priority, so `owl-direct` reports 26 declared cases (18 declaring only `OWL-Direct` and 8
   declaring both `OWL-Direct` and `OWL-RDF-Based`).
+
+## D-N6ae corrections (HTTP entailment regime selection)
+
+- **Gap.** D-N6ad shipped the OWL 2 Direct tableau evaluator and the W3C harness routes
+  OWL-regime cases through it, but no live HTTP query surface could select an entailment
+  regime: `POST /queries` with `lang: "sparql"` and the SPARQL Protocol surface always ran
+  `evaluateSparql` over asserted triples, so the OWL engine and the RDFS/OWL-RL closures were
+  unreachable for clients. W3C SPARQL 1.1 Entailment Regimes declares regimes through SPARQL
+  1.1 Service Description predicates (`sd:defaultEntailmentRegime` /
+  `sd:entailmentRegime`) rather than a protocol parameter, so the product extension is
+  documented explicitly and the service description is left unchanged.
+- **Implementation.** `packages/specs/src/core/query.ts` adds the shared
+  `QueryEntailmentRegime` union (`none`, `rdfs`, `rl`, `owl-direct`, `owl-rdf-based`) and an
+  optional `QueryResponse.entailmentRegime`. `packages/node/src/ontology/algebra/sparql.ts`
+  exports `SPARQL_ENTAILMENT_REGIMES` and `resolveSparqlEntailment` for the same vocabulary.
+  `packages/node/src/ontology/reasoning/owl-direct.ts` factors the tableau core into
+  `evaluateOwlDirectResult`, which returns the term-level `SparqlSelectResult`/`SparqlAskResult`
+  and lets `evaluateOwlDirectQuery` encode the existing JSON rows once, with an optional
+  `captureResult` callback so protocol renderers receive terms without a second tableau run.
+  `packages/node/src/store/query.ts` adds `entailment` to the `/queries` body keys: `none`
+  keeps the existing `evaluateSparql` call, `rdfs` and `rl` materialize the bounded
+  `evaluateAssessment` closure for the default ontology graph, every named graph and any
+  resolved dataset graph independently before `evaluateSparql` (each SPARQL active graph is
+  entailed by its own triples, per the W3C dataset rule), and `owl-direct` / `owl-rdf-based`
+  route to `evaluateOwlDirectQuery` with operators `OWL_ENTAILMENT` plus
+  `OWL_DIRECT_SEMANTICS` or `OWL_RDF_BASED_SEMANTICS`. Every non-`none` regime refuses
+  `SERVICE` clauses with `E_SEMANTIC_UNSUPPORTED` (`feature: "entailment-service"`); the OWL
+  regimes refuse query or protocol datasets with `entailment-dataset` because the tableau
+  evaluates one graph. The response echoes `entailmentRegime` only when a non-`none` regime is
+  selected. `packages/node/src/http/sparql-protocol.ts` accepts the `entailment` parameter on
+  GET, direct POST (URL parameter) and form POST (form field, rejected when supplied in the
+  URL or repeated), rejects invalid or duplicated values with `E_VALIDATION_FAILED`
+  (`context.parameter: "entailment"`), and leaves the update channel unchanged so `entailment`
+  on an update answers `E_VALIDATION_FAILED`. `packages/node/src/http/server.ts` forwards the
+  resolved regime into the protocol query body and adds an `x-nova-entailment` response header
+  when one is selected. `POST /v1/ontology/query` keeps its `none`/`rdfs`/`rl`
+  materialized-closure vocabulary because tableau regimes have no materialized closure.
+- **Correctness.** Closing the default graph, each named graph and resolved datasets
+  independently avoids merging graphs and matches the W3C rule that entailment applies to the
+  active graph; `GRAPH`, `FROM`, `FROM NAMED` and protocol dataset selections therefore see
+  entailed triples. `rdfs`/`rl` closure failures fail closed: disjointness conflicts answer
+  `422 ONTOLOGY_INCONSISTENT` and budget exhaustion answers `422
+  ONTOLOGY_CLOSURE_BUDGET_EXCEEDED` instead of returning partial results. The OWL regimes
+  refuse datasets rather than silently evaluating the asserted graph, and every regime refuses
+  `SERVICE` rather than mixing entailed local bindings with un-entailed remote bindings.
+  `evaluateOwlDirectQuery`'s JSON encoding is unchanged by the `evaluateOwlDirectResult`
+  refactor, so the W3C harness and existing tests keep identical rows while the protocol JSON,
+  XML, TSV and CSV renderers share one tableau evaluation. Protocol parameter validation is
+  symmetric across GET, direct POST and form POST and preserves the existing dataset-parameter
+  rules. The assessment `owl2dl`/`owl2dl-frozen` refusal contract is untouched.
+- **Tests and gate evidence.** `packages/node/test/entailment-http.test.ts` adds 6 tests:
+  `POST /queries evaluates owl-direct and owl-rdf-based entailment regimes`,
+  `rdfs and rl entailment close default and named graphs before evaluation`,
+  `SPARQL Protocol accepts entailment on GET, direct POST and form requests`,
+  `entailment validation, SERVICE and dataset refusals use named errors`,
+  `rl entailment reports inconsistent closure and direct evaluation closes resolved datasets`,
+  and `resolveSparqlEntailment validates the shared regime vocabulary`.
+  `packages/node/test/owl-direct.test.ts` adds
+  `evaluateOwlDirectResult returns term rows and captureResult mirrors encoded rows`.
+  Local `pnpm run verify` exits 0: 1051 real tests (1050 pass, one `psql` skip, zero fail),
+  all 145 source files at or above 95 percent in all four dimensions (116 at 100 percent;
+  `http/sparql-protocol.ts` 100/100/100/99.19, `store/query.ts`
+  98.72/98.72/97.61/99.46, `http/server.ts` 99.56/99.56/100/98.36,
+  `ontology/algebra/sparql.ts` 98.85/98.85/100/97.23, `ontology/reasoning/owl-direct.ts`
+  100/100/100/99.2, `ontology/index.ts` 100/100/100/100), lint clean across 320 modules and
+  layout gate 11 packages with zero deviations. `pnpm run verify:sparql` still reads 68/68
+  positive syntax, 41/41 negative syntax, 327/327 query evaluation with zero mismatches and 4
+  named unsupported (all RIF), 42/42 positive update syntax, 21/21 negative update syntax,
+  94/94 update evaluation, and per-regime 36/36 `RDFS`, 3/3 `RDF`, 1/1 `D`, 26/26
+  `OWL-Direct` (`owl-rdf-based` declared 0).
+- **Honest remaining.** The `entailment` protocol parameter is a NovaDB extension; the
+  service description does not advertise `sd:defaultEntailmentRegime` or supported regime
+  lists. RIF entailment remains unsupported (no `.rif` fixtures and no RIF engine). The OWL
+  regimes cover the flat SPARQL-DL fragment on one graph per query and refuse datasets and
+  `SERVICE`; there is no `owl-rdf-based`-specific rule set beyond routing both regimes through
+  the tableau, no persistent OWL classification cache, no update-time entailment
+  (`INSERT`/`DELETE` with entailment regimes), and `POST /v1/ontology/query` still accepts only
+  its `none`/`rdfs`/`rl` closure vocabulary. Entailment is not applied to remote `SERVICE`
+  bindings or to the SPARQL Update `WHERE` dataset.
 
 ## Rules for future iterations
 
