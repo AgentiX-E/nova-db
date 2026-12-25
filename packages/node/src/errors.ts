@@ -76,6 +76,7 @@ export type NovaErrorCode =
   | 'FEDERATED_REMOTE_FAILED'
   | 'SERVICE_QUOTA_EXCEEDED'
   | 'WRITE_STATEMENT_REJECTED'
+  | 'SPARQL_UPDATE_UNSUPPORTED'
   | 'BAD_CODEC'
   | 'E_STALE_RULESET'
   | 'OWL_DL_FULL_REASONING_UNSUPPORTED'
@@ -400,6 +401,11 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
     retryable: true,
   },
   WRITE_STATEMENT_REJECTED: { status: 422, title: 'WRITE_STATEMENT_REJECTED', retryable: false },
+  SPARQL_UPDATE_UNSUPPORTED: {
+    status: 422,
+    title: 'SPARQL_UPDATE_UNSUPPORTED',
+    retryable: false,
+  },
   BAD_CODEC: { status: 400, title: 'BAD_CODEC', retryable: false },
   E_STALE_RULESET: { status: 409, title: 'E_STALE_RULESET', retryable: true },
   OWL_DL_FULL_REASONING_UNSUPPORTED: {

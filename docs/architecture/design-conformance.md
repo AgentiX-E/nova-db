@@ -4379,6 +4379,98 @@ document faces over committed ontology records, with an `ontology` startup block
   OWL-Direct/OWL-RDF-Based/RIF entailment and the 30 outside-profile query cases remain
   unimplemented.
 
+## D-N6x corrections (writable Graph Store, quad input and PATCH data updates)
+
+- **Gap.** D-N6v added RDF/XML, dataset export and `HEAD /sparql`, but the W3C SPARQL 1.1
+  Graph Store HTTP Protocol surface was still read-only: `PUT`, `POST`, `DELETE` and `PATCH`
+  on `/sparql/graph` were refused outright, so a client could not write a default or named
+  graph through the protocol, could not create or delete a named graph, and could not submit
+  quad documents or data-modification updates. GraphDB, Stardog, Virtuoso, Apache Jena Fuseki
+  and Oxigraph all support the writable Graph Store Protocol.
+- **Implementation.** `packages/specs/src/core/ontology.ts` adds `GraphStoreState`
+  (`ownsDefaultGraph`, optional `ownedNamedGraphs` and `deletedNamedGraphs`) and an optional
+  `graphStore` field on `OntologyRecord`, re-exported from the package index.
+  `packages/node/src/ontology/semantics/ontology.ts` adds `parseNQuads`, which extends the
+  N-Triples statement grammar with an optional trailing `<graphIRI>` and returns a normalized
+  default graph plus a map of named graphs (blank-node graph labels are rejected with
+  `SPARQL_PARSE_ERROR`). `packages/node/src/errors.ts` adds
+  `SPARQL_UPDATE_UNSUPPORTED` (422, non-retryable).
+  `packages/node/src/http/sparql-protocol.ts` adds `GRAPH_STORE_INPUT_TYPES` (N-Triples,
+  Turtle, RDF/XML, N-Quads, TriG), `GraphStoreWriteMode`, `ResolvedGraphStoreWrite` and
+  `resolveGraphStoreWrite`. `PUT` and `POST` parse the payload into the target graph; a body
+  of zero length is accepted as an empty graph. N-Quads and TriG payloads are accepted only
+  when every statement belongs to the requested target graph (the default graph or the exact
+  named graph IRI), otherwise `400 E_VALIDATION_FAILED` (`context: {target, expectedGraph}`);
+  N-Triples, Turtle and RDF/XML statements are always loaded into the target graph. `DELETE`
+  needs no body. `PATCH` requires `application/sparql-update` and accepts exactly one
+  `INSERT DATA` or `DELETE DATA` block with optional `PREFIX`/`BASE` declarations; a
+  `closingGraphStoreBrace` scanner matches the balanced closing brace while skipping `#`
+  comments, `<...>` IRIs and single, double or triple quoted strings with backslash escapes,
+  so literal or commented braces do not terminate the block. Any other update form or graph
+  block fails closed with `SPARQL_UPDATE_UNSUPPORTED` or `SPARQL_PARSE_ERROR`, and a
+  `DELETE DATA` block containing blank nodes is rejected with `SPARQL_PARSE_ERROR`
+  (`context: {reason: "blank-node"}`). Unsupported media types fail with
+  `415 SPARQL_UNSUPPORTED_MEDIA_TYPE`.
+  `packages/node/src/store/engine.ts` adds `GRAPH_STORE_RULE_SET_ID = "graphstore"`,
+  `GraphStoreGraphEdit` (`replace`, `merge`, `delete`, `insert`, `remove`),
+  `GraphStoreWriteResult` and `Engine.editOntologyGraph`. Writes commit through the existing
+  `PUT_ONTOLOGY` WAL mutation path as a `graphstore` record with an incremented
+  `closureEpoch` and `ontologyDigest`/`ontologyDatasetDigest`, so LSN, `Idempotency-Key`
+  replay and tenant isolation are inherited. `ONTOLOGY_LOAD` refuses the reserved
+  `graphstore` rule set with `400 E_VALIDATION_FAILED` (`context: {ruleSetId}`). Merged
+  reads (`#ontologyTriples`, `#ontologyNamedGraphs`) apply graphstore ownership and
+  tombstones: an owned default graph shadows all other loaded rule sets, owned named graphs
+  overwrite the merged named graph, and `deletedNamedGraphs` hide a graph until it is
+  recreated. `DELETE` of a missing named graph and `PATCH` of a missing target graph fail with
+  `404 E_NOT_FOUND`. `packages/node/src/http/server.ts` routes `PUT`/`POST`/`DELETE`/`PATCH
+  /sparql/graph` through `resolveGraphStoreWrite` and `editOntologyGraph`, returns `204` with
+  `x-nova-applied` and the route header, advertises
+  `Allow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS`, and maps non-`GET`/`HEAD`/`OPTIONS`
+  Graph Store methods to `novadb.table:write` while keeping reads on `novadb.query:execute`.
+- **Correctness.** Graph Store writes never mutate a loaded rule set; they are represented as
+  the reserved `graphstore` rule set, which is therefore rejected on the load API. Shadowing
+  and tombstones are evaluated in the same merged reader used by Graph Store `GET`, dataset
+  export, Service Description counts and `/sparql` queries, so all read paths agree after a
+  write. Quad payloads cannot smuggle statements into another graph because any mismatched
+  statement rejects the whole request before a commit. `PATCH` accepts only data updates and
+  builds them on the same Turtle parser used for payloads, so prefixes, `BASE`, literals and
+  comments behave identically; `DELETE DATA` blank nodes are refused because the protocol
+  cannot match them across requests. Every rejected request fails before the engine commit,
+  leaving the LSN and merged dataset unchanged. Idempotent replay returns the original LSN,
+  the same key with a different body returns `409 E_IDEMPOTENCY_CONFLICT`, and tenants are
+  isolated. Authorization is enforced at the data-plane operation gate: readers with
+  `novadb.query:execute` are refused with `403 E_AUTHZ_FORBIDDEN` and writers with
+  `novadb.table:write` succeed.
+- **Tests and gate evidence.** `packages/node/test/sparql-protocol.test.ts` grows from 19 to
+  22 real tests: `resolveGraphStoreWrite` unit coverage for `PUT`/`POST`/`DELETE`/`PATCH`,
+  empty-body `PUT`, RDF/XML/TriG/N-Quads payloads, `PREFIX`/`BASE`/comments/braces inside
+  strings and triple quotes, empty prefixes and the full error matrix (unsupported media,
+  mismatched target graph, `CLEAR`/`DELETE WHERE`/`INSERTED`/graph blocks, unbalanced
+  braces, trailing garbage, `DELETE DATA` blank nodes); `parseNQuads` default/named split and
+  deduplication; and two real-HTTP integration tests covering default-graph `PUT`/`POST`,
+  named-graph `POST` snapshots and `PUT` replacement, empty-graph creation, `DELETE` and
+  repeated `404`, tombstone recreation, N-Quads/TriG target matching with `400` rejection,
+  `/sparql/dataset` and `/sparql` visibility of shadowing and tombstones, reserved
+  `graphstore` rejection on `ONTOLOGY_LOAD`, `PATCH` insert/remove on default and named
+  graphs, missing-graph `404`, `415` media, unsupported update `422`, `DELETE DATA` blank-node
+  `422`, `Idempotency-Key` replay `409`, tenant isolation and RBAC (`403` for a reader,
+  `204` for a writer). Local `pnpm run verify` exits 0: 994 real tests (993 pass, one `psql`
+  skip, zero fail), 142/142 source files at or above 95 percent in all four dimensions (116
+  at 100 percent; `sparql-protocol.ts` 100/100/100/100, `http/server.ts`
+  99.54/99.54/100/98.3, `ontology/semantics/ontology.ts` 99.61/99.61/100/98.9,
+  `store/engine.ts` 99.94/99.94/100/98.4, `service/federation.ts` 100/100/100/100,
+  `store/query.ts` 98.5/98.5/97.22/99.38), lint clean across 313 modules and layout gate 11
+  packages with zero deviations. `pnpm run verify:sparql` readback is unchanged: 68/68
+  positive syntax, 41/41 negative syntax, 299/299 query evaluation, 30 named unsupported,
+  per-regime 36/36, 3/3, 1/1.
+- **Honest remaining.** `PATCH` supports only a single `INSERT DATA` or `DELETE DATA` block,
+  not the full SPARQL Update language (`LOAD`, `CLEAR`, `CREATE`, `DROP`, `DELETE/INSERT
+  WHERE`, `COPY`/`MOVE`/`ADD`); there is no multi-graph Graph Store operation, no quad
+  update against a dataset selector and no external graph/dataset dereferencing; cross-query
+  slice caching, an adaptive federated cost model, configuration of chunk caps and
+  OWL-Direct/OWL-RDF-Based/RIF entailment with the 30 outside-profile query cases remain
+  unimplemented.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

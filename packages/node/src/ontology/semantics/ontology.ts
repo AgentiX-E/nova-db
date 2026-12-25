@@ -328,6 +328,54 @@ export function parseNTriples(content: string): RdfTriple[] {
   return normalizeTriples(triples);
 }
 
+/**
+ * Parse N-Quads content into a dataset: statements without a graph label
+ * populate the default graph and statements with an IRI graph label populate
+ * that named graph. Blank-node graph labels are outside this profile and are
+ * rejected as parse errors.
+ */
+export function parseNQuads(content: string): {
+  readonly defaultGraph: readonly RdfTriple[];
+  readonly namedGraphs: ReadonlyMap<string, readonly RdfTriple[]>;
+} {
+  const state: ScanState = { text: content, pos: 0 };
+  const defaultTriples: RdfTriple[] = [];
+  const named = new Map<string, RdfTriple[]>();
+  for (;;) {
+    skipSpace(state);
+    if (state.pos >= content.length) break;
+    const subject = parseSubjectAt(content, state.pos);
+    state.pos = subject.next;
+    skipSpace(state);
+    const predicate = parsePredicateAt(content, state.pos);
+    state.pos = predicate.next;
+    skipSpace(state);
+    const object = parseObjectAt(content, state.pos);
+    state.pos = object.next;
+    skipSpace(state);
+    let target = defaultTriples;
+    if (content[state.pos] === '<') {
+      const graph = parseIriAt(content, state.pos);
+      state.pos = graph.next;
+      const existing = named.get(graph.iri);
+      if (existing === undefined) {
+        const created: RdfTriple[] = [];
+        named.set(graph.iri, created);
+        target = created;
+      } else {
+        target = existing;
+      }
+      skipSpace(state);
+    }
+    if (content[state.pos] !== '.') parseFailure("'.'", content, state.pos);
+    state.pos += 1;
+    target.push({ subject: subject.term, predicate: predicate.iri, object: object.term });
+  }
+  const namedOut = new Map<string, readonly RdfTriple[]>();
+  for (const [iri, triples] of named) namedOut.set(iri, normalizeTriples(triples));
+  return { defaultGraph: normalizeTriples(defaultTriples), namedGraphs: namedOut };
+}
+
 /** Restore a persisted ontology record's tuple list, rejecting corruption. */
 export function parseStoredTriples(tuples: readonly OntologyTripleTuple[]): RdfTriple[] {
   const out: RdfTriple[] = [];

@@ -241,7 +241,8 @@ Errors use `application/problem+json`:
 | `FEDERATED_REMOTE_FAILED` | 503 | Remote `SERVICE` endpoint was unreachable or returned a non-200 status; retryable, `context.status` is the status or `null` |
 | `SERVICE_QUOTA_EXCEEDED` | 429 | Sliding one-minute `federation.quotaPerMinute` window is exhausted; `Retry-After` and `context.retryAfterSeconds` are present |
 | `SPARQL_POISON_GRAPH` | 422 | Property path visited more than 1024 distinct nodes, or a remote `SERVICE` slice exceeded `federation.maxPathNodes` bindings |
-| `WRITE_STATEMENT_REJECTED` | 422 | SPARQL update statement (`INSERT`, `DELETE`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD`, `WITH`), `application/sparql-update` body, form `update=` field, `?update=` parameter or any Graph Store write method |
+| `WRITE_STATEMENT_REJECTED` | 422 | SPARQL update statement (`INSERT`, `DELETE`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD`, `WITH`), `application/sparql-update` body, form `update=` field or `?update=` parameter on `/sparql` |
+| `SPARQL_UPDATE_UNSUPPORTED` | 422 | Graph Store `PATCH` payload is not a single `INSERT DATA`/`DELETE DATA` block with optional `PREFIX`/`BASE` directives |
 | `SPARQL_NOT_ACCEPTABLE` | 406 | The `Accept` header matches no representation offered for the result kind (SELECT: JSON, XML, TSV or CSV; ASK: JSON or XML; CONSTRUCT/DESCRIBE, Graph Store and Service Description: N-Triples, Turtle or RDF/XML; dataset export: N-Quads or TriG) |
 | `SPARQL_UNSUPPORTED_MEDIA_TYPE` | 415 | `POST /sparql` content type is not `application/sparql-query`, `application/x-www-form-urlencoded` or `application/sparql-update` |
 | `BAD_CODEC` | 400 | `ONTOLOGY_LOAD` requested an unsupported `encodingTag`; accepted tags are `nt`, `ttl`, `trig` and `rdfxml` |
@@ -508,7 +509,7 @@ Every committed table definition also emits a content-addressed table manifest
 (`tm-<hash16>`) under `GET /manifests` and `GET /manifests/{id}`; the same record is echoed by
 `GET /cluster?include=manifests`.
 
-#### 7.2.1 SPARQL 1.1 Protocol surface (D-N6v)
+#### 7.2.1 SPARQL 1.1 Protocol surface (D-N6v + D-N6x)
 
 Beyond `POST /queries`, NovaDB exposes a SPARQL 1.1 Protocol surface on `/sparql`,
 `/sparql/dataset` and `/sparql/graph` under the same tenant, authorization and `SERVICE` federation pipeline. Every
@@ -538,6 +539,16 @@ curl -sS -I https://novadb.example/sparql
 curl -sS https://novadb.example/sparql/dataset -H 'Accept: application/n-quads'
 curl -sS -I 'https://novadb.example/sparql/graph?graph=urn:g1'
 curl -sS -X OPTIONS 'https://novadb.example/sparql/graph?graph=urn:g1'
+
+# Writable Graph Store: replace, merge, patch and delete
+curl -sS -X PUT 'https://novadb.example/sparql/graph?graph=urn:g1' \
+  -H 'Content-Type: text/turtle' --data '<urn:a> <urn:label> "one" .'
+curl -sS -X POST 'https://novadb.example/sparql/graph?default' \
+  -H 'Content-Type: application/n-triples' --data '<urn:b> <urn:label> "two" .'
+curl -sS -X PATCH 'https://novadb.example/sparql/graph?graph=urn:g1' \
+  -H 'Content-Type: application/sparql-update' \
+  --data 'INSERT DATA { <urn:c> <urn:label> "three" . }'
+curl -sS -X DELETE 'https://novadb.example/sparql/graph?graph=urn:g1'
 ```
 
 | Request | Result |
@@ -555,8 +566,9 @@ curl -sS -X OPTIONS 'https://novadb.example/sparql/graph?graph=urn:g1'
 | `GET`/`HEAD /sparql/dataset` | `200` `application/n-quads` (default) or `application/trig` of the tenant dataset: default graph plus all named graphs |
 | `OPTIONS /sparql/dataset` | `204` with `Allow: GET, HEAD, OPTIONS` |
 | `GET`/`HEAD /sparql/graph?default` or `?graph=<iri>` | `200` N-Triples (default), Turtle or RDF/XML; `HEAD` returns the same headers and `Content-Length` with no body; `404 E_NOT_FOUND` for an absent named graph |
-| `OPTIONS /sparql/graph` | `204` with `Allow: GET, HEAD, OPTIONS` after target validation (`OPTIONS /sparql`: `Allow: GET, HEAD, POST, OPTIONS`) |
-| `PUT`/`POST`/`DELETE`/`PATCH /sparql/graph` | `422 WRITE_STATEMENT_REJECTED` (`context.protocol: "graph-store"`, `context.method`); zero writes |
+| `OPTIONS /sparql/graph` | `204` with `Allow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS` after target validation (`OPTIONS /sparql`: `Allow: GET, HEAD, POST, OPTIONS`) |
+| `PUT`/`POST`/`DELETE`/`PATCH /sparql/graph?default` or `?graph=<iri>` | `204` with `x-nova-applied` LSN; `PUT` replaces the target graph (creating it, including an empty graph for an empty body), `POST` merges into it (snapshotting a loaded named graph first), `DELETE` empties the default graph or tombstones a named graph (`404 E_NOT_FOUND` if absent), `PATCH` with `application/sparql-update` applies one `INSERT DATA` or `DELETE DATA` block (`404 E_NOT_FOUND` for an absent named graph) |
+| Graph Store write payload | N-Triples, Turtle, RDF/XML or N-Quads/TriG restricted to the target graph; another graph label is `400 E_VALIDATION_FAILED`, an unsupported media type is `415 SPARQL_UNSUPPORTED_MEDIA_TYPE`, any other update statement or graph block on `PATCH` is `422 SPARQL_UPDATE_UNSUPPORTED` or `422 SPARQL_PARSE_ERROR`, and writes require `novadb.table:write` with `Idempotency-Key` replay support |
 
 Result serialization follows the W3C formats: JSON bindings carry typed terms (`uri`,
 `bnode`, `literal` with `xml:lang` or `datatype`; unbound cells are omitted), XML uses the
@@ -578,9 +590,15 @@ first occurrence. `Accept` negotiation honours q-values, range specificity
 for SELECT/ASK, N-Triples for graphs and Turtle for the Service Description when `Accept` is
 absent. The Service Description reports `sd:SPARQL11Query`, `sd:BasicFederatedQuery`, JSON,
 XML, TSV, CSV, RDF/XML, Turtle and N-Triples result formats, Turtle/TriG/RDF-XML/N-Triples/N-Quads
-input formats and `void:triples` counts for the default graph and each named graph. Graph
-Store reads cover only `GET`/`HEAD`/`OPTIONS` and return the merged default graph of the
-tenant's ontology rule sets (or the selected named graph); loading ontology data stays on
+input formats and `void:triples` counts for the default graph and each named graph. Graph Store writes (`PUT`/`POST`/`DELETE`/`PATCH /sparql/graph`) commit revisions of the reserved
+`graphstore` rule set (D-N6x). `PUT` replaces the target graph, `POST` merges triples into it
+(snapshotting a merged loaded graph before the first write), `DELETE` empties the default graph
+or removes a named graph, and `PATCH` accepts one `INSERT DATA` or `DELETE DATA` block with
+optional `PREFIX`/`BASE` directives (delete data rejects blank nodes). Owned graphs shadow other
+rule sets in `GET`, dataset export and SPARQL queries, and deleted named graphs stay tombstoned
+until re-created. Writes require `novadb.table:write`, honour `Idempotency-Key`, return the
+applied LSN in `x-nova-applied` and commit through the audit/commit chain; `ONTOLOGY_LOAD`
+refuses the reserved rule set id `graphstore`. Loading ontology data otherwise stays on
 `POST /jobs` with `kind: "ONTOLOGY_LOAD"`.
 
 ### 7.3 Run a background job

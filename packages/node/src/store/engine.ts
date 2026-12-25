@@ -60,6 +60,7 @@ import type {
   SparqlServiceSeed,
 } from '../ontology/index.ts';
 import {
+  normalizeTriples,
   ontologyDatasetDigest,
   ontologyDigest,
   parseNTriples,
@@ -97,6 +98,26 @@ const BILLING_MODES: readonly string[] = ['PROVISIONED', 'PAY_PER_REQUEST'];
 
 /** Maximum number of per-table change records retained for derived cache catch-up. */
 export const TABLE_CHANGE_LOG_LIMIT = 4096;
+
+/** Rule set reserved for graphs written through the Graph Store protocol. */
+export const GRAPH_STORE_RULE_SET_ID = 'graphstore';
+
+/** Edit applied to one Graph Store target graph. */
+export type GraphStoreGraphEdit =
+  | { readonly kind: 'replace'; readonly triples: readonly RdfTriple[] }
+  | { readonly kind: 'merge'; readonly triples: readonly RdfTriple[] }
+  | { readonly kind: 'delete' }
+  | { readonly kind: 'insert'; readonly triples: readonly RdfTriple[] }
+  | { readonly kind: 'remove'; readonly triples: readonly RdfTriple[] };
+
+/** Committed Graph Store write result exposed to protocol callers. */
+export interface GraphStoreWriteResult {
+  readonly ruleSetId: string;
+  readonly graph: string | null;
+  readonly tripleCount: number;
+}
+
+const TRIPLE_KEY_SEPARATOR = '\u0000';
 
 /**
  * One per-table change between consecutive revisions. A row inserted into a
@@ -1283,6 +1304,140 @@ export class Engine {
       defaultTriples,
       namedGraphs: iris.map((iri) => ({ iri, triples: named.get(iri)!.length })),
     };
+  }
+
+  /**
+   * Apply a Graph Store edit to one target graph of a tenant: null targets the
+   * default graph, an IRI targets that named graph. Writes go to the reserved
+   * graph store rule set, which shadows other rule sets for owned graphs and
+   * tombstones deleted named graphs from merged reads.
+   */
+  editOntologyGraph(
+    tenant: string,
+    graphIri: string | null,
+    edit: GraphStoreGraphEdit,
+    idem?: IdempotencyContext,
+  ): OperationResult<GraphStoreWriteResult> {
+    const existing = this.#ontologies.get(tenantKey(tenant, GRAPH_STORE_RULE_SET_ID));
+    const state = existing?.record.graphStore;
+    let ownsDefault = state?.ownsDefaultGraph === true;
+    let defaultTriples = ownsDefault ? existing!.triples : [];
+    const ownedGraphs = new Set<string>(state?.ownedNamedGraphs ?? []);
+    const deletedGraphs = new Set<string>(state?.deletedNamedGraphs ?? []);
+    const namedGraphs = new Map<string, readonly RdfTriple[]>();
+    for (const iri of ownedGraphs) namedGraphs.set(iri, existing!.namedGraphs.get(iri)!);
+    const mergedDefault = (): readonly RdfTriple[] => this.#ontologyTriples(tenant, undefined);
+    const mergedNamed = (): Map<string, readonly RdfTriple[]> =>
+      this.#ontologyNamedGraphs(tenant, undefined);
+    const currentDefault = (): readonly RdfTriple[] =>
+      ownsDefault ? defaultTriples : mergedDefault();
+    const currentNamed = (graph: string): readonly RdfTriple[] =>
+      ownedGraphs.has(graph) ? namedGraphs.get(graph)! : mergedNamed().get(graph)!;
+    const key = (triple: RdfTriple): string =>
+      serializeTriple(triple).join(TRIPLE_KEY_SEPARATOR);
+    const without = (
+      base: readonly RdfTriple[],
+      removed: ReadonlySet<string>,
+    ): readonly RdfTriple[] => base.filter((triple) => !removed.has(key(triple)));
+    const missingGraph = (graph: string): never => {
+      throw new NovaError('E_NOT_FOUND', `named graph ${graph} is not present`, { graph });
+    };
+    switch (edit.kind) {
+      case 'replace': {
+        if (graphIri === null) {
+          defaultTriples = normalizeTriples(edit.triples);
+          ownsDefault = true;
+        } else {
+          namedGraphs.set(graphIri, normalizeTriples(edit.triples));
+          ownedGraphs.add(graphIri);
+          deletedGraphs.delete(graphIri);
+        }
+        break;
+      }
+      case 'merge': {
+        if (graphIri === null) {
+          defaultTriples = normalizeTriples([...currentDefault(), ...edit.triples]);
+          ownsDefault = true;
+        } else {
+          const base = ownedGraphs.has(graphIri)
+            ? namedGraphs.get(graphIri)!
+            : mergedNamed().get(graphIri);
+          namedGraphs.set(graphIri, normalizeTriples([...(base ?? []), ...edit.triples]));
+          ownedGraphs.add(graphIri);
+          deletedGraphs.delete(graphIri);
+        }
+        break;
+      }
+      case 'delete': {
+        if (graphIri === null) {
+          defaultTriples = [];
+          ownsDefault = true;
+        } else {
+          if (!this.#ontologyNamedGraphs(tenant, undefined).has(graphIri)) missingGraph(graphIri);
+          namedGraphs.delete(graphIri);
+          ownedGraphs.delete(graphIri);
+          deletedGraphs.add(graphIri);
+        }
+        break;
+      }
+      case 'insert': {
+        if (graphIri === null) {
+          defaultTriples = normalizeTriples([...currentDefault(), ...edit.triples]);
+          ownsDefault = true;
+        } else {
+          if (!this.#ontologyNamedGraphs(tenant, undefined).has(graphIri)) missingGraph(graphIri);
+          namedGraphs.set(
+            graphIri,
+            normalizeTriples([...currentNamed(graphIri), ...edit.triples]),
+          );
+          ownedGraphs.add(graphIri);
+          deletedGraphs.delete(graphIri);
+        }
+        break;
+      }
+      case 'remove': {
+        const removed = new Set(edit.triples.map(key));
+        if (graphIri === null) {
+          defaultTriples = without(currentDefault(), removed);
+          ownsDefault = true;
+        } else {
+          if (!this.#ontologyNamedGraphs(tenant, undefined).has(graphIri)) missingGraph(graphIri);
+          namedGraphs.set(graphIri, without(currentNamed(graphIri), removed));
+          ownedGraphs.add(graphIri);
+          deletedGraphs.delete(graphIri);
+        }
+        break;
+      }
+    }
+    const ownedSorted = [...ownedGraphs].sort((left, right) => (left < right ? -1 : 1));
+    const deletedSorted = [...deletedGraphs].sort((left, right) => (left < right ? -1 : 1));
+    const namedSerialized = [...namedGraphs.entries()]
+      .sort(([left], [right]) => (left < right ? -1 : 1))
+      .map(([iri, triples]) => ({
+        iri,
+        triples: triples.map((triple) => serializeTriple(triple)),
+      }));
+    const record: OntologyRecord = {
+      ruleSetId: GRAPH_STORE_RULE_SET_ID,
+      closureEpoch: (existing?.record.closureEpoch ?? 0) + 1,
+      digest:
+        namedSerialized.length === 0
+          ? ontologyDigest(defaultTriples)
+          : ontologyDatasetDigest(defaultTriples, namedGraphs),
+      triples: defaultTriples.map((triple) => serializeTriple(triple)),
+      ...(namedSerialized.length === 0 ? {} : { namedGraphs: namedSerialized }),
+      graphStore: {
+        ownsDefaultGraph: ownsDefault,
+        ...(ownedSorted.length === 0 ? {} : { ownedNamedGraphs: ownedSorted }),
+        ...(deletedSorted.length === 0 ? {} : { deletedNamedGraphs: deletedSorted }),
+      },
+    };
+    const tripleCount =
+      graphIri === null ? defaultTriples.length : (namedGraphs.get(graphIri)?.length ?? 0);
+    return this.#commit(idem, () => ({
+      mutations: [{ type: 'PUT_ONTOLOGY', tenant, ontology: record }],
+      result: { ruleSetId: GRAPH_STORE_RULE_SET_ID, graph: graphIri, tripleCount },
+    }));
   }
 
   #queryEnvironment(tenant: string): QueryEnvironment {
@@ -2977,6 +3132,13 @@ export class Engine {
     if (typeof ruleSetId !== 'string' || !NAME_PATTERN.test(ruleSetId)) {
       throw new NovaError('E_VALIDATION_FAILED', 'ruleSetId must match [A-Za-z][A-Za-z0-9_-]{0,63}');
     }
+    if (ruleSetId === GRAPH_STORE_RULE_SET_ID) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `ruleSetId ${GRAPH_STORE_RULE_SET_ID} is reserved for the Graph Store protocol`,
+        { ruleSetId },
+      );
+    }
     const shapeId = spec.shapeId;
     if (shapeId !== undefined && (typeof shapeId !== 'string' || !NAME_PATTERN.test(shapeId))) {
       throw new NovaError('E_VALIDATION_FAILED', 'shapeId must match [A-Za-z][A-Za-z0-9_-]{0,63}');
@@ -3083,8 +3245,12 @@ export class Engine {
       .filter(([key]) => key.startsWith(prefix))
       .sort((a, b) => (a[0] < b[0] ? -1 : 1))
       .map((entry) => entry[1]);
+    const graphStore = records.find((stored) => stored.record.graphStore?.ownsDefaultGraph === true);
+    if (graphStore !== undefined) return graphStore.triples;
     const merged: RdfTriple[] = [];
-    for (const stored of records) merged.push(...stored.triples);
+    for (const stored of records) {
+      if (stored.record.graphStore === undefined) merged.push(...stored.triples);
+    }
     return merged;
   }
 
@@ -3106,11 +3272,20 @@ export class Engine {
       .map((entry) => entry[1]);
     const merged = new Map<string, RdfTriple[]>();
     for (const stored of records) {
+      if (stored.record.graphStore !== undefined) continue;
       for (const [iri, graphTriples] of stored.namedGraphs) {
         const existing = merged.get(iri);
         if (existing === undefined) merged.set(iri, [...graphTriples]);
         else existing.push(...graphTriples);
       }
+    }
+    const graphStore = records.find((stored) => stored.record.graphStore !== undefined);
+    if (graphStore !== undefined) {
+      const state = graphStore.record.graphStore!;
+      for (const iri of state.ownedNamedGraphs ?? []) {
+        merged.set(iri, [...graphStore.namedGraphs.get(iri)!]);
+      }
+      for (const iri of state.deletedNamedGraphs ?? []) merged.delete(iri);
     }
     return merged;
   }

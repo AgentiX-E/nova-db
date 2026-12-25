@@ -19,6 +19,7 @@ import { NovaError } from '../errors.ts';
 import {
   Engine,
   type CreateTableInput,
+  type GraphStoreGraphEdit,
   type IdempotencyContext,
   type JobListQuery,
   type OperationResult,
@@ -98,12 +99,12 @@ import {
   SPARQL_PROTOCOL_ROUTE,
   SPARQL_PROTOCOL_ROUTE_HEADER,
   isSparqlProtocolPath,
-  rejectGraphStoreWrite,
   renderGraphStoreGraph,
   renderRdfDataset,
   renderSparqlResult,
   renderSparqlServiceDescription,
   resolveGraphStoreTarget,
+  resolveGraphStoreWrite,
   resolveSparqlQueryRequest,
 } from './sparql-protocol.ts';
 
@@ -460,6 +461,9 @@ function resolvePrincipal(config: UserConfig, headers: IncomingMessage['headers'
 
 function dataPlaneOperation(method: string, pathname: string, ontologyEnabled: boolean): string | null {
   if (pathname === '/queries') return 'novadb.query:execute';
+  if (pathname === '/sparql/graph' && method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    return 'novadb.table:write';
+  }
   if (isSparqlProtocolPath(pathname)) return 'novadb.query:execute';
   if (ontologyEnabled) {
     if (pathname === '/v1/ontology/query') return 'novadb.ontology.projection:query';
@@ -1768,7 +1772,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       status: 204,
       applied: engine.lsn,
       headers: {
-        allow: 'GET, HEAD, OPTIONS',
+        allow: 'GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS',
         [SPARQL_PROTOCOL_ROUTE_HEADER]: SPARQL_PROTOCOL_ROUTE,
       },
     };
@@ -1776,8 +1780,23 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
 
   for (const method of ['PUT', 'POST', 'DELETE', 'PATCH'] as const) {
     router.add(method, '/sparql/graph', (_params, ctx) => {
-      resolveGraphStoreTarget(ctx.url);
-      rejectGraphStoreWrite(method);
+      const resolved = resolveGraphStoreWrite({
+        method,
+        url: ctx.url,
+        contentType: headerValue(ctx.headers['content-type']),
+        body: ctx.body,
+      });
+      const edit: GraphStoreGraphEdit =
+        resolved.mode === 'delete'
+          ? { kind: 'delete' }
+          : { kind: resolved.mode, triples: resolved.triples };
+      const outcome = engine.editOntologyGraph(ctx.tenant, resolved.target, edit, idemContext(ctx));
+      return {
+        status: 204,
+        applied: outcome.applied,
+        duplicate: outcome.duplicate,
+        headers: { [SPARQL_PROTOCOL_ROUTE_HEADER]: SPARQL_PROTOCOL_ROUTE },
+      };
     });
   }
 

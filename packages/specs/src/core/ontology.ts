@@ -7,6 +7,17 @@ export interface OntologyNamedGraph {
   readonly triples: readonly OntologyTripleTuple[];
 }
 
+/**
+ * Graph Store ownership recorded on the reserved graph store rule set. Graphs
+ * listed as owned shadow every other rule set in the tenant, while deleted
+ * named graphs are hidden from merged reads.
+ */
+export interface GraphStoreState {
+  readonly ownsDefaultGraph: boolean;
+  readonly ownedNamedGraphs?: readonly string[];
+  readonly deletedNamedGraphs?: readonly string[];
+}
+
 /** Immutable ontology graph revision persisted in the committed log. */
 export interface OntologyRecord {
   readonly ruleSetId: string;
@@ -15,4 +26,5 @@ export interface OntologyRecord {
   readonly digest: string;
   readonly triples: readonly OntologyTripleTuple[];
   readonly namedGraphs?: readonly OntologyNamedGraph[];
+  readonly graphStore?: GraphStoreState;
 }

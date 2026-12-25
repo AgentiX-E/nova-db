@@ -19,6 +19,11 @@ import {
   formatSparqlResultsTsv,
   formatSparqlResultsXml,
   formatTrigDataset,
+  parseNQuads,
+  parseNTriples,
+  parseRdfXml,
+  parseTrig,
+  parseTurtle,
   type RdfBnode,
   type RdfDataset,
   type RdfIri,
@@ -451,13 +456,230 @@ export function resolveGraphStoreTarget(url: URL): string | null {
   return graph;
 }
 
-/** Refuse every Graph Store write method by name without touching engine state. */
-export function rejectGraphStoreWrite(method: string): never {
+/** Media types accepted as a Graph Store request body. */
+const GRAPH_STORE_INPUT_TYPES: readonly string[] = [
+  RDF_NTRIPLES_MEDIA_TYPE,
+  RDF_TURTLE_MEDIA_TYPE,
+  RDF_XML_MEDIA_TYPE,
+  RDF_NQUADS_MEDIA_TYPE,
+  RDF_TRIG_MEDIA_TYPE,
+];
+
+/** Graph Store write operation applied to the target graph. */
+export type GraphStoreWriteMode = 'replace' | 'merge' | 'delete' | 'insert' | 'remove';
+
+/** Resolved Graph Store write request. */
+export interface ResolvedGraphStoreWrite {
+  readonly target: string | null;
+  readonly mode: GraphStoreWriteMode;
+  readonly triples: readonly RdfTriple[];
+}
+
+function unsupportedGraphStoreMedia(
+  contentType: string | undefined,
+  supported: readonly string[],
+): never {
   throw new NovaError(
-    'WRITE_STATEMENT_REJECTED',
-    'Graph Store writes are refused; mutate items through the item API',
-    { protocol: 'graph-store', method },
+    'SPARQL_UNSUPPORTED_MEDIA_TYPE',
+    'Graph Store request media type is not supported',
+    { contentType: contentType ?? null, supported },
   );
+}
+
+function graphStoreTargetMismatch(mediaType: string): never {
+  throw new NovaError(
+    'E_VALIDATION_FAILED',
+    'four-tuple Graph Store payload must only describe the target graph',
+    { mediaType },
+  );
+}
+
+function skipGraphStoreSpace(text: string, start: number): number {
+  let index = start;
+  for (;;) {
+    const ch = text[index];
+    if (ch === undefined) return index;
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      index += 1;
+      continue;
+    }
+    if (ch !== '#') return index;
+    while (index < text.length && text[index] !== '\n') index += 1;
+  }
+}
+
+function matchGraphStoreKeyword(text: string, start: number, word: string): number | null {
+  if (text.slice(start, start + word.length).toUpperCase() !== word) return null;
+  const next = text[start + word.length];
+  if (next !== undefined && /[A-Za-z0-9_]/.test(next)) return null;
+  return start + word.length;
+}
+
+const PREFIX_LABEL_PATTERN = /^([A-Za-z][A-Za-z0-9_-]*)?:\s*<([^>]*)>/;
+
+function closingGraphStoreBrace(text: string, open: number): number | null {
+  let depth = 0;
+  let index = open;
+  while (index < text.length) {
+    const ch = text[index]!;
+    if (ch === '#') {
+      while (index < text.length && text[index] !== '\n') index += 1;
+      continue;
+    }
+    if (ch === '<') {
+      index += 1;
+      while (index < text.length && text[index] !== '>') index += 1;
+      index += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const delimiter = text.startsWith(ch.repeat(3), index) ? ch.repeat(3) : ch;
+      index += delimiter.length;
+      while (index < text.length && !text.startsWith(delimiter, index)) {
+        index += text[index] === '\\' ? 2 : 1;
+      }
+      index += delimiter.length;
+      continue;
+    }
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
+    index += 1;
+  }
+  return null;
+}
+
+function graphStoreBodyText(request: SparqlProtocolRequest): string {
+  return request.body instanceof Buffer ? request.body.toString('utf8') : '';
+}
+
+/**
+ * Parse one Graph Store PATCH payload: optional PREFIX/BASE declarations
+ * followed by exactly one INSERT DATA or DELETE DATA block over the target
+ * graph. Other SPARQL Update forms are rejected with SPARQL_UPDATE_UNSUPPORTED.
+ */
+function parseGraphStorePatch(text: string): {
+  readonly mode: 'insert' | 'remove';
+  readonly triples: readonly RdfTriple[];
+} {
+  const directives: string[] = [];
+  let pos = skipGraphStoreSpace(text, 0);
+  for (;;) {
+    const prefixAt = matchGraphStoreKeyword(text, pos, 'PREFIX');
+    if (prefixAt !== null) {
+      const rest = text.slice(skipGraphStoreSpace(text, prefixAt));
+      const match = PREFIX_LABEL_PATTERN.exec(rest);
+      if (match === null) parseFailureText('prefix declaration');
+      directives.push(`@prefix ${match[1] ?? ''}: <${match[2]!}> .`);
+      pos = skipGraphStoreSpace(text, skipGraphStoreSpace(text, prefixAt) + match[0].length);
+      continue;
+    }
+    const baseAt = matchGraphStoreKeyword(text, pos, 'BASE');
+    if (baseAt === null) break;
+    const rest = text.slice(skipGraphStoreSpace(text, baseAt));
+    const match = /^<([^>]*)>/.exec(rest);
+    if (match === null) parseFailureText('base declaration');
+    directives.push(`@base <${match[1]!}> .`);
+    pos = skipGraphStoreSpace(text, skipGraphStoreSpace(text, baseAt) + match[0].length);
+  }
+  const insertAt = matchGraphStoreKeyword(text, pos, 'INSERT');
+  const deleteAt = insertAt === null ? matchGraphStoreKeyword(text, pos, 'DELETE') : null;
+  if (insertAt === null && deleteAt === null) {
+    throw new NovaError(
+      'SPARQL_UPDATE_UNSUPPORTED',
+      'Graph Store PATCH only supports INSERT DATA and DELETE DATA',
+      { update: text.slice(pos, pos + 16) },
+    );
+  }
+  const mode = insertAt === null ? 'remove' : 'insert';
+  const dataAt = matchGraphStoreKeyword(
+    text,
+    skipGraphStoreSpace(text, insertAt ?? deleteAt!),
+    'DATA',
+  );
+  const open = dataAt === null ? -1 : skipGraphStoreSpace(text, dataAt);
+  if (open < 0 || text[open] !== '{') {
+    throw new NovaError(
+      'SPARQL_UPDATE_UNSUPPORTED',
+      'Graph Store PATCH only supports INSERT DATA and DELETE DATA',
+      { update: mode === 'insert' ? 'INSERT' : 'DELETE' },
+    );
+  }
+  const close = closingGraphStoreBrace(text, open);
+  if (close === null) parseFailureText("'}'");
+  if (skipGraphStoreSpace(text, close + 1) !== text.length) parseFailureText('end of update');
+  const triples = parseTurtle(`${directives.join('\n')}\n${text.slice(open + 1, close)}`);
+  if (
+    mode === 'remove' &&
+    triples.some((triple) => triple.subject.kind === 'bnode' || triple.object.kind === 'bnode')
+  ) {
+    throw new NovaError('SPARQL_PARSE_ERROR', 'DELETE DATA does not allow blank nodes', {
+      reason: 'blank-node',
+    });
+  }
+  return { mode, triples };
+}
+
+function parseFailureText(expected: string): never {
+  throw new NovaError('SPARQL_PARSE_ERROR', `expected ${expected}`, { expected });
+}
+
+function parseGraphStoreDocument(
+  contentType: string | undefined,
+  text: string,
+  target: string | null,
+): readonly RdfTriple[] {
+  const mediaType = mediaTypeOf(contentType);
+  if (mediaType === RDF_NTRIPLES_MEDIA_TYPE) return parseNTriples(text);
+  if (mediaType === RDF_TURTLE_MEDIA_TYPE) return parseTurtle(text);
+  if (mediaType === RDF_XML_MEDIA_TYPE) return parseRdfXml(text);
+  if (mediaType === RDF_NQUADS_MEDIA_TYPE || mediaType === RDF_TRIG_MEDIA_TYPE) {
+    const dataset = mediaType === RDF_NQUADS_MEDIA_TYPE ? parseNQuads(text) : parseTrig(text);
+    if (target === null) {
+      if (dataset.namedGraphs.size > 0) graphStoreTargetMismatch(mediaType);
+      return dataset.defaultGraph;
+    }
+    for (const iri of dataset.namedGraphs.keys()) {
+      if (iri !== target) graphStoreTargetMismatch(mediaType);
+    }
+    if (dataset.defaultGraph.length > 0) graphStoreTargetMismatch(mediaType);
+    return dataset.namedGraphs.get(target) ?? [];
+  }
+  unsupportedGraphStoreMedia(contentType, GRAPH_STORE_INPUT_TYPES);
+}
+
+/**
+ * Resolve a Graph Store write request into its target graph and edit: PUT
+ * replaces the target graph, POST merges triples into it, DELETE removes a
+ * named graph or empties the default graph, and PATCH applies INSERT DATA or
+ * DELETE DATA to the target graph. Four-tuple payloads (N-Quads/TriG) may only
+ * describe the target graph.
+ */
+export function resolveGraphStoreWrite(request: SparqlProtocolRequest): ResolvedGraphStoreWrite {
+  const target = resolveGraphStoreTarget(request.url);
+  if (request.method === 'DELETE') return { target, mode: 'delete', triples: [] };
+  if (request.method === 'PATCH') {
+    if (mediaTypeOf(request.contentType) !== SPARQL_UPDATE_MEDIA_TYPE) {
+      unsupportedGraphStoreMedia(request.contentType, [SPARQL_UPDATE_MEDIA_TYPE]);
+    }
+    return { target, ...parseGraphStorePatch(graphStoreBodyText(request)) };
+  }
+  if (request.method !== 'PUT' && request.method !== 'POST') {
+    throw new NovaError('E_METHOD_NOT_ALLOWED', `Graph Store ${request.method} is not allowed`, {
+      allowed: ['GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
+    });
+  }
+  return {
+    target,
+    mode: request.method === 'PUT' ? 'replace' : 'merge',
+    triples: parseGraphStoreDocument(
+      request.contentType,
+      graphStoreBodyText(request),
+      target,
+    ),
+  };
 }
 
 const SD_NAMESPACE = 'http://www.w3.org/ns/sparql-service-description#';

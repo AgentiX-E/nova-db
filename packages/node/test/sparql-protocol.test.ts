@@ -26,6 +26,7 @@ import {
   formatSparqlResultsTsv,
   formatSparqlResultsXml,
   formatTrigDataset,
+  parseNQuads,
   parseRdfXml,
   parseTrig,
   type RdfTerm,
@@ -38,11 +39,11 @@ import {
   SPARQL_PROTOCOL_ROUTE_HEADER,
   describeSparqlService,
   isSparqlProtocolPath,
-  rejectGraphStoreWrite,
   renderGraphStoreGraph,
   renderSparqlResult,
   renderSparqlServiceDescription,
   resolveGraphStoreTarget,
+  resolveGraphStoreWrite,
   resolveSparqlQueryRequest,
 } from '../src/http/sparql-protocol.ts';
 
@@ -794,7 +795,7 @@ test('resolveSparqlQueryRequest normalizes query channels, datasets and update r
   }
 });
 
-test('resolveGraphStoreTarget validates targets and write methods are refused', () => {
+test('resolveGraphStoreTarget validates targets and resolveGraphStoreWrite parses write bodies', () => {
   assert.equal(resolveGraphStoreTarget(new URL('http://h/sparql/graph?default')), null);
   assert.equal(resolveGraphStoreTarget(new URL('http://h/sparql/graph?graph=urn:g')), 'urn:g');
   assert.equal(
@@ -816,14 +817,190 @@ test('resolveGraphStoreTarget validates targets and write methods are refused', 
       400,
     );
   }
-  for (const method of ['PUT', 'POST', 'DELETE', 'PATCH']) {
-    const error = expectNovaError(() => rejectGraphStoreWrite(method), 'WRITE_STATEMENT_REJECTED', 422);
-    assert.deepEqual(error.context, { protocol: 'graph-store', method });
-  }
   assert.equal(isSparqlProtocolPath('/sparql'), true);
   assert.equal(isSparqlProtocolPath('/sparql/graph'), true);
   assert.equal(isSparqlProtocolPath('/sparqlx'), false);
   assert.equal(isSparqlProtocolPath('/v1/ontology/query'), false);
+
+  const write = (
+    method: string,
+    contentType: string | undefined,
+    body: string | undefined,
+    search = '?graph=urn:g',
+  ) => {
+    const url = new URL(`http://h/sparql/graph${search}`);
+    return resolveGraphStoreWrite({
+      method,
+      url,
+      contentType,
+      body: body === undefined ? undefined : Buffer.from(body),
+    });
+  };
+  assert.deepEqual(write('PUT', RDF_TURTLE_MEDIA_TYPE, '<urn:s> <urn:p> <urn:o> .'), {
+    target: 'urn:g',
+    mode: 'replace',
+    triples: [triple('urn:s', 'urn:p', iri('urn:o'))],
+  });
+  assert.deepEqual(write('POST', RDF_NTRIPLES_MEDIA_TYPE, '<urn:s> <urn:p> "x" .', '?default'), {
+    target: null,
+    mode: 'merge',
+    triples: [triple('urn:s', 'urn:p', literal('x'))],
+  });
+  assert.deepEqual(write('PUT', RDF_XML_MEDIA_TYPE, '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ex="urn:ex#"><rdf:Description rdf:about="urn:a"><ex:p>v</ex:p></rdf:Description></rdf:RDF>', '?default').triples, [
+    triple('urn:a', 'urn:ex#p', literal('v')),
+  ]);
+  assert.deepEqual(write('DELETE', undefined, undefined).mode, 'delete');
+  assert.deepEqual(write('PUT', RDF_TURTLE_MEDIA_TYPE, undefined), {
+    target: 'urn:g',
+    mode: 'replace',
+    triples: [],
+  });
+  assert.deepEqual(write('PUT', RDF_TRIG_MEDIA_TYPE, '<urn:d> <urn:p> <urn:o> .', '?default'), {
+    target: null,
+    mode: 'replace',
+    triples: [triple('urn:d', 'urn:p', iri('urn:o'))],
+  });
+  assert.deepEqual(write('PUT', RDF_TRIG_MEDIA_TYPE, '<urn:g> { <urn:s> <urn:p> <urn:o> . }').triples, [
+    triple('urn:s', 'urn:p', iri('urn:o')),
+  ]);
+  assert.deepEqual(write('PUT', RDF_NQUADS_MEDIA_TYPE, '<urn:s> <urn:p> <urn:o> <urn:g> .').triples, [
+    triple('urn:s', 'urn:p', iri('urn:o')),
+  ]);
+  assert.deepEqual(write('PUT', RDF_NQUADS_MEDIA_TYPE, '', '?graph=urn:absent'), {
+    target: 'urn:absent',
+    mode: 'replace',
+    triples: [],
+  });
+  assert.deepEqual(write('PATCH', 'application/sparql-update', 'INSERT DATA { <urn:s> <urn:p> <urn:o> . }', '?default'), {
+    target: null,
+    mode: 'insert',
+    triples: [triple('urn:s', 'urn:p', iri('urn:o'))],
+  });
+  assert.deepEqual(write('PATCH', 'application/sparql-update', 'DELETE DATA { <urn:s> <urn:p> <urn:o> . }').mode, 'remove');
+  assert.deepEqual(
+    write(
+      'PATCH',
+      'application/sparql-update',
+      '# lead\nPREFIX ex: <urn:ex#>\nBASE <urn:base/>\nINSERT DATA { ex:s ex:p ex:o . }',
+      '?default',
+    ).triples,
+    [triple('urn:ex#s', 'urn:ex#p', iri('urn:ex#o'))],
+  );
+  assert.deepEqual(
+    write('PATCH', 'application/sparql-update', 'INSERT DATA { <urn:a> <urn:p> "brace } inside" . }', '?default').triples,
+    [triple('urn:a', 'urn:p', literal('brace } inside'))],
+  );
+  assert.deepEqual(
+    write('PATCH', 'application/sparql-update', 'DELETE DATA { <urn:a> <urn:p> <urn:o> . } # {}, done', '?default').mode,
+    'remove',
+  );
+  assert.deepEqual(write('PATCH', 'application/sparql-update', 'INSERT DATA { }', '?default').triples, []);
+  assert.deepEqual(
+    write('PATCH', 'application/sparql-update', 'PREFIX : <urn:def#>\nINSERT DATA { :s :p :o . }', '?default').triples,
+    [triple('urn:def#s', 'urn:def#p', iri('urn:def#o'))],
+  );
+  const noMediaPair = expectNovaError(
+    () => write('PUT', undefined, '<urn:s> <urn:p> <urn:o> .'),
+    'SPARQL_UNSUPPORTED_MEDIA_TYPE',
+    415,
+  );
+  assert.deepEqual(noMediaPair.context, {
+    contentType: null,
+    supported: [
+      RDF_NTRIPLES_MEDIA_TYPE,
+      RDF_TURTLE_MEDIA_TYPE,
+      RDF_XML_MEDIA_TYPE,
+      RDF_NQUADS_MEDIA_TYPE,
+      RDF_TRIG_MEDIA_TYPE,
+    ],
+  });
+  assert.deepEqual(
+    write('PATCH', 'application/sparql-update', 'INSERT DATA { <urn:a> <urn:p> \'brace } single\' . }', '?default').triples,
+    [triple('urn:a', 'urn:p', literal('brace } single'))],
+  );
+  assert.deepEqual(
+    write('PATCH', 'application/sparql-update', 'INSERT DATA { <urn:a> <urn:p> """brace } triple""" . }', '?default').triples,
+    [triple('urn:a', 'urn:p', literal('brace } triple'))],
+  );
+  assert.deepEqual(
+    write('PATCH', 'application/sparql-update', 'INSERT DATA { <urn:a> <urn:p> "quote \\" }" . }', '?default').triples,
+    [triple('urn:a', 'urn:p', literal('quote " }'))],
+  );
+  assert.deepEqual(
+    write('PATCH', 'application/sparql-update', 'INSERT DATA { # }\n <urn:a> <urn:p> <urn:o> . }', '?default').triples,
+    [triple('urn:a', 'urn:p', iri('urn:o'))],
+  );
+
+  for (const [method, contentType, body, search, code, status] of [
+    ['GET', undefined, undefined, '?graph=urn:g', 'E_METHOD_NOT_ALLOWED', 405],
+    ['PUT', 'text/plain', '<urn:s> <urn:p> <urn:o> .', '?graph=urn:g', 'SPARQL_UNSUPPORTED_MEDIA_TYPE', 415],
+    ['PATCH', RDF_TURTLE_MEDIA_TYPE, '<urn:s> <urn:p> <urn:o> .', '?graph=urn:g', 'SPARQL_UNSUPPORTED_MEDIA_TYPE', 415],
+    ['PUT', RDF_TRIG_MEDIA_TYPE, '<urn:g> { <urn:s> <urn:p> <urn:o> . }', '?default', 'E_VALIDATION_FAILED', 400],
+    ['PUT', RDF_TRIG_MEDIA_TYPE, '<urn:other> { <urn:s> <urn:p> <urn:o> . }', '?graph=urn:g', 'E_VALIDATION_FAILED', 400],
+    ['PUT', RDF_TRIG_MEDIA_TYPE, '<urn:d> <urn:p> <urn:o> .', '?graph=urn:g', 'E_VALIDATION_FAILED', 400],
+  ] as const) {
+    const error = expectNovaError(() => write(method, contentType, body, search), code, status);
+    if (code === 'E_METHOD_NOT_ALLOWED') {
+      assert.deepEqual(error.context, { allowed: ['GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'] });
+    }
+    if (code === 'SPARQL_UNSUPPORTED_MEDIA_TYPE' && method === 'PUT') {
+      assert.deepEqual(error.context, {
+        contentType: 'text/plain',
+        supported: [
+          RDF_NTRIPLES_MEDIA_TYPE,
+          RDF_TURTLE_MEDIA_TYPE,
+          RDF_XML_MEDIA_TYPE,
+          RDF_NQUADS_MEDIA_TYPE,
+          RDF_TRIG_MEDIA_TYPE,
+        ],
+      });
+    }
+  }
+  for (const [body, code, status, context] of [
+    ['CLEAR DEFAULT', 'SPARQL_UPDATE_UNSUPPORTED', 422, undefined],
+    ['DELETE WHERE { ?s ?p ?o }', 'SPARQL_UPDATE_UNSUPPORTED', 422, undefined],
+    ['INSERTED DATA { <urn:s> <urn:p> <urn:o> . }', 'SPARQL_UPDATE_UNSUPPORTED', 422, undefined],
+    ['PREFIX', 'SPARQL_PARSE_ERROR', 422, undefined],
+    ['INSERT { <urn:s> <urn:p> <urn:o> . } WHERE { <urn:s> <urn:p> <urn:o> . }', 'SPARQL_UPDATE_UNSUPPORTED', 422, undefined],
+    ['INSERT DATA x', 'SPARQL_UPDATE_UNSUPPORTED', 422, undefined],
+    ['INSERT DATA { <urn:g> { <urn:s> <urn:p> <urn:o> . } }', 'SPARQL_PARSE_ERROR', 422, undefined],
+    ['INSERT DATA { <urn:s> <urn:p> <urn:o> .', 'SPARQL_PARSE_ERROR', 422, undefined],
+    ['INSERT DATA { <urn:s> <urn:p> <urn:o> . } trailing', 'SPARQL_PARSE_ERROR', 422, undefined],
+    ['PREFIX bad <urn:x> INSERT DATA { <urn:s> <urn:p> <urn:o> . }', 'SPARQL_PARSE_ERROR', 422, undefined],
+    ['BASE urn:x INSERT DATA { <urn:s> <urn:p> <urn:o> . }', 'SPARQL_PARSE_ERROR', 422, undefined],
+    ['DELETE DATA { _:b <urn:p> <urn:o> . }', 'SPARQL_PARSE_ERROR', 422, { reason: 'blank-node' }],
+    ['INVALID', 'SPARQL_UPDATE_UNSUPPORTED', 422, { update: 'INVALID' }],
+  ] as const) {
+    const error = expectNovaError(
+      () => write('PATCH', 'application/sparql-update', body, '?graph=urn:g'),
+      code,
+      status,
+    );
+    if (context !== undefined) assert.deepEqual(error.context, context);
+  }
+  const badNquads = expectNovaError(
+    () => write('PUT', RDF_NQUADS_MEDIA_TYPE, '<urn:s> <urn:p> <urn:o> _:g .'),
+    'SPARQL_PARSE_ERROR',
+    422,
+  );
+  assert.equal(badNquads.code, 'SPARQL_PARSE_ERROR');
+});
+
+test('parseNQuads separates default and named graphs and normalizes duplicates', () => {
+  const dataset = parseNQuads(
+    [
+      '<urn:d> <urn:p> <urn:o> .',
+      '<urn:s> <urn:p> <urn:o> <urn:g> .',
+      '<urn:t> <urn:p> "x" <urn:g> .',
+      '<urn:s> <urn:p> <urn:o> <urn:g> .',
+    ].join('\n'),
+  );
+  assert.deepEqual(dataset.defaultGraph, [triple('urn:d', 'urn:p', iri('urn:o'))]);
+  assert.deepEqual([...dataset.namedGraphs.keys()], ['urn:g']);
+  assert.deepEqual(dataset.namedGraphs.get('urn:g'), [
+    triple('urn:s', 'urn:p', iri('urn:o')),
+    triple('urn:t', 'urn:p', literal('x')),
+  ]);
 });
 
 interface TestServer {
@@ -1160,7 +1337,7 @@ test('SPARQL Update and query-channel write statements are refused without write
   }
 });
 
-test('Graph Store GET reads default and named graphs while writes are refused', async () => {
+test('Graph Store GET reads default and named graphs and PUT replaces a graph', async () => {
   const ts = await startServer();
   try {
     const trig = [
@@ -1205,17 +1382,16 @@ test('Graph Store GET reads default and named graphs while writes are refused', 
     assert.equal(notAcceptable.status, 406);
     assert.equal(notAcceptable.json!['code'], 'SPARQL_NOT_ACCEPTABLE');
 
-    for (const method of ['PUT', 'POST', 'DELETE', 'PATCH'] as const) {
-      const options: RequestOptions =
-        method === 'DELETE'
-          ? {}
-          : { contentType: RDF_TURTLE_MEDIA_TYPE, body: '<urn:z> <urn:p> <urn:o> .' };
-      const refused = await request(ts.base, method, '/sparql/graph?graph=urn:g1', options);
-      assert.equal(refused.status, 422, `${method}: ${refused.text}`);
-      assert.equal(refused.json!['code'], 'WRITE_STATEMENT_REJECTED');
-      assert.deepEqual(refused.json!['context'], { protocol: 'graph-store', method });
-      assert.equal(refused.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
-    }
+    const replaced = await request(ts.base, 'PUT', '/sparql/graph?graph=urn:g1', {
+      contentType: RDF_TURTLE_MEDIA_TYPE,
+      body: '<urn:z> <urn:p> <urn:o> .',
+    });
+    assert.equal(replaced.status, 204, replaced.text);
+    assert.equal(replaced.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
+    assert.equal(replaced.headers.get('x-nova-applied'), String(lsn + 1));
+    const rewritten = await request(ts.base, 'GET', '/sparql/graph?graph=urn:g1');
+    assert.equal(rewritten.status, 200, rewritten.text);
+    assert.equal(rewritten.text, '<urn:z> <urn:p> <urn:o> .\n');
 
     const malformedWrite = await request(ts.base, 'PUT', '/sparql/graph', {
       contentType: RDF_TURTLE_MEDIA_TYPE,
@@ -1223,10 +1399,7 @@ test('Graph Store GET reads default and named graphs while writes are refused', 
     });
     assert.equal(malformedWrite.status, 400);
     assert.equal(malformedWrite.json!['code'], 'E_VALIDATION_FAILED');
-
-    assert.equal(ts.server.engine.lsn, lsn);
-    const unchanged = await request(ts.base, 'GET', '/sparql/graph?graph=urn:g1');
-    assert.equal(unchanged.text, '<urn:x> <urn:p> <urn:y> .\n');
+    assert.equal(ts.server.engine.lsn, lsn + 1);
   } finally {
     await ts.close();
   }
@@ -1436,7 +1609,7 @@ test('protocol datasets, Service Description and Graph Store HEAD/OPTIONS', asyn
 
     const optionsGraph = await request(ts.base, 'OPTIONS', '/sparql/graph?graph=urn:g1');
     assert.equal(optionsGraph.status, 204);
-    assert.equal(optionsGraph.headers.get('allow'), 'GET, HEAD, OPTIONS');
+    assert.equal(optionsGraph.headers.get('allow'), 'GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS');
     assert.equal(optionsGraph.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
     const optionsMalformed = await request(ts.base, 'OPTIONS', '/sparql/graph');
     assert.equal(optionsMalformed.status, 400, optionsMalformed.text);
@@ -1772,6 +1945,366 @@ test('RDF/XML output, dataset export and HEAD /sparql', async () => {
     const headRejected = await request(ts.base, 'HEAD', '/sparql', { accept: 'text/html' });
     assert.equal(headRejected.status, 406);
     assert.equal(headRejected.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
+  } finally {
+    await ts.close();
+  }
+});
+
+test('Graph Store writes shadow rule sets, tombstone named graphs and reflect in queries', async () => {
+  const ts = await startServer();
+  try {
+    const trig = [
+      '<urn:a> <urn:label> "one" .',
+      '<urn:g1> { <urn:x> <urn:p> <urn:y> . }',
+      '<urn:g2> { <urn:m> <urn:q> "two" . }',
+    ].join('\n');
+    await loadOntology(ts.base, { ruleSetId: 'rs-g', encodingTag: 'trig', content: trig });
+    const initial = ts.server.engine.lsn;
+
+    // PUT default replaces the merged default graph and shadows loaded triples.
+    const putDefault = await request(ts.base, 'PUT', '/sparql/graph?default', {
+      contentType: RDF_TURTLE_MEDIA_TYPE,
+      body: '<urn:b> <urn:label> "put" .',
+    });
+    assert.equal(putDefault.status, 204, putDefault.text);
+    assert.equal(putDefault.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
+    assert.equal(putDefault.headers.get('x-nova-applied'), String(initial + 1));
+    const defaults = await request(ts.base, 'GET', '/sparql/graph?default');
+    assert.equal(defaults.status, 200);
+    assert.equal(defaults.text, '<urn:b> <urn:label> "put" .\n');
+    const visible = await request(ts.base, 'POST', '/sparql', {
+      contentType: 'application/sparql-query',
+      body: 'SELECT ?s WHERE { ?s <urn:label> ?l } ORDER BY ?s',
+    });
+    assert.equal(visible.status, 200, visible.text);
+    assert.deepEqual(
+      ((visible.json!['results'] as Record<string, unknown>)['bindings'] as Record<string, unknown>[])
+        .map((row) => (row['s'] as Record<string, unknown>)['value']),
+      ['urn:b'],
+    );
+
+    // POST default merges into the owned default graph.
+    const postDefault = await request(ts.base, 'POST', '/sparql/graph?default', {
+      contentType: RDF_NTRIPLES_MEDIA_TYPE,
+      body: '<urn:c> <urn:label> "post" .\n<urn:b> <urn:label> "put" .',
+    });
+    assert.equal(postDefault.status, 204, postDefault.text);
+    const mergedDefault = await request(ts.base, 'GET', '/sparql/graph?default');
+    assert.equal(
+      mergedDefault.text,
+      '<urn:b> <urn:label> "put" .\n<urn:c> <urn:label> "post" .\n',
+    );
+
+    // POST into a loaded named graph snapshots that graph before appending.
+    const postLoaded = await request(ts.base, 'POST', '/sparql/graph?graph=urn:g2', {
+      contentType: RDF_TURTLE_MEDIA_TYPE,
+      body: '<urn:n> <urn:q> "new" .',
+    });
+    assert.equal(postLoaded.status, 204, postLoaded.text);
+    const g2AfterPost = await request(ts.base, 'GET', '/sparql/graph?graph=urn:g2');
+    assert.equal(g2AfterPost.text, '<urn:m> <urn:q> "two" .\n<urn:n> <urn:q> "new" .\n');
+
+    // PUT replaces a loaded named graph entirely; new named graphs are created.
+    const putG1 = await request(ts.base, 'PUT', '/sparql/graph?graph=urn:g1', {
+      contentType: RDF_TURTLE_MEDIA_TYPE,
+      body: '<urn:z> <urn:p> <urn:o> .',
+    });
+    assert.equal(putG1.status, 204, putG1.text);
+    assert.equal(
+      (await request(ts.base, 'GET', '/sparql/graph?graph=urn:g1')).text,
+      '<urn:z> <urn:p> <urn:o> .\n',
+    );
+    const putG3 = await request(ts.base, 'PUT', '/sparql/graph?graph=urn:g3', {
+      contentType: RDF_TURTLE_MEDIA_TYPE,
+      body: '',
+    });
+    assert.equal(putG3.status, 204, putG3.text);
+    const emptyG3 = await request(ts.base, 'GET', '/sparql/graph?graph=urn:g3');
+    assert.equal(emptyG3.status, 200);
+    assert.equal(emptyG3.text, '');
+
+    // DELETE tombstones a named graph from every rule set and repeats as 404.
+    const deleted = await request(ts.base, 'DELETE', '/sparql/graph?graph=urn:g2');
+    assert.equal(deleted.status, 204, deleted.text);
+    const gone = await request(ts.base, 'GET', '/sparql/graph?graph=urn:g2');
+    assert.equal(gone.status, 404);
+    assert.equal(gone.json!['code'], 'E_NOT_FOUND');
+    assert.deepEqual(gone.json!['context'], { graph: 'urn:g2' });
+    const deletedAgain = await request(ts.base, 'DELETE', '/sparql/graph?graph=urn:g2');
+    assert.equal(deletedAgain.status, 404);
+    assert.equal(deletedAgain.json!['code'], 'E_NOT_FOUND');
+
+    // PUT clears the tombstone and creates a fresh graph.
+    const recreateG2 = await request(ts.base, 'PUT', '/sparql/graph?graph=urn:g2', {
+      contentType: RDF_TURTLE_MEDIA_TYPE,
+      body: '<urn:r> <urn:q> "back" .',
+    });
+    assert.equal(recreateG2.status, 204, recreateG2.text);
+    assert.equal(
+      (await request(ts.base, 'GET', '/sparql/graph?graph=urn:g2')).text,
+      '<urn:r> <urn:q> "back" .\n',
+    );
+
+    // Quad payloads must describe only the target graph.
+    const nquads = await request(ts.base, 'PUT', '/sparql/graph?graph=urn:g4', {
+      contentType: RDF_NQUADS_MEDIA_TYPE,
+      body: '<urn:q> <urn:p> <urn:o> <urn:g4> .',
+    });
+    assert.equal(nquads.status, 204, nquads.text);
+    assert.equal(
+      (await request(ts.base, 'GET', '/sparql/graph?graph=urn:g4')).text,
+      '<urn:q> <urn:p> <urn:o> .\n',
+    );
+    const mismatched = await request(ts.base, 'PUT', '/sparql/graph?graph=urn:g4', {
+      contentType: RDF_NQUADS_MEDIA_TYPE,
+      body: '<urn:q> <urn:p> <urn:o> <urn:other> .',
+    });
+    assert.equal(mismatched.status, 400);
+    assert.equal(mismatched.json!['code'], 'E_VALIDATION_FAILED');
+    const datasetOut = await request(ts.base, 'GET', '/sparql/dataset', {
+      accept: RDF_NQUADS_MEDIA_TYPE,
+    });
+    assert.equal(datasetOut.status, 200, datasetOut.text);
+    assert.ok(datasetOut.text.includes('<urn:q> <urn:p> <urn:o> <urn:g4> .\n'));
+    assert.ok(datasetOut.text.includes('<urn:r> <urn:q> "back" <urn:g2> .\n'));
+
+    // DELETE default empties the owned default graph while GET still succeeds.
+    const deleteDefault = await request(ts.base, 'DELETE', '/sparql/graph?default');
+    assert.equal(deleteDefault.status, 204, deleteDefault.text);
+    const emptyDefault = await request(ts.base, 'GET', '/sparql/graph?default');
+    assert.equal(emptyDefault.status, 200);
+    assert.equal(emptyDefault.text, '');
+    const afterDelete = await request(ts.base, 'POST', '/sparql', {
+      contentType: 'application/sparql-query',
+      body: 'SELECT ?s WHERE { ?s <urn:label> ?l }',
+    });
+    assert.deepEqual((afterDelete.json!['results'] as Record<string, unknown>)['bindings'], []);
+
+    // Quad payloads targeted at the default graph may not carry named graphs.
+    const trigTarget = await request(ts.base, 'PUT', '/sparql/graph?graph=urn:g5', {
+      contentType: RDF_TRIG_MEDIA_TYPE,
+      body: '<urn:g5> { <urn:t> <urn:p> <urn:o> . }',
+    });
+    assert.equal(trigTarget.status, 204, trigTarget.text);
+    assert.equal(
+      (await request(ts.base, 'GET', '/sparql/graph?graph=urn:g5')).text,
+      '<urn:t> <urn:p> <urn:o> .\n',
+    );
+    const trigMismatch = await request(ts.base, 'PUT', '/sparql/graph?default', {
+      contentType: RDF_TRIG_MEDIA_TYPE,
+      body: '<urn:g5> { <urn:t> <urn:p> <urn:o> . }',
+    });
+    assert.equal(trigMismatch.status, 400);
+    assert.equal(trigMismatch.json!['code'], 'E_VALIDATION_FAILED');
+    const defaultWithNamed = await request(ts.base, 'PUT', '/sparql/graph?graph=urn:g5', {
+      contentType: RDF_TRIG_MEDIA_TYPE,
+      body: '<urn:d> <urn:p> <urn:o> .\n<urn:g5> { <urn:t> <urn:p> <urn:o> . }',
+    });
+    assert.equal(defaultWithNamed.status, 400);
+
+    // The reserved rule set id is refused for ontology loads.
+    const reserved = await request(ts.base, 'POST', '/jobs', {
+      contentType: 'application/json',
+      body: JSON.stringify({
+        kind: 'ONTOLOGY_LOAD',
+        ruleSetId: 'graphstore',
+        encodingTag: 'nt',
+        content: '<urn:a> <urn:b> <urn:c> .',
+      }),
+    });
+    assert.equal(reserved.status, 400, reserved.text);
+    assert.equal(reserved.json!['code'], 'E_VALIDATION_FAILED');
+    assert.deepEqual(reserved.json!['context'], { ruleSetId: 'graphstore' });
+  } finally {
+    await ts.close();
+  }
+});
+
+test('Graph Store PATCH edits target graphs and writes honor idempotency and authorization', async () => {
+  const ts = await startServer();
+  try {
+    await loadOntology(ts.base, {
+      ruleSetId: 'rs-p',
+      encodingTag: 'nt',
+      content: '<urn:seed> <urn:p> <urn:o> .',
+    });
+    const putG = await request(ts.base, 'PUT', '/sparql/graph?graph=urn:gp', {
+      contentType: RDF_TURTLE_MEDIA_TYPE,
+      body: '<urn:a> <urn:p> <urn:o> .',
+    });
+    assert.equal(putG.status, 204, putG.text);
+
+    const insert = await request(ts.base, 'PATCH', '/sparql/graph?graph=urn:gp', {
+      contentType: 'application/sparql-update',
+      body: 'PREFIX ex: <urn:ex#>\nBASE <urn:base/>\n# comment\nINSERT DATA { ex:s ex:p ex:o . }',
+    });
+    assert.equal(insert.status, 204, insert.text);
+    assert.equal(
+      (await request(ts.base, 'GET', '/sparql/graph?graph=urn:gp')).text,
+      '<urn:a> <urn:p> <urn:o> .\n<urn:ex#s> <urn:ex#p> <urn:ex#o> .\n',
+    );
+    const remove = await request(ts.base, 'PATCH', '/sparql/graph?graph=urn:gp', {
+      contentType: 'application/sparql-update',
+      body: 'DELETE DATA { <urn:ex#s> <urn:ex#p> <urn:ex#o> . } # trailing {} comment',
+    });
+    assert.equal(remove.status, 204, remove.text);
+    assert.equal(
+      (await request(ts.base, 'GET', '/sparql/graph?graph=urn:gp')).text,
+      '<urn:a> <urn:p> <urn:o> .\n',
+    );
+    const literalBrace = await request(ts.base, 'PATCH', '/sparql/graph?graph=urn:gp', {
+      contentType: 'application/sparql-update',
+      body: 'INSERT DATA { <urn:a> <urn:p> "brace } inside" . }',
+    });
+    assert.equal(literalBrace.status, 204, literalBrace.text);
+    assert.ok(
+      (await request(ts.base, 'GET', '/sparql/graph?graph=urn:gp')).text.includes('"brace } inside"'),
+    );
+    const patchedDefault = await request(ts.base, 'PATCH', '/sparql/graph?default', {
+      contentType: 'application/sparql-update',
+      body: 'INSERT DATA { <urn:new> <urn:p> <urn:o> . }',
+    });
+    assert.equal(patchedDefault.status, 204, patchedDefault.text);
+    const defaultGraph = await request(ts.base, 'GET', '/sparql/graph?default');
+    assert.equal(
+      defaultGraph.text,
+      '<urn:new> <urn:p> <urn:o> .\n<urn:seed> <urn:p> <urn:o> .\n',
+    );
+    const deleteDefaultData = await request(ts.base, 'PATCH', '/sparql/graph?default', {
+      contentType: 'application/sparql-update',
+      body: 'DELETE DATA { <urn:new> <urn:p> <urn:o> . }',
+    });
+    assert.equal(deleteDefaultData.status, 204, deleteDefaultData.text);
+    assert.equal(
+      (await request(ts.base, 'GET', '/sparql/graph?default')).text,
+      '<urn:seed> <urn:p> <urn:o> .\n',
+    );
+
+    const missingPatch = await request(ts.base, 'PATCH', '/sparql/graph?graph=urn:missing', {
+      contentType: 'application/sparql-update',
+      body: 'INSERT DATA { <urn:x> <urn:p> <urn:o> . }',
+    });
+    assert.equal(missingPatch.status, 404);
+    assert.equal(missingPatch.json!['code'], 'E_NOT_FOUND');
+    const wrongPatchType = await request(ts.base, 'PATCH', '/sparql/graph?graph=urn:gp', {
+      contentType: RDF_TURTLE_MEDIA_TYPE,
+      body: '<urn:x> <urn:p> <urn:o> .',
+    });
+    assert.equal(wrongPatchType.status, 415);
+    assert.deepEqual(wrongPatchType.json!['context'], {
+      contentType: RDF_TURTLE_MEDIA_TYPE,
+      supported: ['application/sparql-update'],
+    });
+    const unsupportedUpdate = await request(ts.base, 'PATCH', '/sparql/graph?graph=urn:gp', {
+      contentType: 'application/sparql-update',
+      body: 'CLEAR DEFAULT',
+    });
+    assert.equal(unsupportedUpdate.status, 422);
+    assert.equal(unsupportedUpdate.json!['code'], 'SPARQL_UPDATE_UNSUPPORTED');
+    const graphBlock = await request(ts.base, 'PATCH', '/sparql/graph?graph=urn:gp', {
+      contentType: 'application/sparql-update',
+      body: 'INSERT DATA { <urn:gp> { <urn:x> <urn:p> <urn:o> . } }',
+    });
+    assert.equal(graphBlock.status, 422);
+    assert.equal(graphBlock.json!['code'], 'SPARQL_PARSE_ERROR');
+    const bnodeDelete = await request(ts.base, 'PATCH', '/sparql/graph?graph=urn:gp', {
+      contentType: 'application/sparql-update',
+      body: 'DELETE DATA { _:b <urn:p> <urn:o> . }',
+    });
+    assert.equal(bnodeDelete.status, 422);
+    assert.equal(bnodeDelete.json!['code'], 'SPARQL_PARSE_ERROR');
+
+    const idemHeaders = { 'Idempotency-Key': 'graph-1' };
+    const first = await request(ts.base, 'PUT', '/sparql/graph?graph=urn:gi', {
+      contentType: RDF_TURTLE_MEDIA_TYPE,
+      body: '<urn:i> <urn:p> <urn:o> .',
+      headers: idemHeaders,
+    });
+    assert.equal(first.status, 204, first.text);
+    const applied = first.headers.get('x-nova-applied');
+    const replay = await request(ts.base, 'PUT', '/sparql/graph?graph=urn:gi', {
+      contentType: RDF_TURTLE_MEDIA_TYPE,
+      body: '<urn:i> <urn:p> <urn:o> .',
+      headers: idemHeaders,
+    });
+    assert.equal(replay.status, 204, replay.text);
+    assert.equal(replay.headers.get('x-nova-applied'), applied);
+    const conflicted = await request(ts.base, 'PUT', '/sparql/graph?graph=urn:gi', {
+      contentType: RDF_TURTLE_MEDIA_TYPE,
+      body: '<urn:i> <urn:p> <urn:different> .',
+      headers: idemHeaders,
+    });
+    assert.equal(conflicted.status, 409);
+    assert.equal(conflicted.json!['code'], 'E_IDEMPOTENCY_CONFLICT');
+
+    // Tenant isolation and RBAC: reads need query execution, writes need table write.
+    const created = await request(ts.base, 'POST', '/tenants', {
+      contentType: 'application/json',
+      body: JSON.stringify({
+        tenantId: 'acme',
+        displayName: 'acme',
+        quota: { concurrency: 8, rows: 100, bytes: 100000 },
+      }),
+    });
+    assert.equal(created.status, 201, created.text);
+    const acme = { 'X-Nova-Tenant': 'acme' };
+    const acmePut = await request(ts.base, 'PUT', '/sparql/graph?default', {
+      contentType: RDF_TURTLE_MEDIA_TYPE,
+      body: '<urn:acme> <urn:p> <urn:o> .',
+      headers: acme,
+    });
+    assert.equal(acmePut.status, 204, acmePut.text);
+    const acmeDefault = await request(ts.base, 'GET', '/sparql/graph?default', { headers: acme });
+    assert.equal(acmeDefault.text, '<urn:acme> <urn:p> <urn:o> .\n');
+    const tenantless = await request(ts.base, 'GET', '/sparql/graph?default');
+    assert.ok(tenantless.text.includes('urn:seed'));
+
+    const adminBind = await request(ts.base, 'PUT', '/tenants/acme/admins/alice');
+    assert.equal(adminBind.status, 200, adminBind.text);
+    const alice = { 'X-Nova-Principal': 'alice' };
+    const readerRole = await request(ts.base, 'PUT', '/tenants/acme/roles/reader', {
+      contentType: 'application/json',
+      body: JSON.stringify({ operations: ['novadb.query:execute'] }),
+      headers: alice,
+    });
+    assert.equal(readerRole.status, 200, readerRole.text);
+    const writerRole = await request(ts.base, 'PUT', '/tenants/acme/roles/writer', {
+      contentType: 'application/json',
+      body: JSON.stringify({ operations: ['novadb.query:execute', 'novadb.table:write'] }),
+      headers: alice,
+    });
+    assert.equal(writerRole.status, 200, writerRole.text);
+    const bindBob = await request(ts.base, 'PUT', '/tenants/acme/bindings/bob/reader', {
+      contentType: 'application/json',
+      body: '{}',
+      headers: alice,
+    });
+    assert.equal(bindBob.status, 200, bindBob.text);
+    const bindCarol = await request(ts.base, 'PUT', '/tenants/acme/bindings/carol/writer', {
+      contentType: 'application/json',
+      body: '{}',
+      headers: alice,
+    });
+    assert.equal(bindCarol.status, 200, bindCarol.text);
+    const bob = { ...acme, 'X-Nova-Principal': 'bob' };
+    const carol = { ...acme, 'X-Nova-Principal': 'carol' };
+    const bobRead = await request(ts.base, 'GET', '/sparql/graph?default', { headers: bob });
+    assert.equal(bobRead.status, 200, bobRead.text);
+    const bobWrite = await request(ts.base, 'PUT', '/sparql/graph?default', {
+      contentType: RDF_TURTLE_MEDIA_TYPE,
+      body: '<urn:denied> <urn:p> <urn:o> .',
+      headers: bob,
+    });
+    assert.equal(bobWrite.status, 403, bobWrite.text);
+    assert.equal(bobWrite.json!['code'], 'E_AUTHZ_FORBIDDEN');
+    const carolWrite = await request(ts.base, 'PUT', '/sparql/graph?default', {
+      contentType: RDF_TURTLE_MEDIA_TYPE,
+      body: '<urn:allowed> <urn:p> <urn:o> .',
+      headers: carol,
+    });
+    assert.equal(carolWrite.status, 204, carolWrite.text);
+    const carolRead = await request(ts.base, 'GET', '/sparql/graph?default', { headers: carol });
+    assert.equal(carolRead.text, '<urn:allowed> <urn:p> <urn:o> .\n');
   } finally {
     await ts.close();
   }
