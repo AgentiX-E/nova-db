@@ -1668,12 +1668,18 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         localWatermark,
         resolvedUpdate.using,
       );
+      const updateServices = engine.inspectUpdateServices(resolvedUpdate.text);
+      const remoteServices =
+        updateServices.length === 0
+          ? undefined
+          : await serviceFederation.fetchAll(updateServices, localWatermark);
       const outcome = await engine.applyOntologyUpdate(
         ctx.tenant,
         resolvedUpdate.text,
         {
           ...(resolvedUpdate.using === null ? {} : { using: resolvedUpdate.using }),
           ...(remoteUsing.usingGraphs === undefined ? {} : { usingGraphs: remoteUsing.usingGraphs }),
+          ...(remoteServices === undefined ? {} : { remote: remoteServices }),
           load: sparqlGraphLoader,
         },
         idemContext(ctx),

@@ -66,6 +66,7 @@ import type {
 import {
   applySparqlUpdate,
   collectSparqlUpdateLoads,
+  collectSparqlUpdateServices,
   normalizeTriples,
   ontologyDatasetDigest,
   ontologyDigest,
@@ -161,6 +162,8 @@ export interface OntologyUpdateOptions {
    * local named graphs take precedence and these graphs are never committed.
    */
   readonly usingGraphs?: SparqlUpdateOptions['usingGraphs'];
+  /** Pre-fetched SERVICE slices keyed by SERVICE request key. */
+  readonly remote?: SparqlUpdateOptions['remote'];
 }
 
 const TRIPLE_KEY_SEPARATOR = '\u0000';
@@ -1295,6 +1298,15 @@ export class Engine {
   }
 
   /**
+   * Constant SERVICE clauses in the WHERE groups of one SPARQL Update request,
+   * in source order. Variable endpoints and malformed programs are refused
+   * before any network I/O.
+   */
+  inspectUpdateServices(text: string): readonly SparqlServiceRequest[] {
+    return collectSparqlUpdateServices(text);
+  }
+
+  /**
    * Left-hand pushdown seeds for constant SERVICE clauses of a federated query,
    * keyed by SERVICE request key. Empty for non-SPARQL requests and queries
    * without constant SERVICE clauses.
@@ -1597,6 +1609,7 @@ export class Engine {
       {
         ...(options.using === undefined ? {} : { using: options.using }),
         ...(options.usingGraphs === undefined ? {} : { usingGraphs: options.usingGraphs }),
+        ...(options.remote === undefined ? {} : { remote: options.remote }),
         ...(loaded === undefined ? {} : { loaded }),
       },
     );

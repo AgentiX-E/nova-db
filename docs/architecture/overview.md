@@ -1709,6 +1709,18 @@ Description (no simple-entailment IRI is defined); `sd:EntailmentRegime` and
 `sd:EntailmentProfile` are `sd:Feature` subclasses, which is why `sd:feature` is used to
 advertise selectable regimes and the OWL 2 RL profile.
 
+SPARQL Update WHERE federation (D-N6aj). Constant `SERVICE [SILENT] <IRI> { ... }` clauses inside the
+`WHERE` group of `DELETE`/`INSERT`, `DELETE`, and `DELETE WHERE` modify operations are collected before
+evaluation by `collectSparqlUpdateServices` and fetched once through the shared `ServiceFederationClient`,
+then passed to `applySparqlUpdate` as a frozen slice map. A variable endpoint (`SERVICE ?var`) is refused
+with `E_SEMANTIC_UNSUPPORTED` and `context.feature: "update-service-variable"` before any network I/O
+because endpoint discovery depends on local solutions that earlier operations of the same program may
+change. Update SERVICE requests are always unscoped: pushdown seeds are omitted since earlier modify
+operations can insert or delete local triples that would change the left-hand join before a later `WHERE`
+group runs. Slices fetched for identical endpoint and query text are shared within one program, `SERVICE
+SILENT` failures evaluate as the identity join, and non-`SILENT` failures abort the update with the
+underlying named error and no commit. The update response remains `204` with the atomic commit LSN.
+
 Endpoint-scoped federation quota, cache invalidation and maintenance locking (D-N6ah).
 `federation.endpointQuotas` maps allowlisted normalized endpoints to per-minute limits. Each
 outbound request must fit both the shared global `federation.quotaPerMinute` window and its

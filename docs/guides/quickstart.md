@@ -429,7 +429,10 @@ JSON or binding payloads answer `422 BAD_FEDERATED_RESPONSE`; timeouts answer `5
 SERVICE_TIMEOUT`; other remote failures answer `503 FEDERATED_REMOTE_FAILED`; a `SERVICE SILENT` failure evaluates as the SPARQL 1.1 identity join with a single empty
 solution, returning the local rows with remote variables unbound and `federated: false`;
 quota exhaustion answers `429 SERVICE_QUOTA_EXCEEDED` with `Retry-After`. Variable service
-endpoints (`SERVICE ?var`) answer `422 E_SEMANTIC_UNSUPPORTED`.
+endpoints (`SERVICE ?var`) answer `422 E_SEMANTIC_UNSUPPORTED`. On the update channel, constant
+`SERVICE [SILENT] <IRI>` clauses inside a modify `WHERE` group are fetched before evaluation without
+pushdown seeds, share one request for identical endpoint and query text, keep atomic rollback on hard
+failures and refuse `SERVICE ?var` by name.
 
 Assessment queries take `ruleSetId`, optional `shapeId` and `closureEpoch`, a `profile` of
 `rdfs`, `owl2rl` or `owl2el` (default `owl2el`) and optional N-Triples `text`, and return

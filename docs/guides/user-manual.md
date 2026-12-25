@@ -569,7 +569,10 @@ media-type rules as `FROM`/`FROM NAMED` (D-N6ac) and is never committed to the s
 `using-graph-uri`/`using-named-graph-uri` selection overrides the text clauses and prevents any
 fetch; local graphs win without network. Errors stay named: `422 SERVICE_IRI_NOT_ALLOWED`,
 `503 FEDERATED_REMOTE_FAILED`, `400 SERVICE_UNAUTHORIZED`, `503 SERVICE_TIMEOUT`, `415
-SPARQL_UNSUPPORTED_MEDIA_TYPE` and `422 SPARQL_PARSE_ERROR`. The `GET /sparql` Service
+SPARQL_UNSUPPORTED_MEDIA_TYPE` and `422 SPARQL_PARSE_ERROR`. Constant `SERVICE` clauses in update
+`WHERE` groups are prefetched and evaluated under the same federation allowlist, quota and anchored-slice
+rules, while `SERVICE ?var` in an update is refused with `422 E_SEMANTIC_UNSUPPORTED`
+(`context.feature: "update-service-variable"`). The `GET /sparql` Service
 Description advertises `SPARQL11Query` and `SPARQL11Update`, `BasicFederatedQuery`,
 `DereferencesURIs` (only when the federation allowlist is non-empty), and the selectable
 entailment features `RDFS`, `OWL-Direct`, `OWL-RDF-Based` and OWL 2 `RL`; the default remains
@@ -629,6 +632,15 @@ remote served 1 + 1 rows across the two fetches, both chunk anchors were returne
 identical two-row join. A `SERVICE` clause ahead of local triples now pushes the same seeds as
 the explicit service-last query and returns identical rows, while a `BIND` barrier leaves the
 request unscoped.
+
+`SERVICE [SILENT] <IRI> { ... }` clauses also run inside the `WHERE` groups of update modify operations
+(`DELETE`/`INSERT ... WHERE`, `DELETE WHERE`) on the update channel (D-N6aj). Constant endpoints are
+checked and fetched through the shared federation client before the update is applied, without pushdown
+seeds (earlier operations of the same program may change the local join dataset); identical endpoint and
+query text share one outbound request. `SERVICE SILENT` keeps the identity-join behavior, while a hard
+failure aborts the update and leaves the dataset and LSN unchanged. Variable endpoints in updates are
+refused with `422 E_SEMANTIC_UNSUPPORTED` (`context.feature: "update-service-variable"`) before any network
+I/O.
 
 Vector search uses `lang: "sql"` either with `nearest: {field, vector, k?, scoring?}` or with
 the equivalent text form `SELECT ... ORDER BY cosine(field, $param) DESC [LIMIT n]`
@@ -738,7 +750,8 @@ curl -sS -X POST https://novadb.example/sparql \
 | `POST /sparql` with `application/x-www-form-urlencoded` | Form field `query=` carries the text; dataset parameters must be form fields |
 | `default-graph-uri` / `named-graph-uri` (repeatable) | Select the query dataset, overriding `FROM`/`FROM NAMED`; an absent graph is `404 E_NOT_FOUND`; only named graphs leaves the default graph empty |
 | `entailment` (NovaDB extension, optional) | Selects a query entailment regime: `none` (default), `rdfs`, `rl`, `owl-direct` or `owl-rdf-based`. It is a URL parameter on `GET` and direct `POST` (`application/sparql-query`) and a form field on form `POST`; an invalid or duplicated value is `400 E_VALIDATION_FAILED` (`context.parameter: "entailment"`). `rdfs`/`rl` close the default graph, each named graph and protocol-selected graphs; the OWL regimes refuse protocol datasets (`context.feature: "entailment-dataset"`) and every non-`none` regime refuses `SERVICE` (`context.feature: "entailment-service"`); responses carry `x-nova-entailment` when a regime is selected |
-| `POST /sparql` with `application/sparql-update` or form `update=` | `204` with `x-nova-applied` LSN: full SPARQL 1.1 Update (`INSERT DATA`, `DELETE DATA`, `DELETE`/`INSERT ... WHERE`, `DELETE WHERE`, `WITH`, `USING`/`USING NAMED`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD`, `[SILENT]` and `;`-separated atomic programs); requires `novadb.table:write` (readers `403`), honours `Idempotency-Key` (`409 E_IDEMPOTENCY_CONFLICT` on a conflicting body) and rolls back on any failure |
+| `POST /sparql` with `application/sparql-update` or form `update=` | `204` with `x-nova-applied` LSN: full SPARQL 1.1 Update (`INSERT DATA`, `DELETE DATA`, `DELETE`/`INSERT ... WHERE`, `DELETE WHERE`, `WITH`, `USING`/`USING NAMED`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD`, `[SILENT]` and `;`-separated atomic programs) plus constant `SERVICE [SILENT] <IRI>` clauses in modify `WHERE` groups (D-N6aj); requires `novadb.table:write` (readers `403`), honours `Idempotency-Key` (`409 E_IDEMPOTENCY_CONFLICT` on a conflicting body) and rolls back on any failure |
+| `SERVICE` in update `WHERE` (D-N6aj) | Constant endpoints are checked against `federation.allow` and fetched before evaluation through `ServiceFederationClient` with the shared quota, timeout, ETag anchor, slice cache and `maxPathNodes` admission; update requests carry no pushdown `VALUES` seeds, identical clauses in one program share one outbound request, `SILENT` failures evaluate as the identity join, hard failures abort the update with the named remote error, and `SERVICE ?var` is `422 E_SEMANTIC_UNSUPPORTED` (`context.feature: "update-service-variable"`) before any network I/O |
 | Update request with `using-graph-uri`/`using-named-graph-uri` | Form fields (with a form `update=`) or URL query parameters (with an `application/sparql-update` body) define the `WHERE` dataset, overriding `USING`/`USING NAMED` and `WITH`; an absent selected graph is `404 E_NOT_FOUND`; mixing URL and form parameters or adding `query=` fields is `400 E_VALIDATION_FAILED`; the protocol dataset suppresses remote dereferencing of text USING clauses |
 | `USING` / `USING NAMED` (update text, D-N6af) | Local named graphs win; a missing `http(s)` graph IRI is dereferenced under `federation.allow` through `RemoteGraphClient` (conditional cache, redirects, quota, `maxPathNodes`, blank nodes relabeled `ru<index>_`) with the same named errors as `FROM`/`FROM NAMED`; fetched graphs bind `WHERE` only and are never committed to the store; a missing non-HTTP IRI contributes an empty graph |
 | Query-channel update text (`POST /queries`, `application/sparql-query` body starting with `INSERT`, `DELETE`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD` or `WITH`, form `query=`, `?update=` on GET) | `422 WRITE_STATEMENT_REJECTED` (`context.hint: "mutate items through the item API"`; `?update=` carries `context.channel: "update-parameter"`) |

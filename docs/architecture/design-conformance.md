@@ -5315,6 +5315,48 @@ document faces over committed ontology records, with an `ontology` startup block
   `ENCODING` options are not parsed. Other recorded gaps stay unchanged: RIF, `owl-rdf-based` rule set,
   update-time `SERVICE`, remote N-Quads/TriG dataset media and classification cache.
 
+## D-N6aj corrections (SPARQL Update WHERE federation with SERVICE)
+
+- **Gap.** `SERVICE` clauses inside modify `WHERE` groups of SPARQL 1.1 Update parsed but were not
+  prefetched, so a constant endpoint fell through to `SERVICE_IRI_NOT_ALLOWED` even when allowlisted,
+  and a variable endpoint received the same misleading error. The update-time federation gap was
+  recorded in D-N6ac, D-N6af and D-N6ai.
+- **Implementation.** `packages/node/src/ontology/algebra/sparql.ts` factors SERVICE request construction
+  into `serviceRequests` (shared by query and update parsing), exports `collectSparqlUpdateServices`
+  (constant endpoints in source order), refuses any update `SERVICE ?var` in `parseUpdateProgram` with
+  `E_SEMANTIC_UNSUPPORTED` and `context.feature: "update-service-variable"` before network I/O, adds
+  `SparqlUpdateOptions.remote`, and passes the slice map into `evaluateUpdateGroup` so the existing
+  `SERVICE` evaluation branch joins remote bindings with local `WHERE` solutions. `packages/node/src/store/engine.ts`
+  adds `inspectUpdateServices(text)` and `OntologyUpdateOptions.remote` and forwards the map to
+  `applySparqlUpdate`. `packages/node/src/http/server.ts` prefetches update services with
+  `serviceFederation.fetchAll(updateServices, localWatermark)` after resolving remote `USING` graphs and
+  before the atomic `applyOntologyUpdate` commit.
+- **Correctness.** Update SERVICE requests are intentionally unscoped (no trailing `VALUES` seeds) because
+  earlier modify operations in the same program can change the local dataset that later `WHERE` groups join
+  against, so seeds computed from the initial snapshot could miss or add rows; the full remote slice is
+  joined locally instead. Identical endpoint and query text share one in-flight outbound request inside one
+  program. The remote slice is keyed by request key, uses the existing allowlist, quota, timeout, ETag
+  anchor, slice cache and `maxPathNodes` admission, and never becomes a committed graph. `SERVICE SILENT`
+  keeps the identity-join semantics for failed slices; non-`SILENT` failures throw the underlying named
+  error before the commit, so the dataset and LSN stay unchanged. Variable endpoints are refused at parse
+  time because discovering endpoints from a mutating local dataset is not sound without async
+  interleaving inside the update evaluator.
+- **Tests and gate evidence.** `packages/node/test/update-service.test.ts` (4 tests) covers collection and
+  variable-endpoint refusal, direct delete/insert template instantiation with pre-fetched slices including
+  `SILENT` and hard failures, a real HTTP update joining remote bindings with unscoped requests and shared
+  fetches across two operations, and atomic rollback, `SILENT`, variable-endpoint, non-allowlisted and
+  malformed-program refusals. Local `pnpm run verify` exits 0 with 1075 tests (1074 pass, one `psql` skip,
+  zero fail), all 145 source files at or above 95 percent in all four dimensions (115 at 100 percent;
+  `ontology/algebra/sparql.ts` 98.86/97.26/100/98.86, `store/engine.ts` 99.94/98.84/100/99.94,
+  `http/server.ts` 99.57/98.4/100/99.57, `service/federation.ts` 100/100/100/100), lint clean across 324
+  modules and layout gate 11 packages with zero deviations. `pnpm run verify:sparql` remains unchanged
+  (68/68 positive syntax, 41/41 negative syntax, 327/327 query evaluation with 4 named unsupported RIF, 42/42
+  positive update syntax, 21/21 negative update syntax, 94/94 update evaluation; regime readback 36/36
+  `RDFS`, 3/3 `RDF`, 1/1 `D`, 26/26 `OWL-Direct`).
+- **Honest remaining.** Update-time `SERVICE ?var` remains unsupported and is refused by name; update-time
+  service slices are not seed-pushed down; update-time OWL entailment, remote N-Quads/TriG dataset media,
+  `owl-rdf-based` rule set, classification cache, RIF and the other recorded gaps stay unchanged.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

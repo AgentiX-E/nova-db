@@ -2766,18 +2766,21 @@ function parseQuery(text: string): ParsedProgram {
   }
   if (current(state).kind !== 'eof') sparqlParseError('end of query', tokenLabel(current(state)));
   const operators = SPARQL_ALGEBRA_COVERAGE.filter((name) => state.operators.has(name));
+  return { parsed, operators, services: serviceRequests(state), baseIri: state.baseIri };
+}
+
+function serviceRequests(state: ParserState): readonly SparqlServiceRequest[] {
   const prefixHeader = [
     ...(state.baseIri === null ? [] : [`BASE <${state.baseIri}>`]),
     ...[...state.prefixes.entries()].map(([prefix, iri]) => `PREFIX ${prefix}: <${iri}>`),
   ].join('\n');
-  const services: SparqlServiceRequest[] = state.services.map((draft) => ({
+  return state.services.map((draft) => ({
     key: draft.key,
     iri: draft.iri,
     variable: draft.variable,
     silent: draft.silent,
     query: `${prefixHeader.length === 0 ? '' : `${prefixHeader}\n`}SELECT * WHERE { ${draft.raw} }`,
   }));
-  return { parsed, operators, services, baseIri: state.baseIri };
 }
 
 /** Parse a SPARQL query and return the SERVICE endpoints it must fetch. */
@@ -4834,6 +4837,13 @@ export interface SparqlUpdateOptions {
    * local named graphs take precedence and these graphs are never committed.
    */
   readonly usingGraphs?: ReadonlyMap<string, readonly RdfTriple[]>;
+  /**
+   * Pre-fetched SERVICE slices keyed by SERVICE request key. Update-time
+   * SERVICE endpoints are constant IRIs fetched once without pushdown seeds
+   * because earlier operations of the same program may change the local join
+   * dataset before a later WHERE group is evaluated.
+   */
+  readonly remote?: ReadonlyMap<string, SparqlRemoteSlice>;
 }
 
 /** Resulting dataset and operator summary of one SPARQL Update request. */
@@ -5124,6 +5134,7 @@ function evaluateUpdateGroup(
   protocolUsing: SparqlDatasetSelection | undefined,
   usingGraphs: ReadonlyMap<string, readonly RdfTriple[]> | undefined,
   baseIri: string | null,
+  remote: ReadonlyMap<string, SparqlRemoteSlice> | undefined,
 ): Binding[] {
   let graph: GraphIndex;
   let named: Map<string, GraphIndex>;
@@ -5168,7 +5179,7 @@ function evaluateUpdateGroup(
     pushdown: DEFAULT_SERVICE_PUSHDOWN_LIMITS,
     steps: 0,
     visited: new Set(),
-    remote: undefined,
+    remote,
     probeServices: undefined,
     seedServices: undefined,
     anchors: [],
@@ -5212,6 +5223,13 @@ function parseUpdateProgram(text: string): {
     }
     for (const label of local) claimedBlankNodes.add(label);
   }
+  if (state.services.some((draft) => draft.variable !== null)) {
+    throw new NovaError(
+      'E_SEMANTIC_UNSUPPORTED',
+      'SERVICE with a variable endpoint is not supported in SPARQL Update',
+      { feature: 'update-service-variable' },
+    );
+  }
   return { state, operations };
 }
 
@@ -5242,6 +5260,16 @@ export function collectSparqlUpdateDatasetClauses(text: string): readonly Datase
     if (operation.kind === 'modify') clauses.push(...operation.using);
   }
   return clauses;
+}
+
+/**
+ * List the constant SERVICE clauses referenced in the WHERE groups of a SPARQL
+ * 1.1 Update request, in source order. Variable endpoints are refused with
+ * E_SEMANTIC_UNSUPPORTED before any network I/O.
+ */
+export function collectSparqlUpdateServices(text: string): readonly SparqlServiceRequest[] {
+  const { state } = parseUpdateProgram(text);
+  return serviceRequests(state);
 }
 
 /**
@@ -5360,6 +5388,7 @@ export function applySparqlUpdate(
           options.using,
           options.usingGraphs,
           state.baseIri,
+          options.remote,
         );
         const deletions: { graph: string | null; triples: RdfTriple[] }[] = [];
         const insertions: { graph: string | null; triples: RdfTriple[] }[] = [];
