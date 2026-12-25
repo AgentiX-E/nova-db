@@ -29,7 +29,11 @@ test('parseUserConfig applies documented defaults', () => {
     timeoutMs: 600,
     quotaPerMinute: 1000,
     maxPathNodes: 64,
+    pushdown: { maxRows: 64, maxChunks: 8 },
+    cache: { enabled: true, maxEntries: 128, ttlMs: 0 },
   });
+  assert.ok(Object.isFrozen(config.federation.pushdown));
+  assert.ok(Object.isFrozen(config.federation.cache));
   assert.ok(Object.isFrozen(config));
   assert.ok(Object.isFrozen(config.listen));
   assert.ok(Object.isFrozen(config.auth));
@@ -333,6 +337,8 @@ test('parseUserConfig validates and normalizes the federation service block', ()
       timeoutMs: 50,
       quotaPerMinute: 7,
       maxPathNodes: 12,
+      pushdown: { maxRows: 16, maxChunks: 4 },
+      cache: { enabled: false, maxEntries: 32, ttlMs: 250 },
     },
   });
   assert.deepEqual(parsed.federation, {
@@ -341,10 +347,23 @@ test('parseUserConfig validates and normalizes the federation service block', ()
     timeoutMs: 50,
     quotaPerMinute: 7,
     maxPathNodes: 12,
+    pushdown: { maxRows: 16, maxChunks: 4 },
+    cache: { enabled: false, maxEntries: 32, ttlMs: 250 },
   });
   const defaults = parseUserConfig({ ...base, federation: { allow: [] } });
   assert.equal(defaults.federation.authToken, null);
   assert.equal(defaults.federation.timeoutMs, 600);
+  assert.deepEqual(defaults.federation.pushdown, { maxRows: 64, maxChunks: 8 });
+  assert.deepEqual(defaults.federation.cache, { enabled: true, maxEntries: 128, ttlMs: 0 });
+  const partial = parseUserConfig({
+    ...base,
+    federation: { pushdown: { maxRows: 2 }, cache: { ttlMs: 50 } },
+  });
+  assert.deepEqual(partial.federation.pushdown, { maxRows: 2, maxChunks: 8 });
+  assert.deepEqual(partial.federation.cache, { enabled: true, maxEntries: 128, ttlMs: 50 });
+  const empty = parseUserConfig({ ...base, federation: { pushdown: {}, cache: {} } });
+  assert.deepEqual(empty.federation.pushdown, { maxRows: 64, maxChunks: 8 });
+  assert.deepEqual(empty.federation.cache, { enabled: true, maxEntries: 128, ttlMs: 0 });
   const nullToken = parseUserConfig({ ...base, federation: { authToken: null } });
   assert.equal(nullToken.federation.authToken, null);
   assert.ok(Object.isFrozen(nullToken.federation.allow));
@@ -367,6 +386,20 @@ test('parseUserConfig validates and normalizes the federation service block', ()
     [{ timeoutMs: 1.5 }, 'federation.timeoutMs: must be an integer'],
     [{ quotaPerMinute: 0 }, 'federation.quotaPerMinute: must be in [1, 1000000]'],
     [{ maxPathNodes: 0 }, 'federation.maxPathNodes: must be in [1, 65536]'],
+    [{ pushdown: 'x' }, 'federation.pushdown: must be an object'],
+    [{ pushdown: { extra: 1 } }, 'federation.pushdown.extra: unknown configuration key'],
+    [{ pushdown: { maxRows: 0 } }, 'federation.pushdown.maxRows: must be in [1, 4096]'],
+    [{ pushdown: { maxRows: 1.5 } }, 'federation.pushdown.maxRows: must be an integer'],
+    [{ pushdown: { maxRows: 4097 } }, 'federation.pushdown.maxRows: must be in [1, 4096]'],
+    [{ pushdown: { maxChunks: 0 } }, 'federation.pushdown.maxChunks: must be in [1, 64]'],
+    [{ pushdown: { maxChunks: 65 } }, 'federation.pushdown.maxChunks: must be in [1, 64]'],
+    [{ cache: 'x' }, 'federation.cache: must be an object'],
+    [{ cache: { extra: true } }, 'federation.cache.extra: unknown configuration key'],
+    [{ cache: { enabled: 'yes' } }, 'federation.cache.enabled: must be a boolean'],
+    [{ cache: { maxEntries: 0 } }, 'federation.cache.maxEntries: must be in [1, 4096]'],
+    [{ cache: { maxEntries: 4097 } }, 'federation.cache.maxEntries: must be in [1, 4096]'],
+    [{ cache: { ttlMs: -1 } }, 'federation.cache.ttlMs: must be in [0, 600000]'],
+    [{ cache: { ttlMs: 600001 } }, 'federation.cache.ttlMs: must be in [0, 600000]'],
   ];
   for (const [federation, message] of cases) {
     assert.throws(() => parseUserConfig({ ...base, federation }), { message });

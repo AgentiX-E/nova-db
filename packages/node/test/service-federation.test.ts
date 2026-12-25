@@ -5,14 +5,17 @@ import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { ServiceFederationConfig } from '@agentix-e/novadb-specs';
 import { parseUserConfig } from '../src/config.ts';
 import { createNovaServer, type NovaServer } from '../src/http/server.ts';
 import { normalizeServiceEndpoint } from '../src/service/federation.ts';
 import {
   FEDERATED_INSTANT_BOUNDARY,
+  ServiceFederationClient,
   collectSparqlServices,
   evaluateSparql,
   type SparqlRemoteSlice,
+  type SparqlServiceRequest,
 } from '../src/ontology/index.ts';
 
 interface RemoteRequest {
@@ -720,5 +723,259 @@ test('diagnostics echo the configured federation admission settings without secr
     assert.equal(JSON.stringify(cluster).includes('hidden-token'), false);
   } finally {
     await ts.close();
+  }
+});
+
+function clientConfig(
+  endpoint: string,
+  overrides: { readonly quotaPerMinute?: number; readonly cache?: ServiceFederationConfig['cache'] } = {},
+): ServiceFederationConfig {
+  return {
+    allow: [endpoint],
+    authToken: null,
+    timeoutMs: 1000,
+    quotaPerMinute: overrides.quotaPerMinute ?? 100,
+    maxPathNodes: 10,
+    pushdown: { maxRows: 64, maxChunks: 8 },
+    cache: overrides.cache ?? { enabled: true, maxEntries: 2, ttlMs: 10 },
+  };
+}
+
+function serviceRequest(endpoint: string, suffix = ''): SparqlServiceRequest {
+  const base = collectSparqlServices(`SELECT * WHERE { SERVICE <${endpoint}> { ?s ?p ?o } }`)[0]!;
+  return suffix === '' ? base : { ...base, query: `${base.query}\n# ${suffix}` };
+}
+
+function testWatermark(lsn = 1): { groupId: string; lsn: number; publishedWatermark: number } {
+  return { groupId: '1', lsn, publishedWatermark: lsn };
+}
+
+test('SERVICE slices replay within the cache TTL and revalidate with If-None-Match', async () => {
+  let mode: 'fresh' | 'not-modified' = 'fresh';
+  const remote = await startRemote((request) => {
+    if (mode === 'not-modified' && request.headers['if-none-match'] === '"cache-v1"') {
+      return { status: 304, etag: '"cache-v1"', body: '' };
+    }
+    return { etag: '"cache-v1"', body: REMOTE_BODY };
+  });
+  const endpoint = `${remote.url}/sparql`;
+  const ts = await start({
+    allow: [endpoint],
+    timeoutMs: 2000,
+    quotaPerMinute: 2,
+    cache: { enabled: true, maxEntries: 8, ttlMs: 250 },
+  });
+  try {
+    await seedOntology(ts);
+    const text = remoteQuery(remote.url, '?s <urn:remoteName> ?rn');
+    const first = resultsOf(await sparql(ts, text));
+    assert.equal(remote.requests.length, 1);
+    const firstAnchor = (first.anchors as Record<string, unknown>[])[0]!;
+
+    const replayed = resultsOf(await sparql(ts, text));
+    assert.deepEqual(replayed.rows, first.rows);
+    assert.equal(remote.requests.length, 1);
+    assert.deepEqual((replayed.anchors as Record<string, unknown>[])[0], firstAnchor);
+
+    await new Promise((resolve) => setTimeout(resolve, 320));
+    mode = 'not-modified';
+    const revalidated = resultsOf(await sparql(ts, text));
+    assert.equal(remote.requests.length, 2);
+    assert.equal(remote.requests[1]!.headers['if-none-match'], '"cache-v1"');
+    assert.deepEqual(revalidated.rows, first.rows);
+    const revalidatedAnchor = (revalidated.anchors as Record<string, unknown>[])[0]!;
+    assert.equal(revalidatedAnchor.fetchLsn, 2);
+    assert.equal(revalidatedAnchor.etag, firstAnchor.etag);
+    assert.equal(revalidatedAnchor.bodyDigest, firstAnchor.bodyDigest);
+    assert.notEqual(revalidatedAnchor.fetchSnapshotDigest, firstAnchor.fetchSnapshotDigest);
+
+    // The revalidated slice is replayed inside its refreshed TTL without using more quota.
+    const replay = resultsOf(await sparql(ts, text));
+    assert.deepEqual(replay.rows, first.rows);
+    assert.equal(remote.requests.length, 2);
+    assert.deepEqual((replay.anchors as Record<string, unknown>[])[0], revalidatedAnchor);
+  } finally {
+    await ts.close();
+    await remote.close();
+  }
+});
+
+test('ServiceFederationClient caches slices, revalidates with 304 and reports cache statistics', async () => {
+  const remote = await startRemote((request) => {
+    if (request.headers['if-none-match'] === '"v1"') {
+      return { status: 304, etag: '"v1"', body: '' };
+    }
+    return { etag: '"v1"', body: REMOTE_BODY };
+  });
+  const endpoint = `${remote.url}/sparql`;
+  const client = new ServiceFederationClient(
+    clientConfig(endpoint, { cache: { enabled: true, maxEntries: 4, ttlMs: 10 } }),
+  );
+  try {
+    const request = serviceRequest(endpoint);
+    const first = (await client.fetchAll([request], testWatermark(3))).get(request.key)!;
+    assert.ok(first.ok);
+    assert.equal(remote.requests[0]!.headers['if-none-match'], undefined);
+    assert.deepEqual(client.cacheStats(), { ttlHits: 0, revalidations: 0, fetches: 1, evictions: 0, entries: 1 });
+
+    const hit = (await client.fetchAll([request], testWatermark(3))).get(request.key)!;
+    assert.deepEqual(hit, first);
+    assert.equal(remote.requests.length, 1);
+    assert.deepEqual(client.cacheStats(), { ttlHits: 1, revalidations: 0, fetches: 1, evictions: 0, entries: 1 });
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const watermark = testWatermark(5);
+    const revalidated = (await client.fetchAll([request], watermark)).get(request.key)!;
+    assert.ok(revalidated.ok);
+    assert.equal(remote.requests.length, 2);
+    assert.equal(remote.requests[1]!.headers['if-none-match'], '"v1"');
+    assert.equal(revalidated.anchor.etag, '"v1"');
+    assert.equal(revalidated.anchor.fetchLsn, 2);
+    assert.deepEqual(revalidated.anchor.localWatermark, watermark);
+    assert.equal(revalidated.anchor.bodyDigest, first.anchor.bodyDigest);
+    assert.notEqual(revalidated.anchor.fetchSnapshotDigest, first.anchor.fetchSnapshotDigest);
+    assert.deepEqual(revalidated.bindings, first.bindings);
+    assert.deepEqual(client.cacheStats(), { ttlHits: 1, revalidations: 1, fetches: 2, evictions: 0, entries: 1 });
+  } finally {
+    await remote.close();
+  }
+});
+
+test('ServiceFederationClient evicts least recently used slices and skips caching when disabled', async () => {
+  const remote = await startRemote(() => ({ etag: '"evict"', body: REMOTE_BODY }));
+  const endpoint = `${remote.url}/sparql`;
+  try {
+    const client = new ServiceFederationClient(
+      clientConfig(endpoint, { cache: { enabled: true, maxEntries: 2, ttlMs: 0 } }),
+    );
+    const first = serviceRequest(endpoint, 'a');
+    const second = serviceRequest(endpoint, 'b');
+    const third = serviceRequest(endpoint, 'c');
+    const watermark = testWatermark();
+    assert.ok((await client.fetchAll([first], watermark)).get(first.key)!.ok);
+    assert.ok((await client.fetchAll([second], watermark)).get(second.key)!.ok);
+    assert.deepEqual(client.cacheStats(), { ttlHits: 0, revalidations: 0, fetches: 2, evictions: 0, entries: 2 });
+
+    // A conditional request answered with 200 refreshes the entry and its recency.
+    assert.ok((await client.fetchAll([first], watermark)).get(first.key)!.ok);
+    assert.equal(remote.requests[2]!.headers['if-none-match'], '"evict"');
+    assert.deepEqual(client.cacheStats(), { ttlHits: 0, revalidations: 0, fetches: 3, evictions: 0, entries: 2 });
+
+    assert.ok((await client.fetchAll([third], watermark)).get(third.key)!.ok);
+    assert.deepEqual(client.cacheStats(), { ttlHits: 0, revalidations: 0, fetches: 4, evictions: 1, entries: 2 });
+    // The evicted slice must be fetched again instead of being replayed from cache.
+    assert.ok((await client.fetchAll([second], watermark)).get(second.key)!.ok);
+    assert.equal(remote.requests.length, 5);
+    assert.deepEqual(client.cacheStats(), { ttlHits: 0, revalidations: 0, fetches: 5, evictions: 2, entries: 2 });
+
+    const disabled = new ServiceFederationClient(
+      clientConfig(endpoint, { cache: { enabled: false, maxEntries: 2, ttlMs: 5000 } }),
+    );
+    const before = remote.requests.length;
+    assert.ok((await disabled.fetchAll([first], watermark)).get(first.key)!.ok);
+    assert.ok((await disabled.fetchAll([first], watermark)).get(first.key)!.ok);
+    assert.equal(remote.requests.length, before + 2);
+    assert.equal(remote.requests.at(-1)!.headers['if-none-match'], undefined);
+    assert.deepEqual(disabled.cacheStats(), { ttlHits: 0, revalidations: 0, fetches: 2, evictions: 0, entries: 0 });
+  } finally {
+    await remote.close();
+  }
+});
+
+test('ServiceFederationClient rejects uncached or mismatched 304 responses and never caches failures', async () => {
+  const uncached = await startRemote(() => ({ status: 304, etag: '"only-304"', body: '' }));
+  const uncachedEndpoint = `${uncached.url}/sparql`;
+  try {
+    const client = new ServiceFederationClient(clientConfig(uncachedEndpoint));
+    const request = serviceRequest(uncachedEndpoint);
+    const slice = (await client.fetchAll([request], testWatermark())).get(request.key)!;
+    assert.equal(slice.ok, false);
+    if (slice.ok) assert.fail('expected an uncached 304 to fail');
+    assert.equal(slice.error.code, 'FEDERATED_REMOTE_FAILED');
+    assert.deepEqual(slice.error.details, { status: 304 });
+    assert.deepEqual(client.cacheStats(), { ttlHits: 0, revalidations: 0, fetches: 1, evictions: 0, entries: 0 });
+  } finally {
+    await uncached.close();
+  }
+
+  let mode: 'fresh' | 'mismatch' | 'bare' = 'fresh';
+  const changing = await startRemote(() => {
+    if (mode === 'fresh') return { etag: '"v1"', body: REMOTE_BODY };
+    if (mode === 'mismatch') return { status: 304, etag: '"v2"', body: '' };
+    return { status: 304, etag: null, body: '' };
+  });
+  const changingEndpoint = `${changing.url}/sparql`;
+  try {
+    const client = new ServiceFederationClient(
+      clientConfig(changingEndpoint, { cache: { enabled: true, maxEntries: 4, ttlMs: 10 } }),
+    );
+    const request = serviceRequest(changingEndpoint);
+    const first = (await client.fetchAll([request], testWatermark())).get(request.key)!;
+    assert.ok(first.ok);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    mode = 'mismatch';
+    const slice = (await client.fetchAll([request], testWatermark())).get(request.key)!;
+    assert.equal(slice.ok, false);
+    if (slice.ok) assert.fail('expected a mismatched 304 ETag to fail');
+    assert.equal(slice.error.code, 'BAD_FEDERATED_RESPONSE');
+    assert.deepEqual(slice.error.details, { reason: 'etag-mismatch' });
+    // The cached entry survives the rejected revalidation.
+    assert.deepEqual(client.cacheStats(), { ttlHits: 0, revalidations: 0, fetches: 2, evictions: 0, entries: 1 });
+
+    // A 304 without an ETag header still reuses the cached validator.
+    mode = 'bare';
+    const bare = (await client.fetchAll([request], testWatermark(2))).get(request.key)!;
+    assert.ok(bare.ok);
+    assert.equal(bare.anchor.etag, '"v1"');
+    assert.equal(bare.anchor.fetchLsn, 2);
+    assert.equal(bare.anchor.bodyDigest, first.anchor.bodyDigest);
+    assert.deepEqual(client.cacheStats(), { ttlHits: 0, revalidations: 1, fetches: 3, evictions: 0, entries: 1 });
+  } finally {
+    await changing.close();
+  }
+
+  const failing = await startRemote(() => ({ status: 500, body: 'boom' }));
+  const failingEndpoint = `${failing.url}/sparql`;
+  try {
+    const client = new ServiceFederationClient(clientConfig(failingEndpoint));
+    const request = serviceRequest(failingEndpoint);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const slice = (await client.fetchAll([request], testWatermark())).get(request.key)!;
+      assert.equal(slice.ok, false);
+      if (slice.ok) assert.fail('expected a 500 response to fail');
+      assert.equal(slice.error.code, 'FEDERATED_REMOTE_FAILED');
+    }
+    assert.equal(failing.requests.length, 2);
+    assert.deepEqual(client.cacheStats(), { ttlHits: 0, revalidations: 0, fetches: 2, evictions: 0, entries: 0 });
+  } finally {
+    await failing.close();
+  }
+});
+
+test('ServiceFederationClient TTL hits bypass the outbound quota while distinct slices share it', async () => {
+  const remote = await startRemote(() => ({ etag: '"quota"', body: REMOTE_BODY }));
+  const endpoint = `${remote.url}/sparql`;
+  try {
+    const client = new ServiceFederationClient(
+      clientConfig(endpoint, {
+        quotaPerMinute: 1,
+        cache: { enabled: true, maxEntries: 4, ttlMs: 1000 },
+      }),
+    );
+    const request = serviceRequest(endpoint);
+    const watermark = testWatermark();
+    assert.ok((await client.fetchAll([request], watermark)).get(request.key)!.ok);
+    assert.ok((await client.fetchAll([request], watermark)).get(request.key)!.ok);
+    assert.equal(remote.requests.length, 1);
+
+    const other = serviceRequest(endpoint, 'other');
+    const blocked = (await client.fetchAll([other], watermark)).get(other.key)!;
+    assert.equal(blocked.ok, false);
+    if (blocked.ok) assert.fail('expected the quota to reject a fresh slice');
+    assert.equal(blocked.error.code, 'SERVICE_QUOTA_EXCEEDED');
+    assert.equal(remote.requests.length, 1);
+    assert.deepEqual(client.cacheStats(), { ttlHits: 1, revalidations: 0, fetches: 1, evictions: 0, entries: 1 });
+  } finally {
+    await remote.close();
   }
 });

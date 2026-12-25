@@ -25,7 +25,9 @@ import type {
   PgTlsConfig,
   PgUserRecord,
   Profile,
+  ServiceFederationCacheConfig,
   ServiceFederationConfig,
+  ServiceFederationPushdownConfig,
   StorageConfig,
   UserConfig,
   WorkbenchConfig,
@@ -162,10 +164,24 @@ const LISTEN_KEYS = new Set(['host', 'port']);
 const AUTH_KEYS = new Set(['mode', 'tokens']);
 const STORAGE_KEYS = new Set(['fsync']);
 const PG_KEYS = new Set(['enabled', 'host', 'port', 'users', 'hba', 'tls', 'requireTls']);
-const FEDERATION_KEYS = new Set(['allow', 'authToken', 'timeoutMs', 'quotaPerMinute', 'maxPathNodes']);
+const FEDERATION_KEYS = new Set([
+  'allow',
+  'authToken',
+  'timeoutMs',
+  'quotaPerMinute',
+  'maxPathNodes',
+  'pushdown',
+  'cache',
+]);
+const FEDERATION_PUSHDOWN_KEYS = new Set(['maxRows', 'maxChunks']);
+const FEDERATION_CACHE_KEYS = new Set(['enabled', 'maxEntries', 'ttlMs']);
 const DEFAULT_FEDERATION_TIMEOUT_MS = 600;
 const DEFAULT_FEDERATION_QUOTA_PER_MINUTE = 1000;
 const DEFAULT_FEDERATION_MAX_PATH_NODES = 64;
+const DEFAULT_FEDERATION_PUSHDOWN_MAX_ROWS = 64;
+const DEFAULT_FEDERATION_PUSHDOWN_MAX_CHUNKS = 8;
+const DEFAULT_FEDERATION_CACHE_MAX_ENTRIES = 128;
+const DEFAULT_FEDERATION_CACHE_TTL_MS = 0;
 const PG_TLS_KEYS = new Set(['key', 'cert', 'ca']);
 const PG_USER_KEYS = new Set(['name', 'tenant', 'password', 'salt', 'iterations']);
 const PG_USER_NAME = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
@@ -569,6 +585,52 @@ function parseFederationEndpoint(value: unknown, path: string): string {
   return `${url.origin}${url.pathname}`;
 }
 
+function parseFederationPushdown(value: unknown): ServiceFederationPushdownConfig {
+  if (value === undefined) {
+    return Object.freeze({
+      maxRows: DEFAULT_FEDERATION_PUSHDOWN_MAX_ROWS,
+      maxChunks: DEFAULT_FEDERATION_PUSHDOWN_MAX_CHUNKS,
+    });
+  }
+  const raw = expectObject(value, 'federation.pushdown', FEDERATION_PUSHDOWN_KEYS);
+  const maxRows =
+    raw.maxRows === undefined
+      ? DEFAULT_FEDERATION_PUSHDOWN_MAX_ROWS
+      : expectInteger(raw.maxRows, 'federation.pushdown.maxRows', 1, 4096);
+  const maxChunks =
+    raw.maxChunks === undefined
+      ? DEFAULT_FEDERATION_PUSHDOWN_MAX_CHUNKS
+      : expectInteger(raw.maxChunks, 'federation.pushdown.maxChunks', 1, 64);
+  return Object.freeze({ maxRows, maxChunks });
+}
+
+function parseFederationCache(value: unknown): ServiceFederationCacheConfig {
+  if (value === undefined) {
+    return Object.freeze({
+      enabled: true,
+      maxEntries: DEFAULT_FEDERATION_CACHE_MAX_ENTRIES,
+      ttlMs: DEFAULT_FEDERATION_CACHE_TTL_MS,
+    });
+  }
+  const raw = expectObject(value, 'federation.cache', FEDERATION_CACHE_KEYS);
+  let enabled = true;
+  if (raw.enabled !== undefined) {
+    if (typeof raw.enabled !== 'boolean') {
+      throw new ConfigError('federation.cache.enabled', 'must be a boolean');
+    }
+    enabled = raw.enabled;
+  }
+  const maxEntries =
+    raw.maxEntries === undefined
+      ? DEFAULT_FEDERATION_CACHE_MAX_ENTRIES
+      : expectInteger(raw.maxEntries, 'federation.cache.maxEntries', 1, 4096);
+  const ttlMs =
+    raw.ttlMs === undefined
+      ? DEFAULT_FEDERATION_CACHE_TTL_MS
+      : expectInteger(raw.ttlMs, 'federation.cache.ttlMs', 0, 600_000);
+  return Object.freeze({ enabled, maxEntries, ttlMs });
+}
+
 function parseFederation(value: unknown): ServiceFederationConfig {
   if (value === undefined) {
     return Object.freeze({
@@ -577,6 +639,8 @@ function parseFederation(value: unknown): ServiceFederationConfig {
       timeoutMs: DEFAULT_FEDERATION_TIMEOUT_MS,
       quotaPerMinute: DEFAULT_FEDERATION_QUOTA_PER_MINUTE,
       maxPathNodes: DEFAULT_FEDERATION_MAX_PATH_NODES,
+      pushdown: parseFederationPushdown(undefined),
+      cache: parseFederationCache(undefined),
     });
   }
   const raw = expectObject(value, 'federation', FEDERATION_KEYS);
@@ -618,6 +682,8 @@ function parseFederation(value: unknown): ServiceFederationConfig {
     timeoutMs,
     quotaPerMinute,
     maxPathNodes,
+    pushdown: parseFederationPushdown(raw.pushdown),
+    cache: parseFederationCache(raw.cache),
   });
 }
 

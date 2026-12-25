@@ -10,8 +10,8 @@ import {
   type AssessProfile,
 } from '../ontology/index.ts';
 import {
+  DEFAULT_SERVICE_PUSHDOWN_LIMITS,
   FEDERATED_INSTANT_BOUNDARY,
-  SERVICE_PUSHDOWN_MAX_SEED_ROWS,
   collectSparqlServices,
   evaluateSparql,
   serializeTerm,
@@ -22,6 +22,7 @@ import {
   type SparqlDatasetSelection,
   type SparqlRemoteSlice,
   type SparqlResult,
+  type SparqlServicePushdownLimits,
   type SparqlServiceRequest,
   type SparqlServiceSeed,
 } from '../ontology/index.ts';
@@ -127,6 +128,8 @@ export interface QueryExecuteOptions {
    * selected graph IRIs as its dataset and ignores query FROM clauses.
    */
   readonly dataset?: SparqlDatasetSelection;
+  /** SERVICE pushdown chunking limits; defaults to 64 rows per chunk and 8 chunks. */
+  readonly pushdown?: SparqlServicePushdownLimits;
 }
 
 function unsupported(message: string): never {
@@ -711,6 +714,7 @@ function executeSparqlQuery(
       : { probeServices: (key: string, iri: string) => probe.push({ key, iri }) }),
     ...(options?.seedServices === undefined ? {} : { seedServices: options.seedServices }),
     ...(options?.captureResult === undefined ? {} : { captureResult: options.captureResult }),
+    ...(options?.pushdown === undefined ? {} : { pushdown: options.pushdown }),
   });
   const limit = bodyLimit ?? env.defaultPageSize;
   const page = paginateByIndex(evaluation.rows as readonly JsonValue[], body.cursor as string | undefined, limit, env);
@@ -1006,8 +1010,9 @@ function seedRowKey(row: readonly RdfTerm[]): string {
  * request key for constant endpoints, request key plus bound endpoint IRI for
  * variable endpoints), the distinct left-hand tuples that can be pushed into the
  * remote request. A slice whose observed variable sets disagree across
- * evaluations, or whose distinct tuple union exceeds SERVICE_PUSHDOWN_MAX_SEED_ROWS,
- * is omitted. Larger sets below that cap are split into chunk requests later.
+ * evaluations, or whose distinct tuple union exceeds `maxRows * maxChunks`
+ * (default 512), is omitted. Larger sets below that cap are split into chunk
+ * requests later.
  */
 export function collectQueryServiceSeeds(
   body: unknown,
@@ -1016,6 +1021,8 @@ export function collectQueryServiceSeeds(
 ): ReadonlyMap<string, SparqlServiceSeed> {
   const collected = new Map<string, SparqlServiceSeed | null>();
   if (!isPlainObject(body) || body.lang !== 'sparql' || typeof body.text !== 'string') return new Map();
+  const limits = options?.pushdown ?? DEFAULT_SERVICE_PUSHDOWN_LIMITS;
+  const maxSeedRows = limits.maxRows * limits.maxChunks;
   executeQuery(body, env, {
     ...options,
     seedServices: (key, seed, endpointIri) => {
@@ -1038,7 +1045,7 @@ export function collectQueryServiceSeeds(
       for (const row of seed.rows) {
         const rowKey = seedRowKey(row);
         if (seen.has(rowKey)) continue;
-        if (rows.length >= SERVICE_PUSHDOWN_MAX_SEED_ROWS) {
+        if (rows.length >= maxSeedRows) {
           collected.set(sliceKey, null);
           return;
         }

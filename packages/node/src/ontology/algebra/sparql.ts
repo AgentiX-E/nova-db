@@ -411,6 +411,18 @@ export const SERVICE_PUSHDOWN_MAX_CHUNKS = 8;
  */
 export const SERVICE_PUSHDOWN_MAX_SEED_ROWS = SERVICE_PUSHDOWN_MAX_ROWS * SERVICE_PUSHDOWN_MAX_CHUNKS;
 
+/** Configurable limits controlling SERVICE seed chunking and the seed cap. */
+export interface SparqlServicePushdownLimits {
+  readonly maxRows: number;
+  readonly maxChunks: number;
+}
+
+/** Default chunking limits matching the historical fixed constants. */
+export const DEFAULT_SERVICE_PUSHDOWN_LIMITS: SparqlServicePushdownLimits = Object.freeze({
+  maxRows: SERVICE_PUSHDOWN_MAX_ROWS,
+  maxChunks: SERVICE_PUSHDOWN_MAX_CHUNKS,
+});
+
 /**
  * Pushdown seed for one SERVICE clause: variables that every remote solution
  * is guaranteed to bind and the distinct tuples of those variables observed on
@@ -437,22 +449,25 @@ export function applyServiceSeeds(query: string, seed: SparqlServiceSeed | undef
 }
 
 /**
- * Split one pushdown seed into bounded chunk requests of at most
- * SERVICE_PUSHDOWN_MAX_ROWS tuples. Chunk tuples are disjoint, so a compliant
- * remote returns each matching solution in at most one chunk. An absent seed or
- * an empty seed set returns the unmodified query as a single request.
+ * Split one pushdown seed into bounded chunk requests of at most `maxRows`
+ * tuples (default SERVICE_PUSHDOWN_MAX_ROWS). Chunk tuples are disjoint, so a
+ * compliant remote returns each matching solution in at most one chunk. An
+ * absent seed or an empty seed set returns the unmodified query as a single
+ * request. Seeds are never truncated here: the seed collector caps them at
+ * `maxRows * maxChunks` before chunking.
  */
 export function applyServiceSeedChunks(
   query: string,
   seed: SparqlServiceSeed | undefined,
+  limits: SparqlServicePushdownLimits = DEFAULT_SERVICE_PUSHDOWN_LIMITS,
 ): readonly string[] {
   if (seed === undefined || seed.variables.length === 0 || seed.rows.length === 0) return [query];
   const chunks: string[] = [];
-  for (let offset = 0; offset < seed.rows.length; offset += SERVICE_PUSHDOWN_MAX_ROWS) {
+  for (let offset = 0; offset < seed.rows.length; offset += limits.maxRows) {
     chunks.push(
       applyServiceSeeds(query, {
         variables: seed.variables,
-        rows: seed.rows.slice(offset, offset + SERVICE_PUSHDOWN_MAX_ROWS),
+        rows: seed.rows.slice(offset, offset + limits.maxRows),
       }),
     );
   }
@@ -525,6 +540,7 @@ interface EvalContext {
   now: string | null;
   readonly maxPathSteps: number;
   readonly maxPathNodes: number;
+  readonly pushdown: SparqlServicePushdownLimits;
   steps: number;
   readonly visited: Set<string>;
   readonly remote: ReadonlyMap<string, SparqlRemoteSlice> | undefined;
@@ -570,6 +586,11 @@ export interface SparqlOptions {
    * FROM NAMED clauses and uses these graphs as the query dataset.
    */
   readonly dataset?: SparqlDataset;
+  /**
+   * SERVICE pushdown limits used by the deterministic seed pass. Defaults to
+   * DEFAULT_SERVICE_PUSHDOWN_LIMITS (64 rows per chunk, 8 chunks).
+   */
+  readonly pushdown?: SparqlServicePushdownLimits;
 }
 
 /** Protocol-level dataset selection: graph IRIs that replace query FROM clauses. */
@@ -3617,11 +3638,12 @@ function certainPatternVars(group: PatternGroup, out: Set<string>): void {
  * solutions at the join point. Returns null when nothing can be pushed without
  * risking lost rows or unbounded query growth: empty left side, no shared
  * certainly-bound variable, a blank-node term, or more than
- * SERVICE_PUSHDOWN_MAX_SEED_ROWS distinct tuples (larger sets are chunked).
+ * `maxRows * maxChunks` distinct tuples (larger sets are chunked up to that cap).
  */
 function computeServiceSeed(
   scope: PatternGroup,
   solutions: readonly ReadonlyMap<string, RdfTerm>[],
+  limits: SparqlServicePushdownLimits,
 ): SparqlServiceSeed | null {
   if (solutions.length === 0) return null;
   const certain = new Set<string>();
@@ -3643,7 +3665,7 @@ function computeServiceSeed(
     const key = tuple.map((term) => serializeTerm(term)).join('\u0000');
     if (seen.has(key)) continue;
     seen.add(key);
-    if (rows.length >= SERVICE_PUSHDOWN_MAX_SEED_ROWS) return null;
+    if (rows.length >= limits.maxRows * limits.maxChunks) return null;
     rows.push(tuple);
   }
   return { variables, rows };
@@ -3753,7 +3775,7 @@ function evaluateGroup(group: PatternGroup, initial: readonly Binding[], ctx: Ev
       case 'service': {
         if (ctx.seedServices !== undefined) {
           if (element.iri !== null) {
-            const seed = computeServiceSeed(element.scope, solutions);
+            const seed = computeServiceSeed(element.scope, solutions, ctx.pushdown);
             if (seed !== null) ctx.seedServices(element.key, seed, null);
             break;
           }
@@ -3768,7 +3790,7 @@ function evaluateGroup(group: PatternGroup, initial: readonly Binding[], ctx: Ev
             else bucket.push(solution);
           }
           for (const [endpointIri, bucket] of byEndpoint) {
-            const seed = computeServiceSeed(element.scope, bucket);
+            const seed = computeServiceSeed(element.scope, bucket, ctx.pushdown);
             if (seed !== null) ctx.seedServices(element.key, seed, endpointIri);
           }
           break;
@@ -4502,6 +4524,7 @@ export function evaluateSparql(
     now: null,
     maxPathSteps: options.maxPathSteps,
     maxPathNodes: SPARQL_MAX_PATH_NODES,
+    pushdown: options.pushdown ?? DEFAULT_SERVICE_PUSHDOWN_LIMITS,
     steps: 0,
     visited: new Set(),
     remote: options.remote,
@@ -4954,6 +4977,7 @@ function evaluateUpdateGroup(
     now: null,
     maxPathSteps: SPARQL_UPDATE_MAX_PATH_STEPS,
     maxPathNodes: SPARQL_MAX_PATH_NODES,
+    pushdown: DEFAULT_SERVICE_PUSHDOWN_LIMITS,
     steps: 0,
     visited: new Set(),
     remote: undefined,

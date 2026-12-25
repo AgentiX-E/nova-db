@@ -4676,6 +4676,89 @@ document faces over committed ontology records, with an `ontology` startup block
   conditional caching or content negotiation, and the 30 query-evaluation cases outside the
   declared profile, OWL entailment regimes and RIF remain unimplemented.
 
+## D-N6aa corrections (configurable SERVICE pushdown limits and cross-query slice cache)
+
+- **Gap.** D-N6w fixed the SERVICE seed pushdown budget at compile-time constants
+  (`SERVICE_PUSHDOWN_MAX_ROWS = 64`, `SERVICE_PUSHDOWN_MAX_CHUNKS = 8`,
+  `SERVICE_PUSHDOWN_MAX_SEED_ROWS = 512`), so operators could neither shrink chunks for
+  smaller remote admission limits nor raise the cap for larger joins, and the federation
+  configuration could not express either bound. The federation client also fetched every
+  referenced endpoint on every query with no cross-query cache, TTL replay or conditional
+  revalidation, so repeated identical `SERVICE` queries always spent outbound quota and
+  bandwidth. No configuration parser, evidence or conformance record existed for either.
+- **Implementation.** `packages/specs/src/core/config.ts` adds
+  `ServiceFederationPushdownConfig {maxRows, maxChunks}` and
+  `ServiceFederationCacheConfig {enabled, maxEntries, ttlMs}` to `ServiceFederationConfig`
+  (exported from `packages/specs/src/index.ts`). `packages/node/src/config.ts` adds
+  `parseFederationPushdown` (`maxRows` integer in `[1, 4096]`, `maxChunks` integer in
+  `[1, 64]`, defaults 64/8, frozen output) and `parseFederationCache` (`enabled` boolean
+  default `true`, `maxEntries` integer in `[1, 4096]` default 128, `ttlMs` integer in
+  `[0, 600000]` default 0, frozen output), registered as `federation.pushdown` and
+  `federation.cache` in the closed `FEDERATION_KEYS` set. `packages/node/src/ontology/algebra/sparql.ts`
+  adds `SparqlServicePushdownLimits`, `DEFAULT_SERVICE_PUSHDOWN_LIMITS`, `SparqlOptions.pushdown`,
+  `EvalContext.pushdown`, and `applyServiceSeedChunks(query, seed, limits)`; `computeServiceSeed`
+  caps seeds at `limits.maxRows * limits.maxChunks` and both seed call sites pass
+  `ctx.pushdown`. `packages/node/src/store/query.ts` adds `QueryExecuteOptions.pushdown`,
+  threads it into `evaluateSparql` and caps `collectQueryServiceSeeds` at
+  `limits.maxRows * limits.maxChunks`. `packages/node/src/service/federation.ts` reads
+  `client.pushdownLimits`, passes `engineOptions.pushdown` to `inspectServices`, `serviceSeeds`,
+  `probeServices` and `query`, and calls `applyServiceSeedChunks` with those limits for every
+  constant and variable-endpoint slice.
+  `packages/node/src/ontology/federation/federation.ts` adds `ServiceFederationCacheStats`,
+  `ServiceFederationClient.pushdownLimits`, `cacheStats()` returning
+  `{ttlHits, revalidations, fetches, evictions, entries}`, an internal
+  `#cache: Map<string, CachedServiceSlice>` keyed by endpoint and query, `#touch`/`#store`
+  with least-recently-used eviction beyond `maxEntries`, and `#fetchOne` cache handling:
+  a TTL hit (`enabled`, `ttlMs > 0`, `now - storedAt < ttlMs`) replays the cached slice
+  without consuming quota; an expired or zero-TTL entry issues a conditional request with
+  `if-none-match`; `304 Not Modified` validates the cached `etag` (an `ETag` mismatch fails
+  with `422 BAD_FEDERATED_RESPONSE` `reason: "etag-mismatch"`, an uncached `304` fails with
+  `503 FEDERATED_REMOTE_FAILED` `status: 304`, and a header-less `304` reuses the cached
+  `etag`), increments `fetchLsn`, preserves `bindings` and `bodyDigest`, recomputes
+  `fetchSnapshotDigest`, refreshes `storedAt` and counts a revalidation; a `200` stores the
+  parsed slice after payload admission, while failures are never cached and
+  `cache.enabled = false` bypasses the cache entirely.
+- **Correctness.** TTL replays spend no outbound quota slot and issue no network request,
+  while expired conditional revalidations still pass the quota check; `304` revalidation
+  advances `fetchLsn`/`fetchSnapshotDigest` without altering result bindings or `bodyDigest`;
+  an `ETag` change or uncached `304` fails closed by name and leaves the cached entry
+  untouched; `200` conditional responses refresh recency and LRU eviction drops the least
+  recently used entry; failed fetches (`401`, non-200 including `500`, missing `ETag`, bad
+  JSON, bad bindings, payload over `maxPathNodes`, timeout, network error) are never cached.
+  Configured limits consistently bound `applyServiceSeedChunks`, `computeServiceSeed`,
+  `collectQueryServiceSeeds` and HTTP seed fetches, and the default limits preserve the
+  previous 64-row / 8-chunk / 512-tuple behaviour.
+- **Tests and gate evidence.** `packages/node/test/config.test.ts` asserts the new defaults
+  and freeze, explicit values, partial and empty blocks and a 14-entry invalid matrix.
+  `packages/node/test/service-pushdown.test.ts` (21 tests) adds
+  `configured SERVICE pushdown limits bound chunks, seed collection and the seed cap` and
+  `federation.pushdown configuration chunks and caps real SERVICE seed fetches`.
+  `packages/node/test/service-federation.test.ts` (19 tests) adds
+  `SERVICE slices replay within the cache TTL and revalidate with If-None-Match`,
+  `ServiceFederationClient caches slices, revalidates with 304 and reports cache statistics`,
+  `ServiceFederationClient evicts least recently used slices and skips caching when disabled`,
+  `ServiceFederationClient rejects uncached or mismatched 304 responses and never caches failures`
+  and `ServiceFederationClient TTL hits bypass the outbound quota while distinct slices share it`.
+  `packages/node/test/service-variable.test.ts`, `sparql-update.test.ts` and
+  `ontology-workers.test.ts` supply the new configuration fields to direct client/loader/config
+  literals. Local `pnpm run coverage` (and the preceding `tsc -b`, lint and layout gate of
+  `pnpm run verify`) exits 0: 1014 real tests (1013 pass, one `psql` skip, zero fail), all 143
+  source files at or above 95 percent in all four dimensions (116 at 100 percent;
+  `ontology/federation/federation.ts` 100/100/100/97.6, `config.ts` 100/100/100/100,
+  `ontology/algebra/sparql.ts` 98.81/98.81/100/97.02, `service/federation.ts`
+  100/100/100/100, `store/query.ts` 98.51/98.51/97.22/99.39), lint clean across 315 modules
+  and layout gate 11 packages. The W3C SPARQL gate readout is unchanged: 68/68 positive
+  syntax, 41/41 negative syntax, 301/301 query evaluation, 42/42 positive update syntax,
+  21/21 negative update syntax, 94/94 update evaluation, 30 named unsupported and per-regime
+  36/36, 3/3, 1/1.
+- **Honest remaining.** The slice cache is per-process and in-memory: it is lost on restart,
+  is not shared across cluster nodes and has no distributed invalidation, persistence or
+  negative caching; there is no per-endpoint independent quota window or TTL jitter, no
+  streaming partial revalidation, and the conditional request revalidates the whole slice.
+  The 30 OWL-Direct/OWL-RDF-Based/RIF query-evaluation cases, multipart Graph Store
+  encodings, external graph references (`LOAD`/`FROM` remote graphs), `SERVICE` during SPARQL
+  Update and an adaptive federation cost model remain unimplemented.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

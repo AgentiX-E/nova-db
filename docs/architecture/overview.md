@@ -1587,7 +1587,12 @@ independently and join compatibly, `SUM`/`AVG` over integer and decimal terms us
 scaled BigInt arithmetic, and sequence/alternative paths preserve multiset duplicates; federated `SERVICE` slices are fetched before
 evaluation and injected as frozen data so evaluation stays network-free and deterministic. SPARQL `SERVICE [SILENT] <IRI> { ... }`
 federation fetches each referenced endpoint once through the `federation` allowlist under a
-sliding one-minute quota, per-fetch timeout and `maxPathNodes` payload guard, requires an
+sliding one-minute quota, per-fetch timeout and `maxPathNodes` payload guard, configurable
+seed chunking (`federation.pushdown.maxRows`/`maxChunks`, defaults 64/8) and an in-process
+cross-query slice cache (`federation.cache.enabled`/`maxEntries`/`ttlMs`, defaults
+`true`/128/0) that replays TTL hits without consuming quota, revalidates expired slices with
+`If-None-Match` (`304` refreshes `fetchLsn` while preserving `bodyDigest`), evicts
+least-recently-used entries, never caches failed fetches and reports `cacheStats()`, requires an
 ETag snapshot anchor, and hands the evaluator a frozen immutable solution slice keyed by
 request so the deterministic evaluator performs no I/O of its own; response anchors carry
 `etag`, `bodyDigest`, `fetchSnapshotDigest`, `fetchLsn` and the local watermark while the
@@ -1608,11 +1613,14 @@ until a round finds no new endpoint (bounded to eight rounds). `SERVICE` clauses
 receive left-hand join seeds as a trailing `VALUES` clause on the outbound request (D-N6r,
 D-N6s, D-N6w): a deterministic seed pass evaluates the query with every `SERVICE` as the identity
 join and reports, per clause, the distinct tuples of variables that the inner group always
-binds and that every left-hand solution binds to an IRI or literal, capped at 512 tuples, with
-blank nodes, optional or derived bindings excluded. Seed sets above 64 tuples are split into
-disjoint chunks of at most 64 tuples, fetched as separate quota-checked requests and merged
+binds and that every left-hand solution binds to an IRI or literal, capped at
+`maxRows * maxChunks` tuples (default 64 × 8 = 512), with
+blank nodes, optional or derived bindings excluded. Seed sets above `maxRows` (default 64)
+tuples are split into disjoint chunks of at most `maxRows` tuples for at most `maxChunks`
+(default 8) requests, fetched as separate quota-checked requests and merged
 into one frozen slice whose per-chunk snapshot anchors are all recorded in `anchors[]` and
-composed into the slice anchor; a set above 512 tuples skips pushdown instead of truncating.
+composed into the slice anchor; a set above the `maxRows * maxChunks` cap skips pushdown
+instead of truncating.
 Constant clauses report one seed; variable
 `SERVICE ?var` clauses report one seed per bound endpoint IRI, computed only from the left
 solutions that bind that IRI, and endpoint IRIs discovered only from an earlier remote slice

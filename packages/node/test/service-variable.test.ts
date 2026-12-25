@@ -363,6 +363,8 @@ test('ServiceFederationClient reports a named failure when asked to fetch an unr
     timeoutMs: 100,
     quotaPerMinute: 5,
     maxPathNodes: 10,
+    pushdown: { maxRows: 64, maxChunks: 8 },
+    cache: { enabled: true, maxEntries: 128, ttlMs: 0 },
   });
   const request = collectSparqlServices('SELECT ?s WHERE { SERVICE ?svc { ?s ?p ?o } }')[0]!;
   const slices = await client.fetchAll([request], {

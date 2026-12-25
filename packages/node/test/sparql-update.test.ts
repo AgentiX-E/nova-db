@@ -1089,6 +1089,8 @@ test('SPARQL graph loader fetches RDF over HTTP within the federation allowlist'
     timeoutMs: 300,
     quotaPerMinute: 100,
     maxPathNodes: 1024,
+    pushdown: { maxRows: 64, maxChunks: 8 },
+    cache: { enabled: true, maxEntries: 128, ttlMs: 0 },
   });
   try {
     const turtle = await loader(`${docs.url}/data.ttl`);
@@ -1133,6 +1135,8 @@ test('SPARQL graph loader fetches RDF over HTTP within the federation allowlist'
       timeoutMs: 300,
       quotaPerMinute: 100,
       maxPathNodes: 1024,
+      pushdown: { maxRows: 64, maxChunks: 8 },
+      cache: { enabled: true, maxEntries: 128, ttlMs: 0 },
     });
     await plain(`${docs.url}/data.ttl`);
     assert.equal(docs.requests.at(-1)!.authorization, null);
@@ -1143,6 +1147,8 @@ test('SPARQL graph loader fetches RDF over HTTP within the federation allowlist'
       timeoutMs: 300,
       quotaPerMinute: 100,
       maxPathNodes: 1024,
+      pushdown: { maxRows: 64, maxChunks: 8 },
+      cache: { enabled: true, maxEntries: 128, ttlMs: 0 },
     });
     await assert.rejects(
       () => unreachable('http://127.0.0.1:1/data.ttl'),
@@ -1158,6 +1164,8 @@ test('SPARQL graph loader fetches RDF over HTTP within the federation allowlist'
       timeoutMs: 300,
       quotaPerMinute: 100,
       maxPathNodes: 1024,
+      pushdown: { maxRows: 64, maxChunks: 8 },
+      cache: { enabled: true, maxEntries: 128, ttlMs: 0 },
     });
     await assert.rejects(
       () => secureUnreachable('https://127.0.0.1:1/data.ttl'),

@@ -7,7 +7,11 @@ import type {
 } from '@agentix-e/novadb-specs';
 import type { NovaErrorCode } from '../../errors.ts';
 import type { RdfTerm } from '../semantics/ontology.ts';
-import type { SparqlRemoteSlice, SparqlServiceRequest } from '../algebra/sparql.ts';
+import type {
+  SparqlRemoteSlice,
+  SparqlServicePushdownLimits,
+  SparqlServiceRequest,
+} from '../algebra/sparql.ts';
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -22,6 +26,26 @@ interface ServiceHttpResponse {
   readonly status: number;
   readonly etag: string | null;
   readonly body: string;
+}
+
+/** Cross-query SERVICE slice cache counters and current entry count. */
+export interface ServiceFederationCacheStats {
+  /** Queries served from the cache within its TTL without a network request. */
+  readonly ttlHits: number;
+  /** Conditional requests answered with `304 Not Modified` and reused from cache. */
+  readonly revalidations: number;
+  /** Outbound HTTP fetch attempts (successful, failed and revalidated). */
+  readonly fetches: number;
+  /** Cached slices evicted because the cache exceeded `cache.maxEntries`. */
+  readonly evictions: number;
+  /** Current number of cached slices. */
+  readonly entries: number;
+}
+
+interface CachedServiceSlice {
+  readonly slice: Extract<SparqlRemoteSlice, { readonly ok: true }>;
+  readonly etag: string;
+  readonly storedAt: number;
 }
 
 function sha256Hex(text: string): string {
@@ -53,6 +77,7 @@ function postSparqlQuery(
   query: string,
   authToken: string | null,
   signal: AbortSignal,
+  ifNoneMatch: string | null,
 ): Promise<ServiceHttpResponse> {
   const send = endpoint.protocol === 'https:' ? httpsRequest : httpRequest;
   const headers: Record<string, string> = {
@@ -61,6 +86,7 @@ function postSparqlQuery(
     [SERVICE_FEDERATION_HEADER]: '1',
   };
   if (authToken !== null) headers.authorization = `Bearer ${authToken}`;
+  if (ifNoneMatch !== null) headers['if-none-match'] = ifNoneMatch;
   return new Promise((resolve, reject) => {
     const request = send(endpoint, { method: 'POST', headers, signal }, (response) => {
       const chunks: Buffer[] = [];
@@ -154,9 +180,19 @@ export class ServiceFederationClient {
   readonly #config: ServiceFederationConfig;
   #timestamps: number[] = [];
   #fetchLsn = 0;
+  readonly #cache = new Map<string, CachedServiceSlice>();
+  #stats = { ttlHits: 0, revalidations: 0, fetches: 0, evictions: 0 };
+  /** Pushdown limits applied to SERVICE seed chunking for this configuration. */
+  readonly pushdownLimits: SparqlServicePushdownLimits;
 
   constructor(config: ServiceFederationConfig) {
     this.#config = config;
+    this.pushdownLimits = config.pushdown;
+  }
+
+  /** Snapshot of the cross-query slice cache counters and current entry count. */
+  cacheStats(): ServiceFederationCacheStats {
+    return { ...this.#stats, entries: this.#cache.size };
   }
 
   async fetchAll(
@@ -175,6 +211,21 @@ export class ServiceFederationClient {
       slices.set(request.key, slice);
     }
     return slices;
+  }
+
+  #touch(cacheKey: string, entry: CachedServiceSlice): void {
+    this.#cache.delete(cacheKey);
+    this.#cache.set(cacheKey, entry);
+  }
+
+  #store(cacheKey: string, entry: CachedServiceSlice): void {
+    if (!this.#config.cache.enabled) return;
+    this.#touch(cacheKey, entry);
+    while (this.#cache.size > this.#config.cache.maxEntries) {
+      const oldest = this.#cache.keys().next().value!;
+      this.#cache.delete(oldest);
+      this.#stats.evictions += 1;
+    }
   }
 
   async #fetchOne(
@@ -197,7 +248,18 @@ export class ServiceFederationClient {
         { allowKey: iri },
       );
     }
+    const cacheKey = `${endpointKey}\u0000${request.query}`;
+    const cached = this.#config.cache.enabled ? this.#cache.get(cacheKey) : undefined;
     const now = Date.now();
+    if (
+      cached !== undefined &&
+      this.#config.cache.ttlMs > 0 &&
+      now - cached.storedAt < this.#config.cache.ttlMs
+    ) {
+      this.#stats.ttlHits += 1;
+      this.#touch(cacheKey, cached);
+      return cached.slice;
+    }
     this.#timestamps = this.#timestamps.filter(
       (timestamp) => timestamp > now - SERVICE_QUOTA_WINDOW_MS,
     );
@@ -214,6 +276,8 @@ export class ServiceFederationClient {
       );
     }
     this.#timestamps.push(now);
+    this.#stats.fetches += 1;
+    const ifNoneMatch = cached === undefined ? null : cached.etag;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.#config.timeoutMs);
     try {
@@ -222,7 +286,45 @@ export class ServiceFederationClient {
         request.query,
         this.#config.authToken,
         controller.signal,
+        ifNoneMatch,
       );
+      if (response.status === 304) {
+        if (cached === undefined) {
+          return sliceFailure(
+            'FEDERATED_REMOTE_FAILED',
+            `service endpoint ${endpointKey} answered 304 without a cached slice`,
+            { status: 304 },
+          );
+        }
+        if (response.etag !== null && response.etag !== cached.etag) {
+          return sliceFailure(
+            'BAD_FEDERATED_RESPONSE',
+            `service endpoint ${endpointKey} returned a mismatched ETag on a 304 response`,
+            { reason: 'etag-mismatch' },
+          );
+        }
+        this.#fetchLsn += 1;
+        const fetchLsn = this.#fetchLsn;
+        const bodyDigest = cached.slice.anchor.bodyDigest;
+        const slice: Extract<SparqlRemoteSlice, { readonly ok: true }> = {
+          ok: true,
+          bindings: cached.slice.bindings,
+          anchor: {
+            etag: cached.etag,
+            bodyDigest,
+            fetchSnapshotDigest: `sha256:${sha256Hex(
+              JSON.stringify({ iri: endpointKey, etag: cached.etag, bodyDigest, fetchLsn, localWatermark }),
+            )}`,
+            fetchLsn,
+            localWatermark,
+            federated: true,
+            remoteKnowsLocalWatermark: false,
+          },
+        };
+        this.#stats.revalidations += 1;
+        this.#store(cacheKey, { slice, etag: cached.etag, storedAt: Date.now() });
+        return slice;
+      }
       if (response.status === 401) {
         return sliceFailure(
           'SERVICE_UNAUTHORIZED',
@@ -276,7 +378,7 @@ export class ServiceFederationClient {
       const fetchSnapshotDigest = `sha256:${sha256Hex(
         JSON.stringify({ iri: endpointKey, etag: response.etag, bodyDigest, fetchLsn, localWatermark }),
       )}`;
-      return {
+      const slice: Extract<SparqlRemoteSlice, { readonly ok: true }> = {
         ok: true,
         bindings,
         anchor: {
@@ -289,6 +391,8 @@ export class ServiceFederationClient {
           remoteKnowsLocalWatermark: false,
         },
       };
+      this.#store(cacheKey, { slice, etag: response.etag, storedAt: Date.now() });
+      return slice;
     } catch (error) {
       if (controller.signal.aborted) {
         return sliceFailure(

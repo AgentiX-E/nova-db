@@ -67,6 +67,24 @@ export interface PgConfig {
   readonly requireTls: boolean;
 }
 
+/** Bounded chunking applied to left-hand SERVICE seed pushdown. */
+export interface ServiceFederationPushdownConfig {
+  /** Maximum distinct seed tuples carried by one pushed VALUES chunk. */
+  readonly maxRows: number;
+  /** Maximum chunk requests for one SERVICE slice (`maxRows * maxChunks` caps a seed). */
+  readonly maxChunks: number;
+}
+
+/** Cross-query frozen SERVICE slice cache and conditional revalidation settings. */
+export interface ServiceFederationCacheConfig {
+  /** Cache frozen slices across queries for conditional revalidation and TTL replay. */
+  readonly enabled: boolean;
+  /** Maximum cached slices kept in least-recently-used order. */
+  readonly maxEntries: number;
+  /** Replay a cached slice without a network request for this many milliseconds (0 disables). */
+  readonly ttlMs: number;
+}
+
 /** Outbound SPARQL SERVICE federation admission and budget configuration. */
 export interface ServiceFederationConfig {
   readonly allow: readonly string[];
@@ -74,6 +92,8 @@ export interface ServiceFederationConfig {
   readonly timeoutMs: number;
   readonly quotaPerMinute: number;
   readonly maxPathNodes: number;
+  readonly pushdown: ServiceFederationPushdownConfig;
+  readonly cache: ServiceFederationCacheConfig;
 }
 
 export interface LimitsConfig {

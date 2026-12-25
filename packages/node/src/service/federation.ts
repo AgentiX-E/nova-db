@@ -9,6 +9,7 @@ import {
   type SparqlDatasetSelection,
   type SparqlRemoteSlice,
   type SparqlResult,
+  type SparqlServicePushdownLimits,
   type SparqlServiceRequest,
   type SparqlServiceSeed,
 } from '../ontology/index.ts';
@@ -88,8 +89,9 @@ function addServiceFetchParts(
   request: SparqlServiceRequest,
   sliceKey: string,
   seed: SparqlServiceSeed | undefined,
+  limits: SparqlServicePushdownLimits,
 ): void {
-  const queries = applyServiceSeedChunks(request.query, seed);
+  const queries = applyServiceSeedChunks(request.query, seed, limits);
   if (queries.length === 1) {
     parts.push({ partKey: sliceKey, request: { ...request, key: sliceKey, query: queries[0]! } });
     groups.set(sliceKey, [sliceKey]);
@@ -143,12 +145,15 @@ export async function queryWithServiceFederation(
   options?: ServiceFederationOptions,
 ): Promise<QueryExecution> {
   const captureResult = options?.captureResult;
-  const datasetOptions: QueryExecuteOptions =
-    options?.dataset === undefined ? {} : { dataset: options.dataset };
+  const pushdown = client.pushdownLimits;
+  const engineOptions: QueryExecuteOptions = {
+    ...(options?.dataset === undefined ? {} : { dataset: options.dataset }),
+    pushdown,
+  };
   const requests = engine.inspectServices(body, tenant);
   if (requests.length === 0) {
     return engine.query(body, tenant, {
-      ...datasetOptions,
+      ...engineOptions,
       ...(captureResult === undefined ? {} : { captureResult }),
     });
   }
@@ -158,13 +163,13 @@ export async function queryWithServiceFederation(
     publishedWatermark: engine.lsn,
   };
   const remote = new Map<string, SparqlRemoteSlice>();
-  const seeds = engine.serviceSeeds(body, tenant, datasetOptions);
+  const seeds = engine.serviceSeeds(body, tenant, engineOptions);
   const constant = requests.filter((request) => request.variable === null);
   if (constant.length > 0) {
     const parts: FetchPart[] = [];
     const groups = new Map<string, readonly string[]>();
     for (const request of constant) {
-      addServiceFetchParts(parts, groups, request, request.key, seeds.get(request.key));
+      addServiceFetchParts(parts, groups, request, request.key, seeds.get(request.key), pushdown);
     }
     await fetchServiceGroups(client, parts, groups, remote, localWatermark);
   }
@@ -174,7 +179,7 @@ export async function queryWithServiceFederation(
     for (const request of dynamic) patterns.set(request.key, request);
     const fetched = new Set<string>();
     for (let round = 0; round < MAX_SERVICE_DISCOVERY_ROUNDS; round += 1) {
-      const bindings = engine.probeServices(body, tenant, remote, datasetOptions);
+      const bindings = engine.probeServices(body, tenant, remote, engineOptions);
       const parts: FetchPart[] = [];
       const groups = new Map<string, readonly string[]>();
       for (const binding of bindings) {
@@ -188,6 +193,7 @@ export async function queryWithServiceFederation(
           { ...pattern, key: sliceKey, iri: binding.iri, variable: null },
           sliceKey,
           seeds.get(sliceKey),
+          pushdown,
         );
       }
       if (groups.size === 0) break;
@@ -195,7 +201,7 @@ export async function queryWithServiceFederation(
     }
   }
   return engine.query(body, tenant, {
-    ...datasetOptions,
+    ...engineOptions,
     remote,
     ...(captureResult === undefined ? {} : { captureResult }),
   });

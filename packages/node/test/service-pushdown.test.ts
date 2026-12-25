@@ -1134,3 +1134,80 @@ test('variable SERVICE endpoints chunk each endpoint bucket independently', asyn
     await remote.close();
   }
 });
+
+test('configured SERVICE pushdown limits bound chunks, seed collection and the seed cap', () => {
+  const base = 'SELECT * WHERE { ?s <urn:p> ?o }';
+  const five: RdfTerm[][] = Array.from({ length: 5 }, (_, index) => [iri(`urn:s${index}`)]);
+  const limits = { maxRows: 2, maxChunks: 2 };
+  const chunks = applyServiceSeedChunks(base, { variables: ['s'], rows: five }, limits);
+  assert.deepEqual(chunks.map((chunk) => readPushedValues(chunk)!.tuples.length), [2, 2, 1]);
+  assert.deepEqual(chunks.map((chunk) => readPushedValues(chunk)!.tuples[0]), [['<urn:s0>'], ['<urn:s2>'], ['<urn:s4>']]);
+
+  const data = Array.from({ length: 5 }, (_, index) => triple(`urn:s${index}`, 'urn:p', 'urn:o'));
+  const text = 'SELECT * WHERE { ?s <urn:p> ?o . SERVICE <urn:ep> { ?s <urn:q> ?r } }';
+  const body = { lang: 'sparql', text };
+  // Five distinct seeds exceed maxRows * maxChunks = 4, so the slice is omitted.
+  assert.equal(collectQueryServiceSeeds(body, environment(data), { pushdown: limits }).size, 0);
+  const four = data.slice(0, 4);
+  const collected = collectQueryServiceSeeds(body, environment(four), { pushdown: limits });
+  assert.equal(collected.get('service-1')!.rows.length, 4);
+
+  const reported: SparqlServiceSeed[] = [];
+  evaluateSparql(text, data, {
+    maxPathSteps: 64,
+    pushdown: limits,
+    seedServices: (_key, seed) => reported.push(seed),
+  });
+  assert.equal(reported.length, 0);
+  evaluateSparql(text, four, {
+    maxPathSteps: 64,
+    pushdown: limits,
+    seedServices: (_key, seed) => reported.push(seed),
+  });
+  assert.equal(reported.length, 1);
+  assert.equal(reported[0]!.rows.length, 4);
+});
+
+test('federation.pushdown configuration chunks and caps real SERVICE seed fetches', async () => {
+  const remote = await startRemote(REMOTE_ROWS);
+  const endpoint = `${remote.url}/sparql`;
+  const ts = await start({
+    allow: [endpoint],
+    timeoutMs: 2000,
+    quotaPerMinute: 50,
+    pushdown: { maxRows: 2, maxChunks: 2 },
+  });
+  try {
+    await loadLocal(ts);
+    const text = `SELECT ?s ?rn ?n WHERE { ?s <urn:name> ?n . SERVICE <${endpoint}> { ?s <urn:remoteName> ?rn } }`;
+    const pushed = await sparql(ts, text);
+    assert.equal(pushed.status, 200, JSON.stringify(pushed.json));
+    const rows = (pushed.json!.results as Record<string, unknown>).rows as unknown[];
+    assert.equal(rows.length, 4);
+    // Three distinct seeds at maxRows 2 split into one 2-tuple and one 1-tuple request.
+    assert.deepEqual(remote.requests.map((request) => readPushedValues(request.body)!.tuples.length), [2, 1]);
+    assert.deepEqual(remote.servedRows.map((entry) => entry.count), [2, 1]);
+
+    // Five distinct seeds exceed maxRows * maxChunks = 4, so pushdown is skipped.
+    const extra = Array.from(
+      { length: 5 },
+      (_, index) => `<urn:extra${index}> <urn:name> "extra" .`,
+    ).join('\n');
+    const loaded = await call(ts.base, 'POST', '/jobs', {
+      kind: 'ONTOLOGY_LOAD',
+      ruleSetId: 'rs-p2',
+      encodingTag: 'nt',
+      content: extra,
+    });
+    assert.equal(loaded.status, 202, JSON.stringify(loaded.json));
+    const before = remote.requests.length;
+    const unscoped = await call(ts.base, 'POST', '/queries', { lang: 'sparql', text, ruleSetId: 'rs-p2' });
+    assert.equal(unscoped.status, 200, JSON.stringify(unscoped.json));
+    assert.equal(remote.requests.length, before + 1);
+    assert.equal(readPushedValues(remote.requests.at(-1)!.body), null);
+    assert.equal(remote.servedRows.at(-1)!.count, 4);
+  } finally {
+    await ts.close();
+    await remote.close();
+  }
+});

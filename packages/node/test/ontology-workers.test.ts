@@ -184,7 +184,7 @@ test('federated-worker normalizes endpoints and fetches frozen SPARQL slices ove
     assert.equal((rejected['result'] as Record<string, unknown>)['endpoint'], null);
 
     const fetched = await worker.send('fetch-sparql', {
-      config: { allow: [endpoint], authToken: 'token-1', timeoutMs: 2000, quotaPerMinute: 5, maxPathNodes: 64 },
+      config: { allow: [endpoint], authToken: 'token-1', timeoutMs: 2000, quotaPerMinute: 5, maxPathNodes: 64, pushdown: { maxRows: 64, maxChunks: 8 }, cache: { enabled: true, maxEntries: 8, ttlMs: 0 } },
       localWatermark: { groupId: '1', lsn: 3, publishedWatermark: 3 },
       requests: [{ key: 'service-1', iri: endpoint, query: 'SELECT ?s WHERE { ?s ?p ?o }', silent: false }],
     });
@@ -202,7 +202,7 @@ test('federated-worker normalizes endpoints and fetches frozen SPARQL slices ove
     assert.equal(requests.length, 1);
 
     const denied = await worker.send('fetch-sparql', {
-      config: { allow: ['http://127.0.0.1:1/other'], authToken: null, timeoutMs: 2000, quotaPerMinute: 5, maxPathNodes: 64 },
+      config: { allow: ['http://127.0.0.1:1/other'], authToken: null, timeoutMs: 2000, quotaPerMinute: 5, maxPathNodes: 64, pushdown: { maxRows: 64, maxChunks: 8 }, cache: { enabled: true, maxEntries: 8, ttlMs: 0 } },
       localWatermark: { groupId: '1', lsn: 3, publishedWatermark: 3 },
       requests: [{ key: 'service-1', iri: endpoint, query: 'SELECT ?s WHERE { ?s ?p ?o }', silent: false }],
     });

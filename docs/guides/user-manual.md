@@ -236,9 +236,9 @@ Errors use `application/problem+json`:
 | `SERVICE_IRI_NOT_ALLOWED` | 422 | SPARQL `SERVICE` endpoint is malformed, bound to an endpoint not in `federation.allow`, or left unresolved after the variable-endpoint discovery bound; `context.allowKey` is the endpoint IRI and `context.iri` is set for per-solution variable endpoints |
 | `SERVICE_UNAUTHORIZED` | 400 | Remote SPARQL endpoint answered 401; `context.reason` explains the refusal |
 | `FEDERATED_SNAPSHOT_UNANCHORED` | 422 | Remote SPARQL response carried no `ETag` snapshot anchor |
-| `BAD_FEDERATED_RESPONSE` | 422 | Remote SPARQL response was not valid JSON or not a valid SPARQL JSON result set; `context.reason` names the defect |
+| `BAD_FEDERATED_RESPONSE` | 422 | Remote SPARQL response was not valid JSON or not a valid SPARQL JSON result set, or a `304` revalidation returned an `ETag` that differs from the cached anchor (`context.reason: "etag-mismatch"`); `context.reason` names the defect |
 | `SERVICE_TIMEOUT` | 503 | Remote `SERVICE` fetch exceeded `federation.timeoutMs`; retryable |
-| `FEDERATED_REMOTE_FAILED` | 503 | Remote `SERVICE` endpoint was unreachable or returned a non-200 status; retryable, `context.status` is the status or `null` |
+| `FEDERATED_REMOTE_FAILED` | 503 | Remote `SERVICE` endpoint was unreachable or returned a non-200 status (including an uncached `304`, `context.status: 304`); retryable, `context.status` is the status or `null` |
 | `SERVICE_QUOTA_EXCEEDED` | 429 | Sliding one-minute `federation.quotaPerMinute` window is exhausted; `Retry-After` and `context.retryAfterSeconds` are present |
 | `SPARQL_POISON_GRAPH` | 422 | Property path visited more than 1024 distinct nodes, or a remote `SERVICE` slice exceeded `federation.maxPathNodes` bindings |
 | `WRITE_STATEMENT_REJECTED` | 422 | SPARQL update statement (`INSERT`, `DELETE`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD`, `WITH`) sent to a read-only query channel (`application/sparql-query` body, form `query=` text or `POST /queries`), or form `update=`/`query=` fields and `?update=` on GET; SPARQL 1.1 Update runs on `POST /sparql` with `application/sparql-update` or form `update=` |
@@ -416,9 +416,19 @@ and never carry local watermark, manifest, group or epoch fields. Each fetch has
 `422 FEDERATED_SNAPSHOT_UNANCHORED`. Remote bindings are parsed as SPARQL JSON results into
 IRI and literal terms (blank nodes and unknown term types are rejected with
 `422 BAD_FEDERATED_RESPONSE`); more than `federation.maxPathNodes` bindings (default 64) are
-refused with `422 SPARQL_POISON_GRAPH`. The frozen slice is joined deterministically with the
-local solutions by shared-variable compatibility, so repeated identical service patterns
-share one fetch. A federated response sets `federated: true`, `verdict: "UNVERIFIED"` and
+refused with `422 SPARQL_POISON_GRAPH`. Each endpoint/query slice is cached in-process
+according to `federation.cache` (`enabled` default `true`, `maxEntries` default 128 in
+`[1, 4096]`, `ttlMs` default 0 in `[0, 600000]`): a hit inside `ttlMs` replays the frozen
+slice without a network request or quota slot, an expired entry is revalidated with an
+`if-none-match` conditional request, and a `304 Not Modified` keeps the cached bindings and
+`bodyDigest` while advancing `fetchLsn` and `fetchSnapshotDigest`; an `ETag` mismatch fails
+with `422 BAD_FEDERATED_RESPONSE` (`context.reason: "etag-mismatch"`) and an uncached `304`
+fails with `503 FEDERATED_REMOTE_FAILED` (`context.status: 304`), both keeping any cached
+entry intact. Entries beyond `maxEntries` are evicted least-recently-used, failed fetches are
+never cached, and `ServiceFederationClient.cacheStats()` reports
+`{ttlHits, revalidations, fetches, evictions, entries}`. The frozen slice is joined
+deterministically with the local solutions by shared-variable compatibility, so repeated
+identical service patterns share one fetch. A federated response sets `federated: true`, `verdict: "UNVERIFIED"` and
 `anchors[]` entries `{etag, bodyDigest, fetchSnapshotDigest, fetchLsn, localWatermark,
 federated: true, remoteKnowsLocalWatermark: false}`, and appends the rewritten-`SERVICE
 SILENT` and non-instant-federation notes to `boundary.uncovered`; `watermark` remains the
@@ -440,14 +450,18 @@ unaffected.
 D-N6s, D-N6w). Before fetching, a deterministic seed pass evaluates the query with every `SERVICE`
 clause as the identity join and collects, per clause, the distinct tuples of variables that
 are guaranteed to be bound by the inner group and are bound to an IRI or literal in every
-left-hand solution (at most 512 distinct tuples); blank-node bindings, variables that only
+left-hand solution (at most `federation.pushdown.maxRows * federation.pushdown.maxChunks`
+distinct tuples, default 64 × 8 = 512); blank-node bindings, variables that only
 appear under `OPTIONAL`/`BIND`/`MINUS`/nested `SERVICE` or only in some left solutions are
 never pushed, and a clause whose observed variable sets disagree across evaluations (for
-example inside a `GRAPH ?g` loop) skips pushdown. Seed sets above 64 tuples are split into
-disjoint chunks of at most 64 tuples, each sent as its own quota-checked request; the chunk
+example inside a `GRAPH ?g` loop) skips pushdown. Seed sets above `federation.pushdown.maxRows`
+tuples (default 64, in `[1, 4096]`) are split into disjoint chunks of at most `maxRows` tuples
+for at most `maxChunks` requests (default 8, in `[1, 64]`), each sent as its own
+quota-checked request; the chunk
 responses merge into one frozen slice, all per-chunk snapshot anchors appear in `anchors[]`
 and the merged anchor composes their digests (a different `ETag` per chunk yields a weak
-`W/"chunked-<hex>"` anchor). A set above 512 tuples skips pushdown instead of truncating, and
+`W/"chunked-<hex>"` anchor). A set above the `maxRows * maxChunks` cap skips pushdown
+instead of truncating, and
 a chunk that cannot be admitted by the quota fails closed with `429 SERVICE_QUOTA_EXCEEDED`.
 Constant clauses receive one seed; variable
 `SERVICE ?var` clauses receive one seed per bound endpoint IRI, computed only from the left
@@ -2043,7 +2057,7 @@ through the control plane).
 | Request limits | `limits.maxBodyBytes`, `limits.maxItemBytes`, `limits.maxBatchItems`, `limits.defaultPageSize`, `limits.maxPageSize`, `limits.requestsPerMinute`, `limits.monitorOutOfOrderWindowMs` | startup | `1048576`, `262144`, `1000`, `100`, `1000`, `600`, `0` (out-of-order window `0`–`86400000` ms) |
 | PostgreSQL wire | `pg.enabled`, `pg.host`, `pg.port`, `pg.users`, `pg.hba`, `pg.tls`, `pg.requireTls` | startup | disabled, `127.0.0.1`, `5432`, `[]`, `[]`, `null`, `false` |
 | MQS Kafka wire | `mqs.kafka.enabled`, `mqs.kafka.host`, `mqs.kafka.port`, `mqs.kafka.tenant`, `mqs.kafka.requireSasl`, `mqs.kafka.users`, `mqs.kafka.tls` | startup | disabled, `127.0.0.1`, `9092`, `default`, `false`, `[]`, `null`; `tls` is `null` or `{port=9093, key, cert, ca}`; user `password` is hashed to SHA-256 at parse time; `enabled` requires `extensions.mqs` |
-| SPARQL SERVICE federation | `federation.allow`, `federation.authToken`, `federation.timeoutMs`, `federation.quotaPerMinute`, `federation.maxPathNodes` | startup | `[]`, `null`, `600`, `1000`, `64` |
+| SPARQL SERVICE federation | `federation.allow`, `federation.authToken`, `federation.timeoutMs`, `federation.quotaPerMinute`, `federation.maxPathNodes`, `federation.pushdown.maxRows`, `federation.pushdown.maxChunks`, `federation.cache.enabled`, `federation.cache.maxEntries`, `federation.cache.ttlMs` | startup | `[]`, `null`, `600`, `1000`, `64`, `64` (`1`–`4096`), `8` (`1`–`64`), `true`, `128` (`1`–`4096`), `0` (`0`–`600000` ms) |
 
 Secret material is never stored in configuration values: `llm.apiKeyRef` and
 `embedding.apiKeyRef` name an environment variable or secret-store key. The value is
