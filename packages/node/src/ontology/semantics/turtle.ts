@@ -461,7 +461,8 @@ function readPredicateObjectList(state: TurtleState, subject: RdfSubject, triple
       state.pos += 1;
       skipWs(state);
     } while (state.text[state.pos] === ';');
-    if (state.text[state.pos] === '.' || state.pos >= state.text.length) return;
+    const next = state.text[state.pos];
+    if (next === '.' || next === ']' || next === ')' || state.pos >= state.text.length) return;
   }
 }
 

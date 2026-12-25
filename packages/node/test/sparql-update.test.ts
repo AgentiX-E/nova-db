@@ -455,6 +455,48 @@ test('LOAD consumes prefetched documents, propagates failures and honors SILENT'
   ]);
 });
 
+test('SPARQL Update scopes blank nodes per INSERT DATA operation', () => {
+  const existingBnodes = applySparqlUpdate(
+    'INSERT DATA { _:b <urn:p> <urn:o> }',
+    dataset(['_:old <urn:p> _:oldObject .']),
+  );
+  assert.equal(existingBnodes.defaultGraph.length, 2);
+  const freshLabels = existingBnodes.defaultGraph
+    .filter((entry) => entry.predicate === 'urn:p' && entry.subject.kind === 'bnode')
+    .map((entry) => (entry.subject.kind === 'bnode' ? entry.subject.label : ''));
+  assert.equal(freshLabels.includes('old'), true);
+  assert.equal(freshLabels.some((label) => label !== 'old'), true);
+  const shared = applySparqlUpdate(
+    'PREFIX : <urn:> INSERT DATA { GRAPH :g1 { _:b :p :o } GRAPH :g2 { _:b :p :o } }',
+    { defaultGraph: [], namedGraphs: new Map() },
+  );
+  const g1 = shared.namedGraphs.get('urn:g1') ?? [];
+  const g2 = shared.namedGraphs.get('urn:g2') ?? [];
+  assert.equal(g1.length, 1);
+  assert.equal(g2.length, 1);
+  assert.equal(g1[0]?.subject.kind, 'bnode');
+  assert.deepEqual(g1[0]?.subject, g2[0]?.subject);
+
+  const separate = applySparqlUpdate(
+    'PREFIX : <urn:> INSERT { GRAPH :g1 { _:b :p :o } } WHERE {} ; INSERT { GRAPH :g2 { _:b :p :o } } WHERE {}',
+    { defaultGraph: [], namedGraphs: new Map() },
+  );
+  const s1 = separate.namedGraphs.get('urn:g1') ?? [];
+  const s2 = separate.namedGraphs.get('urn:g2') ?? [];
+  assert.equal(s1.length, 1);
+  assert.equal(s2.length, 1);
+  assert.notDeepEqual(s1[0]?.subject, s2[0]?.subject);
+  expectNovaError(
+    () =>
+      applySparqlUpdate(
+        'INSERT DATA { _:b <urn:p> <urn:o> } ; INSERT DATA { _:b <urn:p> <urn:o> }',
+        { defaultGraph: [], namedGraphs: new Map() },
+      ),
+    'SPARQL_PARSE_ERROR',
+    422,
+  );
+});
+
 test('SPARQL Update requests abort atomically and reject malformed syntax', () => {
   const initial = dataset(['<urn:d> <urn:p> <urn:o> .']);
   // A failure in a later operation aborts the whole request.
@@ -477,9 +519,14 @@ test('SPARQL Update requests abort atomically and reject malformed syntax', () =
   assert.ok(complex.operators.includes('CREATE'));
   assert.equal(complex.namedGraphs.has('urn:c'), true);
 
+  for (const empty of ['', '   ', '# only a comment', 'PREFIX ex: <urn:ex#>', 'BASE <urn:b#> # empty']) {
+    const unchanged = applySparqlUpdate(empty, initial);
+    assert.deepEqual(unchanged.defaultGraph, initial.defaultGraph);
+    assert.equal(unchanged.namedGraphs.size, 0);
+    assert.deepEqual(unchanged.operators, ['UPDATE']);
+  }
+
   const cases: readonly string[] = [
-    '   ',
-    '# only a comment',
     'INSERT DATA { <urn:s> <urn:p> <urn:o> } trailing',
     'INSERT DATA { <urn:s> <urn:p> <urn:o> } ; ; CLEAR DEFAULT',
     'SELEC WHERE { ?s ?p ?o }',
@@ -504,6 +551,7 @@ test('SPARQL Update requests abort atomically and reject malformed syntax', () =
     'WITH <urn:g> CREATE GRAPH <urn:g2>',
     'PREFIX bad <urn:p#> INSERT DATA { <urn:s> <urn:p> <urn:o> }',
     'BASE <urn:b#> PREFIX ex: <urn:e#> DELETE { GRAPH ?g { ?s ex:p ?o } } WHERE { GRAPH ?g { ?s ex:p ?o } }',
+    'INSERT DATA { _:b <urn:p> <urn:o> } ; INSERT DATA { _:b <urn:p> <urn:o> }',
   ];
   for (const text of cases) {
     if (text.startsWith('BASE')) {

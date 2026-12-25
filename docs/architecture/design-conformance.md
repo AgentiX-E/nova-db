@@ -4586,6 +4586,96 @@ document faces over committed ontology records, with an `ontology` startup block
   caching, adaptive federated cost prediction, configurable chunk caps and OWL
   entailment regimes (`owl2dl`/RIF) remain unimplemented.
 
+## D-N6z corrections (W3C Update manifest gate, multipart Graph Store and SPARQL Update semantics fixes)
+
+- **Gap.** D-N6y implemented SPARQL 1.1 Update and proved it only with local tests: the W3C
+  SPARQL 1.1 Update manifest suite (`sparql11/update`: `syntax-update-1/2`, `add`,
+  `basic-update`, `clear`, `copy`, `delete`, `delete-data`, `delete-insert`, `delete-where`,
+  `drop`, `move`, `update-silent`) was not wired into `pnpm run verify:sparql`, so update
+  conformance against the authoritative expected datasets was unproven. The Graph Store HTTP
+  Protocol `multipart/form-data` POST form (W3C SPARQL 1.1 Graph Store HTTP Protocol section
+  5.5: several RDF documents merged into graphs in one request) was not implemented. Running the
+  update manifests also exposed three real semantic defects: Turtle `[ ... ; ]` property lists
+  with a trailing semicolon before `]`/`)` failed to parse; a request with zero operations (only
+  comments, `BASE` or `PREFIX`) was refused instead of being a legal no-op; and blank-node labels
+  were not scoped per `INSERT DATA` operation (one label shared across several `GRAPH` blocks in
+  one `INSERT DATA` must be one fresh blank node, while reusing a label across two `INSERT DATA`
+  operations is a syntax error).
+- **Implementation.** `scripts/verify-sparql-conformance.mjs` now discovers and runs every
+  update manifest in `.rdf-tests-src/sparql/sparql11` (positive and negative update syntax,
+  which accept both `PositiveUpdateSyntaxTest11`/`NegativeUpdateSyntaxTest11` and the generic
+  `PositiveSyntaxTest11`/`NegativeSyntaxTest11` types, and `UpdateEvaluationTest`), loading
+  `ut:data`/`ut:graphData` fixtures and comparing default and named graphs term-by-term against
+  `ut:result`. The manifest parser now also accepts the Turtle `a mf:Type` predicate form, which
+  added two comparable query-evaluation cases. `packages/node/src/ontology/semantics/turtle.ts`
+  ends a predicate-object list on `]` and `)` after a trailing `;`.
+  `packages/node/src/ontology/algebra/sparql.ts` accepts zero-operation update requests
+  (`operators: ["UPDATE"]`, dataset unchanged), shares one fresh blank-node mapping across all
+  `GRAPH` blocks of a single `INSERT DATA` operation, and rejects a blank-node label reused
+  across two `INSERT DATA` operations in one request with `422 SPARQL_PARSE_ERROR`.
+  `packages/node/src/store/engine.ts` extracts `#applyGraphStoreEdits` from `editOntologyGraph`
+  and adds `GraphStoreEdit`, `GraphStoreGraphWriteCount`, `GraphStoreMultiWriteResult` and
+  `Engine.editOntologyGraphs(tenant, edits, idem)`, which applies an ordered sequence of
+  `replace`/`merge`/`delete`/`insert`/`remove` edits over one working copy (later edits observe
+  earlier ones, owned graphs shadow and tombstones persist) and commits one `graphstore`
+  revision with per-graph triple counts and the shared idempotency replay.
+  `packages/node/src/http/sparql-protocol.ts` adds `isGraphStoreMultipart`,
+  `ResolvedGraphStorePart` and `resolveGraphStoreMultipart`: boundary parsing (quoted or token),
+  strict framing validation, part headers, `Content-Disposition` `name` as an absolute graph IRI
+  or `default` (absent/empty name is the default graph), per-part media type from the part
+  `Content-Type` or a `filename` suffix (`.ttl`, `.nt`, otherwise RDF/XML), per-part parsing
+  through the existing N-Triples/Turtle/RDF-XML parsers, and blank-node standardization apart
+  (`mp<index>_<label>`). `packages/node/src/http/server.ts` adds `multipart/form-data` to the raw
+  request media types and, on `POST /sparql/graph`, resolves all parts first and commits them
+  through `editOntologyGraphs` as one revision (`204` with `x-nova-applied`; an empty multipart
+  body answers `204` with no write). The existing data-plane write authorization
+  (`novadb.table:write`) covers the multipart branch unchanged.
+- **Correctness.** The W3C update manifests now execute against the authoritative fixtures:
+  42/42 positive update syntax, 21/21 negative update syntax and 94/94 update-evaluation cases
+  pass on the pinned `w3c/rdf-tests` revision, alongside 68/68 positive query syntax, 41/41
+  negative query syntax and 301/301 comparable query-evaluation cases (the two extra cases come
+  from accepting `a mf:` manifest predicates) with 30 named unsupported cases and entailment
+  36/36, 3/3, 1/1. Blank-node scoping matches the specification: `insert-data-same-bnode` passes
+  because one `INSERT DATA` shares one mapping, `syntax-update-54` passes because cross-operation
+  reuse is refused, and empty programs pass `syntax-update-38/39/40`. Multipart Graph Store is
+  atomic across graphs: every part is parsed before the engine applies anything, so a malformed
+  late part is `422 SPARQL_PARSE_ERROR` with an unchanged dataset and LSN; each part merges
+  (RDF merge, never replace) into its target graph; blank nodes never collide across parts;
+  unsupported part media types are `415 SPARQL_UNSUPPORTED_MEDIA_TYPE`, relative graph names,
+  query parameters, missing boundary and malformed framing are `400 E_VALIDATION_FAILED`.
+  `editOntologyGraph` delegates to `editOntologyGraphs` so single-graph and multi-graph writes
+  share one implementation and one revision/idempotency path.
+- **Tests and gate evidence.** `packages/node/test/turtle.test.ts` extends the property-list
+  test with `[ :p :o1 ; ]` and a nested `[ :inner [ :deep :value ; ] ; ]` case.
+  `packages/node/test/sparql-update.test.ts` (11 tests) moves empty strings out of the invalid
+  matrix into legal zero-operation assertions and adds `SPARQL Update scopes blank nodes per
+  INSERT DATA operation` (fresh insertion beside an existing `_:old`, same-operation shared
+  label across graphs, per-solution distinct labels across operations, cross-operation reuse
+  refused). `packages/node/test/sparql-protocol.test.ts` (24 tests) adds
+  `resolveGraphStoreMultipart validates parts, graph names, media types and blank nodes` and
+  `multipart Graph Store POST merges graphs atomically with idempotency and blank-node
+  separation` (real HTTP multipart POST over default and named graphs, `filename` fallback,
+  per-part blank nodes, idempotent replay/conflict, late parse failure rollback, `415`, `400`,
+  empty body, `editOntologyGraphs` edit sequence and missing-graph errors, reader `403`). Local
+  `pnpm run verify` exits 0: 1007 real tests (1006 pass, one `psql` skip, zero fail), all 143
+  source files at or above 95 percent in all four dimensions (116 at 100 percent;
+  `http/sparql-protocol.ts` 100/100/100/99.25, `ontology/algebra/sparql.ts`
+  98.8/98.8/100/97.02, `http/server.ts` 99.56/99.56/100/98.35, `store/engine.ts`
+  99.94/99.94/100/98.76, `ontology/semantics/turtle.ts` 100/100/100/98.15,
+  `ontology/semantics/ontology.ts` 99.61/99.61/100/98.9, `store/query.ts`
+  98.5/98.5/97.22/99.38, `http/sparql-loader.ts` 100/100/100/100, `service/federation.ts`
+  100/100/100/100), lint clean across 315 modules and layout gate 11 packages with zero
+  deviations. `pnpm run verify:sparql` exits 0 with 68/68 positive syntax, 41/41 negative
+  syntax, 301/301 query evaluation, 42/42 positive update syntax, 21/21 negative update syntax,
+  94/94 update evaluation, 30 named unsupported and per-regime 36/36, 3/3, 1/1.
+- **Honest remaining.** Multipart Graph Store follows NovaDB's documented conventions where the
+  specification leaves behavior open: part `name` selects the graph (the specification does not
+  define a `name` semantic), character encodings other than UTF-8 in part bodies, nested
+  multipart and `Content-Transfer-Encoding` are not decoded, and there is no
+  `multipart/related` form. Update execution still has no remote `SERVICE`, `LOAD` has no
+  conditional caching or content negotiation, and the 30 query-evaluation cases outside the
+  declared profile, OWL entailment regimes and RIF remain unimplemented.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

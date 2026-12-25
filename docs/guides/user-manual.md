@@ -245,7 +245,7 @@ Errors use `application/problem+json`:
 | `SPARQL_UPDATE_UNSUPPORTED` | 422 | Graph Store `PATCH` payload is not a single `INSERT DATA`/`DELETE DATA` block with optional `PREFIX`/`BASE` directives |
 | `SPARQL_UPDATE_FAILED` | 409 | SPARQL Update operation failed or `LOAD` document could not be read: `context.operation` names the operation (`clear`, `drop`, `create`, `transfer`, `load`), `context.graph`/`context.iri` the target and `context.reason` is `missing`, `exists`, `loader-unavailable`, `load-failed`, `timeout`, `network` or `status` (with `context.status`) |
 | `SPARQL_NOT_ACCEPTABLE` | 406 | The `Accept` header matches no representation offered for the result kind (SELECT: JSON, XML, TSV or CSV; ASK: JSON or XML; CONSTRUCT/DESCRIBE, Graph Store and Service Description: N-Triples, Turtle or RDF/XML; dataset export: N-Quads or TriG) |
-| `SPARQL_UNSUPPORTED_MEDIA_TYPE` | 415 | `POST /sparql` content type is not `application/sparql-query`, `application/x-www-form-urlencoded` or `application/sparql-update`, or a `LOAD` document was answered with a media type other than N-Triples, Turtle or RDF/XML |
+| `SPARQL_UNSUPPORTED_MEDIA_TYPE` | 415 | `POST /sparql` content type is not `application/sparql-query`, `application/x-www-form-urlencoded` or `application/sparql-update`, a `LOAD` document or multipart Graph Store part was answered with a media type other than N-Triples, Turtle or RDF/XML, or a Graph Store body has another unsupported media type |
 | `BAD_CODEC` | 400 | `ONTOLOGY_LOAD` requested an unsupported `encodingTag`; accepted tags are `nt`, `ttl`, `trig` and `rdfxml` |
 | `E_STALE_RULESET` | 409 | `assess` pinned a `closureEpoch` older than the stored rule set; `context.publishedClosureEpoch` is current |
 | `ONTOLOGY_INCONSISTENT` | 422 | Closure derived a node typed as two disjoint classes; `context.disjointPair` names the pair |
@@ -511,7 +511,7 @@ Every committed table definition also emits a content-addressed table manifest
 (`tm-<hash16>`) under `GET /manifests` and `GET /manifests/{id}`; the same record is echoed by
 `GET /cluster?include=manifests`.
 
-#### 7.2.1 SPARQL 1.1 Protocol surface (D-N6v + D-N6x + D-N6y)
+#### 7.2.1 SPARQL 1.1 Protocol surface (D-N6v + D-N6x + D-N6y + D-N6z)
 
 Beyond `POST /queries`, NovaDB exposes a SPARQL 1.1 Protocol surface on `/sparql`,
 `/sparql/dataset` and `/sparql/graph` under the same tenant, authorization and `SERVICE` federation pipeline, including full SPARQL 1.1 Update on `POST /sparql` (D-N6y). Every
@@ -552,6 +552,12 @@ curl -sS -X PATCH 'https://novadb.example/sparql/graph?graph=urn:g1' \
   --data 'INSERT DATA { <urn:c> <urn:label> "three" . }'
 curl -sS -X DELETE 'https://novadb.example/sparql/graph?graph=urn:g1'
 
+# Multipart Graph Store POST: several RDF documents merged in one atomic revision
+curl -sS -X POST https://novadb.example/sparql/graph \
+  -F 'default=<urn:d> <urn:label> "default" .;type=text/turtle' \
+  -F 'g1=<urn:a> <urn:label> "one" .;type=application/n-triples' \
+  -F 'g2=@data.ttl;type=text/turtle'
+
 # SPARQL 1.1 Update: POST application/sparql-update body, form update= or USING parameters
 curl -sS -X POST https://novadb.example/sparql \
   -H 'Content-Type: application/sparql-update' \
@@ -577,7 +583,7 @@ curl -sS -X POST https://novadb.example/sparql \
 | `POST /sparql` with `application/sparql-update` or form `update=` | `204` with `x-nova-applied` LSN: full SPARQL 1.1 Update (`INSERT DATA`, `DELETE DATA`, `DELETE`/`INSERT ... WHERE`, `DELETE WHERE`, `WITH`, `USING`/`USING NAMED`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD`, `[SILENT]` and `;`-separated atomic programs); requires `novadb.table:write` (readers `403`), honours `Idempotency-Key` (`409 E_IDEMPOTENCY_CONFLICT` on a conflicting body) and rolls back on any failure |
 | Update request with `using-graph-uri`/`using-named-graph-uri` | Form fields (with a form `update=`) or URL query parameters (with an `application/sparql-update` body) define the `WHERE` dataset, overriding `USING`/`USING NAMED` and `WITH`; an absent selected graph is `404 E_NOT_FOUND`; mixing URL and form parameters or adding `query=` fields is `400 E_VALIDATION_FAILED` |
 | Query-channel update text (`POST /queries`, `application/sparql-query` body starting with `INSERT`, `DELETE`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD` or `WITH`, form `query=`, `?update=` on GET) | `422 WRITE_STATEMENT_REJECTED` (`context.hint: "mutate items through the item API"`; `?update=` carries `context.channel: "update-parameter"`) |
-| Non-`POST` update request, empty update or unsupported update media type | `405 E_METHOD_NOT_ALLOWED` (`Allow: POST`), `400 E_VALIDATION_FAILED` (`must not be empty`) or `415 SPARQL_UNSUPPORTED_MEDIA_TYPE` (supported list `[application/sparql-update, application/x-www-form-urlencoded]`) |
+| Non-`POST` update request, empty update text or unsupported update media type | `405 E_METHOD_NOT_ALLOWED` (`Allow: POST`), `400 E_VALIDATION_FAILED` (`must not be empty`) or `415 SPARQL_UNSUPPORTED_MEDIA_TYPE` (supported list `[application/sparql-update, application/x-www-form-urlencoded]`); a non-empty program with zero operations (only comments, `BASE` or `PREFIX`) is legal and commits the unchanged dataset |
 | Failed update operation (`CLEAR`/`DROP`/`CREATE`/`COPY`/`MOVE`/`ADD`/`LOAD`) | `409 SPARQL_UPDATE_FAILED` (`context.operation`, `context.graph`/`context.iri`, `context.reason`: `missing`, `exists`, `loader-unavailable`, `load-failed`, `timeout`, `network` or `status`); `SILENT` suppresses it; a `LOAD` source outside `federation.allow` is `422 SERVICE_IRI_NOT_ALLOWED` before any network I/O |
 | Unsupported request media type | `415 SPARQL_UNSUPPORTED_MEDIA_TYPE` with the supported list |
 | `Accept` with no matching representation | `406 SPARQL_NOT_ACCEPTABLE` with the supported list (an RDF/XML graph containing a predicate that cannot be split into an XML QName is refused the same way with `context.predicate`) |
@@ -587,6 +593,7 @@ curl -sS -X POST https://novadb.example/sparql \
 | `OPTIONS /sparql/graph` | `204` with `Allow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS` after target validation (`OPTIONS /sparql`: `Allow: GET, HEAD, POST, OPTIONS`) |
 | `PUT`/`POST`/`DELETE`/`PATCH /sparql/graph?default` or `?graph=<iri>` | `204` with `x-nova-applied` LSN; `PUT` replaces the target graph (creating it, including an empty graph for an empty body), `POST` merges into it (snapshotting a loaded named graph first), `DELETE` empties the default graph or tombstones a named graph (`404 E_NOT_FOUND` if absent), `PATCH` with `application/sparql-update` applies one `INSERT DATA` or `DELETE DATA` block (`404 E_NOT_FOUND` for an absent named graph) |
 | Graph Store write payload | N-Triples, Turtle, RDF/XML or N-Quads/TriG restricted to the target graph; another graph label is `400 E_VALIDATION_FAILED`, an unsupported media type is `415 SPARQL_UNSUPPORTED_MEDIA_TYPE`, any other update statement or graph block on `PATCH` is `422 SPARQL_UPDATE_UNSUPPORTED` or `422 SPARQL_PARSE_ERROR`, and writes require `novadb.table:write` with `Idempotency-Key` replay support |
+| `POST /sparql/graph` with `multipart/form-data` | `204` with `x-nova-applied` LSN: each part is an RDF document merged into the graph named by its `Content-Disposition: form-data; name="<absolute graph IRI | default>"` (`default`, an empty name or a missing name means the default graph), using the part `Content-Type` or, when absent, a `filename` suffix (`.ttl` Turtle, `.nt` N-Triples, otherwise RDF/XML); blank nodes are standardized apart per part; all parts are parsed before the single `graphstore` revision is committed, so a malformed part is `422 SPARQL_PARSE_ERROR` with the dataset and LSN unchanged; an unsupported part media type is `415 SPARQL_UNSUPPORTED_MEDIA_TYPE`, a relative graph name, missing boundary, malformed framing or query parameter is `400 E_VALIDATION_FAILED`, and a multipart body with no parts answers `204` without a write |
 
 Result serialization follows the W3C formats: JSON bindings carry typed terms (`uri`,
 `bnode`, `literal` with `xml:lang` or `datatype`; unbound cells are omitted), XML uses the
@@ -609,17 +616,21 @@ for SELECT/ASK, N-Triples for graphs and Turtle for the Service Description when
 absent. The Service Description reports `sd:SPARQL11Query`, `sd:BasicFederatedQuery`, JSON,
 XML, TSV, CSV, RDF/XML, Turtle and N-Triples result formats, Turtle/TriG/RDF-XML/N-Triples/N-Quads
 input formats and `void:triples` counts for the default graph and each named graph. Graph Store writes (`PUT`/`POST`/`DELETE`/`PATCH /sparql/graph`) commit revisions of the reserved
-`graphstore` rule set (D-N6x). `PUT` replaces the target graph, `POST` merges triples into it
-(snapshotting a merged loaded graph before the first write), `DELETE` empties the default graph
+`graphstore` rule set (D-N6x, D-N6z). `PUT` replaces the target graph, `POST` merges triples into
+it (snapshotting a merged loaded graph before the first write), `DELETE` empties the default graph
 or removes a named graph, and `PATCH` accepts one `INSERT DATA` or `DELETE DATA` block with
-optional `PREFIX`/`BASE` directives (delete data rejects blank nodes). Owned graphs shadow other
+optional `PREFIX`/`BASE` directives (delete data rejects blank nodes). `POST /sparql/graph` with
+`multipart/form-data` merges every part into its own target graph (per the part `name`, which is
+an absolute graph IRI or `default`) and commits all parts as one `graphstore` revision through
+`Engine.editOntologyGraphs`; `resolveGraphStoreMultipart` parses the boundary, part headers,
+graph names and per-part media types before any write. Owned graphs shadow other
 rule sets in `GET`, dataset export and SPARQL queries, and deleted named graphs stay tombstoned
 until re-created. Writes require `novadb.table:write`, honour `Idempotency-Key`, return the
 applied LSN in `x-nova-applied` and commit through the audit/commit chain; `ONTOLOGY_LOAD`
 refuses the reserved rule set id `graphstore`. Loading ontology data otherwise stays on
 `POST /jobs` with `kind: "ONTOLOGY_LOAD"`.
 
-SPARQL 1.1 Update (D-N6y). `sparqlProtocolOperation` classifies a `/sparql` request as `query`
+SPARQL 1.1 Update (D-N6y, D-N6z). `sparqlProtocolOperation` classifies a `/sparql` request as `query`
 or `update`; update requests are `POST` only with an `application/sparql-update` body or a form
 `update=` field, resolved by `resolveSparqlUpdateRequest` together with the optional
 `using-graph-uri`/`using-named-graph-uri` selections. `Engine.applyOntologyUpdate` evaluates the
@@ -637,9 +648,15 @@ freshened per document; `collectSparqlUpdateLoads` lists sources before evaluati
 `createSparqlGraphLoader` fetches them under the `federation` allowlist with RDF accept headers,
 the optional bearer token (`federation.authToken`) and `federation.timeoutMs` timeout, accepting
 N-Triples, Turtle and RDF/XML (missing content type defaults to Turtle). Update requests require
-`novadb.table:write` for both body forms, honour `Idempotency-Key` and keep tenant isolation;
-the full operation matrix is covered by `packages/node/test/sparql-update.test.ts` (10 tests) and
-the HTTP integration matrix by `packages/node/test/sparql-protocol.test.ts` (22 tests).
+`novadb.table:write` for both body forms, honour `Idempotency-Key` and keep tenant isolation.
+Blank nodes follow the W3C scoping rules: one `INSERT DATA` operation shares one fresh blank node
+per label across all of its `GRAPH` blocks, reusing a label across two `INSERT DATA` operations in
+one request is `422 SPARQL_PARSE_ERROR`, and every solution or `LOAD` document gets fresh blank
+nodes; a program with zero operations commits the unchanged dataset. The full operation matrix is
+covered by `packages/node/test/sparql-update.test.ts` (11 tests) and the HTTP integration matrix
+by `packages/node/test/sparql-protocol.test.ts` (24 tests), and `pnpm run verify:sparql` executes
+the W3C SPARQL 1.1 Update manifests (42/42 positive update syntax, 21/21 negative update syntax,
+94/94 update-evaluation).
 
 ### 7.3 Run a background job
 

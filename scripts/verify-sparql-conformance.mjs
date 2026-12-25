@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import process from 'node:process';
-import { parseNTriples, parseTurtle, parseTrig, parseRdfXml, evaluateSparql, collectSparqlServices, serviceSliceKey, termToJson, numericValue, evaluateAssessment } from '../packages/node/src/ontology/index.ts';
+import { parseNTriples, parseTurtle, parseTrig, parseRdfXml, evaluateSparql, collectSparqlServices, serviceSliceKey, termToJson, numericValue, evaluateAssessment, applySparqlUpdate, collectSparqlUpdateLoads } from '../packages/node/src/ontology/index.ts';
 
 const XSD = 'http://www.w3.org/2001/XMLSchema#';
 
@@ -342,14 +342,167 @@ function rowsEquivalent(expectedRows, actualRows) {
 function parseManifest(manifestPath) {
   const text = readFileSync(manifestPath, 'utf8');
   const entries = [];
-  const matches = [...text.matchAll(/^[ \t]*:([A-Za-z0-9_-]+)\s+rdf:type\s+mf:([A-Za-z0-9]+)\s*;?/gm)];
-  for (let index = 0; index < matches.length; index += 1) {
-    const match = matches[index];
-    const end = index + 1 < matches.length ? matches[index + 1].index : text.length;
-    const block = text.slice(match.index, end);
-    entries.push({ id: match[1], type: match[2], block, dir: manifestPath.slice(0, manifestPath.lastIndexOf('/')) });
+  const starts = [...text.matchAll(/^[ \t]*:([A-Za-z0-9_-]+)[ \t]*(?=\s|$)/gm)];
+  for (let index = 0; index < starts.length; index += 1) {
+    const start = starts[index];
+    const end = index + 1 < starts.length ? starts[index + 1].index : text.length;
+    const block = text.slice(start.index, end);
+    const type = /(?:rdf:type|\ba)\s+mf:([A-Za-z0-9]+)/.exec(block);
+    if (type === null) continue;
+    entries.push({ id: start[1], type: type[1], block, dir: manifestPath.slice(0, manifestPath.lastIndexOf('/')) });
   }
   return entries;
+}
+
+const UPDATE_MANIFEST_DIRS = new Set([
+  'add',
+  'basic-update',
+  'clear',
+  'copy',
+  'delete',
+  'delete-data',
+  'delete-insert',
+  'delete-where',
+  'drop',
+  'move',
+  'syntax-update-1',
+  'syntax-update-2',
+  'update-silent',
+]);
+
+function isUpdateManifest(manifestPath) {
+  return UPDATE_MANIFEST_DIRS.has(manifestPath.slice(0, manifestPath.lastIndexOf('/')).split('/').pop());
+}
+
+function manifestSection(block, startMarker, endMarker) {
+  const start = block.indexOf(startMarker);
+  if (start < 0) return null;
+  const from = start + startMarker.length;
+  const end = endMarker === null ? -1 : block.indexOf(endMarker, from);
+  return block.slice(from, end < 0 ? block.length : end);
+}
+
+function updateGraphRefs(section) {
+  const refs = [];
+  const pattern = /ut:graphData\s*\[\s*ut:graph\s*<([^>]+)>\s*;\s*rdfs:label\s+"([^"]+)"\s*\]/g;
+  for (const match of section.matchAll(pattern)) refs.push({ graph: match[1], label: match[2] });
+  return refs;
+}
+
+function loadUpdateDataset(dir, section) {
+  const defaultGraph = [];
+  for (const match of section.matchAll(/ut:data\s*<([^>]+)>/g)) {
+    const path = join(dir, match[1]);
+    if (!existsSync(path)) throw new Error(`missing update data ${match[1]}`);
+    defaultGraph.push(...parseTurtle(readFileSync(path, 'utf8'), match[1]));
+  }
+  const namedGraphs = new Map();
+  for (const ref of updateGraphRefs(section)) {
+    const path = join(dir, ref.graph);
+    if (!existsSync(path)) throw new Error(`missing update graph ${ref.graph}`);
+    const triples = parseTurtle(readFileSync(path, 'utf8'), ref.graph);
+    const existing = namedGraphs.get(ref.label);
+    namedGraphs.set(ref.label, existing === undefined ? triples : [...existing, ...triples]);
+  }
+  return { defaultGraph, namedGraphs };
+}
+
+function updateTripleRows(triples) {
+  return triples.map((triple) => [
+    termToJson(triple.subject),
+    `<${triple.predicate}>`,
+    termToJson(triple.object),
+  ]);
+}
+
+function updateDatasetsMatch(expected, actual) {
+  if (!rowsEquivalent(updateTripleRows(expected.defaultGraph), updateTripleRows(actual.defaultGraph))) {
+    return `default graph rows ${actual.defaultGraph.length} vs ${expected.defaultGraph.length}`;
+  }
+  const expectedKeys = [...expected.namedGraphs.keys()].sort();
+  const actualKeys = [...actual.namedGraphs.keys()].sort();
+  if (JSON.stringify(expectedKeys) !== JSON.stringify(actualKeys)) {
+    return `named graphs [${actualKeys.join(', ')}] vs [${expectedKeys.join(', ')}]`;
+  }
+  for (const key of expectedKeys) {
+    const wanted = expected.namedGraphs.get(key);
+    const got = actual.namedGraphs.get(key);
+    if (!rowsEquivalent(updateTripleRows(wanted), updateTripleRows(got))) {
+      return `graph ${key} rows ${got.length} vs ${wanted.length}`;
+    }
+  }
+  return null;
+}
+
+function runUpdateSuite(manifests, root) {
+  const counts = {
+    updateSyntaxPositive: { pass: 0, fail: 0 },
+    updateSyntaxNegative: { pass: 0, fail: 0 },
+    updateEvaluation: { pass: 0, fail: 0 },
+  };
+  const failures = [];
+  for (const manifest of manifests) {
+    for (const entry of parseManifest(manifest)) {
+      const isPositiveSyntax =
+        entry.type === 'PositiveUpdateSyntaxTest11' || entry.type === 'PositiveSyntaxTest11';
+      const isNegativeSyntax =
+        entry.type === 'NegativeUpdateSyntaxTest11' || entry.type === 'NegativeSyntaxTest11';
+      if (isPositiveSyntax || isNegativeSyntax) {
+        const action = manifestSection(entry.block, 'mf:action', null) ?? '';
+        const request = /<([^>]+\.ru)>/.exec(action);
+        if (request === null) {
+          failures.push(`update syntax ${entry.id}: missing action`);
+          continue;
+        }
+        const requestPath = join(entry.dir, request[1]);
+        if (!existsSync(requestPath)) continue;
+        const text = readFileSync(requestPath, 'utf8');
+        if (isPositiveSyntax) {
+          try {
+            collectSparqlUpdateLoads(text);
+            counts.updateSyntaxPositive.pass += 1;
+          } catch (error) {
+            counts.updateSyntaxPositive.fail += 1;
+            failures.push(`${relative(root, requestPath)}: ${error.message}`);
+          }
+        } else {
+          try {
+            collectSparqlUpdateLoads(text);
+            counts.updateSyntaxNegative.fail += 1;
+            failures.push(`${relative(root, requestPath)}: accepted`);
+          } catch {
+            counts.updateSyntaxNegative.pass += 1;
+          }
+        }
+        continue;
+      }
+      if (entry.type !== 'UpdateEvaluationTest') continue;
+      const action = manifestSection(entry.block, 'mf:action', 'mf:result') ?? '';
+      const result = manifestSection(entry.block, 'mf:result', null) ?? '';
+      const request = /ut:request\s*<([^>]+)>/.exec(action);
+      if (request === null) {
+        failures.push(`update evaluation ${entry.id}: missing request`);
+        continue;
+      }
+      const requestPath = join(entry.dir, request[1]);
+      if (!existsSync(requestPath)) continue;
+      try {
+        const before = loadUpdateDataset(entry.dir, action);
+        const expected = loadUpdateDataset(entry.dir, result);
+        const applied = applySparqlUpdate(readFileSync(requestPath, 'utf8'), before);
+        const mismatch = updateDatasetsMatch(expected, applied);
+        if (mismatch === null) counts.updateEvaluation.pass += 1;
+        else {
+          counts.updateEvaluation.fail += 1;
+          failures.push(`${relative(root, requestPath)}: ${mismatch}`);
+        }
+      } catch (error) {
+        counts.updateEvaluation.fail += 1;
+        failures.push(`${relative(root, requestPath)}: ${error.message}`);
+      }
+    }
+  }
+  return { counts, failures };
 }
 
 function inspectEntry(entry) {
@@ -526,8 +679,10 @@ function classifyError(error) {
 
 function run(suiteDir) {
   const root = resolve(suiteDir);
-  const manifests = walk(join(root, 'sparql', 'sparql11'), (name) => name === 'manifest.ttl');
-  if (manifests.length === 0) throw new Error(`no SPARQL manifests under ${root}`);
+  const allManifests = walk(join(root, 'sparql', 'sparql11'), (name) => name === 'manifest.ttl');
+  if (allManifests.length === 0) throw new Error(`no SPARQL manifests under ${root}`);
+  const updateManifests = allManifests.filter(isUpdateManifest);
+  const manifests = allManifests.filter((manifest) => !isUpdateManifest(manifest));
   const counts = { positiveSyntax: { pass: 0, fail: 0, unsupported: 0 }, negativeSyntax: { pass: 0, fail: 0, unsupported: 0 }, queryEvaluation: { pass: 0, fail: 0, unsupported: 0 } };
   const failures = [];
   const unsupported = [];
@@ -782,6 +937,11 @@ function run(suiteDir) {
       }
     }
   }
+  const update = runUpdateSuite(updateManifests, root);
+  counts.updateSyntaxPositive = update.counts.updateSyntaxPositive;
+  counts.updateSyntaxNegative = update.counts.updateSyntaxNegative;
+  counts.updateEvaluation = update.counts.updateEvaluation;
+  failures.push(...update.failures);
   return { counts, failures, unsupported, entailment: entailmentScores };
 }
 
@@ -810,8 +970,21 @@ function main() {
   if (reportPath !== null) {
     writeFileSync(reportPath, `${JSON.stringify(result, null, 2)}\n`);
   }
-  const failed = result.counts.positiveSyntax.fail + result.counts.negativeSyntax.fail + result.counts.queryEvaluation.fail;
-  if (failed > 0 || result.counts.positiveSyntax.pass + result.counts.negativeSyntax.pass + result.counts.queryEvaluation.pass === 0) {
+  const failed =
+    result.counts.positiveSyntax.fail +
+    result.counts.negativeSyntax.fail +
+    result.counts.queryEvaluation.fail +
+    result.counts.updateSyntaxPositive.fail +
+    result.counts.updateSyntaxNegative.fail +
+    result.counts.updateEvaluation.fail;
+  const passed =
+    result.counts.positiveSyntax.pass +
+    result.counts.negativeSyntax.pass +
+    result.counts.queryEvaluation.pass +
+    result.counts.updateSyntaxPositive.pass +
+    result.counts.updateSyntaxNegative.pass +
+    result.counts.updateEvaluation.pass;
+  if (failed > 0 || passed === 0) {
     process.exitCode = 1;
   }
 }

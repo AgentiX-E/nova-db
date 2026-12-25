@@ -159,16 +159,23 @@ test('Turtle predicate and object lists expand with a, separators and trailing s
     ':end :p :tail.',
     ':s a :Type ; :p :o1 , :o2 ; ; :q :o3 ;; :r "x" ; .',
     ':s2 :p :o . # trailing comment',
+    ':pl :rel [ :p :o1 ; ] .',
+    ':s3 :rel [ :inner [ :deep :value ; ] ; ] .',
   ]);
   assert.deepEqual(triples, [
     '<http://example.org/a/s> <http://example.org/a/p> <http://example.org/a/o>',
     '<http://example.org/end> <http://example.org/p> <http://example.org/tail>',
+    '<http://example.org/pl> <http://example.org/rel> _:b1',
     '<http://example.org/s2> <http://example.org/p> <http://example.org/o>',
+    '<http://example.org/s3> <http://example.org/rel> _:b2',
     '<http://example.org/s> <http://example.org/p> <http://example.org/o1>',
     '<http://example.org/s> <http://example.org/p> <http://example.org/o2>',
     '<http://example.org/s> <http://example.org/q> <http://example.org/o3>',
     '<http://example.org/s> <http://example.org/r> "x"',
     `<http://example.org/s> <${RDF_TYPE_IRI}> <http://example.org/Type>`,
+    '_:b1 <http://example.org/p> <http://example.org/o1>',
+    '_:b2 <http://example.org/inner> _:b3',
+    '_:b3 <http://example.org/deep> <http://example.org/value>',
   ]);
 
   const duplicates = parseTurtle('<urn:s> <urn:p> <urn:o> .\n<urn:s> <urn:p> <urn:o> .\n');

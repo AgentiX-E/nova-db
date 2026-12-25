@@ -98,11 +98,13 @@ import { OntologyLearningService } from '../service/ontology-learning.ts';
 import {
   SPARQL_PROTOCOL_ROUTE,
   SPARQL_PROTOCOL_ROUTE_HEADER,
+  isGraphStoreMultipart,
   isSparqlProtocolPath,
   renderGraphStoreGraph,
   renderRdfDataset,
   renderSparqlResult,
   renderSparqlServiceDescription,
+  resolveGraphStoreMultipart,
   resolveGraphStoreTarget,
   resolveGraphStoreWrite,
   resolveSparqlQueryRequest,
@@ -147,6 +149,7 @@ const RAW_REQUEST_MEDIA_TYPES: ReadonlySet<string> = new Set([
   'application/rdf+xml',
   'application/trig',
   'application/n-quads',
+  'multipart/form-data',
 ]);
 const ITEMS_QUERY_KEYS = new Set(['partitionValue', 'sortFrom', 'sortTo', 'order', 'cursor', 'limit']);
 const LIST_TABLES_QUERY_KEYS = new Set(['cursor', 'limit']);
@@ -1816,12 +1819,37 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
 
   for (const method of ['PUT', 'POST', 'DELETE', 'PATCH'] as const) {
     router.add(method, '/sparql/graph', (_params, ctx) => {
-      const resolved = resolveGraphStoreWrite({
+      const protocolRequest = {
         method,
         url: ctx.url,
         contentType: headerValue(ctx.headers['content-type']),
         body: ctx.body,
-      });
+      };
+      if (method === 'POST' && isGraphStoreMultipart(protocolRequest)) {
+        const parts = resolveGraphStoreMultipart(protocolRequest);
+        if (parts.length === 0) {
+          return {
+            status: 204,
+            applied: engine.lsn,
+            headers: { [SPARQL_PROTOCOL_ROUTE_HEADER]: SPARQL_PROTOCOL_ROUTE },
+          };
+        }
+        const outcome = engine.editOntologyGraphs(
+          ctx.tenant,
+          parts.map((part) => ({
+            graph: part.target,
+            edit: { kind: 'merge' as const, triples: part.triples },
+          })),
+          idemContext(ctx),
+        );
+        return {
+          status: 204,
+          applied: outcome.applied,
+          duplicate: outcome.duplicate,
+          headers: { [SPARQL_PROTOCOL_ROUTE_HEADER]: SPARQL_PROTOCOL_ROUTE },
+        };
+      }
+      const resolved = resolveGraphStoreWrite(protocolRequest);
       const edit: GraphStoreGraphEdit =
         resolved.mode === 'delete'
           ? { kind: 'delete' }

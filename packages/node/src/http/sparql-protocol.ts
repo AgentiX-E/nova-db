@@ -793,6 +793,186 @@ export function resolveGraphStoreWrite(request: SparqlProtocolRequest): Resolved
   };
 }
 
+/** One RDF graph part of a multipart Graph Store POST request. */
+export interface ResolvedGraphStorePart {
+  readonly target: string | null;
+  readonly triples: readonly RdfTriple[];
+}
+
+const GRAPH_STORE_MULTIPART_TYPES: readonly string[] = [
+  RDF_NTRIPLES_MEDIA_TYPE,
+  RDF_TURTLE_MEDIA_TYPE,
+  RDF_XML_MEDIA_TYPE,
+];
+
+/** True for a POST /sparql/graph request carrying multipart/form-data. */
+export function isGraphStoreMultipart(request: SparqlProtocolRequest): boolean {
+  return request.method === 'POST' && mediaTypeOf(request.contentType) === 'multipart/form-data';
+}
+
+function multipartMalformed(detail: string): never {
+  throw new NovaError('E_VALIDATION_FAILED', `malformed multipart Graph Store body: ${detail}`);
+}
+
+function multipartBoundary(contentType: string | undefined): string {
+  const match = /;\s*boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType ?? '');
+  const boundary = match?.[1] ?? match?.[2];
+  if (boundary === undefined || boundary.length === 0) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      'multipart/form-data requires a boundary parameter',
+    );
+  }
+  return boundary;
+}
+
+interface MultipartRawPart {
+  readonly headers: string;
+  readonly body: Buffer;
+}
+
+function splitMultipartBody(body: Buffer, boundary: string): readonly MultipartRawPart[] {
+  if (body.length === 0) return [];
+  const delimiter = Buffer.from(`--${boundary}`, 'latin1');
+  const parts: MultipartRawPart[] = [];
+  let cursor = body.indexOf(delimiter);
+  if (cursor < 0) multipartMalformed('missing boundary delimiter');
+  cursor += delimiter.length;
+  for (;;) {
+    const marker = body.subarray(cursor, cursor + 2).toString('latin1');
+    if (marker === '--') break;
+    if (marker !== '\r\n') multipartMalformed('expected CRLF after boundary');
+    cursor += 2;
+    const headerEnd = body.indexOf('\r\n\r\n', cursor);
+    if (headerEnd < 0) multipartMalformed('unterminated part headers');
+    const headers = body.subarray(cursor, headerEnd).toString('utf8');
+    const bodyStart = headerEnd + 4;
+    const next = body.indexOf(delimiter, bodyStart);
+    if (next < 0) multipartMalformed('unterminated part body');
+    let bodyEnd = next;
+    if (bodyEnd >= bodyStart + 2 && body.subarray(bodyEnd - 2, bodyEnd).toString('latin1') === '\r\n') {
+      bodyEnd -= 2;
+    }
+    parts.push({ headers, body: body.subarray(bodyStart, bodyEnd) });
+    cursor = next + delimiter.length;
+  }
+  return parts;
+}
+
+function parseMultipartHeaders(text: string): {
+  readonly disposition: string | undefined;
+  readonly contentType: string | undefined;
+} {
+  let disposition: string | undefined;
+  let contentType: string | undefined;
+  for (const line of text.split('\r\n')) {
+    const colon = line.indexOf(':');
+    if (colon <= 0) continue;
+    const name = line.slice(0, colon).trim().toLowerCase();
+    const value = line.slice(colon + 1).trim();
+    if (name === 'content-disposition') disposition = value;
+    else if (name === 'content-type') contentType = value;
+  }
+  return { disposition, contentType };
+}
+
+function multipartPartName(disposition: string | undefined): string | null {
+  if (disposition === undefined) return null;
+  if (!/^form-data\b/i.test(disposition)) {
+    multipartMalformed('Content-Disposition must be form-data');
+  }
+  const match = /;\s*name=(?:"((?:[^"\\]|\\.)*)"|([^;\s]+))/i.exec(disposition);
+  if (match === null) return null;
+  const raw = match[1] ?? match[2]!;
+  return raw.replace(/\\(.)/g, '$1');
+}
+
+function multipartPartMediaType(
+  contentType: string | undefined,
+  disposition: string | undefined,
+): string {
+  const declared = mediaTypeOf(contentType);
+  if (declared.length > 0) return declared;
+  const filename = /filename=(?:"([^"]*)"|([^;\s]+))/i.exec(disposition ?? '');
+  const lower = (filename?.[1] ?? filename?.[2] ?? '').toLowerCase();
+  if (lower.endsWith('.ttl')) return RDF_TURTLE_MEDIA_TYPE;
+  if (lower.endsWith('.nt')) return RDF_NTRIPLES_MEDIA_TYPE;
+  return RDF_XML_MEDIA_TYPE;
+}
+
+function parseMultipartRdf(mediaType: string, text: string, contentType: string | undefined): readonly RdfTriple[] {
+  if (mediaType === RDF_NTRIPLES_MEDIA_TYPE) return parseNTriples(text);
+  if (mediaType === RDF_TURTLE_MEDIA_TYPE) return parseTurtle(text);
+  if (mediaType === RDF_XML_MEDIA_TYPE) return parseRdfXml(text);
+  unsupportedGraphStoreMedia(contentType, GRAPH_STORE_MULTIPART_TYPES);
+}
+
+function separatePartBlankNodes(triples: readonly RdfTriple[], partIndex: number): readonly RdfTriple[] {
+  const mapping = new Map<string, RdfBnode>();
+  const remap = (term: RdfIri | RdfBnode | RdfLiteral): RdfIri | RdfBnode | RdfLiteral => {
+    if (term.kind !== 'bnode') return term;
+    let mapped = mapping.get(term.label);
+    if (mapped === undefined) {
+      mapped = { kind: 'bnode', label: `mp${partIndex}_${term.label}` };
+      mapping.set(term.label, mapped);
+    }
+    return mapped;
+  };
+  return triples.map((triple) => ({
+    subject: remap(triple.subject) as RdfIri | RdfBnode,
+    predicate: triple.predicate,
+    object: remap(triple.object),
+  }));
+}
+
+/**
+ * Resolve a multipart/form-data Graph Store POST into one RDF merge edit per
+ * part. Each part is an RDF document identified by the Content-Disposition
+ * `name` parameter: an absolute graph IRI, `default` or an absent name for the
+ * default graph. Parts are merged in order and blank nodes are standardized
+ * apart per part. All parts must parse before the caller commits a revision.
+ */
+export function resolveGraphStoreMultipart(
+  request: SparqlProtocolRequest,
+): readonly ResolvedGraphStorePart[] {
+  if (!isGraphStoreMultipart(request)) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      'Graph Store multipart requests must be POST with multipart/form-data',
+    );
+  }
+  for (const name of request.url.searchParams.keys()) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `query parameter ${name} is not supported with multipart Graph Store requests`,
+    );
+  }
+  const boundary = multipartBoundary(request.contentType);
+  const body = request.body instanceof Buffer ? request.body : Buffer.alloc(0);
+  const rawParts = splitMultipartBody(body, boundary);
+  const parts: ResolvedGraphStorePart[] = [];
+  for (let index = 0; index < rawParts.length; index += 1) {
+    const raw = rawParts[index]!;
+    const headers = parseMultipartHeaders(raw.headers);
+    const name = multipartPartName(headers.disposition);
+    let target: string | null = null;
+    if (name !== null && name !== '' && name.toLowerCase() !== 'default') {
+      if (!ABSOLUTE_IRI_PATTERN.test(name)) {
+        throw new NovaError(
+          'E_VALIDATION_FAILED',
+          'multipart Graph Store part name must be an absolute graph IRI or default',
+          { name },
+        );
+      }
+      target = name;
+    }
+    const mediaType = multipartPartMediaType(headers.contentType, headers.disposition);
+    const triples = parseMultipartRdf(mediaType, raw.body.toString('utf8'), headers.contentType);
+    parts.push({ target, triples: separatePartBlankNodes(triples, index) });
+  }
+  return parts;
+}
+
 const SD_NAMESPACE = 'http://www.w3.org/ns/sparql-service-description#';
 const RDF_TYPE_IRI = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
 const VOID_TRIPLES_IRI = 'http://rdfs.org/ns/void#triples';

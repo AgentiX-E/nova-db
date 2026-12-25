@@ -4973,15 +4973,33 @@ function parseUpdateProgram(text: string): {
 } {
   const state = newParserState(text);
   parsePrologue(state);
-  if (current(state).kind === 'eof') sparqlParseError('update operation', 'end of update');
   const operations: UpdateOperation[] = [];
-  for (;;) {
-    operations.push(parseUpdateOperation(state));
-    if (!isPunct(current(state), ';')) break;
-    advance(state);
-    if (current(state).kind === 'eof') break;
+  if (current(state).kind !== 'eof') {
+    for (;;) {
+      operations.push(parseUpdateOperation(state));
+      if (!isPunct(current(state), ';')) break;
+      advance(state);
+      if (current(state).kind === 'eof') break;
+    }
+    if (current(state).kind !== 'eof') sparqlParseError('end of update', tokenLabel(current(state)));
   }
-  if (current(state).kind !== 'eof') sparqlParseError('end of update', tokenLabel(current(state)));
+  const claimedBlankNodes = new Set<string>();
+  for (const operation of operations) {
+    if (operation.kind !== 'insert-data') continue;
+    const local = new Set<string>();
+    for (const group of operation.quads) {
+      for (const triple of group.triples) {
+        for (const term of [triple.subject, triple.object]) {
+          if (term.kind !== 'bnode') continue;
+          if (claimedBlankNodes.has(term.label)) {
+            sparqlParseError('fresh blank node label across INSERT DATA operations', term.label);
+          }
+          local.add(term.label);
+        }
+      }
+    }
+    for (const label of local) claimedBlankNodes.add(label);
+  }
   return { state, operations };
 }
 
@@ -5038,8 +5056,10 @@ export function applySparqlUpdate(
     usedBnodes.add(label);
     return { kind: 'bnode', label };
   };
-  const freshenTriples = (triples: readonly RdfTriple[]): RdfTriple[] => {
-    const mapping = new Map<string, RdfBnode>();
+  const freshenTriples = (
+    triples: readonly RdfTriple[],
+    mapping: Map<string, RdfBnode> = new Map<string, RdfBnode>(),
+  ): RdfTriple[] => {
     const remap = (term: RdfTerm): RdfTerm => {
       if (term.kind !== 'bnode') return term;
       let mapped = mapping.get(term.label);
@@ -5074,8 +5094,9 @@ export function applySparqlUpdate(
     operators.add(operation.kind.toUpperCase().replace('-', '_'));
     switch (operation.kind) {
       case 'insert-data': {
+        const blanks = new Map<string, RdfBnode>();
         for (const group of operation.quads) {
-          const fresh = freshenTriples(group.triples.map(groundTriple));
+          const fresh = freshenTriples(group.triples.map(groundTriple), blanks);
           if (fresh.length === 0) continue;
           if (group.graph === null) defaultGraph.push(...fresh);
           else {

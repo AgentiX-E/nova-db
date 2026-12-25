@@ -121,6 +121,24 @@ export interface GraphStoreWriteResult {
   readonly tripleCount: number;
 }
 
+/** One target graph and edit in a multi-graph Graph Store request. */
+export interface GraphStoreEdit {
+  readonly graph: string | null;
+  readonly edit: GraphStoreGraphEdit;
+}
+
+/** Committed triple count of one edited graph in a multi-graph request. */
+export interface GraphStoreGraphWriteCount {
+  readonly graph: string | null;
+  readonly tripleCount: number;
+}
+
+/** Committed multi-graph Graph Store write result exposed to protocol callers. */
+export interface GraphStoreMultiWriteResult {
+  readonly ruleSetId: string;
+  readonly graphs: readonly GraphStoreGraphWriteCount[];
+}
+
 /** Committed SPARQL Update result exposed to protocol callers. */
 export interface OntologyUpdateResult {
   readonly ruleSetId: string;
@@ -1337,6 +1355,67 @@ export class Engine {
     edit: GraphStoreGraphEdit,
     idem?: IdempotencyContext,
   ): OperationResult<GraphStoreWriteResult> {
+    const state = this.#applyGraphStoreEdits(tenant, [{ graph: graphIri, edit }]);
+    return this.#commitGraphStoreRecord(
+      tenant,
+      state.existing,
+      state.ownsDefault,
+      state.ownedGraphs,
+      state.deletedGraphs,
+      state.defaultTriples,
+      state.namedGraphs,
+      {
+        ruleSetId: GRAPH_STORE_RULE_SET_ID,
+        graph: graphIri,
+        tripleCount: state.counts[0]!,
+      },
+      idem,
+    );
+  }
+
+  /**
+   * Atomically apply a sequence of Graph Store edits to a tenant (used by
+   * multipart Graph Store POST requests). Every edit observes the working
+   * state produced by earlier edits in the same request; one graphstore
+   * revision is committed only when all edits succeed.
+   */
+  editOntologyGraphs(
+    tenant: string,
+    edits: readonly GraphStoreEdit[],
+    idem?: IdempotencyContext,
+  ): OperationResult<GraphStoreMultiWriteResult> {
+    const state = this.#applyGraphStoreEdits(tenant, edits);
+    return this.#commitGraphStoreRecord(
+      tenant,
+      state.existing,
+      state.ownsDefault,
+      state.ownedGraphs,
+      state.deletedGraphs,
+      state.defaultTriples,
+      state.namedGraphs,
+      {
+        ruleSetId: GRAPH_STORE_RULE_SET_ID,
+        graphs: edits.map((entry, index) => ({
+          graph: entry.graph,
+          tripleCount: state.counts[index]!,
+        })),
+      },
+      idem,
+    );
+  }
+
+  #applyGraphStoreEdits(
+    tenant: string,
+    edits: readonly GraphStoreEdit[],
+  ): {
+    readonly existing: { readonly record: OntologyRecord } | undefined;
+    readonly ownsDefault: boolean;
+    readonly ownedGraphs: ReadonlySet<string>;
+    readonly deletedGraphs: ReadonlySet<string>;
+    readonly defaultTriples: readonly RdfTriple[];
+    readonly namedGraphs: ReadonlyMap<string, readonly RdfTriple[]>;
+    readonly counts: readonly number[];
+  } {
     const existing = this.#ontologies.get(tenantKey(tenant, GRAPH_STORE_RULE_SET_ID));
     const state = existing?.record.graphStore;
     let ownsDefault = state?.ownsDefaultGraph === true;
@@ -1350,8 +1429,14 @@ export class Engine {
       this.#ontologyNamedGraphs(tenant, undefined);
     const currentDefault = (): readonly RdfTriple[] =>
       ownsDefault ? defaultTriples : mergedDefault();
-    const currentNamed = (graph: string): readonly RdfTriple[] =>
-      ownedGraphs.has(graph) ? namedGraphs.get(graph)! : mergedNamed().get(graph)!;
+    const currentNamed = (graph: string): readonly RdfTriple[] | undefined =>
+      ownedGraphs.has(graph)
+        ? namedGraphs.get(graph)!
+        : deletedGraphs.has(graph)
+          ? undefined
+          : mergedNamed().get(graph);
+    const graphExists = (graph: string): boolean =>
+      ownedGraphs.has(graph) || (!deletedGraphs.has(graph) && mergedNamed().has(graph));
     const key = (triple: RdfTriple): string =>
       serializeTriple(triple).join(TRIPLE_KEY_SEPARATOR);
     const without = (
@@ -1361,86 +1446,86 @@ export class Engine {
     const missingGraph = (graph: string): never => {
       throw new NovaError('E_NOT_FOUND', `named graph ${graph} is not present`, { graph });
     };
-    switch (edit.kind) {
-      case 'replace': {
-        if (graphIri === null) {
-          defaultTriples = normalizeTriples(edit.triples);
-          ownsDefault = true;
-        } else {
-          namedGraphs.set(graphIri, normalizeTriples(edit.triples));
-          ownedGraphs.add(graphIri);
-          deletedGraphs.delete(graphIri);
+    const counts: number[] = [];
+    for (const { graph: graphIri, edit } of edits) {
+      switch (edit.kind) {
+        case 'replace': {
+          if (graphIri === null) {
+            defaultTriples = normalizeTriples(edit.triples);
+            ownsDefault = true;
+          } else {
+            namedGraphs.set(graphIri, normalizeTriples(edit.triples));
+            ownedGraphs.add(graphIri);
+            deletedGraphs.delete(graphIri);
+          }
+          break;
         }
-        break;
-      }
-      case 'merge': {
-        if (graphIri === null) {
-          defaultTriples = normalizeTriples([...currentDefault(), ...edit.triples]);
-          ownsDefault = true;
-        } else {
-          const base = ownedGraphs.has(graphIri)
-            ? namedGraphs.get(graphIri)!
-            : mergedNamed().get(graphIri);
-          namedGraphs.set(graphIri, normalizeTriples([...(base ?? []), ...edit.triples]));
-          ownedGraphs.add(graphIri);
-          deletedGraphs.delete(graphIri);
+        case 'merge': {
+          if (graphIri === null) {
+            defaultTriples = normalizeTriples([...currentDefault(), ...edit.triples]);
+            ownsDefault = true;
+          } else {
+            const base = currentNamed(graphIri);
+            namedGraphs.set(graphIri, normalizeTriples([...(base ?? []), ...edit.triples]));
+            ownedGraphs.add(graphIri);
+            deletedGraphs.delete(graphIri);
+          }
+          break;
         }
-        break;
-      }
-      case 'delete': {
-        if (graphIri === null) {
-          defaultTriples = [];
-          ownsDefault = true;
-        } else {
-          if (!this.#ontologyNamedGraphs(tenant, undefined).has(graphIri)) missingGraph(graphIri);
-          namedGraphs.delete(graphIri);
-          ownedGraphs.delete(graphIri);
-          deletedGraphs.add(graphIri);
+        case 'delete': {
+          if (graphIri === null) {
+            defaultTriples = [];
+            ownsDefault = true;
+          } else {
+            if (!graphExists(graphIri)) missingGraph(graphIri);
+            namedGraphs.delete(graphIri);
+            ownedGraphs.delete(graphIri);
+            deletedGraphs.add(graphIri);
+          }
+          break;
         }
-        break;
-      }
-      case 'insert': {
-        if (graphIri === null) {
-          defaultTriples = normalizeTriples([...currentDefault(), ...edit.triples]);
-          ownsDefault = true;
-        } else {
-          if (!this.#ontologyNamedGraphs(tenant, undefined).has(graphIri)) missingGraph(graphIri);
-          namedGraphs.set(
-            graphIri,
-            normalizeTriples([...currentNamed(graphIri), ...edit.triples]),
-          );
-          ownedGraphs.add(graphIri);
-          deletedGraphs.delete(graphIri);
+        case 'insert': {
+          if (graphIri === null) {
+            defaultTriples = normalizeTriples([...currentDefault(), ...edit.triples]);
+            ownsDefault = true;
+          } else {
+            if (!graphExists(graphIri)) missingGraph(graphIri);
+            namedGraphs.set(
+              graphIri,
+              normalizeTriples([...currentNamed(graphIri)!, ...edit.triples]),
+            );
+            ownedGraphs.add(graphIri);
+            deletedGraphs.delete(graphIri);
+          }
+          break;
         }
-        break;
-      }
-      case 'remove': {
-        const removed = new Set(edit.triples.map(key));
-        if (graphIri === null) {
-          defaultTriples = without(currentDefault(), removed);
-          ownsDefault = true;
-        } else {
-          if (!this.#ontologyNamedGraphs(tenant, undefined).has(graphIri)) missingGraph(graphIri);
-          namedGraphs.set(graphIri, without(currentNamed(graphIri), removed));
-          ownedGraphs.add(graphIri);
-          deletedGraphs.delete(graphIri);
+        case 'remove': {
+          const removed = new Set(edit.triples.map(key));
+          if (graphIri === null) {
+            defaultTriples = without(currentDefault(), removed);
+            ownsDefault = true;
+          } else {
+            if (!graphExists(graphIri)) missingGraph(graphIri);
+            namedGraphs.set(graphIri, without(currentNamed(graphIri)!, removed));
+            ownedGraphs.add(graphIri);
+            deletedGraphs.delete(graphIri);
+          }
+          break;
         }
-        break;
       }
+      counts.push(
+        graphIri === null ? defaultTriples.length : (namedGraphs.get(graphIri)?.length ?? 0),
+      );
     }
-    const tripleCount =
-      graphIri === null ? defaultTriples.length : (namedGraphs.get(graphIri)?.length ?? 0);
-    return this.#commitGraphStoreRecord(
-      tenant,
+    return {
       existing,
       ownsDefault,
       ownedGraphs,
       deletedGraphs,
       defaultTriples,
       namedGraphs,
-      { ruleSetId: GRAPH_STORE_RULE_SET_ID, graph: graphIri, tripleCount },
-      idem,
-    );
+      counts,
+    };
   }
 
   /**

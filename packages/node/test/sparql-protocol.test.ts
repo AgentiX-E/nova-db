@@ -38,10 +38,12 @@ import {
   SPARQL_PROTOCOL_ROUTE,
   SPARQL_PROTOCOL_ROUTE_HEADER,
   describeSparqlService,
+  isGraphStoreMultipart,
   isSparqlProtocolPath,
   renderGraphStoreGraph,
   renderSparqlResult,
   renderSparqlServiceDescription,
+  resolveGraphStoreMultipart,
   resolveGraphStoreTarget,
   resolveGraphStoreWrite,
   resolveSparqlQueryRequest,
@@ -2313,6 +2315,422 @@ test('Graph Store PATCH edits target graphs and writes honor idempotency and aut
     assert.equal(carolWrite.status, 204, carolWrite.text);
     const carolRead = await request(ts.base, 'GET', '/sparql/graph?default', { headers: carol });
     assert.equal(carolRead.text, '<urn:allowed> <urn:p> <urn:o> .\n');
+  } finally {
+    await ts.close();
+  }
+});
+
+function multipartBody(
+  boundary: string,
+  parts: readonly { readonly headers: readonly string[]; readonly body: string }[],
+  closing = true,
+): string {
+  const chunks = parts.map((part) => `--${boundary}\r\n${part.headers.join('\r\n')}\r\n\r\n${part.body}`);
+  return `${chunks.join('\r\n')}${closing ? `\r\n--${boundary}--\r\n` : ''}`;
+}
+
+test('resolveGraphStoreMultipart validates parts, graph names, media types and blank nodes', () => {
+  const url = new URL('http://h/sparql/graph');
+  const parse = (
+    contentType: string | undefined,
+    body: string | Buffer | undefined,
+    search = '',
+    method = 'POST',
+  ) => {
+    const request = {
+      method,
+      url: new URL(`http://h/sparql/graph${search}`),
+      contentType,
+      body: body === undefined ? undefined : Buffer.isBuffer(body) ? body : Buffer.from(body),
+    };
+    return { request, parts: resolveGraphStoreMultipart(request) };
+  };
+  assert.equal(isGraphStoreMultipart({ method: 'POST', url, contentType: 'multipart/form-data; boundary=b', body: Buffer.alloc(0) }), true);
+  assert.equal(isGraphStoreMultipart({ method: 'GET', url, contentType: 'multipart/form-data; boundary=b', body: Buffer.alloc(0) }), false);
+  assert.equal(isGraphStoreMultipart({ method: 'POST', url, contentType: RDF_TURTLE_MEDIA_TYPE, body: Buffer.alloc(0) }), false);
+  expectNovaError(() => parse(RDF_TURTLE_MEDIA_TYPE, '').parts, 'E_VALIDATION_FAILED', 400);
+  expectNovaError(() => parse('multipart/form-data', '').parts, 'E_VALIDATION_FAILED', 400);
+  expectNovaError(() => parse(undefined, '').parts, 'E_VALIDATION_FAILED', 400);
+  assert.deepEqual(parse('multipart/form-data; boundary=b', undefined).parts, []);
+  expectNovaError(() => parse('multipart/form-data; boundary=b', '', '?graph=urn:g').parts, 'E_VALIDATION_FAILED', 400);
+  assert.deepEqual(parse('multipart/form-data; boundary=b', '').parts, []);
+  assert.deepEqual(parse('multipart/form-data; boundary=b', '--b--\r\n').parts, []);
+  expectNovaError(() => parse('multipart/form-data; boundary=b', 'no boundary').parts, 'E_VALIDATION_FAILED', 400);
+  expectNovaError(
+    () => parse('multipart/form-data; boundary=b', '--bXX\r\n').parts,
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  expectNovaError(
+    () => parse('multipart/form-data; boundary=b', '--b\r\nContent-Disposition: form-data; name="urn:g"').parts,
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  expectNovaError(
+    () => parse('multipart/form-data; boundary=b', '--b\r\nContent-Disposition: form-data; name="urn:g"\r\n\r\n<urn:s> <urn:p> <urn:o> .').parts,
+    'E_VALIDATION_FAILED',
+    400,
+  );
+
+  const defaultAndNamed = parse(
+    'multipart/form-data; boundary="b;1"',
+    multipartBody('b;1', [
+      {
+        headers: [
+          'Content-Disposition: form-data; name="default"',
+          'Content-Type: text/turtle',
+          'X-Extra: ignored',
+          'ignored-header-line',
+        ],
+        body: '<urn:d> <urn:p> <urn:o> .',
+      },
+      {
+        headers: [
+          'Content-Disposition: form-data; name="urn:g1"',
+          'Content-Type: application/n-triples',
+        ],
+        body: '<urn:s> <urn:p> _:b .',
+      },
+      {
+        headers: [
+          'Content-Disposition: form-data; name=urn:g2',
+          'Content-Type: application/rdf+xml',
+        ],
+        body: '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ex="urn:ex#"><rdf:Description rdf:about="urn:a"><ex:p>_:ignored</ex:p></rdf:Description></rdf:RDF>',
+      },
+      {
+        headers: ['Content-Disposition: form-data', 'Content-Type: text/turtle'],
+        body: '<urn:x> <urn:p> <urn:o> .',
+      },
+      {
+        headers: [
+          'Content-Disposition: form-data; name="urn:g3"; filename="data.ttl"',
+        ],
+        body: '<urn:t> <urn:p> <urn:o> .',
+      },
+      {
+        headers: ['Content-Disposition: form-data; name="urn:g4"; filename=data.nt'],
+        body: '<urn:t> <urn:p> <urn:o> .',
+      },
+      {
+        headers: ['Content-Disposition: form-data; name="urn:g5"; filename="data.rdf"'],
+        body: '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ex="urn:ex#"><rdf:Description rdf:about="urn:a"><ex:p>v</ex:p></rdf:Description></rdf:RDF>',
+      },
+      {
+        headers: ['Content-Disposition: form-data; name="urn:gb"', 'Content-Type: application/n-triples'],
+        body: '_:b <urn:p> <urn:o> .',
+      },
+      {
+        headers: ['Content-Disposition: form-data; name="urn:gb"', 'Content-Type: application/n-triples'],
+        body: '_:b <urn:p> <urn:o> .',
+      },
+      {
+        headers: ['Content-Disposition: form-data'],
+        body: '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ex="urn:ex#"><rdf:Description rdf:about="urn:noheaders"><ex:p>v</ex:p></rdf:Description></rdf:RDF>',
+      },
+      {
+        headers: ['Content-Type: text/turtle'],
+        body: '<urn:nodisposition> <urn:p> <urn:o> .',
+      },
+    ]),
+  ).parts;
+  assert.deepEqual(defaultAndNamed.map((part) => part.target), [
+    null,
+    'urn:g1',
+    'urn:g2',
+    null,
+    'urn:g3',
+    'urn:g4',
+    'urn:g5',
+    'urn:gb',
+    'urn:gb',
+    null,
+    null,
+  ]);
+  assert.deepEqual(defaultAndNamed[0]?.triples, [triple('urn:d', 'urn:p', iri('urn:o'))]);
+  assert.deepEqual(defaultAndNamed[1]?.triples.map((entry) => entry.object), [{ kind: 'bnode', label: 'mp1_b' }]);
+  assert.deepEqual(defaultAndNamed[7]?.triples.map((entry) => entry.subject), [{ kind: 'bnode', label: 'mp7_b' }]);
+  assert.deepEqual(defaultAndNamed[8]?.triples.map((entry) => entry.subject), [{ kind: 'bnode', label: 'mp8_b' }]);
+  assert.deepEqual(defaultAndNamed[2]?.triples, [triple('urn:a', 'urn:ex#p', literal('_:ignored'))]);
+  assert.deepEqual(defaultAndNamed[3]?.triples, [triple('urn:x', 'urn:p', iri('urn:o'))]);
+  assert.deepEqual(defaultAndNamed[4]?.triples, [triple('urn:t', 'urn:p', iri('urn:o'))]);
+  assert.deepEqual(defaultAndNamed[7]?.triples.length, 1);
+  assert.deepEqual(defaultAndNamed[9]?.triples, [triple('urn:noheaders', 'urn:ex#p', literal('v'))]);
+  assert.deepEqual(defaultAndNamed[10]?.triples, [triple('urn:nodisposition', 'urn:p', iri('urn:o'))]);
+
+  expectNovaError(
+    () =>
+      parse(
+        'multipart/form-data; boundary=b',
+        multipartBody('b', [
+          { headers: ['Content-Disposition: attachment; name="urn:g"', 'Content-Type: text/turtle'], body: '' },
+        ]),
+      ).parts,
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  const badName = expectNovaError(
+    () =>
+      parse(
+        'multipart/form-data; boundary=b',
+        multipartBody('b', [
+          { headers: ['Content-Disposition: form-data; name="relative"', 'Content-Type: text/turtle'], body: '' },
+        ]),
+      ).parts,
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  assert.deepEqual(badName.context, { name: 'relative' });
+  const badMedia = expectNovaError(
+    () =>
+      parse(
+        'multipart/form-data; boundary=b',
+        multipartBody('b', [
+          { headers: ['Content-Disposition: form-data; name="urn:g"', 'Content-Type: text/html'], body: '' },
+        ]),
+      ).parts,
+    'SPARQL_UNSUPPORTED_MEDIA_TYPE',
+    415,
+  );
+  assert.deepEqual(badMedia.context, {
+    contentType: 'text/html',
+    supported: [RDF_NTRIPLES_MEDIA_TYPE, RDF_TURTLE_MEDIA_TYPE, RDF_XML_MEDIA_TYPE],
+  });
+  expectNovaError(
+    () =>
+      parse(
+        'multipart/form-data; boundary=b',
+        multipartBody('b', [
+          { headers: ['Content-Disposition: form-data; name="urn:g"', 'Content-Type: text/turtle'], body: 'not turtle' },
+        ]),
+      ).parts,
+    'SPARQL_PARSE_ERROR',
+    422,
+  );
+  const unquoted = parse(
+    'multipart/form-data; boundary=b',
+    multipartBody('b', [
+      { headers: ['Content-Disposition: form-data; name="urn:g\\q"', 'Content-Type: text/turtle'], body: '' },
+    ]),
+  ).parts;
+  assert.equal(unquoted[0]?.target, 'urn:gq');
+});
+
+test('multipart Graph Store POST merges graphs atomically with idempotency and blank-node separation', async () => {
+  const ts = await startServer();
+  try {
+    await loadOntology(ts.base, {
+      ruleSetId: 'rs-mp',
+      encodingTag: 'nt',
+      content: '<urn:seed> <urn:p> <urn:o> .',
+    });
+    const before = ts.server.engine.lsn;
+    const body = multipartBody('bound', [
+      {
+        headers: ['Content-Disposition: form-data; name="default"', 'Content-Type: text/turtle'],
+        body: '<urn:d> <urn:p> <urn:o> .',
+      },
+      {
+        headers: ['Content-Disposition: form-data; name="urn:g1"', 'Content-Type: application/n-triples'],
+        body: '<urn:a> <urn:p> _:b .',
+      },
+      {
+        headers: ['Content-Disposition: form-data; name="urn:g1"', 'Content-Type: text/turtle'],
+        body: '<urn:a2> <urn:p> _:b .',
+      },
+      {
+        headers: ['Content-Disposition: form-data; name="urn:g2"; filename="data.ttl"'],
+        body: '<urn:t> <urn:p> <urn:o> .',
+      },
+    ]);
+    const headers = { 'Idempotency-Key': 'mp-1' };
+    const created = await request(ts.base, 'POST', '/sparql/graph', {
+      contentType: 'multipart/form-data; boundary=bound',
+      body,
+      headers,
+    });
+    assert.equal(created.status, 204, created.text);
+    assert.equal(created.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
+    assert.equal(Number(created.headers.get('x-nova-applied')), before + 1);
+    const defaultGraph = await request(ts.base, 'GET', '/sparql/graph?default');
+    assert.equal(
+      defaultGraph.text,
+      '<urn:d> <urn:p> <urn:o> .\n<urn:seed> <urn:p> <urn:o> .\n',
+    );
+    const g1 = await request(ts.base, 'GET', '/sparql/graph?graph=urn:g1');
+    assert.ok(g1.text.includes('_:mp1_b <urn:p> _:mp1_b') === false);
+    assert.ok(g1.text.includes('_:mp1_b'));
+    assert.ok(g1.text.includes('_:mp2_b'));
+    assert.ok(g1.text.includes('<urn:a> <urn:p> _:mp1_b .'));
+    assert.ok(g1.text.includes('<urn:a2> <urn:p> _:mp2_b .'));
+    const g2 = await request(ts.base, 'GET', '/sparql/graph?graph=urn:g2');
+    assert.equal(g2.text, '<urn:t> <urn:p> <urn:o> .\n');
+
+    const replay = await request(ts.base, 'POST', '/sparql/graph', {
+      contentType: 'multipart/form-data; boundary=bound',
+      body,
+      headers,
+    });
+    assert.equal(replay.status, 204, replay.text);
+    assert.equal(Number(replay.headers.get('x-nova-applied')), before + 1);
+    const conflict = await request(ts.base, 'POST', '/sparql/graph', {
+      contentType: 'multipart/form-data; boundary=bound',
+      body: multipartBody('bound', [
+        {
+          headers: ['Content-Disposition: form-data; name="urn:g1"', 'Content-Type: text/turtle'],
+          body: '<urn:other> <urn:p> <urn:o> .',
+        },
+      ]),
+      headers,
+    });
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.json!['code'], 'E_IDEMPOTENCY_CONFLICT');
+
+    // A failing part aborts the whole request without committing.
+    const lsnBeforeFailure = ts.server.engine.lsn;
+    const invalid = await request(ts.base, 'POST', '/sparql/graph', {
+      contentType: 'multipart/form-data; boundary=bound',
+      body: multipartBody('bound', [
+        {
+          headers: ['Content-Disposition: form-data; name="urn:ok"', 'Content-Type: text/turtle'],
+          body: '<urn:x> <urn:p> <urn:o> .',
+        },
+        {
+          headers: ['Content-Disposition: form-data; name="urn:bad"', 'Content-Type: text/turtle'],
+          body: 'definitely not turtle',
+        },
+      ]),
+    });
+    assert.equal(invalid.status, 422, invalid.text);
+    assert.equal(invalid.json!['code'], 'SPARQL_PARSE_ERROR');
+    assert.equal(ts.server.engine.lsn, lsnBeforeFailure);
+    const absentOk = await request(ts.base, 'GET', '/sparql/graph?graph=urn:ok');
+    assert.equal(absentOk.status, 404);
+
+    const unsupported = await request(ts.base, 'POST', '/sparql/graph', {
+      contentType: 'multipart/form-data; boundary=bound',
+      body: multipartBody('bound', [
+        {
+          headers: ['Content-Disposition: form-data; name="urn:g"', 'Content-Type: text/html'],
+          body: '',
+        },
+      ]),
+    });
+    assert.equal(unsupported.status, 415, unsupported.text);
+    const badParameter = await request(ts.base, 'POST', '/sparql/graph?graph=urn:g', {
+      contentType: 'multipart/form-data; boundary=bound',
+      body,
+    });
+    assert.equal(badParameter.status, 400, badParameter.text);
+    const missingBoundary = await request(ts.base, 'POST', '/sparql/graph', {
+      contentType: 'multipart/form-data',
+      body,
+    });
+    assert.equal(missingBoundary.status, 400, missingBoundary.text);
+    const empty = await request(ts.base, 'POST', '/sparql/graph', {
+      contentType: 'multipart/form-data; boundary=bound',
+      body: '--bound--\r\n',
+    });
+    assert.equal(empty.status, 204, empty.text);
+    assert.equal(ts.server.engine.lsn, lsnBeforeFailure);
+
+    // Blank nodes are standardized apart across parts merged into one graph.
+    const bnodeGraph = await request(ts.base, 'POST', '/sparql/graph', {
+      contentType: 'multipart/form-data; boundary=b2',
+      body: multipartBody('b2', [
+        {
+          headers: ['Content-Disposition: form-data; name="urn:gb"', 'Content-Type: application/n-triples'],
+          body: '_:b <urn:p> <urn:o> .',
+        },
+        {
+          headers: ['Content-Disposition: form-data; name="urn:gb"', 'Content-Type: application/n-triples'],
+          body: '_:b <urn:p> <urn:o> .',
+        },
+      ]),
+    });
+    assert.equal(bnodeGraph.status, 204, bnodeGraph.text);
+    const gb = await request(ts.base, 'GET', '/sparql/graph?graph=urn:gb');
+    const gbLines = gb.text.trim().split('\n');
+    assert.equal(gbLines.length, 2);
+    assert.ok(gbLines.some((line) => line.startsWith('_:mp0_b ')));
+    assert.ok(gbLines.some((line) => line.startsWith('_:mp1_b ')));
+
+    // Multi-edit engine state transitions: merge, insert, remove, delete and recreate.
+    const engine = ts.server.engine;
+    const multi = engine.editOntologyGraphs('default', [
+      { graph: null, edit: { kind: 'merge', triples: [triple('urn:m0', 'urn:p', iri('urn:o'))] } },
+      { graph: 'urn:m1', edit: { kind: 'merge', triples: [triple('urn:m1', 'urn:p', iri('urn:o'))] } },
+      { graph: 'urn:m1', edit: { kind: 'insert', triples: [triple('urn:m2', 'urn:p', iri('urn:o'))] } },
+      { graph: 'urn:m1', edit: { kind: 'remove', triples: [triple('urn:m1', 'urn:p', iri('urn:o'))] } },
+      { graph: 'urn:m2', edit: { kind: 'replace', triples: [triple('urn:m3', 'urn:p', iri('urn:o'))] } },
+      { graph: 'urn:m2', edit: { kind: 'delete' } },
+      { graph: 'urn:m2', edit: { kind: 'merge', triples: [triple('urn:m4', 'urn:p', iri('urn:o'))] } },
+      { graph: 'urn:m2', edit: { kind: 'insert', triples: [triple('urn:m5', 'urn:p', iri('urn:o'))] } },
+    ]);
+    assert.deepEqual(multi.result.graphs.map((entry) => entry.graph), [
+      null,
+      'urn:m1',
+      'urn:m1',
+      'urn:m1',
+      'urn:m2',
+      'urn:m2',
+      'urn:m2',
+      'urn:m2',
+    ]);
+    assert.deepEqual(multi.result.graphs.map((entry) => entry.tripleCount), [3, 1, 2, 1, 1, 0, 1, 2]);
+    expectNovaError(
+      () => engine.editOntologyGraphs('default', [{ graph: 'urn:none', edit: { kind: 'delete' } }]),
+      'E_NOT_FOUND',
+      404,
+    );
+    expectNovaError(
+      () =>
+        engine.editOntologyGraphs('default', [
+          { graph: 'urn:none', edit: { kind: 'insert', triples: [] } },
+        ]),
+      'E_NOT_FOUND',
+      404,
+    );
+    expectNovaError(
+      () =>
+        engine.editOntologyGraphs('default', [
+          { graph: 'urn:none', edit: { kind: 'remove', triples: [] } },
+        ]),
+      'E_NOT_FOUND',
+      404,
+    );
+
+    // Unauthorized multipart writes are refused before parsing.
+    const createdTenant = await request(ts.base, 'POST', '/tenants', {
+      contentType: 'application/json',
+      body: JSON.stringify({
+        tenantId: 'mp',
+        displayName: 'mp',
+        quota: { concurrency: 8, rows: 100, bytes: 100000 },
+      }),
+    });
+    assert.equal(createdTenant.status, 201, createdTenant.text);
+    const adminBind = await request(ts.base, 'PUT', '/tenants/mp/admins/alice');
+    assert.equal(adminBind.status, 200, adminBind.text);
+    const role = await request(ts.base, 'PUT', '/tenants/mp/roles/reader', {
+      contentType: 'application/json',
+      body: JSON.stringify({ operations: ['novadb.query:execute'] }),
+      headers: { 'X-Nova-Principal': 'alice' },
+    });
+    assert.equal(role.status, 200, role.text);
+    const bind = await request(ts.base, 'PUT', '/tenants/mp/bindings/bob/reader', {
+      contentType: 'application/json',
+      body: '{}',
+      headers: { 'X-Nova-Principal': 'alice' },
+    });
+    assert.equal(bind.status, 200, bind.text);
+    const denied = await request(ts.base, 'POST', '/sparql/graph', {
+      contentType: 'multipart/form-data; boundary=bound',
+      body,
+      headers: { 'X-Nova-Tenant': 'mp', 'X-Nova-Principal': 'bob' },
+    });
+    assert.equal(denied.status, 403, denied.text);
+    assert.equal(denied.json!['code'], 'E_AUTHZ_FORBIDDEN');
   } finally {
     await ts.close();
   }
