@@ -1862,12 +1862,13 @@ interface StreamLeafPart {
 interface StreamContainerPart {
   readonly kind: 'container';
   readonly headers: string;
-  readonly chunks: Buffer[];
+  readonly transfer: PartTransferDecoder;
+  readonly frame: StreamFrame;
 }
 
 type ActiveStreamPart = StreamLeafPart | StreamContainerPart;
 
-type StreamPartNode =
+type StreamNode =
   | {
       readonly kind: 'leaf';
       readonly headers: string;
@@ -1877,7 +1878,7 @@ type StreamPartNode =
   | {
       readonly kind: 'container';
       readonly headers: string;
-      readonly body: Buffer;
+      readonly children: readonly StreamNode[];
     };
 
 /** Decode one leaf part body: transfer encoding, charset and RDF incrementally. */
@@ -1911,15 +1912,18 @@ class StreamLeafDecoder {
 }
 
 /**
- * Streaming multipart Graph Store body parser. Leaf part bodies are decoded
- * incrementally as they arrive; nested multipart container bodies are kept
- * until `finish` and then resolved with the buffered collector.
+ * Streaming state machine for one multipart container. Every container level
+ * has its own frame, so nested multipart containers stream their leaf parts
+ * incrementally instead of buffering the nested body until `finish`.
  */
-class GraphStoreMultipartParser implements GraphStoreMultipartStream {
+class StreamFrame {
   readonly #container: MultipartContainer;
   readonly #requestUrl: URL;
+  readonly #depth: number;
+  readonly #inheritedTarget: string | null;
+  readonly #inheritedBase: string | null;
   readonly #delimiter: Buffer;
-  readonly #nodes: StreamPartNode[] = [];
+  readonly #nodes: StreamNode[] = [];
   #part: ActiveStreamPart | null = null;
   #partCount = 0;
   #rootSeen = false;
@@ -1927,9 +1931,18 @@ class GraphStoreMultipartParser implements GraphStoreMultipartStream {
   #state: MultipartStreamState = 'preamble';
   #sawBytes = false;
 
-  constructor(container: MultipartContainer, requestUrl: URL) {
+  constructor(
+    container: MultipartContainer,
+    requestUrl: URL,
+    depth: number,
+    inheritedTarget: string | null,
+    inheritedBase: string | null,
+  ) {
     this.#container = container;
     this.#requestUrl = requestUrl;
+    this.#depth = depth;
+    this.#inheritedTarget = inheritedTarget;
+    this.#inheritedBase = inheritedBase;
     this.#delimiter = Buffer.from(`--${container.boundary}`, 'latin1');
   }
 
@@ -1942,31 +1955,37 @@ class GraphStoreMultipartParser implements GraphStoreMultipartStream {
     this.#advance();
   }
 
-  finish(): readonly ResolvedGraphStorePart[] {
+  finish(): readonly StreamNode[] {
     if (!this.#sawBytes) return [];
     if (this.#state === 'preamble') multipartMalformed('missing boundary delimiter');
     if (this.#state === 'boundary-tail') multipartMalformed('expected CRLF after boundary');
     if (this.#state === 'headers') multipartMalformed('unterminated part headers');
     if (this.#state === 'body') multipartMalformed('unterminated part body');
-    const walk: MultipartWalk = { requestUrl: this.#requestUrl, out: [] };
-    this.#walkNodes(walk);
-    return walk.out;
+    return orderRelatedParts(this.#nodes, this.#container);
   }
 
   #beginPart(headersText: string): ActiveStreamPart {
     const headers = parseMultipartHeaders(headersText);
-    const name = multipartPartName(headers, this.#container.mediaType, 0);
-    const target = resolveMultipartTarget(name, null);
-    const base = resolvePartBase(headers.contentLocation, null, this.#requestUrl);
-    const mediaType = mediaTypeOf(headers.contentType);
+    const name = multipartPartName(headers, this.#container.mediaType, this.#depth);
+    const target = resolveMultipartTarget(name, this.#inheritedTarget);
+    const base = resolvePartBase(headers.contentLocation, this.#inheritedBase, this.#requestUrl);
     const first = this.#partCount === 0;
     this.#partCount += 1;
+    const mediaType = mediaTypeOf(headers.contentType);
     if (mediaType.startsWith('multipart/')) {
       if (!MULTIPART_NESTED_TYPES.includes(mediaType)) {
         unsupportedNestedMultipart(headers.contentType!);
       }
-      parseMultipartContainer(headers.contentType);
-      return { kind: 'container', headers: headersText, chunks: [] };
+      const nested = parseMultipartContainer(headers.contentType);
+      if (this.#depth + 1 > MAX_MULTIPART_NESTING) {
+        multipartMalformed('multipart nesting is too deep');
+      }
+      return {
+        kind: 'container',
+        headers: headersText,
+        transfer: createPartTransferDecoder(headers.transferEncoding),
+        frame: new StreamFrame(nested, this.#requestUrl, this.#depth + 1, target, base),
+      };
     }
     let isRoot = false;
     if (this.#container.mediaType === 'multipart/related') {
@@ -1995,6 +2014,16 @@ class GraphStoreMultipartParser implements GraphStoreMultipartStream {
     return { kind: 'leaf', headers: headersText, target, decoder };
   }
 
+  #feed(bytes: Buffer): void {
+    const active = this.#part!;
+    if (active.kind === 'leaf') {
+      active.decoder.push(bytes);
+      return;
+    }
+    const decoded = active.transfer.push(bytes);
+    if (decoded.length > 0) active.frame.push(decoded);
+  }
+
   #completePart(body: Buffer): void {
     const active = this.#part!;
     this.#part = null;
@@ -2008,32 +2037,16 @@ class GraphStoreMultipartParser implements GraphStoreMultipartStream {
       });
       return;
     }
-    active.chunks.push(body);
+    if (body.length > 0) {
+      const decoded = active.transfer.push(body);
+      if (decoded.length > 0) active.frame.push(decoded);
+    }
+    active.transfer.end();
     this.#nodes.push({
       kind: 'container',
       headers: active.headers,
-      body: Buffer.concat(active.chunks),
+      children: active.frame.finish(),
     });
-  }
-
-  #walkNodes(walk: MultipartWalk): void {
-    for (const node of orderRelatedParts(this.#nodes, this.#container)) {
-      if (node.kind === 'leaf') {
-        walk.out.push({
-          target: node.target,
-          triples: separatePartBlankNodes(node.triples, walk.out.length),
-        });
-        continue;
-      }
-      const headers = parseMultipartHeaders(node.headers);
-      const name = multipartPartName(headers, this.#container.mediaType, 0);
-      const target = resolveMultipartTarget(name, null);
-      const partBase = resolvePartBase(headers.contentLocation, null, this.#requestUrl);
-      const nested = parseMultipartContainer(headers.contentType);
-      const body = decodeTransferEncoding(node.body, headers.transferEncoding);
-      const children = splitMultipartBody(body, nested.boundary);
-      collectMultipartParts(children, target, partBase, 1, nested, walk);
-    }
   }
 
   #advance(): void {
@@ -2077,9 +2090,7 @@ class GraphStoreMultipartParser implements GraphStoreMultipartStream {
           const keep = Math.min(this.#pending.length, this.#delimiter.length + 1);
           const flush = this.#pending.length - keep;
           if (flush > 0) {
-            const bytes = this.#pending.subarray(0, flush);
-            if (this.#part!.kind === 'leaf') this.#part!.decoder.push(bytes);
-            else this.#part!.chunks.push(bytes);
+            this.#feed(this.#pending.subarray(0, flush));
             this.#pending = this.#pending.subarray(flush);
           }
           return;
@@ -2098,18 +2109,59 @@ class GraphStoreMultipartParser implements GraphStoreMultipartStream {
   }
 }
 
+function walkStreamNodes(nodes: readonly StreamNode[], walk: MultipartWalk): void {
+  for (const node of nodes) {
+    if (node.kind === 'leaf') {
+      walk.out.push({
+        target: node.target,
+        triples: separatePartBlankNodes(node.triples, walk.out.length),
+      });
+      continue;
+    }
+    walkStreamNodes(node.children, walk);
+  }
+}
+
+/**
+ * Streaming multipart Graph Store body parser. Leaf part bodies at every
+ * nesting level are decoded incrementally as they arrive, including leaves
+ * inside nested multipart containers; only `multipart/related` ordering and
+ * blank-node separation wait for `finish`.
+ */
+class GraphStoreMultipartParser implements GraphStoreMultipartStream {
+  readonly #requestUrl: URL;
+  readonly #frame: StreamFrame;
+
+  constructor(container: MultipartContainer, requestUrl: URL) {
+    this.#requestUrl = requestUrl;
+    this.#frame = new StreamFrame(container, requestUrl, 0, null, null);
+  }
+
+  push(chunk: Uint8Array): void {
+    this.#frame.push(chunk);
+  }
+
+  finish(): readonly ResolvedGraphStorePart[] {
+    const walk: MultipartWalk = { requestUrl: this.#requestUrl, out: [] };
+    walkStreamNodes(this.#frame.finish(), walk);
+    return walk.out;
+  }
+}
+
 /**
  * Create an incremental parser for a multipart Graph Store request body. The
  * container type, query-parameter rejection and each part's headers are
  * validated as bytes arrive, so a malformed body fails before the request
- * completes. Each top-level leaf part body is decoded incrementally through
- * its Content-Transfer-Encoding, charset and RDF parser, so malformed content
- * is reported as soon as the offending bytes arrive (RDF/XML leaf bodies are
- * still buffered because XML syntax needs the complete document). Nested
- * multipart container parts are buffered until
- * {@link GraphStoreMultipartStream.finish} and resolved with the same rules as
- * {@link resolveGraphStoreMultipart}; the result is identical to the buffered
- * resolver.
+ * completes. Each leaf part body at every nesting level is decoded
+ * incrementally through its Content-Transfer-Encoding, charset and RDF parser,
+ * so malformed content is reported as soon as the offending bytes arrive
+ * (RDF/XML leaf bodies are still buffered because XML syntax needs the
+ * complete document). Nested multipart container parts use recursive frames
+ * with their own boundary state, inherited target graph and base IRI, transfer
+ * decoding and nesting cap, so nested leaves fail as soon as they arrive and
+ * the result is identical to {@link resolveGraphStoreMultipart}. Only
+ * `multipart/related` start ordering and blank-node separation wait for
+ * {@link GraphStoreMultipartStream.finish}.
  */
 export function createGraphStoreMultipartStream(
   contentType: string | undefined,

@@ -758,7 +758,7 @@ test('streaming multipart rejects incomplete encodings when a part completes', (
   assert.deepEqual(streamOne(bodyWith(qpHeaders, '=\r\n')), [{ target: 'urn:g', triples: [] }]);
 });
 
-test('streaming multipart validates start-info and keeps nested container bodies deferred', () => {
+test('streaming multipart validates start-info and reports nested container errors immediately', () => {
   const url = new URL('http://h/sparql/graph');
   const validStartInfo =
     'multipart/related; boundary=rel; type="text/turtle"; start-info="application/x-root; version=2"';
@@ -821,9 +821,12 @@ test('streaming multipart validates start-info and keeps nested container bodies
     'multipart/form-data; boundary=outer',
     url,
   );
-  stream.push(nestedBody);
-  const deferred = expectNovaError(() => stream.finish(), 'SPARQL_PARSE_ERROR', 422);
-  assert.match(deferred.message, /single-line string/);
+  const immediate = expectNovaError(
+    () => stream.push(nestedBody),
+    'SPARQL_PARSE_ERROR',
+    422,
+  );
+  assert.match(immediate.message, /single-line string/);
   expectNovaError(
     () => bufferedMultipart('multipart/form-data; boundary=outer', nestedBody),
     'SPARQL_PARSE_ERROR',
@@ -891,6 +894,385 @@ test('HTTP multipart rejects malformed part content before the request body comp
         req.write(
           Buffer.from(
             '--b\r\nContent-Disposition: form-data; name="default"\r\nContent-Type: text/turtle\r\n\r\n<urn:s> <urn:p> "bad\nline',
+            'latin1',
+          ),
+        );
+      },
+    );
+    assert.equal(result.status, 422);
+    assert.match(result.body, /SPARQL_PARSE_ERROR/);
+  } finally {
+    await ts.close();
+  }
+});
+
+function bufferChunkPatterns(body: Buffer): readonly (readonly Uint8Array[])[] {
+  const patterns: Uint8Array[][] = [];
+  for (let index = 1; index < body.length; index += 1) {
+    patterns.push([body.subarray(0, index), body.subarray(index)]);
+  }
+  patterns.push(Array.from(body, (_value, index) => body.subarray(index, index + 1)));
+  const sizes = [1, 2, 3, 5, 7, 11];
+  const pieces: Uint8Array[] = [];
+  let offset = 0;
+  let piece = 0;
+  while (offset < body.length) {
+    const size = sizes[piece % sizes.length]!;
+    pieces.push(body.subarray(offset, Math.min(body.length, offset + size)));
+    offset += size;
+    piece += 1;
+  }
+  patterns.push(pieces);
+  patterns.push([new Uint8Array(0), ...pieces, new Uint8Array(0)]);
+  return patterns;
+}
+
+function streamMultipartChunks(
+  contentType: string,
+  chunks: readonly Uint8Array[],
+  url = 'http://h/sparql/graph',
+): ReturnType<ReturnType<typeof createGraphStoreMultipartStream>['finish']> {
+  const stream = createGraphStoreMultipartStream(contentType, new URL(url));
+  for (const chunk of chunks) stream.push(chunk);
+  return stream.finish();
+}
+
+function expectSameMultipartError(contentType: string, body: Buffer): NovaError {
+  const expected = captureError(() => bufferedMultipart(contentType, body));
+  for (const size of [1, 7, body.length]) {
+    const streamed = captureError(() => {
+      const stream = createGraphStoreMultipartStream(
+        contentType,
+        new URL('http://h/sparql/graph'),
+      );
+      for (let offset = 0; offset < body.length; offset += size) {
+        stream.push(body.subarray(offset, Math.min(body.length, offset + size)));
+      }
+      stream.finish();
+    });
+    assert.equal(streamed.code, expected.code);
+    assert.equal(streamed.status, expected.status);
+    if (expected.code === 'SPARQL_PARSE_ERROR') {
+      assert.equal(
+        (streamed.context as { expected?: string } | undefined)?.expected,
+        (expected.context as { expected?: string } | undefined)?.expected,
+      );
+    } else {
+      assert.equal(streamed.message, expected.message);
+    }
+  }
+  return expected;
+}
+
+function outerWithNested(
+  headers: readonly string[],
+  body: string | Buffer,
+): { readonly contentType: string; readonly body: Buffer } {
+  return {
+    contentType: 'multipart/form-data; boundary=outer',
+    body: multipartBody('outer', [
+      {
+        headers: ['Content-Disposition: form-data; name="urn:nested"', ...headers],
+        body,
+      },
+    ]),
+  };
+}
+
+function nestedChain(
+  depth: number,
+  leafBody: string,
+): { readonly contentType: string; readonly body: Buffer } {
+  let body = multipartBody(`b${depth}`, [
+    { headers: ['Content-Type: text/turtle'], body: leafBody },
+  ]);
+  for (let level = depth - 1; level >= 0; level -= 1) {
+    body = multipartBody(`b${level}`, [
+      {
+        headers: [`Content-Type: multipart/mixed; boundary=b${level + 1}`],
+        body,
+      },
+    ]);
+  }
+  return { contentType: 'multipart/mixed; boundary=b0', body };
+}
+
+test('streaming multipart streams nested container leaf bodies at every split point', () => {
+  const inner = multipartBody(
+    'inner',
+    [
+      {
+        headers: ['Content-Type: text/turtle', 'Content-Location: sub/'],
+        body: '<urn:inner> <urn:p> <rel> ; <urn:q> _:shared .',
+      },
+      {
+        headers: [
+          'Content-Disposition: attachment; name="urn:deep"',
+          'Content-Type: multipart/related; boundary=deep; type="text/turtle"; start="<root>"',
+        ],
+        body: multipartBody('deep', [
+          {
+            headers: ['Content-ID: <other>', 'Content-Type: application/n-triples'],
+            body: '<urn:other> <urn:p> _:shared .',
+          },
+          { headers: ['Content-ID: <root>'], body: '_:shared <urn:p> "root" .' },
+        ]),
+      },
+      {
+        headers: [
+          'Content-Type: application/n-triples',
+          'Content-Transfer-Encoding: base64',
+        ],
+        body: Buffer.from('<urn:b64> <urn:p> <urn:o> .\n', 'utf8').toString('base64'),
+      },
+    ],
+    '',
+    'inner-epilogue',
+  );
+  const body = multipartBody('outer', [
+    {
+      headers: [
+        'Content-Disposition: form-data; name="urn:nested"',
+        'Content-Type: multipart/mixed; boundary=inner',
+        'Content-Transfer-Encoding: base64',
+        'Content-Location: http://h/base/doc.ttl',
+      ],
+      body: inner.toString('base64'),
+    },
+    {
+      headers: [
+        'Content-Disposition: form-data; name="urn:top"',
+        'Content-Type: text/turtle',
+      ],
+      body: '_:shared <urn:p> "top" .',
+    },
+  ]);
+  const contentType = 'multipart/form-data; boundary=outer';
+  const expected = bufferedMultipart(contentType, body);
+  for (const chunks of bufferChunkPatterns(body)) {
+    assert.deepEqual(streamMultipartChunks(contentType, chunks), expected);
+  }
+  assert.ok(
+    expected.some(
+      (part) =>
+        part.target === 'urn:nested' &&
+        part.triples.some(
+          (triple) =>
+            triple.object.kind === 'iri' && triple.object.iri === 'http://h/base/sub/rel',
+        ),
+    ),
+  );
+  const labels = new Set<string>();
+  for (const part of expected) {
+    for (const triple of part.triples) {
+      if (triple.subject.kind === 'bnode') labels.add(triple.subject.label);
+      if (triple.object.kind === 'bnode') labels.add(triple.object.label);
+    }
+  }
+  assert.deepEqual([...labels].sort(), [
+    'mp0_shared',
+    'mp1_shared',
+    'mp2_shared',
+    'mp4_shared',
+  ]);
+  const trailing = createGraphStoreMultipartStream(contentType, new URL('http://h/sparql/graph'));
+  trailing.push(new Uint8Array(0));
+  trailing.push(body);
+  trailing.push(Buffer.from('trailing epilogue', 'latin1'));
+  assert.deepEqual(trailing.finish(), expected);
+  assert.deepEqual(
+    streamMultipart('multipart/form-data; boundary=outer', Buffer.alloc(0), [1]),
+    bufferedMultipart('multipart/form-data; boundary=outer', Buffer.alloc(0)),
+  );
+  const emptyNested = outerWithNested(
+    ['Content-Type: multipart/mixed; boundary=empty'],
+    multipartBody('empty', []),
+  );
+  assert.deepEqual(
+    streamMultipart(emptyNested.contentType, emptyNested.body, [1]),
+    bufferedMultipart(emptyNested.contentType, emptyNested.body),
+  );
+  const emptyTransfer = outerWithNested(
+    ['Content-Type: multipart/mixed; boundary=empty', 'Content-Transfer-Encoding: base64'],
+    ' \r\n\t ',
+  );
+  assert.deepEqual(
+    streamMultipart(emptyTransfer.contentType, emptyTransfer.body, [1]),
+    bufferedMultipart(emptyTransfer.contentType, emptyTransfer.body),
+  );
+});
+
+test('streaming multipart reports nested container failures like the buffered resolver', () => {
+  const malformed = outerWithNested(
+    ['Content-Type: multipart/mixed; boundary=inner'],
+    multipartBody('inner', [
+      {
+        headers: ['Content-Type: text/turtle'],
+        body: '<urn:s> <urn:p> "bad\nline" .',
+      },
+    ]),
+  );
+  const malformedError = expectSameMultipartError(malformed.contentType, malformed.body);
+  assert.equal(malformedError.code, 'SPARQL_PARSE_ERROR');
+  assert.match(malformedError.message, /single-line string/);
+
+  const missingDelimiter = outerWithNested(
+    ['Content-Type: multipart/mixed; boundary=inner'],
+    'not a boundary',
+  );
+  assert.match(
+    expectSameMultipartError(missingDelimiter.contentType, missingDelimiter.body).message,
+    /missing boundary delimiter/,
+  );
+  const boundaryTail = outerWithNested(
+    ['Content-Type: multipart/mixed; boundary=inner'],
+    '--inner',
+  );
+  assert.match(
+    expectSameMultipartError(boundaryTail.contentType, boundaryTail.body).message,
+    /expected CRLF after boundary/,
+  );
+  const unterminatedHeaders = outerWithNested(
+    ['Content-Type: multipart/mixed; boundary=inner'],
+    '--inner\r\nContent-Type: text/turtle',
+  );
+  assert.match(
+    expectSameMultipartError(unterminatedHeaders.contentType, unterminatedHeaders.body).message,
+    /unterminated part headers/,
+  );
+  const unterminatedBody = outerWithNested(
+    ['Content-Type: multipart/mixed; boundary=inner'],
+    '--inner\r\nContent-Type: text/turtle\r\n\r\n<urn:s> <urn:p> <urn:o> .',
+  );
+  assert.match(
+    expectSameMultipartError(unterminatedBody.contentType, unterminatedBody.body).message,
+    /unterminated part body/,
+  );
+  const unsupportedSubtype = outerWithNested(
+    ['Content-Type: multipart/alternative; boundary=inner'],
+    multipartBody('inner', []),
+  );
+  assert.match(
+    expectSameMultipartError(unsupportedSubtype.contentType, unsupportedSubtype.body).message,
+    /nested multipart Graph Store part media type is not supported/,
+  );
+  const missingBoundary = outerWithNested(['Content-Type: multipart/mixed'], '');
+  assert.match(
+    expectSameMultipartError(missingBoundary.contentType, missingBoundary.body).message,
+    /multipart body requires a boundary parameter/,
+  );
+  const unknownEncoding = outerWithNested(
+    ['Content-Type: multipart/mixed; boundary=inner', 'Content-Transfer-Encoding: gzip'],
+    '',
+  );
+  assert.match(
+    expectSameMultipartError(unknownEncoding.contentType, unknownEncoding.body).message,
+    /gzip/,
+  );
+  const missingStart = outerWithNested(
+    [
+      'Content-Type: multipart/related; boundary=inner; type="text/turtle"; start="<nope>"',
+    ],
+    multipartBody('inner', [
+      {
+        headers: ['Content-Type: application/n-triples'],
+        body: '<urn:a> <urn:p> <urn:o> .',
+      },
+    ]),
+  );
+  assert.match(
+    expectSameMultipartError(missingStart.contentType, missingStart.body).message,
+    /multipart\/related start part is missing/,
+  );
+  const unsupportedLeaf = outerWithNested(
+    ['Content-Type: multipart/mixed; boundary=inner'],
+    multipartBody('inner', [{ headers: ['Content-Type: text/plain'], body: 'x' }]),
+  );
+  expectSameMultipartError(unsupportedLeaf.contentType, unsupportedLeaf.body);
+  const truncatedTransfer = outerWithNested(
+    ['Content-Type: multipart/mixed; boundary=inner', 'Content-Transfer-Encoding: base64'],
+    multipartBody('inner', [
+      {
+        headers: ['Content-Type: text/turtle'],
+        body: '<urn:s> <urn:p> <urn:o> .',
+      },
+    ])
+      .toString('base64')
+      .slice(0, -1),
+  );
+  assert.match(
+    expectSameMultipartError(truncatedTransfer.contentType, truncatedTransfer.body).message,
+    /invalid base64 Content-Transfer-Encoding/,
+  );
+
+  const deep = nestedChain(8, '<urn:deep> <urn:p> <urn:o> .');
+  assert.deepEqual(
+    streamMultipart(deep.contentType, deep.body, [1, 7, 13]),
+    bufferedMultipart(deep.contentType, deep.body),
+  );
+  const tooDeep = nestedChain(9, '<urn:deep> <urn:p> <urn:o> .');
+  assert.match(
+    expectSameMultipartError(tooDeep.contentType, tooDeep.body).message,
+    /multipart nesting is too deep/,
+  );
+
+  const premature = outerWithNested(
+    ['Content-Type: multipart/mixed; boundary=inner'],
+    '',
+  );
+  const stream = createGraphStoreMultipartStream(
+    premature.contentType,
+    new URL('http://h/sparql/graph'),
+  );
+  const prefix =
+    '--outer\r\n' +
+    'Content-Disposition: form-data; name="urn:nested"\r\n' +
+    'Content-Type: multipart/mixed; boundary=inner\r\n\r\n' +
+    '--inner\r\nContent-Type: text/turtle\r\n\r\n' +
+    '<urn:s> <urn:p> "bad\nline and more characters';
+  const early = expectNovaError(
+    () => stream.push(Buffer.from(prefix, 'latin1')),
+    'SPARQL_PARSE_ERROR',
+    422,
+  );
+  assert.match(early.message, /single-line string/);
+});
+
+test('HTTP multipart rejects malformed nested part content before the request body completes', async () => {
+  const ts = await startNova();
+  try {
+    const url = new URL(`${ts.base}/sparql/graph`);
+    const result = await new Promise<{ readonly status: number; readonly body: string }>(
+      (resolve, reject) => {
+        const req = httpRequest(url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'multipart/form-data; boundary=b',
+            'transfer-encoding': 'chunked',
+          },
+        });
+        const timer = setTimeout(() => {
+          req.destroy();
+          reject(new Error('server did not reject malformed nested part content before the request ended'));
+        }, 3000);
+        req.on('response', (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer) => chunks.push(chunk));
+          res.on('end', () => {
+            clearTimeout(timer);
+            resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') });
+          });
+        });
+        req.on('error', (error) => {
+          clearTimeout(timer);
+          reject(error);
+        });
+        req.write(
+          Buffer.from(
+            '--b\r\nContent-Disposition: form-data; name="default"\r\n' +
+              'Content-Type: multipart/mixed; boundary=inner\r\n\r\n' +
+              '--inner\r\nContent-Type: text/turtle\r\n\r\n' +
+              '<urn:s> <urn:p> "bad\nline and more characters',
             'latin1',
           ),
         );

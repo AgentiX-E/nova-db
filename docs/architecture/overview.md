@@ -1911,12 +1911,15 @@ malformed RDF is `422 SPARQL_PARSE_ERROR`. Part bodies are decoded before parsin
 Windows-1252 or US-ASCII with fatal decoding (an unsupported charset is `415`, invalid bytes
 are `400`), and `Content-Transfer-Encoding` selects identity (`7bit`/`8bit`/`binary`), strict
 padded `base64` or `quoted-printable` with soft line breaks (unsupported encodings are `415`,
-malformed encodings are `400`). Each top-level leaf part body is decoded incrementally through
+malformed encodings are `400`). Each leaf part body is decoded incrementally through
 its transfer encoding, charset and RDF parser (incremental `TurtleStreamParser`,
 `TrigStreamParser`, `NTriplesStreamParser` and `NQuadsStreamParser` in `ontology/semantics`;
 RDF/XML leaf bodies buffer until the part boundary), so malformed body content fails as soon as
 the offending bytes arrive before the part or request completes (D-N6as); nested multipart
-container bodies are still buffered until `finish` and resolved with the buffered collector. Part header fields may be folded across lines; parameter values
+containers stream recursively through per-container frames with their own boundary state,
+inherited target graph and base, transfer decoding and depth cap, so nested leaves also fail as
+soon as they arrive, and only final ordering and blank-node separation wait for `finish`
+(D-N6at). Part header fields may be folded across lines; parameter values
 decode RFC 2231 charset/language extended values (`name*=charset'lang'percent-encoded`) and
 continuation sections (`name*0=...; name*1=...`), and `name`/`filename` decode RFC 2047 `B`/`Q`
 encoded words, with the extended form winning over a plain parameter. A `multipart/related`
@@ -1930,7 +1933,7 @@ non-HTTP or malformed `Content-Location` is `400`. A part whose media type is `m
 `multipart/form-data` or `multipart/related` is recursively split and its children are flattened
 in document order; children inherit the enclosing target graph and base IRI unless they name
 their own, other nested multipart subtypes are `415`, and nesting deeper than eight containers
-or a missing nested boundary is `400` (D-N6ab, D-N6am). Every leaf part is parsed
+or a missing nested boundary is `400` (D-N6ab, D-N6am, D-N6at). Every leaf part is parsed
 before anything is applied, blank nodes are standardized apart per leaf part
 (`mp<index>_<label>`), each leaf merges into its target graph (RDF merge, never replace) and all
 parts commit as one `graphstore` revision through `Engine.editOntologyGraphs`, so a late parse

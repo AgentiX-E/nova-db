@@ -5851,12 +5851,69 @@ document faces over committed ontology records, with an `ontology` startup block
   41/41 negative syntax, 327/327 query evaluation with 4 named unsupported RIF, 42/42 positive
   update syntax, 21/21 negative update syntax, 94/94 update evaluation; regimes 3/3 `RDF`, 36/36
   `RDFS`, 1/1 `D`, 26/26 `OWL-Direct`).
-- **Honest remaining.** Nested multipart container part bodies are still buffered until
-  `finish` and resolved by the buffered collector (their leaves do not stream); RDF/XML leaf
-  bodies are buffered until the part boundary because XML well-formedness needs the complete
+- **Honest remaining.** Nested multipart container part bodies were buffered until `finish`
+  and resolved by the buffered collector (their leaves did not stream; addressed by D-N6at
+  below); RDF/XML leaf bodies are buffered until the part boundary because XML well-formedness needs the complete
   document (their transfer encoding and charset are still validated incrementally). `start-info`
   is validated as a media type with nested parameters but not otherwise acted on (no
   `start-info`-selected root interpretation). The W3C suite has no multipart streaming cases, so
+  this surface is proven by the local equivalence matrix rather than an external manifest.
+  `owl-rdf-based` independent rule sets and classification cache, RIF, cross-volume cache
+  protocol and cost models, the remaining D-O3 coverage packages and Workbench/AI endpoint
+  ablations remain open.
+
+## D-N6at corrections (streaming nested multipart containers)
+
+- **Gap.** D-N6as streamed only top-level leaf parts. Nested `multipart/mixed`,
+  `multipart/form-data` and `multipart/related` container parts were buffered in
+  `StreamContainerPart.chunks` until `finish`, so a malformed Turtle literal or broken
+  transfer encoding inside a nested container could not fail until the outer request body
+  ended, and the nested body was held in memory as one Buffer.
+- **Implementation.** `packages/node/src/http/sparql-protocol.ts` replaces the single flat
+  parser with recursive `StreamFrame` instances, one per container level. Each frame owns
+  its own boundary delimiter, preamble/boundary-tail/headers/body/done state, pending buffer,
+  `multipart/related` root selection, part counter, nesting depth, inherited target graph and
+  inherited base IRI. A container part opens a child frame with the part's target/base
+  (`resolveMultipartTarget`/`resolvePartBase` over the enclosing values), a
+  `PartTransferDecoder` for the container body and the depth check (level nine is
+  `400 multipart nesting is too deep`). Decoded container bytes feed the child frame, whose
+  own leaf parts run the same `StreamLeafDecoder` chain as top-level leaves, so transfer
+  encoding, charset and RDF errors at any depth are thrown by the `push` that delivers the
+  offending bytes. At a parent boundary the child frame validates its own state (mapping
+  truncation to the same `missing boundary delimiter`, `expected CRLF after boundary`,
+  `unterminated part headers` and `unterminated part body` messages as
+  `splitMultipartBody`), finishes open leaf decoders, orders its own nodes for
+  `multipart/related` `start`, and returns its children; only root ordering and final
+  `mp<index>_` blank-node separation happen in `GraphStoreMultipartParser.finish`.
+- **Semantics.** The buffered resolver is unchanged. Streaming and buffered results stay
+  deep-equal for every byte split point of a nested body containing base64-wrapped nested
+  containers, nested `Content-Location` inheritance (`http://h/base/sub/rel`), nested
+  `multipart/related` `start` root moved first and `type` fallback for the root part, leaf
+  base64 transfer encoding, empty nested containers, empty base64-decoded nested bodies,
+  epilogues and empty top-level bodies. Failure parity was asserted on code, status and
+  (for non-parse errors) exact message against the buffered resolver for malformed nested
+  RDF, missing nested boundary, truncated boundary tail, unterminated nested headers, body
+  and framing, unsupported nested subtype, missing nested boundary parameter, unknown
+  container transfer encoding, missing `start` part, unsupported leaf media type, truncated
+  base64 container and nesting depth nine; depth eight parses successfully.
+- **Tests and evidence.** `packages/node/test/streaming-bodies.test.ts` adds 3 nested tests
+  (now 17 tests, no mocks): every-split-point and single-byte equivalence for a three-level
+  base64-wrapped nested body with explicit target/base/blank-node assertions; the nested
+  failure matrix mirroring the buffered resolver plus an early-prefix rejection before any
+  outer boundary; and a real chunked HTTP upload that receives `422 SPARQL_PARSE_ERROR`
+  before the request body ends. Local `npm run verify` exits 0 with 1124 tests (1123 pass,
+  one `psql` skip, zero fail), all 145 source files at or above 95 percent in every
+  dimension (117 at 100 percent; `http/sparql-protocol.ts` 100/100/100/100), lint clean
+  across 332 modules and layout gate 11 packages with zero deviations.
+  `npm run verify:sparql` readings are unchanged (68/68 positive syntax, 41/41 negative
+  syntax, 327/327 query evaluation with 4 named unsupported RIF, 42/42 positive update
+  syntax, 21/21 negative update syntax, 94/94 update evaluation; regimes 3/3 `RDF`, 36/36
+  `RDFS`, 1/1 `D`, 26/26 `OWL-Direct`).
+- **Honest remaining.** RDF/XML leaf bodies are still buffered until the part boundary
+  because XML well-formedness needs the complete document (their transfer encoding and
+  charset are still validated incrementally). Raw non-ASCII header bytes are decoded as
+  UTF-8 rather than RFC 2047. `start-info` is validated as a media type with nested
+  parameters but not otherwise acted on. The W3C suite has no multipart streaming cases, so
   this surface is proven by the local equivalence matrix rather than an external manifest.
   `owl-rdf-based` independent rule sets and classification cache, RIF, cross-volume cache
   protocol and cost models, the remaining D-O3 coverage packages and Workbench/AI endpoint
