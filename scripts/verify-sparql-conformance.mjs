@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import process from 'node:process';
-import { parseNTriples, parseTurtle, parseTrig, parseRdfXml, evaluateSparql, collectSparqlServices, serviceSliceKey, termToJson, numericValue, evaluateAssessment, applySparqlUpdate, collectSparqlUpdateLoads } from '../packages/node/src/ontology/index.ts';
+import { parseNTriples, parseTurtle, parseTrig, parseRdfXml, evaluateSparql, evaluateOwlDirectQuery, collectSparqlServices, serviceSliceKey, termToJson, numericValue, evaluateAssessment, applySparqlUpdate, collectSparqlUpdateLoads } from '../packages/node/src/ontology/index.ts';
 
 const XSD = 'http://www.w3.org/2001/XMLSchema#';
 
@@ -608,11 +608,22 @@ const RDF_TYPE_PREDICATE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
 const RDF_PROPERTY_IRI = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#Property';
 
 /**
- * Entailment regimes the product scores honestly today, strongest first. The
- * remaining declared regimes (OWL Direct, OWL RDF-Based, RIF) have no engine
- * and stay reported as unsupported instead of being approximated.
+ * Entailment regimes the product scores. The rule-based regimes (RDFS, D,
+ * RDF) stay preferred for tests that declare them so existing readings remain
+ * comparable; tests that only declare OWL regimes run the OWL Direct
+ * tableau, which also serves the OWL RDF-Based tests over the supported
+ * fragment. RIF has no engine and stays reported as unsupported.
  */
-const SCORED_ENTAILMENT_REGIMES = ['RDFS', 'D', 'RDF'];
+const SCORED_ENTAILMENT_REGIMES = ['RDFS', 'D', 'RDF', 'OWL-Direct', 'OWL-RDF-Based'];
+
+function isOwlRegime(regime) {
+  return regime === 'owl-direct' || regime === 'owl-rdf-based';
+}
+
+function evaluateUnderRegime(queryText, triples, regime, sparqlOptions) {
+  if (isOwlRegime(regime)) return evaluateOwlDirectQuery(queryText, triples, { regime });
+  return evaluateSparql(queryText, triples, sparqlOptions);
+}
 
 function readEntailmentRegimes(block) {
   const match = /sd:entailmentRegime\s*(?:\(\s*([^)]*)\)|(ent:[A-Za-z-]+))/.exec(block);
@@ -691,6 +702,8 @@ function run(suiteDir) {
     rdf: { declared: 0, pass: 0, fail: 0 },
     rdfs: { declared: 0, pass: 0, fail: 0 },
     d: { declared: 0, pass: 0, fail: 0 },
+    'owl-direct': { declared: 0, pass: 0, fail: 0 },
+    'owl-rdf-based': { declared: 0, pass: 0, fail: 0 },
   };
   const recordPass = (regime) => {
     counts.queryEvaluation.pass += 1;
@@ -865,7 +878,7 @@ function run(suiteDir) {
         try {
           const dawg = parseDawgResults(expectedTriples);
           if (dawg !== null) {
-            const actual = evaluateSparql(queryText, triples, { maxPathSteps: 10000, namedGraphs, remote: serviceRemote });
+            const actual = evaluateUnderRegime(queryText, triples, entailmentRegime, { maxPathSteps: 10000, namedGraphs, remote: serviceRemote });
             if (dawg.boolean !== undefined) {
               if (actual.rows[0]?.boolean === dawg.boolean) recordPass(entailmentRegime);
               else {
@@ -881,7 +894,7 @@ function run(suiteDir) {
             }
             continue;
           }
-          const actual = evaluateSparql(queryText, triples, { maxPathSteps: 10000, namedGraphs, remote: serviceRemote });
+          const actual = evaluateUnderRegime(queryText, triples, entailmentRegime, { maxPathSteps: 10000, namedGraphs, remote: serviceRemote });
           const actualValues = actual.rows.map((row) => [row.subject ?? null, row.predicate ?? null, row.object ?? null]);
           const expectedValues = expectedTriples.map((triple) => [
             termToJson(triple.subject),
@@ -911,7 +924,7 @@ function run(suiteDir) {
             : resultExt === '.srj'
               ? parseJsonResults(expectedText)
               : parseTsvResults(expectedText);
-        const actual = evaluateSparql(queryText, triples, { maxPathSteps: 10000, namedGraphs, remote: serviceRemote });
+        const actual = evaluateUnderRegime(queryText, triples, entailmentRegime, { maxPathSteps: 10000, namedGraphs, remote: serviceRemote });
         if (expected.boolean !== undefined) {
           const actualBoolean = actual.rows[0]?.boolean;
           if (actualBoolean === expected.boolean) recordPass(entailmentRegime);

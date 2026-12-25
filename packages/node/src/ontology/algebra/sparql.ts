@@ -314,6 +314,148 @@ export function collectSparqlDatasetClauses(text: string): readonly DatasetClaus
   return parsed.query.dataset;
 }
 
+/** Slot in a flat rule-entailment triple pattern: variable or concrete term. */
+export type SparqlDlSlot =
+  | { readonly kind: 'var'; readonly name: string }
+  | { readonly kind: 'term'; readonly term: RdfTerm };
+
+/** Flat triple pattern handed to a rule-based entailment evaluator. */
+export interface SparqlDlPattern {
+  readonly subject: SparqlDlSlot;
+  readonly predicate: SparqlDlSlot;
+  readonly object: SparqlDlSlot;
+}
+
+/** Filter expression subset handed to a rule-based entailment evaluator. */
+export type SparqlDlFilter =
+  | {
+      readonly kind: 'compare';
+      readonly op: '=' | '!=';
+      readonly left: SparqlDlSlot;
+      readonly right: SparqlDlSlot;
+    }
+  | { readonly kind: 'and'; readonly left: SparqlDlFilter; readonly right: SparqlDlFilter }
+  | { readonly kind: 'or'; readonly left: SparqlDlFilter; readonly right: SparqlDlFilter }
+  | { readonly kind: 'not'; readonly expr: SparqlDlFilter }
+  | { readonly kind: 'bound'; readonly name: string };
+
+/** SELECT or ASK query reduced to the flat fragment used by entailment. */
+export interface SparqlDlQuery {
+  readonly kind: 'select' | 'ask';
+  readonly star: boolean;
+  readonly variables: readonly string[];
+  readonly patterns: readonly SparqlDlPattern[];
+  readonly filters: readonly SparqlDlFilter[];
+}
+
+function sparqlDlRefusal(feature: string, message: string): never {
+  throw new NovaError('E_SEMANTIC_UNSUPPORTED', message, { feature });
+}
+
+function sparqlDlTermSlot(term: { readonly kind: 'var'; readonly name: string } | { readonly kind: 'const'; readonly term: RdfTerm }): SparqlDlSlot {
+  if (term.kind === 'var') return { kind: 'var', name: term.name };
+  return { kind: 'term', term: term.term };
+}
+
+function sparqlDlFilter(expr: ValueExpr): SparqlDlFilter {
+  if (expr.kind === 'and') {
+    return { kind: 'and', left: sparqlDlFilter(expr.left), right: sparqlDlFilter(expr.right) };
+  }
+  if (expr.kind === 'or') {
+    return { kind: 'or', left: sparqlDlFilter(expr.left), right: sparqlDlFilter(expr.right) };
+  }
+  if (expr.kind === 'not') return { kind: 'not', expr: sparqlDlFilter(expr.expr) };
+  if (expr.kind === 'bound') return { kind: 'bound', name: expr.name };
+  if (
+    expr.kind === 'compare' &&
+    (expr.op === '=' || expr.op === '!=') &&
+    expr.left.kind === 'term' &&
+    expr.right.kind === 'term'
+  ) {
+    return {
+      kind: 'compare',
+      op: expr.op,
+      left: sparqlDlTermSlot(expr.left.term),
+      right: sparqlDlTermSlot(expr.right.term),
+    };
+  }
+  return sparqlDlRefusal('owl-direct-filter', 'filter expression is outside the rule-entailment fragment');
+}
+
+function sparqlDlPatternSlot(term: VarTerm | RdfTerm): SparqlDlSlot {
+  if (term.kind === 'var') return { kind: 'var', name: term.name };
+  return { kind: 'term', term };
+}
+
+/**
+ * Parse a SELECT or ASK query and expose its triple patterns and filters in
+ * the flat fragment accepted by rule-based entailment evaluators. Dataset
+ * clauses, solution modifiers, aggregates, property paths, BIND, VALUES,
+ * OPTIONAL, UNION, MINUS, GRAPH, SERVICE, subqueries and expression
+ * projections are refused with `E_SEMANTIC_UNSUPPORTED`.
+ */
+export function parseSparqlDlQuery(text: string): SparqlDlQuery {
+  const parsed = parseQuery(text).parsed;
+  let kind: 'select' | 'ask';
+  let star = false;
+  const variables: string[] = [];
+  let group: PatternGroup;
+  if (parsed.kind === 'ask') {
+    if (parsed.dataset.length > 0 || parsed.trailingValues !== null) {
+      sparqlDlRefusal('owl-direct-query', 'ASK datasets and trailing VALUES are outside the rule-entailment fragment');
+    }
+    kind = 'ask';
+    group = parsed.group;
+  } else if (parsed.kind === 'select') {
+    const query = parsed.query;
+    if (
+      query.dataset.length > 0 ||
+      query.groupBy.length > 0 ||
+      query.having.length > 0 ||
+      query.aggregate ||
+      query.distinct ||
+      query.orderBy.length > 0 ||
+      query.limit !== null ||
+      query.offset !== null ||
+      query.trailingValues !== null
+    ) {
+      sparqlDlRefusal('owl-direct-query', 'solution modifiers and datasets are outside the rule-entailment fragment');
+    }
+    kind = 'select';
+    group = query.group;
+    star = query.star;
+    if (!star) {
+      for (const item of query.projection) {
+        if (item.kind !== 'var') {
+          sparqlDlRefusal('owl-direct-projection', 'expression projections are outside the rule-entailment fragment');
+        }
+        variables.push(item.name);
+      }
+    }
+  } else {
+    sparqlDlRefusal('owl-direct-query', `query kind ${parsed.kind} is outside the rule-entailment fragment`);
+  }
+  const patterns: SparqlDlPattern[] = [];
+  const filters: SparqlDlFilter[] = [];
+  for (const element of group.elements) {
+    if (element.kind === 'triple') {
+      if (element.path.kind !== 'iri' && element.path.kind !== 'var') {
+        sparqlDlRefusal('owl-direct-path', 'complex property paths are outside the rule-entailment fragment');
+      }
+      patterns.push({
+        subject: sparqlDlPatternSlot(element.subject),
+        predicate: sparqlDlPatternSlot(element.path),
+        object: sparqlDlPatternSlot(element.object),
+      });
+    } else if (element.kind === 'filter') {
+      filters.push(sparqlDlFilter(element.expr));
+    } else {
+      sparqlDlRefusal('owl-direct-query', `group element ${element.kind} is outside the rule-entailment fragment`);
+    }
+  }
+  return { kind, star, variables, patterns, filters };
+}
+
 interface TemplateTriple {
   readonly subject: SubjectTerm;
   readonly predicate: PathIri | PathVar;

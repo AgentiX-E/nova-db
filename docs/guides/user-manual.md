@@ -230,7 +230,7 @@ Errors use `application/problem+json`:
 | `E_ONTOLOGY_UNKNOWN_IRI` | 404 | A grounding term or a traversal start class is not declared in the selected model or ontology document |
 | `E_ONTOLOGY_EPOCH_FENCED` | 409 | A projection request pinned an `epoch` that differs from the published closure epoch; retryable, `context.publishedClosureEpoch` is current |
 | `E_MAPPING_UNKNOWN_TERM` | 422 | A grounded term's bound table or column is absent from the current catalog |
-| `E_SEMANTIC_UNSUPPORTED` | 422 | Language, operator or vector intent outside the core profile (unsupported SQL/Cypher statements and predicates, non-cast extension function calls, `rdf:parseType="Literal"`, vector ordering combined with aggregate projection, or a job kind unavailable in the single-node core profile) |
+| `E_SEMANTIC_UNSUPPORTED` | 422 | Language, operator or vector intent outside the core profile (unsupported SQL/Cypher statements and predicates, non-cast extension function calls, `rdf:parseType="Literal"`, vector ordering combined with aggregate projection, a job kind unavailable in the single-node core profile, or SPARQL-DL/OWL entailment query constructs outside the flat `owl-direct` slice; `context.feature` names the refused feature) |
 | `SPARQL_PARSE_ERROR` | 422 | Malformed SPARQL text, term, escape, prefix or projection; `context` carries `expected` and `got` |
 | `SPARQL_PATH_BUDGET_EXCEEDED` | 422 | Property path exceeded `maxPathSteps`; `context` carries `budget` and `steps` |
 | `SERVICE_IRI_NOT_ALLOWED` | 422 | SPARQL `SERVICE` endpoint or remote `FROM`/`FROM NAMED` graph source (including a redirect target) is malformed or not in `federation.allow`, or a variable endpoint is left unresolved after the discovery bound; `context.allowKey` is the IRI and `context.iri` is set for per-solution variable endpoints |
@@ -251,7 +251,7 @@ Errors use `application/problem+json`:
 | `ONTOLOGY_INCONSISTENT` | 422 | Closure derived a node typed as two disjoint classes; `context.disjointPair` names the pair |
 | `ONTOLOGY_CLOSURE_BUDGET_EXCEEDED` | 422 | Saturation exceeded `maxIterations` or `maxFacts`; `context` carries `iterations`, `facts` and `budget` |
 | `ONTOLOGY_POISON_GRAPH` | 422 | Closure exceeded the distinct-node guard; `context` carries `seen` and `maxNodes` |
-| `OWL_DL_FULL_REASONING_UNSUPPORTED` | 422 | `profile: "owl2dl"` requested online tableau reasoning at query time |
+| `OWL_DL_FULL_REASONING_UNSUPPORTED` | 422 | assessment `profile: "owl2dl"` requested online DL reasoning (SPARQL query-time OWL entailment uses the `owl-direct`/`owl-rdf-based` regimes instead) |
 | `DL_CLASSIFICATION_PENDING` | 503 | `profile: "owl2dl-frozen"` has no completed classification job |
 | `E_AI_BAD_REQUEST` | 422 | Chat, embedding or provider registration body is malformed |
 | `E_AI_LLM_NOT_CONFIGURED` / `E_AI_EMBEDDING_NOT_CONFIGURED` | 503 | No provider is configured for the token or its credential reference resolved to nothing |
@@ -476,6 +476,33 @@ clauses draw from the same `federation.quotaPerMinute` window and `fetchLsn` seq
 query whose dataset includes a remote graph is marked `federated: true`, `verdict:
 "UNVERIFIED"` with one anchor per remote graph in `anchors[]` (before any `SERVICE` anchors)
 and `FEDERATED_INSTANT_BOUNDARY` in `boundary.uncovered`, even without a `SERVICE` clause.
+
+OWL 2 Direct entailment queries (D-N6ad) are evaluated by the exported
+`evaluateOwlDirectQuery` (and by the W3C conformance harness) when called with regime
+`owl-direct` or `owl-rdf-based`; the HTTP `/queries` and `/sparql` request bodies do not yet
+accept an entailment-regime selector and continue to use the default SPARQL evaluator. The
+accepted query slice is a flat SPARQL-DL `SELECT`/`ASK` pattern: `rdf:type`,
+`rdfs:subClassOf`, `rdfs:domain`, `rdfs:range`, `owl:sameAs` and role-assertion triple
+patterns, with `FILTER` limited to `=`, `!=`, `and`, `or`, `not` and `bound`; anonymous
+`[...]`/`(...)`/`_:` class expressions may appear in class positions and are compiled into
+concept expressions. The tableau handles intersection, union, complement (including
+negation of `owl:oneOf`/`owl:hasValue`), `owl:someValuesFrom`, `owl:allValuesFrom`,
+`owl:hasValue`, `owl:minCardinality`/`maxCardinality`/`qualifiedCardinality` with
+`owl:onClass`, `owl:oneOf`, `rdfs:subClassOf`/`owl:equivalentClass`/`owl:disjointWith`/
+`owl:complementOf`, `rdfs:domain`/`rdfs:range` as general concept inclusions,
+`owl:inverseOf`/`rdfs:subPropertyOf` role closures, `owl:sameAs` with the unique-name
+assumption (`owl:differentFrom` assertions do not merge nodes), functional and
+inverse-functional roles, and subset blocking. Nodes and steps are bounded by
+`OWL_DIRECT_MAX_NODES` (64) and `OWL_DIRECT_MAX_STEPS` (20000), and exhaustion answers `422
+ONTOLOGY_CLOSURE_BUDGET_EXCEEDED`. Constructs outside the slice (datasets, `DISTINCT`/
+`ORDER BY`/`LIMIT`, aggregates, expression projections, property paths, `OPTIONAL`/`UNION`/
+`MINUS`/`GRAPH`/`SERVICE`/subqueries, variable predicates and `VALUES`) answer `422
+E_SEMANTIC_UNSUPPORTED` with `context.feature` naming the refusal (`owl-direct-query`,
+`owl-direct-projection`, `owl-direct-path`, `owl-direct-filter`, `owl-direct-predicate`,
+`owl-direct-concept`, `owl-direct-list`). RIF entailment regimes remain unsupported and are
+reported by name in the conformance harness; the assessment `owl2dl`/`owl2dl-frozen`
+profiles remain refused separately. Live counts of the W3C entailment-regime manifests are in
+the evaluation protocol.
 
 `SERVICE` clauses push their left-hand join bindings to the remote endpoint (D-N6r,
 D-N6s, D-N6w). Before fetching, a deterministic seed pass evaluates the query with every `SERVICE`

@@ -4928,6 +4928,105 @@ document faces over committed ontology records, with an `ontology` startup block
   update-time remote graph `FROM`; the 30 OWL-Direct/OWL-RDF-Based/RIF query-evaluation cases
   remain unimplemented.
 
+## D-N6ad corrections (OWL 2 Direct entailment queries)
+
+- **Gap.** The SPARQL 1.1 conformance harness classified every query-evaluation case whose
+  manifest declared `OWL-Direct` or `OWL-RDF-Based` as unsupported by name (26 cases at the
+  D-N6ac readback), even though the product already had deterministic RDFS/OWL-RL/OWL-EL
+  closure for assessment. There was no query-time OWL entailment evaluator, and the
+  `owl2dl`/`owl2dl-frozen` assessment profiles stayed refused by name.
+- **Implementation.** `packages/node/src/ontology/reasoning/owl-direct.ts` exports
+  `evaluateOwlDirectQuery(text, triples, options)` with `OWL_ENTAILMENT_REGIMES`
+  (`owl-direct`, `owl-rdf-based`), `OWL_DIRECT_MAX_NODES = 64`, `OWL_DIRECT_MAX_STEPS =
+  20000`, `DEFAULT_OWL_DIRECT_LIMITS` and `OwlDirectQueryOptions`
+  (`regime`/`limits`). `packages/node/src/ontology/algebra/sparql.ts` exports
+  `parseSparqlDlQuery(text)`, which flattens a restricted, flat SPARQL-DL `SELECT`/`ASK`
+  pattern into `SparqlDlQuery {kind, star, variables, patterns, filters}`: only triple and
+  `filter` group elements are accepted, predicates must be IRIs or variables, `FILTER`
+  accepts `=`, `!=`, `and`, `or`, `not` and `bound`, and any dataset, modifier, aggregate,
+  expression projection, property path, non-flat group element or other expression is refused
+  with `E_SEMANTIC_UNSUPPORTED` and a named `feature`
+  (`owl-direct-query`/`owl-direct-projection`/`owl-direct-path`/`owl-direct-filter`).
+  `packages/node/src/ontology/index.ts` re-exports the module; it stays importable by the
+  node composition root without reaching the federation-only import boundary.
+  The evaluator builds a completion-graph tableau over the ABox and TBox: concept expressions
+  (`top`, `bottom`, named, complement, `and`, `or`, `some`, `all`, `min`, `max`, `oneOf`,
+  `notOneOf`) are normalized to NNF, GCI axioms are collected from `rdfs:subClassOf`,
+  `owl:equivalentClass`, `owl:disjointWith` and `owl:complementOf`, `rdfs:domain` and
+  `rdfs:range` entries are promoted to GCIs (`some r.TOP` implies the domain/range concept),
+  roles close over `owl:inverseOf` and `rdfs:subPropertyOf`, `owl:sameAs` uses union-find
+  representatives, functional and inverse-functional roles become `max 1 TOP` axioms,
+  `min`/`max`/qualified cardinality restrictions are checked against role targets, and subset
+  blocking stops expansion. Clashes include named-individual membership in `notOneOf` under
+  the unique-name assumption; `owl:differentFrom` is treated as already consistent with UNA
+  and never merges nodes. `nodeSatisfies` short-circuits on the concept key so an already
+  expanded `some`/`oneOf` witness is not regenerated on every tableau step. Query preparation
+  rebuilds anonymous class-expression graphs from hidden blank-node variables in class
+  positions, converts them through the same concept parser, and enumerates the remaining
+  class/individual/role variables; `ASK`/`SELECT` answers use the shared term serialization.
+  `scripts/verify-sparql-conformance.mjs` routes `owl-direct` and `owl-rdf-based` declarations
+  through `evaluateOwlDirectQuery` instead of the RDFS saturator and reports per-regime
+  `declared`/`pass`/`fail` counts for `owl-direct` and `owl-rdf-based`. The evaluator is exported
+  from the ontology index, but the HTTP `/queries` and `/sparql` request surfaces do not yet
+  accept an entailment-regime selector and continue to run `evaluateSparql`.
+- **Correctness.** `rdfs:domain` and `rdfs:range` now participate in instance entailment as
+  GCIs, so an individual typed only through a domain/range axiom is derived correctly (the
+  previous omission was a real semantic gap). Negation of `owl:oneOf`/`owl:hasValue` is
+  represented by `notOneOf` instead of being refused, so disjointness and complement queries
+  over nominals are decided rather than failing with an unsupported-feature error. Witness
+  reuse through the concept-key short-circuit fixes repeated `some` expansion that previously
+  exhausted the node/step budget on anonymous `oneOf` witnesses. The tableau is sound for
+  the supported fragment under the unique-name assumption and reports budget exhaustion as
+  `ONTOLOGY_CLOSURE_BUDGET_EXCEEDED` instead of returning an incomplete answer. The
+  assessment operation (`evaluateAssessment`) continues to refuse `owl2dl` and
+  `owl2dl-frozen` by name; this evaluator is the query-time regime path only. The harness
+  no longer pre-closes OWL regimes through the RDFS saturator.
+- **Tests and gate evidence.** `packages/node/test/owl-direct.test.ts` adds 21 tests:
+  `parseSparqlDlQuery flattens SELECT and ASK patterns plus supported filters`,
+  `parseSparqlDlQuery refuses datasets, modifiers, projections and paths`,
+  `parseSparqlDlQuery refuses unsupported group elements and filter expressions`,
+  `evaluateOwlDirectQuery validates regime and exposes default limits`,
+  `evaluateOwlDirectQuery answers type, subclass, domain and range patterns`,
+  `domain and range queries cover inverse properties and role assertions`,
+  `sameAs joins representatives and expands reflexive equality rows`,
+  `anonymous class expressions in queries cover constructors, restrictions and filters`,
+  `query class expressions refuse malformed shapes and unsupported filters`,
+  `data graphs cover declarations, complex TBox axioms and malformed expressions`,
+  `negation normal form covers complement wrappers for every constructor`,
+  `tableau features cover oneOf, disjointness, functionality and cardinality`,
+  `budget limits reject oversized completion graphs and runs`,
+  `type assertions with complex class expressions and sameAs collapse types`,
+  `literal and bnode malformed data surfaces named refusals`,
+  `multiple types, duplicate axioms and edge-order branches saturate correctly`,
+  `oneOf handling covers named, anonymous, nominal and empty-union branches`,
+  `double complement and notOneOf GCIs cover nominal negation paths`,
+  `role pairs dedupe, cache and const mismatches are covered`,
+  `self-joined variables and anonymous query edges cover closures and filters`, and
+  `empty oneOf, merged anonymous witnesses and duplicate role targets are covered`.
+  Local `pnpm run verify` exits 0: 1044 real tests (1043 pass, one `psql` skip, zero fail),
+  all 145 source files at or above 95 percent in all four dimensions (116 at 100 percent;
+  `ontology/reasoning/owl-direct.ts` 100/100/100/99.18, `ontology/algebra/sparql.ts`
+  98.84/98.84/100/97.22, `ontology/index.ts` 100/100/100/100), lint clean across 319 modules
+  and layout gate 11 packages with zero deviations. The W3C SPARQL gate now reads 68/68
+  positive syntax, 41/41 negative syntax, 327/327 query evaluation with zero mismatches and
+  4 named unsupported (all RIF), 42/42 positive update syntax, 21/21 negative update syntax,
+  94/94 update evaluation, and per-regime 36/36 `RDFS`, 3/3 `RDF`, 1/1 `D`, 26/26
+  `OWL-Direct` (`owl-rdf-based` declared 0).
+- **Honest remaining.** The four RIF cases stay unsupported because the test repository has no
+  `.rif` documents and the product has no RIF engine. The OWL evaluator covers the flat
+  SPARQL-DL query fragment and the tableau features above, not full OWL 2 DL query syntax
+  (datasets, modifiers, aggregation, expression projections, property paths and non-flat
+  groups stay refused by name), not full OWL 2 DL blocking/nominal richness, and it assumes
+  unique names (`owl:differentFrom` is not used to keep nodes apart in an open world). There
+  is no persistent precomputed OWL classification cache, no update-time OWL entailment
+  (`INSERT`/`DELETE` with entailment regimes), no OWL-RDF-Based-specific rule set beyond
+  routing those declarations through the same evaluator, and no HTTP query-request parameter
+  exposing the regime selector yet (the evaluator is currently reached through the package
+  export and the W3C conformance harness). Cases that also declare
+  `D`/`RDFS`/`RDF` are scored under those wider regimes by the harness's fixed regime
+  priority, so `owl-direct` reports 26 declared cases (18 declaring only `OWL-Direct` and 8
+  declaring both `OWL-Direct` and `OWL-RDF-Based`).
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
