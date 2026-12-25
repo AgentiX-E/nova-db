@@ -20,7 +20,17 @@ import {
 } from '../algebra/sparql-results.ts';
 import {
   FederationOutboundState,
+  compareGenerationTokens,
+  createGenerationToken,
+  normalizeInvalidationScope,
   normalizeServiceEndpoint,
+  parseInvalidationPayload,
+  readGenerationHighWater,
+  requestInvalidationBus,
+  writeGenerationHighWater,
+  type FederationInvalidationPublish,
+  type FederationInvalidationSync,
+  type InvalidationHttpResponse,
   type ServiceFederationCacheStats,
 } from './federation.ts';
 
@@ -186,6 +196,12 @@ export class RemoteGraphClient {
   readonly #config: ServiceFederationConfig;
   readonly #state: FederationOutboundState;
   readonly #graphCache = new Map<string, CachedGraphDocument>();
+  readonly #directory: string | null;
+  #busGeneration: string | null = null;
+  #seenGeneration: string | null = null;
+  readonly #scopedGenerations = new Map<string, string>();
+  #busSynced = false;
+  #lastInvalidationPollAt: number | null = null;
   #stats = { ttlHits: 0, revalidations: 0, fetches: 0, evictions: 0 };
 
   constructor(
@@ -194,11 +210,180 @@ export class RemoteGraphClient {
   ) {
     this.#config = config;
     this.#state = state;
+    this.#directory = config.cache.directory ?? null;
   }
 
   /** Snapshot of the remote graph cache counters and current entry count. */
   cacheStats(): ServiceFederationCacheStats {
     return { ...this.#stats, entries: this.#graphCache.size };
+  }
+
+  /** Drop every cached remote graph document without contacting the bus. */
+  invalidateCache(): void {
+    this.#graphCache.clear();
+  }
+
+  /**
+   * Invalidate cached remote graph documents locally and broadcast the fresh
+   * generation to the configured cross-volume invalidation bus. Optional
+   * `endpoints` scopes the invalidation to those endpoint IRIs; omitted or
+   * empty means a global invalidation. A bus failure still leaves the local
+   * cache cleared.
+   */
+  async invalidateCacheEverywhere(
+    endpoints?: readonly string[],
+  ): Promise<FederationInvalidationPublish> {
+    const scope = normalizeInvalidationScope(endpoints);
+    const token = createGenerationToken();
+    if (scope === null) {
+      this.#graphCache.clear();
+      this.#scopedGenerations.clear();
+    } else {
+      for (const endpointKey of scope) {
+        this.#scopedGenerations.set(endpointKey, token);
+        this.#dropGraphEndpoint(endpointKey);
+      }
+    }
+    const invalidation = this.#config.invalidation;
+    if (invalidation === undefined || invalidation.endpoint === null) {
+      return { generation: token, published: false };
+    }
+    let published = false;
+    try {
+      const endpoint = new URL(invalidation.endpoint);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), invalidation.timeoutMs);
+      try {
+        const payload =
+          scope === null ? { generation: token } : { generation: token, endpoints: scope };
+        const response = await requestInvalidationBus(
+          endpoint,
+          'POST',
+          JSON.stringify(payload),
+          invalidation.authToken,
+          controller.signal,
+        );
+        published = response.status >= 200 && response.status < 300;
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      published = false;
+    }
+    if (published) {
+      if (scope === null) {
+        this.#busGeneration = token;
+        this.#scopedGenerations.clear();
+      }
+      this.#seenGeneration = token;
+      this.#busSynced = true;
+      this.#lastInvalidationPollAt = Date.now();
+      writeGenerationHighWater(this.#directory, token);
+    }
+    return { generation: token, published };
+  }
+
+  /**
+   * Pull the shared invalidation generation from the cross-volume bus now,
+   * ignoring the poll interval. A changed generation clears the affected
+   * cached graph documents; generations older than the highest applied one are
+   * rejected (no rollback).
+   */
+  syncInvalidation(): Promise<FederationInvalidationSync> {
+    return this.#pullInvalidation(true);
+  }
+
+  #dropGraphEndpoint(endpointKey: string): void {
+    for (const key of [...this.#graphCache.keys()]) {
+      if (normalizeServiceEndpoint(key) === endpointKey) this.#graphCache.delete(key);
+    }
+  }
+
+  #generationFloor(): string | null {
+    const highWater = readGenerationHighWater(this.#directory);
+    const seen = this.#seenGeneration;
+    if (seen === null) return highWater;
+    if (highWater === null) return seen;
+    const order = compareGenerationTokens(highWater, seen);
+    return order !== null && order > 0 ? highWater : seen;
+  }
+
+  async #pullInvalidation(force: boolean): Promise<FederationInvalidationSync> {
+    const invalidation = this.#config.invalidation;
+    if (invalidation === undefined || invalidation.endpoint === null) {
+      return { generation: this.#seenGeneration ?? '', changed: false, synced: false };
+    }
+    const now = Date.now();
+    if (
+      !force &&
+      this.#lastInvalidationPollAt !== null &&
+      now - this.#lastInvalidationPollAt < invalidation.pollIntervalMs
+    ) {
+      return {
+        generation: this.#seenGeneration ?? '',
+        changed: false,
+        synced: this.#busSynced,
+      };
+    }
+    this.#lastInvalidationPollAt = now;
+    let endpoint: URL;
+    try {
+      endpoint = new URL(invalidation.endpoint);
+    } catch {
+      this.#busSynced = false;
+      return { generation: this.#seenGeneration ?? '', changed: false, synced: false };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), invalidation.timeoutMs);
+    let response: InvalidationHttpResponse;
+    try {
+      response = await requestInvalidationBus(
+        endpoint,
+        'GET',
+        null,
+        invalidation.authToken,
+        controller.signal,
+      );
+    } catch {
+      this.#busSynced = false;
+      return { generation: this.#seenGeneration ?? '', changed: false, synced: false };
+    } finally {
+      clearTimeout(timer);
+    }
+    const payload = response.status === 200 ? parseInvalidationPayload(response.body) : null;
+    if (payload === null) {
+      this.#busSynced = false;
+      return { generation: this.#seenGeneration ?? '', changed: false, synced: false };
+    }
+    const floor = this.#generationFloor();
+    if (floor !== null) {
+      const order = compareGenerationTokens(payload.generation, floor);
+      if (order !== null && order < 0) {
+        this.#seenGeneration = floor;
+        if (this.#busGeneration === null) this.#busGeneration = floor;
+        this.#busSynced = true;
+        return { generation: floor, changed: false, synced: true };
+      }
+    }
+    const previous = this.#seenGeneration;
+    const changed = previous !== null && previous !== payload.generation;
+    this.#seenGeneration = payload.generation;
+    this.#busSynced = true;
+    const clearAll = previous === null || (changed && payload.endpoints === null);
+    if (payload.endpoints === null) {
+      this.#busGeneration = payload.generation;
+      this.#scopedGenerations.clear();
+    } else {
+      for (const endpointKey of payload.endpoints) {
+        this.#scopedGenerations.set(endpointKey, payload.generation);
+      }
+    }
+    if (clearAll) this.#graphCache.clear();
+    else if (changed) {
+      for (const endpointKey of payload.endpoints!) this.#dropGraphEndpoint(endpointKey);
+    }
+    writeGenerationHighWater(this.#directory, payload.generation);
+    return { generation: payload.generation, changed, synced: true };
   }
 
   /** Whether an IRI passes the federation allowlist before any network I/O. */
@@ -226,6 +411,7 @@ export class RemoteGraphClient {
     const target = new URL(iri);
     target.hash = '';
     const cacheKey = target.toString();
+    if (this.#config.cache.enabled) await this.#pullInvalidation(false);
     const cached = this.#config.cache.enabled ? this.#graphCache.get(cacheKey) : undefined;
     const now = Date.now();
     if (

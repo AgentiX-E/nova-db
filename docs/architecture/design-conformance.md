@@ -6175,6 +6175,78 @@ document faces over committed ontology records, with an `ontology` startup block
 - **Tests and evidence.** `packages/node/test/service-cache-shared.test.ts` now has 12 real tests: the adaptive model checks p95-driven risk (low average with high p95 shrinks, high average with short p95 does not), the adaptive client steps from 8 to 5 to 2 rows, keeps 2 after one fast sample and recovers to 6 after 60 fast samples, and the multi-endpoint aggregate shrinks to 2; `costStats` also checks `endpointCost` normalization and `endpointRisk`; four new tests cover the real HTTP invalidation bus across two separate cache directories (GET/POST payloads, tokens, headers, `204` publish, local token file, memory clear, persisted `networkGeneration` rejection, local invalidation not publishing), polling throttle with explicit `syncInvalidation` and plain/malformed endpoint behavior, fail-open malformed/typed/500/oversized/503/unreachable buses, and rejection of bus-less shared entries once a bus generation is known. `packages/node/test/service-federation.test.ts` adds 1 real test (22 total) proving equal-cardinality clauses flip under `serviceRisk`, ties stay stable, non-finite risk falls back, and cardinality still orders smaller slices first. `packages/node/test/config.test.ts` (17 tests) extends defaults, custom/partial/null invalidation parsing and the closed-key/range validation matrix. `npm run verify` exits 0 with **1148** tests (1147 pass, one `psql` skip, zero fail), all 146 source files at or above 95 percent in every dimension (**118** at 100 percent; `ontology/federation/federation.ts` 99.45/99.45/100/96.87, `ontology/algebra/sparql.ts` 98.91/98.91/100/97.35, `node/src/config.ts` and `service/federation.ts` 100/100/100/100, `store/query.ts` 98.76/98.76/97.67/99.48), lint clean across 335 modules and layout gate 11 packages with zero deviations. `npm run verify:sparql` readback is unchanged: 68/68, 41/41, 327/327 (4 RIF unsupported), 42/42, 21/21, 94/94, with `rdf` 3/3, `rdfs` 36/36, `d` 1/1, `owl-direct` 18/18 and `owl-rdf-based` 8/8.
 - **Honest remaining.** The bus is pull-before-cached-fetch (throttled by `pollIntervalMs`) plus explicit broadcast; there is no background polling, peer push or subscription, no generation ordering beyond opaque equality (a stale bus rollback is not detected), no per-endpoint invalidation scope, no authentication beyond an optional static bearer token, and the local `.generation` write and bus `POST` are not atomic with each other. Endpoint cost windows and percentiles remain process-local and are not persisted or shared; p95 recovery follows window turnover rather than reset; `serviceRisk` affects only constant-endpoint clauses in query-time join ordering (variable-endpoint and update-time SERVICE evaluation keep source order). Cross-volume invalidation for `RemoteGraphClient` (remote `FROM`/`USING` graph cache) is not wired to the bus, and RIF, the remaining D-O3 coverage packages and Workbench/AI endpoint ablations stay as recorded above.
 
+## D-N6ba corrections (scoped invalidation, ordered generations and RemoteGraphClient bus)
+
+- **Gap.** D-N6az recorded "no generation ordering beyond opaque equality (a stale bus rollback is not
+  detected), no per-endpoint invalidation scope, ... cross-volume invalidation for `RemoteGraphClient`
+  (remote `FROM`/`USING` graph cache) is not wired to the bus" as its honest remaining. A rolled-back
+  bus could re-apply an old generation and serve slices produced under it; every generation change
+  cleared every endpoint cache even when only one endpoint changed; remote graph caches never saw the
+  bus at all.
+- **Implementation.** `packages/node/src/ontology/federation/federation.ts` adds
+  `createGenerationToken` (token `novadb-gen:<14-digit epoch ms>:<16 hex nonce>`),
+  `compareGenerationTokens` (timestamp comparison, `null` for opaque tokens),
+  `parseInvalidationPayload` (optional `endpoints` array normalized to allowlist keys; malformed
+  entries reject the payload), `normalizeInvalidationScope` (absent/empty means global, invalid entries
+  dropped, duplicates removed), and the shared-directory high-water helpers
+  (`SERVICE_CACHE_HIGH_WATER_FILE = '.high-water'`, `readGenerationHighWater`,
+  `writeGenerationHighWater`, atomic temp-file write, ignores opaque tokens and filesystem errors).
+  `ServiceFederationClient` keeps `#seenGeneration` plus a per-endpoint `#scopedGenerations` map
+  layered over `#busGeneration`; `#effectiveGeneration(endpointKey)` is used for both
+  `#writePersisted` (`networkGeneration`) and `#readPersisted` validation. A scoped generation sets
+  per-endpoint generations and drops only matching cached slices; a global generation clears every
+  slice and the scoped map. Rollback detection compares the incoming token with the maximum of the
+  in-memory seen generation and the high-water mark and ignores strictly older generations
+  (`changed: false`, `synced: true`, returned generation is the kept floor). `invalidateCacheEverywhere(endpoints?)`
+  clears and publishes a scoped payload (`{generation, endpoints}`) or a global `{generation}` payload
+  when `endpoints` is omitted/empty. `packages/node/src/ontology/federation/remote-graph.ts` gives
+  `RemoteGraphClient` the same bus state (seen generation, global/scoped generations, throttle, shared
+  high-water directory) and pulls before cached graph lookups; global generations clear the graph
+  cache, scoped ones clear only matching endpoints; it adds `syncInvalidation()`,
+  `invalidateCacheEverywhere(endpoints?)` and local `invalidateCache()`.
+- **Semantics.** One generation token denotes one invalidation event: tokens are compared by embedded
+  epoch milliseconds, ties (same millisecond) are treated as concurrent and accepted, and opaque tokens
+  retain equality-only semantics. A scoped invalidation never broadens the effective generation of
+  unaffected endpoints, so persisted entries for them remain valid across processes sharing the same
+  directory and across restarts. The high-water mark is conservative on restart: a scoped token newer
+  than the in-memory state raises the floor, which can only invalidate more entries (never serve stale
+  ones), and local scoped invalidation writes no `.generation` token because the shared directory file
+  is global by design. Both clients fail open on unreachable, malformed, invalid-scoped or non-200 bus
+  replies; `invalidateCache()` stays local and never contacts the bus.
+- **Tests and evidence.** `packages/node/test/service-cache-shared.test.ts` now has 14 real tests:
+  `scoped invalidation clears only listed endpoints while unaffected persisted slices stay valid`
+  drives two endpoints, two directories and a real HTTP bus through scoped publication (duplicates,
+  query suffixes and an invalid entry normalize to one endpoint), verifies the unaffected endpoint
+  stays a TTL hit, the scoped entry is refetched and rewritten with the scoped `networkGeneration`,
+  an independent reader applies the scope (`entries` 2 to 1, unaffected TTL hit), a restarted reader
+  accepts the scoped persisted entry and an unaffected persisted entry, and a later global publish
+  clears both. `rolled back bus generations are ignored using token order and the shared high-water
+  mark` checks a newer token clears, an older token is ignored with entries preserved and TTL hits,
+  a restarted client sharing the directory rejects the rollback from the high-water mark and reuses
+  the persisted slice, and an opaque external generation is still accepted. `packages/node/test/remote-graph.test.ts`
+  now has 9 real tests: `RemoteGraphClient follows the invalidation bus with scoped clears and rollback
+  rejection` covers TTL hits, a scoped bus generation clearing only the listed remote graph, rollback
+  rejection, another client's broadcast (global publish payload), high-water rejection after restart,
+  scoped rollback rejection on the restarted client and a newer global generation clearing everything;
+  `RemoteGraphClient invalidation publishes scoped tokens and fails open without breaking dereferencing`
+  covers local clear, no-bus and invalid-endpoint configurations, scoped/global publish payloads with
+  normalization, 500/malformed/typed-endpoints bus failures staying fail-open, disabled cache skipping
+  the bus, poll throttling and forced sync. `npm run verify` exits 0 with **1152** tests (1151 pass,
+  one `psql` skip, zero fail), all 146 source files at or above 95 percent in every dimension (**118**
+  at 100 percent; `ontology/federation/federation.ts` 99.37/99.37/100/96.16,
+  `ontology/federation/remote-graph.ts` 99.38/99.38/100/96.79), lint clean across 335 modules and
+  layout gate 11 packages with zero deviations. `npm run verify:sparql` readback is unchanged: 68/68,
+  41/41, 327/327 (4 RIF unsupported), 42/42, 21/21, 94/94, with `rdf` 3/3, `rdfs` 36/36, `d` 1/1,
+  `owl-direct` 18/18 and `owl-rdf-based` 8/8.
+- **Honest remaining.** Invalidation is still poll-before-use plus explicit broadcast (no background
+  subscription/SSE, no peer push, no retry queue), generations carry millisecond timestamps only
+  (same-millisecond concurrent tokens are unordered and accepted), the high-water mark is a single
+  global floor (a scoped token persists only as a floor, so restart adds conservative invalidation),
+  authentication is a static bearer token, and the `.generation` write and bus `POST` are not atomic.
+  Remote graph caches are process-local (no shared directory persistence) and scoped invalidation of a
+  shared directory without a bus cannot reach other processes. RIF, the remaining D-O3 coverage
+  packages, Workbench/AI endpoint ablations and the 3.2.0 rollout orchestrator stay as recorded above.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

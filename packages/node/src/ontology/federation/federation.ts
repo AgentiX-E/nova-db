@@ -36,8 +36,122 @@ export const SERVICE_FEDERATION_HEADER = 'x-novadb-federation';
 export const SERVICE_CACHE_LOCK_FILE = '.lock';
 /** File carrying the shared cache invalidation generation token. */
 export const SERVICE_CACHE_GENERATION_FILE = '.generation';
+/**
+ * File carrying the highest sortable invalidation generation ever applied in a
+ * shared cache directory, so a restarted client rejects bus rollbacks.
+ */
+export const SERVICE_CACHE_HIGH_WATER_FILE = '.high-water';
+/** Prefix of locally minted, timestamp-ordered invalidation generations. */
+const GENERATION_TOKEN_PREFIX = 'novadb-gen:';
+/** `novadb-gen:<14-digit epoch ms>:<16 hex nonce>` */
+const GENERATION_TOKEN_PATTERN = /^novadb-gen:(\d{14}):[0-9a-f]{16}$/;
 /** Age after which a leftover shared cache lock is considered stale. */
 export const SERVICE_CACHE_LOCK_STALE_MS = 30_000;
+
+/**
+ * Mint a locally ordered invalidation generation token. The embedded epoch
+ * millisecond prefix lets peers detect and ignore older, rolled-back tokens.
+ */
+export function createGenerationToken(now = Date.now()): string {
+  return `${GENERATION_TOKEN_PREFIX}${String(now).padStart(14, '0')}:${randomBytes(8).toString('hex')}`;
+}
+
+/**
+ * Compare the embedded timestamps of two minted generation tokens. Returns
+ * `-1`, `0` or `1`, or `null` when either token is opaque (external bus tokens
+ * are compared by equality only).
+ */
+export function compareGenerationTokens(left: string, right: string): number | null {
+  const leftMatch = GENERATION_TOKEN_PATTERN.exec(left);
+  const rightMatch = GENERATION_TOKEN_PATTERN.exec(right);
+  if (leftMatch === null || rightMatch === null) return null;
+  const leftMs = Number(leftMatch[1]);
+  const rightMs = Number(rightMatch[1]);
+  if (leftMs < rightMs) return -1;
+  if (leftMs > rightMs) return 1;
+  return 0;
+}
+
+/**
+ * Normalize an optional invalidation endpoint scope. An absent or empty scope
+ * means a global invalidation (`null`); otherwise every entry is normalized to
+ * its allowlist key, invalid entries are dropped and duplicates removed. A
+ * non-empty input with no valid entries yields an empty scope, which matches
+ * nothing.
+ */
+export function normalizeInvalidationScope(
+  endpoints?: readonly string[],
+): readonly string[] | null {
+  if (endpoints === undefined || endpoints.length === 0) return null;
+  const keys: string[] = [];
+  for (const entry of endpoints) {
+    const key = normalizeServiceEndpoint(entry);
+    if (key !== null && !keys.includes(key)) keys.push(key);
+  }
+  return keys;
+}
+
+/**
+ * Parse a bus payload `{generation, endpoints?}`. Returns null for malformed
+ * payloads; `endpoints` is null for a global invalidation or the normalized
+ * endpoint scope when present.
+ */
+export function parseInvalidationPayload(
+  body: string,
+): { readonly generation: string; readonly endpoints: readonly string[] | null } | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body) as unknown;
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed) || typeof parsed.generation !== 'string') return null;
+  if (parsed.endpoints === undefined) return { generation: parsed.generation, endpoints: null };
+  if (!Array.isArray(parsed.endpoints)) return null;
+  const endpoints: string[] = [];
+  for (const entry of parsed.endpoints) {
+    if (typeof entry !== 'string') return null;
+    const key = normalizeServiceEndpoint(entry);
+    if (key === null) return null;
+    if (!endpoints.includes(key)) endpoints.push(key);
+  }
+  return { generation: parsed.generation, endpoints };
+}
+
+/** Read the persisted high-water generation token from a shared cache directory. */
+export function readGenerationHighWater(directory: string | null): string | null {
+  if (directory === null) return null;
+  try {
+    const raw = readFileSync(join(directory, SERVICE_CACHE_HIGH_WATER_FILE), 'utf8').trim();
+    return raw.length === 0 ? null : raw;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Persist a generation token as the directory high-water mark when it is newer
+ * than the stored token. Opaque tokens never advance the mark; filesystem
+ * errors are ignored because invalidation is best effort.
+ */
+export function writeGenerationHighWater(directory: string | null, token: string): void {
+  if (directory === null) return;
+  if (!GENERATION_TOKEN_PATTERN.test(token)) return;
+  const current = readGenerationHighWater(directory);
+  if (current !== null) {
+    const order = compareGenerationTokens(token, current);
+    if (order !== null && order <= 0) return;
+  }
+  try {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const file = join(directory, SERVICE_CACHE_HIGH_WATER_FILE);
+    const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+    writeFileSync(tmp, token, { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmp, file);
+  } catch {
+    // High-water persistence is best effort.
+  }
+}
 
 /** Denial returned when a global or per-endpoint federation quota window is full. */
 export interface FederationQuotaDenial {
@@ -218,7 +332,8 @@ export interface FederationInvalidationPublish {
   readonly published: boolean;
 }
 
-interface InvalidationHttpResponse {
+/** Raw status and body of an invalidation bus call. */
+export interface InvalidationHttpResponse {
   readonly status: number;
   readonly body: string;
 }
@@ -226,7 +341,8 @@ interface InvalidationHttpResponse {
 /** Upper bound on the JSON acknowledgement read from the invalidation bus. */
 const INVALIDATION_MAX_BODY_BYTES = 64 * 1024;
 
-function requestInvalidationBus(
+/** Issue one authenticated JSON request to the cross-volume invalidation bus. */
+export function requestInvalidationBus(
   endpoint: URL,
   method: 'GET' | 'POST',
   payload: string | null,
@@ -265,17 +381,6 @@ function requestInvalidationBus(
     if (payload === null) request.end();
     else request.end(payload);
   });
-}
-
-function parseInvalidationGeneration(body: string): string | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(body) as unknown;
-  } catch {
-    return null;
-  }
-  if (!isPlainObject(parsed) || typeof parsed.generation !== 'string') return null;
-  return parsed.generation;
 }
 
 function emptyCostStats(): ServiceFederationCostStats {
@@ -454,6 +559,8 @@ export class ServiceFederationClient {
   #generation = '';
   #generationLoaded = false;
   #busGeneration: string | null = null;
+  #seenGeneration: string | null = null;
+  readonly #scopedGenerations = new Map<string, string>();
   #busSynced = false;
   #lastInvalidationPollAt: number | null = null;
   #stats = { ttlHits: 0, revalidations: 0, fetches: 0, evictions: 0 };
@@ -532,17 +639,23 @@ export class ServiceFederationClient {
    * `invalidateCacheEverywhere()` to also publish the generation.
    */
   invalidateCache(): void {
-    this.#clearLocal(this.#newGenerationToken());
+    this.#clearLocal(createGenerationToken());
   }
 
   /**
    * Invalidate locally and broadcast the fresh generation to the configured
    * cross-volume invalidation bus. Returns the token and whether the bus
-   * accepted it; a bus failure still leaves the local cache cleared.
+   * accepted it; a bus failure still leaves the local cache cleared. Optional
+   * `endpoints` scopes the invalidation to those endpoint IRIs (normalized to
+   * allowlist keys); omitted or empty means a global invalidation.
    */
-  async invalidateCacheEverywhere(): Promise<FederationInvalidationPublish> {
-    const token = this.#newGenerationToken();
-    this.#clearLocal(token);
+  async invalidateCacheEverywhere(
+    endpoints?: readonly string[],
+  ): Promise<FederationInvalidationPublish> {
+    const scope = normalizeInvalidationScope(endpoints);
+    const token = createGenerationToken();
+    if (scope === null) this.#clearLocal(token);
+    else this.#clearScopedLocal(token, scope);
     const invalidation = this.#config.invalidation;
     if (invalidation === undefined || invalidation.endpoint === null) {
       return { generation: token, published: false };
@@ -553,10 +666,12 @@ export class ServiceFederationClient {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), invalidation.timeoutMs);
       try {
+        const payload =
+          scope === null ? { generation: token } : { generation: token, endpoints: scope };
         const response = await requestInvalidationBus(
           endpoint,
           'POST',
-          JSON.stringify({ generation: token }),
+          JSON.stringify(payload),
           invalidation.authToken,
           controller.signal,
         );
@@ -568,28 +683,32 @@ export class ServiceFederationClient {
       published = false;
     }
     if (published) {
-      this.#busGeneration = token;
+      if (scope === null) {
+        this.#busGeneration = token;
+        this.#scopedGenerations.clear();
+      }
+      this.#seenGeneration = token;
       this.#busSynced = true;
       this.#lastInvalidationPollAt = Date.now();
+      writeGenerationHighWater(this.#directory, token);
     }
     return { generation: token, published };
   }
 
   /**
    * Pull the shared invalidation generation from the cross-volume bus now,
-   * ignoring the poll interval. A changed generation clears the in-memory
-   * cache and makes persisted slices from the older bus generation ignored.
+   * ignoring the poll interval. A changed generation clears the affected
+   * in-memory cache entries and makes persisted slices from the older bus
+   * generation ignored; a scoped generation only affects its listed endpoints.
+   * Generations older than the highest applied one are rejected (no rollback).
    */
   syncInvalidation(): Promise<FederationInvalidationSync> {
     return this.#pullInvalidation(true);
   }
 
-  #newGenerationToken(): string {
-    return `${Date.now().toString(36)}-${randomBytes(8).toString('hex')}`;
-  }
-
   #clearLocal(token: string): void {
     this.#cache.clear();
+    this.#scopedGenerations.clear();
     if (this.#directory === null) return;
     try {
       mkdirSync(this.#directory, { recursive: true, mode: 0o700 });
@@ -603,10 +722,47 @@ export class ServiceFederationClient {
     }
   }
 
+  #clearScopedLocal(token: string, scope: readonly string[]): void {
+    for (const endpointKey of scope) {
+      this.#scopedGenerations.set(endpointKey, token);
+      this.#dropEndpoint(endpointKey);
+    }
+  }
+
+  #dropEndpoint(endpointKey: string): void {
+    const prefix = `${endpointKey}\u0000`;
+    for (const key of [...this.#cache.keys()]) {
+      if (key.startsWith(prefix)) this.#cache.delete(key);
+    }
+  }
+
+  #effectiveGeneration(endpointKey: string): string | null {
+    return this.#scopedGenerations.get(endpointKey) ?? this.#busGeneration;
+  }
+
+  #generationFloor(): string | null {
+    const highWater = readGenerationHighWater(this.#directory);
+    const seen = this.#seenGeneration;
+    if (seen === null) return highWater;
+    if (highWater === null) return seen;
+    const order = compareGenerationTokens(highWater, seen);
+    return order !== null && order > 0 ? highWater : seen;
+  }
+
+  #rejectRollback(generation: string): string | null {
+    const floor = this.#generationFloor();
+    if (floor === null) return null;
+    const order = compareGenerationTokens(generation, floor);
+    if (order === null || order >= 0) return null;
+    this.#seenGeneration = floor;
+    if (this.#busGeneration === null) this.#busGeneration = floor;
+    return floor;
+  }
+
   async #pullInvalidation(force: boolean): Promise<FederationInvalidationSync> {
     const invalidation = this.#config.invalidation;
     if (invalidation === undefined || invalidation.endpoint === null) {
-      return { generation: this.#busGeneration ?? '', changed: false, synced: false };
+      return { generation: this.#seenGeneration ?? '', changed: false, synced: false };
     }
     const now = Date.now();
     if (
@@ -615,7 +771,7 @@ export class ServiceFederationClient {
       now - this.#lastInvalidationPollAt < invalidation.pollIntervalMs
     ) {
       return {
-        generation: this.#busGeneration ?? '',
+        generation: this.#seenGeneration ?? '',
         changed: false,
         synced: this.#busSynced,
       };
@@ -626,7 +782,7 @@ export class ServiceFederationClient {
       endpoint = new URL(invalidation.endpoint);
     } catch {
       this.#busSynced = false;
-      return { generation: this.#busGeneration ?? '', changed: false, synced: false };
+      return { generation: this.#seenGeneration ?? '', changed: false, synced: false };
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), invalidation.timeoutMs);
@@ -641,21 +797,39 @@ export class ServiceFederationClient {
       );
     } catch {
       this.#busSynced = false;
-      return { generation: this.#busGeneration ?? '', changed: false, synced: false };
+      return { generation: this.#seenGeneration ?? '', changed: false, synced: false };
     } finally {
       clearTimeout(timer);
     }
-    const generation = response.status === 200 ? parseInvalidationGeneration(response.body) : null;
-    if (generation === null) {
+    const payload = response.status === 200 ? parseInvalidationPayload(response.body) : null;
+    if (payload === null) {
       this.#busSynced = false;
-      return { generation: this.#busGeneration ?? '', changed: false, synced: false };
+      return { generation: this.#seenGeneration ?? '', changed: false, synced: false };
     }
-    const previous = this.#busGeneration;
-    const changed = previous !== null && previous !== generation;
-    this.#busGeneration = generation;
+    const floor = this.#rejectRollback(payload.generation);
+    if (floor !== null) {
+      this.#busSynced = true;
+      return { generation: floor, changed: false, synced: true };
+    }
+    const previous = this.#seenGeneration;
+    const changed = previous !== null && previous !== payload.generation;
+    this.#seenGeneration = payload.generation;
     this.#busSynced = true;
-    if (changed || (previous === null && this.#cache.size > 0)) this.#cache.clear();
-    return { generation, changed, synced: true };
+    const clearAll = previous === null || (changed && payload.endpoints === null);
+    if (payload.endpoints === null) {
+      this.#busGeneration = payload.generation;
+      this.#scopedGenerations.clear();
+    } else {
+      for (const endpointKey of payload.endpoints) {
+        this.#scopedGenerations.set(endpointKey, payload.generation);
+      }
+    }
+    if (clearAll) this.#cache.clear();
+    else if (changed) {
+      for (const endpointKey of payload.endpoints!) this.#dropEndpoint(endpointKey);
+    }
+    writeGenerationHighWater(this.#directory, payload.generation);
+    return { generation: payload.generation, changed, synced: true };
   }
 
   #syncGeneration(): void {
@@ -752,11 +926,12 @@ export class ServiceFederationClient {
     } catch {
       return undefined;
     }
+    const effectiveGeneration = this.#effectiveGeneration(endpointKey);
     if (
       !isPlainObject(parsed) ||
       parsed.cacheKey !== cacheKey ||
       parsed.generation !== this.#generation ||
-      (this.#busGeneration !== null && parsed.networkGeneration !== this.#busGeneration) ||
+      (effectiveGeneration !== null && parsed.networkGeneration !== effectiveGeneration) ||
       typeof parsed.etag !== 'string' ||
       typeof parsed.body !== 'string' ||
       typeof parsed.storedAt !== 'number' ||
@@ -814,13 +989,14 @@ export class ServiceFederationClient {
     return { slice, etag: parsed.etag, storedAt: parsed.storedAt, body: parsed.body };
   }
 
-  #writePersisted(cacheKey: string, entry: CachedServiceSlice): void {
+  #writePersisted(cacheKey: string, endpointKey: string, entry: CachedServiceSlice): void {
     if (this.#directory === null) return;
     const file = this.#cacheFile(cacheKey);
+    const effectiveGeneration = this.#effectiveGeneration(endpointKey);
     const payload = JSON.stringify({
       cacheKey,
       generation: this.#generation,
-      ...(this.#busGeneration === null ? {} : { networkGeneration: this.#busGeneration }),
+      ...(effectiveGeneration === null ? {} : { networkGeneration: effectiveGeneration }),
       etag: entry.etag,
       storedAt: entry.storedAt,
       body: entry.body,
@@ -893,11 +1069,11 @@ export class ServiceFederationClient {
     return persisted;
   }
 
-  #store(cacheKey: string, entry: CachedServiceSlice): void {
+  #store(cacheKey: string, endpointKey: string, entry: CachedServiceSlice): void {
     if (!this.#config.cache.enabled) return;
     this.#syncGeneration();
     this.#remember(cacheKey, entry);
-    this.#writePersisted(cacheKey, entry);
+    this.#writePersisted(cacheKey, endpointKey, entry);
   }
 
   async #fetchOne(
@@ -996,7 +1172,7 @@ export class ServiceFederationClient {
         this.#stats.revalidations += 1;
         observedRows = cached.slice.bindings.length;
         observedFailed = false;
-        this.#store(cacheKey, {
+        this.#store(cacheKey, endpointKey, {
           slice,
           etag: cached.etag,
           storedAt: Date.now(),
@@ -1071,7 +1247,7 @@ export class ServiceFederationClient {
       };
       observedRows = bindings.length;
       observedFailed = false;
-      this.#store(cacheKey, {
+      this.#store(cacheKey, endpointKey, {
         slice,
         etag: response.etag,
         storedAt: Date.now(),

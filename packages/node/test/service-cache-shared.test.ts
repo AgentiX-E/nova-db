@@ -11,6 +11,7 @@ import {
   ServiceFederationClient,
   adaptivePushdownLimits,
   collectSparqlServices,
+  createGenerationToken,
   normalizeServiceEndpoint,
   type SparqlServiceRequest,
 } from '../src/ontology/index.ts';
@@ -1020,6 +1021,181 @@ test('shared slice entries written without a bus are rejected once a bus generat
     assert.ok((await next.fetchAll([request], testWatermark())).get(request.key)!.ok);
     assert.equal(remote.requests.length, 2);
     assert.equal(next.cacheStats().ttlHits, 1);
+  } finally {
+    await bus.close();
+    await remote.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('scoped invalidation clears only listed endpoints while unaffected persisted slices stay valid', async () => {
+  const dirA = mkdtempSync(join(tmpdir(), 'novadb-scope-a-'));
+  const dirB = mkdtempSync(join(tmpdir(), 'novadb-scope-b-'));
+  let busState: { generation: string; endpoints?: string[] } = { generation: '' };
+  const posted: { generation?: unknown; endpoints?: unknown }[] = [];
+  const bus = await startRemote((request) => {
+    if (request.method === 'GET') return { status: 200, body: JSON.stringify(busState) };
+    if (request.method !== 'POST') return { status: 405, body: '' };
+    const parsed = JSON.parse(request.body) as { generation: string; endpoints?: string[] };
+    posted.push(parsed);
+    busState =
+      parsed.endpoints === undefined
+        ? { generation: parsed.generation }
+        : { generation: parsed.generation, endpoints: parsed.endpoints };
+    return { status: 204, body: '' };
+  });
+  const remoteA = await startRemote(() => ({ etag: '"scope-a"', body: REMOTE_BODY }));
+  const remoteB = await startRemote(() => ({ etag: '"scope-b"', body: REMOTE_BODY }));
+  const endpointA = `${remoteA.url}/sparql`;
+  const endpointB = `${remoteB.url}/sparql`;
+  const invalidation = {
+    endpoint: `${bus.url}/invalidate`,
+    authToken: null,
+    pollIntervalMs: 0,
+    timeoutMs: 500,
+  };
+  const cacheA = { enabled: true, maxEntries: 8, ttlMs: 60_000, directory: dirA };
+  const cacheB = { enabled: true, maxEntries: 8, ttlMs: 60_000, directory: dirB };
+  const requestA = serviceRequest(endpointA, 'scoped-a');
+  const requestB = serviceRequest(endpointB, 'scoped-b');
+  try {
+    const writer = new ServiceFederationClient(
+      clientConfig(endpointA, { allow: [endpointA, endpointB], cache: cacheA, invalidation }),
+    );
+    const reader = new ServiceFederationClient(
+      clientConfig(endpointA, { allow: [endpointA, endpointB], cache: cacheB, invalidation }),
+    );
+    for (const client of [writer, reader]) {
+      assert.ok((await client.fetchAll([requestA], testWatermark())).get(requestA.key)!.ok);
+      assert.ok((await client.fetchAll([requestB], testWatermark())).get(requestB.key)!.ok);
+    }
+    assert.equal(remoteA.requests.length, 2);
+    assert.equal(remoteB.requests.length, 2);
+
+    const scoped = await writer.invalidateCacheEverywhere([
+      endpointA,
+      endpointA,
+      `${endpointA}?ignored=1`,
+      'not a url',
+    ]);
+    assert.equal(scoped.published, true);
+    assert.deepEqual(posted[0], { generation: scoped.generation, endpoints: [endpointA] });
+    assert.deepEqual(writer.cacheStats(), {
+      ttlHits: 0,
+      revalidations: 0,
+      fetches: 2,
+      evictions: 0,
+      entries: 1,
+    });
+    assert.ok((await writer.fetchAll([requestB], testWatermark())).get(requestB.key)!.ok);
+    assert.equal(remoteB.requests.length, 2);
+    assert.ok((await writer.fetchAll([requestA], testWatermark())).get(requestA.key)!.ok);
+    assert.equal(remoteA.requests.length, 3);
+    const rewrittenA = asRecord(
+      JSON.parse(readFileSync(join(dirA, cacheFileName(endpointA, requestA)), 'utf8')),
+    );
+    assert.equal(rewrittenA.networkGeneration, scoped.generation);
+
+    const synced = await reader.syncInvalidation();
+    assert.deepEqual(synced, {
+      generation: scoped.generation,
+      changed: true,
+      synced: true,
+    });
+    assert.deepEqual(reader.cacheStats(), {
+      ttlHits: 0,
+      revalidations: 0,
+      fetches: 2,
+      evictions: 0,
+      entries: 1,
+    });
+    assert.ok((await reader.fetchAll([requestB], testWatermark())).get(requestB.key)!.ok);
+    assert.equal(remoteB.requests.length, 2);
+    assert.ok((await reader.fetchAll([requestA], testWatermark())).get(requestA.key)!.ok);
+    assert.equal(remoteA.requests.length, 4);
+
+    const restarted = new ServiceFederationClient(
+      clientConfig(endpointA, { allow: [endpointA, endpointB], cache: cacheB, invalidation }),
+    );
+    assert.ok((await restarted.fetchAll([requestA], testWatermark())).get(requestA.key)!.ok);
+    assert.equal(remoteA.requests.length, 4);
+    assert.equal(restarted.cacheStats().ttlHits, 1);
+    assert.ok((await restarted.fetchAll([requestB], testWatermark())).get(requestB.key)!.ok);
+    assert.equal(remoteB.requests.length, 2);
+
+    const global = await writer.invalidateCacheEverywhere();
+    assert.equal(global.published, true);
+    assert.deepEqual(posted[1], { generation: global.generation });
+    assert.equal(writer.cacheStats().entries, 0);
+    const afterGlobal = await reader.syncInvalidation();
+    assert.deepEqual(afterGlobal, { generation: global.generation, changed: true, synced: true });
+    assert.equal(reader.cacheStats().entries, 0);
+    assert.ok((await reader.fetchAll([requestA], testWatermark())).get(requestA.key)!.ok);
+    assert.equal(remoteA.requests.length, 5);
+  } finally {
+    await bus.close();
+    await remoteA.close();
+    await remoteB.close();
+    rmSync(dirA, { recursive: true, force: true });
+    rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('rolled back bus generations are ignored using token order and the shared high-water mark', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-rollback-'));
+  const remote = await startRemote(() => ({ etag: '"rollback"', body: REMOTE_BODY }));
+  const endpoint = `${remote.url}/sparql`;
+  const request = serviceRequest(endpoint, 'rollback');
+  const newer = createGenerationToken(Date.now() + 60_000);
+  const older = 'novadb-gen:00000000000001:0123456789abcdef';
+  let generation = older;
+  const bus = await startRemote((req) =>
+    req.method === 'GET' ? { status: 200, body: JSON.stringify({ generation }) } : { status: 204, body: '' },
+  );
+  const cache = { enabled: true, maxEntries: 8, ttlMs: 60_000, directory: dir };
+  const invalidation = {
+    endpoint: `${bus.url}/invalidate`,
+    authToken: null,
+    pollIntervalMs: 0,
+    timeoutMs: 500,
+  };
+  try {
+    const client = new ServiceFederationClient(clientConfig(endpoint, { cache, invalidation }));
+    assert.ok((await client.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    generation = newer;
+    assert.deepEqual(await client.syncInvalidation(), { generation: newer, changed: true, synced: true });
+    assert.equal(client.cacheStats().entries, 0);
+    assert.ok((await client.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    assert.equal(remote.requests.length, 2);
+    assert.equal(client.cacheStats().entries, 1);
+
+    generation = older;
+    assert.deepEqual(await client.syncInvalidation(), {
+      generation: newer,
+      changed: false,
+      synced: true,
+    });
+    assert.equal(client.cacheStats().entries, 1);
+    assert.ok((await client.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    assert.equal(remote.requests.length, 2);
+
+    const restarted = new ServiceFederationClient(clientConfig(endpoint, { cache, invalidation }));
+    assert.deepEqual(await restarted.syncInvalidation(), {
+      generation: newer,
+      changed: false,
+      synced: true,
+    });
+    assert.ok((await restarted.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    assert.equal(remote.requests.length, 2);
+    assert.equal(restarted.cacheStats().ttlHits, 1);
+
+    generation = 'opaque-external-generation';
+    assert.deepEqual(await client.syncInvalidation(), {
+      generation: 'opaque-external-generation',
+      changed: true,
+      synced: true,
+    });
+    assert.equal(client.cacheStats().entries, 0);
   } finally {
     await bus.close();
     await remote.close();

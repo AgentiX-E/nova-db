@@ -18,6 +18,7 @@ import {
   RDF_XML_MEDIA_TYPE,
   RemoteGraphClient,
   collectSparqlDatasetClauses,
+  createGenerationToken,
   parseNTriples,
   relabelBlankNodes,
   type RdfTriple,
@@ -1071,6 +1072,294 @@ test('remote FROM graphs combine with SERVICE federation and share anchors, quot
     if (quotaRemote !== null) await quotaRemote.close();
     await ts.close();
     await remote.close();
+    await docs.close();
+  }
+});
+
+interface InvalidationBusState {
+  generation: string;
+  endpoints?: string[];
+}
+
+interface InvalidationBusReply {
+  status?: number;
+  body: string;
+}
+
+interface InvalidationBus {
+  url: string;
+  readonly requests: { method: string; body: string }[];
+  state: InvalidationBusState;
+  failWith: InvalidationBusReply | null;
+  close(): Promise<void>;
+}
+
+async function startInvalidationBus(
+  initial: InvalidationBusState,
+  failWith: InvalidationBusReply | null = null,
+): Promise<InvalidationBus> {
+  const requests: { method: string; body: string }[] = [];
+  const bus: InvalidationBus = {
+    url: '',
+    requests,
+    state: initial,
+    failWith,
+    close: async () => undefined,
+  };
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      requests.push({ method: req.method ?? '', body });
+      if (bus.failWith !== null) {
+        res.writeHead(bus.failWith.status ?? 200, { 'content-type': 'application/json' });
+        res.end(bus.failWith.body);
+        return;
+      }
+      if (req.method === 'POST') {
+        const parsed = JSON.parse(body) as { generation: string; endpoints?: string[] };
+        bus.state =
+          parsed.endpoints === undefined
+            ? { generation: parsed.generation }
+            : { generation: parsed.generation, endpoints: parsed.endpoints };
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(bus.state));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address() as { port: number };
+  bus.url = `http://127.0.0.1:${address.port}`;
+  bus.close = () =>
+    new Promise((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+  return bus;
+}
+
+test('RemoteGraphClient follows the invalidation bus with scoped clears and rollback rejection', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-remote-bus-'));
+  const docs = await startDocumentServer((request) => ({
+    headers: {
+      'content-type': 'application/n-triples',
+      etag: request.url === '/a.nt' ? '"ga"' : '"gb"',
+    },
+    body:
+      request.url === '/a.nt'
+        ? '<urn:a> <urn:p> <urn:o> .\n'
+        : '<urn:b> <urn:p> <urn:o> .\n',
+  }));
+  const baseGeneration = 'novadb-gen:00000000000001:0123456789abcdef';
+  const scopedGeneration = 'novadb-gen:00000000000002:aaaaaaaaaaaaaaaa';
+  const bus = await startInvalidationBus({ generation: baseGeneration });
+  const aIri = `${docs.url}/a.nt`;
+  const bIri = `${docs.url}/b.nt`;
+  const watermark = { groupId: '1', lsn: 1, publishedWatermark: 1 };
+  const config = clientConfig([aIri, bIri], {
+    authToken: null,
+    cache: { enabled: true, maxEntries: 8, ttlMs: 60_000, directory: dir },
+    invalidation: {
+      endpoint: `${bus.url}/invalidate`,
+      authToken: 'bus-token',
+      pollIntervalMs: 0,
+      timeoutMs: 500,
+    },
+  });
+  try {
+    const client = new RemoteGraphClient(config);
+    await client.fetchRemoteGraph(aIri, watermark);
+    await client.fetchRemoteGraph(bIri, watermark);
+    assert.equal(docs.requests.length, 2);
+    assert.equal(client.cacheStats().entries, 2);
+    await client.fetchRemoteGraph(aIri, watermark);
+    assert.equal(docs.requests.length, 2);
+    assert.deepEqual(bus.requests[0], { method: 'GET', body: '' });
+
+    bus.state = { generation: scopedGeneration, endpoints: [bIri] };
+    assert.deepEqual(await client.syncInvalidation(), {
+      generation: scopedGeneration,
+      changed: true,
+      synced: true,
+    });
+    assert.equal(client.cacheStats().entries, 1);
+    await client.fetchRemoteGraph(aIri, watermark);
+    assert.equal(docs.requests.length, 2);
+    await client.fetchRemoteGraph(bIri, watermark);
+    assert.equal(docs.requests.length, 3);
+
+    bus.state = { generation: baseGeneration };
+    assert.deepEqual(await client.syncInvalidation(), {
+      generation: scopedGeneration,
+      changed: false,
+      synced: true,
+    });
+    assert.equal(client.cacheStats().entries, 2);
+    await client.fetchRemoteGraph(aIri, watermark);
+    assert.equal(docs.requests.length, 3);
+
+    const other = new RemoteGraphClient(config);
+    const published = await other.invalidateCacheEverywhere();
+    assert.equal(published.published, true);
+    assert.deepEqual(bus.requests.at(-1), {
+      method: 'POST',
+      body: JSON.stringify({ generation: published.generation }),
+    });
+    assert.equal(other.cacheStats().entries, 0);
+    assert.ok(bus.state.generation > baseGeneration);
+    assert.deepEqual(await client.syncInvalidation(), {
+      generation: published.generation,
+      changed: true,
+      synced: true,
+    });
+    assert.equal(client.cacheStats().entries, 0);
+
+    const restarted = new RemoteGraphClient(config);
+    assert.deepEqual(await restarted.syncInvalidation(), {
+      generation: published.generation,
+      changed: false,
+      synced: true,
+    });
+    await restarted.fetchRemoteGraph(aIri, watermark);
+    assert.equal(docs.requests.length, 4);
+
+    bus.state = { generation: scopedGeneration };
+    assert.deepEqual(await restarted.syncInvalidation(), {
+      generation: published.generation,
+      changed: false,
+      synced: true,
+    });
+    assert.equal(restarted.cacheStats().entries, 1);
+
+    const globalGeneration = createGenerationToken();
+    bus.state = { generation: globalGeneration };
+    assert.deepEqual(await restarted.syncInvalidation(), {
+      generation: globalGeneration,
+      changed: true,
+      synced: true,
+    });
+    assert.equal(restarted.cacheStats().entries, 0);
+  } finally {
+    await bus.close();
+    await docs.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RemoteGraphClient invalidation publishes scoped tokens and fails open without breaking dereferencing', async () => {
+  const docs = await startDocumentServer(() => ({
+    headers: { 'content-type': 'application/n-triples', etag: '"single"' },
+    body: '<urn:a> <urn:p> <urn:o> .\n',
+  }));
+  const iri = `${docs.url}/a.nt`;
+  const bus = await startInvalidationBus({ generation: '' });
+  const watermark = { groupId: '1', lsn: 1, publishedWatermark: 1 };
+  const cache = { enabled: true, maxEntries: 8, ttlMs: 60_000, directory: null };
+  const invalidation = {
+    endpoint: `${bus.url}/invalidate`,
+    authToken: null,
+    pollIntervalMs: 0,
+    timeoutMs: 500,
+  };
+  try {
+    const plain = new RemoteGraphClient(clientConfig([iri], { cache }));
+    await plain.fetchRemoteGraph(iri, watermark);
+    plain.invalidateCache();
+    assert.equal(plain.cacheStats().entries, 0);
+    assert.deepEqual(await plain.syncInvalidation(), {
+      generation: '',
+      changed: false,
+      synced: false,
+    });
+    const local = await plain.invalidateCacheEverywhere();
+    assert.equal(local.published, false);
+
+    const client = new RemoteGraphClient(
+      clientConfig([iri], { cache, invalidation }),
+    );
+    await client.fetchRemoteGraph(iri, watermark);
+    const scoped = await client.invalidateCacheEverywhere([
+      iri,
+      iri,
+      `${iri}?ignored=1`,
+      'not a url',
+    ]);
+    assert.equal(scoped.published, true);
+    assert.deepEqual(JSON.parse(bus.requests.at(-1)!.body), {
+      generation: scoped.generation,
+      endpoints: [iri],
+    });
+    assert.equal(client.cacheStats().entries, 0);
+    await client.fetchRemoteGraph(iri, watermark);
+    const global = await client.invalidateCacheEverywhere();
+    assert.equal(global.published, true);
+    assert.deepEqual(JSON.parse(bus.requests.at(-1)!.body), { generation: global.generation });
+    assert.equal(client.cacheStats().entries, 0);
+
+    bus.failWith = { status: 500, body: 'boom' };
+    assert.equal((await client.syncInvalidation()).synced, false);
+    await client.fetchRemoteGraph(iri, watermark);
+    assert.equal(client.cacheStats().entries, 1);
+    bus.failWith = { status: 200, body: 'not json' };
+    assert.equal((await client.syncInvalidation()).synced, false);
+    bus.failWith = { status: 200, body: JSON.stringify({ generation: 'x', endpoints: [5] }) };
+    assert.equal((await client.syncInvalidation()).synced, false);
+    bus.failWith = null;
+    await client.fetchRemoteGraph(iri, watermark);
+    assert.equal(client.cacheStats().ttlHits >= 1, true);
+
+    const malformed = new RemoteGraphClient(
+      clientConfig([iri], {
+        cache,
+        invalidation: {
+          endpoint: 'not a url',
+          authToken: null,
+          pollIntervalMs: 0,
+          timeoutMs: 100,
+        },
+      }),
+    );
+    assert.deepEqual(await malformed.syncInvalidation(), {
+      generation: '',
+      changed: false,
+      synced: false,
+    });
+    await malformed.fetchRemoteGraph(iri, watermark);
+    assert.equal(malformed.cacheStats().entries, 1);
+
+    const disabled = new RemoteGraphClient(
+      clientConfig([iri], {
+        cache: { enabled: false, maxEntries: 8, ttlMs: 0, directory: null },
+        invalidation,
+      }),
+    );
+    const before = bus.requests.length;
+    await disabled.fetchRemoteGraph(iri, watermark);
+    assert.equal(bus.requests.length, before);
+
+    const throttled = new RemoteGraphClient(
+      clientConfig([iri], {
+        cache: { enabled: true, maxEntries: 8, ttlMs: 60_000, directory: null },
+        invalidation: {
+          endpoint: `${bus.url}/invalidate`,
+          authToken: null,
+          pollIntervalMs: 60_000,
+          timeoutMs: 500,
+        },
+      }),
+    );
+    const throttledBefore = bus.requests.length;
+    await throttled.fetchRemoteGraph(iri, watermark);
+    await throttled.fetchRemoteGraph(iri, watermark);
+    assert.equal(bus.requests.length, throttledBefore + 1);
+    await throttled.syncInvalidation();
+    assert.equal(bus.requests.length, throttledBefore + 2);
+  } finally {
+    await bus.close();
     await docs.close();
   }
 });

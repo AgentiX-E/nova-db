@@ -1838,6 +1838,21 @@ query. `endpointCost(iri)` returns the p95-based per-endpoint cost snapshot and
 sample); `serviceJoinCost` multiplies the joined slice cardinality by `1 + risk` for ordered
 constant-endpoint clauses.
 
+Scoped invalidation, ordered generations and remote graph bus participation (D-N6ba). Locally minted
+invalidation generations are timestamp-ordered tokens `novadb-gen:<14-digit epoch ms>:<16 hex nonce>`;
+the bus payload may add an `endpoints` array (normalized allowlist keys), making the invalidation
+scoped to those endpoints while a payload without `endpoints` stays global. Clients keep a per-endpoint
+generation map layered over the global generation: a scoped generation only drops the matching
+in-memory slices and only persisted entries for those endpoints become stale, while entries of
+unaffected endpoints stay valid and are accepted after a restart. Generations older than the highest
+applied token are ignored (no cache clear, `changed: false`); the highest token is also persisted as the
+shared-directory `.high-water` mark so a restarted process rejects bus rollbacks, and opaque tokens from
+external buses keep equality-only semantics. `invalidateCacheEverywhere(endpoints?)` publishes the scoped
+payload locally and over the bus, and `RemoteGraphClient` now joins the same bus: cached remote graph
+fetches pull at most once per `pollIntervalMs`, global generations clear every cached graph and scoped
+generations clear only matching endpoints, with `syncInvalidation()`, `invalidateCacheEverywhere()` and
+local `invalidateCache()` mirroring the SERVICE client. Bus errors still fail open.
+
 Persistent shared SERVICE slice cache and adaptive pushdown (D-N6ag). `federation.cache.directory`
 persists every frozen SERVICE slice as a JSON file keyed by `sha256(endpoint + query)`: the write
 goes through a unique temp file with mode `0600` and an atomic rename inside a `0700` directory,

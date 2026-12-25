@@ -446,7 +446,16 @@ and `POST` with `{ "generation": "..." }` publishes a new generation (optional `
 cached fetch at most once per poll interval, clear memory and ignore persisted slices from older
 generations when it changes, and expose `syncInvalidation()` (forced pull) and
 `invalidateCacheEverywhere()` (local clear plus broadcast). Unreachable or malformed bus replies
-fail open without failing queries. The frozen
+fail open without failing queries. The bus payload may also include `"endpoints": [<iri>, ...]` to scope
+the invalidation to those normalized endpoints: a scoped generation clears only the matching slices and
+marks only their persisted entries stale, while entries of unaffected endpoints stay usable, and
+`invalidateCacheEverywhere([<iri>, ...])` publishes such a scoped payload. Locally minted generations
+are timestamp-ordered tokens; a bus generation older than the highest applied one (or the shared
+directory `.high-water` mark after a restart) is ignored without clearing caches, while opaque external
+tokens keep equality semantics. `RemoteGraphClient` (remote `FROM`/`USING`/`LOAD` graph cache) follows
+the same bus: cached fetches pull at most once per poll interval, global generations clear every cached
+graph and scoped generations clear only the matching endpoints, and it exposes `syncInvalidation()`,
+`invalidateCacheEverywhere()` and local `invalidateCache()`. The frozen
 slice is joined
 deterministically with the local solutions by shared-variable compatibility, so repeated
 identical service patterns share one fetch. A federated response sets `federated: true`, `verdict: "UNVERIFIED"` and
