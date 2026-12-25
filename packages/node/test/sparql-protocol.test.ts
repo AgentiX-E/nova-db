@@ -1020,7 +1020,7 @@ interface RawResponse {
 }
 
 interface RequestOptions {
-  readonly body?: string;
+  readonly body?: string | Uint8Array;
   readonly contentType?: string;
   readonly accept?: string;
   readonly headers?: Readonly<Record<string, string>>;
@@ -2322,11 +2322,19 @@ test('Graph Store PATCH edits target graphs and writes honor idempotency and aut
 
 function multipartBody(
   boundary: string,
-  parts: readonly { readonly headers: readonly string[]; readonly body: string }[],
+  parts: readonly { readonly headers: readonly string[]; readonly body: string | Buffer }[],
   closing = true,
-): string {
-  const chunks = parts.map((part) => `--${boundary}\r\n${part.headers.join('\r\n')}\r\n\r\n${part.body}`);
-  return `${chunks.join('\r\n')}${closing ? `\r\n--${boundary}--\r\n` : ''}`;
+): Buffer {
+  const chunks = parts.map((part) =>
+    Buffer.concat([
+      Buffer.from(`--${boundary}\r\n${part.headers.join('\r\n')}\r\n\r\n`, 'latin1'),
+      Buffer.isBuffer(part.body) ? part.body : Buffer.from(part.body, 'utf8'),
+    ]),
+  );
+  const joined = Buffer.concat(
+    chunks.flatMap((chunk, index) => (index === 0 ? [chunk] : [Buffer.from('\r\n'), chunk])),
+  );
+  return closing ? Buffer.concat([joined, Buffer.from(`\r\n--${boundary}--\r\n`)]) : joined;
 }
 
 test('resolveGraphStoreMultipart validates parts, graph names, media types and blank nodes', () => {
@@ -2514,6 +2522,256 @@ test('resolveGraphStoreMultipart validates parts, graph names, media types and b
     ]),
   ).parts;
   assert.equal(unquoted[0]?.target, 'urn:gq');
+});
+
+test('resolveGraphStoreMultipart decodes transfer encodings, charsets and nested multiparts', () => {
+  const parse = (contentType: string, body: string | Buffer) =>
+    resolveGraphStoreMultipart({
+      method: 'POST',
+      url: new URL('http://h/sparql/graph'),
+      contentType,
+      body: Buffer.isBuffer(body) ? body : Buffer.from(body),
+    });
+
+  const b64Source = '<urn:b64> <urn:p> "caf\u00e9" .';
+  const b64Wrapped = Buffer.from(b64Source, 'utf8')
+    .toString('base64')
+    .replace(/(.{8})/g, '$1\r\n');
+  const utf16le = Buffer.from('<urn:u16> <urn:p> "h\u00e9llo" .', 'utf16le');
+  const latin1 = Buffer.from('<urn:l1> <urn:p> "caf\xe9" .', 'latin1');
+  const nested = multipartBody('inner', [
+    { headers: ['Content-Type: application/n-triples'], body: '_:b <urn:p> <urn:o> .' },
+    {
+      headers: ['Content-Disposition: attachment; filename="att.ttl"'],
+      body: '<urn:att> <urn:p> <urn:o> .',
+    },
+    {
+      headers: ['Content-Disposition: form-data; name="default"', 'Content-Type: text/turtle'],
+      body: '<urn:override> <urn:p> <urn:o> .',
+    },
+    {
+      headers: ['Content-Disposition: form-data; name="urn:inner2"', 'Content-Type: text/turtle'],
+      body: '_:c <urn:p> <urn:o> .',
+    },
+  ]);
+  const body = multipartBody('outer', [
+    {
+      headers: [
+        'Content-Disposition: form-data; name="urn:g-b64"',
+        'Content-Type: application/n-triples',
+        'Content-Transfer-Encoding: base64',
+      ],
+      body: b64Wrapped,
+    },
+    {
+      headers: [
+        'Content-Disposition: form-data; name="urn:g-u16"',
+        'Content-Type: application/n-triples; charset="utf-16le"',
+        'Content-Transfer-Encoding: base64',
+      ],
+      body: utf16le.toString('base64'),
+    },
+    {
+      headers: [
+        'Content-Disposition: form-data; name="urn:g-l1"',
+        'Content-Type: application/n-triples; charset=iso-8859-1',
+        'Content-Transfer-Encoding: 8bit',
+      ],
+      body: latin1,
+    },
+    {
+      headers: [
+        'Content-Disposition: form-data; name="urn:g-qp"',
+        'Content-Type: application/n-triples',
+        'Content-Transfer-Encoding: quoted-printable',
+      ],
+      body: '<urn:qp> <urn:p> "caf=c3=\r\n=a9" .',
+    },
+    {
+      headers: [
+        'Content-Disposition: form-data; name="urn:g-qplf"',
+        'Content-Type: application/n-triples',
+        'Content-Transfer-Encoding: quoted-printable',
+      ],
+      body: '<urn:qplf> <urn:p> =\n<urn:o> .',
+    },
+    {
+      headers: [
+        'Content-Disposition: form-data; name="urn:nested"',
+        'Content-Type: multipart/mixed; boundary=inner',
+        'Content-Transfer-Encoding: base64',
+      ],
+      body: nested.toString('base64'),
+    },
+  ]);
+  const parts = parse('multipart/form-data; boundary=outer', body);
+  assert.deepEqual(parts.map((part) => part.target), [
+    'urn:g-b64',
+    'urn:g-u16',
+    'urn:g-l1',
+    'urn:g-qp',
+    'urn:g-qplf',
+    'urn:nested',
+    'urn:nested',
+    null,
+    'urn:inner2',
+  ]);
+  assert.deepEqual(parts[0]?.triples, [triple('urn:b64', 'urn:p', literal('caf\u00e9'))]);
+  assert.deepEqual(parts[1]?.triples, [triple('urn:u16', 'urn:p', literal('h\u00e9llo'))]);
+  assert.deepEqual(parts[2]?.triples, [triple('urn:l1', 'urn:p', literal('caf\u00e9'))]);
+  assert.deepEqual(parts[3]?.triples, [triple('urn:qp', 'urn:p', literal('caf\u00e9'))]);
+  assert.deepEqual(parts[4]?.triples, [triple('urn:qplf', 'urn:p', iri('urn:o'))]);
+  assert.deepEqual(parts[5]?.triples.map((entry) => entry.subject), [
+    { kind: 'bnode', label: 'mp5_b' },
+  ]);
+  assert.deepEqual(parts[6]?.triples, [triple('urn:att', 'urn:p', iri('urn:o'))]);
+  assert.deepEqual(parts[7]?.triples, [triple('urn:override', 'urn:p', iri('urn:o'))]);
+  assert.deepEqual(parts[8]?.triples.map((entry) => entry.subject), [
+    { kind: 'bnode', label: 'mp8_c' },
+  ]);
+  const emptyName = parse(
+    'multipart/form-data; boundary=b',
+    multipartBody('b', [
+      {
+        headers: ['Content-Disposition: form-data; name=""', 'Content-Type: text/turtle'],
+        body: '',
+      },
+    ]),
+  );
+  assert.equal(emptyName[0]?.target, null);
+
+  const malformedPart = (headers: readonly string[], body: string | Buffer) =>
+    parse(
+      'multipart/form-data; boundary=b',
+      multipartBody('b', [{ headers, body }]),
+    );
+  for (const invalidBase64 of ['!!!', 'dGVzdA']) {
+    expectNovaError(
+      () =>
+        malformedPart(
+          [
+            'Content-Disposition: form-data; name="urn:g"',
+            'Content-Type: application/n-triples',
+            'Content-Transfer-Encoding: base64',
+          ],
+          invalidBase64,
+        ),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+  }
+  for (const invalidQuotedPrintable of ['=ZZ', '=A!', 'trail=', '=A', 'x=\rX']) {
+    expectNovaError(
+      () =>
+        malformedPart(
+          [
+            'Content-Disposition: form-data; name="urn:g"',
+            'Content-Type: application/n-triples',
+            'Content-Transfer-Encoding: quoted-printable',
+          ],
+          invalidQuotedPrintable,
+        ),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+  }
+  const unsupportedEncoding = expectNovaError(
+    () =>
+      malformedPart(
+        [
+          'Content-Disposition: form-data; name="urn:g"',
+          'Content-Type: application/n-triples',
+          'Content-Transfer-Encoding: rot13',
+        ],
+        '',
+      ),
+    'SPARQL_UNSUPPORTED_MEDIA_TYPE',
+    415,
+  );
+  assert.deepEqual(unsupportedEncoding.context, {
+    transferEncoding: 'rot13',
+    supported: ['7bit', '8bit', 'binary', 'base64', 'quoted-printable'],
+  });
+  expectNovaError(
+    () =>
+      malformedPart(
+        ['Content-Disposition: form-data; name="urn:g"', 'Content-Type: text/turtle; charset=""'],
+        '',
+      ),
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  const unsupportedCharset = expectNovaError(
+    () =>
+      malformedPart(
+        [
+          'Content-Disposition: form-data; name="urn:g"',
+          'Content-Type: text/turtle; charset=x-unknown',
+        ],
+        '',
+      ),
+    'SPARQL_UNSUPPORTED_MEDIA_TYPE',
+    415,
+  );
+  assert.deepEqual(unsupportedCharset.context, {
+    charset: 'x-unknown',
+    supported: ['utf-8', 'utf-16le', 'utf-16be', 'iso-8859-1', 'windows-1252'],
+  });
+  expectNovaError(
+    () =>
+      malformedPart(
+        [
+          'Content-Disposition: form-data; name="urn:g"',
+          'Content-Type: text/turtle; charset=utf-8',
+        ],
+        Buffer.from([0xff, 0xfe]),
+      ),
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  const unsupportedNested = expectNovaError(
+    () =>
+      malformedPart(
+        [
+          'Content-Disposition: form-data; name="urn:g"',
+          'Content-Type: multipart/alternative; boundary=x',
+        ],
+        '--x--\r\n',
+      ),
+    'SPARQL_UNSUPPORTED_MEDIA_TYPE',
+    415,
+  );
+  assert.deepEqual(unsupportedNested.context, {
+    contentType: 'multipart/alternative; boundary=x',
+    supported: ['multipart/mixed', 'multipart/form-data'],
+  });
+  expectNovaError(
+    () =>
+      malformedPart(
+        ['Content-Disposition: form-data; name="urn:g"', 'Content-Type: multipart/mixed'],
+        '--x--\r\n',
+      ),
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  const nestedDepth = (depth: number): Buffer => {
+    if (depth === 0) {
+      return multipartBody('d0', [
+        { headers: ['Content-Type: text/turtle'], body: '<urn:deep> <urn:p> <urn:o> .' },
+      ]);
+    }
+    return multipartBody(`d${depth}`, [
+      {
+        headers: [`Content-Type: multipart/mixed; boundary=d${depth - 1}`],
+        body: nestedDepth(depth - 1),
+      },
+    ]);
+  };
+  expectNovaError(
+    () => parse('multipart/form-data; boundary=d9', nestedDepth(9)),
+    'E_VALIDATION_FAILED',
+    400,
+  );
 });
 
 test('multipart Graph Store POST merges graphs atomically with idempotency and blank-node separation', async () => {
@@ -2731,6 +2989,80 @@ test('multipart Graph Store POST merges graphs atomically with idempotency and b
     });
     assert.equal(denied.status, 403, denied.text);
     assert.equal(denied.json!['code'], 'E_AUTHZ_FORBIDDEN');
+  } finally {
+    await ts.close();
+  }
+});
+
+test('multipart Graph Store POST decodes transfer encodings, charsets and nested parts over HTTP', async () => {
+  const ts = await startServer();
+  try {
+    const before = ts.server.engine.lsn;
+    const nested = multipartBody('nest', [
+      {
+        headers: ['Content-Type: application/n-triples'],
+        body: '_:b <urn:p> <urn:o> .',
+      },
+      {
+        headers: ['Content-Type: application/n-triples'],
+        body: '_:b <urn:p> <urn:o> .',
+      },
+    ]);
+    const body = multipartBody('outer', [
+      {
+        headers: [
+          'Content-Disposition: form-data; name="urn:g-b64"',
+          'Content-Type: application/n-triples',
+          'Content-Transfer-Encoding: base64',
+        ],
+        body: Buffer.from('<urn:b64> <urn:p> "caf\u00e9" .', 'utf8').toString('base64'),
+      },
+      {
+        headers: [
+          'Content-Disposition: form-data; name="urn:g-u16"',
+          'Content-Type: application/n-triples; charset=utf-16le',
+          'Content-Transfer-Encoding: base64',
+        ],
+        body: Buffer.from('<urn:u16> <urn:p> "\u03c0" .', 'utf16le').toString('base64'),
+      },
+      {
+        headers: [
+          'Content-Disposition: form-data; name="urn:g-qp"',
+          'Content-Type: application/n-triples',
+          'Content-Transfer-Encoding: quoted-printable',
+        ],
+        body: '<urn:qp> <urn:p> "caf=C3=A9" .',
+      },
+      {
+        headers: [
+          'Content-Disposition: form-data; name="urn:g-nest"',
+          'Content-Type: multipart/mixed; boundary=nest',
+        ],
+        body: nested,
+      },
+    ]);
+    const posted = await request(ts.base, 'POST', '/sparql/graph', {
+      contentType: 'multipart/form-data; boundary=outer',
+      body,
+    });
+    assert.equal(posted.status, 204, posted.text);
+    assert.equal(posted.headers.get('x-novadb-route'), SPARQL_PROTOCOL_ROUTE);
+    assert.equal(Number(posted.headers.get('x-nova-applied')), before + 1);
+    const b64 = await request(ts.base, 'GET', '/sparql/graph?graph=urn:g-b64');
+    assert.equal(b64.status, 200, b64.text);
+    assert.equal(b64.text, '<urn:b64> <urn:p> "caf\u00e9" .\n');
+    const u16 = await request(ts.base, 'GET', '/sparql/graph?graph=urn:g-u16');
+    assert.equal(u16.status, 200, u16.text);
+    assert.equal(u16.text, '<urn:u16> <urn:p> "\u03c0" .\n');
+    const qp = await request(ts.base, 'GET', '/sparql/graph?graph=urn:g-qp');
+    assert.equal(qp.status, 200, qp.text);
+    assert.equal(qp.text, '<urn:qp> <urn:p> "caf\u00e9" .\n');
+    const nestedGraph = await request(ts.base, 'GET', '/sparql/graph?graph=urn:g-nest');
+    assert.equal(nestedGraph.status, 200, nestedGraph.text);
+    const lines = nestedGraph.text.trim().split('\n');
+    assert.equal(lines.length, 2);
+    assert.ok(lines.some((line) => line.startsWith('_:mp3_b <urn:p> <urn:o> .')));
+    assert.ok(lines.some((line) => line.startsWith('_:mp4_b <urn:p> <urn:o> .')));
   } finally {
     await ts.close();
   }

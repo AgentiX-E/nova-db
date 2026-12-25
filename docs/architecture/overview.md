@@ -1702,11 +1702,20 @@ other graph label fails with `400 E_VALIDATION_FAILED`; unsupported types fail w
 or, when absent, is inferred from a `filename` suffix (`.ttl` Turtle, `.nt` N-Triples, anything
 else RDF/XML); an unsupported part media type is `415 SPARQL_UNSUPPORTED_MEDIA_TYPE`, a
 relative or query-carrying target and malformed multipart framing are `400 E_VALIDATION_FAILED`,
-and malformed RDF is `422 SPARQL_PARSE_ERROR`. Every part is parsed before anything is applied,
-blank nodes are standardized apart per part (`mp<index>_<label>`), each part merges into its
-target graph (RDF merge, never replace) and all parts commit as one `graphstore` revision through
-`Engine.editOntologyGraphs`, so a late parse failure leaves the dataset and LSN unchanged; a
-multipart request with no parts answers `204` without a write. Writes are committed revisions of the reserved `graphstore`
+and malformed RDF is `422 SPARQL_PARSE_ERROR`. Part bodies are decoded before parsing: the
+`Content-Type` `charset` parameter selects UTF-8 (default), UTF-16LE/BE, ISO-8859-1 or
+Windows-1252 with fatal decoding (an unsupported charset is `415`, invalid bytes are `400`), and
+`Content-Transfer-Encoding` selects identity (`7bit`/`8bit`/`binary`), strict padded `base64` or
+`quoted-printable` with soft line breaks (unsupported encodings are `415`, malformed encodings
+are `400`). A part whose media type is `multipart/mixed` or `multipart/form-data` is recursively
+split and its children are flattened in document order; children inherit the enclosing target
+graph unless they name their own, other nested multipart subtypes are `415`, and nesting deeper
+than eight containers or a missing nested boundary is `400` (D-N6ab). Every leaf part is parsed
+before anything is applied, blank nodes are standardized apart per leaf part
+(`mp<index>_<label>`), each leaf merges into its target graph (RDF merge, never replace) and all
+parts commit as one `graphstore` revision through `Engine.editOntologyGraphs`, so a late parse
+failure leaves the dataset and LSN unchanged; a multipart request with no parts answers `204`
+without a write. Writes are committed revisions of the reserved `graphstore`
 rule set carrying ownership (`ownedNamedGraphs`) and tombstone (`deletedNamedGraphs`) state:
 owned graphs shadow every loaded rule set for GET, dataset export and SPARQL evaluation, and
 deleted named graphs stay hidden from merged reads until re-created. Writes require

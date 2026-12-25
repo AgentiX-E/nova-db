@@ -4759,6 +4759,68 @@ document faces over committed ontology records, with an `ontology` startup block
   encodings, external graph references (`LOAD`/`FROM` remote graphs), `SERVICE` during SPARQL
   Update and an adaptive federation cost model remain unimplemented.
 
+## D-N6ab corrections (multipart Graph Store part encodings, charsets and nested containers)
+
+- **Gap.** D-N6z accepted `multipart/form-data` Graph Store POST requests but decoded every part
+  body as UTF-8, ignored `Content-Transfer-Encoding`, and rejected nested multipart containers,
+  so MIME-legal payloads produced by standard HTTP clients (base64 or quoted-printable parts,
+  UTF-16 or Latin-1 RDF documents, `multipart/mixed` bundles) failed or were mis-decoded. The
+  limitation was recorded as an explicit remaining item in the D-N6z conformance record.
+- **Implementation.** `packages/node/src/http/sparql-protocol.ts` now parses
+  `Content-Transfer-Encoding` in `parseMultipartHeaders` and decodes part bodies before RDF
+  parsing: `decodeTransferEncoding` accepts identity encodings (`7bit`, `8bit`, `binary`),
+  strict padded `base64` (whitespace and folded line breaks stripped, unpadded or non-alphabet
+  input refused as `400 E_VALIDATION_FAILED`), and `quoted-printable` (`=XX` hex escapes with
+  upper or lower case and `=` soft line breaks before CRLF or LF; malformed or truncated
+  escapes are `400`), while an unknown encoding is `415 SPARQL_UNSUPPORTED_MEDIA_TYPE` with
+  `context.transferEncoding` and the supported list. `multipartPartCharset` reads a quoted or
+  token `charset` parameter from the part `Content-Type` (default `utf-8`) and
+  `decodeMultipartText` maps UTF-8, UTF-16LE/BE, ISO-8859-1/Latin-1 and Windows-1252 labels to
+  fatal `TextDecoder` instances: an unsupported charset is `415` with `context.charset` and the
+  supported list, and invalid bytes are `400`. `collectMultipartParts` recursively flattens
+  parts whose media type is `multipart/mixed` or `multipart/form-data` in document order; child
+  parts inherit the enclosing target graph unless they name their own, other `multipart/*`
+  subtypes are `415`, a missing nested boundary is `400`, and more than eight nested containers
+  are refused as `400` (`multipart nesting is too deep`). Nested non-`form-data` dispositions
+  (such as `attachment`) are accepted and inherit the target instead of being rejected, blank
+  nodes are standardized apart per leaf part using the flattened index (`mp<index>_<label>`),
+  and every leaf part is parsed before the single `graphstore` revision is committed through
+  `Engine.editOntologyGraphs`.
+- **Correctness.** Default behaviour is unchanged for parts without a charset or transfer
+  encoding (UTF-8, identity). Transfer decoding happens before multipart splitting and charset
+  decoding, so base64-wrapped nested containers and quoted-printable multi-byte text decode
+  correctly. Strict base64 validation refuses garbage and missing padding; quoted-printable
+  parsing refuses invalid nibbles, truncated escapes and bare carriage returns; fatal decoders
+  refuse malformed UTF-8 and odd-length UTF-16; unsupported encodings, charsets and nested
+  subtypes fail closed by name; target inheritance and explicit `default`/graph-name overrides
+  compose; blank nodes never collide across nested leaves; an empty multipart body still
+  answers `204` without a write, and a late malformed leaf still leaves the dataset and LSN
+  unchanged.
+- **Tests and gate evidence.** `packages/node/test/sparql-protocol.test.ts` grows to 26 tests:
+  `resolveGraphStoreMultipart decodes transfer encodings, charsets and nested multiparts`
+  (base64 with folded lines, UTF-16LE base64, ISO-8859-1 identity, quoted-printable with
+  CRLF/LF soft breaks, base64-wrapped `multipart/mixed` children with inherited and overridden
+  targets, attachment disposition, empty name, invalid base64/quoted-printable matrices,
+  unsupported encoding/charset/nested subtype, empty charset, invalid UTF-8, missing nested
+  boundary and the nesting-depth cap) and `multipart Graph Store POST decodes transfer
+  encodings, charsets and nested parts over HTTP` (real server commit and graph readback for
+  base64, UTF-16LE, quoted-printable and nested blank-node separation). Local `pnpm run verify`
+  exits 0: 1016 real tests (1015 pass, one `psql` skip, zero fail), all 143 source files at or
+  above 95 percent in all four dimensions (116 at 100 percent;
+  `http/sparql-protocol.ts` 100/100/100/99.15), lint clean across 315 modules and layout gate 11
+  packages with zero deviations. The fixed W3C SPARQL gate readout is unchanged: 68/68 positive
+  syntax, 41/41 negative syntax, 301/301 query evaluation, 42/42 positive update syntax, 21/21
+  negative update syntax, 94/94 update evaluation, 30 named unsupported and per-regime 36/36,
+  3/3, 1/1.
+- **Honest remaining.** Multipart handling is still buffered and convention-based where the
+  SPARQL Graph Store specification is silent: there is no `multipart/related` or
+  `multipart/alternative` semantics, no RFC 2231 `filename*`/`name*` extended parameters or
+  encoded-word header decoding, no folded MIME headers, no `Content-ID`/`Content-Location`
+  references, and no streaming parser. External graph references (`FROM`/`LOAD` remote graph
+  dereferencing with content negotiation and conditional caching), update-time `SERVICE`,
+  cross-node shared/persistent slice caching, an adaptive federation cost model and the 30
+  OWL-Direct/OWL-RDF-Based/RIF query-evaluation cases remain unimplemented.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
