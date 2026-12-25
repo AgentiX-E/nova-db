@@ -2588,16 +2588,23 @@ Implemented protocol behavior:
   `DELETE`, `MERGE`, `CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `GRANT`, `REVOKE` and `CALL`
   answer `25006`; `WITH`, `LISTEN`, `NOTIFY`, `EXPLAIN`, `PREPARE`, `VALUES` and
   other unsupported forms answer `0A000`; unknown statements answer `42601`.
-- **COPY out.** `COPY (query) TO STDOUT [WITH] (options...)` streams a read-only query result
-  in the simple query protocol with real `CopyOutResponse`/`CopyData`/`CopyDone` frames,
-  a `COPY n` command tag and the usual envelope notice. Formats are `text` (default tab
-  delimiter, `\N` null, backslash escapes) and `csv` (default comma, `"` quote, empty null,
-  RFC 4180 quoting); `HEADER`, `DELIMITER`, `NULL`, `QUOTE` and `ESCAPE` are supported, with
-  CSV-only restrictions, duplicate/unknown options refused (`42601`) and conflicting or
-  malformed values refused (`22023`/`0A000`). Results paginate through the query engine to
-  the final cursor rather than truncating at the default page size. `COPY ... FROM`,
-  `COPY <table> ...`, binary format and extended-protocol `Parse` of `COPY` answer `25006` or
-  `0A000` as appropriate.
+- **COPY out.** `COPY (query) TO STDOUT [WITH] (options...)` and
+  `COPY <table> [(column, ...)] TO STDOUT [WITH] (options...)` stream a read-only result in
+  the simple query protocol with real `CopyOutResponse`/`CopyData`/`CopyDone` frames, a
+  `COPY n` command tag and the usual envelope notice; the table form translates to a
+  read-only SELECT after validating the table and column identifiers against the SQL subset
+  (quoted or qualified names answer `0A000`). Formats are `text` (default tab delimiter,
+  `\N` null, backslash escapes), `csv` (default comma, `"` quote, empty null, RFC 4180
+  quoting) and `binary` (`PGCOPY\n\377\r\n\0` signature, zero flags and header-extension
+  length, per-tuple field counts, network-order field lengths with `-1` for NULL, and a `-1`
+  trailer); `CopyOutResponse` announces the overall and per-column format codes and binary
+  columns announce OIDs inferred across all row values (bool 16, int8 20 for safe integers,
+  float8 701, text 25, json 114, text for mixed columns). `HEADER`, `DELIMITER`, `NULL`,
+  `QUOTE` and `ESCAPE` are supported in text/CSV mode with CSV-only restrictions and refused
+  in binary mode (`0A000`); duplicate/unknown options are refused (`42601`) and conflicting
+  or malformed values are refused (`22023`/`0A000`). Results paginate through the query
+  engine to the final cursor rather than truncating at the default page size. `COPY ... FROM`
+  answers `25006`, and extended-protocol `Parse` of `COPY` answers `0A000`.
 - **Read-only transactions.** `BEGIN`/`START TRANSACTION` open a block and
   `COMMIT`/`END`/`ROLLBACK`/`ABORT` close it in both simple and extended protocols, with
   `CommandComplete` tags `BEGIN`, `START TRANSACTION`, `COMMIT` and `ROLLBACK`. Modes
@@ -2630,8 +2637,8 @@ Implemented protocol behavior:
 Not implemented yet: `OAUTHBEARER`, `password`/`md5` and the delegated
 `gss`/`sspi`/`ident`/`peer`/`ldap`/`radius`/`pam`/`bsd` authentication methods, `pg_hba`
 options `clientcert`/`map`/`include`, direct TLS negotiation without `SSLRequest`,
-`COPY ... FROM`, table or binary `COPY` and `SET TRANSACTION SNAPSHOT`. Those inputs receive
-an explicit refusal rather than silent degradation.
+`COPY ... FROM` and `SET TRANSACTION SNAPSHOT`. Those inputs receive an explicit refusal
+rather than silent degradation.
 
 ## 10. Compatibility notes
 

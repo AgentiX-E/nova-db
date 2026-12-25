@@ -617,7 +617,7 @@ test('trust session renders rows, envelope notice and matches HTTP results', asy
       ['DELETE FROM orders', '25006'],
       ['CREATE TABLE t (a int)', '25006'],
       ['CALL proc()', '25006'],
-      ['COPY orders TO STDOUT', '0A000'],
+      ['COPY "orders" TO STDOUT', '0A000'],
       ['SHOW ALL', '0A000'],
       ['LISTEN channel', '0A000'],
       ['EXPLAIN SELECT * FROM orders', '0A000'],

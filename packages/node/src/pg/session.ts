@@ -3,7 +3,7 @@ import { chainDigest } from '@agentix-e/db-node/audit';
 import { canonicalJson, envelope } from '../envelope.ts';
 import type { Engine } from '../store/engine.ts';
 import { sqlColumnsFor, sqlTableFor, type QueryExecution } from '../store/query.ts';
-import { formatCopyOutput, parseCopyStatement, type CopyStatement } from './copy.ts';
+import { formatCopyBinary, formatCopyOutput, parseCopyStatement, type CopyStatement } from './copy.ts';
 import { asPgError, pgError } from './errors.ts';
 import { matchHba } from './hba.ts';
 import {
@@ -1157,13 +1157,21 @@ export class PgSession {
       cursor = outcome.results.nextCursor;
     }
     const shape = inferColumns(rows, sqlColumnsFor(copy.query));
-    const lines = formatCopyOutput(
-      shape.columns.map((column) => column.name),
-      rows.map((row) => rowTextValues(shape, row)),
-      copy.options,
-    );
-    const frames: Buffer[] = [copyOutResponse(shape.columns.map(() => 0))];
-    for (const line of lines) frames.push(copyData(line));
+    let frames: Buffer[];
+    if (copy.options.format === 'binary') {
+      const binary = formatCopyBinary(shape, rows);
+      frames = [
+        copyOutResponse(binary.columns.map(() => 1), 1),
+        ...binary.chunks.map((chunk) => copyData(chunk)),
+      ];
+    } else {
+      const lines = formatCopyOutput(
+        shape.columns.map((column) => column.name),
+        rows.map((row) => rowTextValues(shape, row)),
+        copy.options,
+      );
+      frames = [copyOutResponse(shape.columns.map(() => 0)), ...lines.map((line) => copyData(line))];
+    }
     frames.push(copyDone(), this.#envelopeNotice(outcome), commandComplete(`COPY ${rows.length}`));
     this.#send(Buffer.concat(frames));
   }

@@ -385,10 +385,12 @@ connection after the fatal response. Every rejection reports `engineWriteDelta =
   (`SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, `3B001`, `25P01`) and `SET TRANSACTION`/
   `SET SESSION CHARACTERISTICS AS TRANSACTION` follow the same state machine: a rollback
   to a savepoint restores a failed block to `T`, and `SET TRANSACTION ISOLATION LEVEL`
-  after a query answers `25001`. `COPY (query) TO STDOUT` streams the full paginated result
-  set as `CopyOutResponse`/`CopyData`/`CopyDone` in text or CSV format with `HEADER`,
-  `DELIMITER`, `NULL`, `QUOTE` and `ESCAPE` options; `COPY ... FROM`, table and binary forms
-  are refused explicitly.
+  after a query answers `25001`. `COPY (query) TO STDOUT` and
+  `COPY <table> [(column, ...)] TO STDOUT` stream the full paginated result set as
+  `CopyOutResponse`/`CopyData`/`CopyDone` in text, CSV or binary format with `HEADER`,
+  `DELIMITER`, `NULL`, `QUOTE` and `ESCAPE` options in text/CSV mode; binary output carries
+  the PGCOPY header, inferred per-column OIDs and a trailer, while `HEADER` and delimiter
+  options are refused in binary mode and `COPY ... FROM` is refused explicitly.
 - **Session state.** `SET`/`RESET` and leading `/*+ ... */` hints map whitelisted
   `novadb.*` variables (freshness, as_of/manifest_id, max_stale_ms, requested_watermark,
   scope, tenant, table, api) to request fields; unknown variables produce a warning notice
@@ -401,8 +403,8 @@ connection after the fatal response. Every rejection reports `engineWriteDelta =
   for `CancelRequest`; cancellation is observed before the next statement or execution.
   `OAUTHBEARER`, the delegated `pg_hba` methods (`gss`, `sspi`, `ident`, `peer`, `ldap`,
   `radius`, `pam`, `bsd`), the `clientcert`/`map`/`include` options, direct TLS negotiation
-  without `SSLRequest`, `COPY ... FROM`, table or binary `COPY`, `SET TRANSACTION SNAPSHOT`
-  and non-`READ COMMITTED` isolation levels remain unimplemented and are refused explicitly.
+  without `SSLRequest`, `COPY ... FROM`, `SET TRANSACTION SNAPSHOT` and non-`READ COMMITTED`
+  isolation levels remain unimplemented and are refused explicitly.
 
 ### 3.7 Workbench rendering path
 

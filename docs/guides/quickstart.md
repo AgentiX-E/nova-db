@@ -676,10 +676,11 @@ and `RELEASE [SAVEPOINT] name` drops it; unknown names answer `3B001`, and savep
 with SQLSTATE `25006`, unsupported statements with `0A000`; each successful result is
 followed by a `NOTICE` whose message is `novadb.envelope` and whose detail is the same
 five-key envelope returned by HTTP. `COPY (SELECT ...) TO STDOUT [WITH] (FORMAT csv,
-HEADER, ...)` streams query results in the simple protocol with real `CopyData` frames and a
-`COPY n` tag. `OAUTHBEARER`, delegated `pg_hba` methods, `clientcert`/`map`/`include`
-options, direct TLS negotiation without `SSLRequest`, `COPY ... FROM`, table or binary
-`COPY`, `SET TRANSACTION SNAPSHOT` and non-`READ COMMITTED` isolation levels are not
+HEADER, ...)` and `COPY <table> [(column, ...)] TO STDOUT` stream query results in the simple
+protocol with real `CopyData` frames and a `COPY n` tag; `FORMAT binary` emits PGCOPY binary
+frames with announced column types. `OAUTHBEARER`, delegated `pg_hba` methods,
+`clientcert`/`map`/`include` options, direct TLS negotiation without `SSLRequest`,
+`COPY ... FROM`, `SET TRANSACTION SNAPSHOT` and non-`READ COMMITTED` isolation levels are not
 implemented yet.
 
 ## Tenants and access

@@ -7,7 +7,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseUserConfig } from '../src/config.ts';
 import { createNovaServer, type NovaServer } from '../src/http/server.ts';
-import { formatCopyOutput, parseCopyStatement, type CopyOptions } from '../src/pg/copy.ts';
+import {
+  COPY_BINARY_SIGNATURE,
+  formatCopyBinary,
+  formatCopyOutput,
+  parseCopyStatement,
+  type CopyOptions,
+} from '../src/pg/copy.ts';
+import { inferColumns } from '../src/pg/protocol.ts';
 
 interface PgMessage {
   readonly type: string;
@@ -247,11 +254,29 @@ test('COPY statement parser accepts the read-only query form and its options', (
     quote: '"',
     escape: '"',
   });
+  const table = parseCopyStatement('COPY orders TO STDOUT');
+  assert.deepEqual(table, {
+    query: 'SELECT * FROM orders',
+    options: { format: 'text', header: false, delimiter: '\t', nullString: '\\N', quote: '"', escape: '"' },
+  });
+  const tableColumns = parseCopyStatement('COPY orders (name, amount) TO STDOUT WITH (FORMAT csv, HEADER)');
+  assert.deepEqual(tableColumns, {
+    query: 'SELECT name, amount FROM orders',
+    options: { format: 'csv', header: true, delimiter: ',', nullString: '', quote: '"', escape: '"' },
+  });
+  const binary = parseCopyStatement('COPY orders (name) TO STDOUT WITH (FORMAT binary)');
+  assert.deepEqual(binary, {
+    query: 'SELECT name FROM orders',
+    options: { format: 'binary', header: false, delimiter: '', nullString: '', quote: '', escape: '' },
+  });
+  const binaryHeaderFalse = parseCopyStatement(
+    'COPY (SELECT name FROM orders) TO STDOUT WITH (FORMAT \'binary\', HEADER false)',
+  );
+  assert.equal(binaryHeaderFalse?.options.format, 'binary');
 });
 
 test('COPY statement parser rejects malformed syntax, writes and unsupported options by name', () => {
   const cases: readonly [string, string][] = [
-    ['0A000', 'COPY orders TO STDOUT'],
     ['25006', 'COPY orders FROM STDIN'],
     ['25006', 'COPY (SELECT name FROM orders) FROM STDIN'],
     ['42601', 'COPY (SELECT name FROM orders) TO STDIN'],
@@ -262,7 +287,6 @@ test('COPY statement parser rejects malformed syntax, writes and unsupported opt
     ['42601', 'COPY orders'],
     ['42601', 'COPY orders TO'],
     ['42601', 'COPY orders TO FILE'],
-    ['42601', 'COPY orders (id) TO STDOUT'],
     ['42601', "COPY (SELECT 'x FROM orders TO STDOUT"],
     ['42601', 'COPY (SELECT name FROM orders TO STDOUT'],
     ['42601', 'COPY (SELECT name FROM orders) TO STDOUT WITH'],
@@ -275,7 +299,6 @@ test('COPY statement parser rejects malformed syntax, writes and unsupported opt
     ['42601', 'COPY (SELECT name FROM orders) TO STDOUT WITH (FORMAT foo)'],
     ['42601', 'COPY (SELECT name FROM orders) TO STDOUT WITH (FORMAT \'foo\')'],
     ['42601', 'COPY (SELECT name FROM orders) TO STDOUT (FORMAT csv'],
-    ['0A000', 'COPY (SELECT name FROM orders) TO STDOUT WITH (FORMAT binary)'],
     ['0A000', "COPY (SELECT name FROM orders) TO STDOUT WITH (DELIMITER '||')"],
     ['0A000', "COPY (SELECT name FROM orders) TO STDOUT WITH (DELIMITER '')"],
     ['0A000', "COPY (SELECT name FROM orders) TO STDOUT WITH (DELIMITER '\u00e9')"],
@@ -294,6 +317,21 @@ test('COPY statement parser rejects malformed syntax, writes and unsupported opt
     ['0A000', 'COPY (SELECT name FROM orders) TO STDOUT WITH (FORMAT csv, DELIMITER \'"\')'],
     ['0A000', "COPY (SELECT name FROM orders) TO STDOUT WITH (FORMAT csv, NULL ',')"],
     ['0A000', "COPY (SELECT name FROM orders) TO STDOUT WITH (DELIMITER '\\N')"],
+    ['0A000', 'COPY "orders" TO STDOUT'],
+    ['0A000', 'COPY public.orders TO STDOUT'],
+    ['0A000', 'COPY orders (id, "name") TO STDOUT'],
+    ['0A000', 'COPY orders (id$) TO STDOUT'],
+    ['42601', 'COPY orders () TO STDOUT'],
+    ['42601', 'COPY orders (id,) TO STDOUT'],
+    ['42601', 'COPY orders (id TO STDOUT'],
+    ['42601', 'COPY orders ( TO STDOUT'],
+    ['42601', 'COPY orders (id,'],
+    ['42601', 'COPY orders (1) TO STDOUT'],
+    ['0A000', 'COPY orders TO STDOUT WITH (FORMAT binary, HEADER)'],
+    ['0A000', 'COPY orders TO STDOUT WITH (FORMAT binary, DELIMITER \',\')'],
+    ['0A000', "COPY orders TO STDOUT WITH (FORMAT binary, NULL '')"],
+    ['0A000', 'COPY orders TO STDOUT WITH (FORMAT binary, QUOTE \'"\')'],
+    ['0A000', "COPY orders TO STDOUT WITH (FORMAT binary, ESCAPE '\\')"],
   ];
   for (const [code, text] of cases) {
     assert.throws(() => parseCopyStatement(text), (error: unknown) => {
@@ -369,6 +407,95 @@ test('COPY output formatter escapes text and CSV cells deterministically', () =>
   assert.deepEqual(singleColumn, ['NULL\n', "''\n", "'NULL'\n", 'x\n']);
 });
 
+test('binary COPY formatter announces row types and frames fields per the wire format', () => {
+  const rows = [
+    { flag: true, count: 10, ratio: 1.5, text: 'a\u0000b', payload: { a: 1 }, mixed: 1, empty: null },
+    { flag: false, count: -3, ratio: -2.25, text: '', payload: { b: [2] }, mixed: 'x', empty: 'z' },
+  ];
+  const shape = inferColumns(rows, ['flag', 'count', 'ratio', 'text', 'payload', 'mixed', 'empty']);
+  const output = formatCopyBinary(shape, rows);
+  assert.deepEqual(
+    output.columns.map((column) => [column.name, column.oid, column.typeSize]),
+    [
+      ['flag', 16, 1],
+      ['count', 20, 8],
+      ['ratio', 701, 8],
+      ['text', 25, -1],
+      ['payload', 114, -1],
+      ['mixed', 25, -1],
+      ['empty', 25, -1],
+    ],
+  );
+  assert.equal(output.chunks.length, rows.length + 2);
+  const header = output.chunks[0]!;
+  assert.equal(header.length, 19);
+  assert.ok(header.subarray(0, 11).equals(COPY_BINARY_SIGNATURE));
+  assert.equal(header.readInt32BE(11), 0);
+  assert.equal(header.readInt32BE(15), 0);
+  const trailer = output.chunks.at(-1)!;
+  assert.equal(trailer.readInt16BE(0), -1);
+
+  const readFields = (chunk: Buffer): (Buffer | null)[] => {
+    assert.equal(chunk.readInt16BE(0), 7);
+    const fields: (Buffer | null)[] = [];
+    let offset = 2;
+    for (let index = 0; index < 7; index += 1) {
+      const length = chunk.readInt32BE(offset);
+      offset += 4;
+      if (length === -1) {
+        fields.push(null);
+        continue;
+      }
+      fields.push(chunk.subarray(offset, offset + length));
+      offset += length;
+    }
+    assert.equal(offset, chunk.length);
+    return fields;
+  };
+  const first = readFields(output.chunks[1]!);
+  assert.deepEqual(first[0], Buffer.from([1]));
+  assert.equal(first[1]!.readBigInt64BE(0), 10n);
+  assert.equal(first[2]!.readDoubleBE(0), 1.5);
+  assert.equal(first[3]!.toString('utf8'), 'a\u0000b');
+  assert.equal(first[4]!.toString('utf8'), '{"a":1}');
+  assert.equal(first[5]!.toString('utf8'), '1');
+  assert.equal(first[6], null);
+  const second = readFields(output.chunks[2]!);
+  assert.deepEqual(second[0], Buffer.from([0]));
+  assert.equal(second[1]!.readBigInt64BE(0), -3n);
+  assert.equal(second[2]!.readDoubleBE(0), -2.25);
+  assert.equal(second[3]!.length, 0);
+  assert.equal(second[4]!.toString('utf8'), '{"b":[2]}');
+  assert.equal(second[5]!.toString('utf8'), 'x');
+  assert.equal(second[6]!.toString('utf8'), 'z');
+
+  const unsafe = formatCopyBinary(inferColumns([{ n: 1e20 }, { n: 2 }], ['n']), [{ n: 1e20 }, { n: 2 }]);
+  assert.equal(unsafe.columns[0]!.oid, 701);
+  assert.equal(unsafe.chunks.length, 4);
+  const scalar = formatCopyBinary(inferColumns([1, 2], null), [1, 2]);
+  assert.deepEqual(
+    scalar.columns.map((column) => [column.name, column.oid]),
+    [['value', 20]],
+  );
+  assert.equal(scalar.chunks[1]!.readBigInt64BE(6), 1n);
+  const empty = formatCopyBinary(inferColumns([], ['a', 'b']), []);
+  assert.deepEqual(
+    empty.columns.map((column) => column.oid),
+    [25, 25],
+  );
+  assert.equal(empty.chunks.length, 2);
+  const emptyStar = formatCopyBinary(inferColumns([], null), []);
+  assert.equal(emptyStar.columns.length, 0);
+  assert.equal(emptyStar.chunks[1]!.readInt16BE(0), -1);
+  const mixedRows = [{ v: true }, { v: 2 }, { v: 'x' }, { v: { a: 1 } }];
+  const mixed = formatCopyBinary(inferColumns(mixedRows, ['v']), mixedRows);
+  assert.equal(mixed.columns[0]!.oid, 25);
+  assert.deepEqual(
+    mixed.chunks.slice(1, -1).map((chunk) => chunk.subarray(6).toString('utf8')),
+    ['t', '2', 'x', '{"a":1}'],
+  );
+});
+
 test('COPY streams text and CSV rows over the PostgreSQL wire protocol', async () => {
   const env = await startEnv();
   try {
@@ -387,6 +514,19 @@ test('COPY streams text and CSV rows over the PostgreSQL wire protocol', async (
     assert.deepEqual(tail.map((message) => message.type), ['c', 'N', 'C', 'Z']);
     assert.equal(tail[2]!.payload.toString('utf8').replace(/\0$/, ''), 'COPY 3');
     assert.equal(tail[3]!.payload.toString('utf8'), 'I');
+
+    client.sendQuery('COPY orders (name, amount) TO STDOUT');
+    const table = await client.readUntilReady();
+    assert.deepEqual(
+      table.filter((message) => message.type === 'd').map((message) => message.payload.toString('utf8')),
+      ['ann\t10\n', 'bob"q\t5\n', 'cat\t20\n'],
+    );
+    client.sendQuery('COPY orders TO STDOUT WITH (FORMAT csv, HEADER)');
+    const tableCsv = await client.readUntilReady();
+    assert.deepEqual(
+      tableCsv.filter((message) => message.type === 'd').map((message) => message.payload.toString('utf8')),
+      ['name,amount,active,note\n', 'ann,10,t,x\ty\n', '"bob""q",5,f,"line1\nline2"\n', 'cat,20,t,\n'],
+    );
 
     client.sendQuery(
       "COPY (SELECT name, note FROM orders) TO STDOUT WITH (FORMAT csv, HEADER, NULL 'NULL', DELIMITER ';')",
@@ -431,17 +571,101 @@ test('COPY streams every result page without silent truncation', async () => {
   }
 });
 
+test('binary COPY streams the PGCOPY header, typed fields and trailer over the wire', async () => {
+  const env = await startEnv();
+  try {
+    const client = await connectTrusted(env.pgPort);
+    client.sendQuery('COPY orders (name, amount, active, note) TO STDOUT WITH (FORMAT binary)');
+    const messages = await client.readUntilReady();
+    const response = messages[0]!;
+    assert.equal(response.type, 'H');
+    assert.equal(response.payload[0], 1);
+    assert.equal(response.payload.readInt16BE(1), 4);
+    for (let index = 0; index < 4; index += 1) {
+      assert.equal(response.payload.readInt16BE(3 + index * 2), 1);
+    }
+    const chunks = messages.filter((message) => message.type === 'd').map((message) => message.payload);
+    assert.equal(chunks.length, 5);
+    const header = chunks[0]!;
+    assert.ok(header.subarray(0, 11).equals(COPY_BINARY_SIGNATURE));
+    assert.equal(header.readInt32BE(11), 0);
+    assert.equal(header.readInt32BE(15), 0);
+    const trailer = chunks.at(-1)!;
+    assert.equal(trailer.length, 2);
+    assert.equal(trailer.readInt16BE(0), -1);
+    const rows = chunks.slice(1, -1).map((chunk) => {
+      assert.equal(chunk.readInt16BE(0), 4);
+      const fields: (Buffer | null)[] = [];
+      let offset = 2;
+      for (let index = 0; index < 4; index += 1) {
+        const length = chunk.readInt32BE(offset);
+        offset += 4;
+        if (length === -1) {
+          fields.push(null);
+          continue;
+        }
+        fields.push(chunk.subarray(offset, offset + length));
+        offset += length;
+      }
+      assert.equal(offset, chunk.length);
+      return fields;
+    });
+    assert.equal(rows.length, 3);
+    assert.equal(rows[0]![0]!.toString('utf8'), 'ann');
+    assert.equal(rows[0]![1]!.readBigInt64BE(0), 10n);
+    assert.deepEqual(rows[0]![2], Buffer.from([1]));
+    assert.equal(rows[0]![3]!.toString('utf8'), 'x\ty');
+    assert.equal(rows[1]![0]!.toString('utf8'), 'bob"q');
+    assert.equal(rows[1]![1]!.readBigInt64BE(0), 5n);
+    assert.deepEqual(rows[1]![2], Buffer.from([0]));
+    assert.equal(rows[1]![3]!.toString('utf8'), 'line1\nline2');
+    assert.equal(rows[2]![0]!.toString('utf8'), 'cat');
+    assert.equal(rows[2]![1]!.readBigInt64BE(0), 20n);
+    assert.deepEqual(rows[2]![2], Buffer.from([1]));
+    assert.equal(rows[2]![3], null);
+    const command = messages.find((message) => message.type === 'C');
+    assert.equal(command?.payload.toString('utf8').replace(/\0$/, ''), 'COPY 3');
+
+    client.sendQuery('COPY (SELECT name FROM orders WHERE amount > 1000) TO STDOUT WITH (FORMAT binary)');
+    const empty = await client.readUntilReady();
+    assert.equal(empty[0]!.type, 'H');
+    assert.equal(empty[0]!.payload[0], 1);
+    assert.equal(empty[0]!.payload.readInt16BE(1), 1);
+    const emptyChunks = empty.filter((message) => message.type === 'd').map((message) => message.payload);
+    assert.equal(emptyChunks.length, 2);
+    assert.ok(emptyChunks[0]!.subarray(0, 11).equals(COPY_BINARY_SIGNATURE));
+    assert.equal(emptyChunks[1]!.readInt16BE(0), -1);
+    assert.equal(
+      empty.find((message) => message.type === 'C')?.payload.toString('utf8').replace(/\0$/, ''),
+      'COPY 0',
+    );
+
+    client.sendQuery('COPY orders TO STDOUT WITH (FORMAT binary, HEADER false)');
+    const tableBinary = await client.readUntilReady();
+    assert.equal(tableBinary[0]!.type, 'H');
+    assert.equal(tableBinary[0]!.payload[0], 1);
+    assert.equal(
+      tableBinary.find((message) => message.type === 'C')?.payload.toString('utf8').replace(/\0$/, ''),
+      'COPY 3',
+    );
+    client.destroy();
+  } finally {
+    await env.close();
+  }
+});
+
 test('COPY rejects errors, write direction and extended protocol with named SQLSTATEs', async () => {
   const env = await startEnv();
   try {
     const client = await connectTrusted(env.pgPort);
     for (const [sql, code] of [
-      ['COPY orders TO STDOUT', '0A000'],
       ['COPY orders FROM STDIN', '25006'],
       ['COPY (SELECT name FROM orders) FROM STDIN', '25006'],
-      ['COPY (SELECT name FROM orders) TO STDOUT WITH (FORMAT binary)', '0A000'],
+      ['COPY orders TO STDOUT WITH (FORMAT binary, HEADER)', '0A000'],
       ['COPY (SELECT name FROM orders) TO STDOUT WITH (BOGUS 1)', '42601'],
       ['COPY (SELECT name FROM missing_table) TO STDOUT', '42P01'],
+      ['COPY missing_table TO STDOUT', '42P01'],
+      ['COPY "orders" TO STDOUT', '0A000'],
       ['COPY (SELECT 1) TO STDOUT', '0A000'],
     ] as const) {
       client.sendQuery(sql);
@@ -498,7 +722,9 @@ test('real psql \\copy reads COPY ... TO STDOUT output end to end', { skip: !psq
     const text = await run("COPY (SELECT name, amount FROM orders WHERE amount >= 10) TO STDOUT WITH (DELIMITER '|', NULL '-')");
     assert.equal(text.status, 0);
     assert.equal(text.stdout, 'ann|10\ncat|20\n');
-    await assert.rejects(run('COPY (SELECT name FROM orders) TO STDOUT WITH (FORMAT binary)'));
+    const table = await run('COPY orders (name, amount) TO STDOUT WITH (FORMAT csv, HEADER)');
+    assert.equal(table.status, 0);
+    assert.equal(table.stdout, 'name,amount\nann,10\n"bob""q",5\ncat,20\n');
   } finally {
     await env.close();
   }

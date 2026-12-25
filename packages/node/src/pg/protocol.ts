@@ -330,19 +330,19 @@ export function rowDescription(columns: readonly ColumnSpec[]): Buffer {
 
 /**
  * Start a COPY ... TO STDOUT stream. The overall format byte and every
- * per-column format code are zero (text); COPY never uses binary here.
+ * per-column format code are zero for text or CSV, and one for binary.
  */
-export function copyOutResponse(columnFormats: readonly number[]): Buffer {
+export function copyOutResponse(columnFormats: readonly number[], overallFormat = 0): Buffer {
   const payload = Buffer.allocUnsafe(3 + columnFormats.length * 2);
-  payload.writeUInt8(0, 0);
+  payload.writeUInt8(overallFormat, 0);
   payload.writeInt16BE(columnFormats.length, 1);
   columnFormats.forEach((code, index) => payload.writeInt16BE(code, 3 + index * 2));
   return frame('H', payload);
 }
 
-/** One CopyData message carrying a single formatted row (newline included). */
-export function copyData(text: string): Buffer {
-  return frame('d', Buffer.from(text, 'utf8'));
+/** One CopyData message carrying a formatted text/CSV row or binary chunk. */
+export function copyData(text: string | Buffer): Buffer {
+  return frame('d', typeof text === 'string' ? Buffer.from(text, 'utf8') : text);
 }
 
 export function copyDone(): Buffer {

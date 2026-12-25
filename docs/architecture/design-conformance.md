@@ -5271,6 +5271,50 @@ document faces over committed ontology records, with an `ontology` startup block
   recorded above: no remote N-Quads/TriG dataset media, no update-time `SERVICE`, `owl-rdf-based`
   has no separate rule set, no RIF, and no classification cache.
 
+## D-N6ai corrections (PostgreSQL wire table COPY and binary COPY)
+
+- **Gap.** The read-only PostgreSQL wire surface accepted only `COPY (query) TO STDOUT` in text and CSV
+  formats. `COPY <table> TO STDOUT`, column lists and `FORMAT binary` were refused, so standard
+  PostgreSQL data-export paths (`pg_dump`-style binary copies and table copies) could not use NovaDB.
+- **Implementation.** `packages/node/src/pg/copy.ts` extends `CopyOptions.format` to `text | csv |
+  binary`, parses `COPY <table> [(column, ...)] TO STDOUT [WITH] (option, ...)` and translates the table
+  form to a read-only `SELECT * FROM <table>` or `SELECT <columns> FROM <table>` after validating table
+  and column identifiers against the SQL subset (quoted or qualified names and illegal identifiers are
+  `0A000`, empty or malformed column lists are `42601`). Binary mode refuses `HEADER` (when true),
+  `DELIMITER`, `NULL`, `QUOTE` and `ESCAPE` with `0A000` and accepts `HEADER false`. `formatCopyBinary`
+  emits the 19-byte PGCOPY header (signature, zero flags, zero header-extension length), one `CopyData`
+  chunk per row (field count, network-order field lengths with `-1` for NULL, and field payloads) and a
+  `-1` trailer; column OIDs are inferred across every row value (bool 16, int8 20 for safe integers,
+  float8 701, text 25, json 114, and text 25 for mixed columns) so heterogeneous JSON rows remain
+  decodable. `pg/protocol.ts` lets `copyOutResponse` carry the overall format byte and `copyData` carry
+  raw binary chunks, and `pg/session.ts` branches `#executeCopy` on the format while keeping cursor
+  pagination and the envelope notice.
+- **Correctness.** Binary field layouts follow the PostgreSQL binary COPY specification: the signature is
+  exactly `PGCOPY\n\377\r\n\0`, integers and doubles are big-endian, text and JSON fields are raw
+  UTF-8 bytes, NULL is length `-1`, and the stream ends with a `-1` field count. Because OIDs are derived
+  from all values rather than the first sample, a column that mixes numbers and strings is announced as
+  text and encoded with text semantics; values outside the safe-integer range downgrade to float8. The
+  table form reuses the same query kernel, authorization check and pagination as `COPY (query)`, so a
+  missing table still maps to `42P01`, and it has no write path. `COPY ... FROM` stays `25006` and
+  extended-protocol `Parse` of `COPY` stays `0A000`.
+- **Tests and gate evidence.** `packages/node/test/pg-copy.test.ts` grows from 7 to 9 tests: parser cases
+  for table names, column lists and binary options (plus new `0A000`/`42601` rejection cases), a
+  `formatCopyBinary` unit test covering every inferred OID, nulls, unsafe integers, mixed columns,
+  scalar results and empty results, and a real PostgreSQL-wire test that decodes the binary header,
+  rows and trailer for query and table forms. The real `psql` test also covers a table/column COPY.
+  Local `pnpm run verify` exits 0 with 1071 tests (1070 pass, one `psql` skip, zero fail), all 145 source
+  files at or above 95 percent in all four dimensions (115 at 100 percent; `pg/copy.ts`
+  100/100/100/99.27, `pg/protocol.ts` 100/100/100/100, `pg/session.ts` 100/100/100/99.31), lint
+  clean across 323 modules and layout gate 11
+  packages with zero deviations. `pnpm run verify:sparql` still reads 68/68 positive syntax, 41/41
+  negative syntax, 327/327 query evaluation with 4 named unsupported (all RIF), 42/42 positive update
+  syntax, 21/21 negative update syntax, 94/94 update evaluation, and per-regime 36/36 `RDFS`, 3/3 `RDF`,
+  1/1 `D`, 26/26 `OWL-Direct`.
+- **Honest remaining.** `COPY ... FROM`, server-side files (`TO '/path'`) and extended-protocol `COPY`
+  remain unsupported and are refused by name. `FORCE_QUOTE`, `FORCE_NOT_NULL`, `FORCE_NULL` and
+  `ENCODING` options are not parsed. Other recorded gaps stay unchanged: RIF, `owl-rdf-based` rule set,
+  update-time `SERVICE`, remote N-Quads/TriG dataset media and classification cache.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
