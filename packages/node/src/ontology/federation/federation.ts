@@ -4,6 +4,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -31,31 +32,75 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 export const SERVICE_QUOTA_WINDOW_MS = 60_000;
 /** Header echoed to remote SPARQL endpoints to identify the caller. */
 export const SERVICE_FEDERATION_HEADER = 'x-novadb-federation';
+/** Lock directory guarding shared cache maintenance across processes. */
+export const SERVICE_CACHE_LOCK_FILE = '.lock';
+/** File carrying the shared cache invalidation generation token. */
+export const SERVICE_CACHE_GENERATION_FILE = '.generation';
+/** Age after which a leftover shared cache lock is considered stale. */
+export const SERVICE_CACHE_LOCK_STALE_MS = 30_000;
+
+/** Denial returned when a global or per-endpoint federation quota window is full. */
+export interface FederationQuotaDenial {
+  /** Seconds until a slot in the blocking window expires. */
+  readonly retryAfterSeconds: number;
+  /** Which window blocked the request. */
+  readonly scope: 'global' | 'endpoint';
+  /** Requests-per-minute limit of the blocking window. */
+  readonly limit: number;
+}
 
 /**
- * Shared outbound federation state: one sliding-window request quota and one
+ * Shared outbound federation state: one sliding-window request quota, optional
+ * per-endpoint sliding windows layered under the global quota, and one
  * monotonic fetch sequence shared by every client bound to the same state.
  */
 export class FederationOutboundState {
   readonly #limit: number;
+  readonly #endpointLimits: ReadonlyMap<string, number>;
   #timestamps: number[] = [];
+  readonly #endpointTimestamps = new Map<string, number[]>();
   #fetchLsn = 0;
 
-  constructor(quotaPerMinute: number) {
+  constructor(quotaPerMinute: number, endpointQuotas: Readonly<Record<string, number>> = {}) {
     this.#limit = quotaPerMinute;
+    this.#endpointLimits = new Map(Object.entries(endpointQuotas));
   }
 
   /**
-   * Consume one outbound request slot at `now`. Returns null when a slot is
-   * available, otherwise the retry-after seconds until the oldest slot expires.
+   * Consume one outbound request slot at `now` for an optional endpoint. Both
+   * the global window and the endpoint window must have room; a denied request
+   * consumes no slot from either window. Returns null when a slot is available,
+   * otherwise the retry-after seconds until the oldest slot in the blocking
+   * window expires.
    */
-  reserve(now: number): number | null {
+  reserve(now: number, endpointKey?: string): FederationQuotaDenial | null {
     this.#timestamps = this.#timestamps.filter(
       (timestamp) => timestamp > now - SERVICE_QUOTA_WINDOW_MS,
     );
     if (this.#timestamps.length >= this.#limit) {
       const oldest = this.#timestamps[0]!;
-      return Math.max(1, Math.ceil((oldest + SERVICE_QUOTA_WINDOW_MS - now) / 1000));
+      return {
+        retryAfterSeconds: Math.max(1, Math.ceil((oldest + SERVICE_QUOTA_WINDOW_MS - now) / 1000)),
+        scope: 'global',
+        limit: this.#limit,
+      };
+    }
+    const endpointLimit =
+      endpointKey === undefined ? undefined : this.#endpointLimits.get(endpointKey);
+    if (endpointKey !== undefined && endpointLimit !== undefined) {
+      const window = (this.#endpointTimestamps.get(endpointKey) ?? []).filter(
+        (timestamp) => timestamp > now - SERVICE_QUOTA_WINDOW_MS,
+      );
+      this.#endpointTimestamps.set(endpointKey, window);
+      if (window.length >= endpointLimit) {
+        const oldest = window[0]!;
+        return {
+          retryAfterSeconds: Math.max(1, Math.ceil((oldest + SERVICE_QUOTA_WINDOW_MS - now) / 1000)),
+          scope: 'endpoint',
+          limit: endpointLimit,
+        };
+      }
+      window.push(now);
     }
     this.#timestamps.push(now);
     return null;
@@ -272,11 +317,13 @@ export class ServiceFederationClient {
   readonly #cost = new Map<string, EndpointCostAccumulator>();
   readonly #directory: string | null;
   readonly #monotonic: () => number;
+  #generation = '';
+  #generationLoaded = false;
   #stats = { ttlHits: 0, revalidations: 0, fetches: 0, evictions: 0 };
 
   constructor(
     config: ServiceFederationConfig,
-    state = new FederationOutboundState(config.quotaPerMinute),
+    state = new FederationOutboundState(config.quotaPerMinute, config.endpointQuotas),
     monotonic: () => number = () => performance.now(),
   ) {
     this.#config = config;
@@ -308,6 +355,48 @@ export class ServiceFederationClient {
   /** Snapshot of the cross-query slice cache counters and current entry count. */
   cacheStats(): ServiceFederationCacheStats {
     return { ...this.#stats, entries: this.#cache.size };
+  }
+
+  /**
+   * Drop cached SERVICE slices. A shared cache directory receives a new
+   * invalidation generation atomically, so every client sharing the directory
+   * clears its in-memory entries on its next lookup and ignores slices
+   * persisted under older generations. Process-local caches are cleared
+   * directly.
+   */
+  invalidateCache(): void {
+    this.#cache.clear();
+    if (this.#directory === null) return;
+    const token = `${Date.now().toString(36)}-${randomBytes(8).toString('hex')}`;
+    try {
+      mkdirSync(this.#directory, { recursive: true, mode: 0o700 });
+      const file = join(this.#directory, SERVICE_CACHE_GENERATION_FILE);
+      const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+      writeFileSync(tmp, token, { encoding: 'utf8', mode: 0o600 });
+      renameSync(tmp, file);
+      this.#syncGeneration();
+    } catch {
+      // Invalidation is best effort; the local in-memory cache is already cleared.
+    }
+  }
+
+  #syncGeneration(): void {
+    if (this.#directory === null) return;
+    let current = '';
+    try {
+      current = readFileSync(join(this.#directory, SERVICE_CACHE_GENERATION_FILE), 'utf8');
+    } catch {
+      current = '';
+    }
+    if (!this.#generationLoaded) {
+      this.#generationLoaded = true;
+      this.#generation = current;
+      return;
+    }
+    if (current !== this.#generation) {
+      this.#generation = current;
+      this.#cache.clear();
+    }
   }
 
   #observe(endpointKey: string, latencyMs: number, rows: number, failed: boolean): void {
@@ -403,6 +492,7 @@ export class ServiceFederationClient {
     if (
       !isPlainObject(parsed) ||
       parsed.cacheKey !== cacheKey ||
+      parsed.generation !== this.#generation ||
       typeof parsed.etag !== 'string' ||
       typeof parsed.body !== 'string' ||
       typeof parsed.storedAt !== 'number' ||
@@ -465,6 +555,7 @@ export class ServiceFederationClient {
     const file = this.#cacheFile(cacheKey);
     const payload = JSON.stringify({
       cacheKey,
+      generation: this.#generation,
       etag: entry.etag,
       storedAt: entry.storedAt,
       body: entry.body,
@@ -476,9 +567,36 @@ export class ServiceFederationClient {
       const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
       writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600 });
       renameSync(tmp, file);
-      this.#prunePersisted();
+      this.#maintainPersisted();
     } catch {
       // Shared caching is best effort; a filesystem error must not fail a query.
+    }
+  }
+
+  #maintainPersisted(): void {
+    const lockPath = join(this.#directory!, SERVICE_CACHE_LOCK_FILE);
+    if (!this.#acquireCacheLock(lockPath)) return;
+    try {
+      this.#prunePersisted();
+    } finally {
+      rmSync(lockPath, { recursive: true, force: true });
+    }
+  }
+
+  #acquireCacheLock(lockPath: string): boolean {
+    try {
+      mkdirSync(lockPath, { mode: 0o700 });
+      return true;
+    } catch {
+      // An existing lock is stolen only after it has gone stale.
+    }
+    try {
+      if (Date.now() - statSync(lockPath).mtimeMs <= SERVICE_CACHE_LOCK_STALE_MS) return false;
+      rmSync(lockPath, { recursive: true, force: true });
+      mkdirSync(lockPath, { mode: 0o700 });
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -498,6 +616,7 @@ export class ServiceFederationClient {
   }
 
   #lookup(cacheKey: string, endpointKey: string): CachedServiceSlice | undefined {
+    this.#syncGeneration();
     const memory = this.#cache.get(cacheKey);
     if (memory !== undefined) {
       this.#touch(cacheKey, memory);
@@ -511,6 +630,7 @@ export class ServiceFederationClient {
 
   #store(cacheKey: string, entry: CachedServiceSlice): void {
     if (!this.#config.cache.enabled) return;
+    this.#syncGeneration();
     this.#remember(cacheKey, entry);
     this.#writePersisted(cacheKey, entry);
   }
@@ -546,13 +666,19 @@ export class ServiceFederationClient {
       this.#stats.ttlHits += 1;
       return cached.slice;
     }
-    const retryAfterSeconds = this.#state.reserve(now);
-    if (retryAfterSeconds !== null) {
-      return sliceFailure(
-        'SERVICE_QUOTA_EXCEEDED',
-        `service quota of ${this.#config.quotaPerMinute} requests per minute is exhausted`,
-        { quotaPerMinute: this.#config.quotaPerMinute, retryAfterSeconds },
-      );
+    const denial = this.#state.reserve(now, endpointKey);
+    if (denial !== null) {
+      const message =
+        denial.scope === 'endpoint'
+          ? `service quota of ${denial.limit} requests per minute for endpoint ${endpointKey} is exhausted`
+          : `service quota of ${this.#config.quotaPerMinute} requests per minute is exhausted`;
+      return sliceFailure('SERVICE_QUOTA_EXCEEDED', message, {
+        quotaPerMinute: this.#config.quotaPerMinute,
+        retryAfterSeconds: denial.retryAfterSeconds,
+        ...(denial.scope === 'endpoint'
+          ? { endpoint: endpointKey, endpointQuotaPerMinute: denial.limit }
+          : {}),
+      });
     }
     this.#stats.fetches += 1;
     const ifNoneMatch = cached === undefined ? null : cached.etag;

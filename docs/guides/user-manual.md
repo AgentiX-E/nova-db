@@ -239,7 +239,7 @@ Errors use `application/problem+json`:
 | `BAD_FEDERATED_RESPONSE` | 422 | Remote SPARQL response was not valid JSON or not a valid SPARQL JSON result set, remote graph RDF was malformed, or a `304` revalidation returned an `ETag` that differs from the cached anchor (`context.reason: "etag-mismatch"`); `context.reason` names the defect |
 | `SERVICE_TIMEOUT` | 503 | Remote `SERVICE` or remote graph fetch exceeded `federation.timeoutMs`; retryable |
 | `FEDERATED_REMOTE_FAILED` | 503 | Remote `SERVICE` endpoint or remote graph source was unreachable, returned a non-2xx status (including an uncached `304`, `context.status: 304`), or answered an unsafe redirect (`context.reason` is `redirect-loop`, `redirect-limit`, `redirect-without-location` or `redirect-invalid-location`); retryable, `context.status` is the status or `null` |
-| `SERVICE_QUOTA_EXCEEDED` | 429 | Sliding one-minute `federation.quotaPerMinute` window is exhausted; `Retry-After` and `context.retryAfterSeconds` are present |
+| `SERVICE_QUOTA_EXCEEDED` | 429 | Sliding one-minute `federation.quotaPerMinute` window is exhausted, or the optional per-endpoint `federation.endpointQuotas` window for the called endpoint is exhausted; `Retry-After` and `context.retryAfterSeconds` are present, and an endpoint-window denial adds `context.endpoint` and `context.endpointQuotaPerMinute` |
 | `SPARQL_POISON_GRAPH` | 422 | Property path visited more than 1024 distinct nodes, a remote `SERVICE` slice exceeded `federation.maxPathNodes` bindings, or a remote graph document exceeded `federation.maxPathNodes` triples (`context.seen`/`maxNodes`) |
 | `WRITE_STATEMENT_REJECTED` | 422 | SPARQL update statement (`INSERT`, `DELETE`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD`, `WITH`) sent to a read-only query channel (`application/sparql-query` body, form `query=` text or `POST /queries`), or form `update=`/`query=` fields and `?update=` on GET; SPARQL 1.1 Update runs on `POST /sparql` with `application/sparql-update` or form `update=` |
 | `SPARQL_UPDATE_UNSUPPORTED` | 422 | Graph Store `PATCH` payload is not a single `INSERT DATA`/`DELETE DATA` block with optional `PREFIX`/`BASE` directives |
@@ -412,7 +412,10 @@ POSTed as `application/sparql-query` with `accept: application/sparql-results+js
 and never carry local watermark, manifest, group or epoch fields. Each fetch has a hard
 `federation.timeoutMs` deadline (default 600 ms), consumes one slot of the sliding 60-second
 `federation.quotaPerMinute` window (default 1000, `429 SERVICE_QUOTA_EXCEEDED` with
-`Retry-After` on exhaustion) and must provide an `ETag`; otherwise the query fails with
+`Retry-After` on exhaustion); the optional `federation.endpointQuotas` block adds an independent
+per-minute window for each allowlisted endpoint keyed by normalized `${origin}${pathname}`
+(positive integer limits, default `{}`), every request must fit both windows, and a denial
+consumes no slot in either. Each fetch must provide an `ETag`; otherwise the query fails with
 `422 FEDERATED_SNAPSHOT_UNANCHORED`. Remote bindings are parsed as SPARQL JSON results into
 IRI and literal terms (blank nodes and unknown term types are rejected with
 `422 BAD_FEDERATED_RESPONSE`); more than `federation.maxPathNodes` bindings (default 64) are
@@ -431,7 +434,12 @@ by `sha256(endpoint + query)`) so independent processes or nodes mounting the sa
 share TTL hits and `If-None-Match` validators; `maxEntries` prunes the oldest files by mtime,
 malformed or mismatched entries are ignored and overwritten on the next fetch, filesystem
 errors fall back to process-local caching without failing the query, and a disabled cache never
-creates or reads the directory. The frozen slice is joined
+creates or reads the directory. `ServiceFederationClient.invalidateCache()` clears the local cache
+and, with a shared directory, atomically writes a new `.generation` token so every client sharing
+the directory drops its in-memory entries on its next lookup and ignores slices persisted under an
+older generation; shared-cache pruning takes a non-blocking `.lock` directory, skips maintenance
+while another process holds a fresh lock, and steals a lock older than 30 seconds. The frozen
+slice is joined
 deterministically with the local solutions by shared-variable compatibility, so repeated
 identical service patterns share one fetch. A federated response sets `federated: true`, `verdict: "UNVERIFIED"` and
 `anchors[]` entries `{etag, bodyDigest, fetchSnapshotDigest, fetchLsn, localWatermark,
@@ -477,7 +485,8 @@ a missing non-HTTP IRI contributes an empty graph without federation marking, an
 `default-graph-uri`/`named-graph-uri` selections override `FROM`/`FROM NAMED` without any
 dereferencing. Each remote graph relabels its blank nodes with `rg<index>_`; the client shares
 `FederationOutboundState` with `ServiceFederationClient`, so remote graph fetches and `SERVICE`
-clauses draw from the same `federation.quotaPerMinute` window and `fetchLsn` sequence. Any
+clauses draw from the same `federation.quotaPerMinute` and per-endpoint `federation.endpointQuotas`
+windows and `fetchLsn` sequence. Any
 query whose dataset includes a remote graph is marked `federated: true`, `verdict:
 "UNVERIFIED"` with one anchor per remote graph in `anchors[]` (before any `SERVICE` anchors)
 and `FEDERATED_INSTANT_BOUNDARY` in `boundary.uncovered`, even without a `SERVICE` clause.
@@ -2206,7 +2215,7 @@ through the control plane).
 | Request limits | `limits.maxBodyBytes`, `limits.maxItemBytes`, `limits.maxBatchItems`, `limits.defaultPageSize`, `limits.maxPageSize`, `limits.requestsPerMinute`, `limits.monitorOutOfOrderWindowMs` | startup | `1048576`, `262144`, `1000`, `100`, `1000`, `600`, `0` (out-of-order window `0`–`86400000` ms) |
 | PostgreSQL wire | `pg.enabled`, `pg.host`, `pg.port`, `pg.users`, `pg.hba`, `pg.tls`, `pg.requireTls` | startup | disabled, `127.0.0.1`, `5432`, `[]`, `[]`, `null`, `false` |
 | MQS Kafka wire | `mqs.kafka.enabled`, `mqs.kafka.host`, `mqs.kafka.port`, `mqs.kafka.tenant`, `mqs.kafka.requireSasl`, `mqs.kafka.users`, `mqs.kafka.tls` | startup | disabled, `127.0.0.1`, `9092`, `default`, `false`, `[]`, `null`; `tls` is `null` or `{port=9093, key, cert, ca}`; user `password` is hashed to SHA-256 at parse time; `enabled` requires `extensions.mqs` |
-| SPARQL SERVICE federation | `federation.allow`, `federation.authToken`, `federation.timeoutMs`, `federation.quotaPerMinute`, `federation.maxPathNodes`, `federation.pushdown.maxRows`, `federation.pushdown.maxChunks`, `federation.pushdown.adaptive`, `federation.cache.enabled`, `federation.cache.maxEntries`, `federation.cache.ttlMs`, `federation.cache.directory` | startup | `[]`, `null`, `600`, `1000`, `64`, `64` (`1`–`4096`), `8` (`1`–`64`), `false`, `true`, `128` (`1`–`4096`), `0` (`0`–`600000` ms), `null` (non-empty path to share the cache across processes on a common volume) |
+| SPARQL SERVICE federation | `federation.allow`, `federation.authToken`, `federation.timeoutMs`, `federation.quotaPerMinute`, `federation.endpointQuotas`, `federation.maxPathNodes`, `federation.pushdown.maxRows`, `federation.pushdown.maxChunks`, `federation.pushdown.adaptive`, `federation.cache.enabled`, `federation.cache.maxEntries`, `federation.cache.ttlMs`, `federation.cache.directory` | startup | `[]`, `null`, `600`, `1000`, `{}` (allowlisted endpoint key to per-minute integer limit in `1`–`1000000`), `64`, `64` (`1`–`4096`), `8` (`1`–`64`), `false`, `true`, `128` (`1`–`4096`), `0` (`0`–`600000` ms), `null` (non-empty path to share the cache across processes on a common volume) |
 
 Secret material is never stored in configuration values: `llm.apiKeyRef` and
 `embedding.apiKeyRef` name an environment variable or secret-store key. The value is

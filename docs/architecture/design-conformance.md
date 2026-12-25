@@ -5219,6 +5219,58 @@ document faces over committed ontology records, with an `ontology` startup block
   rows only; there is no join-order or endpoint selection cost model, no per-endpoint quota, and
   no latency percentiles beyond EWMA means.
 
+## D-N6ah corrections (endpoint-scoped federation quota, cache invalidation bus and maintenance lock)
+
+- **Gap.** Shared SERVICE cache entries could only be invalidated process-locally, and independent
+  processes sharing `federation.cache.directory` had no way to learn that cached slices were
+  invalidated; pruning ran without coordination between writers. Outbound federation admission had
+  only the global `federation.quotaPerMinute` window, so one busy remote endpoint could exhaust the
+  budget for every other endpoint.
+- **Implementation.** `packages/node/src/ontology/federation/federation.ts` adds
+  `federation.endpointQuotas` sliding windows on `FederationOutboundState` layered under the shared
+  global window: a request is admitted only when both windows have room, and a denial consumes no
+  slot in either window; `SERVICE_QUOTA_EXCEEDED` carries `context.endpoint` and
+  `context.endpointQuotaPerMinute` when an endpoint window blocks.
+  `ServiceFederationClient.invalidateCache()` clears the local cache and atomically writes a
+  `.generation` token into the shared directory; clients sync that token on lookup and store, clear
+  their in-memory cache when it changes, and reject persisted entries stamped with an older
+  generation. Shared-cache pruning takes a non-blocking `.lock` directory: a fresh lock held
+  elsewhere skips pruning for that write, and a lock older than `SERVICE_CACHE_LOCK_STALE_MS` (30 s)
+  is stolen before retrying. `packages/specs/src/core/config.ts` and `packages/node/src/config.ts`
+  add `federation.endpointQuotas` (normalized allowlisted endpoint to integer limit in
+  `[1, 1000000]`, duplicates after normalization rejected, default `{}` frozen), and the HTTP server
+  shares the endpoint windows between SERVICE and remote graph clients.
+- **Correctness.** Both quota windows are checked before either timestamp list is mutated, so a
+  denied request cannot leak capacity; the global limit remains an upper bound even when an
+  endpoint limit is higher. Invalidation is an atomic rename of a generation file; an invalidation
+  race makes a client either observe the old generation or the new one, never an inconsistent
+  half-written entry. Persisted entries without a matching generation fail closed to a network fetch
+  and are replaced, preserving the D-N6ag tamper-resistance contract. Lock acquisition uses atomic
+  `mkdir`, skips maintenance rather than blocking the query path when contended, and steals only
+  stale locks; filesystem errors stay best effort.
+- **Tests and gate evidence.** `packages/node/test/federation-outbound-control.test.ts` adds 5
+  tests with real HTTP SPARQL/graph servers and fresh temp directories: layered global and endpoint
+  windows (including window expiry and no-slot-consumed on denial), per-endpoint SERVICE denial
+  with named context without spending global slots, remote-graph endpoint/global denials,
+  invalidation generation clearing a peer's memory and rejecting older persisted entries plus
+  process-local and unwritable-directory invalidation, and lock contention skipping pruning and
+  stale lock stealing. `packages/node/test/service-federation.test.ts` adds an HTTP route test for
+  `federation.endpointQuotas`; `packages/node/test/config.test.ts` extends the endpoint quota matrix.
+  Local `pnpm run verify` exits 0: 1069 real tests (1068 pass, one `psql` skip, zero fail), all 145
+  source files at or above 95 percent in all four dimensions (116 at 100 percent;
+  `ontology/federation/federation.ts` 99.28/99.28/100/97.05, `ontology/federation/remote-graph.ts`
+  100/100/100/99.08, `service/federation.ts` 100/100/100/100), lint clean across 323 modules and
+  layout gate 11 packages with zero deviations. `pnpm run verify:sparql` still reads 68/68 positive
+  syntax, 41/41 negative syntax, 327/327 query evaluation with 4 named unsupported (all RIF), 42/42
+  positive update syntax, 21/21 negative update syntax, 94/94 update evaluation, and per-regime
+  36/36 `RDFS`, 3/3 `RDF`, 1/1 `D`, 26/26 `OWL-Direct`.
+- **Honest remaining.** The invalidation generation and lock coordinate processes on a common
+  filesystem only; there is no network invalidation protocol between nodes with separate volumes,
+  and lock contention skips pruning (a later write prunes). Per-endpoint quotas are fixed windows
+  without latency percentiles, connection selection or join-order cost models. Other gaps stay as
+  recorded above: no remote N-Quads/TriG dataset media, no update-time `SERVICE`, `owl-rdf-based`
+  has no separate rule set, no RIF, and no classification cache.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

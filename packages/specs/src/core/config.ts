@@ -103,6 +103,12 @@ export interface ServiceFederationConfig {
   readonly authToken: string | null;
   readonly timeoutMs: number;
   readonly quotaPerMinute: number;
+  /**
+   * Per-endpoint requests-per-minute limits keyed by normalized allowlist
+   * endpoint. Every endpoint still shares the global `quotaPerMinute` window;
+   * an endpoint without an entry is bounded only by the global window.
+   */
+  readonly endpointQuotas?: Readonly<Record<string, number>>;
   readonly maxPathNodes: number;
   readonly pushdown: ServiceFederationPushdownConfig;
   readonly cache: ServiceFederationCacheConfig;

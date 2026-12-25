@@ -28,10 +28,12 @@ test('parseUserConfig applies documented defaults', () => {
     authToken: null,
     timeoutMs: 600,
     quotaPerMinute: 1000,
+    endpointQuotas: {},
     maxPathNodes: 64,
     pushdown: { maxRows: 64, maxChunks: 8, adaptive: false },
     cache: { enabled: true, maxEntries: 128, ttlMs: 0, directory: null },
   });
+  assert.ok(Object.isFrozen(config.federation.endpointQuotas));
   assert.ok(Object.isFrozen(config.federation.pushdown));
   assert.ok(Object.isFrozen(config.federation.cache));
   assert.ok(Object.isFrozen(config));
@@ -336,6 +338,10 @@ test('parseUserConfig validates and normalizes the federation service block', ()
       authToken: 'secret',
       timeoutMs: 50,
       quotaPerMinute: 7,
+      endpointQuotas: {
+        'https://data.example.org:443/sparql': 3,
+        'http://localhost:9999/endpoint': 5,
+      },
       maxPathNodes: 12,
       pushdown: { maxRows: 16, maxChunks: 4, adaptive: true },
       cache: { enabled: false, maxEntries: 32, ttlMs: 250, directory: '/tmp/shared-cache' },
@@ -346,13 +352,19 @@ test('parseUserConfig validates and normalizes the federation service block', ()
     authToken: 'secret',
     timeoutMs: 50,
     quotaPerMinute: 7,
+    endpointQuotas: {
+      'https://data.example.org/sparql': 3,
+      'http://localhost:9999/endpoint': 5,
+    },
     maxPathNodes: 12,
     pushdown: { maxRows: 16, maxChunks: 4, adaptive: true },
     cache: { enabled: false, maxEntries: 32, ttlMs: 250, directory: '/tmp/shared-cache' },
   });
+  assert.ok(Object.isFrozen(parsed.federation.endpointQuotas));
   const defaults = parseUserConfig({ ...base, federation: { allow: [] } });
   assert.equal(defaults.federation.authToken, null);
   assert.equal(defaults.federation.timeoutMs, 600);
+  assert.deepEqual(defaults.federation.endpointQuotas, {});
   assert.deepEqual(defaults.federation.pushdown, { maxRows: 64, maxChunks: 8, adaptive: false });
   assert.deepEqual(defaults.federation.cache, {
     enabled: true,
@@ -425,6 +437,51 @@ test('parseUserConfig validates and normalizes the federation service block', ()
     [{ cache: { directory: '' } }, 'federation.cache.directory: must be a non-empty string or null'],
     [{ cache: { directory: '   ' } }, 'federation.cache.directory: must be a non-empty string or null'],
     [{ cache: { directory: 5 } }, 'federation.cache.directory: must be a non-empty string or null'],
+    [{ endpointQuotas: 'x' }, 'federation.endpointQuotas: must be an object'],
+    [{ endpointQuotas: [] }, 'federation.endpointQuotas: must be an object'],
+    [
+      { allow: ['https://example.org/sparql'], endpointQuotas: { 'not a url': 5 } },
+      'federation.endpointQuotas[not a url]: must be a valid URL',
+    ],
+    [
+      { allow: ['https://example.org/sparql'], endpointQuotas: { 'ftp://example.org/sparql': 5 } },
+      'federation.endpointQuotas[ftp://example.org/sparql]: must use http or https',
+    ],
+    [
+      {
+        allow: ['https://example.org/sparql'],
+        endpointQuotas: { 'https://user:pw@example.org/sparql': 5 },
+      },
+      'federation.endpointQuotas[https://user:pw@example.org/sparql]: must not carry credentials, query or fragment',
+    ],
+    [
+      { allow: ['https://example.org/sparql'], endpointQuotas: { 'https://other.example/sparql': 5 } },
+      'federation.endpointQuotas[https://other.example/sparql]: must reference an allowlisted endpoint',
+    ],
+    [
+      {
+        allow: ['https://example.org/sparql'],
+        endpointQuotas: { 'https://example.org/sparql': 0 },
+      },
+      'federation.endpointQuotas[https://example.org/sparql]: must be in [1, 1000000]',
+    ],
+    [
+      {
+        allow: ['https://example.org/sparql'],
+        endpointQuotas: { 'https://example.org/sparql': 1.5 },
+      },
+      'federation.endpointQuotas[https://example.org/sparql]: must be an integer',
+    ],
+    [
+      {
+        allow: ['https://example.org/sparql'],
+        endpointQuotas: {
+          'https://example.org/sparql': 1,
+          'https://example.org:443/sparql': 2,
+        },
+      },
+      'federation.endpointQuotas[https://example.org:443/sparql]: duplicate endpoint https://example.org/sparql',
+    ],
   ];
   for (const [federation, message] of cases) {
     assert.throws(() => parseUserConfig({ ...base, federation }), { message });

@@ -169,6 +169,7 @@ const FEDERATION_KEYS = new Set([
   'authToken',
   'timeoutMs',
   'quotaPerMinute',
+  'endpointQuotas',
   'maxPathNodes',
   'pushdown',
   'cache',
@@ -585,6 +586,29 @@ function parseFederationEndpoint(value: unknown, path: string): string {
   return `${url.origin}${url.pathname}`;
 }
 
+function parseFederationEndpointQuotas(
+  value: unknown,
+  allow: readonly string[],
+): Readonly<Record<string, number>> {
+  if (value === undefined) return Object.freeze({});
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new ConfigError('federation.endpointQuotas', 'must be an object');
+  }
+  const quotas: Record<string, number> = {};
+  for (const [rawEndpoint, rawQuota] of Object.entries(value)) {
+    const path = `federation.endpointQuotas[${rawEndpoint}]`;
+    const endpoint = parseFederationEndpoint(rawEndpoint, path);
+    if (!allow.includes(endpoint)) {
+      throw new ConfigError(path, 'must reference an allowlisted endpoint');
+    }
+    if (Object.hasOwn(quotas, endpoint)) {
+      throw new ConfigError(path, `duplicate endpoint ${endpoint}`);
+    }
+    quotas[endpoint] = expectInteger(rawQuota, path, 1, 1_000_000);
+  }
+  return Object.freeze(quotas);
+}
+
 function parseFederationPushdown(value: unknown): ServiceFederationPushdownConfig {
   if (value === undefined) {
     return Object.freeze({
@@ -654,6 +678,7 @@ function parseFederation(value: unknown): ServiceFederationConfig {
       authToken: null,
       timeoutMs: DEFAULT_FEDERATION_TIMEOUT_MS,
       quotaPerMinute: DEFAULT_FEDERATION_QUOTA_PER_MINUTE,
+      endpointQuotas: Object.freeze({}),
       maxPathNodes: DEFAULT_FEDERATION_MAX_PATH_NODES,
       pushdown: parseFederationPushdown(undefined),
       cache: parseFederationCache(undefined),
@@ -697,6 +722,7 @@ function parseFederation(value: unknown): ServiceFederationConfig {
     authToken,
     timeoutMs,
     quotaPerMinute,
+    endpointQuotas: parseFederationEndpointQuotas(raw.endpointQuotas, allow),
     maxPathNodes,
     pushdown: parseFederationPushdown(raw.pushdown),
     cache: parseFederationCache(raw.cache),

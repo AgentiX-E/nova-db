@@ -742,7 +742,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const pgServer: PgServer | null = config.pg.enabled
     ? createPgServer({ engine, pg: config.pg, capabilities })
     : null;
-  const federationState = new FederationOutboundState(config.federation.quotaPerMinute);
+  const federationState = new FederationOutboundState(
+    config.federation.quotaPerMinute,
+    config.federation.endpointQuotas,
+  );
   const serviceFederation = new ServiceFederationClient(config.federation, federationState);
   const remoteGraphs = new RemoteGraphClient(config.federation, federationState);
   const sparqlGraphLoader = createSparqlGraphLoader(config.federation);

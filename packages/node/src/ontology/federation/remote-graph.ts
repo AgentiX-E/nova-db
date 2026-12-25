@@ -134,7 +134,7 @@ export class RemoteGraphClient {
 
   constructor(
     config: ServiceFederationConfig,
-    state = new FederationOutboundState(config.quotaPerMinute),
+    state = new FederationOutboundState(config.quotaPerMinute, config.endpointQuotas),
   ) {
     this.#config = config;
     this.#state = state;
@@ -181,13 +181,19 @@ export class RemoteGraphClient {
       this.#touchGraph(cacheKey, cached);
       return { triples: cached.triples, anchor: cached.anchor };
     }
-    const retryAfterSeconds = this.#state.reserve(now);
-    if (retryAfterSeconds !== null) {
-      throw new NovaError(
-        'SERVICE_QUOTA_EXCEEDED',
-        `service quota of ${this.#config.quotaPerMinute} requests per minute is exhausted`,
-        { quotaPerMinute: this.#config.quotaPerMinute, retryAfterSeconds },
-      );
+    const denial = this.#state.reserve(now, endpointKey);
+    if (denial !== null) {
+      const message =
+        denial.scope === 'endpoint'
+          ? `service quota of ${denial.limit} requests per minute for endpoint ${endpointKey} is exhausted`
+          : `service quota of ${this.#config.quotaPerMinute} requests per minute is exhausted`;
+      throw new NovaError('SERVICE_QUOTA_EXCEEDED', message, {
+        quotaPerMinute: this.#config.quotaPerMinute,
+        retryAfterSeconds: denial.retryAfterSeconds,
+        ...(denial.scope === 'endpoint'
+          ? { endpoint: endpointKey, endpointQuotaPerMinute: denial.limit }
+          : {}),
+      });
     }
     this.#stats.fetches += 1;
     const controller = new AbortController();

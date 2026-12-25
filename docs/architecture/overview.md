@@ -1707,6 +1707,18 @@ Description (no simple-entailment IRI is defined); `sd:EntailmentRegime` and
 `sd:EntailmentProfile` are `sd:Feature` subclasses, which is why `sd:feature` is used to
 advertise selectable regimes and the OWL 2 RL profile.
 
+Endpoint-scoped federation quota, cache invalidation and maintenance locking (D-N6ah).
+`federation.endpointQuotas` maps allowlisted normalized endpoints to per-minute limits. Each
+outbound request must fit both the shared global `federation.quotaPerMinute` window and its
+endpoint window; a denied request consumes no slot in either window, and `SERVICE_QUOTA_EXCEEDED`
+names `context.endpoint` and `context.endpointQuotaPerMinute` when the endpoint window blocks.
+`ServiceFederationClient.invalidateCache()` clears the process cache and, with
+`federation.cache.directory`, atomically writes a new `.generation` token; every client sharing
+the directory clears its in-memory cache on its next lookup and ignores slices persisted under an
+older generation. Shared-cache pruning takes a non-blocking `.lock` directory: a fresh lock held by
+another process skips pruning for that write, while a lock older than 30 seconds is stolen, so
+concurrent writers stay lock-free on the data path without pruning each other's entries.
+
 Persistent shared SERVICE slice cache and adaptive pushdown (D-N6ag). `federation.cache.directory`
 persists every frozen SERVICE slice as a JSON file keyed by `sha256(endpoint + query)`: the write
 goes through a unique temp file with mode `0600` and an atomic rename inside a `0700` directory,

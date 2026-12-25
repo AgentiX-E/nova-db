@@ -704,6 +704,32 @@ test('remote timeout, unreachable endpoints, poison payloads and quota exhaustio
   }
 });
 
+test('per-endpoint federation quota is enforced over the HTTP query route', async () => {
+  const quotaRemote = await startRemote(() => ({ etag: '"pq"' }));
+  const quotaUrl = `${quotaRemote.url}/sparql`;
+  const quotaTs = await start({
+    allow: [quotaUrl],
+    quotaPerMinute: 10,
+    endpointQuotas: { [quotaUrl]: 1 },
+  });
+  try {
+    await seedOntology(quotaTs);
+    resultsOf(await sparql(quotaTs, remoteQuery(quotaRemote.url, '?s <urn:remoteName> ?rn')));
+    const exceeded = await sparql(quotaTs, remoteQuery(quotaRemote.url, '?s <urn:remoteName> ?rn'));
+    assert.equal(exceeded.status, 429, JSON.stringify(exceeded.json));
+    assert.ok(exceeded.json !== null);
+    assert.equal(exceeded.json.code, 'SERVICE_QUOTA_EXCEEDED');
+    const context = asRecord(exceeded.json.context);
+    assert.equal(context.endpoint, quotaUrl);
+    assert.equal(context.endpointQuotaPerMinute, 1);
+    assert.equal(context.quotaPerMinute, 10);
+    assert.equal(quotaRemote.requests.length, 1);
+  } finally {
+    await quotaTs.close();
+    await quotaRemote.close();
+  }
+});
+
 test('diagnostics echo the configured federation admission settings without secrets', async () => {
   const ts = await start({
     allow: ['https://data.example.org/sparql'],
