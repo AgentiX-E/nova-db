@@ -1549,15 +1549,27 @@ function parseMultipartContainer(contentType: string | undefined): MultipartCont
   };
 }
 
+/** NUL, C0 controls other than HTAB, and DEL are forbidden inside a part header line. */
+function isPartHeaderControlByte(byte: number): boolean {
+  return (byte < 0x20 && byte !== 0x09) || byte === 0x7f;
+}
+
 /**
- * Decode one raw part header line into text. Header field bodies are US-ASCII
- * with RFC 2047 encoded-words for non-ASCII, but senders also emit raw UTF-8
- * (RFC 6532) or legacy ISO-8859-1 octets. Each line decodes as strict UTF-8
- * when every octet forms a valid UTF-8 sequence and falls back to ISO-8859-1
- * otherwise, so raw non-ASCII names and filenames survive verbatim instead of
- * collapsing into U+FFFD replacement characters.
+ * Decode one raw part header line into text. Raw NUL, other C0 controls except
+ * HTAB and DEL are rejected before decoding because a header line carries only
+ * printable characters, folding whitespace and raw UTF-8/ISO-8859-1 text.
+ * Header field bodies are US-ASCII with RFC 2047 encoded-words for non-ASCII,
+ * but senders also emit raw UTF-8 (RFC 6532) or legacy ISO-8859-1 octets. Each
+ * line decodes as strict UTF-8 when every octet forms a valid UTF-8 sequence
+ * and falls back to ISO-8859-1 otherwise, so raw non-ASCII names and filenames
+ * survive verbatim instead of collapsing into U+FFFD replacement characters.
  */
 function decodeHeaderLineBytes(line: Buffer): string {
+  for (const byte of line) {
+    if (isPartHeaderControlByte(byte)) {
+      multipartMalformed('part header contains a control character');
+    }
+  }
   try {
     return new TextDecoder('utf-8', { fatal: true }).decode(line);
   } catch {

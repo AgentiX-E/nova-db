@@ -6035,6 +6035,46 @@ document faces over committed ontology records, with an `ontology` startup block
   models, the remaining D-O3 coverage packages and Workbench/AI endpoint ablations remain
   open.
 
+## D-N6aw corrections (multipart part header control bytes)
+
+- **Gap.** D-N6av decoded raw header lines losslessly but still accepted raw NUL,
+  other C0 control octets (except HTAB) and DEL inside a part header line; those octets
+  reached parameter and value parsing instead of failing as malformed MIME.
+- **Implementation.** `packages/node/src/http/sparql-protocol.ts` adds
+  `isPartHeaderControlByte` and calls it at the start of `decodeHeaderLineBytes`, before
+  decoding, so every CRLF-delimited header line of both the buffered resolver and the
+  streaming container frame rejects a byte below `0x20` other than HTAB (`0x09`) or DEL
+  (`0x7f`) with `400 E_VALIDATION_FAILED`. The empty header block (a part with no
+  headers) still decodes to no fields, and HTAB-led folded continuation lines stay valid.
+- **Semantics.** Raw controls are refused before any UTF-8/ISO-8859-1 decoding, so
+  multi-byte UTF-8 text and legacy Latin-1 raw header text are unaffected (all bytes of
+  those sequences are `>= 0x80`); a bare CR not followed by LF is a control byte inside
+  the line and is rejected. Streaming reports the identical error at every byte split
+  point because a header block is decoded only after its terminator arrives.
+- **Tests and evidence.** `packages/node/test/multipart-mime-extensions.test.ts` adds 1
+  real test (no mocks) covering NUL, vertical tab, bare CR and DEL header lines plus an
+  HTAB-folded header; `packages/node/test/streaming-bodies.test.ts` adds 1 real test
+  asserting buffered/streaming parity across chunk sizes for NUL, bare CR and DEL.
+  Local `npm run verify` exits 0 with **1131** tests (1130 pass, one `psql` skip, zero
+  fail), all 145 source files at or above 95 percent in every dimension (**116** at 100
+  percent; `http/sparql-protocol.ts` 98.02/98.02/97.56/99.66, with only the wrapper
+  signature/brace statements of `GraphStoreMultipartParser` reported uncovered by the V8
+  merge), lint clean across 333 modules and layout gate 11 packages with zero deviations. `npm run verify:sparql` readings are
+  unchanged (68/68 positive syntax, 41/41 negative syntax, 327/327 query evaluation with
+  4 named unsupported RIF, 42/42 positive update syntax, 21/21 negative update syntax,
+  94/94 update evaluation; regimes 3/3 `RDF`, 36/36 `RDFS`, 1/1 `D`, 26/26
+  `OWL-Direct`).
+- **Honest remaining.** Malformed header lines without a colon (and field names with
+  non-token characters before the colon) are still ignored rather than refused, which
+  existing compatibility tests require; C1 controls cannot be rejected at byte level
+  without rejecting valid UTF-8 continuation bytes; top-level HTTP request headers are
+  decoded by the HTTP server rather than this helper. `start-info` is validated as a
+  media type with nested parameters but not otherwise acted on. The W3C suite has no
+  multipart streaming cases, so this surface is proven by the local equivalence matrix
+  rather than an external manifest. `owl-rdf-based` independent rule sets and
+  classification cache, RIF, cross-volume cache protocol and cost models, the remaining
+  D-O3 coverage packages and Workbench/AI endpoint ablations remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

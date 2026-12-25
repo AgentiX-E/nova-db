@@ -1350,3 +1350,51 @@ test('streaming multipart decodes raw UTF-8 and ISO-8859-1 headers identically a
   assert.deepEqual(streamMultipart(contentType, body, [1]), expected);
   assert.deepEqual(streamMultipart(contentType, body, [3, 5, 7, 11]), expected);
 });
+
+test('streaming multipart mirrors control-byte header failures at every split point', () => {
+  const contentType = 'multipart/form-data; boundary=sb';
+  const cases: readonly (readonly [string, Buffer])[] = [
+    [
+      'NUL',
+      multipartBody('sb', [
+        {
+          headers: [
+            'Content-Disposition: form-data; name="urn:nul\u0000x"',
+            'Content-Type: text/turtle',
+          ],
+          body: '<urn:a> <urn:p> <urn:o> .',
+        },
+      ]),
+    ],
+    [
+      'bare CR',
+      multipartBody('sb', [
+        {
+          headers: [
+            'Content-Disposition: form-data; name="urn:cr\rx"',
+            'Content-Type: text/turtle',
+          ],
+          body: '<urn:a> <urn:p> <urn:o> .',
+        },
+      ]),
+    ],
+    [
+      'DEL',
+      multipartBody('sb', [
+        {
+          headers: [
+            'Content-Disposition: form-data; name="urn:a"',
+            'Content-Type: text/turtle\u007f',
+          ],
+          body: '<urn:a> <urn:p> <urn:o> .',
+        },
+      ]),
+    ],
+  ];
+  for (const [label, body] of cases) {
+    const error = expectSameMultipartError(contentType, body);
+    assert.equal(error.code, 'E_VALIDATION_FAILED', label);
+    assert.equal(error.status, 400, label);
+    assert.match(error.message, /control character/, label);
+  }
+});

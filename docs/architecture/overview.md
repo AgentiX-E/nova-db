@@ -1928,7 +1928,9 @@ continuation sections (`name*0=...; name*1=...`), and `name`/`filename` decode R
 encoded words, with the extended form winning over a plain parameter. Raw non-ASCII header
 octets decode per CRLF line as strict UTF-8 (RFC 6532) with an ISO-8859-1 fallback for
 legacy Latin-1 bytes, so raw UTF-8 and Latin-1 `name`/`filename` values survive verbatim
-instead of becoming U+FFFD (D-N6av). A `multipart/related`
+instead of becoming U+FFFD (D-N6av). Raw NUL, other C0 control octets except HTAB and DEL
+inside a part header line are rejected with `400 E_VALIDATION_FAILED` before decoding
+(D-N6aw). A `multipart/related`
 container requires a `type` parameter, uses it as the default media type of its root part and
 moves the part selected by its `start` parameter (matched against the part `Content-ID`) to the
 front, and its optional RFC 2387 `start-info` parameter must be a media type with valid nested

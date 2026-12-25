@@ -697,3 +697,52 @@ test('raw non-ASCII part headers decode strict UTF-8 per line with ISO-8859-1 fa
   const joined = parts.map((part) => part.target).join('|');
   assert.ok(!joined.includes('\ufffd'));
 });
+
+test('part headers reject raw control bytes while keeping HTAB folds', () => {
+  const malformedHeader = (header: string): NovaError =>
+    expectNovaError(
+      () =>
+        parse(
+          'multipart/form-data; boundary=b',
+          multipartBody('b', [
+            {
+              headers: [
+                header,
+                'Content-Disposition: form-data; name="urn:a"',
+                'Content-Type: text/turtle',
+              ],
+              body: '<urn:a> <urn:p> <urn:o> .',
+            },
+          ]),
+        ),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+
+  for (const [label, header] of [
+    ['NUL', 'Content-Disposition: form-data; name="urn:nul\u0000x"'],
+    ['vertical tab', 'Content-Disposition: form-data; name="urn:vt\u000bx"'],
+    ['bare CR', 'Content-Disposition: form-data; name="urn:cr\rx"'],
+    ['DEL', 'Content-Type: text/turtle\u007f'],
+  ] as const) {
+    const error = malformedHeader(header);
+    assert.match(error.message, /control character/, label);
+  }
+
+  const folded = parse(
+    'multipart/form-data; boundary=b',
+    multipartBody('b', [
+      {
+        headers: [
+          'Content-Disposition: form-data;\r\n\tname="urn:folded"',
+          'Content-Type: text/turtle',
+        ],
+        body: '<urn:f> <urn:p> <urn:o> .',
+      },
+    ]),
+  );
+  assert.deepEqual(
+    folded.map((part) => part.target),
+    ['urn:folded'],
+  );
+});
