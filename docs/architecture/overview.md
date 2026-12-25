@@ -1721,6 +1721,20 @@ group runs. Slices fetched for identical endpoint and query text are shared with
 SILENT` failures evaluate as the identity join, and non-`SILENT` failures abort the update with the
 underlying named error and no commit. The update response remains `204` with the atomic commit LSN.
 
+Remote RDF graph dataset media (D-N6al). `parseRdfDocument` parses an RDF body by media type and
+reports either a single graph (N-Triples, Turtle, RDF/XML) or a dataset payload (N-Quads, TriG).
+`RemoteGraphClient` and the `LOAD` loader advertise `application/n-quads;q=0.7` and
+`application/trig;q=0.7` in their Accept headers and accept dataset media only when the document has
+no named graphs: the default graph becomes the referenced graph and TriG relative IRIs resolve
+against the final document URL or `Content-Location` (the loader resolves every media against the
+fetched URL as well). A dataset with named graphs is refused without partial application, as `422
+BAD_FEDERATED_RESPONSE` (`reason: "dataset-named-graph"`) for `FROM`/`FROM NAMED`/`USING` and `409
+SPARQL_UPDATE_FAILED` (`operation: "load"`) for `LOAD`, so updates keep their LSN and dataset
+unchanged. Multipart Graph Store parts accept N-Quads and TriG under the same four-tuple rule as
+single-document writes: a default-graph target needs an empty named-graph component, a named target
+needs only that graph and an empty default graph, and `.nq`/`.nquads`/`.trig` filenames infer the
+media type when no part `Content-Type` is present.
+
 SPARQL Update entailment selection (D-N6ak). Modify operations evaluate their `WHERE` group
 against the dataset closed under the selected entailment regime: `rdfs` and `rl` materialize the
 RDFS / OWL 2 RL closure per graph with the same `evaluateAssessment` saturation used by query

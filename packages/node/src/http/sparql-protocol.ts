@@ -21,13 +21,11 @@ import {
   formatSparqlResultsTsv,
   formatSparqlResultsXml,
   formatTrigDataset,
-  parseNQuads,
-  parseNTriples,
-  parseRdfXml,
-  parseTrig,
+  parseRdfDocument,
   parseTurtle,
   type RdfBnode,
   type RdfDataset,
+  type RdfDocumentPayload,
   type RdfIri,
   type RdfLiteral,
   type RdfTriple,
@@ -804,28 +802,37 @@ function parseFailureText(expected: string): never {
   throw new NovaError('SPARQL_PARSE_ERROR', `expected ${expected}`, { expected });
 }
 
+/**
+ * Pick the target graph out of a dataset payload. A four-tuple document may
+ * only describe the target graph: the default graph for a null target, or
+ * exactly one named graph whose IRI equals the named target with an empty
+ * default graph.
+ */
+function selectGraphStoreGraph(
+  payload: Extract<RdfDocumentPayload, { readonly kind: 'dataset' }>,
+  mediaType: string,
+  target: string | null,
+): readonly RdfTriple[] {
+  if (target === null) {
+    if (payload.namedGraphs.size > 0) graphStoreTargetMismatch(mediaType);
+    return payload.defaultTriples;
+  }
+  for (const iri of payload.namedGraphs.keys()) {
+    if (iri !== target) graphStoreTargetMismatch(mediaType);
+  }
+  if (payload.defaultTriples.length > 0) graphStoreTargetMismatch(mediaType);
+  return payload.namedGraphs.get(target) ?? [];
+}
+
 function parseGraphStoreDocument(
   contentType: string | undefined,
   text: string,
   target: string | null,
 ): readonly RdfTriple[] {
   const mediaType = mediaTypeOf(contentType);
-  if (mediaType === RDF_NTRIPLES_MEDIA_TYPE) return parseNTriples(text);
-  if (mediaType === RDF_TURTLE_MEDIA_TYPE) return parseTurtle(text);
-  if (mediaType === RDF_XML_MEDIA_TYPE) return parseRdfXml(text);
-  if (mediaType === RDF_NQUADS_MEDIA_TYPE || mediaType === RDF_TRIG_MEDIA_TYPE) {
-    const dataset = mediaType === RDF_NQUADS_MEDIA_TYPE ? parseNQuads(text) : parseTrig(text);
-    if (target === null) {
-      if (dataset.namedGraphs.size > 0) graphStoreTargetMismatch(mediaType);
-      return dataset.defaultGraph;
-    }
-    for (const iri of dataset.namedGraphs.keys()) {
-      if (iri !== target) graphStoreTargetMismatch(mediaType);
-    }
-    if (dataset.defaultGraph.length > 0) graphStoreTargetMismatch(mediaType);
-    return dataset.namedGraphs.get(target) ?? [];
-  }
-  unsupportedGraphStoreMedia(contentType, GRAPH_STORE_INPUT_TYPES);
+  const parsed = parseRdfDocument(mediaType, text);
+  if (parsed.kind === 'unsupported') unsupportedGraphStoreMedia(contentType, GRAPH_STORE_INPUT_TYPES);
+  return parsed.kind === 'graph' ? parsed.triples : selectGraphStoreGraph(parsed, mediaType, target);
 }
 
 /**
@@ -870,6 +877,8 @@ const GRAPH_STORE_MULTIPART_TYPES: readonly string[] = [
   RDF_NTRIPLES_MEDIA_TYPE,
   RDF_TURTLE_MEDIA_TYPE,
   RDF_XML_MEDIA_TYPE,
+  RDF_NQUADS_MEDIA_TYPE,
+  RDF_TRIG_MEDIA_TYPE,
 ];
 
 /** True for a POST /sparql/graph request carrying multipart/form-data. */
@@ -1087,14 +1096,22 @@ function multipartPartMediaType(
   const lower = (filename?.[1] ?? filename?.[2] ?? '').toLowerCase();
   if (lower.endsWith('.ttl')) return RDF_TURTLE_MEDIA_TYPE;
   if (lower.endsWith('.nt')) return RDF_NTRIPLES_MEDIA_TYPE;
+  if (lower.endsWith('.nq') || lower.endsWith('.nquads')) return RDF_NQUADS_MEDIA_TYPE;
+  if (lower.endsWith('.trig')) return RDF_TRIG_MEDIA_TYPE;
   return RDF_XML_MEDIA_TYPE;
 }
 
-function parseMultipartRdf(mediaType: string, text: string, contentType: string | undefined): readonly RdfTriple[] {
-  if (mediaType === RDF_NTRIPLES_MEDIA_TYPE) return parseNTriples(text);
-  if (mediaType === RDF_TURTLE_MEDIA_TYPE) return parseTurtle(text);
-  if (mediaType === RDF_XML_MEDIA_TYPE) return parseRdfXml(text);
-  unsupportedGraphStoreMedia(contentType, GRAPH_STORE_MULTIPART_TYPES);
+function parseMultipartRdf(
+  mediaType: string,
+  text: string,
+  contentType: string | undefined,
+  target: string | null,
+): readonly RdfTriple[] {
+  const parsed = parseRdfDocument(mediaType, text);
+  if (parsed.kind === 'unsupported') {
+    unsupportedGraphStoreMedia(contentType, GRAPH_STORE_MULTIPART_TYPES);
+  }
+  return parsed.kind === 'graph' ? parsed.triples : selectGraphStoreGraph(parsed, mediaType, target);
 }
 
 function separatePartBlankNodes(triples: readonly RdfTriple[], partIndex: number): readonly RdfTriple[] {
@@ -1159,7 +1176,7 @@ function collectMultipartParts(
     }
     const rdfMediaType = multipartPartMediaType(headers.contentType, headers.disposition);
     const text = decodeMultipartText(body, headers.contentType);
-    const triples = parseMultipartRdf(rdfMediaType, text, headers.contentType);
+    const triples = parseMultipartRdf(rdfMediaType, text, headers.contentType, target);
     out.push({ target, triples: separatePartBlankNodes(triples, out.length) });
   }
 }

@@ -5401,6 +5401,56 @@ document faces over committed ontology records, with an `ontology` startup block
   N-Quads/TriG dataset media, an independent `owl-rdf-based` rule set, classification cache and RIF
   stay unchanged.
 
+## D-N6al corrections (N-Quads and TriG for remote graph sources and multipart parts)
+
+- **Gap.** Remote graph dereferencing for `FROM`/`FROM NAMED` and update `USING`/`USING NAMED`,
+  the update `LOAD` loader and multipart Graph Store parts accepted only N-Triples, Turtle and
+  RDF/XML, even though the ontology layer already parsed N-Quads and TriG datasets. The missing
+  dataset media were recorded as honest remaining since D-N6ac and D-N6ab.
+- **Implementation.** `packages/node/src/ontology/federation/remote-graph.ts` adds the shared
+  `parseRdfDocument(mediaType, body, baseIri)` returning a graph or dataset payload, extends
+  `REMOTE_GRAPH_MEDIA_TYPES` and `REMOTE_GRAPH_ACCEPT_HEADER` with `application/n-quads` and
+  `application/trig` (`q=0.7`), and makes `RemoteGraphClient` use the default graph of a dataset
+  document without named graphs while rejecting named-graph datasets with `BAD_FEDERATED_RESPONSE`
+  and `context.reason: "dataset-named-graph"`. `packages/node/src/http/sparql-loader.ts` extends the
+  `LOAD` accept header and supported list to the same five media types, resolves relative IRIs
+  against the fetched document URL for every medium, and rejects named-graph datasets with
+  `SPARQL_UPDATE_FAILED` (`operation: "load"`, `reason: "dataset-named-graph"`).
+  `packages/node/src/http/sparql-protocol.ts` adds both media types to the multipart Graph Store
+  list, infers them from `.nq`/`.nquads`/`.trig` filenames, and shares `selectGraphStoreGraph`
+  between single-document writes and multipart parts so a four-tuple payload must describe only
+  the target graph.
+- **Correctness.** A dataset document is never flattened across graphs: it is usable only when its
+  named-graph component is empty, in which case the default graph is the referenced graph. Named
+  graph rejection happens before any revocation or commit, so query/`USING` failures leave the
+  dataset and LSN unchanged and `LOAD` failures abort before the commit. TriG and the loader resolve
+  relative IRIs against the final document URL / `Content-Location`; N-Quads keeps absolute IRIs.
+  Multipart target matching mirrors single-document Graph Store semantics: default target requires
+  an empty named-graph component, named target requires only that graph and no default triples.
+- **Tests and gate evidence.** `packages/node/test/remote-dataset-media.test.ts` (3 tests, no mocks)
+  covers `parseRdfDocument`, media constants, `RemoteGraphClient` default/N-Quads/TriG fetching,
+  relative TriG base resolution, named-graph and unsupported-media errors, `LOAD` default-graph
+  loading and named-graph refusal, real HTTP `FROM`/`FROM NAMED`/`USING`/`LOAD` flows with atomic
+  rollback and unchanged LSN, and multipart N-Quads/TriG target matrices, filename inference,
+  blank-node separation and the HTTP merge flow. The former multipart supported-list assertion in
+  `sparql-protocol.test.ts` is updated to the five media types. Local `pnpm run verify` exits 0
+  with 1081 tests (1080 pass, one `psql` skip, zero fail), all 145 source files at or above 95
+  percent in every dimension (115 at 100 percent; `http/sparql-loader.ts` four dimensions 100
+  percent, `http/sparql-protocol.ts` statements 100 / branches 99.22 / functions 100 / lines 100,
+  `ontology/federation/remote-graph.ts` statements 100 / branches 99.2 / functions 100 / lines 100),
+  lint clean across 326 modules and layout gate 11 packages with zero deviations.
+  `pnpm run verify:sparql` exits 0 with unchanged readings (68/68 positive syntax, 41/41 negative
+  syntax, 327/327 query evaluation with 4 named unsupported RIF, 42/42 positive update syntax, 21/21
+  negative update syntax, 94/94 update evaluation; regimes 36/36 `RDFS`, 3/3 `RDF`, 1/1 `D`, 26/26
+  `OWL-Direct`).
+- **Honest remaining.** Remote graph documents with named graphs (dataset-level dereferencing for
+  `FROM NAMED`/`LOAD INTO GRAPH` across multiple graphs) are refused rather than imported; update
+  `SERVICE ?var` remains refused, update OWL entailment remains refused, `owl-rdf-based` has no
+  independent rule set, `FROM`/`FROM NAMED` are not accepted inside update programs (SPARQL 1.1
+  Update uses `USING`/`USING NAMED`), and RIF, classification cache, `multipart/related`, RFC 2231,
+  encoded-words, header folding, `Content-ID`/`Content-Location` part targets and streaming MIME
+  parsing remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

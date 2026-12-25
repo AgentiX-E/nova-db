@@ -435,7 +435,11 @@ pushdown seeds, share one request for identical endpoint and query text, keep at
 failures and refuse `SERVICE ?var` by name. Update `WHERE` groups accept an `entailment` selector
 (`none`/`rdfs`/`rl` materialize closure before matching; `owl-direct`/`owl-rdf-based` answer
 `422 E_SEMANTIC_UNSUPPORTED`), passed as a URL parameter on `application/sparql-update` bodies or as a
-form field on form `update=` requests and echoed in `x-nova-entailment`.
+form field on form `update=` requests and echoed in `x-nova-entailment`. Remote graph dereferencing
+for `FROM`/`FROM NAMED`, `USING`/`USING NAMED` and `LOAD` also accepts `application/n-quads` and
+`application/trig` documents without named graphs (their default graph is used); a named-graph
+dataset is refused with `BAD_FEDERATED_RESPONSE` or `SPARQL_UPDATE_FAILED` and abort leaves the
+dataset and LSN unchanged.
 
 Assessment queries take `ruleSetId`, optional `shapeId` and `closureEpoch`, a `profile` of
 `rdfs`, `owl2rl` or `owl2el` (default `owl2el`) and optional N-Triples `text`, and return

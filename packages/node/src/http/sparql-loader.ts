@@ -3,13 +3,13 @@ import { request as httpsRequest } from 'node:https';
 import type { ServiceFederationConfig } from '@agentix-e/novadb-specs';
 import { NovaError } from '../errors.ts';
 import {
+  RDF_NQUADS_MEDIA_TYPE,
   RDF_NTRIPLES_MEDIA_TYPE,
+  RDF_TRIG_MEDIA_TYPE,
   RDF_TURTLE_MEDIA_TYPE,
   RDF_XML_MEDIA_TYPE,
   normalizeServiceEndpoint,
-  parseNTriples,
-  parseRdfXml,
-  parseTurtle,
+  parseRdfDocument,
   type RdfTriple,
 } from '../ontology/index.ts';
 
@@ -18,6 +18,8 @@ const SPARQL_LOAD_INPUT_TYPES: readonly string[] = [
   RDF_NTRIPLES_MEDIA_TYPE,
   RDF_TURTLE_MEDIA_TYPE,
   RDF_XML_MEDIA_TYPE,
+  RDF_NQUADS_MEDIA_TYPE,
+  RDF_TRIG_MEDIA_TYPE,
 ];
 
 /** Resolves one LOAD document IRI into flat RDF triples. */
@@ -41,7 +43,7 @@ function getRdfDocument(
 ): Promise<LoadHttpResponse> {
   const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
   const headers: Record<string, string> = {
-    accept: `${RDF_NTRIPLES_MEDIA_TYPE}, ${RDF_TURTLE_MEDIA_TYPE};q=0.9, ${RDF_XML_MEDIA_TYPE};q=0.8`,
+    accept: `${RDF_NTRIPLES_MEDIA_TYPE}, ${RDF_TURTLE_MEDIA_TYPE};q=0.9, ${RDF_XML_MEDIA_TYPE};q=0.8, ${RDF_NQUADS_MEDIA_TYPE};q=0.7, ${RDF_TRIG_MEDIA_TYPE};q=0.7`,
   };
   if (authToken !== null) headers.authorization = `Bearer ${authToken}`;
   return new Promise((resolve, reject) => {
@@ -99,13 +101,29 @@ export function createSparqlGraphLoader(federation: ServiceFederationConfig): Sp
       );
     }
     const mediaType = mediaTypeOf(response.contentType) || RDF_TURTLE_MEDIA_TYPE;
-    if (mediaType === RDF_NTRIPLES_MEDIA_TYPE) return parseNTriples(response.body);
-    if (mediaType === RDF_TURTLE_MEDIA_TYPE) return parseTurtle(response.body);
-    if (mediaType === RDF_XML_MEDIA_TYPE) return parseRdfXml(response.body);
-    throw new NovaError(
-      'SPARQL_UNSUPPORTED_MEDIA_TYPE',
-      `graph source ${endpointKey} media type is not supported`,
-      { contentType: mediaType, supported: SPARQL_LOAD_INPUT_TYPES },
-    );
+    const parsed = parseRdfDocument(mediaType, response.body, endpointKey);
+    if (parsed.kind === 'unsupported') {
+      throw new NovaError(
+        'SPARQL_UNSUPPORTED_MEDIA_TYPE',
+        `graph source ${endpointKey} media type is not supported`,
+        { contentType: mediaType, supported: SPARQL_LOAD_INPUT_TYPES },
+      );
+    }
+    if (parsed.kind === 'dataset') {
+      if (parsed.namedGraphs.size > 0) {
+        throw new NovaError(
+          'SPARQL_UPDATE_FAILED',
+          `graph source ${endpointKey} returned a dataset with named graphs`,
+          {
+            operation: 'load',
+            iri,
+            reason: 'dataset-named-graph',
+            namedGraphs: parsed.namedGraphs.size,
+          },
+        );
+      }
+      return parsed.defaultTriples;
+    }
+    return parsed.triples;
   };
 }

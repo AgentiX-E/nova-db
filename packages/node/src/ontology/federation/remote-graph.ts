@@ -8,11 +8,13 @@ import type {
 } from '@agentix-e/novadb-specs';
 import { NovaError } from '../../errors.ts';
 import type { RdfTriple } from '../semantics/ontology.ts';
-import { parseNTriples } from '../semantics/ontology.ts';
-import { parseTurtle } from '../semantics/turtle.ts';
+import { parseNQuads, parseNTriples } from '../semantics/ontology.ts';
+import { parseTrig, parseTurtle } from '../semantics/turtle.ts';
 import { parseRdfXml } from '../semantics/rdfxml.ts';
 import {
+  RDF_NQUADS_MEDIA_TYPE,
   RDF_NTRIPLES_MEDIA_TYPE,
+  RDF_TRIG_MEDIA_TYPE,
   RDF_TURTLE_MEDIA_TYPE,
   RDF_XML_MEDIA_TYPE,
 } from '../algebra/sparql-results.ts';
@@ -29,9 +31,53 @@ export const REMOTE_GRAPH_MEDIA_TYPES: readonly string[] = [
   RDF_NTRIPLES_MEDIA_TYPE,
   RDF_TURTLE_MEDIA_TYPE,
   RDF_XML_MEDIA_TYPE,
+  RDF_NQUADS_MEDIA_TYPE,
+  RDF_TRIG_MEDIA_TYPE,
 ];
 /** Accept header sent to remote graph resources. */
-export const REMOTE_GRAPH_ACCEPT_HEADER = `${RDF_NTRIPLES_MEDIA_TYPE}, ${RDF_TURTLE_MEDIA_TYPE};q=0.9, ${RDF_XML_MEDIA_TYPE};q=0.8`;
+export const REMOTE_GRAPH_ACCEPT_HEADER = `${RDF_NTRIPLES_MEDIA_TYPE}, ${RDF_TURTLE_MEDIA_TYPE};q=0.9, ${RDF_XML_MEDIA_TYPE};q=0.8, ${RDF_NQUADS_MEDIA_TYPE};q=0.7, ${RDF_TRIG_MEDIA_TYPE};q=0.7`;
+
+/**
+ * Parsed remote RDF document: graph media yield a single graph while dataset
+ * media yield default and named graphs separately.
+ */
+export type RdfDocumentPayload =
+  | { readonly kind: 'graph'; readonly triples: readonly RdfTriple[] }
+  | {
+      readonly kind: 'dataset';
+      readonly defaultTriples: readonly RdfTriple[];
+      readonly namedGraphs: ReadonlyMap<string, readonly RdfTriple[]>;
+    }
+  | { readonly kind: 'unsupported' };
+
+/**
+ * Parse one RDF document body by its media type. N-Triples, Turtle and
+ * RDF/XML produce a single graph; N-Quads and TriG produce a dataset payload.
+ * Unknown media types return `unsupported` so every caller can raise its own
+ * named error with its own supported list.
+ */
+export function parseRdfDocument(
+  mediaType: string,
+  body: string,
+  baseIri: string | null = null,
+): RdfDocumentPayload {
+  if (mediaType === RDF_NTRIPLES_MEDIA_TYPE) return { kind: 'graph', triples: parseNTriples(body) };
+  if (mediaType === RDF_TURTLE_MEDIA_TYPE) {
+    return { kind: 'graph', triples: parseTurtle(body, baseIri) };
+  }
+  if (mediaType === RDF_XML_MEDIA_TYPE) {
+    return { kind: 'graph', triples: parseRdfXml(body, baseIri) };
+  }
+  if (mediaType === RDF_NQUADS_MEDIA_TYPE) {
+    const dataset = parseNQuads(body);
+    return { kind: 'dataset', defaultTriples: dataset.defaultGraph, namedGraphs: dataset.namedGraphs };
+  }
+  if (mediaType === RDF_TRIG_MEDIA_TYPE) {
+    const dataset = parseTrig(body, baseIri);
+    return { kind: 'dataset', defaultTriples: dataset.defaultGraph, namedGraphs: dataset.namedGraphs };
+  }
+  return { kind: 'unsupported' };
+}
 const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
 
 interface CachedGraphDocument {
@@ -275,16 +321,30 @@ export class RemoteGraphClient {
       const resolved = resolveHttpUrl(response.contentLocation, fetched.finalUrl);
       if (resolved !== null) baseIri = resolved.toString();
     }
+    const parsed = parseRdfDocument(mediaType, response.body, baseIri);
     let triples: readonly RdfTriple[];
-    if (mediaType === RDF_NTRIPLES_MEDIA_TYPE) triples = parseNTriples(response.body);
-    else if (mediaType === RDF_TURTLE_MEDIA_TYPE) triples = parseTurtle(response.body, baseIri);
-    else if (mediaType === RDF_XML_MEDIA_TYPE) triples = parseRdfXml(response.body, baseIri);
-    else {
+    if (parsed.kind === 'unsupported') {
       throw new NovaError(
         'SPARQL_UNSUPPORTED_MEDIA_TYPE',
         `graph source ${endpointKey} media type is not supported`,
         { contentType: mediaType, supported: REMOTE_GRAPH_MEDIA_TYPES },
       );
+    }
+    if (parsed.kind === 'dataset') {
+      if (parsed.namedGraphs.size > 0) {
+        throw new NovaError(
+          'BAD_FEDERATED_RESPONSE',
+          `graph source ${endpointKey} returned a dataset with named graphs`,
+          {
+            reason: 'dataset-named-graph',
+            contentType: mediaType,
+            namedGraphs: parsed.namedGraphs.size,
+          },
+        );
+      }
+      triples = parsed.defaultTriples;
+    } else {
+      triples = parsed.triples;
     }
     if (triples.length > this.#config.maxPathNodes) {
       throw new NovaError(

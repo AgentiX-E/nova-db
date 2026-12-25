@@ -2532,7 +2532,13 @@ test('resolveGraphStoreMultipart validates parts, graph names, media types and b
   );
   assert.deepEqual(badMedia.context, {
     contentType: 'text/html',
-    supported: [RDF_NTRIPLES_MEDIA_TYPE, RDF_TURTLE_MEDIA_TYPE, RDF_XML_MEDIA_TYPE],
+    supported: [
+      RDF_NTRIPLES_MEDIA_TYPE,
+      RDF_TURTLE_MEDIA_TYPE,
+      RDF_XML_MEDIA_TYPE,
+      RDF_NQUADS_MEDIA_TYPE,
+      RDF_TRIG_MEDIA_TYPE,
+    ],
   });
   expectNovaError(
     () =>
