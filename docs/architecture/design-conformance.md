@@ -5353,9 +5353,10 @@ document faces over committed ontology records, with an `ontology` startup block
   (68/68 positive syntax, 41/41 negative syntax, 327/327 query evaluation with 4 named unsupported RIF, 42/42
   positive update syntax, 21/21 negative update syntax, 94/94 update evaluation; regime readback 36/36
   `RDFS`, 3/3 `RDF`, 1/1 `D`, 26/26 `OWL-Direct`).
-- **Honest remaining.** Update-time `SERVICE ?var` remains unsupported and is refused by name; update-time
-  service slices are not seed-pushed down; update-time OWL entailment, remote N-Quads/TriG dataset media,
-  `owl-rdf-based` rule set, classification cache, RIF and the other recorded gaps stay unchanged.
+- **Honest remaining.** Update-time `SERVICE ?var` remains unsupported at this step (addressed by
+  D-N6an below); update-time service slices are not seed-pushed down; update-time OWL entailment,
+  remote N-Quads/TriG dataset media, `owl-rdf-based` rule set, classification cache, RIF and the
+  other recorded gaps stay unchanged.
 
 ## D-N6ak corrections (SPARQL Update entailment selection)
 
@@ -5512,8 +5513,58 @@ document faces over committed ontology records, with an `ontology` startup block
   before parsing); `multipart/related` `start-info` is accepted and ignored; raw non-ASCII
   header bytes are decoded as UTF-8 rather than RFC 2047; root `multipart/form-data` parts still
   require a `form-data` disposition; named-graph dataset import, update OWL entailment, update
-  `SERVICE ?var`, `owl-rdf-based` independent rule sets, RIF, cross-volume cache protocol and cost
-  models, the remaining D-O3 coverage packages and Workbench/AI endpoint ablations remain open.
+  `SERVICE ?var` (addressed by D-N6an below), `owl-rdf-based` independent rule sets, RIF,
+  cross-volume cache protocol and cost models, the remaining D-O3 coverage packages and
+  Workbench/AI endpoint ablations remain open.
+
+## D-N6an corrections (update-time variable SERVICE endpoints)
+
+- **Gap.** SPARQL 1.1 Federated Query defines `SERVICE ?var { ... }` per-solution endpoint
+  resolution and D-N6p implemented it for queries with bounded fixed-point discovery, but
+  D-N6aj refused variable endpoints in update `WHERE` groups with `E_SEMANTIC_UNSUPPORTED` and
+  `context.feature: "update-service-variable"` because earlier operations of the same update can
+  change the local bindings and therefore the endpoints a later `WHERE` group must contact.
+- **Implementation.** `packages/node/src/ontology/algebra/sparql.ts` removes the parse-time
+  refusal, lets `collectSparqlUpdateServices` return both constant and variable clauses in source
+  order, adds `SparqlUpdateOptions.probeServices`, and threads the probe callback into the update
+  evaluation context where the existing variable-service evaluator records each bound endpoint IRI
+  and treats an unresolved or failed slice as the identity join. `packages/node/src/store/engine.ts`
+  adds `OntologyUpdateOptions.resolveServices` and exports
+  `MAX_UPDATE_SERVICE_DISCOVERY_ROUNDS = 8`: `applyOntologyUpdate` runs the program on a working
+  copy of the current dataset (so earlier `INSERT DATA`/modify operations are reflected), collects
+  newly bound endpoints, builds concrete requests keyed by `serviceSliceKey(key, boundIri)`, fetches
+  their slices through the resolver, and repeats until no new endpoint appears; the final
+  evaluation runs once with the combined slice map and commits atomically. `packages/node/src/http/server.ts`
+  filters `inspectUpdateServices` to constant endpoints for the existing prefetch and passes
+  `ServiceFederationClient.fetchAll` as the resolver for dynamic slices.
+- **Correctness.** Discovery re-runs the whole program from the committed snapshot each round, so a
+  chained endpoint returned by an earlier slice is discovered in the next round; bindings produced
+  only by an earlier operation of the same program are visible to later `WHERE` groups. Update
+  requests still carry no pushdown seeds, identical `endpoint + query` pairs share one outbound
+  request per fetch batch, and every dynamic slice passes the same allowlist, quota, timeout, ETag
+  anchor, cache and `maxPathNodes` admission. `SERVICE SILENT` keeps the identity join for failed
+  or unresolved slices; a non-`SILENT` failure, a bound endpoint outside `federation.allow`, or a
+  still-unresolved endpoint after the round bound fails the whole update with the named error and
+  leaves the dataset and LSN unchanged. Unbound or non-IRI endpoint variables produce no solutions
+  and no request; without a resolver a bound variable endpoint fails closed with
+  `SERVICE_IRI_NOT_ALLOWED` and `context.iri`/`context.degraded: false`.
+- **Tests and gate evidence.** `packages/node/test/update-service-variable.test.ts` (5 tests, no
+  mocks) covers direct probing and slice joining, `SILENT` identity, hard failure, real HTTP
+  discovery after an earlier `INSERT DATA`, chained endpoints across fixed-point rounds, atomic
+  rollback, `SILENT` over HTTP, allowlist refusal with zero request to the denied endpoint, and
+  fail-closed evaluation without a resolver; `update-service.test.ts` updates its collector and
+  unbound-endpoint expectations. Local `pnpm run verify` exits 0 with 1090 tests (1089 pass, one
+  `psql` skip, zero fail), all 145 source files at or above 95 percent in every dimension (116 at
+  100 percent; `ontology/algebra/sparql.ts` 98.87/97.28/100/98.87, `store/engine.ts`
+  99.94/98.86/100/99.94, `http/server.ts` 99.57/98.42/100/99.57), lint clean across 328 modules
+  and layout gate 11 packages with zero deviations. `pnpm run verify:sparql` exits 0 with unchanged
+  readings (68/68 positive syntax, 41/41 negative syntax, 327/327 query evaluation with 4 named
+  unsupported RIF, 42/42 positive update syntax, 21/21 negative update syntax, 94/94 update
+  evaluation; regimes 3/3 `RDF`, 36/36 `RDFS`, 1/1 `D`, 26/26 `OWL-Direct`).
+- **Honest remaining.** Streaming MIME parsing, named-graph dataset import, update OWL entailment,
+  `owl-rdf-based` independent rule sets, RIF, cross-volume cache protocol and cost models, the
+  remaining D-O3 coverage packages and Workbench/AI endpoint ablations remain open; update-time
+  variable SERVICE still has no pushdown seeds by design.
 
 ## Rules for future iterations
 

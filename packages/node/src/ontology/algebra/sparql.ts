@@ -4839,12 +4839,21 @@ export interface SparqlUpdateOptions {
    */
   readonly usingGraphs?: ReadonlyMap<string, readonly RdfTriple[]>;
   /**
-   * Pre-fetched SERVICE slices keyed by SERVICE request key. Update-time
-   * SERVICE endpoints are constant IRIs fetched once without pushdown seeds
-   * because earlier operations of the same program may change the local join
-   * dataset before a later WHERE group is evaluated.
+   * Pre-fetched SERVICE slices keyed by slice key. Constant endpoints use the
+   * request key and bound variable endpoints use `serviceSliceKey(key, iri)`.
+   * Update-time SERVICE endpoints are fetched without pushdown seeds because
+   * earlier operations of the same program may change the local join dataset
+   * before a later WHERE group is evaluated.
    */
   readonly remote?: ReadonlyMap<string, SparqlRemoteSlice>;
+  /**
+   * Discovery hook for `SERVICE ?var` clauses in update WHERE groups. When set,
+   * evaluation records every endpoint IRI bound to a variable endpoint and
+   * treats a missing or failed slice as the identity join, so a caller can run
+   * fixed-point discovery over a program whose earlier operations mutate the
+   * working dataset. Normal evaluation leaves this unset.
+   */
+  readonly probeServices?: (key: string, endpointIri: string) => void;
   /**
    * Entailment regime applied to the dataset observed by every WHERE group.
    * `rdfs` and `rl` materialize the corresponding closure before matching;
@@ -5144,6 +5153,7 @@ function evaluateUpdateGroup(
   usingGraphs: ReadonlyMap<string, readonly RdfTriple[]> | undefined,
   baseIri: string | null,
   remote: ReadonlyMap<string, SparqlRemoteSlice> | undefined,
+  probeServices: ((key: string, endpointIri: string) => void) | undefined,
   entailment: QueryEntailmentRegime,
 ): Binding[] {
   const close =
@@ -5209,7 +5219,7 @@ function evaluateUpdateGroup(
     steps: 0,
     visited: new Set(),
     remote,
-    probeServices: undefined,
+    probeServices,
     seedServices: undefined,
     anchors: [],
     federatedVariables: new Set(),
@@ -5252,13 +5262,6 @@ function parseUpdateProgram(text: string): {
     }
     for (const label of local) claimedBlankNodes.add(label);
   }
-  if (state.services.some((draft) => draft.variable !== null)) {
-    throw new NovaError(
-      'E_SEMANTIC_UNSUPPORTED',
-      'SERVICE with a variable endpoint is not supported in SPARQL Update',
-      { feature: 'update-service-variable' },
-    );
-  }
   return { state, operations };
 }
 
@@ -5292,9 +5295,10 @@ export function collectSparqlUpdateDatasetClauses(text: string): readonly Datase
 }
 
 /**
- * List the constant SERVICE clauses referenced in the WHERE groups of a SPARQL
- * 1.1 Update request, in source order. Variable endpoints are refused with
- * E_SEMANTIC_UNSUPPORTED before any network I/O.
+ * List every SERVICE clause referenced in the WHERE groups of a SPARQL 1.1
+ * Update request, in source order. Constant endpoints carry their IRI and
+ * variable endpoints carry the endpoint variable name. Parsing errors surface
+ * before any fetch happens.
  */
 export function collectSparqlUpdateServices(text: string): readonly SparqlServiceRequest[] {
   const { state } = parseUpdateProgram(text);
@@ -5433,6 +5437,7 @@ export function applySparqlUpdate(
           options.usingGraphs,
           state.baseIri,
           options.remote,
+          options.probeServices,
           entailment,
         );
         const deletions: { graph: string | null; triples: RdfTriple[] }[] = [];

@@ -233,7 +233,7 @@ Errors use `application/problem+json`:
 | `E_SEMANTIC_UNSUPPORTED` | 422 | Language, operator or vector intent outside the core profile (unsupported SQL/Cypher statements and predicates, non-cast extension function calls, `rdf:parseType="Literal"`, vector ordering combined with aggregate projection, a job kind unavailable in the single-node core profile, or SPARQL-DL/OWL entailment query constructs outside the flat `owl-direct` slice; `context.feature` names the refused feature, including `entailment-service` and `entailment-dataset` for entailment-regime queries) |
 | `SPARQL_PARSE_ERROR` | 422 | Malformed SPARQL text, term, escape, prefix or projection; `context` carries `expected` and `got` |
 | `SPARQL_PATH_BUDGET_EXCEEDED` | 422 | Property path exceeded `maxPathSteps`; `context` carries `budget` and `steps` |
-| `SERVICE_IRI_NOT_ALLOWED` | 422 | SPARQL `SERVICE` endpoint or remote `FROM`/`FROM NAMED` graph source (including a redirect target) is malformed or not in `federation.allow`, or a variable endpoint is left unresolved after the discovery bound; `context.allowKey` is the IRI and `context.iri` is set for per-solution variable endpoints |
+| `SERVICE_IRI_NOT_ALLOWED` | 422 | SPARQL `SERVICE` endpoint or remote `FROM`/`FROM NAMED` graph source (including a redirect target) is malformed or not in `federation.allow`, or a variable endpoint (query or update) is left unresolved after the discovery bound; `context.allowKey` is the IRI and `context.iri` is set for per-solution variable endpoints |
 | `SERVICE_UNAUTHORIZED` | 400 | Remote `SERVICE` endpoint or remote graph source answered 401; `context.reason` explains the refusal |
 | `FEDERATED_SNAPSHOT_UNANCHORED` | 422 | Remote SPARQL response carried no `ETag` snapshot anchor |
 | `BAD_FEDERATED_RESPONSE` | 422 | Remote SPARQL response was not valid JSON or not a valid SPARQL JSON result set, remote graph RDF was malformed, or a `304` revalidation returned an `ETag` that differs from the cached anchor (`context.reason: "etag-mismatch"`); `context.reason` names the defect |
@@ -572,9 +572,9 @@ media-type rules as `FROM`/`FROM NAMED` (D-N6ac) and is never committed to the s
 fetch; local graphs win without network. Errors stay named: `422 SERVICE_IRI_NOT_ALLOWED`,
 `503 FEDERATED_REMOTE_FAILED`, `400 SERVICE_UNAUTHORIZED`, `503 SERVICE_TIMEOUT`, `415
 SPARQL_UNSUPPORTED_MEDIA_TYPE` and `422 SPARQL_PARSE_ERROR`. Constant `SERVICE` clauses in update
-`WHERE` groups are prefetched and evaluated under the same federation allowlist, quota and anchored-slice
-rules, while `SERVICE ?var` in an update is refused with `422 E_SEMANTIC_UNSUPPORTED`
-(`context.feature: "update-service-variable"`). The `GET /sparql` Service
+`WHERE` groups are prefetched under the same federation allowlist, quota and anchored-slice rules;
+`SERVICE ?var` in an update is discovered by fixed-point probing and fetched through the same rules
+(D-N6an). The `GET /sparql` Service
 Description advertises `SPARQL11Query` and `SPARQL11Update`, `BasicFederatedQuery`,
 `DereferencesURIs` (only when the federation allowlist is non-empty), and the selectable
 entailment features `RDFS`, `OWL-Direct`, `OWL-RDF-Based` and OWL 2 `RL`; the default remains
@@ -635,14 +635,20 @@ identical two-row join. A `SERVICE` clause ahead of local triples now pushes the
 the explicit service-last query and returns identical rows, while a `BIND` barrier leaves the
 request unscoped.
 
-`SERVICE [SILENT] <IRI> { ... }` clauses also run inside the `WHERE` groups of update modify operations
-(`DELETE`/`INSERT ... WHERE`, `DELETE WHERE`) on the update channel (D-N6aj). Constant endpoints are
-checked and fetched through the shared federation client before the update is applied, without pushdown
-seeds (earlier operations of the same program may change the local join dataset); identical endpoint and
-query text share one outbound request. `SERVICE SILENT` keeps the identity-join behavior, while a hard
-failure aborts the update and leaves the dataset and LSN unchanged. Variable endpoints in updates are
-refused with `422 E_SEMANTIC_UNSUPPORTED` (`context.feature: "update-service-variable"`) before any network
-I/O.
+`SERVICE [SILENT] <IRI> { ... }` and `SERVICE [SILENT] ?var { ... }` clauses also run inside the
+`WHERE` groups of update modify operations (`DELETE`/`INSERT ... WHERE`, `DELETE WHERE`) on the update
+channel (D-N6aj, D-N6an). Constant endpoints are checked and fetched through the shared federation
+client before the update is applied, without pushdown seeds (earlier operations of the same program may
+change the local join dataset); identical endpoint and query text share one outbound request. Variable
+endpoints are discovered from the working dataset in fixed-point rounds (at most
+`MAX_UPDATE_SERVICE_DISCOVERY_ROUNDS = 8`), each round re-running the program on a working copy so
+earlier `INSERT DATA`/modify operations contribute bindings; each newly bound endpoint is fetched as a
+concrete slice keyed by `serviceSliceKey(key, boundIri)` through the same allowlist, quota, timeout,
+ETag anchor, slice cache and `maxPathNodes` rules, and the final evaluation commits atomically.
+`SERVICE SILENT` keeps the identity-join behavior, while a hard failure (including a bound dynamic
+endpoint outside `federation.allow`, or an endpoint still missing after the discovery bound) aborts the
+update and leaves the dataset and LSN unchanged; an unbound or non-IRI endpoint variable yields no
+solutions and no network request.
 
 Update modify `WHERE` groups also accept an `entailment` selector (D-N6ak) on the update channel:
 `none` (default), `rdfs` or `rl` materialize the RDFS / OWL 2 RL closure of the default graph, each named
@@ -762,9 +768,10 @@ curl -sS -X POST https://novadb.example/sparql \
 | `entailment` (NovaDB extension, optional) | Selects an entailment regime: `none` (default), `rdfs`, `rl`, `owl-direct` or `owl-rdf-based`. On the query channel it is a URL parameter on `GET` and direct `POST` (`application/sparql-query`) and a form field on form `POST`; on the update channel (D-N6ak) it is a URL parameter on `application/sparql-update` bodies and a form field on form `update=` requests (URL entailment mixed with a form body is `400`). An invalid or duplicated value is `400 E_VALIDATION_FAILED` (`context.parameter: "entailment"`). Query-side `rdfs`/`rl` close the default graph, each named graph and protocol-selected graphs; update-side `rdfs`/`rl` close the same graphs before every modify `WHERE` and `owl-direct`/`owl-rdf-based` answer `422 E_SEMANTIC_UNSUPPORTED` (`context.feature: "update-entailment-owl"`). Query-side OWL regimes refuse protocol datasets (`context.feature: "entailment-dataset"`) and every non-`none` regime refuses `SERVICE` (`context.feature: "entailment-service"`); responses carry `x-nova-entailment` when a regime is selected |
 | `POST /sparql` with `application/sparql-update` or form `update=` | `204` with `x-nova-applied` LSN: full SPARQL 1.1 Update (`INSERT DATA`, `DELETE DATA`, `DELETE`/`INSERT ... WHERE`, `DELETE WHERE`, `WITH`, `USING`/`USING NAMED`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD`, `[SILENT]` and `;`-separated atomic programs) plus constant `SERVICE [SILENT] <IRI>` clauses in modify `WHERE` groups (D-N6aj) and `entailment` regime selection for modify `WHERE` (D-N6ak); requires `novadb.table:write` (readers `403`), honours `Idempotency-Key` (`409 E_IDEMPOTENCY_CONFLICT` on a conflicting body) and rolls back on any failure |
 | Update entailment (D-N6ak) | `rdfs`/`rl` close the default graph, every named graph, `WITH`, protocol `USING`/`USING NAMED` and prefetched remote `USING` graphs before each modify `WHERE`; `none` matches explicit triples only; `owl-direct`/`owl-rdf-based` answer `422 E_SEMANTIC_UNSUPPORTED` (`context.feature: "update-entailment-owl"`); unknown/duplicated `entailment` answers `400 E_VALIDATION_FAILED`; success echoes `x-nova-entailment` and failures leave data and LSN unchanged |
+| Update-time variable SERVICE discovery (D-N6an) | `SERVICE [SILENT] ?var { ... }` in an update `WHERE` group is discovered by fixed-point probing of the program on a working copy of the current dataset (including earlier operations of the same program, at most `MAX_UPDATE_SERVICE_DISCOVERY_ROUNDS = 8` rounds); each bound endpoint is fetched through `ServiceFederationClient` under the shared allowlist, quota, timeout, ETag anchor, slice cache and `maxPathNodes` rules with no pushdown seeds, concrete slice keys are `serviceSliceKey(key, boundIri)`, identical endpoint and query pairs share one request per round, `SILENT` failures keep the identity join, unbound or non-IRI endpoints produce no request, and hard failures or a bound endpoint outside `federation.allow` leave the dataset and LSN unchanged |
 | Multipart MIME extensions (D-N6am) | Graph Store `POST /sparql/graph` accepts `multipart/form-data`, `multipart/related` (requires `type`, `start` Content-ID order) and `multipart/mixed` bodies with nested containers, folded part headers, RFC 2231 extended/continuation parameters, RFC 2047 `B`/`Q` encoded words in `name`/`filename`, US-ASCII charset, validated `Content-ID` and `Content-Location` bases (absolute or request-relative, inherited by children); malformed parameters, headers or locations answer `400 E_VALIDATION_FAILED`, unknown charsets `415 SPARQL_UNSUPPORTED_MEDIA_TYPE`, and failures leave the dataset and LSN unchanged |
 | Remote graph dataset media (D-N6al) | `FROM`/`FROM NAMED`, update `USING`/`USING NAMED` and `LOAD` accept `application/n-quads` and `application/trig` documents that carry no named graphs and use their default graph (TriG/loader relative IRIs resolve against the document URL); a named-graph dataset is `422 BAD_FEDERATED_RESPONSE` (`reason: "dataset-named-graph"`) for query/`USING` or `409 SPARQL_UPDATE_FAILED` for `LOAD`, with updates rolled back and LSN unchanged; multipart Graph Store parts accept both media types with the same target-matching rule |
-| `SERVICE` in update `WHERE` (D-N6aj) | Constant endpoints are checked against `federation.allow` and fetched before evaluation through `ServiceFederationClient` with the shared quota, timeout, ETag anchor, slice cache and `maxPathNodes` admission; update requests carry no pushdown `VALUES` seeds, identical clauses in one program share one outbound request, `SILENT` failures evaluate as the identity join, hard failures abort the update with the named remote error, and `SERVICE ?var` is `422 E_SEMANTIC_UNSUPPORTED` (`context.feature: "update-service-variable"`) before any network I/O |
+| `SERVICE` in update `WHERE` (D-N6aj) | Constant endpoints are checked against `federation.allow` and fetched before evaluation through `ServiceFederationClient` with the shared quota, timeout, ETag anchor, slice cache and `maxPathNodes` admission; update requests carry no pushdown `VALUES` seeds, identical clauses in one program share one outbound request, `SILENT` failures evaluate as the identity join, hard failures abort the update with the named remote error (variable `SERVICE ?var` endpoints are discovered and fetched by the D-N6an path above) |
 | Update request with `using-graph-uri`/`using-named-graph-uri` | Form fields (with a form `update=`) or URL query parameters (with an `application/sparql-update` body) define the `WHERE` dataset, overriding `USING`/`USING NAMED` and `WITH`; an absent selected graph is `404 E_NOT_FOUND`; mixing URL and form parameters or adding `query=` fields is `400 E_VALIDATION_FAILED`; the protocol dataset suppresses remote dereferencing of text USING clauses |
 | `USING` / `USING NAMED` (update text, D-N6af) | Local named graphs win; a missing `http(s)` graph IRI is dereferenced under `federation.allow` through `RemoteGraphClient` (conditional cache, redirects, quota, `maxPathNodes`, blank nodes relabeled `ru<index>_`) with the same named errors as `FROM`/`FROM NAMED`; fetched graphs bind `WHERE` only and are never committed to the store; a missing non-HTTP IRI contributes an empty graph |
 | Query-channel update text (`POST /queries`, `application/sparql-query` body starting with `INSERT`, `DELETE`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD` or `WITH`, form `query=`, `?update=` on GET) | `422 WRITE_STATEMENT_REJECTED` (`context.hint: "mutate items through the item API"`; `?update=` carries `context.channel: "update-parameter"`) |

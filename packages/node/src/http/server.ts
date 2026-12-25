@@ -1670,7 +1670,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         localWatermark,
         resolvedUpdate.using,
       );
-      const updateServices = engine.inspectUpdateServices(resolvedUpdate.text);
+      const updateServices = engine
+        .inspectUpdateServices(resolvedUpdate.text)
+        .filter((request) => request.variable === null);
       const remoteServices =
         updateServices.length === 0
           ? undefined
@@ -1682,6 +1684,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           ...(resolvedUpdate.using === null ? {} : { using: resolvedUpdate.using }),
           ...(remoteUsing.usingGraphs === undefined ? {} : { usingGraphs: remoteUsing.usingGraphs }),
           ...(remoteServices === undefined ? {} : { remote: remoteServices }),
+          resolveServices: (requests) => serviceFederation.fetchAll(requests, localWatermark),
           ...(resolvedUpdate.entailment === undefined
             ? {}
             : { entailment: resolvedUpdate.entailment }),

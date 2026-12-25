@@ -168,32 +168,36 @@ async function select(ts: TestServer, text: string): Promise<Record<string, unkn
   return (response.json!['results'] as Record<string, unknown>)['rows'] as Record<string, unknown>[];
 }
 
-test('collectSparqlUpdateServices extracts constant endpoints and refuses variable endpoints by name', () => {
+test('collectSparqlUpdateServices extracts constant and variable endpoints in source order', () => {
   assert.deepEqual(collectSparqlUpdateServices(''), []);
   assert.deepEqual(collectSparqlUpdateServices('INSERT DATA { <urn:s> <urn:p> <urn:o> }'), []);
   assert.deepEqual(collectSparqlUpdateServices('DELETE WHERE { ?s <urn:p> ?o }'), []);
-  // The second operation binds a variable endpoint, so collection refuses the program.
-  assert.throws(
-    () =>
-      collectSparqlUpdateServices(
-        [
-          'PREFIX ex: <urn:>',
-          'BASE <http://base.example/>',
-          'DELETE { ?s ex:old ?o }',
-          'WHERE { ?s ex:p ?x . SERVICE <https://data.example/sparql> { ?s ex:q ?o } }',
-          ';',
-          'INSERT { ?s ex:new ?o }',
-          'WHERE { ?s ex:p ?x . SERVICE SILENT ?ep { ?s ex:q ?o } }',
-        ].join(' '),
-      ),
-    (error: unknown) => {
-      assert.ok(error instanceof Error);
-      const coded = error as Error & { code?: string; status?: number; context?: Record<string, unknown> };
-      assert.equal(coded.code, 'E_SEMANTIC_UNSUPPORTED');
-      assert.equal(coded.status, 422);
-      assert.deepEqual(coded.context, { feature: 'update-service-variable' });
-      return true;
-    },
+  const mixed = collectSparqlUpdateServices(
+    [
+      'PREFIX ex: <urn:>',
+      'BASE <http://base.example/>',
+      'DELETE { ?s ex:old ?o }',
+      'WHERE { ?s ex:p ?x . SERVICE <https://data.example/sparql> { ?s ex:q ?o } }',
+      ';',
+      'INSERT { ?s ex:new ?o }',
+      'WHERE { ?s ex:p ?x . SERVICE SILENT ?ep { ?s ex:q ?o } }',
+    ].join(' '),
+  );
+  assert.deepEqual(
+    mixed.map((request) => [request.key, request.iri, request.variable, request.silent]),
+    [
+      ['service-1', 'https://data.example/sparql', null, false],
+      ['service-2', null, 'ep', true],
+    ],
+  );
+  assert.match(
+    mixed[0]!.query,
+    /^BASE <http:\/\/base\.example\/>\nPREFIX ex: <urn:>\nSELECT \* WHERE \{/,
+  );
+  assert.match(mixed[0]!.query, /\?s ex:q \?o/);
+  assert.match(
+    mixed[1]!.query,
+    /^BASE <http:\/\/base\.example\/>\nPREFIX ex: <urn:>\nSELECT \* WHERE \{/,
   );
 
   const constant = collectSparqlUpdateServices(
@@ -374,12 +378,12 @@ test('update-time SERVICE keeps atomic rollback, SILENT failures and endpoint re
     assert.equal(await ask(ts, 'ASK { <urn:mark> <urn:seen> "yes" }'), true);
 
     const before = remote.requests.length;
-    const variable = await postUpdate(
+    const unbound = await postUpdate(
       ts,
       `INSERT { <urn:x> <urn:p> "y" } WHERE { SERVICE ?ep { ?s <urn:q> ?o } }`,
     );
-    assert.equal(variable.status, 422, variable.text);
-    assert.equal(variable.json!['code'], 'E_SEMANTIC_UNSUPPORTED');
+    assert.equal(unbound.status, 204, unbound.text);
+    assert.equal(await ask(ts, 'ASK { <urn:x> <urn:p> "y" }'), false);
     assert.equal(remote.requests.length, before);
 
     const denied = await postUpdate(

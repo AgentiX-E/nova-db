@@ -1709,17 +1709,28 @@ Description (no simple-entailment IRI is defined); `sd:EntailmentRegime` and
 `sd:EntailmentProfile` are `sd:Feature` subclasses, which is why `sd:feature` is used to
 advertise selectable regimes and the OWL 2 RL profile.
 
-SPARQL Update WHERE federation (D-N6aj). Constant `SERVICE [SILENT] <IRI> { ... }` clauses inside the
-`WHERE` group of `DELETE`/`INSERT`, `DELETE`, and `DELETE WHERE` modify operations are collected before
-evaluation by `collectSparqlUpdateServices` and fetched once through the shared `ServiceFederationClient`,
-then passed to `applySparqlUpdate` as a frozen slice map. A variable endpoint (`SERVICE ?var`) is refused
-with `E_SEMANTIC_UNSUPPORTED` and `context.feature: "update-service-variable"` before any network I/O
-because endpoint discovery depends on local solutions that earlier operations of the same program may
-change. Update SERVICE requests are always unscoped: pushdown seeds are omitted since earlier modify
-operations can insert or delete local triples that would change the left-hand join before a later `WHERE`
-group runs. Slices fetched for identical endpoint and query text are shared within one program, `SERVICE
-SILENT` failures evaluate as the identity join, and non-`SILENT` failures abort the update with the
-underlying named error and no commit. The update response remains `204` with the atomic commit LSN.
+SPARQL Update WHERE federation (D-N6aj, D-N6an). `SERVICE [SILENT] <IRI> { ... }` and
+`SERVICE [SILENT] ?var { ... }` clauses inside the `WHERE` group of `DELETE`/`INSERT`, `DELETE`, and
+`DELETE WHERE` modify operations are collected before evaluation by `collectSparqlUpdateServices`,
+which returns both constant and variable clauses in source order. Constant endpoints are checked and
+fetched once through the shared `ServiceFederationClient` before the engine reads its snapshot.
+Variable endpoints are discovered deterministically by `Engine.applyOntologyUpdate`: with a
+resolver supplied (`ServiceFederationClient.fetchAll` on the HTTP update path), the program runs on a
+working copy of the current dataset with `probeServices` recording every endpoint IRI bound to a
+variable clause — so earlier `INSERT DATA`/modify operations of the same program are reflected — and
+treating unresolved or failed slices as the identity join. Each round builds concrete per-slice
+requests keyed by `serviceSliceKey(key, boundIri)`, fetches them through the same allowlist, quota,
+timeout, ETag anchor, slice cache and `maxPathNodes` admission, and repeats until no new endpoint
+appears, bounded by `MAX_UPDATE_SERVICE_DISCOVERY_ROUNDS = 8`; the final evaluation then runs once
+with the combined slice map and commits atomically. Update SERVICE requests are always unscoped:
+pushdown seeds are omitted since earlier modify operations can insert or delete local triples that
+would change the left-hand join before a later `WHERE` group runs. Slices fetched for identical
+endpoint and query text are shared within one program, `SERVICE SILENT` failures evaluate as the
+identity join, and non-`SILENT` failures (including a dynamic endpoint outside the allowlist, or a
+still-unresolved endpoint after the discovery bound) abort the update with the underlying named
+error and no commit. Without a resolver, a bound variable endpoint fails closed with
+`422 SERVICE_IRI_NOT_ALLOWED` and `context.iri`/`context.degraded: false`. The update response
+remains `204` with the atomic commit LSN.
 
 Remote RDF graph dataset media (D-N6al). `parseRdfDocument` parses an RDF body by media type and
 reports either a single graph (N-Triples, Turtle, RDF/XML) or a dataset payload (N-Quads, TriG).

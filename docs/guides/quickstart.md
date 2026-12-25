@@ -429,10 +429,13 @@ JSON or binding payloads answer `422 BAD_FEDERATED_RESPONSE`; timeouts answer `5
 SERVICE_TIMEOUT`; other remote failures answer `503 FEDERATED_REMOTE_FAILED`; a `SERVICE SILENT` failure evaluates as the SPARQL 1.1 identity join with a single empty
 solution, returning the local rows with remote variables unbound and `federated: false`;
 quota exhaustion answers `429 SERVICE_QUOTA_EXCEEDED` with `Retry-After`. Variable service
-endpoints (`SERVICE ?var`) answer `422 E_SEMANTIC_UNSUPPORTED`. On the update channel, constant
-`SERVICE [SILENT] <IRI>` clauses inside a modify `WHERE` group are fetched before evaluation without
-pushdown seeds, share one request for identical endpoint and query text, keep atomic rollback on hard
-failures and refuse `SERVICE ?var` by name. Update `WHERE` groups accept an `entailment` selector
+endpoints (`SERVICE ?var`) are discovered in bounded fixed-point rounds (at most 8), each bound
+endpoint fetched as its own anchored slice under the same allowlist, quota and cache rules. On the
+update channel, `SERVICE [SILENT] <IRI>` and `SERVICE [SILENT] ?var` clauses inside a modify `WHERE`
+group are fetched before evaluation without pushdown seeds (each discovery round re-runs the program
+on a working copy so earlier operations contribute bindings), share one request for identical
+endpoint and query text, keep atomic rollback on hard failures, and leave the dataset and LSN
+unchanged for a non-allowlisted bound endpoint. Update `WHERE` groups accept an `entailment` selector
 (`none`/`rdfs`/`rl` materialize closure before matching; `owl-direct`/`owl-rdf-based` answer
 `422 E_SEMANTIC_UNSUPPORTED`), passed as a URL parameter on `application/sparql-update` bodies or as a
 form field on form `update=` requests and echoed in `x-nova-entailment`. Remote graph dereferencing

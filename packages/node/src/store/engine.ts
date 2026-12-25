@@ -74,6 +74,7 @@ import {
   parseStoredNamedGraphs,
   parseStoredTriples,
   serializeTriple,
+  serviceSliceKey,
   type ProjectionOntologyRecord,
   type RdfTriple,
   type SparqlLoadResult,
@@ -110,6 +111,8 @@ export const TABLE_CHANGE_LOG_LIMIT = 4096;
 
 /** Rule set reserved for graphs written through the Graph Store protocol. */
 export const GRAPH_STORE_RULE_SET_ID = 'graphstore';
+/** Upper bound on fixed-point discovery rounds for update-time variable SERVICE endpoints. */
+export const MAX_UPDATE_SERVICE_DISCOVERY_ROUNDS = 8;
 
 /** Edit applied to one Graph Store target graph. */
 export type GraphStoreGraphEdit =
@@ -162,8 +165,20 @@ export interface OntologyUpdateOptions {
    * local named graphs take precedence and these graphs are never committed.
    */
   readonly usingGraphs?: SparqlUpdateOptions['usingGraphs'];
-  /** Pre-fetched SERVICE slices keyed by SERVICE request key. */
+  /** Pre-fetched SERVICE slices keyed by slice key (constant and bound variable endpoints). */
   readonly remote?: SparqlUpdateOptions['remote'];
+  /**
+   * Fetches slices for dynamic `SERVICE ?var` endpoints discovered while
+   * probing the update program. Each call receives concrete per-slice requests
+   * whose key is `serviceSliceKey(requestKey, endpointIri)` and whose endpoint
+   * is bound, and returns slices keyed by those slice keys. Discovery repeats
+   * from the current dataset until no new endpoint appears or the round limit
+   * (`MAX_UPDATE_SERVICE_DISCOVERY_ROUNDS`) is reached; the final evaluation
+   * runs once against the committed snapshot with the combined slice map.
+   */
+  readonly resolveServices?: (
+    requests: readonly SparqlServiceRequest[],
+  ) => Promise<ReadonlyMap<string, SparqlRemoteSlice>>;
   /** Entailment regime applied to every WHERE group of the update program. */
   readonly entailment?: SparqlUpdateOptions['entailment'];
 }
@@ -1300,9 +1315,9 @@ export class Engine {
   }
 
   /**
-   * Constant SERVICE clauses in the WHERE groups of one SPARQL Update request,
-   * in source order. Variable endpoints and malformed programs are refused
-   * before any network I/O.
+   * SERVICE clauses in the WHERE groups of one SPARQL Update request, in
+   * source order. Constant endpoints and variable endpoints are both returned;
+   * malformed programs are refused before any network I/O.
    */
   inspectUpdateServices(text: string): readonly SparqlServiceRequest[] {
     return collectSparqlUpdateServices(text);
@@ -1605,16 +1620,53 @@ export class Engine {
     }
     const before = this.readOntologyDataset(tenant);
     const existing = this.#ontologies.get(tenantKey(tenant, GRAPH_STORE_RULE_SET_ID));
+    const baseOptions: SparqlUpdateOptions = {
+      ...(options.using === undefined ? {} : { using: options.using }),
+      ...(options.usingGraphs === undefined ? {} : { usingGraphs: options.usingGraphs }),
+      ...(options.entailment === undefined ? {} : { entailment: options.entailment }),
+      ...(loaded === undefined ? {} : { loaded }),
+    };
+    const remote = new Map<string, SparqlRemoteSlice>(options.remote ?? []);
+    const variablePatterns = new Map<string, SparqlServiceRequest>();
+    for (const request of collectSparqlUpdateServices(text)) {
+      if (request.variable !== null) variablePatterns.set(request.key, request);
+    }
+    if (variablePatterns.size > 0 && options.resolveServices !== undefined) {
+      const resolved = new Set<string>(remote.keys());
+      for (let round = 0; round < MAX_UPDATE_SERVICE_DISCOVERY_ROUNDS; round += 1) {
+        const bindings: { readonly key: string; readonly iri: string }[] = [];
+        applySparqlUpdate(
+          text,
+          { defaultGraph: before.defaultGraph, namedGraphs: before.namedGraphs },
+          {
+            ...baseOptions,
+            remote,
+            probeServices: (key, endpointIri) => {
+              bindings.push({ key, iri: endpointIri });
+            },
+          },
+        );
+        const batch: SparqlServiceRequest[] = [];
+        for (const binding of bindings) {
+          const sliceKey = serviceSliceKey(binding.key, binding.iri);
+          if (resolved.has(sliceKey)) continue;
+          resolved.add(sliceKey);
+          batch.push({
+            ...variablePatterns.get(binding.key)!,
+            key: sliceKey,
+            iri: binding.iri,
+            variable: null,
+          });
+        }
+        if (batch.length === 0) break;
+        const fetched = await options.resolveServices(batch);
+        for (const [key, slice] of fetched) remote.set(key, slice);
+      }
+    }
     const applied = applySparqlUpdate(
       text,
       { defaultGraph: before.defaultGraph, namedGraphs: before.namedGraphs },
-      {
-        ...(options.using === undefined ? {} : { using: options.using }),
-        ...(options.usingGraphs === undefined ? {} : { usingGraphs: options.usingGraphs }),
-        ...(options.remote === undefined ? {} : { remote: options.remote }),
-        ...(options.entailment === undefined ? {} : { entailment: options.entailment }),
-        ...(loaded === undefined ? {} : { loaded }),
-      },
+      { ...baseOptions, remote },
     );
     const deletedGraphs = new Set<string>();
     for (const iri of before.namedGraphs.keys()) {
