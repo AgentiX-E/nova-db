@@ -27,6 +27,7 @@ import type {
   Profile,
   ServiceFederationCacheConfig,
   ServiceFederationConfig,
+  ServiceFederationInvalidationConfig,
   ServiceFederationPushdownConfig,
   StorageConfig,
   UserConfig,
@@ -173,9 +174,11 @@ const FEDERATION_KEYS = new Set([
   'maxPathNodes',
   'pushdown',
   'cache',
+  'invalidation',
 ]);
 const FEDERATION_PUSHDOWN_KEYS = new Set(['maxRows', 'maxChunks', 'adaptive']);
 const FEDERATION_CACHE_KEYS = new Set(['enabled', 'maxEntries', 'ttlMs', 'directory']);
+const FEDERATION_INVALIDATION_KEYS = new Set(['endpoint', 'authToken', 'pollIntervalMs', 'timeoutMs']);
 const DEFAULT_FEDERATION_TIMEOUT_MS = 600;
 const DEFAULT_FEDERATION_QUOTA_PER_MINUTE = 1000;
 const DEFAULT_FEDERATION_MAX_PATH_NODES = 64;
@@ -183,6 +186,8 @@ const DEFAULT_FEDERATION_PUSHDOWN_MAX_ROWS = 64;
 const DEFAULT_FEDERATION_PUSHDOWN_MAX_CHUNKS = 8;
 const DEFAULT_FEDERATION_CACHE_MAX_ENTRIES = 128;
 const DEFAULT_FEDERATION_CACHE_TTL_MS = 0;
+const DEFAULT_FEDERATION_INVALIDATION_POLL_MS = 1000;
+const DEFAULT_FEDERATION_INVALIDATION_TIMEOUT_MS = 1000;
 const PG_TLS_KEYS = new Set(['key', 'cert', 'ca']);
 const PG_USER_KEYS = new Set(['name', 'tenant', 'password', 'salt', 'iterations']);
 const PG_USER_NAME = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
@@ -671,6 +676,38 @@ function parseFederationCache(value: unknown): ServiceFederationCacheConfig {
   return Object.freeze({ enabled, maxEntries, ttlMs, directory });
 }
 
+function parseFederationInvalidation(value: unknown): ServiceFederationInvalidationConfig {
+  if (value === undefined) {
+    return Object.freeze({
+      endpoint: null,
+      authToken: null,
+      pollIntervalMs: DEFAULT_FEDERATION_INVALIDATION_POLL_MS,
+      timeoutMs: DEFAULT_FEDERATION_INVALIDATION_TIMEOUT_MS,
+    });
+  }
+  const raw = expectObject(value, 'federation.invalidation', FEDERATION_INVALIDATION_KEYS);
+  let endpoint: string | null = null;
+  if (raw.endpoint !== undefined && raw.endpoint !== null) {
+    endpoint = parseFederationEndpoint(raw.endpoint, 'federation.invalidation.endpoint');
+  }
+  let authToken: string | null = null;
+  if (raw.authToken !== undefined && raw.authToken !== null) {
+    if (typeof raw.authToken !== 'string' || raw.authToken.length === 0) {
+      throw new ConfigError('federation.invalidation.authToken', 'must be a non-empty string or null');
+    }
+    authToken = raw.authToken;
+  }
+  const pollIntervalMs =
+    raw.pollIntervalMs === undefined
+      ? DEFAULT_FEDERATION_INVALIDATION_POLL_MS
+      : expectInteger(raw.pollIntervalMs, 'federation.invalidation.pollIntervalMs', 0, 600_000);
+  const timeoutMs =
+    raw.timeoutMs === undefined
+      ? DEFAULT_FEDERATION_INVALIDATION_TIMEOUT_MS
+      : expectInteger(raw.timeoutMs, 'federation.invalidation.timeoutMs', 1, 60_000);
+  return Object.freeze({ endpoint, authToken, pollIntervalMs, timeoutMs });
+}
+
 function parseFederation(value: unknown): ServiceFederationConfig {
   if (value === undefined) {
     return Object.freeze({
@@ -682,6 +719,7 @@ function parseFederation(value: unknown): ServiceFederationConfig {
       maxPathNodes: DEFAULT_FEDERATION_MAX_PATH_NODES,
       pushdown: parseFederationPushdown(undefined),
       cache: parseFederationCache(undefined),
+      invalidation: parseFederationInvalidation(undefined),
     });
   }
   const raw = expectObject(value, 'federation', FEDERATION_KEYS);
@@ -726,6 +764,7 @@ function parseFederation(value: unknown): ServiceFederationConfig {
     maxPathNodes,
     pushdown: parseFederationPushdown(raw.pushdown),
     cache: parseFederationCache(raw.cache),
+    invalidation: parseFederationInvalidation(raw.invalidation),
   });
 }
 

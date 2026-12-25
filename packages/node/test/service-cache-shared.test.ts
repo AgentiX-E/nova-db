@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ServiceFederationConfig } from '@agentix-e/novadb-specs';
 import {
+  SERVICE_CACHE_GENERATION_FILE,
   ServiceFederationClient,
   adaptivePushdownLimits,
   collectSparqlServices,
@@ -100,6 +101,7 @@ function clientConfig(
     readonly pushdown?: ServiceFederationConfig['pushdown'];
     readonly allow?: readonly string[];
     readonly timeoutMs?: number;
+    readonly invalidation?: ServiceFederationConfig['invalidation'];
   } = {},
 ): ServiceFederationConfig {
   return {
@@ -110,6 +112,7 @@ function clientConfig(
     maxPathNodes: 10,
     pushdown: overrides.pushdown ?? { maxRows: 64, maxChunks: 8, adaptive: false },
     cache: overrides.cache ?? { enabled: true, maxEntries: 2, ttlMs: 0, directory: null },
+    ...(overrides.invalidation === undefined ? {} : { invalidation: overrides.invalidation }),
   };
 }
 
@@ -476,6 +479,24 @@ test('adaptivePushdownLimits shrinks against latency, row and error risk without
   );
   assert.deepEqual(
     adaptivePushdownLimits(
+      configured,
+      { samples: 20, avgLatencyMs: 100, latencyP50Ms: 50, latencyP95Ms: 500, latencyP99Ms: 800, avgRows: 1, errorRate: 0 },
+      1000,
+      10,
+    ),
+    { maxRows: 4, maxChunks: 4 },
+  );
+  assert.deepEqual(
+    adaptivePushdownLimits(
+      configured,
+      { samples: 20, avgLatencyMs: 900, latencyP50Ms: 50, latencyP95Ms: 200, latencyP99Ms: 950, avgRows: 1, errorRate: 0 },
+      1000,
+      10,
+    ),
+    { maxRows: 7, maxChunks: 4 },
+  );
+  assert.deepEqual(
+    adaptivePushdownLimits(
       { maxRows: 1, maxChunks: 4 },
       { samples: 1, avgLatencyMs: 10, latencyP50Ms: 10, latencyP95Ms: 10, latencyP99Ms: 10, avgRows: 1, errorRate: 0 },
       1000,
@@ -526,18 +547,27 @@ test('adaptive client shrinks pushdown limits after slow or failing fetches and 
     step = 800;
     const second = serviceRequest(endpoint, 'slow-2');
     assert.ok((await client.fetchAll([second], testWatermark())).get(second.key)!.ok);
-    assert.deepEqual(client.pushdownLimits, { maxRows: 4, maxChunks: 4 });
+    assert.deepEqual(client.pushdownLimits, { maxRows: 2, maxChunks: 4 });
 
     fail = true;
     const failed = serviceRequest(endpoint, 'fail');
     assert.equal((await client.fetchAll([failed], testWatermark())).get(failed.key)!.ok, false);
-    assert.deepEqual(client.pushdownLimits, { maxRows: 4, maxChunks: 4 });
+    assert.deepEqual(client.pushdownLimits, { maxRows: 2, maxChunks: 4 });
 
     fail = false;
     step = 100;
     const fast = serviceRequest(endpoint, 'fast');
     assert.ok((await client.fetchAll([fast], testWatermark())).get(fast.key)!.ok);
-    assert.deepEqual(client.pushdownLimits, { maxRows: 5, maxChunks: 4 });
+    // A single fast sample cannot move the nearest-rank p95 below the tail.
+    assert.equal(client.costStats().latencyP95Ms, 800);
+    assert.deepEqual(client.pushdownLimits, { maxRows: 2, maxChunks: 4 });
+
+    for (let index = 0; index < 60; index += 1) {
+      const recovery = serviceRequest(endpoint, `recover-${index}`);
+      assert.ok((await client.fetchAll([recovery], testWatermark())).get(recovery.key)!.ok);
+    }
+    assert.equal(client.costStats().latencyP95Ms, 100);
+    assert.deepEqual(client.pushdownLimits, { maxRows: 6, maxChunks: 4 });
   } finally {
     await remote.close();
   }
@@ -594,7 +624,7 @@ test('adaptive client aggregates cost samples across multiple endpoints', async 
     step = 900;
     const second = serviceRequest(secondEndpoint, 'two');
     assert.ok((await client.fetchAll([second], testWatermark())).get(second.key)!.ok);
-    assert.deepEqual(client.pushdownLimits, { maxRows: 4, maxChunks: 4 });
+    assert.deepEqual(client.pushdownLimits, { maxRows: 2, maxChunks: 4 });
   } finally {
     await remote.close();
   }
@@ -621,7 +651,7 @@ test('costStats reports nearest-rank latency percentiles over a bounded window',
       undefined,
       clock,
     );
-    assert.deepEqual(client.costStats(), {
+    const emptyCost = {
       samples: 0,
       avgLatencyMs: 0,
       latencyP50Ms: 0,
@@ -629,7 +659,10 @@ test('costStats reports nearest-rank latency percentiles over a bounded window',
       latencyP99Ms: 0,
       avgRows: 0,
       errorRate: 0,
-    });
+    };
+    assert.deepEqual(client.costStats(), emptyCost);
+    assert.deepEqual(client.endpointCost(endpoint), emptyCost);
+    assert.equal(client.endpointRisk(endpoint), undefined);
     for (let index = 0; index < percentiles.length; index += 1) {
       const request = serviceRequest(endpoint, `p-${index}`);
       assert.ok((await client.fetchAll([request], testWatermark())).get(request.key)!.ok);
@@ -640,6 +673,11 @@ test('costStats reports nearest-rank latency percentiles over a bounded window',
     assert.equal(stats.latencyP95Ms, 50);
     assert.equal(stats.latencyP99Ms, 50);
     assert.equal(stats.errorRate, 0);
+    assert.deepEqual(client.endpointCost(endpoint), stats);
+    assert.deepEqual(client.endpointCost(`${endpoint}?ignored=1`), stats);
+    assert.equal(client.endpointRisk(endpoint), 0.05);
+    assert.equal(client.endpointCost('http://127.0.0.1:1/other').samples, 0);
+    assert.equal(client.endpointRisk('not a url'), undefined);
   } finally {
     await remote.close();
   }
@@ -670,7 +708,321 @@ test('costStats reports nearest-rank latency percentiles over a bounded window',
     assert.equal(windowStats.latencyP50Ms, 380);
     assert.equal(windowStats.latencyP95Ms, 670);
     assert.equal(windowStats.latencyP99Ms, 700);
+    assert.deepEqual(windowed.endpointCost(`${windowRemote.url}/sparql`), windowStats);
   } finally {
     await windowRemote.close();
+  }
+});
+
+test('cross-volume invalidation bus clears and rejects cached slices across separate cache directories', async () => {
+  const dirA = mkdtempSync(join(tmpdir(), 'novadb-bus-a-'));
+  const dirB = mkdtempSync(join(tmpdir(), 'novadb-bus-b-'));
+  let generation = '';
+  const bus = await startRemote((request) => {
+    if (request.method === 'GET') return { status: 200, body: JSON.stringify({ generation }) };
+    if (request.method === 'POST') {
+      const parsed = JSON.parse(request.body) as { generation?: unknown };
+      if (typeof parsed.generation !== 'string') return { status: 400, body: '' };
+      generation = parsed.generation;
+      return { status: 204, body: '' };
+    }
+    return { status: 405, body: '' };
+  });
+  const remote = await startRemote(() => ({ etag: '"cross"', body: REMOTE_BODY }));
+  const endpoint = `${remote.url}/sparql`;
+  const invalidation = {
+    endpoint: `${bus.url}/invalidate`,
+    authToken: 'bus-token',
+    pollIntervalMs: 0,
+    timeoutMs: 500,
+  };
+  const cacheA = { enabled: true, maxEntries: 8, ttlMs: 60_000, directory: dirA };
+  const cacheB = { enabled: true, maxEntries: 8, ttlMs: 60_000, directory: dirB };
+  const request = serviceRequest(endpoint, 'cross-volume');
+  try {
+    const writer = new ServiceFederationClient(
+      clientConfig(endpoint, { cache: cacheA, invalidation }),
+    );
+    const reader = new ServiceFederationClient(
+      clientConfig(endpoint, { cache: cacheB, invalidation }),
+    );
+    assert.ok((await writer.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    assert.equal(remote.requests.length, 1);
+    assert.ok((await writer.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    assert.equal(remote.requests.length, 1);
+    assert.deepEqual(writer.cacheStats(), {
+      ttlHits: 1,
+      revalidations: 0,
+      fetches: 1,
+      evictions: 0,
+      entries: 1,
+    });
+    const pulls = bus.requests.filter((entry) => entry.method === 'GET');
+    assert.equal(pulls.length, 2);
+    assert.equal(pulls[0]!.url, '/invalidate');
+    assert.equal(pulls[0]!.headers['x-novadb-federation'], '1');
+    assert.equal(pulls[0]!.headers.accept, 'application/json');
+    assert.equal(pulls[0]!.headers.authorization, 'Bearer bus-token');
+
+    writer.invalidateCache();
+    assert.equal(bus.requests.filter((entry) => entry.method === 'POST').length, 0);
+    assert.equal(writer.cacheStats().entries, 0);
+
+    const published = await writer.invalidateCacheEverywhere();
+    assert.equal(published.published, true);
+    assert.equal(
+      published.generation,
+      readFileSync(join(dirA, SERVICE_CACHE_GENERATION_FILE), 'utf8'),
+    );
+    const posts = bus.requests.filter((entry) => entry.method === 'POST');
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0]!.headers['content-type'], 'application/json');
+    assert.equal(posts[0]!.headers.authorization, 'Bearer bus-token');
+    assert.deepEqual(JSON.parse(posts[0]!.body), { generation: published.generation });
+
+    assert.ok((await reader.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    assert.equal(remote.requests.length, 2);
+    assert.deepEqual(reader.cacheStats(), {
+      ttlHits: 0,
+      revalidations: 0,
+      fetches: 1,
+      evictions: 0,
+      entries: 1,
+    });
+    assert.ok((await reader.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    assert.equal(remote.requests.length, 2);
+
+    assert.ok((await writer.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    assert.equal(remote.requests.length, 3);
+
+    const second = await reader.invalidateCacheEverywhere();
+    assert.equal(second.published, true);
+    assert.deepEqual(reader.cacheStats(), {
+      ttlHits: 1,
+      revalidations: 0,
+      fetches: 1,
+      evictions: 0,
+      entries: 0,
+    });
+    assert.ok((await writer.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    assert.equal(remote.requests.length, 4);
+    assert.equal(remote.requests[3]!.headers['if-none-match'], undefined);
+    const writerStored = asRecord(
+      JSON.parse(readFileSync(join(dirA, cacheFileName(endpoint, request)), 'utf8')),
+    );
+    assert.equal(writerStored.networkGeneration, second.generation);
+  } finally {
+    await bus.close();
+    await remote.close();
+    rmSync(dirA, { recursive: true, force: true });
+    rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('cross-volume invalidation polling is throttled while sync and broadcast stay explicit', async () => {
+  let generation = '';
+  const bus = await startRemote((request) => {
+    if (request.method === 'GET') return { status: 200, body: JSON.stringify({ generation }) };
+    const parsed = JSON.parse(request.body) as { generation?: unknown };
+    if (typeof parsed.generation !== 'string') return { status: 400, body: '' };
+    generation = parsed.generation;
+    return { status: 204, body: '' };
+  });
+  const remote = await startRemote(() => ({ etag: '"throttle"', body: REMOTE_BODY }));
+  const endpoint = `${remote.url}/sparql`;
+  const request = serviceRequest(endpoint, 'throttled');
+  try {
+    const client = new ServiceFederationClient(
+      clientConfig(endpoint, {
+        cache: { enabled: true, maxEntries: 4, ttlMs: 60_000, directory: null },
+        invalidation: {
+          endpoint: `${bus.url}/invalidate`,
+          authToken: null,
+          pollIntervalMs: 60_000,
+          timeoutMs: 500,
+        },
+      }),
+    );
+    assert.ok((await client.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    assert.equal(remote.requests.length, 1);
+    assert.equal(bus.requests.length, 1);
+    assert.equal(bus.requests[0]!.headers.authorization, undefined);
+    assert.ok((await client.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    assert.equal(remote.requests.length, 1);
+    assert.equal(bus.requests.length, 1);
+
+    generation = 'external-generation';
+    assert.ok((await client.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    assert.equal(remote.requests.length, 1);
+    assert.equal(bus.requests.length, 1);
+    assert.equal(client.cacheStats().ttlHits, 2);
+
+    const synced = await client.syncInvalidation();
+    assert.deepEqual(synced, { generation: 'external-generation', changed: true, synced: true });
+    assert.equal(client.cacheStats().entries, 0);
+    assert.equal(bus.requests.length, 2);
+    const again = await client.syncInvalidation();
+    assert.deepEqual(again, { generation: 'external-generation', changed: false, synced: true });
+    assert.ok((await client.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    assert.equal(remote.requests.length, 2);
+    assert.equal(remote.requests[1]!.headers['if-none-match'], undefined);
+    assert.equal(bus.requests.length, 3);
+
+    const plain = new ServiceFederationClient(
+      clientConfig(endpoint, {
+        cache: { enabled: true, maxEntries: 4, ttlMs: 60_000, directory: null },
+      }),
+    );
+    assert.ok((await plain.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    assert.deepEqual(await plain.syncInvalidation(), {
+      generation: '',
+      changed: false,
+      synced: false,
+    });
+    const local = await plain.invalidateCacheEverywhere();
+    assert.equal(local.published, false);
+    assert.equal(typeof local.generation, 'string');
+    assert.ok(local.generation.length > 0);
+    assert.equal(plain.cacheStats().entries, 0);
+
+    const malformed = new ServiceFederationClient(
+      clientConfig(endpoint, {
+        cache: { enabled: true, maxEntries: 4, ttlMs: 60_000, directory: null },
+        invalidation: {
+          endpoint: 'not a url',
+          authToken: null,
+          pollIntervalMs: 0,
+          timeoutMs: 100,
+        },
+      }),
+    );
+    assert.deepEqual(await malformed.syncInvalidation(), {
+      generation: '',
+      changed: false,
+      synced: false,
+    });
+    const invalidPublish = await malformed.invalidateCacheEverywhere();
+    assert.equal(invalidPublish.published, false);
+    assert.ok((await malformed.fetchAll([request], testWatermark())).get(request.key)!.ok);
+  } finally {
+    await bus.close();
+    await remote.close();
+  }
+});
+
+test('cross-volume invalidation bus failures fail open without breaking slice caching', async () => {
+  const remote = await startRemote(() => ({ etag: '"failopen"', body: REMOTE_BODY }));
+  const endpoint = `${remote.url}/sparql`;
+  const bus = await startRemote(() => ({ status: 200, body: 'not json' }));
+  const request = serviceRequest(endpoint, 'fail-open');
+  try {
+    const client = new ServiceFederationClient(
+      clientConfig(endpoint, {
+        cache: { enabled: true, maxEntries: 4, ttlMs: 60_000, directory: null },
+        invalidation: {
+          endpoint: `${bus.url}/invalidate`,
+          authToken: null,
+          pollIntervalMs: 0,
+          timeoutMs: 500,
+        },
+      }),
+    );
+    assert.ok((await client.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    assert.equal(remote.requests.length, 1);
+    assert.ok((await client.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    assert.equal(remote.requests.length, 1);
+    assert.deepEqual(await client.syncInvalidation(), {
+      generation: '',
+      changed: false,
+      synced: false,
+    });
+
+    bus.setHandler(() => ({ status: 200, body: JSON.stringify({ generation: 5 }) }));
+    assert.equal((await client.syncInvalidation()).synced, false);
+
+    bus.setHandler(() => ({ status: 500, body: JSON.stringify({ generation: 'x' }) }));
+    assert.equal((await client.syncInvalidation()).synced, false);
+
+    bus.setHandler(() => ({ status: 200, body: 'x'.repeat(70_000) }));
+    assert.equal((await client.syncInvalidation()).synced, false);
+
+    bus.setHandler(() => ({ status: 503, body: '' }));
+    const rejected = await client.invalidateCacheEverywhere();
+    assert.equal(rejected.published, false);
+    assert.equal(client.cacheStats().entries, 0);
+    assert.ok((await client.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    assert.equal(remote.requests.length, 2);
+
+    const unreachable = new ServiceFederationClient(
+      clientConfig(endpoint, {
+        cache: { enabled: true, maxEntries: 4, ttlMs: 60_000, directory: null },
+        invalidation: {
+          endpoint: 'http://127.0.0.1:1/invalidate',
+          authToken: null,
+          pollIntervalMs: 0,
+          timeoutMs: 100,
+        },
+      }),
+    );
+    assert.equal((await unreachable.syncInvalidation()).synced, false);
+    assert.ok((await unreachable.fetchAll([request], testWatermark())).get(request.key)!.ok);
+  } finally {
+    await bus.close();
+    await remote.close();
+  }
+});
+
+test('shared slice entries written without a bus are rejected once a bus generation is known', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-bus-format-'));
+  const remote = await startRemote(() => ({ etag: '"busfmt"', body: REMOTE_BODY }));
+  const endpoint = `${remote.url}/sparql`;
+  const bus = await startRemote(() => ({ status: 200, body: JSON.stringify({ generation: '' }) }));
+  const cache = { enabled: true, maxEntries: 4, ttlMs: 60_000, directory: dir };
+  const request = serviceRequest(endpoint, 'bus-format');
+  try {
+    const plain = new ServiceFederationClient(clientConfig(endpoint, { cache }));
+    assert.ok((await plain.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    assert.equal(remote.requests.length, 1);
+    const stored = asRecord(
+      JSON.parse(readFileSync(join(dir, cacheFileName(endpoint, request)), 'utf8')),
+    );
+    assert.equal(stored.networkGeneration, undefined);
+
+    const busClient = new ServiceFederationClient(
+      clientConfig(endpoint, {
+        cache,
+        invalidation: {
+          endpoint: `${bus.url}/invalidate`,
+          authToken: null,
+          pollIntervalMs: 0,
+          timeoutMs: 500,
+        },
+      }),
+    );
+    assert.ok((await busClient.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    assert.equal(remote.requests.length, 2);
+    const withBus = asRecord(
+      JSON.parse(readFileSync(join(dir, cacheFileName(endpoint, request)), 'utf8')),
+    );
+    assert.equal(withBus.networkGeneration, '');
+
+    const next = new ServiceFederationClient(
+      clientConfig(endpoint, {
+        cache,
+        invalidation: {
+          endpoint: `${bus.url}/invalidate`,
+          authToken: null,
+          pollIntervalMs: 0,
+          timeoutMs: 500,
+        },
+      }),
+    );
+    assert.ok((await next.fetchAll([request], testWatermark())).get(request.key)!.ok);
+    assert.equal(remote.requests.length, 2);
+    assert.equal(next.cacheStats().ttlHits, 1);
+  } finally {
+    await bus.close();
+    await remote.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

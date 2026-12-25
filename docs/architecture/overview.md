@@ -1629,8 +1629,11 @@ solutions that bind that IRI, and endpoint IRIs discovered only from an earlier 
 fall back to the unscoped pattern. Inside each contiguous commutative join segment (triples,
 `VALUES` and `SERVICE`), local triples and `VALUES` run before adjacent `SERVICE` clauses;
 when every adjacent `SERVICE` clause is a constant endpoint with a successful prefetched slice,
-they are additionally ordered by ascending joined slice cardinality (`serviceJoinCost`, ties
-keep source order) so the smaller remote result joins first (D-N6ax);
+they are additionally ordered by ascending join cost (`serviceJoinCost`; ties keep source
+order), the joined slice cardinality multiplied by `1 + risk`, where `risk` is the endpoint
+p95 latency pressure in `[0, 1]` from `client.endpointRisk` (D-N6az; the factor is `1` when
+the endpoint has no samples or no risk callback), so the smaller and less latent remote
+result joins first (D-N6ax, D-N6az);
 `FILTER`, `BIND`, `OPTIONAL`, `MINUS`, `UNION`, `GRAPH`, groups and subqueries terminate a
 segment, so multi-set join results are unchanged (only deterministic row order may follow the
 cheaper join) while pushdown and endpoint probing observe local bindings even when the query
@@ -1815,6 +1818,26 @@ older generation. Shared-cache pruning takes a non-blocking `.lock` directory: a
 another process skips pruning for that write, while a lock older than 30 seconds is stolen, so
 concurrent writers stay lock-free on the data path without pruning each other's entries.
 
+Cross-volume invalidation bus and p95-guided client selection (D-N6az). `federation.invalidation`
+configures an HTTP(S) invalidation bus (`endpoint`, optional `authToken`, `pollIntervalMs`
+default 1000, `timeoutMs` default 1000; closed keys in `packages/node/src/config.ts`). The bus
+answers `GET` with `200` JSON `{ "generation": "..." }` and accepts `POST` JSON
+`{ "generation": "..." }` with any `2xx`; requests carry `x-novadb-federation: 1`, `accept:
+application/json`, optional `authorization: Bearer <authToken>` and read at most 64 KiB.
+`ServiceFederationClient` pulls the bus generation before a cached fetch at most once per
+`pollIntervalMs` (zero polls every cached fetch); a changed generation clears the in-memory
+cache and persists the effective value as `networkGeneration` on new entries, so persisted
+slices from an older generation, or entries written without a bus generation once a bus
+generation is known, are ignored. `syncInvalidation()` forces a pull and returns
+`{generation, changed, synced}`; `invalidateCacheEverywhere()` clears the local/shared cache
+and publishes its fresh token, returning `{generation, published}`; `invalidateCache()` stays
+local/shared-directory only. Unreachable buses, non-200 replies, malformed or oversized
+payloads and failed broadcasts fail open (the local cache still clears) without failing a
+query. `endpointCost(iri)` returns the p95-based per-endpoint cost snapshot and
+`endpointRisk(iri)` returns `min(1, latencyP95Ms / timeoutMs)` (undefined before the first
+sample); `serviceJoinCost` multiplies the joined slice cardinality by `1 + risk` for ordered
+constant-endpoint clauses.
+
 Persistent shared SERVICE slice cache and adaptive pushdown (D-N6ag). `federation.cache.directory`
 persists every frozen SERVICE slice as a JSON file keyed by `sha256(endpoint + query)`: the write
 goes through a unique temp file with mode `0600` and an atomic rename inside a `0700` directory,
@@ -1824,10 +1847,12 @@ same directory. `maxEntries` prunes the oldest files by mtime; malformed or mism
 ignored and overwritten by the next fetch; filesystem errors degrade to process-local memory
 caching without failing the query; with the cache disabled no directory is created or read.
 `federation.pushdown.adaptive: true` enables an EWMA per-endpoint cost model over latency,
-returned rows and error rate. Risk is `min(1, max(avgLatencyMs / timeoutMs, avgRows /
+returned rows and error rate. Risk is `min(1, max(latencyP95Ms / timeoutMs, avgRows /
 maxPathNodes, errorRate))` and chunk rows become `max(1, ceil(maxRows * max(0.25, 1 - risk)))`
 while `maxChunks` stays the configured cap; the configured values remain upper bounds and are
-used before the first sample. Each endpoint also retains a sliding window of the last 64 raw
+used before the first sample. The latency term uses the nearest-rank p95 of the retained
+window since D-N6az, so sporadic slow responses bound pushed rows even when the EWMA average
+is low. Each endpoint also retains a sliding window of the last 64 raw
 latency samples (`SERVICE_COST_LATENCY_WINDOW`); `ServiceFederationCostStats` and the exported
 `ServiceFederationClient.costStats()` report nearest-rank `latencyP50Ms`, `latencyP95Ms` and
 `latencyP99Ms` pooled over every retained endpoint sample (D-N6ax). The cost model only shrinks

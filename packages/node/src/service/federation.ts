@@ -271,6 +271,7 @@ export async function queryWithServiceFederation(
     ...(remoteDataset.dataset === undefined ? {} : { resolvedDataset: remoteDataset.dataset }),
     ...(remoteDataset.anchors.length === 0 ? {} : { remoteGraphAnchors: remoteDataset.anchors }),
     pushdown,
+    serviceRisk: (endpointIri) => client.endpointRisk(endpointIri),
   };
   if (requests.length === 0) {
     return engine.query(body, tenant, {

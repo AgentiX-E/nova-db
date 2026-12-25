@@ -175,9 +175,11 @@ function nearestRankPercentile(sorted: readonly number[], percentile: number): n
 
 /**
  * Select pushdown chunk rows for the next request from observed endpoint cost
- * samples. Risk is the maximum of latency-to-timeout, rows-to-path-node and
- * error-rate ratios; the configured chunk rows shrink by `1 - risk` down to a
- * quarter of the configured value. Samples are empty before the first fetch,
+ * samples. Risk is the maximum of p95-latency-to-timeout, rows-to-path-node
+ * and error-rate ratios; the configured chunk rows shrink by `1 - risk` down
+ * to a quarter of the configured value. Tail latency (nearest-rank p95) drives
+ * the latency term so sporadic slow responses bound the pushed chunk size even
+ * when the EWMA average stays low. Samples are empty before the first fetch,
  * in which case the configured limits are returned unchanged.
  */
 export function adaptivePushdownLimits(
@@ -187,7 +189,7 @@ export function adaptivePushdownLimits(
   maxPathNodes: number,
 ): SparqlServicePushdownLimits {
   if (stats.samples === 0) return { maxRows: configured.maxRows, maxChunks: configured.maxChunks };
-  const latencyRisk = stats.avgLatencyMs / Math.max(1, timeoutMs);
+  const latencyRisk = stats.latencyP95Ms / Math.max(1, timeoutMs);
   const rowRisk = stats.avgRows / Math.max(1, maxPathNodes);
   const risk = Math.min(1, Math.max(latencyRisk, rowRisk, stats.errorRate));
   const factor = Math.max(0.25, 1 - risk);
@@ -196,6 +198,122 @@ export function adaptivePushdownLimits(
     Math.min(configured.maxRows, Math.ceil(configured.maxRows * factor)),
   );
   return { maxRows, maxChunks: configured.maxChunks };
+}
+
+/** Result of pulling the cross-volume invalidation generation before a fetch. */
+export interface FederationInvalidationSync {
+  /** Bus generation known after the pull (empty when none was ever synced). */
+  readonly generation: string;
+  /** True when the pulled generation differed from the previously synced one. */
+  readonly changed: boolean;
+  /** False when the protocol is unconfigured or the bus call failed. */
+  readonly synced: boolean;
+}
+
+/** Result of broadcasting a local invalidation to the cross-volume bus. */
+export interface FederationInvalidationPublish {
+  /** Fresh local invalidation token written before the broadcast. */
+  readonly generation: string;
+  /** True when the invalidation bus accepted the published generation. */
+  readonly published: boolean;
+}
+
+interface InvalidationHttpResponse {
+  readonly status: number;
+  readonly body: string;
+}
+
+/** Upper bound on the JSON acknowledgement read from the invalidation bus. */
+const INVALIDATION_MAX_BODY_BYTES = 64 * 1024;
+
+function requestInvalidationBus(
+  endpoint: URL,
+  method: 'GET' | 'POST',
+  payload: string | null,
+  authToken: string | null,
+  signal: AbortSignal,
+): Promise<InvalidationHttpResponse> {
+  const send = endpoint.protocol === 'https:' ? httpsRequest : httpRequest;
+  const headers: Record<string, string> = {
+    accept: 'application/json',
+    [SERVICE_FEDERATION_HEADER]: '1',
+  };
+  if (payload !== null) headers['content-type'] = 'application/json';
+  if (authToken !== null) headers.authorization = `Bearer ${authToken}`;
+  return new Promise((resolve, reject) => {
+    const request = send(endpoint, { method, headers, signal }, (response) => {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      response.on('data', (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > INVALIDATION_MAX_BODY_BYTES) {
+          response.destroy();
+          reject(new Error('invalidation bus response exceeds the body limit'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      response.on('error', reject);
+      response.on('end', () => {
+        resolve({
+          status: Number(response.statusCode),
+          body: Buffer.concat(chunks).toString('utf8'),
+        });
+      });
+    });
+    request.on('error', reject);
+    if (payload === null) request.end();
+    else request.end(payload);
+  });
+}
+
+function parseInvalidationGeneration(body: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body) as unknown;
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed) || typeof parsed.generation !== 'string') return null;
+  return parsed.generation;
+}
+
+function emptyCostStats(): ServiceFederationCostStats {
+  return {
+    samples: 0,
+    avgLatencyMs: 0,
+    latencyP50Ms: 0,
+    latencyP95Ms: 0,
+    latencyP99Ms: 0,
+    avgRows: 0,
+    errorRate: 0,
+  };
+}
+
+function aggregateCostStats(entries: Iterable<EndpointCostAccumulator>): ServiceFederationCostStats {
+  let samples = 0;
+  let latency = 0;
+  let rows = 0;
+  let errors = 0;
+  const latencies: number[] = [];
+  for (const entry of entries) {
+    samples += entry.samples;
+    latency += entry.avgLatencyMs * entry.samples;
+    rows += entry.avgRows * entry.samples;
+    errors += entry.errorRate * entry.samples;
+    latencies.push(...entry.latencies);
+  }
+  if (samples === 0) return emptyCostStats();
+  latencies.sort((left, right) => left - right);
+  return {
+    samples,
+    avgLatencyMs: latency / samples,
+    latencyP50Ms: nearestRankPercentile(latencies, 50),
+    latencyP95Ms: nearestRankPercentile(latencies, 95),
+    latencyP99Ms: nearestRankPercentile(latencies, 99),
+    avgRows: rows / samples,
+    errorRate: errors / samples,
+  };
 }
 
 function sha256Hex(text: string): string {
@@ -335,6 +453,9 @@ export class ServiceFederationClient {
   readonly #monotonic: () => number;
   #generation = '';
   #generationLoaded = false;
+  #busGeneration: string | null = null;
+  #busSynced = false;
+  #lastInvalidationPollAt: number | null = null;
   #stats = { ttlHits: 0, revalidations: 0, fetches: 0, evictions: 0 };
 
   constructor(
@@ -382,16 +503,94 @@ export class ServiceFederationClient {
   }
 
   /**
+   * Cost snapshot for one endpoint IRI, normalized to its allowlist key.
+   * Endpoints without samples return zeroed stats.
+   */
+  endpointCost(iri: string): ServiceFederationCostStats {
+    const key = normalizeServiceEndpoint(iri) ?? iri;
+    const entry = this.#cost.get(key);
+    return entry === undefined ? emptyCostStats() : aggregateCostStats([entry]);
+  }
+
+  /**
+   * Latency pressure of one endpoint: nearest-rank p95 latency divided by the
+   * configured request timeout, clamped to `[0, 1]`. Undefined before the first
+   * sample so callers can fall back to a neutral cost.
+   */
+  endpointRisk(iri: string): number | undefined {
+    const stats = this.endpointCost(iri);
+    if (stats.samples === 0) return undefined;
+    return Math.min(1, stats.latencyP95Ms / Math.max(1, this.#config.timeoutMs));
+  }
+
+  /**
    * Drop cached SERVICE slices. A shared cache directory receives a new
    * invalidation generation atomically, so every client sharing the directory
    * clears its in-memory entries on its next lookup and ignores slices
    * persisted under older generations. Process-local caches are cleared
-   * directly.
+   * directly. This never contacts the cross-volume bus; use
+   * `invalidateCacheEverywhere()` to also publish the generation.
    */
   invalidateCache(): void {
+    this.#clearLocal(this.#newGenerationToken());
+  }
+
+  /**
+   * Invalidate locally and broadcast the fresh generation to the configured
+   * cross-volume invalidation bus. Returns the token and whether the bus
+   * accepted it; a bus failure still leaves the local cache cleared.
+   */
+  async invalidateCacheEverywhere(): Promise<FederationInvalidationPublish> {
+    const token = this.#newGenerationToken();
+    this.#clearLocal(token);
+    const invalidation = this.#config.invalidation;
+    if (invalidation === undefined || invalidation.endpoint === null) {
+      return { generation: token, published: false };
+    }
+    let published = false;
+    try {
+      const endpoint = new URL(invalidation.endpoint);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), invalidation.timeoutMs);
+      try {
+        const response = await requestInvalidationBus(
+          endpoint,
+          'POST',
+          JSON.stringify({ generation: token }),
+          invalidation.authToken,
+          controller.signal,
+        );
+        published = response.status >= 200 && response.status < 300;
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      published = false;
+    }
+    if (published) {
+      this.#busGeneration = token;
+      this.#busSynced = true;
+      this.#lastInvalidationPollAt = Date.now();
+    }
+    return { generation: token, published };
+  }
+
+  /**
+   * Pull the shared invalidation generation from the cross-volume bus now,
+   * ignoring the poll interval. A changed generation clears the in-memory
+   * cache and makes persisted slices from the older bus generation ignored.
+   */
+  syncInvalidation(): Promise<FederationInvalidationSync> {
+    return this.#pullInvalidation(true);
+  }
+
+  #newGenerationToken(): string {
+    return `${Date.now().toString(36)}-${randomBytes(8).toString('hex')}`;
+  }
+
+  #clearLocal(token: string): void {
     this.#cache.clear();
     if (this.#directory === null) return;
-    const token = `${Date.now().toString(36)}-${randomBytes(8).toString('hex')}`;
     try {
       mkdirSync(this.#directory, { recursive: true, mode: 0o700 });
       const file = join(this.#directory, SERVICE_CACHE_GENERATION_FILE);
@@ -402,6 +601,61 @@ export class ServiceFederationClient {
     } catch {
       // Invalidation is best effort; the local in-memory cache is already cleared.
     }
+  }
+
+  async #pullInvalidation(force: boolean): Promise<FederationInvalidationSync> {
+    const invalidation = this.#config.invalidation;
+    if (invalidation === undefined || invalidation.endpoint === null) {
+      return { generation: this.#busGeneration ?? '', changed: false, synced: false };
+    }
+    const now = Date.now();
+    if (
+      !force &&
+      this.#lastInvalidationPollAt !== null &&
+      now - this.#lastInvalidationPollAt < invalidation.pollIntervalMs
+    ) {
+      return {
+        generation: this.#busGeneration ?? '',
+        changed: false,
+        synced: this.#busSynced,
+      };
+    }
+    this.#lastInvalidationPollAt = now;
+    let endpoint: URL;
+    try {
+      endpoint = new URL(invalidation.endpoint);
+    } catch {
+      this.#busSynced = false;
+      return { generation: this.#busGeneration ?? '', changed: false, synced: false };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), invalidation.timeoutMs);
+    let response: InvalidationHttpResponse;
+    try {
+      response = await requestInvalidationBus(
+        endpoint,
+        'GET',
+        null,
+        invalidation.authToken,
+        controller.signal,
+      );
+    } catch {
+      this.#busSynced = false;
+      return { generation: this.#busGeneration ?? '', changed: false, synced: false };
+    } finally {
+      clearTimeout(timer);
+    }
+    const generation = response.status === 200 ? parseInvalidationGeneration(response.body) : null;
+    if (generation === null) {
+      this.#busSynced = false;
+      return { generation: this.#busGeneration ?? '', changed: false, synced: false };
+    }
+    const previous = this.#busGeneration;
+    const changed = previous !== null && previous !== generation;
+    this.#busGeneration = generation;
+    this.#busSynced = true;
+    if (changed || (previous === null && this.#cache.size > 0)) this.#cache.clear();
+    return { generation, changed, synced: true };
   }
 
   #syncGeneration(): void {
@@ -445,39 +699,7 @@ export class ServiceFederationClient {
   }
 
   #aggregateCost(): ServiceFederationCostStats {
-    let samples = 0;
-    let latency = 0;
-    let rows = 0;
-    let errors = 0;
-    const latencies: number[] = [];
-    for (const entry of this.#cost.values()) {
-      samples += entry.samples;
-      latency += entry.avgLatencyMs * entry.samples;
-      rows += entry.avgRows * entry.samples;
-      errors += entry.errorRate * entry.samples;
-      latencies.push(...entry.latencies);
-    }
-    if (samples === 0) {
-      return {
-        samples: 0,
-        avgLatencyMs: 0,
-        latencyP50Ms: 0,
-        latencyP95Ms: 0,
-        latencyP99Ms: 0,
-        avgRows: 0,
-        errorRate: 0,
-      };
-    }
-    latencies.sort((left, right) => left - right);
-    return {
-      samples,
-      avgLatencyMs: latency / samples,
-      latencyP50Ms: nearestRankPercentile(latencies, 50),
-      latencyP95Ms: nearestRankPercentile(latencies, 95),
-      latencyP99Ms: nearestRankPercentile(latencies, 99),
-      avgRows: rows / samples,
-      errorRate: errors / samples,
-    };
+    return aggregateCostStats(this.#cost.values());
   }
 
   async fetchAll(
@@ -534,6 +756,7 @@ export class ServiceFederationClient {
       !isPlainObject(parsed) ||
       parsed.cacheKey !== cacheKey ||
       parsed.generation !== this.#generation ||
+      (this.#busGeneration !== null && parsed.networkGeneration !== this.#busGeneration) ||
       typeof parsed.etag !== 'string' ||
       typeof parsed.body !== 'string' ||
       typeof parsed.storedAt !== 'number' ||
@@ -597,6 +820,7 @@ export class ServiceFederationClient {
     const payload = JSON.stringify({
       cacheKey,
       generation: this.#generation,
+      ...(this.#busGeneration === null ? {} : { networkGeneration: this.#busGeneration }),
       etag: entry.etag,
       storedAt: entry.storedAt,
       body: entry.body,
@@ -697,6 +921,7 @@ export class ServiceFederationClient {
       );
     }
     const cacheKey = `${endpointKey}\u0000${request.query}`;
+    if (this.#config.cache.enabled) await this.#pullInvalidation(false);
     const cached = this.#config.cache.enabled ? this.#lookup(cacheKey, endpointKey) : undefined;
     const now = Date.now();
     if (

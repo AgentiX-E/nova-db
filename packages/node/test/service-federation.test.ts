@@ -1080,3 +1080,85 @@ test('SERVICE join ordering prefers smaller slices and keeps ties and fallbacks 
   );
   assert.deepEqual(fallback.rows, [{ '?x': 'x1' }, { '?x': 'x2' }, { '?x': 'x3' }]);
 });
+
+test('SERVICE join ordering scales slice cardinality by endpoint latency risk', () => {
+  const anchor = {
+    etag: '"risk"',
+    bodyDigest: 'sha256:ra',
+    fetchSnapshotDigest: 'sha256:rb',
+    fetchLsn: 1,
+    localWatermark: { groupId: '1', lsn: 3, publishedWatermark: 3 },
+    federated: true as const,
+    remoteKnowsLocalWatermark: false as const,
+  };
+  const subject = { kind: 'iri' as const, iri: 'urn:a' };
+  const rowOf = (variable: string, value: string): ReadonlyMap<string, import('../src/ontology/index.ts').RdfTerm> => {
+    const row = new Map<string, import('../src/ontology/index.ts').RdfTerm>();
+    row.set('s', subject);
+    row.set(variable, { kind: 'literal', value, datatype: null, language: null });
+    return row;
+  };
+  const local = [
+    { subject, predicate: 'urn:p', object: { kind: 'iri' as const, iri: 'urn:o' } },
+  ];
+  const one = (variable: string): SparqlRemoteSlice => ({
+    ok: true,
+    bindings: [rowOf(variable, variable)],
+    anchor,
+  });
+  const query =
+    'SELECT ?x ?y WHERE { ?s <urn:p> ?o . ' +
+    'SERVICE <urn:s1> { ?s <urn:q> ?x } SERVICE <urn:s2> { ?s <urn:r> ?y } }';
+  const remote = new Map<string, SparqlRemoteSlice>([
+    ['service-1', one('x')],
+    ['service-2', one('y')],
+  ]);
+  const order = (risk?: (endpointIri: string) => number | undefined): string[] => {
+    const keys: string[] = [];
+    evaluateSparql(query, local, {
+      maxPathSteps: 10,
+      remote,
+      ...(risk === undefined ? {} : { serviceRisk: risk }),
+      seedServices: (key) => {
+        keys.push(key);
+      },
+    });
+    return keys;
+  };
+  assert.deepEqual(order(), ['service-1', 'service-2']);
+  assert.deepEqual(
+    order((iri) => (iri === 'urn:s1' ? 0.8 : 0.1)),
+    ['service-2', 'service-1'],
+  );
+  assert.deepEqual(order(() => 0.5), ['service-1', 'service-2']);
+  const noisyRemote = new Map<string, SparqlRemoteSlice>([
+    ['service-1', one('x')],
+    [
+      'service-2',
+      {
+        ok: true,
+        bindings: [rowOf('y', 'y1'), rowOf('y', 'y2')],
+        anchor,
+      },
+    ],
+  ]);
+  const noisyKeys: string[] = [];
+  evaluateSparql(query, local, {
+    maxPathSteps: 10,
+    remote: noisyRemote,
+    seedServices: (key) => {
+      noisyKeys.push(key);
+    },
+  });
+  assert.deepEqual(noisyKeys, ['service-1', 'service-2']);
+  const edgeKeys: string[] = [];
+  evaluateSparql(query, local, {
+    maxPathSteps: 10,
+    remote: noisyRemote,
+    serviceRisk: (iri) => (iri === 'urn:s1' ? Number.NaN : 0),
+    seedServices: (key) => {
+      edgeKeys.push(key);
+    },
+  });
+  assert.deepEqual(edgeKeys, ['service-1', 'service-2']);
+});

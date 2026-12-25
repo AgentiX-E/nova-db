@@ -150,6 +150,11 @@ export interface QueryExecuteOptions {
   readonly remoteGraphAnchors?: readonly QueryAnchor[];
   /** SERVICE pushdown chunking limits; defaults to 64 rows per chunk and 8 chunks. */
   readonly pushdown?: SparqlServicePushdownLimits;
+  /**
+   * Per-endpoint latency pressure in `[0, 1]` used to order joined SERVICE
+   * clauses by estimated cost instead of slice cardinality alone.
+   */
+  readonly serviceRisk?: (endpointIri: string) => number | undefined;
 }
 
 function unsupported(message: string): never {
@@ -908,6 +913,7 @@ function executeSparqlQuery(
           ...(options?.seedServices === undefined ? {} : { seedServices: options.seedServices }),
           ...(options?.captureResult === undefined ? {} : { captureResult: options.captureResult }),
           ...(options?.pushdown === undefined ? {} : { pushdown: options.pushdown }),
+          ...(options?.serviceRisk === undefined ? {} : { serviceRisk: options.serviceRisk }),
         })
       : evaluateSparqlUnderEntailment(
           text,

@@ -438,7 +438,15 @@ creates or reads the directory. `ServiceFederationClient.invalidateCache()` clea
 and, with a shared directory, atomically writes a new `.generation` token so every client sharing
 the directory drops its in-memory entries on its next lookup and ignores slices persisted under an
 older generation; shared-cache pruning takes a non-blocking `.lock` directory, skips maintenance
-while another process holds a fresh lock, and steals a lock older than 30 seconds. The frozen
+while another process holds a fresh lock, and steals a lock older than 30 seconds. Nodes that do
+not share a filesystem can use the cross-volume invalidation bus (D-N6az): set
+`federation.invalidation.endpoint` to an HTTP(S) URL where `GET` returns `{ "generation": "..." }`
+and `POST` with `{ "generation": "..." }` publishes a new generation (optional `authToken`,
+`pollIntervalMs` default 1000, `timeoutMs` default 1000). Clients pull the generation before a
+cached fetch at most once per poll interval, clear memory and ignore persisted slices from older
+generations when it changes, and expose `syncInvalidation()` (forced pull) and
+`invalidateCacheEverywhere()` (local clear plus broadcast). Unreachable or malformed bus replies
+fail open without failing queries. The frozen
 slice is joined
 deterministically with the local solutions by shared-variable compatibility, so repeated
 identical service patterns share one fetch. A federated response sets `federated: true`, `verdict: "UNVERIFIED"` and
@@ -622,7 +630,7 @@ quota-checked request; with `federation.pushdown.adaptive: true` the client trac
 endpoint of latency, returned rows and error rate plus a 64-sample sliding latency window
 (`SERVICE_COST_LATENCY_WINDOW`); `client.costStats()` reports nearest-rank
 `latencyP50Ms`/`latencyP95Ms`/`latencyP99Ms` pooled over the retained samples (D-N6ax).
-It computes `risk = min(1, max(avgLatencyMs / timeoutMs, avgRows / maxPathNodes, errorRate))` and shrinks chunk rows to
+It computes `risk = min(1, max(latencyP95Ms / timeoutMs, avgRows / maxPathNodes, errorRate))` and shrinks chunk rows to
 `max(1, ceil(maxRows * max(0.25, 1 - risk)))` while `maxChunks` stays the configured cap (the
 configured values are upper bounds and apply before the first sample); the chunk
 responses merge into one frozen slice, all per-chunk snapshot anchors appear in `anchors[]`
@@ -635,8 +643,10 @@ Constant clauses receive one seed; variable
 solutions that bind that IRI, while endpoint IRIs discovered only from an earlier remote slice
 fall back to the unscoped pattern. Within each contiguous commutative join segment (triples,
 `VALUES` and `SERVICE`), local triples and `VALUES` run before adjacent `SERVICE` clauses;
-constant-endpoint clauses with prefetched slices are then ordered by ascending joined slice
-cardinality (ties keep source order) so the smaller remote result joins first (D-N6ax),
+constant-endpoint clauses with prefetched slices are then ordered by ascending join cost
+(cardinality multiplied by `1 + risk`, where `risk = client.endpointRisk(iri)` is the
+endpoint p95 latency pressure in `[0, 1]`, 0 without samples; ties keep source order) so the
+smaller and less latent remote result joins first (D-N6ax, D-N6az),
 while other cases preserve relative order; `FILTER`, `BIND`, `OPTIONAL`, `MINUS`,
 `UNION`, `GRAPH`, groups and subqueries terminate a segment and are never crossed, so
 multi-set join results are unchanged while `SERVICE` clauses placed first in the query text
@@ -2302,7 +2312,7 @@ through the control plane).
 | Request limits | `limits.maxBodyBytes`, `limits.maxItemBytes`, `limits.maxBatchItems`, `limits.defaultPageSize`, `limits.maxPageSize`, `limits.requestsPerMinute`, `limits.monitorOutOfOrderWindowMs` | startup | `1048576`, `262144`, `1000`, `100`, `1000`, `600`, `0` (out-of-order window `0`–`86400000` ms) |
 | PostgreSQL wire | `pg.enabled`, `pg.host`, `pg.port`, `pg.users`, `pg.hba`, `pg.tls`, `pg.requireTls` | startup | disabled, `127.0.0.1`, `5432`, `[]`, `[]`, `null`, `false` |
 | MQS Kafka wire | `mqs.kafka.enabled`, `mqs.kafka.host`, `mqs.kafka.port`, `mqs.kafka.tenant`, `mqs.kafka.requireSasl`, `mqs.kafka.users`, `mqs.kafka.tls` | startup | disabled, `127.0.0.1`, `9092`, `default`, `false`, `[]`, `null`; `tls` is `null` or `{port=9093, key, cert, ca}`; user `password` is hashed to SHA-256 at parse time; `enabled` requires `extensions.mqs` |
-| SPARQL SERVICE federation | `federation.allow`, `federation.authToken`, `federation.timeoutMs`, `federation.quotaPerMinute`, `federation.endpointQuotas`, `federation.maxPathNodes`, `federation.pushdown.maxRows`, `federation.pushdown.maxChunks`, `federation.pushdown.adaptive`, `federation.cache.enabled`, `federation.cache.maxEntries`, `federation.cache.ttlMs`, `federation.cache.directory` | startup | `[]`, `null`, `600`, `1000`, `{}` (allowlisted endpoint key to per-minute integer limit in `1`–`1000000`), `64`, `64` (`1`–`4096`), `8` (`1`–`64`), `false`, `true`, `128` (`1`–`4096`), `0` (`0`–`600000` ms), `null` (non-empty path to share the cache across processes on a common volume) |
+| SPARQL SERVICE federation | `federation.allow`, `federation.authToken`, `federation.timeoutMs`, `federation.quotaPerMinute`, `federation.endpointQuotas`, `federation.maxPathNodes`, `federation.pushdown.maxRows`, `federation.pushdown.maxChunks`, `federation.pushdown.adaptive`, `federation.cache.enabled`, `federation.cache.maxEntries`, `federation.cache.ttlMs`, `federation.cache.directory`, `federation.invalidation.endpoint`, `federation.invalidation.authToken`, `federation.invalidation.pollIntervalMs`, `federation.invalidation.timeoutMs` | startup | `[]`, `null`, `600`, `1000`, `{}` (allowlisted endpoint key to per-minute integer limit in `1`–`1000000`), `64`, `64` (`1`–`4096`), `8` (`1`–`64`), `false`, `true`, `128` (`1`–`4096`), `0` (`0`–`600000` ms), `null` (non-empty path to share the cache across processes on a common volume), `null` (invalidation bus HTTP(S) URL), `null`, `1000` (`0`–`600000` ms), `1000` (`1`–`60000` ms) |
 
 Secret material is never stored in configuration values: `llm.apiKeyRef` and
 `embedding.apiKeyRef` name an environment variable or secret-store key. The value is

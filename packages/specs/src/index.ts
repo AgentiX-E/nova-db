@@ -67,6 +67,7 @@ export type {
   Profile,
   ServiceFederationCacheConfig,
   ServiceFederationConfig,
+  ServiceFederationInvalidationConfig,
   ServiceFederationPushdownConfig,
   StorageConfig,
   UserConfig,

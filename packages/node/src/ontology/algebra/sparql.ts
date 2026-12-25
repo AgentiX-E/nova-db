@@ -723,6 +723,11 @@ interface EvalContext {
   steps: number;
   readonly visited: Set<string>;
   readonly remote: ReadonlyMap<string, SparqlRemoteSlice> | undefined;
+  /**
+   * Per-endpoint latency pressure in `[0, 1]` (nearest-rank p95 divided by the
+   * request timeout); undefined falls back to a neutral multiplier of one.
+   */
+  readonly serviceRisk: ((endpointIri: string) => number | undefined) | undefined;
   readonly probeServices: ((key: string, endpointIri: string) => void) | undefined;
   /** Seed collector; when set, every SERVICE clause evaluates as the identity join. */
   readonly seedServices:
@@ -770,6 +775,11 @@ export interface SparqlOptions {
    * DEFAULT_SERVICE_PUSHDOWN_LIMITS (64 rows per chunk, 8 chunks).
    */
   readonly pushdown?: SparqlServicePushdownLimits;
+  /**
+   * Optional per-endpoint latency pressure in `[0, 1]` used as a multiplier on
+   * the joined slice cardinality when ordering constant SERVICE clauses.
+   */
+  readonly serviceRisk?: (endpointIri: string) => number | undefined;
 }
 
 /** Protocol-level dataset selection: graph IRIs that replace query FROM clauses. */
@@ -3863,27 +3873,33 @@ function isCommutativeJoin(element: GroupElement): boolean {
 }
 
 /**
- * Cardinality estimate of one constant-endpoint SERVICE clause used as its join
- * cost: the number of prefetched slice bindings when every constant SERVICE in
- * the segment has a successful slice. Missing, failed or variable-endpoint
- * slices return null so the scheduler keeps the source order for that segment.
+ * Estimated join cost of one constant-endpoint SERVICE clause: the number of
+ * prefetched slice bindings multiplied by `1 + risk`, where `risk` is the
+ * endpoint's observed p95 latency pressure in `[0, 1]` when a `serviceRisk`
+ * callback supplies one. Missing, failed or variable-endpoint slices return
+ * null so the scheduler keeps the source order for that segment.
  */
 function serviceJoinCost(
   element: GroupElement,
   remote: ReadonlyMap<string, SparqlRemoteSlice> | undefined,
+  serviceRisk?: (endpointIri: string) => number | undefined,
 ): number | null {
   if (element.kind !== 'service' || element.iri === null || remote === undefined) return null;
   const slice = remote.get(element.key);
   if (slice === undefined || !slice.ok) return null;
-  return slice.bindings.length;
+  const rows = slice.bindings.length;
+  const rawRisk = serviceRisk?.(element.iri);
+  if (rawRisk === undefined || !Number.isFinite(rawRisk)) return rows;
+  const risk = Math.min(1, Math.max(0, rawRisk));
+  return rows * (1 + risk);
 }
 
 /**
  * Within each contiguous commutative-join segment (triples, VALUES and SERVICE
  * clauses), run triples and VALUES before SERVICE clauses. Constant-endpoint
- * SERVICE clauses are then ordered by ascending joined slice cardinality (ties
- * keep source order), so the smaller remote result participates in the
- * multi-set join first and intermediate solutions stay bounded. The cardinality
+ * SERVICE clauses are then ordered by ascending join cost (ties keep source
+ * order), so the smaller and less latent remote result participates in the
+ * multi-set join first and intermediate solutions stay bounded. The cost
  * model only applies when every SERVICE clause in the segment is a constant
  * endpoint with a successful slice; otherwise the source order is preserved.
  * Multi-set join is commutative, so the resulting multiset is unchanged;
@@ -3895,6 +3911,7 @@ function serviceJoinCost(
 function reorderServiceJoins(
   elements: readonly GroupElement[],
   remote?: ReadonlyMap<string, SparqlRemoteSlice>,
+  serviceRisk?: (endpointIri: string) => number | undefined,
 ): readonly GroupElement[] {
   const ordered: GroupElement[] = [];
   let index = 0;
@@ -3910,7 +3927,7 @@ function reorderServiceJoins(
     if (segment.some((element) => element.kind === 'service')) {
       const plain = segment.filter((element) => element.kind !== 'service');
       const services = segment.filter((element) => element.kind === 'service');
-      const costs = services.map((element) => serviceJoinCost(element, remote));
+      const costs = services.map((element) => serviceJoinCost(element, remote, serviceRisk));
       if (services.length > 1 && costs.every((cost) => cost !== null)) {
         ordered.push(
           ...plain,
@@ -3933,7 +3950,7 @@ function reorderServiceJoins(
 function evaluateGroup(group: PatternGroup, initial: readonly Binding[], ctx: EvalContext): Binding[] {
   let solutions: Binding[] = [...initial];
   const filters: ValueExpr[] = [];
-  for (const element of reorderServiceJoins(group.elements, ctx.remote)) {
+  for (const element of reorderServiceJoins(group.elements, ctx.remote, ctx.serviceRisk)) {
     switch (element.kind) {
       case 'triple':
         solutions = joinTriple(solutions, element.subject, element.path, element.object, ctx);
@@ -4749,6 +4766,7 @@ export function evaluateSparql(
     steps: 0,
     visited: new Set(),
     remote: options.remote,
+    serviceRisk: options.serviceRisk,
     probeServices: options.probeServices,
     seedServices: options.seedServices,
     anchors: [],
@@ -5404,6 +5422,7 @@ function evaluateUpdateGroup(
     steps: 0,
     visited: new Set(),
     remote,
+    serviceRisk: undefined,
     probeServices,
     seedServices: undefined,
     anchors: [],

@@ -74,7 +74,7 @@ export interface ServiceFederationPushdownConfig {
   /** Maximum chunk requests for one SERVICE slice (`maxRows * maxChunks` caps a seed). */
   readonly maxChunks: number;
   /**
-   * Adapt chunk rows to observed endpoint latency and row-count risk. The
+   * Adapt chunk rows to observed endpoint p95 latency and row-count risk. The
    * configured `maxRows`/`maxChunks` remain upper bounds; the model may only
    * shrink the chunk rows, never raise the seed cap. Disabled when omitted.
    */
@@ -97,6 +97,31 @@ export interface ServiceFederationCacheConfig {
   readonly directory?: string | null;
 }
 
+/**
+ * Cross-volume SERVICE cache invalidation bus. When `endpoint` is set, clients
+ * pull a shared invalidation generation from that HTTP(S) endpoint before
+ * serving cached slices (at most once per `pollIntervalMs`) and can broadcast
+ * a fresh generation after a local invalidation, so nodes that do not share a
+ * filesystem cache directory still drop stale slices.
+ */
+export interface ServiceFederationInvalidationConfig {
+  /**
+   * HTTP(S) URL of the invalidation bus. `GET` returns `{ "generation": "..." }`
+   * and `POST` with `{ "generation": "..." }` publishes a new generation.
+   * Null disables the cross-volume protocol.
+   */
+  readonly endpoint: string | null;
+  /** Optional bearer token presented to the invalidation bus. */
+  readonly authToken: string | null;
+  /**
+   * Minimum milliseconds between generation pulls before cached fetches.
+   * Zero polls before every fetch that consults the cache.
+   */
+  readonly pollIntervalMs: number;
+  /** Timeout in milliseconds for each invalidation bus request. */
+  readonly timeoutMs: number;
+}
+
 /** Outbound SPARQL SERVICE federation admission and budget configuration. */
 export interface ServiceFederationConfig {
   readonly allow: readonly string[];
@@ -112,6 +137,8 @@ export interface ServiceFederationConfig {
   readonly maxPathNodes: number;
   readonly pushdown: ServiceFederationPushdownConfig;
   readonly cache: ServiceFederationCacheConfig;
+  /** Optional cross-volume invalidation bus; omitted keeps invalidation local. */
+  readonly invalidation?: ServiceFederationInvalidationConfig;
 }
 
 export interface LimitsConfig {

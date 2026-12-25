@@ -32,10 +32,12 @@ test('parseUserConfig applies documented defaults', () => {
     maxPathNodes: 64,
     pushdown: { maxRows: 64, maxChunks: 8, adaptive: false },
     cache: { enabled: true, maxEntries: 128, ttlMs: 0, directory: null },
+    invalidation: { endpoint: null, authToken: null, pollIntervalMs: 1000, timeoutMs: 1000 },
   });
   assert.ok(Object.isFrozen(config.federation.endpointQuotas));
   assert.ok(Object.isFrozen(config.federation.pushdown));
   assert.ok(Object.isFrozen(config.federation.cache));
+  assert.ok(Object.isFrozen(config.federation.invalidation));
   assert.ok(Object.isFrozen(config));
   assert.ok(Object.isFrozen(config.listen));
   assert.ok(Object.isFrozen(config.auth));
@@ -345,6 +347,12 @@ test('parseUserConfig validates and normalizes the federation service block', ()
       maxPathNodes: 12,
       pushdown: { maxRows: 16, maxChunks: 4, adaptive: true },
       cache: { enabled: false, maxEntries: 32, ttlMs: 250, directory: '/tmp/shared-cache' },
+      invalidation: {
+        endpoint: 'https://bus.example.org/invalidate',
+        authToken: 'bus-secret',
+        pollIntervalMs: 250,
+        timeoutMs: 400,
+      },
     },
   });
   assert.deepEqual(parsed.federation, {
@@ -359,6 +367,12 @@ test('parseUserConfig validates and normalizes the federation service block', ()
     maxPathNodes: 12,
     pushdown: { maxRows: 16, maxChunks: 4, adaptive: true },
     cache: { enabled: false, maxEntries: 32, ttlMs: 250, directory: '/tmp/shared-cache' },
+    invalidation: {
+      endpoint: 'https://bus.example.org/invalidate',
+      authToken: 'bus-secret',
+      pollIntervalMs: 250,
+      timeoutMs: 400,
+    },
   });
   assert.ok(Object.isFrozen(parsed.federation.endpointQuotas));
   const defaults = parseUserConfig({ ...base, federation: { allow: [] } });
@@ -371,6 +385,12 @@ test('parseUserConfig validates and normalizes the federation service block', ()
     maxEntries: 128,
     ttlMs: 0,
     directory: null,
+  });
+  assert.deepEqual(defaults.federation.invalidation, {
+    endpoint: null,
+    authToken: null,
+    pollIntervalMs: 1000,
+    timeoutMs: 1000,
   });
   const partial = parseUserConfig({
     ...base,
@@ -390,6 +410,27 @@ test('parseUserConfig validates and normalizes the federation service block', ()
     maxEntries: 128,
     ttlMs: 0,
     directory: null,
+  });
+  assert.equal(empty.federation.invalidation?.endpoint, null);
+  const partialInvalidation = parseUserConfig({
+    ...base,
+    federation: { invalidation: { endpoint: 'HTTP://LOCALHOST:9999/bus', pollIntervalMs: 0 } },
+  });
+  assert.deepEqual(partialInvalidation.federation.invalidation, {
+    endpoint: 'http://localhost:9999/bus',
+    authToken: null,
+    pollIntervalMs: 0,
+    timeoutMs: 1000,
+  });
+  const nullInvalidation = parseUserConfig({
+    ...base,
+    federation: { invalidation: { endpoint: null, authToken: null, timeoutMs: 250 } },
+  });
+  assert.deepEqual(nullInvalidation.federation.invalidation, {
+    endpoint: null,
+    authToken: null,
+    pollIntervalMs: 1000,
+    timeoutMs: 250,
   });
   const nullDirectory = parseUserConfig({
     ...base,
@@ -437,6 +478,63 @@ test('parseUserConfig validates and normalizes the federation service block', ()
     [{ cache: { directory: '' } }, 'federation.cache.directory: must be a non-empty string or null'],
     [{ cache: { directory: '   ' } }, 'federation.cache.directory: must be a non-empty string or null'],
     [{ cache: { directory: 5 } }, 'federation.cache.directory: must be a non-empty string or null'],
+    [{ invalidation: 'x' }, 'federation.invalidation: must be an object'],
+    [
+      { invalidation: { extra: 1 } },
+      'federation.invalidation.extra: unknown configuration key',
+    ],
+    [
+      { invalidation: { endpoint: '' } },
+      'federation.invalidation.endpoint: must be a non-empty URL string',
+    ],
+    [
+      { invalidation: { endpoint: 'not a url' } },
+      'federation.invalidation.endpoint: must be a valid URL',
+    ],
+    [
+      { invalidation: { endpoint: 'ftp://bus.example.org/invalidate' } },
+      'federation.invalidation.endpoint: must use http or https',
+    ],
+    [
+      { invalidation: { endpoint: 'https://user:pw@bus.example.org/invalidate' } },
+      'federation.invalidation.endpoint: must not carry credentials, query or fragment',
+    ],
+    [
+      { invalidation: { endpoint: 'https://bus.example.org/invalidate?token=1' } },
+      'federation.invalidation.endpoint: must not carry credentials, query or fragment',
+    ],
+    [
+      { invalidation: { authToken: '' } },
+      'federation.invalidation.authToken: must be a non-empty string or null',
+    ],
+    [
+      { invalidation: { authToken: 5 } },
+      'federation.invalidation.authToken: must be a non-empty string or null',
+    ],
+    [
+      { invalidation: { pollIntervalMs: -1 } },
+      'federation.invalidation.pollIntervalMs: must be in [0, 600000]',
+    ],
+    [
+      { invalidation: { pollIntervalMs: 1.5 } },
+      'federation.invalidation.pollIntervalMs: must be an integer',
+    ],
+    [
+      { invalidation: { pollIntervalMs: 600001 } },
+      'federation.invalidation.pollIntervalMs: must be in [0, 600000]',
+    ],
+    [
+      { invalidation: { timeoutMs: 0 } },
+      'federation.invalidation.timeoutMs: must be in [1, 60000]',
+    ],
+    [
+      { invalidation: { timeoutMs: 1.5 } },
+      'federation.invalidation.timeoutMs: must be an integer',
+    ],
+    [
+      { invalidation: { timeoutMs: 60001 } },
+      'federation.invalidation.timeoutMs: must be in [1, 60000]',
+    ],
     [{ endpointQuotas: 'x' }, 'federation.endpointQuotas: must be an object'],
     [{ endpointQuotas: [] }, 'federation.endpointQuotas: must be an object'],
     [
