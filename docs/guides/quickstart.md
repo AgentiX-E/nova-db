@@ -15,7 +15,7 @@ pnpm install --registry=https://registry.npmjs.org
 pnpm run verify
 ```
 
-`@agentix-e/db-node@3.1.1` is installed from the npm registry. `upstream.lock.json` pins the
+`@agentix-e/db-node@3.2.0` is installed from the npm registry. `upstream.lock.json` pins the
 version and the lockfile records the registry integrity digest; no upstream source is copied
 or linked from a local checkout. Remote-write ingestion accepts out-of-order samples only
 when `limits.monitorOutOfOrderWindowMs` (default `0` ms) is set; leave it at `0` for strict

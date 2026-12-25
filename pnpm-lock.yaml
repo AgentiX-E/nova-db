@@ -225,8 +225,8 @@ importers:
   packages/cluster:
     dependencies:
       '@agentix-e/db-cluster':
-        specifier: 3.1.1
-        version: 3.1.1
+        specifier: 3.2.0
+        version: 3.2.0
       '@agentix-e/novadb-node':
         specifier: workspace:*
         version: link:../node
@@ -267,8 +267,8 @@ importers:
   packages/extensions/mqs:
     devDependencies:
       '@agentix-e/db-node':
-        specifier: 3.1.1
-        version: 3.1.1
+        specifier: 3.2.0
+        version: 3.2.0
       '@agentix-e/novadb-specs':
         specifier: workspace:*
         version: link:../../specs
@@ -276,8 +276,8 @@ importers:
   packages/extensions/workbench:
     dependencies:
       '@agentix-e/db-node':
-        specifier: 3.1.1
-        version: 3.1.1
+        specifier: 3.2.0
+        version: 3.2.0
       '@agentix-e/nl2charts-core':
         specifier: 1.0.0
         version: 1.0.0
@@ -294,8 +294,8 @@ importers:
   packages/federation:
     dependencies:
       '@agentix-e/db-federation':
-        specifier: 3.1.1
-        version: 3.1.1
+        specifier: 3.2.0
+        version: 3.2.0
       '@agentix-e/novadb-cluster':
         specifier: workspace:*
         version: link:../cluster
@@ -309,8 +309,8 @@ importers:
   packages/node:
     dependencies:
       '@agentix-e/db-node':
-        specifier: 3.1.1
-        version: 3.1.1
+        specifier: 3.2.0
+        version: 3.2.0
       '@agentix-e/novadb-extension-ai':
         specifier: workspace:*
         version: link:../extensions/ai
@@ -363,20 +363,20 @@ packages:
     peerDependencies:
       zod: ^3.25.18 || ^4.0.0
 
-  '@agentix-e/db-cluster@3.1.1':
-    resolution: {integrity: sha512-mGSdhXETzO/Hxdq0TNPI9mIhZCYxLocEbVVsvNu6Rxvo1AacpCirKzkraiJNPrD1dUyDZXAD06pwZ0dtXr0DfA==}
+  '@agentix-e/db-cluster@3.2.0':
+    resolution: {integrity: sha512-iYTO40wLpMSWhWdbPcmduHMKAVnBifvxqT+FXQYzERnB8ZUV1DB7f+tYcvwMrAdRZrYsaZSF2S6Tkal75LhbKw==}
     engines: {node: '>=20.11'}
 
-  '@agentix-e/db-extension@3.1.1':
-    resolution: {integrity: sha512-ZbWiyLfWaCCN73AX/zAf6TgQJscOtMXo9Gyz+HiNjOIKBliTsWs26vJ2JsVA10+AgmOl5hIPs97jLdELelAc2g==}
+  '@agentix-e/db-extension@3.2.0':
+    resolution: {integrity: sha512-eMJJ7HHp6lK9eFkjcSIo2ydecdum1B30TZWV1uOjkYQIyJWAqdmR9hiA9gtPKs+gJUlpruDvJbEzBdPe3o+dGQ==}
     engines: {node: '>=20.11'}
 
-  '@agentix-e/db-federation@3.1.1':
-    resolution: {integrity: sha512-urFYZfslzD3Y/rZ+FMRT9n8XPp/M1RM1inyW3/Be+k8hndlljm8Fqnzdisp8g4HvF6ajMIgDl+r0nBUp3/1OrQ==}
+  '@agentix-e/db-federation@3.2.0':
+    resolution: {integrity: sha512-VYg0zRPCHywGdV8kqgoLDxxW1yfTOn16pEjEadnB+5Qb4fERdNgLd0DaGfxhwodH8rreK9wFq1oAuKr8/IEfXw==}
     engines: {node: '>=20.11'}
 
-  '@agentix-e/db-node@3.1.1':
-    resolution: {integrity: sha512-xLXoELRRZrH82uZ7gTf7Z9cDxQjjiFhvaWM/57ojhtDPIfR74HB1zvHSx6XrycQOBDfbtmzP6abq/qZF1TETxg==}
+  '@agentix-e/db-node@3.2.0':
+    resolution: {integrity: sha512-RJOd3BsNZHsB9SJcjl+VwcNTK10pvcoURcuASmCggKYKqNzg7m+Y6YV0njZ4B09jvFTyQWCgV20XGNLfIRWuuQ==}
     engines: {node: '>=20.11'}
 
   '@agentix-e/nl2charts-chart@1.0.0':
@@ -1359,10 +1359,10 @@ snapshots:
       '@bufbuild/protobuf': 2.17.0
       zod: 4.6.7
 
-  '@agentix-e/db-cluster@3.1.1':
+  '@agentix-e/db-cluster@3.2.0':
     dependencies:
-      '@agentix-e/db-extension': 3.1.1
-      '@agentix-e/db-node': 3.1.1
+      '@agentix-e/db-extension': 3.2.0
+      '@agentix-e/db-node': 3.2.0
       '@msgpack/msgpack': 3.1.3
       async-mutex: 0.5.0
       better-sqlite3: 12.11.1
@@ -1373,18 +1373,18 @@ snapshots:
     optionalDependencies:
       '@mongodb-js/zstd': 7.0.1
 
-  '@agentix-e/db-extension@3.1.1': {}
+  '@agentix-e/db-extension@3.2.0': {}
 
-  '@agentix-e/db-federation@3.1.1':
+  '@agentix-e/db-federation@3.2.0':
     dependencies:
-      '@agentix-e/db-cluster': 3.1.1
-      '@agentix-e/db-extension': 3.1.1
-      '@agentix-e/db-node': 3.1.1
+      '@agentix-e/db-cluster': 3.2.0
+      '@agentix-e/db-extension': 3.2.0
+      '@agentix-e/db-node': 3.2.0
       lmdb: 3.5.12
 
-  '@agentix-e/db-node@3.1.1':
+  '@agentix-e/db-node@3.2.0':
     dependencies:
-      '@agentix-e/db-extension': 3.1.1
+      '@agentix-e/db-extension': 3.2.0
       '@xmldom/xmldom': 0.8.15
       xml-crypto: 6.4.0
 

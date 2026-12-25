@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -70,6 +71,29 @@ test('tenant operations are derived by the db-stack vocabulary primitive', () =>
   assert.deepEqual(hostVocabulary.operations, ['custom.queue:send']);
 });
 
+test('installed db-stack runtime packages stay on the synchronized 3.2.0 version line', () => {
+  const requireFrom = (workspace: string): NodeRequire =>
+    createRequire(join(REPO_ROOT, workspace, 'package.json'));
+  const installed = [
+    ['packages/node', '@agentix-e/db-node'],
+    ['packages/cluster', '@agentix-e/db-cluster'],
+    ['packages/federation', '@agentix-e/db-federation'],
+  ] as const;
+  for (const [workspace, name] of installed) {
+    const resolved = requireFrom(workspace).resolve(`${name}/package.json`);
+    const manifest = JSON.parse(readFileSync(resolved, 'utf8')) as {
+      name: string;
+      version: string;
+    };
+    assert.equal(manifest.name, name);
+    assert.equal(manifest.version, '3.2.0');
+  }
+  const lockfile = readFileSync(join(REPO_ROOT, 'pnpm-lock.yaml'), 'utf8');
+  for (const name of ['db-extension', 'db-node', 'db-cluster', 'db-federation']) {
+    assert.ok(lockfile.includes(`'@agentix-e/${name}@3.2.0':`), name);
+  }
+});
+
 test('upstream lock pins the installed db-stack npm package and registry integrity', () => {
   const lock = JSON.parse(readFileSync(join(REPO_ROOT, 'upstream.lock.json'), 'utf8')) as {
     repository: string;
@@ -80,7 +104,7 @@ test('upstream lock pins the installed db-stack npm package and registry integri
   };
   assert.equal(lock.repository, 'AgentiX-E/db-stack');
   assert.equal(lock.package, '@agentix-e/db-node');
-  assert.equal(lock.packageVersion, '3.1.1');
+  assert.equal(lock.packageVersion, '3.2.0');
   assert.equal(lock.registry, 'https://registry.npmjs.org');
   const manifest = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8')) as {
     name: string;

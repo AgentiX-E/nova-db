@@ -17,7 +17,7 @@ reading the repositories and the documentation set.
 
 | Area | Frozen design | State found at audit | Severity |
 |---|---|---|---|
-| Deployment packages | Three installable packages `@agentix-e/novadb-node`, `@agentix-e/novadb-cluster` and `@agentix-e/novadb-federation` in the one-way chain `node <- cluster <- federation`; cluster builds on `@agentix-e/db-cluster`, federation on `@agentix-e/db-federation` | Cluster and federation runtimes live in `packages/node/src/cluster`; no cluster or federation workspace package exists; the published `@agentix-e/db-cluster@3.1.1` and `@agentix-e/db-federation@3.1.1` packages are not dependencies | P0 |
+| Deployment packages | Three installable packages `@agentix-e/novadb-node`, `@agentix-e/novadb-cluster` and `@agentix-e/novadb-federation` in the one-way chain `node <- cluster <- federation`; cluster builds on `@agentix-e/db-cluster`, federation on `@agentix-e/db-federation` | Cluster and federation runtimes live in `packages/node/src/cluster`; no cluster or federation workspace package exists; the published `@agentix-e/db-cluster@3.2.0` and `@agentix-e/db-federation@3.2.0` packages are not dependencies | P0 |
 | Upstream primitive reuse | Consensus, transport, WAL, snapshots, fencing, idempotency, sharding, CDC, anti-entropy and retention algorithms are taken from the base packages and wrapped with authority boundaries, not reimplemented | The in-package runtime reimplements Raft, storage, envelopes, outbox, anti-entropy and quota; the base packages are not imported | P0 |
 | Cluster-to-engine relationship | One commit chain and one write authority serve the table, item, job, query and tenancy surfaces; consensus groups are the fault-domain unit of the same kernel | The cluster profile is a separate deterministic KV runtime that does not share state with the single-node table, item, view and tenancy engine | P0 |
 | Federation topology and protocol | Independent Raft groups per data center, asynchronous exchange of immutable object references, dual deduplication on `(origin, lsn)` and `(dc, uri, watermark)`, mTLS transport, active-active and primary/standby topologies, no cross-DC sum | One-way home-to-mirror envelope replication; mirror refuses local writes with `E_FEDERATION_READ_ONLY`; no DC-scoped URI/watermark key, no mTLS transport, no dual-active topology | P0 |
@@ -44,10 +44,10 @@ The first P0 item is closed; the runtime replacement items are not.
 - `packages/cluster` (`@agentix-e/novadb-cluster`) and `packages/federation`
   (`@agentix-e/novadb-federation`) exist as workspace packages. `packages/node` no longer
   contains or exports the cluster and federation runtime; `@agentix-e/novadb-node` depends on
-  `@agentix-e/db-node@3.1.1` only.
+  `@agentix-e/db-node@3.2.0` only.
 - Dependency edges follow the frozen chain: `novadb-cluster` depends on the npm-registered
-  `@agentix-e/db-cluster@3.1.1` and lower delivery packages, and `novadb-federation` depends
-  on the npm-registered `@agentix-e/db-federation@3.1.1` and `@agentix-e/novadb-cluster`.
+  `@agentix-e/db-cluster@3.2.0` and lower delivery packages, and `novadb-federation` depends
+  on the npm-registered `@agentix-e/db-federation@3.2.0` and `@agentix-e/novadb-cluster`.
   `packages/cluster/test/package-boundaries.test.ts` scans declarations and source imports to
   refuse upward edges and to prove each package reaches its mapped base package.
 - The cluster layer defines the federation extension port (`src/extension.ts`): the cluster
@@ -66,7 +66,7 @@ The first P0 item is closed; the runtime replacement items are not.
 ## D-N8c corrections (cluster consensus runtime on db-cluster)
 
 The consensus/storage/transport/snapshot/fencing runtime of `packages/cluster` now delegates
-to the npm-installed `@agentix-e/db-cluster@3.1.1` primitives instead of the previous
+to the npm-installed `@agentix-e/db-cluster@3.2.0` primitives instead of the previous
 in-package implementation (the first half of P0-2):
 
 - `RaftGroup` (`packages/cluster/src/raft.ts`) constructs a base `RaftGroup` with the base
@@ -106,7 +106,7 @@ in-package implementation (the first half of P0-2):
 ## D-N8d corrections (symmetric HLC federation contract)
 
 The first stage of the P0-3 federation contract replacement is implemented on the
-npm-installed `@agentix-e/db-federation@3.1.1` HLC primitives:
+npm-installed `@agentix-e/db-federation@3.2.0` HLC primitives:
 
 - **Topology contract.** `FederationConfig` replaces the `home`/`mirror` role with a
   `topology` (`active-active` or `primary-standby`, default `primary-standby`) and an
@@ -504,7 +504,7 @@ extension package locations, closing two P0 layout deviations.
   `bin/workbench-gateway.mjs` (`ping`, `spawn-plan`, `validate-descriptor`,
   `chart-contract`, `compile-chart`, `transport-catalog`, `negotiate-transport`). Its
   manifest exposes `"."`, `"./ui"` and `"./ui/*"` with `types`/`development`/`import`
-  conditions, and declares only `@agentix-e/db-node@3.1.1`,
+  conditions, and declares only `@agentix-e/db-node@3.2.0`,
   `@agentix-e/novadb-specs`, and the three directly imported chart kernel packages
   `@agentix-e/nl2charts-{core,openui,spec}@1.0.0` (`@agentix-e/nl2charts-chart` is
   transitive). `register.ts` defines the closed `workbench` capability bit and
@@ -955,11 +955,11 @@ document faces over committed ontology records, with an `ontology` startup block
   (`/control/mqs/{quotas,policies,principals,resources,bindings,decisions,validate,summary}`)
   and guards every project route; `kafka.ts` evaluates Produce (`mqs.queue:send`) and
   Fetch (`mqs.subscription:receive`) and answers error code 29. `packages/node/src/mqs-authz.ts`
-  binds `MQS_VOCABULARY` and the port to the installed `@agentix-e/db-node@3.1.1`
+  binds `MQS_VOCABULARY` and the port to the installed `@agentix-e/db-node@3.2.0`
   `auth`/`audit` primitives, and `server.ts` injects it together with the Kafka governance
   reference. `packages/node/src/errors.ts` and the extension catalogue add the sixteen
   governance error codes plus `E_ESCALATION_REFUSED`. The extension keeps
-  `dependencies: {}`; only a `devDependencies` entry on `@agentix-e/db-node@3.1.1` backs
+  `dependencies: {}`; only a `devDependencies` entry on `@agentix-e/db-node@3.2.0` backs
   the test adapter `packages/extensions/mqs/test/authz-harness.ts`.
 - **Behavior.** Resource ids encode project, queue and subscription segments reversibly
   (lowercase letters, digits, `.` and `-` stay literal; everything else becomes `_xx`
@@ -1829,7 +1829,7 @@ document faces over committed ontology records, with an `ontology` startup block
    upper runtimes, and the one-way chain is enforced by tests.
 2. **P0 cluster runtime replacement and shared commit chain — DONE (D-N8c and D-N8h).**
    Consensus, storage, transport bridging, snapshots and fencing run on
-   `@agentix-e/db-cluster@3.1.1` primitives, and consensus groups now embed the same
+   `@agentix-e/db-cluster@3.2.0` primitives, and consensus groups now embed the same
    deterministic table, item, view, job and tenancy engine data plane used by
    `@agentix-e/novadb-node`: engine records travel through the group Raft log, snapshots and
    replica digest alongside KV commands. Exposing the cluster HTTP gateway routes for those
@@ -5689,6 +5689,41 @@ document faces over committed ontology records, with an `ontology` startup block
   buffered per part until the atomic commit. OWL update evaluation shares the query-side flat
   SPARQL-DL fragment, so `OPTIONAL`, `UNION`, `GRAPH`, property paths, subqueries and dataset
   clauses remain outside it by design.
+
+## D-N6aq corrections (db-stack runtime 3.2.0)
+
+- **Gap.** NovaDB consumed the 3.1.1 line of the upstream db-stack npm packages while the
+  registry had already published the synchronized 3.2.0 release (`db-extension`, `db-node`,
+  `db-cluster`, `db-federation`). The shipped pins, `upstream.lock.json`, the workspace
+  release-age exemptions and the docs still named 3.1.1, leaving the runtime behind the latest
+  stack release.
+- **Implementation.** The workspace pins move to 3.2.0 in `packages/node`,
+  `packages/cluster`, `packages/federation`, `packages/extensions/mqs` and
+  `packages/extensions/workbench`; `upstream.lock.json` records the 3.2.0 version and registry
+  integrity; `pnpm-workspace.yaml` exempts 3.2.0 for all four packages (the synchronized line
+  includes `db-extension`); `pnpm-lock.yaml` is regenerated with the 3.2.0 integrity digests.
+  The 3.2.0 changelogs are additive for the subpaths NovaDB imports (`audit`, `auth`, `core`):
+  node adds extension-upgrade and rolling-upgrade orchestrators plus control endpoints, cluster
+  adds `ClusterBatchPlanner` and `quorumHealthCheck`, federation has no API change. No product
+  source changes were needed and NovaDB does not re-export upstream orchestrators.
+- **Correctness.** The version assertions in `packages/cluster/test/package-boundaries.test.ts`,
+  `packages/extensions/workbench/test/workbench-extension.test.ts` and
+  `packages/node/test/upstream.test.ts` now expect 3.2.0; a new
+  `upstream.test.ts` test resolves the installed `db-node`, `db-cluster` and `db-federation`
+  manifests from their real pnpm workspaces and asserts the shared 3.2.0 version plus all four
+  synchronized lockfile entries, so a partial bump fails the suite instead of drifting.
+- **Tests and gate evidence.** `pnpm run verify` exits 0 with 1102 tests (1101 pass, one `psql`
+  skip, zero fail), all 145 source files at or above 95 percent in all four dimensions (116 at
+  100 percent), lint clean across 330 modules and layout gate 11 packages with zero deviations.
+  `pnpm run verify:sparql` exits 0 with unchanged readings. English documentation now names the
+  3.2.0 runtime everywhere the current dependency is described while keeping the 3.0.0/3.1.0/
+  3.1.1 references that record earlier releases in this file.
+- **Honest remaining.** NovaDB still consumes only the upstream `audit`/`auth`/`core`/cluster
+  and federation primitives; the new 3.2.0 rolling-upgrade planners, extension-upgrade
+  orchestrator and control endpoints are not adopted yet. Named-graph dataset import,
+  `owl-rdf-based` independent rule sets and classification cache, RIF, cross-volume cache
+  protocol and cost models, the remaining D-O3 coverage packages and Workbench/AI endpoint
+  ablations remain open.
 
 ## Rules for future iterations
 

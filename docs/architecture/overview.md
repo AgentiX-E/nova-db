@@ -82,7 +82,7 @@ than returning partial data.
 
 The cluster runtime realizes one cluster as a set of consensus groups. It is delivered by
 `@agentix-e/novadb-cluster` in `packages/cluster` over the npm-installed
-`@agentix-e/db-cluster@3.1.1`; the package boundary, the one-way dependency chain and the wire
+`@agentix-e/db-cluster@3.2.0`; the package boundary, the one-way dependency chain and the wire
 CRC32 helper from the base package are in place (D-N8b), and D-N8c replaces the self-authored
 consensus, storage, transport-bridge, snapshot and fencing primitives with the base runtime:
 each group is driven by the base `RaftGroup`/`RaftAdapter` over a base `SqliteStorage`, base
@@ -218,7 +218,7 @@ group and connects the same peers over a real TCP transport.
 
 A second federation layer links independent single-cluster runtimes. It is delivered by
 `@agentix-e/novadb-federation` in `packages/federation` over the npm-installed
-`@agentix-e/db-federation@3.1.1`; the federation package injects its runtime factory into the
+`@agentix-e/db-federation@3.2.0`; the federation package injects its runtime factory into the
 cluster through the cluster-owned extension port, so the cluster never imports upward. The
 target topology is per-DC independent Raft groups exchanging immutable object references with
 dual deduplication on `(origin, lsn)` and `(dc, uri, watermark)`. The current runtime
@@ -1415,7 +1415,7 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
   missing ones, while the `-1` listing still omits unauthorized queues), with denials
   answering broker error code 29. The extension owns the vocabulary constants and a `MqsAuthzPrimitives` port; the node
   composition root implements that port in `packages/node/src/mqs-authz.ts` over the
-  installed `@agentix-e/db-node@3.1.1` `auth`/`audit` modules, so the extension keeps an
+  installed `@agentix-e/db-node@3.2.0` `auth`/`audit` modules, so the extension keeps an
   empty runtime dependency closure. `createMqsGateway` requires the authorization port
   and throws `422 E_MQS_BAD_REQUEST` without it; SQS `CreateQueue`, Kafka `CreateTopics`,
   the Pub/Sub topic route and subscription creation register governed resources, and

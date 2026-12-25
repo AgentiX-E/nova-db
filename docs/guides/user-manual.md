@@ -1980,7 +1980,7 @@ Each tenant owns a governance document persisted in the same `mqs-state.json` fi
 queues. The document contains declared resources, role bindings, one policy, the
 super-admin set and the decision chain. The extension owns the vocabularies and a
 primitive port; the node composition root binds it to the installed
-`@agentix-e/db-node@3.1.1` `auth`/`audit` primitives (`packages/node/src/mqs-authz.ts`).
+`@agentix-e/db-node@3.2.0` `auth`/`audit` primitives (`packages/node/src/mqs-authz.ts`).
 
 **Vocabulary.** Two host resource types are enforced:
 
@@ -2300,7 +2300,7 @@ a `configuration: ...` error on stderr.
 The cluster profile is delivered by `@agentix-e/novadb-cluster` (`novadb-cluster` CLI for a
 single cluster) and exposes a separate HTTP surface plus a deterministic replicated key-value
 state machine per consensus group (`1..1024`). Each group runs on the npm-installed
-`@agentix-e/db-cluster@3.1.1` base consensus runtime (`RaftGroup`/`RaftAdapter`), durable
+`@agentix-e/db-cluster@3.2.0` base consensus runtime (`RaftGroup`/`RaftAdapter`), durable
 per-group `SqliteStorage` (SQLite WAL, `synchronous = FULL`), base chunked snapshot transfer
 and base fencing token admission; NovaDB adds the deterministic KV state machine and outcome
 ledger, command validation, election NOOP barrier, group routing and the HTTP surface.
@@ -2703,6 +2703,6 @@ rather than silent degradation.
   never ignored.
 - The PostgreSQL wire surface is read-only and shares the query kernel with `POST /queries`;
   it has no write path, and `engineWriteDelta` stays `0` on every refusal.
-- The single-node package depends on `@agentix-e/db-node@3.1.1` from the npm registry; the
+- The single-node package depends on `@agentix-e/db-node@3.2.0` from the npm registry; the
   exact version and lockfile integrity digest are pinned in `upstream.lock.json`, and no
   upstream source is vendored or linked from a local checkout.
