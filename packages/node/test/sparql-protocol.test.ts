@@ -1539,7 +1539,18 @@ test('protocol datasets, Service Description and Graph Store HEAD/OPTIONS', asyn
     assert.ok(sd.text.includes(' <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/sparql-service-description#Service> .'));
     assert.ok(sd.text.includes(`#endpoint> <${ts.base}/sparql> .`));
     assert.ok(sd.text.includes('#supportedLanguage> <http://www.w3.org/ns/sparql-service-description#SPARQL11Query> .'));
+    assert.ok(sd.text.includes('#supportedLanguage> <http://www.w3.org/ns/sparql-service-description#SPARQL11Update> .'));
     assert.ok(sd.text.includes('#feature> <http://www.w3.org/ns/sparql-service-description#BasicFederatedQuery> .'));
+    for (const feature of [
+      'http://www.w3.org/ns/entailment/RDFS',
+      'http://www.w3.org/ns/entailment/OWL-Direct',
+      'http://www.w3.org/ns/entailment/OWL-RDF-Based',
+      'http://www.w3.org/ns/owl-profile/RL',
+    ]) {
+      assert.ok(sd.text.includes(`#feature> <${feature}> .`), feature);
+    }
+    assert.equal(sd.text.includes('defaultEntailmentRegime'), false);
+    assert.equal(sd.text.includes('DereferencesURIs'), false);
     for (const formatName of [
       'SPARQL_Results_JSON',
       'SPARQL_Results_XML',
@@ -1590,9 +1601,28 @@ test('protocol datasets, Service Description and Graph Store HEAD/OPTIONS', asyn
     );
     assert.equal(emptyDescription.contentType, `${RDF_NTRIPLES_MEDIA_TYPE}; charset=utf-8`);
     assert.ok(emptyDescription.body.includes('<http://rdfs.org/ns/void#triples> "0"^^<http://www.w3.org/2001/XMLSchema#integer> .'));
+    const emptyTriples = describeSparqlService({
+      endpoint: 'http://h/sparql',
+      defaultTriples: 0,
+      namedGraphs: [],
+    });
+    assert.equal(emptyTriples.length, 26);
     assert.equal(
-      describeSparqlService({ endpoint: 'http://h/sparql', defaultTriples: 0, namedGraphs: [] }).length,
-      21,
+      emptyTriples.some((triple) => String(triple.object) === 'DereferencesURIs') ||
+        JSON.stringify(emptyTriples).includes('DereferencesURIs'),
+      false,
+    );
+    const dereferencing = describeSparqlService({
+      endpoint: 'http://h/sparql',
+      defaultTriples: 0,
+      namedGraphs: [],
+      dereferencesUris: true,
+    });
+    assert.equal(dereferencing.length, 27);
+    assert.ok(
+      JSON.stringify(dereferencing).includes(
+        'http://www.w3.org/ns/sparql-service-description#DereferencesURIs',
+      ),
     );
 
     // Graph Store HEAD mirrors GET headers without a body; OPTIONS advertises methods.

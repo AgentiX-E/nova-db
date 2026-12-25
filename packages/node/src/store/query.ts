@@ -23,6 +23,7 @@ import {
   FEDERATED_INSTANT_BOUNDARY,
   collectSparqlDatasetClauses,
   collectSparqlServices,
+  collectSparqlUpdateDatasetClauses,
   evaluateSparql,
   serializeTerm,
   serviceSliceKey,
@@ -711,6 +712,32 @@ export function collectQueryDatasetReferences(
     throw new NovaError('E_VALIDATION_FAILED', 'ruleSetId must be a non-empty string');
   }
   const graphs = env.namedGraphsOf(body.ruleSetId as string | undefined);
+  return clauses.map((clause) => {
+    const local = graphs.get(clause.iri);
+    return {
+      iri: clause.iri,
+      named: clause.named,
+      local: local ?? null,
+      dereference: local === undefined && isHttpIri(clause.iri),
+    };
+  });
+}
+
+/**
+ * Collect the USING / USING NAMED references of a SPARQL Update request and
+ * classify each as a local named graph, a missing graph or an http(s) resource
+ * to dereference. A protocol-supplied USING dataset overrides update clauses,
+ * so no reference is returned (and nothing is dereferenced) when it is present.
+ */
+export function collectUpdateDatasetReferences(
+  text: string,
+  protocolUsing: SparqlDatasetSelection | null,
+  env: QueryEnvironment,
+): readonly QueryDatasetReference[] {
+  if (protocolUsing !== null) return [];
+  const clauses = collectSparqlUpdateDatasetClauses(text);
+  if (clauses.length === 0) return [];
+  const graphs = env.namedGraphsOf(undefined);
   return clauses.map((clause) => {
     const local = graphs.get(clause.iri);
     return {

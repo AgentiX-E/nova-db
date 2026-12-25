@@ -47,6 +47,7 @@ import { tableManifest } from './manifest.ts';
 import {
   collectQueryDatasetReferences,
   collectQueryServiceSeeds,
+  collectUpdateDatasetReferences,
   executeQuery,
   inspectQueryServices,
   probeQueryServices,
@@ -57,6 +58,7 @@ import {
   type ServiceEndpointBinding,
 } from './query.ts';
 import type {
+  SparqlDatasetSelection,
   SparqlRemoteSlice,
   SparqlServiceRequest,
   SparqlServiceSeed,
@@ -154,6 +156,11 @@ export interface OntologyUpdateOptions {
   readonly using?: SparqlUpdateOptions['using'];
   /** Resolves one LOAD document IRI into flat triples. */
   readonly load?: (iri: string) => Promise<readonly RdfTriple[]>;
+  /**
+   * Pre-fetched USING / USING NAMED graphs keyed by graph IRI. Evaluation-only:
+   * local named graphs take precedence and these graphs are never committed.
+   */
+  readonly usingGraphs?: SparqlUpdateOptions['usingGraphs'];
 }
 
 const TRIPLE_KEY_SEPARATOR = '\u0000';
@@ -1270,6 +1277,24 @@ export class Engine {
   }
 
   /**
+   * Collect the USING / USING NAMED references of one SPARQL Update request
+   * for a tenant, classified for local availability and remote dereferencing.
+   * A protocol-supplied USING dataset overrides update clauses, so no
+   * reference is returned when it is present.
+   */
+  updateDatasetReferences(
+    text: string,
+    tenant = 'default',
+    protocolUsing: SparqlDatasetSelection | null = null,
+  ): readonly QueryDatasetReference[] {
+    return collectUpdateDatasetReferences(
+      text,
+      protocolUsing,
+      this.#queryEnvironment(tenant),
+    );
+  }
+
+  /**
    * Left-hand pushdown seeds for constant SERVICE clauses of a federated query,
    * keyed by SERVICE request key. Empty for non-SPARQL requests and queries
    * without constant SERVICE clauses.
@@ -1571,6 +1596,7 @@ export class Engine {
       { defaultGraph: before.defaultGraph, namedGraphs: before.namedGraphs },
       {
         ...(options.using === undefined ? {} : { using: options.using }),
+        ...(options.usingGraphs === undefined ? {} : { usingGraphs: options.usingGraphs }),
         ...(loaded === undefined ? {} : { loaded }),
       },
     );

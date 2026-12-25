@@ -138,6 +138,55 @@ interface RemoteQueryDataset {
   readonly anchors: readonly QueryAnchor[];
 }
 
+/** Pre-fetched USING / USING NAMED graphs of one SPARQL Update request. */
+export interface RemoteUpdateDataset {
+  readonly usingGraphs: ReadonlyMap<string, readonly RdfTriple[]> | undefined;
+  readonly anchors: readonly QueryAnchor[];
+}
+
+/**
+ * Dereference USING / USING NAMED http(s) graph IRIs of a SPARQL Update
+ * request that are absent from the local named graphs. A protocol USING
+ * dataset overrides update clauses, so nothing is fetched when it is present.
+ * Every referenced IRI must pass the allowlist before any network I/O and
+ * remote graphs are standardized apart with distinct blank-node prefixes.
+ * Fetched graphs are evaluation-only and are never committed to the store.
+ */
+export async function resolveRemoteUpdateDataset(
+  engine: Engine,
+  client: RemoteGraphClient,
+  text: string,
+  tenant: string,
+  localWatermark: QueryWatermark,
+  protocolUsing: SparqlDatasetSelection | null,
+): Promise<RemoteUpdateDataset> {
+  const references = engine.updateDatasetReferences(text, tenant, protocolUsing);
+  const remoteIris: string[] = [];
+  for (const reference of references) {
+    if (reference.dereference && !remoteIris.includes(reference.iri)) remoteIris.push(reference.iri);
+  }
+  if (remoteIris.length === 0) return { usingGraphs: undefined, anchors: [] };
+  for (const iri of remoteIris) {
+    if (!client.isEndpointAllowed(iri)) {
+      throw new NovaError(
+        'SERVICE_IRI_NOT_ALLOWED',
+        `graph source ${iri} is not allowed`,
+        { allowKey: iri },
+      );
+    }
+  }
+  const usingGraphs = new Map<string, readonly RdfTriple[]>();
+  const anchors: QueryAnchor[] = [];
+  let index = 0;
+  for (const iri of remoteIris) {
+    const document = await client.fetchRemoteGraph(iri, localWatermark);
+    usingGraphs.set(iri, relabelBlankNodes(document.triples, `ru${index}_`));
+    anchors.push(document.anchor);
+    index += 1;
+  }
+  return { usingGraphs, anchors };
+}
+
 /**
  * Dereference FROM / FROM NAMED http(s) graph IRIs that are absent from the
  * local named graphs. Protocol dataset selections override query dataset

@@ -1189,6 +1189,8 @@ export function resolveGraphStoreMultipart(
 }
 
 const SD_NAMESPACE = 'http://www.w3.org/ns/sparql-service-description#';
+const ENTAILMENT_NAMESPACE = 'http://www.w3.org/ns/entailment/';
+const OWL_PROFILE_NAMESPACE = 'http://www.w3.org/ns/owl-profile/';
 const RDF_TYPE_IRI = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
 const VOID_TRIPLES_IRI = 'http://rdfs.org/ns/void#triples';
 const FORMATS_NAMESPACE = 'http://www.w3.org/ns/formats/';
@@ -1203,12 +1205,26 @@ const RESULT_FORMAT_NAMES = [
   'N-Triples',
 ] as const;
 const INPUT_FORMAT_NAMES = ['Turtle', 'TriG', 'RDF_XML', 'N-Triples', 'N-Quads'] as const;
+/**
+ * Entailment regimes and OWL 2 RL profile selectable per request through the
+ * NovaDB `entailment` extension. Simple entailment stays the endpoint default,
+ * so sd:defaultEntailmentRegime and sd:defaultSupportedEntailmentProfile are
+ * intentionally not declared and sd:feature advertises the selectable ones.
+ */
+const SD_ENTAILMENT_FEATURES = [
+  `${ENTAILMENT_NAMESPACE}RDFS`,
+  `${ENTAILMENT_NAMESPACE}OWL-Direct`,
+  `${ENTAILMENT_NAMESPACE}OWL-RDF-Based`,
+  `${OWL_PROFILE_NAMESPACE}RL`,
+] as const;
 
 /** Inputs describing a tenant dataset in a SPARQL Service Description document. */
 export interface SparqlServiceDescriptor {
   readonly endpoint: string;
   readonly defaultTriples: number;
   readonly namedGraphs: readonly { readonly iri: string; readonly triples: number }[];
+  /** True when the federation allowlist enables FROM / USING URI dereferencing. */
+  readonly dereferencesUris?: boolean;
 }
 
 function iriNode(iri: string): RdfIri {
@@ -1224,9 +1240,11 @@ function countLiteral(value: number): RdfLiteral {
 }
 
 /**
- * Build the sd:Service description graph for one tenant: supported language
- * and formats, federated query feature, dataset default graph and named graph
- * triple counts.
+ * Build the sd:Service description graph for one tenant: supported languages
+ * and formats, federated query and optional URI dereferencing features, the
+ * request-selectable entailment regimes and OWL 2 RL profile, dataset default
+ * graph and named graph triple counts. Simple entailment stays the default so
+ * default entailment properties are intentionally omitted.
  */
 export function describeSparqlService(descriptor: SparqlServiceDescriptor): readonly RdfTriple[] {
   const service = bnodeNode('service');
@@ -1242,9 +1260,28 @@ export function describeSparqlService(descriptor: SparqlServiceDescriptor): read
     },
     {
       subject: service,
+      predicate: `${SD_NAMESPACE}supportedLanguage`,
+      object: iriNode(`${SD_NAMESPACE}SPARQL11Update`),
+    },
+    {
+      subject: service,
       predicate: `${SD_NAMESPACE}feature`,
       object: iriNode(`${SD_NAMESPACE}BasicFederatedQuery`),
     },
+    ...(descriptor.dereferencesUris === true
+      ? [
+          {
+            subject: service,
+            predicate: `${SD_NAMESPACE}feature`,
+            object: iriNode(`${SD_NAMESPACE}DereferencesURIs`),
+          },
+        ]
+      : []),
+    ...SD_ENTAILMENT_FEATURES.map((iri) => ({
+      subject: service,
+      predicate: `${SD_NAMESPACE}feature`,
+      object: iriNode(iri),
+    })),
   ];
   for (const name of RESULT_FORMAT_NAMES) {
     triples.push({

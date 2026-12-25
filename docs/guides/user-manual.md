@@ -512,7 +512,8 @@ values are `none` (the default plain graph matching), `rdfs` (RDFS closure), `rl
 closure), `owl-direct` and `owl-rdf-based` (the flat SPARQL-DL tableau fragment). W3C SPARQL
 1.1 Entailment Regimes declares regimes through Service Description predicates
 (`sd:defaultEntailmentRegime`), not a protocol parameter, so `entailment` is a documented
-NovaDB extension and the service description is unchanged. `rdfs` and `rl` materialize the
+NovaDB extension; D-N6af below advertises the selectable regimes and OWL 2 RL profile through
+`sd:feature` while leaving default entailment properties unset. `rdfs` and `rl` materialize the
 bounded closure for the default ontology graph, every named graph and any resolved dataset
 graph independently, then evaluate the query over the closed graphs (so `GRAPH`, `FROM`,
 `FROM NAMED` and protocol dataset selections observe entailed triples per graph).
@@ -545,6 +546,28 @@ curl -sS -X POST https://novadb.example/sparql \
   -H 'Content-Type: application/x-www-form-urlencoded' \
   --data-urlencode 'query=ASK { <urn:o1> a <urn:Order> }' \
   --data-urlencode 'entailment=owl-rdf-based'
+```
+
+SPARQL Update USING dereferencing and Service Description completeness (D-N6af). `USING <iri>`
+and `USING NAMED <iri>` in a `modify` operation resolve a local named graph first; a missing
+`http(s)` IRI is fetched with the same allowlist, conditional cache, quota, redirect and
+media-type rules as `FROM`/`FROM NAMED` (D-N6ac) and is never committed to the store. A protocol
+`using-graph-uri`/`using-named-graph-uri` selection overrides the text clauses and prevents any
+fetch; local graphs win without network. Errors stay named: `422 SERVICE_IRI_NOT_ALLOWED`,
+`503 FEDERATED_REMOTE_FAILED`, `400 SERVICE_UNAUTHORIZED`, `503 SERVICE_TIMEOUT`, `415
+SPARQL_UNSUPPORTED_MEDIA_TYPE` and `422 SPARQL_PARSE_ERROR`. The `GET /sparql` Service
+Description advertises `SPARQL11Query` and `SPARQL11Update`, `BasicFederatedQuery`,
+`DereferencesURIs` (only when the federation allowlist is non-empty), and the selectable
+entailment features `RDFS`, `OWL-Direct`, `OWL-RDF-Based` and OWL 2 `RL`; the default remains
+simple entailment, so no `defaultEntailmentRegime` or `defaultSupportedEntailmentProfile` is
+declared.
+
+```bash
+curl -sS -X POST https://novadb.example/sparql \
+  -H 'Content-Type: application/sparql-update' \
+  --data-binary 'INSERT { GRAPH <urn:report> { ?s <urn:copied> ?o } }
+                 USING <https://data.example/orders.ttl>
+                 WHERE { ?s <urn:amount> ?o }'
 ```
 
 `SERVICE` clauses push their left-hand join bindings to the remote endpoint (D-N6r,
@@ -698,7 +721,8 @@ curl -sS -X POST https://novadb.example/sparql \
 | `default-graph-uri` / `named-graph-uri` (repeatable) | Select the query dataset, overriding `FROM`/`FROM NAMED`; an absent graph is `404 E_NOT_FOUND`; only named graphs leaves the default graph empty |
 | `entailment` (NovaDB extension, optional) | Selects a query entailment regime: `none` (default), `rdfs`, `rl`, `owl-direct` or `owl-rdf-based`. It is a URL parameter on `GET` and direct `POST` (`application/sparql-query`) and a form field on form `POST`; an invalid or duplicated value is `400 E_VALIDATION_FAILED` (`context.parameter: "entailment"`). `rdfs`/`rl` close the default graph, each named graph and protocol-selected graphs; the OWL regimes refuse protocol datasets (`context.feature: "entailment-dataset"`) and every non-`none` regime refuses `SERVICE` (`context.feature: "entailment-service"`); responses carry `x-nova-entailment` when a regime is selected |
 | `POST /sparql` with `application/sparql-update` or form `update=` | `204` with `x-nova-applied` LSN: full SPARQL 1.1 Update (`INSERT DATA`, `DELETE DATA`, `DELETE`/`INSERT ... WHERE`, `DELETE WHERE`, `WITH`, `USING`/`USING NAMED`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD`, `[SILENT]` and `;`-separated atomic programs); requires `novadb.table:write` (readers `403`), honours `Idempotency-Key` (`409 E_IDEMPOTENCY_CONFLICT` on a conflicting body) and rolls back on any failure |
-| Update request with `using-graph-uri`/`using-named-graph-uri` | Form fields (with a form `update=`) or URL query parameters (with an `application/sparql-update` body) define the `WHERE` dataset, overriding `USING`/`USING NAMED` and `WITH`; an absent selected graph is `404 E_NOT_FOUND`; mixing URL and form parameters or adding `query=` fields is `400 E_VALIDATION_FAILED` |
+| Update request with `using-graph-uri`/`using-named-graph-uri` | Form fields (with a form `update=`) or URL query parameters (with an `application/sparql-update` body) define the `WHERE` dataset, overriding `USING`/`USING NAMED` and `WITH`; an absent selected graph is `404 E_NOT_FOUND`; mixing URL and form parameters or adding `query=` fields is `400 E_VALIDATION_FAILED`; the protocol dataset suppresses remote dereferencing of text USING clauses |
+| `USING` / `USING NAMED` (update text, D-N6af) | Local named graphs win; a missing `http(s)` graph IRI is dereferenced under `federation.allow` through `RemoteGraphClient` (conditional cache, redirects, quota, `maxPathNodes`, blank nodes relabeled `ru<index>_`) with the same named errors as `FROM`/`FROM NAMED`; fetched graphs bind `WHERE` only and are never committed to the store; a missing non-HTTP IRI contributes an empty graph |
 | Query-channel update text (`POST /queries`, `application/sparql-query` body starting with `INSERT`, `DELETE`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD` or `WITH`, form `query=`, `?update=` on GET) | `422 WRITE_STATEMENT_REJECTED` (`context.hint: "mutate items through the item API"`; `?update=` carries `context.channel: "update-parameter"`) |
 | Non-`POST` update request, empty update text or unsupported update media type | `405 E_METHOD_NOT_ALLOWED` (`Allow: POST`), `400 E_VALIDATION_FAILED` (`must not be empty`) or `415 SPARQL_UNSUPPORTED_MEDIA_TYPE` (supported list `[application/sparql-update, application/x-www-form-urlencoded]`); a non-empty program with zero operations (only comments, `BASE` or `PREFIX`) is legal and commits the unchanged dataset |
 | Failed update operation (`CLEAR`/`DROP`/`CREATE`/`COPY`/`MOVE`/`ADD`/`LOAD`) | `409 SPARQL_UPDATE_FAILED` (`context.operation`, `context.graph`/`context.iri`, `context.reason`: `missing`, `exists`, `loader-unavailable`, `load-failed`, `timeout`, `network` or `status`); `SILENT` suppresses it; a `LOAD` source outside `federation.allow` is `422 SERVICE_IRI_NOT_ALLOWED` before any network I/O |
@@ -730,9 +754,14 @@ explicit projection keeps its declared order and duplicate projection names coll
 first occurrence. `Accept` negotiation honours q-values, range specificity
 (`type/subtype` over `type/*` over `*/*`) and the earliest client range, falling back to JSON
 for SELECT/ASK, N-Triples for graphs and Turtle for the Service Description when `Accept` is
-absent. The Service Description reports `sd:SPARQL11Query`, `sd:BasicFederatedQuery`, JSON,
-XML, TSV, CSV, RDF/XML, Turtle and N-Triples result formats, Turtle/TriG/RDF-XML/N-Triples/N-Quads
-input formats and `void:triples` counts for the default graph and each named graph. Graph Store writes (`PUT`/`POST`/`DELETE`/`PATCH /sparql/graph`) commit revisions of the reserved
+absent. The Service Description reports `sd:SPARQL11Query` and `sd:SPARQL11Update`,
+`sd:BasicFederatedQuery`, conditional `sd:DereferencesURIs` (when `federation.allow` is
+non-empty), the request-selectable entailment features `ent:RDFS`, `ent:OWL-Direct`,
+`ent:OWL-RDF-Based` and `prof:RL` (never `sd:defaultEntailmentRegime` or
+`sd:defaultSupportedEntailmentProfile`, because simple entailment is the default), JSON, XML,
+TSV, CSV, RDF/XML, Turtle and N-Triples result formats,
+Turtle/TriG/RDF-XML/N-Triples/N-Quads input formats and `void:triples` counts for the default
+graph and each named graph. Graph Store writes (`PUT`/`POST`/`DELETE`/`PATCH /sparql/graph`) commit revisions of the reserved
 `graphstore` rule set (D-N6x, D-N6z). `PUT` replaces the target graph, `POST` merges triples into
 it (snapshotting a merged loaded graph before the first write), `DELETE` empties the default graph
 or removes a named graph, and `PATCH` accepts one `INSERT DATA` or `DELETE DATA` block with
@@ -761,7 +790,10 @@ failing operation aborts earlier ones without advancing the applied LSN. `INSERT
 `DELETE DATA` ground triples (DELETE DATA rejects variables and blank nodes; `GRAPH <g> {}` does
 not create an empty graph); `DELETE`/`INSERT ... WHERE` and `DELETE WHERE` delete before they
 insert, instantiate fresh blank nodes for every solution and use `WITH` as the default graph for
-templates and `WHERE`; `USING`/`USING NAMED` define the `WHERE` dataset; `CLEAR`, `CREATE`,
+templates and `WHERE`; `USING`/`USING NAMED` define the `WHERE` dataset, resolving local named graphs first and
+dereferencing missing `http(s)` graph IRIs under the federation allowlist with the same
+`RemoteGraphClient` rules as `FROM`/`FROM NAMED` (fetched graphs are evaluation-only and never
+committed); `CLEAR`, `CREATE`,
 `DROP`, `COPY`, `MOVE` and `ADD` accept `[SILENT]` and `DEFAULT`/`NAMED`/`ALL`/`GRAPH` targets
 (CREATE fails when the graph exists, DROP/COPY/MOVE/ADD fail when the source is missing, COPY and
 MOVE replace the target and MOVE removes the source, ADD merges and same-graph transfers are

@@ -32,6 +32,7 @@ import {
   RemoteGraphClient,
   ServiceFederationClient,
   queryWithServiceFederation,
+  resolveRemoteUpdateDataset,
 } from '../service/federation.ts';
 import { createMqsAuthzPrimitives } from '../mqs-authz.ts';
 import {
@@ -1651,11 +1652,25 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     };
     if (ctx.method === 'POST' && sparqlProtocolOperation(protocolRequest) === 'update') {
       const resolvedUpdate = resolveSparqlUpdateRequest(protocolRequest);
+      const localWatermark = {
+        groupId: '1',
+        lsn: engine.lsn,
+        publishedWatermark: engine.lsn,
+      };
+      const remoteUsing = await resolveRemoteUpdateDataset(
+        engine,
+        remoteGraphs,
+        resolvedUpdate.text,
+        ctx.tenant,
+        localWatermark,
+        resolvedUpdate.using,
+      );
       const outcome = await engine.applyOntologyUpdate(
         ctx.tenant,
         resolvedUpdate.text,
         {
           ...(resolvedUpdate.using === null ? {} : { using: resolvedUpdate.using }),
+          ...(remoteUsing.usingGraphs === undefined ? {} : { usingGraphs: remoteUsing.usingGraphs }),
           load: sparqlGraphLoader,
         },
         idemContext(ctx),
@@ -1732,6 +1747,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         endpoint: `${ctx.secure ? 'https' : 'http'}://${host}${ctx.pathname}`,
         defaultTriples: counts.defaultTriples,
         namedGraphs: counts.namedGraphs,
+        dereferencesUris: config.federation.allow.length > 0,
       },
       headerValue(ctx.headers.accept),
     );

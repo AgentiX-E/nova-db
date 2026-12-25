@@ -4829,6 +4829,11 @@ export interface SparqlUpdateOptions {
   readonly using?: SparqlDatasetSelection;
   /** Pre-fetched LOAD documents keyed by their source IRI. */
   readonly loaded?: ReadonlyMap<string, SparqlLoadResult>;
+  /**
+   * Pre-fetched USING / USING NAMED graphs keyed by graph IRI. Evaluation-only:
+   * local named graphs take precedence and these graphs are never committed.
+   */
+  readonly usingGraphs?: ReadonlyMap<string, readonly RdfTriple[]>;
 }
 
 /** Resulting dataset and operator summary of one SPARQL Update request. */
@@ -5117,6 +5122,7 @@ function evaluateUpdateGroup(
   withIri: string | null,
   clauses: readonly DatasetClause[],
   protocolUsing: SparqlDatasetSelection | undefined,
+  usingGraphs: ReadonlyMap<string, readonly RdfTriple[]> | undefined,
   baseIri: string | null,
 ): Binding[] {
   let graph: GraphIndex;
@@ -5140,7 +5146,11 @@ function evaluateUpdateGroup(
       named.set(iri, buildGraph(found));
     }
   } else if (clauses.length > 0) {
-    const resolved = resolveDataset(clauses, defaultGraph, namedGraphs);
+    const provided =
+      usingGraphs === undefined || usingGraphs.size === 0
+        ? namedGraphs
+        : new Map<string, readonly RdfTriple[]>([...usingGraphs, ...namedGraphs]);
+    const resolved = resolveDataset(clauses, defaultGraph, provided);
     graph = resolved.defaultGraph;
     named = resolved.namedGraphs;
   } else {
@@ -5218,6 +5228,20 @@ export function collectSparqlUpdateLoads(text: string): readonly string[] {
     }
   }
   return sources;
+}
+
+/**
+ * List the USING / USING NAMED clauses referenced by the modify operations of
+ * a SPARQL 1.1 Update request, in request order. Parsing errors surface
+ * before any fetch happens.
+ */
+export function collectSparqlUpdateDatasetClauses(text: string): readonly DatasetClause[] {
+  const { operations } = parseUpdateProgram(text);
+  const clauses: DatasetClause[] = [];
+  for (const operation of operations) {
+    if (operation.kind === 'modify') clauses.push(...operation.using);
+  }
+  return clauses;
 }
 
 /**
@@ -5334,6 +5358,7 @@ export function applySparqlUpdate(
           operation.with,
           operation.using,
           options.using,
+          options.usingGraphs,
           state.baseIri,
         );
         const deletions: { graph: string | null; triples: RdfTriple[] }[] = [];

@@ -1665,8 +1665,10 @@ parameter on GET and direct POST, form field on form POST) accepts the same-name
 parameter; values are `none` (default simple graph matching), `rdfs`, `rl`, `owl-direct` and
 `owl-rdf-based`. W3C SPARQL 1.1 Entailment Regimes declares regimes through SPARQL 1.1
 Service Description (`sd:defaultEntailmentRegime` / `sd:entailmentRegime`) rather than a
-protocol parameter, so `entailment` is a documented NovaDB protocol extension and the service
-description is unchanged. `rdfs` and `rl` materialize the bounded `evaluateAssessment` closure
+protocol parameter, so `entailment` is a documented NovaDB protocol extension; D-N6af below
+advertises the selectable regimes and OWL 2 RL profile through `sd:feature` while leaving
+`sd:defaultEntailmentRegime` unset because simple entailment stays the default. `rdfs` and `rl`
+materialize the bounded `evaluateAssessment` closure
 for the default graph, every named graph and any resolved dataset graph independently before
 `evaluateSparql`, so `GRAPH`, `FROM`, `FROM NAMED` and protocol dataset selections observe
 entailed triples per graph; `owl-direct` and `owl-rdf-based` route through
@@ -1682,6 +1684,28 @@ responses echo `entailmentRegime` (plus operators `OWL_ENTAILMENT` and `OWL_DIRE
 or `OWL_RDF_BASED_SEMANTICS`), protocol responses echo `x-nova-entailment`;
 `POST /v1/ontology/query` keeps its `none`/`rdfs`/`rl` materialized-closure `entailment`
 vocabulary because tableau regimes have no materialized closure.
+
+SPARQL Update USING dereferencing and Service Description completeness (D-N6af). `USING <iri>`
+and `USING NAMED <iri>` resolve a local named graph first; when the graph is absent and the IRI is
+`http(s)`, `POST /sparql` update requests dereference it through the same `RemoteGraphClient` used
+by `FROM`/`FROM NAMED` (allowlist checked before any network I/O and on redirects, conditional
+cache, shared quota, `maxPathNodes` cap, blank nodes relabeled `ru<index>_`). A protocol
+`using-graph-uri`/`using-named-graph-uri` dataset overrides text USING clauses and suppresses
+dereferencing; local graphs always win and make no request. Fetch failures keep the existing
+named errors (`422 SERVICE_IRI_NOT_ALLOWED`, `503 FEDERATED_REMOTE_FAILED`, `400
+SERVICE_UNAUTHORIZED`, `503 SERVICE_TIMEOUT`, `415 SPARQL_UNSUPPORTED_MEDIA_TYPE`, `422
+SPARQL_PARSE_ERROR`, `422 SPARQL_POISON_GRAPH`), and a missing non-HTTP IRI contributes an empty
+graph. Fetched USING graphs are evaluation-only: they bind the `WHERE` clause and are never
+committed to the graph store. The Service Description (`GET /sparql`) now declares
+`sd:supportedLanguage sd:SPARQL11Query` and `sd:SPARQL11Update`, `sd:BasicFederatedQuery`,
+`sd:DereferencesURIs` when `federation.allow` is non-empty (the endpoint dereferences
+`FROM`/`FROM NAMED`/`USING`/`USING NAMED` IRIs only under that allowlist), and the
+request-selectable entailment features `ent:RDFS`, `ent:OWL-Direct`, `ent:OWL-RDF-Based` and
+`prof:RL`. Simple entailment stays the default, so `sd:defaultEntailmentRegime` and
+`sd:defaultSupportedEntailmentProfile` are not declared as required by W3C SPARQL 1.1 Service
+Description (no simple-entailment IRI is defined); `sd:EntailmentRegime` and
+`sd:EntailmentProfile` are `sd:Feature` subclasses, which is why `sd:feature` is used to
+advertise selectable regimes and the OWL 2 RL profile.
 
 External graph references (D-N6ac). `FROM <iri>` and `FROM NAMED <iri>` resolve a named graph
 locally first; when the graph is absent and the IRI is `http(s)`, the node dereferences it through
@@ -1727,9 +1751,10 @@ honours q-values, range specificity and earliest client range, returns `406 SPAR
 when nothing matches and `415 SPARQL_UNSUPPORTED_MEDIA_TYPE` for an unsupported request media type,
 and every `/sparql` response (success or error) carries `x-novadb-route: novadb/sparql`. Bare
 `GET /sparql` with no query parameters returns an `sd:Service` Service Description (Turtle by
-default, N-Triples or RDF/XML on request) describing supported language and formats (RDF/XML is
-listed among the result formats), `sd:BasicFederatedQuery` and the default/named graph triple
-counts; `HEAD /sparql` mirrors either response with an exact `Content-Length` and no body.
+default, N-Triples or RDF/XML on request) describing supported languages (`SPARQL11Query`, `SPARQL11Update`) and formats (RDF/XML is
+listed among the result formats), `sd:BasicFederatedQuery`, conditional `sd:DereferencesURIs`,
+the request-selectable entailment features (`ent:RDFS`, `ent:OWL-Direct`, `ent:OWL-RDF-Based`,
+`prof:RL`) and the default/named graph triple counts; `HEAD /sparql` mirrors either response with an exact `Content-Length` and no body.
 `GET`/`HEAD /sparql/dataset` export the tenant dataset as N-Quads (default) or TriG, with
 `OPTIONS` advertising `GET, HEAD, OPTIONS`. `default-graph-uri` and `named-graph-uri` select the
 protocol dataset and override query `FROM`/`FROM NAMED` clauses; an absent selected graph fails with

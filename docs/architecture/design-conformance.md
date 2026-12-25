@@ -5036,7 +5036,8 @@ document faces over committed ontology records, with an `ontology` startup block
   unreachable for clients. W3C SPARQL 1.1 Entailment Regimes declares regimes through SPARQL
   1.1 Service Description predicates (`sd:defaultEntailmentRegime` /
   `sd:entailmentRegime`) rather than a protocol parameter, so the product extension is
-  documented explicitly and the service description is left unchanged.
+  documented explicitly. D-N6af below adds the Service Description declarations while keeping
+  simple entailment as the default (no `sd:defaultEntailmentRegime`).
 - **Implementation.** `packages/specs/src/core/query.ts` adds the shared
   `QueryEntailmentRegime` union (`none`, `rdfs`, `rl`, `owl-direct`, `owl-rdf-based`) and an
   optional `QueryResponse.entailmentRegime`. `packages/node/src/ontology/algebra/sparql.ts`
@@ -5085,26 +5086,88 @@ document faces over committed ontology records, with an `ontology` startup block
   and `resolveSparqlEntailment validates the shared regime vocabulary`.
   `packages/node/test/owl-direct.test.ts` adds
   `evaluateOwlDirectResult returns term rows and captureResult mirrors encoded rows`.
-  Local `pnpm run verify` exits 0: 1051 real tests (1050 pass, one `psql` skip, zero fail),
+  Local `pnpm run verify` exits 0: 1056 real tests (1055 pass, one `psql` skip, zero fail),
   all 145 source files at or above 95 percent in all four dimensions (116 at 100 percent;
-  `http/sparql-protocol.ts` 100/100/100/99.19, `store/query.ts`
-  98.72/98.72/97.61/99.46, `http/server.ts` 99.56/99.56/100/98.36,
-  `ontology/algebra/sparql.ts` 98.85/98.85/100/97.23, `ontology/reasoning/owl-direct.ts`
-  100/100/100/99.2, `ontology/index.ts` 100/100/100/100), lint clean across 320 modules and
+  `http/sparql-protocol.ts` 100/100/100/99.2, `store/query.ts`
+  98.75/98.75/97.67/99.47, `http/server.ts` 99.56/99.56/100/98.38,
+  `ontology/algebra/sparql.ts` 98.85/98.85/100/97.24, `ontology/reasoning/owl-direct.ts`
+  100/100/100/99.2, `ontology/index.ts` 100/100/100/100), lint clean across 321 modules and
   layout gate 11 packages with zero deviations. `pnpm run verify:sparql` still reads 68/68
   positive syntax, 41/41 negative syntax, 327/327 query evaluation with zero mismatches and 4
   named unsupported (all RIF), 42/42 positive update syntax, 21/21 negative update syntax,
   94/94 update evaluation, and per-regime 36/36 `RDFS`, 3/3 `RDF`, 1/1 `D`, 26/26
   `OWL-Direct` (`owl-rdf-based` declared 0).
-- **Honest remaining.** The `entailment` protocol parameter is a NovaDB extension; the
-  service description does not advertise `sd:defaultEntailmentRegime` or supported regime
-  lists. RIF entailment remains unsupported (no `.rif` fixtures and no RIF engine). The OWL
+- **Honest remaining.** The `entailment` protocol parameter is a NovaDB extension; D-N6af
+  now advertises the selectable regimes and OWL 2 RL profile through `sd:feature` while
+  intentionally not declaring `sd:defaultEntailmentRegime`/`sd:defaultSupportedEntailmentProfile`
+  (simple entailment stays the default). RIF entailment remains unsupported (no `.rif` fixtures and no RIF engine). The OWL
   regimes cover the flat SPARQL-DL fragment on one graph per query and refuse datasets and
   `SERVICE`; there is no `owl-rdf-based`-specific rule set beyond routing both regimes through
   the tableau, no persistent OWL classification cache, no update-time entailment
   (`INSERT`/`DELETE` with entailment regimes), and `POST /v1/ontology/query` still accepts only
   its `none`/`rdfs`/`rl` closure vocabulary. Entailment is not applied to remote `SERVICE`
   bindings or to the SPARQL Update `WHERE` dataset.
+
+## D-N6af corrections (SPARQL Update USING dereferencing and Service Description completeness)
+
+- **Gap.** `FROM`/`FROM NAMED` dereferencing (D-N6ac) covered read-only queries only: SPARQL Update
+  `USING <iri>` and `USING NAMED <iri>` resolved local named graphs exclusively, so a missing
+  `http(s)` source contributed an empty graph. The SPARQL Service Description also omitted
+  `sd:supportedLanguage sd:SPARQL11Update`, conditional `sd:DereferencesURIs` (once `USING`/`USING NAMED`
+  dereferencing exists) and any advertisement of the request-selectable entailment regimes and OWL 2
+  RL profile added by D-N6ae.
+- **Implementation.** `packages/node/src/ontology/algebra/sparql.ts` exports
+  `collectSparqlUpdateDatasetClauses` (modify-operation USING clauses in request order) and adds
+  `SparqlUpdateOptions.usingGraphs`, an evaluation-only graph map merged under local named graphs for
+  `resolveDataset` without entering the working dataset, so fetched graphs are never committed.
+  `packages/node/src/store/query.ts` exports `collectUpdateDatasetReferences` (protocol USING suppresses
+  clause collection; local graphs win; missing `http(s)` IRIs dereference; missing non-HTTP IRIs do not)
+  and `packages/node/src/store/engine.ts` adds `Engine.updateDatasetReferences` and
+  `OntologyUpdateOptions.usingGraphs`. `packages/node/src/service/federation.ts` exports
+  `resolveRemoteUpdateDataset`: every remote IRI passes `client.isEndpointAllowed` before any network
+  I/O, graphs are fetched in request order through the shared `RemoteGraphClient` (conditional cache,
+  redirects, quota, `maxPathNodes`, media-type parsing) and relabeled `ru<index>_`; a protocol
+  `using-graph-uri`/`using-named-graph-uri` selection returns no references, so nothing is fetched.
+  `packages/node/src/http/server.ts` calls it on the `/sparql` update path and forwards `usingGraphs`
+  to `Engine.applyOntologyUpdate`. `packages/node/src/http/sparql-protocol.ts` adds
+  `sd:supportedLanguage sd:SPARQL11Update`, the request-selectable entailment features `ent:RDFS`,
+  `ent:OWL-Direct`, `ent:OWL-RDF-Based` and `prof:RL` and conditional `sd:DereferencesURIs` (declared
+  only when `federation.allow` is non-empty) to `describeSparqlService`; simple entailment stays the
+  default, so `sd:defaultEntailmentRegime` and `sd:defaultSupportedEntailmentProfile` are not declared.
+- **Correctness.** W3C SPARQL 1.1 Service Description declares entitlement regimes per endpoint or per
+  named graph and defines no simple-entailment IRI; advertising selectable regimes through `sd:feature`
+  (range `sd:Feature`, with `sd:EntailmentRegime` and `sd:EntailmentProfile` as subclasses) states what
+  the endpoint supports without misreporting the default. `sd:DereferencesURIs` is declared only when
+  the allowlist enables `FROM`/`FROM NAMED`/`USING`/`USING NAMED` dereferencing, and the scope now
+  matches that wording exactly. Update `USING` follows the W3C rule that `USING` defines only the
+  `WHERE` dataset: fetched graphs never become named graphs and never alter `WITH` or template targets,
+  so commit isolation is preserved. Local graphs win with zero network requests; protocol USING
+  overrides text USING; allowlist failures reject the whole request before any fetch; blank nodes are
+  standardized apart so remote labels cannot collide with local ones; failure codes reuse the
+  existing named errors. Service Description output is deterministic and ordering-stable for tests.
+- **Tests and gate evidence.** `packages/node/test/update-using.test.ts` adds 5 tests:
+  `collectSparqlUpdateDatasetClauses and collectUpdateDatasetReferences classify USING clauses`,
+  `USING dereferences remote graphs for WHERE matching without committing them`,
+  `local USING graphs win and protocol USING overrides text USING without dereference`,
+  `USING refusal, remote failures and missing graph selections keep named errors`, and
+  `SPARQL Service Description advertises update, entailment and conditional dereferencing`.
+  `packages/node/test/sparql-protocol.test.ts` extends the Service Description assertions (26 base
+  triples, 27 with `dereferencesUris: true`). Local `pnpm run verify` exits 0: 1056 real tests
+  (1055 pass, one `psql` skip, zero fail), all 145 source files at or above 95 percent in all four
+  dimensions (116 at 100 percent; `service/federation.ts` 100/100/100/100,
+  `http/sparql-protocol.ts` 100/100/100/99.2, `store/query.ts` 98.75/98.75/97.67/99.47,
+  `http/server.ts` 99.56/99.56/100/98.38, `ontology/algebra/sparql.ts` 98.85/98.85/100/97.24,
+  `ontology/reasoning/owl-direct.ts` 100/100/100/99.2, `ontology/federation/remote-graph.ts`
+  100/100/100/99.01), lint clean across 321 modules and layout gate 11 packages with zero deviations.
+  `pnpm run verify:sparql` still reads 68/68 positive syntax, 41/41 negative syntax, 327/327 query
+  evaluation with 4 named unsupported (all RIF), 42/42 positive update syntax, 21/21 negative update
+  syntax, 94/94 update evaluation, and per-regime 36/36 `RDFS`, 3/3 `RDF`, 1/1 `D`, 26/26
+  `OWL-Direct` (`owl-rdf-based` declared 0).
+- **Honest remaining.** Remote `USING`/`USING NAMED` follows the `FROM`/`FROM NAMED` media set
+  (N-Triples/Turtle/RDF-XML; no N-Quads/TriG dataset media, no `multipart/related`), update
+  `SERVICE` clauses and update-time entailment are still unsupported, `sd:defaultEntailmentRegime`
+  stays unset by design (simple entailment is the default), `owl-rdf-based` has no separate rule set,
+  RIF remains unsupported, and there is no classification cache or cross-node cache sharing.
 
 ## Rules for future iterations
 
