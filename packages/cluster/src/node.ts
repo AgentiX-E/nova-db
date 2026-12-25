@@ -53,6 +53,14 @@ import type {
 import { ENGINE_GATEWAY_ROUTES, assertEngineRoute, executeEngineRoute } from './engine-gateway.ts';
 import { ClusterRaftTransport, assignNodeNumbers } from './raft-transport.ts';
 import { ClusterTransport, ClusterTransportError } from './transport.ts';
+import {
+  ClusterUpgradeSurface,
+  parseClusterUpgradePorts,
+  translateUpgradeControlError,
+  type ClusterUpgradePorts,
+} from './upgrade.ts';
+import type { ClusterMember } from '@agentix-e/db-cluster/assemblers';
+import type { RollingUpgradeStatus } from '@agentix-e/db-node/rollingupgrade';
 
 const NODE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const GROUP_INCLUDE_VALUES: readonly string[] = [
@@ -117,6 +125,7 @@ export interface ClusterNodeConfig {
   readonly authToken?: string;
   readonly operationTimeoutMs?: number;
   readonly federation?: ClusterFederationFactory;
+  readonly upgrade?: ClusterUpgradePorts;
   readonly tls?: ClusterTlsConfig;
   readonly httpTls?: ClusterHttpTlsConfig;
 }
@@ -133,6 +142,7 @@ export interface ResolvedNodeConfig {
   readonly authToken?: string;
   readonly operationTimeoutMs: number;
   readonly federation?: ClusterFederationFactory;
+  readonly upgrade?: ClusterUpgradePorts;
   readonly tls: ClusterTlsConfig | null;
   readonly httpTls: ClusterHttpTlsConfig | null;
 }
@@ -345,6 +355,7 @@ export function parseClusterNodeConfig(config: ClusterNodeConfig): ResolvedNodeC
   if (config.federation !== undefined && typeof config.federation !== 'function') {
     throw new ClusterConfigError('federation must be an extension factory function');
   }
+  const upgrade = config.upgrade === undefined ? undefined : parseClusterUpgradePorts(config.upgrade);
   return Object.freeze({
     nodeId,
     host: config.host,
@@ -357,6 +368,7 @@ export function parseClusterNodeConfig(config: ClusterNodeConfig): ResolvedNodeC
     ...(config.authToken === undefined ? {} : { authToken: config.authToken }),
     operationTimeoutMs,
     ...(config.federation === undefined ? {} : { federation: config.federation }),
+    ...(upgrade === undefined ? {} : { upgrade }),
     tls: parseClusterTls(config.tls, nodeId),
     httpTls: parseClusterHttpTls(config.httpTls, nodeId),
   });
@@ -532,6 +544,7 @@ export class ClusterNode {
   readonly #partitions = new Map<string, ClusterPartitionRecord>();
   readonly #router = new Router<HttpContext, ClusterReply>();
   readonly #federation: ClusterFederationExtension | null;
+  readonly #upgrade: ClusterUpgradeSurface | null;
   #capabilities: readonly string[];
   #tls: ClusterTlsConfig | null;
   #tlsReloads = 0;
@@ -587,6 +600,17 @@ export class ClusterNode {
       });
       this.#groups.set(groupId, group);
     }
+    this.#upgrade =
+      this.config.upgrade === undefined
+        ? null
+        : new ClusterUpgradeSurface({
+            ports: this.config.upgrade,
+            members: () => this.#upgradeMembers(),
+            isAlive: (member) =>
+              this.config.upgrade?.isAlive === undefined
+                ? this.#memberAlive(member)
+                : this.config.upgrade.isAlive(member),
+          });
     this.#registerRoutes();
     this.#registerEngineRoutes();
   }
@@ -678,6 +702,7 @@ export class ClusterNode {
       }
     }
     if (this.config.federation !== undefined) capabilities.push('federation');
+    if (this.config.upgrade !== undefined) capabilities.push('rolling-upgrade');
     return Object.freeze(capabilities);
   }
 
@@ -1090,6 +1115,44 @@ export class ClusterNode {
     return reachable < Math.floor((this.config.peers.length + 1) / 2) + 1;
   }
 
+  /**
+   * Membership snapshot for rollout ordering and quorum health: this node plus
+   * its configured peers. A node that leads any group is marked leader and is
+   * therefore upgraded last; every other node is a follower and the host is the
+   * failure domain.
+   */
+  #upgradeMembers(): readonly ClusterMember[] {
+    const leaders = new Set<string>();
+    for (const status of this.groupStatuses()) {
+      if (status.leaderId !== null) leaders.add(status.leaderId);
+    }
+    return [
+      {
+        id: this.config.nodeId,
+        role: leaders.has(this.config.nodeId) ? 'leader' : 'follower',
+        zone: this.config.host,
+      },
+      ...this.config.peers.map((peer): ClusterMember => ({
+        id: peer.nodeId,
+        role: leaders.has(peer.nodeId) ? 'leader' : 'follower',
+        zone: peer.host,
+      })),
+    ];
+  }
+
+  /**
+   * Default quorum liveness: this node is local, and a peer counts as
+   * unreachable while any group partition record on this node names it. A host
+   * that can prove liveness more strongly supplies `upgrade.isAlive`.
+   */
+  #memberAlive(member: ClusterMember): boolean {
+    if (member.id === this.config.nodeId) return true;
+    for (const record of this.#partitions.values()) {
+      if (record.nodeId === member.id) return false;
+    }
+    return true;
+  }
+
   replicaSummary(): Record<string, unknown> {
     return {
       nodeId: this.config.nodeId,
@@ -1463,6 +1526,81 @@ export class ClusterNode {
     });
 
     if (this.#federation !== null) this.#registerFederationRoutes(this.#federation);
+    this.#registerUpgradeRoutes();
+  }
+
+  #upgradeOrThrow(): ClusterUpgradeSurface {
+    const upgrade = this.#upgrade;
+    if (upgrade === null) {
+      throw new NovaError(
+        'E_UPGRADE_UNAVAILABLE',
+        'rolling upgrade control requires upgrade probe ports on this node',
+      );
+    }
+    return upgrade;
+  }
+
+  #upgradeStatusOrNotFound(status: RollingUpgradeStatus | null, planId: string): RollingUpgradeStatus {
+    if (status === null) {
+      throw new NovaError('E_NOT_FOUND', `no upgrade plan named ${planId}`, { planId });
+    }
+    return status;
+  }
+
+  #registerUpgradeRoutes(): void {
+    this.#router.add('POST', '/control/upgrades', (_params, ctx) => {
+      const upgrade = this.#upgradeOrThrow();
+      try {
+        const started = upgrade.start(ctx.body);
+        return { status: 200, results: { upgrade: started }, applied: this.#maxApplied() };
+      } catch (error) {
+        throw translateUpgradeControlError(error);
+      }
+    });
+
+    this.#router.add('GET', '/control/upgrades/:planId', (params) => {
+      const upgrade = this.#upgradeOrThrow();
+      const planId = params.planId as string;
+      const status = upgrade.status(planId);
+      return {
+        status: 200,
+        results: { upgrade: this.#upgradeStatusOrNotFound(status, planId) },
+        applied: this.#maxApplied(),
+      };
+    });
+
+    this.#router.add('POST', '/control/upgrades/:planId/pause', async (params) => {
+      const upgrade = this.#upgradeOrThrow();
+      const planId = params.planId as string;
+      const status = await upgrade.pause(planId);
+      return {
+        status: 200,
+        results: { upgrade: this.#upgradeStatusOrNotFound(status, planId) },
+        applied: this.#maxApplied(),
+      };
+    });
+
+    this.#router.add('POST', '/control/upgrades/:planId/resume', async (params) => {
+      const upgrade = this.#upgradeOrThrow();
+      const planId = params.planId as string;
+      const status = await upgrade.resume(planId);
+      return {
+        status: 200,
+        results: { upgrade: this.#upgradeStatusOrNotFound(status, planId) },
+        applied: this.#maxApplied(),
+      };
+    });
+
+    this.#router.add('POST', '/control/upgrades/:planId/rollback', async (params) => {
+      const upgrade = this.#upgradeOrThrow();
+      const planId = params.planId as string;
+      const status = await upgrade.rollback(planId);
+      return {
+        status: 200,
+        results: { upgrade: this.#upgradeStatusOrNotFound(status, planId) },
+        applied: this.#maxApplied(),
+      };
+    });
   }
 
   #registerEngineRoutes(): void {

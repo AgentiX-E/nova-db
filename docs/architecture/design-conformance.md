@@ -6247,6 +6247,88 @@ document faces over committed ontology records, with an `ontology` startup block
   shared directory without a bus cannot reach other processes. RIF, the remaining D-O3 coverage
   packages, Workbench/AI endpoint ablations and the 3.2.0 rollout orchestrator stay as recorded above.
 
+## D-N6bb corrections (rolling upgrade orchestration and control endpoints)
+
+- **Gap.** D-N6aq recorded that the 3.2.0 rolling upgrade orchestrator, its control
+  endpoints and the `ClusterBatchPlanner`/`quorumHealthCheck` exports were not wired into
+  NovaDB: an operator could neither validate a rollout plan against cluster membership nor
+  pause, resume or roll back an upgrade through the node control surface, and the cluster
+  package did not depend on `@agentix-e/db-node` so the `rollingupgrade` subpath was
+  unreachable.
+- **Implementation.** `packages/cluster/package.json` adds `@agentix-e/db-node: "3.2.0"`
+  from the registry (pnpm offline install, no source linking). `packages/cluster/src/upgrade.ts`
+  exports `parseClusterUpgradePorts` (closed port schema; required `reportedVersion`;
+  optional `requestUpgrade`, `rollback`, `drainNode`, `forceStop`, `isAlive`, `sleep`,
+  callback tables `healthChecks`/`hooks` with empty and reserved `quorum` names refused,
+  and integer `minBakeMs` in `[0, 600000]`; frozen result),
+  `parseRollingUpgradePlanRequest` (closed plan schema with `PLAN_KEYS`, id pattern
+  `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`, 1..256 unique nodes from the live membership
+  snapshot, closed `batchStrategy` and `rollbackTrigger` sets, `batchSize` required for
+  `fixed_size` and capped at 100 for `percentage` or 1024 otherwise,
+  `batchFailureThreshold` in `(0, 1]`, canary `fraction` in `(0, 1]`, `bakeTimeMs` in
+  `[minBakeMs, 3600000]` with registered `requiredChecks` and `maxCanaryNodes` in
+  `[1, 256]`, `drain` defaults `{timeoutMs: 30000, waitForInflight: true,
+  connectionDrainMs: 5000}` overridden per field and joined with port callbacks,
+  `preScript`/`postScript` naming registered hooks, boolean `allowInfeasible`,
+  `healthCheckNames` defaulting to `["quorum"]`, and bounded `maxDurationMs`,
+  `upgradeTimeoutMs`, `upgradePollIntervalMs`; violations answer `400
+  E_VALIDATION_FAILED`), `translateUpgradeControlError` (upstream `UpgradeControlError` to
+  `NovaError('E_UPGRADE_IN_PROGRESS')`, everything else unchanged) and
+  `ClusterUpgradeSurface`, which constructs `RollingUpgradeOrchestrator` with
+  `ClusterBatchPlanner`, registers `quorumHealthCheck` as `quorum` plus host health
+  checks, and forwards `start`/`status`/`pause`/`resume`/`rollback` through
+  `RollingUpgradeController`. `packages/cluster/src/node.ts` adds optional
+  `ClusterNodeConfig.upgrade`, builds `ClusterMember` entries from the local node and
+  configured peers (role `leader` when the node leads any group so it upgrades last,
+  `zone` from host), defaults peer liveness to false while any partition record names the
+  peer with an optional `upgrade.isAlive` override, advertises `rolling-upgrade` only when
+  ports are configured, and registers five `/control/upgrades` routes. `packages/node/src/errors.ts`
+  adds `E_UPGRADE_UNAVAILABLE` (503) and `E_UPGRADE_IN_PROGRESS` (409) and declares the
+  `NovaError`/`ConfigError` fields with `declare` so V8 emits no overlapping
+  `<instance_members_initializer>` ranges that c8 12 mis-merges across concurrent test
+  processes (constructor assignment and own-property shape are unchanged).
+- **Semantics.** A plan is validated against the membership snapshot before any node is
+  touched; unknown nodes, duplicate nodes and unregistered hooks or health checks are
+  refused rather than filtered. The reserved `quorum` check fails when a voter majority is
+  unreachable or no leader is alive, so an operator cannot roll a cluster past its quorum;
+  injected partitions make the partitioned peer count as dead by default, while a host
+  liveness probe can supply stronger evidence. Only one plan runs per node: a concurrent
+  `POST /control/upgrades` becomes `409`, pause takes effect at batch boundaries, and
+  rollback restores completed batches in reverse order through the host `rollback` port.
+  Version success is never assumed: a node counts as upgraded only when
+  `reportedVersion` matches the target after `requestUpgrade`, and a failed verification
+  rolls back completed batches. Plans that are infeasible for the current voter count fail
+  before touching nodes unless `allowInfeasible` is set. Drain windows default to 30 s
+  timeout and 5 s connection drain; a missing `drainNode` port keeps the orchestrator's
+  wait-only path.
+- **Tests and evidence.** `packages/cluster/test/cluster-upgrade.test.ts` adds 9 real
+  tests against real three-node TCP/HTTP clusters and temporary directories (no mocks):
+  `upgrade ports and plan requests enforce their closed contracts` exercises the port and
+  plan matrices; `cluster node without upgrade ports refuses upgrade control and exposes
+  no capability` asserts `503 E_UPGRADE_UNAVAILABLE` on all five routes; `rolling upgrade
+  orders followers before the leader and verifies reported versions`; `concurrent plans
+  conflict and pause/resume take effect at batch boundaries`; `single-voter plans are
+  infeasible until allowInfeasible is set`; `quorum health gates on partitions by default
+  and honours a host liveness port`; `failed version verification rolls back completed
+  batches and manual rollback reverts a finished plan`; `canary, hooks and custom health
+  checks run through the control surface`; and `surface validates nodes against the live
+  membership snapshot`. `npm run verify` exits 0 with **1161** tests (1160 pass, one
+  `psql` skip, zero fail), all 147 source files at or above 95 percent in every dimension
+  (**119** at 100 percent; `packages/cluster/src/upgrade.ts` 100/100/100/100,
+  `packages/cluster/src/node.ts` 98.58/98.58/98.86/99.17, `packages/node/src/errors.ts`
+  100/100/100/100), lint clean across 337 modules and layout gate 11 packages with zero
+  deviations. `npm run verify:sparql` readback is unchanged: 68/68, 41/41, 327/327 (4 RIF
+  unsupported), 42/42, 21/21, 94/94, with `rdf` 3/3, `rdfs` 36/36, `d` 1/1, `owl-direct`
+  18/18 and `owl-rdf-based` 8/8.
+- **Honest remaining.** Upgrade control is per node (no cross-node plan broadcast or
+  cluster-wide leader for upgrades), plans and events live in memory only (no persistence
+  or audit trail across restarts), the host still owns process restart, drain semantics
+  and rollback mechanics through ports, the reserved `quorum` check models liveness from
+  the membership snapshot plus injected partitions unless a host probe overrides it, and
+  hooks are synchronous orchestrator callbacks without a script sandbox. The 3.2.0
+  extension upgrade orchestrator, RIF, the remaining D-O3 coverage packages,
+  Workbench/AI endpoint ablations and the npm release stay as recorded above.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

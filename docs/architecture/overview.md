@@ -1853,6 +1853,28 @@ fetches pull at most once per `pollIntervalMs`, global generations clear every c
 generations clear only matching endpoints, with `syncInvalidation()`, `invalidateCacheEverywhere()` and
 local `invalidateCache()` mirroring the SERVICE client. Bus errors still fail open.
 
+Rolling upgrade orchestration and control endpoints (D-N6bb). The cluster package now
+depends on the registry `@agentix-e/db-node@3.2.0` subpath `rollingupgrade` and wraps the
+upstream `RollingUpgradeOrchestrator` and `RollingUpgradeController` in
+`ClusterUpgradeSurface`: `ClusterBatchPlanner` orders batches from the live membership
+snapshot (learners first, followers spread by host zone, leaders last; a single voter can
+only be upgraded with `allowInfeasible`), and the reserved `quorum` health check requires
+a voter majority plus a live leader. Host side effects enter through the closed
+`ClusterNodeConfig.upgrade` ports (only `reportedVersion` is mandatory; optional
+`requestUpgrade`, `rollback`, `drainNode`, `forceStop`, `isAlive`, `sleep`, `healthChecks`,
+`hooks` and `minBakeMs`), and plans are validated against a closed request schema before
+the orchestrator is called: unknown keys, out-of-domain values, non-member or duplicate
+nodes, missing `batchSize` for `fixed_size`, unregistered health checks or hooks, and
+reserved health-check names answer `400 E_VALIDATION_FAILED`. The node advertises the
+`rolling-upgrade` capability only when ports are configured and offers `POST
+/control/upgrades`, `GET /control/upgrades/{planId}` and pause/resume/rollback routes; a
+node without ports answers `503 E_UPGRADE_UNAVAILABLE`, an unknown plan answers `404
+E_NOT_FOUND`, and a concurrent plan becomes `409 E_UPGRADE_IN_PROGRESS`. The default
+quorum liveness treats a peer named in any injected partition record as unreachable unless
+`upgrade.isAlive` overrides it. Rollout control is per node: plans are not broadcast to
+other nodes, and the host supplies process restart and rollback mechanics through the
+ports.
+
 Persistent shared SERVICE slice cache and adaptive pushdown (D-N6ag). `federation.cache.directory`
 persists every frozen SERVICE slice as a JSON file keyed by `sha256(endpoint + query)`: the write
 goes through a unique temp file with mode `0600` and an atomic rename inside a `0700` directory,

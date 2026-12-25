@@ -137,6 +137,8 @@ Errors use `application/problem+json`:
 | `E_FEDERATION_BUCKET_MISMATCH` | 409 | Peer digest bucket count does not match the local Merkle bucket count |
 | `E_FEDERATION_UNAVAILABLE` | 503 | Federation peer is unreachable or answered with a server failure; retryable |
 | `E_FEDERATION_BAD_RESPONSE` | 422 | Federation peer answered with malformed JSON or an unexpected reply shape |
+| `E_UPGRADE_UNAVAILABLE` | 503 | Rolling upgrade control called on a cluster node without `upgrade` ports; not retryable |
+| `E_UPGRADE_IN_PROGRESS` | 409 | Another rolling upgrade plan is still running on this node; retryable |
 | `FANOUT_SUM_REJECTED` | 422 | SPARQL `SUM` aggregate over rows joined from a cross-DC `SERVICE` fan-out slice; `context.function` is `SUM`, `context.federatedVariables` lists the remote variables and `context.boundary` carries the instant-federation note |
 | `E_ANALYTICS_UNAVAILABLE` | 503 | Externalized consistency detail; inspect `/jobs/{jobId}` |
 | `E_SUPERADMIN_REQUIRED` | 403 | Platform-only operation called by a non-Super-Admin principal |
@@ -2363,7 +2365,7 @@ A federation extension is attached by
 
 | Route | Behavior |
 |---|---|
-| `GET /capabilities` | Cluster profile capabilities: `cluster`, `multi-raft`, `read-index`, `lease-read`, `snapshots`, `fencing`, `idempotency`, `kv`, plus `mtls` when consensus TLS is configured, `mtls-crl` when that TLS carries a revocation list and `federation` when a federation block is configured |
+| `GET /capabilities` | Cluster profile capabilities: `cluster`, `multi-raft`, `read-index`, `lease-read`, `snapshots`, `fencing`, `idempotency`, `kv`, plus `mtls` when consensus TLS is configured, `mtls-crl` when that TLS carries a revocation list `federation` when a federation block is configured and `rolling-upgrade` when `upgrade` ports are configured |
 | `GET /cluster?include=...` | `groups`, `topology`, `liveness`, `federation`, `capacity` or `all`; `include=federation` echoes `{allow, timeoutMs, quotaPerMinute, remoteKnowsLocalWatermark: false}` from the `federation` block without ever echoing `authToken` |
 | `POST /cluster` | `READ_BARRIER` (`201`, optional `consistencyLevel`, `groupId`), `SHUTDOWN` (`204`), `CROSS_GROUP_TX` (`409 E_CROSS_GROUP_ATOMIC_DISABLED`) |
 | `POST /barriers` | Read barrier with optional `{consistencyLevel, groupId}`; returns `201` with `barrierId`, `readBarrier: "READ_INDEX"`, `consistencyLevel`, `lsn`, `epoch`, `mode` |
@@ -2374,6 +2376,11 @@ A federation extension is attached by
 | `POST /control/cluster/checkpoint` | Compact a group's applied prefix into a snapshot; body `{"groupId":"1"}` |
 | `POST /control/cluster/partitions` | Inject or clear a bidirectional partition: `{"groupId":"1","nodeIds":["node-2"],"on":true}` |
 | `DELETE /control/cluster/partitions/{partitionId}` | Remove one partition record (`{groupId}-{nodeId}`) |
+| `POST /control/upgrades` | Validate and start a rolling upgrade plan; returns `{upgrade}`; answers `400 E_VALIDATION_FAILED`, `409 E_UPGRADE_IN_PROGRESS` or `503 E_UPGRADE_UNAVAILABLE` |
+| `GET /control/upgrades/{planId}` | Live plan status, batches and events; `404 E_NOT_FOUND` for an unknown plan |
+| `POST /control/upgrades/{planId}/pause` | Pause at the next batch boundary; returns `{upgrade}` |
+| `POST /control/upgrades/{planId}/resume` | Resume a paused plan; returns `{upgrade}` |
+| `POST /control/upgrades/{planId}/rollback` | Request rollback of completed batches or revert a finished `manual_only` plan; returns `{upgrade}` |
 | `POST /kv/{groupId}` | Apply `SET`, `DELETE` or `CAS` (`expected` string or `null`, `value`); optional `fencingToken` `<term>:<index>`; `Idempotency-Key` header replays the first result (`duplicate: true`) |
 | `GET /kv/{groupId}/{key}` | Read with `consistency=lease\|readindex\|auto` (default `auto`); returns `key`, `value`, `proof` and `checks.readBarrier: "READ_INDEX"` |
 | `GET /kv/{groupId}` | Local applied KV dump with role, term, applied/commit indexes, digest and KV map |
@@ -2402,6 +2409,38 @@ replace the single-node table/job/tenancy data plane. When a federation extensio
 attached, the node adds the federation capability and control routes described in section
 9.2, and a node configured with `federation.acceptLocalWrites: false` refuses local writes
 with `409 E_FEDERATION_READ_ONLY`.
+
+Rolling upgrade control (D-N6bb) is optional and configured through
+`ClusterNodeConfig.upgrade` (`upgrade` in the library API): `reportedVersion` is the only
+required port, alongside optional `requestUpgrade`, `rollback`, `drainNode`, `forceStop`,
+`isAlive`, `sleep`, `healthChecks`, `hooks` and integer `minBakeMs` in `[0, 600000]`.
+Host callbacks are functions (the two tables map names to functions; names must be
+non-empty and `quorum` is reserved), the object is frozen after validation, and a node
+without `upgrade` omits the `rolling-upgrade` capability and answers `503
+E_UPGRADE_UNAVAILABLE` on all five `/control/upgrades` routes. Membership for rollout
+ordering is this node plus configured peers: a node that leads any group is upgraded last
+and every other node is a follower, with `zone` set to the host. The reserved `quorum`
+health check requires a voter majority and a live leader; by default a peer named in any
+injected partition record counts as unreachable, and `upgrade.isAlive` can override
+liveness. `POST /control/upgrades` accepts a closed plan body: `id` and optional `name`,
+`targetVersion`, 1..256 unique `nodes` that must be current members, `batchStrategy`
+(`fixed_size`/`percentage`/`one_by_one`/`all_at_once`; `batchSize` is required for
+`fixed_size` and capped at 100 for `percentage`, 1024 otherwise), `rollbackTrigger`
+(`on_first_failure`/`on_batch_threshold`/`on_canary_failure`/`on_degradation`/`manual_only`),
+optional `batchFailureThreshold` in `(0, 1]`, optional `canary` (`fraction` in `(0, 1]`,
+`bakeTimeMs` in `[minBakeMs, 3600000]` with registered `requiredChecks`, optional
+`maxCanaryNodes` in `[1, 256]`), optional `drain` over `{timeoutMs, waitForInflight,
+connectionDrainMs}` defaulting to `{30000, true, 5000}`, optional `preScript`/`postScript`
+naming registered hooks, optional `allowInfeasible`, optional `healthCheckNames`
+defaulting to `["quorum"]`, and optional `maxDurationMs`, `upgradeTimeoutMs`,
+`upgradePollIntervalMs` within their bounds. Unknown fields, out-of-domain values,
+non-member or duplicate nodes and unregistered hooks or health checks answer `400
+E_VALIDATION_FAILED`. Only one plan runs per node: a concurrent start answers `409
+E_UPGRADE_IN_PROGRESS`; unknown plan ids answer `404 E_NOT_FOUND`. A node is considered
+upgraded only after `reportedVersion` reports `targetVersion`; failed verification rolls
+back completed batches, and a `manual_only` plan can be reverted after completion. Rollout
+control is per node (plans are not broadcast), plan state is in memory only, and the host
+supplies restart, drain and rollback mechanics through the ports.
 
 Consensus transport mutual TLS is configured through `ClusterNodeConfig.tls:
 {cert, key, ca, crl?}` (inline PEM strings) or the `novadb-cluster` / `novadb-federation`

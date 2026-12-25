@@ -106,3 +106,13 @@ export {
   type RaftFrameHandler,
   type RaftNodeIdentity,
 } from './raft-transport.ts';
+
+export {
+  ClusterUpgradeSurface,
+  parseClusterUpgradePorts,
+  parseRollingUpgradePlanRequest,
+  translateUpgradeControlError,
+  type ClusterUpgradePorts,
+  type ClusterUpgradeSurfaceOptions,
+  type RollingUpgradePlanContext,
+} from './upgrade.ts';

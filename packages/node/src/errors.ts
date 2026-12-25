@@ -226,6 +226,8 @@ export type NovaErrorCode =
   | 'E_GROUNDING_MODEL_EXISTS'
   | 'E_INTERRUPT_UNKNOWN'
   | 'E_ONTOLOGY_JOB_CONTENTION'
+  | 'E_UPGRADE_UNAVAILABLE'
+  | 'E_UPGRADE_IN_PROGRESS'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -576,6 +578,8 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
     title: 'Ontology job allocation contended',
     retryable: true,
   },
+  E_UPGRADE_UNAVAILABLE: { status: 503, title: 'Rolling upgrade control requires upgrade probe ports on this node', retryable: false },
+  E_UPGRADE_IN_PROGRESS: { status: 409, title: 'Another rolling upgrade plan is still running on this node', retryable: true },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };
 
@@ -585,12 +589,12 @@ export function isNovaErrorCode(value: string): value is NovaErrorCode {
 }
 
 export class NovaError extends Error {
-  readonly code: NovaErrorCode;
-  readonly status: number;
-  readonly title: string;
-  readonly retryable: boolean;
-  readonly detail: string | undefined;
-  readonly context: Readonly<Record<string, unknown>> | undefined;
+  declare readonly code: NovaErrorCode;
+  declare readonly status: number;
+  declare readonly title: string;
+  declare readonly retryable: boolean;
+  declare readonly detail: string | undefined;
+  declare readonly context: Readonly<Record<string, unknown>> | undefined;
 
   constructor(
     code: NovaErrorCode,
@@ -648,7 +652,7 @@ export class NovaError extends Error {
 
 /** Configuration errors are raised before any socket or WAL is opened. */
 export class ConfigError extends Error {
-  readonly path: string;
+  declare readonly path: string;
 
   constructor(path: string, message: string) {
     super(`${path}: ${message}`);
