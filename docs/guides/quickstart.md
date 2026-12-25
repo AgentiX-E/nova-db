@@ -432,7 +432,10 @@ quota exhaustion answers `429 SERVICE_QUOTA_EXCEEDED` with `Retry-After`. Variab
 endpoints (`SERVICE ?var`) answer `422 E_SEMANTIC_UNSUPPORTED`. On the update channel, constant
 `SERVICE [SILENT] <IRI>` clauses inside a modify `WHERE` group are fetched before evaluation without
 pushdown seeds, share one request for identical endpoint and query text, keep atomic rollback on hard
-failures and refuse `SERVICE ?var` by name.
+failures and refuse `SERVICE ?var` by name. Update `WHERE` groups accept an `entailment` selector
+(`none`/`rdfs`/`rl` materialize closure before matching; `owl-direct`/`owl-rdf-based` answer
+`422 E_SEMANTIC_UNSUPPORTED`), passed as a URL parameter on `application/sparql-update` bodies or as a
+form field on form `update=` requests and echoed in `x-nova-entailment`.
 
 Assessment queries take `ruleSetId`, optional `shapeId` and `closureEpoch`, a `profile` of
 `rdfs`, `owl2rl` or `owl2el` (default `owl2el`) and optional N-Triples `text`, and return

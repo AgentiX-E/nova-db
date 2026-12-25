@@ -1721,6 +1721,20 @@ group runs. Slices fetched for identical endpoint and query text are shared with
 SILENT` failures evaluate as the identity join, and non-`SILENT` failures abort the update with the
 underlying named error and no commit. The update response remains `204` with the atomic commit LSN.
 
+SPARQL Update entailment selection (D-N6ak). Modify operations evaluate their `WHERE` group
+against the dataset closed under the selected entailment regime: `rdfs` and `rl` materialize the
+RDFS / OWL 2 RL closure per graph with the same `evaluateAssessment` saturation used by query
+entailment, covering the default graph, every named graph, `WITH`, protocol `USING`/`USING NAMED`
+and prefetched remote `USING` graphs, while `none` matches explicit triples only. `owl-direct` and
+`owl-rdf-based` are refused with `E_SEMANTIC_UNSUPPORTED` and `context.feature:
+"update-entailment-owl"` because the completion-graph evaluator accepts only the flat SPARQL-DL
+query fragment. The regime is selected on the update channel with the `entailment` URL parameter
+on `application/sparql-update` bodies or the `entailment` form field on form `update=` requests;
+duplicates, unknown values and mixing URL entailment with a form body are `400
+E_VALIDATION_FAILED`. The update response keeps `204` with `x-nova-applied` and echoes the
+selected regime in `x-nova-entailment`; every failure aborts before the commit and leaves the LSN
+unchanged.
+
 Endpoint-scoped federation quota, cache invalidation and maintenance locking (D-N6ah).
 `federation.endpointQuotas` maps allowlisted normalized endpoints to per-minute limits. Each
 outbound request must fit both the shared global `federation.quotaPerMinute` window and its

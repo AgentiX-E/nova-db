@@ -18,6 +18,7 @@ import {
   type RdfTerm,
   type RdfTriple,
 } from '../semantics/ontology.ts';
+import { evaluateAssessment } from '../reasoning/reasoning.ts';
 
 /** Full-closure SPARQL algebra operator list echoed by every query response. */
 export const SPARQL_ALGEBRA_COVERAGE: readonly string[] = [
@@ -4844,6 +4845,14 @@ export interface SparqlUpdateOptions {
    * dataset before a later WHERE group is evaluated.
    */
   readonly remote?: ReadonlyMap<string, SparqlRemoteSlice>;
+  /**
+   * Entailment regime applied to the dataset observed by every WHERE group.
+   * `rdfs` and `rl` materialize the corresponding closure before matching;
+   * `none` (default) matches explicit triples only. `owl-direct` and
+   * `owl-rdf-based` are refused because the completion-graph evaluator accepts
+   * only the flat SPARQL-DL query fragment.
+   */
+  readonly entailment?: QueryEntailmentRegime;
 }
 
 /** Resulting dataset and operator summary of one SPARQL Update request. */
@@ -5135,13 +5144,33 @@ function evaluateUpdateGroup(
   usingGraphs: ReadonlyMap<string, readonly RdfTriple[]> | undefined,
   baseIri: string | null,
   remote: ReadonlyMap<string, SparqlRemoteSlice> | undefined,
+  entailment: QueryEntailmentRegime,
 ): Binding[] {
+  const close =
+    entailment === 'rdfs' || entailment === 'rl'
+      ? (triples: readonly RdfTriple[]): readonly RdfTriple[] =>
+          evaluateAssessment({
+            ruleSetId: 'query',
+            triples,
+            assertions: [],
+            profile: entailment === 'rdfs' ? 'rdfs' : 'owl2rl',
+          }).closure
+      : (triples: readonly RdfTriple[]): readonly RdfTriple[] => triples;
+  const effectiveDefault = close(defaultGraph);
+  const effectiveNamed = new Map<string, readonly RdfTriple[]>();
+  for (const [iri, triples] of namedGraphs) effectiveNamed.set(iri, close(triples));
+  const effectiveUsing =
+    usingGraphs === undefined
+      ? undefined
+      : new Map<string, readonly RdfTriple[]>(
+          [...usingGraphs].map(([iri, triples]) => [iri, close(triples)]),
+        );
   let graph: GraphIndex;
   let named: Map<string, GraphIndex>;
   if (protocolUsing !== undefined) {
     const defaults: RdfTriple[] = [];
     for (const iri of protocolUsing.defaultGraphUris) {
-      const found = namedGraphs.get(iri);
+      const found = effectiveNamed.get(iri);
       if (found === undefined) {
         throw new NovaError('E_NOT_FOUND', `named graph ${iri} is not present`, { graph: iri });
       }
@@ -5150,7 +5179,7 @@ function evaluateUpdateGroup(
     graph = buildGraph(defaults);
     named = new Map();
     for (const iri of protocolUsing.namedGraphUris) {
-      const found = namedGraphs.get(iri);
+      const found = effectiveNamed.get(iri);
       if (found === undefined) {
         throw new NovaError('E_NOT_FOUND', `named graph ${iri} is not present`, { graph: iri });
       }
@@ -5158,16 +5187,16 @@ function evaluateUpdateGroup(
     }
   } else if (clauses.length > 0) {
     const provided =
-      usingGraphs === undefined || usingGraphs.size === 0
-        ? namedGraphs
-        : new Map<string, readonly RdfTriple[]>([...usingGraphs, ...namedGraphs]);
-    const resolved = resolveDataset(clauses, defaultGraph, provided);
+      effectiveUsing === undefined || effectiveUsing.size === 0
+        ? effectiveNamed
+        : new Map<string, readonly RdfTriple[]>([...effectiveUsing, ...effectiveNamed]);
+    const resolved = resolveDataset(clauses, effectiveDefault, provided);
     graph = resolved.defaultGraph;
     named = resolved.namedGraphs;
   } else {
-    graph = buildGraph(withIri === null ? defaultGraph : (namedGraphs.get(withIri) ?? []));
+    graph = buildGraph(withIri === null ? effectiveDefault : (effectiveNamed.get(withIri) ?? []));
     named = new Map();
-    for (const [iri, triples] of namedGraphs) named.set(iri, buildGraph(triples));
+    for (const [iri, triples] of effectiveNamed) named.set(iri, buildGraph(triples));
   }
   const ctx: EvalContext = {
     graph,
@@ -5284,6 +5313,21 @@ export function applySparqlUpdate(
   dataset: SparqlUpdateDataset,
   options: SparqlUpdateOptions = {},
 ): SparqlUpdateResult {
+  const entailment = options.entailment ?? 'none';
+  if (!(SPARQL_ENTAILMENT_REGIMES as readonly string[]).includes(entailment)) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `entailment must be one of ${SPARQL_ENTAILMENT_REGIMES.join(', ')}`,
+      { parameter: 'entailment' },
+    );
+  }
+  if (entailment === 'owl-direct' || entailment === 'owl-rdf-based') {
+    throw new NovaError(
+      'E_SEMANTIC_UNSUPPORTED',
+      `update WHERE entailment regime ${entailment} is not supported`,
+      { feature: 'update-entailment-owl', regime: entailment },
+    );
+  }
   const { state, operations } = parseUpdateProgram(text);
 
   let defaultGraph = normalizeTriples(dataset.defaultGraph);
@@ -5389,6 +5433,7 @@ export function applySparqlUpdate(
           options.usingGraphs,
           state.baseIri,
           options.remote,
+          entailment,
         );
         const deletions: { graph: string | null; triples: RdfTriple[] }[] = [];
         const insertions: { graph: string | null; triples: RdfTriple[] }[] = [];

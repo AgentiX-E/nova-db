@@ -1680,6 +1680,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           ...(resolvedUpdate.using === null ? {} : { using: resolvedUpdate.using }),
           ...(remoteUsing.usingGraphs === undefined ? {} : { usingGraphs: remoteUsing.usingGraphs }),
           ...(remoteServices === undefined ? {} : { remote: remoteServices }),
+          ...(resolvedUpdate.entailment === undefined
+            ? {}
+            : { entailment: resolvedUpdate.entailment }),
           load: sparqlGraphLoader,
         },
         idemContext(ctx),
@@ -1688,7 +1691,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         status: 204,
         applied: outcome.applied,
         duplicate: outcome.duplicate,
-        headers: { [SPARQL_PROTOCOL_ROUTE_HEADER]: SPARQL_PROTOCOL_ROUTE },
+        headers: {
+          [SPARQL_PROTOCOL_ROUTE_HEADER]: SPARQL_PROTOCOL_ROUTE,
+          ...(resolvedUpdate.entailment === undefined
+            ? {}
+            : { 'x-nova-entailment': resolvedUpdate.entailment }),
+        },
       };
     }
     const resolved = resolveSparqlQueryRequest(protocolRequest);

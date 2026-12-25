@@ -5357,6 +5357,50 @@ document faces over committed ontology records, with an `ontology` startup block
   service slices are not seed-pushed down; update-time OWL entailment, remote N-Quads/TriG dataset media,
   `owl-rdf-based` rule set, classification cache, RIF and the other recorded gaps stay unchanged.
 
+## D-N6ak corrections (SPARQL Update entailment selection)
+
+- **Gap.** SPARQL Update `WHERE` groups always matched explicit triples; there was no update-side
+  entailment selector even though the query faces already accepted `rdfs`, `rl`, `owl-direct` and
+  `owl-rdf-based`. Update-time entailment was recorded as honest remaining in D-N6ae, D-N6af and
+  D-N6aj.
+- **Implementation.** `packages/node/src/ontology/algebra/sparql.ts` adds
+  `SparqlUpdateOptions.entailment`, validates the regime (`400 E_VALIDATION_FAILED` for unknown
+  values), refuses `owl-direct` and `owl-rdf-based` with `E_SEMANTIC_UNSUPPORTED` and
+  `context.feature: "update-entailment-owl"`, and closes the dataset observed by every modify
+  `WHERE` group under `rdfs` or `rl` with the shared `evaluateAssessment` saturation: the default
+  graph, every named graph, `WITH`, protocol `USING`/`USING NAMED` and prefetched remote `USING`
+  graphs are closed before matching while explicit stored triples stay untouched.
+  `packages/node/src/http/sparql-protocol.ts` adds `ResolvedSparqlUpdate.entailment` and accepts
+  `entailment` as a URL parameter on `application/sparql-update` bodies and as a form field on form
+  `update=` requests, rejecting duplicates, unknown values and URL entailment mixed with a form
+  body with `400 E_VALIDATION_FAILED`. `packages/node/src/store/engine.ts` adds
+  `OntologyUpdateOptions.entailment`; `packages/node/src/http/server.ts` forwards it to the atomic
+  update and echoes `x-nova-entailment` on success.
+- **Correctness.** Closure is computed per graph on the working dataset at each modify operation, so
+  earlier `INSERT`/`DELETE` operations of the same program are visible to later closure and the
+  committed dataset is never polluted with entailed triples. Remote `USING` graphs are closed in
+  memory only. OWL completion-graph regimes are refused because the tableau evaluator accepts only
+  the flat SPARQL-DL query fragment, and any refusal or runtime failure aborts before the commit so
+  data and LSN stay unchanged.
+- **Tests and gate evidence.** `packages/node/test/update-entailment.test.ts` (3 tests) covers
+  protocol resolution and conflict/duplicate/type matrices, direct RDFS and RL closure over default,
+  `WITH`, protocol-`USING` and remote-`USING` datasets with OWL/invalid refusals, and a real HTTP
+  update flow checking `x-nova-entailment`, `none` vs `rdfs`, form `rl`, OWL `422` rollback with
+  unchanged LSN and `400` validation. `packages/node/test/entailment-http.test.ts` updates its
+  former refusal expectation to the accepted `204`. Local `pnpm run verify` exits 0 with 1078 tests
+  (1077 pass, one `psql` skip, zero fail), all 145 source files at or above 95 percent in all four
+  dimensions (115 at 100 percent; `ontology/algebra/sparql.ts` 98.87/97.28/100/98.87,
+  `http/sparql-protocol.ts` 100/100/100/99.21, `store/engine.ts` 99.94/98.85/100/99.94,
+  `http/server.ts` 99.57/98.41/100/99.57), lint clean across 325 modules and layout gate 11 packages
+  with zero deviations. `pnpm run verify:sparql` is unchanged (68/68 positive syntax, 41/41 negative
+  syntax, 327/327 query evaluation with 4 named unsupported RIF, 42/42 positive update syntax, 21/21
+  negative update syntax, 94/94 update evaluation; regimes 36/36 `RDFS`, 3/3 `RDF`, 1/1 `D`, 26/26
+  `OWL-Direct`).
+- **Honest remaining.** Update-time OWL entailment (`owl-direct`/`owl-rdf-based`) remains refused;
+  update-time `SERVICE ?var` remains refused; update `FROM`/`FROM NAMED` dereferencing, remote
+  N-Quads/TriG dataset media, an independent `owl-rdf-based` rule set, classification cache and RIF
+  stay unchanged.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

@@ -442,8 +442,8 @@ test('entailment validation, SERVICE and dataset refusals use named errors', asy
       contentType: 'application/sparql-update',
       body: 'INSERT DATA { <urn:a> <urn:b> <urn:c> . }',
     });
-    const updateProblem = assertProblem(updateParam, 400, 'E_VALIDATION_FAILED');
-    assert.match(String(updateProblem['detail']), /entailment is not supported here/);
+    assert.equal(updateParam.status, 204, updateParam.text);
+    assert.equal(updateParam.headers.get('x-nova-entailment'), 'rdfs');
   } finally {
     await ts.close();
   }

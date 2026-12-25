@@ -164,6 +164,8 @@ export interface OntologyUpdateOptions {
   readonly usingGraphs?: SparqlUpdateOptions['usingGraphs'];
   /** Pre-fetched SERVICE slices keyed by SERVICE request key. */
   readonly remote?: SparqlUpdateOptions['remote'];
+  /** Entailment regime applied to every WHERE group of the update program. */
+  readonly entailment?: SparqlUpdateOptions['entailment'];
 }
 
 const TRIPLE_KEY_SEPARATOR = '\u0000';
@@ -1610,6 +1612,7 @@ export class Engine {
         ...(options.using === undefined ? {} : { using: options.using }),
         ...(options.usingGraphs === undefined ? {} : { usingGraphs: options.usingGraphs }),
         ...(options.remote === undefined ? {} : { remote: options.remote }),
+        ...(options.entailment === undefined ? {} : { entailment: options.entailment }),
         ...(loaded === undefined ? {} : { loaded }),
       },
     );
