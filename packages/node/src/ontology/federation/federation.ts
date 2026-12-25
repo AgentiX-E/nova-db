@@ -17,10 +17,46 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Sliding window used by the outbound SERVICE quota. */
+/** Sliding window used by the outbound federation quota. */
 export const SERVICE_QUOTA_WINDOW_MS = 60_000;
 /** Header echoed to remote SPARQL endpoints to identify the caller. */
 export const SERVICE_FEDERATION_HEADER = 'x-novadb-federation';
+
+/**
+ * Shared outbound federation state: one sliding-window request quota and one
+ * monotonic fetch sequence shared by every client bound to the same state.
+ */
+export class FederationOutboundState {
+  readonly #limit: number;
+  #timestamps: number[] = [];
+  #fetchLsn = 0;
+
+  constructor(quotaPerMinute: number) {
+    this.#limit = quotaPerMinute;
+  }
+
+  /**
+   * Consume one outbound request slot at `now`. Returns null when a slot is
+   * available, otherwise the retry-after seconds until the oldest slot expires.
+   */
+  reserve(now: number): number | null {
+    this.#timestamps = this.#timestamps.filter(
+      (timestamp) => timestamp > now - SERVICE_QUOTA_WINDOW_MS,
+    );
+    if (this.#timestamps.length >= this.#limit) {
+      const oldest = this.#timestamps[0]!;
+      return Math.max(1, Math.ceil((oldest + SERVICE_QUOTA_WINDOW_MS - now) / 1000));
+    }
+    this.#timestamps.push(now);
+    return null;
+  }
+
+  /** Next monotonic fetch sequence number for an anchored remote read. */
+  nextFetchLsn(): number {
+    this.#fetchLsn += 1;
+    return this.#fetchLsn;
+  }
+}
 
 interface ServiceHttpResponse {
   readonly status: number;
@@ -38,7 +74,7 @@ export interface ServiceFederationCacheStats {
   readonly fetches: number;
   /** Cached slices evicted because the cache exceeded `cache.maxEntries`. */
   readonly evictions: number;
-  /** Current number of cached slices. */
+  /** Current number of cached entries. */
   readonly entries: number;
 }
 
@@ -178,15 +214,18 @@ function sliceFailure(
  */
 export class ServiceFederationClient {
   readonly #config: ServiceFederationConfig;
-  #timestamps: number[] = [];
-  #fetchLsn = 0;
+  readonly #state: FederationOutboundState;
   readonly #cache = new Map<string, CachedServiceSlice>();
   #stats = { ttlHits: 0, revalidations: 0, fetches: 0, evictions: 0 };
   /** Pushdown limits applied to SERVICE seed chunking for this configuration. */
   readonly pushdownLimits: SparqlServicePushdownLimits;
 
-  constructor(config: ServiceFederationConfig) {
+  constructor(
+    config: ServiceFederationConfig,
+    state = new FederationOutboundState(config.quotaPerMinute),
+  ) {
     this.#config = config;
+    this.#state = state;
     this.pushdownLimits = config.pushdown;
   }
 
@@ -260,22 +299,14 @@ export class ServiceFederationClient {
       this.#touch(cacheKey, cached);
       return cached.slice;
     }
-    this.#timestamps = this.#timestamps.filter(
-      (timestamp) => timestamp > now - SERVICE_QUOTA_WINDOW_MS,
-    );
-    if (this.#timestamps.length >= this.#config.quotaPerMinute) {
-      const oldest = this.#timestamps[0]!;
-      const retryAfterSeconds = Math.max(
-        1,
-        Math.ceil((oldest + SERVICE_QUOTA_WINDOW_MS - now) / 1000),
-      );
+    const retryAfterSeconds = this.#state.reserve(now);
+    if (retryAfterSeconds !== null) {
       return sliceFailure(
         'SERVICE_QUOTA_EXCEEDED',
         `service quota of ${this.#config.quotaPerMinute} requests per minute is exhausted`,
         { quotaPerMinute: this.#config.quotaPerMinute, retryAfterSeconds },
       );
     }
-    this.#timestamps.push(now);
     this.#stats.fetches += 1;
     const ifNoneMatch = cached === undefined ? null : cached.etag;
     const controller = new AbortController();
@@ -303,8 +334,7 @@ export class ServiceFederationClient {
             { reason: 'etag-mismatch' },
           );
         }
-        this.#fetchLsn += 1;
-        const fetchLsn = this.#fetchLsn;
+        const fetchLsn = this.#state.nextFetchLsn();
         const bodyDigest = cached.slice.anchor.bodyDigest;
         const slice: Extract<SparqlRemoteSlice, { readonly ok: true }> = {
           ok: true,
@@ -373,8 +403,7 @@ export class ServiceFederationClient {
         );
       }
       const bodyDigest = `sha256:${sha256Hex(response.body)}`;
-      this.#fetchLsn += 1;
-      const fetchLsn = this.#fetchLsn;
+      const fetchLsn = this.#state.nextFetchLsn();
       const fetchSnapshotDigest = `sha256:${sha256Hex(
         JSON.stringify({ iri: endpointKey, etag: response.etag, bodyDigest, fetchLsn, localWatermark }),
       )}`;

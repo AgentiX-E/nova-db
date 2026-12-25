@@ -6,6 +6,7 @@ export * from './algebra/sparql.ts';
 export * from './algebra/sparql-results.ts';
 export * from './shacl/shacl.ts';
 export * from './federation/federation.ts';
+export * from './federation/remote-graph.ts';
 export * from './register.ts';
 export * from './support/rdf-index.ts';
 export * from './grounding/index.ts';

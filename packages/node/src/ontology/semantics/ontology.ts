@@ -415,6 +415,23 @@ export function normalizeTriples(triples: readonly RdfTriple[]): RdfTriple[] {
   return out;
 }
 
+/**
+ * Standardize the blank nodes of one RDF graph apart from other graphs by
+ * prefixing every blank-node label. Term identity within the graph is kept:
+ * triples that share one blank node map to the same prefixed label.
+ */
+export function relabelBlankNodes(triples: readonly RdfTriple[], prefix: string): RdfTriple[] {
+  const relabelSubject = (subject: RdfSubject): RdfSubject =>
+    subject.kind === 'bnode' ? { kind: 'bnode', label: `${prefix}${subject.label}` } : subject;
+  const relabelObject = (object: RdfTerm): RdfTerm =>
+    object.kind === 'bnode' ? { kind: 'bnode', label: `${prefix}${object.label}` } : object;
+  return triples.map((triple) => ({
+    subject: relabelSubject(triple.subject),
+    predicate: triple.predicate,
+    object: relabelObject(triple.object),
+  }));
+}
+
 /** Content digest over the canonical triple serialization. */
 export function ontologyDigest(triples: readonly RdfTriple[]): string {
   return `sha256:${chainDigest(canonicalJson(normalizeTriples(triples).map((triple) => serializeTriple(triple))))}`;

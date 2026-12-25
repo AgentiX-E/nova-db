@@ -301,9 +301,17 @@ interface ValuesElement {
   readonly rows: readonly (readonly (RdfTerm | null)[])[];
 }
 
-interface DatasetClause {
+/** Dataset clause of a SPARQL query: one FROM or FROM NAMED reference. */
+export interface DatasetClause {
   readonly named: boolean;
   readonly iri: string;
+}
+
+/** Parse a SPARQL query and return its FROM / FROM NAMED clauses in source order. */
+export function collectSparqlDatasetClauses(text: string): readonly DatasetClause[] {
+  const parsed = parseQuery(text).parsed;
+  if (parsed.kind === 'ask') return parsed.dataset;
+  return parsed.query.dataset;
 }
 
 interface TemplateTriple {

@@ -1,0 +1,396 @@
+import { createHash } from 'node:crypto';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import type {
+  QueryAnchor,
+  QueryWatermark,
+  ServiceFederationConfig,
+} from '@agentix-e/novadb-specs';
+import { NovaError } from '../../errors.ts';
+import type { RdfTriple } from '../semantics/ontology.ts';
+import { parseNTriples } from '../semantics/ontology.ts';
+import { parseTurtle } from '../semantics/turtle.ts';
+import { parseRdfXml } from '../semantics/rdfxml.ts';
+import {
+  RDF_NTRIPLES_MEDIA_TYPE,
+  RDF_TURTLE_MEDIA_TYPE,
+  RDF_XML_MEDIA_TYPE,
+} from '../algebra/sparql-results.ts';
+import {
+  FederationOutboundState,
+  normalizeServiceEndpoint,
+  type ServiceFederationCacheStats,
+} from './federation.ts';
+
+/** Maximum number of HTTP redirects followed while dereferencing one graph IRI. */
+export const REMOTE_GRAPH_MAX_REDIRECTS = 5;
+/** RDF media types accepted when dereferencing FROM / FROM NAMED graph IRIs. */
+export const REMOTE_GRAPH_MEDIA_TYPES: readonly string[] = [
+  RDF_NTRIPLES_MEDIA_TYPE,
+  RDF_TURTLE_MEDIA_TYPE,
+  RDF_XML_MEDIA_TYPE,
+];
+/** Accept header sent to remote graph resources. */
+export const REMOTE_GRAPH_ACCEPT_HEADER = `${RDF_NTRIPLES_MEDIA_TYPE}, ${RDF_TURTLE_MEDIA_TYPE};q=0.9, ${RDF_XML_MEDIA_TYPE};q=0.8`;
+const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
+
+interface CachedGraphDocument {
+  readonly triples: readonly RdfTriple[];
+  readonly etag: string | null;
+  readonly lastModified: string | null;
+  readonly bodyDigest: string;
+  readonly anchor: QueryAnchor;
+  readonly storedAt: number;
+}
+
+/** Remote RDF graph document dereferenced for FROM / FROM NAMED plus its fetch anchor. */
+export interface RemoteGraphDocument {
+  readonly triples: readonly RdfTriple[];
+  readonly anchor: QueryAnchor;
+}
+
+interface GraphHttpResponse {
+  readonly status: number;
+  readonly contentType: string | undefined;
+  readonly location: string | null;
+  readonly etag: string | null;
+  readonly lastModified: string | null;
+  readonly contentLocation: string | null;
+  readonly body: string;
+}
+
+function sha256Hex(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function headerValue(raw: string | undefined): string | null {
+  return raw === undefined || raw.length === 0 ? null : raw;
+}
+
+function graphMediaType(contentType: string | undefined): string {
+  if (contentType === undefined) return RDF_TURTLE_MEDIA_TYPE;
+  const mediaType = contentType.split(';')[0]!.trim().toLowerCase();
+  return mediaType.length === 0 ? RDF_TURTLE_MEDIA_TYPE : mediaType;
+}
+
+function resolveHttpUrl(value: string, base: URL): URL | null {
+  try {
+    return new URL(value, base);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Issue one conditional GET for a remote RDF graph document. Only the
+ * documented headers are sent; validators come from the caller's cache entry.
+ */
+function getGraphDocument(
+  url: URL,
+  authToken: string | null,
+  signal: AbortSignal,
+  etag: string | null,
+  lastModified: string | null,
+): Promise<GraphHttpResponse> {
+  const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
+  const headers: Record<string, string> = { accept: REMOTE_GRAPH_ACCEPT_HEADER };
+  if (authToken !== null) headers.authorization = `Bearer ${authToken}`;
+  if (etag !== null) headers['if-none-match'] = etag;
+  else if (lastModified !== null) headers['if-modified-since'] = lastModified;
+  return new Promise((resolve, reject) => {
+    const request = send(url, { method: 'GET', headers, signal }, (response) => {
+      const chunks: Buffer[] = [];
+      response.on('data', (chunk: Buffer) => chunks.push(chunk));
+      response.on('error', reject);
+      response.on('end', () => {
+        resolve({
+          status: Number(response.statusCode),
+          contentType: response.headers['content-type'],
+          location: headerValue(response.headers.location),
+          etag: headerValue(response.headers.etag),
+          lastModified: headerValue(response.headers['last-modified']),
+          contentLocation: headerValue(response.headers['content-location']),
+          body: Buffer.concat(chunks).toString('utf8'),
+        });
+      });
+    });
+    request.on('error', reject);
+    request.end();
+  });
+}
+
+/**
+ * Outbound dereferencer for remote RDF graphs referenced by FROM / FROM NAMED.
+ * Enforces the federation allowlist before any network I/O and on every
+ * redirect hop, shares the outbound quota and fetch sequence with the SERVICE
+ * client when given the same state, and caches documents with ETag or
+ * Last-Modified validators under `federation.cache`.
+ */
+export class RemoteGraphClient {
+  readonly #config: ServiceFederationConfig;
+  readonly #state: FederationOutboundState;
+  readonly #graphCache = new Map<string, CachedGraphDocument>();
+  #stats = { ttlHits: 0, revalidations: 0, fetches: 0, evictions: 0 };
+
+  constructor(
+    config: ServiceFederationConfig,
+    state = new FederationOutboundState(config.quotaPerMinute),
+  ) {
+    this.#config = config;
+    this.#state = state;
+  }
+
+  /** Snapshot of the remote graph cache counters and current entry count. */
+  cacheStats(): ServiceFederationCacheStats {
+    return { ...this.#stats, entries: this.#graphCache.size };
+  }
+
+  /** Whether an IRI passes the federation allowlist before any network I/O. */
+  isEndpointAllowed(iri: string): boolean {
+    const endpointKey = normalizeServiceEndpoint(iri);
+    return endpointKey !== null && this.#config.allow.includes(endpointKey);
+  }
+
+  /**
+   * Dereference one remote RDF graph referenced by FROM / FROM NAMED. The IRI
+   * must pass the federation allowlist before any network I/O, every redirect
+   * hop must pass the same allowlist, and responses are cached with ETag or
+   * Last-Modified validators under `federation.cache`.
+   */
+  async fetchRemoteGraph(
+    iri: string,
+    localWatermark: QueryWatermark,
+  ): Promise<RemoteGraphDocument> {
+    const endpointKey = normalizeServiceEndpoint(iri);
+    if (endpointKey === null || !this.#config.allow.includes(endpointKey)) {
+      throw new NovaError('SERVICE_IRI_NOT_ALLOWED', `graph source ${iri} is not allowed`, {
+        allowKey: iri,
+      });
+    }
+    const target = new URL(iri);
+    target.hash = '';
+    const cacheKey = target.toString();
+    const cached = this.#config.cache.enabled ? this.#graphCache.get(cacheKey) : undefined;
+    const now = Date.now();
+    if (
+      cached !== undefined &&
+      this.#config.cache.ttlMs > 0 &&
+      now - cached.storedAt < this.#config.cache.ttlMs
+    ) {
+      this.#stats.ttlHits += 1;
+      this.#touchGraph(cacheKey, cached);
+      return { triples: cached.triples, anchor: cached.anchor };
+    }
+    const retryAfterSeconds = this.#state.reserve(now);
+    if (retryAfterSeconds !== null) {
+      throw new NovaError(
+        'SERVICE_QUOTA_EXCEEDED',
+        `service quota of ${this.#config.quotaPerMinute} requests per minute is exhausted`,
+        { quotaPerMinute: this.#config.quotaPerMinute, retryAfterSeconds },
+      );
+    }
+    this.#stats.fetches += 1;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.#config.timeoutMs);
+    let fetched: { readonly response: GraphHttpResponse; readonly finalUrl: URL };
+    try {
+      fetched = await this.#fetchRemoteGraphResponse(target, cached, controller.signal);
+    } catch (error) {
+      clearTimeout(timer);
+      if (error instanceof NovaError) throw error;
+      if (controller.signal.aborted) {
+        throw new NovaError(
+          'SERVICE_TIMEOUT',
+          `graph source ${endpointKey} timed out after ${this.#config.timeoutMs} ms`,
+          { timeoutMs: this.#config.timeoutMs },
+        );
+      }
+      throw new NovaError('FEDERATED_REMOTE_FAILED', `graph source ${endpointKey} is unreachable`, {
+        status: null,
+        cause: String(error),
+      });
+    }
+    clearTimeout(timer);
+    const response = fetched.response;
+    if (response.status === 304) {
+      if (cached === undefined) {
+        throw new NovaError(
+          'FEDERATED_REMOTE_FAILED',
+          `graph source ${endpointKey} answered 304 without a cached document`,
+          { status: 304 },
+        );
+      }
+      if (cached.etag !== null && response.etag !== null && response.etag !== cached.etag) {
+        throw new NovaError(
+          'BAD_FEDERATED_RESPONSE',
+          `graph source ${endpointKey} returned a mismatched ETag on a 304 response`,
+          { reason: 'etag-mismatch' },
+        );
+      }
+      const fetchLsn = this.#state.nextFetchLsn();
+      const anchor: QueryAnchor = {
+        etag: cached.anchor.etag,
+        bodyDigest: cached.bodyDigest,
+        fetchSnapshotDigest: `sha256:${sha256Hex(
+          JSON.stringify({
+            iri: cacheKey,
+            etag: cached.anchor.etag,
+            bodyDigest: cached.bodyDigest,
+            fetchLsn,
+            localWatermark,
+          }),
+        )}`,
+        fetchLsn,
+        localWatermark,
+        federated: true,
+        remoteKnowsLocalWatermark: false,
+      };
+      this.#stats.revalidations += 1;
+      this.#storeGraph(cacheKey, { ...cached, anchor, storedAt: Date.now() });
+      return { triples: cached.triples, anchor };
+    }
+    if (response.status === 401) {
+      throw new NovaError(
+        'SERVICE_UNAUTHORIZED',
+        `graph source ${endpointKey} rejected the bearer token`,
+        { reason: 'remote graph source answered 401' },
+      );
+    }
+    if (response.status < 200 || response.status >= 300) {
+      throw new NovaError(
+        'FEDERATED_REMOTE_FAILED',
+        `graph source ${endpointKey} answered ${response.status}`,
+        { status: response.status },
+      );
+    }
+    const mediaType = graphMediaType(response.contentType);
+    let baseIri = fetched.finalUrl.toString();
+    if (response.contentLocation !== null) {
+      const resolved = resolveHttpUrl(response.contentLocation, fetched.finalUrl);
+      if (resolved !== null) baseIri = resolved.toString();
+    }
+    let triples: readonly RdfTriple[];
+    if (mediaType === RDF_NTRIPLES_MEDIA_TYPE) triples = parseNTriples(response.body);
+    else if (mediaType === RDF_TURTLE_MEDIA_TYPE) triples = parseTurtle(response.body, baseIri);
+    else if (mediaType === RDF_XML_MEDIA_TYPE) triples = parseRdfXml(response.body, baseIri);
+    else {
+      throw new NovaError(
+        'SPARQL_UNSUPPORTED_MEDIA_TYPE',
+        `graph source ${endpointKey} media type is not supported`,
+        { contentType: mediaType, supported: REMOTE_GRAPH_MEDIA_TYPES },
+      );
+    }
+    if (triples.length > this.#config.maxPathNodes) {
+      throw new NovaError(
+        'SPARQL_POISON_GRAPH',
+        `graph source ${endpointKey} returned ${triples.length} triples above maxPathNodes ${this.#config.maxPathNodes}`,
+        { seen: triples.length, maxNodes: this.#config.maxPathNodes },
+      );
+    }
+    const bodyDigest = `sha256:${sha256Hex(response.body)}`;
+    const anchorTag =
+      response.etag ??
+      response.lastModified ??
+      `W/"${bodyDigest.slice('sha256:'.length, 'sha256:'.length + 16)}"`;
+    const fetchLsn = this.#state.nextFetchLsn();
+    const anchor: QueryAnchor = {
+      etag: anchorTag,
+      bodyDigest,
+      fetchSnapshotDigest: `sha256:${sha256Hex(
+        JSON.stringify({ iri: cacheKey, etag: anchorTag, bodyDigest, fetchLsn, localWatermark }),
+      )}`,
+      fetchLsn,
+      localWatermark,
+      federated: true,
+      remoteKnowsLocalWatermark: false,
+    };
+    const entry: CachedGraphDocument = {
+      triples,
+      etag: response.etag,
+      lastModified: response.lastModified,
+      bodyDigest,
+      anchor,
+      storedAt: Date.now(),
+    };
+    if (response.etag !== null || response.lastModified !== null || this.#config.cache.ttlMs > 0) {
+      this.#storeGraph(cacheKey, entry);
+    }
+    return { triples, anchor };
+  }
+
+  async #fetchRemoteGraphResponse(
+    target: URL,
+    cached: CachedGraphDocument | undefined,
+    signal: AbortSignal,
+  ): Promise<{ readonly response: GraphHttpResponse; readonly finalUrl: URL }> {
+    let current = target;
+    const visited = new Set<string>([target.toString()]);
+    let hops = 0;
+    for (;;) {
+      const reply = await getGraphDocument(
+        current,
+        this.#config.authToken,
+        signal,
+        cached === undefined ? null : cached.etag,
+        cached === undefined ? null : cached.lastModified,
+      );
+      if (!REDIRECT_STATUSES.has(reply.status)) return { response: reply, finalUrl: current };
+      if (reply.location === null) {
+        throw new NovaError(
+          'FEDERATED_REMOTE_FAILED',
+          `graph source ${current.toString()} answered ${reply.status} without a location`,
+          { status: reply.status, reason: 'redirect-without-location' },
+        );
+      }
+      const next = resolveHttpUrl(reply.location, current);
+      if (next === null) {
+        throw new NovaError(
+          'FEDERATED_REMOTE_FAILED',
+          `graph source ${current.toString()} redirected to an invalid location`,
+          { status: reply.status, reason: 'redirect-invalid-location' },
+        );
+      }
+      if (!this.isEndpointAllowed(next.toString())) {
+        throw new NovaError(
+          'SERVICE_IRI_NOT_ALLOWED',
+          `graph source ${next.toString()} is not allowed`,
+          { allowKey: next.toString() },
+        );
+      }
+      next.hash = '';
+      const nextUrl = next.toString();
+      if (visited.has(nextUrl)) {
+        throw new NovaError(
+          'FEDERATED_REMOTE_FAILED',
+          `graph source ${current.toString()} redirects in a loop`,
+          { status: reply.status, reason: 'redirect-loop' },
+        );
+      }
+      if (hops >= REMOTE_GRAPH_MAX_REDIRECTS) {
+        throw new NovaError(
+          'FEDERATED_REMOTE_FAILED',
+          `graph source ${current.toString()} exceeded ${REMOTE_GRAPH_MAX_REDIRECTS} redirects`,
+          { status: reply.status, reason: 'redirect-limit' },
+        );
+      }
+      visited.add(nextUrl);
+      hops += 1;
+      current = next;
+    }
+  }
+
+  #touchGraph(cacheKey: string, entry: CachedGraphDocument): void {
+    this.#graphCache.delete(cacheKey);
+    this.#graphCache.set(cacheKey, entry);
+  }
+
+  #storeGraph(cacheKey: string, entry: CachedGraphDocument): void {
+    if (!this.#config.cache.enabled) return;
+    this.#touchGraph(cacheKey, entry);
+    while (this.#graphCache.size > this.#config.cache.maxEntries) {
+      const oldest = this.#graphCache.keys().next().value!;
+      this.#graphCache.delete(oldest);
+      this.#stats.evictions += 1;
+    }
+  }
+}

@@ -4821,6 +4821,113 @@ document faces over committed ontology records, with an `ontology` startup block
   cross-node shared/persistent slice caching, an adaptive federation cost model and the 30
   OWL-Direct/OWL-RDF-Based/RIF query-evaluation cases remain unimplemented.
 
+## D-N6ac corrections (external graph dereferencing for FROM and FROM NAMED)
+
+- **Gap.** `FROM <iri>` and `FROM NAMED <iri>` only resolved named graphs already loaded
+  locally; an `http(s)` IRI absent from the local named graphs contributed no triples, so SPARQL
+  1.1 dataset clauses could not reference external RDF graphs. The limitation was recorded as the
+  first remaining item in the D-N6ab conformance record.
+- **Implementation.** `packages/node/src/ontology/semantics/ontology.ts` exports
+  `relabelBlankNodes(triples, prefix)`. `packages/node/src/ontology/algebra/sparql.ts` exports
+  `collectSparqlDatasetClauses(text)` (the `FROM`/`FROM NAMED` list of the parsed dataset for
+  `ASK` and query forms). The outbound dereferencer lives in the new module
+  `packages/node/src/ontology/federation/remote-graph.ts` so the `federated-worker` import graph
+  stays free of algebra and semantics modules: `RemoteGraphClient` enforces the `federation`
+  allowlist (normalized `${origin}${pathname}`) before any network I/O and on every redirect hop,
+  issues a GET with `Accept: application/n-triples, text/turtle;q=0.9, application/rdf+xml;q=0.8`
+  plus the optional `Bearer` token, parses N-Triples, Turtle or RDF/XML (an absent or empty
+  content type defaults to Turtle) relative to the final URL or a valid `Content-Location`, caps
+  each document at `federation.maxPathNodes` triples and returns the triples together with a
+  `QueryAnchor`. Documents are cached under `federation.cache`
+  (`enabled`/`maxEntries`/`ttlMs`) using `ETag` or `Last-Modified` validators: a TTL hit returns
+  the cached document without a network request or quota slot, an expired entry is revalidated
+  with `If-None-Match` or `If-Modified-Since`, a `304` keeps `bodyDigest` while advancing
+  `fetchLsn` and recomputing `fetchSnapshotDigest`, an ETag mismatch on `304` is
+  `422 BAD_FEDERATED_RESPONSE` (`context.reason: "etag-mismatch"`), an uncached `304` is
+  `503 FEDERATED_REMOTE_FAILED` (`context.status: 304`), responses without validators are only
+  cached when `ttlMs > 0` (their anchor uses the weak tag `W/"<bodyDigest first 16>"`), entries
+  beyond `maxEntries` are evicted least-recently-used, failures are never cached and disabled
+  caching bypasses the store. Redirect statuses `301`/`302`/`303`/`307`/`308` are followed up to
+  `REMOTE_GRAPH_MAX_REDIRECTS = 5` hops, each hop re-checked against the allowlist (a disallowed
+  hop is `422 SERVICE_IRI_NOT_ALLOWED`, `context.allowKey` the hop IRI) while loops, missing or
+  invalid `Location` headers and the hop limit fail closed with `503 FEDERATED_REMOTE_FAILED`
+  (`context.reason` `redirect-loop`/`redirect-without-location`/`redirect-invalid-location`/
+  `redirect-limit`, with `context.status`). `401` maps to `400 SERVICE_UNAUTHORIZED`, other
+  non-2xx statuses to `503 FEDERATED_REMOTE_FAILED` with their status, timeouts to
+  `503 SERVICE_TIMEOUT` and transport errors to `503 FEDERATED_REMOTE_FAILED` (`status: null`,
+  `cause`); an unsupported document media type is `415 SPARQL_UNSUPPORTED_MEDIA_TYPE` with
+  `context.contentType`/`supported`, a document above `maxPathNodes` triples is
+  `422 SPARQL_POISON_GRAPH` and malformed RDF is `422 SPARQL_PARSE_ERROR`.
+  `ontology/federation/federation.ts` extracts `FederationOutboundState(quotaPerMinute)` with
+  `reserve(now)` and `nextFetchLsn()`; the node composition root creates one instance from
+  `federation.quotaPerMinute` and injects it into both `ServiceFederationClient` and
+  `RemoteGraphClient`, so graph dereferencing and `SERVICE` share the sliding one-minute quota
+  and fetch sequence (each dereference consumes one slot regardless of redirect hops).
+  `store/query.ts` adds `collectQueryDatasetReferences(body, env)` (local named graph, absent,
+  and absent non-HTTP references that contribute an empty set silently) and
+  `assembleQueryDataset(references, remote)` (local graphs win, named graphs are set by IRI, the
+  default graph concatenates); `QueryExecuteOptions` gains `resolvedDataset` and
+  `remoteGraphAnchors`, and a result is marked `federated: true`, `verdict: "UNVERIFIED"`,
+  `anchors: [...remoteGraphAnchors, ...evaluation.anchors]` and
+  `boundary.uncovered` plus `FEDERATED_INSTANT_BOUNDARY` whenever remote graph anchors exist even
+  without a `SERVICE` clause. `store/engine.ts` exposes `queryDatasetReferences(body, tenant)`,
+  and `service/federation.ts` adds `resolveRemoteQueryDataset`: a protocol dataset selection
+  (`default-graph-uri`/`named-graph-uri`) overrides `FROM`/`FROM NAMED` and skips all
+  dereferencing; otherwise the dereferenced IRIs are de-duplicated, every one is checked against
+  the allowlist before the first request (zero network on refusal), fetched in order, blank
+  nodes relabeled per graph with `rg<index>_`, and assembled together with local graphs.
+  `queryWithServiceFederation(engine, client, remoteGraphs, body, tenant, options)` resolves this
+  dataset before prefetching `SERVICE` slices and forwards both options to the local evaluator,
+  so queries without `SERVICE` still dereference `FROM` graphs. `http/server.ts` wires the shared
+  state and passes `remoteGraphs` on the `POST /queries` and `/sparql` paths.
+- **Correctness.** Existing local named graphs always shadow remote resources, so a loaded graph
+  never issues a network request. Protocol dataset parameters override query dataset clauses
+  without dereferencing. Missing non-HTTP IRIs contribute an empty graph without federation
+  marking, while missing HTTP(S) IRIs are allowlist-checked and dereferenced. A query that mixes
+  an allowed and a disallowed remote IRI fails with `422 SERVICE_IRI_NOT_ALLOWED` before any
+  fetch; unsafe redirect hops are refused before the target is contacted. Blank nodes are
+  standardized apart per remote graph, so two remote `FROM` graphs that both use `_:shared`
+  join without collisions and stay distinct from local blank nodes. Conditional caching keeps
+  `bodyDigest` on `304` while advancing `fetchLsn`/`fetchSnapshotDigest`, never caches failures
+  and lets TTL hits bypass the quota; `remote FROM` graphs and `SERVICE` clauses share quota and
+  fetch sequence, so exhausting the quota on a graph fetch makes the subsequent `SERVICE` fetch
+  fail with `429 SERVICE_QUOTA_EXCEEDED` before any remote SPARQL endpoint is contacted.
+- **Tests and gate evidence.** `packages/node/test/remote-graph.test.ts` adds 7 real-HTTP tests:
+  `collectSparqlDatasetClauses, collectQueryDatasetReferences and assembleQueryDataset classify
+  FROM references` (classification and assembly matrix, empty/numeric `ruleSetId` rejection),
+  `RemoteGraphClient dereferences remote graphs with media types, base IRI and content location`
+  (Turtle/N-Triples/RDF-XML, default and empty content types, `Content-Location` and invalid
+  fallback, `Accept` header, weak ETag, allowlist matrix), `RemoteGraphClient caches remote
+  graphs with TTL, ETag and Last-Modified revalidation` (TTL hits, `304` revalidation, ETag
+  mismatch `422`, validator-less responses, uncached `304`), `RemoteGraphClient honors cache
+  TTL, shared quota, disabled cache and LRU eviction`, `RemoteGraphClient follows allowlisted
+  redirects and rejects unsafe redirects and remote failures` (the five redirect statuses,
+  exactly six requests at the hop limit, missing/invalid `Location`, `file:` and off-allowlist
+  hops with no follow-up request, loop, `401`, `500`, timeout, unsupported media, malformed
+  Turtle, poison graph, disallowed and `urn:` IRIs, connection refusal), `FROM and FROM NAMED
+  dereference remote graphs over HTTP and mark results federated` (real `POST /queries`,
+  `GET`/`POST /sparql`, ASK and CONSTRUCT, local graph precedence with zero network, missing
+  graph empty set without federation marking, protocol dataset override, blank-node separation
+  across two remote graphs, disallowed IRI with zero network), and `remote FROM graphs combine
+  with SERVICE federation and share anchors, quota and cache` (anchor order, shared `fetchLsn`,
+  TTL second query with zero network, quota 1 shared with `SERVICE`). Local `pnpm run verify`
+  exits 0: 1023 real tests (1022 pass, one `psql` skip, zero fail), all 144 source files at or
+  above 95 percent in all four dimensions (116 at 100 percent;
+  `ontology/federation/remote-graph.ts` 100/100/100/99, `ontology/federation/federation.ts`
+  100/100/100/97.72, `service/federation.ts` 100/100/100/100, `store/query.ts`
+  98.61/98.61/97.43/99.43, `store/engine.ts` 99.94/99.94/100/98.84,
+  `ontology/semantics/ontology.ts` 99.62/99.62/100/98.93, `ontology/algebra/sparql.ts`
+  98.81/98.81/100/97.15), lint clean across 317 modules and layout gate 11 packages with zero
+  deviations. The fixed W3C SPARQL gate readout is unchanged: 68/68 positive syntax, 41/41
+  negative syntax, 301/301 query evaluation, 42/42 positive update syntax, 21/21 negative update
+  syntax, 94/94 update evaluation, 30 named unsupported and per-regime 36/36, 3/3, 1/1.
+- **Honest remaining.** Remote graph documents accept only N-Triples, Turtle and RDF/XML (no
+  `N-Quads`/`TriG` dataset media, no `multipart/related` or RFC 2231 parameters); the document
+  cache is per-process and in-memory with no cross-node sharing, persistence or per-endpoint
+  quota window; there is no adaptive federation cost model, no update-time `SERVICE` and no
+  update-time remote graph `FROM`; the 30 OWL-Direct/OWL-RDF-Based/RIF query-evaluation cases
+  remain unimplemented.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

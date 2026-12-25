@@ -1,11 +1,16 @@
 import { createHash } from 'node:crypto';
 import type { QueryAnchor, QueryWatermark } from '@agentix-e/novadb-specs';
+import { NovaError } from '../errors.ts';
 import type { Engine } from '../store/engine.ts';
-import type { QueryExecution, QueryExecuteOptions } from '../store/query.ts';
+import { assembleQueryDataset, type QueryExecution, type QueryExecuteOptions } from '../store/query.ts';
 import {
   applyServiceSeedChunks,
+  relabelBlankNodes,
   serviceSliceKey,
+  type RdfTriple,
+  type RemoteGraphClient,
   type ServiceFederationClient,
+  type SparqlDataset,
   type SparqlDatasetSelection,
   type SparqlRemoteSlice,
   type SparqlResult,
@@ -15,6 +20,11 @@ import {
 } from '../ontology/index.ts';
 
 export {
+  FederationOutboundState,
+  REMOTE_GRAPH_ACCEPT_HEADER,
+  REMOTE_GRAPH_MAX_REDIRECTS,
+  REMOTE_GRAPH_MEDIA_TYPES,
+  RemoteGraphClient,
   SERVICE_FEDERATION_HEADER,
   SERVICE_QUOTA_WINDOW_MS,
   ServiceFederationClient,
@@ -123,6 +133,52 @@ async function fetchServiceGroups(
   }
 }
 
+interface RemoteQueryDataset {
+  readonly dataset: SparqlDataset | undefined;
+  readonly anchors: readonly QueryAnchor[];
+}
+
+/**
+ * Dereference FROM / FROM NAMED http(s) graph IRIs that are absent from the
+ * local named graphs. Protocol dataset selections override query dataset
+ * clauses, so no remote graph is fetched when a protocol dataset is present.
+ * Every referenced IRI must pass the allowlist before any network I/O and
+ * remote graphs are standardized apart with distinct blank-node prefixes.
+ */
+async function resolveRemoteQueryDataset(
+  engine: Engine,
+  client: RemoteGraphClient,
+  body: unknown,
+  tenant: string,
+  localWatermark: QueryWatermark,
+  protocolDataset: SparqlDatasetSelection | undefined,
+): Promise<RemoteQueryDataset> {
+  if (protocolDataset !== undefined) return { dataset: undefined, anchors: [] };
+  const references = engine.queryDatasetReferences(body, tenant);
+  const remoteIris: string[] = [];
+  for (const reference of references) {
+    if (reference.dereference && !remoteIris.includes(reference.iri)) remoteIris.push(reference.iri);
+  }
+  if (remoteIris.length === 0) return { dataset: undefined, anchors: [] };
+  for (const iri of remoteIris) {
+    if (!client.isEndpointAllowed(iri)) {
+      throw new NovaError('SERVICE_IRI_NOT_ALLOWED', `graph source ${iri} is not allowed`, {
+        allowKey: iri,
+      });
+    }
+  }
+  const remote = new Map<string, readonly RdfTriple[]>();
+  const anchors: QueryAnchor[] = [];
+  let index = 0;
+  for (const iri of remoteIris) {
+    const document = await client.fetchRemoteGraph(iri, localWatermark);
+    remote.set(iri, relabelBlankNodes(document.triples, `rg${index}_`));
+    anchors.push(document.anchor);
+    index += 1;
+  }
+  return { dataset: assembleQueryDataset(references, remote), anchors };
+}
+
 /**
  * Execute a query request, prefetching frozen SERVICE slices when the request
  * is a validated SPARQL query that references one or more remote endpoints.
@@ -140,28 +196,39 @@ async function fetchServiceGroups(
 export async function queryWithServiceFederation(
   engine: Engine,
   client: ServiceFederationClient,
+  remoteGraphs: RemoteGraphClient,
   body: unknown,
   tenant: string,
   options?: ServiceFederationOptions,
 ): Promise<QueryExecution> {
   const captureResult = options?.captureResult;
+  const requests = engine.inspectServices(body, tenant);
+  const localWatermark: QueryWatermark = {
+    groupId: '1',
+    lsn: engine.lsn,
+    publishedWatermark: engine.lsn,
+  };
+  const remoteDataset = await resolveRemoteQueryDataset(
+    engine,
+    remoteGraphs,
+    body,
+    tenant,
+    localWatermark,
+    options?.dataset,
+  );
   const pushdown = client.pushdownLimits;
   const engineOptions: QueryExecuteOptions = {
     ...(options?.dataset === undefined ? {} : { dataset: options.dataset }),
+    ...(remoteDataset.dataset === undefined ? {} : { resolvedDataset: remoteDataset.dataset }),
+    ...(remoteDataset.anchors.length === 0 ? {} : { remoteGraphAnchors: remoteDataset.anchors }),
     pushdown,
   };
-  const requests = engine.inspectServices(body, tenant);
   if (requests.length === 0) {
     return engine.query(body, tenant, {
       ...engineOptions,
       ...(captureResult === undefined ? {} : { captureResult }),
     });
   }
-  const localWatermark: QueryWatermark = {
-    groupId: '1',
-    lsn: engine.lsn,
-    publishedWatermark: engine.lsn,
-  };
   const remote = new Map<string, SparqlRemoteSlice>();
   const seeds = engine.serviceSeeds(body, tenant, engineOptions);
   const constant = requests.filter((request) => request.variable === null);

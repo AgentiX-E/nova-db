@@ -28,6 +28,8 @@ import {
 } from '../store/engine.ts';
 import { createPgServer, type PgServer } from '../pg/server.ts';
 import {
+  FederationOutboundState,
+  RemoteGraphClient,
   ServiceFederationClient,
   queryWithServiceFederation,
 } from '../service/federation.ts';
@@ -739,7 +741,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const pgServer: PgServer | null = config.pg.enabled
     ? createPgServer({ engine, pg: config.pg, capabilities })
     : null;
-  const serviceFederation = new ServiceFederationClient(config.federation);
+  const federationState = new FederationOutboundState(config.federation.quotaPerMinute);
+  const serviceFederation = new ServiceFederationClient(config.federation, federationState);
+  const remoteGraphs = new RemoteGraphClient(config.federation, federationState);
   const sparqlGraphLoader = createSparqlGraphLoader(config.federation);
   if (workbenchGateway !== null) {
     workbenchGateway.register({
@@ -1628,7 +1632,13 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
 
   router.add('POST', '/queries', async (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    const outcome = await queryWithServiceFederation(engine, serviceFederation, ctx.body, ctx.tenant);
+    const outcome = await queryWithServiceFederation(
+      engine,
+      serviceFederation,
+      remoteGraphs,
+      ctx.body,
+      ctx.tenant,
+    );
     return { status: 200, results: outcome.results, applied: outcome.applied, barrier: 'READ_INDEX' };
   });
 
@@ -1662,6 +1672,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const outcome = await queryWithServiceFederation(
       engine,
       serviceFederation,
+      remoteGraphs,
       { lang: 'sparql', text: resolved.text },
       ctx.tenant,
       {

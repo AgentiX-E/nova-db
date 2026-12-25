@@ -45,10 +45,12 @@ import { type Mutation, type WalRecord, WalWriter, readWalFile } from './wal.ts'
 import { normalizeView } from './view.ts';
 import { tableManifest } from './manifest.ts';
 import {
+  collectQueryDatasetReferences,
   collectQueryServiceSeeds,
   executeQuery,
   inspectQueryServices,
   probeQueryServices,
+  type QueryDatasetReference,
   type QueryEnvironment,
   type QueryExecuteOptions,
   type QueryExecution,
@@ -1257,6 +1259,14 @@ export class Engine {
 
   inspectServices(body: unknown, tenant = 'default'): readonly SparqlServiceRequest[] {
     return inspectQueryServices(body, this.#queryEnvironment(tenant));
+  }
+
+  /**
+   * FROM / FROM NAMED references of a SPARQL query, classified as local named
+   * graphs, missing graphs or http(s) resources that must be dereferenced.
+   */
+  queryDatasetReferences(body: unknown, tenant = 'default'): readonly QueryDatasetReference[] {
+    return collectQueryDatasetReferences(body, this.#queryEnvironment(tenant));
   }
 
   /**

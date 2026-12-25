@@ -1633,6 +1633,37 @@ discard, so result multisets are unchanged while remote work and payload shrink.
 by name rather than approximated; SPARQL 1.1 Update executes on the protocol update channel
 described below (`POST /sparql` with `application/sparql-update` or a form `update=` field). The parser also accepts single-, double- and triple-quoted strings with `\u`/`\U` escapes, blank-node labels, `[...]` property lists and `(...)` collections in query patterns and `CONSTRUCT` templates, RDF/XML documents through the built-in `parseRdfXml` parser (`rdf:RDF`/`rdf:Description`/typed node elements, `rdf:about`/`ID`/`nodeID`/`resource`/`datatype`, `xml:base`/`xml:lang` scoping, `rdf:parseType="Resource"`/`"Collection"`, property attributes and named refusal of `rdf:parseType="Literal"`), `GRAPH` patterns and `FROM [NAMED]` dataset clauses evaluated over persisted named graphs, zero-variable `VALUES`, empty `IN`/`NOT IN`, multiple `HAVING` constraints, trailing `VALUES` on `ASK`/`CONSTRUCT`, `CONSTRUCT` `GROUP BY`/`HAVING` modifiers, and projection-alias scope checks. It evaluates `MD5`/`SHA1`/`SHA256`/`SHA384`/`SHA512`, `YEAR`/`MONTH`/`DAY`/`HOURS`/`MINUTES`/`SECONDS`/`TIMEZONE`/`TZ`, `NOW`/`RAND`/`UUID`/`STRUUID`, `IRI`/`URI`, `BNODE`, the XSD `boolean`/`integer`/`decimal`/`double`/`float`/`string` casts and zero-argument `CONCAT()`/`COALESCE()`, while non-cast extension-function calls are refused by name. Against the pinned W3C `rdf-tests` revision `dfc065739624865bf58f1aa608bfdbc8b0850345` (CI job `sparql-conformance`, `pnpm run verify:sparql`) the harness passes 68/68 positive-syntax, 41/41 negative-syntax and 301/301 comparable query-evaluation tests with zero mismatches; the same harness executes the W3C SPARQL 1.1 Update manifests (`syntax-update-1/2`, `add`, `basic-update`, `clear`, `copy`, `delete`, `delete-data`, `delete-insert`, `delete-where`, `drop`, `move`, `update-silent`) for 42/42 positive update syntax, 21/21 negative update syntax and 94/94 update-evaluation cases; 30 query-evaluation tests remain classified unsupported by name (26 declaring only OWL-Direct/OWL-RDF-Based and 4 declaring RIF), while entailment-regime manifests close under the declared supported regime (`RDFS` 36/36, `RDF` 3/3, `D` 1/1). The harness loads `.rdf` data through `parseRdfXml`, parses `.tsv` result tables, and evaluates `qt:serviceData` fixtures as local simulated endpoints for every referenced `SERVICE` request. Turtle/XML absolute IRIs are preserved verbatim, so a prefixed expansion such as `<http://www.example.org>` concatenated with `a` keeps the exact RDF IRI instead of a URL-normalized one.
 
+External graph references (D-N6ac). `FROM <iri>` and `FROM NAMED <iri>` resolve a named graph
+locally first; when the graph is absent and the IRI is `http(s)`, the node dereferences it through
+`RemoteGraphClient` under the `federation` configuration block. The IRI must match an entry of
+`federation.allow` by `${origin}${pathname}`, and the allowlist is re-checked on every redirect
+hop; a refusal is `422 SERVICE_IRI_NOT_ALLOWED` (`context.allowKey`) before any network I/O. The
+GET request sends `Accept: application/n-triples, text/turtle;q=0.9, application/rdf+xml;q=0.8`
+plus `authorization: Bearer <federation.authToken>` when configured, follows up to five
+`301`/`302`/`303`/`307`/`308` redirects (loops, missing or invalid `Location` and the hop limit
+fail with `503 FEDERATED_REMOTE_FAILED` and a `redirect-*` reason), parses N-Triples, Turtle or
+RDF/XML (an absent or empty content type defaults to Turtle) relative to the final URL or a valid
+`Content-Location`, caps the document at `federation.maxPathNodes` triples (`422
+SPARQL_POISON_GRAPH`) and stores it in a per-process cache governed by `federation.cache`
+(`enabled`/`maxEntries`/`ttlMs`): a TTL hit returns without network or quota, an expired entry is
+revalidated with `If-None-Match` or `If-Modified-Since`, a `304` keeps `bodyDigest` while
+advancing `fetchLsn` and recomputing `fetchSnapshotDigest`, an ETag mismatch on `304` is `422
+BAD_FEDERATED_RESPONSE` (`etag-mismatch`) and an uncached `304` is `503 FEDERATED_REMOTE_FAILED`;
+entries without validators are only cached when `ttlMs > 0`, entries beyond `maxEntries` are
+evicted least-recently-used and failures are never cached. `401` maps to `400
+SERVICE_UNAUTHORIZED`, timeouts to `503 SERVICE_TIMEOUT` and other non-2xx statuses to `503
+FEDERATED_REMOTE_FAILED`; an unsupported media type is `415 SPARQL_UNSUPPORTED_MEDIA_TYPE` and
+malformed RDF is `422 SPARQL_PARSE_ERROR`. Local graphs always win and produce no network
+request; a missing non-HTTP IRI contributes an empty graph without federation marking. Protocol
+dataset parameters (`default-graph-uri`/`named-graph-uri`) override `FROM`/`FROM NAMED` and skip
+dereferencing. Each remote graph is standardized apart by relabeling its blank nodes with
+`rg<index>_`, and `RemoteGraphClient` shares one `FederationOutboundState` (sliding one-minute
+`federation.quotaPerMinute` window and `fetchLsn` sequence) with `ServiceFederationClient`, so a
+`FROM` graph fetch and a `SERVICE` fetch consume the same quota. A query whose dataset includes a
+remote graph is marked `federated: true`, `verdict: "UNVERIFIED"`, carries one anchor per remote
+graph in `anchors[]` (followed by any `SERVICE` anchors) and appends `FEDERATED_INSTANT_BOUNDARY`
+to `boundary.uncovered`, even when the query has no `SERVICE` clause.
+
 SPARQL 1.1 Protocol clients reach the same evaluator through `/sparql`, `/sparql/dataset` and `/sparql/graph` (D-N6v, D-N6x, D-N6z).
 `GET /sparql?query=...` and `POST /sparql` (with an `application/sparql-query` body or an
 `application/x-www-form-urlencoded` form carrying `query=`) execute the query through the same

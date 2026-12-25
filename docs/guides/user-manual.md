@@ -230,22 +230,22 @@ Errors use `application/problem+json`:
 | `E_ONTOLOGY_UNKNOWN_IRI` | 404 | A grounding term or a traversal start class is not declared in the selected model or ontology document |
 | `E_ONTOLOGY_EPOCH_FENCED` | 409 | A projection request pinned an `epoch` that differs from the published closure epoch; retryable, `context.publishedClosureEpoch` is current |
 | `E_MAPPING_UNKNOWN_TERM` | 422 | A grounded term's bound table or column is absent from the current catalog |
-| `E_SEMANTIC_UNSUPPORTED` | 422 | Language, operator or vector intent outside the core profile (including `GRAPH` patterns, `FROM`/`FROM NAMED` dataset clauses, extension function calls including XSD casts, and Turtle blank nodes or RDF collections) |
+| `E_SEMANTIC_UNSUPPORTED` | 422 | Language, operator or vector intent outside the core profile (unsupported SQL/Cypher statements and predicates, non-cast extension function calls, `rdf:parseType="Literal"`, vector ordering combined with aggregate projection, or a job kind unavailable in the single-node core profile) |
 | `SPARQL_PARSE_ERROR` | 422 | Malformed SPARQL text, term, escape, prefix or projection; `context` carries `expected` and `got` |
 | `SPARQL_PATH_BUDGET_EXCEEDED` | 422 | Property path exceeded `maxPathSteps`; `context` carries `budget` and `steps` |
-| `SERVICE_IRI_NOT_ALLOWED` | 422 | SPARQL `SERVICE` endpoint is malformed, bound to an endpoint not in `federation.allow`, or left unresolved after the variable-endpoint discovery bound; `context.allowKey` is the endpoint IRI and `context.iri` is set for per-solution variable endpoints |
-| `SERVICE_UNAUTHORIZED` | 400 | Remote SPARQL endpoint answered 401; `context.reason` explains the refusal |
+| `SERVICE_IRI_NOT_ALLOWED` | 422 | SPARQL `SERVICE` endpoint or remote `FROM`/`FROM NAMED` graph source (including a redirect target) is malformed or not in `federation.allow`, or a variable endpoint is left unresolved after the discovery bound; `context.allowKey` is the IRI and `context.iri` is set for per-solution variable endpoints |
+| `SERVICE_UNAUTHORIZED` | 400 | Remote `SERVICE` endpoint or remote graph source answered 401; `context.reason` explains the refusal |
 | `FEDERATED_SNAPSHOT_UNANCHORED` | 422 | Remote SPARQL response carried no `ETag` snapshot anchor |
-| `BAD_FEDERATED_RESPONSE` | 422 | Remote SPARQL response was not valid JSON or not a valid SPARQL JSON result set, or a `304` revalidation returned an `ETag` that differs from the cached anchor (`context.reason: "etag-mismatch"`); `context.reason` names the defect |
-| `SERVICE_TIMEOUT` | 503 | Remote `SERVICE` fetch exceeded `federation.timeoutMs`; retryable |
-| `FEDERATED_REMOTE_FAILED` | 503 | Remote `SERVICE` endpoint was unreachable or returned a non-200 status (including an uncached `304`, `context.status: 304`); retryable, `context.status` is the status or `null` |
+| `BAD_FEDERATED_RESPONSE` | 422 | Remote SPARQL response was not valid JSON or not a valid SPARQL JSON result set, remote graph RDF was malformed, or a `304` revalidation returned an `ETag` that differs from the cached anchor (`context.reason: "etag-mismatch"`); `context.reason` names the defect |
+| `SERVICE_TIMEOUT` | 503 | Remote `SERVICE` or remote graph fetch exceeded `federation.timeoutMs`; retryable |
+| `FEDERATED_REMOTE_FAILED` | 503 | Remote `SERVICE` endpoint or remote graph source was unreachable, returned a non-2xx status (including an uncached `304`, `context.status: 304`), or answered an unsafe redirect (`context.reason` is `redirect-loop`, `redirect-limit`, `redirect-without-location` or `redirect-invalid-location`); retryable, `context.status` is the status or `null` |
 | `SERVICE_QUOTA_EXCEEDED` | 429 | Sliding one-minute `federation.quotaPerMinute` window is exhausted; `Retry-After` and `context.retryAfterSeconds` are present |
-| `SPARQL_POISON_GRAPH` | 422 | Property path visited more than 1024 distinct nodes, or a remote `SERVICE` slice exceeded `federation.maxPathNodes` bindings |
+| `SPARQL_POISON_GRAPH` | 422 | Property path visited more than 1024 distinct nodes, a remote `SERVICE` slice exceeded `federation.maxPathNodes` bindings, or a remote graph document exceeded `federation.maxPathNodes` triples (`context.seen`/`maxNodes`) |
 | `WRITE_STATEMENT_REJECTED` | 422 | SPARQL update statement (`INSERT`, `DELETE`, `LOAD`, `CLEAR`, `CREATE`, `DROP`, `COPY`, `MOVE`, `ADD`, `WITH`) sent to a read-only query channel (`application/sparql-query` body, form `query=` text or `POST /queries`), or form `update=`/`query=` fields and `?update=` on GET; SPARQL 1.1 Update runs on `POST /sparql` with `application/sparql-update` or form `update=` |
 | `SPARQL_UPDATE_UNSUPPORTED` | 422 | Graph Store `PATCH` payload is not a single `INSERT DATA`/`DELETE DATA` block with optional `PREFIX`/`BASE` directives |
 | `SPARQL_UPDATE_FAILED` | 409 | SPARQL Update operation failed or `LOAD` document could not be read: `context.operation` names the operation (`clear`, `drop`, `create`, `transfer`, `load`), `context.graph`/`context.iri` the target and `context.reason` is `missing`, `exists`, `loader-unavailable`, `load-failed`, `timeout`, `network` or `status` (with `context.status`) |
 | `SPARQL_NOT_ACCEPTABLE` | 406 | The `Accept` header matches no representation offered for the result kind (SELECT: JSON, XML, TSV or CSV; ASK: JSON or XML; CONSTRUCT/DESCRIBE, Graph Store and Service Description: N-Triples, Turtle or RDF/XML; dataset export: N-Quads or TriG) |
-| `SPARQL_UNSUPPORTED_MEDIA_TYPE` | 415 | `POST /sparql` content type is not `application/sparql-query`, `application/x-www-form-urlencoded` or `application/sparql-update`, a `LOAD` document or multipart Graph Store part was answered with a media type other than N-Triples, Turtle or RDF/XML, a multipart part declares an unsupported `Content-Transfer-Encoding`, `charset` or nested multipart subtype, or a Graph Store body has another unsupported media type |
+| `SPARQL_UNSUPPORTED_MEDIA_TYPE` | 415 | `POST /sparql` content type is not `application/sparql-query`, `application/x-www-form-urlencoded` or `application/sparql-update`, a `LOAD` document, remote graph source or multipart Graph Store part was answered with a media type other than N-Triples, Turtle or RDF/XML, a multipart part declares an unsupported `Content-Transfer-Encoding`, `charset` or nested multipart subtype, or a Graph Store body has another unsupported media type |
 | `BAD_CODEC` | 400 | `ONTOLOGY_LOAD` requested an unsupported `encodingTag`; accepted tags are `nt`, `ttl`, `trig` and `rdfxml` |
 | `E_STALE_RULESET` | 409 | `assess` pinned a `closureEpoch` older than the stored rule set; `context.publishedClosureEpoch` is current |
 | `ONTOLOGY_INCONSISTENT` | 422 | Closure derived a node typed as two disjoint classes; `context.disjointPair` names the pair |
@@ -445,6 +445,37 @@ aggregate's group members carry any variable bound by a joined `SERVICE` slice, 
 fails closed with `422 FANOUT_SUM_REJECTED` (`context: {function: "SUM",
 federatedVariables, boundary}`); local `SUM` and other aggregates such as `COUNT` are
 unaffected.
+
+`FROM <iri>` and `FROM NAMED <iri>` (D-N6ac) resolve a local named graph first; when the
+graph is absent and the IRI is `http(s)`, the node dereferences it through `RemoteGraphClient`
+under the same `federation` block. The IRI must match `federation.allow` by
+`${origin}${pathname}` and every redirect hop is re-checked, with a refusal as `422
+SERVICE_IRI_NOT_ALLOWED` (`context.allowKey`) before any network I/O. Dereferencing issues a
+`GET` with `Accept: application/n-triples, text/turtle;q=0.9, application/rdf+xml;q=0.8` (plus
+`authorization: Bearer <federation.authToken>` when configured), follows at most five
+`301`/`302`/`303`/`307`/`308` redirects (loops, missing or invalid `Location` and the hop limit
+are `503 FEDERATED_REMOTE_FAILED` with a `redirect-*` `context.reason`), parses N-Triples,
+Turtle or RDF/XML (an absent or empty content type defaults to Turtle) relative to the final URL
+or a valid `Content-Location`, refuses an unsupported media type with `415
+SPARQL_UNSUPPORTED_MEDIA_TYPE`, refuses a document above `federation.maxPathNodes` triples with
+`422 SPARQL_POISON_GRAPH` and malformed RDF with `422 SPARQL_PARSE_ERROR`, and maps `401` to
+`400 SERVICE_UNAUTHORIZED`, timeouts to `503 SERVICE_TIMEOUT` and other non-2xx statuses to
+`503 FEDERATED_REMOTE_FAILED`. Documents are cached in-process under `federation.cache`
+(`enabled`/`maxEntries`/`ttlMs`): a TTL hit skips network and quota, an expired entry is
+revalidated with `If-None-Match` (`ETag`) or `If-Modified-Since` (`Last-Modified`), a `304`
+keeps `bodyDigest` while advancing `fetchLsn` and recomputing `fetchSnapshotDigest`, an ETag
+mismatch on `304` is `422 BAD_FEDERATED_RESPONSE` (`etag-mismatch`), an uncached `304` is `503
+FEDERATED_REMOTE_FAILED`, responses without validators are cached only when `ttlMs > 0` (using
+the weak tag `W/"<bodyDigest first 16>"`), entries beyond `maxEntries` are evicted
+least-recently-used and failures are never cached. A local graph always wins without network,
+a missing non-HTTP IRI contributes an empty graph without federation marking, and protocol
+`default-graph-uri`/`named-graph-uri` selections override `FROM`/`FROM NAMED` without any
+dereferencing. Each remote graph relabels its blank nodes with `rg<index>_`; the client shares
+`FederationOutboundState` with `ServiceFederationClient`, so remote graph fetches and `SERVICE`
+clauses draw from the same `federation.quotaPerMinute` window and `fetchLsn` sequence. Any
+query whose dataset includes a remote graph is marked `federated: true`, `verdict:
+"UNVERIFIED"` with one anchor per remote graph in `anchors[]` (before any `SERVICE` anchors)
+and `FEDERATED_INSTANT_BOUNDARY` in `boundary.uncovered`, even without a `SERVICE` clause.
 
 `SERVICE` clauses push their left-hand join bindings to the remote endpoint (D-N6r,
 D-N6s, D-N6w). Before fetching, a deterministic seed pass evaluates the query with every `SERVICE`

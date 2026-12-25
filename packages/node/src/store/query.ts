@@ -1,4 +1,10 @@
-import type { JsonValue, OntologyRecord, QueryResponse, StoredItem } from '@agentix-e/novadb-specs';
+import type {
+  JsonValue,
+  OntologyRecord,
+  QueryAnchor,
+  QueryResponse,
+  StoredItem,
+} from '@agentix-e/novadb-specs';
 import { isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
 import { parseNTriples, type RdfTriple } from '../ontology/index.ts';
@@ -12,6 +18,7 @@ import {
 import {
   DEFAULT_SERVICE_PUSHDOWN_LIMITS,
   FEDERATED_INSTANT_BOUNDARY,
+  collectSparqlDatasetClauses,
   collectSparqlServices,
   evaluateSparql,
   serializeTerm,
@@ -128,6 +135,13 @@ export interface QueryExecuteOptions {
    * selected graph IRIs as its dataset and ignores query FROM clauses.
    */
   readonly dataset?: SparqlDatasetSelection;
+  /**
+   * Pre-resolved SPARQL dataset assembled from FROM / FROM NAMED clauses with
+   * dereferenced remote graphs. Takes precedence over protocol selections.
+   */
+  readonly resolvedDataset?: SparqlDataset;
+  /** Fetch anchors of remote graphs contributing to `resolvedDataset`. */
+  readonly remoteGraphAnchors?: readonly QueryAnchor[];
   /** SERVICE pushdown chunking limits; defaults to 64 rows per chunk and 8 chunks. */
   readonly pushdown?: SparqlServicePushdownLimits;
 }
@@ -658,6 +672,71 @@ function resolveDatasetOverride(
   return { defaultGraph, namedGraphs };
 }
 
+/** One FROM or FROM NAMED reference of a SPARQL query with local availability. */
+export interface QueryDatasetReference {
+  readonly iri: string;
+  readonly named: boolean;
+  /** Local named-graph triples; null when the graph is absent locally. */
+  readonly local: readonly RdfTriple[] | null;
+  /** True when the http(s) IRI is absent locally and must be dereferenced. */
+  readonly dereference: boolean;
+}
+
+function isHttpIri(iri: string): boolean {
+  return iri.startsWith('http://') || iri.startsWith('https://');
+}
+
+/**
+ * Collect the FROM / FROM NAMED references of a SPARQL query body and classify
+ * each as a local named graph, a missing graph or an http(s) resource to
+ * dereference. Returns an empty list for non-SPARQL bodies and queries without
+ * dataset clauses.
+ */
+export function collectQueryDatasetReferences(
+  body: unknown,
+  env: QueryEnvironment,
+): readonly QueryDatasetReference[] {
+  if (!isPlainObject(body) || body.lang !== 'sparql' || typeof body.text !== 'string') return [];
+  const clauses = collectSparqlDatasetClauses(body.text);
+  if (clauses.length === 0) return [];
+  if (
+    body.ruleSetId !== undefined &&
+    (typeof body.ruleSetId !== 'string' || body.ruleSetId.length === 0)
+  ) {
+    throw new NovaError('E_VALIDATION_FAILED', 'ruleSetId must be a non-empty string');
+  }
+  const graphs = env.namedGraphsOf(body.ruleSetId as string | undefined);
+  return clauses.map((clause) => {
+    const local = graphs.get(clause.iri);
+    return {
+      iri: clause.iri,
+      named: clause.named,
+      local: local ?? null,
+      dereference: local === undefined && isHttpIri(clause.iri),
+    };
+  });
+}
+
+/**
+ * Assemble a SPARQL dataset from FROM / FROM NAMED references and the triples
+ * fetched for every dereferenced reference. Local graphs win; missing non-HTTP
+ * IRIs contribute no triples and do not create a named graph.
+ */
+export function assembleQueryDataset(
+  references: readonly QueryDatasetReference[],
+  remote: ReadonlyMap<string, readonly RdfTriple[]>,
+): SparqlDataset {
+  const defaultGraph: RdfTriple[] = [];
+  const namedGraphs = new Map<string, readonly RdfTriple[]>();
+  for (const reference of references) {
+    const triples = reference.local ?? remote.get(reference.iri);
+    if (triples === undefined) continue;
+    if (reference.named) namedGraphs.set(reference.iri, triples);
+    else defaultGraph.push(...triples);
+  }
+  return { defaultGraph, namedGraphs };
+}
+
 function executeSparqlQuery(
   body: Record<string, unknown>,
   env: QueryEnvironment,
@@ -703,7 +782,8 @@ function executeSparqlQuery(
   const maxPathSteps = body.maxPathSteps === undefined ? DEFAULT_MAX_PATH_STEPS : (body.maxPathSteps as number);
   const probe = options?.probeEndpoints;
   const namedGraphs = env.namedGraphsOf(ruleSetId);
-  const dataset = resolveDatasetOverride(options?.dataset, namedGraphs);
+  const dataset =
+    options?.resolvedDataset ?? resolveDatasetOverride(options?.dataset, namedGraphs);
   const evaluation = evaluateSparql(text, env.ontologiesOf(ruleSetId), {
     maxPathSteps,
     namedGraphs,
@@ -719,12 +799,13 @@ function executeSparqlQuery(
   const limit = bodyLimit ?? env.defaultPageSize;
   const page = paginateByIndex(evaluation.rows as readonly JsonValue[], body.cursor as string | undefined, limit, env);
   const base = buildResponse(page, evaluation.operators, env, manifestId, snapshot, boundary);
-  if (!evaluation.federated) return base;
+  const graphAnchors = options?.remoteGraphAnchors ?? [];
+  if (!evaluation.federated && graphAnchors.length === 0) return base;
   const results: QueryResponse = {
     ...base.results,
     federated: true,
     verdict: 'UNVERIFIED',
-    anchors: evaluation.anchors,
+    anchors: [...graphAnchors, ...evaluation.anchors],
     boundary: {
       uncovered: [...base.results.boundary.uncovered, FEDERATED_INSTANT_BOUNDARY],
     },
