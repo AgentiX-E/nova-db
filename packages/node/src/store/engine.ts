@@ -78,6 +78,7 @@ import {
   serviceSliceKey,
   type ProjectionOntologyRecord,
   type RdfTriple,
+  type SparqlLoadedDocument,
   type SparqlLoadResult,
   type SparqlUpdateOptions,
 } from '../ontology/index.ts';
@@ -159,8 +160,8 @@ export interface OntologyUpdateResult {
 /** Options accepted by {@link Engine.applyOntologyUpdate}. */
 export interface OntologyUpdateOptions {
   readonly using?: SparqlUpdateOptions['using'];
-  /** Resolves one LOAD document IRI into flat triples. */
-  readonly load?: (iri: string) => Promise<readonly RdfTriple[]>;
+  /** Resolves one LOAD document IRI into its graph or dataset payload. */
+  readonly load?: (iri: string) => Promise<SparqlLoadedDocument>;
   /**
    * Pre-fetched USING / USING NAMED graphs keyed by graph IRI. Evaluation-only:
    * local named graphs take precedence and these graphs are never committed.
@@ -1613,7 +1614,15 @@ export class Engine {
       loaded = new Map();
       for (const iri of sources) {
         try {
-          loaded.set(iri, { ok: true, triples: await options.load(iri) });
+          const document = await options.load(iri);
+          loaded.set(iri, {
+            ok: true,
+            triples: document.triples,
+            dataset: {
+              defaultTriples: document.defaultTriples,
+              namedGraphs: document.namedGraphs,
+            },
+          });
         } catch (error) {
           loaded.set(iri, { ok: false, error });
         }

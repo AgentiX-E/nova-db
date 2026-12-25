@@ -24,6 +24,7 @@ import {
   RemoteGraphClient,
   parseRdfDocument,
   parseNTriples,
+  type RdfTriple,
 } from '../src/ontology/index.ts';
 
 const RDF_NQUADS = 'application/n-quads';
@@ -187,6 +188,19 @@ function multipartBody(
   return Buffer.concat([joined, Buffer.from(`\r\n--${boundary}--\r\n`)]);
 }
 
+function serializedTriples(triples: readonly RdfTriple[]): string[] {
+  return triples.map((triple) => {
+    const subject = triple.subject.kind === 'iri' ? `<${triple.subject.iri}>` : `_:${triple.subject.label}`;
+    const object =
+      triple.object.kind === 'iri'
+        ? `<${triple.object.iri}>`
+        : triple.object.kind === 'bnode'
+          ? `_:${triple.object.label}`
+          : `"${triple.object.value}"`;
+    return `${subject} <${triple.predicate}> ${object}`;
+  });
+}
+
 function serialized(part: ResolvedGraphStorePart): string[] {
   return part.triples.map((triple) => {
     const subject = triple.subject.kind === 'iri' ? `<${triple.subject.iri}>` : `_:${triple.subject.label}`;
@@ -275,19 +289,14 @@ test('parseRdfDocument and remote graph clients accept N-Quads and TriG graph do
     assert.equal(trigDoc.triples.length, 1);
     assert.deepEqual(trigDoc.triples[0]!.subject, { kind: 'iri', iri: `${docs.url}/rel` });
 
-    const namedNq = await expectAsyncError(
-      client.fetchRemoteGraph(`${docs.url}/named.nq`, watermark),
-      'BAD_FEDERATED_RESPONSE',
-      422,
-    );
-    assert.equal(namedNq.context?.['reason'], 'dataset-named-graph');
-    assert.equal(namedNq.context?.['namedGraphs'], 1);
-    const namedTrig = await expectAsyncError(
-      client.fetchRemoteGraph(`${docs.url}/named.trig`, watermark),
-      'BAD_FEDERATED_RESPONSE',
-      422,
-    );
-    assert.equal(namedTrig.context?.['reason'], 'dataset-named-graph');
+    const namedNq = await client.fetchRemoteGraph(`${docs.url}/named.nq`, watermark);
+    assert.deepEqual(serializedTriples(namedNq.triples), ['<urn:x> <urn:p> "nx"']);
+    assert.equal(namedNq.namedGraphs.size, 1);
+    assert.deepEqual(serializedTriples(namedNq.namedGraphs.get('urn:g')!), ['<urn:x> <urn:p> "nx"']);
+    const namedTrig = await client.fetchRemoteGraph(`${docs.url}/named.trig`, watermark);
+    assert.deepEqual(serializedTriples(namedTrig.triples), ['<urn:x> <urn:p> "nx"']);
+    assert.deepEqual(serializedTriples(namedTrig.namedGraphs.get('urn:g')!), ['<urn:x> <urn:p> "nx"']);
+    assert.equal(trigDoc.namedGraphs.size, 0);
     const unsupported = await expectAsyncError(
       client.fetchRemoteGraph(`${docs.url}/data.html`, watermark),
       'SPARQL_UNSUPPORTED_MEDIA_TYPE',
@@ -295,18 +304,17 @@ test('parseRdfDocument and remote graph clients accept N-Quads and TriG graph do
     );
     assert.deepEqual(unsupported.context?.['supported'], REMOTE_GRAPH_MEDIA_TYPES);
 
-    assert.deepEqual(await loader(`${docs.url}/data.nq`), parseNTriples('<urn:nq> <urn:p> "nq" .'));
-    assert.deepEqual(
-      await loader(`${docs.url}/data.trig`),
-      parseNTriples(`<${docs.url}/rel> <urn:p> "trig" .`),
-    );
-    const loadNamed = await expectAsyncError(
-      loader(`${docs.url}/named.trig`),
-      'SPARQL_UPDATE_FAILED',
-      409,
-    );
-    assert.equal(loadNamed.context?.['reason'], 'dataset-named-graph');
-    assert.equal(loadNamed.context?.['operation'], 'load');
+    const loadedNq = await loader(`${docs.url}/data.nq`);
+    assert.deepEqual(serializedTriples(loadedNq.triples), ['<urn:nq> <urn:p> "nq"']);
+    assert.deepEqual(serializedTriples(loadedNq.defaultTriples), ['<urn:nq> <urn:p> "nq"']);
+    assert.equal(loadedNq.namedGraphs.size, 0);
+    const loadedTrig = await loader(`${docs.url}/data.trig`);
+    assert.deepEqual(serializedTriples(loadedTrig.triples), [`<${docs.url}/rel> <urn:p> "trig"`]);
+    assert.deepEqual(serializedTriples(loadedTrig.defaultTriples), [`<${docs.url}/rel> <urn:p> "trig"`]);
+    const loadNamed = await loader(`${docs.url}/named.trig`);
+    assert.deepEqual(serializedTriples(loadNamed.triples), ['<urn:x> <urn:p> "nx"']);
+    assert.deepEqual(serializedTriples(loadNamed.defaultTriples), []);
+    assert.deepEqual(serializedTriples(loadNamed.namedGraphs.get('urn:g')!), ['<urn:x> <urn:p> "nx"']);
     const loadUnsupported = await expectAsyncError(
       loader(`${docs.url}/data.html`),
       'SPARQL_UNSUPPORTED_MEDIA_TYPE',
@@ -321,7 +329,7 @@ test('parseRdfDocument and remote graph clients accept N-Quads and TriG graph do
   }
 });
 
-test('remote FROM, USING and LOAD consume N-Quads/TriG default graphs and reject named graphs atomically', async () => {
+test('remote FROM, USING and LOAD consume N-Quads/TriG graph documents and project named-graph datasets to union graphs', async () => {
   const docs = await startDocumentServer((request) => {
     const path = new URL(request.url, 'http://doc.invalid').pathname;
     if (path === '/fnq.nq') {
@@ -376,8 +384,10 @@ test('remote FROM, USING and LOAD consume N-Quads/TriG default graphs and reject
       { 'content-type': 'application/sparql-query', accept: 'application/sparql-results+json' },
       `SELECT ?o FROM <${docs.url}/named.trig> WHERE { ?s ?p ?o }`,
     );
-    assert.equal(namedFrom.status, 422, namedFrom.text);
-    assert.equal(namedFrom.json!['code'], 'BAD_FEDERATED_RESPONSE');
+    assert.equal(namedFrom.status, 200, namedFrom.text);
+    assert.deepEqual((namedFrom.json!['results'] as { bindings: unknown[] }).bindings, [
+      { o: { type: 'literal', value: 'inner' } },
+    ]);
     assert.equal(docs.requests[0]!.headers.accept, REMOTE_GRAPH_ACCEPT_HEADER);
 
     const using = await call(
@@ -400,12 +410,13 @@ test('remote FROM, USING and LOAD consume N-Quads/TriG default graphs and reject
       'POST',
       '/sparql',
       { 'content-type': 'application/sparql-update' },
-      `INSERT { GRAPH <urn:never> { ?s ?p ?o } } USING <${docs.url}/named.trig> WHERE { ?s ?p ?o }`,
+      `INSERT { GRAPH <urn:projected> { ?s ?p ?o } } USING <${docs.url}/named.trig> WHERE { ?s ?p ?o }`,
     );
-    assert.equal(namedUsing.status, 422, namedUsing.text);
-    assert.equal(namedUsing.json!['code'], 'BAD_FEDERATED_RESPONSE');
-    assert.equal(ts.server.engine.lsn, lsnBefore);
-    assert.equal((await graphText(ts.base, 'urn:never')).status, 404);
+    assert.equal(namedUsing.status, 204, namedUsing.text);
+    assert.ok(ts.server.engine.lsn > lsnBefore);
+    const projected = await graphText(ts.base, 'urn:projected');
+    assert.equal(projected.text, '<urn:inner> <urn:label> "inner" .\n');
+    assert.equal((await graphText(ts.base, `${docs.url}/named.trig`)).status, 404);
 
     const load = await call(
       ts.base,
@@ -427,10 +438,10 @@ test('remote FROM, USING and LOAD consume N-Quads/TriG default graphs and reject
       { 'content-type': 'application/sparql-update' },
       `LOAD <${docs.url}/named.trig> INTO GRAPH <urn:loaded2>`,
     );
-    assert.equal(namedLoad.status, 409, namedLoad.text);
-    assert.equal(namedLoad.json!['code'], 'SPARQL_UPDATE_FAILED');
-    assert.equal(ts.server.engine.lsn, lsnBeforeLoad);
-    assert.equal((await graphText(ts.base, 'urn:loaded2')).status, 404);
+    assert.equal(namedLoad.status, 204, namedLoad.text);
+    assert.ok(ts.server.engine.lsn > lsnBeforeLoad);
+    const loaded2 = await graphText(ts.base, 'urn:loaded2');
+    assert.equal(loaded2.text, '<urn:inner> <urn:label> "inner" .\n');
   } finally {
     await ts.close();
     await docs.close();

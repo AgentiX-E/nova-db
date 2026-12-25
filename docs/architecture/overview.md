@@ -1732,16 +1732,21 @@ error and no commit. Without a resolver, a bound variable endpoint fails closed 
 `422 SERVICE_IRI_NOT_ALLOWED` and `context.iri`/`context.degraded: false`. The update response
 remains `204` with the atomic commit LSN.
 
-Remote RDF graph dataset media (D-N6al). `parseRdfDocument` parses an RDF body by media type and
-reports either a single graph (N-Triples, Turtle, RDF/XML) or a dataset payload (N-Quads, TriG).
-`RemoteGraphClient` and the `LOAD` loader advertise `application/n-quads;q=0.7` and
-`application/trig;q=0.7` in their Accept headers and accept dataset media only when the document has
-no named graphs: the default graph becomes the referenced graph and TriG relative IRIs resolve
-against the final document URL or `Content-Location` (the loader resolves every media against the
-fetched URL as well). A dataset with named graphs is refused without partial application, as `422
-BAD_FEDERATED_RESPONSE` (`reason: "dataset-named-graph"`) for `FROM`/`FROM NAMED`/`USING` and `409
-SPARQL_UPDATE_FAILED` (`operation: "load"`) for `LOAD`, so updates keep their LSN and dataset
-unchanged. Multipart Graph Store parts accept N-Quads and TriG under the same four-tuple rule as
+Remote RDF graph dataset media (D-N6al, named graphs D-N6ar). `parseRdfDocument` parses an RDF body
+by media type and reports either a single graph (N-Triples, Turtle, RDF/XML) or a dataset payload
+(N-Quads, TriG). `RemoteGraphClient` and the `LOAD` loader advertise `application/n-quads;q=0.7` and
+`application/trig;q=0.7` in their Accept headers and accept dataset media with or without named
+graphs: TriG relative IRIs resolve against the final document URL or `Content-Location` (the loader
+resolves every media against the fetched URL as well). The W3C specs are silent on dataset documents
+at graph slots, so NovaDB documents its resolution (D-N6ar): a single-graph slot (`FROM`, `FROM
+NAMED`, `USING`, `USING NAMED`, `LOAD ... INTO GRAPH`) receives the union graph of the document (the
+default graph merged with every named graph, normalized, blank-node identity preserved across the
+document's graphs), while a bare `LOAD` imports the whole dataset into the Graph Store
+(`SparqlLoadedDocument` carries `triples`, `defaultTriples` and `namedGraphs`; the `LOAD` branch of
+`applySparqlUpdate` merges the default graph into the default graph and each named graph into the
+store graph of the same name, keeps existing triples, creates missing graphs and freshens blank
+nodes once across the whole document). Query and `USING` evaluation still never commits fetched
+graphs; a refused or failed update aborts before commit and keeps its LSN and dataset unchanged. Multipart Graph Store parts accept N-Quads and TriG under the same four-tuple rule as
 single-document writes: a default-graph target needs an empty named-graph component, a named target
 needs only that graph and an empty default graph, and `.nq`/`.nquads`/`.trig` filenames infer the
 media type when no part `Content-Type` is present.

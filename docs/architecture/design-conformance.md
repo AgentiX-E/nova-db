@@ -5445,7 +5445,8 @@ document faces over committed ontology records, with an `ontology` startup block
   negative update syntax, 94/94 update evaluation; regimes 36/36 `RDFS`, 3/3 `RDF`, 1/1 `D`, 26/26
   `OWL-Direct`).
 - **Honest remaining.** Remote graph documents with named graphs (dataset-level dereferencing for
-  `FROM NAMED`/`LOAD INTO GRAPH` across multiple graphs) are refused rather than imported; update
+  `FROM NAMED`/`LOAD INTO GRAPH` across multiple graphs) are refused rather than imported
+  (addressed by D-N6ar below); update
   `SERVICE ?var` remains refused, update OWL entailment remains refused, `owl-rdf-based` has no
   independent rule set, `FROM`/`FROM NAMED` are not accepted inside update programs (SPARQL 1.1
   Update uses `USING`/`USING NAMED`), and RIF, classification cache and streaming MIME parsing
@@ -5622,7 +5623,7 @@ document faces over committed ontology records, with an `ontology` startup block
   remaining lists that paired "update-time `FROM`/`FROM NAMED`" with streaming MIME parsing
   were stale and are removed; update-time `USING`/`USING NAMED` dereferencing was already
   implemented.
-- **Honest remaining.** Named-graph dataset import, update-time OWL entailment (addressed by D-N6ap below),
+- **Honest remaining.** Named-graph dataset import (addressed by D-N6ar below), update-time OWL entailment (addressed by D-N6ap below),
   `owl-rdf-based` independent rule sets, RIF, cross-volume cache protocol and cost models, the
   remaining D-O3 coverage packages and Workbench/AI endpoint ablations remain open; part bodies
   are still buffered per part until the atomic commit (the raw request is no longer buffered as
@@ -5683,7 +5684,7 @@ document faces over committed ontology records, with an `ontology` startup block
   positive syntax, 41/41 negative syntax, 327/327 query evaluation with 4 named unsupported RIF,
   42/42 positive update syntax, 21/21 negative update syntax, 94/94 update evaluation; regimes
   3/3 `RDF`, 36/36 `RDFS`, 1/1 `D`, 26/26 `OWL-Direct`).
-- **Honest remaining.** Named-graph dataset import, `owl-rdf-based` independent rule sets and
+- **Honest remaining.** Named-graph dataset import (addressed by D-N6ar below), `owl-rdf-based` independent rule sets and
   classification cache, RIF, cross-volume cache protocol and cost models, the remaining D-O3
   coverage packages and Workbench/AI endpoint ablations remain open; part bodies are still
   buffered per part until the atomic commit. OWL update evaluation shares the query-side flat
@@ -5720,10 +5721,73 @@ document faces over committed ontology records, with an `ontology` startup block
   3.1.1 references that record earlier releases in this file.
 - **Honest remaining.** NovaDB still consumes only the upstream `audit`/`auth`/`core`/cluster
   and federation primitives; the new 3.2.0 rolling-upgrade planners, extension-upgrade
-  orchestrator and control endpoints are not adopted yet. Named-graph dataset import,
+  orchestrator and control endpoints are not adopted yet. Named-graph dataset import (addressed
+  by D-N6ar below),
   `owl-rdf-based` independent rule sets and classification cache, RIF, cross-volume cache
   protocol and cost models, the remaining D-O3 coverage packages and Workbench/AI endpoint
   ablations remain open.
+
+## D-N6ar corrections (named-graph dataset import)
+
+- **Gap.** D-N6al accepted N-Quads and TriG documents only when their named-graph component was
+  empty and refused every other dataset document (`BAD_FEDERATED_RESPONSE` with
+  `reason: "dataset-named-graph"` for `FROM`/`FROM NAMED`/`USING`, `SPARQL_UPDATE_FAILED` with the
+  same reason for `LOAD`). The W3C SPARQL 1.1 Query, Update and Entailment documents never define
+  what a dataset document means at a graph slot (they only say that a graph IRI identifies one
+  graph), and the Update `LOAD` operation defines loading one document into one graph slot. The
+  refusal therefore left every multi-graph N-Quads/TriG document unusable, including whole-dataset
+  `LOAD` into the Graph Store.
+- **Implementation.** `packages/node/src/ontology/federation/remote-graph.ts` keeps the dataset
+  split on `RemoteGraphDocument` (`triples` is the normalized union graph of the document and
+  `namedGraphs` holds the named graphs) and caches both on TTL hits and `304` revalidation.
+  `packages/node/src/http/sparql-loader.ts` returns `SparqlLoadedDocument`
+  (`packages/node/src/ontology/algebra/sparql.ts`): the union graph in `triples` plus the dataset
+  split in `defaultTriples`/`namedGraphs` (a graph document reports its graph as both
+  `triples` and `defaultTriples` with no named graphs). `SparqlLoadResult` carries an optional
+  `dataset` payload, `store/engine.ts` forwards the loader document and the `LOAD` branch of
+  `applySparqlUpdate` imports a dataset document loaded without `INTO GRAPH` as a dataset: the
+  default graph merges into the default graph and every named graph merges into the store graph
+  of the same name (created when absent, existing triples kept), freshened with one blank-node
+  mapping shared across the imported graphs. Every single-graph slot (`FROM`, `FROM NAMED`,
+  `USING`, `USING NAMED`, `LOAD ... INTO GRAPH`) receives the union graph, so dataset clauses and
+  `USING` keep their existing graph semantics and never register the document's named graphs
+  under their own names.
+- **Correctness.** Union projection is lossless and deterministic: the document's default graph
+  and every named graph contribute to the single graph slot, duplicates collapse through
+  `normalizeTriples`, and blank-node identity is preserved across the document's graphs (a blank
+  node linking a default-graph triple and a named-graph triple still joins after projection, and
+  a shared blank node across the store and the imported dataset stays distinct after freshening).
+  Query and `USING` evaluation still never commit the dereferenced document; `LOAD` keeps its
+  union-not-replace semantics, so an existing graph keeps its triples, a repeated `LOAD` adds only
+  fresh blank-node triples, and a failed or refused operation still aborts before commit with the
+  LSN unchanged. The dataset split is cached with the document, so TTL hits and `304` responses
+  return the same union graph and named graphs as the original fetch.
+- **Tests and gate evidence.** `packages/node/test/dataset-import.test.ts` (5 tests, no mocks)
+  covers `applySparqlUpdate` dataset import (default-graph merge, named-graph creation and merge,
+  shared fresh blank node across the imported graphs, union into `INTO GRAPH`, dataset payload
+  without named graphs, graph-document payload), `RemoteGraphClient` TTL hit and `304`
+  revalidation retaining named graphs, real HTTP `FROM`/`FROM NAMED` over a TriG dataset
+  (union-graph join through a shared blank node, both labels visible, named slot named by the
+  clause IRI), real HTTP `USING`/`USING NAMED` over a TriG dataset (union entries copied, document
+  and named graph never committed) and real HTTP `LOAD` of TriG and N-Quads datasets (default and
+  named graphs imported, pre-existing graph merged, shared blank node across the imported graphs,
+  idempotent ground triples, `INTO GRAPH` union). `remote-dataset-media.test.ts` now asserts the
+  union projection and the loader dataset split instead of the old refusals. Local `pnpm run
+  verify` exits 0 with 1107 tests (1106 pass, one `psql` skip, zero fail), all 145 source files at
+  or above 95 percent in all four dimensions (116 at 100 percent; statements/branches/functions/lines:
+  `ontology/federation/remote-graph.ts` 100/99.2/100/100, `http/sparql-loader.ts` 100/100/100/100,
+  `ontology/algebra/sparql.ts` 98.9/97.33/100/98.9, `store/engine.ts` 99.94/98.86/100/99.94).
+  `pnpm run verify:sparql` exits 0 with unchanged readings (68/68 positive syntax, 41/41 negative
+  syntax, 327/327 query evaluation with 4 named unsupported RIF, 42/42 positive update syntax,
+  21/21 negative update syntax, 94/94 update evaluation; regimes 3/3 `RDF`, 36/36 `RDFS`, 1/1 `D`,
+  26/26 `OWL-Direct`).
+- **Honest remaining.** The W3C suite has no dataset-document graph-slot cases, so the union
+  projection is documented as NovaDB's resolution rather than a spec-mandated behavior; dataset
+  clauses still never expose a document's named graphs under their own names, and `LOAD` now
+  imports them only when no `INTO GRAPH` target is given. `owl-rdf-based` independent rule sets
+  and classification cache, RIF, per-part streaming multipart bodies with the remaining MIME
+  parameters, cross-volume cache protocol and cost models, the remaining D-O3 coverage packages
+  and Workbench/AI endpoint ablations remain open.
 
 ## Rules for future iterations
 

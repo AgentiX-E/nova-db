@@ -441,9 +441,10 @@ SPARQL-DL fragment over the current default graph and refuse `WITH`/`USING`/`SER
 `422 E_SEMANTIC_UNSUPPORTED`), passed as a URL parameter on `application/sparql-update` bodies or as a
 form field on form `update=` requests and echoed in `x-nova-entailment`. Remote graph dereferencing
 for `FROM`/`FROM NAMED`, `USING`/`USING NAMED` and `LOAD` also accepts `application/n-quads` and
-`application/trig` documents without named graphs (their default graph is used); a named-graph
-dataset is refused with `BAD_FEDERATED_RESPONSE` or `SPARQL_UPDATE_FAILED` and abort leaves the
-dataset and LSN unchanged. Graph Store multipart bodies may use `multipart/form-data`,
+`application/trig` documents with or without named graphs: a single-graph slot receives the union
+graph of the document (default graph plus every named graph, shared blank nodes), while a bare
+`LOAD` imports the whole dataset into the Graph Store (default graph plus each named graph into the
+graph of the same name); failed updates leave the dataset and LSN unchanged. Graph Store multipart bodies may use `multipart/form-data`,
 `multipart/related` (`type` required, `start` Content-ID ordering) or `multipart/mixed`, with
 folded part headers, RFC 2231/2047 parameter decoding, US-ASCII charsets and `Content-Location`
 base IRIs; malformed parameters or locations answer `400 E_VALIDATION_FAILED` with no write. The multipart body is parsed incrementally: a malformed part header answers `400` before the part body or the request completes, while valid parts commit atomically.

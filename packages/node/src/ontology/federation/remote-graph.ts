@@ -8,7 +8,7 @@ import type {
 } from '@agentix-e/novadb-specs';
 import { NovaError } from '../../errors.ts';
 import type { RdfTriple } from '../semantics/ontology.ts';
-import { parseNQuads, parseNTriples } from '../semantics/ontology.ts';
+import { normalizeTriples, parseNQuads, parseNTriples } from '../semantics/ontology.ts';
 import { parseTrig, parseTurtle } from '../semantics/turtle.ts';
 import { parseRdfXml } from '../semantics/rdfxml.ts';
 import {
@@ -86,12 +86,22 @@ interface CachedGraphDocument {
   readonly lastModified: string | null;
   readonly bodyDigest: string;
   readonly anchor: QueryAnchor;
+  readonly namedGraphs: ReadonlyMap<string, readonly RdfTriple[]>;
   readonly storedAt: number;
 }
 
-/** Remote RDF graph document dereferenced for FROM / FROM NAMED plus its fetch anchor. */
+const NO_NAMED_GRAPHS: ReadonlyMap<string, readonly RdfTriple[]> = new Map();
+
+/**
+ * Remote RDF document dereferenced for FROM / FROM NAMED, update USING and
+ * LOAD plus its fetch anchor. `triples` is the union graph of the document:
+ * the graph itself for graph media, or the dataset's default graph merged
+ * with every named graph for dataset media (N-Quads, TriG). `namedGraphs`
+ * holds the dataset named graphs and is empty for graph documents.
+ */
 export interface RemoteGraphDocument {
   readonly triples: readonly RdfTriple[];
+  readonly namedGraphs: ReadonlyMap<string, readonly RdfTriple[]>;
   readonly anchor: QueryAnchor;
 }
 
@@ -225,7 +235,7 @@ export class RemoteGraphClient {
     ) {
       this.#stats.ttlHits += 1;
       this.#touchGraph(cacheKey, cached);
-      return { triples: cached.triples, anchor: cached.anchor };
+      return { triples: cached.triples, namedGraphs: cached.namedGraphs, anchor: cached.anchor };
     }
     const denial = this.#state.reserve(now, endpointKey);
     if (denial !== null) {
@@ -299,7 +309,7 @@ export class RemoteGraphClient {
       };
       this.#stats.revalidations += 1;
       this.#storeGraph(cacheKey, { ...cached, anchor, storedAt: Date.now() });
-      return { triples: cached.triples, anchor };
+      return { triples: cached.triples, namedGraphs: cached.namedGraphs, anchor };
     }
     if (response.status === 401) {
       throw new NovaError(
@@ -322,7 +332,6 @@ export class RemoteGraphClient {
       if (resolved !== null) baseIri = resolved.toString();
     }
     const parsed = parseRdfDocument(mediaType, response.body, baseIri);
-    let triples: readonly RdfTriple[];
     if (parsed.kind === 'unsupported') {
       throw new NovaError(
         'SPARQL_UNSUPPORTED_MEDIA_TYPE',
@@ -330,19 +339,14 @@ export class RemoteGraphClient {
         { contentType: mediaType, supported: REMOTE_GRAPH_MEDIA_TYPES },
       );
     }
+    let triples: readonly RdfTriple[];
+    let namedGraphs: ReadonlyMap<string, readonly RdfTriple[]> = NO_NAMED_GRAPHS;
     if (parsed.kind === 'dataset') {
-      if (parsed.namedGraphs.size > 0) {
-        throw new NovaError(
-          'BAD_FEDERATED_RESPONSE',
-          `graph source ${endpointKey} returned a dataset with named graphs`,
-          {
-            reason: 'dataset-named-graph',
-            contentType: mediaType,
-            namedGraphs: parsed.namedGraphs.size,
-          },
-        );
-      }
-      triples = parsed.defaultTriples;
+      namedGraphs = parsed.namedGraphs;
+      triples = normalizeTriples([
+        ...parsed.defaultTriples,
+        ...[...namedGraphs.values()].flat(),
+      ]);
     } else {
       triples = parsed.triples;
     }
@@ -372,6 +376,7 @@ export class RemoteGraphClient {
     };
     const entry: CachedGraphDocument = {
       triples,
+      namedGraphs,
       etag: response.etag,
       lastModified: response.lastModified,
       bodyDigest,
@@ -381,7 +386,7 @@ export class RemoteGraphClient {
     if (response.etag !== null || response.lastModified !== null || this.#config.cache.ttlMs > 0) {
       this.#storeGraph(cacheKey, entry);
     }
-    return { triples, anchor };
+    return { triples, namedGraphs, anchor };
   }
 
   async #fetchRemoteGraphResponse(

@@ -9,8 +9,10 @@ import {
   RDF_TURTLE_MEDIA_TYPE,
   RDF_XML_MEDIA_TYPE,
   normalizeServiceEndpoint,
+  normalizeTriples,
   parseRdfDocument,
   type RdfTriple,
+  type SparqlLoadedDocument,
 } from '../ontology/index.ts';
 
 /** Media types accepted for documents referenced by SPARQL Update LOAD. */
@@ -22,8 +24,10 @@ const SPARQL_LOAD_INPUT_TYPES: readonly string[] = [
   RDF_TRIG_MEDIA_TYPE,
 ];
 
-/** Resolves one LOAD document IRI into flat RDF triples. */
-export type SparqlGraphLoader = (iri: string) => Promise<readonly RdfTriple[]>;
+const NO_NAMED_GRAPHS: ReadonlyMap<string, readonly RdfTriple[]> = new Map();
+
+/** Resolves one LOAD document IRI into its graph or dataset payload. */
+export type SparqlGraphLoader = (iri: string) => Promise<SparqlLoadedDocument>;
 
 interface LoadHttpResponse {
   readonly status: number;
@@ -72,7 +76,7 @@ function getRdfDocument(
  * token and the federation timeout.
  */
 export function createSparqlGraphLoader(federation: ServiceFederationConfig): SparqlGraphLoader {
-  return async (iri: string): Promise<readonly RdfTriple[]> => {
+  return async (iri: string): Promise<SparqlLoadedDocument> => {
     const endpointKey = normalizeServiceEndpoint(iri);
     if (endpointKey === null || !federation.allow.includes(endpointKey)) {
       throw new NovaError('SERVICE_IRI_NOT_ALLOWED', `graph source ${iri} is not allowed`, {
@@ -110,20 +114,15 @@ export function createSparqlGraphLoader(federation: ServiceFederationConfig): Sp
       );
     }
     if (parsed.kind === 'dataset') {
-      if (parsed.namedGraphs.size > 0) {
-        throw new NovaError(
-          'SPARQL_UPDATE_FAILED',
-          `graph source ${endpointKey} returned a dataset with named graphs`,
-          {
-            operation: 'load',
-            iri,
-            reason: 'dataset-named-graph',
-            namedGraphs: parsed.namedGraphs.size,
-          },
-        );
-      }
-      return parsed.defaultTriples;
+      return {
+        triples: normalizeTriples([
+          ...parsed.defaultTriples,
+          ...[...parsed.namedGraphs.values()].flat(),
+        ]),
+        defaultTriples: normalizeTriples(parsed.defaultTriples),
+        namedGraphs: parsed.namedGraphs,
+      };
     }
-    return parsed.triples;
+    return { triples: parsed.triples, defaultTriples: parsed.triples, namedGraphs: NO_NAMED_GRAPHS };
   };
 }

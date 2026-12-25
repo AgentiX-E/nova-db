@@ -4834,9 +4834,35 @@ export interface SparqlUpdateDataset {
   readonly namedGraphs: ReadonlyMap<string, readonly RdfTriple[]>;
 }
 
+/**
+ * Dataset payload of one pre-fetched LOAD document. When present with a
+ * non-empty `namedGraphs` map, a `LOAD` without `INTO GRAPH` targets the Graph
+ * Store and imports the dataset as a dataset: `defaultTriples` merge into the
+ * default graph and every named graph merges into the store graph of the same
+ * name. Single-graph targets (`LOAD ... INTO GRAPH`) and graph documents use
+ * `SparqlLoadResult.triples` (the union graph).
+ */
+export interface SparqlLoadedDataset {
+  readonly defaultTriples: readonly RdfTriple[];
+  readonly namedGraphs: ReadonlyMap<string, readonly RdfTriple[]>;
+}
+
+/**
+ * One resolved LOAD document: the union graph in `triples` plus the dataset
+ * split in `defaultTriples`/`namedGraphs` (a graph document reports its graph
+ * as both `triples` and `defaultTriples` with no named graphs).
+ */
+export interface SparqlLoadedDocument extends SparqlLoadedDataset {
+  readonly triples: readonly RdfTriple[];
+}
+
 /** Outcome of pre-fetching one LOAD document. */
 export type SparqlLoadResult =
-  | { readonly ok: true; readonly triples: readonly RdfTriple[] }
+  | {
+      readonly ok: true;
+      readonly triples: readonly RdfTriple[];
+      readonly dataset?: SparqlLoadedDataset;
+    }
   | { readonly ok: false; readonly error: unknown };
 
 /** Options controlling SPARQL Update execution. */
@@ -5709,13 +5735,25 @@ export function applySparqlUpdate(
             reason: 'load-failed',
           });
         }
-        const fresh = freshenTriples(normalizeTriples(entry.triples));
-        if (operation.target === null) defaultGraph.push(...fresh);
-        else {
-          namedGraphs.set(operation.target, [
-            ...(namedGraphs.get(operation.target) ?? []),
-            ...fresh,
-          ]);
+        const mapping = new Map<string, RdfBnode>();
+        const dataset = entry.dataset;
+        if (operation.target === null && dataset !== undefined && dataset.namedGraphs.size > 0) {
+          defaultGraph.push(...freshenTriples(normalizeTriples(dataset.defaultTriples), mapping));
+          for (const [iri, triples] of dataset.namedGraphs) {
+            namedGraphs.set(iri, [
+              ...(namedGraphs.get(iri) ?? []),
+              ...freshenTriples(normalizeTriples(triples), mapping),
+            ]);
+          }
+        } else {
+          const fresh = freshenTriples(normalizeTriples(entry.triples), mapping);
+          if (operation.target === null) defaultGraph.push(...fresh);
+          else {
+            namedGraphs.set(operation.target, [
+              ...(namedGraphs.get(operation.target) ?? []),
+              ...fresh,
+            ]);
+          }
         }
         normalizeAll();
         break;

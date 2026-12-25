@@ -1094,14 +1094,14 @@ test('SPARQL graph loader fetches RDF over HTTP within the federation allowlist'
   });
   try {
     const turtle = await loader(`${docs.url}/data.ttl`);
-    assert.deepEqual(serialized(turtle), ['<urn:doc> <urn:label> "turtle"']);
+    assert.deepEqual(serialized(turtle.triples), ['<urn:doc> <urn:label> "turtle"']);
     assert.equal(docs.requests[0]!.authorization, 'Bearer secret-token');
     assert.ok(docs.requests[0]!.accept!.includes(RDF_TURTLE_MEDIA_TYPE));
 
-    assert.deepEqual(serialized(await loader(`${docs.url}/data.nt`)), ['<urn:doc> <urn:label> "ntriples"']);
-    assert.deepEqual(serialized(await loader(`${docs.url}/data.rdf`)), ['<urn:doc> <urn:ex#label> "rdfxml"']);
+    assert.deepEqual(serialized((await loader(`${docs.url}/data.nt`)).triples), ['<urn:doc> <urn:label> "ntriples"']);
+    assert.deepEqual(serialized((await loader(`${docs.url}/data.rdf`)).triples), ['<urn:doc> <urn:ex#label> "rdfxml"']);
     // Missing content type defaults to Turtle.
-    assert.deepEqual(serialized(await loader(`${docs.url}/notype`)), ['<urn:doc> <urn:label> "notype"']);
+    assert.deepEqual(serialized((await loader(`${docs.url}/notype`)).triples), ['<urn:doc> <urn:label> "notype"']);
 
     await assert.rejects(
       () => loader(`${docs.url}/data.html`),
