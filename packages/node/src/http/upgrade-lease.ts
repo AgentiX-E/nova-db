@@ -5,7 +5,8 @@
  * After a restart the node forgets which version it handed over to, so an
  * idempotent upgrade replay reloads the already-active module, and a pending
  * retire or rollback cannot be completed. Every committed control operation
- * snapshots the active and retiring version per slot into one atomically
+ * snapshots the active and retiring version per slot, together with the
+ * observed activation and retirement timestamps, into one atomically
  * replaced JSON file. On startup the surface restores a checkpoint only when
  * the host configuration still names the checkpoint's active version, because
  * a configuration that moved on means the host is already running a different
@@ -25,8 +26,11 @@ export const EXTENSION_UPGRADE_LEASE_FILE = 'extension-upgrade-leases.json';
 /** Version string shape shared by checkpoint validation and upgrade requests. */
 export const EXTENSION_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
 
-/** Checkpoint schema version written to and required from disk. */
-export const EXTENSION_UPGRADE_LEASE_SCHEMA = 1;
+/** Checkpoint schema version written to disk. Schema 1 remains readable. */
+export const EXTENSION_UPGRADE_LEASE_SCHEMA = 2;
+
+/** Oldest checkpoint schema still accepted when restoring leases. */
+export const MIN_EXTENSION_UPGRADE_LEASE_SCHEMA = 1;
 
 /** Longest slot id accepted in a checkpoint. */
 const MAX_LEASE_SLOT_ID_LENGTH = 64;
@@ -37,6 +41,10 @@ export interface ExtensionSlotLease {
   readonly active: string;
   /** Older version still draining references, when one is retained. */
   readonly retiring?: string;
+  /** Epoch ms when the active version took the lease, when observed. */
+  readonly activeSince?: number;
+  /** Epoch ms when the retiring version started draining, when observed. */
+  readonly retiringSince?: number;
 }
 
 export interface ExtensionLeaseCheckpoint {
@@ -50,6 +58,10 @@ export interface ExtensionUpgradeLeaseStoreOptions {
 
 function validVersion(value: unknown): value is string {
   return typeof value === 'string' && EXTENSION_VERSION_PATTERN.test(value);
+}
+
+function validTimestamp(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
 /**
@@ -80,7 +92,13 @@ export class ExtensionUpgradeLeaseStore {
       return {};
     }
     if (!isPlainObject(parsed)) return {};
-    if (parsed['schema'] !== EXTENSION_UPGRADE_LEASE_SCHEMA) return {};
+    const schema = parsed['schema'];
+    if (
+      schema !== MIN_EXTENSION_UPGRADE_LEASE_SCHEMA &&
+      schema !== EXTENSION_UPGRADE_LEASE_SCHEMA
+    ) {
+      return {};
+    }
     const rawSlots = parsed['slots'];
     if (!isPlainObject(rawSlots)) return {};
     const slots: Record<string, ExtensionSlotLease> = {};
@@ -89,13 +107,22 @@ export class ExtensionUpgradeLeaseStore {
       if (!isPlainObject(rawLease)) continue;
       const active = rawLease['active'];
       if (!validVersion(active)) continue;
+      const activeSince = rawLease['activeSince'];
+      if (activeSince !== undefined && !validTimestamp(activeSince)) continue;
       const retiring = rawLease['retiring'];
       if (retiring === undefined) {
-        slots[slotId] = { active };
+        slots[slotId] = { active, ...(activeSince === undefined ? {} : { activeSince }) };
         continue;
       }
       if (!validVersion(retiring) || retiring === active) continue;
-      slots[slotId] = { active, retiring };
+      const retiringSince = rawLease['retiringSince'];
+      if (retiringSince !== undefined && !validTimestamp(retiringSince)) continue;
+      slots[slotId] = {
+        active,
+        retiring,
+        ...(activeSince === undefined ? {} : { activeSince }),
+        ...(retiringSince === undefined ? {} : { retiringSince }),
+      };
     }
     return slots;
   }

@@ -130,6 +130,21 @@ function leaseBody(result: HttpResult): Record<string, unknown> {
   return results['lease'] as Record<string, unknown>;
 }
 
+function leaseShape(result: HttpResult): Record<string, unknown> {
+  const lease = leaseBody(result);
+  const shaped: Record<string, unknown> = { ...lease };
+  for (const key of ['activeSince', 'retiringSince']) {
+    const value = shaped[key];
+    shaped[key] =
+      value === null
+        ? null
+        : typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+          ? 'timestamp'
+          : value;
+  }
+  return shaped;
+}
+
 function auditRecord(
   slotId: string,
   outcome: Record<string, unknown>,
@@ -326,22 +341,57 @@ test('lease checkpoint store validates schema and replaces the file atomically',
     assert.deepEqual(store.read(), {});
     assert.equal(
       store.write({
-        monitor: { active: '2.0.0', retiring: '1.0.0' },
+        monitor: { active: '2.0.0', retiring: '1.0.0', activeSince: 10, retiringSince: 20 },
         ai: { active: '1.0.0' },
       }),
       true,
     );
     assert.deepEqual(store.read(), {
-      monitor: { active: '2.0.0', retiring: '1.0.0' },
+      monitor: { active: '2.0.0', retiring: '1.0.0', activeSince: 10, retiringSince: 20 },
       ai: { active: '1.0.0' },
+    });
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), {
+      schema: 2,
+      slots: {
+        monitor: { active: '2.0.0', retiring: '1.0.0', activeSince: 10, retiringSince: 20 },
+        ai: { active: '1.0.0' },
+      },
     });
     assert.equal(store.write({ monitor: { active: '3.0.0' } }), true);
     assert.deepEqual(store.read(), { monitor: { active: '3.0.0' } });
 
+    const legacy = {
+      schema: 1,
+      slots: { monitor: { active: '2.0.0', retiring: '1.0.0' } },
+    };
+    writeFileSync(file, JSON.stringify(legacy));
+    assert.deepEqual(store.read(), {
+      monitor: { active: '2.0.0', retiring: '1.0.0' },
+    });
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: 2,
+        slots: {
+          monitor: { active: '2.0.0', retiring: '1.0.0', activeSince: 10, retiringSince: 20 },
+          old: { active: '1.0.0' },
+          badA: { active: '1.0.0', activeSince: -1 },
+          badB: { active: '1.0.0', activeSince: 1.5 },
+          badC: { active: '1.0.0', activeSince: '3' },
+          badD: { active: '1.0.0', retiring: '0.9.0', retiringSince: '2' },
+          badE: { active: '1.0.0', activeSince: 9007199254740992 },
+        },
+      }),
+    );
+    assert.deepEqual(store.read(), {
+      monitor: { active: '2.0.0', retiring: '1.0.0', activeSince: 10, retiringSince: 20 },
+      old: { active: '1.0.0' },
+    });
+
     const malformed: readonly (readonly [string, Record<string, unknown>])[] = [
       ['{truncated', {}],
       ['[]', {}],
-      [JSON.stringify({ schema: 2, slots: { monitor: { active: '1.0.0' } } }), {}],
+      [JSON.stringify({ schema: 3, slots: { monitor: { active: '1.0.0' } } }), {}],
       [JSON.stringify({ schema: 1, slots: [] }), {}],
       [
         JSON.stringify({
@@ -419,6 +469,7 @@ test('surface validates durability options and keeps direct operations consisten
       auditMaxBytes: 250,
       auditKeepArchives: 1,
       leaseFile,
+      now: () => 1234,
     });
     assert.deepEqual(await surface.rollback('unknown'), null);
     assert.deepEqual(await surface.upgrade('unknown', { version: '1.0.0' }), null);
@@ -434,6 +485,8 @@ test('surface validates durability options and keeps direct operations consisten
       active: '2.0.0',
       retiring: null,
       revoked: ['1.0.0'],
+      activeSince: 1234,
+      retiringSince: null,
     });
     assert.throws(
       () => surface.lease('unknown'),
@@ -445,8 +498,8 @@ test('surface validates durability options and keeps direct operations consisten
     assert.equal((await surface.rollback('monitor'))?.rolledBack, false);
     assert.equal(surface.retire('monitor')?.retired, false);
     assert.deepEqual(JSON.parse(readFileSync(leaseFile, 'utf8')), {
-      schema: 1,
-      slots: { monitor: { active: '2.0.0' } },
+      schema: 2,
+      slots: { monitor: { active: '2.0.0', activeSince: 1234 } },
     });
 
     const memory = new ExtensionUpgradeSurface(ports, { auditFile: null, leaseFile: null });
@@ -455,6 +508,8 @@ test('surface validates durability options and keeps direct operations consisten
       active: null,
       retiring: null,
       revoked: [],
+      activeSince: null,
+      retiringSince: null,
     });
     assert.deepEqual(memory.audit('monitor'), { slotId: 'monitor', total: 0, entries: [] });
   } finally {
@@ -479,11 +534,13 @@ test('lease checkpoint restores active and retiring leases across restarts', asy
       retireTimeoutMs: 0,
     });
     assert.equal(outcomeOf(pending)['phase'], 'retiring');
-    assert.deepEqual(leaseBody(await call(first.base, 'GET', '/control/extensions/monitor/lease')), {
+    assert.deepEqual(leaseShape(await call(first.base, 'GET', '/control/extensions/monitor/lease')), {
       slotId: 'monitor',
       active: '2.0.0',
       retiring: '1.0.0',
       revoked: [],
+      activeSince: 'timestamp',
+      retiringSince: 'timestamp',
     });
   } finally {
     await first.close({ keepDir: true });
@@ -494,11 +551,13 @@ test('lease checkpoint restores active and retiring leases across restarts', asy
   secondHarness.live.add('monitor@1.0.0');
   const second = await start(secondHarness.ports, dir);
   try {
-    assert.deepEqual(leaseBody(await call(second.base, 'GET', '/control/extensions/monitor/lease')), {
+    assert.deepEqual(leaseShape(await call(second.base, 'GET', '/control/extensions/monitor/lease')), {
       slotId: 'monitor',
       active: '2.0.0',
       retiring: '1.0.0',
       revoked: [],
+      activeSince: 'timestamp',
+      retiringSince: 'timestamp',
     });
     assertProblem(
       await call(second.base, 'GET', '/control/extensions/monitor/lease?extra=1'),
@@ -535,11 +594,13 @@ test('lease checkpoint restores active and retiring leases across restarts', asy
       slotId: 'monitor',
       retired: true,
     });
-    assert.deepEqual(leaseBody(await call(second.base, 'GET', '/control/extensions/monitor/lease')), {
+    assert.deepEqual(leaseShape(await call(second.base, 'GET', '/control/extensions/monitor/lease')), {
       slotId: 'monitor',
       active: '2.0.0',
       retiring: null,
       revoked: ['1.0.0'],
+      activeSince: 'timestamp',
+      retiringSince: null,
     });
   } finally {
     await second.close({ keepDir: true });
@@ -549,11 +610,13 @@ test('lease checkpoint restores active and retiring leases across restarts', asy
   thirdHarness.configured.set('monitor', '1.0.0');
   const third = await start(thirdHarness.ports, dir);
   try {
-    assert.deepEqual(leaseBody(await call(third.base, 'GET', '/control/extensions/monitor/lease')), {
+    assert.deepEqual(leaseShape(await call(third.base, 'GET', '/control/extensions/monitor/lease')), {
       slotId: 'monitor',
       active: null,
       retiring: null,
       revoked: [],
+      activeSince: null,
+      retiringSince: null,
     });
     const upgraded = outcomeOf(
       await call(third.base, 'POST', '/control/extensions/monitor/upgrade', { version: '1.0.0' }),
@@ -606,11 +669,13 @@ test('rollback survives a restart and uncommitted failed loads are never checkpo
       fromVersion: '2.0.0',
       toVersion: '1.0.0',
     });
-    assert.deepEqual(leaseBody(await call(second.base, 'GET', '/control/extensions/monitor/lease')), {
+    assert.deepEqual(leaseShape(await call(second.base, 'GET', '/control/extensions/monitor/lease')), {
       slotId: 'monitor',
       active: '1.0.0',
       retiring: '2.0.0',
       revoked: [],
+      activeSince: 'timestamp',
+      retiringSince: 'timestamp',
     });
   } finally {
     await second.close({ keepDir: true });
@@ -620,21 +685,25 @@ test('rollback survives a restart and uncommitted failed loads are never checkpo
   thirdHarness.configured.set('monitor', '1.0.0');
   const third = await start(thirdHarness.ports, dir);
   try {
-    assert.deepEqual(leaseBody(await call(third.base, 'GET', '/control/extensions/monitor/lease')), {
+    assert.deepEqual(leaseShape(await call(third.base, 'GET', '/control/extensions/monitor/lease')), {
       slotId: 'monitor',
       active: '1.0.0',
       retiring: '2.0.0',
       revoked: [],
+      activeSince: 'timestamp',
+      retiringSince: 'timestamp',
     });
     assert.deepEqual(outcomeOf(await call(third.base, 'POST', '/control/extensions/monitor/retire')), {
       slotId: 'monitor',
       retired: true,
     });
-    assert.deepEqual(leaseBody(await call(third.base, 'GET', '/control/extensions/monitor/lease')), {
+    assert.deepEqual(leaseShape(await call(third.base, 'GET', '/control/extensions/monitor/lease')), {
       slotId: 'monitor',
       active: '1.0.0',
       retiring: null,
       revoked: ['2.0.0'],
+      activeSince: 'timestamp',
+      retiringSince: null,
     });
   } finally {
     await third.close();
@@ -659,11 +728,13 @@ test('rollback survives a restart and uncommitted failed loads are never checkpo
   restartedHarness.configured.set('ai', '2.0.0');
   const restarted = await start(restartedHarness.ports, failedDir);
   try {
-    assert.deepEqual(leaseBody(await call(restarted.base, 'GET', '/control/extensions/ai/lease')), {
+    assert.deepEqual(leaseShape(await call(restarted.base, 'GET', '/control/extensions/ai/lease')), {
       slotId: 'ai',
       active: null,
       retiring: null,
       revoked: [],
+      activeSince: null,
+      retiringSince: null,
     });
   } finally {
     await restarted.close();
@@ -697,12 +768,16 @@ test('lease restore skips slots whose configured version probe throws', async ()
       active: null,
       retiring: null,
       revoked: [],
+      activeSince: null,
+      retiringSince: null,
     });
     assert.deepEqual(surface.lease('ai'), {
       slotId: 'ai',
       active: '1.0.0',
       retiring: null,
       revoked: [],
+      activeSince: null,
+      retiringSince: null,
     });
     await assert.rejects(
       surface.upgrade('monitor', { version: '1.0.0' }),
@@ -712,6 +787,184 @@ test('lease restore skips slots whose configured version probe throws', async ()
     assert.equal(replay?.reason, 'already-active');
     assert.deepEqual(loads, []);
     assert.equal(existsSync(file), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('lease transitions timestamp activation and retirement and restore them across restarts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extlease-times-'));
+  try {
+    const configured = new Map<string, string>([['monitor', '1.0.0']]);
+    const live = new Set<string>();
+    const ports: ExtensionUpgradePorts = {
+      configuredVersion: (slotId) => configured.get(slotId),
+      load: async () => undefined,
+      inUse: (_slotId, version) => live.has(version),
+      sleep: async () => undefined,
+    };
+    const file = join(dir, 'leases.json');
+    let clock = 1000;
+    const surface = new ExtensionUpgradeSurface(ports, {
+      auditFile: null,
+      leaseFile: file,
+      now: () => clock,
+    });
+    assert.deepEqual(surface.lease('monitor'), {
+      slotId: 'monitor',
+      active: null,
+      retiring: null,
+      revoked: [],
+      activeSince: null,
+      retiringSince: null,
+    });
+    assert.equal((await surface.upgrade('monitor', { version: '1.0.0' }))?.toVersion, '1.0.0');
+    assert.deepEqual(surface.lease('monitor'), {
+      slotId: 'monitor',
+      active: '1.0.0',
+      retiring: null,
+      revoked: [],
+      activeSince: 1000,
+      retiringSince: null,
+    });
+    live.add('1.0.0');
+    clock = 2000;
+    const pending = await surface.upgrade('monitor', { version: '2.0.0', retireTimeoutMs: 0 });
+    assert.equal(pending?.phase, 'retiring');
+    assert.deepEqual(surface.lease('monitor'), {
+      slotId: 'monitor',
+      active: '2.0.0',
+      retiring: '1.0.0',
+      revoked: [],
+      activeSince: 2000,
+      retiringSince: 2000,
+    });
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), {
+      schema: 2,
+      slots: {
+        monitor: { active: '2.0.0', retiring: '1.0.0', activeSince: 2000, retiringSince: 2000 },
+      },
+    });
+    clock = 2500;
+    assert.equal(surface.retire('monitor')?.retired, false);
+    assert.deepEqual(surface.lease('monitor'), {
+      slotId: 'monitor',
+      active: '2.0.0',
+      retiring: '1.0.0',
+      revoked: [],
+      activeSince: 2000,
+      retiringSince: 2000,
+    });
+    clock = 3000;
+    assert.deepEqual(await surface.rollback('monitor'), {
+      slotId: 'monitor',
+      rolledBack: true,
+      fromVersion: '2.0.0',
+      toVersion: '1.0.0',
+    });
+    assert.deepEqual(surface.lease('monitor'), {
+      slotId: 'monitor',
+      active: '1.0.0',
+      retiring: '2.0.0',
+      revoked: [],
+      activeSince: 3000,
+      retiringSince: 3000,
+    });
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), {
+      schema: 2,
+      slots: {
+        monitor: { active: '1.0.0', retiring: '2.0.0', activeSince: 3000, retiringSince: 3000 },
+      },
+    });
+
+    clock = 9000;
+    const restored = new ExtensionUpgradeSurface(ports, {
+      auditFile: null,
+      leaseFile: file,
+      now: () => clock,
+    });
+    assert.deepEqual(restored.lease('monitor'), {
+      slotId: 'monitor',
+      active: '1.0.0',
+      retiring: '2.0.0',
+      revoked: [],
+      activeSince: 3000,
+      retiringSince: 3000,
+    });
+    live.delete('1.0.0');
+    live.delete('2.0.0');
+    clock = 9500;
+    assert.deepEqual(restored.retire('monitor'), { slotId: 'monitor', retired: true });
+    assert.deepEqual(restored.lease('monitor'), {
+      slotId: 'monitor',
+      active: '1.0.0',
+      retiring: null,
+      revoked: ['2.0.0'],
+      activeSince: 3000,
+      retiringSince: null,
+    });
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), {
+      schema: 2,
+      slots: { monitor: { active: '1.0.0', activeSince: 3000 } },
+    });
+
+    writeFileSync(
+      file,
+      JSON.stringify({ schema: 1, slots: { monitor: { active: '2.0.0', retiring: '1.0.0' } } }),
+    );
+    configured.set('monitor', '2.0.0');
+    live.clear();
+    live.add('1.0.0');
+    clock = 12000;
+    const legacy = new ExtensionUpgradeSurface(ports, {
+      auditFile: null,
+      leaseFile: file,
+      now: () => clock,
+    });
+    assert.deepEqual(legacy.lease('monitor'), {
+      slotId: 'monitor',
+      active: '2.0.0',
+      retiring: '1.0.0',
+      revoked: [],
+      activeSince: null,
+      retiringSince: null,
+    });
+    clock = 13000;
+    assert.deepEqual(await legacy.rollback('monitor'), {
+      slotId: 'monitor',
+      rolledBack: true,
+      fromVersion: '2.0.0',
+      toVersion: '1.0.0',
+    });
+    assert.deepEqual(legacy.lease('monitor'), {
+      slotId: 'monitor',
+      active: '1.0.0',
+      retiring: '2.0.0',
+      revoked: [],
+      activeSince: 13000,
+      retiringSince: 13000,
+    });
+
+    configured.set('ai', '1.0.0');
+    live.clear();
+    live.add('1.0.0');
+    const fresh = new ExtensionUpgradeSurface(ports, {
+      auditFile: null,
+      leaseFile: join(dir, 'fresh.json'),
+      now: () => 500,
+    });
+    assert.equal(
+      (await fresh.upgrade('ai', { version: '2.0.0', retireTimeoutMs: 0 }))?.phase,
+      'retiring',
+    );
+    assert.deepEqual(fresh.lease('ai'), {
+      slotId: 'ai',
+      active: '2.0.0',
+      retiring: '1.0.0',
+      revoked: [],
+      activeSince: 500,
+      retiringSince: 500,
+    });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

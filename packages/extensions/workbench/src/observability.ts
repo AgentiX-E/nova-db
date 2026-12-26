@@ -112,6 +112,10 @@ export interface WorkbenchExtensionLeaseObservation {
   readonly active: string | null;
   readonly retiring: string | null;
   readonly revoked: readonly string[];
+  /** Epoch ms when the active version took the lease, or `null` when unknown. */
+  readonly activeSince: number | null;
+  /** Epoch ms when the retiring version began draining, or `null` when unknown. */
+  readonly retiringSince: number | null;
 }
 
 /** One event recorded inside an extension upgrade audit entry. */

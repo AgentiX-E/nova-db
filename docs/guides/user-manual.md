@@ -2388,7 +2388,7 @@ and all nine answer `503 E_UPGRADE_UNAVAILABLE`.
 | `POST /control/extensions/{slotId}/rollback` | C-48. Swaps the active lease back to the retiring version; returns `{extension}` with `slotId`, `rolledBack`, `fromVersion?`, `toVersion?` and `reason?` (`no-retiring-version` when nothing retires) |
 | `POST /control/extensions/{slotId}/retire` | Finalize a timed-out retirement once `inUse` reports the old version drained; returns `{extension}` with `slotId`, `retired` and `reason?` (`E_REFERENCES_LIVE` or `no-retiring-version`). This completion route is NovaDB-specific because the upstream control surface exposes only C-47 and C-48 |
 | `GET /control/extensions/{slotId}/audit` | Read the durable operation trail for one slot; closed query keys `limit` (integer in `[1, 1000]`, default 100), `before` (positive safe integer) and `after` (non-negative safe integer), with `after < before`. Returns `{audit, page}`: `audit` keeps `slotId`, `total` and `entries` ordered oldest to newest (`{seq, action, slotId, timestamp, ok, outcome, error?, events}`) and `page` carries `{limit, total, before, after, hasOlder, hasNewer, olderCursor, newerCursor}` where edge cursors are `seq` values present only when another page exists in that direction. Without `after`, pages walk backward from the newest with optional `before`; with `after`, pages walk forward up to optional `before`. Unknown query keys, out-of-range limits, malformed or unsafe cursors and `after >= before` answer `400 E_VALIDATION_FAILED`; an id outside the closed slot set answers `404 E_NOT_FOUND`; a known slot answers even when currently unconfigured or when persistence is disabled (`entries: []`) |
-| `GET /control/extensions/{slotId}/lease` | Read the current two-version lease for one slot (no query keys). Returns `{lease}` with `slotId`, `active` (string or `null`), `retiring` (string or `null`) and `revoked` (versions revoked in this process, oldest first). Unknown query keys answer `400 E_VALIDATION_FAILED`; an id outside the closed slot set answers `404 E_NOT_FOUND`; a known slot without a lease answers `{slotId, active: null, retiring: null, revoked: []}` |
+| `GET /control/extensions/{slotId}/lease` | Read the current two-version lease for one slot (no query keys). Returns `{lease}` with `slotId`, `active` (string or `null`), `retiring` (string or `null`), `revoked` (versions revoked in this process, oldest first), `activeSince` and `retiringSince` (epoch milliseconds when the respective version took or began draining the lease, or `null` when never observed or restored from a schema 1 checkpoint). Unknown query keys answer `400 E_VALIDATION_FAILED`; an id outside the closed slot set answers `404 E_NOT_FOUND`; a known slot without a lease answers `{slotId, active: null, retiring: null, revoked: [], activeSince: null, retiringSince: null}` |
 | `GET /control/extensions/releases` | Read the declarative release-watch state (no query keys). Returns `{releases}` with `manifest`, `running` and `events` (the upstream watcher event trail, oldest first: `manifest_applied`, `manifest_rejected`, `slot_upgraded`, `slot_skipped`, `slot_failed`). Requires a configured manifest: answers `404 E_NOT_FOUND` when `extensionReleases` is absent; unknown query keys answer `400 E_VALIDATION_FAILED` |
 | `POST /control/extensions/releases/refresh` | Run one manifest pass. Closed optional body `{force}` (an empty body means `force: false`); returns `{release, releases}` where `release` is the upstream apply result `{path, changed, outcomes}` (`changed: false` with empty `outcomes` when the manifest text was already processed and `force` is not set) and `releases` is the status above. Unknown query keys and malformed bodies answer `400 E_VALIDATION_FAILED`; an unreadable or invalid manifest answers `400 E_EXTENSION_MANIFEST_INVALID`; individual slot failures are `failed` outcomes rather than route errors |
 | `POST /control/extensions/releases/start` | Apply the manifest once and begin polling on the configured interval; returns `{release, releases}` with `running: true`. Calling it while already polling refreshes without installing a second timer; a first pass over an unreadable or invalid manifest answers `400 E_EXTENSION_MANIFEST_INVALID` and leaves polling stopped |
@@ -2402,7 +2402,14 @@ two-version lease to `<dataDir>/extension-upgrade-leases.json` (D-N6be): on star
 is restored only when `configuredVersion` still names the checkpoint's active version, so
 an idempotent replay answers `already-active` without reloading and a pending rollback or
 retire completes after a restart, while a moved configuration or a throwing probe skips
-the stale checkpoint; failed loads are never checkpointed. Every completed or refused
+the stale checkpoint; failed loads are never checkpointed. The checkpoint uses schema 2
+(D-N6bw), carrying the observed `activeSince`/`retiringSince` epoch milliseconds beside
+each slot's `active` and `retiring` versions; schema 1 checkpoints remain readable and
+restore both timestamps as `null` until a later mutation rewrites the file. A timestamp
+is recorded when a committed upgrade, rollback, retire or release pass changes that
+version, kept while it stays unchanged (including refused and idempotent operations) and
+cleared when it leaves the state; the injectable `now` clock is used for both lease
+timestamps and audit record times. Every completed or refused
 upgrade, rollback and retire is appended best effort to
 `<dataDir>/extension-upgrade-audit.jsonl` as one JSON line per operation with the
 orchestrator's `events` trail (D-N6bd): sequence numbers continue across restarts from the
@@ -2623,6 +2630,18 @@ on a server (D-N6bm), pending approvals expire after `ttlMs` and are no longer
 decidable, the request principal decides through the same governance policy as the
 control routes (D-N6bn), and the stream still polls the in-process observation source
 without a push bus or `Last-Event-ID` resume.
+
+Workbench extension lease timeline Gantt with activation and retirement timestamps
+(D-N6bw) adds a **Lease timeline** section under the Upgrade leases table. Each slot
+with a known active or retiring lease renders one row: blue active bars span from
+`activeSince` to the render time and amber retiring bars span from `retiringSince` to
+it, each carrying a tooltip with the ISO start, slot, version and state. The SVG has an
+`Extension lease timeline: N bars across M slots` label, the axis prints the earliest
+start and the current end in ISO form, and a live status line reads
+`Lease timeline: N bars across M slots.` (singular/plural aware); without timestamps
+the section shows `Lease timeline: no lease history.` and `No lease history.`. The bars
+are a snapshot of current leases only, so they do not preserve historical revoked spans
+and have no zoom or pan controls.
 
 Workbench extension audit cursor pagination and durable history browsing (D-N6bv)
 replace the single audit tail with bidirectional sequence pages. The durable log

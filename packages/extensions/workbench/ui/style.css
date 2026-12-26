@@ -457,6 +457,40 @@ th[data-column] {
   margin: 0 0 8px;
   font-variant-numeric: tabular-nums;
 }
+.lease-timeline {
+  margin: 0 0 20px;
+}
+.lease-timeline-status {
+  margin: 0 0 6px;
+  color: #374151;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.lease-chart {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.lease-axis {
+  stroke: #9ca3af;
+  stroke-width: 1;
+}
+.lease-row-label {
+  fill: #374151;
+  font-size: 11px;
+  font-family: inherit;
+}
+.lease-time-label {
+  fill: #6b7280;
+  font-size: 10px;
+  font-family: inherit;
+}
+.lease-bar-active {
+  fill: #2563eb;
+}
+.lease-bar-retiring {
+  fill: #d97706;
+}
 #extensions-activity {
   margin: 0 0 20px;
 }

@@ -334,7 +334,7 @@ test('workbench extension observation follows real lifecycle actions, upgrade le
       recordsOf(slotDetail['events']).every((event) => event['slotId'] === 'ai'),
       true,
     );
-    assert.deepEqual(slotDetail['lease'], { slotId: 'ai', active: null, retiring: null, revoked: [] });
+    assert.deepEqual(slotDetail['lease'], { slotId: 'ai', active: null, retiring: null, revoked: [], activeSince: null, retiringSince: null });
     assert.equal(slotDetail['rollout'], null);
     assert.deepEqual(slotDetail['audits'], []);
 
@@ -370,12 +370,21 @@ test('workbench extension observation follows real lifecycle actions, upgrade le
     assert.equal(aiLease['active'], '2.0.0');
     assert.equal(aiLease['retiring'], null);
     const upgradeDetail = resultsOf(await call(ts.base, 'GET', '/workbench/extensions/slots/ai'));
-    assert.deepEqual(upgradeDetail['lease'], {
-      slotId: 'ai',
-      active: '2.0.0',
-      retiring: null,
-      revoked: ['1.0.0'],
-    });
+    const upgradeLease = upgradeDetail['lease'] as Record<string, unknown>;
+    assert.deepEqual(
+      {
+        ...upgradeLease,
+        activeSince: typeof upgradeLease['activeSince'] === 'number' && Number.isSafeInteger(upgradeLease['activeSince']) && upgradeLease['activeSince'] >= 0 ? 'timestamp' : upgradeLease['activeSince'],
+      },
+      {
+        slotId: 'ai',
+        active: '2.0.0',
+        retiring: null,
+        revoked: ['1.0.0'],
+        activeSince: 'timestamp',
+        retiringSince: null,
+      },
+    );
     const upgradeAudits = recordsOf(afterUpgrade['audits']);
     assert.equal(upgradeAudits.length, 1);
     assert.equal(upgradeAudits[0]?.['slotId'], 'ai');

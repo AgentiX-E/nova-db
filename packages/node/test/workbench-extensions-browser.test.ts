@@ -386,6 +386,23 @@ test('workbench extension panel renders observed slots and pending approvals acc
       '-',
       '1.0.0',
     ]);
+    assert.equal(await page.locator('#extensions-lease-timeline svg').count(), 1);
+    assert.equal(await page.locator('#extensions-lease-timeline svg').getAttribute('role'), 'img');
+    assert.match(
+      (await page.locator('#extensions-lease-timeline svg').getAttribute('aria-label')) ?? '',
+      /^Extension lease timeline: \d+ bars? across \d+ slots?$/,
+    );
+    assert.match(
+      (await page.locator('#extensions-lease-timeline-status').textContent()) ?? '',
+      /^Lease timeline: \d+ bars? across \d+ slots?\.$/,
+    );
+    assert.equal(await page.locator('#extensions-lease-timeline rect.lease-bar-active').count(), 1);
+    assert.equal(await page.locator('#extensions-lease-timeline rect.lease-bar-retiring').count(), 0);
+    assert.deepEqual(await page.locator('#extensions-lease-timeline text.lease-row-label').allTextContents(), ['ai']);
+    assert.match(
+      (await page.locator('#extensions-lease-timeline rect.lease-bar-active title').textContent()) ?? '',
+      /^\d{4}-\d{2}-\d{2}T.* ai 2\.0\.0 active$/,
+    );
     assert.equal(await page.locator('#extensions-progress li').count(), 1);
     assert.equal(await page.locator('#extensions-progress li').textContent(), 'No rollout progress.');
     assert.equal(await page.locator('#extensions-activity svg').count(), 1);
@@ -827,6 +844,11 @@ test('workbench extension panel reports an unconfigured observation without page
     assert.equal(
       await page.locator('#extensions-leases tbody tr td').textContent(),
       'No upgrade leases.',
+    );
+    assert.equal(await page.locator('#extensions-lease-timeline-status').textContent(), 'Lease timeline: no lease history.');
+    assert.equal(
+      await page.locator('#extensions-lease-timeline p.activity-empty').textContent(),
+      'No lease history.',
     );
     assert.equal(await page.locator('#extensions-events li').count(), 1);
     assert.equal(await page.locator('#extensions-events li').textContent(), 'No recent events.');

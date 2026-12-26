@@ -143,6 +143,8 @@ export interface ExtensionUpgradeSurfaceOptions {
   readonly releaseManifest?: string | null;
   /** Poll interval of the release manifest in ms, an integer in `[1, 60000]`. */
   readonly releasePollMs?: number;
+  /** Clock used for audit timestamps and lease transitions; defaults to `Date.now`. */
+  readonly now?: () => number;
 }
 
 /** Declarative release settings accepted by a server for its extension slots. */
@@ -172,6 +174,10 @@ export interface ExtensionLeaseView {
   readonly active: string | null;
   readonly retiring: string | null;
   readonly revoked: readonly string[];
+  /** Epoch ms when the active version took the lease, or `null` when unknown. */
+  readonly activeSince: number | null;
+  /** Epoch ms when the retiring version began draining, or `null` when unknown. */
+  readonly retiringSince: number | null;
 }
 
 /** Closed query-parameter set accepted by `GET /control/extensions/{slotId}/audit`. */
@@ -478,10 +484,21 @@ export class ExtensionUpgradeSurface {
   readonly #audit: ExtensionUpgradeAuditLog | null;
   readonly #leases: ExtensionUpgradeLeaseStore | null;
   readonly #release: { readonly manifest: string; readonly watcher: ExtensionReleaseWatcher } | null;
+  readonly #now: () => number;
+  readonly #leaseTimes = new Map<
+    string,
+    {
+      active: string | null;
+      activeSince: number | null;
+      retiring: string | null;
+      retiringSince: number | null;
+    }
+  >();
 
   constructor(ports: ExtensionUpgradePorts, options: ExtensionUpgradeSurfaceOptions = {}) {
     const parsed = parseExtensionUpgradePorts(ports);
     const release = parseSurfaceReleaseOptions(options);
+    this.#now = options.now ?? Date.now;
     this.#audit =
       options.auditFile === undefined || options.auditFile === null
         ? null
@@ -513,6 +530,12 @@ export class ExtensionUpgradeSurface {
       if (configured !== lease.active) continue;
       restoreActive.set(slotId, lease.active);
       restorePrevious.set(slotId, lease.retiring ?? lease.active);
+      this.#leaseTimes.set(slotId, {
+        active: lease.active,
+        activeSince: lease.activeSince ?? null,
+        retiring: lease.retiring ?? null,
+        retiringSince: lease.retiring === undefined ? null : (lease.retiringSince ?? null),
+      });
     }
     this.#registry = new ExtensionRegistry(
       {
@@ -603,7 +626,7 @@ export class ExtensionUpgradeSurface {
     try {
       const stats = await this.#orchestrator.upgrade({ slotId, version }, options);
       this.#inFlight.delete(slotId);
-      this.#persistLease();
+      this.#commitLease();
       this.#record('upgrade', slotId, true, releaseOutcomeOf(stats));
       return stats;
     } catch (error) {
@@ -626,7 +649,7 @@ export class ExtensionUpgradeSurface {
     const record: ExtensionUpgradeAuditRecord = {
       action,
       slotId,
-      timestamp: Date.now(),
+      timestamp: this.#now(),
       ok,
       outcome,
       ...(error === undefined ? {} : { error }),
@@ -640,7 +663,8 @@ export class ExtensionUpgradeSurface {
    * checkpoint. Only successful operations call this, so a failed load cannot
    * make a never-loaded version look active after a restart.
    */
-  #persistLease(): void {
+  #commitLease(): void {
+    this.#refreshLeaseTimes();
     const leases = this.#leases;
     if (leases === null) return;
     const slots: Record<string, ExtensionSlotLease> = {};
@@ -651,12 +675,50 @@ export class ExtensionUpgradeSurface {
     for (const info of this.#registry.list()) {
       if (info.state !== 'active') continue;
       const retiring = draining.get(info.slotId);
+      const times = this.#leaseTimes.get(info.slotId)!;
+      const activeSince = times.activeSince;
+      const retiringSince = retiring === undefined ? null : times.retiringSince;
       slots[info.slotId] = {
         active: info.version,
         ...(retiring === undefined ? {} : { retiring }),
+        ...(activeSince === null ? {} : { activeSince }),
+        ...(retiringSince === null ? {} : { retiringSince }),
       };
     }
     leases.write(slots);
+  }
+
+  /**
+   * Update the observed activation and retirement timestamps from the current
+   * registry state. A version that kept its lease keeps its timestamp; a newly
+   * observed version records the clock value of the committing operation.
+   */
+  #refreshLeaseTimes(): void {
+    const now = this.#now();
+    const observed = new Map<string, { active: string; retiring: string | null }>();
+    for (const info of this.#registry.list()) {
+      const entry = observed.get(info.slotId) ?? { active: '', retiring: null };
+      if (info.state === 'active') entry.active = info.version;
+      else if (info.state === 'retiring') entry.retiring = info.version;
+      observed.set(info.slotId, entry);
+    }
+    for (const [slotId, current] of observed) {
+      const previous = this.#leaseTimes.get(slotId);
+      const activeSince =
+        previous !== undefined && previous.active === current.active ? previous.activeSince : now;
+      const retiringSince =
+        current.retiring === null
+          ? null
+          : previous !== undefined && previous.retiring === current.retiring
+            ? previous.retiringSince
+            : now;
+      this.#leaseTimes.set(slotId, {
+        active: current.active,
+        activeSince,
+        retiring: current.retiring,
+        retiringSince,
+      });
+    }
   }
 
   #assertIdle(slotId: string): void {
@@ -688,7 +750,7 @@ export class ExtensionUpgradeSurface {
     }
     this.#inFlight.delete(slotId);
     if (outcome !== null) {
-      this.#persistLease();
+      this.#commitLease();
       this.#record('upgrade', slotId, true, outcome as unknown as Record<string, unknown>);
     }
     return outcome;
@@ -699,7 +761,7 @@ export class ExtensionUpgradeSurface {
     this.#assertIdle(slotId);
     const outcome = await this.#rollback(slotId);
     if (outcome !== null) {
-      this.#persistLease();
+      this.#commitLease();
       this.#record('rollback', slotId, true, outcome as unknown as Record<string, unknown>);
     }
     return outcome;
@@ -715,7 +777,7 @@ export class ExtensionUpgradeSurface {
       return null;
     }
     const result = this.#orchestrator.retire(slotId);
-    this.#persistLease();
+    this.#commitLease();
     this.#record('retire', slotId, true, result as unknown as Record<string, unknown>);
     return result;
   }
@@ -739,7 +801,14 @@ export class ExtensionUpgradeSurface {
       else if (info.state === 'retiring') retiring = info.version;
       else revoked.push(info.version);
     }
-    return { slotId, active, retiring, revoked };
+    const times = this.#leaseTimes.get(slotId);
+    const activeSince =
+      active !== null && times !== undefined && times.active === active ? times.activeSince : null;
+    const retiringSince =
+      retiring !== null && times !== undefined && times.retiring === retiring
+        ? times.retiringSince
+        : null;
+    return { slotId, active, retiring, revoked, activeSince, retiringSince };
   }
 
   /**

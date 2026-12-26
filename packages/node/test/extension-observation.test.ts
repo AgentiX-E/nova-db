@@ -188,8 +188,15 @@ function fakeUpgrades(
   return {
     lease: (slotId: string) =>
       slotId === 'ai'
-        ? { slotId, active: '2.0.0', retiring: '1.9.0', revoked: ['1.8.0'] }
-        : { slotId, active: null, retiring: null, revoked: [] },
+        ? {
+            slotId,
+            active: '2.0.0',
+            retiring: '1.9.0',
+            revoked: ['1.8.0'],
+            activeSince: 111,
+            retiringSince: 222,
+          }
+        : { slotId, active: null, retiring: null, revoked: [], activeSince: null, retiringSince: null },
     audit: (slotId: string, limit: number) => {
       seenAuditLimits.push(limit);
       if (slotId === 'ai') {
@@ -469,9 +476,18 @@ test('observeExtensionLifecycle projects upgrade leases and release watcher stat
     active: null,
     retiring: null,
     revoked: [],
+    activeSince: null,
+    retiringSince: null,
   });
   const ai = withReleases.leases.find((lease) => lease.slotId === 'ai');
-  assert.deepEqual(ai, { slotId: 'ai', active: '2.0.0', retiring: '1.9.0', revoked: ['1.8.0'] });
+  assert.deepEqual(ai, {
+    slotId: 'ai',
+    active: '2.0.0',
+    retiring: '1.9.0',
+    revoked: ['1.8.0'],
+    activeSince: 111,
+    retiringSince: 222,
+  });
   assert.deepEqual(withReleases.releases, {
     manifest: '/etc/nova/releases.json',
     running: true,

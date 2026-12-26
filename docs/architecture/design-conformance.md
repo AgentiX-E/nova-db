@@ -6626,6 +6626,56 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6bw corrections (Workbench extension lease timeline Gantt with activation and retirement timestamps)
+
+- **Gap.** Upgrade lease projections exposed only `active`, `retiring` and `revoked`
+  versions, so the Workbench had no start or end time for a lease and could not draw a
+  lease timeline; the durable lease checkpoint also dropped any notion of when the active
+  or retiring version took the lease. The honest remaining list kept the lease Gantt
+  blocked on the missing timestamp projection.
+- **Implementation.** `packages/node/src/http/upgrade-lease.ts` raises
+  `EXTENSION_UPGRADE_LEASE_SCHEMA` to 2 (with `MIN_EXTENSION_UPGRADE_LEASE_SCHEMA = 1`)
+  and adds optional `activeSince`/`retiringSince` to `ExtensionSlotLease`; reads accept
+  schema 1 and record valid non-negative safe-integer timestamps while skipping entries
+  with malformed values, and writes always emit schema 2. `packages/node/src/http/extension-upgrades.ts`
+  adds `activeSince`/`retiringSince` to `ExtensionLeaseView` and `now` to
+  `ExtensionUpgradeSurfaceOptions`; `#refreshLeaseTimes` records the clock when the
+  active or retiring version changes and preserves it while unchanged, and `#commitLease`
+  persists both timestamps. Restored schema 2 leases keep their timestamps, schema 1
+  leases restore `null`, and audit records use the injected clock. `packages/node/src/http/extension-observation.ts`
+  projects both fields into `WorkbenchExtensionLeaseObservation`, and
+  `packages/extensions/workbench/src/observability.ts` adds the corresponding fields to
+  the public observation shape. The reference page adds a **Lease timeline** heading,
+  status line, and SVG Gantt under Upgrade leases with active and retiring bars, `<title>`
+  tooltips, ISO start/end labels, singular/plural-aware status text and an empty state.
+- **Semantics and boundaries.** A lease timestamp is observation time, not the extension
+  package build time: it is set when NovaDB commits a successful upgrade, rollback,
+  retire or release-manifest pass that changes the lease, retained across refusals and
+  idempotent replays, cleared when the version leaves that state, and restored only from
+  a checkpoint whose active version still matches `configuredVersion`. Schema 1
+  checkpoints are upgraded lazily when a later mutation commits; until then the view
+  honestly reports `null`. A retiring bar spans `retiringSince` to the render time and
+  does not keep historical revoked spans, and the Gantt is a live snapshot without
+  zoom, panning or server-side aggregation.
+- **Tests and evidence.** `extension-upgrade-durability.test.ts` grows from 9 to 10
+  tests: schema 2 round trips, schema 1 reads, malformed timestamp matrices, timestamp
+  transitions across first mutation, pending retire, no-op retire, rollback, final
+  retire, checkpoint restore, legacy schema 1 promotion and a first-mutation retirement;
+  `extension-observation.test.ts` asserts projected timestamps; `workbench-extensions-http.test.ts`
+  checks them over real HTTP; `workbench-extensions-browser.test.ts` asserts the rendered
+  Gantt, active bar, tooltip, status line, empty state, axe findings and 420px layout.
+  `npm run verify` exits 0 with 1288 tests (1287 pass, one `psql` skip, zero fail),
+  156/156 files at or above 95% in every dimension (128 at 100%; `upgrade-lease.ts`
+  100/100/100/100), lint clean across 358 modules and layout gate 11 packages with zero
+  deviations; `npm run verify:sparql` readback is unchanged.
+- **Honest remaining.** The Gantt shows only current active and retiring spans with
+  `null` timestamps from legacy checkpoints; there is no historical span archive across
+  revoked leases, no zoom/pan or server-side histogram, and no cross-node lease
+  aggregation. Durable lease storage remains a single-node file without fsync. The
+  earlier Workbench/upstream items (push bus, persistent replay, cross-node coordination,
+  approval ledger sharing, lifecycle persistence, rolling-upgrade resume, RIF, D-O3,
+  endpoint ablations and npm release) remain open.
+
 ## D-N6bv corrections (Workbench extension audit cursor pagination and durable history browsing)
 
 - **Gap.** The durable extension audit trail could only be read as the newest

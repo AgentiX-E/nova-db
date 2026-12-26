@@ -239,6 +239,8 @@ function projectLease(view: ExtensionLeaseView): WorkbenchExtensionLeaseObservat
     active: view.active,
     retiring: view.retiring,
     revoked: [...view.revoked],
+    activeSince: view.activeSince ?? null,
+    retiringSince: view.retiringSince ?? null,
   };
 }
 

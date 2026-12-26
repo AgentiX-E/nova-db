@@ -229,7 +229,7 @@ function sampleObservation(): WorkbenchExtensionObservation {
         expiredAt: 26,
       },
     ],
-    leases: [{ slotId: 'ai', active: '2.0.0', retiring: '1.0.0', revoked: [] }],
+    leases: [{ slotId: 'ai', active: '2.0.0', retiring: '1.0.0', revoked: [], activeSince: 10, retiringSince: 11 }],
     releases: {
       manifest: '/etc/nova/release.json',
       running: true,

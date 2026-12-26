@@ -1930,6 +1930,26 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Workbench extension lease timeline Gantt with activation and retirement timestamps (D-N6bw).
+`packages/node/src/http/upgrade-lease.ts` bumps the checkpoint to schema 2 and adds
+optional `activeSince`/`retiringSince` epoch-ms fields to `ExtensionSlotLease`; schema 1
+files stay readable through `MIN_EXTENSION_UPGRADE_LEASE_SCHEMA` and restore both
+timestamps as unknown, while malformed timestamp values skip the slot entry like any
+other damaged lease. `ExtensionUpgradeSurface` accepts an optional `now` clock, tracks
+the observed active/retiring versions with `#refreshLeaseTimes`, and commits them with
+`#commitLease`: a changed active or retiring version records the current clock, an
+unchanged lease keeps its timestamp across refusals and idempotent replays, and a
+vanished state clears it. `ExtensionLeaseView` and the Workbench projection
+`WorkbenchExtensionLeaseObservation` expose `activeSince` and `retiringSince` through
+overview leases and slot detail. The reference page renders a **Lease timeline** Gantt
+below the Upgrade leases table: one row per slot, blue active bars and amber retiring
+bars from `since` to now, tooltips naming the version and state, ISO axis labels, a
+`Lease timeline: N bars across M slots.` live status, an accessible SVG label and a
+`No lease history.` empty state. Tests: `extension-upgrade-durability.test.ts` grows to
+10 tests; `npm run verify` exits 0 with 1288 tests (1287 pass, one `psql` skip, zero
+fail), 156/156 files at or above 95% in every dimension (128 at 100%), lint clean
+across 358 modules and layout gate 11 packages with zero deviations.
+
 Workbench extension audit cursor pagination and durable history browsing (D-N6bv).
 `packages/node/src/http/upgrade-audit.ts` adds `ExtensionUpgradeAuditCursorQuery`,
 `ExtensionUpgradeAuditCursorPage`, `resolveExtensionUpgradeAuditCursorQuery` and

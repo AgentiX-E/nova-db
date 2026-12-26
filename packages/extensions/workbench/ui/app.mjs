@@ -15,6 +15,8 @@ const extensionsSummaryEl = document.querySelector('#extensions-summary');
 const extensionsSlotsBodyEl = document.querySelector('#extensions-slots-body');
 const extensionsRolloutsBodyEl = document.querySelector('#extensions-rollouts-body');
 const extensionsLeasesBodyEl = document.querySelector('#extensions-leases-body');
+const extensionsLeaseTimelineEl = document.querySelector('#extensions-lease-timeline');
+const extensionsLeaseTimelineStatusEl = document.querySelector('#extensions-lease-timeline-status');
 const extensionsProgressEl = document.querySelector('#extensions-progress');
 const extensionsActivityEl = document.querySelector('#extensions-activity');
 const extensionsActivityWindowEl = document.querySelector('#extensions-activity-window');
@@ -876,6 +878,119 @@ function changeActivityZoom(nextZoom) {
   if (activityResults !== null) renderExtensionTimeline(activityResults);
 }
 
+function renderLeaseTimeline(leases) {
+  const now = Date.now();
+  const bars = [];
+  for (const lease of leases ?? []) {
+    if (
+      typeof lease.active === 'string' &&
+      typeof lease.activeSince === 'number' &&
+      Number.isFinite(lease.activeSince)
+    ) {
+      bars.push({
+        slotId: lease.slotId,
+        version: lease.active,
+        state: 'active',
+        since: lease.activeSince,
+        until: Math.max(now, lease.activeSince),
+      });
+    }
+    if (
+      typeof lease.retiring === 'string' &&
+      typeof lease.retiringSince === 'number' &&
+      Number.isFinite(lease.retiringSince)
+    ) {
+      bars.push({
+        slotId: lease.slotId,
+        version: lease.retiring,
+        state: 'retiring',
+        since: lease.retiringSince,
+        until: Math.max(now, lease.retiringSince),
+      });
+    }
+  }
+  if (bars.length === 0) {
+    extensionsLeaseTimelineStatusEl.textContent = 'Lease timeline: no lease history.';
+    const empty = document.createElement('p');
+    empty.className = 'activity-empty';
+    empty.textContent = 'No lease history.';
+    extensionsLeaseTimelineEl.replaceChildren(empty);
+    return;
+  }
+  const lanes = [];
+  for (const bar of bars) {
+    if (!lanes.includes(bar.slotId)) lanes.push(bar.slotId);
+  }
+  const minSince = Math.min(...bars.map((bar) => bar.since));
+  const maxUntil = Math.max(...bars.map((bar) => bar.until));
+  const span = maxUntil - minSince;
+  const left = 96;
+  const right = 624;
+  const top = 10;
+  const rowHeight = 24;
+  const axisY = top + lanes.length * rowHeight + 6;
+  const height = axisY + 20;
+  const xOf = (timestamp) =>
+    span <= 0
+      ? (left + right) / 2
+      : left + ((Math.min(Math.max(timestamp, minSince), maxUntil) - minSince) / span) * (right - left);
+  const svg = svgNode('svg', {
+    viewBox: `0 0 640 ${height}`,
+    role: 'img',
+    'aria-label': `Extension lease timeline: ${bars.length} ${bars.length === 1 ? 'bar' : 'bars'} across ${lanes.length} ${lanes.length === 1 ? 'slot' : 'slots'}`,
+    class: 'lease-chart',
+  });
+  svg.append(
+    svgNode('line', {
+      class: 'lease-axis',
+      x1: String(left),
+      x2: String(right),
+      y1: String(axisY),
+      y2: String(axisY),
+    }),
+  );
+  for (const [index, lane] of lanes.entries()) {
+    const label = svgNode('text', {
+      class: 'lease-row-label',
+      x: '0',
+      y: String(top + index * rowHeight + 14),
+    });
+    label.textContent = lane;
+    svg.append(label);
+  }
+  for (const [timestamp, anchor, x] of [
+    [minSince, 'start', left],
+    [maxUntil, 'end', right],
+  ]) {
+    const label = svgNode('text', {
+      class: 'lease-time-label',
+      x: String(x),
+      y: String(axisY + 14),
+      'text-anchor': anchor,
+    });
+    label.textContent = new Date(timestamp).toISOString();
+    svg.append(label);
+  }
+  for (const bar of bars) {
+    const x = xOf(bar.since);
+    const width = Math.max(2, xOf(bar.until) - x);
+    const rect = svgNode('rect', {
+      class: `lease-bar lease-bar-${bar.state}`,
+      x: String(x),
+      y: String(top + lanes.indexOf(bar.slotId) * rowHeight + 4),
+      width: String(width),
+      height: '14',
+      rx: '3',
+    });
+    const title = document.createElementNS(SVG_NAMESPACE, 'title');
+    title.textContent = `${new Date(bar.since).toISOString()} ${bar.slotId} ${bar.version} ${bar.state}`;
+    rect.append(title);
+    svg.append(rect);
+  }
+  extensionsLeaseTimelineStatusEl.textContent = `Lease timeline: ${bars.length} ${bars.length === 1 ? 'bar' : 'bars'} across ${lanes.length} ${lanes.length === 1 ? 'slot' : 'slots'}.`;
+  extensionsLeaseTimelineEl.replaceChildren(svg);
+}
+
 function renderExtensionTimeline(results) {
   activityResults = results;
   const markers = activityMarkers(results);
@@ -1144,6 +1259,7 @@ function renderExtensions(results) {
     'No upgrade leases.',
     4,
   );
+  renderLeaseTimeline(results.leases ?? []);
   renderRolloutProgress(results.rollouts ?? []);
   renderExtensionTimeline(results);
   renderExtensionAudits();
