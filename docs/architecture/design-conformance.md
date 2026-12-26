@@ -6626,6 +6626,70 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6bh corrections (bounded rolling upgrade journal: retention, compaction and fsync)
+
+- **Gap.** D-N6bf shipped an append-only rolling upgrade journal and recorded its honest
+  remaining: no retention limit, no rotation, no fsync, and a latest snapshot carrying the
+  full event trail so the file grew quadratically with the number of events while plans
+  accumulated forever.
+- **Implementation.** `packages/cluster/src/upgrade-journal.ts` adds
+  `CLUSTER_UPGRADE_JOURNAL_DEFAULT_MAX_PLANS` (100), `CLUSTER_UPGRADE_JOURNAL_MAX_PLANS`
+  (1000), `CLUSTER_UPGRADE_JOURNAL_DEFAULT_COMPACT_BYTES` (1_048_576),
+  `CLUSTER_UPGRADE_JOURNAL_MIN_COMPACT_BYTES` (128),
+  `CLUSTER_UPGRADE_JOURNAL_MAX_COMPACT_BYTES` (16_777_216),
+  `ClusterUpgradeJournalSettings {maxPlans?, compactBytes?, fsync?}` and
+  `parseUpgradeJournalSettings` (closed keys, integer bounds, boolean `fsync`).
+  `ClusterUpgradeJournalOptions` accepts the same three fields. The journal tracks its
+  byte size and the plan ids it holds: after an append that leaves it above `compactBytes`
+  or holding more than `maxPlans` plans it rewrites the file atomically (a `writeFileSync`
+  of the retained records into `<file>.tmp` followed by `renameSync`) to one `plan` record
+  plus the latest `status` snapshot per retained plan. Sequence numbers of retained records
+  are preserved, so numbering stays monotonic within the file and resumes from the highest
+  retained record after a restart; a reused plan id keeps its first plan record and an
+  orphan snapshot (no matching plan record) is dropped on the rewrite. With `fsync` on,
+  each append syncs the file and each compaction syncs the replacement file and its
+  directory through `nodeDurableFileSystem`. A failed rewrite (for instance a directory
+  occupying `<file>.tmp`) removes the temporary path best effort, leaves the appended line
+  in place and retries on the next append; a failed sync is swallowed because the line is
+  already appended. `packages/cluster/src/upgrade.ts` adds
+  `ClusterUpgradeSurfaceOptions.journalSettings` (validated even when the journal is
+  disabled) and `packages/cluster/src/node.ts` adds `ClusterNodeConfig.upgradeJournal`,
+  validated by `parseUpgradeJournalSettings` in `parseClusterNodeConfig` and forwarded to
+  the journal. `packages/cluster/src/index.ts` exports the new constants, parser and type.
+  `packages/cluster/test/cluster-upgrade-journal-retention.test.ts` adds 8 real tests with
+  no mocks.
+- **Semantics and boundaries.** Compaction runs synchronously right after the append that
+  crosses a threshold, so one appended line may briefly exceed `compactBytes` before the
+  rewrite. The newest `maxPlans` plans by first-seen order are kept; evicted plans and
+  superseded snapshots are no longer returned by `status` or `summaries` (and therefore by
+  `GET /control/upgrades` or `GET /control/upgrades/{planId}`). The retained snapshot is
+  still a full `RollingUpgradeStatus` including its `events` trail, so per-plan storage is
+  linear in the latest snapshot rather than quadratic in the event count. A
+  reused plan id after eviction starts a fresh retention slot. There is no fsync by default
+  (crash durability matches the previous append-only behaviour), deduping and malformed
+  line tolerance are unchanged, and execution state is still not reconstructed after a
+  restart. Retention applies per journal file; there is no tenant dimension and no offline
+  compaction tool.
+- **Tests and evidence.** The new test file covers the parser's accepted and rejected
+  shapes, constructor validation for all three options, default journal behaviour,
+  surface validation with the journal disabled, byte-threshold compaction over 30 growing
+  snapshots (exactly two lines and a bounded maximum file size), continuation after
+  restart, plan eviction with orphan and status-less plans, reused plan ids, a blocking
+  `<file>.tmp` directory with recovery, fsync on append and compaction plus the
+  unsyncable `/dev/null` target, surface retention across two real plans and a restart,
+  and `parseClusterNodeConfig` validation plus a real single-node cluster whose second plan
+  evicts the first and stays listed after restart. `npm run verify` exits 0 with 1207 tests
+  (1206 pass, one `psql` skip, zero fail), 151/151 source files at or above 95 percent in
+  every dimension (123 at 100 percent; `upgrade-journal.ts` and `upgrade.ts`
+  100/100/100/100, `node.ts` 98.62/98.62/98.86/99.2), lint clean across 347 modules and
+  layout gate 11 packages with zero deviations; `npm run verify:sparql` readback is
+  unchanged.
+- **Honest remaining.** Rewrites are synchronous on the append path and there is no
+  background compactor or offline tool; fsync is opt-in and not the default; cross-node
+  upgrade coordination and execution recovery from a journaled running plan, upstream 3.3.0
+  lifecycle features, federation invalidation background subscriptions, RIF, the remaining
+  D-O3 packages, Workbench/AI ablations and the npm release remain open.
+
 ## D-N6bg corrections (declarative extension release manifest watcher)
 
 - **Gap.** D-N6bf recorded that upstream 3.3.0 release-watcher capability was not wired

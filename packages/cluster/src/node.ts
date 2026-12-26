@@ -60,7 +60,11 @@ import {
   translateUpgradeControlError,
   type ClusterUpgradePorts,
 } from './upgrade.ts';
-import { CLUSTER_UPGRADE_JOURNAL_FILE } from './upgrade-journal.ts';
+import {
+  CLUSTER_UPGRADE_JOURNAL_FILE,
+  parseUpgradeJournalSettings,
+  type ClusterUpgradeJournalSettings,
+} from './upgrade-journal.ts';
 import type { ClusterMember } from '@agentix-e/db-cluster/assemblers';
 import type { RollingUpgradeStatus } from '@agentix-e/db-node/rollingupgrade';
 
@@ -130,6 +134,8 @@ export interface ClusterNodeConfig {
   readonly upgrade?: ClusterUpgradePorts;
   /** Durable upgrade journal path; `null` disables it; defaults inside `dataDir`. */
   readonly upgradeJournalFile?: string | null;
+  /** Retention, compaction and durability tuning for the upgrade journal. */
+  readonly upgradeJournal?: ClusterUpgradeJournalSettings;
   readonly tls?: ClusterTlsConfig;
   readonly httpTls?: ClusterHttpTlsConfig;
 }
@@ -148,6 +154,7 @@ export interface ResolvedNodeConfig {
   readonly federation?: ClusterFederationFactory;
   readonly upgrade?: ClusterUpgradePorts;
   readonly upgradeJournalFile?: string | null;
+  readonly upgradeJournal?: ClusterUpgradeJournalSettings;
   readonly tls: ClusterTlsConfig | null;
   readonly httpTls: ClusterHttpTlsConfig | null;
 }
@@ -368,6 +375,10 @@ export function parseClusterNodeConfig(config: ClusterNodeConfig): ResolvedNodeC
   ) {
     throw new ClusterConfigError('upgradeJournalFile must be a non-empty string or null');
   }
+  const upgradeJournal =
+    config.upgradeJournal === undefined
+      ? undefined
+      : parseUpgradeJournalSettings(config.upgradeJournal);
   return Object.freeze({
     nodeId,
     host: config.host,
@@ -384,6 +395,7 @@ export function parseClusterNodeConfig(config: ClusterNodeConfig): ResolvedNodeC
     ...(config.upgradeJournalFile === undefined
       ? {}
       : { upgradeJournalFile: config.upgradeJournalFile }),
+    ...(upgradeJournal === undefined ? {} : { upgradeJournal }),
     tls: parseClusterTls(config.tls, nodeId),
     httpTls: parseClusterHttpTls(config.httpTls, nodeId),
   });
@@ -629,6 +641,9 @@ export class ClusterNode {
               this.config.upgradeJournalFile === undefined
                 ? join(this.config.dataDir, CLUSTER_UPGRADE_JOURNAL_FILE)
                 : this.config.upgradeJournalFile,
+            ...(this.config.upgradeJournal === undefined
+              ? {}
+              : { journalSettings: this.config.upgradeJournal }),
           });
     this.#registerRoutes();
     this.#registerEngineRoutes();

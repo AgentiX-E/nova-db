@@ -37,6 +37,8 @@ import { NovaError, isPlainObject } from '@agentix-e/novadb-node';
 import { ClusterConfigError } from './raft.ts';
 import {
   ClusterUpgradeJournal,
+  parseUpgradeJournalSettings,
+  type ClusterUpgradeJournalSettings,
   type ClusterUpgradeRecordSummary,
 } from './upgrade-journal.ts';
 
@@ -486,6 +488,8 @@ export interface ClusterUpgradeSurfaceOptions {
    * rollout state in memory only.
    */
   readonly journalFile?: string | null;
+  /** Retention, compaction and durability tuning for the journal. */
+  readonly journalSettings?: ClusterUpgradeJournalSettings;
 }
 
 /**
@@ -532,10 +536,14 @@ export class ClusterUpgradeSurface {
 
   constructor(options: ClusterUpgradeSurfaceOptions) {
     const { ports } = options;
+    const journalSettings =
+      options.journalSettings === undefined
+        ? {}
+        : parseUpgradeJournalSettings(options.journalSettings);
     this.#journal =
       options.journalFile === undefined || options.journalFile === null
         ? null
-        : new ClusterUpgradeJournal({ file: options.journalFile });
+        : new ClusterUpgradeJournal({ file: options.journalFile, ...journalSettings });
     const capture = (): void => {
       this.#capture();
     };

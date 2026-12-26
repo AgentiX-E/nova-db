@@ -2516,9 +2516,20 @@ rollback mechanics through the ports. Plans and status snapshots are journaled t
 `<dataDir>/cluster-upgrade-journal.jsonl` (`ClusterNodeConfig.upgradeJournalFile` overrides
 the path, `null` disables the journal); `GET /control/upgrades` lists durable plans and
 `GET /control/upgrades/{planId}` falls back to the latest durable snapshot after a restart,
-while pause, resume and rollback require a live plan. The journal is append-only with no
-retention limit, the latest snapshot carries the full event trail, revoked or resumed
-execution state is not reconstructed, and a failed journal write never blocks a rollout.
+while pause, resume and rollback require a live plan. Storage is bounded (D-N6bh):
+`ClusterNodeConfig.upgradeJournal` (library: `ClusterUpgradeSurfaceOptions.journalSettings`)
+accepts a closed `{maxPlans?, compactBytes?, fsync?}` object where `maxPlans` is an integer
+in `[1, 1000]` (default `100`), `compactBytes` is an integer in `[128, 16777216]` (default
+one MiB) and `fsync` is a boolean (default `false`). Once an append leaves the journal
+above `compactBytes` or holding more than `maxPlans` plans, the file is rewritten
+atomically to one `plan` record plus the latest `status` snapshot per retained plan: the
+newest `maxPlans` plans stay listed, older plans and superseded snapshots disappear from
+`GET /control/upgrades` and `GET /control/upgrades/{planId}`, and sequence numbers keep
+increasing (restarting from the highest retained record). A failed rewrite, for example a
+directory occupying `<file>.tmp`, leaves the appended line in place and retries on the next
+append; `fsync` syncs every append and both the replacement file and its directory around
+a compaction, a failed sync is swallowed, live execution state is not reconstructed after
+a restart, and a failed journal write never blocks a rollout.
 
 Consensus transport mutual TLS is configured through `ClusterNodeConfig.tls:
 {cert, key, ca, crl?}` (inline PEM strings) or the `novadb-cluster` / `novadb-federation`

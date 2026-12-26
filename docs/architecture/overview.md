@@ -1901,6 +1901,31 @@ slots answer `404 E_NOT_FOUND`, and concurrent mutations of a slot during an in-
 upgrade answer `409 E_UPGRADE_IN_PROGRESS`. A server without ports omits the capability
 and answers `503 E_UPGRADE_UNAVAILABLE` on all three routes.
 
+Bounded rolling upgrade journal (D-N6bh). The durable journal from D-N6bf grew without
+bound and repeated the full event list in every snapshot; `packages/cluster/src/upgrade-journal.ts`
+now exposes `ClusterUpgradeJournalSettings {maxPlans?, compactBytes?, fsync?}` and
+`parseUpgradeJournalSettings`, with defaults 100 plans, one MiB and no fsync
+(`CLUSTER_UPGRADE_JOURNAL_DEFAULT_MAX_PLANS`, `CLUSTER_UPGRADE_JOURNAL_DEFAULT_COMPACT_BYTES`;
+bounds 1-1000 plans and 128 bytes-16 MiB). Once an append leaves the journal above
+`compactBytes` or holding more than `maxPlans` plans, the file is rewritten atomically
+through a temporary file and rename to one `plan` record plus the latest `status`
+snapshot per retained plan: the newest `maxPlans` plans survive, older plans and orphan
+snapshots are dropped, and retained records keep their `seq` values so numbering stays
+monotonic (and continues from the highest retained record after a restart). A failed
+rewrite, for instance a directory occupying `<file>.tmp`, leaves the appended line in
+place and retries on the next append; `fsync` syncs the file after every append and syncs
+the replacement file and its directory around a compaction through `nodeDurableFileSystem`.
+`ClusterUpgradeSurfaceOptions.journalSettings` and `ClusterNodeConfig.upgradeJournal`
+carry the settings, validated when the node config is parsed. Tests:
+`packages/cluster/test/cluster-upgrade-journal-retention.test.ts` (8 real tests, no mocks)
+cover parser and constructor bounds, snapshot compaction under accumulated events, eviction
+and orphan dropping, reused plan ids, rewrite failure and recovery, fsync including an
+unsyncable target, surface pass-through and node routes after eviction and restart;
+`npm run verify` exits 0 with 1207 tests (1206 pass, one `psql` skip, zero fail), 151/151
+source files at or above 95 percent in every dimension (123 at 100 percent;
+`upgrade-journal.ts` and `upgrade.ts` 100/100/100/100, `node.ts` 98.62/98.62/98.86/99.2),
+lint clean across 347 modules and layout gate 11 packages with zero deviations.
+
 Declarative extension release manifest (D-N6bg). `ExtensionUpgradeSurfaceOptions.releaseManifest`
 turns on the upstream 3.3.0 `ExtensionReleaseWatcher` over a JSON manifest
 `{slots: {slotId: {version, entry}}}`, with `releasePollMs` bounding the poll interval to
