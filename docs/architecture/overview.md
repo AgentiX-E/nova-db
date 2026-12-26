@@ -1901,6 +1901,34 @@ slots answer `404 E_NOT_FOUND`, and concurrent mutations of a slot during an in-
 upgrade answer `409 E_UPGRADE_IN_PROGRESS`. A server without ports omits the capability
 and answers `503 E_UPGRADE_UNAVAILABLE` on all three routes.
 
+Declarative extension release manifest (D-N6bg). `ExtensionUpgradeSurfaceOptions.releaseManifest`
+turns on the upstream 3.3.0 `ExtensionReleaseWatcher` over a JSON manifest
+`{slots: {slotId: {version, entry}}}`, with `releasePollMs` bounding the poll interval to
+`[1, 60000]`; `NovaServerOptions.extensionReleases` exposes the same through
+`{manifest, pollMs?}` and is validated before `Engine.open` (it requires
+`extensionUpgrades` ports, and invalid input raises `ConfigError` without touching
+`dataDir`). Every manifest slot upgrade is routed through the surface's per-slot guard,
+audit trail and lease checkpoint exactly like an HTTP upgrade, and the manifest `entry`
+reaches the host `load` port as the optional third argument; unknown or unconfigured slots
+and malformed versions fail that slot before any lease moves, already-active slots are
+skipped, an unchanged manifest is a no-op until `force` is asked, and a failed slot leaves
+the previous active version serving. The server registers `GET /control/extensions/releases`
+(`{manifest, running, events}`), `POST /control/extensions/releases/refresh` (optional
+closed body `{force}`), `POST /control/extensions/releases/start` and `POST
+/control/extensions/releases/stop`; all four answer `503 E_UPGRADE_UNAVAILABLE` without
+ports, `404 E_NOT_FOUND` when no manifest is configured, `400 E_VALIDATION_FAILED` for
+unknown query keys or invalid bodies, and an unreadable or invalid manifest answers `400
+E_EXTENSION_MANIFEST_INVALID` through the new catalogue code. Closing the server stops
+polling. Tests: `packages/node/test/extension-releases.test.ts` (9 real HTTP and unit
+tests, no mocks) cover parsers, error translation, option validation, route matrices,
+refresh/skip/failure/retiring flows with audit and lease checkpoints, manifest errors,
+real polling with start/stop, mutual exclusion with HTTP upgrades and pre-engine config
+validation; `npm run verify` exits 0 with 1199 tests (1198 pass, one `psql` skip, zero
+fail), 151/151 source files at or above 95 percent in every dimension (123 at 100 percent;
+`extension-upgrades.ts` and `errors.ts` 100/100/100/100, `server.ts`
+99.53/99.53/100/98.42), lint clean across 346 modules and layout gate 11 packages with
+zero deviations.
+
 Durable rolling upgrade plan journal and db-stack 3.3.0 (D-N6bf). The db-stack runtime
 line moves to the published 3.3.0 release across the node, cluster, federation, mqs and
 workbench manifests, `upstream.lock.json`, `pnpm-workspace.yaml` release-age exemptions

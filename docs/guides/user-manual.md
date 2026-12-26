@@ -140,6 +140,7 @@ Errors use `application/problem+json`:
 | `E_UPGRADE_UNAVAILABLE` | 503 | Upgrade control (cluster rolling upgrade or extension upgrade) called on a node without its ports; not retryable |
 | `E_UPGRADE_IN_PROGRESS` | 409 | Another upgrade (cluster rollout or extension slot mutation) is still running on this node; retryable |
 | `E_EXTENSION_LOAD_FAILED` | 500 | The host `load` port failed for an extension slot version; the previous active version is restored; retryable |
+| `E_EXTENSION_MANIFEST_INVALID` | 400 | The extension release manifest could not be read or did not have the declared `{slots: {slotId: {version, entry}}}` shape; non-retryable |
 | `FANOUT_SUM_REJECTED` | 422 | SPARQL `SUM` aggregate over rows joined from a cross-DC `SERVICE` fan-out slice; `context.function` is `SUM`, `context.federatedVariables` lists the remote variables and `context.boundary` carries the instant-federation note |
 | `E_ANALYTICS_UNAVAILABLE` | 503 | Externalized consistency detail; inspect `/jobs/{jobId}` |
 | `E_SUPERADMIN_REQUIRED` | 403 | Platform-only operation called by a non-Super-Admin principal |
@@ -2361,8 +2362,9 @@ without creating data files. Slots are the closed set of seven extension familie
 (`workbench`, `ai`, `monitor`, `aws`, `gcp`, `mqs`, `virtualization`): the config-source
 wrapper answers `undefined` for any other id, so a host callback cannot create a slot from
 a typo, and refuses an invalid version string with `500 E_INTERNAL`. A server with ports
-advertises `extension-upgrade` in `GET /capabilities` and registers five routes; without
-ports it omits the capability and all five answer `503 E_UPGRADE_UNAVAILABLE`.
+advertises `extension-upgrade` in `GET /capabilities` and registers nine routes (five
+per-slot routes and four declarative-release routes); without ports it omits the capability
+and all nine answer `503 E_UPGRADE_UNAVAILABLE`.
 
 | Route | Behavior |
 |---|---|
@@ -2371,6 +2373,10 @@ ports it omits the capability and all five answer `503 E_UPGRADE_UNAVAILABLE`.
 | `POST /control/extensions/{slotId}/retire` | Finalize a timed-out retirement once `inUse` reports the old version drained; returns `{extension}` with `slotId`, `retired` and `reason?` (`E_REFERENCES_LIVE` or `no-retiring-version`). This completion route is NovaDB-specific because the upstream control surface exposes only C-47 and C-48 |
 | `GET /control/extensions/{slotId}/audit` | Read the durable operation trail for one slot; closed query key `limit` (integer in `[1, 1000]`, default 100). Returns `{audit}` with `slotId`, `total` and `entries` ordered oldest to newest (`{seq, action, slotId, timestamp, ok, outcome, error?, events}`). Unknown query keys and out-of-range limits answer `400 E_VALIDATION_FAILED`; an id outside the closed slot set answers `404 E_NOT_FOUND`; a known slot answers even when currently unconfigured or when persistence is disabled (`entries: []`) |
 | `GET /control/extensions/{slotId}/lease` | Read the current two-version lease for one slot (no query keys). Returns `{lease}` with `slotId`, `active` (string or `null`), `retiring` (string or `null`) and `revoked` (versions revoked in this process, oldest first). Unknown query keys answer `400 E_VALIDATION_FAILED`; an id outside the closed slot set answers `404 E_NOT_FOUND`; a known slot without a lease answers `{slotId, active: null, retiring: null, revoked: []}` |
+| `GET /control/extensions/releases` | Read the declarative release-watch state (no query keys). Returns `{releases}` with `manifest`, `running` and `events` (the upstream watcher event trail, oldest first: `manifest_applied`, `manifest_rejected`, `slot_upgraded`, `slot_skipped`, `slot_failed`). Requires a configured manifest: answers `404 E_NOT_FOUND` when `extensionReleases` is absent; unknown query keys answer `400 E_VALIDATION_FAILED` |
+| `POST /control/extensions/releases/refresh` | Run one manifest pass. Closed optional body `{force}` (an empty body means `force: false`); returns `{release, releases}` where `release` is the upstream apply result `{path, changed, outcomes}` (`changed: false` with empty `outcomes` when the manifest text was already processed and `force` is not set) and `releases` is the status above. Unknown query keys and malformed bodies answer `400 E_VALIDATION_FAILED`; an unreadable or invalid manifest answers `400 E_EXTENSION_MANIFEST_INVALID`; individual slot failures are `failed` outcomes rather than route errors |
+| `POST /control/extensions/releases/start` | Apply the manifest once and begin polling on the configured interval; returns `{release, releases}` with `running: true`. Calling it while already polling refreshes without installing a second timer; a first pass over an unreadable or invalid manifest answers `400 E_EXTENSION_MANIFEST_INVALID` and leaves polling stopped |
+| `POST /control/extensions/releases/stop` | Stop polling (idempotent); returns `{releases}` with `running: false` |
 
 Unknown or unconfigured slots answer `404 E_NOT_FOUND` with `context.slotId`, unknown query
 keys and malformed bodies answer `400 E_VALIDATION_FAILED`, and concurrent mutations of a
@@ -2392,6 +2398,28 @@ failed rotation falls back to appending in place. Requests rejected before execu
 body, in-flight conflict, unknown slot) are neither audited nor checkpointed. Version
 discovery and code loading stay in the host `load` port, and `inUse` is polled with the
 injected `sleep` only inside an upgrade call.
+
+Declarative extension releases (D-N6bg) are optional and configured through
+`NovaServerOptions.extensionReleases` (`extensionReleases` in the library API): `{manifest,
+pollMs?}` names a JSON manifest `{ "slots": { "ai": { "version": "2.0.0", "entry":
+"/srv/ext/ai/2.0.0/index.js" } } }` and an optional integer `pollMs` in `[1, 60000]`
+(default `500`). The option requires `extensionUpgrades` ports and is validated before
+the engine opens, so an invalid option raises `ConfigError('extensionReleases...')`
+without creating data files. Polling is opt-in: the watcher applies one pass on the first
+`POST /control/extensions/releases/start` and then polls until `POST
+/control/extensions/releases/stop` or `server.close()`, and a server without a configured
+manifest answers `404 E_NOT_FOUND` on all four release routes. Every manifest slot upgrade
+runs through the same per-slot in-flight guard, audit trail and lease checkpoint as an
+HTTP upgrade, and the manifest `entry` is passed to the host `load` port as its optional
+third argument (`{entry}`). A manifest slot outside the seven extension families, a slot
+not configured on this node and a malformed version fail that slot before any lease moves
+(no audit entry); an already-active slot is skipped without calling `load`; an unchanged
+manifest is a no-op until `force` is requested; a failed load restores the previous active
+version and records a failed audit entry; a retiring slot reports `phase: "retiring"` in
+its outcome and its audit entry. An unreadable or invalid manifest answers `400
+E_EXTENSION_MANIFEST_INVALID` with `context {path, manifestError}` and leaves every slot
+serving what it had. The upstream downloader, lifecycle manager, rollout coordinator and
+SuperAdmin control routes are not wired into the node.
 
 ### 9.1 Multi-Raft single-cluster runtime
 

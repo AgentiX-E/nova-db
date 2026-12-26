@@ -229,6 +229,7 @@ export type NovaErrorCode =
   | 'E_UPGRADE_UNAVAILABLE'
   | 'E_UPGRADE_IN_PROGRESS'
   | 'E_EXTENSION_LOAD_FAILED'
+  | 'E_EXTENSION_MANIFEST_INVALID'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -582,6 +583,11 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_UPGRADE_UNAVAILABLE: { status: 503, title: 'Upgrade control requires upgrade ports on this node', retryable: false },
   E_UPGRADE_IN_PROGRESS: { status: 409, title: 'Another upgrade is still running on this node', retryable: true },
   E_EXTENSION_LOAD_FAILED: { status: 500, title: 'Extension version failed to load', retryable: true },
+  E_EXTENSION_MANIFEST_INVALID: {
+    status: 400,
+    title: 'Extension release manifest is unreadable or invalid',
+    retryable: false,
+  },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };
 

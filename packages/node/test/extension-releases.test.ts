@@ -1,0 +1,810 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  ExtensionReleaseManifestError,
+  ExtensionUpgradeError,
+} from '@agentix-e/db-node/extension';
+import { parseUserConfig } from '../src/config.ts';
+import { ConfigError, NovaError, isNovaErrorCode } from '../src/errors.ts';
+import {
+  EXTENSION_UPGRADE_LEASE_FILE,
+  ExtensionUpgradeSurface,
+  parseExtensionReleaseOptions,
+  parseExtensionReleaseRefreshBody,
+  translateExtensionReleaseError,
+  translateExtensionUpgradeError,
+  type ExtensionReleaseOptions,
+  type ExtensionUpgradePorts,
+} from '../src/http/extension-upgrades.ts';
+import {
+  createNovaServer,
+  type NovaServer,
+  type NovaServerOptions,
+} from '../src/http/server.ts';
+
+interface HttpResult {
+  status: number;
+  json: Record<string, unknown> | null;
+  text: string;
+}
+
+interface TestServer {
+  base: string;
+  server: NovaServer;
+  dir: string;
+  close(): Promise<void>;
+}
+
+interface Gate {
+  readonly promise: Promise<void>;
+  release(): void;
+}
+
+interface LoadRecord {
+  readonly slotId: string;
+  readonly version: string;
+  readonly entry?: string;
+}
+
+interface PortHarness {
+  readonly configured: Map<string, string>;
+  readonly live: Set<string>;
+  readonly loads: LoadRecord[];
+  readonly fails: Set<string>;
+  readonly sleeps: number[];
+  readonly control: { gate: Gate | null };
+  readonly ports: ExtensionUpgradePorts;
+}
+
+interface OutcomeRecord {
+  readonly slotId: string;
+  readonly version: string;
+  readonly entry: string;
+  readonly action: string;
+  readonly phase?: string;
+  readonly reason?: string;
+  readonly stats?: {
+    readonly slotId: string;
+    readonly fromVersion?: string;
+    readonly toVersion: string;
+    readonly phase: string;
+    readonly loaded: boolean;
+    readonly retired: boolean;
+    readonly pendingVersion?: string;
+    readonly reason?: string;
+  };
+}
+
+interface ApplyRecord {
+  readonly path: string;
+  readonly changed: boolean;
+  readonly outcomes: readonly OutcomeRecord[];
+}
+
+interface ReleaseEventRecord {
+  readonly type: string;
+  readonly slotId?: string;
+  readonly version?: string;
+  readonly details: Readonly<Record<string, unknown>>;
+}
+
+interface ReleaseStatusRecord {
+  readonly manifest: string;
+  readonly running: boolean;
+  readonly events: readonly ReleaseEventRecord[];
+}
+
+interface AuditEntryRecord {
+  readonly seq: number;
+  readonly action: string;
+  readonly slotId: string;
+  readonly ok: boolean;
+  readonly outcome: Readonly<Record<string, unknown>>;
+  readonly error?: { readonly code: string; readonly message: string };
+}
+
+function createGate(): Gate {
+  let release: () => void = () => undefined;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
+function createPorts(options: { readonly timeoutMs?: number } = {}): PortHarness {
+  const configured = new Map<string, string>();
+  const live = new Set<string>();
+  const loads: LoadRecord[] = [];
+  const fails = new Set<string>();
+  const sleeps: number[] = [];
+  const control: { gate: Gate | null } = { gate: null };
+  const ports: ExtensionUpgradePorts = {
+    configuredVersion: (slotId) => configured.get(slotId),
+    load: async (slotId, version, loadOptions) => {
+      loads.push({
+        slotId,
+        version,
+        ...(loadOptions?.entry === undefined ? {} : { entry: loadOptions.entry }),
+      });
+      const gate = control.gate;
+      if (gate !== null) {
+        await gate.promise;
+        control.gate = null;
+      }
+      if (fails.has(`${slotId}@${version}`)) {
+        throw new Error(`artifact ${version} is unreadable`);
+      }
+    },
+    inUse: (slotId, version) => live.has(`${slotId}@${version}`),
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+    ...(options.timeoutMs === undefined ? {} : { retireTimeoutMs: options.timeoutMs }),
+  };
+  return { configured, live, loads, fails, sleeps, control, ports };
+}
+
+function serverConfig(dir: string): ReturnType<typeof parseUserConfig> {
+  return parseUserConfig({
+    dataDir: dir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+  });
+}
+
+async function start(options: {
+  readonly ports?: ExtensionUpgradePorts;
+  readonly dir?: string;
+  readonly releases?: ExtensionReleaseOptions;
+} = {}): Promise<TestServer> {
+  const owned = options.dir === undefined;
+  const baseDir = options.dir ?? mkdtempSync(join(tmpdir(), 'novadb-extrel-'));
+  const serverOptions: NovaServerOptions = {
+    ...(options.ports === undefined ? {} : { extensionUpgrades: options.ports }),
+    ...(options.releases === undefined ? {} : { extensionReleases: options.releases }),
+  };
+  const server = createNovaServer(serverConfig(baseDir), serverOptions);
+  const { host, port } = await server.listen();
+  return {
+    base: `http://${host}:${port}`,
+    server,
+    dir: baseDir,
+    async close(): Promise<void> {
+      await server.close();
+      if (owned) rmSync(baseDir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function call(
+  base: string,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<HttpResult> {
+  const init: RequestInit = { method, headers: {} };
+  if (body !== undefined) {
+    (init.headers as Record<string, string>)['content-type'] = 'application/json';
+    init.body = JSON.stringify(body);
+  }
+  const response = await fetch(`${base}${path}`, init);
+  const text = await response.text();
+  let json: Record<string, unknown> | null = null;
+  if (text.length > 0) json = JSON.parse(text) as Record<string, unknown>;
+  return { status: response.status, json, text };
+}
+
+function assertProblem(result: HttpResult, status: number, code: string): Record<string, unknown> {
+  assert.equal(result.status, status, result.text);
+  const body = result.json;
+  assert.ok(body !== null);
+  assert.equal(body['code'], code);
+  assert.equal(body['status'], status);
+  return body;
+}
+
+function resultsOf(result: HttpResult): Record<string, unknown> {
+  assert.equal(result.status, 200, result.text);
+  const results = result.json?.['results'];
+  assert.ok(typeof results === 'object' && results !== null);
+  return results as Record<string, unknown>;
+}
+
+function releaseOf(result: HttpResult): ApplyRecord {
+  const results = resultsOf(result);
+  const release = results['release'];
+  assert.ok(typeof release === 'object' && release !== null);
+  return release as ApplyRecord;
+}
+
+function statusOf(result: HttpResult): ReleaseStatusRecord {
+  const results = resultsOf(result);
+  const releases = results['releases'];
+  assert.ok(typeof releases === 'object' && releases !== null);
+  return releases as ReleaseStatusRecord;
+}
+
+function auditOf(result: HttpResult): readonly AuditEntryRecord[] {
+  const results = resultsOf(result);
+  const audit = results['audit'] as Record<string, unknown>;
+  assert.ok(Array.isArray(audit['entries']));
+  return audit['entries'] as readonly AuditEntryRecord[];
+}
+
+function leaseOf(result: HttpResult): Record<string, unknown> {
+  const results = resultsOf(result);
+  const lease = results['lease'];
+  assert.ok(typeof lease === 'object' && lease !== null);
+  return lease as Record<string, unknown>;
+}
+
+function writeManifest(
+  path: string,
+  slots: Readonly<Record<string, { readonly version: string; readonly entry: string }>>,
+): void {
+  writeFileSync(path, JSON.stringify({ slots }));
+}
+
+async function waitFor(
+  predicate: () => Promise<boolean> | boolean,
+  timeoutMs = 4000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.fail('condition was not met before timeout');
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+test('release option and body parsers validate their closed shapes', () => {
+  assert.equal(parseExtensionReleaseOptions(undefined), null);
+  const parsed = parseExtensionReleaseOptions({ manifest: '/var/lib/novadb/releases.json', pollMs: 250 });
+  assert.ok(parsed !== null);
+  assert.deepEqual(parsed, { manifest: '/var/lib/novadb/releases.json', pollMs: 250 });
+  assert.equal(Object.isFrozen(parsed), true);
+  const withoutPoll = parseExtensionReleaseOptions({ manifest: 'releases.json' });
+  assert.deepEqual(withoutPoll, { manifest: 'releases.json' });
+
+  const releaseErrors: readonly unknown[] = [
+    null,
+    [],
+    'releases.json',
+    { extra: 1 },
+    { manifest: '' },
+    { manifest: 5 },
+    { manifest: '/m.json', pollMs: 0 },
+    { manifest: '/m.json', pollMs: 60001 },
+    { manifest: '/m.json', pollMs: 1.5 },
+    { manifest: '/m.json', pollMs: '250' },
+  ];
+  for (const bad of releaseErrors) {
+    assert.throws(
+      () => parseExtensionReleaseOptions(bad),
+      (error: unknown) => error instanceof ConfigError,
+    );
+  }
+  assert.throws(
+    () => parseExtensionReleaseOptions({ manifest: '/m.json', extra: 1 }),
+    /extensionReleases.extra: is not a supported field/,
+  );
+
+  assert.deepEqual(parseExtensionReleaseRefreshBody(undefined), { force: false });
+  assert.deepEqual(parseExtensionReleaseRefreshBody({}), { force: false });
+  assert.deepEqual(parseExtensionReleaseRefreshBody({ force: false }), { force: false });
+  assert.deepEqual(parseExtensionReleaseRefreshBody({ force: true }), { force: true });
+  for (const bad of [null, [], 'force', { force: 'yes' }, { force: 1 }, { extra: true }]) {
+    assert.throws(
+      () => parseExtensionReleaseRefreshBody(bad),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+    );
+  }
+  assert.throws(
+    () => parseExtensionReleaseRefreshBody({ extra: true }),
+    /body.extra is not a supported field/,
+  );
+  assert.throws(() => parseExtensionReleaseRefreshBody({ force: 'yes' }), /body.force must be a boolean/);
+});
+
+test('release error translation keeps catalogue codes and passes foreign errors through', () => {
+  const manifestError = new ExtensionReleaseManifestError(
+    'E_EXTENSION_MANIFEST_INVALID',
+    '/srv/releases.json',
+    'is not valid JSON',
+  );
+  const translated = translateExtensionReleaseError(manifestError);
+  assert.ok(translated instanceof NovaError);
+  assert.equal(translated.code, 'E_EXTENSION_MANIFEST_INVALID');
+  assert.equal(translated.status, 400);
+  assert.equal(translated.retryable, false);
+  assert.deepEqual(translated.context, {
+    path: '/srv/releases.json',
+    manifestError: 'E_EXTENSION_MANIFEST_INVALID',
+  });
+  const plain = new Error('plain');
+  assert.equal(translateExtensionReleaseError(plain), plain);
+  assert.equal(isNovaErrorCode('E_EXTENSION_MANIFEST_INVALID'), true);
+
+  const busy = translateExtensionUpgradeError(
+    new ExtensionUpgradeError('E_EXTENSION_UPGRADE_IN_PROGRESS', 'ai', '2.0.0', 'already running'),
+  );
+  assert.ok(busy instanceof NovaError);
+  assert.equal(busy.code, 'E_UPGRADE_IN_PROGRESS');
+  assert.equal(busy.status, 409);
+  assert.deepEqual(busy.context, { slotId: 'ai', version: '2.0.0' });
+});
+
+test('surface release options are validated before any lease or watcher exists', async () => {
+  const harness = createPorts();
+  for (const releaseManifest of ['', 7, true]) {
+    assert.throws(
+      () =>
+        new ExtensionUpgradeSurface(harness.ports, {
+          releaseManifest: releaseManifest as unknown as string,
+        }),
+      (error: unknown) =>
+        error instanceof ConfigError && error.path === 'extensionUpgrades.releaseManifest',
+    );
+  }
+  for (const releasePollMs of [0, 60001, 1.5, -1, '10']) {
+    assert.throws(
+      () =>
+        new ExtensionUpgradeSurface(harness.ports, {
+          releaseManifest: '/tmp/releases.json',
+          releasePollMs: releasePollMs as unknown as number,
+        }),
+      (error: unknown) =>
+        error instanceof ConfigError && error.path === 'extensionUpgrades.releasePollMs',
+    );
+  }
+  const disabled = new ExtensionUpgradeSurface(harness.ports, { releaseManifest: null });
+  assert.equal(disabled.releases(), null);
+  assert.equal(await disabled.refreshReleases(), null);
+  assert.equal(await disabled.startReleases(), null);
+  assert.doesNotThrow(() => disabled.stopReleases());
+  assert.doesNotThrow(() => disabled.close());
+});
+
+test('server routes refuse release calls without ports or a manifest and validate queries', async () => {
+  const bare = await start();
+  try {
+    for (const [method, path] of [
+      ['GET', '/control/extensions/releases'],
+      ['POST', '/control/extensions/releases/refresh'],
+      ['POST', '/control/extensions/releases/start'],
+      ['POST', '/control/extensions/releases/stop'],
+    ] as const) {
+      const body = method === 'POST' && path.endsWith('/refresh') ? {} : undefined;
+      const result = await call(bare.base, method, path, body);
+      assertProblem(result, 503, 'E_UPGRADE_UNAVAILABLE');
+    }
+  } finally {
+    await bare.close();
+  }
+
+  const harness = createPorts();
+  const portsOnly = await start({ ports: harness.ports });
+  try {
+    for (const [method, path] of [
+      ['GET', '/control/extensions/releases'],
+      ['POST', '/control/extensions/releases/refresh'],
+      ['POST', '/control/extensions/releases/start'],
+      ['POST', '/control/extensions/releases/stop'],
+    ] as const) {
+      const result = await call(portsOnly.base, method, path, method === 'POST' ? {} : undefined);
+      const problem = assertProblem(result, 404, 'E_NOT_FOUND');
+      assert.equal(problem['detail'], 'extension release manifest is not configured');
+    }
+  } finally {
+    await portsOnly.close();
+  }
+});
+
+test('manifest refresh applies, skips, fails per slot and journals the outcome', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  harness.configured.set('mqs', '4.0.0');
+  harness.configured.set('gcp', '5.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-'));
+  const manifest = join(dir, 'releases.json');
+  const ts = await start({ ports: harness.ports, dir, releases: { manifest } });
+  try {
+    writeManifest(manifest, {
+      ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' },
+      gcp: { version: '5.0.0', entry: '/srv/gcp/5.0.0/index.js' },
+    });
+    const first = await call(ts.base, 'POST', '/control/extensions/releases/refresh');
+    const applied = releaseOf(first);
+    assert.equal(applied.changed, true);
+    assert.equal(applied.path, manifest);
+    const outcomes = applied.outcomes;
+    assert.equal(outcomes.length, 2);
+    const aiOutcome = outcomes[0]!;
+    assert.equal(aiOutcome.slotId, 'ai');
+    assert.equal(aiOutcome.version, '2.0.0');
+    assert.equal(aiOutcome.entry, join(dir, 'ai/2.0.0/index.js'));
+    assert.equal(aiOutcome.action, 'upgraded');
+    assert.equal(aiOutcome.phase, 'completed');
+    assert.equal(aiOutcome.stats?.fromVersion, '1.0.0');
+    assert.equal(aiOutcome.stats?.toVersion, '2.0.0');
+    assert.equal(aiOutcome.stats?.retired, true);
+    const gcpOutcome = outcomes[1]!;
+    assert.equal(gcpOutcome.slotId, 'gcp');
+    assert.equal(gcpOutcome.action, 'upgraded');
+    assert.equal(gcpOutcome.entry, '/srv/gcp/5.0.0/index.js');
+    assert.equal(gcpOutcome.stats?.fromVersion, undefined);
+    assert.equal(gcpOutcome.stats?.retired, false);
+    assert.deepEqual(
+      harness.loads.map((load) => [load.slotId, load.version, load.entry]),
+      [
+        ['ai', '2.0.0', join(dir, 'ai/2.0.0/index.js')],
+        ['gcp', '5.0.0', '/srv/gcp/5.0.0/index.js'],
+      ],
+    );
+    const status = statusOf(first);
+    assert.equal(status.manifest, manifest);
+    assert.equal(status.running, false);
+    assert.deepEqual(
+      status.events.map((event) => event.type),
+      ['manifest_applied', 'slot_upgraded', 'slot_upgraded'],
+    );
+    assert.equal(status.events[1]?.slotId, 'ai');
+    assert.equal(status.events[2]?.slotId, 'gcp');
+
+    const lease = leaseOf(await call(ts.base, 'GET', '/control/extensions/ai/lease'));
+    assert.equal(lease['active'], '2.0.0');
+    assert.equal(lease['retiring'], null);
+    const checkpointPath = join(dir, EXTENSION_UPGRADE_LEASE_FILE);
+    assert.equal(existsSync(checkpointPath), true);
+    const checkpoint = JSON.parse(readFileSync(checkpointPath, 'utf8')) as {
+      readonly slots: Record<string, { active: string }>;
+    };
+    assert.equal(checkpoint.slots['ai']?.active, '2.0.0');
+    assert.equal(checkpoint.slots['gcp']?.active, '5.0.0');
+
+    const audit = auditOf(await call(ts.base, 'GET', '/control/extensions/ai/audit?limit=10'));
+    assert.equal(audit.length, 1);
+    assert.equal(audit[0]?.action, 'upgrade');
+    assert.equal(audit[0]?.ok, true);
+    assert.equal(audit[0]?.outcome['fromVersion'], '1.0.0');
+    assert.equal(audit[0]?.outcome['toVersion'], '2.0.0');
+    assert.equal(audit[0]?.outcome['phase'], 'completed');
+    assert.equal(audit[0]?.outcome['retired'], true);
+
+    const unchanged = await call(ts.base, 'POST', '/control/extensions/releases/refresh', {});
+    assert.deepEqual(releaseOf(unchanged), { path: manifest, changed: false, outcomes: [] });
+    assert.equal(harness.loads.length, 2);
+
+    const forced = await call(ts.base, 'POST', '/control/extensions/releases/refresh', {
+      force: true,
+    });
+    const forcedOutcomes = releaseOf(forced).outcomes;
+    assert.equal(forcedOutcomes.length, 2);
+    for (const outcome of forcedOutcomes) {
+      assert.equal(outcome.action, 'skipped');
+      assert.equal(outcome.reason, 'already-active');
+    }
+    assert.equal(harness.loads.length, 2);
+    assert.equal(
+      statusOf(forced).events.filter((event) => event.type === 'slot_skipped').length,
+      2,
+    );
+
+    harness.fails.add('ai@3.0.0');
+    writeManifest(manifest, { ai: { version: '3.0.0', entry: '/srv/ai/3.0.0/index.js' } });
+    const failed = await call(ts.base, 'POST', '/control/extensions/releases/refresh');
+    const failedOutcome = releaseOf(failed).outcomes[0]!;
+    assert.equal(failedOutcome.action, 'failed');
+    assert.match(failedOutcome.reason ?? '', /artifact 3\.0\.0 is unreadable/);
+    assert.equal(
+      leaseOf(await call(ts.base, 'GET', '/control/extensions/ai/lease'))['active'],
+      '2.0.0',
+    );
+    const failedAudit = auditOf(await call(ts.base, 'GET', '/control/extensions/ai/audit?limit=10'));
+    assert.equal(failedAudit.length, 2);
+    assert.equal(failedAudit[1]?.ok, false);
+    assert.equal(failedAudit[1]?.error?.code, 'E_EXTENSION_LOAD_FAILED');
+    assert.match(failedAudit[1]?.error?.message ?? '', /artifact 3\.0\.0 is unreadable/);
+
+    writeManifest(manifest, { billing: { version: '1.0.0', entry: '/srv/billing/index.js' } });
+    const unknown = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.equal(unknown.outcomes[0]?.action, 'failed');
+    assert.match(unknown.outcomes[0]?.reason ?? '', /billing is not a known slot/);
+
+    writeManifest(manifest, { ai: { version: 'v 4', entry: '/srv/ai/v4/index.js' } });
+    const badVersion = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.equal(badVersion.outcomes[0]?.action, 'failed');
+    assert.match(badVersion.outcomes[0]?.reason ?? '', /must match/);
+
+    writeManifest(manifest, { monitor: { version: '1.0.0', entry: '/srv/monitor/index.js' } });
+    const unconfigured = releaseOf(
+      await call(ts.base, 'POST', '/control/extensions/releases/refresh'),
+    );
+    assert.equal(unconfigured.outcomes[0]?.action, 'failed');
+    assert.match(unconfigured.outcomes[0]?.reason ?? '', /monitor is not configured/);
+
+    harness.fails.delete('ai@3.0.0');
+    harness.live.add('ai@2.0.0');
+    writeManifest(manifest, { ai: { version: '3.0.0', entry: '/srv/ai/3.0.0/index.js' } });
+    const retiring = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    const retiringOutcome = retiring.outcomes[0]!;
+    assert.equal(retiringOutcome.action, 'upgraded');
+    assert.equal(retiringOutcome.phase, 'retiring');
+    assert.equal(retiringOutcome.stats?.pendingVersion, '2.0.0');
+    assert.equal(retiringOutcome.stats?.reason, 'E_EXTENSION_RETIRE_TIMEOUT');
+    const retiringLease = leaseOf(await call(ts.base, 'GET', '/control/extensions/ai/lease'));
+    assert.equal(retiringLease['active'], '3.0.0');
+    assert.equal(retiringLease['retiring'], '2.0.0');
+    const retiringAudit = auditOf(
+      await call(ts.base, 'GET', '/control/extensions/ai/audit?limit=10'),
+    );
+    const latestAudit = retiringAudit[retiringAudit.length - 1]!;
+    assert.equal(latestAudit.ok, true);
+    assert.equal(latestAudit.outcome['phase'], 'retiring');
+    assert.equal(latestAudit.outcome['pendingVersion'], '2.0.0');
+    assert.equal(latestAudit.outcome['reason'], 'E_EXTENSION_RETIRE_TIMEOUT');
+  } finally {
+    await ts.close();
+  }
+});
+
+test('manifest manifest errors and invalid refresh bodies answer catalogue problems', async () => {
+  const harness = createPorts();
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-'));
+  const manifest = join(dir, 'missing-releases.json');
+  const ts = await start({
+    ports: harness.ports,
+    dir,
+    releases: { manifest, pollMs: 25 },
+  });
+  try {
+    const status = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.deepEqual(status, { manifest, running: false, events: [] });
+
+    const missing = await call(ts.base, 'POST', '/control/extensions/releases/refresh');
+    const missingProblem = assertProblem(missing, 400, 'E_EXTENSION_MANIFEST_INVALID');
+    assert.deepEqual(missingProblem['context'], {
+      path: manifest,
+      manifestError: 'E_EXTENSION_MANIFEST_UNREADABLE',
+    });
+    const afterMissing = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.equal(afterMissing.events.length, 1);
+    assert.equal(afterMissing.events[0]?.type, 'manifest_rejected');
+
+    const startMissing = await call(ts.base, 'POST', '/control/extensions/releases/start');
+    assertProblem(startMissing, 400, 'E_EXTENSION_MANIFEST_INVALID');
+    const afterStart = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.equal(afterStart.running, false);
+    assert.equal(afterStart.events.length, 2);
+
+    writeFileSync(manifest, '{ not json');
+    assertProblem(
+      await call(ts.base, 'POST', '/control/extensions/releases/refresh'),
+      400,
+      'E_EXTENSION_MANIFEST_INVALID',
+    );
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: '' } });
+    assertProblem(
+      await call(ts.base, 'POST', '/control/extensions/releases/refresh'),
+      400,
+      'E_EXTENSION_MANIFEST_INVALID',
+    );
+    writeFileSync(manifest, JSON.stringify({ slots: {} }));
+    const ok = await call(ts.base, 'POST', '/control/extensions/releases/refresh');
+    assert.deepEqual(releaseOf(ok), { path: manifest, changed: true, outcomes: [] });
+    assert.equal(statusOf(ok).events[statusOf(ok).events.length - 1]?.type, 'manifest_applied');
+
+    for (const badBody of [{ force: 'yes' }, { extra: true }, [1], 'force']) {
+      assertProblem(
+        await call(ts.base, 'POST', '/control/extensions/releases/refresh', badBody),
+        400,
+        'E_VALIDATION_FAILED',
+      );
+    }
+    for (const [method, path] of [
+      ['GET', '/control/extensions/releases?extra=1'],
+      ['POST', '/control/extensions/releases/refresh?extra=1'],
+      ['POST', '/control/extensions/releases/start?extra=1'],
+      ['POST', '/control/extensions/releases/stop?extra=1'],
+    ] as const) {
+      const body = path.includes('refresh?') ? {} : undefined;
+      assertProblem(await call(ts.base, method, path, body), 400, 'E_VALIDATION_FAILED');
+    }
+    const stop = await call(ts.base, 'POST', '/control/extensions/releases/stop');
+    assert.equal(statusOf(stop).running, false);
+  } finally {
+    await ts.close();
+  }
+});
+
+test('release watcher polls, applies file edits and stops cleanly on close', async () => {
+  const harness = createPorts();
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-'));
+  const manifest = join(dir, 'releases.json');
+  writeManifest(manifest, { ai: { version: '2.0.0', entry: '/srv/ai/2.0.0/index.js' } });
+  const ts = await start({
+    ports: harness.ports,
+    dir,
+    releases: { manifest, pollMs: 5 },
+  });
+  try {
+    const started = await call(ts.base, 'POST', '/control/extensions/releases/start');
+    const startedRelease = releaseOf(started);
+    assert.equal(startedRelease.changed, true);
+    assert.equal(startedRelease.outcomes[0]?.action, 'upgraded');
+    const startedStatus = statusOf(started);
+    assert.equal(startedStatus.running, true);
+
+    const again = await call(ts.base, 'POST', '/control/extensions/releases/start');
+    assert.equal(releaseOf(again).changed, false);
+    assert.equal(statusOf(again).running, true);
+
+    writeManifest(manifest, { ai: { version: '3.0.0', entry: '/srv/ai/3.0.0/index.js' } });
+    await waitFor(async () => {
+      const current = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+      return current.events.some(
+        (event) => event.type === 'slot_upgraded' && event.version === '3.0.0',
+      );
+    });
+    assert.equal(
+      leaseOf(await call(ts.base, 'GET', '/control/extensions/ai/lease'))['active'],
+      '3.0.0',
+    );
+
+    const stopped = await call(ts.base, 'POST', '/control/extensions/releases/stop');
+    assert.equal(statusOf(stopped).running, false);
+    await sleep(40);
+    const baseline = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    writeManifest(manifest, { ai: { version: '4.0.0', entry: '/srv/ai/4.0.0/index.js' } });
+    await sleep(80);
+    const after = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.equal(after.events.length, baseline.events.length);
+    assert.equal(
+      leaseOf(await call(ts.base, 'GET', '/control/extensions/ai/lease'))['active'],
+      '3.0.0',
+    );
+
+    await call(ts.base, 'POST', '/control/extensions/releases/start');
+    assert.equal(
+      statusOf(await call(ts.base, 'GET', '/control/extensions/releases')).running,
+      true,
+    );
+  } finally {
+    await ts.close();
+  }
+});
+
+test('release and HTTP upgrades exclude each other per slot and stop polling in the surface', async () => {
+  const harness = createPorts();
+  harness.configured.set('ai', '1.0.0');
+  harness.configured.set('mqs', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-'));
+  const manifest = join(dir, 'releases.json');
+  writeManifest(manifest, {});
+  const ts = await start({ ports: harness.ports, dir, releases: { manifest } });
+  try {
+    const gateA = createGate();
+    harness.control.gate = gateA;
+    const httpUpgrade = call(ts.base, 'POST', '/control/extensions/ai/upgrade', {
+      version: '2.0.0',
+    });
+    await waitFor(() => harness.loads.some((load) => load.slotId === 'ai'));
+    writeManifest(manifest, { ai: { version: '3.0.0', entry: '/srv/ai/3.0.0/index.js' } });
+    const blocked = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.equal(blocked.outcomes[0]?.action, 'failed');
+    assert.match(blocked.outcomes[0]?.reason ?? '', /already has an upgrade in flight/);
+    gateA.release();
+    const httpResult = await httpUpgrade;
+    assert.equal(httpResult.status, 200, httpResult.text);
+    const httpLease = leaseOf(await call(ts.base, 'GET', '/control/extensions/ai/lease'));
+    assert.equal(httpLease['active'], '2.0.0');
+    const auditAfterBlock = auditOf(
+      await call(ts.base, 'GET', '/control/extensions/ai/audit?limit=10'),
+    );
+    assert.equal(auditAfterBlock.length, 1);
+
+    const gateB = createGate();
+    harness.control.gate = gateB;
+    writeManifest(manifest, { mqs: { version: '2.0.0', entry: '/srv/mqs/2.0.0/index.js' } });
+    const refreshPromise = call(ts.base, 'POST', '/control/extensions/releases/refresh');
+    await waitFor(() => harness.loads.some((load) => load.slotId === 'mqs'));
+    const conflict = await call(ts.base, 'POST', '/control/extensions/mqs/upgrade', {
+      version: '3.0.0',
+    });
+    assertProblem(conflict, 409, 'E_UPGRADE_IN_PROGRESS');
+    gateB.release();
+    const refreshed = await refreshPromise;
+    assert.equal(refreshed.status, 200, refreshed.text);
+    assert.equal(releaseOf(refreshed).outcomes[0]?.action, 'upgraded');
+    const mqsLease = leaseOf(await call(ts.base, 'GET', '/control/extensions/mqs/lease'));
+    assert.equal(mqsLease['active'], '2.0.0');
+    assert.equal(harness.loads.filter((load) => load.slotId === 'mqs').length, 1);
+
+    const surface = new ExtensionUpgradeSurface(harness.ports, {
+      releaseManifest: manifest,
+      releasePollMs: 20,
+    });
+    assert.equal(surface.releases()?.running, false);
+    await surface.startReleases();
+    assert.equal(surface.releases()?.running, true);
+    surface.stopReleases();
+    assert.equal(surface.releases()?.running, false);
+    await surface.startReleases();
+    assert.equal(surface.releases()?.running, true);
+    surface.close();
+    assert.equal(surface.releases()?.running, false);
+  } finally {
+    await ts.close();
+  }
+});
+
+test('server options validate extensionReleases before opening the engine', async () => {
+  const harness = createPorts();
+  harness.configured.set('ai', '1.0.0');
+  const invalid: readonly unknown[] = [
+    null,
+    'releases.json',
+    {},
+    { manifest: '' },
+    { manifest: 5 },
+    { manifest: '/m.json', extra: 1 },
+    { manifest: '/m.json', pollMs: 0 },
+    { manifest: '/m.json', pollMs: 60001 },
+  ];
+  for (const extensionReleases of invalid) {
+    const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-opt-'));
+    try {
+      assert.throws(
+        () =>
+          createNovaServer(serverConfig(dir), {
+            extensionUpgrades: harness.ports,
+            extensionReleases: extensionReleases as unknown as ExtensionReleaseOptions,
+          }),
+        (error: unknown) => error instanceof ConfigError,
+      );
+      assert.deepEqual(readdirSync(dir), []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  const noPortsDir = mkdtempSync(join(tmpdir(), 'novadb-extrel-opt-'));
+  try {
+    assert.throws(
+      () =>
+        createNovaServer(serverConfig(noPortsDir), {
+          extensionReleases: { manifest: '/tmp/releases.json' },
+        }),
+      (error: unknown) =>
+        error instanceof ConfigError && error.path === 'extensionReleases' && error.message.includes('requires extensionUpgrades ports'),
+    );
+    assert.deepEqual(readdirSync(noPortsDir), []);
+  } finally {
+    rmSync(noPortsDir, { recursive: true, force: true });
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-opt-'));
+  const manifest = join(dir, 'releases.json');
+  writeManifest(manifest, { ai: { version: '2.0.0', entry: '/srv/ai/2.0.0/index.js' } });
+  const ts = await start({
+    ports: harness.ports,
+    dir,
+    releases: { manifest, pollMs: 10 },
+  });
+  try {
+    const refresh = await call(ts.base, 'POST', '/control/extensions/releases/refresh');
+    assert.equal(releaseOf(refresh).outcomes[0]?.action, 'upgraded');
+    assert.equal(existsSync(join(dir, EXTENSION_UPGRADE_LEASE_FILE)), true);
+  } finally {
+    await ts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

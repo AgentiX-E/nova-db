@@ -15,7 +15,7 @@ import type {
   WriteCondition,
 } from '@agentix-e/novadb-specs';
 import { canonicalJson, envelope, isPlainObject } from '../envelope.ts';
-import { NovaError } from '../errors.ts';
+import { ConfigError, NovaError } from '../errors.ts';
 import {
   Engine,
   type CreateTableInput,
@@ -123,6 +123,9 @@ import {
   EXTENSION_UPGRADE_LEASE_FILE,
   ExtensionUpgradeSurface,
   parseExtensionAuditLimit,
+  parseExtensionReleaseOptions,
+  parseExtensionReleaseRefreshBody,
+  type ExtensionReleaseOptions,
   type ExtensionUpgradePorts,
 } from './extension-upgrades.ts';
 
@@ -708,6 +711,12 @@ export interface NovaServerOptions {
    * `/control/extensions` route answers `503 E_UPGRADE_UNAVAILABLE`.
    */
   readonly extensionUpgrades?: ExtensionUpgradePorts;
+  /**
+   * Declarative extension releases: a JSON manifest whose declared slot
+   * versions are applied through the extension-upgrade surface. Requires
+   * `extensionUpgrades` ports and is validated before the engine opens.
+   */
+  readonly extensionReleases?: ExtensionReleaseOptions;
 }
 
 /**
@@ -715,12 +724,24 @@ export interface NovaServerOptions {
  * Every success is a five-key envelope; every failure is problem+json.
  */
 export function createNovaServer(config: UserConfig, options: NovaServerOptions = {}): NovaServer {
+  const extensionReleases = parseExtensionReleaseOptions(options.extensionReleases);
+  if (extensionReleases !== null && options.extensionUpgrades === undefined) {
+    throw new ConfigError('extensionReleases', 'requires extensionUpgrades ports on this server');
+  }
   const extensionUpgrades =
     options.extensionUpgrades === undefined
       ? null
       : new ExtensionUpgradeSurface(options.extensionUpgrades, {
           auditFile: join(config.dataDir, EXTENSION_UPGRADE_AUDIT_FILE),
           leaseFile: join(config.dataDir, EXTENSION_UPGRADE_LEASE_FILE),
+          ...(extensionReleases === null
+            ? {}
+            : {
+                releaseManifest: extensionReleases.manifest,
+                ...(extensionReleases.pollMs === undefined
+                  ? {}
+                  : { releasePollMs: extensionReleases.pollMs }),
+              }),
         });
   const engine = Engine.open({
     dataDir: config.dataDir,
@@ -2501,6 +2522,42 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     return { status: 200, results: { lease }, applied: engine.lsn };
   });
 
+  const releaseSurface = (): ExtensionUpgradeSurface => {
+    const surface = extensionUpgradeOrThrow();
+    if (surface.releases() === null) {
+      throw new NovaError('E_NOT_FOUND', 'extension release manifest is not configured');
+    }
+    return surface;
+  };
+
+  router.add('GET', '/control/extensions/releases', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const releases = releaseSurface().releases();
+    return { status: 200, results: { releases }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/control/extensions/releases/refresh', async (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const surface = releaseSurface();
+    const body = parseExtensionReleaseRefreshBody(ctx.body);
+    const release = await surface.refreshReleases(body.force);
+    return { status: 200, results: { release, releases: surface.releases() }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/control/extensions/releases/start', async (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const surface = releaseSurface();
+    const release = await surface.startReleases();
+    return { status: 200, results: { release, releases: surface.releases() }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/control/extensions/releases/stop', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const surface = releaseSurface();
+    surface.stopReleases();
+    return { status: 200, results: { releases: surface.releases() }, applied: engine.lsn };
+  });
+
   const server = createServer((req, res) => {
     void handle(req, res);
   });
@@ -2642,6 +2699,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const closeOnce = (): Promise<void> => {
     if (closing !== null) return closing;
     closing = (async (): Promise<void> => {
+      extensionUpgrades?.close();
       await new Promise<void>((resolve) => {
         server.close(() => {
           resolve();

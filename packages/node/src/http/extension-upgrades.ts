@@ -21,9 +21,23 @@ import {
 } from '@agentix-e/db-node/control';
 import {
   ExtensionRegistry,
+  ExtensionReleaseManifestError,
+  ExtensionReleaseWatcher,
   ExtensionUpgradeError,
   ExtensionUpgradeOrchestrator,
+  type ExtensionReleaseApplyResult,
+  type ExtensionReleaseEvent,
   type ExtensionRetireResult,
+  type ExtensionUpgradeCallOptions,
+  type ExtensionUpgradeLoadOptions,
+  type ExtensionUpgradePlan,
+  type ExtensionUpgradeStats,
+} from '@agentix-e/db-node/extension';
+export type {
+  ExtensionReleaseApplyResult,
+  ExtensionReleaseEvent,
+  ExtensionReleaseSlotOutcome,
+  ExtensionUpgradeLoadOptions,
 } from '@agentix-e/db-node/extension';
 import { isPlainObject } from '../envelope.ts';
 import { ConfigError, NovaError } from '../errors.ts';
@@ -64,6 +78,8 @@ const PORT_KEYS = new Set([
   'retirePollMs',
 ]);
 const BODY_KEYS = new Set(['version', 'retireTimeoutMs']);
+const RELEASE_OPTION_KEYS = new Set(['manifest', 'pollMs']);
+const RELEASE_REFRESH_KEYS = new Set(['force']);
 const MAX_TIMEOUT_MS = 600_000;
 const MAX_POLL_MS = 60_000;
 
@@ -79,7 +95,15 @@ const MAX_POLL_MS = 60_000;
  */
 export interface ExtensionUpgradePorts {
   readonly configuredVersion: (slotId: string) => string | undefined;
-  readonly load: (slotId: string, version: string) => Promise<void> | void;
+  /**
+   * Load and activate one version. The optional third argument carries the
+   * release `entry` when the upgrade came from a release manifest.
+   */
+  readonly load: (
+    slotId: string,
+    version: string,
+    options?: ExtensionUpgradeLoadOptions,
+  ) => Promise<void> | void;
   readonly inUse?: (slotId: string, version: string) => boolean;
   readonly sleep?: (ms: number) => Promise<void>;
   readonly retireTimeoutMs?: number;
@@ -108,6 +132,35 @@ export interface ExtensionUpgradeSurfaceOptions {
    * only, while the control routes keep working.
    */
   readonly leaseFile?: string | null;
+  /**
+   * JSON release manifest watched for declarative upgrades. Omitted or `null`
+   * leaves the release routes answering `404` while HTTP upgrade control stays
+   * available.
+   */
+  readonly releaseManifest?: string | null;
+  /** Poll interval of the release manifest in ms, an integer in `[1, 60000]`. */
+  readonly releasePollMs?: number;
+}
+
+/** Declarative release settings accepted by a server for its extension slots. */
+export interface ExtensionReleaseOptions {
+  /** Path of the JSON release manifest watched for slot declarations. */
+  readonly manifest: string;
+  /** Poll interval in ms, an integer in `[1, 60000]`; defaults to the upstream 500 ms. */
+  readonly pollMs?: number;
+}
+
+/** Parsed `POST /control/extensions/releases/refresh` request body. */
+export interface ExtensionReleaseRefreshBody {
+  /** Re-apply a manifest whose text was already processed. */
+  readonly force: boolean;
+}
+
+/** Current state of the declarative release watcher. */
+export interface ExtensionReleaseStatus {
+  readonly manifest: string;
+  readonly running: boolean;
+  readonly events: readonly ExtensionReleaseEvent[];
 }
 
 /** Current two-version lease observed for one extension slot. */
@@ -262,17 +315,121 @@ export function parseExtensionUpgradeBody(body: unknown): ExtensionUpgradeBody {
 /**
  * Normalise a refusal raised by the upstream orchestrator: a failed load
  * becomes the catalogue's `E_EXTENSION_LOAD_FAILED` with the slot and version
- * it named, anything else is passed through unchanged so an unexpected failure
- * is never disguised as a load failure.
+ * it named, a concurrent upgrade for the same slot answers the catalogue's
+ * `409 E_UPGRADE_IN_PROGRESS`, and anything else is passed through unchanged
+ * so an unexpected failure is never disguised as a load failure.
  */
 export function translateExtensionUpgradeError(error: unknown): unknown {
   if (error instanceof ExtensionUpgradeError) {
+    if (error.code === 'E_EXTENSION_UPGRADE_IN_PROGRESS') {
+      return new NovaError('E_UPGRADE_IN_PROGRESS', error.message, {
+        slotId: error.slotId,
+        version: error.version,
+      });
+    }
     return new NovaError('E_EXTENSION_LOAD_FAILED', error.message, {
       slotId: error.slotId,
       version: error.version,
     });
   }
   return error;
+}
+
+/**
+ * Normalise a release-manifest refusal: an unreadable or invalid manifest
+ * becomes the catalogue's `E_EXTENSION_MANIFEST_INVALID` with the manifest
+ * path and upstream error code, anything else passes through unchanged.
+ */
+export function translateExtensionReleaseError(error: unknown): unknown {
+  if (error instanceof ExtensionReleaseManifestError) {
+    return new NovaError('E_EXTENSION_MANIFEST_INVALID', error.message, {
+      path: error.path,
+      manifestError: error.code,
+    });
+  }
+  return error;
+}
+
+/** Validate and freeze the server-level `extensionReleases` option. */
+export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOptions | null {
+  if (value === undefined) return null;
+  if (!isPlainObject(value)) throw new ConfigError('extensionReleases', 'must be an object');
+  for (const key of Object.keys(value)) {
+    if (!RELEASE_OPTION_KEYS.has(key)) {
+      throw new ConfigError(`extensionReleases.${key}`, 'is not a supported field');
+    }
+  }
+  const manifest = value['manifest'];
+  if (typeof manifest !== 'string' || manifest.length === 0) {
+    throw new ConfigError('extensionReleases.manifest', 'must be a non-empty string');
+  }
+  const pollMs = value['pollMs'];
+  const parsedPollMs =
+    pollMs === undefined
+      ? undefined
+      : expectIntegerInRange(pollMs, 'extensionReleases.pollMs', 1, MAX_POLL_MS);
+  return Object.freeze({
+    manifest,
+    ...(parsedPollMs === undefined ? {} : { pollMs: parsedPollMs }),
+  });
+}
+
+/** Validate a `POST /control/extensions/releases/refresh` body; an empty body means no force. */
+export function parseExtensionReleaseRefreshBody(body: unknown): ExtensionReleaseRefreshBody {
+  if (body === undefined) return { force: false };
+  if (!isPlainObject(body)) invalid('request body must be a JSON object');
+  for (const key of Object.keys(body)) {
+    if (!RELEASE_REFRESH_KEYS.has(key)) invalid(`body.${key} is not a supported field`);
+  }
+  const force = body['force'];
+  if (force !== undefined && typeof force !== 'boolean') {
+    invalid('body.force must be a boolean');
+  }
+  return { force: force === true };
+}
+
+function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
+  readonly manifest: string | null;
+  readonly pollMs: number | undefined;
+} {
+  const manifest = options.releaseManifest;
+  if (
+    manifest !== undefined &&
+    manifest !== null &&
+    (typeof manifest !== 'string' || manifest.length === 0)
+  ) {
+    throw new ConfigError('extensionUpgrades.releaseManifest', 'must be a non-empty string or null');
+  }
+  let pollMs: number | undefined;
+  if (options.releasePollMs !== undefined) {
+    if (
+      typeof options.releasePollMs !== 'number' ||
+      !Number.isInteger(options.releasePollMs) ||
+      options.releasePollMs < 1 ||
+      options.releasePollMs > MAX_POLL_MS
+    ) {
+      throw new ConfigError(
+        'extensionUpgrades.releasePollMs',
+        `must be an integer in [1, ${MAX_POLL_MS}]`,
+      );
+    }
+    pollMs = options.releasePollMs;
+  }
+  return { manifest: manifest ?? null, pollMs };
+}
+
+/** Project orchestrator stats onto the compact outcome shape stored in the audit trail. */
+function releaseOutcomeOf(stats: ExtensionUpgradeStats): Readonly<Record<string, unknown>> {
+  return {
+    slotId: stats.slotId,
+    ...(stats.fromVersion === undefined ? {} : { fromVersion: stats.fromVersion }),
+    toVersion: stats.toVersion,
+    loaded: stats.loaded,
+    retired: stats.retired,
+    phase: stats.phase === 'retiring' ? 'retiring' : 'completed',
+    ...(stats.pendingVersion === undefined ? {} : { pendingVersion: stats.pendingVersion }),
+    ...(stats.reason === undefined ? {} : { reason: stats.reason }),
+  };
 }
 
 /**
@@ -295,9 +452,11 @@ export class ExtensionUpgradeSurface {
   readonly #inFlight = new Set<string>();
   readonly #audit: ExtensionUpgradeAuditLog | null;
   readonly #leases: ExtensionUpgradeLeaseStore | null;
+  readonly #release: { readonly manifest: string; readonly watcher: ExtensionReleaseWatcher } | null;
 
   constructor(ports: ExtensionUpgradePorts, options: ExtensionUpgradeSurfaceOptions = {}) {
     const parsed = parseExtensionUpgradePorts(ports);
+    const release = parseSurfaceReleaseOptions(options);
     this.#audit =
       options.auditFile === undefined || options.auditFile === null
         ? null
@@ -358,8 +517,8 @@ export class ExtensionUpgradeSurface {
     }
     this.#orchestrator = new ExtensionUpgradeOrchestrator({
       registry: this.#registry,
-      load: async (slotId, version) => {
-        await parsed.load(slotId, version);
+      load: async (slotId, version, loadOptions) => {
+        await parsed.load(slotId, version, loadOptions);
       },
       ...(parsed.retireTimeoutMs === undefined ? {} : { retireTimeoutMs: parsed.retireTimeoutMs }),
       ...(parsed.retirePollMs === undefined ? {} : { retirePollMs: parsed.retirePollMs }),
@@ -368,6 +527,66 @@ export class ExtensionUpgradeSurface {
     const port = extensionUpgradesPort({ registry: this.#registry, orchestrator: this.#orchestrator });
     this.#upgrade = port.upgrade!;
     this.#rollback = port.rollback!;
+    this.#release =
+      release.manifest === null
+        ? null
+        : {
+            manifest: release.manifest,
+            watcher: new ExtensionReleaseWatcher({
+              manifest: release.manifest,
+              registry: this.#registry,
+              // The watcher only calls `upgrade`; routing it through the surface keeps
+              // manifest-driven upgrades inside the per-slot guard, audit trail and
+              // lease checkpoint instead of bypassing them.
+              orchestrator: {
+                upgrade: (plan: ExtensionUpgradePlan, callOptions?: ExtensionUpgradeCallOptions) =>
+                  this.#applyRelease(plan, callOptions),
+              } as unknown as ExtensionUpgradeOrchestrator,
+              ...(release.pollMs === undefined ? {} : { intervalMs: release.pollMs }),
+            }),
+          };
+  }
+
+  /**
+   * Apply one release-manifest slot declaration through the same guard, audit
+   * and lease checkpoint as an HTTP upgrade. Unknown or unconfigured slots and
+   * malformed versions are refused before any lease moves.
+   */
+  async #applyRelease(
+    plan: ExtensionUpgradePlan,
+    options?: ExtensionUpgradeCallOptions,
+  ): Promise<ExtensionUpgradeStats> {
+    const { slotId, version } = plan;
+    if (!EXTENSION_SLOT_IDS.includes(slotId)) {
+      throw new NovaError('E_NOT_FOUND', `extension slot ${slotId} is not a known slot`, { slotId });
+    }
+    if (!EXTENSION_VERSION_PATTERN.test(version)) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        'release version must match [A-Za-z0-9][A-Za-z0-9._+-]{0,63}',
+        { slotId },
+      );
+    }
+    const known =
+      this.#registry.resolve(slotId) !== undefined ||
+      this.#registry.configuredVersion(slotId) !== undefined;
+    if (!known) {
+      throw new NovaError('E_NOT_FOUND', `extension slot ${slotId} is not configured`, { slotId });
+    }
+    this.#assertIdle(slotId);
+    this.#inFlight.add(slotId);
+    try {
+      const stats = await this.#orchestrator.upgrade({ slotId, version }, options);
+      this.#inFlight.delete(slotId);
+      this.#persistLease();
+      this.#record('upgrade', slotId, true, releaseOutcomeOf(stats));
+      return stats;
+    } catch (error) {
+      this.#inFlight.delete(slotId);
+      const translated = translateExtensionUpgradeError(error);
+      this.#record('upgrade', slotId, false, {}, describeAuditError(translated));
+      throw translated;
+    }
   }
 
   #record(
@@ -511,5 +730,60 @@ export class ExtensionUpgradeSurface {
     }
     if (this.#audit === null) return { slotId, total: 0, entries: [] };
     return this.#audit.read(slotId, limit);
+  }
+
+  /**
+   * Current release-manifest watcher state, or `null` when no manifest is
+   * configured for this surface.
+   */
+  releases(): ExtensionReleaseStatus | null {
+    const release = this.#release;
+    if (release === null) return null;
+    return {
+      manifest: release.manifest,
+      running: release.watcher.isRunning(),
+      events: release.watcher.getEvents(),
+    };
+  }
+
+  /**
+   * Run one release-manifest pass now. Returns `null` when no manifest is
+   * configured; an unreadable or invalid manifest answers the catalogue's
+   * `E_EXTENSION_MANIFEST_INVALID`. Individual slot failures do not throw:
+   * they are reported as `failed` outcomes and the previous active version
+   * keeps serving.
+   */
+  async refreshReleases(force = false): Promise<ExtensionReleaseApplyResult | null> {
+    const release = this.#release;
+    if (release === null) return null;
+    try {
+      return await release.watcher.refresh(force);
+    } catch (error) {
+      throw translateExtensionReleaseError(error);
+    }
+  }
+
+  /**
+   * Apply the current manifest and begin polling on the configured interval.
+   * Returns `null` when no manifest is configured.
+   */
+  async startReleases(): Promise<ExtensionReleaseApplyResult | null> {
+    const release = this.#release;
+    if (release === null) return null;
+    try {
+      return await release.watcher.start();
+    } catch (error) {
+      throw translateExtensionReleaseError(error);
+    }
+  }
+
+  /** Stop polling the release manifest; idempotent and safe without a manifest. */
+  stopReleases(): void {
+    this.#release?.watcher.stop();
+  }
+
+  /** Stop background polling when the owning server closes. */
+  close(): void {
+    this.stopReleases();
   }
 }

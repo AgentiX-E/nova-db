@@ -6626,6 +6626,80 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6bg corrections (declarative extension release manifest watcher)
+
+- **Gap.** D-N6bf recorded that upstream 3.3.0 release-watcher capability was not wired
+  into NovaDB and that extension upgrades could only be driven by one HTTP call per slot,
+  so a deployment could not declare desired slot versions in one file, apply them through
+  the same audited lease path, and let the node converge on that declaration.
+- **Implementation.** `packages/node/src/http/extension-upgrades.ts` extends
+  `ExtensionUpgradePorts.load` with the optional upstream `ExtensionUpgradeLoadOptions`
+  third argument (the manifest `entry` reaches the host loader), adds
+  `ExtensionUpgradeSurfaceOptions.releaseManifest` (omitted or `null` disables) and
+  `releasePollMs` (integer in `[1, 60000]`), and exports `ExtensionReleaseOptions`,
+  `ExtensionReleaseRefreshBody`, `ExtensionReleaseStatus`, `parseExtensionReleaseOptions`
+  (closed `{manifest, pollMs?}` shape, `manifest` a non-empty string),
+  `parseExtensionReleaseRefreshBody` (empty body means `force: false`),
+  `translateExtensionReleaseError` (upstream `ExtensionReleaseManifestError` becomes
+  `NovaError('E_EXTENSION_MANIFEST_INVALID', message, {path, manifestError})`) and
+  `translateExtensionUpgradeError` mapping `E_EXTENSION_UPGRADE_IN_PROGRESS` to the
+  catalogue's `409 E_UPGRADE_IN_PROGRESS`. When a manifest is configured the surface
+  constructs the upstream 3.3.0 `ExtensionReleaseWatcher` with the same registry and a
+  guarded orchestrator facade that routes each manifest slot upgrade through
+  `#applyRelease`: a known closed-set slot, a valid version string and a known or
+  configured slot are checked before the per-slot in-flight guard, audit trail, lease
+  checkpoint and `orchestrator.upgrade(plan, options)` run. The surface exposes `releases()`,
+  `refreshReleases(force?)`, `startReleases()`, `stopReleases()` and `close()`.
+  `packages/node/src/http/server.ts` accepts `NovaServerOptions.extensionReleases`
+  (`{manifest, pollMs?}`), validates it before `Engine.open`, requires
+  `extensionUpgrades` ports (otherwise `ConfigError` with `dataDir` untouched), passes it
+  to the surface, stops the watcher on `close()` and registers `GET
+  /control/extensions/releases`, `POST /control/extensions/releases/refresh`, `POST
+  /control/extensions/releases/start` and `POST /control/extensions/releases/stop`; all
+  four answer `503 E_UPGRADE_UNAVAILABLE` without ports, `404 E_NOT_FOUND` without a
+  configured manifest, `400 E_VALIDATION_FAILED` for unknown query keys or invalid
+  bodies, and `400 E_EXTENSION_MANIFEST_INVALID` for an unreadable or invalid manifest.
+  `packages/node/src/errors.ts` adds `E_EXTENSION_MANIFEST_INVALID` (400, non-retryable)
+  and `packages/node/src/index.ts` exports the new surface API and types.
+  `packages/node/test/extension-releases.test.ts` adds 9 real HTTP and unit tests with no
+  mocks.
+- **Semantics and boundaries.** Upgrades coming from a manifest are audited and lease
+  checkpointed exactly like HTTP upgrades, and they share the per-slot guard with HTTP
+  upgrades in both directions (`409 E_UPGRADE_IN_PROGRESS` for the loser). A manifest slot
+  that is unknown, unconfigured or carries a malformed version fails before any lease
+  moves and is not audited, matching the HTTP path, where validation-level refusals are
+  not recorded. A failed load restores the previous active version and records a failed
+  audit entry. Manifest polling starts only through `startReleases()` (or `POST .../start`)
+  and stops through `stopReleases()`, `POST .../stop` or server close; the watcher keeps
+  its event trail in memory only and the node does not auto-start polling on listen, so a
+  missing manifest at boot surfaces as a `400` on the first start or refresh instead of a
+  background failure. Manifest `entry` paths are resolved by the upstream parser relative
+  to the manifest directory and forwarded to the host `load` port; NovaDB does not
+  validate or open them. The upstream downloader, lifecycle manager, rollout coordinator
+  and SuperAdmin control routes remain unwired.
+- **Tests and evidence.** `packages/node/test/extension-releases.test.ts` covers release
+  option and refresh-body closed shapes, catalogue translation for manifest and in-flight
+  errors, surface option validation before any state exists, the 503/404/400 route matrix
+  without ports and without a manifest, manifest refresh applying two slots (one handover
+  with `entry` forwarding, one first activation without `fromVersion`), unchanged no-op
+  and forced re-application with `already-active` skips, failed load with failed audit and
+  retaining lease, unknown slot, malformed version and unconfigured slot outcomes, retiring
+  upgrade with `pendingVersion`/`E_EXTENSION_RETIRE_TIMEOUT` and audit outcome, unreadable
+  and invalid manifest translation, real 5 ms polling applying a file edit and stopping
+  cleanly, per-slot exclusion between HTTP and manifest upgrades in both directions, and
+  `extensionReleases` validation before `Engine.open`. `npm run verify` exits 0 with 1199
+  tests (1198 pass, one `psql` skip, zero fail), 151/151 source files at or above 95 percent
+  in every dimension (123 at 100 percent; `extension-upgrades.ts` and `errors.ts`
+  100/100/100/100, `server.ts` 99.53/99.53/100/98.42), lint clean across 346 modules and
+  layout gate 11 packages with zero deviations; `npm run verify:sparql` readback is
+  unchanged.
+- **Honest remaining.** Polling is opt-in and in-memory (no manifest watch checkpoint, no
+  automatic start on boot, no watcher event persistence or rotation), manifest upgrades are
+  not broadcast across nodes, upstream downloader/lifecycle-manager/rollout-coordinator
+  and SuperAdmin routes are not wired, and cross-node upgrade coordination, journal
+  rotation, federation invalidation background subscriptions, RIF, the remaining D-O3
+  packages, Workbench/AI ablations and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
