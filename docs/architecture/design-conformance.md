@@ -6626,6 +6626,61 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6i corrections (per-level ttl and quorum overrides)
+
+- **Gap.** Escalation levels could override reminder cadence and add an age gate, but they
+  inherited the template's `ttlMs` and `requiredApprovals` unchanged: an operator could not
+  give a director level a shorter expiry window or a wider quorum without defining a
+  separate template per combination. `ExtensionApprovalReminderLevel` carried only cadence
+  fields and `markEscalated` always wrote the template policy's TTL and quorum.
+- **Implementation.** `packages/node/src/http/extension-approvals.ts` extends
+  `ExtensionApprovalReminderLevel` with `ttlMs?` and `requiredApprovals?`, adds
+  `ExtensionApprovalEscalationOverride` (`Pick<ExtensionApprovalReminderLevel, 'ttlMs' |
+  'requiredApprovals'>`), closes `REMINDER_LEVEL_KEYS` to five fields and extends
+  `parseReminderLevels` with bounded parsing (`ttlMs` in `[1000, 604800000]`,
+  `requiredApprovals` in `[1, 5]`) and the "at least one of five fields" rule; every entry
+  is still frozen and only carries the fields it sets. `ExtensionApprovalLedger.markEscalated`
+  gains an optional sixth `override` argument, validates each present field before opening
+  the mutation (after the existing policy checks, before any record lookup), writes
+  `requiredApprovals: Math.max(projected.requiredApprovals, override?.requiredApprovals ??
+  policy.requiredApprovals)` and `ttlMs: override?.ttlMs ?? policy.ttlMs`.
+  `ExtensionApprovalReminder.escalateDueNow()` passes `this.#levels[nextLevel - 1]` and
+  `ExtensionLifecycleSurface.escalateApproval()` passes
+  `settings.reminder?.levels?.[nextLevel - 1]`. `index.ts` exports the new type.
+- **Semantics and boundaries.** Overrides are positional like the chain: entry `i` applies
+  when the record enters level `i + 1`, on top of the template policy for the action.
+  `ttlMs` replaces the template value and the expiry window counts from `escalatedAt`, so a
+  shorter window expires the record earlier while a longer one extends it; bounds are the
+  same as the ledger and policy TTL bounds. `requiredApprovals` sets the level's target but
+  quorum stays monotonic: the written value is never below the quorum already in force, so
+  lowering a later override cannot drop signatures already collected, and the record needs
+  at least that many signatures to execute. Omitting either field falls back to the template
+  policy for that level; omitting the override entirely keeps the D-N6g behaviour. Manual
+  and automatic escalation apply the same override. A legacy `markEscalated` call without a
+  level applies an override to level one. Ledger schema stays 6 with no migration because
+  `ttlMs` and `requiredApprovals` are existing record fields; no new error codes are
+  introduced.
+- **Tests and evidence.** `packages/node/test/extension-approval-level-policies.test.ts`
+  adds 6 real tests: parsing with frozen entries and indexed rejection of malformed
+  `ttlMs`/`requiredApprovals` (both in reminder settings and reminder options);
+  `markEscalated` overrides checked with an injected clock (expiry at
+  `escalatedAt + ttlMs`, monotonic quorum, template fallback, legacy level-one application,
+  malformed overrides refused before state inspection); a real reminder applying overrides
+  at two automatic levels; a real HTTP server advancing both manual levels, gating
+  execution at the overridden quorum of three and reporting `requiredApprovals` and
+  `escalationCount` in Workbench observation; and a lifecycle surface forwarding overrides.
+  `npm run verify` exits 0 with 1357 tests (1356 pass, one `psql` skip, zero fail), 159/159
+  files at or above 95% in every dimension (129 at 100%; `extension-approvals.ts`
+  99.97/99.97/100/99.4, `extension-lifecycle.ts` 99.59/99.59/100/98.86,
+  `extension-observation.ts`, workbench `observability.ts` and `gateway.ts` all
+  100/100/100/100, `server.ts` 99.57/99.57/100/98.55), lint clean across 371 modules and
+  layout gate 11 packages with zero deviations; `npm run verify:sparql` readback is
+  unchanged.
+- **Honest remaining.** External approval-platform SLA policies and deadline metrics,
+  conditional quorum escalation beyond monotonic overrides, distributed ledger consensus,
+  a SuperAdmin control plane, the remaining D-O3 experiment packages, Workbench/AI
+  ablations and the npm release remain open.
+
 ## D-N6h corrections (per-level reminder cadence and conditional escalation)
 
 - **Gap.** Every escalation level of a chain shared one reminder `intervalMs` and

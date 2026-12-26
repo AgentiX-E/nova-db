@@ -1930,6 +1930,27 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Per-level approval TTL and quorum overrides (D-N6i) let each escalation level change how long
+it stays actionable and how many distinct signatures it needs. `extension-approvals.ts` extends
+`ExtensionApprovalReminderLevel` with `ttlMs?` and `requiredApprovals?` (`REMINDER_LEVEL_KEYS`
+closed to `intervalMs`, `maxAttempts`, `escalateAfterMs`, `ttlMs` and `requiredApprovals`), adds
+the `ExtensionApprovalEscalationOverride` type (`Pick` of the two policy fields) and lets any one
+of the five fields satisfy a `levels` entry. `ttlMs` is bounded to
+`[MIN_EXTENSION_APPROVAL_TTL_MS, MAX_EXTENSION_APPROVAL_TTL_MS]` (`[1000, 604800000]`) and
+`requiredApprovals` to `[MIN_EXTENSION_APPROVAL_QUORUM, MAX_EXTENSION_APPROVAL_QUORUM]` (`[1, 5]`),
+each rejected with an indexed `ConfigError` path. `ExtensionApprovalLedger.markEscalated` takes
+an optional sixth `override` argument, validates its two fields before reading any record, keeps
+the level's `ttlMs` as `override.ttlMs ?? policy.ttlMs` and computes the new quorum as the maximum
+of the quorum already in force and `override.requiredApprovals ?? policy.requiredApprovals`, so a
+lower override never discards signatures already collected. Expiry still counts from the
+escalation time, now under the overridden window. `ExtensionApprovalReminder.escalateDueNow()`
+and `ExtensionLifecycleSurface.escalateApproval()` forward `levels[nextLevel - 1]` so automatic
+and manual hand-offs behave identically, and a legacy `markEscalated` call without a level
+applies an override to level one. `index.ts` exports the new type; the ledger schema stays 6.
+Tests: `extension-approval-level-policies.test.ts` adds 6 real tests (parsing, options, ledger
+overrides with an injected clock and monotonic quorum, automatic reminder levels, manual HTTP
+escalation with a quorum-gated execution and Workbench observation, lifecycle forwarding).
+
 Per-level approval reminder cadence and conditional escalation (D-N6h) give every
 escalation level its own pace. `extension-approvals.ts` adds
 `MAX_EXTENSION_APPROVAL_ESCALATION_AFTER_MS` (`MAX_EXTENSION_APPROVAL_TTL_MS`) and

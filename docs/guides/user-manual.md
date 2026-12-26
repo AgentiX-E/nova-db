@@ -2707,17 +2707,39 @@ the next mutation; schema 1, 2 and 3 documents still load (records without remin
 project `reminders: 0` and `lastRemindedAt: null`). `ExtensionLifecycleSurface.remindApproval(approvalId)`
 performs the manual resend in-process and returns the updated record.
 
+Per-level approval TTL and quorum overrides (D-N6i) let each escalation level also set its
+own expiry window and signature quorum. `levels` entries additionally accept optional
+`ttlMs` (integer in `[1000, 604800000]`) and `requiredApprovals` (integer in `[1, 5]`); any
+one of the five fields (`intervalMs`, `maxAttempts`, `escalateAfterMs`, `ttlMs`,
+`requiredApprovals`) satisfies an entry, and each field is validated with its own indexed
+`ConfigError` path (for example
+`extensionLifecycle.approvals.reminder.levels[0].requiredApprovals`).
+`ExtensionApprovalLedger.markEscalated(approvalId, escalatedAt, template, policy, level?,
+override?)` accepts the level's override as an optional sixth argument: `ttlMs` replaces the
+template policy's window for that level and counts from `escalatedAt`; `requiredApprovals`
+raises or leaves the target for that level, and the written quorum is the maximum of the
+quorum already in force and that target, so a lower override never discards collected
+signatures. Omitted fields fall back to the template policy, a call without an override
+keeps the previous behaviour, and a legacy call without a `level` applies the override to
+level one. Both `ExtensionApprovalReminder.escalateDueNow()` and
+`ExtensionLifecycleSurface.escalateApproval()` (and therefore
+`POST /control/extensions/lifecycle/approvals/{approvalId}/escalate`) pass
+`levels[nextLevel - 1]`, so automatic and manual hand-offs behave identically; Workbench
+observation already reports the resulting `requiredApprovals` and `escalationCount`. The
+ledger schema stays 6.
+
 Per-level approval reminder cadence and conditional escalation (D-N6h) let each
 escalation level pace itself and gate the next hand-off on the request's age.
 `reminder.levels` is an optional positional array of 1 to chain-length
-`{intervalMs?, maxAttempts?, escalateAfterMs?}` entries aligned with
+`{intervalMs?, maxAttempts?, escalateAfterMs?, ttlMs?, requiredApprovals?}` entries aligned with
 `escalationChain` (or the single `escalateTo` template): configuring it without an
 escalation chain answers `ConfigError` at
 `extensionLifecycle.approvals.reminder.levels` (`requires escalateTo or
 escalationChain`), while non-arrays, empty or oversize lists, non-object entries,
 unknown keys, entries with no configured field, `intervalMs` outside
-`[100, 86400000]`, `maxAttempts` outside `[1, 10]` and `escalateAfterMs` outside
-`[0, 604800000]` answer `ConfigError` with indexed paths (for example
+`[100, 86400000]`, `maxAttempts` outside `[1, 10]`, `escalateAfterMs` outside
+`[0, 604800000]`, `ttlMs` outside `[1000, 604800000]` and `requiredApprovals` outside
+`[1, 5]` answer `ConfigError` with indexed paths (for example
 `extensionLifecycle.approvals.reminder.levels[0].maxAttempts`). Entries are frozen
 and only carry the fields they set. `ExtensionApprovalReminderOptions` accepts
 `levels` through the same parser (`extensionApprovalReminder.levels` paths) and
@@ -2758,7 +2780,8 @@ together with `escalatedAt` and `escalatedTemplate`; schema 5 escalation stamps 
 as level one, schema 1 through 4 reject escalation fields, and a missing or malformed
 field rejects the whole record as corrupt. `ExtensionApprovalLedger.markEscalated`
 accepts an optional fifth `level` argument that must equal the next level; without it
-the historical single-escalation conflict still applies. `reminder.escalateTo` and the
+the historical single-escalation conflict still applies, and an optional sixth `override`
+argument applies that level's `ttlMs` and monotonic `requiredApprovals` (see D-N6i). `reminder.escalateTo` and the
 `escalationChain` getter return the first template of the chain. Workbench approvals
 project `escalationCount` and labels append ` #N` to ` [escalated <template>]` only
 when the count exceeds one.

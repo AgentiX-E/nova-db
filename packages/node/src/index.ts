@@ -128,6 +128,7 @@ export {
   resolveExtensionApprovalPolicy,
   type DecideExtensionApprovalInput,
   type ExtensionApprovalDecisionBody,
+  type ExtensionApprovalEscalationOverride,
   type ExtensionApprovalLedgerOptions,
   type ExtensionApprovalPolicy,
   type ExtensionApprovalPolicyContext,

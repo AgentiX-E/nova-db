@@ -1300,6 +1300,7 @@ export class ExtensionLifecycleSurface {
       escalateTo,
       policy,
       nextLevel,
+      settings.reminder?.levels?.[nextLevel - 1],
     );
   }
 

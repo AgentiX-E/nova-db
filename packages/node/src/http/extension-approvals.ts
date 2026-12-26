@@ -54,10 +54,11 @@
  * the single hand-off into ordered levels: each level grants the same reminder
  * budget again before advancing to the next template, the record stamps its
  * escalation count, and the chain stops once its last template is active.
- * `levels` overlays per-level cadence on the chain: each escalation level may
- * override `intervalMs` and `maxAttempts`, and `escalateAfterMs` gates entry
- * on the request's age. The reminder timer ticks at the smallest configured
- * interval so faster levels are not held back by the base cadence.
+ * `levels` overlays per-level cadence and policy on the chain: each escalation
+ * level may override `intervalMs`, `maxAttempts`, `ttlMs` and
+ * `requiredApprovals`, and `escalateAfterMs` gates entry on the request's age;
+ * the reminder timer ticks at the smallest configured interval so faster
+ * levels are not held back by the base cadence.
  *
  * When a ledger file is configured, every mutation is written through an
  * atomically replaced JSON document before memory changes, so a restart keeps
@@ -250,7 +251,13 @@ const APPROVAL_REMINDER_KEYS = new Set([
   'escalationChain',
   'levels',
 ]);
-const REMINDER_LEVEL_KEYS = new Set(['intervalMs', 'maxAttempts', 'escalateAfterMs']);
+const REMINDER_LEVEL_KEYS = new Set([
+  'intervalMs',
+  'maxAttempts',
+  'escalateAfterMs',
+  'ttlMs',
+  'requiredApprovals',
+]);
 const APPROVAL_ROLE_KEYS = new Set(['inherits', 'members']);
 const APPROVAL_ROUTE_KEYS = new Set(['when', 'template']);
 const APPROVAL_ROUTE_CONDITION_KEYS = new Set(['slotId', 'action', 'version', 'requestedBy']);
@@ -446,7 +453,17 @@ export interface ExtensionApprovalReminderLevel {
   readonly maxAttempts?: number;
   /** Minimum age since the request opened before this level may be entered, in milliseconds. */
   readonly escalateAfterMs?: number;
+  /** TTL window this level starts at the escalation time, overriding the template policy. */
+  readonly ttlMs?: number;
+  /** Quorum target for this level, overriding the template policy while staying monotonic. */
+  readonly requiredApprovals?: number;
 }
+
+/** TTL and quorum overrides one escalation level applies to its record. */
+export type ExtensionApprovalEscalationOverride = Pick<
+  ExtensionApprovalReminderLevel,
+  'ttlMs' | 'requiredApprovals'
+>;
 
 /** Overdue reminder delivery settings for pending approvals. */
 export interface ExtensionApprovalReminderSettings {
@@ -1184,8 +1201,8 @@ function parseEscalationChain(
  *
  * Entries are positional: index `i` configures escalation level `i + 1`, the
  * level whose template is `chain[i]`. Each entry must set at least one of
- * `intervalMs`, `maxAttempts` or `escalateAfterMs`; omitted fields inherit the
- * global reminder cadence.
+ * `intervalMs`, `maxAttempts`, `escalateAfterMs`, `ttlMs` or `requiredApprovals`;
+ * omitted fields inherit the global reminder cadence or the template policy.
  */
 function parseReminderLevels(
   raw: unknown,
@@ -1246,10 +1263,36 @@ function parseReminderLevels(
             0,
             MAX_EXTENSION_APPROVAL_ESCALATION_AFTER_MS,
           );
-    if (intervalMs === undefined && maxAttempts === undefined && escalateAfterMs === undefined) {
+    const rawTtl = entry['ttlMs'];
+    const ttlMs =
+      rawTtl === undefined
+        ? undefined
+        : parseBoundedInteger(
+            rawTtl,
+            `${entryPath}.ttlMs`,
+            MIN_EXTENSION_APPROVAL_TTL_MS,
+            MAX_EXTENSION_APPROVAL_TTL_MS,
+          );
+    const rawQuorum = entry['requiredApprovals'];
+    const requiredApprovals =
+      rawQuorum === undefined
+        ? undefined
+        : parseBoundedInteger(
+            rawQuorum,
+            `${entryPath}.requiredApprovals`,
+            MIN_EXTENSION_APPROVAL_QUORUM,
+            MAX_EXTENSION_APPROVAL_QUORUM,
+          );
+    if (
+      intervalMs === undefined &&
+      maxAttempts === undefined &&
+      escalateAfterMs === undefined &&
+      ttlMs === undefined &&
+      requiredApprovals === undefined
+    ) {
       throw new ConfigError(
         entryPath,
-        'must configure at least one of intervalMs, maxAttempts or escalateAfterMs',
+        'must configure at least one of intervalMs, maxAttempts, escalateAfterMs, ttlMs or requiredApprovals',
       );
     }
     levels.push(
@@ -1257,6 +1300,8 @@ function parseReminderLevels(
         ...(intervalMs === undefined ? {} : { intervalMs }),
         ...(maxAttempts === undefined ? {} : { maxAttempts }),
         ...(escalateAfterMs === undefined ? {} : { escalateAfterMs }),
+        ...(ttlMs === undefined ? {} : { ttlMs }),
+        ...(requiredApprovals === undefined ? {} : { requiredApprovals }),
       }),
     );
   }
@@ -2745,6 +2790,7 @@ export class ExtensionApprovalLedger {
     template: string,
     policy: ResolvedExtensionApprovalPolicy,
     level?: number,
+    override?: ExtensionApprovalEscalationOverride,
   ): ExtensionApprovalRecord {
     if (typeof escalatedAt !== 'number' || !Number.isInteger(escalatedAt) || escalatedAt < 0) {
       throw new NovaError(
@@ -2791,6 +2837,36 @@ export class ExtensionApprovalLedger {
         `level must be an integer in [1, ${MAX_EXTENSION_APPROVAL_ESCALATION_CHAIN}]`,
         { level },
       );
+    }
+    if (override !== undefined) {
+      const overrideTtl = override.ttlMs;
+      if (
+        overrideTtl !== undefined &&
+        (typeof overrideTtl !== 'number' ||
+          !Number.isInteger(overrideTtl) ||
+          overrideTtl < MIN_EXTENSION_APPROVAL_TTL_MS ||
+          overrideTtl > MAX_EXTENSION_APPROVAL_TTL_MS)
+      ) {
+        throw new NovaError(
+          'E_VALIDATION_FAILED',
+          `level ttlMs must be an integer in [${MIN_EXTENSION_APPROVAL_TTL_MS}, ${MAX_EXTENSION_APPROVAL_TTL_MS}]`,
+          { ttlMs: overrideTtl },
+        );
+      }
+      const overrideQuorum = override.requiredApprovals;
+      if (
+        overrideQuorum !== undefined &&
+        (typeof overrideQuorum !== 'number' ||
+          !Number.isInteger(overrideQuorum) ||
+          overrideQuorum < MIN_EXTENSION_APPROVAL_QUORUM ||
+          overrideQuorum > MAX_EXTENSION_APPROVAL_QUORUM)
+      ) {
+        throw new NovaError(
+          'E_VALIDATION_FAILED',
+          `level requiredApprovals must be an integer in [${MIN_EXTENSION_APPROVAL_QUORUM}, ${MAX_EXTENSION_APPROVAL_QUORUM}]`,
+          { requiredApprovals: overrideQuorum },
+        );
+      }
     }
     return this.#mutate(() => {
       const projected = this.#project(this.#require(approvalId));
@@ -2850,8 +2926,11 @@ export class ExtensionApprovalLedger {
       }
       const next: ExtensionApprovalRecord = Object.freeze({
         ...projected,
-        requiredApprovals: Math.max(projected.requiredApprovals, policy.requiredApprovals),
-        ttlMs: policy.ttlMs,
+        requiredApprovals: Math.max(
+          projected.requiredApprovals,
+          override?.requiredApprovals ?? policy.requiredApprovals,
+        ),
+        ttlMs: override?.ttlMs ?? policy.ttlMs,
         escalatedAt,
         escalatedTemplate: template,
         escalationCount: nextLevel,
@@ -3444,7 +3523,14 @@ export class ExtensionApprovalReminder {
           requestedAt: record.requestedAt,
           escalatedAt,
         });
-        this.#ledger.markEscalated(record.id, escalatedAt, templateName, policy, nextLevel);
+        this.#ledger.markEscalated(
+          record.id,
+          escalatedAt,
+          templateName,
+          policy,
+          nextLevel,
+          this.#levels[nextLevel - 1],
+        );
         escalated += 1;
       } catch {
         // Leave the record pending at its current level so the next pass retries it.
