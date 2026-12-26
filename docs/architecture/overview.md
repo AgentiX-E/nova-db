@@ -1930,6 +1930,42 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Durable lifecycle checkpoint for restored slot snapshots and event trails (D-N6d)
+makes the upstream lifecycle manager's in-memory state survive a restart.
+`packages/node/src/http/lifecycle-checkpoint.ts` adds
+`EXTENSION_LIFECYCLE_CHECKPOINT_FILE` (`extension-lifecycle.json`),
+`EXTENSION_LIFECYCLE_CHECKPOINT_SCHEMA` 1, `MIN_EXTENSION_LIFECYCLE_CHECKPOINT_SCHEMA`
+1, `MAX_EXTENSION_LIFECYCLE_CHECKPOINT_EVENTS` (500),
+`EXTENSION_LIFECYCLE_CHECKPOINT_STATES` (`absent`, `installed`, `loaded`, `active`),
+`EXTENSION_LIFECYCLE_CHECKPOINT_EVENT_TYPES` and
+`ExtensionLifecycleCheckpointStore`. The store replaces the file atomically through a
+sibling temporary file (mode 0600) and reads strictly: a missing, non-JSON,
+wrong-schema, non-object or invalid-`savedAt` file restores nothing; malformed slot
+entries are skipped (key and `slotId` must agree, the slot must be one of the seven
+closed families, `state` must be in the closed set, versions must match
+`EXTENSION_VERSION_PATTERN`, `updatedAt` must be a non-negative safe integer);
+malformed events are dropped (closed event type, non-negative safe timestamp, closed
+slot, bounded non-empty `nodeId` and `version`, plain-object `details`); and only the
+newest 500 events are kept. `ExtensionLifecycleSurface` adds
+`ExtensionLifecycleSlotStatus` (`ExtensionLifecycleSnapshot & {restored: boolean}`) and
+two options: `lifecycleFile` and `lifecycleEventTtlMs` (a positive safe integer, else
+`ConfigError`). Every lifecycle action and every approved action checkpoints the slot
+snapshots and the merged event trail; a failed write never fails the action. `status()`
+returns live slots first in first-touch order with `restored: false`, then checkpointed
+slots that this process has not touched in closed slot-id order with `restored: true`,
+`busy: false` and no resources; `snapshot(slotId)` falls back to the restored entry and
+answers `null` only when neither source knows the slot; `events(limit)` merges the
+restored trail with fresh manager events without duplicates, applies the TTL and keeps
+the newest `limit`; `close()` flushes. `server.ts` wires the checkpoint to
+`<dataDir>/extension-lifecycle.json`, `extension-observation.ts` projects `restored`
+into `WorkbenchExtensionSlotObservation.restored` and the Workbench table prints
+`<state> (restored)`. Tests: `extension-lifecycle-checkpoint.test.ts` adds 5 real
+tests, the Chromium/axe suite 1 restart test, and the observation and Workbench
+observability fixtures carry `restored`; `npm run verify` exits 0 with 1325 tests
+(1324 pass, one `psql` skip, zero fail), 159/159 files at or above 95 percent in every
+dimension (130 at 100 percent), lint clean across 366 modules and layout gate 11
+packages with zero deviations.
+
 Lease history checkpoints, interactive timelines and server activity histogram (D-N6c)
 let the lease checkpoint carry history and make the Workbench timelines interactive.
 `packages/node/src/http/upgrade-lease.ts` bumps `EXTENSION_UPGRADE_LEASE_SCHEMA` to 3

@@ -66,6 +66,29 @@ import {
   type ResolvedExtensionApprovalSettings,
 } from './extension-approvals.ts';
 import { ExtensionRolloutLedger } from './extension-rollout-ledger.ts';
+import {
+  ExtensionLifecycleCheckpointStore,
+  MAX_EXTENSION_LIFECYCLE_CHECKPOINT_EVENTS,
+  type ExtensionLifecycleCheckpointEventType,
+  type ExtensionLifecycleEventCheckpoint,
+  type ExtensionLifecycleSlotCheckpoint,
+} from './lifecycle-checkpoint.ts';
+export { EXTENSION_LIFECYCLE_CHECKPOINT_FILE } from './lifecycle-checkpoint.ts';
+export {
+  EXTENSION_LIFECYCLE_CHECKPOINT_EVENT_TYPES,
+  EXTENSION_LIFECYCLE_CHECKPOINT_SCHEMA,
+  EXTENSION_LIFECYCLE_CHECKPOINT_STATES,
+  ExtensionLifecycleCheckpointStore,
+  MAX_EXTENSION_LIFECYCLE_CHECKPOINT_EVENTS,
+  MIN_EXTENSION_LIFECYCLE_CHECKPOINT_SCHEMA,
+  type ExtensionLifecycleCheckpoint,
+  type ExtensionLifecycleCheckpointDraft,
+  type ExtensionLifecycleCheckpointEventType,
+  type ExtensionLifecycleCheckpointState,
+  type ExtensionLifecycleCheckpointStoreOptions,
+  type ExtensionLifecycleEventCheckpoint,
+  type ExtensionLifecycleSlotCheckpoint,
+} from './lifecycle-checkpoint.ts';
 export type {
   ExtensionApprovalDecisionBody,
   ExtensionApprovalPolicy,
@@ -220,10 +243,19 @@ export interface ExtensionLifecycleRollingUpdateBody {
   readonly entry?: string;
 }
 
+/**
+ * Lifecycle status of one extension slot. `restored` is true when the snapshot
+ * came from the checkpoint instead of this process, so callers can tell a
+ * last-known state apart from live state.
+ */
+export interface ExtensionLifecycleSlotStatus extends ExtensionLifecycleSnapshot {
+  readonly restored: boolean;
+}
+
 /** Current lifecycle state of this node. */
 export interface ExtensionLifecycleStatus {
   readonly nodeId: string;
-  readonly slots: readonly ExtensionLifecycleSnapshot[];
+  readonly slots: readonly ExtensionLifecycleSlotStatus[];
   readonly rollouts: readonly ExtensionRolloutVerdict[];
 }
 
@@ -612,7 +644,8 @@ export function translateExtensionLifecycleError(error: unknown): unknown {
 
 /**
  * Host wiring for the lifecycle surface; `approvalFile` and `rolloutFile`
- * make approvals and rollout confirmations durable across restarts.
+ * make approvals and rollout confirmations durable across restarts, while
+ * `lifecycleFile` persists slot snapshots and the event trail.
  */
 export interface ExtensionLifecycleSurfaceOptions {
   /** File that persists and shares the approval ledger across processes; omitted keeps it in memory. */
@@ -628,6 +661,44 @@ export interface ExtensionLifecycleSurfaceOptions {
    * A custom `coordinator` in the settings always takes precedence.
    */
   readonly rolloutFile?: string;
+  /**
+   * File that persists slot snapshots and the lifecycle event trail across
+   * restarts; omitted keeps both in memory. A slot restored from this file
+   * answers `restored: true` until this process mutates it.
+   */
+  readonly lifecycleFile?: string;
+  /**
+   * Age in milliseconds after which checkpointed and live lifecycle events
+   * are dropped from reads and writes; omitted keeps every event. Must be a
+   * positive safe integer.
+   */
+  readonly lifecycleEventTtlMs?: number;
+}
+
+function toCheckpointEvent(event: ExtensionLifecycleEvent): ExtensionLifecycleEventCheckpoint {
+  return {
+    type: event.type as ExtensionLifecycleCheckpointEventType,
+    timestamp: event.timestamp,
+    slotId: event.slotId,
+    nodeId: event.nodeId,
+    version: event.version,
+    details: { ...event.details },
+  };
+}
+
+function toSlotCheckpoint(
+  snapshot: ExtensionLifecycleSnapshot,
+  updatedAt: number,
+): ExtensionLifecycleSlotCheckpoint {
+  return {
+    slotId: snapshot.slotId,
+    state: snapshot.state,
+    ...(snapshot.version === undefined ? {} : { version: snapshot.version }),
+    ...(snapshot.activeVersion === undefined ? {} : { activeVersion: snapshot.activeVersion }),
+    ...(snapshot.standbyVersion === undefined ? {} : { standbyVersion: snapshot.standbyVersion }),
+    installedVersions: [...snapshot.installedVersions],
+    updatedAt,
+  };
 }
 
 /**
@@ -643,12 +714,28 @@ export class ExtensionLifecycleSurface {
   readonly #approvals: ResolvedExtensionApprovalSettings | null;
   readonly #approvalLedger: ExtensionApprovalLedger;
   readonly #approvalSweeper: ExtensionApprovalSweeper | null;
+  readonly #checkpoint: ExtensionLifecycleCheckpointStore | null;
+  readonly #eventTtlMs: number | null;
+  #checkpointSlots = new Map<string, ExtensionLifecycleSlotCheckpoint>();
+  #checkpointEvents: ExtensionLifecycleEventCheckpoint[] = [];
+  #flushedEvents = 0;
 
   constructor(
     settings: ExtensionLifecycleSettings,
     defaultRootDirectory: string,
     options: ExtensionLifecycleSurfaceOptions = {},
   ) {
+    if (
+      options.lifecycleEventTtlMs !== undefined &&
+      (!Number.isSafeInteger(options.lifecycleEventTtlMs) || options.lifecycleEventTtlMs <= 0)
+    ) {
+      throw new ConfigError('extensionLifecycleEventTtlMs', 'must be a positive safe integer');
+    }
+    this.#checkpoint =
+      options.lifecycleFile === undefined
+        ? null
+        : new ExtensionLifecycleCheckpointStore({ file: options.lifecycleFile });
+    this.#eventTtlMs = options.lifecycleEventTtlMs ?? null;
     const parsed = parseExtensionLifecycleSettings(settings, defaultRootDirectory);
     this.#approvalLedger = new ExtensionApprovalLedger({
       ...(parsed.approvals === undefined ? {} : { ttlMs: parsed.approvals.ttlMs }),
@@ -684,6 +771,13 @@ export class ExtensionLifecycleSurface {
       downloader,
       ...(coordinator === undefined ? {} : { coordinator }),
     });
+    const restored = this.#checkpoint?.read() ?? null;
+    if (restored !== null) {
+      for (const [slotId, entry] of Object.entries(restored.slots)) {
+        this.#checkpointSlots.set(slotId, entry);
+      }
+      this.#checkpointEvents = [...this.#pruneEvents(restored.events, Date.now())];
+    }
   }
 
   #assertSlot(slotId: string): void {
@@ -700,24 +794,101 @@ export class ExtensionLifecycleSurface {
     }
   }
 
-  /** Current node identity, slot snapshots and rollout verdicts. */
-  status(): ExtensionLifecycleStatus {
+  /** Run one manager action and checkpoint the resulting events and snapshots. */
+  async #runAction<T>(action: () => Promise<T>): Promise<T> {
+    try {
+      return await this.#run(action);
+    } finally {
+      this.#persist();
+    }
+  }
+
+  #pruneEvents<T extends { readonly timestamp: number }>(
+    events: readonly T[],
+    now: number,
+  ): readonly T[] {
+    const ttl = this.#eventTtlMs;
+    if (ttl === null) return events;
+    const cutoff = now - ttl;
+    return events.filter((event) => event.timestamp >= cutoff);
+  }
+
+  #mergedEvents(now: number): readonly ExtensionLifecycleEventCheckpoint[] {
+    const fresh = this.#manager.events().slice(this.#flushedEvents).map(toCheckpointEvent);
+    return this.#pruneEvents([...this.#checkpointEvents, ...fresh], now);
+  }
+
+  #persist(): void {
+    const store = this.#checkpoint;
+    if (store === null) return;
+    const now = Date.now();
+    const managerEvents = this.#manager.events();
+    const fresh = managerEvents.slice(this.#flushedEvents).map(toCheckpointEvent);
+    const merged = this.#pruneEvents([...this.#checkpointEvents, ...fresh], now).slice(
+      -MAX_EXTENSION_LIFECYCLE_CHECKPOINT_EVENTS,
+    );
+    const slots: Record<string, ExtensionLifecycleSlotCheckpoint> = {};
+    for (const [slotId, entry] of this.#checkpointSlots) slots[slotId] = entry;
+    for (const snapshot of this.#manager.list()) {
+      slots[snapshot.slotId] = toSlotCheckpoint(snapshot, now);
+    }
+    if (!store.write({ savedAt: now, slots, events: merged })) return;
+    this.#checkpointEvents = merged;
+    this.#flushedEvents = managerEvents.length;
+    this.#checkpointSlots = new Map(Object.entries(slots));
+  }
+
+  #liveStatus(snapshot: ExtensionLifecycleSnapshot): ExtensionLifecycleSlotStatus {
+    return { ...snapshot, restored: false };
+  }
+
+  #restoredStatus(entry: ExtensionLifecycleSlotCheckpoint): ExtensionLifecycleSlotStatus {
     return {
-      nodeId: this.#nodeId,
-      slots: this.#manager.list(),
-      rollouts: this.#manager.rollouts(),
+      slotId: entry.slotId,
+      state: entry.state,
+      ...(entry.version === undefined ? {} : { version: entry.version }),
+      ...(entry.activeVersion === undefined ? {} : { activeVersion: entry.activeVersion }),
+      ...(entry.standbyVersion === undefined ? {} : { standbyVersion: entry.standbyVersion }),
+      installedVersions: [...entry.installedVersions],
+      resources: [],
+      busy: false,
+      restored: true,
     };
   }
 
-  /** Snapshot of one known slot, or `null` when this node never touched it. */
-  snapshot(slotId: string): ExtensionLifecycleSnapshot | null {
-    this.#assertSlot(slotId);
-    return this.#manager.snapshot(slotId);
+  /** Current node identity, slot snapshots, restored checkpoints and rollout verdicts. */
+  status(): ExtensionLifecycleStatus {
+    const live = this.#manager.list();
+    const liveIds = new Set(live.map((snapshot) => snapshot.slotId));
+    const slots: ExtensionLifecycleSlotStatus[] = live.map((snapshot) =>
+      this.#liveStatus(snapshot),
+    );
+    for (const slotId of EXTENSION_SLOT_IDS) {
+      if (liveIds.has(slotId)) continue;
+      const restored = this.#checkpointSlots.get(slotId);
+      if (restored !== undefined) slots.push(this.#restoredStatus(restored));
+    }
+    return { nodeId: this.#nodeId, slots, rollouts: this.#manager.rollouts() };
   }
 
-  /** The last `limit` lifecycle events this node recorded, oldest first. */
+  /**
+   * Snapshot of one known slot, or `null` when this process never touched it
+   * and no checkpoint recorded it. A restored snapshot answers `restored: true`.
+   */
+  snapshot(slotId: string): ExtensionLifecycleSlotStatus | null {
+    this.#assertSlot(slotId);
+    const live = this.#manager.snapshot(slotId);
+    if (live !== null) return this.#liveStatus(live);
+    const restored = this.#checkpointSlots.get(slotId);
+    return restored === undefined ? null : this.#restoredStatus(restored);
+  }
+
+  /**
+   * The last `limit` lifecycle events this node recorded, oldest first,
+   * including events restored from the checkpoint and honouring the event TTL.
+   */
   events(limit = DEFAULT_EXTENSION_LIFECYCLE_EVENT_LIMIT): readonly ExtensionLifecycleEvent[] {
-    const trail = this.#manager.events();
+    const trail = this.#mergedEvents(Date.now());
     return trail.length <= limit ? trail : trail.slice(trail.length - limit);
   }
 
@@ -742,7 +913,7 @@ export class ExtensionLifecycleSurface {
   ): Promise<ExtensionLifecycleOutcome<T>> {
     const approvals = this.#approvals;
     if (approvals === null || !approvals.actions.includes(action)) {
-      return { status: 'completed', value: await this.#run(run) };
+      return { status: 'completed', value: await this.#runAction(run) };
     }
     const policy = resolveExtensionApprovalPolicy(approvals, action);
     const request: ExtensionLifecycleApprovalRequest = Object.freeze({
@@ -771,7 +942,7 @@ export class ExtensionLifecycleSurface {
       );
     }
     if (decision.decision === 'allow') {
-      return { status: 'completed', value: await this.#run(run) };
+      return { status: 'completed', value: await this.#runAction(run) };
     }
     if (decision.decision === 'deny') {
       throw new NovaError(
@@ -940,9 +1111,13 @@ export class ExtensionLifecycleSurface {
     return { swept, approvals: this.#approvalLedger.list() };
   }
 
-  /** Stop background approval sweeps; idempotent and safe without a sweeper. */
+  /**
+   * Stop background approval sweeps and flush the lifecycle checkpoint;
+   * idempotent and safe without a sweeper or checkpoint file.
+   */
   close(): void {
     if (this.#approvalSweeper !== null) this.#approvalSweeper.stop();
+    this.#persist();
   }
 
   /**
@@ -985,6 +1160,8 @@ export class ExtensionLifecycleSurface {
       const failureCode: NovaErrorCode = error instanceof NovaError ? error.code : 'E_INTERNAL';
       this.#approvalLedger.fail(approvalId, Date.now(), failureCode);
       throw error;
+    } finally {
+      this.#persist();
     }
   }
 

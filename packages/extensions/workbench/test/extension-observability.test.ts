@@ -89,6 +89,7 @@ function sampleObservation(): WorkbenchExtensionObservation {
         standbyVersion: null,
         installedVersions: ['1.0.0', '2.0.0'],
         busy: false,
+        restored: false,
         resources: [{ name: 'serving-pool', kind: 'pool', phase: 'serving', version: '2.0.0' }],
       },
       {
@@ -99,6 +100,7 @@ function sampleObservation(): WorkbenchExtensionObservation {
         standbyVersion: '1.0.0',
         installedVersions: ['1.0.0'],
         busy: true,
+        restored: false,
         resources: [],
       },
       {
@@ -109,6 +111,7 @@ function sampleObservation(): WorkbenchExtensionObservation {
         standbyVersion: null,
         installedVersions: ['3.0.0'],
         busy: false,
+        restored: false,
         resources: [],
       },
       {
@@ -119,6 +122,7 @@ function sampleObservation(): WorkbenchExtensionObservation {
         standbyVersion: null,
         installedVersions: [],
         busy: false,
+        restored: false,
         resources: [],
       },
     ],

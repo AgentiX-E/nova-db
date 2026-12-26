@@ -31,6 +31,7 @@ function fakeLifecycle(seenLimits: number[] = []): ExtensionLifecycleSurface {
           standbyVersion: '1.9.0',
           installedVersions: ['1.9.0', '2.0.0'],
           busy: false,
+          restored: false,
           resources: [
             { name: 'serving-pool', kind: 'pool', phase: 'serving', registeredAt: 10, version: '2.0.0' },
             { name: 'standby-handle', kind: 'handle', phase: 'standby', registeredAt: 11, version: '1.9.0' },
@@ -43,6 +44,7 @@ function fakeLifecycle(seenLimits: number[] = []): ExtensionLifecycleSurface {
           standbyVersion: '1.0.0',
           installedVersions: ['1.0.0'],
           busy: true,
+          restored: false,
           resources: [],
         },
       ],
@@ -334,6 +336,7 @@ test('observeExtensionLifecycle projects lifecycle state, closed slots, events a
     installedVersions: [],
     busy: false,
     resources: [],
+    restored: false,
   });
   assert.equal(observation.slots.length, EXTENSION_SLOT_IDS.length);
   assert.deepEqual(observation.rollouts, [

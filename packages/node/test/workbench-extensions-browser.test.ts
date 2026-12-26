@@ -1167,3 +1167,81 @@ test('workbench timelines support pan, zoom, lease history bands and server hist
     await ts.close();
   }
 });
+
+test('workbench marks lifecycle slots restored from the checkpoint after a real restart', async () => {
+  const registry = await startRegistry();
+  registry.publish('workbench', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-ext-restored-'));
+  const options: NovaServerOptions = {
+    extensionLifecycle: { nodeId: 'node-a', registries: [{ url: registry.url }] },
+  };
+  const startOnDir = async (): Promise<{ base: string; close(): Promise<void> }> => {
+    const server = createNovaServer(
+      parseUserConfig({
+        dataDir: dir,
+        listen: { host: '127.0.0.1', port: 0 },
+        storage: { fsync: false },
+      }),
+      options,
+    );
+    const { host, port } = await server.listen();
+    return {
+      base: `http://${host}:${port}`,
+      async close(): Promise<void> {
+        await server.close();
+      },
+    };
+  };
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    const first = await startOnDir();
+    try {
+      const installed = await call(first.base, 'POST', '/control/extensions/lifecycle/workbench/install', {
+        version: '1.0.0',
+      });
+      assert.equal(installed.status, 200, await installed.text());
+      const started = await call(first.base, 'POST', '/control/extensions/lifecycle/workbench/start', {
+        version: '1.0.0',
+      });
+      assert.equal(started.status, 200, await started.text());
+    } finally {
+      await first.close();
+    }
+
+    const second = await startOnDir();
+    try {
+      const page = await browser.newPage();
+      const pageErrors: string[] = [];
+      page.on('pageerror', (error) => {
+        pageErrors.push(error.message);
+      });
+      await page.goto(`${second.base}/workbench/ui/`, { waitUntil: 'load' });
+      await page.waitForSelector('#extensions-status[data-state="ready"]');
+      await page.waitForSelector('#extensions-slots tbody tr');
+      assert.equal(await page.locator('#extensions-slots tbody tr').count(), 7);
+      const workbenchRow = page.locator('#extensions-slots tbody tr', { hasText: 'workbench' }).first();
+      assert.deepEqual(await workbenchRow.locator('td').allTextContents(), [
+        'workbench',
+        'active (restored)',
+        '1.0.0',
+        '1.0.0',
+        'no',
+      ]);
+      const summary = (await page.locator('#extensions-summary').textContent()) ?? '';
+      assert.match(summary, /events 6/);
+      assert.match(summary, /pending approvals 0 of 0/);
+      assert.deepEqual(pageErrors, []);
+      assert.deepEqual(await runAxe(page), []);
+    } finally {
+      await second.close();
+    }
+  } finally {
+    await browser.close();
+    await registry.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

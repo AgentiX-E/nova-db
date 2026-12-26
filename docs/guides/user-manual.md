@@ -2474,8 +2474,8 @@ capability and all eleven answer `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE`.
 
 | Route | Behavior |
 |---|---|
-| `GET /control/extensions/lifecycle` | No query keys. Returns `{lifecycle}` with `nodeId`, `slots` (snapshots in first-touch order: `{slotId, state, version?, activeVersion?, standbyVersion?, installedVersions, resources, busy}` where `state` is `absent`, `installed`, `loaded` or `active`) and `rollouts` (verdicts held by the coordinator) |
-| `GET /control/extensions/lifecycle/events` | Closed query key `limit` (integer in `[1, 500]`, default 100). Returns `{events}` with the last `limit` lifecycle events oldest first (`{type, timestamp, slotId, nodeId, version, details}`) |
+| `GET /control/extensions/lifecycle` | No query keys. Returns `{lifecycle}` with `nodeId`, `slots` (live snapshots in first-touch order with `restored: false`, followed by checkpoint-restored slots in closed slot-id order with `restored: true`: `{slotId, state, version?, activeVersion?, standbyVersion?, installedVersions, resources, busy, restored}` where `state` is `absent`, `installed`, `loaded` or `active`) and `rollouts` (verdicts held by the coordinator) |
+| `GET /control/extensions/lifecycle/events` | Closed query key `limit` (integer in `[1, 500]`, default 100). Returns `{events}` with the last `limit` lifecycle events oldest first (`{type, timestamp, slotId, nodeId, version, details}`), merging events restored from the checkpoint with fresh events produced by this process and applying the optional event TTL |
 | `GET /control/extensions/lifecycle/{slotId}/snapshot` | No query keys. Returns `{snapshot}` for one known slot; answers `404 E_NOT_FOUND` when the slot has no lifecycle record yet, and `404 E_NOT_FOUND` with `context.slotId` for an id outside the seven extension families |
 | `POST /control/extensions/lifecycle/{slotId}/install` | Closed body `{version, packageName?, registry?, entry?}` (`packageName` an npm package name, `registry` a registry name or URL, `entry` a relative entry path). Downloads, verifies and unpacks the version into `<rootDirectory>/<slotId>/<version>`; returns `{snapshot}` in state `installed`. Download refusals answer `502 E_EXTENSION_DOWNLOAD_FAILED` with `context.downloadError` (the upstream code) |
 | `POST /control/extensions/lifecycle/{slotId}/load` | Closed body `{version}`. Runs `beforeLoad`/`load`/`afterLoad` with the standby resource scope; returns `{snapshot}` in state `loaded` |
@@ -2499,8 +2499,11 @@ E_EXTENSION_LIFECYCLE_HOOK_FAILED` when a hook throws (with `context.phase` and
 `context.hook`) and `409 E_EXTENSION_LIFECYCLE_ROLLOUT_FAILED` when a rolling update
 cannot advance. A module the loader refuses answers `500 E_EXTENSION_LOAD_FAILED` with
 `context.loadError`; a download refusal answers `502 E_EXTENSION_DOWNLOAD_FAILED` with
-`context.downloadError`. Lifecycle state (installed directories, loaded modules, tracked resources and events)
-is process-local: only unpacked files under the root directory survive a restart.
+`context.downloadError`. Live lifecycle state (installed directories, loaded modules, tracked resources, busy flags)
+is process-local: unpacked files under the root directory and, since D-N6d, the slot
+snapshots and event trail in the lifecycle checkpoint survive a restart. Restored
+snapshots are last-known states, not live process state: they answer `restored: true`
+until this process mutates the slot.
 Rollout confirmations are durable and shareable since D-N6bx: unless a custom
 `coordinator` is configured, the server wires `ExtensionRolloutLedger` over
 `<dataDir>/extension-rollouts.json` (the library surface takes
@@ -2525,6 +2528,34 @@ verdict or an unreplayable verdict answers `500 E_EXTENSION_ROLLOUT_STORE_FAILED
 `500 E_EXTENSION_ROLLOUT_STORE_CORRUPT` (corrupt not retryable, failed retryable); a
 failed write leaves the previous document intact. Cross-process sharing relies on the
 shared file and its exclusive lock, not on a distributed consensus service.
+
+Durable lifecycle checkpoint (D-N6d). `ExtensionLifecycleManager` keeps slot snapshots
+and the event trail in memory only, so `ExtensionLifecycleSurfaceOptions.lifecycleFile`
+persists them to `<dataDir>/extension-lifecycle.json` on a server (schema 1,
+`EXTENSION_LIFECYCLE_CHECKPOINT_FILE`, `EXTENSION_LIFECYCLE_CHECKPOINT_SCHEMA`,
+`MIN_EXTENSION_LIFECYCLE_CHECKPOINT_SCHEMA`, `MAX_EXTENSION_LIFECYCLE_CHECKPOINT_EVENTS`
+500, `EXTENSION_LIFECYCLE_CHECKPOINT_STATES`, `EXTENSION_LIFECYCLE_CHECKPOINT_EVENT_TYPES`,
+`ExtensionLifecycleCheckpointStore`). Every lifecycle action and every approved action
+writes the slot snapshots plus the merged event trail through a sibling temporary file
+(mode 0600); a failed write never fails the action and `close()` flushes once more.
+Reading is strict: a missing, non-JSON, wrong-schema, non-object or invalid-`savedAt`
+file restores nothing; malformed slot entries are skipped (key and `slotId` must agree,
+the slot must be in the seven closed families, `state` must be `absent`, `installed`,
+`loaded` or `active`, optional versions and `installedVersions` must match
+`EXTENSION_VERSION_PATTERN`, `updatedAt` must be a non-negative safe integer);
+malformed event entries are dropped (closed event type, non-negative safe timestamp,
+closed slot, non-empty `nodeId` of at most 128 characters, non-empty `version` of at
+most 64 characters, plain-object `details`); only the newest 500 events survive.
+`ExtensionLifecycleSurfaceOptions.lifecycleEventTtlMs` (a positive safe integer, else
+`ConfigError('extensionLifecycleEventTtlMs')`) drops events older than that age from
+reads and writes; omitted keeps every event. `status()` lists live slots first with
+`restored: false`, then checkpoint-restored slots in closed slot-id order with
+`restored: true`, `busy: false` and `resources: []`; `snapshot(slotId)` falls back to
+the restored entry and answers `null` only when neither source knows the slot;
+`events(limit)` merges the restored trail with fresh manager events without duplicates
+and keeps the last `limit`. Restored slots can be mutated normally; the first live
+mutation answers `restored: false` and the trail continues. Live modules and tracked
+resources remain process-local.
 
 Extension lifecycle approval gates (D-N6bj) add human-in-the-loop and external-system
 authorization. `extensionLifecycle.approvals` is an optional closed `{gate, actions?,
@@ -2664,7 +2695,7 @@ collections instead of failing.
 
 | Route | Behavior |
 |---|---|
-| `GET /workbench/extensions` | Closed query key `limit` in `[1, 200]` (default 50). Returns `{available, summary, slots, rollouts, events, approvals, leases, releases, audits}`: `summary` carries `available`, `nodeId`, `slots` (`total`, `busy`, `stateCounts`), `approvals`, `pendingApprovals`, `expiredApprovals`, `rollouts`, `readyRollouts`, `events`, `leases`, `releaseRunning`, `releaseTargets`, `releaseDrift`, `audits` and `failedAudits`; `slots` lists all seven closed slot ids with `{slotId, state, version, activeVersion, standbyVersion, installedVersions, busy, resources}` (untouched slots are `absent`); `events` and `approvals` are the newest `limit` records oldest first (each approval also carries `requestedBy`, `requiredApprovals` and `signatures`); `leases` lists the seven upgrade leases, each carrying its `history` (same `{version, outcome, since, until}` entries as the control route, empty when none); `releases` is the release-watcher state or `null`, carrying `manifest`, `running`, `events`, `manifestBody` (manifest text bounded to 4096 characters, or `null` when unreadable), `manifestTruncated` (`boolean`), `targets` (declared slot targets sorted by slot id with `slotId`, `version`, resolved `entry` and active `currentVersion` or `null`) and `targetsValid` (`boolean`) |
+| `GET /workbench/extensions` | Closed query key `limit` in `[1, 200]` (default 50). Returns `{available, summary, slots, rollouts, events, approvals, leases, releases, audits}`: `summary` carries `available`, `nodeId`, `slots` (`total`, `busy`, `stateCounts`), `approvals`, `pendingApprovals`, `expiredApprovals`, `rollouts`, `readyRollouts`, `events`, `leases`, `releaseRunning`, `releaseTargets`, `releaseDrift`, `audits` and `failedAudits`; `slots` lists all seven closed slot ids with `{slotId, state, version, activeVersion, standbyVersion, installedVersions, busy, resources, restored}` (untouched slots are `absent` and answer `restored: false`; slots restored from the lifecycle checkpoint answer `restored: true` until this process mutates them); `events` and `approvals` are the newest `limit` records oldest first (each approval also carries `requestedBy`, `requiredApprovals` and `signatures`); `leases` lists the seven upgrade leases, each carrying its `history` (same `{version, outcome, since, until}` entries as the control route, empty when none); `releases` is the release-watcher state or `null`, carrying `manifest`, `running`, `events`, `manifestBody` (manifest text bounded to 4096 characters, or `null` when unreadable), `manifestTruncated` (`boolean`), `targets` (declared slot targets sorted by slot id with `slotId`, `version`, resolved `entry` and active `currentVersion` or `null`) and `targetsValid` (`boolean`) |
 | `GET /workbench/extensions/slots/{slotId}` | Closed query key `limit`. Returns `{available, slot, events, approvals, lease, rollout, audits}` for one slot, narrowing events, approvals and audits to that slot and reporting its last recorded rollout; an unknown slot id answers `404 E_NOT_FOUND` with `context.slotId` |
 | `GET /workbench/extensions/approvals` | Closed query keys `state` (`pending`, `approved`, `rejected`, `failed`, `expired`) and `limit`. Returns `{available, approvals}` newest `limit` matching records oldest first; an unknown `state` answers `422 E_VIEW_BAD_INPUT` |
 | `GET /workbench/extensions/events` | Closed query key `limit`. Returns `{available, events}` newest `limit` lifecycle events oldest first |
@@ -2675,7 +2706,7 @@ Unknown query keys on any of these routes answer `400 E_VALIDATION_FAILED`; a
 non-integer or out-of-range `limit` answers `422 E_VIEW_BAD_INPUT`. The reference page
 at `/workbench/ui/` shows an Extensions panel that loads `/workbench/extensions` when
 opened and on **Refresh extensions**: it prints the summary line, a five-column slot
-table (slot, state, version, installed versions, busy) and the pending-approval list.
+table (slot, state, version, installed versions, busy) and the pending-approval list; the state cell appends ` (restored)` for a slot restored from the lifecycle checkpoint (D-N6d).
 The panel can approve or reject pending approvals directly and stream live updates
 (see D-N6bl below); the `/control/extensions/lifecycle/approvals` routes remain
 available. Observation state stays process-local and is read from the live surfaces on
@@ -2707,6 +2738,16 @@ on a server (D-N6bm), the ledger is shared across processes and durably swept by
 request principal decides through the same governance policy as the control routes
 (D-N6bn), and the stream still polls the in-process observation source without a push
 bus or `Last-Event-ID` resume.
+
+Durable lifecycle checkpoint display (D-N6d) extends the Workbench extension panel to
+restored lifecycle state. After a restart the panel's slot table shows
+`<state> (restored)` for every slot restored from `<dataDir>/extension-lifecycle.json`
+(and the summary's `events` count includes the restored trail), so an operator sees
+that the row is last-known state rather than live process state; the first lifecycle
+action on the slot clears the suffix. The overview's `slots` entries carry the
+`restored` boolean alongside the existing fields, and `GET /workbench/extensions/slots/{slotId}`
+projects the same slot. Restored lifecycle events also feed the activity timeline and
+the server histogram without further changes.
 
 Workbench extension lease timeline Gantt with activation and retirement timestamps
 (D-N6bw) adds a **Lease timeline** section under the Upgrade leases table. Each slot

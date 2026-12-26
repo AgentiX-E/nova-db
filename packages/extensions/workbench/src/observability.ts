@@ -47,6 +47,8 @@ export interface WorkbenchExtensionSlotObservation {
   readonly installedVersions: readonly string[];
   readonly busy: boolean;
   readonly resources: readonly WorkbenchExtensionResourceObservation[];
+  /** True when the slot was restored from the lifecycle checkpoint instead of live process state. */
+  readonly restored: boolean;
 }
 
 /** One node that reported the target version could not load. */

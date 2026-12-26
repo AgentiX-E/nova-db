@@ -29,9 +29,10 @@ import {
   parseExtensionReleaseManifest,
   type ExtensionReleaseManifest,
 } from '@agentix-e/db-node/extension';
-import type { ExtensionLifecycleEvent, ExtensionLifecycleSnapshot } from '@agentix-e/db-node/extension';
+import type { ExtensionLifecycleEvent } from '@agentix-e/db-node/extension';
 import {
   MAX_EXTENSION_LIFECYCLE_EVENT_LIMIT,
+  type ExtensionLifecycleSlotStatus,
   type ExtensionLifecycleSurface,
   type ExtensionRolloutVerdict,
 } from './extension-lifecycle.ts';
@@ -151,7 +152,7 @@ export interface ExtensionObservationInputs {
   readonly upgrades: ExtensionUpgradeSurface | null;
 }
 
-function projectSlot(snapshot: ExtensionLifecycleSnapshot): WorkbenchExtensionSlotObservation {
+function projectSlot(snapshot: ExtensionLifecycleSlotStatus): WorkbenchExtensionSlotObservation {
   return {
     slotId: snapshot.slotId,
     state: snapshot.state,
@@ -166,6 +167,7 @@ function projectSlot(snapshot: ExtensionLifecycleSnapshot): WorkbenchExtensionSl
       phase: resource.phase,
       version: resource.version,
     })),
+    restored: snapshot.restored,
   };
 }
 
@@ -179,6 +181,7 @@ function absentSlot(slotId: string): WorkbenchExtensionSlotObservation {
     installedVersions: [],
     busy: false,
     resources: [],
+    restored: false,
   };
 }
 

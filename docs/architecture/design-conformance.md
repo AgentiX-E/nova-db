@@ -6626,6 +6626,63 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6d corrections (durable lifecycle checkpoint)
+
+- **Gap.** The upstream `ExtensionLifecycleManager` kept every slot snapshot and its
+  event trail in memory only, so after a restart the node forgot which slots it had
+  installed, loaded or started and why, and the activity timeline and histogram lost
+  the history that explained the deployment.
+- **Implementation.** `packages/node/src/http/lifecycle-checkpoint.ts` adds
+  `EXTENSION_LIFECYCLE_CHECKPOINT_FILE` (`extension-lifecycle.json`),
+  `EXTENSION_LIFECYCLE_CHECKPOINT_SCHEMA` 1, `MIN_EXTENSION_LIFECYCLE_CHECKPOINT_SCHEMA`
+  1, `MAX_EXTENSION_LIFECYCLE_CHECKPOINT_EVENTS` (500),
+  `EXTENSION_LIFECYCLE_CHECKPOINT_STATES`, `EXTENSION_LIFECYCLE_CHECKPOINT_EVENT_TYPES`,
+  `ExtensionLifecycleSlotCheckpoint`, `ExtensionLifecycleEventCheckpoint`,
+  `ExtensionLifecycleCheckpoint`, `ExtensionLifecycleCheckpointDraft` and
+  `ExtensionLifecycleCheckpointStore`. The store writes atomically (sibling temp file,
+  mode 0600) and reads strictly: missing/non-JSON/wrong-schema/non-object/invalid
+  `savedAt` answers `null`; malformed slot entries are skipped (slot in the seven-family
+  closed set and matching the key, closed state, `EXTENSION_VERSION_PATTERN` versions,
+  non-negative safe `updatedAt`); malformed event entries are dropped (closed event
+  type, non-negative safe timestamp, closed slot, non-empty `nodeId` <= 128 chars,
+  non-empty `version` <= 64 chars, plain-object `details`); the newest 500 events are
+  kept. `extension-lifecycle.ts` adds `ExtensionLifecycleSlotStatus` and
+  `ExtensionLifecycleSurfaceOptions.lifecycleFile`/`lifecycleEventTtlMs`; every
+  lifecycle action (`#runAction`) and approved action checkpoints snapshots and the
+  merged trail, best effort; `status()` returns live slots first (`restored: false`)
+  then restored-only slots in closed slot-id order (`restored: true`, `busy: false`,
+  `resources: []`); `snapshot()` falls back to the restored entry; `events()` merges
+  the restored trail and fresh manager events without duplicates and honours the TTL;
+  `close()` flushes. `server.ts` wires `<dataDir>/extension-lifecycle.json`;
+  `extension-observation.ts` projects `restored` into
+  `WorkbenchExtensionSlotObservation.restored`; the Workbench UI prints
+  `<state> (restored)`.
+- **Semantics and boundaries.** A restored snapshot is the last state observed before
+  the restart, not live process state: restored slots answer `resources: []`,
+  `busy: false` and `restored: true` until this process mutates them. Modules, tracked
+  resources and busy flags remain process-local; only unpacked files and the checkpoint
+  survive. Checkpoint writes are best effort and never fail an action; a malformed file
+  or unwritable path never prevents startup. Event TTL is optional (omitted keeps every
+  event); expired events vanish from reads and from subsequent writes. Restored slots
+  can be mutated normally (for example a fresh `install` moves them to
+  `restored: false`), and the trail continues without duplicate entries. No new error
+  codes are introduced.
+- **Tests and evidence.** `packages/node/test/extension-lifecycle-checkpoint.test.ts`
+  adds 5 real tests (store round-trip and malformed matrices with 500-event trimming and
+  empty-path `ConfigError`; real-registry surface persistence, restart restoration, TTL
+  and duplicate-free continuation; option bounds, unwritable path and malformed file
+  tolerance; real server restart over the HTTP lifecycle routes; Workbench observation
+  and histogram over restored events). `workbench-extensions-browser.test.ts` adds 1
+  real Chromium/axe test asserting the `active (restored)` cell and `events 6` summary
+  after a restart. `extension-observation.test.ts` and workbench
+  `extension-observability.test.ts` fixtures carry `restored`. `npm run verify` exits 0
+  with 1325 tests (1324 pass, one `psql` skip, zero fail), 159/159 files at or above 95%
+  in every dimension (130 at 100%; `lifecycle-checkpoint.ts` 100/100/100/100,
+  `extension-lifecycle.ts` 100/100/100/99.57, `extension-observation.ts`, workbench
+  `observability.ts` and `gateway.ts` all 100/100/100/100, `server.ts`
+  99.57/99.57/100/98.55), lint clean across 366 modules and layout gate 11 packages with
+  zero deviations; `npm run verify:sparql` exits 0 unchanged; cost ¥0.
+
 ## D-N6c corrections (lease history, interactive timelines and activity histogram)
 
 - **Gap.** The lease checkpoint stored only the current two-version pair, so a version

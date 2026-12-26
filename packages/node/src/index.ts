@@ -56,6 +56,7 @@ export {
   type ExtensionLifecycleRollingUpdateBody,
   type ExtensionLifecycleRollingUpdateResult,
   type ExtensionLifecycleSettings,
+  type ExtensionLifecycleSlotStatus,
   type ExtensionLifecycleSnapshot,
   type ExtensionLifecycleStatus,
   type ExtensionLifecycleSurfaceOptions,
@@ -63,6 +64,22 @@ export {
   type ExtensionRolloutVerdict,
   type ResolvedExtensionLifecycleSettings,
 } from './http/extension-lifecycle.ts';
+export {
+  EXTENSION_LIFECYCLE_CHECKPOINT_EVENT_TYPES,
+  EXTENSION_LIFECYCLE_CHECKPOINT_FILE,
+  EXTENSION_LIFECYCLE_CHECKPOINT_SCHEMA,
+  EXTENSION_LIFECYCLE_CHECKPOINT_STATES,
+  ExtensionLifecycleCheckpointStore,
+  MAX_EXTENSION_LIFECYCLE_CHECKPOINT_EVENTS,
+  MIN_EXTENSION_LIFECYCLE_CHECKPOINT_SCHEMA,
+  type ExtensionLifecycleCheckpoint,
+  type ExtensionLifecycleCheckpointDraft,
+  type ExtensionLifecycleCheckpointEventType,
+  type ExtensionLifecycleCheckpointState,
+  type ExtensionLifecycleCheckpointStoreOptions,
+  type ExtensionLifecycleEventCheckpoint,
+  type ExtensionLifecycleSlotCheckpoint,
+} from './http/lifecycle-checkpoint.ts';
 export {
   observeExtensionLifecycle,
   type ExtensionObservationInputs,

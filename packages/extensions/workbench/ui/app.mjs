@@ -1457,7 +1457,7 @@ function renderExtensions(results) {
     extensionsSlotsBodyEl,
     results.slots.map((slot) => [
       slot.slotId,
-      slot.state,
+      slot.restored ? `${slot.state} (restored)` : slot.state,
       slot.version ?? '-',
       slot.installedVersions.length === 0 ? '-' : slot.installedVersions.join(', '),
       slot.busy ? 'yes' : 'no',

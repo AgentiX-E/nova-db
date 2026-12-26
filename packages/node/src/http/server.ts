@@ -123,6 +123,7 @@ import { createSparqlGraphLoader } from './sparql-loader.ts';
 import { DEFAULT_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS } from './extension-approvals.ts';
 import {
   EXTENSION_APPROVAL_FILE,
+  EXTENSION_LIFECYCLE_CHECKPOINT_FILE,
   EXTENSION_LIFECYCLE_QUERY_KEYS,
   EXTENSION_LIFECYCLE_ROOT_DIRECTORY,
   ExtensionLifecycleSurface,
@@ -844,6 +845,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             approvalFile: join(config.dataDir, EXTENSION_APPROVAL_FILE),
             approvalSweepIntervalMs: DEFAULT_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS,
             rolloutFile: join(config.dataDir, EXTENSION_ROLLOUT_FILE),
+            lifecycleFile: join(config.dataDir, EXTENSION_LIFECYCLE_CHECKPOINT_FILE),
           },
         );
   const router = new Router<RequestContext, Reply>();
