@@ -6626,6 +6626,53 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6j corrections (approval deadline metrics and Workbench countdown)
+
+- **Gap.** The Workbench approval trace had no deadline metric: an operator could see
+  `requestedAt`, `ttlMs` (when set) and `expiredAt` only after expiry, but not when a
+  pending request's window closes, and the ledger's expiry rule lived privately inside
+  the projection. Escalated records and per-level TTL overrides had no visible deadline.
+- **Implementation.** `packages/node/src/http/extension-approvals.ts` adds
+  `ExtensionApprovalLedger.deadlineAt(record)` returning
+  `(record.escalatedAt ?? record.requestedAt) + (record.ttlMs ?? this.#ttlMs)` and
+  reuses it inside `#project`, so expiry and the reported deadline cannot drift.
+  `extension-lifecycle.ts` adds `ExtensionLifecycleSurface.approvalDeadline(approvalId)`
+  (`null` for unknown ids). `extension-observation.ts` passes
+  `lifecycle.approvalDeadline(record.id)` into `projectApproval` and adds `deadlineAt` to
+  every projected approval. Workbench `observability.ts` adds the required
+  `deadlineAt: number` field to `WorkbenchExtensionApprovalObservation`, and `ui/app.mjs`
+  adds `formatDeadline` plus a ` [due in ...]` label suffix.
+- **Semantics and boundaries.** The deadline is derived, never stored, so the ledger
+  schema stays 6 with no migration; it uses the record's TTL when present (request
+  policy, escalation template policy or a D-N6i level override) and the ledger default
+  TTL otherwise. Pending records expire at exactly `deadlineAt`; settled records keep
+  the deadline of their window. The countdown is computed at render time as
+  `max(0, deadlineAt - Date.now())`, rounded up to whole seconds and rendered with the
+  largest unit that keeps the value below its base (seconds, minutes, hours, days), so a
+  past deadline floors at `0s`; labels omit the suffix when `deadlineAt` is not a
+  number. Control API responses keep their existing record shape; the Workbench
+  observation and the surface API expose the deadline.
+- **Tests and evidence.** `packages/node/test/extension-approval-deadline.test.ts` adds
+  3 real tests: ledger deadlines for default, explicit, escalation and override TTLs
+  under an injected clock with expiry at exactly the deadline and settled records
+  keeping the value; surface deadlines across manual escalation and unknown ids;
+  observation deadlines before and after two escalation levels. `extension-observation.test.ts`
+  and workbench `extension-observability.test.ts` carry the new field in their fixtures
+  (the fake lifecycle answers `approvalDeadline`), and `workbench-extensions-browser.test.ts`
+  asserts the ` [due in ...]` label suffix with zero axe violations. `npm run verify`
+  exits 0 with 1360 tests (1359 pass, one `psql` skip, zero fail), 159/159 files at or
+  above 95% in every dimension (129 at 100%; `extension-approvals.ts`
+  99.97/99.97/100/99.4, `extension-lifecycle.ts` 99.59/99.59/100/98.87,
+  `extension-observation.ts`, workbench `observability.ts` and `gateway.ts` all
+  100/100/100/100, `server.ts` 99.57/99.57/100/98.55), lint clean across 372 modules and
+  layout gate 11 packages with zero deviations; `npm run verify:sparql` readback is
+  unchanged.
+- **Honest remaining.** Deadline metrics are not yet exposed on the control approval API
+  routes, there is no calendar-aware SLA or overdue alerting beyond reminders, external
+  approval-platform SLA policies, conditional quorum escalation, distributed ledger
+  consensus, a SuperAdmin control plane, the remaining D-O3 experiment packages,
+  Workbench/AI ablations and the npm release remain open.
+
 ## D-N6i corrections (per-level ttl and quorum overrides)
 
 - **Gap.** Escalation levels could override reminder cadence and add an age gate, but they

@@ -96,6 +96,11 @@ export interface WorkbenchExtensionApprovalObservation {
   readonly nodeId: string;
   readonly state: string;
   readonly requestedAt: number;
+  /**
+   * Epoch ms when the active approval window ends: escalation (or request)
+   * time plus the effective TTL. A pending record expires at this instant.
+   */
+  readonly deadlineAt: number;
   readonly requestReason: string | null;
   readonly requestedBy: string | null;
   readonly requiredApprovals: number;

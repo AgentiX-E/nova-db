@@ -1930,6 +1930,27 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Approval deadline metrics and Workbench countdown (D-N6j) expose when each approval's
+policy window closes. `ExtensionApprovalLedger.deadlineAt(record)` answers
+`(escalatedAt ?? requestedAt) + (ttlMs ?? ledger default TTL)`: the same instant the
+ledger's expiry projection uses, so a pending record turns `expired` at exactly its
+reported deadline and the `expiredAt` it settles to equals that deadline. Because an
+escalation writes the level TTL (including a per-level override from D-N6i) and counts
+from `escalatedAt`, the deadline moves with every level. `ExtensionLifecycleSurface`
+adds `approvalDeadline(approvalId)` (`null` for unknown ids) and the observation
+projection carries `deadlineAt` on every approval — pending, decided or expired —
+through `GET /workbench/extensions`, the slot detail and the approvals route. Workbench
+`observability.ts` adds the required `deadlineAt: number` field to
+`WorkbenchExtensionApprovalObservation`, and `ui/app.mjs` appends
+` [due in <Ns|Nm|Nh|Nd>]` to pending approval labels, derived from
+`max(0, deadlineAt - Date.now())` and rounded up to the nearest second (no suffix when
+the field is absent). Ledger schema stays 6. Tests: `extension-approval-deadline.test.ts`
+adds 3 real tests (ledger deadlines with default, explicit, escalation and override TTLs
+under an injected clock; surface deadlines across manual escalation and unknown ids;
+observation deadlines before and after escalation), `extension-observation.test.ts` and
+workbench `extension-observability.test.ts` carry the new field, and the Chromium
+browser test asserts the ` [due in ...]` label shape with zero axe violations.
+
 Per-level approval TTL and quorum overrides (D-N6i) let each escalation level change how long
 it stays actionable and how many distinct signatures it needs. `extension-approvals.ts` extends
 `ExtensionApprovalReminderLevel` with `ttlMs?` and `requiredApprovals?` (`REMINDER_LEVEL_KEYS`

@@ -2983,11 +2983,19 @@ export class ExtensionApprovalLedger {
     return record;
   }
 
+  /**
+   * Epoch ms when a record's active policy window ends: the escalation (or
+   * request) time plus the record TTL, falling back to the ledger default TTL
+   * when the record carries none. Pending records expire at exactly this
+   * instant and settled records keep it as their original deadline.
+   */
+  deadlineAt(record: ExtensionApprovalRecord): number {
+    return (record.escalatedAt ?? record.requestedAt) + (record.ttlMs ?? this.#ttlMs);
+  }
+
   #project(record: ExtensionApprovalRecord): ExtensionApprovalRecord {
     if (record.state !== 'pending') return record;
-    const ttlMs = record.ttlMs ?? this.#ttlMs;
-    const base = record.escalatedAt ?? record.requestedAt;
-    const expiresAt = base + ttlMs;
+    const expiresAt = this.deadlineAt(record);
     if (this.#now() < expiresAt) return record;
     return Object.freeze({ ...record, state: 'expired' as const, expiredAt: expiresAt });
   }

@@ -1450,6 +1450,17 @@ function renderReleaseWatcher(release) {
   );
 }
 
+function formatDeadline(deadlineAt) {
+  const remaining = Math.max(0, deadlineAt - Date.now());
+  const seconds = Math.ceil(remaining / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}
+
 function renderExtensions(results) {
   const summary = results.summary;
   extensionsSummaryEl.textContent = `Slots ${summary.slots.total} (busy ${summary.slots.busy}) | pending approvals ${summary.pendingApprovals} of ${summary.approvals} (expired ${summary.expiredApprovals}) | rollouts ${summary.rollouts} (ready ${summary.readyRollouts}) | events ${summary.events} | leases ${summary.leases} | audits ${summary.audits} (failed ${summary.failedAudits})`;
@@ -1544,7 +1555,11 @@ function renderExtensions(results) {
         typeof approval.escalatedTemplate === 'string'
           ? ` [escalated ${approval.escalatedTemplate}${escalationLevel}]`
           : '';
-      label.textContent = `${approval.slotId} ${approval.action} ${approval.version}${quorum}${reminded}${escalated} (${approval.id})`;
+      const due =
+        typeof approval.deadlineAt === 'number'
+          ? ` [due in ${formatDeadline(approval.deadlineAt)}]`
+          : '';
+      label.textContent = `${approval.slotId} ${approval.action} ${approval.version}${quorum}${reminded}${escalated}${due} (${approval.id})`;
       item.append(label);
       for (const [decision, text] of [
         ['approve', 'Approve'],

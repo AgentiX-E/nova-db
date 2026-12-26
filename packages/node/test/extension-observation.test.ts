@@ -150,6 +150,14 @@ function fakeLifecycle(seenLimits: number[] = []): ExtensionLifecycleSurface {
         signatures: [{ decidedAt: 510 }],
       },
     ],
+    approvalDeadline: (approvalId: string) =>
+      (
+        {
+          'approval-pending': 1_300,
+          'approval-approved': 1_400,
+          'approval-failed': 1_500,
+        } as Record<string, number>
+      )[approvalId] ?? null,
   } as unknown as ExtensionLifecycleSurface;
 }
 
@@ -386,6 +394,7 @@ test('observeExtensionLifecycle projects lifecycle state, closed slots, events a
       nodeId: 'node-a',
       state: 'pending',
       requestedAt: 300,
+      deadlineAt: 1_300,
       requestReason: 'change window',
       requestedBy: null,
       requiredApprovals: 1,
@@ -410,6 +419,7 @@ test('observeExtensionLifecycle projects lifecycle state, closed slots, events a
       nodeId: 'node-a',
       state: 'approved',
       requestedAt: 400,
+      deadlineAt: 1_400,
       requestReason: null,
       requestedBy: 'requester',
       requiredApprovals: 1,
@@ -434,6 +444,7 @@ test('observeExtensionLifecycle projects lifecycle state, closed slots, events a
       nodeId: 'node-a',
       state: 'failed',
       requestedAt: 500,
+      deadlineAt: 1_500,
       requestReason: null,
       requestedBy: null,
       requiredApprovals: 1,

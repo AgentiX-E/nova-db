@@ -602,10 +602,14 @@ test('workbench extension panel renders observed slots and pending approvals acc
     assert.equal(await page.locator('#extensions-audits-newer').isDisabled(), true);
 
     assert.equal(await page.locator('#extensions-approvals li').count(), 1);
-    assert.equal(
-      await page.locator('#extensions-approvals li .approval-label').textContent(),
-      `ai stop 1.0.0 [reminded 1x] [escalated director #2] (${approvalId})`,
+    const approvalLabel =
+      (await page.locator('#extensions-approvals li .approval-label').textContent()) ?? '';
+    assert.ok(
+      approvalLabel.startsWith('ai stop 1.0.0 [reminded 1x] [escalated director #2] [due in '),
+      approvalLabel,
     );
+    assert.match(approvalLabel, / \[due in \d+[smhd]\] /);
+    assert.ok(approvalLabel.endsWith(` (${approvalId})`), approvalLabel);
     assert.equal(await page.locator('#extensions-approvals li button').count(), 2);
     assert.deepEqual(await page.locator('#extensions-approvals li button').allTextContents(), [
       'Approve',

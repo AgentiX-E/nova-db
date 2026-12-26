@@ -1159,6 +1159,16 @@ export class ExtensionLifecycleSurface {
   }
 
   /**
+   * Epoch ms when an approval's active policy window ends, or `null` for an
+   * unknown id. A pending record expires at this instant; an escalated record
+   * counts its window from the escalation time and level TTL override.
+   */
+  approvalDeadline(approvalId: string): number | null {
+    const record = this.#approvalLedger.get(approvalId);
+    return record === null ? null : this.#approvalLedger.deadlineAt(record);
+  }
+
+  /**
    * Durably settle expired pending approvals now and answer the resulting
    * ledger, so a caller or cron job can sweep without waiting for the timer.
    */

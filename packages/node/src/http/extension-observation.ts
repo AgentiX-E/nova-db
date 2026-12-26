@@ -210,7 +210,10 @@ function projectEvent(event: ExtensionLifecycleEvent): WorkbenchExtensionEventOb
   };
 }
 
-function projectApproval(record: ExtensionApprovalRecord): WorkbenchExtensionApprovalObservation {
+function projectApproval(
+  record: ExtensionApprovalRecord,
+  deadlineAt: number,
+): WorkbenchExtensionApprovalObservation {
   return {
     id: record.id,
     slotId: record.slotId,
@@ -219,6 +222,7 @@ function projectApproval(record: ExtensionApprovalRecord): WorkbenchExtensionApp
     nodeId: record.nodeId,
     state: record.state,
     requestedAt: record.requestedAt,
+    deadlineAt,
     requestReason: record.requestReason ?? null,
     requestedBy: record.requestedBy ?? null,
     requiredApprovals: record.requiredApprovals,
@@ -372,7 +376,13 @@ export function observeExtensionLifecycle(
     }
     rollouts.push(...status.rollouts.map(projectRollout));
     events.push(...lifecycle.events(MAX_EXTENSION_LIFECYCLE_EVENT_LIMIT).map(projectEvent));
-    approvals.push(...lifecycle.approvals().map(projectApproval));
+    approvals.push(
+      ...lifecycle
+        .approvals()
+        .map((record) =>
+          projectApproval(record, lifecycle.approvalDeadline(record.id) as number),
+        ),
+    );
   }
   const leases =
     upgrades === null ? [] : EXTENSION_SLOT_IDS.map((slotId) => projectLease(upgrades.lease(slotId)));
