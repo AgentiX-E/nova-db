@@ -1532,7 +1532,11 @@ function renderExtensions(results) {
         typeof approval.requiredApprovals === 'number' && approval.requiredApprovals > 1
           ? ` [${(approval.signatures ?? []).length}/${approval.requiredApprovals} approvals]`
           : '';
-      label.textContent = `${approval.slotId} ${approval.action} ${approval.version}${quorum} (${approval.id})`;
+      const reminded =
+        typeof approval.reminders === 'number' && approval.reminders > 0
+          ? ` [reminded ${approval.reminders}x]`
+          : '';
+      label.textContent = `${approval.slotId} ${approval.action} ${approval.version}${quorum}${reminded} (${approval.id})`;
       item.append(label);
       for (const [decision, text] of [
         ['approve', 'Approve'],

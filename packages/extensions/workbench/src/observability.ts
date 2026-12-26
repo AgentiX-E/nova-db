@@ -106,6 +106,10 @@ export interface WorkbenchExtensionApprovalObservation {
   readonly executedAt: number | null;
   readonly failureCode: string | null;
   readonly expiredAt: number | null;
+  /** How many reminder deliveries this request has had. */
+  readonly reminders: number;
+  /** Epoch ms of the most recent reminder delivery, or `null` when never reminded. */
+  readonly lastRemindedAt: number | null;
 }
 
 /** One version that previously held the two-version lease of a slot. */

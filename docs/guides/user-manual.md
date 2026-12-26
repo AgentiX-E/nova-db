@@ -2559,10 +2559,10 @@ resources remain process-local.
 
 Extension lifecycle approval gates (D-N6bj) add human-in-the-loop and external-system
 authorization. `extensionLifecycle.approvals` is an optional closed `{gate, actions?,
-ttlMs?, requiredApprovals?, approvers?, approverGroups?, policies?,
-forbidSelfApproval?}` object: `gate` provides
+ttlMs?, requiredApprovals?, approvers?, approverGroups?, policies?, templates?,
+slotTemplates?, reminder?, forbidSelfApproval?}` object: `gate` provides
 `authorize(request)` returning `{decision}` where `decision` is `allow`, `deny` or
-`pending` with an optional `reason`; `actions` narrows which of the eight lifecycle
+`pending` with an optional `reason`, and optionally `remind(request, reminder)` (D-N6e); `actions` narrows which of the eight lifecycle
 actions are gated and defaults to all eight; `ttlMs` is an integer in `[1000,
 604800000]` (default 86400000) bounding how long a pending approval stays actionable.
 Approval governance (D-N6bn) adds three more keys: `requiredApprovals` is an integer
@@ -2664,15 +2664,54 @@ by `OpenExtensionApprovalInput.ttlMs`); expiry projection, `expiredAt` and
 so an action's shorter expiry survives reloads and sweeps. Deciding an approval uses
 the record action's expanded allowlist, self-approval guard and quorum; an unknown
 record or a surface without `approverGroups`/`policies` keeps the global rules.
-Named groups have no runtime role beyond parsing and cannot nest, and no new error
-codes are introduced.
+Named groups can nest (see D-N6e below), and no new error codes are introduced.
+
+Nested approver groups, slot approval templates and reminder resends (D-N6e) extend
+the same gate. A group member starting with `@` references another group: nested
+groups expand recursively (overlapping groups merge; an unknown reference, a cycle or
+an expansion past 64 actors answers `ConfigError`) and every group, template and slot
+lookup is guarded against prototype keys with `Object.hasOwn`. `templates` maps up to
+16 template names (matching the group-name pattern) to `{requiredApprovals?,
+approvers?, ttlMs?, forbidSelfApproval?, policies?}` objects and `slotTemplates` binds
+any of the seven closed slot ids to a defined template name. `resolveExtensionApprovalPolicy(settings, action, slotId?)`
+answers the mapped slot's template policy for that action when the template defines
+one, else the template's defaults (omitted fields inherit the global defaults), and
+only then the global per-action or default policy; every approval opened or decided
+for a slot uses its bound template. `reminder` is an optional `{intervalMs?,
+maxAttempts?}` object: `intervalMs` is an integer in `[100, 86400000]` (default
+300000 ms, `DEFAULT_EXTENSION_APPROVAL_REMIND_INTERVAL_MS`) and `maxAttempts` an
+integer in `[1, 10]` (default 3, `DEFAULT_EXTENSION_APPROVAL_REMIND_ATTEMPTS`), and it
+requires the gate to expose a `remind(request, reminder)` function, else parsing
+answers `ConfigError('extensionLifecycle.approvals.reminder', 'requires a gate with a
+remind function')`. `remind(request, reminder)` receives the original approval request
+plus `{approvalId, attempt, requestedAt, remindedAt}`; the built-in
+`createWebhookExtensionGate` sends the same JSON as `authorize` with extra headers
+`x-nova-approval-id` and `x-nova-approval-reminder: <attempt>`, the same bearer token
+and timeout, ignores the response body and fails on non-2xx. The ledger counts
+reminders per record (`reminders`, `lastRemindedAt`) from schema 4 on (at most 1000
+reminders per record); `ExtensionApprovalReminder` checks pending records every
+`intervalMs` (an unref'd timer; `start()`/`stop()` are idempotent, and `remindDueNow()`
+runs the same pass by hand) and calls the gate for a pending record whose attempts are
+below `maxAttempts` and whose last reminder (or request time) is at least `intervalMs`
+ago. Only a successful delivery increments the count; a failed send is retried on the
+next tick without consuming an attempt, a record decided while a reminder is in flight
+is never revived, and an expired record is skipped. A server starts the configured
+reminder with the lifecycle surface, stops it on close, and exposes
+`POST /control/extensions/lifecycle/approvals/{approvalId}/remind` for an immediate
+manual resend; when no gate with `remind` is configured the lifecycle does not start a
+reminder and the manual route answers `502 E_EXTENSION_APPROVAL_GATE_FAILED` with
+`context.gateError` without changing the record. Records are rewritten as schema 4 on
+the next mutation; schema 1, 2 and 3 documents still load (records without reminders
+project `reminders: 0` and `lastRemindedAt: null`). `ExtensionLifecycleSurface.remindApproval(approvalId)`
+performs the manual resend in-process and returns the updated record.
 
 | Route | Behavior |
 |---|---|
-| `GET /control/extensions/lifecycle/approvals` | No query keys. Returns `{approvals}` oldest first with `{id, slotId, action, version, nodeId, details, state, requestedAt, requestReason?, requestedBy?, requiredApprovals, ttlMs?, signatures, decidedAt?, decidedBy?, reason?, executedAt?, failureCode?, expiredAt?}`; `state` is `pending`, `approved`, `rejected`, `failed` or `expired` |
+| `GET /control/extensions/lifecycle/approvals` | No query keys. Returns `{approvals}` oldest first with `{id, slotId, action, version, nodeId, details, state, requestedAt, requestReason?, requestedBy?, requiredApprovals, ttlMs?, signatures, decidedAt?, decidedBy?, reason?, executedAt?, failureCode?, expiredAt?, reminders?, lastRemindedAt?}`; `state` is `pending`, `approved`, `rejected`, `failed` or `expired` |
 | `GET /control/extensions/lifecycle/approvals/{approvalId}` | No query keys. Returns `{approval}`; unknown ids answer `404 E_NOT_FOUND` with `context.approvalId` |
 | `POST /control/extensions/lifecycle/approvals/{approvalId}/approve` | Closed optional body `{decidedBy?, reason?}` (`decidedBy` at most 128 characters, `reason` at most 1024). Signs the request as the authenticated actor (or `decidedBy` when governance keys are absent). When the quorum is reached it executes the deferred action through the same body validation and returns `{approval, snapshot}` or `{approval, rollout}`; the record becomes `approved` with `executedAt`, or `failed` with `executedAt` and `failureCode` when execution refuses (the refusal is returned unchanged). Below quorum it returns `{approval}` and executes nothing. A repeated actor answers `409 E_EXTENSION_APPROVAL_DUPLICATE`; an unlisted or self-approving actor answers `403 E_EXTENSION_APPROVAL_FORBIDDEN`; a non-pending id answers `409 E_EXTENSION_APPROVAL_STATE` |
 | `POST /control/extensions/lifecycle/approvals/{approvalId}/reject` | Closed optional body `{decidedBy?, reason?}`. Vetoes the request, stores `rejected`, `decidedAt`, `decidedBy` and `reason` and returns `{approval}` without executing anything; a non-pending id answers `409 E_EXTENSION_APPROVAL_STATE` and the same actor policy answers `403`/`400` as above |
+| `POST /control/extensions/lifecycle/approvals/{approvalId}/remind` | No query keys and no body. Sends one reminder for a pending approval through the configured gate `remind` port and returns `{approval}` with the incremented `reminders` and fresh `lastRemindedAt`; an unknown id answers `404 E_NOT_FOUND`, a non-pending record answers `409 E_EXTENSION_APPROVAL_STATE`, and a missing or failing `remind` answers `502 E_EXTENSION_APPROVAL_GATE_FAILED` with `context.gateError` while leaving the record unchanged |
 | `POST /control/extensions/lifecycle/approvals/sweep` | No query keys. Durably settles every pending approval past `ttlMs` as `expired` with `expiredAt = requestedAt + ttlMs`, writes the document only when at least one record changed, and returns `{swept, approvals}` where `swept` is the number of records that changed in this call and `approvals` lists every record oldest first; an already-settled ledger answers `swept: 0` with the unchanged document |
 
 The approval routes require `extensionLifecycle` settings and answer `503
@@ -2695,7 +2734,7 @@ collections instead of failing.
 
 | Route | Behavior |
 |---|---|
-| `GET /workbench/extensions` | Closed query key `limit` in `[1, 200]` (default 50). Returns `{available, summary, slots, rollouts, events, approvals, leases, releases, audits}`: `summary` carries `available`, `nodeId`, `slots` (`total`, `busy`, `stateCounts`), `approvals`, `pendingApprovals`, `expiredApprovals`, `rollouts`, `readyRollouts`, `events`, `leases`, `releaseRunning`, `releaseTargets`, `releaseDrift`, `audits` and `failedAudits`; `slots` lists all seven closed slot ids with `{slotId, state, version, activeVersion, standbyVersion, installedVersions, busy, resources, restored}` (untouched slots are `absent` and answer `restored: false`; slots restored from the lifecycle checkpoint answer `restored: true` until this process mutates them); `events` and `approvals` are the newest `limit` records oldest first (each approval also carries `requestedBy`, `requiredApprovals` and `signatures`); `leases` lists the seven upgrade leases, each carrying its `history` (same `{version, outcome, since, until}` entries as the control route, empty when none); `releases` is the release-watcher state or `null`, carrying `manifest`, `running`, `events`, `manifestBody` (manifest text bounded to 4096 characters, or `null` when unreadable), `manifestTruncated` (`boolean`), `targets` (declared slot targets sorted by slot id with `slotId`, `version`, resolved `entry` and active `currentVersion` or `null`) and `targetsValid` (`boolean`) |
+| `GET /workbench/extensions` | Closed query key `limit` in `[1, 200]` (default 50). Returns `{available, summary, slots, rollouts, events, approvals, leases, releases, audits}`: `summary` carries `available`, `nodeId`, `slots` (`total`, `busy`, `stateCounts`), `approvals`, `pendingApprovals`, `expiredApprovals`, `rollouts`, `readyRollouts`, `events`, `leases`, `releaseRunning`, `releaseTargets`, `releaseDrift`, `audits` and `failedAudits`; `slots` lists all seven closed slot ids with `{slotId, state, version, activeVersion, standbyVersion, installedVersions, busy, resources, restored}` (untouched slots are `absent` and answer `restored: false`; slots restored from the lifecycle checkpoint answer `restored: true` until this process mutates them); `events` and `approvals` are the newest `limit` records oldest first (each approval also carries `requestedBy`, `requiredApprovals`, `signatures`, `reminders` and `lastRemindedAt`); `leases` lists the seven upgrade leases, each carrying its `history` (same `{version, outcome, since, until}` entries as the control route, empty when none); `releases` is the release-watcher state or `null`, carrying `manifest`, `running`, `events`, `manifestBody` (manifest text bounded to 4096 characters, or `null` when unreadable), `manifestTruncated` (`boolean`), `targets` (declared slot targets sorted by slot id with `slotId`, `version`, resolved `entry` and active `currentVersion` or `null`) and `targetsValid` (`boolean`) |
 | `GET /workbench/extensions/slots/{slotId}` | Closed query key `limit`. Returns `{available, slot, events, approvals, lease, rollout, audits}` for one slot, narrowing events, approvals and audits to that slot and reporting its last recorded rollout; an unknown slot id answers `404 E_NOT_FOUND` with `context.slotId` |
 | `GET /workbench/extensions/approvals` | Closed query keys `state` (`pending`, `approved`, `rejected`, `failed`, `expired`) and `limit`. Returns `{available, approvals}` newest `limit` matching records oldest first; an unknown `state` answers `422 E_VIEW_BAD_INPUT` |
 | `GET /workbench/extensions/events` | Closed query key `limit`. Returns `{available, events}` newest `limit` lifecycle events oldest first |
@@ -2729,8 +2768,9 @@ The reference page at `/workbench/ui/` adds **Approve** and **Reject** buttons t
 pending approval (posting `{decidedBy: "workbench"}` and reloading the panel) and a
 **Live updates** toggle (`aria-pressed`) that consumes the stream with streaming
 `fetch` and re-renders on every pushed snapshot. The summary line shows pending and
-expired approval counts, and a multi-approval record's label prints `[n/m approvals]`
-so the progress towards its quorum is visible before the last approval executes it.
+expired approval counts, a multi-approval record's label prints `[n/m approvals]`
+so the progress towards its quorum is visible before the last approval executes it,
+and a record reminded at least once appends ` [reminded Nx]` (D-N6e).
 Approval decisions persist to `<dataDir>/extension-approvals.json`
 on a server (D-N6bm), the ledger is shared across processes and durably swept by
 `POST /control/extensions/lifecycle/approvals/sweep` or the background sweeper
@@ -2748,6 +2788,11 @@ action on the slot clears the suffix. The overview's `slots` entries carry the
 `restored` boolean alongside the existing fields, and `GET /workbench/extensions/slots/{slotId}`
 projects the same slot. Restored lifecycle events also feed the activity timeline and
 the server histogram without further changes.
+
+Approval reminder display (D-N6e) adds the reminder count to the Workbench approval
+trace: `GET /workbench/extensions` and the slot detail project `reminders` and
+`lastRemindedAt` on every approval, and a pending approval label appends
+` [reminded Nx]` only when at least one reminder was delivered.
 
 Workbench extension lease timeline Gantt with activation and retirement timestamps
 (D-N6bw) adds a **Lease timeline** section under the Upgrade leases table. Each slot

@@ -8,13 +8,20 @@ import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { ConfigError, NovaError } from '../src/errors.ts';
 import {
+  DEFAULT_EXTENSION_APPROVAL_REMIND_ATTEMPTS,
+  DEFAULT_EXTENSION_APPROVAL_REMIND_INTERVAL_MS,
   DEFAULT_EXTENSION_APPROVAL_TTL_MS,
   EXTENSION_APPROVAL_FILE,
   EXTENSION_APPROVAL_STORE_SCHEMA,
   ExtensionApprovalLedger,
   MAX_EXTENSION_APPROVAL_APPROVERS,
   MAX_EXTENSION_APPROVAL_GROUPS,
+  MAX_EXTENSION_APPROVAL_REMIND_ATTEMPTS,
+  MAX_EXTENSION_APPROVAL_REMIND_INTERVAL_MS,
+  MAX_EXTENSION_APPROVAL_TEMPLATES,
   MAX_EXTENSION_APPROVAL_TTL_MS,
+  MIN_EXTENSION_APPROVAL_REMIND_ATTEMPTS,
+  MIN_EXTENSION_APPROVAL_REMIND_INTERVAL_MS,
   MIN_EXTENSION_APPROVAL_TTL_MS,
   parseExtensionApprovalSettings,
   resolveExtensionApprovalPolicy,
@@ -231,7 +238,7 @@ function assertProblem(result: HttpResult, status: number, code: string): Record
 }
 
 test('approver groups and per-action policies parse into frozen resolved shapes', () => {
-  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 3);
+  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 4);
   assert.equal(MAX_EXTENSION_APPROVAL_GROUPS, 32);
 
   const defaults = parseExtensionApprovalSettings({ gate: sampleGate });
@@ -879,7 +886,7 @@ test('HTTP approval routes enforce per-action policies and per-record TTL', asyn
       schema: number;
       records: readonly Record<string, unknown>[];
     };
-    assert.equal(stored.schema, 3);
+    assert.equal(stored.schema, 4);
     assert.equal(stored.records[0]?.['ttlMs'], 1_000);
 
     const pendingLoad = resultsOf(
@@ -923,5 +930,432 @@ test('HTTP approval routes enforce per-action policies and per-record TTL', asyn
   } finally {
     await server.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('nested approver groups expand recursively with cycle, unknown and size guards', () => {
+  const nested = parseExtensionApprovalSettings({
+    gate: sampleGate,
+    approverGroups: {
+      base: ['alice', 'bob'],
+      ops: ['@base', 'carol'],
+      leads: ['@ops', 'dave', '@base'],
+    },
+    approvers: ['@leads', 'erin'],
+  });
+  assert.deepEqual([...(nested.approverGroups?.['ops'] ?? [])], ['@base', 'carol']);
+  assert.deepEqual([...(nested.approverGroups?.['leads'] ?? [])], ['@ops', 'dave', '@base']);
+  assert.equal(Object.isFrozen(nested.approverGroups?.['leads']), true);
+  assert.deepEqual([...(nested.approvers ?? [])], ['alice', 'bob', 'carol', 'dave', 'erin']);
+
+  const withPolicy = parseExtensionApprovalSettings({
+    gate: sampleGate,
+    approverGroups: { core: ['a'], edge: ['@core', 'b'], other: ['@core', 'c'] },
+    policies: { install: { approvers: ['@edge'] }, load: { approvers: ['@other', 'd'] } },
+  });
+  assert.deepEqual([...(withPolicy.policies['install']?.approvers ?? [])], ['a', 'b']);
+  assert.deepEqual([...(withPolicy.policies['load']?.approvers ?? [])], ['a', 'c', 'd']);
+
+  const shared = parseExtensionApprovalSettings({
+    gate: sampleGate,
+    approverGroups: {
+      core: ['a', 'b'],
+      left: ['@core', 'c'],
+      right: ['@left', '@core', 'd'],
+    },
+    approvers: ['@right'],
+  });
+  assert.deepEqual([...(shared.approvers ?? [])], ['a', 'b', 'c', 'd']);
+
+  assertConfigPath(
+    () =>
+      parseExtensionApprovalSettings({
+        gate: sampleGate,
+        approverGroups: { ops: ['@missing'] },
+      }),
+    'extensionLifecycle.approvals.approverGroups.ops',
+  );
+  assertConfigPath(
+    () =>
+      parseExtensionApprovalSettings({
+        gate: sampleGate,
+        approverGroups: { ops: ['@toString'] },
+      }),
+    'extensionLifecycle.approvals.approverGroups.ops',
+  );
+  assertConfigPath(
+    () =>
+      parseExtensionApprovalSettings({
+        gate: sampleGate,
+        approverGroups: { a: ['@b'], b: ['@a'] },
+      }),
+    'extensionLifecycle.approvals.approverGroups.a',
+  );
+  assertConfigPath(
+    () =>
+      parseExtensionApprovalSettings({
+        gate: sampleGate,
+        approverGroups: { self: ['@self'] },
+      }),
+    'extensionLifecycle.approvals.approverGroups.self',
+  );
+  for (const reference of ['@', '@bad name', '@1ops', 'x'.repeat(129)]) {
+    assertConfigPath(
+      () =>
+        parseExtensionApprovalSettings({
+          gate: sampleGate,
+          approverGroups: { ops: [reference] },
+        }),
+      'extensionLifecycle.approvals.approverGroups.ops',
+    );
+  }
+  const full = Array.from(
+    { length: MAX_EXTENSION_APPROVAL_APPROVERS },
+    (_, index) => `actor-${index}`,
+  );
+  assertConfigPath(
+    () =>
+      parseExtensionApprovalSettings({
+        gate: sampleGate,
+        approverGroups: { base: full, more: ['@base', 'extra'] },
+      }),
+    'extensionLifecycle.approvals.approverGroups.more',
+  );
+});
+
+test('slot approval templates parse with inheritance and slot-scoped resolution', () => {
+  const remindGate: ExtensionLifecycleGate = {
+    authorize(): ExtensionGateDecision {
+      return { decision: 'pending' };
+    },
+    remind(): void {},
+  };
+  const parsed = parseExtensionApprovalSettings({
+    gate: remindGate,
+    ttlMs: 10_000,
+    requiredApprovals: 1,
+    approvers: ['@ops'],
+    approverGroups: { ops: ['alice', 'bob'], leads: ['@ops', 'carol'] },
+    policies: { install: { requiredApprovals: 2, ttlMs: 2_000 }, start: { ttlMs: 3_000 } },
+    templates: {
+      strict: {
+        requiredApprovals: 3,
+        approvers: ['@leads'],
+        ttlMs: 4_000,
+        forbidSelfApproval: true,
+        policies: {
+          install: { ttlMs: 1_500 },
+          start: { approvers: ['@ops'] },
+        },
+      },
+      light: { forbidSelfApproval: false },
+      empty: {},
+    },
+    slotTemplates: { ai: 'strict', monitor: 'light', gcp: 'empty' },
+    reminder: { intervalMs: 500, maxAttempts: 2 },
+  });
+  assert.equal(parsed.templates['strict']?.defaults.requiredApprovals, 3);
+  assert.equal(parsed.templates['strict']?.defaults.ttlMs, 4_000);
+  assert.equal(parsed.templates['strict']?.defaults.forbidSelfApproval, true);
+  assert.deepEqual([...(parsed.templates['strict']?.defaults.approvers ?? [])], [
+    'alice',
+    'bob',
+    'carol',
+  ]);
+  const strictInstall = parsed.templates['strict']?.policies['install'];
+  assert.equal(strictInstall?.ttlMs, 1_500);
+  assert.equal(strictInstall?.requiredApprovals, 3);
+  assert.equal(strictInstall?.forbidSelfApproval, true);
+  assert.deepEqual([...(parsed.templates['strict']?.policies['start']?.approvers ?? [])], [
+    'alice',
+    'bob',
+  ]);
+  assert.equal(parsed.templates['strict']?.policies['start']?.ttlMs, 4_000);
+  assert.equal(parsed.templates['light']?.defaults.requiredApprovals, 1);
+  assert.equal(parsed.templates['light']?.defaults.ttlMs, 10_000);
+  assert.equal(parsed.templates['light']?.defaults.forbidSelfApproval, false);
+  assert.deepEqual([...(parsed.templates['light']?.defaults.approvers ?? [])], ['alice', 'bob']);
+  assert.deepEqual(parsed.templates['light']?.policies, {});
+  assert.deepEqual(parsed.templates['empty']?.policies, {});
+  assert.deepEqual(parsed.slotTemplates, { ai: 'strict', monitor: 'light', gcp: 'empty' });
+  assert.deepEqual(parsed.reminder, { intervalMs: 500, maxAttempts: 2 });
+  assert.equal(Object.isFrozen(parsed.templates), true);
+  assert.equal(Object.isFrozen(parsed.slotTemplates), true);
+
+  const slotInstall = resolveExtensionApprovalPolicy(parsed, 'install', 'ai');
+  assert.equal(slotInstall.ttlMs, 1_500);
+  assert.equal(slotInstall.requiredApprovals, 3);
+  const slotLoad = resolveExtensionApprovalPolicy(parsed, 'load', 'ai');
+  assert.equal(slotLoad.requiredApprovals, 3);
+  assert.equal(slotLoad.ttlMs, 4_000);
+  const lightInstall = resolveExtensionApprovalPolicy(parsed, 'install', 'monitor');
+  assert.equal(lightInstall.requiredApprovals, 1);
+  assert.equal(lightInstall.ttlMs, 10_000);
+  assert.equal(lightInstall.forbidSelfApproval, false);
+  const unmappedInstall = resolveExtensionApprovalPolicy(parsed, 'install', 'search');
+  assert.equal(unmappedInstall.requiredApprovals, 2);
+  assert.equal(unmappedInstall.ttlMs, 2_000);
+  const unmappedStart = resolveExtensionApprovalPolicy(parsed, 'start', 'search');
+  assert.equal(unmappedStart.requiredApprovals, 1);
+  assert.equal(unmappedStart.ttlMs, 3_000);
+  const globalDefault = resolveExtensionApprovalPolicy(parsed, 'load', null);
+  assert.equal(globalDefault.requiredApprovals, 1);
+  assert.equal(globalDefault.ttlMs, 10_000);
+  const prototypeSlot = resolveExtensionApprovalPolicy(parsed, 'install', 'constructor');
+  assert.equal(prototypeSlot.requiredApprovals, 2);
+  assert.equal(prototypeSlot.ttlMs, 2_000);
+
+  const defaults = parseExtensionApprovalSettings({ gate: remindGate, reminder: {} });
+  assert.deepEqual(defaults.reminder, {
+    intervalMs: DEFAULT_EXTENSION_APPROVAL_REMIND_INTERVAL_MS,
+    maxAttempts: DEFAULT_EXTENSION_APPROVAL_REMIND_ATTEMPTS,
+  });
+  const emptyTemplates = parseExtensionApprovalSettings({ gate: remindGate });
+  assert.deepEqual(emptyTemplates.templates, {});
+  assert.deepEqual(emptyTemplates.slotTemplates, {});
+  assert.equal(emptyTemplates.reminder, undefined);
+});
+
+test('template and reminder validation rejects malformed shapes with config paths', () => {
+  const remindGate: ExtensionLifecycleGate = {
+    authorize(): ExtensionGateDecision {
+      return { decision: 'pending' };
+    },
+    remind(): void {},
+  };
+  const templatesPath = 'extensionLifecycle.approvals.templates';
+  for (const templates of [null, 'templates', 5, []]) {
+    assertConfigPath(
+      () => parseExtensionApprovalSettings({ gate: remindGate, templates }),
+      templatesPath,
+    );
+  }
+  const tooMany: Record<string, object> = {};
+  for (let index = 0; index <= MAX_EXTENSION_APPROVAL_TEMPLATES; index += 1) {
+    tooMany[`template${index}`] = {};
+  }
+  assertConfigPath(
+    () => parseExtensionApprovalSettings({ gate: remindGate, templates: tooMany }),
+    templatesPath,
+  );
+  for (const name of ['', '1bad', 'bad name', 'x'.repeat(65)]) {
+    assertConfigPath(
+      () => parseExtensionApprovalSettings({ gate: remindGate, templates: { [name]: {} } }),
+      `${templatesPath}.${name}`,
+    );
+  }
+  for (const template of [null, 'template', 5, []]) {
+    assertConfigPath(
+      () => parseExtensionApprovalSettings({ gate: remindGate, templates: { ops: template } }),
+      `${templatesPath}.ops`,
+    );
+  }
+  assertConfigPath(
+    () =>
+      parseExtensionApprovalSettings({
+        gate: remindGate,
+        templates: { ops: { extra: true } },
+      }),
+    `${templatesPath}.ops.extra`,
+  );
+  assertConfigPath(
+    () =>
+      parseExtensionApprovalSettings({
+        gate: remindGate,
+        templates: { ops: { requiredApprovals: 0 } },
+      }),
+    `${templatesPath}.ops.requiredApprovals`,
+  );
+  assertConfigPath(
+    () =>
+      parseExtensionApprovalSettings({
+        gate: remindGate,
+        templates: { ops: { ttlMs: 999 } },
+      }),
+    `${templatesPath}.ops.ttlMs`,
+  );
+  assertConfigPath(
+    () =>
+      parseExtensionApprovalSettings({
+        gate: remindGate,
+        templates: { ops: { approvers: ['@missing'] } },
+      }),
+    `${templatesPath}.ops.approvers`,
+  );
+  assertConfigPath(
+    () =>
+      parseExtensionApprovalSettings({
+        gate: remindGate,
+        templates: { ops: { forbidSelfApproval: 'yes' } },
+      }),
+    `${templatesPath}.ops.forbidSelfApproval`,
+  );
+  for (const policies of [null, 'policies', 5, []]) {
+    assertConfigPath(
+      () =>
+        parseExtensionApprovalSettings({
+          gate: remindGate,
+          templates: { ops: { policies } },
+        }),
+      `${templatesPath}.ops.policies`,
+    );
+  }
+  assertConfigPath(
+    () =>
+      parseExtensionApprovalSettings({
+        gate: remindGate,
+        templates: { ops: { policies: { explode: {} } } },
+      }),
+    `${templatesPath}.ops.policies.explode`,
+  );
+  assertConfigPath(
+    () =>
+      parseExtensionApprovalSettings({
+        gate: remindGate,
+        actions: ['install'],
+        templates: { ops: { policies: { load: {} } } },
+      }),
+    `${templatesPath}.ops.policies.load`,
+  );
+  assertConfigPath(
+    () =>
+      parseExtensionApprovalSettings({
+        gate: remindGate,
+        templates: { ops: { policies: { install: { ttlMs: 1 } } } },
+      }),
+    `${templatesPath}.ops.policies.install.ttlMs`,
+  );
+
+  const slotsPath = 'extensionLifecycle.approvals.slotTemplates';
+  for (const slotTemplates of [null, 'slots', 5, []]) {
+    assertConfigPath(
+      () => parseExtensionApprovalSettings({ gate: remindGate, slotTemplates }),
+      slotsPath,
+    );
+  }
+  assertConfigPath(
+    () =>
+      parseExtensionApprovalSettings({
+        gate: remindGate,
+        templates: { ops: {} },
+        slotTemplates: { unknown: 'ops' },
+      }),
+    `${slotsPath}.unknown`,
+  );
+  for (const bound of ['missing', 5, null, 'toString', '']) {
+    assertConfigPath(
+      () =>
+        parseExtensionApprovalSettings({
+          gate: remindGate,
+          templates: { ops: {} },
+          slotTemplates: { ai: bound },
+        }),
+      `${slotsPath}.ai`,
+    );
+  }
+
+  const reminderPath = 'extensionLifecycle.approvals.reminder';
+  for (const reminder of [null, 'reminder', 5, []]) {
+    assertConfigPath(
+      () => parseExtensionApprovalSettings({ gate: remindGate, reminder }),
+      reminderPath,
+    );
+  }
+  assertConfigPath(
+    () => parseExtensionApprovalSettings({ gate: remindGate, reminder: { extra: true } }),
+    `${reminderPath}.extra`,
+  );
+  for (const intervalMs of [
+    MIN_EXTENSION_APPROVAL_REMIND_INTERVAL_MS - 1,
+    MAX_EXTENSION_APPROVAL_REMIND_INTERVAL_MS + 1,
+    1.5,
+    '500',
+    null,
+  ]) {
+    assertConfigPath(
+      () => parseExtensionApprovalSettings({ gate: remindGate, reminder: { intervalMs } }),
+      `${reminderPath}.intervalMs`,
+    );
+  }
+  for (const maxAttempts of [
+    MIN_EXTENSION_APPROVAL_REMIND_ATTEMPTS - 1,
+    MAX_EXTENSION_APPROVAL_REMIND_ATTEMPTS + 1,
+    1.5,
+    '2',
+    null,
+  ]) {
+    assertConfigPath(
+      () => parseExtensionApprovalSettings({ gate: remindGate, reminder: { maxAttempts } }),
+      `${reminderPath}.maxAttempts`,
+    );
+  }
+  assertConfigPath(
+    () => parseExtensionApprovalSettings({ gate: sampleGate, reminder: {} }),
+    reminderPath,
+  );
+});
+
+test('slot templates govern pending approval policy through the lifecycle surface', async () => {
+  const root = tempDir();
+  const requests: { readonly action: string; readonly slotId: string }[] = [];
+  const gate: ExtensionLifecycleGate = {
+    authorize(request) {
+      requests.push({ action: request.action, slotId: request.slotId });
+      return { decision: 'pending' };
+    },
+  };
+  const surface = new ExtensionLifecycleSurface(
+    {
+      nodeId: 'node-template',
+      rootDirectory: root,
+      registries: [{ url: 'http://127.0.0.1:9' }],
+      approvals: {
+        gate,
+        approverGroups: { ops: ['alice', 'bob'], leads: ['@ops', 'carol'] },
+        approvers: ['@ops'],
+        policies: { install: { requiredApprovals: 2, ttlMs: 5_000 } },
+        templates: {
+          strict: {
+            requiredApprovals: 2,
+            approvers: ['@leads'],
+            ttlMs: 6_000,
+            forbidSelfApproval: true,
+            policies: { install: { ttlMs: 7_000 } },
+          },
+        },
+        slotTemplates: { ai: 'strict' },
+      },
+    },
+    join(root, 'default'),
+  );
+  try {
+    const pending = await surface.install('ai', { version: '1.0.0' }, 'alice');
+    assert.equal(pending.status, 'pending');
+    if (pending.status !== 'pending') assert.fail('expected pending');
+    assert.equal(pending.approval.requiredApprovals, 2);
+    assert.equal(pending.approval.ttlMs, 7_000);
+    await assert.rejects(
+      () => surface.approve(pending.approval.id, {}, 'mallory'),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_EXTENSION_APPROVAL_FORBIDDEN',
+    );
+    const first = await surface.approve(pending.approval.id, {}, 'carol');
+    assert.equal(first.approval.state, 'pending');
+    assert.equal(first.approval.signatures.length, 1);
+    await assert.rejects(
+      () => surface.approve(pending.approval.id, {}, 'alice'),
+      (error: unknown) =>
+        error instanceof NovaError &&
+        error.code === 'E_EXTENSION_APPROVAL_FORBIDDEN' &&
+        error.context?.['reason'] === 'self_approval',
+    );
+    const unmapped = await surface.install('monitor', { version: '1.0.0' }, 'alice');
+    assert.equal(unmapped.status, 'pending');
+    if (unmapped.status !== 'pending') assert.fail('expected pending');
+    assert.equal(unmapped.approval.requiredApprovals, 2);
+    assert.equal(unmapped.approval.ttlMs, 5_000);
+    assert.equal(requests.length, 2);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

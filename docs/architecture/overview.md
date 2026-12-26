@@ -1930,6 +1930,50 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Nested approver groups, slot-scoped approval templates and approval timeout reminders (D-N6e)
+let one gate express richer approval flows without a new dependency. `extension-approvals.ts`
+bumps `EXTENSION_APPROVAL_STORE_SCHEMA` to 4 (`LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V3`
+3, schema 1/2/3 still readable) so records may carry `reminders` (integer in `[1, 1000]`)
+and `lastRemindedAt` (integer at or after `requestedAt`), both present together. Approver
+groups can reference other groups as `@name`: `expandApproverGroups` expands them
+recursively with a cache and cycle detector and answers `ConfigError` for an unknown
+reference, a cycle or an expansion past 64 actors; group, template and slot lookups use
+`Object.hasOwn`. `ExtensionApprovalSettings` adds `templates` (at most 16 closed
+`{requiredApprovals?, approvers?, ttlMs?, forbidSelfApproval?, policies?}` templates),
+`slotTemplates` (the closed seven slot ids mapped to template names) and `reminder`
+(`{intervalMs?, maxAttempts?}`, default interval 300000 ms in `[100, 86400000]`, default
+3 attempts in `[1, 10]`, requiring a gate with a `remind` function).
+`resolveExtensionApprovalPolicy(settings, action, slotId?)` tries the mapped slot's
+template first (the template's action policy, then its defaults inheriting the global
+policy) and otherwise the global policy, and `ExtensionLifecycleSurface` passes the
+record's `slotId` from both the gate and the decider. `ExtensionLifecycleGate` adds
+optional `remind(request, reminder)` with
+`ExtensionLifecycleApprovalReminder {approvalId, attempt, requestedAt, remindedAt}`; the
+built-in webhook gate POSTs the same JSON with `x-nova-approval-id` and
+`x-nova-approval-reminder: <attempt>` headers and the same bearer token and timeout.
+`ExtensionApprovalLedger.markReminded(approvalId, remindedAt)` requires a pending record
+(else `409 E_EXTENSION_APPROVAL_STATE`), enforces the 1000 cap
+(`429 E_EXTENSION_APPROVAL_LIMIT`) and `remindedAt >= (lastRemindedAt ?? requestedAt)`
+and writes the counters under the ledger lock. `ExtensionApprovalReminder` runs an
+unref'd timer (`start()`/`stop()` idempotent) and `remindDueNow()` delivers due pending
+records below `maxAttempts` through `extensionApprovalRequestFromRecord`, counting only
+successful sends so failures retry on the next tick and a concurrent decision never
+resurrects a record. `ExtensionLifecycleSurface.remindApproval(approvalId)` and
+`POST /control/extensions/lifecycle/approvals/{approvalId}/remind` expose the same
+delivery (`404` unknown, `409` non-pending, `502 E_EXTENSION_APPROVAL_GATE_FAILED` for a
+missing or failing `remind` with the record unchanged). `extension-observation.ts`
+projects `reminders` (default 0) and `lastRemindedAt` (default `null`), and the Workbench
+label prints ` [reminded Nx]` when `reminders > 0`. Tests:
+`extension-approval-reminders.test.ts` adds 4 real tests and
+`extension-approvals-policies.test.ts` 4 more (nested groups, slot templates, validation
+matrices, slot-template policy through the surface), with a Chromium/axe assertion for
+`[reminded 1x]`; `npm run verify` exits 0 with 1333 tests (1332 pass, one `psql` skip,
+zero fail), 159/159 files at or above 95 percent in every dimension (129 at 100 percent;
+`extension-approvals.ts` 100/100/100/99.59, `extension-lifecycle.ts` 100/100/100/99.18,
+`extension-observation.ts`, workbench `observability.ts` and `gateway.ts` all
+100/100/100/100, `server.ts` 99.57/99.57/100/98.55), lint clean across 367 modules and
+layout gate 11 packages with zero deviations.
+
 Durable lifecycle checkpoint for restored slot snapshots and event trails (D-N6d)
 makes the upstream lifecycle manager's in-memory state survive a restart.
 `packages/node/src/http/lifecycle-checkpoint.ts` adds

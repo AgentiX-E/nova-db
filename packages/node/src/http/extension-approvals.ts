@@ -31,14 +31,28 @@
  * one vote vetoes. Every approval carries its collected signatures, so a
  * restart keeps both partial quorums and the complete audit trail.
  *
+ * Named approver groups may reference other groups (`@name`), so roles can be
+ * composed without repeating actor lists. Groups are expanded recursively with
+ * cycle, unknown-reference and size checks, and policies can be shared through
+ * named templates bound to slots: a slot mapped to a template resolves its
+ * actions from that template's defaults and per-action overrides, while
+ * unmapped slots keep the deployment-wide defaults and policies.
+ *
+ * A pending approval can be reminded through the gate's optional `remind`
+ * port. The built-in webhook gate POSTs the same request JSON with reminder
+ * headers, an optional periodic reminder re-sends overdue requests up to a
+ * bounded attempt count, and the control API can trigger one manually. Each
+ * delivered reminder is counted on the record.
+ *
  * When a ledger file is configured, every mutation is written through an
  * atomically replaced JSON document before memory changes, so a restart keeps
  * pending requests and the full decision history. A missing file starts an
  * empty ledger; a file that is unreadable, malformed or holds an invalid record
  * fails startup with `E_EXTENSION_APPROVAL_STORE_FAILED` or
  * `E_EXTENSION_APPROVAL_STORE_CORRUPT` rather than silently forgetting which
- * actions were approved. Schema 1 ledgers still load; their single decision is
- * projected into one signature and the next write upgrades the file to schema 2.
+ * actions were approved. Schemas 1 and 2 still load; a schema-1 single decision
+ * is projected into one signature and the next write upgrades the file to the
+ * current schema.
  */
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -83,13 +97,16 @@ export const MAX_EXTENSION_APPROVAL_RECORDS = 500;
 export const EXTENSION_APPROVAL_FILE = 'extension-approvals.json';
 
 /** Schema version written to a ledger file. */
-export const EXTENSION_APPROVAL_STORE_SCHEMA = 3;
+export const EXTENSION_APPROVAL_STORE_SCHEMA = 4;
 
 /** Oldest ledger schema still accepted on read; schema 1 records gain a derived single signature. */
 const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA = 1;
 
 /** Schema 2 ledgers lack per-record TTLs and read with the ledger default. */
 const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V2 = 2;
+
+/** Schema 3 ledgers lack reminder counters and read with none recorded. */
+const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V3 = 3;
 
 /** How long a pending approval stays actionable when no TTL is configured. */
 export const DEFAULT_EXTENSION_APPROVAL_TTL_MS = 86_400_000;
@@ -111,6 +128,30 @@ export const MAX_EXTENSION_APPROVAL_APPROVERS = 64;
 
 /** Most named approver groups an approval policy may define. */
 export const MAX_EXTENSION_APPROVAL_GROUPS = 32;
+
+/** Most named approval templates a deployment may define. */
+export const MAX_EXTENSION_APPROVAL_TEMPLATES = 16;
+
+/** Default interval between reminders for one overdue pending approval. */
+export const DEFAULT_EXTENSION_APPROVAL_REMIND_INTERVAL_MS = 300_000;
+
+/** Shortest reminder interval a deployment may configure. */
+export const MIN_EXTENSION_APPROVAL_REMIND_INTERVAL_MS = 100;
+
+/** Longest reminder interval a deployment may configure. */
+export const MAX_EXTENSION_APPROVAL_REMIND_INTERVAL_MS = 86_400_000;
+
+/** Default number of automatic reminders a request may receive. */
+export const DEFAULT_EXTENSION_APPROVAL_REMIND_ATTEMPTS = 3;
+
+/** Smallest automatic reminder budget. */
+export const MIN_EXTENSION_APPROVAL_REMIND_ATTEMPTS = 1;
+
+/** Largest automatic reminder budget. */
+export const MAX_EXTENSION_APPROVAL_REMIND_ATTEMPTS = 10;
+
+/** Largest reminder counter a stored record may carry. */
+const MAX_STORED_APPROVAL_REMINDERS = 1_000;
 
 /** Longest a shared approval-ledger mutation waits for its lock when none is configured. */
 export const DEFAULT_EXTENSION_APPROVAL_LOCK_TIMEOUT_MS = DEFAULT_EXTENSION_LEDGER_LOCK_TIMEOUT_MS;
@@ -150,6 +191,9 @@ const APPROVAL_SETTINGS_KEYS = new Set([
   'approverGroups',
   'policies',
   'forbidSelfApproval',
+  'templates',
+  'slotTemplates',
+  'reminder',
 ]);
 const APPROVAL_POLICY_KEYS = new Set([
   'requiredApprovals',
@@ -157,6 +201,14 @@ const APPROVAL_POLICY_KEYS = new Set([
   'ttlMs',
   'forbidSelfApproval',
 ]);
+const APPROVAL_TEMPLATE_KEYS = new Set([
+  'requiredApprovals',
+  'approvers',
+  'ttlMs',
+  'forbidSelfApproval',
+  'policies',
+]);
+const APPROVAL_REMINDER_KEYS = new Set(['intervalMs', 'maxAttempts']);
 const DECISION_BODY_KEYS = new Set(['decidedBy', 'reason']);
 const GATE_DECISION_KEYS = new Set(['decision', 'reason']);
 const WEBHOOK_OPTION_KEYS = new Set(['url', 'token', 'timeoutMs', 'fetch']);
@@ -182,6 +234,8 @@ const STORED_APPROVAL_KEYS = new Set([
   'executedAt',
   'failureCode',
   'expiredAt',
+  'reminders',
+  'lastRemindedAt',
 ]);
 const STORED_SIGNATURE_KEYS = new Set(['approver', 'decidedAt', 'reason']);
 
@@ -215,11 +269,32 @@ export interface ExtensionGateDecision {
   readonly reason?: string;
 }
 
+/** Context handed to a gate along with each reminder for a pending request. */
+export interface ExtensionLifecycleApprovalReminder {
+  /** The pending approval being reminded about. */
+  readonly approvalId: string;
+  /** One-based reminder attempt, counting every delivered reminder on the record. */
+  readonly attempt: number;
+  /** Epoch ms when the action was first requested. */
+  readonly requestedAt: number;
+  /** Epoch ms when this reminder is being delivered. */
+  readonly remindedAt: number;
+}
+
 /** A port a deployment implements to approve lifecycle actions. */
 export interface ExtensionLifecycleGate {
   authorize(
     request: ExtensionLifecycleApprovalRequest,
   ): Promise<ExtensionGateDecision> | ExtensionGateDecision;
+  /**
+   * Optional reminder port. When provided, NovaDB can re-send an overdue
+   * pending approval; a rejection from this call never decides the request and
+   * never clears it, so the approver can still act on it.
+   */
+  remind?(
+    request: ExtensionLifecycleApprovalRequest,
+    reminder: ExtensionLifecycleApprovalReminder,
+  ): Promise<void> | void;
 }
 
 /** Per-action approval policy overriding the deployment-wide defaults. */
@@ -234,6 +309,28 @@ export interface ExtensionApprovalPolicy {
   readonly forbidSelfApproval?: boolean;
 }
 
+/** One reusable per-slot approval policy profile. */
+export interface ExtensionApprovalTemplate {
+  /** Slot-wide default quorum; inherits the global quorum when omitted. */
+  readonly requiredApprovals?: number;
+  /** Slot-wide default allowlist; inherits the global allowlist when omitted. */
+  readonly approvers?: readonly string[];
+  /** Slot-wide default pending TTL; inherits the global TTL when omitted. */
+  readonly ttlMs?: number;
+  /** Slot-wide default self-approval guard; inherits the global value when omitted. */
+  readonly forbidSelfApproval?: boolean;
+  /** Per-action overrides within this template; inherit the template defaults when omitted. */
+  readonly policies?: Partial<Record<ExtensionLifecycleAction, ExtensionApprovalPolicy>>;
+}
+
+/** Overdue reminder delivery settings for pending approvals. */
+export interface ExtensionApprovalReminderSettings {
+  /** Minimum age since the request or previous reminder before a reminder is due, in milliseconds. */
+  readonly intervalMs?: number;
+  /** Most automatic reminders one record may receive; manual reminders also count toward it. */
+  readonly maxAttempts?: number;
+}
+
 /** Settings for gating lifecycle actions; `actions` defaults to every action. */
 export interface ExtensionApprovalSettings {
   readonly gate: ExtensionLifecycleGate;
@@ -244,10 +341,20 @@ export interface ExtensionApprovalSettings {
   readonly requiredApprovals?: number;
   /** Actors allowed to approve or reject, or `@group` references; omitted lets any actor decide. */
   readonly approvers?: readonly string[];
-  /** Named actor groups referenced as `@name` from `approvers` and per-action policies. */
+  /**
+   * Named actor groups referenced as `@name` from `approvers` and per-action
+   * policies. Group members may themselves be `@group` references; cycles and
+   * unknown references are refused at parse time.
+   */
   readonly approverGroups?: Readonly<Record<string, readonly string[]>>;
   /** Per-action overrides; a policy inherits every field it does not set from the globals. */
   readonly policies?: Partial<Record<ExtensionLifecycleAction, ExtensionApprovalPolicy>>;
+  /** Reusable approval policy profiles selected per slot by `slotTemplates`. */
+  readonly templates?: Readonly<Record<string, ExtensionApprovalTemplate>>;
+  /** Slot-to-template bindings; a mapped slot resolves approval policy from its template. */
+  readonly slotTemplates?: Readonly<Partial<Record<string, string>>>;
+  /** Overdue pending-approval reminders through the gate's `remind` port. */
+  readonly reminder?: ExtensionApprovalReminderSettings;
   /** Refuse a decision by the actor that requested the action; defaults to false. */
   readonly forbidSelfApproval?: boolean;
 }
@@ -261,6 +368,18 @@ export interface ResolvedExtensionApprovalPolicy {
   readonly forbidSelfApproval: boolean;
 }
 
+/** One parsed approval template: materialised defaults and per-action overrides. */
+export interface ResolvedExtensionApprovalTemplate {
+  readonly defaults: ResolvedExtensionApprovalPolicy;
+  readonly policies: Readonly<Partial<Record<ExtensionLifecycleAction, ResolvedExtensionApprovalPolicy>>>;
+}
+
+/** Parsed reminder settings with defaults materialised. */
+export interface ResolvedExtensionApprovalReminder {
+  readonly intervalMs: number;
+  readonly maxAttempts: number;
+}
+
 /** Approval settings after parsing, with every option materialised. */
 export interface ResolvedExtensionApprovalSettings {
   readonly gate: ExtensionLifecycleGate;
@@ -269,10 +388,16 @@ export interface ResolvedExtensionApprovalSettings {
   readonly requiredApprovals: number;
   /** Global expanded actor allowlist, or `undefined` when any actor may decide. */
   readonly approvers?: readonly string[];
-  /** Named groups as configured; omitted when the deployment defines none. */
+  /** Named groups as configured (possibly with nested `@group` members); omitted when none are defined. */
   readonly approverGroups?: Readonly<Record<string, readonly string[]>>;
   /** Resolved per-action policies; actions without an entry use the globals. */
   readonly policies: Readonly<Partial<Record<ExtensionLifecycleAction, ResolvedExtensionApprovalPolicy>>>;
+  /** Resolved templates keyed by template name; empty when none are configured. */
+  readonly templates: Readonly<Record<string, ResolvedExtensionApprovalTemplate>>;
+  /** Slot-to-template bindings; empty when no slot selects a template. */
+  readonly slotTemplates: Readonly<Partial<Record<string, string>>>;
+  /** Resolved reminder policy, absent when reminders are not configured. */
+  readonly reminder?: ResolvedExtensionApprovalReminder;
   readonly forbidSelfApproval: boolean;
 }
 
@@ -304,6 +429,10 @@ export interface ExtensionApprovalRecord {
   readonly failureCode?: NovaErrorCode;
   /** When the request expired unapproved; `requestedAt + ttlMs`. */
   readonly expiredAt?: number;
+  /** How many reminders have been delivered for this pending request. */
+  readonly reminders?: number;
+  /** When the most recent reminder was delivered. */
+  readonly lastRemindedAt?: number;
 }
 
 /** Options for one approval ledger. */
@@ -338,6 +467,18 @@ export interface ExtensionApprovalSweeperOptions {
   readonly intervalMs?: number;
   /** Called with any sweep failure; omitted failures are ignored. */
   readonly onError?: (error: unknown) => void;
+}
+
+/** Options for one periodic pending-approval reminder. */
+export interface ExtensionApprovalReminderOptions {
+  /** Ledger whose overdue pending records are reminded. */
+  readonly ledger: ExtensionApprovalLedger;
+  /** Gate that receives reminders; must implement `remind`. */
+  readonly gate: ExtensionLifecycleGate;
+  /** Minimum age between reminders, in milliseconds; defaults to five minutes. */
+  readonly intervalMs?: number;
+  /** Most reminders one record may receive; defaults to three. */
+  readonly maxAttempts?: number;
 }
 
 /** Parsed body of an approve or reject request. */
@@ -414,7 +555,7 @@ function parseBoundedInteger(
   return raw;
 }
 
-/** Validate named approver groups: closed names, non-empty actor lists, no nested references. */
+/** Validate named approver groups: closed names, non-empty member lists, nested `@group` references. */
 function parseApproverGroups(
   raw: unknown,
   path: string,
@@ -458,7 +599,12 @@ function parseApproverGroups(
         );
       }
       if (member.startsWith('@')) {
-        throw new ConfigError(groupPath, 'must contain actors, not @group references');
+        if (!APPROVER_GROUP_NAME_PATTERN.test(member.slice(1))) {
+          throw new ConfigError(
+            groupPath,
+            'must reference groups as @name using letters, digits, dots, underscores or hyphens',
+          );
+        }
       }
       if (seen.has(member)) {
         throw new ConfigError(groupPath, 'must not contain duplicates');
@@ -469,6 +615,54 @@ function parseApproverGroups(
     groups[name] = Object.freeze(members);
   }
   return Object.freeze(groups);
+}
+
+/**
+ * Expand nested `@group` members into distinct actors.
+ *
+ * A missing reference, a cycle or a resolved set above `MAX_EXTENSION_APPROVAL_APPROVERS`
+ * fails with a deterministic `ConfigError` naming the offending group.
+ */
+function expandApproverGroups(
+  groups: Readonly<Record<string, readonly string[]>>,
+  path: string,
+): Readonly<Record<string, readonly string[]>> {
+  const expanded = new Map<string, readonly string[]>();
+  const visiting = new Set<string>();
+  const expand = (name: string, groupPath: string): readonly string[] => {
+    const cached = expanded.get(name);
+    if (cached !== undefined) return cached;
+    if (visiting.has(name)) {
+      throw new ConfigError(groupPath, `approver group cycle reaches @${name}`);
+    }
+    visiting.add(name);
+    const actors = new Set<string>();
+    for (const member of groups[name] ?? []) {
+      if (member.startsWith('@')) {
+        const nested = member.slice(1);
+        if (!Object.hasOwn(groups, nested)) {
+          throw new ConfigError(groupPath, `references unknown approver group ${member}`);
+        }
+        for (const actor of expand(nested, groupPath)) actors.add(actor);
+      } else {
+        actors.add(member);
+      }
+    }
+    visiting.delete(name);
+    if (actors.size > MAX_EXTENSION_APPROVAL_APPROVERS) {
+      throw new ConfigError(
+        groupPath,
+        `must resolve to at most ${MAX_EXTENSION_APPROVAL_APPROVERS} distinct actors`,
+      );
+    }
+    const resolved = Object.freeze([...actors]);
+    expanded.set(name, resolved);
+    return resolved;
+  };
+  for (const name of Object.keys(groups)) {
+    expand(name, `${path}.${name}`);
+  }
+  return Object.freeze(Object.fromEntries(expanded));
 }
 
 /**
@@ -507,7 +701,8 @@ function parseApproverRefs(
     seen.add(entry);
     if (entry.startsWith('@')) {
       const name = entry.slice(1);
-      const members = groups === undefined ? undefined : groups[name];
+      const members =
+        groups === undefined || !Object.hasOwn(groups, name) ? undefined : groups[name];
       if (members === undefined) {
         throw new ConfigError(path, `references unknown approver group ${entry}`);
       }
@@ -595,14 +790,165 @@ function parseExtensionApprovalPolicy(
   });
 }
 
+/** Validate reminder settings: bounded interval and automatic attempt budget. */
+function parseApprovalReminderSettings(raw: unknown): ResolvedExtensionApprovalReminder {
+  if (!isPlainObject(raw)) {
+    throw new ConfigError('extensionLifecycle.approvals.reminder', 'must be an object');
+  }
+  for (const key of Object.keys(raw)) {
+    if (!APPROVAL_REMINDER_KEYS.has(key)) {
+      throw new ConfigError(`extensionLifecycle.approvals.reminder.${key}`, 'is not a supported field');
+    }
+  }
+  const rawInterval = raw['intervalMs'];
+  const intervalMs =
+    rawInterval === undefined
+      ? DEFAULT_EXTENSION_APPROVAL_REMIND_INTERVAL_MS
+      : parseBoundedInteger(
+          rawInterval,
+          'extensionLifecycle.approvals.reminder.intervalMs',
+          MIN_EXTENSION_APPROVAL_REMIND_INTERVAL_MS,
+          MAX_EXTENSION_APPROVAL_REMIND_INTERVAL_MS,
+        );
+  const rawAttempts = raw['maxAttempts'];
+  const maxAttempts =
+    rawAttempts === undefined
+      ? DEFAULT_EXTENSION_APPROVAL_REMIND_ATTEMPTS
+      : parseBoundedInteger(
+          rawAttempts,
+          'extensionLifecycle.approvals.reminder.maxAttempts',
+          MIN_EXTENSION_APPROVAL_REMIND_ATTEMPTS,
+          MAX_EXTENSION_APPROVAL_REMIND_ATTEMPTS,
+        );
+  return Object.freeze({ intervalMs, maxAttempts });
+}
+
+/** Validate named slot templates and resolve their defaults and per-action overrides. */
+function parseApprovalTemplates(
+  raw: unknown,
+  path: string,
+  groups: Readonly<Record<string, readonly string[]>> | undefined,
+  actions: readonly ExtensionLifecycleAction[],
+  defaults: ResolvedExtensionApprovalPolicy,
+): Readonly<Record<string, ResolvedExtensionApprovalTemplate>> {
+  if (!isPlainObject(raw)) {
+    throw new ConfigError(path, 'must be an object mapping template names to templates');
+  }
+  const entries = Object.entries(raw);
+  if (entries.length > MAX_EXTENSION_APPROVAL_TEMPLATES) {
+    throw new ConfigError(
+      path,
+      `must define at most ${MAX_EXTENSION_APPROVAL_TEMPLATES} templates`,
+    );
+  }
+  const templates: Record<string, ResolvedExtensionApprovalTemplate> = {};
+  for (const [name, rawTemplate] of entries) {
+    const templatePath = `${path}.${name}`;
+    if (!APPROVER_GROUP_NAME_PATTERN.test(name)) {
+      throw new ConfigError(
+        templatePath,
+        'must be a template name starting with a letter and using letters, digits, dots, underscores or hyphens',
+      );
+    }
+    if (!isPlainObject(rawTemplate)) {
+      throw new ConfigError(templatePath, 'must be an object');
+    }
+    for (const key of Object.keys(rawTemplate)) {
+      if (!APPROVAL_TEMPLATE_KEYS.has(key)) {
+        throw new ConfigError(`${templatePath}.${key}`, 'is not a supported field');
+      }
+    }
+    const overlay: Record<string, unknown> = {};
+    for (const key of APPROVAL_POLICY_KEYS) {
+      if (rawTemplate[key] !== undefined) overlay[key] = rawTemplate[key];
+    }
+    const templateDefaults = parseExtensionApprovalPolicy(
+      overlay,
+      templatePath,
+      groups,
+      defaults,
+    );
+    let templatePolicies: Readonly<
+      Partial<Record<ExtensionLifecycleAction, ResolvedExtensionApprovalPolicy>>
+    > = Object.freeze({});
+    const rawPolicies = rawTemplate['policies'];
+    if (rawPolicies !== undefined) {
+      if (!isPlainObject(rawPolicies)) {
+        throw new ConfigError(`${templatePath}.policies`, 'must be an object');
+      }
+      const scoped: Partial<Record<ExtensionLifecycleAction, ResolvedExtensionApprovalPolicy>> = {};
+      for (const [action, rawPolicy] of Object.entries(rawPolicies)) {
+        const policyPath = `${templatePath}.policies.${action}`;
+        if (!(EXTENSION_LIFECYCLE_ACTIONS as readonly string[]).includes(action)) {
+          throw new ConfigError(policyPath, 'must name a lifecycle action');
+        }
+        if (!actions.includes(action as ExtensionLifecycleAction)) {
+          throw new ConfigError(policyPath, 'must target an action listed in actions');
+        }
+        scoped[action as ExtensionLifecycleAction] = parseExtensionApprovalPolicy(
+          rawPolicy,
+          policyPath,
+          groups,
+          templateDefaults,
+        );
+      }
+      templatePolicies = Object.freeze(scoped);
+    }
+    templates[name] = Object.freeze({ defaults: templateDefaults, policies: templatePolicies });
+  }
+  return Object.freeze(templates);
+}
+
+/** Validate slot-to-template bindings against the known slot set and defined templates. */
+function parseSlotTemplates(
+  raw: unknown,
+  templates: Readonly<Record<string, ResolvedExtensionApprovalTemplate>>,
+): Readonly<Partial<Record<string, string>>> {
+  const path = 'extensionLifecycle.approvals.slotTemplates';
+  if (!isPlainObject(raw)) {
+    throw new ConfigError(path, 'must be an object mapping slot ids to template names');
+  }
+  const bindings: Partial<Record<string, string>> = {};
+  for (const [slotId, rawTemplate] of Object.entries(raw)) {
+    const entryPath = `${path}.${slotId}`;
+    if (!EXTENSION_SLOT_IDS.includes(slotId)) {
+      throw new ConfigError(entryPath, 'must name a known extension slot');
+    }
+    if (typeof rawTemplate !== 'string' || !Object.hasOwn(templates, rawTemplate)) {
+      throw new ConfigError(entryPath, 'must reference a defined approval template');
+    }
+    bindings[slotId] = rawTemplate;
+  }
+  return Object.freeze(bindings);
+}
+
 /**
  * Resolve the approval policy that governs one action, or the globals when
  * `action` is `null` (for example a record whose slot is not yet known).
+ *
+ * When `slotId` is supplied and bound to a template, the template governs the
+ * slot: its per-action override wins, otherwise its resolved defaults apply.
+ * Unmapped slots keep the deployment-wide policies.
  */
 export function resolveExtensionApprovalPolicy(
   settings: ResolvedExtensionApprovalSettings,
   action: ExtensionLifecycleAction | null,
+  slotId?: string | null,
 ): ResolvedExtensionApprovalPolicy {
+  const templateName =
+    slotId === undefined ||
+    slotId === null ||
+    !Object.hasOwn(settings.slotTemplates, slotId)
+      ? undefined
+      : settings.slotTemplates[slotId];
+  const template =
+    templateName === undefined || !Object.hasOwn(settings.templates, templateName)
+      ? undefined
+      : settings.templates[templateName];
+  if (template !== undefined) {
+    const scoped = action === null ? undefined : template.policies[action];
+    return scoped ?? template.defaults;
+  }
   const scoped = action === null ? undefined : settings.policies[action];
   if (scoped !== undefined) return scoped;
   return materialisePolicy({
@@ -655,10 +1001,13 @@ export function parseExtensionApprovalSettings(value: unknown): ResolvedExtensio
     actions = Object.freeze(selected);
   }
   const rawGroups = value['approverGroups'];
-  const approverGroups =
-    rawGroups === undefined
-      ? undefined
-      : parseApproverGroups(rawGroups, 'extensionLifecycle.approvals.approverGroups');
+  let approverGroups: Readonly<Record<string, readonly string[]>> | undefined;
+  let expandedGroups: Readonly<Record<string, readonly string[]>> | undefined;
+  if (rawGroups !== undefined) {
+    const groupsPath = 'extensionLifecycle.approvals.approverGroups';
+    approverGroups = parseApproverGroups(rawGroups, groupsPath);
+    expandedGroups = expandApproverGroups(approverGroups, groupsPath);
+  }
   const rawTtl = value['ttlMs'];
   const ttlMs =
     rawTtl === undefined
@@ -683,7 +1032,7 @@ export function parseExtensionApprovalSettings(value: unknown): ResolvedExtensio
   const approvers =
     rawApprovers === undefined
       ? undefined
-      : parseApproverRefs(rawApprovers, 'extensionLifecycle.approvals.approvers', approverGroups);
+      : parseApproverRefs(rawApprovers, 'extensionLifecycle.approvals.approvers', expandedGroups);
   const rawForbid = value['forbidSelfApproval'];
   let forbidSelfApproval = false;
   if (rawForbid !== undefined) {
@@ -718,11 +1067,38 @@ export function parseExtensionApprovalSettings(value: unknown): ResolvedExtensio
       scoped[action as ExtensionLifecycleAction] = parseExtensionApprovalPolicy(
         rawPolicy,
         policyPath,
-        approverGroups,
+        expandedGroups,
         defaults,
       );
     }
     policies = Object.freeze(scoped);
+  }
+  const rawTemplates = value['templates'];
+  const templates =
+    rawTemplates === undefined
+      ? Object.freeze({})
+      : parseApprovalTemplates(
+          rawTemplates,
+          'extensionLifecycle.approvals.templates',
+          expandedGroups,
+          actions,
+          defaults,
+        );
+  const rawSlotTemplates = value['slotTemplates'];
+  const slotTemplates =
+    rawSlotTemplates === undefined
+      ? Object.freeze({})
+      : parseSlotTemplates(rawSlotTemplates, templates);
+  const rawReminder = value['reminder'];
+  let reminder: ResolvedExtensionApprovalReminder | undefined;
+  if (rawReminder !== undefined) {
+    reminder = parseApprovalReminderSettings(rawReminder);
+    if (typeof gate.remind !== 'function') {
+      throw new ConfigError(
+        'extensionLifecycle.approvals.reminder',
+        'requires a gate with a remind function',
+      );
+    }
   }
   return Object.freeze({
     gate,
@@ -732,6 +1108,9 @@ export function parseExtensionApprovalSettings(value: unknown): ResolvedExtensio
     ...(approvers === undefined ? {} : { approvers }),
     ...(approverGroups === undefined ? {} : { approverGroups }),
     policies,
+    templates,
+    slotTemplates,
+    ...(reminder === undefined ? {} : { reminder }),
     forbidSelfApproval,
   });
 }
@@ -876,31 +1255,49 @@ export function createWebhookExtensionGate(options: WebhookExtensionGateOptions)
   } else {
     throw new ConfigError('extensionApprovalGate.fetch', 'must be a function');
   }
+  const post = async (
+    request: ExtensionLifecycleApprovalRequest,
+    extraHeaders: Readonly<Record<string, string>>,
+  ): Promise<WebhookGateFetchResponse> => {
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+      accept: 'application/json',
+      ...extraHeaders,
+    };
+    if (token !== undefined) headers['authorization'] = `Bearer ${token}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort();
+    }, timeoutMs);
+    try {
+      const response = await fetchImpl(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(request),
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        throw new Error(`approval webhook answered HTTP ${response.status}`);
+      }
+      return response;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   return Object.freeze({
     async authorize(request: ExtensionLifecycleApprovalRequest): Promise<ExtensionGateDecision> {
-      const headers: Record<string, string> = {
-        'content-type': 'application/json',
-        accept: 'application/json',
-      };
-      if (token !== undefined) headers['authorization'] = `Bearer ${token}`;
-      const controller = new AbortController();
-      const timer = setTimeout(() => {
-        controller.abort();
-      }, timeoutMs);
-      try {
-        const response = await fetchImpl(url, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(request),
-          signal: controller.signal,
-        });
-        if (!response.ok) {
-          throw new Error(`approval webhook answered HTTP ${response.status}`);
-        }
-        return parseExtensionGateDecision(await response.json());
-      } finally {
-        clearTimeout(timer);
-      }
+      const response = await post(request, {});
+      return parseExtensionGateDecision(await response.json());
+    },
+    async remind(
+      request: ExtensionLifecycleApprovalRequest,
+      reminder: ExtensionLifecycleApprovalReminder,
+    ): Promise<void> {
+      await post(request, {
+        'x-nova-approval-id': reminder.approvalId,
+        'x-nova-approval-reminder': String(reminder.attempt),
+      });
+      // A reminder only asks the external system to notify; its answer body is ignored.
     },
   });
 }
@@ -1060,6 +1457,8 @@ function parseStoredApprovalRecord(value: unknown): ExtensionApprovalRecord | nu
   const executedAt = value['executedAt'];
   const failureCode = value['failureCode'];
   const expiredAt = value['expiredAt'];
+  const remindersRaw = value['reminders'];
+  const lastRemindedAtRaw = value['lastRemindedAt'];
   if (!validOptionalText(requestReason, MAX_REASON_LENGTH)) return null;
   if (!validOptionalText(requestedBy, MAX_DECIDER_LENGTH)) return null;
   if (!validOptionalText(decidedBy, MAX_DECIDER_LENGTH)) return null;
@@ -1138,6 +1537,27 @@ function parseStoredApprovalRecord(value: unknown): ExtensionApprovalRecord | nu
   ) {
     return null;
   }
+  let reminders: number | undefined;
+  let lastRemindedAt: number | undefined;
+  if (remindersRaw !== undefined || lastRemindedAtRaw !== undefined) {
+    if (
+      typeof remindersRaw !== 'number' ||
+      !Number.isInteger(remindersRaw) ||
+      remindersRaw < 1 ||
+      remindersRaw > MAX_STORED_APPROVAL_REMINDERS
+    ) {
+      return null;
+    }
+    if (
+      typeof lastRemindedAtRaw !== 'number' ||
+      !Number.isInteger(lastRemindedAtRaw) ||
+      lastRemindedAtRaw < requestedAt
+    ) {
+      return null;
+    }
+    reminders = remindersRaw;
+    lastRemindedAt = lastRemindedAtRaw;
+  }
   return Object.freeze({
     id,
     slotId,
@@ -1158,6 +1578,8 @@ function parseStoredApprovalRecord(value: unknown): ExtensionApprovalRecord | nu
     ...(executedAt === undefined ? {} : { executedAt: executedAt as number }),
     ...(failureCode === undefined ? {} : { failureCode: failureCode as NovaErrorCode }),
     ...(expiredAt === undefined ? {} : { expiredAt: expiredAt as number }),
+    ...(reminders === undefined ? {} : { reminders }),
+    ...(lastRemindedAt === undefined ? {} : { lastRemindedAt }),
   });
 }
 
@@ -1211,6 +1633,7 @@ export class ExtensionApprovalStore {
     if (
       !isPlainObject(parsed) ||
       (parsed['schema'] !== EXTENSION_APPROVAL_STORE_SCHEMA &&
+        parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V3 &&
         parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V2 &&
         parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA) ||
       !Array.isArray(parsed['records'])
@@ -1499,6 +1922,55 @@ export class ExtensionApprovalLedger {
   }
 
   /**
+   * Record one delivered reminder on a pending request.
+   *
+   * Non-pending requests, expired requests and timestamps that do not advance
+   * past the request or previous reminder are refused. The record keeps the
+   * total count and the latest delivery time, so a restart continues counting.
+   */
+  markReminded(approvalId: string, remindedAt: number): ExtensionApprovalRecord {
+    if (typeof remindedAt !== 'number' || !Number.isInteger(remindedAt) || remindedAt < 0) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        'remindedAt must be a non-negative integer timestamp',
+      );
+    }
+    return this.#mutate(() => {
+      const projected = this.#project(this.#require(approvalId));
+      if (projected.state !== 'pending') {
+        throw new NovaError(
+          'E_EXTENSION_APPROVAL_STATE',
+          `extension approval ${approvalId} is already ${projected.state}`,
+          { approvalId, state: projected.state },
+        );
+      }
+      const previous = projected.reminders ?? 0;
+      if (previous >= MAX_STORED_APPROVAL_REMINDERS) {
+        throw new NovaError(
+          'E_EXTENSION_APPROVAL_LIMIT',
+          `extension approval ${approvalId} reached the reminder limit`,
+          { approvalId, reminders: previous },
+        );
+      }
+      const floor = projected.lastRemindedAt ?? projected.requestedAt;
+      if (remindedAt < floor) {
+        throw new NovaError(
+          'E_VALIDATION_FAILED',
+          'remindedAt must not precede the request or the previous reminder',
+          { approvalId, remindedAt, floor },
+        );
+      }
+      const next: ExtensionApprovalRecord = Object.freeze({
+        ...projected,
+        reminders: previous + 1,
+        lastRemindedAt: remindedAt,
+      });
+      this.#write(this.#replace(this.#snapshot(), next));
+      return next;
+    });
+  }
+
+  /**
    * Durably settle every pending record past its TTL as `expired`.
    *
    * Returns how many records changed. A durable ledger reloads under its lock
@@ -1690,5 +2162,185 @@ export class ExtensionApprovalSweeper {
       if (this.#onError !== null) this.#onError(error);
       return null;
     }
+  }
+}
+
+/** Rebuild the gate request for a stored approval record (used by reminders). */
+export function extensionApprovalRequestFromRecord(
+  record: ExtensionApprovalRecord,
+): ExtensionLifecycleApprovalRequest {
+  return Object.freeze({
+    id: record.id,
+    slotId: record.slotId,
+    action: record.action,
+    version: record.version,
+    nodeId: record.nodeId,
+    requestedAt: record.requestedAt,
+    details: Object.freeze({ ...record.details }),
+    ...(record.requestedBy === undefined ? {} : { requestedBy: record.requestedBy }),
+  });
+}
+
+/** Keys accepted by {@link ExtensionApprovalReminder}. */
+const REMINDER_OPTION_KEYS: ReadonlySet<string> = new Set([
+  'ledger',
+  'gate',
+  'intervalMs',
+  'maxAttempts',
+]);
+
+/**
+ * Periodic reminder for overdue pending approvals.
+ *
+ * Each interval the reminder scans the ledger for pending records whose last
+ * reminder (or request) is at least `intervalMs` old and that have received
+ * fewer than `maxAttempts` reminders, then hands them to the gate's `remind`
+ * port. Successful deliveries advance the record's counter atomically, so a
+ * restart or a shared ledger continues from the recorded attempt count. A
+ * failed delivery is left uncounted and retried on the next interval; a
+ * record decided while the reminder was in flight is skipped, never revived.
+ */
+export class ExtensionApprovalReminder {
+  readonly #ledger: ExtensionApprovalLedger;
+  readonly #remind: NonNullable<ExtensionLifecycleGate['remind']>;
+  readonly #intervalMs: number;
+  readonly #maxAttempts: number;
+  #timer: ReturnType<typeof setInterval> | null = null;
+  #reminding = false;
+
+  constructor(options: ExtensionApprovalReminderOptions) {
+    if (!isPlainObject(options)) {
+      throw new ConfigError('extensionApprovalReminder', 'must be an object');
+    }
+    for (const key of Object.keys(options)) {
+      if (!REMINDER_OPTION_KEYS.has(key)) {
+        throw new ConfigError(`extensionApprovalReminder.${key}`, 'is not a supported field');
+      }
+    }
+    const ledger = options['ledger'];
+    if (!(ledger instanceof ExtensionApprovalLedger)) {
+      throw new ConfigError('extensionApprovalReminder.ledger', 'must be an approval ledger');
+    }
+    const gate = options['gate'];
+    if (!isPlainObject(gate) || typeof gate['remind'] !== 'function') {
+      throw new ConfigError(
+        'extensionApprovalReminder.gate',
+        'must provide a remind function',
+      );
+    }
+    this.#ledger = ledger;
+    const remind = gate['remind'].bind(gate);
+    this.#remind = (request, reminder) => remind(request, reminder);
+    const intervalValue = options['intervalMs'];
+    let intervalMs = DEFAULT_EXTENSION_APPROVAL_REMIND_INTERVAL_MS;
+    if (intervalValue !== undefined) {
+      if (
+        typeof intervalValue !== 'number' ||
+        !Number.isInteger(intervalValue) ||
+        intervalValue < MIN_EXTENSION_APPROVAL_REMIND_INTERVAL_MS ||
+        intervalValue > MAX_EXTENSION_APPROVAL_REMIND_INTERVAL_MS
+      ) {
+        throw new ConfigError(
+          'extensionApprovalReminder.intervalMs',
+          `must be an integer in [${MIN_EXTENSION_APPROVAL_REMIND_INTERVAL_MS}, ${MAX_EXTENSION_APPROVAL_REMIND_INTERVAL_MS}]`,
+        );
+      }
+      intervalMs = intervalValue;
+    }
+    this.#intervalMs = intervalMs;
+    const attemptsValue = options['maxAttempts'];
+    let maxAttempts = DEFAULT_EXTENSION_APPROVAL_REMIND_ATTEMPTS;
+    if (attemptsValue !== undefined) {
+      if (
+        typeof attemptsValue !== 'number' ||
+        !Number.isInteger(attemptsValue) ||
+        attemptsValue < MIN_EXTENSION_APPROVAL_REMIND_ATTEMPTS ||
+        attemptsValue > MAX_EXTENSION_APPROVAL_REMIND_ATTEMPTS
+      ) {
+        throw new ConfigError(
+          'extensionApprovalReminder.maxAttempts',
+          `must be an integer in [${MIN_EXTENSION_APPROVAL_REMIND_ATTEMPTS}, ${MAX_EXTENSION_APPROVAL_REMIND_ATTEMPTS}]`,
+        );
+      }
+      maxAttempts = attemptsValue;
+    }
+    this.#maxAttempts = maxAttempts;
+  }
+
+  /** Whether an interval timer is currently armed. */
+  get running(): boolean {
+    return this.#timer !== null;
+  }
+
+  /** Minimum age between reminders, in milliseconds. */
+  get intervalMs(): number {
+    return this.#intervalMs;
+  }
+
+  /** Most automatic reminders one record may receive. */
+  get maxAttempts(): number {
+    return this.#maxAttempts;
+  }
+
+  /** Arm the interval timer; calling `start()` twice keeps one timer. */
+  start(): void {
+    if (this.#timer !== null) return;
+    this.#timer = setInterval(() => {
+      if (this.#reminding) return;
+      this.#reminding = true;
+      void this.remindDueNow()
+        .catch(() => {
+          // remindDueNow already isolates delivery failures; a ledger failure is retried next tick.
+        })
+        .finally(() => {
+          this.#reminding = false;
+        });
+    }, this.#intervalMs);
+    this.#timer.unref();
+  }
+
+  /** Disarm the interval timer; safe when already stopped. */
+  stop(): void {
+    if (this.#timer === null) return;
+    clearInterval(this.#timer);
+    this.#timer = null;
+  }
+
+  /**
+   * Deliver every currently due reminder once and answer how many were
+   * delivered. Per-record failures are skipped and never reject this call.
+   */
+  async remindDueNow(): Promise<number> {
+    const now = Date.now();
+    const due = this.#ledger.list().filter((record) => {
+      if (record.state !== 'pending') return false;
+      const attempts = record.reminders ?? 0;
+      if (attempts >= this.#maxAttempts) return false;
+      const last = record.lastRemindedAt ?? record.requestedAt;
+      return now - last >= this.#intervalMs;
+    });
+    let delivered = 0;
+    for (const record of due) {
+      try {
+        await this.#deliver(record);
+        delivered += 1;
+      } catch {
+        // Leave the record uncounted so the next interval retries it.
+      }
+    }
+    return delivered;
+  }
+
+  async #deliver(record: ExtensionApprovalRecord): Promise<void> {
+    const remindedAt = Date.now();
+    const request = extensionApprovalRequestFromRecord(record);
+    const attempt = (record.reminders ?? 0) + 1;
+    await this.#remind(request, {
+      approvalId: record.id,
+      attempt,
+      requestedAt: record.requestedAt,
+      remindedAt,
+    });
+    this.#ledger.markReminded(record.id, remindedAt);
   }
 }

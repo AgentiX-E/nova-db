@@ -47,9 +47,11 @@ import { isPlainObject } from '../envelope.ts';
 import { ConfigError, NovaError, type NovaErrorCode } from '../errors.ts';
 import {
   ExtensionApprovalLedger,
+  ExtensionApprovalReminder,
   ExtensionApprovalSweeper,
   DEFAULT_EXTENSION_APPROVAL_TTL_MS,
   MIN_EXTENSION_APPROVAL_QUORUM,
+  extensionApprovalRequestFromRecord,
   parseExtensionApprovalDecisionBody,
   parseExtensionApprovalSettings,
   parseExtensionGateDecision,
@@ -97,12 +99,17 @@ export type {
   ExtensionApprovalSignature,
   ExtensionApprovalState,
   ExtensionApprovalSweepResult,
+  ExtensionApprovalTemplate,
+  ExtensionApprovalReminderSettings,
   ExtensionGateDecision,
   ExtensionLifecycleAction,
+  ExtensionLifecycleApprovalReminder,
   ExtensionLifecycleApprovalRequest,
   ExtensionLifecycleGate,
   ResolvedExtensionApprovalPolicy,
+  ResolvedExtensionApprovalReminder,
   ResolvedExtensionApprovalSettings,
+  ResolvedExtensionApprovalTemplate,
 } from './extension-approvals.ts';
 export {
   EXTENSION_APPROVAL_FILE,
@@ -714,6 +721,7 @@ export class ExtensionLifecycleSurface {
   readonly #approvals: ResolvedExtensionApprovalSettings | null;
   readonly #approvalLedger: ExtensionApprovalLedger;
   readonly #approvalSweeper: ExtensionApprovalSweeper | null;
+  readonly #approvalReminder: ExtensionApprovalReminder | null;
   readonly #checkpoint: ExtensionLifecycleCheckpointStore | null;
   readonly #eventTtlMs: number | null;
   #checkpointSlots = new Map<string, ExtensionLifecycleSlotCheckpoint>();
@@ -749,6 +757,16 @@ export class ExtensionLifecycleSurface {
             intervalMs: options.approvalSweepIntervalMs,
           });
     this.#approvalSweeper?.start();
+    this.#approvalReminder =
+      parsed.approvals?.reminder === undefined
+        ? null
+        : new ExtensionApprovalReminder({
+            ledger: this.#approvalLedger,
+            gate: parsed.approvals.gate,
+            intervalMs: parsed.approvals.reminder.intervalMs,
+            maxAttempts: parsed.approvals.reminder.maxAttempts,
+          });
+    this.#approvalReminder?.start();
     const downloader =
       parsed.downloader ??
       new NpmExtensionDownloader({
@@ -915,7 +933,7 @@ export class ExtensionLifecycleSurface {
     if (approvals === null || !approvals.actions.includes(action)) {
       return { status: 'completed', value: await this.#runAction(run) };
     }
-    const policy = resolveExtensionApprovalPolicy(approvals, action);
+    const policy = resolveExtensionApprovalPolicy(approvals, action, slotId);
     const request: ExtensionLifecycleApprovalRequest = Object.freeze({
       id: randomUUID(),
       slotId,
@@ -1000,7 +1018,11 @@ export class ExtensionLifecycleSurface {
     const policy =
       approvals === null
         ? UNCONFIGURED_APPROVAL_POLICY
-        : resolveExtensionApprovalPolicy(approvals, record === null ? null : record.action);
+        : resolveExtensionApprovalPolicy(
+            approvals,
+            record === null ? null : record.action,
+            record === null ? null : record.slotId,
+          );
     const approvers = policy.approvers;
     const forbidSelfApproval = policy.forbidSelfApproval;
     const strict = approvers !== undefined || forbidSelfApproval;
@@ -1112,11 +1134,66 @@ export class ExtensionLifecycleSurface {
   }
 
   /**
-   * Stop background approval sweeps and flush the lifecycle checkpoint;
-   * idempotent and safe without a sweeper or checkpoint file.
+   * Deliver one manual reminder for a pending approval through the gate's
+   * `remind` port and answer the updated record.
+   *
+   * Any pending request can be reminded; the record's reminder count advances
+   * and counts toward the automatic reminder budget. Unknown ids answer
+   * `E_NOT_FOUND`, decided or expired requests answer
+   * `E_EXTENSION_APPROVAL_STATE`, and a missing or failing gate reminder
+   * answers `E_EXTENSION_APPROVAL_GATE_FAILED` without changing the record.
+   */
+  async remindApproval(approvalId: string): Promise<ExtensionApprovalRecord> {
+    const record = this.#approvalLedger.get(approvalId);
+    if (record === null) {
+      throw new NovaError('E_NOT_FOUND', `extension approval ${approvalId} is not known`, {
+        approvalId,
+      });
+    }
+    if (record.state !== 'pending') {
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_STATE',
+        `extension approval ${approvalId} is already ${record.state}`,
+        { approvalId, state: record.state },
+      );
+    }
+    const approvals = this.#approvals;
+    const remind = approvals === null ? undefined : approvals.gate.remind;
+    if (approvals === null || typeof remind !== 'function') {
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_GATE_FAILED',
+        `approval gate does not support reminders for ${approvalId}`,
+        { approvalId, gateError: 'remind is not supported by the configured gate' },
+      );
+    }
+    const remindedAt = Date.now();
+    try {
+      await remind.call(approvals.gate, extensionApprovalRequestFromRecord(record), {
+        approvalId,
+        attempt: (record.reminders ?? 0) + 1,
+        requestedAt: record.requestedAt,
+        remindedAt,
+      });
+    } catch (error) {
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_GATE_FAILED',
+        `extension approval reminder failed for ${approvalId}`,
+        {
+          approvalId,
+          gateError: error instanceof Error ? error.message : String(error),
+        },
+      );
+    }
+    return this.#approvalLedger.markReminded(approvalId, remindedAt);
+  }
+
+  /**
+   * Stop background approval sweeps and reminders and flush the lifecycle
+   * checkpoint; idempotent and safe without any of them.
    */
   close(): void {
     if (this.#approvalSweeper !== null) this.#approvalSweeper.stop();
+    if (this.#approvalReminder !== null) this.#approvalReminder.stop();
     this.#persist();
   }
 

@@ -178,6 +178,8 @@ function sampleObservation(): WorkbenchExtensionObservation {
         executedAt: null,
         failureCode: null,
         expiredAt: null,
+        reminders: 0,
+        lastRemindedAt: null,
       },
       {
         id: 'appr-2',
@@ -197,6 +199,8 @@ function sampleObservation(): WorkbenchExtensionObservation {
         executedAt: 13,
         failureCode: null,
         expiredAt: null,
+        reminders: 0,
+        lastRemindedAt: null,
       },
       {
         id: 'appr-3',
@@ -216,6 +220,8 @@ function sampleObservation(): WorkbenchExtensionObservation {
         executedAt: 16,
         failureCode: 'E_INTERNAL',
         expiredAt: null,
+        reminders: 0,
+        lastRemindedAt: null,
       },
       {
         id: 'appr-4',
@@ -235,6 +241,8 @@ function sampleObservation(): WorkbenchExtensionObservation {
         executedAt: null,
         failureCode: null,
         expiredAt: 26,
+        reminders: 0,
+        lastRemindedAt: null,
       },
     ],
     leases: [{ slotId: 'ai', active: '2.0.0', retiring: '1.0.0', revoked: [], activeSince: 10, retiringSince: 11, history: [] }],
