@@ -140,6 +140,27 @@ export interface WorkbenchExtensionReleaseEventObservation {
   readonly version: string | null;
 }
 
+/** One slot's release declared by the watched manifest and its live version. */
+export interface WorkbenchExtensionReleaseTargetObservation {
+  readonly slotId: string;
+  /** Version the manifest declares the slot should run. */
+  readonly version: string;
+  /** Entry file resolved against the manifest directory. */
+  readonly entry: string;
+  /** Version currently active for the slot, or `null` when none is active. */
+  readonly currentVersion: string | null;
+}
+
+/** Comparison of a declared release target with the slot's active version. */
+export const WORKBENCH_EXTENSION_RELEASE_TARGET_STATES = Object.freeze([
+  'satisfied',
+  'out-of-sync',
+  'not-installed',
+] as const);
+
+export type WorkbenchExtensionReleaseTargetState =
+  (typeof WORKBENCH_EXTENSION_RELEASE_TARGET_STATES)[number];
+
 /** Current state of the declarative release watcher. */
 export interface WorkbenchExtensionReleaseObservation {
   readonly manifest: string;
@@ -149,6 +170,10 @@ export interface WorkbenchExtensionReleaseObservation {
   readonly manifestBody: string | null;
   /** Whether `manifestBody` was cut at the observation's bounded read window. */
   readonly manifestTruncated: boolean;
+  /** Declared slot targets parsed from the manifest, sorted by slot id. */
+  readonly targets: readonly WorkbenchExtensionReleaseTargetObservation[];
+  /** Whether `targets` came from a readable manifest with a valid slot declaration. */
+  readonly targetsValid: boolean;
 }
 
 /** Everything the Workbench extension observes about extension state on a node. */
@@ -514,6 +539,8 @@ export interface WorkbenchExtensionObservationSummary {
   readonly events: number;
   readonly leases: number;
   readonly releaseRunning: boolean | null;
+  readonly releaseTargets: number;
+  readonly releaseDrift: number;
   readonly audits: number;
   readonly failedAudits: number;
 }
@@ -533,6 +560,18 @@ export function isWorkbenchExtensionApprovalState(value: string): value is Workb
   return (WORKBENCH_EXTENSION_APPROVAL_STATES as readonly string[]).includes(value);
 }
 
+/**
+ * Compare one declared release target with the version currently active on the
+ * node. A slot with no active version has not installed the target yet, a
+ * matching active version satisfies it, and any other active version drifts.
+ */
+export function extensionReleaseTargetState(
+  target: WorkbenchExtensionReleaseTargetObservation,
+): WorkbenchExtensionReleaseTargetState {
+  if (target.currentVersion === null) return 'not-installed';
+  return target.currentVersion === target.version ? 'satisfied' : 'out-of-sync';
+}
+
 /** Aggregate slot, approval, rollout, event, lease and release counts. */
 export function summarizeExtensionObservation(
   observation: WorkbenchExtensionObservation | null,
@@ -550,6 +589,8 @@ export function summarizeExtensionObservation(
       events: 0,
       leases: 0,
       releaseRunning: null,
+      releaseTargets: 0,
+      releaseDrift: 0,
       audits: 0,
       failedAudits: 0,
     };
@@ -574,6 +615,11 @@ export function summarizeExtensionObservation(
   for (const audit of observation.audits) {
     if (!audit.ok) failedAudits += 1;
   }
+  const releaseTargets = observation.releases === null ? [] : observation.releases.targets;
+  let releaseDrift = 0;
+  for (const target of releaseTargets) {
+    if (extensionReleaseTargetState(target) !== 'satisfied') releaseDrift += 1;
+  }
   return {
     available: true,
     nodeId: observation.nodeId,
@@ -586,6 +632,8 @@ export function summarizeExtensionObservation(
     events: observation.events.length,
     leases: observation.leases.length,
     releaseRunning: observation.releases === null ? null : observation.releases.running,
+    releaseTargets: releaseTargets.length,
+    releaseDrift,
     audits: observation.audits.length,
     failedAudits,
   };

@@ -10,7 +10,9 @@ import {
 import {
   EXTENSION_OBSERVATION_AUDIT_LIMIT,
   EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT,
+  EXTENSION_OBSERVATION_MANIFEST_PARSE_LIMIT,
   observeExtensionLifecycle,
+  readExtensionReleaseManifest,
 } from '../src/http/extension-observation.ts';
 import { EXTENSION_SLOT_IDS, type ExtensionUpgradeSurface } from '../src/http/extension-upgrades.ts';
 
@@ -426,6 +428,8 @@ test('observeExtensionLifecycle projects upgrade leases and release watcher stat
     ],
     manifestBody: null,
     manifestTruncated: false,
+    targets: [],
+    targetsValid: false,
   });
   const withoutReleases = observeExtensionLifecycle({
     lifecycle: null,
@@ -458,6 +462,15 @@ test('observeExtensionLifecycle projects the release manifest body within its bo
       ],
       manifestBody: small,
       manifestTruncated: false,
+      targets: [
+        {
+          slotId: 'ai',
+          version: '2.0.0',
+          entry: join(dir, 'ai/index.js'),
+          currentVersion: '2.0.0',
+        },
+      ],
+      targetsValid: true,
     });
 
     const large = 'x'.repeat(EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT + 17);
@@ -470,6 +483,78 @@ test('observeExtensionLifecycle projects the release manifest body within its bo
     assert.equal(largeObservation.releases?.manifestBody, large.slice(0, EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT));
     assert.equal(largeObservation.releases?.manifestBody?.length, EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT);
     assert.equal(largeObservation.releases?.manifestTruncated, true);
+    assert.deepEqual(largeObservation.releases?.targets, []);
+    assert.equal(largeObservation.releases?.targetsValid, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('observeExtensionLifecycle projects parsed release targets without a valid manifest', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-obs-targets-'));
+  try {
+    const manifest = join(dir, 'releases.json');
+    assert.ok(EXTENSION_OBSERVATION_MANIFEST_PARSE_LIMIT > EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT);
+    assert.deepEqual(readExtensionReleaseManifest(join(dir, 'missing.json')), {
+      manifestBody: null,
+      manifestTruncated: false,
+    });
+    const declared = JSON.stringify({
+      slots: {
+        monitor: { version: '3.0.0', entry: 'monitor/3.0.0/index.js' },
+        ai: { version: '2.1.0', entry: 'ai/2.1.0/index.js' },
+        billing: { version: '1.0.0', entry: '/srv/billing/index.js' },
+      },
+    });
+    // Padding pushes the body preview past its window while staying parseable.
+    const padded = `${declared}${' '.repeat(EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT)}`;
+    writeFileSync(manifest, padded, 'utf8');
+    const parsed = observeExtensionLifecycle({
+      lifecycle: null,
+      upgrades: fakeUpgrades('active', [], manifest),
+    });
+    assert.ok(parsed !== null);
+    assert.equal(parsed.releases?.manifestTruncated, true);
+    assert.deepEqual(readExtensionReleaseManifest(manifest), {
+      manifestBody: padded.slice(0, EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT),
+      manifestTruncated: true,
+    });
+    assert.equal(parsed.releases?.targetsValid, true);
+    assert.deepEqual(parsed.releases?.targets, [
+      { slotId: 'ai', version: '2.1.0', entry: join(dir, 'ai/2.1.0/index.js'), currentVersion: '2.0.0' },
+      { slotId: 'billing', version: '1.0.0', entry: '/srv/billing/index.js', currentVersion: null },
+      { slotId: 'monitor', version: '3.0.0', entry: join(dir, 'monitor/3.0.0/index.js'), currentVersion: null },
+    ]);
+
+    writeFileSync(manifest, JSON.stringify({ slots: {} }), 'utf8');
+    const empty = observeExtensionLifecycle({
+      lifecycle: null,
+      upgrades: fakeUpgrades('active', [], manifest),
+    });
+    assert.ok(empty !== null);
+    assert.equal(empty.releases?.targetsValid, true);
+    assert.deepEqual(empty.releases?.targets, []);
+
+    writeFileSync(manifest, '{"slots":', 'utf8');
+    const invalid = observeExtensionLifecycle({
+      lifecycle: null,
+      upgrades: fakeUpgrades('active', [], manifest),
+    });
+    assert.ok(invalid !== null);
+    assert.equal(invalid.releases?.targetsValid, false);
+    assert.deepEqual(invalid.releases?.targets, []);
+    assert.equal(invalid.releases?.manifestBody, '{"slots":');
+
+    const oversized = `${declared}${' '.repeat(EXTENSION_OBSERVATION_MANIFEST_PARSE_LIMIT)}`;
+    writeFileSync(manifest, oversized, 'utf8');
+    const tooLarge = observeExtensionLifecycle({
+      lifecycle: null,
+      upgrades: fakeUpgrades('active', [], manifest),
+    });
+    assert.ok(tooLarge !== null);
+    assert.equal(tooLarge.releases?.targetsValid, false);
+    assert.deepEqual(tooLarge.releases?.targets, []);
+    assert.equal(tooLarge.releases?.manifestBody?.length, EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

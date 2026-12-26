@@ -1930,6 +1930,28 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Workbench extension release targets and drift views (D-N6bt). `packages/node/src/http/extension-observation.ts`
+adds `EXTENSION_OBSERVATION_MANIFEST_PARSE_LIMIT` (65536), the `ExtensionReleaseTargets`
+shape and `parseExtensionReleaseTargets(text, path, currentVersion)`, which reuses
+`parseExtensionReleaseManifest` from `@agentix-e/db-node/extension` so the observation
+agrees with the release watcher's own parser. `projectReleases` reads the manifest once
+and projects `targets` sorted by slot id (`slotId`, declared `version`, resolved
+absolute `entry`, and `currentVersion` from the slot's active lease, `null` when no
+slot is active or the declaration names a slot outside the closed slot set) together
+with `targetsValid` (`false` when the text is unreadable, over the parse limit or
+rejected by the parser). A manifest between the 4096-character body preview window and
+the parse limit keeps its truncated preview and still yields targets. The Workbench
+observation adds `WorkbenchExtensionReleaseTargetObservation`,
+`WORKBENCH_EXTENSION_RELEASE_TARGET_STATES` (`satisfied`, `out-of-sync`,
+`not-installed`), `extensionReleaseTargetState` and `releaseTargets`/`releaseDrift`
+summary fields, and the reference page renders a Release targets table (`Slot`,
+`Target`, `Current`, `State`, `Entry`) with `in sync`, `pending` and `not installed`
+states, `No release targets.` when unconfigured or empty and
+`Release manifest is not a valid slot declaration.` for invalid manifests. Tests:
+`extension-observation.test.ts` grows to 5 tests, `extension-observability.test.ts` to
+23 and the existing Chromium/axe test covers the three states and the invalid state on
+a real server.
+
 Workbench extension stream heartbeat, replay buffer and Last-Event-ID delta
 replay (D-N6bs). `packages/extensions/workbench/src/observability.ts` adds
 `DEFAULT_EXTENSION_STREAM_HEARTBEAT_MS` (15000), minimum 50 and maximum 60000,

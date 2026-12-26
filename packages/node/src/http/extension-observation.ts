@@ -19,9 +19,14 @@ import type {
   WorkbenchExtensionLeaseObservation,
   WorkbenchExtensionObservation,
   WorkbenchExtensionReleaseObservation,
+  WorkbenchExtensionReleaseTargetObservation,
   WorkbenchExtensionRolloutObservation,
   WorkbenchExtensionSlotObservation,
 } from '@agentix-e/novadb-extension-workbench';
+import {
+  parseExtensionReleaseManifest,
+  type ExtensionReleaseManifest,
+} from '@agentix-e/db-node/extension';
 import type { ExtensionLifecycleEvent, ExtensionLifecycleSnapshot } from '@agentix-e/db-node/extension';
 import {
   MAX_EXTENSION_LIFECYCLE_EVENT_LIMIT,
@@ -52,6 +57,40 @@ export const EXTENSION_OBSERVATION_AUDIT_LIMIT = 20;
 export const EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT = 4096;
 
 /**
+ * Longest release manifest text, in characters, parsed into structured slot
+ * targets. A manifest over this window still projects its bounded body preview
+ * but reports targets as unavailable so one declaration cannot inflate frames.
+ */
+export const EXTENSION_OBSERVATION_MANIFEST_PARSE_LIMIT = 65536;
+
+/**
+ * Read the release manifest text. Returns `null` when the file cannot be read
+ * so the observation reports an absent body instead of failing the projection.
+ */
+function readReleaseManifestText(path: string): string | null {
+  try {
+    return readFileSync(path, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+/** Bound already-read manifest text to the observation's preview window. */
+function boundReleaseManifestBody(text: string | null): {
+  readonly manifestBody: string | null;
+  readonly manifestTruncated: boolean;
+} {
+  if (text === null) return { manifestBody: null, manifestTruncated: false };
+  if (text.length > EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT) {
+    return {
+      manifestBody: text.slice(0, EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT),
+      manifestTruncated: true,
+    };
+  }
+  return { manifestBody: text, manifestTruncated: false };
+}
+
+/**
  * Read the release manifest text bounded to the observation window. Returns a
  * null body when the file cannot be read so the panel reports an absent body
  * instead of failing the observation.
@@ -60,19 +99,48 @@ export function readExtensionReleaseManifest(path: string): {
   readonly manifestBody: string | null;
   readonly manifestTruncated: boolean;
 } {
-  let text: string;
+  return boundReleaseManifestBody(readReleaseManifestText(path));
+}
+
+/** Structured release targets parsed from one manifest, or refusals. */
+export interface ExtensionReleaseTargets {
+  readonly targets: readonly WorkbenchExtensionReleaseTargetObservation[];
+  readonly valid: boolean;
+}
+
+/**
+ * Parse release manifest text into declared slot targets sorted by slot id,
+ * pairing each target with the slot's currently active version. Text that is
+ * absent, above the parse limit or rejected by the same parser the release
+ * watcher uses answers `valid: false` with no targets, so the observation
+ * reports an unparsed manifest rather than guessing at its shape.
+ */
+export function parseExtensionReleaseTargets(
+  text: string | null,
+  path: string,
+  currentVersion: (slotId: string) => string | null,
+): ExtensionReleaseTargets {
+  if (text === null || text.length > EXTENSION_OBSERVATION_MANIFEST_PARSE_LIMIT) {
+    return { targets: [], valid: false };
+  }
+  let manifest: ExtensionReleaseManifest;
   try {
-    text = readFileSync(path, 'utf8');
+    manifest = parseExtensionReleaseManifest(text, path);
   } catch {
-    return { manifestBody: null, manifestTruncated: false };
+    return { targets: [], valid: false };
   }
-  if (text.length > EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT) {
-    return {
-      manifestBody: text.slice(0, EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT),
-      manifestTruncated: true,
-    };
-  }
-  return { manifestBody: text, manifestTruncated: false };
+  const targets = Object.keys(manifest.slots)
+    .sort()
+    .map((slotId) => {
+      const release = manifest.slots[slotId]!;
+      return {
+        slotId,
+        version: release.version,
+        entry: release.entry,
+        currentVersion: currentVersion(slotId),
+      };
+    });
+  return { targets, valid: true };
 }
 
 /** The node extension surfaces an observation reads from. */
@@ -172,9 +240,13 @@ function projectLease(view: ExtensionLeaseView): WorkbenchExtensionLeaseObservat
   };
 }
 
-function projectReleases(view: ExtensionReleaseStatus | null): WorkbenchExtensionReleaseObservation | null {
-  if (view === null) return null;
-  const body = readExtensionReleaseManifest(view.manifest);
+function projectReleases(
+  view: ExtensionReleaseStatus,
+  text: string | null,
+  currentVersion: (slotId: string) => string | null,
+): WorkbenchExtensionReleaseObservation {
+  const body = boundReleaseManifestBody(text);
+  const targets = parseExtensionReleaseTargets(text, view.manifest, currentVersion);
   return {
     manifest: view.manifest,
     running: view.running,
@@ -186,6 +258,8 @@ function projectReleases(view: ExtensionReleaseStatus | null): WorkbenchExtensio
     })),
     manifestBody: body.manifestBody,
     manifestTruncated: body.manifestTruncated,
+    targets: targets.targets,
+    targetsValid: targets.valid,
   };
 }
 
@@ -242,6 +316,15 @@ export function observeExtensionLifecycle(
     }
     audits.sort((left, right) => left.seq - right.seq);
   }
+  let releases: WorkbenchExtensionReleaseObservation | null = null;
+  if (upgrades !== null) {
+    const view = upgrades.releases();
+    if (view !== null) {
+      releases = projectReleases(view, readReleaseManifestText(view.manifest), (slotId) =>
+        EXTENSION_SLOT_IDS.includes(slotId) ? upgrades.lease(slotId).active : null,
+      );
+    }
+  }
   return {
     nodeId,
     slots,
@@ -249,7 +332,7 @@ export function observeExtensionLifecycle(
     events,
     approvals,
     leases,
-    releases: upgrades === null ? null : projectReleases(upgrades.releases()),
+    releases,
     audits,
   };
 }

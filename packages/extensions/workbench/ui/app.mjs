@@ -22,6 +22,7 @@ const extensionsAuditsBodyEl = document.querySelector('#extensions-audits-body')
 const extensionsReleaseEl = document.querySelector('#extensions-release');
 const extensionsReleaseEventsEl = document.querySelector('#extensions-release-events');
 const extensionsReleaseManifestEl = document.querySelector('#extensions-release-manifest');
+const extensionsReleaseTargetsBodyEl = document.querySelector('#extensions-release-targets-body');
 const extensionsEventsEl = document.querySelector('#extensions-events');
 const extensionsApprovalsEl = document.querySelector('#extensions-approvals');
 const extensionsActionFormEl = document.querySelector('#extensions-action-form');
@@ -953,8 +954,42 @@ function renderReleaseManifestBody(release) {
     : release.manifestBody;
 }
 
+function releaseTargetState(target) {
+  if (target.currentVersion === null) return 'not installed';
+  return target.currentVersion === target.version ? 'in sync' : 'pending';
+}
+
+function renderReleaseTargets(release) {
+  if (release === null || release === undefined) {
+    renderExtensionTable(extensionsReleaseTargetsBodyEl, [], 'No release targets.', 5);
+    return;
+  }
+  if (release.targetsValid !== true) {
+    renderExtensionTable(
+      extensionsReleaseTargetsBodyEl,
+      [],
+      'Release manifest is not a valid slot declaration.',
+      5,
+    );
+    return;
+  }
+  renderExtensionTable(
+    extensionsReleaseTargetsBodyEl,
+    (release.targets ?? []).map((target) => [
+      target.slotId,
+      target.version,
+      target.currentVersion ?? '-',
+      releaseTargetState(target),
+      target.entry,
+    ]),
+    'No release targets.',
+    5,
+  );
+}
+
 function renderReleaseWatcher(release) {
   renderReleaseManifestBody(release);
+  renderReleaseTargets(release);
   if (release === null || release === undefined) {
     extensionsReleaseEl.textContent = 'No release manifest configured.';
     const item = document.createElement('li');

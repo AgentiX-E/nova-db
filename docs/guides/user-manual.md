@@ -2583,7 +2583,7 @@ collections instead of failing.
 
 | Route | Behavior |
 |---|---|
-| `GET /workbench/extensions` | Closed query key `limit` in `[1, 200]` (default 50). Returns `{available, summary, slots, rollouts, events, approvals, leases, releases, audits}`: `summary` carries `available`, `nodeId`, `slots` (`total`, `busy`, `stateCounts`), `approvals`, `pendingApprovals`, `expiredApprovals`, `rollouts`, `readyRollouts`, `events`, `leases`, `releaseRunning`, `audits` and `failedAudits`; `slots` lists all seven closed slot ids with `{slotId, state, version, activeVersion, standbyVersion, installedVersions, busy, resources}` (untouched slots are `absent`); `events` and `approvals` are the newest `limit` records oldest first (each approval also carries `requestedBy`, `requiredApprovals` and `signatures`); `leases` lists the seven upgrade leases; `releases` is the release-watcher state or `null`, carrying `manifest`, `running`, `events`, `manifestBody` (manifest text bounded to 4096 characters, or `null` when unreadable) and `manifestTruncated` (`boolean`) |
+| `GET /workbench/extensions` | Closed query key `limit` in `[1, 200]` (default 50). Returns `{available, summary, slots, rollouts, events, approvals, leases, releases, audits}`: `summary` carries `available`, `nodeId`, `slots` (`total`, `busy`, `stateCounts`), `approvals`, `pendingApprovals`, `expiredApprovals`, `rollouts`, `readyRollouts`, `events`, `leases`, `releaseRunning`, `releaseTargets`, `releaseDrift`, `audits` and `failedAudits`; `slots` lists all seven closed slot ids with `{slotId, state, version, activeVersion, standbyVersion, installedVersions, busy, resources}` (untouched slots are `absent`); `events` and `approvals` are the newest `limit` records oldest first (each approval also carries `requestedBy`, `requiredApprovals` and `signatures`); `leases` lists the seven upgrade leases; `releases` is the release-watcher state or `null`, carrying `manifest`, `running`, `events`, `manifestBody` (manifest text bounded to 4096 characters, or `null` when unreadable), `manifestTruncated` (`boolean`), `targets` (declared slot targets sorted by slot id with `slotId`, `version`, resolved `entry` and active `currentVersion` or `null`) and `targetsValid` (`boolean`) |
 | `GET /workbench/extensions/slots/{slotId}` | Closed query key `limit`. Returns `{available, slot, events, approvals, lease, rollout, audits}` for one slot, narrowing events, approvals and audits to that slot and reporting its last recorded rollout; an unknown slot id answers `404 E_NOT_FOUND` with `context.slotId` |
 | `GET /workbench/extensions/approvals` | Closed query keys `state` (`pending`, `approved`, `rejected`, `failed`, `expired`) and `limit`. Returns `{available, approvals}` newest `limit` matching records oldest first; an unknown `state` answers `422 E_VIEW_BAD_INPUT` |
 | `GET /workbench/extensions/events` | Closed query key `limit`. Returns `{available, events}` newest `limit` lifecycle events oldest first |
@@ -2623,6 +2623,23 @@ on a server (D-N6bm), pending approvals expire after `ttlMs` and are no longer
 decidable, the request principal decides through the same governance policy as the
 control routes (D-N6bn), and the stream still polls the in-process observation source
 without a push bus or `Last-Event-ID` resume.
+
+Workbench extension release targets and drift views (D-N6bt) surface the parsed
+declarative manifest in the panel. `GET /workbench/extensions` keeps its shape,
+and a configured `releases` object now carries `targets` (sorted by slot id:
+`{slotId, version, entry, currentVersion}`, where `entry` is resolved against
+the manifest directory and `currentVersion` is the active lease version or
+`null`) and `targetsValid` (`true` only when the manifest was readable, within
+the 65536-character parse limit and accepted by the release watcher's parser;
+`false` for unreadable, oversized or invalid manifests, with `targets: []`).
+The observation summary adds `releaseTargets` and `releaseDrift` (declared
+targets that are not `satisfied`). The reference page renders a Release targets
+table under the Release watcher (`Slot`, `Target`, `Current`, `State`, `Entry`)
+with states `in sync` (`currentVersion == version`), `pending` (an active
+version differs) and `not installed` (`currentVersion` is `null`); it prints
+`No release targets.` when no manifest is configured or none are declared and
+`Release manifest is not a valid slot declaration.` when `targetsValid` is
+`false`.
 
 Workbench extension stream heartbeat, replay buffer and Last-Event-ID delta replay (D-N6bs) harden the same stream. `GET /workbench/extensions/stream` accepts one more closed query key, `heartbeatMs` in `[50, 60000]` (default 15000); unknown keys still answer `400 E_VALIDATION_FAILED` and out-of-range values `422 E_VIEW_BAD_INPUT`. The response carries `x-accel-buffering: no` and, while no frame has been written for `heartbeatMs`, writes `: heartbeat` SSE comment frames that change neither the digest nor the `maxEvents` count and stop when the stream closes or the client disconnects. Each gateway keeps a bounded in-process replay log of sampled observations (16 by default, 64 maximum). When `delta=true` and `Last-Event-ID` names a digest still in that log, the stream first replays the retained changes as chained `delta` frames (each `from` equals the digest the client last rendered, skipping changes that fall outside the visible `limit` slices, counting toward `maxEvents`) before continuing live; an unknown or evicted digest, or `delta=false`, still receives a full `snapshot`. A hidden change outside the visible slices no longer advances the emitted delta baseline, so the next visible delta remains applicable to the digest the client holds instead of forcing a reload.
 

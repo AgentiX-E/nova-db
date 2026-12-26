@@ -27,12 +27,14 @@ import {
   EXTENSION_OBSERVATION_FIELDS,
   WORKBENCH_EXTENSION_APPROVAL_STATES,
   WORKBENCH_EXTENSION_LIFECYCLE_ACTIONS,
+  WORKBENCH_EXTENSION_RELEASE_TARGET_STATES,
   canonicalExtensionObservation,
   createWorkbenchGateway,
   extensionObservationDelta,
   extensionObservationDigest,
   extensionObservationOverview,
   extensionObservationStreamSnapshot,
+  extensionReleaseTargetState,
   extensionSlotDetail,
   isExtensionObservationEventId,
   isWorkbenchExtensionApprovalState,
@@ -228,6 +230,11 @@ function sampleObservation(): WorkbenchExtensionObservation {
       events: [{ type: 'applied', timestamp: 20, slotId: 'ai', version: '2.0.0' }],
       manifestBody: '{"slots":{}}',
       manifestTruncated: false,
+      targets: [
+        { slotId: 'ai', version: '2.0.0', entry: '/etc/nova/ai/2.0.0/index.js', currentVersion: '2.0.0' },
+        { slotId: 'monitor', version: '1.0.0', entry: '/etc/nova/monitor/1.0.0/index.js', currentVersion: null },
+      ],
+      targetsValid: true,
     },
     audits: [
       {
@@ -283,6 +290,18 @@ test('extension observation constants and approval state guard stay closed', () 
   assert.equal(isWorkbenchExtensionApprovalState(''), false);
 });
 
+test('extension release targets compare declared and active versions', () => {
+  assert.deepEqual([...WORKBENCH_EXTENSION_RELEASE_TARGET_STATES], [
+    'satisfied',
+    'out-of-sync',
+    'not-installed',
+  ]);
+  const base = { slotId: 'ai', version: '2.0.0', entry: '/etc/nova/ai/2.0.0/index.js' };
+  assert.equal(extensionReleaseTargetState({ ...base, currentVersion: '2.0.0' }), 'satisfied');
+  assert.equal(extensionReleaseTargetState({ ...base, currentVersion: '1.9.0' }), 'out-of-sync');
+  assert.equal(extensionReleaseTargetState({ ...base, currentVersion: null }), 'not-installed');
+});
+
 test('extension observation summary counts slots, approvals, rollouts, leases and release watcher', () => {
   const empty = summarizeExtensionObservation(null);
   assert.deepEqual(empty, {
@@ -297,6 +316,8 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
     events: 0,
     leases: 0,
     releaseRunning: null,
+    releaseTargets: 0,
+    releaseDrift: 0,
     audits: 0,
     failedAudits: 0,
   });
@@ -313,6 +334,8 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
     events: 3,
     leases: 1,
     releaseRunning: true,
+    releaseTargets: 2,
+    releaseDrift: 1,
     audits: 3,
     failedAudits: 1,
   });
@@ -320,13 +343,23 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
   const quiet: WorkbenchExtensionObservation = { ...withoutRelease, releases: null };
   const quietSummary = summarizeExtensionObservation(quiet);
   assert.equal(quietSummary.releaseRunning, null);
+  assert.equal(quietSummary.releaseTargets, 0);
+  assert.equal(quietSummary.releaseDrift, 0);
   assert.equal(quietSummary.available, true);
   const idle: WorkbenchExtensionObservation = {
     ...withoutRelease,
     slots: [],
     rollouts: [],
     approvals: [],
-    releases: { manifest: '/etc/nova/release.json', running: false, events: [], manifestBody: null, manifestTruncated: false },
+    releases: {
+      manifest: '/etc/nova/release.json',
+      running: false,
+      events: [],
+      manifestBody: null,
+      manifestTruncated: false,
+      targets: [],
+      targetsValid: false,
+    },
   };
   const idleSummary = summarizeExtensionObservation(idle);
   assert.equal(idleSummary.slots.total, 0);
@@ -334,6 +367,8 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
   assert.equal(idleSummary.expiredApprovals, 0);
   assert.equal(idleSummary.readyRollouts, 0);
   assert.equal(idleSummary.releaseRunning, false);
+  assert.equal(idleSummary.releaseTargets, 0);
+  assert.equal(idleSummary.releaseDrift, 0);
   assert.equal(idleSummary.audits, 3);
   assert.equal(idleSummary.failedAudits, 1);
   const noAudits: WorkbenchExtensionObservation = { ...withoutRelease, audits: [] };
@@ -697,6 +732,11 @@ test('Workbench extension observation routes serve overview, slot detail, approv
       events: [{ type: 'applied', timestamp: 20, slotId: 'ai', version: '2.0.0' }],
       manifestBody: '{"slots":{}}',
       manifestTruncated: false,
+      targets: [
+        { slotId: 'ai', version: '2.0.0', entry: '/etc/nova/ai/2.0.0/index.js', currentVersion: '2.0.0' },
+        { slotId: 'monitor', version: '1.0.0', entry: '/etc/nova/monitor/1.0.0/index.js', currentVersion: null },
+      ],
+      targetsValid: true,
     });
     assert.deepEqual(
       (overview['audits'] as { seq: number }[]).map((audit) => audit.seq),

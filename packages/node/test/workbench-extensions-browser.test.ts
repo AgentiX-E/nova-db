@@ -730,11 +730,14 @@ test('workbench extension panel renders an activity timeline and release manifes
   const manifestDir = mkdtempSync(join(tmpdir(), 'novadb-wb-ext-manifest-'));
   const manifest = join(manifestDir, 'releases.json');
   const manifestText = JSON.stringify({
-    slots: { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } },
+    slots: {
+      ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' },
+      mqs: { version: '1.0.0', entry: 'mqs/1.0.0/index.js' },
+    },
   });
   writeFileSync(manifest, manifestText, 'utf8');
   const upgrades: ExtensionUpgradePorts = {
-    configuredVersion: () => undefined,
+    configuredVersion: (slotId) => (slotId === 'ai' ? '1.9.0' : undefined),
     load: async () => {},
   };
   const ts = await startServer({ extensionUpgrades: upgrades, extensionReleases: { manifest } });
@@ -766,6 +769,55 @@ test('workbench extension panel renders an activity timeline and release manifes
     assert.ok((await page.locator('#extensions-activity text.activity-lane-label').allTextContents()).includes('node'));
     const cx = Number(await page.locator('#extensions-activity circle.activity-release').first().getAttribute('cx'));
     assert.ok(Number.isFinite(cx) && cx >= 96 && cx <= 624, `timeline cx: ${cx}`);
+    assert.equal(await page.locator('#extensions-release-targets tbody tr').count(), 2);
+    assert.deepEqual(
+      await page.locator('#extensions-release-targets tbody tr').nth(0).locator('td').allTextContents(),
+      ['ai', '2.0.0', '2.0.0', 'in sync', join(manifestDir, 'ai/2.0.0/index.js')],
+    );
+    assert.deepEqual(
+      await page.locator('#extensions-release-targets tbody tr').nth(1).locator('td').allTextContents(),
+      ['mqs', '1.0.0', '-', 'not installed', join(manifestDir, 'mqs/1.0.0/index.js')],
+    );
+
+    writeFileSync(
+      manifest,
+      JSON.stringify({
+        slots: {
+          ai: { version: '2.1.0', entry: 'ai/2.1.0/index.js' },
+          mqs: { version: '1.0.0', entry: 'mqs/1.0.0/index.js' },
+        },
+      }),
+      'utf8',
+    );
+    await page.click('#extensions-refresh');
+    await page.waitForFunction(() => {
+      const body = (
+        globalThis as unknown as {
+          document: { querySelector(selector: string): { textContent: string | null } | null };
+        }
+      ).document.querySelector('#extensions-release-targets-body');
+      return body?.textContent?.includes('pending') ?? false;
+    });
+    assert.equal(await page.locator('#extensions-release-targets tbody tr').count(), 2);
+    assert.deepEqual(
+      await page.locator('#extensions-release-targets tbody tr').nth(0).locator('td').allTextContents(),
+      ['ai', '2.1.0', '2.0.0', 'pending', join(manifestDir, 'ai/2.1.0/index.js')],
+    );
+
+    writeFileSync(manifest, '{"slots":', 'utf8');
+    await page.click('#extensions-refresh');
+    await page.waitForFunction(() => {
+      const body = (
+        globalThis as unknown as {
+          document: { querySelector(selector: string): { textContent: string | null } | null };
+        }
+      ).document.querySelector('#extensions-release-targets-body');
+      return body?.textContent?.includes('not a valid slot declaration') ?? false;
+    });
+    assert.equal(
+      await page.locator('#extensions-release-targets tbody tr td').textContent(),
+      'Release manifest is not a valid slot declaration.',
+    );
 
     const oversized = 'y'.repeat(EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT + 23);
     writeFileSync(manifest, oversized, 'utf8');

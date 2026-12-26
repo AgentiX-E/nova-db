@@ -6626,6 +6626,58 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6bt corrections (Workbench extension release target projection and drift views)
+
+- **Gap.** The release watcher parsed a declarative manifest into per-slot targets,
+  but the Workbench observation only exposed the raw manifest text, so an operator
+  could not see the declared target version per slot, compare it with the active
+  version or tell an invalid declaration from an empty one without reading JSON by
+  eye.
+- **Implementation.** `packages/node/src/http/extension-observation.ts` adds
+  `EXTENSION_OBSERVATION_MANIFEST_PARSE_LIMIT` (65536), the `ExtensionReleaseTargets`
+  shape and `parseExtensionReleaseTargets(text, path, currentVersion)`, which parses
+  through the upstream `parseExtensionReleaseManifest` (same reader as the watcher)
+  and returns sorted targets or `valid: false` with no targets for absent, oversized
+  or rejected text. Manifest text is read once; `boundReleaseManifestBody` bounds the
+  preview and `projectReleases` projects `targets` plus `targetsValid`.
+  `currentVersion` resolves through the slot lease only for members of the closed
+  `EXTENSION_SLOT_IDS` set and answers `null` otherwise, so a declaration naming an
+  unknown slot cannot throw during observation. `observability.ts` adds
+  `WorkbenchExtensionReleaseTargetObservation`,
+  `WORKBENCH_EXTENSION_RELEASE_TARGET_STATES`, `extensionReleaseTargetState` and the
+  `releaseTargets`/`releaseDrift` summary counts. The reference panel adds a Release
+  targets table with per-slot state labels and explicit unconfigured, empty and
+  invalid declarations.
+- **Semantics and boundaries.** `targetsValid` is `true` only for readable text
+  within the parse limit accepted by the upstream parser, including an empty `slots`
+  object; an unreadable manifest projects `manifestBody: null`, no targets and
+  `targetsValid: false`. Entry paths are the upstream parser's absolute resolution
+  against the manifest directory; NovaDB does not open or validate them. Drift counts
+  every declared target whose state is not `satisfied` (`out-of-sync` and
+  `not-installed`). Targets are derived from the file at each observation read, not
+  from the watcher's last applied pass, so a declaration that differs from the active
+  version appears as `pending` before any refresh. There is no per-target rollout
+  status, history, ordering or cross-node target view.
+- **Tests and evidence.** `extension-observation.test.ts` (5 tests) covers sorted
+  targets with an active lease and an unknown declared slot, empty declarations,
+  invalid JSON, padded valid manifests beyond the 4096-character body preview window,
+  oversized parse refusal and direct manifest reads;
+  `extension-observability.test.ts` (23 tests, no mocks) covers the target state
+  helper, drift counts in the summary and target fields through overview and stream
+  payloads; `workbench-extensions-browser.test.ts` (3 real Chromium/axe tests) drives
+  a real manifest through `in sync`, `pending`, `not installed` and invalid states in
+  the Release targets table. `npm run verify` exits 0 with 1282 tests (1281 pass, one
+  `psql` skip, zero fail), 156/156 files at or above 95 percent in every dimension
+  (128 at 100 percent; `extension-observation.ts` and `observability.ts` both
+  100/100/100/100), lint clean across 358 modules and layout gate 11 packages with
+  zero deviations; `npm run verify:sparql` readback is unchanged.
+- **Honest remaining.** Targets are a single-node read-time projection (no watcher
+  checkpoint or per-target apply state, no cross-node target view, no tenant
+  dimension), interactive timeline zoom, lease gantt durations, audit cursor
+  pagination, a push bus and cross-replica replay remain open, along with the
+  remaining P1/P2 items, OWL/RIF, federation invalidation background subscriptions,
+  Workbench/AI endpoint ablations and the npm release.
+
 ## D-N6bs corrections (Workbench extension stream heartbeat, replay buffer and Last-Event-ID delta replay)
 
 - **Gap.** The extension observation stream had no traffic while the node was
