@@ -19,6 +19,7 @@ import {
   MIN_EXTENSION_STREAM_TIMEOUT_MS,
   NovaError,
   WORKBENCH_EXTENSION_APPROVAL_STATES,
+  WORKBENCH_EXTENSION_LIFECYCLE_ACTIONS,
   canonicalExtensionObservation,
   createWorkbenchGateway,
   extensionObservationDigest,
@@ -31,6 +32,7 @@ import {
   sliceExtensionEvents,
   summarizeExtensionObservation,
   type WorkbenchExtensionApprovalControl,
+  type WorkbenchExtensionLifecycleControl,
   type WorkbenchExtensionObservation,
   type WorkbenchExtensionStreamSnapshot,
   type WorkbenchGatewayHost,
@@ -378,6 +380,7 @@ interface CapturedRoute {
 function captureRoutes(
   extensionObservation?: () => WorkbenchExtensionObservation | null,
   extensionControl?: WorkbenchExtensionApprovalControl,
+  extensionLifecycleControl?: WorkbenchExtensionLifecycleControl,
 ): {
   gateway: ReturnType<typeof createWorkbenchGateway>;
   routes: CapturedRoute[];
@@ -390,6 +393,7 @@ function captureRoutes(
     dataDir,
     ...(extensionObservation === undefined ? {} : { extensionObservation }),
     ...(extensionControl === undefined ? {} : { extensionControl }),
+    ...(extensionLifecycleControl === undefined ? {} : { extensionLifecycleControl }),
   });
   const routes: CapturedRoute[] = [];
   const host: WorkbenchGatewayHost = {
@@ -1026,6 +1030,120 @@ test('Workbench approval routes report unavailable control and propagate control
           reject.handler({ approvalId: 'missing' }, postContext('/workbench/extensions/approvals/missing/reject', {})),
         ),
       (error: unknown) => error instanceof NovaError && error.code === 'E_NOT_FOUND',
+    );
+  } finally {
+    failing.cleanup();
+  }
+});
+
+test('Workbench extension lifecycle routes run injected actions and enforce availability', async () => {
+  const calls: { slotId: string; action: string; body: unknown; actor: string | undefined }[] = [];
+  const lifecycleControl: WorkbenchExtensionLifecycleControl = {
+    act(slotId, action, body, actor) {
+      calls.push({ slotId, action, body, actor });
+      return action === 'unload'
+        ? { status: 'pending', results: { approval: { id: 'appr-7', state: 'pending' } } }
+        : { status: 'completed', results: { snapshot: { state: 'installed' } } };
+    },
+  };
+  const captured = captureRoutes(() => sampleObservation(), undefined, lifecycleControl);
+  try {
+    assert.deepEqual([...WORKBENCH_EXTENSION_LIFECYCLE_ACTIONS], [
+      'install',
+      'load',
+      'start',
+      'stop',
+      'unload',
+      'restart',
+      'uninstall',
+      'rolling-update',
+    ]);
+    for (const action of WORKBENCH_EXTENSION_LIFECYCLE_ACTIONS) {
+      findRoute(captured.routes, 'POST', `/workbench/extensions/slots/:slotId/${action}`);
+      assert.equal(
+        captured.gateway.dataPlaneOperation('POST', `/workbench/extensions/slots/ai/${action}`),
+        'novadb.table:write',
+      );
+    }
+    const install = findRoute(captured.routes, 'POST', '/workbench/extensions/slots/:slotId/install');
+    const unload = findRoute(captured.routes, 'POST', '/workbench/extensions/slots/:slotId/unload');
+
+    const pending = await unload.handler(
+      { slotId: 'ai' },
+      postContext('/workbench/extensions/slots/ai/unload', { version: '1.0.0' }),
+    );
+    assert.equal(pending.status, 202);
+    assert.equal(pending.applied, 11);
+    assert.deepEqual(pending.results, { approval: { id: 'appr-7', state: 'pending' } });
+    const completed = await install.handler(
+      { slotId: 'ai' },
+      postContext('/workbench/extensions/slots/ai/install', { version: '1.0.0' }),
+    );
+    assert.equal(completed.status, 200);
+    assert.equal(completed.applied, 11);
+    assert.deepEqual(completed.results, { snapshot: { state: 'installed' } });
+    assert.deepEqual(calls, [
+      { slotId: 'ai', action: 'unload', body: { version: '1.0.0' }, actor: 'tester' },
+      { slotId: 'ai', action: 'install', body: { version: '1.0.0' }, actor: 'tester' },
+    ]);
+
+    await assert.rejects(
+      () =>
+        Promise.resolve(
+          unload.handler(
+            { slotId: 'ai' },
+            postContext('/workbench/extensions/slots/ai/unload?force=true', { version: '1.0.0' }),
+          ),
+        ),
+      (error: unknown) => {
+        if (!(error instanceof NovaError) || error.code !== 'E_VALIDATION_FAILED') return false;
+        return (error.detail ?? '').includes('query parameter force is not supported here');
+      },
+    );
+    assert.equal(
+      captured.gateway.dataPlaneOperation('POST', '/workbench/extensions/slots/ai/bogus'),
+      'novadb.view:read',
+    );
+    assert.equal(
+      captured.gateway.dataPlaneOperation('GET', '/workbench/extensions/slots/ai/install'),
+      'novadb.view:read',
+    );
+  } finally {
+    captured.cleanup();
+  }
+
+  const unavailable = captureRoutes(() => sampleObservation());
+  try {
+    const start = findRoute(unavailable.routes, 'POST', '/workbench/extensions/slots/:slotId/start');
+    await assert.rejects(
+      () =>
+        Promise.resolve(
+          start.handler({ slotId: 'ai' }, postContext('/workbench/extensions/slots/ai/start', { version: '1.0.0' })),
+        ),
+      (error: unknown) => {
+        if (!(error instanceof NovaError)) return false;
+        assert.equal(error.code, 'E_EXTENSION_LIFECYCLE_UNAVAILABLE');
+        assert.equal(error.status, 503);
+        return true;
+      },
+    );
+  } finally {
+    unavailable.cleanup();
+  }
+
+  const failing = captureRoutes(() => sampleObservation(), undefined, {
+    act() {
+      return Promise.reject(new NovaError('E_EXTENSION_APPROVAL_DENIED', 'extension lifecycle action was denied'));
+    },
+  });
+  try {
+    const restart = findRoute(failing.routes, 'POST', '/workbench/extensions/slots/:slotId/restart');
+    await assert.rejects(
+      () =>
+        Promise.resolve(
+          restart.handler({ slotId: 'ai' }, postContext('/workbench/extensions/slots/ai/restart', {})),
+        ),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_EXTENSION_APPROVAL_DENIED',
     );
   } finally {
     failing.cleanup();

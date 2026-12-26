@@ -39,6 +39,43 @@
         <p id="extensions-status" role="status" aria-live="polite" data-state="idle">Extensions not loaded.</p>
         <div id="extensions-error" role="alert" hidden></div>
         <p id="extensions-summary" class="extensions-summary"></p>
+        <form id="extensions-action-form" class="extensions-action-form" aria-labelledby="extensions-action-heading" novalidate>
+          <h3 id="extensions-action-heading">Run lifecycle action</h3>
+          <div class="field">
+            <label for="extensions-action-slot">Slot</label>
+            <select id="extensions-action-slot" name="slot">
+              <option value="workbench">workbench</option>
+              <option value="ai">ai</option>
+              <option value="monitor">monitor</option>
+              <option value="aws">aws</option>
+              <option value="gcp">gcp</option>
+              <option value="mqs">mqs</option>
+              <option value="virtualization">virtualization</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="extensions-action-name">Action</label>
+            <select id="extensions-action-name" name="action">
+              <option value="install">install</option>
+              <option value="load">load</option>
+              <option value="start">start</option>
+              <option value="stop">stop</option>
+              <option value="unload">unload</option>
+              <option value="restart">restart</option>
+              <option value="uninstall">uninstall</option>
+              <option value="rolling-update">rolling-update</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="extensions-action-version">Version</label>
+            <input id="extensions-action-version" name="version" type="text" spellcheck="false" placeholder="1.0.0">
+          </div>
+          <div class="field">
+            <label for="extensions-action-nodes">Rollout nodes (comma-separated)</label>
+            <input id="extensions-action-nodes" name="nodes" type="text" spellcheck="false" placeholder="node">
+          </div>
+          <button id="extensions-action-submit" type="submit">Run action</button>
+        </form>
         <div class="table-wrap">
           <table id="extensions-slots" aria-label="Extension slots">
             <thead>

@@ -45,6 +45,9 @@ import { executeControlPlaneRoute, resolveControlPlaneRoute } from './control-pl
 import {
   createWorkbenchGateway,
   type WorkbenchAssetLoader,
+  type WorkbenchExtensionLifecycleAction,
+  type WorkbenchExtensionLifecycleControl,
+  type WorkbenchExtensionLifecycleControlResult,
   type WorkbenchHttpContext,
 } from '@agentix-e/novadb-extension-workbench';
 import {
@@ -742,6 +745,56 @@ export interface NovaServerOptions {
   readonly extensionLifecycle?: ExtensionLifecycleSettings;
 }
 
+type WorkbenchLifecycleRunner = (
+  lifecycle: ExtensionLifecycleSurface,
+  slotId: string,
+  body: unknown,
+  actor: string | undefined,
+) => Promise<ExtensionLifecycleOutcome<ExtensionLifecycleSnapshot>>;
+
+const WORKBENCH_LIFECYCLE_RUNNERS: Record<
+  Exclude<WorkbenchExtensionLifecycleAction, 'rolling-update'>,
+  WorkbenchLifecycleRunner
+> = {
+  install: (lifecycle, slotId, body, actor) => lifecycle.install(slotId, body, actor),
+  load: (lifecycle, slotId, body, actor) => lifecycle.load(slotId, body, actor),
+  start: (lifecycle, slotId, body, actor) => lifecycle.start(slotId, body, actor),
+  stop: (lifecycle, slotId, body, actor) => lifecycle.stop(slotId, body, actor),
+  unload: (lifecycle, slotId, body, actor) => lifecycle.unload(slotId, body, actor),
+  restart: (lifecycle, slotId, body, actor) => lifecycle.restart(slotId, body, actor),
+  uninstall: (lifecycle, slotId, body, actor) => lifecycle.uninstall(slotId, body, actor),
+};
+
+/**
+ * Bridge the Workbench action routes to the lifecycle surface so a Workbench
+ * action runs through the same validation, approval gate and error catalogue
+ * as the control API. Pending approvals answer `202` with the approval record;
+ * completed actions answer `200` with the snapshot or rollout.
+ */
+function createWorkbenchLifecycleControl(
+  lifecycle: ExtensionLifecycleSurface,
+): WorkbenchExtensionLifecycleControl {
+  return {
+    async act(
+      slotId: string,
+      action: WorkbenchExtensionLifecycleAction,
+      body: unknown,
+      actor?: string,
+    ): Promise<WorkbenchExtensionLifecycleControlResult> {
+      if (action === 'rolling-update') {
+        const outcome = await lifecycle.rollingUpdate(slotId, body, actor);
+        return outcome.status === 'pending'
+          ? { status: 'pending', results: { approval: outcome.approval } }
+          : { status: 'completed', results: { rollout: outcome.value } };
+      }
+      const outcome = await WORKBENCH_LIFECYCLE_RUNNERS[action](lifecycle, slotId, body, actor);
+      return outcome.status === 'pending'
+        ? { status: 'pending', results: { approval: outcome.approval } }
+        : { status: 'completed', results: { snapshot: outcome.value } };
+    },
+  };
+}
+
 /**
  * Create a NovaDB HTTP gateway over the single-node engine.
  * Every success is a five-key envelope; every failure is problem+json.
@@ -823,6 +876,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                     approval: extensionLifecycle.reject(approvalId, decision, actor),
                   }),
                 },
+                extensionLifecycleControl: createWorkbenchLifecycleControl(extensionLifecycle),
               }),
         })
       : null;

@@ -14,6 +14,11 @@ const extensionsErrorEl = document.querySelector('#extensions-error');
 const extensionsSummaryEl = document.querySelector('#extensions-summary');
 const extensionsSlotsBodyEl = document.querySelector('#extensions-slots-body');
 const extensionsApprovalsEl = document.querySelector('#extensions-approvals');
+const extensionsActionFormEl = document.querySelector('#extensions-action-form');
+const extensionsActionSlotEl = document.querySelector('#extensions-action-slot');
+const extensionsActionNameEl = document.querySelector('#extensions-action-name');
+const extensionsActionVersionEl = document.querySelector('#extensions-action-version');
+const extensionsActionNodesEl = document.querySelector('#extensions-action-nodes');
 const streamFormEl = document.querySelector('#stream-form');
 const streamViewIdEl = document.querySelector('#stream-view-id');
 const streamStatusEl = document.querySelector('#stream-status');
@@ -802,6 +807,52 @@ async function decideExtensionApproval(approvalId, decision) {
   }
 }
 
+function extensionActionBody(action, version, nodes) {
+  const body = {};
+  if (version.length > 0) body.version = version;
+  if (action === 'rolling-update') {
+    body.nodes = nodes
+      .split(',')
+      .map((node) => node.trim())
+      .filter((node) => node.length > 0);
+  }
+  return body;
+}
+
+async function runExtensionAction(event) {
+  event.preventDefault();
+  extensionsErrorEl.hidden = true;
+  extensionsErrorEl.textContent = '';
+  const tenant = tenantEl.value.trim() || 'default';
+  const slotId = extensionsActionSlotEl.value;
+  const action = extensionsActionNameEl.value;
+  const version = extensionsActionVersionEl.value.trim();
+  try {
+    const response = await fetch(
+      `/workbench/extensions/slots/${encodeURIComponent(slotId)}/${encodeURIComponent(action)}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-nova-tenant': tenant },
+        body: JSON.stringify(extensionActionBody(action, version, extensionsActionNodesEl.value)),
+      },
+    );
+    const payload = await response.json();
+    if (!response.ok) throw new Error(`${payload.code}: ${payload.detail ?? payload.title}`);
+    const approval = payload.results?.approval;
+    await loadExtensions();
+    extensionsStatusEl.dataset.state = 'ready';
+    extensionsStatusEl.textContent =
+      response.status === 202 && approval !== undefined
+        ? `Approval requested: ${approval.id}.`
+        : `Action ${action} on ${slotId} completed.`;
+  } catch (error) {
+    extensionsStatusEl.dataset.state = 'error';
+    extensionsStatusEl.textContent = 'Extensions action failed.';
+    extensionsErrorEl.hidden = false;
+    extensionsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
 let extensionLiveAbort = null;
 
 function setExtensionLive(active) {
@@ -912,6 +963,7 @@ compileStreamRenderEl.addEventListener('click', toggleOpenUiRender);
 layoutFormEl.addEventListener('submit', runLayout);
 viewFormEl.addEventListener('submit', runView);
 extensionsRefreshEl.addEventListener('click', loadExtensions);
+extensionsActionFormEl.addEventListener('submit', runExtensionAction);
 extensionsLiveEl.addEventListener('click', toggleExtensionLive);
 extensionsApprovalsEl.addEventListener('click', (event) => {
   const target = event.target;

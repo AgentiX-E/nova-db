@@ -6626,6 +6626,92 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6bo corrections (Workbench extension lifecycle action routes and panel form)
+
+- **Gap.** D-N6bl let the Workbench panel observe extensions and decide pending
+  approvals, but the panel could not originate an install, load, start, stop,
+  unload, restart, uninstall or rolling-update request at all, so an operator needed
+  a separate control HTTP route to start every workflow and the Workbench stayed a
+  read-and-approve surface rather than a complete operator console.
+- **Implementation.** `packages/extensions/workbench/src/extension-lifecycle.ts` is
+  new and exports the neutral `WORKBENCH_EXTENSION_LIFECYCLE_ACTIONS` closed tuple
+  (`install`, `load`, `start`, `stop`, `unload`, `restart`, `uninstall`,
+  `rolling-update`), `WorkbenchExtensionLifecycleAction`,
+  `WorkbenchExtensionLifecycleControlResult` (`{status: 'pending' | 'completed',
+  results}`) and `WorkbenchExtensionLifecycleControl`
+  (`act(slotId, action, body, actor?)`), re-exported from the package index.
+  `packages/extensions/workbench/src/gateway.ts` adds the optional
+  `WorkbenchGatewayOptions.extensionLifecycleControl` and registers one
+  `POST /workbench/extensions/slots/:slotId/{action}` route per action. Each route
+  enforces closed query keys, answers `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE` when no
+  control is injected, calls the port with the parsed slot id, action, request body
+  and `ctx.principal`, and replies `202` for `pending` or `200` for `completed` with
+  `{results, applied}`. `dataPlaneOperation` maps every action path to
+  `novadb.table:write` through `EXTENSION_LIFECYCLE_ACTION_PATH`, matching the
+  approval decision routes; unknown actions keep `novadb.view:read` and fall through
+  to `404`. `packages/node/src/http/server.ts` adds
+  `WORKBENCH_LIFECYCLE_RUNNERS` (seven lifecycle methods) and
+  `createWorkbenchLifecycleControl(lifecycle)`, which returns `{approval}` as
+  `results` for a pending outcome and `{snapshot}` (or `{rollout}` for
+  `rolling-update`) for a completed one, and wires it into `createWorkbenchGateway`
+  as `extensionLifecycleControl`. The reference page
+  (`packages/extensions/workbench/ui/index.html`, `app.mjs`, `style.css`) adds
+  `form#extensions-action-form` with `select#extensions-action-slot` (seven slot
+  ids), `select#extensions-action-name` (eight actions), `input#extensions-action-version`,
+  `input#extensions-action-nodes` and `button#extensions-action-submit`; `app.mjs`
+  builds `{version?}` plus `nodes` for `rolling-update`, posts to the selected route
+  with `x-nova-tenant`, reloads the panel, and prints `Approval requested: <id>.` on
+  `202`, `Action <action> on <slot> completed.` on `200` or `Extensions action
+  failed.` with the inline error on refusal.
+- **Semantics and boundaries.** The Workbench package still imports no node package:
+  the neutral port is the only contact surface. Version is sent only when non-empty
+  and rollout nodes only for `rolling-update` (comma-separated, trimmed, empty entries
+  dropped), so a lifecycle action whose body schema is `{}` such as `load` or
+  `start` receives exactly `{}` unless a version was typed. The node bridge forwards
+  the authenticated principal unchanged, so install/upgrade/rolling-update requests
+  enter the same approval gate, quorum, allowlist, self-approval guard, durable
+  ledger, slot state machine, upgrade leases and error catalogue as the control
+  routes; a pending request returns the approval record and creates no registry
+  request until it is approved. Every route refuses query parameters (`400
+  E_VALIDATION_FAILED`), an unknown action or wrong method never matches the action
+  set, and a missing lifecycle surface answers `503`.
+- **Tests and evidence.** `packages/extensions/workbench/test/extension-observability.test.ts`
+  grows from 14 to 15 tests: the new test asserts the closed action order, all eight
+  registered routes, `novadb.table:write` for every action path, `202` pending and
+  `200` completed replies with exact `{slotId, action, body, actor}` forwarding,
+  `400` on query keys, `novadb.view:read` for an unknown action, `503
+  E_EXTENSION_LIFECYCLE_UNAVAILABLE` without a control and verbatim propagation of a
+  `NovaError`. `packages/node/test/workbench-extensions-http.test.ts` grows from 5
+  to 6 real HTTP tests: the new test starts the real server, installs through the
+  Workbench route (pending `202`, `requestedBy: "root@platform"`, zero registry
+  downloads), approves through `POST /workbench/extensions/approvals/{id}/approve`
+  and observes the real download, then drives load, start, restart, stop, unload and
+  uninstall through the action routes and checks each slot state, repeats install and
+  start on the `mqs` slot, runs a pending `rolling-update` through `202` rejection
+  and approval to a completed `200` promoting `2.0.0`, checks a `load` with an
+  unexpected version, a query key, unknown slots and actions, and the `503` without a
+  lifecycle surface. `packages/node/test/workbench-extensions-browser.test.ts` (2
+  Chromium tests) exercises the form for a pending unload (`Approval requested:` and
+  pending list `ai unload 1.0.0`), approves, starts the slot to `active` and submits
+  an invalid empty-version load to see `Extensions action failed.` and the inline
+  `E_VALIDATION_FAILED` text with zero axe violations. `npm run verify` exits 0 with
+  1267 tests (1266 pass, one `psql` skip, zero fail), 156/156 files at or above 95
+  percent in every dimension (128 at 100 percent; `workbench/src/gateway.ts`,
+  `workbench/src/extension-lifecycle.ts` and `workbench/src/observability.ts`
+  100/100/100/100, `node/src/http/server.ts` 99.56/99.56/100/98.53), lint clean
+  across 358 modules and layout gate 11 packages with zero deviations;
+  `npm run verify:sparql` readback is unchanged (68/68, 41/41, 327/327 with four RIF,
+  42/42, 21/21, 94/94; `rdf 3/3`, `rdfs 36/36`, `d 1/1`, `owl-direct 18/18`,
+  `owl-rdf-based 8/8`).
+- **Honest remaining.** The form covers the eight lifecycle actions one at a time
+  with no dry-run preview, no diff of what a rolling update would change and no
+  dedicated status for a rejected action beyond the inline error; Workbench actions
+  remain single-node HTTP calls (no cross-node coordination or idempotency key),
+  lifecycle slot state stays process-local, approval decisions are still not pushed
+  back to other tabs, the stream still polls the in-process observation without a
+  push bus or `Last-Event-ID` resume, and upstream 3.3.0 lifecycle features, RIF,
+  D-O3 packages, real-endpoint ablations and the npm release remain open.
+
 ## D-N6bn corrections (approval governance with quorum, approver allowlist and self-approval guard)
 
 - **Gap.** D-N6bj and D-N6bm made approvals durable and expiring, but every approval

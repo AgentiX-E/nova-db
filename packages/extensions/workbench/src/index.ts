@@ -7,6 +7,7 @@ export * from './charts.ts';
 export * from './copy.ts';
 export * from './descriptor.ts';
 export * from './errors.ts';
+export * from './extension-lifecycle.ts';
 export * from './gateway.ts';
 export * from './layout.ts';
 export * from './link.ts';

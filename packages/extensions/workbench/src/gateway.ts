@@ -4,6 +4,11 @@ import type { TransportRequirements, WorkbenchConfig } from '@agentix-e/novadb-s
 import { NovaError } from './errors.ts';
 import { UI_ASSET_PATHS, UI_SECURITY_HEADERS, loadUiAsset } from './assets.ts';
 import { formatSseFrame } from './agui.ts';
+import {
+  WORKBENCH_EXTENSION_LIFECYCLE_ACTIONS,
+  type WorkbenchExtensionLifecycleAction,
+  type WorkbenchExtensionLifecycleControl,
+} from './extension-lifecycle.ts';
 import { WorkbenchService, type WorkbenchActionExecutionRequest } from './service.ts';
 import { WORKBENCH_STATE_FILENAME } from './state.ts';
 import type { WorkbenchQueryEngine } from './support/engine.ts';
@@ -127,6 +132,13 @@ export interface WorkbenchGatewayOptions {
    * answer `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE`.
    */
   readonly extensionControl?: WorkbenchExtensionApprovalControl;
+  /**
+   * Optional host control for the Workbench lifecycle action routes. The
+   * composition root wires it to the same lifecycle surface as the control
+   * API; without it the action routes answer
+   * `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE`.
+   */
+  readonly extensionLifecycleControl?: WorkbenchExtensionLifecycleControl;
 }
 
 export interface WorkbenchGateway {
@@ -137,6 +149,10 @@ export interface WorkbenchGateway {
 }
 
 const NO_QUERY_KEYS: ReadonlySet<string> = new Set();
+
+const EXTENSION_LIFECYCLE_ACTION_PATH = new RegExp(
+  `^/workbench/extensions/slots/[^/]+/(?:${WORKBENCH_EXTENSION_LIFECYCLE_ACTIONS.join('|')})$`,
+);
 
 function headerValue(header: string | string[] | undefined): string | undefined {
   return header as string | undefined;
@@ -434,6 +450,34 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         );
         return { status: 200, results, applied: lsn() };
       });
+
+      const lifecycleControl = options.extensionLifecycleControl;
+      const runLifecycleAction = async (
+        action: WorkbenchExtensionLifecycleAction,
+        params: Record<string, string>,
+        ctx: WorkbenchHttpContext,
+      ): Promise<WorkbenchHttpReply> => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        if (lifecycleControl === undefined) {
+          throw new NovaError(
+            'E_EXTENSION_LIFECYCLE_UNAVAILABLE',
+            'extension lifecycle control is not configured on this node',
+          );
+        }
+        const outcome = await Promise.resolve(
+          lifecycleControl.act(params.slotId!, action, ctx.body, ctx.principal),
+        );
+        return {
+          status: outcome.status === 'pending' ? 202 : 200,
+          results: outcome.results,
+          applied: lsn(),
+        };
+      };
+      for (const action of WORKBENCH_EXTENSION_LIFECYCLE_ACTIONS) {
+        host.add('POST', `/workbench/extensions/slots/:slotId/${action}`, (params, ctx) =>
+          runLifecycleAction(action, params, ctx),
+        );
+      }
 
       host.add('GET', '/workbench/renderers', () => ({
         status: 200,
@@ -820,7 +864,8 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
     dataPlaneOperation(method: string, pathname: string): string | null {
       if (
         method === 'POST' &&
-        /^\/workbench\/extensions\/approvals\/[^/]+\/(approve|reject)$/.test(pathname)
+        (/^\/workbench\/extensions\/approvals\/[^/]+\/(approve|reject)$/.test(pathname) ||
+          EXTENSION_LIFECYCLE_ACTION_PATH.test(pathname))
       ) {
         return 'novadb.table:write';
       }

@@ -643,6 +643,153 @@ test('workbench extension approval routes approve and reject pending actions on 
   }
 });
 
+test('workbench extension lifecycle routes run real actions and pending approvals through the gate', async () => {
+  const registry = await startRegistry();
+  registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  registry.publish('mqs', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  registry.publish('mqs', '2.0.0', { 'index.js': extensionSource('2.0.0') });
+  let decision: 'allow' | 'pending' = 'pending';
+  const gate: ExtensionLifecycleGate = {
+    authorize: () => ({ decision }),
+  };
+  const ts = await startServer({
+    extensionLifecycle: {
+      nodeId: 'node-wb-actions',
+      registries: [{ url: registry.url }],
+      approvals: { gate },
+    },
+  });
+  try {
+    const pendingInstall = await call(ts.base, 'POST', '/workbench/extensions/slots/ai/install', {
+      version: '1.0.0',
+    });
+    const pendingApproval = resultsOf(pendingInstall, 202)['approval'] as Record<string, unknown>;
+    assert.equal(pendingApproval['state'], 'pending');
+    assert.equal(pendingApproval['action'], 'install');
+    assert.equal(pendingApproval['slotId'], 'ai');
+    assert.equal(pendingApproval['requestedBy'], 'root@platform');
+    assert.equal(registry.requests.length, 0);
+
+    const pendingList = resultsOf(
+      await call(ts.base, 'GET', '/workbench/extensions/approvals?state=pending'),
+    );
+    const pendingRecords = recordsOf(pendingList['approvals']);
+    assert.equal(pendingRecords.length, 1);
+    assert.equal(pendingRecords[0]?.['requestedBy'], 'root@platform');
+
+    decision = 'allow';
+    const approved = resultsOf(
+      await call(
+        ts.base,
+        'POST',
+        `/workbench/extensions/approvals/${String(pendingApproval['id'])}/approve`,
+        { decidedBy: 'workbench-operator', reason: 'reviewed change CH-9' },
+      ),
+    );
+    assert.equal((approved['approval'] as Record<string, unknown>)['state'], 'approved');
+    assert.equal((approved['snapshot'] as Record<string, unknown>)['state'], 'installed');
+    assert.equal(registry.requests.length > 0, true);
+
+    assert.equal(
+      (resultsOf(await call(ts.base, 'POST', '/workbench/extensions/slots/ai/load', { version: '1.0.0' }))['snapshot'] as Record<string, unknown>)['state'],
+      'loaded',
+    );
+    assert.equal(
+      (resultsOf(await call(ts.base, 'POST', '/workbench/extensions/slots/ai/start', { version: '1.0.0' }))['snapshot'] as Record<string, unknown>)['state'],
+      'active',
+    );
+    assert.equal(
+      (resultsOf(await call(ts.base, 'POST', '/workbench/extensions/slots/ai/restart', {}))['snapshot'] as Record<string, unknown>)['state'],
+      'active',
+    );
+    assert.equal(
+      (resultsOf(await call(ts.base, 'POST', '/workbench/extensions/slots/ai/stop', { version: '1.0.0' }))['snapshot'] as Record<string, unknown>)['state'],
+      'loaded',
+    );
+    assert.equal(
+      (resultsOf(await call(ts.base, 'POST', '/workbench/extensions/slots/ai/unload', { version: '1.0.0' }))['snapshot'] as Record<string, unknown>)['state'],
+      'installed',
+    );
+    assert.equal(
+      (resultsOf(await call(ts.base, 'POST', '/workbench/extensions/slots/ai/uninstall', { version: '1.0.0' }))['snapshot'] as Record<string, unknown>)['state'],
+      'absent',
+    );
+
+    assert.equal(
+      (resultsOf(await call(ts.base, 'POST', '/workbench/extensions/slots/mqs/install', { version: '1.0.0' }))['snapshot'] as Record<string, unknown>)['state'],
+      'installed',
+    );
+    assert.equal(
+      (resultsOf(await call(ts.base, 'POST', '/workbench/extensions/slots/mqs/start', { version: '1.0.0' }))['snapshot'] as Record<string, unknown>)['state'],
+      'active',
+    );
+    decision = 'pending';
+    const pendingRollout = resultsOf(
+      await call(ts.base, 'POST', '/workbench/extensions/slots/mqs/rolling-update', {
+        version: '2.0.0',
+        nodes: ['node-wb-actions'],
+      }),
+      202,
+    )['approval'] as Record<string, unknown>;
+    assert.equal(pendingRollout['state'], 'pending');
+    assert.equal(pendingRollout['action'], 'rollingUpdate');
+    assert.equal(pendingRollout['version'], '2.0.0');
+    decision = 'allow';
+    const rejectedRollout = resultsOf(
+      await call(
+        ts.base,
+        'POST',
+        `/workbench/extensions/approvals/${String(pendingRollout['id'])}/reject`,
+        { reason: 'deferred to next window' },
+      ),
+    )['approval'] as Record<string, unknown>;
+    assert.equal(rejectedRollout['state'], 'rejected');
+    const rollout = resultsOf(
+      await call(ts.base, 'POST', '/workbench/extensions/slots/mqs/rolling-update', {
+        version: '2.0.0',
+        nodes: ['node-wb-actions'],
+      }),
+    )['rollout'] as Record<string, unknown>;
+    assert.equal(rollout['promoted'], true);
+    assert.equal((rollout['snapshot'] as Record<string, unknown>)['activeVersion'], '2.0.0');
+
+    assertProblem(
+      await call(ts.base, 'POST', '/workbench/extensions/slots/mqs/load', {}),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(ts.base, 'POST', '/workbench/extensions/slots/mqs/load?force=true', { version: '1.0.0' }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(ts.base, 'POST', '/workbench/extensions/slots/gadget/load', { version: '1.0.0' }),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(ts.base, 'POST', '/workbench/extensions/slots/mqs/bogus', { version: '1.0.0' }),
+      404,
+      'E_NOT_FOUND',
+    );
+
+    const unconfigured = await startServer();
+    try {
+      assertProblem(
+        await call(unconfigured.base, 'POST', '/workbench/extensions/slots/ai/install', { version: '1.0.0' }),
+        503,
+        'E_EXTENSION_LIFECYCLE_UNAVAILABLE',
+      );
+    } finally {
+      await unconfigured.close();
+    }
+  } finally {
+    await ts.close();
+    await registry.close();
+  }
+});
+
 test('workbench extension stream emits snapshots on real lifecycle changes and closes on max events', async () => {
   const registry = await startRegistry();
   registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });

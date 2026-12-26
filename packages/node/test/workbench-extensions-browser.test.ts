@@ -361,6 +361,79 @@ test('workbench extension panel renders observed slots and pending approvals acc
       return scope.document.querySelector('#extensions-live')?.getAttribute('aria-pressed') === 'false';
     });
     assert.equal(await page.locator('#extensions-live').textContent(), 'Live updates');
+
+    // Drive lifecycle actions from the Workbench form: a pending unload that
+    // is approved in the panel, then a completed start and a validation error.
+    decision = 'pending';
+    await page.selectOption('#extensions-action-slot', 'ai');
+    await page.selectOption('#extensions-action-name', 'unload');
+    await page.fill('#extensions-action-version', '1.0.0');
+    await page.click('#extensions-action-submit');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null } | null;
+        };
+      };
+      return (scope.document.querySelector('#extensions-status')?.textContent ?? '').startsWith(
+        'Approval requested:',
+      );
+    });
+    assert.ok(
+      ((await page.locator('#extensions-approvals li .approval-label').textContent()) ?? '').includes(
+        'ai unload 1.0.0',
+      ),
+    );
+    assert.deepEqual(await runAxe(page), []);
+
+    decision = 'allow';
+    await page.click('#extensions-approvals li button[data-decision="approve"]');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null } | null;
+        };
+      };
+      return (
+        scope.document.querySelector('#extensions-status')?.textContent ===
+        'Extensions observed: 7 slots, 0 pending approvals.'
+      );
+    });
+    assert.equal(
+      await page.locator('#extensions-slots tbody tr').nth(1).locator('td').nth(1).textContent(),
+      'installed',
+    );
+
+    await page.selectOption('#extensions-action-name', 'start');
+    await page.click('#extensions-action-submit');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null } | null;
+        };
+      };
+      return scope.document.querySelector('#extensions-status')?.textContent === 'Action start on ai completed.';
+    });
+    assert.equal(
+      await page.locator('#extensions-slots tbody tr').nth(1).locator('td').nth(1).textContent(),
+      'active',
+    );
+
+    await page.selectOption('#extensions-action-name', 'load');
+    await page.fill('#extensions-action-version', '');
+    await page.click('#extensions-action-submit');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null } | null;
+        };
+      };
+      return scope.document.querySelector('#extensions-status')?.textContent === 'Extensions action failed.';
+    });
+    assert.equal(await page.locator('#extensions-error').isVisible(), true);
+    assert.ok(
+      ((await page.locator('#extensions-error').textContent()) ?? '').includes('E_VALIDATION_FAILED'),
+    );
     assert.deepEqual(pageErrors, []);
     assert.deepEqual(await runAxe(page), []);
   } finally {

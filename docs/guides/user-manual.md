@@ -2623,6 +2623,45 @@ decidable, the request principal decides through the same governance policy as t
 control routes (D-N6bn), and the stream still polls the in-process observation source
 without a push bus or `Last-Event-ID` resume.
 
+Workbench lifecycle action routes and panel form (D-N6bo) let the panel originate
+every extension lifecycle action under the same approval gate and ledger as the
+control routes. The Workbench extension still never imports the node package: the
+composition root injects `WorkbenchGatewayOptions.extensionLifecycleControl`, a
+neutral `act(slotId, action, body, actor?)` port whose action set is the closed
+`WORKBENCH_EXTENSION_LIFECYCLE_ACTIONS` tuple. Without an injected control every
+route below answers `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE`.
+
+| Route | Behavior |
+|---|---|
+| `POST /workbench/extensions/slots/{slotId}/install` | Closed body forwarded to the lifecycle surface (at least `version`, optionally `packageName`, `registry`, `entry`); returns `202 {approval}` with the approval record when the gate holds the request or `200 {snapshot}` with the downloaded slot state when it completes. Requires `novadb.table:write` |
+| `POST /workbench/extensions/slots/{slotId}/load` | Closed body `{version}`; loads an installed version and returns `202 {approval}` or `200 {snapshot}`. Requires `novadb.table:write` |
+| `POST /workbench/extensions/slots/{slotId}/start` | Closed body `{version}`; starts an installed version and returns `202 {approval}` or `200 {snapshot}`. Requires `novadb.table:write` |
+| `POST /workbench/extensions/slots/{slotId}/stop` | Closed body `{version}`; stops an active version and returns `202 {approval}` or `200 {snapshot}`. Requires `novadb.table:write` |
+| `POST /workbench/extensions/slots/{slotId}/unload` | Closed body `{version}`; unloads an installed version and returns `202 {approval}` or `200 {snapshot}`. Requires `novadb.table:write` |
+| `POST /workbench/extensions/slots/{slotId}/restart` | Closed body `{version?}`; restarts the named or current version and returns `202 {approval}` or `200 {snapshot}`. Requires `novadb.table:write` |
+| `POST /workbench/extensions/slots/{slotId}/uninstall` | Closed body `{version}`; uninstalls an installed version and returns `202 {approval}` or `200 {snapshot}`. Requires `novadb.table:write` |
+| `POST /workbench/extensions/slots/{slotId}/rolling-update` | Closed body `{version, nodes, policy?, packageName?, registry?, entry?}`; runs the rolling upgrade and returns `202 {approval}` or `200 {rollout}`. Requires `novadb.table:write` |
+
+Every action route uses the closed no-query-key rule (unknown query keys answer `400
+E_VALIDATION_FAILED`), forwards the authenticated principal as the actor, and
+returns the lifecycle surface's own validation, approval, ledger and error responses
+verbatim: a pending request creates no registry request until approved, and the
+approval can be decided through the Workbench decision routes or the control routes.
+Unknown actions and wrong methods do not match the action routes (unknown paths keep
+`novadb.view:read`/`404`).
+
+The reference page at `/workbench/ui/` adds a **Run lifecycle action** form under the
+Extensions panel: `select#extensions-action-slot` for the seven slot ids,
+`select#extensions-action-name` for the eight actions, `input#extensions-action-version`
+and `input#extensions-action-nodes` (comma-separated rollout nodes, sent only for
+`rolling-update`), committed with **Run action**. A non-empty version is sent as
+`version`; an empty version sends `{}` (or only `nodes` for `rolling-update`). On a
+`202` the panel reloads and prints `Approval requested: <approval id>.`; on a `200` it
+prints `Action <action> on <slot> completed.`; on a refusal it prints `Extensions
+action failed.` and shows the error code and detail inline without clearing the form.
+The form does not expose `packageName`, `registry`, `entry` or rollout `policy`, so
+those fields still require the control routes.
+
 ### 9.1 Multi-Raft single-cluster runtime
 
 The cluster profile is delivered by `@agentix-e/novadb-cluster` (`novadb-cluster` CLI for a

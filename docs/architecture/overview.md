@@ -1930,6 +1930,40 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Workbench extension lifecycle action routes and panel form (D-N6bo).
+`packages/extensions/workbench/src/extension-lifecycle.ts` adds the neutral
+`WORKBENCH_EXTENSION_LIFECYCLE_ACTIONS` closed set (`install`, `load`, `start`,
+`stop`, `unload`, `restart`, `uninstall`, `rolling-update`), the
+`WorkbenchExtensionLifecycleAction` type, `WorkbenchExtensionLifecycleControlResult`
+(`status: 'pending' | 'completed'`, `results`) and the
+`WorkbenchExtensionLifecycleControl` port (`act(slotId, action, body, actor?)`).
+The Workbench extension still never imports the node package: the composition root
+injects the port through `WorkbenchGatewayOptions.extensionLifecycleControl`.
+`packages/extensions/workbench/src/gateway.ts` registers
+`POST /workbench/extensions/slots/:slotId/{action}` for all eight actions with the
+closed no-query-key rule, returns `202` with `results.approval` when the host reports
+`pending` and `200` with `results.snapshot` (lifecycle actions) or
+`results.rollout` (`rolling-update`) when it completes, and maps every action path,
+like the approval routes, to `novadb.table:write` while leaving unknown actions on
+`novadb.view:read` and `404`. Without an injected port every action answers `503
+E_EXTENSION_LIFECYCLE_UNAVAILABLE`. `packages/node/src/http/server.ts` adds
+`WORKBENCH_LIFECYCLE_RUNNERS` and `createWorkbenchLifecycleControl`, bridging the port
+to the real `ExtensionLifecycleSurface` with `ctx.principal` as the actor so the same
+validation, approval gate, durable ledger and error catalogue apply; `rolling-update`
+maps to `lifecycle.rollingUpdate`. The reference page at `/workbench/ui/` adds a
+lifecycle action form (slot select for the seven slot ids, action select for the eight
+actions, optional version, optional comma-separated rollout nodes) that reloads the
+panel and prints `Approval requested: <id>.` on `202`, `Action <action> on <slot>
+completed.` on `200` and `Extensions action failed.` with the inline error detail on
+refusal. Tests: `extension-observability.test.ts` grows to 15 tests,
+`workbench-extensions-http.test.ts` to 6 real HTTP tests (pending install approved
+through the Workbench route, eight actions, pending and completed `rolling-update`,
+error and `503` paths) and the two-test Chromium suite drives the form through pending,
+approve, start and a validation failure with zero axe violations; `npm run verify`
+exits 0 with 1267 tests (1266 pass, one `psql` skip, zero fail), 156/156 files at or
+above 95 percent in every dimension (128 at 100 percent), lint clean across 358 modules
+and layout gate 11 packages with zero deviations.
+
 Durable extension approval ledger with TTL expiry (D-N6bm).
 `packages/node/src/http/extension-approvals.ts` adds `EXTENSION_APPROVAL_FILE`
 (`extension-approvals.json`), `EXTENSION_APPROVAL_STORE_SCHEMA` (1),

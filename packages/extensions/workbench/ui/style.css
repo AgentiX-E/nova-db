@@ -46,6 +46,7 @@ label {
 }
 
 input,
+select,
 textarea {
   width: 100%;
   padding: 8px 10px;
@@ -78,6 +79,7 @@ button:hover {
 
 button:focus-visible,
 input:focus-visible,
+select:focus-visible,
 textarea:focus-visible {
   outline: 3px solid #111827;
   outline-offset: 2px;
@@ -348,6 +350,19 @@ th[data-column] {
 
 #extensions-section {
   margin-bottom: 24px;
+}
+
+.extensions-action-form {
+  margin: 0 0 16px;
+  padding: 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.extensions-action-form h3 {
+  margin: 0;
+  font-size: 1rem;
 }
 
 .extensions-summary {
