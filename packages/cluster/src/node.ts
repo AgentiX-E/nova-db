@@ -1,6 +1,7 @@
 import { createHash, createPrivateKey, timingSafeEqual, X509Certificate } from 'node:crypto';
 import { createSecureContext } from 'node:tls';
 import { createServer } from 'node:http';
+import { join } from 'node:path';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import type { Server as HttpsServer } from 'node:https';
@@ -59,6 +60,7 @@ import {
   translateUpgradeControlError,
   type ClusterUpgradePorts,
 } from './upgrade.ts';
+import { CLUSTER_UPGRADE_JOURNAL_FILE } from './upgrade-journal.ts';
 import type { ClusterMember } from '@agentix-e/db-cluster/assemblers';
 import type { RollingUpgradeStatus } from '@agentix-e/db-node/rollingupgrade';
 
@@ -126,6 +128,8 @@ export interface ClusterNodeConfig {
   readonly operationTimeoutMs?: number;
   readonly federation?: ClusterFederationFactory;
   readonly upgrade?: ClusterUpgradePorts;
+  /** Durable upgrade journal path; `null` disables it; defaults inside `dataDir`. */
+  readonly upgradeJournalFile?: string | null;
   readonly tls?: ClusterTlsConfig;
   readonly httpTls?: ClusterHttpTlsConfig;
 }
@@ -143,6 +147,7 @@ export interface ResolvedNodeConfig {
   readonly operationTimeoutMs: number;
   readonly federation?: ClusterFederationFactory;
   readonly upgrade?: ClusterUpgradePorts;
+  readonly upgradeJournalFile?: string | null;
   readonly tls: ClusterTlsConfig | null;
   readonly httpTls: ClusterHttpTlsConfig | null;
 }
@@ -356,6 +361,13 @@ export function parseClusterNodeConfig(config: ClusterNodeConfig): ResolvedNodeC
     throw new ClusterConfigError('federation must be an extension factory function');
   }
   const upgrade = config.upgrade === undefined ? undefined : parseClusterUpgradePorts(config.upgrade);
+  if (
+    config.upgradeJournalFile !== undefined &&
+    config.upgradeJournalFile !== null &&
+    (typeof config.upgradeJournalFile !== 'string' || config.upgradeJournalFile.length === 0)
+  ) {
+    throw new ClusterConfigError('upgradeJournalFile must be a non-empty string or null');
+  }
   return Object.freeze({
     nodeId,
     host: config.host,
@@ -369,6 +381,9 @@ export function parseClusterNodeConfig(config: ClusterNodeConfig): ResolvedNodeC
     operationTimeoutMs,
     ...(config.federation === undefined ? {} : { federation: config.federation }),
     ...(upgrade === undefined ? {} : { upgrade }),
+    ...(config.upgradeJournalFile === undefined
+      ? {}
+      : { upgradeJournalFile: config.upgradeJournalFile }),
     tls: parseClusterTls(config.tls, nodeId),
     httpTls: parseClusterHttpTls(config.httpTls, nodeId),
   });
@@ -610,6 +625,10 @@ export class ClusterNode {
               this.config.upgrade?.isAlive === undefined
                 ? this.#memberAlive(member)
                 : this.config.upgrade.isAlive(member),
+            journalFile:
+              this.config.upgradeJournalFile === undefined
+                ? join(this.config.dataDir, CLUSTER_UPGRADE_JOURNAL_FILE)
+                : this.config.upgradeJournalFile,
           });
     this.#registerRoutes();
     this.#registerEngineRoutes();
@@ -1556,6 +1575,15 @@ export class ClusterNode {
       } catch (error) {
         throw translateUpgradeControlError(error);
       }
+    });
+
+    this.#router.add('GET', '/control/upgrades', () => {
+      const upgrade = this.#upgradeOrThrow();
+      return {
+        status: 200,
+        results: { upgrades: upgrade.plans() },
+        applied: this.#maxApplied(),
+      };
     });
 
     this.#router.add('GET', '/control/upgrades/:planId', (params) => {

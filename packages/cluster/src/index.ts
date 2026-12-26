@@ -116,3 +116,16 @@ export {
   type ClusterUpgradeSurfaceOptions,
   type RollingUpgradePlanContext,
 } from './upgrade.ts';
+export {
+  CLUSTER_UPGRADE_JOURNAL_FILE,
+  CLUSTER_UPGRADE_JOURNAL_SCHEMA,
+  ClusterUpgradeJournal,
+  toUpgradePlanRecord,
+  type ClusterUpgradeJournalEntry,
+  type ClusterUpgradeJournalOptions,
+  type ClusterUpgradePlanDrain,
+  type ClusterUpgradePlanEntry,
+  type ClusterUpgradePlanRecord,
+  type ClusterUpgradeRecordSummary,
+  type ClusterUpgradeStatusEntry,
+} from './upgrade-journal.ts';

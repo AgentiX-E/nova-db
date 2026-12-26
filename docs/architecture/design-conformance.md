@@ -6547,6 +6547,85 @@ document faces over committed ontology records, with an `ontology` startup block
   in the cluster node remain memory-only. RIF, the remaining D-O3 packages, Workbench/AI
   endpoint ablations and the npm release remain open.
 
+## D-N6bf corrections (db-stack 3.3.0 line and durable rolling upgrade journal)
+
+- **Gap.** D-N6be recorded that rolling-upgrade plans and events in the cluster node were
+  memory-only, so after a restart `GET /control/upgrades/{planId}` could not answer for a
+  plan the node had accepted and run, and an operator could not list which plans had been
+  rolled out on that node. The upstream `@agentix-e/db-node` 3.3.0, `db-cluster` 3.3.0,
+  `db-federation` 3.3.0 and `db-extension` 3.3.0 packages were also published after the
+  repository had pinned 3.2.0.
+- **Implementation.** The five workspace manifests move to the synchronized 3.3.0 line,
+  `upstream.lock.json` pins `packageVersion: "3.3.0"` with the registry integrity digest,
+  `pnpm-workspace.yaml` extends the synchronized-package release-age exemptions with
+  `|| 3.3.0` for all four packages and `pnpm-lock.yaml` is regenerated; the 3.3.0 changelog
+  is additive for the surfaces NovaDB consumes (extension lifecycle hooks and disposers,
+  release watcher, downloader, rollout coordinator, lifecycle manager, SuperAdmin control
+  routes, db-cluster live Raft rolling-upgrade assemblers, and the
+  `RollingUpgradeOrchestrator` reset-before-validation fix) and no product source change
+  was required for the bump itself. `packages/cluster/src/upgrade-journal.ts` adds
+  `CLUSTER_UPGRADE_JOURNAL_FILE` (`cluster-upgrade-journal.jsonl`),
+  `CLUSTER_UPGRADE_JOURNAL_SCHEMA` (1), `toUpgradePlanRecord` (strips `drain.drainNode` and
+  `drain.forceStop` and copies the plan into a JSON-safe record) and
+  `ClusterUpgradeJournal`: append-only JSONL entries `{schema: 1, kind: "plan", seq, at,
+  plan}` and `{schema: 1, kind: "status", seq, at, planId, status}`; `appendPlan` and
+  `appendStatus` continue `seq` from the highest readable entry, create the parent
+  directory, write mode `0600` and return `false` on any write failure; `status(planId)`
+  returns the latest snapshot; `summaries()` returns first-seen plans with
+  `{planId, targetVersion, phase, startedAt, recordedAt, eventCount}`; reads treat a missing
+  or unreadable file as empty and skip blank, malformed, non-object, wrong-schema,
+  non-integer or non-positive `seq`, non-finite `at`, unknown-kind, malformed plan,
+  malformed status, mismatched status `planId` and duplicate-`seq` lines, sorted by `seq`.
+  `packages/cluster/src/upgrade.ts` adds `ClusterUpgradeSurfaceOptions.journalFile`
+  (omitted or `null` keeps state in memory only), wraps probe, drain, force-stop, hook,
+  health-check and sleep callbacks to capture a snapshot when the plan state changes, and
+  wraps the orchestrator in a `JournaledRollingUpgradeOrchestrator` whose settle hook
+  captures the terminal snapshot and, after a microtask hop past the controller rejection
+  handler, the failure of a refused plan. Snapshots are deduplicated by serialized content,
+  a failed append is swallowed so a rollout is never blocked, `status(planId)` falls back to
+  the durable snapshot when the live controller no longer knows the plan, `pause`, `resume`
+  and `rollback` remain live-only, and `plans()` returns durable summaries.
+  `packages/cluster/src/node.ts` adds `ClusterNodeConfig.upgradeJournalFile` (default
+  `join(dataDir, CLUSTER_UPGRADE_JOURNAL_FILE)` when upgrade ports are configured, `null`
+  disables the journal, any other non-string or empty value is refused with
+  `ClusterConfigError`) and registers `GET /control/upgrades` before the plan route (six
+  `/control/upgrades` routes in total, all answering `503 E_UPGRADE_UNAVAILABLE` without
+  ports). `packages/cluster/test/cluster-upgrade-journal.test.ts` adds 7 real HTTP and unit
+  tests with no mocks.
+- **Semantics and boundaries.** Journal snapshots carry the full event trail and batches at
+  capture time, so the file grows with event count squared rather than through event
+  deltas, and there is no rotation or retention limit. The journal records active and
+  retired plans for reading and listing only: a restarted node does not resume a rollout
+  in progress, does not reconstruct paused batches, and does not accept `pause`, `resume`
+  or `rollback` for a durable-only plan (`404 E_NOT_FOUND`). Writes are not fsynced and
+  `seq` deduplication tolerates repeated lines. The journal is local to one node: plans are
+  not broadcast to other nodes and there is no cross-node upgrade coordination. Upstream
+  3.3.0 capabilities beyond the existing surface (release watcher, downloader, lifecycle
+  manager, SuperAdmin control routes, live Raft assemblers) are not wired into NovaDB
+  product code yet.
+- **Tests and evidence.** `packages/cluster/test/cluster-upgrade-journal.test.ts` covers
+  minimal and full plan projection (callback stripping and array copies), journal round
+  trips with missing files and continuation of `seq`, malformed/duplicate/out-of-order line
+  matrices, empty-path rejection and directory/blocked-parent/write-failure returns, surface
+  capture of completed and refused plans and force-stop drain outcomes, snapshot
+  deduplication, restart durable `status` and `plans`, live-only control actions returning
+  `null` for durable plans, memory-only and `null` journal modes, config validation for
+  invalid paths, and a real single-node cluster across a restart: `GET /control/upgrades`
+  lists durable plans, `GET /control/upgrades/{planId}` answers after restart, missing plans
+  and control actions answer `404`, `upgradeJournalFile: null` disables the file, and a
+  node without ports answers `503 E_UPGRADE_UNAVAILABLE`. `packages/node/test/upstream.test.ts`,
+  `packages/cluster/test/package-boundaries.test.ts` and
+  `packages/extensions/workbench/test/workbench-extension.test.ts` assert the 3.3.0 line and
+  lockfile entries. `npm run verify` exits 0 with 1190 tests (1189 pass, one `psql` skip,
+  zero fail), 151/151 source files at or above 95 percent in every dimension (123 at 100
+  percent; `cluster/src/upgrade-journal.ts` and `cluster/src/upgrade.ts` 100/100/100/100,
+  `cluster/src/node.ts` 98.61/98.61/98.86/99.19), lint clean across 345 modules and layout
+  gate 11 packages with zero deviations; `npm run verify:sparql` readback is unchanged.
+- **Honest remaining.** The journal has no rotation, fsync or tenant dimension; durable
+  plans are not resumable and control actions need a live plan; cross-node upgrade
+  coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
+  Workbench/AI endpoint ablations and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

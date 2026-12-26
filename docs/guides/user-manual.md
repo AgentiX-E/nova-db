@@ -2036,7 +2036,7 @@ Each tenant owns a governance document persisted in the same `mqs-state.json` fi
 queues. The document contains declared resources, role bindings, one policy, the
 super-admin set and the decision chain. The extension owns the vocabularies and a
 primitive port; the node composition root binds it to the installed
-`@agentix-e/db-node@3.2.0` `auth`/`audit` primitives (`packages/node/src/mqs-authz.ts`).
+`@agentix-e/db-node@3.3.0` `auth`/`audit` primitives (`packages/node/src/mqs-authz.ts`).
 
 **Vocabulary.** Two host resource types are enforced:
 
@@ -2398,7 +2398,7 @@ injected `sleep` only inside an upgrade call.
 The cluster profile is delivered by `@agentix-e/novadb-cluster` (`novadb-cluster` CLI for a
 single cluster) and exposes a separate HTTP surface plus a deterministic replicated key-value
 state machine per consensus group (`1..1024`). Each group runs on the npm-installed
-`@agentix-e/db-cluster@3.2.0` base consensus runtime (`RaftGroup`/`RaftAdapter`), durable
+`@agentix-e/db-cluster@3.3.0` base consensus runtime (`RaftGroup`/`RaftAdapter`), durable
 per-group `SqliteStorage` (SQLite WAL, `synchronous = FULL`), base chunked snapshot transfer
 and base fencing token admission; NovaDB adds the deterministic KV state machine and outcome
 ledger, command validation, election NOOP barrier, group routing and the HTTP surface.
@@ -2420,7 +2420,8 @@ A federation extension is attached by
 | `POST /control/cluster/partitions` | Inject or clear a bidirectional partition: `{"groupId":"1","nodeIds":["node-2"],"on":true}` |
 | `DELETE /control/cluster/partitions/{partitionId}` | Remove one partition record (`{groupId}-{nodeId}`) |
 | `POST /control/upgrades` | Validate and start a rolling upgrade plan; returns `{upgrade}`; answers `400 E_VALIDATION_FAILED`, `409 E_UPGRADE_IN_PROGRESS` or `503 E_UPGRADE_UNAVAILABLE` |
-| `GET /control/upgrades/{planId}` | Live plan status, batches and events; `404 E_NOT_FOUND` for an unknown plan |
+| `GET /control/upgrades` | Durable upgrade plans from the cluster upgrade journal: `{upgrades: [{planId, targetVersion, phase, startedAt, recordedAt, eventCount}]}` in first-seen order; empty when the journal is disabled; `503 E_UPGRADE_UNAVAILABLE` without ports |
+| `GET /control/upgrades/{planId}` | Live plan status, batches and events, falling back to the durable journal snapshot after a restart; `404 E_NOT_FOUND` for an unknown plan |
 | `POST /control/upgrades/{planId}/pause` | Pause at the next batch boundary; returns `{upgrade}` |
 | `POST /control/upgrades/{planId}/resume` | Resume a paused plan; returns `{upgrade}` |
 | `POST /control/upgrades/{planId}/rollback` | Request rollback of completed batches or revert a finished `manual_only` plan; returns `{upgrade}` |
@@ -2460,7 +2461,7 @@ required port, alongside optional `requestUpgrade`, `rollback`, `drainNode`, `fo
 Host callbacks are functions (the two tables map names to functions; names must be
 non-empty and `quorum` is reserved), the object is frozen after validation, and a node
 without `upgrade` omits the `rolling-upgrade` capability and answers `503
-E_UPGRADE_UNAVAILABLE` on all five `/control/upgrades` routes. Membership for rollout
+E_UPGRADE_UNAVAILABLE` on all six `/control/upgrades` routes. Membership for rollout
 ordering is this node plus configured peers: a node that leads any group is upgraded last
 and every other node is a follower, with `zone` set to the host. The reserved `quorum`
 health check requires a voter majority and a live leader; by default a peer named in any
@@ -2482,8 +2483,14 @@ E_VALIDATION_FAILED`. Only one plan runs per node: a concurrent start answers `4
 E_UPGRADE_IN_PROGRESS`; unknown plan ids answer `404 E_NOT_FOUND`. A node is considered
 upgraded only after `reportedVersion` reports `targetVersion`; failed verification rolls
 back completed batches, and a `manual_only` plan can be reverted after completion. Rollout
-control is per node (plans are not broadcast), plan state is in memory only, and the host
-supplies restart, drain and rollback mechanics through the ports.
+control is per node (plans are not broadcast), and the host supplies restart, drain and
+rollback mechanics through the ports. Plans and status snapshots are journaled to
+`<dataDir>/cluster-upgrade-journal.jsonl` (`ClusterNodeConfig.upgradeJournalFile` overrides
+the path, `null` disables the journal); `GET /control/upgrades` lists durable plans and
+`GET /control/upgrades/{planId}` falls back to the latest durable snapshot after a restart,
+while pause, resume and rollback require a live plan. The journal is append-only with no
+retention limit, the latest snapshot carries the full event trail, revoked or resumed
+execution state is not reconstructed, and a failed journal write never blocks a rollout.
 
 Consensus transport mutual TLS is configured through `ClusterNodeConfig.tls:
 {cert, key, ca, crl?}` (inline PEM strings) or the `novadb-cluster` / `novadb-federation`
@@ -2840,6 +2847,6 @@ rather than silent degradation.
   never ignored.
 - The PostgreSQL wire surface is read-only and shares the query kernel with `POST /queries`;
   it has no write path, and `engineWriteDelta` stays `0` on every refusal.
-- The single-node package depends on `@agentix-e/db-node@3.2.0` from the npm registry; the
+- The single-node package depends on `@agentix-e/db-node@3.3.0` from the npm registry; the
   exact version and lockfile integrity digest are pinned in `upstream.lock.json`, and no
   upstream source is vendored or linked from a local checkout.

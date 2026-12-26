@@ -27,12 +27,18 @@ import {
   type DrainConfig,
   type IVersionProbe,
   type RollbackTrigger,
+  type RollingUpgradeOrchestratorOptions,
   type RollingUpgradePlan,
+  type RollingUpgradeStats,
   type RollingUpgradeStatus,
   type UpgradeHook,
 } from '@agentix-e/db-node/rollingupgrade';
 import { NovaError, isPlainObject } from '@agentix-e/novadb-node';
 import { ClusterConfigError } from './raft.ts';
+import {
+  ClusterUpgradeJournal,
+  type ClusterUpgradeRecordSummary,
+} from './upgrade-journal.ts';
 
 /** Node ids accepted in upgrade plans; the same shape the cluster config enforces. */
 const NODE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -475,6 +481,37 @@ export interface ClusterUpgradeSurfaceOptions {
   readonly members: () => readonly ClusterMember[];
   /** Liveness used by the quorum health proof for one member. */
   readonly isAlive: (member: ClusterMember) => Promise<boolean> | boolean;
+  /**
+   * JSON-lines journal for plans and snapshots; `undefined` or `null` keeps
+   * rollout state in memory only.
+   */
+  readonly journalFile?: string | null;
+}
+
+/**
+ * Orchestrator that announces when a run settles so the surface can capture
+ * the terminal snapshot. The second microtask hop observes the rejection the
+ * upstream controller records for a refused plan; without it a validation
+ * failure would leave only the pre-run snapshot in the journal.
+ */
+class JournaledRollingUpgradeOrchestrator extends RollingUpgradeOrchestrator {
+  readonly #onSettled: () => void;
+
+  constructor(options: RollingUpgradeOrchestratorOptions, onSettled: () => void) {
+    super(options);
+    this.#onSettled = onSettled;
+  }
+
+  override async execute(plan: RollingUpgradePlan): Promise<RollingUpgradeStats> {
+    try {
+      return await super.execute(plan);
+    } finally {
+      this.#onSettled();
+      queueMicrotask(() => {
+        queueMicrotask(this.#onSettled);
+      });
+    }
+  }
 }
 
 /**
@@ -489,33 +526,134 @@ export class ClusterUpgradeSurface {
   readonly #healthChecks: ReadonlySet<string>;
   readonly #hooks: ReadonlySet<string>;
   readonly #minBakeMs: number;
+  readonly #journal: ClusterUpgradeJournal | null;
+  #activePlanId: string | null = null;
+  #lastRecorded: string | null = null;
 
   constructor(options: ClusterUpgradeSurfaceOptions) {
     const { ports } = options;
-    const probe: IVersionProbe = {
-      reportedVersion: ports.reportedVersion,
-      ...(ports.requestUpgrade === undefined ? {} : { requestUpgrade: ports.requestUpgrade }),
-      ...(ports.rollback === undefined ? {} : { rollback: ports.rollback }),
+    this.#journal =
+      options.journalFile === undefined || options.journalFile === null
+        ? null
+        : new ClusterUpgradeJournal({ file: options.journalFile });
+    const capture = (): void => {
+      this.#capture();
     };
-    const orchestrator = new RollingUpgradeOrchestrator({
+    const reportedVersion: IVersionProbe['reportedVersion'] = async (nodeId) => {
+      capture();
+      const version = await ports.reportedVersion(nodeId);
+      capture();
+      return version;
+    };
+    const requestUpgrade: IVersionProbe['requestUpgrade'] =
+      ports.requestUpgrade === undefined
+        ? undefined
+        : async (nodeId, version) => {
+            capture();
+            const result = await ports.requestUpgrade!(nodeId, version);
+            capture();
+            return result;
+          };
+    const rollback: IVersionProbe['rollback'] =
+      ports.rollback === undefined
+        ? undefined
+        : async (nodeId, version) => {
+            capture();
+            await ports.rollback!(nodeId, version);
+            capture();
+          };
+    const drainNode: ClusterUpgradePorts['drainNode'] =
+      ports.drainNode === undefined
+        ? undefined
+        : async (nodeId, drainOptions) => {
+            capture();
+            const result = await ports.drainNode!(nodeId, drainOptions);
+            capture();
+            return result;
+          };
+    const forceStop: ClusterUpgradePorts['forceStop'] =
+      ports.forceStop === undefined
+        ? undefined
+        : async (nodeId) => {
+            capture();
+            await ports.forceStop!(nodeId);
+            capture();
+          };
+    const hooks: Readonly<Record<string, UpgradeHook>> | undefined =
+      ports.hooks === undefined
+        ? undefined
+        : Object.fromEntries(
+            Object.entries(ports.hooks).map(([name, hook]): [string, UpgradeHook] => [
+              name,
+              async (context) => {
+                capture();
+                await hook(context);
+                capture();
+              },
+            ]),
+          );
+    const baseSleep: (ms: number) => Promise<void> =
+      ports.sleep === undefined
+        ? (ms) =>
+            new Promise<void>((resolve) => {
+              setTimeout(resolve, ms);
+            })
+        : ports.sleep;
+    const sleep = async (ms: number): Promise<void> => {
+      capture();
+      await baseSleep(ms);
+      capture();
+    };
+    const wrappedPorts: ClusterUpgradePorts = Object.freeze({
+      reportedVersion,
+      ...(requestUpgrade === undefined ? {} : { requestUpgrade }),
+      ...(rollback === undefined ? {} : { rollback }),
+      ...(drainNode === undefined ? {} : { drainNode }),
+      ...(forceStop === undefined ? {} : { forceStop }),
+      ...(ports.isAlive === undefined ? {} : { isAlive: ports.isAlive }),
+      ...(ports.healthChecks === undefined ? {} : { healthChecks: ports.healthChecks }),
+      ...(hooks === undefined ? {} : { hooks }),
+      sleep,
+      ...(ports.minBakeMs === undefined ? {} : { minBakeMs: ports.minBakeMs }),
+    });
+    const probe: IVersionProbe = {
+      reportedVersion,
+      ...(requestUpgrade === undefined ? {} : { requestUpgrade }),
+      ...(rollback === undefined ? {} : { rollback }),
+    };
+    const orchestratorOptions: RollingUpgradeOrchestratorOptions = {
       probe,
       planner: new ClusterBatchPlanner(() => options.members()),
-      ...(ports.sleep === undefined ? {} : { sleep: ports.sleep }),
+      sleep,
       ...(ports.minBakeMs === undefined ? {} : { minBakeMs: ports.minBakeMs }),
-      ...(ports.hooks === undefined ? {} : { hooks: ports.hooks }),
+      ...(hooks === undefined ? {} : { hooks }),
+    };
+    const orchestrator =
+      this.#journal === null
+        ? new RollingUpgradeOrchestrator(orchestratorOptions)
+        : new JournaledRollingUpgradeOrchestrator(orchestratorOptions, () => {
+            this.#capture();
+          });
+    const quorum = quorumHealthCheck({
+      members: () => options.members(),
+      isAlive: (member) => options.isAlive(member),
     });
-    orchestrator.registerHealthCheck(
-      RESERVED_HEALTH_CHECK,
-      quorumHealthCheck({
-        members: () => options.members(),
-        isAlive: (member) => options.isAlive(member),
-      }),
-    );
+    orchestrator.registerHealthCheck(RESERVED_HEALTH_CHECK, async (nodeId) => {
+      capture();
+      const health = await quorum(nodeId);
+      capture();
+      return health;
+    });
     for (const [name, check] of Object.entries(ports.healthChecks ?? {})) {
-      orchestrator.registerHealthCheck(name, check);
+      orchestrator.registerHealthCheck(name, async (nodeId) => {
+        capture();
+        const health = await check(nodeId);
+        capture();
+        return health;
+      });
     }
     this.#controller = new RollingUpgradeController(orchestrator);
-    this.#ports = ports;
+    this.#ports = wrappedPorts;
     this.#members = options.members;
     this.#healthChecks = new Set([RESERVED_HEALTH_CHECK, ...Object.keys(ports.healthChecks ?? {})]);
     this.#hooks = new Set(Object.keys(ports.hooks ?? {}));
@@ -531,22 +669,61 @@ export class ClusterUpgradeSurface {
       ports: this.#ports,
       minBakeMs: this.#minBakeMs,
     });
-    return this.#controller.start(plan);
+    const status = this.#controller.start(plan);
+    if (this.#journal !== null) {
+      this.#activePlanId = plan.id;
+      this.#lastRecorded = null;
+      this.#journal.appendPlan(plan);
+      this.#record(status);
+    }
+    return status;
   }
 
   status(planId: string): RollingUpgradeStatus | null {
-    return this.#controller.get(planId);
+    const live = this.#controller.get(planId);
+    if (live !== null) {
+      this.#record(live);
+      return live;
+    }
+    return this.#journal === null ? null : this.#journal.status(planId);
   }
 
-  pause(planId: string): Promise<RollingUpgradeStatus | null> {
-    return this.#controller.pause(planId);
+  async pause(planId: string): Promise<RollingUpgradeStatus | null> {
+    const status = await this.#controller.pause(planId);
+    if (status !== null) this.#record(status);
+    return status;
   }
 
-  resume(planId: string): Promise<RollingUpgradeStatus | null> {
-    return this.#controller.resume(planId);
+  async resume(planId: string): Promise<RollingUpgradeStatus | null> {
+    const status = await this.#controller.resume(planId);
+    if (status !== null) this.#record(status);
+    return status;
   }
 
-  rollback(planId: string): Promise<RollingUpgradeStatus | null> {
-    return this.#controller.rollback(planId);
+  async rollback(planId: string): Promise<RollingUpgradeStatus | null> {
+    const status = await this.#controller.rollback(planId);
+    if (status !== null) this.#record(status);
+    return status;
+  }
+
+  /** Durable plans in first-seen order with their latest recorded phase. */
+  plans(): ClusterUpgradeRecordSummary[] {
+    return this.#journal === null ? [] : this.#journal.summaries();
+  }
+
+  #capture(): void {
+    if (this.#journal === null) return;
+    // `start` sets the plan id only after the controller accepted the plan, so
+    // the controller knows that id while any wrapped callback runs.
+    const status = this.#controller.get(this.#activePlanId!) as RollingUpgradeStatus;
+    this.#record(status);
+  }
+
+  #record(status: RollingUpgradeStatus): void {
+    const journal = this.#journal;
+    if (journal === null) return;
+    const signature = JSON.stringify(status);
+    if (signature === this.#lastRecorded) return;
+    if (journal.appendStatus(status)) this.#lastRecorded = signature;
   }
 }

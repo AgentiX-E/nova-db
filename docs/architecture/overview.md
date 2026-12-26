@@ -82,7 +82,7 @@ than returning partial data.
 
 The cluster runtime realizes one cluster as a set of consensus groups. It is delivered by
 `@agentix-e/novadb-cluster` in `packages/cluster` over the npm-installed
-`@agentix-e/db-cluster@3.2.0`; the package boundary, the one-way dependency chain and the wire
+`@agentix-e/db-cluster@3.3.0`; the package boundary, the one-way dependency chain and the wire
 CRC32 helper from the base package are in place (D-N8b), and D-N8c replaces the self-authored
 consensus, storage, transport-bridge, snapshot and fencing primitives with the base runtime:
 each group is driven by the base `RaftGroup`/`RaftAdapter` over a base `SqliteStorage`, base
@@ -218,7 +218,7 @@ group and connects the same peers over a real TCP transport.
 
 A second federation layer links independent single-cluster runtimes. It is delivered by
 `@agentix-e/novadb-federation` in `packages/federation` over the npm-installed
-`@agentix-e/db-federation@3.2.0`; the federation package injects its runtime factory into the
+`@agentix-e/db-federation@3.3.0`; the federation package injects its runtime factory into the
 cluster through the cluster-owned extension port, so the cluster never imports upward. The
 target topology is per-DC independent Raft groups exchanging immutable object references with
 dual deduplication on `(origin, lsn)` and `(dc, uri, watermark)`. The current runtime
@@ -1415,7 +1415,7 @@ Since D-N8r the queue log is shared with the Pub/Sub management plane through
   missing ones, while the `-1` listing still omits unauthorized queues), with denials
   answering broker error code 29. The extension owns the vocabulary constants and a `MqsAuthzPrimitives` port; the node
   composition root implements that port in `packages/node/src/mqs-authz.ts` over the
-  installed `@agentix-e/db-node@3.2.0` `auth`/`audit` modules, so the extension keeps an
+  installed `@agentix-e/db-node@3.3.0` `auth`/`audit` modules, so the extension keeps an
   empty runtime dependency closure. `createMqsGateway` requires the authorization port
   and throws `422 E_MQS_BAD_REQUEST` without it; SQS `CreateQueue`, Kafka `CreateTopics`,
   the Pub/Sub topic route and subscription creation register governed resources, and
@@ -1854,7 +1854,7 @@ generations clear only matching endpoints, with `syncInvalidation()`, `invalidat
 local `invalidateCache()` mirroring the SERVICE client. Bus errors still fail open.
 
 Rolling upgrade orchestration and control endpoints (D-N6bb). The cluster package now
-depends on the registry `@agentix-e/db-node@3.2.0` subpath `rollingupgrade` and wraps the
+depends on the registry `@agentix-e/db-node@3.3.0` subpath `rollingupgrade` and wraps the
 upstream `RollingUpgradeOrchestrator` and `RollingUpgradeController` in
 `ClusterUpgradeSurface`: `ClusterBatchPlanner` orders batches from the live membership
 snapshot (learners first, followers spread by host zone, leaders last; a single voter can
@@ -1876,7 +1876,7 @@ other nodes, and the host supplies process restart and rollback mechanics throug
 ports.
 
 Extension upgrade orchestration and control endpoints (D-N6bc). The node package now uses
-the upstream `@agentix-e/db-node@3.2.0` `ExtensionRegistry`, `ExtensionUpgradeOrchestrator`
+the upstream `@agentix-e/db-node@3.3.0` `ExtensionRegistry`, `ExtensionUpgradeOrchestrator`
 and `extensionUpgradesPort` through `packages/node/src/http/extension-upgrades.ts`. Slots
 are the closed set of seven extension families (`workbench`, `ai`, `monitor`, `aws`, `gcp`,
 `mqs`, `virtualization`); the registry's config-source wrapper answers `undefined` outside
@@ -1900,6 +1900,36 @@ version}`; replaying the active version is idempotent (`loaded: false`, `reason:
 slots answer `404 E_NOT_FOUND`, and concurrent mutations of a slot during an in-flight
 upgrade answer `409 E_UPGRADE_IN_PROGRESS`. A server without ports omits the capability
 and answers `503 E_UPGRADE_UNAVAILABLE` on all three routes.
+
+Durable rolling upgrade plan journal and db-stack 3.3.0 (D-N6bf). The db-stack runtime
+line moves to the published 3.3.0 release across the node, cluster, federation, mqs and
+workbench manifests, `upstream.lock.json`, `pnpm-workspace.yaml` release-age exemptions
+and `pnpm-lock.yaml`; the 3.3.0 changelog is additive for the consumed surfaces and the
+upstream rolling-upgrade orchestrator now resets its previous run before validating a new
+plan. The cluster rolling-upgrade surface gains a durable plan journal:
+`packages/cluster/src/upgrade-journal.ts` appends JSON lines to
+`<dataDir>/cluster-upgrade-journal.jsonl` carrying either the validated plan with host
+callbacks stripped (`kind: "plan"`) or a `RollingUpgradeStatus` snapshot (`kind:
+"status"`), with `schema`, monotonic `seq` and `at`. Snapshots are captured whenever a
+wrapped host callback, hook, health check, probe or sleep observes a changed state, and a
+settle hook captures both the terminal snapshot and the failure of a refused plan;
+identical snapshots are deduplicated and a journal that cannot be written never blocks a
+rollout. Reads tolerate a missing or unreadable file and skip malformed, non-object,
+wrong-schema, invalid-`seq`/`at`, unknown-kind, malformed-record and duplicate-`seq` lines.
+`ClusterUpgradeSurfaceOptions.journalFile` enables the journal, `ClusterNodeConfig.
+upgradeJournalFile` overrides its path or disables it with `null`, `status(planId)` falls
+back to the durable snapshot after a restart, `plans()` lists durable summaries, and the
+node registers `GET /control/upgrades` (six `/control/upgrades` routes in total; `503
+E_UPGRADE_UNAVAILABLE` without ports). `pause`, `resume` and `rollback` remain live-only
+and answer `404 E_NOT_FOUND` for a durable-only plan. Tests:
+`packages/cluster/test/cluster-upgrade-journal.test.ts` (7 real HTTP and unit tests, no
+mocks) cover plan projection, journal round trips, malformed/duplicate/out-of-order lines,
+write-failure tolerance, automatic terminal and refused-plan capture, restart durability,
+force-stop capture, config validation and the list route; `npm run verify` exits 0 with
+1190 tests (1189 pass, one `psql` skip, zero fail), 151/151 source files at or above 95
+percent in every dimension (123 at 100 percent; `upgrade-journal.ts` and `upgrade.ts`
+100/100/100/100, `node.ts` 98.61/98.61/98.86/99.19), lint clean across 345 modules and
+layout gate 11 packages with zero deviations.
 
 Durable extension lease checkpoint, audit rotation and lease read endpoint (D-N6be).
 Extension upgrade leases now survive a restart. `packages/node/src/http/upgrade-lease.ts`
