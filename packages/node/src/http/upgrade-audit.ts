@@ -12,11 +12,28 @@
  * Persistence is best effort: an audit write failure never fails the upgrade
  * it describes, because losing history is smaller than refusing a healthy
  * handover. The file lives directly under the node data directory.
+ *
+ * Storage is bounded: before an append that would push the active file past
+ * `maxBytes` (one MiB by default), the active file is gzipped to the next
+ * numbered archive beside it and the active file starts empty. Only the newest
+ * `keepArchives` archives are retained. Reading spans archives and the active
+ * file so a rotated entry stays observable, while a failed rotation falls back
+ * to appending in place instead of dropping the entry.
  */
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname } from 'node:path';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import type { ExtensionUpgradeEvent } from '@agentix-e/db-node/extension';
 import { isPlainObject } from '../envelope.ts';
+import { ConfigError } from '../errors.ts';
 
 /** File inside `dataDir` holding the extension-upgrade audit trail. */
 export const EXTENSION_UPGRADE_AUDIT_FILE = 'extension-upgrade-audit.jsonl';
@@ -26,6 +43,29 @@ export const DEFAULT_EXTENSION_AUDIT_LIMIT = 100;
 
 /** Largest page of audit entries one read may return. */
 export const MAX_EXTENSION_AUDIT_LIMIT = 1000;
+
+/** Active audit file size that triggers rotation before the next append. */
+export const DEFAULT_EXTENSION_AUDIT_MAX_BYTES = 1_048_576;
+
+/** Largest configurable rotation threshold. */
+export const MAX_EXTENSION_AUDIT_MAX_BYTES = 16_777_216;
+
+/** Gzipped archives retained beside the active audit file. */
+export const DEFAULT_EXTENSION_AUDIT_KEEP_ARCHIVES = 3;
+
+/** Largest configurable archive retention count. */
+export const MAX_EXTENSION_AUDIT_KEEP_ARCHIVES = 16;
+
+function auditArchivePath(file: string, index: number): string {
+  return `${file}.${index}.gz`;
+}
+
+function expectBoundedInteger(value: unknown, path: string, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+    throw new ConfigError(path, `must be an integer in [${min}, ${max}]`);
+  }
+  return value;
+}
 
 export type ExtensionUpgradeAuditAction = 'upgrade' | 'rollback' | 'retire';
 
@@ -61,6 +101,10 @@ export interface ExtensionUpgradeAuditPage {
 
 export interface ExtensionUpgradeAuditLogOptions {
   readonly file: string;
+  /** Rotate the active file before an append would push it past this size. */
+  readonly maxBytes?: number;
+  /** Number of gzipped archives kept beside the active file. */
+  readonly keepArchives?: number;
 }
 
 function parseAuditEntry(line: string): ExtensionUpgradeAuditEntry | null {
@@ -117,28 +161,64 @@ function parseAuditEntry(line: string): ExtensionUpgradeAuditEntry | null {
  */
 export class ExtensionUpgradeAuditLog {
   readonly #file: string;
+  readonly #maxBytes: number;
+  readonly #keepArchives: number;
   #nextSeq: number | null = null;
 
   constructor(options: ExtensionUpgradeAuditLogOptions) {
     this.#file = options.file;
+    this.#maxBytes =
+      options.maxBytes === undefined
+        ? DEFAULT_EXTENSION_AUDIT_MAX_BYTES
+        : expectBoundedInteger(
+            options.maxBytes,
+            'extensionUpgradeAudit.maxBytes',
+            1,
+            MAX_EXTENSION_AUDIT_MAX_BYTES,
+          );
+    this.#keepArchives =
+      options.keepArchives === undefined
+        ? DEFAULT_EXTENSION_AUDIT_KEEP_ARCHIVES
+        : expectBoundedInteger(
+            options.keepArchives,
+            'extensionUpgradeAudit.keepArchives',
+            1,
+            MAX_EXTENSION_AUDIT_KEEP_ARCHIVES,
+          );
   }
 
-  #readAll(): ExtensionUpgradeAuditEntry[] {
-    let text: string;
-    try {
-      text = readFileSync(this.#file, 'utf8');
-    } catch {
-      return [];
-    }
-    const entries: ExtensionUpgradeAuditEntry[] = [];
+  #parseText(text: string, entries: Map<number, ExtensionUpgradeAuditEntry>): void {
     for (const line of text.split('\n')) {
       const trimmed = line.trim();
       if (trimmed.length === 0) continue;
       const entry = parseAuditEntry(trimmed);
-      if (entry !== null) entries.push(entry);
+      if (entry !== null && !entries.has(entry.seq)) entries.set(entry.seq, entry);
     }
-    entries.sort((left, right) => left.seq - right.seq);
-    return entries;
+  }
+
+  #readAll(): ExtensionUpgradeAuditEntry[] {
+    const entries = new Map<number, ExtensionUpgradeAuditEntry>();
+    const archiveTexts: string[] = [];
+    for (let index = 1; index <= MAX_EXTENSION_AUDIT_KEEP_ARCHIVES; index += 1) {
+      let compressed: Buffer;
+      try {
+        compressed = readFileSync(auditArchivePath(this.#file, index));
+      } catch {
+        break;
+      }
+      try {
+        archiveTexts.push(gunzipSync(compressed).toString('utf8'));
+      } catch {
+        // A corrupt archive is skipped while the scan continues to older ones.
+      }
+    }
+    for (const text of archiveTexts.reverse()) this.#parseText(text, entries);
+    try {
+      this.#parseText(readFileSync(this.#file, 'utf8'), entries);
+    } catch {
+      // A missing active file leaves the archives as the readable history.
+    }
+    return [...entries.values()].sort((left, right) => left.seq - right.seq);
   }
 
   #lastSeq(): number {
@@ -150,6 +230,30 @@ export class ExtensionUpgradeAuditLog {
   }
 
   /**
+   * Move the active file into a gzipped archive when the next append would
+   * exceed `maxBytes`. Shifting stops on any filesystem refusal; the caller
+   * falls back to appending in place so the entry is never lost.
+   */
+  #rotate(incomingBytes: number): void {
+    let size: number;
+    try {
+      size = statSync(this.#file).size;
+    } catch {
+      return;
+    }
+    if (size === 0 || size + incomingBytes <= this.#maxBytes) return;
+    const compressed = gzipSync(readFileSync(this.#file));
+    const temp = `${auditArchivePath(this.#file, 1)}.tmp`;
+    for (let index = this.#keepArchives - 1; index >= 1; index -= 1) {
+      const source = auditArchivePath(this.#file, index);
+      if (existsSync(source)) renameSync(source, auditArchivePath(this.#file, index + 1));
+    }
+    writeFileSync(temp, compressed, { mode: 0o600 });
+    renameSync(temp, auditArchivePath(this.#file, 1));
+    writeFileSync(this.#file, '', { encoding: 'utf8', mode: 0o600 });
+  }
+
+  /**
    * Append one operation. Returns the stored entry with its sequence number, or
    * `null` when the audit file could not be written; the caller must treat a
    * `null` as non-fatal.
@@ -157,12 +261,19 @@ export class ExtensionUpgradeAuditLog {
   append(record: ExtensionUpgradeAuditRecord): ExtensionUpgradeAuditEntry | null {
     const seq = this.#lastSeq() + 1;
     const entry: ExtensionUpgradeAuditEntry = { seq, ...record };
+    const line = `${JSON.stringify(entry)}\n`;
     try {
       mkdirSync(dirname(this.#file), { recursive: true, mode: 0o700 });
-      appendFileSync(this.#file, `${JSON.stringify(entry)}\n`, {
-        encoding: 'utf8',
-        mode: 0o600,
-      });
+    } catch {
+      return null;
+    }
+    try {
+      this.#rotate(Buffer.byteLength(line, 'utf8'));
+    } catch {
+      // Rotation is best effort: keep appending in place rather than lose the entry.
+    }
+    try {
+      appendFileSync(this.#file, line, { encoding: 'utf8', mode: 0o600 });
     } catch {
       return null;
     }

@@ -6466,6 +6466,87 @@ document faces over committed ontology records, with an `ontology` startup block
   and rolling-upgrade plans/events in the cluster node are still memory-only. RIF, the
   remaining D-O3 packages, Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6be corrections (durable lease checkpoint, audit rotation and lease read route)
+
+- **Gap.** D-N6bd recorded that the audit file was a single unbounded append-only log
+  without rotation or compaction, and that leases and retired versions lived in memory
+  only so a restart could not restore or finish a committed handover; there was no lease
+  read route either.
+- **Implementation.** `packages/node/src/http/upgrade-audit.ts` adds
+  `DEFAULT_EXTENSION_AUDIT_MAX_BYTES` (1048576), `MAX_EXTENSION_AUDIT_MAX_BYTES`
+  (16777216), `DEFAULT_EXTENSION_AUDIT_KEEP_ARCHIVES` (3),
+  `MAX_EXTENSION_AUDIT_KEEP_ARCHIVES` (16), the optional `maxBytes` and `keepArchives`
+  fields on `ExtensionUpgradeAuditLogOptions` validated through
+  `ConfigError('extensionUpgradeAudit.maxBytes'|'extensionUpgradeAudit.keepArchives')`,
+  and gzip rotation: before an append whose line size plus the active file size exceeds
+  `maxBytes` (and the active file is non-empty), the active file is gzipped to
+  `<file>.1.gz`, existing archives shift one index up when present, archives beyond
+  `keepArchives` are overwritten/dropped and the active file is truncated; a rotation
+  failure is caught in `append` and the entry is appended in place. `#readAll` scans
+  `<file>.1.gz` through index 16 plus the active file, skips unreadable or corrupt
+  archives, deduplicates lines by `seq`, sorts ascending and continues sequence numbers
+  from the highest readable entry. `packages/node/src/http/upgrade-lease.ts` adds
+  `EXTENSION_UPGRADE_LEASE_FILE` (`extension-upgrade-leases.json`),
+  `EXTENSION_VERSION_PATTERN`, `EXTENSION_UPGRADE_LEASE_SCHEMA` (1),
+  `ExtensionUpgradeLeaseStore`, `ExtensionSlotLease`, `ExtensionLeaseCheckpoint` and
+  `ExtensionUpgradeLeaseStoreOptions`; `read` returns an empty map for missing, truncated,
+  malformed or wrong-schema files and skips malformed entries (empty or longer than 64 id,
+  invalid active or retiring versions, retiring equal to active); `write` replaces the file
+  via `<file>.tmp` with mode `0600` and returns `false` without throwing when the target or
+  temporary path is unusable. `packages/node/src/http/extension-upgrades.ts` adds
+  `ExtensionUpgradeSurfaceOptions.auditMaxBytes`, `auditKeepArchives` and `leaseFile`
+  (omitted or `null` keeps leases in memory only), `ExtensionLeaseView` and
+  `ExtensionUpgradeSurface.lease`. On construction the surface reads the checkpoint and
+  restores only slots whose host `configuredVersion` still equals the checkpoint active
+  version (a throwing probe skips that slot); the restore registers the active version
+  while the config-source wrapper supplies the retiring version once, so the upstream
+  registry recreates the exact two-version lease. After every successful upgrade, rollback
+  and retire the surface snapshots active and retiring versions per known slot into the
+  checkpoint (failed loads write nothing). `lease(slotId)` derives
+  `{slotId, active, retiring, revoked}` from `registry.list()` for known slots and answers
+  `404 E_NOT_FOUND` otherwise. `packages/node/src/http/server.ts` passes
+  `<dataDir>/extension-upgrade-leases.json` and registers
+  `GET /control/extensions/:slotId/lease` with no query keys; `packages/node/src/index.ts`
+  exports the new constants, store, view and option types.
+- **Semantics and boundaries.** A checkpoint is restored only when configuration agrees
+  with its active version: if the host now names another version, the host is running that
+  release and the stale lease is ignored; a probe failure during restore is skipped and
+  surfaces again on the next control call. Only committed operations are checkpointed, so a
+  failed first-time load cannot present an unloaded version as active after a restart.
+  Restored leases keep the upstream two-version limit; revoked history is not restored
+  (`revoked` reflects only versions revoked in the current process). Rotation cuts whole
+  JSON lines only (an entry larger than `maxBytes` is written whole after rotation), keeps
+  at most `keepArchives` gzipped archives, and a rotation failure leaves the active file
+  intact and appends in place. Reads tolerate corrupt or missing archives, deduplicate
+  repeated sequence numbers and never fail because of a damaged file. The lease route
+  requires ports (`503` otherwise), validates query keys before the ports check, and
+  answers known slots even without a lease. Audit writes and checkpoint writes stay best
+  effort; neither can fail the operation they describe.
+- **Tests and evidence.** `packages/node/test/extension-upgrade-durability.test.ts` adds 9
+  real HTTP and unit tests with no mocks: rotation option validation matrix; gzip rotation
+  with retention window, cross-archive reads, corrupted archive, missing active file,
+  sixteen-archive scanning and duplicate sequence deduplication; failed rotation and
+  blocked parent directory fallbacks; lease store schema/atomic write matrix including
+  target and temporary path failures; direct surface option validation, lease persistence
+  and memory-only mode; restart restore of active and retiring leases with idempotent
+  replay, blocked and completed retirement, and a configuration-moved server that skips
+  the checkpoint; rollback across restarts plus uncommitted failed loads; restore skip on
+  a throwing probe; and the portless lease route. `npm run verify` exits 0 with 1183 tests
+  (1182 pass, one `psql` skip, zero fail), 150/150 files at or above 95 percent in every
+  dimension (122 at 100 percent; `http/upgrade-audit.ts`, `http/upgrade-lease.ts` and
+  `http/extension-upgrades.ts` 100/100/100/100, `http/server.ts` 99.52/99.52/100/98.39),
+  lint clean across 343 modules and layout gate 11 packages with zero deviations;
+  `npm run verify:sparql` readback is unchanged.
+- **Honest remaining.** The checkpoint stores active and retiring versions only: revoked
+  history is not restored, leases are not tenant-scoped, and extensions still load from
+  host callbacks rather than a node-owned artifact store. Audit writes and checkpoint
+  replacement are not fsynced and the rotation step is not crash-atomic (a crash between
+  archive rename and active truncation can duplicate lines, which reads deduplicate by
+  `seq`). The audit and lease files are local to one node: there is no cross-node upgrade
+  coordination, no background drain/retire scheduler, and rolling-upgrade plans and events
+  in the cluster node remain memory-only. RIF, the remaining D-O3 packages, Workbench/AI
+  endpoint ablations and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

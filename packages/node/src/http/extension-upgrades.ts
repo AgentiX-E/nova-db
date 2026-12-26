@@ -37,6 +37,12 @@ import {
   type ExtensionUpgradeAuditPage,
   type ExtensionUpgradeAuditRecord,
 } from './upgrade-audit.ts';
+import {
+  EXTENSION_UPGRADE_LEASE_FILE,
+  EXTENSION_VERSION_PATTERN,
+  ExtensionUpgradeLeaseStore,
+  type ExtensionSlotLease,
+} from './upgrade-lease.ts';
 
 /** The extension families a NovaDB node server can run, in capability order. */
 export const EXTENSION_SLOT_IDS: readonly string[] = Object.freeze([
@@ -58,7 +64,6 @@ const PORT_KEYS = new Set([
   'retirePollMs',
 ]);
 const BODY_KEYS = new Set(['version', 'retireTimeoutMs']);
-const VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
 const MAX_TIMEOUT_MS = 600_000;
 const MAX_POLL_MS = 60_000;
 
@@ -87,18 +92,35 @@ export interface ExtensionUpgradeBody {
   readonly retireTimeoutMs?: number;
 }
 
-/** Optional durable audit destination for an extension-upgrade surface. */
+/** Optional durable destinations for an extension-upgrade surface. */
 export interface ExtensionUpgradeSurfaceOptions {
   /**
    * JSON-lines audit file. Omitted or `null` disables persistence while the
    * control routes still work in memory.
    */
   readonly auditFile?: string | null;
+  /** Rotate the audit file before an append would push it past this size. */
+  readonly auditMaxBytes?: number;
+  /** Number of gzipped audit archives kept beside the active file. */
+  readonly auditKeepArchives?: number;
+  /**
+   * Committed lease checkpoint file. Omitted or `null` keeps leases in memory
+   * only, while the control routes keep working.
+   */
+  readonly leaseFile?: string | null;
+}
+
+/** Current two-version lease observed for one extension slot. */
+export interface ExtensionLeaseView {
+  readonly slotId: string;
+  readonly active: string | null;
+  readonly retiring: string | null;
+  readonly revoked: readonly string[];
 }
 
 /** Closed query-parameter set accepted by `GET /control/extensions/{slotId}/audit`. */
 export const EXTENSION_AUDIT_QUERY_KEYS: ReadonlySet<string> = new Set(['limit']);
-export { EXTENSION_UPGRADE_AUDIT_FILE };
+export { EXTENSION_UPGRADE_AUDIT_FILE, EXTENSION_UPGRADE_LEASE_FILE, EXTENSION_VERSION_PATTERN };
 
 /**
  * Parse the `limit` query parameter of an audit read: an integer in
@@ -218,7 +240,7 @@ export function parseExtensionUpgradeBody(body: unknown): ExtensionUpgradeBody {
     if (!BODY_KEYS.has(key)) invalid(`body.${key} is not a supported field`);
   }
   const version = body['version'];
-  if (typeof version !== 'string' || !VERSION_PATTERN.test(version)) {
+  if (typeof version !== 'string' || !EXTENSION_VERSION_PATTERN.test(version)) {
     invalid('body.version must match [A-Za-z0-9][A-Za-z0-9._+-]{0,63}');
   }
   const retireTimeoutMs = body['retireTimeoutMs'];
@@ -259,6 +281,11 @@ export function translateExtensionUpgradeError(error: unknown): unknown {
  * request before the lease moves and serialises mutations per slot so two
  * concurrent upgrades of the same slot cannot interleave their two-version
  * leases.
+ *
+ * When a lease checkpoint is configured, the surface restores committed leases
+ * on startup (for slots whose configured version still matches the checkpoint
+ * active version) and checkpoints every committed mutation, so an idempotent
+ * replay, rollback or retire survives a restart.
  */
 export class ExtensionUpgradeSurface {
   readonly #registry: ExtensionRegistry;
@@ -267,20 +294,54 @@ export class ExtensionUpgradeSurface {
   readonly #rollback: NonNullable<ReturnType<typeof extensionUpgradesPort>['rollback']>;
   readonly #inFlight = new Set<string>();
   readonly #audit: ExtensionUpgradeAuditLog | null;
+  readonly #leases: ExtensionUpgradeLeaseStore | null;
 
   constructor(ports: ExtensionUpgradePorts, options: ExtensionUpgradeSurfaceOptions = {}) {
     const parsed = parseExtensionUpgradePorts(ports);
     this.#audit =
       options.auditFile === undefined || options.auditFile === null
         ? null
-        : new ExtensionUpgradeAuditLog({ file: options.auditFile });
+        : new ExtensionUpgradeAuditLog({
+            file: options.auditFile,
+            ...(options.auditMaxBytes === undefined ? {} : { maxBytes: options.auditMaxBytes }),
+            ...(options.auditKeepArchives === undefined
+              ? {}
+              : { keepArchives: options.auditKeepArchives }),
+          });
+    this.#leases =
+      options.leaseFile === undefined || options.leaseFile === null
+        ? null
+        : new ExtensionUpgradeLeaseStore({ file: options.leaseFile });
+    const restored = this.#leases === null ? {} : this.#leases.read();
+    const restoreActive = new Map<string, string>();
+    const restorePrevious = new Map<string, string>();
+    for (const slotId of EXTENSION_SLOT_IDS) {
+      const lease = restored[slotId];
+      if (lease === undefined) continue;
+      let configured: string | undefined;
+      try {
+        configured = parsed.configuredVersion(slotId);
+      } catch {
+        // A host that cannot name its configured version has no lease to restore;
+        // the next control call reports the same failure to its caller.
+        continue;
+      }
+      if (configured !== lease.active) continue;
+      restoreActive.set(slotId, lease.active);
+      restorePrevious.set(slotId, lease.retiring ?? lease.active);
+    }
     this.#registry = new ExtensionRegistry(
       {
         version: (slotId) => {
           if (!EXTENSION_SLOT_IDS.includes(slotId)) return undefined;
+          const previous = restorePrevious.get(slotId);
+          if (previous !== undefined) {
+            restorePrevious.delete(slotId);
+            return previous;
+          }
           const version = parsed.configuredVersion(slotId);
           if (version === undefined) return undefined;
-          if (typeof version !== 'string' || !VERSION_PATTERN.test(version)) {
+          if (typeof version !== 'string' || !EXTENSION_VERSION_PATTERN.test(version)) {
             throw new NovaError(
               'E_INTERNAL',
               'extensionUpgrades.configuredVersion must return a version string or undefined',
@@ -292,6 +353,9 @@ export class ExtensionUpgradeSurface {
       },
       { inUse: (slotId, version) => parsed.inUse?.(slotId, version) ?? false },
     );
+    for (const [slotId, active] of restoreActive) {
+      this.#registry.register(slotId, active);
+    }
     this.#orchestrator = new ExtensionUpgradeOrchestrator({
       registry: this.#registry,
       load: async (slotId, version) => {
@@ -327,6 +391,30 @@ export class ExtensionUpgradeSurface {
     audit.append(record);
   }
 
+  /**
+   * Write the committed two-version lease of every known slot to the
+   * checkpoint. Only successful operations call this, so a failed load cannot
+   * make a never-loaded version look active after a restart.
+   */
+  #persistLease(): void {
+    const leases = this.#leases;
+    if (leases === null) return;
+    const slots: Record<string, ExtensionSlotLease> = {};
+    const draining = new Map<string, string>();
+    for (const info of this.#registry.list()) {
+      if (info.state === 'retiring') draining.set(info.slotId, info.version);
+    }
+    for (const info of this.#registry.list()) {
+      if (info.state !== 'active') continue;
+      const retiring = draining.get(info.slotId);
+      slots[info.slotId] = {
+        active: info.version,
+        ...(retiring === undefined ? {} : { retiring }),
+      };
+    }
+    leases.write(slots);
+  }
+
   #assertIdle(slotId: string): void {
     if (this.#inFlight.has(slotId)) {
       throw new NovaError(
@@ -356,6 +444,7 @@ export class ExtensionUpgradeSurface {
     }
     this.#inFlight.delete(slotId);
     if (outcome !== null) {
+      this.#persistLease();
       this.#record('upgrade', slotId, true, outcome as unknown as Record<string, unknown>);
     }
     return outcome;
@@ -366,6 +455,7 @@ export class ExtensionUpgradeSurface {
     this.#assertIdle(slotId);
     const outcome = await this.#rollback(slotId);
     if (outcome !== null) {
+      this.#persistLease();
       this.#record('rollback', slotId, true, outcome as unknown as Record<string, unknown>);
     }
     return outcome;
@@ -381,8 +471,31 @@ export class ExtensionUpgradeSurface {
       return null;
     }
     const result = this.#orchestrator.retire(slotId);
+    this.#persistLease();
     this.#record('retire', slotId, true, result as unknown as Record<string, unknown>);
     return result;
+  }
+
+  /**
+   * Read the current two-version lease for one slot, including versions
+   * revoked in this process. Known slots answer even when no lease exists.
+   */
+  lease(slotId: string): ExtensionLeaseView {
+    if (!EXTENSION_SLOT_IDS.includes(slotId)) {
+      throw new NovaError('E_NOT_FOUND', `extension slot ${slotId} is not a known slot`, {
+        slotId,
+      });
+    }
+    let active: string | null = null;
+    let retiring: string | null = null;
+    const revoked: string[] = [];
+    for (const info of this.#registry.list()) {
+      if (info.slotId !== slotId) continue;
+      if (info.state === 'active') active = info.version;
+      else if (info.state === 'retiring') retiring = info.version;
+      else revoked.push(info.version);
+    }
+    return { slotId, active, retiring, revoked };
   }
 
   /**

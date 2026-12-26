@@ -120,6 +120,7 @@ import { createSparqlGraphLoader } from './sparql-loader.ts';
 import {
   EXTENSION_AUDIT_QUERY_KEYS,
   EXTENSION_UPGRADE_AUDIT_FILE,
+  EXTENSION_UPGRADE_LEASE_FILE,
   ExtensionUpgradeSurface,
   parseExtensionAuditLimit,
   type ExtensionUpgradePorts,
@@ -719,6 +720,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       ? null
       : new ExtensionUpgradeSurface(options.extensionUpgrades, {
           auditFile: join(config.dataDir, EXTENSION_UPGRADE_AUDIT_FILE),
+          leaseFile: join(config.dataDir, EXTENSION_UPGRADE_LEASE_FILE),
         });
   const engine = Engine.open({
     dataDir: config.dataDir,
@@ -2490,6 +2492,13 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const surface = extensionUpgradeOrThrow();
     const audit = surface.audit(slotId, parseExtensionAuditLimit(ctx.url));
     return { status: 200, results: { audit }, applied: engine.lsn };
+  });
+
+  router.add('GET', '/control/extensions/:slotId/lease', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const slotId = params.slotId!;
+    const lease = extensionUpgradeOrThrow().lease(slotId);
+    return { status: 200, results: { lease }, applied: engine.lsn };
   });
 
   const server = createServer((req, res) => {

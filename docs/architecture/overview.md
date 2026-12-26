@@ -1901,6 +1901,37 @@ slots answer `404 E_NOT_FOUND`, and concurrent mutations of a slot during an in-
 upgrade answer `409 E_UPGRADE_IN_PROGRESS`. A server without ports omits the capability
 and answers `503 E_UPGRADE_UNAVAILABLE` on all three routes.
 
+Durable extension lease checkpoint, audit rotation and lease read endpoint (D-N6be).
+Extension upgrade leases now survive a restart. `packages/node/src/http/upgrade-lease.ts`
+adds `ExtensionUpgradeLeaseStore` over `<dataDir>/extension-upgrade-leases.json`: writing
+replaces the file through a temporary sibling with mode `0600` and never throws, reading
+treats a missing or malformed checkpoint as empty and drops malformed slot entries, and
+`ExtensionUpgradeSurface` restores a slot's active and retiring lease on startup only when
+the host `configuredVersion` still names the checkpoint's active version, so a deployment
+whose configuration moved on never restores a stale lease. Every successful upgrade,
+rollback and retire snapshots the committed two-version lease; failed loads are not
+committed. A restored lease makes an upgrade replay answer `already-active` without
+calling `load`, and lets a pending rollback or retire complete after a restart. The
+control surface exposes the current lease per known slot through
+`GET /control/extensions/:slotId/lease` (`{slotId, active, retiring, revoked}`; `404` for
+ids outside the seven-slot set, `503` without ports). The audit trail in
+`packages/node/src/http/upgrade-audit.ts` is now bounded: before an append would push the
+active file past `maxBytes` (one MiB by default, up to 16 MiB), the active file is gzipped
+to `<file>.1.gz`, existing archives shift, archives beyond `keepArchives` (three by
+default, up to sixteen) fall off, and the active file restarts empty; a failed rotation
+falls back to appending in place so an entry is never lost. Reads scan every retained
+archive plus the active file, skip corrupt archives, deduplicate by `seq` and continue
+sequence numbering from the highest readable archived entry. Tests:
+`packages/node/test/extension-upgrade-durability.test.ts` (9 real HTTP and unit tests,
+no mocks) cover rotation, retention, archive scanning, corrupt and missing files,
+best-effort fallbacks, lease store validation, restart restore of active/retiring leases,
+idempotent replay, rollback across restarts, uncommitted failed loads, skipped restores
+on a throwing probe, and the portless lease route; `npm run verify` exits 0 with 1183
+tests (1182 pass, one `psql` skip, zero fail), 150/150 source files at or above 95 percent
+in every dimension (122 at 100 percent; `upgrade-audit.ts`, `upgrade-lease.ts` and
+`extension-upgrades.ts` 100/100/100/100, `server.ts` 99.52/99.52/100/98.39), lint clean
+across 343 modules and layout gate 11 packages with zero deviations.
+
 Durable extension upgrade audit trail (D-N6bd). The extension-upgrade control routes now
 record every completed or refused operation in a JSON-lines file under the node data
 directory (`<dataDir>/extension-upgrade-audit.jsonl`) through
