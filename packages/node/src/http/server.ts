@@ -836,10 +836,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     limits: config.limits,
   });
   const extensionLifecycle =
-    extensionLifecycleSettings === null
+    extensionLifecycleSettings === null || options.extensionLifecycle === undefined
       ? null
       : new ExtensionLifecycleSurface(
-          extensionLifecycleSettings,
+          options.extensionLifecycle,
           join(config.dataDir, EXTENSION_LIFECYCLE_ROOT_DIRECTORY),
           {
             approvalFile: join(config.dataDir, EXTENSION_APPROVAL_FILE),
@@ -2806,6 +2806,16 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     async (params, ctx) => {
       checkQueryKeys(ctx.url, NO_QUERY_KEYS);
       const approval = await lifecycleOrThrow().remindApproval(params.approvalId!);
+      return { status: 200, results: { approval }, applied: engine.lsn };
+    },
+  );
+
+  router.add(
+    'POST',
+    '/control/extensions/lifecycle/approvals/:approvalId/escalate',
+    async (params, ctx) => {
+      checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+      const approval = await lifecycleOrThrow().escalateApproval(params.approvalId!);
       return { status: 200, results: { approval }, applied: engine.lsn };
     },
   );

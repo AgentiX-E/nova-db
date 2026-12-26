@@ -1930,6 +1930,37 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Approval role inheritance, conditional routing and automatic escalation (D-N6f)
+complete the approval gate. `extension-approvals.ts` bumps
+`EXTENSION_APPROVAL_STORE_SCHEMA` to 5 (`LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V4` 4,
+schema 1 through 4 still readable) and stores optional `escalatedAt` (integer at or
+after `requestedAt`) and `escalatedTemplate` (a valid template name) together on each
+record. `ExtensionApprovalSettings` adds `roles` (at most 16 named `{inherits?,
+members?}` definitions, names disjoint from `approverGroups`) and `routing` (at most 32
+`{when, template}` rules). `expandApproverRoles` resolves inheritance transitively
+with unknown-role and cycle detection (`ConfigError` paths under `<roles>.<name>`),
+`mergeApproverRefs` merges expanded roles with `approverGroups` so `@name` resolves
+either kind in `approvers`, `policies` and `templates`, and `parseApprovalRouting`
+validates closed conditions (`slotId`, `action`, `version`, `requestedBy`; at least one)
+whose first full match selects the template. `resolveExtensionApprovalPolicy(settings,
+action, slotId?, context?)` tries an explicit `context.template` first (escalated
+records), then the matching route, then the slot template, then the global policy;
+`ExtensionLifecycleSurface` passes `{version, requestedBy}` from the gate and the
+record's `escalatedTemplate` from the decider. `reminder.escalateTo` names a template
+and requires `gate.escalate(request, escalation)`; the webhook gate POSTs the same JSON
+with `x-nova-approval-id` and `x-nova-approval-escalation: <template>` headers.
+`ExtensionApprovalLedger.markEscalated` demands a pending, not-yet-escalated record,
+keeps the quorum monotonic, restarts the TTL at `escalatedAt` and writes both fields;
+`ExtensionApprovalReminder.escalateDueNow()` escalates records that exhausted
+`maxAttempts` and waited `intervalMs`, counting only successful sends, and the timer
+runs reminders before escalations. `ExtensionLifecycleSurface.escalateApproval` and
+`POST /control/extensions/lifecycle/approvals/{approvalId}/escalate` expose the manual
+route, and `extension-observation.ts`, workbench `observability.ts` and `ui/app.mjs`
+project the two fields and append ` [escalated <template>]`. Tests:
+`extension-approval-escalation.test.ts` adds 4 real tests and
+`extension-approvals-policies.test.ts` 4 more, with schema-5 updates across the
+approval suites; `npm run verify` exits 0 with 1341 tests (1340 pass, one `psql` skip, zero fail), 159/159 files at or above 95% in every dimension (129 at 100%; `extension-approvals.ts` 100/100/100/99.39, `extension-lifecycle.ts` 99.59/99.59/100/98.84, `extension-observation.ts`, workbench `observability.ts` and `gateway.ts` all 100/100/100/100, `server.ts` 99.57/99.57/100/98.55), lint clean across 368 modules and layout gate 11 packages with zero deviations.
+
 Nested approver groups, slot-scoped approval templates and approval timeout reminders (D-N6e)
 let one gate express richer approval flows without a new dependency. `extension-approvals.ts`
 bumps `EXTENSION_APPROVAL_STORE_SCHEMA` to 4 (`LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V3`

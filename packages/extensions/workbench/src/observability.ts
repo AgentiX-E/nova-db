@@ -110,6 +110,10 @@ export interface WorkbenchExtensionApprovalObservation {
   readonly reminders: number;
   /** Epoch ms of the most recent reminder delivery, or `null` when never reminded. */
   readonly lastRemindedAt: number | null;
+  /** Epoch ms when the request escalated to another approval template, or `null` when never escalated. */
+  readonly escalatedAt: number | null;
+  /** Approval template the request escalated to, or `null` when never escalated. */
+  readonly escalatedTemplate: string | null;
 }
 
 /** One version that previously held the two-version lease of a slot. */

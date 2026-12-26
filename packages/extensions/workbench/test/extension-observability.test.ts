@@ -180,6 +180,8 @@ function sampleObservation(): WorkbenchExtensionObservation {
         expiredAt: null,
         reminders: 0,
         lastRemindedAt: null,
+        escalatedAt: null,
+        escalatedTemplate: null,
       },
       {
         id: 'appr-2',
@@ -201,6 +203,8 @@ function sampleObservation(): WorkbenchExtensionObservation {
         expiredAt: null,
         reminders: 0,
         lastRemindedAt: null,
+        escalatedAt: null,
+        escalatedTemplate: null,
       },
       {
         id: 'appr-3',
@@ -222,6 +226,8 @@ function sampleObservation(): WorkbenchExtensionObservation {
         expiredAt: null,
         reminders: 0,
         lastRemindedAt: null,
+        escalatedAt: null,
+        escalatedTemplate: null,
       },
       {
         id: 'appr-4',
@@ -243,6 +249,8 @@ function sampleObservation(): WorkbenchExtensionObservation {
         expiredAt: 26,
         reminders: 0,
         lastRemindedAt: null,
+        escalatedAt: null,
+        escalatedTemplate: null,
       },
     ],
     leases: [{ slotId: 'ai', active: '2.0.0', retiring: '1.0.0', revoked: [], activeSince: 10, retiringSince: 11, history: [] }],

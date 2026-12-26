@@ -6626,6 +6626,96 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6f corrections (approval role inheritance, conditional routing and automatic escalation)
+
+- **Gap.** Approver groups and templates could express nested members and per-slot
+  policies but not reusable roles inheriting from one another, no policy could react to
+  request facts (version, requester, action) beyond the slot, and a pending approval
+  whose reminders were exhausted still waited until expiry or a manual decision with
+  nobody escalated.
+- **Implementation.** `packages/node/src/http/extension-approvals.ts` bumps
+  `EXTENSION_APPROVAL_STORE_SCHEMA` to 5 (`LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V4`
+  4; schema 1/2/3/4 still load and are rewritten as 5 on the next mutation), adds
+  `escalatedAt` (integer at or after `requestedAt`) and `escalatedTemplate` (matching
+  `APPROVER_GROUP_NAME_PATTERN`) to `STORED_APPROVAL_KEYS` and requires both together
+  with those bounds, else the whole record is `E_EXTENSION_APPROVAL_STORE_CORRUPT`.
+  `ExtensionApprovalSettings` adds `roles` (closed keys `inherits`/`members`, at most
+  `MAX_EXTENSION_APPROVAL_ROLES` 16, names matching the group pattern and disjoint from
+  `approverGroups`; `inherits` is a non-empty duplicate-free list of at most 16 role
+  names, `members` a non-empty duplicate-free list of at most 64 actor names or `@group`
+  references to defined groups, at least one present; unknown roles, cycles and
+  expansions past `MAX_EXTENSION_APPROVAL_APPROVERS` 64 answer `ConfigError`, cycles
+  naming their `<roles>.<name>` path) and `routing` (array of at most
+  `MAX_EXTENSION_APPROVAL_ROUTES` 32 closed `{when, template}` rules, `[]` allowed;
+  `when` has at least one of `slotId` in the closed seven slots, `action` in the
+  configured `actions`, `version` matching `EXTENSION_VERSION_PATTERN` or `requestedBy`
+  in 1 to 128 characters; `template` names a defined template).
+  `parseApproverRoles`/`expandApproverRoles` resolve inheritance transitively (cached,
+  cycle-detected) and `mergeApproverRefs` merges the expanded role table with
+  `approverGroups` before `approvers`, `policies` and `templates` resolve `@name`;
+  `parseApprovalRouting`, `matchesApprovalRoute` and `resolveApprovalTemplate` pick the
+  first rule whose conditions all match. `resolveExtensionApprovalPolicy(settings,
+  action, slotId?, context?)` takes a new `ExtensionApprovalPolicyContext {version?,
+  requestedBy?, template?}` and prefers an explicit template (unknown names ignored),
+  then the first matching route, then `slotTemplates[slotId]`, then the global policy;
+  the lifecycle gate passes `{version, requestedBy}` and the decider passes the record's
+  `escalatedTemplate`. `ExtensionLifecycleGate` adds optional `escalate(request,
+  escalation)` with `ExtensionLifecycleApprovalEscalation {approvalId, template,
+  attempt, requestedAt, escalatedAt}`; `reminder.escalateTo` names a defined template
+  and requires the function, else `ConfigError('extensionLifecycle.approvals.reminder',
+  'requires a gate with an escalate function')`; `createWebhookExtensionGate.escalate`
+  POSTs the same request JSON with `x-nova-approval-id` and
+  `x-nova-approval-escalation: <template>` headers, bearer token and timeout, ignoring
+  the body and failing on non-2xx. `ExtensionApprovalLedger.markEscalated(approvalId,
+  escalatedAt, template, policy)` validates time, template and policy bounds
+  (`requiredApprovals` in `[1, 5]`, `ttlMs` in `[1000, 604800000]`), requires a pending
+  record (`409 E_EXTENSION_APPROVAL_STATE`), refuses a second escalation (`409`,
+  `context.state: 'escalated'`) and an `escalatedAt` before the last reminder or
+  request, keeps the quorum monotonic (`max(current, policy.requiredApprovals)`),
+  adopts the template `ttlMs` and writes both fields under the lock; expiry now runs
+  from `record.escalatedAt ?? record.requestedAt`. `ExtensionApprovalReminder` adds
+  `escalateTo`/`templates` options (validated) and `async escalateDueNow(): Promise<number>`
+  delivering one escalation per pending record whose `reminders >= maxAttempts`, whose
+  last reminder (or request) is at least `intervalMs` ago and that was not escalated,
+  counting only successful sends and leaving failures for the next tick; its timer runs
+  `remindDueNow()` then `escalateDueNow()` without re-entry.
+  `ExtensionLifecycleSurface.escalateApproval(approvalId)` returns the escalated record
+  and answers `E_NOT_FOUND` for unknown ids, `409 E_EXTENSION_APPROVAL_STATE` for
+  non-pending or escalated records and `502 E_EXTENSION_APPROVAL_GATE_FAILED`
+  (`context.gateError`) for a missing or throwing gate with the record unchanged;
+  `server.ts` registers `POST /control/extensions/lifecycle/approvals/{approvalId}/escalate`.
+  `extension-observation.ts` and workbench `observability.ts` project
+  `escalatedAt`/`escalatedTemplate` (nullable) and `ui/app.mjs` appends
+  ` [escalated <template>]` after `[reminded Nx]`. `index.ts` exports the new constants
+  and types.
+- **Semantics and boundaries.** Policy resolution is deterministic and layered: explicit
+  template (only escalated records) beats routing, routing beats the slot template, and
+  an unmatched slot keeps the global policy; `routing: []` is valid and changes nothing.
+  Roles are a configuration-time expansion only; a role may inherit another role or
+  list actors and groups, never a group name as a role, and cycles fail with the full
+  path. Escalation is one-way per record: the first successful escalation pins the
+  template for the remaining lifetime of the request, the quorum never drops, TTL is
+  measured from `escalatedAt`, and a decided, failed, expired or already escalated
+  record is never escalated. Reminder budget exhaustion is a precondition computed on
+  the stored counters; failed gate calls consume neither attempts nor a cooldown, and
+  a record decided while an escalation is in flight is never revived because
+  `markEscalated` re-checks state under the ledger lock. Escalated approvals stay
+  decidable by the escalated template's allowlist, quorum and self-approval rule. The
+  webhook escalation reuses the request payload and authentication and ignores the
+  response body. No new error codes are introduced; the ledger schema is 5.
+- **Tests and evidence.** `packages/node/test/extension-approval-escalation.test.ts`
+  adds 4 real tests (ledger escalation matrix, TTL renewal and schema-4 read/schema-5
+  write; reminder escalation with exhaustion, cooldown, failure retry and timer; real
+  webhook headers, bearer token, body and failures; real server restart, HTTP route
+  200/404/409/502, Workbench projection and schema-5 file),
+  `packages/node/test/extension-approvals-policies.test.ts` adds 4 (role inheritance
+  through allowlists and templates; route matching ahead of slot bindings; role,
+  routing and escalation validation; roles and routing through the lifecycle surface),
+  and the approval suites, observation fixtures and Workbench tests move to schema 5 /
+  the new fields, with the Chromium/axe test asserting
+  ` [reminded 1x] [escalated reviewer]`. `npm run verify` exits 0 with 1341 tests (1340 pass, one `psql` skip, zero fail), 159/159 files at or above 95% in every dimension (129 at 100%; `extension-approvals.ts` 100/100/100/99.39, `extension-lifecycle.ts` 99.59/99.59/100/98.84, `extension-observation.ts`, workbench `observability.ts` and `gateway.ts` all 100/100/100/100, `server.ts` 99.57/99.57/100/98.55), lint clean across 368 modules and layout gate 11 packages with zero deviations;
+  `npm run verify:sparql` exits 0 unchanged; cost ¥0.
+
 ## D-N6e corrections (nested approver groups, slot approval templates and reminder resends)
 
 - **Gap.** Approver groups were a single flat layer, every lifecycle action shared one

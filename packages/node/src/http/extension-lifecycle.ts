@@ -94,15 +94,20 @@ export {
 export type {
   ExtensionApprovalDecisionBody,
   ExtensionApprovalPolicy,
+  ExtensionApprovalPolicyContext,
   ExtensionApprovalRecord,
+  ExtensionApprovalReminderSettings,
+  ExtensionApprovalRole,
+  ExtensionApprovalRoute,
+  ExtensionApprovalRouteCondition,
   ExtensionApprovalSettings,
   ExtensionApprovalSignature,
   ExtensionApprovalState,
   ExtensionApprovalSweepResult,
   ExtensionApprovalTemplate,
-  ExtensionApprovalReminderSettings,
   ExtensionGateDecision,
   ExtensionLifecycleAction,
+  ExtensionLifecycleApprovalEscalation,
   ExtensionLifecycleApprovalReminder,
   ExtensionLifecycleApprovalRequest,
   ExtensionLifecycleGate,
@@ -765,6 +770,12 @@ export class ExtensionLifecycleSurface {
             gate: parsed.approvals.gate,
             intervalMs: parsed.approvals.reminder.intervalMs,
             maxAttempts: parsed.approvals.reminder.maxAttempts,
+            ...(parsed.approvals.reminder.escalateTo === undefined
+              ? {}
+              : {
+                  escalateTo: parsed.approvals.reminder.escalateTo,
+                  templates: parsed.approvals.templates,
+                }),
           });
     this.#approvalReminder?.start();
     const downloader =
@@ -933,7 +944,10 @@ export class ExtensionLifecycleSurface {
     if (approvals === null || !approvals.actions.includes(action)) {
       return { status: 'completed', value: await this.#runAction(run) };
     }
-    const policy = resolveExtensionApprovalPolicy(approvals, action, slotId);
+    const policy = resolveExtensionApprovalPolicy(approvals, action, slotId, {
+      version,
+      ...(actor === undefined ? {} : { requestedBy: actor }),
+    });
     const request: ExtensionLifecycleApprovalRequest = Object.freeze({
       id: randomUUID(),
       slotId,
@@ -1022,6 +1036,17 @@ export class ExtensionLifecycleSurface {
             approvals,
             record === null ? null : record.action,
             record === null ? null : record.slotId,
+            record === null
+              ? undefined
+              : {
+                  version: record.version,
+                  ...(record.requestedBy === undefined
+                    ? {}
+                    : { requestedBy: record.requestedBy }),
+                  ...(record.escalatedTemplate === undefined
+                    ? {}
+                    : { template: record.escalatedTemplate }),
+                },
           );
     const approvers = policy.approvers;
     const forbidSelfApproval = policy.forbidSelfApproval;
@@ -1185,6 +1210,78 @@ export class ExtensionLifecycleSurface {
       );
     }
     return this.#approvalLedger.markReminded(approvalId, remindedAt);
+  }
+
+  /**
+   * Escalate one pending approval to the configured escalation template and
+   * answer the updated record.
+   *
+   * Unknown ids answer `E_NOT_FOUND`, decided or expired requests answer
+   * `E_EXTENSION_APPROVAL_STATE`, an already-escalated request answers
+   * `E_EXTENSION_APPROVAL_STATE`, and an unconfigured or failing escalation
+   * port answers `E_EXTENSION_APPROVAL_GATE_FAILED` without changing the
+   * record.
+   */
+  async escalateApproval(approvalId: string): Promise<ExtensionApprovalRecord> {
+    const record = this.#approvalLedger.get(approvalId);
+    if (record === null) {
+      throw new NovaError('E_NOT_FOUND', `extension approval ${approvalId} is not known`, {
+        approvalId,
+      });
+    }
+    if (record.state !== 'pending') {
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_STATE',
+        `extension approval ${approvalId} is already ${record.state}`,
+        { approvalId, state: record.state },
+      );
+    }
+    if (record.escalatedAt !== undefined) {
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_STATE',
+        `extension approval ${approvalId} is already escalated`,
+        { approvalId, state: 'escalated' },
+      );
+    }
+    const approvals = this.#approvals;
+    const escalateTo = approvals?.reminder?.escalateTo;
+    const escalate = approvals?.gate.escalate;
+    if (approvals === null || escalateTo === undefined || typeof escalate !== 'function') {
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_GATE_FAILED',
+        `approval gate does not support escalation for ${approvalId}`,
+        { approvalId, gateError: 'escalate is not supported by the configured gate' },
+      );
+    }
+    const template = approvals.templates[escalateTo];
+    if (template === undefined) {
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_GATE_FAILED',
+        `approval escalation template ${escalateTo} is not configured`,
+        { approvalId, gateError: `unknown escalation template ${escalateTo}` },
+      );
+    }
+    const escalatedAt = Date.now();
+    try {
+      await escalate.call(approvals.gate, extensionApprovalRequestFromRecord(record), {
+        approvalId,
+        template: escalateTo,
+        attempt: record.reminders ?? 0,
+        requestedAt: record.requestedAt,
+        escalatedAt,
+      });
+    } catch (error) {
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_GATE_FAILED',
+        `extension approval escalation failed for ${approvalId}`,
+        {
+          approvalId,
+          gateError: error instanceof Error ? error.message : String(error),
+        },
+      );
+    }
+    const policy = template.policies[record.action] ?? template.defaults;
+    return this.#approvalLedger.markEscalated(approvalId, escalatedAt, escalateTo, policy);
   }
 
   /**

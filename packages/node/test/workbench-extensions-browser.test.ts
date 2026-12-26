@@ -260,6 +260,7 @@ test('workbench extension panel renders observed slots and pending approvals acc
   const gate: ExtensionLifecycleGate = {
     authorize: () => ({ decision }),
     remind: () => {},
+    escalate: () => {},
   };
   const upgrades: ExtensionUpgradePorts = {
     configuredVersion: (slotId: string) => (slotId === 'ai' ? '1.0.0' : undefined),
@@ -269,7 +270,11 @@ test('workbench extension panel renders observed slots and pending approvals acc
     extensionLifecycle: {
       nodeId: 'node-ui',
       registries: [{ url: registry.url }],
-      approvals: { gate },
+      approvals: {
+        gate,
+        templates: { reviewer: { requiredApprovals: 1, ttlMs: 8_640_000 } },
+        reminder: { intervalMs: 86_400_000, maxAttempts: 3, escalateTo: 'reviewer' },
+      },
     },
     extensionUpgrades: upgrades,
   });
@@ -304,6 +309,12 @@ test('workbench extension panel renders observed slots and pending approvals acc
       `/control/extensions/lifecycle/approvals/${approvalId}/remind`,
     );
     assert.equal(reminded.status, 200, await reminded.text());
+    const escalated = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/lifecycle/approvals/${approvalId}/escalate`,
+    );
+    assert.equal(escalated.status, 200, await escalated.text());
     const upgradeResponse = await call(ts.base, 'POST', '/control/extensions/ai/upgrade', {
       version: '2.0.0',
     });
@@ -580,7 +591,7 @@ test('workbench extension panel renders observed slots and pending approvals acc
     assert.equal(await page.locator('#extensions-approvals li').count(), 1);
     assert.equal(
       await page.locator('#extensions-approvals li .approval-label').textContent(),
-      `ai stop 1.0.0 [reminded 1x] (${approvalId})`,
+      `ai stop 1.0.0 [reminded 1x] [escalated reviewer] (${approvalId})`,
     );
     assert.equal(await page.locator('#extensions-approvals li button').count(), 2);
     assert.deepEqual(await page.locator('#extensions-approvals li button').allTextContents(), [

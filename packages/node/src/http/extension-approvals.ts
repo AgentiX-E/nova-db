@@ -44,15 +44,23 @@
  * bounded attempt count, and the control API can trigger one manually. Each
  * delivered reminder is counted on the record.
  *
+ * Approval policy can be routed dynamically: `roles` declares inheritable roles
+ * that resolve alongside groups, and ordered `routing` rules match a request's
+ * slot, action, version or requester to a template before slot bindings apply.
+ * When a reminder budget is exhausted, a configured `escalateTo` template takes
+ * over the pending record through the gate's `escalate` port: its quorum can
+ * only rise, its TTL starts a fresh window at the escalation time, and the
+ * control API can also escalate one record manually.
+ *
  * When a ledger file is configured, every mutation is written through an
  * atomically replaced JSON document before memory changes, so a restart keeps
  * pending requests and the full decision history. A missing file starts an
  * empty ledger; a file that is unreadable, malformed or holds an invalid record
  * fails startup with `E_EXTENSION_APPROVAL_STORE_FAILED` or
  * `E_EXTENSION_APPROVAL_STORE_CORRUPT` rather than silently forgetting which
- * actions were approved. Schemas 1 and 2 still load; a schema-1 single decision
- * is projected into one signature and the next write upgrades the file to the
- * current schema.
+ * actions were approved. Schemas 1 through 4 still load; a schema-1 single
+ * decision is projected into one signature and the next write upgrades the file
+ * to the current schema.
  */
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -97,7 +105,7 @@ export const MAX_EXTENSION_APPROVAL_RECORDS = 500;
 export const EXTENSION_APPROVAL_FILE = 'extension-approvals.json';
 
 /** Schema version written to a ledger file. */
-export const EXTENSION_APPROVAL_STORE_SCHEMA = 4;
+export const EXTENSION_APPROVAL_STORE_SCHEMA = 5;
 
 /** Oldest ledger schema still accepted on read; schema 1 records gain a derived single signature. */
 const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA = 1;
@@ -107,6 +115,9 @@ const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V2 = 2;
 
 /** Schema 3 ledgers lack reminder counters and read with none recorded. */
 const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V3 = 3;
+
+/** Schema 4 ledgers lack escalation stamps and read with none recorded. */
+const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V4 = 4;
 
 /** How long a pending approval stays actionable when no TTL is configured. */
 export const DEFAULT_EXTENSION_APPROVAL_TTL_MS = 86_400_000;
@@ -131,6 +142,12 @@ export const MAX_EXTENSION_APPROVAL_GROUPS = 32;
 
 /** Most named approval templates a deployment may define. */
 export const MAX_EXTENSION_APPROVAL_TEMPLATES = 16;
+
+/** Most named approver roles a deployment may define. */
+export const MAX_EXTENSION_APPROVAL_ROLES = 16;
+
+/** Most conditional approval routing rules a deployment may define. */
+export const MAX_EXTENSION_APPROVAL_ROUTES = 32;
 
 /** Default interval between reminders for one overdue pending approval. */
 export const DEFAULT_EXTENSION_APPROVAL_REMIND_INTERVAL_MS = 300_000;
@@ -193,6 +210,8 @@ const APPROVAL_SETTINGS_KEYS = new Set([
   'forbidSelfApproval',
   'templates',
   'slotTemplates',
+  'roles',
+  'routing',
   'reminder',
 ]);
 const APPROVAL_POLICY_KEYS = new Set([
@@ -208,7 +227,10 @@ const APPROVAL_TEMPLATE_KEYS = new Set([
   'forbidSelfApproval',
   'policies',
 ]);
-const APPROVAL_REMINDER_KEYS = new Set(['intervalMs', 'maxAttempts']);
+const APPROVAL_REMINDER_KEYS = new Set(['intervalMs', 'maxAttempts', 'escalateTo']);
+const APPROVAL_ROLE_KEYS = new Set(['inherits', 'members']);
+const APPROVAL_ROUTE_KEYS = new Set(['when', 'template']);
+const APPROVAL_ROUTE_CONDITION_KEYS = new Set(['slotId', 'action', 'version', 'requestedBy']);
 const DECISION_BODY_KEYS = new Set(['decidedBy', 'reason']);
 const GATE_DECISION_KEYS = new Set(['decision', 'reason']);
 const WEBHOOK_OPTION_KEYS = new Set(['url', 'token', 'timeoutMs', 'fetch']);
@@ -236,6 +258,8 @@ const STORED_APPROVAL_KEYS = new Set([
   'expiredAt',
   'reminders',
   'lastRemindedAt',
+  'escalatedAt',
+  'escalatedTemplate',
 ]);
 const STORED_SIGNATURE_KEYS = new Set(['approver', 'decidedAt', 'reason']);
 
@@ -281,6 +305,20 @@ export interface ExtensionLifecycleApprovalReminder {
   readonly remindedAt: number;
 }
 
+/** Context handed to a gate when a pending approval escalates to another template. */
+export interface ExtensionLifecycleApprovalEscalation {
+  /** The pending approval being escalated. */
+  readonly approvalId: string;
+  /** Approval template the request escalates to. */
+  readonly template: string;
+  /** Reminder deliveries recorded before the escalation, which exhausted the budget. */
+  readonly attempt: number;
+  /** Epoch ms when the action was first requested. */
+  readonly requestedAt: number;
+  /** Epoch ms when the escalation is being delivered. */
+  readonly escalatedAt: number;
+}
+
 /** A port a deployment implements to approve lifecycle actions. */
 export interface ExtensionLifecycleGate {
   authorize(
@@ -294,6 +332,16 @@ export interface ExtensionLifecycleGate {
   remind?(
     request: ExtensionLifecycleApprovalRequest,
     reminder: ExtensionLifecycleApprovalReminder,
+  ): Promise<void> | void;
+  /**
+   * Optional escalation port. When provided, a pending approval whose reminder
+   * budget is exhausted (or that is escalated manually) is handed to another
+   * approval template; a failure from this call leaves the record pending and
+   * un-escalated so a later pass can retry it.
+   */
+  escalate?(
+    request: ExtensionLifecycleApprovalRequest,
+    escalation: ExtensionLifecycleApprovalEscalation,
   ): Promise<void> | void;
 }
 
@@ -323,12 +371,52 @@ export interface ExtensionApprovalTemplate {
   readonly policies?: Partial<Record<ExtensionLifecycleAction, ExtensionApprovalPolicy>>;
 }
 
+/** One named approver role whose members resolve transitively through `inherits`. */
+export interface ExtensionApprovalRole {
+  /** Parent role names whose resolved actors this role inherits. */
+  readonly inherits?: readonly string[];
+  /** Actors and `@group` references directly granted this role. */
+  readonly members?: readonly string[];
+}
+
+/** Conditions selecting an approval template for a lifecycle request. */
+export interface ExtensionApprovalRouteCondition {
+  /** Extension slot the request targets. */
+  readonly slotId?: string;
+  /** Lifecycle action the request runs. */
+  readonly action?: ExtensionLifecycleAction;
+  /** Exact extension version the request targets. */
+  readonly version?: string;
+  /** Actor that requested the action. */
+  readonly requestedBy?: string;
+}
+
+/** One ordered conditional routing rule; the first matching rule selects its template. */
+export interface ExtensionApprovalRoute {
+  /** Every listed condition must match; at least one condition is required. */
+  readonly when: ExtensionApprovalRouteCondition;
+  /** Defined template that governs matching requests. */
+  readonly template: string;
+}
+
+/** Request facts consulted when resolving the policy for a gated action. */
+export interface ExtensionApprovalPolicyContext {
+  /** Extension version the request targets, matched by routing conditions. */
+  readonly version?: string;
+  /** Actor that requested the action, matched by routing conditions. */
+  readonly requestedBy?: string;
+  /** Template overriding routing and slot bindings, used for escalated records. */
+  readonly template?: string;
+}
+
 /** Overdue reminder delivery settings for pending approvals. */
 export interface ExtensionApprovalReminderSettings {
   /** Minimum age since the request or previous reminder before a reminder is due, in milliseconds. */
   readonly intervalMs?: number;
   /** Most automatic reminders one record may receive; manual reminders also count toward it. */
   readonly maxAttempts?: number;
+  /** Approval template that takes over a pending record once the reminder budget is exhausted. */
+  readonly escalateTo?: string;
 }
 
 /** Settings for gating lifecycle actions; `actions` defaults to every action. */
@@ -353,6 +441,14 @@ export interface ExtensionApprovalSettings {
   readonly templates?: Readonly<Record<string, ExtensionApprovalTemplate>>;
   /** Slot-to-template bindings; a mapped slot resolves approval policy from its template. */
   readonly slotTemplates?: Readonly<Partial<Record<string, string>>>;
+  /**
+   * Named approver roles, distinct from `approverGroups` names; a role inherits
+   * the resolved actors of the roles in `inherits` and adds its own `members`.
+   * Roles are referenced as `@name` anywhere groups are accepted.
+   */
+  readonly roles?: Readonly<Record<string, ExtensionApprovalRole>>;
+  /** Ordered routing rules; the first matching rule selects a template over slot bindings. */
+  readonly routing?: readonly ExtensionApprovalRoute[];
   /** Overdue pending-approval reminders through the gate's `remind` port. */
   readonly reminder?: ExtensionApprovalReminderSettings;
   /** Refuse a decision by the actor that requested the action; defaults to false. */
@@ -378,6 +474,8 @@ export interface ResolvedExtensionApprovalTemplate {
 export interface ResolvedExtensionApprovalReminder {
   readonly intervalMs: number;
   readonly maxAttempts: number;
+  /** Named template selected for escalation, absent when escalation is disabled. */
+  readonly escalateTo?: string;
 }
 
 /** Approval settings after parsing, with every option materialised. */
@@ -396,6 +494,10 @@ export interface ResolvedExtensionApprovalSettings {
   readonly templates: Readonly<Record<string, ResolvedExtensionApprovalTemplate>>;
   /** Slot-to-template bindings; empty when no slot selects a template. */
   readonly slotTemplates: Readonly<Partial<Record<string, string>>>;
+  /** Configured roles as validated; omitted when no roles are defined. */
+  readonly roles?: Readonly<Record<string, ExtensionApprovalRole>>;
+  /** Parsed conditional routing rules in evaluation order; empty when none are defined. */
+  readonly routing: readonly ExtensionApprovalRoute[];
   /** Resolved reminder policy, absent when reminders are not configured. */
   readonly reminder?: ResolvedExtensionApprovalReminder;
   readonly forbidSelfApproval: boolean;
@@ -433,6 +535,10 @@ export interface ExtensionApprovalRecord {
   readonly reminders?: number;
   /** When the most recent reminder was delivered. */
   readonly lastRemindedAt?: number;
+  /** When the record was escalated to another approval template. */
+  readonly escalatedAt?: number;
+  /** Approval template that took over the record after escalation. */
+  readonly escalatedTemplate?: string;
 }
 
 /** Options for one approval ledger. */
@@ -473,12 +579,16 @@ export interface ExtensionApprovalSweeperOptions {
 export interface ExtensionApprovalReminderOptions {
   /** Ledger whose overdue pending records are reminded. */
   readonly ledger: ExtensionApprovalLedger;
-  /** Gate that receives reminders; must implement `remind`. */
+  /** Gate that receives reminders; must implement `remind`, and `escalate` when escalation is configured. */
   readonly gate: ExtensionLifecycleGate;
   /** Minimum age between reminders, in milliseconds; defaults to five minutes. */
   readonly intervalMs?: number;
   /** Most reminders one record may receive; defaults to three. */
   readonly maxAttempts?: number;
+  /** Template to escalate a record to once its reminder budget is exhausted. */
+  readonly escalateTo?: string;
+  /** Resolved templates used to resolve the escalation template's policy per action. */
+  readonly templates?: Readonly<Record<string, ResolvedExtensionApprovalTemplate>>;
 }
 
 /** Parsed body of an approve or reject request. */
@@ -665,6 +775,188 @@ function expandApproverGroups(
   return Object.freeze(Object.fromEntries(expanded));
 }
 
+/** Validate named approver roles; inherited role names are resolved separately. */
+function parseApproverRoles(
+  raw: unknown,
+  groups: Readonly<Record<string, readonly string[]>>,
+  path: string,
+): Readonly<Record<string, ExtensionApprovalRole>> {
+  if (!isPlainObject(raw)) {
+    throw new ConfigError(path, 'must be an object mapping role names to role definitions');
+  }
+  const entries = Object.entries(raw);
+  if (entries.length > MAX_EXTENSION_APPROVAL_ROLES) {
+    throw new ConfigError(path, `must define at most ${MAX_EXTENSION_APPROVAL_ROLES} roles`);
+  }
+  const roles: Record<string, ExtensionApprovalRole> = {};
+  for (const [name, rawRole] of entries) {
+    const rolePath = `${path}.${name}`;
+    if (!APPROVER_GROUP_NAME_PATTERN.test(name)) {
+      throw new ConfigError(
+        rolePath,
+        'must be a role name starting with a letter and using letters, digits, dots, underscores or hyphens',
+      );
+    }
+    if (Object.hasOwn(groups, name)) {
+      throw new ConfigError(rolePath, 'must not reuse an approver group name');
+    }
+    if (!isPlainObject(rawRole)) {
+      throw new ConfigError(rolePath, 'must be an object');
+    }
+    for (const key of Object.keys(rawRole)) {
+      if (!APPROVAL_ROLE_KEYS.has(key)) {
+        throw new ConfigError(`${rolePath}.${key}`, 'is not a supported field');
+      }
+    }
+    const rawInherits = rawRole['inherits'];
+    let inherits: readonly string[] | undefined;
+    if (rawInherits !== undefined) {
+      if (
+        !Array.isArray(rawInherits) ||
+        rawInherits.length === 0 ||
+        rawInherits.length > MAX_EXTENSION_APPROVAL_ROLES
+      ) {
+        throw new ConfigError(
+          `${rolePath}.inherits`,
+          `must be a non-empty array of at most ${MAX_EXTENSION_APPROVAL_ROLES} role names`,
+        );
+      }
+      const seen = new Set<string>();
+      const parents: string[] = [];
+      for (const parent of rawInherits) {
+        if (typeof parent !== 'string' || !APPROVER_GROUP_NAME_PATTERN.test(parent)) {
+          throw new ConfigError(
+            `${rolePath}.inherits`,
+            'must contain role names starting with a letter and using letters, digits, dots, underscores or hyphens',
+          );
+        }
+        if (seen.has(parent)) {
+          throw new ConfigError(`${rolePath}.inherits`, 'must not contain duplicates');
+        }
+        seen.add(parent);
+        parents.push(parent);
+      }
+      inherits = Object.freeze(parents);
+    }
+    const rawMembers = rawRole['members'];
+    let members: readonly string[] | undefined;
+    if (rawMembers !== undefined) {
+      if (
+        !Array.isArray(rawMembers) ||
+        rawMembers.length === 0 ||
+        rawMembers.length > MAX_EXTENSION_APPROVAL_APPROVERS
+      ) {
+        throw new ConfigError(
+          `${rolePath}.members`,
+          `must be a non-empty array of at most ${MAX_EXTENSION_APPROVAL_APPROVERS} actors`,
+        );
+      }
+      const seen = new Set<string>();
+      const actors: string[] = [];
+      for (const member of rawMembers) {
+        if (
+          typeof member !== 'string' ||
+          member.length === 0 ||
+          member.length > MAX_DECIDER_LENGTH
+        ) {
+          throw new ConfigError(
+            `${rolePath}.members`,
+            `must contain actors of at most ${MAX_DECIDER_LENGTH} characters`,
+          );
+        }
+        if (member.startsWith('@')) {
+          const reference = member.slice(1);
+          if (!APPROVER_GROUP_NAME_PATTERN.test(reference)) {
+            throw new ConfigError(
+              `${rolePath}.members`,
+              'must reference groups as @name using letters, digits, dots, underscores or hyphens',
+            );
+          }
+          if (!Object.hasOwn(groups, reference)) {
+            throw new ConfigError(`${rolePath}.members`, `references unknown approver group ${member}`);
+          }
+        }
+        if (seen.has(member)) {
+          throw new ConfigError(`${rolePath}.members`, 'must not contain duplicates');
+        }
+        seen.add(member);
+        actors.push(member);
+      }
+      members = Object.freeze(actors);
+    }
+    if (inherits === undefined && members === undefined) {
+      throw new ConfigError(rolePath, 'must define inherits or members');
+    }
+    roles[name] = Object.freeze({
+      ...(inherits === undefined ? {} : { inherits }),
+      ...(members === undefined ? {} : { members }),
+    });
+  }
+  return Object.freeze(roles);
+}
+
+/**
+ * Expand roles transitively through `inherits`, folding in direct members and
+ * `@group` references. Cycles, unknown parents and expansions above
+ * `MAX_EXTENSION_APPROVAL_APPROVERS` fail with a named `ConfigError`.
+ */
+function expandApproverRoles(
+  roles: Readonly<Record<string, ExtensionApprovalRole>>,
+  groups: Readonly<Record<string, readonly string[]>>,
+  path: string,
+): Readonly<Record<string, readonly string[]>> {
+  const expanded = new Map<string, readonly string[]>();
+  const visiting = new Set<string>();
+  const expand = (name: string, rolePath: string): readonly string[] => {
+    const cached = expanded.get(name);
+    if (cached !== undefined) return cached;
+    if (visiting.has(name)) {
+      throw new ConfigError(rolePath, `approver role cycle reaches ${name}`);
+    }
+    visiting.add(name);
+    const role = roles[name] as ExtensionApprovalRole;
+    const actors = new Set<string>();
+    for (const parent of role.inherits ?? []) {
+      if (!Object.hasOwn(roles, parent)) {
+        throw new ConfigError(rolePath, `inherits unknown approver role ${parent}`);
+      }
+      for (const actor of expand(parent, rolePath)) actors.add(actor);
+    }
+    for (const member of role.members ?? []) {
+      if (member.startsWith('@')) {
+        for (const actor of groups[member.slice(1)] ?? []) actors.add(actor);
+      } else {
+        actors.add(member);
+      }
+    }
+    visiting.delete(name);
+    if (actors.size > MAX_EXTENSION_APPROVAL_APPROVERS) {
+      throw new ConfigError(
+        rolePath,
+        `must resolve to at most ${MAX_EXTENSION_APPROVAL_APPROVERS} distinct actors`,
+      );
+    }
+    const resolved = Object.freeze([...actors]);
+    expanded.set(name, resolved);
+    return resolved;
+  };
+  for (const name of Object.keys(roles)) {
+    expand(name, `${path}.${name}`);
+  }
+  return Object.freeze(Object.fromEntries(expanded));
+}
+
+/** Merge expanded groups and roles into one `@name` lookup table. */
+function mergeApproverRefs(
+  groups: Readonly<Record<string, readonly string[]>> | undefined,
+  roles: Readonly<Record<string, readonly string[]>>,
+): Readonly<Record<string, readonly string[]>> {
+  if (groups === undefined) return roles;
+  return Object.freeze(
+    Object.fromEntries([...Object.entries(groups), ...Object.entries(roles)]),
+  );
+}
+
 /**
  * Validate an approver allowlist whose entries are actors or `@group` references.
  *
@@ -790,8 +1082,11 @@ function parseExtensionApprovalPolicy(
   });
 }
 
-/** Validate reminder settings: bounded interval and automatic attempt budget. */
-function parseApprovalReminderSettings(raw: unknown): ResolvedExtensionApprovalReminder {
+/** Validate reminder settings: bounded interval, attempt budget and escalation target. */
+function parseApprovalReminderSettings(
+  raw: unknown,
+  templates: Readonly<Record<string, ResolvedExtensionApprovalTemplate>>,
+): ResolvedExtensionApprovalReminder {
   if (!isPlainObject(raw)) {
     throw new ConfigError('extensionLifecycle.approvals.reminder', 'must be an object');
   }
@@ -820,7 +1115,26 @@ function parseApprovalReminderSettings(raw: unknown): ResolvedExtensionApprovalR
           MIN_EXTENSION_APPROVAL_REMIND_ATTEMPTS,
           MAX_EXTENSION_APPROVAL_REMIND_ATTEMPTS,
         );
-  return Object.freeze({ intervalMs, maxAttempts });
+  const rawEscalateTo = raw['escalateTo'];
+  let escalateTo: string | undefined;
+  if (rawEscalateTo !== undefined) {
+    if (
+      typeof rawEscalateTo !== 'string' ||
+      !APPROVER_GROUP_NAME_PATTERN.test(rawEscalateTo) ||
+      !Object.hasOwn(templates, rawEscalateTo)
+    ) {
+      throw new ConfigError(
+        'extensionLifecycle.approvals.reminder.escalateTo',
+        'must reference a defined approval template',
+      );
+    }
+    escalateTo = rawEscalateTo;
+  }
+  return Object.freeze({
+    intervalMs,
+    maxAttempts,
+    ...(escalateTo === undefined ? {} : { escalateTo }),
+  });
 }
 
 /** Validate named slot templates and resolve their defaults and per-action overrides. */
@@ -922,29 +1236,145 @@ function parseSlotTemplates(
   return Object.freeze(bindings);
 }
 
-/**
- * Resolve the approval policy that governs one action, or the globals when
- * `action` is `null` (for example a record whose slot is not yet known).
- *
- * When `slotId` is supplied and bound to a template, the template governs the
- * slot: its per-action override wins, otherwise its resolved defaults apply.
- * Unmapped slots keep the deployment-wide policies.
- */
-export function resolveExtensionApprovalPolicy(
+/** Validate ordered conditional routing rules against defined templates. */
+function parseApprovalRouting(
+  raw: unknown,
+  templates: Readonly<Record<string, ResolvedExtensionApprovalTemplate>>,
+  actions: readonly ExtensionLifecycleAction[],
+  path: string,
+): readonly ExtensionApprovalRoute[] {
+  if (!Array.isArray(raw)) {
+    throw new ConfigError(path, 'must be an array of routing rules');
+  }
+  if (raw.length > MAX_EXTENSION_APPROVAL_ROUTES) {
+    throw new ConfigError(path, `must define at most ${MAX_EXTENSION_APPROVAL_ROUTES} routes`);
+  }
+  const routes: ExtensionApprovalRoute[] = [];
+  raw.forEach((entry: unknown, index: number) => {
+    const routePath = `${path}[${index}]`;
+    if (!isPlainObject(entry)) {
+      throw new ConfigError(routePath, 'must be an object');
+    }
+    for (const key of Object.keys(entry)) {
+      if (!APPROVAL_ROUTE_KEYS.has(key)) {
+        throw new ConfigError(`${routePath}.${key}`, 'is not a supported field');
+      }
+    }
+    const template = entry['template'];
+    if (
+      typeof template !== 'string' ||
+      !APPROVER_GROUP_NAME_PATTERN.test(template) ||
+      !Object.hasOwn(templates, template)
+    ) {
+      throw new ConfigError(`${routePath}.template`, 'must reference a defined approval template');
+    }
+    const rawWhen = entry['when'];
+    if (!isPlainObject(rawWhen)) {
+      throw new ConfigError(`${routePath}.when`, 'must be an object');
+    }
+    const entries = Object.entries(rawWhen);
+    if (entries.length === 0) {
+      throw new ConfigError(`${routePath}.when`, 'must define at least one condition');
+    }
+    const when: Record<string, unknown> = {};
+    for (const [key, value] of entries) {
+      if (!APPROVAL_ROUTE_CONDITION_KEYS.has(key)) {
+        throw new ConfigError(`${routePath}.when.${key}`, 'is not a supported field');
+      }
+      const fieldPath = `${routePath}.when.${key}`;
+      if (key === 'slotId') {
+        if (typeof value !== 'string' || !EXTENSION_SLOT_IDS.includes(value)) {
+          throw new ConfigError(fieldPath, 'must name a known extension slot');
+        }
+      } else if (key === 'action') {
+        if (typeof value !== 'string' || !(EXTENSION_LIFECYCLE_ACTIONS as readonly string[]).includes(value)) {
+          throw new ConfigError(fieldPath, 'must name a lifecycle action');
+        }
+        if (!actions.includes(value as ExtensionLifecycleAction)) {
+          throw new ConfigError(fieldPath, 'must target an action listed in actions');
+        }
+      } else if (key === 'version') {
+        if (typeof value !== 'string' || !EXTENSION_VERSION_PATTERN.test(value)) {
+          throw new ConfigError(fieldPath, 'must be a semantic version string');
+        }
+      } else {
+        if (typeof value !== 'string' || value.length === 0 || value.length > MAX_DECIDER_LENGTH) {
+          throw new ConfigError(
+            fieldPath,
+            `must be a non-empty string of at most ${MAX_DECIDER_LENGTH} characters`,
+          );
+        }
+      }
+      when[key] = value;
+    }
+    routes.push(
+      Object.freeze({
+        when: Object.freeze(when) as ExtensionApprovalRouteCondition,
+        template,
+      }),
+    );
+  });
+  return Object.freeze(routes);
+}
+
+/** Whether every condition a routing rule lists matches the request facts. */
+function matchesApprovalRoute(
+  when: ExtensionApprovalRouteCondition,
+  action: ExtensionLifecycleAction | null,
+  slotId: string | null | undefined,
+  context: ExtensionApprovalPolicyContext | undefined,
+): boolean {
+  if (when.action !== undefined && when.action !== action) return false;
+  if (when.slotId !== undefined && when.slotId !== slotId) return false;
+  if (when.version !== undefined && when.version !== context?.version) return false;
+  if (when.requestedBy !== undefined && when.requestedBy !== context?.requestedBy) return false;
+  return true;
+}
+
+/** Pick the template governing a request: explicit override, first matching route, then slot binding. */
+function resolveApprovalTemplate(
   settings: ResolvedExtensionApprovalSettings,
   action: ExtensionLifecycleAction | null,
-  slotId?: string | null,
-): ResolvedExtensionApprovalPolicy {
-  const templateName =
+  slotId: string | null | undefined,
+  context: ExtensionApprovalPolicyContext | undefined,
+): ResolvedExtensionApprovalTemplate | undefined {
+  const explicit = context?.template;
+  if (explicit !== undefined && Object.hasOwn(settings.templates, explicit)) {
+    return settings.templates[explicit];
+  }
+  for (const route of settings.routing) {
+    if (matchesApprovalRoute(route.when, action, slotId, context)) {
+      const template = settings.templates[route.template];
+      if (template !== undefined) return template;
+    }
+  }
+  const slotName =
     slotId === undefined ||
     slotId === null ||
     !Object.hasOwn(settings.slotTemplates, slotId)
       ? undefined
       : settings.slotTemplates[slotId];
-  const template =
-    templateName === undefined || !Object.hasOwn(settings.templates, templateName)
-      ? undefined
-      : settings.templates[templateName];
+  if (slotName === undefined || !Object.hasOwn(settings.templates, slotName)) return undefined;
+  return settings.templates[slotName];
+}
+
+/**
+ * Resolve the approval policy that governs one action, or the globals when
+ * `action` is `null` (for example a record whose slot is not yet known).
+ *
+ * Precedence: an explicit `context.template` (used for escalated records),
+ * then the first matching rule in `routing` (matching any of slot, action,
+ * version or requester), then the slot's template from `slotTemplates`, then
+ * the deployment-wide per-action policy and defaults. A chosen template's
+ * per-action override wins over its resolved defaults.
+ */
+export function resolveExtensionApprovalPolicy(
+  settings: ResolvedExtensionApprovalSettings,
+  action: ExtensionLifecycleAction | null,
+  slotId?: string | null,
+  context?: ExtensionApprovalPolicyContext,
+): ResolvedExtensionApprovalPolicy {
+  const template = resolveApprovalTemplate(settings, action, slotId, context);
   if (template !== undefined) {
     const scoped = action === null ? undefined : template.policies[action];
     return scoped ?? template.defaults;
@@ -1008,6 +1438,15 @@ export function parseExtensionApprovalSettings(value: unknown): ResolvedExtensio
     approverGroups = parseApproverGroups(rawGroups, groupsPath);
     expandedGroups = expandApproverGroups(approverGroups, groupsPath);
   }
+  const rawRoles = value['roles'];
+  let rolesConfigured: Readonly<Record<string, ExtensionApprovalRole>> | undefined;
+  let resolvedRoles: Readonly<Record<string, readonly string[]>> = Object.freeze({});
+  if (rawRoles !== undefined) {
+    const rolesPath = 'extensionLifecycle.approvals.roles';
+    rolesConfigured = parseApproverRoles(rawRoles, approverGroups ?? {}, rolesPath);
+    resolvedRoles = expandApproverRoles(rolesConfigured, expandedGroups ?? {}, rolesPath);
+  }
+  const refs = mergeApproverRefs(expandedGroups, resolvedRoles);
   const rawTtl = value['ttlMs'];
   const ttlMs =
     rawTtl === undefined
@@ -1032,7 +1471,7 @@ export function parseExtensionApprovalSettings(value: unknown): ResolvedExtensio
   const approvers =
     rawApprovers === undefined
       ? undefined
-      : parseApproverRefs(rawApprovers, 'extensionLifecycle.approvals.approvers', expandedGroups);
+      : parseApproverRefs(rawApprovers, 'extensionLifecycle.approvals.approvers', refs);
   const rawForbid = value['forbidSelfApproval'];
   let forbidSelfApproval = false;
   if (rawForbid !== undefined) {
@@ -1067,7 +1506,7 @@ export function parseExtensionApprovalSettings(value: unknown): ResolvedExtensio
       scoped[action as ExtensionLifecycleAction] = parseExtensionApprovalPolicy(
         rawPolicy,
         policyPath,
-        expandedGroups,
+        refs,
         defaults,
       );
     }
@@ -1080,7 +1519,7 @@ export function parseExtensionApprovalSettings(value: unknown): ResolvedExtensio
       : parseApprovalTemplates(
           rawTemplates,
           'extensionLifecycle.approvals.templates',
-          expandedGroups,
+          refs,
           actions,
           defaults,
         );
@@ -1089,14 +1528,30 @@ export function parseExtensionApprovalSettings(value: unknown): ResolvedExtensio
     rawSlotTemplates === undefined
       ? Object.freeze({})
       : parseSlotTemplates(rawSlotTemplates, templates);
+  const rawRouting = value['routing'];
+  const routing: readonly ExtensionApprovalRoute[] =
+    rawRouting === undefined
+      ? Object.freeze([])
+      : parseApprovalRouting(
+          rawRouting,
+          templates,
+          actions,
+          'extensionLifecycle.approvals.routing',
+        );
   const rawReminder = value['reminder'];
   let reminder: ResolvedExtensionApprovalReminder | undefined;
   if (rawReminder !== undefined) {
-    reminder = parseApprovalReminderSettings(rawReminder);
+    reminder = parseApprovalReminderSettings(rawReminder, templates);
     if (typeof gate.remind !== 'function') {
       throw new ConfigError(
         'extensionLifecycle.approvals.reminder',
         'requires a gate with a remind function',
+      );
+    }
+    if (reminder.escalateTo !== undefined && typeof gate.escalate !== 'function') {
+      throw new ConfigError(
+        'extensionLifecycle.approvals.reminder.escalateTo',
+        'requires a gate with an escalate function',
       );
     }
   }
@@ -1110,6 +1565,8 @@ export function parseExtensionApprovalSettings(value: unknown): ResolvedExtensio
     policies,
     templates,
     slotTemplates,
+    ...(rolesConfigured === undefined ? {} : { roles: rolesConfigured }),
+    routing,
     ...(reminder === undefined ? {} : { reminder }),
     forbidSelfApproval,
   });
@@ -1298,6 +1755,16 @@ export function createWebhookExtensionGate(options: WebhookExtensionGateOptions)
         'x-nova-approval-reminder': String(reminder.attempt),
       });
       // A reminder only asks the external system to notify; its answer body is ignored.
+    },
+    async escalate(
+      request: ExtensionLifecycleApprovalRequest,
+      escalation: ExtensionLifecycleApprovalEscalation,
+    ): Promise<void> {
+      await post(request, {
+        'x-nova-approval-id': escalation.approvalId,
+        'x-nova-approval-escalation': escalation.template,
+      });
+      // An escalation only routes the request to its next level; its answer body is ignored.
     },
   });
 }
@@ -1537,6 +2004,27 @@ function parseStoredApprovalRecord(value: unknown): ExtensionApprovalRecord | nu
   ) {
     return null;
   }
+  const escalatedAtRaw = value['escalatedAt'];
+  const escalatedTemplateRaw = value['escalatedTemplate'];
+  let escalatedAt: number | undefined;
+  let escalatedTemplate: string | undefined;
+  if (escalatedAtRaw !== undefined || escalatedTemplateRaw !== undefined) {
+    if (
+      typeof escalatedAtRaw !== 'number' ||
+      !Number.isInteger(escalatedAtRaw) ||
+      escalatedAtRaw < requestedAt
+    ) {
+      return null;
+    }
+    if (
+      typeof escalatedTemplateRaw !== 'string' ||
+      !APPROVER_GROUP_NAME_PATTERN.test(escalatedTemplateRaw)
+    ) {
+      return null;
+    }
+    escalatedAt = escalatedAtRaw;
+    escalatedTemplate = escalatedTemplateRaw;
+  }
   let reminders: number | undefined;
   let lastRemindedAt: number | undefined;
   if (remindersRaw !== undefined || lastRemindedAtRaw !== undefined) {
@@ -1580,6 +2068,8 @@ function parseStoredApprovalRecord(value: unknown): ExtensionApprovalRecord | nu
     ...(expiredAt === undefined ? {} : { expiredAt: expiredAt as number }),
     ...(reminders === undefined ? {} : { reminders }),
     ...(lastRemindedAt === undefined ? {} : { lastRemindedAt }),
+    ...(escalatedAt === undefined ? {} : { escalatedAt }),
+    ...(escalatedTemplate === undefined ? {} : { escalatedTemplate }),
   });
 }
 
@@ -1633,6 +2123,7 @@ export class ExtensionApprovalStore {
     if (
       !isPlainObject(parsed) ||
       (parsed['schema'] !== EXTENSION_APPROVAL_STORE_SCHEMA &&
+        parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V4 &&
         parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V3 &&
         parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V2 &&
         parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA) ||
@@ -1971,6 +2462,91 @@ export class ExtensionApprovalLedger {
   }
 
   /**
+   * Escalate one pending request to another approval template.
+   *
+   * Escalation is monotonic in quorum: the required approvals become the
+   * larger of the record's current requirement and the template's policy.
+   * The record adopts the template's TTL as a fresh window starting at
+   * `escalatedAt` and stamps the template name and time. Non-pending or
+   * already-escalated records answer `409 E_EXTENSION_APPROVAL_STATE`;
+   * timestamps before the request or last reminder are refused.
+   */
+  markEscalated(
+    approvalId: string,
+    escalatedAt: number,
+    template: string,
+    policy: ResolvedExtensionApprovalPolicy,
+  ): ExtensionApprovalRecord {
+    if (typeof escalatedAt !== 'number' || !Number.isInteger(escalatedAt) || escalatedAt < 0) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        'escalatedAt must be a non-negative integer timestamp',
+      );
+    }
+    if (typeof template !== 'string' || !APPROVER_GROUP_NAME_PATTERN.test(template)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'template must be a valid approval template name', {
+        template,
+      });
+    }
+    if (
+      !Number.isInteger(policy.requiredApprovals) ||
+      policy.requiredApprovals < MIN_EXTENSION_APPROVAL_QUORUM ||
+      policy.requiredApprovals > MAX_EXTENSION_APPROVAL_QUORUM
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `requiredApprovals must be an integer in [${MIN_EXTENSION_APPROVAL_QUORUM}, ${MAX_EXTENSION_APPROVAL_QUORUM}]`,
+        { requiredApprovals: policy.requiredApprovals },
+      );
+    }
+    if (
+      !Number.isInteger(policy.ttlMs) ||
+      policy.ttlMs < MIN_EXTENSION_APPROVAL_TTL_MS ||
+      policy.ttlMs > MAX_EXTENSION_APPROVAL_TTL_MS
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `ttlMs must be an integer in [${MIN_EXTENSION_APPROVAL_TTL_MS}, ${MAX_EXTENSION_APPROVAL_TTL_MS}]`,
+        { ttlMs: policy.ttlMs },
+      );
+    }
+    return this.#mutate(() => {
+      const projected = this.#project(this.#require(approvalId));
+      if (projected.state !== 'pending') {
+        throw new NovaError(
+          'E_EXTENSION_APPROVAL_STATE',
+          `extension approval ${approvalId} is already ${projected.state}`,
+          { approvalId, state: projected.state },
+        );
+      }
+      if (projected.escalatedAt !== undefined) {
+        throw new NovaError(
+          'E_EXTENSION_APPROVAL_STATE',
+          `extension approval ${approvalId} is already escalated`,
+          { approvalId, state: 'escalated' },
+        );
+      }
+      const floor = projected.lastRemindedAt ?? projected.requestedAt;
+      if (escalatedAt < floor) {
+        throw new NovaError(
+          'E_VALIDATION_FAILED',
+          'escalatedAt must not precede the request or the last reminder',
+          { approvalId, escalatedAt, floor },
+        );
+      }
+      const next: ExtensionApprovalRecord = Object.freeze({
+        ...projected,
+        requiredApprovals: Math.max(projected.requiredApprovals, policy.requiredApprovals),
+        ttlMs: policy.ttlMs,
+        escalatedAt,
+        escalatedTemplate: template,
+      });
+      this.#write(this.#replace(this.#snapshot(), next));
+      return next;
+    });
+  }
+
+  /**
    * Durably settle every pending record past its TTL as `expired`.
    *
    * Returns how many records changed. A durable ledger reloads under its lock
@@ -2016,7 +2592,8 @@ export class ExtensionApprovalLedger {
   #project(record: ExtensionApprovalRecord): ExtensionApprovalRecord {
     if (record.state !== 'pending') return record;
     const ttlMs = record.ttlMs ?? this.#ttlMs;
-    const expiresAt = record.requestedAt + ttlMs;
+    const base = record.escalatedAt ?? record.requestedAt;
+    const expiresAt = base + ttlMs;
     if (this.#now() < expiresAt) return record;
     return Object.freeze({ ...record, state: 'expired' as const, expiredAt: expiresAt });
   }
@@ -2187,6 +2764,8 @@ const REMINDER_OPTION_KEYS: ReadonlySet<string> = new Set([
   'gate',
   'intervalMs',
   'maxAttempts',
+  'escalateTo',
+  'templates',
 ]);
 
 /**
@@ -2199,10 +2778,20 @@ const REMINDER_OPTION_KEYS: ReadonlySet<string> = new Set([
  * restart or a shared ledger continues from the recorded attempt count. A
  * failed delivery is left uncounted and retried on the next interval; a
  * record decided while the reminder was in flight is skipped, never revived.
+ *
+ * With `escalateTo` and a matching entry in `templates`, the reminder also
+ * escalates pending records whose reminder budget is exhausted and whose last
+ * reminder is at least one interval old: the gate's `escalate` port is called
+ * and, on success, the record moves to the escalation template's policy with a
+ * fresh TTL window. Failures leave the record pending and un-escalated so the
+ * next pass retries them.
  */
 export class ExtensionApprovalReminder {
   readonly #ledger: ExtensionApprovalLedger;
   readonly #remind: NonNullable<ExtensionLifecycleGate['remind']>;
+  readonly #escalate: NonNullable<ExtensionLifecycleGate['escalate']> | null;
+  readonly #escalateTo: string | undefined;
+  readonly #templates: Readonly<Record<string, ResolvedExtensionApprovalTemplate>>;
   readonly #intervalMs: number;
   readonly #maxAttempts: number;
   #timer: ReturnType<typeof setInterval> | null = null;
@@ -2231,6 +2820,50 @@ export class ExtensionApprovalReminder {
     this.#ledger = ledger;
     const remind = gate['remind'].bind(gate);
     this.#remind = (request, reminder) => remind(request, reminder);
+    const escalateToValue = options['escalateTo'];
+    let escalate:
+      | ((
+          request: ExtensionLifecycleApprovalRequest,
+          escalation: ExtensionLifecycleApprovalEscalation,
+        ) => Promise<void> | void)
+      | null = null;
+    let escalateTo: string | undefined;
+    let templates: Readonly<Record<string, ResolvedExtensionApprovalTemplate>> = Object.freeze({});
+    if (escalateToValue !== undefined) {
+      if (typeof escalateToValue !== 'string' || !APPROVER_GROUP_NAME_PATTERN.test(escalateToValue)) {
+        throw new ConfigError(
+          'extensionApprovalReminder.escalateTo',
+          'must be a valid approval template name',
+        );
+      }
+      const templatesValue = options['templates'];
+      if (!isPlainObject(templatesValue) || !Object.hasOwn(templatesValue, escalateToValue)) {
+        throw new ConfigError(
+          'extensionApprovalReminder.templates',
+          'must define the escalation template',
+        );
+      }
+      const templateEntry = templatesValue[escalateToValue];
+      if (!isPlainObject(templateEntry) || !isPlainObject(templateEntry['defaults'])) {
+        throw new ConfigError(
+          'extensionApprovalReminder.templates',
+          'must hold resolved approval templates',
+        );
+      }
+      if (typeof gate['escalate'] !== 'function') {
+        throw new ConfigError(
+          'extensionApprovalReminder.gate',
+          'must provide an escalate function',
+        );
+      }
+      const escalateFn = gate['escalate'].bind(gate);
+      escalate = (request, escalation) => escalateFn(request, escalation);
+      escalateTo = escalateToValue;
+      templates = templatesValue as Readonly<Record<string, ResolvedExtensionApprovalTemplate>>;
+    }
+    this.#escalate = escalate;
+    this.#escalateTo = escalateTo;
+    this.#templates = templates;
     const intervalValue = options['intervalMs'];
     let intervalMs = DEFAULT_EXTENSION_APPROVAL_REMIND_INTERVAL_MS;
     if (intervalValue !== undefined) {
@@ -2282,6 +2915,11 @@ export class ExtensionApprovalReminder {
     return this.#maxAttempts;
   }
 
+  /** Escalation template, or `undefined` when escalation is disabled. */
+  get escalateTo(): string | undefined {
+    return this.#escalateTo;
+  }
+
   /** Arm the interval timer; calling `start()` twice keeps one timer. */
   start(): void {
     if (this.#timer !== null) return;
@@ -2289,8 +2927,9 @@ export class ExtensionApprovalReminder {
       if (this.#reminding) return;
       this.#reminding = true;
       void this.remindDueNow()
+        .then(() => this.escalateDueNow())
         .catch(() => {
-          // remindDueNow already isolates delivery failures; a ledger failure is retried next tick.
+          // Both passes isolate delivery failures; a ledger failure is retried next tick.
         })
         .finally(() => {
           this.#reminding = false;
@@ -2329,6 +2968,46 @@ export class ExtensionApprovalReminder {
       }
     }
     return delivered;
+  }
+
+  /**
+   * Escalate every pending record whose reminder budget is exhausted and
+   * whose last reminder is at least `intervalMs` old; answer how many records
+   * were escalated. Records already escalated, decided or expired are skipped,
+   * and per-record failures are left for the next pass without rejecting.
+   */
+  async escalateDueNow(): Promise<number> {
+    if (this.#escalate === null || this.#escalateTo === undefined) return 0;
+    const escalate = this.#escalate;
+    const templateName = this.#escalateTo;
+    const template = this.#templates[templateName] as ResolvedExtensionApprovalTemplate;
+    const now = Date.now();
+    const due = this.#ledger.list().filter((record) => {
+      if (record.state !== 'pending') return false;
+      if (record.escalatedAt !== undefined) return false;
+      if ((record.reminders ?? 0) < this.#maxAttempts) return false;
+      const last = record.lastRemindedAt ?? record.requestedAt;
+      return now - last >= this.#intervalMs;
+    });
+    let escalated = 0;
+    for (const record of due) {
+      try {
+        const escalatedAt = Date.now();
+        const policy = template.policies[record.action] ?? template.defaults;
+        await escalate(extensionApprovalRequestFromRecord(record), {
+          approvalId: record.id,
+          template: templateName,
+          attempt: record.reminders ?? 0,
+          requestedAt: record.requestedAt,
+          escalatedAt,
+        });
+        this.#ledger.markEscalated(record.id, escalatedAt, templateName, policy);
+        escalated += 1;
+      } catch {
+        // Leave the record pending and un-escalated so the next pass retries it.
+      }
+    }
+    return escalated;
   }
 
   async #deliver(record: ExtensionApprovalRecord): Promise<void> {

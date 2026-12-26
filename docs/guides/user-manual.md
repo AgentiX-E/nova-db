@@ -2560,9 +2560,9 @@ resources remain process-local.
 Extension lifecycle approval gates (D-N6bj) add human-in-the-loop and external-system
 authorization. `extensionLifecycle.approvals` is an optional closed `{gate, actions?,
 ttlMs?, requiredApprovals?, approvers?, approverGroups?, policies?, templates?,
-slotTemplates?, reminder?, forbidSelfApproval?}` object: `gate` provides
+slotTemplates?, reminder?, roles?, routing?, forbidSelfApproval?}` object: `gate` provides
 `authorize(request)` returning `{decision}` where `decision` is `allow`, `deny` or
-`pending` with an optional `reason`, and optionally `remind(request, reminder)` (D-N6e); `actions` narrows which of the eight lifecycle
+`pending` with an optional `reason`, optionally `remind(request, reminder)` (D-N6e) and optionally `escalate(request, escalation)` (D-N6f); `actions` narrows which of the eight lifecycle
 actions are gated and defaults to all eight; `ttlMs` is an integer in `[1000,
 604800000]` (default 86400000) bounding how long a pending approval stays actionable.
 Approval governance (D-N6bn) adds three more keys: `requiredApprovals` is an integer
@@ -2610,7 +2610,8 @@ requester under `forbidSelfApproval` answers `403` with `context.reason:
 wins over the principal, so single-approver deployments keep their existing requests.
 
 On a server, the approval ledger at `<dataDir>/extension-approvals.json` is a
-schema-3 JSON document shared across processes since D-N6by. Every read reloads the
+JSON document shared across processes since D-N6by (written as schema 5 since
+D-N6f; schema 1 through 4 still load). Every read reloads the
 document; every mutation takes a sibling `<file>.lock` created exclusively with mode
 `0600` (waiting up to `lockTimeoutMs`, default 2000 ms, reclaimed once older than
 `lockStaleMs`, default 10000 ms, or when its stat fails such as a dangling symlink),
@@ -2705,13 +2706,55 @@ the next mutation; schema 1, 2 and 3 documents still load (records without remin
 project `reminders: 0` and `lastRemindedAt: null`). `ExtensionLifecycleSurface.remindApproval(approvalId)`
 performs the manual resend in-process and returns the updated record.
 
+Approval role inheritance, conditional routing and automatic escalation (D-N6f)
+top the same gate with organisation-scale policies. `roles` maps up to 16 role names
+(matching the group-name pattern) to closed `{inherits?, members?}` objects: `inherits`
+is a non-empty duplicate-free list of at most 16 role names and `members` a non-empty
+duplicate-free list of at most 64 actor names or `@group` references to defined
+approver groups (at least one of the two must be present); a role name colliding with
+an approver group, an unknown role, a cycle (named with its `<roles>.<name>` path) or
+an expansion past 64 actors answers `ConfigError`. Roles expand transitively through
+their inheritance chains and merge with `approverGroups`, so `@name` resolves either
+kind wherever an approver list is accepted (`approvers`, `policies`, `templates`).
+`routing` is an array of at most 32 closed `{when, template}` rules (`[]` is valid):
+`when` carries at least one of `slotId` (the closed seven slot ids), `action` (one of
+the eight gated actions in `actions`), `version` (matching the extension version
+pattern) or `requestedBy` (1 to 128 characters), and `template` names a defined
+template. `resolveExtensionApprovalPolicy(settings, action, slotId?, context?)` now
+prefers an explicit `context.template` (set from an escalated record), then the first
+`routing` rule whose conditions all match `{version, requestedBy}`, then the slot
+binding, then the global policy and defaults. `reminder.escalateTo` names a defined
+template and requires the gate to expose `escalate(request, escalation)` with
+`{approvalId, template, attempt, requestedAt, escalatedAt}`, else parsing answers
+`ConfigError('extensionLifecycle.approvals.reminder', 'requires a gate with an
+escalate function')`; `createWebhookExtensionGate.escalate` POSTs the same request
+JSON with `x-nova-approval-id` and `x-nova-approval-escalation: <template>` headers,
+the same bearer token and timeout, ignores the body and fails on non-2xx.
+`ExtensionApprovalLedger.markEscalated(approvalId, escalatedAt, template, policy)`
+requires a pending record that was not escalated (`409 E_EXTENSION_APPROVAL_STATE`,
+`context.state: "escalated"` on a repeat), `escalatedAt` at or after the last reminder
+(or request), a template name and a policy within bounds, keeps the quorum at least
+the old value (`max(current, policy.requiredApprovals)`), adopts the template's
+`ttlMs` and restarts expiry from `escalatedAt`. Once a pending record has spent all
+`maxAttempts` reminders and another `intervalMs` passed since the last reminder (or
+request), `ExtensionApprovalReminder.escalateDueNow()` sends one escalation through
+the gate; only successful deliveries count and a failure waits for the next tick, and
+the timer runs reminders before escalations. Records are rewritten as schema 5 on the
+next mutation (optional `escalatedAt` and `escalatedTemplate` must be present together
+and valid, else the record is corrupt); schema 1 through 4 documents still load.
+`ExtensionLifecycleSurface.escalateApproval(approvalId)` and
+`POST /control/extensions/lifecycle/approvals/{approvalId}/escalate` expose the manual
+route: a successful call returns the updated record with the template's quorum, TTL
+and escalated fields.
+
 | Route | Behavior |
 |---|---|
-| `GET /control/extensions/lifecycle/approvals` | No query keys. Returns `{approvals}` oldest first with `{id, slotId, action, version, nodeId, details, state, requestedAt, requestReason?, requestedBy?, requiredApprovals, ttlMs?, signatures, decidedAt?, decidedBy?, reason?, executedAt?, failureCode?, expiredAt?, reminders?, lastRemindedAt?}`; `state` is `pending`, `approved`, `rejected`, `failed` or `expired` |
+| `GET /control/extensions/lifecycle/approvals` | No query keys. Returns `{approvals}` oldest first with `{id, slotId, action, version, nodeId, details, state, requestedAt, requestReason?, requestedBy?, requiredApprovals, ttlMs?, signatures, decidedAt?, decidedBy?, reason?, executedAt?, failureCode?, expiredAt?, reminders?, lastRemindedAt?, escalatedAt?, escalatedTemplate?}`; `state` is `pending`, `approved`, `rejected`, `failed` or `expired` |
 | `GET /control/extensions/lifecycle/approvals/{approvalId}` | No query keys. Returns `{approval}`; unknown ids answer `404 E_NOT_FOUND` with `context.approvalId` |
 | `POST /control/extensions/lifecycle/approvals/{approvalId}/approve` | Closed optional body `{decidedBy?, reason?}` (`decidedBy` at most 128 characters, `reason` at most 1024). Signs the request as the authenticated actor (or `decidedBy` when governance keys are absent). When the quorum is reached it executes the deferred action through the same body validation and returns `{approval, snapshot}` or `{approval, rollout}`; the record becomes `approved` with `executedAt`, or `failed` with `executedAt` and `failureCode` when execution refuses (the refusal is returned unchanged). Below quorum it returns `{approval}` and executes nothing. A repeated actor answers `409 E_EXTENSION_APPROVAL_DUPLICATE`; an unlisted or self-approving actor answers `403 E_EXTENSION_APPROVAL_FORBIDDEN`; a non-pending id answers `409 E_EXTENSION_APPROVAL_STATE` |
 | `POST /control/extensions/lifecycle/approvals/{approvalId}/reject` | Closed optional body `{decidedBy?, reason?}`. Vetoes the request, stores `rejected`, `decidedAt`, `decidedBy` and `reason` and returns `{approval}` without executing anything; a non-pending id answers `409 E_EXTENSION_APPROVAL_STATE` and the same actor policy answers `403`/`400` as above |
 | `POST /control/extensions/lifecycle/approvals/{approvalId}/remind` | No query keys and no body. Sends one reminder for a pending approval through the configured gate `remind` port and returns `{approval}` with the incremented `reminders` and fresh `lastRemindedAt`; an unknown id answers `404 E_NOT_FOUND`, a non-pending record answers `409 E_EXTENSION_APPROVAL_STATE`, and a missing or failing `remind` answers `502 E_EXTENSION_APPROVAL_GATE_FAILED` with `context.gateError` while leaving the record unchanged |
+| `POST /control/extensions/lifecycle/approvals/{approvalId}/escalate` | No query keys and no body. Escalates a pending approval to the `reminder.escalateTo` template through the configured gate `escalate` port and returns `{approval}` with the template `escalatedTemplate`, renewed `ttlMs`, monotonic `requiredApprovals` and fresh `escalatedAt`; an unknown id answers `404 E_NOT_FOUND`, a non-pending or already escalated record answers `409 E_EXTENSION_APPROVAL_STATE`, and a missing or failing `escalate` answers `502 E_EXTENSION_APPROVAL_GATE_FAILED` with `context.gateError` while leaving the record unchanged |
 | `POST /control/extensions/lifecycle/approvals/sweep` | No query keys. Durably settles every pending approval past `ttlMs` as `expired` with `expiredAt = requestedAt + ttlMs`, writes the document only when at least one record changed, and returns `{swept, approvals}` where `swept` is the number of records that changed in this call and `approvals` lists every record oldest first; an already-settled ledger answers `swept: 0` with the unchanged document |
 
 The approval routes require `extensionLifecycle` settings and answer `503
@@ -2734,7 +2777,7 @@ collections instead of failing.
 
 | Route | Behavior |
 |---|---|
-| `GET /workbench/extensions` | Closed query key `limit` in `[1, 200]` (default 50). Returns `{available, summary, slots, rollouts, events, approvals, leases, releases, audits}`: `summary` carries `available`, `nodeId`, `slots` (`total`, `busy`, `stateCounts`), `approvals`, `pendingApprovals`, `expiredApprovals`, `rollouts`, `readyRollouts`, `events`, `leases`, `releaseRunning`, `releaseTargets`, `releaseDrift`, `audits` and `failedAudits`; `slots` lists all seven closed slot ids with `{slotId, state, version, activeVersion, standbyVersion, installedVersions, busy, resources, restored}` (untouched slots are `absent` and answer `restored: false`; slots restored from the lifecycle checkpoint answer `restored: true` until this process mutates them); `events` and `approvals` are the newest `limit` records oldest first (each approval also carries `requestedBy`, `requiredApprovals`, `signatures`, `reminders` and `lastRemindedAt`); `leases` lists the seven upgrade leases, each carrying its `history` (same `{version, outcome, since, until}` entries as the control route, empty when none); `releases` is the release-watcher state or `null`, carrying `manifest`, `running`, `events`, `manifestBody` (manifest text bounded to 4096 characters, or `null` when unreadable), `manifestTruncated` (`boolean`), `targets` (declared slot targets sorted by slot id with `slotId`, `version`, resolved `entry` and active `currentVersion` or `null`) and `targetsValid` (`boolean`) |
+| `GET /workbench/extensions` | Closed query key `limit` in `[1, 200]` (default 50). Returns `{available, summary, slots, rollouts, events, approvals, leases, releases, audits}`: `summary` carries `available`, `nodeId`, `slots` (`total`, `busy`, `stateCounts`), `approvals`, `pendingApprovals`, `expiredApprovals`, `rollouts`, `readyRollouts`, `events`, `leases`, `releaseRunning`, `releaseTargets`, `releaseDrift`, `audits` and `failedAudits`; `slots` lists all seven closed slot ids with `{slotId, state, version, activeVersion, standbyVersion, installedVersions, busy, resources, restored}` (untouched slots are `absent` and answer `restored: false`; slots restored from the lifecycle checkpoint answer `restored: true` until this process mutates them); `events` and `approvals` are the newest `limit` records oldest first (each approval also carries `requestedBy`, `requiredApprovals`, `signatures`, `reminders`, `lastRemindedAt`, `escalatedAt` and `escalatedTemplate`); `leases` lists the seven upgrade leases, each carrying its `history` (same `{version, outcome, since, until}` entries as the control route, empty when none); `releases` is the release-watcher state or `null`, carrying `manifest`, `running`, `events`, `manifestBody` (manifest text bounded to 4096 characters, or `null` when unreadable), `manifestTruncated` (`boolean`), `targets` (declared slot targets sorted by slot id with `slotId`, `version`, resolved `entry` and active `currentVersion` or `null`) and `targetsValid` (`boolean`) |
 | `GET /workbench/extensions/slots/{slotId}` | Closed query key `limit`. Returns `{available, slot, events, approvals, lease, rollout, audits}` for one slot, narrowing events, approvals and audits to that slot and reporting its last recorded rollout; an unknown slot id answers `404 E_NOT_FOUND` with `context.slotId` |
 | `GET /workbench/extensions/approvals` | Closed query keys `state` (`pending`, `approved`, `rejected`, `failed`, `expired`) and `limit`. Returns `{available, approvals}` newest `limit` matching records oldest first; an unknown `state` answers `422 E_VIEW_BAD_INPUT` |
 | `GET /workbench/extensions/events` | Closed query key `limit`. Returns `{available, events}` newest `limit` lifecycle events oldest first |
@@ -2770,7 +2813,7 @@ pending approval (posting `{decidedBy: "workbench"}` and reloading the panel) an
 `fetch` and re-renders on every pushed snapshot. The summary line shows pending and
 expired approval counts, a multi-approval record's label prints `[n/m approvals]`
 so the progress towards its quorum is visible before the last approval executes it,
-and a record reminded at least once appends ` [reminded Nx]` (D-N6e).
+a record reminded at least once appends ` [reminded Nx]` (D-N6e), and a record escalated to a template appends ` [escalated <template>]` (D-N6f).
 Approval decisions persist to `<dataDir>/extension-approvals.json`
 on a server (D-N6bm), the ledger is shared across processes and durably swept by
 `POST /control/extensions/lifecycle/approvals/sweep` or the background sweeper
@@ -2793,6 +2836,11 @@ Approval reminder display (D-N6e) adds the reminder count to the Workbench appro
 trace: `GET /workbench/extensions` and the slot detail project `reminders` and
 `lastRemindedAt` on every approval, and a pending approval label appends
 ` [reminded Nx]` only when at least one reminder was delivered.
+
+Approval escalation display (D-N6f) adds the escalation target to the Workbench
+approval trace: `GET /workbench/extensions` and the slot detail project `escalatedAt`
+and `escalatedTemplate` on every approval, and an escalated record appends
+` [escalated <template>]` to its label between the reminder suffix and the id.
 
 Workbench extension lease timeline Gantt with activation and retirement timestamps
 (D-N6bw) adds a **Lease timeline** section under the Upgrade leases table. Each slot

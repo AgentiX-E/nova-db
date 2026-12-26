@@ -238,7 +238,7 @@ function assertProblem(result: HttpResult, status: number, code: string): Record
 }
 
 test('approver groups and per-action policies parse into frozen resolved shapes', () => {
-  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 4);
+  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 5);
   assert.equal(MAX_EXTENSION_APPROVAL_GROUPS, 32);
 
   const defaults = parseExtensionApprovalSettings({ gate: sampleGate });
@@ -886,7 +886,7 @@ test('HTTP approval routes enforce per-action policies and per-record TTL', asyn
       schema: number;
       records: readonly Record<string, unknown>[];
     };
-    assert.equal(stored.schema, 4);
+    assert.equal(stored.schema, 5);
     assert.equal(stored.records[0]?.['ttlMs'], 1_000);
 
     const pendingLoad = resultsOf(
@@ -1356,6 +1356,465 @@ test('slot templates govern pending approval policy through the lifecycle surfac
     assert.equal(unmapped.approval.ttlMs, 5_000);
     assert.equal(requests.length, 2);
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('approver roles inherit transitively and feed allowlists and templates', () => {
+  const settings = parseExtensionApprovalSettings({
+    gate: sampleGate,
+    approverGroups: { security: ['sec-1', '@triage'], triage: ['tri-1'] },
+    roles: {
+      engineer: { members: ['dev-1'] },
+      senior: { inherits: ['engineer'], members: ['senior-1', '@security'] },
+      principal: { inherits: ['senior'], members: ['principal-1'] },
+    },
+    approvers: ['@principal'],
+    templates: {
+      secure: {
+        approvers: ['@senior'],
+        policies: { install: { approvers: ['@engineer', 'ops'] } },
+      },
+    },
+    slotTemplates: { ai: 'secure' },
+  });
+  assert.ok(settings.roles !== undefined);
+  assert.ok(Object.isFrozen(settings.roles));
+  assert.ok(Object.isFrozen(settings.roles['senior']));
+  assert.deepEqual(settings.roles['principal']?.inherits, ['senior']);
+  assert.deepEqual(settings.approvers, ['dev-1', 'senior-1', 'sec-1', 'tri-1', 'principal-1']);
+  assert.deepEqual(settings.templates['secure']?.policies.install?.approvers, ['dev-1', 'ops']);
+
+  const mapped = resolveExtensionApprovalPolicy(settings, 'install', 'ai');
+  assert.deepEqual(mapped.approvers, ['dev-1', 'ops']);
+  const mappedDefaults = resolveExtensionApprovalPolicy(settings, 'load', 'ai');
+  assert.deepEqual(mappedDefaults.approvers, ['dev-1', 'senior-1', 'sec-1', 'tri-1']);
+  const unmapped = resolveExtensionApprovalPolicy(settings, 'install', 'monitor');
+  assert.deepEqual(unmapped.approvers, [
+    'dev-1',
+    'senior-1',
+    'sec-1',
+    'tri-1',
+    'principal-1',
+  ]);
+
+  const standalone = parseExtensionApprovalSettings({
+    gate: sampleGate,
+    roles: { operators: { members: ['ops-1'] } },
+    policies: { install: { approvers: ['@operators', 'lead'] } },
+  });
+  assert.deepEqual(standalone.roles, { operators: { members: ['ops-1'] } });
+  assert.deepEqual(
+    resolveExtensionApprovalPolicy(standalone, 'install').approvers,
+    ['ops-1', 'lead'],
+  );
+
+  const empty = parseExtensionApprovalSettings({ gate: sampleGate });
+  assert.equal(empty.roles, undefined);
+  assert.deepEqual(empty.routing, []);
+  assert.ok(Object.isFrozen(empty.routing));
+});
+
+test('conditional routing selects templates by request facts ahead of slot bindings', () => {
+  const settings = parseExtensionApprovalSettings({
+    gate: sampleGate,
+    templates: {
+      high: {
+        requiredApprovals: 3,
+        ttlMs: 30_000,
+        policies: { rollingUpdate: { requiredApprovals: 4 } },
+      },
+      mid: { requiredApprovals: 2, ttlMs: 20_000 },
+      low: { ttlMs: 10_000 },
+      slot: { requiredApprovals: 5, ttlMs: 40_000 },
+    },
+    slotTemplates: { ai: 'slot' },
+    routing: [
+      { when: { action: 'install', version: '2.0.0', requestedBy: 'alice' }, template: 'high' },
+      { when: { slotId: 'monitor', action: 'install' }, template: 'mid' },
+      { when: { requestedBy: 'bob' }, template: 'low' },
+    ],
+  });
+  assert.equal(settings.routing.length, 3);
+  assert.deepEqual(
+    parseExtensionApprovalSettings({ gate: sampleGate, routing: [] }).routing,
+    [],
+  );
+  assert.ok(Object.isFrozen(settings.routing));
+  assert.ok(Object.isFrozen(settings.routing[0]));
+  assert.deepEqual(settings.routing[0]?.when, {
+    action: 'install',
+    version: '2.0.0',
+    requestedBy: 'alice',
+  });
+
+  assert.equal(
+    resolveExtensionApprovalPolicy(settings, 'install', 'ai', {
+      version: '2.0.0',
+      requestedBy: 'alice',
+    }).requiredApprovals,
+    3,
+  );
+  assert.equal(
+    resolveExtensionApprovalPolicy(settings, 'rollingUpdate', 'gcp', {
+      template: 'high',
+    }).requiredApprovals,
+    4,
+  );
+  // Action mismatch on the first rule falls through to the slot binding.
+  assert.equal(
+    resolveExtensionApprovalPolicy(settings, 'load', 'ai', {
+      version: '2.0.0',
+      requestedBy: 'alice',
+    }).requiredApprovals,
+    5,
+  );
+  // Version mismatch falls through to the slot binding.
+  assert.equal(
+    resolveExtensionApprovalPolicy(settings, 'install', 'ai', {
+      version: '1.0.0',
+      requestedBy: 'alice',
+    }).requiredApprovals,
+    5,
+  );
+  // Requester mismatch falls through to the slot binding.
+  assert.equal(
+    resolveExtensionApprovalPolicy(settings, 'install', 'ai', {
+      version: '2.0.0',
+      requestedBy: 'carol',
+    }).requiredApprovals,
+    5,
+  );
+  // Slot rule matches before the slot binding.
+  assert.equal(
+    resolveExtensionApprovalPolicy(settings, 'install', 'monitor', {
+      version: '1.0.0',
+      requestedBy: 'carol',
+    }).requiredApprovals,
+    2,
+  );
+  // Slot and action mismatches on the slot rule fall through to the requester rule.
+  assert.equal(
+    resolveExtensionApprovalPolicy(settings, 'load', 'ai', {
+      version: '1.0.0',
+      requestedBy: 'bob',
+    }).ttlMs,
+    10_000,
+  );
+  // Unmatched slot and requester fall through to global defaults.
+  assert.equal(resolveExtensionApprovalPolicy(settings, 'install', 'gcp').requiredApprovals, 1);
+  // An explicit template override wins over routing; an unknown override is ignored.
+  assert.equal(
+    resolveExtensionApprovalPolicy(settings, 'install', 'gcp', { template: 'high' }).requiredApprovals,
+    3,
+  );
+  assert.equal(
+    resolveExtensionApprovalPolicy(settings, 'install', 'gcp', { template: 'missing' }).requiredApprovals,
+    1,
+  );
+  // A null action takes the override template's defaults.
+  assert.equal(
+    resolveExtensionApprovalPolicy(settings, null, 'ai', { template: 'high' }).requiredApprovals,
+    3,
+  );
+  // A null action still evaluates rules whose listed conditions match.
+  assert.equal(
+    resolveExtensionApprovalPolicy(settings, null, 'gcp', { requestedBy: 'bob' }).ttlMs,
+    10_000,
+  );
+  assert.equal(resolveExtensionApprovalPolicy(settings, null, 'gcp').requiredApprovals, 1);
+});
+
+test('role, routing and escalation validation reject malformed shapes with config paths', () => {
+  const settingsWith = (extra: Readonly<Record<string, unknown>>) =>
+    parseExtensionApprovalSettings({ gate: sampleGate, ...extra });
+  const rolesPath = 'extensionLifecycle.approvals.roles';
+
+  for (const roles of [null, 'roles', 5, []]) {
+    assertConfigPath(() => settingsWith({ roles }), rolesPath);
+  }
+  const tooManyRoles = Object.fromEntries(
+    Array.from({ length: 17 }, (_, index) => [`r${index}`, { members: ['a'] }]),
+  );
+  assertConfigPath(() => settingsWith({ roles: tooManyRoles }), rolesPath);
+  assertConfigPath(() => settingsWith({ roles: { '1bad': { members: ['a'] } } }), `${rolesPath}.1bad`);
+  assertConfigPath(
+    () => settingsWith({ approverGroups: { ops: ['a'] }, roles: { ops: { members: ['b'] } } }),
+    `${rolesPath}.ops`,
+  );
+  for (const role of [null, 'role', 5, []]) {
+    assertConfigPath(() => settingsWith({ roles: { ops: role } }), `${rolesPath}.ops`);
+  }
+  assertConfigPath(
+    () => settingsWith({ roles: { ops: { members: ['a'], extra: true } } }),
+    `${rolesPath}.ops.extra`,
+  );
+  assertConfigPath(() => settingsWith({ roles: { ops: {} } }), `${rolesPath}.ops`);
+
+  for (const inherits of ['leads', 5, null, [], new Array(17).fill('a')]) {
+    assertConfigPath(
+      () => settingsWith({ roles: { ops: { inherits } } }),
+      `${rolesPath}.ops.inherits`,
+    );
+  }
+  for (const inherits of [['1bad'], ['@leads'], [5], ['leads', 'leads']]) {
+    assertConfigPath(
+      () => settingsWith({ roles: { ops: { inherits } } }),
+      `${rolesPath}.ops.inherits`,
+    );
+  }
+
+  for (const members of ['alice', 5, null, [], new Array(65).fill('a')]) {
+    assertConfigPath(
+      () => settingsWith({ roles: { ops: { members } } }),
+      `${rolesPath}.ops.members`,
+    );
+  }
+  for (const members of [[5], [''], ['a'.repeat(129)], ['@1bad'], ['@missing'], ['@toString'], ['a', 'a']]) {
+    assertConfigPath(
+      () => settingsWith({ roles: { ops: { members } } }),
+      `${rolesPath}.ops.members`,
+    );
+  }
+
+  assertConfigPath(
+    () => settingsWith({ roles: { ops: { inherits: ['ghost'] } } }),
+    `${rolesPath}.ops`,
+  );
+  assert.throws(
+    () => settingsWith({ roles: { a: { inherits: ['b'] }, b: { inherits: ['a'] } } }),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.path === `${rolesPath}.a` &&
+      error.message.includes('cycle'),
+  );
+  const forty = Array.from({ length: 40 }, (_, index) => `a${index}`);
+  const thirty = Array.from({ length: 30 }, (_, index) => `b${index}`);
+  assertConfigPath(
+    () =>
+      settingsWith({
+        roles: {
+          a: { members: forty },
+          b: { inherits: ['a'], members: thirty },
+        },
+      }),
+    `${rolesPath}.b`,
+  );
+  const sixtyFour = Array.from({ length: 64 }, (_, index) => `g${index}`);
+  assertConfigPath(
+    () =>
+      settingsWith({
+        approverGroups: { big: sixtyFour },
+        roles: { plus: { members: ['@big', 'extra'] } },
+      }),
+    `${rolesPath}.plus`,
+  );
+
+  const routingPath = 'extensionLifecycle.approvals.routing';
+  for (const routing of [null, 'routes', 5, {}, new Array(33).fill({})]) {
+    assertConfigPath(() => settingsWith({ templates: { ops: {} }, routing }), routingPath);
+  }
+  for (const route of [null, 'route', 5, []]) {
+    assertConfigPath(
+      () => settingsWith({ templates: { ops: {} }, routing: [route] }),
+      `${routingPath}[0]`,
+    );
+  }
+  assertConfigPath(
+    () =>
+      settingsWith({
+        templates: { ops: {} },
+        routing: [{ when: { action: 'install' }, template: 'ops', extra: true }],
+      }),
+    `${routingPath}[0].extra`,
+  );
+  for (const template of ['missing', 'toString', '1bad', 5, null]) {
+    assertConfigPath(
+      () =>
+        settingsWith({
+          templates: { ops: {} },
+          routing: [{ when: { action: 'install' }, template }],
+        }),
+      `${routingPath}[0].template`,
+    );
+  }
+  for (const when of [null, 'when', 5, []]) {
+    assertConfigPath(
+      () =>
+        settingsWith({
+          templates: { ops: {} },
+          routing: [{ when, template: 'ops' }],
+        }),
+      `${routingPath}[0].when`,
+    );
+  }
+  assertConfigPath(
+    () =>
+      settingsWith({ templates: { ops: {} }, routing: [{ when: {}, template: 'ops' }] }),
+    `${routingPath}[0].when`,
+  );
+  assertConfigPath(
+    () =>
+      settingsWith({
+        templates: { ops: {} },
+        routing: [{ when: { extra: 'x' }, template: 'ops' }],
+      }),
+    `${routingPath}[0].when.extra`,
+  );
+  for (const slotId of ['unknown', 5, null]) {
+    assertConfigPath(
+      () =>
+        settingsWith({
+          templates: { ops: {} },
+          routing: [{ when: { slotId }, template: 'ops' }],
+        }),
+      `${routingPath}[0].when.slotId`,
+    );
+  }
+  for (const action of ['unknown', 5, null]) {
+    assertConfigPath(
+      () =>
+        settingsWith({
+          templates: { ops: {} },
+          routing: [{ when: { action }, template: 'ops' }],
+        }),
+      `${routingPath}[0].when.action`,
+    );
+  }
+  assertConfigPath(
+    () =>
+      settingsWith({
+        actions: ['install'],
+        templates: { ops: {} },
+        routing: [{ when: { action: 'start' }, template: 'ops' }],
+      }),
+    `${routingPath}[0].when.action`,
+  );
+  for (const version of ['@1.0.0', '', 5, null]) {
+    assertConfigPath(
+      () =>
+        settingsWith({
+          templates: { ops: {} },
+          routing: [{ when: { version }, template: 'ops' }],
+        }),
+      `${routingPath}[0].when.version`,
+    );
+  }
+  for (const requestedBy of ['', 'a'.repeat(129), 5, null]) {
+    assertConfigPath(
+      () =>
+        settingsWith({
+          templates: { ops: {} },
+          routing: [{ when: { requestedBy }, template: 'ops' }],
+        }),
+      `${routingPath}[0].when.requestedBy`,
+    );
+  }
+
+  const escalatePath = 'extensionLifecycle.approvals.reminder.escalateTo';
+  const remindGate: ExtensionLifecycleGate = { authorize: () => ({ decision: 'allow' }), remind: () => {} };
+  assertConfigPath(
+    () =>
+      parseExtensionApprovalSettings({
+        gate: remindGate,
+        templates: { review: {} },
+        reminder: { escalateTo: 'review' },
+      }),
+    escalatePath,
+  );
+  const fullGate: ExtensionLifecycleGate = {
+    authorize: () => ({ decision: 'allow' }),
+    remind: () => {},
+    escalate: () => {},
+  };
+  for (const escalateTo of ['missing', 'toString', '1bad', 5, null]) {
+    assertConfigPath(
+      () =>
+        parseExtensionApprovalSettings({
+          gate: fullGate,
+          templates: { review: {} },
+          reminder: { escalateTo },
+        }),
+      escalatePath,
+    );
+  }
+  const configured = parseExtensionApprovalSettings({
+    gate: fullGate,
+    templates: { review: { requiredApprovals: 2, ttlMs: 9_000 } },
+    reminder: { escalateTo: 'review' },
+  });
+  assert.deepEqual(configured.reminder, {
+    intervalMs: DEFAULT_EXTENSION_APPROVAL_REMIND_INTERVAL_MS,
+    maxAttempts: DEFAULT_EXTENSION_APPROVAL_REMIND_ATTEMPTS,
+    escalateTo: 'review',
+  });
+});
+
+test('roles and routing govern pending approvals through the lifecycle surface', async () => {
+  const root = tempDir();
+  const gate: ExtensionLifecycleGate = {
+    authorize: () => ({ decision: 'pending' }),
+  };
+  const surface = new ExtensionLifecycleSurface(
+    {
+      nodeId: 'node-routed',
+      rootDirectory: root,
+      registries: [{ url: 'http://127.0.0.1:9' }],
+      approvals: {
+        gate,
+        approverGroups: { security: ['sec-1'] },
+        roles: { principal: { members: ['principal-1', '@security'] } },
+        templates: {
+          strict: {
+            requiredApprovals: 2,
+            approvers: ['@principal'],
+            ttlMs: 9_000,
+            policies: { install: { ttlMs: 12_000 } },
+          },
+          loose: { requiredApprovals: 1, approvers: ['loose-1'], ttlMs: 3_000 },
+        },
+        slotTemplates: { ai: 'loose' },
+        routing: [{ when: { action: 'install' }, template: 'strict' }],
+      },
+    },
+    join(root, 'default'),
+  );
+  try {
+    const pending = await surface.install('ai', { version: '1.0.0' }, 'alice');
+    assert.equal(pending.status, 'pending');
+    if (pending.status !== 'pending') assert.fail('expected pending install');
+    assert.equal(pending.approval.requiredApprovals, 2);
+    assert.equal(pending.approval.ttlMs, 12_000);
+    await assert.rejects(
+      () => surface.approve(pending.approval.id, {}, 'mallory'),
+      isCode('E_EXTENSION_APPROVAL_FORBIDDEN'),
+    );
+    await assert.rejects(
+      () => surface.approve(pending.approval.id, {}, 'loose-1'),
+      isCode('E_EXTENSION_APPROVAL_FORBIDDEN'),
+    );
+    const first = await surface.approve(pending.approval.id, {}, 'sec-1');
+    assert.equal(first.approval.state, 'pending');
+    assert.equal(first.approval.signatures.length, 1);
+    await assert.rejects(
+      () => surface.approve(pending.approval.id, {}, 'sec-1'),
+      isCode('E_EXTENSION_APPROVAL_DUPLICATE'),
+    );
+
+    const load = await surface.load('ai', { version: '1.0.0' }, 'alice');
+    assert.equal(load.status, 'pending');
+    if (load.status !== 'pending') assert.fail('expected pending load');
+    assert.equal(load.approval.requiredApprovals, 1);
+    assert.equal(load.approval.ttlMs, 3_000);
+    await assert.rejects(
+      () => surface.approve(load.approval.id, {}, 'sec-1'),
+      isCode('E_EXTENSION_APPROVAL_FORBIDDEN'),
+    );
+    const rejected = surface.reject(load.approval.id, {}, 'loose-1');
+    assert.equal(rejected.state, 'rejected');
+    assert.equal(rejected.decidedBy, 'loose-1');
+  } finally {
+    surface.close();
     rmSync(root, { recursive: true, force: true });
   }
 });

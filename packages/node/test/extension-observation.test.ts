@@ -113,6 +113,8 @@ function fakeLifecycle(seenLimits: number[] = []): ExtensionLifecycleSurface {
         signatures: [],
         reminders: 2,
         lastRemindedAt: 350,
+        escalatedAt: 450,
+        escalatedTemplate: 'review',
       },
       {
         id: 'approval-approved',
@@ -395,6 +397,8 @@ test('observeExtensionLifecycle projects lifecycle state, closed slots, events a
       expiredAt: null,
       reminders: 2,
       lastRemindedAt: 350,
+      escalatedAt: 450,
+      escalatedTemplate: 'review',
     },
     {
       id: 'approval-approved',
@@ -416,6 +420,8 @@ test('observeExtensionLifecycle projects lifecycle state, closed slots, events a
       expiredAt: null,
       reminders: 0,
       lastRemindedAt: null,
+      escalatedAt: null,
+      escalatedTemplate: null,
     },
     {
       id: 'approval-failed',
@@ -437,6 +443,8 @@ test('observeExtensionLifecycle projects lifecycle state, closed slots, events a
       expiredAt: null,
       reminders: 0,
       lastRemindedAt: null,
+      escalatedAt: null,
+      escalatedTemplate: null,
     },
   ]);
   assert.deepEqual(observation.leases, []);

@@ -235,6 +235,8 @@ function projectApproval(record: ExtensionApprovalRecord): WorkbenchExtensionApp
     expiredAt: record.expiredAt ?? null,
     reminders: record.reminders ?? 0,
     lastRemindedAt: record.lastRemindedAt ?? null,
+    escalatedAt: record.escalatedAt ?? null,
+    escalatedTemplate: record.escalatedTemplate ?? null,
   };
 }
 

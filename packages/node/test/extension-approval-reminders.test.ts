@@ -215,7 +215,7 @@ test('approval ledger records reminders durably and validates reminder fields', 
       records: readonly Record<string, unknown>[];
     };
     assert.equal(stored.schema, EXTENSION_APPROVAL_STORE_SCHEMA);
-    assert.equal(stored.schema, 4);
+    assert.equal(stored.schema, 5);
     assert.equal(stored.records[0]?.['reminders'], 2);
     assert.equal(stored.records[0]?.['lastRemindedAt'], 1_200);
 
@@ -747,7 +747,7 @@ test('HTTP reminder route records reminders and survives a server restart', asyn
       schema: number;
       records: readonly Record<string, unknown>[];
     };
-    assert.equal(stored.schema, 4);
+    assert.equal(stored.schema, 5);
     assert.equal(stored.records[0]?.['reminders'], 2);
     assert.equal(stored.records[0]?.['lastRemindedAt'], secondReminder['lastRemindedAt']);
   } finally {

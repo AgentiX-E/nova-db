@@ -1536,7 +1536,11 @@ function renderExtensions(results) {
         typeof approval.reminders === 'number' && approval.reminders > 0
           ? ` [reminded ${approval.reminders}x]`
           : '';
-      label.textContent = `${approval.slotId} ${approval.action} ${approval.version}${quorum}${reminded} (${approval.id})`;
+      const escalated =
+        typeof approval.escalatedTemplate === 'string'
+          ? ` [escalated ${approval.escalatedTemplate}]`
+          : '';
+      label.textContent = `${approval.slotId} ${approval.action} ${approval.version}${quorum}${reminded}${escalated} (${approval.id})`;
       item.append(label);
       for (const [decision, text] of [
         ['approve', 'Approve'],
