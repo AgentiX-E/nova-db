@@ -6626,6 +6626,81 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6k corrections (approval SLA metrics and near-due alarms)
+
+- **Gap.** After D-N6j operators could see each approval's `deadlineAt`, but nothing
+  summarised how many pending approvals were about to expire or when the next deadline
+  fell, control API responses still omitted `deadlineAt`, and the Workbench had no
+  near-due signal beyond the per-record countdown.
+- **Implementation.** `packages/node/src/http/extension-approvals.ts` adds
+  `DEFAULT_EXTENSION_APPROVAL_NEAR_DUE_MS` (300000) and
+  `MAX_EXTENSION_APPROVAL_NEAR_DUE_MS` (aliased to `MAX_EXTENSION_APPROVAL_TTL_MS`,
+  604800000), adds `nearDueMs` to the closed `APPROVAL_SETTINGS_KEYS` and parses it via
+  `parseBoundedInteger` under `extensionLifecycle.approvals.nearDueMs` (`[0, 604800000]`,
+  default 300000). `ExtensionApprovalLedger.metrics(nearDueMs)` reads the clock once,
+  snapshots `#records` through `#project` at that instant and returns the frozen
+  `ExtensionApprovalMetrics` (`total`, `pending`, `approved`, `rejected`, `failed`,
+  `expired`, `nearDue`, `nextDeadlineAt`, `oldestPendingAt`, `nearDueMs`); `#project` and
+  `#snapshot` now take an optional `now`. `extension-lifecycle.ts` adds
+  `ExtensionLifecycleSurface.approvalMetrics()` (passing the effective `nearDueMs`) and
+  `#approvalView`, and every approval-returning surface call returns an
+  `ExtensionApprovalView` (`ExtensionApprovalRecord` plus the derived `deadlineAt`):
+  the pending gate outcome, approve/reject results, `approvals()`, `approval(id)`,
+  `remindApproval`, `escalateApproval` and `sweepExpiredApprovals()`. `server.ts` adds
+  `GET /control/extensions/lifecycle/approvals/metrics` (no query keys, `{metrics}`,
+  registered before the `:approvalId` routes, `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE`
+  without a lifecycle), and every existing control approval response carries
+  `deadlineAt` through the view. `extension-observation.ts` adds
+  `projectApprovalMetrics` and `approvalMetrics` (`null` without a lifecycle).
+  Workbench `observability.ts` adds `WorkbenchExtensionApprovalMetricsObservation`,
+  `WorkbenchExtensionObservation.approvalMetrics`, `EXTENSION_OBSERVATION_FIELDS` entry
+  `approvalMetrics` (after `summary`), `WorkbenchExtensionOverview.approvalMetrics` and
+  summary fields `nearDueApprovals`, `nextApprovalDeadlineAt` and
+  `oldestPendingApprovalAt`. `ui/app.mjs` renders `(expired N, near due N)` in the
+  summary line and appends ` [due soon]` with `.approval-due-soon`; `ui/style.css` adds
+  that class.
+- **Semantics and boundaries.** Metrics come from one clock read and one projected
+  snapshot, so a record expiring at `now` is counted as `expired`, never both `pending`
+  and `expired`. `nearDue` counts pending records with `deadlineAt - now <= nearDueMs`
+  (an exact equality counts), so a zero window reports only records expiring now and a
+  window at or beyond the maximum TTL counts every pending record. `nextDeadlineAt` and
+  `oldestPendingAt` are `null` when nothing is pending; `total` counts every stored
+  record. `deadlineAt` stays derived and is never written to the ledger (schema 6); the
+  `ExtensionApprovalView` wraps records in frozen objects at the surface boundary only.
+  Workbench delta frames report `summary` and `approvalMetrics` together when either
+  changes; without a lifecycle surface `approvalMetrics` is `null`, summary fields fall
+  back to `0`/`null`, and the UI's `nearDueMs` fallback of `0` keeps ` [due soon]` from
+  appearing because the check also requires a positive remaining time.
+- **Tests and evidence.** `packages/node/test/extension-approval-sla.test.ts` adds 4
+  real tests: near-due configuration (default, `0`, maximum, malformed matrix) and
+  `metrics()` under an injected clock (buckets, exact boundary, next/oldest bounds,
+  expiration rollover, empty bounds after expiry); a real lifecycle surface across
+  two escalation levels and rejection (view `deadlineAt`, `approvalMetrics()`); the
+  observation projection matching `surface.approvalMetrics()` and approval deadlines;
+  and a real HTTP server (pending 202, list, detail, `metrics`, query rejection `400`,
+  post-reject `deadlineAt`, `503` without a lifecycle). `extension-observation.test.ts`
+  and workbench `extension-observability.test.ts` update fixtures and assert empty
+  summaries, `approvalMetrics: null`, the `EXTENSION_OBSERVATION_FIELDS` order, a
+  `['summary', 'approvalMetrics']` delta and overview fallback; the browser test asserts
+  `(expired 0, near due 1)`, a ` [due in ...] [due soon]` label and one
+  `.approval-due-soon` element with zero axe violations. `npm run verify` exits 0 with
+  1364 tests (1363 pass, one `psql` skip, zero fail), 159/159 files at or above 95% in
+  every dimension (129 at 100%; `extension-approvals.ts` 99.97/99.97/100/99.41,
+  `extension-lifecycle.ts` 99.6/99.6/100/98.88, `extension-observation.ts`, workbench
+  `observability.ts` and `gateway.ts` all 100/100/100/100, `server.ts`
+  99.57/99.57/100/98.56), lint clean across 373 modules and layout gate 11 packages with
+  zero deviations; `npm run verify:sparql` exits 0 with positiveSyntax 68/68,
+  negativeSyntax 41/41, queryEvaluation 327/332 (4 RIF unsupported), updateSyntaxPositive
+  42/42, updateSyntaxNegative 21/21, updateEvaluation 94/94 and rdfs 36/36, d 1/1,
+  owl-direct 18/18, owl-rdf-based 8/8.
+- **Honest remaining.** Metrics are process-local and computed on demand (no persisted
+  histogram snapshots or cross-node aggregation); near-due alarms exist only in the
+  Workbench summary and label (no webhook or push delivery), external approval-platform
+  SLA policies, conditional quorum escalation, distributed ledger consensus, a
+  SuperAdmin control plane, the remaining D-O3 experiment packages, Workbench/AI
+  ablations and the npm release remain open.
+
+
 ## D-N6j corrections (approval deadline metrics and Workbench countdown)
 
 - **Gap.** The Workbench approval trace had no deadline metric: an operator could see

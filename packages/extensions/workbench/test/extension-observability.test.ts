@@ -80,6 +80,18 @@ function workbenchConfig(): WorkbenchConfig {
 function sampleObservation(): WorkbenchExtensionObservation {
   return {
     nodeId: 'node-a',
+    approvalMetrics: {
+      total: 4,
+      pending: 1,
+      approved: 1,
+      rejected: 0,
+      failed: 1,
+      expired: 1,
+      nearDue: 1,
+      nextDeadlineAt: 110,
+      oldestPendingAt: 10,
+      nearDueMs: 60_000,
+    },
     slots: [
       {
         slotId: 'ai',
@@ -424,6 +436,9 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
     approvals: 0,
     pendingApprovals: 0,
     expiredApprovals: 0,
+    nearDueApprovals: 0,
+    nextApprovalDeadlineAt: null,
+    oldestPendingApprovalAt: null,
     rollouts: 0,
     readyRollouts: 0,
     events: 0,
@@ -442,6 +457,9 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
     approvals: 4,
     pendingApprovals: 1,
     expiredApprovals: 1,
+    nearDueApprovals: 1,
+    nextApprovalDeadlineAt: 110,
+    oldestPendingApprovalAt: 10,
     rollouts: 2,
     readyRollouts: 1,
     events: 3,
@@ -461,6 +479,7 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
   assert.equal(quietSummary.available, true);
   const idle: WorkbenchExtensionObservation = {
     ...withoutRelease,
+    approvalMetrics: null,
     slots: [],
     rollouts: [],
     approvals: [],
@@ -1134,6 +1153,7 @@ test('Workbench extension observation routes answer an unconfigured host with av
       ),
     );
     assert.equal(overview['available'], false);
+    assert.equal(overview['approvalMetrics'], null);
     assert.deepEqual(overview['slots'], []);
     assert.deepEqual(overview['rollouts'], []);
     assert.deepEqual(overview['events'], []);
@@ -1194,6 +1214,8 @@ test('Workbench extension observation routes serve overview, slot detail, approv
     const overview = resultsOf(overviewReply);
     assert.equal(overview['available'], true);
     assert.equal((overview['summary'] as Record<string, unknown>)['pendingApprovals'], 1);
+    assert.equal((overview['summary'] as Record<string, unknown>)['nearDueApprovals'], 1);
+    assert.deepEqual(overview['approvalMetrics'], sampleObservation().approvalMetrics);
     assert.equal((overview['slots'] as unknown[]).length, 4);
     assert.equal((overview['rollouts'] as unknown[]).length, 2);
     assert.deepEqual(
@@ -1459,6 +1481,7 @@ test('extension observation digest is canonical across key order and tracks chan
   assert.notEqual(extensionObservationDigest(null), digest);
 
   const reordered = {
+    approvalMetrics: observation.approvalMetrics,
     audits: observation.audits,
     releases: observation.releases,
     leases: observation.leases,
@@ -1500,6 +1523,7 @@ test('extension observation overview and stream snapshots reuse one payload', ()
   assert.deepEqual(empty, {
     available: false,
     summary: summarizeExtensionObservation(null),
+    approvalMetrics: null,
     slots: [],
     rollouts: [],
     events: [],
@@ -1510,6 +1534,10 @@ test('extension observation overview and stream snapshots reuse one payload', ()
   });
   const overview = extensionObservationOverview(sampleObservation(), 2);
   assert.equal(overview.available, true);
+  assert.equal(overview.summary.nearDueApprovals, 1);
+  assert.equal(overview.summary.nextApprovalDeadlineAt, 110);
+  assert.equal(overview.summary.oldestPendingApprovalAt, 10);
+  assert.deepEqual(overview.approvalMetrics, sampleObservation().approvalMetrics);
   assert.equal(overview.slots.length, 4);
   assert.equal(overview.rollouts.length, 2);
   assert.deepEqual(
@@ -1954,6 +1982,7 @@ test('extension observation deltas carry only changed fields and event ids are d
   assert.deepEqual([...EXTENSION_OBSERVATION_FIELDS], [
     'available',
     'summary',
+    'approvalMetrics',
     'slots',
     'rollouts',
     'events',
@@ -2003,6 +2032,19 @@ test('extension observation deltas carry only changed fields and event ids are d
   assert.deepEqual([...auditDelta.changed], ['summary', 'audits']);
   assert.deepEqual(Object.keys(auditDelta.patch).sort(), ['audits', 'summary']);
   assert.deepEqual({ ...first.overview, ...auditDelta.patch }, auditNext.overview);
+
+  const metricsNext = extensionObservationStreamSnapshot(
+    {
+      ...base,
+      approvalMetrics: { ...base.approvalMetrics!, nearDue: 0 },
+    },
+    2,
+  );
+  const metricsDelta = extensionObservationDelta(first, metricsNext);
+  assert.ok(metricsDelta !== null);
+  assert.deepEqual([...metricsDelta.changed], ['summary', 'approvalMetrics']);
+  assert.deepEqual(Object.keys(metricsDelta.patch).sort(), ['approvalMetrics', 'summary']);
+  assert.deepEqual({ ...first.overview, ...metricsDelta.patch }, metricsNext.overview);
 });
 
 test('Workbench extension stream resumes by digest and emits field deltas', async () => {

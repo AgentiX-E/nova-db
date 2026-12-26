@@ -383,6 +383,11 @@ th[data-column] {
   margin-right: 8px;
 }
 
+.approval-due-soon {
+  color: #92400e;
+  font-weight: 600;
+}
+
 .approval-action {
   margin-right: 6px;
 }

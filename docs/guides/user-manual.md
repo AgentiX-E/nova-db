@@ -2707,6 +2707,25 @@ the next mutation; schema 1, 2 and 3 documents still load (records without remin
 project `reminders: 0` and `lastRemindedAt: null`). `ExtensionLifecycleSurface.remindApproval(approvalId)`
 performs the manual resend in-process and returns the updated record.
 
+Approval SLA metrics and near-due alarms (D-N6k) summarise pending approval urgency.
+`extensionLifecycle.approvals.nearDueMs` (closed settings key, integer in
+`[0, 604800000]`, default `300000`) sets the lead time in which a pending approval counts
+as near due. `ExtensionLifecycleSurface.approvalMetrics()` (and
+`GET /control/extensions/lifecycle/approvals/metrics`) returns
+`{total, pending, approved, rejected, failed, expired, nearDue, nextDeadlineAt,
+oldestPendingAt, nearDueMs}` from one clock read and one expiry-projected snapshot:
+`nearDue` counts pending records with `deadlineAt - now <= nearDueMs`, `nextDeadlineAt`
+and `oldestPendingAt` are `null` when nothing is pending. Every approval returned by the
+surface and the control API — the pending gate outcome, decisions, list, detail, remind,
+escalate and sweep records — is an `ExtensionApprovalView` carrying the derived
+`deadlineAt`. Workbench observations expose the same metrics as `approvalMetrics`
+(`null` without a lifecycle surface) and as summary fields `nearDueApprovals`,
+`nextApprovalDeadlineAt` and `oldestPendingApprovalAt`; the summary line prints
+`(expired N, near due N)` and a pending label appends ` [due soon]` (with the
+`.approval-due-soon` style) when its remaining time is positive and at most `nearDueMs`.
+Metrics are computed on demand from the process-local ledger; no alarm is pushed
+anywhere.
+
 Approval deadline metrics and Workbench countdown (D-N6j) surface when each approval's
 policy window closes. `ExtensionApprovalLedger.deadlineAt(record)` answers
 `(escalatedAt ?? requestedAt) + (ttlMs ?? ledger default TTL)` — the same instant the
@@ -2845,7 +2864,8 @@ with the template's quorum, TTL and escalated fields.
 
 | Route | Behavior |
 |---|---|
-| `GET /control/extensions/lifecycle/approvals` | No query keys. Returns `{approvals}` oldest first with `{id, slotId, action, version, nodeId, details, state, requestedAt, requestReason?, requestedBy?, requiredApprovals, ttlMs?, signatures, decidedAt?, decidedBy?, reason?, executedAt?, failureCode?, expiredAt?, reminders?, lastRemindedAt?, escalatedAt?, escalatedTemplate?, escalationCount?}`; `state` is `pending`, `approved`, `rejected`, `failed` or `expired` |
+| `GET /control/extensions/lifecycle/approvals` | No query keys. Returns `{approvals}` oldest first with `{id, slotId, action, version, nodeId, details, state, requestedAt, requestReason?, requestedBy?, requiredApprovals, ttlMs?, signatures, decidedAt?, decidedBy?, reason?, executedAt?, failureCode?, expiredAt?, reminders?, lastRemindedAt?, escalatedAt?, escalatedTemplate?, escalationCount?, deadlineAt}`; `state` is `pending`, `approved`, `rejected`, `failed` or `expired` |
+| `GET /control/extensions/lifecycle/approvals/metrics` | No query keys. Returns `{metrics}` with `{total, pending, approved, rejected, failed, expired, nearDue, nextDeadlineAt, oldestPendingAt, nearDueMs}` computed from one clock read and one expiry-projected snapshot; `nearDue` counts pending records with `deadlineAt - now <= nearDueMs`, and `nextDeadlineAt`/`oldestPendingAt` are `null` when nothing is pending; answers `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE` without lifecycle settings |
 | `GET /control/extensions/lifecycle/approvals/{approvalId}` | No query keys. Returns `{approval}`; unknown ids answer `404 E_NOT_FOUND` with `context.approvalId` |
 | `POST /control/extensions/lifecycle/approvals/{approvalId}/approve` | Closed optional body `{decidedBy?, reason?}` (`decidedBy` at most 128 characters, `reason` at most 1024). Signs the request as the authenticated actor (or `decidedBy` when governance keys are absent). When the quorum is reached it executes the deferred action through the same body validation and returns `{approval, snapshot}` or `{approval, rollout}`; the record becomes `approved` with `executedAt`, or `failed` with `executedAt` and `failureCode` when execution refuses (the refusal is returned unchanged). Below quorum it returns `{approval}` and executes nothing. A repeated actor answers `409 E_EXTENSION_APPROVAL_DUPLICATE`; an unlisted or self-approving actor answers `403 E_EXTENSION_APPROVAL_FORBIDDEN`; a non-pending id answers `409 E_EXTENSION_APPROVAL_STATE` |
 | `POST /control/extensions/lifecycle/approvals/{approvalId}/reject` | Closed optional body `{decidedBy?, reason?}`. Vetoes the request, stores `rejected`, `decidedAt`, `decidedBy` and `reason` and returns `{approval}` without executing anything; a non-pending id answers `409 E_EXTENSION_APPROVAL_STATE` and the same actor policy answers `403`/`400` as above |
@@ -2873,7 +2893,7 @@ collections instead of failing.
 
 | Route | Behavior |
 |---|---|
-| `GET /workbench/extensions` | Closed query key `limit` in `[1, 200]` (default 50). Returns `{available, summary, slots, rollouts, events, approvals, leases, releases, audits}`: `summary` carries `available`, `nodeId`, `slots` (`total`, `busy`, `stateCounts`), `approvals`, `pendingApprovals`, `expiredApprovals`, `rollouts`, `readyRollouts`, `events`, `leases`, `releaseRunning`, `releaseTargets`, `releaseDrift`, `audits` and `failedAudits`; `slots` lists all seven closed slot ids with `{slotId, state, version, activeVersion, standbyVersion, installedVersions, busy, resources, restored}` (untouched slots are `absent` and answer `restored: false`; slots restored from the lifecycle checkpoint answer `restored: true` until this process mutates them); `events` and `approvals` are the newest `limit` records oldest first (each approval also carries `deadlineAt`, `requestedBy`, `requiredApprovals`, `signatures`, `reminders`, `lastRemindedAt`, `escalatedAt`, `escalatedTemplate` and `escalationCount`); `leases` lists the seven upgrade leases, each carrying its `history` (same `{version, outcome, since, until}` entries as the control route, empty when none); `releases` is the release-watcher state or `null`, carrying `manifest`, `running`, `events`, `manifestBody` (manifest text bounded to 4096 characters, or `null` when unreadable), `manifestTruncated` (`boolean`), `targets` (declared slot targets sorted by slot id with `slotId`, `version`, resolved `entry` and active `currentVersion` or `null`) and `targetsValid` (`boolean`) |
+| `GET /workbench/extensions` | Closed query key `limit` in `[1, 200]` (default 50). Returns `{available, summary, approvalMetrics, slots, rollouts, events, approvals, leases, releases, audits}`: `summary` carries `available`, `nodeId`, `slots` (`total`, `busy`, `stateCounts`), `approvals`, `pendingApprovals`, `expiredApprovals`, `rollouts`, `readyRollouts`, `events`, `leases`, `releaseRunning`, `releaseTargets`, `releaseDrift`, `audits`, `failedAudits`, `nearDueApprovals`, `nextApprovalDeadlineAt` and `oldestPendingApprovalAt`; `approvalMetrics` carries `{total, pending, approved, rejected, failed, expired, nearDue, nextDeadlineAt, oldestPendingAt, nearDueMs}` for the live lifecycle surface or `null` without one; `slots` lists all seven closed slot ids with `{slotId, state, version, activeVersion, standbyVersion, installedVersions, busy, resources, restored}` (untouched slots are `absent` and answer `restored: false`; slots restored from the lifecycle checkpoint answer `restored: true` until this process mutates them); `events` and `approvals` are the newest `limit` records oldest first (each approval also carries `deadlineAt`, `requestedBy`, `requiredApprovals`, `signatures`, `reminders`, `lastRemindedAt`, `escalatedAt`, `escalatedTemplate` and `escalationCount`); `leases` lists the seven upgrade leases, each carrying its `history` (same `{version, outcome, since, until}` entries as the control route, empty when none); `releases` is the release-watcher state or `null`, carrying `manifest`, `running`, `events`, `manifestBody` (manifest text bounded to 4096 characters, or `null` when unreadable), `manifestTruncated` (`boolean`), `targets` (declared slot targets sorted by slot id with `slotId`, `version`, resolved `entry` and active `currentVersion` or `null`) and `targetsValid` (`boolean`) |
 | `GET /workbench/extensions/slots/{slotId}` | Closed query key `limit`. Returns `{available, slot, events, approvals, lease, rollout, audits}` for one slot, narrowing events, approvals and audits to that slot and reporting its last recorded rollout; an unknown slot id answers `404 E_NOT_FOUND` with `context.slotId` |
 | `GET /workbench/extensions/approvals` | Closed query keys `state` (`pending`, `approved`, `rejected`, `failed`, `expired`) and `limit`. Returns `{available, approvals}` newest `limit` matching records oldest first; an unknown `state` answers `422 E_VIEW_BAD_INPUT` |
 | `GET /workbench/extensions/events` | Closed query key `limit`. Returns `{available, events}` newest `limit` lifecycle events oldest first |
@@ -2907,9 +2927,9 @@ The reference page at `/workbench/ui/` adds **Approve** and **Reject** buttons t
 pending approval (posting `{decidedBy: "workbench"}` and reloading the panel) and a
 **Live updates** toggle (`aria-pressed`) that consumes the stream with streaming
 `fetch` and re-renders on every pushed snapshot. The summary line shows pending and
-expired approval counts, a multi-approval record's label prints `[n/m approvals]`
+expired approval counts plus the near-due count as `(expired N, near due N)` (D-N6k), a multi-approval record's label prints `[n/m approvals]`
 so the progress towards its quorum is visible before the last approval executes it,
-a record reminded at least once appends ` [reminded Nx]` (D-N6e), a record escalated to a template appends ` [escalated <template>]` (D-N6f), and once `escalationCount` exceeds one the suffix becomes ` [escalated <template> #N]` (D-N6g), and every pending label appends ` [due in <Ns|Nm|Nh|Nd>]` computed from `deadlineAt` at render time (D-N6j).
+a record reminded at least once appends ` [reminded Nx]` (D-N6e), a record escalated to a template appends ` [escalated <template>]` (D-N6f), and once `escalationCount` exceeds one the suffix becomes ` [escalated <template> #N]` (D-N6g), and every pending label appends ` [due in <Ns|Nm|Nh|Nd>]` computed from `deadlineAt` at render time (D-N6j), and a pending label whose remaining time is positive and at most `approvalMetrics.nearDueMs` appends ` [due soon]` with the `.approval-due-soon` class (D-N6k).
 Approval decisions persist to `<dataDir>/extension-approvals.json`
 on a server (D-N6bm), the ledger is shared across processes and durably swept by
 `POST /control/extensions/lifecycle/approvals/sweep` or the background sweeper

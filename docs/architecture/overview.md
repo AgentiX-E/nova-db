@@ -1930,6 +1930,35 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Approval SLA metrics and near-due alarms (D-N6k) turn each approval deadline into an
+operational signal. `ExtensionApprovalSettings` gains `nearDueMs` (closed settings key,
+`extensionLifecycle.approvals.nearDueMs`, bounded to `[0, MAX_EXTENSION_APPROVAL_NEAR_DUE_MS]`
+= `[0, 604800000]`, default `DEFAULT_EXTENSION_APPROVAL_NEAR_DUE_MS` = 300000), and
+`ExtensionApprovalLedger.metrics(nearDueMs)` reads the clock once and builds one
+expiry-projected snapshot to return `{total, pending, approved, rejected, failed, expired,
+nearDue, nextDeadlineAt, oldestPendingAt, nearDueMs}`. A pending record is near due when
+`deadlineAt - now <= nearDueMs` (the deadline uses the same `deadlineAt` derivation as
+expiry); `nextDeadlineAt` is the earliest pending deadline and `oldestPendingAt` the
+earliest pending `requestedAt`. `ExtensionLifecycleSurface.approvalMetrics()` applies the
+configured near-due window, and every approval surface return is now an
+`ExtensionApprovalView` — `ExtensionApprovalRecord` plus the derived `deadlineAt`, frozen —
+covering the pending gate outcome, approve and reject results, `approvals()`,
+`approval(id)`, remind and escalate results and `sweepExpiredApprovals()`. Consequently
+the control API exposes `deadlineAt` on every approval response and adds
+`GET /control/extensions/lifecycle/approvals/metrics` (no query keys, `{metrics}`,
+registered before `:approvalId`, `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE` without a
+lifecycle). The ledger still stores no `deadlineAt` and schema stays 6. The observation
+projection adds `WorkbenchExtensionApprovalMetricsObservation` as `approvalMetrics`
+(`null` without a lifecycle surface), `EXTENSION_OBSERVATION_FIELDS` places
+`approvalMetrics` after `summary` so incremental frames report it, and the observation
+summary adds `nearDueApprovals`, `nextApprovalDeadlineAt` and `oldestPendingApprovalAt`.
+The Workbench summary line renders `(expired N, near due N)` and a pending label whose
+remaining time is positive and at most `nearDueMs` appends ` [due soon]` with the
+`.approval-due-soon` class. Tests: `extension-approval-sla.test.ts` adds 4 real tests
+(near-due configuration and ledger metrics under an injected clock, surface views and
+metrics across escalation and rejection, observation projections, and control API
+deadlines, metrics, query rejection and `503` without a lifecycle).
+
 Approval deadline metrics and Workbench countdown (D-N6j) expose when each approval's
 policy window closes. `ExtensionApprovalLedger.deadlineAt(record)` answers
 `(escalatedAt ?? requestedAt) + (ttlMs ?? ledger default TTL)`: the same instant the

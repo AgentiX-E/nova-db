@@ -1463,7 +1463,8 @@ function formatDeadline(deadlineAt) {
 
 function renderExtensions(results) {
   const summary = results.summary;
-  extensionsSummaryEl.textContent = `Slots ${summary.slots.total} (busy ${summary.slots.busy}) | pending approvals ${summary.pendingApprovals} of ${summary.approvals} (expired ${summary.expiredApprovals}) | rollouts ${summary.rollouts} (ready ${summary.readyRollouts}) | events ${summary.events} | leases ${summary.leases} | audits ${summary.audits} (failed ${summary.failedAudits})`;
+  const nearDueMs = results.approvalMetrics?.nearDueMs ?? 0;
+  extensionsSummaryEl.textContent = `Slots ${summary.slots.total} (busy ${summary.slots.busy}) | pending approvals ${summary.pendingApprovals} of ${summary.approvals} (expired ${summary.expiredApprovals}, near due ${summary.nearDueApprovals ?? 0}) | rollouts ${summary.rollouts} (ready ${summary.readyRollouts}) | events ${summary.events} | leases ${summary.leases} | audits ${summary.audits} (failed ${summary.failedAudits})`;
   renderExtensionTable(
     extensionsSlotsBodyEl,
     results.slots.map((slot) => [
@@ -1538,7 +1539,10 @@ function renderExtensions(results) {
     ...pending.map((approval) => {
       const item = document.createElement('li');
       const label = document.createElement('span');
-      label.className = 'approval-label';
+      const remaining =
+        typeof approval.deadlineAt === 'number' ? approval.deadlineAt - Date.now() : null;
+      const dueSoon = remaining !== null && remaining > 0 && remaining <= nearDueMs;
+      label.className = dueSoon ? 'approval-label approval-due-soon' : 'approval-label';
       const quorum =
         typeof approval.requiredApprovals === 'number' && approval.requiredApprovals > 1
           ? ` [${(approval.signatures ?? []).length}/${approval.requiredApprovals} approvals]`
@@ -1559,7 +1563,8 @@ function renderExtensions(results) {
         typeof approval.deadlineAt === 'number'
           ? ` [due in ${formatDeadline(approval.deadlineAt)}]`
           : '';
-      label.textContent = `${approval.slotId} ${approval.action} ${approval.version}${quorum}${reminded}${escalated}${due} (${approval.id})`;
+      const warning = dueSoon ? ' [due soon]' : '';
+      label.textContent = `${approval.slotId} ${approval.action} ${approval.version}${quorum}${reminded}${escalated}${due}${warning} (${approval.id})`;
       item.append(label);
       for (const [decision, text] of [
         ['approve', 'Approve'],

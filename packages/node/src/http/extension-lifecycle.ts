@@ -49,6 +49,7 @@ import {
   ExtensionApprovalLedger,
   ExtensionApprovalReminder,
   ExtensionApprovalSweeper,
+  DEFAULT_EXTENSION_APPROVAL_NEAR_DUE_MS,
   DEFAULT_EXTENSION_APPROVAL_TTL_MS,
   MIN_EXTENSION_APPROVAL_QUORUM,
   extensionApprovalEscalationChain,
@@ -58,9 +59,11 @@ import {
   parseExtensionGateDecision,
   resolveExtensionApprovalPolicy,
   type ExtensionApprovalDecisionBody,
+  type ExtensionApprovalMetrics,
   type ExtensionApprovalPolicy,
   type ExtensionApprovalRecord,
   type ExtensionApprovalSettings,
+  type ExtensionApprovalView,
   type ExtensionApprovalSweepResult,
   type ExtensionGateDecision,
   type ExtensionLifecycleAction,
@@ -94,9 +97,11 @@ export {
 } from './lifecycle-checkpoint.ts';
 export type {
   ExtensionApprovalDecisionBody,
+  ExtensionApprovalMetrics,
   ExtensionApprovalPolicy,
   ExtensionApprovalPolicyContext,
   ExtensionApprovalRecord,
+  ExtensionApprovalView,
   ExtensionApprovalReminderSettings,
   ExtensionApprovalRole,
   ExtensionApprovalRoute,
@@ -205,7 +210,7 @@ export interface ResolvedExtensionLifecycleSettings extends ExtensionLifecycleSe
 /** An action that waited for approval instead of running immediately. */
 export interface ExtensionLifecyclePendingOutcome {
   readonly status: 'pending';
-  readonly approval: ExtensionApprovalRecord;
+  readonly approval: ExtensionApprovalView;
 }
 
 /** Result of a gated lifecycle action: either the manager outcome or a pending approval. */
@@ -216,16 +221,16 @@ export type ExtensionLifecycleOutcome<T> =
 /** Outcome of approving a pending request: the decided record and what the action returned. */
 export type ExtensionApprovalResolution =
   | {
-      readonly approval: ExtensionApprovalRecord;
+      readonly approval: ExtensionApprovalView;
       readonly snapshot: ExtensionLifecycleSnapshot;
     }
   | {
-      readonly approval: ExtensionApprovalRecord;
+      readonly approval: ExtensionApprovalView;
       readonly rollout: ExtensionLifecycleRollingUpdateResult;
     }
   | {
       /** Quorum is not met yet; the action did not run and more approvals are required. */
-      readonly approval: ExtensionApprovalRecord;
+      readonly approval: ExtensionApprovalView;
     };
 
 /** Parsed `POST /control/extensions/lifecycle/:slotId/install` body. */
@@ -1019,7 +1024,12 @@ export class ExtensionLifecycleSurface {
       requiredApprovals: policy.requiredApprovals,
       ttlMs: policy.ttlMs,
     });
-    return { status: 'pending', approval };
+    return { status: 'pending', approval: this.#approvalView(approval) };
+  }
+
+  /** Pair a ledger record with its derived deadline for surface callers. */
+  #approvalView(record: ExtensionApprovalRecord): ExtensionApprovalView {
+    return Object.freeze({ ...record, deadlineAt: this.#approvalLedger.deadlineAt(record) });
   }
 
   /**
@@ -1148,14 +1158,15 @@ export class ExtensionLifecycleSurface {
     }
   }
 
-  /** Approval records this node holds, oldest first. */
-  approvals(): readonly ExtensionApprovalRecord[] {
-    return this.#approvalLedger.list();
+  /** Approval records with derived deadlines, oldest first. */
+  approvals(): readonly ExtensionApprovalView[] {
+    return this.#approvalLedger.list().map((record) => this.#approvalView(record));
   }
 
-  /** One approval record, or `null` when the id is unknown. */
-  approval(approvalId: string): ExtensionApprovalRecord | null {
-    return this.#approvalLedger.get(approvalId);
+  /** One approval record with its derived deadline, or `null` when the id is unknown. */
+  approval(approvalId: string): ExtensionApprovalView | null {
+    const record = this.#approvalLedger.get(approvalId);
+    return record === null ? null : this.#approvalView(record);
   }
 
   /**
@@ -1169,12 +1180,25 @@ export class ExtensionLifecycleSurface {
   }
 
   /**
+   * Aggregate approval counts and deadline positions at the current instant,
+   * using the deployment's configured near-due lead time.
+   */
+  approvalMetrics(): ExtensionApprovalMetrics {
+    return this.#approvalLedger.metrics(
+      this.#approvals?.nearDueMs ?? DEFAULT_EXTENSION_APPROVAL_NEAR_DUE_MS,
+    );
+  }
+
+  /**
    * Durably settle expired pending approvals now and answer the resulting
    * ledger, so a caller or cron job can sweep without waiting for the timer.
    */
   sweepExpiredApprovals(): ExtensionApprovalSweepResult {
     const swept = this.#approvalLedger.sweepExpired();
-    return { swept, approvals: this.#approvalLedger.list() };
+    return {
+      swept,
+      approvals: this.#approvalLedger.list().map((record) => this.#approvalView(record)),
+    };
   }
 
   /**
@@ -1187,7 +1211,7 @@ export class ExtensionLifecycleSurface {
    * `E_EXTENSION_APPROVAL_STATE`, and a missing or failing gate reminder
    * answers `E_EXTENSION_APPROVAL_GATE_FAILED` without changing the record.
    */
-  async remindApproval(approvalId: string): Promise<ExtensionApprovalRecord> {
+  async remindApproval(approvalId: string): Promise<ExtensionApprovalView> {
     const record = this.#approvalLedger.get(approvalId);
     if (record === null) {
       throw new NovaError('E_NOT_FOUND', `extension approval ${approvalId} is not known`, {
@@ -1228,7 +1252,7 @@ export class ExtensionLifecycleSurface {
         },
       );
     }
-    return this.#approvalLedger.markReminded(approvalId, remindedAt);
+    return this.#approvalView(this.#approvalLedger.markReminded(approvalId, remindedAt));
   }
 
   /**
@@ -1241,7 +1265,7 @@ export class ExtensionLifecycleSurface {
    * and an unconfigured or failing escalation port answers
    * `E_EXTENSION_APPROVAL_GATE_FAILED` without changing the record.
    */
-  async escalateApproval(approvalId: string): Promise<ExtensionApprovalRecord> {
+  async escalateApproval(approvalId: string): Promise<ExtensionApprovalView> {
     const record = this.#approvalLedger.get(approvalId);
     if (record === null) {
       throw new NovaError('E_NOT_FOUND', `extension approval ${approvalId} is not known`, {
@@ -1304,13 +1328,15 @@ export class ExtensionLifecycleSurface {
       );
     }
     const policy = template.policies[record.action] ?? template.defaults;
-    return this.#approvalLedger.markEscalated(
-      approvalId,
-      escalatedAt,
-      escalateTo,
-      policy,
-      nextLevel,
-      settings.reminder?.levels?.[nextLevel - 1],
+    return this.#approvalView(
+      this.#approvalLedger.markEscalated(
+        approvalId,
+        escalatedAt,
+        escalateTo,
+        policy,
+        nextLevel,
+        settings.reminder?.levels?.[nextLevel - 1],
+      ),
     );
   }
 
@@ -1345,19 +1371,19 @@ export class ExtensionLifecycleSurface {
       ...(decision.reason === undefined ? {} : { reason: decision.reason }),
     });
     if (approved.state !== 'approved') {
-      return { approval: approved };
+      return { approval: this.#approvalView(approved) };
     }
     try {
       const value = await this.#executeApproved(approved);
       const completed = this.#approvalLedger.complete(approvalId, Date.now());
       if (approved.action === 'rollingUpdate') {
         return {
-          approval: completed,
+          approval: this.#approvalView(completed),
           rollout: value as ExtensionLifecycleRollingUpdateResult,
         };
       }
       return {
-        approval: completed,
+        approval: this.#approvalView(completed),
         snapshot: value as ExtensionLifecycleSnapshot,
       };
     } catch (error) {
@@ -1370,15 +1396,17 @@ export class ExtensionLifecycleSurface {
   }
 
   /** Reject one pending request without executing its action. */
-  reject(approvalId: string, body: unknown, actor?: string): ExtensionApprovalRecord {
+  reject(approvalId: string, body: unknown, actor?: string): ExtensionApprovalView {
     const decision = parseExtensionApprovalDecisionBody(body);
     const decider = this.#resolveDecider(approvalId, decision, actor);
-    return this.#approvalLedger.decide(approvalId, {
-      state: 'rejected',
-      decidedAt: Date.now(),
-      ...(decider === undefined ? {} : { decidedBy: decider }),
-      ...(decision.reason === undefined ? {} : { reason: decision.reason }),
-    });
+    return this.#approvalView(
+      this.#approvalLedger.decide(approvalId, {
+        state: 'rejected',
+        decidedAt: Date.now(),
+        ...(decider === undefined ? {} : { decidedBy: decider }),
+        ...(decision.reason === undefined ? {} : { reason: decision.reason }),
+      }),
+    );
   }
 
   /** Download, verify and unpack one version into the slot directory. */

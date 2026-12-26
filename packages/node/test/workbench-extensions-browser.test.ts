@@ -272,6 +272,7 @@ test('workbench extension panel renders observed slots and pending approvals acc
       registries: [{ url: registry.url }],
       approvals: {
         gate,
+        nearDueMs: 8_640_000,
         templates: {
           reviewer: { requiredApprovals: 1, ttlMs: 8_640_000 },
           director: { requiredApprovals: 1, ttlMs: 8_640_000 },
@@ -539,6 +540,7 @@ test('workbench extension panel renders observed slots and pending approvals acc
     const summaryText = await page.locator('#extensions-summary').textContent();
     assert.ok(summaryText?.includes('Slots 7 (busy 0)'), summaryText ?? 'missing summary');
     assert.ok(summaryText?.includes('pending approvals 1 of 1'), summaryText ?? 'missing summary');
+    assert.ok(summaryText?.includes('expired 0, near due 1'), summaryText ?? 'missing summary');
     assert.ok(summaryText?.includes('audits 1 (failed 0)'), summaryText ?? 'missing summary');
 
     const auditPath = join(ts.dir, EXTENSION_UPGRADE_AUDIT_FILE);
@@ -608,8 +610,12 @@ test('workbench extension panel renders observed slots and pending approvals acc
       approvalLabel.startsWith('ai stop 1.0.0 [reminded 1x] [escalated director #2] [due in '),
       approvalLabel,
     );
-    assert.match(approvalLabel, / \[due in \d+[smhd]\] /);
+    assert.match(approvalLabel, / \[due in \d+[smhd]\] \[due soon\] /);
     assert.ok(approvalLabel.endsWith(` (${approvalId})`), approvalLabel);
+    assert.equal(
+      await page.locator('#extensions-approvals li .approval-label.approval-due-soon').count(),
+      1,
+    );
     assert.equal(await page.locator('#extensions-approvals li button').count(), 2);
     assert.deepEqual(await page.locator('#extensions-approvals li button').allTextContents(), [
       'Approve',

@@ -158,6 +158,18 @@ function fakeLifecycle(seenLimits: number[] = []): ExtensionLifecycleSurface {
           'approval-failed': 1_500,
         } as Record<string, number>
       )[approvalId] ?? null,
+    approvalMetrics: () => ({
+      total: 3,
+      pending: 1,
+      approved: 1,
+      rejected: 0,
+      failed: 1,
+      expired: 0,
+      nearDue: 1,
+      nextDeadlineAt: 1_300,
+      oldestPendingAt: 300,
+      nearDueMs: 60_000,
+    }),
   } as unknown as ExtensionLifecycleSurface;
 }
 
@@ -462,6 +474,18 @@ test('observeExtensionLifecycle projects lifecycle state, closed slots, events a
       escalationCount: 0,
     },
   ]);
+  assert.deepEqual(observation.approvalMetrics, {
+    total: 3,
+    pending: 1,
+    approved: 1,
+    rejected: 0,
+    failed: 1,
+    expired: 0,
+    nearDue: 1,
+    nextDeadlineAt: 1_300,
+    oldestPendingAt: 300,
+    nearDueMs: 60_000,
+  });
   assert.deepEqual(observation.leases, []);
   assert.equal(observation.releases, null);
   assert.deepEqual(observation.audits, []);
@@ -475,6 +499,7 @@ test('observeExtensionLifecycle projects upgrade leases and release watcher stat
   });
   assert.ok(withReleases !== null);
   assert.equal(withReleases.nodeId, null);
+  assert.equal(withReleases.approvalMetrics, null);
   assert.deepEqual(withReleases.slots, []);
   assert.deepEqual(withReleases.rollouts, []);
   assert.deepEqual(withReleases.events, []);

@@ -13,6 +13,7 @@
  */
 import { readFileSync } from 'node:fs';
 import type {
+  WorkbenchExtensionApprovalMetricsObservation,
   WorkbenchExtensionApprovalObservation,
   WorkbenchExtensionAuditObservation,
   WorkbenchExtensionAuditPage,
@@ -36,7 +37,7 @@ import {
   type ExtensionLifecycleSurface,
   type ExtensionRolloutVerdict,
 } from './extension-lifecycle.ts';
-import type { ExtensionApprovalRecord } from './extension-approvals.ts';
+import type { ExtensionApprovalMetrics, ExtensionApprovalRecord } from './extension-approvals.ts';
 import {
   EXTENSION_SLOT_IDS,
   type ExtensionLeaseView,
@@ -210,6 +211,23 @@ function projectEvent(event: ExtensionLifecycleEvent): WorkbenchExtensionEventOb
   };
 }
 
+function projectApprovalMetrics(
+  metrics: ExtensionApprovalMetrics,
+): WorkbenchExtensionApprovalMetricsObservation {
+  return {
+    total: metrics.total,
+    pending: metrics.pending,
+    approved: metrics.approved,
+    rejected: metrics.rejected,
+    failed: metrics.failed,
+    expired: metrics.expired,
+    nearDue: metrics.nearDue,
+    nextDeadlineAt: metrics.nextDeadlineAt,
+    oldestPendingAt: metrics.oldestPendingAt,
+    nearDueMs: metrics.nearDueMs,
+  };
+}
+
 function projectApproval(
   record: ExtensionApprovalRecord,
   deadlineAt: number,
@@ -362,6 +380,7 @@ export function observeExtensionLifecycle(
   const { lifecycle, upgrades } = inputs;
   if (lifecycle === null && upgrades === null) return null;
   let nodeId: string | null = null;
+  let approvalMetrics: WorkbenchExtensionApprovalMetricsObservation | null = null;
   const slots: WorkbenchExtensionSlotObservation[] = [];
   const rollouts: WorkbenchExtensionRolloutObservation[] = [];
   const events: WorkbenchExtensionEventObservation[] = [];
@@ -383,6 +402,7 @@ export function observeExtensionLifecycle(
           projectApproval(record, lifecycle.approvalDeadline(record.id) as number),
         ),
     );
+    approvalMetrics = projectApprovalMetrics(lifecycle.approvalMetrics());
   }
   const leases =
     upgrades === null ? [] : EXTENSION_SLOT_IDS.map((slotId) => projectLease(upgrades.lease(slotId)));
@@ -405,6 +425,7 @@ export function observeExtensionLifecycle(
   }
   return {
     nodeId,
+    approvalMetrics,
     slots,
     rollouts,
     events,

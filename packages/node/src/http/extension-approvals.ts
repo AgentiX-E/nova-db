@@ -139,6 +139,12 @@ export const MIN_EXTENSION_APPROVAL_TTL_MS = 1_000;
 /** Longest pending-approval TTL a deployment may configure. */
 export const MAX_EXTENSION_APPROVAL_TTL_MS = 604_800_000;
 
+/** Default lead time before a deadline at which a pending approval counts as near due. */
+export const DEFAULT_EXTENSION_APPROVAL_NEAR_DUE_MS = 300_000;
+
+/** Longest lead time before a deadline that a deployment may configure. */
+export const MAX_EXTENSION_APPROVAL_NEAR_DUE_MS = MAX_EXTENSION_APPROVAL_TTL_MS;
+
 /** Smallest number of distinct approvals a gated action can require. */
 export const MIN_EXTENSION_APPROVAL_QUORUM = 1;
 
@@ -220,6 +226,7 @@ const APPROVAL_SETTINGS_KEYS = new Set([
   'gate',
   'actions',
   'ttlMs',
+  'nearDueMs',
   'requiredApprovals',
   'approvers',
   'approverGroups',
@@ -492,6 +499,8 @@ export interface ExtensionApprovalSettings {
   readonly actions?: readonly ExtensionLifecycleAction[];
   /** How long a pending approval stays actionable, in milliseconds. */
   readonly ttlMs?: number;
+  /** Lead time before a pending deadline at which the request counts as near due, in milliseconds. */
+  readonly nearDueMs?: number;
   /** Distinct approvals required before a pending request runs; defaults to one. */
   readonly requiredApprovals?: number;
   /** Actors allowed to approve or reject, or `@group` references; omitted lets any actor decide. */
@@ -554,6 +563,7 @@ export interface ResolvedExtensionApprovalSettings {
   readonly gate: ExtensionLifecycleGate;
   readonly actions: readonly ExtensionLifecycleAction[];
   readonly ttlMs: number;
+  readonly nearDueMs: number;
   readonly requiredApprovals: number;
   /** Global expanded actor allowlist, or `undefined` when any actor may decide. */
   readonly approvers?: readonly string[];
@@ -612,6 +622,30 @@ export interface ExtensionApprovalRecord {
   readonly escalatedTemplate?: string;
   /** How many escalation levels have been applied; absent when never escalated. */
   readonly escalationCount?: number;
+}
+
+/** Approval record paired with its derived deadline, as exposed by the lifecycle surface and control API. */
+export interface ExtensionApprovalView extends ExtensionApprovalRecord {
+  /** Epoch ms when the active policy window ends; derived from the record fields and ledger TTL. */
+  readonly deadlineAt: number;
+}
+
+/** Aggregate approval counts and deadline positions derived from the ledger at one instant. */
+export interface ExtensionApprovalMetrics {
+  readonly total: number;
+  readonly pending: number;
+  readonly approved: number;
+  readonly rejected: number;
+  readonly failed: number;
+  readonly expired: number;
+  /** Pending approvals whose deadline is at most `nearDueMs` away. */
+  readonly nearDue: number;
+  /** Earliest pending deadline, or `null` when no approval is pending. */
+  readonly nextDeadlineAt: number | null;
+  /** Earliest pending request time, or `null` when no approval is pending. */
+  readonly oldestPendingAt: number | null;
+  /** Lead time used to classify `nearDue`. */
+  readonly nearDueMs: number;
 }
 
 /** Options for one approval ledger. */
@@ -1733,6 +1767,16 @@ export function parseExtensionApprovalSettings(value: unknown): ResolvedExtensio
           MIN_EXTENSION_APPROVAL_TTL_MS,
           MAX_EXTENSION_APPROVAL_TTL_MS,
         );
+  const rawNearDue = value['nearDueMs'];
+  const nearDueMs =
+    rawNearDue === undefined
+      ? DEFAULT_EXTENSION_APPROVAL_NEAR_DUE_MS
+      : parseBoundedInteger(
+          rawNearDue,
+          'extensionLifecycle.approvals.nearDueMs',
+          0,
+          MAX_EXTENSION_APPROVAL_NEAR_DUE_MS,
+        );
   const rawQuorum = value['requiredApprovals'];
   const requiredApprovals =
     rawQuorum === undefined
@@ -1840,6 +1884,7 @@ export function parseExtensionApprovalSettings(value: unknown): ResolvedExtensio
     gate,
     actions,
     ttlMs,
+    nearDueMs,
     requiredApprovals,
     ...(approvers === undefined ? {} : { approvers }),
     ...(approverGroups === undefined ? {} : { approverGroups }),
@@ -2993,15 +3038,59 @@ export class ExtensionApprovalLedger {
     return (record.escalatedAt ?? record.requestedAt) + (record.ttlMs ?? this.#ttlMs);
   }
 
-  #project(record: ExtensionApprovalRecord): ExtensionApprovalRecord {
+  /**
+   * Aggregate counts and deadline positions over every retained record at one
+   * instant. Pending records within `nearDueMs` of their deadline count as
+   * near due; records past their deadline project as expired before counting,
+   * so a pending request is never also reported as expired.
+   */
+  metrics(nearDueMs: number = DEFAULT_EXTENSION_APPROVAL_NEAR_DUE_MS): ExtensionApprovalMetrics {
+    this.#refresh();
+    const now = this.#now();
+    const records = this.#snapshot(now);
+    const counts: Record<ExtensionApprovalState, number> = {
+      pending: 0,
+      approved: 0,
+      rejected: 0,
+      failed: 0,
+      expired: 0,
+    };
+    let nearDue = 0;
+    let nextDeadlineAt: number | null = null;
+    let oldestPendingAt: number | null = null;
+    for (const record of records) {
+      counts[record.state] += 1;
+      if (record.state !== 'pending') continue;
+      const deadline = this.deadlineAt(record);
+      if (nextDeadlineAt === null || deadline < nextDeadlineAt) nextDeadlineAt = deadline;
+      if (oldestPendingAt === null || record.requestedAt < oldestPendingAt) {
+        oldestPendingAt = record.requestedAt;
+      }
+      if (deadline - now <= nearDueMs) nearDue += 1;
+    }
+    return Object.freeze({
+      total: records.length,
+      pending: counts.pending,
+      approved: counts.approved,
+      rejected: counts.rejected,
+      failed: counts.failed,
+      expired: counts.expired,
+      nearDue,
+      nextDeadlineAt,
+      oldestPendingAt,
+      nearDueMs,
+    });
+  }
+
+  #project(record: ExtensionApprovalRecord, now: number = this.#now()): ExtensionApprovalRecord {
     if (record.state !== 'pending') return record;
     const expiresAt = this.deadlineAt(record);
-    if (this.#now() < expiresAt) return record;
+    if (now < expiresAt) return record;
     return Object.freeze({ ...record, state: 'expired' as const, expiredAt: expiresAt });
   }
 
-  #snapshot(): ExtensionApprovalRecord[] {
-    return [...this.#records.values()].map((record) => this.#project(record));
+  #snapshot(now: number = this.#now()): ExtensionApprovalRecord[] {
+    return [...this.#records.values()].map((record) => this.#project(record, now));
   }
 
   #replace(
