@@ -83,10 +83,13 @@ export const MAX_EXTENSION_APPROVAL_RECORDS = 500;
 export const EXTENSION_APPROVAL_FILE = 'extension-approvals.json';
 
 /** Schema version written to a ledger file. */
-export const EXTENSION_APPROVAL_STORE_SCHEMA = 2;
+export const EXTENSION_APPROVAL_STORE_SCHEMA = 3;
 
 /** Oldest ledger schema still accepted on read; schema 1 records gain a derived single signature. */
 const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA = 1;
+
+/** Schema 2 ledgers lack per-record TTLs and read with the ledger default. */
+const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V2 = 2;
 
 /** How long a pending approval stays actionable when no TTL is configured. */
 export const DEFAULT_EXTENSION_APPROVAL_TTL_MS = 86_400_000;
@@ -105,6 +108,9 @@ export const MAX_EXTENSION_APPROVAL_QUORUM = 5;
 
 /** Longest approver allowlist a deployment may configure. */
 export const MAX_EXTENSION_APPROVAL_APPROVERS = 64;
+
+/** Most named approver groups an approval policy may define. */
+export const MAX_EXTENSION_APPROVAL_GROUPS = 32;
 
 /** Longest a shared approval-ledger mutation waits for its lock when none is configured. */
 export const DEFAULT_EXTENSION_APPROVAL_LOCK_TIMEOUT_MS = DEFAULT_EXTENSION_LEDGER_LOCK_TIMEOUT_MS;
@@ -133,12 +139,22 @@ const MAX_APPROVAL_ID_LENGTH = 128;
 const MAX_NODE_ID_LENGTH = 214;
 const MAX_WEBHOOK_URL_LENGTH = 2048;
 const MAX_WEBHOOK_TOKEN_LENGTH = 4096;
+/** Shape of a named approver group, so `@name` references stay unambiguous. */
+const APPROVER_GROUP_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9._-]{0,63}$/;
 const APPROVAL_SETTINGS_KEYS = new Set([
   'gate',
   'actions',
   'ttlMs',
   'requiredApprovals',
   'approvers',
+  'approverGroups',
+  'policies',
+  'forbidSelfApproval',
+]);
+const APPROVAL_POLICY_KEYS = new Set([
+  'requiredApprovals',
+  'approvers',
+  'ttlMs',
   'forbidSelfApproval',
 ]);
 const DECISION_BODY_KEYS = new Set(['decidedBy', 'reason']);
@@ -158,6 +174,7 @@ const STORED_APPROVAL_KEYS = new Set([
   'requestReason',
   'requestedBy',
   'requiredApprovals',
+  'ttlMs',
   'signatures',
   'decidedAt',
   'decidedBy',
@@ -205,6 +222,18 @@ export interface ExtensionLifecycleGate {
   ): Promise<ExtensionGateDecision> | ExtensionGateDecision;
 }
 
+/** Per-action approval policy overriding the deployment-wide defaults. */
+export interface ExtensionApprovalPolicy {
+  /** Distinct approvals this action needs; inherits the global quorum when omitted. */
+  readonly requiredApprovals?: number;
+  /** Actors and `@group` references allowed to decide; replaces the global allowlist when present. */
+  readonly approvers?: readonly string[];
+  /** How long a pending approval for this action stays actionable, in milliseconds. */
+  readonly ttlMs?: number;
+  /** Refuse a decision by the actor that requested this action. */
+  readonly forbidSelfApproval?: boolean;
+}
+
 /** Settings for gating lifecycle actions; `actions` defaults to every action. */
 export interface ExtensionApprovalSettings {
   readonly gate: ExtensionLifecycleGate;
@@ -213,10 +242,23 @@ export interface ExtensionApprovalSettings {
   readonly ttlMs?: number;
   /** Distinct approvals required before a pending request runs; defaults to one. */
   readonly requiredApprovals?: number;
-  /** Actors allowed to approve or reject; omitted lets any actor decide. */
+  /** Actors allowed to approve or reject, or `@group` references; omitted lets any actor decide. */
   readonly approvers?: readonly string[];
+  /** Named actor groups referenced as `@name` from `approvers` and per-action policies. */
+  readonly approverGroups?: Readonly<Record<string, readonly string[]>>;
+  /** Per-action overrides; a policy inherits every field it does not set from the globals. */
+  readonly policies?: Partial<Record<ExtensionLifecycleAction, ExtensionApprovalPolicy>>;
   /** Refuse a decision by the actor that requested the action; defaults to false. */
   readonly forbidSelfApproval?: boolean;
+}
+
+/** One action's approval policy after parsing, with globals inherited and groups expanded. */
+export interface ResolvedExtensionApprovalPolicy {
+  readonly requiredApprovals: number;
+  readonly ttlMs: number;
+  /** Expanded actor allowlist, or `undefined` when any actor may decide. */
+  readonly approvers?: readonly string[];
+  readonly forbidSelfApproval: boolean;
 }
 
 /** Approval settings after parsing, with every option materialised. */
@@ -225,7 +267,12 @@ export interface ResolvedExtensionApprovalSettings {
   readonly actions: readonly ExtensionLifecycleAction[];
   readonly ttlMs: number;
   readonly requiredApprovals: number;
+  /** Global expanded actor allowlist, or `undefined` when any actor may decide. */
   readonly approvers?: readonly string[];
+  /** Named groups as configured; omitted when the deployment defines none. */
+  readonly approverGroups?: Readonly<Record<string, readonly string[]>>;
+  /** Resolved per-action policies; actions without an entry use the globals. */
+  readonly policies: Readonly<Partial<Record<ExtensionLifecycleAction, ResolvedExtensionApprovalPolicy>>>;
   readonly forbidSelfApproval: boolean;
 }
 
@@ -245,6 +292,8 @@ export interface ExtensionApprovalRecord {
   readonly requestedBy?: string;
   /** Distinct approvals this record needs before it runs. */
   readonly requiredApprovals: number;
+  /** How long this record's policy keeps it actionable, in milliseconds; absent uses the ledger TTL. */
+  readonly ttlMs?: number;
   /** Approval signatures collected so far, earliest first. */
   readonly signatures: readonly ExtensionApprovalSignature[];
   readonly decidedAt?: number;
@@ -335,6 +384,8 @@ export interface OpenExtensionApprovalInput {
   readonly requestedBy?: string;
   /** Distinct approvals the record needs; defaults to one. */
   readonly requiredApprovals?: number;
+  /** How long the record stays actionable, in milliseconds; defaults to the ledger TTL. */
+  readonly ttlMs?: number;
 }
 
 /** Input for deciding one pending approval record. */
@@ -347,6 +398,219 @@ export interface DecideExtensionApprovalInput {
 
 function invalid(detail: string): never {
   throw new NovaError('E_VALIDATION_FAILED', detail);
+}
+
+/** Validate one bounded integer setting and answer it unchanged. */
+function parseBoundedInteger(
+  raw: unknown,
+  path: string,
+  min: number,
+  max: number,
+  summary = `must be an integer in [${min}, ${max}]`,
+): number {
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < min || raw > max) {
+    throw new ConfigError(path, summary);
+  }
+  return raw;
+}
+
+/** Validate named approver groups: closed names, non-empty actor lists, no nested references. */
+function parseApproverGroups(
+  raw: unknown,
+  path: string,
+): Readonly<Record<string, readonly string[]>> {
+  if (!isPlainObject(raw)) {
+    throw new ConfigError(path, 'must be an object mapping group names to actors');
+  }
+  const entries = Object.entries(raw);
+  if (entries.length > MAX_EXTENSION_APPROVAL_GROUPS) {
+    throw new ConfigError(
+      path,
+      `must define at most ${MAX_EXTENSION_APPROVAL_GROUPS} groups`,
+    );
+  }
+  const groups: Record<string, readonly string[]> = {};
+  for (const [name, membersRaw] of entries) {
+    const groupPath = `${path}.${name}`;
+    if (!APPROVER_GROUP_NAME_PATTERN.test(name)) {
+      throw new ConfigError(
+        groupPath,
+        'must be a group name starting with a letter and using letters, digits, dots, underscores or hyphens',
+      );
+    }
+    if (
+      !Array.isArray(membersRaw) ||
+      membersRaw.length === 0 ||
+      membersRaw.length > MAX_EXTENSION_APPROVAL_APPROVERS
+    ) {
+      throw new ConfigError(
+        groupPath,
+        `must be a non-empty array of at most ${MAX_EXTENSION_APPROVAL_APPROVERS} actors`,
+      );
+    }
+    const seen = new Set<string>();
+    const members: string[] = [];
+    for (const member of membersRaw) {
+      if (typeof member !== 'string' || member.length === 0 || member.length > MAX_DECIDER_LENGTH) {
+        throw new ConfigError(
+          groupPath,
+          `must contain actors of at most ${MAX_DECIDER_LENGTH} characters`,
+        );
+      }
+      if (member.startsWith('@')) {
+        throw new ConfigError(groupPath, 'must contain actors, not @group references');
+      }
+      if (seen.has(member)) {
+        throw new ConfigError(groupPath, 'must not contain duplicates');
+      }
+      seen.add(member);
+      members.push(member);
+    }
+    groups[name] = Object.freeze(members);
+  }
+  return Object.freeze(groups);
+}
+
+/**
+ * Validate an approver allowlist whose entries are actors or `@group` references.
+ *
+ * Literal duplicates are refused; overlapping groups are merged so the
+ * resulting frozen list holds each distinct actor once.
+ */
+function parseApproverRefs(
+  raw: unknown,
+  path: string,
+  groups: Readonly<Record<string, readonly string[]>> | undefined,
+): readonly string[] {
+  if (
+    !Array.isArray(raw) ||
+    raw.length === 0 ||
+    raw.length > MAX_EXTENSION_APPROVAL_APPROVERS
+  ) {
+    throw new ConfigError(
+      path,
+      `must be a non-empty array of at most ${MAX_EXTENSION_APPROVAL_APPROVERS} actors`,
+    );
+  }
+  const seen = new Set<string>();
+  const actors = new Set<string>();
+  for (const entry of raw) {
+    if (typeof entry !== 'string' || entry.length === 0 || entry.length > MAX_DECIDER_LENGTH) {
+      throw new ConfigError(
+        path,
+        `must contain actors of at most ${MAX_DECIDER_LENGTH} characters`,
+      );
+    }
+    if (seen.has(entry)) {
+      throw new ConfigError(path, 'must not contain duplicates');
+    }
+    seen.add(entry);
+    if (entry.startsWith('@')) {
+      const name = entry.slice(1);
+      const members = groups === undefined ? undefined : groups[name];
+      if (members === undefined) {
+        throw new ConfigError(path, `references unknown approver group ${entry}`);
+      }
+      for (const member of members) actors.add(member);
+    } else {
+      actors.add(entry);
+    }
+  }
+  if (actors.size > MAX_EXTENSION_APPROVAL_APPROVERS) {
+    throw new ConfigError(
+      path,
+      `must resolve to at most ${MAX_EXTENSION_APPROVAL_APPROVERS} distinct actors`,
+    );
+  }
+  return Object.freeze([...actors]);
+}
+
+function materialisePolicy(input: {
+  readonly requiredApprovals: number;
+  readonly ttlMs: number;
+  readonly approvers?: readonly string[];
+  readonly forbidSelfApproval: boolean;
+}): ResolvedExtensionApprovalPolicy {
+  return Object.freeze({
+    requiredApprovals: input.requiredApprovals,
+    ttlMs: input.ttlMs,
+    ...(input.approvers === undefined ? {} : { approvers: input.approvers }),
+    forbidSelfApproval: input.forbidSelfApproval,
+  });
+}
+
+/** Validate one per-action policy, inheriting every omitted field from `defaults`. */
+function parseExtensionApprovalPolicy(
+  raw: unknown,
+  path: string,
+  groups: Readonly<Record<string, readonly string[]>> | undefined,
+  defaults: ResolvedExtensionApprovalPolicy,
+): ResolvedExtensionApprovalPolicy {
+  if (!isPlainObject(raw)) {
+    throw new ConfigError(path, 'must be an object');
+  }
+  for (const key of Object.keys(raw)) {
+    if (!APPROVAL_POLICY_KEYS.has(key)) {
+      throw new ConfigError(`${path}.${key}`, 'is not a supported field');
+    }
+  }
+  const rawTtl = raw['ttlMs'];
+  const ttlMs =
+    rawTtl === undefined
+      ? defaults.ttlMs
+      : parseBoundedInteger(
+          rawTtl,
+          `${path}.ttlMs`,
+          MIN_EXTENSION_APPROVAL_TTL_MS,
+          MAX_EXTENSION_APPROVAL_TTL_MS,
+        );
+  const rawQuorum = raw['requiredApprovals'];
+  const requiredApprovals =
+    rawQuorum === undefined
+      ? defaults.requiredApprovals
+      : parseBoundedInteger(
+          rawQuorum,
+          `${path}.requiredApprovals`,
+          MIN_EXTENSION_APPROVAL_QUORUM,
+          MAX_EXTENSION_APPROVAL_QUORUM,
+        );
+  const rawApprovers = raw['approvers'];
+  const approvers =
+    rawApprovers === undefined
+      ? defaults.approvers
+      : parseApproverRefs(rawApprovers, `${path}.approvers`, groups);
+  const rawForbid = raw['forbidSelfApproval'];
+  let forbidSelfApproval = defaults.forbidSelfApproval;
+  if (rawForbid !== undefined) {
+    if (typeof rawForbid !== 'boolean') {
+      throw new ConfigError(`${path}.forbidSelfApproval`, 'must be a boolean');
+    }
+    forbidSelfApproval = rawForbid;
+  }
+  return materialisePolicy({
+    requiredApprovals,
+    ttlMs,
+    ...(approvers === undefined ? {} : { approvers }),
+    forbidSelfApproval,
+  });
+}
+
+/**
+ * Resolve the approval policy that governs one action, or the globals when
+ * `action` is `null` (for example a record whose slot is not yet known).
+ */
+export function resolveExtensionApprovalPolicy(
+  settings: ResolvedExtensionApprovalSettings,
+  action: ExtensionLifecycleAction | null,
+): ResolvedExtensionApprovalPolicy {
+  const scoped = action === null ? undefined : settings.policies[action];
+  if (scoped !== undefined) return scoped;
+  return materialisePolicy({
+    requiredApprovals: settings.requiredApprovals,
+    ttlMs: settings.ttlMs,
+    ...(settings.approvers === undefined ? {} : { approvers: settings.approvers }),
+    forbidSelfApproval: settings.forbidSelfApproval,
+  });
 }
 
 /** Validate extension approval settings; `actions` is materialised to all actions. */
@@ -390,68 +654,36 @@ export function parseExtensionApprovalSettings(value: unknown): ResolvedExtensio
     }
     actions = Object.freeze(selected);
   }
+  const rawGroups = value['approverGroups'];
+  const approverGroups =
+    rawGroups === undefined
+      ? undefined
+      : parseApproverGroups(rawGroups, 'extensionLifecycle.approvals.approverGroups');
   const rawTtl = value['ttlMs'];
-  let ttlMs = DEFAULT_EXTENSION_APPROVAL_TTL_MS;
-  if (rawTtl !== undefined) {
-    if (
-      typeof rawTtl !== 'number' ||
-      !Number.isInteger(rawTtl) ||
-      rawTtl < MIN_EXTENSION_APPROVAL_TTL_MS ||
-      rawTtl > MAX_EXTENSION_APPROVAL_TTL_MS
-    ) {
-      throw new ConfigError(
-        'extensionLifecycle.approvals.ttlMs',
-        `must be an integer in [${MIN_EXTENSION_APPROVAL_TTL_MS}, ${MAX_EXTENSION_APPROVAL_TTL_MS}]`,
-      );
-    }
-    ttlMs = rawTtl;
-  }
-  const rawQuorum = value['requiredApprovals'];
-  let requiredApprovals = MIN_EXTENSION_APPROVAL_QUORUM;
-  if (rawQuorum !== undefined) {
-    if (
-      typeof rawQuorum !== 'number' ||
-      !Number.isInteger(rawQuorum) ||
-      rawQuorum < MIN_EXTENSION_APPROVAL_QUORUM ||
-      rawQuorum > MAX_EXTENSION_APPROVAL_QUORUM
-    ) {
-      throw new ConfigError(
-        'extensionLifecycle.approvals.requiredApprovals',
-        `must be an integer in [${MIN_EXTENSION_APPROVAL_QUORUM}, ${MAX_EXTENSION_APPROVAL_QUORUM}]`,
-      );
-    }
-    requiredApprovals = rawQuorum;
-  }
-  const rawApprovers = value['approvers'];
-  let approvers: readonly string[] | undefined;
-  if (rawApprovers !== undefined) {
-    if (
-      !Array.isArray(rawApprovers) ||
-      rawApprovers.length === 0 ||
-      rawApprovers.length > MAX_EXTENSION_APPROVAL_APPROVERS
-    ) {
-      throw new ConfigError(
-        'extensionLifecycle.approvals.approvers',
-        `must be a non-empty array of at most ${MAX_EXTENSION_APPROVAL_APPROVERS} actors`,
-      );
-    }
-    const seen = new Set<string>();
-    const actors: string[] = [];
-    for (const entry of rawApprovers) {
-      if (typeof entry !== 'string' || entry.length === 0 || entry.length > MAX_DECIDER_LENGTH) {
-        throw new ConfigError(
-          'extensionLifecycle.approvals.approvers',
-          `must contain actors of at most ${MAX_DECIDER_LENGTH} characters`,
+  const ttlMs =
+    rawTtl === undefined
+      ? DEFAULT_EXTENSION_APPROVAL_TTL_MS
+      : parseBoundedInteger(
+          rawTtl,
+          'extensionLifecycle.approvals.ttlMs',
+          MIN_EXTENSION_APPROVAL_TTL_MS,
+          MAX_EXTENSION_APPROVAL_TTL_MS,
         );
-      }
-      if (seen.has(entry)) {
-        throw new ConfigError('extensionLifecycle.approvals.approvers', 'must not contain duplicates');
-      }
-      seen.add(entry);
-      actors.push(entry);
-    }
-    approvers = Object.freeze(actors);
-  }
+  const rawQuorum = value['requiredApprovals'];
+  const requiredApprovals =
+    rawQuorum === undefined
+      ? MIN_EXTENSION_APPROVAL_QUORUM
+      : parseBoundedInteger(
+          rawQuorum,
+          'extensionLifecycle.approvals.requiredApprovals',
+          MIN_EXTENSION_APPROVAL_QUORUM,
+          MAX_EXTENSION_APPROVAL_QUORUM,
+        );
+  const rawApprovers = value['approvers'];
+  const approvers =
+    rawApprovers === undefined
+      ? undefined
+      : parseApproverRefs(rawApprovers, 'extensionLifecycle.approvals.approvers', approverGroups);
   const rawForbid = value['forbidSelfApproval'];
   let forbidSelfApproval = false;
   if (rawForbid !== undefined) {
@@ -460,12 +692,46 @@ export function parseExtensionApprovalSettings(value: unknown): ResolvedExtensio
     }
     forbidSelfApproval = rawForbid;
   }
+  const defaults = materialisePolicy({
+    requiredApprovals,
+    ttlMs,
+    ...(approvers === undefined ? {} : { approvers }),
+    forbidSelfApproval,
+  });
+  let policies: Readonly<
+    Partial<Record<ExtensionLifecycleAction, ResolvedExtensionApprovalPolicy>>
+  > = Object.freeze({});
+  const rawPolicies = value['policies'];
+  if (rawPolicies !== undefined) {
+    if (!isPlainObject(rawPolicies)) {
+      throw new ConfigError('extensionLifecycle.approvals.policies', 'must be an object');
+    }
+    const scoped: Partial<Record<ExtensionLifecycleAction, ResolvedExtensionApprovalPolicy>> = {};
+    for (const [action, rawPolicy] of Object.entries(rawPolicies)) {
+      const policyPath = `extensionLifecycle.approvals.policies.${action}`;
+      if (!(EXTENSION_LIFECYCLE_ACTIONS as readonly string[]).includes(action)) {
+        throw new ConfigError(policyPath, 'must name a lifecycle action');
+      }
+      if (!actions.includes(action as ExtensionLifecycleAction)) {
+        throw new ConfigError(policyPath, 'must target an action listed in actions');
+      }
+      scoped[action as ExtensionLifecycleAction] = parseExtensionApprovalPolicy(
+        rawPolicy,
+        policyPath,
+        approverGroups,
+        defaults,
+      );
+    }
+    policies = Object.freeze(scoped);
+  }
   return Object.freeze({
     gate,
     actions,
     ttlMs,
     requiredApprovals,
     ...(approvers === undefined ? {} : { approvers }),
+    ...(approverGroups === undefined ? {} : { approverGroups }),
+    policies,
     forbidSelfApproval,
   });
 }
@@ -787,6 +1053,7 @@ function parseStoredApprovalRecord(value: unknown): ExtensionApprovalRecord | nu
   const requestReason = value['requestReason'];
   const requestedBy = value['requestedBy'];
   const requiredApprovalsRaw = value['requiredApprovals'];
+  const ttlMsRaw = value['ttlMs'];
   const decidedAt = value['decidedAt'];
   const decidedBy = value['decidedBy'];
   const reason = value['reason'];
@@ -811,6 +1078,18 @@ function parseStoredApprovalRecord(value: unknown): ExtensionApprovalRecord | nu
       return null;
     }
     requiredApprovals = requiredApprovalsRaw;
+  }
+  let ttlMs: number | undefined;
+  if (ttlMsRaw !== undefined) {
+    if (
+      typeof ttlMsRaw !== 'number' ||
+      !Number.isInteger(ttlMsRaw) ||
+      ttlMsRaw < MIN_EXTENSION_APPROVAL_TTL_MS ||
+      ttlMsRaw > MAX_EXTENSION_APPROVAL_TTL_MS
+    ) {
+      return null;
+    }
+    ttlMs = ttlMsRaw;
   }
   if (
     failureCode !== undefined &&
@@ -871,6 +1150,7 @@ function parseStoredApprovalRecord(value: unknown): ExtensionApprovalRecord | nu
     ...(requestReason === undefined ? {} : { requestReason: requestReason as string }),
     ...(requestedBy === undefined ? {} : { requestedBy: requestedBy as string }),
     requiredApprovals,
+    ...(ttlMs === undefined ? {} : { ttlMs }),
     signatures,
     ...(decidedAt === undefined ? {} : { decidedAt: decidedAt as number }),
     ...(decidedBy === undefined ? {} : { decidedBy: decidedBy as string }),
@@ -931,6 +1211,7 @@ export class ExtensionApprovalStore {
     if (
       !isPlainObject(parsed) ||
       (parsed['schema'] !== EXTENSION_APPROVAL_STORE_SCHEMA &&
+        parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V2 &&
         parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA) ||
       !Array.isArray(parsed['records'])
     ) {
@@ -1083,6 +1364,20 @@ export class ExtensionApprovalLedger {
           `requestedBy must be a non-empty string of at most ${MAX_DECIDER_LENGTH} characters`,
         );
       }
+      const ttlMs = input.ttlMs;
+      if (
+        ttlMs !== undefined &&
+        (typeof ttlMs !== 'number' ||
+          !Number.isInteger(ttlMs) ||
+          ttlMs < MIN_EXTENSION_APPROVAL_TTL_MS ||
+          ttlMs > MAX_EXTENSION_APPROVAL_TTL_MS)
+      ) {
+        throw new NovaError(
+          'E_VALIDATION_FAILED',
+          `ttlMs must be an integer in [${MIN_EXTENSION_APPROVAL_TTL_MS}, ${MAX_EXTENSION_APPROVAL_TTL_MS}]`,
+          { ttlMs },
+        );
+      }
       const current = this.#snapshot();
       if (current.length >= this.#maxRecords) {
         const evictable = current.findIndex((record) => record.state !== 'pending');
@@ -1107,6 +1402,7 @@ export class ExtensionApprovalLedger {
         ...(input.requestReason === undefined ? {} : { requestReason: input.requestReason }),
         ...(input.requestedBy === undefined ? {} : { requestedBy: input.requestedBy }),
         requiredApprovals,
+        ...(ttlMs === undefined ? {} : { ttlMs }),
         signatures: Object.freeze([]),
       });
       current.push(record);
@@ -1247,7 +1543,8 @@ export class ExtensionApprovalLedger {
 
   #project(record: ExtensionApprovalRecord): ExtensionApprovalRecord {
     if (record.state !== 'pending') return record;
-    const expiresAt = record.requestedAt + this.#ttlMs;
+    const ttlMs = record.ttlMs ?? this.#ttlMs;
+    const expiresAt = record.requestedAt + ttlMs;
     if (this.#now() < expiresAt) return record;
     return Object.freeze({ ...record, state: 'expired' as const, expiredAt: expiresAt });
   }

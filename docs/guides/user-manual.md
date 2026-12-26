@@ -2523,7 +2523,8 @@ shared file and its exclusive lock, not on a distributed consensus service.
 
 Extension lifecycle approval gates (D-N6bj) add human-in-the-loop and external-system
 authorization. `extensionLifecycle.approvals` is an optional closed `{gate, actions?,
-ttlMs?, requiredApprovals?, approvers?, forbidSelfApproval?}` object: `gate` provides
+ttlMs?, requiredApprovals?, approvers?, approverGroups?, policies?,
+forbidSelfApproval?}` object: `gate` provides
 `authorize(request)` returning `{decision}` where `decision` is `allow`, `deny` or
 `pending` with an optional `reason`; `actions` narrows which of the eight lifecycle
 actions are gated and defaults to all eight; `ttlMs` is an integer in `[1000,
@@ -2573,21 +2574,23 @@ requester under `forbidSelfApproval` answers `403` with `context.reason:
 wins over the principal, so single-approver deployments keep their existing requests.
 
 On a server, the approval ledger at `<dataDir>/extension-approvals.json` is a
-schema-2 JSON document shared across processes since D-N6by. Every read reloads the
+schema-3 JSON document shared across processes since D-N6by. Every read reloads the
 document; every mutation takes a sibling `<file>.lock` created exclusively with mode
 `0600` (waiting up to `lockTimeoutMs`, default 2000 ms, reclaimed once older than
 `lockStaleMs`, default 10000 ms, or when its stat fails such as a dangling symlink),
 reloads the document, applies the change and atomically renames a sibling temporary
 file with mode `0600` into place before updating memory, then releases the lock.
-Schema-1 documents still load, gaining a derived single signature, and are rewritten
-as schema 2 on the next mutation; a missing file starts an empty ledger, and a
+Schema-1 and schema-2 documents still load (schema 1 gains a derived single
+signature) and are rewritten as schema 3 on the next mutation; a missing file starts
+an empty ledger, and a
 corrupt or unreadable file answers `E_EXTENSION_APPROVAL_STORE_CORRUPT` or
 `E_EXTENSION_APPROVAL_STORE_FAILED` on startup or on the next operation without
 clearing the document. Lock, read or write failures answer `500
 E_EXTENSION_APPROVAL_STORE_FAILED` (or corrupt) and leave both the previous document
 and the in-memory view unchanged, so no pending request is queued. A pending record
-older than `ttlMs` projects as `expired` with `expiredAt = requestedAt + ttlMs` and
-keeps any partial signatures: approve, reject, complete and fail all answer `409
+older than its TTL (`ttlMs` stored on the record when its action policy set one, else
+the ledger-wide `ttlMs`) projects as `expired` with `expiredAt = requestedAt + ttlMs`
+and keeps any partial signatures: approve, reject, complete and fail all answer `409
 E_EXTENSION_APPROVAL_STATE` with `context.state: "expired"`, the record is evictable at
 the cap, and the next mutation or sweep writes the expired state to disk. A stored
 record may carry `version: ""` for a restart request on a slot without a snapshot;
@@ -2604,9 +2607,33 @@ stops it when the server closes. The lock timing constants are
 `DEFAULT/MAX_EXTENSION_APPROVAL_LOCK_STALE_MS` (10000/600000), with the same lock
 helper shared by the rollout ledger (`extension-ledger-lock.ts`).
 
+Approver groups and per-action approval policies (D-N6bz) let one gate distinguish
+what an action requires. `approverGroups` maps a group name matching
+`^[A-Za-z][A-Za-z0-9._-]{0,63}$` (at most 32 groups) to a non-empty duplicate-free
+actor list of at most 64 names, each at most 128 characters and not starting with
+`@`; entries of `approvers` starting with `@` expand to the named group's actors
+(overlapping groups merge, an unknown group, a repeated literal entry, an empty list
+or a list expanding past 64 actors answer `ConfigError`). `policies` maps a gated
+lifecycle action to `{requiredApprovals?, approvers?, ttlMs?, forbidSelfApproval?}`:
+`requiredApprovals` is an integer in `[1, 5]`, `approvers` is an expanded allowlist
+that replaces the global allowlist for that action, `ttlMs` is an integer in `[1000,
+604800000]`, and `forbidSelfApproval` is a boolean; every omitted field inherits the
+global value, and an unknown action, an action outside `actions`, an unknown field or
+an out-of-range value answers `ConfigError`. The parser materialises each policy and
+`resolveExtensionApprovalPolicy(settings, action)` answers it, or the global policy
+for an unscoped action or `null`. Opening a pending record uses that action's quorum
+and stores its `ttlMs` on the record (`ExtensionApprovalRecord.ttlMs`, also accepted
+by `OpenExtensionApprovalInput.ttlMs`); expiry projection, `expiredAt` and
+`sweepExpired()` use the record `ttlMs` when present and the ledger default otherwise,
+so an action's shorter expiry survives reloads and sweeps. Deciding an approval uses
+the record action's expanded allowlist, self-approval guard and quorum; an unknown
+record or a surface without `approverGroups`/`policies` keeps the global rules.
+Named groups have no runtime role beyond parsing and cannot nest, and no new error
+codes are introduced.
+
 | Route | Behavior |
 |---|---|
-| `GET /control/extensions/lifecycle/approvals` | No query keys. Returns `{approvals}` oldest first with `{id, slotId, action, version, nodeId, details, state, requestedAt, requestReason?, requestedBy?, requiredApprovals, signatures, decidedAt?, decidedBy?, reason?, executedAt?, failureCode?, expiredAt?}`; `state` is `pending`, `approved`, `rejected`, `failed` or `expired` |
+| `GET /control/extensions/lifecycle/approvals` | No query keys. Returns `{approvals}` oldest first with `{id, slotId, action, version, nodeId, details, state, requestedAt, requestReason?, requestedBy?, requiredApprovals, ttlMs?, signatures, decidedAt?, decidedBy?, reason?, executedAt?, failureCode?, expiredAt?}`; `state` is `pending`, `approved`, `rejected`, `failed` or `expired` |
 | `GET /control/extensions/lifecycle/approvals/{approvalId}` | No query keys. Returns `{approval}`; unknown ids answer `404 E_NOT_FOUND` with `context.approvalId` |
 | `POST /control/extensions/lifecycle/approvals/{approvalId}/approve` | Closed optional body `{decidedBy?, reason?}` (`decidedBy` at most 128 characters, `reason` at most 1024). Signs the request as the authenticated actor (or `decidedBy` when governance keys are absent). When the quorum is reached it executes the deferred action through the same body validation and returns `{approval, snapshot}` or `{approval, rollout}`; the record becomes `approved` with `executedAt`, or `failed` with `executedAt` and `failureCode` when execution refuses (the refusal is returned unchanged). Below quorum it returns `{approval}` and executes nothing. A repeated actor answers `409 E_EXTENSION_APPROVAL_DUPLICATE`; an unlisted or self-approving actor answers `403 E_EXTENSION_APPROVAL_FORBIDDEN`; a non-pending id answers `409 E_EXTENSION_APPROVAL_STATE` |
 | `POST /control/extensions/lifecycle/approvals/{approvalId}/reject` | Closed optional body `{decidedBy?, reason?}`. Vetoes the request, stores `rejected`, `decidedAt`, `decidedBy` and `reason` and returns `{approval}` without executing anything; a non-pending id answers `409 E_EXTENSION_APPROVAL_STATE` and the same actor policy answers `403`/`400` as above |

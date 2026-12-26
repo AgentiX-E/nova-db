@@ -1930,6 +1930,25 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Approver groups, per-action approval policies and per-record TTL (D-N6bz) make
+approval governance action-aware. `extensionLifecycle.approvals` accepts
+`approverGroups`, a map from a group name (`^[A-Za-z][A-Za-z0-9._-]{0,63}$`, at most
+32 groups) to a non-empty duplicate-free actor list of at most 64 actors that may not
+reference other groups. `approvers` entries starting with `@` expand to that group's
+members; overlapping groups merge, while unknown groups, literal duplicates, empty
+lists and lists expanding past 64 actors raise `ConfigError`. `policies` maps a gated
+lifecycle action to a policy overriding any of `requiredApprovals` (`[1, 5]`),
+`approvers`, `ttlMs` (`[1000, 604800000]`) and `forbidSelfApproval`, inheriting every
+omitted field from the globals; `resolveExtensionApprovalPolicy(settings, action)`
+answers the materialised policy and falls back to the globals for an unscoped action
+or `null`. `ExtensionLifecycleSurface` opens pending records with the action's quorum
+and TTL, and enforces that action's expanded allowlist, self-approval guard and quorum
+when deciding; approvals without a known record or surfaces without a gate use the
+global policy. Approval records accept an optional `ttlMs` so expiry projection,
+`expiredAt` and `sweepExpired()` use `requestedAt + (record.ttlMs ?? ledger ttlMs)`;
+the ledger store writes schema 3 while still reading schema-1 and schema-2 documents,
+and rejects a corrupt `ttlMs`. No new error codes are introduced.
+
 Shared extension approval ledger, durable expiry sweep and background sweeper (D-N6by).
 `packages/node/src/http/extension-ledger-lock.ts` extracts the cross-process ledger lock
 now shared by the rollout and approval ledgers: `parseExtensionLedgerLockBudget`,

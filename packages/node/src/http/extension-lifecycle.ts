@@ -48,21 +48,27 @@ import { ConfigError, NovaError, type NovaErrorCode } from '../errors.ts';
 import {
   ExtensionApprovalLedger,
   ExtensionApprovalSweeper,
+  DEFAULT_EXTENSION_APPROVAL_TTL_MS,
+  MIN_EXTENSION_APPROVAL_QUORUM,
   parseExtensionApprovalDecisionBody,
   parseExtensionApprovalSettings,
   parseExtensionGateDecision,
+  resolveExtensionApprovalPolicy,
   type ExtensionApprovalDecisionBody,
+  type ExtensionApprovalPolicy,
   type ExtensionApprovalRecord,
   type ExtensionApprovalSettings,
   type ExtensionApprovalSweepResult,
   type ExtensionGateDecision,
   type ExtensionLifecycleAction,
   type ExtensionLifecycleApprovalRequest,
+  type ResolvedExtensionApprovalPolicy,
   type ResolvedExtensionApprovalSettings,
 } from './extension-approvals.ts';
 import { ExtensionRolloutLedger } from './extension-rollout-ledger.ts';
 export type {
   ExtensionApprovalDecisionBody,
+  ExtensionApprovalPolicy,
   ExtensionApprovalRecord,
   ExtensionApprovalSettings,
   ExtensionApprovalSignature,
@@ -72,11 +78,13 @@ export type {
   ExtensionLifecycleAction,
   ExtensionLifecycleApprovalRequest,
   ExtensionLifecycleGate,
+  ResolvedExtensionApprovalPolicy,
   ResolvedExtensionApprovalSettings,
 } from './extension-approvals.ts';
 export {
   EXTENSION_APPROVAL_FILE,
   EXTENSION_LIFECYCLE_ACTIONS,
+  resolveExtensionApprovalPolicy,
 } from './extension-approvals.ts';
 import { EXTENSION_SLOT_IDS, EXTENSION_VERSION_PATTERN } from './extension-upgrades.ts';
 
@@ -115,6 +123,12 @@ const BASIC_AUTH_KEYS = new Set(['type', 'username', 'password']);
 const INSTALL_KEYS = new Set(['version', 'packageName', 'registry', 'entry']);
 const VERSION_KEYS = new Set(['version']);
 const RESTART_KEYS = new Set(['version']);
+/** Policy used when a surface has no approval gate configured. */
+const UNCONFIGURED_APPROVAL_POLICY: ResolvedExtensionApprovalPolicy = Object.freeze({
+  requiredApprovals: MIN_EXTENSION_APPROVAL_QUORUM,
+  ttlMs: DEFAULT_EXTENSION_APPROVAL_TTL_MS,
+  forbidSelfApproval: false,
+});
 const ROLLING_UPDATE_KEYS = new Set(['version', 'nodes', 'policy', 'packageName', 'registry', 'entry']);
 const PACKAGE_NAME_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 const MAX_NAME_LENGTH = 214;
@@ -730,6 +744,7 @@ export class ExtensionLifecycleSurface {
     if (approvals === null || !approvals.actions.includes(action)) {
       return { status: 'completed', value: await this.#run(run) };
     }
+    const policy = resolveExtensionApprovalPolicy(approvals, action);
     const request: ExtensionLifecycleApprovalRequest = Object.freeze({
       id: randomUUID(),
       slotId,
@@ -772,7 +787,7 @@ export class ExtensionLifecycleSurface {
         },
       );
     }
-    if (approvals.forbidSelfApproval && actor === undefined) {
+    if (policy.forbidSelfApproval && actor === undefined) {
       throw new NovaError(
         'E_EXTENSION_APPROVAL_FORBIDDEN',
         `extension approval for ${action} on slot ${slotId} requires an identified requester`,
@@ -789,7 +804,8 @@ export class ExtensionLifecycleSurface {
       requestedAt: request.requestedAt,
       ...(decision.reason === undefined ? {} : { requestReason: decision.reason }),
       ...(actor === undefined ? {} : { requestedBy: actor }),
-      requiredApprovals: approvals.requiredApprovals,
+      requiredApprovals: policy.requiredApprovals,
+      ttlMs: policy.ttlMs,
     });
     return { status: 'pending', approval };
   }
@@ -809,8 +825,13 @@ export class ExtensionLifecycleSurface {
     actor: string | undefined,
   ): string | undefined {
     const approvals = this.#approvals;
-    const approvers = approvals?.approvers;
-    const forbidSelfApproval = approvals?.forbidSelfApproval === true;
+    const record = approvals === null ? null : this.#approvalLedger.get(approvalId);
+    const policy =
+      approvals === null
+        ? UNCONFIGURED_APPROVAL_POLICY
+        : resolveExtensionApprovalPolicy(approvals, record === null ? null : record.action);
+    const approvers = policy.approvers;
+    const forbidSelfApproval = policy.forbidSelfApproval;
     const strict = approvers !== undefined || forbidSelfApproval;
     if (strict && decision.decidedBy !== undefined && actor !== undefined && decision.decidedBy !== actor) {
       throw new NovaError(
@@ -832,7 +853,6 @@ export class ExtensionLifecycleSurface {
       );
     }
     if (forbidSelfApproval) {
-      const record = this.#approvalLedger.get(approvalId);
       if (record === null) {
         throw new NovaError('E_NOT_FOUND', `extension approval ${approvalId} is not known`, {
           approvalId,

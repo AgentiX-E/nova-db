@@ -6626,6 +6626,59 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6bz corrections (approver groups, per-action policies and per-record TTL)
+
+- **Gap.** Approval governance was one global gate configuration: every gated action
+  shared a single quorum, TTL, approver allowlist and self-approval rule, deployments
+  could not name reusable approver groups, and the ledger stored only a ledger-wide
+  TTL, so an action that needed a stricter quorum, narrower approvers or a shorter
+  expiry window could not express it. The storage schema also had no record-level
+  TTL, so an action-scoped TTL could not survive reloads or drive expiry sweeps.
+- **Implementation.** `packages/node/src/http/extension-approvals.ts` adds
+  `MAX_EXTENSION_APPROVAL_GROUPS` (32), `ExtensionApprovalPolicy`,
+  `ResolvedExtensionApprovalPolicy`, `ResolvedExtensionApprovalSettings.policies`
+  and `approverGroups`, and `resolveExtensionApprovalPolicy(settings, action)`. Named
+  `approverGroups` map a `^[A-Za-z][A-Za-z0-9._-]{0,63}$` name to a non-empty,
+  duplicate-free actor array of at most 64 actors that cannot use `@` references;
+  `approvers` entries starting with `@` expand to a group's members, overlapping
+  groups deduplicate, and literal duplicates, unknown groups, empty lists or lists
+  expanding past 64 actors raise `ConfigError`. `policies` maps a gated lifecycle
+  action to `{requiredApprovals?, approvers?, ttlMs?, forbidSelfApproval?}`; omitted
+  fields inherit the globals, unknown actions, actions outside `actions`, unknown
+  fields and out-of-range values raise `ConfigError`. `OpenExtensionApprovalInput` and
+  `ExtensionApprovalRecord` gain optional `ttlMs`; `ExtensionApprovalLedger.open`
+  validates it, schema 3 persists it, projection and `sweepExpired()` use
+  `record.ttlMs ?? ledger ttlMs` for `expiredAt`, and schema-1/schema-2 documents
+  without `ttlMs` still load. `ExtensionLifecycleSurface` opens pending records with
+  the action policy's quorum and TTL and applies that action's expanded allowlist,
+  self-approval guard and quorum when resolving a decision, falling back to the
+  globals for unknown records and an unconfigured surface.
+- **Semantics and boundaries.** Globals remain the default for every action without a
+  policy entry; a policy `approvers` replaces (does not extend) the global allowlist
+  and expands groups at parse time so decision checks are plain frozen-list includes.
+  Quorum accumulation, duplicate-signature refusal, expiry refusal, sweep idempotence
+  and error codes are unchanged; an overridden `forbidSelfApproval` is applied per
+  action when the pending request is opened and when decisions are resolved. Named
+  groups are configuration-time sugar with no runtime role and cannot be nested, so
+  no cycles are possible. Policy lookup uses the recorded action only, so a policy
+  change applies to pending records on their next decision, matching the existing
+  governance model.
+- **Tests and evidence.** `packages/node/test/extension-approvals-policies.test.ts`
+  adds 5 real tests: group expansion, overlap deduplication, policy inheritance and
+  defaults; the closed validation matrix for malformed groups, references, policies,
+  fields and bounds; per-record TTL validation, projection, schema-3 persistence,
+  reload, sweep, schema-2 legacy load and corrupt `ttlMs`; a real-registry surface
+  exercising per-action quorum, allowlist, self-approval guard and TTL on install,
+  load and restart plus an unconfigured surface and unknown ids; and real HTTP routes
+  enforcing per-action policy on pending/approve/reject/sweep with schema-3
+  persistence. `extension-approvals.test.ts` moves its schema assertions to 3.
+  `npm run verify` exits 0 with 1309 tests (1308 pass, one `psql` skip, zero fail),
+  158/158 files at or above 95% in every dimension (130 at 100%;
+  `extension-approvals.ts`, `extension-ledger-lock.ts`, `extension-lifecycle.ts` and
+  `extension-rollout-ledger.ts` all 100/100/100/100, `server.ts`
+  99.57/99.57/100/98.55), lint clean across 363 modules and layout gate 11 packages
+  with zero deviations; `npm run verify:sparql` exits 0 unchanged; cost ¥0.
+
 ## D-N6by corrections (shared approval ledger, expiry sweep and background sweeper)
 
 - **Gap.** The durable approval ledger was still a single-process mirror of
