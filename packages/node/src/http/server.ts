@@ -804,6 +804,17 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           dataDir: config.dataDir,
           extensionObservation: () =>
             observeExtensionLifecycle({ lifecycle: extensionLifecycle, upgrades: extensionUpgrades }),
+          ...(extensionLifecycle === null
+            ? {}
+            : {
+                extensionControl: {
+                  approve: (approvalId: string, decision: { readonly decidedBy?: string; readonly reason?: string }) =>
+                    extensionLifecycle.approve(approvalId, decision),
+                  reject: (approvalId: string, decision: { readonly decidedBy?: string; readonly reason?: string }) => ({
+                    approval: extensionLifecycle.reject(approvalId, decision),
+                  }),
+                },
+              }),
         })
       : null;
   const aiGateway =

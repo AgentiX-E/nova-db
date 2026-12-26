@@ -6626,6 +6626,83 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6bl corrections (Workbench extension controls and live observation stream)
+
+- **Gap.** D-N6bk made extension lifecycle, approval, rollout, lease and release state
+  observable on the Workbench, but the panel was read-only (operators still had to call
+  `/control/extensions/lifecycle/approvals` to decide) and every view was pull-only
+  (operators had to click Refresh), so the Workbench could not drive the approval
+  workflow or reflect lifecycle changes as they happened.
+- **Implementation.** `packages/extensions/workbench/src/observability.ts` adds
+  `DEFAULT_EXTENSION_STREAM_INTERVAL_MS` (1000), `MIN_EXTENSION_STREAM_INTERVAL_MS`
+  (50), `MAX_EXTENSION_STREAM_INTERVAL_MS` (60000),
+  `DEFAULT_EXTENSION_STREAM_TIMEOUT_MS` (30000), `MIN_EXTENSION_STREAM_TIMEOUT_MS` (1),
+  `MAX_EXTENSION_STREAM_TIMEOUT_MS` (120000), `DEFAULT_EXTENSION_STREAM_MAX_EVENTS` (10),
+  `MAX_EXTENSION_STREAM_MAX_EVENTS` (100), `MAX_EXTENSION_APPROVAL_DECIDER_LENGTH`
+  (128), `MAX_EXTENSION_APPROVAL_REASON_LENGTH` (1024),
+  `parseWorkbenchExtensionApprovalDecision`, `canonicalExtensionObservation`,
+  `extensionObservationDigest`, `extensionObservationOverview`,
+  `extensionObservationStreamSnapshot` and the `WorkbenchExtensionApprovalDecision`,
+  `WorkbenchExtensionApprovalControl`, `WorkbenchExtensionOverview` and
+  `WorkbenchExtensionStreamSnapshot` types. `gateway.ts` adds
+  `WorkbenchGatewayOptions.extensionControl`, `POST
+  /workbench/extensions/approvals/:approvalId/approve` and `/reject` (closed body
+  `{decidedBy?, reason?}`, `400 E_VALIDATION_FAILED` on extra keys or bad values, `503
+  E_EXTENSION_LIFECYCLE_UNAVAILABLE` without a control, lifecycle errors propagated
+  unchanged, both mapped to `novadb.table:write`) and `GET /workbench/extensions/stream`
+  (closed query keys `limit` `[1, 200]`, `intervalMs` `[50, 60000]` default 1000,
+  `timeoutMs` `[1, 120000]` default 30000, `maxEvents` `[1, 100]` default 10; initial
+  `event: snapshot` with `id: 1` and `{digest, overview}`, further snapshots only when
+  the SHA-256 digest of the key-sorted canonical observation changes, final `event:
+  closed` with `{reason}` in `max_events`, `timeout` or `source_error`); `GET
+  /workbench/extensions` now shares `extensionObservationOverview`.
+  `packages/extensions/workbench/src/errors.ts` mirrors `E_EXTENSION_LIFECYCLE_UNAVAILABLE`
+  (503), `E_EXTENSION_APPROVAL_DENIED` (403), `E_EXTENSION_APPROVAL_GATE_FAILED` (502),
+  `E_EXTENSION_APPROVAL_LIMIT` (429) and `E_EXTENSION_APPROVAL_STATE` (409). The node
+  composition root injects `extensionControl` (approve delegates to
+  `extensionLifecycle.approve`; reject returns `{approval: extensionLifecycle.reject(...)}`)
+  and omits it when no lifecycle surface exists. The reference page
+  (`packages/extensions/workbench/ui/`) adds Approve/Reject buttons to each pending
+  approval (posting `{decidedBy: 'workbench'}` and reloading) and a `Live updates`
+  toggle (`aria-pressed`) that consumes `/workbench/extensions/stream` with streaming
+  `fetch` and re-renders on every snapshot.
+- **Semantics and boundaries.** The decision parser mirrors the node rules exactly
+  (undefined body is `{}`, non-object or extra key is `400`, empty or overlong strings
+  are `400`); the digest is key-order independent so a rebuilt observation does not
+  trigger spurious pushes; the stream reads the injected observation source on every
+  tick and never mutates node state; a client close stops further frames and a source
+  failure ends the stream with `closed`/`source_error` instead of crashing; the stream
+  still maps to `novadb.view:read`, while approval decisions require
+  `novadb.table:write`; replayed approvals still go through the single lifecycle
+  surface, so the second decision on an approval answers `409
+  E_EXTENSION_APPROVAL_STATE` and the pending install still makes zero registry
+  requests until approved. Legacy `/control/extensions/lifecycle/approvals` routes stay
+  unchanged.
+- **Tests and evidence.** `extension-observability.test.ts` grows to 14 tests (stream
+  constants and decision parser matrix, canonical digest and change tracking, overview
+  and snapshot builders, approval route control delegation and validation, unavailable
+  control and control failures, stream bounds and pushed snapshots until max events,
+  timeout / source error / client close). `workbench-extensions-http.test.ts` grows to 5
+  real HTTP tests (approve and reject pending install/load through the Workbench routes
+  with zero registry requests before approval and real download after approval, second
+  decision `409`, unknown id `404`, invalid body and query `400`, `503` without a
+  lifecycle surface; a real SSE stream receiving `install` as a second snapshot and
+  closing on `max_events`, plus unconfigured stream and query bounds).
+  `workbench-extensions-browser.test.ts` keeps 2 real Chromium tests and now approves
+  and rejects from the panel, toggles `Live updates`, observes a live pending approval
+  without Refresh, and still passes axe-core with zero violations and the 420px
+  viewport check. `npm run verify` exits 0 with 1252 tests (1251 pass, one `psql` skip,
+  zero fail), 155/155 files at or above 95 percent in every dimension (127 at 100
+  percent), lint clean across 357 modules and layout gate 11 packages with zero
+  deviations; `npm run verify:sparql` readback unchanged.
+- **Honest remaining.** The stream polls the in-process observation source on a fixed
+  interval (no server push bus or `Last-Event-ID` resume), the panel still cannot
+  install/start/load/rollout actions directly, the digest compares the whole observation
+  (no per-field diffing), approvals remain process-local without durable storage or
+  approver RBAC, and the Workbench panel still has no rollout timeline or lease chart;
+  durable approval storage, cross-node shared ledgers, SuperAdmin routes, RIF, D-O3,
+  real-endpoint ablations and the npm release remain open.
+
 ## D-N6bk corrections (extension observability on the Workbench)
 
 - **Gap.** D-N6bj made extension lifecycle actions approvable but only through

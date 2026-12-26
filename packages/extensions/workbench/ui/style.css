@@ -363,3 +363,15 @@ th[data-column] {
   margin: 0 0 24px;
   padding-left: 20px;
 }
+
+.approval-label {
+  margin-right: 8px;
+}
+
+.approval-action {
+  margin-right: 6px;
+}
+
+#extensions-live[aria-pressed="true"] {
+  font-weight: 600;
+}

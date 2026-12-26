@@ -464,3 +464,258 @@ test('workbench extension observation shows pending approvals and reflects appro
     await registry.close();
   }
 });
+
+interface SseFrame {
+  readonly id: string | null;
+  readonly event: string;
+  readonly data: string;
+}
+
+function parseSseFrame(raw: string): SseFrame {
+  let id: string | null = null;
+  let event = 'message';
+  let data = '';
+  for (const line of raw.split('\n')) {
+    if (line.startsWith('id: ')) id = line.slice(4);
+    else if (line.startsWith('event: ')) event = line.slice(7);
+    else if (line.startsWith('data: ')) data += line.slice(6);
+  }
+  return { id, event, data };
+}
+
+async function collectSse(
+  response: Response,
+  afterFirst?: () => Promise<void>,
+): Promise<SseFrame[]> {
+  if (response.status !== 200) {
+    throw new Error(`stream answered ${response.status}: ${await response.text()}`);
+  }
+  assert.ok(response.body !== null);
+  assert.ok((response.headers.get('content-type') ?? '').startsWith('text/event-stream'));
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const frames: SseFrame[] = [];
+  let buffer = '';
+  let triggered = afterFirst === undefined;
+  for (;;) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    buffer += decoder.decode(chunk.value, { stream: true });
+    let index = buffer.indexOf('\n\n');
+    while (index >= 0) {
+      const raw = buffer.slice(0, index);
+      buffer = buffer.slice(index + 2);
+      if (raw.length > 0) frames.push(parseSseFrame(raw));
+      if (!triggered && frames.length === 1) {
+        triggered = true;
+        await afterFirst!();
+      }
+      index = buffer.indexOf('\n\n');
+    }
+  }
+  return frames;
+}
+
+test('workbench extension approval routes approve and reject pending actions on the real surface', async () => {
+  const registry = await startRegistry();
+  registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  let decision: 'pending' | 'allow' = 'pending';
+  const gate: ExtensionLifecycleGate = {
+    authorize: () => ({ decision }),
+  };
+  const ts = await startServer({
+    extensionLifecycle: {
+      nodeId: 'node-wb-control',
+      registries: [{ url: registry.url }],
+      approvals: { gate },
+    },
+  });
+  try {
+    const pending = await call(ts.base, 'POST', '/control/extensions/lifecycle/ai/install', {
+      version: '1.0.0',
+    });
+    assert.equal(pending.status, 202, pending.text);
+    const approvalId = String(
+      (resultsOf(pending, 202)['approval'] as Record<string, unknown>)['id'],
+    );
+    assert.equal(registry.requests.length, 0);
+
+    const approved = await call(
+      ts.base,
+      'POST',
+      `/workbench/extensions/approvals/${encodeURIComponent(approvalId)}/approve`,
+      { decidedBy: 'workbench-operator', reason: 'reviewed change CH-7' },
+    );
+    const approvedResults = resultsOf(approved);
+    const approval = approvedResults['approval'] as Record<string, unknown>;
+    assert.equal(approval['state'], 'approved');
+    assert.equal(approval['decidedBy'], 'workbench-operator');
+    assert.equal(approval['reason'], 'reviewed change CH-7');
+    assert.equal(typeof approval['executedAt'], 'number');
+    assert.equal((approvedResults['snapshot'] as Record<string, unknown>)['state'], 'installed');
+    assert.equal(registry.requests.length > 0, true);
+    assert.equal(typeof approved.json?.['applied'], 'number');
+
+    assertProblem(
+      await call(
+        ts.base,
+        'POST',
+        `/workbench/extensions/approvals/${encodeURIComponent(approvalId)}/approve`,
+        { decidedBy: 'workbench-operator' },
+      ),
+      409,
+      'E_EXTENSION_APPROVAL_STATE',
+    );
+    assertProblem(
+      await call(ts.base, 'POST', '/workbench/extensions/approvals/unknown/approve', {}),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(
+        ts.base,
+        'POST',
+        `/workbench/extensions/approvals/${encodeURIComponent(approvalId)}/approve`,
+        { extra: true },
+      ),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(
+        ts.base,
+        'POST',
+        `/workbench/extensions/approvals/${encodeURIComponent(approvalId)}/approve?force=true`,
+        {},
+      ),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+
+    const pendingLoad = await call(ts.base, 'POST', '/control/extensions/lifecycle/ai/load', {
+      version: '1.0.0',
+    });
+    assert.equal(pendingLoad.status, 202, pendingLoad.text);
+    const loadApprovalId = String(
+      (resultsOf(pendingLoad, 202)['approval'] as Record<string, unknown>)['id'],
+    );
+    const rejected = await call(
+      ts.base,
+      'POST',
+      `/workbench/extensions/approvals/${encodeURIComponent(loadApprovalId)}/reject`,
+      { reason: 'not this window' },
+    );
+    const rejectedRecord = resultsOf(rejected)['approval'] as Record<string, unknown>;
+    assert.equal(rejectedRecord['state'], 'rejected');
+    assert.equal(rejectedRecord['reason'], 'not this window');
+    assert.equal(rejectedRecord['decidedBy'], undefined);
+
+    const slot = resultsOf(await call(ts.base, 'GET', '/workbench/extensions/slots/ai'));
+    assert.equal((slot['slot'] as Record<string, unknown>)['state'], 'installed');
+    const pendingList = resultsOf(
+      await call(ts.base, 'GET', '/workbench/extensions/approvals?state=pending'),
+    );
+    assert.deepEqual(pendingList['approvals'], []);
+    const rejectedList = resultsOf(
+      await call(ts.base, 'GET', '/workbench/extensions/approvals?state=rejected'),
+    );
+    assert.equal(recordsOf(rejectedList['approvals']).length, 1);
+
+    const unconfigured = await startServer();
+    try {
+      assertProblem(
+        await call(unconfigured.base, 'POST', '/workbench/extensions/approvals/any/approve', {}),
+        503,
+        'E_EXTENSION_LIFECYCLE_UNAVAILABLE',
+      );
+      assertProblem(
+        await call(unconfigured.base, 'POST', '/workbench/extensions/approvals/any/reject', {}),
+        503,
+        'E_EXTENSION_LIFECYCLE_UNAVAILABLE',
+      );
+    } finally {
+      await unconfigured.close();
+    }
+  } finally {
+    await ts.close();
+    await registry.close();
+  }
+});
+
+test('workbench extension stream emits snapshots on real lifecycle changes and closes on max events', async () => {
+  const registry = await startRegistry();
+  registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  const ts = await startServer({
+    extensionLifecycle: {
+      nodeId: 'node-wb-stream',
+      registries: [{ url: registry.url }],
+    },
+  });
+  try {
+    const response = await fetch(
+      `${ts.base}/workbench/extensions/stream?intervalMs=50&timeoutMs=5000&maxEvents=2&limit=3`,
+    );
+    const frames = await collectSse(response, async () => {
+      const installed = await call(ts.base, 'POST', '/control/extensions/lifecycle/ai/install', {
+        version: '1.0.0',
+      });
+      assert.equal(installed.status, 200, installed.text);
+    });
+    assert.equal(frames.length, 3);
+    assert.equal(frames[0]?.id, '1');
+    assert.equal(frames[0]?.event, 'snapshot');
+    const first = JSON.parse(frames[0]!.data) as {
+      digest: string;
+      overview: Record<string, unknown>;
+    };
+    assert.equal(first.overview['available'], true);
+    assert.equal(
+      recordsOf(first.overview['slots']).every((slot) => slot['state'] === 'absent'),
+      true,
+    );
+    assert.equal(frames[1]?.id, '2');
+    assert.equal(frames[1]?.event, 'snapshot');
+    const second = JSON.parse(frames[1]!.data) as {
+      digest: string;
+      overview: Record<string, unknown>;
+    };
+    assert.notEqual(second.digest, first.digest);
+    assert.equal(slotOf(second.overview, 'ai')['state'], 'installed');
+    assert.equal(slotOf(second.overview, 'ai')['version'], '1.0.0');
+    const secondEvents = recordsOf(second.overview['events']).map((event) => event['type']);
+    assert.equal(secondEvents.includes('installed'), true);
+    assert.equal(secondEvents.length <= 3, true);
+    assert.equal(frames[2]?.event, 'closed');
+    assert.equal(frames[2]?.id, null);
+    assert.deepEqual(JSON.parse(frames[2]!.data), { reason: 'max_events' });
+
+    assertProblem(
+      await call(ts.base, 'GET', '/workbench/extensions/stream?intervalMs=10'),
+      422,
+      'E_VIEW_BAD_INPUT',
+    );
+    assertProblem(
+      await call(ts.base, 'GET', '/workbench/extensions/stream?follow=true'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+  } finally {
+    await ts.close();
+    await registry.close();
+  }
+
+  const unconfigured = await startServer();
+  try {
+    const response = await fetch(
+      `${unconfigured.base}/workbench/extensions/stream?maxEvents=1&timeoutMs=1000`,
+    );
+    const frames = await collectSse(response);
+    assert.equal(frames.length, 2);
+    const snapshot = JSON.parse(frames[0]!.data) as { digest: string; overview: Record<string, unknown> };
+    assert.equal(snapshot.overview['available'], false);
+    assert.deepEqual(snapshot.overview['slots'], []);
+    assert.deepEqual(JSON.parse(frames[1]!.data), { reason: 'max_events' });
+  } finally {
+    await unconfigured.close();
+  }
+});

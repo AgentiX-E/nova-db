@@ -283,21 +283,20 @@ test('workbench extension panel renders observed slots and pending approvals acc
     assert.ok(summaryText?.includes('pending approvals 1 of 1'), summaryText ?? 'missing summary');
     assert.equal(await page.locator('#extensions-approvals li').count(), 1);
     assert.equal(
-      await page.locator('#extensions-approvals li').textContent(),
+      await page.locator('#extensions-approvals li .approval-label').textContent(),
       `ai stop 1.0.0 (${approvalId})`,
     );
+    assert.equal(await page.locator('#extensions-approvals li button').count(), 2);
+    assert.deepEqual(await page.locator('#extensions-approvals li button').allTextContents(), [
+      'Approve',
+      'Reject',
+    ]);
+    assert.equal(await page.locator('#extensions-live').getAttribute('aria-pressed'), 'false');
     assert.deepEqual(pageErrors, []);
     assert.deepEqual(await runAxe(page), []);
 
     decision = 'allow';
-    const approved = await call(
-      ts.base,
-      'POST',
-      `/control/extensions/lifecycle/approvals/${encodeURIComponent(approvalId)}/approve`,
-      { decidedBy: 'operator' },
-    );
-    assert.equal(approved.status, 200, await approved.text());
-    await page.click('#extensions-refresh');
+    await page.click('#extensions-approvals li button[data-decision="approve"]');
     await page.waitForFunction(
       () =>
         (
@@ -311,6 +310,58 @@ test('workbench extension panel renders observed slots and pending approvals acc
       'Extensions observed: 7 slots, 0 pending approvals.',
     );
     assert.equal(await page.locator('#extensions-slots tbody tr').nth(1).locator('td').nth(1).textContent(), 'loaded');
+
+    await page.click('#extensions-live');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null; getAttribute(name: string): string | null } | null;
+        };
+      };
+      return (scope.document.querySelector('#extensions-status')?.textContent ?? '').startsWith('Live:');
+    });
+    assert.equal(await page.locator('#extensions-live').getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.locator('#extensions-live').textContent(), 'Stop live');
+
+    decision = 'pending';
+    const pendingUnload = await call(ts.base, 'POST', '/control/extensions/lifecycle/ai/unload', {
+      version: '1.0.0',
+    });
+    assert.equal(pendingUnload.status, 202, await pendingUnload.text());
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null } | null;
+        };
+      };
+      return (
+        scope.document.querySelector('#extensions-approvals li .approval-label')?.textContent ?? ''
+      ).includes('ai unload 1.0.0');
+    });
+    assert.equal(await page.locator('#extensions-approvals li button').count(), 2);
+    assert.deepEqual(await runAxe(page), []);
+
+    await page.click('#extensions-approvals li button[data-decision="reject"]');
+    await page.waitForFunction(
+      () =>
+        (
+          globalThis as unknown as {
+            document: { querySelector(selector: string): { textContent: string | null } | null };
+          }
+        ).document.querySelector('#extensions-approvals li')?.textContent === 'No pending approvals.',
+    );
+    assert.equal(await page.locator('#extensions-slots tbody tr').nth(1).locator('td').nth(1).textContent(), 'loaded');
+    await page.click('#extensions-live');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { getAttribute(name: string): string | null } | null;
+        };
+      };
+      return scope.document.querySelector('#extensions-live')?.getAttribute('aria-pressed') === 'false';
+    });
+    assert.equal(await page.locator('#extensions-live').textContent(), 'Live updates');
+    assert.deepEqual(pageErrors, []);
     assert.deepEqual(await runAxe(page), []);
   } finally {
     await browser.close();

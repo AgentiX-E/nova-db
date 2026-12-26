@@ -1901,6 +1901,44 @@ slots answer `404 E_NOT_FOUND`, and concurrent mutations of a slot during an in-
 upgrade answer `409 E_UPGRADE_IN_PROGRESS`. A server without ports omits the capability
 and answers `503 E_UPGRADE_UNAVAILABLE` on all three routes.
 
+Workbench extension controls and live observation stream (D-N6bl).
+`packages/extensions/workbench/src/observability.ts` adds the stream bounds
+(`DEFAULT_EXTENSION_STREAM_INTERVAL_MS` 1000, `MIN_EXTENSION_STREAM_INTERVAL_MS` 50,
+`MAX_EXTENSION_STREAM_INTERVAL_MS` 60000, `DEFAULT_EXTENSION_STREAM_TIMEOUT_MS` 30000,
+`MIN_EXTENSION_STREAM_TIMEOUT_MS` 1, `MAX_EXTENSION_STREAM_TIMEOUT_MS` 120000,
+`DEFAULT_EXTENSION_STREAM_MAX_EVENTS` 10, `MAX_EXTENSION_STREAM_MAX_EVENTS` 100), the
+decision limits (`MAX_EXTENSION_APPROVAL_DECIDER_LENGTH` 128,
+`MAX_EXTENSION_APPROVAL_REASON_LENGTH` 1024), the closed decision parser
+`parseWorkbenchExtensionApprovalDecision`, the canonical digest pair
+`canonicalExtensionObservation` / `extensionObservationDigest`, the shared payload
+builders `extensionObservationOverview` / `extensionObservationStreamSnapshot` and the
+`WorkbenchExtensionApprovalDecision`, `WorkbenchExtensionApprovalControl`,
+`WorkbenchExtensionOverview` and `WorkbenchExtensionStreamSnapshot` types.
+`WorkbenchGatewayOptions.extensionControl` is an optional host port the composition root
+wires to `ExtensionLifecycleSurface.approve` (returning the resolution) and `reject`
+(returning `{approval}`), so the Workbench extension still never imports the node
+package. `POST /workbench/extensions/approvals/{approvalId}/approve` and `/reject` parse
+the closed body `{decidedBy?, reason?}`, answer `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE`
+without a control, propagate lifecycle errors unchanged and map to `novadb.table:write`
+in `dataPlaneOperation` while read routes stay `novadb.view:read`.
+`GET /workbench/extensions/stream` is a closed-query SSE stream (`limit`, `intervalMs`,
+`timeoutMs`, `maxEvents`; unknown keys `400 E_VALIDATION_FAILED`, out-of-range values
+`422 E_VIEW_BAD_INPUT`) that writes an initial `event: snapshot` framed with `id: 1` and
+`{digest, overview}`, emits again only when the digest changes, and ends with
+`event: closed` carrying `{reason}` in `max_events`, `timeout` or `source_error`. The
+Workbench reference page adds Approve/Reject buttons to every pending approval and a
+`Live updates` toggle (`aria-pressed`) that consumes the stream with `fetch` streaming
+and renders every pushed snapshot. `packages/extensions/workbench/src/errors.ts` mirrors
+`E_EXTENSION_LIFECYCLE_UNAVAILABLE`, `E_EXTENSION_APPROVAL_DENIED`,
+`E_EXTENSION_APPROVAL_GATE_FAILED`, `E_EXTENSION_APPROVAL_LIMIT` and
+`E_EXTENSION_APPROVAL_STATE`. Tests: `extension-observability.test.ts` (14 tests),
+`workbench-extensions-http.test.ts` (5 real HTTP tests) and
+`workbench-extensions-browser.test.ts` (2 real Chromium tests with axe-core zero
+violations, in-panel approve/reject and a live push without refresh); `npm run verify`
+exits 0 with 1252 tests (1251 pass, one `psql` skip, zero fail), 155/155 files at or
+above 95 percent in every dimension (127 at 100 percent), lint clean across 357 modules
+and layout gate 11 packages with zero deviations.
+
 Extension observability on the Workbench (D-N6bk). `packages/extensions/workbench/src/observability.ts`
 defines the neutral `WorkbenchExtensionObservation` contract (node id, closed slots with
 state, versions, installed versions, busy flag and tracked resources, rollout verdicts,

@@ -6,18 +6,36 @@ import { join } from 'node:path';
 import type { WorkbenchConfig } from '@agentix-e/novadb-specs';
 import {
   DEFAULT_EXTENSION_OBSERVATION_LIMIT,
+  DEFAULT_EXTENSION_STREAM_INTERVAL_MS,
+  DEFAULT_EXTENSION_STREAM_MAX_EVENTS,
+  DEFAULT_EXTENSION_STREAM_TIMEOUT_MS,
+  MAX_EXTENSION_APPROVAL_DECIDER_LENGTH,
+  MAX_EXTENSION_APPROVAL_REASON_LENGTH,
   MAX_EXTENSION_OBSERVATION_LIMIT,
+  MAX_EXTENSION_STREAM_INTERVAL_MS,
+  MAX_EXTENSION_STREAM_MAX_EVENTS,
+  MAX_EXTENSION_STREAM_TIMEOUT_MS,
+  MIN_EXTENSION_STREAM_INTERVAL_MS,
+  MIN_EXTENSION_STREAM_TIMEOUT_MS,
   NovaError,
   WORKBENCH_EXTENSION_APPROVAL_STATES,
+  canonicalExtensionObservation,
   createWorkbenchGateway,
+  extensionObservationDigest,
+  extensionObservationOverview,
+  extensionObservationStreamSnapshot,
   extensionSlotDetail,
   isWorkbenchExtensionApprovalState,
+  parseWorkbenchExtensionApprovalDecision,
   sliceExtensionApprovals,
   sliceExtensionEvents,
   summarizeExtensionObservation,
+  type WorkbenchExtensionApprovalControl,
   type WorkbenchExtensionObservation,
+  type WorkbenchExtensionStreamSnapshot,
   type WorkbenchGatewayHost,
   type WorkbenchHttpReply,
+  type WorkbenchStreamResponse,
 } from '../src/index.ts';
 
 function workbenchConfig(): WorkbenchConfig {
@@ -310,7 +328,10 @@ interface CapturedRoute {
   ) => WorkbenchHttpReply | Promise<WorkbenchHttpReply>;
 }
 
-function captureRoutes(extensionObservation?: () => WorkbenchExtensionObservation | null): {
+function captureRoutes(
+  extensionObservation?: () => WorkbenchExtensionObservation | null,
+  extensionControl?: WorkbenchExtensionApprovalControl,
+): {
   gateway: ReturnType<typeof createWorkbenchGateway>;
   routes: CapturedRoute[];
   dataDir: string;
@@ -321,6 +342,7 @@ function captureRoutes(extensionObservation?: () => WorkbenchExtensionObservatio
     workbench: workbenchConfig(),
     dataDir,
     ...(extensionObservation === undefined ? {} : { extensionObservation }),
+    ...(extensionControl === undefined ? {} : { extensionControl }),
   });
   const routes: CapturedRoute[] = [];
   const host: WorkbenchGatewayHost = {
@@ -581,5 +603,493 @@ test('Workbench extension observation routes serve overview, slot detail, approv
     );
   } finally {
     captured.cleanup();
+  }
+});
+
+
+function expectValidationError(run: () => unknown, message: string): void {
+  assert.throws(run, (error: unknown) => {
+    if (!(error instanceof NovaError) || error.code !== 'E_VALIDATION_FAILED') return false;
+    return (error.detail ?? '').includes(message);
+  });
+}
+
+test('extension stream constants and approval decision parser stay closed', () => {
+  assert.equal(DEFAULT_EXTENSION_STREAM_INTERVAL_MS, 1000);
+  assert.equal(MIN_EXTENSION_STREAM_INTERVAL_MS, 50);
+  assert.equal(MAX_EXTENSION_STREAM_INTERVAL_MS, 60000);
+  assert.equal(DEFAULT_EXTENSION_STREAM_TIMEOUT_MS, 30000);
+  assert.equal(MIN_EXTENSION_STREAM_TIMEOUT_MS, 1);
+  assert.equal(MAX_EXTENSION_STREAM_TIMEOUT_MS, 120000);
+  assert.equal(DEFAULT_EXTENSION_STREAM_MAX_EVENTS, 10);
+  assert.equal(MAX_EXTENSION_STREAM_MAX_EVENTS, 100);
+  assert.equal(MAX_EXTENSION_APPROVAL_DECIDER_LENGTH, 128);
+  assert.equal(MAX_EXTENSION_APPROVAL_REASON_LENGTH, 1024);
+
+  assert.deepEqual(parseWorkbenchExtensionApprovalDecision(undefined), {});
+  assert.deepEqual(parseWorkbenchExtensionApprovalDecision({ decidedBy: 'ops', reason: 'ok' }), {
+    decidedBy: 'ops',
+    reason: 'ok',
+  });
+  assert.deepEqual(parseWorkbenchExtensionApprovalDecision({ decidedBy: 'ops' }), { decidedBy: 'ops' });
+  assert.deepEqual(parseWorkbenchExtensionApprovalDecision({}), {});
+  assert.equal(Object.isFrozen(parseWorkbenchExtensionApprovalDecision({ decidedBy: 'ops' })), true);
+  expectValidationError(() => parseWorkbenchExtensionApprovalDecision(null), 'body must be a JSON object');
+  expectValidationError(() => parseWorkbenchExtensionApprovalDecision(['ops']), 'body must be a JSON object');
+  expectValidationError(() => parseWorkbenchExtensionApprovalDecision('ops'), 'body must be a JSON object');
+  expectValidationError(
+    () => parseWorkbenchExtensionApprovalDecision({ extra: true }),
+    'body.extra is not a supported field',
+  );
+  expectValidationError(
+    () => parseWorkbenchExtensionApprovalDecision({ decidedBy: '' }),
+    'body.decidedBy must be a non-empty string',
+  );
+  expectValidationError(
+    () => parseWorkbenchExtensionApprovalDecision({ decidedBy: 7 }),
+    'body.decidedBy must be a non-empty string',
+  );
+  expectValidationError(
+    () => parseWorkbenchExtensionApprovalDecision({ decidedBy: 'x'.repeat(129) }),
+    'at most 128 characters',
+  );
+  expectValidationError(
+    () => parseWorkbenchExtensionApprovalDecision({ reason: '' }),
+    'body.reason must be a non-empty string',
+  );
+  expectValidationError(
+    () => parseWorkbenchExtensionApprovalDecision({ reason: false }),
+    'body.reason must be a non-empty string',
+  );
+  expectValidationError(
+    () => parseWorkbenchExtensionApprovalDecision({ reason: 'x'.repeat(1025) }),
+    'at most 1024 characters',
+  );
+});
+
+test('extension observation digest is canonical across key order and tracks changes', () => {
+  const observation = sampleObservation();
+  const canonical = canonicalExtensionObservation(observation);
+  const digest = extensionObservationDigest(observation);
+  assert.match(digest, /^[0-9a-f]{64}$/);
+  assert.equal(extensionObservationDigest(sampleObservation()), digest);
+  assert.equal(extensionObservationDigest(null), extensionObservationDigest(null));
+  assert.notEqual(extensionObservationDigest(null), digest);
+
+  const reordered = {
+    releases: observation.releases,
+    leases: observation.leases,
+    approvals: observation.approvals,
+    events: observation.events,
+    rollouts: observation.rollouts,
+    slots: observation.slots,
+    nodeId: observation.nodeId,
+  } as unknown as WorkbenchExtensionObservation;
+  assert.equal(canonicalExtensionObservation(reordered), canonical);
+  assert.equal(extensionObservationDigest(reordered), digest);
+
+  const withUndefined = {
+    ...observation,
+    ignored: undefined,
+  } as unknown as WorkbenchExtensionObservation;
+  assert.equal(extensionObservationDigest(withUndefined), digest);
+
+  const changed: WorkbenchExtensionObservation = {
+    ...observation,
+    slots: observation.slots.map((slot) =>
+      slot.slotId === 'ai' ? { ...slot, busy: true } : slot,
+    ),
+  };
+  assert.notEqual(extensionObservationDigest(changed), digest);
+  assert.equal(
+    extensionObservationDigest(
+      {
+        ...observation,
+        events: [...observation.events].reverse(),
+      },
+    ) === digest,
+    false,
+  );
+});
+
+test('extension observation overview and stream snapshots reuse one payload', () => {
+  const empty = extensionObservationOverview(null, 10);
+  assert.deepEqual(empty, {
+    available: false,
+    summary: summarizeExtensionObservation(null),
+    slots: [],
+    rollouts: [],
+    events: [],
+    approvals: [],
+    leases: [],
+    releases: null,
+  });
+  const overview = extensionObservationOverview(sampleObservation(), 2);
+  assert.equal(overview.available, true);
+  assert.equal(overview.slots.length, 4);
+  assert.equal(overview.rollouts.length, 2);
+  assert.deepEqual(
+    overview.events.map((event) => event.type),
+    ['installed', 'started'],
+  );
+  assert.deepEqual(
+    overview.approvals.map((approval) => approval.id),
+    ['appr-2', 'appr-3'],
+  );
+  assert.equal(overview.leases.length, 1);
+  assert.equal(overview.releases?.running, true);
+
+  const snapshot = extensionObservationStreamSnapshot(sampleObservation(), 2);
+  assert.equal(snapshot.digest, extensionObservationDigest(sampleObservation()));
+  assert.deepEqual(snapshot.overview, overview);
+  assert.equal(extensionObservationStreamSnapshot(null, 2).overview.available, false);
+});
+
+interface StreamRecorder extends WorkbenchStreamResponse {
+  readonly headers: Record<string, string>[];
+  readonly chunks: string[];
+  ended: boolean;
+  emitClose(): void;
+}
+
+function streamRecorder(): StreamRecorder {
+  let closeListener: (() => void) | null = null;
+  const headers: Record<string, string>[] = [];
+  const chunks: string[] = [];
+  const recorder: StreamRecorder = {
+    headers,
+    chunks,
+    ended: false,
+    writeHead(_status: number, incoming: Readonly<Record<string, string>>): void {
+      headers.push({ ...incoming });
+    },
+    write(chunk: string): boolean {
+      chunks.push(chunk);
+      return true;
+    },
+    end(): void {
+      recorder.ended = true;
+    },
+    on(event: 'close', listener: () => void): void {
+      assert.equal(event, 'close');
+      closeListener = listener;
+    },
+    emitClose(): void {
+      closeListener?.();
+    },
+  };
+  return recorder;
+}
+
+function framesOf(recorder: StreamRecorder): { id: string | null; event: string; data: string }[] {
+  return recorder.chunks
+    .join('')
+    .split('\n\n')
+    .filter((frame) => frame.length > 0)
+    .map((frame) => {
+      let id: string | null = null;
+      let event = 'message';
+      let data = '';
+      for (const line of frame.split('\n')) {
+        if (line.startsWith('id: ')) id = line.slice(4);
+        else if (line.startsWith('event: ')) event = line.slice(7);
+        else if (line.startsWith('data: ')) data += line.slice(6);
+      }
+      return { id, event, data };
+    });
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 1500): Promise<void> {
+  const start = Date.now();
+  while (!predicate()) {
+    if (Date.now() - start > timeoutMs) throw new Error('condition was not reached in time');
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 10);
+    });
+  }
+}
+
+function postContext(url: string, body: unknown): never {
+  const parsed = new URL(url, 'http://localhost');
+  return {
+    method: 'POST',
+    pathname: parsed.pathname,
+    url: parsed,
+    headers: {},
+    tenant: 'tenant-a',
+    principal: 'tester',
+    body,
+    idempotencyKey: undefined,
+  } as never;
+}
+
+test('Workbench approval routes call the injected control and validate bodies', async () => {
+  const calls: { verb: string; approvalId: string; decision: unknown }[] = [];
+  const control: WorkbenchExtensionApprovalControl = {
+    approve(approvalId, decision) {
+      calls.push({ verb: 'approve', approvalId, decision });
+      return Promise.resolve({ approval: { id: approvalId, state: 'approved' }, snapshot: { state: 'installed' } });
+    },
+    reject(approvalId, decision) {
+      calls.push({ verb: 'reject', approvalId, decision });
+      return { approval: { id: approvalId, state: 'rejected' } };
+    },
+  };
+  const captured = captureRoutes(() => sampleObservation(), control);
+  try {
+    const approve = findRoute(captured.routes, 'POST', '/workbench/extensions/approvals/:approvalId/approve');
+    const reject = findRoute(captured.routes, 'POST', '/workbench/extensions/approvals/:approvalId/reject');
+
+    const approved = await approve.handler(
+      { approvalId: 'appr-1' },
+      postContext('/workbench/extensions/approvals/appr-1/approve', {
+        decidedBy: 'operator',
+        reason: 'change CH-1',
+      }),
+    );
+    assert.equal(approved.status, 200);
+    assert.equal(approved.applied, 11);
+    assert.deepEqual(approved.results, {
+      approval: { id: 'appr-1', state: 'approved' },
+      snapshot: { state: 'installed' },
+    });
+    const rejected = await reject.handler(
+      { approvalId: 'appr-9' },
+      postContext('/workbench/extensions/approvals/appr-9/reject', undefined),
+    );
+    assert.equal(rejected.status, 200);
+    assert.deepEqual(rejected.results, { approval: { id: 'appr-9', state: 'rejected' } });
+    assert.deepEqual(calls, [
+      { verb: 'approve', approvalId: 'appr-1', decision: { decidedBy: 'operator', reason: 'change CH-1' } },
+      { verb: 'reject', approvalId: 'appr-9', decision: {} },
+    ]);
+
+    await assert.rejects(
+      () =>
+        Promise.resolve(
+          approve.handler(
+            { approvalId: 'appr-1' },
+            postContext('/workbench/extensions/approvals/appr-1/approve?force=true', {}),
+          ),
+        ),
+      (error: unknown) => {
+        if (!(error instanceof NovaError) || error.code !== 'E_VALIDATION_FAILED') return false;
+        return (error.detail ?? '').includes('query parameter force is not supported here');
+      },
+    );
+    await assert.rejects(
+      () =>
+        Promise.resolve(
+          approve.handler(
+            { approvalId: 'appr-1' },
+            postContext('/workbench/extensions/approvals/appr-1/approve', { extra: 1 }),
+          ),
+        ),
+      (error: unknown) => {
+        if (!(error instanceof NovaError) || error.code !== 'E_VALIDATION_FAILED') return false;
+        return (error.detail ?? '').includes('body.extra is not a supported field');
+      },
+    );
+
+    assert.equal(
+      captured.gateway.dataPlaneOperation('POST', '/workbench/extensions/approvals/appr-1/approve'),
+      'novadb.table:write',
+    );
+    assert.equal(
+      captured.gateway.dataPlaneOperation('POST', '/workbench/extensions/approvals/appr-1/reject'),
+      'novadb.table:write',
+    );
+    assert.equal(
+      captured.gateway.dataPlaneOperation('POST', '/workbench/extensions/approvals/appr-1/other'),
+      'novadb.view:read',
+    );
+    assert.equal(
+      captured.gateway.dataPlaneOperation('GET', '/workbench/extensions/stream'),
+      'novadb.view:read',
+    );
+  } finally {
+    captured.cleanup();
+  }
+});
+
+test('Workbench approval routes report unavailable control and propagate control failures', async () => {
+  const unavailable = captureRoutes(() => sampleObservation());
+  try {
+    const approve = findRoute(unavailable.routes, 'POST', '/workbench/extensions/approvals/:approvalId/approve');
+    await assert.rejects(
+      () =>
+        Promise.resolve(
+          approve.handler(
+            { approvalId: 'appr-1' },
+            postContext('/workbench/extensions/approvals/appr-1/approve', { decidedBy: 'ops' }),
+          ),
+        ),
+      (error: unknown) => {
+        if (!(error instanceof NovaError)) return false;
+        assert.equal(error.code, 'E_EXTENSION_LIFECYCLE_UNAVAILABLE');
+        assert.equal(error.status, 503);
+        return true;
+      },
+    );
+    const reject = findRoute(unavailable.routes, 'POST', '/workbench/extensions/approvals/:approvalId/reject');
+    await assert.rejects(
+      () =>
+        Promise.resolve(
+          reject.handler(
+            { approvalId: 'appr-1' },
+            postContext('/workbench/extensions/approvals/appr-1/reject', undefined),
+          ),
+        ),
+      (error: unknown) =>
+        error instanceof NovaError && error.code === 'E_EXTENSION_LIFECYCLE_UNAVAILABLE',
+    );
+  } finally {
+    unavailable.cleanup();
+  }
+
+  const failing = captureRoutes(
+    () => sampleObservation(),
+    {
+      approve() {
+        throw new NovaError('E_EXTENSION_APPROVAL_STATE', 'extension approval is not pending');
+      },
+      reject() {
+        return Promise.reject(new NovaError('E_NOT_FOUND', 'extension approval missing is not known'));
+      },
+    },
+  );
+  try {
+    const approve = findRoute(failing.routes, 'POST', '/workbench/extensions/approvals/:approvalId/approve');
+    await assert.rejects(
+      () =>
+        Promise.resolve(
+          approve.handler({ approvalId: 'appr-2' }, postContext('/workbench/extensions/approvals/appr-2/approve', {})),
+        ),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_EXTENSION_APPROVAL_STATE',
+    );
+    const reject = findRoute(failing.routes, 'POST', '/workbench/extensions/approvals/:approvalId/reject');
+    await assert.rejects(
+      () =>
+        Promise.resolve(
+          reject.handler({ approvalId: 'missing' }, postContext('/workbench/extensions/approvals/missing/reject', {})),
+        ),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_NOT_FOUND',
+    );
+  } finally {
+    failing.cleanup();
+  }
+});
+
+test('Workbench extension stream validates bounds and emits changes until max events', async () => {
+  let observation: WorkbenchExtensionObservation | null = null;
+  const captured = captureRoutes(() => observation);
+  try {
+    const stream = findRoute(captured.routes, 'GET', '/workbench/extensions/stream');
+    for (const query of ['?extra=1', '?limit=0', '?intervalMs=10', '?intervalMs=60001', '?timeoutMs=0', '?timeoutMs=120001', '?maxEvents=0', '?maxEvents=101']) {
+      expectViewError(() => stream.handler({}, context(`/workbench/extensions/stream${query}`)), query.includes('extra') ? 'E_VALIDATION_FAILED' : 'E_VIEW_BAD_INPUT');
+    }
+
+    const reply = replyOf(stream.handler({}, context('/workbench/extensions/stream?intervalMs=50&timeoutMs=2000&maxEvents=2&limit=1')));
+    assert.equal(reply.status, 200);
+    assert.equal(reply.applied, 11);
+    assert.ok(reply.stream !== undefined);
+    const recorder = streamRecorder();
+    reply.stream(recorder);
+    assert.deepEqual(recorder.headers, [
+      {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-workbench-transport': 'sse',
+      },
+    ]);
+    const first = framesOf(recorder);
+    assert.equal(first.length, 1);
+    assert.equal(first[0]?.id, '1');
+    assert.equal(first[0]?.event, 'snapshot');
+    const firstData = JSON.parse(first[0]!.data) as WorkbenchExtensionStreamSnapshot;
+    assert.equal(firstData.overview.available, false);
+    assert.equal(firstData.digest, extensionObservationDigest(null));
+
+    observation = sampleObservation();
+    await waitFor(() => framesOf(recorder).length >= 3);
+    const frames = framesOf(recorder);
+    assert.equal(frames[0]?.event, 'snapshot');
+    assert.equal(frames[1]?.id, '2');
+    assert.equal(frames[1]?.event, 'snapshot');
+    const secondData = JSON.parse(frames[1]!.data) as WorkbenchExtensionStreamSnapshot;
+    assert.equal(secondData.overview.available, true);
+    assert.equal(secondData.overview.events.length, 1);
+    assert.notEqual(secondData.digest, firstData.digest);
+    assert.equal(frames[2]?.event, 'closed');
+    assert.equal(frames[2]?.id, null);
+    assert.deepEqual(JSON.parse(frames[2]!.data), { reason: 'max_events' });
+    assert.equal(recorder.ended, true);
+    recorder.emitClose();
+
+    const singleReply = replyOf(stream.handler({}, context('/workbench/extensions/stream?maxEvents=1&timeoutMs=5000')));
+    const single = streamRecorder();
+    singleReply.stream!(single);
+    const singleFrames = framesOf(single);
+    assert.equal(singleFrames.length, 2);
+    assert.equal(singleFrames[0]?.event, 'snapshot');
+    assert.deepEqual(JSON.parse(singleFrames[1]!.data), { reason: 'max_events' });
+    single.emitClose();
+  } finally {
+    captured.cleanup();
+  }
+});
+
+test('Workbench extension stream ends on timeout, source errors and client close', async () => {
+  const captured = captureRoutes(() => sampleObservation());
+  try {
+    const stream = findRoute(captured.routes, 'GET', '/workbench/extensions/stream');
+    const timedReply = replyOf(
+      stream.handler({}, context('/workbench/extensions/stream?intervalMs=500&timeoutMs=30&maxEvents=5')),
+    );
+    const timed = streamRecorder();
+    timedReply.stream!(timed);
+    await waitFor(() => timed.ended);
+    const timedFrames = framesOf(timed);
+    assert.equal(timedFrames.length, 2);
+    assert.equal(timedFrames[0]?.event, 'snapshot');
+    assert.deepEqual(JSON.parse(timedFrames[1]!.data), { reason: 'timeout' });
+  } finally {
+    captured.cleanup();
+  }
+
+  let reads = 0;
+  const failing = captureRoutes(() => {
+    reads += 1;
+    if (reads === 1) return sampleObservation();
+    throw new Error('source failed');
+  });
+  try {
+    const stream = findRoute(failing.routes, 'GET', '/workbench/extensions/stream');
+    const reply = replyOf(stream.handler({}, context('/workbench/extensions/stream?intervalMs=50&timeoutMs=1000&maxEvents=5')));
+    const recorder = streamRecorder();
+    reply.stream!(recorder);
+    await waitFor(() => recorder.ended);
+    const frames = framesOf(recorder);
+    assert.equal(frames.length, 2);
+    assert.deepEqual(JSON.parse(frames[1]!.data), { reason: 'source_error' });
+  } finally {
+    failing.cleanup();
+  }
+
+  const closing = captureRoutes(() => sampleObservation());
+  try {
+    const stream = findRoute(closing.routes, 'GET', '/workbench/extensions/stream');
+    const reply = replyOf(stream.handler({}, context('/workbench/extensions/stream?intervalMs=50&timeoutMs=5000&maxEvents=5')));
+    const recorder = streamRecorder();
+    reply.stream!(recorder);
+    await waitFor(() => framesOf(recorder).length === 1);
+    recorder.emitClose();
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 140);
+    });
+    assert.equal(framesOf(recorder).length, 1);
+    assert.equal(recorder.ended, false);
+  } finally {
+    closing.cleanup();
   }
 });

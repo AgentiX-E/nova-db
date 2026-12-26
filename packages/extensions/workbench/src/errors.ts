@@ -28,6 +28,31 @@ const CATALOG: Readonly<Record<string, ErrorSpec>> = {
   E_DESCRIPTOR_SCHEMA_MISMATCH: { status: 409, title: 'Renderer cannot accept this payload shape', retryable: false },
   E_EVENT_TYPE_MALFORMED: { status: 409, title: 'AG-UI event type is malformed', retryable: false },
   E_EVENT_TYPE_UNKNOWN: { status: 409, title: 'Unknown core-shaped AG-UI event type', retryable: false },
+  E_EXTENSION_APPROVAL_DENIED: {
+    status: 403,
+    title: 'Extension lifecycle action was denied by the approval gate',
+    retryable: false,
+  },
+  E_EXTENSION_APPROVAL_GATE_FAILED: {
+    status: 502,
+    title: 'Extension approval gate did not return a usable decision',
+    retryable: true,
+  },
+  E_EXTENSION_APPROVAL_LIMIT: {
+    status: 429,
+    title: 'Extension approval queue is full of pending requests',
+    retryable: true,
+  },
+  E_EXTENSION_APPROVAL_STATE: {
+    status: 409,
+    title: 'Extension approval is not pending',
+    retryable: false,
+  },
+  E_EXTENSION_LIFECYCLE_UNAVAILABLE: {
+    status: 503,
+    title: 'Extension lifecycle control is not configured on this node',
+    retryable: false,
+  },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
   E_LAYOUT_BAD_PANEL: { status: 409, title: 'Layout panel is malformed', retryable: false },
   E_LAYOUT_EMPTY: { status: 409, title: 'Layout has no panels', retryable: false },

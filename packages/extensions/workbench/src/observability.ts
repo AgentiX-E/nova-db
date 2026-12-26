@@ -9,6 +9,8 @@
  * routes answer `available: false` instead of failing, so a deployment without
  * an extension lifecycle still renders the Workbench cleanly.
  */
+import { createHash } from 'node:crypto';
+import { NovaError } from './errors.ts';
 
 /** Recent events and approvals carried when a request omits `limit`. */
 export const DEFAULT_EXTENSION_OBSERVATION_LIMIT = 50;
@@ -128,6 +130,174 @@ export interface WorkbenchExtensionObservation {
 
 /** Host-supplied reader returning the current observation, or `null` when unconfigured. */
 export type WorkbenchExtensionObservationSource = () => WorkbenchExtensionObservation | null;
+
+/** Default poll cadence of the extension observation stream. */
+export const DEFAULT_EXTENSION_STREAM_INTERVAL_MS = 1000;
+
+/** Fastest poll cadence the extension observation stream accepts. */
+export const MIN_EXTENSION_STREAM_INTERVAL_MS = 50;
+
+/** Slowest poll cadence the extension observation stream accepts. */
+export const MAX_EXTENSION_STREAM_INTERVAL_MS = 60000;
+
+/** Default lifetime of one extension observation stream. */
+export const DEFAULT_EXTENSION_STREAM_TIMEOUT_MS = 30000;
+
+/** Shortest lifetime the extension observation stream accepts. */
+export const MIN_EXTENSION_STREAM_TIMEOUT_MS = 1;
+
+/** Longest lifetime the extension observation stream accepts. */
+export const MAX_EXTENSION_STREAM_TIMEOUT_MS = 120000;
+
+/** Default number of snapshots one extension observation stream emits. */
+export const DEFAULT_EXTENSION_STREAM_MAX_EVENTS = 10;
+
+/** Largest number of snapshots one extension observation stream emits. */
+export const MAX_EXTENSION_STREAM_MAX_EVENTS = 100;
+
+/** Longest approver name a Workbench approval decision accepts. */
+export const MAX_EXTENSION_APPROVAL_DECIDER_LENGTH = 128;
+
+/** Longest approval reason a Workbench approval decision accepts. */
+export const MAX_EXTENSION_APPROVAL_REASON_LENGTH = 1024;
+
+/** Operator decision carried by the Workbench approval routes. */
+export interface WorkbenchExtensionApprovalDecision {
+  readonly decidedBy?: string;
+  readonly reason?: string;
+}
+
+/**
+ * Host-supplied approval control the Workbench extension calls from its
+ * approval routes. The node composition root wires it to the lifecycle
+ * surface, so the Workbench extension still never imports the node package.
+ */
+export interface WorkbenchExtensionApprovalControl {
+  approve(approvalId: string, decision: WorkbenchExtensionApprovalDecision): unknown | Promise<unknown>;
+  reject(approvalId: string, decision: WorkbenchExtensionApprovalDecision): unknown | Promise<unknown>;
+}
+
+/** Overview payload shared by the observation route and the stream snapshots. */
+export interface WorkbenchExtensionOverview {
+  readonly available: boolean;
+  readonly summary: WorkbenchExtensionObservationSummary;
+  readonly slots: readonly WorkbenchExtensionSlotObservation[];
+  readonly rollouts: readonly WorkbenchExtensionRolloutObservation[];
+  readonly events: readonly WorkbenchExtensionEventObservation[];
+  readonly approvals: readonly WorkbenchExtensionApprovalObservation[];
+  readonly leases: readonly WorkbenchExtensionLeaseObservation[];
+  readonly releases: WorkbenchExtensionReleaseObservation | null;
+}
+
+/** One snapshot emitted by the extension observation stream. */
+export interface WorkbenchExtensionStreamSnapshot {
+  readonly digest: string;
+  readonly overview: WorkbenchExtensionOverview;
+}
+
+const APPROVAL_DECISION_KEYS: ReadonlySet<string> = new Set(['decidedBy', 'reason']);
+
+function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Validate the closed approval decision body accepted by the Workbench routes. */
+export function parseWorkbenchExtensionApprovalDecision(body: unknown): WorkbenchExtensionApprovalDecision {
+  if (body === undefined) return {};
+  if (!isPlainRecord(body)) {
+    throw new NovaError('E_VALIDATION_FAILED', 'body must be a JSON object');
+  }
+  for (const key of Object.keys(body)) {
+    if (!APPROVAL_DECISION_KEYS.has(key)) {
+      throw new NovaError('E_VALIDATION_FAILED', `body.${key} is not a supported field`);
+    }
+  }
+  const decidedByValue = body['decidedBy'];
+  let decidedBy: string | undefined;
+  if (decidedByValue !== undefined) {
+    if (
+      typeof decidedByValue !== 'string' ||
+      decidedByValue.length === 0 ||
+      decidedByValue.length > MAX_EXTENSION_APPROVAL_DECIDER_LENGTH
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `body.decidedBy must be a non-empty string of at most ${MAX_EXTENSION_APPROVAL_DECIDER_LENGTH} characters`,
+      );
+    }
+    decidedBy = decidedByValue;
+  }
+  const reasonValue = body['reason'];
+  let reason: string | undefined;
+  if (reasonValue !== undefined) {
+    if (
+      typeof reasonValue !== 'string' ||
+      reasonValue.length === 0 ||
+      reasonValue.length > MAX_EXTENSION_APPROVAL_REASON_LENGTH
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `body.reason must be a non-empty string of at most ${MAX_EXTENSION_APPROVAL_REASON_LENGTH} characters`,
+      );
+    }
+    reason = reasonValue;
+  }
+  return Object.freeze({
+    ...(decidedBy === undefined ? {} : { decidedBy }),
+    ...(reason === undefined ? {} : { reason }),
+  });
+}
+
+function canonicalValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalValue);
+  if (isPlainRecord(value)) {
+    const ordered: Record<string, unknown> = {};
+    for (const key of Object.keys(value).sort()) {
+      const entry = value[key];
+      if (entry !== undefined) ordered[key] = canonicalValue(entry);
+    }
+    return ordered;
+  }
+  return value;
+}
+
+/** Canonical JSON form of an observation with object keys sorted recursively. */
+export function canonicalExtensionObservation(observation: WorkbenchExtensionObservation | null): string {
+  return JSON.stringify(canonicalValue(observation));
+}
+
+/** Deterministic digest of an observation; stable across key ordering. */
+export function extensionObservationDigest(observation: WorkbenchExtensionObservation | null): string {
+  return createHash('sha256').update(canonicalExtensionObservation(observation), 'utf8').digest('hex');
+}
+
+/** The overview payload served by the observation route and every stream snapshot. */
+export function extensionObservationOverview(
+  observation: WorkbenchExtensionObservation | null,
+  limit: number,
+): WorkbenchExtensionOverview {
+  return {
+    available: observation !== null,
+    summary: summarizeExtensionObservation(observation),
+    slots: observation === null ? [] : observation.slots,
+    rollouts: observation === null ? [] : observation.rollouts,
+    events: sliceExtensionEvents(observation, limit),
+    approvals: sliceExtensionApprovals(observation, limit),
+    leases: observation === null ? [] : observation.leases,
+    releases: observation === null ? null : observation.releases,
+  };
+}
+
+/** Overview paired with its digest for change detection on the stream. */
+export function extensionObservationStreamSnapshot(
+  observation: WorkbenchExtensionObservation | null,
+  limit: number,
+): WorkbenchExtensionStreamSnapshot {
+  return {
+    digest: extensionObservationDigest(observation),
+    overview: extensionObservationOverview(observation, limit),
+  };
+}
 
 /** Slot counts derived from an observation. */
 export interface WorkbenchExtensionSlotSummary {

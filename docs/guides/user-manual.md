@@ -2547,9 +2547,30 @@ non-integer or out-of-range `limit` answers `422 E_VIEW_BAD_INPUT`. The referenc
 at `/workbench/ui/` shows an Extensions panel that loads `/workbench/extensions` when
 opened and on **Refresh extensions**: it prints the summary line, a five-column slot
 table (slot, state, version, installed versions, busy) and the pending-approval list.
-The panel is read-only: approving or rejecting still goes through the `/control/extensions/lifecycle/approvals`
-routes. Observation state stays process-local and is read from the live surfaces on
+The panel can approve or reject pending approvals directly and stream live updates
+(see D-N6bl below); the `/control/extensions/lifecycle/approvals` routes remain
+available. Observation state stays process-local and is read from the live surfaces on
 every request.
+
+Workbench extension controls and live observation stream (D-N6bl) close the two
+D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed
+observation snapshots. The Workbench extension still never imports the node package:
+the composition root injects `WorkbenchGatewayOptions.extensionControl`, an
+`approve`/`reject` port backed by the node lifecycle surface. Without a lifecycle
+surface both routes answer `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE`.
+
+| Route | Behavior |
+|---|---|
+| `POST /workbench/extensions/approvals/{approvalId}/approve` | Closed body `{decidedBy?, reason?}` (`decidedBy` non-empty string up to 128 characters, `reason` up to 1024; extra keys or bad values answer `400 E_VALIDATION_FAILED`). Replays the pending action through the lifecycle surface and returns `{approval, snapshot}` or `{approval, rollout}`; unknown ids answer `404 E_NOT_FOUND` and a second decision on the same approval answers `409 E_EXTENSION_APPROVAL_STATE`. Requires `novadb.table:write` |
+| `POST /workbench/extensions/approvals/{approvalId}/reject` | Same closed body; marks the approval `rejected` and returns `{approval}`. Requires `novadb.table:write` |
+| `GET /workbench/extensions/stream` | Closed query keys `limit` `[1, 200]` (default 50), `intervalMs` `[50, 60000]` (default 1000), `timeoutMs` `[1, 120000]` (default 30000) and `maxEvents` `[1, 100]` (default 10); unknown keys answer `400 E_VALIDATION_FAILED` and out-of-range numbers `422 E_VIEW_BAD_INPUT`. An SSE stream: the first frame is `id: 1` with `event: snapshot` and `data: {digest, overview}` (the same `overview` payload as `GET /workbench/extensions`); another snapshot is written only when the SHA-256 digest of the canonical observation changes; the stream ends with `event: closed` and `{reason}` in `max_events`, `timeout` or `source_error`. Stays on `novadb.view:read` |
+
+The reference page at `/workbench/ui/` adds **Approve** and **Reject** buttons to every
+pending approval (posting `{decidedBy: "workbench"}` and reloading the panel) and a
+**Live updates** toggle (`aria-pressed`) that consumes the stream with streaming
+`fetch` and re-renders on every pushed snapshot. Approval decisions stay process-local
+and the stream polls the in-process observation source; there is no push bus or
+`Last-Event-ID` resume yet.
 
 ### 9.1 Multi-Raft single-cluster runtime
 

@@ -11,13 +11,24 @@ import { parseDataSortQuery } from './sort.ts';
 import { parseWindowQuery } from './window.ts';
 import {
   DEFAULT_EXTENSION_OBSERVATION_LIMIT,
+  DEFAULT_EXTENSION_STREAM_INTERVAL_MS,
+  DEFAULT_EXTENSION_STREAM_MAX_EVENTS,
+  DEFAULT_EXTENSION_STREAM_TIMEOUT_MS,
   MAX_EXTENSION_OBSERVATION_LIMIT,
+  MAX_EXTENSION_STREAM_INTERVAL_MS,
+  MAX_EXTENSION_STREAM_MAX_EVENTS,
+  MAX_EXTENSION_STREAM_TIMEOUT_MS,
+  MIN_EXTENSION_STREAM_INTERVAL_MS,
+  MIN_EXTENSION_STREAM_TIMEOUT_MS,
   WORKBENCH_EXTENSION_APPROVAL_STATES,
+  extensionObservationOverview,
+  extensionObservationStreamSnapshot,
   extensionSlotDetail,
   isWorkbenchExtensionApprovalState,
+  parseWorkbenchExtensionApprovalDecision,
   sliceExtensionApprovals,
   sliceExtensionEvents,
-  summarizeExtensionObservation,
+  type WorkbenchExtensionApprovalControl,
   type WorkbenchExtensionObservation,
   type WorkbenchExtensionObservationSource,
 } from './observability.ts';
@@ -110,6 +121,12 @@ export interface WorkbenchGatewayOptions {
    * package, so the composition root projects that state through this source.
    */
   readonly extensionObservation?: WorkbenchExtensionObservationSource;
+  /**
+   * Optional host control for the Workbench approval routes. The composition
+   * root wires it to the lifecycle surface; without it the approval routes
+   * answer `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE`.
+   */
+  readonly extensionControl?: WorkbenchExtensionApprovalControl;
 }
 
 export interface WorkbenchGateway {
@@ -230,19 +247,9 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       host.add('GET', '/workbench/extensions', (_params, ctx) => {
         checkQueryKeys(ctx.url, new Set(['limit']));
         const limit = extensionLimit(ctx.url);
-        const observation = readExtensionObservation();
         return {
           status: 200,
-          results: {
-            available: observation !== null,
-            summary: summarizeExtensionObservation(observation),
-            slots: observation === null ? [] : observation.slots,
-            rollouts: observation === null ? [] : observation.rollouts,
-            events: sliceExtensionEvents(observation, limit),
-            approvals: sliceExtensionApprovals(observation, limit),
-            leases: observation === null ? [] : observation.leases,
-            releases: observation === null ? null : observation.releases,
-          },
+          results: extensionObservationOverview(readExtensionObservation(), limit),
           applied: lsn(),
         };
       });
@@ -304,6 +311,124 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           },
           applied: lsn(),
         };
+      });
+
+      host.add('GET', '/workbench/extensions/stream', (_params, ctx) => {
+        checkQueryKeys(ctx.url, new Set(['limit', 'intervalMs', 'timeoutMs', 'maxEvents']));
+        const limit = extensionLimit(ctx.url);
+        const intervalMs = parseBoundedInt(
+          ctx.url,
+          'intervalMs',
+          DEFAULT_EXTENSION_STREAM_INTERVAL_MS,
+          MIN_EXTENSION_STREAM_INTERVAL_MS,
+          MAX_EXTENSION_STREAM_INTERVAL_MS,
+        );
+        const timeoutMs = parseBoundedInt(
+          ctx.url,
+          'timeoutMs',
+          DEFAULT_EXTENSION_STREAM_TIMEOUT_MS,
+          MIN_EXTENSION_STREAM_TIMEOUT_MS,
+          MAX_EXTENSION_STREAM_TIMEOUT_MS,
+        );
+        const maxEvents = parseBoundedInt(
+          ctx.url,
+          'maxEvents',
+          DEFAULT_EXTENSION_STREAM_MAX_EVENTS,
+          1,
+          MAX_EXTENSION_STREAM_MAX_EVENTS,
+        );
+        const initial = extensionObservationStreamSnapshot(readExtensionObservation(), limit);
+        return {
+          status: 200,
+          applied: lsn(),
+          results: null,
+          stream: (res: WorkbenchStreamResponse) => {
+            res.writeHead(200, {
+              'content-type': 'text/event-stream; charset=utf-8',
+              'cache-control': 'no-store',
+              'x-workbench-transport': 'sse',
+            });
+            let sequence = 0;
+            let digest = initial.digest;
+            let closed = false;
+            const writeFrame = (event: string, id: number | null, data: unknown): void => {
+              const idLine = id === null ? '' : `id: ${id}\n`;
+              res.write(`${idLine}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+            };
+            const finish = (reason: string): void => {
+              closed = true;
+              writeFrame('closed', null, { reason });
+              res.end();
+            };
+            const emit = (snapshot: typeof initial): void => {
+              sequence += 1;
+              digest = snapshot.digest;
+              writeFrame('snapshot', sequence, {
+                digest: snapshot.digest,
+                overview: snapshot.overview,
+              });
+            };
+            res.on('close', () => {
+              closed = true;
+            });
+            emit(initial);
+            if (sequence >= maxEvents) {
+              finish('max_events');
+              return;
+            }
+            const deadline = Date.now() + timeoutMs;
+            const schedule = (): void => {
+              const remaining = deadline - Date.now();
+              if (remaining <= 0) {
+                finish('timeout');
+                return;
+              }
+              setTimeout(() => {
+                if (closed) return;
+                let snapshot: typeof initial;
+                try {
+                  snapshot = extensionObservationStreamSnapshot(readExtensionObservation(), limit);
+                } catch {
+                  finish('source_error');
+                  return;
+                }
+                if (snapshot.digest !== digest) emit(snapshot);
+                if (sequence >= maxEvents) {
+                  finish('max_events');
+                  return;
+                }
+                schedule();
+              }, Math.min(intervalMs, remaining));
+            };
+            schedule();
+          },
+        };
+      });
+
+      host.add('POST', '/workbench/extensions/approvals/:approvalId/approve', async (params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        const decision = parseWorkbenchExtensionApprovalDecision(ctx.body);
+        if (options.extensionControl === undefined) {
+          throw new NovaError(
+            'E_EXTENSION_LIFECYCLE_UNAVAILABLE',
+            'extension approval control is not configured on this node',
+          );
+        }
+        const results = await Promise.resolve(options.extensionControl.approve(params.approvalId!, decision));
+        return { status: 200, results, applied: lsn() };
+      });
+
+      host.add('POST', '/workbench/extensions/approvals/:approvalId/reject', async (params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        const decision = parseWorkbenchExtensionApprovalDecision(ctx.body);
+        if (options.extensionControl === undefined) {
+          throw new NovaError(
+            'E_EXTENSION_LIFECYCLE_UNAVAILABLE',
+            'extension approval control is not configured on this node',
+          );
+        }
+        const results = await Promise.resolve(options.extensionControl.reject(params.approvalId!, decision));
+        return { status: 200, results, applied: lsn() };
       });
 
       host.add('GET', '/workbench/renderers', () => ({
@@ -689,6 +814,12 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       });
     },
     dataPlaneOperation(method: string, pathname: string): string | null {
+      if (
+        method === 'POST' &&
+        /^\/workbench\/extensions\/approvals\/[^/]+\/(approve|reject)$/.test(pathname)
+      ) {
+        return 'novadb.table:write';
+      }
       if (pathname === '/workbench/charts/compile') return 'novadb.query:execute';
       if (pathname === '/workbench' || pathname.startsWith('/workbench/')) return 'novadb.view:read';
       return null;

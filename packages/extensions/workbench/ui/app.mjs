@@ -8,6 +8,7 @@ const tenantEl = document.querySelector('#tenant');
 const layoutIdEl = document.querySelector('#layout-id');
 const viewIdEl = document.querySelector('#view-id');
 const extensionsRefreshEl = document.querySelector('#extensions-refresh');
+const extensionsLiveEl = document.querySelector('#extensions-live');
 const extensionsStatusEl = document.querySelector('#extensions-status');
 const extensionsErrorEl = document.querySelector('#extensions-error');
 const extensionsSummaryEl = document.querySelector('#extensions-summary');
@@ -752,10 +753,125 @@ function renderExtensions(results) {
   extensionsApprovalsEl.replaceChildren(
     ...pending.map((approval) => {
       const item = document.createElement('li');
-      item.textContent = `${approval.slotId} ${approval.action} ${approval.version} (${approval.id})`;
+      const label = document.createElement('span');
+      label.className = 'approval-label';
+      label.textContent = `${approval.slotId} ${approval.action} ${approval.version} (${approval.id})`;
+      item.append(label);
+      for (const [decision, text] of [
+        ['approve', 'Approve'],
+        ['reject', 'Reject'],
+      ]) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'approval-action';
+        button.dataset.approvalId = approval.id;
+        button.dataset.decision = decision;
+        button.textContent = text;
+        item.append(button);
+      }
       return item;
     }),
   );
+}
+
+async function decideExtensionApproval(approvalId, decision) {
+  extensionsErrorEl.hidden = true;
+  extensionsErrorEl.textContent = '';
+  try {
+    const tenant = tenantEl.value.trim() || 'default';
+    const response = await fetch(
+      `/workbench/extensions/approvals/${encodeURIComponent(approvalId)}/${decision}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-nova-tenant': tenant },
+        body: JSON.stringify({ decidedBy: 'workbench' }),
+      },
+    );
+    const body = await response.json();
+    if (!response.ok) throw new Error(`${body.code}: ${body.detail ?? body.title}`);
+    await loadExtensions();
+  } catch (error) {
+    extensionsStatusEl.dataset.state = 'error';
+    extensionsStatusEl.textContent = 'Extensions approval failed.';
+    extensionsErrorEl.hidden = false;
+    extensionsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+let extensionLiveAbort = null;
+
+function setExtensionLive(active) {
+  extensionsLiveEl.setAttribute('aria-pressed', active ? 'true' : 'false');
+  extensionsLiveEl.textContent = active ? 'Stop live' : 'Live updates';
+}
+
+function handleExtensionFrame(frame) {
+  let eventName = 'message';
+  let data = '';
+  for (const line of frame.split('\n')) {
+    if (line.startsWith('event:')) eventName = line.slice(6).trim();
+    else if (line.startsWith('data:')) data += line.slice(5).trim();
+  }
+  if (eventName !== 'snapshot' || data.length === 0) return;
+  const payload = JSON.parse(data);
+  renderExtensions(payload.overview);
+  extensionsStatusEl.dataset.state = 'ready';
+  extensionsStatusEl.textContent = payload.overview.available
+    ? `Live: ${payload.overview.summary.slots.total} slots, ${payload.overview.summary.pendingApprovals} pending approvals.`
+    : 'Extensions observation is not configured on this node.';
+}
+
+async function startExtensionLive() {
+  const tenant = tenantEl.value.trim() || 'default';
+  const controller = new AbortController();
+  extensionLiveAbort = controller;
+  setExtensionLive(true);
+  try {
+    const response = await fetch(
+      '/workbench/extensions/stream?intervalMs=250&timeoutMs=120000&maxEvents=100',
+      { headers: { 'x-nova-tenant': tenant }, signal: controller.signal },
+    );
+    if (!response.ok || response.body === null) {
+      throw new Error(`live stream failed with HTTP ${response.status}`);
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buffer += decoder.decode(chunk.value, { stream: true });
+      let index = buffer.indexOf('\n\n');
+      while (index >= 0) {
+        const frame = buffer.slice(0, index);
+        buffer = buffer.slice(index + 2);
+        if (frame.length > 0) handleExtensionFrame(frame);
+        index = buffer.indexOf('\n\n');
+      }
+    }
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      extensionsStatusEl.dataset.state = 'error';
+      extensionsStatusEl.textContent = 'Extensions live stream failed.';
+      extensionsErrorEl.hidden = false;
+      extensionsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+    }
+  } finally {
+    if (extensionLiveAbort === controller) {
+      extensionLiveAbort = null;
+      setExtensionLive(false);
+    }
+  }
+}
+
+function toggleExtensionLive() {
+  if (extensionLiveAbort !== null) {
+    extensionLiveAbort.abort();
+    extensionLiveAbort = null;
+    setExtensionLive(false);
+    return;
+  }
+  void startExtensionLive();
 }
 
 async function loadExtensions() {
@@ -792,6 +908,15 @@ compileStreamRenderEl.addEventListener('click', toggleOpenUiRender);
 layoutFormEl.addEventListener('submit', runLayout);
 viewFormEl.addEventListener('submit', runView);
 extensionsRefreshEl.addEventListener('click', loadExtensions);
+extensionsLiveEl.addEventListener('click', toggleExtensionLive);
+extensionsApprovalsEl.addEventListener('click', (event) => {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  const approvalId = target.dataset.approvalId;
+  const decision = target.dataset.decision;
+  if (approvalId === undefined || decision === undefined) return;
+  void decideExtensionApproval(approvalId, decision);
+});
 
 loadManifest()
   .then(() => {
