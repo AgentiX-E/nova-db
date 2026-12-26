@@ -1901,6 +1901,34 @@ slots answer `404 E_NOT_FOUND`, and concurrent mutations of a slot during an in-
 upgrade answer `409 E_UPGRADE_IN_PROGRESS`. A server without ports omits the capability
 and answers `503 E_UPGRADE_UNAVAILABLE` on all three routes.
 
+Durable extension approval ledger with TTL expiry (D-N6bm).
+`packages/node/src/http/extension-approvals.ts` adds `EXTENSION_APPROVAL_FILE`
+(`extension-approvals.json`), `EXTENSION_APPROVAL_STORE_SCHEMA` (1),
+`DEFAULT_EXTENSION_APPROVAL_TTL_MS` (86400000), `MIN_EXTENSION_APPROVAL_TTL_MS` (1000),
+`MAX_EXTENSION_APPROVAL_TTL_MS` (604800000), `ExtensionApprovalStore`,
+`ExtensionApprovalLedgerOptions` and the `expired` approval state with `expiredAt`.
+Approval settings accept a closed `ttlMs`; `ExtensionLifecycleSurface` takes
+`ExtensionLifecycleSurfaceOptions.approvalFile` and the server passes
+`<dataDir>/extension-approvals.json`, so pending requests and the full decision
+history survive restarts. Every mutation is written as a schema-1 JSON document
+through a mode-`0600` temporary file renamed into place before memory changes; a
+write failure leaves the ledger untouched and answers `500
+E_EXTENSION_APPROVAL_STORE_FAILED`, a missing file starts empty, an unreadable file
+answers the same failed code, and malformed JSON, a wrong schema, duplicate ids or
+any record that breaks the closed key set, slot/action/version shape, failure-code
+catalogue or state invariants answers `500 E_EXTENSION_APPROVAL_STORE_CORRUPT`.
+Pending records past `requestedAt + ttlMs` project as `expired` with `expiredAt =
+requestedAt + ttlMs`; they refuse approve, reject, complete and fail with `409
+E_EXTENSION_APPROVAL_STATE` (`context.state: "expired"`) and count as evictable at
+the record cap, and the next mutation materialises the expired state into the file.
+The Workbench observation adds `expired` to `WORKBENCH_EXTENSION_APPROVAL_STATES`,
+`expiredAt` to each approval record and `expiredApprovals` to the summary; the
+reference-page summary prints the expired count. Tests: `extension-approvals.test.ts`
+grows to 19 tests, including real HTTP restart, TTL and write-failure scenarios;
+`npm run verify` exits 0 with 1260 tests, 155/155 files at or above 95 percent in
+every dimension (127 at 100 percent), lint clean across 357 modules and layout gate
+11 packages with zero deviations.
+
 Workbench extension controls and live observation stream (D-N6bl).
 `packages/extensions/workbench/src/observability.ts` adds the stream bounds
 (`DEFAULT_EXTENSION_STREAM_INTERVAL_MS` 1000, `MIN_EXTENSION_STREAM_INTERVAL_MS` 50,

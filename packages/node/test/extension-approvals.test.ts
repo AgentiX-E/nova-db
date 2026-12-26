@@ -2,21 +2,36 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { ConfigError, NovaError } from '../src/errors.ts';
 import {
   DEFAULT_EXTENSION_APPROVAL_TIMEOUT_MS,
+  DEFAULT_EXTENSION_APPROVAL_TTL_MS,
+  EXTENSION_APPROVAL_FILE,
+  EXTENSION_APPROVAL_STORE_SCHEMA,
   EXTENSION_LIFECYCLE_ACTIONS,
   ExtensionApprovalLedger,
+  ExtensionApprovalStore,
   MAX_EXTENSION_APPROVAL_RECORDS,
   MAX_EXTENSION_APPROVAL_TIMEOUT_MS,
+  MAX_EXTENSION_APPROVAL_TTL_MS,
+  MIN_EXTENSION_APPROVAL_TTL_MS,
   createWebhookExtensionGate,
   parseExtensionApprovalDecisionBody,
   parseExtensionApprovalSettings,
   parseExtensionGateDecision,
+  type ExtensionApprovalRecord,
   type ExtensionGateDecision,
   type ExtensionLifecycleApprovalRequest,
   type ExtensionLifecycleGate,
@@ -58,6 +73,7 @@ interface ApprovalRecord {
   readonly reason?: string;
   readonly executedAt?: number;
   readonly failureCode?: string;
+  readonly expiredAt?: number;
 }
 
 interface SnapshotRecord {
@@ -348,14 +364,29 @@ test('approval settings parser enforces closed shape and materialises default ac
     'rollingUpdate',
   ]);
 
+  assert.equal(DEFAULT_EXTENSION_APPROVAL_TTL_MS, 86_400_000);
+  assert.equal(MIN_EXTENSION_APPROVAL_TTL_MS, 1_000);
+  assert.equal(MAX_EXTENSION_APPROVAL_TTL_MS, 604_800_000);
+  assert.equal(EXTENSION_APPROVAL_FILE, 'extension-approvals.json');
+  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 1);
+
   const defaults = parseExtensionApprovalSettings({ gate: sampleGate });
   assert.equal(defaults.gate, sampleGate);
   assert.deepEqual([...defaults.actions], [...EXTENSION_LIFECYCLE_ACTIONS]);
+  assert.equal(defaults.ttlMs, DEFAULT_EXTENSION_APPROVAL_TTL_MS);
   const subset = parseExtensionApprovalSettings({
     gate: sampleGate,
     actions: ['install', 'rollingUpdate'],
+    ttlMs: 5_000,
   });
   assert.deepEqual([...subset.actions], ['install', 'rollingUpdate']);
+  assert.equal(subset.ttlMs, 5_000);
+  for (const ttlMs of [null, '1000', 1.5, 999, 604_800_001]) {
+    assertConfigError(
+      () => parseExtensionApprovalSettings({ gate: sampleGate, ttlMs }),
+      'extensionLifecycle.approvals.ttlMs',
+    );
+  }
 
   for (const value of [null, 'gate', 5, []]) {
     assertConfigError(() => parseExtensionApprovalSettings(value), 'extensionLifecycle.approvals');
@@ -634,7 +665,7 @@ test('webhook gate posts over real HTTP and fails closed on bad answers', async 
 });
 
 test('approval ledger bounds records, evicts decided ones and guards transitions', () => {
-  const ledger = new ExtensionApprovalLedger(2);
+  const ledger = new ExtensionApprovalLedger({ maxRecords: 2, now: () => 15 });
   assert.deepEqual(ledger.list(), []);
   assert.equal(ledger.get('missing'), null);
   const first = ledger.open({
@@ -718,13 +749,42 @@ test('approval ledger bounds records, evicts decided ones and guards transitions
   assert.equal(approved.state, 'approved');
   assert.equal(approved.decidedBy, undefined);
   assert.equal(approved.reason, undefined);
+  assert.throws(
+    () => ledger.complete('c', 40),
+    (error: unknown) =>
+      error instanceof NovaError &&
+      error.code === 'E_EXTENSION_APPROVAL_STATE' &&
+      error.context?.['state'] === 'pending',
+  );
+  assert.throws(
+    () => ledger.fail('c', 40, 'E_INTERNAL'),
+    (error: unknown) =>
+      error instanceof NovaError &&
+      error.code === 'E_EXTENSION_APPROVAL_STATE' &&
+      error.context?.['state'] === 'pending',
+  );
   const completed = ledger.complete('b', 41);
   assert.equal(completed.state, 'approved');
   assert.equal(completed.executedAt, 41);
+  ledger.decide('c', { state: 'approved', decidedAt: 41 });
   const failed = ledger.fail('c', 42, 'E_EXTENSION_DOWNLOAD_FAILED');
   assert.equal(failed.state, 'failed');
   assert.equal(failed.failureCode, 'E_EXTENSION_DOWNLOAD_FAILED');
   assert.equal(failed.executedAt, 42);
+  assert.throws(
+    () =>
+      ledger.open({
+        id: 'c',
+        slotId: 'ai',
+        action: 'unload',
+        version: '1.0.0',
+        nodeId: 'node-a',
+        details: { version: '1.0.0' },
+        requestedAt: 43,
+      }),
+    (error: unknown) =>
+      error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+  );
   assert.throws(
     () => ledger.complete('missing', 43),
     (error: unknown) => error instanceof NovaError && error.code === 'E_NOT_FOUND',
@@ -1329,6 +1389,610 @@ test('surface approve and reject accept an explicit root and pending queue cap',
     assert.equal(afterEviction.status, 'pending');
   } finally {
     rmSync(root, { recursive: true, force: true });
+    await registry.close();
+  }
+});
+
+function baseApprovalRecord(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: 'approval-1',
+    slotId: 'ai',
+    action: 'install',
+    version: '1.0.0',
+    nodeId: 'node-a',
+    details: { version: '1.0.0' },
+    state: 'pending',
+    requestedAt: 1_000,
+    ...overrides,
+  };
+}
+
+function assertStoreError(run: () => unknown, code: string): void {
+  assert.throws(run, (error: unknown) => {
+    if (!(error instanceof NovaError) || error.code !== code) return false;
+    assert.equal(error.status, 500);
+    return true;
+  });
+}
+
+test('approval ledger persists mutations atomically and restores them on restart', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-approvals-store-'));
+  try {
+    const file = join(root, 'nested', 'approvals.json');
+    let now = 1_100;
+    const ledger = new ExtensionApprovalLedger({ file, ttlMs: 1_000, now: () => now });
+    assert.equal(ledger.get('a'), null);
+    const first = ledger.open({
+      id: 'a',
+      slotId: 'ai',
+      action: 'install',
+      version: '1.0.0',
+      nodeId: 'node-a',
+      details: { version: '1.0.0' },
+      requestedAt: 1_000,
+      requestReason: 'change window',
+    });
+    assert.equal(first.state, 'pending');
+    const second = ledger.open({
+      id: 'b',
+      slotId: 'monitor',
+      action: 'load',
+      version: '1.0.0',
+      nodeId: 'node-a',
+      details: { version: '1.0.0' },
+      requestedAt: 1_100,
+    });
+    assert.equal(second.state, 'pending');
+    const stored = JSON.parse(readFileSync(file, 'utf8')) as {
+      schema: number;
+      records: readonly Record<string, unknown>[];
+    };
+    assert.equal(stored.schema, EXTENSION_APPROVAL_STORE_SCHEMA);
+    assert.deepEqual(
+      stored.records.map((record) => record['id']),
+      ['a', 'b'],
+    );
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+
+    now = 1_200;
+    const approved = ledger.decide('a', {
+      state: 'approved',
+      decidedAt: 1_201,
+      decidedBy: 'alice',
+      reason: 'cab approved',
+    });
+    assert.equal(approved.state, 'approved');
+    const completed = ledger.complete('a', 1_202);
+    assert.equal(completed.executedAt, 1_202);
+    const rejected = ledger.decide('b', { state: 'rejected', decidedAt: 1_203, decidedBy: 'bob' });
+    assert.equal(rejected.state, 'rejected');
+
+    const restored = new ExtensionApprovalLedger({ file, ttlMs: 1_000, now: () => now });
+    assert.deepEqual(restored.list(), ledger.list());
+    assert.deepEqual(
+      restored.list().map((record) => record.state),
+      ['approved', 'rejected'],
+    );
+    assert.equal(restored.get('a')?.requestReason, 'change window');
+    assert.equal(restored.get('a')?.decidedBy, 'alice');
+    assert.equal(restored.get('a')?.reason, 'cab approved');
+    assert.equal(restored.get('a')?.decidedAt, 1_201);
+    assert.equal(restored.get('a')?.executedAt, 1_202);
+    assert.equal(restored.get('b')?.decidedBy, 'bob');
+    assert.equal(restored.get('b')?.executedAt, undefined);
+
+    restored.open({
+      id: 'c',
+      slotId: 'ai',
+      action: 'start',
+      version: '1.0.0',
+      nodeId: 'node-a',
+      details: { version: '1.0.0' },
+      requestedAt: 1_210,
+    });
+    restored.decide('c', { state: 'approved', decidedAt: 1_211 });
+    restored.fail('c', 1_212, 'E_EXTENSION_LOAD_FAILED');
+
+    const reloaded = new ExtensionApprovalLedger({ file });
+    assert.equal(reloaded.get('c')?.state, 'failed');
+    assert.equal(reloaded.get('c')?.failureCode, 'E_EXTENSION_LOAD_FAILED');
+    assert.equal(reloaded.get('c')?.decidedAt, 1_211);
+    assert.equal(reloaded.get('c')?.executedAt, 1_212);
+    assert.deepEqual(
+      reloaded.list().map((record) => record.id),
+      ['a', 'b', 'c'],
+    );
+
+    const bounded = new ExtensionApprovalLedger({ file, maxRecords: 2, now: () => now });
+    assert.deepEqual(
+      bounded.list().map((record) => record.id),
+      ['b', 'c'],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('pending approvals expire deterministically after the TTL and stop being decidable', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-approvals-ttl-'));
+  try {
+    const file = join(root, 'approvals.json');
+    let now = 2_000;
+    const ledger = new ExtensionApprovalLedger({
+      file,
+      ttlMs: 1_000,
+      maxRecords: 2,
+      now: () => now,
+    });
+    ledger.open({
+      id: 'old',
+      slotId: 'ai',
+      action: 'install',
+      version: '1.0.0',
+      nodeId: 'node-a',
+      details: { version: '1.0.0' },
+      requestedAt: 2_000,
+    });
+    now = 2_999;
+    assert.equal(ledger.get('old')?.state, 'pending');
+    assert.equal(ledger.get('old')?.expiredAt, undefined);
+    now = 3_000;
+    const expired = ledger.get('old');
+    assert.equal(expired?.state, 'expired');
+    assert.equal(expired?.expiredAt, 3_000);
+    assert.equal(ledger.list()[0]?.state, 'expired');
+    assert.throws(
+      () => ledger.decide('old', { state: 'approved', decidedAt: 3_001 }),
+      (error: unknown) =>
+        error instanceof NovaError &&
+        error.code === 'E_EXTENSION_APPROVAL_STATE' &&
+        error.context?.['state'] === 'expired',
+    );
+    for (const stamp of [
+      () => ledger.complete('old', 3_001),
+      () => ledger.fail('old', 3_001, 'E_INTERNAL'),
+    ]) {
+      assert.throws(stamp, (error: unknown) => {
+        return (
+          error instanceof NovaError &&
+          error.code === 'E_EXTENSION_APPROVAL_STATE' &&
+          error.context?.['state'] === 'expired'
+        );
+      });
+    }
+
+    ledger.open({
+      id: 'newer',
+      slotId: 'ai',
+      action: 'load',
+      version: '1.0.0',
+      nodeId: 'node-a',
+      details: { version: '1.0.0' },
+      requestedAt: 3_000,
+    });
+    const persisted = JSON.parse(readFileSync(file, 'utf8')) as {
+      records: readonly Record<string, unknown>[];
+    };
+    assert.equal(persisted.records[0]?.['state'], 'expired');
+    assert.equal(persisted.records[0]?.['expiredAt'], 3_000);
+
+    now = 3_001;
+    const latest = ledger.open({
+      id: 'newest',
+      slotId: 'ai',
+      action: 'start',
+      version: '1.0.0',
+      nodeId: 'node-a',
+      details: { version: '1.0.0' },
+      requestedAt: 3_001,
+    });
+    assert.equal(latest.state, 'pending');
+    assert.deepEqual(
+      ledger.list().map((record) => record.id),
+      ['newer', 'newest'],
+    );
+    const afterEviction = JSON.parse(readFileSync(file, 'utf8')) as {
+      records: readonly Record<string, unknown>[];
+    };
+    assert.deepEqual(
+      afterEviction.records.map((record) => record.id),
+      ['newer', 'newest'],
+    );
+    assert.equal(afterEviction.records[0]?.['state'], 'pending');
+
+    const restarted = new ExtensionApprovalLedger({ file, ttlMs: 1_000, now: () => 4_000 });
+    assert.equal(restarted.get('newer')?.state, 'expired');
+    assert.equal(restarted.get('newer')?.expiredAt, 4_000);
+    assert.equal(restarted.get('newest')?.state, 'pending');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('approval store refuses corrupt documents and malformed records with named errors', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-approvals-corrupt-'));
+  try {
+    assertConfigError(
+      () => new ExtensionApprovalStore(null as unknown as string),
+      'extensionApprovals.file',
+    );
+    assertConfigError(() => new ExtensionApprovalStore(''), 'extensionApprovals.file');
+    const missing = join(root, 'missing', 'approvals.json');
+    const store = new ExtensionApprovalStore(missing);
+    assert.equal(store.file, missing);
+    assert.deepEqual(store.read(), []);
+
+    const directory = join(root, 'directory');
+    mkdirSync(directory);
+    assertStoreError(
+      () => new ExtensionApprovalLedger({ file: directory }),
+      'E_EXTENSION_APPROVAL_STORE_FAILED',
+    );
+
+    const file = join(root, 'ledger.json');
+    const rejected = baseApprovalRecord({ state: 'rejected', decidedAt: 1_010 });
+    const failed = baseApprovalRecord({
+      state: 'failed',
+      decidedAt: 1_010,
+      executedAt: 1_011,
+      failureCode: 'E_INTERNAL',
+    });
+    const approved = baseApprovalRecord({ state: 'approved', decidedAt: 1_010 });
+    const expired = baseApprovalRecord({ state: 'expired', expiredAt: 2_000 });
+    const documents: unknown[] = [
+      '{not json',
+      { schema: 2, records: [] },
+      { schema: EXTENSION_APPROVAL_STORE_SCHEMA, records: {} },
+      { schema: EXTENSION_APPROVAL_STORE_SCHEMA, records: [5] },
+      { schema: EXTENSION_APPROVAL_STORE_SCHEMA, records: [baseApprovalRecord(), baseApprovalRecord()] },
+    ];
+    const invalidRecords: Record<string, unknown>[] = [
+      baseApprovalRecord({ extra: true }),
+      baseApprovalRecord({ id: 5 }),
+      baseApprovalRecord({ id: '' }),
+      baseApprovalRecord({ id: 'x'.repeat(129) }),
+      baseApprovalRecord({ slotId: 5 }),
+      baseApprovalRecord({ slotId: 'cache' }),
+      baseApprovalRecord({ action: 5 }),
+      baseApprovalRecord({ action: 'explode' }),
+      baseApprovalRecord({ version: 5 }),
+      baseApprovalRecord({ version: '1 0' }),
+      baseApprovalRecord({ nodeId: 5 }),
+      baseApprovalRecord({ nodeId: '' }),
+      baseApprovalRecord({ nodeId: 'x'.repeat(215) }),
+      baseApprovalRecord({ details: 5 }),
+      baseApprovalRecord({ state: 5 }),
+      baseApprovalRecord({ state: 'ghost' }),
+      baseApprovalRecord({ requestedAt: '1' }),
+      baseApprovalRecord({ requestedAt: 1.5 }),
+      baseApprovalRecord({ requestedAt: -1 }),
+      baseApprovalRecord({ requestReason: 5 }),
+      baseApprovalRecord({ requestReason: '' }),
+      baseApprovalRecord({ requestReason: 'x'.repeat(1_025) }),
+      { ...rejected, decidedBy: 5 },
+      { ...rejected, decidedBy: '' },
+      { ...rejected, decidedBy: 'x'.repeat(129) },
+      { ...rejected, reason: 5 },
+      { ...rejected, reason: '' },
+      { ...rejected, reason: 'x'.repeat(1_025) },
+      { ...rejected, decidedAt: 'x' },
+      { ...rejected, decidedAt: 1.5 },
+      { ...rejected, decidedAt: -1 },
+      { ...approved, executedAt: 'x' },
+      { ...approved, executedAt: 1.5 },
+      { ...approved, executedAt: -1 },
+      { ...expired, expiredAt: 'x' },
+      { ...expired, expiredAt: 1.5 },
+      { ...expired, expiredAt: -1 },
+      { ...failed, failureCode: 5 },
+      { ...failed, failureCode: 'E_NOT_A_CODE' },
+      baseApprovalRecord({ decidedAt: 1_010 }),
+      baseApprovalRecord({ decidedBy: 'alice' }),
+      baseApprovalRecord({ reason: 'why' }),
+      baseApprovalRecord({ executedAt: 1_011 }),
+      baseApprovalRecord({ failureCode: 'E_INTERNAL' }),
+      baseApprovalRecord({ expiredAt: 2_000 }),
+      baseApprovalRecord({ state: 'approved' }),
+      baseApprovalRecord({ state: 'approved', decidedAt: 1_010, failureCode: 'E_INTERNAL' }),
+      baseApprovalRecord({ state: 'approved', decidedAt: 1_010, expiredAt: 2_000 }),
+      baseApprovalRecord({ state: 'rejected' }),
+      baseApprovalRecord({ state: 'rejected', decidedAt: 1_010, executedAt: 1_011 }),
+      baseApprovalRecord({ state: 'rejected', decidedAt: 1_010, failureCode: 'E_INTERNAL' }),
+      baseApprovalRecord({ state: 'rejected', decidedAt: 1_010, expiredAt: 2_000 }),
+      baseApprovalRecord({ state: 'failed', executedAt: 1_011, failureCode: 'E_INTERNAL' }),
+      baseApprovalRecord({ state: 'failed', decidedAt: 1_010, failureCode: 'E_INTERNAL' }),
+      baseApprovalRecord({ state: 'failed', decidedAt: 1_010, executedAt: 1_011 }),
+      baseApprovalRecord({
+        state: 'failed',
+        decidedAt: 1_010,
+        executedAt: 1_011,
+        failureCode: 'E_INTERNAL',
+        expiredAt: 2_000,
+      }),
+      baseApprovalRecord({ state: 'expired' }),
+      { ...expired, decidedAt: 1_010 },
+      { ...expired, decidedBy: 'alice' },
+      { ...expired, reason: 'why' },
+      { ...expired, executedAt: 1_011 },
+      { ...expired, failureCode: 'E_INTERNAL' },
+    ];
+    for (const record of invalidRecords) {
+      documents.push({ schema: EXTENSION_APPROVAL_STORE_SCHEMA, records: [record] });
+    }
+    for (const document of documents) {
+      writeFileSync(file, typeof document === 'string' ? document : JSON.stringify(document), 'utf8');
+      assertStoreError(
+        () => new ExtensionApprovalLedger({ file }),
+        'E_EXTENSION_APPROVAL_STORE_CORRUPT',
+      );
+    }
+
+    const valid = [
+      baseApprovalRecord({ id: 'v-pending' }),
+      { ...approved, id: 'v-approved' },
+      { ...rejected, id: 'v-rejected' },
+      { ...failed, id: 'v-failed' },
+      { ...expired, id: 'v-expired' },
+    ];
+    writeFileSync(
+      file,
+      JSON.stringify({ schema: EXTENSION_APPROVAL_STORE_SCHEMA, records: valid }),
+      'utf8',
+    );
+    const parsed = new ExtensionApprovalLedger({
+      file,
+      ttlMs: 1_000,
+      now: () => 1_100,
+    }).list();
+    assert.deepEqual(
+      parsed.map((record) => record.state),
+      ['pending', 'approved', 'rejected', 'failed', 'expired'],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('approval ledger rolls back when the durable document cannot be written', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-approvals-write-'));
+  try {
+    const blockedFile = join(root, 'blocked', 'approvals.json');
+    mkdirSync(dirname(blockedFile), { recursive: true });
+    mkdirSync(`${blockedFile}.tmp`);
+    const blocked = new ExtensionApprovalLedger({ file: blockedFile });
+    assertStoreError(
+      () =>
+        blocked.open({
+          id: 'a',
+          slotId: 'ai',
+          action: 'install',
+          version: '1.0.0',
+          nodeId: 'node-a',
+          details: { version: '1.0.0' },
+          requestedAt: 10,
+        }),
+      'E_EXTENSION_APPROVAL_STORE_FAILED',
+    );
+    assert.equal(blocked.get('a'), null);
+    assert.deepEqual(blocked.list(), []);
+    rmSync(`${blockedFile}.tmp`, { recursive: true, force: true });
+    const opened = blocked.open({
+      id: 'a',
+      slotId: 'ai',
+      action: 'install',
+      version: '1.0.0',
+      nodeId: 'node-a',
+      details: { version: '1.0.0' },
+      requestedAt: 10,
+    });
+    assert.equal(opened.state, 'pending');
+    assert.equal(existsSync(blockedFile), true);
+
+    const renameFile = join(root, 'rename', 'approvals.json');
+    const renameLedger = new ExtensionApprovalLedger({ file: renameFile });
+    mkdirSync(renameFile, { recursive: true });
+    assertStoreError(
+      () =>
+        renameLedger.open({
+          id: 'b',
+          slotId: 'ai',
+          action: 'load',
+          version: '1.0.0',
+          nodeId: 'node-a',
+          details: { version: '1.0.0' },
+          requestedAt: 11,
+        }),
+      'E_EXTENSION_APPROVAL_STORE_FAILED',
+    );
+    assert.equal(existsSync(`${renameFile}.tmp`), false);
+    assert.equal(renameLedger.get('b'), null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('approval ledger options are validated', () => {
+  for (const maxRecords of [0, -1, 1.5]) {
+    assert.throws(
+      () => new ExtensionApprovalLedger({ maxRecords }),
+      (error: unknown) =>
+        error instanceof ConfigError && error.path === 'extensionApprovals.maxRecords',
+    );
+  }
+  for (const ttlMs of [999, 604_800_001, 1.5]) {
+    assert.throws(
+      () => new ExtensionApprovalLedger({ ttlMs }),
+      (error: unknown) =>
+        error instanceof ConfigError && error.path === 'extensionApprovals.ttlMs',
+    );
+  }
+});
+
+test('approval records survive a server restart and approve once after reload', async () => {
+  const registry = await startRegistry();
+  registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extapproval-restart-'));
+  const gate: ExtensionLifecycleGate = {
+    authorize: () => ({ decision: 'pending', reason: 'restart test' }),
+  };
+  const lifecycle = {
+    nodeId: 'node-r',
+    registries: [{ url: registry.url }],
+    approvals: { gate },
+  };
+  let server = createNovaServer(serverConfig(dir), { extensionLifecycle: lifecycle });
+  let listening = await server.listen();
+  let base = `http://${listening.host}:${listening.port}`;
+  try {
+    const pending = await call(base, 'POST', '/control/extensions/lifecycle/ai/install', {
+      version: '1.0.0',
+    });
+    const approval = approvalOf(pending);
+    assert.equal(approval.state, 'pending');
+    assert.equal(registry.requests.length, 0);
+    assert.equal(existsSync(join(dir, EXTENSION_APPROVAL_FILE)), true);
+    await server.close();
+
+    server = createNovaServer(serverConfig(dir), { extensionLifecycle: lifecycle });
+    listening = await server.listen();
+    base = `http://${listening.host}:${listening.port}`;
+    const listed = resultsOf(await call(base, 'GET', '/control/extensions/lifecycle/approvals'));
+    assert.equal((listed['approvals'] as readonly ApprovalRecord[]).length, 1);
+    const restored = approvalOf(
+      await call(base, 'GET', `/control/extensions/lifecycle/approvals/${approval.id}`),
+      200,
+    );
+    assert.deepEqual(restored, approval);
+    const approvedResult = await call(
+      base,
+      'POST',
+      `/control/extensions/lifecycle/approvals/${approval.id}/approve`,
+      { decidedBy: 'alice' },
+    );
+    const resolved = resultsOf(approvedResult);
+    const decided = resolved['approval'] as ApprovalRecord;
+    assert.equal(decided.state, 'approved');
+    assert.equal(decided.decidedBy, 'alice');
+    assert.equal(typeof decided.executedAt, 'number');
+    assert.equal((resolved['snapshot'] as SnapshotRecord).state, 'installed');
+    assert.ok(registry.requests.length > 0);
+    const downloads = registry.requests.length;
+    await server.close();
+
+    server = createNovaServer(serverConfig(dir), { extensionLifecycle: lifecycle });
+    listening = await server.listen();
+    base = `http://${listening.host}:${listening.port}`;
+    const afterReload = approvalOf(
+      await call(base, 'GET', `/control/extensions/lifecycle/approvals/${approval.id}`),
+      200,
+    );
+    assert.equal(afterReload.state, 'approved');
+    assert.equal(afterReload.executedAt, decided.executedAt);
+    assert.equal(registry.requests.length, downloads);
+    assertProblem(
+      await call(base, 'POST', `/control/extensions/lifecycle/approvals/${approval.id}/approve`),
+      409,
+      'E_EXTENSION_APPROVAL_STATE',
+    );
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+    await registry.close();
+  }
+});
+
+test('approval TTL expires a pending request over HTTP and blocks approval', async () => {
+  const registry = await startRegistry();
+  registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extapproval-http-ttl-'));
+  const gate: ExtensionLifecycleGate = {
+    authorize: () => ({ decision: 'pending' }),
+  };
+  const lifecycle = {
+    nodeId: 'node-t',
+    registries: [{ url: registry.url }],
+    approvals: { gate, ttlMs: 1_000 },
+  };
+  let server = createNovaServer(serverConfig(dir), { extensionLifecycle: lifecycle });
+  let listening = await server.listen();
+  let base = `http://${listening.host}:${listening.port}`;
+  try {
+    const pending = await call(base, 'POST', '/control/extensions/lifecycle/ai/install', {
+      version: '1.0.0',
+    });
+    const approval = approvalOf(pending);
+    await new Promise<void>((resolve) => setTimeout(resolve, 1_100));
+    const fetched = approvalOf(
+      await call(base, 'GET', `/control/extensions/lifecycle/approvals/${approval.id}`),
+      200,
+    );
+    assert.equal(fetched.state, 'expired');
+    assert.equal(typeof fetched.expiredAt, 'number');
+    const refused = await call(
+      base,
+      'POST',
+      `/control/extensions/lifecycle/approvals/${approval.id}/approve`,
+    );
+    const refusedBody = assertProblem(refused, 409, 'E_EXTENSION_APPROVAL_STATE');
+    assert.equal(contextOf(refusedBody)['state'], 'expired');
+    assertProblem(
+      await call(base, 'POST', `/control/extensions/lifecycle/approvals/${approval.id}/reject`),
+      409,
+      'E_EXTENSION_APPROVAL_STATE',
+    );
+    assert.equal(registry.requests.length, 0);
+    await server.close();
+
+    server = createNovaServer(serverConfig(dir), { extensionLifecycle: lifecycle });
+    listening = await server.listen();
+    base = `http://${listening.host}:${listening.port}`;
+    const reloaded = approvalOf(
+      await call(base, 'GET', `/control/extensions/lifecycle/approvals/${approval.id}`),
+      200,
+    );
+    assert.equal(reloaded.state, 'expired');
+    assert.equal(reloaded.expiredAt, fetched.expiredAt);
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+    await registry.close();
+  }
+});
+
+test('approval persistence failure answers 500 and leaves no request queued', async () => {
+  const registry = await startRegistry();
+  registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extapproval-http-store-'));
+  const gate: ExtensionLifecycleGate = {
+    authorize: () => ({ decision: 'pending' }),
+  };
+  const server = createNovaServer(serverConfig(dir), {
+    extensionLifecycle: {
+      nodeId: 'node-f',
+      registries: [{ url: registry.url }],
+      approvals: { gate },
+    },
+  });
+  const listening = await server.listen();
+  const base = `http://${listening.host}:${listening.port}`;
+  const blocker = join(dir, `${EXTENSION_APPROVAL_FILE}.tmp`);
+  try {
+    mkdirSync(blocker);
+    const failed = await call(base, 'POST', '/control/extensions/lifecycle/ai/install', {
+      version: '1.0.0',
+    });
+    assertProblem(failed, 500, 'E_EXTENSION_APPROVAL_STORE_FAILED');
+    const listed = resultsOf(await call(base, 'GET', '/control/extensions/lifecycle/approvals'));
+    assert.equal((listed['approvals'] as readonly ApprovalRecord[]).length, 0);
+    assert.equal(registry.requests.length, 0);
+    rmSync(blocker, { recursive: true, force: true });
+    const retried = await call(base, 'POST', '/control/extensions/lifecycle/ai/install', {
+      version: '1.0.0',
+    });
+    assert.equal(approvalOf(retried).state, 'pending');
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
     await registry.close();
   }
 });

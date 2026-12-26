@@ -24,6 +24,7 @@ export const WORKBENCH_EXTENSION_APPROVAL_STATES = Object.freeze([
   'approved',
   'rejected',
   'failed',
+  'expired',
 ] as const);
 
 export type WorkbenchExtensionApprovalState = (typeof WORKBENCH_EXTENSION_APPROVAL_STATES)[number];
@@ -92,6 +93,7 @@ export interface WorkbenchExtensionApprovalObservation {
   readonly reason: string | null;
   readonly executedAt: number | null;
   readonly failureCode: string | null;
+  readonly expiredAt: number | null;
 }
 
 /** Current two-version upgrade lease of one slot. */
@@ -313,6 +315,7 @@ export interface WorkbenchExtensionObservationSummary {
   readonly slots: WorkbenchExtensionSlotSummary;
   readonly approvals: number;
   readonly pendingApprovals: number;
+  readonly expiredApprovals: number;
   readonly rollouts: number;
   readonly readyRollouts: number;
   readonly events: number;
@@ -345,6 +348,7 @@ export function summarizeExtensionObservation(
       slots: { total: 0, busy: 0, stateCounts: {} },
       approvals: 0,
       pendingApprovals: 0,
+      expiredApprovals: 0,
       rollouts: 0,
       readyRollouts: 0,
       events: 0,
@@ -359,8 +363,10 @@ export function summarizeExtensionObservation(
     stateCounts[slot.state] = (stateCounts[slot.state] ?? 0) + 1;
   }
   let pendingApprovals = 0;
+  let expiredApprovals = 0;
   for (const approval of observation.approvals) {
     if (approval.state === 'pending') pendingApprovals += 1;
+    if (approval.state === 'expired') expiredApprovals += 1;
   }
   let readyRollouts = 0;
   for (const rollout of observation.rollouts) {
@@ -372,6 +378,7 @@ export function summarizeExtensionObservation(
     slots: { total: observation.slots.length, busy, stateCounts },
     approvals: observation.approvals.length,
     pendingApprovals,
+    expiredApprovals,
     rollouts: observation.rollouts.length,
     readyRollouts,
     events: observation.events.length,

@@ -244,6 +244,7 @@ test('observeExtensionLifecycle projects lifecycle state, closed slots, events a
       reason: null,
       executedAt: null,
       failureCode: null,
+      expiredAt: null,
     },
     {
       id: 'approval-approved',
@@ -259,6 +260,7 @@ test('observeExtensionLifecycle projects lifecycle state, closed slots, events a
       reason: 'approved for rollout',
       executedAt: 420,
       failureCode: null,
+      expiredAt: null,
     },
     {
       id: 'approval-failed',
@@ -274,6 +276,7 @@ test('observeExtensionLifecycle projects lifecycle state, closed slots, events a
       reason: null,
       executedAt: 520,
       failureCode: 'E_INTERNAL',
+      expiredAt: null,
     },
   ]);
   assert.deepEqual(observation.leases, []);

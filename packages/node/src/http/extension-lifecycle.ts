@@ -68,7 +68,10 @@ export type {
   ExtensionLifecycleGate,
   ResolvedExtensionApprovalSettings,
 } from './extension-approvals.ts';
-export { EXTENSION_LIFECYCLE_ACTIONS } from './extension-approvals.ts';
+export {
+  EXTENSION_APPROVAL_FILE,
+  EXTENSION_LIFECYCLE_ACTIONS,
+} from './extension-approvals.ts';
 import { EXTENSION_SLOT_IDS, EXTENSION_VERSION_PATTERN } from './extension-upgrades.ts';
 
 /** The host identity handed to every lifecycle hook. */
@@ -583,6 +586,12 @@ export function translateExtensionLifecycleError(error: unknown): unknown {
   return error;
 }
 
+/** Host wiring for the lifecycle surface; `approvalFile` makes approvals durable. */
+export interface ExtensionLifecycleSurfaceOptions {
+  /** File that persists the approval ledger across restarts; omitted keeps it in memory. */
+  readonly approvalFile?: string;
+}
+
 /**
  * One extension-lifecycle control surface over the upstream manager.
  *
@@ -594,10 +603,18 @@ export class ExtensionLifecycleSurface {
   readonly #nodeId: string;
   readonly #manager: ExtensionLifecycleManager;
   readonly #approvals: ResolvedExtensionApprovalSettings | null;
-  readonly #approvalLedger = new ExtensionApprovalLedger();
+  readonly #approvalLedger: ExtensionApprovalLedger;
 
-  constructor(settings: ExtensionLifecycleSettings, defaultRootDirectory: string) {
+  constructor(
+    settings: ExtensionLifecycleSettings,
+    defaultRootDirectory: string,
+    options: ExtensionLifecycleSurfaceOptions = {},
+  ) {
     const parsed = parseExtensionLifecycleSettings(settings, defaultRootDirectory);
+    this.#approvalLedger = new ExtensionApprovalLedger({
+      ...(parsed.approvals === undefined ? {} : { ttlMs: parsed.approvals.ttlMs }),
+      ...(options.approvalFile === undefined ? {} : { file: options.approvalFile }),
+    });
     const downloader =
       parsed.downloader ??
       new NpmExtensionDownloader({

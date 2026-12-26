@@ -153,6 +153,8 @@ Errors use `application/problem+json`:
 | `E_EXTENSION_APPROVAL_STATE` | 409 | The approval is not in the `pending` state; `context.approvalId` and `context.state` are set; non-retryable |
 | `E_EXTENSION_APPROVAL_GATE_FAILED` | 502 | The approval gate threw, returned a malformed decision, or its webhook failed or timed out; `context.gateError` explains it; retryable |
 | `E_EXTENSION_APPROVAL_LIMIT` | 429 | The approval ledger is full of pending requests (500 records); retryable |
+| `E_EXTENSION_APPROVAL_STORE_CORRUPT` | 500 | The persisted approval ledger is unreadable as JSON, does not match schema 1, repeats an id, or holds a record that breaks its closed shape; non-retryable |
+| `E_EXTENSION_APPROVAL_STORE_FAILED` | 500 | The approval ledger file could not be read or atomically written (for example the temporary path is blocked); a failed write leaves the ledger unchanged; retryable |
 | `FANOUT_SUM_REJECTED` | 422 | SPARQL `SUM` aggregate over rows joined from a cross-DC `SERVICE` fan-out slice; `context.function` is `SUM`, `context.federatedVariables` lists the remote variables and `context.boundary` carries the instant-federation note |
 | `E_ANALYTICS_UNAVAILABLE` | 503 | Externalized consistency detail; inspect `/jobs/{jobId}` |
 | `E_SUPERADMIN_REQUIRED` | 403 | Platform-only operation called by a non-Super-Admin principal |
@@ -2489,10 +2491,12 @@ files under the root directory survive a restart, and a custom coordinator is ho
 multi-node host shares rollout confirmations.
 
 Extension lifecycle approval gates (D-N6bj) add human-in-the-loop and external-system
-authorization. `extensionLifecycle.approvals` is an optional closed `{gate, actions?}`
-object: `gate` provides `authorize(request)` returning `{decision}` where `decision` is
-`allow`, `deny` or `pending` with an optional `reason`; `actions` narrows which of the
-eight lifecycle actions are gated and defaults to all eight. The gate is consulted
+authorization. `extensionLifecycle.approvals` is an optional closed `{gate, actions?,
+ttlMs?}` object: `gate` provides `authorize(request)` returning `{decision}` where
+`decision` is `allow`, `deny` or `pending` with an optional `reason`; `actions` narrows
+which of the eight lifecycle actions are gated and defaults to all eight; `ttlMs` is an
+integer in `[1000, 604800000]` (default 86400000) bounding how long a pending approval
+stays actionable. The gate is consulted
 before the action reaches the manager, so a pending install downloads and unpacks
 nothing until approved. `allow` runs the action and returns the normal result; `deny`
 answers `403 E_EXTENSION_APPROVAL_DENIED` with `context.reason`; `pending` creates an
@@ -2507,23 +2511,36 @@ requestedAt, details}` as JSON to `url`, sends `token` as `Authorization: Bearer
 and expects `{"decision": "allow" | "deny" | "pending", "reason"?: string}`.
 `timeoutMs` is an integer in `[1, 60000]` (default 10000); non-2xx answers, invalid
 JSON, invalid decisions and timeouts fail closed as `502
-E_EXTENSION_APPROVAL_GATE_FAILED`. Every approval record is kept in process in
-insertion order, up to 500 records: when full, the oldest already-decided record is
-evicted, and a new gated request answers `429 E_EXTENSION_APPROVAL_LIMIT` if every
-record is still pending.
+E_EXTENSION_APPROVAL_GATE_FAILED`. Approval records are kept in insertion order, up
+to 500 records: when full, the oldest already-decided or expired record is evicted,
+and a new gated request answers `429 E_EXTENSION_APPROVAL_LIMIT` if every record is
+still pending.
+
+On a server, every ledger mutation is persisted to `<dataDir>/extension-approvals.json`
+as a schema-1 JSON document written through a sibling temporary file and atomically
+renamed with mode `0600` before memory changes; a missing file starts an empty ledger,
+and a corrupt or unreadable file stops server startup with `E_EXTENSION_APPROVAL_STORE_CORRUPT`
+or `E_EXTENSION_APPROVAL_STORE_FAILED`. A pending record older than `ttlMs` projects as
+`expired` with `expiredAt = requestedAt + ttlMs`: approve, reject, complete and fail all
+answer `409 E_EXTENSION_APPROVAL_STATE` with `context.state: "expired"`, the record is
+evictable at the cap, and the next mutation writes the expired state to disk. A failed
+write rolls memory back, answers `500 E_EXTENSION_APPROVAL_STORE_FAILED` and leaves no
+pending request queued.
 
 | Route | Behavior |
 |---|---|
-| `GET /control/extensions/lifecycle/approvals` | No query keys. Returns `{approvals}` oldest first with `{id, slotId, action, version, nodeId, details, state, requestedAt, requestReason?, decidedAt?, decidedBy?, reason?, executedAt?, failureCode?}`; `state` is `pending`, `approved`, `rejected` or `failed` |
+| `GET /control/extensions/lifecycle/approvals` | No query keys. Returns `{approvals}` oldest first with `{id, slotId, action, version, nodeId, details, state, requestedAt, requestReason?, decidedAt?, decidedBy?, reason?, executedAt?, failureCode?, expiredAt?}`; `state` is `pending`, `approved`, `rejected`, `failed` or `expired` |
 | `GET /control/extensions/lifecycle/approvals/{approvalId}` | No query keys. Returns `{approval}`; unknown ids answer `404 E_NOT_FOUND` with `context.approvalId` |
 | `POST /control/extensions/lifecycle/approvals/{approvalId}/approve` | Closed optional body `{decidedBy?, reason?}` (`decidedBy` at most 128 characters, `reason` at most 1024). Executes the deferred action through the same body validation and returns `{approval, snapshot}` or `{approval, rollout}`; the record becomes `approved` with `executedAt`, or `failed` with `executedAt` and `failureCode` when execution refuses (the refusal is returned unchanged). A non-pending id answers `409 E_EXTENSION_APPROVAL_STATE` |
 | `POST /control/extensions/lifecycle/approvals/{approvalId}/reject` | Closed optional body `{decidedBy?, reason?}`. Stores `rejected`, `decidedAt`, `decidedBy` and `reason` and returns `{approval}` without executing anything; a non-pending id answers `409 E_EXTENSION_APPROVAL_STATE` |
 
 The approval routes require `extensionLifecycle` settings and answer `503
 E_EXTENSION_LIFECYCLE_UNAVAILABLE` without them; with settings but no configured gate
-the list is empty and single ids answer `404 E_NOT_FOUND`. Approval records are
-process-local and are lost on restart. The gate covers all eight actions; actions
-outside a configured `actions` list bypass it.
+the list is empty and single ids answer `404 E_NOT_FOUND`. On a server the ledger is
+persisted to `<dataDir>/extension-approvals.json`, so pending requests and decisions
+survive a restart; an embedded `ExtensionLifecycleSurface` without
+`ExtensionLifecycleSurfaceOptions.approvalFile` keeps records in memory. The gate
+covers all eight actions; actions outside a configured `actions` list bypass it.
 
 Extension observability on the Workbench (D-N6bk) exposes extension lifecycle,
 approval, rollout, lease and release-watcher state through four read-only Workbench
@@ -2537,9 +2554,9 @@ collections instead of failing.
 
 | Route | Behavior |
 |---|---|
-| `GET /workbench/extensions` | Closed query key `limit` in `[1, 200]` (default 50). Returns `{available, summary, slots, rollouts, events, approvals, leases, releases}`: `summary` carries `available`, `nodeId`, `slots` (`total`, `busy`, `stateCounts`), `approvals`, `pendingApprovals`, `rollouts`, `readyRollouts`, `events`, `leases` and `releaseRunning`; `slots` lists all seven closed slot ids with `{slotId, state, version, activeVersion, standbyVersion, installedVersions, busy, resources}` (untouched slots are `absent`); `events` and `approvals` are the newest `limit` records oldest first; `leases` lists the seven upgrade leases; `releases` is the release-watcher state or `null` |
+| `GET /workbench/extensions` | Closed query key `limit` in `[1, 200]` (default 50). Returns `{available, summary, slots, rollouts, events, approvals, leases, releases}`: `summary` carries `available`, `nodeId`, `slots` (`total`, `busy`, `stateCounts`), `approvals`, `pendingApprovals`, `expiredApprovals`, `rollouts`, `readyRollouts`, `events`, `leases` and `releaseRunning`; `slots` lists all seven closed slot ids with `{slotId, state, version, activeVersion, standbyVersion, installedVersions, busy, resources}` (untouched slots are `absent`); `events` and `approvals` are the newest `limit` records oldest first (each approval also carries `expiredAt`); `leases` lists the seven upgrade leases; `releases` is the release-watcher state or `null` |
 | `GET /workbench/extensions/slots/{slotId}` | Closed query key `limit`. Returns `{available, slot, events, approvals, lease, rollout}` for one slot, narrowing events and approvals to that slot and reporting its last recorded rollout; an unknown slot id answers `404 E_NOT_FOUND` with `context.slotId` |
-| `GET /workbench/extensions/approvals` | Closed query keys `state` (`pending`, `approved`, `rejected`, `failed`) and `limit`. Returns `{available, approvals}` newest `limit` matching records oldest first; an unknown `state` answers `422 E_VIEW_BAD_INPUT` |
+| `GET /workbench/extensions/approvals` | Closed query keys `state` (`pending`, `approved`, `rejected`, `failed`, `expired`) and `limit`. Returns `{available, approvals}` newest `limit` matching records oldest first; an unknown `state` answers `422 E_VIEW_BAD_INPUT` |
 | `GET /workbench/extensions/events` | Closed query key `limit`. Returns `{available, events}` newest `limit` lifecycle events oldest first |
 
 Unknown query keys on any of these routes answer `400 E_VALIDATION_FAILED`; a
@@ -2568,9 +2585,11 @@ surface both routes answer `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE`.
 The reference page at `/workbench/ui/` adds **Approve** and **Reject** buttons to every
 pending approval (posting `{decidedBy: "workbench"}` and reloading the panel) and a
 **Live updates** toggle (`aria-pressed`) that consumes the stream with streaming
-`fetch` and re-renders on every pushed snapshot. Approval decisions stay process-local
-and the stream polls the in-process observation source; there is no push bus or
-`Last-Event-ID` resume yet.
+`fetch` and re-renders on every pushed snapshot. The summary line shows pending and
+expired approval counts. Approval decisions persist to `<dataDir>/extension-approvals.json`
+on a server (D-N6bm), pending approvals expire after `ttlMs` and are no longer
+decidable, and the stream still polls the in-process observation source without a push
+bus or `Last-Event-ID` resume.
 
 ### 9.1 Multi-Raft single-cluster runtime
 

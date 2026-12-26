@@ -118,6 +118,7 @@ import {
 } from './sparql-protocol.ts';
 import { createSparqlGraphLoader } from './sparql-loader.ts';
 import {
+  EXTENSION_APPROVAL_FILE,
   EXTENSION_LIFECYCLE_QUERY_KEYS,
   EXTENSION_LIFECYCLE_ROOT_DIRECTORY,
   ExtensionLifecycleSurface,
@@ -783,6 +784,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       : new ExtensionLifecycleSurface(
           extensionLifecycleSettings,
           join(config.dataDir, EXTENSION_LIFECYCLE_ROOT_DIRECTORY),
+          { approvalFile: join(config.dataDir, EXTENSION_APPROVAL_FILE) },
         );
   const router = new Router<RequestContext, Reply>();
   const lsn = (): number => engine.lsn;

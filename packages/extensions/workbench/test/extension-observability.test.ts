@@ -143,6 +143,7 @@ function sampleObservation(): WorkbenchExtensionObservation {
         reason: null,
         executedAt: null,
         failureCode: null,
+        expiredAt: null,
       },
       {
         id: 'appr-2',
@@ -158,6 +159,7 @@ function sampleObservation(): WorkbenchExtensionObservation {
         reason: 'ok',
         executedAt: 13,
         failureCode: null,
+        expiredAt: null,
       },
       {
         id: 'appr-3',
@@ -173,6 +175,23 @@ function sampleObservation(): WorkbenchExtensionObservation {
         reason: 'ok',
         executedAt: 16,
         failureCode: 'E_INTERNAL',
+        expiredAt: null,
+      },
+      {
+        id: 'appr-4',
+        slotId: 'monitor',
+        action: 'unload',
+        version: '1.0.0',
+        nodeId: 'node-a',
+        state: 'expired',
+        requestedAt: 17,
+        requestReason: null,
+        decidedAt: null,
+        decidedBy: null,
+        reason: null,
+        executedAt: null,
+        failureCode: null,
+        expiredAt: 26,
       },
     ],
     leases: [{ slotId: 'ai', active: '2.0.0', retiring: '1.0.0', revoked: [] }],
@@ -187,11 +206,18 @@ function sampleObservation(): WorkbenchExtensionObservation {
 test('extension observation constants and approval state guard stay closed', () => {
   assert.equal(DEFAULT_EXTENSION_OBSERVATION_LIMIT, 50);
   assert.equal(MAX_EXTENSION_OBSERVATION_LIMIT, 200);
-  assert.deepEqual([...WORKBENCH_EXTENSION_APPROVAL_STATES], ['pending', 'approved', 'rejected', 'failed']);
+  assert.deepEqual([...WORKBENCH_EXTENSION_APPROVAL_STATES], [
+    'pending',
+    'approved',
+    'rejected',
+    'failed',
+    'expired',
+  ]);
   assert.equal(isWorkbenchExtensionApprovalState('pending'), true);
   assert.equal(isWorkbenchExtensionApprovalState('approved'), true);
   assert.equal(isWorkbenchExtensionApprovalState('rejected'), true);
   assert.equal(isWorkbenchExtensionApprovalState('failed'), true);
+  assert.equal(isWorkbenchExtensionApprovalState('expired'), true);
   assert.equal(isWorkbenchExtensionApprovalState('cancelled'), false);
   assert.equal(isWorkbenchExtensionApprovalState(''), false);
 });
@@ -204,6 +230,7 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
     slots: { total: 0, busy: 0, stateCounts: {} },
     approvals: 0,
     pendingApprovals: 0,
+    expiredApprovals: 0,
     rollouts: 0,
     readyRollouts: 0,
     events: 0,
@@ -215,8 +242,9 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
     available: true,
     nodeId: 'node-a',
     slots: { total: 4, busy: 1, stateCounts: { active: 2, installed: 1, restoring: 1 } },
-    approvals: 3,
+    approvals: 4,
     pendingApprovals: 1,
+    expiredApprovals: 1,
     rollouts: 2,
     readyRollouts: 1,
     events: 3,
@@ -238,6 +266,7 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
   const idleSummary = summarizeExtensionObservation(idle);
   assert.equal(idleSummary.slots.total, 0);
   assert.equal(idleSummary.pendingApprovals, 0);
+  assert.equal(idleSummary.expiredApprovals, 0);
   assert.equal(idleSummary.readyRollouts, 0);
   assert.equal(idleSummary.releaseRunning, false);
 });
@@ -259,7 +288,7 @@ test('extension observation slices events and approvals from the tail', () => {
   );
   assert.deepEqual(
     sliceExtensionApprovals(observation, 2).map((approval) => approval.id),
-    ['appr-2', 'appr-3'],
+    ['appr-3', 'appr-4'],
   );
   assert.deepEqual(
     sliceExtensionApprovals(observation, 10, 'pending').map((approval) => approval.id),
@@ -272,6 +301,10 @@ test('extension observation slices events and approvals from the tail', () => {
   assert.deepEqual(
     sliceExtensionApprovals(observation, 1, 'failed').map((approval) => approval.id),
     ['appr-3'],
+  );
+  assert.deepEqual(
+    sliceExtensionApprovals(observation, 10, 'expired').map((approval) => approval.id),
+    ['appr-4'],
   );
 });
 
@@ -315,7 +348,7 @@ test('extension slot detail narrows events, approvals, lease and last recorded r
   );
   assert.deepEqual(
     monitor.approvals.map((approval) => approval.id),
-    ['appr-3'],
+    ['appr-3', 'appr-4'],
   );
 });
 
@@ -439,7 +472,7 @@ test('Workbench extension observation routes reject unknown query keys and out-o
     expectViewError(
       () => approvals.handler({}, context('/workbench/extensions/approvals?state=cancelled')),
       'E_VIEW_BAD_INPUT',
-      'state must be one of pending, approved, rejected, failed',
+      'state must be one of pending, approved, rejected, failed, expired',
     );
     expectViewError(
       () => approvals.handler({}, context('/workbench/extensions/approvals?slotId=ai')),
@@ -527,7 +560,7 @@ test('Workbench extension observation routes serve overview, slot detail, approv
     );
     assert.deepEqual(
       (overview['approvals'] as { id: string }[]).map((approval) => approval.id),
-      ['appr-2', 'appr-3'],
+      ['appr-3', 'appr-4'],
     );
     assert.equal((overview['leases'] as unknown[]).length, 1);
     assert.deepEqual(overview['releases'], {
@@ -583,7 +616,7 @@ test('Workbench extension observation routes serve overview, slot detail, approv
         context('/workbench/extensions/approvals'),
       ),
     );
-    assert.equal((all['approvals'] as unknown[]).length, 3);
+    assert.equal((all['approvals'] as unknown[]).length, 4);
 
     const events = resultsOf(
       findRoute(captured.routes, 'GET', '/workbench/extensions/events').handler(
@@ -734,7 +767,7 @@ test('extension observation overview and stream snapshots reuse one payload', ()
   );
   assert.deepEqual(
     overview.approvals.map((approval) => approval.id),
-    ['appr-2', 'appr-3'],
+    ['appr-3', 'appr-4'],
   );
   assert.equal(overview.leases.length, 1);
   assert.equal(overview.releases?.running, true);

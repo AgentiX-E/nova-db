@@ -725,7 +725,7 @@ async function runView(event) {
 
 function renderExtensions(results) {
   const summary = results.summary;
-  extensionsSummaryEl.textContent = `Slots ${summary.slots.total} (busy ${summary.slots.busy}) | pending approvals ${summary.pendingApprovals} of ${summary.approvals} | rollouts ${summary.rollouts} (ready ${summary.readyRollouts}) | events ${summary.events} | leases ${summary.leases}`;
+  extensionsSummaryEl.textContent = `Slots ${summary.slots.total} (busy ${summary.slots.busy}) | pending approvals ${summary.pendingApprovals} of ${summary.approvals} (expired ${summary.expiredApprovals}) | rollouts ${summary.rollouts} (ready ${summary.readyRollouts}) | events ${summary.events} | leases ${summary.leases}`;
   const rows = results.slots.map((slot) => {
     const row = document.createElement('tr');
     const cells = [

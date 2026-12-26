@@ -6626,6 +6626,62 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6bm corrections (durable extension approval ledger with TTL expiry)
+
+- **Gap.** D-N6bj and D-N6bl kept every approval record in process memory, so a
+  restart forgot pending requests and the whole decision history, and a pending
+  request stayed actionable forever even after its change window closed.
+- **Implementation.** `packages/node/src/http/extension-approvals.ts` adds
+  `EXTENSION_APPROVAL_FILE` (`extension-approvals.json`),
+  `EXTENSION_APPROVAL_STORE_SCHEMA` (1), `DEFAULT_EXTENSION_APPROVAL_TTL_MS`
+  (86400000), `MIN_EXTENSION_APPROVAL_TTL_MS` (1000),
+  `MAX_EXTENSION_APPROVAL_TTL_MS` (604800000), `ExtensionApprovalStore`
+  (`read`/`write`/`file`), `ExtensionApprovalLedgerOptions` (`maxRecords`, `ttlMs`,
+  `file`, `now`) and the `expired` state plus `expiredAt` on
+  `ExtensionApprovalRecord`. `parseExtensionApprovalSettings` accepts the closed
+  `ttlMs` key (default 86400000, integer in `[1000, 604800000]`) and materialises it
+  on `ResolvedExtensionApprovalSettings`. `ExtensionLifecycleSurface` takes
+  `ExtensionLifecycleSurfaceOptions.approvalFile`, and `server.ts` passes
+  `<dataDir>/extension-approvals.json`. `packages/node/src/errors.ts` adds
+  `E_EXTENSION_APPROVAL_STORE_CORRUPT` (500, non-retryable) and
+  `E_EXTENSION_APPROVAL_STORE_FAILED` (500, retryable); the Workbench error
+  catalogue mirrors both and `WORKBENCH_EXTENSION_APPROVAL_STATES` gains `expired`;
+  `WorkbenchExtensionApprovalObservation` gains `expiredAt` and the summary gains
+  `expiredApprovals`, shown by the panel summary line.
+- **Semantics and boundaries.** The store reads a missing file as an empty ledger,
+  rejects read errors as failed, and rejects malformed JSON, a wrong schema,
+  duplicate ids and any record that breaks the closed key set, slot/action/version
+  validation, failure-code catalogue membership or state/field invariants as
+  corrupt, so a damaged ledger stops startup instead of silently forgetting
+  approvals. Writes go through `<file>.tmp` and an atomic rename with mode `0600`;
+  every mutation persists before memory changes, and a failed write rolls memory
+  back and answers `500 E_EXTENSION_APPROVAL_STORE_FAILED`. Pending records past
+  `requestedAt + ttlMs` project as `expired` with `expiredAt = requestedAt + ttlMs`
+  (deterministic across restarts), refuse approve, reject, complete and fail with
+  `409 E_EXTENSION_APPROVAL_STATE` and `context.state: "expired"`, count as
+  evictable at the record cap, and are materialised into the file by the next
+  mutation.
+- **Tests and evidence.** `extension-approvals.test.ts` grows from 11 to 19 real
+  tests: durable round-trip and mode check, restoration truncation to `maxRecords`,
+  TTL boundary projection and eviction, a corrupt-document and malformed-record
+  matrix, write-failure rollback for blocked temporary files and rename targets,
+  option validation, a real HTTP server restart where a restored pending approval
+  approves once with a real registry download and survives a third start, a real
+  HTTP request past the TTL answering `409` and staying expired after restart, and
+  a real HTTP persistence failure answering `500` with nothing queued and
+  succeeding after the blocker is removed. `extension-observability.test.ts` and
+  `extension-observation.test.ts` cover the expired state filter, `expiredAt` and
+  `expiredApprovals`. `npm run verify` exits 0 with 1260 tests (1259 pass, one
+  `psql` skip, zero fail), 155/155 files at or above 95 percent in every dimension
+  (127 at 100 percent), lint clean across 357 modules and layout gate 11 packages
+  with zero deviations; `npm run verify:sparql` readback is unchanged.
+- **Honest remaining.** The ledger is one node-local file (no cross-node shared
+  ledger, approver RBAC or four-eyes policy), expiry is derived lazily rather than
+  swept in the background, lifecycle slot state is still in process memory without
+  restoration, and the Workbench panel still cannot trigger install/load/start or
+  rollout actions or render a rollout timeline or lease chart; cross-node upgrade
+  coordination, RIF, D-O3, real-endpoint ablations and the npm release remain open.
+
 ## D-N6bl corrections (Workbench extension controls and live observation stream)
 
 - **Gap.** D-N6bk made extension lifecycle, approval, rollout, lease and release state

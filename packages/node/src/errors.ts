@@ -242,6 +242,8 @@ export type NovaErrorCode =
   | 'E_EXTENSION_APPROVAL_STATE'
   | 'E_EXTENSION_APPROVAL_GATE_FAILED'
   | 'E_EXTENSION_APPROVAL_LIMIT'
+  | 'E_EXTENSION_APPROVAL_STORE_CORRUPT'
+  | 'E_EXTENSION_APPROVAL_STORE_FAILED'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -658,6 +660,16 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_EXTENSION_APPROVAL_LIMIT: {
     status: 429,
     title: 'Extension approval queue is full of pending requests',
+    retryable: true,
+  },
+  E_EXTENSION_APPROVAL_STORE_CORRUPT: {
+    status: 500,
+    title: 'Persisted extension approval ledger is invalid',
+    retryable: false,
+  },
+  E_EXTENSION_APPROVAL_STORE_FAILED: {
+    status: 500,
+    title: 'Persisted extension approval ledger could not be read or written',
     retryable: true,
   },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },

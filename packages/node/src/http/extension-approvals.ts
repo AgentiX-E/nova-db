@@ -14,15 +14,30 @@
  * gate errors and surface as `E_EXTENSION_APPROVAL_GATE_FAILED`, so a gate that
  * cannot answer never silently lets an action through.
  *
- * The ledger keeps approval records in insertion order inside the node process.
- * When it reaches its record cap the oldest already-decided record is evicted;
- * a ledger full of pending approvals refuses a new request with
+ * The ledger keeps approval records in insertion order. When it reaches its
+ * record cap the oldest already-decided or expired record is evicted; a ledger
+ * full of pending approvals refuses a new request with
  * `E_EXTENSION_APPROVAL_LIMIT` rather than dropping a decision that has not
- * happened yet.
+ * happened yet. A pending request older than the configured TTL projects as
+ * `expired`, so an approver cannot act on a request that waited past its change
+ * window; approve and reject answer `409 E_EXTENSION_APPROVAL_STATE` with
+ * `context.state` set to `expired`.
+ *
+ * When a ledger file is configured, every mutation is written through an
+ * atomically replaced JSON document before memory changes, so a restart keeps
+ * pending requests and the full decision history. A missing file starts an
+ * empty ledger; a file that is unreadable, malformed or holds an invalid record
+ * fails startup with `E_EXTENSION_APPROVAL_STORE_FAILED` or
+ * `E_EXTENSION_APPROVAL_STORE_CORRUPT` rather than silently forgetting which
+ * actions were approved.
  */
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { isPlainObject } from '../envelope.ts';
-import { ConfigError, NovaError, type NovaErrorCode } from '../errors.ts';
+import { ConfigError, NovaError, isNovaErrorCode, type NovaErrorCode } from '../errors.ts';
 import type { ExtensionLifecycleAction } from '@agentix-e/db-node/extension';
+import { EXTENSION_SLOT_IDS } from './extension-upgrades.ts';
+import { EXTENSION_VERSION_PATTERN } from './upgrade-lease.ts';
 
 export type { ExtensionLifecycleAction } from '@agentix-e/db-node/extension';
 
@@ -44,21 +59,56 @@ export const DEFAULT_EXTENSION_APPROVAL_TIMEOUT_MS = 10_000;
 /** Largest timeout the built-in webhook gate accepts. */
 export const MAX_EXTENSION_APPROVAL_TIMEOUT_MS = 60_000;
 
-/** Largest number of approval records one node keeps in its in-process ledger. */
+/** Largest number of approval records one node keeps in its ledger. */
 export const MAX_EXTENSION_APPROVAL_RECORDS = 500;
+
+/** File inside `dataDir` holding the durable approval ledger. */
+export const EXTENSION_APPROVAL_FILE = 'extension-approvals.json';
+
+/** Schema version written to and required from a ledger file. */
+export const EXTENSION_APPROVAL_STORE_SCHEMA = 1;
+
+/** How long a pending approval stays actionable when no TTL is configured. */
+export const DEFAULT_EXTENSION_APPROVAL_TTL_MS = 86_400_000;
+
+/** Shortest pending-approval TTL a deployment may configure. */
+export const MIN_EXTENSION_APPROVAL_TTL_MS = 1_000;
+
+/** Longest pending-approval TTL a deployment may configure. */
+export const MAX_EXTENSION_APPROVAL_TTL_MS = 604_800_000;
 
 const MAX_DECIDER_LENGTH = 128;
 const MAX_REASON_LENGTH = 1024;
+const MAX_APPROVAL_ID_LENGTH = 128;
+const MAX_NODE_ID_LENGTH = 214;
 const MAX_WEBHOOK_URL_LENGTH = 2048;
 const MAX_WEBHOOK_TOKEN_LENGTH = 4096;
-const APPROVAL_SETTINGS_KEYS = new Set(['gate', 'actions']);
+const APPROVAL_SETTINGS_KEYS = new Set(['gate', 'actions', 'ttlMs']);
 const DECISION_BODY_KEYS = new Set(['decidedBy', 'reason']);
 const GATE_DECISION_KEYS = new Set(['decision', 'reason']);
 const WEBHOOK_OPTION_KEYS = new Set(['url', 'token', 'timeoutMs', 'fetch']);
 const GATE_DECISIONS: readonly string[] = ['allow', 'deny', 'pending'];
+const APPROVAL_STATES: readonly string[] = ['pending', 'approved', 'rejected', 'failed', 'expired'];
+const STORED_APPROVAL_KEYS = new Set([
+  'id',
+  'slotId',
+  'action',
+  'version',
+  'nodeId',
+  'details',
+  'state',
+  'requestedAt',
+  'requestReason',
+  'decidedAt',
+  'decidedBy',
+  'reason',
+  'executedAt',
+  'failureCode',
+  'expiredAt',
+]);
 
 /** Lifecycle of one approval record. */
-export type ExtensionApprovalState = 'pending' | 'approved' | 'rejected' | 'failed';
+export type ExtensionApprovalState = 'pending' | 'approved' | 'rejected' | 'failed' | 'expired';
 
 /** What a gate is told before a lifecycle action runs. */
 export interface ExtensionLifecycleApprovalRequest {
@@ -88,15 +138,18 @@ export interface ExtensionLifecycleGate {
 export interface ExtensionApprovalSettings {
   readonly gate: ExtensionLifecycleGate;
   readonly actions?: readonly ExtensionLifecycleAction[];
+  /** How long a pending approval stays actionable, in milliseconds. */
+  readonly ttlMs?: number;
 }
 
-/** Approval settings after parsing, with `actions` materialised. */
+/** Approval settings after parsing, with `actions` and `ttlMs` materialised. */
 export interface ResolvedExtensionApprovalSettings {
   readonly gate: ExtensionLifecycleGate;
   readonly actions: readonly ExtensionLifecycleAction[];
+  readonly ttlMs: number;
 }
 
-/** One approval record kept by the in-process ledger. */
+/** One approval record kept by the ledger. */
 export interface ExtensionApprovalRecord {
   readonly id: string;
   readonly slotId: string;
@@ -114,6 +167,20 @@ export interface ExtensionApprovalRecord {
   readonly reason?: string;
   readonly executedAt?: number;
   readonly failureCode?: NovaErrorCode;
+  /** When the request expired unapproved; `requestedAt + ttlMs`. */
+  readonly expiredAt?: number;
+}
+
+/** Options for one approval ledger. */
+export interface ExtensionApprovalLedgerOptions {
+  /** Largest number of records kept; defaults to `MAX_EXTENSION_APPROVAL_RECORDS`. */
+  readonly maxRecords?: number;
+  /** How long a pending approval stays actionable; defaults to one day. */
+  readonly ttlMs?: number;
+  /** Ledger file making every mutation durable; omitted keeps the ledger in memory. */
+  readonly file?: string;
+  /** Clock used to decide expiry; defaults to `Date.now`. */
+  readonly now?: () => number;
 }
 
 /** Parsed body of an approve or reject request. */
@@ -212,7 +279,23 @@ export function parseExtensionApprovalSettings(value: unknown): ResolvedExtensio
     }
     actions = Object.freeze(selected);
   }
-  return Object.freeze({ gate, actions });
+  const rawTtl = value['ttlMs'];
+  let ttlMs = DEFAULT_EXTENSION_APPROVAL_TTL_MS;
+  if (rawTtl !== undefined) {
+    if (
+      typeof rawTtl !== 'number' ||
+      !Number.isInteger(rawTtl) ||
+      rawTtl < MIN_EXTENSION_APPROVAL_TTL_MS ||
+      rawTtl > MAX_EXTENSION_APPROVAL_TTL_MS
+    ) {
+      throw new ConfigError(
+        'extensionLifecycle.approvals.ttlMs',
+        `must be an integer in [${MIN_EXTENSION_APPROVAL_TTL_MS}, ${MAX_EXTENSION_APPROVAL_TTL_MS}]`,
+      );
+    }
+    ttlMs = rawTtl;
+  }
+  return Object.freeze({ gate, actions, ttlMs });
 }
 
 /** Validate an approve or reject body; an absent body is an empty decision. */
@@ -384,37 +467,328 @@ export function createWebhookExtensionGate(options: WebhookExtensionGateOptions)
   });
 }
 
-/** In-process approval ledger with bounded size and immutable records. */
+/** Validate an optional bounded non-empty text field read from disk. */
+function validOptionalText(value: unknown, max: number): boolean {
+  return value === undefined || (typeof value === 'string' && value.length > 0 && value.length <= max);
+}
+
+/** Validate an optional non-negative integer timestamp read from disk. */
+function validOptionalInteger(value: unknown): boolean {
+  return value === undefined || (typeof value === 'number' && Number.isInteger(value) && value >= 0);
+}
+
+interface StoredApprovalFields {
+  readonly decidedAt: unknown;
+  readonly decidedBy: unknown;
+  readonly reason: unknown;
+  readonly executedAt: unknown;
+  readonly failureCode: unknown;
+  readonly expiredAt: unknown;
+}
+
+/** Reject optional fields that contradict the lifecycle state of a stored record. */
+function validApprovalStateShape(
+  state: ExtensionApprovalState,
+  fields: StoredApprovalFields,
+): boolean {
+  switch (state) {
+    case 'pending':
+      return (
+        fields.decidedAt === undefined &&
+        fields.decidedBy === undefined &&
+        fields.reason === undefined &&
+        fields.executedAt === undefined &&
+        fields.failureCode === undefined &&
+        fields.expiredAt === undefined
+      );
+    case 'approved':
+      return (
+        fields.decidedAt !== undefined &&
+        fields.failureCode === undefined &&
+        fields.expiredAt === undefined
+      );
+    case 'rejected':
+      return (
+        fields.decidedAt !== undefined &&
+        fields.executedAt === undefined &&
+        fields.failureCode === undefined &&
+        fields.expiredAt === undefined
+      );
+    case 'failed':
+      return (
+        fields.decidedAt !== undefined &&
+        fields.executedAt !== undefined &&
+        fields.failureCode !== undefined &&
+        fields.expiredAt === undefined
+      );
+    case 'expired':
+      return (
+        fields.expiredAt !== undefined &&
+        fields.decidedAt === undefined &&
+        fields.decidedBy === undefined &&
+        fields.reason === undefined &&
+        fields.executedAt === undefined &&
+        fields.failureCode === undefined
+      );
+  }
+}
+
+/** Parse one record read from a ledger file; any deviation answers `null`. */
+function parseStoredApprovalRecord(value: unknown): ExtensionApprovalRecord | null {
+  if (!isPlainObject(value)) return null;
+  for (const key of Object.keys(value)) {
+    if (!STORED_APPROVAL_KEYS.has(key)) return null;
+  }
+  const id = value['id'];
+  const slotId = value['slotId'];
+  const action = value['action'];
+  const version = value['version'];
+  const nodeId = value['nodeId'];
+  const details = value['details'];
+  const state = value['state'];
+  const requestedAt = value['requestedAt'];
+  if (typeof id !== 'string' || id.length === 0 || id.length > MAX_APPROVAL_ID_LENGTH) return null;
+  if (typeof slotId !== 'string' || !EXTENSION_SLOT_IDS.includes(slotId)) return null;
+  if (
+    typeof action !== 'string' ||
+    !(EXTENSION_LIFECYCLE_ACTIONS as readonly string[]).includes(action)
+  ) {
+    return null;
+  }
+  if (typeof version !== 'string' || !EXTENSION_VERSION_PATTERN.test(version)) return null;
+  if (typeof nodeId !== 'string' || nodeId.length === 0 || nodeId.length > MAX_NODE_ID_LENGTH) {
+    return null;
+  }
+  if (!isPlainObject(details)) return null;
+  if (typeof state !== 'string' || !APPROVAL_STATES.includes(state)) return null;
+  if (typeof requestedAt !== 'number' || !Number.isInteger(requestedAt) || requestedAt < 0) {
+    return null;
+  }
+  const requestReason = value['requestReason'];
+  const decidedAt = value['decidedAt'];
+  const decidedBy = value['decidedBy'];
+  const reason = value['reason'];
+  const executedAt = value['executedAt'];
+  const failureCode = value['failureCode'];
+  const expiredAt = value['expiredAt'];
+  if (!validOptionalText(requestReason, MAX_REASON_LENGTH)) return null;
+  if (!validOptionalText(decidedBy, MAX_DECIDER_LENGTH)) return null;
+  if (!validOptionalText(reason, MAX_REASON_LENGTH)) return null;
+  if (!validOptionalInteger(decidedAt)) return null;
+  if (!validOptionalInteger(executedAt)) return null;
+  if (!validOptionalInteger(expiredAt)) return null;
+  if (
+    failureCode !== undefined &&
+    (typeof failureCode !== 'string' || !isNovaErrorCode(failureCode))
+  ) {
+    return null;
+  }
+  const approvalState = state as ExtensionApprovalState;
+  if (
+    !validApprovalStateShape(approvalState, {
+      decidedAt,
+      decidedBy,
+      reason,
+      executedAt,
+      failureCode,
+      expiredAt,
+    })
+  ) {
+    return null;
+  }
+  return Object.freeze({
+    id,
+    slotId,
+    action: action as ExtensionLifecycleAction,
+    version,
+    nodeId,
+    details,
+    state: approvalState,
+    requestedAt,
+    ...(requestReason === undefined ? {} : { requestReason: requestReason as string }),
+    ...(decidedAt === undefined ? {} : { decidedAt: decidedAt as number }),
+    ...(decidedBy === undefined ? {} : { decidedBy: decidedBy as string }),
+    ...(reason === undefined ? {} : { reason: reason as string }),
+    ...(executedAt === undefined ? {} : { executedAt: executedAt as number }),
+    ...(failureCode === undefined ? {} : { failureCode: failureCode as NovaErrorCode }),
+    ...(expiredAt === undefined ? {} : { expiredAt: expiredAt as number }),
+  });
+}
+
+/**
+ * Atomically replaced JSON document holding the approval ledger.
+ *
+ * A missing file is an empty ledger; an unreadable file or one that does not
+ * match the schema fails with `E_EXTENSION_APPROVAL_STORE_FAILED` or
+ * `E_EXTENSION_APPROVAL_STORE_CORRUPT` instead of being silently discarded.
+ * Writes go through a sibling temporary file renamed into place with mode
+ * `0600`, and a failed write leaves the previous document intact.
+ */
+export class ExtensionApprovalStore {
+  readonly #file: string;
+
+  constructor(file: string) {
+    if (typeof file !== 'string' || file.length === 0) {
+      throw new ConfigError('extensionApprovals.file', 'must be a non-empty path');
+    }
+    this.#file = file;
+  }
+
+  /** Path of the ledger document this store owns. */
+  get file(): string {
+    return this.#file;
+  }
+
+  /** Read and validate every record, oldest first. */
+  read(): readonly ExtensionApprovalRecord[] {
+    let raw: string;
+    try {
+      raw = readFileSync(this.#file, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_STORE_FAILED',
+        `extension approval ledger ${this.#file} could not be read`,
+        { file: this.#file },
+      );
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw) as unknown;
+    } catch {
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_STORE_CORRUPT',
+        `extension approval ledger ${this.#file} is not valid JSON`,
+        { file: this.#file },
+      );
+    }
+    if (
+      !isPlainObject(parsed) ||
+      parsed['schema'] !== EXTENSION_APPROVAL_STORE_SCHEMA ||
+      !Array.isArray(parsed['records'])
+    ) {
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_STORE_CORRUPT',
+        `extension approval ledger ${this.#file} does not match schema ${EXTENSION_APPROVAL_STORE_SCHEMA}`,
+        { file: this.#file },
+      );
+    }
+    const records: ExtensionApprovalRecord[] = [];
+    const seen = new Set<string>();
+    for (const entry of parsed['records']) {
+      const record = parseStoredApprovalRecord(entry);
+      if (record === null || seen.has(record.id)) {
+        throw new NovaError(
+          'E_EXTENSION_APPROVAL_STORE_CORRUPT',
+          `extension approval ledger ${this.#file} holds an invalid record`,
+          { file: this.#file },
+        );
+      }
+      seen.add(record.id);
+      records.push(record);
+    }
+    return records;
+  }
+
+  /** Atomically replace the ledger document with `records`. */
+  write(records: readonly ExtensionApprovalRecord[]): void {
+    const temp = `${this.#file}.tmp`;
+    try {
+      mkdirSync(dirname(this.#file), { recursive: true, mode: 0o700 });
+      writeFileSync(
+        temp,
+        `${JSON.stringify({ schema: EXTENSION_APPROVAL_STORE_SCHEMA, records })}\n`,
+        { encoding: 'utf8', mode: 0o600 },
+      );
+      renameSync(temp, this.#file);
+    } catch {
+      try {
+        unlinkSync(temp);
+      } catch {
+        // The temporary file may never have been created; the write failed either way.
+      }
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_STORE_FAILED',
+        `extension approval ledger ${this.#file} could not be written`,
+        { file: this.#file },
+      );
+    }
+  }
+}
+
+/**
+ * Approval ledger with bounded size, pending TTL and optional durable file.
+ *
+ * Pending records older than `ttlMs` project as `expired` with a deterministic
+ * `expiredAt`; an expired record can no longer be decided and counts as
+ * evictable when the record cap is reached. When a `file` is configured every
+ * mutation is persisted before memory changes, so a failed write leaves the
+ * ledger exactly as it was.
+ */
 export class ExtensionApprovalLedger {
   readonly #records = new Map<string, ExtensionApprovalRecord>();
   readonly #maxRecords: number;
+  readonly #ttlMs: number;
+  readonly #store: ExtensionApprovalStore | null;
+  readonly #now: () => number;
 
-  constructor(maxRecords: number = MAX_EXTENSION_APPROVAL_RECORDS) {
+  constructor(options: ExtensionApprovalLedgerOptions = {}) {
+    const maxRecords = options.maxRecords ?? MAX_EXTENSION_APPROVAL_RECORDS;
+    if (!Number.isInteger(maxRecords) || maxRecords < 1) {
+      throw new ConfigError('extensionApprovals.maxRecords', 'must be a positive integer');
+    }
+    const ttlMs = options.ttlMs ?? DEFAULT_EXTENSION_APPROVAL_TTL_MS;
+    if (
+      !Number.isInteger(ttlMs) ||
+      ttlMs < MIN_EXTENSION_APPROVAL_TTL_MS ||
+      ttlMs > MAX_EXTENSION_APPROVAL_TTL_MS
+    ) {
+      throw new ConfigError(
+        'extensionApprovals.ttlMs',
+        `must be an integer in [${MIN_EXTENSION_APPROVAL_TTL_MS}, ${MAX_EXTENSION_APPROVAL_TTL_MS}]`,
+      );
+    }
     this.#maxRecords = maxRecords;
+    this.#ttlMs = ttlMs;
+    this.#now = options.now ?? Date.now;
+    this.#store = options.file === undefined ? null : new ExtensionApprovalStore(options.file);
+    if (this.#store !== null) {
+      const restored = this.#store.read();
+      for (const record of restored.slice(Math.max(0, restored.length - maxRecords))) {
+        this.#records.set(record.id, record);
+      }
+    }
   }
 
-  /** Every record in insertion order, oldest first. */
+  /** Every record in insertion order, oldest first, with expiry projected. */
   list(): readonly ExtensionApprovalRecord[] {
-    return Object.freeze([...this.#records.values()]);
+    return Object.freeze(this.#snapshot());
   }
 
   /** One record, or `null` when the id is unknown. */
   get(approvalId: string): ExtensionApprovalRecord | null {
-    return this.#records.get(approvalId) ?? null;
+    const record = this.#records.get(approvalId);
+    return record === undefined ? null : this.#project(record);
   }
 
-  /** Open a pending record; evicts the oldest decided one when the cap is reached. */
+  /** Open a pending record; evicts the oldest decided or expired one when full. */
   open(input: OpenExtensionApprovalInput): ExtensionApprovalRecord {
-    if (this.#records.size >= this.#maxRecords) {
-      const evictable = [...this.#records.values()].find((record) => record.state !== 'pending');
-      if (evictable === undefined) {
+    if (this.#records.has(input.id)) {
+      throw new NovaError('E_VALIDATION_FAILED', `extension approval ${input.id} already exists`, {
+        approvalId: input.id,
+      });
+    }
+    const current = this.#snapshot();
+    if (current.length >= this.#maxRecords) {
+      const evictable = current.findIndex((record) => record.state !== 'pending');
+      if (evictable === -1) {
         throw new NovaError(
           'E_EXTENSION_APPROVAL_LIMIT',
           'extension approval queue is full of pending requests',
           { maxRecords: this.#maxRecords },
         );
       }
-      this.#records.delete(evictable.id);
+      current.splice(evictable, 1);
     }
     const record: ExtensionApprovalRecord = Object.freeze({
       id: input.id,
@@ -427,49 +801,51 @@ export class ExtensionApprovalLedger {
       requestedAt: input.requestedAt,
       ...(input.requestReason === undefined ? {} : { requestReason: input.requestReason }),
     });
-    this.#records.set(record.id, record);
+    current.push(record);
+    this.#write(current);
     return record;
   }
 
-  /** Move one pending record to approved or rejected. */
+  /** Move one pending record to approved or rejected; expired records refuse. */
   decide(approvalId: string, input: DecideExtensionApprovalInput): ExtensionApprovalRecord {
-    const current = this.#require(approvalId);
-    if (current.state !== 'pending') {
+    const projected = this.#project(this.#require(approvalId));
+    if (projected.state !== 'pending') {
       throw new NovaError(
         'E_EXTENSION_APPROVAL_STATE',
-        `extension approval ${approvalId} is already ${current.state}`,
-        { approvalId, state: current.state },
+        `extension approval ${approvalId} is already ${projected.state}`,
+        { approvalId, state: projected.state },
       );
     }
     const next: ExtensionApprovalRecord = Object.freeze({
-      ...current,
+      ...projected,
       state: input.state,
       decidedAt: input.decidedAt,
       ...(input.decidedBy === undefined ? {} : { decidedBy: input.decidedBy }),
       ...(input.reason === undefined ? {} : { reason: input.reason }),
     });
-    this.#records.set(approvalId, next);
+    this.#write(this.#replace(this.#snapshot(), next));
     return next;
   }
 
   /** Stamp a successful execution on an approved record. */
   complete(approvalId: string, executedAt: number): ExtensionApprovalRecord {
-    const current = this.#require(approvalId);
-    const next: ExtensionApprovalRecord = Object.freeze({ ...current, executedAt });
-    this.#records.set(approvalId, next);
+    const next: ExtensionApprovalRecord = Object.freeze({
+      ...this.#requireApproved(approvalId),
+      executedAt,
+    });
+    this.#write(this.#replace(this.#snapshot(), next));
     return next;
   }
 
   /** Mark an approved record whose execution failed. */
   fail(approvalId: string, executedAt: number, failureCode: NovaErrorCode): ExtensionApprovalRecord {
-    const current = this.#require(approvalId);
     const next: ExtensionApprovalRecord = Object.freeze({
-      ...current,
-      state: 'failed',
+      ...this.#requireApproved(approvalId),
+      state: 'failed' as const,
       executedAt,
       failureCode,
     });
-    this.#records.set(approvalId, next);
+    this.#write(this.#replace(this.#snapshot(), next));
     return next;
   }
 
@@ -481,5 +857,41 @@ export class ExtensionApprovalLedger {
       });
     }
     return record;
+  }
+
+  #requireApproved(approvalId: string): ExtensionApprovalRecord {
+    const record = this.#project(this.#require(approvalId));
+    if (record.state !== 'approved') {
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_STATE',
+        `extension approval ${approvalId} is ${record.state}, not approved`,
+        { approvalId, state: record.state },
+      );
+    }
+    return record;
+  }
+
+  #project(record: ExtensionApprovalRecord): ExtensionApprovalRecord {
+    if (record.state !== 'pending') return record;
+    const expiresAt = record.requestedAt + this.#ttlMs;
+    if (this.#now() < expiresAt) return record;
+    return Object.freeze({ ...record, state: 'expired' as const, expiredAt: expiresAt });
+  }
+
+  #snapshot(): ExtensionApprovalRecord[] {
+    return [...this.#records.values()].map((record) => this.#project(record));
+  }
+
+  #replace(
+    records: readonly ExtensionApprovalRecord[],
+    next: ExtensionApprovalRecord,
+  ): ExtensionApprovalRecord[] {
+    return records.map((record) => (record.id === next.id ? next : record));
+  }
+
+  #write(records: readonly ExtensionApprovalRecord[]): void {
+    if (this.#store !== null) this.#store.write(records);
+    this.#records.clear();
+    for (const record of records) this.#records.set(record.id, record);
   }
 }

@@ -48,6 +48,16 @@ const CATALOG: Readonly<Record<string, ErrorSpec>> = {
     title: 'Extension approval is not pending',
     retryable: false,
   },
+  E_EXTENSION_APPROVAL_STORE_CORRUPT: {
+    status: 500,
+    title: 'Persisted extension approval ledger is invalid',
+    retryable: false,
+  },
+  E_EXTENSION_APPROVAL_STORE_FAILED: {
+    status: 500,
+    title: 'Persisted extension approval ledger could not be read or written',
+    retryable: true,
+  },
   E_EXTENSION_LIFECYCLE_UNAVAILABLE: {
     status: 503,
     title: 'Extension lifecycle control is not configured on this node',
