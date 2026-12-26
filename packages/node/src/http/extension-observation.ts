@@ -13,6 +13,7 @@
  */
 import type {
   WorkbenchExtensionApprovalObservation,
+  WorkbenchExtensionAuditObservation,
   WorkbenchExtensionEventObservation,
   WorkbenchExtensionLeaseObservation,
   WorkbenchExtensionObservation,
@@ -33,6 +34,14 @@ import {
   type ExtensionReleaseStatus,
   type ExtensionUpgradeSurface,
 } from './extension-upgrades.ts';
+import type { ExtensionUpgradeAuditEntry } from './upgrade-audit.ts';
+
+/**
+ * Most upgrade audit entries the observation reads per slot. The audit log
+ * itself is durable and unbounded by slot; the observation keeps a bounded
+ * recent window so every stream poll stays cheap.
+ */
+export const EXTENSION_OBSERVATION_AUDIT_LIMIT = 20;
 
 /** The node extension surfaces an observation reads from. */
 export interface ExtensionObservationInputs {
@@ -145,6 +154,22 @@ function projectReleases(view: ExtensionReleaseStatus | null): WorkbenchExtensio
   };
 }
 
+function projectAudit(entry: ExtensionUpgradeAuditEntry): WorkbenchExtensionAuditObservation {
+  return {
+    seq: entry.seq,
+    slotId: entry.slotId,
+    action: entry.action,
+    timestamp: entry.timestamp,
+    ok: entry.ok,
+    errorCode: entry.error?.code ?? null,
+    events: entry.events.map((event) => ({
+      type: event.type,
+      timestamp: event.timestamp,
+      version: event.version ?? null,
+    })),
+  };
+}
+
 /**
  * Build the Workbench observation from whichever extension surfaces this node
  * configured. Returns `null` when neither surface exists so the Workbench
@@ -174,6 +199,19 @@ export function observeExtensionLifecycle(
   }
   const leases =
     upgrades === null ? [] : EXTENSION_SLOT_IDS.map((slotId) => projectLease(upgrades.lease(slotId)));
+  const audits: WorkbenchExtensionAuditObservation[] = [];
+  if (upgrades !== null) {
+    for (const slotId of EXTENSION_SLOT_IDS) {
+      const page = upgrades.audit(slotId, EXTENSION_OBSERVATION_AUDIT_LIMIT);
+      audits.push(...page.entries.map(projectAudit));
+    }
+    audits.sort(
+      (left, right) =>
+        left.timestamp - right.timestamp ||
+        left.slotId.localeCompare(right.slotId) ||
+        left.seq - right.seq,
+    );
+  }
   return {
     nodeId,
     slots,
@@ -182,5 +220,6 @@ export function observeExtensionLifecycle(
     approvals,
     leases,
     releases: upgrades === null ? null : projectReleases(upgrades.releases()),
+    audits,
   };
 }

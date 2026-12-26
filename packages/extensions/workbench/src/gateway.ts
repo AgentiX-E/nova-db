@@ -34,6 +34,7 @@ import {
   isWorkbenchExtensionApprovalState,
   parseWorkbenchExtensionApprovalDecision,
   sliceExtensionApprovals,
+  sliceExtensionAudits,
   sliceExtensionEvents,
   type WorkbenchExtensionApprovalControl,
   type WorkbenchExtensionObservation,
@@ -292,6 +293,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             approvals: detail.approvals.slice(-limit),
             lease: detail.lease,
             rollout: detail.rollout,
+            audits: detail.audits.slice(-limit),
           },
           applied: lsn(),
         };
@@ -327,6 +329,24 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           results: {
             available: observation !== null,
             events: sliceExtensionEvents(observation, limit),
+          },
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/extensions/audits', (_params, ctx) => {
+        checkQueryKeys(ctx.url, new Set(['limit', 'slotId']));
+        const limit = extensionLimit(ctx.url);
+        const slotId = ctx.url.searchParams.get('slotId');
+        if (slotId === '') {
+          throw new NovaError('E_VIEW_BAD_INPUT', 'slotId must be a non-empty string');
+        }
+        const observation = readExtensionObservation();
+        return {
+          status: 200,
+          results: {
+            available: observation !== null,
+            audits: sliceExtensionAudits(observation, limit, slotId ?? undefined),
           },
           applied: lsn(),
         };

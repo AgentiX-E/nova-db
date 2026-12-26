@@ -2583,10 +2583,11 @@ collections instead of failing.
 
 | Route | Behavior |
 |---|---|
-| `GET /workbench/extensions` | Closed query key `limit` in `[1, 200]` (default 50). Returns `{available, summary, slots, rollouts, events, approvals, leases, releases}`: `summary` carries `available`, `nodeId`, `slots` (`total`, `busy`, `stateCounts`), `approvals`, `pendingApprovals`, `expiredApprovals`, `rollouts`, `readyRollouts`, `events`, `leases` and `releaseRunning`; `slots` lists all seven closed slot ids with `{slotId, state, version, activeVersion, standbyVersion, installedVersions, busy, resources}` (untouched slots are `absent`); `events` and `approvals` are the newest `limit` records oldest first (each approval also carries `requestedBy`, `requiredApprovals` and `signatures`); `leases` lists the seven upgrade leases; `releases` is the release-watcher state or `null` |
-| `GET /workbench/extensions/slots/{slotId}` | Closed query key `limit`. Returns `{available, slot, events, approvals, lease, rollout}` for one slot, narrowing events and approvals to that slot and reporting its last recorded rollout; an unknown slot id answers `404 E_NOT_FOUND` with `context.slotId` |
+| `GET /workbench/extensions` | Closed query key `limit` in `[1, 200]` (default 50). Returns `{available, summary, slots, rollouts, events, approvals, leases, releases, audits}`: `summary` carries `available`, `nodeId`, `slots` (`total`, `busy`, `stateCounts`), `approvals`, `pendingApprovals`, `expiredApprovals`, `rollouts`, `readyRollouts`, `events`, `leases`, `releaseRunning`, `audits` and `failedAudits`; `slots` lists all seven closed slot ids with `{slotId, state, version, activeVersion, standbyVersion, installedVersions, busy, resources}` (untouched slots are `absent`); `events` and `approvals` are the newest `limit` records oldest first (each approval also carries `requestedBy`, `requiredApprovals` and `signatures`); `leases` lists the seven upgrade leases; `releases` is the release-watcher state or `null` |
+| `GET /workbench/extensions/slots/{slotId}` | Closed query key `limit`. Returns `{available, slot, events, approvals, lease, rollout, audits}` for one slot, narrowing events, approvals and audits to that slot and reporting its last recorded rollout; an unknown slot id answers `404 E_NOT_FOUND` with `context.slotId` |
 | `GET /workbench/extensions/approvals` | Closed query keys `state` (`pending`, `approved`, `rejected`, `failed`, `expired`) and `limit`. Returns `{available, approvals}` newest `limit` matching records oldest first; an unknown `state` answers `422 E_VIEW_BAD_INPUT` |
 | `GET /workbench/extensions/events` | Closed query key `limit`. Returns `{available, events}` newest `limit` lifecycle events oldest first |
+| `GET /workbench/extensions/audits` | Closed query keys `limit` `[1, 200]` (default 50) and optional non-empty `slotId`. Returns `{available, audits}` newest `limit` upgrade audit entries oldest first, optionally narrowed to one slot; an empty `slotId` answers `422 E_VIEW_BAD_INPUT` |
 
 Unknown query keys on any of these routes answer `400 E_VALIDATION_FAILED`; a
 non-integer or out-of-range `limit` answers `422 E_VIEW_BAD_INPUT`. The reference page
@@ -2622,6 +2623,23 @@ on a server (D-N6bm), pending approvals expire after `ttlMs` and are no longer
 decidable, the request principal decides through the same governance policy as the
 control routes (D-N6bn), and the stream still polls the in-process observation source
 without a push bus or `Last-Event-ID` resume.
+
+Workbench extension upgrade audit, release watcher and rollout progress views (D-N6bq)
+make the durable upgrade history and release status visible in the same panel.
+`GET /workbench/extensions/audits` accepts a closed `{limit, slotId}` query set
+(`limit` defaults to 50 and stays in `[1, 200]`; an empty `slotId` answers
+`422 E_VIEW_BAD_INPUT`; an unknown slot answers an empty list), and
+`GET /workbench/extensions/slots/{slotId}` now also returns that slot's audit
+entries. Each audit entry carries `seq`, `slotId`, `action`, `timestamp`, `ok`,
+`errorCode` and the recorded event list (`type`, `timestamp`, `version`), and
+the observation summary adds `audits` and `failedAudits`; the observation keeps
+at most 20 entries per slot. The reference page adds a Rollout progress list
+with confirmed, failed and missing segments and counts, an Upgrade audit table
+(`Seq`, `Slot`, `Action`, `Time`, `Result`, `Events`) with a working slot
+filter, and a Release watcher summary plus event list with explicit empty
+states (`No rollout progress.`, `No upgrade audit entries.`, `No release manifest
+configured.`, `No release events.`). Because `audits` is a top-level overview
+field, `delta=true` streams carry it like any other field.
 
 Workbench extension observation stream resume and field deltas (D-N6bp) extend the
 same route and panel. Event ids are content-addressed SHA-256 digests of the canonical

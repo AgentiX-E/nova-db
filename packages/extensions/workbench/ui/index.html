@@ -121,6 +121,40 @@
             <tbody id="extensions-leases-body"></tbody>
           </table>
         </div>
+        <h3 id="extensions-progress-heading">Rollout progress</h3>
+        <ul id="extensions-progress" class="rollout-progress" aria-labelledby="extensions-progress-heading"></ul>
+        <h3 id="extensions-audits-heading">Upgrade audit</h3>
+        <div class="field extensions-audit-filter">
+          <label for="extensions-audit-slot">Audit slot</label>
+          <select id="extensions-audit-slot" name="audit-slot">
+            <option value="">All slots</option>
+            <option value="workbench">workbench</option>
+            <option value="ai">ai</option>
+            <option value="monitor">monitor</option>
+            <option value="aws">aws</option>
+            <option value="gcp">gcp</option>
+            <option value="mqs">mqs</option>
+            <option value="virtualization">virtualization</option>
+          </select>
+        </div>
+        <div class="table-wrap" role="region" aria-label="Upgrade audit" tabindex="0">
+          <table id="extensions-audits" aria-labelledby="extensions-audits-heading">
+            <thead>
+              <tr>
+                <th scope="col">Seq</th>
+                <th scope="col">Slot</th>
+                <th scope="col">Action</th>
+                <th scope="col">Time</th>
+                <th scope="col">Result</th>
+                <th scope="col">Events</th>
+              </tr>
+            </thead>
+            <tbody id="extensions-audits-body"></tbody>
+          </table>
+        </div>
+        <h3 id="extensions-release-heading">Release watcher</h3>
+        <p id="extensions-release" class="extensions-release">No release manifest configured.</p>
+        <ol id="extensions-release-events" class="extensions-timeline" aria-labelledby="extensions-release-heading"></ol>
         <h3 id="extensions-events-heading">Recent events</h3>
         <ol id="extensions-events" class="extensions-timeline" aria-labelledby="extensions-events-heading"></ol>
         <h3 id="extensions-approvals-heading">Pending approvals</h3>

@@ -358,6 +358,38 @@ test('workbench extension panel renders observed slots and pending approvals acc
       '-',
       '1.0.0',
     ]);
+    assert.equal(await page.locator('#extensions-progress li').count(), 1);
+    assert.equal(await page.locator('#extensions-progress li').textContent(), 'No rollout progress.');
+    assert.deepEqual(await page.locator('#extensions-audits thead th').allTextContents(), [
+      'Seq',
+      'Slot',
+      'Action',
+      'Time',
+      'Result',
+      'Events',
+    ]);
+    assert.equal(await page.locator('#extensions-audits tbody tr').count(), 1);
+    const firstAudit = await page.locator('#extensions-audits tbody tr').first().locator('td').allTextContents();
+    assert.equal(firstAudit[0], '1');
+    assert.equal(firstAudit[1], 'ai');
+    assert.equal(firstAudit[2], 'upgrade');
+    assert.match(firstAudit[3] ?? '', /^\d{4}-\d{2}-\d{2}T/);
+    assert.equal(firstAudit[4], 'ok');
+    assert.ok((firstAudit[5] ?? '').includes('version_loaded 2.0.0'), firstAudit.join(' | '));
+    await page.selectOption('#extensions-audit-slot', 'monitor');
+    assert.equal(await page.locator('#extensions-audits tbody tr').count(), 1);
+    assert.equal(
+      await page.locator('#extensions-audits tbody tr td').textContent(),
+      'No upgrade audit entries.',
+    );
+    await page.selectOption('#extensions-audit-slot', 'ai');
+    assert.equal(await page.locator('#extensions-audits tbody tr').count(), 1);
+    assert.equal(await page.locator('#extensions-audits tbody tr').first().locator('td').nth(1).textContent(), 'ai');
+    await page.selectOption('#extensions-audit-slot', '');
+    assert.equal(await page.locator('#extensions-audits tbody tr').count(), 1);
+    assert.equal(await page.locator('#extensions-release').textContent(), 'No release manifest configured.');
+    assert.equal(await page.locator('#extensions-release-events li').count(), 1);
+    assert.equal(await page.locator('#extensions-release-events li').textContent(), 'No release events.');
     const eventItems = await page.locator('#extensions-events li').allTextContents();
     assert.ok(eventItems.length >= 3, eventItems.join('\n'));
     assert.equal(
@@ -368,6 +400,7 @@ test('workbench extension panel renders observed slots and pending approvals acc
     const summaryText = await page.locator('#extensions-summary').textContent();
     assert.ok(summaryText?.includes('Slots 7 (busy 0)'), summaryText ?? 'missing summary');
     assert.ok(summaryText?.includes('pending approvals 1 of 1'), summaryText ?? 'missing summary');
+    assert.ok(summaryText?.includes('audits 1 (failed 0)'), summaryText ?? 'missing summary');
     assert.equal(await page.locator('#extensions-approvals li').count(), 1);
     assert.equal(
       await page.locator('#extensions-approvals li .approval-label').textContent(),
@@ -552,6 +585,33 @@ test('workbench extension panel renders observed slots and pending approvals acc
     assert.ok(
       ((await page.locator('#extensions-summary').textContent()) ?? '').includes('rollouts 1'),
     );
+    assert.equal(await page.locator('#extensions-progress li').count(), 1);
+    assert.equal(
+      await page.locator('#extensions-progress .rollout-progress-label').textContent(),
+      'ai 2.0.0 promoted',
+    );
+    assert.equal(
+      await page.locator('#extensions-progress .rollout-progress-detail').textContent(),
+      'confirmed 1, failed 0, missing 0',
+    );
+    assert.equal(
+      await page.locator('#extensions-progress li .rollout-progress-bar .rollout-segment').count(),
+      1,
+    );
+    assert.equal(
+      await page
+        .locator('#extensions-progress li .rollout-progress-bar .rollout-segment')
+        .first()
+        .getAttribute('class'),
+      'rollout-segment rollout-confirmed',
+    );
+    assert.equal(
+      await page
+        .locator('#extensions-progress li .rollout-progress-bar .rollout-segment')
+        .first()
+        .evaluate((element) => (element as unknown as { style: { width: string } }).style.width),
+      '100%',
+    );
 
     await page.selectOption('#extensions-action-name', 'load');
     await page.fill('#extensions-action-version', '');
@@ -618,9 +678,20 @@ test('workbench extension panel reports an unconfigured observation without page
     );
     assert.equal(await page.locator('#extensions-events li').count(), 1);
     assert.equal(await page.locator('#extensions-events li').textContent(), 'No recent events.');
+    assert.equal(await page.locator('#extensions-progress li').count(), 1);
+    assert.equal(await page.locator('#extensions-progress li').textContent(), 'No rollout progress.');
+    assert.equal(await page.locator('#extensions-audits tbody tr').count(), 1);
+    assert.equal(
+      await page.locator('#extensions-audits tbody tr td').textContent(),
+      'No upgrade audit entries.',
+    );
+    assert.equal(await page.locator('#extensions-release').textContent(), 'No release manifest configured.');
+    assert.equal(await page.locator('#extensions-release-events li').count(), 1);
+    assert.equal(await page.locator('#extensions-release-events li').textContent(), 'No release events.');
     assert.equal(await page.locator('#extensions-approvals li').count(), 1);
     assert.equal(await page.locator('#extensions-approvals li').textContent(), 'No pending approvals.');
     assert.ok((await page.locator('#extensions-summary').textContent())?.includes('Slots 0'));
+    assert.ok((await page.locator('#extensions-summary').textContent())?.includes('audits 0 (failed 0)'));
     assert.deepEqual(pageErrors, []);
     assert.deepEqual(await runAxe(page), []);
 

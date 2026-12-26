@@ -243,8 +243,11 @@ test('workbench extension observation reports unavailable without an extension s
     assert.deepEqual(results['approvals'], []);
     assert.deepEqual(results['leases'], []);
     assert.equal(results['releases'], null);
+    assert.deepEqual(results['audits'], []);
     const summary = results['summary'] as Record<string, unknown>;
     assert.equal(summary['available'], false);
+    assert.equal(summary['audits'], 0);
+    assert.equal(summary['failedAudits'], 0);
     assert.equal(summary['nodeId'], null);
     assert.deepEqual(summary['slots'], { total: 0, busy: 0, stateCounts: {} });
 
@@ -254,6 +257,9 @@ test('workbench extension observation reports unavailable without an extension s
     const approvals = resultsOf(await call(ts.base, 'GET', '/workbench/extensions/approvals?state=pending'));
     assert.equal(approvals['available'], false);
     assert.deepEqual(approvals['approvals'], []);
+    const audits = resultsOf(await call(ts.base, 'GET', '/workbench/extensions/audits?slotId=ai'));
+    assert.equal(audits['available'], false);
+    assert.deepEqual(audits['audits'], []);
 
     assertProblem(
       await call(ts.base, 'GET', '/workbench/extensions/slots/ai'),
@@ -320,6 +326,7 @@ test('workbench extension observation follows real lifecycle actions, upgrade le
     );
     assert.deepEqual(slotDetail['lease'], { slotId: 'ai', active: null, retiring: null, revoked: [] });
     assert.equal(slotDetail['rollout'], null);
+    assert.deepEqual(slotDetail['audits'], []);
 
     await call(ts.base, 'POST', '/control/extensions/lifecycle/ai/load', { version: '1.0.0' });
     await call(ts.base, 'POST', '/control/extensions/lifecycle/ai/start', { version: '1.0.0' });
@@ -359,6 +366,45 @@ test('workbench extension observation follows real lifecycle actions, upgrade le
       retiring: null,
       revoked: ['1.0.0'],
     });
+    const upgradeAudits = recordsOf(afterUpgrade['audits']);
+    assert.equal(upgradeAudits.length, 1);
+    assert.equal(upgradeAudits[0]?.['slotId'], 'ai');
+    assert.equal(upgradeAudits[0]?.['action'], 'upgrade');
+    assert.equal(upgradeAudits[0]?.['ok'], true);
+    assert.equal(upgradeAudits[0]?.['errorCode'], null);
+    assert.equal(typeof upgradeAudits[0]?.['seq'], 'number');
+    assert.equal(Array.isArray(upgradeAudits[0]?.['events']), true);
+    assert.equal((upgradeAudits[0]?.['events'] as unknown[]).length > 0, true);
+    assert.equal((afterUpgrade['summary'] as Record<string, unknown>)['audits'], 1);
+    assert.equal((afterUpgrade['summary'] as Record<string, unknown>)['failedAudits'], 0);
+    assert.deepEqual(upgradeDetail['audits'], upgradeAudits);
+
+    const aiAudits = resultsOf(
+      await call(ts.base, 'GET', '/workbench/extensions/audits?slotId=ai&limit=1'),
+    );
+    assert.equal(aiAudits['available'], true);
+    assert.equal(recordsOf(aiAudits['audits']).length, 1);
+    assert.equal(recordsOf(aiAudits['audits'])[0]?.['action'], 'upgrade');
+    const otherAudits = resultsOf(
+      await call(ts.base, 'GET', '/workbench/extensions/audits?slotId=workbench'),
+    );
+    assert.equal(otherAudits['available'], true);
+    assert.deepEqual(otherAudits['audits'], []);
+    assertProblem(
+      await call(ts.base, 'GET', '/workbench/extensions/audits?limit=0'),
+      422,
+      'E_VIEW_BAD_INPUT',
+    );
+    assertProblem(
+      await call(ts.base, 'GET', '/workbench/extensions/audits?slotId='),
+      422,
+      'E_VIEW_BAD_INPUT',
+    );
+    assertProblem(
+      await call(ts.base, 'GET', '/workbench/extensions/audits?extra=1'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
 
     const limited = await overview(ts.base, '?limit=2');
     assert.equal(recordsOf(limited['events']).length, 2);

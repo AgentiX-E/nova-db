@@ -1930,6 +1930,31 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Workbench extension upgrade audit, release watcher and rollout progress views (D-N6bq).
+`packages/extensions/workbench/src/observability.ts` adds the
+`WorkbenchExtensionAuditObservation` shape (`seq`, `slotId`, `action`,
+`timestamp`, `ok`, `errorCode`, `events`) and the
+`WorkbenchExtensionAuditEventObservation` shape (`type`, `timestamp`,
+`version`), extends the observation and overview with `audits`, appends
+`audits` to the frozen nine-field `EXTENSION_OBSERVATION_FIELDS` closed set,
+adds `audits` and `failedAudits` to the observation summary, adds
+`sliceExtensionAudits(observation, limit, slotId?)` and includes the slot's
+audit entries in `extensionSlotDetail`. `GET /workbench/extensions/audits`
+accepts only `limit` in `[1, 200]` and an optional non-empty `slotId` (an empty
+value answers `422 E_VIEW_BAD_INPUT`), and `GET /workbench/extensions/slots/:slotId`
+now also returns `audits`. `packages/node/src/http/extension-observation.ts`
+reads the newest `EXTENSION_OBSERVATION_AUDIT_LIMIT` (20) entries per closed
+slot from `ExtensionUpgradeSurface.audit` and sorts them by timestamp, slot id
+and sequence, so the durable audit trail written by upgrade, rollback and
+retire operations is visible through the same observation and delta stream.
+The reference page adds Rollout progress bars (confirmed, failed and missing
+segments with counts), an Upgrade audit table (`Seq`, `Slot`, `Action`, `Time`,
+`Result`, `Events`) with a slot filter, and a Release watcher summary with its
+event list; each section has an explicit empty state. `npm run verify` exits 0
+with 1273 tests, 156/156 files at or above 95 percent in every dimension (128
+at 100 percent), lint clean across 358 modules and layout gate 11 packages with
+zero deviations; `npm run verify:sparql` readback is unchanged.
+
 Workbench extension observation stream resume and field deltas (D-N6bp).
 `packages/extensions/workbench/src/observability.ts` adds the frozen
 `EXTENSION_OBSERVATION_FIELDS` closed set (`available`, `summary`, `slots`,

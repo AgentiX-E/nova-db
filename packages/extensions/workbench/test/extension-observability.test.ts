@@ -32,6 +32,7 @@ import {
   isWorkbenchExtensionApprovalState,
   parseWorkbenchExtensionApprovalDecision,
   sliceExtensionApprovals,
+  sliceExtensionAudits,
   sliceExtensionEvents,
   summarizeExtensionObservation,
   type WorkbenchExtensionApprovalControl,
@@ -220,6 +221,38 @@ function sampleObservation(): WorkbenchExtensionObservation {
       running: true,
       events: [{ type: 'applied', timestamp: 20, slotId: 'ai', version: '2.0.0' }],
     },
+    audits: [
+      {
+        seq: 1,
+        slotId: 'ai',
+        action: 'upgrade',
+        timestamp: 30,
+        ok: true,
+        errorCode: null,
+        events: [
+          { type: 'upgrade_started', timestamp: 28, version: '2.0.0' },
+          { type: 'version_loaded', timestamp: 29, version: '2.0.0' },
+        ],
+      },
+      {
+        seq: 2,
+        slotId: 'monitor',
+        action: 'rollback',
+        timestamp: 31,
+        ok: false,
+        errorCode: 'E_EXTENSION_UPGRADE_FAILED',
+        events: [],
+      },
+      {
+        seq: 3,
+        slotId: 'ai',
+        action: 'retire',
+        timestamp: 32,
+        ok: true,
+        errorCode: null,
+        events: [{ type: 'version_retired', timestamp: 32, version: '1.5.0' }],
+      },
+    ],
   };
 }
 
@@ -256,6 +289,8 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
     events: 0,
     leases: 0,
     releaseRunning: null,
+    audits: 0,
+    failedAudits: 0,
   });
   const summary = summarizeExtensionObservation(sampleObservation());
   assert.deepEqual(summary, {
@@ -270,6 +305,8 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
     events: 3,
     leases: 1,
     releaseRunning: true,
+    audits: 3,
+    failedAudits: 1,
   });
   const withoutRelease = sampleObservation();
   const quiet: WorkbenchExtensionObservation = { ...withoutRelease, releases: null };
@@ -289,6 +326,12 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
   assert.equal(idleSummary.expiredApprovals, 0);
   assert.equal(idleSummary.readyRollouts, 0);
   assert.equal(idleSummary.releaseRunning, false);
+  assert.equal(idleSummary.audits, 3);
+  assert.equal(idleSummary.failedAudits, 1);
+  const noAudits: WorkbenchExtensionObservation = { ...withoutRelease, audits: [] };
+  const noAuditSummary = summarizeExtensionObservation(noAudits);
+  assert.equal(noAuditSummary.audits, 0);
+  assert.equal(noAuditSummary.failedAudits, 0);
 });
 
 test('extension observation slices events and approvals from the tail', () => {
@@ -328,6 +371,28 @@ test('extension observation slices events and approvals from the tail', () => {
   );
 });
 
+test('extension observation slices upgrade audits by limit and slot', () => {
+  const observation = sampleObservation();
+  assert.deepEqual(sliceExtensionAudits(null, 10), []);
+  assert.deepEqual(
+    sliceExtensionAudits(observation, 2).map((audit) => audit.seq),
+    [2, 3],
+  );
+  assert.deepEqual(
+    sliceExtensionAudits(observation, 10, 'ai').map((audit) => audit.seq),
+    [1, 3],
+  );
+  assert.deepEqual(
+    sliceExtensionAudits(observation, 1, 'ai').map((audit) => audit.seq),
+    [3],
+  );
+  assert.deepEqual(sliceExtensionAudits(observation, 10, 'workbench'), []);
+  const failed = sliceExtensionAudits(observation, 10, 'monitor')[0];
+  assert.equal(failed?.ok, false);
+  assert.equal(failed?.errorCode, 'E_EXTENSION_UPGRADE_FAILED');
+  assert.deepEqual(failed?.events, []);
+});
+
 test('extension slot detail narrows events, approvals, lease and last recorded rollout', () => {
   const observation = sampleObservation();
   assert.deepEqual(extensionSlotDetail(null, 'ai'), {
@@ -336,6 +401,7 @@ test('extension slot detail narrows events, approvals, lease and last recorded r
     approvals: [],
     lease: null,
     rollout: null,
+    audits: [],
   });
   assert.deepEqual(extensionSlotDetail(observation, 'unknown'), {
     slot: null,
@@ -343,6 +409,7 @@ test('extension slot detail narrows events, approvals, lease and last recorded r
     approvals: [],
     lease: null,
     rollout: null,
+    audits: [],
   });
   const ai = extensionSlotDetail(observation, 'ai');
   assert.equal(ai.slot?.slotId, 'ai');
@@ -358,6 +425,10 @@ test('extension slot detail narrows events, approvals, lease and last recorded r
   assert.equal(ai.lease?.active, '2.0.0');
   assert.equal(ai.rollout?.version, '1.5.0');
   assert.equal(ai.rollout?.ready, false);
+  assert.deepEqual(
+    ai.audits.map((audit) => audit.seq),
+    [1, 3],
+  );
   const monitor = extensionSlotDetail(observation, 'monitor');
   assert.equal(monitor.slot?.busy, true);
   assert.equal(monitor.lease, null);
@@ -369,6 +440,10 @@ test('extension slot detail narrows events, approvals, lease and last recorded r
   assert.deepEqual(
     monitor.approvals.map((approval) => approval.id),
     ['appr-3', 'appr-4'],
+  );
+  assert.deepEqual(
+    monitor.audits.map((audit) => audit.seq),
+    [2],
   );
 });
 
@@ -465,6 +540,7 @@ test('Workbench extension observation routes reject unknown query keys and out-o
     const detail = findRoute(captured.routes, 'GET', '/workbench/extensions/slots/:slotId');
     const approvals = findRoute(captured.routes, 'GET', '/workbench/extensions/approvals');
     const events = findRoute(captured.routes, 'GET', '/workbench/extensions/events');
+    const audits = findRoute(captured.routes, 'GET', '/workbench/extensions/audits');
     expectViewError(
       () => overview.handler({}, context('/workbench/extensions?limit=0')),
       'E_VIEW_BAD_INPUT',
@@ -508,6 +584,19 @@ test('Workbench extension observation routes reject unknown query keys and out-o
       () => events.handler({}, context('/workbench/extensions/events?follow=true')),
       'E_VALIDATION_FAILED',
     );
+    expectViewError(
+      () => audits.handler({}, context('/workbench/extensions/audits?limit=0')),
+      'E_VIEW_BAD_INPUT',
+    );
+    expectViewError(
+      () => audits.handler({}, context('/workbench/extensions/audits?slotId=')),
+      'E_VIEW_BAD_INPUT',
+      'slotId must be a non-empty string',
+    );
+    expectViewError(
+      () => audits.handler({}, context('/workbench/extensions/audits?slotId=ai&extra=1')),
+      'E_VALIDATION_FAILED',
+    );
   } finally {
     captured.cleanup();
   }
@@ -529,6 +618,7 @@ test('Workbench extension observation routes answer an unconfigured host with av
     assert.deepEqual(overview['approvals'], []);
     assert.deepEqual(overview['leases'], []);
     assert.equal(overview['releases'], null);
+    assert.deepEqual(overview['audits'], []);
     assert.deepEqual(overview['summary'], summarizeExtensionObservation(null));
     expectViewError(
       () =>
@@ -555,6 +645,14 @@ test('Workbench extension observation routes answer an unconfigured host with av
     );
     assert.equal(events['available'], false);
     assert.deepEqual(events['events'], []);
+    const audits = resultsOf(
+      findRoute(captured.routes, 'GET', '/workbench/extensions/audits').handler(
+        {},
+        context('/workbench/extensions/audits?slotId=ai'),
+      ),
+    );
+    assert.equal(audits['available'], false);
+    assert.deepEqual(audits['audits'], []);
   } finally {
     captured.cleanup();
   }
@@ -590,6 +688,10 @@ test('Workbench extension observation routes serve overview, slot detail, approv
       running: true,
       events: [{ type: 'applied', timestamp: 20, slotId: 'ai', version: '2.0.0' }],
     });
+    assert.deepEqual(
+      (overview['audits'] as { seq: number }[]).map((audit) => audit.seq),
+      [2, 3],
+    );
 
     const detailReply = replyOf(
       findRoute(captured.routes, 'GET', '/workbench/extensions/slots/:slotId').handler(
@@ -611,6 +713,10 @@ test('Workbench extension observation routes serve overview, slot detail, approv
     );
     assert.equal((detail['lease'] as Record<string, unknown>)['active'], '2.0.0');
     assert.equal((detail['rollout'] as Record<string, unknown>)['version'], '1.5.0');
+    assert.deepEqual(
+      (detail['audits'] as { seq: number }[]).map((audit) => audit.seq),
+      [3],
+    );
     expectViewError(
       () =>
         findRoute(captured.routes, 'GET', '/workbench/extensions/slots/:slotId').handler(
@@ -651,9 +757,34 @@ test('Workbench extension observation routes serve overview, slot detail, approv
       (events['events'] as { type: string }[]).map((event) => event.type),
       ['installed', 'started'],
     );
+    const audits = resultsOf(
+      findRoute(captured.routes, 'GET', '/workbench/extensions/audits').handler(
+        {},
+        context('/workbench/extensions/audits?slotId=ai&limit=1'),
+      ),
+    );
+    assert.equal(audits['available'], true);
+    assert.deepEqual(
+      (audits['audits'] as { seq: number; slotId: string }[]).map((audit) => [audit.seq, audit.slotId]),
+      [[3, 'ai']],
+    );
+    const allAudits = resultsOf(
+      findRoute(captured.routes, 'GET', '/workbench/extensions/audits').handler(
+        {},
+        context('/workbench/extensions/audits?limit=5'),
+      ),
+    );
+    assert.deepEqual(
+      (allAudits['audits'] as { seq: number }[]).map((audit) => audit.seq),
+      [1, 2, 3],
+    );
     assert.equal(captured.gateway.dataPlaneOperation('GET', '/workbench/extensions'), 'novadb.view:read');
     assert.equal(
       captured.gateway.dataPlaneOperation('GET', '/workbench/extensions/slots/ai'),
+      'novadb.view:read',
+    );
+    assert.equal(
+      captured.gateway.dataPlaneOperation('GET', '/workbench/extensions/audits'),
       'novadb.view:read',
     );
   } finally {
@@ -732,6 +863,7 @@ test('extension observation digest is canonical across key order and tracks chan
   assert.notEqual(extensionObservationDigest(null), digest);
 
   const reordered = {
+    audits: observation.audits,
     releases: observation.releases,
     leases: observation.leases,
     approvals: observation.approvals,
@@ -778,6 +910,7 @@ test('extension observation overview and stream snapshots reuse one payload', ()
     approvals: [],
     leases: [],
     releases: null,
+    audits: [],
   });
   const overview = extensionObservationOverview(sampleObservation(), 2);
   assert.equal(overview.available, true);
@@ -793,6 +926,10 @@ test('extension observation overview and stream snapshots reuse one payload', ()
   );
   assert.equal(overview.leases.length, 1);
   assert.equal(overview.releases?.running, true);
+  assert.deepEqual(
+    overview.audits.map((audit) => audit.seq),
+    [2, 3],
+  );
 
   const snapshot = extensionObservationStreamSnapshot(sampleObservation(), 2);
   assert.equal(snapshot.digest, extensionObservationDigest(sampleObservation()));
@@ -1226,6 +1363,7 @@ test('extension observation deltas carry only changed fields and event ids are d
     'approvals',
     'leases',
     'releases',
+    'audits',
   ]);
   assert.equal(isExtensionObservationEventId(first.digest), true);
   assert.equal(isExtensionObservationEventId('1'), false);
@@ -1258,6 +1396,16 @@ test('extension observation deltas carry only changed fields and event ids are d
   const merged = { ...first.overview, ...delta.patch };
   assert.deepEqual(merged, next.overview);
   assert.deepEqual(merged.events, next.overview.events);
+
+  const audits = base.audits.map((audit, index) =>
+    index === 1 ? { ...audit, ok: true, errorCode: null } : audit,
+  );
+  const auditNext = extensionObservationStreamSnapshot({ ...base, audits }, 2);
+  const auditDelta = extensionObservationDelta(first, auditNext);
+  assert.ok(auditDelta !== null);
+  assert.deepEqual([...auditDelta.changed], ['summary', 'audits']);
+  assert.deepEqual(Object.keys(auditDelta.patch).sort(), ['audits', 'summary']);
+  assert.deepEqual({ ...first.overview, ...auditDelta.patch }, auditNext.overview);
 });
 
 test('Workbench extension stream resumes by digest and emits field deltas', async () => {

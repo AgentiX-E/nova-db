@@ -6626,6 +6626,56 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6bq corrections (Workbench extension upgrade audit, release watcher and rollout progress views)
+
+- **Gap.** The durable extension upgrade audit trail (D-N6bd) was readable only
+  through `GET /control/extensions/{slotId}/audit`, so the Workbench observation
+  and delta stream never carried upgrade, rollback or retire history. The
+  Release watcher status was projected into the overview since D-N6bk but the
+  reference page never rendered it, and rollouts appeared only as a table without
+  a visual composition of confirmed, failed and missing nodes.
+- **Implementation.** `packages/extensions/workbench/src/observability.ts` adds
+  the `WorkbenchExtensionAuditObservation` and
+  `WorkbenchExtensionAuditEventObservation` shapes, extends the observation and
+  overview with `audits`, appends `audits` to `EXTENSION_OBSERVATION_FIELDS`,
+  adds `audits`/`failedAudits` to the summary, adds
+  `sliceExtensionAudits(observation, limit, slotId?)` and carries audits in
+  `extensionSlotDetail`. `packages/extensions/workbench/src/gateway.ts` adds
+  `GET /workbench/extensions/audits` with the closed `{limit, slotId}` query
+  set and returns `audits` from the slot detail route.
+  `packages/node/src/http/extension-observation.ts` projects up to
+  `EXTENSION_OBSERVATION_AUDIT_LIMIT` (20) audit entries per closed slot and
+  sorts them by timestamp, slot id and sequence. The reference page adds a
+  Rollout progress list, an Upgrade audit table with a slot filter, and a
+  Release watcher summary and event list.
+- **Semantics and boundaries.** An empty `slotId` is refused with
+  `422 E_VIEW_BAD_INPUT`; an unknown slot simply yields an empty audit list.
+  Audit entries are read newest-first per slot and then sorted oldest-first
+  across slots for deterministic rendering and digests; the observation window
+  is bounded at 20 entries per slot while the durable log keeps its own retention
+  and rotation. `audits` is a top-level delta field like every other overview
+  field, so a change to an audit entry produces a delta containing `audits` and
+  `summary` when the failed count changes. Rollout progress bars are marked
+  `aria-hidden`; the same counts are printed as text so assistive technology and
+  the audit table expose the same facts. The stream remains polled with no push
+  bus or heartbeat.
+- **Tests and evidence.** `extension-observability.test.ts` (19 tests) covers
+  audit slicing, filtering, summary counts, slot detail, the new route's closed
+  query validation and delta emission; `extension-observation.test.ts` (3 tests)
+  covers the per-slot read limit, projection and tie-breaking sort;
+  `workbench-extensions-http.test.ts` (8 real HTTP tests) drives a real upgrade
+  and reads the audit through overview, slot detail and the new route;
+  `workbench-extensions-browser.test.ts` (2 Chromium tests) asserts progress
+  segments, audit rows, filter switching, release watcher empty states, axe 0
+  violations and 420px overflow. `npm run verify` exits 0 with 1273 tests,
+  156/156 files at or above 95 percent in every dimension (128 at 100 percent),
+  lint clean across 358 modules and layout gate 11 packages with zero
+  deviations; `npm run verify:sparql` readback is unchanged.
+- **Honest remaining.** The observation still polls in-process with no push bus,
+  heartbeat comments, replay log or cross-tab sharing; the audit view is a table
+  rather than an interactive time chart; lease gantt bands, upgrade audit page
+  pagination and full release manifest content remain open.
+
 ## D-N6bp corrections (Workbench extension observation stream resume and field deltas)
 
 - **Gap.** The D-N6bl stream sent monotonic sequence ids and only full snapshots,

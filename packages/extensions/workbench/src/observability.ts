@@ -114,6 +114,24 @@ export interface WorkbenchExtensionLeaseObservation {
   readonly revoked: readonly string[];
 }
 
+/** One event recorded inside an extension upgrade audit entry. */
+export interface WorkbenchExtensionAuditEventObservation {
+  readonly type: string;
+  readonly timestamp: number;
+  readonly version: string | null;
+}
+
+/** One durable extension upgrade control operation as observed by Workbench. */
+export interface WorkbenchExtensionAuditObservation {
+  readonly seq: number;
+  readonly slotId: string;
+  readonly action: string;
+  readonly timestamp: number;
+  readonly ok: boolean;
+  readonly errorCode: string | null;
+  readonly events: readonly WorkbenchExtensionAuditEventObservation[];
+}
+
 /** One event of the declarative release watcher. */
 export interface WorkbenchExtensionReleaseEventObservation {
   readonly type: string;
@@ -138,6 +156,7 @@ export interface WorkbenchExtensionObservation {
   readonly approvals: readonly WorkbenchExtensionApprovalObservation[];
   readonly leases: readonly WorkbenchExtensionLeaseObservation[];
   readonly releases: WorkbenchExtensionReleaseObservation | null;
+  readonly audits: readonly WorkbenchExtensionAuditObservation[];
 }
 
 /** Host-supplied reader returning the current observation, or `null` when unconfigured. */
@@ -177,6 +196,7 @@ export const EXTENSION_OBSERVATION_FIELDS = Object.freeze([
   'approvals',
   'leases',
   'releases',
+  'audits',
 ] as const);
 
 export type WorkbenchExtensionObservationField = (typeof EXTENSION_OBSERVATION_FIELDS)[number];
@@ -224,6 +244,7 @@ export interface WorkbenchExtensionOverview {
   readonly approvals: readonly WorkbenchExtensionApprovalObservation[];
   readonly leases: readonly WorkbenchExtensionLeaseObservation[];
   readonly releases: WorkbenchExtensionReleaseObservation | null;
+  readonly audits: readonly WorkbenchExtensionAuditObservation[];
 }
 
 /** One snapshot emitted by the extension observation stream. */
@@ -335,6 +356,7 @@ export function extensionObservationOverview(
     approvals: sliceExtensionApprovals(observation, limit),
     leases: observation === null ? [] : observation.leases,
     releases: observation === null ? null : observation.releases,
+    audits: sliceExtensionAudits(observation, limit),
   };
 }
 
@@ -405,6 +427,8 @@ export interface WorkbenchExtensionObservationSummary {
   readonly events: number;
   readonly leases: number;
   readonly releaseRunning: boolean | null;
+  readonly audits: number;
+  readonly failedAudits: number;
 }
 
 /** One slot narrowed with the events, approvals, lease and rollout naming it. */
@@ -414,6 +438,7 @@ export interface WorkbenchExtensionSlotDetail {
   readonly approvals: readonly WorkbenchExtensionApprovalObservation[];
   readonly lease: WorkbenchExtensionLeaseObservation | null;
   readonly rollout: WorkbenchExtensionRolloutObservation | null;
+  readonly audits: readonly WorkbenchExtensionAuditObservation[];
 }
 
 /** Narrow a raw query string to the closed approval-state set. */
@@ -438,6 +463,8 @@ export function summarizeExtensionObservation(
       events: 0,
       leases: 0,
       releaseRunning: null,
+      audits: 0,
+      failedAudits: 0,
     };
   }
   const stateCounts: Record<string, number> = {};
@@ -456,6 +483,10 @@ export function summarizeExtensionObservation(
   for (const rollout of observation.rollouts) {
     if (rollout.ready) readyRollouts += 1;
   }
+  let failedAudits = 0;
+  for (const audit of observation.audits) {
+    if (!audit.ok) failedAudits += 1;
+  }
   return {
     available: true,
     nodeId: observation.nodeId,
@@ -468,6 +499,8 @@ export function summarizeExtensionObservation(
     events: observation.events.length,
     leases: observation.leases.length,
     releaseRunning: observation.releases === null ? null : observation.releases.running,
+    audits: observation.audits.length,
+    failedAudits,
   };
 }
 
@@ -498,9 +531,27 @@ export function sliceExtensionApprovals(
 }
 
 /**
- * One slot narrowed with the events, approvals, lease and last recorded
- * rollout that name it. An unconfigured observation or an unknown slot answers
- * a null slot and empty collections; callers decide whether that is a 404.
+ * The newest `limit` upgrade audit entries, oldest first, optionally narrowed
+ * to one slot. An unconfigured observation yields an empty list.
+ */
+export function sliceExtensionAudits(
+  observation: WorkbenchExtensionObservation | null,
+  limit: number,
+  slotId?: string,
+): readonly WorkbenchExtensionAuditObservation[] {
+  if (observation === null) return [];
+  const matched =
+    slotId === undefined
+      ? observation.audits
+      : observation.audits.filter((audit) => audit.slotId === slotId);
+  return matched.slice(-limit);
+}
+
+/**
+ * One slot narrowed with the events, approvals, lease, last recorded rollout
+ * and audit entries that name it. An unconfigured observation or an unknown
+ * slot answers a null slot and empty collections; callers decide whether that
+ * is a 404.
  */
 export function extensionSlotDetail(
   observation: WorkbenchExtensionObservation | null,
@@ -508,7 +559,7 @@ export function extensionSlotDetail(
 ): WorkbenchExtensionSlotDetail {
   const slot = observation?.slots.find((entry) => entry.slotId === slotId) ?? null;
   if (observation === null || slot === null) {
-    return { slot: null, events: [], approvals: [], lease: null, rollout: null };
+    return { slot: null, events: [], approvals: [], lease: null, rollout: null, audits: [] };
   }
   const rollout = [...observation.rollouts].reverse().find((entry) => entry.slotId === slotId) ?? null;
   return {
@@ -517,5 +568,6 @@ export function extensionSlotDetail(
     approvals: observation.approvals.filter((approval) => approval.slotId === slotId),
     lease: observation.leases.find((entry) => entry.slotId === slotId) ?? null,
     rollout,
+    audits: observation.audits.filter((audit) => audit.slotId === slotId),
   };
 }

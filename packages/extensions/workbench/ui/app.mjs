@@ -15,6 +15,11 @@ const extensionsSummaryEl = document.querySelector('#extensions-summary');
 const extensionsSlotsBodyEl = document.querySelector('#extensions-slots-body');
 const extensionsRolloutsBodyEl = document.querySelector('#extensions-rollouts-body');
 const extensionsLeasesBodyEl = document.querySelector('#extensions-leases-body');
+const extensionsProgressEl = document.querySelector('#extensions-progress');
+const extensionsAuditSlotEl = document.querySelector('#extensions-audit-slot');
+const extensionsAuditsBodyEl = document.querySelector('#extensions-audits-body');
+const extensionsReleaseEl = document.querySelector('#extensions-release');
+const extensionsReleaseEventsEl = document.querySelector('#extensions-release-events');
 const extensionsEventsEl = document.querySelector('#extensions-events');
 const extensionsApprovalsEl = document.querySelector('#extensions-approvals');
 const extensionsActionFormEl = document.querySelector('#extensions-action-form');
@@ -754,9 +759,102 @@ function renderExtensionTable(bodyEl, rows, emptyText, columns) {
   );
 }
 
+let extensionsLatest = null;
+
+function renderRolloutProgress(rollouts) {
+  if (rollouts.length === 0) {
+    const item = document.createElement('li');
+    item.textContent = 'No rollout progress.';
+    extensionsProgressEl.replaceChildren(item);
+    return;
+  }
+  extensionsProgressEl.replaceChildren(
+    ...rollouts.map((rollout) => {
+      const item = document.createElement('li');
+      item.className = 'rollout-progress-item';
+      const label = document.createElement('span');
+      label.className = 'rollout-progress-label';
+      label.textContent = `${rollout.slotId} ${rollout.version} ${rollout.phase}`;
+      const bar = document.createElement('span');
+      bar.className = 'rollout-progress-bar';
+      bar.setAttribute('aria-hidden', 'true');
+      const segments = [
+        ['rollout-confirmed', rollout.confirmed.length],
+        ['rollout-failed', rollout.failed.length],
+        ['rollout-missing', rollout.missing.length],
+      ];
+      const total = Math.max(
+        1,
+        segments.reduce((sum, [, count]) => sum + count, 0),
+      );
+      for (const [className, count] of segments) {
+        if (count === 0) continue;
+        const segment = document.createElement('span');
+        segment.className = `rollout-segment ${className}`;
+        segment.style.width = `${(count / total) * 100}%`;
+        bar.append(segment);
+      }
+      const detail = document.createElement('span');
+      detail.className = 'rollout-progress-detail';
+      detail.textContent = `confirmed ${rollout.confirmed.length}, failed ${rollout.failed.length}, missing ${rollout.missing.length}`;
+      item.append(label, bar, detail);
+      return item;
+    }),
+  );
+}
+
+function renderExtensionAudits(results) {
+  const filter = extensionsAuditSlotEl.value;
+  const audits = (results.audits ?? []).filter(
+    (audit) => filter.length === 0 || audit.slotId === filter,
+  );
+  renderExtensionTable(
+    extensionsAuditsBodyEl,
+    audits.map((audit) => [
+      String(audit.seq),
+      audit.slotId,
+      audit.action,
+      new Date(audit.timestamp).toISOString(),
+      audit.ok ? 'ok' : `failed${audit.errorCode === null ? '' : ` ${audit.errorCode}`}`,
+      audit.events.length === 0
+        ? '-'
+        : audit.events
+            .map((event) => (event.version === null ? event.type : `${event.type} ${event.version}`))
+            .join(' > '),
+    ]),
+    'No upgrade audit entries.',
+    6,
+  );
+}
+
+function renderReleaseWatcher(release) {
+  if (release === null || release === undefined) {
+    extensionsReleaseEl.textContent = 'No release manifest configured.';
+    const item = document.createElement('li');
+    item.textContent = 'No release events.';
+    extensionsReleaseEventsEl.replaceChildren(item);
+    return;
+  }
+  extensionsReleaseEl.textContent = `Release manifest ${release.manifest} | running ${release.running ? 'yes' : 'no'} | events ${release.events.length}`;
+  if (release.events.length === 0) {
+    const item = document.createElement('li');
+    item.textContent = 'No release events.';
+    extensionsReleaseEventsEl.replaceChildren(item);
+    return;
+  }
+  extensionsReleaseEventsEl.replaceChildren(
+    ...release.events.map((event) => {
+      const item = document.createElement('li');
+      item.textContent = `${new Date(event.timestamp).toISOString()} | ${event.type} | ${event.slotId ?? '-'} | ${event.version ?? '-'}`;
+      return item;
+    }),
+  );
+}
+
 function renderExtensions(results) {
+  extensionsLatest = results;
   const summary = results.summary;
-  extensionsSummaryEl.textContent = `Slots ${summary.slots.total} (busy ${summary.slots.busy}) | pending approvals ${summary.pendingApprovals} of ${summary.approvals} (expired ${summary.expiredApprovals}) | rollouts ${summary.rollouts} (ready ${summary.readyRollouts}) | events ${summary.events} | leases ${summary.leases}`;
+  extensionsSummaryEl.textContent = `Slots ${summary.slots.total} (busy ${summary.slots.busy}) | pending approvals ${summary.pendingApprovals} of ${summary.approvals} (expired ${summary.expiredApprovals}) | rollouts ${summary.rollouts} (ready ${summary.readyRollouts}) | events ${summary.events} | leases ${summary.leases} | audits ${summary.audits} (failed ${summary.failedAudits})`;
   renderExtensionTable(
     extensionsSlotsBodyEl,
     results.slots.map((slot) => [
@@ -794,6 +892,9 @@ function renderExtensions(results) {
     'No upgrade leases.',
     4,
   );
+  renderRolloutProgress(results.rollouts ?? []);
+  renderExtensionAudits(results);
+  renderReleaseWatcher(results.releases);
   const events = results.events ?? [];
   if (events.length === 0) {
     const item = document.createElement('li');
@@ -1065,6 +1166,9 @@ viewFormEl.addEventListener('submit', runView);
 extensionsRefreshEl.addEventListener('click', loadExtensions);
 extensionsActionFormEl.addEventListener('submit', runExtensionAction);
 extensionsLiveEl.addEventListener('click', toggleExtensionLive);
+extensionsAuditSlotEl.addEventListener('change', () => {
+  if (extensionsLatest !== null) renderExtensionAudits(extensionsLatest);
+});
 extensionsApprovalsEl.addEventListener('click', (event) => {
   const target = event.target;
   if (!(target instanceof HTMLElement)) return;

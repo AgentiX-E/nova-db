@@ -4,7 +4,10 @@ import {
   MAX_EXTENSION_LIFECYCLE_EVENT_LIMIT,
   type ExtensionLifecycleSurface,
 } from '../src/http/extension-lifecycle.ts';
-import { observeExtensionLifecycle } from '../src/http/extension-observation.ts';
+import {
+  EXTENSION_OBSERVATION_AUDIT_LIMIT,
+  observeExtensionLifecycle,
+} from '../src/http/extension-observation.ts';
 import { EXTENSION_SLOT_IDS, type ExtensionUpgradeSurface } from '../src/http/extension-upgrades.ts';
 
 function fakeLifecycle(seenLimits: number[] = []): ExtensionLifecycleSurface {
@@ -135,12 +138,66 @@ function fakeLifecycle(seenLimits: number[] = []): ExtensionLifecycleSurface {
   } as unknown as ExtensionLifecycleSurface;
 }
 
-function fakeUpgrades(releaseState: 'active' | 'absent'): ExtensionUpgradeSurface {
+function fakeUpgrades(
+  releaseState: 'active' | 'absent',
+  seenAuditLimits: number[] = [],
+): ExtensionUpgradeSurface {
   return {
     lease: (slotId: string) =>
       slotId === 'ai'
         ? { slotId, active: '2.0.0', retiring: '1.9.0', revoked: ['1.8.0'] }
         : { slotId, active: null, retiring: null, revoked: [] },
+    audit: (slotId: string, limit: number) => {
+      seenAuditLimits.push(limit);
+      if (slotId === 'ai') {
+        return {
+          slotId,
+          total: 2,
+          entries: [
+            {
+              seq: 2,
+              action: 'retire',
+              slotId: 'ai',
+              timestamp: 1000,
+              ok: true,
+              outcome: {},
+              events: [],
+            },
+            {
+              seq: 1,
+              action: 'upgrade',
+              slotId: 'ai',
+              timestamp: 1000,
+              ok: true,
+              outcome: { activeVersion: '2.0.0' },
+              events: [
+                { type: 'upgrade_started', timestamp: 990, slotId: 'ai', version: '2.0.0', details: {} },
+                { type: 'version_loaded', timestamp: 995, slotId: 'ai', details: {} },
+              ],
+            },
+          ],
+        };
+      }
+      if (slotId === 'monitor') {
+        return {
+          slotId,
+          total: 1,
+          entries: [
+            {
+              seq: 4,
+              action: 'rollback',
+              slotId: 'monitor',
+              timestamp: 1000,
+              ok: false,
+              outcome: {},
+              error: { code: 'E_EXTENSION_UPGRADE_FAILED', message: 'rollback refused' },
+              events: [],
+            },
+          ],
+        };
+      }
+      return { slotId, total: 0, entries: [] };
+    },
     releases: () =>
       releaseState === 'absent'
         ? null
@@ -297,12 +354,14 @@ test('observeExtensionLifecycle projects lifecycle state, closed slots, events a
   ]);
   assert.deepEqual(observation.leases, []);
   assert.equal(observation.releases, null);
+  assert.deepEqual(observation.audits, []);
 });
 
 test('observeExtensionLifecycle projects upgrade leases and release watcher state without a lifecycle', () => {
+  const seenAuditLimits: number[] = [];
   const withReleases = observeExtensionLifecycle({
     lifecycle: null,
-    upgrades: fakeUpgrades('active'),
+    upgrades: fakeUpgrades('active', seenAuditLimits),
   });
   assert.ok(withReleases !== null);
   assert.equal(withReleases.nodeId, null);
@@ -310,6 +369,40 @@ test('observeExtensionLifecycle projects upgrade leases and release watcher stat
   assert.deepEqual(withReleases.rollouts, []);
   assert.deepEqual(withReleases.events, []);
   assert.deepEqual(withReleases.approvals, []);
+  assert.deepEqual(seenAuditLimits, EXTENSION_SLOT_IDS.map(() => EXTENSION_OBSERVATION_AUDIT_LIMIT));
+  assert.equal(EXTENSION_OBSERVATION_AUDIT_LIMIT, 20);
+  assert.deepEqual(withReleases.audits, [
+    {
+      seq: 1,
+      slotId: 'ai',
+      action: 'upgrade',
+      timestamp: 1000,
+      ok: true,
+      errorCode: null,
+      events: [
+        { type: 'upgrade_started', timestamp: 990, version: '2.0.0' },
+        { type: 'version_loaded', timestamp: 995, version: null },
+      ],
+    },
+    {
+      seq: 2,
+      slotId: 'ai',
+      action: 'retire',
+      timestamp: 1000,
+      ok: true,
+      errorCode: null,
+      events: [],
+    },
+    {
+      seq: 4,
+      slotId: 'monitor',
+      action: 'rollback',
+      timestamp: 1000,
+      ok: false,
+      errorCode: 'E_EXTENSION_UPGRADE_FAILED',
+      events: [],
+    },
+  ]);
   assert.equal(withReleases.leases.length, EXTENSION_SLOT_IDS.length);
   assert.deepEqual(withReleases.leases[0], {
     slotId: 'workbench',
@@ -334,4 +427,5 @@ test('observeExtensionLifecycle projects upgrade leases and release watcher stat
   assert.ok(withoutReleases !== null);
   assert.equal(withoutReleases.releases, null);
   assert.equal(withoutReleases.leases.length, EXTENSION_SLOT_IDS.length);
+  assert.equal(withoutReleases.audits.length, 3);
 });
