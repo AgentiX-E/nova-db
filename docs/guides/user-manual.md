@@ -2623,6 +2623,28 @@ decidable, the request principal decides through the same governance policy as t
 control routes (D-N6bn), and the stream still polls the in-process observation source
 without a push bus or `Last-Event-ID` resume.
 
+Workbench extension observation stream resume and field deltas (D-N6bp) extend the
+same route and panel. Event ids are content-addressed SHA-256 digests of the canonical
+observation: a `Last-Event-ID` matching the current digest suppresses the first frame
+and emits only subsequent changes, a stale valid digest receives a fresh full
+`snapshot`, and a malformed marker answers `409 E_RESUME_UNAVAILABLE` before the stream
+opens. With `delta=true` each later change is an `event: delta` frame with
+`{from, digest, changed, patch}` where `patch` carries only the changed top-level
+fields; `selected` arrays such as slots, events or leases are replaced whole rather
+than merged element by element, and a change outside the requested `limit` slice
+advances the digest without emitting a frame. The stream calls `flushHeaders` after
+`writeHead`, so a resume that suppresses its first frame still completes its response
+headers immediately. The reference page now renders Rollouts (slot, version, policy,
+phase, confirmed, ready, reason), Upgrade leases (slot, active, retiring, revoked) and
+a Recent events list (`ISO | slotId | type | version | nodeId`) with explicit empty
+rows (`No slots.`, `No rollouts.`, `No upgrade leases.`, `No recent events.`) and
+keyboard-focusable table regions. Its **Live updates** mode requests `delta=true`,
+applies a delta only when `payload.from` matches the digest it last rendered (otherwise
+it reloads the panel through `GET /workbench/extensions`), reconnects in a loop with
+`last-event-id` when a stream ends while still enabled, and shows a JSON error
+envelope as `code: detail`. The underlying source is still polled in-process at
+`intervalMs`, with no push bus, heartbeat comments or cross-tab sharing.
+
 Workbench lifecycle action routes and panel form (D-N6bo) let the panel originate
 every extension lifecycle action under the same approval gate and ledger as the
 control routes. The Workbench extension still never imports the node package: the

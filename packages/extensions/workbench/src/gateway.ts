@@ -26,9 +26,11 @@ import {
   MIN_EXTENSION_STREAM_INTERVAL_MS,
   MIN_EXTENSION_STREAM_TIMEOUT_MS,
   WORKBENCH_EXTENSION_APPROVAL_STATES,
+  extensionObservationDelta,
   extensionObservationOverview,
   extensionObservationStreamSnapshot,
   extensionSlotDetail,
+  isExtensionObservationEventId,
   isWorkbenchExtensionApprovalState,
   parseWorkbenchExtensionApprovalDecision,
   sliceExtensionApprovals,
@@ -64,6 +66,7 @@ export interface WorkbenchStreamResponse {
   write(chunk: string): boolean;
   end(): void;
   on(event: 'close', listener: () => void): unknown;
+  flushHeaders?(): void;
 }
 
 /** Reply shape understood by the host gateway envelope writer. */
@@ -330,7 +333,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       });
 
       host.add('GET', '/workbench/extensions/stream', (_params, ctx) => {
-        checkQueryKeys(ctx.url, new Set(['limit', 'intervalMs', 'timeoutMs', 'maxEvents']));
+        checkQueryKeys(ctx.url, new Set(['limit', 'intervalMs', 'timeoutMs', 'maxEvents', 'delta']));
         const limit = extensionLimit(ctx.url);
         const intervalMs = parseBoundedInt(
           ctx.url,
@@ -353,6 +356,19 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           1,
           MAX_EXTENSION_STREAM_MAX_EVENTS,
         );
+        const deltaRaw = ctx.url.searchParams.get('delta');
+        if (deltaRaw !== null && deltaRaw !== 'true' && deltaRaw !== 'false') {
+          throw new NovaError('E_VIEW_BAD_INPUT', "delta must be 'true' or 'false'");
+        }
+        const deltaEnabled = deltaRaw === 'true';
+        const lastEventId = headerValue(ctx.headers['last-event-id']);
+        if (lastEventId !== undefined && !isExtensionObservationEventId(lastEventId)) {
+          throw new NovaError(
+            'E_RESUME_UNAVAILABLE',
+            `resume marker ${JSON.stringify(lastEventId)} is not a valid observation digest`,
+            { lastEventId },
+          );
+        }
         const initial = extensionObservationStreamSnapshot(readExtensionObservation(), limit);
         return {
           status: 200,
@@ -364,10 +380,12 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
               'cache-control': 'no-store',
               'x-workbench-transport': 'sse',
             });
-            let sequence = 0;
+            res.flushHeaders?.();
             let digest = initial.digest;
+            let overview = initial.overview;
+            let emitted = 0;
             let closed = false;
-            const writeFrame = (event: string, id: number | null, data: unknown): void => {
+            const writeFrame = (event: string, id: string | null, data: unknown): void => {
               const idLine = id === null ? '' : `id: ${id}\n`;
               res.write(`${idLine}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
             };
@@ -376,21 +394,36 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
               writeFrame('closed', null, { reason });
               res.end();
             };
-            const emit = (snapshot: typeof initial): void => {
-              sequence += 1;
+            const emitSnapshot = (snapshot: typeof initial): void => {
+              emitted += 1;
               digest = snapshot.digest;
-              writeFrame('snapshot', sequence, {
+              overview = snapshot.overview;
+              writeFrame('snapshot', snapshot.digest, {
                 digest: snapshot.digest,
                 overview: snapshot.overview,
               });
             };
+            const emitDelta = (snapshot: typeof initial): void => {
+              const delta = extensionObservationDelta({ digest, overview }, snapshot);
+              if (delta === null) {
+                digest = snapshot.digest;
+                overview = snapshot.overview;
+                return;
+              }
+              emitted += 1;
+              digest = snapshot.digest;
+              overview = snapshot.overview;
+              writeFrame('delta', snapshot.digest, delta);
+            };
             res.on('close', () => {
               closed = true;
             });
-            emit(initial);
-            if (sequence >= maxEvents) {
-              finish('max_events');
-              return;
+            if (lastEventId === undefined || lastEventId !== initial.digest) {
+              emitSnapshot(initial);
+              if (emitted >= maxEvents) {
+                finish('max_events');
+                return;
+              }
             }
             const deadline = Date.now() + timeoutMs;
             const schedule = (): void => {
@@ -408,8 +441,11 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
                   finish('source_error');
                   return;
                 }
-                if (snapshot.digest !== digest) emit(snapshot);
-                if (sequence >= maxEvents) {
+                if (snapshot.digest !== digest) {
+                  if (deltaEnabled) emitDelta(snapshot);
+                  else emitSnapshot(snapshot);
+                }
+                if (emitted >= maxEvents) {
                   finish('max_events');
                   return;
                 }

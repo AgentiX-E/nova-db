@@ -1930,6 +1930,45 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Workbench extension observation stream resume and field deltas (D-N6bp).
+`packages/extensions/workbench/src/observability.ts` adds the frozen
+`EXTENSION_OBSERVATION_FIELDS` closed set (`available`, `summary`, `slots`,
+`rollouts`, `events`, `approvals`, `leases`, `releases`), the
+`WorkbenchExtensionObservationField` type, the content-addressed
+`EXTENSION_OBSERVATION_EVENT_ID_PATTERN` (`/^[0-9a-f]{64}$/`) with
+`isExtensionObservationEventId`, the `WorkbenchExtensionStreamDelta` shape
+(`{from, digest, changed, patch}`) and `extensionObservationDelta(previous, next)`,
+which compares each top-level field canonically and returns `null` when nothing
+changed. `packages/extensions/workbench/src/gateway.ts` adds the `delta` query
+key to `GET /workbench/extensions/stream` (only `true` or `false`; anything else
+answers `422 E_VIEW_BAD_INPUT`), validates a `Last-Event-ID` header as a 64-hex
+digest and refuses anything else with `409 E_RESUME_UNAVAILABLE` (detail names
+the resume marker, context carries `lastEventId`), and uses the observation
+digest as every data frame's SSE `id` instead of a monotonic sequence. A resume
+marker equal to the current initial digest suppresses the first frame until the
+observation changes, while a stale well-formed digest still gets a full
+`snapshot`; later changes emit `event: delta` carrying only changed fields when
+`delta=true` or a full snapshot otherwise, `closed` frames remain id-less and
+`maxEvents` counts only emitted data frames. The stream calls the optional
+`flushHeaders` hook right after `writeHead` so a suppressed-first-frame resume
+completes its headers before the next change. The reference page
+(`packages/extensions/workbench/ui/`) adds Rollouts (seven columns), Upgrade
+leases (four columns) and Recent events (`ISO | slotId | type | version |
+nodeId`) views, shared `renderExtensionTable` empty rows (`No slots.`,
+`No rollouts.`, `No upgrade leases.`, `No recent events.`) and keyboard-focusable
+table wrappers; Live mode requests `delta=true`, tracks digest and overview,
+merges a delta only when `payload.from` equals the local digest (otherwise it
+reloads through `GET /workbench/extensions`), reconnects in a loop with
+`last-event-id` while not aborted and parses JSON error envelopes into
+`code: detail`. Tests: `extension-observability.test.ts` grows to 18 tests,
+`workbench-extensions-http.test.ts` to 8 real HTTP tests and the two-test
+Chromium suite now exercises the new views, a form-driven rolling update, a
+delta-pushed pending approval, a forced reconnect carrying a 64-hex
+`last-event-id` and axe with zero violations at 420px; `npm run verify` exits 0
+with 1272 tests (1271 pass, one `psql` skip, zero fail), 156/156 files at or
+above 95 percent in every dimension (128 at 100 percent), lint clean across 358
+modules and layout gate 11 packages with zero deviations.
+
 Workbench extension lifecycle action routes and panel form (D-N6bo).
 `packages/extensions/workbench/src/extension-lifecycle.ts` adds the neutral
 `WORKBENCH_EXTENSION_LIFECYCLE_ACTIONS` closed set (`install`, `load`, `start`,

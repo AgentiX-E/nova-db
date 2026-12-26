@@ -11,6 +11,7 @@ import { chromium, type Page } from 'playwright-core';
 import { parseUserConfig } from '../src/config.ts';
 import { createNovaServer, type NovaServer, type NovaServerOptions } from '../src/http/server.ts';
 import type { ExtensionLifecycleGate } from '../src/http/extension-approvals.ts';
+import type { ExtensionUpgradePorts } from '../src/http/extension-upgrades.ts';
 
 const require = createRequire(import.meta.url);
 
@@ -205,12 +206,38 @@ async function runAxe(page: Page): Promise<string[]> {
   });
 }
 
+async function waitForCondition(
+  condition: () => boolean,
+  timeoutMs: number,
+  description: string,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (condition()) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`timed out waiting for ${description}`);
+}
+
+function headerOf(headers: Readonly<Record<string, string>>, name: string): string | undefined {
+  const lower = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === lower) return value;
+  }
+  return undefined;
+}
+
 test('workbench extension panel renders observed slots and pending approvals accessibly', async () => {
   const registry = await startRegistry();
   registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  registry.publish('ai', '2.0.0', { 'index.js': extensionSource('2.0.0') });
   let decision: 'allow' | 'pending' = 'allow';
   const gate: ExtensionLifecycleGate = {
     authorize: () => ({ decision }),
+  };
+  const upgrades: ExtensionUpgradePorts = {
+    configuredVersion: (slotId: string) => (slotId === 'ai' ? '1.0.0' : undefined),
+    load: async () => {},
   };
   const ts = await startServer({
     extensionLifecycle: {
@@ -218,6 +245,7 @@ test('workbench extension panel renders observed slots and pending approvals acc
       registries: [{ url: registry.url }],
       approvals: { gate },
     },
+    extensionUpgrades: upgrades,
   });
   const browser = await chromium.launch({
     executablePath: resolveBrowser(),
@@ -241,11 +269,30 @@ test('workbench extension panel renders observed slots and pending approvals acc
       results: { approval: { id: string; state: string } };
     };
     const approvalId = pendingBody.results.approval.id;
+    const upgradeResponse = await call(ts.base, 'POST', '/control/extensions/ai/upgrade', {
+      version: '2.0.0',
+    });
+    const upgradeText = await upgradeResponse.text();
+    assert.ok(upgradeResponse.status === 200 || upgradeResponse.status === 202, upgradeText);
 
     const page = await browser.newPage();
     const pageErrors: string[] = [];
     page.on('pageerror', (error) => {
       pageErrors.push(error.message);
+    });
+    const streamHeaders: Record<string, string>[] = [];
+    let streamRequests = 0;
+    await page.route('**/workbench/extensions/stream**', async (route) => {
+      const request = route.request();
+      streamHeaders.push({ ...request.headers() });
+      streamRequests += 1;
+      if (streamRequests === 1) {
+        const url = new URL(request.url());
+        url.searchParams.set('timeoutMs', '5000');
+        await route.continue({ url: url.toString() });
+        return;
+      }
+      await route.continue();
     });
     await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
     await page.waitForSelector('#extensions-status[data-state="ready"]');
@@ -278,6 +325,46 @@ test('workbench extension panel renders observed slots and pending approvals acc
       '-',
       'no',
     ]);
+    assert.deepEqual(await page.locator('#extensions-rollouts thead th').allTextContents(), [
+      'Slot',
+      'Version',
+      'Policy',
+      'Phase',
+      'Confirmed',
+      'Ready',
+      'Reason',
+    ]);
+    assert.equal(await page.locator('#extensions-rollouts tbody tr').count(), 1);
+    assert.deepEqual(
+      await page.locator('#extensions-rollouts tbody tr td').allTextContents(),
+      ['No rollouts.'],
+    );
+    assert.deepEqual(await page.locator('#extensions-leases thead th').allTextContents(), [
+      'Slot',
+      'Active',
+      'Retiring',
+      'Revoked',
+    ]);
+    assert.equal(await page.locator('#extensions-leases tbody tr').count(), 7);
+    assert.deepEqual(await page.locator('#extensions-leases tbody tr').nth(0).locator('td').allTextContents(), [
+      'workbench',
+      '-',
+      '-',
+      '-',
+    ]);
+    assert.deepEqual(await page.locator('#extensions-leases tbody tr').nth(1).locator('td').allTextContents(), [
+      'ai',
+      '2.0.0',
+      '-',
+      '1.0.0',
+    ]);
+    const eventItems = await page.locator('#extensions-events li').allTextContents();
+    assert.ok(eventItems.length >= 3, eventItems.join('\n'));
+    assert.equal(
+      eventItems.some((text) => text.includes(' | ai | installed | 1.0.0 | node-ui')),
+      true,
+      eventItems.join('\n'),
+    );
     const summaryText = await page.locator('#extensions-summary').textContent();
     assert.ok(summaryText?.includes('Slots 7 (busy 0)'), summaryText ?? 'missing summary');
     assert.ok(summaryText?.includes('pending approvals 1 of 1'), summaryText ?? 'missing summary');
@@ -340,6 +427,22 @@ test('workbench extension panel renders observed slots and pending approvals acc
     });
     assert.equal(await page.locator('#extensions-approvals li button').count(), 2);
     assert.deepEqual(await runAxe(page), []);
+
+    await waitForCondition(
+      () => streamHeaders.length >= 2,
+      10_000,
+      'extension live stream reconnect with a resume marker',
+    );
+    assert.equal(headerOf(streamHeaders[0]!, 'last-event-id'), undefined);
+    const resumedEventId = headerOf(streamHeaders[1]!, 'last-event-id');
+    assert.ok(
+      resumedEventId !== undefined && /^[0-9a-f]{64}$/.test(resumedEventId),
+      `unexpected resume marker ${String(resumedEventId)}`,
+    );
+    assert.equal(
+      (await page.locator('#extensions-status').textContent())?.startsWith('Live:'),
+      true,
+    );
 
     await page.click('#extensions-approvals li button[data-decision="reject"]');
     await page.waitForFunction(
@@ -419,6 +522,37 @@ test('workbench extension panel renders observed slots and pending approvals acc
       'active',
     );
 
+    await page.selectOption('#extensions-action-name', 'rolling-update');
+    await page.fill('#extensions-action-version', '2.0.0');
+    await page.fill('#extensions-action-nodes', 'node-ui');
+    await page.click('#extensions-action-submit');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null } | null;
+        };
+      };
+      return (
+        scope.document.querySelector('#extensions-status')?.textContent ===
+        'Action rolling-update on ai completed.'
+      );
+    });
+    assert.deepEqual(await page.locator('#extensions-slots tbody tr').nth(1).locator('td').allTextContents(), [
+      'ai',
+      'active',
+      '2.0.0',
+      '1.0.0, 2.0.0',
+      'no',
+    ]);
+    assert.equal(await page.locator('#extensions-rollouts tbody tr').count(), 1);
+    assert.deepEqual(
+      await page.locator('#extensions-rollouts tbody tr').first().locator('td').allTextContents(),
+      ['ai', '2.0.0', 'all', 'promoted', '1/1', 'yes', '-'],
+    );
+    assert.ok(
+      ((await page.locator('#extensions-summary').textContent()) ?? '').includes('rollouts 1'),
+    );
+
     await page.selectOption('#extensions-action-name', 'load');
     await page.fill('#extensions-action-version', '');
     await page.click('#extensions-action-submit');
@@ -436,6 +570,17 @@ test('workbench extension panel renders observed slots and pending approvals acc
     );
     assert.deepEqual(pageErrors, []);
     assert.deepEqual(await runAxe(page), []);
+
+    await page.setViewportSize({ width: 420, height: 900 });
+    const mobileScrollWidth = await page.evaluate(() => {
+      const doc = (
+        globalThis as unknown as {
+          document: { documentElement: { scrollWidth: number } };
+        }
+      ).document;
+      return doc.documentElement.scrollWidth;
+    });
+    assert.ok(mobileScrollWidth <= 420, `mobile layout overflows the 420px viewport: ${mobileScrollWidth}`);
   } finally {
     await browser.close();
     await ts.close();
@@ -462,7 +607,17 @@ test('workbench extension panel reports an unconfigured observation without page
       await page.locator('#extensions-status').textContent(),
       'Extensions observation is not configured on this node.',
     );
-    assert.equal(await page.locator('#extensions-slots tbody tr').count(), 0);
+    assert.equal(await page.locator('#extensions-slots tbody tr').count(), 1);
+    assert.equal(await page.locator('#extensions-slots tbody tr td').textContent(), 'No slots.');
+    assert.equal(await page.locator('#extensions-rollouts tbody tr').count(), 1);
+    assert.equal(await page.locator('#extensions-rollouts tbody tr td').textContent(), 'No rollouts.');
+    assert.equal(await page.locator('#extensions-leases tbody tr').count(), 1);
+    assert.equal(
+      await page.locator('#extensions-leases tbody tr td').textContent(),
+      'No upgrade leases.',
+    );
+    assert.equal(await page.locator('#extensions-events li').count(), 1);
+    assert.equal(await page.locator('#extensions-events li').textContent(), 'No recent events.');
     assert.equal(await page.locator('#extensions-approvals li').count(), 1);
     assert.equal(await page.locator('#extensions-approvals li').textContent(), 'No pending approvals.');
     assert.ok((await page.locator('#extensions-summary').textContent())?.includes('Slots 0'));

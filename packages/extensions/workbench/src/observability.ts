@@ -167,6 +167,23 @@ export const DEFAULT_EXTENSION_STREAM_MAX_EVENTS = 10;
 /** Largest number of snapshots one extension observation stream emits. */
 export const MAX_EXTENSION_STREAM_MAX_EVENTS = 100;
 
+/** Top-level overview fields a delta frame may replace, in fixed order. */
+export const EXTENSION_OBSERVATION_FIELDS = Object.freeze([
+  'available',
+  'summary',
+  'slots',
+  'rollouts',
+  'events',
+  'approvals',
+  'leases',
+  'releases',
+] as const);
+
+export type WorkbenchExtensionObservationField = (typeof EXTENSION_OBSERVATION_FIELDS)[number];
+
+/** Content-addressed SSE event id: the SHA-256 hex digest of an observation. */
+export const EXTENSION_OBSERVATION_EVENT_ID_PATTERN = /^[0-9a-f]{64}$/;
+
 /** Longest approver name a Workbench approval decision accepts. */
 export const MAX_EXTENSION_APPROVAL_DECIDER_LENGTH = 128;
 
@@ -213,6 +230,19 @@ export interface WorkbenchExtensionOverview {
 export interface WorkbenchExtensionStreamSnapshot {
   readonly digest: string;
   readonly overview: WorkbenchExtensionOverview;
+}
+
+/**
+ * One field-level delta emitted after the first snapshot when the stream runs
+ * with `delta=true`. `patch` carries only the top-level overview fields named
+ * by `changed`, so assigning it over the overview whose digest is `from`
+ * reproduces the snapshot with digest `digest`.
+ */
+export interface WorkbenchExtensionStreamDelta {
+  readonly from: string;
+  readonly digest: string;
+  readonly changed: readonly WorkbenchExtensionObservationField[];
+  readonly patch: Partial<WorkbenchExtensionOverview>;
 }
 
 const APPROVAL_DECISION_KEYS: ReadonlySet<string> = new Set(['decidedBy', 'reason']);
@@ -317,6 +347,42 @@ export function extensionObservationStreamSnapshot(
     digest: extensionObservationDigest(observation),
     overview: extensionObservationOverview(observation, limit),
   };
+}
+
+/** Whether a value is a well-formed content-addressed observation event id. */
+export function isExtensionObservationEventId(value: string): boolean {
+  return EXTENSION_OBSERVATION_EVENT_ID_PATTERN.test(value);
+}
+
+function canonicalFieldValue(value: unknown): string {
+  return JSON.stringify(canonicalValue(value));
+}
+
+/**
+ * Field-level difference between two stream snapshots, or `null` when every
+ * visible overview field is unchanged. The comparison is canonical, so object
+ * key order never produces a spurious delta.
+ */
+export function extensionObservationDelta(
+  previous: WorkbenchExtensionStreamSnapshot,
+  next: WorkbenchExtensionStreamSnapshot,
+): WorkbenchExtensionStreamDelta | null {
+  const changed: WorkbenchExtensionObservationField[] = [];
+  const patch: Record<string, unknown> = {};
+  for (const field of EXTENSION_OBSERVATION_FIELDS) {
+    if (canonicalFieldValue(previous.overview[field]) === canonicalFieldValue(next.overview[field])) {
+      continue;
+    }
+    changed.push(field);
+    patch[field] = next.overview[field];
+  }
+  if (changed.length === 0) return null;
+  return Object.freeze({
+    from: previous.digest,
+    digest: next.digest,
+    changed: Object.freeze(changed),
+    patch: Object.freeze(patch) as Partial<WorkbenchExtensionOverview>,
+  });
 }
 
 /** Slot counts derived from an observation. */

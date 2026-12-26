@@ -18,14 +18,17 @@ import {
   MIN_EXTENSION_STREAM_INTERVAL_MS,
   MIN_EXTENSION_STREAM_TIMEOUT_MS,
   NovaError,
+  EXTENSION_OBSERVATION_FIELDS,
   WORKBENCH_EXTENSION_APPROVAL_STATES,
   WORKBENCH_EXTENSION_LIFECYCLE_ACTIONS,
   canonicalExtensionObservation,
   createWorkbenchGateway,
+  extensionObservationDelta,
   extensionObservationDigest,
   extensionObservationOverview,
   extensionObservationStreamSnapshot,
   extensionSlotDetail,
+  isExtensionObservationEventId,
   isWorkbenchExtensionApprovalState,
   parseWorkbenchExtensionApprovalDecision,
   sliceExtensionApprovals,
@@ -34,6 +37,7 @@ import {
   type WorkbenchExtensionApprovalControl,
   type WorkbenchExtensionLifecycleControl,
   type WorkbenchExtensionObservation,
+  type WorkbenchExtensionStreamDelta,
   type WorkbenchExtensionStreamSnapshot,
   type WorkbenchGatewayHost,
   type WorkbenchHttpReply,
@@ -421,13 +425,13 @@ function findRoute(routes: readonly CapturedRoute[], method: string, pattern: st
   return route;
 }
 
-function context(url: string): never {
+function context(url: string, headers: Record<string, string> = {}): never {
   const parsed = new URL(url, 'http://localhost');
   return {
     method: 'GET',
     pathname: parsed.pathname,
     url: parsed,
-    headers: {},
+    headers,
     tenant: 'tenant-a',
     principal: 'tester',
     body: undefined,
@@ -1155,7 +1159,7 @@ test('Workbench extension stream validates bounds and emits changes until max ev
   const captured = captureRoutes(() => observation);
   try {
     const stream = findRoute(captured.routes, 'GET', '/workbench/extensions/stream');
-    for (const query of ['?extra=1', '?limit=0', '?intervalMs=10', '?intervalMs=60001', '?timeoutMs=0', '?timeoutMs=120001', '?maxEvents=0', '?maxEvents=101']) {
+    for (const query of ['?extra=1', '?limit=0', '?intervalMs=10', '?intervalMs=60001', '?timeoutMs=0', '?timeoutMs=120001', '?maxEvents=0', '?maxEvents=101', '?delta=maybe']) {
       expectViewError(() => stream.handler({}, context(`/workbench/extensions/stream${query}`)), query.includes('extra') ? 'E_VALIDATION_FAILED' : 'E_VIEW_BAD_INPUT');
     }
 
@@ -1174,9 +1178,9 @@ test('Workbench extension stream validates bounds and emits changes until max ev
     ]);
     const first = framesOf(recorder);
     assert.equal(first.length, 1);
-    assert.equal(first[0]?.id, '1');
     assert.equal(first[0]?.event, 'snapshot');
     const firstData = JSON.parse(first[0]!.data) as WorkbenchExtensionStreamSnapshot;
+    assert.equal(first[0]?.id, firstData.digest);
     assert.equal(firstData.overview.available, false);
     assert.equal(firstData.digest, extensionObservationDigest(null));
 
@@ -1184,9 +1188,9 @@ test('Workbench extension stream validates bounds and emits changes until max ev
     await waitFor(() => framesOf(recorder).length >= 3);
     const frames = framesOf(recorder);
     assert.equal(frames[0]?.event, 'snapshot');
-    assert.equal(frames[1]?.id, '2');
     assert.equal(frames[1]?.event, 'snapshot');
     const secondData = JSON.parse(frames[1]!.data) as WorkbenchExtensionStreamSnapshot;
+    assert.equal(frames[1]?.id, secondData.digest);
     assert.equal(secondData.overview.available, true);
     assert.equal(secondData.overview.events.length, 1);
     assert.notEqual(secondData.digest, firstData.digest);
@@ -1204,6 +1208,165 @@ test('Workbench extension stream validates bounds and emits changes until max ev
     assert.equal(singleFrames[0]?.event, 'snapshot');
     assert.deepEqual(JSON.parse(singleFrames[1]!.data), { reason: 'max_events' });
     single.emitClose();
+  } finally {
+    captured.cleanup();
+  }
+});
+
+test('extension observation deltas carry only changed fields and event ids are digests', () => {
+  const base = sampleObservation();
+  const first = extensionObservationStreamSnapshot(base, 2);
+  assert.deepEqual(extensionObservationDelta(first, extensionObservationStreamSnapshot(base, 2)), null);
+  assert.deepEqual([...EXTENSION_OBSERVATION_FIELDS], [
+    'available',
+    'summary',
+    'slots',
+    'rollouts',
+    'events',
+    'approvals',
+    'leases',
+    'releases',
+  ]);
+  assert.equal(isExtensionObservationEventId(first.digest), true);
+  assert.equal(isExtensionObservationEventId('1'), false);
+  assert.equal(isExtensionObservationEventId(first.digest.toUpperCase()), false);
+  assert.equal(isExtensionObservationEventId(`${first.digest}0`), false);
+
+  const slots = [...base.slots];
+  slots[0] = {
+    ...slots[0]!,
+    state: 'loaded',
+    version: '1.0.0',
+    activeVersion: null,
+    standbyVersion: '1.0.0',
+  };
+  const nextObservation: WorkbenchExtensionObservation = {
+    ...base,
+    slots,
+    events: [
+      ...base.events,
+      { type: 'loaded', timestamp: 999, slotId: 'ai', nodeId: 'node-a', version: '1.0.0' },
+    ],
+  };
+  const next = extensionObservationStreamSnapshot(nextObservation, 2);
+  const delta = extensionObservationDelta(first, next);
+  assert.ok(delta !== null);
+  assert.equal(delta.from, first.digest);
+  assert.equal(delta.digest, next.digest);
+  assert.deepEqual([...delta.changed], ['summary', 'slots', 'events']);
+  assert.deepEqual(Object.keys(delta.patch).sort(), ['events', 'slots', 'summary']);
+  const merged = { ...first.overview, ...delta.patch };
+  assert.deepEqual(merged, next.overview);
+  assert.deepEqual(merged.events, next.overview.events);
+});
+
+test('Workbench extension stream resumes by digest and emits field deltas', async () => {
+  let observation: WorkbenchExtensionObservation | null = sampleObservation();
+  const captured = captureRoutes(() => observation);
+  try {
+    const stream = findRoute(captured.routes, 'GET', '/workbench/extensions/stream');
+    expectViewError(
+      () =>
+        stream.handler(
+          {},
+          context('/workbench/extensions/stream', { 'last-event-id': 'not-a-digest' }),
+        ),
+      'E_RESUME_UNAVAILABLE',
+      'resume marker',
+    );
+    const initialSnapshot = extensionObservationStreamSnapshot(observation, 1);
+    const resumed = replyOf(
+      stream.handler(
+        {},
+        context(
+          '/workbench/extensions/stream?delta=true&maxEvents=1&intervalMs=50&timeoutMs=2000&limit=1',
+          { 'last-event-id': initialSnapshot.digest },
+        ),
+      ),
+    );
+    const recorder = streamRecorder();
+    resumed.stream!(recorder);
+    assert.equal(framesOf(recorder).length, 0);
+
+    const slots = [...observation.slots];
+    slots[0] = { ...slots[0]!, state: 'active', busy: true };
+    observation = { ...observation, slots };
+    await waitFor(() => framesOf(recorder).length >= 2);
+    const frames = framesOf(recorder);
+    assert.equal(frames[0]?.event, 'delta');
+    const delta = JSON.parse(frames[0]!.data) as WorkbenchExtensionStreamDelta;
+    assert.equal(delta.from, initialSnapshot.digest);
+    assert.equal(frames[0]?.id, delta.digest);
+    assert.deepEqual([...delta.changed], ['summary', 'slots']);
+    assert.deepEqual(Object.keys(delta.patch).sort(), ['slots', 'summary']);
+    assert.equal(frames[1]?.event, 'closed');
+    assert.deepEqual(JSON.parse(frames[1]!.data), { reason: 'max_events' });
+    recorder.emitClose();
+
+    const stale = initialSnapshot.digest;
+    observation = {
+      ...observation,
+      slots: [...observation.slots].map((slot, index) =>
+        index === 0 ? { ...slot, state: 'loaded', busy: false } : slot,
+      ),
+    };
+    const staleReply = replyOf(
+      stream.handler(
+        {},
+        context('/workbench/extensions/stream?delta=true&maxEvents=1&intervalMs=50&timeoutMs=2000', {
+          'last-event-id': stale,
+        }),
+      ),
+    );
+    const staleRecorder = streamRecorder();
+    staleReply.stream!(staleRecorder);
+    const staleFrames = framesOf(staleRecorder);
+    assert.equal(staleFrames[0]?.event, 'snapshot');
+    const staleSnapshot = JSON.parse(staleFrames[0]!.data) as WorkbenchExtensionStreamSnapshot;
+    assert.equal(staleFrames[0]?.id, staleSnapshot.digest);
+    assert.notEqual(staleSnapshot.digest, stale);
+    assert.equal(staleSnapshot.overview.available, true);
+    assert.deepEqual(JSON.parse(staleFrames[1]!.data), { reason: 'max_events' });
+    staleRecorder.emitClose();
+  } finally {
+    captured.cleanup();
+  }
+});
+
+test('Workbench extension stream suppresses frames for digest-only changes outside visible slices', async () => {
+  let observation: WorkbenchExtensionObservation | null = sampleObservation();
+  const captured = captureRoutes(() => observation);
+  try {
+    const stream = findRoute(captured.routes, 'GET', '/workbench/extensions/stream');
+    const initial = extensionObservationStreamSnapshot(observation, 1);
+    const reply = replyOf(
+      stream.handler(
+        {},
+        context(
+          '/workbench/extensions/stream?delta=true&intervalMs=50&timeoutMs=250&maxEvents=2&limit=1',
+          { 'last-event-id': initial.digest },
+        ),
+      ),
+    );
+    const recorder = streamRecorder();
+    reply.stream!(recorder);
+    assert.equal(framesOf(recorder).length, 0);
+
+    const firstApproval = observation.approvals[0]!;
+    observation = {
+      ...observation,
+      approvals: [
+        { ...firstApproval, requestReason: `${firstApproval.requestReason ?? ''} edited` },
+        ...observation.approvals.slice(1),
+      ],
+    };
+    await waitFor(() => recorder.ended);
+    const frames = framesOf(recorder);
+    assert.equal(frames.length, 1);
+    assert.equal(frames[0]?.event, 'closed');
+    assert.equal(frames[0]?.id, null);
+    assert.deepEqual(JSON.parse(frames[0]!.data), { reason: 'timeout' });
+    recorder.emitClose();
   } finally {
     captured.cleanup();
   }

@@ -184,8 +184,14 @@ async function startServer(options: NovaServerOptions = {}): Promise<TestServer>
   };
 }
 
-async function call(base: string, method: string, path: string, body?: unknown): Promise<HttpResult> {
-  const init: RequestInit = { method, headers: {} };
+async function call(
+  base: string,
+  method: string,
+  path: string,
+  body?: unknown,
+  headers: Record<string, string> = {},
+): Promise<HttpResult> {
+  const init: RequestInit = { method, headers: { ...headers } };
   if (body !== undefined) {
     (init.headers as Record<string, string>)['content-type'] = 'application/json';
     init.body = JSON.stringify(body);
@@ -801,7 +807,7 @@ test('workbench extension stream emits snapshots on real lifecycle changes and c
   });
   try {
     const response = await fetch(
-      `${ts.base}/workbench/extensions/stream?intervalMs=50&timeoutMs=5000&maxEvents=2&limit=3`,
+      `${ts.base}/workbench/extensions/stream?intervalMs=50&timeoutMs=5000&maxEvents=2&limit=3&delta=false`,
     );
     const frames = await collectSse(response, async () => {
       const installed = await call(ts.base, 'POST', '/control/extensions/lifecycle/ai/install', {
@@ -810,23 +816,24 @@ test('workbench extension stream emits snapshots on real lifecycle changes and c
       assert.equal(installed.status, 200, installed.text);
     });
     assert.equal(frames.length, 3);
-    assert.equal(frames[0]?.id, '1');
     assert.equal(frames[0]?.event, 'snapshot');
     const first = JSON.parse(frames[0]!.data) as {
       digest: string;
       overview: Record<string, unknown>;
     };
+    assert.equal(frames[0]?.id, first.digest);
+    assert.match(first.digest, /^[0-9a-f]{64}$/);
     assert.equal(first.overview['available'], true);
     assert.equal(
       recordsOf(first.overview['slots']).every((slot) => slot['state'] === 'absent'),
       true,
     );
-    assert.equal(frames[1]?.id, '2');
     assert.equal(frames[1]?.event, 'snapshot');
     const second = JSON.parse(frames[1]!.data) as {
       digest: string;
       overview: Record<string, unknown>;
     };
+    assert.equal(frames[1]?.id, second.digest);
     assert.notEqual(second.digest, first.digest);
     assert.equal(slotOf(second.overview, 'ai')['state'], 'installed');
     assert.equal(slotOf(second.overview, 'ai')['version'], '1.0.0');
@@ -860,10 +867,141 @@ test('workbench extension stream emits snapshots on real lifecycle changes and c
     const frames = await collectSse(response);
     assert.equal(frames.length, 2);
     const snapshot = JSON.parse(frames[0]!.data) as { digest: string; overview: Record<string, unknown> };
+    assert.equal(frames[0]?.id, snapshot.digest);
     assert.equal(snapshot.overview['available'], false);
     assert.deepEqual(snapshot.overview['slots'], []);
     assert.deepEqual(JSON.parse(frames[1]!.data), { reason: 'max_events' });
   } finally {
     await unconfigured.close();
+  }
+});
+
+test('workbench extension stream rejects invalid resume markers and falls back to snapshots', async () => {
+  const registry = await startRegistry();
+  registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  const ts = await startServer({
+    extensionLifecycle: {
+      nodeId: 'node-wb-resume',
+      registries: [{ url: registry.url }],
+    },
+  });
+  try {
+    const invalid = await call(
+      ts.base,
+      'GET',
+      '/workbench/extensions/stream?delta=true',
+      undefined,
+      { 'last-event-id': 'not-a-digest' },
+    );
+    assertProblem(invalid, 409, 'E_RESUME_UNAVAILABLE');
+    assert.match(String(invalid.json?.['detail']), /resume marker/);
+    const context = invalid.json?.['context'] as Record<string, unknown>;
+    assert.equal(context['lastEventId'], 'not-a-digest');
+
+    const stale = '0'.repeat(64);
+    const response = await fetch(
+      `${ts.base}/workbench/extensions/stream?intervalMs=50&timeoutMs=2000&maxEvents=1&delta=true`,
+      { headers: { 'last-event-id': stale } },
+    );
+    const frames = await collectSse(response);
+    assert.equal(frames.length, 2);
+    assert.equal(frames[0]?.event, 'snapshot');
+    const snapshot = JSON.parse(frames[0]!.data) as {
+      digest: string;
+      overview: Record<string, unknown>;
+    };
+    assert.match(snapshot.digest, /^[0-9a-f]{64}$/);
+    assert.notEqual(snapshot.digest, stale);
+    assert.equal(frames[0]?.id, snapshot.digest);
+    assert.equal(snapshot.overview['available'], true);
+    assert.equal(slotOf(snapshot.overview, 'ai')['state'], 'absent');
+    assert.equal(frames[1]?.event, 'closed');
+    assert.equal(frames[1]?.id, null);
+    assert.deepEqual(JSON.parse(frames[1]!.data), { reason: 'max_events' });
+
+    assertProblem(
+      await call(ts.base, 'GET', '/workbench/extensions/stream?delta=maybe'),
+      422,
+      'E_VIEW_BAD_INPUT',
+    );
+  } finally {
+    await ts.close();
+    await registry.close();
+  }
+});
+
+test('workbench extension stream resumes by digest and emits field deltas', async () => {
+  const registry = await startRegistry();
+  registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  const ts = await startServer({
+    extensionLifecycle: {
+      nodeId: 'node-wb-delta',
+      registries: [{ url: registry.url }],
+    },
+  });
+  try {
+    const baselineResponse = await fetch(
+      `${ts.base}/workbench/extensions/stream?maxEvents=1&timeoutMs=2000`,
+    );
+    const baselineFrames = await collectSse(baselineResponse);
+    assert.equal(baselineFrames.length, 2);
+    const baseline = JSON.parse(baselineFrames[0]!.data) as {
+      digest: string;
+      overview: Record<string, unknown>;
+    };
+    assert.equal(baselineFrames[0]?.id, baseline.digest);
+    assert.equal(baselineFrames[1]?.event, 'closed');
+
+    const resumedResponse = await fetch(
+      `${ts.base}/workbench/extensions/stream?intervalMs=50&timeoutMs=3000&maxEvents=1&delta=true`,
+      { headers: { 'last-event-id': baseline.digest } },
+    );
+    const install = await call(
+      ts.base,
+      'POST',
+      '/control/extensions/lifecycle/ai/install',
+      { version: '1.0.0' },
+    );
+    assert.equal(install.status, 200, install.text);
+    const frames = await collectSse(resumedResponse);
+    assert.equal(frames.length, 2);
+    assert.equal(frames[0]?.event, 'delta');
+    const delta = JSON.parse(frames[0]!.data) as {
+      from: string;
+      digest: string;
+      changed: string[];
+      patch: Record<string, unknown>;
+    };
+    assert.equal(frames[0]?.id, delta.digest);
+    assert.equal(delta.from, baseline.digest);
+    assert.notEqual(delta.digest, baseline.digest);
+    assert.match(delta.digest, /^[0-9a-f]{64}$/);
+    assert.deepEqual(delta.changed, ['summary', 'slots', 'events']);
+    assert.deepEqual(Object.keys(delta.patch), ['summary', 'slots', 'events']);
+    assert.equal(delta.patch['available'], undefined);
+    assert.equal(slotOf(delta.patch, 'ai')['state'], 'installed');
+    assert.equal(slotOf(delta.patch, 'ai')['version'], '1.0.0');
+    assert.equal(
+      (delta.patch['summary'] as Record<string, unknown>)['available'],
+      true,
+    );
+    const merged = { ...baseline.overview, ...delta.patch };
+    const currentResponse = await fetch(
+      `${ts.base}/workbench/extensions/stream?maxEvents=1&timeoutMs=2000`,
+    );
+    const currentFrames = await collectSse(currentResponse);
+    const current = JSON.parse(currentFrames[0]!.data) as {
+      digest: string;
+      overview: Record<string, unknown>;
+    };
+    assert.equal(current.digest, delta.digest);
+    assert.deepEqual(current.overview, merged);
+    assert.equal(currentFrames[0]?.id, delta.digest);
+    assert.equal(frames[1]?.event, 'closed');
+    assert.equal(frames[1]?.id, null);
+    assert.deepEqual(JSON.parse(frames[1]!.data), { reason: 'max_events' });
+  } finally {
+    await ts.close();
+    await registry.close();
   }
 });

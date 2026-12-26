@@ -6626,6 +6626,91 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6bp corrections (Workbench extension observation stream resume and field deltas)
+
+- **Gap.** The D-N6bl stream sent monotonic sequence ids and only full snapshots,
+  so a reconnecting client could not resume from the last frame it saw, and every
+  change re-sent the whole overview. The reference panel also showed only the
+  slot table and pending approvals, so rollouts, upgrade leases and lifecycle
+  events were fetched and projected but never visible, and a live stream that
+  ended simply stopped updating the panel.
+- **Implementation.** `packages/extensions/workbench/src/observability.ts` adds
+  the frozen `EXTENSION_OBSERVATION_FIELDS` tuple (`available`, `summary`,
+  `slots`, `rollouts`, `events`, `approvals`, `leases`, `releases`), the
+  `WorkbenchExtensionObservationField` type, `EXTENSION_OBSERVATION_EVENT_ID_PATTERN`
+  (`/^[0-9a-f]{64}$/`), `isExtensionObservationEventId`, the
+  `WorkbenchExtensionStreamDelta` interface (`from`, `digest`, `changed`,
+  `patch`) and `extensionObservationDelta(previous, next)`, which compares the
+  eight fields canonically, returns `null` when all are equal and otherwise
+  returns a frozen delta whose `patch` contains only changed fields in fixed
+  order. `packages/extensions/workbench/src/gateway.ts` extends
+  `GET /workbench/extensions/stream`: the closed query key set adds `delta`
+  (only `true` or `false`, otherwise `422 E_VIEW_BAD_INPUT`); the
+  `Last-Event-ID` header must be a 64-hex digest or the route answers
+  `409 E_RESUME_UNAVAILABLE` with the marker in `detail` and
+  `context.lastEventId`; data frames use the observation digest as their SSE
+  `id`; a resume marker equal to the current initial digest suppresses the first
+  frame and only later changes emit, while a stale valid digest receives a full
+  `snapshot`; with `delta=true` later changes emit `event: delta` with
+  `{from, digest, changed, patch}`, otherwise a full `snapshot`; `closed` frames
+  stay id-less, `maxEvents` counts only emitted data frames, and
+  `WorkbenchStreamResponse` gains an optional `flushHeaders` hook called after
+  `writeHead` so a suppressed-first-frame resume completes headers immediately.
+  The reference page (`ui/index.html`, `app.mjs`, `style.css`) adds Rollouts
+  (`Slot`, `Version`, `Policy`, `Phase`, `Confirmed`, `Ready`, `Reason`),
+  Upgrade leases (`Slot`, `Active`, `Retiring`, `Revoked`) and Recent events
+  (`ISO | slotId | type | version | nodeId`) views, `renderExtensionTable` with
+  empty rows (`No slots.`, `No rollouts.`, `No upgrade leases.`, `No recent
+  events.`) and keyboard-focusable, labelled table regions. Live mode consumes
+  `delta=true`, keeps the local overview and digest, applies a delta only when
+  `payload.from` matches the local digest (otherwise clears state and reloads
+  via `GET /workbench/extensions`), reconnects in a loop while not aborted with
+  `last-event-id`, and turns JSON error envelopes into `code: detail` messages.
+- **Semantics and boundaries.** Event ids are content-addressed SHA-256 digests
+  of the canonical observation, so a client can only resume from a state the
+  node still holds; a digest that is valid but stale gets a fresh full snapshot
+  rather than an invented diff, and a malformed marker is refused before the
+  stream opens. Deltas are top-level field replacements: a changed array is
+  replaced whole, not merged element by element, and an observation change that
+  does not alter any field visible under the request `limit` advances the digest
+  without emitting a frame. Resume does not replay missed frames: the first
+  frame after a matching marker is the next actual change, and if nothing
+  changes the stream ends on `timeout`. The source is still polled at
+  `intervalMs` inside one process (no push bus), and the response keeps the
+  existing read permission and closed query-key rules.
+- **Tests and evidence.** `packages/extensions/workbench/test/extension-observability.test.ts`
+  grows from 15 to 18 tests: canonical field-order delta, `null` for identical
+  observations, digest validator matrix (`1`, uppercase and 65 characters
+  refused), resume error `E_RESUME_UNAVAILABLE`, suppressed first frame followed
+  by a delta frame whose patch reproduces the next snapshot, stale digest
+  snapshot fallback, digest-only changes outside the visible limit emitting no
+  frame and ending on `timeout`. `packages/node/test/workbench-extensions-http.test.ts`
+  grows from 6 to 8 real HTTP tests: real streams assert digest ids, the
+  `409 E_RESUME_UNAVAILABLE` envelope, stale snapshot fallback, suppressed first
+  frame and a field delta merged to the next full overview, and `delta=maybe`
+  answering `422 E_VIEW_BAD_INPUT`. The two Chromium tests cover the new
+  Rollouts, Upgrade leases and Recent events views (with a real upgrade lease),
+  a form-driven rolling update producing a promoted rollout, a delta-pushed
+  pending approval, a forced reconnect observed with a 64-hex `last-event-id`,
+  zero axe violations and a 420px viewport without horizontal overflow with
+  populated tables. `npm run verify` exits 0 with 1272 tests (1271 pass, one
+  `psql` skip, zero fail), 156/156 files at or above 95 percent in every
+  dimension (128 at 100 percent; `workbench/src/gateway.ts` and
+  `workbench/src/observability.ts` 100/100/100/100, `node/src/http/server.ts`
+  99.56/99.56/100/98.53), lint clean across 358 modules and layout gate 11
+  packages with zero deviations; `npm run verify:sparql` readback is unchanged
+  (68/68, 41/41, 327/327 with four RIF, 42/42, 21/21, 94/94; `rdf 3/3`,
+  `rdfs 36/36`, `d 1/1`, `owl-direct 18/18`, `owl-rdf-based 8/8`).
+- **Honest remaining.** The stream still polls the in-process observation
+  without a push bus or retained event log, so resume is state-reconciliation
+  (current digest) rather than replay of missed frames, and it carries no
+  heartbeat comments; deltas replace whole top-level arrays; the panel shows
+  rollout and lease tables plus an event list but no rollout timeline chart,
+  lease Gantt chart, upgrade audit page or release manifest body; single-node
+  URL/actions remain without cross-node coordination, idempotency keys or
+  dry-run previews, and upstream 3.3.0 lifecycle features, RIF, D-O3 packages,
+  real-endpoint ablations and the npm release remain open.
+
 ## D-N6bo corrections (Workbench extension lifecycle action routes and panel form)
 
 - **Gap.** D-N6bl let the Workbench panel observe extensions and decide pending

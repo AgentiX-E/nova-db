@@ -13,6 +13,9 @@ const extensionsStatusEl = document.querySelector('#extensions-status');
 const extensionsErrorEl = document.querySelector('#extensions-error');
 const extensionsSummaryEl = document.querySelector('#extensions-summary');
 const extensionsSlotsBodyEl = document.querySelector('#extensions-slots-body');
+const extensionsRolloutsBodyEl = document.querySelector('#extensions-rollouts-body');
+const extensionsLeasesBodyEl = document.querySelector('#extensions-leases-body');
+const extensionsEventsEl = document.querySelector('#extensions-events');
 const extensionsApprovalsEl = document.querySelector('#extensions-approvals');
 const extensionsActionFormEl = document.querySelector('#extensions-action-form');
 const extensionsActionSlotEl = document.querySelector('#extensions-action-slot');
@@ -728,26 +731,83 @@ async function runView(event) {
   }
 }
 
+function renderExtensionTable(bodyEl, rows, emptyText, columns) {
+  if (rows.length === 0) {
+    const row = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = columns;
+    cell.textContent = emptyText;
+    row.append(cell);
+    bodyEl.replaceChildren(row);
+    return;
+  }
+  bodyEl.replaceChildren(
+    ...rows.map((cells) => {
+      const row = document.createElement('tr');
+      for (const text of cells) {
+        const cell = document.createElement('td');
+        cell.textContent = text;
+        row.append(cell);
+      }
+      return row;
+    }),
+  );
+}
+
 function renderExtensions(results) {
   const summary = results.summary;
   extensionsSummaryEl.textContent = `Slots ${summary.slots.total} (busy ${summary.slots.busy}) | pending approvals ${summary.pendingApprovals} of ${summary.approvals} (expired ${summary.expiredApprovals}) | rollouts ${summary.rollouts} (ready ${summary.readyRollouts}) | events ${summary.events} | leases ${summary.leases}`;
-  const rows = results.slots.map((slot) => {
-    const row = document.createElement('tr');
-    const cells = [
+  renderExtensionTable(
+    extensionsSlotsBodyEl,
+    results.slots.map((slot) => [
       slot.slotId,
       slot.state,
       slot.version ?? '-',
       slot.installedVersions.length === 0 ? '-' : slot.installedVersions.join(', '),
       slot.busy ? 'yes' : 'no',
-    ];
-    for (const text of cells) {
-      const cell = document.createElement('td');
-      cell.textContent = text;
-      row.append(cell);
-    }
-    return row;
-  });
-  extensionsSlotsBodyEl.replaceChildren(...rows);
+    ]),
+    'No slots.',
+    5,
+  );
+  renderExtensionTable(
+    extensionsRolloutsBodyEl,
+    (results.rollouts ?? []).map((rollout) => [
+      rollout.slotId,
+      rollout.version,
+      rollout.policy,
+      rollout.phase,
+      `${rollout.confirmed.length}/${rollout.nodes.length}`,
+      rollout.ready ? 'yes' : 'no',
+      rollout.reason ?? '-',
+    ]),
+    'No rollouts.',
+    7,
+  );
+  renderExtensionTable(
+    extensionsLeasesBodyEl,
+    (results.leases ?? []).map((lease) => [
+      lease.slotId,
+      lease.active ?? '-',
+      lease.retiring ?? '-',
+      lease.revoked.length === 0 ? '-' : lease.revoked.join(', '),
+    ]),
+    'No upgrade leases.',
+    4,
+  );
+  const events = results.events ?? [];
+  if (events.length === 0) {
+    const item = document.createElement('li');
+    item.textContent = 'No recent events.';
+    extensionsEventsEl.replaceChildren(item);
+  } else {
+    extensionsEventsEl.replaceChildren(
+      ...events.map((event) => {
+        const item = document.createElement('li');
+        item.textContent = `${new Date(event.timestamp).toISOString()} | ${event.slotId} | ${event.type} | ${event.version} | ${event.nodeId}`;
+        return item;
+      }),
+    );
+  }
   const pending = results.approvals.filter((approval) => approval.state === 'pending');
   if (pending.length === 0) {
     const item = document.createElement('li');
@@ -854,26 +914,53 @@ async function runExtensionAction(event) {
 }
 
 let extensionLiveAbort = null;
+let extensionLiveOverview = null;
+let extensionLiveDigest = null;
 
 function setExtensionLive(active) {
   extensionsLiveEl.setAttribute('aria-pressed', active ? 'true' : 'false');
   extensionsLiveEl.textContent = active ? 'Stop live' : 'Live updates';
 }
 
+function setExtensionLiveStatus(overview) {
+  extensionsStatusEl.dataset.state = 'ready';
+  extensionsStatusEl.textContent = overview.available
+    ? `Live: ${overview.summary.slots.total} slots, ${overview.summary.pendingApprovals} pending approvals.`
+    : 'Extensions observation is not configured on this node.';
+}
+
 function handleExtensionFrame(frame) {
+  let frameId = null;
   let eventName = 'message';
   let data = '';
   for (const line of frame.split('\n')) {
-    if (line.startsWith('event:')) eventName = line.slice(6).trim();
+    if (line.startsWith('id:')) frameId = line.slice(3).trim();
+    else if (line.startsWith('event:')) eventName = line.slice(6).trim();
     else if (line.startsWith('data:')) data += line.slice(5).trim();
   }
-  if (eventName !== 'snapshot' || data.length === 0) return;
-  const payload = JSON.parse(data);
-  renderExtensions(payload.overview);
-  extensionsStatusEl.dataset.state = 'ready';
-  extensionsStatusEl.textContent = payload.overview.available
-    ? `Live: ${payload.overview.summary.slots.total} slots, ${payload.overview.summary.pendingApprovals} pending approvals.`
-    : 'Extensions observation is not configured on this node.';
+  if (data.length === 0) return;
+  if (eventName === 'snapshot') {
+    const payload = JSON.parse(data);
+    extensionLiveOverview = payload.overview;
+    extensionLiveDigest = frameId ?? payload.digest;
+    renderExtensions(payload.overview);
+    setExtensionLiveStatus(payload.overview);
+    return;
+  }
+  if (eventName === 'delta') {
+    const payload = JSON.parse(data);
+    if (extensionLiveOverview === null || payload.from !== extensionLiveDigest) {
+      extensionLiveOverview = null;
+      extensionLiveDigest = null;
+      void loadExtensions();
+      return;
+    }
+    const merged = { ...extensionLiveOverview, ...payload.patch };
+    extensionLiveOverview = merged;
+    extensionLiveDigest = frameId ?? payload.digest;
+    renderExtensions(merged);
+    setExtensionLiveStatus(merged);
+  }
 }
 
 async function startExtensionLive() {
@@ -882,26 +969,39 @@ async function startExtensionLive() {
   extensionLiveAbort = controller;
   setExtensionLive(true);
   try {
-    const response = await fetch(
-      '/workbench/extensions/stream?intervalMs=250&timeoutMs=120000&maxEvents=100',
-      { headers: { 'x-nova-tenant': tenant }, signal: controller.signal },
-    );
-    if (!response.ok || response.body === null) {
-      throw new Error(`live stream failed with HTTP ${response.status}`);
-    }
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    for (;;) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      buffer += decoder.decode(chunk.value, { stream: true });
-      let index = buffer.indexOf('\n\n');
-      while (index >= 0) {
-        const frame = buffer.slice(0, index);
-        buffer = buffer.slice(index + 2);
-        if (frame.length > 0) handleExtensionFrame(frame);
-        index = buffer.indexOf('\n\n');
+    while (!controller.signal.aborted) {
+      const headers = { 'x-nova-tenant': tenant };
+      if (extensionLiveDigest !== null) headers['last-event-id'] = extensionLiveDigest;
+      const response = await fetch(
+        '/workbench/extensions/stream?intervalMs=250&timeoutMs=120000&maxEvents=100&delta=true',
+        { headers, signal: controller.signal },
+      );
+      if (!response.ok || response.body === null) {
+        let detail = `live stream failed with HTTP ${response.status}`;
+        try {
+          const payload = await response.json();
+          if (payload && typeof payload === 'object' && typeof payload.code === 'string') {
+            detail = `${payload.code}: ${payload.detail ?? payload.title ?? ''}`.trim();
+          }
+        } catch {
+          // Keep the HTTP status when the refusal has no JSON envelope.
+        }
+        throw new Error(detail);
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        let index = buffer.indexOf('\n\n');
+        while (index >= 0) {
+          const frame = buffer.slice(0, index);
+          buffer = buffer.slice(index + 2);
+          if (frame.length > 0) handleExtensionFrame(frame);
+          index = buffer.indexOf('\n\n');
+        }
       }
     }
   } catch (error) {
