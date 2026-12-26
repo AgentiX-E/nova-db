@@ -260,6 +260,8 @@ function projectApproval(
     escalatedAt: record.escalatedAt ?? null,
     escalatedTemplate: record.escalatedTemplate ?? null,
     escalationCount: record.escalationCount ?? 0,
+    nearDueAlarmDeadlineAt: record.nearDueAlarmDeadlineAt ?? null,
+    expiredAlarmDeadlineAt: record.expiredAlarmDeadlineAt ?? null,
   };
 }
 

@@ -240,8 +240,8 @@ test('approval ledger records escalations, renews TTL and validates escalation i
       (error as NovaError).context?.['state'] === 'rejected',
   );
 
-  // A schema-6 document round-trips the escalation fields, schema 4 still loads
-  // and rewrites as schema 6, and malformed escalation fields reject the record.
+  // A schema-7 document round-trips the escalation fields, schema 4 still loads
+  // and rewrites as schema 7, and malformed escalation fields reject the record.
   const dir = tempDir();
   try {
     const file = join(dir, EXTENSION_APPROVAL_FILE);
@@ -250,7 +250,7 @@ test('approval ledger records escalations, renews TTL and validates escalation i
     assert.equal(fromV4.get('approval-1')?.escalatedAt, undefined);
     fromV4.markReminded('approval-1', 1_100);
     const writtenDoc = readFileSync(file, 'utf8');
-    assert.equal((JSON.parse(writtenDoc) as { schema: number }).schema, 6);
+    assert.equal((JSON.parse(writtenDoc) as { schema: number }).schema, 7);
 
     const escalatedStored = baseStored({
       requiredApprovals: 2,
@@ -792,8 +792,8 @@ test('HTTP escalation route persists, observes and survives a restart', async ()
       schema: number;
       records: readonly Record<string, unknown>[];
     };
-    assert.equal(stored.schema, 6);
-    assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 6);
+    assert.equal(stored.schema, 7);
+    assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 7);
     assert.equal(stored.records[0]?.['escalatedAt'], escalated['escalatedAt']);
     assert.equal(stored.records[0]?.['escalatedTemplate'], 'review');
     assert.equal(stored.records[0]?.['escalationCount'], 1);

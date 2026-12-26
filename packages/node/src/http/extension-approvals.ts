@@ -66,9 +66,10 @@
  * empty ledger; a file that is unreadable, malformed or holds an invalid record
  * fails startup with `E_EXTENSION_APPROVAL_STORE_FAILED` or
  * `E_EXTENSION_APPROVAL_STORE_CORRUPT` rather than silently forgetting which
- * actions were approved. Schemas 1 through 5 still load; a schema-1 single
+ * actions were approved. Schemas 1 through 6 still load; a schema-1 single
  * decision is projected into one signature, schema-5 escalations count as level
- * one and the next write upgrades the file to the current schema.
+ * one, schema-6 ledgers lack alarm delivery markers and the next write upgrades
+ * the file to the current schema.
  */
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -113,7 +114,7 @@ export const MAX_EXTENSION_APPROVAL_RECORDS = 500;
 export const EXTENSION_APPROVAL_FILE = 'extension-approvals.json';
 
 /** Schema version written to a ledger file. */
-export const EXTENSION_APPROVAL_STORE_SCHEMA = 6;
+export const EXTENSION_APPROVAL_STORE_SCHEMA = 7;
 
 /** Oldest ledger schema still accepted on read; schema 1 records gain a derived single signature. */
 const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA = 1;
@@ -129,6 +130,9 @@ const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V4 = 4;
 
 /** Schema 5 ledgers lack an escalation count and read stamped escalations as level one. */
 const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V5 = 5;
+
+/** Schema 6 ledgers lack alarm delivery markers and read with none recorded. */
+const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V6 = 6;
 
 /** How long a pending approval stays actionable when no TTL is configured. */
 export const DEFAULT_EXTENSION_APPROVAL_TTL_MS = 86_400_000;
@@ -205,6 +209,15 @@ export const DEFAULT_EXTENSION_APPROVAL_LOCK_STALE_MS = DEFAULT_EXTENSION_LEDGER
 /** Oldest approval-ledger lock age a deployment may configure before reclaiming it. */
 export const MAX_EXTENSION_APPROVAL_LOCK_STALE_MS = MAX_EXTENSION_LEDGER_LOCK_STALE_MS;
 
+/** Default interval between approval SLA alarm scans. */
+export const DEFAULT_EXTENSION_APPROVAL_ALARM_INTERVAL_MS = 30_000;
+
+/** Shortest approval SLA alarm scan interval a deployment may configure. */
+export const MIN_EXTENSION_APPROVAL_ALARM_INTERVAL_MS = 100;
+
+/** Longest approval SLA alarm scan interval a deployment may configure. */
+export const MAX_EXTENSION_APPROVAL_ALARM_INTERVAL_MS = 3_600_000;
+
 /** Default interval between background approval-expiry sweeps. */
 export const DEFAULT_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS = 60_000;
 
@@ -237,7 +250,9 @@ const APPROVAL_SETTINGS_KEYS = new Set([
   'roles',
   'routing',
   'reminder',
+  'alarms',
 ]);
+const APPROVAL_ALARM_KEYS = new Set(['intervalMs', 'nearDue', 'expired']);
 const APPROVAL_POLICY_KEYS = new Set([
   'requiredApprovals',
   'approvers',
@@ -298,6 +313,8 @@ const STORED_APPROVAL_KEYS = new Set([
   'escalatedAt',
   'escalatedTemplate',
   'escalationCount',
+  'nearDueAlarmDeadlineAt',
+  'expiredAlarmDeadlineAt',
 ]);
 const STORED_SIGNATURE_KEYS = new Set(['approver', 'decidedAt', 'reason']);
 
@@ -359,6 +376,25 @@ export interface ExtensionLifecycleApprovalEscalation {
   readonly escalatedAt: number;
 }
 
+/** Which SLA threshold an approval alarm reports. */
+export type ExtensionApprovalAlarmKind = 'near-due' | 'expired';
+
+/** Context handed to a gate when a pending approval nears or passes its deadline. */
+export interface ExtensionLifecycleApprovalAlarm {
+  /** The approval the alarm is about. */
+  readonly approvalId: string;
+  /** Whether the active deadline is approaching or already passed. */
+  readonly kind: ExtensionApprovalAlarmKind;
+  /** Epoch ms when the action was first requested. */
+  readonly requestedAt: number;
+  /** Epoch ms of the deadline window this alarm covers. */
+  readonly deadlineAt: number;
+  /** Epoch ms when this alarm is being delivered. */
+  readonly emittedAt: number;
+  /** Milliseconds left until the deadline at emission time; negative once expired. */
+  readonly remainingMs: number;
+}
+
 /** A port a deployment implements to approve lifecycle actions. */
 export interface ExtensionLifecycleGate {
   authorize(
@@ -382,6 +418,15 @@ export interface ExtensionLifecycleGate {
   escalate?(
     request: ExtensionLifecycleApprovalRequest,
     escalation: ExtensionLifecycleApprovalEscalation,
+  ): Promise<void> | void;
+  /**
+   * Optional alarm port. When provided, NovaDB delivers one near-due alarm
+   * and one expired alarm per deadline window; a failure from this call leaves
+   * the window unmarked so a later scan retries it.
+   */
+  alarm?(
+    request: ExtensionLifecycleApprovalRequest,
+    alarm: ExtensionLifecycleApprovalAlarm,
   ): Promise<void> | void;
 }
 
@@ -493,6 +538,16 @@ export interface ExtensionApprovalReminderSettings {
   readonly levels?: readonly ExtensionApprovalReminderLevel[];
 }
 
+/** Approval SLA alarm delivery settings for pending and expired approvals. */
+export interface ExtensionApprovalAlarmSettings {
+  /** Scan interval between alarm passes, in milliseconds. */
+  readonly intervalMs?: number;
+  /** Deliver near-due alarms for pending approvals inside the near-due window; defaults to true. */
+  readonly nearDue?: boolean;
+  /** Deliver expired alarms once an approval passes its deadline; defaults to true. */
+  readonly expired?: boolean;
+}
+
 /** Settings for gating lifecycle actions; `actions` defaults to every action. */
 export interface ExtensionApprovalSettings {
   readonly gate: ExtensionLifecycleGate;
@@ -501,6 +556,8 @@ export interface ExtensionApprovalSettings {
   readonly ttlMs?: number;
   /** Lead time before a pending deadline at which the request counts as near due, in milliseconds. */
   readonly nearDueMs?: number;
+  /** SLA alarm delivery through the gate's `alarm` port. */
+  readonly alarms?: ExtensionApprovalAlarmSettings;
   /** Distinct approvals required before a pending request runs; defaults to one. */
   readonly requiredApprovals?: number;
   /** Actors allowed to approve or reject, or `@group` references; omitted lets any actor decide. */
@@ -546,6 +603,13 @@ export interface ResolvedExtensionApprovalTemplate {
   readonly policies: Readonly<Partial<Record<ExtensionLifecycleAction, ResolvedExtensionApprovalPolicy>>>;
 }
 
+/** Parsed alarm settings with defaults materialised. */
+export interface ResolvedExtensionApprovalAlarm {
+  readonly intervalMs: number;
+  readonly nearDue: boolean;
+  readonly expired: boolean;
+}
+
 /** Parsed reminder settings with defaults materialised. */
 export interface ResolvedExtensionApprovalReminder {
   readonly intervalMs: number;
@@ -581,6 +645,8 @@ export interface ResolvedExtensionApprovalSettings {
   readonly routing: readonly ExtensionApprovalRoute[];
   /** Resolved reminder policy, absent when reminders are not configured. */
   readonly reminder?: ResolvedExtensionApprovalReminder;
+  /** Resolved SLA alarm settings, absent when alarms are not configured. */
+  readonly alarms?: ResolvedExtensionApprovalAlarm;
   readonly forbidSelfApproval: boolean;
 }
 
@@ -622,6 +688,10 @@ export interface ExtensionApprovalRecord {
   readonly escalatedTemplate?: string;
   /** How many escalation levels have been applied; absent when never escalated. */
   readonly escalationCount?: number;
+  /** Deadline window for which the near-due alarm was delivered, if ever. */
+  readonly nearDueAlarmDeadlineAt?: number;
+  /** Expiry instant for which the expired alarm was delivered, if ever. */
+  readonly expiredAlarmDeadlineAt?: number;
 }
 
 /** Approval record paired with its derived deadline, as exposed by the lifecycle surface and control API. */
@@ -700,6 +770,24 @@ export interface ExtensionApprovalReminderOptions {
   readonly levels?: readonly ExtensionApprovalReminderLevel[];
   /** Resolved templates used to resolve each escalation template's policy per action. */
   readonly templates?: Readonly<Record<string, ResolvedExtensionApprovalTemplate>>;
+}
+
+/** Options for one periodic approval SLA alarm notifier. */
+export interface ExtensionApprovalAlarmNotifierOptions {
+  /** Ledger whose pending and expired records are scanned for alarms. */
+  readonly ledger: ExtensionApprovalLedger;
+  /** Gate that receives alarms; must implement `alarm`. */
+  readonly gate: ExtensionLifecycleGate;
+  /** Interval between alarm scans, in milliseconds; defaults to thirty seconds. */
+  readonly intervalMs?: number;
+  /** Whether near-due alarms are delivered; defaults to true. */
+  readonly nearDue?: boolean;
+  /** Whether expired alarms are delivered; defaults to true. */
+  readonly expired?: boolean;
+  /** Lead time before a deadline used to classify near-due records, in milliseconds. */
+  readonly nearDueMs?: number;
+  /** Clock used to scan and stamp alarms; defaults to `Date.now`. */
+  readonly now?: () => number;
 }
 
 /** Parsed body of an approve or reject request. */
@@ -1447,6 +1535,45 @@ function parseApprovalReminderSettings(
   });
 }
 
+/** Validate approval SLA alarm settings: bounded scan interval and kind switches. */
+function parseApprovalAlarmSettings(raw: unknown): ResolvedExtensionApprovalAlarm {
+  if (!isPlainObject(raw)) {
+    throw new ConfigError('extensionLifecycle.approvals.alarms', 'must be an object');
+  }
+  for (const key of Object.keys(raw)) {
+    if (!APPROVAL_ALARM_KEYS.has(key)) {
+      throw new ConfigError(`extensionLifecycle.approvals.alarms.${key}`, 'is not a supported field');
+    }
+  }
+  const rawInterval = raw['intervalMs'];
+  const intervalMs =
+    rawInterval === undefined
+      ? DEFAULT_EXTENSION_APPROVAL_ALARM_INTERVAL_MS
+      : parseBoundedInteger(
+          rawInterval,
+          'extensionLifecycle.approvals.alarms.intervalMs',
+          MIN_EXTENSION_APPROVAL_ALARM_INTERVAL_MS,
+          MAX_EXTENSION_APPROVAL_ALARM_INTERVAL_MS,
+        );
+  let nearDue = true;
+  const rawNearDue = raw['nearDue'];
+  if (rawNearDue !== undefined) {
+    if (typeof rawNearDue !== 'boolean') {
+      throw new ConfigError('extensionLifecycle.approvals.alarms.nearDue', 'must be a boolean');
+    }
+    nearDue = rawNearDue;
+  }
+  let expired = true;
+  const rawExpired = raw['expired'];
+  if (rawExpired !== undefined) {
+    if (typeof rawExpired !== 'boolean') {
+      throw new ConfigError('extensionLifecycle.approvals.alarms.expired', 'must be a boolean');
+    }
+    expired = rawExpired;
+  }
+  return Object.freeze({ intervalMs, nearDue, expired });
+}
+
 /** Validate named slot templates and resolve their defaults and per-action overrides. */
 function parseApprovalTemplates(
   raw: unknown,
@@ -1880,6 +2007,17 @@ export function parseExtensionApprovalSettings(value: unknown): ResolvedExtensio
       );
     }
   }
+  const rawAlarms = value['alarms'];
+  let alarms: ResolvedExtensionApprovalAlarm | undefined;
+  if (rawAlarms !== undefined) {
+    alarms = parseApprovalAlarmSettings(rawAlarms);
+    if (typeof gate.alarm !== 'function') {
+      throw new ConfigError(
+        'extensionLifecycle.approvals.alarms',
+        'requires a gate with an alarm function',
+      );
+    }
+  }
   return Object.freeze({
     gate,
     actions,
@@ -1894,6 +2032,7 @@ export function parseExtensionApprovalSettings(value: unknown): ResolvedExtensio
     ...(rolesConfigured === undefined ? {} : { roles: rolesConfigured }),
     routing,
     ...(reminder === undefined ? {} : { reminder }),
+    ...(alarms === undefined ? {} : { alarms }),
     forbidSelfApproval,
   });
 }
@@ -2091,6 +2230,17 @@ export function createWebhookExtensionGate(options: WebhookExtensionGateOptions)
         'x-nova-approval-escalation': escalation.template,
       });
       // An escalation only routes the request to its next level; its answer body is ignored.
+    },
+    async alarm(
+      request: ExtensionLifecycleApprovalRequest,
+      alarm: ExtensionLifecycleApprovalAlarm,
+    ): Promise<void> {
+      await post(request, {
+        'x-nova-approval-id': alarm.approvalId,
+        'x-nova-approval-alarm': alarm.kind,
+        'x-nova-approval-deadline': String(alarm.deadlineAt),
+      });
+      // An alarm only notifies the external system; its answer body is ignored.
     },
   });
 }
@@ -2393,6 +2543,32 @@ function parseStoredApprovalRecord(value: unknown, schema: number): ExtensionApp
     reminders = remindersRaw;
     lastRemindedAt = lastRemindedAtRaw;
   }
+  const nearDueAlarmDeadlineAtRaw = value['nearDueAlarmDeadlineAt'];
+  const expiredAlarmDeadlineAtRaw = value['expiredAlarmDeadlineAt'];
+  let nearDueAlarmDeadlineAt: number | undefined;
+  let expiredAlarmDeadlineAt: number | undefined;
+  if (nearDueAlarmDeadlineAtRaw !== undefined || expiredAlarmDeadlineAtRaw !== undefined) {
+    if (schema < EXTENSION_APPROVAL_STORE_SCHEMA) return null;
+    if (
+      nearDueAlarmDeadlineAtRaw !== undefined &&
+      (typeof nearDueAlarmDeadlineAtRaw !== 'number' ||
+        !Number.isInteger(nearDueAlarmDeadlineAtRaw) ||
+        nearDueAlarmDeadlineAtRaw < requestedAt)
+    ) {
+      return null;
+    }
+    if (
+      expiredAlarmDeadlineAtRaw !== undefined &&
+      (typeof expiredAlarmDeadlineAtRaw !== 'number' ||
+        !Number.isInteger(expiredAlarmDeadlineAtRaw) ||
+        expiredAt === undefined ||
+        expiredAlarmDeadlineAtRaw !== expiredAt)
+    ) {
+      return null;
+    }
+    nearDueAlarmDeadlineAt = nearDueAlarmDeadlineAtRaw as number | undefined;
+    expiredAlarmDeadlineAt = expiredAlarmDeadlineAtRaw as number | undefined;
+  }
   return Object.freeze({
     id,
     slotId,
@@ -2418,6 +2594,8 @@ function parseStoredApprovalRecord(value: unknown, schema: number): ExtensionApp
     ...(escalatedAt === undefined ? {} : { escalatedAt }),
     ...(escalatedTemplate === undefined ? {} : { escalatedTemplate }),
     ...(escalationCount === undefined ? {} : { escalationCount }),
+    ...(nearDueAlarmDeadlineAt === undefined ? {} : { nearDueAlarmDeadlineAt }),
+    ...(expiredAlarmDeadlineAt === undefined ? {} : { expiredAlarmDeadlineAt }),
   });
 }
 
@@ -2471,6 +2649,7 @@ export class ExtensionApprovalStore {
     if (
       !isPlainObject(parsed) ||
       (parsed['schema'] !== EXTENSION_APPROVAL_STORE_SCHEMA &&
+        parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V6 &&
         parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V5 &&
         parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V4 &&
         parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V3 &&
@@ -2979,6 +3158,104 @@ export class ExtensionApprovalLedger {
         escalatedAt,
         escalatedTemplate: template,
         escalationCount: nextLevel,
+      });
+      this.#write(this.#replace(this.#snapshot(), next));
+      return next;
+    });
+  }
+
+  /**
+   * Record one delivered SLA alarm on a record.
+   *
+   * A near-due alarm requires a pending record and the deadline window it
+   * covers; an expired alarm requires a record projected as expired and its
+   * expiry instant. Each window carries at most one alarm of each kind, so a
+   * repeated call with the same deadline answers
+   * `409 E_EXTENSION_APPROVAL_STATE`; an escalation starts a fresh deadline
+   * window and therefore re-arms the near-due alarm. Timestamps before the
+   * request or the last escalation are refused.
+   */
+  markAlarmed(
+    approvalId: string,
+    kind: ExtensionApprovalAlarmKind,
+    deadlineAt: number,
+  ): ExtensionApprovalRecord {
+    if (kind !== 'near-due' && kind !== 'expired') {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        "alarm kind must be 'near-due' or 'expired'",
+        { kind },
+      );
+    }
+    if (typeof deadlineAt !== 'number' || !Number.isInteger(deadlineAt) || deadlineAt < 0) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        'deadlineAt must be a non-negative integer timestamp',
+      );
+    }
+    return this.#mutate(() => {
+      const projected = this.#project(this.#require(approvalId));
+      const floor = Math.max(projected.requestedAt, projected.escalatedAt ?? 0);
+      if (deadlineAt < floor) {
+        throw new NovaError(
+          'E_VALIDATION_FAILED',
+          'deadlineAt must not precede the request or the last escalation',
+          { approvalId, deadlineAt, floor },
+        );
+      }
+      if (kind === 'near-due') {
+        if (projected.state !== 'pending') {
+          throw new NovaError(
+            'E_EXTENSION_APPROVAL_STATE',
+            `extension approval ${approvalId} is ${projected.state}, not pending`,
+            { approvalId, state: projected.state, kind },
+          );
+        }
+        if (this.deadlineAt(projected) !== deadlineAt) {
+          throw new NovaError(
+            'E_EXTENSION_APPROVAL_STATE',
+            `extension approval ${approvalId} deadline is not ${deadlineAt}`,
+            { approvalId, deadlineAt, currentDeadlineAt: this.deadlineAt(projected), kind },
+          );
+        }
+        if (projected.nearDueAlarmDeadlineAt === deadlineAt) {
+          throw new NovaError(
+            'E_EXTENSION_APPROVAL_STATE',
+            `extension approval ${approvalId} already has a near-due alarm for ${deadlineAt}`,
+            { approvalId, deadlineAt, kind },
+          );
+        }
+        const next: ExtensionApprovalRecord = Object.freeze({
+          ...projected,
+          nearDueAlarmDeadlineAt: deadlineAt,
+        });
+        this.#write(this.#replace(this.#snapshot(), next));
+        return next;
+      }
+      if (projected.state !== 'expired') {
+        throw new NovaError(
+          'E_EXTENSION_APPROVAL_STATE',
+          `extension approval ${approvalId} is ${projected.state}, not expired`,
+          { approvalId, state: projected.state, kind },
+        );
+      }
+      if (projected.expiredAt !== deadlineAt) {
+        throw new NovaError(
+          'E_EXTENSION_APPROVAL_STATE',
+          `extension approval ${approvalId} expired at ${projected.expiredAt}, not ${deadlineAt}`,
+          { approvalId, deadlineAt, expiredAt: projected.expiredAt, kind },
+        );
+      }
+      if (projected.expiredAlarmDeadlineAt === deadlineAt) {
+        throw new NovaError(
+          'E_EXTENSION_APPROVAL_STATE',
+          `extension approval ${approvalId} already has an expired alarm for ${deadlineAt}`,
+          { approvalId, deadlineAt, kind },
+        );
+      }
+      const next: ExtensionApprovalRecord = Object.freeze({
+        ...projected,
+        expiredAlarmDeadlineAt: deadlineAt,
       });
       this.#write(this.#replace(this.#snapshot(), next));
       return next;
@@ -3647,5 +3924,203 @@ export class ExtensionApprovalReminder {
       remindedAt,
     });
     this.#ledger.markReminded(record.id, remindedAt);
+  }
+}
+
+/** Keys accepted by {@link ExtensionApprovalAlarmNotifier}. */
+const ALARM_NOTIFIER_OPTION_KEYS: ReadonlySet<string> = new Set([
+  'ledger',
+  'gate',
+  'intervalMs',
+  'nearDue',
+  'expired',
+  'nearDueMs',
+  'now',
+]);
+
+/**
+ * Periodic SLA alarm notifier for pending and expired approvals.
+ *
+ * Each pass scans the ledger once and delivers at most one near-due alarm per
+ * pending deadline window (`deadlineAt - now <= nearDueMs`) and one expired
+ * alarm per expired record. Delivery goes through the gate's `alarm` port and
+ * a successful delivery marks the record with the deadline window it covered,
+ * so later passes and restarts skip it; an escalation opens a fresh window and
+ * re-arms the near-due alarm. A failed delivery leaves the record unmarked so
+ * the next pass retries it. Per-record failures never reject a pass.
+ */
+export class ExtensionApprovalAlarmNotifier {
+  readonly #ledger: ExtensionApprovalLedger;
+  readonly #alarm: (
+    request: ExtensionLifecycleApprovalRequest,
+    alarm: ExtensionLifecycleApprovalAlarm,
+  ) => Promise<void>;
+  readonly #intervalMs: number;
+  readonly #nearDue: boolean;
+  readonly #expired: boolean;
+  readonly #nearDueMs: number;
+  readonly #now: () => number;
+  #timer: ReturnType<typeof setInterval> | null = null;
+  #alarming = false;
+
+  constructor(options: ExtensionApprovalAlarmNotifierOptions) {
+    if (!isPlainObject(options)) {
+      throw new ConfigError('extensionApprovalAlarm', 'must be an object');
+    }
+    for (const key of Object.keys(options)) {
+      if (!ALARM_NOTIFIER_OPTION_KEYS.has(key)) {
+        throw new ConfigError(`extensionApprovalAlarm.${key}`, 'is not a supported field');
+      }
+    }
+    const ledger = options['ledger'];
+    if (!(ledger instanceof ExtensionApprovalLedger)) {
+      throw new ConfigError('extensionApprovalAlarm.ledger', 'must be an approval ledger');
+    }
+    const gate = options['gate'];
+    if (!isPlainObject(gate) || typeof gate['alarm'] !== 'function') {
+      throw new ConfigError('extensionApprovalAlarm.gate', 'must provide an alarm function');
+    }
+    this.#ledger = ledger;
+    const alarm = gate['alarm'].bind(gate);
+    this.#alarm = async (request, payload) => {
+      await alarm(request, payload);
+    };
+    const intervalValue = options['intervalMs'];
+    this.#intervalMs =
+      intervalValue === undefined
+        ? DEFAULT_EXTENSION_APPROVAL_ALARM_INTERVAL_MS
+        : parseBoundedInteger(
+            intervalValue,
+            'extensionApprovalAlarm.intervalMs',
+            MIN_EXTENSION_APPROVAL_ALARM_INTERVAL_MS,
+            MAX_EXTENSION_APPROVAL_ALARM_INTERVAL_MS,
+          );
+    const nearDueValue = options['nearDue'];
+    if (nearDueValue !== undefined && typeof nearDueValue !== 'boolean') {
+      throw new ConfigError('extensionApprovalAlarm.nearDue', 'must be a boolean');
+    }
+    this.#nearDue = nearDueValue ?? true;
+    const expiredValue = options['expired'];
+    if (expiredValue !== undefined && typeof expiredValue !== 'boolean') {
+      throw new ConfigError('extensionApprovalAlarm.expired', 'must be a boolean');
+    }
+    this.#expired = expiredValue ?? true;
+    const nearDueMsValue = options['nearDueMs'];
+    this.#nearDueMs =
+      nearDueMsValue === undefined
+        ? DEFAULT_EXTENSION_APPROVAL_NEAR_DUE_MS
+        : parseBoundedInteger(
+            nearDueMsValue,
+            'extensionApprovalAlarm.nearDueMs',
+            0,
+            MAX_EXTENSION_APPROVAL_NEAR_DUE_MS,
+          );
+    const nowValue = options['now'];
+    if (nowValue === undefined) {
+      this.#now = Date.now;
+    } else if (typeof nowValue === 'function') {
+      this.#now = nowValue as () => number;
+    } else {
+      throw new ConfigError('extensionApprovalAlarm.now', 'must be a function');
+    }
+  }
+
+  /** Whether an interval timer is currently armed. */
+  get running(): boolean {
+    return this.#timer !== null;
+  }
+
+  /** Interval between alarm scans, in milliseconds. */
+  get intervalMs(): number {
+    return this.#intervalMs;
+  }
+
+  /** Whether near-due alarms are delivered. */
+  get nearDue(): boolean {
+    return this.#nearDue;
+  }
+
+  /** Whether expired alarms are delivered. */
+  get expired(): boolean {
+    return this.#expired;
+  }
+
+  /** Lead time before a deadline used to classify near-due records. */
+  get nearDueMs(): number {
+    return this.#nearDueMs;
+  }
+
+  /** Arm the interval timer; calling `start()` twice keeps one timer. */
+  start(): void {
+    if (this.#timer !== null) return;
+    this.#timer = setInterval(() => {
+      if (this.#alarming) return;
+      this.#alarming = true;
+      void this.alarmDueNow()
+        .catch(() => {
+          // Per-record failures are isolated; a ledger failure is retried next tick.
+        })
+        .finally(() => {
+          this.#alarming = false;
+        });
+    }, this.#intervalMs);
+    this.#timer.unref();
+  }
+
+  /** Disarm the interval timer; safe when already stopped. */
+  stop(): void {
+    if (this.#timer === null) return;
+    clearInterval(this.#timer);
+    this.#timer = null;
+  }
+
+  /**
+   * Deliver every currently due alarm once and answer how many were delivered.
+   *
+   * A pending record inside the near-due window yields one near-due alarm per
+   * deadline window; an expired record yields one expired alarm per expiry.
+   * Records already alarmed for their current window are skipped, and per
+   * record delivery failures are left unmarked so the next pass retries them.
+   */
+  async alarmDueNow(): Promise<number> {
+    const now = this.#now();
+    const due: Array<{
+      readonly record: ExtensionApprovalRecord;
+      readonly kind: ExtensionApprovalAlarmKind;
+      readonly deadlineAt: number;
+    }> = [];
+    for (const record of this.#ledger.list()) {
+      const deadlineAt = this.#ledger.deadlineAt(record);
+      if (record.state === 'pending') {
+        if (!this.#nearDue || record.nearDueAlarmDeadlineAt === deadlineAt) continue;
+        if (deadlineAt - now <= this.#nearDueMs) {
+          due.push({ record, kind: 'near-due', deadlineAt });
+        }
+      } else if (record.state === 'expired') {
+        if (!this.#expired || record.expiredAlarmDeadlineAt === deadlineAt) continue;
+        due.push({ record, kind: 'expired', deadlineAt });
+      }
+    }
+    let delivered = 0;
+    for (const entry of due) {
+      const emittedAt = this.#now();
+      const request = extensionApprovalRequestFromRecord(entry.record);
+      const alarm: ExtensionLifecycleApprovalAlarm = Object.freeze({
+        approvalId: entry.record.id,
+        kind: entry.kind,
+        requestedAt: entry.record.requestedAt,
+        deadlineAt: entry.deadlineAt,
+        emittedAt,
+        remainingMs: entry.deadlineAt - emittedAt,
+      });
+      try {
+        await this.#alarm(request, alarm);
+        this.#ledger.markAlarmed(entry.record.id, entry.kind, entry.deadlineAt);
+        delivered += 1;
+      } catch {
+        // Leave the record unmarked so the next pass retries it.
+      }
+    }
+    return delivered;
   }
 }

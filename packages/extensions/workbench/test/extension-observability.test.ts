@@ -196,6 +196,8 @@ function sampleObservation(): WorkbenchExtensionObservation {
         escalatedAt: null,
         escalatedTemplate: null,
         escalationCount: 0,
+        nearDueAlarmDeadlineAt: null,
+        expiredAlarmDeadlineAt: null,
       },
       {
         id: 'appr-2',
@@ -221,6 +223,8 @@ function sampleObservation(): WorkbenchExtensionObservation {
         escalatedAt: null,
         escalatedTemplate: null,
         escalationCount: 0,
+        nearDueAlarmDeadlineAt: null,
+        expiredAlarmDeadlineAt: null,
       },
       {
         id: 'appr-3',
@@ -246,6 +250,8 @@ function sampleObservation(): WorkbenchExtensionObservation {
         escalatedAt: null,
         escalatedTemplate: null,
         escalationCount: 0,
+        nearDueAlarmDeadlineAt: null,
+        expiredAlarmDeadlineAt: null,
       },
       {
         id: 'appr-4',
@@ -271,6 +277,8 @@ function sampleObservation(): WorkbenchExtensionObservation {
         escalatedAt: null,
         escalatedTemplate: null,
         escalationCount: 0,
+        nearDueAlarmDeadlineAt: null,
+        expiredAlarmDeadlineAt: null,
       },
     ],
     leases: [{ slotId: 'ai', active: '2.0.0', retiring: '1.0.0', revoked: [], activeSince: 10, retiringSince: 11, history: [] }],

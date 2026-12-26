@@ -1564,7 +1564,12 @@ function renderExtensions(results) {
           ? ` [due in ${formatDeadline(approval.deadlineAt)}]`
           : '';
       const warning = dueSoon ? ' [due soon]' : '';
-      label.textContent = `${approval.slotId} ${approval.action} ${approval.version}${quorum}${reminded}${escalated}${due}${warning} (${approval.id})`;
+      const alarmed =
+        typeof approval.deadlineAt === 'number' &&
+        approval.nearDueAlarmDeadlineAt === approval.deadlineAt
+          ? ' [alarmed]'
+          : '';
+      label.textContent = `${approval.slotId} ${approval.action} ${approval.version}${quorum}${reminded}${escalated}${due}${warning}${alarmed} (${approval.id})`;
       item.append(label);
       for (const [decision, text] of [
         ['approve', 'Approve'],

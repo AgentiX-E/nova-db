@@ -2560,9 +2560,9 @@ resources remain process-local.
 Extension lifecycle approval gates (D-N6bj) add human-in-the-loop and external-system
 authorization. `extensionLifecycle.approvals` is an optional closed `{gate, actions?,
 ttlMs?, requiredApprovals?, approvers?, approverGroups?, policies?, templates?,
-slotTemplates?, reminder?, roles?, routing?, forbidSelfApproval?}` object: `gate` provides
+slotTemplates?, reminder?, roles?, routing?, forbidSelfApproval?, alarms?}` object: `gate` provides
 `authorize(request)` returning `{decision}` where `decision` is `allow`, `deny` or
-`pending` with an optional `reason`, optionally `remind(request, reminder)` (D-N6e) and optionally `escalate(request, escalation)` (D-N6f); `actions` narrows which of the eight lifecycle
+`pending` with an optional `reason`, optionally `remind(request, reminder)` (D-N6e), optionally `escalate(request, escalation)` (D-N6f) and optionally `alarm(request, alarm)` (D-N6ca); `actions` narrows which of the eight lifecycle
 actions are gated and defaults to all eight; `ttlMs` is an integer in `[1000,
 604800000]` (default 86400000) bounding how long a pending approval stays actionable.
 Approval governance (D-N6bn) adds three more keys: `requiredApprovals` is an integer
@@ -2610,16 +2610,16 @@ requester under `forbidSelfApproval` answers `403` with `context.reason:
 wins over the principal, so single-approver deployments keep their existing requests.
 
 On a server, the approval ledger at `<dataDir>/extension-approvals.json` is a
-JSON document shared across processes since D-N6by (written as schema 6 since
-D-N6g; schema 1 through 5 still load). Every read reloads the
+JSON document shared across processes since D-N6by (written as schema 7 since
+D-N6ca; schema 1 through 6 still load). Every read reloads the
 document; every mutation takes a sibling `<file>.lock` created exclusively with mode
 `0600` (waiting up to `lockTimeoutMs`, default 2000 ms, reclaimed once older than
 `lockStaleMs`, default 10000 ms, or when its stat fails such as a dangling symlink),
 reloads the document, applies the change and atomically renames a sibling temporary
 file with mode `0600` into place before updating memory, then releases the lock.
-Schemas 1 through 5 still load (schema 1 gains a derived single signature and
-schema 5 escalation stamps count as level one) and are rewritten as schema 6 on the
-next mutation; a missing file starts
+Schemas 1 through 6 still load (schema 1 gains a derived single signature and
+schema 5 escalation stamps count as level one; schema 6 documents have no alarm
+delivery markers) and are rewritten as schema 7 on the next mutation; a missing file starts
 an empty ledger, and a
 corrupt or unreadable file answers `E_EXTENSION_APPROVAL_STORE_CORRUPT` or
 `E_EXTENSION_APPROVAL_STORE_FAILED` on startup or on the next operation without
@@ -2707,6 +2707,47 @@ the next mutation; schema 1, 2 and 3 documents still load (records without remin
 project `reminders: 0` and `lastRemindedAt: null`). `ExtensionLifecycleSurface.remindApproval(approvalId)`
 performs the manual resend in-process and returns the updated record.
 
+Approval SLA alarm delivery and ledger schema 7 (D-N6ca) push due-date alerts to the
+gate. `ExtensionLifecycleGate` adds an optional `alarm(request, alarm)` port receiving the
+approval request and a frozen `ExtensionLifecycleApprovalAlarm`
+`{approvalId, kind: "near-due" | "expired", requestedAt, deadlineAt, emittedAt, remainingMs}`
+(`remainingMs` is `deadlineAt - emittedAt`, negative once the deadline passed).
+`extensionLifecycle.approvals.alarms` is an optional closed `{intervalMs?, nearDue?,
+expired?}` object: `intervalMs` is an integer in `[100, 3600000]` (default `30000`), and
+`nearDue` and `expired` are booleans (default `true`). Unknown keys answer `ConfigError`
+under `extensionLifecycle.approvals.alarms.<key>`, malformed values answer `ConfigError`
+under their own field path, and configuring `alarms` without a gate `alarm` function answers
+`ConfigError('extensionLifecycle.approvals.alarms', 'requires a gate with an alarm
+function')`. `createWebhookExtensionGate` implements `alarm` with the same POST body and
+bearer token as `authorize`, adding `x-nova-approval-id`, `x-nova-approval-alarm`
+(`near-due` or `expired`) and `x-nova-approval-deadline` headers and ignoring the answer
+body, so a non-2xx answer fails with `approval webhook answered HTTP <status>`.
+
+`ExtensionApprovalAlarmNotifier` (`{ledger, gate, intervalMs?, nearDue?, expired?,
+nearDueMs?, now?}`) scans the ledger on a timer from `start()` (idempotent, unref'ed,
+non-overlapping ticks) until `stop()` (idempotent) and exposes `alarmDueNow()`, which
+returns the number of alarms delivered. A pending record is due for `near-due` when
+`deadlineAt - now <= nearDueMs` (the same near-due window as D-N6k metrics) and its
+`nearDueAlarmDeadlineAt` does not equal that deadline; an expired-projected record is due
+for `expired` when its `expiredAlarmDeadlineAt` does not equal that deadline. Each
+delivery calls `gate.alarm(request, alarm)` and records the delivered window through
+`ExtensionApprovalLedger.markAlarmed(approvalId, kind, deadlineAt)`; a failed call records
+nothing and is retried on the next pass, and a record whose deadline moved (escalation) is
+armed again for the new window. `markAlarmed` requires the projected state matching the
+kind (`pending` for `near-due`, `expired` for `expired`) and the exact window deadline; an
+unknown id answers `E_NOT_FOUND`, a wrong state or an already alarmed window answers
+`E_EXTENSION_APPROVAL_STATE`, and malformed arguments or a deadline before
+`max(requestedAt, escalatedAt ?? 0)` answer `E_VALIDATION_FAILED`. `ExtensionLifecycleSurface`
+starts the notifier when `alarms` is configured, stops it on `close()` and exposes
+`deliverApprovalAlarms()` (`0` when alarm delivery is not configured);
+`POST /control/extensions/lifecycle/approvals/alarms` runs one pass and answers
+`{delivered}`. The ledger stores optional `nearDueAlarmDeadlineAt` (integer at or after
+`requestedAt`) and `expiredAlarmDeadlineAt` (integer equal to `expiredAt`) in schema 7;
+schemas 1 through 6 still load, schema 6 documents gain the markers on the next write and
+schema 1 through 6 reject alarm fields as corrupt. Observations project both fields (`null`
+when never alarmed) and a pending Workbench label whose `nearDueAlarmDeadlineAt` equals its
+`deadlineAt` appends ` [alarmed]` after ` [due soon]`.
+
 Approval SLA metrics and near-due alarms (D-N6k) summarise pending approval urgency.
 `extensionLifecycle.approvals.nearDueMs` (closed settings key, integer in
 `[0, 604800000]`, default `300000`) sets the lead time in which a pending approval counts
@@ -2792,7 +2833,7 @@ grants or consumes reminders, and manual `escalateApproval` /
 `POST /control/extensions/lifecycle/approvals/{approvalId}/escalate` still bypass the
 cadence and the age gate. The reminder timer ticks at the smallest of the global and
 configured level intervals so faster levels are not held back by a slower base
-cadence. The ledger schema stays 6.
+cadence. The ledger schema stayed 6 at this step (raised to 7 by D-N6ca).
 
 Multi-level approval escalation chains (D-N6g) let one escalation budget hand a
 request through several templates. `reminder.escalationChain` is an ordered
@@ -2810,7 +2851,7 @@ exhausted chain neither escalates nor reminds past its final level's budget. Man
 `POST /control/extensions/lifecycle/approvals/{approvalId}/escalate` advance the same
 chain one level per call and answer `409 E_EXTENSION_APPROVAL_STATE` with
 `context.state: "escalated"` once the last template is active. Records are rewritten
-as schema 6 on the next mutation and store optional `escalationCount` (1 to 8)
+as schema 7 on the next mutation (schema 6 when D-N6g shipped) and store optional `escalationCount` (1 to 8)
 together with `escalatedAt` and `escalatedTemplate`; schema 5 escalation stamps load
 as level one, schema 1 through 4 reject escalation fields, and a missing or malformed
 field rejects the whole record as corrupt. `ExtensionApprovalLedger.markEscalated`
@@ -2872,6 +2913,7 @@ with the template's quorum, TTL and escalated fields.
 | `POST /control/extensions/lifecycle/approvals/{approvalId}/remind` | No query keys and no body. Sends one reminder for a pending approval through the configured gate `remind` port and returns `{approval}` with the incremented `reminders` and fresh `lastRemindedAt`; an unknown id answers `404 E_NOT_FOUND`, a non-pending record answers `409 E_EXTENSION_APPROVAL_STATE`, and a missing or failing `remind` answers `502 E_EXTENSION_APPROVAL_GATE_FAILED` with `context.gateError` while leaving the record unchanged |
 | `POST /control/extensions/lifecycle/approvals/{approvalId}/escalate` | No query keys and no body. Escalates a pending approval to the next template of `reminder.escalationChain` (or the single `reminder.escalateTo`) through the configured gate `escalate` port and returns `{approval}` with the template `escalatedTemplate`, incremented `escalationCount`, renewed `ttlMs`, monotonic `requiredApprovals` and fresh `escalatedAt`; an unknown id answers `404 E_NOT_FOUND`, a non-pending record or a record whose chain is exhausted answers `409 E_EXTENSION_APPROVAL_STATE` (`context.state: "escalated"`), and a missing or failing `escalate` answers `502 E_EXTENSION_APPROVAL_GATE_FAILED` with `context.gateError` while leaving the record unchanged |
 | `POST /control/extensions/lifecycle/approvals/sweep` | No query keys. Durably settles every pending approval past `ttlMs` as `expired` with `expiredAt = requestedAt + ttlMs`, writes the document only when at least one record changed, and returns `{swept, approvals}` where `swept` is the number of records that changed in this call and `approvals` lists every record oldest first; an already-settled ledger answers `swept: 0` with the unchanged document |
+| `POST /control/extensions/lifecycle/approvals/alarms` | No query keys and no body. Runs one alarm pass through the configured `ExtensionApprovalAlarmNotifier` and returns `{delivered}` where `delivered` is the number of alarms whose gate call succeeded in this pass; answers `{delivered: 0}` when `extensionLifecycle.approvals.alarms` is not configured, and `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE` without lifecycle settings |
 
 The approval routes require `extensionLifecycle` settings and answer `503
 E_EXTENSION_LIFECYCLE_UNAVAILABLE` without them; with settings but no configured gate
@@ -2929,7 +2971,7 @@ pending approval (posting `{decidedBy: "workbench"}` and reloading the panel) an
 `fetch` and re-renders on every pushed snapshot. The summary line shows pending and
 expired approval counts plus the near-due count as `(expired N, near due N)` (D-N6k), a multi-approval record's label prints `[n/m approvals]`
 so the progress towards its quorum is visible before the last approval executes it,
-a record reminded at least once appends ` [reminded Nx]` (D-N6e), a record escalated to a template appends ` [escalated <template>]` (D-N6f), and once `escalationCount` exceeds one the suffix becomes ` [escalated <template> #N]` (D-N6g), and every pending label appends ` [due in <Ns|Nm|Nh|Nd>]` computed from `deadlineAt` at render time (D-N6j), and a pending label whose remaining time is positive and at most `approvalMetrics.nearDueMs` appends ` [due soon]` with the `.approval-due-soon` class (D-N6k).
+a record reminded at least once appends ` [reminded Nx]` (D-N6e), a record escalated to a template appends ` [escalated <template>]` (D-N6f), and once `escalationCount` exceeds one the suffix becomes ` [escalated <template> #N]` (D-N6g), and every pending label appends ` [due in <Ns|Nm|Nh|Nd>]` computed from `deadlineAt` at render time (D-N6j), and a pending label whose remaining time is positive and at most `approvalMetrics.nearDueMs` appends ` [due soon]` with the `.approval-due-soon` class (D-N6k, and a pending label whose `nearDueAlarmDeadlineAt` equals its `deadlineAt` appends ` [alarmed]` after ` [due soon]` (D-N6ca).
 Approval decisions persist to `<dataDir>/extension-approvals.json`
 on a server (D-N6bm), the ledger is shared across processes and durably swept by
 `POST /control/extensions/lifecycle/approvals/sweep` or the background sweeper

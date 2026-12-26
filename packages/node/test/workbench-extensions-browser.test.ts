@@ -261,6 +261,7 @@ test('workbench extension panel renders observed slots and pending approvals acc
     authorize: () => ({ decision }),
     remind: () => {},
     escalate: () => {},
+    alarm: () => {},
   };
   const upgrades: ExtensionUpgradePorts = {
     configuredVersion: (slotId: string) => (slotId === 'ai' ? '1.0.0' : undefined),
@@ -278,10 +279,11 @@ test('workbench extension panel renders observed slots and pending approvals acc
           director: { requiredApprovals: 1, ttlMs: 8_640_000 },
         },
         reminder: {
-          intervalMs: 86_400_000,
+          intervalMs: 3_600_000,
           maxAttempts: 3,
           escalationChain: ['reviewer', 'director'],
         },
+        alarms: { intervalMs: 3_600_000 },
       },
     },
     extensionUpgrades: upgrades,
@@ -329,6 +331,17 @@ test('workbench extension panel renders observed slots and pending approvals acc
       `/control/extensions/lifecycle/approvals/${approvalId}/escalate`,
     );
     assert.equal(reEscalated.status, 200, await reEscalated.text());
+    const alarmed = await call(
+      ts.base,
+      'POST',
+      '/control/extensions/lifecycle/approvals/alarms',
+    );
+    const alarmedText = await alarmed.text();
+    assert.equal(alarmed.status, 200, alarmedText);
+    assert.equal(
+      ((JSON.parse(alarmedText) as { results: { delivered: number } }).results).delivered,
+      1,
+    );
     const upgradeResponse = await call(ts.base, 'POST', '/control/extensions/ai/upgrade', {
       version: '2.0.0',
     });
@@ -610,7 +623,7 @@ test('workbench extension panel renders observed slots and pending approvals acc
       approvalLabel.startsWith('ai stop 1.0.0 [reminded 1x] [escalated director #2] [due in '),
       approvalLabel,
     );
-    assert.match(approvalLabel, / \[due in \d+[smhd]\] \[due soon\] /);
+    assert.match(approvalLabel, / \[due in \d+[smhd]\] \[due soon\] \[alarmed\] /);
     assert.ok(approvalLabel.endsWith(` (${approvalId})`), approvalLabel);
     assert.equal(
       await page.locator('#extensions-approvals li .approval-label.approval-due-soon').count(),

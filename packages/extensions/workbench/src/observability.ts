@@ -121,6 +121,10 @@ export interface WorkbenchExtensionApprovalObservation {
   readonly escalatedTemplate: string | null;
   /** How many escalation levels have been applied; zero when never escalated. */
   readonly escalationCount: number;
+  /** Deadline window for which a near-due alarm was delivered, or `null` when never alarmed. */
+  readonly nearDueAlarmDeadlineAt: number | null;
+  /** Expiry instant for which an expired alarm was delivered, or `null` when never alarmed. */
+  readonly expiredAlarmDeadlineAt: number | null;
 }
 
 /** Aggregate approval counts and deadline positions observed at one instant. */

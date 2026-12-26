@@ -6626,6 +6626,102 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6ca corrections (approval SLA alarm delivery and ledger schema 7)
+
+- **Gap.** After D-N6k the near-due signal lived only in the Workbench summary and label;
+  nothing delivered a due-date alert to the configured gate, a restart or second process
+  had no per-window delivery state, and the ledger could not remember which deadline
+  window had already been alarmed.
+- **Implementation.** `packages/node/src/http/extension-approvals.ts` raises
+  `EXTENSION_APPROVAL_STORE_SCHEMA` to 7 (`LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V6` is
+  6; schemas 1 through 6 still load; a schema-6 ledger has no alarm markers and is
+  rewritten as schema 7 on the next mutation), adds `nearDueAlarmDeadlineAt` and
+  `expiredAlarmDeadlineAt` to `STORED_APPROVAL_KEYS` and validates them on read (both only
+  in schema 7 and above; `nearDueAlarmDeadlineAt` an integer at or after `requestedAt`;
+  `expiredAlarmDeadlineAt` an integer equal to the stored `expiredAt`, which must be
+  present; any violation rejects the whole record as corrupt). New exported types:
+  `ExtensionApprovalAlarmKind` (`'near-due' | 'expired'`),
+  `ExtensionLifecycleApprovalAlarm` (`{approvalId, kind, requestedAt, deadlineAt,
+  emittedAt, remainingMs}`), `ExtensionApprovalAlarmSettings` (`{intervalMs?, nearDue?,
+  expired?}`), `ResolvedExtensionApprovalAlarm`, `ExtensionApprovalAlarmNotifierOptions`,
+  and the optional `ExtensionLifecycleGate.alarm?(request, alarm)`. Constants:
+  `DEFAULT_EXTENSION_APPROVAL_ALARM_INTERVAL_MS` 30000,
+  `MIN_EXTENSION_APPROVAL_ALARM_INTERVAL_MS` 100,
+  `MAX_EXTENSION_APPROVAL_ALARM_INTERVAL_MS` 3600000. `APPROVAL_SETTINGS_KEYS` gains
+  `alarms`; `parseApprovalAlarmSettings` enforces the closed `APPROVAL_ALARM_KEYS`
+  (`intervalMs`, `nearDue`, `expired`) with `ConfigError` paths under
+  `extensionLifecycle.approvals.alarms`, defaults `intervalMs` to 30000 and both booleans
+  to `true`, freezes the resolved object, and `parseExtensionApprovalSettings` answers
+  `ConfigError('extensionLifecycle.approvals.alarms', 'requires a gate with an alarm
+  function')` when `alarms` is configured without a gate `alarm` function.
+  `ExtensionApprovalLedger.markAlarmed(approvalId, kind, deadlineAt)` validates its
+  arguments (`E_VALIDATION_FAILED`), looks the record up inside `#mutate` (`E_NOT_FOUND`),
+  projects it at the ledger clock, rejects a deadline before
+  `max(requestedAt, escalatedAt ?? 0)` (`E_VALIDATION_FAILED`), requires the projected
+  state to match the kind (`pending` for `near-due` at exactly `deadlineAt(record)`,
+  `expired` for `expired` at exactly `expiredAt`; any other state, a mismatched window or
+  an already marked window answers `E_EXTENSION_APPROVAL_STATE`), and writes the marker
+  through the existing atomic lock-and-rename mutation. `createWebhookExtensionGate`
+  returns an `alarm(request, alarm)` that POSTs the request body with
+  `x-nova-approval-id`, `x-nova-approval-alarm` (`near-due` or `expired`) and
+  `x-nova-approval-deadline`, reusing the bearer token and timeout and ignoring the answer
+  body; a non-2xx answer throws `approval webhook answered HTTP <status>`.
+  `ExtensionApprovalAlarmNotifier` (`ALARM_NOTIFIER_OPTION_KEYS`: `ledger`, `gate`,
+  `intervalMs`, `nearDue`, `expired`, `nearDueMs`, `now`) validates every option, exposes
+  `running`, `intervalMs`, `nearDue`, `expired` and `nearDueMs`, starts an idempotent
+  unref'ed `setInterval` guarded by an in-flight flag (`start()`/`stop()` idempotent), and
+  implements `alarmDueNow()`: one clock read and one `ledger.list()` pass queue a
+  `near-due` alarm for a pending record whose `deadlineAt - now <= nearDueMs` and whose
+  `nearDueAlarmDeadlineAt` differs from that deadline, and an `expired` alarm for an
+  expired-projected record whose `expiredAlarmDeadlineAt` differs from its deadline; each
+  queued alarm is built with a fresh `now()`, frozen, delivered through
+  `gate.alarm(request, alarm)`, marked through `ledger.markAlarmed` only on success, and
+  failures are isolated so remaining records still run and the returned count only counts
+  delivered alarms. `extension-lifecycle.ts` constructs and starts the notifier when
+  `parsed.approvals?.alarms` exists, stops it in `close()`, and adds
+  `ExtensionLifecycleSurface.deliverApprovalAlarms()` (0 when unconfigured).
+  `extension-observation.ts` projects `nearDueAlarmDeadlineAt` and
+  `expiredAlarmDeadlineAt` (`null` when absent); workbench `observability.ts` adds both
+  required fields to `WorkbenchExtensionApprovalObservation`; `ui/app.mjs` appends
+  ` [alarmed]` after ` [due soon]` when `typeof approval.deadlineAt === 'number' &&
+  approval.nearDueAlarmDeadlineAt === approval.deadlineAt`; `server.ts` registers
+  `POST /control/extensions/lifecycle/approvals/alarms` (no query keys, `{delivered}`,
+  before `:approvalId`, `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE` without a lifecycle);
+  `index.ts` exports the new constants, class and types.
+- **Semantics and boundaries.** Markers are keyed by the exact deadline window, so a
+  process restart, a second process sharing the ledger or a repeated manual pass delivers
+  nothing twice, while an escalation that moves the deadline re-arms both alarm kinds for
+  the new window without clearing the old marker. Expired alarms use the expiry-projected
+  `ledger.list()` view, so they fire without waiting for a sweep, and the sweep itself
+  never resets an alarm marker. Markers are written only after the gate call resolves; a
+  rejected gate call leaves the record unchanged for the next pass. Timer ticks that throw
+  at the ledger-read level (for example a corrupt file) are swallowed by the notifier and
+  the next tick resumes once the ledger is readable again; `alarmDueNow()` still rejects
+  the caller on such a read failure. Alarms remain best effort: there is no retry budget,
+  backoff, acknowledgement, suppression window or durable outbound queue, no persisted
+  histogram or cross-node aggregation, no external approval-platform SLA policy, no
+  push/SSE alarm channel, and the distributed ledger consensus, SuperAdmin control plane,
+  remaining D-O3 experiment packages, Workbench/AI ablations and the npm release remain
+  open.
+- **Tests and evidence.** `packages/node/test/extension-approval-alarms.test.ts` adds 7
+  tests: settings validation over the closed `alarms` object (defaults, bounds, malformed
+  matrix, unknown keys, missing gate `alarm`); notifier option validation and
+  `start()`/`stop()` idempotence; ledger alarm markers under an injected clock (argument,
+  state and window errors, persistence across reloads, re-arming after `markEscalated`,
+  schema-6 migration and the malformed-marker corrupt matrix); delivery windows (failed
+  gate leaves no marker, near-due and expired payloads with exact `remainingMs`, one
+  delivery per window, boundary ticks at deadline-1 and deadline, kind toggles); real
+  timer ticks (overlapping-tick guard, marker write, corrupt-ledger tick swallowed and
+  recovery after the file is restored); a real HTTP server for the webhook gate (headers,
+  body, bearer token, 503 failure and recovery); and a real lifecycle surface plus
+  `createNovaServer` route (manual delivery, observation projection, `{delivered}`,
+  repeat pass 0, query rejection 400 and `503` without a lifecycle). Updated fixtures and
+  assertions: schema constants in six approval test files, observation fixtures in
+  `extension-observation.test.ts` and workbench `extension-observability.test.ts`, and the
+  browser label in `workbench-extensions-browser.test.ts` (asserts ` [alarmed]` and zero
+  axe violations). `npm run verify` exits 0 with 1371 tests (1370 pass, one `psql` skip, zero fail), 159/159 files at or above 95% in every dimension (129 at 100%; `extension-approvals.ts` 99.97/99.97/100/99.47, `extension-lifecycle.ts` 99.61/99.61/100/98.9, `extension-observation.ts`, workbench `observability.ts` and `gateway.ts` all 100/100/100/100, `server.ts` 99.58/99.58/100/98.56), lint clean across 374 modules and layout gate 11 packages with zero deviations; `npm run verify:sparql`
+  exits 0 with positiveSyntax 68/68, negativeSyntax 41/41, queryEvaluation 327/332 (4 RIF unsupported), updateSyntaxPositive 42/42, updateSyntaxNegative 21/21, updateEvaluation 94/94 and entailment rdfs 36/36, d 1/1, owl-direct 18/18, owl-rdf-based 8/8.
+
 ## D-N6k corrections (approval SLA metrics and near-due alarms)
 
 - **Gap.** After D-N6j operators could see each approval's `deadlineAt`, but nothing

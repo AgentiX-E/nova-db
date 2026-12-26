@@ -2778,6 +2778,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     return { status: 200, results: { metrics }, applied: engine.lsn };
   });
 
+  router.add('POST', '/control/extensions/lifecycle/approvals/alarms', async (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const delivered = await lifecycleOrThrow().deliverApprovalAlarms();
+    return { status: 200, results: { delivered }, applied: engine.lsn };
+  });
+
   router.add('GET', '/control/extensions/lifecycle/approvals/:approvalId', (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     const approvalId = params.approvalId!;

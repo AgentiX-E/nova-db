@@ -1930,6 +1930,41 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Approval SLA alarm delivery and ledger schema 7 (D-N6ca) move approval SLA alerts out of
+the Workbench into an injectable delivery port with durable per-window deduplication.
+`ExtensionLifecycleGate` gains an optional `alarm(request, alarm)` port that receives the
+original `ExtensionLifecycleApprovalRequest` and a frozen `ExtensionLifecycleApprovalAlarm`
+(`{approvalId, kind: 'near-due' | 'expired', requestedAt, deadlineAt, emittedAt, remainingMs}`).
+`extensionLifecycle.approvals.alarms` is a closed `{intervalMs?, nearDue?, expired?}` setting
+(`intervalMs` integer in `[100, 3600000]` default `30000`; `nearDue` and `expired` booleans
+default `true`), rejected under `extensionLifecycle.approvals.alarms` when the configured
+gate has no `alarm` function. `ExtensionApprovalLedger.markAlarmed(approvalId, kind,
+deadlineAt)` records a delivered window after argument, state and window validation, and
+bumps `EXTENSION_APPROVAL_STORE_SCHEMA` to 7 (schema 1 through 6 still load; schema 6 lacks
+the alarm markers and is rewritten as 7 on the next mutation): records store optional
+`nearDueAlarmDeadlineAt` (at or after `requestedAt`) and `expiredAlarmDeadlineAt` (equal to
+`expiredAt`). Because the markers are keyed by deadline, an escalation that moves the
+deadline re-arms both alarm kinds for its new window, and duplicate passes in any process
+sharing the ledger deliver nothing twice. `ExtensionApprovalAlarmNotifier` (closed options,
+injected clock, idempotent `start()`/`stop()`, unref'ed non-overlapping timer) scans the
+ledger projection in `alarmDueNow()`: a pending record within `nearDueMs` of its deadline
+whose `nearDueAlarmDeadlineAt` differs from the deadline queues `near-due`; an
+expired-projected record whose `expiredAlarmDeadlineAt` differs from its deadline queues
+`expired`. Successful deliveries mark the window and count; failed deliveries stay unmarked
+for the next pass and never change ledger state. `createWebhookExtensionGate.alarm` POSTs
+the same request body with `x-nova-approval-id`, `x-nova-approval-alarm` and
+`x-nova-approval-deadline` headers. `ExtensionLifecycleSurface` starts and stops the notifier
+with the lifecycle (when `alarms` is configured), exposes `deliverApprovalAlarms()` and the
+control API adds `POST /control/extensions/lifecycle/approvals/alarms` (no query keys,
+`{delivered}`, before `:approvalId`, `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE` without a
+lifecycle). Observations and Workbench `WorkbenchExtensionApprovalObservation` carry
+`nearDueAlarmDeadlineAt` and `expiredAlarmDeadlineAt` (`null` when unset), and `ui/app.mjs`
+appends ` [alarmed]` after ` [due soon]` when the near-due alarm marker equals the deadline.
+Tests: `extension-approval-alarms.test.ts` adds 7 real tests (settings, notifier validation,
+ledger markers with schema 6 migration and corrupt matrix, delivery windows, timer ticks and
+read-failure recovery, a real HTTP webhook and the surface plus control route) with updated
+schema assertions, observation fixtures and the browser label.
+
 Approval SLA metrics and near-due alarms (D-N6k) turn each approval deadline into an
 operational signal. `ExtensionApprovalSettings` gains `nearDueMs` (closed settings key,
 `extensionLifecycle.approvals.nearDueMs`, bounded to `[0, MAX_EXTENSION_APPROVAL_NEAR_DUE_MS]`

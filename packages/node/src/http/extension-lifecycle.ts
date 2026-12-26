@@ -46,6 +46,7 @@ export type {
 import { isPlainObject } from '../envelope.ts';
 import { ConfigError, NovaError, type NovaErrorCode } from '../errors.ts';
 import {
+  ExtensionApprovalAlarmNotifier,
   ExtensionApprovalLedger,
   ExtensionApprovalReminder,
   ExtensionApprovalSweeper,
@@ -96,6 +97,9 @@ export {
   type ExtensionLifecycleSlotCheckpoint,
 } from './lifecycle-checkpoint.ts';
 export type {
+  ExtensionApprovalAlarmKind,
+  ExtensionApprovalAlarmNotifierOptions,
+  ExtensionApprovalAlarmSettings,
   ExtensionApprovalDecisionBody,
   ExtensionApprovalMetrics,
   ExtensionApprovalPolicy,
@@ -113,10 +117,12 @@ export type {
   ExtensionApprovalTemplate,
   ExtensionGateDecision,
   ExtensionLifecycleAction,
+  ExtensionLifecycleApprovalAlarm,
   ExtensionLifecycleApprovalEscalation,
   ExtensionLifecycleApprovalReminder,
   ExtensionLifecycleApprovalRequest,
   ExtensionLifecycleGate,
+  ResolvedExtensionApprovalAlarm,
   ResolvedExtensionApprovalPolicy,
   ResolvedExtensionApprovalReminder,
   ResolvedExtensionApprovalSettings,
@@ -733,6 +739,7 @@ export class ExtensionLifecycleSurface {
   readonly #approvalLedger: ExtensionApprovalLedger;
   readonly #approvalSweeper: ExtensionApprovalSweeper | null;
   readonly #approvalReminder: ExtensionApprovalReminder | null;
+  readonly #approvalAlarm: ExtensionApprovalAlarmNotifier | null;
   readonly #checkpoint: ExtensionLifecycleCheckpointStore | null;
   readonly #eventTtlMs: number | null;
   #checkpointSlots = new Map<string, ExtensionLifecycleSlotCheckpoint>();
@@ -792,6 +799,18 @@ export class ExtensionLifecycleSurface {
               : { levels: parsed.approvals.reminder.levels }),
           });
     this.#approvalReminder?.start();
+    this.#approvalAlarm =
+      parsed.approvals?.alarms === undefined
+        ? null
+        : new ExtensionApprovalAlarmNotifier({
+            ledger: this.#approvalLedger,
+            gate: parsed.approvals.gate,
+            intervalMs: parsed.approvals.alarms.intervalMs,
+            nearDue: parsed.approvals.alarms.nearDue,
+            expired: parsed.approvals.alarms.expired,
+            nearDueMs: parsed.approvals.nearDueMs,
+          });
+    this.#approvalAlarm?.start();
     const downloader =
       parsed.downloader ??
       new NpmExtensionDownloader({
@@ -1190,6 +1209,14 @@ export class ExtensionLifecycleSurface {
   }
 
   /**
+   * Deliver every currently due approval SLA alarm once and answer how many
+   * were delivered; answers zero when alarm delivery is not configured.
+   */
+  async deliverApprovalAlarms(): Promise<number> {
+    return this.#approvalAlarm === null ? 0 : this.#approvalAlarm.alarmDueNow();
+  }
+
+  /**
    * Durably settle expired pending approvals now and answer the resulting
    * ledger, so a caller or cron job can sweep without waiting for the timer.
    */
@@ -1347,6 +1374,7 @@ export class ExtensionLifecycleSurface {
   close(): void {
     if (this.#approvalSweeper !== null) this.#approvalSweeper.stop();
     if (this.#approvalReminder !== null) this.#approvalReminder.stop();
+    if (this.#approvalAlarm !== null) this.#approvalAlarm.stop();
     this.#persist();
   }
 
