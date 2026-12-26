@@ -6626,6 +6626,60 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6bu corrections (Workbench extension activity timeline time window and zoom controls)
+
+- **Gap.** Observation slices returned only the newest tail with no time-window
+  narrowing, and the activity timeline was a static full-range SVG, so an operator
+  could not focus on a time range, inspect its bounds or see which markers stayed
+  in view.
+- **Implementation.** `packages/extensions/workbench/src/observability.ts` adds
+  `WorkbenchExtensionTimeWindow` and `extensionWithinTimeWindow`, inclusive on
+  both bounds with open `null` sides; `sliceExtensionEvents`,
+  `sliceExtensionApprovals` (requested time) and `sliceExtensionAudits` (audit
+  timestamp) take an optional window after their existing filters and tail limit,
+  and `extensionObservationOverview` forwards it to those three collections while
+  the summary and non-timestamped collections keep describing the full observation.
+  `packages/extensions/workbench/src/gateway.ts` accepts the closed query keys
+  `since` and `until` on the overview, events, approvals and audits routes,
+  rejecting non-numeric, negative, exponent or unsafe integers and `since > until`
+  with `E_VIEW_BAD_INPUT`. The reference page adds an accessible group of Zoom in,
+  Zoom out and Reset window buttons and a `role="status"` readout; zoom doubles or
+  halves between 1 and 8 around the mid-range, renders only in-window markers with
+  window-bounded axis labels, updates the SVG `aria-label`, and disables
+  unavailable directions (at the zoom bounds, on a single timestamp or with no
+  markers).
+- **Semantics and boundaries.** Windows are inclusive on both ends (`since <= t <=
+  until`) and apply to the newest `limit` entries after the existing state/slot
+  filter; `since` and `until` are independent, so one bound may be omitted and a
+  zero-width window matches only entries at that exact instant. The summary, slots,
+  rollouts, leases and release watcher are never narrowed by the time window, and
+  the extension observation stream still samples the full overview. Timeline zoom
+  is a client-side view over the loaded markers (1, 2, 4 or 8 times around the
+  mid-range) with no server round trip, no drag/pan and no persisted zoom state
+  across reloads; it is not a historical replay or a lease duration gantt.
+- **Tests and evidence.** `packages/extensions/workbench/test/extension-observability.test.ts`
+  (24 tests, no mocks) covers inclusive bounds, zero-width and single-bound
+  windows, windows combined with state and slot filters on events, approvals (by
+  `requestedAt`) and audits, overview windowing with an unwindowed summary,
+  route-level window forwarding and the invalid-bound matrix;
+  `packages/node/test/workbench-extensions-http.test.ts` (10 real HTTP tests) uses
+  real lifecycle actions and audit timestamps to assert narrow, zero-width and
+  empty windows plus 422 errors; `packages/node/test/workbench-extensions-browser.test.ts`
+  (3 real Chromium/axe tests) exercises zoom-in, max zoom, zoom-out, reset,
+  visible marker and aria-label counts, the unconfigured `Window: no activity`
+  state with disabled controls, zero axe violations and the 420px mobile viewport.
+  `npm run verify` exits 0 with 1283 tests (1282 pass, one `psql` skip, zero fail),
+  156/156 files at or above 95 percent in every dimension (128 at 100 percent;
+  `observability.ts` and `gateway.ts` both 100/100/100/100), lint clean across 358
+  modules and layout gate 11 packages with zero deviations; `npm run verify:sparql`
+  readback is unchanged.
+- **Honest remaining.** Timeline zoom is client-side around the marker mid-range
+  without drag/pan or server-driven windowing in the panel; lease gantt durations,
+  audit cursor pagination, a push bus and cross-replica replay, durable
+  observation history, cross-node coordination, upstream 3.3.0 lifecycle features,
+  RIF, the remaining D-O3 packages, Workbench/AI endpoint ablations and the npm
+  release remain open.
+
 ## D-N6bt corrections (Workbench extension release target projection and drift views)
 
 - **Gap.** The release watcher parsed a declarative manifest into per-slot targets,

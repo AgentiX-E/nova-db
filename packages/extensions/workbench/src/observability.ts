@@ -390,17 +390,18 @@ export function extensionObservationDigest(observation: WorkbenchExtensionObserv
 export function extensionObservationOverview(
   observation: WorkbenchExtensionObservation | null,
   limit: number,
+  window?: WorkbenchExtensionTimeWindow,
 ): WorkbenchExtensionOverview {
   return {
     available: observation !== null,
     summary: summarizeExtensionObservation(observation),
     slots: observation === null ? [] : observation.slots,
     rollouts: observation === null ? [] : observation.rollouts,
-    events: sliceExtensionEvents(observation, limit),
-    approvals: sliceExtensionApprovals(observation, limit),
+    events: sliceExtensionEvents(observation, limit, window),
+    approvals: sliceExtensionApprovals(observation, limit, undefined, window),
     leases: observation === null ? [] : observation.leases,
     releases: observation === null ? null : observation.releases,
-    audits: sliceExtensionAudits(observation, limit),
+    audits: sliceExtensionAudits(observation, limit, undefined, window),
   };
 }
 
@@ -639,47 +640,83 @@ export function summarizeExtensionObservation(
   };
 }
 
+/**
+ * Inclusive epoch-millisecond window narrowing timestamped observation
+ * entries. A `null` bound leaves that side open; omitting the window keeps
+ * every entry.
+ */
+export interface WorkbenchExtensionTimeWindow {
+  readonly since: number | null;
+  readonly until: number | null;
+}
+
+/**
+ * Whether a timestamp falls inside an optional inclusive time window. Both
+ * bounds are inclusive so a zero-width window selects entries stamped exactly
+ * at that instant.
+ */
+export function extensionWithinTimeWindow(
+  timestamp: number,
+  window: WorkbenchExtensionTimeWindow | undefined,
+): boolean {
+  if (window === undefined) return true;
+  if (window.since !== null && timestamp < window.since) return false;
+  if (window.until !== null && timestamp > window.until) return false;
+  return true;
+}
+
 /** The newest `limit` lifecycle events, oldest first, or none when unconfigured. */
 export function sliceExtensionEvents(
   observation: WorkbenchExtensionObservation | null,
   limit: number,
+  window?: WorkbenchExtensionTimeWindow,
 ): readonly WorkbenchExtensionEventObservation[] {
   if (observation === null) return [];
-  return observation.events.slice(-limit);
+  return observation.events
+    .filter((event) => extensionWithinTimeWindow(event.timestamp, window))
+    .slice(-limit);
 }
 
 /**
  * The newest `limit` approvals, oldest first. `state` narrows the result to one
- * lifecycle state when supplied; an unknown state yields an empty list.
+ * lifecycle state when supplied; an unknown state yields an empty list. An
+ * optional time window selects approvals whose request time falls inside it.
  */
 export function sliceExtensionApprovals(
   observation: WorkbenchExtensionObservation | null,
   limit: number,
   state?: string,
+  window?: WorkbenchExtensionTimeWindow,
 ): readonly WorkbenchExtensionApprovalObservation[] {
   if (observation === null) return [];
   const matched =
     state === undefined
       ? observation.approvals
       : observation.approvals.filter((approval) => approval.state === state);
-  return matched.slice(-limit);
+  return matched
+    .filter((approval) => extensionWithinTimeWindow(approval.requestedAt, window))
+    .slice(-limit);
 }
 
 /**
  * The newest `limit` upgrade audit entries, oldest first, optionally narrowed
- * to one slot. An unconfigured observation yields an empty list.
+ * to one slot and to an inclusive time window on the audit timestamp. An
+ * unconfigured observation yields an empty list.
  */
 export function sliceExtensionAudits(
   observation: WorkbenchExtensionObservation | null,
   limit: number,
   slotId?: string,
+  window?: WorkbenchExtensionTimeWindow,
 ): readonly WorkbenchExtensionAuditObservation[] {
   if (observation === null) return [];
   const matched =
     slotId === undefined
       ? observation.audits
       : observation.audits.filter((audit) => audit.slotId === slotId);
-  return matched.slice(-limit);
+  return matched
+    .filter((audit) => extensionWithinTimeWindow(audit.timestamp, window))
+    .slice(-limit);
 }
 
 /**

@@ -2624,6 +2624,29 @@ decidable, the request principal decides through the same governance policy as t
 control routes (D-N6bn), and the stream still polls the in-process observation source
 without a push bus or `Last-Event-ID` resume.
 
+Workbench extension activity timeline time window and zoom controls (D-N6bu)
+narrow timestamped observation collections and make the Activity timeline
+interactive. `GET /workbench/extensions`, `/workbench/extensions/events`,
+`/workbench/extensions/approvals` and `/workbench/extensions/audits` accept two
+more closed query keys, `since` and `until`, each a non-negative safe-integer
+epoch millisecond; either may be omitted, both bounds are inclusive, and a
+zero-width window selects entries stamped at exactly that instant. A non-numeric,
+negative, exponent or unsafe value and `since > until` answer `422
+E_VIEW_BAD_INPUT`; unknown query keys still answer `400 E_VALIDATION_FAILED`.
+Events are windowed on `timestamp`, approvals on `requestedAt`, and audits on
+`timestamp`, after the existing `state`/`slotId` filter and before `limit` keeps
+the newest entries. `summary`, `slots`, `rollouts`, `leases` and `releases` are
+not narrowed. The Activity timeline heading now has a control group: **Zoom in**,
+**Zoom out** and **Reset window** buttons and a live status line reading
+`Window: <start ISO> to <end ISO> showing N of M markers` (or `Window: no
+activity`). Zoom levels step 1, 2, 4 and 8 around the marker mid-range; only
+markers inside the window are drawn, the axis and its time labels show the
+window bounds, an empty window draws `No markers in window.`, and the SVG
+`aria-label` reports the visible markers across visible lanes. Zoom in disables
+at 8, while Zoom out and Reset window disable at zoom 1, when all markers share
+one timestamp or when there are no markers; the active zoom survives refresh
+and live updates.
+
 Workbench extension release targets and drift views (D-N6bt) surface the parsed
 declarative manifest in the panel. `GET /workbench/extensions` keeps its shape,
 and a configured `releases` object now carries `targets` (sorted by slot id:

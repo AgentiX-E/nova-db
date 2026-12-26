@@ -1930,6 +1930,29 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Workbench extension activity timeline time window and zoom controls (D-N6bu).
+`packages/extensions/workbench/src/observability.ts` adds the inclusive
+`WorkbenchExtensionTimeWindow` (`{since, until}`, a `null` bound leaves that side
+open) and `extensionWithinTimeWindow(timestamp, window)`, so timestamps at either
+bound are kept and a zero-width window selects the exact instant. The events,
+approvals (by `requestedAt`) and audits (by the audit timestamp) slices accept an
+optional window after their existing filters and tail limit, and
+`extensionObservationOverview(observation, limit, window)` forwards it to those
+three collections while `summary`, `slots`, `rollouts`, `leases` and `releases`
+still describe the full observation. `packages/extensions/workbench/src/gateway.ts`
+accepts closed `since` and `until` query keys on `GET /workbench/extensions`,
+`/workbench/extensions/events`, `/workbench/extensions/approvals` and
+`/workbench/extensions/audits`; each is a non-negative safe-integer epoch
+millisecond, malformed, negative, exponent or unsafe values and `since > until`
+answer `422 E_VIEW_BAD_INPUT`, and unknown keys stay `400 E_VALIDATION_FAILED`.
+The reference panel adds Zoom in, Zoom out and Reset window buttons with a live
+`role="status"` readout under Activity timeline. Zoom doubles or halves between
+1 and 8 around the marker mid-range; only in-window markers render, the axis and
+time labels keep the window bounds, an empty window draws `No markers in window.`,
+the SVG `aria-label` reports the visible markers across visible lanes, zoom-in
+disables at 8 and zoom-out/reset disable at 1, on a single timestamp or without
+markers, and the active zoom survives refresh and live updates.
+
 Workbench extension release targets and drift views (D-N6bt). `packages/node/src/http/extension-observation.ts`
 adds `EXTENSION_OBSERVATION_MANIFEST_PARSE_LIMIT` (65536), the `ExtensionReleaseTargets`
 shape and `parseExtensionReleaseTargets(text, path, currentVersion)`, which reuses

@@ -43,6 +43,7 @@ import {
   type WorkbenchExtensionApprovalControl,
   type WorkbenchExtensionObservation,
   type WorkbenchExtensionObservationSource,
+  type WorkbenchExtensionTimeWindow,
 } from './observability.ts';
 
 /** Request context handed to Workbench route handlers by the host gateway. */
@@ -187,6 +188,20 @@ function parseBoundedInt(url: URL, name: string, fallback: number, min: number, 
   return value;
 }
 
+/** Parse an optional non-negative safe-integer epoch-millisecond bound. */
+function parseOptionalEpoch(url: URL, name: string): number | null {
+  const raw = url.searchParams.get(name);
+  if (raw === null) return null;
+  if (!/^[0-9]+$/.test(raw)) {
+    throw new NovaError('E_VIEW_BAD_INPUT', `${name} must be an epoch millisecond timestamp`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    throw new NovaError('E_VIEW_BAD_INPUT', `${name} must be an epoch millisecond timestamp`);
+  }
+  return value;
+}
+
 function parseCapabilityParam(url: URL, name: string): readonly string[] | undefined {
   const raw = url.searchParams.get(name);
   if (raw === null) return undefined;
@@ -268,13 +283,23 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       const extensionReplay = new ExtensionObservationReplayLog();
       const extensionLimit = (url: URL): number =>
         parseBoundedInt(url, 'limit', DEFAULT_EXTENSION_OBSERVATION_LIMIT, 1, MAX_EXTENSION_OBSERVATION_LIMIT);
+      const extensionTimeWindow = (url: URL): WorkbenchExtensionTimeWindow | undefined => {
+        const since = parseOptionalEpoch(url, 'since');
+        const until = parseOptionalEpoch(url, 'until');
+        if (since === null && until === null) return undefined;
+        if (since !== null && until !== null && since > until) {
+          throw new NovaError('E_VIEW_BAD_INPUT', 'since must not be after until');
+        }
+        return { since, until };
+      };
 
       host.add('GET', '/workbench/extensions', (_params, ctx) => {
-        checkQueryKeys(ctx.url, new Set(['limit']));
+        checkQueryKeys(ctx.url, new Set(['limit', 'since', 'until']));
         const limit = extensionLimit(ctx.url);
+        const timeWindow = extensionTimeWindow(ctx.url);
         return {
           status: 200,
-          results: extensionObservationOverview(readExtensionObservation(), limit),
+          results: extensionObservationOverview(readExtensionObservation(), limit, timeWindow),
           applied: lsn(),
         };
       });
@@ -305,8 +330,9 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       });
 
       host.add('GET', '/workbench/extensions/approvals', (_params, ctx) => {
-        checkQueryKeys(ctx.url, new Set(['state', 'limit']));
+        checkQueryKeys(ctx.url, new Set(['state', 'limit', 'since', 'until']));
         const limit = extensionLimit(ctx.url);
+        const timeWindow = extensionTimeWindow(ctx.url);
         const state = ctx.url.searchParams.get('state');
         if (state !== null && !isWorkbenchExtensionApprovalState(state)) {
           throw new NovaError(
@@ -319,29 +345,31 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           status: 200,
           results: {
             available: observation !== null,
-            approvals: sliceExtensionApprovals(observation, limit, state ?? undefined),
+            approvals: sliceExtensionApprovals(observation, limit, state ?? undefined, timeWindow),
           },
           applied: lsn(),
         };
       });
 
       host.add('GET', '/workbench/extensions/events', (_params, ctx) => {
-        checkQueryKeys(ctx.url, new Set(['limit']));
+        checkQueryKeys(ctx.url, new Set(['limit', 'since', 'until']));
         const limit = extensionLimit(ctx.url);
+        const timeWindow = extensionTimeWindow(ctx.url);
         const observation = readExtensionObservation();
         return {
           status: 200,
           results: {
             available: observation !== null,
-            events: sliceExtensionEvents(observation, limit),
+            events: sliceExtensionEvents(observation, limit, timeWindow),
           },
           applied: lsn(),
         };
       });
 
       host.add('GET', '/workbench/extensions/audits', (_params, ctx) => {
-        checkQueryKeys(ctx.url, new Set(['limit', 'slotId']));
+        checkQueryKeys(ctx.url, new Set(['limit', 'slotId', 'since', 'until']));
         const limit = extensionLimit(ctx.url);
+        const timeWindow = extensionTimeWindow(ctx.url);
         const slotId = ctx.url.searchParams.get('slotId');
         if (slotId === '') {
           throw new NovaError('E_VIEW_BAD_INPUT', 'slotId must be a non-empty string');
@@ -351,7 +379,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           status: 200,
           results: {
             available: observation !== null,
-            audits: sliceExtensionAudits(observation, limit, slotId ?? undefined),
+            audits: sliceExtensionAudits(observation, limit, slotId ?? undefined, timeWindow),
           },
           applied: lsn(),
         };

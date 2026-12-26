@@ -465,6 +465,31 @@ th[data-column] {
   width: 100%;
   height: auto;
 }
+.activity-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+}
+.activity-controls button {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.activity-controls button:disabled {
+  background: #9ca3af;
+  cursor: not-allowed;
+}
+.activity-window {
+  color: #374151;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.activity-window-empty {
+  fill: #6b7280;
+  font-size: 11px;
+  font-family: inherit;
+}
 .activity-empty {
   margin: 0;
   color: #6b7280;

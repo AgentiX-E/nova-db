@@ -254,6 +254,9 @@ test('workbench extension panel renders observed slots and pending approvals acc
     args: ['--no-sandbox', '--disable-dev-shm-usage'],
   });
   try {
+    // Keep the recorded lifecycle timestamps at least one millisecond apart so
+    // the activity timeline has a non-empty time range to zoom into.
+    await new Promise((resolve) => setTimeout(resolve, 5));
     for (const action of ['install', 'load', 'start']) {
       const response = await call(ts.base, 'POST', `/control/extensions/lifecycle/ai/${action}`, {
         version: '1.0.0',
@@ -372,6 +375,51 @@ test('workbench extension panel renders observed slots and pending approvals acc
     assert.ok(
       (await page.locator('#extensions-activity text.activity-lane-label').allTextContents()).includes('ai'),
     );
+    const activityWindowText = (await page.locator('#extensions-activity-window').textContent()) ?? '';
+    const windowMatch = /^Window: (\S+) to (\S+) showing (\d+) of (\d+) markers$/.exec(activityWindowText);
+    assert.ok(windowMatch !== null, activityWindowText);
+    const allMarkerCount = Number(windowMatch?.[4]);
+    assert.equal(Number(windowMatch?.[3]), allMarkerCount);
+    assert.equal(await page.locator('#extensions-activity circle').count(), allMarkerCount);
+    assert.equal(await page.locator('#extensions-activity-zoom-in').isDisabled(), false);
+    assert.equal(await page.locator('#extensions-activity-zoom-out').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-activity-zoom-reset').isDisabled(), true);
+
+    await page.click('#extensions-activity-zoom-in');
+    const zoomedWindowText = (await page.locator('#extensions-activity-window').textContent()) ?? '';
+    const zoomedMatch = /^Window: (\S+) to (\S+) showing (\d+) of (\d+) markers$/.exec(zoomedWindowText);
+    assert.ok(zoomedMatch !== null, zoomedWindowText);
+    assert.notEqual(zoomedWindowText, activityWindowText);
+    assert.equal(Number(zoomedMatch?.[4]), allMarkerCount);
+    const zoomedMarkers = Number(zoomedMatch?.[3]);
+    assert.ok(zoomedMarkers < allMarkerCount, `zoomed markers: ${zoomedMarkers}/${allMarkerCount}`);
+    assert.equal(await page.locator('#extensions-activity circle').count(), zoomedMarkers);
+    assert.match(
+      (await page.locator('#extensions-activity svg').getAttribute('aria-label')) ?? '',
+      new RegExp(`^Extension activity timeline: ${zoomedMarkers} markers across \\d+ lanes$`),
+    );
+    assert.equal(await page.locator('#extensions-activity-zoom-out').isDisabled(), false);
+    assert.equal(await page.locator('#extensions-activity-zoom-reset').isDisabled(), false);
+
+    for (let clicks = 1; clicks < 4; clicks += 1) {
+      if (await page.locator('#extensions-activity-zoom-in').isDisabled()) break;
+      await page.click('#extensions-activity-zoom-in');
+    }
+    assert.equal(await page.locator('#extensions-activity-zoom-in').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-activity-zoom-out').isDisabled(), false);
+
+    await page.click('#extensions-activity-zoom-reset');
+    assert.equal(await page.locator('#extensions-activity-window').textContent(), activityWindowText);
+    assert.equal(await page.locator('#extensions-activity circle').count(), allMarkerCount);
+    assert.equal(await page.locator('#extensions-activity-zoom-in').isDisabled(), false);
+    assert.equal(await page.locator('#extensions-activity-zoom-out').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-activity-zoom-reset').isDisabled(), true);
+
+    await page.click('#extensions-activity-zoom-in');
+    await page.click('#extensions-activity-zoom-out');
+    assert.equal(await page.locator('#extensions-activity-window').textContent(), activityWindowText);
+    assert.equal(await page.locator('#extensions-activity-zoom-out').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-activity-zoom-in').isDisabled(), false);
     assert.deepEqual(await page.locator('#extensions-audits thead th').allTextContents(), [
       'Seq',
       'Slot',
@@ -703,6 +751,10 @@ test('workbench extension panel reports an unconfigured observation without page
     assert.equal(await page.locator('#extensions-release-events li').count(), 1);
     assert.equal(await page.locator('#extensions-release-events li').textContent(), 'No release events.');
     assert.equal(await page.locator('#extensions-activity p.activity-empty').textContent(), 'No activity timeline.');
+    assert.equal(await page.locator('#extensions-activity-window').textContent(), 'Window: no activity');
+    assert.equal(await page.locator('#extensions-activity-zoom-in').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-activity-zoom-out').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-activity-zoom-reset').isDisabled(), true);
     assert.equal(await page.locator('#extensions-approvals li').count(), 1);
     assert.equal(await page.locator('#extensions-approvals li').textContent(), 'No pending approvals.');
     assert.ok((await page.locator('#extensions-summary').textContent())?.includes('Slots 0'));

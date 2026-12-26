@@ -124,6 +124,12 @@
         <h3 id="extensions-progress-heading">Rollout progress</h3>
         <ul id="extensions-progress" class="rollout-progress" aria-labelledby="extensions-progress-heading"></ul>
         <h3 id="extensions-activity-heading">Activity timeline</h3>
+        <div class="activity-controls" role="group" aria-label="Activity timeline time window">
+          <button type="button" id="extensions-activity-zoom-in" disabled>Zoom in</button>
+          <button type="button" id="extensions-activity-zoom-out" disabled>Zoom out</button>
+          <button type="button" id="extensions-activity-zoom-reset" disabled>Reset window</button>
+          <span id="extensions-activity-window" class="activity-window" role="status" aria-live="polite">Window: no activity</span>
+        </div>
         <div id="extensions-activity" class="extensions-activity" role="group" aria-labelledby="extensions-activity-heading">
           <p class="activity-empty">No activity timeline.</p>
         </div>

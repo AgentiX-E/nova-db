@@ -17,6 +17,10 @@ const extensionsRolloutsBodyEl = document.querySelector('#extensions-rollouts-bo
 const extensionsLeasesBodyEl = document.querySelector('#extensions-leases-body');
 const extensionsProgressEl = document.querySelector('#extensions-progress');
 const extensionsActivityEl = document.querySelector('#extensions-activity');
+const extensionsActivityWindowEl = document.querySelector('#extensions-activity-window');
+const extensionsActivityZoomInEl = document.querySelector('#extensions-activity-zoom-in');
+const extensionsActivityZoomOutEl = document.querySelector('#extensions-activity-zoom-out');
+const extensionsActivityZoomResetEl = document.querySelector('#extensions-activity-zoom-reset');
 const extensionsAuditSlotEl = document.querySelector('#extensions-audit-slot');
 const extensionsAuditsBodyEl = document.querySelector('#extensions-audits-body');
 const extensionsReleaseEl = document.querySelector('#extensions-release');
@@ -763,6 +767,9 @@ function renderExtensionTable(bodyEl, rows, emptyText, columns) {
 }
 
 let extensionsLatest = null;
+const ACTIVITY_MAX_ZOOM = 8;
+let activityZoom = 1;
+let activityResults = null;
 
 function renderRolloutProgress(rollouts) {
   if (rollouts.length === 0) {
@@ -843,35 +850,61 @@ function svgNode(name, attributes) {
   return node;
 }
 
+function activityRange(markers, zoom) {
+  const minTime = Math.min(...markers.map((marker) => marker.timestamp));
+  const maxTime = Math.max(...markers.map((marker) => marker.timestamp));
+  if (zoom <= 1 || maxTime === minTime) return { minTime, maxTime, start: minTime, end: maxTime };
+  const mid = (minTime + maxTime) / 2;
+  const half = (maxTime - minTime) / (2 * zoom);
+  return { minTime, maxTime, start: Math.round(mid - half), end: Math.round(mid + half) };
+}
+
+function setActivityZoomControls(hasRange) {
+  extensionsActivityZoomInEl.disabled = !hasRange || activityZoom >= ACTIVITY_MAX_ZOOM;
+  extensionsActivityZoomOutEl.disabled = !hasRange || activityZoom <= 1;
+  extensionsActivityZoomResetEl.disabled = !hasRange || activityZoom <= 1;
+}
+
+function changeActivityZoom(nextZoom) {
+  activityZoom = nextZoom;
+  if (activityResults !== null) renderExtensionTimeline(activityResults);
+}
+
 function renderExtensionTimeline(results) {
+  activityResults = results;
   const markers = activityMarkers(results);
   if (markers.length === 0) {
+    extensionsActivityWindowEl.textContent = 'Window: no activity';
+    setActivityZoomControls(false);
     const empty = document.createElement('p');
     empty.className = 'activity-empty';
     empty.textContent = 'No activity timeline.';
     extensionsActivityEl.replaceChildren(empty);
     return;
   }
+  const range = activityRange(markers, activityZoom);
+  const visible = markers.filter(
+    (marker) => marker.timestamp >= range.start && marker.timestamp <= range.end,
+  );
+  setActivityZoomControls(range.maxTime > range.minTime);
+  extensionsActivityWindowEl.textContent = `Window: ${new Date(range.start).toISOString()} to ${new Date(range.end).toISOString()} showing ${visible.length} of ${markers.length} markers`;
   const lanes = [];
-  for (const marker of markers) {
+  for (const marker of visible) {
     if (!lanes.includes(marker.lane)) lanes.push(marker.lane);
   }
-  const minTime = Math.min(...markers.map((marker) => marker.timestamp));
-  const maxTime = Math.max(...markers.map((marker) => marker.timestamp));
   const left = 96;
   const right = 624;
   const top = 10;
   const rowHeight = 24;
-  const axisY = top + lanes.length * rowHeight + 6;
+  const axisY = top + Math.max(1, lanes.length) * rowHeight + 6;
   const height = axisY + 20;
+  const span = range.end - range.start;
   const xOf = (timestamp) =>
-    maxTime === minTime
-      ? (left + right) / 2
-      : left + ((timestamp - minTime) / (maxTime - minTime)) * (right - left);
+    span <= 0 ? (left + right) / 2 : left + ((timestamp - range.start) / span) * (right - left);
   const svg = svgNode('svg', {
     viewBox: `0 0 640 ${height}`,
     role: 'img',
-    'aria-label': `Extension activity timeline: ${markers.length} markers across ${lanes.length} lanes`,
+    'aria-label': `Extension activity timeline: ${visible.length} markers across ${lanes.length} lanes`,
     class: 'activity-chart',
   });
   svg.append(
@@ -892,9 +925,18 @@ function renderExtensionTimeline(results) {
     label.textContent = lane;
     svg.append(label);
   }
+  if (visible.length === 0) {
+    const note = svgNode('text', {
+      class: 'activity-window-empty',
+      x: String(left),
+      y: String(top + 12),
+    });
+    note.textContent = 'No markers in window.';
+    svg.append(note);
+  }
   for (const [timestamp, anchor, x] of [
-    [minTime, 'start', left],
-    [maxTime, 'end', right],
+    [range.start, 'start', left],
+    [range.end, 'end', right],
   ]) {
     const label = svgNode('text', {
       class: 'activity-time-label',
@@ -905,7 +947,7 @@ function renderExtensionTimeline(results) {
     label.textContent = new Date(timestamp).toISOString();
     svg.append(label);
   }
-  for (const marker of markers) {
+  for (const marker of visible) {
     const point = svgNode('circle', {
       class: `activity-point activity-${marker.kind}`,
       cx: String(xOf(marker.timestamp)),
@@ -1329,6 +1371,15 @@ viewFormEl.addEventListener('submit', runView);
 extensionsRefreshEl.addEventListener('click', loadExtensions);
 extensionsActionFormEl.addEventListener('submit', runExtensionAction);
 extensionsLiveEl.addEventListener('click', toggleExtensionLive);
+extensionsActivityZoomInEl.addEventListener('click', () => {
+  changeActivityZoom(Math.min(ACTIVITY_MAX_ZOOM, activityZoom * 2));
+});
+extensionsActivityZoomOutEl.addEventListener('click', () => {
+  changeActivityZoom(Math.max(1, activityZoom / 2));
+});
+extensionsActivityZoomResetEl.addEventListener('click', () => {
+  changeActivityZoom(1);
+});
 extensionsAuditSlotEl.addEventListener('change', () => {
   if (extensionsLatest !== null) renderExtensionAudits(extensionsLatest);
 });

@@ -35,6 +35,7 @@ import {
   extensionObservationOverview,
   extensionObservationStreamSnapshot,
   extensionReleaseTargetState,
+  extensionWithinTimeWindow,
   extensionSlotDetail,
   isExtensionObservationEventId,
   isWorkbenchExtensionApprovalState,
@@ -48,6 +49,7 @@ import {
   type WorkbenchExtensionObservation,
   type WorkbenchExtensionStreamDelta,
   type WorkbenchExtensionStreamSnapshot,
+  type WorkbenchExtensionTimeWindow,
   type WorkbenchGatewayHost,
   type WorkbenchHttpReply,
   type WorkbenchStreamResponse,
@@ -300,6 +302,81 @@ test('extension release targets compare declared and active versions', () => {
   assert.equal(extensionReleaseTargetState({ ...base, currentVersion: '2.0.0' }), 'satisfied');
   assert.equal(extensionReleaseTargetState({ ...base, currentVersion: '1.9.0' }), 'out-of-sync');
   assert.equal(extensionReleaseTargetState({ ...base, currentVersion: null }), 'not-installed');
+});
+
+test('extension time window filters timestamped slices inclusively on both bounds', () => {
+  const observation = sampleObservation();
+  const both: WorkbenchExtensionTimeWindow = { since: 2, until: 4 };
+  assert.equal(extensionWithinTimeWindow(5, undefined), true);
+  assert.equal(extensionWithinTimeWindow(5, { since: 5, until: 5 }), true);
+  assert.equal(extensionWithinTimeWindow(4, { since: 5, until: null }), false);
+  assert.equal(extensionWithinTimeWindow(5, { since: 5, until: null }), true);
+  assert.equal(extensionWithinTimeWindow(6, { since: null, until: 5 }), false);
+  assert.equal(extensionWithinTimeWindow(5, { since: null, until: 5 }), true);
+  assert.equal(extensionWithinTimeWindow(2, both), true);
+  assert.equal(extensionWithinTimeWindow(4, both), true);
+  assert.equal(extensionWithinTimeWindow(1, both), false);
+  assert.equal(extensionWithinTimeWindow(5, both), false);
+
+  assert.deepEqual(
+    sliceExtensionEvents(observation, 10, { since: 2, until: 3 }).map((event) => event.type),
+    ['installed', 'started'],
+  );
+  assert.deepEqual(
+    sliceExtensionEvents(observation, 10, { since: null, until: 1 }).map((event) => event.type),
+    ['install_started'],
+  );
+  assert.deepEqual(
+    sliceExtensionEvents(observation, 1, { since: 2, until: null }).map((event) => event.type),
+    ['started'],
+  );
+  assert.deepEqual(sliceExtensionEvents(null, 10, both), []);
+
+  assert.deepEqual(
+    sliceExtensionApprovals(observation, 10, undefined, { since: 11, until: 14 }).map(
+      (approval) => approval.id,
+    ),
+    ['appr-2', 'appr-3'],
+  );
+  assert.deepEqual(
+    sliceExtensionApprovals(observation, 10, 'approved', { since: 11, until: 11 }).map(
+      (approval) => approval.id,
+    ),
+    ['appr-2'],
+  );
+  assert.deepEqual(sliceExtensionApprovals(observation, 10, 'approved', { since: 12, until: 14 }), []);
+  assert.deepEqual(
+    sliceExtensionApprovals(observation, 10, undefined, { since: null, until: 10 }).map(
+      (approval) => approval.id,
+    ),
+    ['appr-1'],
+  );
+  assert.deepEqual(sliceExtensionApprovals(null, 10, 'pending', both), []);
+
+  assert.deepEqual(
+    sliceExtensionAudits(observation, 10, undefined, { since: 31, until: 32 }).map((audit) => audit.seq),
+    [2, 3],
+  );
+  assert.deepEqual(
+    sliceExtensionAudits(observation, 10, 'ai', { since: 30, until: 30 }).map((audit) => audit.seq),
+    [1],
+  );
+  assert.deepEqual(
+    sliceExtensionAudits(observation, 10, 'monitor', { since: 30, until: 31 }).map((audit) => audit.seq),
+    [2],
+  );
+  assert.deepEqual(sliceExtensionAudits(observation, 10, 'ai', { since: 33, until: null }), []);
+  assert.deepEqual(sliceExtensionAudits(null, 10, undefined, both), []);
+
+  const overview = extensionObservationOverview(observation, 10, { since: 2, until: 14 });
+  assert.deepEqual(overview.events.map((event) => event.timestamp), [2, 3]);
+  assert.deepEqual(overview.approvals.map((approval) => approval.id), ['appr-1', 'appr-2', 'appr-3']);
+  assert.deepEqual(overview.audits, []);
+  assert.deepEqual(overview.releases, observation.releases);
+  // The summary always reflects the full observation, never the time window.
+  assert.equal(overview.summary.events, 3);
+  assert.equal(overview.summary.approvals, 4);
+  assert.equal(overview.summary.audits, 3);
 });
 
 test('extension observation summary counts slots, approvals, rollouts, leases and release watcher', () => {
@@ -640,6 +717,41 @@ test('Workbench extension observation routes reject unknown query keys and out-o
       () => audits.handler({}, context('/workbench/extensions/audits?slotId=ai&extra=1')),
       'E_VALIDATION_FAILED',
     );
+    expectViewError(
+      () => overview.handler({}, context('/workbench/extensions?since=abc')),
+      'E_VIEW_BAD_INPUT',
+      'since must be an epoch millisecond timestamp',
+    );
+    expectViewError(
+      () => overview.handler({}, context('/workbench/extensions?until=-1')),
+      'E_VIEW_BAD_INPUT',
+      'until must be an epoch millisecond timestamp',
+    );
+    expectViewError(
+      () => overview.handler({}, context('/workbench/extensions?since=9007199254740992')),
+      'E_VIEW_BAD_INPUT',
+      'since must be an epoch millisecond timestamp',
+    );
+    expectViewError(
+      () => overview.handler({}, context('/workbench/extensions?since=20&until=10')),
+      'E_VIEW_BAD_INPUT',
+      'since must not be after until',
+    );
+    expectViewError(
+      () => events.handler({}, context('/workbench/extensions/events?since=')),
+      'E_VIEW_BAD_INPUT',
+      'since must be an epoch millisecond timestamp',
+    );
+    expectViewError(
+      () => audits.handler({}, context('/workbench/extensions/audits?until=1e3')),
+      'E_VIEW_BAD_INPUT',
+      'until must be an epoch millisecond timestamp',
+    );
+    expectViewError(
+      () => approvals.handler({}, context('/workbench/extensions/approvals?since=5&until=4')),
+      'E_VIEW_BAD_INPUT',
+      'since must not be after until',
+    );
   } finally {
     captured.cleanup();
   }
@@ -827,6 +939,68 @@ test('Workbench extension observation routes serve overview, slot detail, approv
     assert.deepEqual(
       (allAudits['audits'] as { seq: number }[]).map((audit) => audit.seq),
       [1, 2, 3],
+    );
+
+    const windowedOverview = resultsOf(
+      findRoute(captured.routes, 'GET', '/workbench/extensions').handler(
+        {},
+        context('/workbench/extensions?limit=10&since=2&until=14'),
+      ),
+    );
+    assert.deepEqual(
+      (windowedOverview['events'] as { timestamp: number }[]).map((event) => event.timestamp),
+      [2, 3],
+    );
+    assert.deepEqual(
+      (windowedOverview['approvals'] as { id: string }[]).map((approval) => approval.id),
+      ['appr-1', 'appr-2', 'appr-3'],
+    );
+    assert.deepEqual(windowedOverview['audits'], []);
+    assert.equal(
+      (windowedOverview['releases'] as Record<string, unknown>)['manifest'],
+      '/etc/nova/release.json',
+    );
+    const sinceOnlyOverview = resultsOf(
+      findRoute(captured.routes, 'GET', '/workbench/extensions').handler(
+        {},
+        context('/workbench/extensions?limit=10&since=31'),
+      ),
+    );
+    assert.deepEqual(sinceOnlyOverview['events'], []);
+    assert.deepEqual(sinceOnlyOverview['approvals'], []);
+    assert.deepEqual(
+      (sinceOnlyOverview['audits'] as { seq: number }[]).map((audit) => audit.seq),
+      [2, 3],
+    );
+    const untilOnlyEvents = resultsOf(
+      findRoute(captured.routes, 'GET', '/workbench/extensions/events').handler(
+        {},
+        context('/workbench/extensions/events?until=1'),
+      ),
+    );
+    assert.deepEqual(
+      (untilOnlyEvents['events'] as { type: string }[]).map((event) => event.type),
+      ['install_started'],
+    );
+    const windowedApprovals = resultsOf(
+      findRoute(captured.routes, 'GET', '/workbench/extensions/approvals').handler(
+        {},
+        context('/workbench/extensions/approvals?state=approved&since=11&until=11'),
+      ),
+    );
+    assert.deepEqual(
+      (windowedApprovals['approvals'] as { id: string }[]).map((approval) => approval.id),
+      ['appr-2'],
+    );
+    const windowedAudits = resultsOf(
+      findRoute(captured.routes, 'GET', '/workbench/extensions/audits').handler(
+        {},
+        context('/workbench/extensions/audits?slotId=ai&since=30&until=32'),
+      ),
+    );
+    assert.deepEqual(
+      (windowedAudits['audits'] as { seq: number }[]).map((audit) => audit.seq),
+      [1, 3],
     );
     assert.equal(captured.gateway.dataPlaneOperation('GET', '/workbench/extensions'), 'novadb.view:read');
     assert.equal(

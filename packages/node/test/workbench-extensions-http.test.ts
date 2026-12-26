@@ -379,6 +379,37 @@ test('workbench extension observation follows real lifecycle actions, upgrade le
     assert.equal((afterUpgrade['summary'] as Record<string, unknown>)['failedAudits'], 0);
     assert.deepEqual(upgradeDetail['audits'], upgradeAudits);
 
+    const auditTimestamp = upgradeAudits[0]?.['timestamp'];
+    assert.equal(typeof auditTimestamp, 'number');
+    const auditAt = resultsOf(
+      await call(
+        ts.base,
+        'GET',
+        `/workbench/extensions/audits?slotId=ai&since=${auditTimestamp as number}&until=${auditTimestamp as number}`,
+      ),
+    );
+    assert.equal(recordsOf(auditAt['audits']).length, 1);
+    const auditAfter = resultsOf(
+      await call(
+        ts.base,
+        'GET',
+        `/workbench/extensions/audits?slotId=ai&since=${(auditTimestamp as number) + 1}`,
+      ),
+    );
+    assert.deepEqual(auditAfter['audits'], []);
+    const eventsBeforeAudit = resultsOf(
+      await call(ts.base, 'GET', `/workbench/extensions/events?until=${auditTimestamp as number}`),
+    );
+    assert.equal(recordsOf(eventsBeforeAudit['events']).length >= 1, true);
+    const overviewAfterAudit = resultsOf(
+      await call(ts.base, 'GET', `/workbench/extensions?since=${(auditTimestamp as number) + 1}`),
+    );
+    assert.equal(overviewAfterAudit['available'], true);
+    assert.deepEqual(overviewAfterAudit['events'], []);
+    assert.deepEqual(overviewAfterAudit['approvals'], []);
+    assert.deepEqual(overviewAfterAudit['audits'], []);
+    assert.equal(recordsOf(overviewAfterAudit['slots']).length, 7);
+
     const aiAudits = resultsOf(
       await call(ts.base, 'GET', '/workbench/extensions/audits?slotId=ai&limit=1'),
     );
@@ -404,6 +435,21 @@ test('workbench extension observation follows real lifecycle actions, upgrade le
       await call(ts.base, 'GET', '/workbench/extensions/audits?extra=1'),
       400,
       'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(ts.base, 'GET', '/workbench/extensions?since=abc'),
+      422,
+      'E_VIEW_BAD_INPUT',
+    );
+    assertProblem(
+      await call(ts.base, 'GET', '/workbench/extensions?since=20&until=10'),
+      422,
+      'E_VIEW_BAD_INPUT',
+    );
+    assertProblem(
+      await call(ts.base, 'GET', '/workbench/extensions/events?until=9007199254740992'),
+      422,
+      'E_VIEW_BAD_INPUT',
     );
 
     const limited = await overview(ts.base, '?limit=2');
