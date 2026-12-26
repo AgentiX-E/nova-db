@@ -26,14 +26,37 @@ export const EXTENSION_UPGRADE_LEASE_FILE = 'extension-upgrade-leases.json';
 /** Version string shape shared by checkpoint validation and upgrade requests. */
 export const EXTENSION_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
 
-/** Checkpoint schema version written to disk. Schema 1 remains readable. */
-export const EXTENSION_UPGRADE_LEASE_SCHEMA = 2;
+/** Checkpoint schema version written to disk. Schemas 1 and 2 remain readable. */
+export const EXTENSION_UPGRADE_LEASE_SCHEMA = 3;
+
+/** Legacy schema version 2 still accepted when restoring leases. */
+export const LEGACY_EXTENSION_UPGRADE_LEASE_SCHEMA_V2 = 2;
 
 /** Oldest checkpoint schema still accepted when restoring leases. */
 export const MIN_EXTENSION_UPGRADE_LEASE_SCHEMA = 1;
 
+/** Why a version left the two-version lease and moved into history. */
+export const EXTENSION_LEASE_HISTORY_OUTCOMES = Object.freeze(['replaced', 'retired'] as const);
+
+export type ExtensionLeaseHistoryOutcome = (typeof EXTENSION_LEASE_HISTORY_OUTCOMES)[number];
+
+/** Oldest history entries dropped once a slot keeps this many. */
+export const MAX_EXTENSION_LEASE_HISTORY = 32;
+
 /** Longest slot id accepted in a checkpoint. */
 const MAX_LEASE_SLOT_ID_LENGTH = 64;
+
+/** One version that previously held the slot lease, with the period it held it. */
+export interface ExtensionLeaseHistoryEntry {
+  /** Version that left the active/retiring pair. */
+  readonly version: string;
+  /** Why the version left the lease: replaced by a newer upgrade or retired. */
+  readonly outcome: ExtensionLeaseHistoryOutcome;
+  /** Epoch ms when the version took its lease, or `null` when never observed. */
+  readonly since: number | null;
+  /** Epoch ms when the version left the lease. */
+  readonly until: number;
+}
 
 /** Two-version lease of one slot as persisted in the checkpoint. */
 export interface ExtensionSlotLease {
@@ -45,6 +68,8 @@ export interface ExtensionSlotLease {
   readonly activeSince?: number;
   /** Epoch ms when the retiring version started draining, when observed. */
   readonly retiringSince?: number;
+  /** Most recent versions that previously held the lease, oldest first. */
+  readonly history?: readonly ExtensionLeaseHistoryEntry[];
 }
 
 export interface ExtensionLeaseCheckpoint {
@@ -62,6 +87,37 @@ function validVersion(value: unknown): value is string {
 
 function validTimestamp(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function validHistoryOutcome(value: unknown): value is ExtensionLeaseHistoryOutcome {
+  return (
+    typeof value === 'string' &&
+    (EXTENSION_LEASE_HISTORY_OUTCOMES as readonly string[]).includes(value)
+  );
+}
+
+/**
+ * Validate the persisted lease history of one slot. An absent field means the
+ * slot predates history and reads as an empty list; any malformed entry makes
+ * the whole slot malformed so a damaged checkpoint is never half-restored.
+ * Entries beyond the bounded window are dropped oldest-first.
+ */
+function parseLeaseHistory(value: unknown): readonly ExtensionLeaseHistoryEntry[] | undefined {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return undefined;
+  const entries: ExtensionLeaseHistoryEntry[] = [];
+  for (const raw of value) {
+    if (!isPlainObject(raw)) return undefined;
+    const version = raw['version'];
+    const outcome = raw['outcome'];
+    const since = raw['since'];
+    const until = raw['until'];
+    if (!validVersion(version) || !validHistoryOutcome(outcome)) return undefined;
+    if (since !== null && !validTimestamp(since)) return undefined;
+    if (!validTimestamp(until)) return undefined;
+    entries.push({ version, outcome, since, until });
+  }
+  return entries.slice(-MAX_EXTENSION_LEASE_HISTORY);
 }
 
 /**
@@ -95,6 +151,7 @@ export class ExtensionUpgradeLeaseStore {
     const schema = parsed['schema'];
     if (
       schema !== MIN_EXTENSION_UPGRADE_LEASE_SCHEMA &&
+      schema !== LEGACY_EXTENSION_UPGRADE_LEASE_SCHEMA_V2 &&
       schema !== EXTENSION_UPGRADE_LEASE_SCHEMA
     ) {
       return {};
@@ -109,9 +166,16 @@ export class ExtensionUpgradeLeaseStore {
       if (!validVersion(active)) continue;
       const activeSince = rawLease['activeSince'];
       if (activeSince !== undefined && !validTimestamp(activeSince)) continue;
+      const history = parseLeaseHistory(rawLease['history']);
+      if (history === undefined) continue;
+      const historyField = history.length === 0 ? {} : { history };
       const retiring = rawLease['retiring'];
       if (retiring === undefined) {
-        slots[slotId] = { active, ...(activeSince === undefined ? {} : { activeSince }) };
+        slots[slotId] = {
+          active,
+          ...(activeSince === undefined ? {} : { activeSince }),
+          ...historyField,
+        };
         continue;
       }
       if (!validVersion(retiring) || retiring === active) continue;
@@ -122,6 +186,7 @@ export class ExtensionUpgradeLeaseStore {
         retiring,
         ...(activeSince === undefined ? {} : { activeSince }),
         ...(retiringSince === undefined ? {} : { retiringSince }),
+        ...historyField,
       };
     }
     return slots;

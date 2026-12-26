@@ -15,22 +15,26 @@ import type { WorkbenchQueryEngine } from './support/engine.ts';
 import { parseDataSortQuery } from './sort.ts';
 import { parseWindowQuery } from './window.ts';
 import {
+  DEFAULT_EXTENSION_HISTOGRAM_BUCKET_MS,
   DEFAULT_EXTENSION_OBSERVATION_LIMIT,
   DEFAULT_EXTENSION_STREAM_HEARTBEAT_MS,
   DEFAULT_EXTENSION_STREAM_INTERVAL_MS,
   DEFAULT_EXTENSION_STREAM_MAX_EVENTS,
   DEFAULT_EXTENSION_STREAM_TIMEOUT_MS,
   ExtensionObservationReplayLog,
+  MAX_EXTENSION_HISTOGRAM_BUCKET_MS,
   MAX_EXTENSION_OBSERVATION_LIMIT,
   MAX_EXTENSION_STREAM_HEARTBEAT_MS,
   MAX_EXTENSION_STREAM_INTERVAL_MS,
   MAX_EXTENSION_STREAM_MAX_EVENTS,
   MAX_EXTENSION_STREAM_TIMEOUT_MS,
+  MIN_EXTENSION_HISTOGRAM_BUCKET_MS,
   MIN_EXTENSION_STREAM_HEARTBEAT_MS,
   MIN_EXTENSION_STREAM_INTERVAL_MS,
   MIN_EXTENSION_STREAM_TIMEOUT_MS,
   WORKBENCH_EXTENSION_APPROVAL_STATES,
   extensionObservationDelta,
+  extensionObservationHistogram,
   extensionObservationOverview,
   extensionObservationStreamSnapshot,
   extensionSlotDetail,
@@ -322,6 +326,36 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         return {
           status: 200,
           results: extensionObservationOverview(readExtensionObservation(), limit, timeWindow),
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/extensions/histogram', (_params, ctx) => {
+        checkQueryKeys(ctx.url, new Set(['bucketMs', 'since', 'until', 'slotId']));
+        const bucketMs = parseBoundedInt(
+          ctx.url,
+          'bucketMs',
+          DEFAULT_EXTENSION_HISTOGRAM_BUCKET_MS,
+          MIN_EXTENSION_HISTOGRAM_BUCKET_MS,
+          MAX_EXTENSION_HISTOGRAM_BUCKET_MS,
+        );
+        const timeWindow = extensionTimeWindow(ctx.url);
+        const slotId = ctx.url.searchParams.get('slotId');
+        if (slotId === '') {
+          throw new NovaError('E_VIEW_BAD_INPUT', 'slotId must be a non-empty string');
+        }
+        return {
+          status: 200,
+          results: extensionObservationHistogram(readExtensionObservation(), {
+            bucketMs,
+            ...(timeWindow !== undefined && timeWindow.since !== null
+              ? { since: timeWindow.since }
+              : {}),
+            ...(timeWindow !== undefined && timeWindow.until !== null
+              ? { until: timeWindow.until }
+              : {}),
+            ...(slotId === null ? {} : { slotId }),
+          }),
           applied: lsn(),
         };
       });

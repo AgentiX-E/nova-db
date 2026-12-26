@@ -133,14 +133,21 @@ function leaseBody(result: HttpResult): Record<string, unknown> {
 function leaseShape(result: HttpResult): Record<string, unknown> {
   const lease = leaseBody(result);
   const shaped: Record<string, unknown> = { ...lease };
+  const normalize = (value: unknown): unknown =>
+    value === null
+      ? null
+      : typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+        ? 'timestamp'
+        : value;
   for (const key of ['activeSince', 'retiringSince']) {
-    const value = shaped[key];
-    shaped[key] =
-      value === null
-        ? null
-        : typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
-          ? 'timestamp'
-          : value;
+    shaped[key] = normalize(shaped[key]);
+  }
+  if (Array.isArray(shaped['history'])) {
+    shaped['history'] = (shaped['history'] as Array<Record<string, unknown>>).map((entry) => ({
+      ...entry,
+      since: normalize(entry['since']),
+      until: normalize(entry['until']),
+    }));
   }
   return shaped;
 }
@@ -351,7 +358,7 @@ test('lease checkpoint store validates schema and replaces the file atomically',
       ai: { active: '1.0.0' },
     });
     assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), {
-      schema: 2,
+      schema: 3,
       slots: {
         monitor: { active: '2.0.0', retiring: '1.0.0', activeSince: 10, retiringSince: 20 },
         ai: { active: '1.0.0' },
@@ -391,7 +398,7 @@ test('lease checkpoint store validates schema and replaces the file atomically',
     const malformed: readonly (readonly [string, Record<string, unknown>])[] = [
       ['{truncated', {}],
       ['[]', {}],
-      [JSON.stringify({ schema: 3, slots: { monitor: { active: '1.0.0' } } }), {}],
+      [JSON.stringify({ schema: 4, slots: { monitor: { active: '1.0.0' } } }), {}],
       [JSON.stringify({ schema: 1, slots: [] }), {}],
       [
         JSON.stringify({
@@ -487,6 +494,7 @@ test('surface validates durability options and keeps direct operations consisten
       revoked: ['1.0.0'],
       activeSince: 1234,
       retiringSince: null,
+      history: [{ version: '1.0.0', outcome: 'replaced', since: 1234, until: 1234 }],
     });
     assert.throws(
       () => surface.lease('unknown'),
@@ -498,8 +506,14 @@ test('surface validates durability options and keeps direct operations consisten
     assert.equal((await surface.rollback('monitor'))?.rolledBack, false);
     assert.equal(surface.retire('monitor')?.retired, false);
     assert.deepEqual(JSON.parse(readFileSync(leaseFile, 'utf8')), {
-      schema: 2,
-      slots: { monitor: { active: '2.0.0', activeSince: 1234 } },
+      schema: 3,
+      slots: {
+        monitor: {
+          active: '2.0.0',
+          activeSince: 1234,
+          history: [{ version: '1.0.0', outcome: 'replaced', since: 1234, until: 1234 }],
+        },
+      },
     });
 
     const memory = new ExtensionUpgradeSurface(ports, { auditFile: null, leaseFile: null });
@@ -510,6 +524,7 @@ test('surface validates durability options and keeps direct operations consisten
       revoked: [],
       activeSince: null,
       retiringSince: null,
+      history: [],
     });
     assert.deepEqual(memory.audit('monitor'), { slotId: 'monitor', total: 0, entries: [] });
   } finally {
@@ -541,6 +556,7 @@ test('lease checkpoint restores active and retiring leases across restarts', asy
       revoked: [],
       activeSince: 'timestamp',
       retiringSince: 'timestamp',
+      history: [],
     });
   } finally {
     await first.close({ keepDir: true });
@@ -558,6 +574,7 @@ test('lease checkpoint restores active and retiring leases across restarts', asy
       revoked: [],
       activeSince: 'timestamp',
       retiringSince: 'timestamp',
+      history: [],
     });
     assertProblem(
       await call(second.base, 'GET', '/control/extensions/monitor/lease?extra=1'),
@@ -601,6 +618,9 @@ test('lease checkpoint restores active and retiring leases across restarts', asy
       revoked: ['1.0.0'],
       activeSince: 'timestamp',
       retiringSince: null,
+      history: [
+        { version: '1.0.0', outcome: 'retired', since: 'timestamp', until: 'timestamp' },
+      ],
     });
   } finally {
     await second.close({ keepDir: true });
@@ -617,6 +637,7 @@ test('lease checkpoint restores active and retiring leases across restarts', asy
       revoked: [],
       activeSince: null,
       retiringSince: null,
+      history: [],
     });
     const upgraded = outcomeOf(
       await call(third.base, 'POST', '/control/extensions/monitor/upgrade', { version: '1.0.0' }),
@@ -676,6 +697,7 @@ test('rollback survives a restart and uncommitted failed loads are never checkpo
       revoked: [],
       activeSince: 'timestamp',
       retiringSince: 'timestamp',
+      history: [],
     });
   } finally {
     await second.close({ keepDir: true });
@@ -692,6 +714,7 @@ test('rollback survives a restart and uncommitted failed loads are never checkpo
       revoked: [],
       activeSince: 'timestamp',
       retiringSince: 'timestamp',
+      history: [],
     });
     assert.deepEqual(outcomeOf(await call(third.base, 'POST', '/control/extensions/monitor/retire')), {
       slotId: 'monitor',
@@ -704,6 +727,9 @@ test('rollback survives a restart and uncommitted failed loads are never checkpo
       revoked: ['2.0.0'],
       activeSince: 'timestamp',
       retiringSince: null,
+      history: [
+        { version: '2.0.0', outcome: 'retired', since: 'timestamp', until: 'timestamp' },
+      ],
     });
   } finally {
     await third.close();
@@ -735,6 +761,7 @@ test('rollback survives a restart and uncommitted failed loads are never checkpo
       revoked: [],
       activeSince: null,
       retiringSince: null,
+      history: [],
     });
   } finally {
     await restarted.close();
@@ -770,6 +797,7 @@ test('lease restore skips slots whose configured version probe throws', async ()
       revoked: [],
       activeSince: null,
       retiringSince: null,
+      history: [],
     });
     assert.deepEqual(surface.lease('ai'), {
       slotId: 'ai',
@@ -778,6 +806,7 @@ test('lease restore skips slots whose configured version probe throws', async ()
       revoked: [],
       activeSince: null,
       retiringSince: null,
+      history: [],
     });
     await assert.rejects(
       surface.upgrade('monitor', { version: '1.0.0' }),
@@ -817,6 +846,7 @@ test('lease transitions timestamp activation and retirement and restore them acr
       revoked: [],
       activeSince: null,
       retiringSince: null,
+      history: [],
     });
     assert.equal((await surface.upgrade('monitor', { version: '1.0.0' }))?.toVersion, '1.0.0');
     assert.deepEqual(surface.lease('monitor'), {
@@ -826,6 +856,7 @@ test('lease transitions timestamp activation and retirement and restore them acr
       revoked: [],
       activeSince: 1000,
       retiringSince: null,
+      history: [],
     });
     live.add('1.0.0');
     clock = 2000;
@@ -838,9 +869,10 @@ test('lease transitions timestamp activation and retirement and restore them acr
       revoked: [],
       activeSince: 2000,
       retiringSince: 2000,
+      history: [],
     });
     assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), {
-      schema: 2,
+      schema: 3,
       slots: {
         monitor: { active: '2.0.0', retiring: '1.0.0', activeSince: 2000, retiringSince: 2000 },
       },
@@ -854,6 +886,7 @@ test('lease transitions timestamp activation and retirement and restore them acr
       revoked: [],
       activeSince: 2000,
       retiringSince: 2000,
+      history: [],
     });
     clock = 3000;
     assert.deepEqual(await surface.rollback('monitor'), {
@@ -869,9 +902,10 @@ test('lease transitions timestamp activation and retirement and restore them acr
       revoked: [],
       activeSince: 3000,
       retiringSince: 3000,
+      history: [],
     });
     assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), {
-      schema: 2,
+      schema: 3,
       slots: {
         monitor: { active: '1.0.0', retiring: '2.0.0', activeSince: 3000, retiringSince: 3000 },
       },
@@ -890,6 +924,7 @@ test('lease transitions timestamp activation and retirement and restore them acr
       revoked: [],
       activeSince: 3000,
       retiringSince: 3000,
+      history: [],
     });
     live.delete('1.0.0');
     live.delete('2.0.0');
@@ -902,10 +937,17 @@ test('lease transitions timestamp activation and retirement and restore them acr
       revoked: ['2.0.0'],
       activeSince: 3000,
       retiringSince: null,
+      history: [{ version: '2.0.0', outcome: 'retired', since: 3000, until: 9500 }],
     });
     assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), {
-      schema: 2,
-      slots: { monitor: { active: '1.0.0', activeSince: 3000 } },
+      schema: 3,
+      slots: {
+        monitor: {
+          active: '1.0.0',
+          activeSince: 3000,
+          history: [{ version: '2.0.0', outcome: 'retired', since: 3000, until: 9500 }],
+        },
+      },
     });
 
     writeFileSync(
@@ -928,6 +970,7 @@ test('lease transitions timestamp activation and retirement and restore them acr
       revoked: [],
       activeSince: null,
       retiringSince: null,
+      history: [],
     });
     clock = 13000;
     assert.deepEqual(await legacy.rollback('monitor'), {
@@ -943,6 +986,7 @@ test('lease transitions timestamp activation and retirement and restore them acr
       revoked: [],
       activeSince: 13000,
       retiringSince: 13000,
+      history: [],
     });
 
     configured.set('ai', '1.0.0');
@@ -964,6 +1008,7 @@ test('lease transitions timestamp activation and retirement and restore them acr
       revoked: [],
       activeSince: 500,
       retiringSince: 500,
+      history: [],
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });

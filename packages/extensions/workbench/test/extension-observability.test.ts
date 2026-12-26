@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WorkbenchConfig } from '@agentix-e/novadb-specs';
 import {
+  DEFAULT_EXTENSION_HISTOGRAM_BUCKET_MS,
   DEFAULT_EXTENSION_OBSERVATION_LIMIT,
   DEFAULT_EXTENSION_REPLAY_CAPACITY,
   DEFAULT_EXTENSION_STREAM_HEARTBEAT_MS,
@@ -14,6 +15,8 @@ import {
   ExtensionObservationReplayLog,
   MAX_EXTENSION_APPROVAL_DECIDER_LENGTH,
   MAX_EXTENSION_APPROVAL_REASON_LENGTH,
+  MAX_EXTENSION_HISTOGRAM_BUCKET_MS,
+  MAX_EXTENSION_HISTOGRAM_BUCKETS,
   MAX_EXTENSION_OBSERVATION_LIMIT,
   MAX_EXTENSION_REPLAY_CAPACITY,
   MAX_EXTENSION_STREAM_HEARTBEAT_MS,
@@ -32,6 +35,7 @@ import {
   createWorkbenchGateway,
   extensionObservationDelta,
   extensionObservationDigest,
+  extensionObservationHistogram,
   extensionObservationOverview,
   extensionObservationStreamSnapshot,
   extensionReleaseTargetState,
@@ -229,7 +233,7 @@ function sampleObservation(): WorkbenchExtensionObservation {
         expiredAt: 26,
       },
     ],
-    leases: [{ slotId: 'ai', active: '2.0.0', retiring: '1.0.0', revoked: [], activeSince: 10, retiringSince: 11 }],
+    leases: [{ slotId: 'ai', active: '2.0.0', retiring: '1.0.0', revoked: [], activeSince: 10, retiringSince: 11, history: [] }],
     releases: {
       manifest: '/etc/nova/release.json',
       running: true,
@@ -2400,4 +2404,264 @@ test('Workbench extension stream emits heartbeat comments while idle and skips t
   } finally {
     busy.cleanup();
   }
+});
+
+test('extension observation histogram aggregates events, audits, approvals and releases into aligned buckets', () => {
+  const observation = sampleObservation();
+  const all = extensionObservationHistogram(observation, { bucketMs: 10 });
+  assert.equal(all.available, true);
+  assert.equal(all.bucketMs, 10);
+  assert.equal(all.since, 1);
+  assert.equal(all.until, 32);
+  assert.equal(all.total, 11);
+  assert.deepEqual(all.buckets, [
+    {
+      start: 0,
+      end: 10,
+      events: 3,
+      audits: 0,
+      failedAudits: 0,
+      approvals: 0,
+      releaseEvents: 0,
+      total: 3,
+    },
+    {
+      start: 10,
+      end: 20,
+      events: 0,
+      audits: 0,
+      failedAudits: 0,
+      approvals: 4,
+      releaseEvents: 0,
+      total: 4,
+    },
+    {
+      start: 20,
+      end: 30,
+      events: 0,
+      audits: 0,
+      failedAudits: 0,
+      approvals: 0,
+      releaseEvents: 1,
+      total: 1,
+    },
+    {
+      start: 30,
+      end: 40,
+      events: 0,
+      audits: 3,
+      failedAudits: 1,
+      approvals: 0,
+      releaseEvents: 0,
+      total: 3,
+    },
+  ]);
+
+  const ai = extensionObservationHistogram(observation, { bucketMs: 10, slotId: 'ai' });
+  assert.equal(ai.total, 7);
+  assert.deepEqual(
+    ai.buckets.map((bucket) => [bucket.start, bucket.events, bucket.audits, bucket.failedAudits, bucket.approvals, bucket.releaseEvents, bucket.total]),
+    [
+      [0, 2, 0, 0, 0, 0, 2],
+      [10, 0, 0, 0, 2, 0, 2],
+      [20, 0, 0, 0, 0, 1, 1],
+      [30, 0, 2, 0, 0, 0, 2],
+    ],
+  );
+
+  const windowed = extensionObservationHistogram(observation, { bucketMs: 10, since: 15, until: 35 });
+  assert.equal(windowed.since, 15);
+  assert.equal(windowed.until, 35);
+  assert.equal(windowed.total, 5);
+  assert.deepEqual(
+    windowed.buckets.map((bucket) => [bucket.start, bucket.end, bucket.total, bucket.failedAudits]),
+    [
+      [10, 20, 1, 0],
+      [20, 30, 1, 0],
+      [30, 40, 3, 1],
+    ],
+  );
+
+  const sinceOnly = extensionObservationHistogram(observation, { bucketMs: 10, since: 25 });
+  assert.equal(sinceOnly.since, 25);
+  assert.equal(sinceOnly.until, 32);
+  assert.equal(sinceOnly.total, 3);
+  assert.deepEqual(
+    sinceOnly.buckets.map((bucket) => [bucket.start, bucket.total]),
+    [
+      [20, 0],
+      [30, 3],
+    ],
+  );
+
+  const untilOnly = extensionObservationHistogram(observation, { bucketMs: 10, until: 5 });
+  assert.equal(untilOnly.since, 1);
+  assert.equal(untilOnly.until, 5);
+  assert.equal(untilOnly.total, 3);
+  assert.equal(untilOnly.buckets.length, 1);
+
+  const excluded = extensionObservationHistogram(observation, {
+    bucketMs: 10,
+    slotId: 'ai',
+    since: 100,
+    until: 200,
+  });
+  assert.equal(excluded.available, true);
+  assert.equal(excluded.total, 0);
+  assert.deepEqual(excluded.buckets, []);
+  assert.equal(excluded.since, 100);
+  assert.equal(excluded.until, 200);
+
+  const unknownSlot = extensionObservationHistogram(observation, { bucketMs: 10, slotId: 'nope' });
+  assert.equal(unknownSlot.total, 0);
+  assert.deepEqual(unknownSlot.buckets, []);
+  assert.equal(unknownSlot.since, null);
+  assert.equal(unknownSlot.until, null);
+
+  const absent = extensionObservationHistogram(null, { bucketMs: 10, since: 5, until: 15 });
+  assert.deepEqual(absent, {
+    available: false,
+    bucketMs: 10,
+    since: 5,
+    until: 15,
+    buckets: [],
+    total: 0,
+  });
+  const absentOpen = extensionObservationHistogram(null, { bucketMs: 10 });
+  assert.equal(absentOpen.available, false);
+  assert.equal(absentOpen.since, null);
+  assert.equal(absentOpen.until, null);
+  assert.equal(absentOpen.total, 0);
+  assert.deepEqual(absentOpen.buckets, []);
+});
+
+test('extension observation histogram supports observations without releases and rejects invalid bounds', () => {
+  const quiet: WorkbenchExtensionObservation = { ...sampleObservation(), releases: null };
+  const histogram = extensionObservationHistogram(quiet, { bucketMs: 20 });
+  assert.equal(histogram.total, 10);
+  assert.equal(histogram.buckets.reduce((sum, bucket) => sum + bucket.releaseEvents, 0), 0);
+
+  const invalid: Array<readonly [Parameters<typeof extensionObservationHistogram>[1], string]> = [
+    [{ bucketMs: 0 }, 'bucketMs'],
+    [{ bucketMs: 1.5 }, 'bucketMs'],
+    [{ bucketMs: MAX_EXTENSION_HISTOGRAM_BUCKET_MS + 1 }, 'bucketMs'],
+    [{ bucketMs: 100, since: -1 }, 'since'],
+    [{ bucketMs: 100, since: 1.5 }, 'since'],
+    [{ bucketMs: 100, until: -1 }, 'until'],
+    [{ bucketMs: 100, until: 1.5 }, 'until'],
+    [{ bucketMs: 100, since: 20, until: 10 }, 'since must not be after until'],
+    [{ bucketMs: 100, slotId: '' }, 'slotId'],
+  ];
+  for (const [query, message] of invalid) {
+    assert.throws(
+      () => extensionObservationHistogram(sampleObservation(), query),
+      (error: unknown) =>
+        error instanceof NovaError &&
+        error.code === 'E_VIEW_BAD_INPUT' &&
+        (error.detail ?? '').includes(message),
+      JSON.stringify(query),
+    );
+  }
+
+  const spread = sampleObservation();
+  const wide = {
+    ...spread,
+    events: [
+      { ...spread.events[0]!, timestamp: 0 },
+      { ...spread.events[0]!, timestamp: MAX_EXTENSION_HISTOGRAM_BUCKETS },
+    ],
+    approvals: [],
+    audits: [],
+    releases: null,
+  };
+  assert.throws(
+    () => extensionObservationHistogram(wide, { bucketMs: 1 }),
+    (error: unknown) =>
+      error instanceof NovaError &&
+      error.code === 'E_VIEW_BAD_INPUT' &&
+      (error.detail ?? '').includes(`${MAX_EXTENSION_HISTOGRAM_BUCKETS + 1} buckets`),
+  );
+  const fits = extensionObservationHistogram(wide, { bucketMs: 2 });
+  assert.equal(fits.buckets.length, Math.floor(MAX_EXTENSION_HISTOGRAM_BUCKETS / 2) + 1);
+  assert.equal(fits.total, 2);
+});
+
+test('Workbench histogram route serves aggregated buckets and validates its closed query', () => {
+  const captured = captureRoutes(() => sampleObservation());
+  try {
+    const route = findRoute(captured.routes, 'GET', '/workbench/extensions/histogram');
+    const reply = replyOf(
+      route.handler({}, context('/workbench/extensions/histogram?bucketMs=10&slotId=ai&since=1&until=32')),
+    );
+    assert.equal(reply.status, 200);
+    assert.equal(reply.applied, 11);
+    const results = resultsOf(reply);
+    assert.equal(results['available'], true);
+    assert.equal(results['bucketMs'], 10);
+    assert.equal(results['since'], 1);
+    assert.equal(results['until'], 32);
+    assert.equal(results['total'], 7);
+    assert.equal((results['buckets'] as unknown[]).length, 4);
+
+    const defaults = resultsOf(replyOf(route.handler({}, context('/workbench/extensions/histogram'))));
+    assert.equal(defaults['bucketMs'], DEFAULT_EXTENSION_HISTOGRAM_BUCKET_MS);
+    assert.equal(defaults['total'], 11);
+    assert.equal((defaults['buckets'] as unknown[]).length, 1);
+
+    const errors = [
+      '/workbench/extensions/histogram?bucketMs=0',
+      `/workbench/extensions/histogram?bucketMs=${MAX_EXTENSION_HISTOGRAM_BUCKET_MS + 1}`,
+      '/workbench/extensions/histogram?bucketMs=abc',
+      '/workbench/extensions/histogram?since=-1',
+      '/workbench/extensions/histogram?until=1.5',
+      '/workbench/extensions/histogram?since=9007199254740992',
+      '/workbench/extensions/histogram?since=20&until=10',
+      '/workbench/extensions/histogram?slotId=',
+    ];
+    for (const url of errors) {
+      expectViewError(() => route.handler({}, context(url)), 'E_VIEW_BAD_INPUT');
+    }
+    expectViewError(
+      () => route.handler({}, context('/workbench/extensions/histogram?extra=1')),
+      'E_VALIDATION_FAILED',
+      'query parameter extra is not supported here',
+    );
+  } finally {
+    captured.cleanup();
+  }
+
+  const unconfigured = captureRoutes();
+  try {
+    const route = findRoute(unconfigured.routes, 'GET', '/workbench/extensions/histogram');
+    const results = resultsOf(
+      replyOf(route.handler({}, context('/workbench/extensions/histogram?bucketMs=10'))),
+    );
+    assert.equal(results['available'], false);
+    assert.equal(results['bucketMs'], 10);
+    assert.equal(results['since'], null);
+    assert.equal(results['until'], null);
+    assert.deepEqual(results['buckets'], []);
+    assert.equal(results['total'], 0);
+  } finally {
+    unconfigured.cleanup();
+  }
+});
+
+test('overview carries lease history entries through unchanged', () => {
+  const observation = sampleObservation();
+  const withHistory: WorkbenchExtensionObservation = {
+    ...observation,
+    leases: [
+      {
+        ...observation.leases[0]!,
+        history: [
+          { version: '1.0.0', outcome: 'replaced', since: 1, until: 9 },
+          { version: '0.9.0', outcome: 'retired', since: null, until: 1 },
+        ],
+      },
+    ],
+  };
+  const overview = extensionObservationOverview(withHistory, 10);
+  assert.deepEqual(overview.leases, withHistory.leases);
+  assert.equal(extensionObservationDigest(withHistory) !== extensionObservationDigest(observation), true);
 });

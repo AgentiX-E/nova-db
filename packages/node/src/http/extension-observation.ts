@@ -241,6 +241,12 @@ function projectLease(view: ExtensionLeaseView): WorkbenchExtensionLeaseObservat
     revoked: [...view.revoked],
     activeSince: view.activeSince ?? null,
     retiringSince: view.retiringSince ?? null,
+    history: view.history.map((entry) => ({
+      version: entry.version,
+      outcome: entry.outcome,
+      since: entry.since,
+      until: entry.until,
+    })),
   };
 }
 

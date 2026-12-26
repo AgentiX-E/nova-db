@@ -491,6 +491,9 @@ th[data-column] {
 .lease-bar-retiring {
   fill: #d97706;
 }
+.lease-bar-history {
+  fill: #6b7280;
+}
 #extensions-activity {
   margin: 0 0 20px;
 }
@@ -557,6 +560,26 @@ th[data-column] {
 }
 .activity-release {
   fill: #7c3aed;
+}
+.extensions-histogram {
+  margin: 0 0 20px;
+}
+.histogram-chart {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.histogram-axis {
+  stroke: #9ca3af;
+  stroke-width: 1;
+}
+.histogram-bar {
+  fill: #2563eb;
+}
+.histogram-time-label {
+  fill: #6b7280;
+  font-size: 10px;
+  font-family: inherit;
 }
 .extensions-release-manifest {
   margin: 0 0 20px;

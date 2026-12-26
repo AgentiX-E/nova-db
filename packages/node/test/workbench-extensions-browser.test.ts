@@ -850,6 +850,12 @@ test('workbench extension panel reports an unconfigured observation without page
       await page.locator('#extensions-lease-timeline p.activity-empty').textContent(),
       'No lease history.',
     );
+    assert.equal(await page.locator('#extensions-lease-window').textContent(), 'Window: no lease bars');
+    assert.equal(await page.locator('#extensions-lease-zoom-in').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-lease-zoom-out').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-lease-pan-left').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-lease-pan-right').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-lease-zoom-reset').isDisabled(), true);
     assert.equal(await page.locator('#extensions-events li').count(), 1);
     assert.equal(await page.locator('#extensions-events li').textContent(), 'No recent events.');
     assert.equal(await page.locator('#extensions-progress li').count(), 1);
@@ -873,7 +879,14 @@ test('workbench extension panel reports an unconfigured observation without page
     assert.equal(await page.locator('#extensions-activity-window').textContent(), 'Window: no activity');
     assert.equal(await page.locator('#extensions-activity-zoom-in').isDisabled(), true);
     assert.equal(await page.locator('#extensions-activity-zoom-out').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-activity-pan-left').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-activity-pan-right').isDisabled(), true);
     assert.equal(await page.locator('#extensions-activity-zoom-reset').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-histogram-status').textContent(), 'Histogram: no activity');
+    assert.equal(
+      await page.locator('#extensions-histogram p.activity-empty').textContent(),
+      'No activity histogram.',
+    );
     assert.equal(await page.locator('#extensions-approvals li').count(), 1);
     assert.equal(await page.locator('#extensions-approvals li').textContent(), 'No pending approvals.');
     assert.ok((await page.locator('#extensions-summary').textContent())?.includes('Slots 0'));
@@ -1020,5 +1033,137 @@ test('workbench extension panel renders an activity timeline and release manifes
     await browser.close();
     await ts.close();
     rmSync(manifestDir, { recursive: true, force: true });
+  }
+});
+
+test('workbench timelines support pan, zoom, lease history bands and server histograms', async () => {
+  const live = new Set<string>();
+  const upgrades: ExtensionUpgradePorts = {
+    configuredVersion: (slotId: string) => (slotId === 'ai' ? '1.0.0' : undefined),
+    load: async () => {},
+    inUse: (_slotId: string, version: string) => live.has(version),
+    sleep: async () => {},
+  };
+  const ts = await startServer({ extensionUpgrades: upgrades });
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    const first = await call(ts.base, 'POST', '/control/extensions/ai/upgrade', { version: '1.0.0' });
+    assert.equal(first.status, 200, await first.text());
+    await new Promise((resolve) => setTimeout(resolve, 8));
+    const second = await call(ts.base, 'POST', '/control/extensions/ai/upgrade', { version: '2.0.0' });
+    assert.equal(second.status, 200, await second.text());
+    await new Promise((resolve) => setTimeout(resolve, 8));
+    live.add('2.0.0');
+    const third = await call(ts.base, 'POST', '/control/extensions/ai/upgrade', {
+      version: '3.0.0',
+      retireTimeoutMs: 0,
+    });
+    assert.ok(third.status === 200 || third.status === 202, await third.text());
+    await new Promise((resolve) => setTimeout(resolve, 8));
+    live.delete('2.0.0');
+    const retired = await call(ts.base, 'POST', '/control/extensions/ai/retire');
+    assert.equal(retired.status, 200, await retired.text());
+
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('#extensions-status[data-state="ready"]');
+    await page.waitForSelector('#extensions-lease-timeline svg');
+    await page.waitForSelector('#extensions-histogram svg');
+
+    assert.equal(await page.locator('#extensions-lease-timeline svg').getAttribute('role'), 'img');
+    assert.equal(
+      await page.locator('#extensions-lease-timeline svg').getAttribute('aria-label'),
+      'Extension lease timeline: 3 bars across 1 slot',
+    );
+    assert.equal(await page.locator('#extensions-lease-timeline rect.lease-bar-active').count(), 1);
+    assert.equal(await page.locator('#extensions-lease-timeline rect.lease-bar-retiring').count(), 0);
+    assert.equal(await page.locator('#extensions-lease-timeline rect.lease-bar-history').count(), 2);
+    const historyTitles = await page
+      .locator('#extensions-lease-timeline rect.lease-bar-history title')
+      .allTextContents();
+    assert.match(historyTitles[0] ?? '', /^\d{4}-\d{2}-\d{2}T.* ai 1\.0\.0 replaced$/);
+    assert.match(historyTitles[1] ?? '', /^\d{4}-\d{2}-\d{2}T.* ai 2\.0\.0 retired$/);
+    assert.match(
+      (await page.locator('#extensions-lease-timeline rect.lease-bar-active title').textContent()) ?? '',
+      /^\d{4}-\d{2}-\d{2}T.* ai 3\.0\.0 active$/,
+    );
+    const leaseWindow = (await page.locator('#extensions-lease-window').textContent()) ?? '';
+    assert.match(leaseWindow, /^Window: \S+ to \S+ showing 3 of 3 bars$/);
+    assert.equal(await page.locator('#extensions-lease-zoom-in').isDisabled(), false);
+    assert.equal(await page.locator('#extensions-lease-zoom-out').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-lease-zoom-reset').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-lease-pan-left').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-lease-pan-right').isDisabled(), true);
+
+    await page.click('#extensions-lease-zoom-in');
+    const zoomedLeaseWindow = (await page.locator('#extensions-lease-window').textContent()) ?? '';
+    assert.notEqual(zoomedLeaseWindow, leaseWindow);
+    assert.match(zoomedLeaseWindow, /^Window: \S+ to \S+ showing \d+ of 3 bars$/);
+    assert.equal(await page.locator('#extensions-lease-zoom-out').isDisabled(), false);
+    assert.equal(await page.locator('#extensions-lease-zoom-reset').isDisabled(), false);
+    assert.equal(await page.locator('#extensions-lease-pan-left').isDisabled(), false);
+    assert.equal(await page.locator('#extensions-lease-pan-right').isDisabled(), false);
+    await page.click('#extensions-lease-pan-right');
+    const pannedLeaseWindow = (await page.locator('#extensions-lease-window').textContent()) ?? '';
+    assert.notEqual(pannedLeaseWindow, zoomedLeaseWindow);
+    assert.match(pannedLeaseWindow, /^Window: \S+ to \S+ showing \d+ of 3 bars$/);
+    await page.click('#extensions-lease-zoom-reset');
+    assert.match(
+      (await page.locator('#extensions-lease-window').textContent()) ?? '',
+      /^Window: \S+ to \S+ showing 3 of 3 bars$/,
+    );
+    assert.equal(await page.locator('#extensions-lease-timeline rect.lease-bar-active').count(), 1);
+    assert.equal(await page.locator('#extensions-lease-timeline rect.lease-bar-history').count(), 2);
+    assert.equal(await page.locator('#extensions-lease-zoom-out').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-lease-pan-right').isDisabled(), true);
+
+    const activityWindow = (await page.locator('#extensions-activity-window').textContent()) ?? '';
+    assert.match(activityWindow, /^Window: \S+ to \S+ showing 4 of 4 markers$/);
+    assert.equal(await page.locator('#extensions-activity-zoom-in').isDisabled(), false);
+    assert.equal(await page.locator('#extensions-activity-pan-left').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-activity-pan-right').isDisabled(), true);
+    await page.click('#extensions-activity-zoom-in');
+    const zoomedActivityWindow = (await page.locator('#extensions-activity-window').textContent()) ?? '';
+    assert.notEqual(zoomedActivityWindow, activityWindow);
+    assert.match(zoomedActivityWindow, /^Window: \S+ to \S+ showing \d+ of 4 markers$/);
+    assert.equal(await page.locator('#extensions-activity-pan-left').isDisabled(), false);
+    assert.equal(await page.locator('#extensions-activity-pan-right').isDisabled(), false);
+    await page.click('#extensions-activity-pan-right');
+    const pannedActivityWindow = (await page.locator('#extensions-activity-window').textContent()) ?? '';
+    assert.notEqual(pannedActivityWindow, zoomedActivityWindow);
+    assert.match(pannedActivityWindow, /^Window: \S+ to \S+ showing \d+ of 4 markers$/);
+    await page.click('#extensions-activity-zoom-reset');
+    assert.equal(await page.locator('#extensions-activity-window').textContent(), activityWindow);
+    assert.equal(await page.locator('#extensions-activity-pan-left').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-activity-pan-right').isDisabled(), true);
+
+    assert.equal(await page.locator('#extensions-histogram svg').count(), 1);
+    assert.equal(await page.locator('#extensions-histogram svg').getAttribute('role'), 'img');
+    assert.match(
+      (await page.locator('#extensions-histogram svg').getAttribute('aria-label')) ?? '',
+      /^Extension activity histogram: \d+ buckets?$/,
+    );
+    assert.ok((await page.locator('#extensions-histogram rect.histogram-bar').count()) >= 1);
+    assert.match(
+      (await page.locator('#extensions-histogram rect.histogram-bar title').first().textContent()) ?? '',
+      /^\d{4}-\d{2}-\d{2}T.* total \d+ events \d+ audits \d+ failed \d+ approvals \d+ releases \d+$/,
+    );
+    assert.match(
+      (await page.locator('#extensions-histogram-status').textContent()) ?? '',
+      /^Histogram: \d+ buckets?, 4 entries\.$/,
+    );
+    assert.deepEqual(pageErrors, []);
+    assert.deepEqual(await runAxe(page), []);
+  } finally {
+    await browser.close();
+    await ts.close();
   }
 });

@@ -334,7 +334,15 @@ test('workbench extension observation follows real lifecycle actions, upgrade le
       recordsOf(slotDetail['events']).every((event) => event['slotId'] === 'ai'),
       true,
     );
-    assert.deepEqual(slotDetail['lease'], { slotId: 'ai', active: null, retiring: null, revoked: [], activeSince: null, retiringSince: null });
+    assert.deepEqual(slotDetail['lease'], {
+      slotId: 'ai',
+      active: null,
+      retiring: null,
+      revoked: [],
+      activeSince: null,
+      retiringSince: null,
+      history: [],
+    });
     assert.equal(slotDetail['rollout'], null);
     assert.deepEqual(slotDetail['audits'], []);
 
@@ -371,10 +379,17 @@ test('workbench extension observation follows real lifecycle actions, upgrade le
     assert.equal(aiLease['retiring'], null);
     const upgradeDetail = resultsOf(await call(ts.base, 'GET', '/workbench/extensions/slots/ai'));
     const upgradeLease = upgradeDetail['lease'] as Record<string, unknown>;
+    const timestampOrValue = (value: unknown): unknown =>
+      typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? 'timestamp' : value;
     assert.deepEqual(
       {
         ...upgradeLease,
-        activeSince: typeof upgradeLease['activeSince'] === 'number' && Number.isSafeInteger(upgradeLease['activeSince']) && upgradeLease['activeSince'] >= 0 ? 'timestamp' : upgradeLease['activeSince'],
+        activeSince: timestampOrValue(upgradeLease['activeSince']),
+        history: (upgradeLease['history'] as Array<Record<string, unknown>>).map((entry) => ({
+          ...entry,
+          since: timestampOrValue(entry['since']),
+          until: timestampOrValue(entry['until']),
+        })),
       },
       {
         slotId: 'ai',
@@ -383,6 +398,7 @@ test('workbench extension observation follows real lifecycle actions, upgrade le
         revoked: ['1.0.0'],
         activeSince: 'timestamp',
         retiringSince: null,
+        history: [],
       },
     );
     const upgradeAudits = recordsOf(afterUpgrade['audits']);

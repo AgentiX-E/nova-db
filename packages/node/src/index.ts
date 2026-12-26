@@ -129,11 +129,13 @@ export {
 } from './http/extension-rollout-ledger.ts';
 export {
   EXTENSION_AUDIT_QUERY_KEYS,
+  EXTENSION_LEASE_HISTORY_OUTCOMES,
   EXTENSION_SLOT_IDS,
   EXTENSION_UPGRADE_AUDIT_FILE,
   EXTENSION_UPGRADE_LEASE_FILE,
   EXTENSION_VERSION_PATTERN,
   ExtensionUpgradeSurface,
+  MAX_EXTENSION_LEASE_HISTORY,
   parseExtensionAuditCursor,
   parseExtensionAuditLimit,
   parseExtensionReleaseOptions,
@@ -142,6 +144,8 @@ export {
   parseExtensionUpgradePorts,
   translateExtensionReleaseError,
   translateExtensionUpgradeError,
+  type ExtensionLeaseHistoryEntry,
+  type ExtensionLeaseHistoryOutcome,
   type ExtensionLeaseView,
   type ExtensionReleaseApplyResult,
   type ExtensionReleaseEvent,
@@ -175,6 +179,8 @@ export {
 } from './http/upgrade-audit.ts';
 export {
   EXTENSION_UPGRADE_LEASE_SCHEMA,
+  LEGACY_EXTENSION_UPGRADE_LEASE_SCHEMA_V2,
+  MIN_EXTENSION_UPGRADE_LEASE_SCHEMA,
   ExtensionUpgradeLeaseStore,
   type ExtensionLeaseCheckpoint,
   type ExtensionSlotLease,

@@ -106,6 +106,17 @@ export interface WorkbenchExtensionApprovalObservation {
   readonly expiredAt: number | null;
 }
 
+/** One version that previously held the two-version lease of a slot. */
+export interface WorkbenchExtensionLeaseHistoryObservation {
+  readonly version: string;
+  /** Why the version left the lease: `replaced` or `retired`. */
+  readonly outcome: string;
+  /** Epoch ms when the version took its lease, or `null` when never observed. */
+  readonly since: number | null;
+  /** Epoch ms when the version left the lease. */
+  readonly until: number;
+}
+
 /** Current two-version upgrade lease of one slot. */
 export interface WorkbenchExtensionLeaseObservation {
   readonly slotId: string;
@@ -116,6 +127,8 @@ export interface WorkbenchExtensionLeaseObservation {
   readonly activeSince: number | null;
   /** Epoch ms when the retiring version began draining, or `null` when unknown. */
   readonly retiringSince: number | null;
+  /** Versions that previously held the lease, oldest first. */
+  readonly history: readonly WorkbenchExtensionLeaseHistoryObservation[];
 }
 
 /** One event recorded inside an extension upgrade audit entry. */
@@ -698,6 +711,211 @@ export function extensionWithinTimeWindow(
   if (window.since !== null && timestamp < window.since) return false;
   if (window.until !== null && timestamp > window.until) return false;
   return true;
+}
+
+/** Default bucket width of the extension activity histogram, in ms. */
+export const DEFAULT_EXTENSION_HISTOGRAM_BUCKET_MS = 60_000;
+
+/** Narrowest bucket width the histogram accepts. */
+export const MIN_EXTENSION_HISTOGRAM_BUCKET_MS = 1;
+
+/** Widest bucket width the histogram accepts (one day). */
+export const MAX_EXTENSION_HISTOGRAM_BUCKET_MS = 86_400_000;
+
+/** Most buckets one histogram response may contain. */
+export const MAX_EXTENSION_HISTOGRAM_BUCKETS = 240;
+
+/** Closed query accepted by the extension activity histogram projection. */
+export interface WorkbenchExtensionHistogramQuery {
+  /** Bucket width in ms, an integer in `[1, 86_400_000]`. */
+  readonly bucketMs: number;
+  /** Inclusive lower timestamp bound; defaults to the earliest matched entry. */
+  readonly since?: number;
+  /** Inclusive upper timestamp bound; defaults to the latest matched entry. */
+  readonly until?: number;
+  /** Restrict counts to one slot id when supplied. */
+  readonly slotId?: string;
+}
+
+/** Counts of one contiguous time bucket across every observation source. */
+export interface WorkbenchExtensionHistogramBucket {
+  /** Inclusive bucket start aligned to a multiple of `bucketMs`. */
+  readonly start: number;
+  /** Exclusive bucket end: `start + bucketMs`. */
+  readonly end: number;
+  readonly events: number;
+  readonly audits: number;
+  readonly failedAudits: number;
+  readonly approvals: number;
+  readonly releaseEvents: number;
+  /** Sum of the five source counts. */
+  readonly total: number;
+}
+
+/** Server-side time-bucket aggregation of every timestamped observation entry. */
+export interface WorkbenchExtensionHistogram {
+  readonly available: boolean;
+  readonly bucketMs: number;
+  readonly since: number | null;
+  readonly until: number | null;
+  readonly buckets: readonly WorkbenchExtensionHistogramBucket[];
+  readonly total: number;
+}
+
+/**
+ * Aggregate the timestamped entries of an observation into contiguous,
+ * epoch-aligned time buckets. Events, upgrade audits, approvals and release
+ * watcher events are counted per source, narrowed by an optional slot id and
+ * inclusive time bounds. Buckets cover every bucket between the resolved
+ * bounds, so gaps answer zero counts instead of disappearing; a window that
+ * would need more than `MAX_EXTENSION_HISTOGRAM_BUCKETS` buckets is refused
+ * with `E_VIEW_BAD_INPUT` instead of returning an unbounded payload.
+ */
+export function extensionObservationHistogram(
+  observation: WorkbenchExtensionObservation | null,
+  query: WorkbenchExtensionHistogramQuery,
+): WorkbenchExtensionHistogram {
+  if (
+    !Number.isSafeInteger(query.bucketMs) ||
+    query.bucketMs < MIN_EXTENSION_HISTOGRAM_BUCKET_MS ||
+    query.bucketMs > MAX_EXTENSION_HISTOGRAM_BUCKET_MS
+  ) {
+    throw new NovaError(
+      'E_VIEW_BAD_INPUT',
+      `bucketMs must be an integer between ${MIN_EXTENSION_HISTOGRAM_BUCKET_MS} and ${MAX_EXTENSION_HISTOGRAM_BUCKET_MS}`,
+    );
+  }
+  for (const [name, value] of [
+    ['since', query.since],
+    ['until', query.until],
+  ] as const) {
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
+      throw new NovaError('E_VIEW_BAD_INPUT', `${name} must be a non-negative integer`);
+    }
+  }
+  if (query.since !== undefined && query.until !== undefined && query.since > query.until) {
+    throw new NovaError('E_VIEW_BAD_INPUT', 'since must not be after until');
+  }
+  if (query.slotId === '') {
+    throw new NovaError('E_VIEW_BAD_INPUT', 'slotId must be a non-empty string');
+  }
+  const since = query.since ?? null;
+  const until = query.until ?? null;
+  if (observation === null) {
+    return {
+      available: false,
+      bucketMs: query.bucketMs,
+      since,
+      until,
+      buckets: [],
+      total: 0,
+    };
+  }
+  const window: WorkbenchExtensionTimeWindow | undefined =
+    since === null && until === null ? undefined : { since, until };
+  const matchesSlot = (slotId: string | null): boolean =>
+    query.slotId === undefined || slotId === query.slotId;
+  const events: number[] = [];
+  for (const event of observation.events) {
+    if (matchesSlot(event.slotId) && extensionWithinTimeWindow(event.timestamp, window)) {
+      events.push(event.timestamp);
+    }
+  }
+  const audits: Array<{ readonly timestamp: number; readonly ok: boolean }> = [];
+  for (const audit of observation.audits) {
+    if (matchesSlot(audit.slotId) && extensionWithinTimeWindow(audit.timestamp, window)) {
+      audits.push({ timestamp: audit.timestamp, ok: audit.ok });
+    }
+  }
+  const approvals: number[] = [];
+  for (const approval of observation.approvals) {
+    if (matchesSlot(approval.slotId) && extensionWithinTimeWindow(approval.requestedAt, window)) {
+      approvals.push(approval.requestedAt);
+    }
+  }
+  const releaseEvents: number[] = [];
+  const releaseSource = observation.releases === null ? [] : observation.releases.events;
+  for (const event of releaseSource) {
+    if (matchesSlot(event.slotId) && extensionWithinTimeWindow(event.timestamp, window)) {
+      releaseEvents.push(event.timestamp);
+    }
+  }
+  let minTimestamp = Number.POSITIVE_INFINITY;
+  let maxTimestamp = Number.NEGATIVE_INFINITY;
+  const observeTimestamp = (timestamp: number): void => {
+    if (timestamp < minTimestamp) minTimestamp = timestamp;
+    if (timestamp > maxTimestamp) maxTimestamp = timestamp;
+  };
+  for (const timestamp of events) observeTimestamp(timestamp);
+  for (const audit of audits) observeTimestamp(audit.timestamp);
+  for (const timestamp of approvals) observeTimestamp(timestamp);
+  for (const timestamp of releaseEvents) observeTimestamp(timestamp);
+  const total = events.length + audits.length + approvals.length + releaseEvents.length;
+  if (total === 0) {
+    return {
+      available: true,
+      bucketMs: query.bucketMs,
+      since,
+      until,
+      buckets: [],
+      total: 0,
+    };
+  }
+  const resolvedSince = since ?? minTimestamp;
+  const resolvedUntil = until ?? maxTimestamp;
+  const firstStart = Math.floor(resolvedSince / query.bucketMs) * query.bucketMs;
+  const lastStart = Math.floor(resolvedUntil / query.bucketMs) * query.bucketMs;
+  const bucketCount = Math.floor((lastStart - firstStart) / query.bucketMs) + 1;
+  if (bucketCount > MAX_EXTENSION_HISTOGRAM_BUCKETS) {
+    throw new NovaError(
+      'E_VIEW_BAD_INPUT',
+      `histogram spans ${bucketCount} buckets, at most ${MAX_EXTENSION_HISTOGRAM_BUCKETS} are supported`,
+    );
+  }
+  const buckets = Array.from({ length: bucketCount }, (_, index) => {
+    const start = firstStart + index * query.bucketMs;
+    return {
+      start,
+      end: start + query.bucketMs,
+      events: 0,
+      audits: 0,
+      failedAudits: 0,
+      approvals: 0,
+      releaseEvents: 0,
+      total: 0,
+    };
+  });
+  const bucketOf = (timestamp: number) =>
+    buckets[Math.floor((timestamp - firstStart) / query.bucketMs)]!;
+  for (const timestamp of events) {
+    const bucket = bucketOf(timestamp);
+    bucket.events += 1;
+    bucket.total += 1;
+  }
+  for (const audit of audits) {
+    const bucket = bucketOf(audit.timestamp);
+    bucket.audits += 1;
+    if (!audit.ok) bucket.failedAudits += 1;
+    bucket.total += 1;
+  }
+  for (const timestamp of approvals) {
+    const bucket = bucketOf(timestamp);
+    bucket.approvals += 1;
+    bucket.total += 1;
+  }
+  for (const timestamp of releaseEvents) {
+    const bucket = bucketOf(timestamp);
+    bucket.releaseEvents += 1;
+    bucket.total += 1;
+  }
+  return {
+    available: true,
+    bucketMs: query.bucketMs,
+    since: resolvedSince,
+    until: resolvedUntil,
+    buckets,
+    total,
+  };
 }
 
 /** The newest `limit` lifecycle events, oldest first, or none when unconfigured. */

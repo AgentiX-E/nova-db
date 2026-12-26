@@ -17,12 +17,22 @@ const extensionsRolloutsBodyEl = document.querySelector('#extensions-rollouts-bo
 const extensionsLeasesBodyEl = document.querySelector('#extensions-leases-body');
 const extensionsLeaseTimelineEl = document.querySelector('#extensions-lease-timeline');
 const extensionsLeaseTimelineStatusEl = document.querySelector('#extensions-lease-timeline-status');
+const extensionsLeaseWindowEl = document.querySelector('#extensions-lease-window');
+const extensionsLeaseZoomInEl = document.querySelector('#extensions-lease-zoom-in');
+const extensionsLeaseZoomOutEl = document.querySelector('#extensions-lease-zoom-out');
+const extensionsLeaseZoomResetEl = document.querySelector('#extensions-lease-zoom-reset');
+const extensionsLeasePanLeftEl = document.querySelector('#extensions-lease-pan-left');
+const extensionsLeasePanRightEl = document.querySelector('#extensions-lease-pan-right');
 const extensionsProgressEl = document.querySelector('#extensions-progress');
 const extensionsActivityEl = document.querySelector('#extensions-activity');
 const extensionsActivityWindowEl = document.querySelector('#extensions-activity-window');
 const extensionsActivityZoomInEl = document.querySelector('#extensions-activity-zoom-in');
 const extensionsActivityZoomOutEl = document.querySelector('#extensions-activity-zoom-out');
 const extensionsActivityZoomResetEl = document.querySelector('#extensions-activity-zoom-reset');
+const extensionsActivityPanLeftEl = document.querySelector('#extensions-activity-pan-left');
+const extensionsActivityPanRightEl = document.querySelector('#extensions-activity-pan-right');
+const extensionsHistogramEl = document.querySelector('#extensions-histogram');
+const extensionsHistogramStatusEl = document.querySelector('#extensions-histogram-status');
 const extensionsAuditSlotEl = document.querySelector('#extensions-audit-slot');
 const extensionsAuditsBodyEl = document.querySelector('#extensions-audits-body');
 const extensionsAuditsNewerEl = document.querySelector('#extensions-audits-newer');
@@ -776,8 +786,14 @@ let extensionAuditsPage = null;
 let extensionAuditRequest = 0;
 let lastOverviewAuditSeq = null;
 const ACTIVITY_MAX_ZOOM = 8;
+const LEASE_MAX_ZOOM = 8;
 let activityZoom = 1;
+let activityCenter = null;
 let activityResults = null;
+let leaseZoom = 1;
+let leaseCenter = null;
+let leaseResults = [];
+let histogramRequest = 0;
 
 function renderRolloutProgress(rollouts) {
   if (rollouts.length === 0) {
@@ -858,27 +874,63 @@ function svgNode(name, attributes) {
   return node;
 }
 
-function activityRange(markers, zoom) {
-  const minTime = Math.min(...markers.map((marker) => marker.timestamp));
-  const maxTime = Math.max(...markers.map((marker) => marker.timestamp));
-  if (zoom <= 1 || maxTime === minTime) return { minTime, maxTime, start: minTime, end: maxTime };
-  const mid = (minTime + maxTime) / 2;
+function zoomedWindow(minTime, maxTime, zoom, center) {
+  if (zoom <= 1 || maxTime <= minTime) {
+    return {
+      start: minTime,
+      end: maxTime,
+      min: minTime,
+      max: maxTime,
+      center: (minTime + maxTime) / 2,
+    };
+  }
   const half = (maxTime - minTime) / (2 * zoom);
-  return { minTime, maxTime, start: Math.round(mid - half), end: Math.round(mid + half) };
+  const raw = center === null ? (minTime + maxTime) / 2 : center;
+  const mid = Math.min(maxTime - half, Math.max(minTime + half, raw));
+  return {
+    start: Math.round(mid - half),
+    end: Math.round(mid + half),
+    min: minTime,
+    max: maxTime,
+    center: mid,
+  };
 }
 
-function setActivityZoomControls(hasRange) {
+function activityRange(markers, zoom, center) {
+  const minTime = Math.min(...markers.map((marker) => marker.timestamp));
+  const maxTime = Math.max(...markers.map((marker) => marker.timestamp));
+  return zoomedWindow(minTime, maxTime, zoom, center);
+}
+
+function setActivityZoomControls(range) {
+  const hasRange = range !== null && range.max > range.min;
   extensionsActivityZoomInEl.disabled = !hasRange || activityZoom >= ACTIVITY_MAX_ZOOM;
   extensionsActivityZoomOutEl.disabled = !hasRange || activityZoom <= 1;
   extensionsActivityZoomResetEl.disabled = !hasRange || activityZoom <= 1;
+  extensionsActivityPanLeftEl.disabled = !hasRange || activityZoom <= 1 || range.start <= range.min;
+  extensionsActivityPanRightEl.disabled = !hasRange || activityZoom <= 1 || range.end >= range.max;
 }
 
 function changeActivityZoom(nextZoom) {
+  if (nextZoom <= 1) activityCenter = null;
   activityZoom = nextZoom;
   if (activityResults !== null) renderExtensionTimeline(activityResults);
 }
 
-function renderLeaseTimeline(leases) {
+function panActivityTimeline(direction) {
+  if (activityZoom <= 1 || activityResults === null) return;
+  const markers = activityMarkers(activityResults);
+  if (markers.length === 0) return;
+  const minTime = Math.min(...markers.map((marker) => marker.timestamp));
+  const maxTime = Math.max(...markers.map((marker) => marker.timestamp));
+  if (maxTime <= minTime) return;
+  const range = zoomedWindow(minTime, maxTime, activityZoom, activityCenter);
+  const step = ((maxTime - minTime) / activityZoom) * 0.25;
+  activityCenter = range.center + direction * step;
+  renderExtensionTimeline(activityResults);
+}
+
+function leaseBars(leases) {
   const now = Date.now();
   const bars = [];
   for (const lease of leases ?? []) {
@@ -908,8 +960,67 @@ function renderLeaseTimeline(leases) {
         until: Math.max(now, lease.retiringSince),
       });
     }
+    for (const entry of lease.history ?? []) {
+      if (
+        typeof entry.version !== 'string' ||
+        typeof entry.outcome !== 'string' ||
+        typeof entry.since !== 'number' ||
+        !Number.isFinite(entry.since) ||
+        typeof entry.until !== 'number' ||
+        !Number.isFinite(entry.until) ||
+        entry.until < entry.since
+      ) {
+        continue;
+      }
+      bars.push({
+        slotId: lease.slotId,
+        version: entry.version,
+        state: entry.outcome,
+        history: true,
+        since: entry.since,
+        until: entry.until,
+      });
+    }
   }
+  return bars;
+}
+
+function setLeaseZoomControls(range) {
+  const hasRange = range !== null && range.max > range.min;
+  extensionsLeaseZoomInEl.disabled = !hasRange || leaseZoom >= LEASE_MAX_ZOOM;
+  extensionsLeaseZoomOutEl.disabled = !hasRange || leaseZoom <= 1;
+  extensionsLeaseZoomResetEl.disabled = !hasRange || leaseZoom <= 1;
+  extensionsLeasePanLeftEl.disabled = !hasRange || leaseZoom <= 1 || range.start <= range.min;
+  extensionsLeasePanRightEl.disabled = !hasRange || leaseZoom <= 1 || range.end >= range.max;
+}
+
+function changeLeaseZoom(nextZoom) {
+  if (nextZoom <= 1) leaseCenter = null;
+  leaseZoom = nextZoom;
+  renderLeaseTimeline(leaseResults);
+}
+
+function panLeaseTimeline(direction) {
+  if (leaseZoom <= 1) return;
+  const bars = leaseBars(leaseResults);
+  if (bars.length === 0) return;
+  const minTime = Math.min(...bars.map((bar) => bar.since));
+  const maxTime = Math.max(...bars.map((bar) => bar.until));
+  if (maxTime <= minTime) return;
+  const range = zoomedWindow(minTime, maxTime, leaseZoom, leaseCenter);
+  const step = ((maxTime - minTime) / leaseZoom) * 0.25;
+  leaseCenter = range.center + direction * step;
+  renderLeaseTimeline(leaseResults);
+}
+
+function renderLeaseTimeline(leases) {
+  leaseResults = leases ?? [];
+  const bars = leaseBars(leaseResults);
   if (bars.length === 0) {
+    leaseZoom = 1;
+    leaseCenter = null;
+    setLeaseZoomControls(null);
+    extensionsLeaseWindowEl.textContent = 'Window: no lease bars';
     extensionsLeaseTimelineStatusEl.textContent = 'Lease timeline: no lease history.';
     const empty = document.createElement('p');
     empty.className = 'activity-empty';
@@ -917,13 +1028,16 @@ function renderLeaseTimeline(leases) {
     extensionsLeaseTimelineEl.replaceChildren(empty);
     return;
   }
-  const lanes = [];
-  for (const bar of bars) {
-    if (!lanes.includes(bar.slotId)) lanes.push(bar.slotId);
-  }
   const minSince = Math.min(...bars.map((bar) => bar.since));
   const maxUntil = Math.max(...bars.map((bar) => bar.until));
-  const span = maxUntil - minSince;
+  const range = zoomedWindow(minSince, maxUntil, leaseZoom, leaseCenter);
+  setLeaseZoomControls(range);
+  const visibleBars = bars.filter((bar) => bar.since <= range.end && bar.until >= range.start);
+  const lanes = [];
+  for (const bar of visibleBars) {
+    if (!lanes.includes(bar.slotId)) lanes.push(bar.slotId);
+  }
+  const span = range.end - range.start;
   const left = 96;
   const right = 624;
   const top = 10;
@@ -933,11 +1047,13 @@ function renderLeaseTimeline(leases) {
   const xOf = (timestamp) =>
     span <= 0
       ? (left + right) / 2
-      : left + ((Math.min(Math.max(timestamp, minSince), maxUntil) - minSince) / span) * (right - left);
+      : left +
+        ((Math.min(Math.max(timestamp, range.start), range.end) - range.start) / span) *
+          (right - left);
   const svg = svgNode('svg', {
     viewBox: `0 0 640 ${height}`,
     role: 'img',
-    'aria-label': `Extension lease timeline: ${bars.length} ${bars.length === 1 ? 'bar' : 'bars'} across ${lanes.length} ${lanes.length === 1 ? 'slot' : 'slots'}`,
+    'aria-label': `Extension lease timeline: ${visibleBars.length} ${visibleBars.length === 1 ? 'bar' : 'bars'} across ${lanes.length} ${lanes.length === 1 ? 'slot' : 'slots'}`,
     class: 'lease-chart',
   });
   svg.append(
@@ -959,8 +1075,8 @@ function renderLeaseTimeline(leases) {
     svg.append(label);
   }
   for (const [timestamp, anchor, x] of [
-    [minSince, 'start', left],
-    [maxUntil, 'end', right],
+    [range.start, 'start', left],
+    [range.end, 'end', right],
   ]) {
     const label = svgNode('text', {
       class: 'lease-time-label',
@@ -971,11 +1087,16 @@ function renderLeaseTimeline(leases) {
     label.textContent = new Date(timestamp).toISOString();
     svg.append(label);
   }
-  for (const bar of bars) {
-    const x = xOf(bar.since);
-    const width = Math.max(2, xOf(bar.until) - x);
+  for (const bar of visibleBars) {
+    const clippedSince = Math.max(bar.since, range.start);
+    const clippedUntil = Math.min(bar.until, range.end);
+    const x = xOf(clippedSince);
+    const width = Math.max(2, xOf(clippedUntil) - x);
+    const className = bar.history
+      ? `lease-bar lease-bar-history lease-bar-${bar.state}`
+      : `lease-bar lease-bar-${bar.state}`;
     const rect = svgNode('rect', {
-      class: `lease-bar lease-bar-${bar.state}`,
+      class: className,
       x: String(x),
       y: String(top + lanes.indexOf(bar.slotId) * rowHeight + 4),
       width: String(width),
@@ -987,7 +1108,8 @@ function renderLeaseTimeline(leases) {
     rect.append(title);
     svg.append(rect);
   }
-  extensionsLeaseTimelineStatusEl.textContent = `Lease timeline: ${bars.length} ${bars.length === 1 ? 'bar' : 'bars'} across ${lanes.length} ${lanes.length === 1 ? 'slot' : 'slots'}.`;
+  extensionsLeaseWindowEl.textContent = `Window: ${new Date(range.start).toISOString()} to ${new Date(range.end).toISOString()} showing ${visibleBars.length} of ${bars.length} ${bars.length === 1 ? 'bar' : 'bars'}`;
+  extensionsLeaseTimelineStatusEl.textContent = `Lease timeline: ${visibleBars.length} ${visibleBars.length === 1 ? 'bar' : 'bars'} across ${lanes.length} ${lanes.length === 1 ? 'slot' : 'slots'}.`;
   extensionsLeaseTimelineEl.replaceChildren(svg);
 }
 
@@ -995,19 +1117,21 @@ function renderExtensionTimeline(results) {
   activityResults = results;
   const markers = activityMarkers(results);
   if (markers.length === 0) {
+    activityZoom = 1;
+    activityCenter = null;
     extensionsActivityWindowEl.textContent = 'Window: no activity';
-    setActivityZoomControls(false);
+    setActivityZoomControls(null);
     const empty = document.createElement('p');
     empty.className = 'activity-empty';
     empty.textContent = 'No activity timeline.';
     extensionsActivityEl.replaceChildren(empty);
     return;
   }
-  const range = activityRange(markers, activityZoom);
+  const range = activityRange(markers, activityZoom, activityCenter);
   const visible = markers.filter(
     (marker) => marker.timestamp >= range.start && marker.timestamp <= range.end,
   );
-  setActivityZoomControls(range.maxTime > range.minTime);
+  setActivityZoomControls(range);
   extensionsActivityWindowEl.textContent = `Window: ${new Date(range.start).toISOString()} to ${new Date(range.end).toISOString()} showing ${visible.length} of ${markers.length} markers`;
   const lanes = [];
   for (const marker of visible) {
@@ -1081,6 +1205,113 @@ function renderExtensionTimeline(results) {
     svg.append(point);
   }
   extensionsActivityEl.replaceChildren(svg);
+}
+
+function extensionHistogramQuery(markers) {
+  const params = new URLSearchParams();
+  if (markers.length === 0) {
+    params.set('bucketMs', '60000');
+    return params;
+  }
+  let min = markers[0].timestamp;
+  let max = markers[0].timestamp;
+  for (const marker of markers) {
+    if (marker.timestamp < min) min = marker.timestamp;
+    if (marker.timestamp > max) max = marker.timestamp;
+  }
+  const bucketMs = Math.max(1, Math.ceil((max - min + 1) / 12));
+  params.set('bucketMs', String(bucketMs));
+  params.set('since', String(min));
+  params.set('until', String(max));
+  return params;
+}
+
+function renderExtensionHistogram(histogram) {
+  const buckets = histogram?.buckets ?? [];
+  if (buckets.length === 0) {
+    extensionsHistogramStatusEl.textContent = 'Histogram: no activity';
+    const empty = document.createElement('p');
+    empty.className = 'activity-empty';
+    empty.textContent = 'No activity histogram.';
+    extensionsHistogramEl.replaceChildren(empty);
+    return;
+  }
+  const total = histogram.total ?? 0;
+  extensionsHistogramStatusEl.textContent = `Histogram: ${buckets.length} ${buckets.length === 1 ? 'bucket' : 'buckets'}, ${total} ${total === 1 ? 'entry' : 'entries'}.`;
+  const left = 40;
+  const right = 624;
+  const bottom = 96;
+  const height = bottom + 30;
+  const maxTotal = Math.max(1, ...buckets.map((bucket) => bucket.total));
+  const slotWidth = (right - left) / buckets.length;
+  const barWidth = Math.max(1, slotWidth - 1);
+  const svg = svgNode('svg', {
+    viewBox: `0 0 640 ${height}`,
+    role: 'img',
+    'aria-label': `Extension activity histogram: ${buckets.length} ${buckets.length === 1 ? 'bucket' : 'buckets'}`,
+    class: 'histogram-chart',
+  });
+  svg.append(
+    svgNode('line', {
+      class: 'histogram-axis',
+      x1: String(left),
+      x2: String(right),
+      y1: String(bottom),
+      y2: String(bottom),
+    }),
+  );
+  for (const [index, bucket] of buckets.entries()) {
+    if (bucket.total === 0) continue;
+    const barHeight = Math.max(2, (bucket.total / maxTotal) * 72);
+    const rect = svgNode('rect', {
+      class: 'histogram-bar',
+      x: String(left + index * slotWidth),
+      y: String(bottom - barHeight),
+      width: String(barWidth),
+      height: String(barHeight),
+      rx: '1',
+    });
+    const title = document.createElementNS(SVG_NAMESPACE, 'title');
+    title.textContent = `${new Date(bucket.start).toISOString()} total ${bucket.total} events ${bucket.events} audits ${bucket.audits} failed ${bucket.failedAudits} approvals ${bucket.approvals} releases ${bucket.releaseEvents}`;
+    rect.append(title);
+    svg.append(rect);
+  }
+  for (const [timestamp, anchor, x] of [
+    [buckets[0].start, 'start', left],
+    [buckets[buckets.length - 1].end, 'end', right],
+  ]) {
+    const label = svgNode('text', {
+      class: 'histogram-time-label',
+      x: String(x),
+      y: String(bottom + 16),
+      'text-anchor': anchor,
+    });
+    label.textContent = new Date(timestamp).toISOString();
+    svg.append(label);
+  }
+  extensionsHistogramEl.replaceChildren(svg);
+}
+
+async function refreshExtensionHistogram(results) {
+  const request = ++histogramRequest;
+  const tenant = tenantEl.value.trim() || 'default';
+  const params = extensionHistogramQuery(activityMarkers(results));
+  try {
+    const response = await fetch(`/workbench/extensions/histogram?${params.toString()}`, {
+      headers: { 'x-nova-tenant': tenant },
+    });
+    const body = await response.json();
+    if (request !== histogramRequest) return;
+    if (!response.ok) throw new Error(`${body.code}: ${body.detail ?? body.title}`);
+    renderExtensionHistogram(body.results);
+  } catch (error) {
+    if (request !== histogramRequest) return;
+    extensionsHistogramStatusEl.textContent = 'Histogram: unavailable';
+    const empty = document.createElement('p');
+    empty.className = 'activity-empty';
+    empty.textContent = 'No activity histogram.';
+    extensionsHistogramEl.replaceChildren(empty);
+  }
 }
 
 function fetchExtensionAuditPage(slotId, before, after) {
@@ -1421,6 +1652,7 @@ function handleExtensionFrame(frame) {
     extensionLiveOverview = payload.overview;
     extensionLiveDigest = frameId ?? payload.digest;
     renderExtensions(payload.overview);
+    void refreshExtensionHistogram(payload.overview);
     setExtensionLiveStatus(payload.overview);
     return;
   }
@@ -1436,6 +1668,7 @@ function handleExtensionFrame(frame) {
     extensionLiveOverview = merged;
     extensionLiveDigest = frameId ?? payload.digest;
     renderExtensions(merged);
+    void refreshExtensionHistogram(merged);
     setExtensionLiveStatus(merged);
   }
 }
@@ -1535,6 +1768,7 @@ async function loadExtensions() {
     extensionsStatusEl.textContent = results.available
       ? `Extensions observed: ${results.summary.slots.total} slots, ${results.summary.pendingApprovals} pending approvals.`
       : 'Extensions observation is not configured on this node.';
+    await refreshExtensionHistogram(results);
   } catch (error) {
     extensionsStatusEl.dataset.state = 'error';
     extensionsStatusEl.textContent = 'Extensions observation failed.';
@@ -1563,6 +1797,27 @@ extensionsActivityZoomOutEl.addEventListener('click', () => {
 });
 extensionsActivityZoomResetEl.addEventListener('click', () => {
   changeActivityZoom(1);
+});
+extensionsActivityPanLeftEl.addEventListener('click', () => {
+  panActivityTimeline(-1);
+});
+extensionsActivityPanRightEl.addEventListener('click', () => {
+  panActivityTimeline(1);
+});
+extensionsLeaseZoomInEl.addEventListener('click', () => {
+  changeLeaseZoom(Math.min(LEASE_MAX_ZOOM, leaseZoom * 2));
+});
+extensionsLeaseZoomOutEl.addEventListener('click', () => {
+  changeLeaseZoom(Math.max(1, leaseZoom / 2));
+});
+extensionsLeaseZoomResetEl.addEventListener('click', () => {
+  changeLeaseZoom(1);
+});
+extensionsLeasePanLeftEl.addEventListener('click', () => {
+  panLeaseTimeline(-1);
+});
+extensionsLeasePanRightEl.addEventListener('click', () => {
+  panLeaseTimeline(1);
 });
 extensionsAuditSlotEl.addEventListener('change', () => {
   void showExtensionAuditPage(extensionsAuditSlotEl.value, null, null);

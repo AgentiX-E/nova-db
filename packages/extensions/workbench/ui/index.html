@@ -122,6 +122,14 @@
           </table>
         </div>
         <h3 id="extensions-lease-timeline-heading">Lease timeline</h3>
+        <div class="activity-controls" role="group" aria-label="Lease timeline time window">
+          <button type="button" id="extensions-lease-zoom-in" disabled>Zoom in</button>
+          <button type="button" id="extensions-lease-zoom-out" disabled>Zoom out</button>
+          <button type="button" id="extensions-lease-pan-left" disabled>Pan left</button>
+          <button type="button" id="extensions-lease-pan-right" disabled>Pan right</button>
+          <button type="button" id="extensions-lease-zoom-reset" disabled>Reset window</button>
+          <span id="extensions-lease-window" class="activity-window" role="status" aria-live="polite">Window: no lease bars</span>
+        </div>
         <p id="extensions-lease-timeline-status" class="lease-timeline-status" role="status" aria-live="polite">Lease timeline: no lease history.</p>
         <div id="extensions-lease-timeline" class="lease-timeline" role="group" aria-labelledby="extensions-lease-timeline-heading">
           <p class="activity-empty">No lease history.</p>
@@ -132,11 +140,18 @@
         <div class="activity-controls" role="group" aria-label="Activity timeline time window">
           <button type="button" id="extensions-activity-zoom-in" disabled>Zoom in</button>
           <button type="button" id="extensions-activity-zoom-out" disabled>Zoom out</button>
+          <button type="button" id="extensions-activity-pan-left" disabled>Pan left</button>
+          <button type="button" id="extensions-activity-pan-right" disabled>Pan right</button>
           <button type="button" id="extensions-activity-zoom-reset" disabled>Reset window</button>
           <span id="extensions-activity-window" class="activity-window" role="status" aria-live="polite">Window: no activity</span>
         </div>
         <div id="extensions-activity" class="extensions-activity" role="group" aria-labelledby="extensions-activity-heading">
           <p class="activity-empty">No activity timeline.</p>
+        </div>
+        <h3 id="extensions-histogram-heading">Activity histogram</h3>
+        <p id="extensions-histogram-status" class="activity-window" role="status" aria-live="polite">Histogram: no activity</p>
+        <div id="extensions-histogram" class="extensions-histogram" role="group" aria-labelledby="extensions-histogram-heading">
+          <p class="activity-empty">No activity histogram.</p>
         </div>
         <h3 id="extensions-audits-heading">Upgrade audit</h3>
         <div class="field extensions-audit-filter">

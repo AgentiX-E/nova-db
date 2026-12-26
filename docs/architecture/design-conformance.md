@@ -6626,6 +6626,68 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6c corrections (lease history, interactive timelines and activity histogram)
+
+- **Gap.** The lease checkpoint stored only the current two-version pair, so a version
+  that left the lease disappeared from every surface, and the Workbench lease timeline
+  was a snapshot of active and retiring bars with no zoom or pan controls. The
+  activity timeline could zoom but not pan, and there was no server-side aggregation
+  of activity over time.
+- **Implementation.** `packages/node/src/http/upgrade-lease.ts` bumps
+  `EXTENSION_UPGRADE_LEASE_SCHEMA` to 3 (with `LEGACY_EXTENSION_UPGRADE_LEASE_SCHEMA_V2`
+  2 and `MIN_EXTENSION_UPGRADE_LEASE_SCHEMA` 1), adds
+  `EXTENSION_LEASE_HISTORY_OUTCOMES` (`replaced`, `retired`),
+  `MAX_EXTENSION_LEASE_HISTORY` (32) and `ExtensionLeaseHistoryEntry`
+  (`{version, outcome, since: number | null, until: number}`) and `parseLeaseHistory`.
+  A missing `history` reads as `[]`; a non-array or any malformed entry skips the
+  whole slot; `since` is `null` or a non-negative safe integer, `until` a non-negative
+  safe integer, `outcome` is closed, and more than 32 entries keep the newest 32.
+  `history` is written only when non-empty; schema-1 and schema-2 checkpoints load.
+  `extension-upgrades.ts` adds `ExtensionLeaseView.history`, records every version
+  leaving the active/retiring pair as `{version, outcome, since, until}` in
+  `#refreshLeaseTimes(outcome)`, and persists it in `#commitLease(outcome)`: upgrades,
+  rollbacks and release passes use `replaced`, `retire()` uses `retired`. `lease()`
+  projects `history` (empty when none). `extension-observation.ts` projects `history`
+  into `WorkbenchExtensionLeaseObservation.history`. Workbench
+  `observability.ts` adds `extensionObservationHistogram(observation, query)` with
+  `DEFAULT_EXTENSION_HISTOGRAM_BUCKET_MS` (60000), `MIN_EXTENSION_HISTOGRAM_BUCKET_MS`
+  (1), `MAX_EXTENSION_HISTOGRAM_BUCKET_MS` (86400000) and
+  `MAX_EXTENSION_HISTOGRAM_BUCKETS` (240); `gateway.ts` serves
+  `GET /workbench/extensions/histogram` with closed query keys `bucketMs` (default
+  60000), `since`, `until` and non-empty `slotId` on `novadb.view:read`. The
+  Workbench UI adds grey history bars, lease zoom (1-8), pan and reset controls,
+  activity panning and a histogram SVG with request-token guarding.
+- **Semantics and boundaries.** History entries record only versions that leave the
+  active/retiring pair; swapping active and retiring on rollback and draining the
+  retiring version on retirement record nothing, so the history is a record of
+  completed occupancy, not of every mutation. History is bounded per slot to the
+  newest 32 entries and survives reload, restart and further mutations. Histogram
+  buckets are epoch-aligned and contiguous, empty buckets are zero-filled, bounds are
+  inclusive, and sources are filtered by `slotId` before bucketing (release events
+  have no slot and only appear when no slot filter is set); empty selections keep the
+  requested bounds with no buckets. Over 240 buckets and malformed bounds answer
+  `E_VIEW_BAD_INPUT`; unknown query keys answer `E_VALIDATION_FAILED`. Lease and
+  activity windows remain presentation state: zoom and pan never change the served
+  observation or the routes. History is read-only on the Workbench and not persisted
+  by the Workbench itself; the only writer is the node checkpoint.
+- **Tests and evidence.** `packages/node/test/extension-lease-history.test.ts` adds 5
+  real tests covering checkpoint persistence and schema-2 compatibility, the malformed
+  history matrix, 32-entry truncation, Surface replaced/retired history with restart,
+  no history on rollback swaps and drain-only retirements, bounded growth over 34
+  upgrades, and a real HTTP `/control/extensions/{slotId}/lease` response.
+  `extension-upgrade-durability.test.ts`, `extension-observation.test.ts` and
+  `workbench-extensions-http.test.ts` move schema assertions to 3 and history
+  assertions. `packages/extensions/workbench/test/extension-observability.test.ts`
+  adds 4 tests (bucket aggregation, empty/rejection matrix and route, overview history
+  projection); `workbench-extensions-browser.test.ts` adds 1 real Chromium/axe test
+  with lease history bars, timeline zoom/pan/reset and histogram bars. `npm run verify`
+  exits 0 with 1319 tests (1318 pass, one `psql` skip, zero fail), 158/158 files at or
+  above 95% in every dimension (130 at 100%; `upgrade-lease.ts`,
+  `extension-upgrades.ts`, `extension-observation.ts`, workbench `observability.ts`
+  and `gateway.ts` all 100/100/100/100, `server.ts` 99.57/99.57/100/98.55), lint clean
+  across 364 modules and layout gate 11 packages with zero deviations; `npm run
+  verify:sparql` exits 0 unchanged; cost ¥0.
+
 ## D-N6bz corrections (approver groups, per-action policies and per-record TTL)
 
 - **Gap.** Approval governance was one global gate configuration: every gated action

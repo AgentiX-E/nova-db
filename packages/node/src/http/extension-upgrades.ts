@@ -55,9 +55,14 @@ import {
   type ExtensionUpgradeAuditRecord,
 } from './upgrade-audit.ts';
 import {
+  EXTENSION_LEASE_HISTORY_OUTCOMES,
   EXTENSION_UPGRADE_LEASE_FILE,
+  EXTENSION_UPGRADE_LEASE_SCHEMA,
   EXTENSION_VERSION_PATTERN,
+  MAX_EXTENSION_LEASE_HISTORY,
   ExtensionUpgradeLeaseStore,
+  type ExtensionLeaseHistoryEntry,
+  type ExtensionLeaseHistoryOutcome,
   type ExtensionSlotLease,
 } from './upgrade-lease.ts';
 
@@ -178,11 +183,22 @@ export interface ExtensionLeaseView {
   readonly activeSince: number | null;
   /** Epoch ms when the retiring version began draining, or `null` when unknown. */
   readonly retiringSince: number | null;
+  /** Most recent versions that left the lease, oldest first. */
+  readonly history: readonly ExtensionLeaseHistoryEntry[];
 }
 
 /** Closed query-parameter set accepted by `GET /control/extensions/{slotId}/audit`. */
 export const EXTENSION_AUDIT_QUERY_KEYS: ReadonlySet<string> = new Set(['limit', 'before', 'after']);
-export { EXTENSION_UPGRADE_AUDIT_FILE, EXTENSION_UPGRADE_LEASE_FILE, EXTENSION_VERSION_PATTERN };
+export {
+  EXTENSION_LEASE_HISTORY_OUTCOMES,
+  EXTENSION_UPGRADE_AUDIT_FILE,
+  EXTENSION_UPGRADE_LEASE_FILE,
+  EXTENSION_UPGRADE_LEASE_SCHEMA,
+  EXTENSION_VERSION_PATTERN,
+  MAX_EXTENSION_LEASE_HISTORY,
+  type ExtensionLeaseHistoryEntry,
+  type ExtensionLeaseHistoryOutcome,
+};
 
 /**
  * Parse the `limit` query parameter of an audit read: an integer in
@@ -488,10 +504,11 @@ export class ExtensionUpgradeSurface {
   readonly #leaseTimes = new Map<
     string,
     {
-      active: string | null;
+      active: string;
       activeSince: number | null;
       retiring: string | null;
       retiringSince: number | null;
+      history: ExtensionLeaseHistoryEntry[];
     }
   >();
 
@@ -535,6 +552,7 @@ export class ExtensionUpgradeSurface {
         activeSince: lease.activeSince ?? null,
         retiring: lease.retiring ?? null,
         retiringSince: lease.retiring === undefined ? null : (lease.retiringSince ?? null),
+        history: (lease.history ?? []).map((entry) => ({ ...entry })),
       });
     }
     this.#registry = new ExtensionRegistry(
@@ -661,10 +679,12 @@ export class ExtensionUpgradeSurface {
   /**
    * Write the committed two-version lease of every known slot to the
    * checkpoint. Only successful operations call this, so a failed load cannot
-   * make a never-loaded version look active after a restart.
+   * make a never-loaded version look active after a restart. `outcome` labels
+   * the history entry recorded for a version that leaves the active/retiring
+   * pair during this commit.
    */
-  #commitLease(): void {
-    this.#refreshLeaseTimes();
+  #commitLease(outcome: ExtensionLeaseHistoryOutcome = 'replaced'): void {
+    this.#refreshLeaseTimes(outcome);
     const leases = this.#leases;
     if (leases === null) return;
     const slots: Record<string, ExtensionSlotLease> = {};
@@ -683,6 +703,9 @@ export class ExtensionUpgradeSurface {
         ...(retiring === undefined ? {} : { retiring }),
         ...(activeSince === null ? {} : { activeSince }),
         ...(retiringSince === null ? {} : { retiringSince }),
+        ...(times.history.length === 0
+          ? {}
+          : { history: times.history.map((entry) => ({ ...entry })) }),
       };
     }
     leases.write(slots);
@@ -691,9 +714,12 @@ export class ExtensionUpgradeSurface {
   /**
    * Update the observed activation and retirement timestamps from the current
    * registry state. A version that kept its lease keeps its timestamp; a newly
-   * observed version records the clock value of the committing operation.
+   * observed version records the clock value of the committing operation. A
+   * previously leased version that no longer appears as active or retiring is
+   * closed into the bounded history with `outcome`, so a restart can still
+   * render the period it served.
    */
-  #refreshLeaseTimes(): void {
+  #refreshLeaseTimes(outcome: ExtensionLeaseHistoryOutcome = 'replaced'): void {
     const now = this.#now();
     const observed = new Map<string, { active: string; retiring: string | null }>();
     for (const info of this.#registry.list()) {
@@ -701,6 +727,30 @@ export class ExtensionUpgradeSurface {
       if (info.state === 'active') entry.active = info.version;
       else if (info.state === 'retiring') entry.retiring = info.version;
       observed.set(info.slotId, entry);
+    }
+    for (const [slotId, previous] of this.#leaseTimes) {
+      // The registry keeps every slot it ever registered, so a slot that held
+      // a lease is always still listed; a missing entry is impossible here.
+      const current = observed.get(slotId)!;
+      const presentActive = current.active;
+      const presentRetiring = current.retiring;
+      const leaving: Array<{ version: string; since: number | null }> = [];
+      if (previous.active !== presentActive && previous.active !== presentRetiring) {
+        leaving.push({ version: previous.active, since: previous.activeSince });
+      }
+      if (
+        previous.retiring !== null &&
+        previous.retiring !== presentRetiring &&
+        previous.retiring !== presentActive
+      ) {
+        leaving.push({ version: previous.retiring, since: previous.retiringSince });
+      }
+      if (leaving.length === 0) continue;
+      const history = [...previous.history];
+      for (const entry of leaving) {
+        history.push({ version: entry.version, outcome, since: entry.since, until: now });
+      }
+      previous.history = history.slice(-MAX_EXTENSION_LEASE_HISTORY);
     }
     for (const [slotId, current] of observed) {
       const previous = this.#leaseTimes.get(slotId);
@@ -717,6 +767,7 @@ export class ExtensionUpgradeSurface {
         activeSince,
         retiring: current.retiring,
         retiringSince,
+        history: previous?.history ?? [],
       });
     }
   }
@@ -777,7 +828,7 @@ export class ExtensionUpgradeSurface {
       return null;
     }
     const result = this.#orchestrator.retire(slotId);
-    this.#commitLease();
+    this.#commitLease('retired');
     this.#record('retire', slotId, true, result as unknown as Record<string, unknown>);
     return result;
   }
@@ -808,7 +859,9 @@ export class ExtensionUpgradeSurface {
       retiring !== null && times !== undefined && times.retiring === retiring
         ? times.retiringSince
         : null;
-    return { slotId, active, retiring, revoked, activeSince, retiringSince };
+    const history =
+      times === undefined ? [] : times.history.map((entry) => ({ ...entry }));
+    return { slotId, active, retiring, revoked, activeSince, retiringSince, history };
   }
 
   /**

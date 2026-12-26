@@ -2388,7 +2388,7 @@ and all nine answer `503 E_UPGRADE_UNAVAILABLE`.
 | `POST /control/extensions/{slotId}/rollback` | C-48. Swaps the active lease back to the retiring version; returns `{extension}` with `slotId`, `rolledBack`, `fromVersion?`, `toVersion?` and `reason?` (`no-retiring-version` when nothing retires) |
 | `POST /control/extensions/{slotId}/retire` | Finalize a timed-out retirement once `inUse` reports the old version drained; returns `{extension}` with `slotId`, `retired` and `reason?` (`E_REFERENCES_LIVE` or `no-retiring-version`). This completion route is NovaDB-specific because the upstream control surface exposes only C-47 and C-48 |
 | `GET /control/extensions/{slotId}/audit` | Read the durable operation trail for one slot; closed query keys `limit` (integer in `[1, 1000]`, default 100), `before` (positive safe integer) and `after` (non-negative safe integer), with `after < before`. Returns `{audit, page}`: `audit` keeps `slotId`, `total` and `entries` ordered oldest to newest (`{seq, action, slotId, timestamp, ok, outcome, error?, events}`) and `page` carries `{limit, total, before, after, hasOlder, hasNewer, olderCursor, newerCursor}` where edge cursors are `seq` values present only when another page exists in that direction. Without `after`, pages walk backward from the newest with optional `before`; with `after`, pages walk forward up to optional `before`. Unknown query keys, out-of-range limits, malformed or unsafe cursors and `after >= before` answer `400 E_VALIDATION_FAILED`; an id outside the closed slot set answers `404 E_NOT_FOUND`; a known slot answers even when currently unconfigured or when persistence is disabled (`entries: []`) |
-| `GET /control/extensions/{slotId}/lease` | Read the current two-version lease for one slot (no query keys). Returns `{lease}` with `slotId`, `active` (string or `null`), `retiring` (string or `null`), `revoked` (versions revoked in this process, oldest first), `activeSince` and `retiringSince` (epoch milliseconds when the respective version took or began draining the lease, or `null` when never observed or restored from a schema 1 checkpoint). Unknown query keys answer `400 E_VALIDATION_FAILED`; an id outside the closed slot set answers `404 E_NOT_FOUND`; a known slot without a lease answers `{slotId, active: null, retiring: null, revoked: [], activeSince: null, retiringSince: null}` |
+| `GET /control/extensions/{slotId}/lease` | Read the current two-version lease for one slot (no query keys). Returns `{lease}` with `slotId`, `active` (string or `null`), `retiring` (string or `null`), `revoked` (versions revoked in this process, oldest first), `activeSince` and `retiringSince` (epoch milliseconds when the respective version took or began draining the lease, or `null` when never observed or restored from a schema 1 checkpoint), and `history` (versions that left the active/retiring pair, oldest first: `{version, outcome, since, until}` where `outcome` is `replaced` or `retired`, `since` is epoch milliseconds or `null` when unknown and `until` is the epoch millisecond when the version left; at most 32 entries). Unknown query keys answer `400 E_VALIDATION_FAILED`; an id outside the closed slot set answers `404 E_NOT_FOUND`; a known slot without a lease answers `{slotId, active: null, retiring: null, revoked: [], activeSince: null, retiringSince: null, history: []}` |
 | `GET /control/extensions/releases` | Read the declarative release-watch state (no query keys). Returns `{releases}` with `manifest`, `running` and `events` (the upstream watcher event trail, oldest first: `manifest_applied`, `manifest_rejected`, `slot_upgraded`, `slot_skipped`, `slot_failed`). Requires a configured manifest: answers `404 E_NOT_FOUND` when `extensionReleases` is absent; unknown query keys answer `400 E_VALIDATION_FAILED` |
 | `POST /control/extensions/releases/refresh` | Run one manifest pass. Closed optional body `{force}` (an empty body means `force: false`); returns `{release, releases}` where `release` is the upstream apply result `{path, changed, outcomes}` (`changed: false` with empty `outcomes` when the manifest text was already processed and `force` is not set) and `releases` is the status above. Unknown query keys and malformed bodies answer `400 E_VALIDATION_FAILED`; an unreadable or invalid manifest answers `400 E_EXTENSION_MANIFEST_INVALID`; individual slot failures are `failed` outcomes rather than route errors |
 | `POST /control/extensions/releases/start` | Apply the manifest once and begin polling on the configured interval; returns `{release, releases}` with `running: true`. Calling it while already polling refreshes without installing a second timer; a first pass over an unreadable or invalid manifest answers `400 E_EXTENSION_MANIFEST_INVALID` and leaves polling stopped |
@@ -2402,10 +2402,15 @@ two-version lease to `<dataDir>/extension-upgrade-leases.json` (D-N6be): on star
 is restored only when `configuredVersion` still names the checkpoint's active version, so
 an idempotent replay answers `already-active` without reloading and a pending rollback or
 retire completes after a restart, while a moved configuration or a throwing probe skips
-the stale checkpoint; failed loads are never checkpointed. The checkpoint uses schema 2
-(D-N6bw), carrying the observed `activeSince`/`retiringSince` epoch milliseconds beside
-each slot's `active` and `retiring` versions; schema 1 checkpoints remain readable and
-restore both timestamps as `null` until a later mutation rewrites the file. A timestamp
+the stale checkpoint; failed loads are never checkpointed. The checkpoint uses schema 3
+(D-N6c), carrying the observed `activeSince`/`retiringSince` epoch milliseconds and the
+bounded per-slot `history` beside each slot's `active` and `retiring` versions; every
+version that leaves the active/retiring pair is appended as
+`{version, outcome, since, until}` (`replaced` for upgrade, rollback and release passes,
+`retired` for `retire`, `since` from its observation or `null`, `until` the mutation
+time) and the newest 32 entries are kept. Schema 1 and schema 2 checkpoints remain
+readable and restore missing timestamps as `null` and a missing `history` as `[]`
+until a later mutation rewrites the file. A timestamp
 is recorded when a committed upgrade, rollback, retire or release pass changes that
 version, kept while it stays unchanged (including refused and idempotent operations) and
 cleared when it leaves the state; the injectable `now` clock is used for both lease
@@ -2659,11 +2664,12 @@ collections instead of failing.
 
 | Route | Behavior |
 |---|---|
-| `GET /workbench/extensions` | Closed query key `limit` in `[1, 200]` (default 50). Returns `{available, summary, slots, rollouts, events, approvals, leases, releases, audits}`: `summary` carries `available`, `nodeId`, `slots` (`total`, `busy`, `stateCounts`), `approvals`, `pendingApprovals`, `expiredApprovals`, `rollouts`, `readyRollouts`, `events`, `leases`, `releaseRunning`, `releaseTargets`, `releaseDrift`, `audits` and `failedAudits`; `slots` lists all seven closed slot ids with `{slotId, state, version, activeVersion, standbyVersion, installedVersions, busy, resources}` (untouched slots are `absent`); `events` and `approvals` are the newest `limit` records oldest first (each approval also carries `requestedBy`, `requiredApprovals` and `signatures`); `leases` lists the seven upgrade leases; `releases` is the release-watcher state or `null`, carrying `manifest`, `running`, `events`, `manifestBody` (manifest text bounded to 4096 characters, or `null` when unreadable), `manifestTruncated` (`boolean`), `targets` (declared slot targets sorted by slot id with `slotId`, `version`, resolved `entry` and active `currentVersion` or `null`) and `targetsValid` (`boolean`) |
+| `GET /workbench/extensions` | Closed query key `limit` in `[1, 200]` (default 50). Returns `{available, summary, slots, rollouts, events, approvals, leases, releases, audits}`: `summary` carries `available`, `nodeId`, `slots` (`total`, `busy`, `stateCounts`), `approvals`, `pendingApprovals`, `expiredApprovals`, `rollouts`, `readyRollouts`, `events`, `leases`, `releaseRunning`, `releaseTargets`, `releaseDrift`, `audits` and `failedAudits`; `slots` lists all seven closed slot ids with `{slotId, state, version, activeVersion, standbyVersion, installedVersions, busy, resources}` (untouched slots are `absent`); `events` and `approvals` are the newest `limit` records oldest first (each approval also carries `requestedBy`, `requiredApprovals` and `signatures`); `leases` lists the seven upgrade leases, each carrying its `history` (same `{version, outcome, since, until}` entries as the control route, empty when none); `releases` is the release-watcher state or `null`, carrying `manifest`, `running`, `events`, `manifestBody` (manifest text bounded to 4096 characters, or `null` when unreadable), `manifestTruncated` (`boolean`), `targets` (declared slot targets sorted by slot id with `slotId`, `version`, resolved `entry` and active `currentVersion` or `null`) and `targetsValid` (`boolean`) |
 | `GET /workbench/extensions/slots/{slotId}` | Closed query key `limit`. Returns `{available, slot, events, approvals, lease, rollout, audits}` for one slot, narrowing events, approvals and audits to that slot and reporting its last recorded rollout; an unknown slot id answers `404 E_NOT_FOUND` with `context.slotId` |
 | `GET /workbench/extensions/approvals` | Closed query keys `state` (`pending`, `approved`, `rejected`, `failed`, `expired`) and `limit`. Returns `{available, approvals}` newest `limit` matching records oldest first; an unknown `state` answers `422 E_VIEW_BAD_INPUT` |
 | `GET /workbench/extensions/events` | Closed query key `limit`. Returns `{available, events}` newest `limit` lifecycle events oldest first |
 | `GET /workbench/extensions/audits` | Closed query keys `limit` `[1, 200]` (default 50), optional non-empty `slotId`, optional `since`/`until` inclusive epoch bounds and exclusive `before` (positive safe integer) / `after` (non-negative safe integer) cursors with `after < before`. Returns `{available, audits, page}`: `audits` is one ascending-by-`seq` page (when `after` is absent it returns the newest entries with optional `before` bound; with `after` it pages forward up to optional `before`) and `page` carries `{limit, total, before, after, hasOlder, hasNewer, olderCursor, newerCursor}` where `total` counts slot- and window-matching entries before paging and edge cursors are present only when a further page exists. The node injects its durable audit page reader so the route traverses full history and falls back to the bounded observation window when no source answers; an empty `slotId`, malformed/unsafe cursor or inverted range answers `422 E_VIEW_BAD_INPUT`, an unknown slot answers an empty page, and unknown query keys answer `400 E_VALIDATION_FAILED` |
+| `GET /workbench/extensions/histogram` | Closed query keys `bucketMs` (integer in `[1, 86400000]`, default 60000), optional epoch bounds `since`/`until` (non-negative safe integers with `since <= until`) and optional non-empty `slotId`. Returns `{available, bucketMs, since, until, buckets, total}` where `since`/`until` echo the requested bounds or `null` when omitted and `buckets` are epoch-aligned contiguous buckets from `floor(resolvedSince / bucketMs) * bucketMs` to `floor(resolvedUntil / bucketMs) * bucketMs` (resolved bounds are the requested bounds when present, otherwise the earliest and latest selected timestamp, zero-filled between them) each carrying `{start, end, events, audits, failedAudits, approvals, releaseEvents, total}`; events count on `timestamp`, audits on `timestamp` (with failed audits counted separately), approvals on `requestedAt` and release-watcher events across all targets or the selected `slotId`, and the inclusive window selects sources first. An empty selection answers `buckets: []` and `total: 0` keeping the echoed bounds; without an observation surface the route answers `available: false` with `buckets: []`, `total: 0` and the requested or default bounds. Malformed or out-of-range numbers, an empty `slotId`, `since > until` and a window spanning more than 240 buckets answer `422 E_VIEW_BAD_INPUT`; unknown query keys answer `400 E_VALIDATION_FAILED` |
 
 Unknown query keys on any of these routes answer `400 E_VALIDATION_FAILED`; a
 non-integer or out-of-range `limit` answers `422 E_VIEW_BAD_INPUT`. The reference page
@@ -2711,8 +2717,32 @@ it, each carrying a tooltip with the ISO start, slot, version and state. The SVG
 start and the current end in ISO form, and a live status line reads
 `Lease timeline: N bars across M slots.` (singular/plural aware); without timestamps
 the section shows `Lease timeline: no lease history.` and `No lease history.`. The bars
-are a snapshot of current leases only, so they do not preserve historical revoked spans
-and have no zoom or pan controls.
+were originally a snapshot of current leases only; D-N6c below adds grey history bars
+for versions that left the active/retiring pair plus zoom and pan controls.
+
+Lease history, interactive lease and activity timelines and server activity
+histograms (D-N6c) make the Workbench timelines interactive and complete the lease
+checkpoint record. The lease checkpoint schema is 3: each slot now stores a bounded
+`history` of `{version, outcome, since, until}` entries for versions that left the
+active/retiring pair (`replaced` on upgrade, rollback and release passes, `retired`
+on `retire`), newest 32 kept, `since` taken from the version's observation time or
+`null` and `until` from the mutation time. A rollback swap and a retirement that
+only drains the retiring version record nothing; history survives reloads, restarts
+and later mutations, and schema-1/schema-2 checkpoints still load with an empty
+history. The Lease timeline draws grey bars for history entries
+(`lease-bar-history lease-bar-<outcome>`) beside blue active and amber retiring
+bars, clipped to the window, and gains **Zoom in**, **Zoom out**, **Reset window**,
+**Pan left** and **Pan right** controls (zoom levels 1 to 8, pan steps a quarter of
+the window, reset returns to the full domain) with a live status line
+`Window: <start ISO> to <end ISO> showing N of M bars` (or `Window: no lease bars`).
+The activity timeline keeps its zoom controls and adds **Pan left** and **Pan right**
+plus a centred zoom window. `GET /workbench/extensions/histogram` serves
+epoch-aligned activity buckets (`bucketMs` default 60000, `since`/`until` inclusive,
+optional `slotId`, at most 240 buckets) and the panel renders them as an SVG
+histogram (`rect.histogram-bar` with tooltips and a status line
+`Histogram: N buckets, M entries.`, `Histogram: no activity` or
+`No activity histogram.`); a stale response token prevents out-of-order updates and
+a failed request shows `Histogram: unavailable`.
 
 Workbench extension audit cursor pagination and durable history browsing (D-N6bv)
 replace the single audit tail with bidirectional sequence pages. The durable log
@@ -2754,7 +2784,8 @@ window bounds, an empty window draws `No markers in window.`, and the SVG
 `aria-label` reports the visible markers across visible lanes. Zoom in disables
 at 8, while Zoom out and Reset window disable at zoom 1, when all markers share
 one timestamp or when there are no markers; the active zoom survives refresh
-and live updates.
+and live updates. D-N6c below adds **Pan left** and **Pan right** buttons that
+shift the zoomed window by a quarter of its width.
 
 Workbench extension release targets and drift views (D-N6bt) surface the parsed
 declarative manifest in the panel. `GET /workbench/extensions` keeps its shape,

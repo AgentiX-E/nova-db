@@ -1930,6 +1930,50 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Lease history checkpoints, interactive timelines and server activity histogram (D-N6c)
+let the lease checkpoint carry history and make the Workbench timelines interactive.
+`packages/node/src/http/upgrade-lease.ts` bumps `EXTENSION_UPGRADE_LEASE_SCHEMA` to 3
+(exporting `LEGACY_EXTENSION_UPGRADE_LEASE_SCHEMA_V2` 2 and
+`MIN_EXTENSION_UPGRADE_LEASE_SCHEMA` 1), adds
+`EXTENSION_LEASE_HISTORY_OUTCOMES` (`replaced`, `retired`),
+`MAX_EXTENSION_LEASE_HISTORY` (32) and `parseLeaseHistory`. A slot's `history` is a
+closed list of `{version, outcome, since, until}` entries where `since` is `null` or
+a non-negative safe integer, `until` is a non-negative safe integer and lists longer
+than 32 keep the newest 32; an absent `history` reads as `[]`, while a non-array or
+any malformed entry skips the whole slot, and `history` is only written when
+non-empty so schema-1 and schema-2 checkpoints stay readable. `ExtensionUpgradeSurface`
+adds `ExtensionLeaseView.history` and records every version that leaves the
+active/retiring pair with its observed start and the mutation time: `replaced` for
+upgrade, rollback and release passes, `retired` for `retire`. A rollback swap and a
+retirement that only drains the retiring version record nothing; restored history
+keeps accumulating across restarts and `lease()` answers `history: []` when no entry
+exists. `WorkbenchExtensionLeaseObservation.history` carries the projected entries.
+`packages/extensions/workbench/src/observability.ts` adds
+`extensionObservationHistogram(observation, query)` with
+`DEFAULT_EXTENSION_HISTOGRAM_BUCKET_MS` (60000), minimum 1, maximum 86400000 and
+`MAX_EXTENSION_HISTOGRAM_BUCKETS` 240. The closed query is
+`{bucketMs, since?, until?, slotId?}`; events count on `timestamp`, audits on
+`timestamp` (with failed audits counted separately), approvals on `requestedAt` and
+release events across all targets (or the selected `slotId`). The inclusive window
+selects sources first; an empty result keeps the bounds with no buckets, otherwise
+buckets run from `floor(since / bucketMs) * bucketMs` to `floor(until / bucketMs) *
+bucketMs`, zero-filled, and more than 240 buckets answer `E_VIEW_BAD_INPUT`.
+`gateway.ts` adds `GET /workbench/extensions/histogram` with closed query keys
+`bucketMs` (default 60000), `since`, `until` and non-empty `slotId` on
+`novadb.view:read`; an unconfigured surface answers `available: false`. The
+reference page draws grey history bars (`lease-bar-history lease-bar-<outcome>`),
+adds lease zoom (1-8), pan and reset controls and activity panning with a centred
+window, and renders the server histogram as an SVG with `rect.histogram-bar`,
+`Histogram: N buckets, M entries.` / `Histogram: no activity` /
+`No activity histogram.` / `Histogram: unavailable` states guarded by a
+stale-request token. Tests: `extension-lease-history.test.ts` adds 5 tests,
+`extension-observability.test.ts` 4, the browser suite 1 real Chromium/axe test and
+`extension-upgrade-durability.test.ts`, `extension-observation.test.ts` and
+`workbench-extensions-http.test.ts` assert schema 3 and history; `npm run verify`
+exits 0 with 1319 tests (1318 pass, one `psql` skip, zero fail), 158/158 files at or
+above 95 percent in every dimension (130 at 100 percent), lint clean across 364
+modules and layout gate 11 packages with zero deviations.
+
 Approver groups, per-action approval policies and per-record TTL (D-N6bz) make
 approval governance action-aware. `extensionLifecycle.approvals` accepts
 `approverGroups`, a map from a group name (`^[A-Za-z][A-Za-z0-9._-]{0,63}$`, at most
