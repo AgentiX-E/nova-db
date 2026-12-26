@@ -78,6 +78,13 @@ export interface WorkbenchExtensionEventObservation {
   readonly version: string;
 }
 
+/** One collected signature of an approval record. */
+export interface WorkbenchExtensionApprovalSignatureObservation {
+  readonly approver: string | null;
+  readonly decidedAt: number;
+  readonly reason: string | null;
+}
+
 /** One approval record held by the node's approval ledger. */
 export interface WorkbenchExtensionApprovalObservation {
   readonly id: string;
@@ -88,6 +95,9 @@ export interface WorkbenchExtensionApprovalObservation {
   readonly state: string;
   readonly requestedAt: number;
   readonly requestReason: string | null;
+  readonly requestedBy: string | null;
+  readonly requiredApprovals: number;
+  readonly signatures: readonly WorkbenchExtensionApprovalSignatureObservation[];
   readonly decidedAt: number | null;
   readonly decidedBy: string | null;
   readonly reason: string | null;
@@ -175,8 +185,16 @@ export interface WorkbenchExtensionApprovalDecision {
  * surface, so the Workbench extension still never imports the node package.
  */
 export interface WorkbenchExtensionApprovalControl {
-  approve(approvalId: string, decision: WorkbenchExtensionApprovalDecision): unknown | Promise<unknown>;
-  reject(approvalId: string, decision: WorkbenchExtensionApprovalDecision): unknown | Promise<unknown>;
+  approve(
+    approvalId: string,
+    decision: WorkbenchExtensionApprovalDecision,
+    actor?: string,
+  ): unknown | Promise<unknown>;
+  reject(
+    approvalId: string,
+    decision: WorkbenchExtensionApprovalDecision,
+    actor?: string,
+  ): unknown | Promise<unknown>;
 }
 
 /** Overview payload shared by the observation route and the stream snapshots. */

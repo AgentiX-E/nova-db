@@ -810,10 +810,17 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             ? {}
             : {
                 extensionControl: {
-                  approve: (approvalId: string, decision: { readonly decidedBy?: string; readonly reason?: string }) =>
-                    extensionLifecycle.approve(approvalId, decision),
-                  reject: (approvalId: string, decision: { readonly decidedBy?: string; readonly reason?: string }) => ({
-                    approval: extensionLifecycle.reject(approvalId, decision),
+                  approve: (
+                    approvalId: string,
+                    decision: { readonly decidedBy?: string; readonly reason?: string },
+                    actor?: string,
+                  ) => extensionLifecycle.approve(approvalId, decision, actor),
+                  reject: (
+                    approvalId: string,
+                    decision: { readonly decidedBy?: string; readonly reason?: string },
+                    actor?: string,
+                  ) => ({
+                    approval: extensionLifecycle.reject(approvalId, decision, actor),
                   }),
                 },
               }),
@@ -2681,14 +2688,14 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     '/control/extensions/lifecycle/approvals/:approvalId/approve',
     async (params, ctx) => {
       checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-      const resolution = await lifecycleOrThrow().approve(params.approvalId!, ctx.body);
+      const resolution = await lifecycleOrThrow().approve(params.approvalId!, ctx.body, ctx.principal);
       return { status: 200, results: resolution, applied: engine.lsn };
     },
   );
 
   router.add('POST', '/control/extensions/lifecycle/approvals/:approvalId/reject', (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    const approval = lifecycleOrThrow().reject(params.approvalId!, ctx.body);
+    const approval = lifecycleOrThrow().reject(params.approvalId!, ctx.body, ctx.principal);
     return { status: 200, results: { approval }, applied: engine.lsn };
   });
 
@@ -2702,49 +2709,49 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
 
   router.add('POST', '/control/extensions/lifecycle/:slotId/install', async (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    const outcome = await lifecycleOrThrow().install(params.slotId!, ctx.body);
+    const outcome = await lifecycleOrThrow().install(params.slotId!, ctx.body, ctx.principal);
     return lifecycleReply(outcome, 'snapshot');
   });
 
   router.add('POST', '/control/extensions/lifecycle/:slotId/load', async (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    const outcome = await lifecycleOrThrow().load(params.slotId!, ctx.body);
+    const outcome = await lifecycleOrThrow().load(params.slotId!, ctx.body, ctx.principal);
     return lifecycleReply(outcome, 'snapshot');
   });
 
   router.add('POST', '/control/extensions/lifecycle/:slotId/start', async (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    const outcome = await lifecycleOrThrow().start(params.slotId!, ctx.body);
+    const outcome = await lifecycleOrThrow().start(params.slotId!, ctx.body, ctx.principal);
     return lifecycleReply(outcome, 'snapshot');
   });
 
   router.add('POST', '/control/extensions/lifecycle/:slotId/stop', async (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    const outcome = await lifecycleOrThrow().stop(params.slotId!, ctx.body);
+    const outcome = await lifecycleOrThrow().stop(params.slotId!, ctx.body, ctx.principal);
     return lifecycleReply(outcome, 'snapshot');
   });
 
   router.add('POST', '/control/extensions/lifecycle/:slotId/unload', async (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    const outcome = await lifecycleOrThrow().unload(params.slotId!, ctx.body);
+    const outcome = await lifecycleOrThrow().unload(params.slotId!, ctx.body, ctx.principal);
     return lifecycleReply(outcome, 'snapshot');
   });
 
   router.add('POST', '/control/extensions/lifecycle/:slotId/restart', async (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    const outcome = await lifecycleOrThrow().restart(params.slotId!, ctx.body);
+    const outcome = await lifecycleOrThrow().restart(params.slotId!, ctx.body, ctx.principal);
     return lifecycleReply(outcome, 'snapshot');
   });
 
   router.add('POST', '/control/extensions/lifecycle/:slotId/uninstall', async (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    const outcome = await lifecycleOrThrow().uninstall(params.slotId!, ctx.body);
+    const outcome = await lifecycleOrThrow().uninstall(params.slotId!, ctx.body, ctx.principal);
     return lifecycleReply(outcome, 'snapshot');
   });
 
   router.add('POST', '/control/extensions/lifecycle/:slotId/rolling-update', async (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    const outcome = await lifecycleOrThrow().rollingUpdate(params.slotId!, ctx.body);
+    const outcome = await lifecycleOrThrow().rollingUpdate(params.slotId!, ctx.body, ctx.principal);
     return lifecycleReply(outcome, 'rollout');
   });
 

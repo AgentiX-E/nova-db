@@ -106,6 +106,13 @@ function projectApproval(record: ExtensionApprovalRecord): WorkbenchExtensionApp
     state: record.state,
     requestedAt: record.requestedAt,
     requestReason: record.requestReason ?? null,
+    requestedBy: record.requestedBy ?? null,
+    requiredApprovals: record.requiredApprovals,
+    signatures: record.signatures.map((signature) => ({
+      approver: signature.approver ?? null,
+      decidedAt: signature.decidedAt,
+      reason: signature.reason ?? null,
+    })),
     decidedAt: record.decidedAt ?? null,
     decidedBy: record.decidedBy ?? null,
     reason: record.reason ?? null,

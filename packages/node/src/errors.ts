@@ -242,6 +242,8 @@ export type NovaErrorCode =
   | 'E_EXTENSION_APPROVAL_STATE'
   | 'E_EXTENSION_APPROVAL_GATE_FAILED'
   | 'E_EXTENSION_APPROVAL_LIMIT'
+  | 'E_EXTENSION_APPROVAL_FORBIDDEN'
+  | 'E_EXTENSION_APPROVAL_DUPLICATE'
   | 'E_EXTENSION_APPROVAL_STORE_CORRUPT'
   | 'E_EXTENSION_APPROVAL_STORE_FAILED'
   | 'E_INTERNAL';
@@ -661,6 +663,16 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
     status: 429,
     title: 'Extension approval queue is full of pending requests',
     retryable: true,
+  },
+  E_EXTENSION_APPROVAL_FORBIDDEN: {
+    status: 403,
+    title: 'Extension approval actor is not permitted to decide',
+    retryable: false,
+  },
+  E_EXTENSION_APPROVAL_DUPLICATE: {
+    status: 409,
+    title: 'Extension approval was already signed by this actor',
+    retryable: false,
   },
   E_EXTENSION_APPROVAL_STORE_CORRUPT: {
     status: 500,

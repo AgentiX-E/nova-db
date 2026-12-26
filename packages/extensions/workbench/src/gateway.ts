@@ -414,7 +414,9 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             'extension approval control is not configured on this node',
           );
         }
-        const results = await Promise.resolve(options.extensionControl.approve(params.approvalId!, decision));
+        const results = await Promise.resolve(
+          options.extensionControl.approve(params.approvalId!, decision, ctx.principal),
+        );
         return { status: 200, results, applied: lsn() };
       });
 
@@ -427,7 +429,9 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             'extension approval control is not configured on this node',
           );
         }
-        const results = await Promise.resolve(options.extensionControl.reject(params.approvalId!, decision));
+        const results = await Promise.resolve(
+          options.extensionControl.reject(params.approvalId!, decision, ctx.principal),
+        );
         return { status: 200, results, applied: lsn() };
       });
 

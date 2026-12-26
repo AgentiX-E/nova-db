@@ -138,6 +138,11 @@ function sampleObservation(): WorkbenchExtensionObservation {
         state: 'pending',
         requestedAt: 10,
         requestReason: 'maintenance window',
+        requestedBy: 'carol',
+        requiredApprovals: 2,
+        signatures: [
+          { approver: 'alice', decidedAt: 15, reason: 'first approval' },
+        ],
         decidedAt: null,
         decidedBy: null,
         reason: null,
@@ -154,6 +159,9 @@ function sampleObservation(): WorkbenchExtensionObservation {
         state: 'approved',
         requestedAt: 11,
         requestReason: null,
+        requestedBy: null,
+        requiredApprovals: 1,
+        signatures: [{ approver: 'ops', decidedAt: 12, reason: 'ok' }],
         decidedAt: 12,
         decidedBy: 'ops',
         reason: 'ok',
@@ -170,6 +178,9 @@ function sampleObservation(): WorkbenchExtensionObservation {
         state: 'failed',
         requestedAt: 14,
         requestReason: null,
+        requestedBy: null,
+        requiredApprovals: 1,
+        signatures: [{ approver: 'ops', decidedAt: 15, reason: 'ok' }],
         decidedAt: 15,
         decidedBy: 'ops',
         reason: 'ok',
@@ -186,6 +197,9 @@ function sampleObservation(): WorkbenchExtensionObservation {
         state: 'expired',
         requestedAt: 17,
         requestReason: null,
+        requestedBy: null,
+        requiredApprovals: 1,
+        signatures: [],
         decidedAt: null,
         decidedBy: null,
         reason: null,
@@ -857,14 +871,14 @@ function postContext(url: string, body: unknown): never {
 }
 
 test('Workbench approval routes call the injected control and validate bodies', async () => {
-  const calls: { verb: string; approvalId: string; decision: unknown }[] = [];
+  const calls: { verb: string; approvalId: string; decision: unknown; actor: string | undefined }[] = [];
   const control: WorkbenchExtensionApprovalControl = {
-    approve(approvalId, decision) {
-      calls.push({ verb: 'approve', approvalId, decision });
+    approve(approvalId, decision, actor) {
+      calls.push({ verb: 'approve', approvalId, decision, actor });
       return Promise.resolve({ approval: { id: approvalId, state: 'approved' }, snapshot: { state: 'installed' } });
     },
-    reject(approvalId, decision) {
-      calls.push({ verb: 'reject', approvalId, decision });
+    reject(approvalId, decision, actor) {
+      calls.push({ verb: 'reject', approvalId, decision, actor });
       return { approval: { id: approvalId, state: 'rejected' } };
     },
   };
@@ -893,8 +907,13 @@ test('Workbench approval routes call the injected control and validate bodies', 
     assert.equal(rejected.status, 200);
     assert.deepEqual(rejected.results, { approval: { id: 'appr-9', state: 'rejected' } });
     assert.deepEqual(calls, [
-      { verb: 'approve', approvalId: 'appr-1', decision: { decidedBy: 'operator', reason: 'change CH-1' } },
-      { verb: 'reject', approvalId: 'appr-9', decision: {} },
+      {
+        verb: 'approve',
+        approvalId: 'appr-1',
+        decision: { decidedBy: 'operator', reason: 'change CH-1' },
+        actor: 'tester',
+      },
+      { verb: 'reject', approvalId: 'appr-9', decision: {}, actor: 'tester' },
     ]);
 
     await assert.rejects(

@@ -23,13 +23,22 @@
  * window; approve and reject answer `409 E_EXTENSION_APPROVAL_STATE` with
  * `context.state` set to `expired`.
  *
+ * Governance is configured on the same record: `requiredApprovals` freezes the
+ * quorum a request must collect, `approvers` narrows who may decide at all and
+ * `forbidSelfApproval` keeps the requester from approving its own request. A
+ * gated request with a quorum above one collects one signature per distinct
+ * actor and stays `pending` until the quorum is met; a reject is immediate and
+ * one vote vetoes. Every approval carries its collected signatures, so a
+ * restart keeps both partial quorums and the complete audit trail.
+ *
  * When a ledger file is configured, every mutation is written through an
  * atomically replaced JSON document before memory changes, so a restart keeps
  * pending requests and the full decision history. A missing file starts an
  * empty ledger; a file that is unreadable, malformed or holds an invalid record
  * fails startup with `E_EXTENSION_APPROVAL_STORE_FAILED` or
  * `E_EXTENSION_APPROVAL_STORE_CORRUPT` rather than silently forgetting which
- * actions were approved.
+ * actions were approved. Schema 1 ledgers still load; their single decision is
+ * projected into one signature and the next write upgrades the file to schema 2.
  */
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -65,8 +74,11 @@ export const MAX_EXTENSION_APPROVAL_RECORDS = 500;
 /** File inside `dataDir` holding the durable approval ledger. */
 export const EXTENSION_APPROVAL_FILE = 'extension-approvals.json';
 
-/** Schema version written to and required from a ledger file. */
-export const EXTENSION_APPROVAL_STORE_SCHEMA = 1;
+/** Schema version written to a ledger file. */
+export const EXTENSION_APPROVAL_STORE_SCHEMA = 2;
+
+/** Oldest ledger schema still accepted on read; schema 1 records gain a derived single signature. */
+const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA = 1;
 
 /** How long a pending approval stays actionable when no TTL is configured. */
 export const DEFAULT_EXTENSION_APPROVAL_TTL_MS = 86_400_000;
@@ -77,13 +89,29 @@ export const MIN_EXTENSION_APPROVAL_TTL_MS = 1_000;
 /** Longest pending-approval TTL a deployment may configure. */
 export const MAX_EXTENSION_APPROVAL_TTL_MS = 604_800_000;
 
+/** Smallest number of distinct approvals a gated action can require. */
+export const MIN_EXTENSION_APPROVAL_QUORUM = 1;
+
+/** Largest number of distinct approvals a gated action can require. */
+export const MAX_EXTENSION_APPROVAL_QUORUM = 5;
+
+/** Longest approver allowlist a deployment may configure. */
+export const MAX_EXTENSION_APPROVAL_APPROVERS = 64;
+
 const MAX_DECIDER_LENGTH = 128;
 const MAX_REASON_LENGTH = 1024;
 const MAX_APPROVAL_ID_LENGTH = 128;
 const MAX_NODE_ID_LENGTH = 214;
 const MAX_WEBHOOK_URL_LENGTH = 2048;
 const MAX_WEBHOOK_TOKEN_LENGTH = 4096;
-const APPROVAL_SETTINGS_KEYS = new Set(['gate', 'actions', 'ttlMs']);
+const APPROVAL_SETTINGS_KEYS = new Set([
+  'gate',
+  'actions',
+  'ttlMs',
+  'requiredApprovals',
+  'approvers',
+  'forbidSelfApproval',
+]);
 const DECISION_BODY_KEYS = new Set(['decidedBy', 'reason']);
 const GATE_DECISION_KEYS = new Set(['decision', 'reason']);
 const WEBHOOK_OPTION_KEYS = new Set(['url', 'token', 'timeoutMs', 'fetch']);
@@ -99,6 +127,9 @@ const STORED_APPROVAL_KEYS = new Set([
   'state',
   'requestedAt',
   'requestReason',
+  'requestedBy',
+  'requiredApprovals',
+  'signatures',
   'decidedAt',
   'decidedBy',
   'reason',
@@ -106,9 +137,18 @@ const STORED_APPROVAL_KEYS = new Set([
   'failureCode',
   'expiredAt',
 ]);
+const STORED_SIGNATURE_KEYS = new Set(['approver', 'decidedAt', 'reason']);
 
 /** Lifecycle of one approval record. */
 export type ExtensionApprovalState = 'pending' | 'approved' | 'rejected' | 'failed' | 'expired';
+
+/** One collected approval signature on a record. */
+export interface ExtensionApprovalSignature {
+  /** Actor that signed; required once more than one approval is required. */
+  readonly approver?: string;
+  readonly decidedAt: number;
+  readonly reason?: string;
+}
 
 /** What a gate is told before a lifecycle action runs. */
 export interface ExtensionLifecycleApprovalRequest {
@@ -119,6 +159,8 @@ export interface ExtensionLifecycleApprovalRequest {
   readonly nodeId: string;
   readonly requestedAt: number;
   readonly details: Readonly<Record<string, unknown>>;
+  /** Authenticated actor that requested the action, when the caller has one. */
+  readonly requestedBy?: string;
 }
 
 /** A gate's answer: run the action, refuse it, or wait for a decision. */
@@ -140,13 +182,22 @@ export interface ExtensionApprovalSettings {
   readonly actions?: readonly ExtensionLifecycleAction[];
   /** How long a pending approval stays actionable, in milliseconds. */
   readonly ttlMs?: number;
+  /** Distinct approvals required before a pending request runs; defaults to one. */
+  readonly requiredApprovals?: number;
+  /** Actors allowed to approve or reject; omitted lets any actor decide. */
+  readonly approvers?: readonly string[];
+  /** Refuse a decision by the actor that requested the action; defaults to false. */
+  readonly forbidSelfApproval?: boolean;
 }
 
-/** Approval settings after parsing, with `actions` and `ttlMs` materialised. */
+/** Approval settings after parsing, with every option materialised. */
 export interface ResolvedExtensionApprovalSettings {
   readonly gate: ExtensionLifecycleGate;
   readonly actions: readonly ExtensionLifecycleAction[];
   readonly ttlMs: number;
+  readonly requiredApprovals: number;
+  readonly approvers?: readonly string[];
+  readonly forbidSelfApproval: boolean;
 }
 
 /** One approval record kept by the ledger. */
@@ -161,6 +212,12 @@ export interface ExtensionApprovalRecord {
   readonly requestedAt: number;
   /** Why the gate asked for an approval, when it said so. */
   readonly requestReason?: string;
+  /** Actor that requested the action when it entered the ledger. */
+  readonly requestedBy?: string;
+  /** Distinct approvals this record needs before it runs. */
+  readonly requiredApprovals: number;
+  /** Approval signatures collected so far, earliest first. */
+  readonly signatures: readonly ExtensionApprovalSignature[];
   readonly decidedAt?: number;
   readonly decidedBy?: string;
   /** Why the approval was granted or refused. */
@@ -224,6 +281,9 @@ export interface OpenExtensionApprovalInput {
   readonly details: Readonly<Record<string, unknown>>;
   readonly requestedAt: number;
   readonly requestReason?: string;
+  readonly requestedBy?: string;
+  /** Distinct approvals the record needs; defaults to one. */
+  readonly requiredApprovals?: number;
 }
 
 /** Input for deciding one pending approval record. */
@@ -295,7 +355,68 @@ export function parseExtensionApprovalSettings(value: unknown): ResolvedExtensio
     }
     ttlMs = rawTtl;
   }
-  return Object.freeze({ gate, actions, ttlMs });
+  const rawQuorum = value['requiredApprovals'];
+  let requiredApprovals = MIN_EXTENSION_APPROVAL_QUORUM;
+  if (rawQuorum !== undefined) {
+    if (
+      typeof rawQuorum !== 'number' ||
+      !Number.isInteger(rawQuorum) ||
+      rawQuorum < MIN_EXTENSION_APPROVAL_QUORUM ||
+      rawQuorum > MAX_EXTENSION_APPROVAL_QUORUM
+    ) {
+      throw new ConfigError(
+        'extensionLifecycle.approvals.requiredApprovals',
+        `must be an integer in [${MIN_EXTENSION_APPROVAL_QUORUM}, ${MAX_EXTENSION_APPROVAL_QUORUM}]`,
+      );
+    }
+    requiredApprovals = rawQuorum;
+  }
+  const rawApprovers = value['approvers'];
+  let approvers: readonly string[] | undefined;
+  if (rawApprovers !== undefined) {
+    if (
+      !Array.isArray(rawApprovers) ||
+      rawApprovers.length === 0 ||
+      rawApprovers.length > MAX_EXTENSION_APPROVAL_APPROVERS
+    ) {
+      throw new ConfigError(
+        'extensionLifecycle.approvals.approvers',
+        `must be a non-empty array of at most ${MAX_EXTENSION_APPROVAL_APPROVERS} actors`,
+      );
+    }
+    const seen = new Set<string>();
+    const actors: string[] = [];
+    for (const entry of rawApprovers) {
+      if (typeof entry !== 'string' || entry.length === 0 || entry.length > MAX_DECIDER_LENGTH) {
+        throw new ConfigError(
+          'extensionLifecycle.approvals.approvers',
+          `must contain actors of at most ${MAX_DECIDER_LENGTH} characters`,
+        );
+      }
+      if (seen.has(entry)) {
+        throw new ConfigError('extensionLifecycle.approvals.approvers', 'must not contain duplicates');
+      }
+      seen.add(entry);
+      actors.push(entry);
+    }
+    approvers = Object.freeze(actors);
+  }
+  const rawForbid = value['forbidSelfApproval'];
+  let forbidSelfApproval = false;
+  if (rawForbid !== undefined) {
+    if (typeof rawForbid !== 'boolean') {
+      throw new ConfigError('extensionLifecycle.approvals.forbidSelfApproval', 'must be a boolean');
+    }
+    forbidSelfApproval = rawForbid;
+  }
+  return Object.freeze({
+    gate,
+    actions,
+    ttlMs,
+    requiredApprovals,
+    ...(approvers === undefined ? {} : { approvers }),
+    forbidSelfApproval,
+  });
 }
 
 /** Validate an approve or reject body; an absent body is an empty decision. */
@@ -489,6 +610,8 @@ interface StoredApprovalFields {
 /** Reject optional fields that contradict the lifecycle state of a stored record. */
 function validApprovalStateShape(
   state: ExtensionApprovalState,
+  requiredApprovals: number,
+  signatureCount: number,
   fields: StoredApprovalFields,
 ): boolean {
   switch (state) {
@@ -499,27 +622,31 @@ function validApprovalStateShape(
         fields.reason === undefined &&
         fields.executedAt === undefined &&
         fields.failureCode === undefined &&
-        fields.expiredAt === undefined
+        fields.expiredAt === undefined &&
+        signatureCount < requiredApprovals
       );
     case 'approved':
       return (
         fields.decidedAt !== undefined &&
         fields.failureCode === undefined &&
-        fields.expiredAt === undefined
+        fields.expiredAt === undefined &&
+        signatureCount === requiredApprovals
       );
     case 'rejected':
       return (
         fields.decidedAt !== undefined &&
         fields.executedAt === undefined &&
         fields.failureCode === undefined &&
-        fields.expiredAt === undefined
+        fields.expiredAt === undefined &&
+        signatureCount < requiredApprovals
       );
     case 'failed':
       return (
         fields.decidedAt !== undefined &&
         fields.executedAt !== undefined &&
         fields.failureCode !== undefined &&
-        fields.expiredAt === undefined
+        fields.expiredAt === undefined &&
+        signatureCount === requiredApprovals
       );
     case 'expired':
       return (
@@ -528,9 +655,49 @@ function validApprovalStateShape(
         fields.decidedBy === undefined &&
         fields.reason === undefined &&
         fields.executedAt === undefined &&
-        fields.failureCode === undefined
+        fields.failureCode === undefined &&
+        signatureCount < requiredApprovals
       );
   }
+}
+
+/** Parse one signature read from a ledger file; any deviation answers `null`. */
+function parseStoredSignature(value: unknown): ExtensionApprovalSignature | null {
+  if (!isPlainObject(value)) return null;
+  for (const key of Object.keys(value)) {
+    if (!STORED_SIGNATURE_KEYS.has(key)) return null;
+  }
+  const decidedAt = value['decidedAt'];
+  if (typeof decidedAt !== 'number' || !Number.isInteger(decidedAt) || decidedAt < 0) return null;
+  const approver = value['approver'];
+  if (!validOptionalText(approver, MAX_DECIDER_LENGTH)) return null;
+  const reason = value['reason'];
+  if (!validOptionalText(reason, MAX_REASON_LENGTH)) return null;
+  return Object.freeze({
+    ...(approver === undefined ? {} : { approver: approver as string }),
+    decidedAt,
+    ...(reason === undefined ? {} : { reason: reason as string }),
+  });
+}
+
+/** Derive the single signature a schema-1 record implied from its decision fields. */
+function derivedLegacySignatures(
+  state: ExtensionApprovalState,
+  requiredApprovals: number,
+  fields: StoredApprovalFields,
+): readonly ExtensionApprovalSignature[] {
+  if (requiredApprovals !== 1) return Object.freeze([]);
+  if (state !== 'approved' && state !== 'failed') return Object.freeze([]);
+  if (typeof fields.decidedAt !== 'number') return Object.freeze([]);
+  const approver = fields.decidedBy as string | undefined;
+  const reason = fields.reason as string | undefined;
+  return Object.freeze([
+    Object.freeze({
+      ...(approver === undefined ? {} : { approver }),
+      decidedAt: fields.decidedAt,
+      ...(reason === undefined ? {} : { reason }),
+    }),
+  ]);
 }
 
 /** Parse one record read from a ledger file; any deviation answers `null`. */
@@ -565,6 +732,8 @@ function parseStoredApprovalRecord(value: unknown): ExtensionApprovalRecord | nu
     return null;
   }
   const requestReason = value['requestReason'];
+  const requestedBy = value['requestedBy'];
+  const requiredApprovalsRaw = value['requiredApprovals'];
   const decidedAt = value['decidedAt'];
   const decidedBy = value['decidedBy'];
   const reason = value['reason'];
@@ -572,11 +741,24 @@ function parseStoredApprovalRecord(value: unknown): ExtensionApprovalRecord | nu
   const failureCode = value['failureCode'];
   const expiredAt = value['expiredAt'];
   if (!validOptionalText(requestReason, MAX_REASON_LENGTH)) return null;
+  if (!validOptionalText(requestedBy, MAX_DECIDER_LENGTH)) return null;
   if (!validOptionalText(decidedBy, MAX_DECIDER_LENGTH)) return null;
   if (!validOptionalText(reason, MAX_REASON_LENGTH)) return null;
   if (!validOptionalInteger(decidedAt)) return null;
   if (!validOptionalInteger(executedAt)) return null;
   if (!validOptionalInteger(expiredAt)) return null;
+  let requiredApprovals = MIN_EXTENSION_APPROVAL_QUORUM;
+  if (requiredApprovalsRaw !== undefined) {
+    if (
+      typeof requiredApprovalsRaw !== 'number' ||
+      !Number.isInteger(requiredApprovalsRaw) ||
+      requiredApprovalsRaw < MIN_EXTENSION_APPROVAL_QUORUM ||
+      requiredApprovalsRaw > MAX_EXTENSION_APPROVAL_QUORUM
+    ) {
+      return null;
+    }
+    requiredApprovals = requiredApprovalsRaw;
+  }
   if (
     failureCode !== undefined &&
     (typeof failureCode !== 'string' || !isNovaErrorCode(failureCode))
@@ -584,15 +766,43 @@ function parseStoredApprovalRecord(value: unknown): ExtensionApprovalRecord | nu
     return null;
   }
   const approvalState = state as ExtensionApprovalState;
+  const storedFields: StoredApprovalFields = {
+    decidedAt,
+    decidedBy,
+    reason,
+    executedAt,
+    failureCode,
+    expiredAt,
+  };
+  const signaturesRaw = value['signatures'];
+  let signatures: readonly ExtensionApprovalSignature[];
+  if (signaturesRaw === undefined) {
+    signatures = derivedLegacySignatures(approvalState, requiredApprovals, storedFields);
+  } else {
+    if (!Array.isArray(signaturesRaw)) return null;
+    const parsedSignatures: ExtensionApprovalSignature[] = [];
+    for (const entry of signaturesRaw) {
+      const signature = parseStoredSignature(entry);
+      if (signature === null) return null;
+      parsedSignatures.push(signature);
+    }
+    signatures = Object.freeze(parsedSignatures);
+  }
+  if (signatures.length > requiredApprovals) return null;
+  if (requiredApprovals > 1) {
+    const signers = new Set<string>();
+    for (const signature of signatures) {
+      if (signature.approver === undefined || signers.has(signature.approver)) return null;
+      signers.add(signature.approver);
+    }
+  }
   if (
-    !validApprovalStateShape(approvalState, {
-      decidedAt,
-      decidedBy,
-      reason,
-      executedAt,
-      failureCode,
-      expiredAt,
-    })
+    !validApprovalStateShape(
+      approvalState,
+      requiredApprovals,
+      signatures.length,
+      storedFields,
+    )
   ) {
     return null;
   }
@@ -606,6 +816,9 @@ function parseStoredApprovalRecord(value: unknown): ExtensionApprovalRecord | nu
     state: approvalState,
     requestedAt,
     ...(requestReason === undefined ? {} : { requestReason: requestReason as string }),
+    ...(requestedBy === undefined ? {} : { requestedBy: requestedBy as string }),
+    requiredApprovals,
+    signatures,
     ...(decidedAt === undefined ? {} : { decidedAt: decidedAt as number }),
     ...(decidedBy === undefined ? {} : { decidedBy: decidedBy as string }),
     ...(reason === undefined ? {} : { reason: reason as string }),
@@ -664,7 +877,8 @@ export class ExtensionApprovalStore {
     }
     if (
       !isPlainObject(parsed) ||
-      parsed['schema'] !== EXTENSION_APPROVAL_STORE_SCHEMA ||
+      (parsed['schema'] !== EXTENSION_APPROVAL_STORE_SCHEMA &&
+        parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA) ||
       !Array.isArray(parsed['records'])
     ) {
       throw new NovaError(
@@ -778,6 +992,29 @@ export class ExtensionApprovalLedger {
         approvalId: input.id,
       });
     }
+    const requiredApprovals = input.requiredApprovals ?? MIN_EXTENSION_APPROVAL_QUORUM;
+    if (
+      !Number.isInteger(requiredApprovals) ||
+      requiredApprovals < MIN_EXTENSION_APPROVAL_QUORUM ||
+      requiredApprovals > MAX_EXTENSION_APPROVAL_QUORUM
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `requiredApprovals must be an integer in [${MIN_EXTENSION_APPROVAL_QUORUM}, ${MAX_EXTENSION_APPROVAL_QUORUM}]`,
+        { requiredApprovals },
+      );
+    }
+    if (
+      input.requestedBy !== undefined &&
+      (typeof input.requestedBy !== 'string' ||
+        input.requestedBy.length === 0 ||
+        input.requestedBy.length > MAX_DECIDER_LENGTH)
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `requestedBy must be a non-empty string of at most ${MAX_DECIDER_LENGTH} characters`,
+      );
+    }
     const current = this.#snapshot();
     if (current.length >= this.#maxRecords) {
       const evictable = current.findIndex((record) => record.state !== 'pending');
@@ -800,6 +1037,9 @@ export class ExtensionApprovalLedger {
       state: 'pending',
       requestedAt: input.requestedAt,
       ...(input.requestReason === undefined ? {} : { requestReason: input.requestReason }),
+      ...(input.requestedBy === undefined ? {} : { requestedBy: input.requestedBy }),
+      requiredApprovals,
+      signatures: Object.freeze([]),
     });
     current.push(record);
     this.#write(current);
@@ -816,13 +1056,51 @@ export class ExtensionApprovalLedger {
         { approvalId, state: projected.state },
       );
     }
-    const next: ExtensionApprovalRecord = Object.freeze({
-      ...projected,
-      state: input.state,
+    if (input.state === 'rejected') {
+      const rejected: ExtensionApprovalRecord = Object.freeze({
+        ...projected,
+        state: 'rejected' as const,
+        decidedAt: input.decidedAt,
+        ...(input.decidedBy === undefined ? {} : { decidedBy: input.decidedBy }),
+        ...(input.reason === undefined ? {} : { reason: input.reason }),
+      });
+      this.#write(this.#replace(this.#snapshot(), rejected));
+      return rejected;
+    }
+    const quorum = projected.requiredApprovals;
+    if (quorum > 1) {
+      if (input.decidedBy === undefined) {
+        throw new NovaError(
+          'E_VALIDATION_FAILED',
+          `extension approval ${approvalId} requires decidedBy for a ${quorum}-approver quorum`,
+          { approvalId, requiredApprovals: quorum },
+        );
+      }
+      if (projected.signatures.some((signature) => signature.approver === input.decidedBy)) {
+        throw new NovaError(
+          'E_EXTENSION_APPROVAL_DUPLICATE',
+          `extension approval ${approvalId} is already signed by ${input.decidedBy}`,
+          { approvalId, approver: input.decidedBy },
+        );
+      }
+    }
+    const signature: ExtensionApprovalSignature = Object.freeze({
+      ...(input.decidedBy === undefined ? {} : { approver: input.decidedBy }),
       decidedAt: input.decidedAt,
-      ...(input.decidedBy === undefined ? {} : { decidedBy: input.decidedBy }),
       ...(input.reason === undefined ? {} : { reason: input.reason }),
     });
+    const signatures = Object.freeze([...projected.signatures, signature]);
+    const next: ExtensionApprovalRecord =
+      signatures.length >= quorum
+        ? Object.freeze({
+            ...projected,
+            state: 'approved' as const,
+            signatures,
+            decidedAt: input.decidedAt,
+            ...(input.decidedBy === undefined ? {} : { decidedBy: input.decidedBy }),
+            ...(input.reason === undefined ? {} : { reason: input.reason }),
+          })
+        : Object.freeze({ ...projected, signatures });
     this.#write(this.#replace(this.#snapshot(), next));
     return next;
   }

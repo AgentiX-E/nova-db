@@ -43,6 +43,16 @@ const CATALOG: Readonly<Record<string, ErrorSpec>> = {
     title: 'Extension approval queue is full of pending requests',
     retryable: true,
   },
+  E_EXTENSION_APPROVAL_FORBIDDEN: {
+    status: 403,
+    title: 'Extension approval actor is not permitted to decide',
+    retryable: false,
+  },
+  E_EXTENSION_APPROVAL_DUPLICATE: {
+    status: 409,
+    title: 'Extension approval was already signed by this actor',
+    retryable: false,
+  },
   E_EXTENSION_APPROVAL_STATE: {
     status: 409,
     title: 'Extension approval is not pending',

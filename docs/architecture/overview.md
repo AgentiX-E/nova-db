@@ -1901,6 +1901,35 @@ slots answer `404 E_NOT_FOUND`, and concurrent mutations of a slot during an in-
 upgrade answer `409 E_UPGRADE_IN_PROGRESS`. A server without ports omits the capability
 and answers `503 E_UPGRADE_UNAVAILABLE` on all three routes.
 
+Approval governance with quorum, approver allowlist and self-approval guard (D-N6bn).
+`packages/node/src/http/extension-approvals.ts` adds `MIN_EXTENSION_APPROVAL_QUORUM`
+(1), `MAX_EXTENSION_APPROVAL_QUORUM` (5), `MAX_EXTENSION_APPROVAL_APPROVERS` (64), the
+`ExtensionApprovalSignature` shape and bumps `EXTENSION_APPROVAL_STORE_SCHEMA` to 2,
+still loading schema-1 ledgers and rewriting them as schema 2 on the next mutation.
+Approval settings accept the closed `requiredApprovals`, `approvers` and
+`forbidSelfApproval` keys; approval records carry `requestedBy`, `requiredApprovals`
+and `signatures`. A gated request freezes its quorum when opened; a quorum above one
+collects one signature per distinct actor and stays `pending` until the quorum is met
+(missing decider `400 E_VALIDATION_FAILED`, repeated actor `409
+E_EXTENSION_APPROVAL_DUPLICATE`), while a reject vetoes immediately and keeps the
+signatures collected so far. `ExtensionLifecycleSurface` accepts an optional `actor` on
+every lifecycle action and on approve/reject: with `approvers` or `forbidSelfApproval`
+configured the authenticated actor is authoritative, an actor outside the allowlist
+answers `403 E_EXTENSION_APPROVAL_FORBIDDEN` with `reason: "actor_not_allowed"`, a
+pending request without a requester under `forbidSelfApproval` answers `403` with
+`reason: "requester_unknown"`, and a decision by the requester answers `403` with
+`reason: "self_approval"`; approving below quorum returns `{approval}` without
+executing, and only the quorum-reaching signature runs the action. Control routes and
+Workbench approval routes pass `ctx.principal` as the actor. `ExtensionLifecycleSurface`
+and `ExtensionApprovalLedger` keep pending and decided signatures durable, and the
+Workbench observation adds `requestedBy`, `requiredApprovals` and `signatures` per
+approval with the reference-page label printing `[n/m approvals]`. Tests:
+`extension-approvals.test.ts` grows to 24 tests, including a real HTTP multi-approver
+flow with a real registry download only after quorum and a restart; `npm run verify`
+exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension (127
+at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
+deviations.
+
 Durable extension approval ledger with TTL expiry (D-N6bm).
 `packages/node/src/http/extension-approvals.ts` adds `EXTENSION_APPROVAL_FILE`
 (`extension-approvals.json`), `EXTENSION_APPROVAL_STORE_SCHEMA` (1),

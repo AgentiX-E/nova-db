@@ -23,9 +23,12 @@ import {
   EXTENSION_LIFECYCLE_ACTIONS,
   ExtensionApprovalLedger,
   ExtensionApprovalStore,
+  MAX_EXTENSION_APPROVAL_APPROVERS,
+  MAX_EXTENSION_APPROVAL_QUORUM,
   MAX_EXTENSION_APPROVAL_RECORDS,
   MAX_EXTENSION_APPROVAL_TIMEOUT_MS,
   MAX_EXTENSION_APPROVAL_TTL_MS,
+  MIN_EXTENSION_APPROVAL_QUORUM,
   MIN_EXTENSION_APPROVAL_TTL_MS,
   createWebhookExtensionGate,
   parseExtensionApprovalDecisionBody,
@@ -74,6 +77,13 @@ interface ApprovalRecord {
   readonly executedAt?: number;
   readonly failureCode?: string;
   readonly expiredAt?: number;
+  readonly requestedBy?: string;
+  readonly requiredApprovals?: number;
+  readonly signatures?: readonly {
+    readonly approver?: string;
+    readonly decidedAt: number;
+    readonly reason?: string;
+  }[];
 }
 
 interface SnapshotRecord {
@@ -264,8 +274,14 @@ async function startServer(
   };
 }
 
-async function call(base: string, method: string, path: string, body?: unknown): Promise<HttpResult> {
-  const init: RequestInit = { method, headers: {} };
+async function call(
+  base: string,
+  method: string,
+  path: string,
+  body?: unknown,
+  headers?: Readonly<Record<string, string>>,
+): Promise<HttpResult> {
+  const init: RequestInit = { method, headers: { ...headers } };
   if (body !== undefined) {
     (init.headers as Record<string, string>)['content-type'] = 'application/json';
     init.body = JSON.stringify(body);
@@ -368,7 +384,7 @@ test('approval settings parser enforces closed shape and materialises default ac
   assert.equal(MIN_EXTENSION_APPROVAL_TTL_MS, 1_000);
   assert.equal(MAX_EXTENSION_APPROVAL_TTL_MS, 604_800_000);
   assert.equal(EXTENSION_APPROVAL_FILE, 'extension-approvals.json');
-  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 1);
+  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 2);
 
   const defaults = parseExtensionApprovalSettings({ gate: sampleGate });
   assert.equal(defaults.gate, sampleGate);
@@ -1407,6 +1423,10 @@ function baseApprovalRecord(overrides: Record<string, unknown> = {}): Record<str
   };
 }
 
+function signatureOf(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { approver: 'alice', decidedAt: 1_010, ...overrides };
+}
+
 function assertStoreError(run: () => unknown, code: string): void {
   assert.throws(run, (error: unknown) => {
     if (!(error instanceof NovaError) || error.code !== code) return false;
@@ -1641,7 +1661,7 @@ test('approval store refuses corrupt documents and malformed records with named 
     const expired = baseApprovalRecord({ state: 'expired', expiredAt: 2_000 });
     const documents: unknown[] = [
       '{not json',
-      { schema: 2, records: [] },
+      { schema: 3, records: [] },
       { schema: EXTENSION_APPROVAL_STORE_SCHEMA, records: {} },
       { schema: EXTENSION_APPROVAL_STORE_SCHEMA, records: [5] },
       { schema: EXTENSION_APPROVAL_STORE_SCHEMA, records: [baseApprovalRecord(), baseApprovalRecord()] },
@@ -1715,6 +1735,78 @@ test('approval store refuses corrupt documents and malformed records with named 
       { ...expired, reason: 'why' },
       { ...expired, executedAt: 1_011 },
       { ...expired, failureCode: 'E_INTERNAL' },
+      baseApprovalRecord({ requiredApprovals: 0 }),
+      baseApprovalRecord({ requiredApprovals: 6 }),
+      baseApprovalRecord({ requiredApprovals: 1.5 }),
+      baseApprovalRecord({ requiredApprovals: '2' }),
+      baseApprovalRecord({ requiredApprovals: null }),
+      baseApprovalRecord({ requestedBy: 5 }),
+      baseApprovalRecord({ requestedBy: '' }),
+      baseApprovalRecord({ requestedBy: 'x'.repeat(129) }),
+      baseApprovalRecord({ signatures: 5 }),
+      baseApprovalRecord({ signatures: {} }),
+      baseApprovalRecord({ signatures: [5] }),
+      baseApprovalRecord({ signatures: [{ approver: 'alice' }] }),
+      baseApprovalRecord({ signatures: [{ approver: 'alice', decidedAt: 1_010, extra: true }] }),
+      baseApprovalRecord({ signatures: [{ approver: 5, decidedAt: 1_010 }] }),
+      baseApprovalRecord({ signatures: [{ approver: '', decidedAt: 1_010 }] }),
+      baseApprovalRecord({ signatures: [{ approver: 'x'.repeat(129), decidedAt: 1_010 }] }),
+      baseApprovalRecord({ signatures: [{ approver: 'alice', decidedAt: 1_010, reason: '' }] }),
+      baseApprovalRecord({ signatures: [{ approver: 'alice', decidedAt: 1_010, reason: 'x'.repeat(1_025) }] }),
+      baseApprovalRecord({ signatures: [{ approver: 'alice', decidedAt: -1 }] }),
+      baseApprovalRecord({ signatures: [{ approver: 'alice', decidedAt: 1.5 }] }),
+      baseApprovalRecord({ signatures: [signatureOf()] }),
+      baseApprovalRecord({
+        requiredApprovals: 2,
+        signatures: [signatureOf(), signatureOf({ approver: 'bob' })],
+      }),
+      baseApprovalRecord({
+        requiredApprovals: 2,
+        signatures: [signatureOf(), signatureOf({ decidedAt: 1_011 })],
+      }),
+      baseApprovalRecord({
+        requiredApprovals: 2,
+        signatures: [signatureOf()],
+        state: 'approved',
+        decidedAt: 1_011,
+      }),
+      baseApprovalRecord({ requiredApprovals: 2, state: 'approved', decidedAt: 1_010 }),
+      baseApprovalRecord({
+        requiredApprovals: 2,
+        signatures: [signatureOf(), { decidedAt: 1_011 }],
+        state: 'approved',
+        decidedAt: 1_011,
+      }),
+      baseApprovalRecord({
+        signatures: [signatureOf(), signatureOf({ approver: 'bob' })],
+        state: 'approved',
+        decidedAt: 1_011,
+      }),
+      baseApprovalRecord({
+        signatures: [signatureOf()],
+        state: 'rejected',
+        decidedAt: 1_011,
+      }),
+      baseApprovalRecord({
+        requiredApprovals: 2,
+        signatures: [signatureOf(), signatureOf({ approver: 'bob' })],
+        state: 'rejected',
+        decidedAt: 1_011,
+      }),
+      baseApprovalRecord({
+        requiredApprovals: 2,
+        signatures: [signatureOf()],
+        state: 'failed',
+        decidedAt: 1_011,
+        executedAt: 1_012,
+        failureCode: 'E_INTERNAL',
+      }),
+      baseApprovalRecord({
+        requiredApprovals: 2,
+        signatures: [signatureOf(), signatureOf({ approver: 'bob' })],
+        state: 'expired',
+        expiredAt: 2_000,
+      }),
     ];
     for (const record of invalidRecords) {
       documents.push({ schema: EXTENSION_APPROVAL_STORE_SCHEMA, records: [record] });
@@ -1733,6 +1825,24 @@ test('approval store refuses corrupt documents and malformed records with named 
       { ...rejected, id: 'v-rejected' },
       { ...failed, id: 'v-failed' },
       { ...expired, id: 'v-expired' },
+      baseApprovalRecord({
+        id: 'v-quorum-pending',
+        requiredApprovals: 2,
+        requestedBy: 'carol',
+        signatures: [signatureOf()],
+      }),
+      baseApprovalRecord({
+        id: 'v-quorum-approved',
+        requiredApprovals: 2,
+        state: 'approved',
+        decidedAt: 1_020,
+        decidedBy: 'bob',
+        reason: 'second approval',
+        signatures: [
+          signatureOf(),
+          signatureOf({ approver: 'bob', decidedAt: 1_020, reason: 'second approval' }),
+        ],
+      }),
     ];
     writeFileSync(
       file,
@@ -1746,7 +1856,16 @@ test('approval store refuses corrupt documents and malformed records with named 
     }).list();
     assert.deepEqual(
       parsed.map((record) => record.state),
-      ['pending', 'approved', 'rejected', 'failed', 'expired'],
+      ['pending', 'approved', 'rejected', 'failed', 'expired', 'pending', 'approved'],
+    );
+    assert.equal(parsed[1]?.requiredApprovals, 1);
+    assert.deepEqual(parsed[1]?.signatures, [{ decidedAt: 1_010 }]);
+    assert.equal(parsed[5]?.requiredApprovals, 2);
+    assert.equal(parsed[5]?.signatures.length, 1);
+    assert.equal(parsed[5]?.requestedBy, 'carol');
+    assert.deepEqual(
+      parsed[6]?.signatures.map((signature) => signature.approver),
+      ['alice', 'bob'],
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -1990,6 +2109,481 @@ test('approval persistence failure answers 500 and leaves no request queued', as
       version: '1.0.0',
     });
     assert.equal(approvalOf(retried).state, 'pending');
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+    await registry.close();
+  }
+});
+
+test('approval settings accept quorum, approver allowlist and self-approval guard', () => {
+  assert.equal(MIN_EXTENSION_APPROVAL_QUORUM, 1);
+  assert.equal(MAX_EXTENSION_APPROVAL_QUORUM, 5);
+  assert.equal(MAX_EXTENSION_APPROVAL_APPROVERS, 64);
+  const defaults = parseExtensionApprovalSettings({ gate: sampleGate });
+  assert.equal(defaults.requiredApprovals, 1);
+  assert.equal(defaults.approvers, undefined);
+  assert.equal(defaults.forbidSelfApproval, false);
+
+  const governed = parseExtensionApprovalSettings({
+    gate: sampleGate,
+    requiredApprovals: 3,
+    approvers: ['alice', 'bob'],
+    forbidSelfApproval: true,
+  });
+  assert.equal(governed.requiredApprovals, 3);
+  assert.deepEqual([...(governed.approvers ?? [])], ['alice', 'bob']);
+  assert.equal(Object.isFrozen(governed.approvers), true);
+  assert.equal(governed.forbidSelfApproval, true);
+  assert.equal(Object.isFrozen(governed), true);
+
+  for (const requiredApprovals of [0, 6, 1.5, -1, '2', null]) {
+    assertConfigError(
+      () => parseExtensionApprovalSettings({ gate: sampleGate, requiredApprovals }),
+      'extensionLifecycle.approvals.requiredApprovals',
+    );
+  }
+  for (const approvers of [
+    [],
+    'alice',
+    5,
+    null,
+    [''],
+    ['alice', 'alice'],
+    ['x'.repeat(129)],
+    [5],
+    Array.from({ length: 65 }, (_, index) => `approver-${index}`),
+  ]) {
+    assertConfigError(
+      () => parseExtensionApprovalSettings({ gate: sampleGate, approvers }),
+      'extensionLifecycle.approvals.approvers',
+    );
+  }
+  for (const forbidSelfApproval of [1, 'true', null, {}]) {
+    assertConfigError(
+      () => parseExtensionApprovalSettings({ gate: sampleGate, forbidSelfApproval }),
+      'extensionLifecycle.approvals.forbidSelfApproval',
+    );
+  }
+});
+
+test('multi-approval ledger collects distinct signatures before approving and validates inputs', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-approvals-quorum-'));
+  try {
+    const file = join(root, 'approvals.json');
+    const ledger = new ExtensionApprovalLedger({ file, now: () => 5_000 });
+    for (const requiredApprovals of [0, 6, 1.5, '2']) {
+      assert.throws(
+        () =>
+          ledger.open({
+            id: 'bad',
+            slotId: 'ai',
+            action: 'install',
+            version: '1.0.0',
+            nodeId: 'node-a',
+            details: { version: '1.0.0' },
+            requestedAt: 4_000,
+            requiredApprovals: requiredApprovals as number,
+          }),
+        (error: unknown) =>
+          error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+      );
+    }
+    for (const requestedBy of ['', 5, 'x'.repeat(129)]) {
+      assert.throws(
+        () =>
+          ledger.open({
+            id: 'bad',
+            slotId: 'ai',
+            action: 'install',
+            version: '1.0.0',
+            nodeId: 'node-a',
+            details: { version: '1.0.0' },
+            requestedAt: 4_000,
+            requestedBy: requestedBy as string,
+          }),
+        (error: unknown) =>
+          error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+      );
+    }
+
+    const opened = ledger.open({
+      id: 'm',
+      slotId: 'ai',
+      action: 'install',
+      version: '1.0.0',
+      nodeId: 'node-a',
+      details: { version: '1.0.0' },
+      requestedAt: 4_000,
+      requestedBy: 'carol',
+      requiredApprovals: 2,
+    });
+    assert.equal(opened.state, 'pending');
+    assert.equal(opened.requiredApprovals, 2);
+    assert.equal(opened.requestedBy, 'carol');
+    assert.deepEqual(opened.signatures, []);
+
+    assert.throws(
+      () => ledger.decide('m', { state: 'approved', decidedAt: 4_001 }),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+    );
+    const first = ledger.decide('m', {
+      state: 'approved',
+      decidedAt: 4_002,
+      decidedBy: 'alice',
+      reason: 'cab 1',
+    });
+    assert.equal(first.state, 'pending');
+    assert.equal(first.decidedAt, undefined);
+    assert.equal(first.decidedBy, undefined);
+    assert.equal(first.reason, undefined);
+    assert.deepEqual(first.signatures, [
+      { approver: 'alice', decidedAt: 4_002, reason: 'cab 1' },
+    ]);
+    assert.throws(
+      () => ledger.decide('m', { state: 'approved', decidedAt: 4_003, decidedBy: 'alice' }),
+      (error: unknown) =>
+        error instanceof NovaError &&
+        error.code === 'E_EXTENSION_APPROVAL_DUPLICATE' &&
+        error.status === 409 &&
+        error.context?.['approvalId'] === 'm',
+    );
+
+    const reloaded = new ExtensionApprovalLedger({ file, now: () => 5_000 });
+    assert.equal(reloaded.get('m')?.state, 'pending');
+    assert.equal(reloaded.get('m')?.signatures.length, 1);
+    assert.equal(reloaded.get('m')?.requestedBy, 'carol');
+
+    const second = reloaded.decide('m', {
+      state: 'approved',
+      decidedAt: 4_004,
+      decidedBy: 'bob',
+      reason: 'cab 2',
+    });
+    assert.equal(second.state, 'approved');
+    assert.equal(second.decidedAt, 4_004);
+    assert.equal(second.decidedBy, 'bob');
+    assert.equal(second.reason, 'cab 2');
+    assert.deepEqual(
+      second.signatures.map((signature) => signature.approver),
+      ['alice', 'bob'],
+    );
+    const completed = reloaded.complete('m', 4_005);
+    assert.equal(completed.state, 'approved');
+    assert.equal(completed.executedAt, 4_005);
+    assert.throws(
+      () => reloaded.decide('m', { state: 'approved', decidedAt: 4_006, decidedBy: 'dave' }),
+      (error: unknown) =>
+        error instanceof NovaError &&
+        error.code === 'E_EXTENSION_APPROVAL_STATE' &&
+        error.context?.['state'] === 'approved',
+    );
+
+    reloaded.open({
+      id: 'r',
+      slotId: 'ai',
+      action: 'load',
+      version: '1.0.0',
+      nodeId: 'node-a',
+      details: { version: '1.0.0' },
+      requestedAt: 4_010,
+      requiredApprovals: 2,
+    });
+    reloaded.decide('r', { state: 'approved', decidedAt: 4_011, decidedBy: 'alice' });
+    const rejected = reloaded.decide('r', {
+      state: 'rejected',
+      decidedAt: 4_012,
+      decidedBy: 'bob',
+      reason: 'denied',
+    });
+    assert.equal(rejected.state, 'rejected');
+    assert.equal(rejected.decidedBy, 'bob');
+    assert.equal(rejected.signatures.length, 1);
+    assert.equal(rejected.signatures[0]?.approver, 'alice');
+
+    let now = 4_020;
+    const ttlLedger = new ExtensionApprovalLedger({
+      file: join(root, 'ttl.json'),
+      ttlMs: 1_000,
+      now: () => now,
+    });
+    ttlLedger.open({
+      id: 'q',
+      slotId: 'ai',
+      action: 'start',
+      version: '1.0.0',
+      nodeId: 'node-a',
+      details: { version: '1.0.0' },
+      requestedAt: 4_020,
+      requiredApprovals: 2,
+    });
+    ttlLedger.decide('q', { state: 'approved', decidedAt: 4_021, decidedBy: 'alice' });
+    now = 5_020;
+    const expired = ttlLedger.get('q');
+    assert.equal(expired?.state, 'expired');
+    assert.equal(expired?.expiredAt, 5_020);
+    assert.equal(expired?.signatures.length, 1);
+    assert.equal(expired?.decidedBy, undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('schema 1 approval ledgers load with derived signatures and rewrite as schema 2', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-approvals-schema1-'));
+  try {
+    const file = join(root, 'legacy.json');
+    const legacy = {
+      schema: 1,
+      records: [
+        baseApprovalRecord({ id: 'old-pending' }),
+        baseApprovalRecord({
+          id: 'old-approved',
+          state: 'approved',
+          decidedAt: 1_010,
+          decidedBy: 'alice',
+          reason: 'ok',
+        }),
+        baseApprovalRecord({
+          id: 'old-rejected',
+          state: 'rejected',
+          decidedAt: 1_011,
+          decidedBy: 'bob',
+        }),
+      ],
+    };
+    writeFileSync(file, JSON.stringify(legacy), 'utf8');
+    const ledger = new ExtensionApprovalLedger({ file, ttlMs: 1_000, now: () => 1_100 });
+    assert.equal(ledger.get('old-approved')?.requiredApprovals, 1);
+    assert.deepEqual(ledger.get('old-approved')?.signatures, [
+      { approver: 'alice', decidedAt: 1_010, reason: 'ok' },
+    ]);
+    assert.deepEqual(ledger.get('old-rejected')?.signatures, []);
+    assert.equal(ledger.get('old-pending')?.requestedBy, undefined);
+
+    ledger.decide('old-pending', { state: 'approved', decidedAt: 1_101, decidedBy: 'carol' });
+    const written = JSON.parse(readFileSync(file, 'utf8')) as {
+      schema: number;
+      records: readonly Record<string, unknown>[];
+    };
+    assert.equal(written.schema, 2);
+    assert.equal(written.records[0]?.['requiredApprovals'], 1);
+    assert.deepEqual(written.records[0]?.['signatures'], [
+      { approver: 'carol', decidedAt: 1_101 },
+    ]);
+    const reloaded = new ExtensionApprovalLedger({ file, ttlMs: 1_000, now: () => 1_100 });
+    assert.equal(reloaded.get('old-approved')?.state, 'approved');
+    assert.equal(reloaded.get('old-pending')?.state, 'approved');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('surface enforces approver allowlist, self-approval guard and quorum before execution', async () => {
+  const registry = await startRegistry();
+  registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  const root = mkdtempSync(join(tmpdir(), 'novadb-extapproval-governance-'));
+  const gate: ExtensionLifecycleGate = {
+    authorize() {
+      return { decision: 'pending', reason: 'two-person rule' };
+    },
+  };
+  const surface = new ExtensionLifecycleSurface(
+    {
+      nodeId: 'node-g',
+      rootDirectory: root,
+      registries: [{ url: registry.url }],
+      approvals: {
+        gate,
+        requiredApprovals: 2,
+        approvers: ['alice', 'bob', 'carol'],
+        forbidSelfApproval: true,
+      },
+    },
+    '/unused/default',
+  );
+  try {
+    await assert.rejects(
+      () => surface.install('ai', { version: '1.0.0' }),
+      (error: unknown) =>
+        error instanceof NovaError &&
+        error.code === 'E_EXTENSION_APPROVAL_FORBIDDEN' &&
+        error.status === 403 &&
+        error.context?.['reason'] === 'requester_unknown',
+    );
+    assert.equal(surface.approvals().length, 0);
+
+    const pending = await surface.install('ai', { version: '1.0.0' }, 'alice');
+    assert.equal(pending.status, 'pending');
+    if (pending.status !== 'pending') assert.fail('expected pending');
+    const approval = pending.approval;
+    assert.equal(approval.requestedBy, 'alice');
+    assert.equal(approval.requiredApprovals, 2);
+    assert.deepEqual(approval.signatures, []);
+
+    const forbidden = (actor: string, reason: string) => (error: unknown): boolean =>
+      error instanceof NovaError &&
+      error.code === 'E_EXTENSION_APPROVAL_FORBIDDEN' &&
+      error.status === 403 &&
+      error.context?.['actor'] === actor &&
+      error.context?.['reason'] === reason;
+
+    await assert.rejects(() => surface.approve(approval.id, {}, 'mallory'), forbidden('mallory', 'actor_not_allowed'));
+    await assert.rejects(async () => surface.reject(approval.id, {}, 'mallory'), forbidden('mallory', 'actor_not_allowed'));
+    await assert.rejects(() => surface.approve(approval.id, {}, 'alice'), forbidden('alice', 'self_approval'));
+    await assert.rejects(async () => surface.reject(approval.id, {}, 'alice'), forbidden('alice', 'self_approval'));
+    await assert.rejects(
+      () => surface.approve(approval.id, { decidedBy: 'bob' }, 'carol'),
+      (error: unknown) =>
+        error instanceof NovaError &&
+        error.code === 'E_VALIDATION_FAILED' &&
+        (error.detail ?? '').includes('body.decidedBy conflicts with the authenticated actor'),
+    );
+    assert.equal(registry.requests.length, 0);
+
+    const first = await surface.approve(approval.id, {}, 'bob');
+    assert.equal('snapshot' in first, false);
+    assert.equal('rollout' in first, false);
+    assert.equal(first.approval.state, 'pending');
+    assert.equal(first.approval.signatures.length, 1);
+    assert.equal(first.approval.signatures[0]?.approver, 'bob');
+    assert.equal(registry.requests.length, 0);
+    await assert.rejects(
+      () => surface.approve(approval.id, {}, 'bob'),
+      (error: unknown) =>
+        error instanceof NovaError && error.code === 'E_EXTENSION_APPROVAL_DUPLICATE',
+    );
+
+    const second = await surface.approve(approval.id, {}, 'carol');
+    assert.ok('snapshot' in second);
+    assert.equal(second.snapshot.state, 'installed');
+    assert.equal(second.approval.state, 'approved');
+    assert.equal(second.approval.decidedBy, 'carol');
+    assert.deepEqual(
+      second.approval.signatures.map((signature) => signature.approver),
+      ['bob', 'carol'],
+    );
+    assert.ok(registry.requests.length > 0);
+
+    await assert.rejects(
+      () => surface.approve('missing', {}, 'bob'),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_NOT_FOUND',
+    );
+
+    const secondPending = await surface.load('ai', { version: '1.0.0' }, 'alice');
+    assert.equal(secondPending.status, 'pending');
+    if (secondPending.status !== 'pending') assert.fail('expected pending');
+    const pendingLoad = secondPending.approval;
+    await assert.rejects(
+      () => surface.approve(pendingLoad.id, {}),
+      (error: unknown) =>
+        error instanceof NovaError &&
+        error.code === 'E_EXTENSION_APPROVAL_FORBIDDEN' &&
+        error.context?.['reason'] === 'actor_not_allowed' &&
+        !('actor' in (error.context ?? {})),
+    );
+    const bodyVote = await surface.approve(pendingLoad.id, { decidedBy: 'bob' });
+    assert.equal(bodyVote.approval.state, 'pending');
+    assert.equal(bodyVote.approval.signatures.length, 1);
+    assert.equal(bodyVote.approval.signatures[0]?.approver, 'bob');
+    const bodyQuorum = await surface.approve(pendingLoad.id, { decidedBy: 'carol' });
+    assert.ok('snapshot' in bodyQuorum);
+    assert.equal(bodyQuorum.approval.state, 'approved');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    await registry.close();
+  }
+});
+
+test('HTTP approval quorum, allowlist and self-approval guard work over real requests', async () => {
+  const registry = await startRegistry();
+  registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extapproval-http-governance-'));
+  const gate: ExtensionLifecycleGate = {
+    authorize: () => ({ decision: 'pending', reason: 'two-person rule' }),
+  };
+  const lifecycle = {
+    nodeId: 'node-h',
+    registries: [{ url: registry.url }],
+    approvals: {
+      gate,
+      requiredApprovals: 2,
+      approvers: ['alice', 'bob', 'carol'],
+      forbidSelfApproval: true,
+    },
+  };
+  let server = createNovaServer(serverConfig(dir), { extensionLifecycle: lifecycle });
+  let listening = await server.listen();
+  let base = `http://${listening.host}:${listening.port}`;
+  try {
+    const pending = await call(
+      base,
+      'POST',
+      '/control/extensions/lifecycle/ai/install',
+      { version: '1.0.0' },
+      { 'x-nova-principal': 'alice' },
+    );
+    const approval = approvalOf(pending);
+    assert.equal(approval.requestedBy, 'alice');
+    assert.equal(approval.requiredApprovals, 2);
+    assert.deepEqual(approval.signatures, []);
+    assert.equal(registry.requests.length, 0);
+
+    const asPrincipal = (method: string, path: string, principal: string, body?: unknown): Promise<HttpResult> =>
+      call(base, method, path, body, { 'x-nova-principal': principal });
+    const approvalPath = `/control/extensions/lifecycle/approvals/${approval.id}`;
+
+    const defaultActor = assertProblem(
+      await call(base, 'POST', `${approvalPath}/approve`),
+      403,
+      'E_EXTENSION_APPROVAL_FORBIDDEN',
+    );
+    assert.equal(contextOf(defaultActor)['reason'], 'actor_not_allowed');
+    const selfApprove = assertProblem(
+      await asPrincipal('POST', `${approvalPath}/approve`, 'alice'),
+      403,
+      'E_EXTENSION_APPROVAL_FORBIDDEN',
+    );
+    assert.equal(contextOf(selfApprove)['reason'], 'self_approval');
+    assertProblem(
+      await asPrincipal('POST', `${approvalPath}/approve`, 'bob', { decidedBy: 'carol' }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+
+    const first = resultsOf(await asPrincipal('POST', `${approvalPath}/approve`, 'bob'));
+    assert.equal((first['approval'] as ApprovalRecord).state, 'pending');
+    assert.equal((first['approval'] as ApprovalRecord).signatures?.length, 1);
+    assert.equal(first['snapshot'], undefined);
+    assert.equal(registry.requests.length, 0);
+    assertProblem(
+      await asPrincipal('POST', `${approvalPath}/approve`, 'bob'),
+      409,
+      'E_EXTENSION_APPROVAL_DUPLICATE',
+    );
+
+    const second = resultsOf(await asPrincipal('POST', `${approvalPath}/approve`, 'carol'));
+    assert.equal((second['approval'] as ApprovalRecord).state, 'approved');
+    assert.equal((second['approval'] as ApprovalRecord).decidedBy, 'carol');
+    assert.deepEqual(
+      (second['approval'] as ApprovalRecord).signatures?.map((signature) => signature.approver),
+      ['bob', 'carol'],
+    );
+    assert.equal((second['snapshot'] as SnapshotRecord).state, 'installed');
+    assert.ok(registry.requests.length > 0);
+    await server.close();
+
+    server = createNovaServer(serverConfig(dir), { extensionLifecycle: lifecycle });
+    listening = await server.listen();
+    base = `http://${listening.host}:${listening.port}`;
+    const restored = resultsOf(await call(base, 'GET', approvalPath))['approval'] as ApprovalRecord;
+    assert.equal(restored.state, 'approved');
+    assert.equal(restored.requestedBy, 'alice');
+    assert.equal(restored.requiredApprovals, 2);
+    assert.deepEqual(
+      restored.signatures?.map((signature) => signature.approver),
+      ['bob', 'carol'],
+    );
   } finally {
     await server.close();
     rmSync(dir, { recursive: true, force: true });

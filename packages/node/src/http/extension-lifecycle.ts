@@ -50,6 +50,7 @@ import {
   parseExtensionApprovalDecisionBody,
   parseExtensionApprovalSettings,
   parseExtensionGateDecision,
+  type ExtensionApprovalDecisionBody,
   type ExtensionApprovalRecord,
   type ExtensionApprovalSettings,
   type ExtensionGateDecision,
@@ -61,6 +62,7 @@ export type {
   ExtensionApprovalDecisionBody,
   ExtensionApprovalRecord,
   ExtensionApprovalSettings,
+  ExtensionApprovalSignature,
   ExtensionApprovalState,
   ExtensionGateDecision,
   ExtensionLifecycleAction,
@@ -166,6 +168,10 @@ export type ExtensionApprovalResolution =
   | {
       readonly approval: ExtensionApprovalRecord;
       readonly rollout: ExtensionLifecycleRollingUpdateResult;
+    }
+  | {
+      /** Quorum is not met yet; the action did not run and more approvals are required. */
+      readonly approval: ExtensionApprovalRecord;
     };
 
 /** Parsed `POST /control/extensions/lifecycle/:slotId/install` body. */
@@ -675,13 +681,17 @@ export class ExtensionLifecycleSurface {
    * `allow` runs the action and returns its value; `deny` raises
    * `E_EXTENSION_APPROVAL_DENIED`; `pending` opens a ledger record and
    * returns it without touching the manager. Unlisted actions and surfaces
-   * without a gate run directly.
+   * without a gate run directly. `actor` is the authenticated requester, or
+   * `undefined` for an internal call; with `forbidSelfApproval` a pending
+   * request without a requester is refused so self-approval cannot go
+   * unchecked.
    */
   async #gate<T>(
     slotId: string,
     action: ExtensionLifecycleAction,
     version: string,
     details: Readonly<Record<string, unknown>>,
+    actor: string | undefined,
     run: () => Promise<T>,
   ): Promise<ExtensionLifecycleOutcome<T>> {
     const approvals = this.#approvals;
@@ -696,6 +706,7 @@ export class ExtensionLifecycleSurface {
       nodeId: this.#nodeId,
       requestedAt: Date.now(),
       details: Object.freeze({ ...details }),
+      ...(actor === undefined ? {} : { requestedBy: actor }),
     });
     let decision: ExtensionGateDecision;
     try {
@@ -729,6 +740,13 @@ export class ExtensionLifecycleSurface {
         },
       );
     }
+    if (approvals.forbidSelfApproval && actor === undefined) {
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_FORBIDDEN',
+        `extension approval for ${action} on slot ${slotId} requires an identified requester`,
+        { slotId, action, version, reason: 'requester_unknown' },
+      );
+    }
     const approval = this.#approvalLedger.open({
       id: request.id,
       slotId,
@@ -738,8 +756,65 @@ export class ExtensionLifecycleSurface {
       details: request.details,
       requestedAt: request.requestedAt,
       ...(decision.reason === undefined ? {} : { requestReason: decision.reason }),
+      ...(actor === undefined ? {} : { requestedBy: actor }),
+      requiredApprovals: approvals.requiredApprovals,
     });
     return { status: 'pending', approval };
+  }
+
+  /**
+   * Resolve the actor deciding one approval and enforce the governance policy.
+   *
+   * With `approvers` or `forbidSelfApproval` configured the authenticated actor
+   * is authoritative and a conflicting `body.decidedBy` is refused; otherwise a
+   * body-supplied decider wins so single-approver deployments keep their old
+   * behaviour. The allowlist and the self-approval guard answer
+   * `E_EXTENSION_APPROVAL_FORBIDDEN` before the ledger is touched.
+   */
+  #resolveDecider(
+    approvalId: string,
+    decision: ExtensionApprovalDecisionBody,
+    actor: string | undefined,
+  ): string | undefined {
+    const approvals = this.#approvals;
+    const approvers = approvals?.approvers;
+    const forbidSelfApproval = approvals?.forbidSelfApproval === true;
+    const strict = approvers !== undefined || forbidSelfApproval;
+    if (strict && decision.decidedBy !== undefined && actor !== undefined && decision.decidedBy !== actor) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        'body.decidedBy conflicts with the authenticated actor',
+        { approvalId, decidedBy: decision.decidedBy, actor },
+      );
+    }
+    const decider = strict ? (actor ?? decision.decidedBy) : (decision.decidedBy ?? actor);
+    if (approvers !== undefined && (decider === undefined || !approvers.includes(decider))) {
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_FORBIDDEN',
+        `extension approval ${approvalId} cannot be decided by ${decider ?? 'an unidentified actor'}`,
+        {
+          approvalId,
+          ...(decider === undefined ? {} : { actor: decider }),
+          reason: 'actor_not_allowed',
+        },
+      );
+    }
+    if (forbidSelfApproval) {
+      const record = this.#approvalLedger.get(approvalId);
+      if (record === null) {
+        throw new NovaError('E_NOT_FOUND', `extension approval ${approvalId} is not known`, {
+          approvalId,
+        });
+      }
+      if (record.requestedBy !== undefined && decider === record.requestedBy) {
+        throw new NovaError(
+          'E_EXTENSION_APPROVAL_FORBIDDEN',
+          `extension approval ${approvalId} cannot be decided by its requester ${decider}`,
+          { approvalId, actor: decider, reason: 'self_approval' },
+        );
+      }
+    }
+    return decider;
   }
 
   async #executeApproved(
@@ -804,15 +879,29 @@ export class ExtensionLifecycleSurface {
     return this.#approvalLedger.get(approvalId);
   }
 
-  /** Approve one pending request and execute the action it was waiting for. */
-  async approve(approvalId: string, body: unknown): Promise<ExtensionApprovalResolution> {
+  /**
+   * Approve one pending request and execute the action once its quorum is met.
+   *
+   * A quorum above one collects this actor's signature and returns the still
+   * pending record without executing; only the signature that reaches the
+   * quorum runs the action and answers the snapshot or rollout.
+   */
+  async approve(
+    approvalId: string,
+    body: unknown,
+    actor?: string,
+  ): Promise<ExtensionApprovalResolution> {
     const decision = parseExtensionApprovalDecisionBody(body);
+    const decider = this.#resolveDecider(approvalId, decision, actor);
     const approved = this.#approvalLedger.decide(approvalId, {
       state: 'approved',
       decidedAt: Date.now(),
-      ...(decision.decidedBy === undefined ? {} : { decidedBy: decision.decidedBy }),
+      ...(decider === undefined ? {} : { decidedBy: decider }),
       ...(decision.reason === undefined ? {} : { reason: decision.reason }),
     });
+    if (approved.state !== 'approved') {
+      return { approval: approved };
+    }
     try {
       const value = await this.#executeApproved(approved);
       const completed = this.#approvalLedger.complete(approvalId, Date.now());
@@ -834,12 +923,13 @@ export class ExtensionLifecycleSurface {
   }
 
   /** Reject one pending request without executing its action. */
-  reject(approvalId: string, body: unknown): ExtensionApprovalRecord {
+  reject(approvalId: string, body: unknown, actor?: string): ExtensionApprovalRecord {
     const decision = parseExtensionApprovalDecisionBody(body);
+    const decider = this.#resolveDecider(approvalId, decision, actor);
     return this.#approvalLedger.decide(approvalId, {
       state: 'rejected',
       decidedAt: Date.now(),
-      ...(decision.decidedBy === undefined ? {} : { decidedBy: decision.decidedBy }),
+      ...(decider === undefined ? {} : { decidedBy: decider }),
       ...(decision.reason === undefined ? {} : { reason: decision.reason }),
     });
   }
@@ -848,10 +938,11 @@ export class ExtensionLifecycleSurface {
   async install(
     slotId: string,
     body: unknown,
+    actor?: string,
   ): Promise<ExtensionLifecycleOutcome<ExtensionLifecycleSnapshot>> {
     this.#assertSlot(slotId);
     const request = parseExtensionLifecycleInstallBody(body);
-    return this.#gate(slotId, 'install', request.version, { ...request }, () =>
+    return this.#gate(slotId, 'install', request.version, { ...request }, actor, () =>
       this.#manager.install(slotId, request),
     );
   }
@@ -860,10 +951,11 @@ export class ExtensionLifecycleSurface {
   async load(
     slotId: string,
     body: unknown,
+    actor?: string,
   ): Promise<ExtensionLifecycleOutcome<ExtensionLifecycleSnapshot>> {
     this.#assertSlot(slotId);
     const request = parseExtensionLifecycleVersionBody(body);
-    return this.#gate(slotId, 'load', request.version, { ...request }, () =>
+    return this.#gate(slotId, 'load', request.version, { ...request }, actor, () =>
       this.#manager.load(slotId, request.version),
     );
   }
@@ -872,10 +964,11 @@ export class ExtensionLifecycleSurface {
   async start(
     slotId: string,
     body: unknown,
+    actor?: string,
   ): Promise<ExtensionLifecycleOutcome<ExtensionLifecycleSnapshot>> {
     this.#assertSlot(slotId);
     const request = parseExtensionLifecycleVersionBody(body);
-    return this.#gate(slotId, 'start', request.version, { ...request }, () =>
+    return this.#gate(slotId, 'start', request.version, { ...request }, actor, () =>
       this.#manager.start(slotId, request.version),
     );
   }
@@ -884,10 +977,11 @@ export class ExtensionLifecycleSurface {
   async stop(
     slotId: string,
     body: unknown,
+    actor?: string,
   ): Promise<ExtensionLifecycleOutcome<ExtensionLifecycleSnapshot>> {
     this.#assertSlot(slotId);
     const request = parseExtensionLifecycleVersionBody(body);
-    return this.#gate(slotId, 'stop', request.version, { ...request }, () =>
+    return this.#gate(slotId, 'stop', request.version, { ...request }, actor, () =>
       this.#manager.stop(slotId, request.version),
     );
   }
@@ -896,10 +990,11 @@ export class ExtensionLifecycleSurface {
   async unload(
     slotId: string,
     body: unknown,
+    actor?: string,
   ): Promise<ExtensionLifecycleOutcome<ExtensionLifecycleSnapshot>> {
     this.#assertSlot(slotId);
     const request = parseExtensionLifecycleVersionBody(body);
-    return this.#gate(slotId, 'unload', request.version, { ...request }, () =>
+    return this.#gate(slotId, 'unload', request.version, { ...request }, actor, () =>
       this.#manager.unload(slotId, request.version),
     );
   }
@@ -908,11 +1003,12 @@ export class ExtensionLifecycleSurface {
   async restart(
     slotId: string,
     body: unknown,
+    actor?: string,
   ): Promise<ExtensionLifecycleOutcome<ExtensionLifecycleSnapshot>> {
     this.#assertSlot(slotId);
     const request = parseExtensionLifecycleRestartBody(body);
     const version = request.version ?? this.#manager.snapshot(slotId)?.version ?? '';
-    return this.#gate(slotId, 'restart', version, { ...request }, () =>
+    return this.#gate(slotId, 'restart', version, { ...request }, actor, () =>
       request.version === undefined
         ? this.#manager.restart(slotId)
         : this.#manager.restart(slotId, request.version),
@@ -923,10 +1019,11 @@ export class ExtensionLifecycleSurface {
   async uninstall(
     slotId: string,
     body: unknown,
+    actor?: string,
   ): Promise<ExtensionLifecycleOutcome<ExtensionLifecycleSnapshot>> {
     this.#assertSlot(slotId);
     const request = parseExtensionLifecycleVersionBody(body);
-    return this.#gate(slotId, 'uninstall', request.version, { ...request }, () =>
+    return this.#gate(slotId, 'uninstall', request.version, { ...request }, actor, () =>
       this.#manager.uninstall(slotId, request.version),
     );
   }
@@ -935,10 +1032,11 @@ export class ExtensionLifecycleSurface {
   async rollingUpdate(
     slotId: string,
     body: unknown,
+    actor?: string,
   ): Promise<ExtensionLifecycleOutcome<ExtensionLifecycleRollingUpdateResult>> {
     this.#assertSlot(slotId);
     const request = parseExtensionLifecycleRollingUpdateBody(body);
-    return this.#gate(slotId, 'rollingUpdate', request.version, { ...request }, () =>
+    return this.#gate(slotId, 'rollingUpdate', request.version, { ...request }, actor, () =>
       this.#manager.rollingUpdate(slotId, {
         version: request.version,
         nodes: request.nodes,

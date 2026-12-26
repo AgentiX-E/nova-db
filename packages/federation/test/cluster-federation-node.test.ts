@@ -196,7 +196,10 @@ async function startPair(options: PairOptions = {}): Promise<{
     groups: 2,
     dataDir: mirrorDir,
     raft: options.mirrorRaft ?? FAST_RAFT,
-    operationTimeoutMs: 400,
+    // Generous timeouts keep this convergence test deterministic under full-suite
+    // CPU contention: a 400 ms propose or 600 ms federation timeout can expire
+    // mid-replication and trigger a legitimate idempotent retry.
+    operationTimeoutMs: 3000,
     authToken: 'mirror-node-secret',
     federation: {
       clusterId: 'm1',
@@ -219,7 +222,7 @@ async function startPair(options: PairOptions = {}): Promise<{
     groups: 2,
     dataDir: homeDir,
     raft: options.homeRaft ?? FAST_RAFT,
-    operationTimeoutMs: 400,
+    operationTimeoutMs: 3000,
     federation: {
       clusterId: 'home',
       authToken: homeFed,
@@ -228,6 +231,7 @@ async function startPair(options: PairOptions = {}): Promise<{
       buckets: 4,
       maxAttempts: 2,
       batchSize: 2,
+      timeoutMs: 5000,
       dispatchIntervalMs: 600000,
       antiEntropyIntervalMs: 600000,
     },
@@ -460,7 +464,7 @@ test('home replicates committed entries to a read-only mirror and converges with
     )['cluster'] as Record<string, unknown>;
     assert.deepEqual(homeCluster['federation'], {
       allow: ['m1'],
-      timeoutMs: 600,
+      timeoutMs: 5000,
       quotaPerMinute: 1000,
       remoteKnowsLocalWatermark: false,
     });

@@ -755,7 +755,11 @@ function renderExtensions(results) {
       const item = document.createElement('li');
       const label = document.createElement('span');
       label.className = 'approval-label';
-      label.textContent = `${approval.slotId} ${approval.action} ${approval.version} (${approval.id})`;
+      const quorum =
+        typeof approval.requiredApprovals === 'number' && approval.requiredApprovals > 1
+          ? ` [${(approval.signatures ?? []).length}/${approval.requiredApprovals} approvals]`
+          : '';
+      label.textContent = `${approval.slotId} ${approval.action} ${approval.version}${quorum} (${approval.id})`;
       item.append(label);
       for (const [decision, text] of [
         ['approve', 'Approve'],

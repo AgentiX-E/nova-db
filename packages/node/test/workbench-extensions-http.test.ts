@@ -608,7 +608,8 @@ test('workbench extension approval routes approve and reject pending actions on 
     const rejectedRecord = resultsOf(rejected)['approval'] as Record<string, unknown>;
     assert.equal(rejectedRecord['state'], 'rejected');
     assert.equal(rejectedRecord['reason'], 'not this window');
-    assert.equal(rejectedRecord['decidedBy'], undefined);
+    // Without governance settings the authenticated principal is recorded as the decider.
+    assert.equal(rejectedRecord['decidedBy'], 'root@platform');
 
     const slot = resultsOf(await call(ts.base, 'GET', '/workbench/extensions/slots/ai'));
     assert.equal((slot['slot'] as Record<string, unknown>)['state'], 'installed');

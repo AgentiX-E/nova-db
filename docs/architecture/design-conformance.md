@@ -6626,6 +6626,67 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6bn corrections (approval governance with quorum, approver allowlist and self-approval guard)
+
+- **Gap.** D-N6bj and D-N6bm made approvals durable and expiring, but every approval
+  was a single-person decision by any actor: there was no way to require two or more
+  distinct approvers (four-eyes), restrict who may approve at all, or stop the
+  requester from approving its own request, and the ledger had no record of who asked
+  for an action or of partial approvals collected so far.
+- **Implementation.** `packages/node/src/http/extension-approvals.ts` adds
+  `MIN_EXTENSION_APPROVAL_QUORUM` (1), `MAX_EXTENSION_APPROVAL_QUORUM` (5),
+  `MAX_EXTENSION_APPROVAL_APPROVERS` (64), the `ExtensionApprovalSignature` shape and
+  `EXTENSION_APPROVAL_STORE_SCHEMA` 2 (schema 1 still loads; its single decision is
+  derived into one signature and the next write upgrades the file).
+  `parseExtensionApprovalSettings` accepts the closed `requiredApprovals`, `approvers`
+  and `forbidSelfApproval` keys; `ExtensionApprovalRecord` gains `requestedBy`,
+  `requiredApprovals` and `signatures`. `ExtensionLifecycleSurface` takes an optional
+  `actor` on all eight lifecycle actions and on `approve`/`reject`, with a private
+  `#resolveDecider` enforcing the policy. Control routes and Workbench approval routes
+  pass `ctx.principal`; `WorkbenchExtensionApprovalControl` gains an optional actor
+  argument. `packages/node/src/errors.ts` adds `E_EXTENSION_APPROVAL_FORBIDDEN` (403)
+  and `E_EXTENSION_APPROVAL_DUPLICATE` (409), mirrored in the Workbench catalogue;
+  observations add `requestedBy`, `requiredApprovals` and `signatures`, and the panel
+  label prints `[n/m approvals]` for multi-approval records.
+- **Semantics and boundaries.** A gated request freezes `requiredApprovals` at open
+  time. `ExtensionApprovalLedger.decide` appends one signature per approval: with a
+  quorum above one a missing `decidedBy` answers `400 E_VALIDATION_FAILED`, a repeated
+  actor answers `409 E_EXTENSION_APPROVAL_DUPLICATE`, the record stays `pending` until
+  the quorum is met, and reaching the quorum sets `state: "approved"`, `decidedAt` and
+  the last decider; a reject vetoes immediately while keeping collected signatures,
+  and an expired record keeps partial signatures with `state: "expired"`. Stored
+  records validate that `signatures.length` matches the lifecycle state (pending,
+  rejected and expired below quorum; approved and failed at quorum), that multi-actor
+  records carry distinct named approvers, and that closed signature keys hold; a
+  violation answers `500 E_EXTENSION_APPROVAL_STORE_CORRUPT`. With `approvers` or
+  `forbidSelfApproval` configured the authenticated actor is authoritative and a
+  conflicting `body.decidedBy` answers `400 E_VALIDATION_FAILED`; an actor outside the
+  allowlist answers `403 E_EXTENSION_APPROVAL_FORBIDDEN` with `reason:
+  "actor_not_allowed"`, a pending request created without a requester under
+  `forbidSelfApproval` answers `403` with `reason: "requester_unknown"`, and a
+  decision by the requester answers `403` with `reason: "self_approval"`. Approving
+  below quorum returns `{approval}` only and runs nothing; only the signature that
+  reaches the quorum executes the action and returns the snapshot or rollout.
+- **Tests and evidence.** `extension-approvals.test.ts` grows from 19 to 24 real
+  tests: governance parsing bounds, quorum collection and duplicate refusal, veto with
+  retained signatures, partial-signature expiry, schema-1 load and schema-2 rewrite,
+  surface allowlist/self-approval/conflict/quorum flows including missing-id refusal,
+  and a real HTTP multi-approver flow where the default principal and the requester
+  are forbidden, a conflicting body decider answers `400`, two distinct approvers are
+  needed before a real registry download happens, and the restored record keeps
+  `requestedBy`, `requiredApprovals` and both signatures. Workbench observation tests
+  cover the new fields and actor forwarding. `npm run verify` exits 0 with 1265 tests
+  (1264 pass, one `psql` skip, zero fail), 155/155 files at or above 95 percent in
+  every dimension (127 at 100 percent), lint clean across 357 modules and layout gate
+  11 packages with zero deviations; `npm run verify:sparql` readback is unchanged.
+- **Honest remaining.** Governance is still single-node: there is no cross-node
+  shared ledger, no background expiry sweep, no distinct requester/approver identity
+  proof beyond the node's principal header, and no notification when an approval is
+  requested or reaches quorum; lifecycle slot state remains process-local, the
+  Workbench panel still cannot trigger install/load/start or rollout actions, and
+  cross-node upgrade coordination, RIF, D-O3, real-endpoint ablations and the npm
+  release remain open.
+
 ## D-N6bm corrections (durable extension approval ledger with TTL expiry)
 
 - **Gap.** D-N6bj and D-N6bl kept every approval record in process memory, so a
