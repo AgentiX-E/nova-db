@@ -71,7 +71,7 @@ test('tenant operations are derived by the db-stack vocabulary primitive', () =>
   assert.deepEqual(hostVocabulary.operations, ['custom.queue:send']);
 });
 
-test('installed db-stack runtime packages stay on the synchronized 3.2.0 version line', () => {
+test('installed db-stack runtime packages stay on the synchronized 3.3.0 version line', () => {
   const requireFrom = (workspace: string): NodeRequire =>
     createRequire(join(REPO_ROOT, workspace, 'package.json'));
   const installed = [
@@ -86,11 +86,11 @@ test('installed db-stack runtime packages stay on the synchronized 3.2.0 version
       version: string;
     };
     assert.equal(manifest.name, name);
-    assert.equal(manifest.version, '3.2.0');
+    assert.equal(manifest.version, '3.3.0');
   }
   const lockfile = readFileSync(join(REPO_ROOT, 'pnpm-lock.yaml'), 'utf8');
   for (const name of ['db-extension', 'db-node', 'db-cluster', 'db-federation']) {
-    assert.ok(lockfile.includes(`'@agentix-e/${name}@3.2.0':`), name);
+    assert.ok(lockfile.includes(`'@agentix-e/${name}@3.3.0':`), name);
   }
 });
 
@@ -104,7 +104,7 @@ test('upstream lock pins the installed db-stack npm package and registry integri
   };
   assert.equal(lock.repository, 'AgentiX-E/db-stack');
   assert.equal(lock.package, '@agentix-e/db-node');
-  assert.equal(lock.packageVersion, '3.2.0');
+  assert.equal(lock.packageVersion, '3.3.0');
   assert.equal(lock.registry, 'https://registry.npmjs.org');
   const manifest = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8')) as {
     name: string;

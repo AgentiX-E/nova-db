@@ -22,6 +22,6 @@
   "dependencies": {},
   "devDependencies": {
     "@agentix-e/novadb-specs": "workspace:*",
-    "@agentix-e/db-node": "3.2.0"
+    "@agentix-e/db-node": "3.3.0"
   }
 }
