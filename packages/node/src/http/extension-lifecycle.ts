@@ -58,6 +58,7 @@ import {
   type ExtensionLifecycleApprovalRequest,
   type ResolvedExtensionApprovalSettings,
 } from './extension-approvals.ts';
+import { ExtensionRolloutLedger } from './extension-rollout-ledger.ts';
 export type {
   ExtensionApprovalDecisionBody,
   ExtensionApprovalRecord,
@@ -592,10 +593,19 @@ export function translateExtensionLifecycleError(error: unknown): unknown {
   return error;
 }
 
-/** Host wiring for the lifecycle surface; `approvalFile` makes approvals durable. */
+/**
+ * Host wiring for the lifecycle surface; `approvalFile` and `rolloutFile`
+ * make approvals and rollout confirmations durable across restarts.
+ */
 export interface ExtensionLifecycleSurfaceOptions {
   /** File that persists the approval ledger across restarts; omitted keeps it in memory. */
   readonly approvalFile?: string;
+  /**
+   * File that persists rollout confirmations across restarts and shares them
+   * between processes; omitted keeps the upstream in-process coordinator.
+   * A custom `coordinator` in the settings always takes precedence.
+   */
+  readonly rolloutFile?: string;
 }
 
 /**
@@ -631,12 +641,17 @@ export class ExtensionLifecycleSurface {
       });
     this.#nodeId = parsed.nodeId;
     this.#approvals = parsed.approvals ?? null;
+    const coordinator =
+      parsed.coordinator ??
+      (options.rolloutFile === undefined
+        ? undefined
+        : new ExtensionRolloutLedger({ file: options.rolloutFile }));
     this.#manager = new ExtensionLifecycleManager({
       nodeId: this.#nodeId,
       context: createExtensionContext({ host: EXTENSION_HOST_IDENTITY }),
       rootDirectory: parsed.rootDirectory,
       downloader,
-      ...(parsed.coordinator === undefined ? {} : { coordinator: parsed.coordinator }),
+      ...(coordinator === undefined ? {} : { coordinator }),
     });
   }
 

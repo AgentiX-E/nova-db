@@ -104,6 +104,16 @@ export {
   type WebhookGateFetchResponse,
 } from './http/extension-approvals.ts';
 export {
+  DEFAULT_EXTENSION_ROLLOUT_LOCK_STALE_MS,
+  DEFAULT_EXTENSION_ROLLOUT_LOCK_TIMEOUT_MS,
+  EXTENSION_ROLLOUT_FILE,
+  EXTENSION_ROLLOUT_STORE_SCHEMA,
+  ExtensionRolloutLedger,
+  MAX_EXTENSION_ROLLOUT_LOCK_STALE_MS,
+  MAX_EXTENSION_ROLLOUT_LOCK_TIMEOUT_MS,
+  type ExtensionRolloutLedgerOptions,
+} from './http/extension-rollout-ledger.ts';
+export {
   EXTENSION_AUDIT_QUERY_KEYS,
   EXTENSION_SLOT_IDS,
   EXTENSION_UPGRADE_AUDIT_FILE,

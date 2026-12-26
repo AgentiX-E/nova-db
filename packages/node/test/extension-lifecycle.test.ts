@@ -39,6 +39,7 @@ import {
   translateExtensionLifecycleError,
   type ExtensionLifecycleSettings,
 } from '../src/http/extension-lifecycle.ts';
+import { EXTENSION_ROLLOUT_FILE } from '../src/http/extension-rollout-ledger.ts';
 import {
   createNovaServer,
   type NovaServer,
@@ -1474,6 +1475,135 @@ test('rolling update promotes once the policy is satisfied and refuses on a fail
   } finally {
     await ts.close();
     await registry.close();
+  }
+});
+
+function rolloutDownloader(): ExtensionDownloader {
+  return {
+    async download(ref, options) {
+      const packageName = ref.packageName ?? ref.slotId;
+      const directory = join(options.rootDirectory, ref.slotId, ref.version);
+      await mkdir(directory, { recursive: true });
+      await writeFile(
+        join(directory, 'package.json'),
+        JSON.stringify({
+          name: packageName,
+          version: ref.version,
+          module: 'index.js',
+          type: 'module',
+        }),
+      );
+      await writeFile(join(directory, 'index.js'), extensionSource(ref.version));
+      return {
+        slotId: ref.slotId,
+        version: ref.version,
+        packageName,
+        directory,
+        entry: join(directory, 'index.js'),
+      };
+    },
+  };
+}
+
+test('rollout confirmations persist in the surface ledger across nodes and restarts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrollout-surface-'));
+  const root = join(dir, EXTENSION_LIFECYCLE_ROOT_DIRECTORY);
+  const rolloutFile = join(dir, EXTENSION_ROLLOUT_FILE);
+  const downloader = rolloutDownloader();
+  const settings = (nodeId: string): ExtensionLifecycleSettings => ({ nodeId, downloader });
+  try {
+    const nodeA = new ExtensionLifecycleSurface(settings('node-a'), root, { rolloutFile });
+    const peer = new ExtensionLifecycleSurface(settings('peer-b'), root, { rolloutFile });
+    const waiting = await nodeA.rollingUpdate('ai', {
+      version: '2.0.0',
+      nodes: ['node-a', 'peer-b'],
+      policy: 'all',
+    });
+    assert.equal(waiting.status, 'completed');
+    if (waiting.status !== 'completed') return;
+    assert.equal(waiting.value.promoted, false);
+    assert.equal(waiting.value.verdict.phase, 'collecting');
+    assert.deepEqual(waiting.value.verdict.confirmed, ['node-a']);
+    assert.deepEqual(waiting.value.verdict.missing, ['peer-b']);
+    assert.equal(existsSync(rolloutFile), true);
+
+    const restarted = new ExtensionLifecycleSurface(settings('node-a'), root, { rolloutFile });
+    const restored = restarted.status().rollouts;
+    assert.equal(restored.length, 1);
+    assert.equal(restored[0]?.phase, 'collecting');
+    assert.deepEqual(restored[0]?.confirmed, ['node-a']);
+
+    const promoted = await peer.rollingUpdate('ai', {
+      version: '2.0.0',
+      nodes: ['node-a', 'peer-b'],
+      policy: 'all',
+    });
+    assert.equal(promoted.status, 'completed');
+    if (promoted.status !== 'completed') return;
+    assert.equal(promoted.value.promoted, true);
+    assert.equal(promoted.value.verdict.phase, 'promoted');
+    assert.equal(restarted.status().rollouts[0]?.phase, 'promoted');
+
+    const otherFile = join(dir, 'custom-coordinator-rollouts.json');
+    const customCoordinator = new ExtensionRolloutCoordinator();
+    const custom = new ExtensionLifecycleSurface(
+      { nodeId: 'solo', downloader, coordinator: customCoordinator },
+      root,
+      { rolloutFile: otherFile },
+    );
+    const solo = await custom.rollingUpdate('gcp', { version: '1.0.0', nodes: ['solo'] });
+    assert.equal(solo.status, 'completed');
+    if (solo.status !== 'completed') return;
+    assert.equal(solo.value.verdict.phase, 'promoted');
+    assert.equal(existsSync(otherFile), false);
+    assert.equal(customCoordinator.list().length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the default server rollout ledger survives a restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrollout-server-'));
+  const downloader = rolloutDownloader();
+  try {
+    const first = createNovaServer(serverConfig(dir), {
+      extensionLifecycle: { nodeId: 'node-a', downloader },
+    });
+    const firstAddress = await first.listen();
+    const started = await call(
+      `http://${firstAddress.host}:${firstAddress.port}`,
+      'POST',
+      '/control/extensions/lifecycle/ai/rolling-update',
+      { version: '1.0.0', nodes: ['node-a', 'peer-b'], policy: 'all' },
+    );
+    assert.equal(started.status, 200, started.text);
+    assert.equal(existsSync(join(dir, EXTENSION_ROLLOUT_FILE)), true);
+    await first.close();
+
+    const second = createNovaServer(serverConfig(dir), {
+      extensionLifecycle: { nodeId: 'node-a', downloader },
+    });
+    const secondAddress = await second.listen();
+    try {
+      const status = statusOf(
+        await call(
+          `http://${secondAddress.host}:${secondAddress.port}`,
+          'GET',
+          '/control/extensions/lifecycle',
+        ),
+      );
+      assert.equal(status.rollouts.length, 1);
+      const rollout = status.rollouts[0];
+      assert.ok(rollout !== undefined);
+      assert.equal(rollout.slotId, 'ai');
+      assert.equal(rollout.phase, 'collecting');
+      assert.deepEqual(rollout.confirmed, ['node-a']);
+      assert.deepEqual(rollout.missing, ['peer-b']);
+    } finally {
+      await second.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

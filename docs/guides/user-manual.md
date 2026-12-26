@@ -2494,10 +2494,32 @@ E_EXTENSION_LIFECYCLE_HOOK_FAILED` when a hook throws (with `context.phase` and
 `context.hook`) and `409 E_EXTENSION_LIFECYCLE_ROLLOUT_FAILED` when a rolling update
 cannot advance. A module the loader refuses answers `500 E_EXTENSION_LOAD_FAILED` with
 `context.loadError`; a download refusal answers `502 E_EXTENSION_DOWNLOAD_FAILED` with
-`context.downloadError`. Lifecycle state (installed directories, loaded modules, tracked
-resources, events and the in-process rollout ledger) is process-local: only unpacked
-files under the root directory survive a restart, and a custom coordinator is how a
-multi-node host shares rollout confirmations.
+`context.downloadError`. Lifecycle state (installed directories, loaded modules, tracked resources and events)
+is process-local: only unpacked files under the root directory survive a restart.
+Rollout confirmations are durable and shareable since D-N6bx: unless a custom
+`coordinator` is configured, the server wires `ExtensionRolloutLedger` over
+`<dataDir>/extension-rollouts.json` (the library surface takes
+`ExtensionLifecycleSurfaceOptions.rolloutFile`), so a restart keeps every confirmation
+and several nodes pointed at the same file see the same verdicts; a custom coordinator
+still takes precedence.
+
+Durable rollout ledger (D-N6bx). `ExtensionRolloutLedger` implements the upstream
+`IExtensionRolloutCoordinator` over a schema 1 JSON document (`EXTENSION_ROLLOUT_FILE`,
+`EXTENSION_ROLLOUT_STORE_SCHEMA`). Every mutation takes a sibling `<file>.lock`
+(exclusive create, mode `0600`, waits up to `lockTimeoutMs` default 2000 ms, reclaims
+locks older than `lockStaleMs` default 10000 ms or a dangling symlink lock), reloads
+the document, applies the upstream coordinator rules, then renames a per-process
+`<file>.<pid>.<n>.tmp` file into place (mode `0600`) before releasing the lock; `verdict`
+and `list` reload the document on every call. Policy (`all`/`quorum`), phases
+(`collecting`, `ready`, `promoted`, `failed`), `missing`/`confirmed`/`failed` fields,
+idempotent promotion and `E_ROLLOUT_*` refusals are unchanged; a stored verdict is
+replayed through a fresh upstream coordinator at load time and a document whose replay
+differs from its stored canonical shape is rejected. A missing document is an empty
+ledger; an unreadable file, invalid JSON, a schema mismatch, a malformed or duplicate
+verdict or an unreplayable verdict answers `500 E_EXTENSION_ROLLOUT_STORE_FAILED` or
+`500 E_EXTENSION_ROLLOUT_STORE_CORRUPT` (corrupt not retryable, failed retryable); a
+failed write leaves the previous document intact. Cross-process sharing relies on the
+shared file and its exclusive lock, not on a distributed consensus service.
 
 Extension lifecycle approval gates (D-N6bj) add human-in-the-loop and external-system
 authorization. `extensionLifecycle.approvals` is an optional closed `{gate, actions?,

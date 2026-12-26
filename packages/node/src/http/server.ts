@@ -132,6 +132,7 @@ import {
   type ExtensionLifecycleSnapshot,
 } from './extension-lifecycle.ts';
 import { observeExtensionAuditPage, observeExtensionLifecycle } from './extension-observation.ts';
+import { EXTENSION_ROLLOUT_FILE } from './extension-rollout-ledger.ts';
 import {
   EXTENSION_AUDIT_QUERY_KEYS,
   EXTENSION_UPGRADE_AUDIT_FILE,
@@ -838,7 +839,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       : new ExtensionLifecycleSurface(
           extensionLifecycleSettings,
           join(config.dataDir, EXTENSION_LIFECYCLE_ROOT_DIRECTORY),
-          { approvalFile: join(config.dataDir, EXTENSION_APPROVAL_FILE) },
+          {
+            approvalFile: join(config.dataDir, EXTENSION_APPROVAL_FILE),
+            rolloutFile: join(config.dataDir, EXTENSION_ROLLOUT_FILE),
+          },
         );
   const router = new Router<RequestContext, Reply>();
   const lsn = (): number => engine.lsn;

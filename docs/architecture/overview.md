@@ -1930,6 +1930,46 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Durable shared extension rollout ledger (D-N6bx).
+`packages/node/src/http/extension-rollout-ledger.ts` adds `ExtensionRolloutLedger`, an
+upstream `IExtensionRolloutCoordinator` persisted to `<dataDir>/extension-rollouts.json`
+(schema 1) and shared by every process pointing at that file. Mutations hold a sibling
+exclusive `.lock` from reload through write-back and replace the document atomically
+through a per-process temporary file; `verdict` and `list` reload on every call. Stored
+verdicts replay through a fresh upstream coordinator at load time, so policy, phase
+transitions, failure reasons and `E_ROLLOUT_*` refusals match the in-process default
+while restart recovery and cross-node visibility are new. The lock waits for
+`lockTimeoutMs` (default 2000 ms), reclaims locks older than `lockStaleMs` (default
+10000 ms) or a dangling lock symlink, and reports `E_EXTENSION_ROLLOUT_STORE_FAILED` or
+`E_EXTENSION_ROLLOUT_STORE_CORRUPT` for unreadable, invalid or unreplayable documents;
+a failed write leaves the previous document intact.
+`ExtensionLifecycleSurfaceOptions.rolloutFile` opts the surface into the ledger unless a
+custom coordinator is configured, and the node server wires it by default. Tests:
+`extension-rollout-ledger.test.ts` adds 8 real-file tests and
+`extension-lifecycle.test.ts` grows to 11; `npm run verify` exits 0 with 1298 tests
+(1297 pass, one `psql` skip, zero fail), 157/157 files at or above 95% in every
+dimension (129 at 100%; the ledger and lifecycle files at 100/100/100/100), lint clean
+across 360 modules and layout gate 11 packages with zero deviations.
+Durable shared extension rollout ledger (D-N6bx).
+`packages/node/src/http/extension-rollout-ledger.ts` adds `ExtensionRolloutLedger`, an
+upstream `IExtensionRolloutCoordinator` persisted to `<dataDir>/extension-rollouts.json`
+(schema 1) and shared by every process pointing at that file. Mutations hold a sibling
+exclusive `.lock` from reload through write-back and replace the document atomically
+through a per-process temporary file; `verdict` and `list` reload on every call. Stored
+verdicts replay through a fresh upstream coordinator at load time, so policy, phase
+transitions, failure reasons and `E_ROLLOUT_*` refusals match the in-process default
+while restart recovery and cross-node visibility are new. The lock waits for
+`lockTimeoutMs` (default 2000 ms), reclaims locks older than `lockStaleMs` (default
+10000 ms) or a dangling lock symlink, and reports `E_EXTENSION_ROLLOUT_STORE_FAILED` or
+`E_EXTENSION_ROLLOUT_STORE_CORRUPT` for unreadable, invalid or unreplayable documents;
+a failed write leaves the previous document intact.
+`ExtensionLifecycleSurfaceOptions.rolloutFile` opts the surface into the ledger unless a
+custom coordinator is configured, and the node server wires it by default. Tests:
+`extension-rollout-ledger.test.ts` adds 8 real-file tests and
+`extension-lifecycle.test.ts` grows to 11; `npm run verify` exits 0 with 1298 tests
+(1297 pass, one `psql` skip, zero fail), 157/157 files at or above 95% in every
+dimension (129 at 100%; the ledger and lifecycle files at 100/100/100/100), lint clean
+across 360 modules and layout gate 11 packages with zero deviations.
 Workbench extension lease timeline Gantt with activation and retirement timestamps (D-N6bw).
 `packages/node/src/http/upgrade-lease.ts` bumps the checkpoint to schema 2 and adds
 optional `activeSince`/`retiringSince` epoch-ms fields to `ExtensionSlotLease`; schema 1
