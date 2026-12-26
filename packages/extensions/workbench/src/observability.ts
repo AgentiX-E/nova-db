@@ -114,6 +114,8 @@ export interface WorkbenchExtensionApprovalObservation {
   readonly escalatedAt: number | null;
   /** Approval template the request escalated to, or `null` when never escalated. */
   readonly escalatedTemplate: string | null;
+  /** How many escalation levels have been applied; zero when never escalated. */
+  readonly escalationCount: number;
 }
 
 /** One version that previously held the two-version lease of a slot. */

@@ -191,6 +191,7 @@ test('approval ledger records escalations, renews TTL and validates escalation i
   assert.equal(escalated.ttlMs, 10_000);
   assert.equal(escalated.escalatedAt, 2_000);
   assert.equal(escalated.escalatedTemplate, 'review');
+  assert.equal(escalated.escalationCount, 1);
   assert.equal(escalated.reminders, 1);
   assert.equal(escalated.lastRemindedAt, 1_500);
   assert.throws(
@@ -239,8 +240,8 @@ test('approval ledger records escalations, renews TTL and validates escalation i
       (error as NovaError).context?.['state'] === 'rejected',
   );
 
-  // A schema-5 document round-trips the escalation fields, schema 4 still loads,
-  // and malformed escalation fields reject the whole record.
+  // A schema-6 document round-trips the escalation fields, schema 4 still loads
+  // and rewrites as schema 6, and malformed escalation fields reject the record.
   const dir = tempDir();
   try {
     const file = join(dir, EXTENSION_APPROVAL_FILE);
@@ -249,7 +250,7 @@ test('approval ledger records escalations, renews TTL and validates escalation i
     assert.equal(fromV4.get('approval-1')?.escalatedAt, undefined);
     fromV4.markReminded('approval-1', 1_100);
     const writtenDoc = readFileSync(file, 'utf8');
-    assert.equal((JSON.parse(writtenDoc) as { schema: number }).schema, 5);
+    assert.equal((JSON.parse(writtenDoc) as { schema: number }).schema, 6);
 
     const escalatedStored = baseStored({
       requiredApprovals: 2,
@@ -257,16 +258,18 @@ test('approval ledger records escalations, renews TTL and validates escalation i
       lastRemindedAt: 1_200,
       escalatedAt: 1_300,
       escalatedTemplate: 'review',
+      escalationCount: 1,
     });
     writeFileSync(
       file,
       JSON.stringify({ schema: EXTENSION_APPROVAL_STORE_SCHEMA, records: [escalatedStored] }),
       'utf8',
     );
-    const fromV5 = new ExtensionApprovalLedger({ file });
-    const loaded = fromV5.get('approval-1');
+    const fromCurrent = new ExtensionApprovalLedger({ file });
+    const loaded = fromCurrent.get('approval-1');
     assert.equal(loaded?.escalatedAt, 1_300);
     assert.equal(loaded?.escalatedTemplate, 'review');
+    assert.equal(loaded?.escalationCount, 1);
     assert.equal(loaded?.requiredApprovals, 2);
 
     for (const variant of [
@@ -587,6 +590,7 @@ test('webhook gate delivers escalation POSTs and surfaces failures', async () =>
     await gate.escalate?.(request, {
       approvalId: 'approval-1',
       template: 'review',
+      level: 1,
       attempt: 2,
       requestedAt: 100,
       escalatedAt: 200,
@@ -605,6 +609,7 @@ test('webhook gate delivers escalation POSTs and surfaces failures', async () =>
       await gate.escalate?.(request, {
         approvalId: 'approval-1',
         template: 'review',
+        level: 1,
         attempt: 3,
         requestedAt: 100,
         escalatedAt: 300,
@@ -786,10 +791,11 @@ test('HTTP escalation route persists, observes and survives a restart', async ()
       schema: number;
       records: readonly Record<string, unknown>[];
     };
-    assert.equal(stored.schema, 5);
-    assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 5);
+    assert.equal(stored.schema, 6);
+    assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 6);
     assert.equal(stored.records[0]?.['escalatedAt'], escalated['escalatedAt']);
     assert.equal(stored.records[0]?.['escalatedTemplate'], 'review');
+    assert.equal(stored.records[0]?.['escalationCount'], 1);
   } finally {
     await first.close();
   }

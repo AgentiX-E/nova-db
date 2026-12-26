@@ -1930,6 +1930,38 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Multi-level approval escalation chains (D-N6g) add ordered hand-off tiers to the same
+gate. `extension-approvals.ts` bumps `EXTENSION_APPROVAL_STORE_SCHEMA` to 6
+(`LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V5` 5, schemas 1 through 5 still readable)
+and adds `MAX_EXTENSION_APPROVAL_ESCALATION_CHAIN` (8). `reminder.escalationChain` is
+an ordered duplicate-free list of 1 to 8 defined templates, mutually exclusive with
+`escalateTo` and validated with the same gate `escalate` requirement; the reminder
+options mirror it and expose `escalationChain` plus `escalateTo` (first template).
+Records carry optional `escalationCount` beside `escalatedAt` and
+`escalatedTemplate`: schema 5 escalations read as level one, schema 6 requires all
+three fields together, older schemas reject escalation fields and malformed shapes
+are `E_EXTENSION_APPROVAL_STORE_CORRUPT`. `markEscalated` takes an optional `level`
+that must be exactly the next level, refuses skipped levels, repeated templates and
+timestamps before the last reminder or escalation, keeps the quorum monotonic and
+restarts the TTL at `escalatedAt`; without a level the legacy single-escalation
+conflict is unchanged. `escalateDueNow()` needs `(level + 1) * maxAttempts` reminders
+and one interval since the last reminder, escalation or request before advancing one
+level, sending `{approvalId, template, level, attempt, requestedAt, escalatedAt}`
+through `gate.escalate`; failures stay at the current level. `remindDueNow()` grants
+`maxAttempts` per level (`min(level + 1, chainLength)` stages) and the chain neither
+escalates nor reminds after its last template. `ExtensionLifecycleSurface.escalateApproval`
+walks the same chain one level per call and answers `409` once exhausted.
+`extension-observation.ts`, workbench `observability.ts` and `ui/app.mjs` project
+`escalationCount` (zero when never escalated) and append ` #N` to
+` [escalated <template>]` when the count exceeds one. Tests:
+`extension-approval-escalation-chain.test.ts` adds 5 real tests; `npm run verify`
+exits 0 with 1346 tests (1345 pass, one `psql` skip, zero fail), 159/159 files at or
+above 95% in every dimension (129 at 100%; `extension-approvals.ts`
+99.96/99.96/100/99.35, `extension-lifecycle.ts` 99.59/99.59/100/98.85,
+`extension-observation.ts`, workbench `observability.ts` and `gateway.ts` all
+100/100/100/100, `server.ts` 99.57/99.57/100/98.55), lint clean across 369 modules
+and layout gate 11 packages with zero deviations.
+
 Approval role inheritance, conditional routing and automatic escalation (D-N6f)
 complete the approval gate. `extension-approvals.ts` bumps
 `EXTENSION_APPROVAL_STORE_SCHEMA` to 5 (`LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V4` 4,

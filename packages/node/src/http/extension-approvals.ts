@@ -50,7 +50,10 @@
  * When a reminder budget is exhausted, a configured `escalateTo` template takes
  * over the pending record through the gate's `escalate` port: its quorum can
  * only rise, its TTL starts a fresh window at the escalation time, and the
- * control API can also escalate one record manually.
+ * control API can also escalate one record manually. `escalationChain` turns
+ * the single hand-off into ordered levels: each level grants the same reminder
+ * budget again before advancing to the next template, the record stamps its
+ * escalation count, and the chain stops once its last template is active.
  *
  * When a ledger file is configured, every mutation is written through an
  * atomically replaced JSON document before memory changes, so a restart keeps
@@ -58,9 +61,9 @@
  * empty ledger; a file that is unreadable, malformed or holds an invalid record
  * fails startup with `E_EXTENSION_APPROVAL_STORE_FAILED` or
  * `E_EXTENSION_APPROVAL_STORE_CORRUPT` rather than silently forgetting which
- * actions were approved. Schemas 1 through 4 still load; a schema-1 single
- * decision is projected into one signature and the next write upgrades the file
- * to the current schema.
+ * actions were approved. Schemas 1 through 5 still load; a schema-1 single
+ * decision is projected into one signature, schema-5 escalations count as level
+ * one and the next write upgrades the file to the current schema.
  */
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -105,7 +108,7 @@ export const MAX_EXTENSION_APPROVAL_RECORDS = 500;
 export const EXTENSION_APPROVAL_FILE = 'extension-approvals.json';
 
 /** Schema version written to a ledger file. */
-export const EXTENSION_APPROVAL_STORE_SCHEMA = 5;
+export const EXTENSION_APPROVAL_STORE_SCHEMA = 6;
 
 /** Oldest ledger schema still accepted on read; schema 1 records gain a derived single signature. */
 const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA = 1;
@@ -118,6 +121,9 @@ const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V3 = 3;
 
 /** Schema 4 ledgers lack escalation stamps and read with none recorded. */
 const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V4 = 4;
+
+/** Schema 5 ledgers lack an escalation count and read stamped escalations as level one. */
+const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V5 = 5;
 
 /** How long a pending approval stays actionable when no TTL is configured. */
 export const DEFAULT_EXTENSION_APPROVAL_TTL_MS = 86_400_000;
@@ -148,6 +154,9 @@ export const MAX_EXTENSION_APPROVAL_ROLES = 16;
 
 /** Most conditional approval routing rules a deployment may define. */
 export const MAX_EXTENSION_APPROVAL_ROUTES = 32;
+
+/** Longest ordered escalation chain a deployment may configure. */
+export const MAX_EXTENSION_APPROVAL_ESCALATION_CHAIN = 8;
 
 /** Default interval between reminders for one overdue pending approval. */
 export const DEFAULT_EXTENSION_APPROVAL_REMIND_INTERVAL_MS = 300_000;
@@ -227,7 +236,12 @@ const APPROVAL_TEMPLATE_KEYS = new Set([
   'forbidSelfApproval',
   'policies',
 ]);
-const APPROVAL_REMINDER_KEYS = new Set(['intervalMs', 'maxAttempts', 'escalateTo']);
+const APPROVAL_REMINDER_KEYS = new Set([
+  'intervalMs',
+  'maxAttempts',
+  'escalateTo',
+  'escalationChain',
+]);
 const APPROVAL_ROLE_KEYS = new Set(['inherits', 'members']);
 const APPROVAL_ROUTE_KEYS = new Set(['when', 'template']);
 const APPROVAL_ROUTE_CONDITION_KEYS = new Set(['slotId', 'action', 'version', 'requestedBy']);
@@ -260,6 +274,7 @@ const STORED_APPROVAL_KEYS = new Set([
   'lastRemindedAt',
   'escalatedAt',
   'escalatedTemplate',
+  'escalationCount',
 ]);
 const STORED_SIGNATURE_KEYS = new Set(['approver', 'decidedAt', 'reason']);
 
@@ -311,6 +326,8 @@ export interface ExtensionLifecycleApprovalEscalation {
   readonly approvalId: string;
   /** Approval template the request escalates to. */
   readonly template: string;
+  /** One-based level of the escalation chain that `template` occupies. */
+  readonly level: number;
   /** Reminder deliveries recorded before the escalation, which exhausted the budget. */
   readonly attempt: number;
   /** Epoch ms when the action was first requested. */
@@ -417,6 +434,12 @@ export interface ExtensionApprovalReminderSettings {
   readonly maxAttempts?: number;
   /** Approval template that takes over a pending record once the reminder budget is exhausted. */
   readonly escalateTo?: string;
+  /**
+   * Ordered escalation templates taking over a pending record level by level.
+   * Each level grants the reminder budget again before advancing; mutually
+   * exclusive with `escalateTo`.
+   */
+  readonly escalationChain?: readonly string[];
 }
 
 /** Settings for gating lifecycle actions; `actions` defaults to every action. */
@@ -476,6 +499,8 @@ export interface ResolvedExtensionApprovalReminder {
   readonly maxAttempts: number;
   /** Named template selected for escalation, absent when escalation is disabled. */
   readonly escalateTo?: string;
+  /** Ordered escalation templates, absent when the chain form is not configured. */
+  readonly escalationChain?: readonly string[];
 }
 
 /** Approval settings after parsing, with every option materialised. */
@@ -539,6 +564,8 @@ export interface ExtensionApprovalRecord {
   readonly escalatedAt?: number;
   /** Approval template that took over the record after escalation. */
   readonly escalatedTemplate?: string;
+  /** How many escalation levels have been applied; absent when never escalated. */
+  readonly escalationCount?: number;
 }
 
 /** Options for one approval ledger. */
@@ -587,7 +614,9 @@ export interface ExtensionApprovalReminderOptions {
   readonly maxAttempts?: number;
   /** Template to escalate a record to once its reminder budget is exhausted. */
   readonly escalateTo?: string;
-  /** Resolved templates used to resolve the escalation template's policy per action. */
+  /** Ordered templates to escalate through, mutually exclusive with `escalateTo`. */
+  readonly escalationChain?: readonly string[];
+  /** Resolved templates used to resolve each escalation template's policy per action. */
   readonly templates?: Readonly<Record<string, ResolvedExtensionApprovalTemplate>>;
 }
 
@@ -1082,6 +1111,60 @@ function parseExtensionApprovalPolicy(
   });
 }
 
+/** Validate an ordered escalation chain against the defined templates. */
+function parseEscalationChain(
+  raw: unknown,
+  templates: Readonly<Record<string, ResolvedExtensionApprovalTemplate>>,
+  path: string,
+): readonly string[] {
+  if (!Array.isArray(raw)) {
+    throw new ConfigError(path, 'must be an array of approval template names');
+  }
+  if (raw.length === 0) {
+    throw new ConfigError(path, 'must name at least one approval template');
+  }
+  if (raw.length > MAX_EXTENSION_APPROVAL_ESCALATION_CHAIN) {
+    throw new ConfigError(
+      path,
+      `must name at most ${MAX_EXTENSION_APPROVAL_ESCALATION_CHAIN} approval templates`,
+    );
+  }
+  const chain: string[] = [];
+  const seen = new Set<string>();
+  raw.forEach((entry: unknown, index: number) => {
+    const entryPath = `${path}[${index}]`;
+    if (typeof entry !== 'string' || !APPROVER_GROUP_NAME_PATTERN.test(entry)) {
+      throw new ConfigError(entryPath, 'must be a valid approval template name');
+    }
+    if (seen.has(entry)) {
+      throw new ConfigError(entryPath, 'must not repeat an earlier escalation template');
+    }
+    if (!Object.hasOwn(templates, entry)) {
+      throw new ConfigError(entryPath, 'must reference a defined approval template');
+    }
+    seen.add(entry);
+    chain.push(entry);
+  });
+  return Object.freeze(chain);
+}
+
+/**
+ * Resolve the ordered escalation chain of a reminder policy.
+ *
+ * `escalationChain` is returned as configured; a single `escalateTo` template
+ * is treated as a one-level chain; an absent policy yields an empty chain.
+ */
+export function extensionApprovalEscalationChain(
+  reminder:
+    | Pick<ExtensionApprovalReminderSettings, 'escalateTo' | 'escalationChain'>
+    | undefined,
+): readonly string[] {
+  if (reminder === undefined) return Object.freeze([]);
+  if (reminder.escalationChain !== undefined) return Object.freeze([...reminder.escalationChain]);
+  if (reminder.escalateTo !== undefined) return Object.freeze([reminder.escalateTo]);
+  return Object.freeze([]);
+}
+
 /** Validate reminder settings: bounded interval, attempt budget and escalation target. */
 function parseApprovalReminderSettings(
   raw: unknown,
@@ -1130,10 +1213,26 @@ function parseApprovalReminderSettings(
     }
     escalateTo = rawEscalateTo;
   }
+  const rawChain = raw['escalationChain'];
+  let escalationChain: readonly string[] | undefined;
+  if (rawChain !== undefined) {
+    if (rawEscalateTo !== undefined) {
+      throw new ConfigError(
+        'extensionLifecycle.approvals.reminder.escalationChain',
+        'must not be combined with escalateTo',
+      );
+    }
+    escalationChain = parseEscalationChain(
+      rawChain,
+      templates,
+      'extensionLifecycle.approvals.reminder.escalationChain',
+    );
+  }
   return Object.freeze({
     intervalMs,
     maxAttempts,
     ...(escalateTo === undefined ? {} : { escalateTo }),
+    ...(escalationChain === undefined ? {} : { escalationChain }),
   });
 }
 
@@ -1548,9 +1647,14 @@ export function parseExtensionApprovalSettings(value: unknown): ResolvedExtensio
         'requires a gate with a remind function',
       );
     }
-    if (reminder.escalateTo !== undefined && typeof gate.escalate !== 'function') {
+    if (
+      (reminder.escalateTo !== undefined || reminder.escalationChain !== undefined) &&
+      typeof gate.escalate !== 'function'
+    ) {
       throw new ConfigError(
-        'extensionLifecycle.approvals.reminder.escalateTo',
+        reminder.escalateTo !== undefined
+          ? 'extensionLifecycle.approvals.reminder.escalateTo'
+          : 'extensionLifecycle.approvals.reminder.escalationChain',
         'requires a gate with an escalate function',
       );
     }
@@ -1881,8 +1985,8 @@ function derivedLegacySignatures(
   ]);
 }
 
-/** Parse one record read from a ledger file; any deviation answers `null`. */
-function parseStoredApprovalRecord(value: unknown): ExtensionApprovalRecord | null {
+/** Parse one record read from a ledger file under `schema`; any deviation answers `null`. */
+function parseStoredApprovalRecord(value: unknown, schema: number): ExtensionApprovalRecord | null {
   if (!isPlainObject(value)) return null;
   for (const key of Object.keys(value)) {
     if (!STORED_APPROVAL_KEYS.has(key)) return null;
@@ -2006,9 +2110,16 @@ function parseStoredApprovalRecord(value: unknown): ExtensionApprovalRecord | nu
   }
   const escalatedAtRaw = value['escalatedAt'];
   const escalatedTemplateRaw = value['escalatedTemplate'];
+  const escalationCountRaw = value['escalationCount'];
   let escalatedAt: number | undefined;
   let escalatedTemplate: string | undefined;
-  if (escalatedAtRaw !== undefined || escalatedTemplateRaw !== undefined) {
+  let escalationCount: number | undefined;
+  if (
+    escalatedAtRaw !== undefined ||
+    escalatedTemplateRaw !== undefined ||
+    escalationCountRaw !== undefined
+  ) {
+    if (schema < LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V5) return null;
     if (
       typeof escalatedAtRaw !== 'number' ||
       !Number.isInteger(escalatedAtRaw) ||
@@ -2021,6 +2132,20 @@ function parseStoredApprovalRecord(value: unknown): ExtensionApprovalRecord | nu
       !APPROVER_GROUP_NAME_PATTERN.test(escalatedTemplateRaw)
     ) {
       return null;
+    }
+    if (schema < EXTENSION_APPROVAL_STORE_SCHEMA) {
+      if (escalationCountRaw !== undefined) return null;
+      escalationCount = 1;
+    } else {
+      if (
+        typeof escalationCountRaw !== 'number' ||
+        !Number.isInteger(escalationCountRaw) ||
+        escalationCountRaw < 1 ||
+        escalationCountRaw > MAX_EXTENSION_APPROVAL_ESCALATION_CHAIN
+      ) {
+        return null;
+      }
+      escalationCount = escalationCountRaw;
     }
     escalatedAt = escalatedAtRaw;
     escalatedTemplate = escalatedTemplateRaw;
@@ -2070,6 +2195,7 @@ function parseStoredApprovalRecord(value: unknown): ExtensionApprovalRecord | nu
     ...(lastRemindedAt === undefined ? {} : { lastRemindedAt }),
     ...(escalatedAt === undefined ? {} : { escalatedAt }),
     ...(escalatedTemplate === undefined ? {} : { escalatedTemplate }),
+    ...(escalationCount === undefined ? {} : { escalationCount }),
   });
 }
 
@@ -2123,6 +2249,7 @@ export class ExtensionApprovalStore {
     if (
       !isPlainObject(parsed) ||
       (parsed['schema'] !== EXTENSION_APPROVAL_STORE_SCHEMA &&
+        parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V5 &&
         parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V4 &&
         parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V3 &&
         parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V2 &&
@@ -2135,10 +2262,11 @@ export class ExtensionApprovalStore {
         { file: this.#file },
       );
     }
+    const schema = parsed['schema'] as number;
     const records: ExtensionApprovalRecord[] = [];
     const seen = new Set<string>();
     for (const entry of parsed['records']) {
-      const record = parseStoredApprovalRecord(entry);
+      const record = parseStoredApprovalRecord(entry, schema);
       if (record === null || seen.has(record.id)) {
         throw new NovaError(
           'E_EXTENSION_APPROVAL_STORE_CORRUPT',
@@ -2443,11 +2571,15 @@ export class ExtensionApprovalLedger {
           { approvalId, reminders: previous },
         );
       }
-      const floor = projected.lastRemindedAt ?? projected.requestedAt;
+      const floor = Math.max(
+        projected.requestedAt,
+        projected.lastRemindedAt ?? 0,
+        projected.escalatedAt ?? 0,
+      );
       if (remindedAt < floor) {
         throw new NovaError(
           'E_VALIDATION_FAILED',
-          'remindedAt must not precede the request or the previous reminder',
+          'remindedAt must not precede the request, the previous reminder or the last escalation',
           { approvalId, remindedAt, floor },
         );
       }
@@ -2467,15 +2599,20 @@ export class ExtensionApprovalLedger {
    * Escalation is monotonic in quorum: the required approvals become the
    * larger of the record's current requirement and the template's policy.
    * The record adopts the template's TTL as a fresh window starting at
-   * `escalatedAt` and stamps the template name and time. Non-pending or
+   * `escalatedAt`, stamps the template name and time and advances its
+   * escalation count. An explicit `level` must be exactly the next level and
+   * a repeated escalation must name a different template; without a level the
+   * legacy single-escalation rule rejects any second hand-off. Non-pending or
    * already-escalated records answer `409 E_EXTENSION_APPROVAL_STATE`;
-   * timestamps before the request or last reminder are refused.
+   * timestamps before the request, last reminder or previous escalation are
+   * refused.
    */
   markEscalated(
     approvalId: string,
     escalatedAt: number,
     template: string,
     policy: ResolvedExtensionApprovalPolicy,
+    level?: number,
   ): ExtensionApprovalRecord {
     if (typeof escalatedAt !== 'number' || !Number.isInteger(escalatedAt) || escalatedAt < 0) {
       throw new NovaError(
@@ -2510,6 +2647,19 @@ export class ExtensionApprovalLedger {
         { ttlMs: policy.ttlMs },
       );
     }
+    if (
+      level !== undefined &&
+      (typeof level !== 'number' ||
+        !Number.isInteger(level) ||
+        level < 1 ||
+        level > MAX_EXTENSION_APPROVAL_ESCALATION_CHAIN)
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `level must be an integer in [1, ${MAX_EXTENSION_APPROVAL_ESCALATION_CHAIN}]`,
+        { level },
+      );
+    }
     return this.#mutate(() => {
       const projected = this.#project(this.#require(approvalId));
       if (projected.state !== 'pending') {
@@ -2519,18 +2669,50 @@ export class ExtensionApprovalLedger {
           { approvalId, state: projected.state },
         );
       }
-      if (projected.escalatedAt !== undefined) {
-        throw new NovaError(
-          'E_EXTENSION_APPROVAL_STATE',
-          `extension approval ${approvalId} is already escalated`,
-          { approvalId, state: 'escalated' },
-        );
+      const currentLevel = projected.escalationCount ?? 0;
+      let nextLevel: number;
+      if (level === undefined) {
+        if (projected.escalatedAt !== undefined) {
+          throw new NovaError(
+            'E_EXTENSION_APPROVAL_STATE',
+            `extension approval ${approvalId} is already escalated`,
+            { approvalId, state: 'escalated' },
+          );
+        }
+        nextLevel = 1;
+      } else {
+        if (level <= currentLevel) {
+          throw new NovaError(
+            'E_EXTENSION_APPROVAL_STATE',
+            `extension approval ${approvalId} is already escalated to level ${currentLevel}`,
+            { approvalId, state: 'escalated', level: currentLevel },
+          );
+        }
+        if (level !== currentLevel + 1) {
+          throw new NovaError(
+            'E_VALIDATION_FAILED',
+            'escalation level must advance one level at a time',
+            { approvalId, level, previousLevel: currentLevel },
+          );
+        }
+        if (projected.escalatedAt !== undefined && template === projected.escalatedTemplate) {
+          throw new NovaError(
+            'E_VALIDATION_FAILED',
+            'must escalate to a different approval template',
+            { approvalId, template },
+          );
+        }
+        nextLevel = level;
       }
-      const floor = projected.lastRemindedAt ?? projected.requestedAt;
+      const floor = Math.max(
+        projected.requestedAt,
+        projected.lastRemindedAt ?? 0,
+        projected.escalatedAt ?? 0,
+      );
       if (escalatedAt < floor) {
         throw new NovaError(
           'E_VALIDATION_FAILED',
-          'escalatedAt must not precede the request or the last reminder',
+          'escalatedAt must not precede the request, the last reminder or the previous escalation',
           { approvalId, escalatedAt, floor },
         );
       }
@@ -2540,6 +2722,7 @@ export class ExtensionApprovalLedger {
         ttlMs: policy.ttlMs,
         escalatedAt,
         escalatedTemplate: template,
+        escalationCount: nextLevel,
       });
       this.#write(this.#replace(this.#snapshot(), next));
       return next;
@@ -2765,6 +2948,7 @@ const REMINDER_OPTION_KEYS: ReadonlySet<string> = new Set([
   'intervalMs',
   'maxAttempts',
   'escalateTo',
+  'escalationChain',
   'templates',
 ]);
 
@@ -2779,18 +2963,20 @@ const REMINDER_OPTION_KEYS: ReadonlySet<string> = new Set([
  * failed delivery is left uncounted and retried on the next interval; a
  * record decided while the reminder was in flight is skipped, never revived.
  *
- * With `escalateTo` and a matching entry in `templates`, the reminder also
- * escalates pending records whose reminder budget is exhausted and whose last
- * reminder is at least one interval old: the gate's `escalate` port is called
- * and, on success, the record moves to the escalation template's policy with a
- * fresh TTL window. Failures leave the record pending and un-escalated so the
- * next pass retries them.
+ * With `escalateTo` or `escalationChain` and matching entries in `templates`,
+ * the reminder also escalates pending records whose current level's reminder
+ * budget is exhausted and whose last reminder, escalation or request is at
+ * least one interval old: the gate's `escalate` port is called and, on success,
+ * the record moves to the next escalation template's policy with a fresh TTL
+ * window and an advanced level. Each chain level grants the reminder budget
+ * again; failures leave the record at its current level so the next pass
+ * retries them.
  */
 export class ExtensionApprovalReminder {
   readonly #ledger: ExtensionApprovalLedger;
   readonly #remind: NonNullable<ExtensionLifecycleGate['remind']>;
   readonly #escalate: NonNullable<ExtensionLifecycleGate['escalate']> | null;
-  readonly #escalateTo: string | undefined;
+  readonly #escalationChain: readonly string[];
   readonly #templates: Readonly<Record<string, ResolvedExtensionApprovalTemplate>>;
   readonly #intervalMs: number;
   readonly #maxAttempts: number;
@@ -2821,14 +3007,14 @@ export class ExtensionApprovalReminder {
     const remind = gate['remind'].bind(gate);
     this.#remind = (request, reminder) => remind(request, reminder);
     const escalateToValue = options['escalateTo'];
-    let escalate:
-      | ((
-          request: ExtensionLifecycleApprovalRequest,
-          escalation: ExtensionLifecycleApprovalEscalation,
-        ) => Promise<void> | void)
-      | null = null;
-    let escalateTo: string | undefined;
-    let templates: Readonly<Record<string, ResolvedExtensionApprovalTemplate>> = Object.freeze({});
+    const chainValue = options['escalationChain'];
+    if (escalateToValue !== undefined && chainValue !== undefined) {
+      throw new ConfigError(
+        'extensionApprovalReminder.escalationChain',
+        'must not be combined with escalateTo',
+      );
+    }
+    let chain: readonly string[] = Object.freeze([]);
     if (escalateToValue !== undefined) {
       if (typeof escalateToValue !== 'string' || !APPROVER_GROUP_NAME_PATTERN.test(escalateToValue)) {
         throw new ConfigError(
@@ -2836,19 +3022,70 @@ export class ExtensionApprovalReminder {
           'must be a valid approval template name',
         );
       }
-      const templatesValue = options['templates'];
-      if (!isPlainObject(templatesValue) || !Object.hasOwn(templatesValue, escalateToValue)) {
+      chain = Object.freeze([escalateToValue]);
+    } else if (chainValue !== undefined) {
+      if (!Array.isArray(chainValue)) {
         throw new ConfigError(
-          'extensionApprovalReminder.templates',
-          'must define the escalation template',
+          'extensionApprovalReminder.escalationChain',
+          'must be an array of approval template names',
         );
       }
-      const templateEntry = templatesValue[escalateToValue];
-      if (!isPlainObject(templateEntry) || !isPlainObject(templateEntry['defaults'])) {
+      if (chainValue.length === 0) {
+        throw new ConfigError(
+          'extensionApprovalReminder.escalationChain',
+          'must name at least one approval template',
+        );
+      }
+      if (chainValue.length > MAX_EXTENSION_APPROVAL_ESCALATION_CHAIN) {
+        throw new ConfigError(
+          'extensionApprovalReminder.escalationChain',
+          `must name at most ${MAX_EXTENSION_APPROVAL_ESCALATION_CHAIN} approval templates`,
+        );
+      }
+      const names: string[] = [];
+      const seen = new Set<string>();
+      chainValue.forEach((entry: unknown, index: number) => {
+        const entryPath = `extensionApprovalReminder.escalationChain[${index}]`;
+        if (typeof entry !== 'string' || !APPROVER_GROUP_NAME_PATTERN.test(entry)) {
+          throw new ConfigError(entryPath, 'must be a valid approval template name');
+        }
+        if (seen.has(entry)) {
+          throw new ConfigError(entryPath, 'must not repeat an earlier escalation template');
+        }
+        seen.add(entry);
+        names.push(entry);
+      });
+      chain = Object.freeze(names);
+    }
+    let escalate:
+      | ((
+          request: ExtensionLifecycleApprovalRequest,
+          escalation: ExtensionLifecycleApprovalEscalation,
+        ) => Promise<void> | void)
+      | null = null;
+    let templates: Readonly<Record<string, ResolvedExtensionApprovalTemplate>> = Object.freeze({});
+    if (chain.length > 0) {
+      const templatesValue = options['templates'];
+      if (!isPlainObject(templatesValue)) {
         throw new ConfigError(
           'extensionApprovalReminder.templates',
-          'must hold resolved approval templates',
+          'must define every escalation template',
         );
+      }
+      for (const name of chain) {
+        if (!Object.hasOwn(templatesValue, name)) {
+          throw new ConfigError(
+            'extensionApprovalReminder.templates',
+            'must define every escalation template',
+          );
+        }
+        const templateEntry = templatesValue[name];
+        if (!isPlainObject(templateEntry) || !isPlainObject(templateEntry['defaults'])) {
+          throw new ConfigError(
+            'extensionApprovalReminder.templates',
+            'must hold resolved approval templates',
+          );
+        }
       }
       if (typeof gate['escalate'] !== 'function') {
         throw new ConfigError(
@@ -2858,11 +3095,10 @@ export class ExtensionApprovalReminder {
       }
       const escalateFn = gate['escalate'].bind(gate);
       escalate = (request, escalation) => escalateFn(request, escalation);
-      escalateTo = escalateToValue;
       templates = templatesValue as Readonly<Record<string, ResolvedExtensionApprovalTemplate>>;
     }
     this.#escalate = escalate;
-    this.#escalateTo = escalateTo;
+    this.#escalationChain = chain;
     this.#templates = templates;
     const intervalValue = options['intervalMs'];
     let intervalMs = DEFAULT_EXTENSION_APPROVAL_REMIND_INTERVAL_MS;
@@ -2915,9 +3151,14 @@ export class ExtensionApprovalReminder {
     return this.#maxAttempts;
   }
 
-  /** Escalation template, or `undefined` when escalation is disabled. */
+  /** Initial escalation template, or `undefined` when escalation is disabled. */
   get escalateTo(): string | undefined {
-    return this.#escalateTo;
+    return this.#escalationChain[0];
+  }
+
+  /** Ordered escalation chain; empty when escalation is disabled. */
+  get escalationChain(): readonly string[] {
+    return this.#escalationChain;
   }
 
   /** Arm the interval timer; calling `start()` twice keeps one timer. */
@@ -2951,11 +3192,18 @@ export class ExtensionApprovalReminder {
    */
   async remindDueNow(): Promise<number> {
     const now = Date.now();
+    const chainLength = this.#escalationChain.length;
     const due = this.#ledger.list().filter((record) => {
       if (record.state !== 'pending') return false;
+      const level = record.escalationCount ?? 0;
+      const stages = chainLength === 0 ? 1 : Math.min(level + 1, chainLength);
       const attempts = record.reminders ?? 0;
-      if (attempts >= this.#maxAttempts) return false;
-      const last = record.lastRemindedAt ?? record.requestedAt;
+      if (attempts >= this.#maxAttempts * stages) return false;
+      const last = Math.max(
+        record.requestedAt,
+        record.lastRemindedAt ?? 0,
+        record.escalatedAt ?? 0,
+      );
       return now - last >= this.#intervalMs;
     });
     let delivered = 0;
@@ -2977,34 +3225,43 @@ export class ExtensionApprovalReminder {
    * and per-record failures are left for the next pass without rejecting.
    */
   async escalateDueNow(): Promise<number> {
-    if (this.#escalate === null || this.#escalateTo === undefined) return 0;
+    if (this.#escalate === null) return 0;
     const escalate = this.#escalate;
-    const templateName = this.#escalateTo;
-    const template = this.#templates[templateName] as ResolvedExtensionApprovalTemplate;
+    const chain = this.#escalationChain;
+    const chainLength = chain.length;
     const now = Date.now();
     const due = this.#ledger.list().filter((record) => {
       if (record.state !== 'pending') return false;
-      if (record.escalatedAt !== undefined) return false;
-      if ((record.reminders ?? 0) < this.#maxAttempts) return false;
-      const last = record.lastRemindedAt ?? record.requestedAt;
+      const level = record.escalationCount ?? 0;
+      if (level >= chainLength) return false;
+      if ((record.reminders ?? 0) < this.#maxAttempts * (level + 1)) return false;
+      const last = Math.max(
+        record.requestedAt,
+        record.lastRemindedAt ?? 0,
+        record.escalatedAt ?? 0,
+      );
       return now - last >= this.#intervalMs;
     });
     let escalated = 0;
     for (const record of due) {
       try {
+        const nextLevel = (record.escalationCount ?? 0) + 1;
+        const templateName = chain[nextLevel - 1] as string;
+        const template = this.#templates[templateName] as ResolvedExtensionApprovalTemplate;
         const escalatedAt = Date.now();
         const policy = template.policies[record.action] ?? template.defaults;
         await escalate(extensionApprovalRequestFromRecord(record), {
           approvalId: record.id,
           template: templateName,
+          level: nextLevel,
           attempt: record.reminders ?? 0,
           requestedAt: record.requestedAt,
           escalatedAt,
         });
-        this.#ledger.markEscalated(record.id, escalatedAt, templateName, policy);
+        this.#ledger.markEscalated(record.id, escalatedAt, templateName, policy, nextLevel);
         escalated += 1;
       } catch {
-        // Leave the record pending and un-escalated so the next pass retries it.
+        // Leave the record pending at its current level so the next pass retries it.
       }
     }
     return escalated;

@@ -6626,6 +6626,79 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6g corrections (multi-level approval escalation chains)
+
+- **Gap.** A pending approval could escalate only once to a single `escalateTo`
+  template: after the reminder budget was spent and one hand-off happened, a still
+  unanswered request had no higher tier to climb and no way to hand off step by step,
+  while the stored record had no escalation level to distinguish a first hand-off from
+  later ones.
+- **Implementation.** `packages/node/src/http/extension-approvals.ts` bumps
+  `EXTENSION_APPROVAL_STORE_SCHEMA` to 6 (`LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V5` 5;
+  schemas 1/2/3/4/5 still load and are rewritten as 6 on the next mutation), adds
+  `MAX_EXTENSION_APPROVAL_ESCALATION_CHAIN` (8) and adds `escalationCount` to
+  `STORED_APPROVAL_KEYS` and `ExtensionApprovalRecord` (integer in `[1, 8]`, required
+  together with `escalatedAt` and `escalatedTemplate` in schema 6; schema 5 escalation
+  stamps read as level one; schemas 1 through 4 reject escalation fields and schema 5
+  rejects `escalationCount`; every partial or malformed shape rejects the whole record
+  as `E_EXTENSION_APPROVAL_STORE_CORRUPT`). `APPROVAL_REMINDER_KEYS` adds
+  `escalationChain`; `parseEscalationChain` validates an ordered duplicate-free list of
+  1 to 8 defined template names (non-array, empty, oversize, invalid or repeated names
+  and unknown templates answer `ConfigError` on
+  `extensionLifecycle.approvals.reminder.escalationChain` or its `[index]` path), is
+  mutually exclusive with `escalateTo` (`ConfigError` on the chain path) and requires
+  `gate.escalate` like `escalateTo`. `ResolvedExtensionApprovalReminder` and
+  `ExtensionApprovalReminderSettings` add `escalationChain`, and
+  `extensionApprovalEscalationChain(reminder)` resolves the configured chain (or a
+  singleton `escalateTo`). `ExtensionLifecycleApprovalEscalation` adds `level`
+  (one-based chain level). `ExtensionApprovalLedger.markEscalated(approvalId,
+  escalatedAt, template, policy, level?)` keeps the legacy no-level conflict for a
+  second hand-off, validates an explicit `level` in `[1, 8]`, accepts only
+  `currentLevel + 1` (a level at or below the current one answers `409
+  E_EXTENSION_APPROVAL_STATE` with `context.level`, a skipped level or the same
+  template answers `E_VALIDATION_FAILED`), floors `escalatedAt` at the request, last
+  reminder and previous escalation, keeps the quorum monotonic, adopts the template
+  `ttlMs`, writes `escalatedAt`/`escalatedTemplate`/`escalationCount` and lets expiry
+  run from the latest `escalatedAt`; `markReminded` also floors at the last escalation.
+  `ExtensionApprovalReminderOptions` adds `escalationChain` (validated like the
+  configuration path, requiring every referenced template and `gate.escalate`), the
+  reminder exposes a frozen `escalationChain` getter and `escalateTo` returns the first
+  template; `escalateDueNow()` targets `chain[(record.escalationCount ?? 0) + 1]` when a
+  pending record has at least `maxAttempts * (level + 1)` reminders and one `intervalMs`
+  since its last reminder, escalation or request, sends the new `level` in the gate
+  context and calls `markEscalated` with the target level; failures leave the level
+  untouched for the next pass. `remindDueNow()` grants `maxAttempts` reminders per
+  level using `min(level + 1, chainLength)` stages (one stage without escalation), so
+  an exhausted chain stops reminding once its final level's budget is spent.
+  `ExtensionLifecycleSurface.escalateApproval` resolves the next chain level per call,
+  advances it through `gate.escalate` with `level`, answers `409` with
+  `context.state: 'escalated'` when the chain is exhausted and `502` when no chain or
+  escalation gate is configured. `extension-observation.ts` projects
+  `escalationCount: record.escalationCount ?? 0`; workbench `observability.ts` adds
+  required `escalationCount: number` and `ui/app.mjs` appends ` #N` to
+  ` [escalated <template>]` only when the count exceeds one. `index.ts` exports
+  `MAX_EXTENSION_APPROVAL_ESCALATION_CHAIN`.
+- **Semantics and boundaries.** Escalation levels are one-way and one step at a time:
+  manual and automatic hand-offs share the same chain, an explicit level must equal the
+  stored count plus one, quorum never drops, TTL restarts at each `escalatedAt` and the
+  chain stops after its last template. Each level grants a fresh `maxAttempts` budget
+  counted cumulatively in `reminders`, and auto-escalation additionally waits one
+  interval since the latest reminder, escalation or request. The single-escalation
+  `escalateTo` form is a one-level chain and keeps its existing semantics, including
+  `409 context.state: 'escalated'` on repeat. Decided, failed, expired and
+  already-exhausted records are never escalated; failures consume neither attempts nor
+  a level. No new error codes are introduced; the ledger schema is 6 and Workbench
+  labels stay byte-identical for single-level escalations.
+- **Tests and evidence.** `packages/node/test/extension-approval-escalation-chain.test.ts`
+  adds 5 real tests (chain parsing and validation; ledger level transitions, monotonic
+  quorum, timestamp floors and expiry; schema-5 read and schema-6 round-trip with a
+  malformed-shape matrix; reminder per-level budgets, failure retry and exhausted-chain
+  stop; real HTTP server three-level escalation, allowlist switch, Workbench
+  `escalationCount` projection, schema-6 file and restart). Existing approval suites
+  move to schema 6 and the `level` escalation context, observation fixtures add
+  `escalationCount`, and the Chromium/axe panel asserts first-level and second-level
+  labels. `npm run verify` exits 0 with 1346 tests (1345 pass, one `psql` skip, zero fail), 159/159 files at or above 95% in every dimension (129 at 100%; `extension-approvals.ts` 99.96/99.96/100/99.35, `extension-lifecycle.ts` 99.59/99.59/100/98.85, `extension-observation.ts`, workbench `observability.ts` and `gateway.ts` all 100/100/100/100, `server.ts` 99.57/99.57/100/98.55), lint clean across 369 modules and layout gate 11 packages with zero deviations; `npm run verify:sparql` exits 0 unchanged; cost ¥0.
+
 ## D-N6f corrections (approval role inheritance, conditional routing and automatic escalation)
 
 - **Gap.** Approver groups and templates could express nested members and per-slot

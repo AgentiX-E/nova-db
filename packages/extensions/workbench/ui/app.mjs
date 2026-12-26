@@ -1536,9 +1536,13 @@ function renderExtensions(results) {
         typeof approval.reminders === 'number' && approval.reminders > 0
           ? ` [reminded ${approval.reminders}x]`
           : '';
+      const escalationLevel =
+        typeof approval.escalationCount === 'number' && approval.escalationCount > 1
+          ? ` #${approval.escalationCount}`
+          : '';
       const escalated =
         typeof approval.escalatedTemplate === 'string'
-          ? ` [escalated ${approval.escalatedTemplate}]`
+          ? ` [escalated ${approval.escalatedTemplate}${escalationLevel}]`
           : '';
       label.textContent = `${approval.slotId} ${approval.action} ${approval.version}${quorum}${reminded}${escalated} (${approval.id})`;
       item.append(label);
