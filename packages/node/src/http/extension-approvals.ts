@@ -54,6 +54,10 @@
  * the single hand-off into ordered levels: each level grants the same reminder
  * budget again before advancing to the next template, the record stamps its
  * escalation count, and the chain stops once its last template is active.
+ * `levels` overlays per-level cadence on the chain: each escalation level may
+ * override `intervalMs` and `maxAttempts`, and `escalateAfterMs` gates entry
+ * on the request's age. The reminder timer ticks at the smallest configured
+ * interval so faster levels are not held back by the base cadence.
  *
  * When a ledger file is configured, every mutation is written through an
  * atomically replaced JSON document before memory changes, so a restart keeps
@@ -158,6 +162,9 @@ export const MAX_EXTENSION_APPROVAL_ROUTES = 32;
 /** Longest ordered escalation chain a deployment may configure. */
 export const MAX_EXTENSION_APPROVAL_ESCALATION_CHAIN = 8;
 
+/** Largest minimum request age a level may require before escalation, in milliseconds. */
+export const MAX_EXTENSION_APPROVAL_ESCALATION_AFTER_MS = MAX_EXTENSION_APPROVAL_TTL_MS;
+
 /** Default interval between reminders for one overdue pending approval. */
 export const DEFAULT_EXTENSION_APPROVAL_REMIND_INTERVAL_MS = 300_000;
 
@@ -241,7 +248,9 @@ const APPROVAL_REMINDER_KEYS = new Set([
   'maxAttempts',
   'escalateTo',
   'escalationChain',
+  'levels',
 ]);
+const REMINDER_LEVEL_KEYS = new Set(['intervalMs', 'maxAttempts', 'escalateAfterMs']);
 const APPROVAL_ROLE_KEYS = new Set(['inherits', 'members']);
 const APPROVAL_ROUTE_KEYS = new Set(['when', 'template']);
 const APPROVAL_ROUTE_CONDITION_KEYS = new Set(['slotId', 'action', 'version', 'requestedBy']);
@@ -426,6 +435,19 @@ export interface ExtensionApprovalPolicyContext {
   readonly template?: string;
 }
 
+/**
+ * Per-escalation-level overrides aligned with the escalation chain; an omitted
+ * field inherits the reminder's global value.
+ */
+export interface ExtensionApprovalReminderLevel {
+  /** Minimum age between reminders while this level is active, in milliseconds. */
+  readonly intervalMs?: number;
+  /** Reminder budget granted when this level becomes active. */
+  readonly maxAttempts?: number;
+  /** Minimum age since the request opened before this level may be entered, in milliseconds. */
+  readonly escalateAfterMs?: number;
+}
+
 /** Overdue reminder delivery settings for pending approvals. */
 export interface ExtensionApprovalReminderSettings {
   /** Minimum age since the request or previous reminder before a reminder is due, in milliseconds. */
@@ -440,6 +462,11 @@ export interface ExtensionApprovalReminderSettings {
    * exclusive with `escalateTo`.
    */
   readonly escalationChain?: readonly string[];
+  /**
+   * Per-level overrides for the escalation levels, ordered like the chain and
+   * never longer than it; requires `escalateTo` or `escalationChain`.
+   */
+  readonly levels?: readonly ExtensionApprovalReminderLevel[];
 }
 
 /** Settings for gating lifecycle actions; `actions` defaults to every action. */
@@ -501,6 +528,8 @@ export interface ResolvedExtensionApprovalReminder {
   readonly escalateTo?: string;
   /** Ordered escalation templates, absent when the chain form is not configured. */
   readonly escalationChain?: readonly string[];
+  /** Validated per-level overrides, absent when none were configured. */
+  readonly levels?: readonly ExtensionApprovalReminderLevel[];
 }
 
 /** Approval settings after parsing, with every option materialised. */
@@ -616,6 +645,8 @@ export interface ExtensionApprovalReminderOptions {
   readonly escalateTo?: string;
   /** Ordered templates to escalate through, mutually exclusive with `escalateTo`. */
   readonly escalationChain?: readonly string[];
+  /** Per-level reminder overrides aligned with the escalation chain. */
+  readonly levels?: readonly ExtensionApprovalReminderLevel[];
   /** Resolved templates used to resolve each escalation template's policy per action. */
   readonly templates?: Readonly<Record<string, ResolvedExtensionApprovalTemplate>>;
 }
@@ -1149,6 +1180,90 @@ function parseEscalationChain(
 }
 
 /**
+ * Validate per-level reminder overrides against an escalation chain length.
+ *
+ * Entries are positional: index `i` configures escalation level `i + 1`, the
+ * level whose template is `chain[i]`. Each entry must set at least one of
+ * `intervalMs`, `maxAttempts` or `escalateAfterMs`; omitted fields inherit the
+ * global reminder cadence.
+ */
+function parseReminderLevels(
+  raw: unknown,
+  chainLength: number,
+  path: string,
+): readonly ExtensionApprovalReminderLevel[] {
+  if (!Array.isArray(raw)) {
+    throw new ConfigError(path, 'must be an array of reminder levels');
+  }
+  if (raw.length === 0) {
+    throw new ConfigError(path, 'must define at least one level');
+  }
+  if (raw.length > chainLength) {
+    throw new ConfigError(
+      path,
+      `must not define more than ${chainLength} escalation levels`,
+    );
+  }
+  const levels: ExtensionApprovalReminderLevel[] = [];
+  for (let index = 0; index < raw.length; index += 1) {
+    const entry: unknown = raw[index];
+    const entryPath = `${path}[${index}]`;
+    if (!isPlainObject(entry)) {
+      throw new ConfigError(entryPath, 'must be an object');
+    }
+    for (const key of Object.keys(entry)) {
+      if (!REMINDER_LEVEL_KEYS.has(key)) {
+        throw new ConfigError(`${entryPath}.${key}`, 'is not a supported field');
+      }
+    }
+    const rawInterval = entry['intervalMs'];
+    const intervalMs =
+      rawInterval === undefined
+        ? undefined
+        : parseBoundedInteger(
+            rawInterval,
+            `${entryPath}.intervalMs`,
+            MIN_EXTENSION_APPROVAL_REMIND_INTERVAL_MS,
+            MAX_EXTENSION_APPROVAL_REMIND_INTERVAL_MS,
+          );
+    const rawAttempts = entry['maxAttempts'];
+    const maxAttempts =
+      rawAttempts === undefined
+        ? undefined
+        : parseBoundedInteger(
+            rawAttempts,
+            `${entryPath}.maxAttempts`,
+            MIN_EXTENSION_APPROVAL_REMIND_ATTEMPTS,
+            MAX_EXTENSION_APPROVAL_REMIND_ATTEMPTS,
+          );
+    const rawAfter = entry['escalateAfterMs'];
+    const escalateAfterMs =
+      rawAfter === undefined
+        ? undefined
+        : parseBoundedInteger(
+            rawAfter,
+            `${entryPath}.escalateAfterMs`,
+            0,
+            MAX_EXTENSION_APPROVAL_ESCALATION_AFTER_MS,
+          );
+    if (intervalMs === undefined && maxAttempts === undefined && escalateAfterMs === undefined) {
+      throw new ConfigError(
+        entryPath,
+        'must configure at least one of intervalMs, maxAttempts or escalateAfterMs',
+      );
+    }
+    levels.push(
+      Object.freeze({
+        ...(intervalMs === undefined ? {} : { intervalMs }),
+        ...(maxAttempts === undefined ? {} : { maxAttempts }),
+        ...(escalateAfterMs === undefined ? {} : { escalateAfterMs }),
+      }),
+    );
+  }
+  return Object.freeze(levels);
+}
+
+/**
  * Resolve the ordered escalation chain of a reminder policy.
  *
  * `escalationChain` is returned as configured; a single `escalateTo` template
@@ -1228,11 +1343,28 @@ function parseApprovalReminderSettings(
       'extensionLifecycle.approvals.reminder.escalationChain',
     );
   }
+  const rawLevels = raw['levels'];
+  let levels: readonly ExtensionApprovalReminderLevel[] | undefined;
+  if (rawLevels !== undefined) {
+    const chainLength = escalationChain?.length ?? (escalateTo === undefined ? 0 : 1);
+    if (chainLength === 0) {
+      throw new ConfigError(
+        'extensionLifecycle.approvals.reminder.levels',
+        'requires escalateTo or escalationChain',
+      );
+    }
+    levels = parseReminderLevels(
+      rawLevels,
+      chainLength,
+      'extensionLifecycle.approvals.reminder.levels',
+    );
+  }
   return Object.freeze({
     intervalMs,
     maxAttempts,
     ...(escalateTo === undefined ? {} : { escalateTo }),
     ...(escalationChain === undefined ? {} : { escalationChain }),
+    ...(levels === undefined ? {} : { levels }),
   });
 }
 
@@ -2949,28 +3081,33 @@ const REMINDER_OPTION_KEYS: ReadonlySet<string> = new Set([
   'maxAttempts',
   'escalateTo',
   'escalationChain',
+  'levels',
   'templates',
 ]);
 
 /**
  * Periodic reminder for overdue pending approvals.
  *
- * Each interval the reminder scans the ledger for pending records whose last
- * reminder (or request) is at least `intervalMs` old and that have received
- * fewer than `maxAttempts` reminders, then hands them to the gate's `remind`
- * port. Successful deliveries advance the record's counter atomically, so a
- * restart or a shared ledger continues from the recorded attempt count. A
- * failed delivery is left uncounted and retried on the next interval; a
- * record decided while the reminder was in flight is skipped, never revived.
+ * Each tick the reminder scans the ledger for pending records whose last
+ * reminder (or request, or escalation) is at least the active level's
+ * `intervalMs` old and that have received fewer reminders than the active
+ * level's cumulative budget, then hands them to the gate's `remind` port.
+ * Successful deliveries advance the record's counter atomically, so a restart
+ * or a shared ledger continues from the recorded attempt count. A failed
+ * delivery is left uncounted and retried on the next tick; a record decided
+ * while the reminder was in flight is skipped, never revived.
  *
  * With `escalateTo` or `escalationChain` and matching entries in `templates`,
  * the reminder also escalates pending records whose current level's reminder
- * budget is exhausted and whose last reminder, escalation or request is at
- * least one interval old: the gate's `escalate` port is called and, on success,
- * the record moves to the next escalation template's policy with a fresh TTL
- * window and an advanced level. Each chain level grants the reminder budget
- * again; failures leave the record at its current level so the next pass
- * retries them.
+ * budget is exhausted, whose last reminder, escalation or request is at least
+ * the active level's `intervalMs` old, and whose age since the request meets
+ * the target level's `escalateAfterMs` gate: the gate's `escalate` port is
+ * called and, on success, the record moves to the next escalation template's
+ * policy with a fresh TTL window and an advanced level. Every level, including
+ * the final template, grants its own `maxAttempts` budget (overridable per
+ * level through `levels`); failures leave the record at its current level so
+ * the next pass retries them. The timer ticks at the smallest configured
+ * interval so faster levels are not held back by a slower base cadence.
  */
 export class ExtensionApprovalReminder {
   readonly #ledger: ExtensionApprovalLedger;
@@ -2978,8 +3115,10 @@ export class ExtensionApprovalReminder {
   readonly #escalate: NonNullable<ExtensionLifecycleGate['escalate']> | null;
   readonly #escalationChain: readonly string[];
   readonly #templates: Readonly<Record<string, ResolvedExtensionApprovalTemplate>>;
+  readonly #levels: readonly ExtensionApprovalReminderLevel[];
   readonly #intervalMs: number;
   readonly #maxAttempts: number;
+  readonly #tickMs: number;
   #timer: ReturnType<typeof setInterval> | null = null;
   #reminding = false;
 
@@ -3134,6 +3273,23 @@ export class ExtensionApprovalReminder {
       maxAttempts = attemptsValue;
     }
     this.#maxAttempts = maxAttempts;
+    const levelsValue = options['levels'];
+    let resolvedLevels: readonly ExtensionApprovalReminderLevel[] = Object.freeze([]);
+    if (levelsValue !== undefined) {
+      if (chain.length === 0) {
+        throw new ConfigError(
+          'extensionApprovalReminder.levels',
+          'requires escalateTo or escalationChain',
+        );
+      }
+      resolvedLevels = parseReminderLevels(levelsValue, chain.length, 'extensionApprovalReminder.levels');
+    }
+    this.#levels = resolvedLevels;
+    let tickMs = intervalMs;
+    for (const level of resolvedLevels) {
+      if (level.intervalMs !== undefined && level.intervalMs < tickMs) tickMs = level.intervalMs;
+    }
+    this.#tickMs = tickMs;
   }
 
   /** Whether an interval timer is currently armed. */
@@ -3161,6 +3317,36 @@ export class ExtensionApprovalReminder {
     return this.#escalationChain;
   }
 
+  /** Per-level overrides aligned with the escalation chain; empty when none were configured. */
+  get levels(): readonly ExtensionApprovalReminderLevel[] {
+    return this.#levels;
+  }
+
+  /** Reminder interval active at a zero-based escalation level. */
+  #intervalAt(level: number): number {
+    return this.#levels[level - 1]?.intervalMs ?? this.#intervalMs;
+  }
+
+  /** Reminder budget granted by a zero-based escalation level. */
+  #attemptsAt(level: number): number {
+    return this.#levels[level - 1]?.maxAttempts ?? this.#maxAttempts;
+  }
+
+  /** Cumulative reminder budget through a zero-based escalation level. */
+  #budgetThrough(level: number): number {
+    const capped = Math.min(level, this.#escalationChain.length);
+    let total = this.#maxAttempts;
+    for (let stage = 1; stage <= capped; stage += 1) {
+      total += this.#attemptsAt(stage);
+    }
+    return total;
+  }
+
+  /** Minimum request age a one-based escalation level requires before entry. */
+  #escalateAfterAt(level: number): number {
+    return this.#levels[level - 1]?.escalateAfterMs ?? 0;
+  }
+
   /** Arm the interval timer; calling `start()` twice keeps one timer. */
   start(): void {
     if (this.#timer !== null) return;
@@ -3175,7 +3361,7 @@ export class ExtensionApprovalReminder {
         .finally(() => {
           this.#reminding = false;
         });
-    }, this.#intervalMs);
+    }, this.#tickMs);
     this.#timer.unref();
   }
 
@@ -3192,19 +3378,16 @@ export class ExtensionApprovalReminder {
    */
   async remindDueNow(): Promise<number> {
     const now = Date.now();
-    const chainLength = this.#escalationChain.length;
     const due = this.#ledger.list().filter((record) => {
       if (record.state !== 'pending') return false;
       const level = record.escalationCount ?? 0;
-      const stages = chainLength === 0 ? 1 : Math.min(level + 1, chainLength);
-      const attempts = record.reminders ?? 0;
-      if (attempts >= this.#maxAttempts * stages) return false;
+      if ((record.reminders ?? 0) >= this.#budgetThrough(level)) return false;
       const last = Math.max(
         record.requestedAt,
         record.lastRemindedAt ?? 0,
         record.escalatedAt ?? 0,
       );
-      return now - last >= this.#intervalMs;
+      return now - last >= this.#intervalAt(level);
     });
     let delivered = 0;
     for (const record of due) {
@@ -3219,10 +3402,12 @@ export class ExtensionApprovalReminder {
   }
 
   /**
-   * Escalate every pending record whose reminder budget is exhausted and
-   * whose last reminder is at least `intervalMs` old; answer how many records
-   * were escalated. Records already escalated, decided or expired are skipped,
-   * and per-record failures are left for the next pass without rejecting.
+   * Escalate every pending record whose current level's reminder budget is
+   * exhausted, whose last reminder, escalation or request is at least the
+   * level's interval old, and whose request age satisfies the target level's
+   * `escalateAfterMs` gate; answer how many records were escalated. Records at
+   * the final level, decided or expired are skipped, and per-record failures
+   * are left for the next pass without rejecting.
    */
   async escalateDueNow(): Promise<number> {
     if (this.#escalate === null) return 0;
@@ -3234,13 +3419,14 @@ export class ExtensionApprovalReminder {
       if (record.state !== 'pending') return false;
       const level = record.escalationCount ?? 0;
       if (level >= chainLength) return false;
-      if ((record.reminders ?? 0) < this.#maxAttempts * (level + 1)) return false;
+      if ((record.reminders ?? 0) < this.#budgetThrough(level)) return false;
+      if (now - record.requestedAt < this.#escalateAfterAt(level + 1)) return false;
       const last = Math.max(
         record.requestedAt,
         record.lastRemindedAt ?? 0,
         record.escalatedAt ?? 0,
       );
-      return now - last >= this.#intervalMs;
+      return now - last >= this.#intervalAt(level);
     });
     let escalated = 0;
     for (const record of due) {

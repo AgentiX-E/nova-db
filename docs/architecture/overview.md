@@ -1930,6 +1930,33 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Per-level approval reminder cadence and conditional escalation (D-N6h) give every
+escalation level its own pace. `extension-approvals.ts` adds
+`MAX_EXTENSION_APPROVAL_ESCALATION_AFTER_MS` (`MAX_EXTENSION_APPROVAL_TTL_MS`) and
+`ExtensionApprovalReminderLevel` (`intervalMs?`, `maxAttempts?`, `escalateAfterMs?`).
+`reminder.levels` holds 1 to chain-length positional overrides for the escalation
+levels, requires `escalateTo` or `escalationChain`, rejects non-arrays, empty or
+oversize lists, non-object entries, unknown keys, entries without a field and
+out-of-range integers with indexed `ConfigError` paths, and resolves to frozen
+entries. The reminder options share that parser under `extensionApprovalReminder.levels`
+and expose a frozen `levels` getter. Budgets are summed per active level: level 0 uses
+the globals, escalation level `i` uses `levels[i - 1]` or inherits, and the stage cap
+`min(level, chainLength) + 1` replaces the previous `min(level + 1, chainLength)` so the
+final chain template receives its own `maxAttempts` reminders (a one-level `escalateTo`
+chain now reminds after its hand-off too). Reminders and escalations use the active
+level's `intervalMs`, and automatic escalation into a target level additionally waits
+until the request is at least that level's `escalateAfterMs` old, without spending
+reminders. The timer ticks at the smallest configured interval and
+`extension-lifecycle.ts` forwards parsed levels; `index.ts` exports the constant and
+type. Tests: `extension-approval-reminder-levels.test.ts` adds 5 real tests and the
+escalation suites adjust to final-level budgets; `npm run verify` exits 0 with 1351
+tests (1350 pass, one `psql` skip, zero fail), 159/159 files at or above 95% in every
+dimension (129 at 100%; `extension-approvals.ts` 99.97/99.97/100/99.38,
+`extension-lifecycle.ts` 99.59/99.59/100/98.85, `extension-observation.ts`, workbench
+`observability.ts` and `gateway.ts` all 100/100/100/100, `server.ts`
+99.57/99.57/100/98.55), lint clean across 370 modules and layout gate 11 packages with
+zero deviations.
+
 Multi-level approval escalation chains (D-N6g) add ordered hand-off tiers to the same
 gate. `extension-approvals.ts` bumps `EXTENSION_APPROVAL_STORE_SCHEMA` to 6
 (`LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V5` 5, schemas 1 through 5 still readable)

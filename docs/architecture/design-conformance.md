@@ -6626,6 +6626,66 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6h corrections (per-level reminder cadence and conditional escalation)
+
+- **Gap.** Every escalation level of a chain shared one reminder `intervalMs` and
+  `maxAttempts`: escalating to a director could not shorten or slow the cadence, there
+  was no minimum pending age before a hand-off, and the final template entered by the
+  last escalation received no reminder budget at all because `remindDueNow()` capped
+  stages at `min(level + 1, chainLength)` (so a one-level `escalateTo` chain never
+  reminded after its single hand-off), contradicting the documented guarantee that each
+  level grants `maxAttempts` reminders again.
+- **Implementation.** `packages/node/src/http/extension-approvals.ts` adds
+  `MAX_EXTENSION_APPROVAL_ESCALATION_AFTER_MS` (aliased to
+  `MAX_EXTENSION_APPROVAL_TTL_MS`, 604800000), `ExtensionApprovalReminderLevel`
+  (`intervalMs?`, `maxAttempts?`, `escalateAfterMs?`), the `levels` key on reminder
+  settings and options (`REMINDER_LEVEL_KEYS` closed to the three fields) and
+  `parseReminderLevels(raw, chainLength, path)`. The parser requires an array of 1 to
+  `chainLength` plain-object entries, rejects unknown keys, entries without a configured
+  field and out-of-range integers (`intervalMs` `[100, 86400000]`, `maxAttempts`
+  `[1, 10]`, `escalateAfterMs` `[0, 604800000]`) with indexed paths, and returns frozen
+  entries carrying only the configured fields. `reminder.levels` requires `escalateTo`
+  or `escalationChain` (`ConfigError` `'requires escalateTo or escalationChain'`);
+  `ResolvedExtensionApprovalReminder` and `ExtensionApprovalReminderOptions` carry the
+  optional array and `ExtensionApprovalReminder.levels` returns the frozen array (empty
+  when unconfigured). The reminder resolves `intervalMs`/`maxAttempts` per level (level
+  0 global, level `i` from `levels[i - 1]` with global fallback), computes cumulative
+  budgets through the active level (`min(level, chainLength)` stages summed from each
+  stage's attempts), and reads `escalateAfterMs` from the target level measured against
+  `requestedAt`; `remindDueNow()` and `escalateDueNow()` use those readers, the final
+  level receives its own budget, and the interval timer ticks at the smallest of the
+  global and configured level intervals. `extension-lifecycle.ts` forwards parsed
+  `levels` when constructing the reminder; `index.ts` exports the constant and type.
+- **Semantics and boundaries.** `levels` is positional, at most as long as the chain,
+  and requires an escalation target; the single `escalateTo` form accepts one entry.
+  Omitted fields inherit the global `intervalMs`/`maxAttempts`; `escalateAfterMs`
+  defaults to zero. Automatic escalation from level L still requires the cumulative
+  budget through L to be exhausted and one active-level interval since the latest
+  reminder, escalation or request, and additionally requires the request age to reach
+  the target level's gate; a record waiting on the gate is neither reminded (its budget
+  is spent) nor escalated until the gate passes. Manual escalation keeps bypassing both
+  cadence and gate. Because budgets are derived from persisted `reminders` and
+  `escalationCount`, no ledger schema change is needed (still schema 6) and editing
+  `levels` keeps working against existing ledgers. No new error codes are introduced.
+- **Tests and evidence.** `packages/node/test/extension-approval-reminder-levels.test.ts`
+  adds 5 real tests: configuration and option parsing matrices with indexed paths and
+  frozen getters; per-level cadence and budgets including the final level's own two
+  reminders; `escalateAfterMs` gating on the first and on a later level; a real interval
+  timer ticking at the smallest configured interval plus lifecycle forwarding of parsed
+  levels. `extension-approval-escalation-chain.test.ts` and
+  `extension-approval-escalation.test.ts` adjust their final-level budget assertions.
+  `npm run verify` exits 0 with 1351 tests (1350 pass, one `psql` skip, zero fail),
+  159/159 files at or above 95% in every dimension (129 at 100%;
+  `extension-approvals.ts` 99.97/99.97/100/99.38, `extension-lifecycle.ts`
+  99.59/99.59/100/98.85, `extension-observation.ts`, workbench `observability.ts` and
+  `gateway.ts` all 100/100/100/100, `server.ts` 99.57/99.57/100/98.55), lint clean
+  across 370 modules and layout gate 11 packages with zero deviations;
+  `npm run verify:sparql` readback is unchanged.
+- **Honest remaining.** Per-level TTL/quorum overrides beyond template policies, external
+  approval-platform SLA policies and deadline metrics, distributed ledger consensus,
+  a SuperAdmin control plane, the remaining D-O3 experiment packages, Workbench/AI
+  endpoint ablations, RIF and the npm release remain open.
+
 ## D-N6g corrections (multi-level approval escalation chains)
 
 - **Gap.** A pending approval could escalate only once to a single `escalateTo`

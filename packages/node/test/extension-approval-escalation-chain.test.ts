@@ -650,12 +650,17 @@ test('reminder chains escalate level by level, grant budget per level and valida
   assert.equal(loadDirector?.requiredApprovals, 3);
   assert.equal(loadDirector?.ttlMs, 12_000);
 
-  // The exhausted chain neither escalates nor reminds again.
+  // The final level receives its own budget; once spent the chain goes quiet.
+  await sleep(140);
+  assert.equal(await reminder.remindDueNow(), 3);
+  for (const id of ['chain-install', 'chain-load', 'chain-manual']) {
+    assert.equal(ledger.get(id)?.reminders, 4);
+  }
   await sleep(140);
   assert.equal(await reminder.escalateDueNow(), 0);
   assert.equal(await reminder.remindDueNow(), 0);
   assert.equal(calls.length, 8);
-  assert.equal(ledger.get('chain-install')?.reminders, 3);
+  assert.equal(ledger.get('chain-install')?.reminders, 4);
 });
 
 interface HttpResult {

@@ -2707,6 +2707,36 @@ the next mutation; schema 1, 2 and 3 documents still load (records without remin
 project `reminders: 0` and `lastRemindedAt: null`). `ExtensionLifecycleSurface.remindApproval(approvalId)`
 performs the manual resend in-process and returns the updated record.
 
+Per-level approval reminder cadence and conditional escalation (D-N6h) let each
+escalation level pace itself and gate the next hand-off on the request's age.
+`reminder.levels` is an optional positional array of 1 to chain-length
+`{intervalMs?, maxAttempts?, escalateAfterMs?}` entries aligned with
+`escalationChain` (or the single `escalateTo` template): configuring it without an
+escalation chain answers `ConfigError` at
+`extensionLifecycle.approvals.reminder.levels` (`requires escalateTo or
+escalationChain`), while non-arrays, empty or oversize lists, non-object entries,
+unknown keys, entries with no configured field, `intervalMs` outside
+`[100, 86400000]`, `maxAttempts` outside `[1, 10]` and `escalateAfterMs` outside
+`[0, 604800000]` answer `ConfigError` with indexed paths (for example
+`extensionLifecycle.approvals.reminder.levels[0].maxAttempts`). Entries are frozen
+and only carry the fields they set. `ExtensionApprovalReminderOptions` accepts
+`levels` through the same parser (`extensionApprovalReminder.levels` paths) and
+exposes a frozen `levels` getter that is empty when nothing was configured. Level 0
+keeps the global `intervalMs` and `maxAttempts`; escalation level `i` (one-based,
+template `chain[i - 1]`) adopts `levels[i - 1]` and inherits any omitted field from
+the globals. Reminder budgets are cumulative across the active stages: the base grants
+`maxAttempts`, each entered level grants its own attempts again — including the final
+template, which now receives its own budget (the stage cap is `min(level, chainLength)
++ 1`, so a one-level `escalateTo` chain reminds after its hand-off again) — and both
+reminders and automatic escalation use the active level's `intervalMs` measured from
+the latest reminder, escalation or request. `escalateAfterMs` on the target level
+delays automatic escalation until `now - requestedAt` reaches that bound; it never
+grants or consumes reminders, and manual `escalateApproval` /
+`POST /control/extensions/lifecycle/approvals/{approvalId}/escalate` still bypass the
+cadence and the age gate. The reminder timer ticks at the smallest of the global and
+configured level intervals so faster levels are not held back by a slower base
+cadence. The ledger schema stays 6.
+
 Multi-level approval escalation chains (D-N6g) let one escalation budget hand a
 request through several templates. `reminder.escalationChain` is an ordered
 duplicate-free array of 1 to 8 defined template names, mutually exclusive with

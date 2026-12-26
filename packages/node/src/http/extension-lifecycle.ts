@@ -782,6 +782,9 @@ export class ExtensionLifecycleSurface {
                   escalationChain: parsed.approvals.reminder.escalationChain,
                   templates: parsed.approvals.templates,
                 }),
+            ...(parsed.approvals.reminder.levels === undefined
+              ? {}
+              : { levels: parsed.approvals.reminder.levels }),
           });
     this.#approvalReminder?.start();
     const downloader =

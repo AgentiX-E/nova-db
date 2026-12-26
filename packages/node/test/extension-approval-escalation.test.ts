@@ -435,9 +435,10 @@ test('approval reminders escalate exhausted requests, retry failures and validat
   assert.equal(await reminder.escalateDueNow(), 0);
   assert.equal(calls.length, 3);
 
-  // A delivered reminder counts toward the budget but escalation waits one interval.
-  assert.equal(await reminder.remindDueNow(), 1);
+  // A delivered reminder counts toward the budget; escalated records regain their budget.
+  assert.equal(await reminder.remindDueNow(), 2);
   assert.equal(ledger.get('no-reminder')?.reminders, 1);
+  assert.equal(ledger.get('already')?.reminders, 2);
   assert.equal(await reminder.escalateDueNow(), 0);
   await sleep(140);
   assert.equal(await reminder.escalateDueNow(), 2);
