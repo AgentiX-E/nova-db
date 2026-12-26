@@ -1,0 +1,1334 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
+import { ConfigError, NovaError } from '../src/errors.ts';
+import {
+  DEFAULT_EXTENSION_APPROVAL_TIMEOUT_MS,
+  EXTENSION_LIFECYCLE_ACTIONS,
+  ExtensionApprovalLedger,
+  MAX_EXTENSION_APPROVAL_RECORDS,
+  MAX_EXTENSION_APPROVAL_TIMEOUT_MS,
+  createWebhookExtensionGate,
+  parseExtensionApprovalDecisionBody,
+  parseExtensionApprovalSettings,
+  parseExtensionGateDecision,
+  type ExtensionGateDecision,
+  type ExtensionLifecycleApprovalRequest,
+  type ExtensionLifecycleGate,
+  type WebhookExtensionGateOptions,
+} from '../src/http/extension-approvals.ts';
+import { ExtensionLifecycleSurface } from '../src/http/extension-lifecycle.ts';
+import { parseUserConfig } from '../src/config.ts';
+import {
+  createNovaServer,
+  type NovaServer,
+  type NovaServerOptions,
+} from '../src/http/server.ts';
+
+interface HttpResult {
+  status: number;
+  json: Record<string, unknown> | null;
+  text: string;
+}
+
+interface TestServer {
+  base: string;
+  server: NovaServer;
+  dir: string;
+  close(): Promise<void>;
+}
+
+interface ApprovalRecord {
+  readonly id: string;
+  readonly slotId: string;
+  readonly action: string;
+  readonly version: string;
+  readonly nodeId: string;
+  readonly details: Readonly<Record<string, unknown>>;
+  readonly state: string;
+  readonly requestedAt: number;
+  readonly requestReason?: string;
+  readonly decidedAt?: number;
+  readonly decidedBy?: string;
+  readonly reason?: string;
+  readonly executedAt?: number;
+  readonly failureCode?: string;
+}
+
+interface SnapshotRecord {
+  readonly slotId: string;
+  readonly state: string;
+  readonly activeVersion?: string;
+  readonly standbyVersion?: string;
+  readonly installedVersions: readonly string[];
+}
+
+interface RolloutResultRecord {
+  readonly slotId: string;
+  readonly version: string;
+  readonly promoted: boolean;
+  readonly verdict: { readonly phase: string };
+  readonly snapshot: SnapshotRecord;
+}
+
+interface Registry {
+  readonly url: string;
+  readonly requests: readonly string[];
+  publish(packageName: string, version: string, files: Readonly<Record<string, string>>): void;
+  close(): Promise<void>;
+}
+
+function tarHeader(name: string, size: number): Buffer {
+  const header = Buffer.alloc(512);
+  header.write(name, 0, Math.min(Buffer.byteLength(name), 100), 'utf8');
+  header.write('0000644\0', 100, 8, 'ascii');
+  header.write('0000000\0', 108, 8, 'ascii');
+  header.write('0000000\0', 116, 8, 'ascii');
+  header.write(`${size.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii');
+  header.write('00000000000\0', 136, 12, 'ascii');
+  header.write('        ', 148, 8, 'ascii');
+  header.write('0', 156, 1, 'ascii');
+  header.write('ustar\0', 257, 6, 'ascii');
+  header.write('00', 263, 2, 'ascii');
+  let sum = 0;
+  for (const byte of header) sum += byte;
+  header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii');
+  return header;
+}
+
+function makeTarball(files: Readonly<Record<string, string>>): Buffer {
+  const chunks: Buffer[] = [];
+  for (const [name, text] of Object.entries(files)) {
+    const data = Buffer.from(text, 'utf8');
+    chunks.push(tarHeader(`package/${name}`, data.length));
+    chunks.push(data);
+    const pad = (512 - (data.length % 512)) % 512;
+    if (pad > 0) chunks.push(Buffer.alloc(pad));
+  }
+  chunks.push(Buffer.alloc(1024));
+  return gzipSync(Buffer.concat(chunks));
+}
+
+function extensionSource(version: string): string {
+  return `const VERSION = ${JSON.stringify(version)};
+export function beforeLoad(context, scope) {
+  scope.resources.register({ name: 'standby-before-' + VERSION, kind: 'handle', release() {} });
+}
+export function load(context, scope) {
+  return { loaded: scope.version };
+}
+export function beforeStart(context, scope) {
+  scope.resources.register({ name: 'serving-before-' + VERSION, kind: 'pool', release() {} });
+}
+export function activate(context) {
+  return { slot: 'approved', version: VERSION };
+}
+export function beforeStop(context, scope, activation) {}
+export function deactivate(context, activation) {}
+export function afterStop(context, scope) {}
+export function beforeUnload(context, scope) {}
+export function unload(context, scope) {}
+export function afterUnload(context, scope) {}
+`;
+}
+
+async function startRegistry(): Promise<Registry> {
+  const packages = new Map<string, Map<string, { readonly tarball: Buffer; readonly integrity: string }>>();
+  const tarballs = new Map<string, Buffer>();
+  const requests: string[] = [];
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    requests.push(url.pathname);
+    if (url.pathname.startsWith('/tarballs/')) {
+      const key = decodeURIComponent(url.pathname.slice('/tarballs/'.length));
+      const bytes = tarballs.get(key);
+      if (bytes === undefined) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(bytes);
+      return;
+    }
+    const name = decodeURIComponent(url.pathname.slice(1));
+    const versions = packages.get(name);
+    if (versions === undefined) {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end('{"error":"not_found"}');
+      return;
+    }
+    const origin = `http://${req.headers.host ?? ''}`;
+    const document = {
+      name,
+      versions: Object.fromEntries(
+        [...versions.entries()].map(([version, info]) => [
+          version,
+          {
+            name,
+            version,
+            dist: {
+              tarball: `${origin}/tarballs/${encodeURIComponent(`${name}@${version}`)}`,
+              integrity: info.integrity,
+            },
+          },
+        ]),
+      ),
+    };
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(document));
+  });
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      resolve();
+    });
+  });
+  const address = server.address();
+  assert.ok(typeof address === 'object' && address !== null);
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    requests,
+    publish(packageName: string, version: string, files: Readonly<Record<string, string>>): void {
+      const manifest = JSON.stringify({
+        name: packageName,
+        version,
+        module: 'index.js',
+        type: 'module',
+      });
+      const tarball = makeTarball({ 'package.json': manifest, ...files });
+      const integrity = `sha512-${createHash('sha512').update(tarball).digest('base64')}`;
+      let versions = packages.get(packageName);
+      if (versions === undefined) {
+        versions = new Map();
+        packages.set(packageName, versions);
+      }
+      versions.set(version, { tarball, integrity });
+      tarballs.set(`${packageName}@${version}`, tarball);
+    },
+    async close(): Promise<void> {
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+        server.closeAllConnections();
+      });
+    },
+  };
+}
+
+function serverConfig(dir: string): ReturnType<typeof parseUserConfig> {
+  return parseUserConfig({
+    dataDir: dir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+  });
+}
+
+async function startServer(
+  options: { readonly lifecycle?: NovaServerOptions['extensionLifecycle'] } = {},
+): Promise<TestServer> {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extapproval-'));
+  const serverOptions: NovaServerOptions =
+    options.lifecycle === undefined ? {} : { extensionLifecycle: options.lifecycle };
+  const server = createNovaServer(serverConfig(dir), serverOptions);
+  const { host, port } = await server.listen();
+  return {
+    base: `http://${host}:${port}`,
+    server,
+    dir,
+    async close(): Promise<void> {
+      await server.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function call(base: string, method: string, path: string, body?: unknown): Promise<HttpResult> {
+  const init: RequestInit = { method, headers: {} };
+  if (body !== undefined) {
+    (init.headers as Record<string, string>)['content-type'] = 'application/json';
+    init.body = JSON.stringify(body);
+  }
+  const response = await fetch(`${base}${path}`, init);
+  const text = await response.text();
+  let json: Record<string, unknown> | null = null;
+  if (text.length > 0) json = JSON.parse(text) as Record<string, unknown>;
+  return { status: response.status, json, text };
+}
+
+function resultsOf(result: HttpResult, status = 200): Record<string, unknown> {
+  assert.equal(result.status, status, result.text);
+  const results = result.json?.['results'];
+  assert.ok(typeof results === 'object' && results !== null);
+  return results as Record<string, unknown>;
+}
+
+function approvalOf(result: HttpResult, status = 202): ApprovalRecord {
+  const approval = resultsOf(result, status)['approval'];
+  assert.ok(typeof approval === 'object' && approval !== null);
+  return approval as ApprovalRecord;
+}
+
+function snapshotOf(result: HttpResult): SnapshotRecord {
+  const snapshot = resultsOf(result)['snapshot'];
+  assert.ok(typeof snapshot === 'object' && snapshot !== null);
+  return snapshot as SnapshotRecord;
+}
+
+function rolloutOf(result: HttpResult): RolloutResultRecord {
+  const rollout = resultsOf(result)['rollout'];
+  assert.ok(typeof rollout === 'object' && rollout !== null);
+  return rollout as RolloutResultRecord;
+}
+
+function assertProblem(result: HttpResult, status: number, code: string): Record<string, unknown> {
+  assert.equal(result.status, status, result.text);
+  const body = result.json;
+  assert.ok(body !== null);
+  assert.equal(body['code'], code);
+  assert.equal(body['status'], status);
+  return body;
+}
+
+function contextOf(problem: Record<string, unknown>): Record<string, unknown> {
+  const context = problem['context'];
+  assert.ok(typeof context === 'object' && context !== null);
+  return context as Record<string, unknown>;
+}
+
+function assertConfigError(run: () => unknown, path: string): void {
+  assert.throws(run, (error: unknown) => error instanceof ConfigError && error.path === path);
+}
+
+function assertValidationError(run: () => unknown, message?: string): void {
+  assert.throws(run, (error: unknown) => {
+    if (!(error instanceof NovaError) || error.code !== 'E_VALIDATION_FAILED') return false;
+    return message === undefined || (error.detail ?? '').includes(message);
+  });
+}
+
+const sampleGate: ExtensionLifecycleGate = {
+  authorize(): ExtensionGateDecision {
+    return { decision: 'allow' };
+  },
+};
+
+function sampleRequest(
+  overrides: Partial<ExtensionLifecycleApprovalRequest> = {},
+): ExtensionLifecycleApprovalRequest {
+  return {
+    id: 'approval-1',
+    slotId: 'ai',
+    action: 'install',
+    version: '1.0.0',
+    nodeId: 'node-a',
+    requestedAt: 123,
+    details: { version: '1.0.0' },
+    ...overrides,
+  };
+}
+
+test('approval settings parser enforces closed shape and materialises default actions', () => {
+  assert.equal(DEFAULT_EXTENSION_APPROVAL_TIMEOUT_MS, 10000);
+  assert.equal(MAX_EXTENSION_APPROVAL_TIMEOUT_MS, 60000);
+  assert.equal(MAX_EXTENSION_APPROVAL_RECORDS, 500);
+  assert.deepEqual([...EXTENSION_LIFECYCLE_ACTIONS], [
+    'install',
+    'load',
+    'start',
+    'stop',
+    'unload',
+    'restart',
+    'uninstall',
+    'rollingUpdate',
+  ]);
+
+  const defaults = parseExtensionApprovalSettings({ gate: sampleGate });
+  assert.equal(defaults.gate, sampleGate);
+  assert.deepEqual([...defaults.actions], [...EXTENSION_LIFECYCLE_ACTIONS]);
+  const subset = parseExtensionApprovalSettings({
+    gate: sampleGate,
+    actions: ['install', 'rollingUpdate'],
+  });
+  assert.deepEqual([...subset.actions], ['install', 'rollingUpdate']);
+
+  for (const value of [null, 'gate', 5, []]) {
+    assertConfigError(() => parseExtensionApprovalSettings(value), 'extensionLifecycle.approvals');
+  }
+  assertConfigError(
+    () => parseExtensionApprovalSettings({ gate: sampleGate, extra: true }),
+    'extensionLifecycle.approvals.extra',
+  );
+  for (const gate of [undefined, null, 'gate', 5, {}, { authorize: 'nope' }]) {
+    assertConfigError(
+      () => parseExtensionApprovalSettings({ gate }),
+      'extensionLifecycle.approvals.gate',
+    );
+  }
+  for (const actions of [null, 'install', [], [5], ['install', 'cache'], ['install', 'install']]) {
+    assertConfigError(
+      () => parseExtensionApprovalSettings({ gate: sampleGate, actions }),
+      'extensionLifecycle.approvals.actions',
+    );
+  }
+});
+
+test('approval decision body parser enforces closed fields and length bounds', () => {
+  assert.deepEqual(parseExtensionApprovalDecisionBody(undefined), {});
+  assert.deepEqual(parseExtensionApprovalDecisionBody({}), {});
+  assert.deepEqual(
+    parseExtensionApprovalDecisionBody({ decidedBy: 'alice', reason: 'cab approved' }),
+    { decidedBy: 'alice', reason: 'cab approved' },
+  );
+  for (const body of [null, 'body', 5, []]) {
+    assertValidationError(() => parseExtensionApprovalDecisionBody(body));
+  }
+  assertValidationError(
+    () => parseExtensionApprovalDecisionBody({ extra: true }),
+    'body.extra is not a supported field',
+  );
+  for (const decidedBy of [5, '', 'x'.repeat(129), null]) {
+    assertValidationError(
+      () => parseExtensionApprovalDecisionBody({ decidedBy }),
+      'body.decidedBy',
+    );
+  }
+  for (const reason of [5, '', 'x'.repeat(1025), null]) {
+    assertValidationError(() => parseExtensionApprovalDecisionBody({ reason }), 'body.reason');
+  }
+});
+
+test('gate decision parser accepts only closed decisions and reasons', () => {
+  const allowed = parseExtensionGateDecision({ decision: 'allow' });
+  assert.deepEqual(allowed, { decision: 'allow' });
+  assert.deepEqual(parseExtensionGateDecision({ decision: 'deny', reason: 'policy' }), {
+    decision: 'deny',
+    reason: 'policy',
+  });
+  assert.deepEqual(parseExtensionGateDecision({ decision: 'pending', reason: 'queued' }), {
+    decision: 'pending',
+    reason: 'queued',
+  });
+  for (const value of [null, 'allow', 5, []]) {
+    assert.throws(() => parseExtensionGateDecision(value), /must be a JSON object/);
+  }
+  assert.throws(
+    () => parseExtensionGateDecision({ decision: 'allow', extra: true }),
+    /field extra is not supported/,
+  );
+  for (const decision of [undefined, null, 5, 'maybe']) {
+    assert.throws(
+      () => parseExtensionGateDecision({ decision }),
+      /must be 'allow', 'deny' or 'pending'/,
+    );
+  }
+  for (const reason of [5, '', 'x'.repeat(1025), null]) {
+    assert.throws(
+      () => parseExtensionGateDecision({ decision: 'deny', reason }),
+      /reason must be a non-empty string/,
+    );
+  }
+});
+
+test('webhook gate validates options and honours an injected fetch', async () => {
+  assertConfigError(() => createWebhookExtensionGate(null as unknown as WebhookExtensionGateOptions), 'extensionApprovalGate');
+  assertConfigError(
+    () => createWebhookExtensionGate({ url: 'https://example.test', extra: true } as unknown as WebhookExtensionGateOptions),
+    'extensionApprovalGate.extra',
+  );
+  for (const url of [undefined, 5, '', `https://example.test/${'x'.repeat(2100)}`, 'not a url', 'ftp://example.test']) {
+    assertConfigError(
+      () => createWebhookExtensionGate({ url } as unknown as WebhookExtensionGateOptions),
+      'extensionApprovalGate.url',
+    );
+  }
+  for (const token of [5, '', 'x'.repeat(4097), null]) {
+    assertConfigError(
+      () => createWebhookExtensionGate({ url: 'https://example.test', token } as unknown as WebhookExtensionGateOptions),
+      'extensionApprovalGate.token',
+    );
+  }
+  for (const timeoutMs of [0, 60001, 1.5, '10', null]) {
+    assertConfigError(
+      () => createWebhookExtensionGate({ url: 'https://example.test', timeoutMs } as unknown as WebhookExtensionGateOptions),
+      'extensionApprovalGate.timeoutMs',
+    );
+  }
+  assertConfigError(
+    () => createWebhookExtensionGate({ url: 'https://example.test', fetch: 'nope' } as unknown as WebhookExtensionGateOptions),
+    'extensionApprovalGate.fetch',
+  );
+
+  let seen: {
+    readonly url: string;
+    readonly method: string;
+    readonly headers: Readonly<Record<string, string>>;
+    readonly body: string;
+  } | null = null;
+  const gate = createWebhookExtensionGate({
+    url: 'https://approvals.example.test/check',
+    token: 'tok',
+    timeoutMs: 50,
+    fetch: async (url, init) => {
+      seen = { url, method: init.method, headers: init.headers, body: init.body };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ decision: 'allow', reason: 'ok' }),
+      };
+    },
+  });
+  const request = sampleRequest();
+  const decision = await gate.authorize(request);
+  assert.deepEqual(decision, { decision: 'allow', reason: 'ok' });
+  assert.ok(seen !== null);
+  const captured = seen as {
+    readonly url: string;
+    readonly method: string;
+    readonly headers: Readonly<Record<string, string>>;
+    readonly body: string;
+  };
+  assert.equal(captured.url, 'https://approvals.example.test/check');
+  assert.equal(captured.method, 'POST');
+  assert.equal(captured.headers['content-type'], 'application/json');
+  assert.equal(captured.headers['accept'], 'application/json');
+  assert.equal(captured.headers['authorization'], 'Bearer tok');
+  assert.deepEqual(JSON.parse(captured.body), request);
+});
+
+test('webhook gate posts over real HTTP and fails closed on bad answers', async () => {
+  let mode = 'allow';
+  const requests: {
+    readonly method: string;
+    readonly path: string;
+    readonly authorization: string | undefined;
+    readonly contentType: string | undefined;
+    readonly body: Record<string, unknown>;
+  }[] = [];
+  const webhook = createServer((req: IncomingMessage, res: ServerResponse) => {
+    let raw = '';
+    req.on('data', (chunk: Buffer) => {
+      raw += chunk.toString('utf8');
+    });
+    req.on('end', () => {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      requests.push({
+        method: req.method ?? '',
+        path: req.url ?? '',
+        authorization: req.headers.authorization,
+        contentType: req.headers['content-type'],
+        body: parsed,
+      });
+      if (mode === 'slow') {
+        const timer = setTimeout(() => {
+          if (!res.destroyed && !res.writableEnded) {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end('{"decision":"allow"}');
+          }
+        }, 300);
+        res.on('close', () => clearTimeout(timer));
+        return;
+      }
+      const answers: Record<string, { readonly status: number; readonly body: string }> = {
+        allow: { status: 200, body: '{"decision":"allow","reason":"approved by IAM"}' },
+        pending: { status: 200, body: '{"decision":"pending","reason":"queued for review"}' },
+        deny: { status: 200, body: '{"decision":"deny","reason":"forbidden by policy"}' },
+        status500: { status: 500, body: '{"error":"down"}' },
+        invalidJson: { status: 200, body: 'not-json' },
+        badDecision: { status: 200, body: '{"decision":"maybe"}' },
+      };
+      const answer = answers[mode] ?? answers['allow']!;
+      res.writeHead(answer.status, { 'content-type': 'application/json' });
+      res.end(answer.body);
+    });
+  });
+  await new Promise<void>((resolve) => {
+    webhook.listen(0, '127.0.0.1', () => {
+      resolve();
+    });
+  });
+  const address = webhook.address();
+  assert.ok(typeof address === 'object' && address !== null);
+  const webhookUrl = `http://127.0.0.1:${address.port}/approval`;
+
+  const registry = await startRegistry();
+  registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  const gate = createWebhookExtensionGate({ url: webhookUrl, token: 'top-secret', timeoutMs: 100 });
+  const ts = await startServer({
+    lifecycle: {
+      nodeId: 'node-hook',
+      registries: [{ url: registry.url }],
+      approvals: { gate },
+    },
+  });
+  try {
+    mode = 'allow';
+    const installed = snapshotOf(
+      await call(ts.base, 'POST', '/control/extensions/lifecycle/ai/install', { version: '1.0.0' }),
+    );
+    assert.equal(installed.state, 'installed');
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]?.method, 'POST');
+    assert.equal(requests[0]?.path, '/approval');
+    assert.equal(requests[0]?.authorization, 'Bearer top-secret');
+    assert.equal(requests[0]?.contentType, 'application/json');
+    assert.equal(requests[0]?.body['slotId'], 'ai');
+    assert.equal(requests[0]?.body['action'], 'install');
+    assert.equal(requests[0]?.body['version'], '1.0.0');
+    assert.equal(requests[0]?.body['nodeId'], 'node-hook');
+    assert.deepEqual(requests[0]?.body['details'], { version: '1.0.0' });
+    assert.equal(typeof requests[0]?.body['requestedAt'], 'number');
+    assert.equal(typeof requests[0]?.body['id'], 'string');
+
+    mode = 'pending';
+    const pending = await call(ts.base, 'POST', '/control/extensions/lifecycle/ai/load', {
+      version: '1.0.0',
+    });
+    const approval = approvalOf(pending);
+    assert.equal(approval.state, 'pending');
+    assert.equal(approval.requestReason, 'queued for review');
+    assert.equal(approval.action, 'load');
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1]?.body['action'], 'load');
+    const approved = resultsOf(
+      await call(ts.base, 'POST', `/control/extensions/lifecycle/approvals/${approval.id}/approve`),
+    );
+    assert.equal((approved['approval'] as ApprovalRecord).state, 'approved');
+    assert.equal((approved['snapshot'] as SnapshotRecord).state, 'loaded');
+
+    mode = 'deny';
+    const denied = await call(ts.base, 'POST', '/control/extensions/lifecycle/ai/stop', {
+      version: '1.0.0',
+    });
+    const deniedBody = assertProblem(denied, 403, 'E_EXTENSION_APPROVAL_DENIED');
+    assert.equal(contextOf(deniedBody)['reason'], 'forbidden by policy');
+
+    for (const failing of ['status500', 'invalidJson', 'badDecision', 'slow']) {
+      mode = failing;
+      const failed = await call(ts.base, 'POST', '/control/extensions/lifecycle/ai/start', {
+        version: '1.0.0',
+      });
+      const body = assertProblem(failed, 502, 'E_EXTENSION_APPROVAL_GATE_FAILED');
+      const context = contextOf(body);
+      assert.equal(context['slotId'], 'ai');
+      assert.equal(context['action'], 'start');
+      assert.equal(context['version'], '1.0.0');
+      assert.equal(typeof context['gateError'], 'string');
+      assert.ok((context['gateError'] as string).length > 0);
+    }
+  } finally {
+    await ts.close();
+    await registry.close();
+    await new Promise<void>((resolve) => {
+      webhook.close(() => {
+        resolve();
+      });
+      webhook.closeAllConnections();
+    });
+  }
+});
+
+test('approval ledger bounds records, evicts decided ones and guards transitions', () => {
+  const ledger = new ExtensionApprovalLedger(2);
+  assert.deepEqual(ledger.list(), []);
+  assert.equal(ledger.get('missing'), null);
+  const first = ledger.open({
+    id: 'a',
+    slotId: 'ai',
+    action: 'install',
+    version: '1.0.0',
+    nodeId: 'node-a',
+    details: { version: '1.0.0' },
+    requestedAt: 10,
+    requestReason: 'queued',
+  });
+  assert.equal(first.state, 'pending');
+  assert.equal(first.requestReason, 'queued');
+  assert.equal(ledger.get('a'), first);
+  const second = ledger.open({
+    id: 'b',
+    slotId: 'ai',
+    action: 'start',
+    version: '1.0.0',
+    nodeId: 'node-a',
+    details: { version: '1.0.0' },
+    requestedAt: 11,
+  });
+  assert.equal(second.requestReason, undefined);
+  assert.throws(
+    () =>
+      ledger.open({
+        id: 'c',
+        slotId: 'ai',
+        action: 'load',
+        version: '1.0.0',
+        nodeId: 'node-a',
+        details: { version: '1.0.0' },
+        requestedAt: 12,
+      }),
+    (error: unknown) =>
+      error instanceof NovaError &&
+      error.code === 'E_EXTENSION_APPROVAL_LIMIT' &&
+      error.status === 429 &&
+      error.context?.['maxRecords'] === 2,
+  );
+
+  const rejected = ledger.decide('a', {
+    state: 'rejected',
+    decidedAt: 20,
+    decidedBy: 'bob',
+    reason: 'not needed',
+  });
+  assert.equal(rejected.state, 'rejected');
+  assert.equal(rejected.requestReason, 'queued');
+  assert.equal(rejected.decidedBy, 'bob');
+  assert.equal(rejected.reason, 'not needed');
+  assert.throws(
+    () => ledger.decide('a', { state: 'approved', decidedAt: 21 }),
+    (error: unknown) =>
+      error instanceof NovaError &&
+      error.code === 'E_EXTENSION_APPROVAL_STATE' &&
+      error.status === 409 &&
+      error.context?.['state'] === 'rejected',
+  );
+  assert.throws(
+    () => ledger.decide('missing', { state: 'rejected', decidedAt: 21 }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_NOT_FOUND',
+  );
+
+  const third = ledger.open({
+    id: 'c',
+    slotId: 'ai',
+    action: 'stop',
+    version: '1.0.0',
+    nodeId: 'node-a',
+    details: { version: '1.0.0' },
+    requestedAt: 30,
+  });
+  assert.deepEqual(ledger.list().map((record) => record.id), ['b', 'c']);
+  assert.equal(third.state, 'pending');
+  assert.equal(ledger.get('a'), null);
+
+  const approved = ledger.decide('b', { state: 'approved', decidedAt: 40 });
+  assert.equal(approved.state, 'approved');
+  assert.equal(approved.decidedBy, undefined);
+  assert.equal(approved.reason, undefined);
+  const completed = ledger.complete('b', 41);
+  assert.equal(completed.state, 'approved');
+  assert.equal(completed.executedAt, 41);
+  const failed = ledger.fail('c', 42, 'E_EXTENSION_DOWNLOAD_FAILED');
+  assert.equal(failed.state, 'failed');
+  assert.equal(failed.failureCode, 'E_EXTENSION_DOWNLOAD_FAILED');
+  assert.equal(failed.executedAt, 42);
+  assert.throws(
+    () => ledger.complete('missing', 43),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_NOT_FOUND',
+  );
+  assert.throws(
+    () => ledger.fail('missing', 43, 'E_INTERNAL'),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_NOT_FOUND',
+  );
+
+  const fourth = ledger.open({
+    id: 'd',
+    slotId: 'ai',
+    action: 'unload',
+    version: '1.0.0',
+    nodeId: 'node-a',
+    details: { version: '1.0.0' },
+    requestedAt: 50,
+  });
+  assert.equal(fourth.state, 'pending');
+  assert.deepEqual(ledger.list().map((record) => record.id), ['c', 'd']);
+});
+
+test('install waits for approval before any download request is made', async () => {
+  const registry = await startRegistry();
+  registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  const gateCalls: ExtensionLifecycleApprovalRequest[] = [];
+  let nextDecision: ExtensionGateDecision = { decision: 'pending', reason: 'awaiting change approval' };
+  const gate: ExtensionLifecycleGate = {
+    authorize(request) {
+      gateCalls.push(request);
+      return nextDecision;
+    },
+  };
+  const ts = await startServer({
+    lifecycle: {
+      nodeId: 'node-a',
+      registries: [{ url: registry.url }],
+      approvals: { gate, actions: ['install'] },
+    },
+  });
+  try {
+    const pending = await call(ts.base, 'POST', '/control/extensions/lifecycle/ai/install', {
+      version: '1.0.0',
+    });
+    const approval = approvalOf(pending);
+    assert.equal(approval.slotId, 'ai');
+    assert.equal(approval.action, 'install');
+    assert.equal(approval.version, '1.0.0');
+    assert.equal(approval.nodeId, 'node-a');
+    assert.equal(approval.state, 'pending');
+    assert.equal(approval.requestReason, 'awaiting change approval');
+    assert.equal(typeof approval.requestedAt, 'number');
+    assert.deepEqual(approval.details, { version: '1.0.0' });
+    assert.equal(registry.requests.length, 0);
+    assert.equal(gateCalls.length, 1);
+    assert.equal(gateCalls[0]?.id, approval.id);
+    assert.equal(gateCalls[0]?.slotId, 'ai');
+    assert.equal(gateCalls[0]?.action, 'install');
+    assert.equal(gateCalls[0]?.version, '1.0.0');
+    assert.equal(gateCalls[0]?.nodeId, 'node-a');
+    assert.deepEqual(gateCalls[0]?.details, { version: '1.0.0' });
+    assert.equal(typeof gateCalls[0]?.requestedAt, 'number');
+
+    const untouched = await call(ts.base, 'GET', '/control/extensions/lifecycle/ai/snapshot');
+    assertProblem(untouched, 404, 'E_NOT_FOUND');
+    const listed = resultsOf(await call(ts.base, 'GET', '/control/extensions/lifecycle/approvals'));
+    assert.equal((listed['approvals'] as readonly ApprovalRecord[]).length, 1);
+    const fetched = resultsOf(
+      await call(ts.base, 'GET', `/control/extensions/lifecycle/approvals/${approval.id}`),
+    );
+    assert.deepEqual(fetched['approval'], approval);
+
+    const approved = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/lifecycle/approvals/${approval.id}/approve`,
+      { decidedBy: 'alice', reason: 'cab approved' },
+    );
+    const resolved = resultsOf(approved);
+    const decided = resolved['approval'] as ApprovalRecord;
+    assert.equal(decided.id, approval.id);
+    assert.equal(decided.state, 'approved');
+    assert.equal(decided.decidedBy, 'alice');
+    assert.equal(decided.reason, 'cab approved');
+    assert.equal(decided.requestReason, 'awaiting change approval');
+    assert.equal(typeof decided.decidedAt, 'number');
+    assert.equal(typeof decided.executedAt, 'number');
+    assert.equal((resolved['snapshot'] as SnapshotRecord).state, 'installed');
+    assert.equal((resolved['snapshot'] as SnapshotRecord).installedVersions[0], '1.0.0');
+    assert.ok(registry.requests.length > 0);
+
+    const again = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/lifecycle/approvals/${approval.id}/approve`,
+    );
+    const againBody = assertProblem(again, 409, 'E_EXTENSION_APPROVAL_STATE');
+    assert.equal(contextOf(againBody)['approvalId'], approval.id);
+    assert.equal(contextOf(againBody)['state'], 'approved');
+    const rejectAgain = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/lifecycle/approvals/${approval.id}/reject`,
+    );
+    assertProblem(rejectAgain, 409, 'E_EXTENSION_APPROVAL_STATE');
+
+    const fetchedAgain = resultsOf(
+      await call(ts.base, 'GET', `/control/extensions/lifecycle/approvals/${approval.id}`),
+    );
+    assert.equal((fetchedAgain['approval'] as ApprovalRecord).state, 'approved');
+
+    const missing = await call(ts.base, 'GET', '/control/extensions/lifecycle/approvals/nope');
+    const missingBody = assertProblem(missing, 404, 'E_NOT_FOUND');
+    assert.equal(contextOf(missingBody)['approvalId'], 'nope');
+    assertProblem(
+      await call(ts.base, 'POST', '/control/extensions/lifecycle/approvals/nope/approve'),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(ts.base, 'POST', '/control/extensions/lifecycle/approvals/nope/reject'),
+      404,
+      'E_NOT_FOUND',
+    );
+
+    nextDecision = { decision: 'pending' };
+    const detailed = await call(ts.base, 'POST', '/control/extensions/lifecycle/workbench/install', {
+      version: '1.2.3',
+      packageName: 'custom-ext',
+      registry: 'https://registry.example.invalid',
+      entry: 'dist/index.js',
+    });
+    const detailedApproval = approvalOf(detailed);
+    assert.deepEqual(detailedApproval.details, {
+      version: '1.2.3',
+      packageName: 'custom-ext',
+      registry: 'https://registry.example.invalid',
+      entry: 'dist/index.js',
+    });
+    assert.equal(detailedApproval.requestReason, undefined);
+    const rejected = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/lifecycle/approvals/${detailedApproval.id}/reject`,
+      { decidedBy: 'bob', reason: 'not needed' },
+    );
+    const rejectedResults = resultsOf(rejected);
+    const rejectedRecord = rejectedResults['approval'] as ApprovalRecord;
+    assert.equal(rejectedRecord.state, 'rejected');
+    assert.equal(rejectedRecord.decidedBy, 'bob');
+    assert.equal(rejectedRecord.reason, 'not needed');
+    assert.equal(rejectedResults['snapshot'], undefined);
+  } finally {
+    await ts.close();
+    await registry.close();
+  }
+});
+
+test('gate denial, allow and malformed answers map to catalogue problems', async () => {
+  const registry = await startRegistry();
+  registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  const responses: unknown[] = [];
+  const gate: ExtensionLifecycleGate = {
+    authorize() {
+      const next = responses.shift();
+      if (next instanceof Error) throw next;
+      if (next === 'THROW_STRING') throw 'plain failure';
+      return next as ExtensionGateDecision;
+    },
+  };
+  const ts = await startServer({
+    lifecycle: { nodeId: 'node-a', registries: [{ url: registry.url }], approvals: { gate } },
+  });
+  try {
+    responses.push({ decision: 'deny' });
+    const deniedNoReason = await call(ts.base, 'POST', '/control/extensions/lifecycle/ai/install', {
+      version: '1.0.0',
+    });
+    const noReasonBody = assertProblem(deniedNoReason, 403, 'E_EXTENSION_APPROVAL_DENIED');
+    assert.equal(
+      noReasonBody['detail'],
+      'extension approval gate denied install on slot ai',
+    );
+    const noReasonContext = contextOf(noReasonBody);
+    assert.equal(noReasonContext['slotId'], 'ai');
+    assert.equal(noReasonContext['action'], 'install');
+    assert.equal(noReasonContext['version'], '1.0.0');
+    assert.equal(noReasonContext['reason'], undefined);
+
+    responses.push({ decision: 'deny', reason: 'policy forbids it' });
+    const deniedReason = await call(ts.base, 'POST', '/control/extensions/lifecycle/ai/install', {
+      version: '1.0.0',
+    });
+    const reasonBody = assertProblem(deniedReason, 403, 'E_EXTENSION_APPROVAL_DENIED');
+    assert.equal(
+      reasonBody['detail'],
+      'extension approval gate denied install on slot ai: policy forbids it',
+    );
+    assert.equal(contextOf(reasonBody)['reason'], 'policy forbids it');
+    assert.equal(registry.requests.length, 0);
+    const approvals = resultsOf(await call(ts.base, 'GET', '/control/extensions/lifecycle/approvals'));
+    assert.deepEqual(approvals['approvals'], []);
+
+    responses.push({ decision: 'allow', reason: 'fast track' });
+    const allowed = snapshotOf(
+      await call(ts.base, 'POST', '/control/extensions/lifecycle/ai/install', { version: '1.0.0' }),
+    );
+    assert.equal(allowed.state, 'installed');
+    assert.ok(registry.requests.length > 0);
+    responses.push({ decision: 'allow' });
+    const loaded = snapshotOf(
+      await call(ts.base, 'POST', '/control/extensions/lifecycle/ai/load', { version: '1.0.0' }),
+    );
+    assert.equal(loaded.state, 'loaded');
+    const stillEmpty = resultsOf(await call(ts.base, 'GET', '/control/extensions/lifecycle/approvals'));
+    assert.deepEqual(stillEmpty['approvals'], []);
+
+    const failures: unknown[] = [
+      { decision: 'maybe' },
+      { decision: 'allow', extra: true },
+      { decision: 'pending', reason: 5 },
+      { decision: 'pending', reason: 'x'.repeat(1025) },
+      null,
+      undefined,
+      new Error('gate exploded'),
+      'THROW_STRING',
+    ];
+    for (const failure of failures) {
+      responses.push(failure);
+      const result = await call(ts.base, 'POST', '/control/extensions/lifecycle/ai/stop', {
+        version: '1.0.0',
+      });
+      const body = assertProblem(result, 502, 'E_EXTENSION_APPROVAL_GATE_FAILED');
+      const context = contextOf(body);
+      assert.equal(context['slotId'], 'ai');
+      assert.equal(context['action'], 'stop');
+      assert.equal(context['version'], '1.0.0');
+      assert.equal(typeof context['gateError'], 'string');
+      assert.ok((context['gateError'] as string).length > 0);
+      if (failure === 'THROW_STRING') {
+        assert.equal(context['gateError'], 'plain failure');
+      }
+    }
+  } finally {
+    await ts.close();
+    await registry.close();
+  }
+});
+
+test('every lifecycle action can be deferred and executed after approval', async () => {
+  const registry = await startRegistry();
+  registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  registry.publish('ai', '2.0.0', { 'index.js': extensionSource('2.0.0') });
+  registry.publish('monitor', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  const gateCalls: ExtensionLifecycleApprovalRequest[] = [];
+  const gate: ExtensionLifecycleGate = {
+    authorize(request) {
+      gateCalls.push(request);
+      return { decision: 'pending' };
+    },
+  };
+  const ts = await startServer({
+    lifecycle: { nodeId: 'node-a', registries: [{ url: registry.url }], approvals: { gate } },
+  });
+  try {
+    const awaitApproval = async (path: string, body?: unknown): Promise<ApprovalRecord> => {
+      const result = await call(ts.base, 'POST', path, body);
+      return approvalOf(result);
+    };
+    const approve = async (approvalId: string): Promise<Record<string, unknown>> => {
+      return resultsOf(
+        await call(ts.base, 'POST', `/control/extensions/lifecycle/approvals/${approvalId}/approve`),
+      );
+    };
+    const reject = async (approvalId: string): Promise<ApprovalRecord> => {
+      return approvalOf(
+        await call(ts.base, 'POST', `/control/extensions/lifecycle/approvals/${approvalId}/reject`),
+        200,
+      );
+    };
+
+    const earlyRestart = await awaitApproval('/control/extensions/lifecycle/monitor/restart');
+    assert.equal(earlyRestart.action, 'restart');
+    assert.equal(earlyRestart.version, '');
+    assert.deepEqual(earlyRestart.details, {});
+    assert.equal(gateCalls[0]?.version, '');
+
+    const rejectedEarly = await reject(earlyRestart.id);
+    assert.equal(rejectedEarly.state, 'rejected');
+
+    const install = await awaitApproval('/control/extensions/lifecycle/ai/install', {
+      version: '1.0.0',
+    });
+    const installed = await approve(install.id);
+    assert.equal((installed['snapshot'] as SnapshotRecord).state, 'installed');
+
+    const load = await awaitApproval('/control/extensions/lifecycle/ai/load', { version: '1.0.0' });
+    const loaded = await approve(load.id);
+    assert.equal((loaded['snapshot'] as SnapshotRecord).state, 'loaded');
+
+    const start = await awaitApproval('/control/extensions/lifecycle/ai/start', {
+      version: '1.0.0',
+    });
+    const started = await approve(start.id);
+    assert.equal((started['snapshot'] as SnapshotRecord).state, 'active');
+
+    const restart = await awaitApproval('/control/extensions/lifecycle/ai/restart');
+    assert.equal(restart.version, '1.0.0');
+    assert.deepEqual(restart.details, {});
+    assert.equal(gateCalls[gateCalls.length - 1]?.action, 'restart');
+    const restarted = await approve(restart.id);
+    assert.equal((restarted['snapshot'] as SnapshotRecord).state, 'active');
+
+    const explicitRestart = await awaitApproval('/control/extensions/lifecycle/ai/restart', {
+      version: '1.0.0',
+    });
+    assert.deepEqual(explicitRestart.details, { version: '1.0.0' });
+    const restartedExplicit = await approve(explicitRestart.id);
+    assert.equal((restartedExplicit['snapshot'] as SnapshotRecord).state, 'active');
+
+    const stop = await awaitApproval('/control/extensions/lifecycle/ai/stop', {
+      version: '1.0.0',
+    });
+    assert.equal(((await approve(stop.id))['snapshot'] as SnapshotRecord).state, 'loaded');
+
+    const unload = await awaitApproval('/control/extensions/lifecycle/ai/unload', {
+      version: '1.0.0',
+    });
+    assert.equal(((await approve(unload.id))['snapshot'] as SnapshotRecord).state, 'installed');
+
+    const uninstall = await awaitApproval('/control/extensions/lifecycle/ai/uninstall', {
+      version: '1.0.0',
+    });
+    assert.equal(((await approve(uninstall.id))['snapshot'] as SnapshotRecord).state, 'absent');
+
+    const reinstall = await awaitApproval('/control/extensions/lifecycle/ai/install', {
+      version: '1.0.0',
+    });
+    await approve(reinstall.id);
+    const restartAgain = await awaitApproval('/control/extensions/lifecycle/ai/start', {
+      version: '1.0.0',
+    });
+    await approve(restartAgain.id);
+    const rolling = await awaitApproval('/control/extensions/lifecycle/ai/rolling-update', {
+      version: '2.0.0',
+      nodes: ['node-a'],
+      policy: 'all',
+      packageName: 'ai',
+      registry: registry.url,
+      entry: 'index.js',
+    });
+    assert.equal(rolling.action, 'rollingUpdate');
+    assert.equal(rolling.version, '2.0.0');
+    assert.deepEqual(rolling.details, {
+      version: '2.0.0',
+      nodes: ['node-a'],
+      policy: 'all',
+      packageName: 'ai',
+      registry: registry.url,
+      entry: 'index.js',
+    });
+    const rollResult = await approve(rolling.id);
+    const rollout = rollResult['rollout'] as RolloutResultRecord;
+    assert.equal(rollout.promoted, true);
+    assert.equal(rollout.verdict.phase, 'promoted');
+    assert.equal(rollout.snapshot.activeVersion, '2.0.0');
+    const resolvedApproval = rollResult['approval'] as ApprovalRecord;
+    assert.equal(resolvedApproval.state, 'approved');
+    assert.equal(typeof resolvedApproval.executedAt, 'number');
+    assert.equal(rollResult['snapshot'], undefined);
+
+    const bareRolling = await awaitApproval('/control/extensions/lifecycle/monitor/rolling-update', {
+      version: '1.0.0',
+      nodes: ['node-a'],
+    });
+    assert.deepEqual(bareRolling.details, { version: '1.0.0', nodes: ['node-a'] });
+    const bareResult = await approve(bareRolling.id);
+    const bareRollout = bareResult['rollout'] as RolloutResultRecord;
+    assert.equal(bareRollout.promoted, true);
+    assert.equal(bareRollout.verdict.phase, 'promoted');
+
+    const finalApprovals = resultsOf(
+      await call(ts.base, 'GET', '/control/extensions/lifecycle/approvals'),
+    )['approvals'] as readonly ApprovalRecord[];
+    assert.ok(finalApprovals.length >= 10);
+    assert.equal(finalApprovals.filter((record) => record.state === 'approved').length >= 8, true);
+  } finally {
+    await ts.close();
+    await registry.close();
+  }
+});
+
+test('gate filtering, missing lifecycle configuration and approval refusals', async () => {
+  const noLifecycle = await startServer();
+  try {
+    for (const [method, path] of [
+      ['GET', '/control/extensions/lifecycle/approvals'],
+      ['GET', '/control/extensions/lifecycle/approvals/x'],
+      ['POST', '/control/extensions/lifecycle/approvals/x/approve'],
+      ['POST', '/control/extensions/lifecycle/approvals/x/reject'],
+    ] as const) {
+      assertProblem(await call(noLifecycle.base, method, path), 503, 'E_EXTENSION_LIFECYCLE_UNAVAILABLE');
+    }
+  } finally {
+    await noLifecycle.close();
+  }
+
+  const registry = await startRegistry();
+  registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  const noGate = await startServer({
+    lifecycle: { registries: [{ url: registry.url }] },
+  });
+  try {
+    const empty = resultsOf(await call(noGate.base, 'GET', '/control/extensions/lifecycle/approvals'));
+    assert.deepEqual(empty['approvals'], []);
+    assertProblem(
+      await call(noGate.base, 'GET', '/control/extensions/lifecycle/approvals/x'),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(noGate.base, 'POST', '/control/extensions/lifecycle/approvals/x/approve'),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(noGate.base, 'POST', '/control/extensions/lifecycle/approvals/x/reject'),
+      404,
+      'E_NOT_FOUND',
+    );
+  } finally {
+    await noGate.close();
+  }
+
+  const gateCalls: ExtensionLifecycleApprovalRequest[] = [];
+  const startOnlyGate: ExtensionLifecycleGate = {
+    authorize(request) {
+      gateCalls.push(request);
+      return { decision: 'pending' };
+    },
+  };
+  const filtered = await startServer({
+    lifecycle: {
+      nodeId: 'node-a',
+      registries: [{ url: registry.url }],
+      approvals: { gate: startOnlyGate, actions: ['start'] },
+    },
+  });
+  try {
+    const installed = snapshotOf(
+      await call(filtered.base, 'POST', '/control/extensions/lifecycle/ai/install', {
+        version: '1.0.0',
+      }),
+    );
+    assert.equal(installed.state, 'installed');
+    const loaded = snapshotOf(
+      await call(filtered.base, 'POST', '/control/extensions/lifecycle/ai/load', {
+        version: '1.0.0',
+      }),
+    );
+    assert.equal(loaded.state, 'loaded');
+    assert.equal(gateCalls.length, 0);
+    const gated = await call(filtered.base, 'POST', '/control/extensions/lifecycle/ai/start', {
+      version: '1.0.0',
+    });
+    const approval = approvalOf(gated);
+    assert.equal(approval.action, 'start');
+    assert.equal(gateCalls.length, 1);
+    assert.equal(gateCalls[0]?.action, 'start');
+
+    const badBody = await call(
+      filtered.base,
+      'POST',
+      `/control/extensions/lifecycle/approvals/${approval.id}/approve`,
+      { extra: true },
+    );
+    assertProblem(badBody, 400, 'E_VALIDATION_FAILED');
+    const badReject = await call(
+      filtered.base,
+      'POST',
+      `/control/extensions/lifecycle/approvals/${approval.id}/reject`,
+      { decidedBy: 5 },
+    );
+    assertProblem(badReject, 400, 'E_VALIDATION_FAILED');
+  } finally {
+    await filtered.close();
+  }
+
+  const failingDownloader = {
+    download(): Promise<never> {
+      return Promise.reject(new Error('disk full'));
+    },
+  };
+  const failureGate: ExtensionLifecycleGate = {
+    authorize() {
+      return { decision: 'pending' };
+    },
+  };
+  const failing = await startServer({
+    lifecycle: {
+      nodeId: 'node-a',
+      downloader: failingDownloader,
+      approvals: { gate: failureGate },
+    },
+  });
+  try {
+    const pendingInstall = approvalOf(
+      await call(failing.base, 'POST', '/control/extensions/lifecycle/ai/install', {
+        version: '1.0.0',
+      }),
+    );
+    const failed = await call(
+      failing.base,
+      'POST',
+      `/control/extensions/lifecycle/approvals/${pendingInstall.id}/approve`,
+    );
+    assertProblem(failed, 500, 'E_INTERNAL');
+    const record = resultsOf(
+      await call(
+        failing.base,
+        'GET',
+        `/control/extensions/lifecycle/approvals/${pendingInstall.id}`,
+      ),
+    )['approval'] as ApprovalRecord;
+    assert.equal(record.state, 'failed');
+    assert.equal(record.failureCode, 'E_INTERNAL');
+    assert.equal(typeof record.executedAt, 'number');
+
+    const pendingLoad = approvalOf(
+      await call(failing.base, 'POST', '/control/extensions/lifecycle/ai/load', {
+        version: '9.9.9',
+      }),
+    );
+    const refused = await call(
+      failing.base,
+      'POST',
+      `/control/extensions/lifecycle/approvals/${pendingLoad.id}/approve`,
+    );
+    const refusedBody = assertProblem(refused, 404, 'E_EXTENSION_LIFECYCLE_UNKNOWN_VERSION');
+    assert.equal(contextOf(refusedBody)['version'], '9.9.9');
+    const failedLoad = resultsOf(
+      await call(failing.base, 'GET', `/control/extensions/lifecycle/approvals/${pendingLoad.id}`),
+    )['approval'] as ApprovalRecord;
+    assert.equal(failedLoad.state, 'failed');
+    assert.equal(failedLoad.failureCode, 'E_EXTENSION_LIFECYCLE_UNKNOWN_VERSION');
+  } finally {
+    await failing.close();
+    await registry.close();
+  }
+});
+
+test('surface approve and reject accept an explicit root and pending queue cap', async () => {
+  const registry = await startRegistry();
+  registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  const root = mkdtempSync(join(tmpdir(), 'novadb-extapproval-surface-'));
+  const gate: ExtensionLifecycleGate = {
+    authorize() {
+      return { decision: 'pending' };
+    },
+  };
+  const surface = new ExtensionLifecycleSurface(
+    {
+      nodeId: 'node-surface',
+      rootDirectory: root,
+      registries: [{ url: registry.url }],
+      approvals: { gate },
+    },
+    '/unused/default',
+  );
+  try {
+    const first = await surface.install('ai', { version: '1.0.0' });
+    assert.equal(first.status, 'pending');
+    if (first.status !== 'pending') assert.fail('expected pending');
+    assert.equal(surface.approval(first.approval.id)?.state, 'pending');
+    assert.equal(surface.approval('missing'), null);
+    const loaded = await surface.load('ai', { version: '1.0.0' });
+    assert.equal(loaded.status, 'pending');
+    const approved = await surface.approve(first.approval.id, {});
+    assert.ok('snapshot' in approved);
+    assert.equal(approved.snapshot.state, 'installed');
+    assert.equal(surface.approvals().length, 2);
+    assert.equal(surface.snapshot('ai')?.state, 'installed');
+    const pendingLoad = surface.approvals().find((record) => record.action === 'load');
+    assert.ok(pendingLoad !== undefined);
+    const rejected = surface.reject(pendingLoad.id, {});
+    assert.equal(rejected.state, 'rejected');
+
+    let pendingId: string | null = null;
+    for (let index = 0; index < MAX_EXTENSION_APPROVAL_RECORDS; index += 1) {
+      const outcome = await surface.load('ai', { version: '1.0.0' });
+      assert.equal(outcome.status, 'pending');
+      if (outcome.status !== 'pending') assert.fail('expected pending');
+      pendingId = outcome.approval.id;
+    }
+    assert.ok(pendingId !== null);
+    await assert.rejects(
+      () => surface.load('ai', { version: '1.0.0' }),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_EXTENSION_APPROVAL_LIMIT',
+    );
+    surface.reject(pendingId, {});
+    const afterEviction = await surface.load('ai', { version: '1.0.0' });
+    assert.equal(afterEviction.status, 'pending');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    await registry.close();
+  }
+});

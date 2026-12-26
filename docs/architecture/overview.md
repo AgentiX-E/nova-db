@@ -1901,6 +1901,38 @@ slots answer `404 E_NOT_FOUND`, and concurrent mutations of a slot during an in-
 upgrade answer `409 E_UPGRADE_IN_PROGRESS`. A server without ports omits the capability
 and answers `503 E_UPGRADE_UNAVAILABLE` on all three routes.
 
+Extension lifecycle approval gates (D-N6bj). `packages/node/src/http/extension-approvals.ts`
+adds human-in-the-loop and external-system approval gates for all eight lifecycle
+actions. `ExtensionLifecycleSettings.approvals` is a closed `{gate, actions?}` object
+whose `gate.authorize(request)` returns `{decision: "allow" | "deny" | "pending",
+reason?}`; `actions` defaults to `EXTENSION_LIFECYCLE_ACTIONS` (the eight upstream
+actions) and narrows which actions are gated. `ExtensionLifecycleSurface` consults the
+gate before any manager call, so a pending install downloads nothing; `allow` runs the
+action, `deny` answers `403 E_EXTENSION_APPROVAL_DENIED` with `context.reason`,
+`pending` opens a record in `ExtensionApprovalLedger` and answers `202` with
+`{approval}`, and a throwing or malformed answer answers `502
+E_EXTENSION_APPROVAL_GATE_FAILED` with `context.gateError`. Action methods return
+`{status: "completed", value}` or `{status: "pending", approval}`. Four new routes
+under `/control/extensions/lifecycle/approvals` list records, read one, approve and
+reject: approval replays the deferred action through the same closed-body parsers and
+returns `{approval, snapshot}` or `{approval, rollout}`, storing `approved` with
+`executedAt` or `failed` with `failureCode`; rejection stores `rejected`; a second
+decision answers `409 E_EXTENSION_APPROVAL_STATE`. `createWebhookExtensionGate({url,
+token?, timeoutMs?, fetch?})` adapts an external HTTP system: it POSTs the approval
+request as JSON, sends `token` only as a bearer header, aborts after `timeoutMs`
+(default 10000, at most 60000) and accepts only a closed decision. The ledger keeps at
+most 500 records, evicting the oldest decided record and refusing new pending work with
+`429 E_EXTENSION_APPROVAL_LIMIT` when all are pending. Tests:
+`packages/node/test/extension-approvals.test.ts` (11 real tests, no mocks) covers parser
+matrices, ledger bounds, a pending install making zero registry requests until
+approved, allow/deny/malformed/throwing gates, a real webhook server with
+timeout/invalid/HTTP failures, every action deferring and replaying, action filtering,
+503/404/400 matrices and failed-execution records; `npm run verify` exits 0 with 1228
+tests (1227 pass, one `psql` skip, zero fail), 153/153 files at or above 95 percent in
+every dimension (125 at 100 percent; `extension-approvals.ts`, `extension-lifecycle.ts`
+and `errors.ts` 100/100/100/100, `server.ts` 99.55/99.55/100/98.49), lint clean across
+351 modules and layout gate 11 packages with zero deviations.
+
 Extension lifecycle control (D-N6bi). `packages/node/src/http/extension-lifecycle.ts`
 wraps the upstream 3.3.0 `ExtensionLifecycleManager` with a closed settings object
 (`ExtensionLifecycleSettings {nodeId?, rootDirectory?, registries?, defaultRegistry?,

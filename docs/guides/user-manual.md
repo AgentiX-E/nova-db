@@ -149,6 +149,10 @@ Errors use `application/problem+json`:
 | `E_EXTENSION_LIFECYCLE_HOOK_FAILED` | 500 | An extension lifecycle hook threw during load, start, stop or unload; `context.phase` and `context.hook` name it |
 | `E_EXTENSION_LIFECYCLE_ROLLOUT_FAILED` | 409 | A rolling update failed to load or promote the target version; retryable |
 | `E_EXTENSION_DOWNLOAD_FAILED` | 502 | The extension package or tarball could not be fetched, verified or unpacked; `context.downloadError` carries the upstream code |
+| `E_EXTENSION_APPROVAL_DENIED` | 403 | The lifecycle approval gate refused the action; `context.action`, `context.slotId`, `context.version` and optional `context.reason` are set; non-retryable |
+| `E_EXTENSION_APPROVAL_STATE` | 409 | The approval is not in the `pending` state; `context.approvalId` and `context.state` are set; non-retryable |
+| `E_EXTENSION_APPROVAL_GATE_FAILED` | 502 | The approval gate threw, returned a malformed decision, or its webhook failed or timed out; `context.gateError` explains it; retryable |
+| `E_EXTENSION_APPROVAL_LIMIT` | 429 | The approval ledger is full of pending requests (500 records); retryable |
 | `FANOUT_SUM_REJECTED` | 422 | SPARQL `SUM` aggregate over rows joined from a cross-DC `SERVICE` fan-out slice; `context.function` is `SUM`, `context.federatedVariables` lists the remote variables and `context.boundary` carries the instant-federation note |
 | `E_ANALYTICS_UNAVAILABLE` | 503 | Externalized consistency detail; inspect `/jobs/{jobId}` |
 | `E_SUPERADMIN_REQUIRED` | 403 | Platform-only operation called by a non-Super-Admin principal |
@@ -2468,6 +2472,8 @@ capability and all eleven answer `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE`.
 
 All lifecycle routes validate query keys and bodies (`400 E_VALIDATION_FAILED`) and the
 closed slot set (`404 E_NOT_FOUND` with `context.slotId`) before the manager moves.
+When an approval gate is configured (see below), an action that the gate defers answers
+`202` with `{approval}` instead of the `200` result in the table above.
 Lifecycle refusals map onto named catalogue errors with the upstream code kept in
 `context.lifecycleError`: `404 E_EXTENSION_LIFECYCLE_UNKNOWN_SLOT` for a known slot with
 no lifecycle record, `404 E_EXTENSION_LIFECYCLE_UNKNOWN_VERSION` for an uninstalled
@@ -2481,6 +2487,43 @@ cannot advance. A module the loader refuses answers `500 E_EXTENSION_LOAD_FAILED
 resources, events and the in-process rollout ledger) is process-local: only unpacked
 files under the root directory survive a restart, and a custom coordinator is how a
 multi-node host shares rollout confirmations.
+
+Extension lifecycle approval gates (D-N6bj) add human-in-the-loop and external-system
+authorization. `extensionLifecycle.approvals` is an optional closed `{gate, actions?}`
+object: `gate` provides `authorize(request)` returning `{decision}` where `decision` is
+`allow`, `deny` or `pending` with an optional `reason`; `actions` narrows which of the
+eight lifecycle actions are gated and defaults to all eight. The gate is consulted
+before the action reaches the manager, so a pending install downloads and unpacks
+nothing until approved. `allow` runs the action and returns the normal result; `deny`
+answers `403 E_EXTENSION_APPROVAL_DENIED` with `context.reason`; `pending` creates an
+approval record and answers `202` with `{approval}`; a throwing, timed-out or malformed
+gate answers `502 E_EXTENSION_APPROVAL_GATE_FAILED` with `context.gateError`. When a
+gate is configured, a gated action route answers `202` with `{approval}` instead of the
+`200` body in the table above.
+
+`createWebhookExtensionGate({url, token?, timeoutMs?, fetch?})` is the built-in adapter
+for an external approval API: it POSTs `{id, slotId, action, version, nodeId,
+requestedAt, details}` as JSON to `url`, sends `token` as `Authorization: Bearer ...`
+and expects `{"decision": "allow" | "deny" | "pending", "reason"?: string}`.
+`timeoutMs` is an integer in `[1, 60000]` (default 10000); non-2xx answers, invalid
+JSON, invalid decisions and timeouts fail closed as `502
+E_EXTENSION_APPROVAL_GATE_FAILED`. Every approval record is kept in process in
+insertion order, up to 500 records: when full, the oldest already-decided record is
+evicted, and a new gated request answers `429 E_EXTENSION_APPROVAL_LIMIT` if every
+record is still pending.
+
+| Route | Behavior |
+|---|---|
+| `GET /control/extensions/lifecycle/approvals` | No query keys. Returns `{approvals}` oldest first with `{id, slotId, action, version, nodeId, details, state, requestedAt, requestReason?, decidedAt?, decidedBy?, reason?, executedAt?, failureCode?}`; `state` is `pending`, `approved`, `rejected` or `failed` |
+| `GET /control/extensions/lifecycle/approvals/{approvalId}` | No query keys. Returns `{approval}`; unknown ids answer `404 E_NOT_FOUND` with `context.approvalId` |
+| `POST /control/extensions/lifecycle/approvals/{approvalId}/approve` | Closed optional body `{decidedBy?, reason?}` (`decidedBy` at most 128 characters, `reason` at most 1024). Executes the deferred action through the same body validation and returns `{approval, snapshot}` or `{approval, rollout}`; the record becomes `approved` with `executedAt`, or `failed` with `executedAt` and `failureCode` when execution refuses (the refusal is returned unchanged). A non-pending id answers `409 E_EXTENSION_APPROVAL_STATE` |
+| `POST /control/extensions/lifecycle/approvals/{approvalId}/reject` | Closed optional body `{decidedBy?, reason?}`. Stores `rejected`, `decidedAt`, `decidedBy` and `reason` and returns `{approval}` without executing anything; a non-pending id answers `409 E_EXTENSION_APPROVAL_STATE` |
+
+The approval routes require `extensionLifecycle` settings and answer `503
+E_EXTENSION_LIFECYCLE_UNAVAILABLE` without them; with settings but no configured gate
+the list is empty and single ids answer `404 E_NOT_FOUND`. Approval records are
+process-local and are lost on restart. The gate covers all eight actions; actions
+outside a configured `actions` list bypass it.
 
 ### 9.1 Multi-Raft single-cluster runtime
 

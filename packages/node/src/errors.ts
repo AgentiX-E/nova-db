@@ -238,6 +238,10 @@ export type NovaErrorCode =
   | 'E_EXTENSION_LIFECYCLE_HOOK_FAILED'
   | 'E_EXTENSION_LIFECYCLE_ROLLOUT_FAILED'
   | 'E_EXTENSION_DOWNLOAD_FAILED'
+  | 'E_EXTENSION_APPROVAL_DENIED'
+  | 'E_EXTENSION_APPROVAL_STATE'
+  | 'E_EXTENSION_APPROVAL_GATE_FAILED'
+  | 'E_EXTENSION_APPROVAL_LIMIT'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -634,6 +638,26 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_EXTENSION_DOWNLOAD_FAILED: {
     status: 502,
     title: 'Extension package download failed',
+    retryable: true,
+  },
+  E_EXTENSION_APPROVAL_DENIED: {
+    status: 403,
+    title: 'Extension lifecycle action was denied by the approval gate',
+    retryable: false,
+  },
+  E_EXTENSION_APPROVAL_STATE: {
+    status: 409,
+    title: 'Extension approval is not pending',
+    retryable: false,
+  },
+  E_EXTENSION_APPROVAL_GATE_FAILED: {
+    status: 502,
+    title: 'Extension approval gate did not return a usable decision',
+    retryable: true,
+  },
+  E_EXTENSION_APPROVAL_LIMIT: {
+    status: 429,
+    title: 'Extension approval queue is full of pending requests',
     retryable: true,
   },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },

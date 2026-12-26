@@ -1530,7 +1530,9 @@ test('surface honours an explicit root directory and closes over its own slot se
       (error: unknown) => error instanceof NovaError && error.code === 'E_NOT_FOUND',
     );
     const installed = await surface.install('monitor', { version: '1.0.0' });
-    assert.equal(installed.state, 'installed');
+    assert.equal(installed.status, 'completed');
+    assert.ok(installed.status === 'completed');
+    assert.equal(installed.value.state, 'installed');
     assert.equal(existsSync(join(root, 'monitor', '1.0.0', 'index.js')), true);
     const latest = surface.events(1);
     assert.equal(latest.length, 1);

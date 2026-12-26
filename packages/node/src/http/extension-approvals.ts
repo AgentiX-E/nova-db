@@ -1,0 +1,485 @@
+/**
+ * Human-in-the-loop and external-system approval gates for extension lifecycle actions.
+ *
+ * A gate is consulted before a lifecycle action reaches the upstream manager, so
+ * an install can require an approval before a single byte is downloaded and a
+ * rolling update can wait for an external change-management system. The gate is
+ * a port: a deployment injects an implementation that answers `allow`, `deny`
+ * or `pending`, and `pending` opens an approval record that a human or another
+ * system later approves or rejects through the control routes.
+ *
+ * `createWebhookExtensionGate` is the built-in HTTP adapter: it POSTs the
+ * approval request as JSON to an external system and reads its decision back.
+ * Transport failures, non-2xx answers and malformed decisions are thrown as
+ * gate errors and surface as `E_EXTENSION_APPROVAL_GATE_FAILED`, so a gate that
+ * cannot answer never silently lets an action through.
+ *
+ * The ledger keeps approval records in insertion order inside the node process.
+ * When it reaches its record cap the oldest already-decided record is evicted;
+ * a ledger full of pending approvals refuses a new request with
+ * `E_EXTENSION_APPROVAL_LIMIT` rather than dropping a decision that has not
+ * happened yet.
+ */
+import { isPlainObject } from '../envelope.ts';
+import { ConfigError, NovaError, type NovaErrorCode } from '../errors.ts';
+import type { ExtensionLifecycleAction } from '@agentix-e/db-node/extension';
+
+export type { ExtensionLifecycleAction } from '@agentix-e/db-node/extension';
+
+/** Every lifecycle action a gate can intercept, in upstream spelling. */
+export const EXTENSION_LIFECYCLE_ACTIONS: readonly ExtensionLifecycleAction[] = Object.freeze([
+  'install',
+  'load',
+  'start',
+  'stop',
+  'unload',
+  'restart',
+  'uninstall',
+  'rollingUpdate',
+]);
+
+/** Timeout the built-in webhook gate uses when none is configured. */
+export const DEFAULT_EXTENSION_APPROVAL_TIMEOUT_MS = 10_000;
+
+/** Largest timeout the built-in webhook gate accepts. */
+export const MAX_EXTENSION_APPROVAL_TIMEOUT_MS = 60_000;
+
+/** Largest number of approval records one node keeps in its in-process ledger. */
+export const MAX_EXTENSION_APPROVAL_RECORDS = 500;
+
+const MAX_DECIDER_LENGTH = 128;
+const MAX_REASON_LENGTH = 1024;
+const MAX_WEBHOOK_URL_LENGTH = 2048;
+const MAX_WEBHOOK_TOKEN_LENGTH = 4096;
+const APPROVAL_SETTINGS_KEYS = new Set(['gate', 'actions']);
+const DECISION_BODY_KEYS = new Set(['decidedBy', 'reason']);
+const GATE_DECISION_KEYS = new Set(['decision', 'reason']);
+const WEBHOOK_OPTION_KEYS = new Set(['url', 'token', 'timeoutMs', 'fetch']);
+const GATE_DECISIONS: readonly string[] = ['allow', 'deny', 'pending'];
+
+/** Lifecycle of one approval record. */
+export type ExtensionApprovalState = 'pending' | 'approved' | 'rejected' | 'failed';
+
+/** What a gate is told before a lifecycle action runs. */
+export interface ExtensionLifecycleApprovalRequest {
+  readonly id: string;
+  readonly slotId: string;
+  readonly action: ExtensionLifecycleAction;
+  readonly version: string;
+  readonly nodeId: string;
+  readonly requestedAt: number;
+  readonly details: Readonly<Record<string, unknown>>;
+}
+
+/** A gate's answer: run the action, refuse it, or wait for a decision. */
+export interface ExtensionGateDecision {
+  readonly decision: 'allow' | 'deny' | 'pending';
+  readonly reason?: string;
+}
+
+/** A port a deployment implements to approve lifecycle actions. */
+export interface ExtensionLifecycleGate {
+  authorize(
+    request: ExtensionLifecycleApprovalRequest,
+  ): Promise<ExtensionGateDecision> | ExtensionGateDecision;
+}
+
+/** Settings for gating lifecycle actions; `actions` defaults to every action. */
+export interface ExtensionApprovalSettings {
+  readonly gate: ExtensionLifecycleGate;
+  readonly actions?: readonly ExtensionLifecycleAction[];
+}
+
+/** Approval settings after parsing, with `actions` materialised. */
+export interface ResolvedExtensionApprovalSettings {
+  readonly gate: ExtensionLifecycleGate;
+  readonly actions: readonly ExtensionLifecycleAction[];
+}
+
+/** One approval record kept by the in-process ledger. */
+export interface ExtensionApprovalRecord {
+  readonly id: string;
+  readonly slotId: string;
+  readonly action: ExtensionLifecycleAction;
+  readonly version: string;
+  readonly nodeId: string;
+  readonly details: Readonly<Record<string, unknown>>;
+  readonly state: ExtensionApprovalState;
+  readonly requestedAt: number;
+  /** Why the gate asked for an approval, when it said so. */
+  readonly requestReason?: string;
+  readonly decidedAt?: number;
+  readonly decidedBy?: string;
+  /** Why the approval was granted or refused. */
+  readonly reason?: string;
+  readonly executedAt?: number;
+  readonly failureCode?: NovaErrorCode;
+}
+
+/** Parsed body of an approve or reject request. */
+export interface ExtensionApprovalDecisionBody {
+  readonly decidedBy?: string;
+  readonly reason?: string;
+}
+
+/** Minimal fetch shape the webhook gate needs; the native fetch satisfies it. */
+export type WebhookGateFetchResponse = {
+  readonly ok: boolean;
+  readonly status: number;
+  json(): Promise<unknown>;
+};
+
+export type WebhookGateFetch = (
+  url: string,
+  init: {
+    readonly method: string;
+    readonly headers: Readonly<Record<string, string>>;
+    readonly body: string;
+    readonly signal: AbortSignal;
+  },
+) => Promise<WebhookGateFetchResponse>;
+
+/** Options for the built-in webhook approval gate. */
+export interface WebhookExtensionGateOptions {
+  readonly url: string;
+  readonly token?: string;
+  readonly timeoutMs?: number;
+  readonly fetch?: WebhookGateFetch;
+}
+
+/** Input for opening one pending approval record. */
+export interface OpenExtensionApprovalInput {
+  readonly id: string;
+  readonly slotId: string;
+  readonly action: ExtensionLifecycleAction;
+  readonly version: string;
+  readonly nodeId: string;
+  readonly details: Readonly<Record<string, unknown>>;
+  readonly requestedAt: number;
+  readonly requestReason?: string;
+}
+
+/** Input for deciding one pending approval record. */
+export interface DecideExtensionApprovalInput {
+  readonly state: 'approved' | 'rejected';
+  readonly decidedAt: number;
+  readonly decidedBy?: string;
+  readonly reason?: string;
+}
+
+function invalid(detail: string): never {
+  throw new NovaError('E_VALIDATION_FAILED', detail);
+}
+
+/** Validate extension approval settings; `actions` is materialised to all actions. */
+export function parseExtensionApprovalSettings(value: unknown): ResolvedExtensionApprovalSettings {
+  if (!isPlainObject(value)) {
+    throw new ConfigError('extensionLifecycle.approvals', 'must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!APPROVAL_SETTINGS_KEYS.has(key)) {
+      throw new ConfigError(`extensionLifecycle.approvals.${key}`, 'is not a supported field');
+    }
+  }
+  const gateValue = value['gate'];
+  if (!isPlainObject(gateValue) || typeof gateValue['authorize'] !== 'function') {
+    throw new ConfigError('extensionLifecycle.approvals.gate', 'must provide an authorize function');
+  }
+  const gate = gateValue as unknown as ExtensionLifecycleGate;
+  let actions: readonly ExtensionLifecycleAction[] = EXTENSION_LIFECYCLE_ACTIONS;
+  const rawActions = value['actions'];
+  if (rawActions !== undefined) {
+    if (!Array.isArray(rawActions) || rawActions.length === 0) {
+      throw new ConfigError('extensionLifecycle.approvals.actions', 'must be a non-empty array');
+    }
+    const seen = new Set<string>();
+    const selected: ExtensionLifecycleAction[] = [];
+    for (const entry of rawActions) {
+      if (
+        typeof entry !== 'string' ||
+        !(EXTENSION_LIFECYCLE_ACTIONS as readonly string[]).includes(entry)
+      ) {
+        throw new ConfigError(
+          'extensionLifecycle.approvals.actions',
+          'must contain only lifecycle actions',
+        );
+      }
+      if (seen.has(entry)) {
+        throw new ConfigError('extensionLifecycle.approvals.actions', 'must not contain duplicates');
+      }
+      seen.add(entry);
+      selected.push(entry as ExtensionLifecycleAction);
+    }
+    actions = Object.freeze(selected);
+  }
+  return Object.freeze({ gate, actions });
+}
+
+/** Validate an approve or reject body; an absent body is an empty decision. */
+export function parseExtensionApprovalDecisionBody(body: unknown): ExtensionApprovalDecisionBody {
+  if (body === undefined) return {};
+  if (!isPlainObject(body)) invalid('body must be a JSON object');
+  for (const key of Object.keys(body)) {
+    if (!DECISION_BODY_KEYS.has(key)) invalid(`body.${key} is not a supported field`);
+  }
+  const decidedByValue = body['decidedBy'];
+  let decidedBy: string | undefined;
+  if (decidedByValue !== undefined) {
+    if (
+      typeof decidedByValue !== 'string' ||
+      decidedByValue.length === 0 ||
+      decidedByValue.length > MAX_DECIDER_LENGTH
+    ) {
+      invalid(`body.decidedBy must be a non-empty string of at most ${MAX_DECIDER_LENGTH} characters`);
+    }
+    decidedBy = decidedByValue;
+  }
+  const reasonValue = body['reason'];
+  let reason: string | undefined;
+  if (reasonValue !== undefined) {
+    if (
+      typeof reasonValue !== 'string' ||
+      reasonValue.length === 0 ||
+      reasonValue.length > MAX_REASON_LENGTH
+    ) {
+      invalid(`body.reason must be a non-empty string of at most ${MAX_REASON_LENGTH} characters`);
+    }
+    reason = reasonValue;
+  }
+  return {
+    ...(decidedBy === undefined ? {} : { decidedBy }),
+    ...(reason === undefined ? {} : { reason }),
+  };
+}
+
+/**
+ * Validate a gate's answer before the surface acts on it.
+ *
+ * Rejects unknown fields and malformed reasons so a gate that answers
+ * `{"decision":"allow","extra":true}` fails closed instead of being guessed at.
+ */
+export function parseExtensionGateDecision(value: unknown): ExtensionGateDecision {
+  if (!isPlainObject(value)) {
+    throw new Error('gate decision must be a JSON object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!GATE_DECISION_KEYS.has(key)) {
+      throw new Error(`gate decision field ${key} is not supported`);
+    }
+  }
+  const decision = value['decision'];
+  if (typeof decision !== 'string' || !GATE_DECISIONS.includes(decision)) {
+    throw new Error("gate decision must be 'allow', 'deny' or 'pending'");
+  }
+  const reasonValue = value['reason'];
+  let reason: string | undefined;
+  if (reasonValue !== undefined) {
+    if (
+      typeof reasonValue !== 'string' ||
+      reasonValue.length === 0 ||
+      reasonValue.length > MAX_REASON_LENGTH
+    ) {
+      throw new Error(`gate decision reason must be a non-empty string of at most ${MAX_REASON_LENGTH} characters`);
+    }
+    reason = reasonValue;
+  }
+  return Object.freeze({
+    decision: decision as ExtensionGateDecision['decision'],
+    ...(reason === undefined ? {} : { reason }),
+  });
+}
+
+/**
+ * Build an approval gate that asks an external HTTP system for its decision.
+ *
+ * The request is POSTed as the approval request JSON; the system answers a JSON
+ * object `{"decision":"allow"|"deny"|"pending","reason"?:string}`. `token` is
+ * sent as a bearer credential and is never echoed into errors or decisions.
+ */
+export function createWebhookExtensionGate(options: WebhookExtensionGateOptions): ExtensionLifecycleGate {
+  if (!isPlainObject(options)) {
+    throw new ConfigError('extensionApprovalGate', 'must be an object');
+  }
+  for (const key of Object.keys(options)) {
+    if (!WEBHOOK_OPTION_KEYS.has(key)) {
+      throw new ConfigError(`extensionApprovalGate.${key}`, 'is not a supported field');
+    }
+  }
+  const url = options['url'];
+  if (typeof url !== 'string' || url.length === 0 || url.length > MAX_WEBHOOK_URL_LENGTH) {
+    throw new ConfigError('extensionApprovalGate.url', 'must be a non-empty URL string');
+  }
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(url);
+  } catch {
+    throw new ConfigError('extensionApprovalGate.url', 'must be an absolute URL');
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new ConfigError('extensionApprovalGate.url', "must use the 'http' or 'https' protocol");
+  }
+  const tokenValue = options['token'];
+  let token: string | undefined;
+  if (tokenValue !== undefined) {
+    if (
+      typeof tokenValue !== 'string' ||
+      tokenValue.length === 0 ||
+      tokenValue.length > MAX_WEBHOOK_TOKEN_LENGTH
+    ) {
+      throw new ConfigError('extensionApprovalGate.token', 'must be a non-empty string');
+    }
+    token = tokenValue;
+  }
+  const timeoutValue = options['timeoutMs'];
+  let timeoutMs = DEFAULT_EXTENSION_APPROVAL_TIMEOUT_MS;
+  if (timeoutValue !== undefined) {
+    if (
+      typeof timeoutValue !== 'number' ||
+      !Number.isInteger(timeoutValue) ||
+      timeoutValue < 1 ||
+      timeoutValue > MAX_EXTENSION_APPROVAL_TIMEOUT_MS
+    ) {
+      throw new ConfigError(
+        'extensionApprovalGate.timeoutMs',
+        `must be an integer in [1, ${MAX_EXTENSION_APPROVAL_TIMEOUT_MS}]`,
+      );
+    }
+    timeoutMs = timeoutValue;
+  }
+  const fetchValue = options['fetch'];
+  let fetchImpl: WebhookGateFetch;
+  if (fetchValue === undefined) {
+    fetchImpl = globalThis.fetch as WebhookGateFetch;
+  } else if (typeof fetchValue === 'function') {
+    fetchImpl = fetchValue as WebhookGateFetch;
+  } else {
+    throw new ConfigError('extensionApprovalGate.fetch', 'must be a function');
+  }
+  return Object.freeze({
+    async authorize(request: ExtensionLifecycleApprovalRequest): Promise<ExtensionGateDecision> {
+      const headers: Record<string, string> = {
+        'content-type': 'application/json',
+        accept: 'application/json',
+      };
+      if (token !== undefined) headers['authorization'] = `Bearer ${token}`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => {
+        controller.abort();
+      }, timeoutMs);
+      try {
+        const response = await fetchImpl(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(request),
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          throw new Error(`approval webhook answered HTTP ${response.status}`);
+        }
+        return parseExtensionGateDecision(await response.json());
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  });
+}
+
+/** In-process approval ledger with bounded size and immutable records. */
+export class ExtensionApprovalLedger {
+  readonly #records = new Map<string, ExtensionApprovalRecord>();
+  readonly #maxRecords: number;
+
+  constructor(maxRecords: number = MAX_EXTENSION_APPROVAL_RECORDS) {
+    this.#maxRecords = maxRecords;
+  }
+
+  /** Every record in insertion order, oldest first. */
+  list(): readonly ExtensionApprovalRecord[] {
+    return Object.freeze([...this.#records.values()]);
+  }
+
+  /** One record, or `null` when the id is unknown. */
+  get(approvalId: string): ExtensionApprovalRecord | null {
+    return this.#records.get(approvalId) ?? null;
+  }
+
+  /** Open a pending record; evicts the oldest decided one when the cap is reached. */
+  open(input: OpenExtensionApprovalInput): ExtensionApprovalRecord {
+    if (this.#records.size >= this.#maxRecords) {
+      const evictable = [...this.#records.values()].find((record) => record.state !== 'pending');
+      if (evictable === undefined) {
+        throw new NovaError(
+          'E_EXTENSION_APPROVAL_LIMIT',
+          'extension approval queue is full of pending requests',
+          { maxRecords: this.#maxRecords },
+        );
+      }
+      this.#records.delete(evictable.id);
+    }
+    const record: ExtensionApprovalRecord = Object.freeze({
+      id: input.id,
+      slotId: input.slotId,
+      action: input.action,
+      version: input.version,
+      nodeId: input.nodeId,
+      details: input.details,
+      state: 'pending',
+      requestedAt: input.requestedAt,
+      ...(input.requestReason === undefined ? {} : { requestReason: input.requestReason }),
+    });
+    this.#records.set(record.id, record);
+    return record;
+  }
+
+  /** Move one pending record to approved or rejected. */
+  decide(approvalId: string, input: DecideExtensionApprovalInput): ExtensionApprovalRecord {
+    const current = this.#require(approvalId);
+    if (current.state !== 'pending') {
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_STATE',
+        `extension approval ${approvalId} is already ${current.state}`,
+        { approvalId, state: current.state },
+      );
+    }
+    const next: ExtensionApprovalRecord = Object.freeze({
+      ...current,
+      state: input.state,
+      decidedAt: input.decidedAt,
+      ...(input.decidedBy === undefined ? {} : { decidedBy: input.decidedBy }),
+      ...(input.reason === undefined ? {} : { reason: input.reason }),
+    });
+    this.#records.set(approvalId, next);
+    return next;
+  }
+
+  /** Stamp a successful execution on an approved record. */
+  complete(approvalId: string, executedAt: number): ExtensionApprovalRecord {
+    const current = this.#require(approvalId);
+    const next: ExtensionApprovalRecord = Object.freeze({ ...current, executedAt });
+    this.#records.set(approvalId, next);
+    return next;
+  }
+
+  /** Mark an approved record whose execution failed. */
+  fail(approvalId: string, executedAt: number, failureCode: NovaErrorCode): ExtensionApprovalRecord {
+    const current = this.#require(approvalId);
+    const next: ExtensionApprovalRecord = Object.freeze({
+      ...current,
+      state: 'failed',
+      executedAt,
+      failureCode,
+    });
+    this.#records.set(approvalId, next);
+    return next;
+  }
+
+  #require(approvalId: string): ExtensionApprovalRecord {
+    const record = this.#records.get(approvalId);
+    if (record === undefined) {
+      throw new NovaError('E_NOT_FOUND', `extension approval ${approvalId} is not known`, {
+        approvalId,
+      });
+    }
+    return record;
+  }
+}

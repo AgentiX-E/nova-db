@@ -6626,6 +6626,91 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6bj corrections (extension lifecycle approval gates: human-in-the-loop and external-system authorization)
+
+- **Gap.** D-N6bi drove every lifecycle action straight from the control route into the
+  upstream manager, so a deployment could not require a human review or an external
+  change-management system to approve an install before the tarball download, nor gate
+  load, start, stop, restart, unload, uninstall or rolling update per action.
+- **Implementation.** `packages/node/src/http/extension-approvals.ts` adds
+  `EXTENSION_LIFECYCLE_ACTIONS` (the eight upstream actions),
+  `DEFAULT_EXTENSION_APPROVAL_TIMEOUT_MS` (10000), `MAX_EXTENSION_APPROVAL_TIMEOUT_MS`
+  (60000), `MAX_EXTENSION_APPROVAL_RECORDS` (500), `parseExtensionApprovalSettings`
+  (closed `{gate, actions?}`; `gate` must provide `authorize`; `actions` is a non-empty
+  unique subset of the eight actions and defaults to all of them),
+  `parseExtensionApprovalDecisionBody` (closed `{decidedBy?, reason?}` with length
+  bounds 128/1024), `parseExtensionGateDecision` (closed
+  `{decision: "allow" | "deny" | "pending", reason?}`),
+  `createWebhookExtensionGate` (closed `{url, token?, timeoutMs?, fetch?}`: validates an
+  absolute `http`/`https` URL, a non-empty token, an integer timeout in `[1, 60000]` and
+  an optional fetch; POSTs the approval request JSON, sends the token only as
+  `authorization: Bearer`, enforces the timeout with an `AbortController`, rejects
+  non-2xx answers and validates the decision) and `ExtensionApprovalLedger` (in-process
+  immutable records kept in insertion order; at the 500-record cap it evicts the oldest
+  decided record and refuses a new pending record with `E_EXTENSION_APPROVAL_LIMIT` when
+  every record is pending). `ExtensionLifecycleSettings.approvals` is parsed by
+  `parseExtensionLifecycleSettings` and stored on `ExtensionLifecycleSurface`. Before any
+  manager call, a gated action has `gate.authorize(request)` invoked with `{id,
+  slotId, action, version, nodeId, requestedAt, details}`; `allow` runs the action,
+  `deny` raises `403 E_EXTENSION_APPROVAL_DENIED` with `context.reason`, `pending`
+  stores a pending approval (with `requestReason` when the gate gave a reason) and
+  answers `202 {approval}`, and a throwing, non-Error or malformed gate answer raises
+  `502 E_EXTENSION_APPROVAL_GATE_FAILED` with `context.gateError` and never runs the
+  action. `ExtensionLifecycleOutcome<T>` makes action methods return
+  `{status: "completed", value}` or `{status: "pending", approval}`. Four routes are
+  added under `/control/extensions/lifecycle/approvals`: `GET` list, `GET /:approvalId`,
+  `POST /:approvalId/approve` and `POST /:approvalId/reject`. Approving moves the record
+  to `approved` before executing, replays the deferred action through the same
+  closed-body parsers and returns `{approval, snapshot}` or `{approval, rollout}` with
+  `executedAt`; when replay refuses, the record becomes `failed` with `executedAt` and
+  `failureCode` (the NovaError code, or `E_INTERNAL` for non-NovaError failures) and the
+  refusal is rethrown unchanged. Rejecting stores `rejected` with `decidedAt`,
+  `decidedBy` and `reason` and returns `{approval}`. A decision on a non-pending record
+  raises `409 E_EXTENSION_APPROVAL_STATE` with `context.state`; unknown ids raise `404
+  E_NOT_FOUND` with `context.approvalId`. `packages/node/src/errors.ts` adds
+  `E_EXTENSION_APPROVAL_DENIED` (403), `E_EXTENSION_APPROVAL_STATE` (409),
+  `E_EXTENSION_APPROVAL_GATE_FAILED` (502, retryable) and `E_EXTENSION_APPROVAL_LIMIT`
+  (429, retryable); `packages/node/src/index.ts` exports the new API.
+  `packages/node/test/extension-approvals.test.ts` adds 11 real tests with no mocks.
+- **Semantics and boundaries.** The gate runs before the lifecycle manager, so a pending
+  or denied install writes no file and sends no registry request; `allow` and an
+  un-gated action keep the D-N6bi response. Gated actions are selected by the parsed
+  `actions` list; an action outside it bypasses the gate entirely. The gate covers all
+  eight actions (install, load, start, stop, unload, restart, uninstall, rollingUpdate)
+  and the approval never re-consults the gate when replayed, so approval executes once.
+  A restart without a version records the current snapshot version, or the empty string
+  when the slot has no record yet. Approval records, like lifecycle state, are
+  process-local and lost on restart; a deployment that needs durable decisions or
+  multi-node consistency supplies its own gate that persists or consults the external
+  system before answering `allow`/`deny`/`pending`, and the HTTP webhook gate is the
+  built-in integration point. The webhook token is sent only in the request header and
+  never echoed into decisions, records or error contexts. When the ledger is full of
+  pending records new gated requests answer `429 E_EXTENSION_APPROVAL_LIMIT`; decided
+  records are evicted oldest-first. The upstream SuperAdmin control routes, durable
+  approval storage and cross-node shared approval ledgers remain unwired.
+- **Tests and evidence.** The new test file covers the settings, decision-body and
+  gate-decision parser matrices, provider validation and an injected fetch, a real
+  external webhook HTTP server driving allow, pending, deny, non-2xx, invalid JSON,
+  invalid decision and timeout, ledger capacity eviction and every state transition,
+  a pending install making zero registry requests until approved and then completing
+  through a real local npm registry, deny/allow/malformed/throwing gate answers mapped
+  to catalogue problems, all eight actions deferring and replaying after approval
+  (including rolling update with and without package options), action filtering,
+  missing-lifecycle 503 and unknown-id 404 responses, malformed approve/reject bodies,
+  and both failed-execution branches (`E_INTERNAL` and
+  `E_EXTENSION_LIFECYCLE_UNKNOWN_VERSION`). `npm run verify` exits 0 with 1228 tests
+  (1227 pass, one `psql` skip, zero fail), 153/153 source files at or above 95 percent
+  in every dimension (125 at 100 percent; `extension-approvals.ts`,
+  `extension-lifecycle.ts` and `errors.ts` 100/100/100/100, `server.ts`
+  99.55/99.55/100/98.49), lint clean across 351 modules and layout gate 11 packages with
+  zero deviations; `npm run verify:sparql` readback is unchanged.
+- **Honest remaining.** Approval records are process-local with no durable store, no
+  TTL, no per-actor authorization beyond the caller-supplied `decidedBy`, and no shared
+  cross-node ledger; the webhook gate is request/response only with no callback-based
+  asynchronous approval beyond the pending-then-decide flow; lifecycle state, rollout
+  ledgers, SuperAdmin routes, RIF, D-O3, Workbench/AI ablations and the npm release
+  remain open.
+
 ## D-N6bi corrections (extension lifecycle control over the upstream manager)
 
 - **Gap.** D-N6bg wired the upstream release manifest watcher, but the 3.3.0

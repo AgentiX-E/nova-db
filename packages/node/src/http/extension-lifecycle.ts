@@ -17,6 +17,7 @@
  * from the manager, the downloader and the loader is translated into a named
  * catalogue error carrying the upstream code as context.
  */
+import { randomUUID } from 'node:crypto';
 import {
   ExtensionDownloadError,
   ExtensionLifecycleError,
@@ -44,6 +45,30 @@ export type {
 } from '@agentix-e/db-node/extension';
 import { isPlainObject } from '../envelope.ts';
 import { ConfigError, NovaError, type NovaErrorCode } from '../errors.ts';
+import {
+  ExtensionApprovalLedger,
+  parseExtensionApprovalDecisionBody,
+  parseExtensionApprovalSettings,
+  parseExtensionGateDecision,
+  type ExtensionApprovalRecord,
+  type ExtensionApprovalSettings,
+  type ExtensionGateDecision,
+  type ExtensionLifecycleAction,
+  type ExtensionLifecycleApprovalRequest,
+  type ResolvedExtensionApprovalSettings,
+} from './extension-approvals.ts';
+export type {
+  ExtensionApprovalDecisionBody,
+  ExtensionApprovalRecord,
+  ExtensionApprovalSettings,
+  ExtensionApprovalState,
+  ExtensionGateDecision,
+  ExtensionLifecycleAction,
+  ExtensionLifecycleApprovalRequest,
+  ExtensionLifecycleGate,
+  ResolvedExtensionApprovalSettings,
+} from './extension-approvals.ts';
+export { EXTENSION_LIFECYCLE_ACTIONS } from './extension-approvals.ts';
 import { EXTENSION_SLOT_IDS, EXTENSION_VERSION_PATTERN } from './extension-upgrades.ts';
 
 /** The host identity handed to every lifecycle hook. */
@@ -73,6 +98,7 @@ const SETTINGS_KEYS = new Set([
   'fetch',
   'downloader',
   'coordinator',
+  'approvals',
 ]);
 const REGISTRY_KEYS = new Set(['name', 'scope', 'url', 'auth']);
 const BEARER_AUTH_KEYS = new Set(['type', 'token']);
@@ -106,13 +132,38 @@ export interface ExtensionLifecycleSettings {
   readonly downloader?: ExtensionDownloader;
   /** Custom rollout confirmation ledger replacing the in-process one. */
   readonly coordinator?: IExtensionRolloutCoordinator;
+  /** Optional approval gate checked before lifecycle actions. */
+  readonly approvals?: ExtensionApprovalSettings;
 }
 
 /** Settings after parsing, with `nodeId` and `rootDirectory` materialised. */
 export interface ResolvedExtensionLifecycleSettings extends ExtensionLifecycleSettings {
   readonly nodeId: string;
   readonly rootDirectory: string;
+  readonly approvals?: ResolvedExtensionApprovalSettings;
 }
+
+/** An action that waited for approval instead of running immediately. */
+export interface ExtensionLifecyclePendingOutcome {
+  readonly status: 'pending';
+  readonly approval: ExtensionApprovalRecord;
+}
+
+/** Result of a gated lifecycle action: either the manager outcome or a pending approval. */
+export type ExtensionLifecycleOutcome<T> =
+  | { readonly status: 'completed'; readonly value: T }
+  | ExtensionLifecyclePendingOutcome;
+
+/** Outcome of approving a pending request: the decided record and what the action returned. */
+export type ExtensionApprovalResolution =
+  | {
+      readonly approval: ExtensionApprovalRecord;
+      readonly snapshot: ExtensionLifecycleSnapshot;
+    }
+  | {
+      readonly approval: ExtensionApprovalRecord;
+      readonly rollout: ExtensionLifecycleRollingUpdateResult;
+    };
 
 /** Parsed `POST /control/extensions/lifecycle/:slotId/install` body. */
 export interface ExtensionLifecycleInstallBody {
@@ -343,6 +394,10 @@ export function parseExtensionLifecycleSettings(
     maxTarballBytes = raw;
   }
   const coordinator = value['coordinator'] === undefined ? undefined : parseCoordinator(value['coordinator']);
+  const approvals =
+    value['approvals'] === undefined
+      ? undefined
+      : parseExtensionApprovalSettings(value['approvals']);
   return Object.freeze({
     nodeId,
     rootDirectory,
@@ -352,6 +407,7 @@ export function parseExtensionLifecycleSettings(
     ...(defaultRegistry === undefined ? {} : { defaultRegistry }),
     ...(maxTarballBytes === undefined ? {} : { maxTarballBytes }),
     ...(coordinator === undefined ? {} : { coordinator }),
+    ...(approvals === undefined ? {} : { approvals }),
   });
 }
 
@@ -537,6 +593,8 @@ export function translateExtensionLifecycleError(error: unknown): unknown {
 export class ExtensionLifecycleSurface {
   readonly #nodeId: string;
   readonly #manager: ExtensionLifecycleManager;
+  readonly #approvals: ResolvedExtensionApprovalSettings | null;
+  readonly #approvalLedger = new ExtensionApprovalLedger();
 
   constructor(settings: ExtensionLifecycleSettings, defaultRootDirectory: string) {
     const parsed = parseExtensionLifecycleSettings(settings, defaultRootDirectory);
@@ -549,6 +607,7 @@ export class ExtensionLifecycleSurface {
         ...(parsed.maxTarballBytes === undefined ? {} : { maxTarballBytes: parsed.maxTarballBytes }),
       });
     this.#nodeId = parsed.nodeId;
+    this.#approvals = parsed.approvals ?? null;
     this.#manager = new ExtensionLifecycleManager({
       nodeId: this.#nodeId,
       context: createExtensionContext({ host: EXTENSION_HOST_IDENTITY }),
@@ -593,49 +652,250 @@ export class ExtensionLifecycleSurface {
     return trail.length <= limit ? trail : trail.slice(trail.length - limit);
   }
 
+  /**
+   * Consult the configured approval gate, if this action is gated.
+   *
+   * `allow` runs the action and returns its value; `deny` raises
+   * `E_EXTENSION_APPROVAL_DENIED`; `pending` opens a ledger record and
+   * returns it without touching the manager. Unlisted actions and surfaces
+   * without a gate run directly.
+   */
+  async #gate<T>(
+    slotId: string,
+    action: ExtensionLifecycleAction,
+    version: string,
+    details: Readonly<Record<string, unknown>>,
+    run: () => Promise<T>,
+  ): Promise<ExtensionLifecycleOutcome<T>> {
+    const approvals = this.#approvals;
+    if (approvals === null || !approvals.actions.includes(action)) {
+      return { status: 'completed', value: await this.#run(run) };
+    }
+    const request: ExtensionLifecycleApprovalRequest = Object.freeze({
+      id: randomUUID(),
+      slotId,
+      action,
+      version,
+      nodeId: this.#nodeId,
+      requestedAt: Date.now(),
+      details: Object.freeze({ ...details }),
+    });
+    let decision: ExtensionGateDecision;
+    try {
+      decision = parseExtensionGateDecision(await approvals.gate.authorize(request));
+    } catch (error) {
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_GATE_FAILED',
+        `extension approval gate failed for ${action} on slot ${slotId}`,
+        {
+          slotId,
+          action,
+          version,
+          gateError: error instanceof Error ? error.message : String(error),
+        },
+      );
+    }
+    if (decision.decision === 'allow') {
+      return { status: 'completed', value: await this.#run(run) };
+    }
+    if (decision.decision === 'deny') {
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_DENIED',
+        decision.reason === undefined
+          ? `extension approval gate denied ${action} on slot ${slotId}`
+          : `extension approval gate denied ${action} on slot ${slotId}: ${decision.reason}`,
+        {
+          slotId,
+          action,
+          version,
+          ...(decision.reason === undefined ? {} : { reason: decision.reason }),
+        },
+      );
+    }
+    const approval = this.#approvalLedger.open({
+      id: request.id,
+      slotId,
+      action,
+      version,
+      nodeId: this.#nodeId,
+      details: request.details,
+      requestedAt: request.requestedAt,
+      ...(decision.reason === undefined ? {} : { requestReason: decision.reason }),
+    });
+    return { status: 'pending', approval };
+  }
+
+  async #executeApproved(
+    approval: ExtensionApprovalRecord,
+  ): Promise<ExtensionLifecycleSnapshot | ExtensionLifecycleRollingUpdateResult> {
+    switch (approval.action) {
+      case 'install': {
+        const request = parseExtensionLifecycleInstallBody(approval.details);
+        return this.#run(() => this.#manager.install(approval.slotId, request));
+      }
+      case 'load': {
+        const request = parseExtensionLifecycleVersionBody(approval.details);
+        return this.#run(() => this.#manager.load(approval.slotId, request.version));
+      }
+      case 'start': {
+        const request = parseExtensionLifecycleVersionBody(approval.details);
+        return this.#run(() => this.#manager.start(approval.slotId, request.version));
+      }
+      case 'stop': {
+        const request = parseExtensionLifecycleVersionBody(approval.details);
+        return this.#run(() => this.#manager.stop(approval.slotId, request.version));
+      }
+      case 'unload': {
+        const request = parseExtensionLifecycleVersionBody(approval.details);
+        return this.#run(() => this.#manager.unload(approval.slotId, request.version));
+      }
+      case 'restart': {
+        const request = parseExtensionLifecycleRestartBody(approval.details);
+        return this.#run(() =>
+          request.version === undefined
+            ? this.#manager.restart(approval.slotId)
+            : this.#manager.restart(approval.slotId, request.version),
+        );
+      }
+      case 'uninstall': {
+        const request = parseExtensionLifecycleVersionBody(approval.details);
+        return this.#run(() => this.#manager.uninstall(approval.slotId, request.version));
+      }
+      case 'rollingUpdate': {
+        const request = parseExtensionLifecycleRollingUpdateBody(approval.details);
+        return this.#run(() =>
+          this.#manager.rollingUpdate(approval.slotId, {
+            version: request.version,
+            nodes: request.nodes,
+            ...(request.policy === undefined ? {} : { policy: request.policy }),
+            ...(request.packageName === undefined ? {} : { packageName: request.packageName }),
+            ...(request.registry === undefined ? {} : { registry: request.registry }),
+            ...(request.entry === undefined ? {} : { entry: request.entry }),
+          }),
+        );
+      }
+    }
+  }
+
+  /** Approval records this node holds, oldest first. */
+  approvals(): readonly ExtensionApprovalRecord[] {
+    return this.#approvalLedger.list();
+  }
+
+  /** One approval record, or `null` when the id is unknown. */
+  approval(approvalId: string): ExtensionApprovalRecord | null {
+    return this.#approvalLedger.get(approvalId);
+  }
+
+  /** Approve one pending request and execute the action it was waiting for. */
+  async approve(approvalId: string, body: unknown): Promise<ExtensionApprovalResolution> {
+    const decision = parseExtensionApprovalDecisionBody(body);
+    const approved = this.#approvalLedger.decide(approvalId, {
+      state: 'approved',
+      decidedAt: Date.now(),
+      ...(decision.decidedBy === undefined ? {} : { decidedBy: decision.decidedBy }),
+      ...(decision.reason === undefined ? {} : { reason: decision.reason }),
+    });
+    try {
+      const value = await this.#executeApproved(approved);
+      const completed = this.#approvalLedger.complete(approvalId, Date.now());
+      if (approved.action === 'rollingUpdate') {
+        return {
+          approval: completed,
+          rollout: value as ExtensionLifecycleRollingUpdateResult,
+        };
+      }
+      return {
+        approval: completed,
+        snapshot: value as ExtensionLifecycleSnapshot,
+      };
+    } catch (error) {
+      const failureCode: NovaErrorCode = error instanceof NovaError ? error.code : 'E_INTERNAL';
+      this.#approvalLedger.fail(approvalId, Date.now(), failureCode);
+      throw error;
+    }
+  }
+
+  /** Reject one pending request without executing its action. */
+  reject(approvalId: string, body: unknown): ExtensionApprovalRecord {
+    const decision = parseExtensionApprovalDecisionBody(body);
+    return this.#approvalLedger.decide(approvalId, {
+      state: 'rejected',
+      decidedAt: Date.now(),
+      ...(decision.decidedBy === undefined ? {} : { decidedBy: decision.decidedBy }),
+      ...(decision.reason === undefined ? {} : { reason: decision.reason }),
+    });
+  }
+
   /** Download, verify and unpack one version into the slot directory. */
   async install(
     slotId: string,
     body: unknown,
-  ): Promise<ExtensionLifecycleSnapshot> {
+  ): Promise<ExtensionLifecycleOutcome<ExtensionLifecycleSnapshot>> {
     this.#assertSlot(slotId);
     const request = parseExtensionLifecycleInstallBody(body);
-    return this.#run(() => this.#manager.install(slotId, request));
+    return this.#gate(slotId, 'install', request.version, { ...request }, () =>
+      this.#manager.install(slotId, request),
+    );
   }
 
   /** Run the standby load hooks for one installed version. */
-  async load(slotId: string, body: unknown): Promise<ExtensionLifecycleSnapshot> {
+  async load(
+    slotId: string,
+    body: unknown,
+  ): Promise<ExtensionLifecycleOutcome<ExtensionLifecycleSnapshot>> {
     this.#assertSlot(slotId);
     const request = parseExtensionLifecycleVersionBody(body);
-    return this.#run(() => this.#manager.load(slotId, request.version));
+    return this.#gate(slotId, 'load', request.version, { ...request }, () =>
+      this.#manager.load(slotId, request.version),
+    );
   }
 
   /** Start one version, loading it first when it is not in standby. */
-  async start(slotId: string, body: unknown): Promise<ExtensionLifecycleSnapshot> {
+  async start(
+    slotId: string,
+    body: unknown,
+  ): Promise<ExtensionLifecycleOutcome<ExtensionLifecycleSnapshot>> {
     this.#assertSlot(slotId);
     const request = parseExtensionLifecycleVersionBody(body);
-    return this.#run(() => this.#manager.start(slotId, request.version));
+    return this.#gate(slotId, 'start', request.version, { ...request }, () =>
+      this.#manager.start(slotId, request.version),
+    );
   }
 
   /** Stop the active version and release its serving resources. */
-  async stop(slotId: string, body: unknown): Promise<ExtensionLifecycleSnapshot> {
+  async stop(
+    slotId: string,
+    body: unknown,
+  ): Promise<ExtensionLifecycleOutcome<ExtensionLifecycleSnapshot>> {
     this.#assertSlot(slotId);
     const request = parseExtensionLifecycleVersionBody(body);
-    return this.#run(() => this.#manager.stop(slotId, request.version));
+    return this.#gate(slotId, 'stop', request.version, { ...request }, () =>
+      this.#manager.stop(slotId, request.version),
+    );
   }
 
   /** Unload the standby version and release its standby resources. */
-  async unload(slotId: string, body: unknown): Promise<ExtensionLifecycleSnapshot> {
+  async unload(
+    slotId: string,
+    body: unknown,
+  ): Promise<ExtensionLifecycleOutcome<ExtensionLifecycleSnapshot>> {
     this.#assertSlot(slotId);
     const request = parseExtensionLifecycleVersionBody(body);
-    return this.#run(() => this.#manager.unload(slotId, request.version));
+    return this.#gate(slotId, 'unload', request.version, { ...request }, () =>
+      this.#manager.unload(slotId, request.version),
+    );
   }
 
   /** Re-run the hooks of the current state with fresh resource scopes. */
-  async restart(slotId: string, body: unknown): Promise<ExtensionLifecycleSnapshot> {
+  async restart(
+    slotId: string,
+    body: unknown,
+  ): Promise<ExtensionLifecycleOutcome<ExtensionLifecycleSnapshot>> {
     this.#assertSlot(slotId);
     const request = parseExtensionLifecycleRestartBody(body);
-    return this.#run(() =>
+    const version = request.version ?? this.#manager.snapshot(slotId)?.version ?? '';
+    return this.#gate(slotId, 'restart', version, { ...request }, () =>
       request.version === undefined
         ? this.#manager.restart(slotId)
         : this.#manager.restart(slotId, request.version),
@@ -643,20 +903,25 @@ export class ExtensionLifecycleSurface {
   }
 
   /** Remove one installed version that is neither loaded nor active. */
-  async uninstall(slotId: string, body: unknown): Promise<ExtensionLifecycleSnapshot> {
+  async uninstall(
+    slotId: string,
+    body: unknown,
+  ): Promise<ExtensionLifecycleOutcome<ExtensionLifecycleSnapshot>> {
     this.#assertSlot(slotId);
     const request = parseExtensionLifecycleVersionBody(body);
-    return this.#run(() => this.#manager.uninstall(slotId, request.version));
+    return this.#gate(slotId, 'uninstall', request.version, { ...request }, () =>
+      this.#manager.uninstall(slotId, request.version),
+    );
   }
 
   /** Load a version in standby, report the outcome and promote when the policy holds. */
   async rollingUpdate(
     slotId: string,
     body: unknown,
-  ): Promise<ExtensionLifecycleRollingUpdateResult> {
+  ): Promise<ExtensionLifecycleOutcome<ExtensionLifecycleRollingUpdateResult>> {
     this.#assertSlot(slotId);
     const request = parseExtensionLifecycleRollingUpdateBody(body);
-    return this.#run(() =>
+    return this.#gate(slotId, 'rollingUpdate', request.version, { ...request }, () =>
       this.#manager.rollingUpdate(slotId, {
         version: request.version,
         nodes: request.nodes,
