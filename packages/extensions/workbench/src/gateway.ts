@@ -16,13 +16,17 @@ import { parseDataSortQuery } from './sort.ts';
 import { parseWindowQuery } from './window.ts';
 import {
   DEFAULT_EXTENSION_OBSERVATION_LIMIT,
+  DEFAULT_EXTENSION_STREAM_HEARTBEAT_MS,
   DEFAULT_EXTENSION_STREAM_INTERVAL_MS,
   DEFAULT_EXTENSION_STREAM_MAX_EVENTS,
   DEFAULT_EXTENSION_STREAM_TIMEOUT_MS,
+  ExtensionObservationReplayLog,
   MAX_EXTENSION_OBSERVATION_LIMIT,
+  MAX_EXTENSION_STREAM_HEARTBEAT_MS,
   MAX_EXTENSION_STREAM_INTERVAL_MS,
   MAX_EXTENSION_STREAM_MAX_EVENTS,
   MAX_EXTENSION_STREAM_TIMEOUT_MS,
+  MIN_EXTENSION_STREAM_HEARTBEAT_MS,
   MIN_EXTENSION_STREAM_INTERVAL_MS,
   MIN_EXTENSION_STREAM_TIMEOUT_MS,
   WORKBENCH_EXTENSION_APPROVAL_STATES,
@@ -261,6 +265,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
 
       const readExtensionObservation = (): WorkbenchExtensionObservation | null =>
         options.extensionObservation === undefined ? null : options.extensionObservation();
+      const extensionReplay = new ExtensionObservationReplayLog();
       const extensionLimit = (url: URL): number =>
         parseBoundedInt(url, 'limit', DEFAULT_EXTENSION_OBSERVATION_LIMIT, 1, MAX_EXTENSION_OBSERVATION_LIMIT);
 
@@ -353,7 +358,10 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       });
 
       host.add('GET', '/workbench/extensions/stream', (_params, ctx) => {
-        checkQueryKeys(ctx.url, new Set(['limit', 'intervalMs', 'timeoutMs', 'maxEvents', 'delta']));
+        checkQueryKeys(
+          ctx.url,
+          new Set(['limit', 'intervalMs', 'timeoutMs', 'maxEvents', 'delta', 'heartbeatMs']),
+        );
         const limit = extensionLimit(ctx.url);
         const intervalMs = parseBoundedInt(
           ctx.url,
@@ -376,6 +384,13 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           1,
           MAX_EXTENSION_STREAM_MAX_EVENTS,
         );
+        const heartbeatMs = parseBoundedInt(
+          ctx.url,
+          'heartbeatMs',
+          DEFAULT_EXTENSION_STREAM_HEARTBEAT_MS,
+          MIN_EXTENSION_STREAM_HEARTBEAT_MS,
+          MAX_EXTENSION_STREAM_HEARTBEAT_MS,
+        );
         const deltaRaw = ctx.url.searchParams.get('delta');
         if (deltaRaw !== null && deltaRaw !== 'true' && deltaRaw !== 'false') {
           throw new NovaError('E_VIEW_BAD_INPUT', "delta must be 'true' or 'false'");
@@ -389,7 +404,9 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             { lastEventId },
           );
         }
-        const initial = extensionObservationStreamSnapshot(readExtensionObservation(), limit);
+        const initialObservation = readExtensionObservation();
+        extensionReplay.record(initialObservation);
+        const initial = extensionObservationStreamSnapshot(initialObservation, limit);
         return {
           status: 200,
           applied: lsn(),
@@ -399,18 +416,29 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
               'content-type': 'text/event-stream; charset=utf-8',
               'cache-control': 'no-store',
               'x-workbench-transport': 'sse',
+              'x-accel-buffering': 'no',
             });
             res.flushHeaders?.();
             let digest = initial.digest;
             let overview = initial.overview;
             let emitted = 0;
             let closed = false;
+            let lastWriteAt = Date.now();
+            let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+            const clearHeartbeat = (): void => {
+              if (heartbeatTimer !== null) {
+                clearTimeout(heartbeatTimer);
+                heartbeatTimer = null;
+              }
+            };
             const writeFrame = (event: string, id: string | null, data: unknown): void => {
+              lastWriteAt = Date.now();
               const idLine = id === null ? '' : `id: ${id}\n`;
               res.write(`${idLine}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
             };
             const finish = (reason: string): void => {
               closed = true;
+              clearHeartbeat();
               writeFrame('closed', null, { reason });
               res.end();
             };
@@ -425,11 +453,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             };
             const emitDelta = (snapshot: typeof initial): void => {
               const delta = extensionObservationDelta({ digest, overview }, snapshot);
-              if (delta === null) {
-                digest = snapshot.digest;
-                overview = snapshot.overview;
-                return;
-              }
+              if (delta === null) return;
               emitted += 1;
               digest = snapshot.digest;
               overview = snapshot.overview;
@@ -437,12 +461,43 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             };
             res.on('close', () => {
               closed = true;
+              clearHeartbeat();
             });
-            if (lastEventId === undefined || lastEventId !== initial.digest) {
+            const scheduleHeartbeat = (): void => {
+              heartbeatTimer = setTimeout(() => {
+                if (Date.now() - lastWriteAt >= heartbeatMs) {
+                  res.write(': heartbeat\n\n');
+                  lastWriteAt = Date.now();
+                }
+                scheduleHeartbeat();
+              }, heartbeatMs);
+            };
+            scheduleHeartbeat();
+            if (lastEventId === undefined) {
               emitSnapshot(initial);
               if (emitted >= maxEvents) {
                 finish('max_events');
                 return;
+              }
+            } else if (lastEventId !== initial.digest) {
+              const chain = deltaEnabled ? extensionReplay.since(lastEventId) : null;
+              if (chain === null) {
+                emitSnapshot(initial);
+                if (emitted >= maxEvents) {
+                  finish('max_events');
+                  return;
+                }
+              } else {
+                const base = extensionObservationStreamSnapshot(chain[0]!.observation, limit);
+                digest = base.digest;
+                overview = base.overview;
+                for (const record of chain.slice(1)) {
+                  emitDelta(extensionObservationStreamSnapshot(record.observation, limit));
+                  if (emitted >= maxEvents) {
+                    finish('max_events');
+                    return;
+                  }
+                }
               }
             }
             const deadline = Date.now() + timeoutMs;
@@ -454,13 +509,15 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
               }
               setTimeout(() => {
                 if (closed) return;
-                let snapshot: typeof initial;
+                let observation: WorkbenchExtensionObservation | null;
                 try {
-                  snapshot = extensionObservationStreamSnapshot(readExtensionObservation(), limit);
+                  observation = readExtensionObservation();
+                  extensionReplay.record(observation);
                 } catch {
                   finish('source_error');
                   return;
                 }
+                const snapshot = extensionObservationStreamSnapshot(observation, limit);
                 if (snapshot.digest !== digest) {
                   if (deltaEnabled) emitDelta(snapshot);
                   else emitSnapshot(snapshot);

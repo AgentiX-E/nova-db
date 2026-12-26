@@ -1051,3 +1051,86 @@ test('workbench extension stream resumes by digest and emits field deltas', asyn
     await registry.close();
   }
 });
+
+test('workbench extension stream emits heartbeat comments over real HTTP', async () => {
+  const ts = await startServer();
+  try {
+    const response = await fetch(
+      `${ts.base}/workbench/extensions/stream?intervalMs=1000&timeoutMs=360&maxEvents=5&heartbeatMs=80`,
+    );
+    assert.equal(response.headers.get('x-accel-buffering'), 'no');
+    const frames = await collectSse(response);
+    assert.equal(frames[0]?.event, 'snapshot');
+    const heartbeats = frames.filter((frame) => frame.event === 'message' && frame.data === '');
+    assert.ok(heartbeats.length >= 2, `heartbeats: ${heartbeats.length}`);
+    assert.equal(heartbeats.every((frame) => frame.id === null), true);
+    assert.equal(frames.filter((frame) => frame.event === 'snapshot').length, 1);
+    const closed = frames[frames.length - 1]!;
+    assert.equal(closed.event, 'closed');
+    assert.deepEqual(JSON.parse(closed.data), { reason: 'timeout' });
+  } finally {
+    await ts.close();
+  }
+});
+
+test('workbench extension stream replays retained deltas after reconnect over real HTTP', async () => {
+  const registry = await startRegistry();
+  registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  const ts = await startServer({
+    extensionLifecycle: {
+      nodeId: 'node-wb-replay',
+      registries: [{ url: registry.url }],
+    },
+  });
+  try {
+    const baselineFrames = await collectSse(
+      await fetch(`${ts.base}/workbench/extensions/stream?maxEvents=1&timeoutMs=2000`),
+    );
+    const baseline = JSON.parse(baselineFrames[0]!.data) as {
+      digest: string;
+      overview: Record<string, unknown>;
+    };
+    const installed = await call(ts.base, 'POST', '/control/extensions/lifecycle/ai/install', {
+      version: '1.0.0',
+    });
+    assert.equal(installed.status, 200, installed.text);
+    const loaded = await call(ts.base, 'POST', '/control/extensions/lifecycle/ai/load', {
+      version: '1.0.0',
+    });
+    assert.equal(loaded.status, 200, loaded.text);
+
+    const replayResponse = await fetch(
+      `${ts.base}/workbench/extensions/stream?intervalMs=500&timeoutMs=3000&maxEvents=1&delta=true`,
+      { headers: { 'last-event-id': baseline.digest } },
+    );
+    const replayFrames = await collectSse(replayResponse);
+    assert.equal(replayFrames.length, 2);
+    assert.equal(replayFrames[0]?.event, 'delta');
+    const delta = JSON.parse(replayFrames[0]!.data) as {
+      from: string;
+      digest: string;
+      changed: string[];
+      patch: Record<string, unknown>;
+    };
+    assert.equal(delta.from, baseline.digest);
+    assert.notEqual(delta.digest, baseline.digest);
+    assert.equal(replayFrames[0]?.id, delta.digest);
+    assert.deepEqual(delta.changed, ['summary', 'slots', 'events']);
+    assert.equal(slotOf(delta.patch, 'ai')['state'], 'loaded');
+
+    const currentFrames = await collectSse(
+      await fetch(`${ts.base}/workbench/extensions/stream?maxEvents=1&timeoutMs=2000`),
+    );
+    const current = JSON.parse(currentFrames[0]!.data) as {
+      digest: string;
+      overview: Record<string, unknown>;
+    };
+    assert.equal(current.digest, delta.digest);
+    assert.deepEqual({ ...baseline.overview, ...delta.patch }, current.overview);
+    assert.equal(replayFrames[1]?.event, 'closed');
+    assert.deepEqual(JSON.parse(replayFrames[1]!.data), { reason: 'max_events' });
+  } finally {
+    await ts.close();
+    await registry.close();
+  }
+});

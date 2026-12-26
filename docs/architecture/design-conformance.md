@@ -6626,6 +6626,58 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6bs corrections (Workbench extension stream heartbeat, replay buffer and Last-Event-ID delta replay)
+
+- **Gap.** The extension observation stream had no traffic while the node was
+  idle, so proxies could time out or buffer an otherwise healthy SSE stream,
+  and a client reconnecting with `Last-Event-ID` after missing changes
+  received a full snapshot instead of the deltas it missed. A change outside
+  the requested `limit` slice also advanced the server's delta baseline,
+  making the next visible delta's `from` unknown to the client and forcing a
+  full reload.
+- **Implementation.** `packages/extensions/workbench/src/observability.ts` adds
+  `DEFAULT_EXTENSION_STREAM_HEARTBEAT_MS` (15000), `MIN_EXTENSION_STREAM_HEARTBEAT_MS`
+  (50), `MAX_EXTENSION_STREAM_HEARTBEAT_MS` (60000), `DEFAULT_EXTENSION_REPLAY_CAPACITY`
+  (16), `MAX_EXTENSION_REPLAY_CAPACITY` (64), the `WorkbenchExtensionReplayRecord`
+  shape and `ExtensionObservationReplayLog` (validated capacity, `record`
+  digest deduplication and oldest-record eviction, `since` returning the
+  retained record through the newest or `null`). `packages/extensions/workbench/src/gateway.ts`
+  adds the `heartbeatMs` query key (`[50, 60000]`, default 15000), the
+  `x-accel-buffering: no` response header, an idle heartbeat that writes
+  `: heartbeat\n\n` comment frames without changing the digest or counting
+  toward `maxEvents`, a per-gateway replay log fed by every initial and polled
+  observation, chained delta replay for a retained `Last-Event-ID` when
+  `delta=true`, and a delta baseline that only advances when a visible delta
+  is emitted.
+- **Semantics and boundaries.** The replay log is in-process, per gateway,
+  bounded to 16 observations by default (64 maximum) and lost on restart; it is
+  not shared across replicas. Only observations the stream actually sampled
+  are retained, so a state change between polls is never replayed on its own.
+  A resume digest that is unknown, evicted or used with `delta=false` answers a
+  full `snapshot`; a digest equal to the current digest still suppresses the
+  first frame. Replay uses the reconnecting request's `limit`, and replay
+  frames count toward `maxEvents` so a long absence closes with `max_events`
+  and continues on the next reconnect. Heartbeats are SSE comment frames with
+  no event id or JSON payload and stop when the stream finishes or the client
+  closes. Polling remains the change source; there is no push bus or cross-tab
+  sharing.
+- **Tests and evidence.** `extension-observability.test.ts` (22 tests) covers
+  the replay log contract, chained `Last-Event-ID` replay across a hidden-slice
+  step, replay capped by `maxEvents`, the `delta=false` snapshot fallback,
+  idle heartbeats and heartbeats skipped while frames flow;
+  `workbench-extensions-http.test.ts` (10 real HTTP tests) covers idle
+  heartbeat comments and reconnect replay of retained deltas over real HTTP
+  with a real registry and lifecycle actions. `npm run verify` exits 0 with
+  1280 tests (1279 pass, one `psql` skip, zero fail), 156/156 files at or
+  above 95 percent in every dimension (128 at 100 percent), lint clean across
+  358 modules and layout gate 11 packages with zero deviations;
+  `npm run verify:sparql` readback is unchanged.
+- **Honest remaining.** The replay log is memory-only per gateway (no
+  persistence, cross-replica sharing or cross-tab sharing), the stream still
+  polls instead of a push bus, heartbeats carry no timestamps or server
+  metadata, and audit cursor pagination, lease gantt durations, interactive
+  timeline zoom and the remaining P1/P2 items stay open.
+
 ## D-N6br corrections (Workbench extension activity timeline and release manifest body)
 
 - **Gap.** The extension panel showed release state only as a manifest path and

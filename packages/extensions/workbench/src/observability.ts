@@ -190,6 +190,21 @@ export const DEFAULT_EXTENSION_STREAM_MAX_EVENTS = 10;
 /** Largest number of snapshots one extension observation stream emits. */
 export const MAX_EXTENSION_STREAM_MAX_EVENTS = 100;
 
+/** Default idle interval after which the extension stream writes an SSE heartbeat comment. */
+export const DEFAULT_EXTENSION_STREAM_HEARTBEAT_MS = 15000;
+
+/** Fastest heartbeat cadence the extension observation stream accepts. */
+export const MIN_EXTENSION_STREAM_HEARTBEAT_MS = 50;
+
+/** Slowest heartbeat cadence the extension observation stream accepts. */
+export const MAX_EXTENSION_STREAM_HEARTBEAT_MS = 60000;
+
+/** Observations kept by default for `Last-Event-ID` replay on the extension stream. */
+export const DEFAULT_EXTENSION_REPLAY_CAPACITY = 16;
+
+/** Largest number of observations a replay log retains. */
+export const MAX_EXTENSION_REPLAY_CAPACITY = 64;
+
 /** Top-level overview fields a delta frame may replace, in fixed order. */
 export const EXTENSION_OBSERVATION_FIELDS = Object.freeze([
   'available',
@@ -378,6 +393,74 @@ export function extensionObservationStreamSnapshot(
 /** Whether a value is a well-formed content-addressed observation event id. */
 export function isExtensionObservationEventId(value: string): boolean {
   return EXTENSION_OBSERVATION_EVENT_ID_PATTERN.test(value);
+}
+
+/** One observation retained for replay under its content-addressed digest. */
+export interface WorkbenchExtensionReplayRecord {
+  readonly digest: string;
+  readonly observation: WorkbenchExtensionObservation | null;
+}
+
+/**
+ * Bounded, deduplicated history of observations a gateway sampled. Stream
+ * connections share one log so a client that reconnects with `Last-Event-ID`
+ * receives the deltas it missed between its digest and the current state
+ * instead of a fresh snapshot. Consecutive identical digests collapse into one
+ * record; the oldest record is dropped once `capacity` is reached, after which
+ * a resume marker for that digest falls back to a snapshot.
+ */
+export class ExtensionObservationReplayLog {
+  readonly #capacity: number;
+  readonly #records: WorkbenchExtensionReplayRecord[] = [];
+
+  constructor(capacity: number = DEFAULT_EXTENSION_REPLAY_CAPACITY) {
+    if (
+      typeof capacity !== 'number' ||
+      !Number.isInteger(capacity) ||
+      capacity < 1 ||
+      capacity > MAX_EXTENSION_REPLAY_CAPACITY
+    ) {
+      throw new NovaError(
+        'E_VIEW_BAD_INPUT',
+        `extension replay capacity must be an integer between 1 and ${MAX_EXTENSION_REPLAY_CAPACITY}`,
+      );
+    }
+    this.#capacity = capacity;
+  }
+
+  /** Largest number of records this log retains. */
+  get capacity(): number {
+    return this.#capacity;
+  }
+
+  /** Records currently retained, newest last. */
+  get size(): number {
+    return this.#records.length;
+  }
+
+  /**
+   * Record an observation when its digest differs from the newest record.
+   * Returns the observation's content-addressed digest.
+   */
+  record(observation: WorkbenchExtensionObservation | null): string {
+    const digest = extensionObservationDigest(observation);
+    const newest = this.#records[this.#records.length - 1];
+    if (newest !== undefined && newest.digest === digest) return digest;
+    this.#records.push(Object.freeze({ digest, observation }));
+    if (this.#records.length > this.#capacity) this.#records.shift();
+    return digest;
+  }
+
+  /**
+   * Retained records starting at the record with `digest`, oldest first, so
+   * the first entry reconstructs the client's last known overview. Returns
+   * `null` when the digest is unknown or was evicted.
+   */
+  since(digest: string): readonly WorkbenchExtensionReplayRecord[] | null {
+    const index = this.#records.findIndex((record) => record.digest === digest);
+    if (index < 0) return null;
+    return this.#records.slice(index);
+  }
 }
 
 function canonicalFieldValue(value: unknown): string {

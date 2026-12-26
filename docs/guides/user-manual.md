@@ -2624,6 +2624,8 @@ decidable, the request principal decides through the same governance policy as t
 control routes (D-N6bn), and the stream still polls the in-process observation source
 without a push bus or `Last-Event-ID` resume.
 
+Workbench extension stream heartbeat, replay buffer and Last-Event-ID delta replay (D-N6bs) harden the same stream. `GET /workbench/extensions/stream` accepts one more closed query key, `heartbeatMs` in `[50, 60000]` (default 15000); unknown keys still answer `400 E_VALIDATION_FAILED` and out-of-range values `422 E_VIEW_BAD_INPUT`. The response carries `x-accel-buffering: no` and, while no frame has been written for `heartbeatMs`, writes `: heartbeat` SSE comment frames that change neither the digest nor the `maxEvents` count and stop when the stream closes or the client disconnects. Each gateway keeps a bounded in-process replay log of sampled observations (16 by default, 64 maximum). When `delta=true` and `Last-Event-ID` names a digest still in that log, the stream first replays the retained changes as chained `delta` frames (each `from` equals the digest the client last rendered, skipping changes that fall outside the visible `limit` slices, counting toward `maxEvents`) before continuing live; an unknown or evicted digest, or `delta=false`, still receives a full `snapshot`. A hidden change outside the visible slices no longer advances the emitted delta baseline, so the next visible delta remains applicable to the digest the client holds instead of forcing a reload.
+
 Workbench extension activity timeline and release manifest body (D-N6br) add a
 shared time view and a manifest text preview. `GET /workbench/extensions` keeps
 its shape; a configured `releases` object now carries `manifestBody` (`string

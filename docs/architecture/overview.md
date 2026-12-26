@@ -1930,6 +1930,27 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Workbench extension stream heartbeat, replay buffer and Last-Event-ID delta
+replay (D-N6bs). `packages/extensions/workbench/src/observability.ts` adds
+`DEFAULT_EXTENSION_STREAM_HEARTBEAT_MS` (15000), minimum 50 and maximum 60000,
+`DEFAULT_EXTENSION_REPLAY_CAPACITY` (16), `MAX_EXTENSION_REPLAY_CAPACITY` (64),
+`WorkbenchExtensionReplayRecord` and `ExtensionObservationReplayLog`: `record`
+stores an observation under its content digest, collapses consecutive equal
+digests and drops the oldest record past capacity, while `since(digest)` returns
+the retained record through the newest (including the base record) or `null`
+when the digest is unknown or evicted. `packages/extensions/workbench/src/gateway.ts`
+accepts `heartbeatMs` in `[50, 60000]`, sets `x-accel-buffering: no`, writes
+`: heartbeat` comment frames whenever no frame was written for `heartbeatMs`
+(comments keep the digest and do not count toward `maxEvents` and stop when the
+stream finishes or the client closes), and records every sampled observation in
+one replay log per gateway. When `delta=true` and `Last-Event-ID` names a
+retained digest, the stream replays the retained transitions as chained `delta`
+frames before going live (each frame's `from` is the digest the client last
+received; replay frames count toward `maxEvents`), while an unknown or evicted
+digest and `delta=false` still answer a full `snapshot`. A hidden change outside
+the requested limit slice no longer advances the emitted delta baseline, so the
+next visible delta chains from the digest the client still holds.
+
 Workbench extension activity timeline and release manifest body (D-N6br).
 `packages/node/src/http/extension-observation.ts` adds
 `EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT` (4096) and
