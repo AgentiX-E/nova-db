@@ -457,6 +457,60 @@ th[data-column] {
   margin: 0 0 8px;
   font-variant-numeric: tabular-nums;
 }
+#extensions-activity {
+  margin: 0 0 20px;
+}
+.activity-chart {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.activity-empty {
+  margin: 0;
+  color: #6b7280;
+}
+.activity-axis {
+  stroke: #9ca3af;
+  stroke-width: 1;
+}
+.activity-lane-label {
+  fill: #374151;
+  font-size: 11px;
+  font-family: inherit;
+}
+.activity-time-label {
+  fill: #6b7280;
+  font-size: 10px;
+  font-family: inherit;
+}
+.activity-point {
+  stroke: #ffffff;
+  stroke-width: 1;
+}
+.activity-event {
+  fill: #2563eb;
+}
+.activity-audit-ok {
+  fill: #15803d;
+}
+.activity-audit-failed {
+  fill: #b91c1c;
+}
+.activity-release {
+  fill: #7c3aed;
+}
+.extensions-release-manifest {
+  margin: 0 0 20px;
+  padding: 10px 12px;
+  overflow-x: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font-size: 12px;
+  background: #f9fafb;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+  max-height: 220px;
+}
 
 @media (max-width: 560px) {
   .rollout-progress-item {

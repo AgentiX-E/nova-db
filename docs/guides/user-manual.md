@@ -2583,7 +2583,7 @@ collections instead of failing.
 
 | Route | Behavior |
 |---|---|
-| `GET /workbench/extensions` | Closed query key `limit` in `[1, 200]` (default 50). Returns `{available, summary, slots, rollouts, events, approvals, leases, releases, audits}`: `summary` carries `available`, `nodeId`, `slots` (`total`, `busy`, `stateCounts`), `approvals`, `pendingApprovals`, `expiredApprovals`, `rollouts`, `readyRollouts`, `events`, `leases`, `releaseRunning`, `audits` and `failedAudits`; `slots` lists all seven closed slot ids with `{slotId, state, version, activeVersion, standbyVersion, installedVersions, busy, resources}` (untouched slots are `absent`); `events` and `approvals` are the newest `limit` records oldest first (each approval also carries `requestedBy`, `requiredApprovals` and `signatures`); `leases` lists the seven upgrade leases; `releases` is the release-watcher state or `null` |
+| `GET /workbench/extensions` | Closed query key `limit` in `[1, 200]` (default 50). Returns `{available, summary, slots, rollouts, events, approvals, leases, releases, audits}`: `summary` carries `available`, `nodeId`, `slots` (`total`, `busy`, `stateCounts`), `approvals`, `pendingApprovals`, `expiredApprovals`, `rollouts`, `readyRollouts`, `events`, `leases`, `releaseRunning`, `audits` and `failedAudits`; `slots` lists all seven closed slot ids with `{slotId, state, version, activeVersion, standbyVersion, installedVersions, busy, resources}` (untouched slots are `absent`); `events` and `approvals` are the newest `limit` records oldest first (each approval also carries `requestedBy`, `requiredApprovals` and `signatures`); `leases` lists the seven upgrade leases; `releases` is the release-watcher state or `null`, carrying `manifest`, `running`, `events`, `manifestBody` (manifest text bounded to 4096 characters, or `null` when unreadable) and `manifestTruncated` (`boolean`) |
 | `GET /workbench/extensions/slots/{slotId}` | Closed query key `limit`. Returns `{available, slot, events, approvals, lease, rollout, audits}` for one slot, narrowing events, approvals and audits to that slot and reporting its last recorded rollout; an unknown slot id answers `404 E_NOT_FOUND` with `context.slotId` |
 | `GET /workbench/extensions/approvals` | Closed query keys `state` (`pending`, `approved`, `rejected`, `failed`, `expired`) and `limit`. Returns `{available, approvals}` newest `limit` matching records oldest first; an unknown `state` answers `422 E_VIEW_BAD_INPUT` |
 | `GET /workbench/extensions/events` | Closed query key `limit`. Returns `{available, events}` newest `limit` lifecycle events oldest first |
@@ -2623,6 +2623,23 @@ on a server (D-N6bm), pending approvals expire after `ttlMs` and are no longer
 decidable, the request principal decides through the same governance policy as the
 control routes (D-N6bn), and the stream still polls the in-process observation source
 without a push bus or `Last-Event-ID` resume.
+
+Workbench extension activity timeline and release manifest body (D-N6br) add a
+shared time view and a manifest text preview. `GET /workbench/extensions` keeps
+its shape; a configured `releases` object now carries `manifestBody` (`string
+| null`) and `manifestTruncated` (`boolean`) read from the manifest path bounded
+to 4096 characters, and audit entries are projected in monotonic `seq` order so
+`audits` is a stable oldest-to-newest append order. The reference page adds an
+Activity timeline chart above the Upgrade audit table (one SVG lane per slot
+plus a `node` lane for release events without a slot; lifecycle events,
+successful/failed audits and release events use distinct marker classes; the
+axis prints ISO start/end labels; empty observations render `No activity
+timeline.`) and a Release manifest body `<pre>` preview below the Release
+watcher summary (`No manifest body available.` when unreadable or unconfigured,
+and a `... (truncated)` suffix when the manifest exceeds the window). Both views
+refresh with **Refresh extensions** and live delta merges; the timeline is
+decorative summary markup with `role="img"`, while the tables and lists keep
+the same facts as text.
 
 Workbench extension upgrade audit, release watcher and rollout progress views (D-N6bq)
 make the durable upgrade history and release status visible in the same panel.

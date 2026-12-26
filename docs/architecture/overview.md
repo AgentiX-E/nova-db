@@ -1930,6 +1930,24 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Workbench extension activity timeline and release manifest body (D-N6br).
+`packages/node/src/http/extension-observation.ts` adds
+`EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT` (4096) and
+`readExtensionReleaseManifest(path)`, which reads the configured release
+manifest text bounded to 4096 characters, returns `{manifestBody: null,
+manifestTruncated: false}` when the file cannot be read and slices oversize text
+with `manifestTruncated: true`. `projectReleases` carries `manifestBody` and
+`manifestTruncated`, audit projection sorts strictly by monotonic `seq`, and
+`WorkbenchExtensionReleaseObservation` adds both fields. The reference page
+renders an accessible Activity timeline SVG over lifecycle events, successful
+and failed upgrade audits and release events: one lane per slot (`node` for
+slotless release events), a fixed 640-unit viewBox with `role="img"` and a
+marker/lane summary label, a bounded time axis with ISO endpoints, per-marker
+`<title>` tooltips and an explicit `No activity timeline.` empty state. A
+Release manifest body `<pre>` shows the bounded manifest text, appends
+`... (truncated)` when truncated, and prints `No manifest body available.` when
+absent or unconfigured.
+
 Workbench extension upgrade audit, release watcher and rollout progress views (D-N6bq).
 `packages/extensions/workbench/src/observability.ts` adds the
 `WorkbenchExtensionAuditObservation` shape (`seq`, `slotId`, `action`,

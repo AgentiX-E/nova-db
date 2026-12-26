@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,6 +12,7 @@ import { parseUserConfig } from '../src/config.ts';
 import { createNovaServer, type NovaServer, type NovaServerOptions } from '../src/http/server.ts';
 import type { ExtensionLifecycleGate } from '../src/http/extension-approvals.ts';
 import type { ExtensionUpgradePorts } from '../src/http/extension-upgrades.ts';
+import { EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT } from '../src/http/extension-observation.ts';
 
 const require = createRequire(import.meta.url);
 
@@ -360,6 +361,17 @@ test('workbench extension panel renders observed slots and pending approvals acc
     ]);
     assert.equal(await page.locator('#extensions-progress li').count(), 1);
     assert.equal(await page.locator('#extensions-progress li').textContent(), 'No rollout progress.');
+    assert.equal(await page.locator('#extensions-activity svg').count(), 1);
+    assert.equal(await page.locator('#extensions-activity svg').getAttribute('role'), 'img');
+    assert.match(
+      (await page.locator('#extensions-activity svg').getAttribute('aria-label')) ?? '',
+      /^Extension activity timeline: \d+ markers across \d+ lanes$/,
+    );
+    const activityEventPoints = await page.locator('#extensions-activity circle.activity-event').count();
+    assert.ok(activityEventPoints >= 3, `activity event points: ${activityEventPoints}`);
+    assert.ok(
+      (await page.locator('#extensions-activity text.activity-lane-label').allTextContents()).includes('ai'),
+    );
     assert.deepEqual(await page.locator('#extensions-audits thead th').allTextContents(), [
       'Seq',
       'Slot',
@@ -388,6 +400,7 @@ test('workbench extension panel renders observed slots and pending approvals acc
     await page.selectOption('#extensions-audit-slot', '');
     assert.equal(await page.locator('#extensions-audits tbody tr').count(), 1);
     assert.equal(await page.locator('#extensions-release').textContent(), 'No release manifest configured.');
+    assert.equal(await page.locator('#extensions-release-manifest').textContent(), 'No manifest body available.');
     assert.equal(await page.locator('#extensions-release-events li').count(), 1);
     assert.equal(await page.locator('#extensions-release-events li').textContent(), 'No release events.');
     const eventItems = await page.locator('#extensions-events li').allTextContents();
@@ -686,8 +699,10 @@ test('workbench extension panel reports an unconfigured observation without page
       'No upgrade audit entries.',
     );
     assert.equal(await page.locator('#extensions-release').textContent(), 'No release manifest configured.');
+    assert.equal(await page.locator('#extensions-release-manifest').textContent(), 'No manifest body available.');
     assert.equal(await page.locator('#extensions-release-events li').count(), 1);
     assert.equal(await page.locator('#extensions-release-events li').textContent(), 'No release events.');
+    assert.equal(await page.locator('#extensions-activity p.activity-empty').textContent(), 'No activity timeline.');
     assert.equal(await page.locator('#extensions-approvals li').count(), 1);
     assert.equal(await page.locator('#extensions-approvals li').textContent(), 'No pending approvals.');
     assert.ok((await page.locator('#extensions-summary').textContent())?.includes('Slots 0'));
@@ -708,5 +723,79 @@ test('workbench extension panel reports an unconfigured observation without page
   } finally {
     await browser.close();
     await ts.close();
+  }
+});
+
+test('workbench extension panel renders an activity timeline and release manifest body', async () => {
+  const manifestDir = mkdtempSync(join(tmpdir(), 'novadb-wb-ext-manifest-'));
+  const manifest = join(manifestDir, 'releases.json');
+  const manifestText = JSON.stringify({
+    slots: { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } },
+  });
+  writeFileSync(manifest, manifestText, 'utf8');
+  const upgrades: ExtensionUpgradePorts = {
+    configuredVersion: () => undefined,
+    load: async () => {},
+  };
+  const ts = await startServer({ extensionUpgrades: upgrades, extensionReleases: { manifest } });
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    const refresh = await call(ts.base, 'POST', '/control/extensions/releases/refresh');
+    const refreshText = await refresh.text();
+    assert.equal(refresh.status, 200, refreshText);
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('#extensions-status[data-state="ready"]');
+    const releaseText = await page.locator('#extensions-release').textContent();
+    assert.ok(releaseText?.includes(`Release manifest ${manifest}`), releaseText ?? 'missing release');
+    assert.equal(await page.locator('#extensions-release-manifest').textContent(), manifestText);
+    assert.equal(await page.locator('#extensions-activity svg').count(), 1);
+    assert.equal(await page.locator('#extensions-activity svg').getAttribute('role'), 'img');
+    const releaseTextPoints = await page.locator('#extensions-activity circle.activity-release').count();
+    const releaseEventItems = await page.locator('#extensions-release-events li').count();
+    assert.ok(releaseEventItems >= 1, `release event items: ${releaseEventItems}`);
+    assert.ok(releaseTextPoints >= 1, `release timeline points: ${releaseTextPoints}`);
+    assert.ok((await page.locator('#extensions-activity text.activity-lane-label').allTextContents()).includes('node'));
+    const cx = Number(await page.locator('#extensions-activity circle.activity-release').first().getAttribute('cx'));
+    assert.ok(Number.isFinite(cx) && cx >= 96 && cx <= 624, `timeline cx: ${cx}`);
+
+    const oversized = 'y'.repeat(EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT + 23);
+    writeFileSync(manifest, oversized, 'utf8');
+    await page.click('#extensions-refresh');
+    await page.waitForFunction(() => {
+      const pre = (
+        globalThis as unknown as { document: { querySelector(selector: string): { textContent: string | null } | null } }
+      ).document.querySelector('#extensions-release-manifest');
+      return pre?.textContent?.endsWith('... (truncated)') ?? false;
+    });
+    assert.equal(
+      await page.locator('#extensions-release-manifest').textContent(),
+      `${oversized.slice(0, EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT)}\n... (truncated)`,
+    );
+    assert.deepEqual(pageErrors, []);
+    assert.deepEqual(await runAxe(page), []);
+
+    await page.setViewportSize({ width: 420, height: 900 });
+    const mobileScrollWidth = await page.evaluate(() => {
+      const doc = (
+        globalThis as unknown as {
+          document: { documentElement: { scrollWidth: number } };
+        }
+      ).document;
+      return doc.documentElement.scrollWidth;
+    });
+    assert.ok(mobileScrollWidth <= 420, `mobile layout overflows the 420px viewport: ${mobileScrollWidth}`);
+  } finally {
+    await browser.close();
+    await ts.close();
+    rmSync(manifestDir, { recursive: true, force: true });
   }
 });

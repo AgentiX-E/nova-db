@@ -1,11 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   MAX_EXTENSION_LIFECYCLE_EVENT_LIMIT,
   type ExtensionLifecycleSurface,
 } from '../src/http/extension-lifecycle.ts';
 import {
   EXTENSION_OBSERVATION_AUDIT_LIMIT,
+  EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT,
   observeExtensionLifecycle,
 } from '../src/http/extension-observation.ts';
 import { EXTENSION_SLOT_IDS, type ExtensionUpgradeSurface } from '../src/http/extension-upgrades.ts';
@@ -141,6 +145,7 @@ function fakeLifecycle(seenLimits: number[] = []): ExtensionLifecycleSurface {
 function fakeUpgrades(
   releaseState: 'active' | 'absent',
   seenAuditLimits: number[] = [],
+  manifestPath = '/etc/nova/releases.json',
 ): ExtensionUpgradeSurface {
   return {
     lease: (slotId: string) =>
@@ -202,7 +207,7 @@ function fakeUpgrades(
       releaseState === 'absent'
         ? null
         : {
-            manifest: '/etc/nova/releases.json',
+            manifest: manifestPath,
             running: true,
             events: [
               { type: 'applied', timestamp: 700, slotId: 'ai', version: '2.0.0', details: {} },
@@ -419,6 +424,8 @@ test('observeExtensionLifecycle projects upgrade leases and release watcher stat
       { type: 'applied', timestamp: 700, slotId: 'ai', version: '2.0.0' },
       { type: 'watched', timestamp: 701, slotId: null, version: null },
     ],
+    manifestBody: null,
+    manifestTruncated: false,
   });
   const withoutReleases = observeExtensionLifecycle({
     lifecycle: null,
@@ -428,4 +435,42 @@ test('observeExtensionLifecycle projects upgrade leases and release watcher stat
   assert.equal(withoutReleases.releases, null);
   assert.equal(withoutReleases.leases.length, EXTENSION_SLOT_IDS.length);
   assert.equal(withoutReleases.audits.length, 3);
+});
+
+
+test('observeExtensionLifecycle projects the release manifest body within its bounded window', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-obs-manifest-'));
+  try {
+    const manifest = join(dir, 'releases.json');
+    const small = JSON.stringify({ slots: { ai: { version: '2.0.0', entry: 'ai/index.js' } } });
+    writeFileSync(manifest, small, 'utf8');
+    const smallObservation = observeExtensionLifecycle({
+      lifecycle: null,
+      upgrades: fakeUpgrades('active', [], manifest),
+    });
+    assert.ok(smallObservation !== null);
+    assert.deepEqual(smallObservation.releases, {
+      manifest,
+      running: true,
+      events: [
+        { type: 'applied', timestamp: 700, slotId: 'ai', version: '2.0.0' },
+        { type: 'watched', timestamp: 701, slotId: null, version: null },
+      ],
+      manifestBody: small,
+      manifestTruncated: false,
+    });
+
+    const large = 'x'.repeat(EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT + 17);
+    writeFileSync(manifest, large, 'utf8');
+    const largeObservation = observeExtensionLifecycle({
+      lifecycle: null,
+      upgrades: fakeUpgrades('active', [], manifest),
+    });
+    assert.ok(largeObservation !== null);
+    assert.equal(largeObservation.releases?.manifestBody, large.slice(0, EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT));
+    assert.equal(largeObservation.releases?.manifestBody?.length, EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT);
+    assert.equal(largeObservation.releases?.manifestTruncated, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

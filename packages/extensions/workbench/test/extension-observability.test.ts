@@ -220,6 +220,8 @@ function sampleObservation(): WorkbenchExtensionObservation {
       manifest: '/etc/nova/release.json',
       running: true,
       events: [{ type: 'applied', timestamp: 20, slotId: 'ai', version: '2.0.0' }],
+      manifestBody: '{"slots":{}}',
+      manifestTruncated: false,
     },
     audits: [
       {
@@ -318,7 +320,7 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
     slots: [],
     rollouts: [],
     approvals: [],
-    releases: { manifest: '/etc/nova/release.json', running: false, events: [] },
+    releases: { manifest: '/etc/nova/release.json', running: false, events: [], manifestBody: null, manifestTruncated: false },
   };
   const idleSummary = summarizeExtensionObservation(idle);
   assert.equal(idleSummary.slots.total, 0);
@@ -687,6 +689,8 @@ test('Workbench extension observation routes serve overview, slot detail, approv
       manifest: '/etc/nova/release.json',
       running: true,
       events: [{ type: 'applied', timestamp: 20, slotId: 'ai', version: '2.0.0' }],
+      manifestBody: '{"slots":{}}',
+      manifestTruncated: false,
     });
     assert.deepEqual(
       (overview['audits'] as { seq: number }[]).map((audit) => audit.seq),

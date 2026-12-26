@@ -145,6 +145,10 @@ export interface WorkbenchExtensionReleaseObservation {
   readonly manifest: string;
   readonly running: boolean;
   readonly events: readonly WorkbenchExtensionReleaseEventObservation[];
+  /** Text of the configured release manifest, or `null` when it could not be read. */
+  readonly manifestBody: string | null;
+  /** Whether `manifestBody` was cut at the observation's bounded read window. */
+  readonly manifestTruncated: boolean;
 }
 
 /** Everything the Workbench extension observes about extension state on a node. */

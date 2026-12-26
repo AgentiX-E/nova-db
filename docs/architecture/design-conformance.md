@@ -6626,6 +6626,60 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6br corrections (Workbench extension activity timeline and release manifest body)
+
+- **Gap.** The extension panel showed release state only as a manifest path and
+  event list, so an operator could not read what the configured release
+  manifest declares, and lifecycle events, upgrade audits and release events
+  were three flat lists with no shared time view. Audit projection also sorted
+  by timestamp, slot id and sequence rather than the log's monotonic sequence,
+  which would make cursor pagination fragile.
+- **Implementation.** `packages/node/src/http/extension-observation.ts` adds
+  `EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT` (4096) and
+  `readExtensionReleaseManifest(path)`: a readable manifest projects its text
+  bounded to 4096 characters with `manifestTruncated` set when the file is
+  longer, and an unreadable manifest projects `manifestBody: null` with
+  `manifestTruncated: false`; `projectReleases` carries both fields and the
+  audit projection sorts strictly by monotonic `seq`.
+  `packages/extensions/workbench/src/observability.ts` adds `manifestBody` and
+  `manifestTruncated` to `WorkbenchExtensionReleaseObservation`. The reference
+  page adds an Activity timeline SVG (one lane per slot plus a `node` lane for
+  slotless release events; distinct marker classes for lifecycle events,
+  successful and failed audits and release events; ISO start/end axis labels;
+  per-marker `<title>`; `role="img"` with a marker/lane summary label; fixed
+  640-unit viewBox scaled to the panel width) and a Release manifest body
+  `<pre>` preview beneath the Release watcher summary.
+- **Semantics and boundaries.** Reading the manifest is best effort: a missing
+  or unreadable file never fails the observation and instead renders `No
+  manifest body available.`. The preview is bounded to 4096 characters so a
+  large manifest cannot inflate every stream frame; oversize text is cut at the
+  limit and marked `manifestTruncated: true`, which the panel prints as
+  `... (truncated)`. Audit `audits` remains a top-level observation field in the
+  nine-field delta set, so the timeline markers and the audit table update from
+  the same merged overview. The timeline is a static SVG (no zoom, drag or
+  selection); an empty observation or a node with no events, audits or release
+  events renders `No activity timeline.`. The stream remains polled with no
+  push bus or heartbeat.
+- **Tests and evidence.** `extension-observation.test.ts` (4 tests) covers the
+  manifest body projection for a readable file, an oversize file truncated at
+  the limit and an unreadable path; `extension-observability.test.ts` (19 tests)
+  keeps the overview/delta/route coverage with the two new release fields.
+  `workbench-extensions-browser.test.ts` (3 Chromium tests) renders the
+  timeline SVG (role, summary label, event/release markers, lane labels, x
+  bounds), the release manifest body text from a real file, the truncated
+  suffix after **Refresh extensions**, the unconfigured empty states, axe 0
+  violations and `scrollWidth <= 420` at 420px. `npm run verify` exits 0 with
+  1275 tests (1274 pass, one `psql` skip, zero fail), 156/156 files at or above
+  95 percent in every dimension (128 at 100 percent), lint clean across 358
+  modules and layout gate 11 packages with zero deviations; `npm run
+  verify:sparql` readback is unchanged.
+- **Honest remaining.** The timeline is a static marker plot without zoom,
+  selection or duration bands (audit and event entries carry instants, not
+  intervals), lease gantt bands and upgrade audit cursor pagination remain
+  open, the release manifest is a text preview rather than a structured
+  per-slot diff, and the observation stream still polls in-process with no push
+  bus, heartbeat comments, replay log or cross-tab sharing.
+
 ## D-N6bq corrections (Workbench extension upgrade audit, release watcher and rollout progress views)
 
 - **Gap.** The durable extension upgrade audit trail (D-N6bd) was readable only

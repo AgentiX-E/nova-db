@@ -16,10 +16,12 @@ const extensionsSlotsBodyEl = document.querySelector('#extensions-slots-body');
 const extensionsRolloutsBodyEl = document.querySelector('#extensions-rollouts-body');
 const extensionsLeasesBodyEl = document.querySelector('#extensions-leases-body');
 const extensionsProgressEl = document.querySelector('#extensions-progress');
+const extensionsActivityEl = document.querySelector('#extensions-activity');
 const extensionsAuditSlotEl = document.querySelector('#extensions-audit-slot');
 const extensionsAuditsBodyEl = document.querySelector('#extensions-audits-body');
 const extensionsReleaseEl = document.querySelector('#extensions-release');
 const extensionsReleaseEventsEl = document.querySelector('#extensions-release-events');
+const extensionsReleaseManifestEl = document.querySelector('#extensions-release-manifest');
 const extensionsEventsEl = document.querySelector('#extensions-events');
 const extensionsApprovalsEl = document.querySelector('#extensions-approvals');
 const extensionsActionFormEl = document.querySelector('#extensions-action-form');
@@ -803,6 +805,120 @@ function renderRolloutProgress(rollouts) {
   );
 }
 
+const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
+
+function activityMarkers(results) {
+  const markers = [];
+  for (const event of results.events ?? []) {
+    markers.push({
+      timestamp: event.timestamp,
+      lane: event.slotId,
+      kind: 'event',
+      label: `${event.type} ${event.version}`,
+    });
+  }
+  for (const audit of results.audits ?? []) {
+    markers.push({
+      timestamp: audit.timestamp,
+      lane: audit.slotId,
+      kind: audit.ok ? 'audit-ok' : 'audit-failed',
+      label: `${audit.action} ${audit.ok ? 'ok' : 'failed'}`,
+    });
+  }
+  for (const event of results.releases?.events ?? []) {
+    markers.push({
+      timestamp: event.timestamp,
+      lane: event.slotId ?? 'node',
+      kind: 'release',
+      label: `release ${event.type}`,
+    });
+  }
+  return markers;
+}
+
+function svgNode(name, attributes) {
+  const node = document.createElementNS(SVG_NAMESPACE, name);
+  for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+  return node;
+}
+
+function renderExtensionTimeline(results) {
+  const markers = activityMarkers(results);
+  if (markers.length === 0) {
+    const empty = document.createElement('p');
+    empty.className = 'activity-empty';
+    empty.textContent = 'No activity timeline.';
+    extensionsActivityEl.replaceChildren(empty);
+    return;
+  }
+  const lanes = [];
+  for (const marker of markers) {
+    if (!lanes.includes(marker.lane)) lanes.push(marker.lane);
+  }
+  const minTime = Math.min(...markers.map((marker) => marker.timestamp));
+  const maxTime = Math.max(...markers.map((marker) => marker.timestamp));
+  const left = 96;
+  const right = 624;
+  const top = 10;
+  const rowHeight = 24;
+  const axisY = top + lanes.length * rowHeight + 6;
+  const height = axisY + 20;
+  const xOf = (timestamp) =>
+    maxTime === minTime
+      ? (left + right) / 2
+      : left + ((timestamp - minTime) / (maxTime - minTime)) * (right - left);
+  const svg = svgNode('svg', {
+    viewBox: `0 0 640 ${height}`,
+    role: 'img',
+    'aria-label': `Extension activity timeline: ${markers.length} markers across ${lanes.length} lanes`,
+    class: 'activity-chart',
+  });
+  svg.append(
+    svgNode('line', {
+      class: 'activity-axis',
+      x1: String(left),
+      x2: String(right),
+      y1: String(axisY),
+      y2: String(axisY),
+    }),
+  );
+  for (const [index, lane] of lanes.entries()) {
+    const label = svgNode('text', {
+      class: 'activity-lane-label',
+      x: '0',
+      y: String(top + index * rowHeight + 14),
+    });
+    label.textContent = lane;
+    svg.append(label);
+  }
+  for (const [timestamp, anchor, x] of [
+    [minTime, 'start', left],
+    [maxTime, 'end', right],
+  ]) {
+    const label = svgNode('text', {
+      class: 'activity-time-label',
+      x: String(x),
+      y: String(axisY + 14),
+      'text-anchor': anchor,
+    });
+    label.textContent = new Date(timestamp).toISOString();
+    svg.append(label);
+  }
+  for (const marker of markers) {
+    const point = svgNode('circle', {
+      class: `activity-point activity-${marker.kind}`,
+      cx: String(xOf(marker.timestamp)),
+      cy: String(top + lanes.indexOf(marker.lane) * rowHeight + 10),
+      r: '4',
+    });
+    const title = document.createElementNS(SVG_NAMESPACE, 'title');
+    title.textContent = `${new Date(marker.timestamp).toISOString()} ${marker.lane} ${marker.label}`;
+    point.append(title);
+    svg.append(point);
+  }
+  extensionsActivityEl.replaceChildren(svg);
+}
+
 function renderExtensionAudits(results) {
   const filter = extensionsAuditSlotEl.value;
   const audits = (results.audits ?? []).filter(
@@ -827,7 +943,18 @@ function renderExtensionAudits(results) {
   );
 }
 
+function renderReleaseManifestBody(release) {
+  if (release === null || release === undefined || typeof release.manifestBody !== 'string') {
+    extensionsReleaseManifestEl.textContent = 'No manifest body available.';
+    return;
+  }
+  extensionsReleaseManifestEl.textContent = release.manifestTruncated
+    ? `${release.manifestBody}\n... (truncated)`
+    : release.manifestBody;
+}
+
 function renderReleaseWatcher(release) {
+  renderReleaseManifestBody(release);
   if (release === null || release === undefined) {
     extensionsReleaseEl.textContent = 'No release manifest configured.';
     const item = document.createElement('li');
@@ -893,6 +1020,7 @@ function renderExtensions(results) {
     4,
   );
   renderRolloutProgress(results.rollouts ?? []);
+  renderExtensionTimeline(results);
   renderExtensionAudits(results);
   renderReleaseWatcher(results.releases);
   const events = results.events ?? [];

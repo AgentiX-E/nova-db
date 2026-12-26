@@ -11,6 +11,7 @@
  * is listed, so a slot the node never touched appears as `absent` rather than
  * disappearing from the panel.
  */
+import { readFileSync } from 'node:fs';
 import type {
   WorkbenchExtensionApprovalObservation,
   WorkbenchExtensionAuditObservation,
@@ -42,6 +43,37 @@ import type { ExtensionUpgradeAuditEntry } from './upgrade-audit.ts';
  * recent window so every stream poll stays cheap.
  */
 export const EXTENSION_OBSERVATION_AUDIT_LIMIT = 20;
+
+/**
+ * Longest release manifest body the observation projects, in characters. The
+ * manifest watcher already parsed the file; the observation exposes a bounded
+ * preview so a large manifest cannot inflate every stream frame.
+ */
+export const EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT = 4096;
+
+/**
+ * Read the release manifest text bounded to the observation window. Returns a
+ * null body when the file cannot be read so the panel reports an absent body
+ * instead of failing the observation.
+ */
+export function readExtensionReleaseManifest(path: string): {
+  readonly manifestBody: string | null;
+  readonly manifestTruncated: boolean;
+} {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch {
+    return { manifestBody: null, manifestTruncated: false };
+  }
+  if (text.length > EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT) {
+    return {
+      manifestBody: text.slice(0, EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT),
+      manifestTruncated: true,
+    };
+  }
+  return { manifestBody: text, manifestTruncated: false };
+}
 
 /** The node extension surfaces an observation reads from. */
 export interface ExtensionObservationInputs {
@@ -142,6 +174,7 @@ function projectLease(view: ExtensionLeaseView): WorkbenchExtensionLeaseObservat
 
 function projectReleases(view: ExtensionReleaseStatus | null): WorkbenchExtensionReleaseObservation | null {
   if (view === null) return null;
+  const body = readExtensionReleaseManifest(view.manifest);
   return {
     manifest: view.manifest,
     running: view.running,
@@ -151,6 +184,8 @@ function projectReleases(view: ExtensionReleaseStatus | null): WorkbenchExtensio
       slotId: event.slotId ?? null,
       version: event.version ?? null,
     })),
+    manifestBody: body.manifestBody,
+    manifestTruncated: body.manifestTruncated,
   };
 }
 
@@ -205,12 +240,7 @@ export function observeExtensionLifecycle(
       const page = upgrades.audit(slotId, EXTENSION_OBSERVATION_AUDIT_LIMIT);
       audits.push(...page.entries.map(projectAudit));
     }
-    audits.sort(
-      (left, right) =>
-        left.timestamp - right.timestamp ||
-        left.slotId.localeCompare(right.slotId) ||
-        left.seq - right.seq,
-    );
+    audits.sort((left, right) => left.seq - right.seq);
   }
   return {
     nodeId,
