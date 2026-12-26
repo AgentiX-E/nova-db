@@ -141,6 +141,14 @@ Errors use `application/problem+json`:
 | `E_UPGRADE_IN_PROGRESS` | 409 | Another upgrade (cluster rollout or extension slot mutation) is still running on this node; retryable |
 | `E_EXTENSION_LOAD_FAILED` | 500 | The host `load` port failed for an extension slot version; the previous active version is restored; retryable |
 | `E_EXTENSION_MANIFEST_INVALID` | 400 | The extension release manifest could not be read or did not have the declared `{slots: {slotId: {version, entry}}}` shape; non-retryable |
+| `E_EXTENSION_LIFECYCLE_UNAVAILABLE` | 503 | Extension lifecycle control is called on a server without `extensionLifecycle` settings; not retryable |
+| `E_EXTENSION_LIFECYCLE_UNKNOWN_SLOT` | 404 | A known extension slot has no lifecycle record yet (no action touched it); `context.slotId` and `context.lifecycleError` are set |
+| `E_EXTENSION_LIFECYCLE_UNKNOWN_VERSION` | 404 | The named version is not installed on the slot; `context.version` and `context.lifecycleError` are set |
+| `E_EXTENSION_LIFECYCLE_STATE` | 409 | The requested lifecycle action is not allowed in the current state; non-retryable |
+| `E_EXTENSION_LIFECYCLE_IN_PROGRESS` | 409 | Another lifecycle action on the same slot is still running; retryable |
+| `E_EXTENSION_LIFECYCLE_HOOK_FAILED` | 500 | An extension lifecycle hook threw during load, start, stop or unload; `context.phase` and `context.hook` name it |
+| `E_EXTENSION_LIFECYCLE_ROLLOUT_FAILED` | 409 | A rolling update failed to load or promote the target version; retryable |
+| `E_EXTENSION_DOWNLOAD_FAILED` | 502 | The extension package or tarball could not be fetched, verified or unpacked; `context.downloadError` carries the upstream code |
 | `FANOUT_SUM_REJECTED` | 422 | SPARQL `SUM` aggregate over rows joined from a cross-DC `SERVICE` fan-out slice; `context.function` is `SUM`, `context.federatedVariables` lists the remote variables and `context.boundary` carries the instant-federation note |
 | `E_ANALYTICS_UNAVAILABLE` | 503 | Externalized consistency detail; inspect `/jobs/{jobId}` |
 | `E_SUPERADMIN_REQUIRED` | 403 | Platform-only operation called by a non-Super-Admin principal |
@@ -2418,8 +2426,61 @@ manifest is a no-op until `force` is requested; a failed load restores the previ
 version and records a failed audit entry; a retiring slot reports `phase: "retiring"` in
 its outcome and its audit entry. An unreadable or invalid manifest answers `400
 E_EXTENSION_MANIFEST_INVALID` with `context {path, manifestError}` and leaves every slot
-serving what it had. The upstream downloader, lifecycle manager, rollout coordinator and
-SuperAdmin control routes are not wired into the node.
+serving what it had. The upstream downloader, lifecycle manager and rollout coordinator
+are wired through the optional lifecycle surface below; the upstream SuperAdmin control
+routes are not wired into the node.
+
+Extension lifecycle control (D-N6bi) is optional and configured through
+`NovaServerOptions.extensionLifecycle` (`extensionLifecycle` in the library API). The
+closed settings object accepts `nodeId` (non-empty string of at most 214 characters,
+default `node`), `rootDirectory` (non-empty path without NUL bytes, default
+`<dataDir>/extensions`), `registries` (array of `{url, name?, scope?, auth?}` npm
+registries where `auth` is `{type: "bearer", token}` or `{type: "basic", username,
+password}`), `defaultRegistry` (the name or URL of one configured registry),
+`maxTarballBytes` (integer in `[1, 1073741824]`), `fetch` (fetch implementation for the
+default downloader), `downloader` (custom `ExtensionDownloader` with a `download`
+function and optional `remove`) and `coordinator` (custom
+`IExtensionRolloutCoordinator` with `open`, `report`, `verdict`, `promote`, `fail`,
+`close` and `list`). Either non-empty `registries` or a custom `downloader` is required;
+`defaultRegistry` and `maxTarballBytes` are accepted only with the default downloader.
+The option is validated before the engine opens, so an invalid object raises
+`ConfigError('extensionLifecycle...')` without creating data files. The upstream
+`ExtensionLifecycleManager` is built with host identity `EXTENSION_HOST_IDENTITY`
+(`novadb` / `0.1.0`), the configured root directory, the default
+`NpmExtensionDownloader` or the custom downloader, and the in-process rollout ledger or
+the custom coordinator. A server with settings advertises `extension-lifecycle` in
+`GET /capabilities` and registers eleven routes; without settings it omits the
+capability and all eleven answer `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE`.
+
+| Route | Behavior |
+|---|---|
+| `GET /control/extensions/lifecycle` | No query keys. Returns `{lifecycle}` with `nodeId`, `slots` (snapshots in first-touch order: `{slotId, state, version?, activeVersion?, standbyVersion?, installedVersions, resources, busy}` where `state` is `absent`, `installed`, `loaded` or `active`) and `rollouts` (verdicts held by the coordinator) |
+| `GET /control/extensions/lifecycle/events` | Closed query key `limit` (integer in `[1, 500]`, default 100). Returns `{events}` with the last `limit` lifecycle events oldest first (`{type, timestamp, slotId, nodeId, version, details}`) |
+| `GET /control/extensions/lifecycle/{slotId}/snapshot` | No query keys. Returns `{snapshot}` for one known slot; answers `404 E_NOT_FOUND` when the slot has no lifecycle record yet, and `404 E_NOT_FOUND` with `context.slotId` for an id outside the seven extension families |
+| `POST /control/extensions/lifecycle/{slotId}/install` | Closed body `{version, packageName?, registry?, entry?}` (`packageName` an npm package name, `registry` a registry name or URL, `entry` a relative entry path). Downloads, verifies and unpacks the version into `<rootDirectory>/<slotId>/<version>`; returns `{snapshot}` in state `installed`. Download refusals answer `502 E_EXTENSION_DOWNLOAD_FAILED` with `context.downloadError` (the upstream code) |
+| `POST /control/extensions/lifecycle/{slotId}/load` | Closed body `{version}`. Runs `beforeLoad`/`load`/`afterLoad` with the standby resource scope; returns `{snapshot}` in state `loaded` |
+| `POST /control/extensions/lifecycle/{slotId}/start` | Closed body `{version}`. Loads the version when it is not in standby, then runs `beforeStart`/`activate`/`afterStart`; returns `{snapshot}` in state `active` |
+| `POST /control/extensions/lifecycle/{slotId}/stop` | Closed body `{version}`. Runs `beforeStop`/`deactivate`/`afterStop` and releases the serving resource scope; returns `{snapshot}` in state `loaded` |
+| `POST /control/extensions/lifecycle/{slotId}/unload` | Closed body `{version}`. Runs `beforeUnload`/`unload`/`afterUnload` and releases the standby scope; returns `{snapshot}` in state `installed` |
+| `POST /control/extensions/lifecycle/{slotId}/restart` | Closed optional body `{version}` (an empty body restarts the current version). Re-runs the hooks of the current state with a fresh resource scope; returns `{snapshot}` |
+| `POST /control/extensions/lifecycle/{slotId}/uninstall` | Closed body `{version}`. Removes an installed version that is neither loaded nor active through the downloader `remove`; returns `{snapshot}` in state `absent` |
+| `POST /control/extensions/lifecycle/{slotId}/rolling-update` | Closed body `{version, nodes, policy?, packageName?, registry?, entry?}` (`nodes` a non-empty unique array of 1 to 256 node ids, `policy` `all` or `quorum`). Loads the version in standby, reports this node's confirmation and promotes only when the policy is satisfied; returns `{rollout}` with `slotId`, `version`, `verdict`, `promoted` and the resulting `snapshot` |
+
+All lifecycle routes validate query keys and bodies (`400 E_VALIDATION_FAILED`) and the
+closed slot set (`404 E_NOT_FOUND` with `context.slotId`) before the manager moves.
+Lifecycle refusals map onto named catalogue errors with the upstream code kept in
+`context.lifecycleError`: `404 E_EXTENSION_LIFECYCLE_UNKNOWN_SLOT` for a known slot with
+no lifecycle record, `404 E_EXTENSION_LIFECYCLE_UNKNOWN_VERSION` for an uninstalled
+version, `409 E_EXTENSION_LIFECYCLE_STATE` for a disallowed transition, `409
+E_EXTENSION_LIFECYCLE_IN_PROGRESS` while another action on the slot runs, `500
+E_EXTENSION_LIFECYCLE_HOOK_FAILED` when a hook throws (with `context.phase` and
+`context.hook`) and `409 E_EXTENSION_LIFECYCLE_ROLLOUT_FAILED` when a rolling update
+cannot advance. A module the loader refuses answers `500 E_EXTENSION_LOAD_FAILED` with
+`context.loadError`; a download refusal answers `502 E_EXTENSION_DOWNLOAD_FAILED` with
+`context.downloadError`. Lifecycle state (installed directories, loaded modules, tracked
+resources, events and the in-process rollout ledger) is process-local: only unpacked
+files under the root directory survive a restart, and a custom coordinator is how a
+multi-node host shares rollout confirmations.
 
 ### 9.1 Multi-Raft single-cluster runtime
 

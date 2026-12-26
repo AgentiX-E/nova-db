@@ -1,0 +1,670 @@
+/**
+ * Extension lifecycle control for a NovaDB single-node server.
+ *
+ * The upstream `ExtensionLifecycleManager` owns the whole journey one extension
+ * version takes: download and unpack through a pluggable downloader, prepare it
+ * in standby, activate it for serving, release it on stop or unload, remove it
+ * and coordinate a cross-node rollout. What it cannot know is which node this
+ * server is, where installed packages live, which npm registries are trusted
+ * and how a lifecycle refusal maps onto the NovaDB error catalogue. Those are
+ * the settings this module validates and the surface it exposes to the control
+ * routes.
+ *
+ * Slot ids stay the closed set of extension families the node server can
+ * advertise, so a typo cannot create lifecycle state for a slot nothing hosts.
+ * A configured lifecycle with no registries and no custom downloader is refused
+ * before the engine opens rather than at the first install, and every refusal
+ * from the manager, the downloader and the loader is translated into a named
+ * catalogue error carrying the upstream code as context.
+ */
+import {
+  ExtensionDownloadError,
+  ExtensionLifecycleError,
+  ExtensionLifecycleManager,
+  ExtensionLoadError,
+  NpmExtensionDownloader,
+  createExtensionContext,
+  type ExtensionDownloader,
+  type ExtensionFetch,
+  type ExtensionLifecycleErrorCode,
+  type ExtensionLifecycleEvent,
+  type ExtensionLifecycleRollingUpdateResult,
+  type ExtensionLifecycleSnapshot,
+  type ExtensionRolloutPolicy,
+  type ExtensionRolloutVerdict,
+  type IExtensionRolloutCoordinator,
+  type NpmRegistryAuth,
+  type NpmRegistryConfig,
+} from '@agentix-e/db-node/extension';
+export type {
+  ExtensionLifecycleEvent,
+  ExtensionLifecycleRollingUpdateResult,
+  ExtensionLifecycleSnapshot,
+  ExtensionRolloutVerdict,
+} from '@agentix-e/db-node/extension';
+import { isPlainObject } from '../envelope.ts';
+import { ConfigError, NovaError, type NovaErrorCode } from '../errors.ts';
+import { EXTENSION_SLOT_IDS, EXTENSION_VERSION_PATTERN } from './extension-upgrades.ts';
+
+/** The host identity handed to every lifecycle hook. */
+export const EXTENSION_HOST_IDENTITY: Readonly<{ name: string; version: string }> = Object.freeze({
+  name: 'novadb',
+  version: '0.1.0',
+});
+
+/** Directory inside `dataDir` holding unpacked extension versions. */
+export const EXTENSION_LIFECYCLE_ROOT_DIRECTORY = 'extensions';
+
+/** Events returned by `GET /control/extensions/lifecycle/events` when `limit` is absent. */
+export const DEFAULT_EXTENSION_LIFECYCLE_EVENT_LIMIT = 100;
+
+/** Largest `limit` the lifecycle event read accepts. */
+export const MAX_EXTENSION_LIFECYCLE_EVENT_LIMIT = 500;
+
+/** Closed query-parameter set accepted by the lifecycle event read. */
+export const EXTENSION_LIFECYCLE_QUERY_KEYS: ReadonlySet<string> = new Set(['limit']);
+
+const SETTINGS_KEYS = new Set([
+  'nodeId',
+  'rootDirectory',
+  'registries',
+  'defaultRegistry',
+  'maxTarballBytes',
+  'fetch',
+  'downloader',
+  'coordinator',
+]);
+const REGISTRY_KEYS = new Set(['name', 'scope', 'url', 'auth']);
+const BEARER_AUTH_KEYS = new Set(['type', 'token']);
+const BASIC_AUTH_KEYS = new Set(['type', 'username', 'password']);
+const INSTALL_KEYS = new Set(['version', 'packageName', 'registry', 'entry']);
+const VERSION_KEYS = new Set(['version']);
+const RESTART_KEYS = new Set(['version']);
+const ROLLING_UPDATE_KEYS = new Set(['version', 'nodes', 'policy', 'packageName', 'registry', 'entry']);
+const PACKAGE_NAME_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
+const MAX_NAME_LENGTH = 214;
+const MAX_REGISTRY_LENGTH = 2048;
+const MAX_ENTRY_LENGTH = 512;
+const MAX_NODE_COUNT = 256;
+const MAX_TARBALL_BYTES = 1024 * 1024 * 1024;
+
+/** Host settings that make extension lifecycle control real. */
+export interface ExtensionLifecycleSettings {
+  /** This node's identity in rollout confirmations; defaults to `node`. */
+  readonly nodeId?: string;
+  /** Directory unpacked versions live in; defaults to `<dataDir>/extensions`. */
+  readonly rootDirectory?: string;
+  /** npm registries the default downloader may read; required unless `downloader` is given. */
+  readonly registries?: readonly NpmRegistryConfig[];
+  /** Registry name or URL the default downloader uses when no scope matches. */
+  readonly defaultRegistry?: string;
+  /** Largest tarball the default downloader accepts, in bytes. */
+  readonly maxTarballBytes?: number;
+  /** Fetch implementation used by the default downloader. */
+  readonly fetch?: ExtensionFetch;
+  /** Custom downloader replacing the default npm registry client. */
+  readonly downloader?: ExtensionDownloader;
+  /** Custom rollout confirmation ledger replacing the in-process one. */
+  readonly coordinator?: IExtensionRolloutCoordinator;
+}
+
+/** Settings after parsing, with `nodeId` and `rootDirectory` materialised. */
+export interface ResolvedExtensionLifecycleSettings extends ExtensionLifecycleSettings {
+  readonly nodeId: string;
+  readonly rootDirectory: string;
+}
+
+/** Parsed `POST /control/extensions/lifecycle/:slotId/install` body. */
+export interface ExtensionLifecycleInstallBody {
+  readonly version: string;
+  readonly packageName?: string;
+  readonly registry?: string;
+  readonly entry?: string;
+}
+
+/** Parsed single-version lifecycle request body. */
+export interface ExtensionLifecycleVersionBody {
+  readonly version: string;
+}
+
+/** Parsed `POST /control/extensions/lifecycle/:slotId/restart` body. */
+export interface ExtensionLifecycleRestartBody {
+  readonly version?: string;
+}
+
+/** Parsed `POST /control/extensions/lifecycle/:slotId/rolling-update` body. */
+export interface ExtensionLifecycleRollingUpdateBody {
+  readonly version: string;
+  readonly nodes: readonly string[];
+  readonly policy?: ExtensionRolloutPolicy;
+  readonly packageName?: string;
+  readonly registry?: string;
+  readonly entry?: string;
+}
+
+/** Current lifecycle state of this node. */
+export interface ExtensionLifecycleStatus {
+  readonly nodeId: string;
+  readonly slots: readonly ExtensionLifecycleSnapshot[];
+  readonly rollouts: readonly ExtensionRolloutVerdict[];
+}
+
+const LIFECYCLE_ERROR_CODES: Readonly<Record<ExtensionLifecycleErrorCode, NovaErrorCode>> = {
+  E_LIFECYCLE_UNKNOWN_SLOT: 'E_EXTENSION_LIFECYCLE_UNKNOWN_SLOT',
+  E_LIFECYCLE_UNKNOWN_VERSION: 'E_EXTENSION_LIFECYCLE_UNKNOWN_VERSION',
+  E_LIFECYCLE_STATE: 'E_EXTENSION_LIFECYCLE_STATE',
+  E_LIFECYCLE_IN_PROGRESS: 'E_EXTENSION_LIFECYCLE_IN_PROGRESS',
+  E_LIFECYCLE_HOOK_FAILED: 'E_EXTENSION_LIFECYCLE_HOOK_FAILED',
+  E_LIFECYCLE_ROLLOUT_FAILED: 'E_EXTENSION_LIFECYCLE_ROLLOUT_FAILED',
+};
+
+function invalid(detail: string): never {
+  throw new NovaError('E_VALIDATION_FAILED', detail);
+}
+
+function expectClosedObject(
+  value: unknown,
+  allowed: ReadonlySet<string>,
+  path: string,
+): Record<string, unknown> {
+  if (!isPlainObject(value)) throw invalid(`${path} must be a JSON object`);
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) invalid(`${path}.${key} is not a supported field`);
+  }
+  return value;
+}
+
+function parseRegistryAuth(value: unknown, path: string): NpmRegistryAuth {
+  if (!isPlainObject(value)) throw new ConfigError(path, 'must be an object');
+  const type = value['type'];
+  if (type === 'bearer') {
+    for (const key of Object.keys(value)) {
+      if (!BEARER_AUTH_KEYS.has(key)) throw new ConfigError(`${path}.${key}`, 'is not a supported field');
+    }
+    const token = value['token'];
+    if (typeof token !== 'string' || token.length === 0) {
+      throw new ConfigError(`${path}.token`, 'must be a non-empty string');
+    }
+    return { type: 'bearer', token };
+  }
+  if (type === 'basic') {
+    for (const key of Object.keys(value)) {
+      if (!BASIC_AUTH_KEYS.has(key)) throw new ConfigError(`${path}.${key}`, 'is not a supported field');
+    }
+    const username = value['username'];
+    const password = value['password'];
+    if (typeof username !== 'string' || username.length === 0) {
+      throw new ConfigError(`${path}.username`, 'must be a non-empty string');
+    }
+    if (typeof password !== 'string' || password.length === 0) {
+      throw new ConfigError(`${path}.password`, 'must be a non-empty string');
+    }
+    return { type: 'basic', username, password };
+  }
+  throw new ConfigError(`${path}.type`, "must be 'bearer' or 'basic'");
+}
+
+function parseRegistry(value: unknown, index: number): NpmRegistryConfig {
+  const path = `extensionLifecycle.registries[${index}]`;
+  if (!isPlainObject(value)) throw new ConfigError(path, 'must be an object');
+  for (const key of Object.keys(value)) {
+    if (!REGISTRY_KEYS.has(key)) throw new ConfigError(`${path}.${key}`, 'is not a supported field');
+  }
+  const url = value['url'];
+  if (typeof url !== 'string' || url.length === 0 || url.length > MAX_REGISTRY_LENGTH) {
+    throw new ConfigError(`${path}.url`, 'must be a non-empty registry URL');
+  }
+  let name: string | undefined;
+  if (value['name'] !== undefined) {
+    name = value['name'] as string;
+    if (typeof name !== 'string' || name.length === 0 || name.length > MAX_NAME_LENGTH) {
+      throw new ConfigError(`${path}.name`, `must be a non-empty string of at most ${MAX_NAME_LENGTH} characters`);
+    }
+  }
+  let scope: string | undefined;
+  if (value['scope'] !== undefined) {
+    scope = value['scope'] as string;
+    if (typeof scope !== 'string' || scope.length === 0 || scope.length > MAX_NAME_LENGTH) {
+      throw new ConfigError(`${path}.scope`, `must be a non-empty string of at most ${MAX_NAME_LENGTH} characters`);
+    }
+  }
+  const auth = value['auth'] === undefined ? undefined : parseRegistryAuth(value['auth'], `${path}.auth`);
+  return {
+    url,
+    ...(name === undefined ? {} : { name }),
+    ...(scope === undefined ? {} : { scope }),
+    ...(auth === undefined ? {} : { auth }),
+  };
+}
+
+function parseCoordinator(value: unknown): IExtensionRolloutCoordinator {
+  if (!isPlainObject(value)) {
+    throw new ConfigError('extensionLifecycle.coordinator', 'must be an object');
+  }
+  const methods = ['open', 'report', 'verdict', 'promote', 'fail', 'close', 'list'] as const;
+  for (const method of methods) {
+    if (typeof value[method] !== 'function') {
+      throw new ConfigError(`extensionLifecycle.coordinator.${method}`, 'must be a function');
+    }
+  }
+  return value as unknown as IExtensionRolloutCoordinator;
+}
+
+function parseDownloader(value: unknown): ExtensionDownloader {
+  if (!isPlainObject(value)) {
+    throw new ConfigError('extensionLifecycle.downloader', 'must be an object');
+  }
+  if (typeof value['download'] !== 'function') {
+    throw new ConfigError('extensionLifecycle.downloader.download', 'must be a function');
+  }
+  if (value['remove'] !== undefined && typeof value['remove'] !== 'function') {
+    throw new ConfigError('extensionLifecycle.downloader.remove', 'must be a function');
+  }
+  return value as unknown as ExtensionDownloader;
+}
+
+/**
+ * Validate and freeze the server-level `extensionLifecycle` settings.
+ *
+ * `nodeId` and `rootDirectory` are materialised with their defaults so callers
+ * never branch on absence; a deployment with neither registries nor a custom
+ * downloader is refused here because the default downloader has nowhere to
+ * fetch from.
+ */
+export function parseExtensionLifecycleSettings(
+  value: unknown,
+  defaultRootDirectory: string,
+): ResolvedExtensionLifecycleSettings {
+  if (!isPlainObject(value)) throw new ConfigError('extensionLifecycle', 'must be an object');
+  for (const key of Object.keys(value)) {
+    if (!SETTINGS_KEYS.has(key)) {
+      throw new ConfigError(`extensionLifecycle.${key}`, 'is not a supported field');
+    }
+  }
+  const nodeIdValue = value['nodeId'];
+  let nodeId = 'node';
+  if (nodeIdValue !== undefined) {
+    if (typeof nodeIdValue !== 'string' || nodeIdValue.length === 0 || nodeIdValue.length > MAX_NAME_LENGTH) {
+      throw new ConfigError('extensionLifecycle.nodeId', `must be a non-empty string of at most ${MAX_NAME_LENGTH} characters`);
+    }
+    nodeId = nodeIdValue;
+  }
+  const rootValue = value['rootDirectory'];
+  let rootDirectory = defaultRootDirectory;
+  if (rootValue !== undefined) {
+    if (typeof rootValue !== 'string' || rootValue.length === 0 || rootValue.includes('\0')) {
+      throw new ConfigError('extensionLifecycle.rootDirectory', 'must be a non-empty path without NUL bytes');
+    }
+    rootDirectory = rootValue;
+  }
+  let fetchImpl: ExtensionFetch | undefined;
+  if (value['fetch'] !== undefined) {
+    if (typeof value['fetch'] !== 'function') {
+      throw new ConfigError('extensionLifecycle.fetch', 'must be a function');
+    }
+    fetchImpl = value['fetch'] as ExtensionFetch;
+  }
+  const downloader = value['downloader'] === undefined ? undefined : parseDownloader(value['downloader']);
+  let registries: readonly NpmRegistryConfig[] | undefined;
+  if (value['registries'] !== undefined) {
+    const raw = value['registries'];
+    if (!Array.isArray(raw)) throw new ConfigError('extensionLifecycle.registries', 'must be an array');
+    registries = Object.freeze(raw.map((entry, index) => parseRegistry(entry, index)));
+  }
+  if (downloader === undefined && (registries === undefined || registries.length === 0)) {
+    throw new ConfigError('extensionLifecycle.registries', 'must be a non-empty array unless a downloader is supplied');
+  }
+  let defaultRegistry: string | undefined;
+  if (value['defaultRegistry'] !== undefined) {
+    const raw = value['defaultRegistry'];
+    if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_REGISTRY_LENGTH) {
+      throw new ConfigError('extensionLifecycle.defaultRegistry', 'must be a non-empty string');
+    }
+    if (downloader !== undefined) {
+      throw new ConfigError('extensionLifecycle.defaultRegistry', 'is only valid with the default downloader');
+    }
+    const known = (registries as readonly NpmRegistryConfig[]).some(
+      (registry) => registry.name === raw || registry.url === raw,
+    );
+    if (!known) {
+      throw new ConfigError('extensionLifecycle.defaultRegistry', 'must name a configured registry');
+    }
+    defaultRegistry = raw;
+  }
+  let maxTarballBytes: number | undefined;
+  if (value['maxTarballBytes'] !== undefined) {
+    const raw = value['maxTarballBytes'];
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1 || raw > MAX_TARBALL_BYTES) {
+      throw new ConfigError('extensionLifecycle.maxTarballBytes', `must be an integer in [1, ${MAX_TARBALL_BYTES}]`);
+    }
+    if (downloader !== undefined) {
+      throw new ConfigError('extensionLifecycle.maxTarballBytes', 'is only valid with the default downloader');
+    }
+    maxTarballBytes = raw;
+  }
+  const coordinator = value['coordinator'] === undefined ? undefined : parseCoordinator(value['coordinator']);
+  return Object.freeze({
+    nodeId,
+    rootDirectory,
+    ...(fetchImpl === undefined ? {} : { fetch: fetchImpl }),
+    ...(downloader === undefined ? {} : { downloader }),
+    ...(registries === undefined ? {} : { registries }),
+    ...(defaultRegistry === undefined ? {} : { defaultRegistry }),
+    ...(maxTarballBytes === undefined ? {} : { maxTarballBytes }),
+    ...(coordinator === undefined ? {} : { coordinator }),
+  });
+}
+
+function parseOptionalPackageName(value: unknown, path: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > MAX_NAME_LENGTH ||
+    !PACKAGE_NAME_PATTERN.test(value)
+  ) {
+    invalid(`${path} must be an npm package name`);
+  }
+  return value;
+}
+
+function parseOptionalRegistry(value: unknown, path: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_REGISTRY_LENGTH) {
+    invalid(`${path} must be a non-empty registry name or URL`);
+  }
+  return value;
+}
+
+function parseOptionalEntry(value: unknown, path: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > MAX_ENTRY_LENGTH ||
+    value.includes('\0') ||
+    value.startsWith('/') ||
+    value.startsWith('\\')
+  ) {
+    invalid(`${path} must be a relative entry path`);
+  }
+  return value;
+}
+
+function parseVersionField(body: Record<string, unknown>, path: string): string {
+  const version = body['version'];
+  if (typeof version !== 'string' || !EXTENSION_VERSION_PATTERN.test(version)) {
+    invalid(`${path}.version must match [A-Za-z0-9][A-Za-z0-9._+-]{0,63}`);
+  }
+  return version;
+}
+
+/** Validate an install request body against the closed request shape. */
+export function parseExtensionLifecycleInstallBody(body: unknown): ExtensionLifecycleInstallBody {
+  const record = expectClosedObject(body, INSTALL_KEYS, 'body');
+  const version = parseVersionField(record, 'body');
+  const packageName = parseOptionalPackageName(record['packageName'], 'body.packageName');
+  const registry = parseOptionalRegistry(record['registry'], 'body.registry');
+  const entry = parseOptionalEntry(record['entry'], 'body.entry');
+  return {
+    version,
+    ...(packageName === undefined ? {} : { packageName }),
+    ...(registry === undefined ? {} : { registry }),
+    ...(entry === undefined ? {} : { entry }),
+  };
+}
+
+/** Validate a request body that names exactly one installed version. */
+export function parseExtensionLifecycleVersionBody(body: unknown): ExtensionLifecycleVersionBody {
+  const record = expectClosedObject(body, VERSION_KEYS, 'body');
+  return { version: parseVersionField(record, 'body') };
+}
+
+/** Validate a restart request body; an absent body restarts the current version. */
+export function parseExtensionLifecycleRestartBody(body: unknown): ExtensionLifecycleRestartBody {
+  if (body === undefined) return {};
+  const record = expectClosedObject(body, RESTART_KEYS, 'body');
+  const raw = record['version'];
+  if (raw === undefined) return {};
+  if (typeof raw !== 'string' || !EXTENSION_VERSION_PATTERN.test(raw)) {
+    invalid('body.version must match [A-Za-z0-9][A-Za-z0-9._+-]{0,63}');
+  }
+  return { version: raw };
+}
+
+/** Validate a rolling-update request body against the closed request shape. */
+export function parseExtensionLifecycleRollingUpdateBody(
+  body: unknown,
+): ExtensionLifecycleRollingUpdateBody {
+  const record = expectClosedObject(body, ROLLING_UPDATE_KEYS, 'body');
+  const version = parseVersionField(record, 'body');
+  const nodesValue = record['nodes'];
+  if (
+    !Array.isArray(nodesValue) ||
+    nodesValue.length === 0 ||
+    nodesValue.length > MAX_NODE_COUNT
+  ) {
+    invalid(`body.nodes must be an array of 1 to ${MAX_NODE_COUNT} node ids`);
+  }
+  const nodes: string[] = [];
+  const seen = new Set<string>();
+  for (const node of nodesValue) {
+    if (typeof node !== 'string' || node.length === 0 || node.length > MAX_NAME_LENGTH) {
+      invalid(`body.nodes entries must be non-empty strings of at most ${MAX_NAME_LENGTH} characters`);
+    }
+    if (seen.has(node)) invalid('body.nodes entries must be unique');
+    seen.add(node);
+    nodes.push(node);
+  }
+  const policyValue = record['policy'];
+  let policy: ExtensionRolloutPolicy | undefined;
+  if (policyValue !== undefined) {
+    if (policyValue !== 'all' && policyValue !== 'quorum') {
+      invalid("body.policy must be 'all' or 'quorum'");
+    }
+    policy = policyValue;
+  }
+  const packageName = parseOptionalPackageName(record['packageName'], 'body.packageName');
+  const registry = parseOptionalRegistry(record['registry'], 'body.registry');
+  const entry = parseOptionalEntry(record['entry'], 'body.entry');
+  return {
+    version,
+    nodes,
+    ...(policy === undefined ? {} : { policy }),
+    ...(packageName === undefined ? {} : { packageName }),
+    ...(registry === undefined ? {} : { registry }),
+    ...(entry === undefined ? {} : { entry }),
+  };
+}
+
+/** Parse the `limit` query parameter of the lifecycle event read. */
+export function parseExtensionLifecycleEventLimit(url: URL): number {
+  const raw = url.searchParams.get('limit');
+  if (raw === null) return DEFAULT_EXTENSION_LIFECYCLE_EVENT_LIMIT;
+  if (!/^\d+$/.test(raw)) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `limit must be an integer in [1, ${MAX_EXTENSION_LIFECYCLE_EVENT_LIMIT}]`,
+    );
+  }
+  const limit = Number(raw);
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_EXTENSION_LIFECYCLE_EVENT_LIMIT) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `limit must be an integer in [1, ${MAX_EXTENSION_LIFECYCLE_EVENT_LIMIT}]`,
+    );
+  }
+  return limit;
+}
+
+/**
+ * Normalise a refusal from the lifecycle manager, the downloader or the module
+ * loader into the catalogue. Anything else is passed through unchanged so an
+ * unexpected failure is never disguised as a lifecycle refusal.
+ */
+export function translateExtensionLifecycleError(error: unknown): unknown {
+  if (error instanceof ExtensionLifecycleError) {
+    const code = LIFECYCLE_ERROR_CODES[error.code];
+    return new NovaError(code, error.message, {
+      slotId: error.slotId,
+      lifecycleError: error.code,
+      ...(error.version === undefined ? {} : { version: error.version }),
+      ...(error.phase === undefined ? {} : { phase: error.phase }),
+      ...(error.hook === undefined ? {} : { hook: error.hook }),
+    });
+  }
+  if (error instanceof ExtensionLoadError) {
+    return new NovaError('E_EXTENSION_LOAD_FAILED', error.message, {
+      extension: error.extension,
+      loadError: error.code,
+    });
+  }
+  if (error instanceof ExtensionDownloadError) {
+    return new NovaError('E_EXTENSION_DOWNLOAD_FAILED', error.message, {
+      downloadError: error.code,
+    });
+  }
+  return error;
+}
+
+/**
+ * One extension-lifecycle control surface over the upstream manager.
+ *
+ * Slot ids are checked against the closed extension set before any manager
+ * call, request bodies are validated before the state machine moves, and every
+ * refusal is translated into a named catalogue error.
+ */
+export class ExtensionLifecycleSurface {
+  readonly #nodeId: string;
+  readonly #manager: ExtensionLifecycleManager;
+
+  constructor(settings: ExtensionLifecycleSettings, defaultRootDirectory: string) {
+    const parsed = parseExtensionLifecycleSettings(settings, defaultRootDirectory);
+    const downloader =
+      parsed.downloader ??
+      new NpmExtensionDownloader({
+        registries: parsed.registries as readonly NpmRegistryConfig[],
+        ...(parsed.defaultRegistry === undefined ? {} : { defaultRegistry: parsed.defaultRegistry }),
+        ...(parsed.fetch === undefined ? {} : { fetch: parsed.fetch }),
+        ...(parsed.maxTarballBytes === undefined ? {} : { maxTarballBytes: parsed.maxTarballBytes }),
+      });
+    this.#nodeId = parsed.nodeId;
+    this.#manager = new ExtensionLifecycleManager({
+      nodeId: this.#nodeId,
+      context: createExtensionContext({ host: EXTENSION_HOST_IDENTITY }),
+      rootDirectory: parsed.rootDirectory,
+      downloader,
+      ...(parsed.coordinator === undefined ? {} : { coordinator: parsed.coordinator }),
+    });
+  }
+
+  #assertSlot(slotId: string): void {
+    if (!EXTENSION_SLOT_IDS.includes(slotId)) {
+      throw new NovaError('E_NOT_FOUND', `extension slot ${slotId} is not a known slot`, { slotId });
+    }
+  }
+
+  async #run<T>(action: () => Promise<T>): Promise<T> {
+    try {
+      return await action();
+    } catch (error) {
+      throw translateExtensionLifecycleError(error);
+    }
+  }
+
+  /** Current node identity, slot snapshots and rollout verdicts. */
+  status(): ExtensionLifecycleStatus {
+    return {
+      nodeId: this.#nodeId,
+      slots: this.#manager.list(),
+      rollouts: this.#manager.rollouts(),
+    };
+  }
+
+  /** Snapshot of one known slot, or `null` when this node never touched it. */
+  snapshot(slotId: string): ExtensionLifecycleSnapshot | null {
+    this.#assertSlot(slotId);
+    return this.#manager.snapshot(slotId);
+  }
+
+  /** The last `limit` lifecycle events this node recorded, oldest first. */
+  events(limit = DEFAULT_EXTENSION_LIFECYCLE_EVENT_LIMIT): readonly ExtensionLifecycleEvent[] {
+    const trail = this.#manager.events();
+    return trail.length <= limit ? trail : trail.slice(trail.length - limit);
+  }
+
+  /** Download, verify and unpack one version into the slot directory. */
+  async install(
+    slotId: string,
+    body: unknown,
+  ): Promise<ExtensionLifecycleSnapshot> {
+    this.#assertSlot(slotId);
+    const request = parseExtensionLifecycleInstallBody(body);
+    return this.#run(() => this.#manager.install(slotId, request));
+  }
+
+  /** Run the standby load hooks for one installed version. */
+  async load(slotId: string, body: unknown): Promise<ExtensionLifecycleSnapshot> {
+    this.#assertSlot(slotId);
+    const request = parseExtensionLifecycleVersionBody(body);
+    return this.#run(() => this.#manager.load(slotId, request.version));
+  }
+
+  /** Start one version, loading it first when it is not in standby. */
+  async start(slotId: string, body: unknown): Promise<ExtensionLifecycleSnapshot> {
+    this.#assertSlot(slotId);
+    const request = parseExtensionLifecycleVersionBody(body);
+    return this.#run(() => this.#manager.start(slotId, request.version));
+  }
+
+  /** Stop the active version and release its serving resources. */
+  async stop(slotId: string, body: unknown): Promise<ExtensionLifecycleSnapshot> {
+    this.#assertSlot(slotId);
+    const request = parseExtensionLifecycleVersionBody(body);
+    return this.#run(() => this.#manager.stop(slotId, request.version));
+  }
+
+  /** Unload the standby version and release its standby resources. */
+  async unload(slotId: string, body: unknown): Promise<ExtensionLifecycleSnapshot> {
+    this.#assertSlot(slotId);
+    const request = parseExtensionLifecycleVersionBody(body);
+    return this.#run(() => this.#manager.unload(slotId, request.version));
+  }
+
+  /** Re-run the hooks of the current state with fresh resource scopes. */
+  async restart(slotId: string, body: unknown): Promise<ExtensionLifecycleSnapshot> {
+    this.#assertSlot(slotId);
+    const request = parseExtensionLifecycleRestartBody(body);
+    return this.#run(() =>
+      request.version === undefined
+        ? this.#manager.restart(slotId)
+        : this.#manager.restart(slotId, request.version),
+    );
+  }
+
+  /** Remove one installed version that is neither loaded nor active. */
+  async uninstall(slotId: string, body: unknown): Promise<ExtensionLifecycleSnapshot> {
+    this.#assertSlot(slotId);
+    const request = parseExtensionLifecycleVersionBody(body);
+    return this.#run(() => this.#manager.uninstall(slotId, request.version));
+  }
+
+  /** Load a version in standby, report the outcome and promote when the policy holds. */
+  async rollingUpdate(
+    slotId: string,
+    body: unknown,
+  ): Promise<ExtensionLifecycleRollingUpdateResult> {
+    this.#assertSlot(slotId);
+    const request = parseExtensionLifecycleRollingUpdateBody(body);
+    return this.#run(() =>
+      this.#manager.rollingUpdate(slotId, {
+        version: request.version,
+        nodes: request.nodes,
+        ...(request.policy === undefined ? {} : { policy: request.policy }),
+        ...(request.packageName === undefined ? {} : { packageName: request.packageName }),
+        ...(request.registry === undefined ? {} : { registry: request.registry }),
+        ...(request.entry === undefined ? {} : { entry: request.entry }),
+      }),
+    );
+  }
+}

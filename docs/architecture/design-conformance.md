@@ -6626,6 +6626,82 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6bi corrections (extension lifecycle control over the upstream manager)
+
+- **Gap.** D-N6bg wired the upstream release manifest watcher, but the 3.3.0
+  `NpmExtensionDownloader`, `ExtensionLifecycleManager` and `ExtensionRolloutCoordinator`
+  were still unwired: a host could upgrade a slot through its own `load` callback but had
+  no catalogue-controlled path to download a package version, drive standby/serving
+  hooks, release tracked resources or gate promotion on cross-node confirmations.
+- **Implementation.** `packages/node/src/http/extension-lifecycle.ts` adds
+  `EXTENSION_HOST_IDENTITY`, `EXTENSION_LIFECYCLE_ROOT_DIRECTORY` (`extensions`),
+  `DEFAULT_EXTENSION_LIFECYCLE_EVENT_LIMIT` (100), `MAX_EXTENSION_LIFECYCLE_EVENT_LIMIT`
+  (500), `EXTENSION_LIFECYCLE_QUERY_KEYS`, `ExtensionLifecycleSettings`,
+  `ResolvedExtensionLifecycleSettings`, the install/version/restart/rolling-update body
+  types, `ExtensionLifecycleStatus`, the five body parsers,
+  `parseExtensionLifecycleEventLimit`, `translateExtensionLifecycleError` and
+  `ExtensionLifecycleSurface`. Settings are closed; `nodeId` defaults to `node`,
+  `rootDirectory` defaults to `<dataDir>/extensions`, registries accept `{url, name?,
+  scope?, auth?}` with bearer or basic auth, and either non-empty `registries` or a
+  custom `downloader` is required; `defaultRegistry` must name a configured registry and
+  `maxTarballBytes` is an integer in `[1, 1073741824]`, both only with the default
+  downloader; an injected `coordinator` must implement the seven rollout methods.
+  The surface constructs `NpmExtensionDownloader` (or uses the injected downloader) and
+  wraps `ExtensionLifecycleManager` with `createExtensionContext({host:
+  EXTENSION_HOST_IDENTITY})`. Slots are the closed seven extension families and the
+  request bodies are closed. `translateExtensionLifecycleError` maps `ExtensionLifecycleError`
+  codes onto the new catalogue codes `E_EXTENSION_LIFECYCLE_UNKNOWN_SLOT`,
+  `E_EXTENSION_LIFECYCLE_UNKNOWN_VERSION`, `E_EXTENSION_LIFECYCLE_STATE`,
+  `E_EXTENSION_LIFECYCLE_IN_PROGRESS`, `E_EXTENSION_LIFECYCLE_HOOK_FAILED` and
+  `E_EXTENSION_LIFECYCLE_ROLLOUT_FAILED` with `context.lifecycleError`, maps
+  `ExtensionLoadError` onto `E_EXTENSION_LOAD_FAILED` with `context.loadError` and
+  `ExtensionDownloadError` onto `E_EXTENSION_DOWNLOAD_FAILED` with
+  `context.downloadError`, and passes anything else through. `packages/node/src/errors.ts`
+  adds the seven codes plus `E_EXTENSION_LIFECYCLE_UNAVAILABLE` (503).
+  `packages/node/src/http/server.ts` adds `NovaServerOptions.extensionLifecycle`,
+  validated by `parseExtensionLifecycleSettings` before `Engine.open` (so invalid
+  options leave the data directory empty), the `extension-lifecycle` capability and
+  eleven routes under `/control/extensions/lifecycle`. `packages/node/src/index.ts`
+  exports the parser, surface, constants and types.
+  `packages/node/test/extension-lifecycle.test.ts` adds 10 real tests with no mocks.
+- **Semantics and boundaries.** The lifecycle surface is independent of the upgrade
+  surface: it owns its own manager, registry-free hook context and rollout coordinator,
+  and it does not move two-version upgrade leases or write the upgrade audit trail.
+  Lifecycle state (installed versions, runtimes, tracked resources, events and in-process
+  rollout verdicts) is process-local; unpacked version directories under the root
+  directory survive a restart but loaded modules, resources and rollouts do not. A
+  rolling update opens a rollout for `slotId@version`, loads the version in standby,
+  reports this node and promotes only when the configured `all`/`quorum` policy is
+  satisfied; a load failure marks the rollout failed and later calls for the same
+  target answer `409 E_EXTENSION_LIFECYCLE_ROLLOUT_FAILED`. Concurrent actions on one
+  slot are serialised per slot and answer `409 E_EXTENSION_LIFECYCLE_IN_PROGRESS`.
+  Installed packages are trusted only after the upstream downloader verifies tarball
+  integrity and manifest identity; registry credentials never appear in errors. The
+  upstream SuperAdmin control routes remain unwired, there is no restart recovery of
+  lifecycle state, no persistence of the rollout ledger across processes (a custom
+  coordinator is the extension point) and no cross-node execution of lifecycle hooks.
+- **Tests and evidence.** The new test file builds a local npm-compatible registry HTTP
+  server and real gzipped ustar tarballs in process, writes real ESM extension modules
+  that register tracked resources and can fail chosen hooks or omit `activate`, and
+  drives real NovaDB servers over HTTP. It covers the settings and body contract
+  matrices, error translation for every upstream refusal class, the 503 matrix and
+  pre-engine config validation, the full install/load/start/restart/stop/unload/uninstall
+  sequence with resources and events, package/version/integrity/tarball-size download
+  failures, unknown slot/version, every state conflict, hook and loader failures, body
+  and query validation, bearer auth, custom fetch and root directory, a custom
+  downloader with `remove`, a custom coordinator, a withholding two-node policy, an
+  idempotent promoted rollout, a failed rollout and concurrent-action refusal with a
+  slow hook. `npm run verify` exits 0 with 1217 tests (1216 pass, one `psql` skip, zero
+  fail), 152/152 source files at or above 95 percent in every dimension (124 at 100
+  percent; `extension-lifecycle.ts` and `errors.ts` 100/100/100/100, `server.ts`
+  99.55/99.55/100/98.48), lint clean across 349 modules and layout gate 11 packages with
+  zero deviations; `npm run verify:sparql` readback is unchanged.
+- **Honest remaining.** Lifecycle state and rollouts are process-local, the upstream
+  SuperAdmin control routes and real external registry publication remain unwired,
+  cross-node rollout confirmations require a host-supplied coordinator, and federation
+  invalidation background subscriptions, a RIF engine, the remaining D-O3 packages,
+  Workbench/AI ablations and the npm release remain open.
+
 ## D-N6bh corrections (bounded rolling upgrade journal: retention, compaction and fsync)
 
 - **Gap.** D-N6bf shipped an append-only rolling upgrade journal and recorded its honest

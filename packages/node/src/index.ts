@@ -34,6 +34,32 @@ export {
 } from './store/wal.ts';
 export { createNovaServer, type NovaServer, type NovaServerOptions } from './http/server.ts';
 export {
+  DEFAULT_EXTENSION_LIFECYCLE_EVENT_LIMIT,
+  EXTENSION_HOST_IDENTITY,
+  EXTENSION_LIFECYCLE_QUERY_KEYS,
+  EXTENSION_LIFECYCLE_ROOT_DIRECTORY,
+  ExtensionLifecycleSurface,
+  MAX_EXTENSION_LIFECYCLE_EVENT_LIMIT,
+  parseExtensionLifecycleEventLimit,
+  parseExtensionLifecycleInstallBody,
+  parseExtensionLifecycleRestartBody,
+  parseExtensionLifecycleRollingUpdateBody,
+  parseExtensionLifecycleSettings,
+  parseExtensionLifecycleVersionBody,
+  translateExtensionLifecycleError,
+  type ExtensionLifecycleEvent,
+  type ExtensionLifecycleInstallBody,
+  type ExtensionLifecycleRestartBody,
+  type ExtensionLifecycleRollingUpdateBody,
+  type ExtensionLifecycleRollingUpdateResult,
+  type ExtensionLifecycleSettings,
+  type ExtensionLifecycleSnapshot,
+  type ExtensionLifecycleStatus,
+  type ExtensionLifecycleVersionBody,
+  type ExtensionRolloutVerdict,
+  type ResolvedExtensionLifecycleSettings,
+} from './http/extension-lifecycle.ts';
+export {
   EXTENSION_AUDIT_QUERY_KEYS,
   EXTENSION_SLOT_IDS,
   EXTENSION_UPGRADE_AUDIT_FILE,

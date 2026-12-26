@@ -1901,6 +1901,41 @@ slots answer `404 E_NOT_FOUND`, and concurrent mutations of a slot during an in-
 upgrade answer `409 E_UPGRADE_IN_PROGRESS`. A server without ports omits the capability
 and answers `503 E_UPGRADE_UNAVAILABLE` on all three routes.
 
+Extension lifecycle control (D-N6bi). `packages/node/src/http/extension-lifecycle.ts`
+wraps the upstream 3.3.0 `ExtensionLifecycleManager` with a closed settings object
+(`ExtensionLifecycleSettings {nodeId?, rootDirectory?, registries?, defaultRegistry?,
+maxTarballBytes?, fetch?, downloader?, coordinator?}`) validated by
+`parseExtensionLifecycleSettings`: `nodeId` (default `node`) and `rootDirectory`
+(default `<dataDir>/extensions`) are materialised, registries are validated including
+bearer/basic auth, and either non-empty `registries` or a custom downloader is required,
+while `defaultRegistry` and `maxTarballBytes` are accepted only with the default
+downloader. `ExtensionLifecycleSurface` constructs the `NpmExtensionDownloader` or uses
+the injected one, builds the hook context with `createExtensionContext({host:
+EXTENSION_HOST_IDENTITY})` and the optional custom rollout coordinator, keeps the closed
+seven-slot set and closed request bodies, and translates lifecycle, loader and downloader
+refusals into the catalogue codes `E_EXTENSION_LIFECYCLE_UNKNOWN_SLOT`,
+`E_EXTENSION_LIFECYCLE_UNKNOWN_VERSION`, `E_EXTENSION_LIFECYCLE_STATE`,
+`E_EXTENSION_LIFECYCLE_IN_PROGRESS`, `E_EXTENSION_LIFECYCLE_HOOK_FAILED`,
+`E_EXTENSION_LIFECYCLE_ROLLOUT_FAILED`, `E_EXTENSION_LOAD_FAILED` and
+`E_EXTENSION_DOWNLOAD_FAILED`, keeping the upstream code in context.
+`NovaServerOptions.extensionLifecycle` is validated before `Engine.open`, advertises the
+`extension-lifecycle` capability and registers eleven routes under
+`/control/extensions/lifecycle`: `GET` status, `GET events` (closed `limit` in `[1, 500]`,
+default 100), `GET {slotId}/snapshot` and `POST {slotId}/{install|load|start|stop|unload|
+restart|uninstall|rolling-update}`; without settings every route answers `503
+E_EXTENSION_LIFECYCLE_UNAVAILABLE`. Lifecycle state is process-local (installed
+directories under the root survive a restart, loaded modules, resources and the rollout
+ledger do not). Tests: `packages/node/test/extension-lifecycle.test.ts` (10 real tests, no
+mocks) uses a local npm-compatible registry server, real tarballs and real extension
+modules on real NovaDB servers and covers contracts, the 503 matrix, the full lifecycle
+with resources and events, every refusal class, auth, fetch, custom root, custom
+downloader and coordinator, policy-gated and failed rollouts, concurrent-action
+conflicts and event limits; `npm run verify` exits 0 with 1217 tests (1216 pass, one
+`psql` skip, zero fail), 152/152 source files at or above 95 percent in every dimension
+(124 at 100 percent; `extension-lifecycle.ts` and `errors.ts` 100/100/100/100,
+`server.ts` 99.55/99.55/100/98.48), lint clean across 349 modules and layout gate 11
+packages with zero deviations.
+
 Bounded rolling upgrade journal (D-N6bh). The durable journal from D-N6bf grew without
 bound and repeated the full event list in every snapshot; `packages/cluster/src/upgrade-journal.ts`
 now exposes `ClusterUpgradeJournalSettings {maxPlans?, compactBytes?, fsync?}` and

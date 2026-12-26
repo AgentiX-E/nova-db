@@ -118,6 +118,15 @@ import {
 } from './sparql-protocol.ts';
 import { createSparqlGraphLoader } from './sparql-loader.ts';
 import {
+  EXTENSION_LIFECYCLE_QUERY_KEYS,
+  EXTENSION_LIFECYCLE_ROOT_DIRECTORY,
+  ExtensionLifecycleSurface,
+  parseExtensionLifecycleEventLimit,
+  parseExtensionLifecycleSettings,
+  type ExtensionLifecycleSettings,
+  type ExtensionLifecycleSnapshot,
+} from './extension-lifecycle.ts';
+import {
   EXTENSION_AUDIT_QUERY_KEYS,
   EXTENSION_UPGRADE_AUDIT_FILE,
   EXTENSION_UPGRADE_LEASE_FILE,
@@ -717,6 +726,14 @@ export interface NovaServerOptions {
    * `extensionUpgrades` ports and is validated before the engine opens.
    */
   readonly extensionReleases?: ExtensionReleaseOptions;
+  /**
+   * Extension lifecycle control: install, load, start, stop, unload, restart,
+   * uninstall and rolling update over the upstream lifecycle manager. Without
+   * it the server omits the `extension-lifecycle` capability and every
+   * `/control/extensions/lifecycle` route answers `503
+   * E_EXTENSION_LIFECYCLE_UNAVAILABLE`.
+   */
+  readonly extensionLifecycle?: ExtensionLifecycleSettings;
 }
 
 /**
@@ -728,6 +745,13 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   if (extensionReleases !== null && options.extensionUpgrades === undefined) {
     throw new ConfigError('extensionReleases', 'requires extensionUpgrades ports on this server');
   }
+  const extensionLifecycleSettings =
+    options.extensionLifecycle === undefined
+      ? null
+      : parseExtensionLifecycleSettings(
+          options.extensionLifecycle,
+          join(config.dataDir, EXTENSION_LIFECYCLE_ROOT_DIRECTORY),
+        );
   const extensionUpgrades =
     options.extensionUpgrades === undefined
       ? null
@@ -748,6 +772,13 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     fsync: config.storage.fsync,
     limits: config.limits,
   });
+  const extensionLifecycle =
+    extensionLifecycleSettings === null
+      ? null
+      : new ExtensionLifecycleSurface(
+          extensionLifecycleSettings,
+          join(config.dataDir, EXTENSION_LIFECYCLE_ROOT_DIRECTORY),
+        );
   const router = new Router<RequestContext, Reply>();
   const lsn = (): number => engine.lsn;
   const learningService = new OntologyLearningService(engine, {
@@ -817,6 +848,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     ...(mqsGateway === null ? [] : ['mqs']),
     ...(virtualizationGateway === null ? [] : ['virtualization']),
     ...(extensionUpgrades === null ? [] : ['extension-upgrade']),
+    ...(extensionLifecycle === null ? [] : ['extension-lifecycle']),
   ]);
   const pgServer: PgServer | null = config.pg.enabled
     ? createPgServer({ engine, pg: config.pg, capabilities })
@@ -2556,6 +2588,97 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const surface = releaseSurface();
     surface.stopReleases();
     return { status: 200, results: { releases: surface.releases() }, applied: engine.lsn };
+  });
+
+  const lifecycleOrThrow = (): ExtensionLifecycleSurface => {
+    if (extensionLifecycle === null) {
+      throw new NovaError(
+        'E_EXTENSION_LIFECYCLE_UNAVAILABLE',
+        'extension lifecycle control requires extensionLifecycle settings on this server',
+      );
+    }
+    return extensionLifecycle;
+  };
+
+  const lifecycleSnapshotOrNotFound = (
+    surface: ExtensionLifecycleSurface,
+    slotId: string,
+  ): ExtensionLifecycleSnapshot => {
+    const snapshot = surface.snapshot(slotId);
+    if (snapshot === null) {
+      throw new NovaError('E_NOT_FOUND', `extension slot ${slotId} has no lifecycle record`, {
+        slotId,
+      });
+    }
+    return snapshot;
+  };
+
+  router.add('GET', '/control/extensions/lifecycle', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const lifecycle = lifecycleOrThrow().status();
+    return { status: 200, results: { lifecycle }, applied: engine.lsn };
+  });
+
+  router.add('GET', '/control/extensions/lifecycle/events', (_params, ctx) => {
+    checkQueryKeys(ctx.url, EXTENSION_LIFECYCLE_QUERY_KEYS);
+    const events = lifecycleOrThrow().events(parseExtensionLifecycleEventLimit(ctx.url));
+    return { status: 200, results: { events }, applied: engine.lsn };
+  });
+
+  router.add('GET', '/control/extensions/lifecycle/:slotId/snapshot', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const slotId = params.slotId!;
+    const surface = lifecycleOrThrow();
+    const snapshot = lifecycleSnapshotOrNotFound(surface, slotId);
+    return { status: 200, results: { snapshot }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/control/extensions/lifecycle/:slotId/install', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const snapshot = await lifecycleOrThrow().install(params.slotId!, ctx.body);
+    return { status: 200, results: { snapshot }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/control/extensions/lifecycle/:slotId/load', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const snapshot = await lifecycleOrThrow().load(params.slotId!, ctx.body);
+    return { status: 200, results: { snapshot }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/control/extensions/lifecycle/:slotId/start', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const snapshot = await lifecycleOrThrow().start(params.slotId!, ctx.body);
+    return { status: 200, results: { snapshot }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/control/extensions/lifecycle/:slotId/stop', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const snapshot = await lifecycleOrThrow().stop(params.slotId!, ctx.body);
+    return { status: 200, results: { snapshot }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/control/extensions/lifecycle/:slotId/unload', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const snapshot = await lifecycleOrThrow().unload(params.slotId!, ctx.body);
+    return { status: 200, results: { snapshot }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/control/extensions/lifecycle/:slotId/restart', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const snapshot = await lifecycleOrThrow().restart(params.slotId!, ctx.body);
+    return { status: 200, results: { snapshot }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/control/extensions/lifecycle/:slotId/uninstall', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const snapshot = await lifecycleOrThrow().uninstall(params.slotId!, ctx.body);
+    return { status: 200, results: { snapshot }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/control/extensions/lifecycle/:slotId/rolling-update', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const rollout = await lifecycleOrThrow().rollingUpdate(params.slotId!, ctx.body);
+    return { status: 200, results: { rollout }, applied: engine.lsn };
   });
 
   const server = createServer((req, res) => {

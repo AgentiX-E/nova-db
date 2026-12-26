@@ -230,6 +230,14 @@ export type NovaErrorCode =
   | 'E_UPGRADE_IN_PROGRESS'
   | 'E_EXTENSION_LOAD_FAILED'
   | 'E_EXTENSION_MANIFEST_INVALID'
+  | 'E_EXTENSION_LIFECYCLE_UNAVAILABLE'
+  | 'E_EXTENSION_LIFECYCLE_UNKNOWN_SLOT'
+  | 'E_EXTENSION_LIFECYCLE_UNKNOWN_VERSION'
+  | 'E_EXTENSION_LIFECYCLE_STATE'
+  | 'E_EXTENSION_LIFECYCLE_IN_PROGRESS'
+  | 'E_EXTENSION_LIFECYCLE_HOOK_FAILED'
+  | 'E_EXTENSION_LIFECYCLE_ROLLOUT_FAILED'
+  | 'E_EXTENSION_DOWNLOAD_FAILED'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -587,6 +595,46 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
     status: 400,
     title: 'Extension release manifest is unreadable or invalid',
     retryable: false,
+  },
+  E_EXTENSION_LIFECYCLE_UNAVAILABLE: {
+    status: 503,
+    title: 'Extension lifecycle control is not configured on this node',
+    retryable: false,
+  },
+  E_EXTENSION_LIFECYCLE_UNKNOWN_SLOT: {
+    status: 404,
+    title: 'Extension slot has no lifecycle record',
+    retryable: false,
+  },
+  E_EXTENSION_LIFECYCLE_UNKNOWN_VERSION: {
+    status: 404,
+    title: 'Extension version is not installed on this slot',
+    retryable: false,
+  },
+  E_EXTENSION_LIFECYCLE_STATE: {
+    status: 409,
+    title: 'Extension lifecycle action is not allowed in the current state',
+    retryable: false,
+  },
+  E_EXTENSION_LIFECYCLE_IN_PROGRESS: {
+    status: 409,
+    title: 'Another lifecycle action is still running on this slot',
+    retryable: true,
+  },
+  E_EXTENSION_LIFECYCLE_HOOK_FAILED: {
+    status: 500,
+    title: 'Extension lifecycle hook failed',
+    retryable: false,
+  },
+  E_EXTENSION_LIFECYCLE_ROLLOUT_FAILED: {
+    status: 409,
+    title: 'Extension rolling update did not complete',
+    retryable: true,
+  },
+  E_EXTENSION_DOWNLOAD_FAILED: {
+    status: 502,
+    title: 'Extension package download failed',
+    retryable: true,
   },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };
