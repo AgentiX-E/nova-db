@@ -1901,6 +1901,43 @@ slots answer `404 E_NOT_FOUND`, and concurrent mutations of a slot during an in-
 upgrade answer `409 E_UPGRADE_IN_PROGRESS`. A server without ports omits the capability
 and answers `503 E_UPGRADE_UNAVAILABLE` on all three routes.
 
+Extension observability on the Workbench (D-N6bk). `packages/extensions/workbench/src/observability.ts`
+defines the neutral `WorkbenchExtensionObservation` contract (node id, closed slots with
+state, versions, installed versions, busy flag and tracked resources, rollout verdicts,
+events, approval records, upgrade leases and release-watcher state) and the pure
+projections `summarizeExtensionObservation`, `sliceExtensionEvents`,
+`sliceExtensionApprovals` and `extensionSlotDetail`, together with
+`DEFAULT_EXTENSION_OBSERVATION_LIMIT` (50) and `MAX_EXTENSION_OBSERVATION_LIMIT` (200).
+`WorkbenchGatewayOptions.extensionObservation` is an optional host source, so the
+Workbench extension still never imports the node package. Four read-only routes are
+added: `GET /workbench/extensions` (availability, summary, every slot and rollout, the
+newest `limit` events and approvals, leases and releases), `GET
+/workbench/extensions/slots/{slotId}` (one slot with its events, approvals, lease and
+last recorded rollout; unknown slots answer `404 E_NOT_FOUND`), `GET
+/workbench/extensions/approvals` (`state` in `pending`/`approved`/`rejected`/`failed`
+plus `limit`) and `GET /workbench/extensions/events` (`limit`). `limit` must be an
+integer in `[1, 200]`; unknown query keys answer `400 E_VALIDATION_FAILED`, a bad
+`limit` or `state` answers `422 E_VIEW_BAD_INPUT`, and a host without a source answers
+`available: false` with empty collections. `packages/node/src/http/extension-observation.ts`
+adds `observeExtensionLifecycle`, which projects the lifecycle surface (every closed
+slot, untouched ones as `absent`, up to 500 events, rollout verdicts and approval
+records) and the upgrade surface (seven leases and release-watcher state) while
+omitting approval `details`; the composition root injects the projector into
+`createWorkbenchGateway` and `packages/node/src/index.ts` exports it. The Workbench
+reference page renders an Extensions panel (auto-loaded and refreshed on demand) with a
+summary line, a five-column slot table and a pending-approval list. Tests:
+`packages/extensions/workbench/test/extension-observability.test.ts` (7 tests),
+`packages/node/test/extension-observation.test.ts` (3 tests),
+`packages/node/test/workbench-extensions-http.test.ts` (3 real HTTP tests over a real
+local npm registry, a real installed extension and a real upgrade surface) and
+`packages/node/test/workbench-extensions-browser.test.ts` (2 real Chromium tests with
+axe-core zero violations and a 420px viewport check); `npm run verify` exits 0 with
+1243 tests (1242 pass, one `psql` skip, zero fail), 155/155 files at or above 95
+percent in every dimension (127 at 100 percent; `extension-observation.ts`,
+`workbench/observability.ts` and `workbench/gateway.ts` 100/100/100/100, `server.ts`
+99.55/99.55/100/98.49), lint clean across 357 modules and layout gate 11 packages with
+zero deviations.
+
 Extension lifecycle approval gates (D-N6bj). `packages/node/src/http/extension-approvals.ts`
 adds human-in-the-loop and external-system approval gates for all eight lifecycle
 actions. `ExtensionLifecycleSettings.approvals` is a closed `{gate, actions?}` object

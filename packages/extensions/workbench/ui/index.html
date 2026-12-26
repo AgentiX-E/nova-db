@@ -31,6 +31,30 @@
         </div>
         <button type="submit">Run</button>
       </form>
+      <section aria-labelledby="extensions-heading" id="extensions-section">
+        <h2 id="extensions-heading">Extensions</h2>
+        <p class="lede">Observe extension lifecycle states, approvals, rollouts and upgrade leases on this node.</p>
+        <button id="extensions-refresh" type="button">Refresh extensions</button>
+        <p id="extensions-status" role="status" aria-live="polite" data-state="idle">Extensions not loaded.</p>
+        <div id="extensions-error" role="alert" hidden></div>
+        <p id="extensions-summary" class="extensions-summary"></p>
+        <div class="table-wrap">
+          <table id="extensions-slots" aria-label="Extension slots">
+            <thead>
+              <tr>
+                <th scope="col">Slot</th>
+                <th scope="col">State</th>
+                <th scope="col">Version</th>
+                <th scope="col">Installed versions</th>
+                <th scope="col">Busy</th>
+              </tr>
+            </thead>
+            <tbody id="extensions-slots-body"></tbody>
+          </table>
+        </div>
+        <h3 id="extensions-approvals-heading">Pending approvals</h3>
+        <ul id="extensions-approvals" aria-labelledby="extensions-approvals-heading"></ul>
+      </section>
       <section aria-labelledby="layout-heading">
         <h2 id="layout-heading">Layout</h2>
         <p class="lede">Render a stored workbench.layout descriptor by id; panels load their own data by reference.</p>

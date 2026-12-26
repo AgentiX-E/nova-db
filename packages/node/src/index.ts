@@ -63,6 +63,10 @@ export {
   type ResolvedExtensionLifecycleSettings,
 } from './http/extension-lifecycle.ts';
 export {
+  observeExtensionLifecycle,
+  type ExtensionObservationInputs,
+} from './http/extension-observation.ts';
+export {
   DEFAULT_EXTENSION_APPROVAL_TIMEOUT_MS,
   EXTENSION_LIFECYCLE_ACTIONS,
   ExtensionApprovalLedger,

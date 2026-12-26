@@ -10,6 +10,7 @@ export * from './errors.ts';
 export * from './gateway.ts';
 export * from './layout.ts';
 export * from './link.ts';
+export * from './observability.ts';
 export * from './redact.ts';
 export * from './registry.ts';
 export * from './register.ts';

@@ -127,6 +127,7 @@ import {
   type ExtensionLifecycleSettings,
   type ExtensionLifecycleSnapshot,
 } from './extension-lifecycle.ts';
+import { observeExtensionLifecycle } from './extension-observation.ts';
 import {
   EXTENSION_AUDIT_QUERY_KEYS,
   EXTENSION_UPGRADE_AUDIT_FILE,
@@ -798,7 +799,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const staticAssets = new Map<string, WorkbenchAssetLoader>();
   const workbenchGateway =
     config.extensions.workbench
-      ? createWorkbenchGateway({ workbench: config.workbench, dataDir: config.dataDir })
+      ? createWorkbenchGateway({
+          workbench: config.workbench,
+          dataDir: config.dataDir,
+          extensionObservation: () =>
+            observeExtensionLifecycle({ lifecycle: extensionLifecycle, upgrades: extensionUpgrades }),
+        })
       : null;
   const aiGateway =
     config.extensions.ai

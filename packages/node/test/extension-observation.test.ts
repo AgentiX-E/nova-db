@@ -1,0 +1,318 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  MAX_EXTENSION_LIFECYCLE_EVENT_LIMIT,
+  type ExtensionLifecycleSurface,
+} from '../src/http/extension-lifecycle.ts';
+import { observeExtensionLifecycle } from '../src/http/extension-observation.ts';
+import { EXTENSION_SLOT_IDS, type ExtensionUpgradeSurface } from '../src/http/extension-upgrades.ts';
+
+function fakeLifecycle(seenLimits: number[] = []): ExtensionLifecycleSurface {
+  return {
+    status: () => ({
+      nodeId: 'node-a',
+      slots: [
+        {
+          slotId: 'ai',
+          state: 'active',
+          version: '2.0.0',
+          activeVersion: '2.0.0',
+          standbyVersion: '1.9.0',
+          installedVersions: ['1.9.0', '2.0.0'],
+          busy: false,
+          resources: [
+            { name: 'serving-pool', kind: 'pool', phase: 'serving', registeredAt: 10, version: '2.0.0' },
+            { name: 'standby-handle', kind: 'handle', phase: 'standby', registeredAt: 11, version: '1.9.0' },
+          ],
+        },
+        {
+          slotId: 'monitor',
+          state: 'installed',
+          activeVersion: undefined,
+          standbyVersion: '1.0.0',
+          installedVersions: ['1.0.0'],
+          busy: true,
+          resources: [],
+        },
+      ],
+      rollouts: [
+        {
+          slotId: 'ai',
+          version: '2.0.0',
+          policy: 'all',
+          phase: 'promoted',
+          nodes: ['node-a', 'node-b'],
+          confirmed: ['node-a', 'node-b'],
+          failed: [],
+          missing: [],
+          ready: true,
+        },
+        {
+          slotId: 'ai',
+          version: '1.9.0',
+          policy: 'quorum',
+          phase: 'failed',
+          nodes: ['node-a', 'node-b'],
+          confirmed: ['node-a'],
+          failed: [
+            { nodeId: 'node-b', reason: 'module refused to load' },
+            { nodeId: 'node-c' },
+          ],
+          missing: [],
+          ready: false,
+          reason: 'one node failed to load',
+        },
+      ],
+    }),
+    events: (limit: number) => {
+      seenLimits.push(limit);
+      return [
+        {
+          type: 'installed',
+          timestamp: 100,
+          slotId: 'ai',
+          nodeId: 'node-a',
+          version: '2.0.0',
+          details: { packageName: 'ai-pkg' },
+        },
+        {
+          type: 'started',
+          timestamp: 200,
+          slotId: 'monitor',
+          nodeId: 'node-a',
+          version: '1.0.0',
+          details: {},
+        },
+      ];
+    },
+    approvals: () => [
+      {
+        id: 'approval-pending',
+        slotId: 'ai',
+        action: 'install',
+        version: '2.0.0',
+        nodeId: 'node-a',
+        details: { version: '2.0.0' },
+        state: 'pending',
+        requestedAt: 300,
+        requestReason: 'change window',
+      },
+      {
+        id: 'approval-approved',
+        slotId: 'monitor',
+        action: 'rollingUpdate',
+        version: '1.0.0',
+        nodeId: 'node-a',
+        details: { version: '1.0.0', nodes: ['node-a'] },
+        state: 'approved',
+        requestedAt: 400,
+        decidedAt: 410,
+        decidedBy: 'operator',
+        reason: 'approved for rollout',
+        executedAt: 420,
+      },
+      {
+        id: 'approval-failed',
+        slotId: 'monitor',
+        action: 'start',
+        version: '1.0.0',
+        nodeId: 'node-a',
+        details: {},
+        state: 'failed',
+        requestedAt: 500,
+        decidedAt: 510,
+        executedAt: 520,
+        failureCode: 'E_INTERNAL',
+      },
+    ],
+  } as unknown as ExtensionLifecycleSurface;
+}
+
+function fakeUpgrades(releaseState: 'active' | 'absent'): ExtensionUpgradeSurface {
+  return {
+    lease: (slotId: string) =>
+      slotId === 'ai'
+        ? { slotId, active: '2.0.0', retiring: '1.9.0', revoked: ['1.8.0'] }
+        : { slotId, active: null, retiring: null, revoked: [] },
+    releases: () =>
+      releaseState === 'absent'
+        ? null
+        : {
+            manifest: '/etc/nova/releases.json',
+            running: true,
+            events: [
+              { type: 'applied', timestamp: 700, slotId: 'ai', version: '2.0.0', details: {} },
+              { type: 'watched', timestamp: 701, details: {} },
+            ],
+          },
+  } as unknown as ExtensionUpgradeSurface;
+}
+
+test('observeExtensionLifecycle answers null when the node configures no extension surface', () => {
+  assert.equal(observeExtensionLifecycle({ lifecycle: null, upgrades: null }), null);
+});
+
+test('observeExtensionLifecycle projects lifecycle state, closed slots, events and approvals', () => {
+  const seenLimits: number[] = [];
+  const observation = observeExtensionLifecycle({
+    lifecycle: fakeLifecycle(seenLimits),
+    upgrades: null,
+  });
+  assert.ok(observation !== null);
+  assert.deepEqual(seenLimits, [MAX_EXTENSION_LIFECYCLE_EVENT_LIMIT]);
+  assert.equal(observation.nodeId, 'node-a');
+  assert.deepEqual(
+    observation.slots.map((slot) => slot.slotId),
+    [...EXTENSION_SLOT_IDS],
+  );
+  const ai = observation.slots.find((slot) => slot.slotId === 'ai');
+  assert.ok(ai !== undefined);
+  assert.equal(ai.state, 'active');
+  assert.equal(ai.version, '2.0.0');
+  assert.equal(ai.activeVersion, '2.0.0');
+  assert.equal(ai.standbyVersion, '1.9.0');
+  assert.deepEqual(ai.installedVersions, ['1.9.0', '2.0.0']);
+  assert.equal(ai.busy, false);
+  assert.deepEqual(ai.resources, [
+    { name: 'serving-pool', kind: 'pool', phase: 'serving', version: '2.0.0' },
+    { name: 'standby-handle', kind: 'handle', phase: 'standby', version: '1.9.0' },
+  ]);
+  const monitor = observation.slots.find((slot) => slot.slotId === 'monitor');
+  assert.ok(monitor !== undefined);
+  assert.equal(monitor.state, 'installed');
+  assert.equal(monitor.version, null);
+  assert.equal(monitor.activeVersion, null);
+  assert.equal(monitor.standbyVersion, '1.0.0');
+  assert.equal(monitor.busy, true);
+  const workbench = observation.slots.find((slot) => slot.slotId === 'workbench');
+  assert.deepEqual(workbench, {
+    slotId: 'workbench',
+    state: 'absent',
+    version: null,
+    activeVersion: null,
+    standbyVersion: null,
+    installedVersions: [],
+    busy: false,
+    resources: [],
+  });
+  assert.equal(observation.slots.length, EXTENSION_SLOT_IDS.length);
+  assert.deepEqual(observation.rollouts, [
+    {
+      slotId: 'ai',
+      version: '2.0.0',
+      policy: 'all',
+      phase: 'promoted',
+      nodes: ['node-a', 'node-b'],
+      confirmed: ['node-a', 'node-b'],
+      failed: [],
+      missing: [],
+      ready: true,
+      reason: null,
+    },
+    {
+      slotId: 'ai',
+      version: '1.9.0',
+      policy: 'quorum',
+      phase: 'failed',
+      nodes: ['node-a', 'node-b'],
+      confirmed: ['node-a'],
+      failed: [
+        { nodeId: 'node-b', reason: 'module refused to load' },
+        { nodeId: 'node-c', reason: null },
+      ],
+      missing: [],
+      ready: false,
+      reason: 'one node failed to load',
+    },
+  ]);
+  assert.deepEqual(observation.events, [
+    { type: 'installed', timestamp: 100, slotId: 'ai', nodeId: 'node-a', version: '2.0.0' },
+    { type: 'started', timestamp: 200, slotId: 'monitor', nodeId: 'node-a', version: '1.0.0' },
+  ]);
+  assert.deepEqual(observation.approvals, [
+    {
+      id: 'approval-pending',
+      slotId: 'ai',
+      action: 'install',
+      version: '2.0.0',
+      nodeId: 'node-a',
+      state: 'pending',
+      requestedAt: 300,
+      requestReason: 'change window',
+      decidedAt: null,
+      decidedBy: null,
+      reason: null,
+      executedAt: null,
+      failureCode: null,
+    },
+    {
+      id: 'approval-approved',
+      slotId: 'monitor',
+      action: 'rollingUpdate',
+      version: '1.0.0',
+      nodeId: 'node-a',
+      state: 'approved',
+      requestedAt: 400,
+      requestReason: null,
+      decidedAt: 410,
+      decidedBy: 'operator',
+      reason: 'approved for rollout',
+      executedAt: 420,
+      failureCode: null,
+    },
+    {
+      id: 'approval-failed',
+      slotId: 'monitor',
+      action: 'start',
+      version: '1.0.0',
+      nodeId: 'node-a',
+      state: 'failed',
+      requestedAt: 500,
+      requestReason: null,
+      decidedAt: 510,
+      decidedBy: null,
+      reason: null,
+      executedAt: 520,
+      failureCode: 'E_INTERNAL',
+    },
+  ]);
+  assert.deepEqual(observation.leases, []);
+  assert.equal(observation.releases, null);
+});
+
+test('observeExtensionLifecycle projects upgrade leases and release watcher state without a lifecycle', () => {
+  const withReleases = observeExtensionLifecycle({
+    lifecycle: null,
+    upgrades: fakeUpgrades('active'),
+  });
+  assert.ok(withReleases !== null);
+  assert.equal(withReleases.nodeId, null);
+  assert.deepEqual(withReleases.slots, []);
+  assert.deepEqual(withReleases.rollouts, []);
+  assert.deepEqual(withReleases.events, []);
+  assert.deepEqual(withReleases.approvals, []);
+  assert.equal(withReleases.leases.length, EXTENSION_SLOT_IDS.length);
+  assert.deepEqual(withReleases.leases[0], {
+    slotId: 'workbench',
+    active: null,
+    retiring: null,
+    revoked: [],
+  });
+  const ai = withReleases.leases.find((lease) => lease.slotId === 'ai');
+  assert.deepEqual(ai, { slotId: 'ai', active: '2.0.0', retiring: '1.9.0', revoked: ['1.8.0'] });
+  assert.deepEqual(withReleases.releases, {
+    manifest: '/etc/nova/releases.json',
+    running: true,
+    events: [
+      { type: 'applied', timestamp: 700, slotId: 'ai', version: '2.0.0' },
+      { type: 'watched', timestamp: 701, slotId: null, version: null },
+    ],
+  });
+  const withoutReleases = observeExtensionLifecycle({
+    lifecycle: null,
+    upgrades: fakeUpgrades('absent'),
+  });
+  assert.ok(withoutReleases !== null);
+  assert.equal(withoutReleases.releases, null);
+  assert.equal(withoutReleases.leases.length, EXTENSION_SLOT_IDS.length);
+});

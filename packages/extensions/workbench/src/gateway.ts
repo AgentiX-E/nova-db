@@ -9,6 +9,18 @@ import { WORKBENCH_STATE_FILENAME } from './state.ts';
 import type { WorkbenchQueryEngine } from './support/engine.ts';
 import { parseDataSortQuery } from './sort.ts';
 import { parseWindowQuery } from './window.ts';
+import {
+  DEFAULT_EXTENSION_OBSERVATION_LIMIT,
+  MAX_EXTENSION_OBSERVATION_LIMIT,
+  WORKBENCH_EXTENSION_APPROVAL_STATES,
+  extensionSlotDetail,
+  isWorkbenchExtensionApprovalState,
+  sliceExtensionApprovals,
+  sliceExtensionEvents,
+  summarizeExtensionObservation,
+  type WorkbenchExtensionObservation,
+  type WorkbenchExtensionObservationSource,
+} from './observability.ts';
 
 /** Request context handed to Workbench route handlers by the host gateway. */
 export interface WorkbenchHttpContext {
@@ -92,6 +104,12 @@ export interface WorkbenchGatewayHost {
 export interface WorkbenchGatewayOptions {
   readonly workbench: WorkbenchConfig;
   readonly dataDir: string;
+  /**
+   * Optional host reader for extension lifecycle, approval, rollout, lease and
+   * release-watcher state. The Workbench extension never imports the node
+   * package, so the composition root projects that state through this source.
+   */
+  readonly extensionObservation?: WorkbenchExtensionObservationSource;
 }
 
 export interface WorkbenchGateway {
@@ -203,6 +221,90 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         results: workbench.capabilities(),
         applied: lsn(),
       }));
+
+      const readExtensionObservation = (): WorkbenchExtensionObservation | null =>
+        options.extensionObservation === undefined ? null : options.extensionObservation();
+      const extensionLimit = (url: URL): number =>
+        parseBoundedInt(url, 'limit', DEFAULT_EXTENSION_OBSERVATION_LIMIT, 1, MAX_EXTENSION_OBSERVATION_LIMIT);
+
+      host.add('GET', '/workbench/extensions', (_params, ctx) => {
+        checkQueryKeys(ctx.url, new Set(['limit']));
+        const limit = extensionLimit(ctx.url);
+        const observation = readExtensionObservation();
+        return {
+          status: 200,
+          results: {
+            available: observation !== null,
+            summary: summarizeExtensionObservation(observation),
+            slots: observation === null ? [] : observation.slots,
+            rollouts: observation === null ? [] : observation.rollouts,
+            events: sliceExtensionEvents(observation, limit),
+            approvals: sliceExtensionApprovals(observation, limit),
+            leases: observation === null ? [] : observation.leases,
+            releases: observation === null ? null : observation.releases,
+          },
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/extensions/slots/:slotId', (params, ctx) => {
+        checkQueryKeys(ctx.url, new Set(['limit']));
+        const limit = extensionLimit(ctx.url);
+        const observation = readExtensionObservation();
+        const detail = extensionSlotDetail(observation, params.slotId!);
+        if (detail.slot === null) {
+          throw new NovaError('E_NOT_FOUND', `extension slot ${params.slotId!} is not observed`, {
+            slotId: params.slotId!,
+          });
+        }
+        return {
+          status: 200,
+          results: {
+            available: observation !== null,
+            slot: detail.slot,
+            events: detail.events.slice(-limit),
+            approvals: detail.approvals.slice(-limit),
+            lease: detail.lease,
+            rollout: detail.rollout,
+          },
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/extensions/approvals', (_params, ctx) => {
+        checkQueryKeys(ctx.url, new Set(['state', 'limit']));
+        const limit = extensionLimit(ctx.url);
+        const state = ctx.url.searchParams.get('state');
+        if (state !== null && !isWorkbenchExtensionApprovalState(state)) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            `state must be one of ${WORKBENCH_EXTENSION_APPROVAL_STATES.join(', ')}`,
+          );
+        }
+        const observation = readExtensionObservation();
+        return {
+          status: 200,
+          results: {
+            available: observation !== null,
+            approvals: sliceExtensionApprovals(observation, limit, state ?? undefined),
+          },
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/extensions/events', (_params, ctx) => {
+        checkQueryKeys(ctx.url, new Set(['limit']));
+        const limit = extensionLimit(ctx.url);
+        const observation = readExtensionObservation();
+        return {
+          status: 200,
+          results: {
+            available: observation !== null,
+            events: sliceExtensionEvents(observation, limit),
+          },
+          applied: lsn(),
+        };
+      });
 
       host.add('GET', '/workbench/renderers', () => ({
         status: 200,

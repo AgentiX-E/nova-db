@@ -6626,6 +6626,86 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6bk corrections (extension observability on the Workbench)
+
+- **Gap.** D-N6bj made extension lifecycle actions approvable but only through
+  `/control/extensions/*`; neither the Workbench extension nor its reference page could
+  observe extension lifecycle state, pending approvals, rollout verdicts, upgrade leases
+  or release-watcher state, and the composition root had no read-side projection from
+  node surfaces into Workbench.
+- **Implementation.** `packages/extensions/workbench/src/observability.ts` adds
+  `DEFAULT_EXTENSION_OBSERVATION_LIMIT` (50), `MAX_EXTENSION_OBSERVATION_LIMIT` (200),
+  `WORKBENCH_EXTENSION_APPROVAL_STATES` (`pending`, `approved`, `rejected`, `failed`),
+  `isWorkbenchExtensionApprovalState`, `summarizeExtensionObservation`,
+  `sliceExtensionEvents`, `sliceExtensionApprovals`, `extensionSlotDetail` and the
+  `WorkbenchExtensionObservation`, `WorkbenchExtensionSlotObservation`,
+  `WorkbenchExtensionRolloutObservation`, `WorkbenchExtensionEventObservation`,
+  `WorkbenchExtensionApprovalObservation`, `WorkbenchExtensionLeaseObservation`,
+  `WorkbenchExtensionReleaseObservation` and `WorkbenchExtensionObservationSummary`
+  types; `WorkbenchGatewayOptions` gains `extensionObservation?: () =>
+  WorkbenchExtensionObservation | null`. `gateway.ts` adds four read routes:
+  `GET /workbench/extensions` (closed key `limit`), `GET
+  /workbench/extensions/slots/:slotId` (closed key `limit`; unknown slot answers `404
+  E_NOT_FOUND` with `context.slotId`), `GET /workbench/extensions/approvals` (closed
+  keys `state` and `limit`) and `GET /workbench/extensions/events` (closed key
+  `limit`); `limit` is an integer in `[1, 200]` and every route answers `available:
+  false` with empty collections when no source is injected.
+  `packages/node/src/http/extension-observation.ts` adds `observeExtensionLifecycle`
+  (`ExtensionObservationInputs {lifecycle, upgrades}`), projecting the lifecycle
+  surface (all seven closed slots with `absent` placeholders for untouched ones,
+  resource views, rollouts, up to 500 events and approval ledger records) and the
+  upgrade surface (seven leases and the release watcher), omitting approval `details`;
+  it answers `null` when neither surface is configured. `packages/node/src/http/server.ts`
+  injects the projector into `createWorkbenchGateway`, and `packages/node/src/index.ts`
+  exports `observeExtensionLifecycle` and `ExtensionObservationInputs`. The reference
+  page (`packages/extensions/workbench/ui/`) adds an Extensions section with a Refresh
+  button, live status, summary, a five-column slot table (inside an overflow-safe
+  wrapper) and a pending-approval list; it loads once on open and again on refresh.
+- **Semantics and boundaries.** Observation is read-only: it never mutates lifecycle,
+  approval or lease state. Slots come from the closed seven-id set, so a slot never
+  touched appears as `absent` rather than missing. Events and approvals are projected
+  without `details`, so package names, registry URLs, entry paths and rollout node
+  lists are not exposed through the Workbench; approval `reason` and `decidedBy` are
+  shown because they are the decision record operators need. Overview `summary` counts
+  slots (including `busy` and per-state counts), approvals (with pending count),
+  rollouts (with ready count), events, leases and `releaseRunning` (`null` without a
+  release manifest). `limit` defaults to 50 and is bounded at 200; slices keep the
+  newest records oldest first. Every route maps under the Workbench `novadb.view:read`
+  data-plane operation. The observation remains process-local, is read from live node
+  surfaces on every request (no cache), and answers `available: false` when neither
+  `extensionLifecycle` nor `extensionUpgrades` is configured.
+- **Tests and evidence.** `packages/extensions/workbench/test/extension-observability.test.ts`
+  adds 7 tests covering constants and the approval-state guard, summary counting for
+  empty/configured/no-release/idle observations, event and approval slicing with and
+  without a state, slot narrowing (known slot, unknown slot, missing lease and rollout,
+  last recorded rollout), closed query-key and limit/state rejection matrices, the
+  unconfigured host matrix and the full overview/slot/approvals/events responses.
+  `packages/node/test/extension-observation.test.ts` adds 3 tests for the `null`
+  contract, lifecycle projection (absent placeholders, resources, rollouts, events,
+  approvals and the 500-event request bound) and upgrade projection (leases and release
+  events with and without slot metadata). `packages/node/test/workbench-extensions-http.test.ts`
+  adds 3 real HTTP tests: an unconfigured node, a node with a real local npm registry
+  driving install/load/start/upgrade and observing state, resources and leases, and a
+  gated node where a pending install makes zero registry requests, appears in the
+  pending filter and disappears after approval replay. `packages/node/test/workbench-extensions-browser.test.ts`
+  adds 2 real Chromium tests driving the reference page (observed table with seven
+  rows, pending list, refresh after approval, unconfigured state) and asserting
+  axe-core zero violations plus no 420px horizontal overflow. `npm run verify` exits 0
+  with 1243 tests (1242 pass, one `psql` skip, zero fail), 155/155 files at or above 95
+  percent in every dimension (127 at 100 percent; `extension-observation.ts`,
+  `workbench/observability.ts` and `workbench/gateway.ts` 100/100/100/100, `server.ts`
+  99.55/99.55/100/98.49), lint clean across 357 modules and layout gate 11 packages with
+  zero deviations; `npm run verify:sparql` readback is unchanged (68/68, 41/41, 327/327
+  with four RIF, 42/42, 21/21, 94/94; `rdf 3/3`, `rdfs 36/36`, `d 1/1`, `owl-direct
+  18/18`, `owl-rdf-based 8/8`).
+- **Honest remaining.** Observation is process-local and uncached, has no push stream
+  (the page reloads on demand instead of subscribing), and does not expose upgrade
+  audit pages or release-manifest text; pending approvals can be listed but not approved
+  from the Workbench page (the approval routes remain the control path); the Workbench
+  panel renders slots and pending approvals only, with no rollout timeline, lease chart
+  or release history view; durable approval storage, cross-node shared ledgers,
+  SuperAdmin routes, RIF, D-O3, real-endpoint ablations and the npm release remain open.
+
 ## D-N6bj corrections (extension lifecycle approval gates: human-in-the-loop and external-system authorization)
 
 - **Gap.** D-N6bi drove every lifecycle action straight from the control route into the

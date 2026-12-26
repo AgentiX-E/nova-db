@@ -2525,6 +2525,32 @@ the list is empty and single ids answer `404 E_NOT_FOUND`. Approval records are
 process-local and are lost on restart. The gate covers all eight actions; actions
 outside a configured `actions` list bypass it.
 
+Extension observability on the Workbench (D-N6bk) exposes extension lifecycle,
+approval, rollout, lease and release-watcher state through four read-only Workbench
+routes. The composition root projects whichever extension surfaces the node configured
+(`extensionLifecycle` and/or `extensionUpgrades`) into the neutral observation the
+Workbench routes serve; the Workbench extension itself never imports the node package.
+Approval `details` (package name, registry, entry and rollout node list) are never
+projected, so the Workbench shows the decision record without package internals. With
+neither surface configured every route answers `available: false` with empty
+collections instead of failing.
+
+| Route | Behavior |
+|---|---|
+| `GET /workbench/extensions` | Closed query key `limit` in `[1, 200]` (default 50). Returns `{available, summary, slots, rollouts, events, approvals, leases, releases}`: `summary` carries `available`, `nodeId`, `slots` (`total`, `busy`, `stateCounts`), `approvals`, `pendingApprovals`, `rollouts`, `readyRollouts`, `events`, `leases` and `releaseRunning`; `slots` lists all seven closed slot ids with `{slotId, state, version, activeVersion, standbyVersion, installedVersions, busy, resources}` (untouched slots are `absent`); `events` and `approvals` are the newest `limit` records oldest first; `leases` lists the seven upgrade leases; `releases` is the release-watcher state or `null` |
+| `GET /workbench/extensions/slots/{slotId}` | Closed query key `limit`. Returns `{available, slot, events, approvals, lease, rollout}` for one slot, narrowing events and approvals to that slot and reporting its last recorded rollout; an unknown slot id answers `404 E_NOT_FOUND` with `context.slotId` |
+| `GET /workbench/extensions/approvals` | Closed query keys `state` (`pending`, `approved`, `rejected`, `failed`) and `limit`. Returns `{available, approvals}` newest `limit` matching records oldest first; an unknown `state` answers `422 E_VIEW_BAD_INPUT` |
+| `GET /workbench/extensions/events` | Closed query key `limit`. Returns `{available, events}` newest `limit` lifecycle events oldest first |
+
+Unknown query keys on any of these routes answer `400 E_VALIDATION_FAILED`; a
+non-integer or out-of-range `limit` answers `422 E_VIEW_BAD_INPUT`. The reference page
+at `/workbench/ui/` shows an Extensions panel that loads `/workbench/extensions` when
+opened and on **Refresh extensions**: it prints the summary line, a five-column slot
+table (slot, state, version, installed versions, busy) and the pending-approval list.
+The panel is read-only: approving or rejecting still goes through the `/control/extensions/lifecycle/approvals`
+routes. Observation state stays process-local and is read from the live surfaces on
+every request.
+
 ### 9.1 Multi-Raft single-cluster runtime
 
 The cluster profile is delivered by `@agentix-e/novadb-cluster` (`novadb-cluster` CLI for a

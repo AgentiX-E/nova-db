@@ -1,0 +1,362 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
+import { chromium, type Page } from 'playwright-core';
+import { parseUserConfig } from '../src/config.ts';
+import { createNovaServer, type NovaServer, type NovaServerOptions } from '../src/http/server.ts';
+import type { ExtensionLifecycleGate } from '../src/http/extension-approvals.ts';
+
+const require = createRequire(import.meta.url);
+
+interface TestServer {
+  base: string;
+  server: NovaServer;
+  dir: string;
+  close(): Promise<void>;
+}
+
+interface Registry {
+  readonly url: string;
+  publish(packageName: string, version: string, files: Readonly<Record<string, string>>): void;
+  close(): Promise<void>;
+}
+
+function tarHeader(name: string, size: number): Buffer {
+  const header = Buffer.alloc(512);
+  header.write(name, 0, Math.min(Buffer.byteLength(name), 100), 'utf8');
+  header.write('0000644\0', 100, 8, 'ascii');
+  header.write('0000000\0', 108, 8, 'ascii');
+  header.write('0000000\0', 116, 8, 'ascii');
+  header.write(`${size.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii');
+  header.write('00000000000\0', 136, 12, 'ascii');
+  header.write('        ', 148, 8, 'ascii');
+  header.write('0', 156, 1, 'ascii');
+  header.write('ustar\0', 257, 6, 'ascii');
+  header.write('00', 263, 2, 'ascii');
+  let sum = 0;
+  for (const byte of header) sum += byte;
+  header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii');
+  return header;
+}
+
+function makeTarball(files: Readonly<Record<string, string>>): Buffer {
+  const chunks: Buffer[] = [];
+  for (const [name, text] of Object.entries(files)) {
+    const data = Buffer.from(text, 'utf8');
+    chunks.push(tarHeader(`package/${name}`, data.length));
+    chunks.push(data);
+    const pad = (512 - (data.length % 512)) % 512;
+    if (pad > 0) chunks.push(Buffer.alloc(pad));
+  }
+  chunks.push(Buffer.alloc(1024));
+  return gzipSync(Buffer.concat(chunks));
+}
+
+function extensionSource(version: string): string {
+  return `const VERSION = ${JSON.stringify(version)};
+export function beforeLoad(context, scope) {}
+export function load(context, scope) { return { loaded: scope.version }; }
+export function beforeStart(context, scope) {}
+export function activate(context) { return { slot: 'ui', version: VERSION }; }
+export function beforeStop(context, scope, activation) {}
+export function deactivate(context, activation) {}
+export function afterStop(context, scope) {}
+export function beforeUnload(context, scope) {}
+export function unload(context, scope) {}
+export function afterUnload(context, scope) {}
+`;
+}
+
+async function startRegistry(): Promise<Registry> {
+  const packages = new Map<string, Map<string, { readonly tarball: Buffer; readonly integrity: string }>>();
+  const tarballs = new Map<string, Buffer>();
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (url.pathname.startsWith('/tarballs/')) {
+      const key = decodeURIComponent(url.pathname.slice('/tarballs/'.length));
+      const bytes = tarballs.get(key);
+      if (bytes === undefined) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(bytes);
+      return;
+    }
+    const name = decodeURIComponent(url.pathname.slice(1));
+    const versions = packages.get(name);
+    if (versions === undefined) {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end('{"error":"not_found"}');
+      return;
+    }
+    const origin = `http://${req.headers.host ?? ''}`;
+    const document = {
+      name,
+      versions: Object.fromEntries(
+        [...versions.entries()].map(([version, info]) => [
+          version,
+          {
+            name,
+            version,
+            dist: {
+              tarball: `${origin}/tarballs/${encodeURIComponent(`${name}@${version}`)}`,
+              integrity: info.integrity,
+            },
+          },
+        ]),
+      ),
+    };
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(document));
+  });
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      resolve();
+    });
+  });
+  const address = server.address();
+  assert.ok(typeof address === 'object' && address !== null);
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    publish(packageName: string, version: string, files: Readonly<Record<string, string>>): void {
+      const manifest = JSON.stringify({ name: packageName, version, module: 'index.js', type: 'module' });
+      const tarball = makeTarball({ 'package.json': manifest, ...files });
+      const integrity = `sha512-${createHash('sha512').update(tarball).digest('base64')}`;
+      let versions = packages.get(packageName);
+      if (versions === undefined) {
+        versions = new Map();
+        packages.set(packageName, versions);
+      }
+      versions.set(version, { tarball, integrity });
+      tarballs.set(`${packageName}@${version}`, tarball);
+    },
+    async close(): Promise<void> {
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+        server.closeAllConnections();
+      });
+    },
+  };
+}
+
+async function startServer(options: NovaServerOptions = {}): Promise<TestServer> {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-ext-browser-'));
+  const config = parseUserConfig({
+    dataDir: dir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+  });
+  const server = createNovaServer(config, options);
+  const { host, port } = await server.listen();
+  return {
+    base: `http://${host}:${port}`,
+    server,
+    dir,
+    async close(): Promise<void> {
+      await server.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function call(base: string, method: string, path: string, body?: unknown): Promise<Response> {
+  const init: RequestInit = { method, headers: {} };
+  if (body !== undefined) {
+    (init.headers as Record<string, string>)['content-type'] = 'application/json';
+    init.body = JSON.stringify(body);
+  }
+  return fetch(`${base}${path}`, init);
+}
+
+function resolveBrowser(): string {
+  const configured = process.env.NOVADB_CHROME_PATH;
+  const candidates: string[] = [
+    ...(configured === undefined || configured.length === 0 ? [] : [configured]),
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ];
+  const found = candidates.find((candidate) => existsSync(candidate));
+  if (found === undefined) {
+    throw new Error('no Chromium-compatible browser executable is available for Workbench browser tests');
+  }
+  return found;
+}
+
+async function runAxe(page: Page): Promise<string[]> {
+  await page.evaluate(readFileSync(require.resolve('axe-core/axe.min.js'), 'utf8'));
+  return page.evaluate(async () => {
+    const scope = globalThis as unknown as {
+      axe: { run: () => Promise<{ violations: { id: string; help: string }[] }> };
+    };
+    const report = await scope.axe.run();
+    return report.violations.map((violation) => `${violation.id}: ${violation.help}`);
+  });
+}
+
+test('workbench extension panel renders observed slots and pending approvals accessibly', async () => {
+  const registry = await startRegistry();
+  registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  let decision: 'allow' | 'pending' = 'allow';
+  const gate: ExtensionLifecycleGate = {
+    authorize: () => ({ decision }),
+  };
+  const ts = await startServer({
+    extensionLifecycle: {
+      nodeId: 'node-ui',
+      registries: [{ url: registry.url }],
+      approvals: { gate },
+    },
+  });
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    for (const action of ['install', 'load', 'start']) {
+      const response = await call(ts.base, 'POST', `/control/extensions/lifecycle/ai/${action}`, {
+        version: '1.0.0',
+      });
+      assert.equal(response.status, 200, `${action}: ${await response.text()}`);
+    }
+    decision = 'pending';
+    const pending = await call(ts.base, 'POST', '/control/extensions/lifecycle/ai/stop', {
+      version: '1.0.0',
+    });
+    const pendingText = await pending.text();
+    assert.equal(pending.status, 202, pendingText);
+    const pendingBody = JSON.parse(pendingText) as {
+      results: { approval: { id: string; state: string } };
+    };
+    const approvalId = pendingBody.results.approval.id;
+
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('#extensions-status[data-state="ready"]');
+    await page.waitForSelector('#extensions-slots tbody tr');
+
+    assert.equal(
+      await page.locator('#extensions-status').textContent(),
+      'Extensions observed: 7 slots, 1 pending approvals.',
+    );
+    assert.equal(await page.locator('#extensions-slots thead th[scope="col"]').count(), 5);
+    assert.deepEqual(await page.locator('#extensions-slots thead th').allTextContents(), [
+      'Slot',
+      'State',
+      'Version',
+      'Installed versions',
+      'Busy',
+    ]);
+    assert.equal(await page.locator('#extensions-slots tbody tr').count(), 7);
+    assert.deepEqual(await page.locator('#extensions-slots tbody tr').nth(1).locator('td').allTextContents(), [
+      'ai',
+      'active',
+      '1.0.0',
+      '1.0.0',
+      'no',
+    ]);
+    assert.deepEqual(await page.locator('#extensions-slots tbody tr').nth(0).locator('td').allTextContents(), [
+      'workbench',
+      'absent',
+      '-',
+      '-',
+      'no',
+    ]);
+    const summaryText = await page.locator('#extensions-summary').textContent();
+    assert.ok(summaryText?.includes('Slots 7 (busy 0)'), summaryText ?? 'missing summary');
+    assert.ok(summaryText?.includes('pending approvals 1 of 1'), summaryText ?? 'missing summary');
+    assert.equal(await page.locator('#extensions-approvals li').count(), 1);
+    assert.equal(
+      await page.locator('#extensions-approvals li').textContent(),
+      `ai stop 1.0.0 (${approvalId})`,
+    );
+    assert.deepEqual(pageErrors, []);
+    assert.deepEqual(await runAxe(page), []);
+
+    decision = 'allow';
+    const approved = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/lifecycle/approvals/${encodeURIComponent(approvalId)}/approve`,
+      { decidedBy: 'operator' },
+    );
+    assert.equal(approved.status, 200, await approved.text());
+    await page.click('#extensions-refresh');
+    await page.waitForFunction(
+      () =>
+        (
+          globalThis as unknown as {
+            document: { querySelector(selector: string): { textContent: string | null } | null };
+          }
+        ).document.querySelector('#extensions-approvals li')?.textContent === 'No pending approvals.',
+    );
+    assert.equal(
+      await page.locator('#extensions-status').textContent(),
+      'Extensions observed: 7 slots, 0 pending approvals.',
+    );
+    assert.equal(await page.locator('#extensions-slots tbody tr').nth(1).locator('td').nth(1).textContent(), 'loaded');
+    assert.deepEqual(await runAxe(page), []);
+  } finally {
+    await browser.close();
+    await ts.close();
+    await registry.close();
+  }
+});
+
+test('workbench extension panel reports an unconfigured observation without page errors', async () => {
+  const ts = await startServer();
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('#extensions-status[data-state="ready"]');
+    assert.equal(
+      await page.locator('#extensions-status').textContent(),
+      'Extensions observation is not configured on this node.',
+    );
+    assert.equal(await page.locator('#extensions-slots tbody tr').count(), 0);
+    assert.equal(await page.locator('#extensions-approvals li').count(), 1);
+    assert.equal(await page.locator('#extensions-approvals li').textContent(), 'No pending approvals.');
+    assert.ok((await page.locator('#extensions-summary').textContent())?.includes('Slots 0'));
+    assert.deepEqual(pageErrors, []);
+    assert.deepEqual(await runAxe(page), []);
+
+    await page.setViewportSize({ width: 420, height: 900 });
+    const mobileScrollWidth = await page.evaluate(() => {
+      const doc = (
+        globalThis as unknown as {
+          document: { documentElement: { scrollWidth: number } };
+        }
+      ).document;
+      return doc.documentElement.scrollWidth;
+    });
+    assert.ok(mobileScrollWidth <= 420, `mobile layout overflows the 420px viewport: ${mobileScrollWidth}`);
+  } finally {
+    await browser.close();
+    await ts.close();
+  }
+});

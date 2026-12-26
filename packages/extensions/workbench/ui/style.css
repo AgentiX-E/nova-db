@@ -345,3 +345,21 @@ th[data-column] {
   background: #fef2f2;
   color: #7f1d1d;
 }
+
+#extensions-section {
+  margin-bottom: 24px;
+}
+
+.extensions-summary {
+  margin: 8px 0 12px;
+  color: #374151;
+}
+
+#extensions-slots {
+  margin-bottom: 16px;
+}
+
+#extensions-approvals {
+  margin: 0 0 24px;
+  padding-left: 20px;
+}

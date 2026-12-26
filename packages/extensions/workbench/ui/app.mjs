@@ -7,6 +7,12 @@ const tablesEl = document.querySelector('#tables');
 const tenantEl = document.querySelector('#tenant');
 const layoutIdEl = document.querySelector('#layout-id');
 const viewIdEl = document.querySelector('#view-id');
+const extensionsRefreshEl = document.querySelector('#extensions-refresh');
+const extensionsStatusEl = document.querySelector('#extensions-status');
+const extensionsErrorEl = document.querySelector('#extensions-error');
+const extensionsSummaryEl = document.querySelector('#extensions-summary');
+const extensionsSlotsBodyEl = document.querySelector('#extensions-slots-body');
+const extensionsApprovalsEl = document.querySelector('#extensions-approvals');
 const streamFormEl = document.querySelector('#stream-form');
 const streamViewIdEl = document.querySelector('#stream-view-id');
 const streamStatusEl = document.querySelector('#stream-status');
@@ -716,6 +722,66 @@ async function runView(event) {
   }
 }
 
+function renderExtensions(results) {
+  const summary = results.summary;
+  extensionsSummaryEl.textContent = `Slots ${summary.slots.total} (busy ${summary.slots.busy}) | pending approvals ${summary.pendingApprovals} of ${summary.approvals} | rollouts ${summary.rollouts} (ready ${summary.readyRollouts}) | events ${summary.events} | leases ${summary.leases}`;
+  const rows = results.slots.map((slot) => {
+    const row = document.createElement('tr');
+    const cells = [
+      slot.slotId,
+      slot.state,
+      slot.version ?? '-',
+      slot.installedVersions.length === 0 ? '-' : slot.installedVersions.join(', '),
+      slot.busy ? 'yes' : 'no',
+    ];
+    for (const text of cells) {
+      const cell = document.createElement('td');
+      cell.textContent = text;
+      row.append(cell);
+    }
+    return row;
+  });
+  extensionsSlotsBodyEl.replaceChildren(...rows);
+  const pending = results.approvals.filter((approval) => approval.state === 'pending');
+  if (pending.length === 0) {
+    const item = document.createElement('li');
+    item.textContent = 'No pending approvals.';
+    extensionsApprovalsEl.replaceChildren(item);
+    return;
+  }
+  extensionsApprovalsEl.replaceChildren(
+    ...pending.map((approval) => {
+      const item = document.createElement('li');
+      item.textContent = `${approval.slotId} ${approval.action} ${approval.version} (${approval.id})`;
+      return item;
+    }),
+  );
+}
+
+async function loadExtensions() {
+  extensionsErrorEl.hidden = true;
+  extensionsErrorEl.textContent = '';
+  extensionsStatusEl.dataset.state = 'loading';
+  extensionsStatusEl.textContent = 'Loading extensions...';
+  try {
+    const tenant = tenantEl.value.trim() || 'default';
+    const response = await fetch('/workbench/extensions', { headers: { 'x-nova-tenant': tenant } });
+    const body = await response.json();
+    if (!response.ok) throw new Error(`${body.code}: ${body.detail ?? body.title}`);
+    const results = body.results;
+    renderExtensions(results);
+    extensionsStatusEl.dataset.state = 'ready';
+    extensionsStatusEl.textContent = results.available
+      ? `Extensions observed: ${results.summary.slots.total} slots, ${results.summary.pendingApprovals} pending approvals.`
+      : 'Extensions observation is not configured on this node.';
+  } catch (error) {
+    extensionsStatusEl.dataset.state = 'error';
+    extensionsStatusEl.textContent = 'Extensions observation failed.';
+    extensionsErrorEl.hidden = false;
+    extensionsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
 formEl.addEventListener('submit', run);
 streamFormEl.addEventListener('submit', openStream);
 streamResumeEl.addEventListener('click', resumeStream);
@@ -725,6 +791,7 @@ compileStreamResumeEl.addEventListener('click', resumeCompileStream);
 compileStreamRenderEl.addEventListener('click', toggleOpenUiRender);
 layoutFormEl.addEventListener('submit', runLayout);
 viewFormEl.addEventListener('submit', runView);
+extensionsRefreshEl.addEventListener('click', loadExtensions);
 
 loadManifest()
   .then(() => {
@@ -735,3 +802,5 @@ loadManifest()
     statusEl.textContent = 'View could not be rendered.';
     showError(error instanceof Error ? error.message : String(error));
   });
+
+void loadExtensions();
