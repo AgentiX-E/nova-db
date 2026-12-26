@@ -1930,26 +1930,38 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
-Durable shared extension rollout ledger (D-N6bx).
-`packages/node/src/http/extension-rollout-ledger.ts` adds `ExtensionRolloutLedger`, an
-upstream `IExtensionRolloutCoordinator` persisted to `<dataDir>/extension-rollouts.json`
-(schema 1) and shared by every process pointing at that file. Mutations hold a sibling
-exclusive `.lock` from reload through write-back and replace the document atomically
-through a per-process temporary file; `verdict` and `list` reload on every call. Stored
-verdicts replay through a fresh upstream coordinator at load time, so policy, phase
-transitions, failure reasons and `E_ROLLOUT_*` refusals match the in-process default
-while restart recovery and cross-node visibility are new. The lock waits for
-`lockTimeoutMs` (default 2000 ms), reclaims locks older than `lockStaleMs` (default
-10000 ms) or a dangling lock symlink, and reports `E_EXTENSION_ROLLOUT_STORE_FAILED` or
-`E_EXTENSION_ROLLOUT_STORE_CORRUPT` for unreadable, invalid or unreplayable documents;
-a failed write leaves the previous document intact.
-`ExtensionLifecycleSurfaceOptions.rolloutFile` opts the surface into the ledger unless a
-custom coordinator is configured, and the node server wires it by default. Tests:
-`extension-rollout-ledger.test.ts` adds 8 real-file tests and
-`extension-lifecycle.test.ts` grows to 11; `npm run verify` exits 0 with 1298 tests
-(1297 pass, one `psql` skip, zero fail), 157/157 files at or above 95% in every
-dimension (129 at 100%; the ledger and lifecycle files at 100/100/100/100), lint clean
-across 360 modules and layout gate 11 packages with zero deviations.
+Shared extension approval ledger, durable expiry sweep and background sweeper (D-N6by).
+`packages/node/src/http/extension-ledger-lock.ts` extracts the cross-process ledger lock
+now shared by the rollout and approval ledgers: `parseExtensionLedgerLockBudget`,
+`withExtensionLedgerLock`, defaults 2000 ms timeout and 10000 ms stale window (maxima
+60000/600000 ms), an exclusive `0600` `<file>.lock` carrying the holder pid, parent
+directory creation, lock waiting, stale/dangling-symlink reclamation and caller
+supplied retryable store error codes. `extension-approvals.ts` adds the matching
+`DEFAULT/MAX_EXTENSION_APPROVAL_LOCK_TIMEOUT_MS`, `DEFAULT/MAX_EXTENSION_APPROVAL_LOCK_STALE_MS`,
+sweep bounds (`DEFAULT_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS` 60000, minimum 100,
+maximum 3600000), `ExtensionApprovalSweeper` (`start`/`stop` idempotent, unref'd
+interval, `sweepNow` reporting to `onError` or ignoring failures) and
+`sweepExpired()`. A durable approval ledger now reloads
+`<dataDir>/extension-approvals.json` on every read and holds the shared lock from
+reload through atomic `0600` temp-file write-back on every mutation, so processes
+share records and serialize quorum signatures; reads never take the lock, and failed
+lock acquisition, reads or writes answer `E_EXTENSION_APPROVAL_STORE_FAILED` or
+`E_EXTENSION_APPROVAL_STORE_CORRUPT` while keeping the previous document intact.
+Stored records now accept `version: ""` for slot-less restart requests so a persisted
+pending restart no longer reads back as corrupt. `sweepExpired()` writes only when a
+pending record changed, settling all expired pending records as `expired` with
+`expiredAt = requestedAt + ttlMs`. `ExtensionLifecycleSurfaceOptions` adds
+`approvalSweepIntervalMs`; the surface exposes `sweepExpiredApprovals()` and `close()`,
+the node server starts the default sweeper, stops it on close and registers
+`POST /control/extensions/lifecycle/approvals/sweep` returning `{swept, approvals}`;
+`packages/node/src/index.ts` exports the sweeper, constants and types. Tests:
+`extension-approvals-shared.test.ts` adds 6 real-file tests and
+`extension-approvals.test.ts` grows to 30; `npm run verify` exits 0 with 1304 tests
+(1303 pass, one `psql` skip, zero fail), 158/158 files at or above 95% in every
+dimension (130 at 100%; `extension-approvals.ts`, `extension-ledger-lock.ts`,
+`extension-lifecycle.ts` and `extension-rollout-ledger.ts` 100/100/100/100,
+`server.ts` 99.57/99.57/100/98.55), lint clean across 362 modules and layout gate 11
+packages with zero deviations.
 Durable shared extension rollout ledger (D-N6bx).
 `packages/node/src/http/extension-rollout-ledger.ts` adds `ExtensionRolloutLedger`, an
 upstream `IExtensionRolloutCoordinator` persisted to `<dataDir>/extension-rollouts.json`

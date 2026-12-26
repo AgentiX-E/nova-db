@@ -47,12 +47,14 @@ import { isPlainObject } from '../envelope.ts';
 import { ConfigError, NovaError, type NovaErrorCode } from '../errors.ts';
 import {
   ExtensionApprovalLedger,
+  ExtensionApprovalSweeper,
   parseExtensionApprovalDecisionBody,
   parseExtensionApprovalSettings,
   parseExtensionGateDecision,
   type ExtensionApprovalDecisionBody,
   type ExtensionApprovalRecord,
   type ExtensionApprovalSettings,
+  type ExtensionApprovalSweepResult,
   type ExtensionGateDecision,
   type ExtensionLifecycleAction,
   type ExtensionLifecycleApprovalRequest,
@@ -65,6 +67,7 @@ export type {
   ExtensionApprovalSettings,
   ExtensionApprovalSignature,
   ExtensionApprovalState,
+  ExtensionApprovalSweepResult,
   ExtensionGateDecision,
   ExtensionLifecycleAction,
   ExtensionLifecycleApprovalRequest,
@@ -598,8 +601,13 @@ export function translateExtensionLifecycleError(error: unknown): unknown {
  * make approvals and rollout confirmations durable across restarts.
  */
 export interface ExtensionLifecycleSurfaceOptions {
-  /** File that persists the approval ledger across restarts; omitted keeps it in memory. */
+  /** File that persists and shares the approval ledger across processes; omitted keeps it in memory. */
   readonly approvalFile?: string;
+  /**
+   * Interval for background sweeps that durably settle expired approvals,
+   * in milliseconds; omitted starts no sweeper.
+   */
+  readonly approvalSweepIntervalMs?: number;
   /**
    * File that persists rollout confirmations across restarts and shares them
    * between processes; omitted keeps the upstream in-process coordinator.
@@ -620,6 +628,7 @@ export class ExtensionLifecycleSurface {
   readonly #manager: ExtensionLifecycleManager;
   readonly #approvals: ResolvedExtensionApprovalSettings | null;
   readonly #approvalLedger: ExtensionApprovalLedger;
+  readonly #approvalSweeper: ExtensionApprovalSweeper | null;
 
   constructor(
     settings: ExtensionLifecycleSettings,
@@ -631,6 +640,14 @@ export class ExtensionLifecycleSurface {
       ...(parsed.approvals === undefined ? {} : { ttlMs: parsed.approvals.ttlMs }),
       ...(options.approvalFile === undefined ? {} : { file: options.approvalFile }),
     });
+    this.#approvalSweeper =
+      options.approvalSweepIntervalMs === undefined
+        ? null
+        : new ExtensionApprovalSweeper({
+            ledger: this.#approvalLedger,
+            intervalMs: options.approvalSweepIntervalMs,
+          });
+    this.#approvalSweeper?.start();
     const downloader =
       parsed.downloader ??
       new NpmExtensionDownloader({
@@ -892,6 +909,20 @@ export class ExtensionLifecycleSurface {
   /** One approval record, or `null` when the id is unknown. */
   approval(approvalId: string): ExtensionApprovalRecord | null {
     return this.#approvalLedger.get(approvalId);
+  }
+
+  /**
+   * Durably settle expired pending approvals now and answer the resulting
+   * ledger, so a caller or cron job can sweep without waiting for the timer.
+   */
+  sweepExpiredApprovals(): ExtensionApprovalSweepResult {
+    const swept = this.#approvalLedger.sweepExpired();
+    return { swept, approvals: this.#approvalLedger.list() };
+  }
+
+  /** Stop background approval sweeps; idempotent and safe without a sweeper. */
+  close(): void {
+    if (this.#approvalSweeper !== null) this.#approvalSweeper.stop();
   }
 
   /**

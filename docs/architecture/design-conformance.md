@@ -6626,58 +6626,74 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
-## D-N6bx corrections (durable shared extension rollout ledger)
+## D-N6by corrections (shared approval ledger, expiry sweep and background sweeper)
 
-- **Gap.** Rollout confirmations lived only in an in-process
-  `ExtensionRolloutCoordinator`: a restart forgot which nodes already confirmed a target,
-  a second node could not see the first node's report, and the node had no way to resume
-  a half-collected rollout after a crash even though lease checkpoints and the upgrade
-  audit trail were already durable. The honest remaining list kept cross-node rollout
-  coordination blocked on this gap.
-- **Implementation.** `packages/node/src/http/extension-rollout-ledger.ts` adds
-  `ExtensionRolloutLedger`, an `IExtensionRolloutCoordinator` backed by a JSON document
-  (`EXTENSION_ROLLOUT_FILE = 'extension-rollouts.json'`, `EXTENSION_ROLLOUT_STORE_SCHEMA = 1`).
-  Every mutation takes a sibling `<file>.lock` created exclusively with mode `0600`
-  (waiting up to `lockTimeoutMs`, reclaiming a lock older than `lockStaleMs` or a
-  dangling lock symlink), reloads the document, applies the upstream coordinator logic
-  and atomically renames a per-process `<file>.<pid>.<n>.tmp` file into place before
-  releasing the lock; `verdict` and `list` reload on every call. A missing document is
-  an empty ledger; unreadable files, malformed JSON, schema mismatches, malformed or
-  duplicate verdicts and verdicts that do not replay to the stored canonical shape fail
-  with `E_EXTENSION_ROLLOUT_STORE_FAILED` or `E_EXTENSION_ROLLOUT_STORE_CORRUPT`.
-  `packages/node/src/errors.ts` adds both codes (500, failed retryable).
-  `ExtensionLifecycleSurfaceOptions` gains `rolloutFile`: without a custom `coordinator`
-  the surface wraps the file in an `ExtensionRolloutLedger`, while a custom coordinator
-  still takes precedence. `packages/node/src/http/server.ts` passes
-  `join(config.dataDir, EXTENSION_ROLLOUT_FILE)` and `packages/node/src/index.ts` exports
-  the ledger, its constants and option type.
-- **Semantics and boundaries.** Policy evaluation, phases (`collecting`, `ready`,
-  `promoted`, `failed`), failure reasons, idempotent promotion, closed-rollout refusals
-  and upstream `E_ROLLOUT_*` codes come unchanged from the upstream coordinator: the
-  ledger replays every stored verdict through a fresh coordinator at load time and
-  refuses a document whose replay differs from the stored shape. Cross-process sharing
-  is lock-serialised per mutation over a shared file, so nodes that can see the same
-  directory see each other's confirmations; it is not a distributed consensus service
-  and a network filesystem without reliable exclusive create may still race. The lock
-  is not fsynced and a crashed holder is only reclaimed after `lockStaleMs`.
-- **Tests and evidence.** `packages/node/test/extension-rollout-ledger.test.ts` adds 8
-  real-file tests: persistence and promotion across instances, quorum and explicit
-  failures with reason restoration, upstream refusal codes, corrupt document matrices
-  (JSON, schema, every field, duplicate rollouts, non-replaying verdicts), option
-  validation, failed writes that keep the previous document, lock-path creation
-  failure, and lock contention, stale locks, dangling symlink locks and an unremovable
-  lock directory; `extension-lifecycle.test.ts` grows to 11 tests with a two-surface
-  shared rollout and a default server restart over real HTTP. `npm run verify` exits 0
-  with 1298 tests (1297 pass, one `psql` skip, zero fail), 157/157 files at or above 95%
-  in every dimension (129 at 100%; `extension-rollout-ledger.ts` and
-  `extension-lifecycle.ts` 100/100/100/100), lint clean across 360 modules and layout
-  gate 11 packages with zero deviations; `npm run verify:sparql` readback is unchanged.
-- **Honest remaining.** The ledger shares rollout confirmations only through a local or
-  network-shared file; there is no Raft/SuperAdmin control plane, no cross-node
-  install/load/start orchestration beyond the upstream manager call, and lifecycle slot
-  state, events, resources, approval ledger sharing, background expiry sweeping,
-  rolling-upgrade resume and log TTL remain open, along with RIF, the remaining D-O3
-  packages, endpoint ablations and the npm release.
+- **Gap.** The durable approval ledger was still a single-process mirror of
+  `<dataDir>/extension-approvals.json`: it read once at construction, overwrote the whole
+  document from memory on each mutation and took no cross-process lock, so two nodes
+  sharing a data directory lost each other's pending requests and quorum signatures.
+  Expiry was lazy projection only, with no durable settlement or background sweep, and
+  a restart approval on a slot without a snapshot persisted `version: ""` which the
+  schema rejected on reload as corrupt.
+- **Implementation.** `packages/node/src/http/extension-ledger-lock.ts` extracts the
+  cross-process lock shared by both durable ledgers: `parseExtensionLedgerLockBudget`,
+  `withExtensionLedgerLock`, timeout defaults 2000 ms (max 60000), stale default
+  10000 ms (max 600000), parent directory creation, exclusive `0600` `<file>.lock`
+  with the holder pid, lock waiting, stale and dangling-symlink reclamation and
+  caller-supplied retryable store error codes; `extension-rollout-ledger.ts` reuses it
+  with unchanged behaviour. `extension-approvals.ts` adds
+  `DEFAULT/MAX_EXTENSION_APPROVAL_LOCK_TIMEOUT_MS` (2000/60000),
+  `DEFAULT/MAX_EXTENSION_APPROVAL_LOCK_STALE_MS` (10000/600000),
+  `ExtensionApprovalLedgerOptions.lockTimeoutMs`/`lockStaleMs`,
+  `DEFAULT_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS` (60000),
+  `MIN/MAX_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS` (100/3600000),
+  `ExtensionApprovalSweepResult`, `ExtensionApprovalSweeperOptions` and
+  `ExtensionApprovalSweeper` (`start`/`stop` idempotent, `running`, `intervalMs`,
+  `sweepNow()` returning the expired count or `null` after `onError`/ignore), and
+  `ExtensionApprovalLedger.sweepExpired()`. Reads reload the document; mutations take
+  the shared lock, reload, apply, rename a `0600` temporary file into place and only
+  then swap memory, so a failed lock, read or write leaves the document and view
+  unchanged and answers `E_EXTENSION_APPROVAL_STORE_FAILED` or
+  `E_EXTENSION_APPROVAL_STORE_CORRUPT` (no new error codes). Stored records accept
+  `version: ""` for slot-less restart requests. `ExtensionLifecycleSurfaceOptions`
+  gains `approvalSweepIntervalMs`; the surface adds `sweepExpiredApprovals()` and
+  `close()`. `packages/node/src/http/server.ts` starts the default sweeper, stops it on
+  close and registers `POST /control/extensions/lifecycle/approvals/sweep` returning
+  `{swept, approvals}`. `packages/node/src/index.ts` exports the sweeper, constants and
+  option types.
+- **Semantics and boundaries.** Governance, quorum accumulation, duplicate-signature
+  and self-approval/allowlist refusals, state transitions and expiry projection are
+  unchanged; the lock only serializes them over one shared document, so two actors
+  voting on one quorum collect both signatures and exactly the signature reaching the
+  quorum executes an action. `sweepExpired()` settles every pending record past
+  `ttlMs` as `expired` with `expiredAt = requestedAt + ttlMs`, preserves concurrent
+  records and decided entries, returns `0` without rewriting an already-settled
+  document, and returns the changed count. Background sweeps use an unref'd interval
+  and swallow or report failures without crashing the server. Sharing still depends on
+  reliable exclusive create in a shared filesystem, holds no distributed consensus,
+  does not fsync the lock and leaves a crashed holder to `lockStaleMs`; approval
+  policies remain one global gate configuration without per-action policy groups or
+  flow templates.
+- **Tests and evidence.** `packages/node/test/extension-approvals-shared.test.ts` adds
+  6 real-file, real-lock and real-surface tests: cross-process reload and quorum
+  serialization, durable sweep preserving concurrent records and approved entries with
+  an unchanged file on a zero sweep, failed sweep write-back, lock option bounds and
+  held/stale/dangling/unremovable/uncreatable locks plus directory creation failure,
+  sweeper validation with on-demand/on-interval/`onError`/silent paths, and surface
+  sweep plus `close()` with and without a sweeper; `extension-approvals.test.ts` grows
+  to 30 with the HTTP sweep round-trip and the reload expectation. `npm run verify`
+  exits 0 with 1304 tests (1303 pass, one `psql` skip, zero fail), 158/158 files at or
+  above 95% in every dimension (130 at 100%; `extension-approvals.ts`,
+  `extension-ledger-lock.ts`, `extension-lifecycle.ts` and
+  `extension-rollout-ledger.ts` 100/100/100/100, `server.ts`
+  99.57/99.57/100/98.55), lint clean across 362 modules and layout gate 11 packages
+  with zero deviations; `npm run verify:sparql` readback is unchanged.
+- **Honest remaining.** Cross-node approval sharing still relies on a shared filesystem
+  and exclusive file create rather than a distributed coordination service; approval
+  flow templates and approver groups, lifecycle slot-state persistence, rolling-upgrade
+  execution resume and log TTL, lease retirement history/zoom/pan/server histograms,
+  the upstream 3.3.0 Raft assembly and SuperAdmin control plane, RIF entailment, the
+  remaining D-O3 coverage gates, endpoint ablations and the npm release remain open.
 
 ## D-N6bx corrections (durable shared extension rollout ledger)
 

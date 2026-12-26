@@ -2572,18 +2572,37 @@ requester under `forbidSelfApproval` answers `403` with `context.reason:
 `context.reason: "self_approval"`. Without those two keys a body `decidedBy` still
 wins over the principal, so single-approver deployments keep their existing requests.
 
-On a server, every ledger mutation is persisted to `<dataDir>/extension-approvals.json`
-as a schema-2 JSON document written through a sibling temporary file and atomically
-renamed with mode `0600` before memory changes (schema-1 documents still load, gaining
-a derived single signature, and are rewritten as schema 2 on the next mutation); a
-missing file starts an empty ledger, and a corrupt or unreadable file stops server
-startup with `E_EXTENSION_APPROVAL_STORE_CORRUPT` or `E_EXTENSION_APPROVAL_STORE_FAILED`.
-A pending record older than `ttlMs` projects as `expired` with `expiredAt = requestedAt
-+ ttlMs` and keeps any partial signatures: approve, reject, complete and fail all
-answer `409 E_EXTENSION_APPROVAL_STATE` with `context.state: "expired"`, the record is
-evictable at the cap, and the next mutation writes the expired state to disk. A failed
-write rolls memory back, answers `500 E_EXTENSION_APPROVAL_STORE_FAILED` and leaves no
-pending request queued.
+On a server, the approval ledger at `<dataDir>/extension-approvals.json` is a
+schema-2 JSON document shared across processes since D-N6by. Every read reloads the
+document; every mutation takes a sibling `<file>.lock` created exclusively with mode
+`0600` (waiting up to `lockTimeoutMs`, default 2000 ms, reclaimed once older than
+`lockStaleMs`, default 10000 ms, or when its stat fails such as a dangling symlink),
+reloads the document, applies the change and atomically renames a sibling temporary
+file with mode `0600` into place before updating memory, then releases the lock.
+Schema-1 documents still load, gaining a derived single signature, and are rewritten
+as schema 2 on the next mutation; a missing file starts an empty ledger, and a
+corrupt or unreadable file answers `E_EXTENSION_APPROVAL_STORE_CORRUPT` or
+`E_EXTENSION_APPROVAL_STORE_FAILED` on startup or on the next operation without
+clearing the document. Lock, read or write failures answer `500
+E_EXTENSION_APPROVAL_STORE_FAILED` (or corrupt) and leave both the previous document
+and the in-memory view unchanged, so no pending request is queued. A pending record
+older than `ttlMs` projects as `expired` with `expiredAt = requestedAt + ttlMs` and
+keeps any partial signatures: approve, reject, complete and fail all answer `409
+E_EXTENSION_APPROVAL_STATE` with `context.state: "expired"`, the record is evictable at
+the cap, and the next mutation or sweep writes the expired state to disk. A stored
+record may carry `version: ""` for a restart request on a slot without a snapshot;
+such records round-trip as valid pending requests.
+`ExtensionApprovalLedger.sweepExpired()`/`ExtensionLifecycleSurface.sweepExpiredApprovals()`
+durably settle every expired pending record and answer `{swept, approvals}` (the sweep
+writes only when something changed). `ExtensionApprovalSweeper` runs the same sweep on
+an unref'd interval (`intervalMs` 100–3600000, default 60000; `start()`/`stop()` are
+idempotent and `sweepNow()` answers the swept count or `null` after reporting to
+`onError` or ignoring the failure); the node server starts it with
+`ExtensionLifecycleSurfaceOptions.approvalSweepIntervalMs` at the default interval and
+stops it when the server closes. The lock timing constants are
+`DEFAULT/MAX_EXTENSION_APPROVAL_LOCK_TIMEOUT_MS` (2000/60000) and
+`DEFAULT/MAX_EXTENSION_APPROVAL_LOCK_STALE_MS` (10000/600000), with the same lock
+helper shared by the rollout ledger (`extension-ledger-lock.ts`).
 
 | Route | Behavior |
 |---|---|
@@ -2591,6 +2610,7 @@ pending request queued.
 | `GET /control/extensions/lifecycle/approvals/{approvalId}` | No query keys. Returns `{approval}`; unknown ids answer `404 E_NOT_FOUND` with `context.approvalId` |
 | `POST /control/extensions/lifecycle/approvals/{approvalId}/approve` | Closed optional body `{decidedBy?, reason?}` (`decidedBy` at most 128 characters, `reason` at most 1024). Signs the request as the authenticated actor (or `decidedBy` when governance keys are absent). When the quorum is reached it executes the deferred action through the same body validation and returns `{approval, snapshot}` or `{approval, rollout}`; the record becomes `approved` with `executedAt`, or `failed` with `executedAt` and `failureCode` when execution refuses (the refusal is returned unchanged). Below quorum it returns `{approval}` and executes nothing. A repeated actor answers `409 E_EXTENSION_APPROVAL_DUPLICATE`; an unlisted or self-approving actor answers `403 E_EXTENSION_APPROVAL_FORBIDDEN`; a non-pending id answers `409 E_EXTENSION_APPROVAL_STATE` |
 | `POST /control/extensions/lifecycle/approvals/{approvalId}/reject` | Closed optional body `{decidedBy?, reason?}`. Vetoes the request, stores `rejected`, `decidedAt`, `decidedBy` and `reason` and returns `{approval}` without executing anything; a non-pending id answers `409 E_EXTENSION_APPROVAL_STATE` and the same actor policy answers `403`/`400` as above |
+| `POST /control/extensions/lifecycle/approvals/sweep` | No query keys. Durably settles every pending approval past `ttlMs` as `expired` with `expiredAt = requestedAt + ttlMs`, writes the document only when at least one record changed, and returns `{swept, approvals}` where `swept` is the number of records that changed in this call and `approvals` lists every record oldest first; an already-settled ledger answers `swept: 0` with the unchanged document |
 
 The approval routes require `extensionLifecycle` settings and answer `503
 E_EXTENSION_LIFECYCLE_UNAVAILABLE` without them; with settings but no configured gate
@@ -2648,10 +2668,12 @@ pending approval (posting `{decidedBy: "workbench"}` and reloading the panel) an
 expired approval counts, and a multi-approval record's label prints `[n/m approvals]`
 so the progress towards its quorum is visible before the last approval executes it.
 Approval decisions persist to `<dataDir>/extension-approvals.json`
-on a server (D-N6bm), pending approvals expire after `ttlMs` and are no longer
-decidable, the request principal decides through the same governance policy as the
-control routes (D-N6bn), and the stream still polls the in-process observation source
-without a push bus or `Last-Event-ID` resume.
+on a server (D-N6bm), the ledger is shared across processes and durably swept by
+`POST /control/extensions/lifecycle/approvals/sweep` or the background sweeper
+(D-N6by), pending approvals expire after `ttlMs` and are no longer decidable, the
+request principal decides through the same governance policy as the control routes
+(D-N6bn), and the stream still polls the in-process observation source without a push
+bus or `Last-Event-ID` resume.
 
 Workbench extension lease timeline Gantt with activation and retirement timestamps
 (D-N6bw) adds a **Lease timeline** section under the Upgrade leases table. Each slot

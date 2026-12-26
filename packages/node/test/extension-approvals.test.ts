@@ -1924,6 +1924,8 @@ test('approval ledger rolls back when the durable document cannot be written', (
       'E_EXTENSION_APPROVAL_STORE_FAILED',
     );
     assert.equal(existsSync(`${renameFile}.tmp`), false);
+    assertStoreError(() => renameLedger.get('b'), 'E_EXTENSION_APPROVAL_STORE_FAILED');
+    rmSync(renameFile, { recursive: true, force: true });
     assert.equal(renameLedger.get('b'), null);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -2040,13 +2042,34 @@ test('approval TTL expires a pending request over HTTP and blocks approval', asy
       version: '1.0.0',
     });
     const approval = approvalOf(pending);
+    const earlySweep = resultsOf(
+      await call(base, 'POST', '/control/extensions/lifecycle/approvals/sweep'),
+    );
+    assert.equal(earlySweep['swept'], 0);
+    assert.equal(
+      (earlySweep['approvals'] as readonly ApprovalRecord[])[0]?.state,
+      'pending',
+    );
     await new Promise<void>((resolve) => setTimeout(resolve, 1_100));
+    const sweep = resultsOf(
+      await call(base, 'POST', '/control/extensions/lifecycle/approvals/sweep'),
+    );
+    assert.equal(sweep['swept'], 1);
+    const swept = sweep['approvals'] as readonly ApprovalRecord[];
+    assert.equal(swept.length, 1);
+    assert.equal(swept[0]?.state, 'expired');
+    assert.equal(typeof swept[0]?.expiredAt, 'number');
+    const persisted = JSON.parse(
+      readFileSync(join(dir, EXTENSION_APPROVAL_FILE), 'utf8'),
+    ) as { records: readonly Record<string, unknown>[] };
+    assert.equal(persisted.records[0]?.['state'], 'expired');
+    assert.equal(persisted.records[0]?.['expiredAt'], swept[0]?.expiredAt);
     const fetched = approvalOf(
       await call(base, 'GET', `/control/extensions/lifecycle/approvals/${approval.id}`),
       200,
     );
     assert.equal(fetched.state, 'expired');
-    assert.equal(typeof fetched.expiredAt, 'number');
+    assert.equal(fetched.expiredAt, swept[0]?.expiredAt);
     const refused = await call(
       base,
       'POST',

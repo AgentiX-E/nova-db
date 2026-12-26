@@ -120,6 +120,7 @@ import {
   sparqlProtocolOperation,
 } from './sparql-protocol.ts';
 import { createSparqlGraphLoader } from './sparql-loader.ts';
+import { DEFAULT_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS } from './extension-approvals.ts';
 import {
   EXTENSION_APPROVAL_FILE,
   EXTENSION_LIFECYCLE_QUERY_KEYS,
@@ -841,6 +842,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           join(config.dataDir, EXTENSION_LIFECYCLE_ROOT_DIRECTORY),
           {
             approvalFile: join(config.dataDir, EXTENSION_APPROVAL_FILE),
+            approvalSweepIntervalMs: DEFAULT_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS,
             rolloutFile: join(config.dataDir, EXTENSION_ROLLOUT_FILE),
           },
         );
@@ -2762,6 +2764,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     return { status: 200, results: { approvals }, applied: engine.lsn };
   });
 
+  router.add('POST', '/control/extensions/lifecycle/approvals/sweep', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const sweep = lifecycleOrThrow().sweepExpiredApprovals();
+    return { status: 200, results: sweep, applied: engine.lsn };
+  });
+
   router.add('GET', '/control/extensions/lifecycle/approvals/:approvalId', (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     const approvalId = params.approvalId!;
@@ -2987,6 +2995,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const closeOnce = (): Promise<void> => {
     if (closing !== null) return closing;
     closing = (async (): Promise<void> => {
+      extensionLifecycle?.close();
       extensionUpgrades?.close();
       await new Promise<void>((resolve) => {
         server.close(() => {

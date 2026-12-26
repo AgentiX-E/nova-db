@@ -45,6 +45,14 @@ import { dirname } from 'node:path';
 import { isPlainObject } from '../envelope.ts';
 import { ConfigError, NovaError, isNovaErrorCode, type NovaErrorCode } from '../errors.ts';
 import type { ExtensionLifecycleAction } from '@agentix-e/db-node/extension';
+import {
+  DEFAULT_EXTENSION_LEDGER_LOCK_STALE_MS,
+  DEFAULT_EXTENSION_LEDGER_LOCK_TIMEOUT_MS,
+  MAX_EXTENSION_LEDGER_LOCK_STALE_MS,
+  MAX_EXTENSION_LEDGER_LOCK_TIMEOUT_MS,
+  parseExtensionLedgerLockBudget,
+  withExtensionLedgerLock,
+} from './extension-ledger-lock.ts';
 import { EXTENSION_SLOT_IDS } from './extension-upgrades.ts';
 import { EXTENSION_VERSION_PATTERN } from './upgrade-lease.ts';
 
@@ -97,6 +105,27 @@ export const MAX_EXTENSION_APPROVAL_QUORUM = 5;
 
 /** Longest approver allowlist a deployment may configure. */
 export const MAX_EXTENSION_APPROVAL_APPROVERS = 64;
+
+/** Longest a shared approval-ledger mutation waits for its lock when none is configured. */
+export const DEFAULT_EXTENSION_APPROVAL_LOCK_TIMEOUT_MS = DEFAULT_EXTENSION_LEDGER_LOCK_TIMEOUT_MS;
+
+/** Longest approval-ledger lock wait a deployment may configure. */
+export const MAX_EXTENSION_APPROVAL_LOCK_TIMEOUT_MS = MAX_EXTENSION_LEDGER_LOCK_TIMEOUT_MS;
+
+/** Age after which a leftover approval-ledger lock is reclaimed when none is configured. */
+export const DEFAULT_EXTENSION_APPROVAL_LOCK_STALE_MS = DEFAULT_EXTENSION_LEDGER_LOCK_STALE_MS;
+
+/** Oldest approval-ledger lock age a deployment may configure before reclaiming it. */
+export const MAX_EXTENSION_APPROVAL_LOCK_STALE_MS = MAX_EXTENSION_LEDGER_LOCK_STALE_MS;
+
+/** Default interval between background approval-expiry sweeps. */
+export const DEFAULT_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS = 60_000;
+
+/** Shortest background approval-expiry sweep interval a deployment may configure. */
+export const MIN_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS = 100;
+
+/** Longest background approval-expiry sweep interval a deployment may configure. */
+export const MAX_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS = 3_600_000;
 
 const MAX_DECIDER_LENGTH = 128;
 const MAX_REASON_LENGTH = 1024;
@@ -234,10 +263,32 @@ export interface ExtensionApprovalLedgerOptions {
   readonly maxRecords?: number;
   /** How long a pending approval stays actionable; defaults to one day. */
   readonly ttlMs?: number;
-  /** Ledger file making every mutation durable; omitted keeps the ledger in memory. */
+  /** Ledger file making every mutation durable and shared; omitted keeps it in memory. */
   readonly file?: string;
   /** Clock used to decide expiry; defaults to `Date.now`. */
   readonly now?: () => number;
+  /** Longest a durable mutation waits for the shared lock, in milliseconds. */
+  readonly lockTimeoutMs?: number;
+  /** Age after which a leftover shared lock is reclaimed, in milliseconds. */
+  readonly lockStaleMs?: number;
+}
+
+/** Result of one approval expiry sweep. */
+export interface ExtensionApprovalSweepResult {
+  /** Pending records that changed to `expired` during the sweep. */
+  readonly swept: number;
+  /** Every record after the sweep, oldest first. */
+  readonly approvals: readonly ExtensionApprovalRecord[];
+}
+
+/** Options for one background approval-expiry sweeper. */
+export interface ExtensionApprovalSweeperOptions {
+  /** Ledger whose expired pending records are swept. */
+  readonly ledger: ExtensionApprovalLedger;
+  /** Interval between sweeps, in milliseconds; defaults to one minute. */
+  readonly intervalMs?: number;
+  /** Called with any sweep failure; omitted failures are ignored. */
+  readonly onError?: (error: unknown) => void;
 }
 
 /** Parsed body of an approve or reject request. */
@@ -722,7 +773,9 @@ function parseStoredApprovalRecord(value: unknown): ExtensionApprovalRecord | nu
   ) {
     return null;
   }
-  if (typeof version !== 'string' || !EXTENSION_VERSION_PATTERN.test(version)) return null;
+  if (typeof version !== 'string' || (version !== '' && !EXTENSION_VERSION_PATTERN.test(version))) {
+    return null;
+  }
   if (typeof nodeId !== 'string' || nodeId.length === 0 || nodeId.length > MAX_NODE_ID_LENGTH) {
     return null;
   }
@@ -931,13 +984,16 @@ export class ExtensionApprovalStore {
 }
 
 /**
- * Approval ledger with bounded size, pending TTL and optional durable file.
+ * Approval ledger with bounded size, pending TTL and optional durable shared file.
  *
  * Pending records older than `ttlMs` project as `expired` with a deterministic
  * `expiredAt`; an expired record can no longer be decided and counts as
- * evictable when the record cap is reached. When a `file` is configured every
- * mutation is persisted before memory changes, so a failed write leaves the
- * ledger exactly as it was.
+ * evictable when the record cap is reached. With a `file` configured the
+ * ledger is shared by every process pointing at that document: reads reload
+ * it, mutations hold the sibling lock from reload through atomic write-back,
+ * and a failed write leaves both the document and this instance's view as they
+ * were. `sweepExpired()` durably settles expired pending records so a sweep
+ * does not wait for another mutation.
  */
 export class ExtensionApprovalLedger {
   readonly #records = new Map<string, ExtensionApprovalRecord>();
@@ -945,6 +1001,8 @@ export class ExtensionApprovalLedger {
   readonly #ttlMs: number;
   readonly #store: ExtensionApprovalStore | null;
   readonly #now: () => number;
+  readonly #lockTimeoutMs: number;
+  readonly #lockStaleMs: number;
 
   constructor(options: ExtensionApprovalLedgerOptions = {}) {
     const maxRecords = options.maxRecords ?? MAX_EXTENSION_APPROVAL_RECORDS;
@@ -965,166 +1023,204 @@ export class ExtensionApprovalLedger {
     this.#maxRecords = maxRecords;
     this.#ttlMs = ttlMs;
     this.#now = options.now ?? Date.now;
+    this.#lockTimeoutMs = parseExtensionLedgerLockBudget(
+      options.lockTimeoutMs,
+      'extensionApprovals.lockTimeoutMs',
+      DEFAULT_EXTENSION_APPROVAL_LOCK_TIMEOUT_MS,
+      MAX_EXTENSION_APPROVAL_LOCK_TIMEOUT_MS,
+    );
+    this.#lockStaleMs = parseExtensionLedgerLockBudget(
+      options.lockStaleMs,
+      'extensionApprovals.lockStaleMs',
+      DEFAULT_EXTENSION_APPROVAL_LOCK_STALE_MS,
+      MAX_EXTENSION_APPROVAL_LOCK_STALE_MS,
+    );
     this.#store = options.file === undefined ? null : new ExtensionApprovalStore(options.file);
-    if (this.#store !== null) {
-      const restored = this.#store.read();
-      for (const record of restored.slice(Math.max(0, restored.length - maxRecords))) {
-        this.#records.set(record.id, record);
-      }
-    }
+    this.#refresh();
   }
 
   /** Every record in insertion order, oldest first, with expiry projected. */
   list(): readonly ExtensionApprovalRecord[] {
+    this.#refresh();
     return Object.freeze(this.#snapshot());
   }
 
   /** One record, or `null` when the id is unknown. */
   get(approvalId: string): ExtensionApprovalRecord | null {
+    this.#refresh();
     const record = this.#records.get(approvalId);
     return record === undefined ? null : this.#project(record);
   }
 
   /** Open a pending record; evicts the oldest decided or expired one when full. */
   open(input: OpenExtensionApprovalInput): ExtensionApprovalRecord {
-    if (this.#records.has(input.id)) {
-      throw new NovaError('E_VALIDATION_FAILED', `extension approval ${input.id} already exists`, {
-        approvalId: input.id,
-      });
-    }
-    const requiredApprovals = input.requiredApprovals ?? MIN_EXTENSION_APPROVAL_QUORUM;
-    if (
-      !Number.isInteger(requiredApprovals) ||
-      requiredApprovals < MIN_EXTENSION_APPROVAL_QUORUM ||
-      requiredApprovals > MAX_EXTENSION_APPROVAL_QUORUM
-    ) {
-      throw new NovaError(
-        'E_VALIDATION_FAILED',
-        `requiredApprovals must be an integer in [${MIN_EXTENSION_APPROVAL_QUORUM}, ${MAX_EXTENSION_APPROVAL_QUORUM}]`,
-        { requiredApprovals },
-      );
-    }
-    if (
-      input.requestedBy !== undefined &&
-      (typeof input.requestedBy !== 'string' ||
-        input.requestedBy.length === 0 ||
-        input.requestedBy.length > MAX_DECIDER_LENGTH)
-    ) {
-      throw new NovaError(
-        'E_VALIDATION_FAILED',
-        `requestedBy must be a non-empty string of at most ${MAX_DECIDER_LENGTH} characters`,
-      );
-    }
-    const current = this.#snapshot();
-    if (current.length >= this.#maxRecords) {
-      const evictable = current.findIndex((record) => record.state !== 'pending');
-      if (evictable === -1) {
+    return this.#mutate(() => {
+      if (this.#records.has(input.id)) {
+        throw new NovaError('E_VALIDATION_FAILED', `extension approval ${input.id} already exists`, {
+          approvalId: input.id,
+        });
+      }
+      const requiredApprovals = input.requiredApprovals ?? MIN_EXTENSION_APPROVAL_QUORUM;
+      if (
+        !Number.isInteger(requiredApprovals) ||
+        requiredApprovals < MIN_EXTENSION_APPROVAL_QUORUM ||
+        requiredApprovals > MAX_EXTENSION_APPROVAL_QUORUM
+      ) {
         throw new NovaError(
-          'E_EXTENSION_APPROVAL_LIMIT',
-          'extension approval queue is full of pending requests',
-          { maxRecords: this.#maxRecords },
+          'E_VALIDATION_FAILED',
+          `requiredApprovals must be an integer in [${MIN_EXTENSION_APPROVAL_QUORUM}, ${MAX_EXTENSION_APPROVAL_QUORUM}]`,
+          { requiredApprovals },
         );
       }
-      current.splice(evictable, 1);
-    }
-    const record: ExtensionApprovalRecord = Object.freeze({
-      id: input.id,
-      slotId: input.slotId,
-      action: input.action,
-      version: input.version,
-      nodeId: input.nodeId,
-      details: input.details,
-      state: 'pending',
-      requestedAt: input.requestedAt,
-      ...(input.requestReason === undefined ? {} : { requestReason: input.requestReason }),
-      ...(input.requestedBy === undefined ? {} : { requestedBy: input.requestedBy }),
-      requiredApprovals,
-      signatures: Object.freeze([]),
+      if (
+        input.requestedBy !== undefined &&
+        (typeof input.requestedBy !== 'string' ||
+          input.requestedBy.length === 0 ||
+          input.requestedBy.length > MAX_DECIDER_LENGTH)
+      ) {
+        throw new NovaError(
+          'E_VALIDATION_FAILED',
+          `requestedBy must be a non-empty string of at most ${MAX_DECIDER_LENGTH} characters`,
+        );
+      }
+      const current = this.#snapshot();
+      if (current.length >= this.#maxRecords) {
+        const evictable = current.findIndex((record) => record.state !== 'pending');
+        if (evictable === -1) {
+          throw new NovaError(
+            'E_EXTENSION_APPROVAL_LIMIT',
+            'extension approval queue is full of pending requests',
+            { maxRecords: this.#maxRecords },
+          );
+        }
+        current.splice(evictable, 1);
+      }
+      const record: ExtensionApprovalRecord = Object.freeze({
+        id: input.id,
+        slotId: input.slotId,
+        action: input.action,
+        version: input.version,
+        nodeId: input.nodeId,
+        details: input.details,
+        state: 'pending',
+        requestedAt: input.requestedAt,
+        ...(input.requestReason === undefined ? {} : { requestReason: input.requestReason }),
+        ...(input.requestedBy === undefined ? {} : { requestedBy: input.requestedBy }),
+        requiredApprovals,
+        signatures: Object.freeze([]),
+      });
+      current.push(record);
+      this.#write(current);
+      return record;
     });
-    current.push(record);
-    this.#write(current);
-    return record;
   }
 
   /** Move one pending record to approved or rejected; expired records refuse. */
   decide(approvalId: string, input: DecideExtensionApprovalInput): ExtensionApprovalRecord {
-    const projected = this.#project(this.#require(approvalId));
-    if (projected.state !== 'pending') {
-      throw new NovaError(
-        'E_EXTENSION_APPROVAL_STATE',
-        `extension approval ${approvalId} is already ${projected.state}`,
-        { approvalId, state: projected.state },
-      );
-    }
-    if (input.state === 'rejected') {
-      const rejected: ExtensionApprovalRecord = Object.freeze({
-        ...projected,
-        state: 'rejected' as const,
+    return this.#mutate(() => {
+      const projected = this.#project(this.#require(approvalId));
+      if (projected.state !== 'pending') {
+        throw new NovaError(
+          'E_EXTENSION_APPROVAL_STATE',
+          `extension approval ${approvalId} is already ${projected.state}`,
+          { approvalId, state: projected.state },
+        );
+      }
+      if (input.state === 'rejected') {
+        const rejected: ExtensionApprovalRecord = Object.freeze({
+          ...projected,
+          state: 'rejected' as const,
+          decidedAt: input.decidedAt,
+          ...(input.decidedBy === undefined ? {} : { decidedBy: input.decidedBy }),
+          ...(input.reason === undefined ? {} : { reason: input.reason }),
+        });
+        this.#write(this.#replace(this.#snapshot(), rejected));
+        return rejected;
+      }
+      const quorum = projected.requiredApprovals;
+      if (quorum > 1) {
+        if (input.decidedBy === undefined) {
+          throw new NovaError(
+            'E_VALIDATION_FAILED',
+            `extension approval ${approvalId} requires decidedBy for a ${quorum}-approver quorum`,
+            { approvalId, requiredApprovals: quorum },
+          );
+        }
+        if (projected.signatures.some((signature) => signature.approver === input.decidedBy)) {
+          throw new NovaError(
+            'E_EXTENSION_APPROVAL_DUPLICATE',
+            `extension approval ${approvalId} is already signed by ${input.decidedBy}`,
+            { approvalId, approver: input.decidedBy },
+          );
+        }
+      }
+      const signature: ExtensionApprovalSignature = Object.freeze({
+        ...(input.decidedBy === undefined ? {} : { approver: input.decidedBy }),
         decidedAt: input.decidedAt,
-        ...(input.decidedBy === undefined ? {} : { decidedBy: input.decidedBy }),
         ...(input.reason === undefined ? {} : { reason: input.reason }),
       });
-      this.#write(this.#replace(this.#snapshot(), rejected));
-      return rejected;
-    }
-    const quorum = projected.requiredApprovals;
-    if (quorum > 1) {
-      if (input.decidedBy === undefined) {
-        throw new NovaError(
-          'E_VALIDATION_FAILED',
-          `extension approval ${approvalId} requires decidedBy for a ${quorum}-approver quorum`,
-          { approvalId, requiredApprovals: quorum },
-        );
-      }
-      if (projected.signatures.some((signature) => signature.approver === input.decidedBy)) {
-        throw new NovaError(
-          'E_EXTENSION_APPROVAL_DUPLICATE',
-          `extension approval ${approvalId} is already signed by ${input.decidedBy}`,
-          { approvalId, approver: input.decidedBy },
-        );
-      }
-    }
-    const signature: ExtensionApprovalSignature = Object.freeze({
-      ...(input.decidedBy === undefined ? {} : { approver: input.decidedBy }),
-      decidedAt: input.decidedAt,
-      ...(input.reason === undefined ? {} : { reason: input.reason }),
+      const signatures = Object.freeze([...projected.signatures, signature]);
+      const next: ExtensionApprovalRecord =
+        signatures.length >= quorum
+          ? Object.freeze({
+              ...projected,
+              state: 'approved' as const,
+              signatures,
+              decidedAt: input.decidedAt,
+              ...(input.decidedBy === undefined ? {} : { decidedBy: input.decidedBy }),
+              ...(input.reason === undefined ? {} : { reason: input.reason }),
+            })
+          : Object.freeze({ ...projected, signatures });
+      this.#write(this.#replace(this.#snapshot(), next));
+      return next;
     });
-    const signatures = Object.freeze([...projected.signatures, signature]);
-    const next: ExtensionApprovalRecord =
-      signatures.length >= quorum
-        ? Object.freeze({
-            ...projected,
-            state: 'approved' as const,
-            signatures,
-            decidedAt: input.decidedAt,
-            ...(input.decidedBy === undefined ? {} : { decidedBy: input.decidedBy }),
-            ...(input.reason === undefined ? {} : { reason: input.reason }),
-          })
-        : Object.freeze({ ...projected, signatures });
-    this.#write(this.#replace(this.#snapshot(), next));
-    return next;
   }
 
   /** Stamp a successful execution on an approved record. */
   complete(approvalId: string, executedAt: number): ExtensionApprovalRecord {
-    const next: ExtensionApprovalRecord = Object.freeze({
-      ...this.#requireApproved(approvalId),
-      executedAt,
+    return this.#mutate(() => {
+      const next: ExtensionApprovalRecord = Object.freeze({
+        ...this.#requireApproved(approvalId),
+        executedAt,
+      });
+      this.#write(this.#replace(this.#snapshot(), next));
+      return next;
     });
-    this.#write(this.#replace(this.#snapshot(), next));
-    return next;
   }
 
   /** Mark an approved record whose execution failed. */
   fail(approvalId: string, executedAt: number, failureCode: NovaErrorCode): ExtensionApprovalRecord {
-    const next: ExtensionApprovalRecord = Object.freeze({
-      ...this.#requireApproved(approvalId),
-      state: 'failed' as const,
-      executedAt,
-      failureCode,
+    return this.#mutate(() => {
+      const next: ExtensionApprovalRecord = Object.freeze({
+        ...this.#requireApproved(approvalId),
+        state: 'failed' as const,
+        executedAt,
+        failureCode,
+      });
+      this.#write(this.#replace(this.#snapshot(), next));
+      return next;
     });
-    this.#write(this.#replace(this.#snapshot(), next));
-    return next;
+  }
+
+  /**
+   * Durably settle every pending record past its TTL as `expired`.
+   *
+   * Returns how many records changed. A durable ledger reloads under its lock
+   * before sweeping and writes only when something changed, so concurrent
+   * records are preserved and an already-settled ledger is left untouched.
+   */
+  sweepExpired(): number {
+    return this.#mutate(() => {
+      let swept = 0;
+      const current = this.#snapshot().map((record) => {
+        const stored = this.#records.get(record.id) as ExtensionApprovalRecord;
+        if (record.state === 'expired' && stored.state === 'pending') swept += 1;
+        return record;
+      });
+      if (swept === 0) return 0;
+      this.#write(current);
+      return swept;
+    });
   }
 
   #require(approvalId: string): ExtensionApprovalRecord {
@@ -1167,9 +1263,135 @@ export class ExtensionApprovalLedger {
     return records.map((record) => (record.id === next.id ? next : record));
   }
 
+  /** Reload the shared document into memory, keeping the newest `maxRecords`. */
+  #refresh(): void {
+    if (this.#store === null) return;
+    const stored = this.#store.read();
+    const kept = stored.slice(Math.max(0, stored.length - this.#maxRecords));
+    this.#records.clear();
+    for (const record of kept) this.#records.set(record.id, record);
+  }
+
+  /** Run one mutation, serialized under the shared lock when durable. */
+  #mutate<T>(action: () => T): T {
+    if (this.#store === null) return action();
+    return withExtensionLedgerLock(
+      {
+        file: this.#store.file,
+        lockTimeoutMs: this.#lockTimeoutMs,
+        lockStaleMs: this.#lockStaleMs,
+        errorCode: 'E_EXTENSION_APPROVAL_STORE_FAILED',
+        label: 'extension approval ledger',
+      },
+      () => {
+        this.#refresh();
+        return action();
+      },
+    );
+  }
+
   #write(records: readonly ExtensionApprovalRecord[]): void {
     if (this.#store !== null) this.#store.write(records);
     this.#records.clear();
     for (const record of records) this.#records.set(record.id, record);
+  }
+}
+
+/** Keys accepted by {@link ExtensionApprovalSweeper}. */
+const SWEEPER_OPTION_KEYS: ReadonlySet<string> = new Set(['ledger', 'intervalMs', 'onError']);
+
+/**
+ * Periodic sweeper that durably expires pending approvals in a ledger.
+ *
+ * `start()` is idempotent and uses an unref'd interval so a server shutdown
+ * never waits on it; `stop()` is idempotent and safe before `start()`. A sweep
+ * failure is handed to `onError` when configured and otherwise ignored, so a
+ * transient lock or store failure never crashes the process.
+ */
+export class ExtensionApprovalSweeper {
+  readonly #ledger: ExtensionApprovalLedger;
+  readonly #intervalMs: number;
+  readonly #onError: ((error: unknown) => void) | null;
+  #timer: ReturnType<typeof setInterval> | null = null;
+
+  constructor(options: ExtensionApprovalSweeperOptions) {
+    if (!isPlainObject(options)) {
+      throw new ConfigError('extensionApprovalSweeper', 'must be an object');
+    }
+    for (const key of Object.keys(options)) {
+      if (!SWEEPER_OPTION_KEYS.has(key)) {
+        throw new ConfigError(`extensionApprovalSweeper.${key}`, 'is not a supported field');
+      }
+    }
+    const ledger = options['ledger'];
+    if (!(ledger instanceof ExtensionApprovalLedger)) {
+      throw new ConfigError('extensionApprovalSweeper.ledger', 'must be an approval ledger');
+    }
+    this.#ledger = ledger;
+    const intervalValue = options['intervalMs'];
+    let intervalMs = DEFAULT_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS;
+    if (intervalValue !== undefined) {
+      if (
+        typeof intervalValue !== 'number' ||
+        !Number.isInteger(intervalValue) ||
+        intervalValue < MIN_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS ||
+        intervalValue > MAX_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS
+      ) {
+        throw new ConfigError(
+          'extensionApprovalSweeper.intervalMs',
+          `must be an integer in [${MIN_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS}, ${MAX_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS}]`,
+        );
+      }
+      intervalMs = intervalValue;
+    }
+    this.#intervalMs = intervalMs;
+    const onErrorValue = options['onError'];
+    let onError: ((error: unknown) => void) | null = null;
+    if (onErrorValue !== undefined) {
+      if (typeof onErrorValue !== 'function') {
+        throw new ConfigError('extensionApprovalSweeper.onError', 'must be a function');
+      }
+      onError = onErrorValue as (error: unknown) => void;
+    }
+    this.#onError = onError;
+  }
+
+  /** Whether an interval timer is currently armed. */
+  get running(): boolean {
+    return this.#timer !== null;
+  }
+
+  /** Interval between sweeps, in milliseconds. */
+  get intervalMs(): number {
+    return this.#intervalMs;
+  }
+
+  /** Arm the interval timer; calling `start()` twice keeps one timer. */
+  start(): void {
+    if (this.#timer !== null) return;
+    this.#timer = setInterval(() => {
+      this.sweepNow();
+    }, this.#intervalMs);
+    this.#timer.unref();
+  }
+
+  /** Disarm the interval timer; safe when already stopped. */
+  stop(): void {
+    if (this.#timer === null) return;
+    clearInterval(this.#timer);
+    this.#timer = null;
+  }
+
+  /**
+   * Run one sweep now. Answers the expired count, or `null` when the sweep
+   * failed and the failure was reported to `onError` or ignored.
+   */
+  sweepNow(): number | null {
+    try {
+      return this.#ledger.sweepExpired();
+    } catch (error) {
+      if (this.#onError !== null) this.#onError(error);
+      return null;
+    }
   }
 }

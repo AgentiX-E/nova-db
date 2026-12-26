@@ -19,16 +19,7 @@
  * document intact. A lock held longer than the stale window is reclaimed, so
  * a crashed process cannot block rollouts forever.
  */
-import {
-  closeSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
   ExtensionRolloutCoordinator,
@@ -41,6 +32,14 @@ import {
 } from '@agentix-e/db-node/extension';
 import { isPlainObject } from '../envelope.ts';
 import { ConfigError, NovaError } from '../errors.ts';
+import {
+  DEFAULT_EXTENSION_LEDGER_LOCK_STALE_MS,
+  DEFAULT_EXTENSION_LEDGER_LOCK_TIMEOUT_MS,
+  MAX_EXTENSION_LEDGER_LOCK_STALE_MS,
+  MAX_EXTENSION_LEDGER_LOCK_TIMEOUT_MS,
+  parseExtensionLedgerLockBudget,
+  withExtensionLedgerLock,
+} from './extension-ledger-lock.ts';
 
 /** File inside `dataDir` holding the durable rollout confirmation ledger. */
 export const EXTENSION_ROLLOUT_FILE = 'extension-rollouts.json';
@@ -49,19 +48,18 @@ export const EXTENSION_ROLLOUT_FILE = 'extension-rollouts.json';
 export const EXTENSION_ROLLOUT_STORE_SCHEMA = 1;
 
 /** Longest a mutation waits for a held ledger lock when none is configured. */
-export const DEFAULT_EXTENSION_ROLLOUT_LOCK_TIMEOUT_MS = 2_000;
+export const DEFAULT_EXTENSION_ROLLOUT_LOCK_TIMEOUT_MS =
+  DEFAULT_EXTENSION_LEDGER_LOCK_TIMEOUT_MS;
 
 /** Longest lock wait a deployment may configure. */
-export const MAX_EXTENSION_ROLLOUT_LOCK_TIMEOUT_MS = 60_000;
+export const MAX_EXTENSION_ROLLOUT_LOCK_TIMEOUT_MS = MAX_EXTENSION_LEDGER_LOCK_TIMEOUT_MS;
 
 /** Age after which a leftover lock is reclaimed when none is configured. */
-export const DEFAULT_EXTENSION_ROLLOUT_LOCK_STALE_MS = 10_000;
+export const DEFAULT_EXTENSION_ROLLOUT_LOCK_STALE_MS = DEFAULT_EXTENSION_LEDGER_LOCK_STALE_MS;
 
 /** Oldest lock age a deployment may configure before reclaiming it. */
-export const MAX_EXTENSION_ROLLOUT_LOCK_STALE_MS = 600_000;
+export const MAX_EXTENSION_ROLLOUT_LOCK_STALE_MS = MAX_EXTENSION_LEDGER_LOCK_STALE_MS;
 
-const LOCK_RETRY_MS = 5;
-const LOCK_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 const VERDICT_KEYS: ReadonlySet<string> = new Set([
   'slotId',
   'version',
@@ -84,14 +82,6 @@ export interface ExtensionRolloutLedgerOptions {
   readonly lockTimeoutMs?: number;
   /** Age after which a leftover lock is reclaimed, in milliseconds. */
   readonly lockStaleMs?: number;
-}
-
-function parseLockBudget(value: unknown, path: string, fallback: number, max: number): number {
-  if (value === undefined) return fallback;
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > max) {
-    throw new ConfigError(`extensionRollouts.${path}`, `must be an integer in [1, ${max}]`);
-  }
-  return value;
 }
 
 function hasOnlyKeys(value: Record<string, unknown>, keys: ReadonlySet<string>): boolean {
@@ -177,10 +167,6 @@ function canonicalVerdict(verdict: ExtensionRolloutVerdict): ExtensionRolloutVer
   };
 }
 
-function sleepSync(ms: number): void {
-  Atomics.wait(LOCK_SLEEP_BUFFER, 0, 0, ms);
-}
-
 /**
  * Rebuild one rollout in the upstream coordinator from its stored verdict.
  * Throws an upstream rollout refusal when the stored verdict is not legal.
@@ -207,30 +193,6 @@ function replayRollout(
     coordinator.fail(verdict.slotId, verdict.version, verdict.reason);
   }
   return coordinator.verdict(verdict.slotId, verdict.version)!;
-}
-
-/**
- * Create the lock file exclusively. Answers `false` when another holder owns
- * it; any other failure means the ledger cannot be written at all.
- */
-function tryCreateLock(lock: string, file: string): boolean {
-  let fd: number;
-  try {
-    fd = openSync(lock, 'wx', 0o600);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
-    throw new NovaError(
-      'E_EXTENSION_ROLLOUT_STORE_FAILED',
-      `extension rollout ledger lock ${lock} could not be created`,
-      { file, lock },
-    );
-  }
-  try {
-    writeFileSync(fd, `${process.pid}\n`);
-  } finally {
-    closeSync(fd);
-  }
-  return true;
 }
 
 /**
@@ -261,15 +223,15 @@ export class ExtensionRolloutLedger implements IExtensionRolloutCoordinator {
       );
     }
     this.#file = file;
-    this.#lockTimeoutMs = parseLockBudget(
+    this.#lockTimeoutMs = parseExtensionLedgerLockBudget(
       parsed['lockTimeoutMs'],
-      'lockTimeoutMs',
+      'extensionRollouts.lockTimeoutMs',
       DEFAULT_EXTENSION_ROLLOUT_LOCK_TIMEOUT_MS,
       MAX_EXTENSION_ROLLOUT_LOCK_TIMEOUT_MS,
     );
-    this.#lockStaleMs = parseLockBudget(
+    this.#lockStaleMs = parseExtensionLedgerLockBudget(
       parsed['lockStaleMs'],
-      'lockStaleMs',
+      'extensionRollouts.lockStaleMs',
       DEFAULT_EXTENSION_ROLLOUT_LOCK_STALE_MS,
       MAX_EXTENSION_ROLLOUT_LOCK_STALE_MS,
     );
@@ -384,15 +346,21 @@ export class ExtensionRolloutLedger implements IExtensionRolloutCoordinator {
   }
 
   #mutate<T>(action: (coordinator: ExtensionRolloutCoordinator) => T): T {
-    const release = this.#acquireLock();
-    try {
-      const coordinator = this.#load();
-      const result = action(coordinator);
-      this.#write(coordinator.list());
-      return result;
-    } finally {
-      release();
-    }
+    return withExtensionLedgerLock(
+      {
+        file: this.#file,
+        lockTimeoutMs: this.#lockTimeoutMs,
+        lockStaleMs: this.#lockStaleMs,
+        errorCode: 'E_EXTENSION_ROLLOUT_STORE_FAILED',
+        label: 'extension rollout ledger',
+      },
+      () => {
+        const coordinator = this.#load();
+        const result = action(coordinator);
+        this.#write(coordinator.list());
+        return result;
+      },
+    );
   }
 
   #write(verdicts: readonly ExtensionRolloutVerdict[]): void {
@@ -419,45 +387,6 @@ export class ExtensionRolloutLedger implements IExtensionRolloutCoordinator {
         `extension rollout ledger ${this.#file} could not be written`,
         { file: this.#file },
       );
-    }
-  }
-
-  #acquireLock(): () => void {
-    const lock = `${this.#file}.lock`;
-    const deadline = Date.now() + this.#lockTimeoutMs;
-    const staleBefore = Date.now() - this.#lockStaleMs;
-    for (;;) {
-      if (tryCreateLock(lock, this.#file)) {
-        return () => {
-          rmSync(lock, { force: true });
-        };
-      }
-      let stale: boolean;
-      try {
-        stale = statSync(lock).mtimeMs <= staleBefore;
-      } catch {
-        stale = true;
-      }
-      if (stale) {
-        try {
-          rmSync(lock, { force: true });
-        } catch {
-          throw new NovaError(
-            'E_EXTENSION_ROLLOUT_STORE_FAILED',
-            `extension rollout ledger lock ${lock} could not be removed`,
-            { file: this.#file, lock },
-          );
-        }
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new NovaError(
-          'E_EXTENSION_ROLLOUT_STORE_FAILED',
-          `extension rollout ledger lock ${lock} was not released in time`,
-          { file: this.#file, lock },
-        );
-      }
-      sleepSync(LOCK_RETRY_MS);
     }
   }
 }
