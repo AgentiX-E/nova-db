@@ -35,6 +35,7 @@ import {
   extensionObservationOverview,
   extensionObservationStreamSnapshot,
   extensionReleaseTargetState,
+  pageExtensionAudits,
   extensionWithinTimeWindow,
   extensionSlotDetail,
   isExtensionObservationEventId,
@@ -45,6 +46,9 @@ import {
   sliceExtensionEvents,
   summarizeExtensionObservation,
   type WorkbenchExtensionApprovalControl,
+  type WorkbenchExtensionAuditPage,
+  type WorkbenchExtensionAuditPageQuery,
+  type WorkbenchExtensionAuditPageSource,
   type WorkbenchExtensionLifecycleControl,
   type WorkbenchExtensionObservation,
   type WorkbenchExtensionStreamDelta,
@@ -513,6 +517,146 @@ test('extension observation slices upgrade audits by limit and slot', () => {
   assert.deepEqual(failed?.events, []);
 });
 
+test('extension audit pages walk sequence cursors with slot and time window filters', () => {
+  assert.deepEqual(pageExtensionAudits(null, { limit: 2 }), {
+    audits: [],
+    limit: 2,
+    total: 0,
+    before: null,
+    after: null,
+    hasOlder: false,
+    hasNewer: false,
+    olderCursor: null,
+    newerCursor: null,
+  });
+  const observation = sampleObservation();
+  const latest = pageExtensionAudits(observation, { limit: 2 });
+  assert.notEqual(latest.audits, observation.audits);
+  assert.deepEqual(
+    latest.audits.map((audit) => audit.seq),
+    [2, 3],
+  );
+  assert.deepEqual(latest, {
+    audits: latest.audits,
+    limit: 2,
+    total: 3,
+    before: null,
+    after: null,
+    hasOlder: true,
+    hasNewer: false,
+    olderCursor: 2,
+    newerCursor: null,
+  });
+  const older = pageExtensionAudits(observation, { limit: 1, before: 2 });
+  assert.deepEqual(
+    older.audits.map((audit) => audit.seq),
+    [1],
+  );
+  assert.deepEqual(
+    { ...older, audits: undefined },
+    {
+      audits: undefined,
+      limit: 1,
+      total: 3,
+      before: 2,
+      after: null,
+      hasOlder: false,
+      hasNewer: true,
+      olderCursor: null,
+      newerCursor: 1,
+    },
+  );
+  const forward = pageExtensionAudits(observation, { limit: 1, after: 1 });
+  assert.deepEqual(
+    forward.audits.map((audit) => audit.seq),
+    [2],
+  );
+  assert.equal(forward.total, 3);
+  assert.equal(forward.before, null);
+  assert.equal(forward.after, 1);
+  assert.equal(forward.hasOlder, true);
+  assert.equal(forward.hasNewer, true);
+  assert.equal(forward.olderCursor, 2);
+  assert.equal(forward.newerCursor, 2);
+  const bounded = pageExtensionAudits(observation, { limit: 1, after: 1, before: 3 });
+  assert.deepEqual(
+    bounded.audits.map((audit) => audit.seq),
+    [2],
+  );
+  assert.equal(bounded.hasOlder, true);
+  assert.equal(bounded.hasNewer, true);
+  const emptyBefore = pageExtensionAudits(observation, { limit: 5, before: 1 });
+  assert.deepEqual(emptyBefore.audits, []);
+  assert.equal(emptyBefore.total, 3);
+  assert.equal(emptyBefore.before, 1);
+  assert.equal(emptyBefore.hasOlder, false);
+  assert.equal(emptyBefore.hasNewer, false);
+  assert.equal(emptyBefore.olderCursor, null);
+  assert.equal(emptyBefore.newerCursor, null);
+  const emptyAfter = pageExtensionAudits(observation, { limit: 5, after: 3 });
+  assert.deepEqual(emptyAfter.audits, []);
+  assert.equal(emptyAfter.after, 3);
+  assert.equal(emptyAfter.hasOlder, false);
+  assert.equal(emptyAfter.hasNewer, false);
+  const aiOnly = pageExtensionAudits(observation, { limit: 10, slotId: 'ai' });
+  assert.deepEqual(
+    aiOnly.audits.map((audit) => audit.seq),
+    [1, 3],
+  );
+  assert.equal(aiOnly.total, 2);
+  const windowed = pageExtensionAudits(observation, {
+    limit: 1,
+    window: { since: 31, until: 32 },
+  });
+  assert.deepEqual(
+    windowed.audits.map((audit) => audit.seq),
+    [3],
+  );
+  assert.equal(windowed.total, 2);
+  assert.equal(windowed.hasOlder, true);
+  assert.equal(windowed.olderCursor, 3);
+  const aiWindowed = pageExtensionAudits(observation, {
+    limit: 10,
+    slotId: 'ai',
+    window: { since: 30, until: 31 },
+  });
+  assert.deepEqual(
+    aiWindowed.audits.map((audit) => audit.seq),
+    [1],
+  );
+  assert.equal(aiWindowed.total, 1);
+  const unknownSlot = pageExtensionAudits(observation, { limit: 10, slotId: 'unknown' });
+  assert.deepEqual(unknownSlot.audits, []);
+  assert.equal(unknownSlot.total, 0);
+  const reversed = {
+    ...observation,
+    audits: [...observation.audits].reverse(),
+  };
+  assert.deepEqual(
+    pageExtensionAudits(reversed, { limit: 2 }).audits.map((audit) => audit.seq),
+    [2, 3],
+  );
+  for (const [query, message] of [
+    [{ limit: 0 }, 'limit must be an integer between 1 and 200'],
+    [{ limit: 201 }, 'limit must be an integer between 1 and 200'],
+    [{ limit: 1.5 }, 'limit must be an integer between 1 and 200'],
+    [{ limit: 2, before: 0 }, 'before must be a positive integer'],
+    [{ limit: 2, before: 1.5 }, 'before must be a positive integer'],
+    [{ limit: 2, before: Number.NaN }, 'before must be a positive integer'],
+    [{ limit: 2, after: -1 }, 'after must be a non-negative integer'],
+    [{ limit: 2, after: 0.5 }, 'after must be a non-negative integer'],
+    [{ limit: 2, after: Number.NaN }, 'after must be a non-negative integer'],
+    [{ limit: 2, after: 2, before: 2 }, 'after must be less than before'],
+    [{ limit: 2, after: 3, before: 2 }, 'after must be less than before'],
+  ] as const) {
+    expectViewError(
+      () => pageExtensionAudits(observation, query as WorkbenchExtensionAuditPageQuery),
+      'E_VIEW_BAD_INPUT',
+      message,
+    );
+  }
+});
+
 test('extension slot detail narrows events, approvals, lease and last recorded rollout', () => {
   const observation = sampleObservation();
   assert.deepEqual(extensionSlotDetail(null, 'ai'), {
@@ -580,6 +724,7 @@ function captureRoutes(
   extensionObservation?: () => WorkbenchExtensionObservation | null,
   extensionControl?: WorkbenchExtensionApprovalControl,
   extensionLifecycleControl?: WorkbenchExtensionLifecycleControl,
+  extensionAuditPage?: WorkbenchExtensionAuditPageSource,
 ): {
   gateway: ReturnType<typeof createWorkbenchGateway>;
   routes: CapturedRoute[];
@@ -593,6 +738,7 @@ function captureRoutes(
     ...(extensionObservation === undefined ? {} : { extensionObservation }),
     ...(extensionControl === undefined ? {} : { extensionControl }),
     ...(extensionLifecycleControl === undefined ? {} : { extensionLifecycleControl }),
+    ...(extensionAuditPage === undefined ? {} : { extensionAuditPage }),
   });
   const routes: CapturedRoute[] = [];
   const host: WorkbenchGatewayHost = {
@@ -754,6 +900,195 @@ test('Workbench extension observation routes reject unknown query keys and out-o
     );
   } finally {
     captured.cleanup();
+  }
+});
+
+test('Workbench extension audit route pages observed audits and delegates to an injected page source', () => {
+  const captured = captureRoutes(() => sampleObservation());
+  try {
+    const audits = findRoute(captured.routes, 'GET', '/workbench/extensions/audits');
+    const latest = resultsOf(
+      audits.handler({}, context('/workbench/extensions/audits?limit=2')),
+    );
+    assert.equal(latest['available'], true);
+    assert.deepEqual(
+      (latest['audits'] as { seq: number }[]).map((audit) => audit.seq),
+      [2, 3],
+    );
+    assert.deepEqual(latest['page'], {
+      limit: 2,
+      total: 3,
+      before: null,
+      after: null,
+      hasOlder: true,
+      hasNewer: false,
+      olderCursor: 2,
+      newerCursor: null,
+    });
+    const older = resultsOf(
+      audits.handler({}, context('/workbench/extensions/audits?limit=1&before=3')),
+    );
+    assert.deepEqual(
+      (older['audits'] as { seq: number }[]).map((audit) => audit.seq),
+      [2],
+    );
+    assert.deepEqual(older['page'], {
+      limit: 1,
+      total: 3,
+      before: 3,
+      after: null,
+      hasOlder: true,
+      hasNewer: true,
+      olderCursor: 2,
+      newerCursor: 2,
+    });
+    const forward = resultsOf(
+      audits.handler(
+        {},
+        context('/workbench/extensions/audits?limit=1&after=1&slotId=ai&since=30&until=32'),
+      ),
+    );
+    assert.deepEqual(
+      (forward['audits'] as { seq: number }[]).map((audit) => audit.seq),
+      [3],
+    );
+    assert.deepEqual(forward['page'], {
+      limit: 1,
+      total: 2,
+      before: null,
+      after: 1,
+      hasOlder: true,
+      hasNewer: false,
+      olderCursor: 3,
+      newerCursor: null,
+    });
+    const unknownSlot = resultsOf(
+      audits.handler({}, context('/workbench/extensions/audits?slotId=unknown')),
+    );
+    assert.deepEqual(unknownSlot['audits'], []);
+    assert.deepEqual(unknownSlot['page'], {
+      limit: 50,
+      total: 0,
+      before: null,
+      after: null,
+      hasOlder: false,
+      hasNewer: false,
+      olderCursor: null,
+      newerCursor: null,
+    });
+    for (const [query, message] of [
+      ['before=0', 'before must be a positive integer'],
+      ['before=-1', 'before must be a positive integer'],
+      ['before=1.5', 'before must be a positive integer'],
+      ['before=abc', 'before must be a positive integer'],
+      ['before=9007199254740992', 'before must be a positive integer'],
+      ['after=-1', 'after must be a non-negative integer'],
+      ['after=abc', 'after must be a non-negative integer'],
+      ['after=1e2', 'after must be a non-negative integer'],
+      ['after=9007199254740992', 'after must be a non-negative integer'],
+      ['after=2&before=2', 'after must be less than before'],
+      ['after=3&before=2', 'after must be less than before'],
+    ] as const) {
+      expectViewError(
+        () => audits.handler({}, context(`/workbench/extensions/audits?${query}`)),
+        'E_VIEW_BAD_INPUT',
+        message,
+      );
+    }
+  } finally {
+    captured.cleanup();
+  }
+
+  const customAudit = {
+    seq: 9,
+    slotId: 'ai',
+    action: 'upgrade',
+    timestamp: 99,
+    ok: true,
+    errorCode: null,
+    events: [],
+  };
+  const customPage: WorkbenchExtensionAuditPage = {
+    audits: [customAudit],
+    limit: 1,
+    total: 7,
+    before: 5,
+    after: 1,
+    hasOlder: true,
+    hasNewer: true,
+    olderCursor: 9,
+    newerCursor: 9,
+  };
+  const queries: WorkbenchExtensionAuditPageQuery[] = [];
+  let pageReply: WorkbenchExtensionAuditPage | null = customPage;
+  const injected = captureRoutes(
+    () => sampleObservation(),
+    undefined,
+    undefined,
+    (query) => {
+      queries.push(query);
+      return pageReply;
+    },
+  );
+  try {
+    const audits = findRoute(injected.routes, 'GET', '/workbench/extensions/audits');
+    const served = resultsOf(
+      audits.handler(
+        {},
+        context('/workbench/extensions/audits?limit=1&slotId=ai&since=30&until=32&before=5&after=1'),
+      ),
+    );
+    assert.deepEqual(queries, [
+      { limit: 1, slotId: 'ai', window: { since: 30, until: 32 }, before: 5, after: 1 },
+    ]);
+    assert.deepEqual(served['audits'], [customAudit]);
+    assert.deepEqual(served['page'], {
+      limit: 1,
+      total: 7,
+      before: 5,
+      after: 1,
+      hasOlder: true,
+      hasNewer: true,
+      olderCursor: 9,
+      newerCursor: 9,
+    });
+    pageReply = null;
+    const fallback = resultsOf(
+      audits.handler({}, context('/workbench/extensions/audits?limit=2')),
+    );
+    assert.deepEqual(queries[1], { limit: 2 });
+    assert.deepEqual(
+      (fallback['audits'] as { seq: number }[]).map((audit) => audit.seq),
+      [2, 3],
+    );
+    assert.equal((fallback['page'] as Record<string, unknown>)['total'], 3);
+  } finally {
+    injected.cleanup();
+  }
+
+  const calls: WorkbenchExtensionAuditPageQuery[] = [];
+  const unconfigured = captureRoutes(undefined, undefined, undefined, (query) => {
+    calls.push(query);
+    return customPage;
+  });
+  try {
+    const audits = findRoute(unconfigured.routes, 'GET', '/workbench/extensions/audits');
+    const empty = resultsOf(audits.handler({}, context('/workbench/extensions/audits?limit=2')));
+    assert.equal(empty['available'], false);
+    assert.deepEqual(empty['audits'], []);
+    assert.deepEqual(empty['page'], {
+      limit: 2,
+      total: 0,
+      before: null,
+      after: null,
+      hasOlder: false,
+      hasNewer: false,
+      olderCursor: null,
+      newerCursor: null,
+    });
+    assert.deepEqual(calls, []);
+  } finally {
+    unconfigured.cleanup();
   }
 });
 

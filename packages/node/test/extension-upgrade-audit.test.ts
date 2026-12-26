@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseUserConfig } from '../src/config.ts';
-import { NovaError } from '../src/errors.ts';
+import { ConfigError, NovaError } from '../src/errors.ts';
 import {
   DEFAULT_EXTENSION_AUDIT_LIMIT,
   EXTENSION_UPGRADE_AUDIT_FILE,
@@ -16,6 +16,7 @@ import {
 import {
   EXTENSION_SLOT_IDS,
   ExtensionUpgradeSurface,
+  parseExtensionAuditCursor,
   parseExtensionAuditLimit,
   type ExtensionUpgradePorts,
 } from '../src/http/extension-upgrades.ts';
@@ -240,6 +241,19 @@ test('audit route requires ports, validates slot and limit, and reports empty hi
       '/control/extensions/monitor/audit?limit=-1',
       '/control/extensions/monitor/audit?limit=1e2',
       '/control/extensions/monitor/audit?limit=999999999999999999999',
+      '/control/extensions/monitor/audit?before=0',
+      '/control/extensions/monitor/audit?before=-1',
+      '/control/extensions/monitor/audit?before=1.5',
+      '/control/extensions/monitor/audit?before=abc',
+      '/control/extensions/monitor/audit?before=1e2',
+      '/control/extensions/monitor/audit?before=9007199254740992',
+      '/control/extensions/monitor/audit?after=-1',
+      '/control/extensions/monitor/audit?after=1.5',
+      '/control/extensions/monitor/audit?after=abc',
+      '/control/extensions/monitor/audit?after=1e2',
+      '/control/extensions/monitor/audit?after=9007199254740992',
+      '/control/extensions/monitor/audit?after=5&before=5',
+      '/control/extensions/monitor/audit?after=6&before=5',
     ]) {
       assertProblem(await call(withPorts.base, 'GET', path), 400, 'E_VALIDATION_FAILED');
     }
@@ -251,6 +265,24 @@ test('audit route requires ports, validates slot and limit, and reports empty hi
     );
     validation(() => parseExtensionAuditLimit(new URL('http://x/audit?limit=0')), /\[1, 1000\]/);
     validation(() => parseExtensionAuditLimit(new URL('http://x/audit?limit=x')), /\[1, 1000\]/);
+    assert.equal(parseExtensionAuditCursor(new URL('http://x/audit'), 'before'), undefined);
+    assert.equal(parseExtensionAuditCursor(new URL('http://x/audit?before=1'), 'before'), 1);
+    assert.equal(
+      parseExtensionAuditCursor(new URL('http://x/audit?after=0'), 'after'),
+      0,
+    );
+    assert.equal(
+      parseExtensionAuditCursor(new URL('http://x/audit?before=9007199254740991'), 'before'),
+      9007199254740991,
+    );
+    validation(
+      () => parseExtensionAuditCursor(new URL('http://x/audit?before=0'), 'before'),
+      /before must be a positive integer/,
+    );
+    validation(
+      () => parseExtensionAuditCursor(new URL('http://x/audit?after=-1'), 'after'),
+      /after must be a non-negative integer/,
+    );
   } finally {
     await withPorts.close();
   }
@@ -377,6 +409,114 @@ test('successful upgrade, rollback and retire operations append ordered audit en
     assert.deepEqual(
       limited.entries.map((entry) => entry.seq),
       [4, 5],
+    );
+    const limitedPage = (
+      (await call(ts.base, 'GET', '/control/extensions/monitor/audit?limit=2')).json?.['results'] as Record<string, unknown>
+    )['page'] as Record<string, unknown>;
+    assert.deepEqual(limitedPage, {
+      limit: 2,
+      total: 5,
+      before: null,
+      after: null,
+      hasOlder: true,
+      hasNewer: false,
+      olderCursor: 4,
+      newerCursor: null,
+    });
+    const older = await call(ts.base, 'GET', '/control/extensions/monitor/audit?limit=2&before=4');
+    assert.deepEqual(
+      auditOf(older).entries.map((entry) => entry.seq),
+      [2, 3],
+    );
+    assert.deepEqual(
+      ((older.json?.['results'] as Record<string, unknown>)['page'] as Record<string, unknown>),
+      {
+        limit: 2,
+        total: 5,
+        before: 4,
+        after: null,
+        hasOlder: true,
+        hasNewer: true,
+        olderCursor: 2,
+        newerCursor: 3,
+      },
+    );
+    const oldest = await call(ts.base, 'GET', '/control/extensions/monitor/audit?limit=2&before=2');
+    assert.deepEqual(
+      auditOf(oldest).entries.map((entry) => entry.seq),
+      [1],
+    );
+    assert.deepEqual(
+      ((oldest.json?.['results'] as Record<string, unknown>)['page'] as Record<string, unknown>),
+      {
+        limit: 2,
+        total: 5,
+        before: 2,
+        after: null,
+        hasOlder: false,
+        hasNewer: true,
+        olderCursor: null,
+        newerCursor: 1,
+      },
+    );
+    const newer = await call(ts.base, 'GET', '/control/extensions/monitor/audit?limit=2&after=2');
+    assert.deepEqual(
+      auditOf(newer).entries.map((entry) => entry.seq),
+      [3, 4],
+    );
+    assert.deepEqual(
+      ((newer.json?.['results'] as Record<string, unknown>)['page'] as Record<string, unknown>),
+      {
+        limit: 2,
+        total: 5,
+        before: null,
+        after: 2,
+        hasOlder: true,
+        hasNewer: true,
+        olderCursor: 3,
+        newerCursor: 4,
+      },
+    );
+    const bounded = await call(
+      ts.base,
+      'GET',
+      '/control/extensions/monitor/audit?limit=1&after=1&before=5',
+    );
+    assert.deepEqual(
+      auditOf(bounded).entries.map((entry) => entry.seq),
+      [2],
+    );
+    assert.deepEqual(
+      ((bounded.json?.['results'] as Record<string, unknown>)['page'] as Record<string, unknown>),
+      {
+        limit: 1,
+        total: 5,
+        before: 5,
+        after: 1,
+        hasOlder: true,
+        hasNewer: true,
+        olderCursor: 2,
+        newerCursor: 2,
+      },
+    );
+    const emptyBefore = await call(
+      ts.base,
+      'GET',
+      '/control/extensions/monitor/audit?before=1',
+    );
+    assert.deepEqual(auditOf(emptyBefore).entries, []);
+    assert.deepEqual(
+      ((emptyBefore.json?.['results'] as Record<string, unknown>)['page'] as Record<string, unknown>),
+      {
+        limit: DEFAULT_EXTENSION_AUDIT_LIMIT,
+        total: 5,
+        before: 1,
+        after: null,
+        hasOlder: false,
+        hasNewer: false,
+        olderCursor: null,
+        newerCursor: null,
+      },
     );
     const aiAudit = auditOf(await call(ts.base, 'GET', '/control/extensions/ai/audit'));
     assert.equal(aiAudit.total, 2);
@@ -508,6 +648,37 @@ test('direct surface operations audit error shapes without a context or a thrown
       reason: 'no-retiring-version',
     });
     assert.deepEqual(noAudit.audit('monitor'), { slotId: 'monitor', total: 0, entries: [] });
+    assert.deepEqual(noAudit.auditPage('monitor'), {
+      slotId: 'monitor',
+      total: 0,
+      limit: DEFAULT_EXTENSION_AUDIT_LIMIT,
+      before: null,
+      after: null,
+      entries: [],
+      hasOlder: false,
+      hasNewer: false,
+      olderCursor: null,
+      newerCursor: null,
+    });
+    assert.deepEqual(noAudit.auditPage(null, { limit: 5, before: 7, after: 2 }), {
+      slotId: null,
+      total: 0,
+      limit: 5,
+      before: 7,
+      after: 2,
+      entries: [],
+      hasOlder: false,
+      hasNewer: false,
+      olderCursor: null,
+      newerCursor: null,
+    });
+    assert.throws(
+      () => noAudit.auditPage('unknown'),
+      (error: unknown) =>
+        error instanceof NovaError &&
+        error.code === 'E_NOT_FOUND' &&
+        error.context?.['slotId'] === 'unknown',
+    );
 
     const audited = new ExtensionUpgradeSurface(basePorts, { auditFile: file });
     const plainErrorPorts: ExtensionUpgradePorts = {
@@ -523,6 +694,12 @@ test('direct surface operations audit error shapes without a context or a thrown
       (error: unknown) => error instanceof Error && error.message === 'host configuration failed',
     );
     assert.equal((await audited.audit('ai')).total, 1);
+    assert.deepEqual(
+      audited.auditPage('ai', { limit: 1 }).entries.map((entry) => entry.seq),
+      [1],
+    );
+    assert.equal(audited.auditPage('ai', { limit: 1 }).hasOlder, false);
+    assert.equal(audited.auditPage(null, { limit: 1 }).total, 1);
     const plainFailure = (await audited.audit('ai')).entries[0]!;
     assert.equal(plainFailure.ok, false);
     assert.equal(plainFailure.error?.code, 'E_INTERNAL');
@@ -698,6 +875,105 @@ test('malformed lines are ignored and audit writes stay best effort', async () =
     } finally {
       await ts.close();
       rmSync(blockedDir, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('audit log cursor pages walk slots, bounds, time windows and validate queries', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extaudit-page-'));
+  try {
+    const file = join(dir, 'audit.jsonl');
+    const log = new ExtensionUpgradeAuditLog({ file });
+    assert.deepEqual(log.page(null), {
+      slotId: null,
+      total: 0,
+      limit: DEFAULT_EXTENSION_AUDIT_LIMIT,
+      before: null,
+      after: null,
+      entries: [],
+      hasOlder: false,
+      hasNewer: false,
+      olderCursor: null,
+      newerCursor: null,
+    });
+    const slots = ['monitor', 'ai', 'monitor', 'monitor', 'ai', 'monitor', 'monitor'];
+    for (const [index, slotId] of slots.entries()) {
+      const stored = log.append({
+        action: index % 2 === 0 ? 'upgrade' : 'rollback',
+        slotId,
+        timestamp: (index + 1) * 10,
+        ok: true,
+        outcome: { step: index + 1 },
+        events: [],
+      });
+      assert.equal(stored?.seq, index + 1);
+    }
+    const first = log.page('monitor', { limit: 2 });
+    assert.equal(first.total, 5);
+    assert.deepEqual(first.entries.map((entry) => entry.seq), [6, 7]);
+    assert.equal(first.hasOlder, true);
+    assert.equal(first.hasNewer, false);
+    assert.equal(first.olderCursor, 6);
+    assert.equal(first.newerCursor, null);
+    const middle = log.page('monitor', { limit: 2, before: 6 });
+    assert.deepEqual(middle.entries.map((entry) => entry.seq), [3, 4]);
+    assert.equal(middle.hasOlder, true);
+    assert.equal(middle.hasNewer, true);
+    assert.equal(middle.olderCursor, 3);
+    assert.equal(middle.newerCursor, 4);
+    const oldest = log.page('monitor', { limit: 2, before: 3 });
+    assert.deepEqual(oldest.entries.map((entry) => entry.seq), [1]);
+    assert.equal(oldest.hasOlder, false);
+    assert.equal(oldest.hasNewer, true);
+    assert.equal(oldest.olderCursor, null);
+    assert.equal(oldest.newerCursor, 1);
+    const forward = log.page('monitor', { limit: 2, after: 1 });
+    assert.deepEqual(forward.entries.map((entry) => entry.seq), [3, 4]);
+    assert.equal(forward.hasOlder, true);
+    assert.equal(forward.hasNewer, true);
+    assert.equal(forward.olderCursor, 3);
+    assert.equal(forward.newerCursor, 4);
+    const all = log.page(null, { limit: 3 });
+    assert.equal(all.total, 7);
+    assert.deepEqual(all.entries.map((entry) => entry.seq), [5, 6, 7]);
+    assert.equal(all.slotId, null);
+    const unknown = log.page('aws', { limit: 3 });
+    assert.deepEqual(unknown.entries, []);
+    assert.equal(unknown.total, 0);
+    assert.equal(unknown.hasOlder, false);
+    const windowed = log.page('monitor', { limit: 10, since: 20, until: 50 });
+    assert.deepEqual(windowed.entries.map((entry) => entry.seq), [3, 4]);
+    assert.equal(windowed.total, 2);
+    assert.equal(windowed.before, null);
+    assert.equal(windowed.after, null);
+    const forwardWindow = log.page(null, { limit: 1, after: 1, before: 5, since: 0, until: 50 });
+    assert.deepEqual(forwardWindow.entries.map((entry) => entry.seq), [2]);
+    assert.equal(forwardWindow.hasOlder, true);
+    assert.equal(forwardWindow.hasNewer, true);
+    assert.equal(forwardWindow.olderCursor, 2);
+    assert.equal(forwardWindow.newerCursor, 2);
+    assert.equal(forwardWindow.before, 5);
+    assert.equal(forwardWindow.after, 1);
+    for (const query of [
+      { limit: 0 },
+      { limit: MAX_EXTENSION_AUDIT_LIMIT + 1 },
+      { limit: 1.5 },
+      { before: 0 },
+      { before: 1.5 },
+      { after: -1 },
+      { after: 0.5 },
+      { before: 5, after: 5 },
+      { before: 4, after: 5 },
+      { since: -1 },
+      { until: 1.5 },
+      { since: 10, until: 5 },
+    ]) {
+      assert.throws(
+        () => log.page('monitor', query),
+        (error: unknown) => error instanceof ConfigError,
+      );
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

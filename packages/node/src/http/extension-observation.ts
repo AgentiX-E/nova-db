@@ -15,6 +15,8 @@ import { readFileSync } from 'node:fs';
 import type {
   WorkbenchExtensionApprovalObservation,
   WorkbenchExtensionAuditObservation,
+  WorkbenchExtensionAuditPage,
+  WorkbenchExtensionAuditPageQuery,
   WorkbenchExtensionEventObservation,
   WorkbenchExtensionLeaseObservation,
   WorkbenchExtensionObservation,
@@ -276,6 +278,56 @@ function projectAudit(entry: ExtensionUpgradeAuditEntry): WorkbenchExtensionAudi
       timestamp: event.timestamp,
       version: event.version ?? null,
     })),
+  };
+}
+
+/**
+ * Read one page of durable upgrade audit history for the Workbench audit
+ * route. Unknown slots answer an empty page like the observation view; when no
+ * upgrade surface exists it answers `null` so the route falls back to the
+ * (also empty) observation projection.
+ */
+export function observeExtensionAuditPage(
+  inputs: ExtensionObservationInputs,
+  query: WorkbenchExtensionAuditPageQuery,
+): WorkbenchExtensionAuditPage | null {
+  const { upgrades } = inputs;
+  if (upgrades === null) return null;
+  const emptyPage = (): WorkbenchExtensionAuditPage => ({
+    audits: [],
+    limit: query.limit,
+    total: 0,
+    before: query.before ?? null,
+    after: query.after ?? null,
+    hasOlder: false,
+    hasNewer: false,
+    olderCursor: null,
+    newerCursor: null,
+  });
+  if (query.slotId !== undefined && !EXTENSION_SLOT_IDS.includes(query.slotId)) return emptyPage();
+  const windowQuery =
+    query.window === undefined
+      ? {}
+      : {
+          ...(query.window.since === null ? {} : { since: query.window.since }),
+          ...(query.window.until === null ? {} : { until: query.window.until }),
+        };
+  const page = upgrades.auditPage(query.slotId ?? null, {
+    limit: query.limit,
+    ...(query.before === undefined ? {} : { before: query.before }),
+    ...(query.after === undefined ? {} : { after: query.after }),
+    ...windowQuery,
+  });
+  return {
+    audits: page.entries.map(projectAudit),
+    limit: page.limit,
+    total: page.total,
+    before: page.before,
+    after: page.after,
+    hasOlder: page.hasOlder,
+    hasNewer: page.hasNewer,
+    olderCursor: page.olderCursor,
+    newerCursor: page.newerCursor,
   };
 }
 

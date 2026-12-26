@@ -23,6 +23,9 @@ const extensionsActivityZoomOutEl = document.querySelector('#extensions-activity
 const extensionsActivityZoomResetEl = document.querySelector('#extensions-activity-zoom-reset');
 const extensionsAuditSlotEl = document.querySelector('#extensions-audit-slot');
 const extensionsAuditsBodyEl = document.querySelector('#extensions-audits-body');
+const extensionsAuditsNewerEl = document.querySelector('#extensions-audits-newer');
+const extensionsAuditsOlderEl = document.querySelector('#extensions-audits-older');
+const extensionsAuditsPageEl = document.querySelector('#extensions-audits-page');
 const extensionsReleaseEl = document.querySelector('#extensions-release');
 const extensionsReleaseEventsEl = document.querySelector('#extensions-release-events');
 const extensionsReleaseManifestEl = document.querySelector('#extensions-release-manifest');
@@ -766,7 +769,10 @@ function renderExtensionTable(bodyEl, rows, emptyText, columns) {
   );
 }
 
-let extensionsLatest = null;
+const EXTENSION_AUDIT_PAGE_SIZE = 5;
+let extensionAuditsPage = null;
+let extensionAuditRequest = 0;
+let lastOverviewAuditSeq = null;
 const ACTIVITY_MAX_ZOOM = 8;
 let activityZoom = 1;
 let activityResults = null;
@@ -962,11 +968,26 @@ function renderExtensionTimeline(results) {
   extensionsActivityEl.replaceChildren(svg);
 }
 
-function renderExtensionAudits(results) {
-  const filter = extensionsAuditSlotEl.value;
-  const audits = (results.audits ?? []).filter(
-    (audit) => filter.length === 0 || audit.slotId === filter,
-  );
+function fetchExtensionAuditPage(slotId, before, after) {
+  const tenant = tenantEl.value.trim() || 'default';
+  const params = new URLSearchParams();
+  params.set('limit', String(EXTENSION_AUDIT_PAGE_SIZE));
+  if (slotId.length > 0) params.set('slotId', slotId);
+  if (before !== null) params.set('before', String(before));
+  if (after !== null) params.set('after', String(after));
+  return fetch(`/workbench/extensions/audits?${params.toString()}`, {
+    headers: { 'x-nova-tenant': tenant },
+  }).then(async (response) => {
+    const body = await response.json();
+    if (!response.ok) throw new Error(`${body.code}: ${body.detail ?? body.title}`);
+    return body.results;
+  });
+}
+
+function renderExtensionAudits() {
+  const state = extensionAuditsPage;
+  if (state === null) return;
+  const { audits, page } = state;
   renderExtensionTable(
     extensionsAuditsBodyEl,
     audits.map((audit) => [
@@ -984,6 +1005,34 @@ function renderExtensionAudits(results) {
     'No upgrade audit entries.',
     6,
   );
+  extensionsAuditsOlderEl.disabled = !page.hasOlder || page.olderCursor === null;
+  extensionsAuditsNewerEl.disabled = !page.hasNewer || page.newerCursor === null;
+  if (audits.length === 0) {
+    extensionsAuditsPageEl.textContent =
+      page.total === 0 ? 'No upgrade audit entries.' : 'No audit entries on this page.';
+    return;
+  }
+  const first = audits[0].seq;
+  const last = audits[audits.length - 1].seq;
+  extensionsAuditsPageEl.textContent = `Showing ${audits.length} of ${page.total} audits (seq ${first}-${last}).`;
+}
+
+async function showExtensionAuditPage(slotId, before = null, after = null) {
+  const request = ++extensionAuditRequest;
+  try {
+    const results = await fetchExtensionAuditPage(slotId, before, after);
+    if (request !== extensionAuditRequest) return;
+    extensionAuditsPage = {
+      audits: results.audits ?? [],
+      page: results.page,
+      slotId,
+    };
+    renderExtensionAudits();
+  } catch (error) {
+    if (request !== extensionAuditRequest) return;
+    extensionsErrorEl.hidden = false;
+    extensionsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
 }
 
 function renderReleaseManifestBody(release) {
@@ -1056,7 +1105,6 @@ function renderReleaseWatcher(release) {
 }
 
 function renderExtensions(results) {
-  extensionsLatest = results;
   const summary = results.summary;
   extensionsSummaryEl.textContent = `Slots ${summary.slots.total} (busy ${summary.slots.busy}) | pending approvals ${summary.pendingApprovals} of ${summary.approvals} (expired ${summary.expiredApprovals}) | rollouts ${summary.rollouts} (ready ${summary.readyRollouts}) | events ${summary.events} | leases ${summary.leases} | audits ${summary.audits} (failed ${summary.failedAudits})`;
   renderExtensionTable(
@@ -1098,8 +1146,15 @@ function renderExtensions(results) {
   );
   renderRolloutProgress(results.rollouts ?? []);
   renderExtensionTimeline(results);
-  renderExtensionAudits(results);
+  renderExtensionAudits();
   renderReleaseWatcher(results.releases);
+  const overviewAudits = results.audits ?? [];
+  const newestAuditSeq = overviewAudits.length === 0 ? null : overviewAudits[overviewAudits.length - 1].seq;
+  const auditChanged = newestAuditSeq !== lastOverviewAuditSeq;
+  lastOverviewAuditSeq = newestAuditSeq;
+  if (auditChanged && extensionAuditsPage !== null && !extensionAuditsPage.page.hasNewer) {
+    void showExtensionAuditPage(extensionAuditsPage.slotId, null, null);
+  }
   const events = results.events ?? [];
   if (events.length === 0) {
     const item = document.createElement('li');
@@ -1342,10 +1397,23 @@ async function loadExtensions() {
   extensionsStatusEl.textContent = 'Loading extensions...';
   try {
     const tenant = tenantEl.value.trim() || 'default';
-    const response = await fetch('/workbench/extensions', { headers: { 'x-nova-tenant': tenant } });
+    const slotId = extensionsAuditSlotEl.value;
+    const [response, auditResults] = await Promise.all([
+      fetch('/workbench/extensions', { headers: { 'x-nova-tenant': tenant } }),
+      fetchExtensionAuditPage(slotId, null, null),
+    ]);
     const body = await response.json();
     if (!response.ok) throw new Error(`${body.code}: ${body.detail ?? body.title}`);
     const results = body.results;
+    ++extensionAuditRequest;
+    extensionAuditsPage = {
+      audits: auditResults.audits ?? [],
+      page: auditResults.page,
+      slotId,
+    };
+    const overviewAudits = results.audits ?? [];
+    lastOverviewAuditSeq =
+      overviewAudits.length === 0 ? null : overviewAudits[overviewAudits.length - 1].seq;
     renderExtensions(results);
     extensionsStatusEl.dataset.state = 'ready';
     extensionsStatusEl.textContent = results.available
@@ -1381,7 +1449,17 @@ extensionsActivityZoomResetEl.addEventListener('click', () => {
   changeActivityZoom(1);
 });
 extensionsAuditSlotEl.addEventListener('change', () => {
-  if (extensionsLatest !== null) renderExtensionAudits(extensionsLatest);
+  void showExtensionAuditPage(extensionsAuditSlotEl.value, null, null);
+});
+extensionsAuditsOlderEl.addEventListener('click', () => {
+  const state = extensionAuditsPage;
+  if (state === null || state.page.olderCursor === null) return;
+  void showExtensionAuditPage(state.slotId, state.page.olderCursor, null);
+});
+extensionsAuditsNewerEl.addEventListener('click', () => {
+  const state = extensionAuditsPage;
+  if (state === null || state.page.newerCursor === null) return;
+  void showExtensionAuditPage(state.slotId, null, state.page.newerCursor);
 });
 extensionsApprovalsEl.addEventListener('click', (event) => {
   const target = event.target;

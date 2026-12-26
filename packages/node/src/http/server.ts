@@ -131,12 +131,13 @@ import {
   type ExtensionLifecycleSettings,
   type ExtensionLifecycleSnapshot,
 } from './extension-lifecycle.ts';
-import { observeExtensionLifecycle } from './extension-observation.ts';
+import { observeExtensionAuditPage, observeExtensionLifecycle } from './extension-observation.ts';
 import {
   EXTENSION_AUDIT_QUERY_KEYS,
   EXTENSION_UPGRADE_AUDIT_FILE,
   EXTENSION_UPGRADE_LEASE_FILE,
   ExtensionUpgradeSurface,
+  parseExtensionAuditCursor,
   parseExtensionAuditLimit,
   parseExtensionReleaseOptions,
   parseExtensionReleaseRefreshBody,
@@ -859,6 +860,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           dataDir: config.dataDir,
           extensionObservation: () =>
             observeExtensionLifecycle({ lifecycle: extensionLifecycle, upgrades: extensionUpgrades }),
+          extensionAuditPage: (query) =>
+            observeExtensionAuditPage(
+              { lifecycle: extensionLifecycle, upgrades: extensionUpgrades },
+              query,
+            ),
           ...(extensionLifecycle === null
             ? {}
             : {
@@ -2627,8 +2633,35 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     checkQueryKeys(ctx.url, EXTENSION_AUDIT_QUERY_KEYS);
     const slotId = params.slotId!;
     const surface = extensionUpgradeOrThrow();
-    const audit = surface.audit(slotId, parseExtensionAuditLimit(ctx.url));
-    return { status: 200, results: { audit }, applied: engine.lsn };
+    const limit = parseExtensionAuditLimit(ctx.url);
+    const before = parseExtensionAuditCursor(ctx.url, 'before');
+    const after = parseExtensionAuditCursor(ctx.url, 'after');
+    if (before !== undefined && after !== undefined && after >= before) {
+      throw new NovaError('E_VALIDATION_FAILED', 'after must be less than before');
+    }
+    const page = surface.auditPage(slotId, {
+      limit,
+      ...(before === undefined ? {} : { before }),
+      ...(after === undefined ? {} : { after }),
+    });
+    const audit = { slotId: page.slotId!, total: page.total, entries: page.entries };
+    return {
+      status: 200,
+      results: {
+        audit,
+        page: {
+          limit: page.limit,
+          total: page.total,
+          before: page.before,
+          after: page.after,
+          hasOlder: page.hasOlder,
+          hasNewer: page.hasNewer,
+          olderCursor: page.olderCursor,
+          newerCursor: page.newerCursor,
+        },
+      },
+      applied: engine.lsn,
+    };
   });
 
   router.add('GET', '/control/extensions/:slotId/lease', (params, ctx) => {

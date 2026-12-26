@@ -260,6 +260,16 @@ test('workbench extension observation reports unavailable without an extension s
     const audits = resultsOf(await call(ts.base, 'GET', '/workbench/extensions/audits?slotId=ai'));
     assert.equal(audits['available'], false);
     assert.deepEqual(audits['audits'], []);
+    assert.deepEqual(audits['page'], {
+      limit: 50,
+      total: 0,
+      before: null,
+      after: null,
+      hasOlder: false,
+      hasNewer: false,
+      olderCursor: null,
+      newerCursor: null,
+    });
 
     assertProblem(
       await call(ts.base, 'GET', '/workbench/extensions/slots/ai'),
@@ -421,6 +431,118 @@ test('workbench extension observation follows real lifecycle actions, upgrade le
     );
     assert.equal(otherAudits['available'], true);
     assert.deepEqual(otherAudits['audits'], []);
+
+    for (let step = 0; step < 3; step += 1) {
+      const rollback = await call(ts.base, 'POST', '/control/extensions/ai/rollback');
+      assert.equal(rollback.status, 200, rollback.text);
+    }
+    const latestPage = resultsOf(
+      await call(ts.base, 'GET', '/workbench/extensions/audits?limit=2&slotId=ai'),
+    );
+    assert.deepEqual(
+      recordsOf(latestPage['audits']).map((audit) => audit['seq']),
+      [3, 4],
+    );
+    assert.deepEqual(latestPage['page'], {
+      limit: 2,
+      total: 4,
+      before: null,
+      after: null,
+      hasOlder: true,
+      hasNewer: false,
+      olderCursor: 3,
+      newerCursor: null,
+    });
+    const olderPage = resultsOf(
+      await call(ts.base, 'GET', '/workbench/extensions/audits?limit=2&slotId=ai&before=3'),
+    );
+    assert.deepEqual(
+      recordsOf(olderPage['audits']).map((audit) => audit['seq']),
+      [1, 2],
+    );
+    assert.deepEqual(olderPage['page'], {
+      limit: 2,
+      total: 4,
+      before: 3,
+      after: null,
+      hasOlder: false,
+      hasNewer: true,
+      olderCursor: null,
+      newerCursor: 2,
+    });
+    const newerPage = resultsOf(
+      await call(ts.base, 'GET', '/workbench/extensions/audits?limit=1&slotId=ai&after=2'),
+    );
+    assert.deepEqual(
+      recordsOf(newerPage['audits']).map((audit) => audit['seq']),
+      [3],
+    );
+    assert.deepEqual(newerPage['page'], {
+      limit: 1,
+      total: 4,
+      before: null,
+      after: 2,
+      hasOlder: true,
+      hasNewer: true,
+      olderCursor: 3,
+      newerCursor: 3,
+    });
+    const boundedPage = resultsOf(
+      await call(
+        ts.base,
+        'GET',
+        '/workbench/extensions/audits?limit=2&slotId=ai&after=1&before=4',
+      ),
+    );
+    assert.deepEqual(
+      recordsOf(boundedPage['audits']).map((audit) => audit['seq']),
+      [2, 3],
+    );
+    assert.deepEqual(boundedPage['page'], {
+      limit: 2,
+      total: 4,
+      before: 4,
+      after: 1,
+      hasOlder: true,
+      hasNewer: true,
+      olderCursor: 2,
+      newerCursor: 3,
+    });
+    const emptyPage = resultsOf(
+      await call(ts.base, 'GET', '/workbench/extensions/audits?slotId=ai&before=1'),
+    );
+    assert.deepEqual(emptyPage['audits'], []);
+    assert.deepEqual(emptyPage['page'], {
+      limit: 50,
+      total: 4,
+      before: 1,
+      after: null,
+      hasOlder: false,
+      hasNewer: false,
+      olderCursor: null,
+      newerCursor: null,
+    });
+    const unknownSlot = resultsOf(
+      await call(ts.base, 'GET', '/workbench/extensions/audits?slotId=unknown&limit=1'),
+    );
+    assert.equal(unknownSlot['available'], true);
+    assert.deepEqual(unknownSlot['audits'], []);
+    assert.equal((unknownSlot['page'] as Record<string, unknown>)['total'], 0);
+    assertProblem(
+      await call(ts.base, 'GET', '/workbench/extensions/audits?before=0'),
+      422,
+      'E_VIEW_BAD_INPUT',
+    );
+    assertProblem(
+      await call(ts.base, 'GET', '/workbench/extensions/audits?after=-1'),
+      422,
+      'E_VIEW_BAD_INPUT',
+    );
+    assertProblem(
+      await call(ts.base, 'GET', '/workbench/extensions/audits?after=2&before=2'),
+      422,
+      'E_VIEW_BAD_INPUT',
+    );
     assertProblem(
       await call(ts.base, 'GET', '/workbench/extensions/audits?limit=0'),
       422,

@@ -99,6 +99,81 @@ export interface ExtensionUpgradeAuditPage {
   readonly entries: readonly ExtensionUpgradeAuditEntry[];
 }
 
+/**
+ * Exclusive sequence cursors and page size for one audit page read. `before`
+ * requires a positive sequence number, `after` a non-negative one; both may
+ * be combined as a bounded range. The optional `since`/`until` bounds filter
+ * entries by their timestamp, both inclusive.
+ */
+export interface ExtensionUpgradeAuditCursorQuery {
+  readonly limit?: number;
+  readonly before?: number;
+  readonly after?: number;
+  readonly since?: number;
+  readonly until?: number;
+}
+
+/** Normalized audit cursor query with defaults resolved and bounds applied. */
+export interface ResolvedExtensionUpgradeAuditCursorQuery {
+  readonly limit: number;
+  readonly before: number | null;
+  readonly after: number | null;
+  readonly since: number | null;
+  readonly until: number | null;
+}
+
+/** One bidirectional cursor page of audit entries for one slot or every slot. */
+export interface ExtensionUpgradeAuditCursorPage {
+  readonly slotId: string | null;
+  readonly total: number;
+  readonly limit: number;
+  readonly before: number | null;
+  readonly after: number | null;
+  readonly entries: readonly ExtensionUpgradeAuditEntry[];
+  readonly hasOlder: boolean;
+  readonly hasNewer: boolean;
+  readonly olderCursor: number | null;
+  readonly newerCursor: number | null;
+}
+
+/**
+ * Normalize and validate one audit cursor query. Invalid limits, negative or
+ * non-integer cursors and inverted ranges are caller configuration errors.
+ */
+export function resolveExtensionUpgradeAuditCursorQuery(
+  query: ExtensionUpgradeAuditCursorQuery = {},
+): ResolvedExtensionUpgradeAuditCursorQuery {
+  const limit = expectBoundedInteger(
+    query.limit ?? DEFAULT_EXTENSION_AUDIT_LIMIT,
+    'extensionUpgradeAudit.limit',
+    1,
+    MAX_EXTENSION_AUDIT_LIMIT,
+  );
+  const before =
+    query.before === undefined
+      ? null
+      : expectBoundedInteger(query.before, 'extensionUpgradeAudit.before', 1, Number.MAX_SAFE_INTEGER);
+  const after =
+    query.after === undefined
+      ? null
+      : expectBoundedInteger(query.after, 'extensionUpgradeAudit.after', 0, Number.MAX_SAFE_INTEGER);
+  const since =
+    query.since === undefined
+      ? null
+      : expectBoundedInteger(query.since, 'extensionUpgradeAudit.since', 0, Number.MAX_SAFE_INTEGER);
+  const until =
+    query.until === undefined
+      ? null
+      : expectBoundedInteger(query.until, 'extensionUpgradeAudit.until', 0, Number.MAX_SAFE_INTEGER);
+  if (before !== null && after !== null && after >= before) {
+    throw new ConfigError('extensionUpgradeAudit', 'after must be less than before');
+  }
+  if (since !== null && until !== null && since > until) {
+    throw new ConfigError('extensionUpgradeAudit', 'since must not be after until');
+  }
+  return { limit, before, after, since, until };
+}
+
 export interface ExtensionUpgradeAuditLogOptions {
   readonly file: string;
   /** Rotate the active file before an append would push it past this size. */
@@ -291,5 +366,54 @@ export class ExtensionUpgradeAuditLog {
     const total = entries.length;
     const start = Math.max(0, total - limit);
     return { slotId, total, entries: entries.slice(start) };
+  }
+
+  /**
+   * Read one cursor page of durable audit entries. Without `after`, pages walk
+   * backward from the newest entry toward older ones using `before`; with
+   * `after`, pages walk forward oldest first up to `before` when supplied.
+   * `slotId: null` spans every slot. The optional inclusive time window filters
+   * entries before counting `total` and resolving the page.
+   */
+  page(
+    slotId: string | null,
+    query: ExtensionUpgradeAuditCursorQuery = {},
+  ): ExtensionUpgradeAuditCursorPage {
+    const { limit, before, after, since, until } = resolveExtensionUpgradeAuditCursorQuery(query);
+    const matched = this.#readAll().filter(
+      (entry) =>
+        (slotId === null || entry.slotId === slotId) &&
+        (since === null || entry.timestamp >= since) &&
+        (until === null || entry.timestamp <= until),
+    );
+    const bounded =
+      after === null
+        ? before === null
+          ? matched
+          : matched.filter((entry) => entry.seq < before)
+        : matched.filter(
+            (entry) => entry.seq > after && (before === null || entry.seq < before),
+          );
+    const entries =
+      after === null
+        ? bounded.slice(Math.max(0, bounded.length - limit))
+        : bounded.slice(0, limit);
+    const hasOlder =
+      entries.length > 0 && matched.some((entry) => entry.seq < entries[0]!.seq);
+    const hasNewer =
+      entries.length > 0 &&
+      matched.some((entry) => entry.seq > entries[entries.length - 1]!.seq);
+    return {
+      slotId,
+      total: matched.length,
+      limit,
+      before,
+      after,
+      entries,
+      hasOlder,
+      hasNewer,
+      olderCursor: hasOlder ? entries[0]!.seq : null,
+      newerCursor: hasNewer ? entries[entries.length - 1]!.seq : null,
+    };
   }
 }

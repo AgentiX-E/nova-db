@@ -11,10 +11,12 @@ import {
   EXTENSION_OBSERVATION_AUDIT_LIMIT,
   EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT,
   EXTENSION_OBSERVATION_MANIFEST_PARSE_LIMIT,
+  observeExtensionAuditPage,
   observeExtensionLifecycle,
   readExtensionReleaseManifest,
 } from '../src/http/extension-observation.ts';
 import { EXTENSION_SLOT_IDS, type ExtensionUpgradeSurface } from '../src/http/extension-upgrades.ts';
+import type { ExtensionUpgradeAuditCursorQuery } from '../src/http/upgrade-audit.ts';
 
 function fakeLifecycle(seenLimits: number[] = []): ExtensionLifecycleSurface {
   return {
@@ -148,7 +150,41 @@ function fakeUpgrades(
   releaseState: 'active' | 'absent',
   seenAuditLimits: number[] = [],
   manifestPath = '/etc/nova/releases.json',
+  seenAuditPages: { slotId: string | null; query: ExtensionUpgradeAuditCursorQuery }[] = [],
 ): ExtensionUpgradeSurface {
+  const auditEntries = [
+    {
+      seq: 1,
+      action: 'upgrade' as const,
+      slotId: 'ai',
+      timestamp: 1000,
+      ok: true,
+      outcome: { activeVersion: '2.0.0' },
+      events: [
+        { type: 'upgrade_started', timestamp: 990, slotId: 'ai', version: '2.0.0', details: {} },
+        { type: 'version_loaded', timestamp: 995, slotId: 'ai', details: {} },
+      ],
+    },
+    {
+      seq: 2,
+      action: 'retire' as const,
+      slotId: 'ai',
+      timestamp: 1000,
+      ok: true,
+      outcome: {},
+      events: [],
+    },
+    {
+      seq: 4,
+      action: 'rollback' as const,
+      slotId: 'monitor',
+      timestamp: 1000,
+      ok: false,
+      outcome: {},
+      error: { code: 'E_EXTENSION_UPGRADE_FAILED', message: 'rollback refused' },
+      events: [],
+    },
+  ];
   return {
     lease: (slotId: string) =>
       slotId === 'ai'
@@ -204,6 +240,23 @@ function fakeUpgrades(
         };
       }
       return { slotId, total: 0, entries: [] };
+    },
+    auditPage: (slotId: string | null, query: ExtensionUpgradeAuditCursorQuery) => {
+      seenAuditPages.push({ slotId, query });
+      const matched = auditEntries.filter((entry) => slotId === null || entry.slotId === slotId);
+      const entries = auditEntries.filter((entry) => slotId !== null && entry.slotId === slotId);
+      return {
+        slotId,
+        total: matched.length,
+        limit: query.limit ?? 100,
+        before: query.before ?? null,
+        after: query.after ?? null,
+        entries: entries.map((entry) => ({ ...entry, events: [...entry.events] })),
+        hasOlder: slotId === 'ai',
+        hasNewer: false,
+        olderCursor: slotId === 'ai' ? 1 : null,
+        newerCursor: null,
+      };
     },
     releases: () =>
       releaseState === 'absent'
@@ -441,6 +494,97 @@ test('observeExtensionLifecycle projects upgrade leases and release watcher stat
   assert.equal(withoutReleases.audits.length, 3);
 });
 
+
+test('observeExtensionAuditPage projects durable audit cursor pages and bounds', () => {
+  assert.equal(observeExtensionAuditPage({ lifecycle: fakeLifecycle(), upgrades: null }, { limit: 5 }), null);
+  const queries: { slotId: string | null; query: ExtensionUpgradeAuditCursorQuery }[] = [];
+  const inputs = {
+    lifecycle: null,
+    upgrades: fakeUpgrades('active', [], '/etc/nova/releases.json', queries),
+  };
+  const page = observeExtensionAuditPage(inputs, {
+    limit: 2,
+    slotId: 'ai',
+    window: { since: 10, until: 20 },
+    before: 5,
+    after: 1,
+  });
+  assert.ok(page !== null);
+  assert.deepEqual(queries[0], {
+    slotId: 'ai',
+    query: { limit: 2, before: 5, after: 1, since: 10, until: 20 },
+  });
+  assert.deepEqual(page, {
+    audits: [
+      {
+        seq: 1,
+        slotId: 'ai',
+        action: 'upgrade',
+        timestamp: 1000,
+        ok: true,
+        errorCode: null,
+        events: [
+          { type: 'upgrade_started', timestamp: 990, version: '2.0.0' },
+          { type: 'version_loaded', timestamp: 995, version: null },
+        ],
+      },
+      {
+        seq: 2,
+        slotId: 'ai',
+        action: 'retire',
+        timestamp: 1000,
+        ok: true,
+        errorCode: null,
+        events: [],
+      },
+    ],
+    limit: 2,
+    total: 2,
+    before: 5,
+    after: 1,
+    hasOlder: true,
+    hasNewer: false,
+    olderCursor: 1,
+    newerCursor: null,
+  });
+
+  const all = observeExtensionAuditPage(inputs, {
+    limit: 5,
+    window: { since: 10, until: null },
+  });
+  assert.ok(all !== null);
+  assert.deepEqual(queries[1], { slotId: null, query: { limit: 5, since: 10 } });
+  assert.deepEqual(all.audits, []);
+  assert.equal(all.total, 3);
+  assert.equal(all.before, null);
+  assert.equal(all.after, null);
+
+  const unbounded = observeExtensionAuditPage(inputs, {
+    limit: 4,
+    window: { since: null, until: null },
+  });
+  assert.ok(unbounded !== null);
+  assert.deepEqual(queries[2], { slotId: null, query: { limit: 4 } });
+  assert.equal(unbounded.total, 3);
+
+  const unknown = observeExtensionAuditPage(inputs, {
+    limit: 3,
+    slotId: 'unknown',
+    before: 4,
+  });
+  assert.deepEqual(unknown, {
+    audits: [],
+    limit: 3,
+    total: 0,
+    before: 4,
+    after: null,
+    hasOlder: false,
+    hasNewer: false,
+    olderCursor: null,
+    newerCursor: null,
+  });
+  assert.equal(queries.length, 3);
+});
 
 test('observeExtensionLifecycle projects the release manifest body within its bounded window', () => {
   const dir = mkdtempSync(join(tmpdir(), 'novadb-obs-manifest-'));

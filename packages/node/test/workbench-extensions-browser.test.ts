@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,6 +13,7 @@ import { createNovaServer, type NovaServer, type NovaServerOptions } from '../sr
 import type { ExtensionLifecycleGate } from '../src/http/extension-approvals.ts';
 import type { ExtensionUpgradePorts } from '../src/http/extension-upgrades.ts';
 import { EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT } from '../src/http/extension-observation.ts';
+import { EXTENSION_UPGRADE_AUDIT_FILE } from '../src/http/upgrade-audit.ts';
 
 const require = createRequire(import.meta.url);
 
@@ -218,6 +219,29 @@ async function waitForCondition(
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error(`timed out waiting for ${description}`);
+}
+
+async function waitForAuditPage(page: Page, expected: string): Promise<void> {
+  await page.waitForFunction(
+    (text: string) => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null } | null;
+        };
+      };
+      return scope.document.querySelector('#extensions-audits-page')?.textContent === text;
+    },
+    expected,
+  );
+}
+
+async function selectAuditSlot(page: Page, value: string, expected: string): Promise<void> {
+  const response = page.waitForResponse((reply) =>
+    reply.url().includes('/workbench/extensions/audits?'),
+  );
+  await page.selectOption('#extensions-audit-slot', value);
+  await response;
+  await waitForAuditPage(page, expected);
 }
 
 function headerOf(headers: Readonly<Record<string, string>>, name: string): string | undefined {
@@ -436,16 +460,22 @@ test('workbench extension panel renders observed slots and pending approvals acc
     assert.match(firstAudit[3] ?? '', /^\d{4}-\d{2}-\d{2}T/);
     assert.equal(firstAudit[4], 'ok');
     assert.ok((firstAudit[5] ?? '').includes('version_loaded 2.0.0'), firstAudit.join(' | '));
-    await page.selectOption('#extensions-audit-slot', 'monitor');
+    assert.equal(
+      await page.locator('#extensions-audits-page').textContent(),
+      'Showing 1 of 1 audits (seq 1-1).',
+    );
+    assert.equal(await page.locator('#extensions-audits-older').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-audits-newer').isDisabled(), true);
+    await selectAuditSlot(page, 'monitor', 'No upgrade audit entries.');
     assert.equal(await page.locator('#extensions-audits tbody tr').count(), 1);
     assert.equal(
       await page.locator('#extensions-audits tbody tr td').textContent(),
       'No upgrade audit entries.',
     );
-    await page.selectOption('#extensions-audit-slot', 'ai');
+    await selectAuditSlot(page, 'ai', 'Showing 1 of 1 audits (seq 1-1).');
     assert.equal(await page.locator('#extensions-audits tbody tr').count(), 1);
     assert.equal(await page.locator('#extensions-audits tbody tr').first().locator('td').nth(1).textContent(), 'ai');
-    await page.selectOption('#extensions-audit-slot', '');
+    await selectAuditSlot(page, '', 'Showing 1 of 1 audits (seq 1-1).');
     assert.equal(await page.locator('#extensions-audits tbody tr').count(), 1);
     assert.equal(await page.locator('#extensions-release').textContent(), 'No release manifest configured.');
     assert.equal(await page.locator('#extensions-release-manifest').textContent(), 'No manifest body available.');
@@ -462,6 +492,67 @@ test('workbench extension panel renders observed slots and pending approvals acc
     assert.ok(summaryText?.includes('Slots 7 (busy 0)'), summaryText ?? 'missing summary');
     assert.ok(summaryText?.includes('pending approvals 1 of 1'), summaryText ?? 'missing summary');
     assert.ok(summaryText?.includes('audits 1 (failed 0)'), summaryText ?? 'missing summary');
+
+    const auditPath = join(ts.dir, EXTENSION_UPGRADE_AUDIT_FILE);
+    const originalAudit = readFileSync(auditPath, 'utf8');
+    const extraAudits = [2, 3, 4, 5, 6].map((seq) =>
+      JSON.stringify({
+        seq,
+        action: 'upgrade',
+        slotId: 'monitor',
+        timestamp: Date.now() + seq,
+        ok: true,
+        outcome: {},
+        events: [],
+      }),
+    );
+    appendFileSync(auditPath, `${extraAudits.join('\n')}\n`, 'utf8');
+    await page.click('#extensions-refresh');
+    await waitForAuditPage(page, 'Showing 5 of 6 audits (seq 2-6).');
+    assert.equal(await page.locator('#extensions-audits tbody tr').count(), 5);
+    assert.equal(
+      await page.locator('#extensions-audits tbody tr').first().locator('td').first().textContent(),
+      '2',
+    );
+    assert.equal(
+      await page.locator('#extensions-audits tbody tr').last().locator('td').first().textContent(),
+      '6',
+    );
+    assert.equal(await page.locator('#extensions-audits-older').isDisabled(), false);
+    assert.equal(await page.locator('#extensions-audits-newer').isDisabled(), true);
+    assert.ok((await page.locator('#extensions-summary').textContent())?.includes('audits 6 (failed 0)'));
+
+    await page.click('#extensions-audits-older');
+    await waitForAuditPage(page, 'Showing 1 of 6 audits (seq 1-1).');
+    assert.equal(await page.locator('#extensions-audits tbody tr').count(), 1);
+    const olderAuditRow = await page
+      .locator('#extensions-audits tbody tr')
+      .first()
+      .locator('td')
+      .allTextContents();
+    assert.equal(olderAuditRow[0], '1');
+    assert.equal(olderAuditRow[1], 'ai');
+    assert.equal(await page.locator('#extensions-audits-older').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-audits-newer').isDisabled(), false);
+
+    await page.click('#extensions-audits-newer');
+    await waitForAuditPage(page, 'Showing 5 of 6 audits (seq 2-6).');
+    assert.equal(await page.locator('#extensions-audits-older').isDisabled(), false);
+    assert.equal(await page.locator('#extensions-audits-newer').isDisabled(), true);
+
+    await selectAuditSlot(page, 'monitor', 'Showing 5 of 5 audits (seq 2-6).');
+    assert.equal(await page.locator('#extensions-audits-older').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-audits-newer').isDisabled(), true);
+    await selectAuditSlot(page, '', 'Showing 5 of 6 audits (seq 2-6).');
+    assert.deepEqual(await runAxe(page), []);
+
+    writeFileSync(auditPath, originalAudit, 'utf8');
+    await page.click('#extensions-refresh');
+    await waitForAuditPage(page, 'Showing 1 of 1 audits (seq 1-1).');
+    assert.equal(await page.locator('#extensions-audits tbody tr').count(), 1);
+    assert.equal(await page.locator('#extensions-audits-older').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-audits-newer').isDisabled(), true);
+
     assert.equal(await page.locator('#extensions-approvals li').count(), 1);
     assert.equal(
       await page.locator('#extensions-approvals li .approval-label').textContent(),
@@ -746,6 +837,12 @@ test('workbench extension panel reports an unconfigured observation without page
       await page.locator('#extensions-audits tbody tr td').textContent(),
       'No upgrade audit entries.',
     );
+    assert.equal(
+      await page.locator('#extensions-audits-page').textContent(),
+      'No upgrade audit entries.',
+    );
+    assert.equal(await page.locator('#extensions-audits-older').isDisabled(), true);
+    assert.equal(await page.locator('#extensions-audits-newer').isDisabled(), true);
     assert.equal(await page.locator('#extensions-release').textContent(), 'No release manifest configured.');
     assert.equal(await page.locator('#extensions-release-manifest').textContent(), 'No manifest body available.');
     assert.equal(await page.locator('#extensions-release-events li').count(), 1);

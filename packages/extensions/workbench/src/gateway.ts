@@ -35,12 +35,14 @@ import {
   extensionObservationStreamSnapshot,
   extensionSlotDetail,
   isExtensionObservationEventId,
+  pageExtensionAudits,
   isWorkbenchExtensionApprovalState,
   parseWorkbenchExtensionApprovalDecision,
   sliceExtensionApprovals,
-  sliceExtensionAudits,
   sliceExtensionEvents,
   type WorkbenchExtensionApprovalControl,
+  type WorkbenchExtensionAuditPageQuery,
+  type WorkbenchExtensionAuditPageSource,
   type WorkbenchExtensionObservation,
   type WorkbenchExtensionObservationSource,
   type WorkbenchExtensionTimeWindow,
@@ -148,6 +150,11 @@ export interface WorkbenchGatewayOptions {
    * `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE`.
    */
   readonly extensionLifecycleControl?: WorkbenchExtensionLifecycleControl;
+  /**
+   * Optional host reader for durable upgrade audit pages. When absent, or when
+   * it answers `null`, the Workbench pages its bounded observation window.
+   */
+  readonly extensionAuditPage?: WorkbenchExtensionAuditPageSource;
 }
 
 export interface WorkbenchGateway {
@@ -189,6 +196,21 @@ function parseBoundedInt(url: URL, name: string, fallback: number, min: number, 
 }
 
 /** Parse an optional non-negative safe-integer epoch-millisecond bound. */
+/** Parse an optional non-negative safe-integer sequence cursor. */
+function parseOptionalCursor(url: URL, name: 'before' | 'after'): number | null {
+  const raw = url.searchParams.get(name);
+  if (raw === null) return null;
+  const label = name === 'before' ? 'a positive integer' : 'a non-negative integer';
+  if (!/^[0-9]+$/.test(raw)) {
+    throw new NovaError('E_VIEW_BAD_INPUT', `${name} must be ${label}`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || (name === 'before' && value < 1)) {
+    throw new NovaError('E_VIEW_BAD_INPUT', `${name} must be ${label}`);
+  }
+  return value;
+}
+
 function parseOptionalEpoch(url: URL, name: string): number | null {
   const raw = url.searchParams.get(name);
   if (raw === null) return null;
@@ -367,19 +389,45 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       });
 
       host.add('GET', '/workbench/extensions/audits', (_params, ctx) => {
-        checkQueryKeys(ctx.url, new Set(['limit', 'slotId', 'since', 'until']));
+        checkQueryKeys(ctx.url, new Set(['limit', 'slotId', 'since', 'until', 'before', 'after']));
         const limit = extensionLimit(ctx.url);
         const timeWindow = extensionTimeWindow(ctx.url);
         const slotId = ctx.url.searchParams.get('slotId');
         if (slotId === '') {
           throw new NovaError('E_VIEW_BAD_INPUT', 'slotId must be a non-empty string');
         }
+        const before = parseOptionalCursor(ctx.url, 'before');
+        const after = parseOptionalCursor(ctx.url, 'after');
+        if (before !== null && after !== null && after >= before) {
+          throw new NovaError('E_VIEW_BAD_INPUT', 'after must be less than before');
+        }
         const observation = readExtensionObservation();
+        const query: WorkbenchExtensionAuditPageQuery = {
+          limit,
+          ...(slotId === null ? {} : { slotId }),
+          ...(timeWindow === undefined ? {} : { window: timeWindow }),
+          ...(before === null ? {} : { before }),
+          ...(after === null ? {} : { after }),
+        };
+        const page =
+          observation === null || options.extensionAuditPage === undefined
+            ? pageExtensionAudits(observation, query)
+            : options.extensionAuditPage(query) ?? pageExtensionAudits(observation, query);
         return {
           status: 200,
           results: {
             available: observation !== null,
-            audits: sliceExtensionAudits(observation, limit, slotId ?? undefined, timeWindow),
+            audits: page.audits,
+            page: {
+              limit: page.limit,
+              total: page.total,
+              before: page.before,
+              after: page.after,
+              hasOlder: page.hasOlder,
+              hasNewer: page.hasNewer,
+              olderCursor: page.olderCursor,
+              newerCursor: page.newerCursor,
+            },
           },
           applied: lsn(),
         };

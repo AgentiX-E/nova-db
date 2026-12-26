@@ -46,7 +46,10 @@ import {
   EXTENSION_UPGRADE_AUDIT_FILE,
   ExtensionUpgradeAuditLog,
   MAX_EXTENSION_AUDIT_LIMIT,
+  resolveExtensionUpgradeAuditCursorQuery,
   type ExtensionUpgradeAuditAction,
+  type ExtensionUpgradeAuditCursorPage,
+  type ExtensionUpgradeAuditCursorQuery,
   type ExtensionUpgradeAuditError,
   type ExtensionUpgradeAuditPage,
   type ExtensionUpgradeAuditRecord,
@@ -172,7 +175,7 @@ export interface ExtensionLeaseView {
 }
 
 /** Closed query-parameter set accepted by `GET /control/extensions/{slotId}/audit`. */
-export const EXTENSION_AUDIT_QUERY_KEYS: ReadonlySet<string> = new Set(['limit']);
+export const EXTENSION_AUDIT_QUERY_KEYS: ReadonlySet<string> = new Set(['limit', 'before', 'after']);
 export { EXTENSION_UPGRADE_AUDIT_FILE, EXTENSION_UPGRADE_LEASE_FILE, EXTENSION_VERSION_PATTERN };
 
 /**
@@ -196,6 +199,28 @@ export function parseExtensionAuditLimit(url: URL): number {
     );
   }
   return limit;
+}
+
+/**
+ * Parse one optional exclusive audit sequence cursor: `before` must be a
+ * positive safe integer, `after` a non-negative safe integer. Returns
+ * `undefined` when the parameter is absent.
+ */
+export function parseExtensionAuditCursor(
+  url: URL,
+  name: 'before' | 'after',
+): number | undefined {
+  const raw = url.searchParams.get(name);
+  if (raw === null) return undefined;
+  const label = name === 'before' ? 'a positive integer' : 'a non-negative integer';
+  if (!/^\d+$/.test(raw)) {
+    throw new NovaError('E_VALIDATION_FAILED', `${name} must be ${label}`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || (name === 'before' && value < 1)) {
+    throw new NovaError('E_VALIDATION_FAILED', `${name} must be ${label}`);
+  }
+  return value;
 }
 
 function describeAuditError(error: unknown): ExtensionUpgradeAuditError {
@@ -730,6 +755,36 @@ export class ExtensionUpgradeSurface {
     }
     if (this.#audit === null) return { slotId, total: 0, entries: [] };
     return this.#audit.read(slotId, limit);
+  }
+
+  /**
+   * Read one cursor page of durable audit history for one slot, or for every
+   * slot when `slotId` is `null`. Known slots and the combined view answer
+   * even without an audit file; an unknown slot fails with `E_NOT_FOUND`.
+   */
+  auditPage(
+    slotId: string | null,
+    query: ExtensionUpgradeAuditCursorQuery = {},
+  ): ExtensionUpgradeAuditCursorPage {
+    if (slotId !== null && !EXTENSION_SLOT_IDS.includes(slotId)) {
+      throw new NovaError('E_NOT_FOUND', `extension slot ${slotId} is not a known slot`, {
+        slotId,
+      });
+    }
+    if (this.#audit !== null) return this.#audit.page(slotId, query);
+    const resolved = resolveExtensionUpgradeAuditCursorQuery(query);
+    return {
+      slotId,
+      total: 0,
+      limit: resolved.limit,
+      before: resolved.before,
+      after: resolved.after,
+      entries: [],
+      hasOlder: false,
+      hasNewer: false,
+      olderCursor: null,
+      newerCursor: null,
+    };
   }
 
   /**

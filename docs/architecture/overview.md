@@ -1930,6 +1930,26 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Workbench extension audit cursor pagination and durable history browsing (D-N6bv).
+`packages/node/src/http/upgrade-audit.ts` adds `ExtensionUpgradeAuditCursorQuery`,
+`ExtensionUpgradeAuditCursorPage`, `resolveExtensionUpgradeAuditCursorQuery` and
+`ExtensionUpgradeAuditLog.page(slotId | null, query)`, which walks the durable
+audit trail in ascending sequence order with exclusive `before`/`after` cursors,
+optional inclusive `since`/`until` bounds and a page of `[1, 1000]` entries
+(default 100); bidirectional pages return `hasOlder`, `hasNewer`, `olderCursor`
+and `newerCursor`. `GET /control/extensions/{slotId}/audit` accepts `before` and
+`after` beside `limit`, rejects `after >= before` with `400 E_VALIDATION_FAILED`
+and returns the legacy `audit` beside a `page` summary. The node observation
+adds `observeExtensionAuditPage` for durable pages, and
+`GET /workbench/extensions/audits` accepts closed `before`/`after` keys, answers
+`{available, audits, page}`, and uses an injected durable page source when the
+node configures one while falling back to `pageExtensionAudits` over the bounded
+observation window. The reference panel pages the Upgrade audit table five
+entries at a time with Newer audits and Older audits buttons, a live
+`Showing N of M audits (seq A-B).` readout, server-side slot filtering and
+disabled boundary states; a live update refreshes the latest page only when the
+newest observed audit changes.
+
 Workbench extension activity timeline time window and zoom controls (D-N6bu).
 `packages/extensions/workbench/src/observability.ts` adds the inclusive
 `WorkbenchExtensionTimeWindow` (`{since, until}`, a `null` bound leaves that side

@@ -2387,7 +2387,7 @@ and all nine answer `503 E_UPGRADE_UNAVAILABLE`.
 | `POST /control/extensions/{slotId}/upgrade` | C-47. Closed body `{version, retireTimeoutMs?}` (version `[A-Za-z0-9][A-Za-z0-9._+-]{0,63}`, timeout integer in `[0, 600000]`); registers the version, awaits `load` and drains the previous lease; returns `{extension}` with `slotId`, `fromVersion?`, `toVersion`, `loaded`, `retired`, `phase` (`completed` or `retiring`), `pendingVersion?` and `reason?` (`already-active` or `E_EXTENSION_RETIRE_TIMEOUT`). Replaying the active version is idempotent (`loaded: false`); a failed load restores the previous active lease and answers `500 E_EXTENSION_LOAD_FAILED` with `context {slotId, version}` |
 | `POST /control/extensions/{slotId}/rollback` | C-48. Swaps the active lease back to the retiring version; returns `{extension}` with `slotId`, `rolledBack`, `fromVersion?`, `toVersion?` and `reason?` (`no-retiring-version` when nothing retires) |
 | `POST /control/extensions/{slotId}/retire` | Finalize a timed-out retirement once `inUse` reports the old version drained; returns `{extension}` with `slotId`, `retired` and `reason?` (`E_REFERENCES_LIVE` or `no-retiring-version`). This completion route is NovaDB-specific because the upstream control surface exposes only C-47 and C-48 |
-| `GET /control/extensions/{slotId}/audit` | Read the durable operation trail for one slot; closed query key `limit` (integer in `[1, 1000]`, default 100). Returns `{audit}` with `slotId`, `total` and `entries` ordered oldest to newest (`{seq, action, slotId, timestamp, ok, outcome, error?, events}`). Unknown query keys and out-of-range limits answer `400 E_VALIDATION_FAILED`; an id outside the closed slot set answers `404 E_NOT_FOUND`; a known slot answers even when currently unconfigured or when persistence is disabled (`entries: []`) |
+| `GET /control/extensions/{slotId}/audit` | Read the durable operation trail for one slot; closed query keys `limit` (integer in `[1, 1000]`, default 100), `before` (positive safe integer) and `after` (non-negative safe integer), with `after < before`. Returns `{audit, page}`: `audit` keeps `slotId`, `total` and `entries` ordered oldest to newest (`{seq, action, slotId, timestamp, ok, outcome, error?, events}`) and `page` carries `{limit, total, before, after, hasOlder, hasNewer, olderCursor, newerCursor}` where edge cursors are `seq` values present only when another page exists in that direction. Without `after`, pages walk backward from the newest with optional `before`; with `after`, pages walk forward up to optional `before`. Unknown query keys, out-of-range limits, malformed or unsafe cursors and `after >= before` answer `400 E_VALIDATION_FAILED`; an id outside the closed slot set answers `404 E_NOT_FOUND`; a known slot answers even when currently unconfigured or when persistence is disabled (`entries: []`) |
 | `GET /control/extensions/{slotId}/lease` | Read the current two-version lease for one slot (no query keys). Returns `{lease}` with `slotId`, `active` (string or `null`), `retiring` (string or `null`) and `revoked` (versions revoked in this process, oldest first). Unknown query keys answer `400 E_VALIDATION_FAILED`; an id outside the closed slot set answers `404 E_NOT_FOUND`; a known slot without a lease answers `{slotId, active: null, retiring: null, revoked: []}` |
 | `GET /control/extensions/releases` | Read the declarative release-watch state (no query keys). Returns `{releases}` with `manifest`, `running` and `events` (the upstream watcher event trail, oldest first: `manifest_applied`, `manifest_rejected`, `slot_upgraded`, `slot_skipped`, `slot_failed`). Requires a configured manifest: answers `404 E_NOT_FOUND` when `extensionReleases` is absent; unknown query keys answer `400 E_VALIDATION_FAILED` |
 | `POST /control/extensions/releases/refresh` | Run one manifest pass. Closed optional body `{force}` (an empty body means `force: false`); returns `{release, releases}` where `release` is the upstream apply result `{path, changed, outcomes}` (`changed: false` with empty `outcomes` when the manifest text was already processed and `force` is not set) and `releases` is the status above. Unknown query keys and malformed bodies answer `400 E_VALIDATION_FAILED`; an unreadable or invalid manifest answers `400 E_EXTENSION_MANIFEST_INVALID`; individual slot failures are `failed` outcomes rather than route errors |
@@ -2587,7 +2587,7 @@ collections instead of failing.
 | `GET /workbench/extensions/slots/{slotId}` | Closed query key `limit`. Returns `{available, slot, events, approvals, lease, rollout, audits}` for one slot, narrowing events, approvals and audits to that slot and reporting its last recorded rollout; an unknown slot id answers `404 E_NOT_FOUND` with `context.slotId` |
 | `GET /workbench/extensions/approvals` | Closed query keys `state` (`pending`, `approved`, `rejected`, `failed`, `expired`) and `limit`. Returns `{available, approvals}` newest `limit` matching records oldest first; an unknown `state` answers `422 E_VIEW_BAD_INPUT` |
 | `GET /workbench/extensions/events` | Closed query key `limit`. Returns `{available, events}` newest `limit` lifecycle events oldest first |
-| `GET /workbench/extensions/audits` | Closed query keys `limit` `[1, 200]` (default 50) and optional non-empty `slotId`. Returns `{available, audits}` newest `limit` upgrade audit entries oldest first, optionally narrowed to one slot; an empty `slotId` answers `422 E_VIEW_BAD_INPUT` |
+| `GET /workbench/extensions/audits` | Closed query keys `limit` `[1, 200]` (default 50), optional non-empty `slotId`, optional `since`/`until` inclusive epoch bounds and exclusive `before` (positive safe integer) / `after` (non-negative safe integer) cursors with `after < before`. Returns `{available, audits, page}`: `audits` is one ascending-by-`seq` page (when `after` is absent it returns the newest entries with optional `before` bound; with `after` it pages forward up to optional `before`) and `page` carries `{limit, total, before, after, hasOlder, hasNewer, olderCursor, newerCursor}` where `total` counts slot- and window-matching entries before paging and edge cursors are present only when a further page exists. The node injects its durable audit page reader so the route traverses full history and falls back to the bounded observation window when no source answers; an empty `slotId`, malformed/unsafe cursor or inverted range answers `422 E_VIEW_BAD_INPUT`, an unknown slot answers an empty page, and unknown query keys answer `400 E_VALIDATION_FAILED` |
 
 Unknown query keys on any of these routes answer `400 E_VALIDATION_FAILED`; a
 non-integer or out-of-range `limit` answers `422 E_VIEW_BAD_INPUT`. The reference page
@@ -2623,6 +2623,25 @@ on a server (D-N6bm), pending approvals expire after `ttlMs` and are no longer
 decidable, the request principal decides through the same governance policy as the
 control routes (D-N6bn), and the stream still polls the in-process observation source
 without a push bus or `Last-Event-ID` resume.
+
+Workbench extension audit cursor pagination and durable history browsing (D-N6bv)
+replace the single audit tail with bidirectional sequence pages. The durable log
+`ExtensionUpgradeAuditLog.page(slotId | null, query)` orders entries by `seq`,
+applies slot and inclusive `since`/`until` filters, then walks either backward
+from the newest (default, or `before` upper bound) or forward from `after` (with
+optional `before` upper bound), returning `total`, `hasOlder`, `hasNewer` and
+edge cursors; a page from the control route `GET /control/extensions/{slotId}/audit`
+keeps its `audit` shape and adds `page`. `GET /workbench/extensions/audits`
+accepts closed `before`/`after` keys beside `limit`, `slotId`, `since` and
+`until`, answers `{available, audits, page}`, rejects malformed, unsafe or
+inverted cursors with `422 E_VIEW_BAD_INPUT`, and serves the node's durable
+page reader when one is injected (falling back to the bounded observation
+window). The reference page adds **Newer audits** and **Older audits** buttons
+and a `Showing N of M audits (seq A-B).` status line under the Upgrade audit
+table: each page holds five entries, slot filtering re-queries the server with
+`slotId`, boundary buttons disable from `hasOlder`/`hasNewer`, and live updates
+refresh the latest page when the newest observed audit changes without
+disturbing a page the operator paged back to.
 
 Workbench extension activity timeline time window and zoom controls (D-N6bu)
 narrow timestamped observation collections and make the Activity timeline

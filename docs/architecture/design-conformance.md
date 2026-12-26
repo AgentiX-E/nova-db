@@ -6626,6 +6626,79 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6bv corrections (Workbench extension audit cursor pagination and durable history browsing)
+
+- **Gap.** The durable extension audit trail could only be read as the newest
+  `limit` entries per slot (`GET /control/extensions/{slotId}/audit`), and the
+  Workbench audit view exposed one bounded tail with a client-side slot filter,
+  so an operator could neither page back through older operations nor browse
+  forward again after paging back; without a durable page source the panel could
+  not see beyond the observed window.
+- **Implementation.** `packages/node/src/http/upgrade-audit.ts` adds
+  `ExtensionUpgradeAuditCursorQuery`, `ResolvedExtensionUpgradeAuditCursorQuery`,
+  `ExtensionUpgradeAuditCursorPage`, `resolveExtensionUpgradeAuditCursorQuery`
+  and `ExtensionUpgradeAuditLog.page(slotId | null, query)`; pages are ascending
+  by `seq`, walk backward from the newest when `after` is absent (bounded above
+  by `before`) or forward from `after` up to `before`, and filter by slot and
+  inclusive `since`/`until` before counting `total` and resolving edge cursors.
+  `packages/node/src/http/extension-upgrades.ts` adds
+  `parseExtensionAuditCursor(url, name)` and `ExtensionUpgradeSurface.auditPage`,
+  keeping the closed-slot `404 E_NOT_FOUND` guard and answering an empty page
+  when persistence is disabled. `packages/node/src/http/server.ts` widens the
+  control audit route to closed query keys `limit`, `before` and `after`,
+  validates `after < before` and returns `{audit, page}`. The node composition
+  adds `observeExtensionAuditPage` and injects it into the Workbench gateway as
+  `extensionAuditPage`. `packages/extensions/workbench/src/observability.ts`
+  adds `WorkbenchExtensionAuditPageQuery`, `WorkbenchExtensionAuditPage`,
+  `WorkbenchExtensionAuditPageSource` and `pageExtensionAudits` over the
+  observation window; `gateway.ts` adds closed `before`/`after` keys to
+  `GET /workbench/extensions/audits`, returns `{available, audits, page}`, and
+  falls back to the observation page when no durable source answers `null`. The
+  reference panel adds Newer audits and Older audits buttons and a `role="status"`
+  readout (`Showing N of M audits (seq A-B).`) over a five-entry page.
+- **Semantics and boundaries.** `before` must be a positive safe integer, `after`
+  a non-negative safe integer, and `after < before`; cursors are exclusive
+  sequence bounds. `hasOlder`/`hasNewer` describe matching entries below/above the
+  returned page and `olderCursor`/`newerCursor` are present only when a further
+  page exists in that direction, so an empty page carries neither cursor.
+  `total` counts slot- and time-window-matching entries before paging. Workbench
+  invalid limits, malformed or unsafe cursors and inverted ranges answer `422
+  E_VIEW_BAD_INPUT`, unknown query keys stay `400 E_VALIDATION_FAILED`; an
+  unknown Workbench slot answers an empty page while a control unknown slot
+  still answers `404 E_NOT_FOUND`. Cursors are plain sequence numbers, not
+  opaque or expiring tokens, and there is no HTTP `Link` header or cross-replica
+  cursor snapshot isolation. The panel pages server-side five entries at a time,
+  re-queries on slot filter change, and refreshes the latest page on a live
+  newest-audit change without clobbering a paged-back view.
+- **Tests and evidence.** `packages/node/test/extension-upgrade-audit.test.ts` (7
+  tests) covers direct log pages (slot/all-slot, forward/backward/bounded ranges,
+  inclusive time windows, invalid queries) and the real control route `page`
+  metadata and 400 matrix; `packages/node/test/extension-observation.test.ts` (6
+  tests) covers durable page projection and query forwarding;
+  `packages/extensions/workbench/test/extension-observability.test.ts` (26 tests,
+  no mocks) covers `pageExtensionAudits` validation/filtering/cursors, route
+  fallback and invalid-cursor matrix plus the injected source and its `null`
+  fallback; `packages/node/test/workbench-extensions-http.test.ts` (10 real HTTP
+  tests) drives older/newer/bounded/empty pages and 422 errors;
+  `packages/node/test/workbench-extensions-browser.test.ts` (3 Chromium/axe
+  tests) seeds six audits, pages older/newer, checks the status/disabled states,
+  filters server-side and restores with zero axe violations and the 420px
+  viewport. `npm run verify` exits 0 with 1287 tests (1286 pass, one `psql` skip,
+  zero fail), 156/156 files at or above 95 percent in every dimension (128 at 100
+  percent; `upgrade-audit.ts`, `extension-upgrades.ts`, `extension-observation.ts`,
+  `observability.ts` and `gateway.ts` 100/100/100/100, `server.ts`
+  99.57/99.57/100/98.54), lint clean across 358 modules and layout gate 11
+  packages with zero deviations; `npm run verify:sparql` is unchanged.
+- **Honest remaining.** Cursors are numeric `seq` bounds over a linear JSONL scan
+  with no opaque/expiring signed cursor, HTTP `Link` pagination header or
+  cross-replica snapshot isolation; lease gantt durations, timeline drag/pan and
+  server-side histogram aggregation, persistent observation replay and cross-
+  replica sharing, a push bus, cross-node action coordination/idempotency/dry-run,
+  shared approval ledgers with workflow templates/approver groups/background
+  expiry sweeps, persisted lifecycle state, rolling-upgrade execution recovery,
+  RIF entailment, the remaining D-O3 packages, real endpoint ablations/E2E matrix
+  and the npm release remain open.
+
 ## D-N6bu corrections (Workbench extension activity timeline time window and zoom controls)
 
 - **Gap.** Observation slices returned only the newest tail with no time-window

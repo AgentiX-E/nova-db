@@ -132,6 +132,37 @@ export interface WorkbenchExtensionAuditObservation {
   readonly events: readonly WorkbenchExtensionAuditEventObservation[];
 }
 
+/** Cursor query for one page of durable upgrade audits. */
+export interface WorkbenchExtensionAuditPageQuery {
+  readonly limit: number;
+  /** Restrict to one slot when supplied; any slot string answers an empty page if unobserved. */
+  readonly slotId?: string;
+  /** Inclusive timestamp window applied before counting and paging. */
+  readonly window?: WorkbenchExtensionTimeWindow;
+  /** Exclusive positive sequence bound for older pages. */
+  readonly before?: number;
+  /** Exclusive non-negative sequence bound for newer pages. */
+  readonly after?: number;
+}
+
+/** One page of upgrade audits with exclusive sequence cursors. */
+export interface WorkbenchExtensionAuditPage {
+  readonly audits: readonly WorkbenchExtensionAuditObservation[];
+  readonly limit: number;
+  readonly total: number;
+  readonly before: number | null;
+  readonly after: number | null;
+  readonly hasOlder: boolean;
+  readonly hasNewer: boolean;
+  readonly olderCursor: number | null;
+  readonly newerCursor: number | null;
+}
+
+/** Host-supplied reader for one durable audit page, or `null` to fall back. */
+export type WorkbenchExtensionAuditPageSource = (
+  query: WorkbenchExtensionAuditPageQuery,
+) => WorkbenchExtensionAuditPage | null;
+
 /** One event of the declarative release watcher. */
 export interface WorkbenchExtensionReleaseEventObservation {
   readonly type: string;
@@ -717,6 +748,95 @@ export function sliceExtensionAudits(
   return matched
     .filter((audit) => extensionWithinTimeWindow(audit.timestamp, window))
     .slice(-limit);
+}
+
+function auditWindowOf(query: WorkbenchExtensionAuditPageQuery): {
+  readonly since: number | null;
+  readonly until: number | null;
+} {
+  return { since: query.window?.since ?? null, until: query.window?.until ?? null };
+}
+
+/**
+ * One cursor page of upgrade audits. Entries are ordered by sequence number.
+ * Without `after`, pages walk backward from the newest entry toward older ones
+ * (bounded above by `before` when supplied); with `after`, pages walk forward
+ * oldest first. `limit`, `before` and `after` are validated against the same
+ * closed bounds the observation routes accept.
+ */
+export function pageExtensionAudits(
+  observation: WorkbenchExtensionObservation | null,
+  query: WorkbenchExtensionAuditPageQuery,
+): WorkbenchExtensionAuditPage {
+  if (!Number.isSafeInteger(query.limit) || query.limit < 1 || query.limit > MAX_EXTENSION_OBSERVATION_LIMIT) {
+    throw new NovaError(
+      'E_VIEW_BAD_INPUT',
+      `limit must be an integer between 1 and ${MAX_EXTENSION_OBSERVATION_LIMIT}`,
+    );
+  }
+  if (query.before !== undefined && (!Number.isSafeInteger(query.before) || query.before < 1)) {
+    throw new NovaError('E_VIEW_BAD_INPUT', 'before must be a positive integer');
+  }
+  if (query.after !== undefined && (!Number.isSafeInteger(query.after) || query.after < 0)) {
+    throw new NovaError('E_VIEW_BAD_INPUT', 'after must be a non-negative integer');
+  }
+  if (query.before !== undefined && query.after !== undefined && query.after >= query.before) {
+    throw new NovaError('E_VIEW_BAD_INPUT', 'after must be less than before');
+  }
+  if (observation === null) {
+    return {
+      audits: [],
+      limit: query.limit,
+      total: 0,
+      before: query.before ?? null,
+      after: query.after ?? null,
+      hasOlder: false,
+      hasNewer: false,
+      olderCursor: null,
+      newerCursor: null,
+    };
+  }
+  const window = auditWindowOf(query);
+  const matched = observation.audits
+    .filter((audit) => query.slotId === undefined || audit.slotId === query.slotId)
+    .filter((audit) =>
+      extensionWithinTimeWindow(audit.timestamp, {
+        since: window.since,
+        until: window.until,
+      }),
+    )
+    .sort((left, right) => left.seq - right.seq);
+  const bounded =
+    query.after === undefined
+      ? query.before === undefined
+        ? matched
+        : matched.filter((audit) => audit.seq < query.before!)
+      : matched.filter(
+          (audit) =>
+            audit.seq > query.after! &&
+            (query.before === undefined || audit.seq < query.before),
+        );
+  const audits =
+    query.after === undefined
+      ? bounded.slice(Math.max(0, bounded.length - query.limit))
+      : bounded.slice(0, query.limit);
+  const first = audits[0];
+  const last = audits[audits.length - 1];
+  const hasOlder =
+    first !== undefined && matched.some((audit) => audit.seq < first.seq);
+  const hasNewer =
+    last !== undefined && matched.some((audit) => audit.seq > last.seq);
+  return {
+    audits,
+    limit: query.limit,
+    total: matched.length,
+    before: query.before ?? null,
+    after: query.after ?? null,
+    hasOlder,
+    hasNewer,
+    olderCursor: hasOlder && first !== undefined ? first.seq : null,
+    newerCursor: hasNewer && last !== undefined ? last.seq : null,
+  };
 }
 
 /**
