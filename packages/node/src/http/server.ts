@@ -904,6 +904,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                   }),
                 },
                 extensionLifecycleControl: createWorkbenchLifecycleControl(extensionLifecycle),
+                extensionAlarmEvents: extensionLifecycle.approvalAlarmStream(),
               }),
         })
       : null;

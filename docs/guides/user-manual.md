@@ -2737,6 +2737,8 @@ shows an `Alarm activity` timeline with actor and snooze deadline plus an
 `Alarm activity: acked A, snoozed S across N actors.` summary line, updated live by the
 observation delta stream.
 
+Workbench alarm push frames and quiet windows (D-N6ch) make the Workbench alarm timeline follow the node alarm push channel live. The Workbench observation stream (`/workbench/extensions/stream`) now subscribes to the node alarm event stream and forwards each pushed alarm lifecycle event (`alarm.enqueued`, `alarm.delivered`, `alarm.failed`, `alarm.dead`, `alarm.cancelled`, `alarm.acknowledged`, `alarm.snoozed`) as an `alarm` SSE frame carrying `seq`, `type`, `at`, `approvalId`, `kind`, `deadlineAt` and optional `attempts`, `retryAt`, `snoozedUntil` and `actor`. Alarm frames carry no SSE `id`, so `Last-Event-ID` reconnects keep resuming by observation digest; each pushed event also refreshes the observation immediately, emitting a field delta (or a full snapshot when `delta=true` is omitted) whenever its digest changed. Pushed frames share the stream `maxEvents` budget, and a malformed event, an observation source failure or a failing host subscription closes the stream with reason `source_error`. In the reference page the `Live alarm events` list keeps the latest 12 pushed events, and `Alarm activity` entries for snoozes show their quiet window as `quiet <duration> until <ISO> [quiet active|quiet ended]`; both update from live frames without clicking Refresh.
+
 Approval alarm quiet windows (D-N6cf) let deployments suppress alarm delivery during
 recurring UTC maintenance or off-hours windows without acknowledging or snoozing alarms.
 `extensionLifecycle.approvals.alarms.quietWindows` accepts at most 16 windows shaped

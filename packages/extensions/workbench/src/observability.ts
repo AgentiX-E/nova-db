@@ -205,6 +205,115 @@ export interface WorkbenchExtensionAlarmMetricsObservation {
   readonly actors: readonly WorkbenchExtensionAlarmActorObservation[];
 }
 
+/** Closed set of alarm lifecycle event names forwarded to the Workbench stream. */
+export const WORKBENCH_EXTENSION_ALARM_EVENT_TYPES = Object.freeze([
+  'alarm.enqueued',
+  'alarm.delivered',
+  'alarm.failed',
+  'alarm.dead',
+  'alarm.cancelled',
+  'alarm.acknowledged',
+  'alarm.snoozed',
+] as const);
+
+/** One alarm lifecycle event name. */
+export type WorkbenchExtensionAlarmEventType =
+  (typeof WORKBENCH_EXTENSION_ALARM_EVENT_TYPES)[number];
+
+/**
+ * One sequenced alarm lifecycle event pushed by the host lifecycle surface.
+ * The node alarm stream publishes these synchronously; the Workbench gateway
+ * forwards them unchanged apart from a closed-field projection.
+ */
+export interface WorkbenchExtensionAlarmEvent {
+  readonly seq: number;
+  readonly type: WorkbenchExtensionAlarmEventType;
+  readonly at: number;
+  readonly approvalId: string;
+  readonly kind: 'near-due' | 'expired';
+  readonly deadlineAt: number;
+  readonly attempts?: number;
+  readonly retryAt?: number;
+  readonly snoozedUntil?: number;
+  readonly actor?: string;
+}
+
+/**
+ * Host push source for alarm lifecycle events. The node alarm stream
+ * implements this through `subscribe`; the gateway detaches on close.
+ */
+export interface WorkbenchExtensionAlarmEventSource {
+  subscribe(listener: (event: WorkbenchExtensionAlarmEvent) => void): () => void;
+}
+
+function alarmEventInteger(value: unknown, field: string, min: number): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min) {
+    throw new NovaError(
+      'E_VIEW_BAD_INPUT',
+      `extension alarm event ${field} must be an integer >= ${min}`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Validate one host alarm event and project it onto the closed frame shape.
+ * Unknown keys are dropped and malformed input throws `E_VIEW_BAD_INPUT`, so
+ * the stream never forwards an unvalidated payload to the browser.
+ */
+export function projectExtensionAlarmEvent(
+  input: WorkbenchExtensionAlarmEvent,
+): WorkbenchExtensionAlarmEvent {
+  if (typeof input !== 'object' || input === null) {
+    throw new NovaError('E_VIEW_BAD_INPUT', 'extension alarm event must be an object');
+  }
+  const seq = alarmEventInteger(input.seq, 'seq', 1);
+  const type = input.type;
+  if (
+    typeof type !== 'string' ||
+    !(WORKBENCH_EXTENSION_ALARM_EVENT_TYPES as readonly string[]).includes(type)
+  ) {
+    throw new NovaError('E_VIEW_BAD_INPUT', 'extension alarm event type is not supported');
+  }
+  const kind = input.kind;
+  if (kind !== 'near-due' && kind !== 'expired') {
+    throw new NovaError('E_VIEW_BAD_INPUT', "extension alarm event kind must be 'near-due' or 'expired'");
+  }
+  const approvalId = input.approvalId;
+  if (typeof approvalId !== 'string' || approvalId.length === 0) {
+    throw new NovaError(
+      'E_VIEW_BAD_INPUT',
+      'extension alarm event approvalId must be a non-empty string',
+    );
+  }
+  const at = alarmEventInteger(input.at, 'at', 0);
+  const deadlineAt = alarmEventInteger(input.deadlineAt, 'deadlineAt', 0);
+  const attempts =
+    input.attempts === undefined ? undefined : alarmEventInteger(input.attempts, 'attempts', 0);
+  const retryAt =
+    input.retryAt === undefined ? undefined : alarmEventInteger(input.retryAt, 'retryAt', 0);
+  const snoozedUntil =
+    input.snoozedUntil === undefined
+      ? undefined
+      : alarmEventInteger(input.snoozedUntil, 'snoozedUntil', 0);
+  const actor = input.actor;
+  if (actor !== undefined && (typeof actor !== 'string' || actor.length === 0)) {
+    throw new NovaError('E_VIEW_BAD_INPUT', 'extension alarm event actor must be a non-empty string');
+  }
+  return Object.freeze({
+    seq,
+    type: type as WorkbenchExtensionAlarmEventType,
+    at,
+    approvalId,
+    kind,
+    deadlineAt,
+    ...(attempts === undefined ? {} : { attempts }),
+    ...(retryAt === undefined ? {} : { retryAt }),
+    ...(snoozedUntil === undefined ? {} : { snoozedUntil }),
+    ...(actor === undefined ? {} : { actor }),
+  });
+}
+
 /** One version that previously held the two-version lease of a slot. */
 export interface WorkbenchExtensionLeaseHistoryObservation {
   readonly version: string;

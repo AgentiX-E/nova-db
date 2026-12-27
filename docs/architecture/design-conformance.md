@@ -6626,6 +6626,48 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6ch corrections (Workbench alarm push frames and quiet windows)
+
+- **Implementation.** `packages/extensions/workbench/src/observability.ts` adds the closed
+  seven-name `WORKBENCH_EXTENSION_ALARM_EVENT_TYPES`, the `WorkbenchExtensionAlarmEvent` frame,
+  the `WorkbenchExtensionAlarmEventSource` host contract (`subscribe(listener)` answering a
+  detach) and `projectExtensionAlarmEvent`, which validates `seq`, `type`, `kind`,
+  `approvalId`, `at`, `deadlineAt`, optional `attempts`, `retryAt`, `snoozedUntil` and `actor`
+  and throws `E_VIEW_BAD_INPUT` on malformed input. `createWorkbenchGateway` accepts
+  `extensionAlarmEvents`; `/workbench/extensions/stream` subscribes after its initial snapshot
+  or digest resume work, forwards each pushed event as an `alarm` SSE frame without an `id`
+  line (leaving the digest resume marker untouched) and then refreshes the observation,
+  emitting a delta (or a snapshot when `delta=true` is absent) only when the digest changed.
+  Pushed frames count toward `maxEvents`; a malformed push, an observation read failure during
+  refresh or a throwing `subscribe` closes the stream with `source_error`; `finish` and
+  response close detach the subscription and a throwing detach is swallowed. `server.ts` wires
+  `extensionAlarmEvents: extensionLifecycle.approvalAlarmStream()`. The Workbench UI adds
+  `#extensions-alarm-events` (latest 12 pushed events, placeholder `No live alarm events.`),
+  renders snoozed timeline entries as `| quiet <duration> until <ISO> [quiet active|quiet
+  ended]` using the entry window and the browser clock, and refreshes the timeline from live
+  deltas without a manual refresh.
+- **Tests and evidence.** `packages/extensions/workbench/test/extension-observability.test.ts`
+  adds 4 tests (35 in the file) covering the `projectExtensionAlarmEvent` valid and invalid
+  matrices, forwarded `alarm` frames with and without a following delta, snapshot mode without
+  `delta=true`, the `maxEvents` budget stopping right after an alarm frame and after its delta,
+  malformed pushes, a throwing observation source, a throwing `subscribe`, a throwing detach,
+  a no-op detach that still receives nothing after close, and detach on client close. The
+  Chromium panel test asserts the `quiet 600ms until ... [quiet active|quiet ended]` entry
+  text, the `No live alarm events.` placeholder, and a live session in which a delivered alarm
+  scan and a near-due acknowledgement arrive as `alarm` frames and append a third timeline
+  entry with matching live event lines without clicking Refresh. `npm run verify` exits 0 with
+  1425 tests (1424 pass, one `psql` skip, zero fail), 161/161 files at or above 95 percent in
+  every dimension (130 at 100 percent; Workbench `gateway.ts` and `observability.ts`
+  100/100/100/100, `server.ts` 99.59/99.59/100/98.57, `extension-approvals.ts`
+  99.96/99.96/100/99.17, `extension-lifecycle.ts` 99.64/99.64/100/98.95), lint clean across
+  382 modules and layout gate 11 packages with zero deviations. `npm run verify:sparql`
+  readback is unchanged (positiveSyntax 68/68, negativeSyntax 41/41, queryEvaluation 327/332
+  with four RIF unsupported, updateSyntaxPositive 42/42, updateSyntaxNegative 21/21,
+  updateEvaluation 94/94; entailment rdfs 36/36, d 1/1, owl-direct 18/18, owl-rdf-based 8/8).
+- **Honest remaining.** Persistent histograms and cross-node aggregation, a paginated and
+  exportable timeline, external approval platform SLA policy sync, conditional quorum
+  escalation, distributed ledger consensus and the SuperAdmin control plane remain open.
+
 ## D-N6cg corrections (approval alarm activity timeline)
 
 - **Implementation.** `packages/node/src/http/extension-approvals.ts` raises

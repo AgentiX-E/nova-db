@@ -46,6 +46,9 @@ const extensionsEventsEl = document.querySelector('#extensions-events');
 const extensionsApprovalsEl = document.querySelector('#extensions-approvals');
 const extensionsAlarmSummaryEl = document.querySelector('#extensions-alarm-summary');
 const extensionsAlarmActivityEl = document.querySelector('#extensions-alarm-activity');
+const extensionsAlarmEventsEl = document.querySelector('#extensions-alarm-events');
+const MAX_LIVE_ALARM_EVENTS = 12;
+let extensionLiveAlarmEvents = [];
 const extensionsActionFormEl = document.querySelector('#extensions-action-form');
 const extensionsActionSlotEl = document.querySelector('#extensions-action-slot');
 const extensionsActionNameEl = document.querySelector('#extensions-action-name');
@@ -1463,6 +1466,38 @@ function formatDeadline(deadlineAt) {
   return `${Math.floor(hours / 24)}d`;
 }
 
+function formatQuietWindow(ms) {
+  if (ms < 1000) return `${ms}ms`;
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}
+
+function renderLiveAlarmEvents() {
+  if (extensionLiveAlarmEvents.length === 0) {
+    const item = document.createElement('li');
+    item.textContent = 'No live alarm events.';
+    extensionsAlarmEventsEl.replaceChildren(item);
+    return;
+  }
+  extensionsAlarmEventsEl.replaceChildren(
+    ...extensionLiveAlarmEvents.map((event) => {
+      const item = document.createElement('li');
+      const actor = typeof event.actor === 'string' ? ` | ${event.actor}` : '';
+      const quiet =
+        typeof event.snoozedUntil === 'number'
+          ? ` | quiet until ${new Date(event.snoozedUntil).toISOString()}`
+          : '';
+      item.textContent = `${new Date(event.at).toISOString()} | ${event.type} | ${event.kind} | ${event.approvalId}${actor}${quiet}`;
+      return item;
+    }),
+  );
+}
+
 function renderAlarmActivity(results) {
   const summary = results.summary;
   const metrics = results.alarmMetrics;
@@ -1474,20 +1509,24 @@ function renderAlarmActivity(results) {
     const item = document.createElement('li');
     item.textContent = 'No alarm activity.';
     extensionsAlarmActivityEl.replaceChildren(item);
+    renderLiveAlarmEvents();
     return;
   }
   extensionsAlarmActivityEl.replaceChildren(
     ...entries.map((entry) => {
       const item = document.createElement('li');
       const actor = typeof entry.actor === 'string' ? entry.actor : '-';
-      const snoozedUntil =
-        typeof entry.snoozedUntil === 'number'
-          ? ` | until ${new Date(entry.snoozedUntil).toISOString()}`
-          : '';
-      item.textContent = `${new Date(entry.at).toISOString()} | ${entry.kind} ${entry.activity} | ${entry.slotId} | ${entry.approvalId} | ${actor}${snoozedUntil}`;
+      let quiet = '';
+      if (typeof entry.snoozedUntil === 'number') {
+        const duration = Math.max(0, entry.snoozedUntil - entry.at);
+        const state = entry.snoozedUntil > Date.now() ? 'quiet active' : 'quiet ended';
+        quiet = ` | quiet ${formatQuietWindow(duration)} until ${new Date(entry.snoozedUntil).toISOString()} [${state}]`;
+      }
+      item.textContent = `${new Date(entry.at).toISOString()} | ${entry.kind} ${entry.activity} | ${entry.slotId} | ${entry.approvalId} | ${actor}${quiet}`;
       return item;
     }),
   );
+  renderLiveAlarmEvents();
 }
 
 function renderExtensions(results) {
@@ -1722,6 +1761,14 @@ function handleExtensionFrame(frame) {
     else if (line.startsWith('data:')) data += line.slice(5).trim();
   }
   if (data.length === 0) return;
+  if (eventName === 'alarm') {
+    const payload = JSON.parse(data);
+    if (payload && typeof payload === 'object') {
+      extensionLiveAlarmEvents = [...extensionLiveAlarmEvents, payload].slice(-MAX_LIVE_ALARM_EVENTS);
+      renderLiveAlarmEvents();
+    }
+    return;
+  }
   if (eventName === 'snapshot') {
     const payload = JSON.parse(data);
     extensionLiveOverview = payload.overview;

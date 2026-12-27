@@ -45,11 +45,15 @@ import {
   isExtensionObservationEventId,
   isWorkbenchExtensionApprovalState,
   parseWorkbenchExtensionApprovalDecision,
+  projectExtensionAlarmEvent,
   sliceExtensionAlarmActivity,
   sliceExtensionApprovals,
   sliceExtensionAudits,
   sliceExtensionEvents,
   summarizeExtensionObservation,
+  type WorkbenchExtensionAlarmEvent,
+  type WorkbenchExtensionAlarmEventSource,
+  WORKBENCH_EXTENSION_ALARM_EVENT_TYPES,
   type WorkbenchExtensionApprovalControl,
   type WorkbenchExtensionAuditPage,
   type WorkbenchExtensionAuditPageQuery,
@@ -871,6 +875,7 @@ function captureRoutes(
   extensionControl?: WorkbenchExtensionApprovalControl,
   extensionLifecycleControl?: WorkbenchExtensionLifecycleControl,
   extensionAuditPage?: WorkbenchExtensionAuditPageSource,
+  extensionAlarmEvents?: WorkbenchExtensionAlarmEventSource,
 ): {
   gateway: ReturnType<typeof createWorkbenchGateway>;
   routes: CapturedRoute[];
@@ -885,6 +890,7 @@ function captureRoutes(
     ...(extensionControl === undefined ? {} : { extensionControl }),
     ...(extensionLifecycleControl === undefined ? {} : { extensionLifecycleControl }),
     ...(extensionAuditPage === undefined ? {} : { extensionAuditPage }),
+    ...(extensionAlarmEvents === undefined ? {} : { extensionAlarmEvents }),
   });
   const routes: CapturedRoute[] = [];
   const host: WorkbenchGatewayHost = {
@@ -2897,4 +2903,341 @@ test('alarm activity slices, summary totals and delta frames follow the alarm ti
   assert.deepEqual([...metricsDelta.changed], ['summary', 'alarmMetrics']);
   assert.equal(summarizeExtensionObservation(acked).alarmAcknowledgements, 3);
   assert.equal(summarizeExtensionObservation(acked).alarmActors, 2);
+});
+
+function alarmEventSource(): {
+  source: WorkbenchExtensionAlarmEventSource;
+  emit(event: WorkbenchExtensionAlarmEvent): void;
+  active(): number;
+} {
+  const listeners = new Set<(event: WorkbenchExtensionAlarmEvent) => void>();
+  return {
+    source: {
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+    },
+    emit(event) {
+      for (const listener of [...listeners]) listener(event);
+    },
+    active: () => listeners.size,
+  };
+}
+
+const DELIVERED_ALARM: WorkbenchExtensionAlarmEvent = {
+  seq: 1,
+  type: 'alarm.delivered',
+  at: 31,
+  approvalId: 'appr-2',
+  kind: 'near-due',
+  deadlineAt: 40,
+};
+
+test('projectExtensionAlarmEvent validates closed alarm event fields', () => {
+  assert.deepEqual(WORKBENCH_EXTENSION_ALARM_EVENT_TYPES, [
+    'alarm.enqueued',
+    'alarm.delivered',
+    'alarm.failed',
+    'alarm.dead',
+    'alarm.cancelled',
+    'alarm.acknowledged',
+    'alarm.snoozed',
+  ]);
+  const minimal = projectExtensionAlarmEvent(DELIVERED_ALARM);
+  assert.deepEqual(minimal, DELIVERED_ALARM);
+  const full: WorkbenchExtensionAlarmEvent = {
+    seq: 7,
+    type: 'alarm.snoozed',
+    at: 10,
+    approvalId: 'appr-1',
+    kind: 'expired',
+    deadlineAt: 9,
+    attempts: 2,
+    retryAt: 12,
+    snoozedUntil: 30,
+    actor: 'ops',
+  };
+  assert.deepEqual(projectExtensionAlarmEvent(full), full);
+  const invalid: unknown[] = [
+    null,
+    { ...DELIVERED_ALARM, seq: 0 },
+    { ...DELIVERED_ALARM, seq: 1.5 },
+    { ...DELIVERED_ALARM, type: 'alarm.unknown' },
+    { ...DELIVERED_ALARM, kind: 'overdue' },
+    { ...DELIVERED_ALARM, approvalId: '' },
+    { ...DELIVERED_ALARM, at: -1 },
+    { ...DELIVERED_ALARM, deadlineAt: 'later' },
+    { ...DELIVERED_ALARM, attempts: -1 },
+    { ...DELIVERED_ALARM, retryAt: 0.5 },
+    { ...DELIVERED_ALARM, snoozedUntil: null },
+    { ...DELIVERED_ALARM, actor: '' },
+  ];
+  for (const input of invalid) {
+    assert.throws(
+      () => projectExtensionAlarmEvent(input as WorkbenchExtensionAlarmEvent),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VIEW_BAD_INPUT',
+    );
+  }
+});
+
+test('Workbench extension stream forwards pushed alarm events and refreshes the observation', () => {
+  let observation: WorkbenchExtensionObservation | null = sampleObservation();
+  const alarms = alarmEventSource();
+  const captured = captureRoutes(() => observation, undefined, undefined, undefined, alarms.source);
+  try {
+    const stream = findRoute(captured.routes, 'GET', '/workbench/extensions/stream');
+    const reply = replyOf(
+      stream.handler(
+        {},
+        context('/workbench/extensions/stream?delta=true&intervalMs=50&timeoutMs=400&maxEvents=10'),
+      ),
+    );
+    const recorder = streamRecorder();
+    reply.stream!(recorder);
+    assert.equal(alarms.active(), 1);
+    assert.equal(framesOf(recorder).length, 1);
+    assert.equal(framesOf(recorder)[0]?.event, 'snapshot');
+
+    // A pushed event that leaves the observation untouched reaches the client
+    // as an alarm frame without spending a snapshot or delta.
+    alarms.emit(DELIVERED_ALARM);
+    let frames = framesOf(recorder);
+    assert.equal(frames.length, 2);
+    assert.equal(frames[1]?.event, 'alarm');
+    assert.equal(frames[1]?.id, null);
+    assert.deepEqual(JSON.parse(frames[1]!.data), DELIVERED_ALARM);
+
+    // A pushed event that changes the observation emits the alarm frame first
+    // and then the field delta it triggered.
+    observation = {
+      ...observation,
+      alarmMetrics: {
+        acknowledgements: 3,
+        snoozes: 1,
+        actors: [
+          { actor: 'alice', acknowledgements: 1, snoozes: 1, total: 2 },
+          { actor: 'bob', acknowledgements: 1, snoozes: 0, total: 1 },
+          { actor: null, acknowledgements: 1, snoozes: 0, total: 1 },
+        ],
+      },
+      alarmActivity: [
+        ...observation.alarmActivity,
+        {
+          activity: 'acknowledged',
+          kind: 'near-due',
+          approvalId: 'appr-2',
+          slotId: 'ai',
+          deadlineAt: 40,
+          at: 31,
+          actor: 'bob',
+          snoozedUntil: null,
+        },
+      ],
+    };
+    const acknowledged: WorkbenchExtensionAlarmEvent = {
+      seq: 2,
+      type: 'alarm.acknowledged',
+      at: 31,
+      approvalId: 'appr-2',
+      kind: 'near-due',
+      deadlineAt: 40,
+      actor: 'bob',
+    };
+    alarms.emit(acknowledged);
+    frames = framesOf(recorder);
+    assert.equal(frames.length, 4);
+    assert.equal(frames[2]?.event, 'alarm');
+    assert.deepEqual(JSON.parse(frames[2]!.data), acknowledged);
+    assert.equal(frames[3]?.event, 'delta');
+    const delta = JSON.parse(frames[3]!.data) as WorkbenchExtensionStreamDelta;
+    assert.deepEqual([...delta.changed], ['summary', 'alarmMetrics', 'alarmActivity']);
+    assert.equal(frames[3]?.id, delta.digest);
+
+    recorder.emitClose();
+    assert.equal(alarms.active(), 0);
+    alarms.emit({ ...DELIVERED_ALARM, seq: 3 });
+    assert.equal(framesOf(recorder).length, 4);
+  } finally {
+    captured.cleanup();
+  }
+});
+
+test('Workbench extension stream pushes full snapshots and respects the frame budget', () => {
+  let observation: WorkbenchExtensionObservation | null = sampleObservation();
+  const alarms = alarmEventSource();
+  const captured = captureRoutes(() => observation, undefined, undefined, undefined, alarms.source);
+  try {
+    const stream = findRoute(captured.routes, 'GET', '/workbench/extensions/stream');
+    const reply = replyOf(
+      stream.handler({}, context('/workbench/extensions/stream?intervalMs=50&timeoutMs=400&maxEvents=10')),
+    );
+    const recorder = streamRecorder();
+    reply.stream!(recorder);
+    observation = {
+      ...observation,
+      alarmActivity: observation.alarmActivity.slice(0, 1),
+    };
+    alarms.emit({ ...DELIVERED_ALARM, seq: 2 });
+    const frames = framesOf(recorder);
+    assert.equal(frames.length, 3);
+    assert.equal(frames[1]?.event, 'alarm');
+    assert.equal(frames[2]?.event, 'snapshot');
+    assert.equal(JSON.parse(frames[2]!.data).overview.alarmActivity.length, 1);
+    recorder.emitClose();
+
+    // The frame budget may end right after an alarm frame, before the refresh.
+    observation = sampleObservation();
+    const budget = replyOf(
+      stream.handler({}, context('/workbench/extensions/stream?delta=true&intervalMs=50&timeoutMs=400&maxEvents=2')),
+    );
+    const budgetRecorder = streamRecorder();
+    budget.stream!(budgetRecorder);
+    assert.equal(alarms.active(), 1);
+    alarms.emit({ ...DELIVERED_ALARM, seq: 3 });
+    const budgetFrames = framesOf(budgetRecorder);
+    assert.equal(budgetFrames.length, 3);
+    assert.equal(budgetFrames[1]?.event, 'alarm');
+    assert.equal(budgetFrames[2]?.event, 'closed');
+    assert.deepEqual(JSON.parse(budgetFrames[2]!.data), { reason: 'max_events' });
+    assert.equal(alarms.active(), 0);
+
+    // The frame budget may also end on the delta that follows the alarm frame.
+    const capped = replyOf(
+      stream.handler({}, context('/workbench/extensions/stream?delta=true&intervalMs=50&timeoutMs=400&maxEvents=3')),
+    );
+    const cappedRecorder = streamRecorder();
+    capped.stream!(cappedRecorder);
+    observation = {
+      ...observation,
+      alarmActivity: observation.alarmActivity.slice(0, 1),
+    };
+    alarms.emit({ ...DELIVERED_ALARM, seq: 4 });
+    const cappedFrames = framesOf(cappedRecorder);
+    assert.equal(cappedFrames.length, 4);
+    assert.equal(cappedFrames[1]?.event, 'alarm');
+    assert.equal(cappedFrames[2]?.event, 'delta');
+    assert.deepEqual(JSON.parse(cappedFrames[3]!.data), { reason: 'max_events' });
+    assert.equal(alarms.active(), 0);
+  } finally {
+    captured.cleanup();
+  }
+});
+
+test('Workbench extension stream closes on alarm push errors and detaches defensively', () => {
+  let observation: WorkbenchExtensionObservation | null = sampleObservation();
+  const alarms = alarmEventSource();
+  let failObservation = false;
+  const captured = captureRoutes(
+    () => {
+      if (failObservation) throw new Error('observation unavailable');
+      return observation;
+    },
+    undefined,
+    undefined,
+    undefined,
+    alarms.source,
+  );
+  try {
+    const stream = findRoute(captured.routes, 'GET', '/workbench/extensions/stream');
+
+    // A malformed pushed event ends the stream with `source_error`.
+    const malformedReply = replyOf(
+      stream.handler({}, context('/workbench/extensions/stream?delta=true&intervalMs=50&timeoutMs=400&maxEvents=10')),
+    );
+    const malformedRecorder = streamRecorder();
+    malformedReply.stream!(malformedRecorder);
+    alarms.emit({ ...DELIVERED_ALARM, seq: 0 });
+    let frames = framesOf(malformedRecorder);
+    assert.equal(frames.length, 2);
+    assert.equal(frames[1]?.event, 'closed');
+    assert.deepEqual(JSON.parse(frames[1]!.data), { reason: 'source_error' });
+    assert.equal(alarms.active(), 0);
+
+    // An observation source failure while refreshing after a push also ends the stream.
+    const brokenReply = replyOf(
+      stream.handler({}, context('/workbench/extensions/stream?delta=true&intervalMs=50&timeoutMs=400&maxEvents=10')),
+    );
+    const brokenRecorder = streamRecorder();
+    brokenReply.stream!(brokenRecorder);
+    failObservation = true;
+    alarms.emit(DELIVERED_ALARM);
+    frames = framesOf(brokenRecorder);
+    assert.equal(frames.length, 3);
+    assert.equal(frames[1]?.event, 'alarm');
+    assert.equal(frames[2]?.event, 'closed');
+    assert.deepEqual(JSON.parse(frames[2]!.data), { reason: 'source_error' });
+    assert.equal(alarms.active(), 0);
+    failObservation = false;
+
+    // A host subscribe that throws closes the stream after the first frame.
+    const throwingSubscribe = captureRoutes(() => observation, undefined, undefined, undefined, {
+      subscribe() {
+        throw new Error('subscribe unavailable');
+      },
+    });
+    try {
+      const subscribeStream = findRoute(throwingSubscribe.routes, 'GET', '/workbench/extensions/stream');
+      const subscribeReply = replyOf(
+        subscribeStream.handler({}, context('/workbench/extensions/stream?delta=true&intervalMs=50&timeoutMs=400&maxEvents=10')),
+      );
+      const subscribeRecorder = streamRecorder();
+      subscribeReply.stream!(subscribeRecorder);
+      const subscribeFrames = framesOf(subscribeRecorder);
+      assert.equal(subscribeFrames[0]?.event, 'snapshot');
+      assert.equal(subscribeFrames[1]?.event, 'closed');
+      assert.deepEqual(JSON.parse(subscribeFrames[1]!.data), { reason: 'source_error' });
+    } finally {
+      throwingSubscribe.cleanup();
+    }
+
+    // A detach that throws must not disturb stream shutdown.
+    const throwingDetach = captureRoutes(() => observation, undefined, undefined, undefined, {
+      subscribe() {
+        return () => {
+          throw new Error('detach unavailable');
+        };
+      },
+    });
+    try {
+      const detachStream = findRoute(throwingDetach.routes, 'GET', '/workbench/extensions/stream');
+      const detachReply = replyOf(
+        detachStream.handler({}, context('/workbench/extensions/stream?delta=true&intervalMs=50&timeoutMs=400&maxEvents=10')),
+      );
+      const detachRecorder = streamRecorder();
+      detachReply.stream!(detachRecorder);
+      detachRecorder.emitClose();
+      assert.equal(framesOf(detachRecorder).length, 1);
+    } finally {
+      throwingDetach.cleanup();
+    }
+
+    // A host source whose detach leaves the listener attached still stops
+    // delivering once the stream closed.
+    const leakyListeners: ((event: WorkbenchExtensionAlarmEvent) => void)[] = [];
+    const leaky = captureRoutes(() => observation, undefined, undefined, undefined, {
+      subscribe(listener) {
+        leakyListeners.push(listener);
+        return () => {};
+      },
+    });
+    try {
+      const leakyStream = findRoute(leaky.routes, 'GET', '/workbench/extensions/stream');
+      const leakyReply = replyOf(
+        leakyStream.handler({}, context('/workbench/extensions/stream?delta=true&intervalMs=50&timeoutMs=400&maxEvents=10')),
+      );
+      const leakyRecorder = streamRecorder();
+      leakyReply.stream!(leakyRecorder);
+      assert.equal(framesOf(leakyRecorder).length, 1);
+      leakyRecorder.emitClose();
+      for (const listener of leakyListeners) listener({ ...DELIVERED_ALARM, seq: 5 });
+      assert.equal(framesOf(leakyRecorder).length, 1);
+    } finally {
+      leaky.cleanup();
+    }
+  } finally {
+    captured.cleanup();
+  }
 });

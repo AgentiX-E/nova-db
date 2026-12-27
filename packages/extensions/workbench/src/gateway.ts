@@ -47,9 +47,12 @@ import {
   type WorkbenchExtensionApprovalControl,
   type WorkbenchExtensionAuditPageQuery,
   type WorkbenchExtensionAuditPageSource,
+  type WorkbenchExtensionAlarmEvent,
+  type WorkbenchExtensionAlarmEventSource,
   type WorkbenchExtensionObservation,
   type WorkbenchExtensionObservationSource,
   type WorkbenchExtensionTimeWindow,
+  projectExtensionAlarmEvent,
 } from './observability.ts';
 
 /** Request context handed to Workbench route handlers by the host gateway. */
@@ -159,6 +162,15 @@ export interface WorkbenchGatewayOptions {
    * it answers `null`, the Workbench pages its bounded observation window.
    */
   readonly extensionAuditPage?: WorkbenchExtensionAuditPageSource;
+  /**
+   * Optional host push source for extension alarm lifecycle events. The
+   * composition root wires it to the node alarm stream; each pushed event is
+   * forwarded as an `alarm` SSE frame and immediately refreshes the
+   * observation, so the Workbench alarm timeline follows the push channel
+   * instead of waiting for the next poll tick. Without a source the stream
+   * keeps polling.
+   */
+  readonly extensionAlarmEvents?: WorkbenchExtensionAlarmEventSource;
 }
 
 export interface WorkbenchGateway {
@@ -549,6 +561,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             const finish = (reason: string): void => {
               closed = true;
               clearHeartbeat();
+              detachAlarms();
               writeFrame('closed', null, { reason });
               res.end();
             };
@@ -569,9 +582,51 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
               overview = snapshot.overview;
               writeFrame('delta', snapshot.digest, delta);
             };
+            let detachAlarmEvents: (() => void) | null = null;
+            const detachAlarms = (): void => {
+              const detach = detachAlarmEvents;
+              detachAlarmEvents = null;
+              if (detach === null) return;
+              try {
+                detach();
+              } catch {
+                // Detaching a host subscription must never disturb stream shutdown.
+              }
+            };
+            const emitAlarm = (input: WorkbenchExtensionAlarmEvent): void => {
+              if (closed) return;
+              let event: WorkbenchExtensionAlarmEvent;
+              try {
+                event = projectExtensionAlarmEvent(input);
+              } catch {
+                finish('source_error');
+                return;
+              }
+              emitted += 1;
+              writeFrame('alarm', null, event);
+              if (emitted >= maxEvents) {
+                finish('max_events');
+                return;
+              }
+              let observation: WorkbenchExtensionObservation | null;
+              try {
+                observation = readExtensionObservation();
+                extensionReplay.record(observation);
+              } catch {
+                finish('source_error');
+                return;
+              }
+              const snapshot = extensionObservationStreamSnapshot(observation, limit);
+              if (snapshot.digest !== digest) {
+                if (deltaEnabled) emitDelta(snapshot);
+                else emitSnapshot(snapshot);
+              }
+              if (emitted >= maxEvents) finish('max_events');
+            };
             res.on('close', () => {
               closed = true;
               clearHeartbeat();
+              detachAlarms();
             });
             const scheduleHeartbeat = (): void => {
               heartbeatTimer = setTimeout(() => {
@@ -608,6 +663,14 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
                     return;
                   }
                 }
+              }
+            }
+            if (options.extensionAlarmEvents !== undefined) {
+              try {
+                detachAlarmEvents = options.extensionAlarmEvents.subscribe(emitAlarm);
+              } catch {
+                finish('source_error');
+                return;
               }
             }
             const deadline = Date.now() + timeoutMs;

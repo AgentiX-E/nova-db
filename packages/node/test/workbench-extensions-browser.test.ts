@@ -508,7 +508,7 @@ test('workbench extension panel renders observed slots and pending approvals acc
     assert.equal(await page.locator('#extensions-alarm-activity li').count(), 2);
     assert.match(
       (await page.locator('#extensions-alarm-activity li').first().textContent()) ?? '',
-      /near-due snoozed \| ai \| .* \| ops \| until /,
+      /near-due snoozed \| ai \| .* \| ops \| quiet 600ms until .* \[quiet (active|ended)\]$/,
     );
     assert.match(
       (await page.locator('#extensions-alarm-activity li').nth(1).textContent()) ?? '',
@@ -517,6 +517,10 @@ test('workbench extension panel renders observed slots and pending approvals acc
     assert.equal(
       await page.locator('#extensions-alarm-summary').textContent(),
       'Alarm activity: acked 1, snoozed 1 across 1 actor.',
+    );
+    assert.equal(
+      await page.locator('#extensions-alarm-events').textContent(),
+      'No live alarm events.',
     );
 
     assert.equal(
@@ -818,7 +822,11 @@ test('workbench extension panel renders observed slots and pending approvals acc
     const pendingUnload = await call(ts.base, 'POST', '/control/extensions/lifecycle/ai/unload', {
       version: '1.0.0',
     });
-    assert.equal(pendingUnload.status, 202, await pendingUnload.text());
+    const pendingUnloadText = await pendingUnload.text();
+    assert.equal(pendingUnload.status, 202, pendingUnloadText);
+    const unloadApprovalId = (
+      JSON.parse(pendingUnloadText) as { results: { approval: { id: string } } }
+    ).results.approval.id;
     await page.waitForFunction(() => {
       const scope = globalThis as unknown as {
         document: {
@@ -830,6 +838,80 @@ test('workbench extension panel renders observed slots and pending approvals acc
       ).includes('ai unload 1.0.0');
     });
     assert.equal(await page.locator('#extensions-approvals li button').count(), 2);
+
+    // The alarm timeline follows the node push channel: a delivered alarm and
+    // its acknowledgement arrive as live alarm frames and refresh the activity
+    // panel without clicking Refresh. Escalating to the reviewer template puts
+    // the unload approval inside the near-due window.
+    const pushedEscalate = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/lifecycle/approvals/${unloadApprovalId}/escalate`,
+    );
+    assert.equal(pushedEscalate.status, 200, await pushedEscalate.text());
+    const pushedScan = await call(ts.base, 'POST', '/control/extensions/lifecycle/approvals/alarms');
+    const pushedScanText = await pushedScan.text();
+    assert.equal(pushedScan.status, 200, pushedScanText);
+    assert.equal(
+      ((JSON.parse(pushedScanText) as { results: { delivered: number } }).results).delivered,
+      1,
+    );
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null } | null;
+        };
+      };
+      return (
+        scope.document.querySelector('#extensions-alarm-events')?.textContent ?? ''
+      ).includes('alarm.delivered');
+    });
+    const unloadDetail = await call(
+      ts.base,
+      'GET',
+      `/control/extensions/lifecycle/approvals/${unloadApprovalId}`,
+    );
+    const unloadDetailText = await unloadDetail.text();
+    assert.equal(unloadDetail.status, 200, unloadDetailText);
+    const unloadDeadlineAt = (
+      JSON.parse(unloadDetailText) as { results: { approval: { deadlineAt: number } } }
+    ).results.approval.deadlineAt;
+    const pushedAck = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/lifecycle/approvals/${unloadApprovalId}/alarms/ack`,
+      { kind: 'near-due', deadlineAt: unloadDeadlineAt, acknowledgedBy: 'ops' },
+    );
+    assert.equal(pushedAck.status, 200, await pushedAck.text());
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null } | null;
+          querySelectorAll(selector: string): { length: number };
+        };
+      };
+      const doc = scope.document;
+      return (
+        (doc.querySelector('#extensions-alarm-events')?.textContent ?? '').includes(
+          'alarm.acknowledged',
+        ) &&
+        (doc.querySelector('#extensions-alarm-activity')?.textContent ?? '').includes(
+          'near-due acknowledged',
+        ) &&
+        doc.querySelectorAll('#extensions-alarm-activity li').length === 3
+      );
+    });
+    const pushedEvents = (await page.locator('#extensions-alarm-events').textContent()) ?? '';
+    assert.ok(pushedEvents.includes('alarm.enqueued'), pushedEvents);
+    assert.ok(pushedEvents.includes(`alarm.delivered | near-due | ${unloadApprovalId}`), pushedEvents);
+    assert.ok(
+      pushedEvents.includes(`alarm.acknowledged | near-due | ${unloadApprovalId} | ops`),
+      pushedEvents,
+    );
+    assert.match(
+      (await page.locator('#extensions-alarm-activity li').last().textContent()) ?? '',
+      new RegExp(`near-due acknowledged \\| ai \\| ${unloadApprovalId} \\| ops$`),
+    );
     assert.deepEqual(await runAxe(page), []);
 
     await waitForCondition(
