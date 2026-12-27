@@ -93,6 +93,7 @@ import {
   ExtensionReleaseGateStore,
   appendExtensionReleaseGateRecord,
   cloneExtensionReleaseGateFreezeWindow,
+  cloneExtensionReleaseSigningKeyRevocation,
   decideExtensionReleaseGate,
   extensionReleaseGateRecordFrozenUntil,
   findExtensionReleaseGateRecord,
@@ -102,9 +103,12 @@ import {
   parseExtensionReleaseGateDecisionBody,
   parseExtensionReleaseGatePolicy,
   parseExtensionReleaseGateRetryPolicy,
+  parseExtensionReleaseGateSignatureTolerancePolicy,
   parseExtensionReleaseGateWebhookSigning,
   replaceExtensionReleaseGateRecord,
+  selectExtensionReleaseGateSigningKey,
   signExtensionReleaseGateWebhook,
+  summarizeExtensionReleaseGateSigningKeys,
   type ExtensionReleaseGateAction,
   type ExtensionReleaseGateCallbackBody,
   type ExtensionReleaseGateCallbackReceipt,
@@ -117,7 +121,9 @@ import {
   type ExtensionReleaseGateRetryPolicy,
   type ExtensionReleaseGateRule,
   type ExtensionReleaseGateRuleSummary,
+  type ExtensionReleaseGateSigningKeySummary,
   type ExtensionReleaseGateSignoff,
+  type ExtensionReleaseGateSignatureToleranceOption,
   type ExtensionReleaseGateState,
   type ExtensionReleaseGateStoreOptions,
   type ExtensionReleaseGateSummary,
@@ -126,6 +132,7 @@ import {
   type ExtensionReleaseGateWebhookDeliveryContext,
   type ExtensionReleaseGateWebhookSigningOption,
   type ExtensionReleaseGateDeadLetterRedrivePolicy,
+  type ExtensionReleaseSigningKeyRevocation,
   type ResolvedExtensionReleaseGateDeadLetterRedrivePolicy,
   type ResolvedExtensionReleaseGatePolicy,
   type ResolvedExtensionReleaseGateRetryPolicy,
@@ -140,6 +147,11 @@ import {
   parseExtensionReleaseFreezeWindowToggleBody,
   type ExtensionReleaseFreezeWindowRecord,
 } from './release-freeze-windows.ts';
+import {
+  ExtensionReleaseSigningKeyRevocationStore,
+  MAX_EXTENSION_RELEASE_SIGNING_REVOCATIONS,
+  parseExtensionReleaseSigningKeyRevocationBody,
+} from './release-signing-keys.ts';
 
 /** The extension families a NovaDB node server can run, in capability order. */
 export const EXTENSION_SLOT_IDS: readonly string[] = Object.freeze([
@@ -172,6 +184,7 @@ const RELEASE_OPTION_KEYS = new Set([
   'retry',
   'webhookSigning',
   'deadLetterRedrive',
+  'signatureTolerance',
 ]);
 const MAX_CALLBACK_TOKEN_LENGTH = 256;
 const RELEASE_REFRESH_KEYS = new Set(['force']);
@@ -256,6 +269,16 @@ export interface ExtensionUpgradeSurfaceOptions {
    * keeps managed freeze windows in memory only.
    */
   readonly releaseFreezeWindowsFile?: string | null;
+  /**
+   * Durable checkpoint of signing key revocations. Omitted or `null` keeps
+   * revocations in memory only.
+   */
+  readonly releaseSigningRevocationsFile?: string | null;
+  /**
+   * Signature timestamp tolerance in ms a webhook receiver should accept.
+   * Omitted or `null` applies the default 300000 ms.
+   */
+  readonly releaseGateSignatureTolerance?: ExtensionReleaseGateSignatureToleranceOption;
   /**
    * Callback invoked once per pending approval when its deadline enters the
    * policy's `remindBeforeMs` lead time. Omitted or `null` disables reminders.
@@ -402,6 +425,8 @@ export interface ExtensionReleaseOptions {
   readonly retry?: ExtensionReleaseGateRetryPolicy | null;
   /** Optional automatic redrive policy for dead-lettered webhook recipients. */
   readonly deadLetterRedrive?: ExtensionReleaseGateDeadLetterRedrivePolicy | null;
+  /** Optional signature timestamp tolerance in ms receivers should accept. */
+  readonly signatureTolerance?: ExtensionReleaseGateSignatureToleranceOption;
 }
 
 /** Parsed `POST /control/extensions/releases/refresh` request body. */
@@ -527,10 +552,22 @@ interface ExtensionReleaseGateRuntime {
   readonly policy: ResolvedExtensionReleaseGatePolicy;
   readonly store: ExtensionReleaseGateStore | null;
   readonly windowStore: ExtensionReleaseFreezeWindowStore | null;
+  readonly revocationStore: ExtensionReleaseSigningKeyRevocationStore | null;
   readonly retry: ResolvedExtensionReleaseGateRetryPolicy;
   readonly manifest: string;
   records: ExtensionReleaseGateRecord[];
   windows: ExtensionReleaseFreezeWindowRecord[];
+  revocations: ExtensionReleaseSigningKeyRevocation[];
+}
+
+/** Public audit view of configured webhook signing keys and revocations. */
+export interface ExtensionReleaseSigningKeyAudit {
+  /** Signature timestamp tolerance in ms exposed to webhook receivers. */
+  readonly toleranceMs: number;
+  /** Effective state of each configured key at the current clock. */
+  readonly keys: readonly ExtensionReleaseGateSigningKeySummary[];
+  /** Durable revocations, oldest first. */
+  readonly revocations: readonly ExtensionReleaseSigningKeyRevocation[];
 }
 
 function declarationMap(
@@ -1151,7 +1188,11 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
       rawSigning,
       'extensionReleases.webhookSigning',
     )!;
-    webhookSigning = resolvedSigning.keys.map((key) => ({ id: key.id, secret: key.secret }));
+    webhookSigning = resolvedSigning.keys.map((key) => ({
+      id: key.id,
+      secret: key.secret,
+      ...(key.expiresAt === undefined ? {} : { expiresAt: key.expiresAt }),
+    }));
   }
   const rawCallbackToken = value['callbackToken'];
   let callbackToken: string | readonly string[] | undefined;
@@ -1175,6 +1216,14 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
           rawDeadLetterRedrive,
           'extensionReleases.deadLetterRedrive',
         )!;
+  const rawSignatureTolerance = value['signatureTolerance'];
+  const signatureTolerance =
+    rawSignatureTolerance === undefined
+      ? undefined
+      : parseExtensionReleaseGateSignatureTolerancePolicy(
+          rawSignatureTolerance,
+          'extensionReleases.signatureTolerance',
+        );
   return Object.freeze({
     manifest,
     ...(parsedPollMs === undefined ? {} : { pollMs: parsedPollMs }),
@@ -1186,6 +1235,7 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
     ...(callbackToken === undefined ? {} : { callbackToken }),
     ...(retry === undefined ? {} : { retry }),
     ...(deadLetterRedrive === undefined ? {} : { deadLetterRedrive }),
+    ...(signatureTolerance === undefined ? {} : { signatureTolerance }),
   });
 }
 
@@ -1210,6 +1260,8 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
   readonly gate: ResolvedExtensionReleaseGatePolicy | null;
   readonly gateFile: string | null;
   readonly freezeWindowsFile: string | null;
+  readonly signingRevocationsFile: string | null;
+  readonly signatureTolerance: number;
   readonly reminder: ReleaseGateReminderCallback | null;
   readonly escalation: ReleaseGateEscalationCallback | null;
   readonly webhooks: readonly ReleaseGateWebhookCallback[];
@@ -1278,6 +1330,21 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
       'must be a non-empty string or null',
     );
   }
+  const signingRevocationsFile = options.releaseSigningRevocationsFile;
+  if (
+    signingRevocationsFile !== undefined &&
+    signingRevocationsFile !== null &&
+    (typeof signingRevocationsFile !== 'string' || signingRevocationsFile.length === 0)
+  ) {
+    throw new ConfigError(
+      'extensionUpgrades.releaseSigningRevocationsFile',
+      'must be a non-empty string or null',
+    );
+  }
+  const signatureTolerance = parseExtensionReleaseGateSignatureTolerancePolicy(
+    options.releaseGateSignatureTolerance,
+    'extensionUpgrades.releaseGateSignatureTolerance',
+  );
   const reminder = options.releaseGateReminder;
   if (reminder !== undefined && reminder !== null && typeof reminder !== 'function') {
     throw new ConfigError('extensionUpgrades.releaseGateReminder', 'must be a function or null');
@@ -1316,6 +1383,8 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
     gate,
     gateFile: gateFile ?? null,
     freezeWindowsFile: freezeWindowsFile ?? null,
+    signingRevocationsFile: signingRevocationsFile ?? null,
+    signatureTolerance,
     reminder: reminder ?? null,
     escalation: escalation ?? null,
     webhooks,
@@ -1430,6 +1499,7 @@ export class ExtensionUpgradeSurface {
   readonly #releaseGateWebhooks: readonly ReleaseGateWebhookCallback[];
   readonly #releaseGateWebhookSigning: ResolvedExtensionReleaseGateWebhookSigning | null;
   readonly #releaseGateDeadLetterRedrive: ResolvedExtensionReleaseGateDeadLetterRedrivePolicy | null;
+  readonly #releaseGateSignatureTolerance: number;
   readonly #releaseGateCallbackTokens: readonly string[];
   #reminderRun: Promise<number> | null = null;
   #escalationRun: Promise<number> | null = null;
@@ -1459,6 +1529,7 @@ export class ExtensionUpgradeSurface {
     this.#releaseGateWebhooks = release.webhooks;
     this.#releaseGateWebhookSigning = release.signing;
     this.#releaseGateDeadLetterRedrive = release.deadLetterRedrive;
+    this.#releaseGateSignatureTolerance = release.signatureTolerance;
     this.#releaseGateCallbackTokens = release.tokens;
     this.#now = options.now ?? Date.now;
     this.#audit =
@@ -1582,6 +1653,10 @@ export class ExtensionUpgradeSurface {
       manifest === null || release.gate === null || release.freezeWindowsFile === null
         ? null
         : new ExtensionReleaseFreezeWindowStore({ file: release.freezeWindowsFile });
+    const revocationStore =
+      manifest === null || release.gate === null || release.signingRevocationsFile === null
+        ? null
+        : new ExtensionReleaseSigningKeyRevocationStore({ file: release.signingRevocationsFile });
     this.#releaseGate =
       manifest === null || release.gate === null
         ? null
@@ -1589,10 +1664,12 @@ export class ExtensionUpgradeSurface {
             policy: release.gate,
             store: gateStore,
             windowStore,
+            revocationStore,
             retry: release.retry,
             manifest,
             records: gateStore === null ? [] : [...gateStore.read(manifest)],
             windows: windowStore === null ? [] : [...windowStore.read(manifest)],
+            revocations: revocationStore === null ? [] : [...revocationStore.read(manifest)],
           };
     this.#release =
       manifest === null
@@ -1817,6 +1894,38 @@ export class ExtensionUpgradeSurface {
   #syncReleaseWindows(gate: ExtensionReleaseGateRuntime): void {
     if (gate.windowStore === null) return;
     gate.windows = [...gate.windowStore.read(gate.manifest)];
+  }
+
+  /** Reload signing key revocations from the shared checkpoint when configured. */
+  #syncSigningRevocations(gate: ExtensionReleaseGateRuntime): void {
+    if (gate.revocationStore === null) return;
+    gate.revocations = [...gate.revocationStore.read(gate.manifest)];
+  }
+
+  /**
+   * Run one signing key revocation mutation against a fresh view of the shared
+   * checkpoint. With a checkpoint configured the callback runs under the
+   * cross-process ledger lock and its replacement revocations are written
+   * atomically; without one the mutation stays in memory.
+   */
+  #revocationTransaction<T>(
+    gate: ExtensionReleaseGateRuntime,
+    mutate: (revocations: readonly ExtensionReleaseSigningKeyRevocation[]) => {
+      readonly revocations: readonly ExtensionReleaseSigningKeyRevocation[] | null;
+      readonly result: T;
+    },
+  ): T {
+    if (gate.revocationStore === null) {
+      const outcome = mutate(gate.revocations);
+      if (outcome.revocations !== null) gate.revocations = [...outcome.revocations];
+      return outcome.result;
+    }
+    return gate.revocationStore.update(gate.manifest, (current) => {
+      gate.revocations = [...current];
+      const outcome = mutate(current);
+      if (outcome.revocations !== null) gate.revocations = [...outcome.revocations];
+      return outcome;
+    });
   }
 
   /** Effective gate policy with enabled managed freeze windows merged in. */
@@ -2150,7 +2259,10 @@ export class ExtensionUpgradeSurface {
     const release = this.#release;
     if (release === null) return null;
     syncReleaseJournal(release);
-    if (this.#releaseGate !== null) this.#syncReleaseGate(this.#releaseGate);
+    if (this.#releaseGate !== null) {
+      this.#syncReleaseGate(this.#releaseGate);
+      this.#syncSigningRevocations(this.#releaseGate);
+    }
     const { current, previous, history } = release.journal;
     return {
       manifest: release.manifest,
@@ -2188,6 +2300,18 @@ export class ExtensionUpgradeSurface {
                 activeKeyId: this.#releaseGateWebhookSigning?.activeKeyId ?? null,
                 keyIds: (this.#releaseGateWebhookSigning?.keys ?? []).map((key) => key.id),
               },
+              signingKeys:
+                this.#releaseGateWebhookSigning === null
+                  ? []
+                  : summarizeExtensionReleaseGateSigningKeys(
+                      this.#releaseGateWebhookSigning,
+                      this.#now(),
+                      this.#releaseGate.revocations.map((entry) => entry.keyId),
+                    ),
+              signingRevocations: this.#releaseGate.revocations.map(
+                cloneExtensionReleaseSigningKeyRevocation,
+              ),
+              signatureToleranceMs: this.#releaseGateSignatureTolerance,
               deadLetterRedrive: this.#releaseGateDeadLetterRedrive,
               freezeWindows: this.#releaseGate.policy.freezeWindows.map(
                 cloneExtensionReleaseGateFreezeWindow,
@@ -2231,6 +2355,75 @@ export class ExtensionUpgradeSurface {
     if (gate === null) return [];
     this.#syncReleaseWindows(gate);
     return gate.windows.map(cloneExtensionReleaseFreezeWindowRecord);
+  }
+
+  /**
+   * Audit view of webhook signing keys: configured key states at the current
+   * clock, the exposed signature timestamp tolerance and durable revocations.
+   */
+  releaseSigningKeys(): ExtensionReleaseSigningKeyAudit {
+    const gate = this.#releaseGate;
+    if (gate === null) {
+      return { toleranceMs: this.#releaseGateSignatureTolerance, keys: [], revocations: [] };
+    }
+    this.#syncSigningRevocations(gate);
+    return {
+      toleranceMs: this.#releaseGateSignatureTolerance,
+      keys: summarizeExtensionReleaseGateSigningKeys(
+        this.#releaseGateWebhookSigning,
+        this.#now(),
+        gate.revocations.map((entry) => entry.keyId),
+      ),
+      revocations: gate.revocations.map(cloneExtensionReleaseSigningKeyRevocation),
+    };
+  }
+
+  /**
+   * Permanently revoke one configured webhook signing key on the shared
+   * control-plane ledger. Revocation is idempotent: repeating it answers the
+   * existing record. An unknown key or a node without webhook signing answers
+   * `E_NOT_FOUND`; exceeding the retained revocation limit answers
+   * `E_VALIDATION_FAILED`.
+   */
+  revokeReleaseSigningKey(body: unknown): ExtensionReleaseSigningKeyRevocation {
+    const gate = this.#requireReleaseGate();
+    const signing = this.#releaseGateWebhookSigning;
+    if (signing === null) {
+      throw new NovaError('E_NOT_FOUND', 'webhook signing is not configured on this node');
+    }
+    const parsed = parseExtensionReleaseSigningKeyRevocationBody(body);
+    if (!signing.keys.some((key) => key.id === parsed.keyId)) {
+      throw new NovaError(
+        'E_NOT_FOUND',
+        `webhook signing key ${parsed.keyId} is not configured`,
+        { keyId: parsed.keyId },
+      );
+    }
+    const now = this.#now();
+    return this.#revocationTransaction<ExtensionReleaseSigningKeyRevocation>(gate, (revocations) => {
+      const existing = revocations.find((entry) => entry.keyId === parsed.keyId);
+      if (existing !== undefined) {
+        return {
+          revocations: null,
+          result: cloneExtensionReleaseSigningKeyRevocation(existing),
+        };
+      }
+      if (revocations.length >= MAX_EXTENSION_RELEASE_SIGNING_REVOCATIONS) {
+        throw new NovaError(
+          'E_VALIDATION_FAILED',
+          `at most ${MAX_EXTENSION_RELEASE_SIGNING_REVOCATIONS} signing key revocations are retained`,
+        );
+      }
+      const record: ExtensionReleaseSigningKeyRevocation = {
+        keyId: parsed.keyId,
+        revokedAt: now,
+        ...(parsed.reason === undefined ? {} : { reason: parsed.reason }),
+      };
+      return {
+        revocations: [...revocations, record],
+        result: cloneExtensionReleaseSigningKeyRevocation(record),
+      };
+    });
   }
 
   /**
@@ -2764,7 +2957,18 @@ export class ExtensionUpgradeSurface {
     if (gate === null || webhooks.length === 0) return 0;
     const now = this.#now();
     this.#syncReleaseGate(gate);
+    this.#syncSigningRevocations(gate);
     this.#redriveDueWebhookDeadLetters(gate, now);
+    const signing = this.#releaseGateWebhookSigning;
+    const activeSigningKey =
+      signing === null
+        ? null
+        : selectExtensionReleaseGateSigningKey(
+            signing,
+            now,
+            gate.revocations.map((entry) => entry.keyId),
+          );
+    if (signing !== null && activeSigningKey === null) return 0;
     let delivered = 0;
     for (const record of [...gate.records]) {
       if (record.state !== 'pending' || record.webhookAt !== undefined) continue;
@@ -2783,15 +2987,14 @@ export class ExtensionUpgradeSurface {
         quorum: record.quorum,
         signoffs: record.signoffs.length,
       };
-      const signing = this.#releaseGateWebhookSigning;
       const signature =
         signing === null
           ? undefined
           : {
               algorithm: 'hmac-sha256' as const,
-              keyId: signing.activeKeyId,
+              keyId: activeSigningKey!.id,
               timestamp: now,
-              signature: signExtensionReleaseGateWebhook(signing.keys[0]!.secret, now, payload),
+              signature: signExtensionReleaseGateWebhook(activeSigningKey!.secret, now, payload),
             };
       for (let recipient = 0; recipient < webhooks.length; recipient += 1) {
         const previous = record.webhookDeliveries?.find((entry) => entry.recipient === recipient);

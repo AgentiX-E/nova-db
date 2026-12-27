@@ -588,6 +588,33 @@ export interface WorkbenchExtensionReleaseGateWebhookSigningObservation {
   readonly keyIds: readonly string[];
 }
 
+/** Effective lifecycle state of one configured webhook signing key. */
+export type WorkbenchExtensionReleaseGateSigningKeyStatus =
+  | 'active'
+  | 'standby'
+  | 'expired'
+  | 'revoked';
+
+/** Public state of one configured webhook signing key at the current clock. */
+export interface WorkbenchExtensionReleaseGateSigningKeyObservation {
+  /** Key id published beside signatures this key produces. */
+  readonly id: string;
+  /** Effective state: the first usable key is active, other usable keys standby. */
+  readonly status: WorkbenchExtensionReleaseGateSigningKeyStatus;
+  /** Epoch ms when the key expires, or `null` when it never expires. */
+  readonly expiresAt: number | null;
+}
+
+/** One durable revocation of a webhook signing key. */
+export interface WorkbenchExtensionReleaseSigningKeyRevocationObservation {
+  /** Key id that must no longer sign deliveries or verify signatures. */
+  readonly keyId: string;
+  /** Epoch ms when the revocation was recorded. */
+  readonly revokedAt: number;
+  /** Human-readable reason recorded beside the revocation, or `null` when unnamed. */
+  readonly reason: string | null;
+}
+
 /** One manifest-driven upgrade target held for operator approval. */
 export interface WorkbenchExtensionReleaseApprovalObservation {
   readonly id: string;
@@ -720,6 +747,12 @@ export interface WorkbenchExtensionReleaseGateObservation {
   readonly retry: WorkbenchExtensionReleaseGateRetryObservation;
   /** Configured outbound webhook signing keys, without secrets. */
   readonly webhookSigning: WorkbenchExtensionReleaseGateWebhookSigningObservation;
+  /** Effective state of each configured signing key at the current clock. */
+  readonly signingKeys: readonly WorkbenchExtensionReleaseGateSigningKeyObservation[];
+  /** Durable signing key revocations, oldest first. */
+  readonly signingRevocations: readonly WorkbenchExtensionReleaseSigningKeyRevocationObservation[];
+  /** Tolerated signature timestamp skew in ms exposed to webhook receivers. */
+  readonly signatureToleranceMs: number;
   /** Configured automatic redrive policy for dead-lettered recipients, or `null` when off. */
   readonly deadLetterRedrive: WorkbenchExtensionReleaseGateDeadLetterRedriveObservation | null;
   /** Weekly UTC or dated windows that hold back manifest-driven application. */

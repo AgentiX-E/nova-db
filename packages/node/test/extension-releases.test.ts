@@ -36,6 +36,11 @@ import {
   type ExtensionReleaseFreezeWindowRecord,
 } from '../src/http/release-freeze-windows.ts';
 import {
+  EXTENSION_RELEASE_SIGNING_REVOCATIONS_FILE,
+  EXTENSION_RELEASE_SIGNING_REVOCATIONS_SCHEMA,
+  MAX_EXTENSION_RELEASE_SIGNING_REVOCATIONS,
+} from '../src/http/release-signing-keys.ts';
+import {
   EXTENSION_RELEASE_HISTORY_SCHEMA,
   ExtensionReleaseHistoryStore,
   MAX_EXTENSION_RELEASE_HISTORY,
@@ -230,6 +235,17 @@ interface ReleaseGateRecord {
     readonly activeKeyId: string | null;
     readonly keyIds: readonly string[];
   };
+  readonly signingKeys: readonly {
+    readonly id: string;
+    readonly status: string;
+    readonly expiresAt: number | null;
+  }[];
+  readonly signingRevocations: readonly {
+    readonly keyId: string;
+    readonly revokedAt: number;
+    readonly reason?: string;
+  }[];
+  readonly signatureToleranceMs: number;
   readonly deadLetterRedrive: {
     readonly delayMs: number;
     readonly maxRedrives: number;
@@ -694,6 +710,9 @@ test('surface release options are validated before any lease or watcher exists',
     escalations: [],
     retry: { maxAttempts: 3, backoffMs: 1000 },
     webhookSigning: { activeKeyId: null, keyIds: [] },
+    signingKeys: [],
+    signingRevocations: [],
+    signatureToleranceMs: 300_000,
     deadLetterRedrive: null,
     freezeWindows: [],
     managedFreezeWindows: [],
@@ -713,6 +732,9 @@ test('surface release options are validated before any lease or watcher exists',
     escalations: [],
     retry: { maxAttempts: 3, backoffMs: 1000 },
     webhookSigning: { activeKeyId: null, keyIds: [] },
+    signingKeys: [],
+    signingRevocations: [],
+    signatureToleranceMs: 300_000,
     deadLetterRedrive: null,
     freezeWindows: [],
     managedFreezeWindows: [],
@@ -1757,7 +1779,10 @@ test('release gate holds gated manifest changes until an approval applies them',
       escalations: [],
       retry: { maxAttempts: 3, backoffMs: 1000 },
       webhookSigning: { activeKeyId: null, keyIds: [] },
-    deadLetterRedrive: null,
+      signingKeys: [],
+      signingRevocations: [],
+      signatureToleranceMs: 300_000,
+      deadLetterRedrive: null,
       freezeWindows: [],
       managedFreezeWindows: [],
       rules: [],
@@ -7217,5 +7242,582 @@ test('release gate dead-letter redrive leaves already delivered recipients untou
   } finally {
     surface.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate signing keys expire, fall back and report lifecycle status', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-signing-expiry-'));
+  const manifest = join(dir, 'releases.json');
+  let clock = 1_000;
+  const payloads: Array<Record<string, unknown>> = [];
+  const contexts: Array<{
+    readonly recipient: number;
+    readonly attempt: number;
+    readonly signature?: {
+      readonly algorithm: string;
+      readonly keyId: string;
+      readonly timestamp: number;
+      readonly signature: string;
+    };
+  }> = [];
+  const surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: { actions: ['updated'] },
+    releaseGateWebhook: (webhook, delivery) => {
+      payloads.push(webhook as unknown as Record<string, unknown>);
+      contexts.push(delivery);
+    },
+    releaseGateWebhookSigning: [
+      { id: 'k1', secret: 's1', expiresAt: 2_000 },
+      { id: 'k2', secret: 's2' },
+    ],
+    releaseGateSignatureTolerance: { toleranceMs: 120_000 },
+    releaseSigningRevocationsFile: join(dir, 'revocations.json'),
+    now: () => clock,
+  });
+  try {
+    assert.deepEqual(surface.releaseSigningKeys(), {
+      toleranceMs: 120_000,
+      keys: [
+        { id: 'k1', status: 'active', expiresAt: 2_000 },
+        { id: 'k2', status: 'standby', expiresAt: null },
+      ],
+      revocations: [],
+    });
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await surface.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await surface.refreshReleases();
+    const gate = surface.releases()!.gate!;
+    assert.equal(gate.signatureToleranceMs, 120_000);
+    assert.deepEqual(gate.signingKeys, [
+      { id: 'k1', status: 'active', expiresAt: 2_000 },
+      { id: 'k2', status: 'standby', expiresAt: null },
+    ]);
+    assert.deepEqual(gate.signingRevocations, []);
+    assert.deepEqual(gate.webhookSigning, { activeKeyId: 'k1', keyIds: ['k1', 'k2'] });
+
+    clock = 2_000;
+    assert.equal(await surface.dispatchReleaseGateWebhooks(), 1);
+    assert.equal(contexts.length, 1);
+    assert.equal(contexts[0]?.signature?.keyId, 'k2');
+    assert.equal(contexts[0]?.signature?.timestamp, 2_000);
+    assert.equal(
+      contexts[0]?.signature?.signature,
+      signExtensionReleaseGateWebhook('s2', 2_000, payloads[0]!),
+    );
+    assert.equal(
+      verifyExtensionReleaseGateWebhookSignature(
+        's2',
+        2_000,
+        payloads[0]!,
+        contexts[0]!.signature!.signature,
+      ),
+      true,
+    );
+    assert.deepEqual(surface.releaseSigningKeys().keys, [
+      { id: 'k1', status: 'expired', expiresAt: 2_000 },
+      { id: 'k2', status: 'active', expiresAt: null },
+    ]);
+  } finally {
+    surface.close();
+  }
+
+  const expiredHarness = createPorts({ timeoutMs: 0 });
+  expiredHarness.configured.set('ai', '1.0.0');
+  const expiredDir = mkdtempSync(join(tmpdir(), 'novadb-extrel-signing-expired-'));
+  const expiredManifest = join(expiredDir, 'releases.json');
+  const expiredContexts: unknown[] = [];
+  const expired = new ExtensionUpgradeSurface(expiredHarness.ports, {
+    releaseManifest: expiredManifest,
+    releaseGate: { actions: ['updated'] },
+    releaseGateWebhook: (_webhook, delivery) => {
+      expiredContexts.push(delivery);
+    },
+    releaseGateWebhookSigning: [{ id: 'k1', secret: 's1', expiresAt: 4_000 }],
+    now: () => 5_000,
+  });
+  try {
+    assert.deepEqual(expired.releaseSigningKeys(), {
+      toleranceMs: 300_000,
+      keys: [{ id: 'k1', status: 'expired', expiresAt: 4_000 }],
+      revocations: [],
+    });
+    writeManifest(expiredManifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await expired.refreshReleases();
+    writeManifest(expiredManifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await expired.refreshReleases();
+    assert.equal(await expired.dispatchReleaseGateWebhooks(), 0);
+    assert.equal(expiredContexts.length, 0);
+    const approval = expired.releases()!.gate!.approvals[0]!;
+    assert.equal(approval.state, 'pending');
+    assert.equal(approval.webhookAt, undefined);
+  } finally {
+    expired.close();
+    rmSync(expiredDir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  const offHarness = createPorts({ timeoutMs: 0 });
+  const offSurface = new ExtensionUpgradeSurface(offHarness.ports, {
+    releaseManifest: '/tmp/novadb-signing-off-releases.json',
+    releaseGate: { actions: ['updated'] },
+  });
+  try {
+    assert.deepEqual(offSurface.releaseSigningKeys(), {
+      toleranceMs: 300_000,
+      keys: [],
+      revocations: [],
+    });
+  } finally {
+    offSurface.close();
+  }
+});
+
+test('release gate signing revocations persist, share across nodes and fall back to standby keys', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-signing-revoke-'));
+  const manifest = join(dir, 'releases.json');
+  const gateFile = join(dir, EXTENSION_RELEASE_GATE_FILE);
+  const revocationsFile = join(dir, EXTENSION_RELEASE_SIGNING_REVOCATIONS_FILE);
+  let clock = 1_000;
+  const build = (
+    label: string,
+  ): {
+    readonly surface: ExtensionUpgradeSurface;
+    readonly contexts: Array<{
+      readonly recipient: number;
+      readonly attempt: number;
+      readonly signature?: {
+        readonly algorithm: string;
+        readonly keyId: string;
+        readonly timestamp: number;
+        readonly signature: string;
+      };
+    }>;
+    readonly payloads: Array<Record<string, unknown>>;
+  } => {
+    const harness = createPorts({ timeoutMs: 0 });
+    harness.configured.set('ai', '1.0.0');
+    const contexts: Array<{
+      readonly recipient: number;
+      readonly attempt: number;
+      readonly signature?: {
+        readonly algorithm: string;
+        readonly keyId: string;
+        readonly timestamp: number;
+        readonly signature: string;
+      };
+    }> = [];
+    const payloads: Array<Record<string, unknown>> = [];
+    const surface = new ExtensionUpgradeSurface(harness.ports, {
+      releaseManifest: manifest,
+      releaseGate: { actions: ['updated'] },
+      releaseGateFile: gateFile,
+      releaseSigningRevocationsFile: revocationsFile,
+      releaseGateWebhook: (webhook, delivery) => {
+        payloads.push(webhook as unknown as Record<string, unknown>);
+        contexts.push(delivery);
+      },
+      releaseGateWebhookSigning: [
+        { id: 'k1', secret: 's1' },
+        { id: 'k2', secret: 's2' },
+      ],
+      now: () => clock,
+    });
+    void label;
+    return { surface, contexts, payloads };
+  };
+  const a = build('a');
+  const b = build('b');
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await a.surface.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await a.surface.refreshReleases();
+    assert.equal(a.surface.releases()!.gate!.approvals[0]?.state, 'pending');
+
+    const revoked = b.surface.revokeReleaseSigningKey({ keyId: 'k1', reason: 'leaked secret' });
+    assert.deepEqual(revoked, { keyId: 'k1', revokedAt: 1_000, reason: 'leaked secret' });
+    const repeated = b.surface.revokeReleaseSigningKey({ keyId: 'k1', reason: 'ignored' });
+    assert.deepEqual(repeated, revoked);
+    assert.equal(b.surface.releaseSigningKeys().revocations.length, 1);
+    const onDisk = JSON.parse(readFileSync(revocationsFile, 'utf8')) as {
+      schema: number;
+      manifest: string;
+      revocations: readonly unknown[];
+    };
+    assert.equal(onDisk.schema, EXTENSION_RELEASE_SIGNING_REVOCATIONS_SCHEMA);
+    assert.equal(onDisk.manifest, manifest);
+    assert.deepEqual(onDisk.revocations, [revoked]);
+
+    const audit = a.surface.releaseSigningKeys();
+    assert.deepEqual(audit.revocations, [revoked]);
+    assert.deepEqual(audit.keys, [
+      { id: 'k1', status: 'revoked', expiresAt: null },
+      { id: 'k2', status: 'active', expiresAt: null },
+    ]);
+    assert.equal(await a.surface.dispatchReleaseGateWebhooks(), 1);
+    assert.equal(a.contexts.length, 1);
+    assert.equal(a.contexts[0]?.signature?.keyId, 'k2');
+    assert.equal(
+      a.contexts[0]?.signature?.signature,
+      signExtensionReleaseGateWebhook('s2', 1_000, a.payloads[0]!),
+    );
+    assert.equal(
+      verifyExtensionReleaseGateWebhookSignature(
+        's2',
+        1_000,
+        a.payloads[0]!,
+        a.contexts[0]!.signature!.signature,
+      ),
+      true,
+    );
+    assert.equal(a.surface.releases()!.gate!.approvals[0]?.webhookAt, 1_000);
+
+    assert.throws(
+      () => a.surface.revokeReleaseSigningKey({ keyId: 'missing' }),
+      (error: unknown) =>
+        error instanceof NovaError &&
+        error.code === 'E_NOT_FOUND' &&
+        /not configured/.test(error.message),
+    );
+    assert.throws(
+      () => a.surface.revokeReleaseSigningKey({ keyId: 'bad id' }),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+    );
+    assert.throws(
+      () => a.surface.revokeReleaseSigningKey(null),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+    );
+  } finally {
+    a.surface.close();
+    b.surface.close();
+  }
+
+  const sharedHarness = createPorts({ timeoutMs: 0 });
+  sharedHarness.configured.set('ai', '1.0.0');
+  const sharedDir = mkdtempSync(join(tmpdir(), 'novadb-extrel-signing-revoke-shared-'));
+  const sharedManifest = join(sharedDir, 'releases.json');
+  const sharedGateFile = join(sharedDir, EXTENSION_RELEASE_GATE_FILE);
+  const sharedRevocations = join(sharedDir, EXTENSION_RELEASE_SIGNING_REVOCATIONS_FILE);
+  const contexts: unknown[] = [];
+  const shared = new ExtensionUpgradeSurface(sharedHarness.ports, {
+    releaseManifest: sharedManifest,
+    releaseGate: { actions: ['updated'] },
+    releaseGateFile: sharedGateFile,
+    releaseSigningRevocationsFile: sharedRevocations,
+    releaseGateWebhook: (_webhook, delivery) => {
+      contexts.push(delivery);
+    },
+    releaseGateWebhookSigning: [
+      { id: 'k1', secret: 's1' },
+      { id: 'k2', secret: 's2' },
+    ],
+    now: () => clock,
+  });
+  try {
+    shared.revokeReleaseSigningKey({ keyId: 'k1', reason: 'leaked' });
+    const second = shared.revokeReleaseSigningKey({ keyId: 'k2' });
+    assert.deepEqual(second, { keyId: 'k2', revokedAt: 1_000 });
+    assert.equal(Object.hasOwn(second, 'reason'), false);
+    assert.deepEqual(shared.releaseSigningKeys().keys, [
+      { id: 'k1', status: 'revoked', expiresAt: null },
+      { id: 'k2', status: 'revoked', expiresAt: null },
+    ]);
+    writeManifest(sharedManifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await shared.refreshReleases();
+    writeManifest(sharedManifest, { ai: { version: '3.0.0', entry: 'ai/3.0.0/index.js' } });
+    await shared.refreshReleases();
+    assert.equal(await shared.dispatchReleaseGateWebhooks(), 0);
+    assert.equal(contexts.length, 0);
+    assert.equal(shared.releases()!.gate!.approvals[0]?.webhookAt, undefined);
+  } finally {
+    shared.close();
+    rmSync(sharedDir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  const unsigned = new ExtensionUpgradeSurface(createPorts().ports, {
+    releaseManifest: '/tmp/novadb-signing-unsigned-releases.json',
+    releaseGate: { actions: ['updated'] },
+  });
+  assert.throws(
+    () => unsigned.revokeReleaseSigningKey({ keyId: 'k1' }),
+    (error: unknown) =>
+      error instanceof NovaError &&
+      error.code === 'E_NOT_FOUND' &&
+      /webhook signing is not configured/.test(error.message),
+  );
+  unsigned.close();
+  const gateless = new ExtensionUpgradeSurface(createPorts().ports, {
+    releaseManifest: '/tmp/novadb-signing-gateless-releases.json',
+  });
+  assert.throws(
+    () => gateless.revokeReleaseSigningKey({ keyId: 'k1' }),
+    (error: unknown) =>
+      error instanceof NovaError &&
+      error.code === 'E_NOT_FOUND' &&
+      /approval gate is not configured/.test(error.message),
+  );
+  gateless.close();
+
+  const capDir = mkdtempSync(join(tmpdir(), 'novadb-extrel-signing-revoke-cap-'));
+  const capRevocations = join(capDir, 'revocations.json');
+  writeFileSync(
+    capRevocations,
+    JSON.stringify({
+      schema: EXTENSION_RELEASE_SIGNING_REVOCATIONS_SCHEMA,
+      manifest: join(capDir, 'releases.json'),
+      revocations: Array.from({ length: MAX_EXTENSION_RELEASE_SIGNING_REVOCATIONS }, (_, index) => ({
+        keyId: `old${index}`,
+        revokedAt: index + 1,
+      })),
+    }),
+    'utf8',
+  );
+  const cap = new ExtensionUpgradeSurface(createPorts().ports, {
+    releaseManifest: join(capDir, 'releases.json'),
+    releaseGate: { actions: ['updated'] },
+    releaseSigningRevocationsFile: capRevocations,
+    releaseGateWebhookSigning: [{ id: 'k1', secret: 's1' }],
+  });
+  try {
+    assert.throws(
+      () => cap.revokeReleaseSigningKey({ keyId: 'k1' }),
+      (error: unknown) =>
+        error instanceof NovaError &&
+        error.code === 'E_VALIDATION_FAILED' &&
+        /at most 32 signing key revocations are retained/.test(error.message),
+    );
+    assert.equal(cap.releaseSigningKeys().revocations.length, MAX_EXTENSION_RELEASE_SIGNING_REVOCATIONS);
+  } finally {
+    cap.close();
+    rmSync(capDir, { recursive: true, force: true });
+  }
+});
+
+test('release gate signing tolerance and revocation options validate closed shapes', () => {
+  assert.equal(
+    parseExtensionReleaseOptions({ manifest: '/m.json', signatureTolerance: 1_500 })
+      ?.signatureTolerance,
+    1_500,
+  );
+  assert.equal(
+    parseExtensionReleaseOptions({
+      manifest: '/m.json',
+      signatureTolerance: { toleranceMs: 250 },
+    })?.signatureTolerance,
+    250,
+  );
+  assert.equal(
+    parseExtensionReleaseOptions({ manifest: '/m.json', signatureTolerance: null })
+      ?.signatureTolerance,
+    300_000,
+  );
+  assert.deepEqual(
+    parseExtensionReleaseOptions({
+      manifest: '/m.json',
+      webhookSigning: [{ id: 'k', secret: 's', expiresAt: 50 }],
+    })?.webhookSigning,
+    [{ id: 'k', secret: 's', expiresAt: 50 }],
+  );
+  for (const [signatureTolerance, path] of [
+    ['always', 'extensionReleases.signatureTolerance'],
+    [-1, 'extensionReleases.signatureTolerance'],
+    [{ toleranceMs: -1 }, 'extensionReleases.signatureTolerance.toleranceMs'],
+    [{ extra: 1 }, 'extensionReleases.signatureTolerance.extra'],
+  ] as const) {
+    assert.throws(
+      () => parseExtensionReleaseOptions({ manifest: '/m.json', signatureTolerance }),
+      (error: unknown) => error instanceof ConfigError && error.path === path,
+    );
+  }
+
+  const harness = createPorts();
+  for (const releaseSigningRevocationsFile of ['', 5, false]) {
+    assert.throws(
+      () =>
+        new ExtensionUpgradeSurface(harness.ports, {
+          releaseManifest: '/tmp/releases.json',
+          releaseSigningRevocationsFile: releaseSigningRevocationsFile as unknown as string,
+        }),
+      (error: unknown) =>
+        error instanceof ConfigError &&
+        error.path === 'extensionUpgrades.releaseSigningRevocationsFile',
+    );
+  }
+  for (const releaseGateSignatureTolerance of ['x', -1, { toleranceMs: 4_000_000 }, { extra: 1 }]) {
+    assert.throws(
+      () =>
+        new ExtensionUpgradeSurface(harness.ports, {
+          releaseManifest: '/tmp/releases.json',
+          releaseGateSignatureTolerance: releaseGateSignatureTolerance as never,
+        }),
+      (error: unknown) =>
+        error instanceof ConfigError &&
+        error.path.startsWith('extensionUpgrades.releaseGateSignatureTolerance'),
+    );
+  }
+  const accepted = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: '/tmp/releases.json',
+    releaseGate: { actions: ['updated'] },
+    releaseSigningRevocationsFile: join(tmpdir(), 'novadb-signing-accepted-revocations.json'),
+    releaseGateSignatureTolerance: 0,
+  });
+  assert.equal(accepted.releaseSigningKeys().toleranceMs, 0);
+  assert.equal(accepted.releaseSigningKeys().revocations.length, 0);
+  accepted.close();
+  const gateless = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: '/tmp/releases.json',
+  });
+  assert.deepEqual(gateless.releaseSigningKeys(), {
+    toleranceMs: 300_000,
+    keys: [],
+    revocations: [],
+  });
+  gateless.close();
+  const memoryRevocations = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: '/tmp/releases.json',
+    releaseGate: { actions: ['updated'] },
+    releaseGateWebhookSigning: [{ id: 'k1', secret: 's1' }],
+  });
+  const firstRevocation = memoryRevocations.revokeReleaseSigningKey({ keyId: 'k1' });
+  assert.equal(firstRevocation.keyId, 'k1');
+  assert.equal(typeof firstRevocation.revokedAt, 'number');
+  assert.deepEqual(memoryRevocations.revokeReleaseSigningKey({ keyId: 'k1' }), firstRevocation);
+  assert.deepEqual(memoryRevocations.releaseSigningKeys(), {
+    toleranceMs: 300_000,
+    keys: [{ id: 'k1', status: 'revoked', expiresAt: null }],
+    revocations: [firstRevocation],
+  });
+  memoryRevocations.close();
+});
+
+test('signing key routes report statuses and revoke keys over HTTP', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-signing-http-'));
+  const manifest = join(dir, 'releases.json');
+  const expiresAt = Date.now() + 3_600_000;
+  const ts = await start({
+    ports: harness.ports,
+    dir,
+    releases: {
+      manifest,
+      gate: { actions: ['updated'] },
+      webhook: () => undefined,
+      webhookSigning: [
+        { id: 'k1', secret: 's1', expiresAt },
+        { id: 'k2', secret: 's2' },
+      ],
+      signatureTolerance: 90_000,
+    },
+  });
+  try {
+    assert.deepEqual(
+      resultsOf(await call(ts.base, 'GET', '/control/extensions/releases/signing-keys'))[
+        'signingKeys'
+      ],
+      {
+        toleranceMs: 90_000,
+        keys: [
+          { id: 'k1', status: 'active', expiresAt },
+          { id: 'k2', status: 'standby', expiresAt: null },
+        ],
+        revocations: [],
+      },
+    );
+    assertProblem(
+      await call(ts.base, 'GET', '/control/extensions/releases/signing-keys?limit=1'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(ts.base, 'POST', '/control/extensions/releases/signing-keys/revoke?x=1', {
+        keyId: 'k1',
+      }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(ts.base, 'POST', '/control/extensions/releases/signing-keys/revoke', {
+        keyId: 'bad id',
+      }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(ts.base, 'POST', '/control/extensions/releases/signing-keys/revoke', {
+        keyId: 'missing',
+      }),
+      404,
+      'E_NOT_FOUND',
+    );
+    const revokedResult = await call(
+      ts.base,
+      'POST',
+      '/control/extensions/releases/signing-keys/revoke',
+      { keyId: 'k1', reason: 'rotated' },
+    );
+    const revokedResults = resultsOf(revokedResult);
+    const revocation = revokedResults['revocation'] as Record<string, unknown>;
+    assert.equal(revocation['keyId'], 'k1');
+    assert.equal(revocation['reason'], 'rotated');
+    assert.equal(typeof revocation['revokedAt'], 'number');
+    const releases = revokedResults['releases'] as {
+      gate: { signingKeys: unknown; signingRevocations: unknown };
+    };
+    assert.deepEqual(releases.gate.signingKeys, [
+      { id: 'k1', status: 'revoked', expiresAt },
+      { id: 'k2', status: 'active', expiresAt: null },
+    ]);
+    assert.deepEqual(releases.gate.signingRevocations, [revocation]);
+    const onDisk = JSON.parse(
+      readFileSync(join(dir, EXTENSION_RELEASE_SIGNING_REVOCATIONS_FILE), 'utf8'),
+    ) as { schema: number; manifest: string; revocations: readonly unknown[] };
+    assert.equal(onDisk.schema, EXTENSION_RELEASE_SIGNING_REVOCATIONS_SCHEMA);
+    assert.equal(onDisk.manifest, manifest);
+    assert.deepEqual(onDisk.revocations, [revocation]);
+    assert.deepEqual(
+      resultsOf(await call(ts.base, 'GET', '/control/extensions/releases/signing-keys'))[
+        'signingKeys'
+      ],
+      {
+        toleranceMs: 90_000,
+        keys: releases.gate.signingKeys,
+        revocations: [revocation],
+      },
+    );
+  } finally {
+    await ts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  const unsignedDir = mkdtempSync(join(tmpdir(), 'novadb-extrel-signing-http-off-'));
+  const unsignedManifest = join(unsignedDir, 'releases.json');
+  const unsigned = await start({
+    ports: createPorts().ports,
+    dir: unsignedDir,
+    releases: { manifest: unsignedManifest, gate: { actions: ['updated'] } },
+  });
+  try {
+    assert.deepEqual(
+      resultsOf(await call(unsigned.base, 'GET', '/control/extensions/releases/signing-keys'))[
+        'signingKeys'
+      ],
+      { toleranceMs: 300_000, keys: [], revocations: [] },
+    );
+    assertProblem(
+      await call(unsigned.base, 'POST', '/control/extensions/releases/signing-keys/revoke', {
+        keyId: 'k1',
+      }),
+      404,
+      'E_NOT_FOUND',
+    );
+  } finally {
+    await unsigned.close();
+    rmSync(unsignedDir, { recursive: true, force: true });
   }
 });

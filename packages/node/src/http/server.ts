@@ -149,6 +149,7 @@ import {
 import { observeExtensionAuditPage, observeExtensionLifecycle } from './extension-observation.ts';
 import { EXTENSION_ROLLOUT_FILE } from './extension-rollout-ledger.ts';
 import { EXTENSION_RELEASE_FREEZE_WINDOWS_FILE } from './release-freeze-windows.ts';
+import { EXTENSION_RELEASE_SIGNING_REVOCATIONS_FILE } from './release-signing-keys.ts';
 import {
   EXTENSION_AUDIT_QUERY_KEYS,
   EXTENSION_RELEASE_GATE_FILE,
@@ -862,6 +863,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           releaseHistoryFile: join(config.dataDir, EXTENSION_RELEASE_HISTORY_FILE),
           releaseGateFile: join(config.dataDir, EXTENSION_RELEASE_GATE_FILE),
           releaseFreezeWindowsFile: join(config.dataDir, EXTENSION_RELEASE_FREEZE_WINDOWS_FILE),
+          releaseSigningRevocationsFile: join(
+            config.dataDir,
+            EXTENSION_RELEASE_SIGNING_REVOCATIONS_FILE,
+          ),
           ...(extensionReleases === null
             ? {}
             : {
@@ -893,6 +898,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                 ...(extensionReleases.deadLetterRedrive === undefined
                   ? {}
                   : { releaseGateDeadLetterRedrive: extensionReleases.deadLetterRedrive }),
+                ...(extensionReleases.signatureTolerance === undefined
+                  ? {}
+                  : { releaseGateSignatureTolerance: extensionReleases.signatureTolerance }),
               }),
         });
   const engine = Engine.open({
@@ -2828,6 +2836,23 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       };
     },
   );
+
+  router.add('GET', '/control/extensions/releases/signing-keys', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const signingKeys = releaseSurface().releaseSigningKeys();
+    return { status: 200, results: { signingKeys }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/control/extensions/releases/signing-keys/revoke', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const surface = releaseSurface();
+    const revocation = surface.revokeReleaseSigningKey(ctx.body);
+    return {
+      status: 200,
+      results: { revocation, releases: surface.releases() },
+      applied: engine.lsn,
+    };
+  });
 
   router.add('GET', '/control/extensions/releases/approvals', (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);

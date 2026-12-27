@@ -251,6 +251,9 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
     escalations: [{ beforeMs: 20000 }],
     retry: { maxAttempts: 3, backoffMs: 1000 },
     webhookSigning: { activeKeyId: null, keyIds: [] },
+    signingKeys: [],
+    signingRevocations: [],
+    signatureToleranceMs: 300_000,
     deadLetterRedrive: null,
     managedFreezeWindows: [],
     freezeWindows: [
@@ -361,6 +364,9 @@ function fakeReleaseGateObservation(): NonNullable<
     escalations: [{ beforeMs: 20000 }],
     retry: { maxAttempts: 3, backoffMs: 1000 },
     webhookSigning: { activeKeyId: null, keyIds: [] },
+    signingKeys: [],
+    signingRevocations: [],
+    signatureToleranceMs: 300_000,
     deadLetterRedrive: null,
     freezeWindows: [
       {
@@ -1342,6 +1348,15 @@ test('observeExtensionLifecycle projects webhook signing keys and dead-lettered 
   const gate: NonNullable<ExtensionReleaseStatus['gate']> = {
     ...base,
     webhookSigning: { activeKeyId: 'k2', keyIds: ['k2', 'k1'] },
+    signingKeys: [
+      { id: 'k2', status: 'active', expiresAt: null },
+      { id: 'k1', status: 'revoked', expiresAt: 5_000 },
+    ],
+    signingRevocations: [
+      { keyId: 'k1', revokedAt: 4_000, reason: 'leaked' },
+      { keyId: 'k0', revokedAt: 3_000 },
+    ],
+    signatureToleranceMs: 90_000,
     deadLetterRedrive: { delayMs: 100, maxRedrives: 2 },
     approvals: base.approvals.map((approval, index) =>
       index === 1 ? { ...approval, webhookDeadLetters: deadLetters } : approval,
@@ -1386,4 +1401,20 @@ test('observeExtensionLifecycle projects webhook signing keys and dead-lettered 
     deadLetters[0],
   );
   assert.deepEqual(observation.releases?.gate?.approvals[0]?.webhookDeadLetters, []);
+  assert.deepEqual(observation.releases?.gate?.signingKeys, gate.signingKeys);
+  assert.notEqual(observation.releases?.gate?.signingKeys, gate.signingKeys);
+  assert.notEqual(observation.releases?.gate?.signingKeys?.[0], gate.signingKeys[0]);
+  assert.deepEqual(observation.releases?.gate?.signingRevocations, [
+    { keyId: 'k1', revokedAt: 4_000, reason: 'leaked' },
+    { keyId: 'k0', revokedAt: 3_000, reason: null },
+  ]);
+  assert.notEqual(
+    observation.releases?.gate?.signingRevocations,
+    gate.signingRevocations,
+  );
+  assert.equal(
+    observation.releases?.gate?.signingRevocations?.[1] !== gate.signingRevocations[1],
+    true,
+  );
+  assert.equal(observation.releases?.gate?.signatureToleranceMs, 90_000);
 });

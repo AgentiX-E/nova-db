@@ -6654,6 +6654,58 @@ document faces over committed ontology records, with an `ontology` startup block
   routing and broadcast templates, cross-host consensus, the D-O3 experiment coverage gates, Workbench/AI
   endpoint ablations and the npm release remain open.
 
+## D-N6dh corrections (signing key expiry, revocation audit and timestamp tolerance)
+
+- **Key expiry and verification policy.** `release-gate.ts` (re-exported from `index.ts`) adds
+  `DEFAULT_EXTENSION_RELEASE_GATE_SIGNATURE_TOLERANCE_MS` (300000),
+  `MAX_EXTENSION_RELEASE_GATE_SIGNATURE_TOLERANCE_MS` (3600000),
+  `MAX_EXTENSION_RELEASE_GATE_SIGNING_REVOCATIONS` (32),
+  `MAX_EXTENSION_RELEASE_GATE_SIGNING_REVOCATION_REASON_LENGTH` (256),
+  `ExtensionReleaseGateSigningKeyStatus`, `ExtensionReleaseGateSigningKeySummary`,
+  `ExtensionReleaseSigningKeyRevocation`, `ExtensionReleaseGateSignatureRejectionReason`,
+  `ExtensionReleaseGateSignatureVerification`, `ExtensionReleaseGateWebhookVerificationInput` and
+  `ExtensionReleaseGateSignatureToleranceOption`. Webhook signing key inputs and keys accept optional
+  integer `expiresAt` epoch ms as a closed field (invalid values fail `ConfigError` at `...expiresAt`).
+  `parseExtensionReleaseGateSignatureTolerancePolicy(value, path)` validates a number, a closed
+  `{ toleranceMs? }` object or `null`/`undefined` (default 300000 ms).
+  `selectExtensionReleaseGateSigningKey(signing, now, revokedKeyIds?)` returns the first key that is
+  neither revoked nor expired; `summarizeExtensionReleaseGateSigningKeys` reports `active`, `standby`,
+  `expired` or `revoked` per key with `expiresAt`; `verifyExtensionReleaseGateWebhook` checks
+  algorithm, timestamp shape, key lookup, revocation, expiry, future/stale clock skew against the
+  tolerance and finally the constant-time HMAC, returning `{ ok, reason }`.
+- **Shared revocation ledger and surface wiring.** New `release-signing-keys.ts` provides
+  `EXTENSION_RELEASE_SIGNING_REVOCATIONS_FILE` (`extension-release-signing-revocations.json`), schema 1,
+  manifest-scoped, up to 32 oldest-first records, tolerant reads, atomic writes under the cross-process
+  ledger lock and `parseExtensionReleaseSigningKeyRevocationBody` (closed `{ keyId, reason? }`).
+  `ExtensionUpgradeSurfaceOptions` adds `releaseSigningRevocationsFile` and
+  `releaseGateSignatureTolerance`; `ExtensionReleaseOptions` adds `signatureTolerance`. The surface
+  exposes `releaseSigningKeys()` and idempotent permanent `revokeReleaseSigningKey(body)` (`E_NOT_FOUND`
+  for unknown keys or absent signing/gate, `E_VALIDATION_FAILED` at the revocation cap), signs with the
+  first usable key at dispatch time, refuses delivery when signing is configured but no key is usable,
+  and reports `gate.signingKeys`, `gate.signingRevocations` and `gate.signatureToleranceMs`.
+  `server.ts` passes the dataDir ledger file and options and registers
+  `GET /control/extensions/releases/signing-keys` and `POST /control/extensions/releases/signing-keys/revoke`.
+  Observations project all three gate fields (workbench observability types extended) and Workbench
+  renders `keys <id:status@expiry>`, `revoked ...` and `tolerance ...`.
+- **Tests and evidence.** `release-signing-keys.test.ts` adds 5 tests (body parser, cloning, store
+  option and lock-budget validation, tolerant read and capacity trimming, atomic locked update and
+  write-failure reporting); `release-gate.test.ts` grows from 31 to 33 tests (key expiry parsing,
+  selection, lifecycle summaries, full verification rejection matrix with tolerance boundaries and
+  tolerance policy validation); `extension-releases.test.ts` grows from 82 to 86 tests (expiry fallback
+  and all-unusable refusal, shared cross-node revocation ledger with standby fallback and idempotency,
+  error and capacity matrices, option validation and HTTP signing-key routes); `extension-observation.test.ts`
+  asserts the new projections. Full `npm run verify` exits 0 with 1583 tests (1582 pass, one `psql`
+  skip, 0 fail), 168/168 files at or above 95% on every dimension (136 at 100%; `release-gate.ts`,
+  `release-signing-keys.ts`, `extension-upgrades.ts`, `extension-observation.ts`, `observability.ts`
+  and `index.ts` are 100/100/100/100, `server.ts` 99.62/99.62/100/98.64), `lint: 395 modules clean`,
+  `layout-gate: 11 documented packages checked, 0 known deviations`; `npm run verify:sparql` exits 0
+  with unchanged readings.
+- **Honest remaining.** Signing key expiry, shared revocation audit and timestamp tolerance are now
+  covered for outbound release approval webhooks; reminder/escalation callback dead letters and bounded
+  automatic redrive, exponential redrive intervals, selective routing and broadcast templates,
+  cross-host consensus, the D-O3 experiment coverage gates, Workbench/AI endpoint ablations and the npm
+  release remain open.
+
 ## D-N6df corrections (webhook signing keys, dead-letter queue and replay)
 
 - **Signing keys and signatures.** `release-gate.ts` (re-exported from `index.ts`) adds

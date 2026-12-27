@@ -29,9 +29,11 @@ import type {
   WorkbenchExtensionReleaseGateFreezeWindowObservation,
   WorkbenchExtensionReleaseGateObservation,
   WorkbenchExtensionReleaseGateRuleObservation,
+  WorkbenchExtensionReleaseGateSigningKeyObservation,
   WorkbenchExtensionReleaseGateWebhookSigningObservation,
   WorkbenchExtensionReleaseHistoryEntryObservation,
   WorkbenchExtensionReleaseObservation,
+  WorkbenchExtensionReleaseSigningKeyRevocationObservation,
   WorkbenchExtensionReleaseTargetObservation,
   WorkbenchExtensionRolloutObservation,
   WorkbenchExtensionSlotObservation,
@@ -65,7 +67,11 @@ import {
   type ExtensionReleaseStatus,
   type ExtensionUpgradeSurface,
 } from './extension-upgrades.ts';
-import type { ExtensionReleaseGateFreezeWindow } from './release-gate.ts';
+import type {
+  ExtensionReleaseGateFreezeWindow,
+  ExtensionReleaseGateSigningKeySummary,
+  ExtensionReleaseSigningKeyRevocation,
+} from './release-gate.ts';
 import type { ExtensionUpgradeAuditEntry } from './upgrade-audit.ts';
 
 /**
@@ -467,6 +473,22 @@ function projectReleaseGateWebhookSigning(
   };
 }
 
+function projectReleaseGateSigningKey(
+  key: ExtensionReleaseGateSigningKeySummary,
+): WorkbenchExtensionReleaseGateSigningKeyObservation {
+  return { id: key.id, status: key.status, expiresAt: key.expiresAt };
+}
+
+function projectReleaseSigningKeyRevocation(
+  revocation: ExtensionReleaseSigningKeyRevocation,
+): WorkbenchExtensionReleaseSigningKeyRevocationObservation {
+  return {
+    keyId: revocation.keyId,
+    revokedAt: revocation.revokedAt,
+    reason: revocation.reason ?? null,
+  };
+}
+
 function projectReleaseGateFreezeWindow(
   window: ExtensionReleaseGateFreezeWindow,
 ): WorkbenchExtensionReleaseGateFreezeWindowObservation {
@@ -522,6 +544,9 @@ function projectReleaseGate(
     escalations: gate.escalations.map((step) => ({ beforeMs: step.beforeMs })),
     retry: { maxAttempts: gate.retry.maxAttempts, backoffMs: gate.retry.backoffMs },
     webhookSigning: projectReleaseGateWebhookSigning(gate.webhookSigning),
+    signingKeys: gate.signingKeys.map(projectReleaseGateSigningKey),
+    signingRevocations: gate.signingRevocations.map(projectReleaseSigningKeyRevocation),
+    signatureToleranceMs: gate.signatureToleranceMs,
     deadLetterRedrive:
       gate.deadLetterRedrive === null
         ? null

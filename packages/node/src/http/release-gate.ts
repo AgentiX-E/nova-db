@@ -141,6 +141,18 @@ export const DEFAULT_EXTENSION_RELEASE_GATE_DEAD_LETTER_MAX_REDRIVES = 3;
 /** Largest number of automatic redrives one dead-lettered recipient may spend. */
 export const MAX_EXTENSION_RELEASE_GATE_DEAD_LETTER_MAX_REDRIVES = 10;
 
+/** Default tolerated clock skew between a webhook signature timestamp and now, in ms. */
+export const DEFAULT_EXTENSION_RELEASE_GATE_SIGNATURE_TOLERANCE_MS = 300_000;
+
+/** Largest signature timestamp tolerance a verification policy may configure, in ms. */
+export const MAX_EXTENSION_RELEASE_GATE_SIGNATURE_TOLERANCE_MS = 3_600_000;
+
+/** Newest signing key revocations kept in memory and on disk. */
+export const MAX_EXTENSION_RELEASE_GATE_SIGNING_REVOCATIONS = 32;
+
+/** Longest human-readable reason attached to one signing key revocation. */
+export const MAX_EXTENSION_RELEASE_GATE_SIGNING_REVOCATION_REASON_LENGTH = 256;
+
 /** Closed pattern for webhook signing key identifiers. */
 const SIGNING_KEY_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 
@@ -496,12 +508,16 @@ export interface ExtensionReleaseGateWebhookSigningKey {
   readonly id: string;
   /** Shared secret used as the HMAC key; never exposed by summaries. */
   readonly secret: string;
+  /** Epoch ms when the key stops signing and verifying; omitted when it never expires. */
+  readonly expiresAt?: number;
 }
 
 /** Input form of one webhook signing key; the id defaults to `default`. */
 export interface ExtensionReleaseGateWebhookSigningKeyInput {
   readonly id?: string;
   readonly secret: string;
+  /** Epoch ms when the key stops signing and verifying; omitted when it never expires. */
+  readonly expiresAt?: number;
 }
 
 /** Accepted webhook signing option: bare secret, single key, or rotation list. */
@@ -554,6 +570,69 @@ export interface ExtensionReleaseGateWebhookSigningSummary {
   readonly activeKeyId: string | null;
   /** Ordered key ids, active first. */
   readonly keyIds: readonly string[];
+}
+
+/** Effective lifecycle state of one configured webhook signing key. */
+export type ExtensionReleaseGateSigningKeyStatus = 'active' | 'standby' | 'expired' | 'revoked';
+
+/** Public summary of one configured webhook signing key at the current clock. */
+export interface ExtensionReleaseGateSigningKeySummary {
+  /** Key id published beside signatures this key produces. */
+  readonly id: string;
+  /** Effective state: the first usable key is active, other usable keys standby. */
+  readonly status: ExtensionReleaseGateSigningKeyStatus;
+  /** Epoch ms when the key expires, or `null` when it never expires. */
+  readonly expiresAt: number | null;
+}
+
+/** One durable revocation of a webhook signing key, kept as an audit record. */
+export interface ExtensionReleaseSigningKeyRevocation {
+  /** Key id that must no longer sign deliveries or verify signatures. */
+  readonly keyId: string;
+  /** Epoch ms when the revocation was recorded. */
+  readonly revokedAt: number;
+  /** Optional human-readable reason for the revocation. */
+  readonly reason?: string;
+}
+
+/** Why a webhook signature was rejected; `null` means the signature is valid. */
+export type ExtensionReleaseGateSignatureRejectionReason =
+  | 'unsupported-algorithm'
+  | 'unknown-key'
+  | 'key-revoked'
+  | 'key-expired'
+  | 'future-timestamp'
+  | 'stale-timestamp'
+  | 'invalid-signature';
+
+/** Result of verifying one webhook delivery against configured keys and policy. */
+export interface ExtensionReleaseGateSignatureVerification {
+  /** `true` only when every check passes. */
+  readonly ok: boolean;
+  /** First failing check, or `null` when the signature is valid. */
+  readonly reason: ExtensionReleaseGateSignatureRejectionReason | null;
+}
+
+/** Accepted signature timestamp tolerance: a number of ms, `{ toleranceMs? }`, or `null`. */
+export type ExtensionReleaseGateSignatureToleranceOption =
+  | number
+  | { readonly toleranceMs?: number }
+  | null;
+
+/** Input of the full webhook verification helper. */
+export interface ExtensionReleaseGateWebhookVerificationInput {
+  /** Signature metadata delivered beside the payload. */
+  readonly signature: ExtensionReleaseGateWebhookSignature;
+  /** JSON payload the signature must cover. */
+  readonly payload: object;
+  /** Configured signing keys of the sender, in rotation order. */
+  readonly signing: ResolvedExtensionReleaseGateWebhookSigning;
+  /** Current epoch ms of the verifier, checked against the timestamp tolerance. */
+  readonly now: number;
+  /** Tolerated clock skew in ms; defaults to 300000 and is capped at 3600000. */
+  readonly toleranceMs?: number;
+  /** Revoked key ids that must be refused even while still configured. */
+  readonly revokedKeyIds?: readonly string[];
 }
 
 /** Validated body of the dead-letter replay control route. */
@@ -703,6 +782,12 @@ export interface ExtensionReleaseGateSummary {
   readonly retry: ResolvedExtensionReleaseGateRetryPolicy;
   /** Configured outbound webhook signing keys, without secrets. */
   readonly webhookSigning: ExtensionReleaseGateWebhookSigningSummary;
+  /** Effective state of each configured signing key at the current clock. */
+  readonly signingKeys: readonly ExtensionReleaseGateSigningKeySummary[];
+  /** Durable signing key revocations, oldest first. */
+  readonly signingRevocations: readonly ExtensionReleaseSigningKeyRevocation[];
+  /** Tolerated signature timestamp skew in ms exposed to webhook receivers. */
+  readonly signatureToleranceMs: number;
   /** Configured automatic redrive policy for dead-lettered recipients, or `null` when off. */
   readonly deadLetterRedrive: ResolvedExtensionReleaseGateDeadLetterRedrivePolicy | null;
   /** Operator-managed freeze windows stored in the shared control-plane ledger. */
@@ -1588,6 +1673,160 @@ export function verifyExtensionReleaseGateWebhookSignature(
   return timingSafeEqual(expected, presented);
 }
 
+/** Deep-clone one durable signing key revocation record. */
+export function cloneExtensionReleaseSigningKeyRevocation(
+  record: ExtensionReleaseSigningKeyRevocation,
+): ExtensionReleaseSigningKeyRevocation {
+  return {
+    keyId: record.keyId,
+    revokedAt: record.revokedAt,
+    ...(record.reason === undefined ? {} : { reason: record.reason }),
+  };
+}
+
+function validateSignatureToleranceMs(value: unknown, path: string): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > MAX_EXTENSION_RELEASE_GATE_SIGNATURE_TOLERANCE_MS
+  ) {
+    throw new ConfigError(
+      path,
+      `must be an integer in [0, ${MAX_EXTENSION_RELEASE_GATE_SIGNATURE_TOLERANCE_MS}]`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Validate the optional signature timestamp tolerance: a number of ms, an
+ * object `{ toleranceMs? }`, or `null`/`undefined` for the default 300000 ms.
+ */
+export function parseExtensionReleaseGateSignatureTolerancePolicy(
+  value: unknown,
+  path: string,
+): number {
+  if (value === undefined || value === null) {
+    return DEFAULT_EXTENSION_RELEASE_GATE_SIGNATURE_TOLERANCE_MS;
+  }
+  if (typeof value === 'number') return validateSignatureToleranceMs(value, path);
+  if (!isPlainObject(value)) {
+    throw new ConfigError(
+      path,
+      'must be a number, an object with optional "toleranceMs", or null',
+    );
+  }
+  for (const key of Object.keys(value)) {
+    if (key !== 'toleranceMs') {
+      throw new ConfigError(`${path}.${key}`, 'is not a supported signature tolerance field');
+    }
+  }
+  const raw = value['toleranceMs'];
+  return raw === undefined
+    ? DEFAULT_EXTENSION_RELEASE_GATE_SIGNATURE_TOLERANCE_MS
+    : validateSignatureToleranceMs(raw, `${path}.toleranceMs`);
+}
+
+function isSigningKeyExpired(key: ExtensionReleaseGateWebhookSigningKey, now: number): boolean {
+  return key.expiresAt !== undefined && now >= key.expiresAt;
+}
+
+/**
+ * Pick the first configured signing key that is neither revoked nor expired at
+ * `now`. Rotation lists are ordered, so an expired or revoked active key falls
+ * through to the next usable key; `null` means no key may sign right now.
+ */
+export function selectExtensionReleaseGateSigningKey(
+  signing: ResolvedExtensionReleaseGateWebhookSigning,
+  now: number,
+  revokedKeyIds: readonly string[] = [],
+): ExtensionReleaseGateWebhookSigningKey | null {
+  for (const key of signing.keys) {
+    if (revokedKeyIds.includes(key.id)) continue;
+    if (isSigningKeyExpired(key, now)) continue;
+    return key;
+  }
+  return null;
+}
+
+/**
+ * Summarize configured signing keys at `now`: revoked keys are `revoked`,
+ * expired keys are `expired`, the first remaining usable key is `active` and
+ * the other usable keys stay `standby` for receiver-side rotation.
+ */
+export function summarizeExtensionReleaseGateSigningKeys(
+  signing: ResolvedExtensionReleaseGateWebhookSigning | null,
+  now: number,
+  revokedKeyIds: readonly string[] = [],
+): readonly ExtensionReleaseGateSigningKeySummary[] {
+  if (signing === null) return [];
+  let activeSeen = false;
+  const summaries: ExtensionReleaseGateSigningKeySummary[] = [];
+  for (const key of signing.keys) {
+    let status: ExtensionReleaseGateSigningKeyStatus;
+    if (revokedKeyIds.includes(key.id)) {
+      status = 'revoked';
+    } else if (isSigningKeyExpired(key, now)) {
+      status = 'expired';
+    } else if (!activeSeen) {
+      status = 'active';
+      activeSeen = true;
+    } else {
+      status = 'standby';
+    }
+    summaries.push({ id: key.id, status, expiresAt: key.expiresAt ?? null });
+  }
+  return summaries;
+}
+
+/**
+ * Verify one outbound webhook delivery against configured keys, revocations,
+ * per-key expiry and a timestamp tolerance window. Checks run in a fixed order
+ * so callers receive the first failing reason: algorithm, timestamp shape, key
+ * lookup, revocation, expiry, clock skew, then the constant-time HMAC check.
+ */
+export function verifyExtensionReleaseGateWebhook(
+  input: ExtensionReleaseGateWebhookVerificationInput,
+): ExtensionReleaseGateSignatureVerification {
+  const toleranceMs = validateSignatureToleranceMs(
+    input.toleranceMs ?? DEFAULT_EXTENSION_RELEASE_GATE_SIGNATURE_TOLERANCE_MS,
+    'verification.toleranceMs',
+  );
+  const { signature, payload } = input;
+  if ((signature.algorithm as string) !== 'hmac-sha256') {
+    return { ok: false, reason: 'unsupported-algorithm' };
+  }
+  if (!Number.isSafeInteger(signature.timestamp)) {
+    return { ok: false, reason: 'invalid-signature' };
+  }
+  const key = input.signing.keys.find((candidate) => candidate.id === signature.keyId);
+  if (key === undefined) return { ok: false, reason: 'unknown-key' };
+  if ((input.revokedKeyIds ?? []).includes(key.id)) {
+    return { ok: false, reason: 'key-revoked' };
+  }
+  if (isSigningKeyExpired(key, input.now)) {
+    return { ok: false, reason: 'key-expired' };
+  }
+  if (signature.timestamp > input.now + toleranceMs) {
+    return { ok: false, reason: 'future-timestamp' };
+  }
+  if (input.now - signature.timestamp > toleranceMs) {
+    return { ok: false, reason: 'stale-timestamp' };
+  }
+  if (
+    !verifyExtensionReleaseGateWebhookSignature(
+      key.secret,
+      signature.timestamp,
+      payload,
+      signature.signature,
+    )
+  ) {
+    return { ok: false, reason: 'invalid-signature' };
+  }
+  return { ok: true, reason: null };
+}
+
 /**
  * Validate the optional outbound webhook signing option: a bare secret, one
  * `{ id?, secret }` key, or a rotation list of at most 8 distinct keys. The
@@ -1624,10 +1863,13 @@ export function parseExtensionReleaseGateWebhookSigning(
   for (const [index, entry] of list.entries()) {
     const entryPath = Array.isArray(value) ? `${path}[${index}]` : path;
     if (!isPlainObject(entry)) {
-      throw new ConfigError(entryPath, 'must be an object with "secret" and optional "id" fields');
+      throw new ConfigError(
+        entryPath,
+        'must be an object with "secret" and optional "id" and "expiresAt" fields',
+      );
     }
     for (const field of Object.keys(entry)) {
-      if (field !== 'id' && field !== 'secret') {
+      if (field !== 'id' && field !== 'secret' && field !== 'expiresAt') {
         throw new ConfigError(`${entryPath}.${field}`, 'is not a supported signing key field');
       }
     }
@@ -1641,6 +1883,17 @@ export function parseExtensionReleaseGateWebhookSigning(
         `must be a non-empty string of at most ${MAX_EXTENSION_RELEASE_GATE_SIGNING_SECRET_LENGTH} characters`,
       );
     }
+    const rawExpiresAt = entry['expiresAt'];
+    let expiresAt: number | undefined;
+    if (rawExpiresAt !== undefined) {
+      if (!isSafeNonNegativeInteger(rawExpiresAt)) {
+        throw new ConfigError(
+          `${entryPath}.expiresAt`,
+          'must be a non-negative integer epoch time in ms',
+        );
+      }
+      expiresAt = rawExpiresAt;
+    }
     const rawId = entry['id'];
     let id = DEFAULT_EXTENSION_RELEASE_GATE_SIGNING_KEY_ID;
     if (rawId !== undefined) {
@@ -1653,7 +1906,7 @@ export function parseExtensionReleaseGateWebhookSigning(
       throw new ConfigError(`${entryPath}.id`, `must not repeat key id ${id}`);
     }
     seen.add(id);
-    keys.push(Object.freeze({ id, secret }));
+    keys.push(Object.freeze({ id, secret, ...(expiresAt === undefined ? {} : { expiresAt }) }));
   }
   return Object.freeze({ activeKeyId: keys[0]!.id, keys: Object.freeze(keys) });
 }

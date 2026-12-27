@@ -21,10 +21,14 @@ import {
   parseExtensionReleaseGateDecisionBody,
   parseExtensionReleaseGatePolicy,
   parseExtensionReleaseGateRetryPolicy,
+  parseExtensionReleaseGateSignatureTolerancePolicy,
   parseExtensionReleaseGateWebhookSigning,
   releaseGateConditionFacts,
   replaceExtensionReleaseGateRecord,
+  selectExtensionReleaseGateSigningKey,
   signExtensionReleaseGateWebhook,
+  summarizeExtensionReleaseGateSigningKeys,
+  verifyExtensionReleaseGateWebhook,
   verifyExtensionReleaseGateWebhookSignature,
   type ExtensionReleaseGateChange,
   type ExtensionReleaseGateDecision,
@@ -2905,4 +2909,212 @@ test('release gate dead-letter redrive metadata validates and clones', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('release gate signing keys expire, select usable signers and summarize lifecycle state', () => {
+  const signing = parseExtensionReleaseGateWebhookSigning(
+    [
+      { id: 'k1', secret: 's1', expiresAt: 1_000 },
+      { id: 'k2', secret: 's2' },
+    ],
+    'signing',
+  )!;
+  assert.deepEqual(signing.keys, [
+    { id: 'k1', secret: 's1', expiresAt: 1_000 },
+    { id: 'k2', secret: 's2' },
+  ]);
+  assert.equal(Object.isFrozen(signing.keys[0]), true);
+  assert.equal('expiresAt' in signing.keys[1]!, false);
+
+  const expectExpiryError = (value: unknown, path: string): void => {
+    assert.throws(
+      () => parseExtensionReleaseGateWebhookSigning(value, 'custom.signing'),
+      (error: unknown) => error instanceof ConfigError && error.path === path,
+    );
+  };
+  for (const expiresAt of [-1, 1.5, '1000', null, Number.NaN]) {
+    expectExpiryError([{ id: 'k1', secret: 's', expiresAt }], 'custom.signing[0].expiresAt');
+  }
+  expectExpiryError({ secret: 5 }, 'custom.signing.secret');
+  expectExpiryError(7, 'custom.signing');
+
+  const payload = { approvalId: 'rel-9', toVersion: '2.0.0' };
+  const signature = {
+    algorithm: 'hmac-sha256' as const,
+    keyId: 'k1',
+    timestamp: 500,
+    signature: signExtensionReleaseGateWebhook('s1', 500, payload),
+  };
+
+  assert.equal(selectExtensionReleaseGateSigningKey(signing, 500)?.id, 'k1');
+  assert.equal(selectExtensionReleaseGateSigningKey(signing, 999)?.id, 'k1');
+  assert.equal(selectExtensionReleaseGateSigningKey(signing, 1_000)?.id, 'k2');
+  assert.equal(selectExtensionReleaseGateSigningKey(signing, 500, ['k1'])?.id, 'k2');
+  assert.equal(selectExtensionReleaseGateSigningKey(signing, 500, ['k1', 'k2']), null);
+  assert.equal(selectExtensionReleaseGateSigningKey(signing, 10_000, ['k2']), null);
+
+  assert.deepEqual(summarizeExtensionReleaseGateSigningKeys(null, 500), []);
+  assert.deepEqual(summarizeExtensionReleaseGateSigningKeys(signing, 500), [
+    { id: 'k1', status: 'active', expiresAt: 1_000 },
+    { id: 'k2', status: 'standby', expiresAt: null },
+  ]);
+  assert.deepEqual(summarizeExtensionReleaseGateSigningKeys(signing, 1_000), [
+    { id: 'k1', status: 'expired', expiresAt: 1_000 },
+    { id: 'k2', status: 'active', expiresAt: null },
+  ]);
+  assert.deepEqual(summarizeExtensionReleaseGateSigningKeys(signing, 500, ['k1']), [
+    { id: 'k1', status: 'revoked', expiresAt: 1_000 },
+    { id: 'k2', status: 'active', expiresAt: null },
+  ]);
+  assert.deepEqual(summarizeExtensionReleaseGateSigningKeys(signing, 500, ['k2']), [
+    { id: 'k1', status: 'active', expiresAt: 1_000 },
+    { id: 'k2', status: 'revoked', expiresAt: null },
+  ]);
+  assert.deepEqual(summarizeExtensionReleaseGateSigningKeys(signing, 1_000, ['k1']), [
+    { id: 'k1', status: 'revoked', expiresAt: 1_000 },
+    { id: 'k2', status: 'active', expiresAt: null },
+  ]);
+
+  assert.deepEqual(
+    verifyExtensionReleaseGateWebhook({ signature, payload, signing, now: 500 }),
+    { ok: true, reason: null },
+  );
+  assert.deepEqual(
+    verifyExtensionReleaseGateWebhook({
+      signature,
+      payload,
+      signing,
+      now: 500,
+      toleranceMs: 100,
+    }),
+    { ok: true, reason: null },
+  );
+  const at = (timestamp: number): typeof signature => ({
+    ...signature,
+    timestamp,
+    signature: signExtensionReleaseGateWebhook('s1', timestamp, payload),
+  });
+  assert.deepEqual(
+    verifyExtensionReleaseGateWebhook({
+      signature: at(400),
+      payload,
+      signing,
+      now: 500,
+      toleranceMs: 100,
+    }),
+    { ok: true, reason: null },
+  );
+  assert.deepEqual(
+    verifyExtensionReleaseGateWebhook({
+      signature: at(600),
+      payload,
+      signing,
+      now: 500,
+      toleranceMs: 100,
+    }),
+    { ok: true, reason: null },
+  );
+  assert.deepEqual(
+    verifyExtensionReleaseGateWebhook({
+      signature: at(399),
+      payload,
+      signing,
+      now: 500,
+      toleranceMs: 100,
+    }),
+    { ok: false, reason: 'stale-timestamp' },
+  );
+  assert.deepEqual(
+    verifyExtensionReleaseGateWebhook({
+      signature: at(601),
+      payload,
+      signing,
+      now: 500,
+      toleranceMs: 100,
+    }),
+    { ok: false, reason: 'future-timestamp' },
+  );
+  assert.deepEqual(
+    verifyExtensionReleaseGateWebhook({
+      signature: { ...signature, algorithm: 'sha1' as never },
+      payload,
+      signing,
+      now: 500,
+    }),
+    { ok: false, reason: 'unsupported-algorithm' },
+  );
+  assert.deepEqual(
+    verifyExtensionReleaseGateWebhook({
+      signature: { ...signature, timestamp: Number.NaN },
+      payload,
+      signing,
+      now: 500,
+    }),
+    { ok: false, reason: 'invalid-signature' },
+  );
+  assert.deepEqual(
+    verifyExtensionReleaseGateWebhook({
+      signature: { ...signature, keyId: 'missing' },
+      payload,
+      signing,
+      now: 500,
+    }),
+    { ok: false, reason: 'unknown-key' },
+  );
+  assert.deepEqual(
+    verifyExtensionReleaseGateWebhook({
+      signature,
+      payload,
+      signing,
+      now: 500,
+      revokedKeyIds: ['k1'],
+    }),
+    { ok: false, reason: 'key-revoked' },
+  );
+  assert.deepEqual(
+    verifyExtensionReleaseGateWebhook({ signature, payload, signing, now: 1_000 }),
+    { ok: false, reason: 'key-expired' },
+  );
+  assert.deepEqual(
+    verifyExtensionReleaseGateWebhook({
+      signature: { ...signature, signature: signExtensionReleaseGateWebhook('other', 500, payload) },
+      payload,
+      signing,
+      now: 500,
+    }),
+    { ok: false, reason: 'invalid-signature' },
+  );
+  assert.throws(
+    () =>
+      verifyExtensionReleaseGateWebhook({
+        signature,
+        payload,
+        signing,
+        now: 500,
+        toleranceMs: 1.5,
+      }),
+    (error: unknown) => error instanceof ConfigError && error.path === 'verification.toleranceMs',
+  );
+});
+
+test('release gate signature tolerance policy validates its closed shape', () => {
+  assert.equal(parseExtensionReleaseGateSignatureTolerancePolicy(undefined, 't'), 300_000);
+  assert.equal(parseExtensionReleaseGateSignatureTolerancePolicy(null, 't'), 300_000);
+  assert.equal(parseExtensionReleaseGateSignatureTolerancePolicy({}, 't'), 300_000);
+  assert.equal(parseExtensionReleaseGateSignatureTolerancePolicy(0, 't'), 0);
+  assert.equal(parseExtensionReleaseGateSignatureTolerancePolicy(3_600_000, 't'), 3_600_000);
+  assert.equal(parseExtensionReleaseGateSignatureTolerancePolicy({ toleranceMs: 5_000 }, 't'), 5_000);
+
+  const expectConfigError = (value: unknown, path: string): void => {
+    assert.throws(
+      () => parseExtensionReleaseGateSignatureTolerancePolicy(value, 'custom.tolerance'),
+      (error: unknown) => error instanceof ConfigError && error.path === path,
+    );
+  };
+  for (const value of [-1, 1.5, 3_600_001, '500', true, []]) {
+    expectConfigError(value, 'custom.tolerance');
+  }
+  expectConfigError({ toleranceMs: -1 }, 'custom.tolerance.toleranceMs');
+  expectConfigError({ toleranceMs: '500' }, 'custom.tolerance.toleranceMs');
+  expectConfigError({ extra: 1 }, 'custom.tolerance.extra');
 });
