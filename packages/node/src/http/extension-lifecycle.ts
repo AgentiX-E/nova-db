@@ -74,6 +74,12 @@ import {
   type ResolvedExtensionApprovalPolicy,
   type ResolvedExtensionApprovalSettings,
 } from './extension-approvals.ts';
+import {
+  ExtensionApprovalAlarmOutbox,
+  type ExtensionApprovalAlarmOutboxEntry,
+  type ExtensionApprovalAlarmOutboxStats,
+} from './extension-alarm-outbox.ts';
+import { ExtensionApprovalAlarmStream } from './extension-alarm-stream.ts';
 import { ExtensionRolloutLedger } from './extension-rollout-ledger.ts';
 import {
   ExtensionLifecycleCheckpointStore,
@@ -687,6 +693,12 @@ export interface ExtensionLifecycleSurfaceOptions {
    */
   readonly approvalSweepIntervalMs?: number;
   /**
+   * File that persists the approval alarm outbox across restarts and shares
+   * queued alarm deliveries between processes; omitted keeps the notifier in
+   * direct delivery mode without a durable queue.
+   */
+  readonly approvalAlarmOutboxFile?: string;
+  /**
    * File that persists rollout confirmations across restarts and shares them
    * between processes; omitted keeps the upstream in-process coordinator.
    * A custom `coordinator` in the settings always takes precedence.
@@ -747,6 +759,8 @@ export class ExtensionLifecycleSurface {
   readonly #approvalSweeper: ExtensionApprovalSweeper | null;
   readonly #approvalReminder: ExtensionApprovalReminder | null;
   readonly #approvalAlarm: ExtensionApprovalAlarmNotifier | null;
+  readonly #approvalAlarmOutbox: ExtensionApprovalAlarmOutbox | null;
+  readonly #approvalAlarmStream: ExtensionApprovalAlarmStream;
   readonly #checkpoint: ExtensionLifecycleCheckpointStore | null;
   readonly #eventTtlMs: number | null;
   #checkpointSlots = new Map<string, ExtensionLifecycleSlotCheckpoint>();
@@ -774,6 +788,11 @@ export class ExtensionLifecycleSurface {
       ...(parsed.approvals === undefined ? {} : { ttlMs: parsed.approvals.ttlMs }),
       ...(options.approvalFile === undefined ? {} : { file: options.approvalFile }),
     });
+    this.#approvalAlarmStream = new ExtensionApprovalAlarmStream();
+    this.#approvalAlarmOutbox =
+      options.approvalAlarmOutboxFile === undefined
+        ? null
+        : new ExtensionApprovalAlarmOutbox({ file: options.approvalAlarmOutboxFile });
     this.#approvalSweeper =
       options.approvalSweepIntervalMs === undefined
         ? null
@@ -818,6 +837,8 @@ export class ExtensionLifecycleSurface {
             nearDueMs: parsed.approvals.nearDueMs,
             maxAttempts: parsed.approvals.alarms.maxAttempts,
             backoffMs: parsed.approvals.alarms.backoffMs,
+            ...(this.#approvalAlarmOutbox === null ? {} : { outbox: this.#approvalAlarmOutbox }),
+            stream: this.#approvalAlarmStream,
           });
     this.#approvalAlarm?.start();
     const downloader =
@@ -1226,6 +1247,32 @@ export class ExtensionLifecycleSurface {
   }
 
   /**
+   * Snapshot the durable alarm outbox: every entry oldest first plus state
+   * counts. Without an outbox configured the snapshot is empty and all counts
+   * are zero.
+   */
+  approvalAlarmOutbox(): {
+    readonly entries: readonly ExtensionApprovalAlarmOutboxEntry[];
+    readonly stats: ExtensionApprovalAlarmOutboxStats;
+  } {
+    if (this.#approvalAlarmOutbox === null) {
+      return {
+        entries: Object.freeze([]),
+        stats: Object.freeze({ queued: 0, delivered: 0, dead: 0, cancelled: 0 }),
+      };
+    }
+    return {
+      entries: this.#approvalAlarmOutbox.list(),
+      stats: this.#approvalAlarmOutbox.stats(),
+    };
+  }
+
+  /** Push channel that receives approval alarm lifecycle events on this surface. */
+  approvalAlarmStream(): ExtensionApprovalAlarmStream {
+    return this.#approvalAlarmStream;
+  }
+
+  /**
    * Acknowledge a delivered approval SLA alarm window and answer the updated
    * record. The ledger validates the kind, window, delivered marker and
    * duplicate acknowledgement.
@@ -1236,9 +1283,17 @@ export class ExtensionLifecycleSurface {
     deadlineAt: number,
     acknowledgedBy?: string,
   ): ExtensionApprovalView {
-    return this.#approvalView(
+    const view = this.#approvalView(
       this.#approvalLedger.acknowledgeAlarm(approvalId, kind, deadlineAt, acknowledgedBy),
     );
+    this.#approvalAlarmStream.publish({
+      type: 'alarm.acknowledged',
+      approvalId,
+      kind,
+      deadlineAt,
+      ...(acknowledgedBy === undefined ? {} : { actor: acknowledgedBy }),
+    });
+    return view;
   }
 
   /**
@@ -1263,9 +1318,19 @@ export class ExtensionLifecycleSurface {
       }
       duration = resolveExtensionApprovalAlarmSnoozeMs(this.#approvals?.alarms, record.slotId);
     }
-    return this.#approvalView(
+    const view = this.#approvalView(
       this.#approvalLedger.snoozeAlarm(approvalId, kind, deadlineAt, duration, snoozedBy),
     );
+    const snooze = kind === 'near-due' ? view.nearDueAlarmSnooze : view.expiredAlarmSnooze;
+    this.#approvalAlarmStream.publish({
+      type: 'alarm.snoozed',
+      approvalId,
+      kind,
+      deadlineAt,
+      snoozedUntil: snooze!.snoozedUntil,
+      ...(snoozedBy === undefined ? {} : { actor: snoozedBy }),
+    });
+    return view;
   }
 
   /**

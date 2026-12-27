@@ -96,6 +96,14 @@ import {
 } from './extension-ledger-lock.ts';
 import { EXTENSION_SLOT_IDS } from './extension-upgrades.ts';
 import { EXTENSION_VERSION_PATTERN } from './upgrade-lease.ts';
+import {
+  ExtensionApprovalAlarmOutbox,
+  type ExtensionApprovalAlarmOutboxEntry,
+} from './extension-alarm-outbox.ts';
+import {
+  ExtensionApprovalAlarmStream,
+  type ExtensionApprovalAlarmEventInput,
+} from './extension-alarm-stream.ts';
 
 export type { ExtensionLifecycleAction } from '@agentix-e/db-node/extension';
 
@@ -912,6 +920,10 @@ export interface ExtensionApprovalAlarmNotifierOptions {
   readonly maxAttempts?: number;
   /** Base delay before retrying a failed alarm, doubling per attempt; defaults to one second. */
   readonly backoffMs?: number;
+  /** Durable outbox that persists queued windows before delivery; omitted keeps delivery in memory. */
+  readonly outbox?: ExtensionApprovalAlarmOutbox;
+  /** Push channel that receives alarm lifecycle events; omitted emits no events. */
+  readonly stream?: ExtensionApprovalAlarmStream;
   /** Clock used to scan and stamp alarms; defaults to `Date.now`. */
   readonly now?: () => number;
 }
@@ -4867,6 +4879,8 @@ const ALARM_NOTIFIER_OPTION_KEYS: ReadonlySet<string> = new Set([
   'nearDueMs',
   'maxAttempts',
   'backoffMs',
+  'outbox',
+  'stream',
   'now',
 ]);
 
@@ -4883,6 +4897,18 @@ const ALARM_NOTIFIER_OPTION_KEYS: ReadonlySet<string> = new Set([
  * stops retrying once the window spent its attempt budget; the retry state is
  * stored, so a restart continues the same budget. Per-record failures never
  * reject a pass.
+ *
+ * With an `outbox` configured, each due window is queued before the gate runs
+ * and every queued entry due for an attempt is drained in the same pass, so a
+ * crash between queueing and the ledger marker leaves durable work for the
+ * next pass; a crash after delivery settles silently from the ledger marker.
+ * A failed attempt updates both the ledger retry state and the queue entry,
+ * the final attempt settles the entry as `dead`, and a window that moved, a
+ * vanished record, a disabled kind or a marker refused by the ledger settles
+ * the entry as `cancelled`. Queue state never overrides the ledger, so snooze,
+ * acknowledgement and retry rules stay in one place. With or without an
+ * outbox, a configured `stream` receives one event per queue, delivery,
+ * failure, exhaustion, cancellation, acknowledgement or snooze transition.
  */
 export class ExtensionApprovalAlarmNotifier {
   readonly #ledger: ExtensionApprovalLedger;
@@ -4896,6 +4922,8 @@ export class ExtensionApprovalAlarmNotifier {
   readonly #nearDueMs: number;
   readonly #maxAttempts: number;
   readonly #backoffMs: number;
+  readonly #outbox: ExtensionApprovalAlarmOutbox | null;
+  readonly #stream: ExtensionApprovalAlarmStream | null;
   readonly #now: () => number;
   #timer: ReturnType<typeof setInterval> | null = null;
   #alarming = false;
@@ -4980,6 +5008,16 @@ export class ExtensionApprovalAlarmNotifier {
     } else {
       throw new ConfigError('extensionApprovalAlarm.now', 'must be a function');
     }
+    const outboxValue = options['outbox'];
+    if (outboxValue !== undefined && !(outboxValue instanceof ExtensionApprovalAlarmOutbox)) {
+      throw new ConfigError('extensionApprovalAlarm.outbox', 'must be an alarm outbox');
+    }
+    this.#outbox = outboxValue ?? null;
+    const streamValue = options['stream'];
+    if (streamValue !== undefined && !(streamValue instanceof ExtensionApprovalAlarmStream)) {
+      throw new ConfigError('extensionApprovalAlarm.stream', 'must be an alarm stream');
+    }
+    this.#stream = streamValue ?? null;
   }
 
   /** Whether an interval timer is currently armed. */
@@ -5050,10 +5088,149 @@ export class ExtensionApprovalAlarmNotifier {
    * windows are skipped until their snooze elapses; a failed delivery records
    * an attempt with exponential backoff and is suppressed until its retry
    * instant, and a window whose attempts reached the budget stops retrying.
-   * Per-record delivery failures never reject a pass.
+   * With an outbox configured, due windows are queued before delivery and
+   * queued work due for an attempt is drained, so a crash preserves alarms
+   * without losing the window. Per-record delivery failures never reject a
+   * pass.
    */
   async alarmDueNow(): Promise<number> {
     const now = this.#now();
+    const due = this.#dueWindows(now);
+    if (this.#outbox === null) {
+      let delivered = 0;
+      for (const entry of due) {
+        const outcome = await this.#deliverWindow(
+          entry.record,
+          entry.kind,
+          entry.deadlineAt,
+          entry.attempts,
+        );
+        if (outcome.type === 'delivered') {
+          delivered += 1;
+          this.#emit({
+            type: 'alarm.delivered',
+            approvalId: entry.record.id,
+            kind: entry.kind,
+            deadlineAt: entry.deadlineAt,
+            at: this.#now(),
+          });
+        } else if (outcome.type === 'failed') {
+          this.#emitFailure(entry.record.id, entry.kind, entry.deadlineAt, outcome, this.#now());
+        }
+      }
+      return delivered;
+    }
+    const outbox = this.#outbox;
+    for (const entry of due) {
+      const queued = outbox.enqueue({
+        approvalId: entry.record.id,
+        kind: entry.kind,
+        deadlineAt: entry.deadlineAt,
+      });
+      if (queued.created) {
+        this.#emit({
+          type: 'alarm.enqueued',
+          approvalId: entry.record.id,
+          kind: entry.kind,
+          deadlineAt: entry.deadlineAt,
+          at: now,
+        });
+      }
+    }
+    let delivered = 0;
+    for (const queued of outbox.list()) {
+      if (queued.state !== 'queued') continue;
+      const dueAt = this.#now();
+      if (queued.nextAttemptAt > dueAt) continue;
+      const record = this.#ledger.get(queued.approvalId);
+      if (record === null) {
+        this.#settleCancelled(outbox, queued, dueAt);
+        continue;
+      }
+      const deadlineAt = this.#ledger.deadlineAt(record);
+      if (
+        deadlineAt !== queued.deadlineAt ||
+        !this.#windowMatches(record, queued.kind) ||
+        !this.#kindEnabled(queued.kind)
+      ) {
+        this.#settleCancelled(outbox, queued, dueAt);
+        continue;
+      }
+      if (this.#deliveredMarker(record, queued.kind) === queued.deadlineAt) {
+        try {
+          outbox.markDelivered(queued.id, dueAt);
+        } catch {
+          // Another pass settled the entry concurrently; the ledger marker already exists.
+        }
+        continue;
+      }
+      const snooze = alarmSnoozeForWindow(
+        this.#snoozeOf(record, queued.kind),
+        queued.deadlineAt,
+      );
+      if (snooze !== null && dueAt < snooze.snoozedUntil) continue;
+      const retry = alarmRetryForWindow(this.#retryOf(record, queued.kind), queued.deadlineAt);
+      if (retry !== null) {
+        if (retry.attempts >= this.#maxAttempts) {
+          try {
+            outbox.markDead(queued.id, dueAt, retry.attempts);
+          } catch {
+            // Another pass settled the entry concurrently; the budget stays spent.
+            continue;
+          }
+          this.#emit({
+            type: 'alarm.dead',
+            approvalId: queued.approvalId,
+            kind: queued.kind,
+            deadlineAt: queued.deadlineAt,
+            attempts: retry.attempts,
+            at: dueAt,
+          });
+          continue;
+        }
+        if (dueAt < retry.retryAt) continue;
+      }
+      const attempts = retry?.attempts ?? queued.attempts;
+      const outcome = await this.#deliverWindow(record, queued.kind, queued.deadlineAt, attempts);
+      const settledAt = this.#now();
+      if (outcome.type === 'delivered') {
+        try {
+          outbox.markDelivered(queued.id, settledAt);
+        } catch {
+          // Another pass settled the entry concurrently; the ledger marker records the delivery.
+        }
+        delivered += 1;
+        this.#emit({
+          type: 'alarm.delivered',
+          approvalId: queued.approvalId,
+          kind: queued.kind,
+          deadlineAt: queued.deadlineAt,
+          at: settledAt,
+        });
+      } else if (outcome.type === 'failed') {
+        try {
+          if (outcome.dead) {
+            outbox.markDead(queued.id, settledAt, outcome.attempts);
+          } else {
+            outbox.markRetry(queued.id, settledAt, outcome.retryAt, outcome.attempts);
+          }
+        } catch {
+          // Another pass settled the entry concurrently; the ledger retry state owns the budget.
+        }
+        this.#emitFailure(queued.approvalId, queued.kind, queued.deadlineAt, outcome, settledAt);
+      } else {
+        this.#settleCancelled(outbox, queued, settledAt);
+      }
+    }
+    return delivered;
+  }
+
+  #dueWindows(now: number): Array<{
+    readonly record: ExtensionApprovalRecord;
+    readonly kind: ExtensionApprovalAlarmKind;
+    readonly deadlineAt: number;
+    readonly attempts: number;
+  }> {
     const due: Array<{
       readonly record: ExtensionApprovalRecord;
       readonly kind: ExtensionApprovalAlarmKind;
@@ -5079,41 +5256,144 @@ export class ExtensionApprovalAlarmNotifier {
         due.push({ record, kind: 'expired', deadlineAt, attempts: retry?.attempts ?? 0 });
       }
     }
-    let delivered = 0;
-    for (const entry of due) {
-      const emittedAt = this.#now();
-      const request = extensionApprovalRequestFromRecord(entry.record);
-      const alarm: ExtensionLifecycleApprovalAlarm = Object.freeze({
-        approvalId: entry.record.id,
-        kind: entry.kind,
-        requestedAt: entry.record.requestedAt,
-        deadlineAt: entry.deadlineAt,
-        emittedAt,
-        remainingMs: entry.deadlineAt - emittedAt,
-      });
-      try {
-        await this.#alarm(request, alarm);
-      } catch {
-        try {
-          this.#ledger.markAlarmFailed(
-            entry.record.id,
-            entry.kind,
-            entry.deadlineAt,
-            this.#now() + this.#backoffDelay(entry.attempts + 1),
-          );
-        } catch {
-          // The record may have been decided or escalated while the gate ran.
-        }
-        continue;
+    return due;
+  }
+
+  async #deliverWindow(
+    record: ExtensionApprovalRecord,
+    kind: ExtensionApprovalAlarmKind,
+    deadlineAt: number,
+    attempts: number,
+  ): Promise<
+    | { readonly type: 'delivered' }
+    | { readonly type: 'stale' }
+    | {
+        readonly type: 'failed';
+        readonly attempts: number;
+        readonly retryAt: number;
+        readonly dead: boolean;
       }
+  > {
+    const emittedAt = this.#now();
+    const request = extensionApprovalRequestFromRecord(record);
+    const alarm: ExtensionLifecycleApprovalAlarm = Object.freeze({
+      approvalId: record.id,
+      kind,
+      requestedAt: record.requestedAt,
+      deadlineAt,
+      emittedAt,
+      remainingMs: deadlineAt - emittedAt,
+    });
+    try {
+      await this.#alarm(request, alarm);
+    } catch {
+      const retryAt = this.#now() + this.#backoffDelay(attempts + 1);
       try {
-        this.#ledger.markAlarmed(entry.record.id, entry.kind, entry.deadlineAt);
-        delivered += 1;
+        const updated = this.#ledger.markAlarmFailed(record.id, kind, deadlineAt, retryAt);
+        const retryState =
+          kind === 'near-due' ? updated.nearDueAlarmRetry : updated.expiredAlarmRetry;
+        const failedAttempts =
+          alarmRetryForWindow(retryState, deadlineAt)?.attempts ?? attempts + 1;
+        return {
+          type: 'failed',
+          attempts: failedAttempts,
+          retryAt,
+          dead: failedAttempts >= this.#maxAttempts,
+        };
       } catch {
-        // The window moved or the record was decided while the gate ran.
+        // The record was decided or its window moved while the gate ran.
+        return { type: 'stale' };
       }
     }
-    return delivered;
+    try {
+      this.#ledger.markAlarmed(record.id, kind, deadlineAt);
+    } catch {
+      // The window moved or the record was decided while the gate ran.
+      return { type: 'stale' };
+    }
+    return { type: 'delivered' };
+  }
+
+  #emitFailure(
+    approvalId: string,
+    kind: ExtensionApprovalAlarmKind,
+    deadlineAt: number,
+    outcome: { readonly attempts: number; readonly retryAt: number; readonly dead: boolean },
+    at: number,
+  ): void {
+    if (outcome.dead) {
+      this.#emit({
+        type: 'alarm.dead',
+        approvalId,
+        kind,
+        deadlineAt,
+        attempts: outcome.attempts,
+        at,
+      });
+    } else {
+      this.#emit({
+        type: 'alarm.failed',
+        approvalId,
+        kind,
+        deadlineAt,
+        attempts: outcome.attempts,
+        retryAt: outcome.retryAt,
+        at,
+      });
+    }
+  }
+
+  #emit(input: ExtensionApprovalAlarmEventInput): void {
+    if (this.#stream !== null) this.#stream.publish(input);
+  }
+
+  #settleCancelled(
+    outbox: ExtensionApprovalAlarmOutbox,
+    entry: ExtensionApprovalAlarmOutboxEntry,
+    at: number,
+  ): void {
+    try {
+      outbox.markCancelled(entry.id, at);
+    } catch {
+      // Another pass settled the entry concurrently.
+      return;
+    }
+    this.#emit({
+      type: 'alarm.cancelled',
+      approvalId: entry.approvalId,
+      kind: entry.kind,
+      deadlineAt: entry.deadlineAt,
+      at,
+    });
+  }
+
+  #kindEnabled(kind: ExtensionApprovalAlarmKind): boolean {
+    return kind === 'near-due' ? this.#nearDue : this.#expired;
+  }
+
+  #windowMatches(record: ExtensionApprovalRecord, kind: ExtensionApprovalAlarmKind): boolean {
+    return kind === 'near-due' ? record.state === 'pending' : record.state === 'expired';
+  }
+
+  #deliveredMarker(
+    record: ExtensionApprovalRecord,
+    kind: ExtensionApprovalAlarmKind,
+  ): number | undefined {
+    return kind === 'near-due' ? record.nearDueAlarmDeadlineAt : record.expiredAlarmDeadlineAt;
+  }
+
+  #snoozeOf(
+    record: ExtensionApprovalRecord,
+    kind: ExtensionApprovalAlarmKind,
+  ): ExtensionApprovalAlarmSnooze | undefined {
+    return kind === 'near-due' ? record.nearDueAlarmSnooze : record.expiredAlarmSnooze;
+  }
+
+  #retryOf(
+    record: ExtensionApprovalRecord,
+    kind: ExtensionApprovalAlarmKind,
+  ): ExtensionApprovalAlarmRetry | undefined {
+    return kind === 'near-due' ? record.nearDueAlarmRetry : record.expiredAlarmRetry;
   }
 
   #retryDue(retry: ExtensionApprovalAlarmRetry, now: number): boolean {

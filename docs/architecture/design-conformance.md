@@ -6626,6 +6626,60 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6ce corrections (approval alarm outbox and push stream)
+
+- **Implementation.** `packages/node/src/http/extension-alarm-outbox.ts` adds
+  `EXTENSION_APPROVAL_ALARM_OUTBOX_FILE` (`extension-alarm-outbox.json`),
+  `EXTENSION_APPROVAL_ALARM_OUTBOX_SCHEMA` (1), bounded entry defaults (200, range
+  1-1000), the closed four-state set (`queued`, `delivered`, `dead`, `cancelled`),
+  `extensionApprovalAlarmOutboxEntryId`, and `ExtensionApprovalAlarmOutbox` with
+  `enqueue` (idempotent per approval/kind/deadline window, evicting the oldest settled
+  entry at capacity and answering `429 E_EXTENSION_APPROVAL_LIMIT` when every entry is
+  queued), `markDelivered`, `markRetry`, `markDead`, `markCancelled`, `list`, `get`,
+  `stats` and atomic locked file persistence with strict corrupt-document parsing.
+  `packages/node/src/http/extension-alarm-stream.ts` adds the closed seven-type event set
+  (`alarm.enqueued`, `alarm.delivered`, `alarm.failed`, `alarm.dead`, `alarm.cancelled`,
+  `alarm.acknowledged`, `alarm.snoozed`), `ExtensionApprovalAlarmStream` with monotonic
+  sequence numbers, a bounded replay window (default 256, range 1-4096), `publish`,
+  `subscribe`, `replay`, isolated subscriber callbacks and `latestSeq`/`oldestSeq`/`size`/
+  `subscriberCount`, `validateExtensionApprovalAlarmEventInput`,
+  `parseExtensionApprovalAlarmStreamOptions` (closed keys `maxEvents`, `timeoutMs`,
+  `heartbeatMs`; `Last-Event-ID` invalid, negative or ahead answers
+  `409 E_RESUME_UNAVAILABLE`), and `pipeExtensionApprovalAlarmStream` (subscribes before
+  replay, `id:`-stamped `alarm` frames, `: heartbeat` comments, id-less `closed` frame
+  with `max_events` or `timeout`, subscriber and timer cleanup on close).
+- **Notifier, surface and routes.** `ExtensionApprovalAlarmNotifier` accepts `outbox` and
+  `stream`, queues due windows before delivery, drains queued entries due for an attempt
+  (crash leftovers, pre-marked deliveries settled silently, stale windows, disabled kinds,
+  vanished records, active snoozes, future retries and pre-spent retry budgets), updates
+  the outbox and ledger together on delivery, retry, exhaustion and cancellation, emits
+  one event per transition, and never lets subscriber or concurrent settlement failures
+  reject a pass; the ledger schema stays 9. `ExtensionLifecycleSurface` accepts
+  `approvalAlarmOutboxFile`, exposes `approvalAlarmOutbox()` and
+  `approvalAlarmStream()`, and publishes acknowledgement and snooze events.
+  `server.ts` persists `<dataDir>/extension-alarm-outbox.json` and adds
+  `GET /control/extensions/lifecycle/approvals/alarms/outbox` (`{entries, stats}`) and
+  `GET /control/extensions/lifecycle/approvals/alarms/stream`.
+- **Tests and evidence.** `packages/node/test/extension-alarm-outbox-stream.test.ts`
+  adds 15 real tests: outbox validation, idempotent enqueue, transitions and settled
+  eviction; locked persistence across instances with corrupt-document and read/write
+  failure matrices; event validation, bounded replay and subscriber isolation; SSE query
+  and resume parsing; pipe replay/live frames, limit/timeout/heartbeat handling and
+  close detachment over fake and raw socket responses; notifier durable retry across a
+  simulated restart; dead-lettering with a single terminal event; stale, vanished,
+  disabled, snoozed, future-retry and pre-marked outbox work; concurrent settlement
+  races; direct-mode events; lifecycle surface durable outbox and ack/snooze/expired
+  events; and two real HTTP suites for live streaming, `Last-Event-ID` replay, outbox
+  snapshots, idle heartbeats/timeouts and route error matrices. `npm run verify` exits 0
+  with 1408 tests (1407 pass, one `psql` skip, zero fail), 161/161 files at or above 95 percent in every dimension (130 at 100 percent; `extension-alarm-outbox.ts` 100/100/100/100, `extension-alarm-stream.ts` 100/100/100/99.12, `extension-approvals.ts` 99.96/99.96/100/99.26, `extension-lifecycle.ts` 99.64/99.64/100/98.94, `server.ts` 99.58/99.58/100/98.57), lint clean across 380 modules and layout gate 11 packages with zero deviations; `npm run verify:sparql` exits 0 with positiveSyntax 68/68,
+  negativeSyntax 41/41, queryEvaluation 327/332 (four RIF unsupported),
+  updateSyntaxPositive 42/42, updateSyntaxNegative 21/21, updateEvaluation 94/94 and
+  entailment rdfs 36/36, d 1/1, owl-direct 18/18, owl-rdf-based 8/8 (readback unchanged).
+- **Honest remaining.** Quiet-hour windows and acknowledgement/snooze time series with
+  actor dimensions, a Workbench alarm timeline consuming the push channel, persistent
+  histograms and cross-node aggregation, external SLA policy sync, distributed ledger
+  consensus and the SuperAdmin control plane remain open.
+
 ## D-N6cd corrections (approval alarm snooze policies and acknowledgement metrics)
 
 - **Implementation.** `packages/node/src/http/extension-approvals.ts` adds

@@ -125,6 +125,12 @@ import {
   parseExtensionApprovalAlarmAckBody,
   parseExtensionApprovalAlarmSnoozeBody,
 } from './extension-approvals.ts';
+import { EXTENSION_APPROVAL_ALARM_OUTBOX_FILE } from './extension-alarm-outbox.ts';
+import {
+  EXTENSION_APPROVAL_ALARM_STREAM_QUERY_KEYS,
+  parseExtensionApprovalAlarmStreamOptions,
+  pipeExtensionApprovalAlarmStream,
+} from './extension-alarm-stream.ts';
 import {
   EXTENSION_APPROVAL_FILE,
   EXTENSION_LIFECYCLE_CHECKPOINT_FILE,
@@ -848,6 +854,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           {
             approvalFile: join(config.dataDir, EXTENSION_APPROVAL_FILE),
             approvalSweepIntervalMs: DEFAULT_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS,
+            approvalAlarmOutboxFile: join(config.dataDir, EXTENSION_APPROVAL_ALARM_OUTBOX_FILE),
             rolloutFile: join(config.dataDir, EXTENSION_ROLLOUT_FILE),
             lifecycleFile: join(config.dataDir, EXTENSION_LIFECYCLE_CHECKPOINT_FILE),
           },
@@ -2786,6 +2793,31 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     const delivered = await lifecycleOrThrow().deliverApprovalAlarms();
     return { status: 200, results: { delivered }, applied: engine.lsn };
+  });
+
+  router.add('GET', '/control/extensions/lifecycle/approvals/alarms/outbox', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const outbox = lifecycleOrThrow().approvalAlarmOutbox();
+    return { status: 200, results: outbox, applied: engine.lsn };
+  });
+
+  router.add('GET', '/control/extensions/lifecycle/approvals/alarms/stream', (_params, ctx) => {
+    checkQueryKeys(ctx.url, EXTENSION_APPROVAL_ALARM_STREAM_QUERY_KEYS);
+    const surface = lifecycleOrThrow();
+    const stream = surface.approvalAlarmStream();
+    const streamOptions = parseExtensionApprovalAlarmStreamOptions(
+      ctx.url,
+      headerValue(ctx.headers['last-event-id']),
+      stream,
+    );
+    return {
+      status: 200,
+      applied: engine.lsn,
+      stream: (res) => {
+        pipeExtensionApprovalAlarmStream(stream, streamOptions, res);
+        return Promise.resolve();
+      },
+    };
   });
 
   router.add('GET', '/control/extensions/lifecycle/approvals/:approvalId', (params, ctx) => {

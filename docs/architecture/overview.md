@@ -1944,6 +1944,39 @@ counting only acknowledgements of the current deadline window and snoozes whose
 `snoozedUntil` has not elapsed; observations project the four counters and the
 Workbench summary adds `acked` and `snoozed` counts. The ledger schema remains 9.
 
+Approval alarm outbox and push stream (D-N6ce) add a durable outbound queue and a live
+event channel to the alarm subsystem. `extension-alarm-outbox.ts` defines
+`EXTENSION_APPROVAL_ALARM_OUTBOX_FILE` (`extension-alarm-outbox.json`), outbox schema 1,
+a bounded entry cap (default 200, range 1-1000) and `ExtensionApprovalAlarmOutbox`, which
+keys one entry per `(approvalId, kind, deadlineAt)` window, returns an existing entry
+unchanged on re-enqueue, evicts the oldest settled entry at capacity (a queue full of
+queued entries answers `429 E_EXTENSION_APPROVAL_LIMIT`), and tracks `queued`,
+`delivered`, `dead` and `cancelled` entries. With `file` configured every read reloads the
+document and every mutation holds the shared ledger lock around reload and atomic
+write-back; corrupt documents answer `E_EXTENSION_APPROVAL_STORE_CORRUPT` and I/O
+failures answer `E_EXTENSION_APPROVAL_STORE_FAILED`. `extension-alarm-stream.ts` supplies
+the closed seven-type event set (`alarm.enqueued`, `alarm.delivered`, `alarm.failed`,
+`alarm.dead`, `alarm.cancelled`, `alarm.acknowledged`, `alarm.snoozed`),
+`ExtensionApprovalAlarmStream` with monotonic sequence numbers, a bounded replay window
+(default 256, range 1-4096) and isolated subscribers, plus SSE request parsing (closed
+keys `maxEvents`, `timeoutMs`, `heartbeatMs`, defaults 100/30000/15000) where
+`Last-Event-ID` must name a sequence the stream has already reached or answers
+`409 E_RESUME_UNAVAILABLE`. The pipe subscribes before replaying so no event can fall
+between replay and live traffic, writes `id:`-stamped `alarm` frames, `: heartbeat`
+comments and an id-less `closed` frame carrying `max_events` or `timeout`.
+`ExtensionApprovalAlarmNotifier` accepts `outbox` and `stream`: with an outbox it queues
+every due window before delivery and drains existing queued entries due for an attempt
+(crash leftovers, skipped snoozes, future retries, stale windows, pre-marked deliveries),
+settles delivered, deadline-exhausted and cancelled entries from the ledger's markers and
+retry budget, and emits one event per transition; the ledger schema stays 9.
+`ExtensionLifecycleSurface` accepts `approvalAlarmOutboxFile`, exposes
+`approvalAlarmOutbox()` and `approvalAlarmStream()`, and publishes acknowledgement and
+snooze events; the control API adds
+`GET /control/extensions/lifecycle/approvals/alarms/outbox` (`{entries, stats}`) and
+`GET /control/extensions/lifecycle/approvals/alarms/stream` (SSE with `Last-Event-ID`
+replay and the same closed frame rules), and a server persists the outbox at
+`<dataDir>/extension-alarm-outbox.json`.
+
 Approval alarm acknowledgements and snooze windows (D-N6cc) let operators confirm a
 delivered SLA alarm or suppress an undelivered one without weakening the persisted
 retry budget. Each approval record gains optional `nearDueAlarmAck`/`expiredAlarmAck`
