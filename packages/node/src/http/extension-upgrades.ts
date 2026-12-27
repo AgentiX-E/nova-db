@@ -14,6 +14,7 @@
  * host callback cannot create lease state by answering a version for a typo,
  * and a request for an unknown or unconfigured slot is answered as absent.
  */
+import { readFile as readFileText } from 'node:fs/promises';
 import {
   extensionUpgradesPort,
   type ExtensionRollbackOutcome,
@@ -25,8 +26,10 @@ import {
   ExtensionReleaseWatcher,
   ExtensionUpgradeError,
   ExtensionUpgradeOrchestrator,
+  parseExtensionReleaseManifest,
   type ExtensionReleaseApplyResult,
   type ExtensionReleaseEvent,
+  type ExtensionReleaseManifest,
   type ExtensionRetireResult,
   type ExtensionUpgradeCallOptions,
   type ExtensionUpgradeLoadOptions,
@@ -166,11 +169,141 @@ export interface ExtensionReleaseRefreshBody {
   readonly force: boolean;
 }
 
+/** One slot declaration accepted from a release manifest. */
+export interface ExtensionReleaseDeclaration {
+  readonly slotId: string;
+  /** Version the accepted manifest declares the slot should run. */
+  readonly version: string;
+  /** Entry file resolved against the manifest directory. */
+  readonly entry: string;
+}
+
+/** One slot whose declaration changed between two accepted manifests. */
+export interface ExtensionReleaseUpdatedSlot {
+  readonly slotId: string;
+  readonly fromVersion: string;
+  readonly toVersion: string;
+  readonly fromEntry: string;
+  readonly toEntry: string;
+  readonly versionChanged: boolean;
+  readonly entryChanged: boolean;
+}
+
+/**
+ * Structured difference between the two most recently accepted release
+ * manifest declarations. The comparison is semantic: a manifest rewrite that
+ * only changes whitespace, key order or formatting yields `changed: false`
+ * with every slot counted as unchanged instead of an empty-looking diff.
+ */
+export interface ExtensionReleaseManifestDiff {
+  readonly manifest: string;
+  /** Epoch ms when the newer declaration was first accepted. */
+  readonly acceptedAt: number;
+  /** Whether any slot was added, removed or updated by the newer declaration. */
+  readonly changed: boolean;
+  /** Slots declared by the newer manifest only, sorted by slot id. */
+  readonly added: readonly ExtensionReleaseDeclaration[];
+  /** Slots declared by the previous manifest only, sorted by slot id. */
+  readonly removed: readonly ExtensionReleaseDeclaration[];
+  /** Slots declared by both manifests with a different version or entry, sorted by slot id. */
+  readonly updated: readonly ExtensionReleaseUpdatedSlot[];
+  /** Slots declared identically by both manifests. */
+  readonly unchanged: number;
+}
+
+/** Difference between a previous and a current accepted release declaration. */
+export function diffReleaseDeclarations(
+  manifest: string,
+  previous: ReadonlyMap<string, ExtensionReleaseDeclaration> | null,
+  current: ReadonlyMap<string, ExtensionReleaseDeclaration>,
+  acceptedAt: number,
+): ExtensionReleaseManifestDiff {
+  const before = previous ?? new Map<string, ExtensionReleaseDeclaration>();
+  const removed: ExtensionReleaseDeclaration[] = [];
+  const updated: ExtensionReleaseUpdatedSlot[] = [];
+  let unchanged = 0;
+  for (const [slotId, beforeEntry] of before) {
+    const afterEntry = current.get(slotId);
+    if (afterEntry === undefined) {
+      removed.push(beforeEntry);
+      continue;
+    }
+    const versionChanged = beforeEntry.version !== afterEntry.version;
+    const entryChanged = beforeEntry.entry !== afterEntry.entry;
+    if (!versionChanged && !entryChanged) {
+      unchanged += 1;
+      continue;
+    }
+    updated.push({
+      slotId,
+      fromVersion: beforeEntry.version,
+      toVersion: afterEntry.version,
+      fromEntry: beforeEntry.entry,
+      toEntry: afterEntry.entry,
+      versionChanged,
+      entryChanged,
+    });
+  }
+  const added = [...current.values()].filter((entry) => !before.has(entry.slotId));
+  const bySlotId = (left: { readonly slotId: string }, right: { readonly slotId: string }): number =>
+    left.slotId.localeCompare(right.slotId);
+  removed.sort(bySlotId);
+  updated.sort(bySlotId);
+  added.sort(bySlotId);
+  return {
+    manifest,
+    acceptedAt,
+    changed: added.length > 0 || removed.length > 0 || updated.length > 0,
+    added,
+    removed,
+    updated,
+    unchanged,
+  };
+}
+
+/** Declaration snapshot retained for one watched release manifest. */
+interface ExtensionReleaseJournal {
+  current: {
+    readonly text: string;
+    readonly declarations: ReadonlyMap<string, ExtensionReleaseDeclaration>;
+    readonly acceptedAt: number;
+  } | null;
+  previous: ReadonlyMap<string, ExtensionReleaseDeclaration> | null;
+}
+
+/**
+ * Track the declaration of every manifest text the watcher reads. Invalid
+ * text is ignored here because the watcher reports the same rejection and
+ * keeps the previously accepted declaration; identical text is a no-op.
+ */
+function observeReleaseDeclaration(
+  journal: ExtensionReleaseJournal,
+  manifest: string,
+  text: string,
+  now: () => number,
+): void {
+  if (journal.current?.text === text) return;
+  let parsed: ExtensionReleaseManifest;
+  try {
+    parsed = parseExtensionReleaseManifest(text, manifest);
+  } catch {
+    return;
+  }
+  const declarations = new Map<string, ExtensionReleaseDeclaration>();
+  for (const [slotId, release] of Object.entries(parsed.slots)) {
+    declarations.set(slotId, { slotId, version: release.version, entry: release.entry });
+  }
+  journal.previous = journal.current === null ? null : journal.current.declarations;
+  journal.current = { text, declarations, acceptedAt: now() };
+}
+
 /** Current state of the declarative release watcher. */
 export interface ExtensionReleaseStatus {
   readonly manifest: string;
   readonly running: boolean;
   readonly events: readonly ExtensionReleaseEvent[];
+  /** Structured difference between the last two accepted manifest declarations, or `null` before the first. */
+  readonly diff: ExtensionReleaseManifestDiff | null;
 }
 
 /** Current two-version lease observed for one extension slot. */
@@ -499,7 +632,11 @@ export class ExtensionUpgradeSurface {
   readonly #inFlight = new Set<string>();
   readonly #audit: ExtensionUpgradeAuditLog | null;
   readonly #leases: ExtensionUpgradeLeaseStore | null;
-  readonly #release: { readonly manifest: string; readonly watcher: ExtensionReleaseWatcher } | null;
+  readonly #release: {
+    readonly manifest: string;
+    readonly journal: ExtensionReleaseJournal;
+    readonly watcher: ExtensionReleaseWatcher;
+  } | null;
   readonly #now: () => number;
   readonly #leaseTimes = new Map<
     string,
@@ -593,13 +730,16 @@ export class ExtensionUpgradeSurface {
     const port = extensionUpgradesPort({ registry: this.#registry, orchestrator: this.#orchestrator });
     this.#upgrade = port.upgrade!;
     this.#rollback = port.rollback!;
+    const manifest = release.manifest;
+    const journal: ExtensionReleaseJournal = { current: null, previous: null };
     this.#release =
-      release.manifest === null
+      manifest === null
         ? null
         : {
-            manifest: release.manifest,
+            manifest,
+            journal,
             watcher: new ExtensionReleaseWatcher({
-              manifest: release.manifest,
+              manifest,
               registry: this.#registry,
               // The watcher only calls `upgrade`; routing it through the surface keeps
               // manifest-driven upgrades inside the per-slot guard, audit trail and
@@ -608,6 +748,13 @@ export class ExtensionUpgradeSurface {
                 upgrade: (plan: ExtensionUpgradePlan, callOptions?: ExtensionUpgradeCallOptions) =>
                   this.#applyRelease(plan, callOptions),
               } as unknown as ExtensionUpgradeOrchestrator,
+              // Intercept the exact text the watcher reads so the accepted declaration
+              // journal follows the same parse rule as the watcher itself.
+              readFile: async (path: string) => {
+                const text = await readFileText(path, 'utf8');
+                observeReleaseDeclaration(journal, manifest, text, this.#now);
+                return text;
+              },
               ...(release.pollMs === undefined ? {} : { intervalMs: release.pollMs }),
             }),
           };
@@ -916,10 +1063,15 @@ export class ExtensionUpgradeSurface {
   releases(): ExtensionReleaseStatus | null {
     const release = this.#release;
     if (release === null) return null;
+    const { current, previous } = release.journal;
     return {
       manifest: release.manifest,
       running: release.watcher.isRunning(),
       events: release.watcher.getEvents(),
+      diff:
+        current === null
+          ? null
+          : diffReleaseDeclarations(release.manifest, previous, current.declarations, current.acceptedAt),
     };
   }
 

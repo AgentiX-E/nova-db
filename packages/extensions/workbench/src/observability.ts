@@ -474,6 +474,43 @@ export const WORKBENCH_EXTENSION_RELEASE_TARGET_STATES = Object.freeze([
 export type WorkbenchExtensionReleaseTargetState =
   (typeof WORKBENCH_EXTENSION_RELEASE_TARGET_STATES)[number];
 
+/** One slot declaration accepted from the watched release manifest. */
+export interface WorkbenchExtensionReleaseDeclarationObservation {
+  readonly slotId: string;
+  /** Version the accepted manifest declares the slot should run. */
+  readonly version: string;
+  /** Entry file resolved against the manifest directory. */
+  readonly entry: string;
+}
+
+/** One slot whose declaration changed between two accepted manifests. */
+export interface WorkbenchExtensionReleaseUpdatedObservation {
+  readonly slotId: string;
+  readonly fromVersion: string;
+  readonly toVersion: string;
+  readonly fromEntry: string;
+  readonly toEntry: string;
+  readonly versionChanged: boolean;
+  readonly entryChanged: boolean;
+}
+
+/** Structured difference between the last two accepted release manifest declarations. */
+export interface WorkbenchExtensionReleaseDiffObservation {
+  readonly manifest: string;
+  /** Epoch ms when the newer declaration was first accepted. */
+  readonly acceptedAt: number;
+  /** Whether any slot was added, removed or updated by the newer declaration. */
+  readonly changed: boolean;
+  /** Slots declared by the newer manifest only, sorted by slot id. */
+  readonly added: readonly WorkbenchExtensionReleaseDeclarationObservation[];
+  /** Slots declared by the previous manifest only, sorted by slot id. */
+  readonly removed: readonly WorkbenchExtensionReleaseDeclarationObservation[];
+  /** Slots declared by both manifests with a different version or entry, sorted by slot id. */
+  readonly updated: readonly WorkbenchExtensionReleaseUpdatedObservation[];
+  /** Slots declared identically by both accepted manifests. */
+  readonly unchanged: number;
+}
+
 /** Current state of the declarative release watcher. */
 export interface WorkbenchExtensionReleaseObservation {
   readonly manifest: string;
@@ -487,6 +524,8 @@ export interface WorkbenchExtensionReleaseObservation {
   readonly targets: readonly WorkbenchExtensionReleaseTargetObservation[];
   /** Whether `targets` came from a readable manifest with a valid slot declaration. */
   readonly targetsValid: boolean;
+  /** Difference between the last two accepted manifest declarations, or `null` before the first acceptance. */
+  readonly diff: WorkbenchExtensionReleaseDiffObservation | null;
 }
 
 /** Everything the Workbench extension observes about extension state on a node. */
@@ -1070,6 +1109,8 @@ export interface WorkbenchExtensionObservationSummary {
   readonly releaseRunning: boolean | null;
   readonly releaseTargets: number;
   readonly releaseDrift: number;
+  /** Slots added, removed or updated by the last two accepted manifest declarations. */
+  readonly releaseChanges: number;
   readonly audits: number;
   readonly failedAudits: number;
 }
@@ -1128,6 +1169,7 @@ export function summarizeExtensionObservation(
       releaseRunning: null,
       releaseTargets: 0,
       releaseDrift: 0,
+      releaseChanges: 0,
       audits: 0,
       failedAudits: 0,
     };
@@ -1169,6 +1211,11 @@ export function summarizeExtensionObservation(
   for (const target of releaseTargets) {
     if (extensionReleaseTargetState(target) !== 'satisfied') releaseDrift += 1;
   }
+  const releaseDiff = observation.releases?.diff ?? null;
+  const releaseChanges =
+    releaseDiff === null
+      ? 0
+      : releaseDiff.added.length + releaseDiff.removed.length + releaseDiff.updated.length;
   return {
     available: true,
     nodeId: observation.nodeId,
@@ -1191,6 +1238,7 @@ export function summarizeExtensionObservation(
     releaseRunning: observation.releases === null ? null : observation.releases.running,
     releaseTargets: releaseTargets.length,
     releaseDrift,
+    releaseChanges,
     audits: observation.audits.length,
     failedAudits,
   };

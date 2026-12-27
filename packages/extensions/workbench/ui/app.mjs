@@ -42,6 +42,8 @@ const extensionsReleaseEl = document.querySelector('#extensions-release');
 const extensionsReleaseEventsEl = document.querySelector('#extensions-release-events');
 const extensionsReleaseManifestEl = document.querySelector('#extensions-release-manifest');
 const extensionsReleaseTargetsBodyEl = document.querySelector('#extensions-release-targets-body');
+const extensionsReleaseDiffEl = document.querySelector('#extensions-release-diff');
+const extensionsReleaseChangesBodyEl = document.querySelector('#extensions-release-changes-body');
 const extensionsEventsEl = document.querySelector('#extensions-events');
 const extensionsApprovalsEl = document.querySelector('#extensions-approvals');
 const extensionsAlarmSummaryEl = document.querySelector('#extensions-alarm-summary');
@@ -1433,7 +1435,39 @@ function renderReleaseTargets(release) {
   );
 }
 
+function renderReleaseDiff(release) {
+  const diff = release === null || release === undefined ? null : (release.diff ?? null);
+  if (diff === null) {
+    extensionsReleaseDiffEl.textContent = 'No accepted manifest declaration.';
+    renderExtensionTable(extensionsReleaseChangesBodyEl, [], 'No manifest changes.', 4);
+    return;
+  }
+  extensionsReleaseDiffEl.textContent = `Manifest ${diff.manifest} accepted ${new Date(diff.acceptedAt).toISOString()} | added ${diff.added.length} | removed ${diff.removed.length} | updated ${diff.updated.length} | unchanged ${diff.unchanged}`;
+  const updatedKind = (entry) => {
+    if (entry.versionChanged && entry.entryChanged) return 'updated (version, entry)';
+    if (entry.versionChanged) return 'updated (version)';
+    return 'updated (entry)';
+  };
+  const rows = [
+    ...diff.added.map((entry) => [entry.slotId, 'added', '-', `${entry.version} (${entry.entry})`]),
+    ...diff.removed.map((entry) => [
+      entry.slotId,
+      'removed',
+      `${entry.version} (${entry.entry})`,
+      '-',
+    ]),
+    ...diff.updated.map((entry) => [
+      entry.slotId,
+      updatedKind(entry),
+      `${entry.fromVersion} (${entry.fromEntry})`,
+      `${entry.toVersion} (${entry.toEntry})`,
+    ]),
+  ];
+  renderExtensionTable(extensionsReleaseChangesBodyEl, rows, 'No manifest changes.', 4);
+}
+
 function renderReleaseWatcher(release) {
+  renderReleaseDiff(release);
   renderReleaseManifestBody(release);
   renderReleaseTargets(release);
   if (release === null || release === undefined) {

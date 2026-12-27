@@ -15,7 +15,11 @@ import {
   observeExtensionLifecycle,
   readExtensionReleaseManifest,
 } from '../src/http/extension-observation.ts';
-import { EXTENSION_SLOT_IDS, type ExtensionUpgradeSurface } from '../src/http/extension-upgrades.ts';
+import {
+  EXTENSION_SLOT_IDS,
+  type ExtensionReleaseStatus,
+  type ExtensionUpgradeSurface,
+} from '../src/http/extension-upgrades.ts';
 import type { ExtensionUpgradeAuditCursorQuery } from '../src/http/upgrade-audit.ts';
 
 function fakeLifecycle(seenLimits: number[] = []): ExtensionLifecycleSurface {
@@ -196,11 +200,34 @@ function fakeLifecycle(seenLimits: number[] = []): ExtensionLifecycleSurface {
   } as unknown as ExtensionLifecycleSurface;
 }
 
+function fakeReleaseDiff(manifest: string): NonNullable<ExtensionReleaseStatus['diff']> {
+  return {
+    manifest,
+    acceptedAt: 650,
+    changed: true,
+    added: [{ slotId: 'monitor', version: '1.0.0', entry: '/srv/monitor/index.js' }],
+    removed: [{ slotId: 'aws', version: '0.9.0', entry: '/srv/aws/index.js' }],
+    updated: [
+      {
+        slotId: 'ai',
+        fromVersion: '1.9.0',
+        toVersion: '2.0.0',
+        fromEntry: '/srv/ai/1.9.0/index.js',
+        toEntry: '/srv/ai/2.0.0/index.js',
+        versionChanged: true,
+        entryChanged: true,
+      },
+    ],
+    unchanged: 2,
+  };
+}
+
 function fakeUpgrades(
   releaseState: 'active' | 'absent',
   seenAuditLimits: number[] = [],
   manifestPath = '/etc/nova/releases.json',
   seenAuditPages: { slotId: string | null; query: ExtensionUpgradeAuditCursorQuery }[] = [],
+  releaseDiff: ExtensionReleaseStatus['diff'] = fakeReleaseDiff(manifestPath),
 ): ExtensionUpgradeSurface {
   const auditEntries = [
     {
@@ -334,6 +361,7 @@ function fakeUpgrades(
               { type: 'applied', timestamp: 700, slotId: 'ai', version: '2.0.0', details: {} },
               { type: 'watched', timestamp: 701, details: {} },
             ],
+            diff: releaseDiff,
           },
   } as unknown as ExtensionUpgradeSurface;
 }
@@ -646,15 +674,26 @@ test('observeExtensionLifecycle projects upgrade leases and release watcher stat
     manifestTruncated: false,
     targets: [],
     targetsValid: false,
+    diff: fakeReleaseDiff('/etc/nova/releases.json'),
   });
-  const withoutReleases = observeExtensionLifecycle({
+  const withoutRelease = observeExtensionLifecycle({
     lifecycle: null,
     upgrades: fakeUpgrades('absent'),
   });
-  assert.ok(withoutReleases !== null);
-  assert.equal(withoutReleases.releases, null);
-  assert.equal(withoutReleases.leases.length, EXTENSION_SLOT_IDS.length);
-  assert.equal(withoutReleases.audits.length, 3);
+  assert.ok(withoutRelease !== null);
+  assert.equal(withoutRelease.releases, null);
+  assert.equal(withoutRelease.leases.length, EXTENSION_SLOT_IDS.length);
+  assert.equal(withoutRelease.audits.length, 3);
+});
+
+test('observeExtensionLifecycle projects a null release diff before the first accepted manifest', () => {
+  const observation = observeExtensionLifecycle({
+    lifecycle: null,
+    upgrades: fakeUpgrades('active', [], '/etc/nova/releases.json', [], null),
+  });
+  assert.ok(observation !== null);
+  assert.equal(observation.releases?.manifest, '/etc/nova/releases.json');
+  assert.equal(observation.releases?.diff, null);
 });
 
 
@@ -778,6 +817,7 @@ test('observeExtensionLifecycle projects the release manifest body within its bo
         },
       ],
       targetsValid: true,
+      diff: fakeReleaseDiff(manifest),
     });
 
     const large = 'x'.repeat(EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT + 17);

@@ -74,6 +74,7 @@ import {
   type WorkbenchExtensionAuditPageSource,
   type WorkbenchExtensionLifecycleControl,
   type WorkbenchExtensionObservation,
+  type WorkbenchExtensionReleaseDiffObservation,
   type WorkbenchExtensionStreamDelta,
   type WorkbenchExtensionStreamSnapshot,
   type WorkbenchExtensionTimeWindow,
@@ -93,6 +94,30 @@ function workbenchConfig(): WorkbenchConfig {
     allowThirdPartyRenderers: false,
     rendererDefaultPriority: 100,
     actionForwarding: false,
+  };
+}
+
+function sampleReleaseDiff(): WorkbenchExtensionReleaseDiffObservation {
+  return {
+    manifest: '/etc/nova/release.json',
+    acceptedAt: 19,
+    changed: true,
+    added: [
+      { slotId: 'monitor', version: '1.0.0', entry: '/etc/nova/monitor/1.0.0/index.js' },
+    ],
+    removed: [{ slotId: 'aws', version: '0.9.0', entry: '/etc/nova/aws/0.9.0/index.js' }],
+    updated: [
+      {
+        slotId: 'ai',
+        fromVersion: '1.9.0',
+        toVersion: '2.0.0',
+        fromEntry: '/etc/nova/ai/1.9.0/index.js',
+        toEntry: '/etc/nova/ai/2.0.0/index.js',
+        versionChanged: true,
+        entryChanged: true,
+      },
+    ],
+    unchanged: 1,
   };
 }
 
@@ -391,6 +416,7 @@ function sampleObservation(): WorkbenchExtensionObservation {
         { slotId: 'monitor', version: '1.0.0', entry: '/etc/nova/monitor/1.0.0/index.js', currentVersion: null },
       ],
       targetsValid: true,
+      diff: sampleReleaseDiff(),
     },
     audits: [
       {
@@ -557,6 +583,7 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
     releaseRunning: null,
     releaseTargets: 0,
     releaseDrift: 0,
+    releaseChanges: 0,
     audits: 0,
     failedAudits: 0,
   });
@@ -583,6 +610,7 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
     releaseRunning: true,
     releaseTargets: 2,
     releaseDrift: 1,
+    releaseChanges: 3,
     audits: 3,
     failedAudits: 1,
   });
@@ -592,6 +620,7 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
   assert.equal(quietSummary.releaseRunning, null);
   assert.equal(quietSummary.releaseTargets, 0);
   assert.equal(quietSummary.releaseDrift, 0);
+  assert.equal(quietSummary.releaseChanges, 0);
   assert.equal(quietSummary.available, true);
   const idle: WorkbenchExtensionObservation = {
     ...withoutRelease,
@@ -607,6 +636,7 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
       manifestTruncated: false,
       targets: [],
       targetsValid: false,
+      diff: null,
     },
   };
   const idleSummary = summarizeExtensionObservation(idle);
@@ -617,6 +647,7 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
   assert.equal(idleSummary.releaseRunning, false);
   assert.equal(idleSummary.releaseTargets, 0);
   assert.equal(idleSummary.releaseDrift, 0);
+  assert.equal(idleSummary.releaseChanges, 0);
   assert.equal(idleSummary.audits, 3);
   assert.equal(idleSummary.failedAudits, 1);
   const noAudits: WorkbenchExtensionObservation = { ...withoutRelease, audits: [] };
@@ -1357,6 +1388,7 @@ test('Workbench extension observation routes serve overview, slot detail, approv
         { slotId: 'monitor', version: '1.0.0', entry: '/etc/nova/monitor/1.0.0/index.js', currentVersion: null },
       ],
       targetsValid: true,
+      diff: sampleReleaseDiff(),
     });
     assert.deepEqual(
       (overview['audits'] as { seq: number }[]).map((audit) => audit.seq),

@@ -6626,6 +6626,50 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6co corrections (structured release manifest declaration diff)
+
+- **Accepted declaration journal.** `packages/node/src/http/extension-upgrades.ts` passes a `readFile`
+  interceptor to `ExtensionReleaseWatcher` so the surface sees the exact manifest text the watcher
+  reads. `observeReleaseDeclaration` parses that text with the same `parseExtensionReleaseManifest`
+  rule, ignores identical text and parse failures (the watcher reports the same rejection) and
+  rolls the previous declaration into `previous` while stamping `acceptedAt` with the surface
+  clock. `releases()` answers `diff` through the exported pure
+  `diffReleaseDeclarations(manifest, previous, current, acceptedAt)`: `added`, `removed` and
+  `updated` are sorted by slot id, `updated` slots carry `versionChanged` and `entryChanged`,
+  `unchanged` counts slots identical in both declarations and `changed` is false for a
+  formatting-only or key-order rewrite with every slot counted unchanged. A rejected manifest and
+  a forced replay of the same text do not move the journal; before the first acceptance `diff` is
+  `null`. `ExtensionReleaseStatus` gains `diff`, and the module exports
+  `ExtensionReleaseDeclaration`, `ExtensionReleaseUpdatedSlot` and
+  `ExtensionReleaseManifestDiff`.
+- **Neutral observation, summary and UI.** The Workbench package adds
+  `WorkbenchExtensionReleaseDeclarationObservation`,
+  `WorkbenchExtensionReleaseUpdatedObservation` and
+  `WorkbenchExtensionReleaseDiffObservation`; `WorkbenchExtensionReleaseObservation` gains `diff`
+  and the observation summary gains `releaseChanges` (added + removed + updated, `0` without a
+  release surface or before the first acceptance). `packages/node/src/http/extension-observation.ts`
+  projects `view.diff` field by field, and
+  `packages/extensions/workbench/ui/{index.html,app.mjs}` renders a Manifest changes table plus a
+  summary line with the acceptance time and added/removed/updated/unchanged counts.
+- **Tests and evidence.** `packages/node/test/extension-releases.test.ts` adds one HTTP test
+  (10 in the file) covering the null diff before the first refresh, an all-added first
+  declaration, version-only/entry-only/combined updates with added, removed and unchanged counts,
+  identical text and a rejected manifest keeping the accepted diff, a semantically identical
+  rewrite answering `changed: false`, and a forced replay keeping `acceptedAt`;
+  `packages/node/test/extension-observation.test.ts` adds a null-diff projection test (7 in the
+  file) and updates its release fixtures, and the Workbench
+  `extension-observability.test.ts` fixtures/assertions cover the projected diff and
+  `releaseChanges`. Full `npm run verify` exits 0 with 1454 tests (1453 pass, 1 `psql` skip, 0
+  fail), 163/163 files at or above 95% on every dimension (131 at 100 percent;
+  `extension-upgrades.ts`, `extension-observation.ts` and `observability.ts` all
+  100/100/100/100), `lint: 386 modules clean` and `layout-gate: 11 documented packages checked, 0
+  known deviations`; `npm run verify:sparql` exits 0 with unchanged readings. Honest remaining:
+  durable histogram aggregation across nodes, external approval SLA and conditional quorum
+  upgrades, cross-process observation push/forwarding, rolling-upgrade batch recomputation from
+  dependency order and health probes, auto-recovery backoff and cross-node coordination, the
+  distributed consensus ledger, the D-O3 experiment coverage gates, Workbench/AI endpoint
+  ablations and the npm release.
+
 ## D-N6cn corrections (rolling upgrade startup auto-recovery and trajectory merge)
 
 - **Inherited event trajectory.** `packages/cluster/src/upgrade.ts` adds a per-plan event prefix

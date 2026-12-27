@@ -91,10 +91,37 @@ interface ReleaseEventRecord {
   readonly details: Readonly<Record<string, unknown>>;
 }
 
+interface ReleaseDeclarationRecord {
+  readonly slotId: string;
+  readonly version: string;
+  readonly entry: string;
+}
+
+interface ReleaseUpdatedRecord {
+  readonly slotId: string;
+  readonly fromVersion: string;
+  readonly toVersion: string;
+  readonly fromEntry: string;
+  readonly toEntry: string;
+  readonly versionChanged: boolean;
+  readonly entryChanged: boolean;
+}
+
+interface ReleaseDiffRecord {
+  readonly manifest: string;
+  readonly acceptedAt: number;
+  readonly changed: boolean;
+  readonly added: readonly ReleaseDeclarationRecord[];
+  readonly removed: readonly ReleaseDeclarationRecord[];
+  readonly updated: readonly ReleaseUpdatedRecord[];
+  readonly unchanged: number;
+}
+
 interface ReleaseStatusRecord {
   readonly manifest: string;
   readonly running: boolean;
   readonly events: readonly ReleaseEventRecord[];
+  readonly diff: ReleaseDiffRecord | null;
 }
 
 interface AuditEntryRecord {
@@ -567,7 +594,7 @@ test('manifest manifest errors and invalid refresh bodies answer catalogue probl
   });
   try {
     const status = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
-    assert.deepEqual(status, { manifest, running: false, events: [] });
+    assert.deepEqual(status, { manifest, running: false, events: [], diff: null });
 
     const missing = await call(ts.base, 'POST', '/control/extensions/releases/refresh');
     const missingProblem = assertProblem(missing, 400, 'E_EXTENSION_MANIFEST_INVALID');
@@ -744,6 +771,142 @@ test('release and HTTP upgrades exclude each other per slot and stop polling in 
     assert.equal(surface.releases()?.running, false);
   } finally {
     await ts.close();
+  }
+});
+
+test('release status diffs the last two accepted manifest declarations', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  for (const slotId of ['ai', 'monitor', 'mqs', 'aws', 'gcp', 'workbench']) {
+    harness.configured.set(slotId, '1.0.0');
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-diff-'));
+  const manifest = join(dir, 'releases.json');
+  const ts = await start({ ports: harness.ports, dir, releases: { manifest } });
+  try {
+    const before = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.equal(before.diff, null);
+
+    writeManifest(manifest, {
+      ai: { version: '1.0.0', entry: 'ai/index.js' },
+      monitor: { version: '1.0.0', entry: 'monitor/index.js' },
+      mqs: { version: '1.0.0', entry: 'mqs/index.js' },
+      aws: { version: '1.0.0', entry: 'aws/index.js' },
+      workbench: { version: '1.0.0', entry: 'workbench/index.js' },
+    });
+    const acceptedAtFloor = Date.now();
+    const first = statusOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    const firstDiff = first.diff;
+    assert.ok(firstDiff !== null);
+    assert.equal(firstDiff.manifest, manifest);
+    assert.ok(firstDiff.acceptedAt >= acceptedAtFloor && firstDiff.acceptedAt <= Date.now());
+    assert.equal(firstDiff.changed, true);
+    assert.deepEqual(firstDiff.added, [
+      { slotId: 'ai', version: '1.0.0', entry: join(dir, 'ai/index.js') },
+      { slotId: 'aws', version: '1.0.0', entry: join(dir, 'aws/index.js') },
+      { slotId: 'monitor', version: '1.0.0', entry: join(dir, 'monitor/index.js') },
+      { slotId: 'mqs', version: '1.0.0', entry: join(dir, 'mqs/index.js') },
+      { slotId: 'workbench', version: '1.0.0', entry: join(dir, 'workbench/index.js') },
+    ]);
+    assert.deepEqual(firstDiff.removed, []);
+    assert.deepEqual(firstDiff.updated, []);
+    assert.equal(firstDiff.unchanged, 0);
+
+    // Second manifest: version-only, entry-only and combined updates, one
+    // added slot, one removed slot and one unchanged slot.
+    writeManifest(manifest, {
+      ai: { version: '2.0.0', entry: 'ai/index.js' },
+      monitor: { version: '1.0.0', entry: 'monitor/v2.js' },
+      mqs: { version: '2.0.0', entry: 'mqs/v2.js' },
+      gcp: { version: '1.0.0', entry: '/srv/gcp/index.js' },
+      workbench: { version: '1.0.0', entry: 'workbench/index.js' },
+    });
+    const second = statusOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    const secondDiff = second.diff;
+    assert.ok(secondDiff !== null);
+    assert.equal(secondDiff.changed, true);
+    assert.ok(secondDiff.acceptedAt >= firstDiff.acceptedAt);
+    assert.deepEqual(secondDiff.added, [
+      { slotId: 'gcp', version: '1.0.0', entry: '/srv/gcp/index.js' },
+    ]);
+    assert.deepEqual(secondDiff.removed, [
+      { slotId: 'aws', version: '1.0.0', entry: join(dir, 'aws/index.js') },
+    ]);
+    assert.deepEqual(secondDiff.updated, [
+      {
+        slotId: 'ai',
+        fromVersion: '1.0.0',
+        toVersion: '2.0.0',
+        fromEntry: join(dir, 'ai/index.js'),
+        toEntry: join(dir, 'ai/index.js'),
+        versionChanged: true,
+        entryChanged: false,
+      },
+      {
+        slotId: 'monitor',
+        fromVersion: '1.0.0',
+        toVersion: '1.0.0',
+        fromEntry: join(dir, 'monitor/index.js'),
+        toEntry: join(dir, 'monitor/v2.js'),
+        versionChanged: false,
+        entryChanged: true,
+      },
+      {
+        slotId: 'mqs',
+        fromVersion: '1.0.0',
+        toVersion: '2.0.0',
+        fromEntry: join(dir, 'mqs/index.js'),
+        toEntry: join(dir, 'mqs/v2.js'),
+        versionChanged: true,
+        entryChanged: true,
+      },
+    ]);
+    assert.equal(secondDiff.unchanged, 1);
+
+    const unchanged = statusOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh', {}));
+    assert.deepEqual(unchanged.diff, secondDiff);
+
+    // A rejected manifest leaves the accepted declaration untouched.
+    writeFileSync(manifest, '{"slots":');
+    await call(ts.base, 'POST', '/control/extensions/releases/refresh');
+    const rejected = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.deepEqual(rejected.diff, secondDiff);
+
+    // A semantically identical rewrite (whitespace and key order only) is a
+    // newer accepted declaration that reports no slot changes.
+    writeFileSync(
+      manifest,
+      JSON.stringify(
+        {
+          slots: {
+            workbench: { version: '1.0.0', entry: 'workbench/index.js' },
+            gcp: { version: '1.0.0', entry: '/srv/gcp/index.js' },
+            mqs: { version: '2.0.0', entry: 'mqs/v2.js' },
+            monitor: { version: '1.0.0', entry: 'monitor/v2.js' },
+            ai: { version: '2.0.0', entry: 'ai/index.js' },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    const equivalent = statusOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    const equivalentDiff = equivalent.diff;
+    assert.ok(equivalentDiff !== null);
+    assert.equal(equivalentDiff.changed, false);
+    assert.deepEqual(equivalentDiff.added, []);
+    assert.deepEqual(equivalentDiff.removed, []);
+    assert.deepEqual(equivalentDiff.updated, []);
+    assert.equal(equivalentDiff.unchanged, 5);
+    assert.ok(equivalentDiff.acceptedAt >= secondDiff.acceptedAt);
+
+    // Forced replay of the same text does not create a new accepted declaration.
+    const forced = statusOf(
+      await call(ts.base, 'POST', '/control/extensions/releases/refresh', { force: true }),
+    );
+    assert.deepEqual(forced.diff, equivalentDiff);
+  } finally {
+    await ts.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

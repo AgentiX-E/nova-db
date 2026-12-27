@@ -23,6 +23,8 @@ import type {
   WorkbenchExtensionEventObservation,
   WorkbenchExtensionLeaseObservation,
   WorkbenchExtensionObservation,
+  WorkbenchExtensionReleaseDeclarationObservation,
+  WorkbenchExtensionReleaseDiffObservation,
   WorkbenchExtensionReleaseObservation,
   WorkbenchExtensionReleaseTargetObservation,
   WorkbenchExtensionRolloutObservation,
@@ -48,6 +50,8 @@ import type {
 import {
   EXTENSION_SLOT_IDS,
   type ExtensionLeaseView,
+  type ExtensionReleaseDeclaration,
+  type ExtensionReleaseManifestDiff,
   type ExtensionReleaseStatus,
   type ExtensionUpgradeSurface,
 } from './extension-upgrades.ts';
@@ -357,6 +361,35 @@ function projectLease(view: ExtensionLeaseView): WorkbenchExtensionLeaseObservat
   };
 }
 
+function projectReleaseDeclaration(
+  entry: ExtensionReleaseDeclaration,
+): WorkbenchExtensionReleaseDeclarationObservation {
+  return { slotId: entry.slotId, version: entry.version, entry: entry.entry };
+}
+
+function projectReleaseDiff(
+  diff: ExtensionReleaseManifestDiff | null,
+): WorkbenchExtensionReleaseDiffObservation | null {
+  if (diff === null) return null;
+  return {
+    manifest: diff.manifest,
+    acceptedAt: diff.acceptedAt,
+    changed: diff.changed,
+    added: diff.added.map(projectReleaseDeclaration),
+    removed: diff.removed.map(projectReleaseDeclaration),
+    updated: diff.updated.map((entry) => ({
+      slotId: entry.slotId,
+      fromVersion: entry.fromVersion,
+      toVersion: entry.toVersion,
+      fromEntry: entry.fromEntry,
+      toEntry: entry.toEntry,
+      versionChanged: entry.versionChanged,
+      entryChanged: entry.entryChanged,
+    })),
+    unchanged: diff.unchanged,
+  };
+}
+
 function projectReleases(
   view: ExtensionReleaseStatus,
   text: string | null,
@@ -377,6 +410,7 @@ function projectReleases(
     manifestTruncated: body.manifestTruncated,
     targets: targets.targets,
     targetsValid: targets.valid,
+    diff: projectReleaseDiff(view.diff),
   };
 }
 
