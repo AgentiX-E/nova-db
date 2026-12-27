@@ -501,7 +501,9 @@ test('lifecycle surface exposes alarm activity and the control route enforces li
       base,
       'POST',
       `/control/extensions/lifecycle/approvals/${monitorId}/alarms/snooze`,
-      { kind: 'near-due', deadlineAt: monitorDeadline, snoozeMs: 10, snoozedBy: 'sre' },
+      // Keep the snooze window well beyond HTTP round-trip latency so the
+      // delivery immediately below always observes the snoozed alarm.
+      { kind: 'near-due', deadlineAt: monitorDeadline, snoozeMs: 60_000, snoozedBy: 'sre' },
     );
     assert.equal(snoozed.status, 200, JSON.stringify(snoozed.json));
     assert.equal(
@@ -526,7 +528,7 @@ test('lifecycle surface exposes alarm activity and the control route enforces li
     assert.equal(entries[1]?.['actor'], 'sre');
     assert.equal(entries[1]?.['slotId'], 'monitor');
     assert.equal(entries[1]?.['approvalId'], monitorId);
-    assert.equal(entries[1]?.['snoozedUntil'], (entries[1]?.['at'] as number) + 10);
+    assert.equal(entries[1]?.['snoozedUntil'], (entries[1]?.['at'] as number) + 60_000);
     assert.deepEqual(activity['metrics'], {
       acknowledgements: 1,
       snoozes: 1,

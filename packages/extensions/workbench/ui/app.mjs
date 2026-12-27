@@ -46,6 +46,8 @@ const extensionsReleaseDiffEl = document.querySelector('#extensions-release-diff
 const extensionsReleaseChangesBodyEl = document.querySelector('#extensions-release-changes-body');
 const extensionsReleaseHistoryEl = document.querySelector('#extensions-release-history');
 const extensionsReleaseHistoryBodyEl = document.querySelector('#extensions-release-history-body');
+const extensionsReleaseApprovalsEl = document.querySelector('#extensions-release-approvals');
+const extensionsReleaseApprovalsBodyEl = document.querySelector('#extensions-release-approvals-body');
 const extensionsEventsEl = document.querySelector('#extensions-events');
 const extensionsApprovalsEl = document.querySelector('#extensions-approvals');
 const extensionsAlarmSummaryEl = document.querySelector('#extensions-alarm-summary');
@@ -1488,9 +1490,38 @@ function renderReleaseHistory(release) {
   );
 }
 
+function renderReleaseApprovals(release) {
+  const gate = release === null || release === undefined ? null : (release.gate ?? null);
+  if (gate === null) {
+    extensionsReleaseApprovalsEl.textContent = 'No release approval gate configured.';
+    renderExtensionTable(extensionsReleaseApprovalsBodyEl, [], 'No release approvals.', 5);
+    return;
+  }
+  const approvals = gate.approvals ?? [];
+  const pending = approvals.filter((approval) => approval.state === 'pending').length;
+  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | approvals ${approvals.length} | pending ${pending}`;
+  renderExtensionTable(
+    extensionsReleaseApprovalsBodyEl,
+    approvals.map((approval) => [
+      approval.slotId,
+      approval.action,
+      `${approval.toVersion} (${approval.toEntry})`,
+      approval.error === null ? approval.state : `${approval.state}: ${approval.error}`,
+      approval.decidedAt === null
+        ? approval.reason === null
+          ? '-'
+          : approval.reason
+        : `${approval.decidedBy === null ? 'operator' : approval.decidedBy} @ ${new Date(approval.decidedAt).toISOString()}${approval.reason === null ? '' : `: ${approval.reason}`}`,
+    ]),
+    'No release approvals.',
+    5,
+  );
+}
+
 function renderReleaseWatcher(release) {
   renderReleaseDiff(release);
   renderReleaseHistory(release);
+  renderReleaseApprovals(release);
   renderReleaseManifestBody(release);
   renderReleaseTargets(release);
   if (release === null || release === undefined) {

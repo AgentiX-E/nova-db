@@ -230,6 +230,8 @@ export type NovaErrorCode =
   | 'E_UPGRADE_IN_PROGRESS'
   | 'E_EXTENSION_LOAD_FAILED'
   | 'E_EXTENSION_MANIFEST_INVALID'
+  | 'E_EXTENSION_RELEASE_APPROVAL_REQUIRED'
+  | 'E_EXTENSION_RELEASE_APPROVAL_REJECTED'
   | 'E_EXTENSION_LIFECYCLE_UNAVAILABLE'
   | 'E_EXTENSION_LIFECYCLE_UNKNOWN_SLOT'
   | 'E_EXTENSION_LIFECYCLE_UNKNOWN_VERSION'
@@ -604,6 +606,16 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_EXTENSION_MANIFEST_INVALID: {
     status: 400,
     title: 'Extension release manifest is unreadable or invalid',
+    retryable: false,
+  },
+  E_EXTENSION_RELEASE_APPROVAL_REQUIRED: {
+    status: 409,
+    title: 'Extension release manifest change requires approval',
+    retryable: false,
+  },
+  E_EXTENSION_RELEASE_APPROVAL_REJECTED: {
+    status: 409,
+    title: 'Extension release manifest change was rejected',
     retryable: false,
   },
   E_EXTENSION_LIFECYCLE_UNAVAILABLE: {

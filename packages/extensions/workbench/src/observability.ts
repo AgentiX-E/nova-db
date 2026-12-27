@@ -519,6 +519,53 @@ export interface WorkbenchExtensionReleaseDiffObservation {
   readonly unchanged: number;
 }
 
+/** Manifest change kinds a release approval policy can gate. */
+export const WORKBENCH_EXTENSION_RELEASE_APPROVAL_ACTIONS = Object.freeze([
+  'added',
+  'removed',
+  'updated',
+] as const);
+
+export type WorkbenchExtensionReleaseApprovalAction =
+  (typeof WORKBENCH_EXTENSION_RELEASE_APPROVAL_ACTIONS)[number];
+
+/** Lifecycle states of one release approval record. */
+export const WORKBENCH_EXTENSION_RELEASE_APPROVAL_STATES = Object.freeze([
+  'pending',
+  'approved',
+  'rejected',
+  'applied',
+  'failed',
+] as const);
+
+export type WorkbenchExtensionReleaseApprovalState =
+  (typeof WORKBENCH_EXTENSION_RELEASE_APPROVAL_STATES)[number];
+
+/** One manifest-driven upgrade target held for operator approval. */
+export interface WorkbenchExtensionReleaseApprovalObservation {
+  readonly id: string;
+  readonly slotId: string;
+  readonly action: WorkbenchExtensionReleaseApprovalAction;
+  readonly fromVersion: string | null;
+  readonly fromEntry: string | null;
+  readonly toVersion: string;
+  readonly toEntry: string;
+  readonly requestedAt: number;
+  readonly state: WorkbenchExtensionReleaseApprovalState;
+  readonly decidedAt: number | null;
+  readonly decidedBy: string | null;
+  readonly reason: string | null;
+  /** Failure detail when an approved target did not apply. */
+  readonly error: string | null;
+}
+
+/** Release approval policy and records, or `null` when no gate is configured. */
+export interface WorkbenchExtensionReleaseGateObservation {
+  readonly actions: readonly WorkbenchExtensionReleaseApprovalAction[];
+  readonly slots: readonly string[];
+  readonly approvals: readonly WorkbenchExtensionReleaseApprovalObservation[];
+}
+
 /** Current state of the declarative release watcher. */
 export interface WorkbenchExtensionReleaseObservation {
   readonly manifest: string;
@@ -536,6 +583,8 @@ export interface WorkbenchExtensionReleaseObservation {
   readonly diff: WorkbenchExtensionReleaseDiffObservation | null;
   /** Accepted manifest declarations, newest first. */
   readonly history: readonly WorkbenchExtensionReleaseHistoryEntryObservation[];
+  /** Release approval policy and records, or `null` when no approval gate is configured. */
+  readonly gate: WorkbenchExtensionReleaseGateObservation | null;
 }
 
 /** Everything the Workbench extension observes about extension state on a node. */
@@ -1123,6 +1172,10 @@ export interface WorkbenchExtensionObservationSummary {
   readonly releaseChanges: number;
   /** Accepted manifest declarations retained in the release history. */
   readonly releaseHistory: number;
+  /** Release manifest approval records retained by the configured gate. */
+  readonly releaseApprovals: number;
+  /** Release manifest approval records still waiting for a decision. */
+  readonly pendingReleaseApprovals: number;
   readonly audits: number;
   readonly failedAudits: number;
 }
@@ -1183,6 +1236,8 @@ export function summarizeExtensionObservation(
       releaseDrift: 0,
       releaseChanges: 0,
       releaseHistory: 0,
+      releaseApprovals: 0,
+      pendingReleaseApprovals: 0,
       audits: 0,
       failedAudits: 0,
     };
@@ -1229,6 +1284,10 @@ export function summarizeExtensionObservation(
     releaseDiff === null
       ? 0
       : releaseDiff.added.length + releaseDiff.removed.length + releaseDiff.updated.length;
+  const releaseApprovals = observation.releases?.gate?.approvals ?? [];
+  const pendingReleaseApprovals = releaseApprovals.filter(
+    (approval) => approval.state === 'pending',
+  ).length;
   return {
     available: true,
     nodeId: observation.nodeId,
@@ -1253,6 +1312,8 @@ export function summarizeExtensionObservation(
     releaseDrift,
     releaseChanges,
     releaseHistory: observation.releases === null ? 0 : observation.releases.history.length,
+    releaseApprovals: releaseApprovals.length,
+    pendingReleaseApprovals,
     audits: observation.audits.length,
     failedAudits,
   };

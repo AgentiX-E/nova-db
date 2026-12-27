@@ -241,6 +241,108 @@ function fakeReleaseHistory(): NonNullable<ExtensionReleaseStatus['history']> {
   ];
 }
 
+function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
+  return {
+    actions: ['added', 'updated'],
+    slots: ['ai'],
+    approvals: [
+      {
+        id: 'rel-approval-1',
+        slotId: 'ai',
+        action: 'updated',
+        fromVersion: '1.9.0',
+        fromEntry: '/srv/ai/1.9.0/index.js',
+        toVersion: '2.0.0',
+        toEntry: '/srv/ai/2.0.0/index.js',
+        requestedAt: 655,
+        state: 'applied',
+        decidedAt: 660,
+        decidedBy: 'ops',
+        reason: 'maintenance window',
+      },
+      {
+        id: 'rel-approval-2',
+        slotId: 'monitor',
+        action: 'added',
+        fromVersion: null,
+        fromEntry: null,
+        toVersion: '1.0.0',
+        toEntry: '/srv/monitor/index.js',
+        requestedAt: 665,
+        state: 'pending',
+      },
+      {
+        id: 'rel-approval-3',
+        slotId: 'aws',
+        action: 'updated',
+        fromVersion: '0.9.0',
+        fromEntry: '/srv/aws/0.9.0/index.js',
+        toVersion: '1.0.0',
+        toEntry: '/srv/aws/1.0.0/index.js',
+        requestedAt: 666,
+        state: 'failed',
+        error: 'artifact 1.0.0 is unreadable',
+      },
+    ],
+  };
+}
+
+function fakeReleaseGateObservation(): NonNullable<
+  NonNullable<ReturnType<typeof observeExtensionLifecycle>>['releases']
+>['gate'] {
+  return {
+    actions: ['added', 'updated'],
+    slots: ['ai'],
+    approvals: [
+      {
+        id: 'rel-approval-1',
+        slotId: 'ai',
+        action: 'updated',
+        fromVersion: '1.9.0',
+        fromEntry: '/srv/ai/1.9.0/index.js',
+        toVersion: '2.0.0',
+        toEntry: '/srv/ai/2.0.0/index.js',
+        requestedAt: 655,
+        state: 'applied',
+        decidedAt: 660,
+        decidedBy: 'ops',
+        reason: 'maintenance window',
+        error: null,
+      },
+      {
+        id: 'rel-approval-2',
+        slotId: 'monitor',
+        action: 'added',
+        fromVersion: null,
+        fromEntry: null,
+        toVersion: '1.0.0',
+        toEntry: '/srv/monitor/index.js',
+        requestedAt: 665,
+        state: 'pending',
+        decidedAt: null,
+        decidedBy: null,
+        reason: null,
+        error: null,
+      },
+      {
+        id: 'rel-approval-3',
+        slotId: 'aws',
+        action: 'updated',
+        fromVersion: '0.9.0',
+        fromEntry: '/srv/aws/0.9.0/index.js',
+        toVersion: '1.0.0',
+        toEntry: '/srv/aws/1.0.0/index.js',
+        requestedAt: 666,
+        state: 'failed',
+        decidedAt: null,
+        decidedBy: null,
+        reason: null,
+        error: 'artifact 1.0.0 is unreadable',
+      },
+    ],
+  };
+}
+
 function fakeUpgrades(
   releaseState: 'active' | 'absent',
   seenAuditLimits: number[] = [],
@@ -248,6 +350,7 @@ function fakeUpgrades(
   seenAuditPages: { slotId: string | null; query: ExtensionUpgradeAuditCursorQuery }[] = [],
   releaseDiff: ExtensionReleaseStatus['diff'] = fakeReleaseDiff(manifestPath),
   releaseHistory: ExtensionReleaseStatus['history'] = fakeReleaseHistory(),
+  releaseGate: ExtensionReleaseStatus['gate'] = fakeReleaseGate(),
 ): ExtensionUpgradeSurface {
   const auditEntries = [
     {
@@ -383,6 +486,7 @@ function fakeUpgrades(
             ],
             diff: releaseDiff,
             history: releaseHistory,
+            gate: releaseGate,
           },
   } as unknown as ExtensionUpgradeSurface;
 }
@@ -697,6 +801,7 @@ test('observeExtensionLifecycle projects upgrade leases and release watcher stat
     targetsValid: false,
     diff: fakeReleaseDiff('/etc/nova/releases.json'),
     history: fakeReleaseHistory(),
+    gate: fakeReleaseGateObservation(),
   });
   const withoutRelease = observeExtensionLifecycle({
     lifecycle: null,
@@ -726,6 +831,29 @@ test('observeExtensionLifecycle projects accepted release declaration history ne
   assert.ok(observation !== null);
   assert.deepEqual(observation.releases?.history, fakeReleaseHistory());
   assert.equal(observation.releases?.history[0]?.acceptedAt, 650);
+});
+
+test('observeExtensionLifecycle projects release gate approvals and a null gate', () => {
+  const observation = observeExtensionLifecycle({
+    lifecycle: null,
+    upgrades: fakeUpgrades('active'),
+  });
+  assert.ok(observation !== null);
+  assert.deepEqual(observation.releases?.gate, fakeReleaseGateObservation());
+  const withoutGate = observeExtensionLifecycle({
+    lifecycle: null,
+    upgrades: fakeUpgrades(
+      'active',
+      [],
+      '/etc/nova/releases.json',
+      [],
+      fakeReleaseDiff('/etc/nova/releases.json'),
+      fakeReleaseHistory(),
+      null,
+    ),
+  });
+  assert.ok(withoutGate !== null);
+  assert.equal(withoutGate.releases?.gate, null);
 });
 
 
@@ -851,6 +979,7 @@ test('observeExtensionLifecycle projects the release manifest body within its bo
       targetsValid: true,
       diff: fakeReleaseDiff(manifest),
       history: fakeReleaseHistory(),
+      gate: fakeReleaseGateObservation(),
     });
 
     const large = 'x'.repeat(EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT + 17);

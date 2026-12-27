@@ -6626,6 +6626,82 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6cq corrections (release manifest change approval gate)
+
+- **Declarative gate module.** `packages/node/src/http/release-gate.ts` exports
+  `EXTENSION_RELEASE_GATE_FILE` (`extension-release-gate.json`),
+  `EXTENSION_RELEASE_GATE_SCHEMA` (`1`), `MAX_EXTENSION_RELEASE_GATE_RECORDS` (`200`),
+  `EXTENSION_RELEASE_GATE_ACTIONS` (`added`, `removed`, `updated`),
+  `EXTENSION_RELEASE_GATE_STATES` (`pending`, `approved`, `rejected`, `applied`, `failed`),
+  the policy, record, document, decision and summary types, the record helpers
+  `appendExtensionReleaseGateRecord`, `replaceExtensionReleaseGateRecord` and
+  `findExtensionReleaseGateRecord`, and `ExtensionReleaseGateStore`.
+  `parseExtensionReleaseGatePolicy` refuses a non-object, an unknown key, an empty list,
+  a repeated entry, an action outside the closed set and an empty or overlong slot id with
+  `ConfigError` at the supplied field path; omitted `actions` gates all three kinds and an
+  omitted or empty `slots` list gates every slot. `parseExtensionReleaseGateDecisionBody`
+  accepts only `decidedBy` (1-64 characters) and `reason` (1-512 characters) and refuses
+  anything else with `E_VALIDATION_FAILED`. `decideExtensionReleaseGate` matches the newest
+  record by `(slotId, toVersion, toEntry)`: an ungated change is `skip` unless an approved
+  record exists; a gated change opens a `pending` record when none exists, reuses a pending
+  one, refuses a rejected one and allows an approved, applied or failed one.
+  `ExtensionReleaseGateStore.read(manifest)` returns records oldest first for the matching
+  manifest and schema, skipping malformed and duplicate-id entries and keeping the newest
+  200; `write` replaces the file atomically (0700 directory, 0600 temporary file, rename)
+  and returns `false` after cleaning up on failure. The constructor rejects a non-object or
+  empty `file` with `ConfigError('extensionReleases.gateFile', ...)`.
+- **Surface integration.** `ExtensionUpgradeSurfaceOptions` gains `releaseGate` and
+  `releaseGateFile`; `parseExtensionReleaseGatePolicy` validates the policy under
+  `extensionUpgrades.releaseGate` and `parseSurfaceReleaseOptions` validates the checkpoint
+  path as a non-empty string or `null`. `ExtensionReleaseOptions` adds `gate`; a manifest
+  upgrade is evaluated against the structured diff through the exported `releaseChangeOf`
+  helper (`added` and `updated` carry their change kind; removed and unchanged slots are not
+  gated). Unapproved targets stay on their active lease and report a `failed` outcome whose
+  reason contains `requires approval` (a reused pending record says `awaits approval`) with
+  `E_EXTENSION_RELEASE_APPROVAL_REQUIRED`; rejected targets refuse with
+  `E_EXTENSION_RELEASE_APPROVAL_REJECTED`. The record is persisted after the hold and
+  completed as `applied` or `failed` (carrying `error`) through the same per-slot guard,
+  audit trail and lease checkpoint as a direct upgrade; an approved target that fails is
+  retried by a later forced refresh. `ExtensionReleaseStatus.gate` exposes
+  `{ actions, slots, approvals }` (or `null`), and `approveReleaseGate`/`rejectReleaseGate`
+  decide a pending record with an optional decision body; approving applies the target and
+  returns the stored record, rejecting keeps the active lease. Unknown ids answer
+  `E_NOT_FOUND`, non-pending records `E_EXTENSION_APPROVAL_STATE` and a surface without a
+  gate `E_NOT_FOUND` with `extension release approval gate is not configured`.
+  `server.ts` wires `join(dataDir, EXTENSION_RELEASE_GATE_FILE)` and adds
+  `GET /control/extensions/releases/approvals`,
+  `POST .../approvals/:approvalId/approve` and `POST .../approvals/:approvalId/reject`;
+  `packages/node/src/index.ts` exports the module.
+- **Neutral observation, summary and UI.** The Workbench package adds
+  `WorkbenchExtensionReleaseApprovalObservation` and
+  `WorkbenchExtensionReleaseGateObservation`; `WorkbenchExtensionReleaseObservation` gains
+  `gate` and the summary gains `releaseApprovals` and `pendingReleaseApprovals` (`0` without
+  a release surface). `packages/node/src/http/extension-observation.ts` projects the gate and
+  its approvals, and `packages/extensions/workbench/ui/{index.html,app.mjs}` renders a Release
+  approvals section with a policy/pending state line and a table (Slot, Change, Target,
+  State, Decided).
+- **Tests and evidence.** `packages/node/test/release-gate.test.ts` adds five tests for
+  policy validation, decision-body validation, the full decision matrix, the record helpers
+  and the store contract matrix; `packages/node/test/extension-releases.test.ts` grows to 19
+  tests with six gate tests covering a held change and its approval, a rejected change and a
+  new target, a failed approval that survives restart and is retried, approval routes without
+  a gate and an in-memory gate without a checkpoint; `extension-observation.test.ts` adds a
+  gate projection test and the Workbench `extension-observability.test.ts` fixtures and
+  assertions cover the projected gate and both summary counts. The alarm activity HTTP test
+  now uses a 60-second snooze window instead of a 10-millisecond race so its no-delivery
+  assertion is deterministic. Full `npm run verify` exits 0 with 1470 tests (1469 pass, one
+  `psql` skip, 0 fail), 165/165 files at or above 95% on every dimension (133 at 100 percent;
+  `release-gate.ts`, `extension-upgrades.ts`, `extension-observation.ts` and `observability.ts`
+  all 100/100/100/100), `lint: 389 modules clean` and
+  `layout-gate: 11 documented packages checked, 0 known deviations`; `npm run verify:sparql`
+  exits 0 with unchanged readings. Honest remaining: cross-node aggregation of manifest
+  differences and release approvals, policy expressions, multi-approver quorum and external
+  approval SLA integrations, durable histogram aggregation across nodes, cross-process
+  observation push/forwarding, rolling-upgrade batch recomputation from dependency order and
+  health probes, auto-recovery backoff and cross-node coordination, the distributed consensus
+  ledger, the D-O3 experiment coverage gates, Workbench/AI endpoint ablations and the npm
+  release.
+
 ## D-N6cp corrections (persisted release declaration history)
 
 - **Durable history checkpoint.** A new module `packages/node/src/http/release-history.ts` exports

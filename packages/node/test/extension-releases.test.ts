@@ -15,11 +15,18 @@ import {
   ExtensionUpgradeSurface,
   parseExtensionReleaseOptions,
   parseExtensionReleaseRefreshBody,
+  releaseChangeOf,
   translateExtensionReleaseError,
   translateExtensionUpgradeError,
   type ExtensionReleaseOptions,
   type ExtensionUpgradePorts,
 } from '../src/http/extension-upgrades.ts';
+import {
+  EXTENSION_RELEASE_GATE_FILE,
+  EXTENSION_RELEASE_GATE_SCHEMA,
+  MAX_EXTENSION_RELEASE_GATE_RECORDS,
+  parseExtensionReleaseGatePolicy,
+} from '../src/http/release-gate.ts';
 import {
   EXTENSION_RELEASE_HISTORY_SCHEMA,
   ExtensionReleaseHistoryStore,
@@ -128,12 +135,35 @@ interface ReleaseHistoryRecord {
   readonly slots: readonly ReleaseDeclarationRecord[];
 }
 
+interface ReleaseGateApprovalRecord {
+  readonly id: string;
+  readonly slotId: string;
+  readonly action: string;
+  readonly fromVersion: string | null;
+  readonly fromEntry: string | null;
+  readonly toVersion: string;
+  readonly toEntry: string;
+  readonly requestedAt: number;
+  readonly state: string;
+  readonly decidedAt?: number;
+  readonly decidedBy?: string;
+  readonly reason?: string;
+  readonly error?: string;
+}
+
+interface ReleaseGateRecord {
+  readonly actions: readonly string[];
+  readonly slots: readonly string[];
+  readonly approvals: readonly ReleaseGateApprovalRecord[];
+}
+
 interface ReleaseStatusRecord {
   readonly manifest: string;
   readonly running: boolean;
   readonly events: readonly ReleaseEventRecord[];
   readonly diff: ReleaseDiffRecord | null;
   readonly history: readonly ReleaseHistoryRecord[];
+  readonly gate: ReleaseGateRecord | null;
 }
 
 interface AuditEntryRecord {
@@ -266,6 +296,20 @@ function statusOf(result: HttpResult): ReleaseStatusRecord {
   return releases as ReleaseStatusRecord;
 }
 
+function approvalsOf(result: HttpResult): readonly ReleaseGateApprovalRecord[] {
+  const results = resultsOf(result);
+  const approvals = results['approvals'];
+  assert.ok(Array.isArray(approvals));
+  return approvals as readonly ReleaseGateApprovalRecord[];
+}
+
+function approvalOf(result: HttpResult): ReleaseGateApprovalRecord {
+  const results = resultsOf(result);
+  const approval = results['approval'];
+  assert.ok(typeof approval === 'object' && approval !== null);
+  return approval as ReleaseGateApprovalRecord;
+}
+
 function auditOf(result: HttpResult): readonly AuditEntryRecord[] {
   const results = resultsOf(result);
   const audit = results['audit'] as Record<string, unknown>;
@@ -334,6 +378,22 @@ test('release option and body parsers validate their closed shapes', () => {
     () => parseExtensionReleaseOptions({ manifest: '/m.json', extra: 1 }),
     /extensionReleases.extra: is not a supported field/,
   );
+  const gated = parseExtensionReleaseOptions({
+    manifest: '/m.json',
+    gate: { actions: ['updated'], slots: ['ai'] },
+  });
+  assert.deepEqual(gated, {
+    manifest: '/m.json',
+    gate: { actions: ['updated'], slots: ['ai'] },
+  });
+  assert.equal(Object.isFrozen(gated?.gate), true);
+  for (const gate of [null, 'all', [], { actions: [] }, { slots: [''] }, { extra: 1 }]) {
+    assert.throws(
+      () => parseExtensionReleaseOptions({ manifest: '/m.json', gate }),
+      (error: unknown) =>
+        error instanceof ConfigError && error.path.startsWith('extensionReleases.gate'),
+    );
+  }
 
   assert.deepEqual(parseExtensionReleaseRefreshBody(undefined), { force: false });
   assert.deepEqual(parseExtensionReleaseRefreshBody({}), { force: false });
@@ -414,6 +474,46 @@ test('surface release options are validated before any lease or watcher exists',
         error instanceof ConfigError && error.path === 'extensionUpgrades.releaseHistoryFile',
     );
   }
+  for (const releaseGateFile of ['', 9, false]) {
+    assert.throws(
+      () =>
+        new ExtensionUpgradeSurface(harness.ports, {
+          releaseManifest: '/tmp/releases.json',
+          releaseGateFile: releaseGateFile as unknown as string,
+        }),
+      (error: unknown) =>
+        error instanceof ConfigError && error.path === 'extensionUpgrades.releaseGateFile',
+    );
+  }
+  for (const releaseGate of ['all', [], { actions: [] }, { slots: [''] }, { extra: 1 }]) {
+    assert.throws(
+      () =>
+        new ExtensionUpgradeSurface(harness.ports, {
+          releaseManifest: '/tmp/releases.json',
+          releaseGate: releaseGate as unknown as never,
+        }),
+      (error: unknown) =>
+        error instanceof ConfigError && error.path.startsWith('extensionUpgrades.releaseGate'),
+    );
+  }
+  const memoryGate = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: '/tmp/releases.json',
+    releaseGate: { actions: ['updated'] },
+  });
+  assert.deepEqual(memoryGate.releases()?.gate, {
+    actions: ['updated'],
+    slots: [],
+    approvals: [],
+  });
+  memoryGate.close();
+  const disabledGate = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: null,
+    releaseGate: {},
+  });
+  assert.equal(disabledGate.releases(), null);
+  disabledGate.close();
+  const policyDefaults = parseExtensionReleaseGatePolicy({});
+  assert.deepEqual(policyDefaults, { actions: ['added', 'removed', 'updated'], slots: [] });
   const disabled = new ExtensionUpgradeSurface(harness.ports, { releaseManifest: null });
   assert.equal(disabled.releases(), null);
   assert.equal(await disabled.refreshReleases(), null);
@@ -430,6 +530,9 @@ test('server routes refuse release calls without ports or a manifest and validat
       ['POST', '/control/extensions/releases/refresh'],
       ['POST', '/control/extensions/releases/start'],
       ['POST', '/control/extensions/releases/stop'],
+      ['GET', '/control/extensions/releases/approvals'],
+      ['POST', '/control/extensions/releases/approvals/x/approve'],
+      ['POST', '/control/extensions/releases/approvals/x/reject'],
     ] as const) {
       const body = method === 'POST' && path.endsWith('/refresh') ? {} : undefined;
       const result = await call(bare.base, method, path, body);
@@ -447,6 +550,9 @@ test('server routes refuse release calls without ports or a manifest and validat
       ['POST', '/control/extensions/releases/refresh'],
       ['POST', '/control/extensions/releases/start'],
       ['POST', '/control/extensions/releases/stop'],
+      ['GET', '/control/extensions/releases/approvals'],
+      ['POST', '/control/extensions/releases/approvals/x/approve'],
+      ['POST', '/control/extensions/releases/approvals/x/reject'],
     ] as const) {
       const result = await call(portsOnly.base, method, path, method === 'POST' ? {} : undefined);
       const problem = assertProblem(result, 404, 'E_NOT_FOUND');
@@ -617,7 +723,14 @@ test('manifest manifest errors and invalid refresh bodies answer catalogue probl
   });
   try {
     const status = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
-    assert.deepEqual(status, { manifest, running: false, events: [], diff: null, history: [] });
+    assert.deepEqual(status, {
+      manifest,
+      running: false,
+      events: [],
+      diff: null,
+      history: [],
+      gate: null,
+    });
 
     const missing = await call(ts.base, 'POST', '/control/extensions/releases/refresh');
     const missingProblem = assertProblem(missing, 400, 'E_EXTENSION_MANIFEST_INVALID');
@@ -1339,6 +1452,486 @@ test('release declaration history reconciles a restored baseline with a moved ma
       inMemory.close();
     }
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release change classification derives added and updated kinds from a diff', () => {
+  assert.equal(releaseChangeOf(null, 'ai'), null);
+  const diff: ReleaseDiffRecord = {
+    manifest: '/tmp/releases.json',
+    acceptedAt: 10,
+    changed: true,
+    added: [{ slotId: 'monitor', version: '1.0.0', entry: '/tmp/monitor.js' }],
+    removed: [{ slotId: 'aws', version: '0.9.0', entry: '/tmp/aws.js' }],
+    updated: [
+      {
+        slotId: 'ai',
+        fromVersion: '1.0.0',
+        toVersion: '2.0.0',
+        fromEntry: '/tmp/ai-1.js',
+        toEntry: '/tmp/ai-2.js',
+        versionChanged: true,
+        entryChanged: false,
+      },
+    ],
+    unchanged: 1,
+  };
+  assert.deepEqual(releaseChangeOf(diff, 'monitor'), {
+    action: 'added',
+    fromVersion: null,
+    fromEntry: null,
+  });
+  assert.deepEqual(releaseChangeOf(diff, 'ai'), {
+    action: 'updated',
+    fromVersion: '1.0.0',
+    fromEntry: '/tmp/ai-1.js',
+  });
+  assert.equal(releaseChangeOf(diff, 'aws'), null);
+  assert.equal(releaseChangeOf(diff, 'gcp'), null);
+});
+
+test('release gate holds gated manifest changes until an approval applies them', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  harness.configured.set('mqs', '4.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-'));
+  const manifest = join(dir, 'releases.json');
+  const ts = await start({
+    ports: harness.ports,
+    dir,
+    releases: { manifest, gate: { actions: ['updated'], slots: ['ai'] } },
+  });
+  try {
+    writeManifest(manifest, {
+      ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' },
+      mqs: { version: '5.0.0', entry: 'mqs/5.0.0/index.js' },
+    });
+    const initial = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.deepEqual(
+      initial.outcomes.map((outcome) => [outcome.slotId, outcome.action]),
+      [
+        ['ai', 'upgraded'],
+        ['mqs', 'upgraded'],
+      ],
+    );
+    const initialStatus = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.deepEqual(initialStatus.gate, { actions: ['updated'], slots: ['ai'], approvals: [] });
+    assert.deepEqual(approvalsOf(await call(ts.base, 'GET', '/control/extensions/releases/approvals')), []);
+
+    writeManifest(manifest, {
+      ai: { version: '3.0.0', entry: 'ai/3.0.0/index.js' },
+      mqs: { version: '6.0.0', entry: 'mqs/6.0.0/index.js' },
+    });
+    const held = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.equal(held.outcomes[0]?.slotId, 'ai');
+    assert.equal(held.outcomes[0]?.action, 'failed');
+    assert.match(held.outcomes[0]?.reason ?? '', /requires approval/);
+    assert.equal(held.outcomes[1]?.slotId, 'mqs');
+    assert.equal(held.outcomes[1]?.action, 'upgraded');
+    const gatedStatus = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    const gate = gatedStatus.gate;
+    assert.ok(gate !== null);
+    assert.deepEqual(gate.actions, ['updated']);
+    assert.deepEqual(gate.slots, ['ai']);
+    assert.equal(gate.approvals.length, 1);
+    const pending = gate.approvals[0]!;
+    assert.equal(typeof pending.id, 'string');
+    assert.ok(pending.id.length > 0);
+    assert.equal(pending.slotId, 'ai');
+    assert.equal(pending.action, 'updated');
+    assert.equal(pending.fromVersion, '2.0.0');
+    assert.equal(pending.fromEntry, join(dir, 'ai/2.0.0/index.js'));
+    assert.equal(pending.toVersion, '3.0.0');
+    assert.equal(pending.toEntry, join(dir, 'ai/3.0.0/index.js'));
+    assert.equal(pending.state, 'pending');
+    assert.ok(typeof pending.requestedAt === 'number' && pending.requestedAt > 0);
+    assert.deepEqual(
+      harness.loads.map((load) => [load.slotId, load.version, load.entry]),
+      [
+        ['ai', '2.0.0', join(dir, 'ai/2.0.0/index.js')],
+        ['mqs', '5.0.0', join(dir, 'mqs/5.0.0/index.js')],
+        ['mqs', '6.0.0', join(dir, 'mqs/6.0.0/index.js')],
+      ],
+    );
+    assert.equal(
+      leaseOf(await call(ts.base, 'GET', '/control/extensions/ai/lease'))['active'],
+      '2.0.0',
+    );
+    const checkpoint = JSON.parse(readFileSync(join(dir, EXTENSION_RELEASE_GATE_FILE), 'utf8')) as {
+      readonly schema: number;
+      readonly manifest: string;
+      readonly records: readonly ReleaseGateApprovalRecord[];
+    };
+    assert.equal(checkpoint.schema, EXTENSION_RELEASE_GATE_SCHEMA);
+    assert.equal(checkpoint.manifest, manifest);
+    assert.deepEqual(checkpoint.records, [pending]);
+    assert.deepEqual(
+      approvalsOf(await call(ts.base, 'GET', '/control/extensions/releases/approvals')),
+      [pending],
+    );
+
+    const replayed = releaseOf(
+      await call(ts.base, 'POST', '/control/extensions/releases/refresh', { force: true }),
+    );
+    assert.equal(replayed.outcomes[0]?.action, 'failed');
+    assert.match(replayed.outcomes[0]?.reason ?? '', /awaits approval/);
+    assert.equal(replayed.outcomes[1]?.action, 'skipped');
+    assert.deepEqual(
+      approvalsOf(await call(ts.base, 'GET', '/control/extensions/releases/approvals')),
+      [pending],
+    );
+
+    const badBody = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/releases/approvals/${pending.id}/approve`,
+      { decidedBy: '' },
+    );
+    assertProblem(badBody, 400, 'E_VALIDATION_FAILED');
+    const unknownApprove = await call(
+      ts.base,
+      'POST',
+      '/control/extensions/releases/approvals/missing-id/approve',
+      {},
+    );
+    assertProblem(unknownApprove, 404, 'E_NOT_FOUND');
+    const unknownReject = await call(
+      ts.base,
+      'POST',
+      '/control/extensions/releases/approvals/missing-id/reject',
+      {},
+    );
+    assertProblem(unknownReject, 404, 'E_NOT_FOUND');
+
+    const approvedResponse = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/releases/approvals/${pending.id}/approve`,
+      { decidedBy: 'ops', reason: 'window' },
+    );
+    const approved = approvalOf(approvedResponse);
+    assert.equal(approved.id, pending.id);
+    assert.equal(approved.state, 'applied');
+    assert.equal(approved.decidedBy, 'ops');
+    assert.equal(approved.reason, 'window');
+    assert.ok(typeof approved.decidedAt === 'number');
+    const afterApproval = resultsOf(approvedResponse)['releases'] as ReleaseStatusRecord;
+    assert.equal(afterApproval.gate?.approvals[0]?.state, 'applied');
+    assert.equal(
+      leaseOf(await call(ts.base, 'GET', '/control/extensions/ai/lease'))['active'],
+      '3.0.0',
+    );
+    assert.deepEqual(
+      harness.loads[harness.loads.length - 1],
+      { slotId: 'ai', version: '3.0.0', entry: join(dir, 'ai/3.0.0/index.js') },
+    );
+    const audit = auditOf(await call(ts.base, 'GET', '/control/extensions/ai/audit?limit=10'));
+    const appliedAudit = audit[audit.length - 1]!;
+    assert.equal(appliedAudit.ok, true);
+    assert.equal(appliedAudit.outcome['toVersion'], '3.0.0');
+    const storedCheckpoint = JSON.parse(
+      readFileSync(join(dir, EXTENSION_RELEASE_GATE_FILE), 'utf8'),
+    ) as { readonly records: readonly ReleaseGateApprovalRecord[] };
+    assert.equal(storedCheckpoint.records[0]?.state, 'applied');
+
+    const approveAgain = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/releases/approvals/${pending.id}/approve`,
+      {},
+    );
+    assertProblem(approveAgain, 409, 'E_EXTENSION_APPROVAL_STATE');
+    const rejectApplied = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/releases/approvals/${pending.id}/reject`,
+      {},
+    );
+    assertProblem(rejectApplied, 409, 'E_EXTENSION_APPROVAL_STATE');
+    const settled = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.deepEqual(settled, { path: manifest, changed: false, outcomes: [] });
+  } finally {
+    await ts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate rejections hold the active version and new targets open new approvals', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  harness.configured.set('mqs', '4.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-reject-'));
+  const manifest = join(dir, 'releases.json');
+  const ts = await start({
+    ports: harness.ports,
+    dir,
+    releases: { manifest, gate: { slots: ['ai'] } },
+  });
+  try {
+    writeManifest(manifest, {
+      ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' },
+      mqs: { version: '5.0.0', entry: 'mqs/5.0.0/index.js' },
+    });
+    const held = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.equal(held.outcomes[0]?.action, 'failed');
+    assert.match(held.outcomes[0]?.reason ?? '', /requires approval/);
+    assert.equal(held.outcomes[1]?.action, 'upgraded');
+    const first = approvalsOf(await call(ts.base, 'GET', '/control/extensions/releases/approvals'));
+    assert.equal(first.length, 1);
+    const pendingAdded = first[0]!;
+    assert.equal(pendingAdded.action, 'added');
+    assert.equal(pendingAdded.fromVersion, null);
+    assert.equal(pendingAdded.fromEntry, null);
+    assert.equal(pendingAdded.toVersion, '2.0.0');
+    assert.equal(pendingAdded.state, 'pending');
+
+    const rejectedResponse = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/releases/approvals/${pendingAdded.id}/reject`,
+      { decidedBy: 'ops', reason: 'not now' },
+    );
+    const rejected = approvalOf(rejectedResponse);
+    assert.equal(rejected.state, 'rejected');
+    assert.equal(rejected.decidedBy, 'ops');
+    assert.equal(rejected.reason, 'not now');
+    assert.ok(typeof rejected.decidedAt === 'number');
+    assert.equal(
+      leaseOf(await call(ts.base, 'GET', '/control/extensions/ai/lease'))['active'],
+      null,
+    );
+    const replayed = releaseOf(
+      await call(ts.base, 'POST', '/control/extensions/releases/refresh', { force: true }),
+    );
+    assert.equal(replayed.outcomes[0]?.action, 'failed');
+    assert.match(replayed.outcomes[0]?.reason ?? '', /was rejected/);
+    assert.equal(replayed.outcomes[1]?.action, 'skipped');
+    assert.deepEqual(
+      approvalsOf(await call(ts.base, 'GET', '/control/extensions/releases/approvals')),
+      [rejected],
+    );
+
+    writeManifest(manifest, {
+      ai: { version: '3.0.0', entry: 'ai/3.0.0/index.js' },
+      mqs: { version: '5.0.0', entry: 'mqs/5.0.0/index.js' },
+    });
+    const next = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.equal(next.outcomes[0]?.action, 'failed');
+    assert.match(next.outcomes[0]?.reason ?? '', /requires approval/);
+    assert.equal(next.outcomes[1]?.action, 'skipped');
+    const records = approvalsOf(await call(ts.base, 'GET', '/control/extensions/releases/approvals'));
+    assert.equal(records.length, 2);
+    assert.deepEqual(records[0], rejected);
+    const pendingUpdate = records[1]!;
+    assert.equal(pendingUpdate.slotId, 'ai');
+    assert.equal(pendingUpdate.action, 'updated');
+    assert.equal(pendingUpdate.fromVersion, '2.0.0');
+    assert.equal(pendingUpdate.fromEntry, join(dir, 'ai/2.0.0/index.js'));
+    assert.equal(pendingUpdate.toVersion, '3.0.0');
+    assert.equal(pendingUpdate.toEntry, join(dir, 'ai/3.0.0/index.js'));
+    assert.equal(pendingUpdate.state, 'pending');
+
+    const approved = approvalOf(
+      await call(ts.base, 'POST', `/control/extensions/releases/approvals/${pendingUpdate.id}/approve`, {}),
+    );
+    assert.equal(approved.state, 'applied');
+    assert.equal(approved.decidedBy, undefined);
+    assert.equal(approved.reason, undefined);
+    assert.ok(typeof approved.decidedAt === 'number');
+    assert.equal(
+      leaseOf(await call(ts.base, 'GET', '/control/extensions/ai/lease'))['active'],
+      '3.0.0',
+    );
+    const stillRejected = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/releases/approvals/${rejected.id}/reject`,
+      {},
+    );
+    assertProblem(stillRejected, 409, 'E_EXTENSION_APPROVAL_STATE');
+    const finalRecords = approvalsOf(
+      await call(ts.base, 'GET', '/control/extensions/releases/approvals'),
+    );
+    assert.deepEqual(finalRecords, [rejected, approved]);
+  } finally {
+    await ts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate failures persist, survive restart and can be retried', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-restart-'));
+  const manifest = join(dir, 'releases.json');
+  const releases: ExtensionReleaseOptions = { manifest, gate: { actions: ['updated'] } };
+  let ts = await start({ ports: harness.ports, dir, releases });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    const baseline = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.equal(baseline.outcomes[0]?.action, 'upgraded');
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    const held = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.equal(held.outcomes[0]?.action, 'failed');
+    const pending = approvalsOf(await call(ts.base, 'GET', '/control/extensions/releases/approvals'))[0]!;
+    assert.equal(pending.state, 'pending');
+    assert.equal(pending.toVersion, '2.0.0');
+    assert.equal(
+      harness.loads.filter((load) => load.version === '2.0.0').length,
+      0,
+    );
+
+    await ts.close();
+    ts = await start({ ports: harness.ports, dir, releases });
+    assert.deepEqual(
+      approvalsOf(await call(ts.base, 'GET', '/control/extensions/releases/approvals')),
+      [pending],
+    );
+    const replayAfterRestart = releaseOf(
+      await call(ts.base, 'POST', '/control/extensions/releases/refresh'),
+    );
+    assert.equal(replayAfterRestart.outcomes[0]?.action, 'failed');
+    assert.match(replayAfterRestart.outcomes[0]?.reason ?? '', /awaits approval/);
+    assert.deepEqual(
+      approvalsOf(await call(ts.base, 'GET', '/control/extensions/releases/approvals')),
+      [pending],
+    );
+
+    harness.fails.add('ai@2.0.0');
+    const failedApproval = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/releases/approvals/${pending.id}/approve`,
+      {},
+    );
+    assertProblem(failedApproval, 500, 'E_EXTENSION_LOAD_FAILED');
+    const failed = approvalsOf(await call(ts.base, 'GET', '/control/extensions/releases/approvals'))[0]!;
+    assert.equal(failed.id, pending.id);
+    assert.equal(failed.state, 'failed');
+    assert.match(failed.error ?? '', /artifact 2\.0\.0 is unreadable/);
+    assert.equal(
+      leaseOf(await call(ts.base, 'GET', '/control/extensions/ai/lease'))['active'],
+      '1.0.0',
+    );
+    const failedCheckpoint = JSON.parse(
+      readFileSync(join(dir, EXTENSION_RELEASE_GATE_FILE), 'utf8'),
+    ) as { readonly records: readonly ReleaseGateApprovalRecord[] };
+    assert.equal(failedCheckpoint.records[0]?.state, 'failed');
+
+    harness.fails.delete('ai@2.0.0');
+    const retried = releaseOf(
+      await call(ts.base, 'POST', '/control/extensions/releases/refresh', { force: true }),
+    );
+    assert.equal(retried.outcomes[0]?.action, 'upgraded');
+    const applied = approvalsOf(await call(ts.base, 'GET', '/control/extensions/releases/approvals'))[0]!;
+    assert.equal(applied.state, 'applied');
+    assert.equal('error' in applied, false);
+    assert.equal(
+      leaseOf(await call(ts.base, 'GET', '/control/extensions/ai/lease'))['active'],
+      '2.0.0',
+    );
+
+    await ts.close();
+    ts = await start({ ports: harness.ports, dir, releases });
+    assert.deepEqual(
+      approvalsOf(await call(ts.base, 'GET', '/control/extensions/releases/approvals')),
+      [applied],
+    );
+
+    writeManifest(manifest, { ai: { version: '3.0.0', entry: 'ai/3.0.0/index.js' } });
+    const third = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.equal(third.outcomes[0]?.action, 'failed');
+    const pendingThird = approvalsOf(
+      await call(ts.base, 'GET', '/control/extensions/releases/approvals'),
+    )[1]!;
+    assert.equal(pendingThird.state, 'pending');
+    const rejected = approvalOf(
+      await call(ts.base, 'POST', `/control/extensions/releases/approvals/${pendingThird.id}/reject`),
+    );
+    assert.equal(rejected.state, 'rejected');
+    assert.equal(rejected.decidedBy, undefined);
+    assert.equal(rejected.reason, undefined);
+    assert.ok(typeof rejected.decidedAt === 'number');
+  } finally {
+    await ts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release approval routes answer empty and refused decisions without a gate', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-off-'));
+  const ts = await start({
+    ports: harness.ports,
+    dir,
+    releases: { manifest: join(dir, 'releases.json') },
+  });
+  try {
+    assert.deepEqual(
+      approvalsOf(await call(ts.base, 'GET', '/control/extensions/releases/approvals')),
+      [],
+    );
+    for (const action of ['approve', 'reject'] as const) {
+      const result = await call(
+        ts.base,
+        'POST',
+        `/control/extensions/releases/approvals/missing/${action}`,
+        {},
+      );
+      const problem = assertProblem(result, 404, 'E_NOT_FOUND');
+      assert.equal(problem['detail'], 'extension release approval gate is not configured');
+    }
+    const extraQuery = await call(
+      ts.base,
+      'GET',
+      '/control/extensions/releases/approvals?limit=1',
+    );
+    assertProblem(extraQuery, 400, 'E_VALIDATION_FAILED');
+  } finally {
+    await ts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('surface release gate keeps approvals in memory without a checkpoint file', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-memory-'));
+  const manifest = join(dir, 'releases.json');
+  let tick = 0;
+  const surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: { actions: ['updated'] },
+    now: () => {
+      tick += 1;
+      return tick;
+    },
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await surface.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    const held = await surface.refreshReleases();
+    assert.equal(held?.outcomes[0]?.action, 'failed');
+    const gated = surface.releases();
+    assert.ok(gated?.gate !== null);
+    assert.equal(gated?.gate?.approvals.length, 1);
+    const pending = gated!.gate!.approvals[0]!;
+    assert.equal(pending.state, 'pending');
+    assert.equal(pending.requestedAt, tick);
+    assert.equal(existsSync(join(dir, EXTENSION_RELEASE_GATE_FILE)), false);
+    const applied = await surface.approveReleaseGate(pending.id, { decidedBy: 'ops' });
+    assert.equal(applied.state, 'applied');
+    assert.equal(applied.decidedBy, 'ops');
+    assert.equal(surface.releases()?.gate?.approvals[0]?.state, 'applied');
+    assert.equal(
+      harness.loads[harness.loads.length - 1]?.version,
+      '2.0.0',
+    );
+    assert.equal(MAX_EXTENSION_RELEASE_GATE_RECORDS > 0, true);
+  } finally {
+    surface.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

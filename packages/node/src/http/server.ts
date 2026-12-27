@@ -150,6 +150,7 @@ import { observeExtensionAuditPage, observeExtensionLifecycle } from './extensio
 import { EXTENSION_ROLLOUT_FILE } from './extension-rollout-ledger.ts';
 import {
   EXTENSION_AUDIT_QUERY_KEYS,
+  EXTENSION_RELEASE_GATE_FILE,
   EXTENSION_RELEASE_HISTORY_FILE,
   EXTENSION_UPGRADE_AUDIT_FILE,
   EXTENSION_UPGRADE_LEASE_FILE,
@@ -858,6 +859,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           auditFile: join(config.dataDir, EXTENSION_UPGRADE_AUDIT_FILE),
           leaseFile: join(config.dataDir, EXTENSION_UPGRADE_LEASE_FILE),
           releaseHistoryFile: join(config.dataDir, EXTENSION_RELEASE_HISTORY_FILE),
+          releaseGateFile: join(config.dataDir, EXTENSION_RELEASE_GATE_FILE),
           ...(extensionReleases === null
             ? {}
             : {
@@ -865,6 +867,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                 ...(extensionReleases.pollMs === undefined
                   ? {}
                   : { releasePollMs: extensionReleases.pollMs }),
+                ...(extensionReleases.gate === undefined
+                  ? {}
+                  : { releaseGate: extensionReleases.gate }),
               }),
         });
   const engine = Engine.open({
@@ -2753,6 +2758,35 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     surface.stopReleases();
     return { status: 200, results: { releases: surface.releases() }, applied: engine.lsn };
   });
+
+  router.add('GET', '/control/extensions/releases/approvals', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const releases = releaseSurface().releases()!;
+    const approvals = releases.gate === null ? [] : releases.gate.approvals;
+    return { status: 200, results: { approvals }, applied: engine.lsn };
+  });
+
+  router.add(
+    'POST',
+    '/control/extensions/releases/approvals/:approvalId/approve',
+    async (params, ctx) => {
+      checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+      const surface = releaseSurface();
+      const approval = await surface.approveReleaseGate(params.approvalId!, ctx.body);
+      return { status: 200, results: { approval, releases: surface.releases() }, applied: engine.lsn };
+    },
+  );
+
+  router.add(
+    'POST',
+    '/control/extensions/releases/approvals/:approvalId/reject',
+    (params, ctx) => {
+      checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+      const surface = releaseSurface();
+      const approval = surface.rejectReleaseGate(params.approvalId!, ctx.body);
+      return { status: 200, results: { approval, releases: surface.releases() }, applied: engine.lsn };
+    },
+  );
 
   const lifecycleOrThrow = (): ExtensionLifecycleSurface => {
     if (extensionLifecycle === null) {

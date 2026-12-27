@@ -14,6 +14,7 @@
  * host callback cannot create lease state by answering a version for a typo,
  * and a request for an unknown or unconfigured slot is answered as absent.
  */
+import { randomUUID } from 'node:crypto';
 import { readFile as readFileText } from 'node:fs/promises';
 import {
   extensionUpgradesPort,
@@ -75,6 +76,30 @@ import {
   type ExtensionReleaseHistoryEntry,
   type ExtensionReleaseHistorySlot,
 } from './release-history.ts';
+import {
+  EXTENSION_RELEASE_GATE_ACTIONS,
+  EXTENSION_RELEASE_GATE_FILE,
+  EXTENSION_RELEASE_GATE_SCHEMA,
+  EXTENSION_RELEASE_GATE_STATES,
+  MAX_EXTENSION_RELEASE_GATE_RECORDS,
+  ExtensionReleaseGateStore,
+  appendExtensionReleaseGateRecord,
+  decideExtensionReleaseGate,
+  findExtensionReleaseGateRecord,
+  parseExtensionReleaseGateDecisionBody,
+  parseExtensionReleaseGatePolicy,
+  replaceExtensionReleaseGateRecord,
+  type ExtensionReleaseGateAction,
+  type ExtensionReleaseGateChange,
+  type ExtensionReleaseGateDecisionBody,
+  type ExtensionReleaseGateDocument,
+  type ExtensionReleaseGatePolicy,
+  type ExtensionReleaseGateRecord,
+  type ExtensionReleaseGateState,
+  type ExtensionReleaseGateStoreOptions,
+  type ExtensionReleaseGateSummary,
+  type ResolvedExtensionReleaseGatePolicy,
+} from './release-gate.ts';
 
 /** The extension families a NovaDB node server can run, in capability order. */
 export const EXTENSION_SLOT_IDS: readonly string[] = Object.freeze([
@@ -96,7 +121,7 @@ const PORT_KEYS = new Set([
   'retirePollMs',
 ]);
 const BODY_KEYS = new Set(['version', 'retireTimeoutMs']);
-const RELEASE_OPTION_KEYS = new Set(['manifest', 'pollMs']);
+const RELEASE_OPTION_KEYS = new Set(['manifest', 'pollMs', 'gate']);
 const RELEASE_REFRESH_KEYS = new Set(['force']);
 const MAX_TIMEOUT_MS = 600_000;
 const MAX_POLL_MS = 60_000;
@@ -164,6 +189,16 @@ export interface ExtensionUpgradeSurfaceOptions {
    * keep working.
    */
   readonly releaseHistoryFile?: string | null;
+  /**
+   * Optional approval policy for manifest changes. Omitted or `null` lets every
+   * manifest change apply without approval.
+   */
+  readonly releaseGate?: ExtensionReleaseGatePolicy | null;
+  /**
+   * Durable release approval checkpoint. Omitted or `null` keeps approvals in
+   * memory only.
+   */
+  readonly releaseGateFile?: string | null;
   /** Clock used for audit timestamps and lease transitions; defaults to `Date.now`. */
   readonly now?: () => number;
 }
@@ -174,6 +209,8 @@ export interface ExtensionReleaseOptions {
   readonly manifest: string;
   /** Poll interval in ms, an integer in `[1, 60000]`; defaults to the upstream 500 ms. */
   readonly pollMs?: number;
+  /** Optional approval policy gating manifest changes by kind and slot. */
+  readonly gate?: ExtensionReleaseGatePolicy;
 }
 
 /** Parsed `POST /control/extensions/releases/refresh` request body. */
@@ -296,6 +333,14 @@ interface ExtensionReleaseJournal {
   restored: boolean;
 }
 
+/** Approval gate runtime retained for one watched release manifest. */
+interface ExtensionReleaseGateRuntime {
+  readonly policy: ResolvedExtensionReleaseGatePolicy;
+  readonly store: ExtensionReleaseGateStore | null;
+  readonly manifest: string;
+  records: ExtensionReleaseGateRecord[];
+}
+
 function declarationMap(
   slots: readonly ExtensionReleaseHistorySlot[],
 ): ReadonlyMap<string, ExtensionReleaseDeclaration> {
@@ -384,6 +429,29 @@ export interface ExtensionReleaseStatus {
   readonly diff: ExtensionReleaseManifestDiff | null;
   /** Accepted manifest declarations, newest first. */
   readonly history: readonly ExtensionReleaseHistoryEntry[];
+  /** Configured release approval policy and its records, or `null` when no gate is configured. */
+  readonly gate: ExtensionReleaseGateSummary | null;
+}
+
+/**
+ * Manifest change of one slot derived from a structured declaration diff.
+ * Only slots present in the newer declaration have a change that can gate an
+ * upgrade, so added and updated slots answer their kind and removed or
+ * unchanged slots answer `null`.
+ */
+export function releaseChangeOf(
+  diff: ExtensionReleaseManifestDiff | null,
+  slotId: string,
+): ExtensionReleaseGateChange | null {
+  if (diff === null) return null;
+  if (diff.added.some((slot) => slot.slotId === slotId)) {
+    return { action: 'added', fromVersion: null, fromEntry: null };
+  }
+  const updated = diff.updated.find((slot) => slot.slotId === slotId);
+  if (updated !== undefined) {
+    return { action: 'updated', fromVersion: updated.fromVersion, fromEntry: updated.fromEntry };
+  }
+  return null;
 }
 
 /** Current two-version lease observed for one extension slot. */
@@ -414,6 +482,26 @@ export {
   type ExtensionLeaseHistoryOutcome,
   type ExtensionReleaseHistoryEntry,
   type ExtensionReleaseHistorySlot,
+};
+export {
+  EXTENSION_RELEASE_GATE_ACTIONS,
+  EXTENSION_RELEASE_GATE_FILE,
+  EXTENSION_RELEASE_GATE_SCHEMA,
+  EXTENSION_RELEASE_GATE_STATES,
+  MAX_EXTENSION_RELEASE_GATE_RECORDS,
+  ExtensionReleaseGateStore,
+  parseExtensionReleaseGateDecisionBody,
+  parseExtensionReleaseGatePolicy,
+  type ExtensionReleaseGateAction,
+  type ExtensionReleaseGateChange,
+  type ExtensionReleaseGateDecisionBody,
+  type ExtensionReleaseGateDocument,
+  type ExtensionReleaseGatePolicy,
+  type ExtensionReleaseGateRecord,
+  type ExtensionReleaseGateState,
+  type ExtensionReleaseGateStoreOptions,
+  type ExtensionReleaseGateSummary,
+  type ResolvedExtensionReleaseGatePolicy,
 };
 
 /**
@@ -631,9 +719,20 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
     pollMs === undefined
       ? undefined
       : expectIntegerInRange(pollMs, 'extensionReleases.pollMs', 1, MAX_POLL_MS);
+  const gateValue = value['gate'];
+  let gate: ExtensionReleaseGatePolicy | undefined;
+  if (gateValue !== undefined) {
+    const parsedGate = parseExtensionReleaseGatePolicy(gateValue, 'extensionReleases.gate');
+    const raw = gateValue as Record<string, unknown>;
+    gate = Object.freeze({
+      ...(raw['actions'] === undefined ? {} : { actions: parsedGate.actions }),
+      ...(raw['slots'] === undefined ? {} : { slots: parsedGate.slots }),
+    });
+  }
   return Object.freeze({
     manifest,
     ...(parsedPollMs === undefined ? {} : { pollMs: parsedPollMs }),
+    ...(gate === undefined ? {} : { gate }),
   });
 }
 
@@ -655,6 +754,8 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
   readonly manifest: string | null;
   readonly pollMs: number | undefined;
   readonly historyFile: string | null;
+  readonly gate: ResolvedExtensionReleaseGatePolicy | null;
+  readonly gateFile: string | null;
 } {
   const manifest = options.releaseManifest;
   if (
@@ -690,7 +791,28 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
     }
     pollMs = options.releasePollMs;
   }
-  return { manifest: manifest ?? null, pollMs, historyFile: historyFile ?? null };
+  const gate =
+    options.releaseGate === undefined || options.releaseGate === null
+      ? null
+      : parseExtensionReleaseGatePolicy(options.releaseGate, 'extensionUpgrades.releaseGate');
+  const gateFile = options.releaseGateFile;
+  if (
+    gateFile !== undefined &&
+    gateFile !== null &&
+    (typeof gateFile !== 'string' || gateFile.length === 0)
+  ) {
+    throw new ConfigError(
+      'extensionUpgrades.releaseGateFile',
+      'must be a non-empty string or null',
+    );
+  }
+  return {
+    manifest: manifest ?? null,
+    pollMs,
+    historyFile: historyFile ?? null,
+    gate,
+    gateFile: gateFile ?? null,
+  };
 }
 
 /** Project orchestrator stats onto the compact outcome shape stored in the audit trail. */
@@ -732,6 +854,7 @@ export class ExtensionUpgradeSurface {
     readonly journal: ExtensionReleaseJournal;
     readonly watcher: ExtensionReleaseWatcher;
   } | null;
+  readonly #releaseGate: ExtensionReleaseGateRuntime | null;
   readonly #now: () => number;
   readonly #leaseTimes = new Map<
     string,
@@ -863,6 +986,19 @@ export class ExtensionUpgradeSurface {
         journal.restored = true;
       }
     }
+    const gateStore =
+      manifest === null || release.gate === null || release.gateFile === null
+        ? null
+        : new ExtensionReleaseGateStore({ file: release.gateFile });
+    this.#releaseGate =
+      manifest === null || release.gate === null
+        ? null
+        : {
+            policy: release.gate,
+            store: gateStore,
+            manifest,
+            records: gateStore === null ? [] : [...gateStore.read(manifest)],
+          };
     this.#release =
       manifest === null
         ? null
@@ -918,19 +1054,131 @@ export class ExtensionUpgradeSurface {
       throw new NovaError('E_NOT_FOUND', `extension slot ${slotId} is not configured`, { slotId });
     }
     this.#assertIdle(slotId);
+    const gateRecordId = this.#evaluateReleaseGate(slotId, version, options?.entry);
     this.#inFlight.add(slotId);
     try {
       const stats = await this.#orchestrator.upgrade({ slotId, version }, options);
       this.#inFlight.delete(slotId);
       this.#commitLease();
+      this.#completeReleaseGate(gateRecordId, 'applied');
       this.#record('upgrade', slotId, true, releaseOutcomeOf(stats));
       return stats;
     } catch (error) {
       this.#inFlight.delete(slotId);
       const translated = translateExtensionUpgradeError(error);
-      this.#record('upgrade', slotId, false, {}, describeAuditError(translated));
+      const failure = describeAuditError(translated);
+      this.#completeReleaseGate(gateRecordId, 'failed', failure.message);
+      this.#record('upgrade', slotId, false, {}, failure);
       throw translated;
     }
+  }
+
+  /**
+   * Evaluate the release approval gate for one manifest-driven upgrade. An
+   * unapproved change opens or reuses one pending record and refuses with
+   * `E_EXTENSION_RELEASE_APPROVAL_REQUIRED`; a rejected target refuses with
+   * `E_EXTENSION_RELEASE_APPROVAL_REJECTED`; an approved or previously failed
+   * target returns its record id so the upgrade outcome can complete it.
+   */
+  #evaluateReleaseGate(slotId: string, version: string, entry?: string): string | null {
+    const gate = this.#releaseGate;
+    if (gate === null) return null;
+    const release = this.#release!;
+    const current = release.journal.current!;
+    const diff = diffReleaseDeclarations(
+      release.manifest,
+      release.journal.previous,
+      current.declarations,
+      current.acceptedAt,
+    );
+    const decision = decideExtensionReleaseGate(gate.policy, gate.records, {
+      slotId,
+      version,
+      entry,
+      change: releaseChangeOf(diff, slotId),
+      now: this.#now(),
+      id: randomUUID(),
+    });
+    if (decision.kind === 'skip') return null;
+    if (decision.kind === 'allow') return decision.record.id;
+    if (
+      decision.kind === 'required' &&
+      findExtensionReleaseGateRecord(gate.records, decision.record.id) === undefined
+    ) {
+      gate.records = appendExtensionReleaseGateRecord(gate.records, decision.record);
+      this.#persistReleaseGate();
+      throw new NovaError(
+        'E_EXTENSION_RELEASE_APPROVAL_REQUIRED',
+        `release change for slot ${slotId} version ${version} requires approval`,
+        { slotId, version, approvalId: decision.record.id },
+      );
+    }
+    if (decision.kind === 'required') {
+      throw new NovaError(
+        'E_EXTENSION_RELEASE_APPROVAL_REQUIRED',
+        `release change for slot ${slotId} version ${version} awaits approval`,
+        { slotId, version, approvalId: decision.record.id },
+      );
+    }
+    throw new NovaError(
+      'E_EXTENSION_RELEASE_APPROVAL_REJECTED',
+      `release change for slot ${slotId} version ${version} was rejected`,
+      { slotId, version, approvalId: decision.record.id },
+    );
+  }
+
+  /** Mark the gate record that allowed one upgrade as applied or failed. */
+  #completeReleaseGate(
+    recordId: string | null,
+    state: 'applied' | 'failed',
+    error?: string,
+  ): void {
+    const gate = this.#releaseGate;
+    if (gate === null || recordId === null) return;
+    const record = findExtensionReleaseGateRecord(gate.records, recordId)!;
+    const { error: _previousError, ...base } = record;
+    const next: ExtensionReleaseGateRecord = {
+      ...base,
+      state,
+      ...(state === 'failed' && error !== undefined ? { error } : {}),
+    };
+    gate.records = replaceExtensionReleaseGateRecord(gate.records, next);
+    this.#persistReleaseGate();
+  }
+
+  /** Write the approval checkpoint when one is configured; failures stay non-fatal. */
+  #persistReleaseGate(): void {
+    const gate = this.#releaseGate;
+    if (gate === null || gate.store === null) return;
+    gate.store.write(gate.manifest, gate.records);
+  }
+
+  #requireReleaseGate(): ExtensionReleaseGateRuntime {
+    const gate = this.#releaseGate;
+    if (gate === null) {
+      throw new NovaError('E_NOT_FOUND', 'extension release approval gate is not configured');
+    }
+    return gate;
+  }
+
+  #pendingReleaseGate(
+    gate: ExtensionReleaseGateRuntime,
+    approvalId: string,
+  ): ExtensionReleaseGateRecord {
+    const record = findExtensionReleaseGateRecord(gate.records, approvalId);
+    if (record === undefined) {
+      throw new NovaError('E_NOT_FOUND', `extension release approval ${approvalId} is not known`, {
+        approvalId,
+      });
+    }
+    if (record.state !== 'pending') {
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_STATE',
+        `extension release approval ${approvalId} is already ${record.state}`,
+        { approvalId, state: record.state },
+      );
+    }
+    return record;
   }
 
   #record(
@@ -1211,7 +1459,66 @@ export class ExtensionUpgradeSurface {
           entry: slot.entry,
         })),
       })),
+      gate:
+        this.#releaseGate === null
+          ? null
+          : {
+              actions: [...this.#releaseGate.policy.actions],
+              slots: [...this.#releaseGate.policy.slots],
+              approvals: this.#releaseGate.records.map((record) => ({ ...record })),
+            },
     };
+  }
+
+  /**
+   * Approve one pending manifest change and apply its declared target through
+   * the same per-slot guard, audit trail and lease checkpoint as a direct
+   * upgrade. An unknown id answers `E_NOT_FOUND`; a record that is not pending
+   * answers `E_EXTENSION_APPROVAL_STATE`.
+   */
+  async approveReleaseGate(
+    approvalId: string,
+    body: unknown,
+  ): Promise<ExtensionReleaseGateRecord> {
+    const gate = this.#requireReleaseGate();
+    const decision = parseExtensionReleaseGateDecisionBody(body);
+    const record = this.#pendingReleaseGate(gate, approvalId);
+    const approved: ExtensionReleaseGateRecord = {
+      ...record,
+      state: 'approved',
+      decidedAt: this.#now(),
+      ...(decision.decidedBy === undefined ? {} : { decidedBy: decision.decidedBy }),
+      ...(decision.reason === undefined ? {} : { reason: decision.reason }),
+    };
+    gate.records = replaceExtensionReleaseGateRecord(gate.records, approved);
+    this.#persistReleaseGate();
+    await this.#applyRelease(
+      { slotId: approved.slotId, version: approved.toVersion },
+      { entry: approved.toEntry },
+    );
+    return { ...findExtensionReleaseGateRecord(gate.records, approvalId)! };
+  }
+
+  /**
+   * Reject one pending manifest change; the slot keeps serving its active
+   * version and later refreshes keep reporting the target as rejected. An
+   * unknown id answers `E_NOT_FOUND`; a record that is not pending answers
+   * `E_EXTENSION_APPROVAL_STATE`.
+   */
+  rejectReleaseGate(approvalId: string, body: unknown): ExtensionReleaseGateRecord {
+    const gate = this.#requireReleaseGate();
+    const decision = parseExtensionReleaseGateDecisionBody(body);
+    const record = this.#pendingReleaseGate(gate, approvalId);
+    const rejected: ExtensionReleaseGateRecord = {
+      ...record,
+      state: 'rejected',
+      decidedAt: this.#now(),
+      ...(decision.decidedBy === undefined ? {} : { decidedBy: decision.decidedBy }),
+      ...(decision.reason === undefined ? {} : { reason: decision.reason }),
+    };
+    gate.records = replaceExtensionReleaseGateRecord(gate.records, rejected);
+    this.#persistReleaseGate();
+    return { ...rejected };
   }
 
   /**

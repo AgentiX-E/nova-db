@@ -23,8 +23,10 @@ import type {
   WorkbenchExtensionEventObservation,
   WorkbenchExtensionLeaseObservation,
   WorkbenchExtensionObservation,
+  WorkbenchExtensionReleaseApprovalObservation,
   WorkbenchExtensionReleaseDeclarationObservation,
   WorkbenchExtensionReleaseDiffObservation,
+  WorkbenchExtensionReleaseGateObservation,
   WorkbenchExtensionReleaseHistoryEntryObservation,
   WorkbenchExtensionReleaseObservation,
   WorkbenchExtensionReleaseTargetObservation,
@@ -52,6 +54,8 @@ import {
   EXTENSION_SLOT_IDS,
   type ExtensionLeaseView,
   type ExtensionReleaseDeclaration,
+  type ExtensionReleaseGateRecord,
+  type ExtensionReleaseGateSummary,
   type ExtensionReleaseHistoryEntry,
   type ExtensionReleaseManifestDiff,
   type ExtensionReleaseStatus,
@@ -405,6 +409,37 @@ function projectReleaseHistoryEntry(
   };
 }
 
+function projectReleaseApproval(
+  record: ExtensionReleaseGateRecord,
+): WorkbenchExtensionReleaseApprovalObservation {
+  return {
+    id: record.id,
+    slotId: record.slotId,
+    action: record.action,
+    fromVersion: record.fromVersion,
+    fromEntry: record.fromEntry,
+    toVersion: record.toVersion,
+    toEntry: record.toEntry,
+    requestedAt: record.requestedAt,
+    state: record.state,
+    decidedAt: record.decidedAt ?? null,
+    decidedBy: record.decidedBy ?? null,
+    reason: record.reason ?? null,
+    error: record.error ?? null,
+  };
+}
+
+function projectReleaseGate(
+  gate: ExtensionReleaseGateSummary | null,
+): WorkbenchExtensionReleaseGateObservation | null {
+  if (gate === null) return null;
+  return {
+    actions: [...gate.actions],
+    slots: [...gate.slots],
+    approvals: gate.approvals.map(projectReleaseApproval),
+  };
+}
+
 function projectReleases(
   view: ExtensionReleaseStatus,
   text: string | null,
@@ -427,6 +462,7 @@ function projectReleases(
     targetsValid: targets.valid,
     diff: projectReleaseDiff(view.diff),
     history: view.history.map(projectReleaseHistoryEntry),
+    gate: projectReleaseGate(view.gate),
   };
 }
 
