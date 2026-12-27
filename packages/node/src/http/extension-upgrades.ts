@@ -130,7 +130,7 @@ const PORT_KEYS = new Set([
   'retirePollMs',
 ]);
 const BODY_KEYS = new Set(['version', 'retireTimeoutMs']);
-const RELEASE_OPTION_KEYS = new Set(['manifest', 'pollMs', 'gate']);
+const RELEASE_OPTION_KEYS = new Set(['manifest', 'pollMs', 'gate', 'reminder']);
 const RELEASE_REFRESH_KEYS = new Set(['force']);
 const MAX_TIMEOUT_MS = 600_000;
 const MAX_POLL_MS = 60_000;
@@ -208,9 +208,36 @@ export interface ExtensionUpgradeSurfaceOptions {
    * memory only.
    */
   readonly releaseGateFile?: string | null;
+  /**
+   * Callback invoked once per pending approval when its deadline enters the
+   * policy's `remindBeforeMs` lead time. Omitted or `null` disables reminders.
+   */
+  readonly releaseGateReminder?: ReleaseGateReminderCallback | null;
   /** Clock used for audit timestamps and lease transitions; defaults to `Date.now`. */
   readonly now?: () => number;
 }
+
+/** Pre-expiry reminder delivered for one still-pending release approval. */
+export interface ExtensionReleaseGateReminder {
+  /** Identifier of the pending approval record the reminder refers to. */
+  readonly approvalId: string;
+  readonly slotId: string;
+  readonly action: ExtensionReleaseGateAction;
+  readonly toVersion: string;
+  readonly requestedAt: number;
+  readonly expiresAt: number;
+  /** Epoch ms at which the reminder became due (`expiresAt - remindBeforeMs`). */
+  readonly remindAt: number;
+  /** Distinct sign-offs the record requires before it approves. */
+  readonly quorum: number;
+  /** Distinct sign-offs recorded when the reminder was delivered. */
+  readonly signoffs: number;
+}
+
+/** Host callback that delivers one pre-expiry release approval reminder. */
+export type ReleaseGateReminderCallback = (
+  reminder: ExtensionReleaseGateReminder,
+) => void | Promise<void>;
 
 /** Declarative release settings accepted by a server for its extension slots. */
 export interface ExtensionReleaseOptions {
@@ -220,6 +247,8 @@ export interface ExtensionReleaseOptions {
   readonly pollMs?: number;
   /** Optional approval policy gating manifest changes by kind and slot. */
   readonly gate?: ExtensionReleaseGatePolicy;
+  /** Optional pre-expiry reminder callback for pending approvals. */
+  readonly reminder?: ReleaseGateReminderCallback | null;
 }
 
 /** Parsed `POST /control/extensions/releases/refresh` request body. */
@@ -746,14 +775,26 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
       ...(raw['slots'] === undefined ? {} : { slots: parsedGate.slots }),
       ...(raw['quorum'] === undefined ? {} : { quorum: parsedGate.quorum }),
       ...(raw['ttlMs'] === undefined ? {} : { ttlMs: parsedGate.ttlMs }),
+      ...(raw['remindBeforeMs'] === undefined
+        ? {}
+        : { remindBeforeMs: parsedGate.remindBeforeMs }),
       ...(raw['freezeWindows'] === undefined ? {} : { freezeWindows: parsedGate.freezeWindows }),
       ...(raw['rules'] === undefined ? {} : { rules: parsedGate.rules }),
     });
+  }
+  const rawReminder = value['reminder'];
+  let reminder: ReleaseGateReminderCallback | undefined;
+  if (rawReminder !== undefined && rawReminder !== null) {
+    if (typeof rawReminder !== 'function') {
+      throw new ConfigError('extensionReleases.reminder', 'must be a function or null');
+    }
+    reminder = rawReminder as ReleaseGateReminderCallback;
   }
   return Object.freeze({
     manifest,
     ...(parsedPollMs === undefined ? {} : { pollMs: parsedPollMs }),
     ...(gate === undefined ? {} : { gate }),
+    ...(reminder === undefined ? {} : { reminder }),
   });
 }
 
@@ -777,6 +818,7 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
   readonly historyFile: string | null;
   readonly gate: ResolvedExtensionReleaseGatePolicy | null;
   readonly gateFile: string | null;
+  readonly reminder: ReleaseGateReminderCallback | null;
 } {
   const manifest = options.releaseManifest;
   if (
@@ -827,12 +869,17 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
       'must be a non-empty string or null',
     );
   }
+  const reminder = options.releaseGateReminder;
+  if (reminder !== undefined && reminder !== null && typeof reminder !== 'function') {
+    throw new ConfigError('extensionUpgrades.releaseGateReminder', 'must be a function or null');
+  }
   return {
     manifest: manifest ?? null,
     pollMs,
     historyFile: historyFile ?? null,
     gate,
     gateFile: gateFile ?? null,
+    reminder: reminder ?? null,
   };
 }
 
@@ -877,6 +924,8 @@ export class ExtensionUpgradeSurface {
     readonly pollMs: number | undefined;
   } | null;
   readonly #releaseGate: ExtensionReleaseGateRuntime | null;
+  readonly #releaseGateReminder: ReleaseGateReminderCallback | null;
+  #reminderRun: Promise<number> | null = null;
   #releaseExpiryTimer: ReturnType<typeof setInterval> | null = null;
   readonly #now: () => number;
   readonly #leaseTimes = new Map<
@@ -893,6 +942,7 @@ export class ExtensionUpgradeSurface {
   constructor(ports: ExtensionUpgradePorts, options: ExtensionUpgradeSurfaceOptions = {}) {
     const parsed = parseExtensionUpgradePorts(ports);
     const release = parseSurfaceReleaseOptions(options);
+    this.#releaseGateReminder = release.reminder;
     this.#now = options.now ?? Date.now;
     this.#audit =
       options.auditFile === undefined || options.auditFile === null
@@ -1527,6 +1577,7 @@ export class ExtensionUpgradeSurface {
               slots: [...this.#releaseGate.policy.slots],
               quorum: this.#releaseGate.policy.quorum,
               ttlMs: this.#releaseGate.policy.ttlMs ?? null,
+              remindBeforeMs: this.#releaseGate.policy.remindBeforeMs ?? null,
               freezeWindows: this.#releaseGate.policy.freezeWindows.map((window) => ({
                 days: [...window.days],
                 startMinute: window.startMinute,
@@ -1661,6 +1712,69 @@ export class ExtensionUpgradeSurface {
   }
 
   /**
+   * Deliver due pre-expiry reminders for pending release approvals. A pending
+   * record is due when it carries a captured deadline, the current clock has
+   * reached `expiresAt - remindBeforeMs` without reaching `expiresAt`, and no
+   * reminder was delivered yet. The configured reminder callback receives one
+   * payload per due record; a successful delivery records `remindedAt` on the
+   * record and persists the checkpoint, while a throwing or rejecting callback
+   * leaves the record unreminded so a later sweep retries it. Returns the
+   * number of delivered reminders. Concurrent calls share one in-flight sweep.
+   */
+  async remindReleaseGate(): Promise<number> {
+    if (this.#reminderRun !== null) return this.#reminderRun;
+    const run = this.#remindReleaseGateNow();
+    this.#reminderRun = run;
+    try {
+      return await run;
+    } finally {
+      this.#reminderRun = null;
+    }
+  }
+
+  /** Deliver all due reminders for the current clock value. */
+  async #remindReleaseGateNow(): Promise<number> {
+    const gate = this.#releaseGate;
+    const reminder = this.#releaseGateReminder;
+    const remindBeforeMs = gate?.policy.remindBeforeMs;
+    if (gate === null || reminder === null || remindBeforeMs === undefined) return 0;
+    const now = this.#now();
+    let delivered = 0;
+    let changed = false;
+    for (const record of [...gate.records]) {
+      if (record.state !== 'pending' || record.expiresAt === undefined) continue;
+      if (record.remindedAt !== undefined || now < record.requestedAt) continue;
+      if (now < record.expiresAt - remindBeforeMs || now >= record.expiresAt) continue;
+      const payload: ExtensionReleaseGateReminder = {
+        approvalId: record.id,
+        slotId: record.slotId,
+        action: record.action,
+        toVersion: record.toVersion,
+        requestedAt: record.requestedAt,
+        expiresAt: record.expiresAt,
+        remindAt: record.expiresAt - remindBeforeMs,
+        quorum: record.quorum,
+        signoffs: record.signoffs.length,
+      };
+      try {
+        await reminder(payload);
+      } catch {
+        continue;
+      }
+      const current = findExtensionReleaseGateRecord(gate.records, record.id)!;
+      if (current.state !== 'pending') continue;
+      gate.records = replaceExtensionReleaseGateRecord(gate.records, {
+        ...current,
+        remindedAt: now,
+      });
+      changed = true;
+      delivered += 1;
+    }
+    if (changed) this.#persistReleaseGate();
+    return delivered;
+  }
+
+  /**
    * Mark pending release approvals whose captured deadline has passed as
    * `expired` and persist the checkpoint. Runs on the polling interval while
    * the release watcher is started, so a deadline does not wait for the next
@@ -1693,6 +1807,7 @@ export class ExtensionUpgradeSurface {
     if (!hasTtl) return;
     const timer = setInterval(() => {
       this.#sweepExpiredReleaseGate(gate);
+      void this.remindReleaseGate();
     }, pollMs ?? 500);
     timer.unref();
     this.#releaseExpiryTimer = timer;
@@ -1709,7 +1824,7 @@ export class ExtensionUpgradeSurface {
    * Apply the current manifest and begin polling on the configured interval.
    * Returns `null` when no manifest is configured. When the gate declares a
    * time-to-live, the same interval also sweeps due pending approvals into
-   * their terminal `expired` state.
+   * their terminal `expired` state and delivers due pre-expiry reminders.
    */
   async startReleases(): Promise<ExtensionReleaseApplyResult | null> {
     const release = this.#release;

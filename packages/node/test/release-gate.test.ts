@@ -1043,3 +1043,58 @@ test('release gate freeze windows hold back applying changes but keep approvals 
     record: due,
   });
 });
+
+test('release gate remind lead time validates and reminder timestamps round-trip', () => {
+  const defaults = parseExtensionReleaseGatePolicy({});
+  assert.equal('remindBeforeMs' in defaults, false);
+  assert.equal(parseExtensionReleaseGatePolicy({ remindBeforeMs: 1_000 }).remindBeforeMs, 1_000);
+  assert.equal(
+    parseExtensionReleaseGatePolicy({ remindBeforeMs: 604_800_000 }).remindBeforeMs,
+    604_800_000,
+  );
+  for (const remindBeforeMs of [null, 0, -1, 999, 604_800_001, 1.5, '1000']) {
+    assert.throws(
+      () => parseExtensionReleaseGatePolicy({ remindBeforeMs }),
+      (error: unknown) =>
+        error instanceof ConfigError &&
+        error.path === 'extensionReleases.gate.remindBeforeMs',
+    );
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-relgate-remind-'));
+  try {
+    const file = join(dir, 'gate.json');
+    const store = new ExtensionReleaseGateStore({ file });
+    const reminded = record({
+      id: 'reminded',
+      requestedAt: 100,
+      expiresAt: 5_000,
+      remindedAt: 4_000,
+    });
+    assert.equal(store.write('/srv/releases.json', [reminded]), true);
+    const read = store.read('/srv/releases.json');
+    assert.deepEqual(read, [reminded]);
+    assert.equal(read[0]?.remindedAt, 4_000);
+
+    const malformed = [
+      record({ id: 'remind-before-request', requestedAt: 100, expiresAt: 5_000, remindedAt: 99 }),
+      record({ id: 'remind-after-expiry', requestedAt: 100, expiresAt: 5_000, remindedAt: 5_001 }),
+      record({ id: 'remind-without-expiry', requestedAt: 100, remindedAt: 200 }),
+      record({ id: 'remind-null', expiresAt: 5_000, remindedAt: null as unknown as number }),
+      record({ id: 'remind-float', expiresAt: 5_000, remindedAt: 1.5 }),
+      record({ id: 'remind-string', expiresAt: 5_000, remindedAt: '4000' as unknown as number }),
+      record({ id: 'remind-ok', requestedAt: 100, expiresAt: 5_000, remindedAt: 5_000 }),
+    ];
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: EXTENSION_RELEASE_GATE_SCHEMA,
+        manifest: '/srv/releases.json',
+        records: malformed,
+      }),
+      'utf8',
+    );
+    assert.deepEqual(store.read('/srv/releases.json').map((entry) => entry.id), ['remind-ok']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

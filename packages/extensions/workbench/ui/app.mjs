@@ -1517,7 +1517,11 @@ function renderReleaseApprovals(release) {
     freezeWindows.length === 0
       ? 'none'
       : freezeWindows.map((window) => formatFreezeWindow(window)).join('; ');
-  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | ttl ${gate.ttlMs === null ? 'none' : formatDurationMs(gate.ttlMs)} | freeze ${freezeText} | rules ${rules.length}${ruleText === '' ? '' : ` (${ruleText})`} | approvals ${approvals.length} | pending ${pending}`;
+  const remindText =
+    gate.remindBeforeMs === null || gate.remindBeforeMs === undefined
+      ? 'none'
+      : formatDurationMs(gate.remindBeforeMs);
+  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | ttl ${gate.ttlMs === null ? 'none' : formatDurationMs(gate.ttlMs)} | remind ${remindText} | freeze ${freezeText} | rules ${rules.length}${ruleText === '' ? '' : ` (${ruleText})`} | approvals ${approvals.length} | pending ${pending}`;
   renderExtensionTable(
     extensionsReleaseApprovalsBodyEl,
     approvals.map((approval) => {
@@ -1529,6 +1533,10 @@ function renderReleaseApprovals(release) {
       const expiry =
         approval.state === 'pending' && approval.expiresAt !== null
           ? ` (expires ${new Date(approval.expiresAt).toISOString()})`
+          : '';
+      const reminded =
+        approval.state === 'pending' && approval.remindedAt !== null && approval.remindedAt !== undefined
+          ? ` [reminded ${new Date(approval.remindedAt).toISOString()}]`
           : '';
       const decided =
         approval.decidedAt === null
@@ -1543,8 +1551,8 @@ function renderReleaseApprovals(release) {
         approval.action,
         `${approval.toVersion} (${approval.toEntry})`,
         approval.error === null
-          ? `${stateLabel}${expiry}`
-          : `${stateLabel}${expiry}: ${approval.error}`,
+          ? `${stateLabel}${expiry}${reminded}`
+          : `${stateLabel}${expiry}${reminded}: ${approval.error}`,
         decided,
       ];
     }),

@@ -426,6 +426,7 @@ function projectReleaseApproval(
     state: record.state,
     quorum: record.quorum,
     expiresAt: record.expiresAt ?? null,
+    remindedAt: record.remindedAt ?? null,
     signoffs: record.signoffs.map((signoff) => ({
       decidedBy: signoff.decidedBy ?? null,
       decidedAt: signoff.decidedAt,
@@ -460,6 +461,7 @@ function projectReleaseGate(
     slots: [...gate.slots],
     quorum: gate.quorum,
     ttlMs: gate.ttlMs,
+    remindBeforeMs: gate.remindBeforeMs,
     freezeWindows: gate.freezeWindows.map((window) => ({
       days: [...window.days],
       startMinute: window.startMinute,

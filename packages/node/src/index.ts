@@ -293,10 +293,12 @@ export {
   type ExtensionReleaseRefreshBody,
   type ExtensionReleaseSlotOutcome,
   type ExtensionReleaseStatus,
+  type ExtensionReleaseGateReminder,
   type ExtensionUpgradeBody,
   type ExtensionUpgradeLoadOptions,
   type ExtensionUpgradePorts,
   type ExtensionUpgradeSurfaceOptions,
+  type ReleaseGateReminderCallback,
 } from './http/extension-upgrades.ts';
 export {
   EXTENSION_RELEASE_GATE_ACTIONS,

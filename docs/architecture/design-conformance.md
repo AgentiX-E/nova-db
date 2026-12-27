@@ -6626,6 +6626,43 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6cv corrections (release approval reminders)
+
+- **Policy shape.** `release-gate.ts` accepts optional `remindBeforeMs` at the policy root, validated as a safe
+  integer in `[MIN_EXTENSION_RELEASE_GATE_TTL_MS, MAX_EXTENSION_RELEASE_GATE_TTL_MS]` at `<field>.remindBeforeMs`
+  (1000 to 604800000 ms). Resolved policies carry `remindBeforeMs` only when declared; the gate summary reports it as
+  `number | null`.
+- **Record marker.** `ExtensionReleaseGateRecord` gains optional `remindedAt`; cloning and persistence keep it, and
+  the checkpoint parser drops a record whose `remindedAt` is not a safe non-negative integer, precedes `requestedAt`,
+  follows `expiresAt`, or appears without `expiresAt`.
+- **Surface delivery.** `ExtensionUpgradeSurfaceOptions.releaseGateReminder` (and `ExtensionReleaseOptions.reminder`
+  for the server, validated as a function or null and forwarded to the surface) receives
+  `ExtensionReleaseGateReminder` payloads. `remindReleaseGate()` returns the number of delivered reminders: a pending
+  record with `expiresAt` is due when `requestedAt <= now < expiresAt` and `now >= expiresAt - remindBeforeMs`. A
+  successful callback sets `remindedAt = now` and persists the checkpoint; a throwing or rejecting callback is
+  swallowed and retried by the next sweep; a record that stopped being pending inside the callback is skipped without
+  a marker. Concurrent calls share one in-flight sweep; without a gate, a callback, a lead time or a deadline the
+  method returns 0. The release watcher polling timer delivers due reminders alongside the expiry sweep.
+- **Observation and Workbench.** `extension-observation.ts` projects policy `remindBeforeMs` and record
+  `remindedAt` (`null` when absent); the Workbench gate and approval observations carry the same fields, and
+  `ui/app.mjs` shows `remind <duration|none>` on the Release approvals policy line and `[reminded <ISO>]` on pending
+  rows.
+- **Tests and evidence.** `release-gate.test.ts` (13 tests) adds `remindBeforeMs` bounds/validation and a durable
+  `remindedAt` round-trip with malformed timestamp rejection; `extension-releases.test.ts` (36 tests) adds reminder
+  delivery once per pending record with persisted marker, failed-delivery retry and callback decision suppression,
+  ineligible-record skipping, option validation and the server wiring with HTTP exposure, watcher-polled delivery
+  and concurrent sweep sharing; observation fixtures carry the new fields. Full `npm run verify` exits 0 with 1495
+  tests (1494 pass, one `psql` skip, 0 fail), 165/165 files at or above 95% on every dimension (133 at 100 percent;
+  `release-gate.ts`, `extension-upgrades.ts`, `extension-observation.ts`, `errors.ts`, `index.ts` and
+  `observability.ts` all 100/100/100/100), `lint: 389 modules clean` and `layout-gate: 11 documented packages checked,
+  0 known deviations`; `npm run verify:sparql` exits 0 with unchanged readings. Honest remaining: multi-stage
+  escalation after an unacted reminder, external approval-system webhook callbacks and acknowledgement round-trips,
+  target-date one-off freeze windows and per-rule freeze windows, change path conditions, full policy expressions
+  (Rego/CEL style), cross-node aggregation of manifest differences and release approvals, durable histogram
+  aggregation across nodes, cross-process observation push/forwarding, rolling-upgrade batch recomputation from
+  dependency order and health probes, auto-recovery backoff and cross-node coordination, the distributed consensus
+  ledger, the D-O3 experiment coverage gates, Workbench/AI endpoint ablations and the npm release.
+
 ## D-N6cu corrections (weekly release freeze windows)
 
 - **Policy shape.** `release-gate.ts` exports `MAX_EXTENSION_RELEASE_GATE_FREEZE_WINDOWS` (`16`) and

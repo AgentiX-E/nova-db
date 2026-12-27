@@ -92,7 +92,15 @@ const MAX_VERSION_LENGTH = 64;
 const MAX_ENTRY_LENGTH = 4096;
 const MAX_ID_LENGTH = 128;
 
-const POLICY_KEYS = new Set(['actions', 'slots', 'quorum', 'rules', 'ttlMs', 'freezeWindows']);
+const POLICY_KEYS = new Set([
+  'actions',
+  'slots',
+  'quorum',
+  'rules',
+  'ttlMs',
+  'remindBeforeMs',
+  'freezeWindows',
+]);
 const RULE_KEYS = new Set(['actions', 'slots', 'minMajorDelta', 'toMajorAtLeast', 'quorum', 'ttlMs']);
 const FREEZE_WINDOW_KEYS = new Set(['days', 'startMinute', 'endMinute']);
 const DECISION_BODY_KEYS = new Set(['decidedBy', 'reason']);
@@ -155,6 +163,12 @@ export interface ExtensionReleaseGatePolicy {
   readonly quorum?: number;
   /** Time-to-live in ms for pending records; omitted leaves them signable indefinitely. */
   readonly ttlMs?: number;
+  /**
+   * How long before `expiresAt` a still-pending record is reminded of; an
+   * integer in `[MIN_EXTENSION_RELEASE_GATE_TTL_MS, MAX_EXTENSION_RELEASE_GATE_TTL_MS]`.
+   * Omitted disables reminders; records without a deadline are never reminded.
+   */
+  readonly remindBeforeMs?: number;
   /** Weekly UTC windows that hold back manifest-driven application; omitted never freezes. */
   readonly freezeWindows?: readonly ExtensionReleaseGateFreezeWindow[];
   /** Conditional quorum rules; each matching rule can widen the gate or raise the quorum. */
@@ -168,6 +182,8 @@ export interface ResolvedExtensionReleaseGatePolicy {
   readonly quorum: number;
   /** Time-to-live in ms for pending records, when declared. */
   readonly ttlMs?: number;
+  /** Reminder lead time in ms before `expiresAt`, when declared. */
+  readonly remindBeforeMs?: number;
   /** Weekly UTC windows that hold back manifest-driven application. */
   readonly freezeWindows: readonly ExtensionReleaseGateFreezeWindow[];
   readonly rules: readonly ResolvedExtensionReleaseGateRule[];
@@ -205,6 +221,8 @@ export interface ExtensionReleaseGateRecord {
   readonly quorum: number;
   /** Epoch ms when a pending record expires, captured when the record opens. */
   readonly expiresAt?: number;
+  /** Epoch ms when the pre-expiry reminder for a pending record was delivered. */
+  readonly remindedAt?: number;
   /** Sign-offs recorded so far, oldest first. */
   readonly signoffs: readonly ExtensionReleaseGateSignoff[];
   readonly decidedAt?: number;
@@ -267,6 +285,8 @@ export interface ExtensionReleaseGateSummary {
   readonly ttlMs: number | null;
   /** Weekly UTC freeze windows that hold back manifest-driven application. */
   readonly freezeWindows: readonly ExtensionReleaseGateFreezeWindow[];
+  /** Reminder lead time in ms before `expiresAt`, or `null` when reminders are off. */
+  readonly remindBeforeMs: number | null;
   /** Conditional rules that can widen the gate or raise its quorum. */
   readonly rules: readonly ResolvedExtensionReleaseGateRule[];
   readonly approvals: readonly ExtensionReleaseGateRecord[];
@@ -556,7 +576,7 @@ export function parseExtensionReleaseGatePolicy(
   if (!isPlainObject(value)) {
     throw new ConfigError(
       field,
-      'must be an object with optional "actions", "slots", "quorum", "ttlMs", "freezeWindows" and "rules" fields',
+      'must be an object with optional "actions", "slots", "quorum", "ttlMs", "remindBeforeMs", "freezeWindows" and "rules" fields',
     );
   }
   for (const key of Object.keys(value)) {
@@ -576,6 +596,10 @@ export function parseExtensionReleaseGatePolicy(
     value['quorum'] === undefined ? 1 : parseGateQuorum(value['quorum'], `${field}.quorum`);
   const ttlMs =
     value['ttlMs'] === undefined ? undefined : parseGateTtl(value['ttlMs'], `${field}.ttlMs`);
+  const remindBeforeMs =
+    value['remindBeforeMs'] === undefined
+      ? undefined
+      : parseGateTtl(value['remindBeforeMs'], `${field}.remindBeforeMs`);
   const freezeWindows =
     value['freezeWindows'] === undefined
       ? Object.freeze([])
@@ -601,6 +625,7 @@ export function parseExtensionReleaseGatePolicy(
     slots,
     quorum,
     ...(ttlMs === undefined ? {} : { ttlMs }),
+    ...(remindBeforeMs === undefined ? {} : { remindBeforeMs }),
     freezeWindows,
     rules,
   });
@@ -666,6 +691,7 @@ function cloneGateRecord(record: ExtensionReleaseGateRecord): ExtensionReleaseGa
     quorum: record.quorum,
     signoffs: record.signoffs.map(cloneSignoff),
     ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt }),
+    ...(record.remindedAt === undefined ? {} : { remindedAt: record.remindedAt }),
     ...(record.decidedAt === undefined ? {} : { decidedAt: record.decidedAt }),
     ...(record.decidedBy === undefined ? {} : { decidedBy: record.decidedBy }),
     ...(record.reason === undefined ? {} : { reason: record.reason }),
@@ -720,6 +746,7 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
   const state = value['state'];
   const quorum = value['quorum'];
   const expiresAt = value['expiresAt'];
+  const remindedAt = value['remindedAt'];
   const decidedAt = value['decidedAt'];
   const decidedBy = value['decidedBy'];
   const reason = value['reason'];
@@ -751,6 +778,11 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
         quorum > MAX_EXTENSION_RELEASE_GATE_QUORUM)) ||
     (expiresAt !== undefined &&
       (!isSafeNonNegativeInteger(expiresAt) || expiresAt < requestedAt)) ||
+    (remindedAt !== undefined &&
+      (!isSafeNonNegativeInteger(remindedAt) ||
+        remindedAt < requestedAt ||
+        expiresAt === undefined ||
+        remindedAt > expiresAt)) ||
     (decidedAt !== undefined && !isSafeNonNegativeInteger(decidedAt)) ||
     (decidedBy !== undefined &&
       (!isNonEmptyString(decidedBy) || decidedBy.length > MAX_DECIDED_BY_LENGTH)) ||
@@ -774,6 +806,7 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
     quorum: quorum === undefined ? 1 : (quorum as number),
     signoffs,
     ...(expiresAt === undefined ? {} : { expiresAt }),
+    ...(remindedAt === undefined ? {} : { remindedAt }),
     ...(decidedAt === undefined ? {} : { decidedAt }),
     ...(decidedBy === undefined ? {} : { decidedBy }),
     ...(reason === undefined ? {} : { reason }),

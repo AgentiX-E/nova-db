@@ -567,6 +567,8 @@ export interface WorkbenchExtensionReleaseApprovalObservation {
   readonly quorum: number;
   /** Epoch ms when a pending approval expires, or `null` when it does not expire. */
   readonly expiresAt: number | null;
+  /** Epoch ms when the pre-expiry reminder was delivered, or `null` when not yet. */
+  readonly remindedAt: number | null;
   /** Sign-offs recorded so far, oldest first. */
   readonly signoffs: readonly WorkbenchExtensionReleaseSignoffObservation[];
   readonly decidedAt: number | null;
@@ -608,6 +610,8 @@ export interface WorkbenchExtensionReleaseGateObservation {
   readonly quorum: number;
   /** Configured pending-approval time-to-live in ms, or `null` when records do not expire. */
   readonly ttlMs: number | null;
+  /** Reminder lead time in ms before expiry, or `null` when reminders are off. */
+  readonly remindBeforeMs: number | null;
   /** Weekly UTC windows that hold back manifest-driven application. */
   readonly freezeWindows: readonly WorkbenchExtensionReleaseGateFreezeWindowObservation[];
   /** Conditional rules that can widen the gate or raise its quorum. */
