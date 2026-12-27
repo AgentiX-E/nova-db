@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WorkbenchConfig } from '@agentix-e/novadb-specs';
 import {
+  DEFAULT_EXTENSION_ALARM_REPLAY_CAPACITY,
   DEFAULT_EXTENSION_HISTOGRAM_BUCKET_MS,
   DEFAULT_EXTENSION_OBSERVATION_LIMIT,
   DEFAULT_EXTENSION_REPLAY_CAPACITY,
@@ -12,7 +13,9 @@ import {
   DEFAULT_EXTENSION_STREAM_INTERVAL_MS,
   DEFAULT_EXTENSION_STREAM_MAX_EVENTS,
   DEFAULT_EXTENSION_STREAM_TIMEOUT_MS,
+  ExtensionAlarmReplayLog,
   ExtensionObservationReplayLog,
+  MAX_EXTENSION_ALARM_REPLAY_CAPACITY,
   MAX_EXTENSION_APPROVAL_DECIDER_LENGTH,
   MAX_EXTENSION_APPROVAL_REASON_LENGTH,
   MAX_EXTENSION_HISTOGRAM_BUCKET_MS,
@@ -46,8 +49,11 @@ import {
   extensionWithinTimeWindow,
   extensionSlotDetail,
   filterExtensionAlarmActivity,
+  formatExtensionAlarmEventId,
+  isExtensionAlarmEventId,
   isExtensionObservationEventId,
   isWorkbenchExtensionApprovalState,
+  parseExtensionAlarmEventId,
   parseWorkbenchExtensionApprovalDecision,
   projectExtensionAlarmEvent,
   renderWorkbenchExtensionAlarmActivityExport,
@@ -3015,7 +3021,7 @@ test('Workbench extension stream forwards pushed alarm events and refreshes the 
     let frames = framesOf(recorder);
     assert.equal(frames.length, 2);
     assert.equal(frames[1]?.event, 'alarm');
-    assert.equal(frames[1]?.id, null);
+    assert.equal(frames[1]?.id, 'alarm-1');
     assert.deepEqual(JSON.parse(frames[1]!.data), DELIVERED_ALARM);
 
     // A pushed event that changes the observation emits the alarm frame first
@@ -3059,6 +3065,7 @@ test('Workbench extension stream forwards pushed alarm events and refreshes the 
     frames = framesOf(recorder);
     assert.equal(frames.length, 4);
     assert.equal(frames[2]?.event, 'alarm');
+    assert.equal(frames[2]?.id, 'alarm-2');
     assert.deepEqual(JSON.parse(frames[2]!.data), acknowledged);
     assert.equal(frames[3]?.event, 'delta');
     const delta = JSON.parse(frames[3]!.data) as WorkbenchExtensionStreamDelta;
@@ -3246,6 +3253,361 @@ test('Workbench extension stream closes on alarm push errors and detaches defens
     } finally {
       leaky.cleanup();
     }
+  } finally {
+    captured.cleanup();
+  }
+});
+
+test('extension alarm replay log assigns monotonic ids and evicts oldest frames', () => {
+  for (const invalid of [0, MAX_EXTENSION_ALARM_REPLAY_CAPACITY + 1, 1.5, '32']) {
+    assert.throws(
+      () => new ExtensionAlarmReplayLog(invalid as number),
+      (error: unknown) =>
+        error instanceof NovaError &&
+        error.code === 'E_VIEW_BAD_INPUT' &&
+        (error.detail ?? '').includes(
+          `extension alarm replay capacity must be an integer between 1 and ${MAX_EXTENSION_ALARM_REPLAY_CAPACITY}`,
+        ),
+    );
+  }
+  assert.equal(DEFAULT_EXTENSION_ALARM_REPLAY_CAPACITY, 32);
+  assert.equal(formatExtensionAlarmEventId(1), 'alarm-1');
+  assert.equal(formatExtensionAlarmEventId(42), 'alarm-42');
+  for (const invalid of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(
+      () => formatExtensionAlarmEventId(invalid),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VIEW_BAD_INPUT',
+    );
+  }
+  assert.equal(isExtensionAlarmEventId('alarm-1'), true);
+  for (const invalid of ['alarm-0', 'alarm-01', 'alarm-', 'alarm-x', 'ALARM-1', '0'.repeat(64), '']) {
+    assert.equal(isExtensionAlarmEventId(invalid), false);
+  }
+  assert.equal(parseExtensionAlarmEventId('alarm-7'), 7);
+  for (const invalid of ['alarm-0', 'alarm-9007199254740992', '0'.repeat(64)]) {
+    assert.equal(parseExtensionAlarmEventId(invalid), null);
+  }
+
+  const empty = new ExtensionAlarmReplayLog();
+  assert.equal(empty.capacity, DEFAULT_EXTENSION_ALARM_REPLAY_CAPACITY);
+  assert.equal(empty.size, 0);
+  assert.equal(empty.latestSequence, 0);
+  assert.equal(empty.since(1), null);
+
+  const log = new ExtensionAlarmReplayLog(2);
+  const first = log.push({ ...DELIVERED_ALARM, seq: 1 });
+  assert.equal(first.sequence, 1);
+  assert.equal(Object.isFrozen(first), true);
+  assert.equal(log.size, 1);
+  assert.equal(log.latestSequence, 1);
+  assert.deepEqual(log.since(1), []);
+  assert.equal(log.since(0), null);
+  assert.equal(log.since(2), null);
+  const second = log.push({ ...DELIVERED_ALARM, seq: 2 });
+  assert.equal(second.sequence, 2);
+  assert.deepEqual(
+    log.since(1)?.map((record) => record.sequence),
+    [2],
+  );
+  const third = log.push({ ...DELIVERED_ALARM, seq: 3 });
+  assert.equal(third.sequence, 3);
+  assert.equal(log.size, 2);
+  assert.equal(log.latestSequence, 3);
+  assert.deepEqual(
+    log.since(1)?.map((record) => record.sequence),
+    [2, 3],
+  );
+  assert.deepEqual(
+    log.since(2)?.map((record) => record.sequence),
+    [3],
+  );
+  assert.deepEqual(log.since(3), []);
+  assert.equal(log.since(4), null);
+  const fourth = log.push({ ...DELIVERED_ALARM, seq: 4 });
+  assert.equal(fourth.sequence, 4);
+  assert.equal(log.size, 2);
+  assert.equal(log.since(1), null);
+  assert.deepEqual(
+    log.since(2)?.map((record) => record.sequence),
+    [3, 4],
+  );
+  assert.deepEqual(
+    log.since(3)?.map((record) => record.sequence),
+    [4],
+  );
+
+  const single = new ExtensionAlarmReplayLog(1);
+  single.push({ ...DELIVERED_ALARM, seq: 1 });
+  assert.deepEqual(single.since(1), []);
+  single.push({ ...DELIVERED_ALARM, seq: 2 });
+  assert.deepEqual(
+    single.since(1)?.map((record) => record.sequence),
+    [2],
+  );
+  single.push({ ...DELIVERED_ALARM, seq: 3 });
+  assert.equal(single.since(1), null);
+  assert.deepEqual(
+    single.since(2)?.map((record) => record.sequence),
+    [3],
+  );
+});
+
+test('Workbench extension stream replays retained alarm frames after Last-Event-ID', async () => {
+  const observation = sampleObservation();
+  const alarms = alarmEventSource();
+  const captured = captureRoutes(() => observation, undefined, undefined, undefined, alarms.source);
+  try {
+    const stream = findRoute(captured.routes, 'GET', '/workbench/extensions/stream');
+    const digest = extensionObservationDigest(observation);
+    const seedReply = replyOf(
+      stream.handler(
+        {},
+        context(
+          '/workbench/extensions/stream?delta=true&intervalMs=500&timeoutMs=3000&maxEvents=40&limit=1',
+        ),
+      ),
+    );
+    const seed = streamRecorder();
+    seedReply.stream!(seed);
+    assert.deepEqual(
+      framesOf(seed).map((frame) => [frame.event, frame.id]),
+      [['snapshot', digest]],
+    );
+
+    alarms.emit(DELIVERED_ALARM);
+    alarms.emit({ ...DELIVERED_ALARM, seq: 2, at: 32 });
+    alarms.emit({ ...DELIVERED_ALARM, seq: 3, at: 33 });
+    const seedFrames = framesOf(seed);
+    assert.deepEqual(
+      seedFrames.map((frame) => [frame.event, frame.id]),
+      [
+        ['snapshot', digest],
+        ['alarm', 'alarm-1'],
+        ['alarm', 'alarm-2'],
+        ['alarm', 'alarm-3'],
+      ],
+    );
+    assert.deepEqual(
+      seedFrames.slice(1).map((frame) => JSON.parse(frame.data).seq),
+      [1, 2, 3],
+    );
+    seed.emitClose();
+
+    for (const marker of [
+      'alarm-0',
+      'alarm-01',
+      'alarm-',
+      'alarm-x',
+      'ALARM-1',
+      'alarm-9007199254740992',
+    ]) {
+      expectViewError(
+        () =>
+          stream.handler(
+            {},
+            context('/workbench/extensions/stream', { 'last-event-id': marker }),
+          ),
+        'E_RESUME_UNAVAILABLE',
+        'resume marker',
+      );
+    }
+
+    const replayReply = replyOf(
+      stream.handler(
+        {},
+        context(
+          '/workbench/extensions/stream?delta=true&intervalMs=500&timeoutMs=80&maxEvents=6&limit=1',
+          { 'last-event-id': 'alarm-1' },
+        ),
+      ),
+    );
+    const replay = streamRecorder();
+    replayReply.stream!(replay);
+    await waitFor(() => replay.ended);
+    const replayFrames = framesOf(replay);
+    assert.deepEqual(
+      replayFrames.map((frame) => [frame.event, frame.id]),
+      [
+        ['alarm', 'alarm-2'],
+        ['alarm', 'alarm-3'],
+        ['snapshot', digest],
+        ['closed', null],
+      ],
+    );
+    assert.equal(JSON.parse(replayFrames[2]!.data).digest, digest);
+    assert.deepEqual(JSON.parse(replayFrames[3]!.data), { reason: 'timeout' });
+    replay.emitClose();
+
+    // Resume from the newest retained alarm: no alarms are replayed, the stream
+    // still re-syncs the observation baseline with a snapshot.
+    const latestReply = replyOf(
+      stream.handler(
+        {},
+        context('/workbench/extensions/stream?delta=true&maxEvents=1&timeoutMs=2000&limit=1', {
+          'last-event-id': 'alarm-3',
+        }),
+      ),
+    );
+    const latest = streamRecorder();
+    latestReply.stream!(latest);
+    assert.deepEqual(
+      framesOf(latest).map((frame) => [frame.event, frame.id]),
+      [
+        ['snapshot', digest],
+        ['closed', null],
+      ],
+    );
+    assert.deepEqual(JSON.parse(framesOf(latest)[1]!.data), { reason: 'max_events' });
+    latest.emitClose();
+
+    // Unknown but well-formed markers fall back to a snapshot alone.
+    const futureReply = replyOf(
+      stream.handler(
+        {},
+        context('/workbench/extensions/stream?delta=true&maxEvents=1&timeoutMs=2000&limit=1', {
+          'last-event-id': 'alarm-99',
+        }),
+      ),
+    );
+    const future = streamRecorder();
+    futureReply.stream!(future);
+    assert.deepEqual(
+      framesOf(future).map((frame) => [frame.event, frame.id]),
+      [
+        ['snapshot', digest],
+        ['closed', null],
+      ],
+    );
+    assert.deepEqual(JSON.parse(framesOf(future)[1]!.data), { reason: 'max_events' });
+    future.emitClose();
+
+    // Replay frames spend the frame budget before the snapshot.
+    const budgetReply = replyOf(
+      stream.handler(
+        {},
+        context('/workbench/extensions/stream?delta=true&maxEvents=1&timeoutMs=2000&limit=1', {
+          'last-event-id': 'alarm-1',
+        }),
+      ),
+    );
+    const budget = streamRecorder();
+    budgetReply.stream!(budget);
+    const budgetFrames = framesOf(budget);
+    assert.deepEqual(
+      budgetFrames.map((frame) => [frame.event, frame.id]),
+      [
+        ['alarm', 'alarm-2'],
+        ['closed', null],
+      ],
+    );
+    assert.deepEqual(JSON.parse(budgetFrames[1]!.data), { reason: 'max_events' });
+    assert.equal(alarms.active(), 0);
+    budget.emitClose();
+
+    // Live pushes continue after the replayed prefix.
+    const liveReply = replyOf(
+      stream.handler(
+        {},
+        context(
+          '/workbench/extensions/stream?delta=true&intervalMs=500&timeoutMs=2000&maxEvents=6&limit=1',
+          { 'last-event-id': 'alarm-1' },
+        ),
+      ),
+    );
+    const live = streamRecorder();
+    liveReply.stream!(live);
+    assert.equal(framesOf(live).length, 3);
+    alarms.emit({ ...DELIVERED_ALARM, seq: 4, at: 34 });
+    const liveFrames = framesOf(live);
+    assert.equal(liveFrames.length, 4);
+    assert.equal(liveFrames[3]?.event, 'alarm');
+    assert.equal(liveFrames[3]?.id, 'alarm-4');
+    assert.equal(JSON.parse(liveFrames[3]!.data).seq, 4);
+    live.emitClose();
+    assert.equal(alarms.active(), 0);
+  } finally {
+    captured.cleanup();
+  }
+});
+
+test('Workbench extension stream drops evicted alarm resume markers to a snapshot', async () => {
+  const observation = sampleObservation();
+  const alarms = alarmEventSource();
+  const captured = captureRoutes(() => observation, undefined, undefined, undefined, alarms.source);
+  try {
+    const stream = findRoute(captured.routes, 'GET', '/workbench/extensions/stream');
+    const digest = extensionObservationDigest(observation);
+    const seedReply = replyOf(
+      stream.handler(
+        {},
+        context(
+          '/workbench/extensions/stream?delta=true&intervalMs=500&timeoutMs=3000&maxEvents=60&limit=1',
+        ),
+      ),
+    );
+    const seed = streamRecorder();
+    seedReply.stream!(seed);
+    for (let index = 1; index <= DEFAULT_EXTENSION_ALARM_REPLAY_CAPACITY + 2; index += 1) {
+      alarms.emit({ ...DELIVERED_ALARM, seq: index, at: 30 + index });
+    }
+    const seedFrames = framesOf(seed);
+    assert.equal(seedFrames.length, DEFAULT_EXTENSION_ALARM_REPLAY_CAPACITY + 3);
+    assert.equal(
+      seedFrames[seedFrames.length - 1]?.id,
+      `alarm-${DEFAULT_EXTENSION_ALARM_REPLAY_CAPACITY + 2}`,
+    );
+    seed.emitClose();
+
+    // alarm-1 is two positions behind the oldest retained frame: alarm-2 was
+    // evicted, so the gap cannot be replayed and the stream answers a snapshot.
+    const gapReply = replyOf(
+      stream.handler(
+        {},
+        context('/workbench/extensions/stream?delta=true&maxEvents=1&timeoutMs=2000&limit=1', {
+          'last-event-id': 'alarm-1',
+        }),
+      ),
+    );
+    const gap = streamRecorder();
+    gapReply.stream!(gap);
+    assert.deepEqual(
+      framesOf(gap).map((frame) => [frame.event, frame.id]),
+      [
+        ['snapshot', digest],
+        ['closed', null],
+      ],
+    );
+    assert.deepEqual(JSON.parse(framesOf(gap)[1]!.data), { reason: 'max_events' });
+    gap.emitClose();
+
+    // alarm-2 sits immediately before the oldest retained frame, so every
+    // event after it is still retained and replays completely before the snapshot.
+    const fullReply = replyOf(
+      stream.handler(
+        {},
+        context(
+          '/workbench/extensions/stream?delta=true&intervalMs=500&timeoutMs=40&maxEvents=100&limit=1',
+          { 'last-event-id': 'alarm-2' },
+        ),
+      ),
+    );
+    const full = streamRecorder();
+    fullReply.stream!(full);
+    await waitFor(() => full.ended);
+    const fullFrames = framesOf(full);
+    assert.equal(fullFrames.length, DEFAULT_EXTENSION_ALARM_REPLAY_CAPACITY + 2);
+    assert.equal(fullFrames[0]?.event, 'alarm');
+    assert.equal(fullFrames[0]?.id, 'alarm-3');
+    assert.equal(
+      fullFrames[DEFAULT_EXTENSION_ALARM_REPLAY_CAPACITY - 1]?.id,
+      `alarm-${DEFAULT_EXTENSION_ALARM_REPLAY_CAPACITY + 2}`,
+    );
+    assert.equal(fullFrames[DEFAULT_EXTENSION_ALARM_REPLAY_CAPACITY]?.event, 'snapshot');
+    assert.equal(fullFrames[DEFAULT_EXTENSION_ALARM_REPLAY_CAPACITY + 1]?.event, 'closed');
+    assert.deepEqual(JSON.parse(fullFrames[DEFAULT_EXTENSION_ALARM_REPLAY_CAPACITY + 1]!.data), {
+      reason: 'timeout',
+    });
+    full.emitClose();
   } finally {
     captured.cleanup();
   }

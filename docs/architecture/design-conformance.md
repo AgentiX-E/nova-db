@@ -6626,6 +6626,41 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6cj corrections (bounded replay of Workbench alarm push frames)
+
+- **Implementation.** `packages/extensions/workbench/src/observability.ts` adds
+  `DEFAULT_EXTENSION_ALARM_REPLAY_CAPACITY` (32), `MAX_EXTENSION_ALARM_REPLAY_CAPACITY` (128),
+  `EXTENSION_ALARM_EVENT_ID_PREFIX`, `EXTENSION_ALARM_EVENT_ID_PATTERN`, `formatExtensionAlarmEventId`,
+  `isExtensionAlarmEventId`, `parseExtensionAlarmEventId`, `WorkbenchExtensionAlarmReplayRecord` and
+  `ExtensionAlarmReplayLog`. `push(event)` assigns the next monotonic sequence and freezes the record; the oldest
+  record is evicted past capacity while sequence numbers keep increasing. `since(sequence)` returns retained
+  records pushed strictly after `sequence`, or `null` when the marker was never assigned or the retained window
+  starts more than one frame past it. `gateway.ts` keeps one gateway-scoped `ExtensionAlarmReplayLog`, writes
+  `id: alarm-<sequence>` on every forwarded `alarm` frame, and accepts `Last-Event-ID` as an observation digest
+  or an alarm event id; malformed markers answer `400 E_RESUME_UNAVAILABLE`. Resuming from an alarm marker
+  replays every retained frame after it in order (each counting against `maxEvents`), then always emits a
+  snapshot to re-synchronize the observation baseline; an evicted or never-issued marker falls back to a
+  snapshot alone, and live pushes continue after the replayed prefix.
+- **Workbench UI.** The reference page tracks the last alarm frame id, clears it once a `snapshot` or `delta`
+  arrives, and sends it as `last-event-id` while no observation frame has superseded it; otherwise it keeps
+  sending the observation digest, so delta-chain resume is unchanged.
+- **Tests and evidence.** `packages/extensions/workbench/test/extension-observability.test.ts` adds 3 tests
+  (41 in the file): monotonic ids, capacity validation, the `since` matrix and eviction boundaries; alarm
+  marker replay with snapshot re-sync, invalid markers, future and evicted marks, frame budget and live
+  continuation; and a full-capacity eviction walk. The existing alarm stream tests now assert alarm frame ids,
+  and the Chromium Workbench panel tests stay green with digest reconnect markers. `npm run verify` exits 0
+  with 1434 tests (1433 pass, one `psql` skip, zero fail), 161/161 files at or above 95 percent in every
+  dimension (130 at 100 percent; Workbench `gateway.ts` and `observability.ts` 100/100/100/100,
+  `extension-observation.ts` 100/100/100/100, `extension-approvals.ts` 99.96/99.96/100/99.2,
+  `extension-lifecycle.ts` 99.65/99.65/100/98.95, `server.ts` 99.59/99.59/100/98.58), lint clean across 383
+  modules and layout gate 11 packages with zero deviations. `npm run verify:sparql` readback is unchanged
+  (positiveSyntax 68/68, negativeSyntax 41/41, queryEvaluation 327/332 with four RIF unsupported,
+  updateSyntaxPositive 42/42, updateSyntaxNegative 21/21, updateEvaluation 94/94; entailment rdfs 36/36, d 1/1,
+  owl-direct 18/18, owl-rdf-based 8/8).
+- **Honest remaining.** Persistent histograms and cross-node aggregation, external approval platform SLA
+  policy sync, conditional quorum escalation, distributed ledger consensus and the SuperAdmin control plane
+  remain open.
+
 ## D-N6ci corrections (sequenced alarm activity pages and exports)
 
 - **Implementation.** `packages/node/src/http/extension-approvals.ts` raises

@@ -1833,6 +1833,7 @@ async function runExtensionAction(event) {
 let extensionLiveAbort = null;
 let extensionLiveOverview = null;
 let extensionLiveDigest = null;
+let extensionLiveAlarmId = null;
 
 function setExtensionLive(active) {
   extensionsLiveEl.setAttribute('aria-pressed', active ? 'true' : 'false');
@@ -1860,6 +1861,7 @@ function handleExtensionFrame(frame) {
     const payload = JSON.parse(data);
     if (payload && typeof payload === 'object') {
       extensionLiveAlarmEvents = [...extensionLiveAlarmEvents, payload].slice(-MAX_LIVE_ALARM_EVENTS);
+      if (frameId !== null) extensionLiveAlarmId = frameId;
       renderLiveAlarmEvents();
     }
     return;
@@ -1868,6 +1870,7 @@ function handleExtensionFrame(frame) {
     const payload = JSON.parse(data);
     extensionLiveOverview = payload.overview;
     extensionLiveDigest = frameId ?? payload.digest;
+    extensionLiveAlarmId = null;
     renderExtensions(payload.overview);
     refreshFilteredAlarmActivity();
     void refreshExtensionHistogram(payload.overview);
@@ -1879,12 +1882,14 @@ function handleExtensionFrame(frame) {
     if (extensionLiveOverview === null || payload.from !== extensionLiveDigest) {
       extensionLiveOverview = null;
       extensionLiveDigest = null;
+      extensionLiveAlarmId = null;
       void loadExtensions();
       return;
     }
     const merged = { ...extensionLiveOverview, ...payload.patch };
     extensionLiveOverview = merged;
     extensionLiveDigest = frameId ?? payload.digest;
+    extensionLiveAlarmId = null;
     renderExtensions(merged);
     refreshFilteredAlarmActivity();
     void refreshExtensionHistogram(merged);
@@ -1900,7 +1905,8 @@ async function startExtensionLive() {
   try {
     while (!controller.signal.aborted) {
       const headers = { 'x-nova-tenant': tenant };
-      if (extensionLiveDigest !== null) headers['last-event-id'] = extensionLiveDigest;
+      if (extensionLiveAlarmId !== null) headers['last-event-id'] = extensionLiveAlarmId;
+      else if (extensionLiveDigest !== null) headers['last-event-id'] = extensionLiveDigest;
       const response = await fetch(
         '/workbench/extensions/stream?intervalMs=250&timeoutMs=120000&maxEvents=100&delta=true',
         { headers, signal: controller.signal },

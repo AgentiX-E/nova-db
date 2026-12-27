@@ -21,6 +21,7 @@ import {
   DEFAULT_EXTENSION_STREAM_INTERVAL_MS,
   DEFAULT_EXTENSION_STREAM_MAX_EVENTS,
   DEFAULT_EXTENSION_STREAM_TIMEOUT_MS,
+  ExtensionAlarmReplayLog,
   ExtensionObservationReplayLog,
   MAX_EXTENSION_HISTOGRAM_BUCKET_MS,
   MAX_EXTENSION_OBSERVATION_LIMIT,
@@ -41,10 +42,13 @@ import {
   extensionObservationStreamSnapshot,
   extensionSlotDetail,
   filterExtensionAlarmActivity,
+  formatExtensionAlarmEventId,
+  isExtensionAlarmEventId,
   isExtensionObservationEventId,
   pageExtensionAlarmActivity,
   pageExtensionAudits,
   isWorkbenchExtensionApprovalState,
+  parseExtensionAlarmEventId,
   parseWorkbenchExtensionApprovalDecision,
   sliceExtensionApprovals,
   renderWorkbenchExtensionAlarmActivityExport,
@@ -327,6 +331,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       const readExtensionObservation = (): WorkbenchExtensionObservation | null =>
         options.extensionObservation === undefined ? null : options.extensionObservation();
       const extensionReplay = new ExtensionObservationReplayLog();
+      const alarmReplay = new ExtensionAlarmReplayLog();
       const extensionLimit = (url: URL): number =>
         parseBoundedInt(url, 'limit', DEFAULT_EXTENSION_OBSERVATION_LIMIT, 1, MAX_EXTENSION_OBSERVATION_LIMIT);
       const extensionTimeWindow = (url: URL): WorkbenchExtensionTimeWindow | undefined => {
@@ -657,12 +662,24 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         }
         const deltaEnabled = deltaRaw === 'true';
         const lastEventId = headerValue(ctx.headers['last-event-id']);
+        let alarmResume: number | null = null;
         if (lastEventId !== undefined && !isExtensionObservationEventId(lastEventId)) {
-          throw new NovaError(
-            'E_RESUME_UNAVAILABLE',
-            `resume marker ${JSON.stringify(lastEventId)} is not a valid observation digest`,
-            { lastEventId },
-          );
+          if (!isExtensionAlarmEventId(lastEventId)) {
+            throw new NovaError(
+              'E_RESUME_UNAVAILABLE',
+              `resume marker ${JSON.stringify(lastEventId)} is not a valid observation digest or alarm event id`,
+              { lastEventId },
+            );
+          }
+          const parsed = parseExtensionAlarmEventId(lastEventId);
+          if (parsed === null) {
+            throw new NovaError(
+              'E_RESUME_UNAVAILABLE',
+              `resume marker ${JSON.stringify(lastEventId)} is not a valid alarm event id`,
+              { lastEventId },
+            );
+          }
+          alarmResume = parsed;
         }
         const initialObservation = readExtensionObservation();
         extensionReplay.record(initialObservation);
@@ -733,15 +750,16 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             };
             const emitAlarm = (input: WorkbenchExtensionAlarmEvent): void => {
               if (closed) return;
-              let event: WorkbenchExtensionAlarmEvent;
+              let projected: WorkbenchExtensionAlarmEvent;
               try {
-                event = projectExtensionAlarmEvent(input);
+                projected = projectExtensionAlarmEvent(input);
               } catch {
                 finish('source_error');
                 return;
               }
+              const record = alarmReplay.push(projected);
               emitted += 1;
-              writeFrame('alarm', null, event);
+              writeFrame('alarm', formatExtensionAlarmEventId(record.sequence), record.event);
               if (emitted >= maxEvents) {
                 finish('max_events');
                 return;
@@ -777,6 +795,29 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             };
             scheduleHeartbeat();
             if (lastEventId === undefined) {
+              emitSnapshot(initial);
+              if (emitted >= maxEvents) {
+                finish('max_events');
+                return;
+              }
+            } else if (alarmResume !== null) {
+              const missed = alarmReplay.since(alarmResume);
+              if (missed !== null) {
+                for (const record of missed) {
+                  emitted += 1;
+                  writeFrame(
+                    'alarm',
+                    formatExtensionAlarmEventId(record.sequence),
+                    record.event,
+                  );
+                  if (emitted >= maxEvents) {
+                    finish('max_events');
+                    return;
+                  }
+                }
+              }
+              // A resumed alarm marker always re-synchronizes the observation
+              // baseline; an evicted or unknown marker degrades to a snapshot.
               emitSnapshot(initial);
               if (emitted >= maxEvents) {
                 finish('max_events');

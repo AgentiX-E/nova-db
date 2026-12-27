@@ -549,6 +549,18 @@ export const DEFAULT_EXTENSION_REPLAY_CAPACITY = 16;
 /** Largest number of observations a replay log retains. */
 export const MAX_EXTENSION_REPLAY_CAPACITY = 64;
 
+/** Alarm push frames kept by default for `Last-Event-ID` replay on the extension stream. */
+export const DEFAULT_EXTENSION_ALARM_REPLAY_CAPACITY = 32;
+
+/** Largest number of alarm push frames a replay log retains. */
+export const MAX_EXTENSION_ALARM_REPLAY_CAPACITY = 128;
+
+/** Prefix of SSE event ids assigned to replayed alarm push frames. */
+export const EXTENSION_ALARM_EVENT_ID_PREFIX = 'alarm-';
+
+/** SSE event id pattern for a replayed alarm push frame: `alarm-<sequence>`. */
+export const EXTENSION_ALARM_EVENT_ID_PATTERN = /^alarm-[1-9][0-9]*$/;
+
 /** Top-level overview fields a delta frame may replace, in fixed order. */
 export const EXTENSION_OBSERVATION_FIELDS = Object.freeze([
   'available',
@@ -814,6 +826,104 @@ export class ExtensionObservationReplayLog {
     const index = this.#records.findIndex((record) => record.digest === digest);
     if (index < 0) return null;
     return this.#records.slice(index);
+  }
+}
+
+/** Format the SSE event id of an alarm push frame sequence. */
+export function formatExtensionAlarmEventId(sequence: number): string {
+  if (!Number.isSafeInteger(sequence) || sequence < 1) {
+    throw new NovaError('E_VIEW_BAD_INPUT', 'alarm event sequence must be a positive safe integer');
+  }
+  return `${EXTENSION_ALARM_EVENT_ID_PREFIX}${sequence}`;
+}
+
+/** Whether a value has the shape of an alarm push frame SSE event id. */
+export function isExtensionAlarmEventId(value: string): boolean {
+  return EXTENSION_ALARM_EVENT_ID_PATTERN.test(value);
+}
+
+/** Parse an alarm push frame SSE event id to its sequence, or `null` when invalid. */
+export function parseExtensionAlarmEventId(value: string): number | null {
+  if (!isExtensionAlarmEventId(value)) return null;
+  const sequence = Number(value.slice(EXTENSION_ALARM_EVENT_ID_PREFIX.length));
+  return Number.isSafeInteger(sequence) && sequence >= 1 ? sequence : null;
+}
+
+/** One alarm push frame retained for replay under its monotonic sequence. */
+export interface WorkbenchExtensionAlarmReplayRecord {
+  readonly sequence: number;
+  readonly event: WorkbenchExtensionAlarmEvent;
+}
+
+/**
+ * Bounded history of alarm push frames a gateway forwarded. Sequence numbers
+ * start at 1, increase monotonically across evictions, and are exposed to
+ * stream clients as `alarm-<sequence>` SSE event ids. Reconnecting with
+ * `Last-Event-ID: alarm-<n>` replays every retained frame pushed after `n`;
+ * when a frame after the marker was already evicted the gap cannot be replayed
+ * and the caller falls back to a fresh snapshot.
+ */
+export class ExtensionAlarmReplayLog {
+  readonly #capacity: number;
+  readonly #records: WorkbenchExtensionAlarmReplayRecord[] = [];
+  #latest = 0;
+
+  constructor(capacity: number = DEFAULT_EXTENSION_ALARM_REPLAY_CAPACITY) {
+    if (
+      typeof capacity !== 'number' ||
+      !Number.isInteger(capacity) ||
+      capacity < 1 ||
+      capacity > MAX_EXTENSION_ALARM_REPLAY_CAPACITY
+    ) {
+      throw new NovaError(
+        'E_VIEW_BAD_INPUT',
+        `extension alarm replay capacity must be an integer between 1 and ${MAX_EXTENSION_ALARM_REPLAY_CAPACITY}`,
+      );
+    }
+    this.#capacity = capacity;
+  }
+
+  /** Largest number of records this log retains. */
+  get capacity(): number {
+    return this.#capacity;
+  }
+
+  /** Records currently retained, oldest first. */
+  get size(): number {
+    return this.#records.length;
+  }
+
+  /** Sequence assigned to the most recent frame, 0 before the first push. */
+  get latestSequence(): number {
+    return this.#latest;
+  }
+
+  /**
+   * Retain a projected alarm push frame under the next monotonic sequence and
+   * return its frozen record. The oldest record is dropped once `capacity` is
+   * reached; retained sequence numbers keep increasing.
+   */
+  push(event: WorkbenchExtensionAlarmEvent): WorkbenchExtensionAlarmReplayRecord {
+    this.#latest += 1;
+    const record: WorkbenchExtensionAlarmReplayRecord = Object.freeze({
+      sequence: this.#latest,
+      event,
+    });
+    this.#records.push(record);
+    if (this.#records.length > this.#capacity) this.#records.shift();
+    return record;
+  }
+
+  /**
+   * Retained records pushed strictly after `sequence`, oldest first. Returns
+   * `null` when `sequence` was never assigned or is older than the retained
+   * window by more than one frame, because the gap cannot be replayed.
+   */
+  since(sequence: number): readonly WorkbenchExtensionAlarmReplayRecord[] | null {
+    if (!Number.isSafeInteger(sequence) || sequence < 1 || sequence > this.#latest) return null;
+    const oldest = this.#records[0]!;
+    if (sequence < oldest.sequence - 1) return null;
+    return this.#records.filter((record) => record.sequence > sequence);
   }
 }
 
