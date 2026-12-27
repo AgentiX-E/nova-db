@@ -16,8 +16,16 @@
  */
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { ConfigError } from '../errors.ts';
+import { ConfigError, NovaError } from '../errors.ts';
 import { isPlainObject } from '../envelope.ts';
+import {
+  DEFAULT_EXTENSION_LEDGER_LOCK_STALE_MS,
+  DEFAULT_EXTENSION_LEDGER_LOCK_TIMEOUT_MS,
+  MAX_EXTENSION_LEDGER_LOCK_STALE_MS,
+  MAX_EXTENSION_LEDGER_LOCK_TIMEOUT_MS,
+  parseExtensionLedgerLockBudget,
+  withExtensionLedgerLock,
+} from './extension-ledger-lock.ts';
 
 /** File inside `dataDir` holding accepted release declaration checkpoints. */
 export const EXTENSION_RELEASE_HISTORY_FILE = 'extension-release-history.json';
@@ -27,6 +35,22 @@ export const EXTENSION_RELEASE_HISTORY_SCHEMA = 1;
 
 /** Oldest accepted declarations kept in one checkpoint. */
 export const MAX_EXTENSION_RELEASE_HISTORY = 32;
+
+/** Default longest wait for a held cross-node release history ledger lock. */
+export const DEFAULT_EXTENSION_RELEASE_HISTORY_LOCK_TIMEOUT_MS =
+  DEFAULT_EXTENSION_LEDGER_LOCK_TIMEOUT_MS;
+
+/** Largest lock wait a release history store may configure. */
+export const MAX_EXTENSION_RELEASE_HISTORY_LOCK_TIMEOUT_MS =
+  MAX_EXTENSION_LEDGER_LOCK_TIMEOUT_MS;
+
+/** Default age after which a leftover cross-node release history lock is reclaimed. */
+export const DEFAULT_EXTENSION_RELEASE_HISTORY_LOCK_STALE_MS =
+  DEFAULT_EXTENSION_LEDGER_LOCK_STALE_MS;
+
+/** Oldest lock age a release history store may configure before reclaiming it. */
+export const MAX_EXTENSION_RELEASE_HISTORY_LOCK_STALE_MS =
+  MAX_EXTENSION_LEDGER_LOCK_STALE_MS;
 
 /** Longest slot id accepted in a declaration checkpoint. */
 const MAX_HISTORY_SLOT_ID_LENGTH = 64;
@@ -44,6 +68,12 @@ export interface ExtensionReleaseHistoryEntry {
   readonly acceptedAt: number;
   /** Slots declared by the accepted manifest, sorted by slot id. */
   readonly slots: readonly ExtensionReleaseHistorySlot[];
+  /**
+   * SHA-256 digest of the manifest text that produced this declaration. Nodes
+   * sharing one checkpoint use it to recognize a text any of them already
+   * accepted; entries written before shared history lack it.
+   */
+  readonly textDigest?: string;
 }
 
 /** On-disk document persisting the accepted declarations of one manifest. */
@@ -58,7 +88,21 @@ export interface ExtensionReleaseHistoryDocument {
 export interface ExtensionReleaseHistoryStoreOptions {
   /** Path of the JSON checkpoint file. */
   readonly file: string;
+  /** Longest wait for the cross-node ledger lock, in ms (default 2000). */
+  readonly lockTimeoutMs?: number;
+  /** Age after which a leftover ledger lock is reclaimed, in ms (default 10000). */
+  readonly lockStaleMs?: number;
 }
+
+/** Outcome of one locked read-modify-write of the release history ledger. */
+export interface ExtensionReleaseHistoryStoreUpdate<T> {
+  /** New declarations, or `null` to leave the checkpoint unchanged. */
+  readonly declarations: readonly ExtensionReleaseHistoryEntry[] | null;
+  /** Value returned to the caller. */
+  readonly result: T;
+}
+
+let releaseHistoryTemporarySequence = 0;
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
@@ -96,7 +140,15 @@ function parseHistoryEntry(value: unknown): ExtensionReleaseHistoryEntry | null 
     seen.add(slot.slotId);
     slots.push(slot);
   }
-  return { acceptedAt, slots };
+  const textDigest = value['textDigest'];
+  if (textDigest !== undefined && (!isNonEmptyString(textDigest) || textDigest.length > 64)) {
+    return null;
+  }
+  return {
+    acceptedAt,
+    slots,
+    ...(textDigest === undefined ? {} : { textDigest }),
+  };
 }
 
 function cloneHistoryEntry(entry: ExtensionReleaseHistoryEntry): ExtensionReleaseHistoryEntry {
@@ -107,6 +159,7 @@ function cloneHistoryEntry(entry: ExtensionReleaseHistoryEntry): ExtensionReleas
       version: slot.version,
       entry: slot.entry,
     })),
+    ...(entry.textDigest === undefined ? {} : { textDigest: entry.textDigest }),
   };
 }
 
@@ -119,12 +172,26 @@ function cloneHistoryEntry(entry: ExtensionReleaseHistoryEntry): ExtensionReleas
  */
 export class ExtensionReleaseHistoryStore {
   readonly #file: string;
+  readonly #lockTimeoutMs: number;
+  readonly #lockStaleMs: number;
 
   constructor(options: ExtensionReleaseHistoryStoreOptions) {
     if (!isPlainObject(options) || !isNonEmptyString(options.file)) {
       throw new ConfigError('extensionUpgrades.releaseHistoryFile', 'must be a non-empty string');
     }
     this.#file = options.file;
+    this.#lockTimeoutMs = parseExtensionLedgerLockBudget(
+      options.lockTimeoutMs,
+      'extensionUpgrades.releaseHistoryLockTimeoutMs',
+      DEFAULT_EXTENSION_RELEASE_HISTORY_LOCK_TIMEOUT_MS,
+      MAX_EXTENSION_RELEASE_HISTORY_LOCK_TIMEOUT_MS,
+    );
+    this.#lockStaleMs = parseExtensionLedgerLockBudget(
+      options.lockStaleMs,
+      'extensionUpgrades.releaseHistoryLockStaleMs',
+      DEFAULT_EXTENSION_RELEASE_HISTORY_LOCK_STALE_MS,
+      MAX_EXTENSION_RELEASE_HISTORY_LOCK_STALE_MS,
+    );
   }
 
   /**
@@ -163,7 +230,8 @@ export class ExtensionReleaseHistoryStore {
       declarations: declarations.slice(-MAX_EXTENSION_RELEASE_HISTORY).map(cloneHistoryEntry),
     };
     const directory = dirname(this.#file);
-    const temporary = `${this.#file}.tmp`;
+    releaseHistoryTemporarySequence += 1;
+    const temporary = `${this.#file}.${process.pid}.${releaseHistoryTemporarySequence}.tmp`;
     try {
       mkdirSync(directory, { recursive: true, mode: 0o700 });
       writeFileSync(temporary, `${JSON.stringify(document)}\n`, {
@@ -180,5 +248,42 @@ export class ExtensionReleaseHistoryStore {
       }
       return false;
     }
+  }
+
+  /**
+   * Run one read-modify-write cycle against the shared checkpoint under a
+   * cross-process lock. The callback sees the latest declarations any node
+   * accepted; returning `null` declarations skips the write, otherwise the
+   * checkpoint is atomically replaced before the result is returned. A lock
+   * that cannot be acquired or a checkpoint that cannot be written fails with
+   * the retryable `E_EXTENSION_RELEASE_STORE_FAILED` code instead of silently
+   * dropping the accepted declaration.
+   */
+  update<T>(
+    manifest: string,
+    mutate: (
+      declarations: readonly ExtensionReleaseHistoryEntry[],
+    ) => ExtensionReleaseHistoryStoreUpdate<T>,
+  ): T {
+    return withExtensionLedgerLock(
+      {
+        file: this.#file,
+        lockTimeoutMs: this.#lockTimeoutMs,
+        lockStaleMs: this.#lockStaleMs,
+        errorCode: 'E_EXTENSION_RELEASE_STORE_FAILED',
+        label: 'extension release history ledger',
+      },
+      () => {
+        const outcome = mutate(this.read(manifest));
+        if (outcome.declarations !== null && !this.write(manifest, outcome.declarations)) {
+          throw new NovaError(
+            'E_EXTENSION_RELEASE_STORE_FAILED',
+            `extension release history ledger ${this.#file} could not be written`,
+            { file: this.#file, manifest },
+          );
+        }
+        return outcome.result;
+      },
+    );
   }
 }

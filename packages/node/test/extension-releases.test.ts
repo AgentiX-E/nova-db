@@ -4953,3 +4953,384 @@ test('release gate condition rules gate only matching changes end to end', async
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('release history store update shares checkpoints under a lock and validates digests', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-histupdate-'));
+  try {
+    const file = join(dir, 'history.json');
+    for (const options of [
+      { file, lockTimeoutMs: 0 },
+      { file, lockTimeoutMs: 60_001 },
+      { file, lockStaleMs: 0 },
+      { file, lockStaleMs: 600_001 },
+      { file, lockStaleMs: '10' },
+    ]) {
+      assert.throws(
+        () => new ExtensionReleaseHistoryStore(options as unknown as { file: string }),
+        (error: unknown) => error instanceof ConfigError,
+      );
+    }
+    const store = new ExtensionReleaseHistoryStore({ file, lockTimeoutMs: 20, lockStaleMs: 1_000 });
+    const slots = [{ slotId: 'ai', version: '1.0.0', entry: '/srv/ai.js' }];
+    const digest = 'a'.repeat(64);
+    assert.equal(
+      store.update('/m.json', () => ({ declarations: null, result: 'skip' })),
+      'skip',
+    );
+    assert.equal(
+      store.update('/m.json', (entries) => ({
+        declarations: entries.length === 0 ? [{ acceptedAt: 10, slots, textDigest: digest }] : entries,
+        result: entries.length,
+      })),
+      0,
+    );
+    const stored = store.read('/m.json');
+    assert.deepEqual(stored, [{ acceptedAt: 10, slots, textDigest: digest }]);
+    assert.equal(
+      store.update('/m.json', (entries) => ({
+        declarations: [...entries, { acceptedAt: 20, slots }],
+        result: entries.length,
+      })),
+      1,
+    );
+    assert.deepEqual(store.read('/m.json').map((entry) => entry.acceptedAt), [10, 20]);
+    assert.equal(existsSync(`${file}.lock`), false);
+
+    for (const textDigest of ['', 5, 'x'.repeat(65)]) {
+      writeFileSync(
+        file,
+        JSON.stringify({
+          schema: EXTENSION_RELEASE_HISTORY_SCHEMA,
+          manifest: '/m.json',
+          declarations: [
+            { acceptedAt: 1, slots, textDigest },
+            { acceptedAt: 2, slots, textDigest: 'b'.repeat(64) },
+          ],
+        }),
+        'utf8',
+      );
+      assert.deepEqual(store.read('/m.json'), [
+        { acceptedAt: 2, slots, textDigest: 'b'.repeat(64) },
+      ]);
+    }
+
+    writeFileSync(`${file}.lock`, '123\n', { mode: 0o600 });
+    assert.throws(
+      () => store.update('/m.json', (entries) => ({ declarations: entries, result: null })),
+      (error: unknown) =>
+        error instanceof NovaError && error.code === 'E_EXTENSION_RELEASE_STORE_FAILED',
+    );
+    rmSync(`${file}.lock`, { force: true });
+
+    const targetDirectory = join(dir, 'target-dir');
+    mkdirSync(targetDirectory);
+    const unwritable = new ExtensionReleaseHistoryStore({ file: targetDirectory });
+    assert.throws(
+      () =>
+        unwritable.update('/m.json', (entries) => ({
+          declarations: [...entries, { acceptedAt: 30, slots }],
+          result: null,
+        })),
+      (error: unknown) =>
+        error instanceof NovaError && error.code === 'E_EXTENSION_RELEASE_STORE_FAILED',
+    );
+    assert.equal(existsSync(`${targetDirectory}.lock`), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('two nodes share release approvals and declaration history through one checkpoint pair', async () => {
+  const harnessA = createPorts({ timeoutMs: 0 });
+  const harnessB = createPorts({ timeoutMs: 0 });
+  for (const harness of [harnessA, harnessB]) {
+    harness.configured.set('ai', '1.0.0');
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-shared-'));
+  const manifest = join(dir, 'releases.json');
+  const gateFile = join(dir, EXTENSION_RELEASE_GATE_FILE);
+  const historyFile = join(dir, EXTENSION_RELEASE_HISTORY_FILE);
+  let clock = 1_000;
+  const make = (ports: ExtensionUpgradePorts): ExtensionUpgradeSurface =>
+    new ExtensionUpgradeSurface(ports, {
+      releaseManifest: manifest,
+      releaseGate: { actions: ['updated'], quorum: 2 },
+      releaseGateFile: gateFile,
+      releaseHistoryFile: historyFile,
+      now: () => clock,
+    });
+  const nodeA = make(harnessA.ports);
+  const nodeB = make(harnessB.ports);
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await nodeA.refreshReleases();
+    const first = nodeA.releases()!;
+    assert.equal(first.history.length, 1);
+    assert.equal(first.history[0]!.acceptedAt, 1_000);
+
+    // Node B sees the accepted declaration through the shared history before
+    // it reads the manifest itself, then reuses the entry when it refreshes.
+    const syncedB = nodeB.releases()!;
+    assert.equal(syncedB.history.length, 1);
+    assert.equal(syncedB.history[0]!.acceptedAt, 1_000);
+    await nodeB.refreshReleases();
+    const shared = nodeB.releases()!;
+    assert.equal(shared.history.length, 1);
+    assert.equal(shared.history[0]!.acceptedAt, 1_000);
+
+    // A later declaration accepted on node A opens a pending approval that
+    // node B sees through the shared gate ledger and declaration history.
+    clock = 2_000;
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    const held = await nodeA.refreshReleases();
+    assert.equal(held?.outcomes[0]?.action, 'failed');
+    const observedB = nodeB.releases()!;
+    assert.equal(observedB.history.length, 2);
+    assert.equal(observedB.history[0]!.acceptedAt, 2_000);
+    assert.equal(observedB.diff?.changed, true);
+    assert.deepEqual(observedB.diff?.updated.map((entry) => entry.toVersion), ['2.0.0']);
+    const pending = observedB.gate!.approvals[0]!;
+    assert.equal(pending.state, 'pending');
+    assert.equal(pending.quorum, 2);
+
+    // Each node contributes one sign-off; the quorum applies the upgrade once
+    // and the other node observes the applied record.
+    clock = 2_500;
+    const firstSign = await nodeB.approveReleaseGate(pending.id, { decidedBy: 'sre' });
+    assert.equal(firstSign.state, 'pending');
+    assert.equal(firstSign.signoffs.length, 1);
+    const secondSign = await nodeA.approveReleaseGate(pending.id, { decidedBy: 'ops' });
+    assert.equal(secondSign.state, 'applied');
+    assert.equal(secondSign.signoffs.length, 2);
+    assert.equal(harnessA.loads.at(-1)?.version, '2.0.0');
+    assert.equal(nodeB.releases()!.gate!.approvals.at(-1)!.state, 'applied');
+    // Replaying the same actor on the other node is refused against the
+    // shared record.
+    await assert.rejects(
+      () => nodeB.approveReleaseGate(pending.id, { decidedBy: 'sre' }),
+      (error: unknown) =>
+        error instanceof NovaError && error.code === 'E_EXTENSION_APPROVAL_STATE',
+    );
+
+    // A declaration accepted on node B updates node A's status and diff.
+    clock = 3_000;
+    writeManifest(manifest, { ai: { version: '3.0.0', entry: 'ai/3.0.0/index.js' } });
+    await nodeB.refreshReleases();
+    const observedA = nodeA.releases()!;
+    assert.equal(observedA.history[0]!.acceptedAt, 3_000);
+    assert.deepEqual(observedA.diff?.updated.map((entry) => entry.toVersion), ['3.0.0']);
+    const third = observedA.gate!.approvals.at(-1)!;
+    assert.equal(third.state, 'pending');
+    const rejected = nodeA.rejectReleaseGate(third.id, { decidedBy: 'ops', reason: 'hold' });
+    assert.equal(rejected.state, 'rejected');
+    assert.equal(nodeB.releases()!.gate!.approvals.at(-1)!.state, 'rejected');
+
+    // Legacy checkpoints without a text digest are reconciled only on a fresh
+    // observation; rewriting the manifest afterwards records a new declaration.
+    writeFileSync(
+      historyFile,
+      JSON.stringify({
+        schema: EXTENSION_RELEASE_HISTORY_SCHEMA,
+        manifest,
+        declarations: [
+          {
+            acceptedAt: 4_000,
+            slots: [{ slotId: 'ai', version: '4.0.0', entry: join(dir, 'ai/4.0.0/index.js') }],
+          },
+        ],
+      }),
+      'utf8',
+    );
+    const legacyHarness = createPorts({ timeoutMs: 0 });
+    legacyHarness.configured.set('ai', '1.0.0');
+    const legacy = new ExtensionUpgradeSurface(legacyHarness.ports, {
+      releaseManifest: manifest,
+      releaseGate: { actions: ['updated'], quorum: 2 },
+      releaseGateFile: join(dir, 'legacy-gate.json'),
+      releaseHistoryFile: historyFile,
+      now: () => 4_500,
+    });
+    try {
+      writeManifest(manifest, { ai: { version: '4.0.0', entry: 'ai/4.0.0/index.js' } });
+      await legacy.refreshReleases();
+      const reconciled = legacy.releases()!;
+      assert.equal(reconciled.diff?.acceptedAt, 4_000);
+      assert.equal(reconciled.diff?.changed, true);
+      assert.deepEqual(
+        reconciled.diff?.added.map((entry) => entry.version),
+        ['4.0.0'],
+      );
+      assert.equal(reconciled.history.length, 1);
+      writeFileSync(
+        manifest,
+        JSON.stringify(
+          { slots: { ai: { version: '4.0.0', entry: 'ai/4.0.0/index.js' } } },
+          null,
+          2,
+        ),
+      );
+      await legacy.refreshReleases();
+      const rewritten = legacy.releases()!;
+      assert.ok(rewritten.history.length >= 2);
+      assert.equal(rewritten.diff?.changed, false);
+      assert.equal(rewritten.diff?.unchanged, 1);
+    } finally {
+      legacy.close();
+    }
+  } finally {
+    nodeA.close();
+    nodeB.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('release gate completion tolerates a shared record pruned during apply', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-pruned-'));
+  const manifest = join(dir, 'releases.json');
+  const gateFile = join(dir, EXTENSION_RELEASE_GATE_FILE);
+  const ports: ExtensionUpgradePorts = {
+    ...harness.ports,
+    load: async (slotId, version, loadOptions) => {
+      await harness.ports.load(slotId, version, loadOptions);
+      if (version === '2.0.0') {
+        writeFileSync(
+          gateFile,
+          JSON.stringify({ schema: EXTENSION_RELEASE_GATE_SCHEMA, manifest, records: [] }),
+          { mode: 0o600 },
+        );
+      }
+    },
+  };
+  const surface = new ExtensionUpgradeSurface(ports, {
+    releaseManifest: manifest,
+    releaseGate: { actions: ['updated'], quorum: 1 },
+    releaseGateFile: gateFile,
+    now: () => 1_000,
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await surface.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await surface.refreshReleases();
+    const pending = surface.releases()!.gate!.approvals[0]!;
+    assert.equal(pending.state, 'pending');
+    const approved = await surface.approveReleaseGate(pending.id, { decidedBy: 'ops' });
+    // Another node pruned the record while the upgrade ran: completion keeps
+    // the approved view instead of failing on the missing row.
+    assert.equal(approved.state, 'approved');
+    assert.equal(harness.loads.at(-1)?.version, '2.0.0');
+    assert.deepEqual(surface.releases()!.gate!.approvals, []);
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('release option parser round-trips rule-scoped freeze windows', () => {
+  const parsed = parseExtensionReleaseOptions({
+    manifest: '/m.json',
+    gate: {
+      rules: [
+        {
+          actions: ['updated'],
+          slots: ['ai'],
+          freezeWindows: [
+            { days: [1, 3], startMinute: 30, endMinute: 90, slots: ['ai'], timezone: 'Europe/Berlin' },
+            { startAt: 10, endAt: 20, slots: ['ai'] },
+            { startAt: 5, endAt: 7 },
+          ],
+        },
+      ],
+    },
+  });
+  assert.deepEqual(parsed?.gate?.rules, [
+    {
+      actions: ['updated'],
+      slots: ['ai'],
+      freezeWindows: [
+        { days: [1, 3], startMinute: 30, endMinute: 90, slots: ['ai'], timezone: 'Europe/Berlin' },
+        { startAt: 10, endAt: 20, slots: ['ai'] },
+        { startAt: 5, endAt: 7 },
+      ],
+      quorum: 1,
+    },
+  ]);
+});
+
+test('release sweeps skip records pruned by another node during the callback', async () => {
+  for (const kind of ['reminder', 'escalation', 'webhook'] as const) {
+    const harness = createPorts({ timeoutMs: 0 });
+    harness.configured.set('ai', '1.0.0');
+    const dir = mkdtempSync(join(tmpdir(), `novadb-extrel-prune-${kind}-`));
+    const manifest = join(dir, 'releases.json');
+    const gateFile = join(dir, EXTENSION_RELEASE_GATE_FILE);
+    let clock = 1_000;
+    const prune = (): void => {
+      writeFileSync(
+        gateFile,
+        JSON.stringify({ schema: EXTENSION_RELEASE_GATE_SCHEMA, manifest, records: [] }),
+        { mode: 0o600 },
+      );
+    };
+    const surface = new ExtensionUpgradeSurface(harness.ports, {
+      releaseManifest: manifest,
+      releaseGate: {
+        actions: ['updated'],
+        ttlMs: 30_000,
+        remindBeforeMs: 10_000,
+        escalations: [{ beforeMs: 15_000 }],
+      },
+      releaseGateFile: gateFile,
+      ...(kind === 'reminder' ? { releaseGateReminder: prune } : {}),
+      ...(kind === 'escalation' ? { releaseGateEscalation: prune } : {}),
+      ...(kind === 'webhook' ? { releaseGateWebhook: prune } : {}),
+      now: () => clock,
+    });
+    try {
+      writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+      await surface.refreshReleases();
+      writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+      await surface.refreshReleases();
+      assert.equal(surface.releases()!.gate!.approvals[0]!.state, 'pending');
+      clock = 25_000;
+      const delivered =
+        kind === 'reminder'
+          ? await surface.remindReleaseGate()
+          : kind === 'escalation'
+            ? await surface.escalateReleaseGate()
+            : await surface.dispatchReleaseGateWebhooks();
+      assert.equal(delivered, 0);
+      assert.deepEqual(surface.releases()!.gate!.approvals, []);
+    } finally {
+      surface.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('in-memory release declaration history keeps only the newest entries', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-memorybound-'));
+  const manifest = join(dir, 'releases.json');
+  const surface = new ExtensionUpgradeSurface(harness.ports, { releaseManifest: manifest });
+  try {
+    for (let index = 0; index <= MAX_EXTENSION_RELEASE_HISTORY; index += 1) {
+      writeManifest(manifest, {
+        ai: { version: `1.0.${index}`, entry: `ai/1.0.${index}/index.js` },
+      });
+      await surface.refreshReleases();
+    }
+    const history = surface.releases()!.history;
+    assert.equal(history.length, MAX_EXTENSION_RELEASE_HISTORY);
+    assert.equal(history[0]!.slots[0]!.version, `1.0.${MAX_EXTENSION_RELEASE_HISTORY}`);
+    assert.equal(history.at(-1)!.slots[0]!.version, '1.0.1');
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ConfigError, NovaError } from '../src/errors.ts';
@@ -2173,4 +2173,93 @@ test('release gate rule conditions evaluate change facts for gating, ttl and fre
       error instanceof ConfigError &&
       error.path === 'extensionReleases.gate.rules[0].condition',
   );
+});
+
+test('release gate store update serializes shared ledger writes and validates lock budgets', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-relgate-update-'));
+  try {
+    const file = join(dir, 'gate.json');
+    for (const options of [
+      { file, lockTimeoutMs: 0 },
+      { file, lockTimeoutMs: 60_001 },
+      { file, lockTimeoutMs: 1.5 },
+      { file, lockStaleMs: 0 },
+      { file, lockStaleMs: 600_001 },
+      { file, lockStaleMs: '10' },
+    ]) {
+      assert.throws(
+        () => new ExtensionReleaseGateStore(options as unknown as { file: string }),
+        (error: unknown) => error instanceof ConfigError,
+      );
+    }
+    const store = new ExtensionReleaseGateStore({ file, lockTimeoutMs: 20, lockStaleMs: 1_000 });
+    assert.equal(
+      store.update('/srv/releases.json', () => ({ records: null, result: 'skipped' })),
+      'skipped',
+    );
+    assert.equal(
+      store.update('/srv/releases.json', (records) => ({
+        records: records.length === 0 ? [record({ id: 'opened' })] : records,
+        result: records.length,
+      })),
+      0,
+    );
+    const outcome = store.update('/srv/releases.json', (records) => ({
+      records: [...records, record({ id: 'second' })],
+      result: records.map((entry) => entry.id),
+    }));
+    assert.deepEqual(outcome, ['opened']);
+    assert.deepEqual(
+      store.read('/srv/releases.json').map((entry) => entry.id),
+      ['opened', 'second'],
+    );
+    assert.equal(existsSync(`${file}.lock`), false);
+
+    // A fresh lock blocks the update until the timeout expires.
+    writeFileSync(`${file}.lock`, '123\n', { mode: 0o600 });
+    const started = Date.now();
+    assert.throws(
+      () =>
+        store.update('/srv/releases.json', (records) => ({ records, result: null })),
+      (error: unknown) =>
+        error instanceof NovaError && error.code === 'E_EXTENSION_RELEASE_STORE_FAILED',
+    );
+    assert.ok(Date.now() - started >= 15);
+    // A stale lock is reclaimed instead of blocking forever.
+    utimesSync(`${file}.lock`, new Date(Date.now() - 5_000), new Date(Date.now() - 5_000));
+    assert.equal(
+      store.update('/srv/releases.json', (records) => ({
+        records: [...records, record({ id: 'reclaimed' })],
+        result: records.length,
+      })),
+      2,
+    );
+    assert.equal(existsSync(`${file}.lock`), false);
+    assert.deepEqual(
+      store.read('/srv/releases.json').map((entry) => entry.id),
+      ['opened', 'second', 'reclaimed'],
+    );
+
+    // A checkpoint whose atomic replacement fails rolls the transaction back
+    // with the retryable code and leaves no temporary file behind.
+    const directoryTarget = join(dir, 'target-dir');
+    mkdirSync(directoryTarget);
+    const unwritable = new ExtensionReleaseGateStore({ file: directoryTarget });
+    assert.throws(
+      () =>
+        unwritable.update('/srv/releases.json', (records) => ({
+          records: [...records, record()],
+          result: null,
+        })),
+      (error: unknown) =>
+        error instanceof NovaError && error.code === 'E_EXTENSION_RELEASE_STORE_FAILED',
+    );
+    assert.equal(existsSync(`${directoryTarget}.lock`), false);
+    assert.deepEqual(
+      readdirSync(dir).filter((name) => name.includes('.tmp')),
+      [],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

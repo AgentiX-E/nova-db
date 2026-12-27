@@ -44,6 +44,14 @@ import { dirname } from 'node:path';
 import { ConfigError, NovaError } from '../errors.ts';
 import { isPlainObject } from '../envelope.ts';
 import {
+  DEFAULT_EXTENSION_LEDGER_LOCK_STALE_MS,
+  DEFAULT_EXTENSION_LEDGER_LOCK_TIMEOUT_MS,
+  MAX_EXTENSION_LEDGER_LOCK_STALE_MS,
+  MAX_EXTENSION_LEDGER_LOCK_TIMEOUT_MS,
+  parseExtensionLedgerLockBudget,
+  withExtensionLedgerLock,
+} from './extension-ledger-lock.ts';
+import {
   evaluateReleaseGateCondition,
   parseReleaseGateCondition,
   type ReleaseGateCondition,
@@ -55,6 +63,21 @@ export const EXTENSION_RELEASE_GATE_FILE = 'extension-release-gate.json';
 
 /** Checkpoint schema version written to disk. */
 export const EXTENSION_RELEASE_GATE_SCHEMA = 1;
+
+/** Default longest wait for a held cross-node release gate ledger lock. */
+export const DEFAULT_EXTENSION_RELEASE_GATE_LOCK_TIMEOUT_MS =
+  DEFAULT_EXTENSION_LEDGER_LOCK_TIMEOUT_MS;
+
+/** Largest lock wait a release gate store may configure. */
+export const MAX_EXTENSION_RELEASE_GATE_LOCK_TIMEOUT_MS =
+  MAX_EXTENSION_LEDGER_LOCK_TIMEOUT_MS;
+
+/** Default age after which a leftover cross-node release gate lock is reclaimed. */
+export const DEFAULT_EXTENSION_RELEASE_GATE_LOCK_STALE_MS =
+  DEFAULT_EXTENSION_LEDGER_LOCK_STALE_MS;
+
+/** Oldest lock age a release gate store may configure before reclaiming it. */
+export const MAX_EXTENSION_RELEASE_GATE_LOCK_STALE_MS = MAX_EXTENSION_LEDGER_LOCK_STALE_MS;
 
 /** Newest approval records kept in memory and on disk. */
 export const MAX_EXTENSION_RELEASE_GATE_RECORDS = 200;
@@ -403,7 +426,21 @@ export interface ExtensionReleaseGateDocument {
 export interface ExtensionReleaseGateStoreOptions {
   /** Path of the JSON checkpoint file. */
   readonly file: string;
+  /** Longest wait for the cross-node ledger lock, in ms (default 2000). */
+  readonly lockTimeoutMs?: number;
+  /** Age after which a leftover ledger lock is reclaimed, in ms (default 10000). */
+  readonly lockStaleMs?: number;
 }
+
+/** Outcome of one locked read-modify-write of the release gate ledger. */
+export interface ExtensionReleaseGateStoreUpdate<T> {
+  /** New records, or `null` to leave the checkpoint unchanged. */
+  readonly records: readonly ExtensionReleaseGateRecord[] | null;
+  /** Value returned to the caller. */
+  readonly result: T;
+}
+
+let releaseGateTemporarySequence = 0;
 
 /** Validated optional decision body of an approve or reject call. */
 export interface ExtensionReleaseGateDecisionBody {
@@ -1740,12 +1777,26 @@ export function findExtensionReleaseGateRecord(
  */
 export class ExtensionReleaseGateStore {
   readonly #file: string;
+  readonly #lockTimeoutMs: number;
+  readonly #lockStaleMs: number;
 
   constructor(options: ExtensionReleaseGateStoreOptions) {
     if (!isPlainObject(options) || !isNonEmptyString(options.file)) {
       throw new ConfigError('extensionReleases.gateFile', 'must be a non-empty string');
     }
     this.#file = options.file;
+    this.#lockTimeoutMs = parseExtensionLedgerLockBudget(
+      options.lockTimeoutMs,
+      'extensionReleases.gateLockTimeoutMs',
+      DEFAULT_EXTENSION_RELEASE_GATE_LOCK_TIMEOUT_MS,
+      MAX_EXTENSION_RELEASE_GATE_LOCK_TIMEOUT_MS,
+    );
+    this.#lockStaleMs = parseExtensionLedgerLockBudget(
+      options.lockStaleMs,
+      'extensionReleases.gateLockStaleMs',
+      DEFAULT_EXTENSION_RELEASE_GATE_LOCK_STALE_MS,
+      MAX_EXTENSION_RELEASE_GATE_LOCK_STALE_MS,
+    );
   }
 
   /**
@@ -1786,7 +1837,8 @@ export class ExtensionReleaseGateStore {
       records: records.slice(-MAX_EXTENSION_RELEASE_GATE_RECORDS).map(cloneGateRecord),
     };
     const directory = dirname(this.#file);
-    const temporary = `${this.#file}.tmp`;
+    releaseGateTemporarySequence += 1;
+    const temporary = `${this.#file}.${process.pid}.${releaseGateTemporarySequence}.tmp`;
     try {
       mkdirSync(directory, { recursive: true, mode: 0o700 });
       writeFileSync(temporary, `${JSON.stringify(document)}\n`, {
@@ -1803,5 +1855,42 @@ export class ExtensionReleaseGateStore {
       }
       return false;
     }
+  }
+
+  /**
+   * Run one read-modify-write cycle against the shared checkpoint under a
+   * cross-process lock. The callback sees the latest records any node wrote;
+   * returning `null` records skips the write, otherwise the checkpoint is
+   * atomically replaced before the result is returned. A lock that cannot be
+   * acquired or a checkpoint that cannot be written fails with the retryable
+   * `E_EXTENSION_RELEASE_STORE_FAILED` code instead of silently dropping the
+   * mutation.
+   */
+  update<T>(
+    manifest: string,
+    mutate: (
+      records: readonly ExtensionReleaseGateRecord[],
+    ) => ExtensionReleaseGateStoreUpdate<T>,
+  ): T {
+    return withExtensionLedgerLock(
+      {
+        file: this.#file,
+        lockTimeoutMs: this.#lockTimeoutMs,
+        lockStaleMs: this.#lockStaleMs,
+        errorCode: 'E_EXTENSION_RELEASE_STORE_FAILED',
+        label: 'extension release gate ledger',
+      },
+      () => {
+        const outcome = mutate(this.read(manifest));
+        if (outcome.records !== null && !this.write(manifest, outcome.records)) {
+          throw new NovaError(
+            'E_EXTENSION_RELEASE_STORE_FAILED',
+            `extension release gate ledger ${this.#file} could not be written`,
+            { file: this.#file, manifest },
+          );
+        }
+        return outcome.result;
+      },
+    );
   }
 }

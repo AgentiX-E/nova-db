@@ -461,8 +461,6 @@ interface ExtensionReleaseJournal {
   readonly manifest: string;
   /** Durable checkpoint, or `null` when history stays in memory only. */
   readonly store: ExtensionReleaseHistoryStore | null;
-  /** Whether the persisted baseline still has to be reconciled with the first read. */
-  restored: boolean;
 }
 
 /** Approval gate runtime retained for one watched release manifest. */
@@ -512,11 +510,64 @@ function sameDeclarations(
 /**
  * Track the declaration of every manifest text the watcher reads. Invalid
  * text is ignored here because the watcher reports the same rejection and
- * keeps the previously accepted declaration; identical text is a no-op. A
- * declaration restored from the durable checkpoint is reconciled with the
- * first read after a restart, so re-reading the persisted manifest neither
- * appends a duplicate history entry nor moves the accepted timestamp.
+ * keeps the previously accepted declaration; identical text is a no-op. With
+ * a durable checkpoint every observation runs as a locked read-modify-write of
+ * the shared ledger, so a text another node already accepted (matched by its
+ * SHA-256 digest) or a legacy entry reconciled on the first read after a
+ * restart is neither appended twice nor moves its accepted timestamp.
  */
+function releaseGateExpiredError(record: ExtensionReleaseGateRecord): NovaError {
+  return new NovaError(
+    'E_EXTENSION_RELEASE_APPROVAL_EXPIRED',
+    `extension release approval ${record.id} expired at ${record.expiresAt!}`,
+    { approvalId: record.id, expiresAt: record.expiresAt! },
+  );
+}
+
+function historyEntryView(entry: ExtensionReleaseHistoryEntry): ExtensionReleaseHistoryEntry {
+  return {
+    acceptedAt: entry.acceptedAt,
+    slots: entry.slots.map((slot) => ({
+      slotId: slot.slotId,
+      version: slot.version,
+      entry: slot.entry,
+    })),
+  };
+}
+
+/**
+ * Refresh the in-memory declaration journal from the shared history ledger so
+ * a node sees declarations accepted by any other node. Only the shared
+ * checkpoint carries accepted timestamps; a node with an in-memory journal
+ * keeps its local state untouched.
+ */
+function syncReleaseJournal(release: {
+  readonly manifest: string;
+  readonly journal: ExtensionReleaseJournal;
+}): void {
+  const journal = release.journal;
+  if (journal.store === null) return;
+  const stored = journal.store.read(journal.manifest);
+  if (stored.length === 0) return;
+  const newest = stored[stored.length - 1]!;
+  const newestDeclarations = declarationMap(newest.slots);
+  if (
+    journal.current === null ||
+    journal.current.acceptedAt !== newest.acceptedAt ||
+    !sameDeclarations(journal.current.declarations, newestDeclarations)
+  ) {
+    const previousEntry = stored.length >= 2 ? stored[stored.length - 2] : undefined;
+    journal.current = {
+      text: null,
+      declarations: newestDeclarations,
+      acceptedAt: newest.acceptedAt,
+    };
+    journal.previous = previousEntry === undefined ? null : declarationMap(previousEntry.slots);
+  }
+  journal.history.length = 0;
+  journal.history.push(...[...stored].reverse().map(historyEntryView));
+}
+
 function observeReleaseDeclaration(
   journal: ExtensionReleaseJournal,
   text: string,
@@ -533,12 +584,52 @@ function observeReleaseDeclaration(
   for (const [slotId, release] of Object.entries(parsed.slots)) {
     declarations.set(slotId, { slotId, version: release.version, entry: release.entry });
   }
-  if (journal.restored) {
-    journal.restored = false;
-    if (journal.current !== null && sameDeclarations(journal.current.declarations, declarations)) {
-      journal.current = { text, declarations, acceptedAt: journal.current.acceptedAt };
-      return;
+  if (journal.store !== null) {
+    const textDigest = createHash('sha256').update(text).digest('hex');
+    const freshObservation = journal.current === null || journal.current.text === null;
+    const outcome = journal.store.update<{
+      readonly acceptedAt: number;
+      readonly previous: ReadonlyMap<string, ExtensionReleaseDeclaration> | null;
+      readonly entries: readonly ExtensionReleaseHistoryEntry[] | null;
+    }>(journal.manifest, (entries) => {
+      const latest = entries[entries.length - 1];
+      const latestDeclarations = latest === undefined ? null : declarationMap(latest.slots);
+      const sameText = latest !== undefined && latest.textDigest === textDigest;
+      const legacySame =
+        latest !== undefined &&
+        latest.textDigest === undefined &&
+        freshObservation &&
+        latestDeclarations !== null &&
+        sameDeclarations(latestDeclarations, declarations);
+      if (sameText || legacySame) {
+        const previousEntry = entries.length >= 2 ? entries[entries.length - 2] : undefined;
+        return {
+          declarations: null,
+          result: {
+            acceptedAt: latest.acceptedAt,
+            previous:
+              previousEntry === undefined ? null : declarationMap(previousEntry.slots),
+            entries: null,
+          },
+        };
+      }
+      const acceptedAt = now();
+      const next = [
+        ...entries,
+        { acceptedAt, slots: declarationSlots(declarations), textDigest },
+      ].slice(-MAX_EXTENSION_RELEASE_HISTORY);
+      return {
+        declarations: next,
+        result: { acceptedAt, previous: latestDeclarations, entries: next },
+      };
+    });
+    journal.previous = outcome.previous;
+    journal.current = { text, declarations, acceptedAt: outcome.acceptedAt };
+    if (outcome.entries !== null) {
+      journal.history.length = 0;
+      journal.history.push(...[...outcome.entries].reverse().map(historyEntryView));
     }
+    return;
   }
   journal.previous = journal.current === null ? null : journal.current.declarations;
   const acceptedAt = now();
@@ -546,9 +637,6 @@ function observeReleaseDeclaration(
   journal.history.unshift({ acceptedAt, slots: declarationSlots(declarations) });
   if (journal.history.length > MAX_EXTENSION_RELEASE_HISTORY) {
     journal.history.length = MAX_EXTENSION_RELEASE_HISTORY;
-  }
-  if (journal.store !== null) {
-    journal.store.write(journal.manifest, [...journal.history].reverse());
   }
 }
 
@@ -1243,7 +1331,6 @@ export class ExtensionUpgradeSurface {
       history: [],
       manifest: manifest ?? '',
       store: historyStore,
-      restored: false,
     };
     if (manifest !== null && historyStore !== null) {
       const stored = historyStore.read(manifest);
@@ -1267,7 +1354,6 @@ export class ExtensionUpgradeSurface {
             })),
           })),
         );
-        journal.restored = true;
       }
     }
     const gateStore =
@@ -1374,57 +1460,102 @@ export class ExtensionUpgradeSurface {
     const gate = this.#releaseGate;
     if (gate === null) return null;
     const release = this.#release!;
-    const current = release.journal.current!;
-    const diff = diffReleaseDeclarations(
-      release.manifest,
-      release.journal.previous,
-      current.declarations,
-      current.acceptedAt,
-    );
-    const decision = decideExtensionReleaseGate(gate.policy, gate.records, {
-      slotId,
-      version,
-      entry,
-      change: releaseChangeOf(diff, slotId),
-      now: this.#now(),
-      id: randomUUID(),
+    syncReleaseJournal(release);
+    const outcome = this.#gateTransaction<
+      | { readonly kind: 'skip' }
+      | { readonly kind: 'allow'; readonly recordId: string }
+      | { readonly kind: 'error'; readonly error: NovaError }
+    >(gate, (records) => {
+      const current = release.journal.current!;
+      const diff = diffReleaseDeclarations(
+        release.manifest,
+        release.journal.previous,
+        current.declarations,
+        current.acceptedAt,
+      );
+      const decision = decideExtensionReleaseGate(gate.policy, records, {
+        slotId,
+        version,
+        entry,
+        change: releaseChangeOf(diff, slotId),
+        now: this.#now(),
+        id: randomUUID(),
+      });
+      if (decision.kind === 'skip') return { records: null, result: { kind: 'skip' } };
+      if (decision.kind === 'allow') {
+        return { records: null, result: { kind: 'allow', recordId: decision.record.id } };
+      }
+      if (decision.kind === 'expired') {
+        const expired: ExtensionReleaseGateRecord = { ...decision.record, state: 'expired' };
+        return {
+          records: replaceExtensionReleaseGateRecord(records, expired),
+          result: {
+            kind: 'error',
+            error: new NovaError(
+              'E_EXTENSION_RELEASE_APPROVAL_EXPIRED',
+              `extension release approval ${decision.record.id} expired at ${decision.record.expiresAt!}`,
+              { approvalId: decision.record.id, expiresAt: decision.record.expiresAt! },
+            ),
+          },
+        };
+      }
+      if (
+        decision.kind === 'required' &&
+        findExtensionReleaseGateRecord(records, decision.record.id) === undefined
+      ) {
+        return {
+          records: appendExtensionReleaseGateRecord(records, decision.record),
+          result: {
+            kind: 'error',
+            error: new NovaError(
+              'E_EXTENSION_RELEASE_APPROVAL_REQUIRED',
+              `release change for slot ${slotId} version ${version} requires approval`,
+              { slotId, version, approvalId: decision.record.id },
+            ),
+          },
+        };
+      }
+      if (decision.kind === 'required') {
+        return {
+          records: null,
+          result: {
+            kind: 'error',
+            error: new NovaError(
+              'E_EXTENSION_RELEASE_APPROVAL_REQUIRED',
+              `release change for slot ${slotId} version ${version} awaits approval`,
+              { slotId, version, approvalId: decision.record.id },
+            ),
+          },
+        };
+      }
+      if (decision.kind === 'frozen') {
+        return {
+          records: null,
+          result: {
+            kind: 'error',
+            error: new NovaError(
+              'E_EXTENSION_RELEASE_FROZEN',
+              `release change for slot ${slotId} version ${version} is frozen until ${new Date(decision.until).toISOString()}`,
+              { slotId, version, frozenUntil: decision.until },
+            ),
+          },
+        };
+      }
+      return {
+        records: null,
+        result: {
+          kind: 'error',
+          error: new NovaError(
+            'E_EXTENSION_RELEASE_APPROVAL_REJECTED',
+            `release change for slot ${slotId} version ${version} was rejected`,
+            { slotId, version, approvalId: decision.record.id },
+          ),
+        },
+      };
     });
-    if (decision.kind === 'skip') return null;
-    if (decision.kind === 'allow') return decision.record.id;
-    if (decision.kind === 'expired') {
-      this.#expireReleaseGate(gate, decision.record, decision.record.expiresAt!);
-    }
-    if (
-      decision.kind === 'required' &&
-      findExtensionReleaseGateRecord(gate.records, decision.record.id) === undefined
-    ) {
-      gate.records = appendExtensionReleaseGateRecord(gate.records, decision.record);
-      this.#persistReleaseGate();
-      throw new NovaError(
-        'E_EXTENSION_RELEASE_APPROVAL_REQUIRED',
-        `release change for slot ${slotId} version ${version} requires approval`,
-        { slotId, version, approvalId: decision.record.id },
-      );
-    }
-    if (decision.kind === 'required') {
-      throw new NovaError(
-        'E_EXTENSION_RELEASE_APPROVAL_REQUIRED',
-        `release change for slot ${slotId} version ${version} awaits approval`,
-        { slotId, version, approvalId: decision.record.id },
-      );
-    }
-    if (decision.kind === 'frozen') {
-      throw new NovaError(
-        'E_EXTENSION_RELEASE_FROZEN',
-        `release change for slot ${slotId} version ${version} is frozen until ${new Date(decision.until).toISOString()}`,
-        { slotId, version, frozenUntil: decision.until },
-      );
-    }
-    throw new NovaError(
-      'E_EXTENSION_RELEASE_APPROVAL_REJECTED',
-      `release change for slot ${slotId} version ${version} was rejected`,
-      { slotId, version, approvalId: decision.record.id },
-    );
+    if (outcome.kind === 'skip') return null;
+    if (outcome.kind === 'allow') return outcome.recordId;
+    throw outcome.error;
   }
 
   /** Mark the gate record that allowed one upgrade as applied or failed. */
@@ -1435,43 +1566,53 @@ export class ExtensionUpgradeSurface {
   ): void {
     const gate = this.#releaseGate;
     if (gate === null || recordId === null) return;
-    const record = findExtensionReleaseGateRecord(gate.records, recordId)!;
-    const { error: _previousError, ...base } = record;
-    const next: ExtensionReleaseGateRecord = {
-      ...base,
-      state,
-      ...(state === 'failed' && error !== undefined ? { error } : {}),
-    };
-    gate.records = replaceExtensionReleaseGateRecord(gate.records, next);
-    this.#persistReleaseGate();
+    this.#gateTransaction<void>(gate, (records) => {
+      const record = findExtensionReleaseGateRecord(records, recordId);
+      if (record === undefined) return { records: null, result: undefined };
+      const { error: _previousError, ...base } = record;
+      const next: ExtensionReleaseGateRecord = {
+        ...base,
+        state,
+        ...(state === 'failed' && error !== undefined ? { error } : {}),
+      };
+      return {
+        records: replaceExtensionReleaseGateRecord(records, next),
+        result: undefined,
+      };
+    });
+  }
+
+  /** Reload gate records from the shared checkpoint when one is configured. */
+  #syncReleaseGate(gate: ExtensionReleaseGateRuntime): void {
+    if (gate.store === null) return;
+    gate.records = [...gate.store.read(gate.manifest)];
   }
 
   /**
-   * Transition one pending approval into its terminal `expired` state, persist
-   * the checkpoint and refuse the decision with `E_EXTENSION_RELEASE_APPROVAL_EXPIRED`.
-   * Expired records keep their partial sign-offs for audit and are superseded by
-   * a fresh pending record on the next manifest refresh.
+   * Run one gate mutation against a fresh view of the shared checkpoint. With
+   * a checkpoint configured the callback runs under the cross-process ledger
+   * lock and its replacement records are written atomically; without one the
+   * mutation stays in memory. A callback that returns `null` records skips the
+   * write while keeping the freshly loaded view in memory.
    */
-  #expireReleaseGate(
+  #gateTransaction<T>(
     gate: ExtensionReleaseGateRuntime,
-    record: ExtensionReleaseGateRecord,
-    expiresAt: number,
-  ): never {
-    const expired: ExtensionReleaseGateRecord = { ...record, state: 'expired' };
-    gate.records = replaceExtensionReleaseGateRecord(gate.records, expired);
-    this.#persistReleaseGate();
-    throw new NovaError(
-      'E_EXTENSION_RELEASE_APPROVAL_EXPIRED',
-      `extension release approval ${record.id} expired at ${expiresAt}`,
-      { approvalId: record.id, expiresAt },
-    );
-  }
-
-  /** Write the approval checkpoint when one is configured; failures stay non-fatal. */
-  #persistReleaseGate(): void {
-    const gate = this.#releaseGate;
-    if (gate === null || gate.store === null) return;
-    gate.store.write(gate.manifest, gate.records);
+    mutate: (records: readonly ExtensionReleaseGateRecord[]) => {
+      readonly records: readonly ExtensionReleaseGateRecord[] | null;
+      readonly result: T;
+    },
+  ): T {
+    if (gate.store === null) {
+      const outcome = mutate(gate.records);
+      if (outcome.records !== null) gate.records = [...outcome.records];
+      return outcome.result;
+    }
+    return gate.store.update(gate.manifest, (current) => {
+      gate.records = [...current];
+      const outcome = mutate(current);
+      if (outcome.records !== null) gate.records = [...outcome.records];
+      return outcome;
+    });
   }
 
   #requireReleaseGate(): ExtensionReleaseGateRuntime {
@@ -1480,26 +1621,6 @@ export class ExtensionUpgradeSurface {
       throw new NovaError('E_NOT_FOUND', 'extension release approval gate is not configured');
     }
     return gate;
-  }
-
-  #pendingReleaseGate(
-    gate: ExtensionReleaseGateRuntime,
-    approvalId: string,
-  ): ExtensionReleaseGateRecord {
-    const record = findExtensionReleaseGateRecord(gate.records, approvalId);
-    if (record === undefined) {
-      throw new NovaError('E_NOT_FOUND', `extension release approval ${approvalId} is not known`, {
-        approvalId,
-      });
-    }
-    if (record.state !== 'pending') {
-      throw new NovaError(
-        'E_EXTENSION_APPROVAL_STATE',
-        `extension release approval ${approvalId} is already ${record.state}`,
-        { approvalId, state: record.state },
-      );
-    }
-    return record;
   }
 
   #record(
@@ -1763,6 +1884,8 @@ export class ExtensionUpgradeSurface {
   releases(): ExtensionReleaseStatus | null {
     const release = this.#release;
     if (release === null) return null;
+    syncReleaseJournal(release);
+    if (this.#releaseGate !== null) this.#syncReleaseGate(this.#releaseGate);
     const { current, previous, history } = release.journal;
     return {
       manifest: release.manifest,
@@ -1867,53 +1990,80 @@ export class ExtensionUpgradeSurface {
   ): Promise<ExtensionReleaseGateRecord> {
     const gate = this.#requireReleaseGate();
     const decision = parseExtensionReleaseGateDecisionBody(body);
-    const record = this.#pendingReleaseGate(gate, approvalId);
     const now = this.#now();
-    if (record.expiresAt !== undefined && now >= record.expiresAt) {
-      this.#expireReleaseGate(gate, record, record.expiresAt);
-    }
     const actor = decision.decidedBy ?? '';
-    if (record.signoffs.some((signoff) => (signoff.decidedBy ?? '') === actor)) {
-      throw new NovaError(
-        'E_EXTENSION_APPROVAL_DUPLICATE',
-        decision.decidedBy === undefined
-          ? `extension release approval ${approvalId} was already signed by the anonymous operator`
-          : `extension release approval ${approvalId} was already signed by ${decision.decidedBy}`,
-        { approvalId, quorum: record.quorum },
-      );
-    }
-    const signoff: ExtensionReleaseGateSignoff = {
-      ...(decision.decidedBy === undefined ? {} : { decidedBy: decision.decidedBy }),
-      decidedAt: now,
-      ...(decision.reason === undefined ? {} : { reason: decision.reason }),
-    };
-    const signoffs = [...record.signoffs, signoff];
-    if (signoffs.length < record.quorum) {
-      const signed: ExtensionReleaseGateRecord = { ...record, signoffs };
-      gate.records = replaceExtensionReleaseGateRecord(gate.records, signed);
-      this.#persistReleaseGate();
-      return cloneReleaseGateRecordView(signed);
-    }
-    const approved: ExtensionReleaseGateRecord = {
-      ...record,
-      signoffs,
-      state: 'approved',
-      decidedAt: now,
-      ...(decision.decidedBy === undefined ? {} : { decidedBy: decision.decidedBy }),
-      ...(decision.reason === undefined ? {} : { reason: decision.reason }),
-    };
-    gate.records = replaceExtensionReleaseGateRecord(gate.records, approved);
-    this.#persistReleaseGate();
+    const outcome = this.#gateTransaction<
+      | { readonly kind: 'error'; readonly error: NovaError }
+      | { readonly kind: 'record'; readonly record: ExtensionReleaseGateRecord }
+      | { readonly kind: 'approved'; readonly record: ExtensionReleaseGateRecord }
+    >(gate, (records) => {
+      const record = findExtensionReleaseGateRecord(records, approvalId);
+      if (record === undefined) {
+        throw new NovaError('E_NOT_FOUND', `extension release approval ${approvalId} is not known`, {
+          approvalId,
+        });
+      }
+      if (record.state !== 'pending') {
+        throw new NovaError(
+          'E_EXTENSION_APPROVAL_STATE',
+          `extension release approval ${approvalId} is already ${record.state}`,
+          { approvalId, state: record.state },
+        );
+      }
+      if (record.expiresAt !== undefined && now >= record.expiresAt) {
+        return {
+          records: replaceExtensionReleaseGateRecord(records, { ...record, state: 'expired' }),
+          result: { kind: 'error', error: releaseGateExpiredError(record) },
+        };
+      }
+      if (record.signoffs.some((signoff) => (signoff.decidedBy ?? '') === actor)) {
+        throw new NovaError(
+          'E_EXTENSION_APPROVAL_DUPLICATE',
+          decision.decidedBy === undefined
+            ? `extension release approval ${approvalId} was already signed by the anonymous operator`
+            : `extension release approval ${approvalId} was already signed by ${decision.decidedBy}`,
+          { approvalId, quorum: record.quorum },
+        );
+      }
+      const signoff: ExtensionReleaseGateSignoff = {
+        ...(decision.decidedBy === undefined ? {} : { decidedBy: decision.decidedBy }),
+        decidedAt: now,
+        ...(decision.reason === undefined ? {} : { reason: decision.reason }),
+      };
+      const signoffs = [...record.signoffs, signoff];
+      if (signoffs.length < record.quorum) {
+        const signed: ExtensionReleaseGateRecord = { ...record, signoffs };
+        return {
+          records: replaceExtensionReleaseGateRecord(records, signed),
+          result: { kind: 'record', record: signed },
+        };
+      }
+      const approved: ExtensionReleaseGateRecord = {
+        ...record,
+        signoffs,
+        state: 'approved',
+        decidedAt: now,
+        ...(decision.decidedBy === undefined ? {} : { decidedBy: decision.decidedBy }),
+        ...(decision.reason === undefined ? {} : { reason: decision.reason }),
+      };
+      return {
+        records: replaceExtensionReleaseGateRecord(records, approved),
+        result: { kind: 'approved', record: approved },
+      };
+    });
+    if (outcome.kind === 'error') throw outcome.error;
+    if (outcome.kind === 'record') return cloneReleaseGateRecordView(outcome.record);
     // A freeze window holds the application back, not the sign-off: the
     // approved record waits and the next refresh outside the window applies it.
-    if (extensionReleaseGateRecordFrozenUntil(gate.policy, approved, now) === null) {
+    if (extensionReleaseGateRecordFrozenUntil(gate.policy, outcome.record, now) === null) {
       await this.#applyRelease(
-        { slotId: approved.slotId, version: approved.toVersion },
-        { entry: approved.toEntry },
+        { slotId: outcome.record.slotId, version: outcome.record.toVersion },
+        { entry: outcome.record.toEntry },
       );
     }
-    const stored = findExtensionReleaseGateRecord(gate.records, approvalId)!;
-    return cloneReleaseGateRecordView(stored);
+    this.#syncReleaseGate(gate);
+    const stored = findExtensionReleaseGateRecord(gate.records, approvalId);
+    return cloneReleaseGateRecordView(stored ?? outcome.record);
   }
 
   /**
@@ -1926,21 +2076,44 @@ export class ExtensionUpgradeSurface {
   rejectReleaseGate(approvalId: string, body: unknown): ExtensionReleaseGateRecord {
     const gate = this.#requireReleaseGate();
     const decision = parseExtensionReleaseGateDecisionBody(body);
-    const record = this.#pendingReleaseGate(gate, approvalId);
     const now = this.#now();
-    if (record.expiresAt !== undefined && now >= record.expiresAt) {
-      this.#expireReleaseGate(gate, record, record.expiresAt);
-    }
-    const rejected: ExtensionReleaseGateRecord = {
-      ...record,
-      state: 'rejected',
-      decidedAt: now,
-      ...(decision.decidedBy === undefined ? {} : { decidedBy: decision.decidedBy }),
-      ...(decision.reason === undefined ? {} : { reason: decision.reason }),
-    };
-    gate.records = replaceExtensionReleaseGateRecord(gate.records, rejected);
-    this.#persistReleaseGate();
-    return cloneReleaseGateRecordView(rejected);
+    const outcome = this.#gateTransaction<
+      | { readonly kind: 'error'; readonly error: NovaError }
+      | { readonly kind: 'record'; readonly record: ExtensionReleaseGateRecord }
+    >(gate, (records) => {
+      const record = findExtensionReleaseGateRecord(records, approvalId);
+      if (record === undefined) {
+        throw new NovaError('E_NOT_FOUND', `extension release approval ${approvalId} is not known`, {
+          approvalId,
+        });
+      }
+      if (record.state !== 'pending') {
+        throw new NovaError(
+          'E_EXTENSION_APPROVAL_STATE',
+          `extension release approval ${approvalId} is already ${record.state}`,
+          { approvalId, state: record.state },
+        );
+      }
+      if (record.expiresAt !== undefined && now >= record.expiresAt) {
+        return {
+          records: replaceExtensionReleaseGateRecord(records, { ...record, state: 'expired' }),
+          result: { kind: 'error', error: releaseGateExpiredError(record) },
+        };
+      }
+      const rejected: ExtensionReleaseGateRecord = {
+        ...record,
+        state: 'rejected',
+        decidedAt: now,
+        ...(decision.decidedBy === undefined ? {} : { decidedBy: decision.decidedBy }),
+        ...(decision.reason === undefined ? {} : { reason: decision.reason }),
+      };
+      return {
+        records: replaceExtensionReleaseGateRecord(records, rejected),
+        result: { kind: 'record', record: rejected },
+      };
+    });
+    if (outcome.kind === 'error') throw outcome.error;
+    return cloneReleaseGateRecordView(outcome.record);
   }
 
   /**
@@ -1989,8 +2162,8 @@ export class ExtensionUpgradeSurface {
     const remindBeforeMs = gate?.policy.remindBeforeMs;
     if (gate === null || reminder === null || remindBeforeMs === undefined) return 0;
     const now = this.#now();
+    this.#syncReleaseGate(gate);
     let delivered = 0;
-    let changed = false;
     for (const record of [...gate.records]) {
       if (record.state !== 'pending' || record.expiresAt === undefined) continue;
       if (record.remindedAt !== undefined || now < record.requestedAt) continue;
@@ -2020,16 +2193,22 @@ export class ExtensionUpgradeSurface {
       } catch {
         continue;
       }
-      const current = findExtensionReleaseGateRecord(gate.records, record.id)!;
-      if (current.state !== 'pending') continue;
-      gate.records = replaceExtensionReleaseGateRecord(gate.records, {
-        ...current,
-        remindedAt: now,
+      const updated = this.#gateTransaction<boolean>(gate, (records) => {
+        const current = findExtensionReleaseGateRecord(records, record.id);
+        if (
+          current === undefined ||
+          current.state !== 'pending' ||
+          current.remindedAt !== undefined
+        ) {
+          return { records: null, result: false };
+        }
+        return {
+          records: replaceExtensionReleaseGateRecord(records, { ...current, remindedAt: now }),
+          result: true,
+        };
       });
-      changed = true;
-      delivered += 1;
+      if (updated) delivered += 1;
     }
-    if (changed) this.#persistReleaseGate();
     return delivered;
   }
 
@@ -2065,8 +2244,8 @@ export class ExtensionUpgradeSurface {
       return 0;
     }
     const now = this.#now();
+    this.#syncReleaseGate(gate);
     let delivered = 0;
-    let changed = false;
     for (const record of [...gate.records]) {
       if (record.state !== 'pending' || record.expiresAt === undefined) continue;
       if (now < record.requestedAt || now >= record.expiresAt) continue;
@@ -2103,17 +2282,26 @@ export class ExtensionUpgradeSurface {
       } catch {
         continue;
       }
-      const current = findExtensionReleaseGateRecord(gate.records, record.id)!;
-      if (current.state !== 'pending') continue;
-      gate.records = replaceExtensionReleaseGateRecord(gate.records, {
-        ...current,
-        escalatedLevel: reached,
-        escalatedAt: now,
+      const updated = this.#gateTransaction<boolean>(gate, (records) => {
+        const current = findExtensionReleaseGateRecord(records, record.id);
+        if (
+          current === undefined ||
+          current.state !== 'pending' ||
+          reached <= (current.escalatedLevel ?? 0)
+        ) {
+          return { records: null, result: false };
+        }
+        return {
+          records: replaceExtensionReleaseGateRecord(records, {
+            ...current,
+            escalatedLevel: reached,
+            escalatedAt: now,
+          }),
+          result: true,
+        };
       });
-      changed = true;
-      delivered += 1;
+      if (updated) delivered += 1;
     }
-    if (changed) this.#persistReleaseGate();
     return delivered;
   }
 
@@ -2144,8 +2332,8 @@ export class ExtensionUpgradeSurface {
     const webhook = this.#releaseGateWebhook;
     if (gate === null || webhook === null) return 0;
     const now = this.#now();
+    this.#syncReleaseGate(gate);
     let delivered = 0;
-    let changed = false;
     for (const record of [...gate.records]) {
       if (record.state !== 'pending' || record.webhookAt !== undefined) continue;
       if (now < record.requestedAt) continue;
@@ -2177,16 +2365,22 @@ export class ExtensionUpgradeSurface {
       } catch {
         continue;
       }
-      const current = findExtensionReleaseGateRecord(gate.records, record.id)!;
-      if (current.state !== 'pending') continue;
-      gate.records = replaceExtensionReleaseGateRecord(gate.records, {
-        ...current,
-        webhookAt: now,
+      const updated = this.#gateTransaction<boolean>(gate, (records) => {
+        const current = findExtensionReleaseGateRecord(records, record.id);
+        if (
+          current === undefined ||
+          current.state !== 'pending' ||
+          current.webhookAt !== undefined
+        ) {
+          return { records: null, result: false };
+        }
+        return {
+          records: replaceExtensionReleaseGateRecord(records, { ...current, webhookAt: now }),
+          result: true,
+        };
       });
-      changed = true;
-      delivered += 1;
+      if (updated) delivered += 1;
     }
-    if (changed) this.#persistReleaseGate();
     return delivered;
   }
 
@@ -2223,6 +2417,7 @@ export class ExtensionUpgradeSurface {
     }
     const callback: ExtensionReleaseGateCallbackBody =
       parseExtensionReleaseGateCallbackBody(body);
+    this.#syncReleaseGate(gate);
     if (findExtensionReleaseGateRecord(gate.records, approvalId) === undefined) {
       throw new NovaError('E_NOT_FOUND', `extension release approval ${approvalId} is not known`, {
         approvalId,
@@ -2252,6 +2447,7 @@ export class ExtensionUpgradeSurface {
     approvalId: string,
     callback: ExtensionReleaseGateCallbackBody,
   ): Promise<ExtensionReleaseGateCallbackResult> {
+    this.#syncReleaseGate(gate);
     const replay = (): ExtensionReleaseGateCallbackResult | null => {
       const current = findExtensionReleaseGateRecord(gate.records, approvalId);
       const receipt = current?.callbackReceipts?.find(
@@ -2284,7 +2480,6 @@ export class ExtensionUpgradeSurface {
     } else {
       this.rejectReleaseGate(approvalId, decidedBody);
     }
-    const current = findExtensionReleaseGateRecord(gate.records, approvalId)!;
     const receipt: ExtensionReleaseGateCallbackReceipt = {
       callbackId: callback.callbackId,
       decision: callback.decision,
@@ -2292,13 +2487,15 @@ export class ExtensionUpgradeSurface {
       ...(callback.decidedBy === undefined ? {} : { decidedBy: callback.decidedBy }),
       ...(callback.reason === undefined ? {} : { reason: callback.reason }),
     };
-    const callbackReceipts = [...(current.callbackReceipts ?? []), receipt];
-    gate.records = replaceExtensionReleaseGateRecord(gate.records, {
-      ...current,
-      callbackReceipts,
+    const stored = this.#gateTransaction<ExtensionReleaseGateRecord>(gate, (records) => {
+      const current = findExtensionReleaseGateRecord(records, approvalId)!;
+      const callbackReceipts = [...(current.callbackReceipts ?? []), receipt];
+      const next: ExtensionReleaseGateRecord = { ...current, callbackReceipts };
+      return {
+        records: replaceExtensionReleaseGateRecord(records, next),
+        result: next,
+      };
     });
-    this.#persistReleaseGate();
-    const stored = findExtensionReleaseGateRecord(gate.records, approvalId)!;
     return { approval: cloneReleaseGateRecordView(stored), receipt: { ...receipt }, replayed: false };
   }
 
@@ -2310,17 +2507,17 @@ export class ExtensionUpgradeSurface {
    */
   #sweepExpiredReleaseGate(gate: ExtensionReleaseGateRuntime): void {
     const now = this.#now();
-    let changed = false;
-    const records = gate.records.map((record) => {
-      if (record.state !== 'pending' || record.expiresAt === undefined || now < record.expiresAt) {
-        return record;
-      }
-      changed = true;
-      return { ...record, state: 'expired' as const };
+    this.#gateTransaction<void>(gate, (records) => {
+      let changed = false;
+      const next = records.map((record) => {
+        if (record.state !== 'pending' || record.expiresAt === undefined || now < record.expiresAt) {
+          return record;
+        }
+        changed = true;
+        return { ...record, state: 'expired' as const };
+      });
+      return changed ? { records: next, result: undefined } : { records: null, result: undefined };
     });
-    if (!changed) return;
-    gate.records = records;
-    this.#persistReleaseGate();
   }
 
   /** Begin sweeping release approval deadlines on the manifest polling interval. */
