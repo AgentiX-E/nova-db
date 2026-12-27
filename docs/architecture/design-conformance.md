@@ -6626,6 +6626,43 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6cs corrections (conditional release approval rules)
+
+- **Policy rules.** `release-gate.ts` exports `MAX_EXTENSION_RELEASE_GATE_RULES` (`16`),
+  `MAX_EXTENSION_RELEASE_GATE_MAJOR` (`1000`), `ExtensionReleaseGateRule` and
+  `ResolvedExtensionReleaseGateRule`. `parseExtensionReleaseGatePolicy` accepts an optional non-empty `rules` array of
+  at most 16 entries. Each rule has the closed keys `actions`, `slots`, `minMajorDelta`, `toMajorAtLeast` and
+  `quorum`, must declare at least one condition, validates `actions` (non-empty, unique closed actions), `slots`
+  (unique slot ids, an explicit empty list means every slot), `minMajorDelta` (integer 1-1000), `toMajorAtLeast`
+  (integer 0-1000) and `quorum` (integer 1-10) at `<field>.rules[i]`, and resolves to frozen lists with defaults
+  (`actions` all three kinds, `slots` empty, `quorum` 1). Parsing a resolved policy is idempotent.
+- **Decision semantics.** `decideExtensionReleaseGate` keeps the base `actions`/`slots`/`quorum` gate, evaluates
+  every rule against the manifest change, the slot id and the declared target version, widens the gate when any rule
+  matches regardless of the base scope, and takes the highest quorum among the base gate and all matching rules.
+  `minMajorDelta` and `toMajorAtLeast` parse only strict semantic `major.minor.patch` versions (optional
+  prerelease/build suffixes); null or non-semantic versions and unsafe numeric majors do not satisfy a version
+  predicate. The effective quorum is captured on the opened pending record.
+- **Surface, summary and observation.** `parseExtensionReleaseOptions` carries a supplied `rules` array into the
+  frozen gate option; `releases().gate.rules` clones the resolved rules; `ExtensionReleaseGateSummary` exposes
+  `rules`; `extension-observation.ts` projects each rule as `{ actions, slots, minMajorDelta, toMajorAtLeast,
+  quorum }` with absent bounds as `null`; the Workbench package adds
+  `WorkbenchExtensionReleaseGateRuleObservation` and a `rules` field on the gate observation; `ui/app.mjs` shows the
+  rule count and a compact rule summary in the Release approvals policy line.
+- **Tests and evidence.** `release-gate.test.ts` (7 tests) adds rule shape validation, boundary/key matrix, normalized
+  defaults, idempotent reparse, severity matching, non-semantic and unsafe-major handling, rule-widened gating and
+  highest-quorum precedence; `extension-releases.test.ts` (23 tests) adds one end-to-end test covering an ungated
+  minor update, a major-jump rule requiring two sign-offs and a target-major-floor rule requiring three, applied
+  through the real HTTP and reload path; observation and Workbench fixtures carry `rules`. Full `npm run verify` exits
+  0 with 1476 tests (1475 pass, one `psql` skip, 0 fail), 165/165 files at or above 95% on every dimension (133 at
+  100 percent; `release-gate.ts`, `extension-upgrades.ts`, `extension-observation.ts` and `observability.ts` all
+  100/100/100/100), `lint: 389 modules clean` and `layout-gate: 11 documented packages checked, 0 known deviations`;
+  `npm run verify:sparql` exits 0 with unchanged readings. Honest remaining: cross-node aggregation of manifest
+  differences and release approvals, full policy expressions (Rego/CEL style), external approval SLA integrations,
+  durable histogram aggregation across nodes, cross-process observation push/forwarding, rolling-upgrade batch
+  recomputation from dependency order and health probes, auto-recovery backoff and cross-node coordination, the
+  distributed consensus ledger, the D-O3 experiment coverage gates, Workbench/AI endpoint ablations and the npm
+  release.
+
 ## D-N6cr corrections (multi-approver release approval quorum)
 
 - **Quorum policy and sign-offs.** `release-gate.ts` exports `MAX_EXTENSION_RELEASE_GATE_QUORUM` (`10`), the

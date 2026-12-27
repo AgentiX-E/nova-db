@@ -39,17 +39,29 @@ const policy: ResolvedExtensionReleaseGatePolicy = {
   actions: ['added', 'removed', 'updated'],
   slots: [],
   quorum: 1,
+  rules: [],
 };
 
 test('release gate policy parsing validates its closed shape', () => {
   const defaults = parseExtensionReleaseGatePolicy({});
-  assert.deepEqual(defaults, { actions: ['added', 'removed', 'updated'], slots: [], quorum: 1 });
+  assert.deepEqual(defaults, {
+    actions: ['added', 'removed', 'updated'],
+    slots: [],
+    quorum: 1,
+    rules: [],
+  });
   assert.equal(Object.isFrozen(defaults), true);
   assert.equal(Object.isFrozen(defaults.actions), true);
   assert.equal(Object.isFrozen(defaults.slots), true);
+  assert.equal(Object.isFrozen(defaults.rules), true);
 
   const narrowed = parseExtensionReleaseGatePolicy({ actions: ['updated'], slots: ['ai', 'monitor'] });
-  assert.deepEqual(narrowed, { actions: ['updated'], slots: ['ai', 'monitor'], quorum: 1 });
+  assert.deepEqual(narrowed, {
+    actions: ['updated'],
+    slots: ['ai', 'monitor'],
+    quorum: 1,
+    rules: [],
+  });
   assert.equal(Object.isFrozen(narrowed.actions), true);
 
   assert.equal(parseExtensionReleaseGatePolicy({ quorum: 1 }).quorum, 1);
@@ -93,6 +105,93 @@ test('release gate policy parsing validates its closed shape', () => {
     (error: unknown) =>
       error instanceof ConfigError && error.path === 'custom.gate.actions',
   );
+});
+
+test('release gate conditional rules validate their closed shape and normalize', () => {
+  const parsed = parseExtensionReleaseGatePolicy({
+    rules: [
+      { minMajorDelta: 1, quorum: 3 },
+      { actions: ['added'], toMajorAtLeast: 2 },
+      { slots: ['ai'], actions: ['updated'], minMajorDelta: 2, toMajorAtLeast: 4, quorum: 2 },
+      { slots: [] },
+    ],
+  });
+  assert.deepEqual(parsed.rules, [
+    {
+      actions: ['added', 'removed', 'updated'],
+      slots: [],
+      minMajorDelta: 1,
+      quorum: 3,
+    },
+    {
+      actions: ['added'],
+      slots: [],
+      toMajorAtLeast: 2,
+      quorum: 1,
+    },
+    {
+      actions: ['updated'],
+      slots: ['ai'],
+      minMajorDelta: 2,
+      toMajorAtLeast: 4,
+      quorum: 2,
+    },
+    {
+      actions: ['added', 'removed', 'updated'],
+      slots: [],
+      quorum: 1,
+    },
+  ]);
+  assert.equal(Object.isFrozen(parsed.rules), true);
+  for (const rule of parsed.rules) {
+    assert.equal(Object.isFrozen(rule), true);
+    assert.equal(Object.isFrozen(rule.actions), true);
+    assert.equal(Object.isFrozen(rule.slots), true);
+  }
+  assert.deepEqual(parseExtensionReleaseGatePolicy({ rules: parsed.rules }).rules, parsed.rules);
+  assert.deepEqual(parseExtensionReleaseGatePolicy({ rules: [{ toMajorAtLeast: 0, quorum: 10 }] }).rules, [
+    { actions: ['added', 'removed', 'updated'], slots: [], toMajorAtLeast: 0, quorum: 10 },
+  ]);
+  assert.deepEqual(parseExtensionReleaseGatePolicy({ rules: [{ slots: [] }] }).rules, [
+    { actions: ['added', 'removed', 'updated'], slots: [], quorum: 1 },
+  ]);
+  for (const rules of [null, 'rule', [], {}]) {
+    assert.throws(
+      () => parseExtensionReleaseGatePolicy({ rules }),
+      (error: unknown) =>
+        error instanceof ConfigError && error.path === 'extensionReleases.gate.rules',
+    );
+  }
+  assert.throws(
+    () => parseExtensionReleaseGatePolicy({ rules: Array.from({ length: 17 }, () => ({ slots: ['ai'] })) }),
+    (error: unknown) =>
+      error instanceof ConfigError && error.path === 'extensionReleases.gate.rules',
+  );
+  for (const [rule, path] of [
+    [5, 'extensionReleases.gate.rules[0]'],
+    [{ quorum: 2 }, 'extensionReleases.gate.rules[0]'],
+    [{ extra: true }, 'extensionReleases.gate.rules[0].extra'],
+    [{ actions: [] }, 'extensionReleases.gate.rules[0].actions'],
+    [{ actions: ['bogus'] }, 'extensionReleases.gate.rules[0].actions'],
+    [{ actions: ['updated', 'updated'] }, 'extensionReleases.gate.rules[0].actions'],
+    [{ slots: 'ai' }, 'extensionReleases.gate.rules[0].slots'],
+    [{ slots: [''] }, 'extensionReleases.gate.rules[0].slots'],
+    [{ slots: ['ai', 'ai'] }, 'extensionReleases.gate.rules[0].slots'],
+    [{ minMajorDelta: 0 }, 'extensionReleases.gate.rules[0].minMajorDelta'],
+    [{ minMajorDelta: 1.5 }, 'extensionReleases.gate.rules[0].minMajorDelta'],
+    [{ minMajorDelta: 1001 }, 'extensionReleases.gate.rules[0].minMajorDelta'],
+    [{ minMajorDelta: '1' }, 'extensionReleases.gate.rules[0].minMajorDelta'],
+    [{ toMajorAtLeast: -1 }, 'extensionReleases.gate.rules[0].toMajorAtLeast'],
+    [{ toMajorAtLeast: 1001 }, 'extensionReleases.gate.rules[0].toMajorAtLeast'],
+    [{ toMajorAtLeast: 1.5 }, 'extensionReleases.gate.rules[0].toMajorAtLeast'],
+    [{ slots: ['ai'], quorum: 0 }, 'extensionReleases.gate.rules[0].quorum'],
+    [{ slots: ['ai'], quorum: 11 }, 'extensionReleases.gate.rules[0].quorum'],
+  ] as const) {
+    assert.throws(
+      () => parseExtensionReleaseGatePolicy({ rules: [rule] }),
+      (error: unknown) => error instanceof ConfigError && error.path === path,
+    );
+  }
 });
 
 test('release gate decision bodies validate their closed shape', () => {
@@ -165,11 +264,15 @@ test('release gate decisions cover policy matching, pending reuse and decisions'
     { kind: 'skip' },
   );
   assert.deepEqual(
-    decideExtensionReleaseGate({ actions: ['added'], slots: [], quorum: 1 }, [], input),
+    decideExtensionReleaseGate({ actions: ['added'], slots: [], quorum: 1, rules: [] }, [], input),
     { kind: 'skip' },
   );
   assert.deepEqual(
-    decideExtensionReleaseGate({ actions: ['updated'], slots: ['monitor'], quorum: 1 }, [], input),
+    decideExtensionReleaseGate(
+      { actions: ['updated'], slots: ['monitor'], quorum: 1, rules: [] },
+      [],
+      input,
+    ),
     { kind: 'skip' },
   );
 
@@ -220,6 +323,161 @@ test('release gate decisions cover policy matching, pending reuse and decisions'
       change: { action: 'added', fromVersion: null, fromEntry: null },
     }),
     { kind: 'allow', record: record({ state: 'approved' }) },
+  );
+});
+
+test('release gate conditional rules raise quorum and widen gating by severity', () => {
+  const base: ResolvedExtensionReleaseGatePolicy = {
+    actions: ['updated'],
+    slots: [],
+    quorum: 1,
+    rules: [],
+  };
+  const input = {
+    slotId: 'ai',
+    version: '2.0.0',
+    entry: '/srv/ai/2.0.0/index.js',
+    change: { action: 'updated' as const, fromVersion: '1.0.0', fromEntry: '/srv/ai/1.0.0/index.js' },
+    now: 500,
+    id: 'rule-id',
+  };
+  const majorRule: ResolvedExtensionReleaseGatePolicy = {
+    ...base,
+    rules: [
+      {
+        actions: ['updated'],
+        slots: [],
+        minMajorDelta: 1,
+        quorum: 3,
+      },
+    ],
+  };
+  assert.deepEqual(decideExtensionReleaseGate(majorRule, [], input), {
+    kind: 'required',
+    record: record({ id: 'rule-id', requestedAt: 500, quorum: 3 }),
+  });
+  assert.deepEqual(
+    decideExtensionReleaseGate(majorRule, [], { ...input, version: '1.1.0', change: { action: 'updated', fromVersion: '1.0.0', fromEntry: '/srv/ai/1.0.0/index.js' } }),
+    {
+      kind: 'required',
+      record: record({ id: 'rule-id', requestedAt: 500, toVersion: '1.1.0', quorum: 1 }),
+    },
+  );
+  assert.deepEqual(
+    decideExtensionReleaseGate(majorRule, [], {
+      ...input,
+      version: '3.0.0',
+      change: { action: 'added', fromVersion: null, fromEntry: null },
+    }),
+    { kind: 'skip' },
+  );
+  assert.deepEqual(
+    decideExtensionReleaseGate(majorRule, [], {
+      ...input,
+      version: '3.0.0',
+      change: { action: 'updated', fromVersion: null, fromEntry: null },
+    }),
+    {
+      kind: 'required',
+      record: record({
+        id: 'rule-id',
+        requestedAt: 500,
+        fromVersion: null,
+        fromEntry: null,
+        toVersion: '3.0.0',
+        quorum: 1,
+      }),
+    },
+  );
+  assert.deepEqual(
+    decideExtensionReleaseGate(majorRule, [], {
+      ...input,
+      change: { action: 'updated', fromVersion: 'nightly', fromEntry: '/srv/ai/nightly/index.js' },
+    }),
+    { kind: 'required', record: record({ id: 'rule-id', requestedAt: 500, fromVersion: 'nightly', fromEntry: '/srv/ai/nightly/index.js', quorum: 1 }) },
+  );
+  assert.deepEqual(
+    decideExtensionReleaseGate(majorRule, [], { ...input, version: '02.0.0' }),
+    { kind: 'required', record: record({ id: 'rule-id', requestedAt: 500, toVersion: '02.0.0', quorum: 1 }) },
+  );
+  assert.deepEqual(
+    decideExtensionReleaseGate(majorRule, [], {
+      ...input,
+      version: '99999999999999999999.0.0',
+      change: { action: 'updated', fromVersion: '1.0.0', fromEntry: '/srv/ai/1.0.0/index.js' },
+    }),
+    {
+      kind: 'required',
+      record: record({
+        id: 'rule-id',
+        requestedAt: 500,
+        toVersion: '99999999999999999999.0.0',
+        quorum: 1,
+      }),
+    },
+  );
+
+  const targetRule: ResolvedExtensionReleaseGatePolicy = {
+    actions: ['updated'],
+    slots: [],
+    quorum: 1,
+    rules: [{ actions: ['updated'], slots: ['ai'], toMajorAtLeast: 2, quorum: 2 }],
+  };
+  assert.equal(
+    (decideExtensionReleaseGate(targetRule, [], input) as { record: ExtensionReleaseGateRecord }).record.quorum,
+    2,
+  );
+  assert.equal(
+    (decideExtensionReleaseGate(targetRule, [], { ...input, version: '1.9.9' }) as { record: ExtensionReleaseGateRecord }).record.quorum,
+    1,
+  );
+  assert.equal(
+    (decideExtensionReleaseGate(targetRule, [], { ...input, version: 'nightly' }) as { record: ExtensionReleaseGateRecord }).record.quorum,
+    1,
+  );
+  assert.deepEqual(decideExtensionReleaseGate(targetRule, [], { ...input, slotId: 'monitor' }), {
+    kind: 'required',
+    record: record({ id: 'rule-id', requestedAt: 500, slotId: 'monitor', quorum: 1 }),
+  });
+
+  const widened: ResolvedExtensionReleaseGatePolicy = {
+    actions: ['added'],
+    slots: [],
+    quorum: 1,
+    rules: [
+      { actions: ['updated'], slots: ['ai'], minMajorDelta: 1, toMajorAtLeast: 2, quorum: 2 },
+      { actions: ['updated'], slots: [], toMajorAtLeast: 2, quorum: 4 },
+      { actions: ['removed'], slots: [], quorum: 5 },
+    ],
+  };
+  assert.deepEqual(decideExtensionReleaseGate(widened, [], input), {
+    kind: 'required',
+    record: record({ id: 'rule-id', requestedAt: 500, quorum: 4 }),
+  });
+  assert.deepEqual(
+    decideExtensionReleaseGate({ ...widened, actions: ['updated'], quorum: 6 }, [], input),
+    {
+      kind: 'required',
+      record: record({ id: 'rule-id', requestedAt: 500, quorum: 6 }),
+    },
+  );
+  assert.deepEqual(
+    decideExtensionReleaseGate(widened, [], {
+      ...input,
+      change: { action: 'removed', fromVersion: '1.0.0', fromEntry: '/srv/ai/1.0.0/index.js' },
+    }),
+    {
+      kind: 'required',
+      record: record({ id: 'rule-id', requestedAt: 500, action: 'removed', quorum: 5 }),
+    },
+  );
+  assert.deepEqual(
+    decideExtensionReleaseGate(widened, [], {
+      ...input,
+      slotId: 'monitor',
+      version: '1.9.0',
+    }),
+    { kind: 'skip' },
   );
 });
 

@@ -573,12 +573,26 @@ export interface WorkbenchExtensionReleaseApprovalObservation {
   readonly error: string | null;
 }
 
+/** One conditional quorum rule of the release approval policy. */
+export interface WorkbenchExtensionReleaseGateRuleObservation {
+  readonly actions: readonly WorkbenchExtensionReleaseApprovalAction[];
+  readonly slots: readonly string[];
+  /** Minimum source-to-target major-version distance, or `null` when unconstrained. */
+  readonly minMajorDelta: number | null;
+  /** Minimum semantic major target version, or `null` when unconstrained. */
+  readonly toMajorAtLeast: number | null;
+  /** Distinct sign-offs the rule requires. */
+  readonly quorum: number;
+}
+
 /** Release approval policy and records, or `null` when no gate is configured. */
 export interface WorkbenchExtensionReleaseGateObservation {
   readonly actions: readonly WorkbenchExtensionReleaseApprovalAction[];
   readonly slots: readonly string[];
   /** Distinct sign-offs the configured policy requires for a gated target. */
   readonly quorum: number;
+  /** Conditional rules that can widen the gate or raise its quorum. */
+  readonly rules: readonly WorkbenchExtensionReleaseGateRuleObservation[];
   readonly approvals: readonly WorkbenchExtensionReleaseApprovalObservation[];
 }
 

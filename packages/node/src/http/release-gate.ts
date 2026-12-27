@@ -7,9 +7,11 @@
  * while the record stays pending, and applies the target only once the policy
  * quorum of distinct operator sign-offs is reached. Each sign-off is recorded
  * on the pending record, so a partially approved target survives restarts and
- * keeps refusing duplicate sign-offs from the same actor. Approvals live in an
- * atomically replaced JSON checkpoint scoped to the manifest path and bounded
- * to the newest records.
+ * keeps refusing duplicate sign-offs from the same actor. Declarative rules
+ * widen the base gate or raise its quorum for matching changes, for example a
+ * major-version jump; the highest quorum among all matching rules wins.
+ * Approvals live in an atomically replaced JSON checkpoint scoped to the
+ * manifest path and bounded to the newest records.
  *
  * Reads are tolerant: a missing, malformed or foreign checkpoint answers an
  * empty approval list and malformed entries are skipped. Writes are best
@@ -32,6 +34,12 @@ export const MAX_EXTENSION_RELEASE_GATE_RECORDS = 200;
 
 /** Largest number of distinct sign-offs one approval policy can require. */
 export const MAX_EXTENSION_RELEASE_GATE_QUORUM = 10;
+
+/** Largest number of conditional quorum rules one approval policy may declare. */
+export const MAX_EXTENSION_RELEASE_GATE_RULES = 16;
+
+/** Largest major version or major-version distance a rule condition may test. */
+export const MAX_EXTENSION_RELEASE_GATE_MAJOR = 1000;
 
 /** Closed set of manifest change kinds an approval policy may gate. */
 export const EXTENSION_RELEASE_GATE_ACTIONS = Object.freeze([
@@ -61,8 +69,40 @@ const MAX_VERSION_LENGTH = 64;
 const MAX_ENTRY_LENGTH = 4096;
 const MAX_ID_LENGTH = 128;
 
-const POLICY_KEYS = new Set(['actions', 'slots', 'quorum']);
+const POLICY_KEYS = new Set(['actions', 'slots', 'quorum', 'rules']);
+const RULE_KEYS = new Set(['actions', 'slots', 'minMajorDelta', 'toMajorAtLeast', 'quorum']);
 const DECISION_BODY_KEYS = new Set(['decidedBy', 'reason']);
+
+/** Strict semantic version; only `major.minor.patch[-prerelease][+build]` parses a major. */
+const RELEASE_GATE_SEMVER_PATTERN =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+/**
+ * Declarative quorum rule. Every declared predicate must hold for the rule to
+ * match a manifest change; a rule with only `quorum` is refused because the
+ * base `quorum` already covers unconditional requirements.
+ */
+export interface ExtensionReleaseGateRule {
+  /** Manifest change kinds the rule applies to; omitted applies to all three. */
+  readonly actions?: readonly ExtensionReleaseGateAction[];
+  /** Slot ids the rule applies to; omitted or empty applies to every slot. */
+  readonly slots?: readonly string[];
+  /** Minimum `toMajor - fromMajor`; requires semantic versions on both sides. */
+  readonly minMajorDelta?: number;
+  /** Minimum semantic major version of the target; non-semantic targets do not match. */
+  readonly toMajorAtLeast?: number;
+  /** Distinct sign-offs the rule requires; defaults to 1. */
+  readonly quorum?: number;
+}
+
+/** Normalized rule with frozen closed lists and captured optional predicates. */
+export interface ResolvedExtensionReleaseGateRule {
+  readonly actions: readonly ExtensionReleaseGateAction[];
+  readonly slots: readonly string[];
+  readonly minMajorDelta?: number;
+  readonly toMajorAtLeast?: number;
+  readonly quorum: number;
+}
 
 /** Configured shape of the release approval gate. */
 export interface ExtensionReleaseGatePolicy {
@@ -72,13 +112,16 @@ export interface ExtensionReleaseGatePolicy {
   readonly slots?: readonly string[];
   /** Distinct sign-offs required before a gated target applies; defaults to 1. */
   readonly quorum?: number;
+  /** Conditional quorum rules; each matching rule can widen the gate or raise the quorum. */
+  readonly rules?: readonly ExtensionReleaseGateRule[];
 }
 
-/** Normalized policy with frozen closed lists and a captured quorum. */
+/** Normalized policy with frozen closed lists, a captured quorum and resolved rules. */
 export interface ResolvedExtensionReleaseGatePolicy {
   readonly actions: readonly ExtensionReleaseGateAction[];
   readonly slots: readonly string[];
   readonly quorum: number;
+  readonly rules: readonly ResolvedExtensionReleaseGateRule[];
 }
 
 /** Manifest change of one slot relative to the previously accepted declaration. */
@@ -166,6 +209,8 @@ export interface ExtensionReleaseGateSummary {
   readonly slots: readonly string[];
   /** Distinct sign-offs the configured policy requires for a gated target. */
   readonly quorum: number;
+  /** Conditional rules that can widen the gate or raise its quorum. */
+  readonly rules: readonly ResolvedExtensionReleaseGateRule[];
   readonly approvals: readonly ExtensionReleaseGateRecord[];
 }
 
@@ -189,10 +234,144 @@ function isGateState(value: unknown): value is ExtensionReleaseGateState {
   return typeof value === 'string' && (EXTENSION_RELEASE_GATE_STATES as readonly string[]).includes(value);
 }
 
+function parseGateActions(
+  raw: unknown,
+  path: string,
+): readonly ExtensionReleaseGateAction[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new ConfigError(path, 'must be a non-empty array of added, removed or updated');
+  }
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!isGateAction(item)) {
+      throw new ConfigError(path, 'must contain only added, removed or updated');
+    }
+    if (seen.has(item)) {
+      throw new ConfigError(path, `must not repeat ${item}`);
+    }
+    seen.add(item);
+  }
+  return Object.freeze([...(raw as readonly ExtensionReleaseGateAction[])]);
+}
+
+function parseGateSlots(
+  raw: unknown,
+  path: string,
+  allowEmpty: boolean,
+): readonly string[] {
+  if (!Array.isArray(raw) || (!allowEmpty && raw.length === 0)) {
+    throw new ConfigError(path, 'must be a non-empty array of slot ids');
+  }
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!isNonEmptyString(item) || item.length > MAX_SLOT_ID_LENGTH) {
+      throw new ConfigError(
+        path,
+        `must contain non-empty slot ids of at most ${MAX_SLOT_ID_LENGTH} characters`,
+      );
+    }
+    if (seen.has(item)) {
+      throw new ConfigError(path, `must not repeat ${item}`);
+    }
+    seen.add(item);
+  }
+  return Object.freeze([...(raw as readonly string[])]);
+}
+
+function parseGateQuorum(raw: unknown, path: string): number {
+  if (
+    typeof raw !== 'number' ||
+    !Number.isSafeInteger(raw) ||
+    raw < 1 ||
+    raw > MAX_EXTENSION_RELEASE_GATE_QUORUM
+  ) {
+    throw new ConfigError(
+      path,
+      `must be an integer between 1 and ${MAX_EXTENSION_RELEASE_GATE_QUORUM}`,
+    );
+  }
+  return raw;
+}
+
+function parseGateRule(value: unknown, path: string): ResolvedExtensionReleaseGateRule {
+  if (!isPlainObject(value)) {
+    throw new ConfigError(
+      path,
+      'must be an object with optional "actions", "slots", "minMajorDelta", "toMajorAtLeast" and "quorum" fields',
+    );
+  }
+  for (const key of Object.keys(value)) {
+    if (!RULE_KEYS.has(key)) {
+      throw new ConfigError(`${path}.${key}`, 'is not a supported release gate rule field');
+    }
+  }
+  if (
+    value['actions'] === undefined &&
+    value['slots'] === undefined &&
+    value['minMajorDelta'] === undefined &&
+    value['toMajorAtLeast'] === undefined
+  ) {
+    throw new ConfigError(
+      path,
+      'must constrain at least one of actions, slots, minMajorDelta or toMajorAtLeast',
+    );
+  }
+  const actions =
+    value['actions'] === undefined
+      ? EXTENSION_RELEASE_GATE_ACTIONS
+      : parseGateActions(value['actions'], `${path}.actions`);
+  const slots =
+    value['slots'] === undefined
+      ? Object.freeze([])
+      : parseGateSlots(value['slots'], `${path}.slots`, true);
+  let minMajorDelta: number | undefined;
+  if (value['minMajorDelta'] !== undefined) {
+    const raw = value['minMajorDelta'];
+    if (
+      typeof raw !== 'number' ||
+      !Number.isSafeInteger(raw) ||
+      raw < 1 ||
+      raw > MAX_EXTENSION_RELEASE_GATE_MAJOR
+    ) {
+      throw new ConfigError(
+        `${path}.minMajorDelta`,
+        `must be an integer between 1 and ${MAX_EXTENSION_RELEASE_GATE_MAJOR}`,
+      );
+    }
+    minMajorDelta = raw;
+  }
+  let toMajorAtLeast: number | undefined;
+  if (value['toMajorAtLeast'] !== undefined) {
+    const raw = value['toMajorAtLeast'];
+    if (
+      typeof raw !== 'number' ||
+      !Number.isSafeInteger(raw) ||
+      raw < 0 ||
+      raw > MAX_EXTENSION_RELEASE_GATE_MAJOR
+    ) {
+      throw new ConfigError(
+        `${path}.toMajorAtLeast`,
+        `must be an integer between 0 and ${MAX_EXTENSION_RELEASE_GATE_MAJOR}`,
+      );
+    }
+    toMajorAtLeast = raw;
+  }
+  const quorum =
+    value['quorum'] === undefined ? 1 : parseGateQuorum(value['quorum'], `${path}.quorum`);
+  return Object.freeze({
+    actions,
+    slots,
+    ...(minMajorDelta === undefined ? {} : { minMajorDelta }),
+    ...(toMajorAtLeast === undefined ? {} : { toMajorAtLeast }),
+    quorum,
+  });
+}
+
 /**
  * Validate and normalize one release gate policy. Unknown keys, empty lists,
  * repeated entries and foreign action names are refused with `ConfigError` at
- * the supplied field path instead of being silently dropped.
+ * the supplied field path instead of being silently dropped. Conditional
+ * rules validate the same way under `rules[i]`.
  */
 export function parseExtensionReleaseGatePolicy(
   value: unknown,
@@ -201,7 +380,7 @@ export function parseExtensionReleaseGatePolicy(
   if (!isPlainObject(value)) {
     throw new ConfigError(
       field,
-      'must be an object with optional "actions", "slots" and "quorum" fields',
+      'must be an object with optional "actions", "slots", "quorum" and "rules" fields',
     );
   }
   for (const key of Object.keys(value)) {
@@ -209,62 +388,33 @@ export function parseExtensionReleaseGatePolicy(
       throw new ConfigError(`${field}.${key}`, 'is not a supported release gate field');
     }
   }
-  let actions: readonly ExtensionReleaseGateAction[] = EXTENSION_RELEASE_GATE_ACTIONS;
-  if (value['actions'] !== undefined) {
-    const raw = value['actions'];
+  const actions =
+    value['actions'] === undefined
+      ? EXTENSION_RELEASE_GATE_ACTIONS
+      : parseGateActions(value['actions'], `${field}.actions`);
+  const slots =
+    value['slots'] === undefined
+      ? Object.freeze([])
+      : parseGateSlots(value['slots'], `${field}.slots`, false);
+  const quorum =
+    value['quorum'] === undefined ? 1 : parseGateQuorum(value['quorum'], `${field}.quorum`);
+  let rules: readonly ResolvedExtensionReleaseGateRule[] = Object.freeze([]);
+  if (value['rules'] !== undefined) {
+    const raw = value['rules'];
     if (!Array.isArray(raw) || raw.length === 0) {
-      throw new ConfigError(`${field}.actions`, 'must be a non-empty array of added, removed or updated');
+      throw new ConfigError(`${field}.rules`, 'must be a non-empty array of rules');
     }
-    const seen = new Set<string>();
-    for (const item of raw) {
-      if (!isGateAction(item)) {
-        throw new ConfigError(`${field}.actions`, 'must contain only added, removed or updated');
-      }
-      if (seen.has(item)) {
-        throw new ConfigError(`${field}.actions`, `must not repeat ${item}`);
-      }
-      seen.add(item);
-    }
-    actions = Object.freeze([...(raw as readonly ExtensionReleaseGateAction[])]);
-  }
-  let slots: readonly string[] = Object.freeze([]);
-  if (value['slots'] !== undefined) {
-    const raw = value['slots'];
-    if (!Array.isArray(raw) || raw.length === 0) {
-      throw new ConfigError(`${field}.slots`, 'must be a non-empty array of slot ids');
-    }
-    const seen = new Set<string>();
-    for (const item of raw) {
-      if (!isNonEmptyString(item) || item.length > MAX_SLOT_ID_LENGTH) {
-        throw new ConfigError(
-          `${field}.slots`,
-          `must contain non-empty slot ids of at most ${MAX_SLOT_ID_LENGTH} characters`,
-        );
-      }
-      if (seen.has(item)) {
-        throw new ConfigError(`${field}.slots`, `must not repeat ${item}`);
-      }
-      seen.add(item);
-    }
-    slots = Object.freeze([...(raw as readonly string[])]);
-  }
-  let quorum = 1;
-  if (value['quorum'] !== undefined) {
-    const raw = value['quorum'];
-    if (
-      typeof raw !== 'number' ||
-      !Number.isSafeInteger(raw) ||
-      raw < 1 ||
-      raw > MAX_EXTENSION_RELEASE_GATE_QUORUM
-    ) {
+    if (raw.length > MAX_EXTENSION_RELEASE_GATE_RULES) {
       throw new ConfigError(
-        `${field}.quorum`,
-        `must be an integer between 1 and ${MAX_EXTENSION_RELEASE_GATE_QUORUM}`,
+        `${field}.rules`,
+        `must contain at most ${MAX_EXTENSION_RELEASE_GATE_RULES} rules`,
       );
     }
-    quorum = raw;
+    rules = Object.freeze(
+      raw.map((entry, index) => parseGateRule(entry, `${field}.rules[${index}]`)),
+    );
   }
-  return Object.freeze({ actions, slots, quorum });
+  return Object.freeze({ actions, slots, quorum, rules });
 }
 
 /** Validate the optional `{ decidedBy, reason }` body of an approval decision. */
@@ -437,6 +587,38 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
   };
 }
 
+/** Strict semantic major version of a release version, or `null` when it does not parse. */
+function releaseGateMajorVersion(version: string | null): number | null {
+  if (version === null) return null;
+  const match = RELEASE_GATE_SEMVER_PATTERN.exec(version);
+  if (match === null) return null;
+  const major = Number(match[1]);
+  return Number.isSafeInteger(major) ? major : null;
+}
+
+/** Whether one declarative rule matches a manifest change of one slot. */
+function releaseGateRuleMatches(
+  rule: ResolvedExtensionReleaseGateRule,
+  slotId: string,
+  version: string,
+  change: ExtensionReleaseGateChange,
+): boolean {
+  if (!rule.actions.includes(change.action)) return false;
+  if (rule.slots.length > 0 && !rule.slots.includes(slotId)) return false;
+  if (rule.minMajorDelta !== undefined) {
+    const fromMajor = releaseGateMajorVersion(change.fromVersion);
+    const toMajor = releaseGateMajorVersion(version);
+    if (fromMajor === null || toMajor === null || toMajor - fromMajor < rule.minMajorDelta) {
+      return false;
+    }
+  }
+  if (rule.toMajorAtLeast !== undefined) {
+    const toMajor = releaseGateMajorVersion(version);
+    if (toMajor === null || toMajor < rule.toMajorAtLeast) return false;
+  }
+  return true;
+}
+
 /**
  * Evaluate the gate for one manifest-declared upgrade target. Pure: the caller
  * persists a newly opened record and translates the returned decision. `skip`
@@ -464,10 +646,18 @@ export function decideExtensionReleaseGate(
       latest = record;
     }
   }
-  const gated =
+  let gated =
     change !== null &&
     policy.actions.includes(change.action) &&
     (policy.slots.length === 0 || policy.slots.includes(input.slotId));
+  let quorum = gated ? policy.quorum : 1;
+  if (change !== null) {
+    for (const rule of policy.rules) {
+      if (!releaseGateRuleMatches(rule, input.slotId, input.version, change)) continue;
+      gated = true;
+      quorum = Math.max(quorum, rule.quorum);
+    }
+  }
   if (!gated) {
     return latest !== undefined && latest.state === 'approved'
       ? { kind: 'allow', record: latest }
@@ -484,7 +674,7 @@ export function decideExtensionReleaseGate(
       toEntry: entry,
       requestedAt: input.now,
       state: 'pending',
-      quorum: policy.quorum,
+      quorum,
       signoffs: [],
     };
     return { kind: 'required', record: opened };

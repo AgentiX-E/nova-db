@@ -128,6 +128,16 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
     actions: ['added', 'updated'],
     slots: ['ai'],
     quorum: 2,
+    rules: [
+      {
+        actions: ['added', 'updated'],
+        slots: [],
+        minMajorDelta: 1,
+        toMajorAtLeast: null,
+        quorum: 2,
+      },
+      { actions: ['updated'], slots: ['ai'], minMajorDelta: null, toMajorAtLeast: 2, quorum: 3 },
+    ],
     approvals: [
       {
         id: 'rel-approval-1',

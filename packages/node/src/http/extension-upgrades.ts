@@ -81,8 +81,10 @@ import {
   EXTENSION_RELEASE_GATE_FILE,
   EXTENSION_RELEASE_GATE_SCHEMA,
   EXTENSION_RELEASE_GATE_STATES,
+  MAX_EXTENSION_RELEASE_GATE_MAJOR,
   MAX_EXTENSION_RELEASE_GATE_QUORUM,
   MAX_EXTENSION_RELEASE_GATE_RECORDS,
+  MAX_EXTENSION_RELEASE_GATE_RULES,
   ExtensionReleaseGateStore,
   appendExtensionReleaseGateRecord,
   decideExtensionReleaseGate,
@@ -96,11 +98,13 @@ import {
   type ExtensionReleaseGateDocument,
   type ExtensionReleaseGatePolicy,
   type ExtensionReleaseGateRecord,
+  type ExtensionReleaseGateRule,
   type ExtensionReleaseGateSignoff,
   type ExtensionReleaseGateState,
   type ExtensionReleaseGateStoreOptions,
   type ExtensionReleaseGateSummary,
   type ResolvedExtensionReleaseGatePolicy,
+  type ResolvedExtensionReleaseGateRule,
 } from './release-gate.ts';
 
 /** The extension families a NovaDB node server can run, in capability order. */
@@ -490,8 +494,10 @@ export {
   EXTENSION_RELEASE_GATE_FILE,
   EXTENSION_RELEASE_GATE_SCHEMA,
   EXTENSION_RELEASE_GATE_STATES,
+  MAX_EXTENSION_RELEASE_GATE_MAJOR,
   MAX_EXTENSION_RELEASE_GATE_QUORUM,
   MAX_EXTENSION_RELEASE_GATE_RECORDS,
+  MAX_EXTENSION_RELEASE_GATE_RULES,
   ExtensionReleaseGateStore,
   parseExtensionReleaseGateDecisionBody,
   parseExtensionReleaseGatePolicy,
@@ -501,11 +507,13 @@ export {
   type ExtensionReleaseGateDocument,
   type ExtensionReleaseGatePolicy,
   type ExtensionReleaseGateRecord,
+  type ExtensionReleaseGateRule,
   type ExtensionReleaseGateSignoff,
   type ExtensionReleaseGateState,
   type ExtensionReleaseGateStoreOptions,
   type ExtensionReleaseGateSummary,
   type ResolvedExtensionReleaseGatePolicy,
+  type ResolvedExtensionReleaseGateRule,
 };
 
 /**
@@ -732,6 +740,7 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
       ...(raw['actions'] === undefined ? {} : { actions: parsedGate.actions }),
       ...(raw['slots'] === undefined ? {} : { slots: parsedGate.slots }),
       ...(raw['quorum'] === undefined ? {} : { quorum: parsedGate.quorum }),
+      ...(raw['rules'] === undefined ? {} : { rules: parsedGate.rules }),
     });
   }
   return Object.freeze({
@@ -1471,6 +1480,13 @@ export class ExtensionUpgradeSurface {
               actions: [...this.#releaseGate.policy.actions],
               slots: [...this.#releaseGate.policy.slots],
               quorum: this.#releaseGate.policy.quorum,
+              rules: this.#releaseGate.policy.rules.map((rule) => ({
+                actions: [...rule.actions],
+                slots: [...rule.slots],
+                ...(rule.minMajorDelta === undefined ? {} : { minMajorDelta: rule.minMajorDelta }),
+                ...(rule.toMajorAtLeast === undefined ? {} : { toMajorAtLeast: rule.toMajorAtLeast }),
+                quorum: rule.quorum,
+              })),
               approvals: this.#releaseGate.records.map((record) => ({
                 ...record,
                 signoffs: record.signoffs.map((signoff) => ({ ...signoff })),

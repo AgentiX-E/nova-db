@@ -27,6 +27,7 @@ import type {
   WorkbenchExtensionReleaseDeclarationObservation,
   WorkbenchExtensionReleaseDiffObservation,
   WorkbenchExtensionReleaseGateObservation,
+  WorkbenchExtensionReleaseGateRuleObservation,
   WorkbenchExtensionReleaseHistoryEntryObservation,
   WorkbenchExtensionReleaseObservation,
   WorkbenchExtensionReleaseTargetObservation,
@@ -57,6 +58,7 @@ import {
   type ExtensionReleaseGateRecord,
   type ExtensionReleaseGateSummary,
   type ExtensionReleaseHistoryEntry,
+  type ResolvedExtensionReleaseGateRule,
   type ExtensionReleaseManifestDiff,
   type ExtensionReleaseStatus,
   type ExtensionUpgradeSurface,
@@ -435,6 +437,18 @@ function projectReleaseApproval(
   };
 }
 
+function projectReleaseGateRule(
+  rule: ResolvedExtensionReleaseGateRule,
+): WorkbenchExtensionReleaseGateRuleObservation {
+  return {
+    actions: [...rule.actions],
+    slots: [...rule.slots],
+    minMajorDelta: rule.minMajorDelta ?? null,
+    toMajorAtLeast: rule.toMajorAtLeast ?? null,
+    quorum: rule.quorum,
+  };
+}
+
 function projectReleaseGate(
   gate: ExtensionReleaseGateSummary | null,
 ): WorkbenchExtensionReleaseGateObservation | null {
@@ -443,6 +457,7 @@ function projectReleaseGate(
     actions: [...gate.actions],
     slots: [...gate.slots],
     quorum: gate.quorum,
+    rules: gate.rules.map(projectReleaseGateRule),
     approvals: gate.approvals.map(projectReleaseApproval),
   };
 }

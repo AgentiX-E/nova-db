@@ -1498,8 +1498,20 @@ function renderReleaseApprovals(release) {
     return;
   }
   const approvals = gate.approvals ?? [];
+  const rules = gate.rules ?? [];
   const pending = approvals.filter((approval) => approval.state === 'pending').length;
-  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | approvals ${approvals.length} | pending ${pending}`;
+  const ruleText = rules
+    .map((rule) => {
+      const parts = [];
+      if (rule.slots.length > 0) parts.push(`slot ${rule.slots.join('/')}`);
+      parts.push(rule.actions.join('/'));
+      if (rule.minMajorDelta !== null) parts.push(`major delta >= ${rule.minMajorDelta}`);
+      if (rule.toMajorAtLeast !== null) parts.push(`to major >= ${rule.toMajorAtLeast}`);
+      parts.push(`quorum ${rule.quorum}`);
+      return parts.join(' ');
+    })
+    .join('; ');
+  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | rules ${rules.length}${ruleText === '' ? '' : ` (${ruleText})`} | approvals ${approvals.length} | pending ${pending}`;
   renderExtensionTable(
     extensionsReleaseApprovalsBodyEl,
     approvals.map((approval) => {
