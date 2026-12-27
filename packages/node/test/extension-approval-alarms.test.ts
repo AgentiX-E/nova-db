@@ -369,7 +369,7 @@ test('approval ledger alarm markers persist, migrate schema 6 and enforce states
       schema: number;
       records: readonly Record<string, unknown>[];
     };
-    assert.equal(stored.schema, 10);
+    assert.equal(stored.schema, 11);
     assert.equal(stored.schema, EXTENSION_APPROVAL_STORE_SCHEMA);
     assert.equal(stored.records[0]?.['nearDueAlarmDeadlineAt'], deadline);
     const reloaded = new ExtensionApprovalLedger({ file, ttlMs: 10_000, now: () => 10_000 });

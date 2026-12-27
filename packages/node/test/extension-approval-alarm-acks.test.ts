@@ -88,7 +88,7 @@ async function call(
 }
 
 test('alarm acknowledgement and snooze bodies validate closed fields and bounds', () => {
-  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 10);
+  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 11);
   assert.equal(MIN_EXTENSION_APPROVAL_ALARM_SNOOZE_MS, 1);
   assert.equal(MAX_EXTENSION_APPROVAL_ALARM_SNOOZE_MS, 604_800_000);
   const alarm = (): void => {};
@@ -233,7 +233,7 @@ test('alarm acknowledgement records delivered windows, persists and refuses inva
     stateCall(() => ledger.acknowledgeAlarm('a2', 'expired', 20_000));
 
     const stored = JSON.parse(readFileSync(file, 'utf8')) as { schema: number };
-    assert.equal(stored.schema, 10);
+    assert.equal(stored.schema, 11);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -458,7 +458,7 @@ test('schema 10 migrates schema 8 and 9, loads valid acknowledgements and reject
       schema: number;
       records: Array<Record<string, unknown>>;
     };
-    assert.equal(upgraded.schema, 10);
+    assert.equal(upgraded.schema, 11);
     assert.deepEqual(upgraded.records[0]?.['nearDueAlarmAck'], {
       deadlineAt: 20_000,
       acknowledgedAt: 10_500,

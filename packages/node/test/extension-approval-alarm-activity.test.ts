@@ -108,6 +108,7 @@ test('alarm ledger records acknowledgements and snoozes with actor, slot and win
 
   assert.deepEqual(ledger.alarmActivity(), [
     {
+      sequence: 1,
       activity: 'snoozed',
       kind: 'near-due',
       approvalId: 'a1',
@@ -118,6 +119,7 @@ test('alarm ledger records acknowledgements and snoozes with actor, slot and win
       snoozedUntil: 25_000,
     },
     {
+      sequence: 2,
       activity: 'acknowledged',
       kind: 'near-due',
       approvalId: 'a1',
@@ -127,6 +129,7 @@ test('alarm ledger records acknowledgements and snoozes with actor, slot and win
       actor: 'bob',
     },
     {
+      sequence: 3,
       activity: 'snoozed',
       kind: 'expired',
       approvalId: 'a2',
@@ -137,6 +140,7 @@ test('alarm ledger records acknowledgements and snoozes with actor, slot and win
       snoozedUntil: 37_000,
     },
     {
+      sequence: 4,
       activity: 'acknowledged',
       kind: 'expired',
       approvalId: 'a2',
@@ -147,6 +151,7 @@ test('alarm ledger records acknowledgements and snoozes with actor, slot and win
   ]);
   assert.deepEqual(ledger.alarmActivity(1), [
     {
+      sequence: 4,
       activity: 'acknowledged',
       kind: 'expired',
       approvalId: 'a2',
@@ -184,7 +189,7 @@ test('alarm ledger records acknowledgements and snoozes with actor, slot and win
   ]);
 });
 
-test('durable ledger persists alarm activity in schema 10 and migrates schema 9', () => {
+test('durable ledger persists sequenced alarm activity in schema 11 and migrates schema 10 and 9', () => {
   const root = mkdtempSync(join(tmpdir(), 'novadb-alarm-activity-'));
   try {
     const file = join(root, 'approvals.json');
@@ -202,10 +207,11 @@ test('durable ledger persists alarm activity in schema 10 and migrates schema 9'
       records: unknown[];
       alarmActivity: unknown[];
     };
-    assert.equal(written.schema, 10);
+    assert.equal(written.schema, 11);
     assert.equal(written.records.length, 1);
     assert.deepEqual(written.alarmActivity, [
       {
+        sequence: 1,
         activity: 'snoozed',
         kind: 'near-due',
         approvalId: 'a1',
@@ -216,6 +222,7 @@ test('durable ledger persists alarm activity in schema 10 and migrates schema 9'
         snoozedUntil: 14_000,
       },
       {
+        sequence: 2,
         activity: 'acknowledged',
         kind: 'near-due',
         approvalId: 'a1',
@@ -236,6 +243,43 @@ test('durable ledger persists alarm activity in schema 10 and migrates schema 9'
         { actor: 'ops', acknowledgements: 1, snoozes: 0, total: 1 },
       ],
     });
+
+    // Schema 10 documents carry an unsequenced timeline; reads number entries oldest first and the next write upgrades to schema 11.
+    const legacyTenDocument = {
+      schema: 10,
+      records: written.records,
+      alarmActivity: written.alarmActivity.map((entry) => {
+        const fields = { ...(entry as Record<string, unknown>) };
+        delete fields['sequence'];
+        return fields;
+      }),
+    };
+    writeFileSync(file, JSON.stringify(legacyTenDocument));
+    const legacyTen = new ExtensionApprovalLedger({ file, ttlMs: 20_000, now: () => clock });
+    assert.deepEqual(
+      legacyTen.alarmActivity().map((entry) => entry.sequence),
+      [1, 2],
+    );
+    assert.equal(legacyTen.alarmActivity()[1]?.actor, 'ops');
+    clock = 16_000;
+    legacyTen.open({
+      id: 'a2',
+      slotId: 'monitor',
+      action: 'start',
+      version: '1.0.0',
+      nodeId: 'node-a',
+      details: {},
+      requestedAt: 16_000,
+    });
+    const upgradedTen = JSON.parse(readFileSync(file, 'utf8')) as {
+      schema: number;
+      alarmActivity: unknown[];
+    };
+    assert.equal(upgradedTen.schema, 11);
+    assert.deepEqual(
+      (upgradedTen.alarmActivity as Array<Record<string, unknown>>).map((entry) => entry['sequence']),
+      [1, 2],
+    );
 
     // Schema 9 documents carry no activity timeline and read with an empty one.
     const legacyDocument = {
@@ -260,18 +304,23 @@ test('durable ledger persists alarm activity in schema 10 and migrates schema 9'
       schema: number;
       alarmActivity: unknown[];
     };
-    assert.equal(upgraded.schema, 10);
+    assert.equal(upgraded.schema, 11);
     assert.deepEqual(upgraded.alarmActivity, []);
 
-    // Older schemas must not carry an activity timeline, schema 10 requires one.
+    // Older schemas must not carry an activity timeline; schema 11 requires a strictly increasing sequence, schema 10 forbids one.
     const corruptDocuments: unknown[] = [
       { schema: 9, records: [], alarmActivity: [] },
       { schema: 10, records: [] },
       { schema: 10, records: [], alarmActivity: {} },
       { schema: 10, records: [], alarmActivity: [5] },
       { schema: 10, records: [], alarmActivity: [{ extra: true }] },
+      { schema: 11, records: [] },
+      { schema: 11, records: [], alarmActivity: {} },
+      { schema: 11, records: [], alarmActivity: [5] },
+      { schema: 11, records: [], alarmActivity: [{ extra: true }] },
     ];
     const validEntry = {
+      sequence: 1,
       activity: 'acknowledged',
       kind: 'near-due',
       approvalId: 'a1',
@@ -281,6 +330,11 @@ test('durable ledger persists alarm activity in schema 10 and migrates schema 9'
       actor: 'ops',
     };
     const invalidEntries: unknown[] = [
+      { ...validEntry, sequence: undefined },
+      { ...validEntry, sequence: 0 },
+      { ...validEntry, sequence: -1 },
+      { ...validEntry, sequence: 1.5 },
+      { ...validEntry, sequence: '1' },
       { ...validEntry, activity: 'dismissed' },
       { ...validEntry, kind: 'imminent' },
       { ...validEntry, approvalId: 5 },
@@ -296,17 +350,35 @@ test('durable ledger persists alarm activity in schema 10 and migrates schema 9'
       { ...validEntry, actor: '' },
       { ...validEntry, actor: 5 },
       { ...validEntry, actor: 'x'.repeat(129) },
-      { activity: 'acknowledged', kind: 'near-due', approvalId: 'a1', slotId: 'ai', deadlineAt: 30_000, at: 12_000, snoozedUntil: 20_000 },
-      { activity: 'snoozed', kind: 'near-due', approvalId: 'a1', slotId: 'ai', deadlineAt: 30_000, at: 12_000 },
-      { activity: 'snoozed', kind: 'near-due', approvalId: 'a1', slotId: 'ai', deadlineAt: 30_000, at: 12_000, snoozedUntil: 12_000 },
-      { activity: 'snoozed', kind: 'near-due', approvalId: 'a1', slotId: 'ai', deadlineAt: 30_000, at: 12_000, snoozedUntil: 11_000 },
-      { activity: 'snoozed', kind: 'near-due', approvalId: 'a1', slotId: 'ai', deadlineAt: 30_000, at: 12_000, snoozedUntil: 1.5 },
+      { sequence: 1, activity: 'acknowledged', kind: 'near-due', approvalId: 'a1', slotId: 'ai', deadlineAt: 30_000, at: 12_000, snoozedUntil: 20_000 },
+      { sequence: 1, activity: 'snoozed', kind: 'near-due', approvalId: 'a1', slotId: 'ai', deadlineAt: 30_000, at: 12_000 },
+      { sequence: 1, activity: 'snoozed', kind: 'near-due', approvalId: 'a1', slotId: 'ai', deadlineAt: 30_000, at: 12_000, snoozedUntil: 12_000 },
+      { sequence: 1, activity: 'snoozed', kind: 'near-due', approvalId: 'a1', slotId: 'ai', deadlineAt: 30_000, at: 12_000, snoozedUntil: 11_000 },
+      { sequence: 1, activity: 'snoozed', kind: 'near-due', approvalId: 'a1', slotId: 'ai', deadlineAt: 30_000, at: 12_000, snoozedUntil: 1.5 },
     ];
+    // Schema 10 entries must not carry the schema 11 sequence field.
+    corruptDocuments.push({
+      schema: 10,
+      records: [],
+      alarmActivity: [{ ...validEntry, sequence: 1 }],
+    });
     for (const entry of invalidEntries) {
-      corruptDocuments.push({ schema: 10, records: [], alarmActivity: [entry] });
+      corruptDocuments.push({ schema: 11, records: [], alarmActivity: [entry] });
     }
     for (const document of corruptDocuments) {
       writeFileSync(file, JSON.stringify(document));
+      assert.throws(
+        () => new ExtensionApprovalLedger({ file }),
+        isCode('E_EXTENSION_APPROVAL_STORE_CORRUPT'),
+      );
+    }
+    // Sequence must strictly increase across the stored timeline.
+    for (const alarmActivity of [
+      [validEntry, { ...validEntry }],
+      [{ ...validEntry, sequence: 2 }, validEntry],
+      [{ ...validEntry, sequence: 1 }, { ...validEntry, sequence: 1 }],
+    ]) {
+      writeFileSync(file, JSON.stringify({ schema: 11, records: [], alarmActivity }));
       assert.throws(
         () => new ExtensionApprovalLedger({ file }),
         isCode('E_EXTENSION_APPROVAL_STORE_CORRUPT'),
@@ -322,6 +394,7 @@ test('alarm activity timeline is bounded and evicts the oldest entries', () => {
   try {
     const file = join(root, 'approvals.json');
     const entries = Array.from({ length: MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY + 1 }, (_, index) => ({
+      sequence: index + 1,
       activity: 'acknowledged',
       kind: 'near-due',
       approvalId: 'a1',
@@ -329,11 +402,13 @@ test('alarm activity timeline is bounded and evicts the oldest entries', () => {
       deadlineAt: 1_000,
       at: index + 1,
     }));
-    writeFileSync(file, JSON.stringify({ schema: 10, records: [], alarmActivity: entries }));
+    writeFileSync(file, JSON.stringify({ schema: 11, records: [], alarmActivity: entries }));
     const ledger = new ExtensionApprovalLedger({ file });
     const loaded = ledger.alarmActivity();
     assert.equal(loaded.length, MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY);
+    assert.equal(loaded[0]?.sequence, 2);
     assert.equal(loaded[0]?.at, 2);
+    assert.equal(loaded[loaded.length - 1]?.sequence, MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY + 1);
     assert.equal(loaded[loaded.length - 1]?.at, MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY + 1);
 
     const memory = new ExtensionApprovalLedger({ ttlMs: 10_000, now: () => 5_000 });
@@ -343,7 +418,9 @@ test('alarm activity timeline is bounded and evicts the oldest entries', () => {
     }
     const trimmed = memory.alarmActivity();
     assert.equal(trimmed.length, MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY);
+    assert.equal(trimmed[0]?.sequence, 2);
     assert.equal(trimmed[0]?.snoozedUntil, 5_000 + 101);
+    assert.equal(trimmed[trimmed.length - 1]?.sequence, MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY + 1);
     assert.equal(trimmed[trimmed.length - 1]?.snoozedUntil, 5_000 + 100 + MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -380,6 +457,16 @@ test('lifecycle surface exposes alarm activity and the control route enforces li
     assert.deepEqual(empty, {
       activity: [],
       metrics: { acknowledgements: 0, snoozes: 0, actors: [] },
+      page: {
+        limit: MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY,
+        total: 0,
+        before: null,
+        after: null,
+        hasOlder: false,
+        hasNewer: false,
+        olderCursor: null,
+        newerCursor: null,
+      },
     });
 
     const pendingBody = resultsOf(

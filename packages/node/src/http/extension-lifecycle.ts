@@ -155,6 +155,8 @@ export {
 } from './extension-approvals.ts';
 import type {
   ExtensionApprovalAlarmActivity,
+  ExtensionApprovalAlarmActivityPage,
+  ExtensionApprovalAlarmActivityPageQuery,
   ExtensionApprovalAlarmMetrics,
 } from './extension-approvals.ts';
 import { EXTENSION_SLOT_IDS, EXTENSION_VERSION_PATTERN } from './extension-upgrades.ts';
@@ -1296,6 +1298,17 @@ export class ExtensionLifecycleSurface {
     const activity = this.#approvalLedger.alarmActivity(limit);
     const metrics = this.#approvalLedger.alarmMetrics();
     return Object.freeze({ activity, metrics });
+  }
+
+  /**
+   * One filtered, cursor-bounded page of the alarm activity timeline plus its
+   * cursor metadata and whole-timeline totals. See `alarmActivityPage` on the
+   * approval ledger for filter and cursor semantics.
+   */
+  approvalAlarmActivityPage(
+    query: ExtensionApprovalAlarmActivityPageQuery = {},
+  ): ExtensionApprovalAlarmActivityPage {
+    return this.#approvalLedger.alarmActivityPage(query);
   }
 
   /**

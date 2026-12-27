@@ -28,6 +28,8 @@ import {
   MIN_EXTENSION_STREAM_TIMEOUT_MS,
   NovaError,
   EXTENSION_OBSERVATION_FIELDS,
+  WORKBENCH_EXTENSION_ALARM_ACTIVITY_ACTIONS,
+  WORKBENCH_EXTENSION_ALARM_ACTIVITY_KINDS,
   WORKBENCH_EXTENSION_APPROVAL_STATES,
   WORKBENCH_EXTENSION_LIFECYCLE_ACTIONS,
   WORKBENCH_EXTENSION_RELEASE_TARGET_STATES,
@@ -39,13 +41,16 @@ import {
   extensionObservationOverview,
   extensionObservationStreamSnapshot,
   extensionReleaseTargetState,
+  pageExtensionAlarmActivity,
   pageExtensionAudits,
   extensionWithinTimeWindow,
   extensionSlotDetail,
+  filterExtensionAlarmActivity,
   isExtensionObservationEventId,
   isWorkbenchExtensionApprovalState,
   parseWorkbenchExtensionApprovalDecision,
   projectExtensionAlarmEvent,
+  renderWorkbenchExtensionAlarmActivityExport,
   sliceExtensionAlarmActivity,
   sliceExtensionApprovals,
   sliceExtensionAudits,
@@ -111,6 +116,7 @@ function sampleObservation(): WorkbenchExtensionObservation {
     },
     alarmActivity: [
       {
+        sequence: 1,
         activity: 'acknowledged',
         kind: 'expired',
         approvalId: 'appr-1',
@@ -121,6 +127,7 @@ function sampleObservation(): WorkbenchExtensionObservation {
         snoozedUntil: null,
       },
       {
+        sequence: 2,
         activity: 'snoozed',
         kind: 'near-due',
         approvalId: 'appr-1',
@@ -131,6 +138,7 @@ function sampleObservation(): WorkbenchExtensionObservation {
         snoozedUntil: 35,
       },
       {
+        sequence: 3,
         activity: 'acknowledged',
         kind: 'near-due',
         approvalId: 'appr-1',
@@ -3026,6 +3034,7 @@ test('Workbench extension stream forwards pushed alarm events and refreshes the 
       alarmActivity: [
         ...observation.alarmActivity,
         {
+          sequence: 4,
           activity: 'acknowledged',
           kind: 'near-due',
           approvalId: 'appr-2',
@@ -3239,5 +3248,365 @@ test('Workbench extension stream closes on alarm push errors and detaches defens
     }
   } finally {
     captured.cleanup();
+  }
+});
+
+test('pageExtensionAlarmActivity filters, paginates and validates cursor bounds', () => {
+  const observation = sampleObservation();
+  assert.equal(WORKBENCH_EXTENSION_ALARM_ACTIVITY_ACTIONS.length, 2);
+  assert.equal(WORKBENCH_EXTENSION_ALARM_ACTIVITY_KINDS.length, 2);
+  assert.deepEqual(
+    filterExtensionAlarmActivity(observation, { activity: 'acknowledged' }).map((entry) => entry.sequence),
+    [1, 3],
+  );
+  assert.deepEqual(
+    filterExtensionAlarmActivity(observation, { kind: 'near-due' }).map((entry) => entry.sequence),
+    [2, 3],
+  );
+  assert.deepEqual(
+    filterExtensionAlarmActivity(observation, { slotId: 'monitor' }).map((entry) => entry.sequence),
+    [3],
+  );
+  assert.deepEqual(
+    filterExtensionAlarmActivity(observation, { approvalId: 'appr-1', actor: 'alice' }).map(
+      (entry) => entry.sequence,
+    ),
+    [1, 2],
+  );
+  assert.deepEqual(
+    filterExtensionAlarmActivity(observation, { window: { since: 25, until: 30 } }).map(
+      (entry) => entry.sequence,
+    ),
+    [2, 3],
+  );
+  assert.deepEqual(filterExtensionAlarmActivity(null), []);
+  assert.deepEqual(filterExtensionAlarmActivity(observation, { actor: 'nobody' }), []);
+
+  const all = pageExtensionAlarmActivity(observation, { limit: 10 });
+  assert.deepEqual(all.activity.map((entry) => entry.sequence), [1, 2, 3]);
+  assert.deepEqual(all, {
+    activity: observation.alarmActivity,
+    limit: 10,
+    total: 3,
+    before: null,
+    after: null,
+    hasOlder: false,
+    hasNewer: false,
+    olderCursor: null,
+    newerCursor: null,
+  });
+
+  const newest = pageExtensionAlarmActivity(observation, { limit: 1 });
+  assert.deepEqual(newest.activity.map((entry) => entry.sequence), [3]);
+  assert.equal(newest.total, 3);
+  assert.equal(newest.hasOlder, true);
+  assert.equal(newest.hasNewer, false);
+  assert.equal(newest.olderCursor, 3);
+  assert.equal(newest.newerCursor, null);
+
+  const older = pageExtensionAlarmActivity(observation, { limit: 1, before: 3 });
+  assert.deepEqual(older.activity.map((entry) => entry.sequence), [2]);
+  assert.equal(older.before, 3);
+  assert.equal(older.hasOlder, true);
+  assert.equal(older.hasNewer, true);
+  assert.equal(older.olderCursor, 2);
+  assert.equal(older.newerCursor, 2);
+
+  const oldest = pageExtensionAlarmActivity(observation, { limit: 1, before: 2 });
+  assert.deepEqual(oldest.activity.map((entry) => entry.sequence), [1]);
+  assert.equal(oldest.hasOlder, false);
+  assert.equal(oldest.hasNewer, true);
+  assert.equal(oldest.olderCursor, null);
+  assert.equal(oldest.newerCursor, 1);
+
+  const forward = pageExtensionAlarmActivity(observation, { limit: 1, after: 1 });
+  assert.deepEqual(forward.activity.map((entry) => entry.sequence), [2]);
+  assert.equal(forward.after, 1);
+  assert.equal(forward.hasOlder, true);
+  assert.equal(forward.hasNewer, true);
+  assert.equal(forward.olderCursor, 2);
+  assert.equal(forward.newerCursor, 2);
+
+  const bounded = pageExtensionAlarmActivity(observation, { limit: 5, after: 0, before: 3 });
+  assert.deepEqual(bounded.activity.map((entry) => entry.sequence), [1, 2]);
+  assert.equal(bounded.hasOlder, false);
+  assert.equal(bounded.hasNewer, true);
+  assert.equal(bounded.newerCursor, 2);
+
+  const filtered = pageExtensionAlarmActivity(observation, {
+    limit: 1,
+    activity: 'acknowledged',
+    kind: 'near-due',
+  });
+  assert.deepEqual(filtered.activity.map((entry) => entry.sequence), [3]);
+  assert.equal(filtered.total, 1);
+  assert.equal(filtered.hasOlder, false);
+
+  const windowed = pageExtensionAlarmActivity(observation, {
+    limit: 5,
+    window: { since: 25, until: 25 },
+  });
+  assert.deepEqual(windowed.activity.map((entry) => entry.sequence), [2]);
+  assert.equal(windowed.total, 1);
+
+  const empty = pageExtensionAlarmActivity(null, { limit: 2 });
+  assert.deepEqual(empty, {
+    activity: [],
+    limit: 2,
+    total: 0,
+    before: null,
+    after: null,
+    hasOlder: false,
+    hasNewer: false,
+    olderCursor: null,
+    newerCursor: null,
+  });
+
+  for (const query of [
+    { limit: 0 },
+    { limit: MAX_EXTENSION_OBSERVATION_LIMIT + 1 },
+    { limit: 1.5 },
+    { limit: 2, before: 0 },
+    { limit: 2, before: 1.5 },
+    { limit: 2, after: -1 },
+    { limit: 2, before: 2, after: 2 },
+    { limit: 2, before: 1, after: 2 },
+    { limit: 2, activity: 'dismissed' },
+    { limit: 2, kind: 'imminent' },
+    { limit: 2, slotId: '' },
+    { limit: 2, approvalId: '' },
+    { limit: 2, actor: '' },
+  ]) {
+    expectViewError(() => pageExtensionAlarmActivity(observation, query as never), 'E_VIEW_BAD_INPUT');
+  }
+});
+
+test('renderWorkbenchExtensionAlarmActivityExport writes CSV and NDJSON', () => {
+  const observation = sampleObservation();
+  assert.equal(
+    renderWorkbenchExtensionAlarmActivityExport(observation.alarmActivity, 'csv'),
+    [
+      'sequence,at,activity,kind,slotId,approvalId,deadlineAt,actor,snoozedUntil',
+      '1,20,acknowledged,expired,ai,appr-1,110,alice,',
+      '2,25,snoozed,near-due,ai,appr-1,110,alice,35',
+      '3,30,acknowledged,near-due,monitor,appr-1,210,,',
+      '',
+    ].join('\n'),
+  );
+  assert.equal(
+    renderWorkbenchExtensionAlarmActivityExport(observation.alarmActivity, 'ndjson'),
+    `${observation.alarmActivity.map((entry) => JSON.stringify(entry)).join('\n')}\n`,
+  );
+  assert.equal(renderWorkbenchExtensionAlarmActivityExport([], 'ndjson'), '');
+  assert.equal(
+    renderWorkbenchExtensionAlarmActivityExport([], 'csv'),
+    'sequence,at,activity,kind,slotId,approvalId,deadlineAt,actor,snoozedUntil\n',
+  );
+  const special = [
+    {
+      ...observation.alarmActivity[0]!,
+      sequence: 9,
+      approvalId: 'a,b',
+      actor: 'a"b',
+    },
+  ];
+  assert.equal(
+    renderWorkbenchExtensionAlarmActivityExport(special, 'csv').split('\n')[1],
+    '9,20,acknowledged,expired,ai,"a,b",110,"a""b",',
+  );
+});
+
+test('Workbench alarm activity routes page filters and export observation data', () => {
+  const captured = captureRoutes(() => sampleObservation());
+  try {
+    const route = findRoute(captured.routes, 'GET', '/workbench/extensions/alarm-activity');
+    const exportRoute = findRoute(
+      captured.routes,
+      'GET',
+      '/workbench/extensions/alarm-activity/export',
+    );
+    const page = resultsOf(
+      replyOf(
+        route.handler(
+          {},
+          context('/workbench/extensions/alarm-activity?limit=1&activity=acknowledged'),
+        ),
+      ),
+    );
+    assert.equal(page['available'], true);
+    assert.deepEqual(
+      (page['activity'] as Array<Record<string, unknown>>).map((entry) => entry['sequence']),
+      [3],
+    );
+    assert.deepEqual(page['page'], {
+      limit: 1,
+      total: 2,
+      before: null,
+      after: null,
+      hasOlder: true,
+      hasNewer: false,
+      olderCursor: 3,
+      newerCursor: null,
+    });
+
+    const older = resultsOf(
+      replyOf(
+        route.handler(
+          {},
+          context(
+            '/workbench/extensions/alarm-activity?limit=1&activity=acknowledged&before=3',
+          ),
+        ),
+      ),
+    );
+    assert.deepEqual(
+      (older['activity'] as Array<Record<string, unknown>>).map((entry) => entry['sequence']),
+      [1],
+    );
+    assert.equal((older['page'] as Record<string, unknown>)['hasOlder'], false);
+    assert.equal((older['page'] as Record<string, unknown>)['hasNewer'], true);
+    assert.equal((older['page'] as Record<string, unknown>)['newerCursor'], 1);
+
+    const forward = resultsOf(
+      replyOf(
+        route.handler(
+          {},
+          context('/workbench/extensions/alarm-activity?after=1&slotId=ai'),
+        ),
+      ),
+    );
+    assert.deepEqual(
+      (forward['activity'] as Array<Record<string, unknown>>).map((entry) => entry['sequence']),
+      [2],
+    );
+    assert.equal((forward['page'] as Record<string, unknown>)['after'], 1);
+
+    const filtered = resultsOf(
+      replyOf(
+        route.handler(
+          {},
+          context(
+            '/workbench/extensions/alarm-activity?slotId=ai&actor=alice&since=25&until=30&approvalId=appr-1',
+          ),
+        ),
+      ),
+    );
+    assert.deepEqual(
+      (filtered['activity'] as Array<Record<string, unknown>>).map((entry) => entry['sequence']),
+      [2],
+    );
+    assert.equal((filtered['page'] as Record<string, unknown>)['total'], 1);
+
+    for (const query of [
+      'limit=0',
+      'limit=201',
+      'limit=abc',
+      'before=0',
+      'after=-1',
+      'before=2&after=2',
+      'activity=dismissed',
+      'kind=imminent',
+      'slotId=',
+      'approvalId=',
+      'actor=',
+      'since=30&until=20',
+      'extra=1',
+    ]) {
+      const expectedCode = query === 'extra=1' ? 'E_VALIDATION_FAILED' : 'E_VIEW_BAD_INPUT';
+      expectViewError(
+        () => route.handler({}, context(`/workbench/extensions/alarm-activity?${query}`)),
+        expectedCode,
+      );
+    }
+
+    const csvReply = replyOf(
+      exportRoute.handler(
+        {},
+        context('/workbench/extensions/alarm-activity/export?format=csv&activity=acknowledged'),
+      ),
+    );
+    assert.equal(csvReply.status, 200);
+    assert.equal(csvReply.raw?.contentType, 'text/csv; charset=utf-8');
+    assert.equal(
+      csvReply.raw?.headers?.['content-disposition'],
+      'attachment; filename="extension-alarm-activity.csv"',
+    );
+    assert.deepEqual(csvReply.raw?.body.trimEnd().split('\n'), [
+      'sequence,at,activity,kind,slotId,approvalId,deadlineAt,actor,snoozedUntil',
+      '1,20,acknowledged,expired,ai,appr-1,110,alice,',
+      '3,30,acknowledged,near-due,monitor,appr-1,210,,',
+    ]);
+
+    const ndjsonReply = replyOf(
+      exportRoute.handler(
+        {},
+        context('/workbench/extensions/alarm-activity/export?format=ndjson&kind=near-due'),
+      ),
+    );
+    assert.equal(ndjsonReply.raw?.contentType, 'application/x-ndjson; charset=utf-8');
+    assert.equal(
+      ndjsonReply.raw?.headers?.['content-disposition'],
+      'attachment; filename="extension-alarm-activity.ndjson"',
+    );
+    const ndjsonLines = ndjsonReply.raw?.body.trimEnd().split('\n') ?? [];
+    assert.deepEqual(
+      ndjsonLines.map((line) => (JSON.parse(line) as Record<string, unknown>)['sequence']),
+      [2, 3],
+    );
+
+    const defaultCsv = replyOf(
+      exportRoute.handler({}, context('/workbench/extensions/alarm-activity/export')),
+    );
+    assert.equal(
+      defaultCsv.raw?.contentType,
+      'text/csv; charset=utf-8',
+    );
+    assert.equal(defaultCsv.raw?.body.trimEnd().split('\n').length, 4);
+
+    for (const query of [
+      'format=xml',
+      'actor=',
+      'kind=imminent',
+      'since=30&until=20',
+      'limit=1',
+      'extra=1',
+    ]) {
+      const expectedCode = query === 'limit=1' || query === 'extra=1'
+        ? 'E_VALIDATION_FAILED'
+        : 'E_VIEW_BAD_INPUT';
+      expectViewError(
+        () => exportRoute.handler({}, context(`/workbench/extensions/alarm-activity/export?${query}`)),
+        expectedCode,
+      );
+    }
+  } finally {
+    captured.cleanup();
+  }
+
+  const unconfigured = captureRoutes();
+  try {
+    const route = findRoute(unconfigured.routes, 'GET', '/workbench/extensions/alarm-activity');
+    const page = resultsOf(replyOf(route.handler({}, context('/workbench/extensions/alarm-activity'))));
+    assert.equal(page['available'], false);
+    assert.deepEqual(page['activity'], []);
+    assert.equal((page['page'] as Record<string, unknown>)['total'], 0);
+    const exportRoute = findRoute(
+      unconfigured.routes,
+      'GET',
+      '/workbench/extensions/alarm-activity/export',
+    );
+    const emptyNdjson = replyOf(
+      exportRoute.handler({}, context('/workbench/extensions/alarm-activity/export?format=ndjson')),
+    );
+    assert.equal(emptyNdjson.raw?.body, '');
+    const emptyCsv = replyOf(
+      exportRoute.handler({}, context('/workbench/extensions/alarm-activity/export')),
+    );
+    assert.equal(
+      emptyCsv.raw?.body,
+      'sequence,at,activity,kind,slotId,approvalId,deadlineAt,actor,snoozedUntil\n',
+    );
+  } finally {
+    unconfigured.cleanup();
   }
 });

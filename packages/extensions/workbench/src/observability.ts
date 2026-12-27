@@ -171,6 +171,8 @@ export interface WorkbenchExtensionApprovalMetricsObservation {
 
 /** One retained alarm acknowledgement or snooze on the activity timeline. */
 export interface WorkbenchExtensionAlarmActivityObservation {
+  /** Monotonic ledger-wide sequence number; newer entries have larger values. */
+  readonly sequence: number;
   /** Operator action recorded by this entry: `acknowledged` or `snoozed`. */
   readonly activity: string;
   /** Alarm kind the operator acted on: `near-due` or `expired`. */
@@ -204,6 +206,61 @@ export interface WorkbenchExtensionAlarmMetricsObservation {
   /** Per-actor counts ordered by total descending, then actor ascending with `null` last. */
   readonly actors: readonly WorkbenchExtensionAlarmActorObservation[];
 }
+
+/** Operator actions an alarm activity entry or filter may carry. */
+export const WORKBENCH_EXTENSION_ALARM_ACTIVITY_ACTIONS = Object.freeze([
+  'acknowledged',
+  'snoozed',
+] as const);
+
+/** Alarm kinds an alarm activity entry or filter may carry. */
+export const WORKBENCH_EXTENSION_ALARM_ACTIVITY_KINDS = Object.freeze([
+  'near-due',
+  'expired',
+] as const);
+
+/** Filter fields shared by Workbench alarm activity pages and exports. */
+export interface WorkbenchExtensionAlarmActivityFilter {
+  readonly activity?: string;
+  readonly kind?: string;
+  readonly slotId?: string;
+  readonly approvalId?: string;
+  readonly actor?: string;
+  readonly window?: WorkbenchExtensionTimeWindow;
+}
+
+/** Query for one cursor page of alarm activity, ordered by sequence ascending. */
+export interface WorkbenchExtensionAlarmActivityPageQuery
+  extends WorkbenchExtensionAlarmActivityFilter {
+  readonly limit: number;
+  /** Exclusive positive sequence bound for older pages. */
+  readonly before?: number;
+  /** Exclusive non-negative sequence bound for newer pages. */
+  readonly after?: number;
+}
+
+/** One cursor page of alarm activity with exclusive sequence cursors. */
+export interface WorkbenchExtensionAlarmActivityPage {
+  readonly activity: readonly WorkbenchExtensionAlarmActivityObservation[];
+  readonly limit: number;
+  readonly total: number;
+  readonly before: number | null;
+  readonly after: number | null;
+  readonly hasOlder: boolean;
+  readonly hasNewer: boolean;
+  readonly olderCursor: number | null;
+  readonly newerCursor: number | null;
+}
+
+/** Serialisation formats accepted by Workbench alarm activity exports. */
+export const WORKBENCH_EXTENSION_ALARM_ACTIVITY_EXPORT_FORMATS = Object.freeze([
+  'csv',
+  'ndjson',
+] as const);
+
+/** One serialisation format for a Workbench alarm activity export. */
+export type WorkbenchExtensionAlarmActivityExportFormat =
+  (typeof WORKBENCH_EXTENSION_ALARM_ACTIVITY_EXPORT_FORMATS)[number];
 
 /** Closed set of alarm lifecycle event names forwarded to the Workbench stream. */
 export const WORKBENCH_EXTENSION_ALARM_EVENT_TYPES = Object.freeze([
@@ -1199,6 +1256,169 @@ export function sliceExtensionAlarmActivity(
   return observation.alarmActivity
     .filter((entry) => extensionWithinTimeWindow(entry.at, window))
     .slice(-limit);
+}
+
+/**
+ * Filter alarm activity entries without paging. The result keeps observation
+ * order (oldest first) and is empty for an unconfigured observation.
+ */
+export function filterExtensionAlarmActivity(
+  observation: WorkbenchExtensionObservation | null,
+  filter: WorkbenchExtensionAlarmActivityFilter = {},
+): readonly WorkbenchExtensionAlarmActivityObservation[] {
+  if (observation === null) return [];
+  return observation.alarmActivity.filter(
+    (entry) =>
+      (filter.activity === undefined || entry.activity === filter.activity) &&
+      (filter.kind === undefined || entry.kind === filter.kind) &&
+      (filter.slotId === undefined || entry.slotId === filter.slotId) &&
+      (filter.approvalId === undefined || entry.approvalId === filter.approvalId) &&
+      (filter.actor === undefined || entry.actor === filter.actor) &&
+      extensionWithinTimeWindow(entry.at, filter.window),
+  );
+}
+
+/**
+ * One cursor page of alarm activity. Entries are ordered by sequence number.
+ * Without `after`, pages walk backward from the newest matched entry toward
+ * older ones (bounded above by `before` when supplied); with `after`, pages
+ * walk forward oldest first. `limit`, `before` and `after` are validated
+ * against the same closed bounds the observation routes accept.
+ */
+export function pageExtensionAlarmActivity(
+  observation: WorkbenchExtensionObservation | null,
+  query: WorkbenchExtensionAlarmActivityPageQuery,
+): WorkbenchExtensionAlarmActivityPage {
+  if (
+    !Number.isSafeInteger(query.limit) ||
+    query.limit < 1 ||
+    query.limit > MAX_EXTENSION_OBSERVATION_LIMIT
+  ) {
+    throw new NovaError(
+      'E_VIEW_BAD_INPUT',
+      `limit must be an integer between 1 and ${MAX_EXTENSION_OBSERVATION_LIMIT}`,
+    );
+  }
+  if (query.before !== undefined && (!Number.isSafeInteger(query.before) || query.before < 1)) {
+    throw new NovaError('E_VIEW_BAD_INPUT', 'before must be a positive integer');
+  }
+  if (query.after !== undefined && (!Number.isSafeInteger(query.after) || query.after < 0)) {
+    throw new NovaError('E_VIEW_BAD_INPUT', 'after must be a non-negative integer');
+  }
+  if (query.before !== undefined && query.after !== undefined && query.after >= query.before) {
+    throw new NovaError('E_VIEW_BAD_INPUT', 'after must be less than before');
+  }
+  if (
+    query.activity !== undefined &&
+    !(WORKBENCH_EXTENSION_ALARM_ACTIVITY_ACTIONS as readonly string[]).includes(query.activity)
+  ) {
+    throw new NovaError(
+      'E_VIEW_BAD_INPUT',
+      `activity must be one of ${WORKBENCH_EXTENSION_ALARM_ACTIVITY_ACTIONS.join(', ')}`,
+    );
+  }
+  if (
+    query.kind !== undefined &&
+    !(WORKBENCH_EXTENSION_ALARM_ACTIVITY_KINDS as readonly string[]).includes(query.kind)
+  ) {
+    throw new NovaError(
+      'E_VIEW_BAD_INPUT',
+      `kind must be one of ${WORKBENCH_EXTENSION_ALARM_ACTIVITY_KINDS.join(', ')}`,
+    );
+  }
+  for (const [name, value] of [
+    ['slotId', query.slotId],
+    ['approvalId', query.approvalId],
+    ['actor', query.actor],
+  ] as const) {
+    if (value !== undefined && value.length === 0) {
+      throw new NovaError('E_VIEW_BAD_INPUT', `${name} must be a non-empty string`);
+    }
+  }
+  if (observation === null) {
+    return {
+      activity: [],
+      limit: query.limit,
+      total: 0,
+      before: query.before ?? null,
+      after: query.after ?? null,
+      hasOlder: false,
+      hasNewer: false,
+      olderCursor: null,
+      newerCursor: null,
+    };
+  }
+  const matched = [...filterExtensionAlarmActivity(observation, query)].sort(
+    (left, right) => left.sequence - right.sequence,
+  );
+  const bounded =
+    query.after === undefined
+      ? query.before === undefined
+        ? matched
+        : matched.filter((entry) => entry.sequence < query.before!)
+      : matched.filter(
+          (entry) =>
+            entry.sequence > query.after! &&
+            (query.before === undefined || entry.sequence < query.before),
+        );
+  const activity =
+    query.after === undefined
+      ? bounded.slice(Math.max(0, bounded.length - query.limit))
+      : bounded.slice(0, query.limit);
+  const first = activity[0];
+  const last = activity[activity.length - 1];
+  const hasOlder =
+    first !== undefined && matched.some((entry) => entry.sequence < first.sequence);
+  const hasNewer =
+    last !== undefined && matched.some((entry) => entry.sequence > last.sequence);
+  return {
+    activity,
+    limit: query.limit,
+    total: matched.length,
+    before: query.before ?? null,
+    after: query.after ?? null,
+    hasOlder,
+    hasNewer,
+    olderCursor: hasOlder && first !== undefined ? first.sequence : null,
+    newerCursor: hasNewer && last !== undefined ? last.sequence : null,
+  };
+}
+
+/** Render one alarm activity CSV or NDJSON export with stable column order. */
+function workbenchAlarmActivityCsvCell(value: string | number | null | undefined): string {
+  if (value === null || value === undefined) return '';
+  const text = String(value);
+  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+}
+
+/**
+ * Render alarm activity entries for download. CSV always carries its header
+ * row; NDJSON emits one JSON object per line and is empty without entries.
+ */
+export function renderWorkbenchExtensionAlarmActivityExport(
+  entries: readonly WorkbenchExtensionAlarmActivityObservation[],
+  format: WorkbenchExtensionAlarmActivityExportFormat,
+): string {
+  if (format === 'ndjson') {
+    return entries.length === 0 ? '' : `${entries.map((entry) => JSON.stringify(entry)).join('\n')}\n`;
+  }
+  const lines = ['sequence,at,activity,kind,slotId,approvalId,deadlineAt,actor,snoozedUntil'];
+  for (const entry of entries) {
+    lines.push(
+      [
+        workbenchAlarmActivityCsvCell(entry.sequence),
+        workbenchAlarmActivityCsvCell(entry.at),
+        workbenchAlarmActivityCsvCell(entry.activity),
+        workbenchAlarmActivityCsvCell(entry.kind),
+        workbenchAlarmActivityCsvCell(entry.slotId),
+        workbenchAlarmActivityCsvCell(entry.approvalId),
+        workbenchAlarmActivityCsvCell(entry.deadlineAt),
+        workbenchAlarmActivityCsvCell(entry.actor),
+        workbenchAlarmActivityCsvCell(entry.snoozedUntil),
+      ].join(','),
+    );
+  }
+  return `${lines.join('\n')}\n`;
 }
 
 /** The newest `limit` lifecycle events, oldest first, or none when unconfigured. */

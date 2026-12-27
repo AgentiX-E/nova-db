@@ -177,6 +177,7 @@ function fakeLifecycle(seenLimits: number[] = []): ExtensionLifecycleSurface {
     approvalAlarmActivity: () => ({
       activity: [
         {
+          sequence: 1,
           activity: 'acknowledged',
           kind: 'near-due',
           approvalId: 'approval-pending',
@@ -549,6 +550,7 @@ test('observeExtensionLifecycle projects lifecycle state, closed slots, events a
   });
   assert.deepEqual(observation.alarmActivity, [
     {
+      sequence: 1,
       activity: 'acknowledged',
       kind: 'near-due',
       approvalId: 'approval-pending',

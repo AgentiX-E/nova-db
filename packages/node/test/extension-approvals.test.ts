@@ -384,7 +384,7 @@ test('approval settings parser enforces closed shape and materialises default ac
   assert.equal(MIN_EXTENSION_APPROVAL_TTL_MS, 1_000);
   assert.equal(MAX_EXTENSION_APPROVAL_TTL_MS, 604_800_000);
   assert.equal(EXTENSION_APPROVAL_FILE, 'extension-approvals.json');
-  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 10);
+  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 11);
 
   const defaults = parseExtensionApprovalSettings({ gate: sampleGate });
   assert.equal(defaults.gate, sampleGate);
@@ -2389,7 +2389,7 @@ test('schema 1 approval ledgers load with derived signatures and rewrite as sche
       schema: number;
       records: readonly Record<string, unknown>[];
     };
-    assert.equal(written.schema, 10);
+    assert.equal(written.schema, 11);
     assert.equal(written.records[0]?.['requiredApprovals'], 1);
     assert.deepEqual(written.records[0]?.['signatures'], [
       { approver: 'carol', decidedAt: 1_101 },

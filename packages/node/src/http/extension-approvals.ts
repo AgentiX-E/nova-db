@@ -133,7 +133,7 @@ export const MAX_EXTENSION_APPROVAL_RECORDS = 500;
 export const EXTENSION_APPROVAL_FILE = 'extension-approvals.json';
 
 /** Schema version written to a ledger file. */
-export const EXTENSION_APPROVAL_STORE_SCHEMA = 10;
+export const EXTENSION_APPROVAL_STORE_SCHEMA = 11;
 
 /** Oldest ledger schema still accepted on read; schema 1 records gain a derived single signature. */
 const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA = 1;
@@ -161,6 +161,9 @@ const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V8 = 8;
 
 /** Schema 9 ledgers lack the bounded alarm activity timeline and read with none recorded. */
 const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V9 = 9;
+
+/** Schema 10 ledgers hold an unsequenced alarm activity timeline; reads number entries oldest first. */
+const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V10 = 10;
 
 /** How long a pending approval stays actionable when no TTL is configured. */
 export const DEFAULT_EXTENSION_APPROVAL_TTL_MS = 86_400_000;
@@ -509,6 +512,8 @@ export type ExtensionApprovalAlarmActivityKind = 'acknowledged' | 'snoozed';
 
 /** One durable entry of the approval alarm activity timeline. */
 export interface ExtensionApprovalAlarmActivity {
+  /** Monotonic ledger-wide sequence number; newer entries have larger values. */
+  readonly sequence: number;
   /** Operator action recorded by this entry. */
   readonly activity: ExtensionApprovalAlarmActivityKind;
   /** Alarm kind the operator acted on. */
@@ -545,6 +550,73 @@ export interface ExtensionApprovalAlarmMetrics {
   readonly snoozes: number;
   /** Per-actor counts ordered by total descending, then actor ascending with `null` last. */
   readonly actors: readonly ExtensionApprovalAlarmActorCount[];
+}
+
+/** Filter fields shared by alarm activity pages and exports. */
+export interface ExtensionApprovalAlarmActivityFilter {
+  /** Operator action to include; omitted includes both. */
+  readonly activity?: ExtensionApprovalAlarmActivityKind;
+  /** Alarm kind to include; omitted includes both. */
+  readonly kind?: ExtensionApprovalAlarmKind;
+  /** Slot to include; omitted includes every slot. */
+  readonly slotId?: string;
+  /** Approval id to include; omitted includes every approval. */
+  readonly approvalId?: string;
+  /** Exact actor to include; omitted includes named and unnamed actions. */
+  readonly actor?: string;
+  /** Inclusive lower bound on the activity timestamp. */
+  readonly since?: number;
+  /** Inclusive upper bound on the activity timestamp. */
+  readonly until?: number;
+}
+
+/** Query for one cursor page of alarm activity, oldest first within the page. */
+export interface ExtensionApprovalAlarmActivityPageQuery
+  extends ExtensionApprovalAlarmActivityFilter {
+  /** Page size; defaults to and may not exceed `MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY`. */
+  readonly limit?: number;
+  /** Exclusive sequence upper bound for walking toward older entries. */
+  readonly before?: number;
+  /** Exclusive sequence lower bound for walking toward newer entries. */
+  readonly after?: number;
+}
+
+/** Cursor metadata of one alarm activity page. */
+export interface ExtensionApprovalAlarmActivityPageInfo {
+  readonly limit: number;
+  /** Matching retained entries before cursor bounds are applied. */
+  readonly total: number;
+  readonly before: number | null;
+  readonly after: number | null;
+  readonly hasOlder: boolean;
+  readonly hasNewer: boolean;
+  /** Pass as `before` to fetch entries older than this page, or `null`. */
+  readonly olderCursor: number | null;
+  /** Pass as `after` to fetch entries newer than this page, or `null`. */
+  readonly newerCursor: number | null;
+}
+
+/** One filtered, cursor-bounded page of alarm activity plus whole-timeline metrics. */
+export interface ExtensionApprovalAlarmActivityPage {
+  readonly activity: readonly ExtensionApprovalAlarmActivity[];
+  readonly metrics: ExtensionApprovalAlarmMetrics;
+  readonly page: ExtensionApprovalAlarmActivityPageInfo;
+}
+
+/** Serialisation formats accepted by alarm activity exports. */
+export const EXTENSION_APPROVAL_ALARM_ACTIVITY_EXPORT_FORMATS = Object.freeze([
+  'csv',
+  'ndjson',
+] as const);
+
+/** One serialisation format for an alarm activity export. */
+export type ExtensionApprovalAlarmActivityExportFormat =
+  (typeof EXTENSION_APPROVAL_ALARM_ACTIVITY_EXPORT_FORMATS)[number];
+
+/** Parsed export query: filters plus the selected serialisation format. */
+export interface ExtensionApprovalAlarmActivityExportQuery
+  extends ExtensionApprovalAlarmActivityFilter {
+  readonly format: ExtensionApprovalAlarmActivityExportFormat;
 }
 
 /** A port a deployment implements to approve lifecycle actions. */
@@ -2567,6 +2639,189 @@ export function parseExtensionApprovalAlarmActivityLimit(url: URL): number | und
   return limit;
 }
 
+/** Parse and validate the shared alarm activity filter query parameters. */
+function parseAlarmActivityFilterQuery(url: URL): ExtensionApprovalAlarmActivityFilter {
+  const activityRaw = url.searchParams.get('activity');
+  let activity: ExtensionApprovalAlarmActivityKind | undefined;
+  if (activityRaw !== null) {
+    if (activityRaw !== 'acknowledged' && activityRaw !== 'snoozed') {
+      throw new NovaError('E_VALIDATION_FAILED', 'activity must be acknowledged or snoozed');
+    }
+    activity = activityRaw;
+  }
+  const kindRaw = url.searchParams.get('kind');
+  let kind: ExtensionApprovalAlarmKind | undefined;
+  if (kindRaw !== null) {
+    if (kindRaw !== 'near-due' && kindRaw !== 'expired') {
+      throw new NovaError('E_VALIDATION_FAILED', 'kind must be near-due or expired');
+    }
+    kind = kindRaw;
+  }
+  const slotRaw = url.searchParams.get('slotId');
+  let slotId: string | undefined;
+  if (slotRaw !== null) {
+    if (!EXTENSION_SLOT_IDS.includes(slotRaw)) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `slotId must be one of ${EXTENSION_SLOT_IDS.join(', ')}`,
+      );
+    }
+    slotId = slotRaw;
+  }
+  const approvalRaw = url.searchParams.get('approvalId');
+  let approvalId: string | undefined;
+  if (approvalRaw !== null) {
+    if (approvalRaw.length === 0 || approvalRaw.length > MAX_APPROVAL_ID_LENGTH) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `approvalId must be a non-empty string of at most ${MAX_APPROVAL_ID_LENGTH} characters`,
+      );
+    }
+    approvalId = approvalRaw;
+  }
+  const actorRaw = url.searchParams.get('actor');
+  let actor: string | undefined;
+  if (actorRaw !== null) {
+    if (actorRaw.length === 0 || actorRaw.length > MAX_DECIDER_LENGTH) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `actor must be a non-empty string of at most ${MAX_DECIDER_LENGTH} characters`,
+      );
+    }
+    actor = actorRaw;
+  }
+  const bounds: { since?: number; until?: number } = {};
+  for (const name of ['since', 'until'] as const) {
+    const raw = url.searchParams.get(name);
+    if (raw === null) continue;
+    if (!/^\d+$/.test(raw)) {
+      throw new NovaError('E_VALIDATION_FAILED', `${name} must be a non-negative integer`);
+    }
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value)) {
+      throw new NovaError('E_VALIDATION_FAILED', `${name} must be a non-negative integer`);
+    }
+    bounds[name] = value;
+  }
+  if (bounds.since !== undefined && bounds.until !== undefined && bounds.since > bounds.until) {
+    throw new NovaError('E_VALIDATION_FAILED', 'since must not be after until');
+  }
+  return {
+    ...(activity === undefined ? {} : { activity }),
+    ...(kind === undefined ? {} : { kind }),
+    ...(slotId === undefined ? {} : { slotId }),
+    ...(approvalId === undefined ? {} : { approvalId }),
+    ...(actor === undefined ? {} : { actor }),
+    ...bounds,
+  };
+}
+
+function parseAlarmActivityCursor(url: URL, name: 'before' | 'after'): number | undefined {
+  const raw = url.searchParams.get(name);
+  if (raw === null) return undefined;
+  const minimum = name === 'before' ? 1 : 0;
+  if (!/^\d+$/.test(raw)) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `${name} must be ${name === 'before' ? 'a positive' : 'a non-negative'} integer`,
+    );
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < minimum) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `${name} must be ${name === 'before' ? 'a positive' : 'a non-negative'} integer`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Parse every filter and cursor parameter of the alarm activity read route.
+ * Unknown keys are rejected by the HTTP router before this parser runs.
+ */
+export function parseExtensionApprovalAlarmActivityQuery(
+  url: URL,
+): ExtensionApprovalAlarmActivityPageQuery {
+  const limit = parseExtensionApprovalAlarmActivityLimit(url);
+  const before = parseAlarmActivityCursor(url, 'before');
+  const after = parseAlarmActivityCursor(url, 'after');
+  if (before !== undefined && after !== undefined && after >= before) {
+    throw new NovaError('E_VALIDATION_FAILED', 'after must be less than before');
+  }
+  const filter = parseAlarmActivityFilterQuery(url);
+  return {
+    ...filter,
+    ...(limit === undefined ? {} : { limit }),
+    ...(before === undefined ? {} : { before }),
+    ...(after === undefined ? {} : { after }),
+  };
+}
+
+/** Parse the alarm activity export query, including the serialisation format. */
+export function parseExtensionApprovalAlarmActivityExportQuery(
+  url: URL,
+): ExtensionApprovalAlarmActivityExportQuery {
+  const formatRaw = url.searchParams.get('format') ?? 'csv';
+  if (formatRaw !== 'csv' && formatRaw !== 'ndjson') {
+    throw new NovaError('E_VALIDATION_FAILED', 'format must be csv or ndjson');
+  }
+  return { format: formatRaw, ...parseAlarmActivityFilterQuery(url) };
+}
+
+/** Render one RFC 4180 CSV cell, quoting commas, quotes and line breaks. */
+function alarmActivityCsvCell(value: string | number | undefined): string {
+  if (value === undefined) return '';
+  const text = String(value);
+  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+}
+
+/**
+ * Render alarm activity entries as RFC 4180 CSV with a stable header row.
+ * Entries keep the given order; unnamed actors and acknowledgements leave
+ * their optional columns empty.
+ */
+export function renderExtensionApprovalAlarmActivityCsv(
+  entries: readonly ExtensionApprovalAlarmActivity[],
+): string {
+  const lines = [
+    'sequence,at,activity,kind,slotId,approvalId,deadlineAt,actor,snoozedUntil',
+  ];
+  for (const entry of entries) {
+    lines.push(
+      [
+        alarmActivityCsvCell(entry.sequence),
+        alarmActivityCsvCell(entry.at),
+        alarmActivityCsvCell(entry.activity),
+        alarmActivityCsvCell(entry.kind),
+        alarmActivityCsvCell(entry.slotId),
+        alarmActivityCsvCell(entry.approvalId),
+        alarmActivityCsvCell(entry.deadlineAt),
+        alarmActivityCsvCell(entry.actor),
+        alarmActivityCsvCell(entry.snoozedUntil),
+      ].join(','),
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/** Render alarm activity entries as newline-delimited JSON, oldest first. */
+export function renderExtensionApprovalAlarmActivityNdjson(
+  entries: readonly ExtensionApprovalAlarmActivity[],
+): string {
+  return entries.length === 0 ? '' : `${entries.map((entry) => JSON.stringify(entry)).join('\n')}\n`;
+}
+
+/** Render one alarm activity export in the requested serialisation format. */
+export function renderExtensionApprovalAlarmActivityExport(
+  entries: readonly ExtensionApprovalAlarmActivity[],
+  format: ExtensionApprovalAlarmActivityExportFormat,
+): string {
+  return format === 'csv'
+    ? renderExtensionApprovalAlarmActivityCsv(entries)
+    : renderExtensionApprovalAlarmActivityNdjson(entries);
+}
+
 /** Validate an alarm acknowledgement body. */
 export function parseExtensionApprovalAlarmAckBody(body: unknown): ExtensionApprovalAlarmAckBody {
   if (!isPlainObject(body)) invalid('body must be a JSON object');
@@ -3388,14 +3643,33 @@ function compareAlarmActors(
   return left.actor > right.actor ? 1 : 0;
 }
 
+/** Stored alarm activity fields before the ledger assigns or validates a sequence. */
+interface ParsedStoredAlarmActivity {
+  readonly sequence?: number;
+  readonly activity: ExtensionApprovalAlarmActivityKind;
+  readonly kind: ExtensionApprovalAlarmKind;
+  readonly approvalId: string;
+  readonly slotId: string;
+  readonly deadlineAt: number;
+  readonly at: number;
+  readonly actor?: string;
+  readonly snoozedUntil?: number;
+}
+
 /**
  * Parse one stored alarm activity entry; any deviation answers `null` so the
  * caller fails the whole ledger as corrupt instead of dropping history.
+ * Schema 11 entries must carry a positive sequence; schema 10 entries must not,
+ * and the reader numbers them oldest first while migrating.
  */
-function parseStoredAlarmActivityEntry(value: unknown): ExtensionApprovalAlarmActivity | null {
+function parseStoredAlarmActivityEntry(
+  value: unknown,
+  requireSequence: boolean,
+): ParsedStoredAlarmActivity | null {
   if (!isPlainObject(value)) return null;
   for (const key of Object.keys(value)) {
     if (
+      key !== 'sequence' &&
       key !== 'activity' &&
       key !== 'kind' &&
       key !== 'approvalId' &&
@@ -3407,6 +3681,20 @@ function parseStoredAlarmActivityEntry(value: unknown): ExtensionApprovalAlarmAc
     ) {
       return null;
     }
+  }
+  let sequence: number | undefined;
+  if (requireSequence) {
+    const rawSequence = value['sequence'];
+    if (
+      typeof rawSequence !== 'number' ||
+      !Number.isSafeInteger(rawSequence) ||
+      rawSequence < 1
+    ) {
+      return null;
+    }
+    sequence = rawSequence;
+  } else if ('sequence' in value) {
+    return null;
   }
   const activity = value['activity'];
   if (activity !== 'acknowledged' && activity !== 'snoozed') return null;
@@ -3434,17 +3722,19 @@ function parseStoredAlarmActivityEntry(value: unknown): ExtensionApprovalAlarmAc
     return null;
   }
   const snoozedUntil = value['snoozedUntil'];
+  const base: ParsedStoredAlarmActivity = {
+    ...(sequence === undefined ? {} : { sequence }),
+    activity,
+    kind,
+    approvalId,
+    slotId,
+    deadlineAt,
+    at,
+    ...(actor === undefined ? {} : { actor }),
+  };
   if (activity === 'acknowledged') {
     if (snoozedUntil !== undefined) return null;
-    return Object.freeze({
-      activity,
-      kind,
-      approvalId,
-      slotId,
-      deadlineAt,
-      at,
-      ...(actor === undefined ? {} : { actor }),
-    });
+    return base;
   }
   if (
     typeof snoozedUntil !== 'number' ||
@@ -3453,16 +3743,7 @@ function parseStoredAlarmActivityEntry(value: unknown): ExtensionApprovalAlarmAc
   ) {
     return null;
   }
-  return Object.freeze({
-    activity,
-    kind,
-    approvalId,
-    slotId,
-    deadlineAt,
-    at,
-    snoozedUntil,
-    ...(actor === undefined ? {} : { actor }),
-  });
+  return { ...base, snoozedUntil };
 }
 
 /** Contents of one ledger document: the approval records and the alarm activity timeline. */
@@ -3524,16 +3805,10 @@ export class ExtensionApprovalStore {
     }
     if (
       !isPlainObject(parsed) ||
-      (parsed['schema'] !== EXTENSION_APPROVAL_STORE_SCHEMA &&
-        parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V9 &&
-        parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V8 &&
-        parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V7 &&
-        parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V6 &&
-        parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V5 &&
-        parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V4 &&
-        parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V3 &&
-        parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V2 &&
-        parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA) ||
+      typeof parsed['schema'] !== 'number' ||
+      !Number.isInteger(parsed['schema']) ||
+      parsed['schema'] < LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA ||
+      parsed['schema'] > EXTENSION_APPROVAL_STORE_SCHEMA ||
       !Array.isArray(parsed['records'])
     ) {
       throw new NovaError(
@@ -3559,7 +3834,7 @@ export class ExtensionApprovalStore {
     }
     const alarmActivityRaw = parsed['alarmActivity'];
     const alarmActivity: ExtensionApprovalAlarmActivity[] = [];
-    if (schema < EXTENSION_APPROVAL_STORE_SCHEMA) {
+    if (schema < LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V10) {
       if (alarmActivityRaw !== undefined) {
         throw new NovaError(
           'E_EXTENSION_APPROVAL_STORE_CORRUPT',
@@ -3575,8 +3850,10 @@ export class ExtensionApprovalStore {
           { file: this.#file },
         );
       }
-      for (const entry of alarmActivityRaw) {
-        const parsedEntry = parseStoredAlarmActivityEntry(entry);
+      const sequenced = schema === EXTENSION_APPROVAL_STORE_SCHEMA;
+      let previousSequence = 0;
+      for (let index = 0; index < alarmActivityRaw.length; index += 1) {
+        const parsedEntry = parseStoredAlarmActivityEntry(alarmActivityRaw[index], sequenced);
         if (parsedEntry === null) {
           throw new NovaError(
             'E_EXTENSION_APPROVAL_STORE_CORRUPT',
@@ -3584,7 +3861,30 @@ export class ExtensionApprovalStore {
             { file: this.#file },
           );
         }
-        alarmActivity.push(parsedEntry);
+        const sequence = sequenced ? (parsedEntry.sequence as number) : index + 1;
+        if (sequenced && sequence <= previousSequence) {
+          throw new NovaError(
+            'E_EXTENSION_APPROVAL_STORE_CORRUPT',
+            `extension approval ledger ${this.#file} has unordered alarm activity sequences`,
+            { file: this.#file },
+          );
+        }
+        previousSequence = sequence;
+        alarmActivity.push(
+          Object.freeze({
+            sequence,
+            activity: parsedEntry.activity,
+            kind: parsedEntry.kind,
+            approvalId: parsedEntry.approvalId,
+            slotId: parsedEntry.slotId,
+            deadlineAt: parsedEntry.deadlineAt,
+            at: parsedEntry.at,
+            ...(parsedEntry.actor === undefined ? {} : { actor: parsedEntry.actor }),
+            ...(parsedEntry.snoozedUntil === undefined
+              ? {}
+              : { snoozedUntil: parsedEntry.snoozedUntil }),
+          }),
+        );
       }
     }
     return Object.freeze({
@@ -4778,9 +5078,167 @@ export class ExtensionApprovalLedger {
     });
   }
 
+  /**
+   * Filtered cursor page of the retained alarm activity timeline. Entries are
+   * ordered by sequence ascending. Without `after`, pages walk backward from
+   * the newest matched entry (bounded above by `before` when supplied); with
+   * `after`, pages walk forward oldest first. `limit` defaults to and may not
+   * exceed `MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY`; malformed bounds answer
+   * `E_VALIDATION_FAILED`.
+   */
+  alarmActivityPage(
+    query: ExtensionApprovalAlarmActivityPageQuery = {},
+  ): ExtensionApprovalAlarmActivityPage {
+    const limit = query.limit ?? MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY;
+    if (
+      typeof limit !== 'number' ||
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `limit must be an integer in [1, ${MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY}]`,
+      );
+    }
+    if (
+      query.before !== undefined &&
+      (typeof query.before !== 'number' ||
+        !Number.isSafeInteger(query.before) ||
+        query.before < 1)
+    ) {
+      throw new NovaError('E_VALIDATION_FAILED', 'before must be a positive integer');
+    }
+    if (
+      query.after !== undefined &&
+      (typeof query.after !== 'number' ||
+        !Number.isSafeInteger(query.after) ||
+        query.after < 0)
+    ) {
+      throw new NovaError('E_VALIDATION_FAILED', 'after must be a non-negative integer');
+    }
+    if (
+      query.before !== undefined &&
+      query.after !== undefined &&
+      query.after >= query.before
+    ) {
+      throw new NovaError('E_VALIDATION_FAILED', 'after must be less than before');
+    }
+    if (
+      query.activity !== undefined &&
+      query.activity !== 'acknowledged' &&
+      query.activity !== 'snoozed'
+    ) {
+      throw new NovaError('E_VALIDATION_FAILED', 'activity must be acknowledged or snoozed');
+    }
+    if (
+      query.kind !== undefined &&
+      query.kind !== 'near-due' &&
+      query.kind !== 'expired'
+    ) {
+      throw new NovaError('E_VALIDATION_FAILED', 'kind must be near-due or expired');
+    }
+    if (
+      query.slotId !== undefined &&
+      (typeof query.slotId !== 'string' || !EXTENSION_SLOT_IDS.includes(query.slotId))
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `slotId must be one of ${EXTENSION_SLOT_IDS.join(', ')}`,
+      );
+    }
+    if (
+      query.approvalId !== undefined &&
+      (typeof query.approvalId !== 'string' ||
+        query.approvalId.length === 0 ||
+        query.approvalId.length > MAX_APPROVAL_ID_LENGTH)
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `approvalId must be a non-empty string of at most ${MAX_APPROVAL_ID_LENGTH} characters`,
+      );
+    }
+    if (
+      query.actor !== undefined &&
+      (typeof query.actor !== 'string' ||
+        query.actor.length === 0 ||
+        query.actor.length > MAX_DECIDER_LENGTH)
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `actor must be a non-empty string of at most ${MAX_DECIDER_LENGTH} characters`,
+      );
+    }
+    for (const [name, value] of [
+      ['since', query.since],
+      ['until', query.until],
+    ] as const) {
+      if (
+        value !== undefined &&
+        (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)
+      ) {
+        throw new NovaError('E_VALIDATION_FAILED', `${name} must be a non-negative integer`);
+      }
+    }
+    if (
+      query.since !== undefined &&
+      query.until !== undefined &&
+      query.since > query.until
+    ) {
+      throw new NovaError('E_VALIDATION_FAILED', 'since must not be after until');
+    }
+    this.#refresh();
+    const matched = this.#alarmActivity.filter(
+      (entry) =>
+        (query.activity === undefined || entry.activity === query.activity) &&
+        (query.kind === undefined || entry.kind === query.kind) &&
+        (query.slotId === undefined || entry.slotId === query.slotId) &&
+        (query.approvalId === undefined || entry.approvalId === query.approvalId) &&
+        (query.actor === undefined || entry.actor === query.actor) &&
+        (query.since === undefined || entry.at >= query.since) &&
+        (query.until === undefined || entry.at <= query.until),
+    );
+    const bounded =
+      query.after === undefined
+        ? query.before === undefined
+          ? matched
+          : matched.filter((entry) => entry.sequence < (query.before as number))
+        : matched.filter(
+            (entry) =>
+              entry.sequence > (query.after as number) &&
+              (query.before === undefined || entry.sequence < query.before),
+          );
+    const activity =
+      query.after === undefined
+        ? bounded.slice(Math.max(0, bounded.length - limit))
+        : bounded.slice(0, limit);
+    const first = activity[0];
+    const last = activity[activity.length - 1];
+    const hasOlder =
+      first !== undefined && matched.some((entry) => entry.sequence < first.sequence);
+    const hasNewer =
+      last !== undefined && matched.some((entry) => entry.sequence > last.sequence);
+    return Object.freeze({
+      activity: Object.freeze([...activity]),
+      metrics: this.alarmMetrics(),
+      page: Object.freeze({
+        limit,
+        total: matched.length,
+        before: query.before ?? null,
+        after: query.after ?? null,
+        hasOlder,
+        hasNewer,
+        olderCursor: hasOlder && first !== undefined ? first.sequence : null,
+        newerCursor: hasNewer && last !== undefined ? last.sequence : null,
+      }),
+    });
+  }
+
   /** Append one activity entry, evicting the oldest once the timeline cap is reached. */
-  #appendAlarmActivity(entry: ExtensionApprovalAlarmActivity): void {
-    const next = [...this.#alarmActivity, Object.freeze(entry)];
+  #appendAlarmActivity(entry: Omit<ExtensionApprovalAlarmActivity, 'sequence'>): void {
+    const last = this.#alarmActivity[this.#alarmActivity.length - 1];
+    const sequence = last === undefined ? 1 : last.sequence + 1;
+    const next = [...this.#alarmActivity, Object.freeze({ sequence, ...entry })];
     if (next.length > MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY) {
       next.splice(0, next.length - MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY);
     }

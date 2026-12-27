@@ -213,6 +213,22 @@
         <ul id="extensions-approvals" aria-labelledby="extensions-approvals-heading"></ul>
         <h3 id="extensions-alarm-activity-heading">Alarm activity</h3>
         <p id="extensions-alarm-summary" class="extensions-summary"></p>
+        <div class="extensions-alarm-controls">
+          <label for="extensions-alarm-filter-activity">Activity</label>
+          <select id="extensions-alarm-filter-activity">
+            <option value="">All</option>
+            <option value="acknowledged">Acknowledged</option>
+            <option value="snoozed">Snoozed</option>
+          </select>
+          <label for="extensions-alarm-filter-kind">Alarm</label>
+          <select id="extensions-alarm-filter-kind">
+            <option value="">All</option>
+            <option value="near-due">Near due</option>
+            <option value="expired">Expired</option>
+          </select>
+          <button id="extensions-alarm-load-older" type="button" disabled>Load older</button>
+          <a id="extensions-alarm-export" href="/workbench/extensions/alarm-activity/export?format=csv" download>Export CSV</a>
+        </div>
         <ol id="extensions-alarm-activity" class="extensions-timeline" aria-labelledby="extensions-alarm-activity-heading"></ol>
         <h4 id="extensions-alarm-events-heading">Live alarm events</h4>
         <ol id="extensions-alarm-events" class="extensions-timeline" aria-labelledby="extensions-alarm-events-heading"></ol>

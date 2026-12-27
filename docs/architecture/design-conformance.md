@@ -6626,6 +6626,50 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6ci corrections (sequenced alarm activity pages and exports)
+
+- **Implementation.** `packages/node/src/http/extension-approvals.ts` raises
+  `EXTENSION_APPROVAL_STORE_SCHEMA` to 11 and adds `sequence` to
+  `ExtensionApprovalAlarmActivity`. Schema 11 reads require positive strictly increasing sequences; schema 10
+  reads number entries oldest first and the next write upgrades; schemas below 10 still reject an activity
+  timeline. `#appendAlarmActivity` continues the sequence past eviction. `alarmActivityPage(query)` filters by
+  `activity`, `kind`, `slotId`, `approvalId`, `actor`, `since` and `until`, bounds pages with exclusive
+  `before`/`after` cursors and a `limit` in `[1, 500]` (default 500), and returns `{activity, metrics, page}` with
+  `total`, `hasOlder`, `hasNewer`, `olderCursor` and `newerCursor`; `metrics` stays whole-timeline. Exports use
+  `renderExtensionApprovalAlarmActivityCsv` (RFC 4180 quoting, stable header), `renderExtensionApprovalAlarmActivityNdjson`
+  and `renderExtensionApprovalAlarmActivityExport`; parsers are `parseExtensionApprovalAlarmActivityQuery` and
+  `parseExtensionApprovalAlarmActivityExportQuery`. `extension-lifecycle.ts` adds `approvalAlarmActivityPage`;
+  `server.ts` extends `GET /control/extensions/lifecycle/approvals/alarms/activity` and adds
+  `GET /control/extensions/lifecycle/approvals/alarms/activity/export` (`format=csv|ndjson`, raw attachment with
+  content type, `content-disposition` and `x-nova-applied`). `extension-observation.ts` projects `sequence`.
+- **Workbench.** `packages/extensions/workbench/src/observability.ts` adds
+  `WORKBENCH_EXTENSION_ALARM_ACTIVITY_ACTIONS`, `WORKBENCH_EXTENSION_ALARM_ACTIVITY_KINDS`,
+  `WorkbenchExtensionAlarmActivityFilter`, `WorkbenchExtensionAlarmActivityPageQuery`,
+  `WorkbenchExtensionAlarmActivityPage`, `WORKBENCH_EXTENSION_ALARM_ACTIVITY_EXPORT_FORMATS`,
+  `filterExtensionAlarmActivity`, `pageExtensionAlarmActivity` and
+  `renderWorkbenchExtensionAlarmActivityExport`; `WorkbenchExtensionAlarmActivityObservation` gains `sequence`.
+  `gateway.ts` adds `GET /workbench/extensions/alarm-activity` (limit 1-200, default 50, same filters and cursors)
+  and `GET /workbench/extensions/alarm-activity/export`. The reference page adds the `Activity` and `Alarm`
+  selects, `Load older`, `Export CSV`, sequenced timeline entries and live handling that refreshes an active
+  filter and falls back to the observation overview when filters are cleared.
+- **Tests and evidence.** `packages/node/test/extension-approval-alarm-activity-page.test.ts` adds 3 tests over
+  filtered ledger pages, cursor walks, validation matrices, CSV/NDJSON escaping, the real HTTP activity and
+  export routes and the lifecycle surface; the schema 11 migration and corruption matrix is covered in
+  `extension-approval-alarm-activity.test.ts`; `packages/extensions/workbench/test/extension-observability.test.ts`
+  adds 3 tests (38 in the file) over Workbench filtering, paging, validation, export rendering and both gateway
+  routes; the Chromium panel test filters the timeline, checks the export link and restores the unfiltered view.
+  `npm run verify` exits 0 with 1431 tests (1430 pass, one `psql` skip, zero fail), 161/161 files at or above 95
+  percent in every dimension (130 at 100 percent; Workbench `gateway.ts` and `observability.ts` 100/100/100/100,
+  `extension-observation.ts` 100/100/100/100, `extension-approvals.ts` 99.96/99.96/100/99.2,
+  `extension-lifecycle.ts` 99.65/99.65/100/98.95, `server.ts` 99.59/99.59/100/98.58), lint clean across 383
+  modules and layout gate 11 packages with zero deviations. `npm run verify:sparql` readback is unchanged
+  (positiveSyntax 68/68, negativeSyntax 41/41, queryEvaluation 327/332 with four RIF unsupported,
+  updateSyntaxPositive 42/42, updateSyntaxNegative 21/21, updateEvaluation 94/94; entailment rdfs 36/36, d 1/1,
+  owl-direct 18/18, owl-rdf-based 8/8).
+- **Honest remaining.** Bounded replay of pushed Workbench alarm frames, persistent histograms and cross-node
+  aggregation, external approval platform SLA policy sync, conditional quorum escalation, distributed ledger
+  consensus and the SuperAdmin control plane remain open.
+
 ## D-N6ch corrections (Workbench alarm push frames and quiet windows)
 
 - **Implementation.** `packages/extensions/workbench/src/observability.ts` adds the closed

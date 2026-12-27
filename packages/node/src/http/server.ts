@@ -123,8 +123,10 @@ import { createSparqlGraphLoader } from './sparql-loader.ts';
 import {
   DEFAULT_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS,
   parseExtensionApprovalAlarmAckBody,
-  parseExtensionApprovalAlarmActivityLimit,
+  parseExtensionApprovalAlarmActivityExportQuery,
+  parseExtensionApprovalAlarmActivityQuery,
   parseExtensionApprovalAlarmSnoozeBody,
+  renderExtensionApprovalAlarmActivityExport,
 } from './extension-approvals.ts';
 import { EXTENSION_APPROVAL_ALARM_OUTBOX_FILE } from './extension-alarm-outbox.ts';
 import {
@@ -209,7 +211,28 @@ const JOBS_QUERY_KEYS = new Set(['cursor', 'limit', 'state', 'kind']);
 const CLUSTER_QUERY_KEYS = new Set(['include']);
 const BINDING_DELETE_QUERY_KEYS = new Set(['bindingId']);
 const AUDIT_QUERY_KEYS = new Set(['writer']);
-const APPROVAL_ALARM_ACTIVITY_QUERY_KEYS = new Set(['limit']);
+const APPROVAL_ALARM_ACTIVITY_QUERY_KEYS = new Set([
+  'limit',
+  'before',
+  'after',
+  'activity',
+  'kind',
+  'slotId',
+  'approvalId',
+  'actor',
+  'since',
+  'until',
+]);
+const APPROVAL_ALARM_ACTIVITY_EXPORT_QUERY_KEYS = new Set([
+  'format',
+  'activity',
+  'kind',
+  'slotId',
+  'approvalId',
+  'actor',
+  'since',
+  'until',
+]);
 const CONSISTENCY_LEVELS: readonly string[] = ['EVENTUAL', 'STRONG', 'READ_YOUR_WRITES'];
 const CLUSTER_INCLUDES: readonly string[] = [
   'topology',
@@ -2810,11 +2833,40 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     return { status: 200, results: quiet, applied: engine.lsn };
   });
 
+  router.add(
+    'GET',
+    '/control/extensions/lifecycle/approvals/alarms/activity/export',
+    (_params, ctx) => {
+      checkQueryKeys(ctx.url, APPROVAL_ALARM_ACTIVITY_EXPORT_QUERY_KEYS);
+      const query = parseExtensionApprovalAlarmActivityExportQuery(ctx.url);
+      const { format, ...filter } = query;
+      const page = lifecycleOrThrow().approvalAlarmActivityPage(filter);
+      const body = renderExtensionApprovalAlarmActivityExport(page.activity, format);
+      return {
+        status: 200,
+        applied: engine.lsn,
+        results: null,
+        raw: {
+          status: 200,
+          contentType:
+            format === 'csv'
+              ? 'text/csv; charset=utf-8'
+              : 'application/x-ndjson; charset=utf-8',
+          headers: {
+            'content-disposition': `attachment; filename="extension-alarm-activity.${format}"`,
+            'x-nova-applied': String(engine.lsn),
+          },
+          body,
+        },
+      };
+    },
+  );
+
   router.add('GET', '/control/extensions/lifecycle/approvals/alarms/activity', (_params, ctx) => {
     checkQueryKeys(ctx.url, APPROVAL_ALARM_ACTIVITY_QUERY_KEYS);
-    const limit = parseExtensionApprovalAlarmActivityLimit(ctx.url);
-    const activity = lifecycleOrThrow().approvalAlarmActivity(limit);
-    return { status: 200, results: activity, applied: engine.lsn };
+    const query = parseExtensionApprovalAlarmActivityQuery(ctx.url);
+    const page = lifecycleOrThrow().approvalAlarmActivityPage(query);
+    return { status: 200, results: page, applied: engine.lsn };
   });
 
   router.add('GET', '/control/extensions/lifecycle/approvals/alarms/stream', (_params, ctx) => {

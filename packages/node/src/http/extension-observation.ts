@@ -222,6 +222,7 @@ function projectAlarmActivity(
   entry: ExtensionApprovalAlarmActivity,
 ): WorkbenchExtensionAlarmActivityObservation {
   return {
+    sequence: entry.sequence,
     activity: entry.activity,
     kind: entry.kind,
     approvalId: entry.approvalId,

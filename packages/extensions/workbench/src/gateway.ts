@@ -32,18 +32,26 @@ import {
   MIN_EXTENSION_STREAM_HEARTBEAT_MS,
   MIN_EXTENSION_STREAM_INTERVAL_MS,
   MIN_EXTENSION_STREAM_TIMEOUT_MS,
+  WORKBENCH_EXTENSION_ALARM_ACTIVITY_ACTIONS,
+  WORKBENCH_EXTENSION_ALARM_ACTIVITY_KINDS,
   WORKBENCH_EXTENSION_APPROVAL_STATES,
   extensionObservationDelta,
   extensionObservationHistogram,
   extensionObservationOverview,
   extensionObservationStreamSnapshot,
   extensionSlotDetail,
+  filterExtensionAlarmActivity,
   isExtensionObservationEventId,
+  pageExtensionAlarmActivity,
   pageExtensionAudits,
   isWorkbenchExtensionApprovalState,
   parseWorkbenchExtensionApprovalDecision,
   sliceExtensionApprovals,
+  renderWorkbenchExtensionAlarmActivityExport,
   sliceExtensionEvents,
+  type WorkbenchExtensionAlarmActivityExportFormat,
+  type WorkbenchExtensionAlarmActivityFilter,
+  type WorkbenchExtensionAlarmActivityPageQuery,
   type WorkbenchExtensionApprovalControl,
   type WorkbenchExtensionAuditPageQuery,
   type WorkbenchExtensionAuditPageSource,
@@ -330,6 +338,50 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         }
         return { since, until };
       };
+      const extensionAlarmActivityFilter = (
+        url: URL,
+      ): WorkbenchExtensionAlarmActivityFilter => {
+        const activity = url.searchParams.get('activity');
+        if (
+          activity !== null &&
+          !(WORKBENCH_EXTENSION_ALARM_ACTIVITY_ACTIONS as readonly string[]).includes(activity)
+        ) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            `activity must be one of ${WORKBENCH_EXTENSION_ALARM_ACTIVITY_ACTIONS.join(', ')}`,
+          );
+        }
+        const kind = url.searchParams.get('kind');
+        if (
+          kind !== null &&
+          !(WORKBENCH_EXTENSION_ALARM_ACTIVITY_KINDS as readonly string[]).includes(kind)
+        ) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            `kind must be one of ${WORKBENCH_EXTENSION_ALARM_ACTIVITY_KINDS.join(', ')}`,
+          );
+        }
+        const single = (name: string): string | undefined => {
+          const raw = url.searchParams.get(name);
+          if (raw === null) return undefined;
+          if (raw.length === 0) {
+            throw new NovaError('E_VIEW_BAD_INPUT', `${name} must be a non-empty string`);
+          }
+          return raw;
+        };
+        const slotId = single('slotId');
+        const approvalId = single('approvalId');
+        const actor = single('actor');
+        const timeWindow = extensionTimeWindow(url);
+        return {
+          ...(activity === null ? {} : { activity }),
+          ...(kind === null ? {} : { kind }),
+          ...(slotId === undefined ? {} : { slotId }),
+          ...(approvalId === undefined ? {} : { approvalId }),
+          ...(actor === undefined ? {} : { actor }),
+          ...(timeWindow === undefined ? {} : { window: timeWindow }),
+        };
+      };
 
       host.add('GET', '/workbench/extensions', (_params, ctx) => {
         checkQueryKeys(ctx.url, new Set(['limit', 'since', 'until']));
@@ -476,6 +528,92 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             },
           },
           applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/extensions/alarm-activity', (_params, ctx) => {
+        checkQueryKeys(
+          ctx.url,
+          new Set([
+            'limit',
+            'before',
+            'after',
+            'activity',
+            'kind',
+            'slotId',
+            'approvalId',
+            'actor',
+            'since',
+            'until',
+          ]),
+        );
+        const limit = extensionLimit(ctx.url);
+        const before = parseOptionalCursor(ctx.url, 'before');
+        const after = parseOptionalCursor(ctx.url, 'after');
+        if (before !== null && after !== null && after >= before) {
+          throw new NovaError('E_VIEW_BAD_INPUT', 'after must be less than before');
+        }
+        const filter = extensionAlarmActivityFilter(ctx.url);
+        const observation = readExtensionObservation();
+        const query: WorkbenchExtensionAlarmActivityPageQuery = {
+          limit,
+          ...filter,
+          ...(before === null ? {} : { before }),
+          ...(after === null ? {} : { after }),
+        };
+        const page = pageExtensionAlarmActivity(observation, query);
+        return {
+          status: 200,
+          results: {
+            available: observation !== null,
+            activity: page.activity,
+            page: {
+              limit: page.limit,
+              total: page.total,
+              before: page.before,
+              after: page.after,
+              hasOlder: page.hasOlder,
+              hasNewer: page.hasNewer,
+              olderCursor: page.olderCursor,
+              newerCursor: page.newerCursor,
+            },
+          },
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/extensions/alarm-activity/export', (_params, ctx) => {
+        checkQueryKeys(
+          ctx.url,
+          new Set(['format', 'activity', 'kind', 'slotId', 'approvalId', 'actor', 'since', 'until']),
+        );
+        const formatRaw = ctx.url.searchParams.get('format') ?? 'csv';
+        if (formatRaw !== 'csv' && formatRaw !== 'ndjson') {
+          throw new NovaError('E_VIEW_BAD_INPUT', 'format must be csv or ndjson');
+        }
+        const format: WorkbenchExtensionAlarmActivityExportFormat = formatRaw;
+        const filter = extensionAlarmActivityFilter(ctx.url);
+        const observation = readExtensionObservation();
+        const body = renderWorkbenchExtensionAlarmActivityExport(
+          filterExtensionAlarmActivity(observation, filter),
+          format,
+        );
+        return {
+          status: 200,
+          applied: lsn(),
+          results: null,
+          raw: {
+            status: 200,
+            contentType:
+              format === 'csv'
+                ? 'text/csv; charset=utf-8'
+                : 'application/x-ndjson; charset=utf-8',
+            headers: {
+              'content-disposition': `attachment; filename="extension-alarm-activity.${format}"`,
+              'x-workbench-transport': 'http',
+            },
+            body,
+          },
         };
       });
 

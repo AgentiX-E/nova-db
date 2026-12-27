@@ -250,7 +250,7 @@ test('approval ledger records escalations, renews TTL and validates escalation i
     assert.equal(fromV4.get('approval-1')?.escalatedAt, undefined);
     fromV4.markReminded('approval-1', 1_100);
     const writtenDoc = readFileSync(file, 'utf8');
-    assert.equal((JSON.parse(writtenDoc) as { schema: number }).schema, 10);
+    assert.equal((JSON.parse(writtenDoc) as { schema: number }).schema, 11);
 
     const escalatedStored = baseStored({
       requiredApprovals: 2,
@@ -791,8 +791,8 @@ test('HTTP escalation route persists, observes and survives a restart', async ()
       schema: number;
       records: readonly Record<string, unknown>[];
     };
-    assert.equal(stored.schema, 10);
-    assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 10);
+    assert.equal(stored.schema, 11);
+    assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 11);
     assert.equal(stored.records[0]?.['escalatedAt'], escalated['escalatedAt']);
     assert.equal(stored.records[0]?.['escalatedTemplate'], 'review');
     assert.equal(stored.records[0]?.['escalationCount'], 1);

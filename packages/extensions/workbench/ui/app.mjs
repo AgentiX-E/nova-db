@@ -47,6 +47,10 @@ const extensionsApprovalsEl = document.querySelector('#extensions-approvals');
 const extensionsAlarmSummaryEl = document.querySelector('#extensions-alarm-summary');
 const extensionsAlarmActivityEl = document.querySelector('#extensions-alarm-activity');
 const extensionsAlarmEventsEl = document.querySelector('#extensions-alarm-events');
+const extensionsAlarmFilterActivityEl = document.querySelector('#extensions-alarm-filter-activity');
+const extensionsAlarmFilterKindEl = document.querySelector('#extensions-alarm-filter-kind');
+const extensionsAlarmLoadOlderEl = document.querySelector('#extensions-alarm-load-older');
+const extensionsAlarmExportEl = document.querySelector('#extensions-alarm-export');
 const MAX_LIVE_ALARM_EVENTS = 12;
 let extensionLiveAlarmEvents = [];
 const extensionsActionFormEl = document.querySelector('#extensions-action-form');
@@ -1498,18 +1502,32 @@ function renderLiveAlarmEvents() {
   );
 }
 
-function renderAlarmActivity(results) {
-  const summary = results.summary;
-  const metrics = results.alarmMetrics;
-  const actors = metrics?.actors ?? [];
-  const actorCount = actors.length;
-  extensionsAlarmSummaryEl.textContent = `Alarm activity: acked ${summary?.alarmAcknowledgements ?? metrics?.acknowledgements ?? 0}, snoozed ${summary?.alarmSnoozes ?? metrics?.snoozes ?? 0} across ${actorCount} ${actorCount === 1 ? 'actor' : 'actors'}.`;
-  const entries = results.alarmActivity ?? [];
+let extensionAlarmPage = null;
+let extensionAlarmRequest = 0;
+let extensionLastResults = null;
+
+function alarmActivityFilterParams(includeLimit = true, before = null) {
+  const params = new URLSearchParams();
+  if (includeLimit) params.set('limit', '50');
+  if (before !== null) params.set('before', String(before));
+  const activity = extensionsAlarmFilterActivityEl.value;
+  if (activity) params.set('activity', activity);
+  const kind = extensionsAlarmFilterKindEl.value;
+  if (kind) params.set('kind', kind);
+  return params;
+}
+
+function updateAlarmExportLink() {
+  const params = alarmActivityFilterParams(false);
+  params.set('format', 'csv');
+  extensionsAlarmExportEl.href = `/workbench/extensions/alarm-activity/export?${params.toString()}`;
+}
+
+function renderAlarmActivityEntries(entries) {
   if (entries.length === 0) {
     const item = document.createElement('li');
     item.textContent = 'No alarm activity.';
     extensionsAlarmActivityEl.replaceChildren(item);
-    renderLiveAlarmEvents();
     return;
   }
   extensionsAlarmActivityEl.replaceChildren(
@@ -1522,14 +1540,91 @@ function renderAlarmActivity(results) {
         const state = entry.snoozedUntil > Date.now() ? 'quiet active' : 'quiet ended';
         quiet = ` | quiet ${formatQuietWindow(duration)} until ${new Date(entry.snoozedUntil).toISOString()} [${state}]`;
       }
-      item.textContent = `${new Date(entry.at).toISOString()} | ${entry.kind} ${entry.activity} | ${entry.slotId} | ${entry.approvalId} | ${actor}${quiet}`;
+      const sequence = typeof entry.sequence === 'number' ? `#${entry.sequence} | ` : '';
+      item.textContent = `${sequence}${new Date(entry.at).toISOString()} | ${entry.kind} ${entry.activity} | ${entry.slotId} | ${entry.approvalId} | ${actor}${quiet}`;
       return item;
     }),
   );
+}
+
+function renderAlarmActivity(results) {
+  const summary = results.summary;
+  const metrics = results.alarmMetrics;
+  const actors = metrics?.actors ?? [];
+  const actorCount = actors.length;
+  extensionsAlarmSummaryEl.textContent = `Alarm activity: acked ${summary?.alarmAcknowledgements ?? metrics?.acknowledgements ?? 0}, snoozed ${summary?.alarmSnoozes ?? metrics?.snoozes ?? 0} across ${actorCount} ${actorCount === 1 ? 'actor' : 'actors'}.`;
+  const entries =
+    extensionAlarmPage === null ? (results.alarmActivity ?? []) : extensionAlarmPage.entries;
+  renderAlarmActivityEntries(entries);
+  updateAlarmExportLink();
+  extensionsAlarmLoadOlderEl.disabled =
+    extensionAlarmPage === null || extensionAlarmPage.page?.hasOlder !== true;
   renderLiveAlarmEvents();
 }
 
+function reportExtensionFailure(error) {
+  extensionsStatusEl.dataset.state = 'error';
+  extensionsStatusEl.textContent = 'Extensions observation failed.';
+  extensionsErrorEl.hidden = false;
+  extensionsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+}
+
+async function loadAlarmActivityPage(before = null, appendOlder = false) {
+  const request = ++extensionAlarmRequest;
+  const tenant = tenantEl.value.trim() || 'default';
+  const params = alarmActivityFilterParams(true, before);
+  const response = await fetch(`/workbench/extensions/alarm-activity?${params.toString()}`, {
+    headers: { 'x-nova-tenant': tenant },
+  });
+  const body = await response.json();
+  if (!response.ok) throw new Error(`${body.code}: ${body.detail ?? body.title}`);
+  if (request !== extensionAlarmRequest) return;
+  const results = body.results;
+  const entries =
+    appendOlder && extensionAlarmPage !== null
+      ? [...(results.activity ?? []), ...extensionAlarmPage.entries]
+      : (results.activity ?? []);
+  extensionAlarmPage = { entries, page: results.page ?? null };
+  renderAlarmActivityEntries(entries);
+  updateAlarmExportLink();
+  extensionsAlarmLoadOlderEl.disabled = !(results.page && results.page.hasOlder === true);
+}
+
+function refreshFilteredAlarmActivity() {
+  if (extensionAlarmPage === null) return;
+  const activity = extensionsAlarmFilterActivityEl.value;
+  const kind = extensionsAlarmFilterKindEl.value;
+  if (!activity && !kind) return;
+  void loadAlarmActivityPage(null, false).catch(reportExtensionFailure);
+}
+
+async function resetAlarmActivityPage() {
+  extensionAlarmRequest += 1;
+  extensionAlarmPage = null;
+  const activity = extensionsAlarmFilterActivityEl.value;
+  const kind = extensionsAlarmFilterKindEl.value;
+  if (!activity && !kind) {
+    if (extensionLastResults !== null) renderAlarmActivity(extensionLastResults);
+    return;
+  }
+  try {
+    await loadAlarmActivityPage(null, false);
+  } catch (error) {
+    reportExtensionFailure(error);
+  }
+}
+
+async function loadOlderAlarmActivity() {
+  if (extensionAlarmPage === null || extensionAlarmPage.page?.hasOlder !== true) return;
+  try {
+    await loadAlarmActivityPage(extensionAlarmPage.page.olderCursor, true);
+  } catch (error) {
+    reportExtensionFailure(error);
+  }
+}
+
 function renderExtensions(results) {
+  extensionLastResults = results;
   const summary = results.summary;
   const nearDueMs = results.approvalMetrics?.nearDueMs ?? 0;
   extensionsSummaryEl.textContent = `Slots ${summary.slots.total} (busy ${summary.slots.busy}) | pending approvals ${summary.pendingApprovals} of ${summary.approvals} (expired ${summary.expiredApprovals}, near due ${summary.nearDueApprovals ?? 0}, acked ${summary.acknowledgedApprovals ?? 0}, snoozed ${summary.snoozedApprovals ?? 0}) | rollouts ${summary.rollouts} (ready ${summary.readyRollouts}) | events ${summary.events} | leases ${summary.leases} | audits ${summary.audits} (failed ${summary.failedAudits})`;
@@ -1774,6 +1869,7 @@ function handleExtensionFrame(frame) {
     extensionLiveOverview = payload.overview;
     extensionLiveDigest = frameId ?? payload.digest;
     renderExtensions(payload.overview);
+    refreshFilteredAlarmActivity();
     void refreshExtensionHistogram(payload.overview);
     setExtensionLiveStatus(payload.overview);
     return;
@@ -1790,6 +1886,7 @@ function handleExtensionFrame(frame) {
     extensionLiveOverview = merged;
     extensionLiveDigest = frameId ?? payload.digest;
     renderExtensions(merged);
+    refreshFilteredAlarmActivity();
     void refreshExtensionHistogram(merged);
     setExtensionLiveStatus(merged);
   }
@@ -1909,6 +2006,15 @@ compileStreamRenderEl.addEventListener('click', toggleOpenUiRender);
 layoutFormEl.addEventListener('submit', runLayout);
 viewFormEl.addEventListener('submit', runView);
 extensionsRefreshEl.addEventListener('click', loadExtensions);
+extensionsAlarmFilterActivityEl.addEventListener('change', () => {
+  void resetAlarmActivityPage();
+});
+extensionsAlarmFilterKindEl.addEventListener('change', () => {
+  void resetAlarmActivityPage();
+});
+extensionsAlarmLoadOlderEl.addEventListener('click', () => {
+  void loadOlderAlarmActivity();
+});
 extensionsActionFormEl.addEventListener('submit', runExtensionAction);
 extensionsLiveEl.addEventListener('click', toggleExtensionLive);
 extensionsActivityZoomInEl.addEventListener('click', () => {

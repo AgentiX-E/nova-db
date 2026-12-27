@@ -522,6 +522,37 @@ test('workbench extension panel renders observed slots and pending approvals acc
       await page.locator('#extensions-alarm-events').textContent(),
       'No live alarm events.',
     );
+    assert.equal(await page.locator('#extensions-alarm-load-older').isDisabled(), true);
+
+    // Filtering goes through the Workbench alarm activity route and keeps the export link in sync.
+    await page.selectOption('#extensions-alarm-filter-activity', 'snoozed');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelectorAll(selector: string): { length: number; [index: number]: { textContent: string | null } };
+        };
+      };
+      const items = scope.document.querySelectorAll('#extensions-alarm-activity li');
+      return items.length === 1 && (items[0]?.textContent ?? '').includes('near-due snoozed');
+    });
+    assert.match(
+      (await page.locator('#extensions-alarm-activity li').textContent()) ?? '',
+      /near-due snoozed/,
+    );
+    assert.equal(
+      await page.locator('#extensions-alarm-export').getAttribute('href'),
+      '/workbench/extensions/alarm-activity/export?activity=snoozed&format=csv',
+    );
+    await page.selectOption('#extensions-alarm-filter-activity', '');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelectorAll(selector: string): { length: number; [index: number]: { textContent: string | null } };
+        };
+      };
+      const items = scope.document.querySelectorAll('#extensions-alarm-activity li');
+      return items.length === 2 && (items[1]?.textContent ?? '').includes('near-due acknowledged');
+    });
 
     assert.equal(
       await page.locator('#extensions-status').textContent(),

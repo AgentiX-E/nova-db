@@ -278,7 +278,7 @@ test('multi-level escalation records levels, monotonic quorum and transition val
 });
 
 test('schema 10 stores escalation counts and upgrades schema 4 and 5 ledgers', () => {
-  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 10);
+  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 11);
   const dir = tempDir();
   try {
     const file = join(dir, EXTENSION_APPROVAL_FILE);
@@ -873,7 +873,7 @@ test('HTTP escalation route advances through a chain, observes levels and surviv
       schema: number;
       records: readonly Record<string, unknown>[];
     };
-    assert.equal(stored.schema, 10);
+    assert.equal(stored.schema, 11);
     assert.equal(stored.records[0]?.['escalationCount'], 3);
     assert.equal(stored.records[0]?.['escalatedTemplate'], 'director');
   } finally {
