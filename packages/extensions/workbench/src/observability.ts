@@ -576,6 +576,8 @@ export interface WorkbenchExtensionReleaseWebhookDeadLetterObservation {
   readonly attempts: number;
   /** Epoch ms when the final attempt failed. */
   readonly failedAt: number;
+  /** Epoch ms when the next automatic redrive is due, or `null` when none is scheduled. */
+  readonly nextRedriveAt: number | null;
 }
 
 /** Public webhook signing configuration without secrets. */
@@ -696,6 +698,12 @@ export interface WorkbenchExtensionReleaseManagedFreezeWindowObservation {
   readonly window: WorkbenchExtensionReleaseGateFreezeWindowObservation;
 }
 
+/** Automatic redrive policy for dead-lettered webhook recipients. */
+export interface WorkbenchExtensionReleaseGateDeadLetterRedriveObservation {
+  readonly delayMs: number;
+  readonly maxRedrives: number;
+}
+
 /** Release approval policy and records, or `null` when no gate is configured. */
 export interface WorkbenchExtensionReleaseGateObservation {
   readonly actions: readonly WorkbenchExtensionReleaseApprovalAction[];
@@ -712,6 +720,8 @@ export interface WorkbenchExtensionReleaseGateObservation {
   readonly retry: WorkbenchExtensionReleaseGateRetryObservation;
   /** Configured outbound webhook signing keys, without secrets. */
   readonly webhookSigning: WorkbenchExtensionReleaseGateWebhookSigningObservation;
+  /** Configured automatic redrive policy for dead-lettered recipients, or `null` when off. */
+  readonly deadLetterRedrive: WorkbenchExtensionReleaseGateDeadLetterRedriveObservation | null;
   /** Weekly UTC or dated windows that hold back manifest-driven application. */
   readonly freezeWindows: readonly WorkbenchExtensionReleaseGateFreezeWindowObservation[];
   /** Operator-managed freeze windows stored in the shared control-plane ledger. */

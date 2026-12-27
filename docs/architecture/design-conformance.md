@@ -6622,6 +6622,38 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6dg corrections (dead-letter automatic redrive policy)
+
+- **Policy and metadata.** `release-gate.ts` (re-exported from `index.ts`) adds
+  `DEFAULT_EXTENSION_RELEASE_GATE_DEAD_LETTER_REDRIVE_DELAY_MS` (60000),
+  `MAX_EXTENSION_RELEASE_GATE_DEAD_LETTER_REDRIVE_DELAY_MS` (3600000),
+  `DEFAULT_EXTENSION_RELEASE_GATE_DEAD_LETTER_MAX_REDRIVES` (3) and
+  `MAX_EXTENSION_RELEASE_GATE_DEAD_LETTER_MAX_REDRIVES` (10) plus
+  `ExtensionReleaseGateDeadLetterRedrivePolicy` / `ResolvedExtensionReleaseGateDeadLetterRedrivePolicy`
+  and `parseExtensionReleaseGateDeadLetterRedrivePolicy(value, path)` (closed `{ delayMs?, maxRedrives? }`
+  object, `null`/`undefined` disabled). `ExtensionReleaseGateWebhookDelivery` gains optional `redrives`
+  (validated integer 0..10), `ExtensionReleaseGateWebhookDeadLetter` gains optional `nextRedriveAt`
+  (validated `>= failedAt` and `<= expiresAt`), and parsing rejects a scheduled redrive whose delivery already
+  spent the maximum budget. Cloning and persistence preserve both fields.
+- **Runtime scheduling.** `ExtensionUpgradeSurfaceOptions.releaseGateDeadLetterRedrive` and
+  `ExtensionReleaseOptions.deadLetterRedrive` configure the policy. Exhausting `retry.maxAttempts` parks the
+  dead letter with `nextRedriveAt = now + delayMs` only while `redrives < maxRedrives` and the deadline allows it.
+  Before each webhook sweep `#redriveDueWebhookDeadLetters` resets due recipients to `attempts: 0`, increments
+  `redrives` and leaves sibling recipients untouched, then normal dispatch completes or re-parks them. Manual
+  `replayReleaseGateDeadLetter` still clears the dead letter and drops `redrives` so the operator gets a fresh
+  cycle. `releases().gate.deadLetterRedrive` exposes the resolved policy or `null`; observations project it and
+  dead-letter `nextRedriveAt`, and Workbench renders `redrive <max>x every <delay> | off`.
+
+- **Tests and evidence.** `release-gate.test.ts` grows from 29 to 31 tests (policy closed validation and
+  record parse/clone matrix for `redrives` and `nextRedriveAt`); `extension-releases.test.ts` grows from 78 to
+  82 tests (bounded automatic redrive cycle, budget exhaustion with manual replay reset, deadline-bound
+  scheduling, sibling-recipient isolation, and option/HTTP summary assertions); `extension-observation.test.ts`
+  asserts the redrive projection. Full `npm run verify` exits 0 with 1572 tests (1571 pass, one `psql` skip, 0 fail), 167/167 files at or above 95% on every dimension (135 at 100%; `release-gate.ts`, `extension-upgrades.ts`, `extension-observation.ts`, `observability.ts` and `index.ts` are 100/100/100/100, `server.ts` 99.61/99.61/100/98.63), `lint: 393 modules clean`, `layout-gate: 11 documented packages checked, 0 known deviations`; `npm run verify:sparql` exits 0 with unchanged readings.
+  Honest remaining: automatic redrive now covers outbound webhooks only (not reminder or escalation
+  callbacks), signing keys still have no expiry/revocation audit or timestamp tolerance window, selective
+  routing and broadcast templates, cross-host consensus, the D-O3 experiment coverage gates, Workbench/AI
+  endpoint ablations and the npm release remain open.
+
 ## D-N6df corrections (webhook signing keys, dead-letter queue and replay)
 
 - **Signing keys and signatures.** `release-gate.ts` (re-exported from `index.ts`) adds

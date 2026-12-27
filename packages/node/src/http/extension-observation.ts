@@ -437,6 +437,7 @@ function projectReleaseApproval(
       recipient: letter.recipient,
       attempts: letter.attempts,
       failedAt: letter.failedAt,
+      nextRedriveAt: letter.nextRedriveAt ?? null,
     })),
     callbackReceipts: (record.callbackReceipts ?? []).map((receipt) => ({
       callbackId: receipt.callbackId,
@@ -521,6 +522,13 @@ function projectReleaseGate(
     escalations: gate.escalations.map((step) => ({ beforeMs: step.beforeMs })),
     retry: { maxAttempts: gate.retry.maxAttempts, backoffMs: gate.retry.backoffMs },
     webhookSigning: projectReleaseGateWebhookSigning(gate.webhookSigning),
+    deadLetterRedrive:
+      gate.deadLetterRedrive === null
+        ? null
+        : {
+            delayMs: gate.deadLetterRedrive.delayMs,
+            maxRedrives: gate.deadLetterRedrive.maxRedrives,
+          },
     freezeWindows: gate.freezeWindows.map(projectReleaseGateFreezeWindow),
     managedFreezeWindows: gate.managedFreezeWindows.map((record) => ({
       id: record.id,

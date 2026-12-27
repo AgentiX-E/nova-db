@@ -251,6 +251,7 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
     escalations: [{ beforeMs: 20000 }],
     retry: { maxAttempts: 3, backoffMs: 1000 },
     webhookSigning: { activeKeyId: null, keyIds: [] },
+    deadLetterRedrive: null,
     managedFreezeWindows: [],
     freezeWindows: [
       { days: [0, 6], startMinute: 0, endMinute: 1440, slots: ['ai'] },
@@ -360,6 +361,7 @@ function fakeReleaseGateObservation(): NonNullable<
     escalations: [{ beforeMs: 20000 }],
     retry: { maxAttempts: 3, backoffMs: 1000 },
     webhookSigning: { activeKeyId: null, keyIds: [] },
+    deadLetterRedrive: null,
     freezeWindows: [
       {
         days: [0, 6],
@@ -1340,6 +1342,7 @@ test('observeExtensionLifecycle projects webhook signing keys and dead-lettered 
   const gate: NonNullable<ExtensionReleaseStatus['gate']> = {
     ...base,
     webhookSigning: { activeKeyId: 'k2', keyIds: ['k2', 'k1'] },
+    deadLetterRedrive: { delayMs: 100, maxRedrives: 2 },
     approvals: base.approvals.map((approval, index) =>
       index === 1 ? { ...approval, webhookDeadLetters: deadLetters } : approval,
     ),
@@ -1361,11 +1364,22 @@ test('observeExtensionLifecycle projects webhook signing keys and dead-lettered 
     activeKeyId: 'k2',
     keyIds: ['k2', 'k1'],
   });
+  assert.deepEqual(observation.releases?.gate?.deadLetterRedrive, {
+    delayMs: 100,
+    maxRedrives: 2,
+  });
+  assert.notEqual(
+    observation.releases?.gate?.deadLetterRedrive,
+    gate.deadLetterRedrive,
+  );
   assert.notEqual(
     observation.releases?.gate?.webhookSigning?.keyIds,
     gate.webhookSigning.keyIds,
   );
-  assert.deepEqual(observation.releases?.gate?.approvals[1]?.webhookDeadLetters, deadLetters);
+  assert.deepEqual(
+    observation.releases?.gate?.approvals[1]?.webhookDeadLetters,
+    deadLetters.map((letter) => ({ ...letter, nextRedriveAt: null })),
+  );
   assert.notEqual(observation.releases?.gate?.approvals[1]?.webhookDeadLetters, deadLetters);
   assert.notEqual(
     observation.releases?.gate?.approvals[1]?.webhookDeadLetters?.[0],

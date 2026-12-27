@@ -890,6 +890,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                 ...(extensionReleases.retry === undefined
                   ? {}
                   : { releaseGateRetry: extensionReleases.retry }),
+                ...(extensionReleases.deadLetterRedrive === undefined
+                  ? {}
+                  : { releaseGateDeadLetterRedrive: extensionReleases.deadLetterRedrive }),
               }),
         });
   const engine = Engine.open({

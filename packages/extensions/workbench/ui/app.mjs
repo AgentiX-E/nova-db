@@ -1539,6 +1539,11 @@ function renderReleaseApprovals(release) {
     gate.retry === null || gate.retry === undefined
       ? 'default'
       : `${gate.retry.maxAttempts} attempts, ${formatDurationMs(gate.retry.backoffMs)} backoff`;
+  const redrive = gate.deadLetterRedrive ?? null;
+  const redriveText =
+    redrive === null
+      ? 'off'
+      : `${redrive.maxRedrives}x every ${formatDurationMs(redrive.delayMs)}`;
   const webhookSigning = gate.webhookSigning ?? null;
   const signingText =
     webhookSigning === null || webhookSigning.activeKeyId === null
@@ -1552,7 +1557,7 @@ function renderReleaseApprovals(release) {
     (gate.escalations ?? []).length === 0
       ? 'none'
       : gate.escalations.map((step) => formatDurationMs(step.beforeMs)).join(',');
-  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | ttl ${gate.ttlMs === null ? 'none' : formatDurationMs(gate.ttlMs)} | remind ${remindText} | escalate ${escalationText} | freeze ${freezeText} | managed freeze ${managedText} | retry ${retryText} | signing ${signingText} | rules ${rules.length}${ruleText === '' ? '' : ` (${ruleText})`} | approvals ${approvals.length} | pending ${pending}`;
+  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | ttl ${gate.ttlMs === null ? 'none' : formatDurationMs(gate.ttlMs)} | remind ${remindText} | escalate ${escalationText} | freeze ${freezeText} | managed freeze ${managedText} | retry ${retryText} | signing ${signingText} | redrive ${redriveText} | rules ${rules.length}${ruleText === '' ? '' : ` (${ruleText})`} | approvals ${approvals.length} | pending ${pending}`;
   renderExtensionTable(
     extensionsReleaseApprovalsBodyEl,
     approvals.map((approval) => {

@@ -16,6 +16,7 @@ import {
   extensionReleaseGateRecordFrozenUntil,
   findExtensionReleaseGateRecord,
   parseExtensionReleaseGateCallbackBody,
+  parseExtensionReleaseGateDeadLetterRedrivePolicy,
   parseExtensionReleaseGateDeadLetterReplayBody,
   parseExtensionReleaseGateDecisionBody,
   parseExtensionReleaseGatePolicy,
@@ -2788,6 +2789,119 @@ test('release gate dead letters validate, clone and parse replay bodies', () => 
     assert.notEqual(kept[0]?.webhookDeadLetters, valid.webhookDeadLetters);
     assert.notEqual(kept[0]?.webhookDeadLetters?.[0], valid.webhookDeadLetters?.[0]);
     assert.deepEqual(kept[1]?.webhookDeadLetters, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('release gate dead-letter redrive policy validates and materializes defaults', () => {
+  assert.equal(parseExtensionReleaseGateDeadLetterRedrivePolicy(undefined, 'p'), null);
+  assert.equal(parseExtensionReleaseGateDeadLetterRedrivePolicy(null, 'p'), null);
+  assert.deepEqual(parseExtensionReleaseGateDeadLetterRedrivePolicy({}, 'p'), {
+    delayMs: 60_000,
+    maxRedrives: 3,
+  });
+  assert.deepEqual(
+    parseExtensionReleaseGateDeadLetterRedrivePolicy({ delayMs: 0, maxRedrives: 10 }, 'p'),
+    { delayMs: 0, maxRedrives: 10 },
+  );
+  assert.deepEqual(
+    parseExtensionReleaseGateDeadLetterRedrivePolicy({ delayMs: 3_600_000, maxRedrives: 1 }, 'p'),
+    { delayMs: 3_600_000, maxRedrives: 1 },
+  );
+  for (const bad of ['x', 1, [], true]) {
+    assert.throws(
+      () => parseExtensionReleaseGateDeadLetterRedrivePolicy(bad, 'p'),
+      (error: unknown) => error instanceof ConfigError && error.message.includes('p'),
+    );
+  }
+  for (const [bad, expected] of [
+    [{ delayMs: -1 }, 'p.delayMs'],
+    [{ delayMs: 1.5 }, 'p.delayMs'],
+    [{ delayMs: 3_600_001 }, 'p.delayMs'],
+    [{ delayMs: '10' }, 'p.delayMs'],
+    [{ maxRedrives: 0 }, 'p.maxRedrives'],
+    [{ maxRedrives: 11 }, 'p.maxRedrives'],
+    [{ maxRedrives: 1.5 }, 'p.maxRedrives'],
+    [{ maxRedrives: '1' }, 'p.maxRedrives'],
+    [{ extra: true }, 'p.extra'],
+  ] as const) {
+    assert.throws(
+      () => parseExtensionReleaseGateDeadLetterRedrivePolicy(bad, 'p'),
+      (error: unknown) =>
+        error instanceof ConfigError && error.message.includes(expected),
+    );
+  }
+});
+
+test('release gate dead-letter redrive metadata validates and clones', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-gate-redrive-'));
+  const file = join(dir, 'gate.json');
+  const store = new ExtensionReleaseGateStore({ file, lockTimeoutMs: 50 });
+  const manifest = '/srv/releases.json';
+  try {
+    const valid = record({
+      id: 'redrive-valid',
+      webhookDeliveries: [{ recipient: 0, attempts: 1, redrives: 2 }],
+      webhookDeadLetters: [
+        { recipient: 0, attempts: 1, failedAt: 300, nextRedriveAt: 400 },
+      ],
+    });
+    const terminal = record({
+      id: 'redrive-terminal',
+      webhookDeliveries: [{ recipient: 0, attempts: 1, redrives: 10 }],
+      webhookDeadLetters: [{ recipient: 0, attempts: 1, failedAt: 300 }],
+    });
+    const invalid: unknown[] = [
+      record({
+        id: 'redrive-delivery-negative',
+        webhookDeliveries: [{ recipient: 0, attempts: 1, redrives: -1 as never }],
+      }),
+      record({
+        id: 'redrive-delivery-too-many',
+        webhookDeliveries: [{ recipient: 0, attempts: 1, redrives: 11 as never }],
+      }),
+      record({
+        id: 'redrive-delivery-fraction',
+        webhookDeliveries: [{ recipient: 0, attempts: 1, redrives: 1.5 as never }],
+      }),
+      record({
+        id: 'redrive-letter-early',
+        webhookDeliveries: [{ recipient: 0, attempts: 1, redrives: 1 }],
+        webhookDeadLetters: [
+          { recipient: 0, attempts: 1, failedAt: 300, nextRedriveAt: 299 } as never,
+        ],
+      }),
+      record({
+        id: 'redrive-letter-late',
+        expiresAt: 1_000,
+        webhookDeliveries: [{ recipient: 0, attempts: 1, redrives: 1 }],
+        webhookDeadLetters: [
+          { recipient: 0, attempts: 1, failedAt: 300, nextRedriveAt: 1_001 } as never,
+        ],
+      }),
+      record({
+        id: 'redrive-letter-budget',
+        webhookDeliveries: [{ recipient: 0, attempts: 1, redrives: 10 }],
+        webhookDeadLetters: [
+          { recipient: 0, attempts: 1, failedAt: 300, nextRedriveAt: 400 } as never,
+        ],
+      }),
+    ];
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: EXTENSION_RELEASE_GATE_SCHEMA,
+        manifest,
+        records: [...invalid, valid, terminal],
+      }),
+      'utf8',
+    );
+    const kept = store.read(manifest);
+    assert.deepEqual(kept, [valid, terminal]);
+    assert.notEqual(kept[0]?.webhookDeliveries, valid.webhookDeliveries);
+    assert.notEqual(kept[0]?.webhookDeadLetters, valid.webhookDeadLetters);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

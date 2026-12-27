@@ -133,6 +133,7 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
     escalations: [{ beforeMs: 20000 }],
     retry: { maxAttempts: 3, backoffMs: 1000 },
     webhookSigning: { activeKeyId: null, keyIds: [] },
+    deadLetterRedrive: null,
     managedFreezeWindows: [],
     freezeWindows: [
       {

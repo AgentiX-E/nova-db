@@ -230,6 +230,10 @@ interface ReleaseGateRecord {
     readonly activeKeyId: string | null;
     readonly keyIds: readonly string[];
   };
+  readonly deadLetterRedrive: {
+    readonly delayMs: number;
+    readonly maxRedrives: number;
+  } | null;
   readonly managedFreezeWindows: readonly ExtensionReleaseFreezeWindowRecord[];
   readonly rules: readonly ReleaseGateRuleRecord[];
   readonly approvals: readonly ReleaseGateApprovalRecord[];
@@ -690,6 +694,7 @@ test('surface release options are validated before any lease or watcher exists',
     escalations: [],
     retry: { maxAttempts: 3, backoffMs: 1000 },
     webhookSigning: { activeKeyId: null, keyIds: [] },
+    deadLetterRedrive: null,
     freezeWindows: [],
     managedFreezeWindows: [],
     rules: [],
@@ -708,6 +713,7 @@ test('surface release options are validated before any lease or watcher exists',
     escalations: [],
     retry: { maxAttempts: 3, backoffMs: 1000 },
     webhookSigning: { activeKeyId: null, keyIds: [] },
+    deadLetterRedrive: null,
     freezeWindows: [],
     managedFreezeWindows: [],
     rules: [],
@@ -1751,6 +1757,7 @@ test('release gate holds gated manifest changes until an approval applies them',
       escalations: [],
       retry: { maxAttempts: 3, backoffMs: 1000 },
       webhookSigning: { activeKeyId: null, keyIds: [] },
+    deadLetterRedrive: null,
       freezeWindows: [],
       managedFreezeWindows: [],
       rules: [],
@@ -5411,8 +5418,10 @@ test('release gate broadcast, token rotation and retry options validate closed s
       { id: 'k2', secret: 'new-signing-secret' },
       { id: 'k1', secret: 'old-signing-secret' },
     ],
+    deadLetterRedrive: { delayMs: 750, maxRedrives: 2 },
   });
   assert.deepEqual(parsed?.webhook, [first, second]);
+  assert.deepEqual(parsed?.deadLetterRedrive, { delayMs: 750, maxRedrives: 2 });
   assert.deepEqual(parsed?.callbackToken, ['old-secret', 'new-secret']);
   assert.deepEqual(parsed?.retry, { maxAttempts: 4, backoffMs: 250 });
   assert.deepEqual(parsed?.webhookSigning, [
@@ -5428,6 +5437,15 @@ test('release gate broadcast, token rotation and retry options validate closed s
     undefined,
   );
   assert.equal(parseExtensionReleaseOptions({ manifest: '/m.json', retry: null })?.retry, undefined);
+  assert.equal(
+    parseExtensionReleaseOptions({ manifest: '/m.json', deadLetterRedrive: null })
+      ?.deadLetterRedrive,
+    undefined,
+  );
+  assert.deepEqual(
+    parseExtensionReleaseOptions({ manifest: '/m.json', deadLetterRedrive: {} })?.deadLetterRedrive,
+    { delayMs: 60_000, maxRedrives: 3 },
+  );
   assert.equal(parseExtensionReleaseOptions({ manifest: '/m.json', webhook: null })?.webhook, undefined);
 
   const expectReleaseError = (input: Record<string, unknown>, path: string): void => {
@@ -5487,6 +5505,22 @@ test('release gate broadcast, token rotation and retry options validate closed s
   expectReleaseError(
     { manifest: '/m.json', webhookSigning: [{ id: 'a', secret: 'a' }, { id: 'a', secret: 'b' }] },
     'extensionReleases.webhookSigning[1].id',
+  );
+  expectReleaseError(
+    { manifest: '/m.json', deadLetterRedrive: 'always' },
+    'extensionReleases.deadLetterRedrive',
+  );
+  expectReleaseError(
+    { manifest: '/m.json', deadLetterRedrive: { delayMs: -1 } },
+    'extensionReleases.deadLetterRedrive.delayMs',
+  );
+  expectReleaseError(
+    { manifest: '/m.json', deadLetterRedrive: { maxRedrives: 0 } },
+    'extensionReleases.deadLetterRedrive.maxRedrives',
+  );
+  expectReleaseError(
+    { manifest: '/m.json', deadLetterRedrive: { extra: 1 } },
+    'extensionReleases.deadLetterRedrive.extra',
   );
 
   const harness = createPorts();
@@ -5571,10 +5605,29 @@ test('release gate broadcast, token rotation and retry options validate closed s
       error instanceof ConfigError &&
       error.path === 'extensionUpgrades.releaseGateRetry.maxAttempts',
   );
+  assert.throws(
+    () =>
+      new ExtensionUpgradeSurface(harness.ports, {
+        releaseGateDeadLetterRedrive: { delayMs: 3_600_001 },
+      }),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.path === 'extensionUpgrades.releaseGateDeadLetterRedrive.delayMs',
+  );
+  assert.throws(
+    () =>
+      new ExtensionUpgradeSurface(harness.ports, {
+        releaseGateDeadLetterRedrive: { maxRedrives: 11 },
+      }),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.path === 'extensionUpgrades.releaseGateDeadLetterRedrive.maxRedrives',
+  );
   const valid = new ExtensionUpgradeSurface(harness.ports, {
     releaseGateWebhook: [first, second],
     releaseGateCallbackToken: ['old', 'new'],
     releaseGateRetry: { maxAttempts: 2 },
+    releaseGateDeadLetterRedrive: { delayMs: 250, maxRedrives: 2 },
     releaseFreezeWindowsFile: null,
   });
   valid.close();
@@ -6838,6 +6891,7 @@ test('release gate dead-letter replay route dispatches signed webhooks and repor
         if (shouldFail) throw new Error('external approval system unavailable');
       },
       webhookSigning: [{ id: 'k1', secret: 'server-signing-secret' }],
+      deadLetterRedrive: { delayMs: 60_000, maxRedrives: 2 },
       retry: { maxAttempts: 1, backoffMs: 0 },
     },
   });
@@ -6878,10 +6932,14 @@ test('release gate dead-letter replay route dispatches signed webhooks and repor
     assert.equal(stopped.status, 200);
     const summary = resultsOf(await call(ts.base, 'GET', '/control/extensions/releases'))[
       'releases'
-    ] as { gate: { webhookSigning: unknown } };
+    ] as { gate: { webhookSigning: unknown; deadLetterRedrive: unknown } };
     assert.deepEqual(summary.gate.webhookSigning, {
       activeKeyId: 'k1',
       keyIds: ['k1'],
+    });
+    assert.deepEqual(summary.gate.deadLetterRedrive, {
+      delayMs: 60_000,
+      maxRedrives: 2,
     });
     assert.ok(approvalId.length > 0);
     const invalid = await call(
@@ -6932,6 +6990,232 @@ test('release gate dead-letter replay route dispatches signed webhooks and repor
     );
   } finally {
     await ts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('release gate webhook dead letters redrive automatically up to the bounded budget', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-redrive-'));
+  const manifest = join(dir, 'releases.json');
+  const gateFile = join(dir, EXTENSION_RELEASE_GATE_FILE);
+  let clock = 1_000;
+  let failing = true;
+  const attempts: number[] = [];
+  const surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: { actions: ['updated'], ttlMs: 60_000 },
+    releaseGateFile: gateFile,
+    releaseGateWebhook: (_payload, delivery) => {
+      attempts.push(delivery.attempt);
+      if (failing) throw new Error('recipient unavailable');
+    },
+    releaseGateRetry: { maxAttempts: 1, backoffMs: 100 },
+    releaseGateDeadLetterRedrive: { delayMs: 100, maxRedrives: 2 },
+    now: () => clock,
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await surface.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await surface.refreshReleases();
+    assert.equal(await surface.dispatchReleaseGateWebhooks(), 0);
+    let approval = surface.releases()!.gate!.approvals[0]!;
+    assert.deepEqual(approval.webhookDeliveries, [{ recipient: 0, attempts: 1 }]);
+    assert.deepEqual(approval.webhookDeadLetters, [
+      { recipient: 0, attempts: 1, failedAt: 1_000, nextRedriveAt: 1_100 },
+    ]);
+    clock = 1_099;
+    assert.equal(await surface.dispatchReleaseGateWebhooks(), 0);
+    assert.equal(attempts.length, 1);
+
+    clock = 1_100;
+    assert.equal(await surface.dispatchReleaseGateWebhooks(), 0);
+    approval = surface.releases()!.gate!.approvals[0]!;
+    assert.deepEqual(approval.webhookDeliveries, [
+      { recipient: 0, attempts: 1, redrives: 1 },
+    ]);
+    assert.deepEqual(approval.webhookDeadLetters, [
+      { recipient: 0, attempts: 1, failedAt: 1_100, nextRedriveAt: 1_200 },
+    ]);
+    assert.deepEqual(attempts, [1, 1]);
+
+    failing = false;
+    clock = 1_200;
+    assert.equal(await surface.dispatchReleaseGateWebhooks(), 1);
+    approval = surface.releases()!.gate!.approvals[0]!;
+    assert.equal(approval.webhookAt, 1_200);
+    assert.deepEqual(approval.webhookDeliveries, [
+      { recipient: 0, attempts: 0, deliveredAt: 1_200, redrives: 2 },
+    ]);
+    assert.deepEqual(approval.webhookDeadLetters, []);
+    assert.deepEqual(attempts, [1, 1, 1]);
+    clock = 1_300;
+    assert.equal(await surface.dispatchReleaseGateWebhooks(), 0);
+    assert.equal(attempts.length, 3);
+    const stored = JSON.parse(readFileSync(gateFile, 'utf8')) as {
+      records: readonly ReleaseGateApprovalRecord[];
+    };
+    assert.deepEqual(stored.records[0]?.webhookDeliveries, approval.webhookDeliveries);
+    assert.equal(stored.records[0]?.webhookAt, 1_200);
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate dead-letter redrive stops at its budget and manual replay resets it', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-redrive-budget-'));
+  const manifest = join(dir, 'releases.json');
+  let clock = 1_000;
+  let failing = true;
+  const attempts: number[] = [];
+  const surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: { actions: ['updated'], ttlMs: 60_000 },
+    releaseGateWebhook: (_payload, delivery) => {
+      attempts.push(delivery.attempt);
+      if (failing) throw new Error('recipient unavailable');
+    },
+    releaseGateRetry: { maxAttempts: 1, backoffMs: 0 },
+    releaseGateDeadLetterRedrive: { delayMs: 100, maxRedrives: 1 },
+    now: () => clock,
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await surface.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await surface.refreshReleases();
+    assert.equal(await surface.dispatchReleaseGateWebhooks(), 0);
+    clock = 1_100;
+    assert.equal(await surface.dispatchReleaseGateWebhooks(), 0);
+    let approval = surface.releases()!.gate!.approvals[0]!;
+    assert.deepEqual(approval.webhookDeliveries, [
+      { recipient: 0, attempts: 1, redrives: 1 },
+    ]);
+    assert.deepEqual(approval.webhookDeadLetters, [
+      { recipient: 0, attempts: 1, failedAt: 1_100 },
+    ]);
+    clock = 5_000;
+    assert.equal(await surface.dispatchReleaseGateWebhooks(), 0);
+    assert.equal(attempts.length, 2);
+    assert.deepEqual(surface.releases()!.gate!.approvals[0]!.webhookDeadLetters, [
+      { recipient: 0, attempts: 1, failedAt: 1_100 },
+    ]);
+
+    failing = false;
+    const replayed = await surface.replayReleaseGateDeadLetter(approval.id, { recipient: 0 });
+    assert.equal(replayed.delivered, 1);
+    assert.equal(replayed.approval.webhookAt, 5_000);
+    assert.deepEqual(replayed.approval.webhookDeliveries, [
+      { recipient: 0, attempts: 0, deliveredAt: 5_000 },
+    ]);
+    assert.equal(Object.hasOwn(replayed.approval.webhookDeliveries![0]!, 'redrives'), false);
+    assert.deepEqual(replayed.approval.webhookDeadLetters, []);
+    assert.deepEqual(attempts, [1, 1, 1]);
+    approval = replayed.approval;
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate dead-letter redrive respects the approval deadline', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-redrive-expiry-'));
+  const manifest = join(dir, 'releases.json');
+  let clock = 1_000;
+  const calls: number[] = [];
+  const surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: { actions: ['updated'], ttlMs: 1_000 },
+    releaseGateWebhook: () => {
+      calls.push(clock);
+      throw new Error('recipient unavailable');
+    },
+    releaseGateRetry: { maxAttempts: 1, backoffMs: 0 },
+    releaseGateDeadLetterRedrive: { delayMs: 1_200, maxRedrives: 3 },
+    now: () => clock,
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await surface.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await surface.refreshReleases();
+    assert.equal(await surface.dispatchReleaseGateWebhooks(), 0);
+    const approval = surface.releases()!.gate!.approvals[0]!;
+    assert.equal(approval.expiresAt, 2_000);
+    assert.deepEqual(approval.webhookDeadLetters, [
+      { recipient: 0, attempts: 1, failedAt: 1_000 },
+    ]);
+    clock = 2_001;
+    assert.equal(await surface.dispatchReleaseGateWebhooks(), 0);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(surface.releases()!.gate!.approvals[0]!.webhookDeadLetters, [
+      { recipient: 0, attempts: 1, failedAt: 1_000 },
+    ]);
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate dead-letter redrive leaves already delivered recipients untouched', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-redrive-siblings-'));
+  const manifest = join(dir, 'releases.json');
+  let clock = 1_000;
+  let failingFirst = true;
+  const deliveredTo: number[] = [];
+  const surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: { actions: ['updated'], ttlMs: 60_000 },
+    releaseGateWebhook: [
+      (_payload, delivery) => {
+        if (failingFirst) throw new Error('first recipient unavailable');
+        deliveredTo.push(delivery.recipient);
+      },
+      (_payload, delivery) => {
+        deliveredTo.push(delivery.recipient);
+      },
+    ],
+    releaseGateRetry: { maxAttempts: 1, backoffMs: 0 },
+    releaseGateDeadLetterRedrive: { delayMs: 100, maxRedrives: 1 },
+    now: () => clock,
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await surface.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await surface.refreshReleases();
+    assert.equal(await surface.dispatchReleaseGateWebhooks(), 1);
+    let approval = surface.releases()!.gate!.approvals[0]!;
+    assert.deepEqual(approval.webhookDeliveries, [
+      { recipient: 0, attempts: 1 },
+      { recipient: 1, attempts: 0, deliveredAt: 1_000 },
+    ]);
+    assert.deepEqual(approval.webhookDeadLetters, [
+      { recipient: 0, attempts: 1, failedAt: 1_000, nextRedriveAt: 1_100 },
+    ]);
+    failingFirst = false;
+    clock = 1_100;
+    assert.equal(await surface.dispatchReleaseGateWebhooks(), 1);
+    approval = surface.releases()!.gate!.approvals[0]!;
+    assert.equal(approval.webhookAt, 1_100);
+    assert.deepEqual(approval.webhookDeliveries, [
+      { recipient: 0, attempts: 0, deliveredAt: 1_100, redrives: 1 },
+      { recipient: 1, attempts: 0, deliveredAt: 1_000 },
+    ]);
+    assert.deepEqual(approval.webhookDeadLetters, []);
+    assert.deepEqual(deliveredTo, [1, 0]);
+  } finally {
+    surface.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
