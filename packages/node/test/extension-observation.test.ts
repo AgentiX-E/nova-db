@@ -246,8 +246,9 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
     actions: ['added', 'updated'],
     slots: ['ai'],
     quorum: 2,
+    ttlMs: 30000,
     rules: [
-      { actions: ['added', 'updated'], slots: [], minMajorDelta: 1, quorum: 2 },
+      { actions: ['added', 'updated'], slots: [], minMajorDelta: 1, quorum: 2, ttlMs: 15000 },
       { actions: ['updated'], slots: ['ai'], toMajorAtLeast: 2, quorum: 3 },
     ],
     approvals: [
@@ -281,6 +282,7 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
         requestedAt: 665,
         state: 'pending',
         quorum: 2,
+        expiresAt: 30665,
         signoffs: [{ decidedAt: 700 }],
       },
       {
@@ -308,6 +310,7 @@ function fakeReleaseGateObservation(): NonNullable<
     actions: ['added', 'updated'],
     slots: ['ai'],
     quorum: 2,
+    ttlMs: 30000,
     rules: [
       {
         actions: ['added', 'updated'],
@@ -315,8 +318,16 @@ function fakeReleaseGateObservation(): NonNullable<
         minMajorDelta: 1,
         toMajorAtLeast: null,
         quorum: 2,
+        ttlMs: 15000,
       },
-      { actions: ['updated'], slots: ['ai'], minMajorDelta: null, toMajorAtLeast: 2, quorum: 3 },
+      {
+        actions: ['updated'],
+        slots: ['ai'],
+        minMajorDelta: null,
+        toMajorAtLeast: 2,
+        quorum: 3,
+        ttlMs: null,
+      },
     ],
     approvals: [
       {
@@ -330,6 +341,7 @@ function fakeReleaseGateObservation(): NonNullable<
         requestedAt: 655,
         state: 'applied',
         quorum: 2,
+        expiresAt: null,
         signoffs: [
           { decidedBy: 'sre', decidedAt: 658, reason: 'checked' },
           { decidedBy: 'ops', decidedAt: 660, reason: 'maintenance window' },
@@ -350,6 +362,7 @@ function fakeReleaseGateObservation(): NonNullable<
         requestedAt: 665,
         state: 'pending',
         quorum: 2,
+        expiresAt: 30665,
         signoffs: [{ decidedBy: null, decidedAt: 700, reason: null }],
         decidedAt: null,
         decidedBy: null,
@@ -367,6 +380,7 @@ function fakeReleaseGateObservation(): NonNullable<
         requestedAt: 666,
         state: 'failed',
         quorum: 1,
+        expiresAt: null,
         signoffs: [],
         decidedAt: null,
         decidedBy: null,

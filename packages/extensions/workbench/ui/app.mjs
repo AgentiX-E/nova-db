@@ -1508,10 +1508,11 @@ function renderReleaseApprovals(release) {
       if (rule.minMajorDelta !== null) parts.push(`major delta >= ${rule.minMajorDelta}`);
       if (rule.toMajorAtLeast !== null) parts.push(`to major >= ${rule.toMajorAtLeast}`);
       parts.push(`quorum ${rule.quorum}`);
+      if (rule.ttlMs !== null) parts.push(`ttl ${formatDurationMs(rule.ttlMs)}`);
       return parts.join(' ');
     })
     .join('; ');
-  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | rules ${rules.length}${ruleText === '' ? '' : ` (${ruleText})`} | approvals ${approvals.length} | pending ${pending}`;
+  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | ttl ${gate.ttlMs === null ? 'none' : formatDurationMs(gate.ttlMs)} | rules ${rules.length}${ruleText === '' ? '' : ` (${ruleText})`} | approvals ${approvals.length} | pending ${pending}`;
   renderExtensionTable(
     extensionsReleaseApprovalsBodyEl,
     approvals.map((approval) => {
@@ -1520,6 +1521,10 @@ function renderReleaseApprovals(release) {
         approval.state === 'pending' && approval.quorum > 1
           ? `pending ${signoffs.length}/${approval.quorum}`
           : approval.state;
+      const expiry =
+        approval.state === 'pending' && approval.expiresAt !== null
+          ? ` (expires ${new Date(approval.expiresAt).toISOString()})`
+          : '';
       const decided =
         approval.decidedAt === null
           ? signoffs.length === 0
@@ -1532,7 +1537,9 @@ function renderReleaseApprovals(release) {
         approval.slotId,
         approval.action,
         `${approval.toVersion} (${approval.toEntry})`,
-        approval.error === null ? stateLabel : `${stateLabel}: ${approval.error}`,
+        approval.error === null
+          ? `${stateLabel}${expiry}`
+          : `${stateLabel}${expiry}: ${approval.error}`,
         decided,
       ];
     }),
@@ -1581,7 +1588,7 @@ function formatDeadline(deadlineAt) {
   return `${Math.floor(hours / 24)}d`;
 }
 
-function formatQuietWindow(ms) {
+function formatDurationMs(ms) {
   if (ms < 1000) return `${ms}ms`;
   const seconds = Math.round(ms / 1000);
   if (seconds < 60) return `${seconds}s`;
@@ -1649,7 +1656,7 @@ function renderAlarmActivityEntries(entries) {
       if (typeof entry.snoozedUntil === 'number') {
         const duration = Math.max(0, entry.snoozedUntil - entry.at);
         const state = entry.snoozedUntil > Date.now() ? 'quiet active' : 'quiet ended';
-        quiet = ` | quiet ${formatQuietWindow(duration)} until ${new Date(entry.snoozedUntil).toISOString()} [${state}]`;
+        quiet = ` | quiet ${formatDurationMs(duration)} until ${new Date(entry.snoozedUntil).toISOString()} [${state}]`;
       }
       const sequence = typeof entry.sequence === 'number' ? `#${entry.sequence} | ` : '';
       item.textContent = `${sequence}${new Date(entry.at).toISOString()} | ${entry.kind} ${entry.activity} | ${entry.slotId} | ${entry.approvalId} | ${actor}${quiet}`;

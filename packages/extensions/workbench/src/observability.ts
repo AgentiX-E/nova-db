@@ -536,6 +536,7 @@ export const WORKBENCH_EXTENSION_RELEASE_APPROVAL_STATES = Object.freeze([
   'rejected',
   'applied',
   'failed',
+  'expired',
 ] as const);
 
 export type WorkbenchExtensionReleaseApprovalState =
@@ -564,6 +565,8 @@ export interface WorkbenchExtensionReleaseApprovalObservation {
   readonly state: WorkbenchExtensionReleaseApprovalState;
   /** Distinct sign-offs required before the target applies. */
   readonly quorum: number;
+  /** Epoch ms when a pending approval expires, or `null` when it does not expire. */
+  readonly expiresAt: number | null;
   /** Sign-offs recorded so far, oldest first. */
   readonly signoffs: readonly WorkbenchExtensionReleaseSignoffObservation[];
   readonly decidedAt: number | null;
@@ -583,6 +586,8 @@ export interface WorkbenchExtensionReleaseGateRuleObservation {
   readonly toMajorAtLeast: number | null;
   /** Distinct sign-offs the rule requires. */
   readonly quorum: number;
+  /** Time-to-live in ms for records the rule gates, or `null` when unconstrained. */
+  readonly ttlMs: number | null;
 }
 
 /** Release approval policy and records, or `null` when no gate is configured. */
@@ -591,6 +596,8 @@ export interface WorkbenchExtensionReleaseGateObservation {
   readonly slots: readonly string[];
   /** Distinct sign-offs the configured policy requires for a gated target. */
   readonly quorum: number;
+  /** Configured pending-approval time-to-live in ms, or `null` when records do not expire. */
+  readonly ttlMs: number | null;
   /** Conditional rules that can widen the gate or raise its quorum. */
   readonly rules: readonly WorkbenchExtensionReleaseGateRuleObservation[];
   readonly approvals: readonly WorkbenchExtensionReleaseApprovalObservation[];

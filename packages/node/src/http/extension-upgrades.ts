@@ -85,6 +85,8 @@ import {
   MAX_EXTENSION_RELEASE_GATE_QUORUM,
   MAX_EXTENSION_RELEASE_GATE_RECORDS,
   MAX_EXTENSION_RELEASE_GATE_RULES,
+  MAX_EXTENSION_RELEASE_GATE_TTL_MS,
+  MIN_EXTENSION_RELEASE_GATE_TTL_MS,
   ExtensionReleaseGateStore,
   appendExtensionReleaseGateRecord,
   decideExtensionReleaseGate,
@@ -498,6 +500,8 @@ export {
   MAX_EXTENSION_RELEASE_GATE_QUORUM,
   MAX_EXTENSION_RELEASE_GATE_RECORDS,
   MAX_EXTENSION_RELEASE_GATE_RULES,
+  MAX_EXTENSION_RELEASE_GATE_TTL_MS,
+  MIN_EXTENSION_RELEASE_GATE_TTL_MS,
   ExtensionReleaseGateStore,
   parseExtensionReleaseGateDecisionBody,
   parseExtensionReleaseGatePolicy,
@@ -740,6 +744,7 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
       ...(raw['actions'] === undefined ? {} : { actions: parsedGate.actions }),
       ...(raw['slots'] === undefined ? {} : { slots: parsedGate.slots }),
       ...(raw['quorum'] === undefined ? {} : { quorum: parsedGate.quorum }),
+      ...(raw['ttlMs'] === undefined ? {} : { ttlMs: parsedGate.ttlMs }),
       ...(raw['rules'] === undefined ? {} : { rules: parsedGate.rules }),
     });
   }
@@ -867,8 +872,10 @@ export class ExtensionUpgradeSurface {
     readonly manifest: string;
     readonly journal: ExtensionReleaseJournal;
     readonly watcher: ExtensionReleaseWatcher;
+    readonly pollMs: number | undefined;
   } | null;
   readonly #releaseGate: ExtensionReleaseGateRuntime | null;
+  #releaseExpiryTimer: ReturnType<typeof setInterval> | null = null;
   readonly #now: () => number;
   readonly #leaseTimes = new Map<
     string,
@@ -1019,6 +1026,7 @@ export class ExtensionUpgradeSurface {
         : {
             manifest,
             journal,
+            pollMs: release.pollMs,
             watcher: new ExtensionReleaseWatcher({
               manifest,
               registry: this.#registry,
@@ -1090,7 +1098,10 @@ export class ExtensionUpgradeSurface {
   /**
    * Evaluate the release approval gate for one manifest-driven upgrade. An
    * unapproved change opens or reuses one pending record and refuses with
-   * `E_EXTENSION_RELEASE_APPROVAL_REQUIRED`; a rejected target refuses with
+   * `E_EXTENSION_RELEASE_APPROVAL_REQUIRED`; a pending record past its captured
+   * deadline is marked `expired` and refuses with
+   * `E_EXTENSION_RELEASE_APPROVAL_EXPIRED` while the next refresh opens a fresh
+   * pending record; a rejected target refuses with
    * `E_EXTENSION_RELEASE_APPROVAL_REJECTED`; an approved or previously failed
    * target returns its record id so the upgrade outcome can complete it.
    */
@@ -1115,6 +1126,9 @@ export class ExtensionUpgradeSurface {
     });
     if (decision.kind === 'skip') return null;
     if (decision.kind === 'allow') return decision.record.id;
+    if (decision.kind === 'expired') {
+      this.#expireReleaseGate(gate, decision.record, decision.record.expiresAt!);
+    }
     if (
       decision.kind === 'required' &&
       findExtensionReleaseGateRecord(gate.records, decision.record.id) === undefined
@@ -1158,6 +1172,27 @@ export class ExtensionUpgradeSurface {
     };
     gate.records = replaceExtensionReleaseGateRecord(gate.records, next);
     this.#persistReleaseGate();
+  }
+
+  /**
+   * Transition one pending approval into its terminal `expired` state, persist
+   * the checkpoint and refuse the decision with `E_EXTENSION_RELEASE_APPROVAL_EXPIRED`.
+   * Expired records keep their partial sign-offs for audit and are superseded by
+   * a fresh pending record on the next manifest refresh.
+   */
+  #expireReleaseGate(
+    gate: ExtensionReleaseGateRuntime,
+    record: ExtensionReleaseGateRecord,
+    expiresAt: number,
+  ): never {
+    const expired: ExtensionReleaseGateRecord = { ...record, state: 'expired' };
+    gate.records = replaceExtensionReleaseGateRecord(gate.records, expired);
+    this.#persistReleaseGate();
+    throw new NovaError(
+      'E_EXTENSION_RELEASE_APPROVAL_EXPIRED',
+      `extension release approval ${record.id} expired at ${expiresAt}`,
+      { approvalId: record.id, expiresAt },
+    );
   }
 
   /** Write the approval checkpoint when one is configured; failures stay non-fatal. */
@@ -1480,12 +1515,14 @@ export class ExtensionUpgradeSurface {
               actions: [...this.#releaseGate.policy.actions],
               slots: [...this.#releaseGate.policy.slots],
               quorum: this.#releaseGate.policy.quorum,
+              ttlMs: this.#releaseGate.policy.ttlMs ?? null,
               rules: this.#releaseGate.policy.rules.map((rule) => ({
                 actions: [...rule.actions],
                 slots: [...rule.slots],
                 ...(rule.minMajorDelta === undefined ? {} : { minMajorDelta: rule.minMajorDelta }),
                 ...(rule.toMajorAtLeast === undefined ? {} : { toMajorAtLeast: rule.toMajorAtLeast }),
                 quorum: rule.quorum,
+                ...(rule.ttlMs === undefined ? {} : { ttlMs: rule.ttlMs }),
               })),
               approvals: this.#releaseGate.records.map((record) => ({
                 ...record,
@@ -1503,7 +1540,8 @@ export class ExtensionUpgradeSurface {
    * applies its declared target through the same per-slot guard, audit trail
    * and lease checkpoint as a direct upgrade. An unknown id answers
    * `E_NOT_FOUND`; a record that is not pending answers
-   * `E_EXTENSION_APPROVAL_STATE`.
+   * `E_EXTENSION_APPROVAL_STATE`; a pending record past its captured deadline
+   * is marked `expired` and answers `E_EXTENSION_RELEASE_APPROVAL_EXPIRED`.
    */
   async approveReleaseGate(
     approvalId: string,
@@ -1512,6 +1550,10 @@ export class ExtensionUpgradeSurface {
     const gate = this.#requireReleaseGate();
     const decision = parseExtensionReleaseGateDecisionBody(body);
     const record = this.#pendingReleaseGate(gate, approvalId);
+    const now = this.#now();
+    if (record.expiresAt !== undefined && now >= record.expiresAt) {
+      this.#expireReleaseGate(gate, record, record.expiresAt);
+    }
     const actor = decision.decidedBy ?? '';
     if (record.signoffs.some((signoff) => (signoff.decidedBy ?? '') === actor)) {
       throw new NovaError(
@@ -1522,7 +1564,6 @@ export class ExtensionUpgradeSurface {
         { approvalId, quorum: record.quorum },
       );
     }
-    const now = this.#now();
     const signoff: ExtensionReleaseGateSignoff = {
       ...(decision.decidedBy === undefined ? {} : { decidedBy: decision.decidedBy }),
       decidedAt: now,
@@ -1557,16 +1598,21 @@ export class ExtensionUpgradeSurface {
    * Reject one pending manifest change; the slot keeps serving its active
    * version and later refreshes keep reporting the target as rejected. An
    * unknown id answers `E_NOT_FOUND`; a record that is not pending answers
-   * `E_EXTENSION_APPROVAL_STATE`.
+   * `E_EXTENSION_APPROVAL_STATE`; a pending record past its captured deadline
+   * is marked `expired` and answers `E_EXTENSION_RELEASE_APPROVAL_EXPIRED`.
    */
   rejectReleaseGate(approvalId: string, body: unknown): ExtensionReleaseGateRecord {
     const gate = this.#requireReleaseGate();
     const decision = parseExtensionReleaseGateDecisionBody(body);
     const record = this.#pendingReleaseGate(gate, approvalId);
+    const now = this.#now();
+    if (record.expiresAt !== undefined && now >= record.expiresAt) {
+      this.#expireReleaseGate(gate, record, record.expiresAt);
+    }
     const rejected: ExtensionReleaseGateRecord = {
       ...record,
       state: 'rejected',
-      decidedAt: this.#now(),
+      decidedAt: now,
       ...(decision.decidedBy === undefined ? {} : { decidedBy: decision.decidedBy }),
       ...(decision.reason === undefined ? {} : { reason: decision.reason }),
     };
@@ -1593,22 +1639,73 @@ export class ExtensionUpgradeSurface {
   }
 
   /**
+   * Mark pending release approvals whose captured deadline has passed as
+   * `expired` and persist the checkpoint. Runs on the polling interval while
+   * the release watcher is started, so a deadline does not wait for the next
+   * manual refresh or decision request to be reflected in the approval list.
+   */
+  #sweepExpiredReleaseGate(gate: ExtensionReleaseGateRuntime): void {
+    const now = this.#now();
+    let changed = false;
+    const records = gate.records.map((record) => {
+      if (record.state !== 'pending' || record.expiresAt === undefined || now < record.expiresAt) {
+        return record;
+      }
+      changed = true;
+      return { ...record, state: 'expired' as const };
+    });
+    if (!changed) return;
+    gate.records = records;
+    this.#persistReleaseGate();
+  }
+
+  /** Begin sweeping release approval deadlines on the manifest polling interval. */
+  #startReleaseExpiryTimer(
+    gate: ExtensionReleaseGateRuntime,
+    pollMs: number | undefined,
+  ): void {
+    if (this.#releaseExpiryTimer !== null) return;
+    const hasTtl =
+      gate.policy.ttlMs !== undefined ||
+      gate.policy.rules.some((rule) => rule.ttlMs !== undefined);
+    if (!hasTtl) return;
+    const timer = setInterval(() => {
+      this.#sweepExpiredReleaseGate(gate);
+    }, pollMs ?? 500);
+    timer.unref();
+    this.#releaseExpiryTimer = timer;
+  }
+
+  /** Stop the deadline sweep timer; safe when it was never started. */
+  #stopReleaseExpiryTimer(): void {
+    if (this.#releaseExpiryTimer === null) return;
+    clearInterval(this.#releaseExpiryTimer);
+    this.#releaseExpiryTimer = null;
+  }
+
+  /**
    * Apply the current manifest and begin polling on the configured interval.
-   * Returns `null` when no manifest is configured.
+   * Returns `null` when no manifest is configured. When the gate declares a
+   * time-to-live, the same interval also sweeps due pending approvals into
+   * their terminal `expired` state.
    */
   async startReleases(): Promise<ExtensionReleaseApplyResult | null> {
     const release = this.#release;
     if (release === null) return null;
     try {
-      return await release.watcher.start();
+      const result = await release.watcher.start();
+      const gate = this.#releaseGate;
+      if (gate !== null) this.#startReleaseExpiryTimer(gate, release.pollMs);
+      return result;
     } catch (error) {
       throw translateExtensionReleaseError(error);
     }
   }
 
-  /** Stop polling the release manifest; idempotent and safe without a manifest. */
+  /** Stop polling the release manifest and the approval deadline sweep. */
   stopReleases(): void {
     this.#release?.watcher.stop();
+    this.#stopReleaseExpiryTimer();
   }
 
   /** Stop background polling when the owning server closes. */

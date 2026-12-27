@@ -585,6 +585,10 @@ test('release gate store persists, trims and tolerates malformed checkpoints', (
       record({ id: 'bad-quorum-low', quorum: 0 }),
       record({ id: 'bad-quorum-high', quorum: 11 }),
       record({ id: 'bad-quorum-float', quorum: 1.5 }),
+      record({ id: 'bad-expires-at-null', expiresAt: null as unknown as number }),
+      record({ id: 'bad-expires-at-float', expiresAt: 100.5 }),
+      record({ id: 'bad-expires-at-negative', expiresAt: -1 }),
+      record({ id: 'bad-expires-at-before', expiresAt: 99 }),
       record({
         id: 'bad-signoffs',
         signoffs: 'sre' as unknown as ExtensionReleaseGateRecord['signoffs'],
@@ -598,6 +602,7 @@ test('release gate store persists, trims and tolerates malformed checkpoints', (
       record({ id: 'bad-signoff-reason', signoffs: [{ decidedAt: 1, reason: '' }] }),
       valid,
       record({ id: 'valid' }),
+      record({ id: 'timed', expiresAt: 300 }),
       record({ id: 'null-versions', fromVersion: null, fromEntry: null }),
       {
         id: 'legacy',
@@ -628,10 +633,11 @@ test('release gate store persists, trims and tolerates malformed checkpoints', (
     const kept = store.read('/srv/releases.json');
     assert.deepEqual(
       kept.map((entry) => entry.id),
-      ['valid', 'null-versions', 'legacy', 'signed'],
+      ['valid', 'timed', 'null-versions', 'legacy', 'signed'],
     );
-    assert.deepEqual(kept[2], record({ id: 'legacy' }));
-    assert.deepEqual(kept[3], record({
+    assert.deepEqual(kept[1], record({ id: 'timed', expiresAt: 300 }));
+    assert.deepEqual(kept[3], record({ id: 'legacy' }));
+    assert.deepEqual(kept[4], record({
       id: 'signed',
       quorum: 2,
       signoffs: [{ decidedBy: 'sre', decidedAt: 150, reason: 'window' }, { decidedAt: 160 }],
@@ -664,4 +670,134 @@ test('release gate store persists, trims and tolerates malformed checkpoints', (
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('release gate ttlMs bounds apply to the policy and its rules', () => {
+  assert.deepEqual(parseExtensionReleaseGatePolicy({ ttlMs: 1_000 }), {
+    actions: ['added', 'removed', 'updated'],
+    slots: [],
+    quorum: 1,
+    ttlMs: 1_000,
+    rules: [],
+  });
+  assert.equal(parseExtensionReleaseGatePolicy({ ttlMs: 604_800_000 }).ttlMs, 604_800_000);
+  const parsed = parseExtensionReleaseGatePolicy({
+    ttlMs: 60_000,
+    rules: [{ slots: ['ai'], ttlMs: 5_000 }],
+  });
+  assert.equal(parsed.ttlMs, 60_000);
+  assert.equal(parsed.rules[0]?.ttlMs, 5_000);
+  assert.equal(Object.isFrozen(parsed), true);
+  assert.deepEqual(parseExtensionReleaseGatePolicy({ rules: parsed.rules }).rules, parsed.rules);
+  for (const ttlMs of [null, 0, -1, 999, 604_800_001, 1.5, '1000']) {
+    assert.throws(
+      () => parseExtensionReleaseGatePolicy({ ttlMs }),
+      (error: unknown) =>
+        error instanceof ConfigError && error.path === 'extensionReleases.gate.ttlMs',
+    );
+    assert.throws(
+      () => parseExtensionReleaseGatePolicy({ rules: [{ slots: ['ai'], ttlMs }] }),
+      (error: unknown) =>
+        error instanceof ConfigError &&
+        error.path === 'extensionReleases.gate.rules[0].ttlMs',
+    );
+  }
+  assert.throws(
+    () => parseExtensionReleaseGatePolicy({ rules: [{ ttlMs: 1_000 }] }),
+    (error: unknown) =>
+      error instanceof ConfigError && error.path === 'extensionReleases.gate.rules[0]',
+  );
+});
+
+test('release gate records expire at the captured deadline and reopen after expiry', () => {
+  const ttlPolicy: ResolvedExtensionReleaseGatePolicy = {
+    actions: ['updated'],
+    slots: [],
+    quorum: 2,
+    ttlMs: 3_000,
+    rules: [],
+  };
+  const input = {
+    slotId: 'ai',
+    version: '2.0.0',
+    entry: '/srv/ai/2.0.0/index.js',
+    change: {
+      action: 'updated' as const,
+      fromVersion: '1.0.0',
+      fromEntry: '/srv/ai/1.0.0/index.js',
+    },
+    now: 500,
+    id: 'ttl-id',
+  };
+  assert.deepEqual(decideExtensionReleaseGate(ttlPolicy, [], input), {
+    kind: 'required',
+    record: record({ id: 'ttl-id', requestedAt: 500, quorum: 2, expiresAt: 3_500 }),
+  });
+  const pending = record({ id: 'ttl-id', requestedAt: 500, quorum: 2, expiresAt: 3_500 });
+  assert.deepEqual(
+    decideExtensionReleaseGate(ttlPolicy, [pending], { ...input, now: 3_499, id: 'next' }),
+    { kind: 'required', record: pending },
+  );
+  assert.deepEqual(
+    decideExtensionReleaseGate(ttlPolicy, [pending], { ...input, now: 3_500, id: 'next' }),
+    { kind: 'expired', record: pending },
+  );
+  const expired = record({
+    id: 'old',
+    requestedAt: 500,
+    quorum: 2,
+    expiresAt: 3_500,
+    state: 'expired',
+  });
+  assert.deepEqual(
+    decideExtensionReleaseGate(ttlPolicy, [pending, expired], {
+      ...input,
+      now: 3_600,
+      id: 'fresh',
+    }),
+    {
+      kind: 'required',
+      record: record({ id: 'fresh', requestedAt: 3_600, quorum: 2, expiresAt: 6_600 }),
+    },
+  );
+  const rejected = record({ id: 'rejected', state: 'rejected', expiresAt: 3_500 });
+  assert.deepEqual(
+    decideExtensionReleaseGate(ttlPolicy, [rejected], { ...input, now: 9_999 }),
+    { kind: 'rejected', record: rejected },
+  );
+  const approved = record({ id: 'approved', state: 'approved', expiresAt: 3_500 });
+  assert.deepEqual(
+    decideExtensionReleaseGate({ ...ttlPolicy, quorum: 1 }, [approved], { ...input, now: 9_999 }),
+    { kind: 'allow', record: approved },
+  );
+
+  const ruleTtl: ResolvedExtensionReleaseGatePolicy = {
+    actions: ['added'],
+    slots: [],
+    quorum: 1,
+    rules: [
+      { actions: ['updated'], slots: [], quorum: 1, ttlMs: 5_000 },
+      { actions: ['updated'], slots: ['ai'], quorum: 2, ttlMs: 2_000 },
+    ],
+  };
+  assert.deepEqual(decideExtensionReleaseGate(ruleTtl, [], input), {
+    kind: 'required',
+    record: record({ id: 'ttl-id', requestedAt: 500, quorum: 2, expiresAt: 2_500 }),
+  });
+  const baseShort: ResolvedExtensionReleaseGatePolicy = {
+    ...ruleTtl,
+    actions: ['updated'],
+    ttlMs: 1_000,
+  };
+  const short = decideExtensionReleaseGate(baseShort, [], input);
+  assert.equal((short as { record: ExtensionReleaseGateRecord }).record.expiresAt, 1_500);
+  const ruleLong: ResolvedExtensionReleaseGatePolicy = {
+    actions: ['updated'],
+    slots: [],
+    quorum: 1,
+    ttlMs: 4_000,
+    rules: [{ actions: ['updated'], slots: [], quorum: 1, ttlMs: 9_000 }],
+  };
+  const kept = decideExtensionReleaseGate(ruleLong, [], input);
+  assert.equal((kept as { record: ExtensionReleaseGateRecord }).record.expiresAt, 4_500);
 });

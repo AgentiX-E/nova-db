@@ -425,6 +425,7 @@ function projectReleaseApproval(
     requestedAt: record.requestedAt,
     state: record.state,
     quorum: record.quorum,
+    expiresAt: record.expiresAt ?? null,
     signoffs: record.signoffs.map((signoff) => ({
       decidedBy: signoff.decidedBy ?? null,
       decidedAt: signoff.decidedAt,
@@ -446,6 +447,7 @@ function projectReleaseGateRule(
     minMajorDelta: rule.minMajorDelta ?? null,
     toMajorAtLeast: rule.toMajorAtLeast ?? null,
     quorum: rule.quorum,
+    ttlMs: rule.ttlMs ?? null,
   };
 }
 
@@ -457,6 +459,7 @@ function projectReleaseGate(
     actions: [...gate.actions],
     slots: [...gate.slots],
     quorum: gate.quorum,
+    ttlMs: gate.ttlMs,
     rules: gate.rules.map(projectReleaseGateRule),
     approvals: gate.approvals.map(projectReleaseApproval),
   };

@@ -128,6 +128,7 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
     actions: ['added', 'updated'],
     slots: ['ai'],
     quorum: 2,
+    ttlMs: 30000,
     rules: [
       {
         actions: ['added', 'updated'],
@@ -135,8 +136,16 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
         minMajorDelta: 1,
         toMajorAtLeast: null,
         quorum: 2,
+        ttlMs: 15000,
       },
-      { actions: ['updated'], slots: ['ai'], minMajorDelta: null, toMajorAtLeast: 2, quorum: 3 },
+      {
+        actions: ['updated'],
+        slots: ['ai'],
+        minMajorDelta: null,
+        toMajorAtLeast: 2,
+        quorum: 3,
+        ttlMs: null,
+      },
     ],
     approvals: [
       {
@@ -150,6 +159,7 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
         requestedAt: 655,
         state: 'applied',
         quorum: 2,
+        expiresAt: null,
         signoffs: [
           { decidedBy: 'sre', decidedAt: 658, reason: 'checked' },
           { decidedBy: 'ops', decidedAt: 660, reason: 'window' },
@@ -170,6 +180,7 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
         requestedAt: 665,
         state: 'pending',
         quorum: 2,
+        expiresAt: 30665,
         signoffs: [{ decidedBy: 'sre', decidedAt: 700, reason: null }],
         decidedAt: null,
         decidedBy: null,

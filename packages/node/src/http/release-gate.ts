@@ -10,6 +10,9 @@
  * keeps refusing duplicate sign-offs from the same actor. Declarative rules
  * widen the base gate or raise its quorum for matching changes, for example a
  * major-version jump; the highest quorum among all matching rules wins.
+ * An optional `ttlMs` bounds how long a pending record stays signable; once
+ * its captured `expiresAt` passes the record becomes `expired`, refuses
+ * sign-offs and is reopened as a fresh pending record on the next refresh.
  * Approvals live in an atomically replaced JSON checkpoint scoped to the
  * manifest path and bounded to the newest records.
  *
@@ -41,6 +44,12 @@ export const MAX_EXTENSION_RELEASE_GATE_RULES = 16;
 /** Largest major version or major-version distance a rule condition may test. */
 export const MAX_EXTENSION_RELEASE_GATE_MAJOR = 1000;
 
+/** Smallest approval time-to-live a policy or rule may declare, in ms. */
+export const MIN_EXTENSION_RELEASE_GATE_TTL_MS = 1_000;
+
+/** Largest approval time-to-live a policy or rule may declare, in ms (7 days). */
+export const MAX_EXTENSION_RELEASE_GATE_TTL_MS = 604_800_000;
+
 /** Closed set of manifest change kinds an approval policy may gate. */
 export const EXTENSION_RELEASE_GATE_ACTIONS = Object.freeze([
   'added',
@@ -57,6 +66,7 @@ export const EXTENSION_RELEASE_GATE_STATES = Object.freeze([
   'rejected',
   'applied',
   'failed',
+  'expired',
 ] as const);
 
 export type ExtensionReleaseGateState = (typeof EXTENSION_RELEASE_GATE_STATES)[number];
@@ -69,8 +79,8 @@ const MAX_VERSION_LENGTH = 64;
 const MAX_ENTRY_LENGTH = 4096;
 const MAX_ID_LENGTH = 128;
 
-const POLICY_KEYS = new Set(['actions', 'slots', 'quorum', 'rules']);
-const RULE_KEYS = new Set(['actions', 'slots', 'minMajorDelta', 'toMajorAtLeast', 'quorum']);
+const POLICY_KEYS = new Set(['actions', 'slots', 'quorum', 'rules', 'ttlMs']);
+const RULE_KEYS = new Set(['actions', 'slots', 'minMajorDelta', 'toMajorAtLeast', 'quorum', 'ttlMs']);
 const DECISION_BODY_KEYS = new Set(['decidedBy', 'reason']);
 
 /** Strict semantic version; only `major.minor.patch[-prerelease][+build]` parses a major. */
@@ -93,6 +103,8 @@ export interface ExtensionReleaseGateRule {
   readonly toMajorAtLeast?: number;
   /** Distinct sign-offs the rule requires; defaults to 1. */
   readonly quorum?: number;
+  /** Time-to-live in ms for records the rule gates; the shortest matching TTL wins. */
+  readonly ttlMs?: number;
 }
 
 /** Normalized rule with frozen closed lists and captured optional predicates. */
@@ -102,6 +114,8 @@ export interface ResolvedExtensionReleaseGateRule {
   readonly minMajorDelta?: number;
   readonly toMajorAtLeast?: number;
   readonly quorum: number;
+  /** Time-to-live in ms for records the rule gates, when declared. */
+  readonly ttlMs?: number;
 }
 
 /** Configured shape of the release approval gate. */
@@ -112,6 +126,8 @@ export interface ExtensionReleaseGatePolicy {
   readonly slots?: readonly string[];
   /** Distinct sign-offs required before a gated target applies; defaults to 1. */
   readonly quorum?: number;
+  /** Time-to-live in ms for pending records; omitted leaves them signable indefinitely. */
+  readonly ttlMs?: number;
   /** Conditional quorum rules; each matching rule can widen the gate or raise the quorum. */
   readonly rules?: readonly ExtensionReleaseGateRule[];
 }
@@ -121,6 +137,8 @@ export interface ResolvedExtensionReleaseGatePolicy {
   readonly actions: readonly ExtensionReleaseGateAction[];
   readonly slots: readonly string[];
   readonly quorum: number;
+  /** Time-to-live in ms for pending records, when declared. */
+  readonly ttlMs?: number;
   readonly rules: readonly ResolvedExtensionReleaseGateRule[];
 }
 
@@ -154,6 +172,8 @@ export interface ExtensionReleaseGateRecord {
   readonly state: ExtensionReleaseGateState;
   /** Distinct sign-offs required to approve; captured when the record opens. */
   readonly quorum: number;
+  /** Epoch ms when a pending record expires, captured when the record opens. */
+  readonly expiresAt?: number;
   /** Sign-offs recorded so far, oldest first. */
   readonly signoffs: readonly ExtensionReleaseGateSignoff[];
   readonly decidedAt?: number;
@@ -201,7 +221,8 @@ export type ExtensionReleaseGateDecision =
   | { readonly kind: 'skip' }
   | { readonly kind: 'allow'; readonly record: ExtensionReleaseGateRecord }
   | { readonly kind: 'required'; readonly record: ExtensionReleaseGateRecord }
-  | { readonly kind: 'rejected'; readonly record: ExtensionReleaseGateRecord };
+  | { readonly kind: 'rejected'; readonly record: ExtensionReleaseGateRecord }
+  | { readonly kind: 'expired'; readonly record: ExtensionReleaseGateRecord };
 
 /** Approval policy view paired with the durable approval records. */
 export interface ExtensionReleaseGateSummary {
@@ -209,6 +230,8 @@ export interface ExtensionReleaseGateSummary {
   readonly slots: readonly string[];
   /** Distinct sign-offs the configured policy requires for a gated target. */
   readonly quorum: number;
+  /** Configured pending-approval time-to-live in ms, or `null` when records do not expire. */
+  readonly ttlMs: number | null;
   /** Conditional rules that can widen the gate or raise its quorum. */
   readonly rules: readonly ResolvedExtensionReleaseGateRule[];
   readonly approvals: readonly ExtensionReleaseGateRecord[];
@@ -293,11 +316,26 @@ function parseGateQuorum(raw: unknown, path: string): number {
   return raw;
 }
 
+function parseGateTtl(raw: unknown, path: string): number {
+  if (
+    typeof raw !== 'number' ||
+    !Number.isSafeInteger(raw) ||
+    raw < MIN_EXTENSION_RELEASE_GATE_TTL_MS ||
+    raw > MAX_EXTENSION_RELEASE_GATE_TTL_MS
+  ) {
+    throw new ConfigError(
+      path,
+      `must be an integer between ${MIN_EXTENSION_RELEASE_GATE_TTL_MS} and ${MAX_EXTENSION_RELEASE_GATE_TTL_MS}`,
+    );
+  }
+  return raw;
+}
+
 function parseGateRule(value: unknown, path: string): ResolvedExtensionReleaseGateRule {
   if (!isPlainObject(value)) {
     throw new ConfigError(
       path,
-      'must be an object with optional "actions", "slots", "minMajorDelta", "toMajorAtLeast" and "quorum" fields',
+      'must be an object with optional "actions", "slots", "minMajorDelta", "toMajorAtLeast", "quorum" and "ttlMs" fields',
     );
   }
   for (const key of Object.keys(value)) {
@@ -358,12 +396,15 @@ function parseGateRule(value: unknown, path: string): ResolvedExtensionReleaseGa
   }
   const quorum =
     value['quorum'] === undefined ? 1 : parseGateQuorum(value['quorum'], `${path}.quorum`);
+  const ttlMs =
+    value['ttlMs'] === undefined ? undefined : parseGateTtl(value['ttlMs'], `${path}.ttlMs`);
   return Object.freeze({
     actions,
     slots,
     ...(minMajorDelta === undefined ? {} : { minMajorDelta }),
     ...(toMajorAtLeast === undefined ? {} : { toMajorAtLeast }),
     quorum,
+    ...(ttlMs === undefined ? {} : { ttlMs }),
   });
 }
 
@@ -380,7 +421,7 @@ export function parseExtensionReleaseGatePolicy(
   if (!isPlainObject(value)) {
     throw new ConfigError(
       field,
-      'must be an object with optional "actions", "slots", "quorum" and "rules" fields',
+      'must be an object with optional "actions", "slots", "quorum", "ttlMs" and "rules" fields',
     );
   }
   for (const key of Object.keys(value)) {
@@ -398,6 +439,8 @@ export function parseExtensionReleaseGatePolicy(
       : parseGateSlots(value['slots'], `${field}.slots`, false);
   const quorum =
     value['quorum'] === undefined ? 1 : parseGateQuorum(value['quorum'], `${field}.quorum`);
+  const ttlMs =
+    value['ttlMs'] === undefined ? undefined : parseGateTtl(value['ttlMs'], `${field}.ttlMs`);
   let rules: readonly ResolvedExtensionReleaseGateRule[] = Object.freeze([]);
   if (value['rules'] !== undefined) {
     const raw = value['rules'];
@@ -414,7 +457,13 @@ export function parseExtensionReleaseGatePolicy(
       raw.map((entry, index) => parseGateRule(entry, `${field}.rules[${index}]`)),
     );
   }
-  return Object.freeze({ actions, slots, quorum, rules });
+  return Object.freeze({
+    actions,
+    slots,
+    quorum,
+    ...(ttlMs === undefined ? {} : { ttlMs }),
+    rules,
+  });
 }
 
 /** Validate the optional `{ decidedBy, reason }` body of an approval decision. */
@@ -476,6 +525,7 @@ function cloneGateRecord(record: ExtensionReleaseGateRecord): ExtensionReleaseGa
     state: record.state,
     quorum: record.quorum,
     signoffs: record.signoffs.map(cloneSignoff),
+    ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt }),
     ...(record.decidedAt === undefined ? {} : { decidedAt: record.decidedAt }),
     ...(record.decidedBy === undefined ? {} : { decidedBy: record.decidedBy }),
     ...(record.reason === undefined ? {} : { reason: record.reason }),
@@ -529,6 +579,7 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
   const requestedAt = value['requestedAt'];
   const state = value['state'];
   const quorum = value['quorum'];
+  const expiresAt = value['expiresAt'];
   const decidedAt = value['decidedAt'];
   const decidedBy = value['decidedBy'];
   const reason = value['reason'];
@@ -558,6 +609,8 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
         !Number.isSafeInteger(quorum) ||
         quorum < 1 ||
         quorum > MAX_EXTENSION_RELEASE_GATE_QUORUM)) ||
+    (expiresAt !== undefined &&
+      (!isSafeNonNegativeInteger(expiresAt) || expiresAt < requestedAt)) ||
     (decidedAt !== undefined && !isSafeNonNegativeInteger(decidedAt)) ||
     (decidedBy !== undefined &&
       (!isNonEmptyString(decidedBy) || decidedBy.length > MAX_DECIDED_BY_LENGTH)) ||
@@ -580,6 +633,7 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
     state,
     quorum: quorum === undefined ? 1 : (quorum as number),
     signoffs,
+    ...(expiresAt === undefined ? {} : { expiresAt }),
     ...(decidedAt === undefined ? {} : { decidedAt }),
     ...(decidedBy === undefined ? {} : { decidedBy }),
     ...(reason === undefined ? {} : { reason }),
@@ -651,11 +705,15 @@ export function decideExtensionReleaseGate(
     policy.actions.includes(change.action) &&
     (policy.slots.length === 0 || policy.slots.includes(input.slotId));
   let quorum = gated ? policy.quorum : 1;
+  let ttlMs = gated ? policy.ttlMs : undefined;
   if (change !== null) {
     for (const rule of policy.rules) {
       if (!releaseGateRuleMatches(rule, input.slotId, input.version, change)) continue;
       gated = true;
       quorum = Math.max(quorum, rule.quorum);
+      if (rule.ttlMs !== undefined && (ttlMs === undefined || rule.ttlMs < ttlMs)) {
+        ttlMs = rule.ttlMs;
+      }
     }
   }
   if (!gated) {
@@ -663,7 +721,15 @@ export function decideExtensionReleaseGate(
       ? { kind: 'allow', record: latest }
       : { kind: 'skip' };
   }
-  if (latest === undefined) {
+  if (
+    latest !== undefined &&
+    latest.state === 'pending' &&
+    latest.expiresAt !== undefined &&
+    input.now >= latest.expiresAt
+  ) {
+    return { kind: 'expired', record: latest };
+  }
+  if (latest === undefined || latest.state === 'expired') {
     const opened: ExtensionReleaseGateRecord = {
       id: input.id,
       slotId: input.slotId,
@@ -675,6 +741,7 @@ export function decideExtensionReleaseGate(
       requestedAt: input.now,
       state: 'pending',
       quorum,
+      ...(ttlMs === undefined ? {} : { expiresAt: input.now + ttlMs }),
       signoffs: [],
     };
     return { kind: 'required', record: opened };

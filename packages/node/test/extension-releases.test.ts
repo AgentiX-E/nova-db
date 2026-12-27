@@ -152,6 +152,7 @@ interface ReleaseGateApprovalRecord {
   readonly requestedAt: number;
   readonly state: string;
   readonly quorum: number;
+  readonly expiresAt?: number;
   readonly signoffs: readonly ReleaseGateSignoffRecord[];
   readonly decidedAt?: number;
   readonly decidedBy?: string;
@@ -165,12 +166,14 @@ interface ReleaseGateRuleRecord {
   readonly minMajorDelta?: number;
   readonly toMajorAtLeast?: number;
   readonly quorum: number;
+  readonly ttlMs?: number;
 }
 
 interface ReleaseGateRecord {
   readonly actions: readonly string[];
   readonly slots: readonly string[];
   readonly quorum: number;
+  readonly ttlMs: number | null;
   readonly rules: readonly ReleaseGateRuleRecord[];
   readonly approvals: readonly ReleaseGateApprovalRecord[];
 }
@@ -439,6 +442,26 @@ test('release option and body parsers validate their closed shapes', () => {
       },
     },
   );
+  assert.deepEqual(
+    parseExtensionReleaseOptions({
+      manifest: '/m.json',
+      gate: { ttlMs: 5000, rules: [{ slots: ['ai'], ttlMs: 2000 }] },
+    }),
+    {
+      manifest: '/m.json',
+      gate: {
+        ttlMs: 5000,
+        rules: [
+          {
+            actions: ['added', 'removed', 'updated'],
+            slots: ['ai'],
+            quorum: 1,
+            ttlMs: 2000,
+          },
+        ],
+      },
+    },
+  );
   for (const gate of [
     null,
     'all',
@@ -448,8 +471,12 @@ test('release option and body parsers validate their closed shapes', () => {
     { quorum: 0 },
     { quorum: 11 },
     { quorum: '2' },
+    { ttlMs: 999 },
+    { ttlMs: 604_800_001 },
+    { ttlMs: '5000' },
     { rules: [] },
     { rules: [{ quorum: 1 }] },
+    { rules: [{ slots: ['ai'], ttlMs: 0 }] },
     { extra: 1 },
   ]) {
     assert.throws(
@@ -576,6 +603,7 @@ test('surface release options are validated before any lease or watcher exists',
     actions: ['updated'],
     slots: [],
     quorum: 1,
+    ttlMs: null,
     rules: [],
     approvals: [],
   });
@@ -587,6 +615,7 @@ test('surface release options are validated before any lease or watcher exists',
     actions: ['added', 'removed', 'updated'],
     slots: [],
     quorum: 3,
+    ttlMs: null,
     rules: [],
     approvals: [],
   });
@@ -1611,6 +1640,7 @@ test('release gate holds gated manifest changes until an approval applies them',
       actions: ['updated'],
       slots: ['ai'],
       quorum: 1,
+      ttlMs: null,
       rules: [],
       approvals: [],
     });
@@ -2405,6 +2435,304 @@ test('release gate conditional rules raise quorum by major jump and widen gating
     );
   } finally {
     await ts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate ttl expires pending approvals, keeps partial sign-offs and reopens', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-ttl-'));
+  const manifest = join(dir, 'releases.json');
+  let clock = 1000;
+  const surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: {
+      actions: ['updated'],
+      quorum: 2,
+      ttlMs: 30_000,
+      rules: [{ actions: ['updated'], slots: ['ai'], minMajorDelta: 1, ttlMs: 10_000 }],
+    },
+    releaseGateFile: join(dir, EXTENSION_RELEASE_GATE_FILE),
+    now: () => clock,
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await surface.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    const held = await surface.refreshReleases();
+    assert.equal(held?.outcomes[0]?.action, 'failed');
+    const gate = surface.releases()!.gate!;
+    assert.equal(gate.ttlMs, 30_000);
+    assert.equal(gate.rules[0]?.ttlMs, 10_000);
+    const first = gate.approvals[0]!;
+    assert.equal(first.expiresAt, 11_000);
+    const partial = await surface.approveReleaseGate(first.id, { decidedBy: 'sre' });
+    assert.equal(partial.state, 'pending');
+    assert.equal(partial.signoffs.length, 1);
+
+    clock = 11_000;
+    const expiredRefresh = await surface.refreshReleases(true);
+    assert.equal(expiredRefresh?.outcomes[0]?.action, 'failed');
+    assert.match(expiredRefresh?.outcomes[0]?.reason ?? '', /expired/);
+    let approvals = surface.releases()!.gate!.approvals;
+    assert.equal(approvals.length, 1);
+    assert.equal(approvals[0]?.state, 'expired');
+    assert.equal(approvals[0]?.expiresAt, 11_000);
+    assert.equal(approvals[0]?.signoffs.length, 1);
+    await assert.rejects(
+      () => surface.approveReleaseGate(first.id, { decidedBy: 'ops' }),
+      (error: unknown) =>
+        error instanceof NovaError &&
+        error.code === 'E_EXTENSION_APPROVAL_STATE' &&
+        /already expired/.test(error.message),
+    );
+
+    const reopened = await surface.refreshReleases(true);
+    assert.equal(reopened?.outcomes[0]?.action, 'failed');
+    assert.match(reopened?.outcomes[0]?.reason ?? '', /requires approval/);
+    approvals = surface.releases()!.gate!.approvals;
+    assert.equal(approvals.length, 2);
+    const second = approvals[1]!;
+    assert.notEqual(second.id, first.id);
+    assert.equal(second.state, 'pending');
+    assert.equal(second.requestedAt, 11_000);
+    assert.equal(second.expiresAt, 21_000);
+    assert.deepEqual(second.signoffs, []);
+
+    clock = 21_000;
+    await assert.rejects(
+      () => surface.approveReleaseGate(second.id, { decidedBy: 'ops' }),
+      (error: unknown) =>
+        error instanceof NovaError && error.code === 'E_EXTENSION_RELEASE_APPROVAL_EXPIRED',
+    );
+    approvals = surface.releases()!.gate!.approvals;
+    assert.equal(approvals[1]?.state, 'expired');
+    assert.equal(surface.releases()!.gate!.approvals[1]?.signoffs.length, 0);
+
+    clock = 22_000;
+    await surface.refreshReleases(true);
+    const third = surface.releases()!.gate!.approvals[2]!;
+    assert.equal(third.state, 'pending');
+    assert.equal(third.expiresAt, 32_000);
+    const signed = await surface.approveReleaseGate(third.id, { decidedBy: 'sre' });
+    assert.equal(signed.state, 'pending');
+    const applied = await surface.approveReleaseGate(third.id, { decidedBy: 'ops' });
+    assert.equal(applied.state, 'applied');
+    assert.equal(applied.expiresAt, 32_000);
+    assert.equal(
+      harness.loads[harness.loads.length - 1]?.version,
+      '2.0.0',
+    );
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate rejection refuses an expired pending approval and reopens afterwards', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('monitor', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-ttl-reject-'));
+  const manifest = join(dir, 'releases.json');
+  let clock = 5000;
+  const surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: { actions: ['updated'], ttlMs: 4000 },
+    now: () => clock,
+  });
+  try {
+    writeManifest(manifest, { monitor: { version: '1.0.0', entry: 'monitor/1.0.0/index.js' } });
+    await surface.refreshReleases();
+    writeManifest(manifest, { monitor: { version: '2.0.0', entry: 'monitor/2.0.0/index.js' } });
+    await surface.refreshReleases();
+    const pending = surface.releases()!.gate!.approvals[0]!;
+    assert.equal(pending.expiresAt, 9000);
+    clock = 9001;
+    assert.throws(
+      () => surface.rejectReleaseGate(pending.id, { decidedBy: 'ops' }),
+      (error: unknown) =>
+        error instanceof NovaError && error.code === 'E_EXTENSION_RELEASE_APPROVAL_EXPIRED',
+    );
+    const rejectedSurface = surface.releases()!.gate!.approvals;
+    assert.equal(rejectedSurface[0]?.state, 'expired');
+    const reopened = await surface.refreshReleases(true);
+    assert.equal(reopened?.outcomes[0]?.action, 'failed');
+    const fresh = surface.releases()!.gate!.approvals[1]!;
+    assert.equal(fresh.state, 'pending');
+    assert.equal(fresh.expiresAt, 13_001);
+    const applied = await surface.approveReleaseGate(fresh.id, {});
+    assert.equal(applied.state, 'applied');
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate ttl is exposed over HTTP and expired approvals answer 409', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-ttl-http-'));
+  const manifest = join(dir, 'releases.json');
+  const ts = await start({
+    ports: harness.ports,
+    dir,
+    releases: { manifest, gate: { actions: ['updated'], ttlMs: 1500 } },
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await call(ts.base, 'POST', '/control/extensions/releases/refresh');
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    const held = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.equal(held.outcomes[0]?.action, 'failed');
+    const status = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.equal(status.gate?.ttlMs, 1500);
+    const pending = approvalsOf(
+      await call(ts.base, 'GET', '/control/extensions/releases/approvals'),
+    )[0]!;
+    assert.equal(pending.state, 'pending');
+    assert.equal(pending.expiresAt, pending.requestedAt + 1500);
+
+    await new Promise((resolve) => setTimeout(resolve, 1600));
+    const expired = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/releases/approvals/${pending.id}/approve`,
+      { decidedBy: 'ops' },
+    );
+    const problem = assertProblem(expired, 409, 'E_EXTENSION_RELEASE_APPROVAL_EXPIRED');
+    assert.equal(
+      problem['detail'],
+      `extension release approval ${pending.id} expired at ${pending.expiresAt}`,
+    );
+    const expiredRecords = approvalsOf(
+      await call(ts.base, 'GET', '/control/extensions/releases/approvals'),
+    );
+    assert.equal(expiredRecords.length, 1);
+    assert.equal(expiredRecords[0]?.state, 'expired');
+
+    const reopened = releaseOf(
+      await call(ts.base, 'POST', '/control/extensions/releases/refresh', { force: true }),
+    );
+    assert.equal(reopened.outcomes[0]?.action, 'failed');
+    const approvals = approvalsOf(
+      await call(ts.base, 'GET', '/control/extensions/releases/approvals'),
+    );
+    assert.equal(approvals.length, 2);
+    const fresh = approvals[1]!;
+    assert.notEqual(fresh.id, pending.id);
+    assert.equal(fresh.state, 'pending');
+    assert.equal(fresh.expiresAt, fresh.requestedAt + 1500);
+    const applied = approvalOf(
+      await call(ts.base, 'POST', `/control/extensions/releases/approvals/${fresh.id}/approve`, {
+        decidedBy: 'ops',
+      }),
+    );
+    assert.equal(applied.state, 'applied');
+    assert.equal(leaseOf(await call(ts.base, 'GET', '/control/extensions/ai/lease'))['active'], '2.0.0');
+  } finally {
+    await ts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate deadline sweep expires pending approvals while the watcher polls', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-ttl-sweep-'));
+  const manifest = join(dir, 'releases.json');
+  let clock = 100;
+  const surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: { actions: ['updated'], ttlMs: 1000 },
+    releasePollMs: 5,
+    now: () => clock,
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await surface.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await surface.refreshReleases();
+    const pending = surface.releases()!.gate!.approvals[0]!;
+    assert.equal(pending.state, 'pending');
+    assert.equal(pending.expiresAt, 1100);
+    await surface.startReleases();
+    await surface.startReleases();
+    assert.equal(surface.releases()?.running, true);
+    await sleep(20);
+    assert.equal(surface.releases()!.gate!.approvals[0]?.state, 'pending');
+    clock = 1100;
+    await waitFor(() => surface.releases()?.gate?.approvals[0]?.state === 'expired', 1000);
+    surface.stopReleases();
+    assert.equal(surface.releases()?.running, false);
+    const reopened = await surface.refreshReleases(true);
+    assert.equal(reopened?.outcomes[0]?.action, 'failed');
+    assert.match(reopened?.outcomes[0]?.reason ?? '', /requires approval/);
+    const fresh = surface.releases()!.gate!.approvals[1]!;
+    assert.equal(fresh.state, 'pending');
+    assert.equal(fresh.expiresAt, 2100);
+    clock = 2100;
+    await sleep(40);
+    assert.equal(surface.releases()!.gate!.approvals[1]?.state, 'pending');
+    await surface.startReleases();
+    await waitFor(() => surface.releases()?.gate?.approvals[1]?.state === 'expired', 1000);
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate expiry sweep covers rule-level ttl and skips gates without a ttl', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-ttl-rule-only-'));
+  const manifest = join(dir, 'releases.json');
+  let clock = 1000;
+  const withoutTtl = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: { actions: ['updated'] },
+    now: () => clock,
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await withoutTtl.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await withoutTtl.refreshReleases();
+    await withoutTtl.startReleases();
+    await sleep(20);
+    assert.equal(withoutTtl.releases()?.running, true);
+    assert.equal(withoutTtl.releases()!.gate!.approvals[0]?.state, 'pending');
+    withoutTtl.stopReleases();
+    clock += 1_000_000;
+    await sleep(20);
+    assert.equal(withoutTtl.releases()!.gate!.approvals[0]?.state, 'pending');
+  } finally {
+    withoutTtl.close();
+  }
+
+  let ruleClock = 5000;
+  const ruleOnly = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: {
+      actions: ['updated'],
+      rules: [{ actions: ['updated'], slots: ['ai'] }, { actions: ['updated'], ttlMs: 1000 }],
+    },
+    now: () => ruleClock,
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await ruleOnly.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await ruleOnly.refreshReleases();
+    const pending = ruleOnly.releases()!.gate!.approvals[0]!;
+    assert.equal(pending.state, 'pending');
+    assert.equal(pending.expiresAt, 6000);
+    await ruleOnly.startReleases();
+    ruleClock = 6000;
+    await waitFor(() => ruleOnly.releases()?.gate?.approvals[0]?.state === 'expired', 2000);
+    ruleOnly.stopReleases();
+  } finally {
+    ruleOnly.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

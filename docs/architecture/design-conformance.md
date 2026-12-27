@@ -6626,6 +6626,45 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6ct corrections (time-bounded release approvals)
+
+- **Policy and rule TTL.** `release-gate.ts` exports `MIN_EXTENSION_RELEASE_GATE_TTL_MS` (`1000`) and
+  `MAX_EXTENSION_RELEASE_GATE_TTL_MS` (`604800000`). `parseExtensionReleaseGatePolicy` accepts optional `ttlMs` at the
+  policy root and on each rule, validated as a safe integer in that closed range at `<field>.ttlMs` and
+  `<field>.rules[i].ttlMs`; `ttlMs` is not a rule condition, so a rule must still declare one of `actions`, `slots`,
+  `minMajorDelta` or `toMajorAtLeast`. Resolved policies and rules carry `ttlMs` only when declared, and remain frozen
+  and idempotent to reparse.
+- **Record expiry.** `ExtensionReleaseGateRecord` gains optional `expiresAt`; `decideExtensionReleaseGate` computes
+  the effective TTL as the shortest of the base policy `ttlMs` (when the base gate matched) and every matching rule's
+  `ttlMs`, captures `expiresAt = input.now + ttlMs` on the opened pending record, returns `{ kind: 'expired' }` for a
+  pending record at or past its deadline, and opens a fresh pending record after an `expired` record. The persisted
+  state set gains `expired`; the store reads records without `expiresAt` unchanged and skips records whose
+  `expiresAt` is not a safe non-negative integer or precedes `requestedAt`.
+- **Surface semantics.** `#evaluateReleaseGate` transitions an expired pending record to `expired`, persists the
+  checkpoint and refuses with `E_EXTENSION_RELEASE_APPROVAL_EXPIRED` (409); `approveReleaseGate` and
+  `rejectReleaseGate` perform the same transition and refusal before recording any decision, keeping partial
+  sign-offs. `releases().gate` exposes `ttlMs` (`number | null`), each rule's optional `ttlMs` and each record's
+  `expiresAt`. While `startReleases` is running, a deadline sweep on the manifest polling interval marks due pending
+  records `expired` and persists the checkpoint; it runs only when the policy declares a TTL at the base or rule
+  level, never runs twice, and is stopped together with the watcher.
+- **Observation and Workbench.** `extension-observation.ts` projects policy `ttlMs`, rule `ttlMs` and record
+  `expiresAt` (absent values as `null`); `WorkbenchExtensionReleaseApprovalObservation`, the rule observation and the
+  gate observation carry the same fields, the approval-state union includes `expired`, and `ui/app.mjs` formats the
+  policy/rule TTL and appends the pending expiry timestamp in the Release approvals table.
+- **Tests and evidence.** `release-gate.test.ts` (9 tests) adds TTL bounds/validation and expiry decision coverage;
+  `extension-releases.test.ts` (28 tests) adds surface expiry/reopen with partial sign-offs, rejection refusal,
+  real HTTP exposure with a 409 expiry after a 1.5 s deadline, polling-interval deadline sweep, rule-level TTL and
+  no-TTL gate coverage; observation and Workbench fixtures carry `ttlMs`/`expiresAt`. Full `npm run verify` exits 0
+  with 1483 tests (1482 pass, one `psql` skip, 0 fail), 165/165 files at or above 95% on every dimension (133 at 100
+  percent; `release-gate.ts`, `extension-upgrades.ts`, `extension-observation.ts`, `errors.ts`, `index.ts` and
+  `observability.ts` all 100/100/100/100), `lint: 389 modules clean` and `layout-gate: 11 documented packages checked,
+  0 known deviations`; `npm run verify:sparql` exits 0 with unchanged readings. Honest remaining: cross-node
+  aggregation of manifest differences and release approvals, full policy expressions (Rego/CEL style), external
+  approval-system callbacks and escalation for expired approvals, change path and time-window conditions, durable
+  histogram aggregation across nodes, cross-process observation push/forwarding, rolling-upgrade batch recomputation
+  from dependency order and health probes, auto-recovery backoff and cross-node coordination, the distributed
+  consensus ledger, the D-O3 experiment coverage gates, Workbench/AI endpoint ablations and the npm release.
+
 ## D-N6cs corrections (conditional release approval rules)
 
 - **Policy rules.** `release-gate.ts` exports `MAX_EXTENSION_RELEASE_GATE_RULES` (`16`),
