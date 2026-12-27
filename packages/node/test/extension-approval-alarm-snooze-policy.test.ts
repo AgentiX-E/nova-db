@@ -82,6 +82,7 @@ test('alarm snooze policy settings parse defaults, slot templates and closed bou
     backoffMs: 1_000,
     defaultSnoozeMs: DEFAULT_EXTENSION_APPROVAL_ALARM_SNOOZE_MS,
     snoozeTemplates: {},
+    quietWindows: [],
   });
   assert.equal(Object.isFrozen(defaults.alarms), true);
   assert.equal(Object.isFrozen(defaults.alarms?.snoozeTemplates), true);

@@ -54,6 +54,7 @@ import {
   DEFAULT_EXTENSION_APPROVAL_TTL_MS,
   MIN_EXTENSION_APPROVAL_QUORUM,
   extensionApprovalEscalationChain,
+  extensionApprovalQuietWindowActive,
   extensionApprovalRequestFromRecord,
   parseExtensionApprovalDecisionBody,
   parseExtensionApprovalSettings,
@@ -64,6 +65,7 @@ import {
   type ExtensionApprovalDecisionBody,
   type ExtensionApprovalMetrics,
   type ExtensionApprovalPolicy,
+  type ExtensionApprovalQuietWindow,
   type ExtensionApprovalRecord,
   type ExtensionApprovalSettings,
   type ExtensionApprovalView,
@@ -113,6 +115,7 @@ export type {
   ExtensionApprovalAlarmSnoozeBody,
   ExtensionApprovalAlarmSettings,
   ExtensionApprovalDecisionBody,
+  ExtensionApprovalQuietWindow,
   ExtensionApprovalMetrics,
   ExtensionApprovalPolicy,
   ExtensionApprovalPolicyContext,
@@ -839,6 +842,7 @@ export class ExtensionLifecycleSurface {
             backoffMs: parsed.approvals.alarms.backoffMs,
             ...(this.#approvalAlarmOutbox === null ? {} : { outbox: this.#approvalAlarmOutbox }),
             stream: this.#approvalAlarmStream,
+            quietWindows: parsed.approvals.alarms.quietWindows,
           });
     this.#approvalAlarm?.start();
     const downloader =
@@ -1270,6 +1274,20 @@ export class ExtensionLifecycleSurface {
   /** Push channel that receives approval alarm lifecycle events on this surface. */
   approvalAlarmStream(): ExtensionApprovalAlarmStream {
     return this.#approvalAlarmStream;
+  }
+
+  /**
+   * Snapshot the configured recurring quiet windows and those active at the
+   * given instant (defaults to the current time). Both arrays are empty when
+   * alarm delivery is not configured.
+   */
+  approvalAlarmQuiet(now: number = Date.now()): {
+    readonly windows: readonly ExtensionApprovalQuietWindow[];
+    readonly active: readonly ExtensionApprovalQuietWindow[];
+  } {
+    const windows = this.#approvals?.alarms?.quietWindows ?? Object.freeze([]);
+    const active = windows.filter((window) => extensionApprovalQuietWindowActive(window, now));
+    return Object.freeze({ windows, active: Object.freeze(active) });
   }
 
   /**

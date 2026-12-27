@@ -74,6 +74,7 @@ test('approval alarm retry settings validate bounds and resolve defaults', () =>
     backoffMs: 1_000,
     defaultSnoozeMs: 300_000,
     snoozeTemplates: {},
+    quietWindows: [],
   });
   assert.equal(Object.isFrozen(defaults.alarms), true);
   const minimal = parseExtensionApprovalSettings({

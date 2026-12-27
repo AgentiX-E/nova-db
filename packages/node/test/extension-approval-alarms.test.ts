@@ -129,6 +129,7 @@ test('approval alarm settings validate closed options and require the alarm port
     backoffMs: 1_000,
     defaultSnoozeMs: 300_000,
     snoozeTemplates: {},
+    quietWindows: [],
   });
   assert.equal(Object.isFrozen(defaults.alarms), true);
   const custom = parseExtensionApprovalSettings({
@@ -143,6 +144,7 @@ test('approval alarm settings validate closed options and require the alarm port
     backoffMs: 1_000,
     defaultSnoozeMs: 300_000,
     snoozeTemplates: {},
+    quietWindows: [],
   });
   const longest = parseExtensionApprovalSettings({
     gate: gate({ alarm }),

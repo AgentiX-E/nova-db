@@ -2801,6 +2801,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     return { status: 200, results: outbox, applied: engine.lsn };
   });
 
+  router.add('GET', '/control/extensions/lifecycle/approvals/alarms/quiet', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const quiet = lifecycleOrThrow().approvalAlarmQuiet();
+    return { status: 200, results: quiet, applied: engine.lsn };
+  });
+
   router.add('GET', '/control/extensions/lifecycle/approvals/alarms/stream', (_params, ctx) => {
     checkQueryKeys(ctx.url, EXTENSION_APPROVAL_ALARM_STREAM_QUERY_KEYS);
     const surface = lifecycleOrThrow();

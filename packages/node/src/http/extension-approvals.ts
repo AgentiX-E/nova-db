@@ -269,6 +269,9 @@ export const MAX_EXTENSION_APPROVAL_ALARM_SNOOZE_MS = MAX_EXTENSION_APPROVAL_TTL
 /** Default snooze duration applied when a request omits `snoozeMs`. */
 export const DEFAULT_EXTENSION_APPROVAL_ALARM_SNOOZE_MS = 300_000;
 
+/** Largest number of recurring quiet windows a deployment may configure. */
+export const MAX_EXTENSION_APPROVAL_QUIET_WINDOWS = 16;
+
 /** Default interval between background approval-expiry sweeps. */
 export const DEFAULT_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS = 60_000;
 
@@ -311,7 +314,9 @@ const APPROVAL_ALARM_KEYS = new Set([
   'backoffMs',
   'defaultSnoozeMs',
   'snoozeTemplates',
+  'quietWindows',
 ]);
+const QUIET_WINDOW_KEYS = new Set(['slot', 'days', 'startMinute', 'endMinute']);
 const APPROVAL_POLICY_KEYS = new Set([
   'requiredApprovals',
   'approvers',
@@ -652,6 +657,22 @@ export interface ExtensionApprovalAlarmSettings {
   readonly defaultSnoozeMs?: number;
   /** Per-slot snooze durations applied before `defaultSnoozeMs` when a request omits `snoozeMs`. */
   readonly snoozeTemplates?: Readonly<Record<string, number>>;
+  /** Recurring UTC quiet windows during which alarm delivery is suppressed; omitted keeps delivery always on. */
+  readonly quietWindows?: readonly ExtensionApprovalQuietWindow[];
+}
+
+/**
+ * A recurring quiet window that suppresses alarm delivery inside its UTC
+ * minutes-of-day range. `slot` restricts the window to one extension slot and
+ * is omitted for a global window; `days` lists the UTC weekdays (0 = Sunday)
+ * the window starts on. A window whose `endMinute` is smaller than its
+ * `startMinute` wraps past midnight, and the end minute is exclusive.
+ */
+export interface ExtensionApprovalQuietWindow {
+  readonly slot?: string;
+  readonly days: readonly number[];
+  readonly startMinute: number;
+  readonly endMinute: number;
 }
 
 /** Settings for gating lifecycle actions; `actions` defaults to every action. */
@@ -718,6 +739,7 @@ export interface ResolvedExtensionApprovalAlarm {
   readonly backoffMs: number;
   readonly defaultSnoozeMs: number;
   readonly snoozeTemplates: Readonly<Record<string, number>>;
+  readonly quietWindows: readonly ExtensionApprovalQuietWindow[];
 }
 
 /** Parsed reminder settings with defaults materialised. */
@@ -924,6 +946,8 @@ export interface ExtensionApprovalAlarmNotifierOptions {
   readonly outbox?: ExtensionApprovalAlarmOutbox;
   /** Push channel that receives alarm lifecycle events; omitted emits no events. */
   readonly stream?: ExtensionApprovalAlarmStream;
+  /** Recurring quiet windows that suppress delivery while active; omitted keeps delivery always on. */
+  readonly quietWindows?: readonly ExtensionApprovalQuietWindow[];
   /** Clock used to scan and stamp alarms; defaults to `Date.now`. */
   readonly now?: () => number;
 }
@@ -1780,6 +1804,11 @@ function parseApprovalAlarmSettings(raw: unknown): ResolvedExtensionApprovalAlar
     }
     snoozeTemplates = Object.freeze(resolved);
   }
+  const rawQuietWindows = raw['quietWindows'];
+  const quietWindows =
+    rawQuietWindows === undefined
+      ? Object.freeze([])
+      : parseQuietWindows(rawQuietWindows, 'extensionLifecycle.approvals.alarms.quietWindows');
   return Object.freeze({
     intervalMs,
     nearDue,
@@ -1788,7 +1817,140 @@ function parseApprovalAlarmSettings(raw: unknown): ResolvedExtensionApprovalAlar
     backoffMs,
     defaultSnoozeMs,
     snoozeTemplates,
+    quietWindows,
   });
+}
+
+/** Validate recurring quiet windows and answer frozen normalised entries. */
+function parseQuietWindows(raw: unknown, path: string): readonly ExtensionApprovalQuietWindow[] {
+  if (!Array.isArray(raw)) {
+    throw new ConfigError(path, 'must be an array of quiet windows');
+  }
+  if (raw.length > MAX_EXTENSION_APPROVAL_QUIET_WINDOWS) {
+    throw new ConfigError(
+      path,
+      `must define at most ${MAX_EXTENSION_APPROVAL_QUIET_WINDOWS} quiet windows`,
+    );
+  }
+  const windows: ExtensionApprovalQuietWindow[] = [];
+  for (let index = 0; index < raw.length; index += 1) {
+    const entry = raw[index];
+    const at = `${path}[${index}]`;
+    if (!isPlainObject(entry)) {
+      throw new ConfigError(at, 'must be an object');
+    }
+    for (const key of Object.keys(entry)) {
+      if (!QUIET_WINDOW_KEYS.has(key)) {
+        throw new ConfigError(`${at}.${key}`, 'is not a supported field');
+      }
+    }
+    const slotValue = entry['slot'];
+    let slotId: string | undefined;
+    if (slotValue !== undefined) {
+      if (typeof slotValue !== 'string' || !EXTENSION_SLOT_IDS.includes(slotValue)) {
+        throw new ConfigError(`${at}.slot`, 'must be a known extension slot');
+      }
+      slotId = slotValue;
+    }
+    const rawDays = entry['days'];
+    if (!Array.isArray(rawDays) || rawDays.length === 0 || rawDays.length > 7) {
+      throw new ConfigError(`${at}.days`, 'must be a non-empty array of at most 7 weekdays');
+    }
+    const days: number[] = [];
+    for (const day of rawDays) {
+      if (typeof day !== 'number' || !Number.isInteger(day) || day < 0 || day > 6) {
+        throw new ConfigError(`${at}.days`, 'must contain integers from 0 to 6');
+      }
+      if (days.includes(day)) {
+        throw new ConfigError(`${at}.days`, 'must not contain duplicate weekdays');
+      }
+      days.push(day);
+    }
+    days.sort((left, right) => left - right);
+    const startMinute = parseBoundedInteger(entry['startMinute'], `${at}.startMinute`, 0, 1439);
+    const endMinute = parseBoundedInteger(entry['endMinute'], `${at}.endMinute`, 0, 1439);
+    if (startMinute === endMinute) {
+      throw new ConfigError(at, 'startMinute and endMinute must differ');
+    }
+    windows.push(
+      Object.freeze({
+        ...(slotId === undefined ? {} : { slot: slotId }),
+        days: Object.freeze(days),
+        startMinute,
+        endMinute,
+      }),
+    );
+  }
+  return Object.freeze(windows);
+}
+
+/** Whether a quiet window is active at the given instant in UTC. */
+function quietWindowActiveAt(window: ExtensionApprovalQuietWindow, at: number): boolean {
+  const date = new Date(at);
+  const day = date.getUTCDay();
+  const minute = date.getUTCHours() * 60 + date.getUTCMinutes();
+  if (window.startMinute < window.endMinute) {
+    return window.days.includes(day) && minute >= window.startMinute && minute < window.endMinute;
+  }
+  return (
+    (window.days.includes(day) && minute >= window.startMinute) ||
+    (window.days.includes((day + 6) % 7) && minute < window.endMinute)
+  );
+}
+
+/** Whether any quiet window matching the slot is active at the given instant. */
+function quietWindowsActiveAt(
+  windows: readonly ExtensionApprovalQuietWindow[],
+  slotId: string,
+  at: number,
+): boolean {
+  return windows.some(
+    (window) =>
+      (window.slot === undefined || window.slot === slotId) && quietWindowActiveAt(window, at),
+  );
+}
+
+/**
+ * Whether a recurring quiet window is active at the given instant. Minutes are
+ * evaluated in UTC and wrap past midnight when `endMinute` is smaller than
+ * `startMinute`; the start minute is inclusive and the end minute exclusive.
+ */
+export function extensionApprovalQuietWindowActive(
+  window: ExtensionApprovalQuietWindow,
+  at: number,
+): boolean {
+  return quietWindowActiveAt(window, at);
+}
+
+/**
+ * Active quiet windows for a slot at the given instant: global windows plus
+ * windows scoped to that slot, in configuration order. Answers an empty frozen
+ * array when alarms are not configured.
+ */
+export function resolveExtensionApprovalQuietWindows(
+  alarms: ResolvedExtensionApprovalAlarm | undefined,
+  slotId: string,
+  at: number,
+): readonly ExtensionApprovalQuietWindow[] {
+  if (alarms === undefined) return Object.freeze([]);
+  return Object.freeze(
+    alarms.quietWindows.filter(
+      (window) =>
+        (window.slot === undefined || window.slot === slotId) && quietWindowActiveAt(window, at),
+    ),
+  );
+}
+
+/**
+ * Whether alarm delivery for a slot is suppressed by an active quiet window at
+ * the given instant.
+ */
+export function isExtensionApprovalAlarmQuiet(
+  alarms: ResolvedExtensionApprovalAlarm | undefined,
+  slotId: string,
+  at: number,
+): boolean {
+  return resolveExtensionApprovalQuietWindows(alarms, slotId, at).length > 0;
 }
 
 /**
@@ -4881,6 +5043,7 @@ const ALARM_NOTIFIER_OPTION_KEYS: ReadonlySet<string> = new Set([
   'backoffMs',
   'outbox',
   'stream',
+  'quietWindows',
   'now',
 ]);
 
@@ -4906,7 +5069,10 @@ const ALARM_NOTIFIER_OPTION_KEYS: ReadonlySet<string> = new Set([
  * the final attempt settles the entry as `dead`, and a window that moved, a
  * vanished record, a disabled kind or a marker refused by the ledger settles
  * the entry as `cancelled`. Queue state never overrides the ledger, so snooze,
- * acknowledgement and retry rules stay in one place. With or without an
+ * acknowledgement and retry rules stay in one place. While a matching quiet
+ * window is active at the attempt instant, delivery is suppressed without
+ * consuming an attempt, touching a ledger marker or settling a queue entry, so
+ * the next pass after the window ends delivers normally. With or without an
  * outbox, a configured `stream` receives one event per queue, delivery,
  * failure, exhaustion, cancellation, acknowledgement or snooze transition.
  */
@@ -4924,6 +5090,7 @@ export class ExtensionApprovalAlarmNotifier {
   readonly #backoffMs: number;
   readonly #outbox: ExtensionApprovalAlarmOutbox | null;
   readonly #stream: ExtensionApprovalAlarmStream | null;
+  readonly #quietWindows: readonly ExtensionApprovalQuietWindow[];
   readonly #now: () => number;
   #timer: ReturnType<typeof setInterval> | null = null;
   #alarming = false;
@@ -5018,6 +5185,11 @@ export class ExtensionApprovalAlarmNotifier {
       throw new ConfigError('extensionApprovalAlarm.stream', 'must be an alarm stream');
     }
     this.#stream = streamValue ?? null;
+    const quietValue = options['quietWindows'];
+    this.#quietWindows =
+      quietValue === undefined
+        ? Object.freeze([])
+        : parseQuietWindows(quietValue, 'extensionApprovalAlarm.quietWindows');
   }
 
   /** Whether an interval timer is currently armed. */
@@ -5055,6 +5227,11 @@ export class ExtensionApprovalAlarmNotifier {
     return this.#backoffMs;
   }
 
+  /** Recurring quiet windows that suppress delivery while active. */
+  get quietWindows(): readonly ExtensionApprovalQuietWindow[] {
+    return this.#quietWindows;
+  }
+
   /** Arm the interval timer; calling `start()` twice keeps one timer. */
   start(): void {
     if (this.#timer !== null) return;
@@ -5085,13 +5262,14 @@ export class ExtensionApprovalAlarmNotifier {
    * A pending record inside the near-due window yields one near-due alarm per
    * deadline window; an expired record yields one expired alarm per expiry.
    * Records already alarmed for their current window are skipped; snoozed
-   * windows are skipped until their snooze elapses; a failed delivery records
-   * an attempt with exponential backoff and is suppressed until its retry
-   * instant, and a window whose attempts reached the budget stops retrying.
-   * With an outbox configured, due windows are queued before delivery and
-   * queued work due for an attempt is drained, so a crash preserves alarms
-   * without losing the window. Per-record delivery failures never reject a
-   * pass.
+   * windows are skipped until their snooze elapses; windows suppressed by an
+   * active quiet window are skipped without consuming an attempt; a failed
+   * delivery records an attempt with exponential backoff and is suppressed
+   * until its retry instant, and a window whose attempts reached the budget
+   * stops retrying. With an outbox configured, due windows are queued before
+   * delivery and queued work due for an attempt is drained, so a crash
+   * preserves alarms without losing the window. Per-record delivery failures
+   * never reject a pass.
    */
   async alarmDueNow(): Promise<number> {
     const now = this.#now();
@@ -5099,6 +5277,7 @@ export class ExtensionApprovalAlarmNotifier {
     if (this.#outbox === null) {
       let delivered = 0;
       for (const entry of due) {
+        if (quietWindowsActiveAt(this.#quietWindows, entry.record.slotId, this.#now())) continue;
         const outcome = await this.#deliverWindow(
           entry.record,
           entry.kind,
@@ -5190,6 +5369,7 @@ export class ExtensionApprovalAlarmNotifier {
         }
         if (dueAt < retry.retryAt) continue;
       }
+      if (quietWindowsActiveAt(this.#quietWindows, record.slotId, dueAt)) continue;
       const attempts = retry?.attempts ?? queued.attempts;
       const outcome = await this.#deliverWindow(record, queued.kind, queued.deadlineAt, attempts);
       const settledAt = this.#now();

@@ -6626,6 +6626,38 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6cf corrections (approval alarm quiet windows)
+
+- **Implementation.** `packages/node/src/http/extension-approvals.ts` adds
+  `MAX_EXTENSION_APPROVAL_QUIET_WINDOWS` (16), the closed `quietWindows` alarm setting
+  and `ExtensionApprovalQuietWindow` shape (`slot?`, `days`, `startMinute`, `endMinute`),
+  strict validation with sorted frozen weekday lists and frozen windows, and
+  `extensionApprovalQuietWindowActive`, `resolveExtensionApprovalQuietWindows` and
+  `isExtensionApprovalAlarmQuiet` evaluating UTC minutes with an exclusive end minute and
+  midnight wrap. `ExtensionApprovalAlarmNotifier` accepts `quietWindows` (closed schema
+  and frozen getter) and skips delivery while a matching window is active in both direct
+  mode and outbox draining without recording a ledger marker or retry attempt; outbox
+  entries remain `queued` for the next pass and a spent retry budget still settles
+  `dead`. `ExtensionLifecycleSurface.approvalAlarmQuiet(now?)` returns frozen configured
+  and active windows, the notifier receives the configured windows, and `server.ts` adds
+  `GET /control/extensions/lifecycle/approvals/alarms/quiet` returning `{windows, active}`.
+  `index.ts` exports the new constant, helpers and type; the ledger schema stays 9.
+- **Tests and evidence.** `packages/node/test/extension-approval-alarm-quiet-windows.test.ts`
+  adds 7 real tests: closed settings validation and normalisation, UTC boundary and wrap
+  evaluation, slot scoping and overlap ordering, notifier option validation, direct-mode
+  suppression and resume at the exclusive end minute, outbox deferral without attempts
+  and dead-lettering of spent budgets during quiet, and real lifecycle-surface plus
+  HTTP route coverage including 400 and 503 matrices. `npm run verify` exits 0 with
+  `1415 tests (1414 pass, one `psql` skip, zero fail), 161/161 files at or above 95 percent in every dimension (130 at 100 percent; `extension-approvals.ts` 99.96/99.96/100/99.29, `extension-lifecycle.ts` 99.64/99.64/100/98.95, `server.ts` 99.59/99.59/100/98.57), lint clean across 381 modules and layout gate 11 packages with zero deviations`; `npm run verify:sparql` exits 0 with positiveSyntax 68/68,
+  negativeSyntax 41/41, queryEvaluation 327/332 (four RIF unsupported),
+  updateSyntaxPositive 42/42, updateSyntaxNegative 21/21, updateEvaluation 94/94 and
+  entailment rdfs 36/36, d 1/1, owl-direct 18/18, owl-rdf-based 8/8 (readback unchanged).
+- **Honest remaining.** Acknowledgement/snooze time series with actor dimensions, a
+  Workbench alarm timeline consuming the push channel and surfacing quiet windows,
+  persistent histograms and cross-node aggregation, external SLA policy sync, conditional
+  quorum escalation, distributed ledger consensus and the SuperAdmin control plane remain
+  open.
+
 ## D-N6ce corrections (approval alarm outbox and push stream)
 
 - **Implementation.** `packages/node/src/http/extension-alarm-outbox.ts` adds

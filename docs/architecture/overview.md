@@ -1944,6 +1944,23 @@ counting only acknowledgements of the current deadline window and snoozes whose
 `snoozedUntil` has not elapsed; observations project the four counters and the
 Workbench summary adds `acked` and `snoozed` counts. The ledger schema remains 9.
 
+Approval alarm quiet windows (D-N6cf) let deployments suppress alarm delivery inside
+recurring UTC maintenance or off-hours windows. `extensionLifecycle.approvals.alarms.quietWindows`
+accepts at most 16 windows shaped `{slot?, days, startMinute, endMinute}`: `slot` scopes a
+window to one extension slot (omitted makes it global), `days` lists unique UTC weekdays
+in 0-6, minutes are integers in 0-1439 that must differ, an `endMinute` smaller than
+`startMinute` wraps past midnight and the end minute is exclusive. Parsing normalises and
+freezes the list as `ResolvedExtensionApprovalAlarm.quietWindows` (empty by default), and
+`extensionApprovalQuietWindowActive`, `resolveExtensionApprovalQuietWindows` and
+`isExtensionApprovalAlarmQuiet` evaluate windows in UTC. `ExtensionApprovalAlarmNotifier`
+accepts the same closed `quietWindows` schema, exposes a frozen getter, and suppresses
+delivery while a matching window is active without touching ledger markers, consuming
+retry attempts or settling outbox entries: queued work stays `queued` and a window whose
+retry budget is already spent still settles `dead` during quiet. `ExtensionLifecycleSurface`
+exposes `approvalAlarmQuiet(now?)` and the control API adds
+`GET /control/extensions/lifecycle/approvals/alarms/quiet` returning `{windows, active}`;
+the ledger schema stays 9.
+
 Approval alarm outbox and push stream (D-N6ce) add a durable outbound queue and a live
 event channel to the alarm subsystem. `extension-alarm-outbox.ts` defines
 `EXTENSION_APPROVAL_ALARM_OUTBOX_FILE` (`extension-alarm-outbox.json`), outbox schema 1,

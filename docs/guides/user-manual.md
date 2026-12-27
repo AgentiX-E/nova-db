@@ -2722,6 +2722,19 @@ expose `nearDueAcknowledged`, `nearDueSnoozed`, `expiredAcknowledged` and
 for the current deadline window and snoozes that have not elapsed. The ledger schema
 stays 9 and schema 1 through 8 documents still load.
 
+Approval alarm quiet windows (D-N6cf) let deployments suppress alarm delivery during
+recurring UTC maintenance or off-hours windows without acknowledging or snoozing alarms.
+`extensionLifecycle.approvals.alarms.quietWindows` accepts at most 16 windows shaped
+`{slot?, days, startMinute, endMinute}`: omit `slot` for a global window or name one
+extension slot, list unique UTC weekdays in `days` (0 = Sunday), and give integer minutes
+in 0-1439 that differ. A window whose `endMinute` is smaller than its `startMinute` wraps
+past midnight, and the end minute is exclusive. While a matching window is active, alarm
+passes skip delivery without marking the ledger or spending a retry attempt; with an alarm
+outbox the entry stays `queued` and is delivered by the first pass after the window ends,
+while a window whose retry budget is already spent still settles `dead`.
+`GET /control/extensions/lifecycle/approvals/alarms/quiet` returns the configured
+`windows` and the `active` subset at the current time. The ledger schema stays 9.
+
 Approval alarm outbox and push stream (D-N6ce) give alarm delivery a durable outbound
 queue and a live event channel. With `approvalAlarmOutboxFile` configured on the lifecycle
 surface (the node server uses `<dataDir>/extension-alarm-outbox.json`), the notifier
@@ -3003,6 +3016,7 @@ with the template's quorum, TTL and escalated fields.
 | `POST /control/extensions/lifecycle/approvals/{approvalId}/remind` | No query keys and no body. Sends one reminder for a pending approval through the configured gate `remind` port and returns `{approval}` with the incremented `reminders` and fresh `lastRemindedAt`; an unknown id answers `404 E_NOT_FOUND`, a non-pending record answers `409 E_EXTENSION_APPROVAL_STATE`, and a missing or failing `remind` answers `502 E_EXTENSION_APPROVAL_GATE_FAILED` with `context.gateError` while leaving the record unchanged |
 | `POST /control/extensions/lifecycle/approvals/{approvalId}/escalate` | No query keys and no body. Escalates a pending approval to the next template of `reminder.escalationChain` (or the single `reminder.escalateTo`) through the configured gate `escalate` port and returns `{approval}` with the template `escalatedTemplate`, incremented `escalationCount`, renewed `ttlMs`, monotonic `requiredApprovals` and fresh `escalatedAt`; an unknown id answers `404 E_NOT_FOUND`, a non-pending record or a record whose chain is exhausted answers `409 E_EXTENSION_APPROVAL_STATE` (`context.state: "escalated"`), and a missing or failing `escalate` answers `502 E_EXTENSION_APPROVAL_GATE_FAILED` with `context.gateError` while leaving the record unchanged |
 | `POST /control/extensions/lifecycle/approvals/sweep` | No query keys. Durably settles every pending approval past `ttlMs` as `expired` with `expiredAt = requestedAt + ttlMs`, writes the document only when at least one record changed, and returns `{swept, approvals}` where `swept` is the number of records that changed in this call and `approvals` lists every record oldest first; an already-settled ledger answers `swept: 0` with the unchanged document |
+| `GET /control/extensions/lifecycle/approvals/alarms/quiet` | No query keys. Returns `{windows, active}` where `windows` lists the configured recurring quiet windows (each `{slot?, days, startMinute, endMinute}` in UTC, at most 16) and `active` lists those active at the current instant in configuration order; both are empty arrays when no quiet windows are configured; answers `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE` without lifecycle settings |
 | `GET /control/extensions/lifecycle/approvals/alarms/outbox` | No query keys. Returns `{entries, stats}` where `entries` lists the durable alarm outbox oldest first with `{id, approvalId, kind, deadlineAt, state, attempts, enqueuedAt, nextAttemptAt, lastAttemptAt?, settledAt?}` and `stats` carries `{queued, delivered, dead, cancelled}`; an empty snapshot and zero counts when no outbox is configured; answers `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE` without lifecycle settings |
 | `GET /control/extensions/lifecycle/approvals/alarms/stream` | Query keys `maxEvents` (default 100, 1-1000), `timeoutMs` (default 30000, 1-120000) and `heartbeatMs` (default 15000, 50-60000); answers `text/event-stream` with `id:`-stamped `alarm` frames carrying the event JSON, `: heartbeat` comments, and a final id-less `closed` frame with `{reason: "max_events" | "timeout"}`. Without `Last-Event-ID` it streams live from the current sequence; a valid non-negative `Last-Event-ID` not ahead of the stream replays events above it before live traffic, and any other value answers `409 E_RESUME_UNAVAILABLE` before headers are written |
 | `POST /control/extensions/lifecycle/approvals/alarms` | No query keys and no body. Runs one alarm pass through the configured `ExtensionApprovalAlarmNotifier` and returns `{delivered}` where `delivered` is the number of alarms whose gate call succeeded in this pass; answers `{delivered: 0}` when `extensionLifecycle.approvals.alarms` is not configured, and `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE` without lifecycle settings |
