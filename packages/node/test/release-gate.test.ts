@@ -16,6 +16,7 @@ import {
   parseExtensionReleaseGateCallbackBody,
   parseExtensionReleaseGateDecisionBody,
   parseExtensionReleaseGatePolicy,
+  releaseGateConditionFacts,
   replaceExtensionReleaseGateRecord,
   type ExtensionReleaseGateChange,
   type ExtensionReleaseGateDecision,
@@ -2038,4 +2039,138 @@ test('release gate rules match target and previous entry paths with bounded glob
     toVersion: '2.0.0',
   };
   assert.equal(extensionReleaseGateRecordFrozenUntil(frozenPolicy, withoutTarget, 1_000), null);
+});
+
+test('release gate rule conditions evaluate change facts for gating, ttl and freeze windows', () => {
+  const updated: ExtensionReleaseGateChange = {
+    action: 'updated',
+    fromVersion: '1.0.0',
+    fromEntry: 'legacy/ai/1.0.0/index.js',
+  };
+  assert.deepEqual(releaseGateConditionFacts('ai', '2.0.0', updated, '/srv/ai/2.0.0/index.js'), {
+    action: 'updated',
+    slot: 'ai',
+    version: '2.0.0',
+    fromVersion: '1.0.0',
+    entry: '/srv/ai/2.0.0/index.js',
+    fromEntry: 'legacy/ai/1.0.0/index.js',
+    major: 2,
+    fromMajor: 1,
+    majorDelta: 1,
+  });
+  const addedFacts = releaseGateConditionFacts(
+    'monitor',
+    '1.0.0',
+    { action: 'added', fromVersion: null, fromEntry: null },
+    '/srv/monitor/index.js',
+  );
+  assert.deepEqual(addedFacts, {
+    action: 'added',
+    slot: 'monitor',
+    version: '1.0.0',
+    fromVersion: null,
+    entry: '/srv/monitor/index.js',
+    fromEntry: null,
+    major: 1,
+    fromMajor: null,
+    majorDelta: null,
+  });
+  const nightlyFacts = releaseGateConditionFacts('ai', 'nightly', updated, '/srv/ai/nightly/index.js');
+  assert.equal(nightlyFacts.major, null);
+  assert.equal(nightlyFacts.fromMajor, 1);
+  assert.equal(nightlyFacts.majorDelta, null);
+  const legacyFacts = releaseGateConditionFacts(
+    'ai',
+    '2.0.0',
+    { action: 'updated', fromVersion: 'latest', fromEntry: null },
+    '/srv/ai/2.0.0/index.js',
+  );
+  assert.equal(legacyFacts.fromMajor, null);
+  assert.equal(legacyFacts.majorDelta, null);
+
+  const source = 'slot == "ai" && majorDelta >= 1 && !fromEntry.startsWith("legacy/")';
+  const policy = parseExtensionReleaseGatePolicy({
+    actions: ['removed'],
+    rules: [
+      {
+        condition: source,
+        quorum: 2,
+        ttlMs: 9_000,
+        freezeWindows: [{ startAt: 500, endAt: 2_000 }],
+      },
+    ],
+  });
+  assert.equal(policy.rules[0]?.condition?.source, source);
+  assert.equal(Object.isFrozen(policy.rules[0]?.condition?.node), true);
+
+  const decide = (
+    slotId: string,
+    version: string,
+    change: ExtensionReleaseGateChange,
+    entry: string,
+    records: readonly ExtensionReleaseGateRecord[] = [],
+    now = 1_000,
+  ): ExtensionReleaseGateDecision =>
+    decideExtensionReleaseGate(policy, records, {
+      slotId,
+      version,
+      entry,
+      change,
+      now,
+      id: 'opened',
+    });
+
+  const fresh: ExtensionReleaseGateChange = {
+    action: 'updated',
+    fromVersion: '1.0.0',
+    fromEntry: 'srv/ai/1.0.0/index.js',
+  };
+  const required = decide('ai', '2.0.0', fresh, '/srv/ai/2.0.0/index.js');
+  assert.equal(required.kind, 'required');
+  if (required.kind === 'required') {
+    assert.equal(required.record.quorum, 2);
+    assert.equal(required.record.expiresAt, 10_000);
+  }
+  assert.deepEqual(decide('monitor', '2.0.0', fresh, '/srv/monitor/2.0.0/index.js'), {
+    kind: 'skip',
+  });
+  assert.deepEqual(decide('ai', '2.0.0', updated, '/srv/ai/2.0.0/index.js'), { kind: 'skip' });
+  assert.deepEqual(decide('ai', 'nightly', fresh, '/srv/ai/nightly/index.js'), { kind: 'skip' });
+  const removed = decide(
+    'monitor',
+    '2.0.0',
+    { action: 'removed', fromVersion: '1.0.0', fromEntry: 'srv/monitor/1.0.0/index.js' },
+    '/srv/monitor/2.0.0/index.js',
+  );
+  assert.equal(removed.kind, 'required');
+
+  const approvedAi = record({ state: 'approved', toEntry: '/srv/ai/2.0.0/index.js' });
+  assert.deepEqual(decide('ai', '2.0.0', fresh, '/srv/ai/2.0.0/index.js', [approvedAi], 600), {
+    kind: 'frozen',
+    until: 2_000,
+  });
+  assert.equal(decide('monitor', '2.0.0', fresh, '/srv/monitor/2.0.0/index.js', [], 600).kind, 'skip');
+  assert.equal(
+    extensionReleaseGateRecordFrozenUntil(
+      policy,
+      record({ toEntry: '/srv/ai/2.0.0/index.js' }),
+      600,
+    ),
+    2_000,
+  );
+  assert.equal(
+    extensionReleaseGateRecordFrozenUntil(
+      policy,
+      record({ slotId: 'monitor', toEntry: '/srv/monitor/2.0.0/index.js' }),
+      600,
+    ),
+    null,
+  );
+
+  assert.throws(
+    () => parseExtensionReleaseGatePolicy({ rules: [{ condition: 'slot ==' }] }),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.path === 'extensionReleases.gate.rules[0].condition',
+  );
 });

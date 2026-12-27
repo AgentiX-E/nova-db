@@ -105,6 +105,7 @@ import {
   type ExtensionReleaseGatePolicy,
   type ExtensionReleaseGateRecord,
   type ExtensionReleaseGateRule,
+  type ExtensionReleaseGateRuleSummary,
   type ExtensionReleaseGateSignoff,
   type ExtensionReleaseGateState,
   type ExtensionReleaseGateStoreOptions,
@@ -635,6 +636,7 @@ export {
   type ExtensionReleaseGatePolicy,
   type ExtensionReleaseGateRecord,
   type ExtensionReleaseGateRule,
+  type ExtensionReleaseGateRuleSummary,
   type ExtensionReleaseGateSignoff,
   type ExtensionReleaseGateState,
   type ExtensionReleaseGateStoreOptions,
@@ -873,7 +875,26 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
         : { remindBeforeMs: parsedGate.remindBeforeMs }),
       ...(raw['escalations'] === undefined ? {} : { escalations: parsedGate.escalations }),
       ...(raw['freezeWindows'] === undefined ? {} : { freezeWindows: parsedGate.freezeWindows }),
-      ...(raw['rules'] === undefined ? {} : { rules: parsedGate.rules }),
+      ...(raw['rules'] === undefined
+        ? {}
+        : {
+            rules: parsedGate.rules.map((rule) => ({
+              actions: [...rule.actions],
+              slots: [...rule.slots],
+              ...(rule.minMajorDelta === undefined ? {} : { minMajorDelta: rule.minMajorDelta }),
+              ...(rule.toMajorAtLeast === undefined ? {} : { toMajorAtLeast: rule.toMajorAtLeast }),
+              ...(rule.entryPatterns === undefined
+                ? {}
+                : { entryPatterns: [...rule.entryPatterns] }),
+              ...(rule.fromEntryPatterns === undefined
+                ? {}
+                : { fromEntryPatterns: [...rule.fromEntryPatterns] }),
+              ...(rule.condition === undefined ? {} : { condition: rule.condition.source }),
+              quorum: rule.quorum,
+              ...(rule.ttlMs === undefined ? {} : { ttlMs: rule.ttlMs }),
+              ...(rule.freezeWindows === undefined ? {} : { freezeWindows: rule.freezeWindows }),
+            })),
+          }),
     });
   }
   const rawReminder = value['reminder'];
@@ -1797,6 +1818,7 @@ export class ExtensionUpgradeSurface {
                 ...(rule.fromEntryPatterns === undefined
                   ? {}
                   : { fromEntryPatterns: [...rule.fromEntryPatterns] }),
+                ...(rule.condition === undefined ? {} : { condition: rule.condition.source }),
                 quorum: rule.quorum,
                 ...(rule.ttlMs === undefined ? {} : { ttlMs: rule.ttlMs }),
                 ...(rule.freezeWindows === undefined

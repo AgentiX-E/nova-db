@@ -57,9 +57,9 @@ import {
   type ExtensionLeaseView,
   type ExtensionReleaseDeclaration,
   type ExtensionReleaseGateRecord,
+  type ExtensionReleaseGateRuleSummary,
   type ExtensionReleaseGateSummary,
   type ExtensionReleaseHistoryEntry,
-  type ResolvedExtensionReleaseGateRule,
   type ExtensionReleaseManifestDiff,
   type ExtensionReleaseStatus,
   type ExtensionUpgradeSurface,
@@ -477,7 +477,7 @@ function projectReleaseGateFreezeWindow(
 }
 
 function projectReleaseGateRule(
-  rule: ResolvedExtensionReleaseGateRule,
+  rule: ExtensionReleaseGateRuleSummary,
 ): WorkbenchExtensionReleaseGateRuleObservation {
   return {
     actions: [...rule.actions],
@@ -486,6 +486,7 @@ function projectReleaseGateRule(
     toMajorAtLeast: rule.toMajorAtLeast ?? null,
     entryPatterns: [...(rule.entryPatterns ?? [])],
     fromEntryPatterns: [...(rule.fromEntryPatterns ?? [])],
+    condition: rule.condition ?? null,
     quorum: rule.quorum,
     ttlMs: rule.ttlMs ?? null,
     freezeWindows: (rule.freezeWindows ?? []).map(projectReleaseGateFreezeWindow),

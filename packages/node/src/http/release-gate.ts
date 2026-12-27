@@ -9,9 +9,10 @@
  * on the pending record, so a partially approved target survives restarts and
  * keeps refusing duplicate sign-offs from the same actor. Declarative rules
  * widen the base gate or raise its quorum for matching changes, for example a
- * major-version jump or an entry path matched by `entryPatterns` (target) or
- * `fromEntryPatterns` (previous entry); the highest quorum among all matching
- * rules wins.
+ * major-version jump, an entry path matched by `entryPatterns` (target) or
+ * `fromEntryPatterns` (previous entry), or a declarative CEL-style `condition`
+ * evaluated over the change facts; the highest quorum among all matching rules
+ * wins.
  * An optional `ttlMs` bounds how long a pending record stays signable; once
  * its captured `expiresAt` passes the record becomes `expired`, refuses
  * sign-offs and is reopened as a fresh pending record on the next refresh.
@@ -42,6 +43,12 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from '
 import { dirname } from 'node:path';
 import { ConfigError, NovaError } from '../errors.ts';
 import { isPlainObject } from '../envelope.ts';
+import {
+  evaluateReleaseGateCondition,
+  parseReleaseGateCondition,
+  type ReleaseGateCondition,
+  type ReleaseGateConditionFacts,
+} from './release-gate-condition.ts';
 
 /** File inside `dataDir` holding release manifest approval records. */
 export const EXTENSION_RELEASE_GATE_FILE = 'extension-release-gate.json';
@@ -146,6 +153,7 @@ const RULE_KEYS = new Set([
   'toMajorAtLeast',
   'entryPatterns',
   'fromEntryPatterns',
+  'condition',
   'quorum',
   'ttlMs',
   'freezeWindows',
@@ -236,6 +244,8 @@ export interface ExtensionReleaseGateRule {
   readonly entryPatterns?: readonly string[];
   /** Glob patterns matched against the previous entry path; any pattern may match. */
   readonly fromEntryPatterns?: readonly string[];
+  /** Declarative boolean expression over the change facts; must evaluate to `true`. */
+  readonly condition?: string;
   /** Distinct sign-offs the rule requires; defaults to 1. */
   readonly quorum?: number;
   /** Time-to-live in ms for records the rule gates; the shortest matching TTL wins. */
@@ -254,6 +264,8 @@ export interface ResolvedExtensionReleaseGateRule {
   readonly entryPatterns?: readonly string[];
   /** Glob patterns the previous entry path must match, when declared. */
   readonly fromEntryPatterns?: readonly string[];
+  /** Compiled condition expression the change facts must satisfy, when declared. */
+  readonly condition?: ReleaseGateCondition;
   readonly quorum: number;
   /** Time-to-live in ms for records the rule gates, when declared. */
   readonly ttlMs?: number;
@@ -422,6 +434,21 @@ export type ExtensionReleaseGateDecision =
   /** A change that would apply is held back by a weekly freeze window until `until`. */
   | { readonly kind: 'frozen'; readonly until: number };
 
+/** Serialized view of one conditional rule carried by the release gate summary. */
+export interface ExtensionReleaseGateRuleSummary {
+  readonly actions: readonly ExtensionReleaseGateAction[];
+  readonly slots: readonly string[];
+  readonly minMajorDelta?: number;
+  readonly toMajorAtLeast?: number;
+  readonly entryPatterns?: readonly string[];
+  readonly fromEntryPatterns?: readonly string[];
+  /** Declared condition expression source, when the rule has one. */
+  readonly condition?: string;
+  readonly quorum: number;
+  readonly ttlMs?: number;
+  readonly freezeWindows?: readonly ExtensionReleaseGateFreezeWindow[];
+}
+
 /** Approval policy view paired with the durable approval records. */
 export interface ExtensionReleaseGateSummary {
   readonly actions: readonly ExtensionReleaseGateAction[];
@@ -437,7 +464,7 @@ export interface ExtensionReleaseGateSummary {
   /** Ordered escalation steps from earliest threshold (level 1) to latest. */
   readonly escalations: readonly ExtensionReleaseGateEscalationStep[];
   /** Conditional rules that can widen the gate or raise its quorum. */
-  readonly rules: readonly ResolvedExtensionReleaseGateRule[];
+  readonly rules: readonly ExtensionReleaseGateRuleSummary[];
   readonly approvals: readonly ExtensionReleaseGateRecord[];
 }
 
@@ -995,7 +1022,7 @@ function parseGateRule(value: unknown, path: string): ResolvedExtensionReleaseGa
   if (!isPlainObject(value)) {
     throw new ConfigError(
       path,
-      'must be an object with optional "actions", "slots", "minMajorDelta", "toMajorAtLeast", "entryPatterns", "fromEntryPatterns", "quorum", "ttlMs" and "freezeWindows" fields',
+      'must be an object with optional "actions", "slots", "minMajorDelta", "toMajorAtLeast", "entryPatterns", "fromEntryPatterns", "condition", "quorum", "ttlMs" and "freezeWindows" fields',
     );
   }
   for (const key of Object.keys(value)) {
@@ -1009,11 +1036,12 @@ function parseGateRule(value: unknown, path: string): ResolvedExtensionReleaseGa
     value['minMajorDelta'] === undefined &&
     value['toMajorAtLeast'] === undefined &&
     value['entryPatterns'] === undefined &&
-    value['fromEntryPatterns'] === undefined
+    value['fromEntryPatterns'] === undefined &&
+    value['condition'] === undefined
   ) {
     throw new ConfigError(
       path,
-      'must constrain at least one of actions, slots, minMajorDelta, toMajorAtLeast, entryPatterns or fromEntryPatterns',
+      'must constrain at least one of actions, slots, minMajorDelta, toMajorAtLeast, entryPatterns, fromEntryPatterns or condition',
     );
   }
   const actions =
@@ -1064,6 +1092,10 @@ function parseGateRule(value: unknown, path: string): ResolvedExtensionReleaseGa
     value['fromEntryPatterns'] === undefined
       ? undefined
       : parseGateEntryPatterns(value['fromEntryPatterns'], `${path}.fromEntryPatterns`);
+  const condition =
+    value['condition'] === undefined
+      ? undefined
+      : parseReleaseGateCondition(value['condition'], `${path}.condition`);
   const quorum =
     value['quorum'] === undefined ? 1 : parseGateQuorum(value['quorum'], `${path}.quorum`);
   const ttlMs =
@@ -1079,6 +1111,7 @@ function parseGateRule(value: unknown, path: string): ResolvedExtensionReleaseGa
     ...(toMajorAtLeast === undefined ? {} : { toMajorAtLeast }),
     ...(entryPatterns === undefined ? {} : { entryPatterns }),
     ...(fromEntryPatterns === undefined ? {} : { fromEntryPatterns }),
+    ...(condition === undefined ? {} : { condition }),
     quorum,
     ...(ttlMs === undefined ? {} : { ttlMs }),
     ...(freezeWindows === undefined ? {} : { freezeWindows }),
@@ -1483,6 +1516,28 @@ function releaseGateMajorVersion(version: string | null): number | null {
   return Number.isSafeInteger(major) ? major : null;
 }
 
+/** Facts one compiled rule condition reads for a manifest change of one slot. */
+export function releaseGateConditionFacts(
+  slotId: string,
+  version: string,
+  change: ExtensionReleaseGateChange,
+  entry: string,
+): ReleaseGateConditionFacts {
+  const fromMajor = releaseGateMajorVersion(change.fromVersion);
+  const major = releaseGateMajorVersion(version);
+  return {
+    action: change.action,
+    slot: slotId,
+    version,
+    fromVersion: change.fromVersion,
+    entry,
+    fromEntry: change.fromEntry,
+    major,
+    fromMajor,
+    majorDelta: fromMajor === null || major === null ? null : major - fromMajor,
+  };
+}
+
 /** Whether one declarative rule matches a manifest change of one slot. */
 function releaseGateRuleMatches(
   rule: ResolvedExtensionReleaseGateRule,
@@ -1512,6 +1567,12 @@ function releaseGateRuleMatches(
     !entryMatchesPatterns(rule.fromEntryPatterns, change.fromEntry)
   ) {
     return false;
+  }
+  if (rule.condition !== undefined) {
+    return evaluateReleaseGateCondition(
+      rule.condition,
+      releaseGateConditionFacts(slotId, version, change, entry),
+    );
   }
   return true;
 }

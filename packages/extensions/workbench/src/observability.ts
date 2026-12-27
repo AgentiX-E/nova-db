@@ -614,6 +614,8 @@ export interface WorkbenchExtensionReleaseGateRuleObservation {
   readonly entryPatterns: readonly string[];
   /** Glob patterns the previous entry path must match; empty when unconstrained. */
   readonly fromEntryPatterns: readonly string[];
+  /** Declarative condition expression the rule requires, or `null` when unconstrained. */
+  readonly condition: string | null;
   /** Distinct sign-offs the rule requires. */
   readonly quorum: number;
   /** Time-to-live in ms for records the rule gates, or `null` when unconstrained. */

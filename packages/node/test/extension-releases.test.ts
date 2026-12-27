@@ -460,6 +460,30 @@ test('release option and body parsers validate their closed shapes', () => {
       },
     },
   );
+  const conditioned = parseExtensionReleaseOptions({
+    manifest: '/m.json',
+    gate: {
+      rules: [{ condition: 'slot == "ai" && majorDelta >= 1', quorum: 2 }],
+    },
+  });
+  assert.deepEqual(conditioned, {
+    manifest: '/m.json',
+    gate: {
+      rules: [
+        {
+          actions: ['added', 'removed', 'updated'],
+          slots: [],
+          condition: 'slot == "ai" && majorDelta >= 1',
+          quorum: 2,
+        },
+      ],
+    },
+  });
+  assert.equal(
+    parseExtensionReleaseGatePolicy(conditioned?.gate, 'extensionUpgrades.releaseGate').rules[0]
+      ?.condition?.source,
+    'slot == "ai" && majorDelta >= 1',
+  );
   assert.deepEqual(
     parseExtensionReleaseOptions({
       manifest: '/m.json',
@@ -4825,6 +4849,104 @@ test('release gate entry path rules scope approval by target and previous entry'
     assert.equal(
       approvalsOf(await call(ts.base, 'GET', '/control/extensions/releases/approvals')).length,
       1,
+    );
+  } finally {
+    await ts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate condition rules gate only matching changes end to end', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  harness.configured.set('monitor', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-condition-'));
+  const manifest = join(dir, 'releases.json');
+  const ts = await start({
+    ports: harness.ports,
+    dir,
+    releases: {
+      manifest,
+      gate: {
+        actions: ['removed'],
+        rules: [
+          {
+            condition: 'slot == "ai" && majorDelta >= 1 && fromEntry.contains("/legacy/")',
+            quorum: 2,
+          },
+        ],
+      },
+    },
+  });
+  try {
+    writeManifest(manifest, {
+      ai: { version: '1.0.0', entry: 'legacy/ai/1.0.0/index.js' },
+      monitor: { version: '1.0.0', entry: 'monitor/1.0.0/index.js' },
+    });
+    const baseline = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.deepEqual(
+      baseline.outcomes.map((outcome) => [outcome.slotId, outcome.action]),
+      [
+        ['ai', 'upgraded'],
+        ['monitor', 'upgraded'],
+      ],
+    );
+    writeManifest(manifest, {
+      ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' },
+      monitor: { version: '2.0.0', entry: 'monitor/2.0.0/index.js' },
+    });
+    const held = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.deepEqual(
+      held.outcomes.map((outcome) => [outcome.slotId, outcome.action]),
+      [
+        ['ai', 'failed'],
+        ['monitor', 'upgraded'],
+      ],
+    );
+    assert.match(held.outcomes[0]?.reason ?? '', /requires approval/);
+    const status = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.deepEqual(status.gate?.rules, [
+      {
+        actions: ['added', 'removed', 'updated'],
+        slots: [],
+        condition: 'slot == "ai" && majorDelta >= 1 && fromEntry.contains("/legacy/")',
+        quorum: 2,
+      },
+    ]);
+    const pending = approvalsOf(await call(ts.base, 'GET', '/control/extensions/releases/approvals'));
+    assert.deepEqual(
+      pending.map((approval) => [approval.slotId, approval.state, approval.quorum]),
+      [['ai', 'pending', 2]],
+    );
+    const first = approvalOf(
+      await call(ts.base, 'POST', `/control/extensions/releases/approvals/${pending[0]!.id}/approve`, {
+        decidedBy: 'sre',
+      }),
+    );
+    assert.equal(first.state, 'pending');
+    const applied = approvalOf(
+      await call(ts.base, 'POST', `/control/extensions/releases/approvals/${pending[0]!.id}/approve`, {
+        decidedBy: 'ops',
+      }),
+    );
+    assert.equal(applied.state, 'applied');
+    assert.equal(leaseOf(await call(ts.base, 'GET', '/control/extensions/ai/lease'))['active'], '2.0.0');
+    assert.equal(
+      leaseOf(await call(ts.base, 'GET', '/control/extensions/monitor/lease'))['active'],
+      '2.0.0',
+    );
+
+    writeManifest(manifest, {
+      ai: { version: '3.0.0', entry: 'ai/3.0.0/index.js' },
+      monitor: { version: '3.0.0', entry: 'monitor/3.0.0/index.js' },
+    });
+    const ungated = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.deepEqual(
+      ungated.outcomes.map((outcome) => [outcome.slotId, outcome.action]),
+      [
+        ['ai', 'upgraded'],
+        ['monitor', 'upgraded'],
+      ],
     );
   } finally {
     await ts.close();

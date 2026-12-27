@@ -1512,6 +1512,7 @@ function renderReleaseApprovals(release) {
       if ((rule.fromEntryPatterns ?? []).length > 0) {
         parts.push(`from-entry ${rule.fromEntryPatterns.join('/')}`);
       }
+      if (rule.condition) parts.push(`when ${rule.condition}`);
       parts.push(`quorum ${rule.quorum}`);
       if (rule.ttlMs !== null) parts.push(`ttl ${formatDurationMs(rule.ttlMs)}`);
       if ((rule.freezeWindows ?? []).length > 0) {

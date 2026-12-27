@@ -6626,6 +6626,96 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6dc corrections (release gate rule condition expressions)
+
+- **Module and limits.** New `packages/node/src/http/release-gate-condition.ts` (re-exported from `index.ts`) defines
+  `MAX_RELEASE_GATE_CONDITION_LENGTH` (512), `MAX_RELEASE_GATE_CONDITION_TOKENS` (128),
+  `MAX_RELEASE_GATE_CONDITION_LIST_ITEMS` (32), the closed fact list `RELEASE_GATE_CONDITION_FACTS` (`action`,
+  `slot`, `version`, `fromVersion`, `entry`, `fromEntry`, `major`, `fromMajor`, `majorDelta`), the method list
+  `RELEASE_GATE_CONDITION_METHODS` (`startsWith`, `endsWith`, `contains`), `parseReleaseGateCondition` and
+  `evaluateReleaseGateCondition` plus their types.
+- **Grammar and static types.** A hand-written lexer and recursive-descent parser accept string, number, boolean,
+  `null` and list literals, facts, string methods, unary `!`/`-`, `*`/`/`/`%`, `+`/`-`, comparisons, `in`, `&&` and
+  `||` with parentheses. Every parse step computes a static type (`string`, `number`, `bool`, `null`,
+  `string-list`, `number-list` with a nullability flag) and rejects unknown identifiers, unsupported methods,
+  incommensurate comparisons, non-number arithmetic, non-boolean logical operands and non-list `in` right sides with
+  `ConfigError` at the supplied path; the top-level expression must be boolean. The compiled node tree and source are
+  frozen; no `eval`, `Function` or regular expression is used, and evaluation is total.
+- **Evaluation semantics.** `null` propagates through arithmetic, unary operators and string methods; ordering
+  comparisons with `null` answer `false`; equality treats `null` only as equal to `null`; `&&`/`||`/`!` read a
+  non-`true` operand as false; `in` with a `null` left side is false. `evaluateReleaseGateCondition` returns `true`
+  only when the expression yields exactly `true`.
+- **Integration.** `ExtensionReleaseGateRule` accepts optional `condition` (joined to `RULE_KEYS`, counted as a
+  constraining predicate so a condition-only rule is valid); `ResolvedExtensionReleaseGateRule.condition` carries
+  the compiled condition. `releaseGateConditionFacts` derives the facts (`major`/`fromMajor` from strict semantic
+  versions, `majorDelta` when both are semantic, otherwise `null`) and `releaseGateRuleMatches` requires a matching
+  condition alongside the other predicates, so condition rules share gating, quorum, TTL, rule-scoped freeze windows
+  and record-level freeze resolution. `parseExtensionReleaseOptions` re-serializes rules with the condition source
+  so the surface re-validates the same text. The summary uses `ExtensionReleaseGateRuleSummary` with
+  `condition?: string`, observations project `condition` as `string | null`, and `ui/app.mjs` appends
+  `when <condition>` when present.
+- **Tests and evidence.** New `release-gate-condition.test.ts` (4 tests, 100/100/100/100) covers compilation,
+  every operator and method, null propagation, escapes, and a comprehensive malformed-source and lexical error
+  matrix including the token and list limits. `release-gate.test.ts` (23 tests) adds `releaseGateConditionFacts`
+  for semantic, added and non-semantic versions plus condition-driven gating, quorum, TTL, rule freeze windows and
+  record freeze; `extension-releases.test.ts` (54 tests) adds an option-parser round-trip and an end-to-end manifest
+  where the condition gates only the matching `ai` upgrade at quorum 2 while `monitor` upgrades. Full `npm run
+  verify` exits 0 with 1529 tests (1528 pass, one `psql` skip, 0 fail), 166/166 files at or above 95% on every
+  dimension (133 at 100 percent; `release-gate-condition.ts`, `release-gate.ts`, `extension-upgrades.ts`,
+  `extension-observation.ts`, `index.ts` and `observability.ts` are all 100/100/100/100), `lint: 391 modules clean`
+  and `layout-gate: 11 documented packages checked, 0 known deviations`; `npm run verify:sparql` exits 0 with
+  unchanged readings. Honest remaining: full policy expressions remain a bounded subset (no ternary, `size`,
+  regular expressions, host functions or cross-node evaluation), cross-node aggregation of manifest differences and
+  release approvals, durable histogram aggregation across nodes, cross-process observation push/forwarding,
+  rolling-upgrade batch recomputation from dependency order and health probes, auto-recovery backoff and cross-node
+  coordination, the distributed consensus ledger, the D-O3 experiment coverage gates, Workbench/AI endpoint
+  ablations and the npm release.
+
+## D-N6dc corrections (release gate rule condition expressions)
+
+- **Module and limits.** New `packages/node/src/http/release-gate-condition.ts` (re-exported from `index.ts`) defines
+  `MAX_RELEASE_GATE_CONDITION_LENGTH` (512), `MAX_RELEASE_GATE_CONDITION_TOKENS` (128),
+  `MAX_RELEASE_GATE_CONDITION_LIST_ITEMS` (32), the closed fact list `RELEASE_GATE_CONDITION_FACTS` (`action`,
+  `slot`, `version`, `fromVersion`, `entry`, `fromEntry`, `major`, `fromMajor`, `majorDelta`), the method list
+  `RELEASE_GATE_CONDITION_METHODS` (`startsWith`, `endsWith`, `contains`), `parseReleaseGateCondition` and
+  `evaluateReleaseGateCondition` plus their types.
+- **Grammar and static types.** A hand-written lexer and recursive-descent parser accept string, number, boolean,
+  `null` and list literals, facts, string methods, unary `!`/`-`, `*`/`/`/`%`, `+`/`-`, comparisons, `in`, `&&` and
+  `||` with parentheses. Every parse step computes a static type (`string`, `number`, `bool`, `null`,
+  `string-list`, `number-list` with a nullability flag) and rejects unknown identifiers, unsupported methods,
+  incommensurate comparisons, non-number arithmetic, non-boolean logical operands and non-list `in` right sides with
+  `ConfigError` at the supplied path; the top-level expression must be boolean. The compiled node tree and source are
+  frozen; no `eval`, `Function` or regular expression is used, and evaluation is total.
+- **Evaluation semantics.** `null` propagates through arithmetic, unary operators and string methods; ordering
+  comparisons with `null` answer `false`; equality treats `null` only as equal to `null`; `&&`/`||`/`!` read a
+  non-`true` operand as false; `in` with a `null` left side is false. `evaluateReleaseGateCondition` returns `true`
+  only when the expression yields exactly `true`.
+- **Integration.** `ExtensionReleaseGateRule` accepts optional `condition` (joined to `RULE_KEYS`, counted as a
+  constraining predicate so a condition-only rule is valid); `ResolvedExtensionReleaseGateRule.condition` carries
+  the compiled condition. `releaseGateConditionFacts` derives the facts (`major`/`fromMajor` from strict semantic
+  versions, `majorDelta` when both are semantic, otherwise `null`) and `releaseGateRuleMatches` requires a matching
+  condition alongside the other predicates, so condition rules share gating, quorum, TTL, rule-scoped freeze windows
+  and record-level freeze resolution. `parseExtensionReleaseOptions` re-serializes rules with the condition source
+  so the surface re-validates the same text. The summary uses `ExtensionReleaseGateRuleSummary` with
+  `condition?: string`, observations project `condition` as `string | null`, and `ui/app.mjs` appends
+  `when <condition>` when present.
+- **Tests and evidence.** New `release-gate-condition.test.ts` (4 tests, 100/100/100/100) covers compilation,
+  every operator and method, null propagation, escapes, and a comprehensive malformed-source and lexical error
+  matrix including the token and list limits. `release-gate.test.ts` (23 tests) adds `releaseGateConditionFacts`
+  for semantic, added and non-semantic versions plus condition-driven gating, quorum, TTL, rule freeze windows and
+  record freeze; `extension-releases.test.ts` (54 tests) adds an option-parser round-trip and an end-to-end manifest
+  where the condition gates only the matching `ai` upgrade at quorum 2 while `monitor` upgrades. Full `npm run
+  verify` exits 0 with 1529 tests (1528 pass, one `psql` skip, 0 fail), 166/166 files at or above 95% on every
+  dimension (133 at 100 percent; `release-gate-condition.ts`, `release-gate.ts`, `extension-upgrades.ts`,
+  `extension-observation.ts`, `index.ts` and `observability.ts` are all 100/100/100/100), `lint: 391 modules clean`
+  and `layout-gate: 11 documented packages checked, 0 known deviations`; `npm run verify:sparql` exits 0 with
+  unchanged readings. Honest remaining: full policy expressions remain a bounded subset (no ternary, `size`,
+  regular expressions, host functions or cross-node evaluation), cross-node aggregation of manifest differences and
+  release approvals, durable histogram aggregation across nodes, cross-process observation push/forwarding,
+  rolling-upgrade batch recomputation from dependency order and health probes, auto-recovery backoff and cross-node
+  coordination, the distributed consensus ledger, the D-O3 experiment coverage gates, Workbench/AI endpoint
+  ablations and the npm release.
+
 ## D-N6db corrections (PromQL classic histogram quantile)
 
 - **Function registry and signature.** `promql.ts` appends `histogram_quantile` to `PROMQL_FUNCTIONS` (64
