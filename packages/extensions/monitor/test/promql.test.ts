@@ -554,6 +554,7 @@ test('constant catalogues expose the closed function set and range limit', () =>
     'deriv',
     'exp',
     'floor',
+    'histogram_quantile',
     'hour',
     'idelta',
     'increase',
@@ -591,7 +592,7 @@ test('constant catalogues expose the closed function set and range limit', () =>
     'vector',
     'year',
   ]);
-  assert.equal(PROMQL_FUNCTIONS.length, 63);
+  assert.equal(PROMQL_FUNCTIONS.length, 64);
   assert.equal(PROMQL_MAX_RANGE_POINTS, 11_000);
 });
 

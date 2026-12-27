@@ -6626,6 +6626,42 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6db corrections (PromQL classic histogram quantile)
+
+- **Function registry and signature.** `promql.ts` appends `histogram_quantile` to `PROMQL_FUNCTIONS` (64
+  functions); `functionSignature` requires exactly two arguments `(scalar, instant vector)` so the parser reuses
+  the standard arity and type diagnostics, and `isScalarReturningFunction` stays unchanged because the result is a
+  vector.
+- **Bucket parsing and grouping.** `promql-eval.ts` adds `PromqlHistogramBucket`, `parseHistogramBucketBound` and
+  `histogramBucketQuantile`. `parseHistogramBucketBound` accepts strict decimal literals (optional sign, digits
+  with optional fraction or leading dot, optional exponent) and the Go infinity spellings `+Inf`, `Inf`,
+  `+Infinity`, `Infinity`, `-Inf` and `-Infinity`; every other value returns `null`. `evalHistogramQuantile` reads
+  the `le` label, skips samples with a missing or `null` bound, groups the rest by every label except `__name__`
+  and `le` (keyed by `labelsKey`) and emits one sample per group with only the grouping labels, sorted by
+  `sortInstantSamples`. Samples without `le` (for example `_sum`, `_count` or unrelated series) never contribute.
+- **Quantile algorithm and edges.** For one group `histogramBucketQuantile` returns NaN for a NaN quantile, `-Inf`
+  for `quantile < 0`, `+Inf` for `quantile > 1`, NaN for empty buckets, NaN when any upper bound is NaN or any
+  count is non-finite, NaN without a `+Inf` bucket and NaN with only a `+Inf` bucket. It sorts ascending, coalesces
+  duplicate upper bounds by summing counts, forces counts monotonic with a running maximum, computes
+  `observations` from the `+Inf` bucket (NaN when `<= 0`) and `rank = quantile * observations`. A rank above every
+  finite bucket returns the highest finite bound; otherwise the search finds the first bucket with
+  `count >= rank`. A first bucket whose upper bound is `<= 0` returns that bound directly; otherwise the result is
+  `start + (end - start) * ((rank - previousCount) / (count - previousCount))` with `start = 0` and
+  `previousCount = 0` for the first bucket. A zero-width containing bucket yields NaN for the zero-rank case.
+- **Tests and evidence.** `promql-functions.test.ts` adds 2 tests (hand-checked p50/p95/p100/p0/p30/p55
+  interpolation, non-monotonic and duplicate buckets, negative first bound, unnamed buckets, missing `+Inf`, zero
+  observations, NaN and infinite counts, zero-width first bucket, multi-label grouping, malformed `le` matrix,
+  quantile edges and pure-function guards) and `promql.test.ts` updates the catalogue assertion to 64 functions
+  with arity/type rejection cases. Full `npm run verify` exits 0 with 1523 tests (1522 pass, one `psql` skip, 0
+  fail), 165/165 files at or above 95% on every dimension (133 at 100 percent; `promql.ts` and `promql-eval.ts`
+  are 100/100/100/100), `lint: 389 modules clean` and `layout-gate: 11 documented packages checked, 0 known
+  deviations`; `npm run verify:sparql` exits 0 with unchanged readings. Honest remaining: native histogram
+  persistence (`histograms` on Remote-Write 2.0, `histogram_count`/`histogram_sum`/`histogram_fraction`),
+  cross-node histogram aggregation, general policy expressions (Rego/CEL style), cross-node aggregation of
+  manifest differences and release approvals, cross-process observation push/forwarding, rolling-upgrade batch
+  recomputation, auto-recovery backoff and cross-node coordination, the distributed consensus ledger, the D-O3
+  experiment coverage gates, Workbench/AI endpoint ablations and the npm release.
+
 ## D-N6da corrections (release gate rule entry path patterns)
 
 - **Rule fields and validation.** `ExtensionReleaseGateRule` accepts `entryPatterns` and `fromEntryPatterns`

@@ -106,6 +106,7 @@ export const PROMQL_FUNCTIONS = [
   ...PROMQL_TIME_FUNCTIONS,
   ...PROMQL_ARGUMENT_FUNCTIONS,
   ...PROMQL_DATE_FUNCTIONS,
+  'histogram_quantile',
 ] as const;
 
 export type PromqlFunction = (typeof PROMQL_FUNCTIONS)[number];
@@ -430,6 +431,9 @@ function functionSignature(func: PromqlFunction): PromqlFunctionSignature {
   }
   if (func === 'predict_linear') {
     return { params: ['range vector', 'scalar'], minArgs: 2 };
+  }
+  if (func === 'histogram_quantile') {
+    return { params: ['scalar', 'instant vector'], minArgs: 2 };
   }
   if ((PROMQL_RANGE_FUNCTIONS as readonly string[]).includes(func)) {
     return { params: ['range vector'], minArgs: 1 };

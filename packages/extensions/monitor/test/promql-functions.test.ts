@@ -4,7 +4,9 @@ import {
   NovaError,
   evaluatePromql,
   formatPromqlValue,
+  histogramBucketQuantile,
   labelsKey,
+  parseHistogramBucketBound,
   parsePromql,
   sortLabels,
 } from '../src/index.ts';
@@ -482,6 +484,11 @@ test('function arity and argument type validation mirrors Prometheus parser mess
     ['sort(vals, 1)', /expected 1 argument\(s\) in call to "sort", got 2/],
     ['absent(vals, 1)', /expected 1 argument\(s\) in call to "absent", got 2/],
     ['changes(counter[5m], 1)', /expected 1 argument\(s\) in call to "changes", got 2/],
+    ['histogram_quantile(0.9)', /expected 2 argument\(s\) in call to "histogram_quantile", got 1/],
+    [
+      'histogram_quantile(0.9, vals, 1)',
+      /expected 2 argument\(s\) in call to "histogram_quantile", got 3/,
+    ],
   ];
   for (const [query, pattern] of arityCases) expectParseError(query, pattern);
 
@@ -509,6 +516,18 @@ test('function arity and argument type validation mirrors Prometheus parser mess
     ['absent_over_time(1)', /expected type range vector in call to function "absent_over_time", got scalar/],
     ['rate(vals)', /expected type range vector in call to function "rate", got instant vector/],
     ['rate(1)', /expected type range vector in call to function "rate", got scalar/],
+    [
+      'histogram_quantile(vals, vals)',
+      /expected type scalar in call to function "histogram_quantile", got instant vector/,
+    ],
+    [
+      'histogram_quantile(0.9, 1)',
+      /expected type instant vector in call to function "histogram_quantile", got scalar/,
+    ],
+    [
+      'histogram_quantile(0.9, vals[5m])',
+      /expected type instant vector in call to function "histogram_quantile", got range vector/,
+    ],
   ];
   for (const [query, pattern] of typeCases) expectParseError(query, pattern);
 
@@ -618,4 +637,221 @@ test('API value formatting keeps Prometheus negative zero spelling', () => {
   assert.equal(formatPromqlValue(Number.NaN), 'NaN');
   assert.equal(formatPromqlValue(Infinity), '+Inf');
   assert.equal(formatPromqlValue(-Infinity), '-Inf');
+});
+
+test('histogram_quantile interpolates classic histogram bucket counts like Prometheus', () => {
+  const buckets = (
+    job: string,
+    le: string,
+    value: number,
+  ): PromqlSeries => series('http_request_duration_seconds_bucket', { job, le }, [[AT_SECONDS, value]]);
+  const simple: readonly PromqlSeries[] = [
+    buckets('api', '0.1', 1),
+    buckets('api', '0.5', 2),
+    buckets('api', '1', 3),
+    buckets('api', '+Inf', 4),
+  ];
+  const finer: readonly PromqlSeries[] = [
+    buckets('api', '1', 2),
+    buckets('api', '2', 4),
+    buckets('api', '5', 9),
+    buckets('api', '+Inf', 10),
+  ];
+  const at = (query: string, input: readonly PromqlSeries[]): readonly SampleView[] =>
+    vectorSamples(evaluatePromql(parsePromql(query), input, ms(AT_SECONDS)));
+
+  const median = at('histogram_quantile(0.5, http_request_duration_seconds_bucket)', simple);
+  assert.equal(median.length, 1);
+  assert.deepEqual(median[0]!.labels, { job: 'api' });
+  assertClose(median[0]!.value, 0.5, 'p50');
+
+  // p95 falls beyond every finite bucket: Prometheus returns the second-highest upper bound.
+  assertClose(
+    at('histogram_quantile(0.95, http_request_duration_seconds_bucket)', simple)[0]!.value,
+    1,
+    'p95',
+  );
+  assertClose(
+    at('histogram_quantile(1, http_request_duration_seconds_bucket)', simple)[0]!.value,
+    1,
+    'p100',
+  );
+  assertClose(
+    at('histogram_quantile(0, http_request_duration_seconds_bucket)', simple)[0]!.value,
+    0,
+    'p0',
+  );
+  assertClose(
+    at('histogram_quantile(0.3, http_request_duration_seconds_bucket)', finer)[0]!.value,
+    1.5,
+    'p30',
+  );
+  assertClose(
+    at('histogram_quantile(0.55, http_request_duration_seconds_bucket)', finer)[0]!.value,
+    2.9,
+    'p55',
+  );
+
+  // A non-monotonic bucket count is forced up to the previous count.
+  const nonMonotonic: readonly PromqlSeries[] = [
+    buckets('api', '1', 5),
+    buckets('api', '2', 3),
+    buckets('api', '+Inf', 4),
+  ];
+  assertClose(
+    at('histogram_quantile(0.5, http_request_duration_seconds_bucket)', nonMonotonic)[0]!.value,
+    0.5,
+    'monotonic',
+  );
+
+  // Duplicate upper bounds coalesce by summing their counts.
+  const duplicates: readonly PromqlSeries[] = [
+    buckets('api', '1', 2),
+    buckets('api', '1', 3),
+    buckets('api', '+Inf', 10),
+  ];
+  assertClose(
+    at('histogram_quantile(0.5, http_request_duration_seconds_bucket)', duplicates)[0]!.value,
+    1,
+    'coalesced',
+  );
+
+  // Negative bounds return the first bound before interpolating from zero.
+  const negative: readonly PromqlSeries[] = [
+    buckets('api', '-1', 1),
+    buckets('api', '0', 2),
+    buckets('api', '+Inf', 3),
+  ];
+  assertClose(
+    at('histogram_quantile(0.1, http_request_duration_seconds_bucket)', negative)[0]!.value,
+    -1,
+    'negative first bound',
+  );
+
+  // Samples are honoured even when their name does not follow the `_bucket` convention.
+  const unnamed: readonly PromqlSeries[] = [
+    { labels: sortLabels({ le: '2' }), samples: [{ timestampMs: ms(AT_SECONDS), value: 1 }] },
+    { labels: sortLabels({ le: '+Inf' }), samples: [{ timestampMs: ms(AT_SECONDS), value: 2 }] },
+  ];
+  const bare = at('histogram_quantile(0.5, {le=~".+"})', unnamed);
+  assert.deepEqual(bare, [{ labels: {}, value: 2 }]);
+
+  // Without a +Inf bucket, without observations or with only +Inf the result is NaN.
+  for (const [label, input] of [
+    [
+      'missing +Inf',
+      [buckets('api', '1', 1), buckets('api', '2', 2)],
+    ],
+    [
+      'zero observations',
+      [buckets('api', '1', 0), buckets('api', '+Inf', 0)],
+    ],
+    ['only +Inf', [buckets('api', '+Inf', 4)]],
+    [
+      'NaN count',
+      [buckets('api', '1', NaN), buckets('api', '+Inf', 2)],
+    ],
+    [
+      'infinite count',
+      [buckets('api', '1', 1), buckets('api', '+Inf', Infinity)],
+    ],
+  ] as const) {
+    const samples = at('histogram_quantile(0.5, http_request_duration_seconds_bucket)', input);
+    assert.equal(samples.length, 1, label);
+    assert.ok(Number.isNaN(samples[0]!.value), label);
+  }
+
+  // A zero-width first bucket with rank zero divides 0 by 0 and yields NaN.
+  const emptyFirst: readonly PromqlSeries[] = [
+    buckets('api', '1', 0),
+    buckets('api', '+Inf', 1),
+  ];
+  assert.ok(
+    Number.isNaN(at('histogram_quantile(0, http_request_duration_seconds_bucket)', emptyFirst)[0]!.value),
+  );
+
+  // No bucket samples at all yields an empty vector.
+  assert.deepEqual(at('histogram_quantile(0.5, http_request_duration_seconds_bucket)', []), []);
+});
+
+test('histogram_quantile groups non-bucket labels, parses le bounds and guards edges', () => {
+  const input: readonly PromqlSeries[] = [
+    series('req_bucket', { job: 'api', route: '/a', le: '2' }, [[AT_SECONDS, 1]]),
+    series('req_bucket', { job: 'api', route: '/a', le: 'Inf' }, [[AT_SECONDS, 3]]),
+    series('req_bucket', { job: 'api', route: '/b', le: '0.5' }, [[AT_SECONDS, 4]]),
+    series('req_bucket', { job: 'api', route: '/b', le: 'Infinity' }, [[AT_SECONDS, 8]]),
+    series('req_bucket', { job: 'api', route: '/c', le: 'NaN' }, [[AT_SECONDS, 1]]),
+    series('req_bucket', { job: 'api', route: '/c', le: ' 2' }, [[AT_SECONDS, 2]]),
+    series('req_sum', { job: 'api' }, [[AT_SECONDS, 10]]),
+  ];
+  const samples = vectorSamples(
+    evaluatePromql(
+      parsePromql('histogram_quantile(0.5, {__name__=~"req_.*"})'),
+      input,
+      ms(AT_SECONDS),
+    ),
+  );
+  assert.deepEqual(samples, [
+    { labels: { job: 'api', route: '/a' }, value: 2 },
+    { labels: { job: 'api', route: '/b' }, value: 0.5 },
+  ]);
+
+  // Quantile edges are NaN, -Inf and +Inf without touching the buckets.
+  const run = (query: string): readonly SampleView[] =>
+    vectorSamples(
+      evaluatePromql(
+        parsePromql(query),
+        [series('req_bucket', { job: 'api', le: '1' }, [[AT_SECONDS, 1]]), series('req_bucket', { job: 'api', le: '+Inf' }, [[AT_SECONDS, 2]])],
+        ms(AT_SECONDS),
+      ),
+    );
+  assert.ok(Number.isNaN(run('histogram_quantile(0 / 0, req_bucket)')[0]!.value));
+  assert.equal(run('histogram_quantile(-0.1, req_bucket)')[0]!.value, -Infinity);
+  assert.equal(run('histogram_quantile(1.1, req_bucket)')[0]!.value, Infinity);
+
+  const boundCases: readonly (readonly [string, number | null])[] = [
+    ['+Inf', Infinity],
+    ['Inf', Infinity],
+    ['+Infinity', Infinity],
+    ['infinity', Infinity],
+    ['-Inf', -Infinity],
+    ['-Infinity', -Infinity],
+    ['0.5', 0.5],
+    ['.25', 0.25],
+    ['3.', 3],
+    ['1e3', 1000],
+    ['+2', 2],
+    ['-0', -0],
+    ['', null],
+    [' 1', null],
+    ['1 ', null],
+    ['NaN', null],
+    ['abc', null],
+    ['0x10', null],
+    ['1e999', null],
+  ];
+  for (const [raw, expected] of boundCases) {
+    assert.equal(parseHistogramBucketBound(raw), expected, JSON.stringify(raw));
+  }
+
+  assert.ok(Number.isNaN(histogramBucketQuantile(NaN, [])));
+  assert.equal(histogramBucketQuantile(-0.5, []), -Infinity);
+  assert.equal(histogramBucketQuantile(1.5, []), Infinity);
+  assert.ok(Number.isNaN(histogramBucketQuantile(0.5, [])));
+  assert.ok(
+    Number.isNaN(
+      histogramBucketQuantile(0.5, [
+        { upperBound: NaN, count: 1 },
+        { upperBound: Infinity, count: 2 },
+      ]),
+    ),
+  );
+  assert.ok(
+    Number.isNaN(
+      histogramBucketQuantile(0.5, [
+        { upperBound: 1, count: Infinity },
+        { upperBound: Infinity, count: 2 },
+      ]),
+    ),
+  );
 });

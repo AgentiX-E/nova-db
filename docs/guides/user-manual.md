@@ -1590,7 +1590,7 @@ experimental Prometheus functions (`mad_over_time`, `sort_by_label`,
 `double_exponential_smoothing`, `limitk`, `limit_ratio`, `info` and others)
 stay unsupported with named errors.
 
-The full Prometheus aggregation set is available (63 functions in total):
+The full Prometheus aggregation set is available (64 functions in total, including `histogram_quantile`):
 `sum`, `avg`, `min`, `max`, `count`, `stddev`, `stdvar`, `topk`, `bottomk`,
 `quantile`, `count_values` and `group`, each with prefix or suffix `by (...)` or
 `without (...)` grouping and at most one grouping clause. `stddev` and `stdvar`
@@ -1606,6 +1606,8 @@ function returns the sample timestamp for a direct selector (parentheses or
 vector, dropping the metric name. Aggregation parameter count, type and grouping
 errors use Prometheus wording such as `no arguments for aggregate expression
 provided` and `expected type scalar in aggregation parameter, got string`.
+Classic histograms are aggregated with `histogram_quantile(q, v)`: pass a quantile between 0 and 1 and an instant vector of classic bucket series carrying an `le` label. Samples are grouped by every label except `__name__` and `le`, and a sample whose `le` value is not a decimal number or one of `+Inf`, `Inf`, `Infinity`, `-Inf` or `-Infinity` is ignored. Inside a group the buckets are sorted, duplicate upper bounds are summed, counts are forced monotonic and a `+Inf` bucket is required. Result labels keep the grouping labels only. Interpolation follows Prometheus: rank `q * observations`, linear between the previous and the containing bucket bound, `q` NaN gives NaN, negative `q` gives `-Inf`, `q` above 1 gives `+Inf`, a rank past the last finite bucket returns the second-highest bound, a non-positive first bound is returned as is, and a group without observations returns NaN; samples without a valid `le` bound never form buckets.
+
 Negative `offset`, an `@` modifier placed before a range selector, a string literal outside a
 string-function argument, and `@` or non-selector expressions in `match[]` selectors are
 rejected with `400 bad_data`.

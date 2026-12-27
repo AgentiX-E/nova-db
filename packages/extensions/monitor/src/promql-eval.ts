@@ -88,6 +88,85 @@ export function dropName(labels: PromqlLabels): PromqlLabels {
   return out;
 }
 
+/** Upper bound and cumulative count of one classic histogram bucket. */
+export interface PromqlHistogramBucket {
+  readonly upperBound: number;
+  readonly count: number;
+}
+
+/**
+ * Parse a classic histogram `le` label into its numeric bound. Infinity bounds
+ * accept the Go spellings (`+Inf`, `Inf`, `Infinity`, `-Inf`, `-Infinity`),
+ * finite bounds must be plain decimal numbers; anything else returns `null` so
+ * the sample is ignored as a bucket.
+ */
+export function parseHistogramBucketBound(raw: string): number | null {
+  const lower = raw.toLowerCase();
+  if (lower === '+inf' || lower === 'inf' || lower === '+infinity' || lower === 'infinity') {
+    return Number.POSITIVE_INFINITY;
+  }
+  if (lower === '-inf' || lower === '-infinity') return Number.NEGATIVE_INFINITY;
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Quantile of one classic histogram from cumulative bucket counts, following
+ * Prometheus' bucket interpolation: sort and coalesce duplicate upper bounds,
+ * force monotonic counts, require a `+Inf` bucket and linearly interpolate
+ * inside the bucket that holds `quantile * observations`. A NaN quantile is
+ * NaN, `quantile < 0` is `-Inf` and `quantile > 1` is `+Inf`; missing, empty,
+ * non-finite or non-monotonic-only inputs without observations return NaN.
+ */
+export function histogramBucketQuantile(
+  quantile: number,
+  buckets: readonly PromqlHistogramBucket[],
+): number {
+  if (Number.isNaN(quantile)) return NaN;
+  if (quantile < 0) return Number.NEGATIVE_INFINITY;
+  if (quantile > 1) return Number.POSITIVE_INFINITY;
+  if (buckets.length === 0) return NaN;
+  for (const bucket of buckets) {
+    if (Number.isNaN(bucket.upperBound) || !Number.isFinite(bucket.count)) return NaN;
+  }
+  const sorted = [...buckets].sort((left, right) => left.upperBound - right.upperBound);
+  const bounds: number[] = [];
+  const counts: number[] = [];
+  for (const bucket of sorted) {
+    const last = bounds.length - 1;
+    if (last >= 0 && bounds[last] === bucket.upperBound) {
+      counts[last] = counts[last]! + bucket.count;
+      continue;
+    }
+    bounds.push(bucket.upperBound);
+    counts.push(bucket.count);
+  }
+  if (bounds[bounds.length - 1] !== Number.POSITIVE_INFINITY) return NaN;
+  if (bounds.length < 2) return NaN;
+  let previous = Number.NEGATIVE_INFINITY;
+  for (let index = 0; index < counts.length; index += 1) {
+    if (counts[index]! < previous) counts[index] = previous;
+    previous = counts[index]!;
+  }
+  const observations = counts[counts.length - 1]!;
+  if (observations <= 0) return NaN;
+  let rank = quantile * observations;
+  let index = 0;
+  while (index < counts.length - 1 && counts[index]! < rank) index += 1;
+  if (index === counts.length - 1) return bounds[bounds.length - 2]!;
+  if (index === 0 && bounds[0]! <= 0) return bounds[0]!;
+  let bucketStart = 0;
+  let bucketCount = counts[0]!;
+  if (index > 0) {
+    bucketStart = bounds[index - 1]!;
+    bucketCount = counts[index]! - counts[index - 1]!;
+    rank -= counts[index - 1]!;
+  }
+  if (bucketCount <= 0) return NaN;
+  return bucketStart + (bounds[index]! - bucketStart) * (rank / bucketCount);
+}
+
 function parseTimestampMs(value: unknown): number | null {
   if (typeof value !== 'string' || !/^\d+$/.test(value)) return null;
   const nanos = BigInt(value);
@@ -1277,6 +1356,41 @@ function evalDateFunction(
   };
 }
 
+function evalHistogramQuantile(
+  args: readonly PromqlExpr[],
+  evaluateArg: (index: number) => PromqlValue,
+): PromqlValue {
+  const quantile = requireScalarValue(evaluateArg(0), 'histogram_quantile');
+  const samples = requireVectorValue(evaluateArg(1), 'histogram_quantile');
+  const groups = new Map<
+    string,
+    { readonly labels: PromqlLabels; readonly buckets: PromqlHistogramBucket[] }
+  >();
+  for (const sample of samples) {
+    const rawBound = sample.labels['le'];
+    if (rawBound === undefined) continue;
+    const upperBound = parseHistogramBucketBound(rawBound);
+    if (upperBound === null) continue;
+    const labels: Record<string, string> = {};
+    for (const key of Object.keys(sample.labels)) {
+      if (key === '__name__' || key === 'le') continue;
+      labels[key] = sample.labels[key]!;
+    }
+    const key = labelsKey(labels);
+    let group = groups.get(key);
+    if (group === undefined) {
+      group = { labels: sortLabels(labels), buckets: [] };
+      groups.set(key, group);
+    }
+    group.buckets.push({ upperBound, count: sample.value });
+  }
+  const out: PromqlInstantSample[] = [];
+  for (const group of groups.values()) {
+    out.push({ labels: group.labels, value: histogramBucketQuantile(quantile, group.buckets) });
+  }
+  return { kind: 'vector', samples: sortInstantSamples(out) };
+}
+
 function evalCall(
   expr: PromqlCallExpr,
   series: readonly PromqlSeries[],
@@ -1362,6 +1476,8 @@ function evalCall(
     case 'month':
     case 'year':
       return evalDateFunction(func, expr.args, evaluateArg, evalTimeMs);
+    case 'histogram_quantile':
+      return evalHistogramQuantile(expr.args, evaluateArg);
     default: {
       if (isRangeFunction(func)) {
         return evalRangeCall(func, expr.args, series, evalTimeMs, bounds);
