@@ -2797,6 +2797,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     return { status: 200, results: { events }, applied: engine.lsn };
   });
 
+  router.add('GET', '/control/extensions/lifecycle/replay', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const replay = lifecycleOrThrow().lastReplay();
+    return { status: 200, results: { replay }, applied: engine.lsn };
+  });
+
   router.add('GET', '/control/extensions/lifecycle/approvals', (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     const approvals = lifecycleOrThrow().approvals();
@@ -3197,41 +3203,53 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         readonly tls?: { readonly host: string; readonly port: number };
       };
     }> {
-      return new Promise((resolve, reject) => {
-        const onError = (error: Error): void => {
-          server.off('listening', onListening);
-          reject(error);
-        };
-        const onListening = (): void => {
-          server.off('error', onError);
-          const address = server.address() as { port: number };
-          const httpInfo = { host: config.listen.host, port: address.port };
-          void (async () => {
-            const extra: {
-              pg?: { readonly host: string; readonly port: number };
-              kafka?: {
-                readonly host: string;
-                readonly port: number;
-                readonly tls?: { readonly host: string; readonly port: number };
-              };
-            } = {};
-            if (pgServer !== null) extra.pg = await pgServer.listen();
-            if (mqsKafka !== null) extra.kafka = await mqsKafka.listen();
-            return { ...httpInfo, ...extra };
-          })().then(
-            (info) => {
-              resolve(info);
-            },
-            (error: unknown) => {
-              server.close();
-              reject(error instanceof Error ? error : new Error('extension listener failed'));
-            },
-          );
-        };
-        server.once('error', onError);
-        server.once('listening', onListening);
-        server.listen(config.listen.port, config.listen.host);
-      });
+      return (async () => {
+        if (extensionLifecycle !== null) await extensionLifecycle.replayInstalled();
+        return await new Promise<{
+          host: string;
+          port: number;
+          pg?: { readonly host: string; readonly port: number };
+          kafka?: {
+            readonly host: string;
+            readonly port: number;
+            readonly tls?: { readonly host: string; readonly port: number };
+          };
+        }>((resolve, reject) => {
+          const onError = (error: Error): void => {
+            server.off('listening', onListening);
+            reject(error);
+          };
+          const onListening = (): void => {
+            server.off('error', onError);
+            const address = server.address() as { port: number };
+            const httpInfo = { host: config.listen.host, port: address.port };
+            void (async () => {
+              const extra: {
+                pg?: { readonly host: string; readonly port: number };
+                kafka?: {
+                  readonly host: string;
+                  readonly port: number;
+                  readonly tls?: { readonly host: string; readonly port: number };
+                };
+              } = {};
+              if (pgServer !== null) extra.pg = await pgServer.listen();
+              if (mqsKafka !== null) extra.kafka = await mqsKafka.listen();
+              return { ...httpInfo, ...extra };
+            })().then(
+              (info) => {
+                resolve(info);
+              },
+              (error: unknown) => {
+                server.close();
+                reject(error instanceof Error ? error : new Error('extension listener failed'));
+              },
+            );
+          };
+          server.once('error', onError);
+          server.once('listening', onListening);
+          server.listen(config.listen.port, config.listen.host);
+        });
+      })();
     },
     close: closeOnce,
   };

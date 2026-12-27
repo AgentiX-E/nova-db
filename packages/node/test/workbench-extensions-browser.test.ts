@@ -1483,7 +1483,7 @@ test('workbench timelines support pan, zoom, lease history bands and server hist
   }
 });
 
-test('workbench marks lifecycle slots restored from the checkpoint after a real restart', async () => {
+test('workbench shows lifecycle slots replayed from the checkpoint after a real restart', async () => {
   const registry = await startRegistry();
   registry.publish('workbench', '1.0.0', { 'index.js': extensionSource('1.0.0') });
   const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-ext-restored-'));
@@ -1541,13 +1541,13 @@ test('workbench marks lifecycle slots restored from the checkpoint after a real 
       const workbenchRow = page.locator('#extensions-slots tbody tr', { hasText: 'workbench' }).first();
       assert.deepEqual(await workbenchRow.locator('td').allTextContents(), [
         'workbench',
-        'active (restored)',
+        'active',
         '1.0.0',
         '1.0.0',
         'no',
       ]);
       const summary = (await page.locator('#extensions-summary').textContent()) ?? '';
-      assert.match(summary, /events 6/);
+      assert.match(summary, /events 12/);
       assert.match(summary, /pending approvals 0 of 0/);
       assert.deepEqual(pageErrors, []);
       assert.deepEqual(await runAxe(page), []);

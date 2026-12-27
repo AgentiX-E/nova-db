@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -12,6 +13,12 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
+import {
+  ExtensionDownloadError,
+  type DownloadedExtension,
+  type ExtensionDownloader,
+  type ExtensionPackageRef,
+} from '@agentix-e/db-node/extension';
 import { extensionObservationHistogram } from '@agentix-e/novadb-extension-workbench';
 import { parseUserConfig } from '../src/config.ts';
 import { ConfigError } from '../src/errors.ts';
@@ -30,6 +37,10 @@ import {
   type ExtensionLifecycleSettings,
 } from '../src/http/extension-lifecycle.ts';
 import { observeExtensionLifecycle } from '../src/http/extension-observation.ts';
+import {
+  ExtensionReplayDownloader,
+  inspectInstalledExtension,
+} from '../src/http/lifecycle-replay.ts';
 import { createNovaServer } from '../src/http/server.ts';
 
 interface Registry {
@@ -488,7 +499,7 @@ test('surface enforces event TTL, option bounds and tolerates unreadable or unwr
   }
 });
 
-test('checkpointed lifecycle state and trail survive a real server restart', async () => {
+test('checkpointed lifecycle state replays offline on a real server restart', async () => {
   const registry = await startRegistry();
   registry.publish('workbench', '1.0.0', { 'index.js': extensionSource('1.0.0') });
   const dir = mkdtempSync(join(tmpdir(), 'novadb-lifecycle-checkpoint-http-'));
@@ -535,6 +546,8 @@ test('checkpointed lifecycle state and trail survive a real server restart', asy
       await first.close();
     }
     assert.equal(existsSync(join(dir, EXTENSION_LIFECYCLE_CHECKPOINT_FILE)), true);
+    // Restart must not need the registry: the package replays from the local root.
+    await registry.close();
 
     const second = await startServer();
     try {
@@ -552,9 +565,14 @@ test('checkpointed lifecycle state and trail survive a real server restart', asy
       const slot = status.results.lifecycle.slots.find((entry) => entry['slotId'] === 'workbench');
       assert.ok(slot !== undefined);
       assert.equal(slot['state'], 'active');
-      assert.equal(slot['restored'], true);
+      assert.equal(slot['restored'], false);
       assert.equal(slot['activeVersion'], '1.0.0');
       assert.deepEqual(slot['installedVersions'], ['1.0.0']);
+      const resources = slot['resources'] as readonly { name: string }[];
+      assert.deepEqual(
+        resources.map((resource) => resource.name).sort(),
+        ['serving-before-1.0.0', 'standby-before-1.0.0'],
+      );
 
       const snapshotResponse = await fetch(
         `${second.base}/control/extensions/lifecycle/workbench/snapshot`,
@@ -563,17 +581,40 @@ test('checkpointed lifecycle state and trail survive a real server restart', asy
       const snapshot = (await snapshotResponse.json()) as {
         results: { snapshot: Record<string, unknown> };
       };
-      assert.equal(snapshot.results.snapshot['restored'], true);
+      assert.equal(snapshot.results.snapshot['restored'], false);
       assert.equal(snapshot.results.snapshot['state'], 'active');
+
+      const replayResponse = await fetch(`${second.base}/control/extensions/lifecycle/replay`);
+      assert.equal(replayResponse.status, 200);
+      const replay = (await replayResponse.json()) as {
+        results: {
+          replay: {
+            replayed: readonly string[];
+            failed: readonly string[];
+            failures: readonly unknown[];
+          };
+        };
+      };
+      assert.deepEqual(replay.results.replay.replayed, ['workbench']);
+      assert.deepEqual(replay.results.replay.failed, []);
+      assert.deepEqual(replay.results.replay.failures, []);
 
       const eventsResponse = await fetch(`${second.base}/control/extensions/lifecycle/events`);
       assert.equal(eventsResponse.status, 200);
       const events = (await eventsResponse.json()) as {
         results: { events: readonly { type: string; slotId: string }[] };
       };
+      const expectedTrail = [
+        'install_started',
+        'installed',
+        'load_started',
+        'loaded',
+        'start_started',
+        'started',
+      ];
       assert.deepEqual(
         events.results.events.map((event) => event.type),
-        ['install_started', 'installed', 'load_started', 'loaded', 'start_started', 'started'],
+        [...expectedTrail, ...expectedTrail],
       );
 
       const unknown = await fetch(`${second.base}/control/extensions/lifecycle/ai/snapshot`);
@@ -581,25 +622,25 @@ test('checkpointed lifecycle state and trail survive a real server restart', asy
       const problem = (await unknown.json()) as Record<string, unknown>;
       assert.equal(problem['code'], 'E_NOT_FOUND');
 
-      const reinstall = await fetch(`${second.base}/control/extensions/lifecycle/workbench/install`, {
+      const stopped = await fetch(`${second.base}/control/extensions/lifecycle/workbench/stop`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ version: '1.0.0' }),
       });
-      assert.equal(reinstall.status, 200, await reinstall.text());
+      assert.equal(stopped.status, 200, await stopped.text());
       const after = (await (await fetch(`${second.base}/control/extensions/lifecycle`)).json()) as {
         results: { lifecycle: { slots: readonly Record<string, unknown>[] } };
       };
       const live = after.results.lifecycle.slots.find((entry) => entry['slotId'] === 'workbench');
       assert.equal(live?.['restored'], false);
-      assert.equal(live?.['state'], 'installed');
+      assert.equal(live?.['state'], 'loaded');
       const trail = (await (
         await fetch(`${second.base}/control/extensions/lifecycle/events`)
       ).json()) as { results: { events: readonly { type: string }[] } };
-      assert.equal(trail.results.events.length, 8);
+      assert.equal(trail.results.events.length, 14);
       assert.deepEqual(
         trail.results.events.slice(-2).map((event) => event.type),
-        ['install_started', 'installed'],
+        ['stop_started', 'stopped'],
       );
     } finally {
       await second.close();
@@ -650,6 +691,537 @@ test('Workbench observation and histogram surface restored lifecycle state and e
     restored.close();
   } finally {
     await registry.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function writeInstalledPackage(
+  root: string,
+  slotId: string,
+  version: string,
+  options: {
+    readonly name?: string;
+    readonly manifest?: string;
+    readonly source?: string;
+    readonly files?: Readonly<Record<string, string>>;
+  } = {},
+): string {
+  const directory = join(root, slotId, version);
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(
+    join(directory, 'package.json'),
+    options.manifest ??
+      JSON.stringify({
+        name: options.name ?? `@test/${slotId}`,
+        version,
+        type: 'module',
+        module: 'index.js',
+      }),
+  );
+  if (options.source !== undefined) writeFileSync(join(directory, 'index.js'), options.source);
+  for (const [name, text] of Object.entries(options.files ?? {})) {
+    writeFileSync(join(directory, name), text);
+  }
+  return directory;
+}
+
+test('local replay downloader validates installed packages and never touches the network', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-lifecycle-replay-downloader-'));
+  const root = join(dir, 'extensions');
+  try {
+    const workbench = writeInstalledPackage(root, 'workbench', '1.0.0', {
+      name: '@test/workbench',
+      source: 'export const ok = true;\n',
+      files: { 'alt.js': 'export const alt = true;\n' },
+    });
+    const info = await inspectInstalledExtension(root, {
+      slotId: 'workbench',
+      version: '1.0.0',
+    });
+    assert.deepEqual(info, {
+      slotId: 'workbench',
+      version: '1.0.0',
+      packageName: '@test/workbench',
+      directory: workbench,
+      entry: join(workbench, 'index.js'),
+    });
+    assert.equal(
+      (await inspectInstalledExtension(root, {
+        slotId: 'workbench',
+        version: '1.0.0',
+        packageName: '@test/workbench',
+        entry: 'alt.js',
+      })).entry,
+      join(workbench, 'alt.js'),
+    );
+    writeInstalledPackage(root, 'workbench', '1.0.1', {
+      manifest: JSON.stringify({ name: '@test/workbench', version: '1.0.1', module: '', main: 'main.js' }),
+      files: { 'main.js': 'export const main = true;\n' },
+    });
+    assert.equal(
+      (await inspectInstalledExtension(root, { slotId: 'workbench', version: '1.0.1' })).entry,
+      join(root, 'workbench', '1.0.1', 'main.js'),
+    );
+
+    const unsafe: readonly [string, string][] = [
+      ['', '1.0.0'],
+      ['.', '1.0.0'],
+      ['..', '1.0.0'],
+      ['a/b', '1.0.0'],
+      ['a\\b', '1.0.0'],
+      ['a\0b', '1.0.0'],
+      ['workbench', ''],
+      ['workbench', '.'],
+      ['workbench', '..'],
+      ['workbench', '1/0'],
+      ['workbench', '1\\0'],
+      ['workbench', '1\0'],
+    ];
+    for (const [slotId, version] of unsafe) {
+      await assert.rejects(
+        inspectInstalledExtension(root, { slotId, version }),
+        (error: unknown) =>
+          error instanceof ExtensionDownloadError && error.code === 'E_EXTENSION_PATH_UNSAFE',
+        `${slotId}@${version}`,
+      );
+    }
+
+    await assert.rejects(
+      inspectInstalledExtension(root, { slotId: 'ai', version: '1.0.0' }),
+      (error: unknown) =>
+        error instanceof ExtensionDownloadError && error.code === 'E_EXTENSION_PACKAGE_NOT_FOUND',
+    );
+    mkdirSync(join(root, 'ai'), { recursive: true });
+    writeFileSync(join(root, 'ai', '1.0.0'), 'not a directory');
+    await assert.rejects(
+      inspectInstalledExtension(root, { slotId: 'ai', version: '1.0.0' }),
+      (error: unknown) =>
+        error instanceof ExtensionDownloadError && error.code === 'E_EXTENSION_PACKAGE_NOT_FOUND',
+    );
+
+    const manifestFailure = async (
+      version: string,
+      manifestText: string | undefined,
+      code: string,
+    ): Promise<void> => {
+      const directory = join(root, 'monitor', version);
+      mkdirSync(directory, { recursive: true });
+      if (manifestText !== undefined) writeFileSync(join(directory, 'package.json'), manifestText);
+      await assert.rejects(
+        inspectInstalledExtension(root, { slotId: 'monitor', version }),
+        (error: unknown) => error instanceof ExtensionDownloadError && error.code === code,
+        version,
+      );
+    };
+    await manifestFailure('1.0.0', undefined, 'E_EXTENSION_MANIFEST_INVALID');
+    await manifestFailure('1.0.1', '{"name":', 'E_EXTENSION_MANIFEST_INVALID');
+    await manifestFailure('1.0.2', '[]', 'E_EXTENSION_MANIFEST_INVALID');
+    await manifestFailure('1.0.3', '{"version":"1.0.3"}', 'E_EXTENSION_MANIFEST_INVALID');
+    await manifestFailure(
+      '1.0.4',
+      JSON.stringify({ name: 'other', version: '1.0.4' }),
+      'E_EXTENSION_ENTRY_MISSING',
+    );
+    await assert.rejects(
+      inspectInstalledExtension(root, {
+        slotId: 'monitor',
+        version: '1.0.4',
+        packageName: 'expected',
+      }),
+      (error: unknown) =>
+        error instanceof ExtensionDownloadError && error.code === 'E_EXTENSION_PACKAGE_MISMATCH',
+    );
+    await manifestFailure(
+      '1.0.5',
+      JSON.stringify({ name: 'monitor', version: '1.0.4', module: 'index.js' }),
+      'E_EXTENSION_PACKAGE_MISMATCH',
+    );
+    await manifestFailure(
+      '1.0.6',
+      JSON.stringify({ name: 'monitor', version: '1.0.6', module: 'index.js' }),
+      'E_EXTENSION_ENTRY_MISSING',
+    );
+    await manifestFailure(
+      '1.0.7',
+      JSON.stringify({ name: 'monitor', version: '1.0.7', module: '../escape.js' }),
+      'E_EXTENSION_ENTRY_OUTSIDE',
+    );
+    mkdirSync(join(root, 'monitor', '1.0.8', 'index.js'), { recursive: true });
+    writeFileSync(
+      join(root, 'monitor', '1.0.8', 'package.json'),
+      JSON.stringify({ name: 'monitor', version: '1.0.8', module: 'index.js' }),
+    );
+    await assert.rejects(
+      inspectInstalledExtension(root, { slotId: 'monitor', version: '1.0.8' }),
+      (error: unknown) =>
+        error instanceof ExtensionDownloadError && error.code === 'E_EXTENSION_ENTRY_MISSING',
+    );
+
+    let downloads = 0;
+    let removed = '';
+    const remote: DownloadedExtension = {
+      slotId: 'workbench',
+      version: '9.0.0',
+      packageName: 'remote',
+      directory: '/remote/workbench/9.0.0',
+      entry: '/remote/workbench/9.0.0/index.js',
+    };
+    const base: ExtensionDownloader = {
+      async download(): Promise<DownloadedExtension> {
+        downloads += 1;
+        return remote;
+      },
+      async remove(directory: string): Promise<void> {
+        removed = directory;
+      },
+    };
+    const downloader = new ExtensionReplayDownloader(base);
+    assert.equal(downloader.replaying, false);
+    assert.equal(
+      await downloader.download(
+        { slotId: 'workbench', version: '9.0.0' },
+        { rootDirectory: root },
+      ),
+      remote,
+    );
+    assert.equal(downloads, 1);
+    const local = await downloader.replay(async () => {
+      assert.equal(downloader.replaying, true);
+      const resolved = await downloader.download(
+        { slotId: 'workbench', version: '1.0.0' },
+        { rootDirectory: root },
+      );
+      await assert.rejects(
+        downloader.replay(async () => undefined),
+        (error: unknown) =>
+          error instanceof ExtensionDownloadError && error.code === 'E_EXTENSION_PACKAGE_MISMATCH',
+      );
+      return resolved;
+    });
+    assert.equal(downloader.replaying, false);
+    assert.equal(downloads, 1);
+    assert.equal(local.version, '1.0.0');
+    await assert.rejects(
+      downloader.replay(async () => {
+        throw new Error('inner failure');
+      }),
+      /inner failure/u,
+    );
+    assert.equal(downloader.replaying, false);
+    await downloader.remove('/tmp/example');
+    assert.equal(removed, '/tmp/example');
+
+    const bare = new ExtensionReplayDownloader({
+      async download(ref: ExtensionPackageRef): Promise<DownloadedExtension> {
+        return {
+          slotId: ref.slotId,
+          version: ref.version,
+          packageName: ref.packageName ?? ref.slotId,
+          directory: '',
+          entry: '',
+        };
+      },
+    });
+    const disposable = join(root, 'disposable');
+    mkdirSync(disposable);
+    await bare.remove(disposable);
+    assert.equal(existsSync(disposable), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('surface replays checkpointed installed versions offline into live state', async () => {
+  const registry = await startRegistry();
+  registry.publish('workbench', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  registry.publish('workbench', '2.0.0', { 'index.js': extensionSource('2.0.0') });
+  registry.publish('ai', '1.1.0', { 'index.js': extensionSource('1.1.0') });
+  registry.publish('monitor', '1.2.0', { 'index.js': extensionSource('1.2.0') });
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-lifecycle-replay-surface-'));
+  const root = join(dir, EXTENSION_LIFECYCLE_ROOT_DIRECTORY);
+  const file = join(dir, EXTENSION_LIFECYCLE_CHECKPOINT_FILE);
+  const settings: ExtensionLifecycleSettings = {
+    nodeId: 'node-a',
+    registries: [{ url: registry.url }],
+  };
+  try {
+    const first = new ExtensionLifecycleSurface(settings, root, { lifecycleFile: file });
+    completed(await first.install('workbench', { version: '1.0.0' }));
+    completed(await first.start('workbench', { version: '1.0.0' }));
+    completed(await first.install('workbench', { version: '2.0.0' }));
+    completed(await first.stop('workbench', { version: '1.0.0' }));
+    completed(await first.start('workbench', { version: '2.0.0' }));
+    completed(await first.load('workbench', { version: '1.0.0' }));
+    completed(await first.install('ai', { version: '1.1.0' }));
+    completed(await first.load('ai', { version: '1.1.0' }));
+    completed(await first.install('monitor', { version: '1.2.0' }));
+    const checkpointBefore = checkpointOf(file);
+    assert.equal(checkpointBefore.slots['workbench']?.state, 'active');
+    assert.equal(checkpointBefore.slots['workbench']?.activeVersion, '2.0.0');
+    assert.equal(checkpointBefore.slots['workbench']?.standbyVersion, '1.0.0');
+    assert.equal(checkpointBefore.slots['ai']?.state, 'loaded');
+    assert.equal(checkpointBefore.slots['monitor']?.state, 'installed');
+    first.close();
+    await registry.close();
+
+    const second = new ExtensionLifecycleSurface(settings, root, { lifecycleFile: file });
+    assert.equal(second.lastReplay(), null);
+    const report = await second.replayInstalled();
+    assert.deepEqual(report, {
+      replayed: ['workbench', 'ai', 'monitor'],
+      failed: [],
+      failures: [],
+    });
+    assert.equal(second.lastReplay(), report);
+    assert.equal(await second.replayInstalled(), report);
+
+    const workbench = second.snapshot('workbench');
+    assert.ok(workbench !== null);
+    assert.equal(workbench.restored, false);
+    assert.equal(workbench.state, 'active');
+    assert.equal(workbench.version, '2.0.0');
+    assert.equal(workbench.activeVersion, '2.0.0');
+    assert.equal(workbench.standbyVersion, '1.0.0');
+    assert.deepEqual(workbench.installedVersions, ['1.0.0', '2.0.0']);
+    assert.deepEqual(
+      workbench.resources.map((resource) => resource.name).sort(),
+      ['serving-before-2.0.0', 'standby-before-1.0.0', 'standby-before-2.0.0'],
+    );
+    const ai = second.snapshot('ai');
+    assert.ok(ai !== null);
+    assert.equal(ai.restored, false);
+    assert.equal(ai.state, 'loaded');
+    assert.equal(ai.version, '1.1.0');
+    assert.equal(ai.standbyVersion, '1.1.0');
+    assert.deepEqual(
+      ai.resources.map((resource) => resource.name),
+      ['standby-before-1.1.0'],
+    );
+    const monitor = second.snapshot('monitor');
+    assert.ok(monitor !== null);
+    assert.equal(monitor.restored, false);
+    assert.equal(monitor.state, 'installed');
+    assert.equal(monitor.version, '1.2.0');
+    assert.deepEqual(monitor.resources, []);
+
+    const eventsAfterReplay = second.events(MAX_EXTENSION_LIFECYCLE_CHECKPOINT_EVENTS);
+    const replayedEvents = eventsAfterReplay.slice(checkpointBefore.events.length);
+    assert.deepEqual(
+      replayedEvents.map((event) => `${event.slotId}:${event.type}`),
+      [
+        'workbench:install_started',
+        'workbench:installed',
+        'workbench:install_started',
+        'workbench:installed',
+        'workbench:load_started',
+        'workbench:loaded',
+        'workbench:start_started',
+        'workbench:started',
+        'workbench:load_started',
+        'workbench:loaded',
+        'ai:install_started',
+        'ai:installed',
+        'ai:load_started',
+        'ai:loaded',
+        'monitor:install_started',
+        'monitor:installed',
+      ],
+    );
+    second.close();
+    const persisted = checkpointOf(file);
+    assert.equal(persisted.slots['workbench']?.state, 'active');
+    assert.equal(persisted.slots['workbench']?.activeVersion, '2.0.0');
+    assert.equal(persisted.slots['workbench']?.standbyVersion, '1.0.0');
+    assert.equal(persisted.slots['ai']?.state, 'loaded');
+    assert.equal(persisted.slots['monitor']?.state, 'installed');
+  } finally {
+    await registry.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('surface replay isolates failed slots and keeps their restored snapshots', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-lifecycle-replay-failures-'));
+  const root = join(dir, EXTENSION_LIFECYCLE_ROOT_DIRECTORY);
+  const file = join(dir, EXTENSION_LIFECYCLE_CHECKPOINT_FILE);
+  const settings: ExtensionLifecycleSettings = {
+    nodeId: 'node-a',
+    registries: [{ url: 'http://127.0.0.1:1' }],
+  };
+  const slot = (
+    slotId: string,
+    state: ExtensionLifecycleSlotCheckpoint['state'],
+    installedVersions: readonly string[],
+    extra: Partial<ExtensionLifecycleSlotCheckpoint> = {},
+  ): ExtensionLifecycleSlotCheckpoint => ({
+    slotId,
+    state,
+    installedVersions,
+    updatedAt: 10,
+    ...extra,
+  });
+  try {
+    writeInstalledPackage(root, 'ai', '1.0.0', { source: extensionSource('1.0.0') });
+    writeInstalledPackage(root, 'monitor', '1.2.0', { source: extensionSource('1.2.0') });
+    writeInstalledPackage(root, 'aws', '1.3.0', {
+      source:
+        "export function activate() { return { slot: 'aws' }; }\nexport function load() { throw new Error('load boom'); }\n",
+    });
+    writeInstalledPackage(root, 'gcp', '1.4.0', {
+      source: "export async function activate() { throw new Error('start boom'); }\n",
+    });
+    writeInstalledPackage(root, 'mqs', '1.5.0', { source: extensionSource('1.5.0') });
+    writeInstalledPackage(root, 'virtualization', '1.6.0', {
+      source: extensionSource('1.6.0'),
+    });
+    writeInstalledPackage(root, 'virtualization', '1.7.0', {
+      source:
+        "export function activate() { return { slot: 'virtualization' }; }\nexport function beforeLoad() { throw new Error('standby boom'); }\n",
+    });
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: EXTENSION_LIFECYCLE_CHECKPOINT_SCHEMA,
+        savedAt: 11,
+        slots: {
+          // The package directory was removed before the restart.
+          workbench: slot('workbench', 'active', ['1.0.0'], {
+            version: '1.0.0',
+            activeVersion: '1.0.0',
+          }),
+          ai: slot('ai', 'active', ['1.0.0']),
+          monitor: slot('monitor', 'loaded', ['1.2.0']),
+          aws: slot('aws', 'loaded', ['1.3.0'], {
+            version: '1.3.0',
+            standbyVersion: '1.3.0',
+          }),
+          gcp: slot('gcp', 'active', ['1.4.0'], {
+            version: '1.4.0',
+            activeVersion: '1.4.0',
+          }),
+          mqs: slot('mqs', 'installed', ['1.5.0'], { version: '1.5.0' }),
+          virtualization: slot('virtualization', 'active', ['1.6.0', '1.7.0'], {
+            version: '1.6.0',
+            activeVersion: '1.6.0',
+            standbyVersion: '1.7.0',
+          }),
+        },
+        events: [],
+      }),
+    );
+
+    const surface = new ExtensionLifecycleSurface(settings, root, { lifecycleFile: file });
+    const report = await surface.replayInstalled();
+    assert.deepEqual(report.replayed, ['mqs']);
+    assert.deepEqual(report.failed, [
+      'workbench',
+      'ai',
+      'monitor',
+      'aws',
+      'gcp',
+      'virtualization',
+    ]);
+    const bySlot = (slotId: string) => {
+      const failure = report.failures.find((entry) => entry.slotId === slotId);
+      assert.ok(failure !== undefined, slotId);
+      return failure;
+    };
+    assert.equal(bySlot('workbench').action, 'install');
+    assert.match(bySlot('workbench').message, /missing/u);
+    assert.equal(bySlot('ai').action, 'start');
+    assert.match(bySlot('ai').message, /records no active version/u);
+    assert.equal(bySlot('monitor').action, 'load');
+    assert.match(bySlot('monitor').message, /records no standby version/u);
+    assert.equal(bySlot('aws').action, 'load');
+    assert.match(bySlot('aws').message, /load boom/u);
+    assert.equal(bySlot('gcp').action, 'start');
+    assert.match(bySlot('gcp').message, /start boom/u);
+    assert.equal(bySlot('virtualization').action, 'load');
+    assert.match(bySlot('virtualization').message, /standby boom/u);
+    assert.equal(report.failures.length, 6);
+    assert.equal(surface.lastReplay(), report);
+    assert.equal(surface.snapshot('workbench')?.restored, true);
+    assert.equal(surface.snapshot('ai')?.restored, false);
+    assert.equal(surface.snapshot('ai')?.state, 'installed');
+    assert.equal(surface.snapshot('monitor')?.restored, false);
+    assert.equal(surface.snapshot('monitor')?.state, 'installed');
+    assert.equal(surface.snapshot('mqs')?.restored, false);
+    assert.equal(surface.snapshot('mqs')?.state, 'installed');
+    surface.close();
+    const persisted = checkpointOf(file);
+    assert.equal(persisted.slots['workbench']?.state, 'active');
+    assert.equal(persisted.slots['ai']?.state, 'installed');
+    assert.equal(persisted.slots['monitor']?.state, 'installed');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('surface replay reports an install step blocked by a concurrent lifecycle action', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-lifecycle-replay-busy-'));
+  const root = join(dir, EXTENSION_LIFECYCLE_ROOT_DIRECTORY);
+  const file = join(dir, EXTENSION_LIFECYCLE_CHECKPOINT_FILE);
+  try {
+    writeInstalledPackage(root, 'workbench', '1.0.0', { source: extensionSource('1.0.0') });
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: EXTENSION_LIFECYCLE_CHECKPOINT_SCHEMA,
+        savedAt: 11,
+        slots: {
+          workbench: {
+            slotId: 'workbench',
+            state: 'active',
+            version: '1.0.0',
+            activeVersion: '1.0.0',
+            installedVersions: ['1.0.0'],
+            updatedAt: 10,
+          },
+        },
+        events: [],
+      }),
+    );
+    let releaseDownload!: () => void;
+    const downloadGate = new Promise<void>((resolve) => {
+      releaseDownload = resolve;
+    });
+    let markDownloadStarted!: () => void;
+    const downloadStarted = new Promise<void>((resolve) => {
+      markDownloadStarted = resolve;
+    });
+    const settings: ExtensionLifecycleSettings = {
+      nodeId: 'node-a',
+      downloader: {
+        async download(ref): Promise<DownloadedExtension> {
+          markDownloadStarted();
+          await downloadGate;
+          return {
+            slotId: ref.slotId,
+            version: ref.version,
+            packageName: 'manual',
+            directory: '/manual/workbench/1.0.0',
+            entry: '/manual/workbench/1.0.0/index.js',
+          };
+        },
+      },
+    };
+    const surface = new ExtensionLifecycleSurface(settings, root, { lifecycleFile: file });
+    const pendingInstall = surface.install('workbench', { version: '1.0.0' });
+    await downloadStarted;
+    const report = await surface.replayInstalled();
+    assert.deepEqual(report.replayed, []);
+    assert.deepEqual(report.failed, ['workbench']);
+    assert.equal(report.failures.length, 1);
+    assert.equal(report.failures[0]?.slotId, 'workbench');
+    assert.equal(report.failures[0]?.version, '1.0.0');
+    assert.equal(report.failures[0]?.action, 'install');
+    assert.match(report.failures[0]?.message ?? '', /already in progress/u);
+    releaseDownload();
+    const completedInstall = await pendingInstall;
+    assert.equal(completedInstall.status, 'completed');
+    assert.equal(surface.snapshot('workbench')?.state, 'installed');
+    surface.close();
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

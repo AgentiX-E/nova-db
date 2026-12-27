@@ -6626,6 +6626,53 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6cl corrections (offline lifecycle replay of checkpointed extension installs)
+
+- **Local inspection and adapter.** The new `packages/node/src/http/lifecycle-replay.ts` exports
+  `inspectInstalledExtension(rootDirectory, ref)` and `ExtensionReplayDownloader`.
+  `inspectInstalledExtension` requires safe slot and version segments, an existing directory,
+  a readable JSON-object `package.json` with a non-empty string `name` and the requested
+  `version` (and the explicit package name when supplied), and an entry selected from
+  `ref.entry`, `module` or `main` that stays inside the package and is a file; failures raise
+  `ExtensionDownloadError` with `E_EXTENSION_PATH_UNSAFE`, `E_EXTENSION_PACKAGE_NOT_FOUND`,
+  `E_EXTENSION_MANIFEST_INVALID`, `E_EXTENSION_PACKAGE_MISMATCH`,
+  `E_EXTENSION_ENTRY_MISSING` or `E_EXTENSION_ENTRY_OUTSIDE`. `ExtensionReplayDownloader`
+  resolves locally only during its non-nested `replay(action)` window, delegates to the
+  configured downloader otherwise, and forwards `remove()` or falls back to `rm`.
+- **Surface replay.** `extension-lifecycle.ts` adds `EXTENSION_LIFECYCLE_REPLAY_ACTIONS`,
+  `ExtensionLifecycleReplayAction`, `ExtensionLifecycleReplayFailure` and
+  `ExtensionLifecycleReplayReport`, plus `replayInstalled()` and `lastReplay()` on
+  `ExtensionLifecycleSurface`. Replay walks checkpointed slots in `EXTENSION_SLOT_IDS` order,
+  validates every installed version locally first, registers validated versions, starts the
+  active version (then loads a distinct standby version when recorded), loads a loaded slot's
+  standby version, appends lifecycle events and persists the merged checkpoint while keeping
+  failed slots on their previous checkpoint entry. A missing, malformed, busy or hook-failing
+  step lands in `failures` and `failed` without blocking other slots.
+- **Server wiring.** `server.ts` adds `GET /control/extensions/lifecycle/replay` returning the
+  report or `null`, and `listen()` awaits `replayInstalled()` before binding the listener;
+  `index.ts` exports the new constants and types.
+- **Tests and evidence.** `packages/node/test/extension-lifecycle-checkpoint.test.ts` grows to 9
+  tests: the direct validation and adapter matrix (no base downloader call during replay,
+  nested-replay refusal, remove delegation and fallback), a full active+standby/loaded/installed
+  surface replay with the registry closed, a failure-isolation replay covering missing and
+  malformed packages plus start/load hook failures, and a replay blocked by a concurrent
+  install; the browser restart test in `workbench-extensions-browser.test.ts` now asserts the
+  replayed live slot and 12 replayed events. `npm run verify` exits 0 with 1441 tests (1440
+  pass, one `psql` skip, zero fail), 163/163 files at or above 95 percent in every dimension
+  (132 at 100 percent; `lifecycle-replay.ts` 100/100/100/100, `extension-lifecycle.ts`
+  99.68/99.68/100/99.02, `server.ts` 99.6/99.6/100/98.58, Workbench `gateway.ts`,
+  `observability.ts` and `replay-store.ts` 100/100/100/100), lint clean across 385 modules and
+  layout gate 11 packages with zero deviations. `npm run verify:sparql` readback is unchanged
+  (positiveSyntax 68/68, negativeSyntax 41/41, queryEvaluation 327/332 with four RIF
+  unsupported, updateSyntaxPositive 42/42, updateSyntaxNegative 21/21, updateEvaluation 94/94;
+  entailment rdfs 36/36, d 1/1, owl-direct 18/18, owl-rdf-based 8/8).
+- **Honest remaining.** Persistent histograms and cross-node aggregation, external approval
+  platform SLA policy sync, conditional quorum escalation, distributed ledger consensus and the
+  SuperAdmin control plane, rolling-upgrade execution recovery and log TTL, a cross-process push
+  bus, structured manifest diff, D-O3 experiment package coverage gates, real-endpoint ablation
+  and protocol E2E matrix CI gates, the upstream 3.3.0 Raft assembler, RIF entailment and the G8
+  leaderboard, and final release/npm publication remain open.
+
 ## D-N6ck corrections (durable Workbench replay windows)
 
 - **Implementation.** `packages/extensions/workbench/src/observability.ts` adds `exportState()` and

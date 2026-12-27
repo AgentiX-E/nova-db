@@ -82,6 +82,7 @@ import {
   type ExtensionApprovalAlarmOutboxStats,
 } from './extension-alarm-outbox.ts';
 import { ExtensionApprovalAlarmStream } from './extension-alarm-stream.ts';
+import { ExtensionReplayDownloader, inspectInstalledExtension } from './lifecycle-replay.ts';
 import { ExtensionRolloutLedger } from './extension-rollout-ledger.ts';
 import {
   ExtensionLifecycleCheckpointStore,
@@ -692,6 +693,34 @@ export function translateExtensionLifecycleError(error: unknown): unknown {
   return error;
 }
 
+/** Lifecycle actions a checkpoint replay may perform for one slot. */
+export const EXTENSION_LIFECYCLE_REPLAY_ACTIONS = Object.freeze([
+  'install',
+  'load',
+  'start',
+] as const);
+
+/** One replay step attempted while rehydrating a checkpointed slot. */
+export type ExtensionLifecycleReplayAction =
+  (typeof EXTENSION_LIFECYCLE_REPLAY_ACTIONS)[number];
+
+/** Why one replayed version could not be restored into the live manager. */
+export interface ExtensionLifecycleReplayFailure {
+  readonly slotId: string;
+  readonly version: string;
+  readonly action: ExtensionLifecycleReplayAction;
+  readonly message: string;
+}
+
+/** Result of replaying checkpointed slots into the live lifecycle manager. */
+export interface ExtensionLifecycleReplayReport {
+  /** Slot ids whose installed versions and state were replayed completely. */
+  readonly replayed: readonly string[];
+  /** Slot ids that stayed on their restored snapshot because a step failed. */
+  readonly failed: readonly string[];
+  readonly failures: readonly ExtensionLifecycleReplayFailure[];
+}
+
 /**
  * Host wiring for the lifecycle surface; `approvalFile` and `rolloutFile`
  * make approvals and rollout confirmations durable across restarts, while
@@ -775,10 +804,14 @@ export class ExtensionLifecycleSurface {
   readonly #approvalAlarmOutbox: ExtensionApprovalAlarmOutbox | null;
   readonly #approvalAlarmStream: ExtensionApprovalAlarmStream;
   readonly #checkpoint: ExtensionLifecycleCheckpointStore | null;
+  readonly #rootDirectory: string;
+  readonly #replayDownloader: ExtensionReplayDownloader;
   readonly #eventTtlMs: number | null;
   #checkpointSlots = new Map<string, ExtensionLifecycleSlotCheckpoint>();
   #checkpointEvents: ExtensionLifecycleEventCheckpoint[] = [];
   #flushedEvents = 0;
+  #replayPromise: Promise<ExtensionLifecycleReplayReport> | null = null;
+  #replayReport: ExtensionLifecycleReplayReport | null = null;
 
   constructor(
     settings: ExtensionLifecycleSettings,
@@ -863,6 +896,8 @@ export class ExtensionLifecycleSurface {
         ...(parsed.fetch === undefined ? {} : { fetch: parsed.fetch }),
         ...(parsed.maxTarballBytes === undefined ? {} : { maxTarballBytes: parsed.maxTarballBytes }),
       });
+    this.#replayDownloader = new ExtensionReplayDownloader(downloader);
+    this.#rootDirectory = parsed.rootDirectory;
     this.#nodeId = parsed.nodeId;
     this.#approvals = parsed.approvals ?? null;
     const coordinator =
@@ -874,7 +909,7 @@ export class ExtensionLifecycleSurface {
       nodeId: this.#nodeId,
       context: createExtensionContext({ host: EXTENSION_HOST_IDENTITY }),
       rootDirectory: parsed.rootDirectory,
-      downloader,
+      downloader: this.#replayDownloader,
       ...(coordinator === undefined ? {} : { coordinator }),
     });
     const restored = this.#checkpoint?.read() ?? null;
@@ -924,7 +959,7 @@ export class ExtensionLifecycleSurface {
     return this.#pruneEvents([...this.#checkpointEvents, ...fresh], now);
   }
 
-  #persist(): void {
+  #persist(preserve?: ReadonlySet<string>): void {
     const store = this.#checkpoint;
     if (store === null) return;
     const now = Date.now();
@@ -936,6 +971,7 @@ export class ExtensionLifecycleSurface {
     const slots: Record<string, ExtensionLifecycleSlotCheckpoint> = {};
     for (const [slotId, entry] of this.#checkpointSlots) slots[slotId] = entry;
     for (const snapshot of this.#manager.list()) {
+      if (preserve?.has(snapshot.slotId) === true) continue;
       slots[snapshot.slotId] = toSlotCheckpoint(snapshot, now);
     }
     if (!store.write({ savedAt: now, slots, events: merged })) return;
@@ -1535,6 +1571,129 @@ export class ExtensionLifecycleSurface {
         settings.reminder?.levels?.[nextLevel - 1],
       ),
     );
+  }
+
+  /**
+   * Replay every slot restored from the checkpoint into the live manager using
+   * the packages already unpacked under the lifecycle root, without touching
+   * any registry.
+   *
+   * Installed versions are validated first; a slot with a missing or malformed
+   * package is left on its restored snapshot and reported under `failed`, while
+   * the other slots continue. Slots whose packages validate are registered,
+   * then started or loaded to the checkpointed state, and their lifecycle hook
+   * events join the trail. The first call runs the replay; later calls return
+   * the same frozen report.
+   */
+  replayInstalled(): Promise<ExtensionLifecycleReplayReport> {
+    this.#replayPromise ??= this.#runReplay();
+    return this.#replayPromise;
+  }
+
+  /** The replay report once {@link replayInstalled} has run, otherwise `null`. */
+  lastReplay(): ExtensionLifecycleReplayReport | null {
+    return this.#replayReport;
+  }
+
+  async #runReplay(): Promise<ExtensionLifecycleReplayReport> {
+    const replayed: string[] = [];
+    const failed: string[] = [];
+    const failures: ExtensionLifecycleReplayFailure[] = [];
+    const entries: ExtensionLifecycleSlotCheckpoint[] = [];
+    for (const slotId of EXTENSION_SLOT_IDS) {
+      const entry = this.#checkpointSlots.get(slotId);
+      if (entry !== undefined && entry.installedVersions.length > 0) entries.push(entry);
+    }
+    if (entries.length > 0) {
+      await this.#replayDownloader.replay(async () => {
+        for (const entry of entries) {
+          if (await this.#replaySlot(entry, failures)) {
+            replayed.push(entry.slotId);
+            this.#checkpointSlots.delete(entry.slotId);
+          } else {
+            failed.push(entry.slotId);
+          }
+        }
+      });
+      this.#persist(new Set(failed));
+    }
+    const report: ExtensionLifecycleReplayReport = Object.freeze({
+      replayed: Object.freeze(replayed),
+      failed: Object.freeze(failed),
+      failures: Object.freeze(
+        failures.map((failure) => Object.freeze({ ...failure })),
+      ),
+    });
+    this.#replayReport = report;
+    return report;
+  }
+
+  async #replaySlot(
+    entry: ExtensionLifecycleSlotCheckpoint,
+    failures: ExtensionLifecycleReplayFailure[],
+  ): Promise<boolean> {
+    const slotId = entry.slotId;
+    for (const version of entry.installedVersions) {
+      try {
+        await inspectInstalledExtension(this.#rootDirectory, { slotId, version });
+      } catch (error) {
+        failures.push({ slotId, version, action: 'install', message: String(error) });
+        return false;
+      }
+    }
+    for (const version of entry.installedVersions) {
+      try {
+        await this.#manager.install(slotId, { version });
+      } catch (error) {
+        failures.push({ slotId, version, action: 'install', message: String(error) });
+        return false;
+      }
+    }
+    if (entry.state === 'active') {
+      const target = entry.activeVersion ?? entry.version;
+      if (target === undefined) {
+        failures.push({
+          slotId,
+          version: entry.version ?? '',
+          action: 'start',
+          message: 'checkpointed active slot records no active version',
+        });
+        return false;
+      }
+      try {
+        await this.#manager.start(slotId, target);
+      } catch (error) {
+        failures.push({ slotId, version: target, action: 'start', message: String(error) });
+        return false;
+      }
+      const standby = entry.standbyVersion;
+      if (standby !== undefined && standby !== target) {
+        try {
+          await this.#manager.load(slotId, standby);
+        } catch (error) {
+          failures.push({ slotId, version: standby, action: 'load', message: String(error) });
+          return false;
+        }
+      }
+    } else if (entry.state === 'loaded') {
+      const target = entry.standbyVersion ?? entry.version;
+      if (target === undefined) {
+        failures.push({
+          slotId,
+          version: entry.version ?? '',
+          action: 'load',
+          message: 'checkpointed loaded slot records no standby version',
+        });
+        return false;
+      }
+      try {
+        await this.#manager.load(slotId, target);
+      } catch (error) {
+        failures.push({ slotId, version: target, action: 'load', message: String(error) });
+        return false;
+      }
+    }
+    return true;
   }
 
   /**
