@@ -1930,6 +1930,34 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Approval alarm acknowledgements and snooze windows (D-N6cc) let operators confirm a
+delivered SLA alarm or suppress an undelivered one without weakening the persisted
+retry budget. Each approval record gains optional `nearDueAlarmAck`/`expiredAlarmAck`
+(`{deadlineAt, acknowledgedAt, acknowledgedBy?}`) and
+`nearDueAlarmSnooze`/`expiredAlarmSnooze` (`{deadlineAt, snoozedUntil, snoozedBy?}`).
+`ExtensionApprovalLedger.acknowledgeAlarm` accepts one acknowledgement per delivered
+window after validating kind, state, exact deadline and delivered marker;
+`snoozeAlarm` bounds `snoozeMs` in `[1, 604800000]`, stores `now + snoozeMs`, replaces
+an earlier snooze for the same window and refuses an already delivered window. Both
+validate their actor at 128 characters, reject a deadline before
+`max(requestedAt, escalatedAt ?? 0)` and answer `E_NOT_FOUND` for unknown ids.
+`ExtensionApprovalAlarmNotifier.alarmDueNow` skips a window while
+`now < snoozedUntil`, ignores snoozes from earlier windows and keeps its retry budget
+untouched by an active snooze. Decisions, escalations, deliveries and pending-to-expired
+projections clear stale acknowledgements, snoozes and retries together. The lifecycle
+surface exposes `acknowledgeApprovalAlarm` and `snoozeApprovalAlarm`; the control API
+adds `POST /control/extensions/lifecycle/approvals/{approvalId}/alarms/ack` and
+`.../alarms/snooze`, validating closed bodies with `parseExtensionApprovalAlarmAckBody`
+and `parseExtensionApprovalAlarmSnoozeBody` and falling back to the request principal
+for the actor. `EXTENSION_APPROVAL_STORE_SCHEMA` is 9
+(`LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V8` is 8; schemas 1 through 8 still load and
+rewrite as 9 on the next mutation); ack and snooze fields are accepted only in schema 9
+and malformed entries reject the record as corrupt. Observations and Workbench
+`WorkbenchExtensionApprovalObservation` project `nearDueAlarmAcknowledgedAt`,
+`nearDueAlarmSnoozedUntil`, `expiredAlarmAcknowledgedAt` and
+`expiredAlarmSnoozedUntil`; a pending label appends ` [alarm snoozed]` and
+` [alarm ack]` after the retry suffix.
+
 Approval SLA alarm retries and ledger schema 8 (D-N6cb) make alarm delivery
 failure-tolerant without turning the ledger into a message broker. A failed
 delivery records `nearDueAlarmRetry` or `expiredAlarmRetry`

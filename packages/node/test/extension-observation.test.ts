@@ -428,6 +428,10 @@ test('observeExtensionLifecycle projects lifecycle state, closed slots, events a
       nearDueAlarmRetryAt: null,
       expiredAlarmAttempts: 0,
       expiredAlarmRetryAt: null,
+      nearDueAlarmAcknowledgedAt: null,
+      nearDueAlarmSnoozedUntil: null,
+      expiredAlarmAcknowledgedAt: null,
+      expiredAlarmSnoozedUntil: null,
     },
     {
       id: 'approval-approved',
@@ -459,6 +463,10 @@ test('observeExtensionLifecycle projects lifecycle state, closed slots, events a
       nearDueAlarmRetryAt: null,
       expiredAlarmAttempts: 0,
       expiredAlarmRetryAt: null,
+      nearDueAlarmAcknowledgedAt: null,
+      nearDueAlarmSnoozedUntil: null,
+      expiredAlarmAcknowledgedAt: null,
+      expiredAlarmSnoozedUntil: null,
     },
     {
       id: 'approval-failed',
@@ -490,6 +498,10 @@ test('observeExtensionLifecycle projects lifecycle state, closed slots, events a
       nearDueAlarmRetryAt: null,
       expiredAlarmAttempts: 0,
       expiredAlarmRetryAt: null,
+      nearDueAlarmAcknowledgedAt: null,
+      nearDueAlarmSnoozedUntil: null,
+      expiredAlarmAcknowledgedAt: null,
+      expiredAlarmSnoozedUntil: null,
     },
   ]);
   assert.deepEqual(observation.approvalMetrics, {

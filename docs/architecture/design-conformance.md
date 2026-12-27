@@ -6626,6 +6626,70 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6cc corrections (approval alarm acknowledgements and snooze windows)
+
+- **Implementation.** `packages/node/src/http/extension-approvals.ts` raises
+  `EXTENSION_APPROVAL_STORE_SCHEMA` to 9 (`LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V8` is
+  8; schemas 1 through 8 still load and rewrite as 9 on the next mutation; alarm retry
+  fields remain valid from schema 8 while acknowledgements and snoozes are accepted only
+  in schema 9 and reject the whole record as corrupt earlier). `STORED_APPROVAL_KEYS`
+  gains `nearDueAlarmAck`, `expiredAlarmAck`, `nearDueAlarmSnooze` and
+  `expiredAlarmSnooze`. New exported types: `ExtensionApprovalAlarmAck`
+  (`{deadlineAt, acknowledgedAt, acknowledgedBy?}`), `ExtensionApprovalAlarmSnooze`
+  (`{deadlineAt, snoozedUntil, snoozedBy?}`), `ExtensionApprovalAlarmAckBody` and
+  `ExtensionApprovalAlarmSnoozeBody`; constants `MIN_EXTENSION_APPROVAL_ALARM_SNOOZE_MS`
+  1 and `MAX_EXTENSION_APPROVAL_ALARM_SNOOZE_MS` 604800000. Parsing validates closed keys,
+  integer timestamps at or after `requestedAt`, optional actor text at 128 characters,
+  pending vs expired state, exact expiry windows and delivered markers: an
+  acknowledgement requires the delivered alarm marker for its window, a snooze requires
+  that the window is not yet delivered, and an expired form requires
+  `deadlineAt === expiredAt`. `ExtensionApprovalLedger.acknowledgeAlarm(approvalId, kind,
+  deadlineAt, acknowledgedBy?)` validates arguments, the deadline floor, projection
+  state, exact deadline and delivered marker, refuses a repeat acknowledgement with
+  `E_EXTENSION_APPROVAL_STATE` and stamps the ledger clock. `snoozeAlarm(approvalId,
+  kind, deadlineAt, snoozeMs, snoozedBy?)` bounds `snoozeMs` to
+  `[1, MAX_EXTENSION_APPROVAL_ALARM_SNOOZE_MS]`, stores `now + snoozeMs`, replaces an
+  earlier snooze for the same window and refuses delivered windows. `withoutAlarmState`
+  clears retries, acknowledgements and snoozes on `decide` (rejected and approved),
+  `markEscalated`, `markAlarmed`, `markAlarmFailed` and the pending-to-expired
+  projection. `ExtensionApprovalAlarmNotifier.alarmDueNow` skips a window while
+  `now < snoozedUntil` and ignores snoozes keyed to another window.
+  `ExtensionLifecycleSurface` adds `acknowledgeApprovalAlarm` and `snoozeApprovalAlarm`;
+  `parseExtensionApprovalAlarmAckBody` and `parseExtensionApprovalAlarmSnoozeBody`
+  validate closed request bodies; `server.ts` registers
+  `POST /control/extensions/lifecycle/approvals/{approvalId}/alarms/ack` and
+  `.../alarms/snooze` with the request principal as actor fallback;
+  `extension-observation.ts` and workbench `observability.ts` project
+  `nearDueAlarmAcknowledgedAt`, `nearDueAlarmSnoozedUntil`,
+  `expiredAlarmAcknowledgedAt` and `expiredAlarmSnoozedUntil`; `ui/app.mjs` appends
+  ` [alarm snoozed]` and ` [alarm ack]` after the retry suffix; `index.ts` exports the
+  new constants, parsers and types.
+- **Semantics and boundaries.** Acknowledgements and snoozes are keyed by the deadline
+  window like retries, so an escalation or decision clears stale state and a new window
+  never inherits an acknowledgement or snooze from its predecessor. A snooze only delays
+  delivery: the retry budget continues to belong to failed attempts, a snooze that
+  elapses lets the next pass deliver, and a successful delivery clears the snooze. A
+  delivered window refuses further snoozes and accepts one acknowledgement; acknowledgement
+  timestamps, snooze boundaries and actors are persisted for audit. Suppression remains
+  per window and per record with no global quiet-hours window, no persistent outbound
+  queue worker, no push/SSE alarm channel and no cross-node aggregation; the distributed
+  ledger consensus, SuperAdmin control plane, remaining D-O3 experiment packages,
+  Workbench/AI ablations and the npm release remain open.
+- **Tests and evidence.** `packages/node/test/extension-approval-alarm-acks.test.ts`
+  adds 9 tests: body and bound validation; ledger acknowledgement state (argument, floor,
+  unknown id, wrong state/window, delivered-marker requirement, repeat refusal, payload
+  persistence across reloads and both kinds); ledger snooze state (bounds, floor, state
+  and window errors, delivered-window refusal, replacement, clearing on failure and
+  delivery, both kinds); notifier suppression until `snoozedUntil`, clearing on delivery
+  and expired windows; stale snoozes from an earlier window ignored; schema-8 migration to
+  9, four valid schema-9 shapes and 40 malformed ack/snooze corrupt cases; transitions and
+  expiry projections clearing stale state; real lifecycle surface, real HTTP control
+  routes with validation and conflict statuses, observation projections and the
+  browser snoozed-to-alarmed-to-acked label flow with zero axe violations. Updated
+  schema assertions in eight approval test files and observation fixtures in
+  `extension-observation.test.ts` and `extension-observability.test.ts`. `npm run verify`
+  exits 0 with 1388 tests (1387 pass, one `psql` skip, zero fail), 159/159 files at or above 95% in every dimension (129 at 100%; `extension-approvals.ts` 100/100/100/99.57, `extension-lifecycle.ts` 99.62/99.62/100/98.9, `extension-observation.ts`, workbench `observability.ts` and `gateway.ts` all 100/100/100/100, `server.ts` 99.58/99.58/100/98.56), lint clean across 376 modules and layout gate 11 packages with zero deviations; `npm run verify:sparql` exits 0 with positiveSyntax 68/68, negativeSyntax 41/41, queryEvaluation 327/332 (4 RIF unsupported), updateSyntaxPositive 42/42, updateSyntaxNegative 21/21, updateEvaluation 94/94 and entailment rdfs 36/36, d 1/1, owl-direct 18/18, owl-rdf-based 8/8.
+
 ## D-N6cb corrections (approval SLA alarm retries and ledger schema 8)
 
 - **Gap.** After D-N6ca a failed alarm delivery left the record unmarked, so a failing

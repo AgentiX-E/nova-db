@@ -240,6 +240,23 @@ function projectApproval(
     record.expiredAlarmRetry !== undefined && record.expiredAlarmRetry.deadlineAt === deadlineAt
       ? record.expiredAlarmRetry
       : null;
+  const nearDueAck =
+    record.nearDueAlarmAck !== undefined && record.nearDueAlarmAck.deadlineAt === deadlineAt
+      ? record.nearDueAlarmAck
+      : null;
+  const expiredAck =
+    record.expiredAlarmAck !== undefined && record.expiredAlarmAck.deadlineAt === deadlineAt
+      ? record.expiredAlarmAck
+      : null;
+  const nearDueSnooze =
+    record.nearDueAlarmSnooze !== undefined && record.nearDueAlarmSnooze.deadlineAt === deadlineAt
+      ? record.nearDueAlarmSnooze
+      : null;
+  const expiredSnooze =
+    record.expiredAlarmSnooze !== undefined &&
+    record.expiredAlarmSnooze.deadlineAt === deadlineAt
+      ? record.expiredAlarmSnooze
+      : null;
   return {
     id: record.id,
     slotId: record.slotId,
@@ -274,6 +291,10 @@ function projectApproval(
     nearDueAlarmRetryAt: nearDueRetry?.retryAt ?? null,
     expiredAlarmAttempts: expiredRetry?.attempts ?? 0,
     expiredAlarmRetryAt: expiredRetry?.retryAt ?? null,
+    nearDueAlarmAcknowledgedAt: nearDueAck?.acknowledgedAt ?? null,
+    nearDueAlarmSnoozedUntil: nearDueSnooze?.snoozedUntil ?? null,
+    expiredAlarmAcknowledgedAt: expiredAck?.acknowledgedAt ?? null,
+    expiredAlarmSnoozedUntil: expiredSnooze?.snoozedUntil ?? null,
   };
 }
 

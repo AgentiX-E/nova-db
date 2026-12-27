@@ -215,7 +215,7 @@ test('approval ledger alarm retry state persists across schema 7, migrates and r
       schema: number;
       records: readonly Record<string, unknown>[];
     };
-    assert.equal(stored.schema, 8);
+    assert.equal(stored.schema, 9);
     assert.equal(stored.schema, EXTENSION_APPROVAL_STORE_SCHEMA);
     assert.deepEqual(stored.records[0]?.['nearDueAlarmRetry'], {
       deadlineAt: 20_000,

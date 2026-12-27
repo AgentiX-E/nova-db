@@ -382,6 +382,61 @@ test('workbench extension panel renders observed slots and pending approvals acc
       (await page.locator('#extensions-approvals li .approval-label').textContent()) ?? '',
       / \[alarm retry 1\] /,
     );
+    const approvalDetail = await call(
+      ts.base,
+      'GET',
+      `/control/extensions/lifecycle/approvals/${approvalId}`,
+    );
+    const approvalDetailText = await approvalDetail.text();
+    assert.equal(approvalDetail.status, 200, approvalDetailText);
+    const deadlineAt = (
+      JSON.parse(approvalDetailText) as {
+        results: { approval: { deadlineAt: number } };
+      }
+    ).results.approval.deadlineAt;
+    const snoozed = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/lifecycle/approvals/${approvalId}/alarms/snooze`,
+      { kind: 'near-due', deadlineAt, snoozeMs: 600, snoozedBy: 'ops' },
+    );
+    const snoozedText = await snoozed.text();
+    assert.equal(snoozed.status, 200, snoozedText);
+    const snoozedUntil = (
+      JSON.parse(snoozedText) as {
+        results: { approval: { nearDueAlarmSnooze: { snoozedUntil: number } } };
+      }
+    ).results.approval.nearDueAlarmSnooze.snoozedUntil;
+    const blocked = await call(
+      ts.base,
+      'POST',
+      '/control/extensions/lifecycle/approvals/alarms',
+    );
+    const blockedText = await blocked.text();
+    assert.equal(blocked.status, 200, blockedText);
+    assert.equal(
+      ((JSON.parse(blockedText) as { results: { delivered: number } }).results).delivered,
+      0,
+    );
+    await page.click('#extensions-refresh');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null } | null;
+        };
+      };
+      return (
+        scope.document
+          .querySelector('#extensions-approvals li .approval-label')
+          ?.textContent?.includes('[alarm snoozed]') ?? false
+      );
+    });
+    assert.match(
+      (await page.locator('#extensions-approvals li .approval-label').textContent()) ?? '',
+      / \[alarm retry 1\] \[alarm snoozed\] /,
+    );
+    const waitMs = snoozedUntil - Date.now() + 30;
+    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
     const alarmed = await call(
       ts.base,
       'POST',
@@ -401,11 +456,39 @@ test('workbench extension panel renders observed slots and pending approvals acc
         };
       };
       return (
-        scope.document
+        (scope.document
           .querySelector('#extensions-approvals li .approval-label')
-          ?.textContent?.includes('[alarmed]') ?? false
+          ?.textContent?.includes('[alarmed]') ?? false) &&
+        !(scope.document
+          .querySelector('#extensions-approvals li .approval-label')
+          ?.textContent?.includes('[alarm snoozed]') ?? true)
       );
     });
+    const acked = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/lifecycle/approvals/${approvalId}/alarms/ack`,
+      { kind: 'near-due', deadlineAt, acknowledgedBy: 'ops' },
+    );
+    const ackedText = await acked.text();
+    assert.equal(acked.status, 200, ackedText);
+    await page.click('#extensions-refresh');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null } | null;
+        };
+      };
+      return (
+        scope.document
+          .querySelector('#extensions-approvals li .approval-label')
+          ?.textContent?.includes('[alarm ack]') ?? false
+      );
+    });
+    assert.match(
+      (await page.locator('#extensions-approvals li .approval-label').textContent()) ?? '',
+      / \[alarmed\] \[alarm ack\] \(/,
+    );
 
     assert.equal(
       await page.locator('#extensions-status').textContent(),

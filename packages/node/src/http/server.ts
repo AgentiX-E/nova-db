@@ -120,7 +120,11 @@ import {
   sparqlProtocolOperation,
 } from './sparql-protocol.ts';
 import { createSparqlGraphLoader } from './sparql-loader.ts';
-import { DEFAULT_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS } from './extension-approvals.ts';
+import {
+  DEFAULT_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS,
+  parseExtensionApprovalAlarmAckBody,
+  parseExtensionApprovalAlarmSnoozeBody,
+} from './extension-approvals.ts';
 import {
   EXTENSION_APPROVAL_FILE,
   EXTENSION_LIFECYCLE_CHECKPOINT_FILE,
@@ -2828,6 +2832,39 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     async (params, ctx) => {
       checkQueryKeys(ctx.url, NO_QUERY_KEYS);
       const approval = await lifecycleOrThrow().escalateApproval(params.approvalId!);
+      return { status: 200, results: { approval }, applied: engine.lsn };
+    },
+  );
+
+  router.add(
+    'POST',
+    '/control/extensions/lifecycle/approvals/:approvalId/alarms/ack',
+    (params, ctx) => {
+      checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+      const input = parseExtensionApprovalAlarmAckBody(ctx.body);
+      const approval = lifecycleOrThrow().acknowledgeApprovalAlarm(
+        params.approvalId!,
+        input.kind,
+        input.deadlineAt,
+        input.acknowledgedBy ?? ctx.principal,
+      );
+      return { status: 200, results: { approval }, applied: engine.lsn };
+    },
+  );
+
+  router.add(
+    'POST',
+    '/control/extensions/lifecycle/approvals/:approvalId/alarms/snooze',
+    (params, ctx) => {
+      checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+      const input = parseExtensionApprovalAlarmSnoozeBody(ctx.body);
+      const approval = lifecycleOrThrow().snoozeApprovalAlarm(
+        params.approvalId!,
+        input.kind,
+        input.deadlineAt,
+        input.snoozeMs,
+        input.snoozedBy ?? ctx.principal,
+      );
       return { status: 200, results: { approval }, applied: engine.lsn };
     },
   );

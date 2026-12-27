@@ -59,6 +59,7 @@ import {
   parseExtensionApprovalSettings,
   parseExtensionGateDecision,
   resolveExtensionApprovalPolicy,
+  type ExtensionApprovalAlarmKind,
   type ExtensionApprovalDecisionBody,
   type ExtensionApprovalMetrics,
   type ExtensionApprovalPolicy,
@@ -97,8 +98,12 @@ export {
   type ExtensionLifecycleSlotCheckpoint,
 } from './lifecycle-checkpoint.ts';
 export type {
+  ExtensionApprovalAlarmAck,
+  ExtensionApprovalAlarmAckBody,
   ExtensionApprovalAlarmKind,
   ExtensionApprovalAlarmNotifierOptions,
+  ExtensionApprovalAlarmSnooze,
+  ExtensionApprovalAlarmSnoozeBody,
   ExtensionApprovalAlarmSettings,
   ExtensionApprovalDecisionBody,
   ExtensionApprovalMetrics,
@@ -1216,6 +1221,38 @@ export class ExtensionLifecycleSurface {
    */
   async deliverApprovalAlarms(): Promise<number> {
     return this.#approvalAlarm === null ? 0 : this.#approvalAlarm.alarmDueNow();
+  }
+
+  /**
+   * Acknowledge a delivered approval SLA alarm window and answer the updated
+   * record. The ledger validates the kind, window, delivered marker and
+   * duplicate acknowledgement.
+   */
+  acknowledgeApprovalAlarm(
+    approvalId: string,
+    kind: ExtensionApprovalAlarmKind,
+    deadlineAt: number,
+    acknowledgedBy?: string,
+  ): ExtensionApprovalView {
+    return this.#approvalView(
+      this.#approvalLedger.acknowledgeAlarm(approvalId, kind, deadlineAt, acknowledgedBy),
+    );
+  }
+
+  /**
+   * Snooze an undelivered approval SLA alarm window for a bounded duration and
+   * answer the updated record; a later snooze for the same window replaces it.
+   */
+  snoozeApprovalAlarm(
+    approvalId: string,
+    kind: ExtensionApprovalAlarmKind,
+    deadlineAt: number,
+    snoozeMs: number,
+    snoozedBy?: string,
+  ): ExtensionApprovalView {
+    return this.#approvalView(
+      this.#approvalLedger.snoozeAlarm(approvalId, kind, deadlineAt, snoozeMs, snoozedBy),
+    );
   }
 
   /**

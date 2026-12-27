@@ -133,6 +133,14 @@ export interface WorkbenchExtensionApprovalObservation {
   readonly expiredAlarmAttempts: number;
   /** Epoch ms when the next expired alarm retry may run, or `null` when not retrying. */
   readonly expiredAlarmRetryAt: number | null;
+  /** Epoch ms when the delivered near-due alarm was acknowledged for the active deadline window, or `null`. */
+  readonly nearDueAlarmAcknowledgedAt: number | null;
+  /** Epoch ms until which the near-due alarm is snoozed for the active deadline window, or `null`. */
+  readonly nearDueAlarmSnoozedUntil: number | null;
+  /** Epoch ms when the delivered expired alarm was acknowledged for the active expiry window, or `null`. */
+  readonly expiredAlarmAcknowledgedAt: number | null;
+  /** Epoch ms until which the expired alarm is snoozed for the active expiry window, or `null`. */
+  readonly expiredAlarmSnoozedUntil: number | null;
 }
 
 /** Aggregate approval counts and deadline positions observed at one instant. */
