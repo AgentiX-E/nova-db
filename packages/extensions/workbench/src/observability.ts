@@ -624,14 +624,16 @@ export interface WorkbenchExtensionReleaseGateEscalationObservation {
   readonly beforeMs: number;
 }
 
-/** Weekly UTC or one-off dated change-freeze window of the release approval policy. */
+/** Weekly (UTC or zoned) or one-off dated change-freeze window of the release approval policy. */
 export interface WorkbenchExtensionReleaseGateFreezeWindowObservation {
-  /** UTC week days `0` (Sunday) through `6` (Saturday), or `null` for a dated window. */
+  /** Week days `0` (Sunday) through `6` (Saturday) in the window's zone, or `null` for a dated window. */
   readonly days: readonly number[] | null;
-  /** Inclusive UTC minute of day the window starts, or `null` for a dated window. */
+  /** Inclusive minute of day the window starts in the window's zone, or `null` for a dated window. */
   readonly startMinute: number | null;
-  /** Exclusive UTC minute of day the window ends, or `null` for a dated window. */
+  /** Exclusive minute of day the window ends in the window's zone, or `null` for a dated window. */
   readonly endMinute: number | null;
+  /** IANA time zone the weekly window is evaluated in, or `null` for UTC or a dated window. */
+  readonly timezone: string | null;
   /** Inclusive epoch ms when a dated window starts, or `null` for a weekly window. */
   readonly startAt: number | null;
   /** Exclusive epoch ms when a dated window ends, or `null` for a weekly window. */

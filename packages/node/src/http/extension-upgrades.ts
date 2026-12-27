@@ -1782,6 +1782,7 @@ export class ExtensionUpgradeSurface {
                       days: [...window.days],
                       startMinute: window.startMinute,
                       endMinute: window.endMinute,
+                      ...(window.timezone === undefined ? {} : { timezone: window.timezone }),
                       ...(window.slots === undefined ? {} : { slots: [...window.slots] }),
                     },
               ),
@@ -1806,6 +1807,9 @@ export class ExtensionUpgradeSurface {
                               days: [...window.days],
                               startMinute: window.startMinute,
                               endMinute: window.endMinute,
+                              ...(window.timezone === undefined
+                                ? {}
+                                : { timezone: window.timezone }),
                               ...(window.slots === undefined ? {} : { slots: [...window.slots] }),
                             },
                       ),

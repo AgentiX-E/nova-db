@@ -1629,7 +1629,7 @@ function formatDeadline(deadlineAt) {
 
 const FREEZE_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
-function formatUtcMinute(minute) {
+function formatFreezeMinute(minute) {
   const hours = Math.floor(minute / 60);
   const minutes = minute % 60;
   return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
@@ -1641,7 +1641,8 @@ function formatFreezeWindow(window) {
     return `one-off ${new Date(window.startAt).toISOString()}..${new Date(window.endAt).toISOString()} UTC${scope}`;
   }
   const days = (window.days ?? []).map((day) => FREEZE_WEEKDAYS[day] ?? `#${day}`).join(',');
-  return `${days} ${formatUtcMinute(window.startMinute)}-${formatUtcMinute(window.endMinute)} UTC${scope}`;
+  const zone = window.timezone ?? 'UTC';
+  return `${days} ${formatFreezeMinute(window.startMinute)}-${formatFreezeMinute(window.endMinute)} ${zone}${scope}`;
 }
 
 function formatDurationMs(ms) {

@@ -13,10 +13,11 @@
  * An optional `ttlMs` bounds how long a pending record stays signable; once
  * its captured `expiresAt` passes the record becomes `expired`, refuses
  * sign-offs and is reopened as a fresh pending record on the next refresh.
- * Optional weekly UTC `freezeWindows` hold back manifest-driven application:
- * inside a freeze window an approvable change keeps collecting sign-offs, but
- * a change that would apply (un-gated or already approved) is refused as
- * `frozen` until the window ends.
+ * Optional weekly `freezeWindows` (evaluated in UTC unless the window names an
+ * IANA `timezone`) and one-off dated windows hold back manifest-driven
+ * application: inside a freeze window an approvable change keeps collecting
+ * sign-offs, but a change that would apply (un-gated or already approved) is
+ * refused as `frozen` until the window ends.
  * Optional `escalations` notify the host in ordered levels as a pending
  * record approaches its deadline: once the clock enters a level's lead time
  * before `expiresAt`, the highest reached level is delivered once and recorded
@@ -55,8 +56,11 @@ export const MAX_EXTENSION_RELEASE_GATE_QUORUM = 10;
 /** Largest number of conditional quorum rules one approval policy may declare. */
 export const MAX_EXTENSION_RELEASE_GATE_RULES = 16;
 
-/** Largest number of weekly freeze windows one approval policy may declare. */
+/** Largest number of freeze windows one approval policy or rule may declare. */
 export const MAX_EXTENSION_RELEASE_GATE_FREEZE_WINDOWS = 16;
+
+/** Longest IANA time zone identifier a weekly freeze window may name. */
+const MAX_FREEZE_TIMEZONE_LENGTH = 64;
 
 /** Largest number of ordered escalation steps one approval policy may declare. */
 export const MAX_EXTENSION_RELEASE_GATE_ESCALATIONS = 8;
@@ -142,6 +146,7 @@ const FREEZE_WINDOW_KEYS = new Set([
   'endMinute',
   'startAt',
   'endAt',
+  'timezone',
   'slots',
 ]);
 const ESCALATION_STEP_KEYS = new Set(['beforeMs']);
@@ -166,17 +171,21 @@ export interface ExtensionReleaseGateEscalationStep {
 }
 
 /**
- * Weekly UTC change-freeze window. A change is frozen from `startMinute` up to
- * but not including `endMinute` on each listed week day, evaluated in UTC.
- * Optional `slots` narrows the window to the listed slots.
+ * Weekly change-freeze window. A change is frozen from `startMinute` up to but
+ * not including `endMinute` on each listed week day, evaluated in UTC unless
+ * the window names an IANA `timezone`, in which case week days, minutes and
+ * the end instant follow that zone's local wall clock (including its daylight
+ * saving transitions). Optional `slots` narrows the window to the listed slots.
  */
 export interface ExtensionReleaseGateWeeklyFreezeWindow {
-  /** UTC week days `0` (Sunday) through `6` (Saturday) the window covers. */
+  /** Week days `0` (Sunday) through `6` (Saturday) in the window's zone. */
   readonly days: readonly number[];
-  /** Inclusive UTC minute of day the window starts, `0` through `1439`. */
+  /** Inclusive minute of day the window starts in the window's zone, `0` through `1439`. */
   readonly startMinute: number;
-  /** Exclusive UTC minute of day the window ends, `1` through `1440`. */
+  /** Exclusive minute of day the window ends in the window's zone, `1` through `1440`. */
   readonly endMinute: number;
+  /** IANA time zone identifier the weekly window is evaluated in; omitted means UTC. */
+  readonly timezone?: string;
   /** Slot ids the window covers; omitted covers every slot. */
   readonly slots?: readonly string[];
 }
@@ -194,7 +203,7 @@ export interface ExtensionReleaseGateDatedFreezeWindow {
   readonly slots?: readonly string[];
 }
 
-/** Weekly UTC or one-off dated change-freeze window. */
+/** Weekly (UTC or zoned) or one-off dated change-freeze window. */
 export type ExtensionReleaseGateFreezeWindow =
   | ExtensionReleaseGateWeeklyFreezeWindow
   | ExtensionReleaseGateDatedFreezeWindow;
@@ -539,6 +548,12 @@ function parseGateFreezeWindow(value: unknown, path: string): ExtensionReleaseGa
     slots = parseGateSlots(value['slots'], `${path}.slots`, false);
   }
   if (hasDated) {
+    if (value['timezone'] !== undefined) {
+      throw new ConfigError(
+        `${path}.timezone`,
+        'is only supported on weekly freeze windows',
+      );
+    }
     const startAt = value['startAt'];
     const endAt = value['endAt'];
     if (!isSafeNonNegativeInteger(startAt)) {
@@ -552,11 +567,28 @@ function parseGateFreezeWindow(value: unknown, path: string): ExtensionReleaseGa
     }
     return Object.freeze({ startAt, endAt, ...(slots === undefined ? {} : { slots }) });
   }
+  let timezone: string | undefined;
+  if (value['timezone'] !== undefined) {
+    const rawZone = value['timezone'];
+    if (
+      typeof rawZone !== 'string' ||
+      rawZone.length === 0 ||
+      rawZone.length > MAX_FREEZE_TIMEZONE_LENGTH ||
+      rawZone !== rawZone.trim() ||
+      !isSupportedFreezeTimezone(rawZone)
+    ) {
+      throw new ConfigError(
+        `${path}.timezone`,
+        'must be a supported IANA time zone identifier of at most 64 characters',
+      );
+    }
+    timezone = rawZone;
+  }
   const daysRaw = value['days'];
   if (!Array.isArray(daysRaw) || daysRaw.length === 0) {
     throw new ConfigError(
       `${path}.days`,
-      'must be a non-empty array of UTC week days 0 (Sunday) through 6 (Saturday)',
+      'must be a non-empty array of week days 0 (Sunday) through 6 (Saturday)',
     );
   }
   const days: number[] = [];
@@ -595,6 +627,7 @@ function parseGateFreezeWindow(value: unknown, path: string): ExtensionReleaseGa
     days: Object.freeze(days),
     startMinute: startRaw,
     endMinute: endRaw,
+    ...(timezone === undefined ? {} : { timezone }),
     ...(slots === undefined ? {} : { slots }),
   });
 }
@@ -653,10 +686,95 @@ function parseGateEscalations(
   return Object.freeze(steps);
 }
 
+/** Cached `Intl.DateTimeFormat` per validated IANA time zone. */
+const freezeZoneFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function freezeZoneFormatter(timezone: string): Intl.DateTimeFormat {
+  let formatter = freezeZoneFormatters.get(timezone);
+  if (formatter === undefined) {
+    formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    freezeZoneFormatters.set(timezone, formatter);
+  }
+  return formatter;
+}
+
+function isSupportedFreezeTimezone(timezone: string): boolean {
+  try {
+    freezeZoneFormatter(timezone);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Local wall clock of one epoch instant inside a time zone. */
+interface ZonedFreezeClock {
+  readonly year: number;
+  readonly month: number;
+  readonly day: number;
+  readonly weekday: number;
+  readonly minuteOfDay: number;
+  /** Offset in ms such that `local wall clock as UTC - offset = epoch instant`. */
+  readonly offsetMs: number;
+}
+
+function zonedFreezeClockAt(timezone: string, epochMs: number): ZonedFreezeClock {
+  const parts = freezeZoneFormatter(timezone).formatToParts(new Date(epochMs));
+  let year = 0;
+  let month = 0;
+  let day = 0;
+  let hour = 0;
+  let minute = 0;
+  let second = 0;
+  for (const part of parts) {
+    if (part.type === 'year') year = Number(part.value);
+    else if (part.type === 'month') month = Number(part.value);
+    else if (part.type === 'day') day = Number(part.value);
+    else if (part.type === 'hour') hour = Number(part.value);
+    else if (part.type === 'minute') minute = Number(part.value);
+    else if (part.type === 'second') second = Number(part.value);
+  }
+  const wholeSeconds = Math.floor(epochMs / 1000) * 1000;
+  const offsetMs = Date.UTC(year, month - 1, day, hour, minute, second) - wholeSeconds;
+  const weekday = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+  return { year, month, day, weekday, minuteOfDay: hour * 60 + minute, offsetMs };
+}
+
+/** Local wall-clock date plus minute of day resolved to its epoch instant. */
+function zoneOffsetMsAt(timezone: string, epochMs: number): number {
+  return zonedFreezeClockAt(timezone, epochMs).offsetMs;
+}
+
 /**
- * Epoch ms at which the weekly freeze window covering `now` ends, or `null`
- * when no window covers that instant. Windows are evaluated in UTC against the
- * week day and minute of day; overlapping windows report the latest end.
+ * Epoch ms of a local wall-clock minute of day. Resolving the offset twice
+ * settles the end across a daylight saving transition: the first pass reads
+ * the offset at the wall time and the second re-reads it at the candidate.
+ */
+function zonedFreezeWindowEnd(
+  timezone: string,
+  clock: ZonedFreezeClock,
+  endMinute: number,
+): number {
+  const wall = Date.UTC(clock.year, clock.month - 1, clock.day) + endMinute * MS_PER_MINUTE;
+  const candidate = wall - zoneOffsetMsAt(timezone, wall);
+  return wall - zoneOffsetMsAt(timezone, candidate);
+}
+
+/**
+ * Epoch ms at which the freeze window covering `now` ends, or `null` when no
+ * window covers that instant. Weekly windows are evaluated against the week
+ * day and minute of day of the instant, in UTC or in the window's IANA time
+ * zone; dated windows compare epoch ms directly. Overlapping windows report the
+ * latest end.
  */
 export function extensionReleaseGateFrozenUntil(
   windows: readonly ExtensionReleaseGateFreezeWindow[],
@@ -681,10 +799,17 @@ export function extensionReleaseGateFrozenUntil(
     if ('startAt' in window) {
       if (now < window.startAt || now >= window.endAt) continue;
       end = window.endAt;
-    } else {
+    } else if (window.timezone === undefined) {
       if (!window.days.includes(day)) continue;
       if (minuteOfDay < window.startMinute || minuteOfDay >= window.endMinute) continue;
       end = dayStart + window.endMinute * MS_PER_MINUTE;
+    } else {
+      const clock = zonedFreezeClockAt(window.timezone, now);
+      if (!window.days.includes(clock.weekday)) continue;
+      if (clock.minuteOfDay < window.startMinute || clock.minuteOfDay >= window.endMinute) {
+        continue;
+      }
+      end = zonedFreezeWindowEnd(window.timezone, clock, window.endMinute);
     }
     if (until === null || end > until) until = end;
   }

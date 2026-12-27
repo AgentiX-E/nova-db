@@ -6626,6 +6626,41 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6cz corrections (release approval freeze windows in named time zones)
+
+- **Zone field and validation.** `ExtensionReleaseGateWeeklyFreezeWindow` accepts an optional `timezone` field
+  (`'timezone'` joined `FREEZE_WINDOW_KEYS`). The parser refuses a non-string, empty value, a value longer than 64
+  characters, a value with surrounding whitespace and any identifier `Intl.DateTimeFormat` rejects, each with
+  `ConfigError` at `freezeWindows[i].timezone`. A dated window that carries `timezone` is refused at the same path
+  with `is only supported on weekly freeze windows`.
+- **Zoned clock and end resolution.** A cached `Intl.DateTimeFormat('en-US', { timeZone, hourCycle: 'h23', ... })`
+  turns an epoch instant into its local civil date, week day, minute of day and UTC offset. The window end resolves
+  the local wall-clock end with two offset lookups (offset at the wall time, then offset at the candidate instant),
+  so spring-forward gaps and fall-back repeats land on the deterministic local end. Week days are computed from the
+  local civil date, not from UTC.
+- **Evaluation.** `extensionReleaseGateFrozenUntil` keeps the UTC path when `timezone` is omitted and uses the zoned
+  clock when present; slot filtering, dated windows, overlap resolution and `extensionReleaseGateRecordFrozenUntil`
+  are unchanged, so decisions, approved apply deferral and rule-scoped windows all inherit the zone.
+- **Summary, observation and Workbench.** The `releases()` summary copies `timezone` for weekly policy and rule
+  windows; observations project `timezone` (`null` for UTC or dated windows); `ui/app.mjs` labels weekly windows as
+  `<days> HH:MM-HH:MM <zone>` (falling back to `UTC`).
+- **Tests and evidence.** `release-gate.test.ts` (20 tests) adds zone parsing with a malformed zone matrix (empty,
+  non-string, unknown identifier, surrounding whitespace, over-length, timezone on a dated window) and zone-aware
+  evaluation (New York winter and summer offsets, Tokyo local-weekday rollover, half-hour Kolkata offset,
+  spring-forward 2026-03-08 and fall-back 2026-11-01 boundaries, slot scoping and overlap with UTC windows).
+  `extension-releases.test.ts` (52 tests) adds an end-to-end case where a New York window defers a slot until
+  2026-01-05T22:00:00.000Z while a Tokyo rule window projects into the summary and the deferred slot applies at the
+  local end. Observation and Workbench fixtures carry `timezone`. Full `npm run verify` exits 0 with 1518 tests
+  (1517 pass, one `psql` skip, 0 fail), 165/165 files at or above 95% on every dimension (133 at 100 percent;
+  `release-gate.ts`, `extension-upgrades.ts`, `extension-observation.ts`, `index.ts` and `observability.ts` are all
+  100/100/100/100), `lint: 389 modules clean` and `layout-gate: 11 documented packages checked, 0 known
+  deviations`; `npm run verify:sparql` exits 0 with unchanged readings. Honest remaining: change path conditions,
+  full policy expressions (Rego/CEL style), cross-node aggregation of manifest differences and release approvals,
+  durable histogram aggregation across nodes, cross-process observation push/forwarding, rolling-upgrade batch
+  recomputation from dependency order and health probes, auto-recovery backoff and cross-node coordination, the
+  distributed consensus ledger, the D-O3 experiment coverage gates, Workbench/AI endpoint ablations and the npm
+  release.
+
 ## D-N6cy corrections (release approval dated and scoped freeze windows)
 
 - **Window shapes.** `ExtensionReleaseGateFreezeWindow` is now

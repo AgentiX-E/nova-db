@@ -1203,6 +1203,146 @@ test('release gate decisions apply slot-scoped and rule-scoped freeze windows', 
   });
 });
 
+test('release gate weekly freeze windows accept IANA time zones and reject malformed zones', () => {
+  const parsed = parseExtensionReleaseGatePolicy({
+    freezeWindows: [
+      { days: [1], startMinute: 540, endMinute: 1020, timezone: 'America/New_York' },
+      { days: [5], startMinute: 0, endMinute: 1440, timezone: 'Asia/Kolkata', slots: ['ai'] },
+    ],
+    rules: [
+      {
+        actions: ['updated'],
+        freezeWindows: [
+          { days: [2], startMinute: 60, endMinute: 120, timezone: 'Europe/Berlin' },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(parsed.freezeWindows, [
+    { days: [1], startMinute: 540, endMinute: 1020, timezone: 'America/New_York' },
+    { days: [5], startMinute: 0, endMinute: 1440, timezone: 'Asia/Kolkata', slots: ['ai'] },
+  ]);
+  assert.equal(Object.isFrozen(parsed.freezeWindows[0]), true);
+  assert.deepEqual(parsed.rules[0]?.freezeWindows, [
+    { days: [2], startMinute: 60, endMinute: 120, timezone: 'Europe/Berlin' },
+  ]);
+  const malformed: Array<[unknown, string]> = [
+    [
+      { days: [1], startMinute: 0, endMinute: 60, timezone: '' },
+      'extensionReleases.gate.freezeWindows[0].timezone',
+    ],
+    [
+      { days: [1], startMinute: 0, endMinute: 60, timezone: 5 },
+      'extensionReleases.gate.freezeWindows[0].timezone',
+    ],
+    [
+      { days: [1], startMinute: 0, endMinute: 60, timezone: 'Mars/Olympus' },
+      'extensionReleases.gate.freezeWindows[0].timezone',
+    ],
+    [
+      { days: [1], startMinute: 0, endMinute: 60, timezone: ' UTC' },
+      'extensionReleases.gate.freezeWindows[0].timezone',
+    ],
+    [
+      { days: [1], startMinute: 0, endMinute: 60, timezone: 'A'.repeat(65) },
+      'extensionReleases.gate.freezeWindows[0].timezone',
+    ],
+    [
+      { startAt: 1_000, endAt: 2_000, timezone: 'UTC' },
+      'extensionReleases.gate.freezeWindows[0].timezone',
+    ],
+  ];
+  for (const [entry, path] of malformed) {
+    assert.throws(
+      () => parseExtensionReleaseGatePolicy({ freezeWindows: [entry] }),
+      (error: unknown) => error instanceof ConfigError && error.path === path,
+    );
+  }
+});
+
+test('release gate weekly freeze windows evaluate in named IANA time zones with daylight saving', () => {
+  const newYork = [
+    { days: [1], startMinute: 540, endMinute: 1020, timezone: 'America/New_York' },
+  ];
+  // Monday 2026-01-05 13:30 UTC is 08:30 EST (outside); 14:30 UTC is 09:30 EST.
+  assert.equal(extensionReleaseGateFrozenUntil(newYork, Date.UTC(2026, 0, 5, 13, 30)), null);
+  assert.equal(
+    extensionReleaseGateFrozenUntil(newYork, Date.UTC(2026, 0, 5, 14, 30)),
+    Date.UTC(2026, 0, 5, 22, 0),
+  );
+  assert.equal(extensionReleaseGateFrozenUntil(newYork, Date.UTC(2026, 0, 5, 22, 0)), null);
+  // Monday 2026-07-06 14:30 UTC is 10:30 EDT; the same window ends at 17:00 EDT = 21:00 UTC.
+  assert.equal(
+    extensionReleaseGateFrozenUntil(newYork, Date.UTC(2026, 6, 6, 14, 30)),
+    Date.UTC(2026, 6, 6, 21, 0),
+  );
+  // Sunday 2026-01-04 15:30 UTC is Monday 00:30 in Tokyo, so the local weekday decides.
+  const tokyo = [{ days: [1], startMinute: 0, endMinute: 60, timezone: 'Asia/Tokyo' }];
+  assert.equal(
+    extensionReleaseGateFrozenUntil(tokyo, Date.UTC(2026, 0, 4, 15, 30)),
+    Date.UTC(2026, 0, 4, 16, 0),
+  );
+  assert.equal(extensionReleaseGateFrozenUntil(tokyo, Date.UTC(2026, 0, 4, 14, 30)), null);
+  // Half-hour offset: Asia/Kolkata stays at UTC+05:30 year round.
+  const kolkata = [{ days: [1], startMinute: 540, endMinute: 600, timezone: 'Asia/Kolkata' }];
+  assert.equal(
+    extensionReleaseGateFrozenUntil(kolkata, Date.UTC(2026, 0, 5, 4, 0)),
+    Date.UTC(2026, 0, 5, 4, 30),
+  );
+  assert.equal(extensionReleaseGateFrozenUntil(kolkata, Date.UTC(2026, 0, 5, 4, 30)), null);
+  // Spring-forward: 2026-03-08 02:00 EST jumps to 03:00 EDT; 01:00-03:00 ends at 07:00 UTC.
+  const spring = [{ days: [0], startMinute: 60, endMinute: 180, timezone: 'America/New_York' }];
+  assert.equal(
+    extensionReleaseGateFrozenUntil(spring, Date.UTC(2026, 2, 8, 6, 30)),
+    Date.UTC(2026, 2, 8, 7, 0),
+  );
+  assert.equal(extensionReleaseGateFrozenUntil(spring, Date.UTC(2026, 2, 8, 5, 59)), null);
+  // Fall-back: 2026-11-01 02:00 EDT falls back to 01:00 EST; 01:00-02:01 ends at 02:01 EST.
+  const fall = [{ days: [0], startMinute: 60, endMinute: 121, timezone: 'America/New_York' }];
+  assert.equal(
+    extensionReleaseGateFrozenUntil(fall, Date.UTC(2026, 10, 1, 5, 30)),
+    Date.UTC(2026, 10, 1, 7, 1),
+  );
+  assert.equal(
+    extensionReleaseGateFrozenUntil(fall, Date.UTC(2026, 10, 1, 6, 30)),
+    Date.UTC(2026, 10, 1, 7, 1),
+  );
+  // Slot scoping and UTC windows still apply alongside zoned windows.
+  const scoped = [
+    {
+      days: [1],
+      startMinute: 540,
+      endMinute: 1020,
+      timezone: 'America/New_York',
+      slots: ['ai'],
+    },
+  ];
+  assert.equal(
+    extensionReleaseGateFrozenUntil(scoped, Date.UTC(2026, 0, 5, 14, 30), 'ai'),
+    Date.UTC(2026, 0, 5, 22, 0),
+  );
+  assert.equal(
+    extensionReleaseGateFrozenUntil(scoped, Date.UTC(2026, 0, 5, 14, 30), 'monitor'),
+    null,
+  );
+  const shorterUtc = [
+    { days: [1], startMinute: 0, endMinute: 1200 },
+    { days: [1], startMinute: 540, endMinute: 1020, timezone: 'America/New_York' },
+  ];
+  assert.equal(
+    extensionReleaseGateFrozenUntil(shorterUtc, Date.UTC(2026, 0, 5, 14, 30)),
+    Date.UTC(2026, 0, 5, 22, 0),
+  );
+  const longerUtc = [
+    { days: [1], startMinute: 0, endMinute: 1440 },
+    { days: [1], startMinute: 540, endMinute: 1020, timezone: 'America/New_York' },
+  ];
+  assert.equal(
+    extensionReleaseGateFrozenUntil(longerUtc, Date.UTC(2026, 0, 5, 14, 30)),
+    Date.UTC(2026, 0, 6, 0, 0),
+  );
+});
+
 test('release gate freeze windows hold back applying changes but keep approvals open', () => {
   const windowEnd = Date.UTC(2026, 0, 4, 12, 0);
   const frozenPolicy: ResolvedExtensionReleaseGatePolicy = {

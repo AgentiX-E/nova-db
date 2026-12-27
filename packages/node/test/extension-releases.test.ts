@@ -3022,6 +3022,85 @@ test('release gate dated, slot-scoped and rule-scoped freeze windows gate matchi
   }
 });
 
+test('release gate weekly freeze windows evaluate in named IANA time zones end to end', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  harness.configured.set('monitor', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-freeze-zone-'));
+  const manifest = join(dir, 'releases.json');
+  const mondayOpen = Date.UTC(2026, 0, 5, 14, 30); // 09:30 EST in New York
+  const mondayClose = Date.UTC(2026, 0, 5, 22, 0); // 17:00 EST in New York
+  let clock = mondayOpen;
+  const surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: {
+      actions: ['removed'],
+      freezeWindows: [
+        {
+          days: [1],
+          startMinute: 540,
+          endMinute: 1020,
+          timezone: 'America/New_York',
+          slots: ['ai'],
+        },
+      ],
+      rules: [
+        {
+          actions: ['removed'],
+          slots: ['monitor'],
+          freezeWindows: [
+            { days: [1], startMinute: 0, endMinute: 60, timezone: 'Asia/Tokyo' },
+          ],
+        },
+      ],
+    },
+    releaseGateFile: join(dir, EXTENSION_RELEASE_GATE_FILE),
+    now: () => clock,
+  });
+  try {
+    writeManifest(manifest, {
+      ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' },
+      monitor: { version: '1.0.0', entry: 'monitor/1.0.0/index.js' },
+    });
+    await surface.refreshReleases();
+    writeManifest(manifest, {
+      ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' },
+      monitor: { version: '2.0.0', entry: 'monitor/2.0.0/index.js' },
+    });
+    const blocked = await surface.refreshReleases();
+    assert.equal(blocked?.outcomes[0]?.slotId, 'ai');
+    assert.equal(blocked?.outcomes[0]?.action, 'failed');
+    assert.match(
+      blocked?.outcomes[0]?.reason ?? '',
+      /frozen until 2026-01-05T22:00:00\.000Z/,
+    );
+    assert.equal(blocked?.outcomes[1]?.slotId, 'monitor');
+    assert.equal(blocked?.outcomes[1]?.action, 'upgraded');
+    const gate = surface.releases()!.gate!;
+    assert.deepEqual(gate.freezeWindows, [
+      {
+        days: [1],
+        startMinute: 540,
+        endMinute: 1020,
+        timezone: 'America/New_York',
+        slots: ['ai'],
+      },
+    ]);
+    assert.deepEqual(gate.rules[0]?.freezeWindows, [
+      { days: [1], startMinute: 0, endMinute: 60, timezone: 'Asia/Tokyo' },
+    ]);
+    clock = mondayClose;
+    const applied = await surface.refreshReleases(true);
+    assert.equal(applied?.outcomes[0]?.slotId, 'ai');
+    assert.equal(applied?.outcomes[0]?.action, 'upgraded');
+    assert.equal(applied?.outcomes[1]?.action, 'skipped');
+    assert.equal(harness.loads[harness.loads.length - 1]?.version, '2.0.0');
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('release gate reminders fire once per pending approval and survive restarts', async () => {
   const harness = createPorts({ timeoutMs: 0 });
   harness.configured.set('ai', '1.0.0');
