@@ -14,7 +14,7 @@
  * host callback cannot create lease state by answering a version for a typo,
  * and a request for an unknown or unconfigured slot is answered as absent.
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFile as readFileText } from 'node:fs/promises';
 import {
   extensionUpgradesPort,
@@ -92,10 +92,13 @@ import {
   decideExtensionReleaseGate,
   extensionReleaseGateFrozenUntil,
   findExtensionReleaseGateRecord,
+  parseExtensionReleaseGateCallbackBody,
   parseExtensionReleaseGateDecisionBody,
   parseExtensionReleaseGatePolicy,
   replaceExtensionReleaseGateRecord,
   type ExtensionReleaseGateAction,
+  type ExtensionReleaseGateCallbackBody,
+  type ExtensionReleaseGateCallbackReceipt,
   type ExtensionReleaseGateChange,
   type ExtensionReleaseGateDecisionBody,
   type ExtensionReleaseGateDocument,
@@ -130,7 +133,16 @@ const PORT_KEYS = new Set([
   'retirePollMs',
 ]);
 const BODY_KEYS = new Set(['version', 'retireTimeoutMs']);
-const RELEASE_OPTION_KEYS = new Set(['manifest', 'pollMs', 'gate', 'reminder', 'escalation']);
+const RELEASE_OPTION_KEYS = new Set([
+  'manifest',
+  'pollMs',
+  'gate',
+  'reminder',
+  'escalation',
+  'webhook',
+  'callbackToken',
+]);
+const MAX_CALLBACK_TOKEN_LENGTH = 256;
 const RELEASE_REFRESH_KEYS = new Set(['force']);
 const MAX_TIMEOUT_MS = 600_000;
 const MAX_POLL_MS = 60_000;
@@ -218,6 +230,16 @@ export interface ExtensionUpgradeSurfaceOptions {
    * step. Omitted or `null` disables escalations.
    */
   readonly releaseGateEscalation?: ReleaseGateEscalationCallback | null;
+  /**
+   * Callback invoked once when a pending approval opens, so an external
+   * approval system can be notified. Omitted or `null` disables webhooks.
+   */
+  readonly releaseGateWebhook?: ReleaseGateWebhookCallback | null;
+  /**
+   * Shared bearer secret required by the inbound approval callback route.
+   * Omitted or `null` keeps the callback route unavailable.
+   */
+  readonly releaseGateCallbackToken?: string | null;
   /** Clock used for audit timestamps and lease transitions; defaults to `Date.now`. */
   readonly now?: () => number;
 }
@@ -270,6 +292,40 @@ export type ReleaseGateEscalationCallback = (
   escalation: ExtensionReleaseGateEscalation,
 ) => void | Promise<void>;
 
+/** Outbound webhook event announcing one opened pending release approval. */
+export interface ExtensionReleaseGateWebhook {
+  /** Identifier of the pending approval record the webhook refers to. */
+  readonly approvalId: string;
+  readonly slotId: string;
+  readonly action: ExtensionReleaseGateAction;
+  readonly fromVersion: string | null;
+  readonly fromEntry: string | null;
+  readonly toVersion: string;
+  readonly toEntry: string;
+  readonly requestedAt: number;
+  /** Captured deadline, or `null` when the record does not expire. */
+  readonly expiresAt: number | null;
+  /** Distinct sign-offs the record requires before it approves. */
+  readonly quorum: number;
+  /** Distinct sign-offs recorded when the webhook was delivered. */
+  readonly signoffs: number;
+}
+
+/** Host callback that delivers one outbound release approval webhook. */
+export type ReleaseGateWebhookCallback = (
+  webhook: ExtensionReleaseGateWebhook,
+) => void | Promise<void>;
+
+/** Result of one authenticated inbound approval callback. */
+export interface ExtensionReleaseGateCallbackResult {
+  /** Approval record after the callback was applied or replayed. */
+  readonly approval: ExtensionReleaseGateRecord;
+  /** Receipt persisted for the callback idempotency key. */
+  readonly receipt: ExtensionReleaseGateCallbackReceipt;
+  /** `true` when the receipt already existed and nothing was applied again. */
+  readonly replayed: boolean;
+}
+
 /** Declarative release settings accepted by a server for its extension slots. */
 export interface ExtensionReleaseOptions {
   /** Path of the JSON release manifest watched for slot declarations. */
@@ -282,6 +338,10 @@ export interface ExtensionReleaseOptions {
   readonly reminder?: ReleaseGateReminderCallback | null;
   /** Optional escalation callback for pending approvals nearing their deadline. */
   readonly escalation?: ReleaseGateEscalationCallback | null;
+  /** Optional outbound webhook callback for newly opened pending approvals. */
+  readonly webhook?: ReleaseGateWebhookCallback | null;
+  /** Optional shared secret authenticating inbound approval callbacks. */
+  readonly callbackToken?: string | null;
 }
 
 /** Parsed `POST /control/extensions/releases/refresh` request body. */
@@ -832,12 +892,37 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
     }
     escalation = rawEscalation as ReleaseGateEscalationCallback;
   }
+  const rawWebhook = value['webhook'];
+  let webhook: ReleaseGateWebhookCallback | undefined;
+  if (rawWebhook !== undefined && rawWebhook !== null) {
+    if (typeof rawWebhook !== 'function') {
+      throw new ConfigError('extensionReleases.webhook', 'must be a function or null');
+    }
+    webhook = rawWebhook as ReleaseGateWebhookCallback;
+  }
+  const rawCallbackToken = value['callbackToken'];
+  let callbackToken: string | undefined;
+  if (rawCallbackToken !== undefined && rawCallbackToken !== null) {
+    if (
+      typeof rawCallbackToken !== 'string' ||
+      rawCallbackToken.length === 0 ||
+      rawCallbackToken.length > MAX_CALLBACK_TOKEN_LENGTH
+    ) {
+      throw new ConfigError(
+        'extensionReleases.callbackToken',
+        `must be a non-empty string of at most ${MAX_CALLBACK_TOKEN_LENGTH} characters or null`,
+      );
+    }
+    callbackToken = rawCallbackToken;
+  }
   return Object.freeze({
     manifest,
     ...(parsedPollMs === undefined ? {} : { pollMs: parsedPollMs }),
     ...(gate === undefined ? {} : { gate }),
     ...(reminder === undefined ? {} : { reminder }),
     ...(escalation === undefined ? {} : { escalation }),
+    ...(webhook === undefined ? {} : { webhook }),
+    ...(callbackToken === undefined ? {} : { callbackToken }),
   });
 }
 
@@ -863,6 +948,8 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
   readonly gateFile: string | null;
   readonly reminder: ReleaseGateReminderCallback | null;
   readonly escalation: ReleaseGateEscalationCallback | null;
+  readonly webhook: ReleaseGateWebhookCallback | null;
+  readonly callbackToken: string | null;
 } {
   const manifest = options.releaseManifest;
   if (
@@ -924,6 +1011,23 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
       'must be a function or null',
     );
   }
+  const webhook = options.releaseGateWebhook;
+  if (webhook !== undefined && webhook !== null && typeof webhook !== 'function') {
+    throw new ConfigError('extensionUpgrades.releaseGateWebhook', 'must be a function or null');
+  }
+  const callbackToken = options.releaseGateCallbackToken;
+  if (
+    callbackToken !== undefined &&
+    callbackToken !== null &&
+    (typeof callbackToken !== 'string' ||
+      callbackToken.length === 0 ||
+      callbackToken.length > MAX_CALLBACK_TOKEN_LENGTH)
+  ) {
+    throw new ConfigError(
+      'extensionUpgrades.releaseGateCallbackToken',
+      `must be a non-empty string of at most ${MAX_CALLBACK_TOKEN_LENGTH} characters or null`,
+    );
+  }
   return {
     manifest: manifest ?? null,
     pollMs,
@@ -932,7 +1036,29 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
     gateFile: gateFile ?? null,
     reminder: reminder ?? null,
     escalation: escalation ?? null,
+    webhook: webhook ?? null,
+    callbackToken: callbackToken ?? null,
   };
+}
+
+/** Deep-clone the mutable lists of one release approval record for callers. */
+function cloneReleaseGateRecordView(
+  record: ExtensionReleaseGateRecord,
+): ExtensionReleaseGateRecord {
+  return {
+    ...record,
+    signoffs: record.signoffs.map((entry) => ({ ...entry })),
+    ...(record.callbackReceipts === undefined
+      ? {}
+      : { callbackReceipts: record.callbackReceipts.map((entry) => ({ ...entry })) }),
+  };
+}
+
+/** Constant-time comparison of one presented token with the configured callback secret. */
+function releaseGateCallbackTokenMatches(expected: string, presented: string): boolean {
+  const expectedDigest = createHash('sha256').update(expected).digest();
+  const presentedDigest = createHash('sha256').update(presented).digest();
+  return timingSafeEqual(expectedDigest, presentedDigest);
 }
 
 /** Project orchestrator stats onto the compact outcome shape stored in the audit trail. */
@@ -978,10 +1104,15 @@ export class ExtensionUpgradeSurface {
   readonly #releaseGate: ExtensionReleaseGateRuntime | null;
   readonly #releaseGateReminder: ReleaseGateReminderCallback | null;
   readonly #releaseGateEscalation: ReleaseGateEscalationCallback | null;
+  readonly #releaseGateWebhook: ReleaseGateWebhookCallback | null;
+  readonly #releaseGateCallbackToken: string | null;
   #reminderRun: Promise<number> | null = null;
   #escalationRun: Promise<number> | null = null;
+  #webhookRun: Promise<number> | null = null;
+  readonly #releaseGateCallbackRuns = new Map<string, Promise<ExtensionReleaseGateCallbackResult>>();
   #notifyingReminder = false;
   #notifyingEscalation = false;
+  #notifyingWebhook = false;
   #releaseExpiryTimer: ReturnType<typeof setInterval> | null = null;
   readonly #now: () => number;
   readonly #leaseTimes = new Map<
@@ -1000,6 +1131,8 @@ export class ExtensionUpgradeSurface {
     const release = parseSurfaceReleaseOptions(options);
     this.#releaseGateReminder = release.reminder;
     this.#releaseGateEscalation = release.escalation;
+    this.#releaseGateWebhook = release.webhook;
+    this.#releaseGateCallbackToken = release.callbackToken;
     this.#now = options.now ?? Date.now;
     this.#audit =
       options.auditFile === undefined || options.auditFile === null
@@ -1651,10 +1784,7 @@ export class ExtensionUpgradeSurface {
                 quorum: rule.quorum,
                 ...(rule.ttlMs === undefined ? {} : { ttlMs: rule.ttlMs }),
               })),
-              approvals: this.#releaseGate.records.map((record) => ({
-                ...record,
-                signoffs: record.signoffs.map((signoff) => ({ ...signoff })),
-              })),
+              approvals: this.#releaseGate.records.map(cloneReleaseGateRecordView),
             },
     };
   }
@@ -1703,7 +1833,7 @@ export class ExtensionUpgradeSurface {
       const signed: ExtensionReleaseGateRecord = { ...record, signoffs };
       gate.records = replaceExtensionReleaseGateRecord(gate.records, signed);
       this.#persistReleaseGate();
-      return { ...signed, signoffs: signed.signoffs.map((entry) => ({ ...entry })) };
+      return cloneReleaseGateRecordView(signed);
     }
     const approved: ExtensionReleaseGateRecord = {
       ...record,
@@ -1724,7 +1854,7 @@ export class ExtensionUpgradeSurface {
       );
     }
     const stored = findExtensionReleaseGateRecord(gate.records, approvalId)!;
-    return { ...stored, signoffs: stored.signoffs.map((entry) => ({ ...entry })) };
+    return cloneReleaseGateRecordView(stored);
   }
 
   /**
@@ -1751,7 +1881,7 @@ export class ExtensionUpgradeSurface {
     };
     gate.records = replaceExtensionReleaseGateRecord(gate.records, rejected);
     this.#persistReleaseGate();
-    return { ...rejected, signoffs: rejected.signoffs.map((entry) => ({ ...entry })) };
+    return cloneReleaseGateRecordView(rejected);
   }
 
   /**
@@ -1929,6 +2059,191 @@ export class ExtensionUpgradeSurface {
   }
 
   /**
+   * Deliver the outbound webhook once for each newly opened pending release
+   * approval. A pending record without a delivery timestamp whose opening time
+   * has been reached and whose deadline has not passed is delivered to the
+   * configured webhook callback; a successful delivery records `webhookAt` and
+   * persists the checkpoint, while a failing callback leaves the record
+   * untouched so a later sweep retries it. Returns the number of delivered
+   * webhooks; concurrent calls share one in-flight sweep.
+   */
+  async dispatchReleaseGateWebhooks(): Promise<number> {
+    if (this.#notifyingWebhook) return 0;
+    if (this.#webhookRun !== null) return this.#webhookRun;
+    const run = this.#dispatchReleaseGateWebhooksNow();
+    this.#webhookRun = run;
+    try {
+      return await run;
+    } finally {
+      this.#webhookRun = null;
+    }
+  }
+
+  /** Deliver all due outbound webhooks for the current clock value. */
+  async #dispatchReleaseGateWebhooksNow(): Promise<number> {
+    const gate = this.#releaseGate;
+    const webhook = this.#releaseGateWebhook;
+    if (gate === null || webhook === null) return 0;
+    const now = this.#now();
+    let delivered = 0;
+    let changed = false;
+    for (const record of [...gate.records]) {
+      if (record.state !== 'pending' || record.webhookAt !== undefined) continue;
+      if (now < record.requestedAt) continue;
+      if (record.expiresAt !== undefined && now >= record.expiresAt) continue;
+      const payload: ExtensionReleaseGateWebhook = {
+        approvalId: record.id,
+        slotId: record.slotId,
+        action: record.action,
+        fromVersion: record.fromVersion,
+        fromEntry: record.fromEntry,
+        toVersion: record.toVersion,
+        toEntry: record.toEntry,
+        requestedAt: record.requestedAt,
+        expiresAt: record.expiresAt ?? null,
+        quorum: record.quorum,
+        signoffs: record.signoffs.length,
+      };
+      let pending: void | Promise<void>;
+      this.#notifyingWebhook = true;
+      try {
+        pending = webhook(payload);
+      } catch {
+        continue;
+      } finally {
+        this.#notifyingWebhook = false;
+      }
+      try {
+        await pending;
+      } catch {
+        continue;
+      }
+      const current = findExtensionReleaseGateRecord(gate.records, record.id)!;
+      if (current.state !== 'pending') continue;
+      gate.records = replaceExtensionReleaseGateRecord(gate.records, {
+        ...current,
+        webhookAt: now,
+      });
+      changed = true;
+      delivered += 1;
+    }
+    if (changed) this.#persistReleaseGate();
+    return delivered;
+  }
+
+  /**
+   * Apply one authenticated decision from an external approval system through
+   * the same approve/reject path as local sign-offs. The callback carries a
+   * caller-supplied `callbackId`; a replay of the same id answers the stored
+   * receipt without applying the decision twice. A configured callback token
+   * is required and compared in constant time; without one, the callback
+   * endpoint stays unavailable. Each accepted callback persists a receipt so
+   * an at-least-once external delivery can be answered idempotently.
+   */
+  async callbackReleaseGate(
+    approvalId: string,
+    body: unknown,
+    token: string | null,
+  ): Promise<ExtensionReleaseGateCallbackResult> {
+    const gate = this.#requireReleaseGate();
+    const expected = this.#releaseGateCallbackToken;
+    if (expected === null) {
+      throw new NovaError(
+        'E_EXTENSION_RELEASE_CALLBACK_UNAVAILABLE',
+        'extension release approval callbacks require a callback token on this node',
+      );
+    }
+    if (token === null || token.length === 0) {
+      throw new NovaError('E_UNAUTHORIZED', 'extension release approval callback token is required');
+    }
+    if (!releaseGateCallbackTokenMatches(expected, token)) {
+      throw new NovaError(
+        'E_UNAUTHORIZED',
+        'extension release approval callback token is not recognized',
+      );
+    }
+    const callback: ExtensionReleaseGateCallbackBody =
+      parseExtensionReleaseGateCallbackBody(body);
+    if (findExtensionReleaseGateRecord(gate.records, approvalId) === undefined) {
+      throw new NovaError('E_NOT_FOUND', `extension release approval ${approvalId} is not known`, {
+        approvalId,
+      });
+    }
+    // Concurrent deliveries of the same external callback id share one
+    // in-flight decision pass: the follower answers the leader's stored
+    // receipt as a replay instead of signing or applying a second time.
+    const runKey = `${approvalId}\u0000${callback.callbackId}`;
+    const inflight = this.#releaseGateCallbackRuns.get(runKey);
+    if (inflight !== undefined) {
+      const shared = await inflight;
+      return { ...shared, replayed: true };
+    }
+    const run = this.#runReleaseGateCallback(gate, approvalId, callback);
+    this.#releaseGateCallbackRuns.set(runKey, run);
+    try {
+      return await run;
+    } finally {
+      this.#releaseGateCallbackRuns.delete(runKey);
+    }
+  }
+
+  /** Apply one authenticated callback exactly once and persist its receipt. */
+  async #runReleaseGateCallback(
+    gate: ExtensionReleaseGateRuntime,
+    approvalId: string,
+    callback: ExtensionReleaseGateCallbackBody,
+  ): Promise<ExtensionReleaseGateCallbackResult> {
+    const replay = (): ExtensionReleaseGateCallbackResult | null => {
+      const current = findExtensionReleaseGateRecord(gate.records, approvalId);
+      const receipt = current?.callbackReceipts?.find(
+        (entry) => entry.callbackId === callback.callbackId,
+      );
+      if (current === undefined || receipt === undefined) return null;
+      return {
+        approval: cloneReleaseGateRecordView(current),
+        receipt: { ...receipt },
+        replayed: true,
+      };
+    };
+    const existing = replay();
+    if (existing !== null) return existing;
+    const record = findExtensionReleaseGateRecord(gate.records, approvalId)!;
+    if (record.state !== 'pending') {
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_STATE',
+        `extension release approval ${approvalId} is already ${record.state}`,
+        { approvalId, state: record.state },
+      );
+    }
+    const decidedBody: ExtensionReleaseGateDecisionBody = {
+      ...(callback.decidedBy === undefined ? {} : { decidedBy: callback.decidedBy }),
+      ...(callback.reason === undefined ? {} : { reason: callback.reason }),
+    };
+    const now = this.#now();
+    if (callback.decision === 'approve') {
+      await this.approveReleaseGate(approvalId, decidedBody);
+    } else {
+      this.rejectReleaseGate(approvalId, decidedBody);
+    }
+    const current = findExtensionReleaseGateRecord(gate.records, approvalId)!;
+    const receipt: ExtensionReleaseGateCallbackReceipt = {
+      callbackId: callback.callbackId,
+      decision: callback.decision,
+      receivedAt: now,
+      ...(callback.decidedBy === undefined ? {} : { decidedBy: callback.decidedBy }),
+      ...(callback.reason === undefined ? {} : { reason: callback.reason }),
+    };
+    const callbackReceipts = [...(current.callbackReceipts ?? []), receipt];
+    gate.records = replaceExtensionReleaseGateRecord(gate.records, {
+      ...current,
+      callbackReceipts,
+    });
+    this.#persistReleaseGate();
+    const stored = findExtensionReleaseGateRecord(gate.records, approvalId)!;
+    return { approval: cloneReleaseGateRecordView(stored), receipt: { ...receipt }, replayed: false };
+  }
+
+  /**
    * Mark pending release approvals whose captured deadline has passed as
    * `expired` and persist the checkpoint. Runs on the polling interval while
    * the release watcher is started, so a deadline does not wait for the next
@@ -1958,11 +2273,12 @@ export class ExtensionUpgradeSurface {
     const hasTtl =
       gate.policy.ttlMs !== undefined ||
       gate.policy.rules.some((rule) => rule.ttlMs !== undefined);
-    if (!hasTtl) return;
+    if (!hasTtl && this.#releaseGateWebhook === null) return;
     const timer = setInterval(() => {
       this.#sweepExpiredReleaseGate(gate);
       void this.remindReleaseGate();
       void this.escalateReleaseGate();
+      void this.dispatchReleaseGateWebhooks();
     }, pollMs ?? 500);
     timer.unref();
     this.#releaseExpiryTimer = timer;

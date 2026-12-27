@@ -234,6 +234,7 @@ export type NovaErrorCode =
   | 'E_EXTENSION_RELEASE_APPROVAL_REJECTED'
   | 'E_EXTENSION_RELEASE_APPROVAL_EXPIRED'
   | 'E_EXTENSION_RELEASE_FROZEN'
+  | 'E_EXTENSION_RELEASE_CALLBACK_UNAVAILABLE'
   | 'E_EXTENSION_LIFECYCLE_UNAVAILABLE'
   | 'E_EXTENSION_LIFECYCLE_UNKNOWN_SLOT'
   | 'E_EXTENSION_LIFECYCLE_UNKNOWN_VERSION'
@@ -629,6 +630,11 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
     status: 409,
     title: 'Extension release change is inside a freeze window',
     retryable: true,
+  },
+  E_EXTENSION_RELEASE_CALLBACK_UNAVAILABLE: {
+    status: 503,
+    title: 'Extension release approval callbacks require a callback token',
+    retryable: false,
   },
   E_EXTENSION_LIFECYCLE_UNAVAILABLE: {
     status: 503,

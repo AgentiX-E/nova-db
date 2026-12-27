@@ -876,6 +876,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                 ...(extensionReleases.escalation === undefined
                   ? {}
                   : { releaseGateEscalation: extensionReleases.escalation }),
+                ...(extensionReleases.webhook === undefined
+                  ? {}
+                  : { releaseGateWebhook: extensionReleases.webhook }),
+                ...(extensionReleases.callbackToken === undefined
+                  ? {}
+                  : { releaseGateCallbackToken: extensionReleases.callbackToken }),
               }),
         });
   const engine = Engine.open({
@@ -2791,6 +2797,28 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       const surface = releaseSurface();
       const approval = surface.rejectReleaseGate(params.approvalId!, ctx.body);
       return { status: 200, results: { approval, releases: surface.releases() }, applied: engine.lsn };
+    },
+  );
+
+  router.add(
+    'POST',
+    '/control/extensions/releases/approvals/:approvalId/callback',
+    async (params, ctx) => {
+      checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+      const surface = releaseSurface();
+      const rawToken = ctx.headers['x-novadb-callback-token'];
+      const token = typeof rawToken === 'string' ? rawToken : null;
+      const outcome = await surface.callbackReleaseGate(params.approvalId!, ctx.body, token);
+      return {
+        status: 200,
+        results: {
+          approval: outcome.approval,
+          receipt: outcome.receipt,
+          replayed: outcome.replayed,
+          releases: surface.releases(),
+        },
+        applied: engine.lsn,
+      };
     },
   );
 

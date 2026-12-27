@@ -12,6 +12,7 @@ import {
   decideExtensionReleaseGate,
   extensionReleaseGateFrozenUntil,
   findExtensionReleaseGateRecord,
+  parseExtensionReleaseGateCallbackBody,
   parseExtensionReleaseGateDecisionBody,
   parseExtensionReleaseGatePolicy,
   replaceExtensionReleaseGateRecord,
@@ -1228,6 +1229,167 @@ test('release gate escalation ladder validates, sorts steps and round-trips deli
       'utf8',
     );
     assert.deepEqual(store.read('/srv/releases.json').map((entry) => entry.id), ['ok-boundary']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate webhook timestamps and callback receipts validate and round-trip', () => {
+  assert.deepEqual(parseExtensionReleaseGateCallbackBody({ callbackId: 'cb-1', decision: 'approve' }), {
+    callbackId: 'cb-1',
+    decision: 'approve',
+  });
+  assert.deepEqual(
+    parseExtensionReleaseGateCallbackBody({
+      callbackId: 'cb-2',
+      decision: 'reject',
+      decidedBy: 'sre@corp',
+      reason: 'change window closed',
+    }),
+    { callbackId: 'cb-2', decision: 'reject', decidedBy: 'sre@corp', reason: 'change window closed' },
+  );
+  for (const bad of [
+    undefined,
+    null,
+    [],
+    {},
+    { callbackId: '', decision: 'approve' },
+    { callbackId: 'x'.repeat(129), decision: 'approve' },
+    { callbackId: 5, decision: 'approve' },
+    { callbackId: 'cb-1' },
+    { callbackId: 'cb-1', decision: 'allow' },
+    { callbackId: 'cb-1', decision: 'approve', decidedBy: '' },
+    { callbackId: 'cb-1', decision: 'approve', decidedBy: 'x'.repeat(65) },
+    { callbackId: 'cb-1', decision: 'approve', reason: '' },
+    { callbackId: 'cb-1', decision: 'approve', reason: 'x'.repeat(513) },
+    { callbackId: 'cb-1', decision: 'approve', extra: true },
+  ]) {
+    assert.throws(
+      () => parseExtensionReleaseGateCallbackBody(bad),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+    );
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-relgate-callback-'));
+  try {
+    const file = join(dir, 'gate.json');
+    const store = new ExtensionReleaseGateStore({ file });
+    const receipt = {
+      callbackId: 'cb-1',
+      decision: 'approve' as const,
+      receivedAt: 3_000,
+      decidedBy: 'sre@corp',
+      reason: 'approved externally',
+    };
+    const accepted = record({
+      id: 'callback-accepted',
+      state: 'approved',
+      expiresAt: 5_000,
+      webhookAt: 5_000,
+      decidedAt: 3_000,
+      decidedBy: 'sre@corp',
+      callbackReceipts: [receipt],
+    });
+    assert.equal(store.write('/srv/releases.json', [accepted]), true);
+    const read = store.read('/srv/releases.json');
+    assert.deepEqual(read, [accepted]);
+    assert.equal(read[0]?.webhookAt, 5_000);
+    assert.deepEqual(read[0]?.callbackReceipts, [receipt]);
+
+    const boundary = record({
+      id: 'callback-boundary',
+      state: 'approved',
+      webhookAt: 100,
+      callbackReceipts: [
+        { callbackId: 'cb-boundary', decision: 'reject', receivedAt: 100 },
+      ],
+    });
+    const malformed = [
+      record({ id: 'webhook-before-request', webhookAt: 99 }),
+      record({ id: 'webhook-after-expiry', expiresAt: 5_000, webhookAt: 5_001 }),
+      record({ id: 'webhook-float', webhookAt: 1.5 }),
+      record({ id: 'webhook-null', webhookAt: null as unknown as number }),
+      record({ id: 'receipts-empty', callbackReceipts: [] }),
+      record({
+        id: 'receipts-too-many',
+        callbackReceipts: Array.from({ length: 11 }, (_, index) => ({
+          callbackId: `cb-${index}`,
+          decision: 'approve' as const,
+          receivedAt: 100,
+        })),
+      }),
+      record({
+        id: 'receipts-duplicate',
+        callbackReceipts: [
+          { callbackId: 'dup', decision: 'approve', receivedAt: 100 },
+          { callbackId: 'dup', decision: 'approve', receivedAt: 100 },
+        ],
+      }),
+      record({
+        id: 'receipt-bad-decision',
+        callbackReceipts: [
+          { callbackId: 'cb', decision: 'allow' as unknown as 'approve', receivedAt: 100 },
+        ],
+      }),
+      record({
+        id: 'receipt-before-request',
+        callbackReceipts: [{ callbackId: 'cb', decision: 'approve', receivedAt: 99 }],
+      }),
+      record({
+        id: 'receipt-extra',
+        callbackReceipts: [
+          {
+            callbackId: 'cb',
+            decision: 'approve',
+            receivedAt: 100,
+            extra: 1,
+          } as unknown as never,
+        ],
+      }),
+      record({
+        id: 'receipt-bad-actor',
+        callbackReceipts: [
+          { callbackId: 'cb', decision: 'approve', receivedAt: 100, decidedBy: '' },
+        ],
+      }),
+      record({
+        id: 'receipt-non-object',
+        callbackReceipts: ['nope' as unknown as never],
+      }),
+      record({
+        id: 'receipt-bad-id-empty',
+        callbackReceipts: [{ callbackId: '', decision: 'approve', receivedAt: 100 }],
+      }),
+      record({
+        id: 'receipt-bad-id-long',
+        callbackReceipts: [
+          { callbackId: 'x'.repeat(129), decision: 'approve', receivedAt: 100 },
+        ],
+      }),
+      record({
+        id: 'receipt-bad-time',
+        callbackReceipts: [{ callbackId: 'cb', decision: 'approve', receivedAt: 1.5 }],
+      }),
+      record({
+        id: 'receipt-bad-reason',
+        callbackReceipts: [
+          { callbackId: 'cb', decision: 'approve', receivedAt: 100, reason: '' },
+        ],
+      }),
+      boundary,
+    ];
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: EXTENSION_RELEASE_GATE_SCHEMA,
+        manifest: '/srv/releases.json',
+        records: malformed,
+      }),
+      'utf8',
+    );
+    assert.deepEqual(
+      store.read('/srv/releases.json').map((entry) => entry.id),
+      ['callback-boundary'],
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

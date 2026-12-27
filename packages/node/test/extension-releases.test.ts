@@ -156,6 +156,14 @@ interface ReleaseGateApprovalRecord {
   readonly remindedAt?: number;
   readonly escalatedLevel?: number;
   readonly escalatedAt?: number;
+  readonly webhookAt?: number;
+  readonly callbackReceipts?: readonly {
+    readonly callbackId: string;
+    readonly decision: string;
+    readonly receivedAt: number;
+    readonly decidedBy?: string;
+    readonly reason?: string;
+  }[];
   readonly signoffs: readonly ReleaseGateSignoffRecord[];
   readonly decidedAt?: number;
   readonly decidedBy?: string;
@@ -283,8 +291,9 @@ async function call(
   method: string,
   path: string,
   body?: unknown,
+  headers: Readonly<Record<string, string>> = {},
 ): Promise<HttpResult> {
-  const init: RequestInit = { method, headers: {} };
+  const init: RequestInit = { method, headers: { ...headers } };
   if (body !== undefined) {
     (init.headers as Record<string, string>)['content-type'] = 'application/json';
     init.body = JSON.stringify(body);
@@ -3761,5 +3770,717 @@ test('release gate reminders and escalations retry asynchronous callback rejecti
   } finally {
     surface.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate webhooks deliver once per pending approval and retry failures', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  harness.configured.set('monitor', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-webhook-'));
+  const manifest = join(dir, 'releases.json');
+  const gateFile = join(dir, EXTENSION_RELEASE_GATE_FILE);
+  const events: Array<Record<string, unknown>> = [];
+  const nested: number[] = [];
+  const attempts = new Map<string, number>();
+  let clock = 1_000;
+  let surface: ExtensionUpgradeSurface;
+  const makeSurface = (): ExtensionUpgradeSurface =>
+    new ExtensionUpgradeSurface(harness.ports, {
+      releaseManifest: manifest,
+      releaseGate: { actions: ['updated'], ttlMs: 60_000 },
+      releaseGateFile: gateFile,
+      releaseGateWebhook: (event) => {
+        const attempt = (attempts.get(event.slotId) ?? 0) + 1;
+        attempts.set(event.slotId, attempt);
+        if (attempt === 1) {
+          if (event.slotId === 'ai') return Promise.reject(new Error('async webhook failure'));
+          throw new Error('sync webhook failure');
+        }
+        return (async () => {
+          if (event.slotId === 'ai') nested.push(await surface.dispatchReleaseGateWebhooks());
+          events.push({ ...event });
+        })();
+      },
+      now: () => clock,
+    });
+  surface = makeSurface();
+  try {
+    writeManifest(manifest, {
+      ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' },
+      monitor: { version: '1.0.0', entry: 'monitor/1.0.0/index.js' },
+    });
+    await surface.refreshReleases();
+    writeManifest(manifest, {
+      ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' },
+      monitor: { version: '2.0.0', entry: 'monitor/2.0.0/index.js' },
+    });
+    await surface.refreshReleases();
+    const pending = surface.releases()!.gate!.approvals;
+    assert.equal(pending.length, 2);
+    assert.equal(pending.every((entry) => entry.webhookAt === undefined), true);
+    assert.equal(await surface.dispatchReleaseGateWebhooks(), 0);
+    assert.deepEqual(events, []);
+    const [first, second] = await Promise.all([
+      surface.dispatchReleaseGateWebhooks(),
+      surface.dispatchReleaseGateWebhooks(),
+    ]);
+    assert.equal(first, 2);
+    assert.equal(second, 2);
+    assert.deepEqual(nested, [0]);
+    assert.deepEqual(events, [
+      {
+        approvalId: pending[0]!.id,
+        slotId: 'ai',
+        action: 'updated',
+        fromVersion: '1.0.0',
+        fromEntry: join(dir, 'ai/1.0.0/index.js'),
+        toVersion: '2.0.0',
+        toEntry: join(dir, 'ai/2.0.0/index.js'),
+        requestedAt: 1_000,
+        expiresAt: 61_000,
+        quorum: 1,
+        signoffs: 0,
+      },
+      {
+        approvalId: pending[1]!.id,
+        slotId: 'monitor',
+        action: 'updated',
+        fromVersion: '1.0.0',
+        fromEntry: join(dir, 'monitor/1.0.0/index.js'),
+        toVersion: '2.0.0',
+        toEntry: join(dir, 'monitor/2.0.0/index.js'),
+        requestedAt: 1_000,
+        expiresAt: 61_000,
+        quorum: 1,
+        signoffs: 0,
+      },
+    ]);
+    assert.equal(await surface.dispatchReleaseGateWebhooks(), 0);
+    const stored = JSON.parse(readFileSync(gateFile, 'utf8')) as {
+      records: Array<{ webhookAt?: number }>;
+    };
+    assert.deepEqual(stored.records.map((record) => record.webhookAt), [1_000, 1_000]);
+    surface.close();
+    surface = makeSurface();
+    assert.equal(await surface.dispatchReleaseGateWebhooks(), 0);
+    assert.equal(surface.releases()!.gate!.approvals[0]?.webhookAt, 1_000);
+    assert.equal(events.length, 2);
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate webhooks skip approvals decided inside the callback and need a configured gate', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-webhook-skip-'));
+  const manifest = join(dir, 'releases.json');
+  let clock = 1_000;
+  const events: string[] = [];
+  let surface: ExtensionUpgradeSurface | null = null;
+  surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: { actions: ['updated'], ttlMs: 60_000 },
+    releaseGateFile: join(dir, EXTENSION_RELEASE_GATE_FILE),
+    releaseGateWebhook: (event) => {
+      events.push(event.approvalId);
+      surface!.rejectReleaseGate(event.approvalId, { decidedBy: 'ops' });
+    },
+    now: () => clock,
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await surface.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await surface.refreshReleases();
+    assert.equal(await surface.dispatchReleaseGateWebhooks(), 0);
+    assert.equal(events.length, 1);
+    const record = surface.releases()!.gate!.approvals[0]!;
+    assert.equal(record.state, 'rejected');
+    assert.equal(record.webhookAt, undefined);
+    const plain = new ExtensionUpgradeSurface(harness.ports, { releaseManifest: manifest });
+    try {
+      assert.equal(await plain.dispatchReleaseGateWebhooks(), 0);
+    } finally {
+      plain.close();
+    }
+    const withoutWebhook = new ExtensionUpgradeSurface(harness.ports, {
+      releaseManifest: manifest,
+      releaseGate: { actions: ['updated'] },
+    });
+    try {
+      assert.equal(await withoutWebhook.dispatchReleaseGateWebhooks(), 0);
+    } finally {
+      withoutWebhook.close();
+    }
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate webhooks skip approvals outside their request window and report open deadlines as null', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  harness.configured.set('monitor', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-webhook-window-'));
+  const manifest = join(dir, 'releases.json');
+  const events: Array<{ slotId: string; expiresAt: number | null }> = [];
+  let clock = 1_000;
+  const open = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: { actions: ['updated'] },
+    releaseGateFile: join(dir, EXTENSION_RELEASE_GATE_FILE),
+    releaseGateWebhook: (event) => {
+      events.push({ slotId: event.slotId, expiresAt: event.expiresAt });
+    },
+    now: () => clock,
+  });
+  try {
+    writeManifest(manifest, {
+      ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' },
+      monitor: { version: '1.0.0', entry: 'monitor/1.0.0/index.js' },
+    });
+    await open.refreshReleases();
+    writeManifest(manifest, {
+      ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' },
+      monitor: { version: '2.0.0', entry: 'monitor/2.0.0/index.js' },
+    });
+    await open.refreshReleases();
+    clock = 500;
+    assert.equal(await open.dispatchReleaseGateWebhooks(), 0);
+    clock = 1_000;
+    assert.equal(await open.dispatchReleaseGateWebhooks(), 2);
+    assert.deepEqual(events, [
+      { slotId: 'ai', expiresAt: null },
+      { slotId: 'monitor', expiresAt: null },
+    ]);
+  } finally {
+    open.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const ttlDir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-webhook-ttl-'));
+  const ttlManifest = join(ttlDir, 'releases.json');
+  const ttlEvents: string[] = [];
+  const ttl = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: ttlManifest,
+    releaseGate: { actions: ['updated'], ttlMs: 60_000 },
+    releaseGateFile: join(ttlDir, EXTENSION_RELEASE_GATE_FILE),
+    releaseGateWebhook: (event) => {
+      ttlEvents.push(event.approvalId);
+    },
+    now: () => clock,
+  });
+  try {
+    writeManifest(ttlManifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await ttl.refreshReleases();
+    writeManifest(ttlManifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await ttl.refreshReleases();
+    clock = 60_999;
+    assert.equal(await ttl.dispatchReleaseGateWebhooks(), 1);
+    assert.equal(ttlEvents.length, 1);
+    assert.equal(ttl.releases()!.gate!.approvals[0]?.webhookAt, 60_999);
+  } finally {
+    ttl.close();
+    rmSync(ttlDir, { recursive: true, force: true });
+  }
+  const expiredDir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-webhook-expired-'));
+  const expiredManifest = join(expiredDir, 'releases.json');
+  const expiredEvents: string[] = [];
+  clock = 1_000;
+  const expired = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: expiredManifest,
+    releaseGate: { actions: ['updated'], ttlMs: 60_000 },
+    releaseGateFile: join(expiredDir, EXTENSION_RELEASE_GATE_FILE),
+    releaseGateWebhook: (event) => {
+      expiredEvents.push(event.approvalId);
+    },
+    now: () => clock,
+  });
+  try {
+    writeManifest(expiredManifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await expired.refreshReleases();
+    writeManifest(expiredManifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await expired.refreshReleases();
+    clock = 61_000;
+    assert.equal(await expired.dispatchReleaseGateWebhooks(), 0);
+    assert.deepEqual(expiredEvents, []);
+    assert.equal(expired.releases()!.gate!.approvals[0]?.webhookAt, undefined);
+  } finally {
+    expired.close();
+    rmSync(expiredDir, { recursive: true, force: true });
+  }
+});
+
+test('release gate callbacks deduplicate concurrent deliveries of one callback id', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-callback-dedupe-'));
+  const manifest = join(dir, 'releases.json');
+  const surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: { actions: ['updated'], ttlMs: 60_000 },
+    releaseGateFile: join(dir, EXTENSION_RELEASE_GATE_FILE),
+    releaseGateCallbackToken: 'dedupe-secret',
+    now: () => 1_000,
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await surface.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await surface.refreshReleases();
+    const pending = surface.releases()!.gate!.approvals[0]!;
+    const body = { callbackId: 'cb-dup', decision: 'approve', decidedBy: 'ext@corp' };
+    const [first, second] = await Promise.all([
+      surface.callbackReleaseGate(pending.id, body, 'dedupe-secret'),
+      surface.callbackReleaseGate(pending.id, body, 'dedupe-secret'),
+    ]);
+    assert.equal(first.replayed, false);
+    assert.equal(second.replayed, true);
+    assert.deepEqual(second.receipt, first.receipt);
+    assert.equal(first.approval.signoffs.length, 1);
+    assert.equal(first.approval.callbackReceipts?.length, 1);
+    assert.equal(second.approval.callbackReceipts?.length, 1);
+    assert.equal(first.approval.state, 'applied');
+    const stored = JSON.parse(readFileSync(join(dir, EXTENSION_RELEASE_GATE_FILE), 'utf8')) as {
+      records: Array<{ callbackReceipts?: Array<{ callbackId: string }> }>;
+    };
+    assert.deepEqual(
+      stored.records[0]?.callbackReceipts?.map((receipt) => receipt.callbackId),
+      ['cb-dup'],
+    );
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate callbacks authenticate, apply decisions and answer receipt replays', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  harness.configured.set('monitor', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-callback-'));
+  const manifest = join(dir, 'releases.json');
+  const gateFile = join(dir, EXTENSION_RELEASE_GATE_FILE);
+  const clock = 1_000;
+  const surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: { actions: ['updated'], ttlMs: 60_000 },
+    releaseGateFile: gateFile,
+    releaseGateCallbackToken: 'gate-secret',
+    now: () => clock,
+  });
+  try {
+    writeManifest(manifest, {
+      ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' },
+      monitor: { version: '1.0.0', entry: 'monitor/1.0.0/index.js' },
+    });
+    await surface.refreshReleases();
+    writeManifest(manifest, {
+      ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' },
+      monitor: { version: '2.0.0', entry: 'monitor/2.0.0/index.js' },
+    });
+    await surface.refreshReleases();
+    const [aiPending, monitorPending] = surface.releases()!.gate!.approvals;
+    const expectNovaError = (code: string) => (error: unknown) =>
+      error instanceof NovaError && error.code === code;
+    await assert.rejects(
+      surface.callbackReleaseGate(
+        aiPending!.id,
+        { callbackId: 'cb-1', decision: 'approve' },
+        null,
+      ),
+      expectNovaError('E_UNAUTHORIZED'),
+    );
+    await assert.rejects(
+      surface.callbackReleaseGate(
+        aiPending!.id,
+        { callbackId: 'cb-1', decision: 'approve' },
+        '',
+      ),
+      expectNovaError('E_UNAUTHORIZED'),
+    );
+    await assert.rejects(
+      surface.callbackReleaseGate(
+        aiPending!.id,
+        { callbackId: 'cb-1', decision: 'approve' },
+        'wrong-secret',
+      ),
+      expectNovaError('E_UNAUTHORIZED'),
+    );
+    await assert.rejects(
+      surface.callbackReleaseGate(
+        aiPending!.id,
+        { callbackId: 'cb-1', decision: 'allow' },
+        'gate-secret',
+      ),
+      expectNovaError('E_VALIDATION_FAILED'),
+    );
+    await assert.rejects(
+      surface.callbackReleaseGate(
+        'missing-approval',
+        { callbackId: 'cb-1', decision: 'approve' },
+        'gate-secret',
+      ),
+      expectNovaError('E_NOT_FOUND'),
+    );
+    const approved = await surface.callbackReleaseGate(
+      aiPending!.id,
+      { callbackId: 'cb-ai', decision: 'approve', decidedBy: 'ext@corp', reason: 'external ok' },
+      'gate-secret',
+    );
+    assert.equal(approved.replayed, false);
+    assert.deepEqual(approved.receipt, {
+      callbackId: 'cb-ai',
+      decision: 'approve',
+      receivedAt: 1_000,
+      decidedBy: 'ext@corp',
+      reason: 'external ok',
+    });
+    assert.equal(approved.approval.state, 'applied');
+    assert.deepEqual(approved.approval.callbackReceipts, [approved.receipt]);
+    const replay = await surface.callbackReleaseGate(
+      aiPending!.id,
+      { callbackId: 'cb-ai', decision: 'approve', decidedBy: 'ext@corp', reason: 'external ok' },
+      'gate-secret',
+    );
+    assert.equal(replay.replayed, true);
+    assert.deepEqual(replay.receipt, approved.receipt);
+    assert.equal(replay.approval.signoffs.length, 1);
+    assert.equal(replay.approval.state, 'applied');
+    await assert.rejects(
+      surface.callbackReleaseGate(
+        aiPending!.id,
+        { callbackId: 'cb-other', decision: 'reject' },
+        'gate-secret',
+      ),
+      expectNovaError('E_EXTENSION_APPROVAL_STATE'),
+    );
+    const rejected = await surface.callbackReleaseGate(
+      monitorPending!.id,
+      { callbackId: 'cb-mon', decision: 'reject', reason: 'no' },
+      'gate-secret',
+    );
+    assert.equal(rejected.replayed, false);
+    assert.equal(rejected.approval.state, 'rejected');
+    assert.deepEqual(rejected.approval.callbackReceipts, [
+      { callbackId: 'cb-mon', decision: 'reject', receivedAt: 1_000, reason: 'no' },
+    ]);
+    const rejectedReplay = await surface.callbackReleaseGate(
+      monitorPending!.id,
+      { callbackId: 'cb-mon', decision: 'reject' },
+      'gate-secret',
+    );
+    assert.equal(rejectedReplay.replayed, true);
+    assert.deepEqual(rejectedReplay.receipt, rejected.receipt);
+    const stored = JSON.parse(readFileSync(gateFile, 'utf8')) as {
+      records: readonly ReleaseGateApprovalRecord[];
+    };
+    assert.deepEqual(stored.records[0]?.callbackReceipts, [approved.receipt]);
+    assert.deepEqual(stored.records[1]?.callbackReceipts, rejected.approval.callbackReceipts);
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const noTokenDir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-callback-nokey-'));
+  const noTokenSurface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: join(noTokenDir, 'releases.json'),
+    releaseGate: { actions: ['updated'] },
+  });
+  try {
+    await assert.rejects(
+      noTokenSurface.callbackReleaseGate(
+        'any-id',
+        { callbackId: 'cb', decision: 'approve' },
+        'token',
+      ),
+      (error: unknown) =>
+        error instanceof NovaError &&
+        error.code === 'E_EXTENSION_RELEASE_CALLBACK_UNAVAILABLE',
+    );
+  } finally {
+    noTokenSurface.close();
+    rmSync(noTokenDir, { recursive: true, force: true });
+  }
+});
+
+test('release gate callbacks keep partial quorum receipts and refuse expired approvals', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-callback-quorum-'));
+  const manifest = join(dir, 'releases.json');
+  const gateFile = join(dir, EXTENSION_RELEASE_GATE_FILE);
+  let clock = 1_000;
+  const surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: { actions: ['updated'], ttlMs: 60_000, quorum: 2 },
+    releaseGateFile: gateFile,
+    releaseGateCallbackToken: 'quorum-secret',
+    now: () => clock,
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await surface.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await surface.refreshReleases();
+    const pending = surface.releases()!.gate!.approvals[0]!;
+    const first = await surface.callbackReleaseGate(
+      pending.id,
+      { callbackId: 'cb-alice', decision: 'approve', decidedBy: 'alice' },
+      'quorum-secret',
+    );
+    assert.equal(first.replayed, false);
+    assert.equal(first.approval.state, 'pending');
+    assert.equal(first.approval.signoffs.length, 1);
+    assert.equal(first.approval.callbackReceipts?.length, 1);
+    const firstReplay = await surface.callbackReleaseGate(
+      pending.id,
+      { callbackId: 'cb-alice', decision: 'approve', decidedBy: 'alice' },
+      'quorum-secret',
+    );
+    assert.equal(firstReplay.replayed, true);
+    assert.equal(firstReplay.approval.signoffs.length, 1);
+    assert.equal(firstReplay.approval.callbackReceipts?.length, 1);
+    const second = await surface.callbackReleaseGate(
+      pending.id,
+      { callbackId: 'cb-bob', decision: 'approve', decidedBy: 'bob' },
+      'quorum-secret',
+    );
+    assert.equal(second.replayed, false);
+    assert.equal(second.approval.state, 'applied');
+    assert.equal(second.approval.signoffs.length, 2);
+    assert.deepEqual(
+      second.approval.callbackReceipts?.map((receipt) => receipt.callbackId),
+      ['cb-alice', 'cb-bob'],
+    );
+    writeManifest(manifest, { ai: { version: '3.0.0', entry: 'ai/3.0.0/index.js' } });
+    clock = 61_000;
+    await surface.refreshReleases();
+    clock = 121_000;
+    const expiredId = surface.releases()!.gate!.approvals[1]!.id;
+    await assert.rejects(
+      surface.callbackReleaseGate(
+        expiredId,
+        { callbackId: 'cb-expired', decision: 'approve', decidedBy: 'carol' },
+        'quorum-secret',
+      ),
+      (error: unknown) =>
+        error instanceof NovaError && error.code === 'E_EXTENSION_RELEASE_APPROVAL_EXPIRED',
+    );
+    const expired = surface.releases()!.gate!.approvals[1]!;
+    assert.equal(expired.state, 'expired');
+    assert.equal(expired.callbackReceipts, undefined);
+    await assert.rejects(
+      surface.callbackReleaseGate(
+        expiredId,
+        { callbackId: 'cb-expired', decision: 'approve', decidedBy: 'carol' },
+        'quorum-secret',
+      ),
+      (error: unknown) =>
+        error instanceof NovaError && error.code === 'E_EXTENSION_APPROVAL_STATE',
+    );
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate webhook and callback options validate and wire through the server', async () => {
+  const webhook = (): void => {};
+  const parsed = parseExtensionReleaseOptions({
+    manifest: '/var/lib/novadb/releases.json',
+    webhook,
+    callbackToken: 'http-secret',
+  });
+  assert.equal(parsed?.webhook, webhook);
+  assert.equal(parsed?.callbackToken, 'http-secret');
+  assert.equal(
+    parseExtensionReleaseOptions({ manifest: 'releases.json', webhook: null })?.webhook,
+    undefined,
+  );
+  assert.equal(
+    parseExtensionReleaseOptions({ manifest: 'releases.json', callbackToken: null })?.callbackToken,
+    undefined,
+  );
+  assert.throws(
+    () => parseExtensionReleaseOptions({ manifest: 'releases.json', webhook: 'nope' }),
+    (error: unknown) =>
+      error instanceof ConfigError && error.path === 'extensionReleases.webhook',
+  );
+  assert.throws(
+    () => parseExtensionReleaseOptions({ manifest: 'releases.json', callbackToken: '' }),
+    (error: unknown) =>
+      error instanceof ConfigError && error.path === 'extensionReleases.callbackToken',
+  );
+  assert.throws(
+    () => parseExtensionReleaseOptions({ manifest: 'releases.json', callbackToken: 5 }),
+    (error: unknown) =>
+      error instanceof ConfigError && error.path === 'extensionReleases.callbackToken',
+  );
+  assert.throws(
+    () =>
+      parseExtensionReleaseOptions({
+        manifest: 'releases.json',
+        callbackToken: 'x'.repeat(257),
+      }),
+    (error: unknown) =>
+      error instanceof ConfigError && error.path === 'extensionReleases.callbackToken',
+  );
+  const harness = createPorts();
+  assert.throws(
+    () =>
+      new ExtensionUpgradeSurface(harness.ports, {
+        releaseGateWebhook: 'nope' as unknown as () => void,
+      }),
+    (error: unknown) =>
+      error instanceof ConfigError && error.path === 'extensionUpgrades.releaseGateWebhook',
+  );
+  assert.throws(
+    () =>
+      new ExtensionUpgradeSurface(harness.ports, {
+        releaseGateCallbackToken: '',
+      }),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.path === 'extensionUpgrades.releaseGateCallbackToken',
+  );
+  const inert = new ExtensionUpgradeSurface(harness.ports, {
+    releaseGateWebhook: null,
+    releaseGateCallbackToken: null,
+  });
+  try {
+    assert.equal(await inert.dispatchReleaseGateWebhooks(), 0);
+  } finally {
+    inert.close();
+  }
+
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-webhook-http-'));
+  const manifest = join(dir, 'releases.json');
+  const delivered: Array<{ readonly slotId: string }> = [];
+  const ts = await start({
+    ports: harness.ports,
+    dir,
+    releases: {
+      manifest,
+      pollMs: 5,
+      gate: { actions: ['updated'], ttlMs: 60_000 },
+      webhook: (event) => {
+        delivered.push({ slotId: event.slotId });
+      },
+      callbackToken: 'http-secret',
+    },
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await call(ts.base, 'POST', '/control/extensions/releases/refresh');
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    const held = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.equal(held.outcomes[0]?.action, 'failed');
+    await call(ts.base, 'POST', '/control/extensions/releases/start');
+    await waitFor(() => delivered.length === 1, 2000);
+    const approvals = approvalsOf(
+      await call(ts.base, 'GET', '/control/extensions/releases/approvals'),
+    );
+    const pending = approvals[0]!;
+    assert.equal(typeof pending.webhookAt, 'number');
+    assert.equal(pending.callbackReceipts, undefined);
+    const missingToken = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/releases/approvals/${pending.id}/callback`,
+      { callbackId: 'http-cb-1', decision: 'approve' },
+    );
+    assertProblem(missingToken, 401, 'E_UNAUTHORIZED');
+    const wrongToken = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/releases/approvals/${pending.id}/callback`,
+      { callbackId: 'http-cb-1', decision: 'approve' },
+      { 'x-novadb-callback-token': 'wrong' },
+    );
+    assertProblem(wrongToken, 401, 'E_UNAUTHORIZED');
+    const badBody = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/releases/approvals/${pending.id}/callback`,
+      { callbackId: '', decision: 'approve' },
+      { 'x-novadb-callback-token': 'http-secret' },
+    );
+    assertProblem(badBody, 400, 'E_VALIDATION_FAILED');
+    const unknown = await call(
+      ts.base,
+      'POST',
+      '/control/extensions/releases/approvals/missing-id/callback',
+      { callbackId: 'http-cb-missing', decision: 'approve' },
+      { 'x-novadb-callback-token': 'http-secret' },
+    );
+    assertProblem(unknown, 404, 'E_NOT_FOUND');
+    const callbackBody = {
+      callbackId: 'http-cb-1',
+      decision: 'approve',
+      decidedBy: 'external-ops',
+      reason: 'ticket CHG-1',
+    };
+    const approved = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/releases/approvals/${pending.id}/callback`,
+      callbackBody,
+      { 'x-novadb-callback-token': 'http-secret' },
+    );
+    const results = resultsOf(approved);
+    assert.equal(results['replayed'], false);
+    const receipt = results['receipt'] as Record<string, unknown>;
+    assert.equal(receipt['callbackId'], 'http-cb-1');
+    assert.equal(receipt['decision'], 'approve');
+    assert.equal(receipt['decidedBy'], 'external-ops');
+    assert.equal(receipt['reason'], 'ticket CHG-1');
+    assert.equal(typeof receipt['receivedAt'], 'number');
+    assert.equal(approvalOf(approved).state, 'applied');
+    const replayed = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/releases/approvals/${pending.id}/callback`,
+      callbackBody,
+      { 'x-novadb-callback-token': 'http-secret' },
+    );
+    assert.equal(resultsOf(replayed)['replayed'], true);
+    const conflicting = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/releases/approvals/${pending.id}/callback`,
+      { callbackId: 'http-cb-2', decision: 'reject' },
+      { 'x-novadb-callback-token': 'http-secret' },
+    );
+    assertProblem(conflicting, 409, 'E_EXTENSION_APPROVAL_STATE');
+    await call(ts.base, 'POST', '/control/extensions/releases/stop');
+  } finally {
+    await ts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  const noTokenDir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-callback-http-nokey-'));
+  const noTokenTs = await start({
+    ports: harness.ports,
+    dir: noTokenDir,
+    releases: {
+      manifest: join(noTokenDir, 'releases.json'),
+      gate: { actions: ['updated'] },
+    },
+  });
+  try {
+    const unavailable = await call(
+      noTokenTs.base,
+      'POST',
+      '/control/extensions/releases/approvals/any-id/callback',
+      { callbackId: 'http-cb', decision: 'approve' },
+    );
+    assertProblem(unavailable, 503, 'E_EXTENSION_RELEASE_CALLBACK_UNAVAILABLE');
+  } finally {
+    await noTokenTs.close();
+    rmSync(noTokenDir, { recursive: true, force: true });
   }
 });

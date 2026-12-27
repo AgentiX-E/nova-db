@@ -22,6 +22,11 @@
  * before `expiresAt`, the highest reached level is delivered once and recorded
  * as `escalatedLevel`/`escalatedAt`, skipping levels that were missed while
  * the clock jumped ahead.
+ * An outbound webhook delivery timestamp (`webhookAt`) records that a newly
+ * opened pending record was announced to an external approval system, and
+ * `callbackReceipts` keep the idempotency keys and decisions of authenticated
+ * callbacks from that system so a replayed callback answers its stored
+ * receipt instead of applying the decision twice.
  * Approvals live in an atomically replaced JSON checkpoint scoped to the
  * manifest path and bounded to the newest records.
  *
@@ -55,6 +60,9 @@ export const MAX_EXTENSION_RELEASE_GATE_FREEZE_WINDOWS = 16;
 
 /** Largest number of ordered escalation steps one approval policy may declare. */
 export const MAX_EXTENSION_RELEASE_GATE_ESCALATIONS = 8;
+
+/** Largest number of external callback receipts kept on one approval record. */
+export const MAX_EXTENSION_RELEASE_GATE_CALLBACK_RECEIPTS = 10;
 
 /** UTC minutes in one day; freeze window bounds are minute offsets into a UTC day. */
 const MINUTES_PER_DAY = 1_440;
@@ -92,6 +100,15 @@ export const EXTENSION_RELEASE_GATE_STATES = Object.freeze([
 
 export type ExtensionReleaseGateState = (typeof EXTENSION_RELEASE_GATE_STATES)[number];
 
+/** Closed set of decisions an external approval system may callback with. */
+export const EXTENSION_RELEASE_GATE_CALLBACK_DECISIONS = Object.freeze([
+  'approve',
+  'reject',
+] as const);
+
+export type ExtensionReleaseGateCallbackDecision =
+  (typeof EXTENSION_RELEASE_GATE_CALLBACK_DECISIONS)[number];
+
 const MAX_DECIDED_BY_LENGTH = 64;
 const MAX_REASON_LENGTH = 512;
 const MAX_ERROR_LENGTH = 1024;
@@ -114,6 +131,14 @@ const RULE_KEYS = new Set(['actions', 'slots', 'minMajorDelta', 'toMajorAtLeast'
 const FREEZE_WINDOW_KEYS = new Set(['days', 'startMinute', 'endMinute']);
 const ESCALATION_STEP_KEYS = new Set(['beforeMs']);
 const DECISION_BODY_KEYS = new Set(['decidedBy', 'reason']);
+const CALLBACK_BODY_KEYS = new Set(['callbackId', 'decision', 'decidedBy', 'reason']);
+const CALLBACK_RECEIPT_KEYS = new Set([
+  'callbackId',
+  'decision',
+  'receivedAt',
+  'decidedBy',
+  'reason',
+]);
 
 /** Strict semantic version; only `major.minor.patch[-prerelease][+build]` parses a major. */
 const RELEASE_GATE_SEMVER_PATTERN =
@@ -229,6 +254,29 @@ export interface ExtensionReleaseGateSignoff {
   readonly reason?: string;
 }
 
+/** Receipt persisted for one accepted external approval callback. */
+export interface ExtensionReleaseGateCallbackReceipt {
+  /** Caller-supplied idempotency key of the callback. */
+  readonly callbackId: string;
+  /** Decision requested by the external approval system. */
+  readonly decision: ExtensionReleaseGateCallbackDecision;
+  /** Epoch ms when the callback was received. */
+  readonly receivedAt: number;
+  /** External actor that decided, when named by the callback. */
+  readonly decidedBy?: string;
+  /** Optional external comment carried by the callback. */
+  readonly reason?: string;
+}
+
+/** Validated body of an external release approval callback. */
+export interface ExtensionReleaseGateCallbackBody {
+  /** Caller-supplied idempotency key; a replay returns the stored receipt. */
+  readonly callbackId: string;
+  readonly decision: ExtensionReleaseGateCallbackDecision;
+  readonly decidedBy?: string;
+  readonly reason?: string;
+}
+
 /** One durable approval record for a manifest-driven upgrade target. */
 export interface ExtensionReleaseGateRecord {
   readonly id: string;
@@ -251,6 +299,10 @@ export interface ExtensionReleaseGateRecord {
   readonly escalatedLevel?: number;
   /** Epoch ms when the highest escalation level was delivered. */
   readonly escalatedAt?: number;
+  /** Epoch ms when the outbound webhook for the opened record was delivered. */
+  readonly webhookAt?: number;
+  /** Receipts of external approval callbacks accepted for this record, oldest first. */
+  readonly callbackReceipts?: readonly ExtensionReleaseGateCallbackReceipt[];
   /** Sign-offs recorded so far, oldest first. */
   readonly signoffs: readonly ExtensionReleaseGateSignoff[];
   readonly decidedAt?: number;
@@ -711,32 +763,74 @@ export function parseExtensionReleaseGateDecisionBody(
   for (const key of Object.keys(body)) {
     if (!DECISION_BODY_KEYS.has(key)) invalid(`body.${key} is not a supported field`);
   }
-  const decidedByValue = body['decidedBy'];
-  let decidedBy: string | undefined;
-  if (decidedByValue !== undefined) {
-    if (
-      !isNonEmptyString(decidedByValue) ||
-      decidedByValue.length > MAX_DECIDED_BY_LENGTH
-    ) {
-      invalid(
-        `body.decidedBy must be a non-empty string of at most ${MAX_DECIDED_BY_LENGTH} characters`,
-      );
-    }
-    decidedBy = decidedByValue;
-  }
-  const reasonValue = body['reason'];
-  let reason: string | undefined;
-  if (reasonValue !== undefined) {
-    if (!isNonEmptyString(reasonValue) || reasonValue.length > MAX_REASON_LENGTH) {
-      invalid(
-        `body.reason must be a non-empty string of at most ${MAX_REASON_LENGTH} characters`,
-      );
-    }
-    reason = reasonValue;
-  }
+  const decidedBy = parseOptionalDecidedBy(body['decidedBy']);
+  const reason = parseOptionalReason(body['reason']);
   return {
     ...(decidedBy === undefined ? {} : { decidedBy }),
     ...(reason === undefined ? {} : { reason }),
+  };
+}
+
+function isCallbackDecision(value: unknown): value is ExtensionReleaseGateCallbackDecision {
+  return (
+    typeof value === 'string' &&
+    (EXTENSION_RELEASE_GATE_CALLBACK_DECISIONS as readonly string[]).includes(value)
+  );
+}
+
+function parseOptionalDecidedBy(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (!isNonEmptyString(value) || value.length > MAX_DECIDED_BY_LENGTH) {
+    invalid(
+      `body.decidedBy must be a non-empty string of at most ${MAX_DECIDED_BY_LENGTH} characters`,
+    );
+  }
+  return value;
+}
+
+function parseOptionalReason(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (!isNonEmptyString(value) || value.length > MAX_REASON_LENGTH) {
+    invalid(`body.reason must be a non-empty string of at most ${MAX_REASON_LENGTH} characters`);
+  }
+  return value;
+}
+
+/** Validate the required `{ callbackId, decision }` body of an external approval callback. */
+export function parseExtensionReleaseGateCallbackBody(
+  body: unknown,
+): ExtensionReleaseGateCallbackBody {
+  if (!isPlainObject(body)) invalid('body must be a JSON object');
+  for (const key of Object.keys(body)) {
+    if (!CALLBACK_BODY_KEYS.has(key)) invalid(`body.${key} is not a supported field`);
+  }
+  const callbackId = body['callbackId'];
+  if (!isNonEmptyString(callbackId) || callbackId.length > MAX_ID_LENGTH) {
+    invalid(
+      `body.callbackId must be a non-empty string of at most ${MAX_ID_LENGTH} characters`,
+    );
+  }
+  const decision = body['decision'];
+  if (!isCallbackDecision(decision)) invalid('body.decision must be approve or reject');
+  const decidedBy = parseOptionalDecidedBy(body['decidedBy']);
+  const reason = parseOptionalReason(body['reason']);
+  return {
+    callbackId,
+    decision,
+    ...(decidedBy === undefined ? {} : { decidedBy }),
+    ...(reason === undefined ? {} : { reason }),
+  };
+}
+
+function cloneCallbackReceipt(
+  receipt: ExtensionReleaseGateCallbackReceipt,
+): ExtensionReleaseGateCallbackReceipt {
+  return {
+    callbackId: receipt.callbackId,
+    decision: receipt.decision,
+    receivedAt: receipt.receivedAt,
+    ...(receipt.decidedBy === undefined ? {} : { decidedBy: receipt.decidedBy }),
+    ...(receipt.reason === undefined ? {} : { reason: receipt.reason }),
   };
 }
 
@@ -767,6 +861,10 @@ function cloneGateRecord(record: ExtensionReleaseGateRecord): ExtensionReleaseGa
       ? {}
       : { escalatedLevel: record.escalatedLevel }),
     ...(record.escalatedAt === undefined ? {} : { escalatedAt: record.escalatedAt }),
+    ...(record.webhookAt === undefined ? {} : { webhookAt: record.webhookAt }),
+    ...(record.callbackReceipts === undefined
+      ? {}
+      : { callbackReceipts: record.callbackReceipts.map(cloneCallbackReceipt) }),
     ...(record.decidedAt === undefined ? {} : { decidedAt: record.decidedAt }),
     ...(record.decidedBy === undefined ? {} : { decidedBy: record.decidedBy }),
     ...(record.reason === undefined ? {} : { reason: record.reason }),
@@ -808,6 +906,59 @@ function parseGateSignoffs(value: unknown): ExtensionReleaseGateSignoff[] | null
   return signoffs;
 }
 
+function parseGateCallbackReceipt(value: unknown): ExtensionReleaseGateCallbackReceipt | null {
+  if (!isPlainObject(value)) return null;
+  for (const key of Object.keys(value)) {
+    if (!CALLBACK_RECEIPT_KEYS.has(key)) return null;
+  }
+  const callbackId = value['callbackId'];
+  const decision = value['decision'];
+  const receivedAt = value['receivedAt'];
+  const decidedBy = value['decidedBy'];
+  const reason = value['reason'];
+  if (!isNonEmptyString(callbackId) || callbackId.length > MAX_ID_LENGTH) return null;
+  if (!isCallbackDecision(decision)) return null;
+  if (!isSafeNonNegativeInteger(receivedAt)) return null;
+  if (
+    decidedBy !== undefined &&
+    (!isNonEmptyString(decidedBy) || decidedBy.length > MAX_DECIDED_BY_LENGTH)
+  ) {
+    return null;
+  }
+  if (reason !== undefined && (!isNonEmptyString(reason) || reason.length > MAX_REASON_LENGTH)) {
+    return null;
+  }
+  return {
+    callbackId,
+    decision,
+    receivedAt,
+    ...(decidedBy === undefined ? {} : { decidedBy }),
+    ...(reason === undefined ? {} : { reason }),
+  };
+}
+
+function parseGateCallbackReceipts(
+  value: unknown,
+): ExtensionReleaseGateCallbackReceipt[] | null | undefined {
+  if (value === undefined) return undefined;
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.length > MAX_EXTENSION_RELEASE_GATE_CALLBACK_RECEIPTS
+  ) {
+    return null;
+  }
+  const receipts: ExtensionReleaseGateCallbackReceipt[] = [];
+  const seen = new Set<string>();
+  for (const raw of value) {
+    const receipt = parseGateCallbackReceipt(raw);
+    if (receipt === null || seen.has(receipt.callbackId)) return null;
+    seen.add(receipt.callbackId);
+    receipts.push(receipt);
+  }
+  return receipts;
+}
+
 function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
   if (!isPlainObject(value)) return null;
   const id = value['id'];
@@ -824,6 +975,7 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
   const remindedAt = value['remindedAt'];
   const escalatedLevel = value['escalatedLevel'];
   const escalatedAt = value['escalatedAt'];
+  const webhookAt = value['webhookAt'];
   const decidedAt = value['decidedAt'];
   const decidedBy = value['decidedBy'];
   const reason = value['reason'];
@@ -872,6 +1024,10 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
         escalatedAt < requestedAt ||
         escalatedAt > expiresAt)) ||
     (escalatedLevel === undefined) !== (escalatedAt === undefined) ||
+    (webhookAt !== undefined &&
+      (!isSafeNonNegativeInteger(webhookAt) ||
+        webhookAt < requestedAt ||
+        (expiresAt !== undefined && webhookAt > expiresAt))) ||
     (decidedAt !== undefined && !isSafeNonNegativeInteger(decidedAt)) ||
     (decidedBy !== undefined &&
       (!isNonEmptyString(decidedBy) || decidedBy.length > MAX_DECIDED_BY_LENGTH)) ||
@@ -882,6 +1038,13 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
   }
   const signoffs = parseGateSignoffs(value['signoffs']);
   if (signoffs === null) return null;
+  const callbackReceipts = parseGateCallbackReceipts(value['callbackReceipts']);
+  if (
+    callbackReceipts === null ||
+    callbackReceipts?.some((receipt) => receipt.receivedAt < requestedAt) === true
+  ) {
+    return null;
+  }
   return {
     id,
     slotId,
@@ -898,6 +1061,8 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
     ...(remindedAt === undefined ? {} : { remindedAt }),
     ...(escalatedLevel === undefined ? {} : { escalatedLevel }),
     ...(escalatedAt === undefined ? {} : { escalatedAt }),
+    ...(webhookAt === undefined ? {} : { webhookAt }),
+    ...(callbackReceipts === undefined ? {} : { callbackReceipts }),
     ...(decidedAt === undefined ? {} : { decidedAt }),
     ...(decidedBy === undefined ? {} : { decidedBy }),
     ...(reason === undefined ? {} : { reason }),

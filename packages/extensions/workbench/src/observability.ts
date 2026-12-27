@@ -552,6 +552,22 @@ export interface WorkbenchExtensionReleaseSignoffObservation {
   readonly reason: string | null;
 }
 
+/** Decision requested by one external approval callback. */
+export type WorkbenchExtensionReleaseCallbackDecision = 'approve' | 'reject';
+
+/** Receipt persisted for one accepted external approval callback. */
+export interface WorkbenchExtensionReleaseCallbackReceiptObservation {
+  /** Caller-supplied idempotency key of the callback. */
+  readonly callbackId: string;
+  readonly decision: WorkbenchExtensionReleaseCallbackDecision;
+  /** Epoch ms when the callback was received. */
+  readonly receivedAt: number;
+  /** External actor that decided, or `null` when unnamed. */
+  readonly decidedBy: string | null;
+  /** External comment carried by the callback, or `null` when none. */
+  readonly reason: string | null;
+}
+
 /** One manifest-driven upgrade target held for operator approval. */
 export interface WorkbenchExtensionReleaseApprovalObservation {
   readonly id: string;
@@ -573,6 +589,10 @@ export interface WorkbenchExtensionReleaseApprovalObservation {
   readonly escalatedLevel: number | null;
   /** Epoch ms when the highest escalation level was delivered, or `null` when none. */
   readonly escalatedAt: number | null;
+  /** Epoch ms when the outbound approval webhook was delivered, or `null` when not yet. */
+  readonly webhookAt: number | null;
+  /** Receipts of external approval callbacks accepted for this record, oldest first. */
+  readonly callbackReceipts: readonly WorkbenchExtensionReleaseCallbackReceiptObservation[];
   /** Sign-offs recorded so far, oldest first. */
   readonly signoffs: readonly WorkbenchExtensionReleaseSignoffObservation[];
   readonly decidedAt: number | null;

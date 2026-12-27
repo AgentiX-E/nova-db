@@ -6626,6 +6626,53 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6cx corrections (release approval webhooks and callbacks)
+
+- **Record fields.** `ExtensionReleaseGateRecord` gains optional `webhookAt` (safe non-negative integer not before
+  `requestedAt` and never after `expiresAt` when a deadline exists) and `callbackReceipts` (one to ten unique
+  `{ callbackId, decision, receivedAt, decidedBy?, reason? }` entries with `receivedAt >= requestedAt` and the
+  closed key set). Cloning, checkpoint writes and strict reads preserve both; any malformed receipt or timestamp
+  drops the whole record.
+- **Body parser.** `parseExtensionReleaseGateCallbackBody` validates the closed set `{ callbackId, decision,
+  decidedBy?, reason? }`, rejects unknown keys, empty or overlong `callbackId`, decisions outside
+  `approve`/`reject`, and malformed optional fields with `E_VALIDATION_FAILED`; `EXTENSION_RELEASE_GATE_CALLBACK_DECISIONS`
+  and `MAX_EXTENSION_RELEASE_GATE_CALLBACK_RECEIPTS` are exported.
+- **Outbound webhooks.** `ExtensionUpgradeSurfaceOptions.releaseGateWebhook` (server
+  `extensionReleases.webhook`) receives `ExtensionReleaseGateWebhook` payloads with `expiresAt: number | null`.
+  `dispatchReleaseGateWebhooks()` skips non-pending records, records already delivered, records whose `requestedAt`
+  is in the future and records at or past `expiresAt`; a successful callback persists `webhookAt = now` when the
+  record is still pending. Synchronous throws and asynchronous rejections are swallowed and retried later; external
+  concurrent calls share `#webhookRun`; a synchronous reentrant call from inside the callback returns 0; the
+  release watcher timer starts when a deadline or webhook is configured and dispatches on the polling interval.
+- **Inbound callbacks.** `callbackReleaseGate(approvalId, body, token)` and `POST
+  /control/extensions/releases/approvals/:approvalId/callback` require `callbackToken` /
+  `releaseGateCallbackToken` (non-empty string up to 256 characters, otherwise `E_EXTENSION_RELEASE_CALLBACK_UNAVAILABLE`
+  503), compare `x-novadb-callback-token` with SHA-256 plus `timingSafeEqual`, return `E_UNAUTHORIZED` 401 for a
+  missing or wrong token, `E_VALIDATION_FAILED` 400 for malformed bodies, `E_NOT_FOUND` 404 for unknown ids and
+  `E_EXTENSION_APPROVAL_STATE` 409 for a non-pending record with a new `callbackId`. Replays of a stored
+  `callbackId` answer `{ approval, receipt, replayed: true }`; concurrent deliveries of one `callbackId` share one
+  in-flight run via `#releaseGateCallbackRuns` so a callback is applied and receipted exactly once. `approve` and
+  `reject` delegates to the local decision methods, and accepted receipts are persisted in `callbackReceipts`.
+- **Observation and Workbench.** `extension-observation.ts` projects `webhookAt` and `callbackReceipts` (optional
+  actor and reason become `null`); the Workbench observations add
+  `WorkbenchExtensionReleaseCallbackReceiptObservation` and `WorkbenchExtensionReleaseCallbackDecision`, and
+  `ui/app.mjs` appends `[webhook <ISO>]` and `[callback <decision> <ISO>]` to pending rows.
+- **Tests and evidence.** `release-gate.test.ts` (15 tests) adds the callback body matrix, durable receipt and
+  `webhookAt` round-trip and malformed receipt cases; `extension-releases.test.ts` (50 tests) adds webhook delivery
+  with retry/restart/decision suppression/window skips/open deadlines, authenticated callbacks with replay receipts,
+  partial quorum and expiry refusal, concurrent `callbackId` deduplication, option validation and server HTTP
+  wiring; observation fixtures carry receipts with and without optional fields. Full `npm run verify` exits 0 with
+  1511 tests (1510 pass, one `psql` skip, 0 fail), 165/165 files at or above 95% on every dimension (133 at 100
+  percent; `release-gate.ts`, `extension-upgrades.ts`, `extension-observation.ts`, `index.ts` and `observability.ts`
+  are all 100/100/100/100), `lint: 389 modules clean` and `layout-gate: 11 documented packages checked, 0 known
+  deviations`; `npm run verify:sparql` exits 0 with unchanged readings. Honest remaining: target-date one-off freeze
+  windows and per-rule/per-slot freeze windows, timezone-local schedule expressions, change path conditions, full
+  policy expressions (Rego/CEL style), cross-node aggregation of manifest differences and release approvals, durable
+  histogram aggregation across nodes, cross-process observation push/forwarding, rolling-upgrade batch
+  recomputation from dependency order and health probes, auto-recovery backoff and cross-node coordination, the
+  distributed consensus ledger, the D-O3 experiment coverage gates, Workbench/AI endpoint ablations and the npm
+  release.
+
 ## D-N6cw corrections (release approval escalation ladder)
 
 - **Policy shape.** `release-gate.ts` accepts an optional `escalations` list of one to eight `{ beforeMs }` steps

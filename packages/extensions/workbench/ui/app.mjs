@@ -1550,6 +1550,17 @@ function renderReleaseApprovals(release) {
         approval.escalatedAt !== undefined
           ? ` [escalated L${approval.escalatedLevel} ${new Date(approval.escalatedAt).toISOString()}]`
           : '';
+      const webhook =
+        approval.state === 'pending' &&
+        approval.webhookAt !== null &&
+        approval.webhookAt !== undefined
+          ? ` [webhook ${new Date(approval.webhookAt).toISOString()}]`
+          : '';
+      const callbackReceipts = approval.callbackReceipts ?? [];
+      const callback =
+        callbackReceipts.length === 0
+          ? ''
+          : ` [callback ${callbackReceipts[callbackReceipts.length - 1].decision} ${new Date(callbackReceipts[callbackReceipts.length - 1].receivedAt).toISOString()}]`;
       const decided =
         approval.decidedAt === null
           ? signoffs.length === 0
@@ -1563,8 +1574,8 @@ function renderReleaseApprovals(release) {
         approval.action,
         `${approval.toVersion} (${approval.toEntry})`,
         approval.error === null
-          ? `${stateLabel}${expiry}${reminded}${escalated}`
-          : `${stateLabel}${expiry}${reminded}${escalated}: ${approval.error}`,
+          ? `${stateLabel}${expiry}${reminded}${escalated}${webhook}${callback}`
+          : `${stateLabel}${expiry}${reminded}${escalated}${webhook}${callback}: ${approval.error}`,
         decided,
       ];
     }),

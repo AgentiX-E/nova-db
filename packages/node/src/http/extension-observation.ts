@@ -429,6 +429,14 @@ function projectReleaseApproval(
     remindedAt: record.remindedAt ?? null,
     escalatedLevel: record.escalatedLevel ?? null,
     escalatedAt: record.escalatedAt ?? null,
+    webhookAt: record.webhookAt ?? null,
+    callbackReceipts: (record.callbackReceipts ?? []).map((receipt) => ({
+      callbackId: receipt.callbackId,
+      decision: receipt.decision,
+      receivedAt: receipt.receivedAt,
+      decidedBy: receipt.decidedBy ?? null,
+      reason: receipt.reason ?? null,
+    })),
     signoffs: record.signoffs.map((signoff) => ({
       decidedBy: signoff.decidedBy ?? null,
       decidedAt: signoff.decidedAt,

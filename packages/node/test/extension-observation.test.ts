@@ -273,6 +273,20 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
         decidedAt: 660,
         decidedBy: 'ops',
         reason: 'maintenance window',
+        callbackReceipts: [
+          {
+            callbackId: 'cb-1',
+            decision: 'approve',
+            receivedAt: 659,
+            decidedBy: 'sre',
+            reason: 'checked',
+          },
+          {
+            callbackId: 'cb-2',
+            decision: 'approve',
+            receivedAt: 660,
+          },
+        ],
       },
       {
         id: 'rel-approval-2',
@@ -289,6 +303,7 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
         remindedAt: 28000,
         escalatedLevel: 1,
         escalatedAt: 29000,
+        webhookAt: 27000,
         signoffs: [{ decidedAt: 700 }],
       },
       {
@@ -354,6 +369,23 @@ function fakeReleaseGateObservation(): NonNullable<
         remindedAt: null,
         escalatedLevel: null,
         escalatedAt: null,
+        webhookAt: null,
+        callbackReceipts: [
+          {
+            callbackId: 'cb-1',
+            decision: 'approve',
+            receivedAt: 659,
+            decidedBy: 'sre',
+            reason: 'checked',
+          },
+          {
+            callbackId: 'cb-2',
+            decision: 'approve',
+            receivedAt: 660,
+            decidedBy: null,
+            reason: null,
+          },
+        ],
         signoffs: [
           { decidedBy: 'sre', decidedAt: 658, reason: 'checked' },
           { decidedBy: 'ops', decidedAt: 660, reason: 'maintenance window' },
@@ -378,6 +410,8 @@ function fakeReleaseGateObservation(): NonNullable<
         remindedAt: 28000,
         escalatedLevel: 1,
         escalatedAt: 29000,
+        webhookAt: 27000,
+        callbackReceipts: [],
         signoffs: [{ decidedBy: null, decidedAt: 700, reason: null }],
         decidedAt: null,
         decidedBy: null,
@@ -399,6 +433,8 @@ function fakeReleaseGateObservation(): NonNullable<
         remindedAt: null,
         escalatedLevel: null,
         escalatedAt: null,
+        webhookAt: null,
+        callbackReceipts: [],
         signoffs: [],
         decidedAt: null,
         decidedBy: null,

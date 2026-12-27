@@ -166,6 +166,16 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
         remindedAt: null,
         escalatedLevel: null,
         escalatedAt: null,
+        webhookAt: null,
+        callbackReceipts: [
+          {
+            callbackId: 'cb-1',
+            decision: 'approve',
+            receivedAt: 659,
+            decidedBy: 'sre',
+            reason: 'checked',
+          },
+        ],
         signoffs: [
           { decidedBy: 'sre', decidedAt: 658, reason: 'checked' },
           { decidedBy: 'ops', decidedAt: 660, reason: 'window' },
@@ -190,6 +200,8 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
         remindedAt: 28000,
         escalatedLevel: 1,
         escalatedAt: 29000,
+        webhookAt: 27000,
+        callbackReceipts: [],
         signoffs: [{ decidedBy: 'sre', decidedAt: 700, reason: null }],
         decidedAt: null,
         decidedBy: null,
