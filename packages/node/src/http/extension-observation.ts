@@ -30,7 +30,10 @@ import type {
   WorkbenchExtensionReleaseGateObservation,
   WorkbenchExtensionReleaseGateRuleObservation,
   WorkbenchExtensionReleaseGateSigningKeyObservation,
+  WorkbenchExtensionReleaseGateWebhookRecipientObservation,
   WorkbenchExtensionReleaseGateWebhookSigningObservation,
+  WorkbenchExtensionReleaseReminderDeadLetterObservation,
+  WorkbenchExtensionReleaseEscalationDeadLetterObservation,
   WorkbenchExtensionReleaseHistoryEntryObservation,
   WorkbenchExtensionReleaseObservation,
   WorkbenchExtensionReleaseSigningKeyRevocationObservation,
@@ -445,6 +448,22 @@ function projectReleaseApproval(
       failedAt: letter.failedAt,
       nextRedriveAt: letter.nextRedriveAt ?? null,
     })),
+    reminderRedrives: record.reminderRedrives ?? 0,
+    escalationRedrives: record.escalationRedrives ?? 0,
+    reminderDeadLetter:
+      record.reminderDeadLetter === undefined
+        ? null
+        : {
+            attempts: record.reminderDeadLetter.attempts,
+            failedAt: record.reminderDeadLetter.failedAt,
+            nextRedriveAt: record.reminderDeadLetter.nextRedriveAt ?? null,
+          },
+    escalationDeadLetters: (record.escalationDeadLetters ?? []).map((letter) => ({
+      level: letter.level,
+      attempts: letter.attempts,
+      failedAt: letter.failedAt,
+      nextRedriveAt: letter.nextRedriveAt ?? null,
+    })),
     callbackReceipts: (record.callbackReceipts ?? []).map((receipt) => ({
       callbackId: receipt.callbackId,
       decision: receipt.decision,
@@ -553,7 +572,16 @@ function projectReleaseGate(
         : {
             delayMs: gate.deadLetterRedrive.delayMs,
             maxRedrives: gate.deadLetterRedrive.maxRedrives,
+            backoffMultiplier: gate.deadLetterRedrive.backoffMultiplier,
+            maxDelayMs: gate.deadLetterRedrive.maxDelayMs,
           },
+    webhooks: gate.webhooks.map(
+      (recipient): WorkbenchExtensionReleaseGateWebhookRecipientObservation => ({
+        id: recipient.id,
+        when: recipient.when ?? null,
+        template: recipient.template ?? null,
+      }),
+    ),
     freezeWindows: gate.freezeWindows.map(projectReleaseGateFreezeWindow),
     managedFreezeWindows: gate.managedFreezeWindows.map((record) => ({
       id: record.id,

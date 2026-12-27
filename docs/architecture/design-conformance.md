@@ -6654,6 +6654,79 @@ document faces over committed ontology records, with an `ontology` startup block
   routing and broadcast templates, cross-host consensus, the D-O3 experiment coverage gates, Workbench/AI
   endpoint ablations and the npm release remain open.
 
+## D-N6di corrections (exponential redrive backoff, callback dead letters and webhook routing templates)
+
+- **Exponential redrive policy.** `release-gate.ts` (re-exported from `index.ts`) extends the
+  automatic dead-letter redrive policy with closed fields `backoffMultiplier` (integer 1..10,
+  default 2) and `maxDelayMs` (integer 0..3600000, default 3600000), materialized on the resolved
+  policy. New constants `DEFAULT/MAX_EXTENSION_RELEASE_GATE_DEAD_LETTER_REDRIVE_MULTIPLIER`
+  (2/10), `DEFAULT_EXTENSION_RELEASE_GATE_DEAD_LETTER_REDRIVE_MAX_DELAY_MS` (3600000),
+  `MAX_EXTENSION_RELEASE_GATE_ESCALATION_DEAD_LETTERS` (8),
+  `MAX_EXTENSION_RELEASE_GATE_WEBHOOK_TEMPLATE_LENGTH` (1024) and
+  `EXTENSION_RELEASE_GATE_WEBHOOK_TEMPLATE_PLACEHOLDERS` are exported.
+  `extensionReleaseGateRedriveDelay(policy, spentRedrives)` returns
+  `delayMs * backoffMultiplier ** spentRedrives` clamped to `maxDelayMs` by iterative
+  multiplication, keeping every allowed budget exact and overflow-free; webhook dead-letter redrive
+  scheduling uses it, and `releases().gate.deadLetterRedrive` reports the full policy.
+- **Reminder and escalation callback dead letters.** Records add `reminderDeadLetter`
+  (`{ attempts, failedAt, nextRedriveAt? }`), `escalationDeadLetters` (ascending unique levels),
+  `reminderRedrives` and `escalationRedrives` (`ExtensionReleaseGateReminderDeadLetter`,
+  `ExtensionReleaseGateEscalationDeadLetter`). When a reminder or escalation callback exhausts
+  `releaseGateRetry`, the failure parks as a dead letter (with `nextRedriveAt` only when a redrive
+  policy exists, budget remains and the instant lies before `expiresAt`). At the start of each
+  reminder and escalation sweep, `#redriveDueCallbackDeadLetters` clears due reminder dead letters
+  together with the exhausted retry and increments `reminderRedrives`; for due escalation levels it
+  removes those letters, drops the retry when it targets a due level, increments
+  `escalationRedrives` by the number of due levels and keeps not-yet-due letters. A successful
+  reminder delivery clears `reminderRetry` and `reminderDeadLetter`; a successful escalation
+  delivery at `reached` removes dead letters and the retry at or below `reached`. `parseGateRecord`
+  accepts the new fields only when consistent: attempts within retry bounds, `failedAt` in
+  `[requestedAt, expiresAt]`, `nextRedriveAt` at or after `failedAt` and within the deadline,
+  escalation levels above `escalatedLevel`, redrive budgets respected, and any active retry
+  matching a parked letter without `nextAttemptAt`.
+- **Selective webhook routing and broadcast templates.** `extension-upgrades.ts` accepts webhook
+  recipients as bare callbacks or descriptors `{ id?, callback, when?, template? }`
+  (`ExtensionReleaseGateWebhookRecipientOptions`, `ExtensionReleaseGateWebhookRecipientInput`,
+  `ExtensionReleaseGateWebhookInput`, `ResolvedExtensionReleaseGateWebhookRecipient`).
+  `parseExtensionReleaseGateWebhookRecipients(value, path)` validates up to 8 recipients, assigns
+  `recipient-<index>` to bare callbacks, validates ids against
+  `[A-Za-z0-9][A-Za-z0-9._:-]{0,63}` rejecting duplicates, compiles `when` with
+  `parseReleaseGateCondition` and validates `template` with
+  `parseExtensionReleaseGateWebhookTemplate` (non-empty, at most 1024 characters, only closed
+  placeholders `approvalId`, `slotId`, `action`, `fromVersion`, `fromEntry`, `toVersion`, `toEntry`,
+  `requestedAt`, `expiresAt`, `quorum`, `signoffs`; unknown or malformed placeholders fail). At
+  dispatch time each recipient route is evaluated over the record facts: only matching recipients
+  receive the payload, a record with no matching recipient is marked `webhookAt` without delivery,
+  and deliveries receive `delivery.recipientId` plus the rendered `delivery.message`
+  (`renderExtensionReleaseGateWebhookTemplate`, `null` facts render as an empty string).
+  `releases().gate.webhooks` reports `{ id, when?, template? }` per recipient; observations and
+  Workbench render the backoff policy, broadcast ids and callback dead letters.
+
+- **Tests and evidence.** `release-gate.test.ts` grows from 33 to 36 tests (backoff policy closed
+  validation and `extensionReleaseGateRedriveDelay` sequence, ceiling, zero and boundary matrix;
+  template validation and closed rendering; callback dead-letter parsing, cloning and malformed
+  matrix including non-object letters); `extension-releases.test.ts` grows from 86 to 96 tests
+  (exponential webhook redrive with ceiling and summary reporting; selective routing, template
+  messages and unmatched-record completion; recipient descriptor closed validation; reminder
+  dead-letter parking, redrive and clearing on delivery; escalation dead-letter parking, redrive
+  and clearing when a higher level delivers; escalation clearing without a redrive policy;
+  callback redrive skipping terminal, expired and not-yet-due records; routing completion
+  tolerating a record pruned mid-dispatch); `extension-observation.test.ts` grows from 11 to 12
+  tests (callback dead letters, redrive backoff and webhook routing projection); Workbench
+  observability fixtures are updated. Full `npm run verify` exits 0 with 1597 tests (1596 pass,
+  one `psql` skip, 0 fail), 168/168 files at or above 95% on every dimension (136 at 100%;
+  `release-gate.ts`, `extension-observation.ts`, `observability.ts` and `index.ts` are
+  100/100/100/100, `extension-upgrades.ts` 100/100/100/100, `server.ts`
+  99.62/99.62/100/98.64), `lint: 395 modules clean`, `layout-gate: 11 documented packages
+  checked, 0 known deviations`; `npm run verify:sparql` exits 0 with unchanged readings.
+
+- **Honest remaining.** Exponential redrive backoff, reminder/escalation callback dead letters and
+  bounded automatic redrive, selective webhook routing and broadcast templates are now covered for
+  release approval notifications; cross-host lease/consensus ledgers, window archiving and policy
+  aggregation, built-in notification transports (email/IM/SMTP), distributed ledger consensus and a
+  SuperAdmin control plane, the D-O3 experiment coverage gates, Workbench/AI endpoint ablations and
+  the npm release remain open.
+
 ## D-N6dh corrections (signing key expiry, revocation audit and timestamp tolerance)
 
 - **Key expiry and verification policy.** `release-gate.ts` (re-exported from `index.ts`) adds

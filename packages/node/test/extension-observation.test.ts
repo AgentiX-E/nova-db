@@ -255,6 +255,7 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
     signingRevocations: [],
     signatureToleranceMs: 300_000,
     deadLetterRedrive: null,
+    webhooks: [],
     managedFreezeWindows: [],
     freezeWindows: [
       { days: [0, 6], startMinute: 0, endMinute: 1440, slots: ['ai'] },
@@ -368,6 +369,7 @@ function fakeReleaseGateObservation(): NonNullable<
     signingRevocations: [],
     signatureToleranceMs: 300_000,
     deadLetterRedrive: null,
+    webhooks: [],
     freezeWindows: [
       {
         days: [0, 6],
@@ -461,6 +463,10 @@ function fakeReleaseGateObservation(): NonNullable<
         escalatedAt: null,
         webhookAt: null,
         webhookDeadLetters: [],
+        reminderRedrives: 0,
+        escalationRedrives: 0,
+        reminderDeadLetter: null,
+        escalationDeadLetters: [],
         callbackReceipts: [
           {
             callbackId: 'cb-1',
@@ -503,6 +509,10 @@ function fakeReleaseGateObservation(): NonNullable<
         escalatedAt: 29000,
         webhookAt: 27000,
         webhookDeadLetters: [],
+        reminderRedrives: 0,
+        escalationRedrives: 0,
+        reminderDeadLetter: null,
+        escalationDeadLetters: [],
         callbackReceipts: [],
         signoffs: [{ decidedBy: null, decidedAt: 700, reason: null }],
         decidedAt: null,
@@ -527,6 +537,10 @@ function fakeReleaseGateObservation(): NonNullable<
         escalatedAt: null,
         webhookAt: null,
         webhookDeadLetters: [],
+        reminderRedrives: 0,
+        escalationRedrives: 0,
+        reminderDeadLetter: null,
+        escalationDeadLetters: [],
         callbackReceipts: [],
         signoffs: [],
         decidedAt: null,
@@ -1357,7 +1371,7 @@ test('observeExtensionLifecycle projects webhook signing keys and dead-lettered 
       { keyId: 'k0', revokedAt: 3_000 },
     ],
     signatureToleranceMs: 90_000,
-    deadLetterRedrive: { delayMs: 100, maxRedrives: 2 },
+    deadLetterRedrive: { delayMs: 100, maxRedrives: 2, backoffMultiplier: 3, maxDelayMs: 500, },
     approvals: base.approvals.map((approval, index) =>
       index === 1 ? { ...approval, webhookDeadLetters: deadLetters } : approval,
     ),
@@ -1382,6 +1396,8 @@ test('observeExtensionLifecycle projects webhook signing keys and dead-lettered 
   assert.deepEqual(observation.releases?.gate?.deadLetterRedrive, {
     delayMs: 100,
     maxRedrives: 2,
+    backoffMultiplier: 3,
+    maxDelayMs: 500,
   });
   assert.notEqual(
     observation.releases?.gate?.deadLetterRedrive,
@@ -1417,4 +1433,80 @@ test('observeExtensionLifecycle projects webhook signing keys and dead-lettered 
     true,
   );
   assert.equal(observation.releases?.gate?.signatureToleranceMs, 90_000);
+});
+
+test('observeExtensionLifecycle projects callback dead letters, redrive backoff and webhook routing', () => {
+  const base = fakeReleaseGate();
+  const gate: NonNullable<ExtensionReleaseStatus['gate']> = {
+    ...base,
+    deadLetterRedrive: {
+      delayMs: 100,
+      maxRedrives: 2,
+      backoffMultiplier: 3,
+      maxDelayMs: 500,
+    },
+    webhooks: [
+      { id: 'ops', when: 'slot == "ai"', template: '{{slotId}} {{action}}' },
+      { id: 'all' },
+    ],
+    approvals: base.approvals.map((approval, index) =>
+      index === 1
+        ? {
+            ...approval,
+            reminderRedrives: 1,
+            escalationRedrives: 2,
+            reminderDeadLetter: { attempts: 2, failedAt: 28_000 },
+            escalationDeadLetters: [
+              { level: 1, attempts: 2, failedAt: 29_000, nextRedriveAt: 30_000 },
+              { level: 2, attempts: 1, failedAt: 29_500 },
+            ],
+          }
+        : approval,
+    ),
+  };
+  const observation = observeExtensionLifecycle({
+    lifecycle: null,
+    upgrades: fakeUpgrades(
+      'active',
+      [],
+      '/etc/nova/releases.json',
+      [],
+      fakeReleaseDiff('/etc/nova/releases.json'),
+      fakeReleaseHistory(),
+      gate,
+    ),
+  });
+  assert.ok(observation !== null);
+  assert.deepEqual(observation.releases?.gate?.deadLetterRedrive, {
+    delayMs: 100,
+    maxRedrives: 2,
+    backoffMultiplier: 3,
+    maxDelayMs: 500,
+  });
+  assert.deepEqual(observation.releases?.gate?.webhooks, [
+    { id: 'ops', when: 'slot == "ai"', template: '{{slotId}} {{action}}' },
+    { id: 'all', when: null, template: null },
+  ]);
+  assert.notEqual(
+    observation.releases?.gate?.deadLetterRedrive,
+    gate.deadLetterRedrive,
+  );
+  assert.notEqual(observation.releases?.gate?.webhooks, gate.webhooks);
+  const plain = observation.releases?.gate?.approvals[0];
+  assert.equal(plain?.reminderRedrives, 0);
+  assert.equal(plain?.escalationRedrives, 0);
+  assert.equal(plain?.reminderDeadLetter, null);
+  assert.deepEqual(plain?.escalationDeadLetters, []);
+  const parked = observation.releases?.gate?.approvals[1];
+  assert.equal(parked?.reminderRedrives, 1);
+  assert.equal(parked?.escalationRedrives, 2);
+  assert.deepEqual(parked?.reminderDeadLetter, {
+    attempts: 2,
+    failedAt: 28_000,
+    nextRedriveAt: null,
+  });
+  assert.deepEqual(parked?.escalationDeadLetters, [
+    { level: 1, attempts: 2, failedAt: 29_000, nextRedriveAt: 30_000 },
+    { level: 2, attempts: 1, failedAt: 29_500, nextRedriveAt: null },
+  ]);
 });

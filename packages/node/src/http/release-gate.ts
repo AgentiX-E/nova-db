@@ -141,6 +141,47 @@ export const DEFAULT_EXTENSION_RELEASE_GATE_DEAD_LETTER_MAX_REDRIVES = 3;
 /** Largest number of automatic redrives one dead-lettered recipient may spend. */
 export const MAX_EXTENSION_RELEASE_GATE_DEAD_LETTER_MAX_REDRIVES = 10;
 
+/** Default multiplier applied to the redrive delay after each spent redrive. */
+export const DEFAULT_EXTENSION_RELEASE_GATE_DEAD_LETTER_REDRIVE_MULTIPLIER = 2;
+
+/** Largest multiplier a dead-letter redrive policy may configure. */
+export const MAX_EXTENSION_RELEASE_GATE_DEAD_LETTER_REDRIVE_MULTIPLIER = 10;
+
+/** Default ceiling of one exponentially backed-off redrive delay, in ms. */
+export const DEFAULT_EXTENSION_RELEASE_GATE_DEAD_LETTER_REDRIVE_MAX_DELAY_MS =
+  MAX_EXTENSION_RELEASE_GATE_DEAD_LETTER_REDRIVE_DELAY_MS;
+
+/** Largest number of additional escalation dead letters kept on one approval record. */
+export const MAX_EXTENSION_RELEASE_GATE_ESCALATION_DEAD_LETTERS =
+  MAX_EXTENSION_RELEASE_GATE_ESCALATIONS;
+
+/** Longest webhook broadcast message template a recipient may declare. */
+export const MAX_EXTENSION_RELEASE_GATE_WEBHOOK_TEMPLATE_LENGTH = 1024;
+
+/** Closed placeholder names a webhook broadcast template may reference. */
+export const EXTENSION_RELEASE_GATE_WEBHOOK_TEMPLATE_PLACEHOLDERS = Object.freeze([
+  'approvalId',
+  'slotId',
+  'action',
+  'fromVersion',
+  'fromEntry',
+  'toVersion',
+  'toEntry',
+  'requestedAt',
+  'expiresAt',
+  'quorum',
+  'signoffs',
+] as const);
+
+export type ExtensionReleaseGateWebhookTemplatePlaceholder =
+  (typeof EXTENSION_RELEASE_GATE_WEBHOOK_TEMPLATE_PLACEHOLDERS)[number];
+
+/** Closed pattern for webhook recipient identifiers. */
+const WEBHOOK_RECIPIENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+
+/** Default recipient id assigned to a bare callback without an explicit id. */
+const DEFAULT_WEBHOOK_RECIPIENT_ID_PREFIX = 'recipient-';
+
 /** Default tolerated clock skew between a webhook signature timestamp and now, in ms. */
 export const DEFAULT_EXTENSION_RELEASE_GATE_SIGNATURE_TOLERANCE_MS = 300_000;
 
@@ -282,18 +323,46 @@ export interface ResolvedExtensionReleaseGateRetryPolicy {
   readonly backoffMs: number;
 }
 
-/** Automatic redrive policy for dead-lettered webhook recipients. */
+/** Automatic redrive policy for dead-lettered webhook and callback deliveries. */
 export interface ExtensionReleaseGateDeadLetterRedrivePolicy {
   /** Delay in ms after parking before one automatic redrive; defaults to 60000. */
   readonly delayMs?: number;
   /** Maximum automatic redrives per recipient; defaults to 3. */
   readonly maxRedrives?: number;
+  /** Multiplier applied to the delay after each spent redrive; defaults to 2. */
+  readonly backoffMultiplier?: number;
+  /** Ceiling of one exponentially backed-off redrive delay in ms; defaults to 3600000. */
+  readonly maxDelayMs?: number;
 }
 
 /** Normalized dead-letter redrive policy with defaults materialized. */
 export interface ResolvedExtensionReleaseGateDeadLetterRedrivePolicy {
   readonly delayMs: number;
   readonly maxRedrives: number;
+  readonly backoffMultiplier: number;
+  readonly maxDelayMs: number;
+}
+
+/** One reminder callback parked in the dead-letter queue after exhausting retries. */
+export interface ExtensionReleaseGateReminderDeadLetter {
+  /** Failed reminder attempts spent before the reminder was parked. */
+  readonly attempts: number;
+  /** Epoch ms when the final reminder attempt failed. */
+  readonly failedAt: number;
+  /** Epoch ms when the next automatic redrive may run; omitted without a budget or policy. */
+  readonly nextRedriveAt?: number;
+}
+
+/** One escalation level parked in the dead-letter queue after exhausting retries. */
+export interface ExtensionReleaseGateEscalationDeadLetter {
+  /** One-based escalation level whose attempts were exhausted. */
+  readonly level: number;
+  /** Failed escalation attempts spent before the level was parked. */
+  readonly attempts: number;
+  /** Epoch ms when the final escalation attempt failed. */
+  readonly failedAt: number;
+  /** Epoch ms when the next automatic redrive may run; omitted without a budget or policy. */
+  readonly nextRedriveAt?: number;
 }
 
 /** Failed attempts of one reminder delivery and the next allowed retry instant. */
@@ -546,10 +615,14 @@ export interface ExtensionReleaseGateWebhookSignature {
 export interface ExtensionReleaseGateWebhookDeliveryContext {
   /** Zero-based recipient index. */
   readonly recipient: number;
+  /** Configured recipient id, `recipient-<index>` for bare callbacks. */
+  readonly recipientId: string;
   /** One-based delivery attempt for this recipient. */
   readonly attempt: number;
   /** Signature computed with the active key, when signing is configured. */
   readonly signature?: ExtensionReleaseGateWebhookSignature;
+  /** Rendered broadcast message of the recipient template, when declared. */
+  readonly message?: string;
 }
 
 /** One webhook recipient parked in the dead-letter queue after exhausting retries. */
@@ -562,6 +635,16 @@ export interface ExtensionReleaseGateWebhookDeadLetter {
   readonly failedAt: number;
   /** Epoch ms when the next automatic redrive may run; omitted without a budget or policy. */
   readonly nextRedriveAt?: number;
+}
+
+/** Public summary of one configured webhook recipient without its callback. */
+export interface ExtensionReleaseGateWebhookRecipientSummary {
+  /** Configured recipient id, `recipient-<index>` for bare callbacks. */
+  readonly id: string;
+  /** Declared route condition source, when the recipient filters records. */
+  readonly when?: string;
+  /** Declared broadcast message template, when the recipient renders one. */
+  readonly template?: string;
 }
 
 /** Public summary of configured webhook signing keys (never exposes secrets). */
@@ -677,6 +760,14 @@ export interface ExtensionReleaseGateRecord {
   readonly reminderRetry?: ExtensionReleaseGateDeliveryRetry;
   /** Failed escalation attempts for the current target level. */
   readonly escalationRetry?: ExtensionReleaseGateEscalationRetry;
+  /** Automatic redrives already spent on the reminder callback of this record. */
+  readonly reminderRedrives?: number;
+  /** Automatic redrives already started for escalation callbacks of this record. */
+  readonly escalationRedrives?: number;
+  /** Reminder callback parked in the dead-letter queue after exhausting retries. */
+  readonly reminderDeadLetter?: ExtensionReleaseGateReminderDeadLetter;
+  /** Escalation levels parked in the dead-letter queue, ordered by level. */
+  readonly escalationDeadLetters?: readonly ExtensionReleaseGateEscalationDeadLetter[];
   /** Per-recipient delivery progress of the outbound webhook, ordered by recipient. */
   readonly webhookDeliveries?: readonly ExtensionReleaseGateWebhookDelivery[];
   /** Dead-lettered webhook recipients waiting for an operator replay, ordered by recipient. */
@@ -788,8 +879,10 @@ export interface ExtensionReleaseGateSummary {
   readonly signingRevocations: readonly ExtensionReleaseSigningKeyRevocation[];
   /** Tolerated signature timestamp skew in ms exposed to webhook receivers. */
   readonly signatureToleranceMs: number;
-  /** Configured automatic redrive policy for dead-lettered recipients, or `null` when off. */
+  /** Configured automatic redrive policy for dead-lettered deliveries, or `null` when off. */
   readonly deadLetterRedrive: ResolvedExtensionReleaseGateDeadLetterRedrivePolicy | null;
+  /** Configured outbound webhook recipients without callbacks, in dispatch order. */
+  readonly webhooks: readonly ExtensionReleaseGateWebhookRecipientSummary[];
   /** Operator-managed freeze windows stored in the shared control-plane ledger. */
   readonly managedFreezeWindows: readonly ExtensionReleaseFreezeWindowRecord[];
   /** Conditional rules that can widen the gate or raise its quorum. */
@@ -1606,10 +1699,18 @@ export function parseExtensionReleaseGateDeadLetterRedrivePolicy(
 ): ResolvedExtensionReleaseGateDeadLetterRedrivePolicy | null {
   if (value === undefined || value === null) return null;
   if (!isPlainObject(value)) {
-    throw new ConfigError(path, 'must be an object with optional "delayMs" and "maxRedrives" fields');
+    throw new ConfigError(
+      path,
+      'must be an object with optional "delayMs", "maxRedrives", "backoffMultiplier" and "maxDelayMs" fields',
+    );
   }
   for (const key of Object.keys(value)) {
-    if (key !== 'delayMs' && key !== 'maxRedrives') {
+    if (
+      key !== 'delayMs' &&
+      key !== 'maxRedrives' &&
+      key !== 'backoffMultiplier' &&
+      key !== 'maxDelayMs'
+    ) {
       throw new ConfigError(`${path}.${key}`, 'is not a supported dead-letter redrive field');
     }
   }
@@ -1645,7 +1746,132 @@ export function parseExtensionReleaseGateDeadLetterRedrivePolicy(
     }
     maxRedrives = rawMax;
   }
-  return Object.freeze({ delayMs, maxRedrives });
+  const rawMultiplier = value['backoffMultiplier'];
+  let backoffMultiplier = DEFAULT_EXTENSION_RELEASE_GATE_DEAD_LETTER_REDRIVE_MULTIPLIER;
+  if (rawMultiplier !== undefined) {
+    if (
+      typeof rawMultiplier !== 'number' ||
+      !Number.isInteger(rawMultiplier) ||
+      rawMultiplier < 1 ||
+      rawMultiplier > MAX_EXTENSION_RELEASE_GATE_DEAD_LETTER_REDRIVE_MULTIPLIER
+    ) {
+      throw new ConfigError(
+        `${path}.backoffMultiplier`,
+        `must be an integer in [1, ${MAX_EXTENSION_RELEASE_GATE_DEAD_LETTER_REDRIVE_MULTIPLIER}]`,
+      );
+    }
+    backoffMultiplier = rawMultiplier;
+  }
+  const rawMaxDelay = value['maxDelayMs'];
+  let maxDelayMs = DEFAULT_EXTENSION_RELEASE_GATE_DEAD_LETTER_REDRIVE_MAX_DELAY_MS;
+  if (rawMaxDelay !== undefined) {
+    if (
+      typeof rawMaxDelay !== 'number' ||
+      !Number.isInteger(rawMaxDelay) ||
+      rawMaxDelay < 0 ||
+      rawMaxDelay > MAX_EXTENSION_RELEASE_GATE_DEAD_LETTER_REDRIVE_DELAY_MS
+    ) {
+      throw new ConfigError(
+        `${path}.maxDelayMs`,
+        `must be an integer in [0, ${MAX_EXTENSION_RELEASE_GATE_DEAD_LETTER_REDRIVE_DELAY_MS}]`,
+      );
+    }
+    maxDelayMs = rawMaxDelay;
+  }
+  return Object.freeze({ delayMs, maxRedrives, backoffMultiplier, maxDelayMs });
+}
+
+/**
+ * Delay in ms before the next automatic redrive after `spentRedrives` already
+ * spent: `delayMs * backoffMultiplier ** spentRedrives`, capped at `maxDelayMs`.
+ * Iterative clamping keeps the result exact and overflow-free for every
+ * allowed policy and budget.
+ */
+export function extensionReleaseGateRedriveDelay(
+  policy: ResolvedExtensionReleaseGateDeadLetterRedrivePolicy,
+  spentRedrives: number,
+): number {
+  let delay = Math.min(policy.delayMs, policy.maxDelayMs);
+  for (let index = 0; index < spentRedrives; index += 1) {
+    delay = Math.min(delay * policy.backoffMultiplier, policy.maxDelayMs);
+  }
+  return delay;
+}
+
+/** Validate one webhook broadcast message template at configuration time. */
+export function parseExtensionReleaseGateWebhookTemplate(
+  value: unknown,
+  path: string,
+): string {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > MAX_EXTENSION_RELEASE_GATE_WEBHOOK_TEMPLATE_LENGTH
+  ) {
+    throw new ConfigError(
+      path,
+      `must be a non-empty string of at most ${MAX_EXTENSION_RELEASE_GATE_WEBHOOK_TEMPLATE_LENGTH} characters`,
+    );
+  }
+  let cursor = 0;
+  const placeholderPattern = /\{\{([A-Za-z][A-Za-z0-9]*)\}\}/g;
+  let match: RegExpExecArray | null = placeholderPattern.exec(value);
+  while (match !== null) {
+    const between = value.slice(cursor, match.index);
+    if (between.includes('{{') || between.includes('}}')) {
+      throw new ConfigError(path, `has a malformed placeholder near index ${cursor}`);
+    }
+    const name = match[1]!;
+    if (!(EXTENSION_RELEASE_GATE_WEBHOOK_TEMPLATE_PLACEHOLDERS as readonly string[]).includes(name)) {
+      throw new ConfigError(`${path}`, `references unknown placeholder ${name}`);
+    }
+    cursor = match.index + match[0].length;
+    match = placeholderPattern.exec(value);
+  }
+  const rest = value.slice(cursor);
+  if (rest.includes('{{') || rest.includes('}}')) {
+    throw new ConfigError(path, `has a malformed placeholder near index ${cursor}`);
+  }
+  return value;
+}
+
+/** Webhook fields a broadcast message template may interpolate. */
+export interface ExtensionReleaseGateWebhookTemplateData {
+  readonly approvalId: string;
+  readonly slotId: string;
+  readonly action: ExtensionReleaseGateAction;
+  readonly fromVersion: string | null;
+  readonly fromEntry: string | null;
+  readonly toVersion: string;
+  readonly toEntry: string;
+  readonly requestedAt: number;
+  readonly expiresAt: number | null;
+  readonly quorum: number;
+  readonly signoffs: number;
+}
+
+/** Render a validated webhook broadcast template against one webhook payload. */
+export function renderExtensionReleaseGateWebhookTemplate(
+  template: string,
+  webhook: ExtensionReleaseGateWebhookTemplateData,
+): string {
+  return template.replace(/\{\{([A-Za-z][A-Za-z0-9]*)\}\}/g, (_match, name: string) => {
+    const values: Readonly<Record<string, string | number | null>> = {
+      approvalId: webhook.approvalId,
+      slotId: webhook.slotId,
+      action: webhook.action,
+      fromVersion: webhook.fromVersion,
+      fromEntry: webhook.fromEntry,
+      toVersion: webhook.toVersion,
+      toEntry: webhook.toEntry,
+      requestedAt: webhook.requestedAt,
+      expiresAt: webhook.expiresAt,
+      quorum: webhook.quorum,
+      signoffs: webhook.signoffs,
+    };
+    const value = values[name];
+    return value === null ? '' : String(value);
+  });
 }
 
 /** Hex HMAC-SHA256 of the timestamp, a dot, and the JSON webhook payload. */
@@ -2056,6 +2282,27 @@ function cloneEscalationRetry(
   };
 }
 
+function cloneReminderDeadLetter(
+  letter: ExtensionReleaseGateReminderDeadLetter,
+): ExtensionReleaseGateReminderDeadLetter {
+  return {
+    attempts: letter.attempts,
+    failedAt: letter.failedAt,
+    ...(letter.nextRedriveAt === undefined ? {} : { nextRedriveAt: letter.nextRedriveAt }),
+  };
+}
+
+function cloneEscalationDeadLetter(
+  letter: ExtensionReleaseGateEscalationDeadLetter,
+): ExtensionReleaseGateEscalationDeadLetter {
+  return {
+    level: letter.level,
+    attempts: letter.attempts,
+    failedAt: letter.failedAt,
+    ...(letter.nextRedriveAt === undefined ? {} : { nextRedriveAt: letter.nextRedriveAt }),
+  };
+}
+
 function cloneGateRecord(record: ExtensionReleaseGateRecord): ExtensionReleaseGateRecord {
   return {
     id: record.id,
@@ -2089,6 +2336,18 @@ function cloneGateRecord(record: ExtensionReleaseGateRecord): ExtensionReleaseGa
     ...(record.escalationRetry === undefined
       ? {}
       : { escalationRetry: cloneEscalationRetry(record.escalationRetry) }),
+    ...(record.reminderRedrives === undefined ? {} : { reminderRedrives: record.reminderRedrives }),
+    ...(record.escalationRedrives === undefined
+      ? {}
+      : { escalationRedrives: record.escalationRedrives }),
+    ...(record.reminderDeadLetter === undefined
+      ? {}
+      : { reminderDeadLetter: cloneReminderDeadLetter(record.reminderDeadLetter) }),
+    ...(record.escalationDeadLetters === undefined
+      ? {}
+      : {
+          escalationDeadLetters: record.escalationDeadLetters.map(cloneEscalationDeadLetter),
+        }),
     ...(record.webhookDeliveries === undefined
       ? {}
       : { webhookDeliveries: record.webhookDeliveries.map(cloneWebhookDelivery) }),
@@ -2434,6 +2693,127 @@ function parseGateWebhookDeadLetters(
   return deadLetters;
 }
 
+function parseGateReminderDeadLetter(
+  value: unknown,
+  requestedAt: number,
+  expiresAt: number | undefined,
+): ExtensionReleaseGateReminderDeadLetter | null {
+  if (!isPlainObject(value)) return null;
+  for (const key of Object.keys(value)) {
+    if (key !== 'attempts' && key !== 'failedAt' && key !== 'nextRedriveAt') return null;
+  }
+  const attempts = value['attempts'];
+  const failedAt = value['failedAt'];
+  const nextRedriveAt = value['nextRedriveAt'];
+  if (
+    typeof attempts !== 'number' ||
+    !Number.isSafeInteger(attempts) ||
+    attempts < 1 ||
+    attempts > MAX_EXTENSION_RELEASE_GATE_RETRY_ATTEMPTS
+  ) {
+    return null;
+  }
+  if (
+    !isSafeNonNegativeInteger(failedAt) ||
+    failedAt < requestedAt ||
+    (expiresAt !== undefined && failedAt > expiresAt)
+  ) {
+    return null;
+  }
+  if (
+    nextRedriveAt !== undefined &&
+    (!isSafeNonNegativeInteger(nextRedriveAt) ||
+      nextRedriveAt < failedAt ||
+      (expiresAt !== undefined && nextRedriveAt > expiresAt))
+  ) {
+    return null;
+  }
+  return {
+    attempts,
+    failedAt,
+    ...(nextRedriveAt === undefined ? {} : { nextRedriveAt }),
+  };
+}
+
+function parseGateEscalationDeadLetter(
+  value: unknown,
+  requestedAt: number,
+  expiresAt: number | undefined,
+): ExtensionReleaseGateEscalationDeadLetter | null {
+  if (!isPlainObject(value)) return null;
+  for (const key of Object.keys(value)) {
+    if (key !== 'level' && key !== 'attempts' && key !== 'failedAt' && key !== 'nextRedriveAt') {
+      return null;
+    }
+  }
+  const level = value['level'];
+  const attempts = value['attempts'];
+  const failedAt = value['failedAt'];
+  const nextRedriveAt = value['nextRedriveAt'];
+  if (
+    typeof level !== 'number' ||
+    !Number.isSafeInteger(level) ||
+    level < 1 ||
+    level > MAX_EXTENSION_RELEASE_GATE_ESCALATIONS
+  ) {
+    return null;
+  }
+  if (
+    typeof attempts !== 'number' ||
+    !Number.isSafeInteger(attempts) ||
+    attempts < 1 ||
+    attempts > MAX_EXTENSION_RELEASE_GATE_RETRY_ATTEMPTS
+  ) {
+    return null;
+  }
+  if (
+    !isSafeNonNegativeInteger(failedAt) ||
+    failedAt < requestedAt ||
+    (expiresAt !== undefined && failedAt > expiresAt)
+  ) {
+    return null;
+  }
+  if (
+    nextRedriveAt !== undefined &&
+    (!isSafeNonNegativeInteger(nextRedriveAt) ||
+      nextRedriveAt < failedAt ||
+      (expiresAt !== undefined && nextRedriveAt > expiresAt))
+  ) {
+    return null;
+  }
+  return {
+    level,
+    attempts,
+    failedAt,
+    ...(nextRedriveAt === undefined ? {} : { nextRedriveAt }),
+  };
+}
+
+function parseGateEscalationDeadLetters(
+  value: unknown,
+  requestedAt: number,
+  expiresAt: number | undefined,
+): ExtensionReleaseGateEscalationDeadLetter[] | null {
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.length > MAX_EXTENSION_RELEASE_GATE_ESCALATION_DEAD_LETTERS
+  ) {
+    return null;
+  }
+  const letters: ExtensionReleaseGateEscalationDeadLetter[] = [];
+  const seen = new Set<number>();
+  let previous = 0;
+  for (const raw of value) {
+    const letter = parseGateEscalationDeadLetter(raw, requestedAt, expiresAt);
+    if (letter === null || seen.has(letter.level) || letter.level <= previous) return null;
+    seen.add(letter.level);
+    previous = letter.level;
+    letters.push(letter);
+  }
+  return letters;
+}
+
 function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
   if (!isPlainObject(value)) return null;
   const id = value['id'];
@@ -2453,6 +2833,8 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
   const webhookAt = value['webhookAt'];
   const reminderRetryRaw = value['reminderRetry'];
   const escalationRetryRaw = value['escalationRetry'];
+  const reminderRedrivesRaw = value['reminderRedrives'];
+  const escalationRedrivesRaw = value['escalationRedrives'];
   const webhookDeliveriesRaw = value['webhookDeliveries'];
   const decidedAt = value['decidedAt'];
   const decidedBy = value['decidedBy'];
@@ -2513,6 +2895,29 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
     (escalationRetryRaw !== undefined &&
       (expiresAt === undefined ||
         parseGateEscalationRetry(escalationRetryRaw, requestedAt) === null)) ||
+    (reminderRedrivesRaw !== undefined &&
+      (typeof reminderRedrivesRaw !== 'number' ||
+        !Number.isSafeInteger(reminderRedrivesRaw) ||
+        reminderRedrivesRaw < 0 ||
+        reminderRedrivesRaw > MAX_EXTENSION_RELEASE_GATE_DEAD_LETTER_MAX_REDRIVES)) ||
+    (escalationRedrivesRaw !== undefined &&
+      (typeof escalationRedrivesRaw !== 'number' ||
+        !Number.isSafeInteger(escalationRedrivesRaw) ||
+        escalationRedrivesRaw < 0 ||
+        escalationRedrivesRaw > MAX_EXTENSION_RELEASE_GATE_DEAD_LETTER_MAX_REDRIVES)) ||
+    (value['reminderDeadLetter'] !== undefined &&
+      (expiresAt === undefined ||
+        remindedAt !== undefined ||
+        reminderRetryRaw === undefined ||
+        parseGateReminderDeadLetter(value['reminderDeadLetter'], requestedAt, expiresAt) ===
+          null)) ||
+    (value['escalationDeadLetters'] !== undefined &&
+      (expiresAt === undefined ||
+        parseGateEscalationDeadLetters(
+          value['escalationDeadLetters'],
+          requestedAt,
+          expiresAt,
+        ) === null)) ||
     (decidedAt !== undefined && !isSafeNonNegativeInteger(decidedAt)) ||
     (decidedBy !== undefined &&
       (!isNonEmptyString(decidedBy) || decidedBy.length > MAX_DECIDED_BY_LENGTH)) ||
@@ -2548,6 +2953,55 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
     expiresAt as number | undefined,
   );
   if (webhookDeadLetters === null) return null;
+  const reminderRedrives =
+    reminderRedrivesRaw === undefined ? undefined : (reminderRedrivesRaw as number);
+  const escalationRedrives =
+    escalationRedrivesRaw === undefined ? undefined : (escalationRedrivesRaw as number);
+  const reminderDeadLetter =
+    value['reminderDeadLetter'] === undefined
+      ? undefined
+      : parseGateReminderDeadLetter(
+          value['reminderDeadLetter'],
+          requestedAt,
+          expiresAt as number,
+        )!;
+  if (
+    reminderDeadLetter !== undefined &&
+    (reminderRetry === undefined ||
+      reminderRetry.attempts !== reminderDeadLetter.attempts ||
+      reminderRetry.nextAttemptAt !== undefined ||
+      (reminderDeadLetter.nextRedriveAt !== undefined &&
+        (reminderRedrives ?? 0) >= MAX_EXTENSION_RELEASE_GATE_DEAD_LETTER_MAX_REDRIVES))
+  ) {
+    return null;
+  }
+  const escalationDeadLetters =
+    value['escalationDeadLetters'] === undefined
+      ? undefined
+      : parseGateEscalationDeadLetters(
+          value['escalationDeadLetters'],
+          requestedAt,
+          expiresAt as number,
+        )!;
+  if (
+    escalationDeadLetters !== undefined &&
+    escalationDeadLetters.some((letter) => {
+      if (letter.level <= (escalatedLevel as number | undefined ?? 0)) return true;
+      if (
+        letter.nextRedriveAt !== undefined &&
+        (escalationRedrives ?? 0) >= MAX_EXTENSION_RELEASE_GATE_DEAD_LETTER_MAX_REDRIVES
+      ) {
+        return true;
+      }
+      if (escalationRetry === undefined || escalationRetry.level !== letter.level) return false;
+      return (
+        escalationRetry.attempts !== letter.attempts ||
+        escalationRetry.nextAttemptAt !== undefined
+      );
+    })
+  ) {
+    return null;
+  }
   if (
     webhookDeadLetters !== undefined &&
     webhookDeadLetters.some((letter) => {
@@ -2592,6 +3046,10 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
     ...(webhookAt === undefined ? {} : { webhookAt }),
     ...(reminderRetry === undefined ? {} : { reminderRetry }),
     ...(escalationRetry === undefined ? {} : { escalationRetry }),
+    ...(reminderRedrives === undefined ? {} : { reminderRedrives }),
+    ...(escalationRedrives === undefined ? {} : { escalationRedrives }),
+    ...(reminderDeadLetter === undefined ? {} : { reminderDeadLetter }),
+    ...(escalationDeadLetters === undefined ? {} : { escalationDeadLetters }),
     ...(webhookDeliveries === undefined ? {} : { webhookDeliveries }),
     ...(webhookDeadLetters === undefined ? {} : { webhookDeadLetters }),
     ...(callbackReceipts === undefined ? {} : { callbackReceipts }),

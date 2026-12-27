@@ -580,6 +580,38 @@ export interface WorkbenchExtensionReleaseWebhookDeadLetterObservation {
   readonly nextRedriveAt: number | null;
 }
 
+/** One reminder callback parked in the dead-letter queue after exhausting retries. */
+export interface WorkbenchExtensionReleaseReminderDeadLetterObservation {
+  /** Failed reminder attempts spent before the reminder was parked. */
+  readonly attempts: number;
+  /** Epoch ms when the final reminder attempt failed. */
+  readonly failedAt: number;
+  /** Epoch ms when the next automatic redrive is due, or `null` when none is scheduled. */
+  readonly nextRedriveAt: number | null;
+}
+
+/** One escalation level parked in the dead-letter queue after exhausting retries. */
+export interface WorkbenchExtensionReleaseEscalationDeadLetterObservation {
+  /** One-based escalation level whose attempts were exhausted. */
+  readonly level: number;
+  /** Failed escalation attempts spent before the level was parked. */
+  readonly attempts: number;
+  /** Epoch ms when the final escalation attempt failed. */
+  readonly failedAt: number;
+  /** Epoch ms when the next automatic redrive is due, or `null` when none is scheduled. */
+  readonly nextRedriveAt: number | null;
+}
+
+/** One configured outbound webhook recipient without its callback. */
+export interface WorkbenchExtensionReleaseGateWebhookRecipientObservation {
+  /** Configured recipient id, `recipient-<index>` for bare callbacks. */
+  readonly id: string;
+  /** Declared route condition source, or `null` when the recipient receives every record. */
+  readonly when: string | null;
+  /** Declared broadcast message template, or `null` when the recipient renders none. */
+  readonly template: string | null;
+}
+
 /** Public webhook signing configuration without secrets. */
 export interface WorkbenchExtensionReleaseGateWebhookSigningObservation {
   /** Key id of the active signer, or `null` when signing is off. */
@@ -640,6 +672,14 @@ export interface WorkbenchExtensionReleaseApprovalObservation {
   readonly webhookAt: number | null;
   /** Webhook recipients parked for manual replay, ordered by recipient. */
   readonly webhookDeadLetters: readonly WorkbenchExtensionReleaseWebhookDeadLetterObservation[];
+  /** Automatic redrives already spent on the reminder callback of this record. */
+  readonly reminderRedrives: number;
+  /** Automatic redrives already started for escalation callbacks of this record. */
+  readonly escalationRedrives: number;
+  /** Reminder callback parked in the dead-letter queue, or `null` when none is parked. */
+  readonly reminderDeadLetter: WorkbenchExtensionReleaseReminderDeadLetterObservation | null;
+  /** Escalation levels parked in the dead-letter queue, ordered by level. */
+  readonly escalationDeadLetters: readonly WorkbenchExtensionReleaseEscalationDeadLetterObservation[];
   /** Receipts of external approval callbacks accepted for this record, oldest first. */
   readonly callbackReceipts: readonly WorkbenchExtensionReleaseCallbackReceiptObservation[];
   /** Sign-offs recorded so far, oldest first. */
@@ -725,10 +765,12 @@ export interface WorkbenchExtensionReleaseManagedFreezeWindowObservation {
   readonly window: WorkbenchExtensionReleaseGateFreezeWindowObservation;
 }
 
-/** Automatic redrive policy for dead-lettered webhook recipients. */
+/** Automatic redrive policy for dead-lettered deliveries. */
 export interface WorkbenchExtensionReleaseGateDeadLetterRedriveObservation {
   readonly delayMs: number;
   readonly maxRedrives: number;
+  readonly backoffMultiplier: number;
+  readonly maxDelayMs: number;
 }
 
 /** Release approval policy and records, or `null` when no gate is configured. */
@@ -755,6 +797,8 @@ export interface WorkbenchExtensionReleaseGateObservation {
   readonly signatureToleranceMs: number;
   /** Configured automatic redrive policy for dead-lettered recipients, or `null` when off. */
   readonly deadLetterRedrive: WorkbenchExtensionReleaseGateDeadLetterRedriveObservation | null;
+  /** Configured outbound webhook recipients without callbacks, in dispatch order. */
+  readonly webhooks: readonly WorkbenchExtensionReleaseGateWebhookRecipientObservation[];
   /** Weekly UTC or dated windows that hold back manifest-driven application. */
   readonly freezeWindows: readonly WorkbenchExtensionReleaseGateFreezeWindowObservation[];
   /** Operator-managed freeze windows stored in the shared control-plane ledger. */

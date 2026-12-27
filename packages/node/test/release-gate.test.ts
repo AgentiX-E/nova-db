@@ -14,6 +14,7 @@ import {
   decideExtensionReleaseGate,
   extensionReleaseGateFrozenUntil,
   extensionReleaseGateRecordFrozenUntil,
+  extensionReleaseGateRedriveDelay,
   findExtensionReleaseGateRecord,
   parseExtensionReleaseGateCallbackBody,
   parseExtensionReleaseGateDeadLetterRedrivePolicy,
@@ -23,7 +24,9 @@ import {
   parseExtensionReleaseGateRetryPolicy,
   parseExtensionReleaseGateSignatureTolerancePolicy,
   parseExtensionReleaseGateWebhookSigning,
+  parseExtensionReleaseGateWebhookTemplate,
   releaseGateConditionFacts,
+  renderExtensionReleaseGateWebhookTemplate,
   replaceExtensionReleaseGateRecord,
   selectExtensionReleaseGateSigningKey,
   signExtensionReleaseGateWebhook,
@@ -2805,14 +2808,16 @@ test('release gate dead-letter redrive policy validates and materializes default
   assert.deepEqual(parseExtensionReleaseGateDeadLetterRedrivePolicy({}, 'p'), {
     delayMs: 60_000,
     maxRedrives: 3,
+    backoffMultiplier: 2,
+    maxDelayMs: 3_600_000,
   });
   assert.deepEqual(
     parseExtensionReleaseGateDeadLetterRedrivePolicy({ delayMs: 0, maxRedrives: 10 }, 'p'),
-    { delayMs: 0, maxRedrives: 10 },
+    { delayMs: 0, maxRedrives: 10, backoffMultiplier: 2, maxDelayMs: 3_600_000 },
   );
   assert.deepEqual(
     parseExtensionReleaseGateDeadLetterRedrivePolicy({ delayMs: 3_600_000, maxRedrives: 1 }, 'p'),
-    { delayMs: 3_600_000, maxRedrives: 1 },
+    { delayMs: 3_600_000, maxRedrives: 1, backoffMultiplier: 2, maxDelayMs: 3_600_000 },
   );
   for (const bad of ['x', 1, [], true]) {
     assert.throws(
@@ -3117,4 +3122,331 @@ test('release gate signature tolerance policy validates its closed shape', () =>
   expectConfigError({ toleranceMs: -1 }, 'custom.tolerance.toleranceMs');
   expectConfigError({ toleranceMs: '500' }, 'custom.tolerance.toleranceMs');
   expectConfigError({ extra: 1 }, 'custom.tolerance.extra');
+});
+
+
+test('release gate exponential redrive policy scales delays with a ceiling and validates bounds', () => {
+  const parsed = parseExtensionReleaseGateDeadLetterRedrivePolicy(
+    { delayMs: 100, maxRedrives: 4, backoffMultiplier: 3, maxDelayMs: 500 },
+    'p',
+  )!;
+  assert.deepEqual(parsed, {
+    delayMs: 100,
+    maxRedrives: 4,
+    backoffMultiplier: 3,
+    maxDelayMs: 500,
+  });
+  assert.equal(extensionReleaseGateRedriveDelay(parsed, 0), 100);
+  assert.equal(extensionReleaseGateRedriveDelay(parsed, 1), 300);
+  assert.equal(extensionReleaseGateRedriveDelay(parsed, 2), 500);
+  assert.equal(extensionReleaseGateRedriveDelay(parsed, 9), 500);
+  const flat = parseExtensionReleaseGateDeadLetterRedrivePolicy(
+    { delayMs: 900, maxRedrives: 1, backoffMultiplier: 1, maxDelayMs: 300 },
+    'p',
+  )!;
+  assert.equal(extensionReleaseGateRedriveDelay(flat, 0), 300);
+  assert.equal(extensionReleaseGateRedriveDelay(flat, 5), 300);
+  const zero = parseExtensionReleaseGateDeadLetterRedrivePolicy(
+    { delayMs: 0, maxRedrives: 1, backoffMultiplier: 10, maxDelayMs: 0 },
+    'p',
+  )!;
+  assert.equal(extensionReleaseGateRedriveDelay(zero, 9), 0);
+  for (const [bad, expected] of [
+    [{ backoffMultiplier: 0 }, 'p.backoffMultiplier'],
+    [{ backoffMultiplier: 11 }, 'p.backoffMultiplier'],
+    [{ backoffMultiplier: 1.5 }, 'p.backoffMultiplier'],
+    [{ backoffMultiplier: '2' }, 'p.backoffMultiplier'],
+    [{ maxDelayMs: -1 }, 'p.maxDelayMs'],
+    [{ maxDelayMs: 3_600_001 }, 'p.maxDelayMs'],
+    [{ maxDelayMs: 1.5 }, 'p.maxDelayMs'],
+    [{ maxDelayMs: '10' }, 'p.maxDelayMs'],
+  ] as const) {
+    assert.throws(
+      () => parseExtensionReleaseGateDeadLetterRedrivePolicy(bad, 'p'),
+      (error: unknown) => error instanceof ConfigError && error.message.includes(expected),
+    );
+  }
+});
+
+test('release gate webhook templates validate closed placeholders and render payload values', () => {
+  const template = parseExtensionReleaseGateWebhookTemplate(
+    '{{approvalId}} {{slotId}} {{action}} {{fromVersion}}->{{toVersion}} {{fromEntry}}|{{toEntry}} at {{requestedAt}} expires {{expiresAt}} quorum {{quorum}} signed {{signoffs}}',
+    'tpl',
+  );
+  assert.equal(
+    renderExtensionReleaseGateWebhookTemplate(template, {
+      approvalId: 'a1',
+      slotId: 'ai',
+      action: 'updated',
+      fromVersion: null,
+      fromEntry: null,
+      toVersion: '2.0.0',
+      toEntry: '/ai/2/index.js',
+      requestedAt: 100,
+      expiresAt: null,
+      quorum: 2,
+      signoffs: 1,
+    }),
+    'a1 ai updated ->2.0.0 |/ai/2/index.js at 100 expires  quorum 2 signed 1',
+  );
+  assert.equal(parseExtensionReleaseGateWebhookTemplate('plain text', 'tpl'), 'plain text');
+  assert.equal(
+    renderExtensionReleaseGateWebhookTemplate('{{slotId}} {{fromVersion}} {{expiresAt}}', {
+      approvalId: 'a1',
+      slotId: 'ai',
+      action: 'added',
+      fromVersion: '1.2.3',
+      fromEntry: '/ai/1.2.3/index.js',
+      toVersion: '2.0.0',
+      toEntry: '/ai/2/index.js',
+      requestedAt: 100,
+      expiresAt: 500,
+      quorum: 1,
+      signoffs: 0,
+    }),
+    'ai 1.2.3 500',
+  );
+  for (const bad of [
+    '',
+    'x'.repeat(1025),
+    7,
+    null,
+    '{{unknown}}',
+    '{{slot-id}}',
+    '{{slotId}} {{',
+    '}} {{slotId}}',
+    '{{slotId}}}} tail',
+    'prefix {{slotId}} {{bad',
+  ]) {
+    assert.throws(
+      () => parseExtensionReleaseGateWebhookTemplate(bad, 'tpl'),
+      (error: unknown) => error instanceof ConfigError && error.message.includes('tpl'),
+    );
+  }
+});
+
+test('release gate callback dead letters validate, clone and reject malformed state', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-gate-callback-dead-'));
+  const file = join(dir, 'gate.json');
+  const store = new ExtensionReleaseGateStore({ file, lockTimeoutMs: 50 });
+  const manifest = '/srv/releases.json';
+  try {
+    const validReminder = record({
+      id: 'reminder-valid',
+      expiresAt: 5_000,
+      reminderRetry: { attempts: 2 },
+      reminderRedrives: 1,
+      reminderDeadLetter: { attempts: 2, failedAt: 1_000, nextRedriveAt: 2_000 },
+    });
+    const validEscalation = record({
+      id: 'escalation-valid',
+      expiresAt: 5_000,
+      escalatedLevel: 1,
+      escalatedAt: 500,
+      escalationRetry: { level: 2, attempts: 2 },
+      escalationRedrives: 2,
+      escalationDeadLetters: [
+        { level: 2, attempts: 2, failedAt: 1_000, nextRedriveAt: 3_000 },
+        { level: 3, attempts: 1, failedAt: 1_200 },
+      ],
+    });
+    const terminal = record({
+      id: 'terminal-valid',
+      expiresAt: 5_000,
+      reminderRetry: { attempts: 3 },
+      reminderDeadLetter: { attempts: 3, failedAt: 1_500 },
+      escalationRetry: { level: 1, attempts: 3 },
+      escalationDeadLetters: [{ level: 1, attempts: 3, failedAt: 1_500 }],
+    });
+    const invalid: unknown[] = [
+      record({
+        id: 'reminder-no-deadline',
+        reminderRetry: { attempts: 1 },
+        reminderDeadLetter: { attempts: 1, failedAt: 1_100 },
+      }),
+      record({
+        id: 'reminder-reminded',
+        expiresAt: 5_000,
+        remindedAt: 1_100,
+        reminderRetry: { attempts: 1 },
+        reminderDeadLetter: { attempts: 1, failedAt: 1_050 },
+      }),
+      ...[
+        { attempts: 1, failedAt: 1_000, extra: true },
+        { attempts: 0, failedAt: 1_000 },
+        { attempts: 11, failedAt: 1_000 },
+        { attempts: 1.5, failedAt: 1_000 },
+        { attempts: 1, failedAt: 99 },
+        { attempts: 1, failedAt: 5_001 },
+        { attempts: 1, failedAt: 1_000, nextRedriveAt: 999 },
+        { attempts: 1, failedAt: 1_000, nextRedriveAt: 5_001 },
+        { attempts: 1, failedAt: 1_000, nextRedriveAt: 1.5 },
+        'not-an-object',
+      ].map((letter) =>
+        record({
+          id: 'reminder-bad-letter',
+          expiresAt: 5_000,
+          reminderRetry: { attempts: 1 },
+          reminderDeadLetter: letter as never,
+        }),
+      ),
+      record({
+        id: 'reminder-no-retry',
+        expiresAt: 5_000,
+        reminderDeadLetter: { attempts: 1, failedAt: 1_000 },
+      }),
+      record({
+        id: 'reminder-attempts-mismatch',
+        expiresAt: 5_000,
+        reminderRetry: { attempts: 2 },
+        reminderDeadLetter: { attempts: 1, failedAt: 1_000 },
+      }),
+      record({
+        id: 'reminder-retry-timed',
+        expiresAt: 5_000,
+        reminderRetry: { attempts: 1, nextAttemptAt: 1_200 },
+        reminderDeadLetter: { attempts: 1, failedAt: 1_000 },
+      }),
+      record({
+        id: 'reminder-redrive-budget',
+        expiresAt: 5_000,
+        reminderRetry: { attempts: 1 },
+        reminderRedrives: 10,
+        reminderDeadLetter: { attempts: 1, failedAt: 1_000, nextRedriveAt: 2_000 },
+      }),
+      record({
+        id: 'reminder-redrives-negative',
+        reminderRedrives: -1 as never,
+      }),
+      record({
+        id: 'reminder-redrives-fraction',
+        reminderRedrives: 1.5 as never,
+      }),
+      record({
+        id: 'reminder-redrives-high',
+        reminderRedrives: 11 as never,
+      }),
+      record({
+        id: 'escalation-no-deadline',
+        escalationRetry: { level: 1, attempts: 1 },
+        escalationDeadLetters: [{ level: 1, attempts: 1, failedAt: 1_000 }],
+      }),
+      record({
+        id: 'escalation-not-array',
+        expiresAt: 5_000,
+        escalationDeadLetters: {} as never,
+      }),
+      record({
+        id: 'escalation-empty',
+        expiresAt: 5_000,
+        escalationDeadLetters: [],
+      }),
+      record({
+        id: 'escalation-too-many',
+        expiresAt: 5_000,
+        escalatedLevel: 0 as never,
+        escalationDeadLetters: Array.from({ length: 9 }, (_, index) => ({
+          level: index + 1,
+          attempts: 1,
+          failedAt: 1_000,
+        })),
+      }),
+      ...[
+        { level: 1, attempts: 1, failedAt: 1_000, extra: true },
+        { level: 0, attempts: 1, failedAt: 1_000 },
+        { level: 9, attempts: 1, failedAt: 1_000 },
+        { level: 1.5, attempts: 1, failedAt: 1_000 },
+        { level: 1, attempts: 0, failedAt: 1_000 },
+        { level: 1, attempts: 11, failedAt: 1_000 },
+        { level: 1, attempts: 1, failedAt: 99 },
+        { level: 1, attempts: 1, failedAt: 5_001 },
+        { level: 1, attempts: 1, failedAt: 1_000, nextRedriveAt: 999 },
+        { level: 1, attempts: 1, failedAt: 1_000, nextRedriveAt: 5_001 },
+        'not-an-object',
+      ].map((letter) =>
+        record({
+          id: 'escalation-bad-letter',
+          expiresAt: 5_000,
+          escalationDeadLetters: [letter as never],
+        }),
+      ),
+      record({
+        id: 'escalation-unsorted',
+        expiresAt: 5_000,
+        escalationDeadLetters: [
+          { level: 2, attempts: 1, failedAt: 1_000 },
+          { level: 1, attempts: 1, failedAt: 1_000 },
+        ],
+      }),
+      record({
+        id: 'escalation-duplicate',
+        expiresAt: 5_000,
+        escalationDeadLetters: [
+          { level: 1, attempts: 1, failedAt: 1_000 },
+          { level: 1, attempts: 1, failedAt: 1_000 },
+        ],
+      }),
+      record({
+        id: 'escalation-below-delivered',
+        expiresAt: 5_000,
+        escalatedLevel: 2,
+        escalatedAt: 600,
+        escalationDeadLetters: [{ level: 1, attempts: 1, failedAt: 1_000 }],
+      }),
+      record({
+        id: 'escalation-retry-mismatch',
+        expiresAt: 5_000,
+        escalationRetry: { level: 1, attempts: 2 },
+        escalationDeadLetters: [{ level: 1, attempts: 1, failedAt: 1_000 }],
+      }),
+      record({
+        id: 'escalation-retry-timed',
+        expiresAt: 5_000,
+        escalationRetry: { level: 1, attempts: 1, nextAttemptAt: 1_200 },
+        escalationDeadLetters: [{ level: 1, attempts: 1, failedAt: 1_000 }],
+      }),
+      record({
+        id: 'escalation-redrive-budget',
+        expiresAt: 5_000,
+        escalationRetry: { level: 1, attempts: 1 },
+        escalationRedrives: 10,
+        escalationDeadLetters: [
+          { level: 1, attempts: 1, failedAt: 1_000, nextRedriveAt: 2_000 },
+        ],
+      }),
+      record({
+        id: 'escalation-redrives-negative',
+        escalationRedrives: -1 as never,
+      }),
+      record({
+        id: 'escalation-redrives-fraction',
+        escalationRedrives: 1.5 as never,
+      }),
+      record({
+        id: 'escalation-redrives-high',
+        escalationRedrives: 11 as never,
+      }),
+      record({
+        id: 'escalation-bad-attempts-type',
+        escalationRetry: { level: 1, attempts: 1 },
+        escalationDeadLetters: [{ level: 1, attempts: '1', failedAt: 1_000 } as never],
+      }),
+    ];
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: EXTENSION_RELEASE_GATE_SCHEMA,
+        manifest,
+        records: [...invalid, validReminder, validEscalation, terminal],
+      }),
+      'utf8',
+    );
+    const kept = store.read(manifest);
+    assert.deepEqual(kept, [validReminder, validEscalation, terminal]);
+    assert.notEqual(kept[0]?.reminderDeadLetter, validReminder.reminderDeadLetter);
+    assert.notEqual(kept[1]?.escalationDeadLetters, validEscalation.escalationDeadLetters);
+    assert.deepEqual(kept[2]?.escalationDeadLetters, terminal.escalationDeadLetters);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
