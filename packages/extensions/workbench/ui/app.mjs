@@ -1508,6 +1508,10 @@ function renderReleaseApprovals(release) {
       parts.push(rule.actions.join('/'));
       if (rule.minMajorDelta !== null) parts.push(`major delta >= ${rule.minMajorDelta}`);
       if (rule.toMajorAtLeast !== null) parts.push(`to major >= ${rule.toMajorAtLeast}`);
+      if ((rule.entryPatterns ?? []).length > 0) parts.push(`entry ${rule.entryPatterns.join('/')}`);
+      if ((rule.fromEntryPatterns ?? []).length > 0) {
+        parts.push(`from-entry ${rule.fromEntryPatterns.join('/')}`);
+      }
       parts.push(`quorum ${rule.quorum}`);
       if (rule.ttlMs !== null) parts.push(`ttl ${formatDurationMs(rule.ttlMs)}`);
       if ((rule.freezeWindows ?? []).length > 0) {

@@ -1791,6 +1791,12 @@ export class ExtensionUpgradeSurface {
                 slots: [...rule.slots],
                 ...(rule.minMajorDelta === undefined ? {} : { minMajorDelta: rule.minMajorDelta }),
                 ...(rule.toMajorAtLeast === undefined ? {} : { toMajorAtLeast: rule.toMajorAtLeast }),
+                ...(rule.entryPatterns === undefined
+                  ? {}
+                  : { entryPatterns: [...rule.entryPatterns] }),
+                ...(rule.fromEntryPatterns === undefined
+                  ? {}
+                  : { fromEntryPatterns: [...rule.fromEntryPatterns] }),
                 quorum: rule.quorum,
                 ...(rule.ttlMs === undefined ? {} : { ttlMs: rule.ttlMs }),
                 ...(rule.freezeWindows === undefined

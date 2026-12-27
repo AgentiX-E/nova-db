@@ -484,6 +484,8 @@ function projectReleaseGateRule(
     slots: [...rule.slots],
     minMajorDelta: rule.minMajorDelta ?? null,
     toMajorAtLeast: rule.toMajorAtLeast ?? null,
+    entryPatterns: [...(rule.entryPatterns ?? [])],
+    fromEntryPatterns: [...(rule.fromEntryPatterns ?? [])],
     quorum: rule.quorum,
     ttlMs: rule.ttlMs ?? null,
     freezeWindows: (rule.freezeWindows ?? []).map(projectReleaseGateFreezeWindow),

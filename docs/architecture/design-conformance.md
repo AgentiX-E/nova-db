@@ -6626,6 +6626,44 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6da corrections (release gate rule entry path patterns)
+
+- **Rule fields and validation.** `ExtensionReleaseGateRule` accepts `entryPatterns` and `fromEntryPatterns`
+  (both joined `RULE_KEYS`); each is a non-empty array of at most `MAX_EXTENSION_RELEASE_GATE_ENTRY_PATTERNS` (16)
+  patterns, each a non-empty string of at most 256 characters without surrounding whitespace, control characters or
+  duplicates, refused with `ConfigError` at `rules[i].entryPatterns[j]` / `rules[i].fromEntryPatterns[j]`. A rule
+  may now be constrained by path patterns alone, and a rule with none of actions, slots, major bounds or patterns
+  is refused with the updated message naming `entryPatterns` and `fromEntryPatterns`.
+- **Bounded glob semantics.** `matchEntryGlob` compiles a pattern into literal, `?`, `*`, `**` and `**/` tokens
+  and runs a finite-state walk over UTF-16 code units with epsilon closure, so matching is linear and free of
+  regular-expression backtracking. `*` and `?` stay inside a path segment, `**` crosses slashes, a `**/` token
+  matches zero or more whole segments (`a/**/b` matches both `a/b` and `a/x/y/b` but not `a/xb`) and all other
+  characters are literal. Any listed pattern may match; an empty or absent target entry never satisfies
+  `entryPatterns`; a `null` previous entry (added changes) never satisfies `fromEntryPatterns`; both predicates on
+  one rule are conjunctive.
+- **Decision, TTL, quorum and freeze parity.** `releaseGateRuleMatches` takes the target entry and evaluates the
+  path predicates with every other predicate, so path-matched rules widen gating, raise `quorum`, shorten `ttlMs`
+  and scope `freezeWindows` identically. `extensionReleaseGateRecordFrozenUntil` accepts an optional `toEntry` on
+  the record and passes it through, so record-level freeze resolution sees the same target path.
+- **Summary, observation and Workbench.** The `releases()` summary copies `entryPatterns` and
+  `fromEntryPatterns` when declared; observations project both as arrays (empty when unconstrained); `ui/app.mjs`
+  labels path-matched rules with `entry <patterns>` and `from-entry <patterns>`.
+- **Tests and evidence.** `release-gate.test.ts` (22 tests) adds pattern-list validation with a malformed matrix
+  and path-matching semantics covering `*`, `?`, `**`, `**/` zero-segment matches, literal regex metacharacters,
+  empty entries, added/updated/removed changes, conjunctive target/previous predicates, quorum/TTL raises and
+  rule-scoped freeze windows for both decisions and records. `extension-releases.test.ts` (53 tests) adds an
+  end-to-end manifest where a target pattern and a previous legacy-entry pattern gate only the `ai` slot at quorum
+  3 while `monitor` upgrades, and a later path outside both patterns upgrades ungated. Observation and Workbench
+  fixtures carry both lists. Full `npm run verify` exits 0 with 1521 tests (1520 pass, one `psql` skip, 0 fail),
+  165/165 files at or above 95% on every dimension (133 at 100 percent; `release-gate.ts`,
+  `extension-upgrades.ts`, `extension-observation.ts`, `index.ts` and `observability.ts` are all
+  100/100/100/100), `lint: 389 modules clean` and `layout-gate: 11 documented packages checked, 0 known
+  deviations`; `npm run verify:sparql` exits 0 with unchanged readings. Honest remaining: full policy expressions
+  (Rego/CEL style), cross-node aggregation of manifest differences and release approvals, durable histogram
+  aggregation across nodes, cross-process observation push/forwarding, rolling-upgrade batch recomputation from
+  dependency order and health probes, auto-recovery backoff and cross-node coordination, the distributed
+  consensus ledger, the D-O3 experiment coverage gates, Workbench/AI endpoint ablations and the npm release.
+
 ## D-N6cz corrections (release approval freeze windows in named time zones)
 
 - **Zone field and validation.** `ExtensionReleaseGateWeeklyFreezeWindow` accepts an optional `timezone` field

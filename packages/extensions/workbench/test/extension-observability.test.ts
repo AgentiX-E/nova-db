@@ -157,6 +157,8 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
         slots: [],
         minMajorDelta: 1,
         toMajorAtLeast: null,
+        entryPatterns: ['/etc/nova/*/index.js'],
+        fromEntryPatterns: [],
         quorum: 2,
         ttlMs: 15000,
         freezeWindows: [],
@@ -166,6 +168,8 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
         slots: ['ai'],
         minMajorDelta: null,
         toMajorAtLeast: 2,
+        entryPatterns: [],
+        fromEntryPatterns: ['/etc/nova/ai/1.*/index.js'],
         quorum: 3,
         ttlMs: null,
         freezeWindows: [

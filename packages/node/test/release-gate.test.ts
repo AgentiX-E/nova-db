@@ -17,6 +17,8 @@ import {
   parseExtensionReleaseGateDecisionBody,
   parseExtensionReleaseGatePolicy,
   replaceExtensionReleaseGateRecord,
+  type ExtensionReleaseGateChange,
+  type ExtensionReleaseGateDecision,
   type ExtensionReleaseGateRecord,
   type ResolvedExtensionReleaseGatePolicy,
 } from '../src/http/release-gate.ts';
@@ -1771,4 +1773,269 @@ test('release gate webhook timestamps and callback receipts validate and round-t
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('release gate entry path patterns validate their closed shape and normalize', () => {
+  const parsed = parseExtensionReleaseGatePolicy({
+    rules: [
+      { entryPatterns: ['/srv/**/index.js', 'ai/*.mjs'] },
+      { slots: ['ai'], fromEntryPatterns: ['legacy/?/**'], quorum: 2 },
+    ],
+  });
+  assert.deepEqual(parsed.rules, [
+    {
+      actions: ['added', 'removed', 'updated'],
+      slots: [],
+      entryPatterns: ['/srv/**/index.js', 'ai/*.mjs'],
+      quorum: 1,
+    },
+    {
+      actions: ['added', 'removed', 'updated'],
+      slots: ['ai'],
+      fromEntryPatterns: ['legacy/?/**'],
+      quorum: 2,
+    },
+  ]);
+  assert.equal(Object.isFrozen(parsed.rules[0]?.entryPatterns), true);
+  assert.equal(Object.isFrozen(parsed.rules[1]?.fromEntryPatterns), true);
+  assert.deepEqual(parseExtensionReleaseGatePolicy({ rules: parsed.rules }).rules, parsed.rules);
+  const maxPatterns = Array.from({ length: 16 }, (_, index) => `p${index}/*.js`);
+  assert.equal(
+    parseExtensionReleaseGatePolicy({ rules: [{ entryPatterns: maxPatterns }] }).rules[0]
+      ?.entryPatterns?.length,
+    16,
+  );
+  assert.equal(
+    parseExtensionReleaseGatePolicy({ rules: [{ fromEntryPatterns: ['*.js'] }] }).rules.length,
+    1,
+  );
+  assert.throws(
+    () => parseExtensionReleaseGatePolicy({ rules: [{}] }),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.path === 'extensionReleases.gate.rules[0]' &&
+      /entryPatterns/.test(error.message),
+  );
+  const badPatterns = [
+    ['entryPatterns', []],
+    ['entryPatterns', '*.js'],
+    ['entryPatterns', null],
+    ['entryPatterns', [7]],
+    ['entryPatterns', ['']],
+    ['entryPatterns', ['   ']],
+    ['entryPatterns', [' *.js']],
+    ['entryPatterns', ['*.js ']],
+    ['entryPatterns', ['x'.repeat(257)]],
+    ['entryPatterns', ['a.js', 'a.js']],
+    ['entryPatterns', ['a\nb.js']],
+    ['entryPatterns', ['a\u0000b']],
+    ['entryPatterns', ['a\u007fb']],
+    ['entryPatterns', Array.from({ length: 17 }, (_, index) => `p${index}.js`)],
+    ['fromEntryPatterns', []],
+    ['fromEntryPatterns', ['*.js', '*.js']],
+    ['fromEntryPatterns', ['/x ']],
+    ['fromEntryPatterns', ['x'.repeat(257)]],
+  ] as const;
+  for (const [key, value] of badPatterns) {
+    assert.throws(
+      () => parseExtensionReleaseGatePolicy({ rules: [{ [key]: value }] }),
+      (error: unknown) =>
+        error instanceof ConfigError &&
+        error.path.startsWith(`extensionReleases.gate.rules[0].${key}`),
+    );
+  }
+});
+
+test('release gate rules match target and previous entry paths with bounded globs', () => {
+  const updated: ExtensionReleaseGateChange = {
+    action: 'updated',
+    fromVersion: '1.0.0',
+    fromEntry: 'legacy/ai/1.0.0/index.js',
+  };
+  const added: ExtensionReleaseGateChange = {
+    action: 'added',
+    fromVersion: null,
+    fromEntry: null,
+  };
+  const removed: ExtensionReleaseGateChange = {
+    action: 'removed',
+    fromVersion: '1.0.0',
+    fromEntry: 'legacy/ai/1.0.0/index.js',
+  };
+  const evaluate = (
+    rules: unknown,
+    change: ExtensionReleaseGateChange,
+    entry?: string,
+  ): ExtensionReleaseGateDecision =>
+    decideExtensionReleaseGate(
+      parseExtensionReleaseGatePolicy({ actions: ['removed'], rules }),
+      [],
+      {
+        slotId: 'ai',
+        version: '2.0.0',
+        ...(entry === undefined ? {} : { entry }),
+        change,
+        now: 1_000,
+        id: 'opened',
+      },
+    );
+  const kindOf = (rules: unknown, change: ExtensionReleaseGateChange, entry?: string): string =>
+    evaluate(rules, change, entry).kind;
+
+  // `*` stays inside one path segment, `?` matches one non-slash code unit.
+  assert.equal(kindOf([{ entryPatterns: ['*.js'] }], updated, 'index.js'), 'required');
+  assert.equal(kindOf([{ entryPatterns: ['*.js'] }], updated, 'src/index.js'), 'skip');
+  assert.equal(kindOf([{ entryPatterns: ['*.js'] }], updated, 'index.ts'), 'skip');
+  assert.equal(kindOf([{ entryPatterns: ['a?c.js'] }], updated, 'abc.js'), 'required');
+  assert.equal(kindOf([{ entryPatterns: ['a?c.js'] }], updated, 'ac.js'), 'skip');
+  assert.equal(kindOf([{ entryPatterns: ['a?c.js'] }], updated, 'a/c.js'), 'skip');
+
+  // `**` crosses slashes; a `**/` prefix matches zero or more whole segments.
+  assert.equal(kindOf([{ entryPatterns: ['src/**'] }], updated, 'src/a/b.js'), 'required');
+  assert.equal(kindOf([{ entryPatterns: ['src/**'] }], updated, 'other/src/a.js'), 'skip');
+  assert.equal(kindOf([{ entryPatterns: ['ai/**.js'] }], updated, 'ai/a/b.js'), 'required');
+  assert.equal(kindOf([{ entryPatterns: ['a/**/b'] }], updated, 'a/b'), 'required');
+  assert.equal(kindOf([{ entryPatterns: ['a/**/b'] }], updated, 'a/x/y/b'), 'required');
+  assert.equal(kindOf([{ entryPatterns: ['a/**/b'] }], updated, 'a/xb'), 'skip');
+  assert.equal(kindOf([{ entryPatterns: ['**/legacy/**'] }], updated, 'legacy/ai.js'), 'required');
+  assert.equal(
+    kindOf([{ entryPatterns: ['**/legacy/**'] }], updated, 'opt/legacy/x/ai.js'),
+    'required',
+  );
+  assert.equal(kindOf([{ entryPatterns: ['**/legacy/**'] }], updated, 'legacyx/ai.js'), 'skip');
+  assert.equal(kindOf([{ entryPatterns: ['**'] }], updated, 'a/b.js'), 'required');
+  assert.equal(kindOf([{ entryPatterns: ['***'] }], updated, 'a/b.js'), 'required');
+
+  // Any pattern of the list may match; regex metacharacters stay literal.
+  const listRule = [{ entryPatterns: ['ai/*', 'monitor/*'] }];
+  assert.equal(kindOf(listRule, updated, 'ai/x.js'), 'required');
+  assert.equal(kindOf(listRule, updated, 'monitor/y.js'), 'required');
+  assert.equal(kindOf(listRule, updated, 'aws/z.js'), 'skip');
+  const literalRule = [{ entryPatterns: ['ai/[v1]+(x).js'] }];
+  assert.equal(kindOf(literalRule, updated, 'ai/[v1]+(x).js'), 'required');
+  assert.equal(kindOf(literalRule, updated, 'ai/v1x.js'), 'skip');
+
+  // An empty target entry never satisfies an entry pattern.
+  assert.equal(kindOf([{ entryPatterns: ['*'] }], updated, undefined), 'skip');
+  assert.equal(kindOf([{ entryPatterns: ['*'] }], updated, ''), 'skip');
+
+  // `fromEntryPatterns` needs a previous entry and matches added changes never.
+  const fromRule = [{ fromEntryPatterns: ['**/legacy/**'] }];
+  assert.equal(kindOf(fromRule, updated, 'ai/2.0.0/index.js'), 'required');
+  assert.equal(kindOf(fromRule, added, 'ai/2.0.0/index.js'), 'skip');
+  assert.equal(
+    kindOf(fromRule, { action: 'updated', fromVersion: '1.0.0', fromEntry: 'ai/1.0.0/index.js' }, 'ai/2.0.0/index.js'),
+    'skip',
+  );
+  assert.equal(kindOf(fromRule, removed, 'ai/2.0.0/index.js'), 'required');
+
+  // Both predicates on one rule are conjunctive.
+  const bothRule = [{ entryPatterns: ['ai/**'], fromEntryPatterns: ['**/legacy/**'] }];
+  assert.equal(kindOf(bothRule, updated, 'ai/2.0.0/index.js'), 'required');
+  assert.equal(kindOf(bothRule, updated, 'monitor/2.0.0/index.js'), 'skip');
+  assert.equal(
+    kindOf(
+      bothRule,
+      { action: 'updated', fromVersion: '1.0.0', fromEntry: 'monitor/1.0.0/index.js' },
+      'ai/2.0.0/index.js',
+    ),
+    'skip',
+  );
+
+  // Matching rules raise quorum and shorten ttl like every other predicate.
+  const raised = evaluate(
+    [
+      { entryPatterns: ['ai/**'], quorum: 2, ttlMs: 9_000 },
+      { entryPatterns: ['ai/2.*/index.js'], quorum: 4, ttlMs: 5_000 },
+      { entryPatterns: ['monitor/*'], quorum: 8, ttlMs: 1_000 },
+    ],
+    updated,
+    'ai/2.0.0/index.js',
+  );
+  assert.equal(raised.kind, 'required');
+  if (raised.kind === 'required') {
+    assert.equal(raised.record.quorum, 4);
+    assert.equal(raised.record.expiresAt, 6_000);
+  }
+
+  // Rule-scoped freeze windows follow the same path predicates for decisions and records.
+  const frozenPolicy = parseExtensionReleaseGatePolicy({
+    actions: ['removed'],
+    rules: [
+      {
+        entryPatterns: ['ai/**'],
+        freezeWindows: [{ startAt: 500, endAt: 2_000 }],
+      },
+      {
+        fromEntryPatterns: ['**/legacy/**'],
+        freezeWindows: [{ startAt: 500, endAt: 3_000 }],
+      },
+    ],
+  });
+  const freshUpdated: ExtensionReleaseGateChange = {
+    action: 'updated',
+    fromVersion: '1.0.0',
+    fromEntry: 'monitor/1.0.0/index.js',
+  };
+  const decideFrozen = (
+    entry: string,
+    change: ExtensionReleaseGateChange,
+  ): ExtensionReleaseGateDecision =>
+    decideExtensionReleaseGate(
+      frozenPolicy,
+      [record({ id: 'approved', state: 'approved', toEntry: entry })],
+      {
+        slotId: 'ai',
+        version: '2.0.0',
+        entry,
+        change,
+        now: 1_000,
+        id: 'opened',
+      },
+    );
+  assert.deepEqual(decideFrozen('ai/2.0.0/index.js', updated), { kind: 'frozen', until: 3_000 });
+  assert.deepEqual(decideFrozen('monitor/2.0.0/index.js', updated), {
+    kind: 'frozen',
+    until: 3_000,
+  });
+  assert.deepEqual(decideFrozen('ai/2.0.0/index.js', freshUpdated), {
+    kind: 'frozen',
+    until: 2_000,
+  });
+  assert.equal(decideFrozen('monitor/2.0.0/index.js', freshUpdated).kind, 'allow');
+  assert.equal(
+    extensionReleaseGateRecordFrozenUntil(
+      frozenPolicy,
+      record({ toEntry: 'ai/2.0.0/index.js' }),
+      1_000,
+    ),
+    2_000,
+  );
+  assert.equal(
+    extensionReleaseGateRecordFrozenUntil(
+      frozenPolicy,
+      record({
+        fromEntry: 'opt/legacy/monitor/index.js',
+        toEntry: 'monitor/2.0.0/index.js',
+      }),
+      1_000,
+    ),
+    3_000,
+  );
+  assert.equal(
+    extensionReleaseGateRecordFrozenUntil(
+      frozenPolicy,
+      record({ fromEntry: 'monitor/1.0.0/index.js', toEntry: 'monitor/2.0.0/index.js' }),
+      1_000,
+    ),
+    null,
+  );
+  const withoutTarget = {
+    slotId: 'ai',
+    action: 'updated' as const,
+    fromVersion: '1.0.0',
+    fromEntry: 'monitor/1.0.0/index.js',
+    toVersion: '2.0.0',
+  };
+  assert.equal(extensionReleaseGateRecordFrozenUntil(frozenPolicy, withoutTarget, 1_000), null);
 });

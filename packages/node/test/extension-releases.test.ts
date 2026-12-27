@@ -4708,3 +4708,126 @@ test('release gate webhook and callback options validate and wire through the se
     rmSync(noTokenDir, { recursive: true, force: true });
   }
 });
+
+test('release gate entry path rules scope approval by target and previous entry', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  harness.configured.set('monitor', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-paths-'));
+  const manifest = join(dir, 'releases.json');
+  const ts = await start({
+    ports: harness.ports,
+    dir,
+    releases: {
+      manifest,
+      gate: {
+        actions: ['removed'],
+        rules: [
+          { entryPatterns: ['**/ai/2.*/index.js'], quorum: 2 },
+          { fromEntryPatterns: ['**/legacy/**'], quorum: 3 },
+        ],
+      },
+    },
+  });
+  try {
+    writeManifest(manifest, {
+      ai: { version: '1.0.0', entry: 'legacy/ai/1.0.0/index.js' },
+      monitor: { version: '1.0.0', entry: 'monitor/1.0.0/index.js' },
+    });
+    const baseline = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.deepEqual(
+      baseline.outcomes.map((outcome) => [outcome.slotId, outcome.action]),
+      [
+        ['ai', 'upgraded'],
+        ['monitor', 'upgraded'],
+      ],
+    );
+    writeManifest(manifest, {
+      ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' },
+      monitor: { version: '2.0.0', entry: 'monitor/2.0.0/index.js' },
+    });
+    const held = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.deepEqual(
+      held.outcomes.map((outcome) => [outcome.slotId, outcome.action]),
+      [
+        ['ai', 'failed'],
+        ['monitor', 'upgraded'],
+      ],
+    );
+    assert.match(held.outcomes[0]?.reason ?? '', /requires approval/);
+    const status = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.deepEqual(status.gate?.rules, [
+      {
+        actions: ['added', 'removed', 'updated'],
+        slots: [],
+        entryPatterns: ['**/ai/2.*/index.js'],
+        quorum: 2,
+      },
+      {
+        actions: ['added', 'removed', 'updated'],
+        slots: [],
+        fromEntryPatterns: ['**/legacy/**'],
+        quorum: 3,
+      },
+    ]);
+    const pending = approvalsOf(await call(ts.base, 'GET', '/control/extensions/releases/approvals'));
+    assert.deepEqual(
+      pending.map((approval) => [
+        approval.slotId,
+        approval.state,
+        approval.quorum,
+        approval.fromEntry,
+        approval.toEntry,
+      ]),
+      [
+        [
+          'ai',
+          'pending',
+          3,
+          join(dir, 'legacy/ai/1.0.0/index.js'),
+          join(dir, 'ai/2.0.0/index.js'),
+        ],
+      ],
+    );
+    for (const decidedBy of ['sre', 'ops']) {
+      const signed = approvalOf(
+        await call(ts.base, 'POST', `/control/extensions/releases/approvals/${pending[0]!.id}/approve`, {
+          decidedBy,
+        }),
+      );
+      assert.equal(signed.state, 'pending');
+      assert.equal(signed.quorum, 3);
+    }
+    const applied = approvalOf(
+      await call(ts.base, 'POST', `/control/extensions/releases/approvals/${pending[0]!.id}/approve`, {
+        decidedBy: 'lead',
+      }),
+    );
+    assert.equal(applied.state, 'applied');
+    assert.equal(leaseOf(await call(ts.base, 'GET', '/control/extensions/ai/lease'))['active'], '2.0.0');
+    assert.equal(
+      leaseOf(await call(ts.base, 'GET', '/control/extensions/monitor/lease'))['active'],
+      '2.0.0',
+    );
+
+    writeManifest(manifest, {
+      ai: { version: '3.0.0', entry: 'ai/3.0.0/index.js' },
+      monitor: { version: '3.0.0', entry: 'monitor/3.0.0/index.js' },
+    });
+    const ungated = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.deepEqual(
+      ungated.outcomes.map((outcome) => [outcome.slotId, outcome.action]),
+      [
+        ['ai', 'upgraded'],
+        ['monitor', 'upgraded'],
+      ],
+    );
+    assert.equal(
+      approvalsOf(await call(ts.base, 'GET', '/control/extensions/releases/approvals')).length,
+      1,
+    );
+  } finally {
+    await ts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

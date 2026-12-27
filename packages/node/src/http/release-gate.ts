@@ -9,7 +9,9 @@
  * on the pending record, so a partially approved target survives restarts and
  * keeps refusing duplicate sign-offs from the same actor. Declarative rules
  * widen the base gate or raise its quorum for matching changes, for example a
- * major-version jump; the highest quorum among all matching rules wins.
+ * major-version jump or an entry path matched by `entryPatterns` (target) or
+ * `fromEntryPatterns` (previous entry); the highest quorum among all matching
+ * rules wins.
  * An optional `ttlMs` bounds how long a pending record stays signable; once
  * its captured `expiresAt` passes the record becomes `expired`, refuses
  * sign-offs and is reopened as a fresh pending record on the next refresh.
@@ -61,6 +63,12 @@ export const MAX_EXTENSION_RELEASE_GATE_FREEZE_WINDOWS = 16;
 
 /** Longest IANA time zone identifier a weekly freeze window may name. */
 const MAX_FREEZE_TIMEZONE_LENGTH = 64;
+
+/** Largest number of entry path patterns one conditional rule may declare. */
+export const MAX_EXTENSION_RELEASE_GATE_ENTRY_PATTERNS = 16;
+
+/** Longest entry path pattern a conditional rule may declare. */
+const MAX_ENTRY_PATTERN_LENGTH = 256;
 
 /** Largest number of ordered escalation steps one approval policy may declare. */
 export const MAX_EXTENSION_RELEASE_GATE_ESCALATIONS = 8;
@@ -136,6 +144,8 @@ const RULE_KEYS = new Set([
   'slots',
   'minMajorDelta',
   'toMajorAtLeast',
+  'entryPatterns',
+  'fromEntryPatterns',
   'quorum',
   'ttlMs',
   'freezeWindows',
@@ -222,6 +232,10 @@ export interface ExtensionReleaseGateRule {
   readonly minMajorDelta?: number;
   /** Minimum semantic major version of the target; non-semantic targets do not match. */
   readonly toMajorAtLeast?: number;
+  /** Glob patterns matched against the target entry path; any pattern may match. */
+  readonly entryPatterns?: readonly string[];
+  /** Glob patterns matched against the previous entry path; any pattern may match. */
+  readonly fromEntryPatterns?: readonly string[];
   /** Distinct sign-offs the rule requires; defaults to 1. */
   readonly quorum?: number;
   /** Time-to-live in ms for records the rule gates; the shortest matching TTL wins. */
@@ -236,6 +250,10 @@ export interface ResolvedExtensionReleaseGateRule {
   readonly slots: readonly string[];
   readonly minMajorDelta?: number;
   readonly toMajorAtLeast?: number;
+  /** Glob patterns the target entry path must match, when declared. */
+  readonly entryPatterns?: readonly string[];
+  /** Glob patterns the previous entry path must match, when declared. */
+  readonly fromEntryPatterns?: readonly string[];
   readonly quorum: number;
   /** Time-to-live in ms for records the rule gates, when declared. */
   readonly ttlMs?: number;
@@ -485,6 +503,163 @@ function parseGateSlots(
     seen.add(item);
   }
   return Object.freeze([...(raw as readonly string[])]);
+}
+
+/** One compiled token of an entry path glob pattern. */
+type EntryGlobToken =
+  | { readonly kind: 'literal'; readonly char: string }
+  | { readonly kind: 'question' }
+  | { readonly kind: 'star' }
+  | { readonly kind: 'globstar' }
+  | { readonly kind: 'globstarDir' };
+
+/** Compiled entry path globs keyed by their validated pattern text. */
+const entryGlobTokenCache = new Map<string, readonly EntryGlobToken[]>();
+
+function compileEntryGlob(pattern: string): readonly EntryGlobToken[] {
+  let tokens = entryGlobTokenCache.get(pattern);
+  if (tokens !== undefined) return tokens;
+  const compiled: EntryGlobToken[] = [];
+  for (let index = 0; index < pattern.length; index += 1) {
+    const char = pattern.charAt(index);
+    if (char === '*') {
+      if (pattern.charAt(index + 1) === '*') {
+        if (pattern.charAt(index + 2) === '/') {
+          compiled.push({ kind: 'globstarDir' });
+          index += 2;
+        } else {
+          compiled.push({ kind: 'globstar' });
+          index += 1;
+        }
+      } else {
+        compiled.push({ kind: 'star' });
+      }
+    } else if (char === '?') {
+      compiled.push({ kind: 'question' });
+    } else {
+      compiled.push({ kind: 'literal', char });
+    }
+  }
+  tokens = Object.freeze(compiled);
+  entryGlobTokenCache.set(pattern, tokens);
+  return tokens;
+}
+
+/**
+ * Epsilon closure of a set of glob states. A state is `tokenIndex * 2` plus
+ * one when a `**\/` token is inside a segment that has not reached its slash.
+ */
+function entryGlobClosure(
+  tokens: readonly EntryGlobToken[],
+  seeds: readonly number[],
+): number[] {
+  const seen = new Set<number>();
+  const stack = [...seeds];
+  const closed: number[] = [];
+  while (stack.length > 0) {
+    const state = stack.pop()!;
+    if (seen.has(state)) continue;
+    seen.add(state);
+    closed.push(state);
+    const tokenIndex = state >> 1;
+    const token = tokens[tokenIndex];
+    if (token === undefined) continue;
+    const inside = (state & 1) === 1;
+    if (token.kind === 'star' || token.kind === 'globstar') {
+      stack.push((tokenIndex + 1) * 2);
+    } else if (token.kind === 'globstarDir' && !inside) {
+      stack.push((tokenIndex + 1) * 2);
+    }
+  }
+  return closed;
+}
+
+/** Target states of one glob state after consuming one path code unit. */
+function entryGlobStep(
+  tokens: readonly EntryGlobToken[],
+  state: number,
+  char: string,
+): readonly number[] {
+  const tokenIndex = state >> 1;
+  const token = tokens[tokenIndex];
+  if (token === undefined) return [];
+  const inside = (state & 1) === 1;
+  const advance = (tokenIndex + 1) * 2;
+  switch (token.kind) {
+    case 'literal':
+      return token.char === char ? [advance] : [];
+    case 'question':
+      return char === '/' ? [] : [advance];
+    case 'star':
+      return char === '/' ? [] : [state];
+    case 'globstar':
+      return [state];
+    case 'globstarDir':
+      if (inside) return char === '/' ? [tokenIndex * 2] : [state];
+      return char === '/' ? [state] : [tokenIndex * 2 + 1];
+  }
+}
+
+/**
+ * Match one entry path against a bounded glob pattern. `*` matches any run of
+ * characters except `/`, `**` matches any run including `/`, a leading or
+ * inner `**\/` matches zero or more whole path segments, `?` matches one
+ * character except `/`, and every other character is literal. Matching runs a
+ * finite-state walk over code units, so it is linear in path length times
+ * pattern length and free of regular-expression backtracking.
+ */
+function matchEntryGlob(pattern: string, path: string): boolean {
+  const tokens = compileEntryGlob(pattern);
+  const accept = tokens.length * 2;
+  let states = entryGlobClosure(tokens, [0]);
+  for (let index = 0; index < path.length; index += 1) {
+    const char = path.charAt(index);
+    const next: number[] = [];
+    for (const state of states) next.push(...entryGlobStep(tokens, state, char));
+    if (next.length === 0) return false;
+    states = entryGlobClosure(tokens, next);
+  }
+  return states.includes(accept);
+}
+
+function entryMatchesPatterns(patterns: readonly string[], entry: string | null): boolean {
+  if (entry === null || entry.length === 0) return false;
+  return patterns.some((pattern) => matchEntryGlob(pattern, entry));
+}
+
+function parseGateEntryPatterns(raw: unknown, path: string): readonly string[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new ConfigError(path, 'must be a non-empty array of entry path patterns');
+  }
+  if (raw.length > MAX_EXTENSION_RELEASE_GATE_ENTRY_PATTERNS) {
+    throw new ConfigError(
+      path,
+      `must contain at most ${MAX_EXTENSION_RELEASE_GATE_ENTRY_PATTERNS} patterns`,
+    );
+  }
+  const patterns: string[] = [];
+  const seen = new Set<string>();
+  for (const [index, item] of raw.entries()) {
+    const itemPath = `${path}[${index}]`;
+    if (!isNonEmptyString(item)) {
+      throw new ConfigError(itemPath, 'must be a non-empty string');
+    }
+    if (item.length > MAX_ENTRY_PATTERN_LENGTH) {
+      throw new ConfigError(itemPath, `must be at most ${MAX_ENTRY_PATTERN_LENGTH} characters`);
+    }
+    if (item.trim() !== item) {
+      throw new ConfigError(itemPath, 'must not have leading or trailing whitespace');
+    }
+    if (/[\u0000-\u001f\u007f]/.test(item)) {
+      throw new ConfigError(itemPath, 'must not contain control characters');
+    }
+    if (seen.has(item)) {
+      throw new ConfigError(itemPath, `must not repeat ${item}`);
+    }
+    seen.add(item);
+    patterns.push(item);
+  }
+  return Object.freeze(patterns);
 }
 
 function parseGateQuorum(raw: unknown, path: string): number {
@@ -820,7 +995,7 @@ function parseGateRule(value: unknown, path: string): ResolvedExtensionReleaseGa
   if (!isPlainObject(value)) {
     throw new ConfigError(
       path,
-      'must be an object with optional "actions", "slots", "minMajorDelta", "toMajorAtLeast", "quorum", "ttlMs" and "freezeWindows" fields',
+      'must be an object with optional "actions", "slots", "minMajorDelta", "toMajorAtLeast", "entryPatterns", "fromEntryPatterns", "quorum", "ttlMs" and "freezeWindows" fields',
     );
   }
   for (const key of Object.keys(value)) {
@@ -832,11 +1007,13 @@ function parseGateRule(value: unknown, path: string): ResolvedExtensionReleaseGa
     value['actions'] === undefined &&
     value['slots'] === undefined &&
     value['minMajorDelta'] === undefined &&
-    value['toMajorAtLeast'] === undefined
+    value['toMajorAtLeast'] === undefined &&
+    value['entryPatterns'] === undefined &&
+    value['fromEntryPatterns'] === undefined
   ) {
     throw new ConfigError(
       path,
-      'must constrain at least one of actions, slots, minMajorDelta or toMajorAtLeast',
+      'must constrain at least one of actions, slots, minMajorDelta, toMajorAtLeast, entryPatterns or fromEntryPatterns',
     );
   }
   const actions =
@@ -879,6 +1056,14 @@ function parseGateRule(value: unknown, path: string): ResolvedExtensionReleaseGa
     }
     toMajorAtLeast = raw;
   }
+  const entryPatterns =
+    value['entryPatterns'] === undefined
+      ? undefined
+      : parseGateEntryPatterns(value['entryPatterns'], `${path}.entryPatterns`);
+  const fromEntryPatterns =
+    value['fromEntryPatterns'] === undefined
+      ? undefined
+      : parseGateEntryPatterns(value['fromEntryPatterns'], `${path}.fromEntryPatterns`);
   const quorum =
     value['quorum'] === undefined ? 1 : parseGateQuorum(value['quorum'], `${path}.quorum`);
   const ttlMs =
@@ -892,6 +1077,8 @@ function parseGateRule(value: unknown, path: string): ResolvedExtensionReleaseGa
     slots,
     ...(minMajorDelta === undefined ? {} : { minMajorDelta }),
     ...(toMajorAtLeast === undefined ? {} : { toMajorAtLeast }),
+    ...(entryPatterns === undefined ? {} : { entryPatterns }),
+    ...(fromEntryPatterns === undefined ? {} : { fromEntryPatterns }),
     quorum,
     ...(ttlMs === undefined ? {} : { ttlMs }),
     ...(freezeWindows === undefined ? {} : { freezeWindows }),
@@ -1302,6 +1489,7 @@ function releaseGateRuleMatches(
   slotId: string,
   version: string,
   change: ExtensionReleaseGateChange,
+  entry: string,
 ): boolean {
   if (!rule.actions.includes(change.action)) return false;
   if (rule.slots.length > 0 && !rule.slots.includes(slotId)) return false;
@@ -1316,6 +1504,15 @@ function releaseGateRuleMatches(
     const toMajor = releaseGateMajorVersion(version);
     if (toMajor === null || toMajor < rule.toMajorAtLeast) return false;
   }
+  if (rule.entryPatterns !== undefined && !entryMatchesPatterns(rule.entryPatterns, entry)) {
+    return false;
+  }
+  if (
+    rule.fromEntryPatterns !== undefined &&
+    !entryMatchesPatterns(rule.fromEntryPatterns, change.fromEntry)
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -1329,7 +1526,7 @@ export function extensionReleaseGateRecordFrozenUntil(
   record: Pick<
     ExtensionReleaseGateRecord,
     'slotId' | 'action' | 'fromVersion' | 'fromEntry' | 'toVersion'
-  >,
+  > & { readonly toEntry?: string },
   now: number,
 ): number | null {
   let until = extensionReleaseGateFrozenUntil(policy.freezeWindows, now, record.slotId);
@@ -1340,7 +1537,9 @@ export function extensionReleaseGateRecordFrozenUntil(
   };
   for (const rule of policy.rules) {
     if (rule.freezeWindows === undefined) continue;
-    if (!releaseGateRuleMatches(rule, record.slotId, record.toVersion, change)) continue;
+    if (!releaseGateRuleMatches(rule, record.slotId, record.toVersion, change, record.toEntry ?? '')) {
+      continue;
+    }
     const ruleUntil = extensionReleaseGateFrozenUntil(rule.freezeWindows, now, record.slotId);
     if (ruleUntil !== null && (until === null || ruleUntil > until)) until = ruleUntil;
   }
@@ -1391,7 +1590,7 @@ export function decideExtensionReleaseGate(
   );
   if (change !== null) {
     for (const rule of policy.rules) {
-      if (!releaseGateRuleMatches(rule, input.slotId, input.version, change)) continue;
+      if (!releaseGateRuleMatches(rule, input.slotId, input.version, change, entry)) continue;
       gated = true;
       quorum = Math.max(quorum, rule.quorum);
       if (rule.ttlMs !== undefined && (ttlMs === undefined || rule.ttlMs < ttlMs)) {

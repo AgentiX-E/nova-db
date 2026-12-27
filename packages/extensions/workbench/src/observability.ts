@@ -610,6 +610,10 @@ export interface WorkbenchExtensionReleaseGateRuleObservation {
   readonly minMajorDelta: number | null;
   /** Minimum semantic major target version, or `null` when unconstrained. */
   readonly toMajorAtLeast: number | null;
+  /** Glob patterns the target entry path must match; empty when unconstrained. */
+  readonly entryPatterns: readonly string[];
+  /** Glob patterns the previous entry path must match; empty when unconstrained. */
+  readonly fromEntryPatterns: readonly string[];
   /** Distinct sign-offs the rule requires. */
   readonly quorum: number;
   /** Time-to-live in ms for records the rule gates, or `null` when unconstrained. */

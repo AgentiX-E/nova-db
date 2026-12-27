@@ -260,11 +260,18 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
         actions: ['added', 'updated'],
         slots: [],
         minMajorDelta: 1,
+        entryPatterns: ['/srv/*/index.js'],
         quorum: 2,
         ttlMs: 15000,
         freezeWindows: [{ startAt: 500, endAt: 900 }],
       },
-      { actions: ['updated'], slots: ['ai'], toMajorAtLeast: 2, quorum: 3 },
+      {
+        actions: ['updated'],
+        slots: ['ai'],
+        toMajorAtLeast: 2,
+        fromEntryPatterns: ['/srv/ai/1.*/index.js'],
+        quorum: 3,
+      },
     ],
     approvals: [
       {
@@ -390,6 +397,8 @@ function fakeReleaseGateObservation(): NonNullable<
         slots: [],
         minMajorDelta: 1,
         toMajorAtLeast: null,
+        entryPatterns: ['/srv/*/index.js'],
+        fromEntryPatterns: [],
         quorum: 2,
         ttlMs: 15000,
         freezeWindows: [
@@ -409,6 +418,8 @@ function fakeReleaseGateObservation(): NonNullable<
         slots: ['ai'],
         minMajorDelta: null,
         toMajorAtLeast: 2,
+        entryPatterns: [],
+        fromEntryPatterns: ['/srv/ai/1.*/index.js'],
         quorum: 3,
         ttlMs: null,
         freezeWindows: [],
