@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import type { ClusterMember } from '@agentix-e/db-cluster/assemblers';
 import {
   UpgradeControlError,
+  type RollingUpgradeEvent,
   type RollingUpgradePlan,
   type RollingUpgradeStatus,
 } from '@agentix-e/db-node/rollingupgrade';
@@ -20,9 +21,11 @@ import {
   ClusterUpgradeJournal,
   ClusterUpgradeSurface,
   isTerminalUpgradePhase,
+  parseClusterNodeConfig,
   parseUpgradeJournalSettings,
   parseUpgradeRecoveryRequest,
   toUpgradePlanRecord,
+  type ClusterNodeConfig,
   type ClusterUpgradePorts,
 } from '../src/index.ts';
 import type { RaftConfig } from '../src/raft.ts';
@@ -559,6 +562,9 @@ test('cluster node exposes recovery over HTTP after a restart', async () => {
     });
 
     const invalid = await http(port, 'POST', '/control/upgrades/recover', { extra: 1 });
+    const initialRecovery = await http(port, 'GET', '/control/upgrades/recovery');
+    assert.equal(initialRecovery.status, 200);
+    assert.equal(resultOf(initialRecovery)['recovery'], null);
     assert.equal(invalid.status, 400);
     assert.equal(invalid.body?.['code'], 'E_VALIDATION_FAILED');
     const wrongType = await http(port, 'POST', '/control/upgrades/recover', { planId: 7 });
@@ -678,6 +684,357 @@ test('cluster node reports a busy recovery conflict as 409 and recovers by expli
   } finally {
     release();
     await node.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('surface recovery prepends interrupted events and persists the merged trajectory', async () => {
+  const dir = tempDir();
+  try {
+    const priorA: RollingUpgradeEvent = {
+      type: 'plan_validated',
+      timestamp: 510,
+      details: { attempt: 1 },
+    };
+    const priorB: RollingUpgradeEvent = {
+      type: 'batch_started',
+      timestamp: 520,
+      batchIndex: 1,
+      details: { inherited: true },
+    };
+    const file = join(dir, 'events.jsonl');
+    writeLines(file, [
+      planLine(1, 500, planOf({ id: 'event-1' })),
+      statusLine(2, 600, { ...partialStatus('event-1'), events: [priorA, priorB] }),
+    ]);
+    const ledger = ledgerOf(['n1', 'n2', 'n3'], { n1: '2.0.0' });
+    const surface = new ClusterUpgradeSurface({
+      ports: portsFor(ledger),
+      members: () => MEMBERS,
+      isAlive: () => true,
+      journalFile: file,
+    });
+    const recovery = surface.recover();
+    assert.ok(recovery !== null);
+    assert.equal(recovery.inheritedEvents, 2);
+    assert.deepEqual(recovery.status.events.slice(0, 2), [priorA, priorB]);
+    assert.ok(recovery.status.events.length >= 2);
+    await waitFor(() => surface.status('event-1')?.phase === 'completed');
+    const live = surface.status('event-1');
+    assert.deepEqual(live?.events.slice(0, 2), [priorA, priorB]);
+    assert.ok((live?.events.length ?? 0) >= 3);
+    const paused = await surface.pause('event-1');
+    assert.deepEqual(paused?.events.slice(0, 2), [priorA, priorB]);
+    const resumed = await surface.resume('event-1');
+    assert.deepEqual(resumed?.events.slice(0, 2), [priorA, priorB]);
+    const rolled = await surface.rollback('event-1');
+    assert.deepEqual(rolled?.events.slice(0, 2), [priorA, priorB]);
+    const durable = new ClusterUpgradeJournal({ file }).status('event-1');
+    assert.deepEqual(durable?.events.slice(0, 2), [priorA, priorB]);
+    assert.ok((durable?.events.length ?? 0) >= 3);
+
+    // Reusing the plan id for a fresh rollout drops the inherited prefix.
+    ledger.versions['n1'] = '1.0.0';
+    const fresh = surface.start(planOf({ id: 'event-1', targetVersion: '3.0.0' }));
+    assert.equal(fresh.events.some((event) => event.timestamp === priorA.timestamp), false);
+    await waitFor(() => surface.status('event-1')?.phase === 'completed');
+    const freshLive = surface.status('event-1');
+    assert.equal(freshLive?.events.some((event) => event.timestamp === priorA.timestamp), false);
+
+    // A plan recovered from an already-merged snapshot inherits the whole chain.
+    const chainedFile = join(dir, 'chained.jsonl');
+    writeLines(chainedFile, [
+      planLine(1, 500, planOf({ id: 'chain-1' })),
+      statusLine(2, 600, {
+        ...partialStatus('chain-1'),
+        events: [priorA, priorB],
+      }),
+    ]);
+    const chained = new ClusterUpgradeSurface({
+      ports: portsFor(ledgerOf(['n1', 'n2', 'n3'], { n1: '2.0.0' })),
+      members: () => MEMBERS,
+      isAlive: () => true,
+      journalFile: chainedFile,
+    });
+    const second = chained.recover();
+    assert.ok(second !== null);
+    assert.equal(second.inheritedEvents, 2);
+    assert.deepEqual(second.status.events.slice(0, 2), [priorA, priorB]);
+    await waitFor(() => chained.status('chain-1')?.phase === 'completed');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('surface autoRecover reports absent, idle, recovered and failed attempts', async () => {
+  const dir = tempDir();
+  try {
+    const memory = new ClusterUpgradeSurface({
+      ports: portsFor(ledgerOf(['n1', 'n2', 'n3'])),
+      members: () => MEMBERS,
+      isAlive: () => true,
+      journalFile: null,
+    });
+    assert.equal(memory.autoRecover(), null);
+
+    const emptyFile = join(dir, 'empty.jsonl');
+    writeLines(emptyFile, []);
+    const empty = new ClusterUpgradeSurface({
+      ports: portsFor(ledgerOf(['n1', 'n2', 'n3'])),
+      members: () => MEMBERS,
+      isAlive: () => true,
+      journalFile: emptyFile,
+    });
+    assert.deepEqual(empty.autoRecover(), { attempted: true, recovered: false });
+
+    const prior: RollingUpgradeEvent = {
+      type: 'plan_validated',
+      timestamp: 700,
+      details: {},
+    };
+    const file = join(dir, 'auto.jsonl');
+    writeLines(file, [
+      planLine(1, 500, planOf({ id: 'auto-1' })),
+      statusLine(2, 600, { ...partialStatus('auto-1'), events: [prior] }),
+    ]);
+    const ledger = ledgerOf(['n1', 'n2', 'n3'], { n1: '2.0.0' });
+    const surface = new ClusterUpgradeSurface({
+      ports: portsFor(ledger),
+      members: () => MEMBERS,
+      isAlive: () => true,
+      journalFile: file,
+    });
+    const report = surface.autoRecover();
+    assert.deepEqual(report, {
+      attempted: true,
+      recovered: true,
+      planId: 'auto-1',
+      skippedNodes: ['n1'],
+      inheritedEvents: 1,
+    });
+    await waitFor(() => surface.status('auto-1')?.phase === 'completed');
+    assert.equal(surface.autoRecover()?.recovered, false);
+
+    const errorFile = join(dir, 'error.jsonl');
+    writeLines(errorFile, [
+      planLine(1, 500, planOf({ id: 'error-1' })),
+      statusLine(2, 600, snapshotOf('error-1', 'rolling')),
+    ]);
+    const errorSurface = new ClusterUpgradeSurface({
+      ports: portsFor(ledgerOf(['n1', 'n2', 'n3'])),
+      members: () => {
+        throw new Error('member snapshot failed');
+      },
+      isAlive: () => true,
+      journalFile: errorFile,
+    });
+    assert.deepEqual(errorSurface.autoRecover(), {
+      attempted: true,
+      recovered: false,
+      error: { code: 'E_INTERNAL', message: 'member snapshot failed' },
+    });
+    const stringErrorSurface = new ClusterUpgradeSurface({
+      ports: portsFor(ledgerOf(['n1', 'n2', 'n3'])),
+      members: () => {
+        throw 'member snapshot exploded';
+      },
+      isAlive: () => true,
+      journalFile: errorFile,
+    });
+    assert.deepEqual(stringErrorSurface.autoRecover(), {
+      attempted: true,
+      recovered: false,
+      error: { code: 'E_INTERNAL', message: 'member snapshot exploded' },
+    });
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const busyFile = join(dir, 'busy.jsonl');
+    const busyLedger = ledgerOf(['n1', 'n2', 'n3']);
+    const busy = new ClusterUpgradeSurface({
+      ports: portsFor(busyLedger, {
+        requestUpgrade: async (nodeId, version) => {
+          busyLedger.requested.push(nodeId);
+          entered();
+          await gate;
+          const fromVersion = busyLedger.versions[nodeId];
+          busyLedger.versions[nodeId] = version;
+          return fromVersion === undefined ? {} : { fromVersion };
+        },
+      }),
+      members: () => MEMBERS,
+      isAlive: () => true,
+      journalFile: busyFile,
+    });
+    busy.start(planOf({ id: 'busy-1' }));
+    await started;
+    const conflict = busy.autoRecover();
+    assert.equal(conflict?.attempted, true);
+    assert.equal(conflict?.recovered, false);
+    assert.equal(conflict?.error?.code, 'E_UPGRADE_IN_PROGRESS');
+    release();
+    await waitFor(() => busy.status('busy-1')?.phase === 'completed');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('cluster node validates upgradeAutoRecover and auto-recovers on start', async () => {
+  const dir = tempDir();
+  try {
+    const base: ClusterNodeConfig = {
+      nodeId: 'solo',
+      host: '127.0.0.1',
+      raftPort: 0,
+      httpPort: 0,
+      peers: [],
+      groups: 1,
+      dataDir: dir,
+      raft: FAST_RAFT,
+      operationTimeoutMs: 200,
+    };
+    assert.throws(
+      () =>
+        parseClusterNodeConfig({
+          ...base,
+          upgradeAutoRecover: 'yes' as unknown as boolean,
+        }),
+      (error: unknown) => error instanceof ClusterConfigError,
+    );
+    assert.throws(
+      () => parseClusterNodeConfig({ ...base, upgradeAutoRecover: true }),
+      (error: unknown) => error instanceof ClusterConfigError,
+    );
+    const parsed = parseClusterNodeConfig({
+      ...base,
+      upgrade: portsFor(ledgerOf(['solo'])),
+      upgradeAutoRecover: true,
+    });
+    assert.equal(parsed.upgradeAutoRecover, true);
+    assert.equal(parseClusterNodeConfig(base).upgradeAutoRecover, undefined);
+
+    const prior: RollingUpgradeEvent = {
+      type: 'plan_validated',
+      timestamp: 450,
+      details: { beforeRestart: true },
+    };
+    const file = join(dir, CLUSTER_UPGRADE_JOURNAL_FILE);
+    writeLines(file, [
+      planLine(
+        1,
+        400,
+        planOf({
+          id: 'solo-auto',
+          nodes: ['solo'],
+          allowInfeasible: true,
+          healthCheckNames: ['ready'],
+        }),
+      ),
+      statusLine(
+        2,
+        450,
+        snapshotOf('solo-auto', 'rolling', {
+          totalNodes: 1,
+          totalBatches: 1,
+          startedAt: 400,
+          events: [prior],
+          batches: [
+            {
+              index: 1,
+              isCanary: false,
+              status: 'pending',
+              nodes: [{ nodeId: 'solo', status: 'pending' }],
+            },
+          ],
+        }),
+      ),
+    ]);
+    const ledger = ledgerOf(['solo']);
+    const node = new ClusterNode({
+      ...base,
+      upgrade: portsFor(ledger, {
+        healthChecks: {
+          ready: async () => ({ healthy: true, nodes: [], evaluatedAt: 1 }),
+        },
+      }),
+      upgradeAutoRecover: true,
+    });
+    try {
+      const address = await node.start();
+      const port = address.httpPort as number;
+      const report = await http(port, 'GET', '/control/upgrades/recovery');
+      assert.equal(report.status, 200, JSON.stringify(report.body));
+      assert.deepEqual(resultOf(report)['recovery'], {
+        attempted: true,
+        recovered: true,
+        planId: 'solo-auto',
+        skippedNodes: [],
+        inheritedEvents: 1,
+      });
+      const capabilities = await http(port, 'GET', '/capabilities');
+      assert.ok(
+        (resultOf(capabilities)['capabilities'] as string[]).includes('upgrade-auto-recovery'),
+      );
+      await waitFor(async () => {
+        const reply = await http(port, 'GET', '/control/upgrades/solo-auto');
+        return (
+          reply.status === 200 &&
+          (resultOf(reply)['upgrade'] as RollingUpgradeStatus).phase === 'completed'
+        );
+      });
+      assert.deepEqual(ledger.requested, ['solo']);
+      const finished = await http(port, 'GET', '/control/upgrades/solo-auto');
+      const status = resultOf(finished)['upgrade'] as RollingUpgradeStatus;
+      assert.deepEqual(status.events.slice(0, 1), [prior]);
+      assert.ok(status.events.length >= 2);
+    } finally {
+      await node.close();
+    }
+
+    const brokenDir = tempDir();
+    const brokenNode = new ClusterNode({
+      ...base,
+      dataDir: brokenDir,
+      upgrade: portsFor(ledgerOf(['solo'])),
+      upgradeAutoRecover: true,
+    });
+    writeLines(join(brokenDir, CLUSTER_UPGRADE_JOURNAL_FILE), [
+      planLine(
+        1,
+        400,
+        planOf({
+          id: 'broken-auto',
+          nodes: ['solo'],
+          allowInfeasible: true,
+          preScript: 'missing-hook',
+        }),
+      ),
+      statusLine(2, 450, snapshotOf('broken-auto', 'rolling', { totalNodes: 1 })),
+    ]);
+    try {
+      const address = await brokenNode.start();
+      const port = address.httpPort as number;
+      const report = await http(port, 'GET', '/control/upgrades/recovery');
+      assert.equal(report.status, 200, JSON.stringify(report.body));
+      const recovery = resultOf(report)['recovery'] as Record<string, unknown>;
+      assert.equal(recovery['attempted'], true);
+      assert.equal(recovery['recovered'], false);
+      assert.equal((recovery['error'] as Record<string, unknown>)['code'], 'E_VALIDATION_FAILED');
+      assert.match(
+        String((recovery['error'] as Record<string, unknown>)['message']),
+        /missing-hook/,
+      );
+    } finally {
+      await brokenNode.close();
+      rmSync(brokenDir, { recursive: true, force: true });
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -27,6 +27,7 @@ import {
   type DrainConfig,
   type IVersionProbe,
   type RollbackTrigger,
+  type RollingUpgradeEvent,
   type RollingUpgradeOrchestratorOptions,
   type RollingUpgradePlan,
   type RollingUpgradeStats,
@@ -494,7 +495,30 @@ export interface ClusterUpgradeRecoveryResult {
   readonly planId: string;
   /** Nodes already recorded as completed that the recovery run short-circuits. */
   readonly skippedNodes: readonly string[];
+  /** Events inherited from the interrupted snapshot and prepended to the new run. */
+  readonly inheritedEvents: number;
   readonly status: RollingUpgradeStatus;
+}
+
+/** Outcome of the best-effort automatic recovery attempted by a starting node. */
+export interface ClusterUpgradeAutoRecoveryReport {
+  readonly attempted: boolean;
+  readonly recovered: boolean;
+  readonly planId?: string;
+  readonly skippedNodes?: readonly string[];
+  readonly inheritedEvents?: number;
+  readonly error?: { readonly code: string; readonly message: string };
+}
+
+function autoRecoveryFailure(error: unknown): { readonly code: string; readonly message: string } {
+  const translated = translateUpgradeControlError(error);
+  if (translated instanceof NovaError) {
+    return { code: translated.code, message: translated.message };
+  }
+  return {
+    code: 'E_INTERNAL',
+    message: translated instanceof Error ? translated.message : String(translated),
+  };
 }
 
 interface ClusterUpgradeRecoveryState {
@@ -569,6 +593,7 @@ export class ClusterUpgradeSurface {
   readonly #hooks: ReadonlySet<string>;
   readonly #minBakeMs: number;
   readonly #journal: ClusterUpgradeJournal | null;
+  readonly #eventPrefixes = new Map<string, readonly RollingUpgradeEvent[]>();
   #activePlanId: string | null = null;
   #lastRecorded: string | null = null;
   #recovery: ClusterUpgradeRecoveryState | null = null;
@@ -724,6 +749,7 @@ export class ClusterUpgradeSurface {
       minBakeMs: this.#minBakeMs,
     });
     this.#recovery = null;
+    this.#eventPrefixes.delete(plan.id);
     const status = this.#controller.start(plan);
     if (this.#journal !== null) {
       this.#activePlanId = plan.id;
@@ -741,8 +767,10 @@ export class ClusterUpgradeSurface {
    * non-terminal plan is chosen. Nodes whose last durable snapshot already
    * marked them completed are short-circuited: their probe reports the target
    * version and their drain and upgrade requests are not sent to the host.
-   * Answers `null` when the journal is absent, the plan is unknown or the plan
-   * already reached a terminal phase.
+   * The events of the interrupted snapshot are prepended to the recovered
+   * run's events so the trajectory records both attempts. Answers `null` when
+   * the journal is absent, the plan is unknown or the plan already reached a
+   * terminal phase.
    */
   recover(planId?: string): ClusterUpgradeRecoveryResult | null {
     const journal = this.#journal;
@@ -759,6 +787,7 @@ export class ClusterUpgradeSurface {
       minBakeMs: this.#minBakeMs,
     });
     const skippedNodes = completedNodeIds(record.status);
+    const priorEvents = record.status === null ? [] : [...record.status.events];
     this.#recovery = {
       planId: plan.id,
       targetVersion: plan.targetVersion,
@@ -773,8 +802,44 @@ export class ClusterUpgradeSurface {
     }
     this.#activePlanId = plan.id;
     this.#lastRecorded = null;
+    if (priorEvents.length === 0) this.#eventPrefixes.delete(plan.id);
+    else this.#eventPrefixes.set(plan.id, priorEvents);
     this.#record(status);
-    return { planId: plan.id, skippedNodes, status };
+    return {
+      planId: plan.id,
+      skippedNodes,
+      inheritedEvents: priorEvents.length,
+      status: this.#withEvents(status),
+    };
+  }
+
+  /**
+   * Best-effort recovery for a node that just started listening: re-drive the
+   * most recently interrupted plan and report the outcome instead of throwing.
+   * `null` means the journal is disabled so there is nothing to recover from.
+   */
+  autoRecover(): ClusterUpgradeAutoRecoveryReport | null {
+    if (this.#journal === null) return null;
+    try {
+      const result = this.recover();
+      if (result === null) return { attempted: true, recovered: false };
+      return {
+        attempted: true,
+        recovered: true,
+        planId: result.planId,
+        skippedNodes: result.skippedNodes,
+        inheritedEvents: result.inheritedEvents,
+      };
+    } catch (error) {
+      return { attempted: true, recovered: false, error: autoRecoveryFailure(error) };
+    }
+  }
+
+  /** Prepend the interrupted snapshot's events to a live status of the plan. */
+  #withEvents(status: RollingUpgradeStatus): RollingUpgradeStatus {
+    const prefix = this.#eventPrefixes.get(status.planId);
+    if (prefix === undefined) return status;
+    return { ...status, events: [...prefix, ...status.events] };
   }
 
   /** Target version a recovery run should report for an already completed node. */
@@ -793,7 +858,7 @@ export class ClusterUpgradeSurface {
     const live = this.#controller.get(planId);
     if (live !== null) {
       this.#record(live);
-      return live;
+      return this.#withEvents(live);
     }
     return this.#journal === null ? null : this.#journal.status(planId);
   }
@@ -801,19 +866,19 @@ export class ClusterUpgradeSurface {
   async pause(planId: string): Promise<RollingUpgradeStatus | null> {
     const status = await this.#controller.pause(planId);
     if (status !== null) this.#record(status);
-    return status;
+    return status === null ? null : this.#withEvents(status);
   }
 
   async resume(planId: string): Promise<RollingUpgradeStatus | null> {
     const status = await this.#controller.resume(planId);
     if (status !== null) this.#record(status);
-    return status;
+    return status === null ? null : this.#withEvents(status);
   }
 
   async rollback(planId: string): Promise<RollingUpgradeStatus | null> {
     const status = await this.#controller.rollback(planId);
     if (status !== null) this.#record(status);
-    return status;
+    return status === null ? null : this.#withEvents(status);
   }
 
   /** Durable plans in first-seen order with their latest recorded phase. */
@@ -832,8 +897,9 @@ export class ClusterUpgradeSurface {
   #record(status: RollingUpgradeStatus): void {
     const journal = this.#journal;
     if (journal === null) return;
-    const signature = JSON.stringify(status);
+    const merged = this.#withEvents(status);
+    const signature = JSON.stringify(merged);
     if (signature === this.#lastRecorded) return;
-    if (journal.appendStatus(status)) this.#lastRecorded = signature;
+    if (journal.appendStatus(merged)) this.#lastRecorded = signature;
   }
 }

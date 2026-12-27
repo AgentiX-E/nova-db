@@ -6626,6 +6626,52 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6cn corrections (rolling upgrade startup auto-recovery and trajectory merge)
+
+- **Inherited event trajectory.** `packages/cluster/src/upgrade.ts` adds a per-plan event prefix
+  map to `ClusterUpgradeSurface`. `recover()` copies the interrupted snapshot's events and sets
+  them as the prefix after the controller accepts the plan (a validation refusal or conflict
+  leaves no prefix behind). `status()`, `pause()`, `resume()`, `rollback()` and the status
+  returned by `recover()` prepend the prefix to the live events, and `#record()` persists the
+  merged snapshot so `ClusterUpgradeJournal.status()` after a restart returns the full
+  trajectory; `start()` under the same plan id deletes the prefix first. A snapshot restored
+  from a journal read is already merged and is not wrapped again.
+  `ClusterUpgradeRecoveryResult` gains `inheritedEvents`, the number of events taken from the
+  interrupted snapshot.
+- **Best-effort startup recovery.** `ClusterUpgradeSurface.autoRecover()` answers `null` when
+  the journal is disabled, otherwise calls `recover()` and never throws: it returns
+  `{ attempted: true, recovered: false }` when nothing is recoverable,
+  `{ attempted: true, recovered: true, planId, skippedNodes, inheritedEvents }` when a plan was
+  resumed, or `{ attempted: true, recovered: false, error: { code, message } }` when recovery
+  was refused. Refusals pass through `translateUpgradeControlError` (so a concurrent rollout is
+  reported as `E_UPGRADE_IN_PROGRESS`), catalogue errors keep their code and non-catalogue
+  throws are reported as `E_INTERNAL` with the thrown message.
+- **Node configuration and route.** `ClusterNodeConfig` and `ResolvedNodeConfig` add the
+  optional boolean `upgradeAutoRecover`; parsing rejects non-booleans and `true` without
+  `upgrade` ports. When enabled the node advertises the `upgrade-auto-recovery` capability and
+  `start()` calls `autoRecover()` after federation starts, storing the report in
+  `#autoRecovery`. `GET /control/upgrades/recovery` returns `{ recovery }` with that report
+  (`null` before an attempt or when the flag is off) and, like the other upgrade routes,
+  answers `E_UPGRADE_UNAVAILABLE` on a node without upgrade ports.
+- **Tests and evidence.** `packages/cluster/test/cluster-upgrade-recovery.test.ts` adds 3 tests
+  (11 in the file): inherited event prefix on recovered live statuses, pause/resume/rollback,
+  persisted journal, chained recovery and prefix clearing on a fresh start; the `autoRecover`
+  report matrix for a disabled journal, idle journal, recovered plan, plain and string throws
+  and a busy controller conflict; `upgradeAutoRecover` config validation plus two real
+  `ClusterNode` HTTP starts, one auto-recovering a recorded plan and asserting the merged
+  events through `GET /control/upgrades/{planId}`, the report and the `upgrade-auto-recovery`
+  capability, and one refusing an invalid recorded plan while still starting and reporting
+  `E_VALIDATION_FAILED`. The existing restart test also asserts `GET
+  /control/upgrades/recovery` returns `null` when the flag is off. Full `npm run verify` exits
+  0 with 1452 tests (1451 pass, 1 `psql` skip, 0 fail), 163/163 files at or above 95% on every
+  dimension (131 at 100 percent; `upgrade.ts` 100/100/100/100, `upgrade-journal.ts`
+  100/100/100/99.18 and `node.ts` 98.66/98.66/98.86/99.23 on line/statement/function/branch),
+  `lint: 386 modules clean` and `layout-gate: 11 documented packages checked, 0 known
+  deviations`; `npm run verify:sparql` exits 0 with unchanged readings. Honest remaining:
+  cross-node recovery coordination, batch recomputation from dependency order and health
+  probes, delayed/retried auto-recovery backoff and a distributed consensus ledger remain
+  open, as do the Workbench/AI endpoint ablations and the npm release.
+
 ## D-N6cm corrections (durable rolling upgrade recovery and journal TTL)
 
 - **Journal TTL retention.** `packages/cluster/src/upgrade-journal.ts` exports

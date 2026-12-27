@@ -59,6 +59,7 @@ import {
   parseClusterUpgradePorts,
   parseUpgradeRecoveryRequest,
   translateUpgradeControlError,
+  type ClusterUpgradeAutoRecoveryReport,
   type ClusterUpgradePorts,
 } from './upgrade.ts';
 import {
@@ -137,6 +138,8 @@ export interface ClusterNodeConfig {
   readonly upgradeJournalFile?: string | null;
   /** Retention, compaction and durability tuning for the upgrade journal. */
   readonly upgradeJournal?: ClusterUpgradeJournalSettings;
+  /** Attempt to resume the newest interrupted upgrade plan when the node starts. */
+  readonly upgradeAutoRecover?: boolean;
   readonly tls?: ClusterTlsConfig;
   readonly httpTls?: ClusterHttpTlsConfig;
 }
@@ -156,6 +159,7 @@ export interface ResolvedNodeConfig {
   readonly upgrade?: ClusterUpgradePorts;
   readonly upgradeJournalFile?: string | null;
   readonly upgradeJournal?: ClusterUpgradeJournalSettings;
+  readonly upgradeAutoRecover?: boolean;
   readonly tls: ClusterTlsConfig | null;
   readonly httpTls: ClusterHttpTlsConfig | null;
 }
@@ -380,6 +384,12 @@ export function parseClusterNodeConfig(config: ClusterNodeConfig): ResolvedNodeC
     config.upgradeJournal === undefined
       ? undefined
       : parseUpgradeJournalSettings(config.upgradeJournal);
+  if (config.upgradeAutoRecover !== undefined && typeof config.upgradeAutoRecover !== 'boolean') {
+    throw new ClusterConfigError('upgradeAutoRecover must be a boolean');
+  }
+  if (config.upgradeAutoRecover === true && upgrade === undefined) {
+    throw new ClusterConfigError('upgradeAutoRecover requires upgrade ports');
+  }
   return Object.freeze({
     nodeId,
     host: config.host,
@@ -397,6 +407,9 @@ export function parseClusterNodeConfig(config: ClusterNodeConfig): ResolvedNodeC
       ? {}
       : { upgradeJournalFile: config.upgradeJournalFile }),
     ...(upgradeJournal === undefined ? {} : { upgradeJournal }),
+    ...(config.upgradeAutoRecover === undefined
+      ? {}
+      : { upgradeAutoRecover: config.upgradeAutoRecover }),
     tls: parseClusterTls(config.tls, nodeId),
     httpTls: parseClusterHttpTls(config.httpTls, nodeId),
   });
@@ -573,6 +586,7 @@ export class ClusterNode {
   readonly #router = new Router<HttpContext, ClusterReply>();
   readonly #federation: ClusterFederationExtension | null;
   readonly #upgrade: ClusterUpgradeSurface | null;
+  #autoRecovery: ClusterUpgradeAutoRecoveryReport | null = null;
   #capabilities: readonly string[];
   #tls: ClusterTlsConfig | null;
   #tlsReloads = 0;
@@ -738,6 +752,7 @@ export class ClusterNode {
     }
     if (this.config.federation !== undefined) capabilities.push('federation');
     if (this.config.upgrade !== undefined) capabilities.push('rolling-upgrade');
+    if (this.config.upgradeAutoRecover === true) capabilities.push('upgrade-auto-recovery');
     return Object.freeze(capabilities);
   }
 
@@ -790,6 +805,10 @@ export class ClusterNode {
     }
     this.#started = true;
     await this.#federation?.start();
+    const upgrade = this.#upgrade;
+    if (upgrade !== null && this.config.upgradeAutoRecover === true) {
+      this.#autoRecovery = upgrade.autoRecover();
+    }
     return { host: this.config.host, raftPort, httpPort };
   }
 
@@ -1621,6 +1640,15 @@ export class ClusterNode {
         );
       }
       return { status: 200, results: { recovery }, applied: this.#maxApplied() };
+    });
+
+    this.#router.add('GET', '/control/upgrades/recovery', () => {
+      this.#upgradeOrThrow();
+      return {
+        status: 200,
+        results: { recovery: this.#autoRecovery },
+        applied: this.#maxApplied(),
+      };
     });
 
     this.#router.add('GET', '/control/upgrades/:planId', (params) => {

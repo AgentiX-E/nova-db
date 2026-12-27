@@ -113,6 +113,7 @@ export {
   parseRollingUpgradePlanRequest,
   parseUpgradeRecoveryRequest,
   translateUpgradeControlError,
+  type ClusterUpgradeAutoRecoveryReport,
   type ClusterUpgradePorts,
   type ClusterUpgradeRecoveryResult,
   type ClusterUpgradeSurfaceOptions,
