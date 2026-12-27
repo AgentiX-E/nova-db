@@ -773,6 +773,26 @@ export interface WorkbenchExtensionReleaseGateDeadLetterRedriveObservation {
   readonly maxDelayMs: number;
 }
 
+/** Cross-host release-gate sweep lease state, or `null` when no lease is configured. */
+export interface WorkbenchExtensionReleaseGateLeaseObservation {
+  /** Holder id this node competes with. */
+  readonly localHolderId: string;
+  /** Configured lease lifetime in ms. */
+  readonly leaseMs: number;
+  /** Holder stored in the lease document, or `null` when released. */
+  readonly holderId: string | null;
+  /** Highest fencing token issued for the gate ledger. */
+  readonly token: number;
+  /** Instant the stored holder's claim lapses, or `null` when released. */
+  readonly expiresAt: number | null;
+  /** Remaining ms of the live claim, or `0` when released or expired. */
+  readonly remainingMs: number;
+  /** Whether the stored holder's claim already lapsed at the current clock. */
+  readonly expired: boolean;
+  /** Whether the current node holds a live lease. */
+  readonly held: boolean;
+}
+
 /** Release approval policy and records, or `null` when no gate is configured. */
 export interface WorkbenchExtensionReleaseGateObservation {
   readonly actions: readonly WorkbenchExtensionReleaseApprovalAction[];
@@ -799,6 +819,8 @@ export interface WorkbenchExtensionReleaseGateObservation {
   readonly deadLetterRedrive: WorkbenchExtensionReleaseGateDeadLetterRedriveObservation | null;
   /** Configured outbound webhook recipients without callbacks, in dispatch order. */
   readonly webhooks: readonly WorkbenchExtensionReleaseGateWebhookRecipientObservation[];
+  /** Cross-host sweep-leader lease state, or `null` when no lease is configured. */
+  readonly lease: WorkbenchExtensionReleaseGateLeaseObservation | null;
   /** Weekly UTC or dated windows that hold back manifest-driven application. */
   readonly freezeWindows: readonly WorkbenchExtensionReleaseGateFreezeWindowObservation[];
   /** Operator-managed freeze windows stored in the shared control-plane ledger. */

@@ -6654,6 +6654,56 @@ document faces over committed ontology records, with an `ontology` startup block
   routing and broadcast templates, cross-host consensus, the D-O3 experiment coverage gates, Workbench/AI
   endpoint ablations and the npm release remain open.
 
+## D-N6dj corrections (cross-host ledger lease and release-gate sweep leader)
+
+- **Lease module.** `packages/node/src/http/extension-ledger-lease.ts` (re-exported from `index.ts`) adds one
+  time-bounded lease document beside a ledger file: `EXTENSION_LEDGER_LEASE_SCHEMA` (1),
+  `EXTENSION_LEDGER_LEASE_SUFFIX` (`.lease`), `DEFAULT_EXTENSION_LEDGER_LEASE_MS` (15000),
+  `MAX_EXTENSION_LEDGER_LEASE_MS` (600000), `MAX_EXTENSION_LEDGER_LEASE_HOLDER_ID_LENGTH` (128) and
+  `EXTENSION_LEDGER_LEASE_HOLDER_ID_PATTERN` (`[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}`), with
+  `parseExtensionLedgerLeaseHolderId`, `parseExtensionLedgerLeaseMs`, tolerant
+  `parseExtensionLedgerLeaseDocument`/`readExtensionLedgerLease` and `describeExtensionLedgerLease`
+  (`{ token, holder, expired, remainingMs }`). `acquireExtensionLedgerLease` takes an unheld, released or
+  expired lease and advances the monotonic fencing token, answering a live foreign holder with
+  `{ acquired: false, holderId, token, expiresAt, remainingMs }`; `renewExtensionLedgerLease` extends only a
+  live matching holder and token (never shortening a claim when the clock steps backwards);
+  `releaseExtensionLedgerLease` clears the holder while keeping the token; `withExtensionLedgerLease` runs one
+  action under the lease, releases it unconditionally and throws retryable `E_NOT_LEADER` when another host
+  holds it. Malformed documents degrade to an unheld lease without losing the highest valid token, and writes
+  are atomic through a sibling temporary file under the shared ledger lock.
+- **Release-gate sweep leader.** `ExtensionUpgradeSurface` accepts `releaseGateLease`
+  (`ExtensionReleaseGateLeaseOptions`: `{ holderId, leaseMs?, file? }`, default document
+  `<releaseGateFile>.lease`, requiring `releaseGate` and `releaseGateFile`), and the server accepts the closed
+  `extensionReleases.lease` (`holderId`/`leaseMs` only). When configured, `#leaseReleaseGateSweep` guards the
+  deadline sweep, `remindReleaseGate`, `escalateReleaseGate` and `dispatchReleaseGateWebhooks`: a node without a
+  live claim acquires the lease first and returns without touching records when another host holds it; a held
+  claim renews once half its lifetime remains and is dropped (with the sweep skipped) when renewal fails
+  because the claim was taken over. `releases().gate.lease` reports `ExtensionReleaseGateLeaseSummary`
+  (`localHolderId`, `leaseMs`, `holderId`, `token`, `expiresAt`, `remainingMs`, `expired`, `held`),
+  observations project it as `WorkbenchExtensionReleaseGateLeaseObservation`, and Workbench renders
+  `lease <holder|free> t<token> <remaining>`.
+
+- **Tests and evidence.** New `extension-ledger-lease.test.ts` adds 7 tests (acquisition, takeover and token
+  advance; renewal, release and stale fences; document normalization matrix; tolerant reads; option validation;
+  write, lock and token-exhaustion failures; scoped lease wrapper). `extension-releases.test.ts` grows from 96
+  to 100 tests (single sweep leader with handover and renewal, deadline sweep and webhook dispatch gated until
+  the lease is held, lease option closed validation and derived file, server-level lease parsed over HTTP);
+  `extension-observation.test.ts` asserts the lease projection; Workbench fixtures are updated. Full
+  `npm run verify` exits 0 with 1608 tests (1607 pass, one `psql` skip, 0 fail), 169/169 files at or above 95%
+  on every dimension (137 at 100%; `extension-ledger-lease.ts`, `extension-upgrades.ts`, `release-gate.ts`,
+  `extension-observation.ts`, `observability.ts` and `index.ts` are 100/100/100/100, `server.ts`
+  99.62/99.62/100/98.64), `lint: 397 modules clean`, `layout-gate: 11 documented packages checked, 0 known
+  deviations`; total coverage lines 99.84%, statements 99.84%, functions 99.94%, branches 99.42%;
+  SPARQL conformance readings are unchanged (no SPARQL sources were touched; the suite runs in CI).
+
+- **Honest remaining.** Release-gate sweeps now elect one leader through a cross-host lease with fencing tokens
+  and handover on expiry; a multi-writer consensus ledger with quorum-backed commits, window archiving and
+  policy aggregation, built-in notification transports (email/IM/SMTP), distributed ledger consensus and a
+  SuperAdmin control plane, rollback/execution recovery and log TTL, observation push buses with durable
+  replay, structured manifest diffs, the D-O3 experiment coverage gates, real-endpoint ablations and protocol
+  E2E matrix CI gates, the upstream 3.3.0 live Raft assembler, RIF entailment, public G8 leaderboards and the
+  npm release remain open.
+
 ## D-N6di corrections (exponential redrive backoff, callback dead letters and webhook routing templates)
 
 - **Exponential redrive policy.** `release-gate.ts` (re-exported from `index.ts`) extends the

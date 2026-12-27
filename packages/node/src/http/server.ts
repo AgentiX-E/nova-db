@@ -901,6 +901,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                 ...(extensionReleases.signatureTolerance === undefined
                   ? {}
                   : { releaseGateSignatureTolerance: extensionReleases.signatureTolerance }),
+                ...(extensionReleases.lease === undefined
+                  ? {}
+                  : { releaseGateLease: extensionReleases.lease }),
               }),
         });
   const engine = Engine.open({

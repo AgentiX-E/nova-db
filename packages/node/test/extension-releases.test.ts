@@ -45,6 +45,7 @@ import {
   ExtensionReleaseHistoryStore,
   MAX_EXTENSION_RELEASE_HISTORY,
 } from '../src/http/release-history.ts';
+import { EXTENSION_LEDGER_LEASE_SUFFIX } from '../src/http/extension-ledger-lease.ts';
 import {
   createNovaServer,
   type NovaServer,
@@ -270,6 +271,16 @@ interface ReleaseGateRecord {
     readonly when?: string;
     readonly template?: string;
   }[];
+  readonly lease: {
+    readonly localHolderId: string;
+    readonly leaseMs: number;
+    readonly holderId: string | null;
+    readonly token: number;
+    readonly expiresAt: number | null;
+    readonly remainingMs: number;
+    readonly expired: boolean;
+    readonly held: boolean;
+  } | null;
   readonly managedFreezeWindows: readonly ExtensionReleaseFreezeWindowRecord[];
   readonly rules: readonly ReleaseGateRuleRecord[];
   readonly approvals: readonly ReleaseGateApprovalRecord[];
@@ -735,6 +746,7 @@ test('surface release options are validated before any lease or watcher exists',
     signatureToleranceMs: 300_000,
     deadLetterRedrive: null,
     webhooks: [],
+    lease: null,
     freezeWindows: [],
     managedFreezeWindows: [],
     rules: [],
@@ -758,6 +770,7 @@ test('surface release options are validated before any lease or watcher exists',
     signatureToleranceMs: 300_000,
     deadLetterRedrive: null,
     webhooks: [],
+    lease: null,
     freezeWindows: [],
     managedFreezeWindows: [],
     rules: [],
@@ -1806,6 +1819,7 @@ test('release gate holds gated manifest changes until an approval applies them',
       signatureToleranceMs: 300_000,
       deadLetterRedrive: null,
       webhooks: [],
+      lease: null,
       freezeWindows: [],
       managedFreezeWindows: [],
       rules: [],
@@ -8648,5 +8662,413 @@ test('release gate callback dead-letter redrive skips terminal, expired and not-
   } finally {
     surface.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate lease elects one sweep leader and hands over after expiry', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-lease-leader-'));
+  const manifest = join(dir, 'releases.json');
+  const gateFile = join(dir, EXTENSION_RELEASE_GATE_FILE);
+  const leaseFile = join(dir, 'gate-lease.json');
+  let clock = 1_000;
+  const delivered = { aReminder: 0, bReminder: 0, aEscalation: 0, bEscalation: 0 };
+  const options = {
+    releaseManifest: manifest,
+    releaseGate: {
+      actions: ['updated'] as const,
+      ttlMs: 60_000,
+      remindBeforeMs: 20_000,
+      escalations: [{ beforeMs: 10_000 }],
+    },
+    releaseGateFile: gateFile,
+    releaseGateLease: { holderId: '', leaseMs: 5_000, file: leaseFile },
+    now: () => clock,
+  };
+  const surfaceA = new ExtensionUpgradeSurface(harness.ports, {
+    ...options,
+    releaseGateLease: { holderId: 'node-a', leaseMs: 5_000, file: leaseFile },
+    releaseGateReminder: () => {
+      delivered.aReminder += 1;
+    },
+    releaseGateEscalation: () => {
+      delivered.aEscalation += 1;
+    },
+  });
+  const surfaceB = new ExtensionUpgradeSurface(harness.ports, {
+    ...options,
+    releaseGateLease: { holderId: 'node-b', leaseMs: 5_000, file: leaseFile },
+    releaseGateReminder: () => {
+      delivered.bReminder += 1;
+    },
+    releaseGateEscalation: () => {
+      delivered.bEscalation += 1;
+    },
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await surfaceA.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await surfaceA.refreshReleases();
+    assert.equal(surfaceA.releases()!.gate!.lease?.held, false);
+    assert.equal(surfaceA.releases()!.gate!.lease?.token, 0);
+
+    clock = 41_000;
+    assert.equal(await surfaceB.remindReleaseGate(), 1);
+    assert.equal(delivered.bReminder, 1);
+    const summaryB = surfaceB.releases()!.gate!.lease!;
+    assert.deepEqual(summaryB, {
+      localHolderId: 'node-b',
+      leaseMs: 5_000,
+      holderId: 'node-b',
+      token: 1,
+      expiresAt: 46_000,
+      remainingMs: 5_000,
+      expired: false,
+      held: true,
+    });
+    // Node A cannot repeat the reminder that node B already delivered.
+    assert.equal(await surfaceA.remindReleaseGate(), 0);
+    assert.equal(delivered.aReminder, 0);
+    const summaryA = surfaceA.releases()!.gate!.lease!;
+    assert.equal(summaryA.localHolderId, 'node-a');
+    assert.equal(summaryA.holderId, 'node-b');
+    assert.equal(summaryA.held, false);
+    assert.equal(summaryA.expired, false);
+
+    // Node B stopped renewing, so its claim lapsed at 46_000 and node A takes
+    // over with the next fencing token to deliver the first escalation.
+    clock = 52_000;
+    assert.equal(await surfaceA.escalateReleaseGate(), 1);
+    assert.equal(delivered.aEscalation, 1);
+    assert.equal(await surfaceB.escalateReleaseGate(), 0);
+    assert.equal(delivered.bEscalation, 0);
+    assert.equal(surfaceB.releases()!.gate!.lease?.holderId, 'node-a');
+    assert.equal(surfaceB.releases()!.gate!.lease?.token, 2);
+    assert.equal(surfaceB.releases()!.gate!.lease?.held, false);
+    assert.equal(surfaceB.releases()!.gate!.lease?.remainingMs, 5_000);
+
+    // Halfway through its claim node A renews without advancing the token.
+    clock = 55_000;
+    assert.equal(await surfaceA.remindReleaseGate(), 0);
+    const renewed = surfaceA.releases()!.gate!.lease!;
+    assert.equal(renewed.token, 2);
+    assert.equal(renewed.held, true);
+    assert.equal(renewed.expiresAt, 60_000);
+    assert.equal(renewed.remainingMs, 5_000);
+    assert.equal(renewed.expired, false);
+
+    // A foreign writer replaces the lease document while node A still believes
+    // it holds a live claim; the renewal fails and the sweep is skipped.
+    writeFileSync(
+      leaseFile,
+      JSON.stringify({
+        schema: 1,
+        token: 3,
+        holder: { id: 'node-c', acquiredAt: 58_000, renewedAt: 58_000, expiresAt: 63_000 },
+      }),
+      'utf8',
+    );
+    clock = 58_000;
+    assert.equal(await surfaceA.remindReleaseGate(), 0);
+    const fenced = surfaceA.releases()!.gate!.lease!;
+    assert.equal(fenced.held, false);
+    assert.equal(fenced.holderId, 'node-c');
+    assert.equal(fenced.token, 3);
+    assert.equal(fenced.remainingMs, 5_000);
+
+    // Once node C's claim lapses too, node A re-acquires with the next token.
+    clock = 70_000;
+    assert.equal(await surfaceA.remindReleaseGate(), 0);
+    const retaken = surfaceA.releases()!.gate!.lease!;
+    assert.equal(retaken.held, true);
+    assert.equal(retaken.holderId, 'node-a');
+    assert.equal(retaken.token, 4);
+    assert.equal(retaken.expiresAt, 75_000);
+  } finally {
+    surfaceA.close();
+    surfaceB.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate lease gates the deadline sweep and webhook dispatch until held', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-lease-sweep-'));
+  const manifest = join(dir, 'releases.json');
+  const gateFile = join(dir, EXTENSION_RELEASE_GATE_FILE);
+  const leaseFile = join(dir, 'gate-lease.json');
+  let clock = 1_000;
+  const notified: string[] = [];
+  const surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: { actions: ['updated'], ttlMs: 5_000 },
+    releaseGateFile: gateFile,
+    releasePollMs: 5,
+    releaseGateLease: { holderId: 'node-a', leaseMs: 5_000, file: leaseFile },
+    releaseGateWebhook: () => {
+      notified.push('webhook');
+    },
+    now: () => clock,
+  });
+  try {
+    writeFileSync(
+      leaseFile,
+      JSON.stringify({
+        schema: 1,
+        token: 1,
+        holder: { id: 'node-b', acquiredAt: 900, renewedAt: 900, expiresAt: 60_000 },
+      }),
+      'utf8',
+    );
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await surface.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await surface.refreshReleases();
+    const pending = surface.releases()!.gate!.approvals[0]!;
+    assert.equal(pending.state, 'pending');
+    assert.equal(pending.expiresAt, 6_000);
+    const live = surface.releases()!.gate!.lease!;
+    assert.equal(live.holderId, 'node-b');
+    assert.equal(live.held, false);
+    assert.equal(live.expired, false);
+    assert.equal(live.remainingMs, 59_000);
+
+    assert.equal(await surface.dispatchReleaseGateWebhooks(), 0);
+    assert.deepEqual(notified, []);
+
+    await surface.startReleases();
+    clock = 10_000;
+    await sleep(40);
+    assert.equal(surface.releases()!.gate!.approvals[0]?.state, 'pending');
+    assert.equal(await surface.dispatchReleaseGateWebhooks(), 0);
+    assert.deepEqual(notified, []);
+    surface.stopReleases();
+
+    // Past the recorded expiry node B's stored claim reads as expired.
+    clock = 61_000;
+    const expired = surface.releases()!.gate!.lease!;
+    assert.equal(expired.holderId, 'node-b');
+    assert.equal(expired.expired, true);
+    assert.equal(expired.remainingMs, 0);
+    assert.equal(expired.held, false);
+
+    writeFileSync(leaseFile, JSON.stringify({ schema: 1, token: 1, holder: null }), 'utf8');
+    const released = surface.releases()!.gate!.lease!;
+    assert.deepEqual(released, {
+      localHolderId: 'node-a',
+      leaseMs: 5_000,
+      holderId: null,
+      token: 1,
+      expiresAt: null,
+      remainingMs: 0,
+      expired: false,
+      held: false,
+    });
+
+    // With the lease free, the timer acquires it and sweeps the overdue record.
+    await surface.startReleases();
+    await waitFor(() => surface.releases()?.gate?.approvals[0]?.state === 'expired', 2000);
+    const acquired = surface.releases()!.gate!.lease!;
+    assert.equal(acquired.held, true);
+    assert.equal(acquired.holderId, 'node-a');
+    assert.equal(acquired.token, 2);
+    assert.equal(acquired.expiresAt, 66_000);
+    assert.equal(acquired.remainingMs, 5_000);
+    assert.equal(acquired.expired, false);
+    assert.equal(await surface.dispatchReleaseGateWebhooks(), 0);
+    assert.deepEqual(notified, []);
+    surface.stopReleases();
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate lease options validate closed shapes and derive the lease file', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-lease-config-'));
+  const manifest = join(dir, 'releases.json');
+  const gateFile = join(dir, EXTENSION_RELEASE_GATE_FILE);
+  try {
+    for (const lease of [
+      'node-a',
+      { holderId: '' },
+      { holderId: 'node-a', leaseMs: 0 },
+      { holderId: 'node-a', leaseMs: 600_001 },
+      { holderId: 'node-a', file: '' },
+      { holderId: 'node-a', file: 5 },
+      { holderId: 'node-a', extra: 1 },
+    ]) {
+      assert.throws(
+        () =>
+          new ExtensionUpgradeSurface(harness.ports, {
+            releaseManifest: manifest,
+            releaseGate: { actions: ['updated'] },
+            releaseGateFile: gateFile,
+            releaseGateLease: lease as never,
+          }),
+        (error: unknown) =>
+          error instanceof ConfigError &&
+          error.path.startsWith('extensionUpgrades.releaseGateLease'),
+      );
+    }
+    for (const options of [
+      { releaseManifest: manifest, releaseGateLease: { holderId: 'node-a' } },
+      {
+        releaseManifest: manifest,
+        releaseGate: { actions: ['updated'] },
+        releaseGateLease: { holderId: 'node-a' },
+      },
+    ]) {
+      assert.throws(
+        () => new ExtensionUpgradeSurface(harness.ports, options as never),
+        (error: unknown) =>
+          error instanceof ConfigError &&
+          error.path === 'extensionUpgrades.releaseGateLease' &&
+          /requires releaseGate and releaseGateFile/.test(error.message),
+      );
+    }
+
+    const surface = new ExtensionUpgradeSurface(harness.ports, {
+      releaseManifest: manifest,
+      releaseGate: { actions: ['updated'] },
+      releaseGateFile: gateFile,
+      releaseGateLease: { holderId: 'node-a' },
+      releaseGateWebhook: () => undefined,
+      now: () => 1_000,
+    });
+    try {
+      assert.deepEqual(surface.releases()!.gate!.lease, {
+        localHolderId: 'node-a',
+        leaseMs: 15_000,
+        holderId: null,
+        token: 0,
+        expiresAt: null,
+        remainingMs: 0,
+        expired: false,
+        held: false,
+      });
+      assert.equal(await surface.dispatchReleaseGateWebhooks(), 0);
+      assert.equal(
+        existsSync(join(dir, `${EXTENSION_RELEASE_GATE_FILE}${EXTENSION_LEDGER_LEASE_SUFFIX}`)),
+        true,
+      );
+      const acquired = surface.releases()!.gate!.lease!;
+      assert.equal(acquired.held, true);
+      assert.equal(acquired.token, 1);
+      assert.equal(acquired.holderId, 'node-a');
+      assert.equal(acquired.expiresAt, 16_000);
+      assert.equal(acquired.remainingMs, 15_000);
+    } finally {
+      surface.close();
+    }
+
+    const leaseFile = join(dir, 'custom-lease.json');
+    const custom = new ExtensionUpgradeSurface(harness.ports, {
+      releaseManifest: manifest,
+      releaseGate: { actions: ['updated'] },
+      releaseGateFile: gateFile,
+      releaseGateLease: { holderId: 'node-b', leaseMs: 2_000, file: leaseFile },
+      releaseGateWebhook: () => undefined,
+      now: () => 2_000,
+    });
+    try {
+      assert.equal(await custom.dispatchReleaseGateWebhooks(), 0);
+      assert.equal(existsSync(leaseFile), true);
+      assert.deepEqual(custom.releases()!.gate!.lease, {
+        localHolderId: 'node-b',
+        leaseMs: 2_000,
+        holderId: 'node-b',
+        token: 1,
+        expiresAt: 4_000,
+        remainingMs: 2_000,
+        expired: false,
+        held: true,
+      });
+    } finally {
+      custom.close();
+    }
+
+    const parsed = parseExtensionReleaseOptions({
+      manifest,
+      lease: { holderId: 'node-a', leaseMs: 5_000 },
+    });
+    assert.deepEqual(parsed?.lease, { holderId: 'node-a', leaseMs: 5_000 });
+    const disabled = parseExtensionReleaseOptions({ manifest, lease: null });
+    assert.equal(disabled !== null && 'lease' in disabled, false);
+    for (const badLease of [
+      'node-a',
+      { holderId: '' },
+      { holderId: 'node-a', file: 'x.lease' },
+      { holderId: 'node-a', leaseMs: 0 },
+    ]) {
+      assert.throws(
+        () => parseExtensionReleaseOptions({ manifest, lease: badLease }),
+        (error: unknown) =>
+          error instanceof ConfigError && error.path.startsWith('extensionReleases.lease'),
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate lease parsed from server options is exposed over HTTP', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-lease-http-'));
+  const manifest = join(dir, 'releases.json');
+  const ts = await start({
+    ports: harness.ports,
+    dir,
+    releases: {
+      manifest,
+      gate: { actions: ['updated'], ttlMs: 60_000 },
+      lease: { holderId: 'node-http', leaseMs: 7_000 },
+      webhook: () => undefined,
+    },
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await call(ts.base, 'POST', '/control/extensions/releases/refresh');
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await call(ts.base, 'POST', '/control/extensions/releases/refresh');
+    const initial = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.deepEqual(initial.gate?.lease, {
+      localHolderId: 'node-http',
+      leaseMs: 7_000,
+      holderId: null,
+      token: 0,
+      expiresAt: null,
+      remainingMs: 0,
+      expired: false,
+      held: false,
+    });
+    assert.equal((await call(ts.base, 'POST', '/control/extensions/releases/start')).status, 200);
+    await waitFor(async () => {
+      const status = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+      return status.gate?.lease?.held === true && status.gate.approvals[0]?.webhookAt !== undefined;
+    }, 4000);
+    const held = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    const lease = held.gate?.lease;
+    assert.ok(lease !== null && lease !== undefined);
+    assert.equal(lease.localHolderId, 'node-http');
+    assert.equal(lease.leaseMs, 7_000);
+    assert.equal(lease.holderId, 'node-http');
+    assert.equal(lease.token, 1);
+    assert.equal(lease.held, true);
+    assert.equal(lease.expired, false);
+    assert.ok(lease.remainingMs > 0 && lease.remainingMs <= 7_000);
+    assert.ok(typeof lease.expiresAt === 'number' && lease.expiresAt > 0);
+    assert.equal(
+      existsSync(join(dir, `${EXTENSION_RELEASE_GATE_FILE}${EXTENSION_LEDGER_LEASE_SUFFIX}`)),
+      true,
+    );
+    assert.equal((await call(ts.base, 'POST', '/control/extensions/releases/stop')).status, 200);
+  } finally {
+    await ts.close();
   }
 });

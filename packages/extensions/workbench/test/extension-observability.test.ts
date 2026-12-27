@@ -138,6 +138,7 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
     signatureToleranceMs: 300_000,
     deadLetterRedrive: null,
     webhooks: [],
+    lease: null,
     managedFreezeWindows: [],
     freezeWindows: [
       {

@@ -256,6 +256,7 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
     signatureToleranceMs: 300_000,
     deadLetterRedrive: null,
     webhooks: [],
+    lease: null,
     managedFreezeWindows: [],
     freezeWindows: [
       { days: [0, 6], startMinute: 0, endMinute: 1440, slots: ['ai'] },
@@ -370,6 +371,7 @@ function fakeReleaseGateObservation(): NonNullable<
     signatureToleranceMs: 300_000,
     deadLetterRedrive: null,
     webhooks: [],
+    lease: null,
     freezeWindows: [
       {
         days: [0, 6],
@@ -1449,6 +1451,16 @@ test('observeExtensionLifecycle projects callback dead letters, redrive backoff 
       { id: 'ops', when: 'slot == "ai"', template: '{{slotId}} {{action}}' },
       { id: 'all' },
     ],
+    lease: {
+      localHolderId: 'node-a',
+      leaseMs: 5_000,
+      holderId: 'node-b',
+      token: 3,
+      expiresAt: 9_000,
+      remainingMs: 4_000,
+      expired: false,
+      held: false,
+    },
     approvals: base.approvals.map((approval, index) =>
       index === 1
         ? {
@@ -1487,6 +1499,17 @@ test('observeExtensionLifecycle projects callback dead letters, redrive backoff 
     { id: 'ops', when: 'slot == "ai"', template: '{{slotId}} {{action}}' },
     { id: 'all', when: null, template: null },
   ]);
+  assert.deepEqual(observation.releases?.gate?.lease, {
+    localHolderId: 'node-a',
+    leaseMs: 5_000,
+    holderId: 'node-b',
+    token: 3,
+    expiresAt: 9_000,
+    remainingMs: 4_000,
+    expired: false,
+    held: false,
+  });
+  assert.notEqual(observation.releases?.gate?.lease, gate.lease);
   assert.notEqual(
     observation.releases?.gate?.deadLetterRedrive,
     gate.deadLetterRedrive,

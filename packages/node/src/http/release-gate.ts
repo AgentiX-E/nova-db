@@ -856,6 +856,26 @@ export interface ExtensionReleaseGateRuleSummary {
 }
 
 /** Approval policy view paired with the durable approval records. */
+/** Cross-host lease state of the release gate ledger, or `null` when off. */
+export interface ExtensionReleaseGateLeaseSummary {
+  /** Holder id this node competes with. */
+  readonly localHolderId: string;
+  /** Configured lease lifetime in ms. */
+  readonly leaseMs: number;
+  /** Holder currently stored in the lease document, or `null` when released. */
+  readonly holderId: string | null;
+  /** Highest fencing token issued for the gate ledger. */
+  readonly token: number;
+  /** Instant the stored holder's claim lapses, or `null` when released. */
+  readonly expiresAt: number | null;
+  /** Remaining ms of the live claim, or `0` when released or expired. */
+  readonly remainingMs: number;
+  /** Whether the stored holder's claim already lapsed at the current clock. */
+  readonly expired: boolean;
+  /** Whether this node currently holds a live lease. */
+  readonly held: boolean;
+}
+
 export interface ExtensionReleaseGateSummary {
   readonly actions: readonly ExtensionReleaseGateAction[];
   readonly slots: readonly string[];
@@ -883,6 +903,8 @@ export interface ExtensionReleaseGateSummary {
   readonly deadLetterRedrive: ResolvedExtensionReleaseGateDeadLetterRedrivePolicy | null;
   /** Configured outbound webhook recipients without callbacks, in dispatch order. */
   readonly webhooks: readonly ExtensionReleaseGateWebhookRecipientSummary[];
+  /** Cross-host sweep-leader lease state, or `null` when no lease is configured. */
+  readonly lease: ExtensionReleaseGateLeaseSummary | null;
   /** Operator-managed freeze windows stored in the shared control-plane ledger. */
   readonly managedFreezeWindows: readonly ExtensionReleaseFreezeWindowRecord[];
   /** Conditional rules that can widen the gate or raise its quorum. */

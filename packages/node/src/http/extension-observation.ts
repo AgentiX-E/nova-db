@@ -27,6 +27,7 @@ import type {
   WorkbenchExtensionReleaseDeclarationObservation,
   WorkbenchExtensionReleaseDiffObservation,
   WorkbenchExtensionReleaseGateFreezeWindowObservation,
+  WorkbenchExtensionReleaseGateLeaseObservation,
   WorkbenchExtensionReleaseGateObservation,
   WorkbenchExtensionReleaseGateRuleObservation,
   WorkbenchExtensionReleaseGateSigningKeyObservation,
@@ -582,6 +583,19 @@ function projectReleaseGate(
         template: recipient.template ?? null,
       }),
     ),
+    lease:
+      gate.lease === null
+        ? null
+        : ({
+            localHolderId: gate.lease.localHolderId,
+            leaseMs: gate.lease.leaseMs,
+            holderId: gate.lease.holderId,
+            token: gate.lease.token,
+            expiresAt: gate.lease.expiresAt,
+            remainingMs: gate.lease.remainingMs,
+            expired: gate.lease.expired,
+            held: gate.lease.held,
+          } satisfies WorkbenchExtensionReleaseGateLeaseObservation),
     freezeWindows: gate.freezeWindows.map(projectReleaseGateFreezeWindow),
     managedFreezeWindows: gate.managedFreezeWindows.map((record) => ({
       id: record.id,

@@ -120,6 +120,7 @@ import {
   type ExtensionReleaseGateDecisionBody,
   type ExtensionReleaseGateDeadLetterReplayResult,
   type ExtensionReleaseGateDocument,
+  type ExtensionReleaseGateLeaseSummary,
   type ExtensionReleaseGatePolicy,
   type ExtensionReleaseGateRecord,
   type ExtensionReleaseGateRetryPolicy,
@@ -162,6 +163,16 @@ import {
   MAX_EXTENSION_RELEASE_SIGNING_REVOCATIONS,
   parseExtensionReleaseSigningKeyRevocationBody,
 } from './release-signing-keys.ts';
+import {
+  DEFAULT_EXTENSION_LEDGER_LEASE_MS,
+  EXTENSION_LEDGER_LEASE_SUFFIX,
+  acquireExtensionLedgerLease,
+  describeExtensionLedgerLease,
+  parseExtensionLedgerLeaseHolderId,
+  parseExtensionLedgerLeaseMs,
+  renewExtensionLedgerLease,
+  type ExtensionLedgerLeaseGrant,
+} from './extension-ledger-lease.ts';
 
 /** The extension families a NovaDB node server can run, in capability order. */
 export const EXTENSION_SLOT_IDS: readonly string[] = Object.freeze([
@@ -195,6 +206,7 @@ const RELEASE_OPTION_KEYS = new Set([
   'webhookSigning',
   'deadLetterRedrive',
   'signatureTolerance',
+  'lease',
 ]);
 const MAX_CALLBACK_TOKEN_LENGTH = 256;
 const RELEASE_REFRESH_KEYS = new Set(['force']);
@@ -289,6 +301,12 @@ export interface ExtensionUpgradeSurfaceOptions {
    * Omitted or `null` applies the default 300000 ms.
    */
   readonly releaseGateSignatureTolerance?: ExtensionReleaseGateSignatureToleranceOption;
+  /**
+   * Optional cross-host lease electing the node that runs release-gate
+   * sweeps. Omitted or `null` runs sweeps on every node. Requires
+   * `releaseGate` and `releaseGateFile`.
+   */
+  readonly releaseGateLease?: ExtensionReleaseGateLeaseOptions | null;
   /**
    * Callback invoked once per pending approval when its deadline enters the
    * policy's `remindBeforeMs` lead time. Omitted or `null` disables reminders.
@@ -443,6 +461,16 @@ export interface ExtensionReleaseGateCallbackResult {
   readonly replayed: boolean;
 }
 
+/** Cross-host lease options electing one release-gate sweep leader. */
+export interface ExtensionReleaseGateLeaseOptions {
+  /** Stable id of this node, matching `[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}`. */
+  readonly holderId: string;
+  /** Lease lifetime in ms, an integer in `[1, 600000]`; defaults to 15000. */
+  readonly leaseMs?: number;
+  /** Lease document path; defaults to `<releaseGateFile>.lease`. */
+  readonly file?: string;
+}
+
 /** Declarative release settings accepted by a server for its extension slots. */
 export interface ExtensionReleaseOptions {
   /** Path of the JSON release manifest watched for slot declarations. */
@@ -467,6 +495,11 @@ export interface ExtensionReleaseOptions {
   readonly deadLetterRedrive?: ExtensionReleaseGateDeadLetterRedrivePolicy | null;
   /** Optional signature timestamp tolerance in ms receivers should accept. */
   readonly signatureTolerance?: ExtensionReleaseGateSignatureToleranceOption;
+  /**
+   * Optional cross-host lease electing the node that runs release-gate
+   * sweeps; requires a durable gate checkpoint.
+   */
+  readonly lease?: ExtensionReleaseGateLeaseOptions | null;
 }
 
 /** Parsed `POST /control/extensions/releases/refresh` request body. */
@@ -587,12 +620,20 @@ interface ExtensionReleaseJournal {
   readonly store: ExtensionReleaseHistoryStore | null;
 }
 
+/** Resolved cross-host lease settings attached to a release gate runtime. */
+interface ResolvedExtensionReleaseGateLease {
+  readonly file: string;
+  readonly holderId: string;
+  readonly leaseMs: number;
+}
+
 /** Approval gate runtime retained for one watched release manifest. */
 interface ExtensionReleaseGateRuntime {
   readonly policy: ResolvedExtensionReleaseGatePolicy;
   readonly store: ExtensionReleaseGateStore | null;
   readonly windowStore: ExtensionReleaseFreezeWindowStore | null;
   readonly revocationStore: ExtensionReleaseSigningKeyRevocationStore | null;
+  readonly lease: ResolvedExtensionReleaseGateLease | null;
   readonly retry: ResolvedExtensionReleaseGateRetryPolicy;
   readonly manifest: string;
   records: ExtensionReleaseGateRecord[];
@@ -860,6 +901,7 @@ export {
   type ExtensionReleaseGateChange,
   type ExtensionReleaseGateDecisionBody,
   type ExtensionReleaseGateDocument,
+  type ExtensionReleaseGateLeaseSummary,
   type ExtensionReleaseGatePolicy,
   type ExtensionReleaseGateRecord,
   type ExtensionReleaseGateRule,
@@ -1215,6 +1257,37 @@ function parseReleaseCallbackTokenList(
   return Object.freeze(tokens);
 }
 
+/**
+ * Validate one lease option object. `fields` is the closed set of accepted
+ * keys so the server-level `extensionReleases.lease` cannot name a file path
+ * while the surface-level option can override the derived lease document.
+ */
+function parseReleaseGateLeaseOption(
+  value: unknown,
+  path: string,
+  fields: readonly string[],
+): ExtensionReleaseGateLeaseOptions {
+  if (!isPlainObject(value)) throw new ConfigError(path, 'must be an object or null');
+  for (const key of Object.keys(value)) {
+    if (!fields.includes(key)) {
+      throw new ConfigError(`${path}.${key}`, 'is not a supported field');
+    }
+  }
+  const holderId = parseExtensionLedgerLeaseHolderId(value['holderId'], `${path}.holderId`);
+  const rawLeaseMs = value['leaseMs'];
+  const leaseMs =
+    rawLeaseMs === undefined ? undefined : parseExtensionLedgerLeaseMs(rawLeaseMs, `${path}.leaseMs`);
+  const rawFile = value['file'];
+  if (rawFile !== undefined && (typeof rawFile !== 'string' || rawFile.length === 0)) {
+    throw new ConfigError(`${path}.file`, 'must be a non-empty string');
+  }
+  return {
+    holderId,
+    ...(leaseMs === undefined ? {} : { leaseMs }),
+    ...(rawFile === undefined ? {} : { file: rawFile as string }),
+  };
+}
+
 /** Validate and freeze the server-level `extensionReleases` option. */
 export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOptions | null {
   if (value === undefined) return null;
@@ -1331,6 +1404,11 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
           rawSignatureTolerance,
           'extensionReleases.signatureTolerance',
         );
+  const rawLease = value['lease'];
+  const lease =
+    rawLease === undefined || rawLease === null
+      ? undefined
+      : parseReleaseGateLeaseOption(rawLease, 'extensionReleases.lease', ['holderId', 'leaseMs']);
   return Object.freeze({
     manifest,
     ...(parsedPollMs === undefined ? {} : { pollMs: parsedPollMs }),
@@ -1343,6 +1421,7 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
     ...(retry === undefined ? {} : { retry }),
     ...(deadLetterRedrive === undefined ? {} : { deadLetterRedrive }),
     ...(signatureTolerance === undefined ? {} : { signatureTolerance }),
+    ...(lease === undefined ? {} : { lease }),
   });
 }
 
@@ -1375,6 +1454,7 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
   readonly signing: ResolvedExtensionReleaseGateWebhookSigning | null;
   readonly retry: ResolvedExtensionReleaseGateRetryPolicy;
   readonly deadLetterRedrive: ResolvedExtensionReleaseGateDeadLetterRedrivePolicy | null;
+  readonly lease: ResolvedExtensionReleaseGateLease | null;
   readonly tokens: readonly string[];
 } {
   const manifest = options.releaseManifest;
@@ -1485,6 +1565,25 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
       options.releaseGateCallbackToken,
       'extensionUpgrades.releaseGateCallbackToken',
     ) ?? [];
+  let lease: ResolvedExtensionReleaseGateLease | null = null;
+  if (options.releaseGateLease !== undefined && options.releaseGateLease !== null) {
+    const parsedLease = parseReleaseGateLeaseOption(
+      options.releaseGateLease,
+      'extensionUpgrades.releaseGateLease',
+      ['holderId', 'leaseMs', 'file'],
+    );
+    if (gate === null || gateFile === undefined || gateFile === null) {
+      throw new ConfigError(
+        'extensionUpgrades.releaseGateLease',
+        'requires releaseGate and releaseGateFile',
+      );
+    }
+    lease = {
+      file: parsedLease.file ?? `${gateFile}${EXTENSION_LEDGER_LEASE_SUFFIX}`,
+      holderId: parsedLease.holderId,
+      leaseMs: parsedLease.leaseMs ?? DEFAULT_EXTENSION_LEDGER_LEASE_MS,
+    };
+  }
   return {
     manifest: manifest ?? null,
     pollMs,
@@ -1500,6 +1599,7 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
     signing,
     retry,
     deadLetterRedrive,
+    lease,
     tokens,
   };
 }
@@ -1609,6 +1709,7 @@ export class ExtensionUpgradeSurface {
   readonly #releaseGateWebhookSigning: ResolvedExtensionReleaseGateWebhookSigning | null;
   readonly #releaseGateDeadLetterRedrive: ResolvedExtensionReleaseGateDeadLetterRedrivePolicy | null;
   readonly #releaseGateSignatureTolerance: number;
+  #releaseGateLeaseGrant: ExtensionLedgerLeaseGrant | null = null;
   readonly #releaseGateCallbackTokens: readonly string[];
   #reminderRun: Promise<number> | null = null;
   #escalationRun: Promise<number> | null = null;
@@ -1774,6 +1875,7 @@ export class ExtensionUpgradeSurface {
             store: gateStore,
             windowStore,
             revocationStore,
+            lease: release.lease,
             retry: release.retry,
             manifest,
             records: gateStore === null ? [] : [...gateStore.read(manifest)],
@@ -1997,6 +2099,74 @@ export class ExtensionUpgradeSurface {
   #syncReleaseGate(gate: ExtensionReleaseGateRuntime): void {
     if (gate.store === null) return;
     gate.records = [...gate.store.read(gate.manifest)];
+  }
+
+  /**
+   * Ensure this node holds the cross-host sweep lease when one is configured.
+   * Answers `true` immediately without a lease, when the held grant still has
+   * more than half its lifetime left, or after a successful renewal or
+   * acquisition; answers `false` when another host holds the live lease or a
+   * renewal lost the claim, so the caller skips its sweep instead of repeating
+   * deliveries another node owns.
+   */
+  #leaseReleaseGateSweep(gate: ExtensionReleaseGateRuntime): boolean {
+    const lease = gate.lease;
+    if (lease === null) return true;
+    const now = this.#now();
+    const grant = this.#releaseGateLeaseGrant;
+    if (grant !== null && now < grant.expiresAt) {
+      if (grant.expiresAt - now > Math.floor(lease.leaseMs / 2)) return true;
+      const renewed = renewExtensionLedgerLease({
+        file: lease.file,
+        holderId: lease.holderId,
+        token: grant.token,
+        leaseMs: lease.leaseMs,
+        now: () => now,
+      });
+      if (renewed === null) {
+        this.#releaseGateLeaseGrant = null;
+        return false;
+      }
+      this.#releaseGateLeaseGrant = renewed;
+      return true;
+    }
+    this.#releaseGateLeaseGrant = null;
+    const acquired = acquireExtensionLedgerLease({
+      file: lease.file,
+      holderId: lease.holderId,
+      leaseMs: lease.leaseMs,
+      now: () => now,
+    });
+    if (!acquired.acquired) return false;
+    this.#releaseGateLeaseGrant = acquired.grant;
+    return true;
+  }
+
+  /** Summarize the cross-host lease state of the release gate, or `null` when off. */
+  #releaseGateLeaseSummary(
+    gate: ExtensionReleaseGateRuntime,
+  ): ExtensionReleaseGateLeaseSummary | null {
+    const lease = gate.lease;
+    if (lease === null) return null;
+    const now = this.#now();
+    const state = describeExtensionLedgerLease(lease.file, now);
+    const grant = this.#releaseGateLeaseGrant;
+    const held =
+      grant !== null &&
+      state.holder !== null &&
+      !state.expired &&
+      state.holder.id === lease.holderId &&
+      state.token === grant.token;
+    return {
+      localHolderId: lease.holderId,
+      leaseMs: lease.leaseMs,
+      holderId: state.holder?.id ?? null,
+      token: state.token,
+      expiresAt: state.holder?.expiresAt ?? null,
+      remainingMs: state.remainingMs,
+      expired: state.expired,
+      held,
+    };
   }
 
   /** Reload managed freeze windows from the shared checkpoint when configured. */
@@ -2427,6 +2597,7 @@ export class ExtensionUpgradeSurface {
                 ...(recipient.when === undefined ? {} : { when: recipient.when.source }),
                 ...(recipient.template === undefined ? {} : { template: recipient.template }),
               })),
+              lease: this.#releaseGateLeaseSummary(this.#releaseGate),
               freezeWindows: this.#releaseGate.policy.freezeWindows.map(
                 cloneExtensionReleaseGateFreezeWindow,
               ),
@@ -2831,6 +3002,7 @@ export class ExtensionUpgradeSurface {
     const reminder = this.#releaseGateReminder;
     const remindBeforeMs = gate?.policy.remindBeforeMs;
     if (gate === null || reminder === null || remindBeforeMs === undefined) return 0;
+    if (!this.#leaseReleaseGateSweep(gate)) return 0;
     const now = this.#now();
     this.#syncReleaseGate(gate);
     this.#redriveDueCallbackDeadLetters(gate, now);
@@ -3035,6 +3207,7 @@ export class ExtensionUpgradeSurface {
     if (gate === null || escalation === null || steps === undefined || steps.length === 0) {
       return 0;
     }
+    if (!this.#leaseReleaseGateSweep(gate)) return 0;
     const now = this.#now();
     this.#syncReleaseGate(gate);
     this.#redriveDueCallbackDeadLetters(gate, now);
@@ -3197,6 +3370,7 @@ export class ExtensionUpgradeSurface {
     const gate = this.#releaseGate;
     const webhooks = this.#releaseGateWebhooks;
     if (gate === null || webhooks.length === 0) return 0;
+    if (!this.#leaseReleaseGateSweep(gate)) return 0;
     const now = this.#now();
     this.#syncReleaseGate(gate);
     this.#syncSigningRevocations(gate);
@@ -3639,6 +3813,7 @@ export class ExtensionUpgradeSurface {
    * manual refresh or decision request to be reflected in the approval list.
    */
   #sweepExpiredReleaseGate(gate: ExtensionReleaseGateRuntime): void {
+    if (!this.#leaseReleaseGateSweep(gate)) return;
     const now = this.#now();
     this.#gateTransaction<void>(gate, (records) => {
       let changed = false;

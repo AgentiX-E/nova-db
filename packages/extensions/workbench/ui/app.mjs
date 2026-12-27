@@ -1548,6 +1548,13 @@ function renderReleaseApprovals(release) {
     (gate.webhooks ?? []).length === 0
       ? 'none'
       : gate.webhooks.map((recipient) => recipient.id).join(',');
+  const lease = gate.lease ?? null;
+  const leaseText =
+    lease === null
+      ? 'off'
+      : lease.holderId === null
+        ? `free (local ${lease.localHolderId})`
+        : `${lease.holderId}${lease.held ? '*' : ''} t${lease.token} ${lease.expired ? 'expired' : formatDurationMs(Math.max(0, lease.remainingMs))}`;
   const webhookSigning = gate.webhookSigning ?? null;
   const signingText =
     webhookSigning === null || webhookSigning.activeKeyId === null
@@ -1584,7 +1591,7 @@ function renderReleaseApprovals(release) {
     (gate.escalations ?? []).length === 0
       ? 'none'
       : gate.escalations.map((step) => formatDurationMs(step.beforeMs)).join(',');
-  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | ttl ${gate.ttlMs === null ? 'none' : formatDurationMs(gate.ttlMs)} | remind ${remindText} | escalate ${escalationText} | freeze ${freezeText} | managed freeze ${managedText} | retry ${retryText} | signing ${signingText} | keys ${signingKeysText} | revoked ${revocationText} | tolerance ${toleranceText} | redrive ${redriveText} | broadcast ${broadcastText} | rules ${rules.length}${ruleText === '' ? '' : ` (${ruleText})`} | approvals ${approvals.length} | pending ${pending}`;
+  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | ttl ${gate.ttlMs === null ? 'none' : formatDurationMs(gate.ttlMs)} | remind ${remindText} | escalate ${escalationText} | freeze ${freezeText} | managed freeze ${managedText} | retry ${retryText} | signing ${signingText} | keys ${signingKeysText} | revoked ${revocationText} | tolerance ${toleranceText} | redrive ${redriveText} | broadcast ${broadcastText} | lease ${leaseText} | rules ${rules.length}${ruleText === '' ? '' : ` (${ruleText})`} | approvals ${approvals.length} | pending ${pending}`;
   renderExtensionTable(
     extensionsReleaseApprovalsBodyEl,
     approvals.map((approval) => {
