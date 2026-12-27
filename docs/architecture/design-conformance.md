@@ -6626,6 +6626,57 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6cg corrections (approval alarm activity timeline)
+
+- **Implementation.** `packages/node/src/http/extension-approvals.ts` raises
+  `EXTENSION_APPROVAL_STORE_SCHEMA` to 10, adds `MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY` (500),
+  the closed `ExtensionApprovalAlarmActivityKind` (`acknowledged`, `snoozed`),
+  `ExtensionApprovalAlarmActivity`, `ExtensionApprovalAlarmActorCount`,
+  `ExtensionApprovalAlarmMetrics` and `ExtensionApprovalLedgerDocument` shapes.
+  `acknowledgeAlarm` and `snoozeAlarm` append one frozen entry (with `slotId`, `at`,
+  optional `actor` and, for snoozes, `snoozedUntil`) inside the same locked mutation and
+  the timeline is trimmed to the newest 500 entries. `ExtensionApprovalLedger.alarmActivity(limit?)`
+  validates the limit in 1-500 and returns the newest entries oldest first, and
+  `alarmMetrics()` aggregates totals and per-actor counts ordered by total descending,
+  then actor name ascending, with unnamed (`null`) actions last. `ExtensionApprovalStore`
+  reads and writes `{schema, records, alarmActivity}`: schema 1-9 documents load with an
+  empty timeline (a timeline on an older schema is corrupt), schema 10 requires an array
+  and validates every entry against the closed key set. `parseExtensionApprovalAlarmActivityLimit`
+  parses the `limit` query parameter. `ExtensionLifecycleSurface.approvalAlarmActivity(limit?)`
+  returns frozen `{activity, metrics}`; `server.ts` adds
+  `GET /control/extensions/lifecycle/approvals/alarms/activity?limit=N` (400 on unknown query
+  keys or invalid limits, 503 without lifecycle settings); `index.ts` exports the new
+  constant, parser and types.
+- **Observation and Workbench.** `extension-observation.ts` projects `alarmMetrics` and
+  `alarmActivity`. `packages/extensions/workbench/src/observability.ts` adds
+  `WorkbenchExtensionAlarmActivityObservation`, `WorkbenchExtensionAlarmActorObservation` and
+  `WorkbenchExtensionAlarmMetricsObservation`, inserts `alarmMetrics` and `alarmActivity`
+  into `EXTENSION_OBSERVATION_FIELDS` after `approvalMetrics`, carries them on the overview,
+  slices entries with `sliceExtensionAlarmActivity` (limit and time window) and adds
+  `alarmAcknowledgements`, `alarmSnoozes` and `alarmActors` to the summary. The Workbench UI
+  adds `#extensions-alarm-summary` and `#extensions-alarm-activity`, rendering entries with
+  timestamp, kind, action, slot, approval id, actor and snooze deadline.
+- **Tests and evidence.** `packages/node/test/extension-approval-alarm-activity.test.ts`
+  adds 5 real tests covering the in-memory ledger timeline and actor ordering, durable
+  schema 10 persistence with schema 9 migration and a corrupt-document matrix, 500-entry
+  eviction on read and in memory, the lifecycle surface and HTTP route with 400/503 and
+  delivery suppression checks, and the observation and Workbench delta projection;
+  `extension-observability.test.ts` adds a test for alarm slicing, summary and deltas;
+  the Chromium panel test asserts the rendered alarm summary and entries; existing schema
+  assertions and fixtures move to schema 10. `npm run verify` exits 0 with 1421 tests
+  (1420 pass, one `psql` skip, zero fail), 161/161 files at or above 95 percent in every
+  dimension (130 at 100 percent; `extension-approvals.ts` 99.96/99.96/100/99.17,
+  `extension-lifecycle.ts` 99.64/99.64/100/98.95, `server.ts` 99.59/99.59/100/98.57,
+  `extension-observation.ts` and Workbench `observability.ts` 100/100/100/100), lint clean
+  across 382 modules and layout gate 11 packages with zero deviations. `npm run verify:sparql`
+  readback is unchanged (positiveSyntax 68/68, negativeSyntax 41/41, queryEvaluation 327/332
+  with four RIF unsupported, updateSyntaxPositive 42/42, updateSyntaxNegative 21/21,
+  updateEvaluation 94/94; entailment rdfs 36/36, d 1/1, owl-direct 18/18, owl-rdf-based 8/8).
+- **Honest remaining.** Persistent histograms and cross-node aggregation, a Workbench
+  alarm timeline that consumes the SSE alarm push channel directly and surfaces active
+  quiet windows, external SLA policy sync, conditional quorum escalation, distributed
+  ledger consensus and the SuperAdmin control plane remain open.
+
 ## D-N6cf corrections (approval alarm quiet windows)
 
 - **Implementation.** `packages/node/src/http/extension-approvals.ts` adds

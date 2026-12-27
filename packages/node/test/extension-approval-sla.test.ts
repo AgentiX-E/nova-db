@@ -133,7 +133,7 @@ test('approval near-due configuration and ledger SLA metrics stay exact', () => 
   assert.equal(allSettled.expired, 3);
   assert.equal(allSettled.nextDeadlineAt, null);
   assert.equal(allSettled.oldestPendingAt, null);
-  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 9);
+  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 10);
 });
 
 test('lifecycle approval views and metrics track deadline windows through escalation', async () => {

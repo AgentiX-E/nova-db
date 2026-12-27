@@ -493,6 +493,31 @@ test('workbench extension panel renders observed slots and pending approvals acc
       (await page.locator('#extensions-summary').textContent()) ?? '',
       /\(expired 0, near due 1, acked 1, snoozed 0\)/,
     );
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null } | null;
+        };
+      };
+      return (
+        scope.document
+          .querySelector('#extensions-alarm-activity')
+          ?.textContent?.includes('near-due acknowledged') ?? false
+      );
+    });
+    assert.equal(await page.locator('#extensions-alarm-activity li').count(), 2);
+    assert.match(
+      (await page.locator('#extensions-alarm-activity li').first().textContent()) ?? '',
+      /near-due snoozed \| ai \| .* \| ops \| until /,
+    );
+    assert.match(
+      (await page.locator('#extensions-alarm-activity li').nth(1).textContent()) ?? '',
+      /near-due acknowledged \| ai \| .* \| ops$/,
+    );
+    assert.equal(
+      await page.locator('#extensions-alarm-summary').textContent(),
+      'Alarm activity: acked 1, snoozed 1 across 1 actor.',
+    );
 
     assert.equal(
       await page.locator('#extensions-status').textContent(),

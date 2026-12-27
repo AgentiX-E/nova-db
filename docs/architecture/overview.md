@@ -1944,6 +1944,25 @@ counting only acknowledgements of the current deadline window and snoozes whose
 `snoozedUntil` has not elapsed; observations project the four counters and the
 Workbench summary adds `acked` and `snoozed` counts. The ledger schema remains 9.
 
+Approval alarm activity timeline and actor metrics (D-N6cg) persist every operator
+acknowledgement and snooze of an alarm window. `extension-approvals.ts` adds
+`MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY` (500), the frozen `ExtensionApprovalAlarmActivity`
+entry (`activity`, `kind`, `approvalId`, `slotId`, `deadlineAt`, `at`, optional `actor`
+and `snoozedUntil`), and `ExtensionApprovalAlarmMetrics` with per-actor counts.
+`acknowledgeAlarm` and `snoozeAlarm` append one bounded entry each on the same mutation
+that updates the record; the ledger file schema rises to 10 storing `{schema, records, alarmActivity}`,
+while schemas 1 through 9 still load with an empty timeline and older documents carrying
+a timeline are rejected as corrupt. `ExtensionApprovalLedger.alarmActivity(limit?)`
+answers the newest entries oldest first and validates `limit` in 1-500, and
+`alarmMetrics()` reports total acknowledgements and snoozes plus `actors` ordered by
+total descending, then actor name ascending, with unnamed actions last.
+`ExtensionLifecycleSurface.approvalAlarmActivity(limit?)` returns frozen `{activity, metrics}`
+and `server.ts` adds `GET /control/extensions/lifecycle/approvals/alarms/activity?limit=N`.
+`extension-observation.ts` and the Workbench observability module project `alarmMetrics`
+and `alarmActivity`, add both fields to the observation delta vocabulary, extend the
+overview and summary (`alarmAcknowledgements`, `alarmSnoozes`, `alarmActors`), and the
+Workbench UI renders an `Alarm activity` timeline and summary line.
+
 Approval alarm quiet windows (D-N6cf) let deployments suppress alarm delivery inside
 recurring UTC maintenance or off-hours windows. `extensionLifecycle.approvals.alarms.quietWindows`
 accepts at most 16 windows shaped `{slot?, days, startMinute, endMinute}`: `slot` scopes a

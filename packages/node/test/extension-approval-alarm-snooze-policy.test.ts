@@ -369,7 +369,7 @@ test('ledgers count active acknowledgements and snoozes for current windows only
         expiredAlarmSnooze: { deadlineAt: 6_000, snoozedUntil: 16_000 },
       }),
     ];
-    writeFileSync(file, JSON.stringify({ schema: EXTENSION_APPROVAL_STORE_SCHEMA, records }));
+    writeFileSync(file, JSON.stringify({ schema: EXTENSION_APPROVAL_STORE_SCHEMA, alarmActivity: [], records }));
     const ledger = new ExtensionApprovalLedger({ file, ttlMs: 10_000, now: () => clock });
     const active = ledger.metrics(10_000);
     assert.equal(active.nearDueAcknowledged, 1);

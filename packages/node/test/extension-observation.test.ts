@@ -174,6 +174,24 @@ function fakeLifecycle(seenLimits: number[] = []): ExtensionLifecycleSurface {
       expiredAcknowledged: 0,
       expiredSnoozed: 0,
     }),
+    approvalAlarmActivity: () => ({
+      activity: [
+        {
+          activity: 'acknowledged',
+          kind: 'near-due',
+          approvalId: 'approval-pending',
+          slotId: 'ai',
+          deadlineAt: 1_300,
+          at: 1_100,
+          actor: 'ops',
+        },
+      ],
+      metrics: {
+        acknowledgements: 1,
+        snoozes: 0,
+        actors: [{ actor: 'ops', acknowledgements: 1, snoozes: 0, total: 1 }],
+      },
+    }),
   } as unknown as ExtensionLifecycleSurface;
 }
 
@@ -524,6 +542,23 @@ test('observeExtensionLifecycle projects lifecycle state, closed slots, events a
     expiredAcknowledged: 0,
     expiredSnoozed: 0,
   });
+  assert.deepEqual(observation.alarmMetrics, {
+    acknowledgements: 1,
+    snoozes: 0,
+    actors: [{ actor: 'ops', acknowledgements: 1, snoozes: 0, total: 1 }],
+  });
+  assert.deepEqual(observation.alarmActivity, [
+    {
+      activity: 'acknowledged',
+      kind: 'near-due',
+      approvalId: 'approval-pending',
+      slotId: 'ai',
+      deadlineAt: 1_300,
+      at: 1_100,
+      actor: 'ops',
+      snoozedUntil: null,
+    },
+  ]);
   assert.deepEqual(observation.leases, []);
   assert.equal(observation.releases, null);
   assert.deepEqual(observation.audits, []);
@@ -538,6 +573,8 @@ test('observeExtensionLifecycle projects upgrade leases and release watcher stat
   assert.ok(withReleases !== null);
   assert.equal(withReleases.nodeId, null);
   assert.equal(withReleases.approvalMetrics, null);
+  assert.equal(withReleases.alarmMetrics, null);
+  assert.deepEqual(withReleases.alarmActivity, []);
   assert.deepEqual(withReleases.slots, []);
   assert.deepEqual(withReleases.rollouts, []);
   assert.deepEqual(withReleases.events, []);

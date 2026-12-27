@@ -384,7 +384,7 @@ test('approval settings parser enforces closed shape and materialises default ac
   assert.equal(MIN_EXTENSION_APPROVAL_TTL_MS, 1_000);
   assert.equal(MAX_EXTENSION_APPROVAL_TTL_MS, 604_800_000);
   assert.equal(EXTENSION_APPROVAL_FILE, 'extension-approvals.json');
-  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 9);
+  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 10);
 
   const defaults = parseExtensionApprovalSettings({ gate: sampleGate });
   assert.equal(defaults.gate, sampleGate);
@@ -1640,7 +1640,7 @@ test('approval store refuses corrupt documents and malformed records with named 
     const missing = join(root, 'missing', 'approvals.json');
     const store = new ExtensionApprovalStore(missing);
     assert.equal(store.file, missing);
-    assert.deepEqual(store.read(), []);
+    assert.deepEqual(store.read(), { records: [], alarmActivity: [] });
 
     const directory = join(root, 'directory');
     mkdirSync(directory);
@@ -1662,9 +1662,9 @@ test('approval store refuses corrupt documents and malformed records with named 
     const documents: unknown[] = [
       '{not json',
       { schema: EXTENSION_APPROVAL_STORE_SCHEMA + 1, records: [] },
-      { schema: EXTENSION_APPROVAL_STORE_SCHEMA, records: {} },
-      { schema: EXTENSION_APPROVAL_STORE_SCHEMA, records: [5] },
-      { schema: EXTENSION_APPROVAL_STORE_SCHEMA, records: [baseApprovalRecord(), baseApprovalRecord()] },
+      { schema: EXTENSION_APPROVAL_STORE_SCHEMA, alarmActivity: [], records: {} },
+      { schema: EXTENSION_APPROVAL_STORE_SCHEMA, alarmActivity: [], records: [5] },
+      { schema: EXTENSION_APPROVAL_STORE_SCHEMA, alarmActivity: [], records: [baseApprovalRecord(), baseApprovalRecord()] },
     ];
     const invalidRecords: Record<string, unknown>[] = [
       baseApprovalRecord({ extra: true }),
@@ -1809,7 +1809,7 @@ test('approval store refuses corrupt documents and malformed records with named 
       }),
     ];
     for (const record of invalidRecords) {
-      documents.push({ schema: EXTENSION_APPROVAL_STORE_SCHEMA, records: [record] });
+      documents.push({ schema: EXTENSION_APPROVAL_STORE_SCHEMA, alarmActivity: [], records: [record] });
     }
     for (const document of documents) {
       writeFileSync(file, typeof document === 'string' ? document : JSON.stringify(document), 'utf8');
@@ -1846,7 +1846,7 @@ test('approval store refuses corrupt documents and malformed records with named 
     ];
     writeFileSync(
       file,
-      JSON.stringify({ schema: EXTENSION_APPROVAL_STORE_SCHEMA, records: valid }),
+      JSON.stringify({ schema: EXTENSION_APPROVAL_STORE_SCHEMA, alarmActivity: [], records: valid }),
       'utf8',
     );
     const parsed = new ExtensionApprovalLedger({
@@ -2389,7 +2389,7 @@ test('schema 1 approval ledgers load with derived signatures and rewrite as sche
       schema: number;
       records: readonly Record<string, unknown>[];
     };
-    assert.equal(written.schema, 9);
+    assert.equal(written.schema, 10);
     assert.equal(written.records[0]?.['requiredApprovals'], 1);
     assert.deepEqual(written.records[0]?.['signatures'], [
       { approver: 'carol', decidedAt: 1_101 },

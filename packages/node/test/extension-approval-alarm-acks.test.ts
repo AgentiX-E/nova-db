@@ -61,7 +61,9 @@ function storedRecord(extra: Readonly<Record<string, unknown>> = {}): Record<str
 }
 
 function writeLedger(file: string, records: readonly unknown[], schema = EXTENSION_APPROVAL_STORE_SCHEMA): void {
-  writeFileSync(file, JSON.stringify({ schema, records }));
+  const document: Record<string, unknown> = { schema, records };
+  if (schema === EXTENSION_APPROVAL_STORE_SCHEMA) document['alarmActivity'] = [];
+  writeFileSync(file, JSON.stringify(document));
 }
 
 async function call(
@@ -86,7 +88,7 @@ async function call(
 }
 
 test('alarm acknowledgement and snooze bodies validate closed fields and bounds', () => {
-  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 9);
+  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 10);
   assert.equal(MIN_EXTENSION_APPROVAL_ALARM_SNOOZE_MS, 1);
   assert.equal(MAX_EXTENSION_APPROVAL_ALARM_SNOOZE_MS, 604_800_000);
   const alarm = (): void => {};
@@ -231,7 +233,7 @@ test('alarm acknowledgement records delivered windows, persists and refuses inva
     stateCall(() => ledger.acknowledgeAlarm('a2', 'expired', 20_000));
 
     const stored = JSON.parse(readFileSync(file, 'utf8')) as { schema: number };
-    assert.equal(stored.schema, 9);
+    assert.equal(stored.schema, 10);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -433,7 +435,7 @@ test('notifier ignores stale snoozes that belong to an earlier window', async ()
   }
 });
 
-test('schema 9 migrates schema 8, loads valid acknowledgements and rejects malformed state', () => {
+test('schema 10 migrates schema 8 and 9, loads valid acknowledgements and rejects malformed state', () => {
   const root = mkdtempSync(join(tmpdir(), 'novadb-alarm-ack-schema-'));
   try {
     const file = join(root, EXTENSION_APPROVAL_FILE);
@@ -456,7 +458,7 @@ test('schema 9 migrates schema 8, loads valid acknowledgements and rejects malfo
       schema: number;
       records: Array<Record<string, unknown>>;
     };
-    assert.equal(upgraded.schema, 9);
+    assert.equal(upgraded.schema, 10);
     assert.deepEqual(upgraded.records[0]?.['nearDueAlarmAck'], {
       deadlineAt: 20_000,
       acknowledgedAt: 10_500,

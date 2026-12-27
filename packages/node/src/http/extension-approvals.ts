@@ -66,11 +66,12 @@
  * empty ledger; a file that is unreadable, malformed or holds an invalid record
  * fails startup with `E_EXTENSION_APPROVAL_STORE_FAILED` or
  * `E_EXTENSION_APPROVAL_STORE_CORRUPT` rather than silently forgetting which
- * actions were approved. Schemas 1 through 8 still load; a schema-1 single
+ * actions were approved. Schemas 1 through 9 still load; a schema-1 single
  * decision is projected into one signature, schema-5 escalations count as level
  * one, schema-6 ledgers lack alarm delivery markers, schema-7 ledgers lack
- * alarm retry state and schema-8 ledgers lack alarm acknowledgements and snooze
- * windows; the next write upgrades the file to the current schema.
+ * alarm retry state, schema-8 ledgers lack alarm acknowledgements and snooze
+ * windows and schema-9 ledgers lack the bounded alarm activity timeline; the
+ * next write upgrades the file to the current schema.
  *
  * An alarm that fails records its retry on the ledger: the attempt count grows
  * inside the deadline window, the next attempt waits for an exponential backoff
@@ -132,7 +133,7 @@ export const MAX_EXTENSION_APPROVAL_RECORDS = 500;
 export const EXTENSION_APPROVAL_FILE = 'extension-approvals.json';
 
 /** Schema version written to a ledger file. */
-export const EXTENSION_APPROVAL_STORE_SCHEMA = 9;
+export const EXTENSION_APPROVAL_STORE_SCHEMA = 10;
 
 /** Oldest ledger schema still accepted on read; schema 1 records gain a derived single signature. */
 const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA = 1;
@@ -157,6 +158,9 @@ const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V7 = 7;
 
 /** Schema 8 ledgers lack alarm acknowledgements and snooze windows and read with neither recorded. */
 const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V8 = 8;
+
+/** Schema 9 ledgers lack the bounded alarm activity timeline and read with none recorded. */
+const LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V9 = 9;
 
 /** How long a pending approval stays actionable when no TTL is configured. */
 export const DEFAULT_EXTENSION_APPROVAL_TTL_MS = 86_400_000;
@@ -271,6 +275,9 @@ export const DEFAULT_EXTENSION_APPROVAL_ALARM_SNOOZE_MS = 300_000;
 
 /** Largest number of recurring quiet windows a deployment may configure. */
 export const MAX_EXTENSION_APPROVAL_QUIET_WINDOWS = 16;
+
+/** Largest number of alarm activity entries a ledger retains, oldest evicted first. */
+export const MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY = 500;
 
 /** Default interval between background approval-expiry sweeps. */
 export const DEFAULT_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS = 60_000;
@@ -495,6 +502,49 @@ export interface ExtensionApprovalAlarmSnooze {
   readonly snoozedUntil: number;
   /** Actor that snoozed the alarm, when named. */
   readonly snoozedBy?: string;
+}
+
+/** Which operator action one alarm activity timeline entry records. */
+export type ExtensionApprovalAlarmActivityKind = 'acknowledged' | 'snoozed';
+
+/** One durable entry of the approval alarm activity timeline. */
+export interface ExtensionApprovalAlarmActivity {
+  /** Operator action recorded by this entry. */
+  readonly activity: ExtensionApprovalAlarmActivityKind;
+  /** Alarm kind the operator acted on. */
+  readonly kind: ExtensionApprovalAlarmKind;
+  /** Approval the alarm belongs to. */
+  readonly approvalId: string;
+  /** Slot the approval belongs to. */
+  readonly slotId: string;
+  /** Deadline window the operator acted on. */
+  readonly deadlineAt: number;
+  /** Epoch ms when the operator action happened. */
+  readonly at: number;
+  /** Actor that acted, when named. */
+  readonly actor?: string;
+  /** Epoch ms the alarm is suppressed until, on `snoozed` entries. */
+  readonly snoozedUntil?: number;
+}
+
+/** Per-actor counts of alarm acknowledgements and snoozes. */
+export interface ExtensionApprovalAlarmActorCount {
+  /** Actor name, or `null` for actions recorded without one. */
+  readonly actor: string | null;
+  readonly acknowledgements: number;
+  readonly snoozes: number;
+  /** Sum of acknowledgements and snoozes for this actor. */
+  readonly total: number;
+}
+
+/** Alarm activity totals and their per-actor breakdown. */
+export interface ExtensionApprovalAlarmMetrics {
+  /** Every acknowledgement retained in the activity timeline. */
+  readonly acknowledgements: number;
+  /** Every snooze retained in the activity timeline. */
+  readonly snoozes: number;
+  /** Per-actor counts ordered by total descending, then actor ascending with `null` last. */
+  readonly actors: readonly ExtensionApprovalAlarmActorCount[];
 }
 
 /** A port a deployment implements to approve lifecycle actions. */
@@ -2497,6 +2547,26 @@ function parseAlarmActorField(
   return value;
 }
 
+/** Parse the `limit` query parameter of the alarm activity read; omitted answers `undefined`. */
+export function parseExtensionApprovalAlarmActivityLimit(url: URL): number | undefined {
+  const raw = url.searchParams.get('limit');
+  if (raw === null) return undefined;
+  if (!/^\d+$/.test(raw)) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `limit must be an integer in [1, ${MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY}]`,
+    );
+  }
+  const limit = Number(raw);
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `limit must be an integer in [1, ${MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY}]`,
+    );
+  }
+  return limit;
+}
+
 /** Validate an alarm acknowledgement body. */
 export function parseExtensionApprovalAlarmAckBody(body: unknown): ExtensionApprovalAlarmAckBody {
   if (!isPlainObject(body)) invalid('body must be a JSON object');
@@ -3211,7 +3281,7 @@ function parseStoredApprovalRecord(value: unknown, schema: number): ExtensionApp
   let nearDueAlarmAck: ExtensionApprovalAlarmAck | undefined;
   let expiredAlarmAck: ExtensionApprovalAlarmAck | undefined;
   if (nearDueAlarmAckRaw !== undefined || expiredAlarmAckRaw !== undefined) {
-    if (schema < EXTENSION_APPROVAL_STORE_SCHEMA) return null;
+    if (schema < LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V9) return null;
     if (nearDueAlarmAckRaw !== undefined) {
       const ack = parseStoredAlarmAck(
         nearDueAlarmAckRaw,
@@ -3242,7 +3312,7 @@ function parseStoredApprovalRecord(value: unknown, schema: number): ExtensionApp
   let nearDueAlarmSnooze: ExtensionApprovalAlarmSnooze | undefined;
   let expiredAlarmSnooze: ExtensionApprovalAlarmSnooze | undefined;
   if (nearDueAlarmSnoozeRaw !== undefined || expiredAlarmSnoozeRaw !== undefined) {
-    if (schema < EXTENSION_APPROVAL_STORE_SCHEMA) return null;
+    if (schema < LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V9) return null;
     if (nearDueAlarmSnoozeRaw !== undefined) {
       const snooze = parseStoredAlarmSnooze(
         nearDueAlarmSnoozeRaw,
@@ -3304,14 +3374,113 @@ function parseStoredApprovalRecord(value: unknown, schema: number): ExtensionApp
   });
 }
 
+/** Order per-actor alarm counts: named actors by total descending then name, unnamed always last. */
+function compareAlarmActors(
+  left: ExtensionApprovalAlarmActorCount,
+  right: ExtensionApprovalAlarmActorCount,
+): number {
+  if (left.actor === null || right.actor === null) {
+    if (left.actor === null && right.actor === null) return 0;
+    return left.actor === null ? 1 : -1;
+  }
+  if (right.total !== left.total) return right.total - left.total;
+  if (left.actor < right.actor) return -1;
+  return left.actor > right.actor ? 1 : 0;
+}
+
+/**
+ * Parse one stored alarm activity entry; any deviation answers `null` so the
+ * caller fails the whole ledger as corrupt instead of dropping history.
+ */
+function parseStoredAlarmActivityEntry(value: unknown): ExtensionApprovalAlarmActivity | null {
+  if (!isPlainObject(value)) return null;
+  for (const key of Object.keys(value)) {
+    if (
+      key !== 'activity' &&
+      key !== 'kind' &&
+      key !== 'approvalId' &&
+      key !== 'slotId' &&
+      key !== 'deadlineAt' &&
+      key !== 'at' &&
+      key !== 'actor' &&
+      key !== 'snoozedUntil'
+    ) {
+      return null;
+    }
+  }
+  const activity = value['activity'];
+  if (activity !== 'acknowledged' && activity !== 'snoozed') return null;
+  const kind = value['kind'];
+  if (kind !== 'near-due' && kind !== 'expired') return null;
+  const approvalId = value['approvalId'];
+  if (
+    typeof approvalId !== 'string' ||
+    approvalId.length === 0 ||
+    approvalId.length > MAX_APPROVAL_ID_LENGTH
+  ) {
+    return null;
+  }
+  const slotId = value['slotId'];
+  if (typeof slotId !== 'string' || !EXTENSION_SLOT_IDS.includes(slotId)) return null;
+  const deadlineAt = value['deadlineAt'];
+  if (typeof deadlineAt !== 'number' || !Number.isInteger(deadlineAt) || deadlineAt < 0) return null;
+  const at = value['at'];
+  if (typeof at !== 'number' || !Number.isInteger(at) || at < 0) return null;
+  const actor = value['actor'];
+  if (
+    actor !== undefined &&
+    (typeof actor !== 'string' || actor.length === 0 || actor.length > MAX_DECIDER_LENGTH)
+  ) {
+    return null;
+  }
+  const snoozedUntil = value['snoozedUntil'];
+  if (activity === 'acknowledged') {
+    if (snoozedUntil !== undefined) return null;
+    return Object.freeze({
+      activity,
+      kind,
+      approvalId,
+      slotId,
+      deadlineAt,
+      at,
+      ...(actor === undefined ? {} : { actor }),
+    });
+  }
+  if (
+    typeof snoozedUntil !== 'number' ||
+    !Number.isInteger(snoozedUntil) ||
+    snoozedUntil <= at
+  ) {
+    return null;
+  }
+  return Object.freeze({
+    activity,
+    kind,
+    approvalId,
+    slotId,
+    deadlineAt,
+    at,
+    snoozedUntil,
+    ...(actor === undefined ? {} : { actor }),
+  });
+}
+
+/** Contents of one ledger document: the approval records and the alarm activity timeline. */
+export interface ExtensionApprovalLedgerDocument {
+  readonly records: readonly ExtensionApprovalRecord[];
+  readonly alarmActivity: readonly ExtensionApprovalAlarmActivity[];
+}
+
 /**
  * Atomically replaced JSON document holding the approval ledger.
  *
  * A missing file is an empty ledger; an unreadable file or one that does not
  * match the schema fails with `E_EXTENSION_APPROVAL_STORE_FAILED` or
  * `E_EXTENSION_APPROVAL_STORE_CORRUPT` instead of being silently discarded.
- * Writes go through a sibling temporary file renamed into place with mode
- * `0600`, and a failed write leaves the previous document intact.
+ * Schema 10 documents add the bounded alarm activity timeline; older schemas
+ * must not carry one and read with an empty timeline. Writes go through a
+ * sibling temporary file renamed into place with mode `0600`, and a failed
+ * write leaves the previous document intact.
  */
 export class ExtensionApprovalStore {
   readonly #file: string;
@@ -3328,13 +3497,15 @@ export class ExtensionApprovalStore {
     return this.#file;
   }
 
-  /** Read and validate every record, oldest first. */
-  read(): readonly ExtensionApprovalRecord[] {
+  /** Read and validate every record and alarm activity entry; records oldest first. */
+  read(): ExtensionApprovalLedgerDocument {
     let raw: string;
     try {
       raw = readFileSync(this.#file, 'utf8');
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return Object.freeze({ records: Object.freeze([]), alarmActivity: Object.freeze([]) });
+      }
       throw new NovaError(
         'E_EXTENSION_APPROVAL_STORE_FAILED',
         `extension approval ledger ${this.#file} could not be read`,
@@ -3354,6 +3525,7 @@ export class ExtensionApprovalStore {
     if (
       !isPlainObject(parsed) ||
       (parsed['schema'] !== EXTENSION_APPROVAL_STORE_SCHEMA &&
+        parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V9 &&
         parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V8 &&
         parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V7 &&
         parsed['schema'] !== LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V6 &&
@@ -3385,17 +3557,54 @@ export class ExtensionApprovalStore {
       seen.add(record.id);
       records.push(record);
     }
-    return records;
+    const alarmActivityRaw = parsed['alarmActivity'];
+    const alarmActivity: ExtensionApprovalAlarmActivity[] = [];
+    if (schema < EXTENSION_APPROVAL_STORE_SCHEMA) {
+      if (alarmActivityRaw !== undefined) {
+        throw new NovaError(
+          'E_EXTENSION_APPROVAL_STORE_CORRUPT',
+          `extension approval ledger ${this.#file} has an alarm activity timeline in schema ${schema}`,
+          { file: this.#file },
+        );
+      }
+    } else {
+      if (!Array.isArray(alarmActivityRaw)) {
+        throw new NovaError(
+          'E_EXTENSION_APPROVAL_STORE_CORRUPT',
+          `extension approval ledger ${this.#file} holds no alarm activity timeline`,
+          { file: this.#file },
+        );
+      }
+      for (const entry of alarmActivityRaw) {
+        const parsedEntry = parseStoredAlarmActivityEntry(entry);
+        if (parsedEntry === null) {
+          throw new NovaError(
+            'E_EXTENSION_APPROVAL_STORE_CORRUPT',
+            `extension approval ledger ${this.#file} holds an invalid alarm activity entry`,
+            { file: this.#file },
+          );
+        }
+        alarmActivity.push(parsedEntry);
+      }
+    }
+    return Object.freeze({
+      records: Object.freeze(records),
+      alarmActivity: Object.freeze(alarmActivity),
+    });
   }
 
-  /** Atomically replace the ledger document with `records`. */
-  write(records: readonly ExtensionApprovalRecord[]): void {
+  /** Atomically replace the ledger document with `document`. */
+  write(document: ExtensionApprovalLedgerDocument): void {
     const temp = `${this.#file}.tmp`;
     try {
       mkdirSync(dirname(this.#file), { recursive: true, mode: 0o700 });
       writeFileSync(
         temp,
-        `${JSON.stringify({ schema: EXTENSION_APPROVAL_STORE_SCHEMA, records })}\n`,
+        `${JSON.stringify({
+          schema: EXTENSION_APPROVAL_STORE_SCHEMA,
+          records: document.records,
+          alarmActivity: document.alarmActivity,
+        })}\n`,
         { encoding: 'utf8', mode: 0o600 },
       );
       renameSync(temp, this.#file);
@@ -3428,6 +3637,7 @@ export class ExtensionApprovalStore {
  */
 export class ExtensionApprovalLedger {
   readonly #records = new Map<string, ExtensionApprovalRecord>();
+  #alarmActivity: ExtensionApprovalAlarmActivity[] = [];
   readonly #maxRecords: number;
   readonly #ttlMs: number;
   readonly #store: ExtensionApprovalStore | null;
@@ -4150,13 +4360,23 @@ export class ExtensionApprovalLedger {
             { approvalId, deadlineAt, kind },
           );
         }
+        const acknowledgedAt = this.#now();
         const next: ExtensionApprovalRecord = Object.freeze({
           ...projected,
           nearDueAlarmAck: Object.freeze({
             deadlineAt,
-            acknowledgedAt: this.#now(),
+            acknowledgedAt,
             ...(acknowledgedBy === undefined ? {} : { acknowledgedBy }),
           }),
+        });
+        this.#appendAlarmActivity({
+          activity: 'acknowledged',
+          kind,
+          approvalId: projected.id,
+          slotId: projected.slotId,
+          deadlineAt,
+          at: acknowledgedAt,
+          ...(acknowledgedBy === undefined ? {} : { actor: acknowledgedBy }),
         });
         this.#write(this.#replace(this.#snapshot(), next));
         return next;
@@ -4189,13 +4409,23 @@ export class ExtensionApprovalLedger {
           { approvalId, deadlineAt, kind },
         );
       }
+      const acknowledgedAt = this.#now();
       const next: ExtensionApprovalRecord = Object.freeze({
         ...projected,
         expiredAlarmAck: Object.freeze({
           deadlineAt,
-          acknowledgedAt: this.#now(),
+          acknowledgedAt,
           ...(acknowledgedBy === undefined ? {} : { acknowledgedBy }),
         }),
+      });
+      this.#appendAlarmActivity({
+        activity: 'acknowledged',
+        kind,
+        approvalId: projected.id,
+        slotId: projected.slotId,
+        deadlineAt,
+        at: acknowledgedAt,
+        ...(acknowledgedBy === undefined ? {} : { actor: acknowledgedBy }),
       });
       this.#write(this.#replace(this.#snapshot(), next));
       return next;
@@ -4258,7 +4488,8 @@ export class ExtensionApprovalLedger {
           { approvalId, deadlineAt, floor },
         );
       }
-      const snoozedUntil = this.#now() + snoozeMs;
+      const snoozedAt = this.#now();
+      const snoozedUntil = snoozedAt + snoozeMs;
       if (kind === 'near-due') {
         if (projected.state !== 'pending') {
           throw new NovaError(
@@ -4288,6 +4519,16 @@ export class ExtensionApprovalLedger {
             snoozedUntil,
             ...(snoozedBy === undefined ? {} : { snoozedBy }),
           }),
+        });
+        this.#appendAlarmActivity({
+          activity: 'snoozed',
+          kind,
+          approvalId: projected.id,
+          slotId: projected.slotId,
+          deadlineAt,
+          at: snoozedAt,
+          snoozedUntil,
+          ...(snoozedBy === undefined ? {} : { actor: snoozedBy }),
         });
         this.#write(this.#replace(this.#snapshot(), next));
         return next;
@@ -4320,6 +4561,16 @@ export class ExtensionApprovalLedger {
           snoozedUntil,
           ...(snoozedBy === undefined ? {} : { snoozedBy }),
         }),
+      });
+      this.#appendAlarmActivity({
+        activity: 'snoozed',
+        kind,
+        approvalId: projected.id,
+        slotId: projected.slotId,
+        deadlineAt,
+        at: snoozedAt,
+        snoozedUntil,
+        ...(snoozedBy === undefined ? {} : { actor: snoozedBy }),
       });
       this.#write(this.#replace(this.#snapshot(), next));
       return next;
@@ -4459,6 +4710,83 @@ export class ExtensionApprovalLedger {
     });
   }
 
+  /**
+   * Retained alarm activity timeline, oldest first. `limit` narrows the answer
+   * to the newest that many entries and must be an integer in
+   * `[1, MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY]`; malformed values answer
+   * `E_VALIDATION_FAILED`.
+   */
+  alarmActivity(limit?: number): readonly ExtensionApprovalAlarmActivity[] {
+    if (
+      limit !== undefined &&
+      (typeof limit !== 'number' ||
+        !Number.isInteger(limit) ||
+        limit < 1 ||
+        limit > MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY)
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `limit must be an integer in [1, ${MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY}]`,
+      );
+    }
+    this.#refresh();
+    const entries =
+      limit === undefined
+        ? this.#alarmActivity
+        : this.#alarmActivity.slice(Math.max(0, this.#alarmActivity.length - limit));
+    return Object.freeze([...entries]);
+  }
+
+  /**
+   * Totals over the retained alarm activity timeline plus per-actor counts.
+   * Actors are ordered by combined acknowledgements and snoozes descending,
+   * then by name ascending, with unnamed actions (`null`) last.
+   */
+  alarmMetrics(): ExtensionApprovalAlarmMetrics {
+    const activity = this.alarmActivity();
+    const byActor = new Map<string | null, { acknowledgements: number; snoozes: number }>();
+    let acknowledgements = 0;
+    let snoozes = 0;
+    for (const entry of activity) {
+      const actor = entry.actor ?? null;
+      const counts = byActor.get(actor) ?? { acknowledgements: 0, snoozes: 0 };
+      if (entry.activity === 'acknowledged') {
+        acknowledgements += 1;
+        counts.acknowledgements += 1;
+      } else {
+        snoozes += 1;
+        counts.snoozes += 1;
+      }
+      byActor.set(actor, counts);
+    }
+    const actors: ExtensionApprovalAlarmActorCount[] = [];
+    for (const [actor, counts] of byActor) {
+      actors.push(
+        Object.freeze({
+          actor,
+          acknowledgements: counts.acknowledgements,
+          snoozes: counts.snoozes,
+          total: counts.acknowledgements + counts.snoozes,
+        }),
+      );
+    }
+    actors.sort(compareAlarmActors);
+    return Object.freeze({
+      acknowledgements,
+      snoozes,
+      actors: Object.freeze(actors),
+    });
+  }
+
+  /** Append one activity entry, evicting the oldest once the timeline cap is reached. */
+  #appendAlarmActivity(entry: ExtensionApprovalAlarmActivity): void {
+    const next = [...this.#alarmActivity, Object.freeze(entry)];
+    if (next.length > MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY) {
+      next.splice(0, next.length - MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY);
+    }
+    this.#alarmActivity = next;
+  }
+
   #project(record: ExtensionApprovalRecord, now: number = this.#now()): ExtensionApprovalRecord {
     if (record.state !== 'pending') return record;
     const expiresAt = this.deadlineAt(record);
@@ -4481,13 +4809,14 @@ export class ExtensionApprovalLedger {
     return records.map((record) => (record.id === next.id ? next : record));
   }
 
-  /** Reload the shared document into memory, keeping the newest `maxRecords`. */
+  /** Reload the shared document into memory, keeping the newest records and activity. */
   #refresh(): void {
     if (this.#store === null) return;
     const stored = this.#store.read();
-    const kept = stored.slice(Math.max(0, stored.length - this.#maxRecords));
+    const kept = stored.records.slice(Math.max(0, stored.records.length - this.#maxRecords));
     this.#records.clear();
     for (const record of kept) this.#records.set(record.id, record);
+    this.#alarmActivity = stored.alarmActivity.slice(-MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY);
   }
 
   /** Run one mutation, serialized under the shared lock when durable. */
@@ -4509,9 +4838,13 @@ export class ExtensionApprovalLedger {
   }
 
   #write(records: readonly ExtensionApprovalRecord[]): void {
-    if (this.#store !== null) this.#store.write(records);
+    const activity = this.#alarmActivity.slice(-MAX_EXTENSION_APPROVAL_ALARM_ACTIVITY);
+    if (this.#store !== null) {
+      this.#store.write({ records, alarmActivity: activity });
+    }
     this.#records.clear();
     for (const record of records) this.#records.set(record.id, record);
+    this.#alarmActivity = [...activity];
   }
 }
 

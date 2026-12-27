@@ -45,6 +45,7 @@ import {
   isExtensionObservationEventId,
   isWorkbenchExtensionApprovalState,
   parseWorkbenchExtensionApprovalDecision,
+  sliceExtensionAlarmActivity,
   sliceExtensionApprovals,
   sliceExtensionAudits,
   sliceExtensionEvents,
@@ -96,6 +97,46 @@ function sampleObservation(): WorkbenchExtensionObservation {
       expiredAcknowledged: 1,
       expiredSnoozed: 0,
     },
+    alarmMetrics: {
+      acknowledgements: 2,
+      snoozes: 1,
+      actors: [
+        { actor: 'alice', acknowledgements: 1, snoozes: 1, total: 2 },
+        { actor: null, acknowledgements: 1, snoozes: 0, total: 1 },
+      ],
+    },
+    alarmActivity: [
+      {
+        activity: 'acknowledged',
+        kind: 'expired',
+        approvalId: 'appr-1',
+        slotId: 'ai',
+        deadlineAt: 110,
+        at: 20,
+        actor: 'alice',
+        snoozedUntil: null,
+      },
+      {
+        activity: 'snoozed',
+        kind: 'near-due',
+        approvalId: 'appr-1',
+        slotId: 'ai',
+        deadlineAt: 110,
+        at: 25,
+        actor: 'alice',
+        snoozedUntil: 35,
+      },
+      {
+        activity: 'acknowledged',
+        kind: 'near-due',
+        approvalId: 'appr-1',
+        slotId: 'monitor',
+        deadlineAt: 210,
+        at: 30,
+        actor: null,
+        snoozedUntil: null,
+      },
+    ],
     slots: [
       {
         slotId: 'ai',
@@ -485,6 +526,9 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
     oldestPendingApprovalAt: null,
     acknowledgedApprovals: 0,
     snoozedApprovals: 0,
+    alarmAcknowledgements: 0,
+    alarmSnoozes: 0,
+    alarmActors: 0,
     rollouts: 0,
     readyRollouts: 0,
     events: 0,
@@ -508,6 +552,9 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
     oldestPendingApprovalAt: 10,
     acknowledgedApprovals: 3,
     snoozedApprovals: 1,
+    alarmAcknowledgements: 2,
+    alarmSnoozes: 1,
+    alarmActors: 2,
     rollouts: 2,
     readyRollouts: 1,
     events: 3,
@@ -1530,6 +1577,8 @@ test('extension observation digest is canonical across key order and tracks chan
 
   const reordered = {
     approvalMetrics: observation.approvalMetrics,
+    alarmMetrics: observation.alarmMetrics,
+    alarmActivity: observation.alarmActivity,
     audits: observation.audits,
     releases: observation.releases,
     leases: observation.leases,
@@ -1572,6 +1621,8 @@ test('extension observation overview and stream snapshots reuse one payload', ()
     available: false,
     summary: summarizeExtensionObservation(null),
     approvalMetrics: null,
+    alarmMetrics: null,
+    alarmActivity: [],
     slots: [],
     rollouts: [],
     events: [],
@@ -1586,6 +1637,11 @@ test('extension observation overview and stream snapshots reuse one payload', ()
   assert.equal(overview.summary.nextApprovalDeadlineAt, 110);
   assert.equal(overview.summary.oldestPendingApprovalAt, 10);
   assert.deepEqual(overview.approvalMetrics, sampleObservation().approvalMetrics);
+  assert.deepEqual(overview.alarmMetrics, sampleObservation().alarmMetrics);
+  assert.deepEqual(
+    overview.alarmActivity.map((entry) => entry.activity),
+    ['snoozed', 'acknowledged'],
+  );
   assert.equal(overview.slots.length, 4);
   assert.equal(overview.rollouts.length, 2);
   assert.deepEqual(
@@ -2031,6 +2087,8 @@ test('extension observation deltas carry only changed fields and event ids are d
     'available',
     'summary',
     'approvalMetrics',
+    'alarmMetrics',
+    'alarmActivity',
     'slots',
     'rollouts',
     'events',
@@ -2782,4 +2840,61 @@ test('overview carries lease history entries through unchanged', () => {
   const overview = extensionObservationOverview(withHistory, 10);
   assert.deepEqual(overview.leases, withHistory.leases);
   assert.equal(extensionObservationDigest(withHistory) !== extensionObservationDigest(observation), true);
+});
+
+test('alarm activity slices, summary totals and delta frames follow the alarm timeline', () => {
+  const observation = sampleObservation();
+  assert.deepEqual(sliceExtensionAlarmActivity(null, 10), []);
+  assert.deepEqual(
+    sliceExtensionAlarmActivity(observation, 2).map((entry) => entry.at),
+    [25, 30],
+  );
+  assert.deepEqual(
+    sliceExtensionAlarmActivity(observation, 10, { since: 25, until: 30 }).map(
+      (entry) => entry.activity,
+    ),
+    ['snoozed', 'acknowledged'],
+  );
+  assert.deepEqual(sliceExtensionAlarmActivity(observation, 10, { since: 31, until: null }), []);
+
+  const withoutAlarms: WorkbenchExtensionObservation = {
+    ...observation,
+    alarmMetrics: null,
+    alarmActivity: [],
+  };
+  const summary = summarizeExtensionObservation(withoutAlarms);
+  assert.equal(summary.alarmAcknowledgements, 0);
+  assert.equal(summary.alarmSnoozes, 0);
+  assert.equal(summary.alarmActors, 0);
+
+  const base = extensionObservationStreamSnapshot(observation, 10);
+  const trimmed = extensionObservationStreamSnapshot(
+    { ...observation, alarmActivity: observation.alarmActivity.slice(1) },
+    10,
+  );
+  const delta = extensionObservationDelta(base, trimmed);
+  assert.ok(delta !== null);
+  assert.deepEqual([...delta.changed], ['alarmActivity']);
+  assert.deepEqual(Object.keys(delta.patch), ['alarmActivity']);
+  assert.equal((delta.patch.alarmActivity ?? []).length, 2);
+
+  const acked: WorkbenchExtensionObservation = {
+    ...observation,
+    alarmMetrics: {
+      acknowledgements: 3,
+      snoozes: 1,
+      actors: [
+        { actor: 'alice', acknowledgements: 2, snoozes: 1, total: 3 },
+        { actor: null, acknowledgements: 1, snoozes: 0, total: 1 },
+      ],
+    },
+  };
+  const metricsDelta = extensionObservationDelta(
+    base,
+    extensionObservationStreamSnapshot(acked, 10),
+  );
+  assert.ok(metricsDelta !== null);
+  assert.deepEqual([...metricsDelta.changed], ['summary', 'alarmMetrics']);
+  assert.equal(summarizeExtensionObservation(acked).alarmAcknowledgements, 3);
+  assert.equal(summarizeExtensionObservation(acked).alarmActors, 2);
 });

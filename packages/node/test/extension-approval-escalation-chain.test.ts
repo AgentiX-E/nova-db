@@ -277,8 +277,8 @@ test('multi-level escalation records levels, monotonic quorum and transition val
   );
 });
 
-test('schema 9 stores escalation counts and upgrades schema 4 and 5 ledgers', () => {
-  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 9);
+test('schema 10 stores escalation counts and upgrades schema 4 and 5 ledgers', () => {
+  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 10);
   const dir = tempDir();
   try {
     const file = join(dir, EXTENSION_APPROVAL_FILE);
@@ -326,8 +326,7 @@ test('schema 9 stores escalation counts and upgrades schema 4 and 5 ledgers', ()
     writeFileSync(
       file,
       JSON.stringify({
-        schema: EXTENSION_APPROVAL_STORE_SCHEMA,
-        records: [
+        schema: EXTENSION_APPROVAL_STORE_SCHEMA,        alarmActivity: [],        records: [
           baseStored({
             id: 'multi',
             requiredApprovals: 3,
@@ -363,7 +362,7 @@ test('schema 9 stores escalation counts and upgrades schema 4 and 5 ledgers', ()
     ]) {
       writeFileSync(
         file,
-        JSON.stringify({ schema: EXTENSION_APPROVAL_STORE_SCHEMA, records: [baseStored(variant)] }),
+        JSON.stringify({ schema: EXTENSION_APPROVAL_STORE_SCHEMA, alarmActivity: [], records: [baseStored(variant)] }),
         'utf8',
       );
       assert.throws(
@@ -874,7 +873,7 @@ test('HTTP escalation route advances through a chain, observes levels and surviv
       schema: number;
       records: readonly Record<string, unknown>[];
     };
-    assert.equal(stored.schema, 9);
+    assert.equal(stored.schema, 10);
     assert.equal(stored.records[0]?.['escalationCount'], 3);
     assert.equal(stored.records[0]?.['escalatedTemplate'], 'director');
   } finally {

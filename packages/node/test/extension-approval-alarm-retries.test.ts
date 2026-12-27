@@ -218,7 +218,7 @@ test('approval ledger alarm retry state persists across schema 7, migrates and r
       schema: number;
       records: readonly Record<string, unknown>[];
     };
-    assert.equal(stored.schema, 9);
+    assert.equal(stored.schema, 10);
     assert.equal(stored.schema, EXTENSION_APPROVAL_STORE_SCHEMA);
     assert.deepEqual(stored.records[0]?.['nearDueAlarmRetry'], {
       deadlineAt: 20_000,
@@ -352,6 +352,7 @@ test('approval ledger alarm retry state persists across schema 7, migrates and r
     ): string =>
       JSON.stringify({
         schema,
+        ...(schema === EXTENSION_APPROVAL_STORE_SCHEMA ? { alarmActivity: [] } : {}),
         records: [storedRecord({ id: 'bad', requestedAt: 1_000, ...extra })],
       });
     const retry = { deadlineAt: 2_000, attempts: 1, retryAt: 3_000 };
@@ -744,8 +745,7 @@ test('observation ignores retry state that belongs to another window', () => {
     writeFileSync(
       ledgerFile,
       JSON.stringify({
-        schema: EXTENSION_APPROVAL_STORE_SCHEMA,
-        records: [
+        schema: EXTENSION_APPROVAL_STORE_SCHEMA,        alarmActivity: [],        records: [
           storedRecord({
             id: 'pending-mismatch',
             requestedAt: now,

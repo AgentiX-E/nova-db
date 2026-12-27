@@ -107,9 +107,13 @@ export {
   type ExtensionLifecycleSlotCheckpoint,
 } from './lifecycle-checkpoint.ts';
 export type {
+  ExtensionApprovalAlarmActivity,
+  ExtensionApprovalAlarmActivityKind,
+  ExtensionApprovalAlarmActorCount,
   ExtensionApprovalAlarmAck,
   ExtensionApprovalAlarmAckBody,
   ExtensionApprovalAlarmKind,
+  ExtensionApprovalAlarmMetrics,
   ExtensionApprovalAlarmNotifierOptions,
   ExtensionApprovalAlarmSnooze,
   ExtensionApprovalAlarmSnoozeBody,
@@ -148,6 +152,10 @@ export {
   EXTENSION_LIFECYCLE_ACTIONS,
   resolveExtensionApprovalAlarmSnoozeMs,
   resolveExtensionApprovalPolicy,
+} from './extension-approvals.ts';
+import type {
+  ExtensionApprovalAlarmActivity,
+  ExtensionApprovalAlarmMetrics,
 } from './extension-approvals.ts';
 import { EXTENSION_SLOT_IDS, EXTENSION_VERSION_PATTERN } from './extension-upgrades.ts';
 
@@ -1274,6 +1282,20 @@ export class ExtensionLifecycleSurface {
   /** Push channel that receives approval alarm lifecycle events on this surface. */
   approvalAlarmStream(): ExtensionApprovalAlarmStream {
     return this.#approvalAlarmStream;
+  }
+
+  /**
+   * Retained approval alarm activity timeline and its per-actor totals.
+   * `limit` narrows the activity to the newest that many entries; totals cover
+   * the whole retained timeline regardless of the limit.
+   */
+  approvalAlarmActivity(limit?: number): {
+    readonly activity: readonly ExtensionApprovalAlarmActivity[];
+    readonly metrics: ExtensionApprovalAlarmMetrics;
+  } {
+    const activity = this.#approvalLedger.alarmActivity(limit);
+    const metrics = this.#approvalLedger.alarmMetrics();
+    return Object.freeze({ activity, metrics });
   }
 
   /**

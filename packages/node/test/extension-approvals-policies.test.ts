@@ -238,7 +238,7 @@ function assertProblem(result: HttpResult, status: number, code: string): Record
 }
 
 test('approver groups and per-action policies parse into frozen resolved shapes', () => {
-  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 9);
+  assert.equal(EXTENSION_APPROVAL_STORE_SCHEMA, 10);
   assert.equal(MAX_EXTENSION_APPROVAL_GROUPS, 32);
 
   const defaults = parseExtensionApprovalSettings({ gate: sampleGate });
@@ -886,7 +886,7 @@ test('HTTP approval routes enforce per-action policies and per-record TTL', asyn
       schema: number;
       records: readonly Record<string, unknown>[];
     };
-    assert.equal(stored.schema, 9);
+    assert.equal(stored.schema, 10);
     assert.equal(stored.records[0]?.['ttlMs'], 1_000);
 
     const pendingLoad = resultsOf(

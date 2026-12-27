@@ -13,6 +13,8 @@
  */
 import { readFileSync } from 'node:fs';
 import type {
+  WorkbenchExtensionAlarmActivityObservation,
+  WorkbenchExtensionAlarmMetricsObservation,
   WorkbenchExtensionApprovalMetricsObservation,
   WorkbenchExtensionApprovalObservation,
   WorkbenchExtensionAuditObservation,
@@ -37,7 +39,12 @@ import {
   type ExtensionLifecycleSurface,
   type ExtensionRolloutVerdict,
 } from './extension-lifecycle.ts';
-import type { ExtensionApprovalMetrics, ExtensionApprovalRecord } from './extension-approvals.ts';
+import type {
+  ExtensionApprovalAlarmActivity,
+  ExtensionApprovalAlarmMetrics,
+  ExtensionApprovalMetrics,
+  ExtensionApprovalRecord,
+} from './extension-approvals.ts';
 import {
   EXTENSION_SLOT_IDS,
   type ExtensionLeaseView,
@@ -208,6 +215,36 @@ function projectEvent(event: ExtensionLifecycleEvent): WorkbenchExtensionEventOb
     slotId: event.slotId,
     nodeId: event.nodeId,
     version: event.version,
+  };
+}
+
+function projectAlarmActivity(
+  entry: ExtensionApprovalAlarmActivity,
+): WorkbenchExtensionAlarmActivityObservation {
+  return {
+    activity: entry.activity,
+    kind: entry.kind,
+    approvalId: entry.approvalId,
+    slotId: entry.slotId,
+    deadlineAt: entry.deadlineAt,
+    at: entry.at,
+    actor: entry.actor ?? null,
+    snoozedUntil: entry.snoozedUntil ?? null,
+  };
+}
+
+function projectAlarmMetrics(
+  metrics: ExtensionApprovalAlarmMetrics,
+): WorkbenchExtensionAlarmMetricsObservation {
+  return {
+    acknowledgements: metrics.acknowledgements,
+    snoozes: metrics.snoozes,
+    actors: metrics.actors.map((entry) => ({
+      actor: entry.actor,
+      acknowledgements: entry.acknowledgements,
+      snoozes: entry.snoozes,
+      total: entry.total,
+    })),
   };
 }
 
@@ -420,6 +457,8 @@ export function observeExtensionLifecycle(
   if (lifecycle === null && upgrades === null) return null;
   let nodeId: string | null = null;
   let approvalMetrics: WorkbenchExtensionApprovalMetricsObservation | null = null;
+  let alarmMetrics: WorkbenchExtensionAlarmMetricsObservation | null = null;
+  const alarmActivity: WorkbenchExtensionAlarmActivityObservation[] = [];
   const slots: WorkbenchExtensionSlotObservation[] = [];
   const rollouts: WorkbenchExtensionRolloutObservation[] = [];
   const events: WorkbenchExtensionEventObservation[] = [];
@@ -442,6 +481,9 @@ export function observeExtensionLifecycle(
         ),
     );
     approvalMetrics = projectApprovalMetrics(lifecycle.approvalMetrics());
+    const alarmReport = lifecycle.approvalAlarmActivity();
+    alarmMetrics = projectAlarmMetrics(alarmReport.metrics);
+    alarmActivity.push(...alarmReport.activity.map(projectAlarmActivity));
   }
   const leases =
     upgrades === null ? [] : EXTENSION_SLOT_IDS.map((slotId) => projectLease(upgrades.lease(slotId)));
@@ -465,6 +507,8 @@ export function observeExtensionLifecycle(
   return {
     nodeId,
     approvalMetrics,
+    alarmMetrics,
+    alarmActivity,
     slots,
     rollouts,
     events,

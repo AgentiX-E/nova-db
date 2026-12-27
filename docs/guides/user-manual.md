@@ -2722,6 +2722,21 @@ expose `nearDueAcknowledged`, `nearDueSnoozed`, `expiredAcknowledged` and
 for the current deadline window and snoozes that have not elapsed. The ledger schema
 stays 9 and schema 1 through 8 documents still load.
 
+Approval alarm activity timeline and actor metrics (D-N6cg) keep an auditable history
+of operator alarm actions across restarts. Every acknowledgement and snooze appends a
+timestamped entry carrying the alarm kind, approval id, slot id, deadline window, the
+actor when named and, for snoozes, the suppression deadline; the ledger retains the
+newest 500 entries (evicting the oldest first) and writes them in ledger schema 10, while
+schema 1 through 9 documents still load with an empty timeline. `GET
+/control/extensions/lifecycle/approvals/alarms/activity` returns `{activity, metrics}`
+with the newest entries oldest first; add `?limit=N` (1-500) to read only the latest N
+entries while `metrics` totals still cover the whole retained timeline. `metrics.actors`
+lists per-actor acknowledgement and snooze counts ordered by total descending, then actor
+name ascending, with actions recorded without an actor grouped last. The Workbench panel
+shows an `Alarm activity` timeline with actor and snooze deadline plus an
+`Alarm activity: acked A, snoozed S across N actors.` summary line, updated live by the
+observation delta stream.
+
 Approval alarm quiet windows (D-N6cf) let deployments suppress alarm delivery during
 recurring UTC maintenance or off-hours windows without acknowledging or snoozing alarms.
 `extensionLifecycle.approvals.alarms.quietWindows` accepts at most 16 windows shaped

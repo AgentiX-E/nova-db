@@ -123,6 +123,7 @@ import { createSparqlGraphLoader } from './sparql-loader.ts';
 import {
   DEFAULT_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS,
   parseExtensionApprovalAlarmAckBody,
+  parseExtensionApprovalAlarmActivityLimit,
   parseExtensionApprovalAlarmSnoozeBody,
 } from './extension-approvals.ts';
 import { EXTENSION_APPROVAL_ALARM_OUTBOX_FILE } from './extension-alarm-outbox.ts';
@@ -208,6 +209,7 @@ const JOBS_QUERY_KEYS = new Set(['cursor', 'limit', 'state', 'kind']);
 const CLUSTER_QUERY_KEYS = new Set(['include']);
 const BINDING_DELETE_QUERY_KEYS = new Set(['bindingId']);
 const AUDIT_QUERY_KEYS = new Set(['writer']);
+const APPROVAL_ALARM_ACTIVITY_QUERY_KEYS = new Set(['limit']);
 const CONSISTENCY_LEVELS: readonly string[] = ['EVENTUAL', 'STRONG', 'READ_YOUR_WRITES'];
 const CLUSTER_INCLUDES: readonly string[] = [
   'topology',
@@ -2805,6 +2807,13 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     const quiet = lifecycleOrThrow().approvalAlarmQuiet();
     return { status: 200, results: quiet, applied: engine.lsn };
+  });
+
+  router.add('GET', '/control/extensions/lifecycle/approvals/alarms/activity', (_params, ctx) => {
+    checkQueryKeys(ctx.url, APPROVAL_ALARM_ACTIVITY_QUERY_KEYS);
+    const limit = parseExtensionApprovalAlarmActivityLimit(ctx.url);
+    const activity = lifecycleOrThrow().approvalAlarmActivity(limit);
+    return { status: 200, results: activity, applied: engine.lsn };
   });
 
   router.add('GET', '/control/extensions/lifecycle/approvals/alarms/stream', (_params, ctx) => {

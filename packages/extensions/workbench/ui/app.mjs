@@ -44,6 +44,8 @@ const extensionsReleaseManifestEl = document.querySelector('#extensions-release-
 const extensionsReleaseTargetsBodyEl = document.querySelector('#extensions-release-targets-body');
 const extensionsEventsEl = document.querySelector('#extensions-events');
 const extensionsApprovalsEl = document.querySelector('#extensions-approvals');
+const extensionsAlarmSummaryEl = document.querySelector('#extensions-alarm-summary');
+const extensionsAlarmActivityEl = document.querySelector('#extensions-alarm-activity');
 const extensionsActionFormEl = document.querySelector('#extensions-action-form');
 const extensionsActionSlotEl = document.querySelector('#extensions-action-slot');
 const extensionsActionNameEl = document.querySelector('#extensions-action-name');
@@ -1461,6 +1463,33 @@ function formatDeadline(deadlineAt) {
   return `${Math.floor(hours / 24)}d`;
 }
 
+function renderAlarmActivity(results) {
+  const summary = results.summary;
+  const metrics = results.alarmMetrics;
+  const actors = metrics?.actors ?? [];
+  const actorCount = actors.length;
+  extensionsAlarmSummaryEl.textContent = `Alarm activity: acked ${summary?.alarmAcknowledgements ?? metrics?.acknowledgements ?? 0}, snoozed ${summary?.alarmSnoozes ?? metrics?.snoozes ?? 0} across ${actorCount} ${actorCount === 1 ? 'actor' : 'actors'}.`;
+  const entries = results.alarmActivity ?? [];
+  if (entries.length === 0) {
+    const item = document.createElement('li');
+    item.textContent = 'No alarm activity.';
+    extensionsAlarmActivityEl.replaceChildren(item);
+    return;
+  }
+  extensionsAlarmActivityEl.replaceChildren(
+    ...entries.map((entry) => {
+      const item = document.createElement('li');
+      const actor = typeof entry.actor === 'string' ? entry.actor : '-';
+      const snoozedUntil =
+        typeof entry.snoozedUntil === 'number'
+          ? ` | until ${new Date(entry.snoozedUntil).toISOString()}`
+          : '';
+      item.textContent = `${new Date(entry.at).toISOString()} | ${entry.kind} ${entry.activity} | ${entry.slotId} | ${entry.approvalId} | ${actor}${snoozedUntil}`;
+      return item;
+    }),
+  );
+}
+
 function renderExtensions(results) {
   const summary = results.summary;
   const nearDueMs = results.approvalMetrics?.nearDueMs ?? 0;
@@ -1507,6 +1536,7 @@ function renderExtensions(results) {
   renderExtensionTimeline(results);
   renderExtensionAudits();
   renderReleaseWatcher(results.releases);
+  renderAlarmActivity(results);
   const overviewAudits = results.audits ?? [];
   const newestAuditSeq = overviewAudits.length === 0 ? null : overviewAudits[overviewAudits.length - 1].seq;
   const auditChanged = newestAuditSeq !== lastOverviewAuditSeq;

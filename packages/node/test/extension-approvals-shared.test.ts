@@ -385,7 +385,7 @@ test('approval sweeper validates options, sweeps on demand and on its interval',
     const silent = new ExtensionApprovalSweeper({ ledger });
     assert.equal(silent.sweepNow(), null);
 
-    writeFileSync(file, JSON.stringify({ schema: EXTENSION_APPROVAL_STORE_SCHEMA, records: [] }));
+    writeFileSync(file, JSON.stringify({ schema: EXTENSION_APPROVAL_STORE_SCHEMA, alarmActivity: [], records: [] }));
     ledger.open(inputFor('tick', 2_500));
     now = 4_000;
     const ticking = new ExtensionApprovalSweeper({
@@ -422,8 +422,7 @@ test('surface sweeps expired approvals through its control handle and stops its 
     writeFileSync(
       file,
       JSON.stringify({
-        schema: EXTENSION_APPROVAL_STORE_SCHEMA,
-        records: [
+        schema: EXTENSION_APPROVAL_STORE_SCHEMA,        alarmActivity: [],        records: [
           {
             id: 'expired-soon',
             slotId: 'ai',

@@ -169,6 +169,42 @@ export interface WorkbenchExtensionApprovalMetricsObservation {
   readonly expiredSnoozed: number;
 }
 
+/** One retained alarm acknowledgement or snooze on the activity timeline. */
+export interface WorkbenchExtensionAlarmActivityObservation {
+  /** Operator action recorded by this entry: `acknowledged` or `snoozed`. */
+  readonly activity: string;
+  /** Alarm kind the operator acted on: `near-due` or `expired`. */
+  readonly kind: string;
+  readonly approvalId: string;
+  readonly slotId: string;
+  /** Deadline window the operator acted on. */
+  readonly deadlineAt: number;
+  /** Epoch ms when the operator action happened. */
+  readonly at: number;
+  /** Actor that acted, or `null` when the action was recorded without a name. */
+  readonly actor: string | null;
+  /** Epoch ms the alarm is suppressed until on snoozes, or `null` on acknowledgements. */
+  readonly snoozedUntil: number | null;
+}
+
+/** Per-actor counts of alarm acknowledgements and snoozes. */
+export interface WorkbenchExtensionAlarmActorObservation {
+  /** Actor name, or `null` for actions recorded without one. */
+  readonly actor: string | null;
+  readonly acknowledgements: number;
+  readonly snoozes: number;
+  /** Sum of acknowledgements and snoozes for this actor. */
+  readonly total: number;
+}
+
+/** Alarm activity totals and their per-actor breakdown, or `null` without a lifecycle surface. */
+export interface WorkbenchExtensionAlarmMetricsObservation {
+  readonly acknowledgements: number;
+  readonly snoozes: number;
+  /** Per-actor counts ordered by total descending, then actor ascending with `null` last. */
+  readonly actors: readonly WorkbenchExtensionAlarmActorObservation[];
+}
+
 /** One version that previously held the two-version lease of a slot. */
 export interface WorkbenchExtensionLeaseHistoryObservation {
   readonly version: string;
@@ -292,6 +328,10 @@ export interface WorkbenchExtensionObservation {
   readonly nodeId: string | null;
   /** Aggregate approval counts and deadline positions, or `null` when no lifecycle surface is configured. */
   readonly approvalMetrics: WorkbenchExtensionApprovalMetricsObservation | null;
+  /** Alarm activity totals and per-actor counts, or `null` when no lifecycle surface is configured. */
+  readonly alarmMetrics: WorkbenchExtensionAlarmMetricsObservation | null;
+  /** Retained alarm acknowledgement and snooze timeline, oldest first. */
+  readonly alarmActivity: readonly WorkbenchExtensionAlarmActivityObservation[];
   readonly slots: readonly WorkbenchExtensionSlotObservation[];
   readonly rollouts: readonly WorkbenchExtensionRolloutObservation[];
   readonly events: readonly WorkbenchExtensionEventObservation[];
@@ -348,6 +388,8 @@ export const EXTENSION_OBSERVATION_FIELDS = Object.freeze([
   'available',
   'summary',
   'approvalMetrics',
+  'alarmMetrics',
+  'alarmActivity',
   'slots',
   'rollouts',
   'events',
@@ -397,6 +439,8 @@ export interface WorkbenchExtensionOverview {
   readonly available: boolean;
   readonly summary: WorkbenchExtensionObservationSummary;
   readonly approvalMetrics: WorkbenchExtensionApprovalMetricsObservation | null;
+  readonly alarmMetrics: WorkbenchExtensionAlarmMetricsObservation | null;
+  readonly alarmActivity: readonly WorkbenchExtensionAlarmActivityObservation[];
   readonly slots: readonly WorkbenchExtensionSlotObservation[];
   readonly rollouts: readonly WorkbenchExtensionRolloutObservation[];
   readonly events: readonly WorkbenchExtensionEventObservation[];
@@ -511,6 +555,8 @@ export function extensionObservationOverview(
     available: observation !== null,
     summary: summarizeExtensionObservation(observation),
     approvalMetrics: observation === null ? null : observation.approvalMetrics,
+    alarmMetrics: observation === null ? null : observation.alarmMetrics,
+    alarmActivity: sliceExtensionAlarmActivity(observation, limit, window),
     slots: observation === null ? [] : observation.slots,
     rollouts: observation === null ? [] : observation.rollouts,
     events: sliceExtensionEvents(observation, limit, window),
@@ -661,6 +707,12 @@ export interface WorkbenchExtensionObservationSummary {
   readonly acknowledgedApprovals: number;
   /** Approval windows whose snooze is still unelapsed for the current deadline or expiry. */
   readonly snoozedApprovals: number;
+  /** Retained alarm acknowledgements across the whole activity timeline. */
+  readonly alarmAcknowledgements: number;
+  /** Retained alarm snoozes across the whole activity timeline. */
+  readonly alarmSnoozes: number;
+  /** Distinct named and unnamed actors present in the alarm activity timeline. */
+  readonly alarmActors: number;
   readonly rollouts: number;
   readonly readyRollouts: number;
   readonly events: number;
@@ -716,6 +768,9 @@ export function summarizeExtensionObservation(
       oldestPendingApprovalAt: null,
       acknowledgedApprovals: 0,
       snoozedApprovals: 0,
+      alarmAcknowledgements: 0,
+      alarmSnoozes: 0,
+      alarmActors: 0,
       rollouts: 0,
       readyRollouts: 0,
       events: 0,
@@ -748,6 +803,9 @@ export function summarizeExtensionObservation(
   const snoozedApprovals =
     (observation.approvalMetrics?.nearDueSnoozed ?? 0) +
     (observation.approvalMetrics?.expiredSnoozed ?? 0);
+  const alarmAcknowledgements = observation.alarmMetrics?.acknowledgements ?? 0;
+  const alarmSnoozes = observation.alarmMetrics?.snoozes ?? 0;
+  const alarmActors = observation.alarmMetrics?.actors.length ?? 0;
   let readyRollouts = 0;
   for (const rollout of observation.rollouts) {
     if (rollout.ready) readyRollouts += 1;
@@ -773,6 +831,9 @@ export function summarizeExtensionObservation(
     oldestPendingApprovalAt,
     acknowledgedApprovals,
     snoozedApprovals,
+    alarmAcknowledgements,
+    alarmSnoozes,
+    alarmActors,
     rollouts: observation.rollouts.length,
     readyRollouts,
     events: observation.events.length,
@@ -1013,6 +1074,22 @@ export function extensionObservationHistogram(
     buckets,
     total,
   };
+}
+
+/**
+ * The newest `limit` alarm activity entries, oldest first, optionally narrowed
+ * to an inclusive time window on the action timestamp. An unconfigured
+ * observation yields an empty list.
+ */
+export function sliceExtensionAlarmActivity(
+  observation: WorkbenchExtensionObservation | null,
+  limit: number,
+  window?: WorkbenchExtensionTimeWindow,
+): readonly WorkbenchExtensionAlarmActivityObservation[] {
+  if (observation === null) return [];
+  return observation.alarmActivity
+    .filter((entry) => extensionWithinTimeWindow(entry.at, window))
+    .slice(-limit);
 }
 
 /** The newest `limit` lifecycle events, oldest first, or none when unconfigured. */

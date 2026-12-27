@@ -215,7 +215,7 @@ test('approval ledger records reminders durably and validates reminder fields', 
       records: readonly Record<string, unknown>[];
     };
     assert.equal(stored.schema, EXTENSION_APPROVAL_STORE_SCHEMA);
-    assert.equal(stored.schema, 9);
+    assert.equal(stored.schema, 10);
     assert.equal(stored.records[0]?.['reminders'], 2);
     assert.equal(stored.records[0]?.['lastRemindedAt'], 1_200);
 
@@ -281,7 +281,7 @@ test('approval ledger records reminders durably and validates reminder fields', 
     for (const variant of badVariants) {
       writeFileSync(
         file,
-        JSON.stringify({ schema: EXTENSION_APPROVAL_STORE_SCHEMA, records: [baseStored(variant)] }),
+        JSON.stringify({ schema: EXTENSION_APPROVAL_STORE_SCHEMA, alarmActivity: [], records: [baseStored(variant)] }),
         'utf8',
       );
       assert.throws(
@@ -292,8 +292,7 @@ test('approval ledger records reminders durably and validates reminder fields', 
     writeFileSync(
       file,
       JSON.stringify({
-        schema: EXTENSION_APPROVAL_STORE_SCHEMA,
-        records: [baseStored({ reminders: 3, lastRemindedAt: 1_000 })],
+        schema: EXTENSION_APPROVAL_STORE_SCHEMA,        alarmActivity: [],        records: [baseStored({ reminders: 3, lastRemindedAt: 1_000 })],
       }),
       'utf8',
     );
@@ -747,7 +746,7 @@ test('HTTP reminder route records reminders and survives a server restart', asyn
       schema: number;
       records: readonly Record<string, unknown>[];
     };
-    assert.equal(stored.schema, 9);
+    assert.equal(stored.schema, 10);
     assert.equal(stored.records[0]?.['reminders'], 2);
     assert.equal(stored.records[0]?.['lastRemindedAt'], secondReminder['lastRemindedAt']);
   } finally {
