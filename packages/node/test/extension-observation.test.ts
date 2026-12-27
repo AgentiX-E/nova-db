@@ -245,6 +245,7 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
   return {
     actions: ['added', 'updated'],
     slots: ['ai'],
+    quorum: 2,
     approvals: [
       {
         id: 'rel-approval-1',
@@ -256,6 +257,11 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
         toEntry: '/srv/ai/2.0.0/index.js',
         requestedAt: 655,
         state: 'applied',
+        quorum: 2,
+        signoffs: [
+          { decidedBy: 'sre', decidedAt: 658, reason: 'checked' },
+          { decidedBy: 'ops', decidedAt: 660, reason: 'maintenance window' },
+        ],
         decidedAt: 660,
         decidedBy: 'ops',
         reason: 'maintenance window',
@@ -270,6 +276,8 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
         toEntry: '/srv/monitor/index.js',
         requestedAt: 665,
         state: 'pending',
+        quorum: 2,
+        signoffs: [{ decidedAt: 700 }],
       },
       {
         id: 'rel-approval-3',
@@ -281,6 +289,8 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
         toEntry: '/srv/aws/1.0.0/index.js',
         requestedAt: 666,
         state: 'failed',
+        quorum: 1,
+        signoffs: [],
         error: 'artifact 1.0.0 is unreadable',
       },
     ],
@@ -293,6 +303,7 @@ function fakeReleaseGateObservation(): NonNullable<
   return {
     actions: ['added', 'updated'],
     slots: ['ai'],
+    quorum: 2,
     approvals: [
       {
         id: 'rel-approval-1',
@@ -304,6 +315,11 @@ function fakeReleaseGateObservation(): NonNullable<
         toEntry: '/srv/ai/2.0.0/index.js',
         requestedAt: 655,
         state: 'applied',
+        quorum: 2,
+        signoffs: [
+          { decidedBy: 'sre', decidedAt: 658, reason: 'checked' },
+          { decidedBy: 'ops', decidedAt: 660, reason: 'maintenance window' },
+        ],
         decidedAt: 660,
         decidedBy: 'ops',
         reason: 'maintenance window',
@@ -319,6 +335,8 @@ function fakeReleaseGateObservation(): NonNullable<
         toEntry: '/srv/monitor/index.js',
         requestedAt: 665,
         state: 'pending',
+        quorum: 2,
+        signoffs: [{ decidedBy: null, decidedAt: 700, reason: null }],
         decidedAt: null,
         decidedBy: null,
         reason: null,
@@ -334,6 +352,8 @@ function fakeReleaseGateObservation(): NonNullable<
         toEntry: '/srv/aws/1.0.0/index.js',
         requestedAt: 666,
         state: 'failed',
+        quorum: 1,
+        signoffs: [],
         decidedAt: null,
         decidedBy: null,
         reason: null,

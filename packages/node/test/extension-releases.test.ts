@@ -135,6 +135,12 @@ interface ReleaseHistoryRecord {
   readonly slots: readonly ReleaseDeclarationRecord[];
 }
 
+interface ReleaseGateSignoffRecord {
+  readonly decidedBy?: string;
+  readonly decidedAt: number;
+  readonly reason?: string;
+}
+
 interface ReleaseGateApprovalRecord {
   readonly id: string;
   readonly slotId: string;
@@ -145,6 +151,8 @@ interface ReleaseGateApprovalRecord {
   readonly toEntry: string;
   readonly requestedAt: number;
   readonly state: string;
+  readonly quorum: number;
+  readonly signoffs: readonly ReleaseGateSignoffRecord[];
   readonly decidedAt?: number;
   readonly decidedBy?: string;
   readonly reason?: string;
@@ -154,6 +162,7 @@ interface ReleaseGateApprovalRecord {
 interface ReleaseGateRecord {
   readonly actions: readonly string[];
   readonly slots: readonly string[];
+  readonly quorum: number;
   readonly approvals: readonly ReleaseGateApprovalRecord[];
 }
 
@@ -380,14 +389,28 @@ test('release option and body parsers validate their closed shapes', () => {
   );
   const gated = parseExtensionReleaseOptions({
     manifest: '/m.json',
-    gate: { actions: ['updated'], slots: ['ai'] },
+    gate: { actions: ['updated'], slots: ['ai'], quorum: 2 },
   });
   assert.deepEqual(gated, {
     manifest: '/m.json',
-    gate: { actions: ['updated'], slots: ['ai'] },
+    gate: { actions: ['updated'], slots: ['ai'], quorum: 2 },
   });
   assert.equal(Object.isFrozen(gated?.gate), true);
-  for (const gate of [null, 'all', [], { actions: [] }, { slots: [''] }, { extra: 1 }]) {
+  assert.deepEqual(parseExtensionReleaseOptions({ manifest: '/m.json', gate: { quorum: 3 } }), {
+    manifest: '/m.json',
+    gate: { quorum: 3 },
+  });
+  for (const gate of [
+    null,
+    'all',
+    [],
+    { actions: [] },
+    { slots: [''] },
+    { quorum: 0 },
+    { quorum: 11 },
+    { quorum: '2' },
+    { extra: 1 },
+  ]) {
     assert.throws(
       () => parseExtensionReleaseOptions({ manifest: '/m.json', gate }),
       (error: unknown) =>
@@ -485,7 +508,15 @@ test('surface release options are validated before any lease or watcher exists',
         error instanceof ConfigError && error.path === 'extensionUpgrades.releaseGateFile',
     );
   }
-  for (const releaseGate of ['all', [], { actions: [] }, { slots: [''] }, { extra: 1 }]) {
+  for (const releaseGate of [
+    'all',
+    [],
+    { actions: [] },
+    { slots: [''] },
+    { quorum: 0 },
+    { quorum: 11 },
+    { extra: 1 },
+  ]) {
     assert.throws(
       () =>
         new ExtensionUpgradeSurface(harness.ports, {
@@ -503,8 +534,20 @@ test('surface release options are validated before any lease or watcher exists',
   assert.deepEqual(memoryGate.releases()?.gate, {
     actions: ['updated'],
     slots: [],
+    quorum: 1,
     approvals: [],
   });
+  const quorumGate = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: '/tmp/releases.json',
+    releaseGate: { quorum: 3 },
+  });
+  assert.deepEqual(quorumGate.releases()?.gate, {
+    actions: ['added', 'removed', 'updated'],
+    slots: [],
+    quorum: 3,
+    approvals: [],
+  });
+  quorumGate.close();
   memoryGate.close();
   const disabledGate = new ExtensionUpgradeSurface(harness.ports, {
     releaseManifest: null,
@@ -513,7 +556,7 @@ test('surface release options are validated before any lease or watcher exists',
   assert.equal(disabledGate.releases(), null);
   disabledGate.close();
   const policyDefaults = parseExtensionReleaseGatePolicy({});
-  assert.deepEqual(policyDefaults, { actions: ['added', 'removed', 'updated'], slots: [] });
+  assert.deepEqual(policyDefaults, { actions: ['added', 'removed', 'updated'], slots: [], quorum: 1 });
   const disabled = new ExtensionUpgradeSurface(harness.ports, { releaseManifest: null });
   assert.equal(disabled.releases(), null);
   assert.equal(await disabled.refreshReleases(), null);
@@ -1516,7 +1559,12 @@ test('release gate holds gated manifest changes until an approval applies them',
       ],
     );
     const initialStatus = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
-    assert.deepEqual(initialStatus.gate, { actions: ['updated'], slots: ['ai'], approvals: [] });
+    assert.deepEqual(initialStatus.gate, {
+      actions: ['updated'],
+      slots: ['ai'],
+      quorum: 1,
+      approvals: [],
+    });
     assert.deepEqual(approvalsOf(await call(ts.base, 'GET', '/control/extensions/releases/approvals')), []);
 
     writeManifest(manifest, {
@@ -1932,6 +1980,262 @@ test('surface release gate keeps approvals in memory without a checkpoint file',
     assert.equal(MAX_EXTENSION_RELEASE_GATE_RECORDS > 0, true);
   } finally {
     surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate quorum requires distinct sign-offs and resumes after a restart', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-quorum-'));
+  const manifest = join(dir, 'releases.json');
+  const releases: ExtensionReleaseOptions = {
+    manifest,
+    gate: { actions: ['updated'], quorum: 2 },
+  };
+  let ts = await start({ ports: harness.ports, dir, releases });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    const baseline = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.equal(baseline.outcomes[0]?.action, 'upgraded');
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    const held = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.equal(held.outcomes[0]?.action, 'failed');
+    assert.match(held.outcomes[0]?.reason ?? '', /requires approval/);
+    const gateStatus = statusOf(await call(ts.base, 'GET', '/control/extensions/releases')).gate;
+    assert.equal(gateStatus?.quorum, 2);
+    const pending = approvalsOf(
+      await call(ts.base, 'GET', '/control/extensions/releases/approvals'),
+    )[0]!;
+    assert.equal(pending.state, 'pending');
+    assert.equal(pending.quorum, 2);
+    assert.deepEqual(pending.signoffs, []);
+
+    const firstSignoff = approvalOf(
+      await call(ts.base, 'POST', `/control/extensions/releases/approvals/${pending.id}/approve`, {
+        decidedBy: 'sre',
+        reason: 'checked',
+      }),
+    );
+    assert.equal(firstSignoff.state, 'pending');
+    assert.equal(firstSignoff.decidedBy, undefined);
+    assert.equal(firstSignoff.reason, undefined);
+    assert.equal(firstSignoff.decidedAt, undefined);
+    assert.equal(firstSignoff.signoffs.length, 1);
+    assert.equal(firstSignoff.signoffs[0]?.decidedBy, 'sre');
+    assert.equal(firstSignoff.signoffs[0]?.reason, 'checked');
+    assert.ok(typeof firstSignoff.signoffs[0]?.decidedAt === 'number');
+    assert.equal(
+      leaseOf(await call(ts.base, 'GET', '/control/extensions/ai/lease'))['active'],
+      '1.0.0',
+    );
+    assert.equal(harness.loads.filter((load) => load.version === '2.0.0').length, 0);
+
+    const replayed = releaseOf(
+      await call(ts.base, 'POST', '/control/extensions/releases/refresh', { force: true }),
+    );
+    assert.equal(replayed.outcomes[0]?.action, 'failed');
+    assert.match(replayed.outcomes[0]?.reason ?? '', /awaits approval/);
+    const duplicate = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/releases/approvals/${pending.id}/approve`,
+      { decidedBy: 'sre', reason: 'again' },
+    );
+    const duplicateProblem = assertProblem(duplicate, 409, 'E_EXTENSION_APPROVAL_DUPLICATE');
+    assert.equal(duplicateProblem['detail'], `extension release approval ${pending.id} was already signed by sre`);
+    assert.deepEqual(
+      approvalsOf(await call(ts.base, 'GET', '/control/extensions/releases/approvals')),
+      [firstSignoff],
+    );
+
+    await ts.close();
+    ts = await start({ ports: harness.ports, dir, releases });
+    const resumed = approvalsOf(
+      await call(ts.base, 'GET', '/control/extensions/releases/approvals'),
+    )[0]!;
+    assert.equal(resumed.state, 'pending');
+    assert.equal(resumed.quorum, 2);
+    assert.deepEqual(resumed.signoffs, firstSignoff.signoffs);
+    assert.deepEqual(
+      approvalsOf(await call(ts.base, 'GET', '/control/extensions/releases/approvals')),
+      [firstSignoff],
+    );
+
+    const completed = approvalOf(
+      await call(ts.base, 'POST', `/control/extensions/releases/approvals/${pending.id}/approve`, {
+        decidedBy: 'ops',
+        reason: 'window',
+      }),
+    );
+    assert.equal(completed.toVersion, '2.0.0');
+    assert.equal(completed.decidedBy, 'ops');
+    assert.equal(completed.reason, 'window');
+    assert.ok(typeof completed.decidedAt === 'number');
+    assert.equal(completed.signoffs.length, 2);
+    assert.deepEqual(
+      completed.signoffs.map((signoff) => signoff.decidedBy),
+      ['sre', 'ops'],
+    );
+    const statusAfterQuorum = statusOf(
+      await call(ts.base, 'GET', '/control/extensions/releases'),
+    );
+    assert.equal(statusAfterQuorum.gate?.approvals[0]?.state, 'applied');
+    assert.equal(statusAfterQuorum.gate?.approvals[0]?.signoffs.length, 2);
+    assert.equal(
+      leaseOf(await call(ts.base, 'GET', '/control/extensions/ai/lease'))['active'],
+      '2.0.0',
+    );
+    assert.deepEqual(harness.loads[harness.loads.length - 1], {
+      slotId: 'ai',
+      version: '2.0.0',
+      entry: join(dir, 'ai/2.0.0/index.js'),
+    });
+    const settled = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.equal(settled.outcomes[0]?.action, 'skipped');
+    assert.equal(settled.outcomes[0]?.reason, 'already-active');
+  } finally {
+    await ts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate quorum counts an anonymous operator once and keeps partial sign-offs through rejections', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-quorum-reject-'));
+  const manifest = join(dir, 'releases.json');
+  const ts = await start({
+    ports: harness.ports,
+    dir,
+    releases: { manifest, gate: { actions: ['updated'], quorum: 2 } },
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await call(ts.base, 'POST', '/control/extensions/releases/refresh');
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    const held = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.equal(held.outcomes[0]?.action, 'failed');
+    const pending = approvalsOf(
+      await call(ts.base, 'GET', '/control/extensions/releases/approvals'),
+    )[0]!;
+
+    const anonymous = approvalOf(
+      await call(ts.base, 'POST', `/control/extensions/releases/approvals/${pending.id}/approve`),
+    );
+    assert.equal(anonymous.state, 'pending');
+    assert.equal(anonymous.signoffs.length, 1);
+    assert.equal('decidedBy' in anonymous.signoffs[0]!, false);
+    const secondAnonymous = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/releases/approvals/${pending.id}/approve`,
+      {},
+    );
+    const secondProblem = assertProblem(secondAnonymous, 409, 'E_EXTENSION_APPROVAL_DUPLICATE');
+    assert.equal(
+      secondProblem['detail'],
+      `extension release approval ${pending.id} was already signed by the anonymous operator`,
+    );
+
+    const rejected = approvalOf(
+      await call(ts.base, 'POST', `/control/extensions/releases/approvals/${pending.id}/reject`, {
+        decidedBy: 'lead',
+        reason: 'not now',
+      }),
+    );
+    assert.equal(rejected.state, 'rejected');
+    assert.equal(rejected.decidedBy, 'lead');
+    assert.equal(rejected.reason, 'not now');
+    assert.deepEqual(rejected.signoffs, anonymous.signoffs);
+    assert.equal(
+      leaseOf(await call(ts.base, 'GET', '/control/extensions/ai/lease'))['active'],
+      '1.0.0',
+    );
+    const replayed = releaseOf(
+      await call(ts.base, 'POST', '/control/extensions/releases/refresh', { force: true }),
+    );
+    assert.equal(replayed.outcomes[0]?.action, 'failed');
+    assert.match(replayed.outcomes[0]?.reason ?? '', /was rejected/);
+    const afterReject = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/releases/approvals/${pending.id}/approve`,
+      { decidedBy: 'ops' },
+    );
+    assertProblem(afterReject, 409, 'E_EXTENSION_APPROVAL_STATE');
+  } finally {
+    await ts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate quorum keeps sign-offs when the completing application fails', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-quorum-fail-'));
+  const manifest = join(dir, 'releases.json');
+  const ts = await start({
+    ports: harness.ports,
+    dir,
+    releases: { manifest, gate: { actions: ['updated'], quorum: 2 } },
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await call(ts.base, 'POST', '/control/extensions/releases/refresh');
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await call(ts.base, 'POST', '/control/extensions/releases/refresh');
+    const pending = approvalsOf(
+      await call(ts.base, 'GET', '/control/extensions/releases/approvals'),
+    )[0]!;
+    await call(
+      ts.base,
+      'POST',
+      `/control/extensions/releases/approvals/${pending.id}/approve`,
+      { decidedBy: 'sre' },
+    );
+    harness.fails.add('ai@2.0.0');
+    const failedApproval = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/releases/approvals/${pending.id}/approve`,
+      { decidedBy: 'ops' },
+    );
+    assertProblem(failedApproval, 500, 'E_EXTENSION_LOAD_FAILED');
+    const failed = approvalsOf(
+      await call(ts.base, 'GET', '/control/extensions/releases/approvals'),
+    )[0]!;
+    assert.equal(failed.state, 'failed');
+    assert.match(failed.error ?? '', /artifact 2\.0\.0 is unreadable/);
+    assert.deepEqual(
+      failed.signoffs.map((signoff) => signoff.decidedBy),
+      ['sre', 'ops'],
+    );
+    assert.equal(
+      leaseOf(await call(ts.base, 'GET', '/control/extensions/ai/lease'))['active'],
+      '1.0.0',
+    );
+
+    harness.fails.delete('ai@2.0.0');
+    const retried = releaseOf(
+      await call(ts.base, 'POST', '/control/extensions/releases/refresh', { force: true }),
+    );
+    assert.equal(retried.outcomes[0]?.action, 'upgraded');
+    const applied = approvalsOf(
+      await call(ts.base, 'GET', '/control/extensions/releases/approvals'),
+    )[0]!;
+    assert.equal(applied.state, 'applied');
+    assert.equal('error' in applied, false);
+    assert.deepEqual(
+      applied.signoffs.map((signoff) => signoff.decidedBy),
+      ['sre', 'ops'],
+    );
+    assert.equal(
+      leaseOf(await call(ts.base, 'GET', '/control/extensions/ai/lease'))['active'],
+      '2.0.0',
+    );
+  } finally {
+    await ts.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

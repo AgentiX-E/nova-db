@@ -541,6 +541,16 @@ export const WORKBENCH_EXTENSION_RELEASE_APPROVAL_STATES = Object.freeze([
 export type WorkbenchExtensionReleaseApprovalState =
   (typeof WORKBENCH_EXTENSION_RELEASE_APPROVAL_STATES)[number];
 
+/** One recorded sign-off for a pending release approval. */
+export interface WorkbenchExtensionReleaseSignoffObservation {
+  /** Actor that signed off, or `null` for the anonymous local operator. */
+  readonly decidedBy: string | null;
+  /** Epoch ms of the sign-off. */
+  readonly decidedAt: number;
+  /** Reviewer comment captured with the sign-off. */
+  readonly reason: string | null;
+}
+
 /** One manifest-driven upgrade target held for operator approval. */
 export interface WorkbenchExtensionReleaseApprovalObservation {
   readonly id: string;
@@ -552,6 +562,10 @@ export interface WorkbenchExtensionReleaseApprovalObservation {
   readonly toEntry: string;
   readonly requestedAt: number;
   readonly state: WorkbenchExtensionReleaseApprovalState;
+  /** Distinct sign-offs required before the target applies. */
+  readonly quorum: number;
+  /** Sign-offs recorded so far, oldest first. */
+  readonly signoffs: readonly WorkbenchExtensionReleaseSignoffObservation[];
   readonly decidedAt: number | null;
   readonly decidedBy: string | null;
   readonly reason: string | null;
@@ -563,6 +577,8 @@ export interface WorkbenchExtensionReleaseApprovalObservation {
 export interface WorkbenchExtensionReleaseGateObservation {
   readonly actions: readonly WorkbenchExtensionReleaseApprovalAction[];
   readonly slots: readonly string[];
+  /** Distinct sign-offs the configured policy requires for a gated target. */
+  readonly quorum: number;
   readonly approvals: readonly WorkbenchExtensionReleaseApprovalObservation[];
 }
 

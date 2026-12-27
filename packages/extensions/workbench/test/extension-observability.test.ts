@@ -127,6 +127,7 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
   return {
     actions: ['added', 'updated'],
     slots: ['ai'],
+    quorum: 2,
     approvals: [
       {
         id: 'rel-approval-1',
@@ -138,6 +139,11 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
         toEntry: '/etc/nova/ai/2.0.0/index.js',
         requestedAt: 655,
         state: 'applied',
+        quorum: 2,
+        signoffs: [
+          { decidedBy: 'sre', decidedAt: 658, reason: 'checked' },
+          { decidedBy: 'ops', decidedAt: 660, reason: 'window' },
+        ],
         decidedAt: 660,
         decidedBy: 'ops',
         reason: 'window',
@@ -153,6 +159,8 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
         toEntry: '/etc/nova/monitor/1.0.0/index.js',
         requestedAt: 665,
         state: 'pending',
+        quorum: 2,
+        signoffs: [{ decidedBy: 'sre', decidedAt: 700, reason: null }],
         decidedAt: null,
         decidedBy: null,
         reason: null,

@@ -29,6 +29,8 @@ function record(overrides: Partial<ExtensionReleaseGateRecord> = {}): ExtensionR
     toEntry: '/srv/ai/2.0.0/index.js',
     requestedAt: 100,
     state: 'pending',
+    quorum: 1,
+    signoffs: [],
     ...overrides,
   };
 }
@@ -36,18 +38,30 @@ function record(overrides: Partial<ExtensionReleaseGateRecord> = {}): ExtensionR
 const policy: ResolvedExtensionReleaseGatePolicy = {
   actions: ['added', 'removed', 'updated'],
   slots: [],
+  quorum: 1,
 };
 
 test('release gate policy parsing validates its closed shape', () => {
   const defaults = parseExtensionReleaseGatePolicy({});
-  assert.deepEqual(defaults, { actions: ['added', 'removed', 'updated'], slots: [] });
+  assert.deepEqual(defaults, { actions: ['added', 'removed', 'updated'], slots: [], quorum: 1 });
   assert.equal(Object.isFrozen(defaults), true);
   assert.equal(Object.isFrozen(defaults.actions), true);
   assert.equal(Object.isFrozen(defaults.slots), true);
 
   const narrowed = parseExtensionReleaseGatePolicy({ actions: ['updated'], slots: ['ai', 'monitor'] });
-  assert.deepEqual(narrowed, { actions: ['updated'], slots: ['ai', 'monitor'] });
+  assert.deepEqual(narrowed, { actions: ['updated'], slots: ['ai', 'monitor'], quorum: 1 });
   assert.equal(Object.isFrozen(narrowed.actions), true);
+
+  assert.equal(parseExtensionReleaseGatePolicy({ quorum: 1 }).quorum, 1);
+  assert.equal(parseExtensionReleaseGatePolicy({ quorum: 3 }).quorum, 3);
+  assert.equal(parseExtensionReleaseGatePolicy({ quorum: 10 }).quorum, 10);
+  for (const quorum of [null, 0, -1, 1.5, '2', 11]) {
+    assert.throws(
+      () => parseExtensionReleaseGatePolicy({ quorum }),
+      (error: unknown) =>
+        error instanceof ConfigError && error.path === 'extensionReleases.gate.quorum',
+    );
+  }
 
   for (const bad of [null, [], 'gate', 7, true]) {
     assert.throws(
@@ -151,11 +165,11 @@ test('release gate decisions cover policy matching, pending reuse and decisions'
     { kind: 'skip' },
   );
   assert.deepEqual(
-    decideExtensionReleaseGate({ actions: ['added'], slots: [] }, [], input),
+    decideExtensionReleaseGate({ actions: ['added'], slots: [], quorum: 1 }, [], input),
     { kind: 'skip' },
   );
   assert.deepEqual(
-    decideExtensionReleaseGate({ actions: ['updated'], slots: ['monitor'] }, [], input),
+    decideExtensionReleaseGate({ actions: ['updated'], slots: ['monitor'], quorum: 1 }, [], input),
     { kind: 'skip' },
   );
 
@@ -163,6 +177,12 @@ test('release gate decisions cover policy matching, pending reuse and decisions'
   assert.deepEqual(opened, {
     kind: 'required',
     record: record({ id: 'new-id', requestedAt: 500 }),
+  });
+
+  const quorumTwo = decideExtensionReleaseGate({ ...policy, quorum: 2 }, [], input);
+  assert.deepEqual(quorumTwo, {
+    kind: 'required',
+    record: record({ id: 'new-id', requestedAt: 500, quorum: 2 }),
   });
 
   const withoutEntry = decideExtensionReleaseGate(policy, [], { ...input, entry: undefined });
@@ -304,9 +324,39 @@ test('release gate store persists, trims and tolerates malformed checkpoints', (
       record({ id: 'bad-reason-long', reason: 'x'.repeat(513) }),
       record({ id: 'bad-error', error: '' }),
       record({ id: 'bad-error-long', error: 'x'.repeat(1025) }),
+      record({ id: 'bad-quorum-low', quorum: 0 }),
+      record({ id: 'bad-quorum-high', quorum: 11 }),
+      record({ id: 'bad-quorum-float', quorum: 1.5 }),
+      record({
+        id: 'bad-signoffs',
+        signoffs: 'sre' as unknown as ExtensionReleaseGateRecord['signoffs'],
+      }),
+      record({
+        id: 'bad-signoffs-entry',
+        signoffs: [null] as unknown as ExtensionReleaseGateRecord['signoffs'],
+      }),
+      record({ id: 'bad-signoff-at', signoffs: [{ decidedAt: -1 }] }),
+      record({ id: 'bad-signoff-by', signoffs: [{ decidedBy: '', decidedAt: 1 }] }),
+      record({ id: 'bad-signoff-reason', signoffs: [{ decidedAt: 1, reason: '' }] }),
       valid,
       record({ id: 'valid' }),
       record({ id: 'null-versions', fromVersion: null, fromEntry: null }),
+      {
+        id: 'legacy',
+        slotId: 'ai',
+        action: 'updated',
+        fromVersion: '1.0.0',
+        fromEntry: '/srv/ai/1.0.0/index.js',
+        toVersion: '2.0.0',
+        toEntry: '/srv/ai/2.0.0/index.js',
+        requestedAt: 100,
+        state: 'pending',
+      },
+      record({
+        id: 'signed',
+        quorum: 2,
+        signoffs: [{ decidedBy: 'sre', decidedAt: 150, reason: 'window' }, { decidedAt: 160 }],
+      }),
     ];
     writeFileSync(
       file,
@@ -320,8 +370,14 @@ test('release gate store persists, trims and tolerates malformed checkpoints', (
     const kept = store.read('/srv/releases.json');
     assert.deepEqual(
       kept.map((entry) => entry.id),
-      ['valid', 'null-versions'],
+      ['valid', 'null-versions', 'legacy', 'signed'],
     );
+    assert.deepEqual(kept[2], record({ id: 'legacy' }));
+    assert.deepEqual(kept[3], record({
+      id: 'signed',
+      quorum: 2,
+      signoffs: [{ decidedBy: 'sre', decidedAt: 150, reason: 'window' }, { decidedAt: 160 }],
+    }));
 
     const many = Array.from({ length: MAX_EXTENSION_RELEASE_GATE_RECORDS + 3 }, (_, index) =>
       record({ id: `many-${index}` }),

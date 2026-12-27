@@ -1499,20 +1499,31 @@ function renderReleaseApprovals(release) {
   }
   const approvals = gate.approvals ?? [];
   const pending = approvals.filter((approval) => approval.state === 'pending').length;
-  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | approvals ${approvals.length} | pending ${pending}`;
+  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | approvals ${approvals.length} | pending ${pending}`;
   renderExtensionTable(
     extensionsReleaseApprovalsBodyEl,
-    approvals.map((approval) => [
-      approval.slotId,
-      approval.action,
-      `${approval.toVersion} (${approval.toEntry})`,
-      approval.error === null ? approval.state : `${approval.state}: ${approval.error}`,
-      approval.decidedAt === null
-        ? approval.reason === null
-          ? '-'
-          : approval.reason
-        : `${approval.decidedBy === null ? 'operator' : approval.decidedBy} @ ${new Date(approval.decidedAt).toISOString()}${approval.reason === null ? '' : `: ${approval.reason}`}`,
-    ]),
+    approvals.map((approval) => {
+      const signoffs = approval.signoffs ?? [];
+      const stateLabel =
+        approval.state === 'pending' && approval.quorum > 1
+          ? `pending ${signoffs.length}/${approval.quorum}`
+          : approval.state;
+      const decided =
+        approval.decidedAt === null
+          ? signoffs.length === 0
+            ? approval.reason === null
+              ? '-'
+              : approval.reason
+            : `signed by ${signoffs.map((signoff) => (signoff.decidedBy === null ? 'operator' : signoff.decidedBy)).join(', ')}`
+          : `${approval.decidedBy === null ? 'operator' : approval.decidedBy} @ ${new Date(approval.decidedAt).toISOString()}${approval.reason === null ? '' : `: ${approval.reason}`}`;
+      return [
+        approval.slotId,
+        approval.action,
+        `${approval.toVersion} (${approval.toEntry})`,
+        approval.error === null ? stateLabel : `${stateLabel}: ${approval.error}`,
+        decided,
+      ];
+    }),
     'No release approvals.',
     5,
   );

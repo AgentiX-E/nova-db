@@ -6626,6 +6626,49 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6cr corrections (multi-approver release approval quorum)
+
+- **Quorum policy and sign-offs.** `release-gate.ts` exports `MAX_EXTENSION_RELEASE_GATE_QUORUM` (`10`), the
+  `ExtensionReleaseGateSignoff` type and an optional `quorum` policy field. `parseExtensionReleaseGatePolicy`
+  accepts integers from 1 to 10 and refuses anything else at `<field>.quorum`; the resolved policy carries the
+  `quorum` default `1`, and `ExtensionReleaseGateSummary` exposes the configured `quorum`. Every approval record
+  gains `quorum` (captured when the record opens) and `signoffs` (oldest first, each
+  `{ decidedBy?, decidedAt, reason? }`). `parseExtensionReleaseGatePolicy`'s `ExtensionReleaseOptions` path
+  preserves a user-supplied `quorum` without inventing one.
+- **Checkpoint compatibility.** `ExtensionReleaseGateStore.read` accepts legacy records that omit `quorum` or
+  `signoffs` (reading them as quorum `1` and an empty sign-off list), and skips records whose `quorum` is outside
+  1-10 or whose `signoffs` is not an array of well-formed `{ decidedBy?, decidedAt, reason? }` entries.
+  `signoffs` are cloned on read, on `releases()` and on `approveReleaseGate`/`rejectReleaseGate` results so callers
+  cannot mutate the store.
+- **Approval semantics.** `ExtensionUpgradeSurface.approveReleaseGate` records one sign-off per distinct actor
+  (`decidedBy`, or the anonymous operator when omitted) and refuses a repeat from the same actor with
+  `409 E_EXTENSION_APPROVAL_DUPLICATE`. Below quorum the record stays `pending`, the checkpoint is persisted and
+  the pending record is returned without calling the orchestrator; the sign-off that reaches the quorum sets
+  `state: 'approved'` with `decidedAt`/`decidedBy`/`reason` from that completing decision and re-enters
+  `#applyRelease`. `#completeReleaseGate` preserves `quorum` and `signoffs` on `applied`/`failed`, so a failed
+  completion stays retryable and keeps every sign-off. `rejectReleaseGate` preserves partial sign-offs. An
+  approved record whose manifest change is no longer visible in the current diff still allows its target.
+- **Observation and UI.** `extension-observation.ts` projects `releases.gate.quorum`, per-record `quorum` and
+  `signoffs` (`decidedBy`/`reason` nulled when absent). The Workbench package adds
+  `WorkbenchExtensionReleaseSignoffObservation`, adds `quorum` to
+  `WorkbenchExtensionReleaseGateObservation`/`WorkbenchExtensionReleaseApprovalObservation` and `signoffs` to the
+  approval observation; `ui/app.mjs` shows `quorum` in the policy line, `pending signed/required` in the State
+  column when a quorum exceeds one, and the signer list in the Decided column while a record is unsigned.
+- **Tests and evidence.** `release-gate.test.ts` (5 tests) covers quorum policy validation, quorum capture on new
+  records, legacy defaults and malformed `quorum`/`signoffs` entries; `extension-releases.test.ts` grows to 22
+  tests with three quorum tests (distinct sign-offs across a restart, anonymous de-duplication and rejections with
+  preserved sign-offs, a failed completion that keeps both sign-offs and retries to `applied`);
+  `extension-observation.test.ts` (9 tests) and the Workbench `extension-observability.test.ts` fixtures carry
+  `quorum`/`signoffs`. Full `npm run verify` exits 0 with 1473 tests (1472 pass, one `psql` skip, 0 fail), 165/165
+  files at or above 95% on every dimension (133 at 100 percent; `release-gate.ts`, `extension-upgrades.ts`,
+  `extension-observation.ts` and `observability.ts` all 100/100/100/100), `lint: 389 modules clean` and
+  `layout-gate: 11 documented packages checked, 0 known deviations`; `npm run verify:sparql` exits 0 with unchanged
+  readings. Honest remaining: cross-node aggregation of manifest differences and release approvals, policy
+  expressions, external approval SLA integrations, durable histogram aggregation across nodes, cross-process
+  observation push/forwarding, rolling-upgrade batch recomputation from dependency order and health probes,
+  auto-recovery backoff and cross-node coordination, the distributed consensus ledger, the D-O3 experiment coverage
+  gates, Workbench/AI endpoint ablations and the npm release.
+
 ## D-N6cq corrections (release manifest change approval gate)
 
 - **Declarative gate module.** `packages/node/src/http/release-gate.ts` exports

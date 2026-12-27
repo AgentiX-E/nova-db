@@ -422,6 +422,12 @@ function projectReleaseApproval(
     toEntry: record.toEntry,
     requestedAt: record.requestedAt,
     state: record.state,
+    quorum: record.quorum,
+    signoffs: record.signoffs.map((signoff) => ({
+      decidedBy: signoff.decidedBy ?? null,
+      decidedAt: signoff.decidedAt,
+      reason: signoff.reason ?? null,
+    })),
     decidedAt: record.decidedAt ?? null,
     decidedBy: record.decidedBy ?? null,
     reason: record.reason ?? null,
@@ -436,6 +442,7 @@ function projectReleaseGate(
   return {
     actions: [...gate.actions],
     slots: [...gate.slots],
+    quorum: gate.quorum,
     approvals: gate.approvals.map(projectReleaseApproval),
   };
 }

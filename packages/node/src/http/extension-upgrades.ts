@@ -81,6 +81,7 @@ import {
   EXTENSION_RELEASE_GATE_FILE,
   EXTENSION_RELEASE_GATE_SCHEMA,
   EXTENSION_RELEASE_GATE_STATES,
+  MAX_EXTENSION_RELEASE_GATE_QUORUM,
   MAX_EXTENSION_RELEASE_GATE_RECORDS,
   ExtensionReleaseGateStore,
   appendExtensionReleaseGateRecord,
@@ -95,6 +96,7 @@ import {
   type ExtensionReleaseGateDocument,
   type ExtensionReleaseGatePolicy,
   type ExtensionReleaseGateRecord,
+  type ExtensionReleaseGateSignoff,
   type ExtensionReleaseGateState,
   type ExtensionReleaseGateStoreOptions,
   type ExtensionReleaseGateSummary,
@@ -488,6 +490,7 @@ export {
   EXTENSION_RELEASE_GATE_FILE,
   EXTENSION_RELEASE_GATE_SCHEMA,
   EXTENSION_RELEASE_GATE_STATES,
+  MAX_EXTENSION_RELEASE_GATE_QUORUM,
   MAX_EXTENSION_RELEASE_GATE_RECORDS,
   ExtensionReleaseGateStore,
   parseExtensionReleaseGateDecisionBody,
@@ -498,6 +501,7 @@ export {
   type ExtensionReleaseGateDocument,
   type ExtensionReleaseGatePolicy,
   type ExtensionReleaseGateRecord,
+  type ExtensionReleaseGateSignoff,
   type ExtensionReleaseGateState,
   type ExtensionReleaseGateStoreOptions,
   type ExtensionReleaseGateSummary,
@@ -727,6 +731,7 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
     gate = Object.freeze({
       ...(raw['actions'] === undefined ? {} : { actions: parsedGate.actions }),
       ...(raw['slots'] === undefined ? {} : { slots: parsedGate.slots }),
+      ...(raw['quorum'] === undefined ? {} : { quorum: parsedGate.quorum }),
     });
   }
   return Object.freeze({
@@ -1465,16 +1470,24 @@ export class ExtensionUpgradeSurface {
           : {
               actions: [...this.#releaseGate.policy.actions],
               slots: [...this.#releaseGate.policy.slots],
-              approvals: this.#releaseGate.records.map((record) => ({ ...record })),
+              quorum: this.#releaseGate.policy.quorum,
+              approvals: this.#releaseGate.records.map((record) => ({
+                ...record,
+                signoffs: record.signoffs.map((signoff) => ({ ...signoff })),
+              })),
             },
     };
   }
 
   /**
-   * Approve one pending manifest change and apply its declared target through
-   * the same per-slot guard, audit trail and lease checkpoint as a direct
-   * upgrade. An unknown id answers `E_NOT_FOUND`; a record that is not pending
-   * answers `E_EXTENSION_APPROVAL_STATE`.
+   * Sign off one pending manifest change. Each distinct actor may sign once;
+   * a duplicate sign-off answers `E_EXTENSION_APPROVAL_DUPLICATE`. Until the
+   * record quorum is reached the record stays pending with the sign-off
+   * preserved. The sign-off that reaches the quorum approves the record and
+   * applies its declared target through the same per-slot guard, audit trail
+   * and lease checkpoint as a direct upgrade. An unknown id answers
+   * `E_NOT_FOUND`; a record that is not pending answers
+   * `E_EXTENSION_APPROVAL_STATE`.
    */
   async approveReleaseGate(
     approvalId: string,
@@ -1483,10 +1496,34 @@ export class ExtensionUpgradeSurface {
     const gate = this.#requireReleaseGate();
     const decision = parseExtensionReleaseGateDecisionBody(body);
     const record = this.#pendingReleaseGate(gate, approvalId);
+    const actor = decision.decidedBy ?? '';
+    if (record.signoffs.some((signoff) => (signoff.decidedBy ?? '') === actor)) {
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_DUPLICATE',
+        decision.decidedBy === undefined
+          ? `extension release approval ${approvalId} was already signed by the anonymous operator`
+          : `extension release approval ${approvalId} was already signed by ${decision.decidedBy}`,
+        { approvalId, quorum: record.quorum },
+      );
+    }
+    const now = this.#now();
+    const signoff: ExtensionReleaseGateSignoff = {
+      ...(decision.decidedBy === undefined ? {} : { decidedBy: decision.decidedBy }),
+      decidedAt: now,
+      ...(decision.reason === undefined ? {} : { reason: decision.reason }),
+    };
+    const signoffs = [...record.signoffs, signoff];
+    if (signoffs.length < record.quorum) {
+      const signed: ExtensionReleaseGateRecord = { ...record, signoffs };
+      gate.records = replaceExtensionReleaseGateRecord(gate.records, signed);
+      this.#persistReleaseGate();
+      return { ...signed, signoffs: signed.signoffs.map((entry) => ({ ...entry })) };
+    }
     const approved: ExtensionReleaseGateRecord = {
       ...record,
+      signoffs,
       state: 'approved',
-      decidedAt: this.#now(),
+      decidedAt: now,
       ...(decision.decidedBy === undefined ? {} : { decidedBy: decision.decidedBy }),
       ...(decision.reason === undefined ? {} : { reason: decision.reason }),
     };
@@ -1496,7 +1533,8 @@ export class ExtensionUpgradeSurface {
       { slotId: approved.slotId, version: approved.toVersion },
       { entry: approved.toEntry },
     );
-    return { ...findExtensionReleaseGateRecord(gate.records, approvalId)! };
+    const stored = findExtensionReleaseGateRecord(gate.records, approvalId)!;
+    return { ...stored, signoffs: stored.signoffs.map((entry) => ({ ...entry })) };
   }
 
   /**
@@ -1518,7 +1556,7 @@ export class ExtensionUpgradeSurface {
     };
     gate.records = replaceExtensionReleaseGateRecord(gate.records, rejected);
     this.#persistReleaseGate();
-    return { ...rejected };
+    return { ...rejected, signoffs: rejected.signoffs.map((entry) => ({ ...entry })) };
   }
 
   /**

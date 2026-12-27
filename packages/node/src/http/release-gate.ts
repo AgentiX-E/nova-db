@@ -4,9 +4,12 @@
  * A manifest change that matches a configured policy must not apply silently.
  * The release surface records one pending approval per target slot version and
  * entry, reports the slot as failed with `E_EXTENSION_RELEASE_APPROVAL_REQUIRED`
- * while the record stays pending, and applies the target only once an operator
- * approves it. Approvals live in an atomically replaced JSON checkpoint scoped
- * to the manifest path and bounded to the newest records.
+ * while the record stays pending, and applies the target only once the policy
+ * quorum of distinct operator sign-offs is reached. Each sign-off is recorded
+ * on the pending record, so a partially approved target survives restarts and
+ * keeps refusing duplicate sign-offs from the same actor. Approvals live in an
+ * atomically replaced JSON checkpoint scoped to the manifest path and bounded
+ * to the newest records.
  *
  * Reads are tolerant: a missing, malformed or foreign checkpoint answers an
  * empty approval list and malformed entries are skipped. Writes are best
@@ -26,6 +29,9 @@ export const EXTENSION_RELEASE_GATE_SCHEMA = 1;
 
 /** Newest approval records kept in memory and on disk. */
 export const MAX_EXTENSION_RELEASE_GATE_RECORDS = 200;
+
+/** Largest number of distinct sign-offs one approval policy can require. */
+export const MAX_EXTENSION_RELEASE_GATE_QUORUM = 10;
 
 /** Closed set of manifest change kinds an approval policy may gate. */
 export const EXTENSION_RELEASE_GATE_ACTIONS = Object.freeze([
@@ -55,7 +61,7 @@ const MAX_VERSION_LENGTH = 64;
 const MAX_ENTRY_LENGTH = 4096;
 const MAX_ID_LENGTH = 128;
 
-const POLICY_KEYS = new Set(['actions', 'slots']);
+const POLICY_KEYS = new Set(['actions', 'slots', 'quorum']);
 const DECISION_BODY_KEYS = new Set(['decidedBy', 'reason']);
 
 /** Configured shape of the release approval gate. */
@@ -64,12 +70,15 @@ export interface ExtensionReleaseGatePolicy {
   readonly actions?: readonly ExtensionReleaseGateAction[];
   /** Slot ids whose changes need approval; omitted or empty gates every slot. */
   readonly slots?: readonly string[];
+  /** Distinct sign-offs required before a gated target applies; defaults to 1. */
+  readonly quorum?: number;
 }
 
-/** Normalized policy with frozen closed lists. */
+/** Normalized policy with frozen closed lists and a captured quorum. */
 export interface ResolvedExtensionReleaseGatePolicy {
   readonly actions: readonly ExtensionReleaseGateAction[];
   readonly slots: readonly string[];
+  readonly quorum: number;
 }
 
 /** Manifest change of one slot relative to the previously accepted declaration. */
@@ -77,6 +86,15 @@ export interface ExtensionReleaseGateChange {
   readonly action: ExtensionReleaseGateAction;
   readonly fromVersion: string | null;
   readonly fromEntry: string | null;
+}
+
+/** One recorded sign-off for a pending approval. */
+export interface ExtensionReleaseGateSignoff {
+  /** Actor that signed off; omitted for the anonymous local operator. */
+  readonly decidedBy?: string;
+  /** Epoch ms of the sign-off. */
+  readonly decidedAt: number;
+  readonly reason?: string;
 }
 
 /** One durable approval record for a manifest-driven upgrade target. */
@@ -91,6 +109,10 @@ export interface ExtensionReleaseGateRecord {
   /** Epoch ms when the change was first held for approval. */
   readonly requestedAt: number;
   readonly state: ExtensionReleaseGateState;
+  /** Distinct sign-offs required to approve; captured when the record opens. */
+  readonly quorum: number;
+  /** Sign-offs recorded so far, oldest first. */
+  readonly signoffs: readonly ExtensionReleaseGateSignoff[];
   readonly decidedAt?: number;
   readonly decidedBy?: string;
   readonly reason?: string;
@@ -138,10 +160,12 @@ export type ExtensionReleaseGateDecision =
   | { readonly kind: 'required'; readonly record: ExtensionReleaseGateRecord }
   | { readonly kind: 'rejected'; readonly record: ExtensionReleaseGateRecord };
 
-/** Approval view paired with the time its gate refused the target, when refused. */
+/** Approval policy view paired with the durable approval records. */
 export interface ExtensionReleaseGateSummary {
   readonly actions: readonly ExtensionReleaseGateAction[];
   readonly slots: readonly string[];
+  /** Distinct sign-offs the configured policy requires for a gated target. */
+  readonly quorum: number;
   readonly approvals: readonly ExtensionReleaseGateRecord[];
 }
 
@@ -175,7 +199,10 @@ export function parseExtensionReleaseGatePolicy(
   field = 'extensionReleases.gate',
 ): ResolvedExtensionReleaseGatePolicy {
   if (!isPlainObject(value)) {
-    throw new ConfigError(field, 'must be an object with optional "actions" and "slots" arrays');
+    throw new ConfigError(
+      field,
+      'must be an object with optional "actions", "slots" and "quorum" fields',
+    );
   }
   for (const key of Object.keys(value)) {
     if (!POLICY_KEYS.has(key)) {
@@ -221,7 +248,23 @@ export function parseExtensionReleaseGatePolicy(
     }
     slots = Object.freeze([...(raw as readonly string[])]);
   }
-  return Object.freeze({ actions, slots });
+  let quorum = 1;
+  if (value['quorum'] !== undefined) {
+    const raw = value['quorum'];
+    if (
+      typeof raw !== 'number' ||
+      !Number.isSafeInteger(raw) ||
+      raw < 1 ||
+      raw > MAX_EXTENSION_RELEASE_GATE_QUORUM
+    ) {
+      throw new ConfigError(
+        `${field}.quorum`,
+        `must be an integer between 1 and ${MAX_EXTENSION_RELEASE_GATE_QUORUM}`,
+      );
+    }
+    quorum = raw;
+  }
+  return Object.freeze({ actions, slots, quorum });
 }
 
 /** Validate the optional `{ decidedBy, reason }` body of an approval decision. */
@@ -262,6 +305,14 @@ export function parseExtensionReleaseGateDecisionBody(
   };
 }
 
+function cloneSignoff(signoff: ExtensionReleaseGateSignoff): ExtensionReleaseGateSignoff {
+  return {
+    ...(signoff.decidedBy === undefined ? {} : { decidedBy: signoff.decidedBy }),
+    decidedAt: signoff.decidedAt,
+    ...(signoff.reason === undefined ? {} : { reason: signoff.reason }),
+  };
+}
+
 function cloneGateRecord(record: ExtensionReleaseGateRecord): ExtensionReleaseGateRecord {
   return {
     id: record.id,
@@ -273,11 +324,47 @@ function cloneGateRecord(record: ExtensionReleaseGateRecord): ExtensionReleaseGa
     toEntry: record.toEntry,
     requestedAt: record.requestedAt,
     state: record.state,
+    quorum: record.quorum,
+    signoffs: record.signoffs.map(cloneSignoff),
     ...(record.decidedAt === undefined ? {} : { decidedAt: record.decidedAt }),
     ...(record.decidedBy === undefined ? {} : { decidedBy: record.decidedBy }),
     ...(record.reason === undefined ? {} : { reason: record.reason }),
     ...(record.error === undefined ? {} : { error: record.error }),
   };
+}
+
+function parseGateSignoff(value: unknown): ExtensionReleaseGateSignoff | null {
+  if (!isPlainObject(value)) return null;
+  const decidedBy = value['decidedBy'];
+  const decidedAt = value['decidedAt'];
+  const reason = value['reason'];
+  if (!isSafeNonNegativeInteger(decidedAt)) return null;
+  if (
+    decidedBy !== undefined &&
+    (!isNonEmptyString(decidedBy) || decidedBy.length > MAX_DECIDED_BY_LENGTH)
+  ) {
+    return null;
+  }
+  if (reason !== undefined && (!isNonEmptyString(reason) || reason.length > MAX_REASON_LENGTH)) {
+    return null;
+  }
+  return {
+    ...(decidedBy === undefined ? {} : { decidedBy }),
+    decidedAt,
+    ...(reason === undefined ? {} : { reason }),
+  };
+}
+
+function parseGateSignoffs(value: unknown): ExtensionReleaseGateSignoff[] | null {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return null;
+  const signoffs: ExtensionReleaseGateSignoff[] = [];
+  for (const raw of value) {
+    const signoff = parseGateSignoff(raw);
+    if (signoff === null) return null;
+    signoffs.push(signoff);
+  }
+  return signoffs;
 }
 
 function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
@@ -291,6 +378,7 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
   const toEntry = value['toEntry'];
   const requestedAt = value['requestedAt'];
   const state = value['state'];
+  const quorum = value['quorum'];
   const decidedAt = value['decidedAt'];
   const decidedBy = value['decidedBy'];
   const reason = value['reason'];
@@ -315,6 +403,11 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
     return null;
   }
   if (
+    (quorum !== undefined &&
+      (typeof quorum !== 'number' ||
+        !Number.isSafeInteger(quorum) ||
+        quorum < 1 ||
+        quorum > MAX_EXTENSION_RELEASE_GATE_QUORUM)) ||
     (decidedAt !== undefined && !isSafeNonNegativeInteger(decidedAt)) ||
     (decidedBy !== undefined &&
       (!isNonEmptyString(decidedBy) || decidedBy.length > MAX_DECIDED_BY_LENGTH)) ||
@@ -323,6 +416,8 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
   ) {
     return null;
   }
+  const signoffs = parseGateSignoffs(value['signoffs']);
+  if (signoffs === null) return null;
   return {
     id,
     slotId,
@@ -333,6 +428,8 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
     toEntry,
     requestedAt,
     state,
+    quorum: quorum === undefined ? 1 : (quorum as number),
+    signoffs,
     ...(decidedAt === undefined ? {} : { decidedAt }),
     ...(decidedBy === undefined ? {} : { decidedBy }),
     ...(reason === undefined ? {} : { reason }),
@@ -387,6 +484,8 @@ export function decideExtensionReleaseGate(
       toEntry: entry,
       requestedAt: input.now,
       state: 'pending',
+      quorum: policy.quorum,
+      signoffs: [],
     };
     return { kind: 'required', record: opened };
   }
