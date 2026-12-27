@@ -65,7 +65,13 @@ if (run.error) {
   process.stderr.write(`coverage: test runner terminated by signal ${run.signal}\n`);
 }
 if (run.status !== 0) {
-  process.exit(run.status ?? 1);
+  process.exitCode = run.status ?? 1;
+  await new Promise((resolve) => {
+    process.stdout.write('', () => {
+      process.stderr.write('', resolve);
+    });
+  });
+  process.exit(process.exitCode ?? 1);
 }
 const summary = JSON.parse(readFileSync(join(REPORT_DIR, 'coverage-summary.json'), 'utf8'));
 const dims = ['lines', 'statements', 'functions', 'branches'];
