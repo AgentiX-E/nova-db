@@ -29,6 +29,7 @@ import type {
   WorkbenchExtensionReleaseGateFreezeWindowObservation,
   WorkbenchExtensionReleaseGateObservation,
   WorkbenchExtensionReleaseGateRuleObservation,
+  WorkbenchExtensionReleaseGateWebhookSigningObservation,
   WorkbenchExtensionReleaseHistoryEntryObservation,
   WorkbenchExtensionReleaseObservation,
   WorkbenchExtensionReleaseTargetObservation,
@@ -432,6 +433,11 @@ function projectReleaseApproval(
     escalatedLevel: record.escalatedLevel ?? null,
     escalatedAt: record.escalatedAt ?? null,
     webhookAt: record.webhookAt ?? null,
+    webhookDeadLetters: (record.webhookDeadLetters ?? []).map((letter) => ({
+      recipient: letter.recipient,
+      attempts: letter.attempts,
+      failedAt: letter.failedAt,
+    })),
     callbackReceipts: (record.callbackReceipts ?? []).map((receipt) => ({
       callbackId: receipt.callbackId,
       decision: receipt.decision,
@@ -448,6 +454,15 @@ function projectReleaseApproval(
     decidedBy: record.decidedBy ?? null,
     reason: record.reason ?? null,
     error: record.error ?? null,
+  };
+}
+
+function projectReleaseGateWebhookSigning(
+  signing: ExtensionReleaseGateSummary['webhookSigning'],
+): WorkbenchExtensionReleaseGateWebhookSigningObservation {
+  return {
+    activeKeyId: signing.activeKeyId,
+    keyIds: [...signing.keyIds],
   };
 }
 
@@ -505,6 +520,7 @@ function projectReleaseGate(
     remindBeforeMs: gate.remindBeforeMs,
     escalations: gate.escalations.map((step) => ({ beforeMs: step.beforeMs })),
     retry: { maxAttempts: gate.retry.maxAttempts, backoffMs: gate.retry.backoffMs },
+    webhookSigning: projectReleaseGateWebhookSigning(gate.webhookSigning),
     freezeWindows: gate.freezeWindows.map(projectReleaseGateFreezeWindow),
     managedFreezeWindows: gate.managedFreezeWindows.map((record) => ({
       id: record.id,

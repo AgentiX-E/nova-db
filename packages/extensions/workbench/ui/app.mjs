@@ -1539,6 +1539,11 @@ function renderReleaseApprovals(release) {
     gate.retry === null || gate.retry === undefined
       ? 'default'
       : `${gate.retry.maxAttempts} attempts, ${formatDurationMs(gate.retry.backoffMs)} backoff`;
+  const webhookSigning = gate.webhookSigning ?? null;
+  const signingText =
+    webhookSigning === null || webhookSigning.activeKeyId === null
+      ? 'none'
+      : `${webhookSigning.activeKeyId} (${(webhookSigning.keyIds ?? []).length} keys)`;
   const remindText =
     gate.remindBeforeMs === null || gate.remindBeforeMs === undefined
       ? 'none'
@@ -1547,7 +1552,7 @@ function renderReleaseApprovals(release) {
     (gate.escalations ?? []).length === 0
       ? 'none'
       : gate.escalations.map((step) => formatDurationMs(step.beforeMs)).join(',');
-  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | ttl ${gate.ttlMs === null ? 'none' : formatDurationMs(gate.ttlMs)} | remind ${remindText} | escalate ${escalationText} | freeze ${freezeText} | managed freeze ${managedText} | retry ${retryText} | rules ${rules.length}${ruleText === '' ? '' : ` (${ruleText})`} | approvals ${approvals.length} | pending ${pending}`;
+  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | ttl ${gate.ttlMs === null ? 'none' : formatDurationMs(gate.ttlMs)} | remind ${remindText} | escalate ${escalationText} | freeze ${freezeText} | managed freeze ${managedText} | retry ${retryText} | signing ${signingText} | rules ${rules.length}${ruleText === '' ? '' : ` (${ruleText})`} | approvals ${approvals.length} | pending ${pending}`;
   renderExtensionTable(
     extensionsReleaseApprovalsBodyEl,
     approvals.map((approval) => {
@@ -1578,6 +1583,11 @@ function renderReleaseApprovals(release) {
         approval.webhookAt !== undefined
           ? ` [webhook ${new Date(approval.webhookAt).toISOString()}]`
           : '';
+      const deadLetters = approval.webhookDeadLetters ?? [];
+      const dead =
+        approval.state === 'pending' && deadLetters.length > 0
+          ? ` [dead letters ${deadLetters.map((entry) => entry.recipient).join(',')}]`
+          : '';
       const callbackReceipts = approval.callbackReceipts ?? [];
       const callback =
         callbackReceipts.length === 0
@@ -1596,8 +1606,8 @@ function renderReleaseApprovals(release) {
         approval.action,
         `${approval.toVersion} (${approval.toEntry})`,
         approval.error === null
-          ? `${stateLabel}${expiry}${reminded}${escalated}${webhook}${callback}`
-          : `${stateLabel}${expiry}${reminded}${escalated}${webhook}${callback}: ${approval.error}`,
+          ? `${stateLabel}${expiry}${reminded}${escalated}${webhook}${dead}${callback}`
+          : `${stateLabel}${expiry}${reminded}${escalated}${webhook}${dead}${callback}: ${approval.error}`,
         decided,
       ];
     }),

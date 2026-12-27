@@ -132,6 +132,7 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
     remindBeforeMs: 3000,
     escalations: [{ beforeMs: 20000 }],
     retry: { maxAttempts: 3, backoffMs: 1000 },
+    webhookSigning: { activeKeyId: null, keyIds: [] },
     managedFreezeWindows: [],
     freezeWindows: [
       {
@@ -206,6 +207,7 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
         escalatedLevel: null,
         escalatedAt: null,
         webhookAt: null,
+        webhookDeadLetters: [],
         callbackReceipts: [
           {
             callbackId: 'cb-1',
@@ -240,6 +242,7 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
         escalatedLevel: 1,
         escalatedAt: 29000,
         webhookAt: 27000,
+        webhookDeadLetters: [],
         callbackReceipts: [],
         signoffs: [{ decidedBy: 'sre', decidedAt: 700, reason: null }],
         decidedAt: null,

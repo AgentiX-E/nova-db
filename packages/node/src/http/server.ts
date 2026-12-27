@@ -881,6 +881,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                 ...(extensionReleases.webhook === undefined
                   ? {}
                   : { releaseGateWebhook: extensionReleases.webhook }),
+                ...(extensionReleases.webhookSigning === undefined
+                  ? {}
+                  : { releaseGateWebhookSigning: extensionReleases.webhookSigning }),
                 ...(extensionReleases.callbackToken === undefined
                   ? {}
                   : { releaseGateCallbackToken: extensionReleases.callbackToken }),
@@ -2867,6 +2870,28 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           approval: outcome.approval,
           receipt: outcome.receipt,
           replayed: outcome.replayed,
+          releases: surface.releases(),
+        },
+        applied: engine.lsn,
+      };
+    },
+  );
+
+  router.add(
+    'POST',
+    '/control/extensions/releases/approvals/:approvalId/dead-letters/replay',
+    async (params, ctx) => {
+      checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+      const surface = releaseSurface();
+      const outcome = await surface.replayReleaseGateDeadLetter(
+        params.approvalId!,
+        ctx.body,
+      );
+      return {
+        status: 200,
+        results: {
+          approval: outcome.approval,
+          delivered: outcome.delivered,
           releases: surface.releases(),
         },
         applied: engine.lsn,

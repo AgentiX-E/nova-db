@@ -39,6 +39,7 @@
  * effort: a checkpoint that cannot be written is reported as `false` and never
  * fails the manifest refresh it describes.
  */
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { ConfigError, NovaError } from '../errors.ts';
@@ -112,6 +113,24 @@ export const MAX_EXTENSION_RELEASE_GATE_WEBHOOK_RECIPIENTS = 8;
 
 /** Largest number of callback tokens accepted at once for zero-downtime rotation. */
 export const MAX_EXTENSION_RELEASE_GATE_CALLBACK_TOKENS = 8;
+
+/** Largest number of HMAC signing keys kept at once for webhook key rotation. */
+export const MAX_EXTENSION_RELEASE_GATE_SIGNING_KEYS = 8;
+
+/** Longest webhook signing key id a signing key may declare. */
+export const MAX_EXTENSION_RELEASE_GATE_SIGNING_KEY_ID_LENGTH = 64;
+
+/** Longest webhook signing secret a signing key may declare. */
+export const MAX_EXTENSION_RELEASE_GATE_SIGNING_SECRET_LENGTH = 256;
+
+/** Key id assigned to a bare-secret or unnamed webhook signing key. */
+export const DEFAULT_EXTENSION_RELEASE_GATE_SIGNING_KEY_ID = 'default';
+
+/** Largest number of dead-lettered webhook recipients kept on one approval record. */
+export const MAX_EXTENSION_RELEASE_GATE_DEAD_LETTERS = MAX_EXTENSION_RELEASE_GATE_WEBHOOK_RECIPIENTS;
+
+/** Closed pattern for webhook signing key identifiers. */
+const SIGNING_KEY_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 
 /** Default attempts one failing release gate delivery callback may spend. */
 export const DEFAULT_EXTENSION_RELEASE_GATE_RETRY_ATTEMPTS = 3;
@@ -443,6 +462,84 @@ export interface ExtensionReleaseGateCallbackBody {
   readonly reason?: string;
 }
 
+/** One HMAC signing key that signs outbound release approval webhooks. */
+export interface ExtensionReleaseGateWebhookSigningKey {
+  /** Identifier published as `keyId` beside each signature. */
+  readonly id: string;
+  /** Shared secret used as the HMAC key; never exposed by summaries. */
+  readonly secret: string;
+}
+
+/** Input form of one webhook signing key; the id defaults to `default`. */
+export interface ExtensionReleaseGateWebhookSigningKeyInput {
+  readonly id?: string;
+  readonly secret: string;
+}
+
+/** Accepted webhook signing option: bare secret, single key, or rotation list. */
+export type ExtensionReleaseGateWebhookSigningOption =
+  | string
+  | ExtensionReleaseGateWebhookSigningKeyInput
+  | readonly ExtensionReleaseGateWebhookSigningKeyInput[];
+
+/** Normalized webhook signing keys with the active signer first. */
+export interface ResolvedExtensionReleaseGateWebhookSigning {
+  readonly activeKeyId: string;
+  readonly keys: readonly ExtensionReleaseGateWebhookSigningKey[];
+}
+
+/** Signature metadata delivered beside an outbound webhook payload. */
+export interface ExtensionReleaseGateWebhookSignature {
+  readonly algorithm: 'hmac-sha256';
+  readonly keyId: string;
+  /** Epoch ms mixed into the signed string. */
+  readonly timestamp: number;
+  /** Hex HMAC-SHA256 of the timestamp, a dot, and the JSON payload. */
+  readonly signature: string;
+}
+
+/** Delivery context passed as the second argument of a webhook recipient. */
+export interface ExtensionReleaseGateWebhookDeliveryContext {
+  /** Zero-based recipient index. */
+  readonly recipient: number;
+  /** One-based delivery attempt for this recipient. */
+  readonly attempt: number;
+  /** Signature computed with the active key, when signing is configured. */
+  readonly signature?: ExtensionReleaseGateWebhookSignature;
+}
+
+/** One webhook recipient parked in the dead-letter queue after exhausting retries. */
+export interface ExtensionReleaseGateWebhookDeadLetter {
+  /** Zero-based recipient index that exhausted its attempts. */
+  readonly recipient: number;
+  /** Attempts spent before the recipient was dead-lettered. */
+  readonly attempts: number;
+  /** Epoch ms when the final attempt failed. */
+  readonly failedAt: number;
+}
+
+/** Public summary of configured webhook signing keys (never exposes secrets). */
+export interface ExtensionReleaseGateWebhookSigningSummary {
+  /** Key id of the active signer, or `null` when signing is off. */
+  readonly activeKeyId: string | null;
+  /** Ordered key ids, active first. */
+  readonly keyIds: readonly string[];
+}
+
+/** Validated body of the dead-letter replay control route. */
+export interface ExtensionReleaseGateDeadLetterReplayBody {
+  /** Zero-based recipient index to replay. */
+  readonly recipient: number;
+}
+
+/** Outcome of one operator dead-letter replay. */
+export interface ExtensionReleaseGateDeadLetterReplayResult {
+  /** Approval record after the replay attempt was dispatched. */
+  readonly approval: ExtensionReleaseGateRecord;
+  /** Number of recipient deliveries completed during the immediate dispatch. */
+  readonly delivered: number;
+}
+
 /** One durable approval record for a manifest-driven upgrade target. */
 export interface ExtensionReleaseGateRecord {
   readonly id: string;
@@ -473,6 +570,8 @@ export interface ExtensionReleaseGateRecord {
   readonly escalationRetry?: ExtensionReleaseGateEscalationRetry;
   /** Per-recipient delivery progress of the outbound webhook, ordered by recipient. */
   readonly webhookDeliveries?: readonly ExtensionReleaseGateWebhookDelivery[];
+  /** Dead-lettered webhook recipients waiting for an operator replay, ordered by recipient. */
+  readonly webhookDeadLetters?: readonly ExtensionReleaseGateWebhookDeadLetter[];
   /** Receipts of external approval callbacks accepted for this record, oldest first. */
   readonly callbackReceipts?: readonly ExtensionReleaseGateCallbackReceipt[];
   /** Sign-offs recorded so far, oldest first. */
@@ -572,6 +671,8 @@ export interface ExtensionReleaseGateSummary {
   readonly escalations: readonly ExtensionReleaseGateEscalationStep[];
   /** Retry budget applied to reminder, escalation and webhook deliveries. */
   readonly retry: ResolvedExtensionReleaseGateRetryPolicy;
+  /** Configured outbound webhook signing keys, without secrets. */
+  readonly webhookSigning: ExtensionReleaseGateWebhookSigningSummary;
   /** Operator-managed freeze windows stored in the shared control-plane ledger. */
   readonly managedFreezeWindows: readonly ExtensionReleaseFreezeWindowRecord[];
   /** Conditional rules that can widen the gate or raise its quorum. */
@@ -1381,6 +1482,125 @@ export function parseExtensionReleaseGateRetryPolicy(
   return Object.freeze({ maxAttempts, backoffMs });
 }
 
+/** Hex HMAC-SHA256 of the timestamp, a dot, and the JSON webhook payload. */
+export function signExtensionReleaseGateWebhook(
+  secret: string,
+  timestamp: number,
+  payload: object,
+): string {
+  return createHmac('sha256', secret)
+    .update(`${timestamp}.${JSON.stringify(payload)}`)
+    .digest('hex');
+}
+
+/** Constant-time verification of one outbound webhook signature. */
+export function verifyExtensionReleaseGateWebhookSignature(
+  secret: string,
+  timestamp: number,
+  payload: object,
+  signature: string,
+): boolean {
+  const expected = createHash('sha256')
+    .update(signExtensionReleaseGateWebhook(secret, timestamp, payload))
+    .digest();
+  const presented = createHash('sha256').update(signature).digest();
+  return timingSafeEqual(expected, presented);
+}
+
+/**
+ * Validate the optional outbound webhook signing option: a bare secret, one
+ * `{ id?, secret }` key, or a rotation list of at most 8 distinct keys. The
+ * first key is the active signer; the remaining keys stay accepted by external
+ * receivers during a rotation grace period.
+ */
+export function parseExtensionReleaseGateWebhookSigning(
+  value: unknown,
+  path: string,
+): ResolvedExtensionReleaseGateWebhookSigning | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'string') {
+    if (value.length === 0 || value.length > MAX_EXTENSION_RELEASE_GATE_SIGNING_SECRET_LENGTH) {
+      throw new ConfigError(
+        path,
+        `must be a non-empty string of at most ${MAX_EXTENSION_RELEASE_GATE_SIGNING_SECRET_LENGTH} characters`,
+      );
+    }
+    const key = Object.freeze({
+      id: DEFAULT_EXTENSION_RELEASE_GATE_SIGNING_KEY_ID,
+      secret: value,
+    });
+    return Object.freeze({ activeKeyId: key.id, keys: Object.freeze([key]) });
+  }
+  const list = Array.isArray(value) ? value : [value];
+  if (list.length === 0 || list.length > MAX_EXTENSION_RELEASE_GATE_SIGNING_KEYS) {
+    throw new ConfigError(
+      path,
+      `must be a string, a signing key object, or a non-empty array of at most ${MAX_EXTENSION_RELEASE_GATE_SIGNING_KEYS} keys`,
+    );
+  }
+  const keys: ExtensionReleaseGateWebhookSigningKey[] = [];
+  const seen = new Set<string>();
+  for (const [index, entry] of list.entries()) {
+    const entryPath = Array.isArray(value) ? `${path}[${index}]` : path;
+    if (!isPlainObject(entry)) {
+      throw new ConfigError(entryPath, 'must be an object with "secret" and optional "id" fields');
+    }
+    for (const field of Object.keys(entry)) {
+      if (field !== 'id' && field !== 'secret') {
+        throw new ConfigError(`${entryPath}.${field}`, 'is not a supported signing key field');
+      }
+    }
+    const secret = entry['secret'];
+    if (
+      !isNonEmptyString(secret) ||
+      secret.length > MAX_EXTENSION_RELEASE_GATE_SIGNING_SECRET_LENGTH
+    ) {
+      throw new ConfigError(
+        `${entryPath}.secret`,
+        `must be a non-empty string of at most ${MAX_EXTENSION_RELEASE_GATE_SIGNING_SECRET_LENGTH} characters`,
+      );
+    }
+    const rawId = entry['id'];
+    let id = DEFAULT_EXTENSION_RELEASE_GATE_SIGNING_KEY_ID;
+    if (rawId !== undefined) {
+      if (typeof rawId !== 'string' || !SIGNING_KEY_ID_PATTERN.test(rawId)) {
+        throw new ConfigError(`${entryPath}.id`, `must match ${SIGNING_KEY_ID_PATTERN.source}`);
+      }
+      id = rawId;
+    }
+    if (seen.has(id)) {
+      throw new ConfigError(`${entryPath}.id`, `must not repeat key id ${id}`);
+    }
+    seen.add(id);
+    keys.push(Object.freeze({ id, secret }));
+  }
+  return Object.freeze({ activeKeyId: keys[0]!.id, keys: Object.freeze(keys) });
+}
+
+const DEAD_LETTER_REPLAY_KEYS = new Set(['recipient']);
+
+/** Validate the required `{ recipient }` body of a dead-letter replay request. */
+export function parseExtensionReleaseGateDeadLetterReplayBody(
+  body: unknown,
+): ExtensionReleaseGateDeadLetterReplayBody {
+  if (!isPlainObject(body)) invalid('body must be a JSON object');
+  for (const key of Object.keys(body)) {
+    if (!DEAD_LETTER_REPLAY_KEYS.has(key)) invalid(`body.${key} is not a supported field`);
+  }
+  const recipient = body['recipient'];
+  if (
+    typeof recipient !== 'number' ||
+    !Number.isSafeInteger(recipient) ||
+    recipient < 0 ||
+    recipient >= MAX_EXTENSION_RELEASE_GATE_WEBHOOK_RECIPIENTS
+  ) {
+    invalid(
+      `body.recipient must be an integer in [0, ${MAX_EXTENSION_RELEASE_GATE_WEBHOOK_RECIPIENTS - 1}]`,
+    );
+  }
+  return { recipient };
+}
+
 /** Validate the optional `{ decidedBy, reason }` body of an approval decision. */
 export function parseExtensionReleaseGateDecisionBody(
   body: unknown,
@@ -1480,6 +1700,12 @@ function cloneWebhookDelivery(
   };
 }
 
+function cloneWebhookDeadLetter(
+  letter: ExtensionReleaseGateWebhookDeadLetter,
+): ExtensionReleaseGateWebhookDeadLetter {
+  return { recipient: letter.recipient, attempts: letter.attempts, failedAt: letter.failedAt };
+}
+
 function cloneEscalationRetry(
   retry: ExtensionReleaseGateEscalationRetry,
 ): ExtensionReleaseGateEscalationRetry {
@@ -1526,6 +1752,9 @@ function cloneGateRecord(record: ExtensionReleaseGateRecord): ExtensionReleaseGa
     ...(record.webhookDeliveries === undefined
       ? {}
       : { webhookDeliveries: record.webhookDeliveries.map(cloneWebhookDelivery) }),
+    ...(record.webhookDeadLetters === undefined
+      ? {}
+      : { webhookDeadLetters: record.webhookDeadLetters.map(cloneWebhookDeadLetter) }),
     ...(record.callbackReceipts === undefined
       ? {}
       : { callbackReceipts: record.callbackReceipts.map(cloneCallbackReceipt) }),
@@ -1776,6 +2005,62 @@ function parseGateWebhookDeliveries(
   return deliveries;
 }
 
+function parseGateWebhookDeadLetter(
+  value: unknown,
+  requestedAt: number,
+  expiresAt: number | undefined,
+): ExtensionReleaseGateWebhookDeadLetter | null {
+  if (!isPlainObject(value)) return null;
+  for (const key of Object.keys(value)) {
+    if (key !== 'recipient' && key !== 'attempts' && key !== 'failedAt') return null;
+  }
+  const recipient = value['recipient'];
+  const attempts = value['attempts'];
+  const failedAt = value['failedAt'];
+  if (
+    typeof recipient !== 'number' ||
+    !Number.isSafeInteger(recipient) ||
+    recipient < 0 ||
+    recipient >= MAX_EXTENSION_RELEASE_GATE_WEBHOOK_RECIPIENTS
+  ) {
+    return null;
+  }
+  if (
+    typeof attempts !== 'number' ||
+    !Number.isSafeInteger(attempts) ||
+    attempts < 1 ||
+    attempts > MAX_EXTENSION_RELEASE_GATE_RETRY_ATTEMPTS
+  ) {
+    return null;
+  }
+  if (
+    !isSafeNonNegativeInteger(failedAt) ||
+    failedAt < requestedAt ||
+    (expiresAt !== undefined && failedAt > expiresAt)
+  ) {
+    return null;
+  }
+  return { recipient, attempts, failedAt };
+}
+
+function parseGateWebhookDeadLetters(
+  value: unknown,
+  requestedAt: number,
+  expiresAt: number | undefined,
+): ExtensionReleaseGateWebhookDeadLetter[] | null | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > MAX_EXTENSION_RELEASE_GATE_DEAD_LETTERS) return null;
+  const deadLetters: ExtensionReleaseGateWebhookDeadLetter[] = [];
+  const seen = new Set<number>();
+  for (const raw of value) {
+    const letter = parseGateWebhookDeadLetter(raw, requestedAt, expiresAt);
+    if (letter === null || seen.has(letter.recipient)) return null;
+    seen.add(letter.recipient);
+    deadLetters.push(letter);
+  }
+  return deadLetters;
+}
+
 function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
   if (!isPlainObject(value)) return null;
   const id = value['id'];
@@ -1884,6 +2169,26 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
     expiresAt as number | undefined,
   );
   if (webhookDeliveries === null) return null;
+  const webhookDeadLetters = parseGateWebhookDeadLetters(
+    value['webhookDeadLetters'],
+    requestedAt,
+    expiresAt as number | undefined,
+  );
+  if (webhookDeadLetters === null) return null;
+  if (
+    webhookDeadLetters !== undefined &&
+    webhookDeadLetters.some((letter) => {
+      const delivery = webhookDeliveries?.find((entry) => entry.recipient === letter.recipient);
+      return (
+        delivery === undefined ||
+        delivery.attempts !== letter.attempts ||
+        delivery.deliveredAt !== undefined ||
+        delivery.nextAttemptAt !== undefined
+      );
+    })
+  ) {
+    return null;
+  }
   const signoffs = parseGateSignoffs(value['signoffs']);
   if (signoffs === null) return null;
   const callbackReceipts = parseGateCallbackReceipts(value['callbackReceipts']);
@@ -1913,6 +2218,7 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
     ...(reminderRetry === undefined ? {} : { reminderRetry }),
     ...(escalationRetry === undefined ? {} : { escalationRetry }),
     ...(webhookDeliveries === undefined ? {} : { webhookDeliveries }),
+    ...(webhookDeadLetters === undefined ? {} : { webhookDeadLetters }),
     ...(callbackReceipts === undefined ? {} : { callbackReceipts }),
     ...(decidedAt === undefined ? {} : { decidedAt }),
     ...(decidedBy === undefined ? {} : { decidedBy }),

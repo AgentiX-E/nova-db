@@ -97,15 +97,19 @@ import {
   extensionReleaseGateRecordFrozenUntil,
   findExtensionReleaseGateRecord,
   parseExtensionReleaseGateCallbackBody,
+  parseExtensionReleaseGateDeadLetterReplayBody,
   parseExtensionReleaseGateDecisionBody,
   parseExtensionReleaseGatePolicy,
   parseExtensionReleaseGateRetryPolicy,
+  parseExtensionReleaseGateWebhookSigning,
   replaceExtensionReleaseGateRecord,
+  signExtensionReleaseGateWebhook,
   type ExtensionReleaseGateAction,
   type ExtensionReleaseGateCallbackBody,
   type ExtensionReleaseGateCallbackReceipt,
   type ExtensionReleaseGateChange,
   type ExtensionReleaseGateDecisionBody,
+  type ExtensionReleaseGateDeadLetterReplayResult,
   type ExtensionReleaseGateDocument,
   type ExtensionReleaseGatePolicy,
   type ExtensionReleaseGateRecord,
@@ -116,10 +120,14 @@ import {
   type ExtensionReleaseGateState,
   type ExtensionReleaseGateStoreOptions,
   type ExtensionReleaseGateSummary,
+  type ExtensionReleaseGateWebhookDeadLetter,
   type ExtensionReleaseGateWebhookDelivery,
+  type ExtensionReleaseGateWebhookDeliveryContext,
+  type ExtensionReleaseGateWebhookSigningOption,
   type ResolvedExtensionReleaseGatePolicy,
   type ResolvedExtensionReleaseGateRetryPolicy,
   type ResolvedExtensionReleaseGateRule,
+  type ResolvedExtensionReleaseGateWebhookSigning,
 } from './release-gate.ts';
 import {
   ExtensionReleaseFreezeWindowStore,
@@ -159,6 +167,7 @@ const RELEASE_OPTION_KEYS = new Set([
   'webhook',
   'callbackToken',
   'retry',
+  'webhookSigning',
 ]);
 const MAX_CALLBACK_TOKEN_LENGTH = 256;
 const RELEASE_REFRESH_KEYS = new Set(['force']);
@@ -260,6 +269,12 @@ export interface ExtensionUpgradeSurfaceOptions {
    */
   readonly releaseGateWebhook?: ReleaseGateWebhookCallback | readonly ReleaseGateWebhookCallback[] | null;
   /**
+   * Outbound webhook signing option: a bare secret, one `{ id?, secret }` key,
+   * or a rotation list of at most 8 keys whose first key signs. Omitted or
+   * `null` delivers webhooks without a signature.
+   */
+  readonly releaseGateWebhookSigning?: ExtensionReleaseGateWebhookSigningOption | null;
+  /**
    * Retry budget for reminder, escalation and webhook deliveries. Omitted or
    * `null` applies the defaults (3 attempts, 1000 ms base backoff).
    */
@@ -344,6 +359,7 @@ export interface ExtensionReleaseGateWebhook {
 /** Host callback that delivers one outbound release approval webhook. */
 export type ReleaseGateWebhookCallback = (
   webhook: ExtensionReleaseGateWebhook,
+  delivery: ExtensionReleaseGateWebhookDeliveryContext,
 ) => void | Promise<void>;
 
 /** Result of one authenticated inbound approval callback. */
@@ -370,6 +386,8 @@ export interface ExtensionReleaseOptions {
   readonly escalation?: ReleaseGateEscalationCallback | null;
   /** Optional outbound webhook callback or recipient list for newly opened pending approvals. */
   readonly webhook?: ReleaseGateWebhookCallback | readonly ReleaseGateWebhookCallback[] | null;
+  /** Optional outbound webhook signing secret or key rotation list. */
+  readonly webhookSigning?: ExtensionReleaseGateWebhookSigningOption | null;
   /** Optional shared secret or rotation list authenticating inbound approval callbacks. */
   readonly callbackToken?: string | readonly string[] | null;
   /** Optional retry budget for reminder, escalation and webhook deliveries. */
@@ -1116,6 +1134,15 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
   }
   const rawWebhook = value['webhook'];
   const webhook = parseReleaseWebhookOption(rawWebhook, 'extensionReleases.webhook');
+  const rawSigning = value['webhookSigning'];
+  let webhookSigning: ExtensionReleaseGateWebhookSigningOption | undefined;
+  if (rawSigning !== undefined && rawSigning !== null) {
+    const resolvedSigning = parseExtensionReleaseGateWebhookSigning(
+      rawSigning,
+      'extensionReleases.webhookSigning',
+    )!;
+    webhookSigning = resolvedSigning.keys.map((key) => ({ id: key.id, secret: key.secret }));
+  }
   const rawCallbackToken = value['callbackToken'];
   let callbackToken: string | readonly string[] | undefined;
   if (rawCallbackToken !== undefined && rawCallbackToken !== null) {
@@ -1137,6 +1164,7 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
     ...(reminder === undefined ? {} : { reminder }),
     ...(escalation === undefined ? {} : { escalation }),
     ...(webhook === undefined ? {} : { webhook }),
+    ...(webhookSigning === undefined ? {} : { webhookSigning }),
     ...(callbackToken === undefined ? {} : { callbackToken }),
     ...(retry === undefined ? {} : { retry }),
   });
@@ -1166,6 +1194,7 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
   readonly reminder: ReleaseGateReminderCallback | null;
   readonly escalation: ReleaseGateEscalationCallback | null;
   readonly webhooks: readonly ReleaseGateWebhookCallback[];
+  readonly signing: ResolvedExtensionReleaseGateWebhookSigning | null;
   readonly retry: ResolvedExtensionReleaseGateRetryPolicy;
   readonly tokens: readonly string[];
 } {
@@ -1243,6 +1272,10 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
   const webhooks =
     parseReleaseWebhookList(options.releaseGateWebhook, 'extensionUpgrades.releaseGateWebhook') ??
     [];
+  const signing = parseExtensionReleaseGateWebhookSigning(
+    options.releaseGateWebhookSigning,
+    'extensionUpgrades.releaseGateWebhookSigning',
+  );
   const retry = parseExtensionReleaseGateRetryPolicy(
     options.releaseGateRetry,
     'extensionUpgrades.releaseGateRetry',
@@ -1262,6 +1295,7 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
     reminder: reminder ?? null,
     escalation: escalation ?? null,
     webhooks,
+    signing,
     retry,
     tokens,
   };
@@ -1277,6 +1311,9 @@ function cloneReleaseGateRecordView(
     ...(record.callbackReceipts === undefined
       ? {}
       : { callbackReceipts: record.callbackReceipts.map((entry) => ({ ...entry })) }),
+    ...(record.webhookDeadLetters === undefined
+      ? {}
+      : { webhookDeadLetters: record.webhookDeadLetters.map((entry) => ({ ...entry })) }),
   };
 }
 
@@ -1298,6 +1335,17 @@ function mergeWebhookDeliveries(
   existing: readonly ExtensionReleaseGateWebhookDelivery[] | undefined,
   entry: ExtensionReleaseGateWebhookDelivery,
 ): ExtensionReleaseGateWebhookDelivery[] {
+  const merged = (existing ?? []).filter((item) => item.recipient !== entry.recipient);
+  merged.push(entry);
+  merged.sort((left, right) => left.recipient - right.recipient);
+  return merged;
+}
+
+/** Replace or append one dead-lettered recipient, ordered by recipient. */
+function mergeWebhookDeadLetters(
+  existing: readonly ExtensionReleaseGateWebhookDeadLetter[] | undefined,
+  entry: ExtensionReleaseGateWebhookDeadLetter,
+): ExtensionReleaseGateWebhookDeadLetter[] {
   const merged = (existing ?? []).filter((item) => item.recipient !== entry.recipient);
   merged.push(entry);
   merged.sort((left, right) => left.recipient - right.recipient);
@@ -1355,6 +1403,7 @@ export class ExtensionUpgradeSurface {
   readonly #releaseGateReminder: ReleaseGateReminderCallback | null;
   readonly #releaseGateEscalation: ReleaseGateEscalationCallback | null;
   readonly #releaseGateWebhooks: readonly ReleaseGateWebhookCallback[];
+  readonly #releaseGateWebhookSigning: ResolvedExtensionReleaseGateWebhookSigning | null;
   readonly #releaseGateCallbackTokens: readonly string[];
   #reminderRun: Promise<number> | null = null;
   #escalationRun: Promise<number> | null = null;
@@ -1382,6 +1431,7 @@ export class ExtensionUpgradeSurface {
     this.#releaseGateReminder = release.reminder;
     this.#releaseGateEscalation = release.escalation;
     this.#releaseGateWebhooks = release.webhooks;
+    this.#releaseGateWebhookSigning = release.signing;
     this.#releaseGateCallbackTokens = release.tokens;
     this.#now = options.now ?? Date.now;
     this.#audit =
@@ -2107,6 +2157,10 @@ export class ExtensionUpgradeSurface {
                 maxAttempts: this.#releaseGate.retry.maxAttempts,
                 backoffMs: this.#releaseGate.retry.backoffMs,
               },
+              webhookSigning: {
+                activeKeyId: this.#releaseGateWebhookSigning?.activeKeyId ?? null,
+                keyIds: (this.#releaseGateWebhookSigning?.keys ?? []).map((key) => key.id),
+              },
               freezeWindows: this.#releaseGate.policy.freezeWindows.map(
                 cloneExtensionReleaseGateFreezeWindow,
               ),
@@ -2700,10 +2754,20 @@ export class ExtensionUpgradeSurface {
         quorum: record.quorum,
         signoffs: record.signoffs.length,
       };
+      const signing = this.#releaseGateWebhookSigning;
+      const signature =
+        signing === null
+          ? undefined
+          : {
+              algorithm: 'hmac-sha256' as const,
+              keyId: signing.activeKeyId,
+              timestamp: now,
+              signature: signExtensionReleaseGateWebhook(signing.keys[0]!.secret, now, payload),
+            };
       for (let recipient = 0; recipient < webhooks.length; recipient += 1) {
         const previous = record.webhookDeliveries?.find((entry) => entry.recipient === recipient);
         if (previous?.deliveredAt !== undefined) continue;
-        if (previous !== undefined) {
+        if (previous !== undefined && previous.attempts > 0) {
           if (
             previous.nextAttemptAt === undefined ||
             previous.attempts >= gate.retry.maxAttempts
@@ -2713,10 +2777,15 @@ export class ExtensionUpgradeSurface {
           if (now < previous.nextAttemptAt) continue;
         }
         const webhook = webhooks[recipient]!;
+        const context: ExtensionReleaseGateWebhookDeliveryContext = {
+          recipient,
+          attempt: (previous?.attempts ?? 0) + 1,
+          ...(signature === undefined ? {} : { signature }),
+        };
         let pending: void | Promise<void>;
         this.#notifyingWebhook = true;
         try {
-          pending = webhook(payload);
+          pending = webhook(payload, context);
         } catch {
           this.#recordWebhookFailure(gate, record.id, recipient, now);
           continue;
@@ -2787,21 +2856,80 @@ export class ExtensionUpgradeSurface {
       const existing = current.webhookDeliveries?.find((entry) => entry.recipient === recipient);
       if (existing?.deliveredAt !== undefined) return { records: null, result: undefined };
       const attempts = (existing?.attempts ?? 0) + 1;
+      const exhausted = attempts >= gate.retry.maxAttempts;
       const deliveries = mergeWebhookDeliveries(current.webhookDeliveries, {
         recipient,
         attempts,
-        ...(attempts < gate.retry.maxAttempts
-          ? { nextAttemptAt: releaseGateRetryAt(gate.retry, now, attempts) }
-          : {}),
+        ...(exhausted ? {} : { nextAttemptAt: releaseGateRetryAt(gate.retry, now, attempts) }),
       });
       return {
         records: replaceExtensionReleaseGateRecord(records, {
           ...current,
           webhookDeliveries: deliveries,
+          ...(exhausted
+            ? {
+                webhookDeadLetters: mergeWebhookDeadLetters(current.webhookDeadLetters, {
+                  recipient,
+                  attempts,
+                  failedAt: now,
+                }),
+              }
+            : {}),
         }),
         result: undefined,
       };
     });
+  }
+
+  /**
+   * Replay one dead-lettered webhook recipient: clear its dead letter, reset
+   * that recipient's delivery progress and immediately dispatch due webhooks.
+   */
+  async replayReleaseGateDeadLetter(
+    approvalId: string,
+    body: unknown,
+  ): Promise<ExtensionReleaseGateDeadLetterReplayResult> {
+    const gate = this.#requireReleaseGate();
+    const { recipient } = parseExtensionReleaseGateDeadLetterReplayBody(body);
+    this.#syncReleaseGate(gate);
+    const replayed = this.#gateTransaction<boolean>(gate, (records) => {
+      const current = findExtensionReleaseGateRecord(records, approvalId);
+      if (current === undefined || current.state !== 'pending') {
+        return { records: null, result: false };
+      }
+      const dead = current.webhookDeadLetters;
+      if (dead === undefined || !dead.some((entry) => entry.recipient === recipient)) {
+        return { records: null, result: false };
+      }
+      const deliveries = current.webhookDeliveries!.map((entry) =>
+        entry.recipient === recipient ? { recipient, attempts: 0 } : entry,
+      );
+      const deadLetters = dead.filter((entry) => entry.recipient !== recipient);
+      return {
+        records: replaceExtensionReleaseGateRecord(records, {
+          ...current,
+          webhookDeliveries: deliveries,
+          webhookDeadLetters: deadLetters,
+        }),
+        result: true,
+      };
+    });
+    if (!replayed) {
+      throw new NovaError(
+        'E_NOT_FOUND',
+        `extension release approval ${approvalId} has no dead letter for recipient ${recipient}`,
+        { approvalId, recipient },
+      );
+    }
+    const delivered = await this.dispatchReleaseGateWebhooks();
+    this.#syncReleaseGate(gate);
+    const record = findExtensionReleaseGateRecord(gate.records, approvalId);
+    if (record === undefined) {
+      throw new NovaError('E_NOT_FOUND', `extension release approval ${approvalId} is not known`, {
+        approvalId,
+      });
+    }
+    return { approval: cloneReleaseGateRecordView(record), delivered };
   }
 
   /**

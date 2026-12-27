@@ -6622,6 +6622,50 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6df corrections (webhook signing keys, dead-letter queue and replay)
+
+- **Signing keys and signatures.** `release-gate.ts` (re-exported from `index.ts`) adds
+  `MAX_EXTENSION_RELEASE_GATE_SIGNING_KEYS` (8), `MAX_EXTENSION_RELEASE_GATE_SIGNING_KEY_ID_LENGTH` (64),
+  `MAX_EXTENSION_RELEASE_GATE_SIGNING_SECRET_LENGTH` (256), `DEFAULT_EXTENSION_RELEASE_GATE_SIGNING_KEY_ID`
+  (`default`), `MAX_EXTENSION_RELEASE_GATE_DEAD_LETTERS` (8), `parseExtensionReleaseGateWebhookSigning(value, path)`
+  (bare secret, `{ id?, secret }`, or a 1..8 rotation list; ids match `[A-Za-z0-9][A-Za-z0-9._:-]{0,63}`, secrets are
+  non-empty at most 256 characters, ids are distinct, the first key is active, and the result is frozen),
+  `signExtensionReleaseGateWebhook(secret, timestamp, payload)` (hex HMAC-SHA256 of
+  `${timestamp}.${JSON.stringify(payload)}`) and `verifyExtensionReleaseGateWebhookSignature(...)` (constant-time
+  comparison over SHA-256 digests of the hex strings). `ExtensionUpgradeSurfaceOptions.releaseGateWebhookSigning` and
+  `ExtensionReleaseOptions.webhookSigning` (parsed to a normalized key list) configure the surface; webhook callbacks
+  receive `(webhook, delivery)` where `delivery` is `ExtensionReleaseGateWebhookDeliveryContext`
+  `{ recipient, attempt, signature? }` with `{ algorithm: 'hmac-sha256', keyId, timestamp, signature }` recomputed
+  for the active key at each attempt instant when signing is configured and absent otherwise.
+  `releases().gate.webhookSigning` exposes `{ activeKeyId, keyIds }` without secret material; observations project
+  it and approval `webhookDeadLetters`, and Workbench renders `signing <activeKeyId> (N keys)` and
+  `[dead letters ...]`.
+- **Dead letters and replay.** `ExtensionReleaseGateRecord` gains validated `webhookDeadLetters`
+  (`{ recipient, attempts, failedAt }`, ordered, at most 8, each required to match an exhausted undelivered
+  `webhookDeliveries` entry with the same attempts and no `nextAttemptAt`/`deliveredAt`), cloned and persisted.
+  When a webhook failure pushes attempts to `retry.maxAttempts`, the recipient is parked in `webhookDeadLetters`;
+  dispatch treats an `attempts: 0` delivery entry (the replay reset state) as due and keeps skipping exhausted
+  entries. `ExtensionUpgradeSurface.replayReleaseGateDeadLetter(approvalId, body)` validates `{ recipient }` (integer
+  in 0..7) through `parseExtensionReleaseGateDeadLetterReplayBody`, resets that recipient to `attempts: 0`, removes
+  its dead letter and immediately dispatches, returning `{ approval, delivered }`; malformed bodies raise
+  `E_VALIDATION_FAILED` and unknown, non-pending, non-dead-lettered or concurrently pruned approvals raise
+  `E_NOT_FOUND`. `server.ts` adds `POST /control/extensions/releases/approvals/{approvalId}/dead-letters/replay`,
+  rejecting query keys and returning `approval`, `delivered` and refreshed `releases`.
+- **Tests and evidence.** `release-gate.test.ts` grows from 27 to 29 tests (signing option closed shape and
+  sign/verify matrix; dead-letter parse/clone matrix and replay-body validation); `extension-releases.test.ts`
+  grows from 72 to 78 tests (active-key signatures across retry attempts, bare-secret default and unsigned delivery
+  context, two-recipient dead-letter parking and replay progress, replay validation and non-pending records,
+  prune-during-dispatch handling and the HTTP replay route with signed server delivery); `extension-observation.test.ts`
+  grows from 10 to 11 tests (signing and dead-letter projection). Full `npm run verify` exits 0 with 1566 tests
+  (1565 pass, one `psql` skip, 0 fail), 167/167 files at or above 95% on every dimension (135 at 100%;
+  `release-gate.ts`, `extension-upgrades.ts`, `extension-observation.ts`, `observability.ts` and `index.ts` are
+  100/100/100/100, `server.ts` 99.61/99.61/100/98.63), `lint: 393 modules clean`,
+  `layout-gate: 11 documented packages checked, 0 known deviations`; `npm run verify:sparql` exits 0 with unchanged
+  readings. Honest remaining: signing keys rotate but have no expiry or audit trail, dead letters cover outbound
+  webhooks only (not reminder or escalation callbacks), replay is operator-triggered with no scheduled redrive, and
+  selective routing and broadcast templates, cross-host consensus, the D-O3 experiment coverage gates,
+  Workbench/AI endpoint ablations and the npm release remain open.
+
 ## D-N6de corrections (managed release freeze windows, broadcasts and delivery retries)
 
 - **Module and limits.** New `packages/node/src/http/release-freeze-windows.ts` (re-exported from `index.ts`)

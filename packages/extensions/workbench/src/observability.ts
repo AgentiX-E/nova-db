@@ -568,6 +568,24 @@ export interface WorkbenchExtensionReleaseCallbackReceiptObservation {
   readonly reason: string | null;
 }
 
+/** One webhook recipient parked in the dead-letter queue after exhausting retries. */
+export interface WorkbenchExtensionReleaseWebhookDeadLetterObservation {
+  /** Zero-based recipient index that exhausted its attempts. */
+  readonly recipient: number;
+  /** Attempts spent before the recipient was dead-lettered. */
+  readonly attempts: number;
+  /** Epoch ms when the final attempt failed. */
+  readonly failedAt: number;
+}
+
+/** Public webhook signing configuration without secrets. */
+export interface WorkbenchExtensionReleaseGateWebhookSigningObservation {
+  /** Key id of the active signer, or `null` when signing is off. */
+  readonly activeKeyId: string | null;
+  /** Ordered key ids, active first. */
+  readonly keyIds: readonly string[];
+}
+
 /** One manifest-driven upgrade target held for operator approval. */
 export interface WorkbenchExtensionReleaseApprovalObservation {
   readonly id: string;
@@ -591,6 +609,8 @@ export interface WorkbenchExtensionReleaseApprovalObservation {
   readonly escalatedAt: number | null;
   /** Epoch ms when the outbound approval webhook was delivered, or `null` when not yet. */
   readonly webhookAt: number | null;
+  /** Webhook recipients parked for manual replay, ordered by recipient. */
+  readonly webhookDeadLetters: readonly WorkbenchExtensionReleaseWebhookDeadLetterObservation[];
   /** Receipts of external approval callbacks accepted for this record, oldest first. */
   readonly callbackReceipts: readonly WorkbenchExtensionReleaseCallbackReceiptObservation[];
   /** Sign-offs recorded so far, oldest first. */
@@ -690,6 +710,8 @@ export interface WorkbenchExtensionReleaseGateObservation {
   readonly escalations: readonly WorkbenchExtensionReleaseGateEscalationObservation[];
   /** Retry budget applied to reminder, escalation and webhook deliveries. */
   readonly retry: WorkbenchExtensionReleaseGateRetryObservation;
+  /** Configured outbound webhook signing keys, without secrets. */
+  readonly webhookSigning: WorkbenchExtensionReleaseGateWebhookSigningObservation;
   /** Weekly UTC or dated windows that hold back manifest-driven application. */
   readonly freezeWindows: readonly WorkbenchExtensionReleaseGateFreezeWindowObservation[];
   /** Operator-managed freeze windows stored in the shared control-plane ledger. */

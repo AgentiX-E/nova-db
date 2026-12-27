@@ -250,6 +250,7 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
     remindBeforeMs: 3000,
     escalations: [{ beforeMs: 20000 }],
     retry: { maxAttempts: 3, backoffMs: 1000 },
+    webhookSigning: { activeKeyId: null, keyIds: [] },
     managedFreezeWindows: [],
     freezeWindows: [
       { days: [0, 6], startMinute: 0, endMinute: 1440, slots: ['ai'] },
@@ -326,6 +327,7 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
         escalatedLevel: 1,
         escalatedAt: 29000,
         webhookAt: 27000,
+        webhookDeadLetters: [],
         signoffs: [{ decidedAt: 700 }],
       },
       {
@@ -357,6 +359,7 @@ function fakeReleaseGateObservation(): NonNullable<
     remindBeforeMs: 3000,
     escalations: [{ beforeMs: 20000 }],
     retry: { maxAttempts: 3, backoffMs: 1000 },
+    webhookSigning: { activeKeyId: null, keyIds: [] },
     freezeWindows: [
       {
         days: [0, 6],
@@ -449,6 +452,7 @@ function fakeReleaseGateObservation(): NonNullable<
         escalatedLevel: null,
         escalatedAt: null,
         webhookAt: null,
+        webhookDeadLetters: [],
         callbackReceipts: [
           {
             callbackId: 'cb-1',
@@ -490,6 +494,7 @@ function fakeReleaseGateObservation(): NonNullable<
         escalatedLevel: 1,
         escalatedAt: 29000,
         webhookAt: 27000,
+        webhookDeadLetters: [],
         callbackReceipts: [],
         signoffs: [{ decidedBy: null, decidedAt: 700, reason: null }],
         decidedAt: null,
@@ -513,6 +518,7 @@ function fakeReleaseGateObservation(): NonNullable<
         escalatedLevel: null,
         escalatedAt: null,
         webhookAt: null,
+        webhookDeadLetters: [],
         callbackReceipts: [],
         signoffs: [],
         decidedAt: null,
@@ -1325,4 +1331,45 @@ test('observeExtensionLifecycle projects retry budgets and managed freeze window
       },
     },
   ]);
+});
+
+
+test('observeExtensionLifecycle projects webhook signing keys and dead-lettered recipients', () => {
+  const base = fakeReleaseGate();
+  const deadLetters = [{ recipient: 0, attempts: 2, failedAt: 28_000 }];
+  const gate: NonNullable<ExtensionReleaseStatus['gate']> = {
+    ...base,
+    webhookSigning: { activeKeyId: 'k2', keyIds: ['k2', 'k1'] },
+    approvals: base.approvals.map((approval, index) =>
+      index === 1 ? { ...approval, webhookDeadLetters: deadLetters } : approval,
+    ),
+  };
+  const observation = observeExtensionLifecycle({
+    lifecycle: null,
+    upgrades: fakeUpgrades(
+      'active',
+      [],
+      '/etc/nova/releases.json',
+      [],
+      fakeReleaseDiff('/etc/nova/releases.json'),
+      fakeReleaseHistory(),
+      gate,
+    ),
+  });
+  assert.ok(observation !== null);
+  assert.deepEqual(observation.releases?.gate?.webhookSigning, {
+    activeKeyId: 'k2',
+    keyIds: ['k2', 'k1'],
+  });
+  assert.notEqual(
+    observation.releases?.gate?.webhookSigning?.keyIds,
+    gate.webhookSigning.keyIds,
+  );
+  assert.deepEqual(observation.releases?.gate?.approvals[1]?.webhookDeadLetters, deadLetters);
+  assert.notEqual(observation.releases?.gate?.approvals[1]?.webhookDeadLetters, deadLetters);
+  assert.notEqual(
+    observation.releases?.gate?.approvals[1]?.webhookDeadLetters?.[0],
+    deadLetters[0],
+  );
+  assert.deepEqual(observation.releases?.gate?.approvals[0]?.webhookDeadLetters, []);
 });

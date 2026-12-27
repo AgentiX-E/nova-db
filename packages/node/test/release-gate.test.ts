@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { createHmac } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -15,11 +16,15 @@ import {
   extensionReleaseGateRecordFrozenUntil,
   findExtensionReleaseGateRecord,
   parseExtensionReleaseGateCallbackBody,
+  parseExtensionReleaseGateDeadLetterReplayBody,
   parseExtensionReleaseGateDecisionBody,
   parseExtensionReleaseGatePolicy,
   parseExtensionReleaseGateRetryPolicy,
+  parseExtensionReleaseGateWebhookSigning,
   releaseGateConditionFacts,
   replaceExtensionReleaseGateRecord,
+  signExtensionReleaseGateWebhook,
+  verifyExtensionReleaseGateWebhookSignature,
   type ExtensionReleaseGateChange,
   type ExtensionReleaseGateDecision,
   type ExtensionReleaseGateRecord,
@@ -2555,6 +2560,234 @@ test('release gate record parsing keeps retry and per-recipient webhook delivery
       'utf8',
     );
     assert.deepEqual(store.read(manifest), [openDeadline]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('release gate webhook signing validates keys, signs payloads and verifies signatures', () => {
+  assert.equal(parseExtensionReleaseGateWebhookSigning(undefined, 'signing'), null);
+  assert.equal(parseExtensionReleaseGateWebhookSigning(null, 'signing'), null);
+  const single = parseExtensionReleaseGateWebhookSigning('bare-secret', 'signing');
+  assert.deepEqual(single, {
+    activeKeyId: 'default',
+    keys: [{ id: 'default', secret: 'bare-secret' }],
+  });
+  assert.equal(Object.isFrozen(single), true);
+  assert.equal(Object.isFrozen(single?.keys), true);
+  assert.deepEqual(parseExtensionReleaseGateWebhookSigning({ secret: 'one' }, 'signing'), {
+    activeKeyId: 'default',
+    keys: [{ id: 'default', secret: 'one' }],
+  });
+  assert.deepEqual(
+    parseExtensionReleaseGateWebhookSigning({ id: 'v2', secret: 'two' }, 'signing'),
+    { activeKeyId: 'v2', keys: [{ id: 'v2', secret: 'two' }] },
+  );
+  assert.deepEqual(
+    parseExtensionReleaseGateWebhookSigning(
+      [{ id: 'v2', secret: 'two' }, { secret: 'fallback' }],
+      'signing',
+    ),
+    {
+      activeKeyId: 'v2',
+      keys: [
+        { id: 'v2', secret: 'two' },
+        { id: 'default', secret: 'fallback' },
+      ],
+    },
+  );
+  const expectConfigError = (value: unknown, path: string): void => {
+    assert.throws(
+      () => parseExtensionReleaseGateWebhookSigning(value, 'custom.signing'),
+      (error: unknown) => error instanceof ConfigError && error.path === path,
+    );
+  };
+  expectConfigError('', 'custom.signing');
+  expectConfigError('x'.repeat(257), 'custom.signing');
+  expectConfigError(7, 'custom.signing');
+  expectConfigError([], 'custom.signing');
+  expectConfigError(Array.from({ length: 9 }, () => ({ secret: 's' })), 'custom.signing');
+  expectConfigError([null], 'custom.signing[0]');
+  expectConfigError([{ secret: 's', extra: 1 }], 'custom.signing[0].extra');
+  expectConfigError([{ id: 'k1' }], 'custom.signing[0].secret');
+  expectConfigError([{ secret: '' }], 'custom.signing[0].secret');
+  expectConfigError([{ id: 'bad id', secret: 's' }], 'custom.signing[0].id');
+  expectConfigError([{ id: 5, secret: 's' }], 'custom.signing[0].id');
+  expectConfigError(
+    [{ id: 'dup', secret: 'a' }, { id: 'dup', secret: 'b' }],
+    'custom.signing[1].id',
+  );
+  expectConfigError([{ secret: 'a' }, { secret: 'b' }], 'custom.signing[1].id');
+
+  const payload = { approvalId: 'rel-1', slotId: 'ai', toVersion: '2.0.0' };
+  const signature = signExtensionReleaseGateWebhook('secret-a', 1_700, payload);
+  assert.match(signature, /^[0-9a-f]{64}$/);
+  assert.equal(
+    signature,
+    createHmac('sha256', 'secret-a').update(`1700.${JSON.stringify(payload)}`).digest('hex'),
+  );
+  assert.equal(verifyExtensionReleaseGateWebhookSignature('secret-a', 1_700, payload, signature), true);
+  assert.equal(verifyExtensionReleaseGateWebhookSignature('secret-b', 1_700, payload, signature), false);
+  assert.equal(verifyExtensionReleaseGateWebhookSignature('secret-a', 1_701, payload, signature), false);
+  assert.equal(
+    verifyExtensionReleaseGateWebhookSignature('secret-a', 1_700, payload, 'not-a-signature'),
+    false,
+  );
+  assert.equal(
+    verifyExtensionReleaseGateWebhookSignature(
+      'secret-a',
+      1_700,
+      { ...payload, toVersion: '2.0.1' },
+      signature,
+    ),
+    false,
+  );
+});
+
+test('release gate dead letters validate, clone and parse replay bodies', () => {
+  assert.deepEqual(parseExtensionReleaseGateDeadLetterReplayBody({ recipient: 0 }), {
+    recipient: 0,
+  });
+  assert.deepEqual(parseExtensionReleaseGateDeadLetterReplayBody({ recipient: 7 }), {
+    recipient: 7,
+  });
+  for (const good of [{ recipient: 0 }]) {
+    assert.deepEqual(parseExtensionReleaseGateDeadLetterReplayBody(good), good);
+  }
+  for (const bad of [undefined, null, [], 'replay', 3, {}, { recipient: -1 }, { recipient: 8 }, { recipient: 1.5 }, { recipient: '0' }, { recipient: 0, extra: 1 }]) {
+    assert.throws(
+      () => parseExtensionReleaseGateDeadLetterReplayBody(bad),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+    );
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-gate-dead-letters-'));
+  const file = join(dir, 'gate.json');
+  const store = new ExtensionReleaseGateStore({ file, lockTimeoutMs: 50 });
+  const manifest = '/srv/releases.json';
+  try {
+    const valid = record({
+      id: 'dead-letter-valid',
+      expiresAt: 1_000,
+      webhookDeliveries: [
+        { recipient: 0, attempts: 2 },
+        { recipient: 1, attempts: 1 },
+      ],
+      webhookDeadLetters: [{ recipient: 0, attempts: 2, failedAt: 300 }],
+    });
+    const validEmpty = record({
+      id: 'dead-letter-empty',
+      webhookDeliveries: [{ recipient: 0, attempts: 1, deliveredAt: 200 }],
+      webhookDeadLetters: [],
+    });
+    const invalid: unknown[] = [
+      record({ id: 'dl-string', webhookDeadLetters: 'bad' as never }),
+      record({
+        id: 'dl-too-many',
+        webhookDeliveries: Array.from({ length: 8 }, (_, recipient) => ({
+          recipient,
+          attempts: 1,
+        })),
+        webhookDeadLetters: Array.from({ length: 9 }, () => ({
+          recipient: 0,
+          attempts: 1,
+          failedAt: 200,
+        })),
+      }),
+      record({
+        id: 'dl-null-entry',
+        webhookDeliveries: [{ recipient: 0, attempts: 1 }],
+        webhookDeadLetters: [null as never],
+      }),
+      record({
+        id: 'dl-extra-entry',
+        webhookDeliveries: [{ recipient: 0, attempts: 1 }],
+        webhookDeadLetters: [{ recipient: 0, attempts: 1, failedAt: 200, extra: true } as never],
+      }),
+      record({
+        id: 'dl-duplicate',
+        webhookDeliveries: [
+          { recipient: 0, attempts: 1 },
+          { recipient: 1, attempts: 1 },
+        ],
+        webhookDeadLetters: [
+          { recipient: 0, attempts: 1, failedAt: 200 },
+          { recipient: 0, attempts: 1, failedAt: 200 },
+        ],
+      }),
+      record({
+        id: 'dl-no-deliveries',
+        webhookDeadLetters: [{ recipient: 0, attempts: 1, failedAt: 200 }],
+      }),
+      record({
+        id: 'dl-attempt-mismatch',
+        webhookDeliveries: [{ recipient: 0, attempts: 1 }],
+        webhookDeadLetters: [{ recipient: 0, attempts: 2, failedAt: 200 }],
+      }),
+      record({
+        id: 'dl-delivered',
+        webhookDeliveries: [{ recipient: 0, attempts: 1, deliveredAt: 200 }],
+        webhookDeadLetters: [{ recipient: 0, attempts: 1, failedAt: 200 }],
+      }),
+      record({
+        id: 'dl-scheduled',
+        webhookDeliveries: [{ recipient: 0, attempts: 1, nextAttemptAt: 200 }],
+        webhookDeadLetters: [{ recipient: 0, attempts: 1, failedAt: 200 }],
+      }),
+    ];
+    for (const recipient of [-1, 8, 1.5, '0']) {
+      invalid.push(
+        record({
+          id: `dl-recipient-${String(recipient)}`,
+          webhookDeliveries: [{ recipient: 0, attempts: 1 }],
+          webhookDeadLetters: [
+            {
+              recipient: recipient as number,
+              attempts: 1,
+              failedAt: 200,
+            },
+          ],
+        }),
+      );
+    }
+    for (const attempts of [0, 11, 1.5, '1']) {
+      invalid.push(
+        record({
+          id: `dl-attempts-${String(attempts)}`,
+          webhookDeliveries: [{ recipient: 0, attempts: 1 }],
+          webhookDeadLetters: [
+            { recipient: 0, attempts: attempts as number, failedAt: 200 },
+          ],
+        }),
+      );
+    }
+    for (const failedAt of [-1, 99, 1_001, 1.5, 'x']) {
+      invalid.push(
+        record({
+          id: `dl-failed-${String(failedAt)}`,
+          expiresAt: 1_000,
+          webhookDeliveries: [{ recipient: 0, attempts: 1 }],
+          webhookDeadLetters: [
+            { recipient: 0, attempts: 1, failedAt: failedAt as number },
+          ],
+        }),
+      );
+    }
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: EXTENSION_RELEASE_GATE_SCHEMA,
+        manifest,
+        records: [...invalid, valid, validEmpty],
+      }),
+      'utf8',
+    );
+    const kept = store.read(manifest);
+    assert.deepEqual(kept, [valid, validEmpty]);
+    assert.notEqual(kept[0]?.webhookDeadLetters, valid.webhookDeadLetters);
+    assert.notEqual(kept[0]?.webhookDeadLetters?.[0], valid.webhookDeadLetters?.[0]);
+    assert.deepEqual(kept[1]?.webhookDeadLetters, []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
