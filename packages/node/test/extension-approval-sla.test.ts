@@ -111,6 +111,10 @@ test('approval near-due configuration and ledger SLA metrics stay exact', () => 
     nextDeadlineAt: 31_000,
     oldestPendingAt: 1_000,
     nearDueMs: 21_000,
+  nearDueAcknowledged: 0,
+  nearDueSnoozed: 0,
+  expiredAcknowledged: 0,
+  expiredSnoozed: 0,
   });
   assert.equal(ledger.metrics(20_999).nearDue, 0);
   assert.equal(ledger.metrics(51_000).nearDue, 2);
@@ -176,6 +180,10 @@ test('lifecycle approval views and metrics track deadline windows through escala
       nextDeadlineAt: initialDeadline,
       oldestPendingAt: pending.approval.requestedAt,
       nearDueMs: 600_000,
+    nearDueAcknowledged: 0,
+    nearDueSnoozed: 0,
+    expiredAcknowledged: 0,
+    expiredSnoozed: 0,
     });
 
     const escalated = await surface.escalateApproval(approvalId);
@@ -207,6 +215,10 @@ test('lifecycle approval views and metrics track deadline windows through escala
       nextDeadlineAt: null,
       oldestPendingAt: null,
       nearDueMs: 600_000,
+    nearDueAcknowledged: 0,
+    nearDueSnoozed: 0,
+    expiredAcknowledged: 0,
+    expiredSnoozed: 0,
     });
   } finally {
     surface.close();
@@ -309,6 +321,10 @@ test('control API exposes deadlines and SLA metrics across list, detail, metrics
       nextDeadlineAt: deadlineAt,
       oldestPendingAt: requestedAt,
       nearDueMs: 600_000,
+    nearDueAcknowledged: 0,
+    nearDueSnoozed: 0,
+    expiredAcknowledged: 0,
+    expiredSnoozed: 0,
     });
     const rejectedQuery = await call(
       base,
@@ -340,6 +356,10 @@ test('control API exposes deadlines and SLA metrics across list, detail, metrics
       nextDeadlineAt: null,
       oldestPendingAt: null,
       nearDueMs: 600_000,
+    nearDueAcknowledged: 0,
+    nearDueSnoozed: 0,
+    expiredAcknowledged: 0,
+    expiredSnoozed: 0,
     });
   } finally {
     await server.close();

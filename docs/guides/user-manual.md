@@ -2708,6 +2708,20 @@ the next mutation; schema 1, 2 and 3 documents still load (records without remin
 project `reminders: 0` and `lastRemindedAt: null`). `ExtensionLifecycleSurface.remindApproval(approvalId)`
 performs the manual resend in-process and returns the updated record.
 
+Approval alarm snooze policies and acknowledgement metrics (D-N6cd) extend alarm
+settings with `defaultSnoozeMs` (five minutes unless configured, bounded in
+`[1, 604800000]`) and `snoozeTemplates`, which maps known extension slot ids to
+bounded default durations. A snooze control body may omit `snoozeMs`: the lifecycle
+surface then uses the record's slot template when configured, otherwise
+`defaultSnoozeMs`, otherwise the built-in five-minute default; an explicit `snoozeMs`
+still wins and remains validated in `[1, 604800000]`. Unknown approval ids answer
+`E_NOT_FOUND`; invalid durations and unknown fields answer `E_VALIDATION_FAILED`.
+`GET /control/extensions/lifecycle/approvals/metrics` and the Workbench summary now
+expose `nearDueAcknowledged`, `nearDueSnoozed`, `expiredAcknowledged` and
+`expiredSnoozed` (rendered as `acked N, snoozed N`), counting only acknowledgements
+for the current deadline window and snoozes that have not elapsed. The ledger schema
+stays 9 and schema 1 through 8 documents still load.
+
 Approval alarm acknowledgements and snooze windows (D-N6cc) let operators confirm
 a delivered alarm or silence an undelivered one. `ExtensionApprovalLedger.acknowledgeAlarm(approvalId, kind, deadlineAt, acknowledgedBy?)`
 records one acknowledgement of a delivered near-due (pending record) or expired

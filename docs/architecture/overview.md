@@ -1930,6 +1930,20 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Approval alarm snooze policies and acknowledgement metrics (D-N6cd) let a snooze
+request omit its duration and inherit a per-slot template or deployment default, and
+make acknowledgement and suppression activity observable. Alarm settings gain
+`defaultSnoozeMs` (five minutes by default, bounded from one millisecond to seven
+days) and `snoozeTemplates`, a closed map from known extension slot ids to bounded
+durations. `ExtensionApprovalAlarmSnoozeBody.snoozeMs` becomes optional; an explicit
+duration is still validated and wins, while an omitted one resolves from the record's
+slot template, then `defaultSnoozeMs`, then the built-in default, and an unknown
+approval id answers `E_NOT_FOUND`. `ExtensionApprovalMetrics` now also reports
+`nearDueAcknowledged`, `nearDueSnoozed`, `expiredAcknowledged` and `expiredSnoozed`,
+counting only acknowledgements of the current deadline window and snoozes whose
+`snoozedUntil` has not elapsed; observations project the four counters and the
+Workbench summary adds `acked` and `snoozed` counts. The ledger schema remains 9.
+
 Approval alarm acknowledgements and snooze windows (D-N6cc) let operators confirm a
 delivered SLA alarm or suppress an undelivered one without weakening the persisted
 retry budget. Each approval record gains optional `nearDueAlarmAck`/`expiredAlarmAck`

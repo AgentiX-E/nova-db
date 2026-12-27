@@ -489,6 +489,10 @@ test('workbench extension panel renders observed slots and pending approvals acc
       (await page.locator('#extensions-approvals li .approval-label').textContent()) ?? '',
       / \[alarmed\] \[alarm ack\] \(/,
     );
+    assert.match(
+      (await page.locator('#extensions-summary').textContent()) ?? '',
+      /\(expired 0, near due 1, acked 1, snoozed 0\)/,
+    );
 
     assert.equal(
       await page.locator('#extensions-status').textContent(),

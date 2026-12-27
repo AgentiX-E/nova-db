@@ -6626,6 +6626,44 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6cd corrections (approval alarm snooze policies and acknowledgement metrics)
+
+- **Implementation.** `packages/node/src/http/extension-approvals.ts` adds
+  `DEFAULT_EXTENSION_APPROVAL_ALARM_SNOOZE_MS` (300000) and materializes
+  `ExtensionApprovalAlarmSettings.defaultSnoozeMs` (default 300000, bounded
+  `[1, 604800000]`) and `snoozeTemplates` (known extension slot ids mapped to bounded
+  durations, at most seven entries) on `ResolvedExtensionApprovalAlarm`.
+  `ExtensionApprovalAlarmSnoozeBody.snoozeMs` becomes optional; the parser validates
+  explicit durations in `[1, 604800000]` and closed keys, and
+  `resolveExtensionApprovalAlarmSnoozeMs(alarms, slotId)` selects the slot template,
+  then the deployment default, then the built-in default. `ExtensionLifecycleSurface.snoozeApprovalAlarm`
+  accepts an omitted duration, resolves it from the record slot (unknown id
+  `E_NOT_FOUND`) and keeps an explicit duration authoritative; the HTTP snooze route
+  forwards omission. `ExtensionApprovalMetrics` adds `nearDueAcknowledged`,
+  `nearDueSnoozed`, `expiredAcknowledged` and `expiredSnoozed` counting only
+  current-window acknowledgements and unelapsed snoozes. The ledger schema stays 9.
+- **Surface, observation and Workbench.** `extension-observation.ts` and Workbench
+  `WorkbenchExtensionApprovalMetricsObservation` project the four counters;
+  `summarizeExtensionObservation` adds `acknowledgedApprovals` and `snoozedApprovals`;
+  `ui/app.mjs` extends the pending summary to `(expired N, near due N, acked A, snoozed S)`.
+  `index.ts` and `extension-lifecycle.ts` export the new constant and resolver.
+- **Tests and evidence.** `packages/node/test/extension-approval-alarm-snooze-policy.test.ts`
+  adds 5 tests: closed settings parsing with bounds and slot validation; snooze body
+  omission and explicit-duration validation; real HTTP snooze resolution across slot
+  template, global default, explicit override, invalid duration and unknown id; ledger
+  metrics with active and elapsed snoozes, current and stale windows; real lifecycle
+  surface, observation counters and delivery suppression. Updated settings assertions
+  in `extension-approval-alarms.test.ts` and `extension-approval-alarm-retries.test.ts`,
+  metrics expectations in `extension-approval-sla.test.ts`, observation fixtures in
+  `extension-observation.test.ts` and Workbench `extension-observability.test.ts`,
+  summary expectations in the Workbench unit test and the browser summary assertion.
+  `npm run verify` exits 0 with 1393 tests (1392 pass, one `psql` skip, zero fail), 159/159 files at or above 95% in every dimension (129 at 100%; `extension-approvals.ts` 100/100/100/99.52, `extension-lifecycle.ts` 99.62/99.62/100/98.91, `extension-observation.ts`, workbench `observability.ts` and `gateway.ts` all 100/100/100/100, `server.ts` 99.58/99.58/100/98.56), lint clean across 377 modules and layout gate 11 packages with zero deviations; `npm run verify:sparql` exits 0 with
+  positiveSyntax 68/68, negativeSyntax 41/41, queryEvaluation 327/332 (4 RIF unsupported), updateSyntaxPositive 42/42, updateSyntaxNegative 21/21, updateEvaluation 94/94 and entailment rdfs 36/36, d 1/1, owl-direct 18/18, owl-rdf-based 8/8.
+- **Honest remaining.** Quiet-hour windows, acknowledgement/snooze time series,
+  persistent outbound queue workers, push/SSE alarm channels, persistent histograms,
+  cross-node aggregation, external SLA policy sync, distributed ledger consensus and
+  the SuperAdmin control plane remain open.
+
 ## D-N6cc corrections (approval alarm acknowledgements and snooze windows)
 
 - **Implementation.** `packages/node/src/http/extension-approvals.ts` raises

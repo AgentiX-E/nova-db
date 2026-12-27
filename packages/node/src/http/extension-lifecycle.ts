@@ -58,6 +58,7 @@ import {
   parseExtensionApprovalDecisionBody,
   parseExtensionApprovalSettings,
   parseExtensionGateDecision,
+  resolveExtensionApprovalAlarmSnoozeMs,
   resolveExtensionApprovalPolicy,
   type ExtensionApprovalAlarmKind,
   type ExtensionApprovalDecisionBody,
@@ -136,6 +137,7 @@ export type {
 export {
   EXTENSION_APPROVAL_FILE,
   EXTENSION_LIFECYCLE_ACTIONS,
+  resolveExtensionApprovalAlarmSnoozeMs,
   resolveExtensionApprovalPolicy,
 } from './extension-approvals.ts';
 import { EXTENSION_SLOT_IDS, EXTENSION_VERSION_PATTERN } from './extension-upgrades.ts';
@@ -1242,16 +1244,27 @@ export class ExtensionLifecycleSurface {
   /**
    * Snooze an undelivered approval SLA alarm window for a bounded duration and
    * answer the updated record; a later snooze for the same window replaces it.
+   * An omitted duration uses the slot template, then the deployment default.
    */
   snoozeApprovalAlarm(
     approvalId: string,
     kind: ExtensionApprovalAlarmKind,
     deadlineAt: number,
-    snoozeMs: number,
+    snoozeMs?: number,
     snoozedBy?: string,
   ): ExtensionApprovalView {
+    let duration = snoozeMs;
+    if (duration === undefined) {
+      const record = this.#approvalLedger.get(approvalId);
+      if (record === null) {
+        throw new NovaError('E_NOT_FOUND', `extension approval ${approvalId} is not known`, {
+          approvalId,
+        });
+      }
+      duration = resolveExtensionApprovalAlarmSnoozeMs(this.#approvals?.alarms, record.slotId);
+    }
     return this.#approvalView(
-      this.#approvalLedger.snoozeAlarm(approvalId, kind, deadlineAt, snoozeMs, snoozedBy),
+      this.#approvalLedger.snoozeAlarm(approvalId, kind, deadlineAt, duration, snoozedBy),
     );
   }
 

@@ -258,6 +258,9 @@ export const MIN_EXTENSION_APPROVAL_ALARM_SNOOZE_MS = 1;
 /** Longest duration an approval alarm snooze may suppress delivery for. */
 export const MAX_EXTENSION_APPROVAL_ALARM_SNOOZE_MS = MAX_EXTENSION_APPROVAL_TTL_MS;
 
+/** Default snooze duration applied when a request omits `snoozeMs`. */
+export const DEFAULT_EXTENSION_APPROVAL_ALARM_SNOOZE_MS = 300_000;
+
 /** Default interval between background approval-expiry sweeps. */
 export const DEFAULT_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS = 60_000;
 
@@ -298,6 +301,8 @@ const APPROVAL_ALARM_KEYS = new Set([
   'expired',
   'maxAttempts',
   'backoffMs',
+  'defaultSnoozeMs',
+  'snoozeTemplates',
 ]);
 const APPROVAL_POLICY_KEYS = new Set([
   'requiredApprovals',
@@ -635,6 +640,10 @@ export interface ExtensionApprovalAlarmSettings {
   readonly maxAttempts?: number;
   /** Base delay before retrying a failed alarm, doubling per attempt; defaults to one second. */
   readonly backoffMs?: number;
+  /** Default snooze duration when a snooze request omits `snoozeMs`; defaults to five minutes. */
+  readonly defaultSnoozeMs?: number;
+  /** Per-slot snooze durations applied before `defaultSnoozeMs` when a request omits `snoozeMs`. */
+  readonly snoozeTemplates?: Readonly<Record<string, number>>;
 }
 
 /** Settings for gating lifecycle actions; `actions` defaults to every action. */
@@ -699,6 +708,8 @@ export interface ResolvedExtensionApprovalAlarm {
   readonly expired: boolean;
   readonly maxAttempts: number;
   readonly backoffMs: number;
+  readonly defaultSnoozeMs: number;
+  readonly snoozeTemplates: Readonly<Record<string, number>>;
 }
 
 /** Parsed reminder settings with defaults materialised. */
@@ -819,6 +830,14 @@ export interface ExtensionApprovalMetrics {
   readonly oldestPendingAt: number | null;
   /** Lead time used to classify `nearDue`. */
   readonly nearDueMs: number;
+  /** Pending records whose active near-due window has been acknowledged. */
+  readonly nearDueAcknowledged: number;
+  /** Pending records whose active near-due window has an unelapsed snooze. */
+  readonly nearDueSnoozed: number;
+  /** Expired records whose expiry window has been acknowledged. */
+  readonly expiredAcknowledged: number;
+  /** Expired records whose expiry window has an unelapsed snooze. */
+  readonly expiredSnoozed: number;
 }
 
 /** Options for one approval ledger. */
@@ -914,7 +933,8 @@ export interface ExtensionApprovalAlarmAckBody {
 export interface ExtensionApprovalAlarmSnoozeBody {
   readonly kind: ExtensionApprovalAlarmKind;
   readonly deadlineAt: number;
-  readonly snoozeMs: number;
+  /** Explicit snooze duration; omitted requests use the slot or deployment default. */
+  readonly snoozeMs?: number;
   readonly snoozedBy?: string;
 }
 
@@ -1713,7 +1733,62 @@ function parseApprovalAlarmSettings(raw: unknown): ResolvedExtensionApprovalAlar
           0,
           MAX_EXTENSION_APPROVAL_ALARM_BACKOFF_MS,
         );
-  return Object.freeze({ intervalMs, nearDue, expired, maxAttempts, backoffMs });
+  const rawDefaultSnoozeMs = raw['defaultSnoozeMs'];
+  const defaultSnoozeMs =
+    rawDefaultSnoozeMs === undefined
+      ? DEFAULT_EXTENSION_APPROVAL_ALARM_SNOOZE_MS
+      : parseBoundedInteger(
+          rawDefaultSnoozeMs,
+          'extensionLifecycle.approvals.alarms.defaultSnoozeMs',
+          MIN_EXTENSION_APPROVAL_ALARM_SNOOZE_MS,
+          MAX_EXTENSION_APPROVAL_ALARM_SNOOZE_MS,
+        );
+  const rawSnoozeTemplates = raw['snoozeTemplates'];
+  let snoozeTemplates: Readonly<Record<string, number>> = Object.freeze({});
+  if (rawSnoozeTemplates !== undefined) {
+    const path = 'extensionLifecycle.approvals.alarms.snoozeTemplates';
+    if (!isPlainObject(rawSnoozeTemplates)) {
+      throw new ConfigError(path, 'must be an object mapping slots to snooze durations');
+    }
+    const entries = Object.entries(rawSnoozeTemplates);
+    if (entries.length > EXTENSION_SLOT_IDS.length) {
+      throw new ConfigError(path, `must define at most ${EXTENSION_SLOT_IDS.length} slots`);
+    }
+    const resolved: Record<string, number> = {};
+    for (const [slotId, rawSnoozeMs] of entries) {
+      if (!EXTENSION_SLOT_IDS.includes(slotId)) {
+        throw new ConfigError(`${path}.${slotId}`, 'is not a known extension slot');
+      }
+      resolved[slotId] = parseBoundedInteger(
+        rawSnoozeMs,
+        `${path}.${slotId}`,
+        MIN_EXTENSION_APPROVAL_ALARM_SNOOZE_MS,
+        MAX_EXTENSION_APPROVAL_ALARM_SNOOZE_MS,
+      );
+    }
+    snoozeTemplates = Object.freeze(resolved);
+  }
+  return Object.freeze({
+    intervalMs,
+    nearDue,
+    expired,
+    maxAttempts,
+    backoffMs,
+    defaultSnoozeMs,
+    snoozeTemplates,
+  });
+}
+
+/**
+ * Resolve the snooze duration a request receives when it omits `snoozeMs`:
+ * the slot template first, then the deployment default, then the built-in default.
+ */
+export function resolveExtensionApprovalAlarmSnoozeMs(
+  alarms: ResolvedExtensionApprovalAlarm | undefined,
+  slotId: string,
+): number {
+  if (alarms === undefined) return DEFAULT_EXTENSION_APPROVAL_ALARM_SNOOZE_MS;
+  return alarms.snoozeTemplates[slotId] ?? alarms.defaultSnoozeMs;
 }
 
 /** Validate named slot templates and resolve their defaults and per-action overrides. */
@@ -2266,22 +2341,26 @@ export function parseExtensionApprovalAlarmSnoozeBody(
 ): ExtensionApprovalAlarmSnoozeBody {
   if (!isPlainObject(body)) invalid('body must be a JSON object');
   const target = parseAlarmTarget(body, ALARM_SNOOZE_BODY_KEYS);
-  const snoozeMs = body['snoozeMs'];
-  if (
-    typeof snoozeMs !== 'number' ||
-    !Number.isInteger(snoozeMs) ||
-    snoozeMs < MIN_EXTENSION_APPROVAL_ALARM_SNOOZE_MS ||
-    snoozeMs > MAX_EXTENSION_APPROVAL_ALARM_SNOOZE_MS
-  ) {
-    invalid(
-      `body.snoozeMs must be an integer in [${MIN_EXTENSION_APPROVAL_ALARM_SNOOZE_MS}, ${MAX_EXTENSION_APPROVAL_ALARM_SNOOZE_MS}]`,
-    );
+  const rawSnoozeMs = body['snoozeMs'];
+  let snoozeMs: number | undefined;
+  if (rawSnoozeMs !== undefined) {
+    if (
+      typeof rawSnoozeMs !== 'number' ||
+      !Number.isInteger(rawSnoozeMs) ||
+      rawSnoozeMs < MIN_EXTENSION_APPROVAL_ALARM_SNOOZE_MS ||
+      rawSnoozeMs > MAX_EXTENSION_APPROVAL_ALARM_SNOOZE_MS
+    ) {
+      invalid(
+        `body.snoozeMs must be an integer in [${MIN_EXTENSION_APPROVAL_ALARM_SNOOZE_MS}, ${MAX_EXTENSION_APPROVAL_ALARM_SNOOZE_MS}]`,
+      );
+    }
+    snoozeMs = rawSnoozeMs;
   }
   const snoozedBy = parseAlarmActorField(body, 'snoozedBy');
   return {
     kind: target.kind,
     deadlineAt: target.deadlineAt,
-    snoozeMs,
+    ...(snoozeMs === undefined ? {} : { snoozeMs }),
     ...(snoozedBy === undefined ? {} : { snoozedBy }),
   };
 }
@@ -4146,15 +4225,47 @@ export class ExtensionApprovalLedger {
     let nearDue = 0;
     let nextDeadlineAt: number | null = null;
     let oldestPendingAt: number | null = null;
+    let nearDueAcknowledged = 0;
+    let nearDueSnoozed = 0;
+    let expiredAcknowledged = 0;
+    let expiredSnoozed = 0;
     for (const record of records) {
       counts[record.state] += 1;
-      if (record.state !== 'pending') continue;
-      const deadline = this.deadlineAt(record);
-      if (nextDeadlineAt === null || deadline < nextDeadlineAt) nextDeadlineAt = deadline;
-      if (oldestPendingAt === null || record.requestedAt < oldestPendingAt) {
-        oldestPendingAt = record.requestedAt;
+      if (record.state === 'pending') {
+        const deadline = this.deadlineAt(record);
+        if (nextDeadlineAt === null || deadline < nextDeadlineAt) nextDeadlineAt = deadline;
+        if (oldestPendingAt === null || record.requestedAt < oldestPendingAt) {
+          oldestPendingAt = record.requestedAt;
+        }
+        if (deadline - now <= nearDueMs) nearDue += 1;
+        if (
+          record.nearDueAlarmAck !== undefined &&
+          record.nearDueAlarmAck.deadlineAt === deadline
+        ) {
+          nearDueAcknowledged += 1;
+        }
+        if (
+          record.nearDueAlarmSnooze !== undefined &&
+          record.nearDueAlarmSnooze.deadlineAt === deadline &&
+          record.nearDueAlarmSnooze.snoozedUntil > now
+        ) {
+          nearDueSnoozed += 1;
+        }
+      } else if (record.state === 'expired' && record.expiredAt !== undefined) {
+        if (
+          record.expiredAlarmAck !== undefined &&
+          record.expiredAlarmAck.deadlineAt === record.expiredAt
+        ) {
+          expiredAcknowledged += 1;
+        }
+        if (
+          record.expiredAlarmSnooze !== undefined &&
+          record.expiredAlarmSnooze.deadlineAt === record.expiredAt &&
+          record.expiredAlarmSnooze.snoozedUntil > now
+        ) {
+          expiredSnoozed += 1;
+        }
       }
-      if (deadline - now <= nearDueMs) nearDue += 1;
     }
     return Object.freeze({
       total: records.length,
@@ -4167,6 +4278,10 @@ export class ExtensionApprovalLedger {
       nextDeadlineAt,
       oldestPendingAt,
       nearDueMs,
+      nearDueAcknowledged,
+      nearDueSnoozed,
+      expiredAcknowledged,
+      expiredSnoozed,
     });
   }
 

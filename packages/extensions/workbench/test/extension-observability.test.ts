@@ -91,6 +91,10 @@ function sampleObservation(): WorkbenchExtensionObservation {
       nextDeadlineAt: 110,
       oldestPendingAt: 10,
       nearDueMs: 60_000,
+      nearDueAcknowledged: 2,
+      nearDueSnoozed: 1,
+      expiredAcknowledged: 1,
+      expiredSnoozed: 0,
     },
     slots: [
       {
@@ -479,6 +483,8 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
     nearDueApprovals: 0,
     nextApprovalDeadlineAt: null,
     oldestPendingApprovalAt: null,
+    acknowledgedApprovals: 0,
+    snoozedApprovals: 0,
     rollouts: 0,
     readyRollouts: 0,
     events: 0,
@@ -500,6 +506,8 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
     nearDueApprovals: 1,
     nextApprovalDeadlineAt: 110,
     oldestPendingApprovalAt: 10,
+    acknowledgedApprovals: 3,
+    snoozedApprovals: 1,
     rollouts: 2,
     readyRollouts: 1,
     events: 3,

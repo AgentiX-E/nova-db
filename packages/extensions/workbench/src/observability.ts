@@ -159,6 +159,14 @@ export interface WorkbenchExtensionApprovalMetricsObservation {
   readonly oldestPendingAt: number | null;
   /** Lead time used to classify `nearDue`. */
   readonly nearDueMs: number;
+  /** Pending approvals whose active near-due window has been acknowledged. */
+  readonly nearDueAcknowledged: number;
+  /** Pending approvals whose active near-due window has an unelapsed snooze. */
+  readonly nearDueSnoozed: number;
+  /** Expired approvals whose expiry window has been acknowledged. */
+  readonly expiredAcknowledged: number;
+  /** Expired approvals whose expiry window has an unelapsed snooze. */
+  readonly expiredSnoozed: number;
 }
 
 /** One version that previously held the two-version lease of a slot. */
@@ -649,6 +657,10 @@ export interface WorkbenchExtensionObservationSummary {
   readonly nextApprovalDeadlineAt: number | null;
   /** Earliest pending approval request time, or `null` when none is pending. */
   readonly oldestPendingApprovalAt: number | null;
+  /** Approval windows whose acknowledgement is active for the current deadline or expiry. */
+  readonly acknowledgedApprovals: number;
+  /** Approval windows whose snooze is still unelapsed for the current deadline or expiry. */
+  readonly snoozedApprovals: number;
   readonly rollouts: number;
   readonly readyRollouts: number;
   readonly events: number;
@@ -702,6 +714,8 @@ export function summarizeExtensionObservation(
       nearDueApprovals: 0,
       nextApprovalDeadlineAt: null,
       oldestPendingApprovalAt: null,
+      acknowledgedApprovals: 0,
+      snoozedApprovals: 0,
       rollouts: 0,
       readyRollouts: 0,
       events: 0,
@@ -728,6 +742,12 @@ export function summarizeExtensionObservation(
   const nearDueApprovals = observation.approvalMetrics?.nearDue ?? 0;
   const nextApprovalDeadlineAt = observation.approvalMetrics?.nextDeadlineAt ?? null;
   const oldestPendingApprovalAt = observation.approvalMetrics?.oldestPendingAt ?? null;
+  const acknowledgedApprovals =
+    (observation.approvalMetrics?.nearDueAcknowledged ?? 0) +
+    (observation.approvalMetrics?.expiredAcknowledged ?? 0);
+  const snoozedApprovals =
+    (observation.approvalMetrics?.nearDueSnoozed ?? 0) +
+    (observation.approvalMetrics?.expiredSnoozed ?? 0);
   let readyRollouts = 0;
   for (const rollout of observation.rollouts) {
     if (rollout.ready) readyRollouts += 1;
@@ -751,6 +771,8 @@ export function summarizeExtensionObservation(
     nearDueApprovals,
     nextApprovalDeadlineAt,
     oldestPendingApprovalAt,
+    acknowledgedApprovals,
+    snoozedApprovals,
     rollouts: observation.rollouts.length,
     readyRollouts,
     events: observation.events.length,

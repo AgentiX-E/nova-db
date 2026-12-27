@@ -152,7 +152,6 @@ test('alarm acknowledgement and snooze bodies validate closed fields and bounds'
     undefined,
     null,
     [],
-    { kind: 'near-due', deadlineAt: 1 },
     { kind: 'near-due', deadlineAt: 1, snoozeMs: 0 },
     { kind: 'near-due', deadlineAt: 1, snoozeMs: MAX_EXTENSION_APPROVAL_ALARM_SNOOZE_MS + 1 },
     { kind: 'near-due', deadlineAt: 1, snoozeMs: 1.5 },

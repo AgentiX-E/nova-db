@@ -225,6 +225,10 @@ function projectApprovalMetrics(
     nextDeadlineAt: metrics.nextDeadlineAt,
     oldestPendingAt: metrics.oldestPendingAt,
     nearDueMs: metrics.nearDueMs,
+    nearDueAcknowledged: metrics.nearDueAcknowledged,
+    nearDueSnoozed: metrics.nearDueSnoozed,
+    expiredAcknowledged: metrics.expiredAcknowledged,
+    expiredSnoozed: metrics.expiredSnoozed,
   };
 }
 

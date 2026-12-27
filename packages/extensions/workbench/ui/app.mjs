@@ -1464,7 +1464,7 @@ function formatDeadline(deadlineAt) {
 function renderExtensions(results) {
   const summary = results.summary;
   const nearDueMs = results.approvalMetrics?.nearDueMs ?? 0;
-  extensionsSummaryEl.textContent = `Slots ${summary.slots.total} (busy ${summary.slots.busy}) | pending approvals ${summary.pendingApprovals} of ${summary.approvals} (expired ${summary.expiredApprovals}, near due ${summary.nearDueApprovals ?? 0}) | rollouts ${summary.rollouts} (ready ${summary.readyRollouts}) | events ${summary.events} | leases ${summary.leases} | audits ${summary.audits} (failed ${summary.failedAudits})`;
+  extensionsSummaryEl.textContent = `Slots ${summary.slots.total} (busy ${summary.slots.busy}) | pending approvals ${summary.pendingApprovals} of ${summary.approvals} (expired ${summary.expiredApprovals}, near due ${summary.nearDueApprovals ?? 0}, acked ${summary.acknowledgedApprovals ?? 0}, snoozed ${summary.snoozedApprovals ?? 0}) | rollouts ${summary.rollouts} (ready ${summary.readyRollouts}) | events ${summary.events} | leases ${summary.leases} | audits ${summary.audits} (failed ${summary.failedAudits})`;
   renderExtensionTable(
     extensionsSlotsBodyEl,
     results.slots.map((slot) => [

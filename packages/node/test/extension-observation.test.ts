@@ -169,6 +169,10 @@ function fakeLifecycle(seenLimits: number[] = []): ExtensionLifecycleSurface {
       nextDeadlineAt: 1_300,
       oldestPendingAt: 300,
       nearDueMs: 60_000,
+      nearDueAcknowledged: 0,
+      nearDueSnoozed: 0,
+      expiredAcknowledged: 0,
+      expiredSnoozed: 0,
     }),
   } as unknown as ExtensionLifecycleSurface;
 }
@@ -515,6 +519,10 @@ test('observeExtensionLifecycle projects lifecycle state, closed slots, events a
     nextDeadlineAt: 1_300,
     oldestPendingAt: 300,
     nearDueMs: 60_000,
+    nearDueAcknowledged: 0,
+    nearDueSnoozed: 0,
+    expiredAcknowledged: 0,
+    expiredSnoozed: 0,
   });
   assert.deepEqual(observation.leases, []);
   assert.equal(observation.releases, null);

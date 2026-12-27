@@ -127,6 +127,8 @@ test('approval alarm settings validate closed options and require the alarm port
     expired: true,
     maxAttempts: 3,
     backoffMs: 1_000,
+    defaultSnoozeMs: 300_000,
+    snoozeTemplates: {},
   });
   assert.equal(Object.isFrozen(defaults.alarms), true);
   const custom = parseExtensionApprovalSettings({
@@ -139,6 +141,8 @@ test('approval alarm settings validate closed options and require the alarm port
     expired: false,
     maxAttempts: 3,
     backoffMs: 1_000,
+    defaultSnoozeMs: 300_000,
+    snoozeTemplates: {},
   });
   const longest = parseExtensionApprovalSettings({
     gate: gate({ alarm }),
