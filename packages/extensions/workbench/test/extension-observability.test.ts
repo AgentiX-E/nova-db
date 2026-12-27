@@ -129,6 +129,7 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
     slots: ['ai'],
     quorum: 2,
     ttlMs: 30000,
+    freezeWindows: [{ days: [0, 6], startMinute: 0, endMinute: 1440 }],
     rules: [
       {
         actions: ['added', 'updated'],

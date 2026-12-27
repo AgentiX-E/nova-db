@@ -604,6 +604,7 @@ test('surface release options are validated before any lease or watcher exists',
     slots: [],
     quorum: 1,
     ttlMs: null,
+    freezeWindows: [],
     rules: [],
     approvals: [],
   });
@@ -616,6 +617,7 @@ test('surface release options are validated before any lease or watcher exists',
     slots: [],
     quorum: 3,
     ttlMs: null,
+    freezeWindows: [],
     rules: [],
     approvals: [],
   });
@@ -632,6 +634,7 @@ test('surface release options are validated before any lease or watcher exists',
     actions: ['added', 'removed', 'updated'],
     slots: [],
     quorum: 1,
+    freezeWindows: [],
     rules: [],
   });
   const disabled = new ExtensionUpgradeSurface(harness.ports, { releaseManifest: null });
@@ -1641,6 +1644,7 @@ test('release gate holds gated manifest changes until an approval applies them',
       slots: ['ai'],
       quorum: 1,
       ttlMs: null,
+      freezeWindows: [],
       rules: [],
       approvals: [],
     });
@@ -2733,6 +2737,117 @@ test('release gate expiry sweep covers rule-level ttl and skips gates without a 
     ruleOnly.stopReleases();
   } finally {
     ruleOnly.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate freeze windows defer approved applications until the window ends', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-freeze-'));
+  const manifest = join(dir, 'releases.json');
+  let clock = Date.UTC(2026, 0, 4, 1, 0);
+  const surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: {
+      actions: ['updated'],
+      quorum: 2,
+      freezeWindows: [{ days: [0], startMinute: 0, endMinute: 720 }],
+    },
+    releaseGateFile: join(dir, EXTENSION_RELEASE_GATE_FILE),
+    now: () => clock,
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await surface.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    const held = await surface.refreshReleases();
+    assert.equal(held?.outcomes[0]?.action, 'failed');
+    assert.match(held?.outcomes[0]?.reason ?? '', /requires approval/);
+    const gate = surface.releases()!.gate!;
+    assert.deepEqual(gate.freezeWindows, [{ days: [0], startMinute: 0, endMinute: 720 }]);
+    const pending = gate.approvals[0]!;
+    assert.equal(pending.state, 'pending');
+
+    const loadsBefore = harness.loads.length;
+    const signed = await surface.approveReleaseGate(pending.id, { decidedBy: 'sre' });
+    assert.equal(signed.state, 'pending');
+    const approved = await surface.approveReleaseGate(pending.id, { decidedBy: 'ops' });
+    assert.equal(approved.state, 'approved');
+    assert.equal(harness.loads.length, loadsBefore);
+
+    const stillFrozen = await surface.refreshReleases(true);
+    assert.equal(stillFrozen?.outcomes[0]?.action, 'failed');
+    assert.match(
+      stillFrozen?.outcomes[0]?.reason ?? '',
+      /frozen until 2026-01-04T12:00:00\.000Z/,
+    );
+    assert.equal(surface.releases()!.gate!.approvals[0]?.state, 'approved');
+
+    clock = Date.UTC(2026, 0, 4, 12, 0);
+    const applied = await surface.refreshReleases(true);
+    assert.equal(applied?.outcomes[0]?.action, 'upgraded');
+    assert.equal(surface.releases()!.gate!.approvals[0]?.state, 'applied');
+    assert.equal(harness.loads[harness.loads.length - 1]?.version, '2.0.0');
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate freeze windows hold back ungated upgrades and validate options', async () => {
+  const parsed = parseExtensionReleaseOptions({
+    manifest: '/etc/nova/releases.json',
+    gate: { freezeWindows: [{ days: [6], startMinute: 60, endMinute: 120 }] },
+  });
+  assert.deepEqual(parsed?.gate?.freezeWindows, [
+    { days: [6], startMinute: 60, endMinute: 120 },
+  ]);
+  assert.throws(
+    () =>
+      parseExtensionReleaseOptions({
+        manifest: '/etc/nova/releases.json',
+        gate: { freezeWindows: [{ days: [6], startMinute: 120, endMinute: 60 }] },
+      }),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.path === 'extensionReleases.gate.freezeWindows[0].endMinute',
+  );
+
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  harness.configured.set('monitor', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-freeze-ungated-'));
+  const manifest = join(dir, 'releases.json');
+  let clock = Date.UTC(2026, 0, 4, 1, 0);
+  const surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: {
+      actions: ['updated'],
+      freezeWindows: [{ days: [0], startMinute: 0, endMinute: 720 }],
+    },
+    releaseGateFile: join(dir, EXTENSION_RELEASE_GATE_FILE),
+    now: () => clock,
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await surface.refreshReleases();
+    writeManifest(manifest, {
+      ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' },
+      monitor: { version: '1.0.0', entry: 'monitor/1.0.0/index.js' },
+    });
+    const frozen = await surface.refreshReleases();
+    assert.equal(frozen?.outcomes[0]?.action, 'failed');
+    assert.match(frozen?.outcomes[0]?.reason ?? '', /frozen until 2026-01-04T12:00:00\.000Z/);
+    assert.equal(surface.releases()!.gate!.approvals.length, 0);
+
+    clock = Date.UTC(2026, 0, 4, 12, 0);
+    const applied = await surface.refreshReleases(true);
+    assert.equal(applied?.outcomes[0]?.action, 'upgraded');
+    assert.equal(harness.loads[harness.loads.length - 1]?.version, '1.0.0');
+    assert.equal(surface.releases()!.gate!.approvals.length, 0);
+  } finally {
+    surface.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

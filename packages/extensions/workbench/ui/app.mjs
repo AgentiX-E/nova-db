@@ -1499,6 +1499,7 @@ function renderReleaseApprovals(release) {
   }
   const approvals = gate.approvals ?? [];
   const rules = gate.rules ?? [];
+  const freezeWindows = gate.freezeWindows ?? [];
   const pending = approvals.filter((approval) => approval.state === 'pending').length;
   const ruleText = rules
     .map((rule) => {
@@ -1512,7 +1513,11 @@ function renderReleaseApprovals(release) {
       return parts.join(' ');
     })
     .join('; ');
-  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | ttl ${gate.ttlMs === null ? 'none' : formatDurationMs(gate.ttlMs)} | rules ${rules.length}${ruleText === '' ? '' : ` (${ruleText})`} | approvals ${approvals.length} | pending ${pending}`;
+  const freezeText =
+    freezeWindows.length === 0
+      ? 'none'
+      : freezeWindows.map((window) => formatFreezeWindow(window)).join('; ');
+  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | ttl ${gate.ttlMs === null ? 'none' : formatDurationMs(gate.ttlMs)} | freeze ${freezeText} | rules ${rules.length}${ruleText === '' ? '' : ` (${ruleText})`} | approvals ${approvals.length} | pending ${pending}`;
   renderExtensionTable(
     extensionsReleaseApprovalsBodyEl,
     approvals.map((approval) => {
@@ -1586,6 +1591,19 @@ function formatDeadline(deadlineAt) {
   const hours = Math.floor(minutes / 60);
   if (hours < 24) return `${hours}h`;
   return `${Math.floor(hours / 24)}d`;
+}
+
+const FREEZE_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+function formatUtcMinute(minute) {
+  const hours = Math.floor(minute / 60);
+  const minutes = minute % 60;
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
+}
+
+function formatFreezeWindow(window) {
+  const days = (window.days ?? []).map((day) => FREEZE_WEEKDAYS[day] ?? `#${day}`).join(',');
+  return `${days} ${formatUtcMinute(window.startMinute)}-${formatUtcMinute(window.endMinute)} UTC`;
 }
 
 function formatDurationMs(ms) {

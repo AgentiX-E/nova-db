@@ -590,6 +590,16 @@ export interface WorkbenchExtensionReleaseGateRuleObservation {
   readonly ttlMs: number | null;
 }
 
+/** Weekly UTC change-freeze window of the release approval policy. */
+export interface WorkbenchExtensionReleaseGateFreezeWindowObservation {
+  /** UTC week days `0` (Sunday) through `6` (Saturday) the window covers. */
+  readonly days: readonly number[];
+  /** Inclusive UTC minute of day the window starts. */
+  readonly startMinute: number;
+  /** Exclusive UTC minute of day the window ends. */
+  readonly endMinute: number;
+}
+
 /** Release approval policy and records, or `null` when no gate is configured. */
 export interface WorkbenchExtensionReleaseGateObservation {
   readonly actions: readonly WorkbenchExtensionReleaseApprovalAction[];
@@ -598,6 +608,8 @@ export interface WorkbenchExtensionReleaseGateObservation {
   readonly quorum: number;
   /** Configured pending-approval time-to-live in ms, or `null` when records do not expire. */
   readonly ttlMs: number | null;
+  /** Weekly UTC windows that hold back manifest-driven application. */
+  readonly freezeWindows: readonly WorkbenchExtensionReleaseGateFreezeWindowObservation[];
   /** Conditional rules that can widen the gate or raise its quorum. */
   readonly rules: readonly WorkbenchExtensionReleaseGateRuleObservation[];
   readonly approvals: readonly WorkbenchExtensionReleaseApprovalObservation[];

@@ -247,6 +247,7 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
     slots: ['ai'],
     quorum: 2,
     ttlMs: 30000,
+    freezeWindows: [{ days: [0, 6], startMinute: 0, endMinute: 1440 }],
     rules: [
       { actions: ['added', 'updated'], slots: [], minMajorDelta: 1, quorum: 2, ttlMs: 15000 },
       { actions: ['updated'], slots: ['ai'], toMajorAtLeast: 2, quorum: 3 },
@@ -311,6 +312,7 @@ function fakeReleaseGateObservation(): NonNullable<
     slots: ['ai'],
     quorum: 2,
     ttlMs: 30000,
+    freezeWindows: [{ days: [0, 6], startMinute: 0, endMinute: 1440 }],
     rules: [
       {
         actions: ['added', 'updated'],

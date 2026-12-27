@@ -460,6 +460,11 @@ function projectReleaseGate(
     slots: [...gate.slots],
     quorum: gate.quorum,
     ttlMs: gate.ttlMs,
+    freezeWindows: gate.freezeWindows.map((window) => ({
+      days: [...window.days],
+      startMinute: window.startMinute,
+      endMinute: window.endMinute,
+    })),
     rules: gate.rules.map(projectReleaseGateRule),
     approvals: gate.approvals.map(projectReleaseApproval),
   };

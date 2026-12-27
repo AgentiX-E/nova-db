@@ -13,6 +13,10 @@
  * An optional `ttlMs` bounds how long a pending record stays signable; once
  * its captured `expiresAt` passes the record becomes `expired`, refuses
  * sign-offs and is reopened as a fresh pending record on the next refresh.
+ * Optional weekly UTC `freezeWindows` hold back manifest-driven application:
+ * inside a freeze window an approvable change keeps collecting sign-offs, but
+ * a change that would apply (un-gated or already approved) is refused as
+ * `frozen` until the window ends.
  * Approvals live in an atomically replaced JSON checkpoint scoped to the
  * manifest path and bounded to the newest records.
  *
@@ -40,6 +44,15 @@ export const MAX_EXTENSION_RELEASE_GATE_QUORUM = 10;
 
 /** Largest number of conditional quorum rules one approval policy may declare. */
 export const MAX_EXTENSION_RELEASE_GATE_RULES = 16;
+
+/** Largest number of weekly freeze windows one approval policy may declare. */
+export const MAX_EXTENSION_RELEASE_GATE_FREEZE_WINDOWS = 16;
+
+/** UTC minutes in one day; freeze window bounds are minute offsets into a UTC day. */
+const MINUTES_PER_DAY = 1_440;
+
+/** Milliseconds in one minute. */
+const MS_PER_MINUTE = 60_000;
 
 /** Largest major version or major-version distance a rule condition may test. */
 export const MAX_EXTENSION_RELEASE_GATE_MAJOR = 1000;
@@ -79,13 +92,27 @@ const MAX_VERSION_LENGTH = 64;
 const MAX_ENTRY_LENGTH = 4096;
 const MAX_ID_LENGTH = 128;
 
-const POLICY_KEYS = new Set(['actions', 'slots', 'quorum', 'rules', 'ttlMs']);
+const POLICY_KEYS = new Set(['actions', 'slots', 'quorum', 'rules', 'ttlMs', 'freezeWindows']);
 const RULE_KEYS = new Set(['actions', 'slots', 'minMajorDelta', 'toMajorAtLeast', 'quorum', 'ttlMs']);
+const FREEZE_WINDOW_KEYS = new Set(['days', 'startMinute', 'endMinute']);
 const DECISION_BODY_KEYS = new Set(['decidedBy', 'reason']);
 
 /** Strict semantic version; only `major.minor.patch[-prerelease][+build]` parses a major. */
 const RELEASE_GATE_SEMVER_PATTERN =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+/**
+ * Weekly UTC change-freeze window. A change is frozen from `startMinute` up to
+ * but not including `endMinute` on each listed week day, evaluated in UTC.
+ */
+export interface ExtensionReleaseGateFreezeWindow {
+  /** UTC week days `0` (Sunday) through `6` (Saturday) the window covers. */
+  readonly days: readonly number[];
+  /** Inclusive UTC minute of day the window starts, `0` through `1439`. */
+  readonly startMinute: number;
+  /** Exclusive UTC minute of day the window ends, `1` through `1440`. */
+  readonly endMinute: number;
+}
 
 /**
  * Declarative quorum rule. Every declared predicate must hold for the rule to
@@ -128,6 +155,8 @@ export interface ExtensionReleaseGatePolicy {
   readonly quorum?: number;
   /** Time-to-live in ms for pending records; omitted leaves them signable indefinitely. */
   readonly ttlMs?: number;
+  /** Weekly UTC windows that hold back manifest-driven application; omitted never freezes. */
+  readonly freezeWindows?: readonly ExtensionReleaseGateFreezeWindow[];
   /** Conditional quorum rules; each matching rule can widen the gate or raise the quorum. */
   readonly rules?: readonly ExtensionReleaseGateRule[];
 }
@@ -139,6 +168,8 @@ export interface ResolvedExtensionReleaseGatePolicy {
   readonly quorum: number;
   /** Time-to-live in ms for pending records, when declared. */
   readonly ttlMs?: number;
+  /** Weekly UTC windows that hold back manifest-driven application. */
+  readonly freezeWindows: readonly ExtensionReleaseGateFreezeWindow[];
   readonly rules: readonly ResolvedExtensionReleaseGateRule[];
 }
 
@@ -222,7 +253,9 @@ export type ExtensionReleaseGateDecision =
   | { readonly kind: 'allow'; readonly record: ExtensionReleaseGateRecord }
   | { readonly kind: 'required'; readonly record: ExtensionReleaseGateRecord }
   | { readonly kind: 'rejected'; readonly record: ExtensionReleaseGateRecord }
-  | { readonly kind: 'expired'; readonly record: ExtensionReleaseGateRecord };
+  | { readonly kind: 'expired'; readonly record: ExtensionReleaseGateRecord }
+  /** A change that would apply is held back by a weekly freeze window until `until`. */
+  | { readonly kind: 'frozen'; readonly until: number };
 
 /** Approval policy view paired with the durable approval records. */
 export interface ExtensionReleaseGateSummary {
@@ -232,6 +265,8 @@ export interface ExtensionReleaseGateSummary {
   readonly quorum: number;
   /** Configured pending-approval time-to-live in ms, or `null` when records do not expire. */
   readonly ttlMs: number | null;
+  /** Weekly UTC freeze windows that hold back manifest-driven application. */
+  readonly freezeWindows: readonly ExtensionReleaseGateFreezeWindow[];
   /** Conditional rules that can widen the gate or raise its quorum. */
   readonly rules: readonly ResolvedExtensionReleaseGateRule[];
   readonly approvals: readonly ExtensionReleaseGateRecord[];
@@ -331,6 +366,106 @@ function parseGateTtl(raw: unknown, path: string): number {
   return raw;
 }
 
+function parseGateFreezeWindow(value: unknown, path: string): ExtensionReleaseGateFreezeWindow {
+  if (!isPlainObject(value)) {
+    throw new ConfigError(
+      path,
+      'must be an object with "days", "startMinute" and "endMinute" fields',
+    );
+  }
+  for (const key of Object.keys(value)) {
+    if (!FREEZE_WINDOW_KEYS.has(key)) {
+      throw new ConfigError(`${path}.${key}`, 'is not a supported freeze window field');
+    }
+  }
+  const daysRaw = value['days'];
+  if (!Array.isArray(daysRaw) || daysRaw.length === 0) {
+    throw new ConfigError(
+      `${path}.days`,
+      'must be a non-empty array of UTC week days 0 (Sunday) through 6 (Saturday)',
+    );
+  }
+  const days: number[] = [];
+  for (const item of daysRaw) {
+    if (typeof item !== 'number' || !Number.isSafeInteger(item) || item < 0 || item > 6) {
+      throw new ConfigError(`${path}.days`, 'must contain only integers between 0 and 6');
+    }
+    if (days.includes(item)) throw new ConfigError(`${path}.days`, `must not repeat ${item}`);
+    days.push(item);
+  }
+  const startRaw = value['startMinute'];
+  const endRaw = value['endMinute'];
+  if (
+    typeof startRaw !== 'number' ||
+    !Number.isSafeInteger(startRaw) ||
+    startRaw < 0 ||
+    startRaw >= MINUTES_PER_DAY
+  ) {
+    throw new ConfigError(
+      `${path}.startMinute`,
+      `must be an integer between 0 and ${MINUTES_PER_DAY - 1}`,
+    );
+  }
+  if (
+    typeof endRaw !== 'number' ||
+    !Number.isSafeInteger(endRaw) ||
+    endRaw < 1 ||
+    endRaw > MINUTES_PER_DAY
+  ) {
+    throw new ConfigError(`${path}.endMinute`, `must be an integer between 1 and ${MINUTES_PER_DAY}`);
+  }
+  if (endRaw <= startRaw) {
+    throw new ConfigError(`${path}.endMinute`, 'must be greater than startMinute');
+  }
+  return Object.freeze({ days: Object.freeze(days), startMinute: startRaw, endMinute: endRaw });
+}
+
+function parseGateFreezeWindows(
+  raw: unknown,
+  path: string,
+): readonly ExtensionReleaseGateFreezeWindow[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new ConfigError(path, 'must be a non-empty array of freeze windows');
+  }
+  if (raw.length > MAX_EXTENSION_RELEASE_GATE_FREEZE_WINDOWS) {
+    throw new ConfigError(
+      path,
+      `must contain at most ${MAX_EXTENSION_RELEASE_GATE_FREEZE_WINDOWS} freeze windows`,
+    );
+  }
+  return Object.freeze(
+    raw.map((entry, index) => parseGateFreezeWindow(entry, `${path}[${index}]`)),
+  );
+}
+
+/**
+ * Epoch ms at which the weekly freeze window covering `now` ends, or `null`
+ * when no window covers that instant. Windows are evaluated in UTC against the
+ * week day and minute of day; overlapping windows report the latest end.
+ */
+export function extensionReleaseGateFrozenUntil(
+  windows: readonly ExtensionReleaseGateFreezeWindow[],
+  now: number,
+): number | null {
+  if (windows.length === 0) return null;
+  const instant = new Date(now);
+  const day = instant.getUTCDay();
+  const minuteOfDay = instant.getUTCHours() * 60 + instant.getUTCMinutes();
+  const dayStart = Date.UTC(
+    instant.getUTCFullYear(),
+    instant.getUTCMonth(),
+    instant.getUTCDate(),
+  );
+  let until: number | null = null;
+  for (const window of windows) {
+    if (!window.days.includes(day)) continue;
+    if (minuteOfDay < window.startMinute || minuteOfDay >= window.endMinute) continue;
+    const end = dayStart + window.endMinute * MS_PER_MINUTE;
+    if (until === null || end > until) until = end;
+  }
+  return until;
+}
+
 function parseGateRule(value: unknown, path: string): ResolvedExtensionReleaseGateRule {
   if (!isPlainObject(value)) {
     throw new ConfigError(
@@ -421,7 +556,7 @@ export function parseExtensionReleaseGatePolicy(
   if (!isPlainObject(value)) {
     throw new ConfigError(
       field,
-      'must be an object with optional "actions", "slots", "quorum", "ttlMs" and "rules" fields',
+      'must be an object with optional "actions", "slots", "quorum", "ttlMs", "freezeWindows" and "rules" fields',
     );
   }
   for (const key of Object.keys(value)) {
@@ -441,6 +576,10 @@ export function parseExtensionReleaseGatePolicy(
     value['quorum'] === undefined ? 1 : parseGateQuorum(value['quorum'], `${field}.quorum`);
   const ttlMs =
     value['ttlMs'] === undefined ? undefined : parseGateTtl(value['ttlMs'], `${field}.ttlMs`);
+  const freezeWindows =
+    value['freezeWindows'] === undefined
+      ? Object.freeze([])
+      : parseGateFreezeWindows(value['freezeWindows'], `${field}.freezeWindows`);
   let rules: readonly ResolvedExtensionReleaseGateRule[] = Object.freeze([]);
   if (value['rules'] !== undefined) {
     const raw = value['rules'];
@@ -462,6 +601,7 @@ export function parseExtensionReleaseGatePolicy(
     slots,
     quorum,
     ...(ttlMs === undefined ? {} : { ttlMs }),
+    freezeWindows,
     rules,
   });
 }
@@ -679,9 +819,13 @@ function releaseGateRuleMatches(
  * means no gate applies (no policy match, or a target without an approved
  * record); `required` rejects an unapproved pending target, reusing an existing
  * pending record for the same target instead of opening a duplicate;
- * `rejected` refuses a target an operator already declined; `allow` lets an
- * approved, applied or previously failed record proceed, including an approved
- * target whose manifest change is no longer visible in the current diff.
+ * `rejected` refuses a target an operator already declined; `frozen` refuses a
+ * change that would otherwise apply because a weekly freeze window covers
+ * `now`, reporting the window end as `until` without touching its records;
+ * `allow` lets an approved, applied or previously failed record proceed,
+ * including an approved target whose manifest change is no longer visible in
+ * the current diff. A freeze window never blocks approval itself: a gated
+ * target that still needs sign-offs keeps answering `required`.
  */
 export function decideExtensionReleaseGate(
   policy: ResolvedExtensionReleaseGatePolicy,
@@ -716,7 +860,9 @@ export function decideExtensionReleaseGate(
       }
     }
   }
+  const frozenUntil = extensionReleaseGateFrozenUntil(policy.freezeWindows, input.now);
   if (!gated) {
+    if (frozenUntil !== null) return { kind: 'frozen', until: frozenUntil };
     return latest !== undefined && latest.state === 'approved'
       ? { kind: 'allow', record: latest }
       : { kind: 'skip' };
@@ -748,6 +894,7 @@ export function decideExtensionReleaseGate(
   }
   if (latest.state === 'pending') return { kind: 'required', record: latest };
   if (latest.state === 'rejected') return { kind: 'rejected', record: latest };
+  if (frozenUntil !== null) return { kind: 'frozen', until: frozenUntil };
   return { kind: 'allow', record: latest };
 }
 

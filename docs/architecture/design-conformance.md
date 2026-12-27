@@ -6626,6 +6626,48 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6cu corrections (weekly release freeze windows)
+
+- **Policy shape.** `release-gate.ts` exports `MAX_EXTENSION_RELEASE_GATE_FREEZE_WINDOWS` (`16`) and
+  `ExtensionReleaseGateFreezeWindow` (`days`, `startMinute`, `endMinute`). `parseExtensionReleaseGatePolicy` accepts
+  optional `freezeWindows` at `<field>.freezeWindows`: a non-empty array of at most 16 objects whose only keys are
+  `days`, `startMinute` and `endMinute`; `days` is a non-empty duplicate-free list of integers `0`-`6`, `startMinute`
+  an integer in `[0, 1439]`, `endMinute` an integer in `[1, 1440]` greater than `startMinute`. Resolved policies carry
+  a frozen `freezeWindows` list (empty when omitted). `freezeWindows` is not a rule field.
+- **Freeze evaluation.** `extensionReleaseGateFrozenUntil(windows, now)` evaluates the UTC week day and minute of
+  day, treats `startMinute` as inclusive and `endMinute` as exclusive, ignores days outside the window and returns
+  the latest window end among overlapping windows (`null` outside all windows). Windows never cross midnight.
+- **Decision semantics.** `ExtensionReleaseGateDecision` gains `{ kind: 'frozen', until }`. A freeze window never
+  blocks the approval process: a gated change without an actionable record still answers `required`/`expired`/
+  `rejected`, so a pending record keeps collecting sign-offs. Only a change that would apply (an un-gated target, or
+  an `approved`/`applied`/`failed` record, including an approved target whose change left the current diff) answers
+  `frozen` while covered; after the window it answers `skip`/`allow` as before. Expiry still takes precedence over a
+  freeze.
+- **Surface semantics.** `parseExtensionReleaseOptions` preserves user-declared `freezeWindows`; `releases().gate`
+  exposes them as `{ days, startMinute, endMinute }[]`. `#evaluateReleaseGate` translates `frozen` into
+  `E_EXTENSION_RELEASE_FROZEN` (409, retryable) with message `frozen until <ISO>` and details
+  `{ slotId, version, frozenUntil }`. `approveReleaseGate` records `approved` and persists the checkpoint without
+  applying when the final sign-off happens inside a freeze window; the next refresh outside the window applies the
+  approved target and marks the record `applied`.
+- **Observation and Workbench.** `extension-observation.ts` projects `freezeWindows`; the Workbench gate observation
+  carries `WorkbenchExtensionReleaseGateFreezeWindowObservation[]`, and `ui/app.mjs` renders each window as
+  `<days> HH:MM-HH:MM UTC` (with `24:00` for `endMinute: 1440`) after `freeze` on the Release approvals policy line.
+- **Tests and evidence.** `release-gate.test.ts` (12 tests) adds freeze-window validation, weekly UTC boundary and
+  overlap evaluation, and frozen/approval-open decision matrices; `extension-releases.test.ts` (30 tests) adds a
+  surface test proving a final sign-off inside a window stays `approved` until the refresh at/after the window end
+  applies it, and a test proving ungated upgrades are held back and re-applied plus `freezeWindows` option parsing
+  and rejection; observation and Workbench fixtures carry `freezeWindows`. Full `npm run verify` exits 0 with 1488
+  tests (1487 pass, one `psql` skip, 0 fail), 165/165 files at or above 95% on every dimension (133 at 100 percent;
+  `release-gate.ts`, `extension-upgrades.ts`, `extension-observation.ts`, `errors.ts`, `index.ts` and
+  `observability.ts` all 100/100/100/100), `lint: 389 modules clean` and `layout-gate: 11 documented packages checked,
+  0 known deviations`; `npm run verify:sparql` exits 0 with unchanged readings. Honest remaining: reminder/escalation
+  before a deadline and external approval-system webhook callbacks, change path conditions, full policy expressions
+  (Rego/CEL style), target-date freeze windows and per-rule freeze windows, cross-node aggregation of manifest
+  differences and release approvals, durable histogram aggregation across nodes, cross-process observation
+  push/forwarding, rolling-upgrade batch recomputation from dependency order and health probes, auto-recovery
+  backoff and cross-node coordination, the distributed consensus ledger, the D-O3 experiment coverage gates,
+  Workbench/AI endpoint ablations and the npm release.
+
 ## D-N6ct corrections (time-bounded release approvals)
 
 - **Policy and rule TTL.** `release-gate.ts` exports `MIN_EXTENSION_RELEASE_GATE_TTL_MS` (`1000`) and

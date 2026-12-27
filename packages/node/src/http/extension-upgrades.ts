@@ -90,6 +90,7 @@ import {
   ExtensionReleaseGateStore,
   appendExtensionReleaseGateRecord,
   decideExtensionReleaseGate,
+  extensionReleaseGateFrozenUntil,
   findExtensionReleaseGateRecord,
   parseExtensionReleaseGateDecisionBody,
   parseExtensionReleaseGatePolicy,
@@ -745,6 +746,7 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
       ...(raw['slots'] === undefined ? {} : { slots: parsedGate.slots }),
       ...(raw['quorum'] === undefined ? {} : { quorum: parsedGate.quorum }),
       ...(raw['ttlMs'] === undefined ? {} : { ttlMs: parsedGate.ttlMs }),
+      ...(raw['freezeWindows'] === undefined ? {} : { freezeWindows: parsedGate.freezeWindows }),
       ...(raw['rules'] === undefined ? {} : { rules: parsedGate.rules }),
     });
   }
@@ -1102,8 +1104,10 @@ export class ExtensionUpgradeSurface {
    * deadline is marked `expired` and refuses with
    * `E_EXTENSION_RELEASE_APPROVAL_EXPIRED` while the next refresh opens a fresh
    * pending record; a rejected target refuses with
-   * `E_EXTENSION_RELEASE_APPROVAL_REJECTED`; an approved or previously failed
-   * target returns its record id so the upgrade outcome can complete it.
+   * `E_EXTENSION_RELEASE_APPROVAL_REJECTED`; a change that would apply inside a
+   * weekly freeze window refuses with `E_EXTENSION_RELEASE_FROZEN` and the
+   * window end; an approved or previously failed target returns its record id
+   * so the upgrade outcome can complete it.
    */
   #evaluateReleaseGate(slotId: string, version: string, entry?: string): string | null {
     const gate = this.#releaseGate;
@@ -1146,6 +1150,13 @@ export class ExtensionUpgradeSurface {
         'E_EXTENSION_RELEASE_APPROVAL_REQUIRED',
         `release change for slot ${slotId} version ${version} awaits approval`,
         { slotId, version, approvalId: decision.record.id },
+      );
+    }
+    if (decision.kind === 'frozen') {
+      throw new NovaError(
+        'E_EXTENSION_RELEASE_FROZEN',
+        `release change for slot ${slotId} version ${version} is frozen until ${new Date(decision.until).toISOString()}`,
+        { slotId, version, frozenUntil: decision.until },
       );
     }
     throw new NovaError(
@@ -1516,6 +1527,11 @@ export class ExtensionUpgradeSurface {
               slots: [...this.#releaseGate.policy.slots],
               quorum: this.#releaseGate.policy.quorum,
               ttlMs: this.#releaseGate.policy.ttlMs ?? null,
+              freezeWindows: this.#releaseGate.policy.freezeWindows.map((window) => ({
+                days: [...window.days],
+                startMinute: window.startMinute,
+                endMinute: window.endMinute,
+              })),
               rules: this.#releaseGate.policy.rules.map((rule) => ({
                 actions: [...rule.actions],
                 slots: [...rule.slots],
@@ -1542,6 +1558,8 @@ export class ExtensionUpgradeSurface {
    * `E_NOT_FOUND`; a record that is not pending answers
    * `E_EXTENSION_APPROVAL_STATE`; a pending record past its captured deadline
    * is marked `expired` and answers `E_EXTENSION_RELEASE_APPROVAL_EXPIRED`.
+   * Inside a weekly freeze window the final sign-off still approves the record
+   * but defers its application to the next refresh after the window ends.
    */
   async approveReleaseGate(
     approvalId: string,
@@ -1586,10 +1604,14 @@ export class ExtensionUpgradeSurface {
     };
     gate.records = replaceExtensionReleaseGateRecord(gate.records, approved);
     this.#persistReleaseGate();
-    await this.#applyRelease(
-      { slotId: approved.slotId, version: approved.toVersion },
-      { entry: approved.toEntry },
-    );
+    // A freeze window holds the application back, not the sign-off: the
+    // approved record waits and the next refresh outside the window applies it.
+    if (extensionReleaseGateFrozenUntil(gate.policy.freezeWindows, now) === null) {
+      await this.#applyRelease(
+        { slotId: approved.slotId, version: approved.toVersion },
+        { entry: approved.toEntry },
+      );
+    }
     const stored = findExtensionReleaseGateRecord(gate.records, approvalId)!;
     return { ...stored, signoffs: stored.signoffs.map((entry) => ({ ...entry })) };
   }
