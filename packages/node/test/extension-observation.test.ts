@@ -249,6 +249,8 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
     ttlMs: 30000,
     remindBeforeMs: 3000,
     escalations: [{ beforeMs: 20000 }],
+    retry: { maxAttempts: 3, backoffMs: 1000 },
+    managedFreezeWindows: [],
     freezeWindows: [
       { days: [0, 6], startMinute: 0, endMinute: 1440, slots: ['ai'] },
       { days: [2], startMinute: 0, endMinute: 60, timezone: 'America/New_York' },
@@ -354,6 +356,7 @@ function fakeReleaseGateObservation(): NonNullable<
     ttlMs: 30000,
     remindBeforeMs: 3000,
     escalations: [{ beforeMs: 20000 }],
+    retry: { maxAttempts: 3, backoffMs: 1000 },
     freezeWindows: [
       {
         days: [0, 6],
@@ -392,6 +395,7 @@ function fakeReleaseGateObservation(): NonNullable<
         slots: [],
       },
     ],
+    managedFreezeWindows: [],
     rules: [
       {
         actions: ['added', 'updated'],
@@ -1244,4 +1248,81 @@ test('observeExtensionLifecycle projects parsed release targets without a valid 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('observeExtensionLifecycle projects retry budgets and managed freeze windows', () => {
+  const gate: NonNullable<ExtensionReleaseStatus['gate']> = {
+    ...fakeReleaseGate(),
+    retry: { maxAttempts: 5, backoffMs: 250 },
+    managedFreezeWindows: [
+      {
+        id: 'year-end',
+        label: 'Year end',
+        enabled: true,
+        createdAt: 10,
+        createdBy: 'ops',
+        updatedAt: 20,
+        updatedBy: 'sre',
+        window: { startAt: 100, endAt: 200, slots: ['ai'] },
+      },
+      {
+        id: 'minimal',
+        enabled: false,
+        createdAt: 5,
+        window: { days: [1], startMinute: 0, endMinute: 60 },
+      },
+    ],
+  };
+  const observation = observeExtensionLifecycle({
+    lifecycle: null,
+    upgrades: fakeUpgrades(
+      'active',
+      [],
+      '/etc/nova/releases.json',
+      [],
+      fakeReleaseDiff('/etc/nova/releases.json'),
+      fakeReleaseHistory(),
+      gate,
+    ),
+  });
+  assert.ok(observation !== null);
+  assert.deepEqual(observation.releases?.gate?.retry, { maxAttempts: 5, backoffMs: 250 });
+  assert.deepEqual(observation.releases?.gate?.managedFreezeWindows, [
+    {
+      id: 'year-end',
+      label: 'Year end',
+      enabled: true,
+      createdAt: 10,
+      createdBy: 'ops',
+      updatedAt: 20,
+      updatedBy: 'sre',
+      window: {
+        days: null,
+        startMinute: null,
+        endMinute: null,
+        timezone: null,
+        startAt: 100,
+        endAt: 200,
+        slots: ['ai'],
+      },
+    },
+    {
+      id: 'minimal',
+      label: null,
+      enabled: false,
+      createdAt: 5,
+      createdBy: null,
+      updatedAt: null,
+      updatedBy: null,
+      window: {
+        days: [1],
+        startMinute: 0,
+        endMinute: 60,
+        timezone: null,
+        startAt: null,
+        endAt: null,
+        slots: [],
+      },
+    },
+  ]);
 });

@@ -6622,6 +6622,72 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6de corrections (managed release freeze windows, broadcasts and delivery retries)
+
+- **Module and limits.** New `packages/node/src/http/release-freeze-windows.ts` (re-exported from `index.ts`)
+  defines `EXTENSION_RELEASE_FREEZE_WINDOWS_FILE` (`extension-release-freeze-windows.json`),
+  `EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA` (1), `MAX_EXTENSION_RELEASE_FREEZE_WINDOWS` (64),
+  `MAX_EXTENSION_RELEASE_FREEZE_WINDOW_ID_LENGTH` (64), the lock budget defaults/maxima, the
+  `ExtensionReleaseFreezeWindowRecord`/`Document`/`StoreOptions`/`StoreUpdate`/create-body/toggle-body types,
+  `cloneExtensionReleaseFreezeWindowRecord`, `parseExtensionReleaseFreezeWindowCreateBody`,
+  `parseExtensionReleaseFreezeWindowToggleBody` and `ExtensionReleaseFreezeWindowStore`. Identifiers match
+  `^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`, labels are non-empty at most 128 characters and actors at most 64. The store
+  validates `lockTimeoutMs`/`lockStaleMs` through the shared ledger budget parser, reads tolerantly (missing,
+  malformed, foreign or wrong-schema checkpoints answer `[]`; malformed or duplicate records are skipped and the
+  newest 64 kept), writes atomically through pid-and-sequence temporary files, and exposes
+  `update<T>(manifest, mutate)` under `withExtensionLedgerLock` whose write failure raises the retryable
+  `E_EXTENSION_RELEASE_STORE_FAILED` with `file`/`manifest` context. `errors.ts` gains
+  `E_EXTENSION_RELEASE_FREEZE_WINDOW_EXISTS` (HTTP 409, non-retryable).
+- **Managed windows and control routes.** `ExtensionUpgradeSurface` accepts `releaseFreezeWindowsFile` and exposes
+  `managedReleaseFreezeWindows()`, `createReleaseFreezeWindow(body)`, `setReleaseFreezeWindowEnabled(windowId, body)`
+  and `deleteReleaseFreezeWindow(windowId)`; a surface without an approval gate answers `[]` on list and
+  `E_NOT_FOUND` on mutations. Created windows start enabled with `createdAt` and optional `label`/`createdBy`;
+  toggles replace `enabled` and record `updatedAt`/`updatedBy` while preserving the definition and `createdAt`;
+  duplicates raise `E_EXTENSION_RELEASE_FREEZE_WINDOW_EXISTS`, the 65th window raises `E_VALIDATION_FAILED`, and
+  unknown ids raise `E_NOT_FOUND`. `server.ts` adds `GET`/`POST /control/extensions/releases/freeze-windows` and
+  `PATCH`/`DELETE /control/extensions/releases/freeze-windows/{windowId}` (query keys rejected, write responses carry
+  `freezeWindow` plus refreshed `releases`) and wires `releaseFreezeWindowsFile` plus `releaseGateRetry` from
+  `extensionReleases`. Enabled managed windows merge into the effective gate policy alongside static and rule
+  windows, so evaluation and approval complete as frozen (deferring application while the record becomes or stays
+  `approved`); sign-offs are never blocked and disabling/deleting the window lets the next refresh apply. The
+  summary exposes `retry` and `managedFreezeWindows`, observations project both with `null`-normalized optionals,
+  and Workbench renders `managed freeze ... | retry ...` in the release approvals panel.
+- **Retry state and backoff.** `release-gate.ts` adds `ExtensionReleaseGateRetryPolicy` (optional `maxAttempts` and
+  `backoffMs`), `ResolvedExtensionReleaseGateRetryPolicy`, `parseExtensionReleaseGateRetryPolicy` (defaults 3 and
+  1000, integers within 1..10 and 0..3600000, closed key set) and exported default/max constants, and extends
+  `ExtensionReleaseGateRecord` with `reminderRetry`, `escalationRetry` and `webhookDeliveries`; validation rejects
+  malformed/out-of-range attempts, instants before `requestedAt`, delivered instants past `expiresAt`, both
+  next-attempt and delivered instants, duplicate recipients, retry state without a deadline, reminder retry with a
+  delivered reminder and escalation retry at or below the delivered level. All three fields are cloned and
+  persisted. Failed reminder, escalation and webhook attempts store attempts and next-attempt instants computed as
+  `min(backoffMs * 2^(attempts-1), 3600000)`; sweeps skip attempts not yet due or exhausted, successful deliveries
+  clear retry state, and a higher escalation level resets attempt accounting for the new level.
+- **Recipient broadcast and token rotation.** `releaseGateWebhook`/`extensionReleases.webhook` accepts one callback
+  or an ordered list of 1..8 callbacks (`MAX_EXTENSION_RELEASE_GATE_WEBHOOK_RECIPIENTS`); dispatch tracks each
+  recipient independently in `webhookDeliveries`, skips recipients already delivered, retries failing recipients on
+  their own schedule, and records `webhookAt` only once every recipient accepted (single-recipient records retain
+  the previous shape). `releaseGateCallbackToken`/`extensionReleases.callbackToken` accepts one token or 1..8
+  distinct non-empty tokens of at most 256 characters (`MAX_EXTENSION_RELEASE_GATE_CALLBACK_TOKENS`); callback
+  authentication compares every configured token in constant time and accepts any match, rejecting duplicates and
+  malformed lists with `ConfigError`.
+- **Tests and evidence.** New `release-freeze-windows.test.ts` (5 tests, 100/100/100/100) covers body parser closed
+  shapes, cloning, store option/lock validation, tolerant reads with a malformed-record matrix and 64-window
+  retention, and atomic update/write failures; `release-gate.test.ts` grows from 24 to 27 tests (retry budget
+  parser, freeze window cloning variants, retry/webhook delivery record parsing and persistence);
+  `extension-releases.test.ts` grows from 60 to 72 tests (option validation for broadcasts/token lists/retries,
+  bounded in-memory windows, shared persisted windows deferring application until disabled, HTTP freeze routes,
+  reminder/escalation exhaustion, escalation level reset, multi-recipient webhook progress/exhaustion, callback
+  rotation, polling timer without TTL, pruned-record delivery failures and concurrent webhook progress races);
+  `extension-observation.test.ts` adds retry and managed-window projection coverage. Full `npm run verify` exits 0
+  with 1557 tests (1556 pass, one `psql` skip, 0 fail), 167/167 files at or above 95% on every dimension (135 at
+  100%; `release-freeze-windows.ts`, `release-gate.ts`, `extension-upgrades.ts`, `extension-observation.ts`,
+  `errors.ts` and `index.ts` are all 100/100/100/100), `lint: 393 modules clean` and
+  `layout-gate: 11 documented packages checked, 0 known deviations`; `npm run verify:sparql` exits 0 with unchanged
+  readings. Honest remaining: the freeze-window lock serialises writers on one shared filesystem only (no consensus
+  lease across independent hosts), managed windows are capped at 64 with no archive, reminder/escalation/webhook
+  transports remain caller-supplied callbacks, callback token rotation has no expiry or audit trail, and the D-O3
+  experiment coverage gates, Workbench/AI endpoint ablations and npm release remain open.
+
 ## D-N6dd corrections (shared release approval and declaration ledgers)
 
 - **Store locking.** `ExtensionReleaseGateStore` and `ExtensionReleaseHistoryStore` reuse

@@ -9,6 +9,7 @@ import {
   ExtensionReleaseGateStore,
   MAX_EXTENSION_RELEASE_GATE_RECORDS,
   appendExtensionReleaseGateRecord,
+  cloneExtensionReleaseGateFreezeWindow,
   decideExtensionReleaseGate,
   extensionReleaseGateFrozenUntil,
   extensionReleaseGateRecordFrozenUntil,
@@ -16,6 +17,7 @@ import {
   parseExtensionReleaseGateCallbackBody,
   parseExtensionReleaseGateDecisionBody,
   parseExtensionReleaseGatePolicy,
+  parseExtensionReleaseGateRetryPolicy,
   releaseGateConditionFacts,
   replaceExtensionReleaseGateRecord,
   type ExtensionReleaseGateChange,
@@ -2259,6 +2261,300 @@ test('release gate store update serializes shared ledger writes and validates lo
       readdirSync(dir).filter((name) => name.includes('.tmp')),
       [],
     );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate retry budgets materialize defaults and validate their closed shape', () => {
+  const defaults = parseExtensionReleaseGateRetryPolicy(undefined, 'retry');
+  assert.deepEqual(defaults, { maxAttempts: 3, backoffMs: 1_000 });
+  assert.equal(Object.isFrozen(defaults), true);
+  assert.deepEqual(parseExtensionReleaseGateRetryPolicy(null, 'retry'), defaults);
+  assert.deepEqual(parseExtensionReleaseGateRetryPolicy({}, 'retry'), defaults);
+  assert.deepEqual(parseExtensionReleaseGateRetryPolicy({ maxAttempts: 1 }, 'retry'), {
+    maxAttempts: 1,
+    backoffMs: 1_000,
+  });
+  assert.deepEqual(parseExtensionReleaseGateRetryPolicy({ backoffMs: 0 }, 'retry'), {
+    maxAttempts: 3,
+    backoffMs: 0,
+  });
+  assert.deepEqual(
+    parseExtensionReleaseGateRetryPolicy({ maxAttempts: 10, backoffMs: 3_600_000 }, 'retry'),
+    { maxAttempts: 10, backoffMs: 3_600_000 },
+  );
+  for (const bad of [[], 'retry', 7, true]) {
+    assert.throws(
+      () => parseExtensionReleaseGateRetryPolicy(bad, 'custom.retry'),
+      (error: unknown) =>
+        error instanceof ConfigError && error.path === 'custom.retry',
+    );
+  }
+  assert.throws(
+    () => parseExtensionReleaseGateRetryPolicy({ maxAttempts: 1, extra: true }, 'custom.retry'),
+    (error: unknown) =>
+      error instanceof ConfigError && error.path === 'custom.retry.extra',
+  );
+  for (const maxAttempts of [0, 11, 1.5, -1, '3', null]) {
+    assert.throws(
+      () => parseExtensionReleaseGateRetryPolicy({ maxAttempts }, 'custom.retry'),
+      (error: unknown) =>
+        error instanceof ConfigError && error.path === 'custom.retry.maxAttempts',
+    );
+  }
+  for (const backoffMs of [-1, 3_600_001, 1.5, '1000', null]) {
+    assert.throws(
+      () => parseExtensionReleaseGateRetryPolicy({ backoffMs }, 'custom.retry'),
+      (error: unknown) =>
+        error instanceof ConfigError && error.path === 'custom.retry.backoffMs',
+    );
+  }
+});
+
+test('release gate freeze window cloning preserves every variant', () => {
+  assert.deepEqual(cloneExtensionReleaseGateFreezeWindow({ startAt: 1, endAt: 2 }), {
+    startAt: 1,
+    endAt: 2,
+  });
+  const dated = { startAt: 1, endAt: 2, slots: ['ai'] };
+  const datedCopy = cloneExtensionReleaseGateFreezeWindow(dated);
+  assert.deepEqual(datedCopy, dated);
+  assert.notEqual(datedCopy.slots, dated.slots);
+  assert.deepEqual(
+    cloneExtensionReleaseGateFreezeWindow({ days: [1, 2], startMinute: 0, endMinute: 60 }),
+    { days: [1, 2], startMinute: 0, endMinute: 60 },
+  );
+  const weekly = {
+    days: [0, 6],
+    startMinute: 10,
+    endMinute: 20,
+    timezone: 'Europe/Berlin',
+    slots: ['monitor'],
+  };
+  const weeklyCopy = cloneExtensionReleaseGateFreezeWindow(weekly);
+  assert.deepEqual(weeklyCopy, weekly);
+  assert.notEqual(weeklyCopy.days, weekly.days);
+  assert.notEqual(weeklyCopy.slots, weekly.slots);
+});
+
+test('release gate record parsing keeps retry and per-recipient webhook delivery state', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-gate-retry-records-'));
+  const file = join(dir, 'gate.json');
+  const store = new ExtensionReleaseGateStore({ file, lockTimeoutMs: 50 });
+  const manifest = '/srv/releases.json';
+  try {
+    const validRetry = record({
+      id: 'retry-state',
+      expiresAt: 1_000,
+      reminderRetry: { attempts: 2, nextAttemptAt: 500 },
+      escalationRetry: { level: 1, attempts: 1, nextAttemptAt: 600 },
+      webhookDeliveries: [
+        { recipient: 0, attempts: 1 },
+        { recipient: 1, attempts: 2, deliveredAt: 700 },
+      ],
+    });
+    const validSecond = record({
+      id: 'retry-done',
+      expiresAt: 1_000,
+      escalatedLevel: 1,
+      escalatedAt: 400,
+      reminderRetry: { attempts: 3 },
+      escalationRetry: { level: 2, attempts: 2 },
+      webhookDeliveries: [
+        { recipient: 0, attempts: 0, nextAttemptAt: 200 },
+        { recipient: 1, attempts: 3 },
+      ],
+    });
+    const retryRecords: unknown[] = [
+      record({ id: 'rem-null', expiresAt: 1_000, reminderRetry: null as never }),
+      record({ id: 'rem-array', expiresAt: 1_000, reminderRetry: [] as never }),
+      record({
+        id: 'rem-extra',
+        expiresAt: 1_000,
+        reminderRetry: { attempts: 1, nextAttemptAt: 200, extra: true } as never,
+      }),
+      record({ id: 'rem-no-expiry', reminderRetry: { attempts: 1 } }),
+      record({
+        id: 'rem-reminded',
+        expiresAt: 1_000,
+        remindedAt: 200,
+        reminderRetry: { attempts: 1 },
+      }),
+      record({
+        id: 'esc-null',
+        expiresAt: 1_000,
+        escalationRetry: null as never,
+      }),
+      record({
+        id: 'esc-array',
+        expiresAt: 1_000,
+        escalationRetry: [] as never,
+      }),
+      record({
+        id: 'esc-extra',
+        expiresAt: 1_000,
+        escalationRetry: { level: 1, attempts: 1, extra: true } as never,
+      }),
+      record({ id: 'esc-no-expiry', escalationRetry: { level: 1, attempts: 1 } }),
+      record({
+        id: 'esc-level-covered',
+        expiresAt: 1_000,
+        escalatedLevel: 1,
+        escalatedAt: 500,
+        escalationRetry: { level: 1, attempts: 1 },
+      }),
+      record({
+        id: 'webhook-string',
+        webhookDeliveries: 'state' as never,
+      }),
+      record({
+        id: 'webhook-empty',
+        webhookDeliveries: [],
+      }),
+      record({
+        id: 'webhook-too-many',
+        webhookDeliveries: Array.from({ length: 9 }, (_, recipient) => ({
+          recipient,
+          attempts: 1,
+        })),
+      }),
+      record({
+        id: 'webhook-duplicate',
+        webhookDeliveries: [
+          { recipient: 0, attempts: 1 },
+          { recipient: 0, attempts: 2 },
+        ],
+      }),
+      record({
+        id: 'webhook-null-entry',
+        webhookDeliveries: [null as never],
+      }),
+      record({
+        id: 'webhook-extra-entry',
+        webhookDeliveries: [{ recipient: 0, attempts: 1, extra: true } as never],
+      }),
+      record({
+        id: 'webhook-both',
+        webhookDeliveries: [{ recipient: 0, attempts: 1, nextAttemptAt: 200, deliveredAt: 300 }],
+      }),
+    ];
+    for (const attempts of [0, 11, 1.5, true]) {
+      retryRecords.push(
+        record({
+          id: `rem-attempts-${String(attempts)}`,
+          expiresAt: 1_000,
+          reminderRetry: { attempts: attempts as number },
+        }),
+      );
+    }
+    for (const nextAttemptAt of [-1, 99, 100.5, 'x']) {
+      retryRecords.push(
+        record({
+          id: `rem-next-${String(nextAttemptAt)}`,
+          expiresAt: 1_000,
+          reminderRetry: { attempts: 1, nextAttemptAt: nextAttemptAt as number },
+        }),
+      );
+    }
+    for (const level of [0, 9, 1.5, '1']) {
+      retryRecords.push(
+        record({
+          id: `esc-level-${String(level)}`,
+          expiresAt: 1_000,
+          escalationRetry: { level: level as number, attempts: 1 },
+        }),
+      );
+    }
+    for (const attempts of [0, 11, 1.5]) {
+      retryRecords.push(
+        record({
+          id: `esc-attempts-${String(attempts)}`,
+          expiresAt: 1_000,
+          escalationRetry: { level: 1, attempts },
+        }),
+      );
+    }
+    for (const nextAttemptAt of [-1, 99, 100.5, 'x']) {
+      retryRecords.push(
+        record({
+          id: `esc-next-${String(nextAttemptAt)}`,
+          expiresAt: 1_000,
+          escalationRetry: { level: 1, attempts: 1, nextAttemptAt: nextAttemptAt as number },
+        }),
+      );
+    }
+    for (const recipient of [-1, 8, 1.5, '0']) {
+      retryRecords.push(
+        record({
+          id: `webhook-recipient-${String(recipient)}`,
+          webhookDeliveries: [{ recipient: recipient as number, attempts: 1 }],
+        }),
+      );
+    }
+    for (const attempts of [-1, 11, 1.5, '1', null]) {
+      retryRecords.push(
+        record({
+          id: `webhook-attempts-${String(attempts)}`,
+          webhookDeliveries: [{ recipient: 0, attempts: attempts as number }],
+        }),
+      );
+    }
+    for (const nextAttemptAt of [-1, 99, 100.5, 'x']) {
+      retryRecords.push(
+        record({
+          id: `webhook-next-${String(nextAttemptAt)}`,
+          webhookDeliveries: [{ recipient: 0, attempts: 1, nextAttemptAt: nextAttemptAt as number }],
+        }),
+      );
+    }
+    for (const deliveredAt of [-1, 99, 1_001, 100.5, 'x']) {
+      retryRecords.push(
+        record({
+          id: `webhook-delivered-${String(deliveredAt)}`,
+          expiresAt: 1_000,
+          webhookDeliveries: [{ recipient: 0, attempts: 1, deliveredAt: deliveredAt as number }],
+        }),
+      );
+    }
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: EXTENSION_RELEASE_GATE_SCHEMA,
+        manifest,
+        records: [...retryRecords, validRetry, validSecond],
+      }),
+      'utf8',
+    );
+    const kept = store.read(manifest);
+    assert.deepEqual(kept, [validRetry, validSecond]);
+    assert.notEqual(kept[0]?.reminderRetry, validRetry.reminderRetry);
+    assert.notEqual(kept[0]?.escalationRetry, validRetry.escalationRetry);
+    assert.notEqual(kept[0]?.webhookDeliveries, validRetry.webhookDeliveries);
+    assert.notEqual(kept[0]?.webhookDeliveries?.[0], validRetry.webhookDeliveries?.[0]);
+    assert.deepEqual(kept[1]?.webhookDeliveries, validSecond.webhookDeliveries);
+
+    const updated = store.update(manifest, () => ({
+      records: [validRetry, validSecond],
+      result: 'stored',
+    }));
+    assert.equal(updated, 'stored');
+    assert.deepEqual(store.read(manifest), [validRetry, validSecond]);
+
+    const openDeadline = record({
+      id: 'open-delivery',
+      webhookDeliveries: [{ recipient: 0, attempts: 1, deliveredAt: 150 }],
+    });
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: EXTENSION_RELEASE_GATE_SCHEMA,
+        manifest,
+        records: [openDeadline],
+      }),
+      'utf8',
+    );
+    assert.deepEqual(store.read(manifest), [openDeadline]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

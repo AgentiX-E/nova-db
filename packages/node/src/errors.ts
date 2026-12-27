@@ -236,6 +236,7 @@ export type NovaErrorCode =
   | 'E_EXTENSION_RELEASE_FROZEN'
   | 'E_EXTENSION_RELEASE_CALLBACK_UNAVAILABLE'
   | 'E_EXTENSION_RELEASE_STORE_FAILED'
+  | 'E_EXTENSION_RELEASE_FREEZE_WINDOW_EXISTS'
   | 'E_EXTENSION_LIFECYCLE_UNAVAILABLE'
   | 'E_EXTENSION_LIFECYCLE_UNKNOWN_SLOT'
   | 'E_EXTENSION_LIFECYCLE_UNKNOWN_VERSION'
@@ -636,6 +637,11 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
     status: 500,
     title: 'Persisted extension release ledger could not be read or written',
     retryable: true,
+  },
+  E_EXTENSION_RELEASE_FREEZE_WINDOW_EXISTS: {
+    status: 409,
+    title: 'Extension release freeze window already exists',
+    retryable: false,
   },
   E_EXTENSION_RELEASE_CALLBACK_UNAVAILABLE: {
     status: 503,

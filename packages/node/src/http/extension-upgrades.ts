@@ -81,20 +81,25 @@ import {
   EXTENSION_RELEASE_GATE_FILE,
   EXTENSION_RELEASE_GATE_SCHEMA,
   EXTENSION_RELEASE_GATE_STATES,
+  MAX_EXTENSION_RELEASE_GATE_CALLBACK_TOKENS,
   MAX_EXTENSION_RELEASE_GATE_MAJOR,
   MAX_EXTENSION_RELEASE_GATE_QUORUM,
   MAX_EXTENSION_RELEASE_GATE_RECORDS,
+  MAX_EXTENSION_RELEASE_GATE_RETRY_BACKOFF_MS,
   MAX_EXTENSION_RELEASE_GATE_RULES,
   MAX_EXTENSION_RELEASE_GATE_TTL_MS,
+  MAX_EXTENSION_RELEASE_GATE_WEBHOOK_RECIPIENTS,
   MIN_EXTENSION_RELEASE_GATE_TTL_MS,
   ExtensionReleaseGateStore,
   appendExtensionReleaseGateRecord,
+  cloneExtensionReleaseGateFreezeWindow,
   decideExtensionReleaseGate,
   extensionReleaseGateRecordFrozenUntil,
   findExtensionReleaseGateRecord,
   parseExtensionReleaseGateCallbackBody,
   parseExtensionReleaseGateDecisionBody,
   parseExtensionReleaseGatePolicy,
+  parseExtensionReleaseGateRetryPolicy,
   replaceExtensionReleaseGateRecord,
   type ExtensionReleaseGateAction,
   type ExtensionReleaseGateCallbackBody,
@@ -104,15 +109,26 @@ import {
   type ExtensionReleaseGateDocument,
   type ExtensionReleaseGatePolicy,
   type ExtensionReleaseGateRecord,
+  type ExtensionReleaseGateRetryPolicy,
   type ExtensionReleaseGateRule,
   type ExtensionReleaseGateRuleSummary,
   type ExtensionReleaseGateSignoff,
   type ExtensionReleaseGateState,
   type ExtensionReleaseGateStoreOptions,
   type ExtensionReleaseGateSummary,
+  type ExtensionReleaseGateWebhookDelivery,
   type ResolvedExtensionReleaseGatePolicy,
+  type ResolvedExtensionReleaseGateRetryPolicy,
   type ResolvedExtensionReleaseGateRule,
 } from './release-gate.ts';
+import {
+  ExtensionReleaseFreezeWindowStore,
+  MAX_EXTENSION_RELEASE_FREEZE_WINDOWS,
+  cloneExtensionReleaseFreezeWindowRecord,
+  parseExtensionReleaseFreezeWindowCreateBody,
+  parseExtensionReleaseFreezeWindowToggleBody,
+  type ExtensionReleaseFreezeWindowRecord,
+} from './release-freeze-windows.ts';
 
 /** The extension families a NovaDB node server can run, in capability order. */
 export const EXTENSION_SLOT_IDS: readonly string[] = Object.freeze([
@@ -142,6 +158,7 @@ const RELEASE_OPTION_KEYS = new Set([
   'escalation',
   'webhook',
   'callbackToken',
+  'retry',
 ]);
 const MAX_CALLBACK_TOKEN_LENGTH = 256;
 const RELEASE_REFRESH_KEYS = new Set(['force']);
@@ -222,6 +239,11 @@ export interface ExtensionUpgradeSurfaceOptions {
    */
   readonly releaseGateFile?: string | null;
   /**
+   * Durable checkpoint of operator-managed freeze windows. Omitted or `null`
+   * keeps managed freeze windows in memory only.
+   */
+  readonly releaseFreezeWindowsFile?: string | null;
+  /**
    * Callback invoked once per pending approval when its deadline enters the
    * policy's `remindBeforeMs` lead time. Omitted or `null` disables reminders.
    */
@@ -232,15 +254,22 @@ export interface ExtensionUpgradeSurfaceOptions {
    */
   readonly releaseGateEscalation?: ReleaseGateEscalationCallback | null;
   /**
-   * Callback invoked once when a pending approval opens, so an external
-   * approval system can be notified. Omitted or `null` disables webhooks.
+   * Callback (or ordered list of recipient callbacks) invoked when a pending
+   * approval opens, so external approval systems can be notified. Omitted or
+   * `null` disables webhooks.
    */
-  readonly releaseGateWebhook?: ReleaseGateWebhookCallback | null;
+  readonly releaseGateWebhook?: ReleaseGateWebhookCallback | readonly ReleaseGateWebhookCallback[] | null;
   /**
-   * Shared bearer secret required by the inbound approval callback route.
-   * Omitted or `null` keeps the callback route unavailable.
+   * Retry budget for reminder, escalation and webhook deliveries. Omitted or
+   * `null` applies the defaults (3 attempts, 1000 ms base backoff).
    */
-  readonly releaseGateCallbackToken?: string | null;
+  readonly releaseGateRetry?: ExtensionReleaseGateRetryPolicy | null;
+  /**
+   * Shared bearer secret (or rotation list of secrets) accepted by the inbound
+   * approval callback route. Omitted or `null` keeps the callback route
+   * unavailable.
+   */
+  readonly releaseGateCallbackToken?: string | readonly string[] | null;
   /** Clock used for audit timestamps and lease transitions; defaults to `Date.now`. */
   readonly now?: () => number;
 }
@@ -339,10 +368,12 @@ export interface ExtensionReleaseOptions {
   readonly reminder?: ReleaseGateReminderCallback | null;
   /** Optional escalation callback for pending approvals nearing their deadline. */
   readonly escalation?: ReleaseGateEscalationCallback | null;
-  /** Optional outbound webhook callback for newly opened pending approvals. */
-  readonly webhook?: ReleaseGateWebhookCallback | null;
-  /** Optional shared secret authenticating inbound approval callbacks. */
-  readonly callbackToken?: string | null;
+  /** Optional outbound webhook callback or recipient list for newly opened pending approvals. */
+  readonly webhook?: ReleaseGateWebhookCallback | readonly ReleaseGateWebhookCallback[] | null;
+  /** Optional shared secret or rotation list authenticating inbound approval callbacks. */
+  readonly callbackToken?: string | readonly string[] | null;
+  /** Optional retry budget for reminder, escalation and webhook deliveries. */
+  readonly retry?: ExtensionReleaseGateRetryPolicy | null;
 }
 
 /** Parsed `POST /control/extensions/releases/refresh` request body. */
@@ -467,8 +498,11 @@ interface ExtensionReleaseJournal {
 interface ExtensionReleaseGateRuntime {
   readonly policy: ResolvedExtensionReleaseGatePolicy;
   readonly store: ExtensionReleaseGateStore | null;
+  readonly windowStore: ExtensionReleaseFreezeWindowStore | null;
+  readonly retry: ResolvedExtensionReleaseGateRetryPolicy;
   readonly manifest: string;
   records: ExtensionReleaseGateRecord[];
+  windows: ExtensionReleaseFreezeWindowRecord[];
 }
 
 function declarationMap(
@@ -930,6 +964,85 @@ export function translateExtensionReleaseError(error: unknown): unknown {
   return error;
 }
 
+/**
+ * Validate an outbound webhook option: a single callback, a non-empty ordered
+ * list of recipient callbacks, or absent. Returns frozen normalized recipients.
+ */
+function parseReleaseWebhookList(
+  value: unknown,
+  path: string,
+): readonly ReleaseGateWebhookCallback[] | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'function') return Object.freeze([value as ReleaseGateWebhookCallback]);
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new ConfigError(path, 'must be a function, a non-empty array of functions, or null');
+  }
+  if (value.length > MAX_EXTENSION_RELEASE_GATE_WEBHOOK_RECIPIENTS) {
+    throw new ConfigError(
+      path,
+      `must contain at most ${MAX_EXTENSION_RELEASE_GATE_WEBHOOK_RECIPIENTS} recipients`,
+    );
+  }
+  const recipients: ReleaseGateWebhookCallback[] = [];
+  for (const [index, entry] of value.entries()) {
+    if (typeof entry !== 'function') {
+      throw new ConfigError(`${path}[${index}]`, 'must be a function');
+    }
+    recipients.push(entry as ReleaseGateWebhookCallback);
+  }
+  return Object.freeze(recipients);
+}
+
+/** Validate the server-level webhook option while preserving its single/list shape. */
+function parseReleaseWebhookOption(
+  value: unknown,
+  path: string,
+): ReleaseGateWebhookCallback | readonly ReleaseGateWebhookCallback[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === 'function') return value as ReleaseGateWebhookCallback;
+  return parseReleaseWebhookList(value, path)!;
+}
+
+/**
+ * Validate an inbound callback secret option: one non-empty token or a
+ * rotation list of distinct tokens of at most 256 characters and 8 entries.
+ */
+function parseReleaseCallbackTokenList(
+  value: unknown,
+  path: string,
+): readonly string[] | null {
+  if (value === undefined || value === null) return null;
+  const raw = typeof value === 'string' ? [value] : value;
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new ConfigError(path, 'must be a non-empty string, a non-empty array of strings, or null');
+  }
+  if (raw.length > MAX_EXTENSION_RELEASE_GATE_CALLBACK_TOKENS) {
+    throw new ConfigError(
+      path,
+      `must contain at most ${MAX_EXTENSION_RELEASE_GATE_CALLBACK_TOKENS} tokens`,
+    );
+  }
+  const tokens: string[] = [];
+  for (const [index, entry] of raw.entries()) {
+    const entryPath = typeof value === 'string' ? path : `${path}[${index}]`;
+    if (
+      typeof entry !== 'string' ||
+      entry.length === 0 ||
+      entry.length > MAX_CALLBACK_TOKEN_LENGTH
+    ) {
+      throw new ConfigError(
+        entryPath,
+        `must be a non-empty string of at most ${MAX_CALLBACK_TOKEN_LENGTH} characters`,
+      );
+    }
+    if (tokens.includes(entry)) {
+      throw new ConfigError(entryPath, 'must not repeat tokens');
+    }
+    tokens.push(entry);
+  }
+  return Object.freeze(tokens);
+}
+
 /** Validate and freeze the server-level `extensionReleases` option. */
 export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOptions | null {
   if (value === undefined) return null;
@@ -1002,28 +1115,21 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
     escalation = rawEscalation as ReleaseGateEscalationCallback;
   }
   const rawWebhook = value['webhook'];
-  let webhook: ReleaseGateWebhookCallback | undefined;
-  if (rawWebhook !== undefined && rawWebhook !== null) {
-    if (typeof rawWebhook !== 'function') {
-      throw new ConfigError('extensionReleases.webhook', 'must be a function or null');
-    }
-    webhook = rawWebhook as ReleaseGateWebhookCallback;
-  }
+  const webhook = parseReleaseWebhookOption(rawWebhook, 'extensionReleases.webhook');
   const rawCallbackToken = value['callbackToken'];
-  let callbackToken: string | undefined;
+  let callbackToken: string | readonly string[] | undefined;
   if (rawCallbackToken !== undefined && rawCallbackToken !== null) {
-    if (
-      typeof rawCallbackToken !== 'string' ||
-      rawCallbackToken.length === 0 ||
-      rawCallbackToken.length > MAX_CALLBACK_TOKEN_LENGTH
-    ) {
-      throw new ConfigError(
-        'extensionReleases.callbackToken',
-        `must be a non-empty string of at most ${MAX_CALLBACK_TOKEN_LENGTH} characters or null`,
-      );
-    }
-    callbackToken = rawCallbackToken;
+    const tokens = parseReleaseCallbackTokenList(
+      rawCallbackToken,
+      'extensionReleases.callbackToken',
+    )!;
+    callbackToken = typeof rawCallbackToken === 'string' ? rawCallbackToken : tokens;
   }
+  const rawRetry = value['retry'];
+  const retry =
+    rawRetry === undefined || rawRetry === null
+      ? undefined
+      : parseExtensionReleaseGateRetryPolicy(rawRetry, 'extensionReleases.retry');
   return Object.freeze({
     manifest,
     ...(parsedPollMs === undefined ? {} : { pollMs: parsedPollMs }),
@@ -1032,6 +1138,7 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
     ...(escalation === undefined ? {} : { escalation }),
     ...(webhook === undefined ? {} : { webhook }),
     ...(callbackToken === undefined ? {} : { callbackToken }),
+    ...(retry === undefined ? {} : { retry }),
   });
 }
 
@@ -1055,10 +1162,12 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
   readonly historyFile: string | null;
   readonly gate: ResolvedExtensionReleaseGatePolicy | null;
   readonly gateFile: string | null;
+  readonly freezeWindowsFile: string | null;
   readonly reminder: ReleaseGateReminderCallback | null;
   readonly escalation: ReleaseGateEscalationCallback | null;
-  readonly webhook: ReleaseGateWebhookCallback | null;
-  readonly callbackToken: string | null;
+  readonly webhooks: readonly ReleaseGateWebhookCallback[];
+  readonly retry: ResolvedExtensionReleaseGateRetryPolicy;
+  readonly tokens: readonly string[];
 } {
   const manifest = options.releaseManifest;
   if (
@@ -1109,6 +1218,17 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
       'must be a non-empty string or null',
     );
   }
+  const freezeWindowsFile = options.releaseFreezeWindowsFile;
+  if (
+    freezeWindowsFile !== undefined &&
+    freezeWindowsFile !== null &&
+    (typeof freezeWindowsFile !== 'string' || freezeWindowsFile.length === 0)
+  ) {
+    throw new ConfigError(
+      'extensionUpgrades.releaseFreezeWindowsFile',
+      'must be a non-empty string or null',
+    );
+  }
   const reminder = options.releaseGateReminder;
   if (reminder !== undefined && reminder !== null && typeof reminder !== 'function') {
     throw new ConfigError('extensionUpgrades.releaseGateReminder', 'must be a function or null');
@@ -1120,33 +1240,30 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
       'must be a function or null',
     );
   }
-  const webhook = options.releaseGateWebhook;
-  if (webhook !== undefined && webhook !== null && typeof webhook !== 'function') {
-    throw new ConfigError('extensionUpgrades.releaseGateWebhook', 'must be a function or null');
-  }
-  const callbackToken = options.releaseGateCallbackToken;
-  if (
-    callbackToken !== undefined &&
-    callbackToken !== null &&
-    (typeof callbackToken !== 'string' ||
-      callbackToken.length === 0 ||
-      callbackToken.length > MAX_CALLBACK_TOKEN_LENGTH)
-  ) {
-    throw new ConfigError(
+  const webhooks =
+    parseReleaseWebhookList(options.releaseGateWebhook, 'extensionUpgrades.releaseGateWebhook') ??
+    [];
+  const retry = parseExtensionReleaseGateRetryPolicy(
+    options.releaseGateRetry,
+    'extensionUpgrades.releaseGateRetry',
+  );
+  const tokens =
+    parseReleaseCallbackTokenList(
+      options.releaseGateCallbackToken,
       'extensionUpgrades.releaseGateCallbackToken',
-      `must be a non-empty string of at most ${MAX_CALLBACK_TOKEN_LENGTH} characters or null`,
-    );
-  }
+    ) ?? [];
   return {
     manifest: manifest ?? null,
     pollMs,
     historyFile: historyFile ?? null,
     gate,
     gateFile: gateFile ?? null,
+    freezeWindowsFile: freezeWindowsFile ?? null,
     reminder: reminder ?? null,
     escalation: escalation ?? null,
-    webhook: webhook ?? null,
-    callbackToken: callbackToken ?? null,
+    webhooks,
+    retry,
+    tokens,
   };
 }
 
@@ -1161,6 +1278,30 @@ function cloneReleaseGateRecordView(
       ? {}
       : { callbackReceipts: record.callbackReceipts.map((entry) => ({ ...entry })) }),
   };
+}
+
+/** Exponential backoff instant after `attempts` failed delivery attempts. */
+function releaseGateRetryAt(
+  retry: ResolvedExtensionReleaseGateRetryPolicy,
+  now: number,
+  attempts: number,
+): number {
+  const delay = Math.min(
+    retry.backoffMs * 2 ** (attempts - 1),
+    MAX_EXTENSION_RELEASE_GATE_RETRY_BACKOFF_MS,
+  );
+  return now + delay;
+}
+
+/** Replace or append one recipient's webhook delivery, ordered by recipient. */
+function mergeWebhookDeliveries(
+  existing: readonly ExtensionReleaseGateWebhookDelivery[] | undefined,
+  entry: ExtensionReleaseGateWebhookDelivery,
+): ExtensionReleaseGateWebhookDelivery[] {
+  const merged = (existing ?? []).filter((item) => item.recipient !== entry.recipient);
+  merged.push(entry);
+  merged.sort((left, right) => left.recipient - right.recipient);
+  return merged;
 }
 
 /** Constant-time comparison of one presented token with the configured callback secret. */
@@ -1213,8 +1354,8 @@ export class ExtensionUpgradeSurface {
   readonly #releaseGate: ExtensionReleaseGateRuntime | null;
   readonly #releaseGateReminder: ReleaseGateReminderCallback | null;
   readonly #releaseGateEscalation: ReleaseGateEscalationCallback | null;
-  readonly #releaseGateWebhook: ReleaseGateWebhookCallback | null;
-  readonly #releaseGateCallbackToken: string | null;
+  readonly #releaseGateWebhooks: readonly ReleaseGateWebhookCallback[];
+  readonly #releaseGateCallbackTokens: readonly string[];
   #reminderRun: Promise<number> | null = null;
   #escalationRun: Promise<number> | null = null;
   #webhookRun: Promise<number> | null = null;
@@ -1240,8 +1381,8 @@ export class ExtensionUpgradeSurface {
     const release = parseSurfaceReleaseOptions(options);
     this.#releaseGateReminder = release.reminder;
     this.#releaseGateEscalation = release.escalation;
-    this.#releaseGateWebhook = release.webhook;
-    this.#releaseGateCallbackToken = release.callbackToken;
+    this.#releaseGateWebhooks = release.webhooks;
+    this.#releaseGateCallbackTokens = release.tokens;
     this.#now = options.now ?? Date.now;
     this.#audit =
       options.auditFile === undefined || options.auditFile === null
@@ -1360,14 +1501,21 @@ export class ExtensionUpgradeSurface {
       manifest === null || release.gate === null || release.gateFile === null
         ? null
         : new ExtensionReleaseGateStore({ file: release.gateFile });
+    const windowStore =
+      manifest === null || release.gate === null || release.freezeWindowsFile === null
+        ? null
+        : new ExtensionReleaseFreezeWindowStore({ file: release.freezeWindowsFile });
     this.#releaseGate =
       manifest === null || release.gate === null
         ? null
         : {
             policy: release.gate,
             store: gateStore,
+            windowStore,
+            retry: release.retry,
             manifest,
             records: gateStore === null ? [] : [...gateStore.read(manifest)],
+            windows: windowStore === null ? [] : [...windowStore.read(manifest)],
           };
     this.#release =
       manifest === null
@@ -1473,7 +1621,7 @@ export class ExtensionUpgradeSurface {
         current.declarations,
         current.acceptedAt,
       );
-      const decision = decideExtensionReleaseGate(gate.policy, records, {
+      const decision = decideExtensionReleaseGate(this.#effectiveGatePolicy(gate), records, {
         slotId,
         version,
         entry,
@@ -1588,6 +1736,19 @@ export class ExtensionUpgradeSurface {
     gate.records = [...gate.store.read(gate.manifest)];
   }
 
+  /** Reload managed freeze windows from the shared checkpoint when configured. */
+  #syncReleaseWindows(gate: ExtensionReleaseGateRuntime): void {
+    if (gate.windowStore === null) return;
+    gate.windows = [...gate.windowStore.read(gate.manifest)];
+  }
+
+  /** Effective gate policy with enabled managed freeze windows merged in. */
+  #effectiveGatePolicy(gate: ExtensionReleaseGateRuntime): ResolvedExtensionReleaseGatePolicy {
+    const managed = gate.windows.filter((record) => record.enabled).map((record) => record.window);
+    if (managed.length === 0) return gate.policy;
+    return { ...gate.policy, freezeWindows: [...gate.policy.freezeWindows, ...managed] };
+  }
+
   /**
    * Run one gate mutation against a fresh view of the shared checkpoint. With
    * a checkpoint configured the callback runs under the cross-process ledger
@@ -1609,8 +1770,35 @@ export class ExtensionUpgradeSurface {
     }
     return gate.store.update(gate.manifest, (current) => {
       gate.records = [...current];
+      this.#syncReleaseWindows(gate);
       const outcome = mutate(current);
       if (outcome.records !== null) gate.records = [...outcome.records];
+      return outcome;
+    });
+  }
+
+  /**
+   * Run one managed freeze window mutation against a fresh view of the shared
+   * checkpoint. With a checkpoint configured the callback runs under the
+   * cross-process ledger lock and its replacement windows are written
+   * atomically; without one the mutation stays in memory.
+   */
+  #windowTransaction<T>(
+    gate: ExtensionReleaseGateRuntime,
+    mutate: (windows: readonly ExtensionReleaseFreezeWindowRecord[]) => {
+      readonly windows: readonly ExtensionReleaseFreezeWindowRecord[];
+      readonly result: T;
+    },
+  ): T {
+    if (gate.windowStore === null) {
+      const outcome = mutate(gate.windows);
+      gate.windows = [...outcome.windows];
+      return outcome.result;
+    }
+    return gate.windowStore.update(gate.manifest, (current) => {
+      gate.windows = [...current];
+      const outcome = mutate(current);
+      gate.windows = [...outcome.windows];
       return outcome;
     });
   }
@@ -1915,20 +2103,15 @@ export class ExtensionUpgradeSurface {
               escalations: this.#releaseGate.policy.escalations.map((step) => ({
                 beforeMs: step.beforeMs,
               })),
-              freezeWindows: this.#releaseGate.policy.freezeWindows.map((window) =>
-                'startAt' in window
-                  ? {
-                      startAt: window.startAt,
-                      endAt: window.endAt,
-                      ...(window.slots === undefined ? {} : { slots: [...window.slots] }),
-                    }
-                  : {
-                      days: [...window.days],
-                      startMinute: window.startMinute,
-                      endMinute: window.endMinute,
-                      ...(window.timezone === undefined ? {} : { timezone: window.timezone }),
-                      ...(window.slots === undefined ? {} : { slots: [...window.slots] }),
-                    },
+              retry: {
+                maxAttempts: this.#releaseGate.retry.maxAttempts,
+                backoffMs: this.#releaseGate.retry.backoffMs,
+              },
+              freezeWindows: this.#releaseGate.policy.freezeWindows.map(
+                cloneExtensionReleaseGateFreezeWindow,
+              ),
+              managedFreezeWindows: this.#releaseGate.windows.map(
+                cloneExtensionReleaseFreezeWindowRecord,
               ),
               rules: this.#releaseGate.policy.rules.map((rule) => ({
                 actions: [...rule.actions],
@@ -1947,28 +2130,126 @@ export class ExtensionUpgradeSurface {
                 ...(rule.freezeWindows === undefined
                   ? {}
                   : {
-                      freezeWindows: rule.freezeWindows.map((window) =>
-                        'startAt' in window
-                          ? {
-                              startAt: window.startAt,
-                              endAt: window.endAt,
-                              ...(window.slots === undefined ? {} : { slots: [...window.slots] }),
-                            }
-                          : {
-                              days: [...window.days],
-                              startMinute: window.startMinute,
-                              endMinute: window.endMinute,
-                              ...(window.timezone === undefined
-                                ? {}
-                                : { timezone: window.timezone }),
-                              ...(window.slots === undefined ? {} : { slots: [...window.slots] }),
-                            },
+                      freezeWindows: rule.freezeWindows.map(
+                        cloneExtensionReleaseGateFreezeWindow,
                       ),
                     }),
               })),
               approvals: this.#releaseGate.records.map(cloneReleaseGateRecordView),
             },
     };
+  }
+
+  /**
+   * List operator-managed release freeze windows, oldest first. Returns an
+   * empty list when no approval gate is configured for this surface.
+   */
+  managedReleaseFreezeWindows(): readonly ExtensionReleaseFreezeWindowRecord[] {
+    const gate = this.#releaseGate;
+    if (gate === null) return [];
+    this.#syncReleaseWindows(gate);
+    return gate.windows.map(cloneExtensionReleaseFreezeWindowRecord);
+  }
+
+  /**
+   * Open one operator-managed freeze window on the shared control-plane
+   * ledger. The identifier must be unique inside the manifest scope; repeating
+   * it answers `E_EXTENSION_RELEASE_FREEZE_WINDOW_EXISTS`, exceeding the
+   * retained window limit answers `E_VALIDATION_FAILED`, and a missing gate
+   * answers `E_NOT_FOUND`. The new window starts enabled and persists its
+   * creation clock and optional label/actor.
+   */
+  createReleaseFreezeWindow(body: unknown): ExtensionReleaseFreezeWindowRecord {
+    const gate = this.#requireReleaseGate();
+    const parsed = parseExtensionReleaseFreezeWindowCreateBody(body);
+    const now = this.#now();
+    return this.#windowTransaction<ExtensionReleaseFreezeWindowRecord>(gate, (windows) => {
+      if (windows.some((entry) => entry.id === parsed.id)) {
+        throw new NovaError(
+          'E_EXTENSION_RELEASE_FREEZE_WINDOW_EXISTS',
+          `extension release freeze window ${parsed.id} already exists`,
+          { windowId: parsed.id },
+        );
+      }
+      if (windows.length >= MAX_EXTENSION_RELEASE_FREEZE_WINDOWS) {
+        throw new NovaError(
+          'E_VALIDATION_FAILED',
+          `at most ${MAX_EXTENSION_RELEASE_FREEZE_WINDOWS} managed release freeze windows are retained`,
+        );
+      }
+      const record: ExtensionReleaseFreezeWindowRecord = {
+        id: parsed.id,
+        window: parsed.window,
+        enabled: true,
+        createdAt: now,
+        ...(parsed.label === undefined ? {} : { label: parsed.label }),
+        ...(parsed.createdBy === undefined ? {} : { createdBy: parsed.createdBy }),
+      };
+      return {
+        windows: [...windows, record],
+        result: cloneExtensionReleaseFreezeWindowRecord(record),
+      };
+    });
+  }
+
+  /**
+   * Enable or disable one operator-managed freeze window without losing its
+   * definition. The toggle records `updatedAt` and an optional `updatedBy`
+   * actor; an unknown identifier answers `E_NOT_FOUND`.
+   */
+  setReleaseFreezeWindowEnabled(
+    windowId: string,
+    body: unknown,
+  ): ExtensionReleaseFreezeWindowRecord {
+    const gate = this.#requireReleaseGate();
+    const parsed = parseExtensionReleaseFreezeWindowToggleBody(body);
+    const now = this.#now();
+    return this.#windowTransaction<ExtensionReleaseFreezeWindowRecord>(gate, (windows) => {
+      const index = windows.findIndex((entry) => entry.id === windowId);
+      if (index === -1) {
+        throw new NovaError(
+          'E_NOT_FOUND',
+          `extension release freeze window ${windowId} is not known`,
+          { windowId },
+        );
+      }
+      const current = windows[index]!;
+      const { updatedAt: _updatedAt, updatedBy: _updatedBy, ...base } = current;
+      void _updatedAt;
+      void _updatedBy;
+      const updated: ExtensionReleaseFreezeWindowRecord = {
+        ...base,
+        enabled: parsed.enabled,
+        updatedAt: now,
+        ...(parsed.updatedBy === undefined ? {} : { updatedBy: parsed.updatedBy }),
+      };
+      return {
+        windows: windows.map((entry, entryIndex) => (entryIndex === index ? updated : entry)),
+        result: cloneExtensionReleaseFreezeWindowRecord(updated),
+      };
+    });
+  }
+
+  /**
+   * Delete one operator-managed freeze window and return the removed record.
+   * An unknown identifier answers `E_NOT_FOUND`.
+   */
+  deleteReleaseFreezeWindow(windowId: string): ExtensionReleaseFreezeWindowRecord {
+    const gate = this.#requireReleaseGate();
+    return this.#windowTransaction<ExtensionReleaseFreezeWindowRecord>(gate, (windows) => {
+      const current = windows.find((entry) => entry.id === windowId);
+      if (current === undefined) {
+        throw new NovaError(
+          'E_NOT_FOUND',
+          `extension release freeze window ${windowId} is not known`,
+          { windowId },
+        );
+      }
+      return {
+        windows: windows.filter((entry) => entry.id !== windowId),
+        result: cloneExtensionReleaseFreezeWindowRecord(current),
+      };
+    });
   }
 
   /**
@@ -2055,7 +2336,7 @@ export class ExtensionUpgradeSurface {
     if (outcome.kind === 'record') return cloneReleaseGateRecordView(outcome.record);
     // A freeze window holds the application back, not the sign-off: the
     // approved record waits and the next refresh outside the window applies it.
-    if (extensionReleaseGateRecordFrozenUntil(gate.policy, outcome.record, now) === null) {
+    if (extensionReleaseGateRecordFrozenUntil(this.#effectiveGatePolicy(gate), outcome.record, now) === null) {
       await this.#applyRelease(
         { slotId: outcome.record.slotId, version: outcome.record.toVersion },
         { entry: outcome.record.toEntry },
@@ -2168,6 +2449,11 @@ export class ExtensionUpgradeSurface {
       if (record.state !== 'pending' || record.expiresAt === undefined) continue;
       if (record.remindedAt !== undefined || now < record.requestedAt) continue;
       if (now < record.expiresAt - remindBeforeMs || now >= record.expiresAt) continue;
+      const retry = record.reminderRetry;
+      if (retry !== undefined) {
+        if (retry.nextAttemptAt === undefined || retry.attempts >= gate.retry.maxAttempts) continue;
+        if (now < retry.nextAttemptAt) continue;
+      }
       const payload: ExtensionReleaseGateReminder = {
         approvalId: record.id,
         slotId: record.slotId,
@@ -2184,6 +2470,7 @@ export class ExtensionUpgradeSurface {
       try {
         pending = reminder(payload);
       } catch {
+        this.#recordReminderFailure(gate, record.id, now);
         continue;
       } finally {
         this.#notifyingReminder = false;
@@ -2191,6 +2478,7 @@ export class ExtensionUpgradeSurface {
       try {
         await pending;
       } catch {
+        this.#recordReminderFailure(gate, record.id, now);
         continue;
       }
       const updated = this.#gateTransaction<boolean>(gate, (records) => {
@@ -2202,8 +2490,10 @@ export class ExtensionUpgradeSurface {
         ) {
           return { records: null, result: false };
         }
+        const { reminderRetry: _reminderRetry, ...base } = current;
+        void _reminderRetry;
         return {
-          records: replaceExtensionReleaseGateRecord(records, { ...current, remindedAt: now }),
+          records: replaceExtensionReleaseGateRecord(records, { ...base, remindedAt: now }),
           result: true,
         };
       });
@@ -2212,16 +2502,33 @@ export class ExtensionUpgradeSurface {
     return delivered;
   }
 
+  /** Persist one failed reminder attempt and its exponential backoff instant. */
+  #recordReminderFailure(gate: ExtensionReleaseGateRuntime, recordId: string, now: number): void {
+    this.#gateTransaction<void>(gate, (records) => {
+      const current = findExtensionReleaseGateRecord(records, recordId);
+      if (
+        current === undefined ||
+        current.state !== 'pending' ||
+        current.remindedAt !== undefined
+      ) {
+        return { records: null, result: undefined };
+      }
+      const attempts = (current.reminderRetry?.attempts ?? 0) + 1;
+      const retry =
+        attempts < gate.retry.maxAttempts
+          ? { attempts, nextAttemptAt: releaseGateRetryAt(gate.retry, now, attempts) }
+          : { attempts };
+      return {
+        records: replaceExtensionReleaseGateRecord(records, { ...current, reminderRetry: retry }),
+        result: undefined,
+      };
+    });
+  }
+
   /**
-   * Deliver the highest due escalation level for each pending release
-   * approval. A pending record with a captured deadline reaches level `n`
-   * once the clock is at or past `expiresAt - beforeMs` of that ordered step
-   * without reaching `expiresAt`; only the highest reached level is delivered,
-   * so levels missed while the clock jumped ahead are skipped instead of
-   * replayed. A successful callback records `escalatedLevel` and `escalatedAt`
-   * on the record and persists the checkpoint, while a failing callback leaves
-   * the record untouched so a later sweep retries it. Returns the number of
-   * delivered escalations; concurrent calls share one in-flight sweep.
+   * Deliver due escalation notifications for pending release approvals where
+   * the current clock has reached an escalation threshold past the record's
+   * last delivered level. Concurrent calls share one in-flight sweep.
    */
   async escalateReleaseGate(): Promise<number> {
     if (this.#notifyingEscalation) return 0;
@@ -2254,6 +2561,11 @@ export class ExtensionUpgradeSurface {
         if (now >= record.expiresAt - steps[index]!.beforeMs) reached = index + 1;
       }
       if (reached <= (record.escalatedLevel ?? 0)) continue;
+      const retry = record.escalationRetry;
+      if (retry !== undefined && retry.level === reached) {
+        if (retry.nextAttemptAt === undefined || retry.attempts >= gate.retry.maxAttempts) continue;
+        if (now < retry.nextAttemptAt) continue;
+      }
       const step = steps[reached - 1]!;
       const payload: ExtensionReleaseGateEscalation = {
         approvalId: record.id,
@@ -2273,6 +2585,7 @@ export class ExtensionUpgradeSurface {
       try {
         pending = escalation(payload);
       } catch {
+        this.#recordEscalationFailure(gate, record.id, reached, now);
         continue;
       } finally {
         this.#notifyingEscalation = false;
@@ -2280,6 +2593,7 @@ export class ExtensionUpgradeSurface {
       try {
         await pending;
       } catch {
+        this.#recordEscalationFailure(gate, record.id, reached, now);
         continue;
       }
       const updated = this.#gateTransaction<boolean>(gate, (records) => {
@@ -2291,9 +2605,11 @@ export class ExtensionUpgradeSurface {
         ) {
           return { records: null, result: false };
         }
+        const { escalationRetry: _escalationRetry, ...base } = current;
+        void _escalationRetry;
         return {
           records: replaceExtensionReleaseGateRecord(records, {
-            ...current,
+            ...base,
             escalatedLevel: reached,
             escalatedAt: now,
           }),
@@ -2305,14 +2621,47 @@ export class ExtensionUpgradeSurface {
     return delivered;
   }
 
+  /** Persist one failed escalation attempt for its already-reached level. */
+  #recordEscalationFailure(
+    gate: ExtensionReleaseGateRuntime,
+    recordId: string,
+    level: number,
+    now: number,
+  ): void {
+    this.#gateTransaction<void>(gate, (records) => {
+      const current = findExtensionReleaseGateRecord(records, recordId);
+      if (
+        current === undefined ||
+        current.state !== 'pending' ||
+        level <= (current.escalatedLevel ?? 0)
+      ) {
+        return { records: null, result: undefined };
+      }
+      const previous = current.escalationRetry;
+      const attempts =
+        (previous !== undefined && previous.level === level ? previous.attempts : 0) + 1;
+      const retry =
+        attempts < gate.retry.maxAttempts
+          ? {
+              level,
+              attempts,
+              nextAttemptAt: releaseGateRetryAt(gate.retry, now, attempts),
+            }
+          : { level, attempts };
+      return {
+        records: replaceExtensionReleaseGateRecord(records, {
+          ...current,
+          escalationRetry: retry,
+        }),
+        result: undefined,
+      };
+    });
+  }
+
   /**
-   * Deliver the outbound webhook once for each newly opened pending release
-   * approval. A pending record without a delivery timestamp whose opening time
-   * has been reached and whose deadline has not passed is delivered to the
-   * configured webhook callback; a successful delivery records `webhookAt` and
-   * persists the checkpoint, while a failing callback leaves the record
-   * untouched so a later sweep retries it. Returns the number of delivered
-   * webhooks; concurrent calls share one in-flight sweep.
+   * Deliver due outbound webhooks for pending release approvals that have not
+   * yet been delivered to every configured recipient. Concurrent calls share
+   * one in-flight sweep.
    */
   async dispatchReleaseGateWebhooks(): Promise<number> {
     if (this.#notifyingWebhook) return 0;
@@ -2329,8 +2678,8 @@ export class ExtensionUpgradeSurface {
   /** Deliver all due outbound webhooks for the current clock value. */
   async #dispatchReleaseGateWebhooksNow(): Promise<number> {
     const gate = this.#releaseGate;
-    const webhook = this.#releaseGateWebhook;
-    if (gate === null || webhook === null) return 0;
+    const webhooks = this.#releaseGateWebhooks;
+    if (gate === null || webhooks.length === 0) return 0;
     const now = this.#now();
     this.#syncReleaseGate(gate);
     let delivered = 0;
@@ -2351,37 +2700,108 @@ export class ExtensionUpgradeSurface {
         quorum: record.quorum,
         signoffs: record.signoffs.length,
       };
-      let pending: void | Promise<void>;
-      this.#notifyingWebhook = true;
-      try {
-        pending = webhook(payload);
-      } catch {
-        continue;
-      } finally {
-        this.#notifyingWebhook = false;
-      }
-      try {
-        await pending;
-      } catch {
-        continue;
-      }
-      const updated = this.#gateTransaction<boolean>(gate, (records) => {
-        const current = findExtensionReleaseGateRecord(records, record.id);
-        if (
-          current === undefined ||
-          current.state !== 'pending' ||
-          current.webhookAt !== undefined
-        ) {
-          return { records: null, result: false };
+      for (let recipient = 0; recipient < webhooks.length; recipient += 1) {
+        const previous = record.webhookDeliveries?.find((entry) => entry.recipient === recipient);
+        if (previous?.deliveredAt !== undefined) continue;
+        if (previous !== undefined) {
+          if (
+            previous.nextAttemptAt === undefined ||
+            previous.attempts >= gate.retry.maxAttempts
+          ) {
+            continue;
+          }
+          if (now < previous.nextAttemptAt) continue;
         }
-        return {
-          records: replaceExtensionReleaseGateRecord(records, { ...current, webhookAt: now }),
-          result: true,
-        };
-      });
-      if (updated) delivered += 1;
+        const webhook = webhooks[recipient]!;
+        let pending: void | Promise<void>;
+        this.#notifyingWebhook = true;
+        try {
+          pending = webhook(payload);
+        } catch {
+          this.#recordWebhookFailure(gate, record.id, recipient, now);
+          continue;
+        } finally {
+          this.#notifyingWebhook = false;
+        }
+        try {
+          await pending;
+        } catch {
+          this.#recordWebhookFailure(gate, record.id, recipient, now);
+          continue;
+        }
+        const updated = this.#gateTransaction<boolean>(gate, (records) => {
+          const current = findExtensionReleaseGateRecord(records, record.id);
+          if (
+            current === undefined ||
+            current.state !== 'pending' ||
+            current.webhookAt !== undefined
+          ) {
+            return { records: null, result: false };
+          }
+          const existing = current.webhookDeliveries?.find(
+            (entry) => entry.recipient === recipient,
+          );
+          if (existing?.deliveredAt !== undefined) return { records: null, result: false };
+          const deliveries = mergeWebhookDeliveries(current.webhookDeliveries, {
+            recipient,
+            attempts: existing?.attempts ?? 0,
+            deliveredAt: now,
+          });
+          const complete = webhooks.every((_, index) =>
+            deliveries.some(
+              (entry) => entry.recipient === index && entry.deliveredAt !== undefined,
+            ),
+          );
+          return {
+            records: replaceExtensionReleaseGateRecord(records, {
+              ...current,
+              ...(complete ? { webhookAt: now } : {}),
+              webhookDeliveries: deliveries,
+            }),
+            result: true,
+          };
+        });
+        if (!updated) break;
+        delivered += 1;
+      }
     }
     return delivered;
+  }
+
+  /** Persist one failed webhook attempt for one recipient with backoff. */
+  #recordWebhookFailure(
+    gate: ExtensionReleaseGateRuntime,
+    recordId: string,
+    recipient: number,
+    now: number,
+  ): void {
+    this.#gateTransaction<void>(gate, (records) => {
+      const current = findExtensionReleaseGateRecord(records, recordId);
+      if (
+        current === undefined ||
+        current.state !== 'pending' ||
+        current.webhookAt !== undefined
+      ) {
+        return { records: null, result: undefined };
+      }
+      const existing = current.webhookDeliveries?.find((entry) => entry.recipient === recipient);
+      if (existing?.deliveredAt !== undefined) return { records: null, result: undefined };
+      const attempts = (existing?.attempts ?? 0) + 1;
+      const deliveries = mergeWebhookDeliveries(current.webhookDeliveries, {
+        recipient,
+        attempts,
+        ...(attempts < gate.retry.maxAttempts
+          ? { nextAttemptAt: releaseGateRetryAt(gate.retry, now, attempts) }
+          : {}),
+      });
+      return {
+        records: replaceExtensionReleaseGateRecord(records, {
+          ...current,
+          webhookDeliveries: deliveries,
+        }),
+        result: undefined,
+      };
+    });
   }
 
   /**
@@ -2399,8 +2819,8 @@ export class ExtensionUpgradeSurface {
     token: string | null,
   ): Promise<ExtensionReleaseGateCallbackResult> {
     const gate = this.#requireReleaseGate();
-    const expected = this.#releaseGateCallbackToken;
-    if (expected === null) {
+    const expected = this.#releaseGateCallbackTokens;
+    if (expected.length === 0) {
       throw new NovaError(
         'E_EXTENSION_RELEASE_CALLBACK_UNAVAILABLE',
         'extension release approval callbacks require a callback token on this node',
@@ -2409,7 +2829,11 @@ export class ExtensionUpgradeSurface {
     if (token === null || token.length === 0) {
       throw new NovaError('E_UNAUTHORIZED', 'extension release approval callback token is required');
     }
-    if (!releaseGateCallbackTokenMatches(expected, token)) {
+    let matched = false;
+    for (const candidate of expected) {
+      matched = releaseGateCallbackTokenMatches(candidate, token) || matched;
+    }
+    if (!matched) {
       throw new NovaError(
         'E_UNAUTHORIZED',
         'extension release approval callback token is not recognized',
@@ -2529,7 +2953,7 @@ export class ExtensionUpgradeSurface {
     const hasTtl =
       gate.policy.ttlMs !== undefined ||
       gate.policy.rules.some((rule) => rule.ttlMs !== undefined);
-    if (!hasTtl && this.#releaseGateWebhook === null) return;
+    if (!hasTtl && this.#releaseGateWebhooks.length === 0) return;
     const timer = setInterval(() => {
       this.#sweepExpiredReleaseGate(gate);
       void this.remindReleaseGate();

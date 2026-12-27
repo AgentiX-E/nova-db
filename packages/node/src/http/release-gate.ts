@@ -57,6 +57,7 @@ import {
   type ReleaseGateCondition,
   type ReleaseGateConditionFacts,
 } from './release-gate-condition.ts';
+import type { ExtensionReleaseFreezeWindowRecord } from './release-freeze-windows.ts';
 
 /** File inside `dataDir` holding release manifest approval records. */
 export const EXTENSION_RELEASE_GATE_FILE = 'extension-release-gate.json';
@@ -105,6 +106,24 @@ export const MAX_EXTENSION_RELEASE_GATE_ESCALATIONS = 8;
 
 /** Largest number of external callback receipts kept on one approval record. */
 export const MAX_EXTENSION_RELEASE_GATE_CALLBACK_RECEIPTS = 10;
+
+/** Largest number of outbound webhook recipients a release gate may broadcast to. */
+export const MAX_EXTENSION_RELEASE_GATE_WEBHOOK_RECIPIENTS = 8;
+
+/** Largest number of callback tokens accepted at once for zero-downtime rotation. */
+export const MAX_EXTENSION_RELEASE_GATE_CALLBACK_TOKENS = 8;
+
+/** Default attempts one failing release gate delivery callback may spend. */
+export const DEFAULT_EXTENSION_RELEASE_GATE_RETRY_ATTEMPTS = 3;
+
+/** Largest attempts a release gate delivery callback may configure. */
+export const MAX_EXTENSION_RELEASE_GATE_RETRY_ATTEMPTS = 10;
+
+/** Default base backoff between failed release gate deliveries, in ms. */
+export const DEFAULT_EXTENSION_RELEASE_GATE_RETRY_BACKOFF_MS = 1_000;
+
+/** Largest backoff base a release gate delivery retry may configure, in ms. */
+export const MAX_EXTENSION_RELEASE_GATE_RETRY_BACKOFF_MS = 3_600_000;
 
 /** UTC minutes in one day; freeze window bounds are minute offsets into a UTC day. */
 const MINUTES_PER_DAY = 1_440;
@@ -193,6 +212,7 @@ const FREEZE_WINDOW_KEYS = new Set([
 const ESCALATION_STEP_KEYS = new Set(['beforeMs']);
 const DECISION_BODY_KEYS = new Set(['decidedBy', 'reason']);
 const CALLBACK_BODY_KEYS = new Set(['callbackId', 'decision', 'decidedBy', 'reason']);
+const RETRY_KEYS = new Set(['maxAttempts', 'backoffMs']);
 const CALLBACK_RECEIPT_KEYS = new Set([
   'callbackId',
   'decision',
@@ -204,6 +224,50 @@ const CALLBACK_RECEIPT_KEYS = new Set([
 /** Strict semantic version; only `major.minor.patch[-prerelease][+build]` parses a major. */
 const RELEASE_GATE_SEMVER_PATTERN =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+/** Configured retry budget for release gate delivery callbacks. */
+export interface ExtensionReleaseGateRetryPolicy {
+  /** Attempts one due delivery may spend before it is exhausted; defaults to 3. */
+  readonly maxAttempts?: number;
+  /** Base backoff in ms, doubled per failed attempt; defaults to 1000. */
+  readonly backoffMs?: number;
+}
+
+/** Normalized retry budget with defaults materialized. */
+export interface ResolvedExtensionReleaseGateRetryPolicy {
+  readonly maxAttempts: number;
+  readonly backoffMs: number;
+}
+
+/** Failed attempts of one reminder delivery and the next allowed retry instant. */
+export interface ExtensionReleaseGateDeliveryRetry {
+  /** Failed attempts recorded so far. */
+  readonly attempts: number;
+  /** Epoch ms when the next attempt may run; omitted once attempts are exhausted. */
+  readonly nextAttemptAt?: number;
+}
+
+/** Failed attempts against one reached escalation level. */
+export interface ExtensionReleaseGateEscalationRetry {
+  /** One-based escalation level the failed attempts belong to. */
+  readonly level: number;
+  /** Failed attempts recorded for that level. */
+  readonly attempts: number;
+  /** Epoch ms when the next attempt may run; omitted once attempts are exhausted. */
+  readonly nextAttemptAt?: number;
+}
+
+/** Delivery progress of one outbound webhook recipient. */
+export interface ExtensionReleaseGateWebhookDelivery {
+  /** Zero-based index of the recipient callback. */
+  readonly recipient: number;
+  /** Failed attempts recorded so far. */
+  readonly attempts: number;
+  /** Epoch ms when the next attempt may run; omitted after delivery or exhaustion. */
+  readonly nextAttemptAt?: number;
+  /** Epoch ms when this recipient accepted the webhook. */
+  readonly deliveredAt?: number;
+}
 
 /** One ordered escalation step of the release approval policy. */
 export interface ExtensionReleaseGateEscalationStep {
@@ -401,8 +465,14 @@ export interface ExtensionReleaseGateRecord {
   readonly escalatedLevel?: number;
   /** Epoch ms when the highest escalation level was delivered. */
   readonly escalatedAt?: number;
-  /** Epoch ms when the outbound webhook for the opened record was delivered. */
+  /** Epoch ms when the outbound webhook was delivered to every recipient. */
   readonly webhookAt?: number;
+  /** Failed reminder attempts and the next allowed retry instant. */
+  readonly reminderRetry?: ExtensionReleaseGateDeliveryRetry;
+  /** Failed escalation attempts for the current target level. */
+  readonly escalationRetry?: ExtensionReleaseGateEscalationRetry;
+  /** Per-recipient delivery progress of the outbound webhook, ordered by recipient. */
+  readonly webhookDeliveries?: readonly ExtensionReleaseGateWebhookDelivery[];
   /** Receipts of external approval callbacks accepted for this record, oldest first. */
   readonly callbackReceipts?: readonly ExtensionReleaseGateCallbackReceipt[];
   /** Sign-offs recorded so far, oldest first. */
@@ -500,6 +570,10 @@ export interface ExtensionReleaseGateSummary {
   readonly remindBeforeMs: number | null;
   /** Ordered escalation steps from earliest threshold (level 1) to latest. */
   readonly escalations: readonly ExtensionReleaseGateEscalationStep[];
+  /** Retry budget applied to reminder, escalation and webhook deliveries. */
+  readonly retry: ResolvedExtensionReleaseGateRetryPolicy;
+  /** Operator-managed freeze windows stored in the shared control-plane ledger. */
+  readonly managedFreezeWindows: readonly ExtensionReleaseFreezeWindowRecord[];
   /** Conditional rules that can widen the gate or raise its quorum. */
   readonly rules: readonly ExtensionReleaseGateRuleSummary[];
   readonly approvals: readonly ExtensionReleaseGateRecord[];
@@ -756,7 +830,10 @@ function parseGateTtl(raw: unknown, path: string): number {
   return raw;
 }
 
-function parseGateFreezeWindow(value: unknown, path: string): ExtensionReleaseGateFreezeWindow {
+export function parseExtensionReleaseGateFreezeWindow(
+  value: unknown,
+  path: string,
+): ExtensionReleaseGateFreezeWindow {
   if (!isPlainObject(value)) {
     throw new ConfigError(
       path,
@@ -885,8 +962,27 @@ function parseGateFreezeWindows(
     );
   }
   return Object.freeze(
-    raw.map((entry, index) => parseGateFreezeWindow(entry, `${path}[${index}]`)),
+    raw.map((entry, index) => parseExtensionReleaseGateFreezeWindow(entry, `${path}[${index}]`)),
   );
+}
+
+/** Deep-clone one frozen freeze window shape for summaries and checkpoints. */
+export function cloneExtensionReleaseGateFreezeWindow(
+  window: ExtensionReleaseGateFreezeWindow,
+): ExtensionReleaseGateFreezeWindow {
+  return 'startAt' in window
+    ? {
+        startAt: window.startAt,
+        endAt: window.endAt,
+        ...(window.slots === undefined ? {} : { slots: [...window.slots] }),
+      }
+    : {
+        days: [...window.days],
+        startMinute: window.startMinute,
+        endMinute: window.endMinute,
+        ...(window.timezone === undefined ? {} : { timezone: window.timezone }),
+        ...(window.slots === undefined ? {} : { slots: [...window.slots] }),
+      };
 }
 
 function parseGateEscalations(
@@ -1228,6 +1324,63 @@ export function parseExtensionReleaseGatePolicy(
   });
 }
 
+/** Validate the optional `retry` budget, materializing its defaults. */
+export function parseExtensionReleaseGateRetryPolicy(
+  value: unknown,
+  path: string,
+): ResolvedExtensionReleaseGateRetryPolicy {
+  if (value === undefined || value === null) {
+    return Object.freeze({
+      maxAttempts: DEFAULT_EXTENSION_RELEASE_GATE_RETRY_ATTEMPTS,
+      backoffMs: DEFAULT_EXTENSION_RELEASE_GATE_RETRY_BACKOFF_MS,
+    });
+  }
+  if (!isPlainObject(value)) {
+    throw new ConfigError(
+      path,
+      'must be an object with optional "maxAttempts" and "backoffMs" fields',
+    );
+  }
+  for (const key of Object.keys(value)) {
+    if (!RETRY_KEYS.has(key)) {
+      throw new ConfigError(`${path}.${key}`, 'is not a supported retry field');
+    }
+  }
+  const rawAttempts = value['maxAttempts'];
+  let maxAttempts = DEFAULT_EXTENSION_RELEASE_GATE_RETRY_ATTEMPTS;
+  if (rawAttempts !== undefined) {
+    if (
+      typeof rawAttempts !== 'number' ||
+      !Number.isInteger(rawAttempts) ||
+      rawAttempts < 1 ||
+      rawAttempts > MAX_EXTENSION_RELEASE_GATE_RETRY_ATTEMPTS
+    ) {
+      throw new ConfigError(
+        `${path}.maxAttempts`,
+        `must be an integer in [1, ${MAX_EXTENSION_RELEASE_GATE_RETRY_ATTEMPTS}]`,
+      );
+    }
+    maxAttempts = rawAttempts;
+  }
+  const rawBackoff = value['backoffMs'];
+  let backoffMs = DEFAULT_EXTENSION_RELEASE_GATE_RETRY_BACKOFF_MS;
+  if (rawBackoff !== undefined) {
+    if (
+      typeof rawBackoff !== 'number' ||
+      !Number.isInteger(rawBackoff) ||
+      rawBackoff < 0 ||
+      rawBackoff > MAX_EXTENSION_RELEASE_GATE_RETRY_BACKOFF_MS
+    ) {
+      throw new ConfigError(
+        `${path}.backoffMs`,
+        `must be an integer in [0, ${MAX_EXTENSION_RELEASE_GATE_RETRY_BACKOFF_MS}]`,
+      );
+    }
+    backoffMs = rawBackoff;
+  }
+  return Object.freeze({ maxAttempts, backoffMs });
+}
+
 /** Validate the optional `{ decidedBy, reason }` body of an approval decision. */
 export function parseExtensionReleaseGateDecisionBody(
   body: unknown,
@@ -1316,6 +1469,27 @@ function cloneSignoff(signoff: ExtensionReleaseGateSignoff): ExtensionReleaseGat
   };
 }
 
+function cloneWebhookDelivery(
+  delivery: ExtensionReleaseGateWebhookDelivery,
+): ExtensionReleaseGateWebhookDelivery {
+  return {
+    recipient: delivery.recipient,
+    attempts: delivery.attempts,
+    ...(delivery.nextAttemptAt === undefined ? {} : { nextAttemptAt: delivery.nextAttemptAt }),
+    ...(delivery.deliveredAt === undefined ? {} : { deliveredAt: delivery.deliveredAt }),
+  };
+}
+
+function cloneEscalationRetry(
+  retry: ExtensionReleaseGateEscalationRetry,
+): ExtensionReleaseGateEscalationRetry {
+  return {
+    level: retry.level,
+    attempts: retry.attempts,
+    ...(retry.nextAttemptAt === undefined ? {} : { nextAttemptAt: retry.nextAttemptAt }),
+  };
+}
+
 function cloneGateRecord(record: ExtensionReleaseGateRecord): ExtensionReleaseGateRecord {
   return {
     id: record.id,
@@ -1336,6 +1510,22 @@ function cloneGateRecord(record: ExtensionReleaseGateRecord): ExtensionReleaseGa
       : { escalatedLevel: record.escalatedLevel }),
     ...(record.escalatedAt === undefined ? {} : { escalatedAt: record.escalatedAt }),
     ...(record.webhookAt === undefined ? {} : { webhookAt: record.webhookAt }),
+    ...(record.reminderRetry === undefined
+      ? {}
+      : {
+          reminderRetry: {
+            attempts: record.reminderRetry.attempts,
+            ...(record.reminderRetry.nextAttemptAt === undefined
+              ? {}
+              : { nextAttemptAt: record.reminderRetry.nextAttemptAt }),
+          },
+        }),
+    ...(record.escalationRetry === undefined
+      ? {}
+      : { escalationRetry: cloneEscalationRetry(record.escalationRetry) }),
+    ...(record.webhookDeliveries === undefined
+      ? {}
+      : { webhookDeliveries: record.webhookDeliveries.map(cloneWebhookDelivery) }),
     ...(record.callbackReceipts === undefined
       ? {}
       : { callbackReceipts: record.callbackReceipts.map(cloneCallbackReceipt) }),
@@ -1433,6 +1623,159 @@ function parseGateCallbackReceipts(
   return receipts;
 }
 
+function parseGateDeliveryRetry(
+  value: unknown,
+  requestedAt: number,
+): ExtensionReleaseGateDeliveryRetry | null {
+  if (!isPlainObject(value)) return null;
+  for (const key of Object.keys(value)) {
+    if (key !== 'attempts' && key !== 'nextAttemptAt') return null;
+  }
+  const attempts = value['attempts'];
+  const nextAttemptAt = value['nextAttemptAt'];
+  if (
+    typeof attempts !== 'number' ||
+    !Number.isSafeInteger(attempts) ||
+    attempts < 1 ||
+    attempts > MAX_EXTENSION_RELEASE_GATE_RETRY_ATTEMPTS
+  ) {
+    return null;
+  }
+  if (
+    nextAttemptAt !== undefined &&
+    (!isSafeNonNegativeInteger(nextAttemptAt) || nextAttemptAt < requestedAt)
+  ) {
+    return null;
+  }
+  return {
+    attempts,
+    ...(nextAttemptAt === undefined ? {} : { nextAttemptAt }),
+  };
+}
+
+function parseGateEscalationRetry(
+  value: unknown,
+  requestedAt: number,
+): ExtensionReleaseGateEscalationRetry | null {
+  if (!isPlainObject(value)) return null;
+  for (const key of Object.keys(value)) {
+    if (key !== 'level' && key !== 'attempts' && key !== 'nextAttemptAt') return null;
+  }
+  const level = value['level'];
+  const attempts = value['attempts'];
+  const nextAttemptAt = value['nextAttemptAt'];
+  if (
+    typeof level !== 'number' ||
+    !Number.isSafeInteger(level) ||
+    level < 1 ||
+    level > MAX_EXTENSION_RELEASE_GATE_ESCALATIONS
+  ) {
+    return null;
+  }
+  if (
+    typeof attempts !== 'number' ||
+    !Number.isSafeInteger(attempts) ||
+    attempts < 1 ||
+    attempts > MAX_EXTENSION_RELEASE_GATE_RETRY_ATTEMPTS
+  ) {
+    return null;
+  }
+  if (
+    nextAttemptAt !== undefined &&
+    (!isSafeNonNegativeInteger(nextAttemptAt) || nextAttemptAt < requestedAt)
+  ) {
+    return null;
+  }
+  return {
+    level,
+    attempts,
+    ...(nextAttemptAt === undefined ? {} : { nextAttemptAt }),
+  };
+}
+
+function parseGateWebhookDelivery(
+  value: unknown,
+  requestedAt: number,
+  expiresAt: number | undefined,
+): ExtensionReleaseGateWebhookDelivery | null {
+  if (!isPlainObject(value)) return null;
+  for (const key of Object.keys(value)) {
+    if (
+      key !== 'recipient' &&
+      key !== 'attempts' &&
+      key !== 'nextAttemptAt' &&
+      key !== 'deliveredAt'
+    ) {
+      return null;
+    }
+  }
+  const recipient = value['recipient'];
+  const attempts = value['attempts'];
+  const nextAttemptAt = value['nextAttemptAt'];
+  const deliveredAt = value['deliveredAt'];
+  if (
+    typeof recipient !== 'number' ||
+    !Number.isSafeInteger(recipient) ||
+    recipient < 0 ||
+    recipient >= MAX_EXTENSION_RELEASE_GATE_WEBHOOK_RECIPIENTS
+  ) {
+    return null;
+  }
+  if (
+    typeof attempts !== 'number' ||
+    !Number.isSafeInteger(attempts) ||
+    attempts < 0 ||
+    attempts > MAX_EXTENSION_RELEASE_GATE_RETRY_ATTEMPTS
+  ) {
+    return null;
+  }
+  if (
+    nextAttemptAt !== undefined &&
+    (!isSafeNonNegativeInteger(nextAttemptAt) || nextAttemptAt < requestedAt)
+  ) {
+    return null;
+  }
+  if (
+    deliveredAt !== undefined &&
+    (!isSafeNonNegativeInteger(deliveredAt) ||
+      deliveredAt < requestedAt ||
+      (expiresAt !== undefined && deliveredAt > expiresAt))
+  ) {
+    return null;
+  }
+  if (nextAttemptAt !== undefined && deliveredAt !== undefined) return null;
+  return {
+    recipient,
+    attempts,
+    ...(nextAttemptAt === undefined ? {} : { nextAttemptAt }),
+    ...(deliveredAt === undefined ? {} : { deliveredAt }),
+  };
+}
+
+function parseGateWebhookDeliveries(
+  value: unknown,
+  requestedAt: number,
+  expiresAt: number | undefined,
+): ExtensionReleaseGateWebhookDelivery[] | null | undefined {
+  if (value === undefined) return undefined;
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.length > MAX_EXTENSION_RELEASE_GATE_WEBHOOK_RECIPIENTS
+  ) {
+    return null;
+  }
+  const deliveries: ExtensionReleaseGateWebhookDelivery[] = [];
+  const seen = new Set<number>();
+  for (const raw of value) {
+    const delivery = parseGateWebhookDelivery(raw, requestedAt, expiresAt);
+    if (delivery === null || seen.has(delivery.recipient)) return null;
+    seen.add(delivery.recipient);
+    deliveries.push(delivery);
+  }
+  return deliveries;
+}
+
 function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
   if (!isPlainObject(value)) return null;
   const id = value['id'];
@@ -1450,6 +1793,9 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
   const escalatedLevel = value['escalatedLevel'];
   const escalatedAt = value['escalatedAt'];
   const webhookAt = value['webhookAt'];
+  const reminderRetryRaw = value['reminderRetry'];
+  const escalationRetryRaw = value['escalationRetry'];
+  const webhookDeliveriesRaw = value['webhookDeliveries'];
   const decidedAt = value['decidedAt'];
   const decidedBy = value['decidedBy'];
   const reason = value['reason'];
@@ -1502,6 +1848,13 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
       (!isSafeNonNegativeInteger(webhookAt) ||
         webhookAt < requestedAt ||
         (expiresAt !== undefined && webhookAt > expiresAt))) ||
+    (reminderRetryRaw !== undefined &&
+      (expiresAt === undefined ||
+        remindedAt !== undefined ||
+        parseGateDeliveryRetry(reminderRetryRaw, requestedAt) === null)) ||
+    (escalationRetryRaw !== undefined &&
+      (expiresAt === undefined ||
+        parseGateEscalationRetry(escalationRetryRaw, requestedAt) === null)) ||
     (decidedAt !== undefined && !isSafeNonNegativeInteger(decidedAt)) ||
     (decidedBy !== undefined &&
       (!isNonEmptyString(decidedBy) || decidedBy.length > MAX_DECIDED_BY_LENGTH)) ||
@@ -1510,6 +1863,27 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
   ) {
     return null;
   }
+  const reminderRetry =
+    reminderRetryRaw === undefined
+      ? undefined
+      : parseGateDeliveryRetry(reminderRetryRaw, requestedAt)!;
+  const escalationRetry =
+    escalationRetryRaw === undefined
+      ? undefined
+      : parseGateEscalationRetry(escalationRetryRaw, requestedAt)!;
+  if (
+    escalationRetry !== undefined &&
+    escalatedLevel !== undefined &&
+    escalationRetry.level <= (escalatedLevel as number)
+  ) {
+    return null;
+  }
+  const webhookDeliveries = parseGateWebhookDeliveries(
+    webhookDeliveriesRaw,
+    requestedAt,
+    expiresAt as number | undefined,
+  );
+  if (webhookDeliveries === null) return null;
   const signoffs = parseGateSignoffs(value['signoffs']);
   if (signoffs === null) return null;
   const callbackReceipts = parseGateCallbackReceipts(value['callbackReceipts']);
@@ -1536,6 +1910,9 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
     ...(escalatedLevel === undefined ? {} : { escalatedLevel }),
     ...(escalatedAt === undefined ? {} : { escalatedAt }),
     ...(webhookAt === undefined ? {} : { webhookAt }),
+    ...(reminderRetry === undefined ? {} : { reminderRetry }),
+    ...(escalationRetry === undefined ? {} : { escalationRetry }),
+    ...(webhookDeliveries === undefined ? {} : { webhookDeliveries }),
     ...(callbackReceipts === undefined ? {} : { callbackReceipts }),
     ...(decidedAt === undefined ? {} : { decidedAt }),
     ...(decidedBy === undefined ? {} : { decidedBy }),

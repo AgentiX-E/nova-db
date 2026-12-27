@@ -148,6 +148,7 @@ import {
 } from './extension-lifecycle.ts';
 import { observeExtensionAuditPage, observeExtensionLifecycle } from './extension-observation.ts';
 import { EXTENSION_ROLLOUT_FILE } from './extension-rollout-ledger.ts';
+import { EXTENSION_RELEASE_FREEZE_WINDOWS_FILE } from './release-freeze-windows.ts';
 import {
   EXTENSION_AUDIT_QUERY_KEYS,
   EXTENSION_RELEASE_GATE_FILE,
@@ -860,6 +861,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           leaseFile: join(config.dataDir, EXTENSION_UPGRADE_LEASE_FILE),
           releaseHistoryFile: join(config.dataDir, EXTENSION_RELEASE_HISTORY_FILE),
           releaseGateFile: join(config.dataDir, EXTENSION_RELEASE_GATE_FILE),
+          releaseFreezeWindowsFile: join(config.dataDir, EXTENSION_RELEASE_FREEZE_WINDOWS_FILE),
           ...(extensionReleases === null
             ? {}
             : {
@@ -882,6 +884,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                 ...(extensionReleases.callbackToken === undefined
                   ? {}
                   : { releaseGateCallbackToken: extensionReleases.callbackToken }),
+                ...(extensionReleases.retry === undefined
+                  ? {}
+                  : { releaseGateRetry: extensionReleases.retry }),
               }),
         });
   const engine = Engine.open({
@@ -2770,6 +2775,53 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     surface.stopReleases();
     return { status: 200, results: { releases: surface.releases() }, applied: engine.lsn };
   });
+
+  router.add('GET', '/control/extensions/releases/freeze-windows', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const freezeWindows = releaseSurface().managedReleaseFreezeWindows();
+    return { status: 200, results: { freezeWindows }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/control/extensions/releases/freeze-windows', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const surface = releaseSurface();
+    const freezeWindow = surface.createReleaseFreezeWindow(ctx.body);
+    return {
+      status: 200,
+      results: { freezeWindow, releases: surface.releases() },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add(
+    'PATCH',
+    '/control/extensions/releases/freeze-windows/:windowId',
+    (params, ctx) => {
+      checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+      const surface = releaseSurface();
+      const freezeWindow = surface.setReleaseFreezeWindowEnabled(params.windowId!, ctx.body);
+      return {
+        status: 200,
+        results: { freezeWindow, releases: surface.releases() },
+        applied: engine.lsn,
+      };
+    },
+  );
+
+  router.add(
+    'DELETE',
+    '/control/extensions/releases/freeze-windows/:windowId',
+    (params, ctx) => {
+      checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+      const surface = releaseSurface();
+      const freezeWindow = surface.deleteReleaseFreezeWindow(params.windowId!);
+      return {
+        status: 200,
+        results: { freezeWindow, releases: surface.releases() },
+        applied: engine.lsn,
+      };
+    },
+  );
 
   router.add('GET', '/control/extensions/releases/approvals', (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);

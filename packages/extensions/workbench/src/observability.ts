@@ -648,6 +648,34 @@ export interface WorkbenchExtensionReleaseGateFreezeWindowObservation {
   readonly slots: readonly string[];
 }
 
+/** Retry budget applied to release approval delivery callbacks. */
+export interface WorkbenchExtensionReleaseGateRetryObservation {
+  /** Attempts one due delivery may spend before it is exhausted. */
+  readonly maxAttempts: number;
+  /** Base backoff in ms, doubled per failed attempt. */
+  readonly backoffMs: number;
+}
+
+/** One operator-managed release freeze window stored in the control-plane ledger. */
+export interface WorkbenchExtensionReleaseManagedFreezeWindowObservation {
+  /** Operator-supplied identifier unique inside the manifest scope. */
+  readonly id: string;
+  /** Optional human-readable label, or `null` when unnamed. */
+  readonly label: string | null;
+  /** Whether the window currently participates in gate evaluations. */
+  readonly enabled: boolean;
+  /** Epoch ms when the window was created. */
+  readonly createdAt: number;
+  /** Actor that created the window, or `null` when unnamed. */
+  readonly createdBy: string | null;
+  /** Epoch ms of the most recent enable/disable toggle, or `null` when never toggled. */
+  readonly updatedAt: number | null;
+  /** Actor of the most recent toggle, or `null` when unnamed or never toggled. */
+  readonly updatedBy: string | null;
+  /** Weekly (UTC or zoned) or one-off dated freeze window this record covers. */
+  readonly window: WorkbenchExtensionReleaseGateFreezeWindowObservation;
+}
+
 /** Release approval policy and records, or `null` when no gate is configured. */
 export interface WorkbenchExtensionReleaseGateObservation {
   readonly actions: readonly WorkbenchExtensionReleaseApprovalAction[];
@@ -660,8 +688,12 @@ export interface WorkbenchExtensionReleaseGateObservation {
   readonly remindBeforeMs: number | null;
   /** Ordered escalation steps from earliest threshold (level 1) to latest. */
   readonly escalations: readonly WorkbenchExtensionReleaseGateEscalationObservation[];
+  /** Retry budget applied to reminder, escalation and webhook deliveries. */
+  readonly retry: WorkbenchExtensionReleaseGateRetryObservation;
   /** Weekly UTC or dated windows that hold back manifest-driven application. */
   readonly freezeWindows: readonly WorkbenchExtensionReleaseGateFreezeWindowObservation[];
+  /** Operator-managed freeze windows stored in the shared control-plane ledger. */
+  readonly managedFreezeWindows: readonly WorkbenchExtensionReleaseManagedFreezeWindowObservation[];
   /** Conditional rules that can widen the gate or raise its quorum. */
   readonly rules: readonly WorkbenchExtensionReleaseGateRuleObservation[];
   readonly approvals: readonly WorkbenchExtensionReleaseApprovalObservation[];

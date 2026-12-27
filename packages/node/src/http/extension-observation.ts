@@ -504,7 +504,18 @@ function projectReleaseGate(
     ttlMs: gate.ttlMs,
     remindBeforeMs: gate.remindBeforeMs,
     escalations: gate.escalations.map((step) => ({ beforeMs: step.beforeMs })),
+    retry: { maxAttempts: gate.retry.maxAttempts, backoffMs: gate.retry.backoffMs },
     freezeWindows: gate.freezeWindows.map(projectReleaseGateFreezeWindow),
+    managedFreezeWindows: gate.managedFreezeWindows.map((record) => ({
+      id: record.id,
+      label: record.label ?? null,
+      enabled: record.enabled,
+      createdAt: record.createdAt,
+      createdBy: record.createdBy ?? null,
+      updatedAt: record.updatedAt ?? null,
+      updatedBy: record.updatedBy ?? null,
+      window: projectReleaseGateFreezeWindow(record.window),
+    })),
     rules: gate.rules.map(projectReleaseGateRule),
     approvals: gate.approvals.map(projectReleaseApproval),
   };

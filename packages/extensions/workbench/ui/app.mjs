@@ -1500,6 +1500,7 @@ function renderReleaseApprovals(release) {
   const approvals = gate.approvals ?? [];
   const rules = gate.rules ?? [];
   const freezeWindows = gate.freezeWindows ?? [];
+  const managedWindows = gate.managedFreezeWindows ?? [];
   const pending = approvals.filter((approval) => approval.state === 'pending').length;
   const ruleText = rules
     .map((rule) => {
@@ -1525,6 +1526,19 @@ function renderReleaseApprovals(release) {
     freezeWindows.length === 0
       ? 'none'
       : freezeWindows.map((window) => formatFreezeWindow(window)).join('; ');
+  const managedText =
+    managedWindows.length === 0
+      ? 'none'
+      : managedWindows
+          .map(
+            (entry) =>
+              `${entry.id}${entry.enabled ? '' : ' (disabled)'} ${formatFreezeWindow(entry.window)}`,
+          )
+          .join('; ');
+  const retryText =
+    gate.retry === null || gate.retry === undefined
+      ? 'default'
+      : `${gate.retry.maxAttempts} attempts, ${formatDurationMs(gate.retry.backoffMs)} backoff`;
   const remindText =
     gate.remindBeforeMs === null || gate.remindBeforeMs === undefined
       ? 'none'
@@ -1533,7 +1547,7 @@ function renderReleaseApprovals(release) {
     (gate.escalations ?? []).length === 0
       ? 'none'
       : gate.escalations.map((step) => formatDurationMs(step.beforeMs)).join(',');
-  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | ttl ${gate.ttlMs === null ? 'none' : formatDurationMs(gate.ttlMs)} | remind ${remindText} | escalate ${escalationText} | freeze ${freezeText} | rules ${rules.length}${ruleText === '' ? '' : ` (${ruleText})`} | approvals ${approvals.length} | pending ${pending}`;
+  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | ttl ${gate.ttlMs === null ? 'none' : formatDurationMs(gate.ttlMs)} | remind ${remindText} | escalate ${escalationText} | freeze ${freezeText} | managed freeze ${managedText} | retry ${retryText} | rules ${rules.length}${ruleText === '' ? '' : ` (${ruleText})`} | approvals ${approvals.length} | pending ${pending}`;
   renderExtensionTable(
     extensionsReleaseApprovalsBodyEl,
     approvals.map((approval) => {
