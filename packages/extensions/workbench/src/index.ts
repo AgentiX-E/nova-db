@@ -14,6 +14,7 @@ export * from './link.ts';
 export * from './observability.ts';
 export * from './redact.ts';
 export * from './registry.ts';
+export * from './replay-store.ts';
 export * from './register.ts';
 export * from './service.ts';
 export * from './sort.ts';

@@ -767,6 +767,11 @@ export interface WorkbenchExtensionReplayRecord {
   readonly observation: WorkbenchExtensionObservation | null;
 }
 
+/** Persisted observation replay window: retained records, oldest first. */
+export interface ExtensionObservationReplayState {
+  readonly records: readonly WorkbenchExtensionReplayRecord[];
+}
+
 /**
  * Bounded, deduplicated history of observations a gateway sampled. Stream
  * connections share one log so a client that reconnects with `Last-Event-ID`
@@ -827,6 +832,34 @@ export class ExtensionObservationReplayLog {
     if (index < 0) return null;
     return this.#records.slice(index);
   }
+
+  /** Copy the retained window so a store can persist it. */
+  exportState(): ExtensionObservationReplayState {
+    return { records: [...this.#records] };
+  }
+
+  /**
+   * Replace the retained window with persisted records, oldest first. A
+   * record is accepted only when its digest is a well-formed content address
+   * that still matches its observation and it differs from the newest
+   * accepted record; accepted records beyond `capacity` evict the oldest.
+   */
+  restore(state: ExtensionObservationReplayState): void {
+    this.#records.length = 0;
+    for (const record of state.records) {
+      const digest = record.digest;
+      if (typeof digest !== 'string' || !EXTENSION_OBSERVATION_EVENT_ID_PATTERN.test(digest)) {
+        continue;
+      }
+      const observation = record.observation;
+      if (observation !== null && !isPlainRecord(observation)) continue;
+      if (extensionObservationDigest(observation) !== digest) continue;
+      const newest = this.#records[this.#records.length - 1];
+      if (newest !== undefined && newest.digest === digest) continue;
+      this.#records.push(Object.freeze({ digest, observation }));
+      if (this.#records.length > this.#capacity) this.#records.shift();
+    }
+  }
 }
 
 /** Format the SSE event id of an alarm push frame sequence. */
@@ -853,6 +886,12 @@ export function parseExtensionAlarmEventId(value: string): number | null {
 export interface WorkbenchExtensionAlarmReplayRecord {
   readonly sequence: number;
   readonly event: WorkbenchExtensionAlarmEvent;
+}
+
+/** Persisted alarm replay window: retained records and the assigned sequence counter. */
+export interface ExtensionAlarmReplayState {
+  readonly latestSequence: number;
+  readonly records: readonly WorkbenchExtensionAlarmReplayRecord[];
 }
 
 /**
@@ -924,6 +963,41 @@ export class ExtensionAlarmReplayLog {
     const oldest = this.#records[0]!;
     if (sequence < oldest.sequence - 1) return null;
     return this.#records.filter((record) => record.sequence > sequence);
+  }
+
+  /** Copy the retained window and the sequence counter so a store can persist it. */
+  exportState(): ExtensionAlarmReplayState {
+    return { latestSequence: this.#latest, records: [...this.#records] };
+  }
+
+  /**
+   * Replace the retained window and sequence counter with persisted state.
+   * A record is accepted only when its sequence is a positive safe integer
+   * strictly above every accepted sequence and its event projects onto the
+   * closed frame shape; accepted records beyond `capacity` evict the oldest.
+   * The counter never falls below the highest accepted sequence, so restored
+   * frames keep the monotonic `alarm-<sequence>` contract.
+   */
+  restore(state: ExtensionAlarmReplayState): void {
+    this.#records.length = 0;
+    let highest = 0;
+    for (const record of state.records) {
+      const sequence = record.sequence;
+      if (!Number.isSafeInteger(sequence) || sequence < 1 || sequence <= highest) continue;
+      let event: WorkbenchExtensionAlarmEvent;
+      try {
+        event = projectExtensionAlarmEvent(record.event);
+      } catch {
+        continue;
+      }
+      highest = sequence;
+      this.#records.push(Object.freeze({ sequence, event }));
+      if (this.#records.length > this.#capacity) this.#records.shift();
+    }
+    this.#latest =
+      Number.isSafeInteger(state.latestSequence) && state.latestSequence >= highest
+        ? state.latestSequence
+        : highest;
   }
 }
 

@@ -11,6 +11,7 @@ import {
 } from './extension-lifecycle.ts';
 import { WorkbenchService, type WorkbenchActionExecutionRequest } from './service.ts';
 import { WORKBENCH_STATE_FILENAME } from './state.ts';
+import { EXTENSION_REPLAY_STORE_FILENAME, ExtensionReplayStore } from './replay-store.ts';
 import type { WorkbenchQueryEngine } from './support/engine.ts';
 import { parseDataSortQuery } from './sort.ts';
 import { parseWindowQuery } from './window.ts';
@@ -332,6 +333,20 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         options.extensionObservation === undefined ? null : options.extensionObservation();
       const extensionReplay = new ExtensionObservationReplayLog();
       const alarmReplay = new ExtensionAlarmReplayLog();
+      const replayStore = new ExtensionReplayStore(
+        join(options.dataDir, EXTENSION_REPLAY_STORE_FILENAME),
+      );
+      const restoredReplay = replayStore.load();
+      if (restoredReplay !== null) {
+        alarmReplay.restore(restoredReplay.alarms);
+        extensionReplay.restore(restoredReplay.observations);
+      }
+      const persistReplay = (): void => {
+        replayStore.save({
+          alarms: alarmReplay.exportState(),
+          observations: extensionReplay.exportState(),
+        });
+      };
       const extensionLimit = (url: URL): number =>
         parseBoundedInt(url, 'limit', DEFAULT_EXTENSION_OBSERVATION_LIMIT, 1, MAX_EXTENSION_OBSERVATION_LIMIT);
       const extensionTimeWindow = (url: URL): WorkbenchExtensionTimeWindow | undefined => {
@@ -683,6 +698,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         }
         const initialObservation = readExtensionObservation();
         extensionReplay.record(initialObservation);
+        persistReplay();
         const initial = extensionObservationStreamSnapshot(initialObservation, limit);
         return {
           status: 200,
@@ -758,6 +774,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
                 return;
               }
               const record = alarmReplay.push(projected);
+              persistReplay();
               emitted += 1;
               writeFrame('alarm', formatExtensionAlarmEventId(record.sequence), record.event);
               if (emitted >= maxEvents) {
@@ -768,6 +785,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
               try {
                 observation = readExtensionObservation();
                 extensionReplay.record(observation);
+                persistReplay();
               } catch {
                 finish('source_error');
                 return;
@@ -865,6 +883,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
                 try {
                   observation = readExtensionObservation();
                   extensionReplay.record(observation);
+                  persistReplay();
                 } catch {
                   finish('source_error');
                   return;

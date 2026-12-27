@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WorkbenchConfig } from '@agentix-e/novadb-specs';
@@ -15,6 +15,9 @@ import {
   DEFAULT_EXTENSION_STREAM_TIMEOUT_MS,
   ExtensionAlarmReplayLog,
   ExtensionObservationReplayLog,
+  ExtensionReplayStore,
+  EXTENSION_REPLAY_STORE_FILENAME,
+  EXTENSION_REPLAY_STORE_SCHEMA,
   MAX_EXTENSION_ALARM_REPLAY_CAPACITY,
   MAX_EXTENSION_APPROVAL_DECIDER_LENGTH,
   MAX_EXTENSION_APPROVAL_REASON_LENGTH,
@@ -890,13 +893,14 @@ function captureRoutes(
   extensionLifecycleControl?: WorkbenchExtensionLifecycleControl,
   extensionAuditPage?: WorkbenchExtensionAuditPageSource,
   extensionAlarmEvents?: WorkbenchExtensionAlarmEventSource,
+  sharedDataDir?: string,
 ): {
   gateway: ReturnType<typeof createWorkbenchGateway>;
   routes: CapturedRoute[];
   dataDir: string;
   cleanup(): void;
 } {
-  const dataDir = mkdtempSync(join(tmpdir(), 'novadb-wb-observability-'));
+  const dataDir = sharedDataDir ?? mkdtempSync(join(tmpdir(), 'novadb-wb-observability-'));
   const gateway = createWorkbenchGateway({
     workbench: workbenchConfig(),
     dataDir,
@@ -3350,6 +3354,339 @@ test('extension alarm replay log assigns monotonic ids and evicts oldest frames'
     single.since(2)?.map((record) => record.sequence),
     [3],
   );
+});
+
+test('extension replay logs export and restore validated windows', () => {
+  const alarms = new ExtensionAlarmReplayLog(2);
+  alarms.push({ ...DELIVERED_ALARM, seq: 1 });
+  alarms.push({ ...DELIVERED_ALARM, seq: 2 });
+  alarms.push({ ...DELIVERED_ALARM, seq: 3 });
+  const alarmState = alarms.exportState();
+  assert.equal(alarmState.latestSequence, 3);
+  assert.deepEqual(
+    alarmState.records.map((record) => record.sequence),
+    [2, 3],
+  );
+
+  const restoredAlarms = new ExtensionAlarmReplayLog(2);
+  restoredAlarms.restore({
+    latestSequence: Number.NaN,
+    records: [
+      { sequence: 0, event: DELIVERED_ALARM },
+      { sequence: 1.5, event: DELIVERED_ALARM },
+      { sequence: Number.MAX_SAFE_INTEGER + 1, event: DELIVERED_ALARM },
+      { sequence: 1, event: { ...DELIVERED_ALARM, type: 'alarm.bogus' as never } },
+      { sequence: 1, event: DELIVERED_ALARM },
+      { sequence: 1, event: DELIVERED_ALARM },
+      { sequence: 2, event: { ...DELIVERED_ALARM, seq: 2 } },
+      { sequence: 3, event: { ...DELIVERED_ALARM, seq: 3 } },
+    ],
+  });
+  assert.equal(restoredAlarms.latestSequence, 3);
+  assert.deepEqual(
+    restoredAlarms.exportState().records.map((record) => record.sequence),
+    [2, 3],
+  );
+  assert.deepEqual(
+    restoredAlarms.since(1)?.map((record) => record.sequence),
+    [2, 3],
+  );
+  assert.deepEqual(restoredAlarms.since(3), []);
+
+  restoredAlarms.restore({
+    latestSequence: 5,
+    records: [{ sequence: 1, event: DELIVERED_ALARM }],
+  });
+  assert.equal(restoredAlarms.latestSequence, 5);
+  assert.deepEqual(restoredAlarms.since(5), []);
+  assert.equal(restoredAlarms.since(6), null);
+
+  restoredAlarms.restore({
+    latestSequence: 1,
+    records: [{ sequence: 4, event: { ...DELIVERED_ALARM, seq: 4 } }],
+  });
+  assert.equal(restoredAlarms.latestSequence, 4);
+
+  const obsLog = new ExtensionObservationReplayLog(2);
+  const obsA = sampleObservation();
+  const obsB = { ...sampleObservation(), nodeId: 'node-b' };
+  const obsC = { ...sampleObservation(), nodeId: 'node-c' };
+  const digestA = obsLog.record(obsA);
+  const digestB = obsLog.record(obsB);
+  const digestC = obsLog.record(obsC);
+  assert.deepEqual(
+    obsLog.exportState().records.map((record) => record.digest),
+    [digestB, digestC],
+  );
+
+  const restoredObs = new ExtensionObservationReplayLog(2);
+  restoredObs.restore({
+    records: [
+      { digest: 'xyz', observation: obsA },
+      { digest: 7 as never, observation: obsA },
+      { digest: digestA, observation: 'bad' as never },
+      { digest: digestA, observation: null },
+      { digest: digestA, observation: obsA },
+      { digest: digestA, observation: obsA },
+      { digest: digestB, observation: obsB },
+      { digest: digestC, observation: obsC },
+    ],
+  });
+  assert.deepEqual(
+    restoredObs.exportState().records.map((record) => record.digest),
+    [digestB, digestC],
+  );
+  assert.deepEqual(
+    restoredObs.since(digestB)?.map((record) => record.digest),
+    [digestB, digestC],
+  );
+
+  const nullDigest = extensionObservationDigest(null);
+  restoredObs.restore({ records: [{ digest: nullDigest, observation: null }] });
+  assert.deepEqual(restoredObs.exportState().records, [{ digest: nullDigest, observation: null }]);
+});
+
+test('ExtensionReplayStore reads defensively and saves atomically with deduplication', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-replay-store-'));
+  try {
+    const target = join(dir, EXTENSION_REPLAY_STORE_FILENAME);
+    assert.equal(new ExtensionReplayStore(target).load(), null);
+
+    writeFileSync(target, 'not json');
+    assert.equal(new ExtensionReplayStore(target).load(), null);
+    writeFileSync(target, '[]');
+    assert.equal(new ExtensionReplayStore(target).load(), null);
+    writeFileSync(target, JSON.stringify({ schema: EXTENSION_REPLAY_STORE_SCHEMA + 1 }));
+    assert.equal(new ExtensionReplayStore(target).load(), null);
+
+    writeFileSync(
+      target,
+      JSON.stringify({ schema: EXTENSION_REPLAY_STORE_SCHEMA, alarms: 'bad', observations: 7 }),
+    );
+    assert.deepEqual(new ExtensionReplayStore(target).load(), {
+      alarms: { latestSequence: 0, records: [] },
+      observations: { records: [] },
+    });
+
+    writeFileSync(
+      target,
+      JSON.stringify({
+        schema: EXTENSION_REPLAY_STORE_SCHEMA,
+        alarms: { latestSequence: 4, records: 'bad' },
+        observations: { records: 'bad' },
+      }),
+    );
+    assert.deepEqual(new ExtensionReplayStore(target).load(), {
+      alarms: { latestSequence: 4, records: [] },
+      observations: { records: [] },
+    });
+
+    writeFileSync(
+      target,
+      JSON.stringify({
+        schema: EXTENSION_REPLAY_STORE_SCHEMA,
+        alarms: { latestSequence: 'bad', records: [] },
+        observations: { records: [] },
+      }),
+    );
+    assert.deepEqual(new ExtensionReplayStore(target).load(), {
+      alarms: { latestSequence: 0, records: [] },
+      observations: { records: [] },
+    });
+
+    writeFileSync(
+      target,
+      JSON.stringify({
+        schema: EXTENSION_REPLAY_STORE_SCHEMA,
+        alarms: { latestSequence: 2, records: [null, 5, { sequence: 1, event: DELIVERED_ALARM }] },
+        observations: {
+          records: [null, { digest: 'd' }, { digest: 'e', observation: { nodeId: 'x' } }],
+        },
+      }),
+    );
+    assert.deepEqual(new ExtensionReplayStore(target).load(), {
+      alarms: { latestSequence: 2, records: [{ sequence: 1, event: DELIVERED_ALARM }] },
+      observations: {
+        records: [
+          { digest: 'd', observation: null },
+          { digest: 'e', observation: { nodeId: 'x' } },
+        ],
+      },
+    });
+
+    const nested = join(dir, 'nested', EXTENSION_REPLAY_STORE_FILENAME);
+    const store = new ExtensionReplayStore(nested);
+    const firstState = {
+      alarms: { latestSequence: 1, records: [{ sequence: 1, event: DELIVERED_ALARM }] },
+      observations: { records: [] },
+    };
+    store.save(firstState);
+    const written = readFileSync(nested, 'utf8');
+    assert.equal(statSync(nested).mode & 0o777, 0o600);
+    const parsed = JSON.parse(written);
+    assert.equal(parsed.schema, EXTENSION_REPLAY_STORE_SCHEMA);
+    assert.equal(typeof parsed.savedAt, 'number');
+    assert.deepEqual(parsed.alarms, firstState.alarms);
+    assert.deepEqual(parsed.observations, firstState.observations);
+
+    writeFileSync(nested, 'corrupted');
+    store.save(firstState);
+    assert.equal(readFileSync(nested, 'utf8'), 'corrupted');
+    store.save({
+      alarms: { latestSequence: 2, records: [] },
+      observations: { records: [] },
+    });
+    assert.equal(JSON.parse(readFileSync(nested, 'utf8')).alarms.latestSequence, 2);
+
+    const blocker = join(dir, 'blocker');
+    writeFileSync(blocker, 'x');
+    new ExtensionReplayStore(join(blocker, EXTENSION_REPLAY_STORE_FILENAME)).save(firstState);
+    assert.equal(readFileSync(blocker, 'utf8'), 'x');
+
+    const asDirectory = join(dir, 'as-directory');
+    mkdirSync(asDirectory);
+    new ExtensionReplayStore(asDirectory).save(firstState);
+    assert.equal(statSync(asDirectory).isDirectory(), true);
+    assert.deepEqual(
+      readdirSync(dir).filter((name) => name.endsWith('.tmp')),
+      [],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Workbench gateway replays persisted alarm and observation windows after a restart', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'novadb-wb-replay-store-'));
+  const alarms = alarmEventSource();
+  let current = sampleObservation();
+  const first = captureRoutes(() => current, undefined, undefined, undefined, alarms.source, dataDir);
+  try {
+    const stream = findRoute(first.routes, 'GET', '/workbench/extensions/stream');
+    const digestA = extensionObservationDigest(current);
+    const seedReply = replyOf(
+      stream.handler(
+        {},
+        context(
+          '/workbench/extensions/stream?delta=true&intervalMs=50&timeoutMs=3000&maxEvents=40&limit=1',
+        ),
+      ),
+    );
+    const seed = streamRecorder();
+    seedReply.stream!(seed);
+    alarms.emit({ ...DELIVERED_ALARM, seq: 1 });
+    alarms.emit({ ...DELIVERED_ALARM, seq: 2, at: 32 });
+    alarms.emit({ ...DELIVERED_ALARM, seq: 3, at: 33 });
+    current = { ...sampleObservation(), nodeId: 'node-b' };
+    const digestB = extensionObservationDigest(current);
+    await waitFor(() => framesOf(seed).some((frame) => frame.event === 'delta'));
+    assert.deepEqual(
+      framesOf(seed).map((frame) => [frame.event, frame.id]),
+      [
+        ['snapshot', digestA],
+        ['alarm', 'alarm-1'],
+        ['alarm', 'alarm-2'],
+        ['alarm', 'alarm-3'],
+        ['delta', digestB],
+      ],
+    );
+    seed.emitClose();
+    assert.equal(alarms.active(), 0);
+
+    const storeFile = join(dataDir, EXTENSION_REPLAY_STORE_FILENAME);
+    const stored = JSON.parse(readFileSync(storeFile, 'utf8'));
+    assert.equal(stored.schema, EXTENSION_REPLAY_STORE_SCHEMA);
+    assert.equal(stored.alarms.latestSequence, 3);
+    assert.deepEqual(
+      stored.alarms.records.map((record: { sequence: number }) => record.sequence),
+      [1, 2, 3],
+    );
+    assert.deepEqual(
+      stored.observations.records.map((record: { digest: string }) => record.digest),
+      [digestA, digestB],
+    );
+    assert.equal(statSync(storeFile).mode & 0o777, 0o600);
+
+    const restarted = alarmEventSource();
+    const second = captureRoutes(
+      () => current,
+      undefined,
+      undefined,
+      undefined,
+      restarted.source,
+      dataDir,
+    );
+    const stream2 = findRoute(second.routes, 'GET', '/workbench/extensions/stream');
+    const alarmReply = replyOf(
+      stream2.handler(
+        {},
+        context(
+          '/workbench/extensions/stream?delta=true&intervalMs=50&timeoutMs=80&maxEvents=6&limit=1',
+          { 'last-event-id': 'alarm-1' },
+        ),
+      ),
+    );
+    const replay = streamRecorder();
+    alarmReply.stream!(replay);
+    await waitFor(() => replay.ended);
+    assert.deepEqual(
+      framesOf(replay).map((frame) => [frame.event, frame.id]),
+      [
+        ['alarm', 'alarm-2'],
+        ['alarm', 'alarm-3'],
+        ['snapshot', digestB],
+        ['closed', null],
+      ],
+    );
+    replay.emitClose();
+
+    const obsReply = replyOf(
+      stream2.handler(
+        {},
+        context(
+          '/workbench/extensions/stream?delta=true&intervalMs=50&timeoutMs=80&maxEvents=6&limit=1',
+          { 'last-event-id': digestA },
+        ),
+      ),
+    );
+    const obs = streamRecorder();
+    obsReply.stream!(obs);
+    await waitFor(() => obs.ended);
+    const obsFrames = framesOf(obs);
+    assert.deepEqual(
+      obsFrames.map((frame) => [frame.event, frame.id]),
+      [
+        ['delta', digestB],
+        ['closed', null],
+      ],
+    );
+    assert.equal(JSON.parse(obsFrames[0]!.data).from, digestA);
+    assert.equal(JSON.parse(obsFrames[0]!.data).digest, digestB);
+    obs.emitClose();
+
+    const liveReply = replyOf(
+      stream2.handler(
+        {},
+        context(
+          '/workbench/extensions/stream?delta=true&intervalMs=50&timeoutMs=1500&maxEvents=6&limit=1',
+        ),
+      ),
+    );
+    const live = streamRecorder();
+    liveReply.stream!(live);
+    restarted.emit({ ...DELIVERED_ALARM, seq: 4, at: 34 });
+    assert.deepEqual(
+      framesOf(live).map((frame) => [frame.event, frame.id]),
+      [
+        ['snapshot', digestB],
+        ['alarm', 'alarm-4'],
+      ],
+    );
+    live.emitClose();
+    assert.equal(restarted.active(), 0);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
 });
 
 test('Workbench extension stream replays retained alarm frames after Last-Event-ID', async () => {

@@ -6626,6 +6626,43 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6ck corrections (durable Workbench replay windows)
+
+- **Implementation.** `packages/extensions/workbench/src/observability.ts` adds `exportState()` and
+  `restore()` to `ExtensionObservationReplayLog` and `ExtensionAlarmReplayLog` together with
+  `ExtensionObservationReplayState` and `ExtensionAlarmReplayState`. Restoring alarm state accepts only
+  strictly increasing positive safe-integer sequences with closed-frame events (projected through
+  `projectExtensionAlarmEvent`), evicts past capacity and keeps the sequence counter at or above the highest
+  accepted sequence; restoring observation state accepts only 64-hex digests whose content still hashes to
+  that digest, collapses consecutive duplicates and evicts past capacity.
+- **Store.** The new `packages/extensions/workbench/src/replay-store.ts` exports
+  `EXTENSION_REPLAY_STORE_FILENAME` (`extension-replay.json`), `EXTENSION_REPLAY_STORE_SCHEMA` (1),
+  `ExtensionReplayStoreState` and `ExtensionReplayStore`. `save()` serializes both windows into one JSON
+  document with `schema` and `savedAt`, skips identical payloads and writes through a temporary sibling plus
+  a rename with mode 0600; failures are swallowed and the temporary file is removed. `load()` returns `null`
+  for a missing, unreadable, non-object or wrong-schema file and returns empty windows for missing or
+  malformed sections, leaving per-entry validation to the logs' `restore()`.
+- **Gateway.** `gateway.ts` creates the store next to the replay logs, restores persisted windows at
+  registration before serving streams, and persists after every alarm push and after every observation
+  record, so both `alarm-<n>` and digest resume markers survive a restart and alarm numbering continues from
+  the persisted counter.
+- **Tests and evidence.** `packages/extensions/workbench/test/extension-observability.test.ts` adds 3 tests
+  (44 in the file): the export/restore validation matrix for both logs, the store's defensive reads,
+  deduplicated atomic writes and failed-write cleanup, and a second gateway on the same `dataDir` replaying
+  persisted alarm frames, an observation delta chain and continued alarm numbering. `npm run verify` exits 0
+  with 1437 tests (1436 pass, one `psql` skip, zero fail), 162/162 files at or above 95 percent in every
+  dimension (131 at 100 percent; Workbench `gateway.ts`, `observability.ts` and `replay-store.ts`
+  100/100/100/100, `extension-observation.ts` 100/100/100/100, `extension-approvals.ts`
+  99.96/99.96/100/99.2, `extension-lifecycle.ts` 99.65/99.65/100/98.95, `server.ts`
+  99.59/99.59/100/98.58), lint clean across 384 modules and layout gate 11 packages with zero deviations.
+  `npm run verify:sparql` readback is unchanged (positiveSyntax 68/68, negativeSyntax 41/41,
+  queryEvaluation 327/332 with four RIF unsupported, updateSyntaxPositive 42/42, updateSyntaxNegative 21/21,
+  updateEvaluation 94/94; entailment rdfs 36/36, d 1/1, owl-direct 18/18, owl-rdf-based 8/8).
+- **Honest remaining.** Persistent histograms and cross-node aggregation, external approval platform SLA
+  policy sync, conditional quorum escalation, distributed ledger consensus and the SuperAdmin control plane,
+  rolling-upgrade execution recovery and log TTL, a cross-process push bus, automatic replay of installed
+  extension versions after restart, and structured manifest diff remain open.
+
 ## D-N6cj corrections (bounded replay of Workbench alarm push frames)
 
 - **Implementation.** `packages/extensions/workbench/src/observability.ts` adds
