@@ -6626,6 +6626,63 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6cm corrections (durable rolling upgrade recovery and journal TTL)
+
+- **Journal TTL retention.** `packages/cluster/src/upgrade-journal.ts` exports
+  `CLUSTER_UPGRADE_JOURNAL_MIN_TTL_MS` (1000) and `CLUSTER_UPGRADE_JOURNAL_MAX_TTL_MS`
+  (2592000000). `parseUpgradeJournalSettings` accepts the closed optional `ttlMs` field (integer
+  in range, rejecting `null`, strings and fractions) and the `ClusterUpgradeJournal` constructor
+  forwards it. A plan's retention window counts from its latest recorded activity (plan append or
+  status snapshot append, tracked per plan id), so an old plan record with a fresh snapshot stays
+  retained and an expired plan is hidden from `status()`, `summaries()`, `planRecord()` and
+  `interruptedPlans()`. The next successful append compacts the journal as soon as any plan has
+  expired, even when `maxPlans` and `compactBytes` are not crossed, and compaction drops expired
+  plans before applying the newest-`maxPlans` cap while preserving the sequence numbers of
+  retained records. Plan-count retention still counts plan records only, so an orphan status
+  entry neither triggers count eviction nor survives compaction.
+- **Recovery queries.** `planRecord(planId)` answers the first plan record for that id (or `null`)
+  together with the latest snapshot or `null` when none was written. `interruptedPlans()` returns
+  non-terminal plans ordered by latest activity descending, includes a plan accepted without any
+  snapshot as `{ plan, status: null }`, and excludes `completed`, `failed` and `aborted` plans;
+  `isTerminalUpgradePhase(phase)` names those three phases.
+- **Surface recovery.** `packages/cluster/src/upgrade.ts` exports `parseUpgradeRecoveryRequest`
+  (accepts an absent body, `{}` or a closed `{ planId }` with the plan-id pattern) and
+  `ClusterUpgradeRecoveryResult` (`planId`, `skippedNodes`, `status`), and adds
+  `ClusterUpgradeSurface.recover(planId?)`. Recovery requires a journal; without a plan id it
+  picks the newest interrupted plan, and it answers `null` for an unknown or already terminal
+  plan. The recorded plan is re-validated through `parseRollingUpgradePlanRequest` against the
+  current members, health checks, hooks, ports and bake floor, so an unregistered hook, removed
+  member or unsupported field is refused with the catalogue's `E_VALIDATION_FAILED` before any
+  controller state changes. The plan restarts under its original id without appending a duplicate
+  plan record; nodes whose last snapshot marked them `completed` are short-circuited by wrapped
+  ports (the probe reports the target version, `requestUpgrade` returns without contacting the
+  host, `drainNode` answers `{ drained: true }`), while pre/post hooks and health checks still
+  run and rollback is never skipped. A controller conflict propagates the upstream
+  `UpgradeControlError`, clears the recovery state and is translated to
+  `E_UPGRADE_IN_PROGRESS` by the node route; the recovery state is also cleared when the
+  recovered run settles and before any `start()`, so a skipped-node set never leaks into a later
+  plan.
+- **Control route.** `packages/cluster/src/node.ts` adds `POST /control/upgrades/recover`, which
+  validates the body, runs recovery, answers `200 { recovery }`, `404 E_NOT_FOUND` for an
+  anonymous or named unrecoverable plan, `400 E_VALIDATION_FAILED` for malformed bodies and `409
+  E_UPGRADE_IN_PROGRESS` when another rollout is running. After recovery the controller owns the
+  plan again, so `pause`, `resume` and `rollback` route to it by the same plan id.
+- **Tests and evidence.** `packages/cluster/test/cluster-upgrade-recovery.test.ts` adds 8 tests:
+  closed `ttlMs` settings and constructor validation; terminal-phase classification; TTL read
+  filtering plus expiry-triggered compaction with sequence preservation and the quiet
+  no-expiry path; recovery queries over mixed, duplicate and orphan journal records; surface
+  recovery that skips completed nodes verified through host port spies and then exercises pause
+  and rollback; validation refusal and conflict state clearing on a memory-only or finished
+  journal; and two real `ClusterNode` HTTP tests covering `400`/`404`/`409`, anonymous and
+  explicit-plan recovery and a restart scenario. Full `npm run verify` exits 0 with 1449 tests
+  (1448 pass, 1 `psql` skip, 0 fail), 163/163 files at or above 95% on every dimension (`upgrade.ts`
+  100/100/100/100, `upgrade-journal.ts` 100/100/100/99.18 and `node.ts` 98.64/98.64/98.86/99.21 on
+  line/statement/function/branch), `lint: 386 modules clean` and `layout-gate: 11 documented
+  packages checked, 0 known deviations`; `npm run verify:sparql` exits 0 with unchanged
+  readings. Honest remaining: event trails restart when a recovered run begins, hooks run again,
+  scheduling of recovery on node startup, and a distributed consensus ledger remain open, as do
+  the Workbench/AI endpoint ablations and the npm release.
+
 ## D-N6cl corrections (offline lifecycle replay of checkpointed extension installs)
 
 - **Local inspection and adapter.** The new `packages/node/src/http/lifecycle-replay.ts` exports

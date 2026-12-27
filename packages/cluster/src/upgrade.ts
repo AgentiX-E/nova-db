@@ -37,6 +37,7 @@ import { NovaError, isPlainObject } from '@agentix-e/novadb-node';
 import { ClusterConfigError } from './raft.ts';
 import {
   ClusterUpgradeJournal,
+  isTerminalUpgradePhase,
   parseUpgradeJournalSettings,
   type ClusterUpgradeJournalSettings,
   type ClusterUpgradeRecordSummary,
@@ -477,6 +478,43 @@ export function translateUpgradeControlError(error: unknown): unknown {
   return error;
 }
 
+/** Body of `POST /control/upgrades/recover`: omitted or `{ planId }`. */
+export function parseUpgradeRecoveryRequest(body: unknown): string | undefined {
+  if (body === undefined) return undefined;
+  if (!isPlainObject(body)) invalid('recovery body must be an object');
+  for (const key of Object.keys(body)) {
+    if (key !== 'planId') invalid(`recovery.${key} is not a supported field`);
+  }
+  const planId = body['planId'];
+  return planId === undefined ? undefined : expectText(planId, 'planId', PLAN_ID_PATTERN);
+}
+
+/** Outcome of re-driving an interrupted rollout from its durable record. */
+export interface ClusterUpgradeRecoveryResult {
+  readonly planId: string;
+  /** Nodes already recorded as completed that the recovery run short-circuits. */
+  readonly skippedNodes: readonly string[];
+  readonly status: RollingUpgradeStatus;
+}
+
+interface ClusterUpgradeRecoveryState {
+  readonly planId: string;
+  readonly targetVersion: string;
+  readonly skipped: ReadonlySet<string>;
+}
+
+/** Node ids whose last durable snapshot already marked them completed. */
+function completedNodeIds(status: RollingUpgradeStatus | null): string[] {
+  if (status === null) return [];
+  const ids: string[] = [];
+  for (const batch of status.batches) {
+    for (const node of batch.nodes) {
+      if (node.status === 'completed' && !ids.includes(node.nodeId)) ids.push(node.nodeId);
+    }
+  }
+  return ids;
+}
+
 export interface ClusterUpgradeSurfaceOptions {
   readonly ports: ClusterUpgradePorts;
   /** Live membership snapshot as this node currently sees it. */
@@ -533,6 +571,7 @@ export class ClusterUpgradeSurface {
   readonly #journal: ClusterUpgradeJournal | null;
   #activePlanId: string | null = null;
   #lastRecorded: string | null = null;
+  #recovery: ClusterUpgradeRecoveryState | null = null;
 
   constructor(options: ClusterUpgradeSurfaceOptions) {
     const { ports } = options;
@@ -548,6 +587,8 @@ export class ClusterUpgradeSurface {
       this.#capture();
     };
     const reportedVersion: IVersionProbe['reportedVersion'] = async (nodeId) => {
+      const skipped = this.#recoveryTarget(nodeId);
+      if (skipped !== null) return skipped;
       capture();
       const version = await ports.reportedVersion(nodeId);
       capture();
@@ -557,6 +598,7 @@ export class ClusterUpgradeSurface {
       ports.requestUpgrade === undefined
         ? undefined
         : async (nodeId, version) => {
+            if (this.#recoveryTarget(nodeId) !== null) return;
             capture();
             const result = await ports.requestUpgrade!(nodeId, version);
             capture();
@@ -574,6 +616,9 @@ export class ClusterUpgradeSurface {
       ports.drainNode === undefined
         ? undefined
         : async (nodeId, drainOptions) => {
+            if (this.#recoveryTarget(nodeId) !== null) {
+              return { drained: true, inFlight: 0, queueDepth: 0 };
+            }
             capture();
             const result = await ports.drainNode!(nodeId, drainOptions);
             capture();
@@ -641,6 +686,7 @@ export class ClusterUpgradeSurface {
         ? new RollingUpgradeOrchestrator(orchestratorOptions)
         : new JournaledRollingUpgradeOrchestrator(orchestratorOptions, () => {
             this.#capture();
+            this.#settleRecovery();
           });
     const quorum = quorumHealthCheck({
       members: () => options.members(),
@@ -677,6 +723,7 @@ export class ClusterUpgradeSurface {
       ports: this.#ports,
       minBakeMs: this.#minBakeMs,
     });
+    this.#recovery = null;
     const status = this.#controller.start(plan);
     if (this.#journal !== null) {
       this.#activePlanId = plan.id;
@@ -685,6 +732,61 @@ export class ClusterUpgradeSurface {
       this.#record(status);
     }
     return status;
+  }
+
+  /**
+   * Re-drive an interrupted rollout recorded in the journal so the controller
+   * owns it again and pause, resume and rollback route to it. The named plan
+   * must have a plan record; without a name the most recently active
+   * non-terminal plan is chosen. Nodes whose last durable snapshot already
+   * marked them completed are short-circuited: their probe reports the target
+   * version and their drain and upgrade requests are not sent to the host.
+   * Answers `null` when the journal is absent, the plan is unknown or the plan
+   * already reached a terminal phase.
+   */
+  recover(planId?: string): ClusterUpgradeRecoveryResult | null {
+    const journal = this.#journal;
+    if (journal === null) return null;
+    const record =
+      planId === undefined ? (journal.interruptedPlans()[0] ?? null) : journal.planRecord(planId);
+    if (record === null) return null;
+    if (record.status !== null && isTerminalUpgradePhase(record.status.phase)) return null;
+    const plan = parseRollingUpgradePlanRequest(record.plan, {
+      members: this.#members,
+      healthChecks: this.#healthChecks,
+      hooks: this.#hooks,
+      ports: this.#ports,
+      minBakeMs: this.#minBakeMs,
+    });
+    const skippedNodes = completedNodeIds(record.status);
+    this.#recovery = {
+      planId: plan.id,
+      targetVersion: plan.targetVersion,
+      skipped: new Set(skippedNodes),
+    };
+    let status: RollingUpgradeStatus;
+    try {
+      status = this.#controller.start(plan);
+    } catch (error) {
+      this.#recovery = null;
+      throw error;
+    }
+    this.#activePlanId = plan.id;
+    this.#lastRecorded = null;
+    this.#record(status);
+    return { planId: plan.id, skippedNodes, status };
+  }
+
+  /** Target version a recovery run should report for an already completed node. */
+  #recoveryTarget(nodeId: string): string | null {
+    const recovery = this.#recovery;
+    if (recovery === null || !recovery.skipped.has(nodeId)) return null;
+    return recovery.targetVersion;
+  }
+
+  /** Drop the recovery short-circuit once the recovered run settles. */
+  #settleRecovery(): void {
+    this.#recovery = null;
   }
 
   status(planId: string): RollingUpgradeStatus | null {

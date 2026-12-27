@@ -70,6 +70,12 @@ export const CLUSTER_UPGRADE_JOURNAL_MIN_COMPACT_BYTES = 128;
 /** Largest configurable compaction threshold. */
 export const CLUSTER_UPGRADE_JOURNAL_MAX_COMPACT_BYTES = 16_777_216;
 
+/** Smallest configurable plan age before retention drops it. */
+export const CLUSTER_UPGRADE_JOURNAL_MIN_TTL_MS = 1_000;
+
+/** Largest configurable plan age before retention drops it (30 days). */
+export const CLUSTER_UPGRADE_JOURNAL_MAX_TTL_MS = 2_592_000_000;
+
 const UPGRADE_PHASES: readonly UpgradePhase[] = [
   'idle',
   'validating',
@@ -155,6 +161,12 @@ export interface ClusterUpgradeJournalSettings {
   readonly compactBytes?: number;
   /** Sync the journal file after each append and around a compaction; default false. */
   readonly fsync?: boolean;
+  /**
+   * Age after a plan's last recorded activity (plan or snapshot append) at
+   * which retention drops it; integer in [1000, 2592000000]. Omitted keeps
+   * plans until count or size retention evicts them.
+   */
+  readonly ttlMs?: number;
 }
 
 export interface ClusterUpgradeJournalOptions {
@@ -162,9 +174,10 @@ export interface ClusterUpgradeJournalOptions {
   readonly maxPlans?: number;
   readonly compactBytes?: number;
   readonly fsync?: boolean;
+  readonly ttlMs?: number;
 }
 
-const JOURNAL_SETTING_KEYS = new Set(['maxPlans', 'compactBytes', 'fsync']);
+const JOURNAL_SETTING_KEYS = new Set(['maxPlans', 'compactBytes', 'fsync', 'ttlMs']);
 
 function boundedInteger(
   value: unknown,
@@ -204,6 +217,12 @@ export function parseUpgradeJournalSettings(value: unknown): ClusterUpgradeJourn
     CLUSTER_UPGRADE_JOURNAL_MIN_COMPACT_BYTES,
     CLUSTER_UPGRADE_JOURNAL_MAX_COMPACT_BYTES,
   );
+  const ttlMs = boundedInteger(
+    value['ttlMs'],
+    'upgradeJournal.ttlMs',
+    CLUSTER_UPGRADE_JOURNAL_MIN_TTL_MS,
+    CLUSTER_UPGRADE_JOURNAL_MAX_TTL_MS,
+  );
   const fsync = value['fsync'];
   if (fsync !== undefined && typeof fsync !== 'boolean') {
     throw new ClusterConfigError('upgradeJournal.fsync must be a boolean');
@@ -211,6 +230,7 @@ export function parseUpgradeJournalSettings(value: unknown): ClusterUpgradeJourn
   return Object.freeze({
     ...(maxPlans === undefined ? {} : { maxPlans }),
     ...(compactBytes === undefined ? {} : { compactBytes }),
+    ...(ttlMs === undefined ? {} : { ttlMs }),
     ...(fsync === undefined ? {} : { fsync }),
   });
 }
@@ -323,14 +343,39 @@ function parseJournalEntry(line: string): ClusterUpgradeJournalEntry | null {
  * upstream orchestrator awaits it; a slow disk write is still bounded by one
  * small line and never blocks a plan on failure.
  */
+/** Durable record and latest snapshot of one plan, as used by recovery. */
+export interface ClusterUpgradeRecoveryRecord {
+  readonly plan: ClusterUpgradePlanRecord;
+  readonly status: RollingUpgradeStatus | null;
+}
+
+const TERMINAL_UPGRADE_PHASES: ReadonlySet<UpgradePhase> = new Set<UpgradePhase>([
+  'completed',
+  'failed',
+  'aborted',
+]);
+
+/** Whether a recorded phase ends a rollout and needs no recovery. */
+export function isTerminalUpgradePhase(phase: UpgradePhase): boolean {
+  return TERMINAL_UPGRADE_PHASES.has(phase);
+}
+
+/**
+ * Append-only rolling upgrade journal backed by a JSON-lines file. The class is
+ * synchronous because a rollout callback captures a snapshot at the moment the
+ * upstream orchestrator awaits it; a slow disk write is still bounded by one
+ * small line and never blocks a plan on failure.
+ */
 export class ClusterUpgradeJournal {
   readonly #file: string;
   readonly #maxPlans: number;
   readonly #compactBytes: number;
   readonly #fsync: boolean;
+  readonly #ttlMs: number | null;
   #nextSeq: number;
   #size: number;
   #planIds: Set<string>;
+  #activity: Map<string, number>;
 
   constructor(options: ClusterUpgradeJournalOptions) {
     if (typeof options.file !== 'string' || options.file.length === 0) {
@@ -341,18 +386,22 @@ export class ClusterUpgradeJournal {
       ...(options.maxPlans === undefined ? {} : { maxPlans: options.maxPlans }),
       ...(options.compactBytes === undefined ? {} : { compactBytes: options.compactBytes }),
       ...(options.fsync === undefined ? {} : { fsync: options.fsync }),
+      ...(options.ttlMs === undefined ? {} : { ttlMs: options.ttlMs }),
     });
     this.#maxPlans = settings.maxPlans ?? CLUSTER_UPGRADE_JOURNAL_DEFAULT_MAX_PLANS;
     this.#compactBytes = settings.compactBytes ?? CLUSTER_UPGRADE_JOURNAL_DEFAULT_COMPACT_BYTES;
     this.#fsync = settings.fsync ?? false;
+    this.#ttlMs = settings.ttlMs ?? null;
     const entries = this.#entries();
     this.#nextSeq = entries.reduce((max, entry) => Math.max(max, entry.seq), 0) + 1;
     this.#size = fileSizeOrZero(this.#file);
-    this.#planIds = new Set(
-      entries
-        .filter((entry): entry is ClusterUpgradePlanEntry => entry.kind === 'plan')
-        .map((entry) => entry.plan.id),
-    );
+    this.#planIds = new Set();
+    this.#activity = new Map();
+    for (const entry of entries) {
+      const planId = entry.kind === 'plan' ? entry.plan.id : entry.planId;
+      if (entry.kind === 'plan') this.#planIds.add(planId);
+      this.#activity.set(planId, Math.max(this.#activity.get(planId) ?? 0, entry.at));
+    }
   }
 
   /** Append the accepted plan; returns `false` when the file cannot be written. */
@@ -381,7 +430,7 @@ export class ClusterUpgradeJournal {
   /** Latest durable snapshot for a plan, or `null` when the journal has none. */
   status(planId: string): RollingUpgradeStatus | null {
     let latest: RollingUpgradeStatus | null = null;
-    for (const entry of this.#entries()) {
+    for (const entry of this.#live(Date.now())) {
       if (entry.kind === 'status' && entry.planId === planId) latest = entry.status;
     }
     return latest;
@@ -391,7 +440,7 @@ export class ClusterUpgradeJournal {
   summaries(): ClusterUpgradeRecordSummary[] {
     const plans = new Map<string, { plan: ClusterUpgradePlanRecord; at: number }>();
     const latest = new Map<string, { status: RollingUpgradeStatus; at: number }>();
-    for (const entry of this.#entries()) {
+    for (const entry of this.#live(Date.now())) {
       if (entry.kind === 'plan') {
         if (!plans.has(entry.plan.id)) plans.set(entry.plan.id, { plan: entry.plan, at: entry.at });
       } else {
@@ -413,6 +462,59 @@ export class ClusterUpgradeJournal {
     return summaries;
   }
 
+  /**
+   * Record and latest snapshot of one durable plan, or `null` when no plan
+   * record with that id is retained.
+   */
+  planRecord(planId: string): ClusterUpgradeRecoveryRecord | null {
+    let plan: ClusterUpgradePlanRecord | null = null;
+    let status: RollingUpgradeStatus | null = null;
+    for (const entry of this.#live(Date.now())) {
+      if (entry.kind === 'plan') {
+        if (entry.plan.id === planId && plan === null) plan = entry.plan;
+      } else if (entry.planId === planId) {
+        status = entry.status;
+      }
+    }
+    return plan === null ? null : { plan, status };
+  }
+
+  /**
+   * Durable plans whose latest recorded phase is not terminal, most recently
+   * active first. A plan accepted without any snapshot yet (the process stopped
+   * between the two appends) is included with a `null` snapshot.
+   */
+  interruptedPlans(): ClusterUpgradeRecoveryRecord[] {
+    const entries = this.#live(Date.now());
+    const plans = new Map<string, ClusterUpgradePlanRecord>();
+    const latest = new Map<string, { status: RollingUpgradeStatus | null; at: number }>();
+    for (const entry of entries) {
+      if (entry.kind === 'plan') {
+        if (!plans.has(entry.plan.id)) plans.set(entry.plan.id, entry.plan);
+        const current = latest.get(entry.plan.id);
+        if (current === undefined) latest.set(entry.plan.id, { status: null, at: entry.at });
+        else if (entry.at > current.at) current.at = entry.at;
+      } else {
+        const current = latest.get(entry.planId);
+        if (current === undefined) {
+          latest.set(entry.planId, { status: entry.status, at: entry.at });
+        } else {
+          current.status = entry.status;
+          if (entry.at > current.at) current.at = entry.at;
+        }
+      }
+    }
+    const records: { record: ClusterUpgradeRecoveryRecord; at: number }[] = [];
+    for (const [planId, plan] of plans) {
+      const snapshot = latest.get(planId);
+      const status = snapshot?.status ?? null;
+      if (status !== null && isTerminalUpgradePhase(status.phase)) continue;
+      records.push({ record: { plan, status }, at: snapshot?.at ?? 0 });
+    }
+    records.sort((left, right) => right.at - left.at);
+    return records.map((entry) => entry.record);
+  }
+
   #append(entry: ClusterUpgradeJournalEntry): boolean {
     const line = `${JSON.stringify(entry)}\n`;
     try {
@@ -424,8 +526,10 @@ export class ClusterUpgradeJournal {
     this.#size += Buffer.byteLength(line, 'utf8');
     if (this.#fsync) this.#syncFile();
     this.#nextSeq = entry.seq + 1;
-    if (entry.kind === 'plan') this.#planIds.add(entry.plan.id);
-    this.#compactIfNeeded();
+    const planId = entry.kind === 'plan' ? entry.plan.id : entry.planId;
+    if (entry.kind === 'plan') this.#planIds.add(planId);
+    this.#activity.set(planId, Math.max(this.#activity.get(planId) ?? 0, entry.at));
+    this.#compactIfNeeded(entry.at);
     return true;
   }
 
@@ -437,34 +541,53 @@ export class ClusterUpgradeJournal {
     }
   }
 
-  #compactIfNeeded(): void {
-    if (this.#planIds.size > this.#maxPlans || this.#size > this.#compactBytes) {
-      this.#compact();
+  #hasExpired(now: number): boolean {
+    const cutoff = now - (this.#ttlMs as number);
+    for (const at of this.#activity.values()) {
+      if (at < cutoff) return true;
+    }
+    return false;
+  }
+
+  #compactIfNeeded(now: number): void {
+    const expired = this.#ttlMs !== null && this.#hasExpired(now);
+    if (expired || this.#planIds.size > this.#maxPlans || this.#size > this.#compactBytes) {
+      this.#compact(now);
     }
   }
 
   /**
    * Rewrite the journal as the retained plans, each with its latest snapshot.
-   * Sequence numbers of retained records are preserved and the replacement is
-   * staged beside the journal and renamed over it; any failure leaves the
-   * existing file untouched and the append in place.
+   * Expired plans (last activity older than the configured TTL) and plans
+   * beyond the count cap are dropped. Sequence numbers of retained records are
+   * preserved and the replacement is staged beside the journal and renamed
+   * over it; any failure leaves the existing file untouched and the append in
+   * place.
    */
-  #compact(): void {
+  #compact(now: number): void {
     const entries = this.#entries();
+    const cutoff = this.#ttlMs === null ? null : now - this.#ttlMs;
     const plans = new Map<string, ClusterUpgradePlanEntry>();
     const order: string[] = [];
     const snapshots = new Map<string, ClusterUpgradeStatusEntry>();
+    const activity = new Map<string, number>();
     for (const entry of entries) {
+      const planId = entry.kind === 'plan' ? entry.plan.id : entry.planId;
+      activity.set(planId, Math.max(activity.get(planId) ?? 0, entry.at));
       if (entry.kind === 'plan') {
-        if (!plans.has(entry.plan.id)) {
-          plans.set(entry.plan.id, entry);
-          order.push(entry.plan.id);
+        if (!plans.has(planId)) {
+          plans.set(planId, entry);
+          order.push(planId);
         }
       } else {
-        snapshots.set(entry.planId, entry);
+        snapshots.set(planId, entry);
       }
     }
-    const kept = order.slice(Math.max(0, order.length - this.#maxPlans));
+    const live =
+      cutoff === null
+        ? order
+        : order.filter((planId) => (activity.get(planId) as number) >= cutoff);
+    const kept = live.slice(Math.max(0, live.length - this.#maxPlans));
     const retained: ClusterUpgradeJournalEntry[] = [];
     for (const planId of kept) {
       retained.push(plans.get(planId)!);
@@ -485,6 +608,7 @@ export class ClusterUpgradeJournal {
       return;
     }
     this.#planIds = new Set(kept);
+    this.#activity = new Map(kept.map((planId) => [planId, activity.get(planId) as number]));
     this.#size = Buffer.byteLength(text, 'utf8');
   }
 
@@ -509,5 +633,20 @@ export class ClusterUpgradeJournal {
       if (entry !== null && !unique.has(entry.seq)) unique.set(entry.seq, entry);
     }
     return [...unique.values()].sort((left, right) => left.seq - right.seq);
+  }
+
+  #live(now: number): ClusterUpgradeJournalEntry[] {
+    const entries = this.#entries();
+    if (this.#ttlMs === null) return entries;
+    const cutoff = now - this.#ttlMs;
+    const latest = new Map<string, number>();
+    for (const entry of entries) {
+      const planId = entry.kind === 'plan' ? entry.plan.id : entry.planId;
+      latest.set(planId, Math.max(latest.get(planId) ?? 0, entry.at));
+    }
+    return entries.filter((entry) => {
+      const planId = entry.kind === 'plan' ? entry.plan.id : entry.planId;
+      return (latest.get(planId) as number) >= cutoff;
+    });
   }
 }

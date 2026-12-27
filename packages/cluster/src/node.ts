@@ -57,6 +57,7 @@ import { ClusterTransport, ClusterTransportError } from './transport.ts';
 import {
   ClusterUpgradeSurface,
   parseClusterUpgradePorts,
+  parseUpgradeRecoveryRequest,
   translateUpgradeControlError,
   type ClusterUpgradePorts,
 } from './upgrade.ts';
@@ -1599,6 +1600,27 @@ export class ClusterNode {
         results: { upgrades: upgrade.plans() },
         applied: this.#maxApplied(),
       };
+    });
+
+    this.#router.add('POST', '/control/upgrades/recover', (_params, ctx) => {
+      const upgrade = this.#upgradeOrThrow();
+      const planId = parseUpgradeRecoveryRequest(ctx.body);
+      let recovery;
+      try {
+        recovery = upgrade.recover(planId);
+      } catch (error) {
+        throw translateUpgradeControlError(error);
+      }
+      if (recovery === null) {
+        throw new NovaError(
+          'E_NOT_FOUND',
+          planId === undefined
+            ? 'no interrupted upgrade plan to recover'
+            : `no recoverable upgrade plan named ${planId}`,
+          planId === undefined ? {} : { planId },
+        );
+      }
+      return { status: 200, results: { recovery }, applied: this.#maxApplied() };
     });
 
     this.#router.add('GET', '/control/upgrades/:planId', (params) => {
