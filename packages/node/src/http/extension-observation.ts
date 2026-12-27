@@ -25,6 +25,7 @@ import type {
   WorkbenchExtensionObservation,
   WorkbenchExtensionReleaseDeclarationObservation,
   WorkbenchExtensionReleaseDiffObservation,
+  WorkbenchExtensionReleaseHistoryEntryObservation,
   WorkbenchExtensionReleaseObservation,
   WorkbenchExtensionReleaseTargetObservation,
   WorkbenchExtensionRolloutObservation,
@@ -51,6 +52,7 @@ import {
   EXTENSION_SLOT_IDS,
   type ExtensionLeaseView,
   type ExtensionReleaseDeclaration,
+  type ExtensionReleaseHistoryEntry,
   type ExtensionReleaseManifestDiff,
   type ExtensionReleaseStatus,
   type ExtensionUpgradeSurface,
@@ -390,6 +392,19 @@ function projectReleaseDiff(
   };
 }
 
+function projectReleaseHistoryEntry(
+  entry: ExtensionReleaseHistoryEntry,
+): WorkbenchExtensionReleaseHistoryEntryObservation {
+  return {
+    acceptedAt: entry.acceptedAt,
+    slots: entry.slots.map((slot) => ({
+      slotId: slot.slotId,
+      version: slot.version,
+      entry: slot.entry,
+    })),
+  };
+}
+
 function projectReleases(
   view: ExtensionReleaseStatus,
   text: string | null,
@@ -411,6 +426,7 @@ function projectReleases(
     targets: targets.targets,
     targetsValid: targets.valid,
     diff: projectReleaseDiff(view.diff),
+    history: view.history.map(projectReleaseHistoryEntry),
   };
 }
 

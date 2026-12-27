@@ -222,12 +222,32 @@ function fakeReleaseDiff(manifest: string): NonNullable<ExtensionReleaseStatus['
   };
 }
 
+function fakeReleaseHistory(): NonNullable<ExtensionReleaseStatus['history']> {
+  return [
+    {
+      acceptedAt: 650,
+      slots: [
+        { slotId: 'ai', version: '2.0.0', entry: '/srv/ai/2.0.0/index.js' },
+        { slotId: 'monitor', version: '1.0.0', entry: '/srv/monitor/index.js' },
+      ],
+    },
+    {
+      acceptedAt: 640,
+      slots: [
+        { slotId: 'ai', version: '1.9.0', entry: '/srv/ai/1.9.0/index.js' },
+        { slotId: 'aws', version: '0.9.0', entry: '/srv/aws/index.js' },
+      ],
+    },
+  ];
+}
+
 function fakeUpgrades(
   releaseState: 'active' | 'absent',
   seenAuditLimits: number[] = [],
   manifestPath = '/etc/nova/releases.json',
   seenAuditPages: { slotId: string | null; query: ExtensionUpgradeAuditCursorQuery }[] = [],
   releaseDiff: ExtensionReleaseStatus['diff'] = fakeReleaseDiff(manifestPath),
+  releaseHistory: ExtensionReleaseStatus['history'] = fakeReleaseHistory(),
 ): ExtensionUpgradeSurface {
   const auditEntries = [
     {
@@ -362,6 +382,7 @@ function fakeUpgrades(
               { type: 'watched', timestamp: 701, details: {} },
             ],
             diff: releaseDiff,
+            history: releaseHistory,
           },
   } as unknown as ExtensionUpgradeSurface;
 }
@@ -675,6 +696,7 @@ test('observeExtensionLifecycle projects upgrade leases and release watcher stat
     targets: [],
     targetsValid: false,
     diff: fakeReleaseDiff('/etc/nova/releases.json'),
+    history: fakeReleaseHistory(),
   });
   const withoutRelease = observeExtensionLifecycle({
     lifecycle: null,
@@ -694,6 +716,16 @@ test('observeExtensionLifecycle projects a null release diff before the first ac
   assert.ok(observation !== null);
   assert.equal(observation.releases?.manifest, '/etc/nova/releases.json');
   assert.equal(observation.releases?.diff, null);
+});
+
+test('observeExtensionLifecycle projects accepted release declaration history newest first', () => {
+  const observation = observeExtensionLifecycle({
+    lifecycle: null,
+    upgrades: fakeUpgrades('active'),
+  });
+  assert.ok(observation !== null);
+  assert.deepEqual(observation.releases?.history, fakeReleaseHistory());
+  assert.equal(observation.releases?.history[0]?.acceptedAt, 650);
 });
 
 
@@ -818,6 +850,7 @@ test('observeExtensionLifecycle projects the release manifest body within its bo
       ],
       targetsValid: true,
       diff: fakeReleaseDiff(manifest),
+      history: fakeReleaseHistory(),
     });
 
     const large = 'x'.repeat(EXTENSION_OBSERVATION_MANIFEST_BODY_LIMIT + 17);

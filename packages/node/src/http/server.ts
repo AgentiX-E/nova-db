@@ -150,6 +150,7 @@ import { observeExtensionAuditPage, observeExtensionLifecycle } from './extensio
 import { EXTENSION_ROLLOUT_FILE } from './extension-rollout-ledger.ts';
 import {
   EXTENSION_AUDIT_QUERY_KEYS,
+  EXTENSION_RELEASE_HISTORY_FILE,
   EXTENSION_UPGRADE_AUDIT_FILE,
   EXTENSION_UPGRADE_LEASE_FILE,
   ExtensionUpgradeSurface,
@@ -856,6 +857,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       : new ExtensionUpgradeSurface(options.extensionUpgrades, {
           auditFile: join(config.dataDir, EXTENSION_UPGRADE_AUDIT_FILE),
           leaseFile: join(config.dataDir, EXTENSION_UPGRADE_LEASE_FILE),
+          releaseHistoryFile: join(config.dataDir, EXTENSION_RELEASE_HISTORY_FILE),
           ...(extensionReleases === null
             ? {}
             : {

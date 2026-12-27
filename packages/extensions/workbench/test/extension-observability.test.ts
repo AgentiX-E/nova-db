@@ -75,6 +75,7 @@ import {
   type WorkbenchExtensionLifecycleControl,
   type WorkbenchExtensionObservation,
   type WorkbenchExtensionReleaseDiffObservation,
+  type WorkbenchExtensionReleaseHistoryEntryObservation,
   type WorkbenchExtensionStreamDelta,
   type WorkbenchExtensionStreamSnapshot,
   type WorkbenchExtensionTimeWindow,
@@ -119,6 +120,25 @@ function sampleReleaseDiff(): WorkbenchExtensionReleaseDiffObservation {
     ],
     unchanged: 1,
   };
+}
+
+function sampleReleaseHistory(): readonly WorkbenchExtensionReleaseHistoryEntryObservation[] {
+  return [
+    {
+      acceptedAt: 650,
+      slots: [
+        { slotId: 'ai', version: '2.0.0', entry: '/etc/nova/ai/2.0.0/index.js' },
+        { slotId: 'monitor', version: '1.0.0', entry: '/etc/nova/monitor/1.0.0/index.js' },
+      ],
+    },
+    {
+      acceptedAt: 640,
+      slots: [
+        { slotId: 'ai', version: '1.9.0', entry: '/etc/nova/ai/1.9.0/index.js' },
+        { slotId: 'aws', version: '0.9.0', entry: '/etc/nova/aws/0.9.0/index.js' },
+      ],
+    },
+  ];
 }
 
 function sampleObservation(): WorkbenchExtensionObservation {
@@ -417,6 +437,7 @@ function sampleObservation(): WorkbenchExtensionObservation {
       ],
       targetsValid: true,
       diff: sampleReleaseDiff(),
+      history: sampleReleaseHistory(),
     },
     audits: [
       {
@@ -584,6 +605,7 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
     releaseTargets: 0,
     releaseDrift: 0,
     releaseChanges: 0,
+    releaseHistory: 0,
     audits: 0,
     failedAudits: 0,
   });
@@ -611,6 +633,7 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
     releaseTargets: 2,
     releaseDrift: 1,
     releaseChanges: 3,
+    releaseHistory: 2,
     audits: 3,
     failedAudits: 1,
   });
@@ -621,6 +644,7 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
   assert.equal(quietSummary.releaseTargets, 0);
   assert.equal(quietSummary.releaseDrift, 0);
   assert.equal(quietSummary.releaseChanges, 0);
+  assert.equal(quietSummary.releaseHistory, 0);
   assert.equal(quietSummary.available, true);
   const idle: WorkbenchExtensionObservation = {
     ...withoutRelease,
@@ -637,6 +661,7 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
       targets: [],
       targetsValid: false,
       diff: null,
+      history: [],
     },
   };
   const idleSummary = summarizeExtensionObservation(idle);
@@ -648,6 +673,7 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
   assert.equal(idleSummary.releaseTargets, 0);
   assert.equal(idleSummary.releaseDrift, 0);
   assert.equal(idleSummary.releaseChanges, 0);
+  assert.equal(idleSummary.releaseHistory, 0);
   assert.equal(idleSummary.audits, 3);
   assert.equal(idleSummary.failedAudits, 1);
   const noAudits: WorkbenchExtensionObservation = { ...withoutRelease, audits: [] };
@@ -1389,6 +1415,7 @@ test('Workbench extension observation routes serve overview, slot detail, approv
       ],
       targetsValid: true,
       diff: sampleReleaseDiff(),
+      history: sampleReleaseHistory(),
     });
     assert.deepEqual(
       (overview['audits'] as { seq: number }[]).map((audit) => audit.seq),

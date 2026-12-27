@@ -299,6 +299,16 @@ export {
   type ExtensionUpgradeSurfaceOptions,
 } from './http/extension-upgrades.ts';
 export {
+  EXTENSION_RELEASE_HISTORY_FILE,
+  EXTENSION_RELEASE_HISTORY_SCHEMA,
+  ExtensionReleaseHistoryStore,
+  MAX_EXTENSION_RELEASE_HISTORY,
+  type ExtensionReleaseHistoryDocument,
+  type ExtensionReleaseHistoryEntry,
+  type ExtensionReleaseHistorySlot,
+  type ExtensionReleaseHistoryStoreOptions,
+} from './http/release-history.ts';
+export {
   DEFAULT_EXTENSION_AUDIT_KEEP_ARCHIVES,
   DEFAULT_EXTENSION_AUDIT_LIMIT,
   DEFAULT_EXTENSION_AUDIT_MAX_BYTES,

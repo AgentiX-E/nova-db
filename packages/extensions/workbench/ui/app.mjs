@@ -44,6 +44,8 @@ const extensionsReleaseManifestEl = document.querySelector('#extensions-release-
 const extensionsReleaseTargetsBodyEl = document.querySelector('#extensions-release-targets-body');
 const extensionsReleaseDiffEl = document.querySelector('#extensions-release-diff');
 const extensionsReleaseChangesBodyEl = document.querySelector('#extensions-release-changes-body');
+const extensionsReleaseHistoryEl = document.querySelector('#extensions-release-history');
+const extensionsReleaseHistoryBodyEl = document.querySelector('#extensions-release-history-body');
 const extensionsEventsEl = document.querySelector('#extensions-events');
 const extensionsApprovalsEl = document.querySelector('#extensions-approvals');
 const extensionsAlarmSummaryEl = document.querySelector('#extensions-alarm-summary');
@@ -1466,8 +1468,29 @@ function renderReleaseDiff(release) {
   renderExtensionTable(extensionsReleaseChangesBodyEl, rows, 'No manifest changes.', 4);
 }
 
+function renderReleaseHistory(release) {
+  const history = release === null || release === undefined ? [] : (release.history ?? []);
+  if (history.length === 0) {
+    extensionsReleaseHistoryEl.textContent = 'No accepted declarations.';
+    renderExtensionTable(extensionsReleaseHistoryBodyEl, [], 'No accepted declarations.', 3);
+    return;
+  }
+  extensionsReleaseHistoryEl.textContent = `Accepted declarations ${history.length} | newest ${new Date(history[0].acceptedAt).toISOString()}`;
+  renderExtensionTable(
+    extensionsReleaseHistoryBodyEl,
+    history.map((entry) => [
+      new Date(entry.acceptedAt).toISOString(),
+      String(entry.slots.length),
+      entry.slots.map((slot) => `${slot.slotId}@${slot.version} (${slot.entry})`).join(', '),
+    ]),
+    'No accepted declarations.',
+    3,
+  );
+}
+
 function renderReleaseWatcher(release) {
   renderReleaseDiff(release);
+  renderReleaseHistory(release);
   renderReleaseManifestBody(release);
   renderReleaseTargets(release);
   if (release === null || release === undefined) {

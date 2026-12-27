@@ -6626,6 +6626,66 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6cp corrections (persisted release declaration history)
+
+- **Durable history checkpoint.** A new module `packages/node/src/http/release-history.ts` exports
+  `EXTENSION_RELEASE_HISTORY_FILE` (`extension-release-history.json`),
+  `EXTENSION_RELEASE_HISTORY_SCHEMA` (`1`), `MAX_EXTENSION_RELEASE_HISTORY` (`32`),
+  `ExtensionReleaseHistorySlot`, `ExtensionReleaseHistoryEntry`,
+  `ExtensionReleaseHistoryDocument`, `ExtensionReleaseHistoryStoreOptions` and
+  `ExtensionReleaseHistoryStore`. `read(manifest)` returns accepted declarations oldest first,
+  answering `[]` for a missing, unparseable, non-object, wrong-schema or foreign-manifest file,
+  skipping malformed entries (non-object entries, negative or non-integer `acceptedAt`, non-array
+  or empty `slots`, non-object slots, empty or overlong `slotId`, empty `version` or `entry`,
+  duplicate `slotId` within one declaration) while keeping valid ones, and trimming to the newest
+  32 entries. `write(manifest, declarations)` writes `{ schema, manifest, declarations }`
+  oldest first through a 0700 directory, a 0600 temporary file and an atomic rename, returning
+  `false` after unlinking the temporary file when the destination cannot be replaced. The
+  constructor rejects a non-object or empty `file` with
+  `ConfigError('extensionUpgrades.releaseHistoryFile', ...)`.
+- **Surface options, restore and append.** `ExtensionUpgradeSurfaceOptions` gains
+  `releaseHistoryFile?: string | null`, validated by `parseSurfaceReleaseOptions` as a non-empty
+  string or `null`. `ExtensionReleaseJournal` now carries `history`, `manifest`, `store` and
+  `restored`; on construction the surface reads the checkpoint for its manifest, restores the
+  newest entry as `current`, the second newest as `previous` and the reversed history newest
+  first. Each accepted declaration unshifts `{ acceptedAt, slots }` with slots sorted by slot
+  id, trims the journal to 32 entries and writes the reversed history to the store, which is
+  best effort. `ExtensionReleaseStatus` gains `history`, served newest first by `releases()`
+  and the status/refresh/start/stop replies, and `server.ts` wires
+  `join(dataDir, EXTENSION_RELEASE_HISTORY_FILE)` by default. The first manifest read after a
+  restart reconciles the restored baseline: an equivalent declaration only refreshes the cached
+  text, so history is not duplicated and `acceptedAt` does not move, while a moved manifest
+  (different slot set, version, entry or slot id) is accepted and appended against the restored
+  parent. `packages/node/src/index.ts` re-exports the new constants, class and types.
+- **Neutral observation, summary and UI.** The Workbench package adds
+  `WorkbenchExtensionReleaseHistoryEntryObservation`; `WorkbenchExtensionReleaseObservation`
+  gains `history` (newest first) and the observation summary gains `releaseHistory` (`0` without
+  a release surface). `packages/node/src/http/extension-observation.ts` projects the history
+  slot by slot, and `packages/extensions/workbench/ui/{index.html,app.mjs}` renders an Accepted
+  declarations section with a state line and a table (Accepted, Slots, Declarations).
+- **Tests and evidence.** `packages/node/test/extension-releases.test.ts` adds three tests
+  (13 in the file): a two-refresh HTTP flow with disk-shape assertions, two restarts, an
+  unchanged-manifest refresh that keeps history and timestamps and a moved-manifest append with
+  full diff counts; the store contract matrix (constructor errors, missing file, manifest
+  scoping, bound trimming, malformed documents, invalid entries, duplicate slot ids, write
+  failures, the surface 32-entry bound and newest-entry diff); and a table-driven restored
+  baseline test covering slot-set growth, changed version, changed entry and a different slot id
+  plus an in-memory surface without a history file.
+  `packages/node/test/extension-observation.test.ts` adds a history projection test (8 in the
+  file) and updates its release fixtures, and the Workbench `extension-observability.test.ts`
+  fixtures/assertions cover the projected history and `releaseHistory`. Full `npm run verify`
+  exits 0 with 1458 tests (1457 pass, 1 `psql` skip, 0 fail), 164/164 files at or above 95% on
+  every dimension (132 at 100 percent; `release-history.ts`, `extension-upgrades.ts`,
+  `extension-observation.ts` and `observability.ts` all 100/100/100/100), `lint: 387 modules
+  clean` and `layout-gate: 11 documented packages checked, 0 known deviations`;
+  `npm run verify:sparql` exits 0 with unchanged readings. Honest remaining: cross-node
+  aggregation of release declaration differences and approval/policy gates driven by those
+  differences, durable histogram aggregation across nodes, external approval SLA and conditional
+  quorum upgrades, cross-process observation push/forwarding, rolling-upgrade batch recomputation
+  from dependency order and health probes, auto-recovery backoff and cross-node coordination, the
+  distributed consensus ledger, the D-O3 experiment coverage gates, Workbench/AI endpoint
+  ablations and the npm release.
+
 ## D-N6co corrections (structured release manifest declaration diff)
 
 - **Accepted declaration journal.** `packages/node/src/http/extension-upgrades.ts` passes a `readFile`

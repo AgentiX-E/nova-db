@@ -483,6 +483,14 @@ export interface WorkbenchExtensionReleaseDeclarationObservation {
   readonly entry: string;
 }
 
+/** One accepted manifest declaration retained in the release history. */
+export interface WorkbenchExtensionReleaseHistoryEntryObservation {
+  /** Epoch ms when the declaration was accepted. */
+  readonly acceptedAt: number;
+  /** Slots declared by the accepted manifest, sorted by slot id. */
+  readonly slots: readonly WorkbenchExtensionReleaseDeclarationObservation[];
+}
+
 /** One slot whose declaration changed between two accepted manifests. */
 export interface WorkbenchExtensionReleaseUpdatedObservation {
   readonly slotId: string;
@@ -526,6 +534,8 @@ export interface WorkbenchExtensionReleaseObservation {
   readonly targetsValid: boolean;
   /** Difference between the last two accepted manifest declarations, or `null` before the first acceptance. */
   readonly diff: WorkbenchExtensionReleaseDiffObservation | null;
+  /** Accepted manifest declarations, newest first. */
+  readonly history: readonly WorkbenchExtensionReleaseHistoryEntryObservation[];
 }
 
 /** Everything the Workbench extension observes about extension state on a node. */
@@ -1111,6 +1121,8 @@ export interface WorkbenchExtensionObservationSummary {
   readonly releaseDrift: number;
   /** Slots added, removed or updated by the last two accepted manifest declarations. */
   readonly releaseChanges: number;
+  /** Accepted manifest declarations retained in the release history. */
+  readonly releaseHistory: number;
   readonly audits: number;
   readonly failedAudits: number;
 }
@@ -1170,6 +1182,7 @@ export function summarizeExtensionObservation(
       releaseTargets: 0,
       releaseDrift: 0,
       releaseChanges: 0,
+      releaseHistory: 0,
       audits: 0,
       failedAudits: 0,
     };
@@ -1239,6 +1252,7 @@ export function summarizeExtensionObservation(
     releaseTargets: releaseTargets.length,
     releaseDrift,
     releaseChanges,
+    releaseHistory: observation.releases === null ? 0 : observation.releases.history.length,
     audits: observation.audits.length,
     failedAudits,
   };

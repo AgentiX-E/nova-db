@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -11,6 +11,7 @@ import { parseUserConfig } from '../src/config.ts';
 import { ConfigError, NovaError, isNovaErrorCode } from '../src/errors.ts';
 import {
   EXTENSION_UPGRADE_LEASE_FILE,
+  EXTENSION_RELEASE_HISTORY_FILE,
   ExtensionUpgradeSurface,
   parseExtensionReleaseOptions,
   parseExtensionReleaseRefreshBody,
@@ -19,6 +20,11 @@ import {
   type ExtensionReleaseOptions,
   type ExtensionUpgradePorts,
 } from '../src/http/extension-upgrades.ts';
+import {
+  EXTENSION_RELEASE_HISTORY_SCHEMA,
+  ExtensionReleaseHistoryStore,
+  MAX_EXTENSION_RELEASE_HISTORY,
+} from '../src/http/release-history.ts';
 import {
   createNovaServer,
   type NovaServer,
@@ -117,11 +123,17 @@ interface ReleaseDiffRecord {
   readonly unchanged: number;
 }
 
+interface ReleaseHistoryRecord {
+  readonly acceptedAt: number;
+  readonly slots: readonly ReleaseDeclarationRecord[];
+}
+
 interface ReleaseStatusRecord {
   readonly manifest: string;
   readonly running: boolean;
   readonly events: readonly ReleaseEventRecord[];
   readonly diff: ReleaseDiffRecord | null;
+  readonly history: readonly ReleaseHistoryRecord[];
 }
 
 interface AuditEntryRecord {
@@ -391,6 +403,17 @@ test('surface release options are validated before any lease or watcher exists',
         error instanceof ConfigError && error.path === 'extensionUpgrades.releasePollMs',
     );
   }
+  for (const releaseHistoryFile of ['', 9, false]) {
+    assert.throws(
+      () =>
+        new ExtensionUpgradeSurface(harness.ports, {
+          releaseManifest: '/tmp/releases.json',
+          releaseHistoryFile: releaseHistoryFile as unknown as string,
+        }),
+      (error: unknown) =>
+        error instanceof ConfigError && error.path === 'extensionUpgrades.releaseHistoryFile',
+    );
+  }
   const disabled = new ExtensionUpgradeSurface(harness.ports, { releaseManifest: null });
   assert.equal(disabled.releases(), null);
   assert.equal(await disabled.refreshReleases(), null);
@@ -594,7 +617,7 @@ test('manifest manifest errors and invalid refresh bodies answer catalogue probl
   });
   try {
     const status = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
-    assert.deepEqual(status, { manifest, running: false, events: [], diff: null });
+    assert.deepEqual(status, { manifest, running: false, events: [], diff: null, history: [] });
 
     const missing = await call(ts.base, 'POST', '/control/extensions/releases/refresh');
     const missingProblem = assertProblem(missing, 400, 'E_EXTENSION_MANIFEST_INVALID');
@@ -968,6 +991,354 @@ test('server options validate extensionReleases before opening the engine', asyn
     assert.equal(existsSync(join(dir, EXTENSION_UPGRADE_LEASE_FILE)), true);
   } finally {
     await ts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release declaration history persists across restarts and resumes the accepted baseline', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  for (const slotId of ['ai', 'monitor', 'workbench', 'gcp']) {
+    harness.configured.set(slotId, '1.0.0');
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-history-'));
+  const manifest = join(dir, 'releases.json');
+  let ts = await start({ ports: harness.ports, dir, releases: { manifest } });
+  try {
+    const initial = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.deepEqual(initial.history, []);
+
+    const startedAt = Date.now();
+    writeManifest(manifest, {
+      ai: { version: '2.0.0', entry: 'ai/index.js' },
+      monitor: { version: '1.0.0', entry: 'monitor/index.js' },
+    });
+    const first = statusOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.equal(first.history.length, 1);
+    const firstEntry = first.history[0]!;
+    assert.ok(firstEntry.acceptedAt >= startedAt && firstEntry.acceptedAt <= Date.now());
+    assert.deepEqual(firstEntry.slots, [
+      { slotId: 'ai', version: '2.0.0', entry: join(dir, 'ai/index.js') },
+      { slotId: 'monitor', version: '1.0.0', entry: join(dir, 'monitor/index.js') },
+    ]);
+
+    writeManifest(manifest, {
+      ai: { version: '2.1.0', entry: 'ai/index.js' },
+      monitor: { version: '1.0.0', entry: 'monitor/index.js' },
+      workbench: { version: '1.0.0', entry: 'workbench/index.js' },
+    });
+    const second = statusOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.equal(second.history.length, 2);
+    assert.equal(second.history[1]!.acceptedAt, firstEntry.acceptedAt);
+    assert.deepEqual(second.history[1]!.slots, firstEntry.slots);
+    assert.ok(second.history[0]!.acceptedAt >= second.history[1]!.acceptedAt);
+    const acceptedDiff = second.diff;
+    const acceptedHistory = second.history;
+
+    const historyFile = join(dir, EXTENSION_RELEASE_HISTORY_FILE);
+    assert.equal(existsSync(historyFile), true);
+    const document = JSON.parse(readFileSync(historyFile, 'utf8')) as {
+      readonly schema: number;
+      readonly manifest: string;
+      readonly declarations: readonly { readonly acceptedAt: number }[];
+    };
+    assert.equal(document.schema, EXTENSION_RELEASE_HISTORY_SCHEMA);
+    assert.equal(document.manifest, manifest);
+    assert.deepEqual(
+      document.declarations.map((entry) => entry.acceptedAt),
+      [...acceptedHistory].reverse().map((entry) => entry.acceptedAt),
+    );
+
+    await ts.close();
+    ts = await start({ ports: harness.ports, dir, releases: { manifest } });
+    const restored = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.deepEqual(restored.history, acceptedHistory);
+    assert.deepEqual(restored.diff, acceptedDiff);
+    assert.deepEqual(restored.events, []);
+    assert.equal(restored.running, false);
+
+    // The first refresh after a restart re-reads the persisted declaration; it
+    // must not duplicate history or move the accepted timestamp.
+    const reread = statusOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.deepEqual(reread.history, acceptedHistory);
+    assert.deepEqual(reread.diff, acceptedDiff);
+
+    writeManifest(manifest, {
+      ai: { version: '2.2.0', entry: 'ai/index.js' },
+      workbench: { version: '1.0.0', entry: 'workbench/index.js' },
+      gcp: { version: '1.0.0', entry: '/srv/gcp/index.js' },
+    });
+    const third = statusOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.equal(third.history.length, 3);
+    assert.deepEqual(third.history.slice(1), acceptedHistory);
+    assert.deepEqual(third.history[0]!.slots, [
+      { slotId: 'ai', version: '2.2.0', entry: join(dir, 'ai/index.js') },
+      { slotId: 'gcp', version: '1.0.0', entry: '/srv/gcp/index.js' },
+      { slotId: 'workbench', version: '1.0.0', entry: join(dir, 'workbench/index.js') },
+    ]);
+    assert.ok(third.diff !== null);
+    assert.equal(third.diff.changed, true);
+    assert.deepEqual(third.diff.added, [
+      { slotId: 'gcp', version: '1.0.0', entry: '/srv/gcp/index.js' },
+    ]);
+    assert.deepEqual(third.diff.removed, [
+      { slotId: 'monitor', version: '1.0.0', entry: join(dir, 'monitor/index.js') },
+    ]);
+    assert.equal(third.diff.updated.length, 1);
+    assert.equal(third.diff.updated[0]!.slotId, 'ai');
+    assert.equal(third.diff.unchanged, 1);
+
+    await ts.close();
+    ts = await start({ ports: harness.ports, dir, releases: { manifest } });
+    const persisted = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.deepEqual(persisted.history, third.history);
+    assert.deepEqual(persisted.diff, third.diff);
+  } finally {
+    await ts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release declaration history store validates checkpoints and the surface bounds history', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-histstore-'));
+  try {
+    assert.throws(
+      () => new ExtensionReleaseHistoryStore(null as unknown as { file: string }),
+      (error: unknown) =>
+        error instanceof ConfigError && error.path === 'extensionUpgrades.releaseHistoryFile',
+    );
+    assert.throws(
+      () => new ExtensionReleaseHistoryStore({ file: '' }),
+      (error: unknown) =>
+        error instanceof ConfigError && error.path === 'extensionUpgrades.releaseHistoryFile',
+    );
+    const file = join(dir, 'history.json');
+    const store = new ExtensionReleaseHistoryStore({ file });
+    assert.deepEqual(store.read('/etc/nova/releases.json'), []);
+
+    const declarations = [
+      { acceptedAt: 10, slots: [{ slotId: 'ai', version: '1.0.0', entry: '/srv/ai.js' }] },
+      { acceptedAt: 20, slots: [{ slotId: 'monitor', version: '1.0.0', entry: '/srv/mon.js' }] },
+    ];
+    assert.equal(store.write('/etc/nova/releases.json', declarations), true);
+    assert.deepEqual(store.read('/etc/nova/releases.json'), declarations);
+    assert.deepEqual(store.read('/etc/nova/other.json'), []);
+
+    const many = Array.from({ length: MAX_EXTENSION_RELEASE_HISTORY + 5 }, (_, index) => ({
+      acceptedAt: index + 1,
+      slots: [{ slotId: 'ai', version: `1.0.${index + 1}`, entry: '/srv/ai.js' }],
+    }));
+    assert.equal(store.write('/etc/nova/releases.json', many), true);
+    const bounded = store.read('/etc/nova/releases.json');
+    assert.equal(bounded.length, MAX_EXTENSION_RELEASE_HISTORY);
+    assert.equal(bounded[0]!.acceptedAt, 6);
+    assert.equal(bounded[bounded.length - 1]!.acceptedAt, MAX_EXTENSION_RELEASE_HISTORY + 5);
+
+    // Malformed files answer an empty history instead of failing startup.
+    const damaged: readonly string[] = [
+      '{',
+      '[]',
+      JSON.stringify({ schema: 2, manifest: '/m.json', declarations: [] }),
+      JSON.stringify({ schema: 1, manifest: '/m.json', declarations: {} }),
+    ];
+    for (const content of damaged) {
+      writeFileSync(file, content);
+      assert.deepEqual(store.read('/m.json'), []);
+    }
+
+    // Malformed entries are skipped while valid entries survive.
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: 1,
+        manifest: '/m.json',
+        declarations: [
+          null,
+          { acceptedAt: -1, slots: [] },
+          { acceptedAt: 1, slots: [] },
+          { acceptedAt: 1.5, slots: [] },
+          { acceptedAt: 1, slots: 'none' },
+          { acceptedAt: 1, slots: [{ slotId: '', version: '1', entry: 'e' }] },
+          { acceptedAt: 1, slots: [{ slotId: 'x'.repeat(65), version: '1', entry: 'e' }] },
+          { acceptedAt: 1, slots: [{ slotId: 'ai', version: '', entry: 'e' }] },
+          { acceptedAt: 1, slots: [{ slotId: 'ai', version: '1', entry: '' }] },
+          { acceptedAt: 1, slots: ['ai'] },
+          {
+            acceptedAt: 1,
+            slots: [
+              { slotId: 'ai', version: '1', entry: 'e' },
+              { slotId: 'ai', version: '2', entry: 'e' },
+            ],
+          },
+          { acceptedAt: 5, slots: [{ slotId: 'ai', version: '1', entry: 'e' }] },
+        ],
+      }),
+    );
+    assert.deepEqual(store.read('/m.json'), [
+      { acceptedAt: 5, slots: [{ slotId: 'ai', version: '1', entry: 'e' }] },
+    ]);
+
+    // A write that cannot replace its destination reports false without throwing.
+    const blocker = join(dir, 'blocker');
+    writeFileSync(blocker, 'x');
+    assert.equal(
+      new ExtensionReleaseHistoryStore({ file: join(blocker, 'history.json') }).write(
+        '/m.json',
+        declarations,
+      ),
+      false,
+    );
+    const asDirectory = join(dir, 'as-directory');
+    mkdirSync(asDirectory);
+    assert.equal(
+      new ExtensionReleaseHistoryStore({ file: asDirectory }).write('/m.json', declarations),
+      false,
+    );
+
+    // A surface keeps at most MAX_EXTENSION_RELEASE_HISTORY accepted declarations.
+    const harness = createPorts({ timeoutMs: 0 });
+    const manifest = join(dir, 'releases.json');
+    let tick = 0;
+    const surface = new ExtensionUpgradeSurface(harness.ports, {
+      releaseManifest: manifest,
+      releaseHistoryFile: file,
+      now: () => {
+        tick += 1;
+        return tick;
+      },
+    });
+    try {
+      for (let index = 1; index <= MAX_EXTENSION_RELEASE_HISTORY + 1; index += 1) {
+        writeManifest(manifest, {
+          ai: { version: `1.0.${index}`, entry: 'ai/index.js' },
+        });
+        await surface.refreshReleases();
+      }
+      const status = surface.releases();
+      assert.ok(status !== null);
+      assert.equal(status.history.length, MAX_EXTENSION_RELEASE_HISTORY);
+      assert.equal(status.history[0]!.acceptedAt, MAX_EXTENSION_RELEASE_HISTORY + 1);
+      assert.equal(status.history[status.history.length - 1]!.acceptedAt, 2);
+      assert.ok(status.diff !== null);
+      assert.equal(status.diff.changed, true);
+      assert.equal(status.diff.updated[0]?.fromVersion, `1.0.${MAX_EXTENSION_RELEASE_HISTORY}`);
+      assert.equal(status.diff.updated[0]?.toVersion, `1.0.${MAX_EXTENSION_RELEASE_HISTORY + 1}`);
+    } finally {
+      surface.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release declaration history reconciles a restored baseline with a moved manifest', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-histresume-'));
+  const manifest = join(dir, 'releases.json');
+  const historyFile = join(dir, 'history.json');
+  const harness = createPorts({ timeoutMs: 0 });
+  const store = new ExtensionReleaseHistoryStore({ file: historyFile });
+  const baseline = {
+    acceptedAt: 7,
+    slots: [{ slotId: 'ai', version: '1.0.0', entry: '/srv/ai/index.js' }],
+  };
+  try {
+    const scenarios: readonly {
+      readonly slots: Readonly<Record<string, { readonly version: string; readonly entry: string }>>;
+      readonly expected: readonly ReleaseDeclarationRecord[];
+      readonly added: readonly string[];
+      readonly removed: readonly string[];
+      readonly updated: readonly string[];
+      readonly unchanged: number;
+    }[] = [
+      {
+        // Slot set changed: the reconciled manifest adds a slot.
+        slots: {
+          ai: { version: '1.0.0', entry: '/srv/ai/index.js' },
+          monitor: { version: '1.0.0', entry: '/srv/monitor.js' },
+        },
+        expected: [
+          { slotId: 'ai', version: '1.0.0', entry: '/srv/ai/index.js' },
+          { slotId: 'monitor', version: '1.0.0', entry: '/srv/monitor.js' },
+        ],
+        added: ['monitor'],
+        removed: [],
+        updated: [],
+        unchanged: 1,
+      },
+      {
+        // Same slot id, changed version.
+        slots: { ai: { version: '2.0.0', entry: '/srv/ai/index.js' } },
+        expected: [{ slotId: 'ai', version: '2.0.0', entry: '/srv/ai/index.js' }],
+        added: [],
+        removed: [],
+        updated: ['ai'],
+        unchanged: 0,
+      },
+      {
+        // Same slot id and version, changed entry.
+        slots: { ai: { version: '1.0.0', entry: '/srv/ai/other.js' } },
+        expected: [{ slotId: 'ai', version: '1.0.0', entry: '/srv/ai/other.js' }],
+        added: [],
+        removed: [],
+        updated: ['ai'],
+        unchanged: 0,
+      },
+      {
+        // Same slot count, different slot id.
+        slots: { monitor: { version: '1.0.0', entry: '/srv/monitor.js' } },
+        expected: [{ slotId: 'monitor', version: '1.0.0', entry: '/srv/monitor.js' }],
+        added: ['monitor'],
+        removed: ['ai'],
+        updated: [],
+        unchanged: 0,
+      },
+    ];
+    for (const scenario of scenarios) {
+      assert.equal(store.write(manifest, [baseline]), true);
+      writeManifest(manifest, scenario.slots);
+      let tick = 0;
+      const surface = new ExtensionUpgradeSurface(harness.ports, {
+        releaseManifest: manifest,
+        releaseHistoryFile: historyFile,
+        now: () => {
+          tick += 1;
+          return tick;
+        },
+      });
+      try {
+        await surface.refreshReleases();
+        const status = surface.releases();
+        assert.ok(status !== null);
+        assert.equal(status.history.length, 2);
+        assert.deepEqual(status.history[1], baseline);
+        assert.equal(status.history[0]!.acceptedAt, 1);
+        assert.deepEqual(status.history[0]!.slots, scenario.expected);
+        assert.ok(status.diff !== null);
+        assert.equal(status.diff.changed, true);
+        assert.deepEqual(status.diff.added.map((entry) => entry.slotId), scenario.added);
+        assert.deepEqual(status.diff.removed.map((entry) => entry.slotId), scenario.removed);
+        assert.deepEqual(status.diff.updated.map((entry) => entry.slotId), scenario.updated);
+        assert.equal(status.diff.unchanged, scenario.unchanged);
+      } finally {
+        surface.close();
+      }
+    }
+
+    // Without a history file the journal still records accepted declarations in memory.
+    writeManifest(manifest, { ai: { version: '3.0.0', entry: 'ai/index.js' } });
+    const inMemory = new ExtensionUpgradeSurface(harness.ports, { releaseManifest: manifest });
+    try {
+      await inMemory.refreshReleases();
+      const status = inMemory.releases();
+      assert.ok(status !== null);
+      assert.equal(status.history.length, 1);
+      assert.deepEqual(status.history[0]!.slots, [
+        { slotId: 'ai', version: '3.0.0', entry: join(dir, 'ai/index.js') },
+      ]);
+      assert.equal(status.diff?.changed, true);
+    } finally {
+      inMemory.close();
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

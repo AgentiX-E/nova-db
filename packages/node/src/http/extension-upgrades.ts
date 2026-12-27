@@ -68,6 +68,13 @@ import {
   type ExtensionLeaseHistoryOutcome,
   type ExtensionSlotLease,
 } from './upgrade-lease.ts';
+import {
+  EXTENSION_RELEASE_HISTORY_FILE,
+  ExtensionReleaseHistoryStore,
+  MAX_EXTENSION_RELEASE_HISTORY,
+  type ExtensionReleaseHistoryEntry,
+  type ExtensionReleaseHistorySlot,
+} from './release-history.ts';
 
 /** The extension families a NovaDB node server can run, in capability order. */
 export const EXTENSION_SLOT_IDS: readonly string[] = Object.freeze([
@@ -151,6 +158,12 @@ export interface ExtensionUpgradeSurfaceOptions {
   readonly releaseManifest?: string | null;
   /** Poll interval of the release manifest in ms, an integer in `[1, 60000]`. */
   readonly releasePollMs?: number;
+  /**
+   * Durable release declaration history checkpoint. Omitted or `null` keeps
+   * the accepted declaration history in memory only, while the release routes
+   * keep working.
+   */
+  readonly releaseHistoryFile?: string | null;
   /** Clock used for audit timestamps and lease transitions; defaults to `Date.now`. */
   readonly now?: () => number;
 }
@@ -261,31 +274,81 @@ export function diffReleaseDeclarations(
   };
 }
 
+/** One accepted manifest declaration retained in memory and on disk. */
+interface ExtensionReleaseJournalEntry {
+  /** Exact manifest text last observed, or `null` when restored from disk. */
+  readonly text: string | null;
+  readonly declarations: ReadonlyMap<string, ExtensionReleaseDeclaration>;
+  readonly acceptedAt: number;
+}
+
 /** Declaration snapshot retained for one watched release manifest. */
 interface ExtensionReleaseJournal {
-  current: {
-    readonly text: string;
-    readonly declarations: ReadonlyMap<string, ExtensionReleaseDeclaration>;
-    readonly acceptedAt: number;
-  } | null;
+  current: ExtensionReleaseJournalEntry | null;
   previous: ReadonlyMap<string, ExtensionReleaseDeclaration> | null;
+  /** Accepted declarations, newest first. */
+  readonly history: ExtensionReleaseHistoryEntry[];
+  /** Manifest path the journal belongs to. */
+  readonly manifest: string;
+  /** Durable checkpoint, or `null` when history stays in memory only. */
+  readonly store: ExtensionReleaseHistoryStore | null;
+  /** Whether the persisted baseline still has to be reconciled with the first read. */
+  restored: boolean;
+}
+
+function declarationMap(
+  slots: readonly ExtensionReleaseHistorySlot[],
+): ReadonlyMap<string, ExtensionReleaseDeclaration> {
+  const declarations = new Map<string, ExtensionReleaseDeclaration>();
+  for (const slot of slots) {
+    declarations.set(slot.slotId, {
+      slotId: slot.slotId,
+      version: slot.version,
+      entry: slot.entry,
+    });
+  }
+  return declarations;
+}
+
+function declarationSlots(
+  declarations: ReadonlyMap<string, ExtensionReleaseDeclaration>,
+): ExtensionReleaseHistorySlot[] {
+  return [...declarations.values()]
+    .map((entry) => ({ slotId: entry.slotId, version: entry.version, entry: entry.entry }))
+    .sort((left, right) => left.slotId.localeCompare(right.slotId));
+}
+
+function sameDeclarations(
+  left: ReadonlyMap<string, ExtensionReleaseDeclaration>,
+  right: ReadonlyMap<string, ExtensionReleaseDeclaration>,
+): boolean {
+  if (left.size !== right.size) return false;
+  for (const [slotId, entry] of left) {
+    const other = right.get(slotId);
+    if (other === undefined || other.version !== entry.version || other.entry !== entry.entry) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
  * Track the declaration of every manifest text the watcher reads. Invalid
  * text is ignored here because the watcher reports the same rejection and
- * keeps the previously accepted declaration; identical text is a no-op.
+ * keeps the previously accepted declaration; identical text is a no-op. A
+ * declaration restored from the durable checkpoint is reconciled with the
+ * first read after a restart, so re-reading the persisted manifest neither
+ * appends a duplicate history entry nor moves the accepted timestamp.
  */
 function observeReleaseDeclaration(
   journal: ExtensionReleaseJournal,
-  manifest: string,
   text: string,
   now: () => number,
 ): void {
   if (journal.current?.text === text) return;
   let parsed: ExtensionReleaseManifest;
   try {
-    parsed = parseExtensionReleaseManifest(text, manifest);
+    parsed = parseExtensionReleaseManifest(text, journal.manifest);
   } catch {
     return;
   }
@@ -293,8 +356,23 @@ function observeReleaseDeclaration(
   for (const [slotId, release] of Object.entries(parsed.slots)) {
     declarations.set(slotId, { slotId, version: release.version, entry: release.entry });
   }
+  if (journal.restored) {
+    journal.restored = false;
+    if (journal.current !== null && sameDeclarations(journal.current.declarations, declarations)) {
+      journal.current = { text, declarations, acceptedAt: journal.current.acceptedAt };
+      return;
+    }
+  }
   journal.previous = journal.current === null ? null : journal.current.declarations;
-  journal.current = { text, declarations, acceptedAt: now() };
+  const acceptedAt = now();
+  journal.current = { text, declarations, acceptedAt };
+  journal.history.unshift({ acceptedAt, slots: declarationSlots(declarations) });
+  if (journal.history.length > MAX_EXTENSION_RELEASE_HISTORY) {
+    journal.history.length = MAX_EXTENSION_RELEASE_HISTORY;
+  }
+  if (journal.store !== null) {
+    journal.store.write(journal.manifest, [...journal.history].reverse());
+  }
 }
 
 /** Current state of the declarative release watcher. */
@@ -304,6 +382,8 @@ export interface ExtensionReleaseStatus {
   readonly events: readonly ExtensionReleaseEvent[];
   /** Structured difference between the last two accepted manifest declarations, or `null` before the first. */
   readonly diff: ExtensionReleaseManifestDiff | null;
+  /** Accepted manifest declarations, newest first. */
+  readonly history: readonly ExtensionReleaseHistoryEntry[];
 }
 
 /** Current two-version lease observed for one extension slot. */
@@ -324,6 +404,7 @@ export interface ExtensionLeaseView {
 export const EXTENSION_AUDIT_QUERY_KEYS: ReadonlySet<string> = new Set(['limit', 'before', 'after']);
 export {
   EXTENSION_LEASE_HISTORY_OUTCOMES,
+  EXTENSION_RELEASE_HISTORY_FILE,
   EXTENSION_UPGRADE_AUDIT_FILE,
   EXTENSION_UPGRADE_LEASE_FILE,
   EXTENSION_UPGRADE_LEASE_SCHEMA,
@@ -331,6 +412,8 @@ export {
   MAX_EXTENSION_LEASE_HISTORY,
   type ExtensionLeaseHistoryEntry,
   type ExtensionLeaseHistoryOutcome,
+  type ExtensionReleaseHistoryEntry,
+  type ExtensionReleaseHistorySlot,
 };
 
 /**
@@ -571,6 +654,7 @@ export function parseExtensionReleaseRefreshBody(body: unknown): ExtensionReleas
 function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
   readonly manifest: string | null;
   readonly pollMs: number | undefined;
+  readonly historyFile: string | null;
 } {
   const manifest = options.releaseManifest;
   if (
@@ -579,6 +663,17 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
     (typeof manifest !== 'string' || manifest.length === 0)
   ) {
     throw new ConfigError('extensionUpgrades.releaseManifest', 'must be a non-empty string or null');
+  }
+  const historyFile = options.releaseHistoryFile;
+  if (
+    historyFile !== undefined &&
+    historyFile !== null &&
+    (typeof historyFile !== 'string' || historyFile.length === 0)
+  ) {
+    throw new ConfigError(
+      'extensionUpgrades.releaseHistoryFile',
+      'must be a non-empty string or null',
+    );
   }
   let pollMs: number | undefined;
   if (options.releasePollMs !== undefined) {
@@ -595,7 +690,7 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
     }
     pollMs = options.releasePollMs;
   }
-  return { manifest: manifest ?? null, pollMs };
+  return { manifest: manifest ?? null, pollMs, historyFile: historyFile ?? null };
 }
 
 /** Project orchestrator stats onto the compact outcome shape stored in the audit trail. */
@@ -731,7 +826,43 @@ export class ExtensionUpgradeSurface {
     this.#upgrade = port.upgrade!;
     this.#rollback = port.rollback!;
     const manifest = release.manifest;
-    const journal: ExtensionReleaseJournal = { current: null, previous: null };
+    const historyStore =
+      manifest === null || release.historyFile === null
+        ? null
+        : new ExtensionReleaseHistoryStore({ file: release.historyFile });
+    const journal: ExtensionReleaseJournal = {
+      current: null,
+      previous: null,
+      history: [],
+      manifest: manifest ?? '',
+      store: historyStore,
+      restored: false,
+    };
+    if (manifest !== null && historyStore !== null) {
+      const stored = historyStore.read(manifest);
+      if (stored.length > 0) {
+        const newest = stored[stored.length - 1]!;
+        const previousEntry = stored.length >= 2 ? stored[stored.length - 2] : undefined;
+        journal.current = {
+          text: null,
+          declarations: declarationMap(newest.slots),
+          acceptedAt: newest.acceptedAt,
+        };
+        journal.previous =
+          previousEntry === undefined ? null : declarationMap(previousEntry.slots);
+        journal.history.push(
+          ...[...stored].reverse().map((entry) => ({
+            acceptedAt: entry.acceptedAt,
+            slots: entry.slots.map((slot) => ({
+              slotId: slot.slotId,
+              version: slot.version,
+              entry: slot.entry,
+            })),
+          })),
+        );
+        journal.restored = true;
+      }
+    }
     this.#release =
       manifest === null
         ? null
@@ -752,7 +883,7 @@ export class ExtensionUpgradeSurface {
               // journal follows the same parse rule as the watcher itself.
               readFile: async (path: string) => {
                 const text = await readFileText(path, 'utf8');
-                observeReleaseDeclaration(journal, manifest, text, this.#now);
+                observeReleaseDeclaration(journal, text, this.#now);
                 return text;
               },
               ...(release.pollMs === undefined ? {} : { intervalMs: release.pollMs }),
@@ -1063,7 +1194,7 @@ export class ExtensionUpgradeSurface {
   releases(): ExtensionReleaseStatus | null {
     const release = this.#release;
     if (release === null) return null;
-    const { current, previous } = release.journal;
+    const { current, previous, history } = release.journal;
     return {
       manifest: release.manifest,
       running: release.watcher.isRunning(),
@@ -1072,6 +1203,14 @@ export class ExtensionUpgradeSurface {
         current === null
           ? null
           : diffReleaseDeclarations(release.manifest, previous, current.declarations, current.acceptedAt),
+      history: history.map((entry) => ({
+        acceptedAt: entry.acceptedAt,
+        slots: entry.slots.map((slot) => ({
+          slotId: slot.slotId,
+          version: slot.version,
+          entry: slot.entry,
+        })),
+      })),
     };
   }
 
