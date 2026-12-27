@@ -11,6 +11,7 @@ import {
   appendExtensionReleaseGateRecord,
   decideExtensionReleaseGate,
   extensionReleaseGateFrozenUntil,
+  extensionReleaseGateRecordFrozenUntil,
   findExtensionReleaseGateRecord,
   parseExtensionReleaseGateCallbackBody,
   parseExtensionReleaseGateDecisionBody,
@@ -963,6 +964,243 @@ test('release gate freeze windows evaluate weekly UTC windows and report the lat
     extensionReleaseGateFrozenUntil(overlapping, Date.UTC(2026, 0, 5, 10, 0)),
     Date.UTC(2026, 0, 5, 15, 0),
   );
+});
+
+test('release gate dated and slot-scoped freeze windows parse and reject malformed shapes', () => {
+  const parsed = parseExtensionReleaseGatePolicy({
+    freezeWindows: [
+      { startAt: 1_000, endAt: 2_000 },
+      { startAt: 3_000, endAt: 4_000, slots: ['ai'] },
+      { days: [1], startMinute: 60, endMinute: 120, slots: ['monitor', 'ai'] },
+    ],
+    rules: [{ actions: ['updated'], freezeWindows: [{ startAt: 10, endAt: 20 }] }],
+  });
+  assert.deepEqual(parsed.freezeWindows, [
+    { startAt: 1_000, endAt: 2_000 },
+    { startAt: 3_000, endAt: 4_000, slots: ['ai'] },
+    { days: [1], startMinute: 60, endMinute: 120, slots: ['monitor', 'ai'] },
+  ]);
+  assert.equal(Object.isFrozen(parsed.freezeWindows), true);
+  assert.equal(Object.isFrozen(parsed.freezeWindows[0]), true);
+  assert.deepEqual(parsed.rules[0]?.freezeWindows, [{ startAt: 10, endAt: 20 }]);
+  assert.equal(Object.isFrozen(parsed.rules[0]?.freezeWindows), true);
+  const malformed: Array<[unknown, string]> = [
+    [{}, 'extensionReleases.gate.freezeWindows[0]'],
+    [
+      { startAt: 1_000, endAt: 2_000, days: [1], startMinute: 0, endMinute: 60 },
+      'extensionReleases.gate.freezeWindows[0]',
+    ],
+    [{ startAt: -1, endAt: 2_000 }, 'extensionReleases.gate.freezeWindows[0].startAt'],
+    [{ startAt: 1.5, endAt: 2_000 }, 'extensionReleases.gate.freezeWindows[0].startAt'],
+    [{ startAt: '1000', endAt: 2_000 }, 'extensionReleases.gate.freezeWindows[0].startAt'],
+    [{ startAt: 1_000 }, 'extensionReleases.gate.freezeWindows[0].endAt'],
+    [{ endAt: 2_000 }, 'extensionReleases.gate.freezeWindows[0].startAt'],
+    [{ startAt: 1_000, endAt: 1_000 }, 'extensionReleases.gate.freezeWindows[0].endAt'],
+    [{ startAt: 2_000, endAt: 1_000 }, 'extensionReleases.gate.freezeWindows[0].endAt'],
+    [{ startAt: 1_000, endAt: 1.5 }, 'extensionReleases.gate.freezeWindows[0].endAt'],
+    [{ startAt: 1_000, endAt: 2_000, slots: [] }, 'extensionReleases.gate.freezeWindows[0].slots'],
+    [
+      { startAt: 1_000, endAt: 2_000, slots: ['ai', 'ai'] },
+      'extensionReleases.gate.freezeWindows[0].slots',
+    ],
+    [{ startAt: 1_000, endAt: 2_000, slots: [''] }, 'extensionReleases.gate.freezeWindows[0].slots'],
+    [{ startAt: 1_000, endAt: 2_000, slots: 'ai' }, 'extensionReleases.gate.freezeWindows[0].slots'],
+  ];
+  for (const [entry, path] of malformed) {
+    assert.throws(
+      () => parseExtensionReleaseGatePolicy({ freezeWindows: [entry] }),
+      (error: unknown) => error instanceof ConfigError && error.path === path,
+    );
+  }
+  assert.throws(
+    () =>
+      parseExtensionReleaseGatePolicy({
+        rules: [{ actions: ['updated'], freezeWindows: [] }],
+      }),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.path === 'extensionReleases.gate.rules[0].freezeWindows',
+  );
+});
+
+test('release gate dated and slot-scoped freeze windows evaluate and combine with rule windows', () => {
+  const start = Date.UTC(2026, 0, 4, 1, 0);
+  const end = Date.UTC(2026, 0, 4, 3, 0);
+  const dated = [{ startAt: start, endAt: end }];
+  assert.equal(extensionReleaseGateFrozenUntil(dated, start - 1), null);
+  assert.equal(extensionReleaseGateFrozenUntil(dated, start), end);
+  assert.equal(extensionReleaseGateFrozenUntil(dated, end - 1), end);
+  assert.equal(extensionReleaseGateFrozenUntil(dated, end), null);
+
+  const scoped = [{ startAt: start, endAt: end, slots: ['ai'] }];
+  assert.equal(extensionReleaseGateFrozenUntil(scoped, start, 'ai'), end);
+  assert.equal(extensionReleaseGateFrozenUntil(scoped, start, 'monitor'), null);
+  assert.equal(extensionReleaseGateFrozenUntil(scoped, start), end);
+  assert.equal(
+    extensionReleaseGateFrozenUntil(
+      [{ days: [0], startMinute: 0, endMinute: 720 }],
+      start,
+      'ai',
+    ),
+    Date.UTC(2026, 0, 4, 12, 0),
+  );
+
+  const datedWins = [
+    { days: [0], startMinute: 0, endMinute: 120 },
+    { startAt: start, endAt: end },
+  ];
+  assert.equal(extensionReleaseGateFrozenUntil(datedWins, start), end);
+  const weeklyWins = [
+    { startAt: start, endAt: Date.UTC(2026, 0, 4, 1, 30) },
+    { days: [0], startMinute: 0, endMinute: 180 },
+  ];
+  assert.equal(extensionReleaseGateFrozenUntil(weeklyWins, start), end);
+
+  const recordPolicy: ResolvedExtensionReleaseGatePolicy = {
+    actions: ['updated'],
+    slots: [],
+    quorum: 1,
+    escalations: [],
+    freezeWindows: [{ startAt: start, endAt: end, slots: ['monitor'] }],
+    rules: [
+      {
+        actions: ['updated'],
+        slots: ['ai'],
+        quorum: 1,
+        freezeWindows: [{ startAt: start, endAt: end }],
+      },
+      {
+        actions: ['removed'],
+        slots: ['monitor'],
+        quorum: 1,
+        freezeWindows: [{ startAt: start, endAt: end + 3_600_000 }],
+      },
+      { actions: ['updated'], slots: [], quorum: 1 },
+    ],
+  };
+  const aiUpdated = record({ slotId: 'ai', action: 'updated' });
+  assert.equal(extensionReleaseGateRecordFrozenUntil(recordPolicy, aiUpdated, start + 1), end);
+  assert.equal(extensionReleaseGateRecordFrozenUntil(recordPolicy, aiUpdated, end), null);
+  const monitorUpdated = record({ slotId: 'monitor', action: 'updated' });
+  assert.equal(
+    extensionReleaseGateRecordFrozenUntil(recordPolicy, monitorUpdated, start + 1),
+    end,
+  );
+  const monitorRemoved = record({ slotId: 'monitor', action: 'removed' });
+  assert.equal(
+    extensionReleaseGateRecordFrozenUntil(recordPolicy, monitorRemoved, start + 1),
+    end + 3_600_000,
+  );
+});
+
+test('release gate decisions apply slot-scoped and rule-scoped freeze windows', () => {
+  const start = Date.UTC(2026, 0, 4, 1, 0);
+  const end = Date.UTC(2026, 0, 4, 3, 0);
+  const scopedPolicy: ResolvedExtensionReleaseGatePolicy = {
+    actions: ['updated'],
+    slots: [],
+    quorum: 1,
+    escalations: [],
+    freezeWindows: [{ startAt: start, endAt: end, slots: ['monitor'] }],
+    rules: [],
+  };
+  const addedMonitor = {
+    slotId: 'monitor',
+    version: '1.0.0',
+    entry: '/srv/monitor/index.js',
+    change: { action: 'added' as const, fromVersion: null, fromEntry: null },
+    now: start + 1,
+    id: 'next-id',
+  };
+  assert.deepEqual(decideExtensionReleaseGate(scopedPolicy, [], addedMonitor), {
+    kind: 'frozen',
+    until: end,
+  });
+  assert.deepEqual(
+    decideExtensionReleaseGate(scopedPolicy, [], {
+      ...addedMonitor,
+      slotId: 'ai',
+      entry: '/srv/ai/index.js',
+    }),
+    { kind: 'skip' },
+  );
+
+  const rulePolicy: ResolvedExtensionReleaseGatePolicy = {
+    actions: ['updated'],
+    slots: [],
+    quorum: 1,
+    escalations: [],
+    freezeWindows: [],
+    rules: [
+      {
+        actions: ['removed'],
+        slots: ['ai'],
+        quorum: 1,
+        freezeWindows: [{ startAt: start, endAt: end }],
+      },
+    ],
+  };
+  const removedAi = {
+    ...addedMonitor,
+    slotId: 'ai',
+    version: '2.0.0',
+    entry: '/srv/ai/2.0.0/index.js',
+    change: {
+      action: 'removed' as const,
+      fromVersion: '1.0.0',
+      fromEntry: '/srv/ai/1.0.0/index.js',
+    },
+  };
+  const approvedAi = record({ id: 'removed-ai', slotId: 'ai', action: 'removed', state: 'approved' });
+  assert.deepEqual(decideExtensionReleaseGate(rulePolicy, [approvedAi], removedAi), {
+    kind: 'frozen',
+    until: end,
+  });
+  assert.deepEqual(
+    decideExtensionReleaseGate(rulePolicy, [approvedAi], { ...removedAi, now: end }),
+    { kind: 'allow', record: approvedAi },
+  );
+  assert.deepEqual(
+    decideExtensionReleaseGate(rulePolicy, [], {
+      ...removedAi,
+      slotId: 'monitor',
+      entry: '/srv/monitor/2.0.0/index.js',
+    }),
+    { kind: 'skip' },
+  );
+
+  const combinedLongerRule: ResolvedExtensionReleaseGatePolicy = {
+    ...rulePolicy,
+    freezeWindows: [{ startAt: start, endAt: end, slots: ['ai'] }],
+    rules: [
+      {
+        actions: ['removed'],
+        slots: ['ai'],
+        quorum: 1,
+        freezeWindows: [{ startAt: start, endAt: end + 3_600_000 }],
+      },
+    ],
+  };
+  assert.deepEqual(decideExtensionReleaseGate(combinedLongerRule, [approvedAi], removedAi), {
+    kind: 'frozen',
+    until: end + 3_600_000,
+  });
+  const combinedLongerPolicy: ResolvedExtensionReleaseGatePolicy = {
+    ...rulePolicy,
+    freezeWindows: [{ startAt: start, endAt: end + 7_200_000, slots: ['ai'] }],
+    rules: [
+      {
+        actions: ['removed'],
+        slots: ['ai'],
+        quorum: 1,
+        freezeWindows: [{ startAt: start, endAt: end }],
+      },
+    ],
+  };
+  assert.deepEqual(decideExtensionReleaseGate(combinedLongerPolicy, [approvedAi], removedAi), {
+    kind: 'frozen',
+    until: end + 7_200_000,
+  });
 });
 
 test('release gate freeze windows hold back applying changes but keep approvals open', () => {

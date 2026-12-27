@@ -131,7 +131,24 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
     ttlMs: 30000,
     remindBeforeMs: 3000,
     escalations: [{ beforeMs: 20000 }],
-    freezeWindows: [{ days: [0, 6], startMinute: 0, endMinute: 1440 }],
+    freezeWindows: [
+      {
+        days: [0, 6],
+        startMinute: 0,
+        endMinute: 1440,
+        startAt: null,
+        endAt: null,
+        slots: ['ai'],
+      },
+      {
+        days: null,
+        startMinute: null,
+        endMinute: null,
+        startAt: 1000,
+        endAt: 2000,
+        slots: [],
+      },
+    ],
     rules: [
       {
         actions: ['added', 'updated'],
@@ -140,6 +157,7 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
         toMajorAtLeast: null,
         quorum: 2,
         ttlMs: 15000,
+        freezeWindows: [],
       },
       {
         actions: ['updated'],
@@ -148,6 +166,16 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
         toMajorAtLeast: 2,
         quorum: 3,
         ttlMs: null,
+        freezeWindows: [
+          {
+            days: [1],
+            startMinute: 60,
+            endMinute: 120,
+            startAt: null,
+            endAt: null,
+            slots: ['ai'],
+          },
+        ],
       },
     ],
     approvals: [

@@ -614,6 +614,8 @@ export interface WorkbenchExtensionReleaseGateRuleObservation {
   readonly quorum: number;
   /** Time-to-live in ms for records the rule gates, or `null` when unconstrained. */
   readonly ttlMs: number | null;
+  /** Freeze windows scoped to changes the rule matches. */
+  readonly freezeWindows: readonly WorkbenchExtensionReleaseGateFreezeWindowObservation[];
 }
 
 /** One ordered escalation step of the release approval policy. */
@@ -622,14 +624,20 @@ export interface WorkbenchExtensionReleaseGateEscalationObservation {
   readonly beforeMs: number;
 }
 
-/** Weekly UTC change-freeze window of the release approval policy. */
+/** Weekly UTC or one-off dated change-freeze window of the release approval policy. */
 export interface WorkbenchExtensionReleaseGateFreezeWindowObservation {
-  /** UTC week days `0` (Sunday) through `6` (Saturday) the window covers. */
-  readonly days: readonly number[];
-  /** Inclusive UTC minute of day the window starts. */
-  readonly startMinute: number;
-  /** Exclusive UTC minute of day the window ends. */
-  readonly endMinute: number;
+  /** UTC week days `0` (Sunday) through `6` (Saturday), or `null` for a dated window. */
+  readonly days: readonly number[] | null;
+  /** Inclusive UTC minute of day the window starts, or `null` for a dated window. */
+  readonly startMinute: number | null;
+  /** Exclusive UTC minute of day the window ends, or `null` for a dated window. */
+  readonly endMinute: number | null;
+  /** Inclusive epoch ms when a dated window starts, or `null` for a weekly window. */
+  readonly startAt: number | null;
+  /** Exclusive epoch ms when a dated window ends, or `null` for a weekly window. */
+  readonly endAt: number | null;
+  /** Slot ids the window covers; empty covers every slot. */
+  readonly slots: readonly string[];
 }
 
 /** Release approval policy and records, or `null` when no gate is configured. */
@@ -644,7 +652,7 @@ export interface WorkbenchExtensionReleaseGateObservation {
   readonly remindBeforeMs: number | null;
   /** Ordered escalation steps from earliest threshold (level 1) to latest. */
   readonly escalations: readonly WorkbenchExtensionReleaseGateEscalationObservation[];
-  /** Weekly UTC windows that hold back manifest-driven application. */
+  /** Weekly UTC or dated windows that hold back manifest-driven application. */
   readonly freezeWindows: readonly WorkbenchExtensionReleaseGateFreezeWindowObservation[];
   /** Conditional rules that can widen the gate or raise its quorum. */
   readonly rules: readonly WorkbenchExtensionReleaseGateRuleObservation[];

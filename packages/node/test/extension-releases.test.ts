@@ -2877,6 +2877,151 @@ test('release gate freeze windows hold back ungated upgrades and validate option
   }
 });
 
+test('release gate dated, slot-scoped and rule-scoped freeze windows gate matching changes', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  harness.configured.set('monitor', '1.0.0');
+  const start = Date.UTC(2026, 0, 4, 1, 0);
+  const end = Date.UTC(2026, 0, 4, 3, 0);
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-freeze-dated-'));
+  const manifest = join(dir, 'releases.json');
+  let clock = start - 60_000;
+  const surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: {
+      actions: ['removed'],
+      freezeWindows: [
+        { startAt: start, endAt: end, slots: ['ai'] },
+        { startAt: Date.UTC(2026, 0, 10), endAt: Date.UTC(2026, 0, 11) },
+        { days: [3], startMinute: 0, endMinute: 60, slots: ['monitor'] },
+      ],
+    },
+    releaseGateFile: join(dir, EXTENSION_RELEASE_GATE_FILE),
+    now: () => clock,
+  });
+  try {
+    writeManifest(manifest, {
+      ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' },
+      monitor: { version: '1.0.0', entry: 'monitor/1.0.0/index.js' },
+    });
+    await surface.refreshReleases();
+    writeManifest(manifest, {
+      ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' },
+      monitor: { version: '2.0.0', entry: 'monitor/2.0.0/index.js' },
+    });
+    clock = start + 60_000;
+    const blocked = await surface.refreshReleases();
+    assert.equal(blocked?.outcomes[0]?.slotId, 'ai');
+    assert.equal(blocked?.outcomes[0]?.action, 'failed');
+    assert.match(
+      blocked?.outcomes[0]?.reason ?? '',
+      /frozen until 2026-01-04T03:00:00\.000Z/,
+    );
+    assert.equal(blocked?.outcomes[1]?.slotId, 'monitor');
+    assert.equal(blocked?.outcomes[1]?.action, 'upgraded');
+    assert.deepEqual(surface.releases()!.gate!.freezeWindows, [
+      { startAt: start, endAt: end, slots: ['ai'] },
+      { startAt: Date.UTC(2026, 0, 10), endAt: Date.UTC(2026, 0, 11) },
+      { days: [3], startMinute: 0, endMinute: 60, slots: ['monitor'] },
+    ]);
+    clock = end;
+    const applied = await surface.refreshReleases(true);
+    assert.equal(applied?.outcomes[0]?.slotId, 'ai');
+    assert.equal(applied?.outcomes[0]?.action, 'upgraded');
+    assert.equal(applied?.outcomes[1]?.action, 'skipped');
+    assert.equal(harness.loads[harness.loads.length - 1]?.version, '2.0.0');
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  const ruleDir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-freeze-rule-'));
+  const ruleManifest = join(ruleDir, 'releases.json');
+  clock = start;
+  const ruleSurface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: ruleManifest,
+    releaseGate: {
+      actions: ['updated'],
+      quorum: 1,
+      rules: [
+        {
+          actions: ['updated'],
+          slots: ['ai'],
+          freezeWindows: [
+            { startAt: start, endAt: end, slots: ['ai'] },
+            { startAt: 0, endAt: 1 },
+          ],
+        },
+        {
+          actions: ['removed'],
+          slots: ['monitor'],
+          freezeWindows: [
+            { days: [3], startMinute: 0, endMinute: 60, slots: ['monitor'] },
+            { days: [4], startMinute: 0, endMinute: 60 },
+          ],
+        },
+      ],
+    },
+    releaseGateFile: join(ruleDir, EXTENSION_RELEASE_GATE_FILE),
+    now: () => clock,
+  });
+  try {
+    writeManifest(ruleManifest, {
+      ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' },
+      monitor: { version: '1.0.0', entry: 'monitor/1.0.0/index.js' },
+    });
+    await ruleSurface.refreshReleases();
+    writeManifest(ruleManifest, {
+      ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' },
+      monitor: { version: '2.0.0', entry: 'monitor/2.0.0/index.js' },
+    });
+    await ruleSurface.refreshReleases();
+    const gate = ruleSurface.releases()!.gate!;
+    assert.deepEqual(
+      gate.rules.map((rule) => rule.freezeWindows),
+      [
+        [{ startAt: start, endAt: end, slots: ['ai'] }, { startAt: 0, endAt: 1 }],
+        [
+          { days: [3], startMinute: 0, endMinute: 60, slots: ['monitor'] },
+          { days: [4], startMinute: 0, endMinute: 60 },
+        ],
+      ],
+    );
+    const pendingAi = gate.approvals.find((entry) => entry.slotId === 'ai')!;
+    const pendingMonitor = gate.approvals.find((entry) => entry.slotId === 'monitor')!;
+    const approvedAi = await ruleSurface.approveReleaseGate(pendingAi.id, { decidedBy: 'ops' });
+    assert.equal(approvedAi.state, 'approved');
+    assert.equal(
+      ruleSurface.releases()!.gate!.approvals.find((entry) => entry.id === pendingAi.id)?.state,
+      'approved',
+    );
+    const approvedMonitor = await ruleSurface.approveReleaseGate(pendingMonitor.id, {
+      decidedBy: 'ops',
+    });
+    assert.equal(approvedMonitor.state, 'applied');
+    const held = await ruleSurface.refreshReleases(true);
+    assert.equal(held?.outcomes[0]?.slotId, 'ai');
+    assert.equal(held?.outcomes[0]?.action, 'failed');
+    assert.match(held?.outcomes[0]?.reason ?? '', /frozen until 2026-01-04T03:00:00\.000Z/);
+    assert.equal(
+      ruleSurface.releases()!.gate!.approvals.find((entry) => entry.id === pendingAi.id)?.state,
+      'approved',
+    );
+    clock = end;
+    const released = await ruleSurface.refreshReleases(true);
+    assert.equal(released?.outcomes[0]?.slotId, 'ai');
+    assert.equal(released?.outcomes[0]?.action, 'upgraded');
+    assert.equal(
+      ruleSurface.releases()!.gate!.approvals.find((entry) => entry.id === pendingAi.id)?.state,
+      'applied',
+    );
+    assert.equal(harness.loads[harness.loads.length - 1]?.version, '2.0.0');
+  } finally {
+    ruleSurface.close();
+    rmSync(ruleDir, { recursive: true, force: true });
+  }
+});
+
 test('release gate reminders fire once per pending approval and survive restarts', async () => {
   const harness = createPorts({ timeoutMs: 0 });
   harness.configured.set('ai', '1.0.0');

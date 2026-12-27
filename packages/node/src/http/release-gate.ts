@@ -127,8 +127,23 @@ const POLICY_KEYS = new Set([
   'escalations',
   'freezeWindows',
 ]);
-const RULE_KEYS = new Set(['actions', 'slots', 'minMajorDelta', 'toMajorAtLeast', 'quorum', 'ttlMs']);
-const FREEZE_WINDOW_KEYS = new Set(['days', 'startMinute', 'endMinute']);
+const RULE_KEYS = new Set([
+  'actions',
+  'slots',
+  'minMajorDelta',
+  'toMajorAtLeast',
+  'quorum',
+  'ttlMs',
+  'freezeWindows',
+]);
+const FREEZE_WINDOW_KEYS = new Set([
+  'days',
+  'startMinute',
+  'endMinute',
+  'startAt',
+  'endAt',
+  'slots',
+]);
 const ESCALATION_STEP_KEYS = new Set(['beforeMs']);
 const DECISION_BODY_KEYS = new Set(['decidedBy', 'reason']);
 const CALLBACK_BODY_KEYS = new Set(['callbackId', 'decision', 'decidedBy', 'reason']);
@@ -153,15 +168,36 @@ export interface ExtensionReleaseGateEscalationStep {
 /**
  * Weekly UTC change-freeze window. A change is frozen from `startMinute` up to
  * but not including `endMinute` on each listed week day, evaluated in UTC.
+ * Optional `slots` narrows the window to the listed slots.
  */
-export interface ExtensionReleaseGateFreezeWindow {
+export interface ExtensionReleaseGateWeeklyFreezeWindow {
   /** UTC week days `0` (Sunday) through `6` (Saturday) the window covers. */
   readonly days: readonly number[];
   /** Inclusive UTC minute of day the window starts, `0` through `1439`. */
   readonly startMinute: number;
   /** Exclusive UTC minute of day the window ends, `1` through `1440`. */
   readonly endMinute: number;
+  /** Slot ids the window covers; omitted covers every slot. */
+  readonly slots?: readonly string[];
 }
+
+/**
+ * One-off dated change-freeze window. A change is frozen from `startAt` up to
+ * but not including `endAt`, both epoch milliseconds.
+ */
+export interface ExtensionReleaseGateDatedFreezeWindow {
+  /** Inclusive epoch ms when the window starts. */
+  readonly startAt: number;
+  /** Exclusive epoch ms when the window ends; greater than `startAt`. */
+  readonly endAt: number;
+  /** Slot ids the window covers; omitted covers every slot. */
+  readonly slots?: readonly string[];
+}
+
+/** Weekly UTC or one-off dated change-freeze window. */
+export type ExtensionReleaseGateFreezeWindow =
+  | ExtensionReleaseGateWeeklyFreezeWindow
+  | ExtensionReleaseGateDatedFreezeWindow;
 
 /**
  * Declarative quorum rule. Every declared predicate must hold for the rule to
@@ -181,6 +217,8 @@ export interface ExtensionReleaseGateRule {
   readonly quorum?: number;
   /** Time-to-live in ms for records the rule gates; the shortest matching TTL wins. */
   readonly ttlMs?: number;
+  /** Freeze windows that apply only to changes this rule matches. */
+  readonly freezeWindows?: readonly ExtensionReleaseGateFreezeWindow[];
 }
 
 /** Normalized rule with frozen closed lists and captured optional predicates. */
@@ -192,6 +230,8 @@ export interface ResolvedExtensionReleaseGateRule {
   readonly quorum: number;
   /** Time-to-live in ms for records the rule gates, when declared. */
   readonly ttlMs?: number;
+  /** Freeze windows scoped to changes this rule matches, when declared. */
+  readonly freezeWindows?: readonly ExtensionReleaseGateFreezeWindow[];
 }
 
 /** Configured shape of the release approval gate. */
@@ -216,7 +256,7 @@ export interface ExtensionReleaseGatePolicy {
    * them from the earliest threshold (level 1) to the latest.
    */
   readonly escalations?: readonly ExtensionReleaseGateEscalationStep[];
-  /** Weekly UTC windows that hold back manifest-driven application; omitted never freezes. */
+  /** Weekly UTC or dated windows that hold back manifest-driven application; omitted never freezes. */
   readonly freezeWindows?: readonly ExtensionReleaseGateFreezeWindow[];
   /** Conditional quorum rules; each matching rule can widen the gate or raise the quorum. */
   readonly rules?: readonly ExtensionReleaseGateRule[];
@@ -233,7 +273,7 @@ export interface ResolvedExtensionReleaseGatePolicy {
   readonly remindBeforeMs?: number;
   /** Ordered escalation steps from earliest threshold (level 1) to latest. */
   readonly escalations: readonly ExtensionReleaseGateEscalationStep[];
-  /** Weekly UTC windows that hold back manifest-driven application. */
+  /** Weekly UTC or dated windows that hold back manifest-driven application. */
   readonly freezeWindows: readonly ExtensionReleaseGateFreezeWindow[];
   readonly rules: readonly ResolvedExtensionReleaseGateRule[];
 }
@@ -363,7 +403,7 @@ export interface ExtensionReleaseGateSummary {
   readonly quorum: number;
   /** Configured pending-approval time-to-live in ms, or `null` when records do not expire. */
   readonly ttlMs: number | null;
-  /** Weekly UTC freeze windows that hold back manifest-driven application. */
+  /** Weekly UTC or dated freeze windows that hold back manifest-driven application. */
   readonly freezeWindows: readonly ExtensionReleaseGateFreezeWindow[];
   /** Reminder lead time in ms before `expiresAt`, or `null` when reminders are off. */
   readonly remindBeforeMs: number | null;
@@ -472,13 +512,45 @@ function parseGateFreezeWindow(value: unknown, path: string): ExtensionReleaseGa
   if (!isPlainObject(value)) {
     throw new ConfigError(
       path,
-      'must be an object with "days", "startMinute" and "endMinute" fields',
+      'must be an object with either "days", "startMinute" and "endMinute" or "startAt" and "endAt"',
     );
   }
   for (const key of Object.keys(value)) {
     if (!FREEZE_WINDOW_KEYS.has(key)) {
       throw new ConfigError(`${path}.${key}`, 'is not a supported freeze window field');
     }
+  }
+  const hasWeekly =
+    value['days'] !== undefined ||
+    value['startMinute'] !== undefined ||
+    value['endMinute'] !== undefined;
+  const hasDated = value['startAt'] !== undefined || value['endAt'] !== undefined;
+  if (hasWeekly && hasDated) {
+    throw new ConfigError(path, 'must be either a weekly window or a dated window, not both');
+  }
+  if (!hasWeekly && !hasDated) {
+    throw new ConfigError(
+      path,
+      'must constrain either days/startMinute/endMinute or startAt/endAt',
+    );
+  }
+  let slots: readonly string[] | undefined;
+  if (value['slots'] !== undefined) {
+    slots = parseGateSlots(value['slots'], `${path}.slots`, false);
+  }
+  if (hasDated) {
+    const startAt = value['startAt'];
+    const endAt = value['endAt'];
+    if (!isSafeNonNegativeInteger(startAt)) {
+      throw new ConfigError(`${path}.startAt`, 'must be a non-negative safe integer epoch in ms');
+    }
+    if (!isSafeNonNegativeInteger(endAt)) {
+      throw new ConfigError(`${path}.endAt`, 'must be a non-negative safe integer epoch in ms');
+    }
+    if (endAt <= startAt) {
+      throw new ConfigError(`${path}.endAt`, 'must be greater than startAt');
+    }
+    return Object.freeze({ startAt, endAt, ...(slots === undefined ? {} : { slots }) });
   }
   const daysRaw = value['days'];
   if (!Array.isArray(daysRaw) || daysRaw.length === 0) {
@@ -519,7 +591,12 @@ function parseGateFreezeWindow(value: unknown, path: string): ExtensionReleaseGa
   if (endRaw <= startRaw) {
     throw new ConfigError(`${path}.endMinute`, 'must be greater than startMinute');
   }
-  return Object.freeze({ days: Object.freeze(days), startMinute: startRaw, endMinute: endRaw });
+  return Object.freeze({
+    days: Object.freeze(days),
+    startMinute: startRaw,
+    endMinute: endRaw,
+    ...(slots === undefined ? {} : { slots }),
+  });
 }
 
 function parseGateFreezeWindows(
@@ -584,6 +661,7 @@ function parseGateEscalations(
 export function extensionReleaseGateFrozenUntil(
   windows: readonly ExtensionReleaseGateFreezeWindow[],
   now: number,
+  slotId?: string,
 ): number | null {
   if (windows.length === 0) return null;
   const instant = new Date(now);
@@ -596,9 +674,18 @@ export function extensionReleaseGateFrozenUntil(
   );
   let until: number | null = null;
   for (const window of windows) {
-    if (!window.days.includes(day)) continue;
-    if (minuteOfDay < window.startMinute || minuteOfDay >= window.endMinute) continue;
-    const end = dayStart + window.endMinute * MS_PER_MINUTE;
+    if (slotId !== undefined && window.slots !== undefined && !window.slots.includes(slotId)) {
+      continue;
+    }
+    let end: number;
+    if ('startAt' in window) {
+      if (now < window.startAt || now >= window.endAt) continue;
+      end = window.endAt;
+    } else {
+      if (!window.days.includes(day)) continue;
+      if (minuteOfDay < window.startMinute || minuteOfDay >= window.endMinute) continue;
+      end = dayStart + window.endMinute * MS_PER_MINUTE;
+    }
     if (until === null || end > until) until = end;
   }
   return until;
@@ -608,7 +695,7 @@ function parseGateRule(value: unknown, path: string): ResolvedExtensionReleaseGa
   if (!isPlainObject(value)) {
     throw new ConfigError(
       path,
-      'must be an object with optional "actions", "slots", "minMajorDelta", "toMajorAtLeast", "quorum" and "ttlMs" fields',
+      'must be an object with optional "actions", "slots", "minMajorDelta", "toMajorAtLeast", "quorum", "ttlMs" and "freezeWindows" fields',
     );
   }
   for (const key of Object.keys(value)) {
@@ -671,6 +758,10 @@ function parseGateRule(value: unknown, path: string): ResolvedExtensionReleaseGa
     value['quorum'] === undefined ? 1 : parseGateQuorum(value['quorum'], `${path}.quorum`);
   const ttlMs =
     value['ttlMs'] === undefined ? undefined : parseGateTtl(value['ttlMs'], `${path}.ttlMs`);
+  const freezeWindows =
+    value['freezeWindows'] === undefined
+      ? undefined
+      : parseGateFreezeWindows(value['freezeWindows'], `${path}.freezeWindows`);
   return Object.freeze({
     actions,
     slots,
@@ -678,6 +769,7 @@ function parseGateRule(value: unknown, path: string): ResolvedExtensionReleaseGa
     ...(toMajorAtLeast === undefined ? {} : { toMajorAtLeast }),
     quorum,
     ...(ttlMs === undefined ? {} : { ttlMs }),
+    ...(freezeWindows === undefined ? {} : { freezeWindows }),
   });
 }
 
@@ -1103,6 +1195,34 @@ function releaseGateRuleMatches(
 }
 
 /**
+ * Latest end of any freeze window that applies to a recorded change, or `null`
+ * when none covers `now`. Policy-level windows are filtered by the record's
+ * slot; rule-level windows additionally require the rule to match the change.
+ */
+export function extensionReleaseGateRecordFrozenUntil(
+  policy: ResolvedExtensionReleaseGatePolicy,
+  record: Pick<
+    ExtensionReleaseGateRecord,
+    'slotId' | 'action' | 'fromVersion' | 'fromEntry' | 'toVersion'
+  >,
+  now: number,
+): number | null {
+  let until = extensionReleaseGateFrozenUntil(policy.freezeWindows, now, record.slotId);
+  const change: ExtensionReleaseGateChange = {
+    action: record.action,
+    fromVersion: record.fromVersion,
+    fromEntry: record.fromEntry,
+  };
+  for (const rule of policy.rules) {
+    if (rule.freezeWindows === undefined) continue;
+    if (!releaseGateRuleMatches(rule, record.slotId, record.toVersion, change)) continue;
+    const ruleUntil = extensionReleaseGateFrozenUntil(rule.freezeWindows, now, record.slotId);
+    if (ruleUntil !== null && (until === null || ruleUntil > until)) until = ruleUntil;
+  }
+  return until;
+}
+
+/**
  * Evaluate the gate for one manifest-declared upgrade target. Pure: the caller
  * persists a newly opened record and translates the returned decision. `skip`
  * means no gate applies (no policy match, or a target without an approved
@@ -1139,6 +1259,11 @@ export function decideExtensionReleaseGate(
     (policy.slots.length === 0 || policy.slots.includes(input.slotId));
   let quorum = gated ? policy.quorum : 1;
   let ttlMs = gated ? policy.ttlMs : undefined;
+  let frozenUntil = extensionReleaseGateFrozenUntil(
+    policy.freezeWindows,
+    input.now,
+    input.slotId,
+  );
   if (change !== null) {
     for (const rule of policy.rules) {
       if (!releaseGateRuleMatches(rule, input.slotId, input.version, change)) continue;
@@ -1147,9 +1272,18 @@ export function decideExtensionReleaseGate(
       if (rule.ttlMs !== undefined && (ttlMs === undefined || rule.ttlMs < ttlMs)) {
         ttlMs = rule.ttlMs;
       }
+      if (rule.freezeWindows !== undefined) {
+        const ruleUntil = extensionReleaseGateFrozenUntil(
+          rule.freezeWindows,
+          input.now,
+          input.slotId,
+        );
+        if (ruleUntil !== null && (frozenUntil === null || ruleUntil > frozenUntil)) {
+          frozenUntil = ruleUntil;
+        }
+      }
     }
   }
-  const frozenUntil = extensionReleaseGateFrozenUntil(policy.freezeWindows, input.now);
   if (!gated) {
     if (frozenUntil !== null) return { kind: 'frozen', until: frozenUntil };
     return latest !== undefined && latest.state === 'approved'

@@ -26,6 +26,7 @@ import type {
   WorkbenchExtensionReleaseApprovalObservation,
   WorkbenchExtensionReleaseDeclarationObservation,
   WorkbenchExtensionReleaseDiffObservation,
+  WorkbenchExtensionReleaseGateFreezeWindowObservation,
   WorkbenchExtensionReleaseGateObservation,
   WorkbenchExtensionReleaseGateRuleObservation,
   WorkbenchExtensionReleaseHistoryEntryObservation,
@@ -63,6 +64,7 @@ import {
   type ExtensionReleaseStatus,
   type ExtensionUpgradeSurface,
 } from './extension-upgrades.ts';
+import type { ExtensionReleaseGateFreezeWindow } from './release-gate.ts';
 import type { ExtensionUpgradeAuditEntry } from './upgrade-audit.ts';
 
 /**
@@ -449,6 +451,29 @@ function projectReleaseApproval(
   };
 }
 
+function projectReleaseGateFreezeWindow(
+  window: ExtensionReleaseGateFreezeWindow,
+): WorkbenchExtensionReleaseGateFreezeWindowObservation {
+  if ('startAt' in window) {
+    return {
+      days: null,
+      startMinute: null,
+      endMinute: null,
+      startAt: window.startAt,
+      endAt: window.endAt,
+      slots: [...(window.slots ?? [])],
+    };
+  }
+  return {
+    days: [...window.days],
+    startMinute: window.startMinute,
+    endMinute: window.endMinute,
+    startAt: null,
+    endAt: null,
+    slots: [...(window.slots ?? [])],
+  };
+}
+
 function projectReleaseGateRule(
   rule: ResolvedExtensionReleaseGateRule,
 ): WorkbenchExtensionReleaseGateRuleObservation {
@@ -459,6 +484,7 @@ function projectReleaseGateRule(
     toMajorAtLeast: rule.toMajorAtLeast ?? null,
     quorum: rule.quorum,
     ttlMs: rule.ttlMs ?? null,
+    freezeWindows: (rule.freezeWindows ?? []).map(projectReleaseGateFreezeWindow),
   };
 }
 
@@ -473,11 +499,7 @@ function projectReleaseGate(
     ttlMs: gate.ttlMs,
     remindBeforeMs: gate.remindBeforeMs,
     escalations: gate.escalations.map((step) => ({ beforeMs: step.beforeMs })),
-    freezeWindows: gate.freezeWindows.map((window) => ({
-      days: [...window.days],
-      startMinute: window.startMinute,
-      endMinute: window.endMinute,
-    })),
+    freezeWindows: gate.freezeWindows.map(projectReleaseGateFreezeWindow),
     rules: gate.rules.map(projectReleaseGateRule),
     approvals: gate.approvals.map(projectReleaseApproval),
   };

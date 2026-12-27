@@ -1510,6 +1510,9 @@ function renderReleaseApprovals(release) {
       if (rule.toMajorAtLeast !== null) parts.push(`to major >= ${rule.toMajorAtLeast}`);
       parts.push(`quorum ${rule.quorum}`);
       if (rule.ttlMs !== null) parts.push(`ttl ${formatDurationMs(rule.ttlMs)}`);
+      if ((rule.freezeWindows ?? []).length > 0) {
+        parts.push(`freeze ${rule.freezeWindows.map(formatFreezeWindow).join('/')}`);
+      }
       return parts.join(' ');
     })
     .join('; ');
@@ -1633,8 +1636,12 @@ function formatUtcMinute(minute) {
 }
 
 function formatFreezeWindow(window) {
+  const scope = (window.slots ?? []).length > 0 ? ` [${window.slots.join(',')}]` : '';
+  if (window.startAt !== null && window.startAt !== undefined) {
+    return `one-off ${new Date(window.startAt).toISOString()}..${new Date(window.endAt).toISOString()} UTC${scope}`;
+  }
   const days = (window.days ?? []).map((day) => FREEZE_WEEKDAYS[day] ?? `#${day}`).join(',');
-  return `${days} ${formatUtcMinute(window.startMinute)}-${formatUtcMinute(window.endMinute)} UTC`;
+  return `${days} ${formatUtcMinute(window.startMinute)}-${formatUtcMinute(window.endMinute)} UTC${scope}`;
 }
 
 function formatDurationMs(ms) {

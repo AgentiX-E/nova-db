@@ -249,9 +249,21 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
     ttlMs: 30000,
     remindBeforeMs: 3000,
     escalations: [{ beforeMs: 20000 }],
-    freezeWindows: [{ days: [0, 6], startMinute: 0, endMinute: 1440 }],
+    freezeWindows: [
+      { days: [0, 6], startMinute: 0, endMinute: 1440, slots: ['ai'] },
+      { days: [2], startMinute: 0, endMinute: 60 },
+      { startAt: 1000, endAt: 2000, slots: ['monitor'] },
+      { startAt: 3000, endAt: 4000 },
+    ],
     rules: [
-      { actions: ['added', 'updated'], slots: [], minMajorDelta: 1, quorum: 2, ttlMs: 15000 },
+      {
+        actions: ['added', 'updated'],
+        slots: [],
+        minMajorDelta: 1,
+        quorum: 2,
+        ttlMs: 15000,
+        freezeWindows: [{ startAt: 500, endAt: 900 }],
+      },
       { actions: ['updated'], slots: ['ai'], toMajorAtLeast: 2, quorum: 3 },
     ],
     approvals: [
@@ -334,7 +346,40 @@ function fakeReleaseGateObservation(): NonNullable<
     ttlMs: 30000,
     remindBeforeMs: 3000,
     escalations: [{ beforeMs: 20000 }],
-    freezeWindows: [{ days: [0, 6], startMinute: 0, endMinute: 1440 }],
+    freezeWindows: [
+      {
+        days: [0, 6],
+        startMinute: 0,
+        endMinute: 1440,
+        startAt: null,
+        endAt: null,
+        slots: ['ai'],
+      },
+      {
+        days: [2],
+        startMinute: 0,
+        endMinute: 60,
+        startAt: null,
+        endAt: null,
+        slots: [],
+      },
+      {
+        days: null,
+        startMinute: null,
+        endMinute: null,
+        startAt: 1000,
+        endAt: 2000,
+        slots: ['monitor'],
+      },
+      {
+        days: null,
+        startMinute: null,
+        endMinute: null,
+        startAt: 3000,
+        endAt: 4000,
+        slots: [],
+      },
+    ],
     rules: [
       {
         actions: ['added', 'updated'],
@@ -343,6 +388,16 @@ function fakeReleaseGateObservation(): NonNullable<
         toMajorAtLeast: null,
         quorum: 2,
         ttlMs: 15000,
+        freezeWindows: [
+          {
+            days: null,
+            startMinute: null,
+            endMinute: null,
+            startAt: 500,
+            endAt: 900,
+            slots: [],
+          },
+        ],
       },
       {
         actions: ['updated'],
@@ -351,6 +406,7 @@ function fakeReleaseGateObservation(): NonNullable<
         toMajorAtLeast: 2,
         quorum: 3,
         ttlMs: null,
+        freezeWindows: [],
       },
     ],
     approvals: [

@@ -6626,6 +6626,46 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6cy corrections (release approval dated and scoped freeze windows)
+
+- **Window shapes.** `ExtensionReleaseGateFreezeWindow` is now
+  `ExtensionReleaseGateWeeklyFreezeWindow | ExtensionReleaseGateDatedFreezeWindow`. Weekly windows keep
+  `{ days, startMinute, endMinute }`; dated windows use `{ startAt, endAt }` with safe non-negative integer epoch
+  milliseconds and `endAt > startAt`. Both accept an optional non-empty unique `slots` list (`parseGateSlots`) that
+  scopes the window; mixed weekly/dated fields, missing halves and empty or duplicate `slots` are refused with
+  `ConfigError` at the offending field path.
+- **Rule-level windows.** Each conditional rule accepts an optional `freezeWindows` list validated by the same
+  parser and normalized only when present; a rule still must constrain at least one of actions, slots,
+  `minMajorDelta` or `toMajorAtLeast`. Rule windows apply only when the rule matches the change.
+- **Evaluation.** `extensionReleaseGateFrozenUntil(windows, now, slotId?)` skips slot-scoped windows that do not
+  include `slotId` when a slot is supplied, checks dated windows as
+  `startAt <= now < endAt`, checks weekly windows as before, and returns the latest end among all covering
+  windows. New `extensionReleaseGateRecordFrozenUntil(policy, record, now)` combines policy windows with the
+  windows of every rule matching the record's change, using the same slot filter.
+  `decideExtensionReleaseGate` computes slot-filtered policy windows plus matching-rule windows before its
+  frozen decision, and `approveReleaseGate` uses `extensionReleaseGateRecordFrozenUntil` so an approval reaching
+  quorum inside an applicable rule or slot window defers application until the next refresh after the window ends.
+- **Summary, observation and Workbench.** The summary and `releases()` expose both shapes and each rule's
+  `freezeWindows`; the Workbench observations project `days`/`startMinute`/`endMinute` or `startAt`/`endAt` (the
+  unused shape as `null`) plus `slots` (empty for all slots), and rule observations carry `freezeWindows`.
+  `ui/app.mjs` formats weekly windows as `<days> HH:MM-HH:MM UTC`, dated windows as `one-off <ISO>..<ISO> UTC`,
+  appends `[slots]` when scoped, and shows `freeze ...` on rules.
+- **Tests and evidence.** `release-gate.test.ts` (18 tests) adds dated/slot/rule parsing and malformed matrices,
+  dated boundary and slot-filter evaluation, latest-end combination across shapes, the record helper and
+  slot/rule-scoped decisions; `extension-releases.test.ts` (51 tests) adds an end-to-end case where a dated
+  slot-scoped window defers only the scoped slot, a rule-scoped window defers only matching approved changes while
+  another slot applies immediately, deferred approval applies after the window ends, and the summary exposes both
+  shapes and rule windows; observation and Workbench fixtures project weekly, dated and scoped windows. Full
+  `npm run verify` exits 0 with 1515 tests (1514 pass, one `psql` skip, 0 fail), 165/165 files at or above 95% on
+  every dimension (133 at 100 percent; `release-gate.ts`, `extension-upgrades.ts`, `extension-observation.ts`,
+  `index.ts` and `observability.ts` are all 100/100/100/100), `lint: 389 modules clean` and `layout-gate: 11
+  documented packages checked, 0 known deviations`; `npm run verify:sparql` exits 0 with unchanged readings.
+  Honest remaining: timezone-local schedule expressions, change path conditions, full policy expressions
+  (Rego/CEL style), cross-node aggregation of manifest differences and release approvals, durable histogram
+  aggregation across nodes, cross-process observation push/forwarding, rolling-upgrade batch recomputation from
+  dependency order and health probes, auto-recovery backoff and cross-node coordination, the distributed consensus
+  ledger, the D-O3 experiment coverage gates, Workbench/AI endpoint ablations and the npm release.
+
 ## D-N6cx corrections (release approval webhooks and callbacks)
 
 - **Record fields.** `ExtensionReleaseGateRecord` gains optional `webhookAt` (safe non-negative integer not before

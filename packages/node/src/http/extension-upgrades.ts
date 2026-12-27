@@ -90,7 +90,7 @@ import {
   ExtensionReleaseGateStore,
   appendExtensionReleaseGateRecord,
   decideExtensionReleaseGate,
-  extensionReleaseGateFrozenUntil,
+  extensionReleaseGateRecordFrozenUntil,
   findExtensionReleaseGateRecord,
   parseExtensionReleaseGateCallbackBody,
   parseExtensionReleaseGateDecisionBody,
@@ -1771,11 +1771,20 @@ export class ExtensionUpgradeSurface {
               escalations: this.#releaseGate.policy.escalations.map((step) => ({
                 beforeMs: step.beforeMs,
               })),
-              freezeWindows: this.#releaseGate.policy.freezeWindows.map((window) => ({
-                days: [...window.days],
-                startMinute: window.startMinute,
-                endMinute: window.endMinute,
-              })),
+              freezeWindows: this.#releaseGate.policy.freezeWindows.map((window) =>
+                'startAt' in window
+                  ? {
+                      startAt: window.startAt,
+                      endAt: window.endAt,
+                      ...(window.slots === undefined ? {} : { slots: [...window.slots] }),
+                    }
+                  : {
+                      days: [...window.days],
+                      startMinute: window.startMinute,
+                      endMinute: window.endMinute,
+                      ...(window.slots === undefined ? {} : { slots: [...window.slots] }),
+                    },
+              ),
               rules: this.#releaseGate.policy.rules.map((rule) => ({
                 actions: [...rule.actions],
                 slots: [...rule.slots],
@@ -1783,6 +1792,24 @@ export class ExtensionUpgradeSurface {
                 ...(rule.toMajorAtLeast === undefined ? {} : { toMajorAtLeast: rule.toMajorAtLeast }),
                 quorum: rule.quorum,
                 ...(rule.ttlMs === undefined ? {} : { ttlMs: rule.ttlMs }),
+                ...(rule.freezeWindows === undefined
+                  ? {}
+                  : {
+                      freezeWindows: rule.freezeWindows.map((window) =>
+                        'startAt' in window
+                          ? {
+                              startAt: window.startAt,
+                              endAt: window.endAt,
+                              ...(window.slots === undefined ? {} : { slots: [...window.slots] }),
+                            }
+                          : {
+                              days: [...window.days],
+                              startMinute: window.startMinute,
+                              endMinute: window.endMinute,
+                              ...(window.slots === undefined ? {} : { slots: [...window.slots] }),
+                            },
+                      ),
+                    }),
               })),
               approvals: this.#releaseGate.records.map(cloneReleaseGateRecordView),
             },
@@ -1847,7 +1874,7 @@ export class ExtensionUpgradeSurface {
     this.#persistReleaseGate();
     // A freeze window holds the application back, not the sign-off: the
     // approved record waits and the next refresh outside the window applies it.
-    if (extensionReleaseGateFrozenUntil(gate.policy.freezeWindows, now) === null) {
+    if (extensionReleaseGateRecordFrozenUntil(gate.policy, approved, now) === null) {
       await this.#applyRelease(
         { slotId: approved.slotId, version: approved.toVersion },
         { entry: approved.toEntry },
