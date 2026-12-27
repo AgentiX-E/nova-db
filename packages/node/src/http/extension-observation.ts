@@ -232,6 +232,14 @@ function projectApproval(
   record: ExtensionApprovalRecord,
   deadlineAt: number,
 ): WorkbenchExtensionApprovalObservation {
+  const nearDueRetry =
+    record.nearDueAlarmRetry !== undefined && record.nearDueAlarmRetry.deadlineAt === deadlineAt
+      ? record.nearDueAlarmRetry
+      : null;
+  const expiredRetry =
+    record.expiredAlarmRetry !== undefined && record.expiredAlarmRetry.deadlineAt === deadlineAt
+      ? record.expiredAlarmRetry
+      : null;
   return {
     id: record.id,
     slotId: record.slotId,
@@ -262,6 +270,10 @@ function projectApproval(
     escalationCount: record.escalationCount ?? 0,
     nearDueAlarmDeadlineAt: record.nearDueAlarmDeadlineAt ?? null,
     expiredAlarmDeadlineAt: record.expiredAlarmDeadlineAt ?? null,
+    nearDueAlarmAttempts: nearDueRetry?.attempts ?? 0,
+    nearDueAlarmRetryAt: nearDueRetry?.retryAt ?? null,
+    expiredAlarmAttempts: expiredRetry?.attempts ?? 0,
+    expiredAlarmRetryAt: expiredRetry?.retryAt ?? null,
   };
 }
 

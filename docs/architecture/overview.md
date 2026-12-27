@@ -1930,6 +1930,39 @@ exits 0 with 1265 tests, 155/155 files at or above 95 percent in every dimension
 at 100 percent), lint clean across 357 modules and layout gate 11 packages with zero
 deviations.
 
+Approval SLA alarm retries and ledger schema 8 (D-N6cb) make alarm delivery
+failure-tolerant without turning the ledger into a message broker. A failed
+delivery records `nearDueAlarmRetry` or `expiredAlarmRetry`
+`{deadlineAt, attempts, retryAt}` on the approval record through
+`ExtensionApprovalLedger.markAlarmFailed(approvalId, kind, deadlineAt, retryAt)`:
+attempts count failures inside one deadline window starting at one, a failure
+for a new window (after an escalation) restarts at one, and an alarmed window
+refuses with `E_EXTENSION_APPROVAL_STATE`. Retry state is cleared whenever the
+record is marked alarmed, decided, escalated or projected as expired, so a stale
+retry can never outlive its window. `extensionLifecycle.approvals.alarms`
+extends its closed object with `maxAttempts` (integer in `[1, 10]`, default `3`)
+and `backoffMs` (integer in `[0, 3600000]`, default `1000`); the notifier
+suppresses a window until `retryAt`, skips it once `attempts` reached
+`maxAttempts`, and schedules the next attempt at `now + min(backoffMs * 2 ^
+(attempts - 1), 3600000)`. Failures recorded after a concurrent decision or
+escalation are swallowed, so one record changing state never rejects a pass.
+`EXTENSION_APPROVAL_STORE_SCHEMA` is 8 (`LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V7`
+is 7; schemas 1 through 7 still load and rewrite as 8 on the next mutation):
+schema 7 ledgers carry no retry state, schema 6 ledgers keep their alarm
+markers, and explicit escalation counts are required from schema 6 (schema 5
+still derives level one, fixing the schema-6 compatibility regression where a
+stored `escalationCount` was rejected). Observations and Workbench
+`WorkbenchExtensionApprovalObservation` project `nearDueAlarmAttempts` (0),
+`nearDueAlarmRetryAt` (`null`), `expiredAlarmAttempts` (0) and
+`expiredAlarmRetryAt` (`null`), and a pending label whose `nearDueAlarmRetryAt`
+is a number appends ` [alarm retry <attempts>]` after ` [alarmed]`. Tests:
+`extension-approval-alarm-retries.test.ts` adds 7 real tests (settings bounds,
+notifier options, ledger retry state with schema-7 migration, schema-6
+escalation compatibility and the corrupt retry matrix, the 1000-attempt storage
+bound, notifier backoff/budget/expiry retries, concurrent state changes and
+surface/observation wiring) with updated schema assertions, observation fixtures
+and the browser retry label.
+
 Approval SLA alarm delivery and ledger schema 7 (D-N6ca) move approval SLA alerts out of
 the Workbench into an injectable delivery port with durable per-window deduplication.
 `ExtensionLifecycleGate` gains an optional `alarm(request, alarm)` port that receives the

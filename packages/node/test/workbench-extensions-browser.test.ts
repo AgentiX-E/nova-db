@@ -257,11 +257,17 @@ test('workbench extension panel renders observed slots and pending approvals acc
   registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });
   registry.publish('ai', '2.0.0', { 'index.js': extensionSource('2.0.0') });
   let decision: 'allow' | 'pending' = 'allow';
+  let alarmFailures = 0;
   const gate: ExtensionLifecycleGate = {
     authorize: () => ({ decision }),
     remind: () => {},
     escalate: () => {},
-    alarm: () => {},
+    alarm: () => {
+      if (alarmFailures > 0) {
+        alarmFailures -= 1;
+        throw new Error('alarm sink down');
+      }
+    },
   };
   const upgrades: ExtensionUpgradePorts = {
     configuredVersion: (slotId: string) => (slotId === 'ai' ? '1.0.0' : undefined),
@@ -283,7 +289,7 @@ test('workbench extension panel renders observed slots and pending approvals acc
           maxAttempts: 3,
           escalationChain: ['reviewer', 'director'],
         },
-        alarms: { intervalMs: 3_600_000 },
+        alarms: { intervalMs: 3_600_000, backoffMs: 0 },
       },
     },
     extensionUpgrades: upgrades,
@@ -331,16 +337,17 @@ test('workbench extension panel renders observed slots and pending approvals acc
       `/control/extensions/lifecycle/approvals/${approvalId}/escalate`,
     );
     assert.equal(reEscalated.status, 200, await reEscalated.text());
-    const alarmed = await call(
+    alarmFailures = 1;
+    const failedAlarm = await call(
       ts.base,
       'POST',
       '/control/extensions/lifecycle/approvals/alarms',
     );
-    const alarmedText = await alarmed.text();
-    assert.equal(alarmed.status, 200, alarmedText);
+    const failedAlarmText = await failedAlarm.text();
+    assert.equal(failedAlarm.status, 200, failedAlarmText);
     assert.equal(
-      ((JSON.parse(alarmedText) as { results: { delivered: number } }).results).delivered,
-      1,
+      ((JSON.parse(failedAlarmText) as { results: { delivered: number } }).results).delivered,
+      0,
     );
     const upgradeResponse = await call(ts.base, 'POST', '/control/extensions/ai/upgrade', {
       version: '2.0.0',
@@ -370,6 +377,35 @@ test('workbench extension panel renders observed slots and pending approvals acc
     await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
     await page.waitForSelector('#extensions-status[data-state="ready"]');
     await page.waitForSelector('#extensions-slots tbody tr');
+    await page.waitForSelector('#extensions-approvals li .approval-label');
+    assert.match(
+      (await page.locator('#extensions-approvals li .approval-label').textContent()) ?? '',
+      / \[alarm retry 1\] /,
+    );
+    const alarmed = await call(
+      ts.base,
+      'POST',
+      '/control/extensions/lifecycle/approvals/alarms',
+    );
+    const alarmedText = await alarmed.text();
+    assert.equal(alarmed.status, 200, alarmedText);
+    assert.equal(
+      ((JSON.parse(alarmedText) as { results: { delivered: number } }).results).delivered,
+      1,
+    );
+    await page.click('#extensions-refresh');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null } | null;
+        };
+      };
+      return (
+        scope.document
+          .querySelector('#extensions-approvals li .approval-label')
+          ?.textContent?.includes('[alarmed]') ?? false
+      );
+    });
 
     assert.equal(
       await page.locator('#extensions-status').textContent(),

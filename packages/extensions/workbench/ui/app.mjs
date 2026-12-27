@@ -1569,7 +1569,11 @@ function renderExtensions(results) {
         approval.nearDueAlarmDeadlineAt === approval.deadlineAt
           ? ' [alarmed]'
           : '';
-      label.textContent = `${approval.slotId} ${approval.action} ${approval.version}${quorum}${reminded}${escalated}${due}${warning}${alarmed} (${approval.id})`;
+      const alarmRetry =
+        typeof approval.nearDueAlarmRetryAt === 'number'
+          ? ` [alarm retry ${approval.nearDueAlarmAttempts}]`
+          : '';
+      label.textContent = `${approval.slotId} ${approval.action} ${approval.version}${quorum}${reminded}${escalated}${due}${warning}${alarmed}${alarmRetry} (${approval.id})`;
       item.append(label);
       for (const [decision, text] of [
         ['approve', 'Approve'],

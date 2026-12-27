@@ -6626,6 +6626,81 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6cb corrections (approval SLA alarm retries and ledger schema 8)
+
+- **Gap.** After D-N6ca a failed alarm delivery left the record unmarked, so a failing
+  sink re-sent on every scan with no attempt bound, no backoff, no persisted failure
+  state and no way to tell from the ledger that a window was retrying or exhausted. A
+  compatibility bug also surfaced: D-N6ca gated the schema-6 `escalationCount` check on
+  the current schema constant, so schema 6 ledgers that already stored an escalation
+  count (as written since schema 6 shipped) were rejected as corrupt.
+- **Implementation.** `packages/node/src/http/extension-approvals.ts`: new exported type
+  `ExtensionApprovalAlarmRetry` (`{deadlineAt, attempts, retryAt}`); constants
+  `DEFAULT_EXTENSION_APPROVAL_ALARM_MAX_ATTEMPTS` 3,
+  `MIN_EXTENSION_APPROVAL_ALARM_MAX_ATTEMPTS` 1,
+  `MAX_EXTENSION_APPROVAL_ALARM_MAX_ATTEMPTS` 10,
+  `DEFAULT_EXTENSION_APPROVAL_ALARM_BACKOFF_MS` 1000,
+  `MAX_EXTENSION_APPROVAL_ALARM_BACKOFF_MS` 3600000 and internal
+  `MAX_STORED_APPROVAL_ALARM_ATTEMPTS` 1000; `EXTENSION_APPROVAL_STORE_SCHEMA` raised to
+  8 with `LEGACY_EXTENSION_APPROVAL_STORE_SCHEMA_V7` 7 in the accepted read schemas;
+  schema guards are explicit (`escalationCount` required from schema 6, alarm markers
+  required from schema 7, retry state only in schema 8). `APPROVAL_ALARM_KEYS` gains
+  `maxAttempts` and `backoffMs`, parsed by `parseApprovalAlarmSettings` with bounds
+  `[1, 10]` and `[0, 3600000]` and frozen into `ResolvedExtensionApprovalAlarm`; the
+  notifier options, getters and constructor validate the same bounds under
+  `extensionApprovalAlarm.maxAttempts` / `.backoffMs`. `STORED_APPROVAL_KEYS` gains
+  `nearDueAlarmRetry` and `expiredAlarmRetry`; `parseStoredAlarmRetry` validates the
+  closed `{deadlineAt, attempts, retryAt}` shape (integer deadline at or after
+  `requestedAt`, attempts in `[1, 1000]`, non-negative integer retry time) and
+  `parseStoredApprovalRecord` accepts a near-due retry only on a pending record whose
+  window differs from a delivered near-due marker, an expired retry only on an expired
+  record whose window equals `expiredAt` and differs from a delivered expired marker,
+  and rejects retry fields in schema 7 or below. `withoutAlarmRetries` strips retry state
+  on `decide`, `markEscalated`, `markAlarmed` and the expiry projection in `#project`.
+  `ExtensionApprovalLedger.markAlarmFailed(approvalId, kind, deadlineAt, retryAt)`
+  validates arguments and floor (`E_VALIDATION_FAILED`), looks the record up
+  (`E_NOT_FOUND`), requires the projected state matching the kind and the exact window
+  deadline, refuses an already-alarmed window (`E_EXTENSION_APPROVAL_STATE`), increments
+  `attempts` for the same window or restarts at one for a new one, refuses more than
+  1000 stored attempts (`E_EXTENSION_APPROVAL_LIMIT`) and writes atomically.
+  `ExtensionApprovalAlarmNotifier` gates due records on `attempts < maxAttempts` and
+  `now >= retryAt`, records a failed delivery with
+  `retryAt = now + min(backoffMs * 2 ^ (attempts - 1), 3600000)` and swallows retry
+  write failures caused by concurrent decisions, escalations or window moves as well as
+  marker write failures after a successful call. `extension-lifecycle.ts` passes both
+  options from configuration; `extension-observation.ts` and workbench `observability.ts`
+  project `nearDueAlarmAttempts`/`nearDueAlarmRetryAt`/`expiredAlarmAttempts`/
+  `expiredAlarmRetryAt` (zero / `null` when not retrying); `ui/app.mjs` appends
+  ` [alarm retry <attempts>]` after ` [alarmed]` when `nearDueAlarmRetryAt` is a number;
+  `index.ts` exports the new constants and type.
+- **Semantics and boundaries.** Retry state is keyed by the deadline window, so a second
+  process sharing the ledger sees the same attempt budget and a restart continues where
+  the failed attempt stopped; an escalation that moves the deadline starts a fresh budget
+  at one attempt while keeping the old delivery marker. The budget counts failed
+  attempts only: once `attempts` reaches `maxAttempts`, no later `retryAt` re-opens the
+  window even if the gate recovers. `backoffMs: 0` retries on the next pass. A failure
+  that races a decision or escalation writes nothing instead of overwriting newer state.
+  Retries remain in-process best effort with no acknowledgement, no suppression window
+  beyond the per-window budget, no durable outbound queue worker, no push/SSE alarm
+  channel and no cross-node aggregation; the distributed ledger consensus, SuperAdmin
+  control plane, remaining D-O3 experiment packages, Workbench/AI ablations and the npm
+  release remain open.
+- **Tests and evidence.** `packages/node/test/extension-approval-alarm-retries.test.ts`
+  adds 8 tests: retry settings bounds and defaults; notifier option validation and
+  getters; ledger retry state (argument, floor, state and window errors, same-window
+  increments, persistence across reloads, clearing on `markAlarmed`, escalation restart,
+  expired retries, schema-7 migration, schema-6 escalation-count compatibility and the
+  malformed retry corrupt matrix); the 1000-attempt storage bound; notifier exponential
+  backoff (1111/1000/2000/4000 timing), budget exhaustion, zero-backoff recovery and
+  expired retries; concurrent decisions during an in-flight gate call; the real
+  lifecycle surface with observation projection, and observation ignoring retry
+  state that belongs to another window. Updated fixtures and assertions: schema
+  constants in six approval test files, observation fixtures in
+  `extension-observation.test.ts` and workbench `extension-observability.test.ts`, and
+  `workbench-extensions-browser.test.ts` (failing alarm pass, ` [alarm retry 1]` label,
+  successful delivery and ` [alarmed]`, zero axe violations). `npm run verify` exits 0
+  with 1379 tests (1378 pass, one `psql` skip, zero fail), 159/159 files at or above 95% in every dimension (129 at 100%; `extension-approvals.ts` 99.97/99.97/100/99.51, `extension-lifecycle.ts` 99.61/99.61/100/98.9, `extension-observation.ts`, workbench `observability.ts` and `gateway.ts` all 100/100/100/100, `server.ts` 99.58/99.58/100/98.56), lint clean across 375 modules and layout gate 11 packages with zero deviations; `npm run verify:sparql` exits 0 with positiveSyntax 68/68, negativeSyntax 41/41, queryEvaluation 327/332 (4 RIF unsupported), updateSyntaxPositive 42/42, updateSyntaxNegative 21/21, updateEvaluation 94/94 and entailment rdfs 36/36, d 1/1, owl-direct 18/18, owl-rdf-based 8/8.
+
 ## D-N6ca corrections (approval SLA alarm delivery and ledger schema 7)
 
 - **Gap.** After D-N6k the near-due signal lived only in the Workbench summary and label;

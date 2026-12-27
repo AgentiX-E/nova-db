@@ -2610,16 +2610,16 @@ requester under `forbidSelfApproval` answers `403` with `context.reason:
 wins over the principal, so single-approver deployments keep their existing requests.
 
 On a server, the approval ledger at `<dataDir>/extension-approvals.json` is a
-JSON document shared across processes since D-N6by (written as schema 7 since
-D-N6ca; schema 1 through 6 still load). Every read reloads the
+JSON document shared across processes since D-N6by (written as schema 8 since
+D-N6cb; schema 1 through 7 still load). Every read reloads the
 document; every mutation takes a sibling `<file>.lock` created exclusively with mode
 `0600` (waiting up to `lockTimeoutMs`, default 2000 ms, reclaimed once older than
 `lockStaleMs`, default 10000 ms, or when its stat fails such as a dangling symlink),
 reloads the document, applies the change and atomically renames a sibling temporary
 file with mode `0600` into place before updating memory, then releases the lock.
-Schemas 1 through 6 still load (schema 1 gains a derived single signature and
-schema 5 escalation stamps count as level one; schema 6 documents have no alarm
-delivery markers) and are rewritten as schema 7 on the next mutation; a missing file starts
+Schemas 1 through 7 still load (schema 1 gains a derived single signature,
+schema 5 escalation stamps count as level one, schema 7 documents have no alarm
+retry state) and are rewritten as schema 8 on the next mutation; a missing file starts
 an empty ledger, and a
 corrupt or unreadable file answers `E_EXTENSION_APPROVAL_STORE_CORRUPT` or
 `E_EXTENSION_APPROVAL_STORE_FAILED` on startup or on the next operation without
@@ -2706,6 +2706,36 @@ reminder and the manual route answers `502 E_EXTENSION_APPROVAL_GATE_FAILED` wit
 the next mutation; schema 1, 2 and 3 documents still load (records without reminders
 project `reminders: 0` and `lastRemindedAt: null`). `ExtensionLifecycleSurface.remindApproval(approvalId)`
 performs the manual resend in-process and returns the updated record.
+
+Approval SLA alarm retries and ledger schema 8 (D-N6cb) retry failed alarms with
+backoff and a persisted attempt budget. `extensionLifecycle.approvals.alarms`
+extends its closed object with `maxAttempts` (integer in `[1, 10]`, default `3`) and
+`backoffMs` (integer in `[0, 3600000]`, default `1000`), rejected under
+`extensionLifecycle.approvals.alarms.maxAttempts` and
+`extensionLifecycle.approvals.alarms.backoffMs` when malformed. A failed delivery
+records `nearDueAlarmRetry` or `expiredAlarmRetry` `{deadlineAt, attempts, retryAt}`
+through `ExtensionApprovalLedger.markAlarmFailed(approvalId, kind, deadlineAt,
+retryAt)`: the attempt count starts at one for a deadline window, grows inside the
+same window, restarts at one for a new window (an escalation moves the deadline),
+refuses an already-alarmed window with `E_EXTENSION_APPROVAL_STATE`, answers
+`E_NOT_FOUND` for an unknown id, `E_VALIDATION_FAILED` for malformed arguments or a
+deadline before `max(requestedAt, escalatedAt ?? 0)` and
+`E_EXTENSION_APPROVAL_LIMIT` beyond 1000 stored attempts. `ExtensionApprovalAlarmNotifier`
+accepts the same `maxAttempts` and `backoffMs` options and getters (invalid values
+answer `ConfigError` under `extensionApprovalAlarm.maxAttempts` / `.backoffMs`),
+suppresses a retrying window until `retryAt`, skips it once `attempts` reached
+`maxAttempts`, and schedules the next attempt at `now + min(backoffMs * 2 ^ (attempts
+- 1), 3600000)`; failures recorded after a concurrent decision or escalation are
+swallowed so one record changing state never rejects a pass. Retry state is cleared
+when the record is marked alarmed, decided, escalated or projected expired, so a
+stale retry never outlives its window. The ledger stores retry state in schema 8;
+schemas 1 through 7 still load (schema 6 ledgers keep their alarm markers and
+escalation counts), schema 7 ledgers gain retry fields on the next write, and
+malformed retry state rejects the record as corrupt. Observations project
+`nearDueAlarmAttempts` (0), `nearDueAlarmRetryAt` (`null`), `expiredAlarmAttempts`
+(0) and `expiredAlarmRetryAt` (`null`); a pending Workbench label whose
+`nearDueAlarmRetryAt` is a number appends ` [alarm retry <attempts>]` after
+` [alarmed]`.
 
 Approval SLA alarm delivery and ledger schema 7 (D-N6ca) push due-date alerts to the
 gate. `ExtensionLifecycleGate` adds an optional `alarm(request, alarm)` port receiving the
@@ -2833,7 +2863,7 @@ grants or consumes reminders, and manual `escalateApproval` /
 `POST /control/extensions/lifecycle/approvals/{approvalId}/escalate` still bypass the
 cadence and the age gate. The reminder timer ticks at the smallest of the global and
 configured level intervals so faster levels are not held back by a slower base
-cadence. The ledger schema stayed 6 at this step (raised to 7 by D-N6ca).
+cadence. The ledger schema stayed 6 at this step (raised to 7 by D-N6ca and to 8 by D-N6cb).
 
 Multi-level approval escalation chains (D-N6g) let one escalation budget hand a
 request through several templates. `reminder.escalationChain` is an ordered
@@ -2971,7 +3001,7 @@ pending approval (posting `{decidedBy: "workbench"}` and reloading the panel) an
 `fetch` and re-renders on every pushed snapshot. The summary line shows pending and
 expired approval counts plus the near-due count as `(expired N, near due N)` (D-N6k), a multi-approval record's label prints `[n/m approvals]`
 so the progress towards its quorum is visible before the last approval executes it,
-a record reminded at least once appends ` [reminded Nx]` (D-N6e), a record escalated to a template appends ` [escalated <template>]` (D-N6f), and once `escalationCount` exceeds one the suffix becomes ` [escalated <template> #N]` (D-N6g), and every pending label appends ` [due in <Ns|Nm|Nh|Nd>]` computed from `deadlineAt` at render time (D-N6j), and a pending label whose remaining time is positive and at most `approvalMetrics.nearDueMs` appends ` [due soon]` with the `.approval-due-soon` class (D-N6k, and a pending label whose `nearDueAlarmDeadlineAt` equals its `deadlineAt` appends ` [alarmed]` after ` [due soon]` (D-N6ca).
+a record reminded at least once appends ` [reminded Nx]` (D-N6e), a record escalated to a template appends ` [escalated <template>]` (D-N6f), and once `escalationCount` exceeds one the suffix becomes ` [escalated <template> #N]` (D-N6g), and every pending label appends ` [due in <Ns|Nm|Nh|Nd>]` computed from `deadlineAt` at render time (D-N6j), and a pending label whose remaining time is positive and at most `approvalMetrics.nearDueMs` appends ` [due soon]` with the `.approval-due-soon` class (D-N6k, a pending label whose `nearDueAlarmDeadlineAt` equals its `deadlineAt` appends ` [alarmed]` after ` [due soon]` (D-N6ca), and a pending label whose `nearDueAlarmRetryAt` is a number appends ` [alarm retry <attempts>]` after ` [alarmed]` (D-N6cb).
 Approval decisions persist to `<dataDir>/extension-approvals.json`
 on a server (D-N6bm), the ledger is shared across processes and durably swept by
 `POST /control/extensions/lifecycle/approvals/sweep` or the background sweeper

@@ -809,6 +809,8 @@ export class ExtensionLifecycleSurface {
             nearDue: parsed.approvals.alarms.nearDue,
             expired: parsed.approvals.alarms.expired,
             nearDueMs: parsed.approvals.nearDueMs,
+            maxAttempts: parsed.approvals.alarms.maxAttempts,
+            backoffMs: parsed.approvals.alarms.backoffMs,
           });
     this.#approvalAlarm?.start();
     const downloader =

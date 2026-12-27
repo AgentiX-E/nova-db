@@ -121,13 +121,25 @@ test('approval alarm settings validate closed options and require the alarm port
   const alarm: ExtensionLifecycleGate['alarm'] = () => {};
   assert.equal(parseExtensionApprovalSettings({ gate: gate() }).alarms, undefined);
   const defaults = parseExtensionApprovalSettings({ gate: gate({ alarm }), alarms: {} });
-  assert.deepEqual(defaults.alarms, { intervalMs: 30_000, nearDue: true, expired: true });
+  assert.deepEqual(defaults.alarms, {
+    intervalMs: 30_000,
+    nearDue: true,
+    expired: true,
+    maxAttempts: 3,
+    backoffMs: 1_000,
+  });
   assert.equal(Object.isFrozen(defaults.alarms), true);
   const custom = parseExtensionApprovalSettings({
     gate: gate({ alarm }),
     alarms: { intervalMs: MIN_EXTENSION_APPROVAL_ALARM_INTERVAL_MS, nearDue: false, expired: false },
   });
-  assert.deepEqual(custom.alarms, { intervalMs: 100, nearDue: false, expired: false });
+  assert.deepEqual(custom.alarms, {
+    intervalMs: 100,
+    nearDue: false,
+    expired: false,
+    maxAttempts: 3,
+    backoffMs: 1_000,
+  });
   const longest = parseExtensionApprovalSettings({
     gate: gate({ alarm }),
     alarms: { intervalMs: MAX_EXTENSION_APPROVAL_ALARM_INTERVAL_MS },
@@ -351,7 +363,7 @@ test('approval ledger alarm markers persist, migrate schema 6 and enforce states
       schema: number;
       records: readonly Record<string, unknown>[];
     };
-    assert.equal(stored.schema, 7);
+    assert.equal(stored.schema, 8);
     assert.equal(stored.schema, EXTENSION_APPROVAL_STORE_SCHEMA);
     assert.equal(stored.records[0]?.['nearDueAlarmDeadlineAt'], deadline);
     const reloaded = new ExtensionApprovalLedger({ file, ttlMs: 10_000, now: () => 10_000 });
@@ -479,6 +491,7 @@ test('alarm notifier delivers near-due and expired alarms once per window', asyn
     ledger,
     gate: notifierGate,
     nearDueMs: 5_000,
+    backoffMs: 0,
     now: () => clock,
   });
   assert.equal(await notifier.alarmDueNow(), 0);
@@ -781,7 +794,7 @@ test('lifecycle surface delivers alarms into observation and the control API', a
           gate: alarmGate,
           ttlMs: 300_000,
           nearDueMs: 600_000,
-          alarms: { intervalMs: 3_600_000 },
+          alarms: { intervalMs: 3_600_000, backoffMs: 0 },
         },
       },
       join(dir, 'default'),
@@ -853,7 +866,7 @@ test('lifecycle surface delivers alarms into observation and the control API', a
             gate: httpGate,
             ttlMs: 300_000,
             nearDueMs: 600_000,
-            alarms: { intervalMs: 3_600_000 },
+            alarms: { intervalMs: 3_600_000, backoffMs: 0 },
           },
         },
       },
