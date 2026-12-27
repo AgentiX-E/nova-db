@@ -248,6 +248,7 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
     quorum: 2,
     ttlMs: 30000,
     remindBeforeMs: 3000,
+    escalations: [{ beforeMs: 20000 }],
     freezeWindows: [{ days: [0, 6], startMinute: 0, endMinute: 1440 }],
     rules: [
       { actions: ['added', 'updated'], slots: [], minMajorDelta: 1, quorum: 2, ttlMs: 15000 },
@@ -286,6 +287,8 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
         quorum: 2,
         expiresAt: 30665,
         remindedAt: 28000,
+        escalatedLevel: 1,
+        escalatedAt: 29000,
         signoffs: [{ decidedAt: 700 }],
       },
       {
@@ -315,6 +318,7 @@ function fakeReleaseGateObservation(): NonNullable<
     quorum: 2,
     ttlMs: 30000,
     remindBeforeMs: 3000,
+    escalations: [{ beforeMs: 20000 }],
     freezeWindows: [{ days: [0, 6], startMinute: 0, endMinute: 1440 }],
     rules: [
       {
@@ -348,6 +352,8 @@ function fakeReleaseGateObservation(): NonNullable<
         quorum: 2,
         expiresAt: null,
         remindedAt: null,
+        escalatedLevel: null,
+        escalatedAt: null,
         signoffs: [
           { decidedBy: 'sre', decidedAt: 658, reason: 'checked' },
           { decidedBy: 'ops', decidedAt: 660, reason: 'maintenance window' },
@@ -370,6 +376,8 @@ function fakeReleaseGateObservation(): NonNullable<
         quorum: 2,
         expiresAt: 30665,
         remindedAt: 28000,
+        escalatedLevel: 1,
+        escalatedAt: 29000,
         signoffs: [{ decidedBy: null, decidedAt: 700, reason: null }],
         decidedAt: null,
         decidedBy: null,
@@ -389,6 +397,8 @@ function fakeReleaseGateObservation(): NonNullable<
         quorum: 1,
         expiresAt: null,
         remindedAt: null,
+        escalatedLevel: null,
+        escalatedAt: null,
         signoffs: [],
         decidedAt: null,
         decidedBy: null,

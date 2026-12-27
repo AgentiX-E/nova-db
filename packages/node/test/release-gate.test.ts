@@ -40,6 +40,7 @@ const policy: ResolvedExtensionReleaseGatePolicy = {
   actions: ['added', 'removed', 'updated'],
   slots: [],
   quorum: 1,
+  escalations: [],
   freezeWindows: [],
   rules: [],
 };
@@ -50,6 +51,7 @@ test('release gate policy parsing validates its closed shape', () => {
     actions: ['added', 'removed', 'updated'],
     slots: [],
     quorum: 1,
+    escalations: [],
     freezeWindows: [],
     rules: [],
   });
@@ -63,6 +65,7 @@ test('release gate policy parsing validates its closed shape', () => {
     actions: ['updated'],
     slots: ['ai', 'monitor'],
     quorum: 1,
+    escalations: [],
     freezeWindows: [],
     rules: [],
   });
@@ -269,7 +272,7 @@ test('release gate decisions cover policy matching, pending reuse and decisions'
   );
   assert.deepEqual(
     decideExtensionReleaseGate(
-      { actions: ['added'], slots: [], quorum: 1, freezeWindows: [], rules: [] },
+      { actions: ['added'], slots: [], quorum: 1, escalations: [], freezeWindows: [], rules: [] },
       [],
       input,
     ),
@@ -277,7 +280,7 @@ test('release gate decisions cover policy matching, pending reuse and decisions'
   );
   assert.deepEqual(
     decideExtensionReleaseGate(
-      { actions: ['updated'], slots: ['monitor'], quorum: 1, freezeWindows: [], rules: [] },
+      { actions: ['updated'], slots: ['monitor'], quorum: 1, escalations: [], freezeWindows: [], rules: [] },
       [],
       input,
     ),
@@ -339,6 +342,7 @@ test('release gate conditional rules raise quorum and widen gating by severity',
     actions: ['updated'],
     slots: [],
     quorum: 1,
+    escalations: [],
     freezeWindows: [],
     rules: [],
   };
@@ -430,6 +434,7 @@ test('release gate conditional rules raise quorum and widen gating by severity',
     actions: ['updated'],
     slots: [],
     quorum: 1,
+    escalations: [],
     freezeWindows: [],
     rules: [{ actions: ['updated'], slots: ['ai'], toMajorAtLeast: 2, quorum: 2 }],
   };
@@ -454,6 +459,7 @@ test('release gate conditional rules raise quorum and widen gating by severity',
     actions: ['added'],
     slots: [],
     quorum: 1,
+    escalations: [],
     freezeWindows: [],
     rules: [
       { actions: ['updated'], slots: ['ai'], minMajorDelta: 1, toMajorAtLeast: 2, quorum: 2 },
@@ -689,6 +695,7 @@ test('release gate ttlMs bounds apply to the policy and its rules', () => {
     slots: [],
     quorum: 1,
     ttlMs: 1_000,
+    escalations: [],
     freezeWindows: [],
     rules: [],
   });
@@ -727,6 +734,7 @@ test('release gate records expire at the captured deadline and reopen after expi
     slots: [],
     quorum: 2,
     ttlMs: 3_000,
+    escalations: [],
     freezeWindows: [],
     rules: [],
   };
@@ -788,6 +796,7 @@ test('release gate records expire at the captured deadline and reopen after expi
     actions: ['added'],
     slots: [],
     quorum: 1,
+    escalations: [],
     freezeWindows: [],
     rules: [
       { actions: ['updated'], slots: [], quorum: 1, ttlMs: 5_000 },
@@ -810,6 +819,7 @@ test('release gate records expire at the captured deadline and reopen after expi
     slots: [],
     quorum: 1,
     ttlMs: 4_000,
+    escalations: [],
     freezeWindows: [],
     rules: [{ actions: ['updated'], slots: [], quorum: 1, ttlMs: 9_000 }],
   };
@@ -960,6 +970,7 @@ test('release gate freeze windows hold back applying changes but keep approvals 
     actions: ['updated'],
     slots: [],
     quorum: 2,
+    escalations: [],
     freezeWindows: [{ days: [0], startMinute: 0, endMinute: 720 }],
     rules: [],
   };
@@ -1094,6 +1105,129 @@ test('release gate remind lead time validates and reminder timestamps round-trip
       'utf8',
     );
     assert.deepEqual(store.read('/srv/releases.json').map((entry) => entry.id), ['remind-ok']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate escalation ladder validates, sorts steps and round-trips delivered levels', () => {
+  const defaults = parseExtensionReleaseGatePolicy({});
+  assert.deepEqual(defaults.escalations, []);
+  const parsed = parseExtensionReleaseGatePolicy({
+    escalations: [{ beforeMs: 1_000 }, { beforeMs: 60_000 }],
+  });
+  assert.deepEqual(parsed.escalations, [{ beforeMs: 60_000 }, { beforeMs: 1_000 }]);
+  assert.equal(Object.isFrozen(parsed.escalations), true);
+  assert.equal(Object.isFrozen(parsed.escalations[0]), true);
+  assert.equal(
+    parseExtensionReleaseGatePolicy({ escalations: [{ beforeMs: 604_800_000 }] }).escalations.length,
+    1,
+  );
+  for (const escalations of [
+    [],
+    'nope',
+    [null],
+    [{}],
+    [{ beforeMs: 999 }],
+    [{ beforeMs: 604_800_001 }],
+    [{ beforeMs: 1.5 }],
+    [{ beforeMs: '1000' }],
+    [{ beforeMs: null }],
+    [{ beforeMs: 1_000, label: 'x' }],
+    [{ beforeMs: 1_000 }, { beforeMs: 1_000 }],
+    Array.from({ length: 9 }, (_, index) => ({ beforeMs: 1_000 * (index + 1) })),
+  ]) {
+    assert.throws(
+      () => parseExtensionReleaseGatePolicy({ escalations }),
+      (error: unknown) =>
+        error instanceof ConfigError &&
+        error.path.startsWith('extensionReleases.gate.escalations'),
+    );
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-relgate-escalate-'));
+  try {
+    const file = join(dir, 'gate.json');
+    const store = new ExtensionReleaseGateStore({ file });
+    const escalated = record({
+      id: 'escalated',
+      requestedAt: 100,
+      expiresAt: 5_000,
+      escalatedLevel: 2,
+      escalatedAt: 4_000,
+    });
+    assert.equal(store.write('/srv/releases.json', [escalated]), true);
+    assert.deepEqual(store.read('/srv/releases.json'), [escalated]);
+    const malformed = [
+      record({
+        id: 'level-zero',
+        requestedAt: 100,
+        expiresAt: 5_000,
+        escalatedLevel: 0,
+        escalatedAt: 4_000,
+      }),
+      record({
+        id: 'level-high',
+        requestedAt: 100,
+        expiresAt: 5_000,
+        escalatedLevel: 9,
+        escalatedAt: 4_000,
+      }),
+      record({ id: 'level-only', requestedAt: 100, expiresAt: 5_000, escalatedLevel: 1 }),
+      record({ id: 'time-only', requestedAt: 100, expiresAt: 5_000, escalatedAt: 4_000 }),
+      record({
+        id: 'before-request',
+        requestedAt: 100,
+        expiresAt: 5_000,
+        escalatedLevel: 1,
+        escalatedAt: 99,
+      }),
+      record({
+        id: 'after-expiry',
+        requestedAt: 100,
+        expiresAt: 5_000,
+        escalatedLevel: 1,
+        escalatedAt: 5_001,
+      }),
+      record({ id: 'without-expiry', requestedAt: 100, escalatedLevel: 1, escalatedAt: 200 }),
+      record({
+        id: 'float-level',
+        requestedAt: 100,
+        expiresAt: 5_000,
+        escalatedLevel: 1.5,
+        escalatedAt: 4_000,
+      }),
+      record({
+        id: 'string-time',
+        requestedAt: 100,
+        expiresAt: 5_000,
+        escalatedLevel: 1,
+        escalatedAt: '4000' as unknown as number,
+      }),
+      record({
+        id: 'null-level',
+        requestedAt: 100,
+        expiresAt: 5_000,
+        escalatedLevel: null as unknown as number,
+        escalatedAt: 4_000,
+      }),
+      record({
+        id: 'ok-boundary',
+        requestedAt: 100,
+        expiresAt: 5_000,
+        escalatedLevel: 8,
+        escalatedAt: 5_000,
+      }),
+    ];
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: EXTENSION_RELEASE_GATE_SCHEMA,
+        manifest: '/srv/releases.json',
+        records: malformed,
+      }),
+      'utf8',
+    );
+    assert.deepEqual(store.read('/srv/releases.json').map((entry) => entry.id), ['ok-boundary']);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

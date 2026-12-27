@@ -6626,6 +6626,49 @@ document faces over committed ontology records, with an `ontology` startup block
   coordination, upstream 3.3.0 lifecycle features, RIF, the remaining D-O3 packages,
   Workbench/AI endpoint ablations and the npm release remain open.
 
+## D-N6cw corrections (release approval escalation ladder)
+
+- **Policy shape.** `release-gate.ts` accepts an optional `escalations` list of one to eight `{ beforeMs }` steps
+  validated at `<field>.escalations[i]` with the closed key `beforeMs`, an integer lead time in
+  `[MIN_EXTENSION_RELEASE_GATE_TTL_MS, MAX_EXTENSION_RELEASE_GATE_TTL_MS]`, no duplicate lead times, and a
+  deterministic sort from the earliest threshold (level 1) to the latest. Resolved policies always carry a frozen
+  `escalations` list (empty by default) and the gate summary reports it.
+- **Record markers.** `ExtensionReleaseGateRecord` gains optional `escalatedLevel` (element of `1..8`) and
+  `escalatedAt` (a safe non-negative integer between `requestedAt` and `expiresAt`); both must be present together
+  and require `expiresAt`. Cloning, checkpoint writes and strict reads preserve the pair, and malformed pairs drop
+  the whole record.
+- **Surface delivery.** `ExtensionUpgradeSurfaceOptions.releaseGateEscalation` (and
+  `ExtensionReleaseOptions.escalation` for the server, validated as a function or null and forwarded to the
+  surface) receives `ExtensionReleaseGateEscalation` payloads. `escalateReleaseGate()` returns the number of
+  delivered escalations: for each pending record with `expiresAt` inside `requestedAt <= now < expiresAt`, the
+  highest step index whose `now >= expiresAt - beforeMs` holds is the reached level; a level at or below the
+  recorded `escalatedLevel` is skipped. A successful callback sets `escalatedLevel = reached` and
+  `escalatedAt = now` and persists the checkpoint; synchronous throws and asynchronous rejections are swallowed
+  and retried by a later sweep; a record that stopped being pending inside the callback is skipped without a
+  marker. External concurrent calls share one in-flight sweep; a synchronous reentrant call from inside a callback
+  returns 0 for both reminders and escalations, avoiding nested sweeps. The release watcher polling timer delivers
+  due escalations alongside the expiry and reminder sweeps.
+- **Observation and Workbench.** `extension-observation.ts` projects policy `escalations` and record
+  `escalatedLevel`/`escalatedAt` (`null` when absent); the Workbench gate and approval observations carry the same
+  fields, and `ui/app.mjs` shows `escalate <durations|none>` on the Release approvals policy line and
+  `[escalated L<level> <ISO>]` on pending rows.
+- **Tests and evidence.** `release-gate.test.ts` (14 tests) adds step list validation/sorting and a durable
+  `escalatedLevel`/`escalatedAt` round-trip with malformed pair rejection; `extension-releases.test.ts` (43 tests)
+  adds level climbing with persisted markers across restart, skipped levels on a clock jump, sync/async failure
+  retry, callback decision suppression, missing deadline/steps/callback, option validation and the server wiring
+  with HTTP exposure, watcher-polled delivery, concurrent sharing with a reentrant call returning 0; observation
+  fixtures carry the new fields. Full `npm run verify` exits 0 with 1503 tests (1502 pass, one `psql` skip, 0 fail),
+  165/165 files at or above 95% on every dimension (133 at 100 percent; `release-gate.ts`, `extension-upgrades.ts`,
+  `extension-observation.ts`, `index.ts` and `observability.ts` all 100/100/100/100), `lint: 389 modules clean` and
+  `layout-gate: 11 documented packages checked, 0 known deviations`; `npm run verify:sparql` exits 0 with unchanged
+  readings. Honest remaining: external approval-system two-way webhook callbacks and acknowledgement round-trips,
+  target-date one-off freeze windows and per-slot/per-rule freeze windows, timezone-local schedule expressions,
+  change path conditions, full policy expressions (Rego/CEL style), cross-node aggregation of manifest differences
+  and release approvals, durable histogram aggregation across nodes, cross-process observation push/forwarding,
+  rolling-upgrade batch recomputation from dependency order and health probes, auto-recovery backoff and cross-node
+  coordination, the distributed consensus ledger, the D-O3 experiment coverage gates, Workbench/AI endpoint
+  ablations and the npm release.
+
 ## D-N6cv corrections (release approval reminders)
 
 - **Policy shape.** `release-gate.ts` accepts optional `remindBeforeMs` at the policy root, validated as a safe

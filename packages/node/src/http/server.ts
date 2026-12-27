@@ -873,6 +873,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                 ...(extensionReleases.reminder === undefined
                   ? {}
                   : { releaseGateReminder: extensionReleases.reminder }),
+                ...(extensionReleases.escalation === undefined
+                  ? {}
+                  : { releaseGateEscalation: extensionReleases.escalation }),
               }),
         });
   const engine = Engine.open({

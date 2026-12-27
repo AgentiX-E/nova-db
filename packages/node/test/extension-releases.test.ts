@@ -154,6 +154,8 @@ interface ReleaseGateApprovalRecord {
   readonly quorum: number;
   readonly expiresAt?: number;
   readonly remindedAt?: number;
+  readonly escalatedLevel?: number;
+  readonly escalatedAt?: number;
   readonly signoffs: readonly ReleaseGateSignoffRecord[];
   readonly decidedAt?: number;
   readonly decidedBy?: string;
@@ -170,12 +172,17 @@ interface ReleaseGateRuleRecord {
   readonly ttlMs?: number;
 }
 
+interface ReleaseGateEscalationStepRecord {
+  readonly beforeMs: number;
+}
+
 interface ReleaseGateRecord {
   readonly actions: readonly string[];
   readonly slots: readonly string[];
   readonly quorum: number;
   readonly ttlMs: number | null;
   readonly remindBeforeMs: number | null;
+  readonly escalations: readonly ReleaseGateEscalationStepRecord[];
   readonly rules: readonly ReleaseGateRuleRecord[];
   readonly approvals: readonly ReleaseGateApprovalRecord[];
 }
@@ -607,6 +614,7 @@ test('surface release options are validated before any lease or watcher exists',
     quorum: 1,
     ttlMs: null,
     remindBeforeMs: null,
+    escalations: [],
     freezeWindows: [],
     rules: [],
     approvals: [],
@@ -621,6 +629,7 @@ test('surface release options are validated before any lease or watcher exists',
     quorum: 3,
     ttlMs: null,
     remindBeforeMs: null,
+    escalations: [],
     freezeWindows: [],
     rules: [],
     approvals: [],
@@ -638,6 +647,7 @@ test('surface release options are validated before any lease or watcher exists',
     actions: ['added', 'removed', 'updated'],
     slots: [],
     quorum: 1,
+    escalations: [],
     freezeWindows: [],
     rules: [],
   });
@@ -1649,6 +1659,7 @@ test('release gate holds gated manifest changes until an approval applies them',
       quorum: 1,
       ttlMs: null,
       remindBeforeMs: null,
+      escalations: [],
       freezeWindows: [],
       rules: [],
       approvals: [],
@@ -3204,11 +3215,13 @@ test('concurrent release reminder sweeps share a single delivery', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-remind-concurrent-'));
   const manifest = join(dir, 'releases.json');
   const reminders: Array<{ readonly approvalId: string }> = [];
+  const nested: number[] = [];
   let clock = 1_000;
   const surface = new ExtensionUpgradeSurface(harness.ports, {
     releaseManifest: manifest,
     releaseGate: { actions: ['updated'], ttlMs: 60_000, remindBeforeMs: 10_000 },
     releaseGateReminder: async (reminder) => {
+      nested.push(await surface.remindReleaseGate());
       await sleep(20);
       reminders.push({ approvalId: reminder.approvalId });
     },
@@ -3227,7 +3240,524 @@ test('concurrent release reminder sweeps share a single delivery', async () => {
     assert.equal(first, 1);
     assert.equal(second, 1);
     assert.equal(reminders.length, 1);
+    assert.deepEqual(nested, [0]);
     assert.equal(await surface.remindReleaseGate(), 0);
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate escalations climb configured levels once and survive restarts', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-escalate-'));
+  const manifest = join(dir, 'releases.json');
+  const escalations: Array<Record<string, unknown>> = [];
+  const gateFile = join(dir, EXTENSION_RELEASE_GATE_FILE);
+  let clock = 1_000;
+  const makeSurface = (): ExtensionUpgradeSurface =>
+    new ExtensionUpgradeSurface(harness.ports, {
+      releaseManifest: manifest,
+      releaseGate: {
+        actions: ['updated'],
+        ttlMs: 60_000,
+        escalations: [{ beforeMs: 5_000 }, { beforeMs: 20_000 }],
+      },
+      releaseGateFile: gateFile,
+      releaseGateEscalation: (escalation) => {
+        escalations.push({ ...escalation });
+      },
+      now: () => clock,
+    });
+  let surface = makeSurface();
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await surface.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await surface.refreshReleases();
+    const gate = surface.releases()!.gate!;
+    assert.deepEqual(gate.escalations, [{ beforeMs: 20_000 }, { beforeMs: 5_000 }]);
+    const pending = gate.approvals[0]!;
+    assert.equal(pending.requestedAt, 1_000);
+    assert.equal(pending.expiresAt, 61_000);
+    assert.equal(pending.escalatedLevel, undefined);
+    assert.equal(pending.escalatedAt, undefined);
+
+    clock = 40_999;
+    assert.equal(await surface.escalateReleaseGate(), 0);
+    clock = 41_000;
+    assert.equal(await surface.escalateReleaseGate(), 1);
+    assert.deepEqual(escalations, [
+      {
+        approvalId: pending.id,
+        slotId: 'ai',
+        action: 'updated',
+        toVersion: '2.0.0',
+        requestedAt: 1_000,
+        expiresAt: 61_000,
+        quorum: 1,
+        signoffs: 0,
+        level: 1,
+        escalateAt: 41_000,
+        totalLevels: 2,
+      },
+    ]);
+    assert.equal(surface.releases()!.gate!.approvals[0]?.escalatedLevel, 1);
+    assert.equal(surface.releases()!.gate!.approvals[0]?.escalatedAt, 41_000);
+    assert.equal(await surface.escalateReleaseGate(), 0);
+    assert.equal(escalations.length, 1);
+
+    clock = 56_000;
+    assert.equal(await surface.escalateReleaseGate(), 1);
+    assert.equal(escalations.length, 2);
+    assert.equal(escalations[1]?.level, 2);
+    assert.equal(escalations[1]?.escalateAt, 56_000);
+    assert.equal(surface.releases()!.gate!.approvals[0]?.escalatedLevel, 2);
+    assert.equal(surface.releases()!.gate!.approvals[0]?.escalatedAt, 56_000);
+    assert.equal(await surface.escalateReleaseGate(), 0);
+
+    const persisted = JSON.parse(readFileSync(gateFile, 'utf8')) as {
+      records: Array<{ escalatedLevel?: number; escalatedAt?: number }>;
+    };
+    assert.equal(persisted.records[0]?.escalatedLevel, 2);
+    assert.equal(persisted.records[0]?.escalatedAt, 56_000);
+
+    surface.close();
+    surface = makeSurface();
+    clock = 56_000;
+    assert.equal(await surface.escalateReleaseGate(), 0);
+    assert.equal(surface.releases()!.gate!.approvals[0]?.escalatedLevel, 2);
+    assert.equal(surface.releases()!.gate!.approvals[0]?.escalatedAt, 56_000);
+    clock = 61_000;
+    assert.equal(await surface.escalateReleaseGate(), 0);
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate escalations skip missed levels, retry failures and honor callback decisions', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-escalate-skip-'));
+  const manifest = join(dir, 'releases.json');
+  const events: Array<Record<string, unknown>> = [];
+  let clock = 1_000;
+  const surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: {
+      actions: ['updated'],
+      ttlMs: 60_000,
+      escalations: [{ beforeMs: 20_000 }, { beforeMs: 5_000 }],
+    },
+    releaseGateFile: join(dir, EXTENSION_RELEASE_GATE_FILE),
+    releaseGateEscalation: (event) => {
+      events.push({ ...event });
+    },
+    now: () => clock,
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await surface.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await surface.refreshReleases();
+    const pending = surface.releases()!.gate!.approvals[0]!;
+    clock = 60_999;
+    assert.equal(await surface.escalateReleaseGate(), 1);
+    assert.equal(events.length, 1);
+    assert.equal(events[0]?.level, 2);
+    assert.equal(events[0]?.escalateAt, 56_000);
+    assert.equal(events[0]?.approvalId, pending.id);
+    assert.equal(surface.releases()!.gate!.approvals[0]?.escalatedLevel, 2);
+    assert.equal(surface.releases()!.gate!.approvals[0]?.escalatedAt, 60_999);
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  const retryHarness = createPorts({ timeoutMs: 0 });
+  retryHarness.configured.set('ai', '1.0.0');
+  retryHarness.configured.set('monitor', '1.0.0');
+  const retryDir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-escalate-retry-'));
+  const retryManifest = join(retryDir, 'releases.json');
+  const delivered: Array<{ readonly slotId: string }> = [];
+  let retryClock = 1_000;
+  let aiAttempts = 0;
+  const retrySurface = new ExtensionUpgradeSurface(retryHarness.ports, {
+    releaseManifest: retryManifest,
+    releaseGate: {
+      actions: ['updated'],
+      ttlMs: 60_000,
+      escalations: [{ beforeMs: 20_000 }],
+    },
+    releaseGateFile: join(retryDir, EXTENSION_RELEASE_GATE_FILE),
+    releaseGateEscalation: (event) => {
+      if (event.slotId === 'ai' && aiAttempts === 0) {
+        aiAttempts += 1;
+        throw new Error('escalation endpoint unavailable');
+      }
+      delivered.push({ slotId: event.slotId });
+    },
+    now: () => retryClock,
+  });
+  try {
+    writeManifest(retryManifest, {
+      ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' },
+      monitor: { version: '1.0.0', entry: 'monitor/1.0.0/index.js' },
+    });
+    await retrySurface.refreshReleases();
+    writeManifest(retryManifest, {
+      ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' },
+      monitor: { version: '2.0.0', entry: 'monitor/2.0.0/index.js' },
+    });
+    await retrySurface.refreshReleases();
+    assert.equal(retrySurface.releases()!.gate!.approvals.length, 2);
+    retryClock = 41_000;
+    assert.equal(await retrySurface.escalateReleaseGate(), 1);
+    assert.deepEqual(delivered, [{ slotId: 'monitor' }]);
+    let approvals = retrySurface.releases()!.gate!.approvals;
+    assert.equal(approvals[0]?.escalatedLevel, undefined);
+    assert.equal(approvals[1]?.escalatedLevel, 1);
+    assert.equal(await retrySurface.escalateReleaseGate(), 1);
+    assert.deepEqual(delivered, [{ slotId: 'monitor' }, { slotId: 'ai' }]);
+    approvals = retrySurface.releases()!.gate!.approvals;
+    assert.equal(approvals[0]?.escalatedLevel, 1);
+    assert.equal(approvals[0]?.escalatedAt, 41_000);
+    assert.equal(await retrySurface.escalateReleaseGate(), 0);
+    assert.equal(aiAttempts, 1);
+  } finally {
+    retrySurface.close();
+    rmSync(retryDir, { recursive: true, force: true });
+  }
+
+  const rejectHarness = createPorts({ timeoutMs: 0 });
+  rejectHarness.configured.set('ai', '1.0.0');
+  const rejectDir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-escalate-reject-'));
+  const rejectManifest = join(rejectDir, 'releases.json');
+  let rejectClock = 1_000;
+  let rejectSurface: ExtensionUpgradeSurface | null = null;
+  const rejected: string[] = [];
+  rejectSurface = new ExtensionUpgradeSurface(rejectHarness.ports, {
+    releaseManifest: rejectManifest,
+    releaseGate: {
+      actions: ['updated'],
+      ttlMs: 60_000,
+      escalations: [{ beforeMs: 20_000 }],
+    },
+    releaseGateEscalation: (event) => {
+      rejected.push(event.approvalId);
+      rejectSurface!.rejectReleaseGate(event.approvalId, { decidedBy: 'ops' });
+    },
+    now: () => rejectClock,
+  });
+  try {
+    writeManifest(rejectManifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await rejectSurface.refreshReleases();
+    writeManifest(rejectManifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await rejectSurface.refreshReleases();
+    const pending = rejectSurface.releases()!.gate!.approvals[0]!;
+    rejectClock = 41_000;
+    assert.equal(await rejectSurface.escalateReleaseGate(), 0);
+    assert.deepEqual(rejected, [pending.id]);
+    assert.equal(rejectSurface.releases()!.gate!.approvals[0]?.state, 'rejected');
+    assert.equal(rejectSurface.releases()!.gate!.approvals[0]?.escalatedLevel, undefined);
+    assert.equal(await rejectSurface.escalateReleaseGate(), 0);
+    assert.deepEqual(rejected, [pending.id]);
+  } finally {
+    rejectSurface.close();
+    rmSync(rejectDir, { recursive: true, force: true });
+  }
+});
+
+test('release gate escalations require a deadline, configured steps and a callback', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-escalate-requires-'));
+  const manifest = join(dir, 'releases.json');
+  let clock = 1_000;
+  let deliveries = 0;
+  const escalation = (): void => {
+    deliveries += 1;
+  };
+  try {
+    const withoutCallback = new ExtensionUpgradeSurface(harness.ports, {
+      releaseManifest: manifest,
+      releaseGate: {
+        actions: ['updated'],
+        ttlMs: 60_000,
+        escalations: [{ beforeMs: 20_000 }],
+      },
+      now: () => clock,
+    });
+    try {
+      writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+      await withoutCallback.refreshReleases();
+      writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+      await withoutCallback.refreshReleases();
+      clock = 41_000;
+      assert.equal(await withoutCallback.escalateReleaseGate(), 0);
+      assert.equal(withoutCallback.releases()!.gate!.approvals[0]?.escalatedLevel, undefined);
+    } finally {
+      withoutCallback.close();
+    }
+
+    const withoutSteps = new ExtensionUpgradeSurface(harness.ports, {
+      releaseManifest: manifest,
+      releaseGate: { actions: ['updated'], ttlMs: 60_000 },
+      releaseGateEscalation: escalation,
+      now: () => clock,
+    });
+    try {
+      await withoutSteps.refreshReleases();
+      assert.equal(await withoutSteps.escalateReleaseGate(), 0);
+      assert.deepEqual(withoutSteps.releases()!.gate!.escalations, []);
+    } finally {
+      withoutSteps.close();
+    }
+
+    const withoutDeadline = new ExtensionUpgradeSurface(harness.ports, {
+      releaseManifest: manifest,
+      releaseGate: {
+        actions: ['updated'],
+        escalations: [{ beforeMs: 20_000 }],
+      },
+      releaseGateEscalation: escalation,
+      now: () => clock,
+    });
+    try {
+      writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+      await withoutDeadline.refreshReleases();
+      writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+      await withoutDeadline.refreshReleases();
+      const pending = withoutDeadline.releases()!.gate!.approvals[0]!;
+      assert.equal(pending.state, 'pending');
+      assert.equal(pending.expiresAt, undefined);
+      clock = 10_000_000;
+      assert.equal(await withoutDeadline.escalateReleaseGate(), 0);
+      assert.equal(withoutDeadline.releases()!.gate!.approvals[0]?.escalatedLevel, undefined);
+    } finally {
+      withoutDeadline.close();
+    }
+
+    const withoutGate = new ExtensionUpgradeSurface(harness.ports, {
+      releaseManifest: manifest,
+      releaseGateEscalation: escalation,
+      now: () => clock,
+    });
+    try {
+      assert.equal(await withoutGate.escalateReleaseGate(), 0);
+    } finally {
+      withoutGate.close();
+    }
+    assert.equal(deliveries, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate escalation options are validated and wired through the server', async () => {
+  const escalation = (): void => {};
+  const parsed = parseExtensionReleaseOptions({
+    manifest: '/var/lib/novadb/releases.json',
+    gate: { escalations: [{ beforeMs: 20_000 }] },
+    escalation,
+  });
+  assert.deepEqual(parsed?.gate?.escalations, [{ beforeMs: 20_000 }]);
+  assert.equal(parsed?.escalation, escalation);
+  assert.equal(
+    parseExtensionReleaseOptions({ manifest: 'releases.json', escalation: null })?.escalation,
+    undefined,
+  );
+  assert.throws(
+    () => parseExtensionReleaseOptions({ manifest: 'releases.json', escalation: 'nope' }),
+    (error: unknown) =>
+      error instanceof ConfigError && error.path === 'extensionReleases.escalation',
+  );
+  const harness = createPorts();
+  assert.throws(
+    () =>
+      new ExtensionUpgradeSurface(harness.ports, {
+        releaseGateEscalation: 'nope' as unknown as () => void,
+      }),
+    (error: unknown) =>
+      error instanceof ConfigError && error.path === 'extensionUpgrades.releaseGateEscalation',
+  );
+  const inert = new ExtensionUpgradeSurface(harness.ports, { releaseGateEscalation: null });
+  try {
+    assert.equal(await inert.escalateReleaseGate(), 0);
+  } finally {
+    inert.close();
+  }
+
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-escalate-http-'));
+  const manifest = join(dir, 'releases.json');
+  const delivered: Array<{ readonly level: number; readonly slotId: string }> = [];
+  const ts = await start({
+    ports: harness.ports,
+    dir,
+    releases: {
+      manifest,
+      pollMs: 5,
+      gate: {
+        actions: ['updated'],
+        ttlMs: 60_000,
+        escalations: [{ beforeMs: 60_000 }],
+      },
+      escalation: (event) => {
+        delivered.push({ level: event.level, slotId: event.slotId });
+      },
+    },
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await call(ts.base, 'POST', '/control/extensions/releases/refresh');
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    const held = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.equal(held.outcomes[0]?.action, 'failed');
+    const status = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.deepEqual(status.gate?.escalations, [{ beforeMs: 60_000 }]);
+    await call(ts.base, 'POST', '/control/extensions/releases/start');
+    await waitFor(() => delivered.length === 1, 2000);
+    const approvals = approvalsOf(
+      await call(ts.base, 'GET', '/control/extensions/releases/approvals'),
+    );
+    assert.equal(approvals[0]?.escalatedLevel, 1);
+    assert.equal(typeof approvals[0]?.escalatedAt, 'number');
+    assert.deepEqual(delivered, [{ level: 1, slotId: 'ai' }]);
+  } finally {
+    await ts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release watcher polling delivers due release escalations automatically', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-escalate-timer-'));
+  const manifest = join(dir, 'releases.json');
+  const escalations: Array<{ readonly approvalId: string }> = [];
+  let clock = 1_000;
+  const surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: {
+      actions: ['updated'],
+      ttlMs: 60_000,
+      escalations: [{ beforeMs: 20_000 }],
+    },
+    releasePollMs: 5,
+    releaseGateEscalation: (escalation) => {
+      escalations.push({ approvalId: escalation.approvalId });
+    },
+    now: () => clock,
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await surface.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await surface.refreshReleases();
+    assert.equal(escalations.length, 0);
+    clock = 41_000;
+    await surface.startReleases();
+    await waitFor(() => escalations.length === 1, 2000);
+    surface.stopReleases();
+    assert.equal(surface.releases()?.running, false);
+    assert.equal(surface.releases()!.gate!.approvals[0]?.escalatedLevel, 1);
+    assert.equal(surface.releases()!.gate!.approvals[0]?.escalatedAt, 41_000);
+    assert.equal(escalations.length, 1);
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('concurrent release escalation sweeps share a single delivery', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-escalate-concurrent-'));
+  const manifest = join(dir, 'releases.json');
+  const escalations: Array<{ readonly approvalId: string }> = [];
+  const nested: number[] = [];
+  let clock = 1_000;
+  const surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: {
+      actions: ['updated'],
+      ttlMs: 60_000,
+      escalations: [{ beforeMs: 20_000 }],
+    },
+    releaseGateEscalation: async (escalation) => {
+      nested.push(await surface.escalateReleaseGate());
+      await sleep(20);
+      escalations.push({ approvalId: escalation.approvalId });
+    },
+    now: () => clock,
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await surface.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await surface.refreshReleases();
+    clock = 41_000;
+    const [first, second] = await Promise.all([
+      surface.escalateReleaseGate(),
+      surface.escalateReleaseGate(),
+    ]);
+    assert.equal(first, 1);
+    assert.equal(second, 1);
+    assert.equal(escalations.length, 1);
+    assert.deepEqual(nested, [0]);
+    assert.equal(await surface.escalateReleaseGate(), 0);
+  } finally {
+    surface.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate reminders and escalations retry asynchronous callback rejections', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-async-reject-'));
+  const manifest = join(dir, 'releases.json');
+  let clock = 1_000;
+  let reminderAttempts = 0;
+  let escalationAttempts = 0;
+  const surface = new ExtensionUpgradeSurface(harness.ports, {
+    releaseManifest: manifest,
+    releaseGate: {
+      actions: ['updated'],
+      ttlMs: 60_000,
+      remindBeforeMs: 10_000,
+      escalations: [{ beforeMs: 20_000 }],
+    },
+    releaseGateReminder: async () => {
+      reminderAttempts += 1;
+      if (reminderAttempts === 1) throw new Error('async reminder failure');
+    },
+    releaseGateEscalation: async () => {
+      escalationAttempts += 1;
+      if (escalationAttempts === 1) throw new Error('async escalation failure');
+    },
+    now: () => clock,
+  });
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await surface.refreshReleases();
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await surface.refreshReleases();
+    clock = 41_000;
+    assert.equal(await surface.escalateReleaseGate(), 0);
+    assert.equal(surface.releases()!.gate!.approvals[0]?.escalatedLevel, undefined);
+    assert.equal(await surface.escalateReleaseGate(), 1);
+    assert.equal(surface.releases()!.gate!.approvals[0]?.escalatedLevel, 1);
+    assert.equal(escalationAttempts, 2);
+    clock = 51_000;
+    assert.equal(await surface.remindReleaseGate(), 0);
+    assert.equal(surface.releases()!.gate!.approvals[0]?.remindedAt, undefined);
+    assert.equal(await surface.remindReleaseGate(), 1);
+    assert.equal(surface.releases()!.gate!.approvals[0]?.remindedAt, 51_000);
+    assert.equal(reminderAttempts, 2);
   } finally {
     surface.close();
     rmSync(dir, { recursive: true, force: true });

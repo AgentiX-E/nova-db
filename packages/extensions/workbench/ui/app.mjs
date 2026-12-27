@@ -1521,7 +1521,11 @@ function renderReleaseApprovals(release) {
     gate.remindBeforeMs === null || gate.remindBeforeMs === undefined
       ? 'none'
       : formatDurationMs(gate.remindBeforeMs);
-  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | ttl ${gate.ttlMs === null ? 'none' : formatDurationMs(gate.ttlMs)} | remind ${remindText} | freeze ${freezeText} | rules ${rules.length}${ruleText === '' ? '' : ` (${ruleText})`} | approvals ${approvals.length} | pending ${pending}`;
+  const escalationText =
+    (gate.escalations ?? []).length === 0
+      ? 'none'
+      : gate.escalations.map((step) => formatDurationMs(step.beforeMs)).join(',');
+  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | ttl ${gate.ttlMs === null ? 'none' : formatDurationMs(gate.ttlMs)} | remind ${remindText} | escalate ${escalationText} | freeze ${freezeText} | rules ${rules.length}${ruleText === '' ? '' : ` (${ruleText})`} | approvals ${approvals.length} | pending ${pending}`;
   renderExtensionTable(
     extensionsReleaseApprovalsBodyEl,
     approvals.map((approval) => {
@@ -1538,6 +1542,14 @@ function renderReleaseApprovals(release) {
         approval.state === 'pending' && approval.remindedAt !== null && approval.remindedAt !== undefined
           ? ` [reminded ${new Date(approval.remindedAt).toISOString()}]`
           : '';
+      const escalated =
+        approval.state === 'pending' &&
+        approval.escalatedLevel !== null &&
+        approval.escalatedLevel !== undefined &&
+        approval.escalatedAt !== null &&
+        approval.escalatedAt !== undefined
+          ? ` [escalated L${approval.escalatedLevel} ${new Date(approval.escalatedAt).toISOString()}]`
+          : '';
       const decided =
         approval.decidedAt === null
           ? signoffs.length === 0
@@ -1551,8 +1563,8 @@ function renderReleaseApprovals(release) {
         approval.action,
         `${approval.toVersion} (${approval.toEntry})`,
         approval.error === null
-          ? `${stateLabel}${expiry}${reminded}`
-          : `${stateLabel}${expiry}${reminded}: ${approval.error}`,
+          ? `${stateLabel}${expiry}${reminded}${escalated}`
+          : `${stateLabel}${expiry}${reminded}${escalated}: ${approval.error}`,
         decided,
       ];
     }),

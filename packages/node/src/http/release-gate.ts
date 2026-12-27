@@ -17,6 +17,11 @@
  * inside a freeze window an approvable change keeps collecting sign-offs, but
  * a change that would apply (un-gated or already approved) is refused as
  * `frozen` until the window ends.
+ * Optional `escalations` notify the host in ordered levels as a pending
+ * record approaches its deadline: once the clock enters a level's lead time
+ * before `expiresAt`, the highest reached level is delivered once and recorded
+ * as `escalatedLevel`/`escalatedAt`, skipping levels that were missed while
+ * the clock jumped ahead.
  * Approvals live in an atomically replaced JSON checkpoint scoped to the
  * manifest path and bounded to the newest records.
  *
@@ -47,6 +52,9 @@ export const MAX_EXTENSION_RELEASE_GATE_RULES = 16;
 
 /** Largest number of weekly freeze windows one approval policy may declare. */
 export const MAX_EXTENSION_RELEASE_GATE_FREEZE_WINDOWS = 16;
+
+/** Largest number of ordered escalation steps one approval policy may declare. */
+export const MAX_EXTENSION_RELEASE_GATE_ESCALATIONS = 8;
 
 /** UTC minutes in one day; freeze window bounds are minute offsets into a UTC day. */
 const MINUTES_PER_DAY = 1_440;
@@ -99,15 +107,23 @@ const POLICY_KEYS = new Set([
   'rules',
   'ttlMs',
   'remindBeforeMs',
+  'escalations',
   'freezeWindows',
 ]);
 const RULE_KEYS = new Set(['actions', 'slots', 'minMajorDelta', 'toMajorAtLeast', 'quorum', 'ttlMs']);
 const FREEZE_WINDOW_KEYS = new Set(['days', 'startMinute', 'endMinute']);
+const ESCALATION_STEP_KEYS = new Set(['beforeMs']);
 const DECISION_BODY_KEYS = new Set(['decidedBy', 'reason']);
 
 /** Strict semantic version; only `major.minor.patch[-prerelease][+build]` parses a major. */
 const RELEASE_GATE_SEMVER_PATTERN =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+/** One ordered escalation step of the release approval policy. */
+export interface ExtensionReleaseGateEscalationStep {
+  /** Lead time in ms before `expiresAt` at which the step becomes due. */
+  readonly beforeMs: number;
+}
 
 /**
  * Weekly UTC change-freeze window. A change is frozen from `startMinute` up to
@@ -169,6 +185,12 @@ export interface ExtensionReleaseGatePolicy {
    * Omitted disables reminders; records without a deadline are never reminded.
    */
   readonly remindBeforeMs?: number;
+  /**
+   * Ordered escalation steps that notify higher levels as the deadline nears;
+   * each step declares its lead time before `expiresAt`, and the parser orders
+   * them from the earliest threshold (level 1) to the latest.
+   */
+  readonly escalations?: readonly ExtensionReleaseGateEscalationStep[];
   /** Weekly UTC windows that hold back manifest-driven application; omitted never freezes. */
   readonly freezeWindows?: readonly ExtensionReleaseGateFreezeWindow[];
   /** Conditional quorum rules; each matching rule can widen the gate or raise the quorum. */
@@ -184,6 +206,8 @@ export interface ResolvedExtensionReleaseGatePolicy {
   readonly ttlMs?: number;
   /** Reminder lead time in ms before `expiresAt`, when declared. */
   readonly remindBeforeMs?: number;
+  /** Ordered escalation steps from earliest threshold (level 1) to latest. */
+  readonly escalations: readonly ExtensionReleaseGateEscalationStep[];
   /** Weekly UTC windows that hold back manifest-driven application. */
   readonly freezeWindows: readonly ExtensionReleaseGateFreezeWindow[];
   readonly rules: readonly ResolvedExtensionReleaseGateRule[];
@@ -223,6 +247,10 @@ export interface ExtensionReleaseGateRecord {
   readonly expiresAt?: number;
   /** Epoch ms when the pre-expiry reminder for a pending record was delivered. */
   readonly remindedAt?: number;
+  /** Highest escalation level delivered for a pending record. */
+  readonly escalatedLevel?: number;
+  /** Epoch ms when the highest escalation level was delivered. */
+  readonly escalatedAt?: number;
   /** Sign-offs recorded so far, oldest first. */
   readonly signoffs: readonly ExtensionReleaseGateSignoff[];
   readonly decidedAt?: number;
@@ -287,6 +315,8 @@ export interface ExtensionReleaseGateSummary {
   readonly freezeWindows: readonly ExtensionReleaseGateFreezeWindow[];
   /** Reminder lead time in ms before `expiresAt`, or `null` when reminders are off. */
   readonly remindBeforeMs: number | null;
+  /** Ordered escalation steps from earliest threshold (level 1) to latest. */
+  readonly escalations: readonly ExtensionReleaseGateEscalationStep[];
   /** Conditional rules that can widen the gate or raise its quorum. */
   readonly rules: readonly ResolvedExtensionReleaseGateRule[];
   readonly approvals: readonly ExtensionReleaseGateRecord[];
@@ -458,6 +488,42 @@ function parseGateFreezeWindows(
   );
 }
 
+function parseGateEscalations(
+  raw: unknown,
+  path: string,
+): readonly ExtensionReleaseGateEscalationStep[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new ConfigError(path, 'must be a non-empty array of escalation steps');
+  }
+  if (raw.length > MAX_EXTENSION_RELEASE_GATE_ESCALATIONS) {
+    throw new ConfigError(
+      path,
+      `must contain at most ${MAX_EXTENSION_RELEASE_GATE_ESCALATIONS} escalation steps`,
+    );
+  }
+  const steps: ExtensionReleaseGateEscalationStep[] = [];
+  const seen = new Set<number>();
+  for (const [index, entry] of raw.entries()) {
+    const itemPath = `${path}[${index}]`;
+    if (!isPlainObject(entry)) {
+      throw new ConfigError(itemPath, 'must be an object with a "beforeMs" field');
+    }
+    for (const key of Object.keys(entry)) {
+      if (!ESCALATION_STEP_KEYS.has(key)) {
+        throw new ConfigError(`${itemPath}.${key}`, 'is not a supported escalation step field');
+      }
+    }
+    const beforeMs = parseGateTtl(entry['beforeMs'], `${itemPath}.beforeMs`);
+    if (seen.has(beforeMs)) {
+      throw new ConfigError(`${itemPath}.beforeMs`, `must not repeat ${beforeMs}`);
+    }
+    seen.add(beforeMs);
+    steps.push(Object.freeze({ beforeMs }));
+  }
+  steps.sort((left, right) => right.beforeMs - left.beforeMs);
+  return Object.freeze(steps);
+}
+
 /**
  * Epoch ms at which the weekly freeze window covering `now` ends, or `null`
  * when no window covers that instant. Windows are evaluated in UTC against the
@@ -576,7 +642,7 @@ export function parseExtensionReleaseGatePolicy(
   if (!isPlainObject(value)) {
     throw new ConfigError(
       field,
-      'must be an object with optional "actions", "slots", "quorum", "ttlMs", "remindBeforeMs", "freezeWindows" and "rules" fields',
+      'must be an object with optional "actions", "slots", "quorum", "ttlMs", "remindBeforeMs", "escalations", "freezeWindows" and "rules" fields',
     );
   }
   for (const key of Object.keys(value)) {
@@ -600,6 +666,10 @@ export function parseExtensionReleaseGatePolicy(
     value['remindBeforeMs'] === undefined
       ? undefined
       : parseGateTtl(value['remindBeforeMs'], `${field}.remindBeforeMs`);
+  const escalations =
+    value['escalations'] === undefined
+      ? Object.freeze([])
+      : parseGateEscalations(value['escalations'], `${field}.escalations`);
   const freezeWindows =
     value['freezeWindows'] === undefined
       ? Object.freeze([])
@@ -626,6 +696,7 @@ export function parseExtensionReleaseGatePolicy(
     quorum,
     ...(ttlMs === undefined ? {} : { ttlMs }),
     ...(remindBeforeMs === undefined ? {} : { remindBeforeMs }),
+    escalations,
     freezeWindows,
     rules,
   });
@@ -692,6 +763,10 @@ function cloneGateRecord(record: ExtensionReleaseGateRecord): ExtensionReleaseGa
     signoffs: record.signoffs.map(cloneSignoff),
     ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt }),
     ...(record.remindedAt === undefined ? {} : { remindedAt: record.remindedAt }),
+    ...(record.escalatedLevel === undefined
+      ? {}
+      : { escalatedLevel: record.escalatedLevel }),
+    ...(record.escalatedAt === undefined ? {} : { escalatedAt: record.escalatedAt }),
     ...(record.decidedAt === undefined ? {} : { decidedAt: record.decidedAt }),
     ...(record.decidedBy === undefined ? {} : { decidedBy: record.decidedBy }),
     ...(record.reason === undefined ? {} : { reason: record.reason }),
@@ -747,6 +822,8 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
   const quorum = value['quorum'];
   const expiresAt = value['expiresAt'];
   const remindedAt = value['remindedAt'];
+  const escalatedLevel = value['escalatedLevel'];
+  const escalatedAt = value['escalatedAt'];
   const decidedAt = value['decidedAt'];
   const decidedBy = value['decidedBy'];
   const reason = value['reason'];
@@ -783,6 +860,18 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
         remindedAt < requestedAt ||
         expiresAt === undefined ||
         remindedAt > expiresAt)) ||
+    (escalatedLevel !== undefined &&
+      (typeof escalatedLevel !== 'number' ||
+        !Number.isSafeInteger(escalatedLevel) ||
+        escalatedLevel < 1 ||
+        escalatedLevel > MAX_EXTENSION_RELEASE_GATE_ESCALATIONS)) ||
+    (escalatedAt !== undefined &&
+      (!isSafeNonNegativeInteger(escalatedAt) ||
+        escalatedLevel === undefined ||
+        expiresAt === undefined ||
+        escalatedAt < requestedAt ||
+        escalatedAt > expiresAt)) ||
+    (escalatedLevel === undefined) !== (escalatedAt === undefined) ||
     (decidedAt !== undefined && !isSafeNonNegativeInteger(decidedAt)) ||
     (decidedBy !== undefined &&
       (!isNonEmptyString(decidedBy) || decidedBy.length > MAX_DECIDED_BY_LENGTH)) ||
@@ -807,6 +896,8 @@ function parseGateRecord(value: unknown): ExtensionReleaseGateRecord | null {
     signoffs,
     ...(expiresAt === undefined ? {} : { expiresAt }),
     ...(remindedAt === undefined ? {} : { remindedAt }),
+    ...(escalatedLevel === undefined ? {} : { escalatedLevel }),
+    ...(escalatedAt === undefined ? {} : { escalatedAt }),
     ...(decidedAt === undefined ? {} : { decidedAt }),
     ...(decidedBy === undefined ? {} : { decidedBy }),
     ...(reason === undefined ? {} : { reason }),

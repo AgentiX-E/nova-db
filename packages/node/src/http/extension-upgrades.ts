@@ -130,7 +130,7 @@ const PORT_KEYS = new Set([
   'retirePollMs',
 ]);
 const BODY_KEYS = new Set(['version', 'retireTimeoutMs']);
-const RELEASE_OPTION_KEYS = new Set(['manifest', 'pollMs', 'gate', 'reminder']);
+const RELEASE_OPTION_KEYS = new Set(['manifest', 'pollMs', 'gate', 'reminder', 'escalation']);
 const RELEASE_REFRESH_KEYS = new Set(['force']);
 const MAX_TIMEOUT_MS = 600_000;
 const MAX_POLL_MS = 60_000;
@@ -213,6 +213,11 @@ export interface ExtensionUpgradeSurfaceOptions {
    * policy's `remindBeforeMs` lead time. Omitted or `null` disables reminders.
    */
   readonly releaseGateReminder?: ReleaseGateReminderCallback | null;
+  /**
+   * Callback invoked when a pending approval reaches a configured escalation
+   * step. Omitted or `null` disables escalations.
+   */
+  readonly releaseGateEscalation?: ReleaseGateEscalationCallback | null;
   /** Clock used for audit timestamps and lease transitions; defaults to `Date.now`. */
   readonly now?: () => number;
 }
@@ -239,6 +244,32 @@ export type ReleaseGateReminderCallback = (
   reminder: ExtensionReleaseGateReminder,
 ) => void | Promise<void>;
 
+/** Escalation notification delivered for one still-pending release approval. */
+export interface ExtensionReleaseGateEscalation {
+  /** Identifier of the pending approval record the escalation refers to. */
+  readonly approvalId: string;
+  readonly slotId: string;
+  readonly action: ExtensionReleaseGateAction;
+  readonly toVersion: string;
+  readonly requestedAt: number;
+  readonly expiresAt: number;
+  /** Distinct sign-offs the record requires before it approves. */
+  readonly quorum: number;
+  /** Distinct sign-offs recorded when the escalation was delivered. */
+  readonly signoffs: number;
+  /** One-based level of the triggered escalation step. */
+  readonly level: number;
+  /** Epoch ms at which the triggered step became due (`expiresAt - beforeMs`). */
+  readonly escalateAt: number;
+  /** Total number of configured escalation steps. */
+  readonly totalLevels: number;
+}
+
+/** Host callback that delivers one release approval escalation. */
+export type ReleaseGateEscalationCallback = (
+  escalation: ExtensionReleaseGateEscalation,
+) => void | Promise<void>;
+
 /** Declarative release settings accepted by a server for its extension slots. */
 export interface ExtensionReleaseOptions {
   /** Path of the JSON release manifest watched for slot declarations. */
@@ -249,6 +280,8 @@ export interface ExtensionReleaseOptions {
   readonly gate?: ExtensionReleaseGatePolicy;
   /** Optional pre-expiry reminder callback for pending approvals. */
   readonly reminder?: ReleaseGateReminderCallback | null;
+  /** Optional escalation callback for pending approvals nearing their deadline. */
+  readonly escalation?: ReleaseGateEscalationCallback | null;
 }
 
 /** Parsed `POST /control/extensions/releases/refresh` request body. */
@@ -778,6 +811,7 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
       ...(raw['remindBeforeMs'] === undefined
         ? {}
         : { remindBeforeMs: parsedGate.remindBeforeMs }),
+      ...(raw['escalations'] === undefined ? {} : { escalations: parsedGate.escalations }),
       ...(raw['freezeWindows'] === undefined ? {} : { freezeWindows: parsedGate.freezeWindows }),
       ...(raw['rules'] === undefined ? {} : { rules: parsedGate.rules }),
     });
@@ -790,11 +824,20 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
     }
     reminder = rawReminder as ReleaseGateReminderCallback;
   }
+  const rawEscalation = value['escalation'];
+  let escalation: ReleaseGateEscalationCallback | undefined;
+  if (rawEscalation !== undefined && rawEscalation !== null) {
+    if (typeof rawEscalation !== 'function') {
+      throw new ConfigError('extensionReleases.escalation', 'must be a function or null');
+    }
+    escalation = rawEscalation as ReleaseGateEscalationCallback;
+  }
   return Object.freeze({
     manifest,
     ...(parsedPollMs === undefined ? {} : { pollMs: parsedPollMs }),
     ...(gate === undefined ? {} : { gate }),
     ...(reminder === undefined ? {} : { reminder }),
+    ...(escalation === undefined ? {} : { escalation }),
   });
 }
 
@@ -819,6 +862,7 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
   readonly gate: ResolvedExtensionReleaseGatePolicy | null;
   readonly gateFile: string | null;
   readonly reminder: ReleaseGateReminderCallback | null;
+  readonly escalation: ReleaseGateEscalationCallback | null;
 } {
   const manifest = options.releaseManifest;
   if (
@@ -873,6 +917,13 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
   if (reminder !== undefined && reminder !== null && typeof reminder !== 'function') {
     throw new ConfigError('extensionUpgrades.releaseGateReminder', 'must be a function or null');
   }
+  const escalation = options.releaseGateEscalation;
+  if (escalation !== undefined && escalation !== null && typeof escalation !== 'function') {
+    throw new ConfigError(
+      'extensionUpgrades.releaseGateEscalation',
+      'must be a function or null',
+    );
+  }
   return {
     manifest: manifest ?? null,
     pollMs,
@@ -880,6 +931,7 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
     gate,
     gateFile: gateFile ?? null,
     reminder: reminder ?? null,
+    escalation: escalation ?? null,
   };
 }
 
@@ -925,7 +977,11 @@ export class ExtensionUpgradeSurface {
   } | null;
   readonly #releaseGate: ExtensionReleaseGateRuntime | null;
   readonly #releaseGateReminder: ReleaseGateReminderCallback | null;
+  readonly #releaseGateEscalation: ReleaseGateEscalationCallback | null;
   #reminderRun: Promise<number> | null = null;
+  #escalationRun: Promise<number> | null = null;
+  #notifyingReminder = false;
+  #notifyingEscalation = false;
   #releaseExpiryTimer: ReturnType<typeof setInterval> | null = null;
   readonly #now: () => number;
   readonly #leaseTimes = new Map<
@@ -943,6 +999,7 @@ export class ExtensionUpgradeSurface {
     const parsed = parseExtensionUpgradePorts(ports);
     const release = parseSurfaceReleaseOptions(options);
     this.#releaseGateReminder = release.reminder;
+    this.#releaseGateEscalation = release.escalation;
     this.#now = options.now ?? Date.now;
     this.#audit =
       options.auditFile === undefined || options.auditFile === null
@@ -1578,6 +1635,9 @@ export class ExtensionUpgradeSurface {
               quorum: this.#releaseGate.policy.quorum,
               ttlMs: this.#releaseGate.policy.ttlMs ?? null,
               remindBeforeMs: this.#releaseGate.policy.remindBeforeMs ?? null,
+              escalations: this.#releaseGate.policy.escalations.map((step) => ({
+                beforeMs: step.beforeMs,
+              })),
               freezeWindows: this.#releaseGate.policy.freezeWindows.map((window) => ({
                 days: [...window.days],
                 startMinute: window.startMinute,
@@ -1722,6 +1782,7 @@ export class ExtensionUpgradeSurface {
    * number of delivered reminders. Concurrent calls share one in-flight sweep.
    */
   async remindReleaseGate(): Promise<number> {
+    if (this.#notifyingReminder) return 0;
     if (this.#reminderRun !== null) return this.#reminderRun;
     const run = this.#remindReleaseGateNow();
     this.#reminderRun = run;
@@ -1756,8 +1817,17 @@ export class ExtensionUpgradeSurface {
         quorum: record.quorum,
         signoffs: record.signoffs.length,
       };
+      let pending: void | Promise<void>;
+      this.#notifyingReminder = true;
       try {
-        await reminder(payload);
+        pending = reminder(payload);
+      } catch {
+        continue;
+      } finally {
+        this.#notifyingReminder = false;
+      }
+      try {
+        await pending;
       } catch {
         continue;
       }
@@ -1766,6 +1836,90 @@ export class ExtensionUpgradeSurface {
       gate.records = replaceExtensionReleaseGateRecord(gate.records, {
         ...current,
         remindedAt: now,
+      });
+      changed = true;
+      delivered += 1;
+    }
+    if (changed) this.#persistReleaseGate();
+    return delivered;
+  }
+
+  /**
+   * Deliver the highest due escalation level for each pending release
+   * approval. A pending record with a captured deadline reaches level `n`
+   * once the clock is at or past `expiresAt - beforeMs` of that ordered step
+   * without reaching `expiresAt`; only the highest reached level is delivered,
+   * so levels missed while the clock jumped ahead are skipped instead of
+   * replayed. A successful callback records `escalatedLevel` and `escalatedAt`
+   * on the record and persists the checkpoint, while a failing callback leaves
+   * the record untouched so a later sweep retries it. Returns the number of
+   * delivered escalations; concurrent calls share one in-flight sweep.
+   */
+  async escalateReleaseGate(): Promise<number> {
+    if (this.#notifyingEscalation) return 0;
+    if (this.#escalationRun !== null) return this.#escalationRun;
+    const run = this.#escalateReleaseGateNow();
+    this.#escalationRun = run;
+    try {
+      return await run;
+    } finally {
+      this.#escalationRun = null;
+    }
+  }
+
+  /** Deliver all due escalations for the current clock value. */
+  async #escalateReleaseGateNow(): Promise<number> {
+    const gate = this.#releaseGate;
+    const escalation = this.#releaseGateEscalation;
+    const steps = gate?.policy.escalations;
+    if (gate === null || escalation === null || steps === undefined || steps.length === 0) {
+      return 0;
+    }
+    const now = this.#now();
+    let delivered = 0;
+    let changed = false;
+    for (const record of [...gate.records]) {
+      if (record.state !== 'pending' || record.expiresAt === undefined) continue;
+      if (now < record.requestedAt || now >= record.expiresAt) continue;
+      let reached = 0;
+      for (let index = 0; index < steps.length; index += 1) {
+        if (now >= record.expiresAt - steps[index]!.beforeMs) reached = index + 1;
+      }
+      if (reached <= (record.escalatedLevel ?? 0)) continue;
+      const step = steps[reached - 1]!;
+      const payload: ExtensionReleaseGateEscalation = {
+        approvalId: record.id,
+        slotId: record.slotId,
+        action: record.action,
+        toVersion: record.toVersion,
+        requestedAt: record.requestedAt,
+        expiresAt: record.expiresAt,
+        quorum: record.quorum,
+        signoffs: record.signoffs.length,
+        level: reached,
+        escalateAt: record.expiresAt - step.beforeMs,
+        totalLevels: steps.length,
+      };
+      let pending: void | Promise<void>;
+      this.#notifyingEscalation = true;
+      try {
+        pending = escalation(payload);
+      } catch {
+        continue;
+      } finally {
+        this.#notifyingEscalation = false;
+      }
+      try {
+        await pending;
+      } catch {
+        continue;
+      }
+      const current = findExtensionReleaseGateRecord(gate.records, record.id)!;
+      if (current.state !== 'pending') continue;
+      gate.records = replaceExtensionReleaseGateRecord(gate.records, {
+        ...current,
+        escalatedLevel: reached,
+        escalatedAt: now,
       });
       changed = true;
       delivered += 1;
@@ -1808,6 +1962,7 @@ export class ExtensionUpgradeSurface {
     const timer = setInterval(() => {
       this.#sweepExpiredReleaseGate(gate);
       void this.remindReleaseGate();
+      void this.escalateReleaseGate();
     }, pollMs ?? 500);
     timer.unref();
     this.#releaseExpiryTimer = timer;

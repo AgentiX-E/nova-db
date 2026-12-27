@@ -130,6 +130,7 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
     quorum: 2,
     ttlMs: 30000,
     remindBeforeMs: 3000,
+    escalations: [{ beforeMs: 20000 }],
     freezeWindows: [{ days: [0, 6], startMinute: 0, endMinute: 1440 }],
     rules: [
       {
@@ -163,6 +164,8 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
         quorum: 2,
         expiresAt: null,
         remindedAt: null,
+        escalatedLevel: null,
+        escalatedAt: null,
         signoffs: [
           { decidedBy: 'sre', decidedAt: 658, reason: 'checked' },
           { decidedBy: 'ops', decidedAt: 660, reason: 'window' },
@@ -185,6 +188,8 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
         quorum: 2,
         expiresAt: 30665,
         remindedAt: 28000,
+        escalatedLevel: 1,
+        escalatedAt: 29000,
         signoffs: [{ decidedBy: 'sre', decidedAt: 700, reason: null }],
         decidedAt: null,
         decidedBy: null,

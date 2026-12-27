@@ -569,6 +569,10 @@ export interface WorkbenchExtensionReleaseApprovalObservation {
   readonly expiresAt: number | null;
   /** Epoch ms when the pre-expiry reminder was delivered, or `null` when not yet. */
   readonly remindedAt: number | null;
+  /** Highest escalation level delivered, or `null` when no escalation was delivered. */
+  readonly escalatedLevel: number | null;
+  /** Epoch ms when the highest escalation level was delivered, or `null` when none. */
+  readonly escalatedAt: number | null;
   /** Sign-offs recorded so far, oldest first. */
   readonly signoffs: readonly WorkbenchExtensionReleaseSignoffObservation[];
   readonly decidedAt: number | null;
@@ -592,6 +596,12 @@ export interface WorkbenchExtensionReleaseGateRuleObservation {
   readonly ttlMs: number | null;
 }
 
+/** One ordered escalation step of the release approval policy. */
+export interface WorkbenchExtensionReleaseGateEscalationObservation {
+  /** Lead time in ms before expiry at which the step becomes due. */
+  readonly beforeMs: number;
+}
+
 /** Weekly UTC change-freeze window of the release approval policy. */
 export interface WorkbenchExtensionReleaseGateFreezeWindowObservation {
   /** UTC week days `0` (Sunday) through `6` (Saturday) the window covers. */
@@ -612,6 +622,8 @@ export interface WorkbenchExtensionReleaseGateObservation {
   readonly ttlMs: number | null;
   /** Reminder lead time in ms before expiry, or `null` when reminders are off. */
   readonly remindBeforeMs: number | null;
+  /** Ordered escalation steps from earliest threshold (level 1) to latest. */
+  readonly escalations: readonly WorkbenchExtensionReleaseGateEscalationObservation[];
   /** Weekly UTC windows that hold back manifest-driven application. */
   readonly freezeWindows: readonly WorkbenchExtensionReleaseGateFreezeWindowObservation[];
   /** Conditional rules that can widen the gate or raise its quorum. */
