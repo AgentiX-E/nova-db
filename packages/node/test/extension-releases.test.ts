@@ -281,6 +281,10 @@ interface ReleaseGateRecord {
     readonly expired: boolean;
     readonly held: boolean;
   } | null;
+  readonly notify: {
+    readonly transport: string;
+    readonly target: string;
+  } | null;
   readonly managedFreezeWindows: readonly ExtensionReleaseFreezeWindowRecord[];
   readonly rules: readonly ReleaseGateRuleRecord[];
   readonly approvals: readonly ReleaseGateApprovalRecord[];
@@ -747,6 +751,7 @@ test('surface release options are validated before any lease or watcher exists',
     deadLetterRedrive: null,
     webhooks: [],
     lease: null,
+    notify: null,
     freezeWindows: [],
     managedFreezeWindows: [],
     rules: [],
@@ -771,6 +776,7 @@ test('surface release options are validated before any lease or watcher exists',
     deadLetterRedrive: null,
     webhooks: [],
     lease: null,
+    notify: null,
     freezeWindows: [],
     managedFreezeWindows: [],
     rules: [],
@@ -1820,6 +1826,7 @@ test('release gate holds gated manifest changes until an approval applies them',
       deadLetterRedrive: null,
       webhooks: [],
       lease: null,
+      notify: null,
       freezeWindows: [],
       managedFreezeWindows: [],
       rules: [],
@@ -9070,5 +9077,32 @@ test('release gate lease parsed from server options is exposed over HTTP', async
     assert.equal((await call(ts.base, 'POST', '/control/extensions/releases/stop')).status, 200);
   } finally {
     await ts.close();
+  }
+});
+
+test('release gate notify parsed from server options is exposed over HTTP', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-gate-notify-http-'));
+  const manifest = join(dir, 'releases.json');
+  const ts = await start({
+    ports: harness.ports,
+    dir,
+    releases: {
+      manifest,
+      gate: { actions: ['updated'], ttlMs: 60_000 },
+      notify: { kind: 'http', url: 'http://127.0.0.1:9/hook?token=hidden', token: 'secret-token' },
+    },
+  });
+  try {
+    const initial = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.deepEqual(initial.gate?.notify, {
+      transport: 'http',
+      target: 'http://127.0.0.1:9/hook',
+    });
+    assert.deepEqual(initial.gate?.webhooks.map((recipient) => recipient.id), ['notify']);
+  } finally {
+    await ts.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

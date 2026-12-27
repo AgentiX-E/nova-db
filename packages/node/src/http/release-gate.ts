@@ -855,6 +855,14 @@ export interface ExtensionReleaseGateRuleSummary {
   readonly freezeWindows?: readonly ExtensionReleaseGateFreezeWindow[];
 }
 
+/** Configured built-in notification transport of release gate events, or `null` when off. */
+export interface ExtensionReleaseGateNotifySummary {
+  /** Transport id: `smtp`, `http` or a custom transport id. */
+  readonly transport: string;
+  /** Redacted destination without credentials, query strings or secrets. */
+  readonly target: string;
+}
+
 /** Approval policy view paired with the durable approval records. */
 /** Cross-host lease state of the release gate ledger, or `null` when off. */
 export interface ExtensionReleaseGateLeaseSummary {
@@ -905,6 +913,8 @@ export interface ExtensionReleaseGateSummary {
   readonly webhooks: readonly ExtensionReleaseGateWebhookRecipientSummary[];
   /** Cross-host sweep-leader lease state, or `null` when no lease is configured. */
   readonly lease: ExtensionReleaseGateLeaseSummary | null;
+  /** Built-in notification transport state, or `null` when none is configured. */
+  readonly notify: ExtensionReleaseGateNotifySummary | null;
   /** Operator-managed freeze windows stored in the shared control-plane ledger. */
   readonly managedFreezeWindows: readonly ExtensionReleaseFreezeWindowRecord[];
   /** Conditional rules that can widen the gate or raise its quorum. */

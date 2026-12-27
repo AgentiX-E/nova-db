@@ -904,6 +904,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                 ...(extensionReleases.lease === undefined
                   ? {}
                   : { releaseGateLease: extensionReleases.lease }),
+                ...(extensionReleases.notify === undefined
+                  ? {}
+                  : { releaseGateNotify: extensionReleases.notify }),
               }),
         });
   const engine = Engine.open({

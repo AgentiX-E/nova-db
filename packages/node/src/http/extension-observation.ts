@@ -28,6 +28,7 @@ import type {
   WorkbenchExtensionReleaseDiffObservation,
   WorkbenchExtensionReleaseGateFreezeWindowObservation,
   WorkbenchExtensionReleaseGateLeaseObservation,
+  WorkbenchExtensionReleaseGateNotifyObservation,
   WorkbenchExtensionReleaseGateObservation,
   WorkbenchExtensionReleaseGateRuleObservation,
   WorkbenchExtensionReleaseGateSigningKeyObservation,
@@ -596,6 +597,13 @@ function projectReleaseGate(
             expired: gate.lease.expired,
             held: gate.lease.held,
           } satisfies WorkbenchExtensionReleaseGateLeaseObservation),
+    notify:
+      gate.notify === null
+        ? null
+        : ({
+            transport: gate.notify.transport,
+            target: gate.notify.target,
+          } satisfies WorkbenchExtensionReleaseGateNotifyObservation),
     freezeWindows: gate.freezeWindows.map(projectReleaseGateFreezeWindow),
     managedFreezeWindows: gate.managedFreezeWindows.map((record) => ({
       id: record.id,

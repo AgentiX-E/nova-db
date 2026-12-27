@@ -257,6 +257,7 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
     deadLetterRedrive: null,
     webhooks: [],
     lease: null,
+    notify: null,
     managedFreezeWindows: [],
     freezeWindows: [
       { days: [0, 6], startMinute: 0, endMinute: 1440, slots: ['ai'] },
@@ -372,6 +373,7 @@ function fakeReleaseGateObservation(): NonNullable<
     deadLetterRedrive: null,
     webhooks: [],
     lease: null,
+    notify: null,
     freezeWindows: [
       {
         days: [0, 6],
@@ -1461,6 +1463,7 @@ test('observeExtensionLifecycle projects callback dead letters, redrive backoff 
       expired: false,
       held: false,
     },
+    notify: { transport: 'smtp', target: 'smtp://mail.example.test:587' },
     approvals: base.approvals.map((approval, index) =>
       index === 1
         ? {
@@ -1509,6 +1512,11 @@ test('observeExtensionLifecycle projects callback dead letters, redrive backoff 
     expired: false,
     held: false,
   });
+  assert.deepEqual(observation.releases?.gate?.notify, {
+    transport: 'smtp',
+    target: 'smtp://mail.example.test:587',
+  });
+  assert.notEqual(observation.releases?.gate?.notify, gate.notify);
   assert.notEqual(observation.releases?.gate?.lease, gate.lease);
   assert.notEqual(
     observation.releases?.gate?.deadLetterRedrive,

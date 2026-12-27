@@ -121,6 +121,7 @@ import {
   type ExtensionReleaseGateDeadLetterReplayResult,
   type ExtensionReleaseGateDocument,
   type ExtensionReleaseGateLeaseSummary,
+  type ExtensionReleaseGateNotifySummary,
   type ExtensionReleaseGatePolicy,
   type ExtensionReleaseGateRecord,
   type ExtensionReleaseGateRetryPolicy,
@@ -163,6 +164,13 @@ import {
   MAX_EXTENSION_RELEASE_SIGNING_REVOCATIONS,
   parseExtensionReleaseSigningKeyRevocationBody,
 } from './release-signing-keys.ts';
+import {
+  createExtensionNotificationCallbacks,
+  parseExtensionNotificationTransport,
+  type ExtensionNotificationCallbacks,
+  type ExtensionNotificationOption,
+  type ResolvedExtensionNotificationTransport,
+} from './extension-notify.ts';
 import {
   DEFAULT_EXTENSION_LEDGER_LEASE_MS,
   EXTENSION_LEDGER_LEASE_SUFFIX,
@@ -207,6 +215,7 @@ const RELEASE_OPTION_KEYS = new Set([
   'deadLetterRedrive',
   'signatureTolerance',
   'lease',
+  'notify',
 ]);
 const MAX_CALLBACK_TOKEN_LENGTH = 256;
 const RELEASE_REFRESH_KEYS = new Set(['force']);
@@ -307,6 +316,12 @@ export interface ExtensionUpgradeSurfaceOptions {
    * `releaseGate` and `releaseGateFile`.
    */
   readonly releaseGateLease?: ExtensionReleaseGateLeaseOptions | null;
+  /**
+   * Optional built-in notification transport (SMTP, HTTP chat webhook or a
+   * host-injected transport) that delivers release gate reminders, escalations
+   * and webhooks in addition to host callbacks. Requires `releaseGate`.
+   */
+  readonly releaseGateNotify?: ExtensionNotificationOption | null;
   /**
    * Callback invoked once per pending approval when its deadline enters the
    * policy's `remindBeforeMs` lead time. Omitted or `null` disables reminders.
@@ -500,6 +515,8 @@ export interface ExtensionReleaseOptions {
    * sweeps; requires a durable gate checkpoint.
    */
   readonly lease?: ExtensionReleaseGateLeaseOptions | null;
+  /** Optional built-in notification transport for reminders, escalations and webhooks. */
+  readonly notify?: ExtensionNotificationOption | null;
 }
 
 /** Parsed `POST /control/extensions/releases/refresh` request body. */
@@ -902,6 +919,7 @@ export {
   type ExtensionReleaseGateDecisionBody,
   type ExtensionReleaseGateDocument,
   type ExtensionReleaseGateLeaseSummary,
+  type ExtensionReleaseGateNotifySummary,
   type ExtensionReleaseGatePolicy,
   type ExtensionReleaseGateRecord,
   type ExtensionReleaseGateRule,
@@ -1409,6 +1427,12 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
     rawLease === undefined || rawLease === null
       ? undefined
       : parseReleaseGateLeaseOption(rawLease, 'extensionReleases.lease', ['holderId', 'leaseMs']);
+  const rawNotify = value['notify'];
+  let notify: ExtensionNotificationOption | undefined;
+  if (rawNotify !== undefined && rawNotify !== null) {
+    parseExtensionNotificationTransport(rawNotify, 'extensionReleases.notify');
+    notify = rawNotify as ExtensionNotificationOption;
+  }
   return Object.freeze({
     manifest,
     ...(parsedPollMs === undefined ? {} : { pollMs: parsedPollMs }),
@@ -1422,6 +1446,7 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
     ...(deadLetterRedrive === undefined ? {} : { deadLetterRedrive }),
     ...(signatureTolerance === undefined ? {} : { signatureTolerance }),
     ...(lease === undefined ? {} : { lease }),
+    ...(notify === undefined ? {} : { notify }),
   });
 }
 
@@ -1455,6 +1480,7 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
   readonly retry: ResolvedExtensionReleaseGateRetryPolicy;
   readonly deadLetterRedrive: ResolvedExtensionReleaseGateDeadLetterRedrivePolicy | null;
   readonly lease: ResolvedExtensionReleaseGateLease | null;
+  readonly notify: ResolvedExtensionNotificationTransport | null;
   readonly tokens: readonly string[];
 } {
   const manifest = options.releaseManifest;
@@ -1532,18 +1558,26 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
     options.releaseGateSignatureTolerance,
     'extensionUpgrades.releaseGateSignatureTolerance',
   );
-  const reminder = options.releaseGateReminder;
-  if (reminder !== undefined && reminder !== null && typeof reminder !== 'function') {
+  const explicitReminder = options.releaseGateReminder;
+  if (
+    explicitReminder !== undefined &&
+    explicitReminder !== null &&
+    typeof explicitReminder !== 'function'
+  ) {
     throw new ConfigError('extensionUpgrades.releaseGateReminder', 'must be a function or null');
   }
-  const escalation = options.releaseGateEscalation;
-  if (escalation !== undefined && escalation !== null && typeof escalation !== 'function') {
+  const explicitEscalation = options.releaseGateEscalation;
+  if (
+    explicitEscalation !== undefined &&
+    explicitEscalation !== null &&
+    typeof explicitEscalation !== 'function'
+  ) {
     throw new ConfigError(
       'extensionUpgrades.releaseGateEscalation',
       'must be a function or null',
     );
   }
-  const webhooks =
+  let webhooks =
     parseExtensionReleaseGateWebhookRecipients(
       options.releaseGateWebhook,
       'extensionUpgrades.releaseGateWebhook',
@@ -1584,6 +1618,27 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
       leaseMs: parsedLease.leaseMs ?? DEFAULT_EXTENSION_LEDGER_LEASE_MS,
     };
   }
+  let notify: ResolvedExtensionNotificationTransport | null = null;
+  if (options.releaseGateNotify !== undefined && options.releaseGateNotify !== null) {
+    if (gate === null) {
+      throw new ConfigError('extensionUpgrades.releaseGateNotify', 'requires releaseGate');
+    }
+    notify = parseExtensionNotificationTransport(
+      options.releaseGateNotify,
+      'extensionUpgrades.releaseGateNotify',
+    );
+  }
+  const notifyCallbacks: ExtensionNotificationCallbacks | null =
+    notify === null ? null : createExtensionNotificationCallbacks(notify);
+  if (notifyCallbacks !== null) {
+    let recipientId = 'notify';
+    let suffix = 1;
+    while (webhooks.some((recipient) => recipient.id === recipientId)) {
+      suffix += 1;
+      recipientId = `notify-${suffix}`;
+    }
+    webhooks = [...webhooks, { id: recipientId, callback: notifyCallbacks.webhook }];
+  }
   return {
     manifest: manifest ?? null,
     pollMs,
@@ -1593,14 +1648,39 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
     freezeWindowsFile: freezeWindowsFile ?? null,
     signingRevocationsFile: signingRevocationsFile ?? null,
     signatureTolerance,
-    reminder: reminder ?? null,
-    escalation: escalation ?? null,
+    reminder: combineReleaseGateCallbacks(
+      explicitReminder ?? null,
+      notifyCallbacks === null ? null : notifyCallbacks.reminder,
+    ),
+    escalation: combineReleaseGateCallbacks(
+      explicitEscalation ?? null,
+      notifyCallbacks === null ? null : notifyCallbacks.escalation,
+    ),
     webhooks,
     signing,
     retry,
     deadLetterRedrive,
     lease,
+    notify,
     tokens,
+  };
+}
+
+/**
+ * Compose an optional host callback with the built-in notification transport
+ * callback. A single callback keeps its exact function identity so synchronous
+ * throws stay synchronous; when both are configured the host callback runs
+ * first and the built-in transport second.
+ */
+function combineReleaseGateCallbacks<Args extends readonly unknown[]>(
+  first: ((...args: Args) => void | Promise<void>) | null,
+  second: ((...args: Args) => void | Promise<void>) | null,
+): ((...args: Args) => void | Promise<void>) | null {
+  if (first === null) return second;
+  if (second === null) return first;
+  return async (...args: Args): Promise<void> => {
+    await first(...args);
+    await second(...args);
   };
 }
 
@@ -1709,6 +1789,7 @@ export class ExtensionUpgradeSurface {
   readonly #releaseGateWebhookSigning: ResolvedExtensionReleaseGateWebhookSigning | null;
   readonly #releaseGateDeadLetterRedrive: ResolvedExtensionReleaseGateDeadLetterRedrivePolicy | null;
   readonly #releaseGateSignatureTolerance: number;
+  readonly #releaseGateNotify: ResolvedExtensionNotificationTransport | null;
   #releaseGateLeaseGrant: ExtensionLedgerLeaseGrant | null = null;
   readonly #releaseGateCallbackTokens: readonly string[];
   #reminderRun: Promise<number> | null = null;
@@ -1737,6 +1818,7 @@ export class ExtensionUpgradeSurface {
     this.#releaseGateReminder = release.reminder;
     this.#releaseGateEscalation = release.escalation;
     this.#releaseGateWebhooks = release.webhooks;
+    this.#releaseGateNotify = release.notify;
     this.#releaseGateWebhookSigning = release.signing;
     this.#releaseGateDeadLetterRedrive = release.deadLetterRedrive;
     this.#releaseGateSignatureTolerance = release.signatureTolerance;
@@ -2598,6 +2680,13 @@ export class ExtensionUpgradeSurface {
                 ...(recipient.template === undefined ? {} : { template: recipient.template }),
               })),
               lease: this.#releaseGateLeaseSummary(this.#releaseGate),
+              notify:
+                this.#releaseGateNotify === null
+                  ? null
+                  : {
+                      transport: this.#releaseGateNotify.id,
+                      target: this.#releaseGateNotify.target,
+                    },
               freezeWindows: this.#releaseGate.policy.freezeWindows.map(
                 cloneExtensionReleaseGateFreezeWindow,
               ),

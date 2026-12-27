@@ -6654,6 +6654,59 @@ document faces over committed ontology records, with an `ontology` startup block
   routing and broadcast templates, cross-host consensus, the D-O3 experiment coverage gates, Workbench/AI
   endpoint ablations and the npm release remain open.
 
+## D-N6dk corrections (built-in notification transports)
+
+- **Notification module.** `packages/node/src/http/extension-notify.ts` (re-exported from `index.ts`) adds
+  outbound delivery for release-gate notifications: `DEFAULT_EXTENSION_NOTIFY_TIMEOUT_MS` (10000),
+  `MAX_EXTENSION_NOTIFY_TIMEOUT_MS` (60000), `MAX_EXTENSION_NOTIFY_RECIPIENTS` (32),
+  `EXTENSION_NOTIFY_SMTP_SECURITY` (`none`, `starttls`, `tls`), `EXTENSION_NOTIFY_HOST_PATTERN`,
+  `EXTENSION_NOTIFY_ADDRESS_PATTERN` and `EXTENSION_NOTIFY_ID_PATTERN`. `parseExtensionNotificationTransport`
+  validates one closed option: an SMTP object (`host`, `from`, `to` as one address or 1..32 addresses, optional
+  `port` defaulting to 25/587/465 by security, `security` defaulting to `starttls`, paired
+  `username`/`password` for AUTH PLAIN or LOGIN, optional `ca` PEM bundle, `subjectPrefix`, `heloDomain`
+  defaulting to `localhost` and `timeoutMs` defaulting to 10000 within [1, 60000]), an HTTP object (`url`
+  without embedded credentials, optional bearer `token`, optional non-reserved single-line `headers` and
+  `timeoutMs`) that POSTs the JSON `ExtensionNotificationMessage`, a custom `{ id?, send }` object or bare
+  send function whose id defaults to `custom`, or `null`/`undefined`. The resolved transport exposes
+  `{ id, target, send }` with a redacted target (`smtp://host:port`, `protocol//host/pathname` without query
+  or credentials, `custom:<id>`).
+- **Renderer and release-gate wiring.** `renderExtensionNotification(facts)` deterministically renders a
+  subject and line-oriented `NovaDB release notification (<kind>)` body;
+  `createExtensionReleaseReminderNotification`, `createExtensionReleaseEscalationNotification` and
+  `createExtensionReleaseWebhookNotification` adapt the three events, and `createExtensionNotificationCallbacks`
+  binds one transport to all three callbacks. `ExtensionUpgradeSurface` accepts `releaseGateNotify` (requiring
+  `releaseGate`) and the server accepts `extensionReleases.notify` inside the closed release option set. Host
+  reminder and escalation callbacks are composed first and the built-in transport second; the webhook callback
+  joins the recipients as `notify`, renamed `notify-2`, `notify-3`, ... on id collision.
+  `releases().gate.notify` reports `ExtensionReleaseGateNotifySummary { transport, target }` or `null`,
+  observations project it as `WorkbenchExtensionReleaseGateNotifyObservation`, and Workbench renders
+  `notify <transport> <target>` in the approvals summary. SMTP enforces one deadline across every stage,
+  always keeps an error listener on the socket, prefers AUTH PLAIN and falls back to AUTH LOGIN, encodes
+  non-ASCII headers with RFC 2047 and reports the failing stage; HTTP fails on non-2xx status and timeouts.
+
+- **Tests and evidence.** New `extension-notify.test.ts` adds 20 tests with real TCP/TLS SMTP servers,
+  generated certificates and real HTTP capture servers (validation and redaction matrix; renderer; callback
+  binding; plain delivery with AUTH PLAIN, recipients, subject prefix and body decoding; AUTH LOGIN and
+  RFC 2047; STARTTLS with CA verification and failure matrix; implicit TLS; authentication failures; envelope
+  and body rejections; timeouts; premature close; refused connections; stalled handshakes; chunked, pipelined,
+  malformed and short replies plus ECONNRESET; HTTP headers, status, connection failure and timeout;
+  release-gate option validation, delivery of all three events, redacted `gate.notify`, id collision and retry;
+  default timeout and exotic inputs). `extension-releases.test.ts` grows from 100 to 101 tests (server-level
+  `notify` exposed over HTTP), observation fixtures include the summary, and Workbench fixtures are updated.
+  Full `npm run verify` exits 0 with 1629 tests (1628 pass, one `psql` skip, 0 fail), 170/170 files at or above
+  95% on every dimension (137 at 100%; `extension-notify.ts`, `extension-upgrades.ts`, `release-gate.ts`,
+  `extension-observation.ts`, `observability.ts` and `index.ts` are 100/100/100/100, `server.ts`
+  99.62/99.62/100/98.64); total coverage lines 99.76%, statements 99.76%, functions 99.90%, branches 99.42%;
+  `lint: 399 modules clean`, `layout-gate: 11 documented packages checked, 0 known deviations`; SPARQL
+  conformance readings are unchanged (no SPARQL sources were touched; the suite runs in CI).
+
+- **Honest remaining.** Reminders, escalations and approvals can now be delivered by built-in SMTP, HTTP
+  chat webhook or custom transports; a multi-writer consensus ledger with quorum-backed commits, window
+  archiving and policy aggregation, distributed ledger consensus and a SuperAdmin control plane,
+  rollback/execution recovery and log TTL, observation push buses with durable replay, structured manifest
+  diffs, the D-O3 experiment coverage gates, real-endpoint ablations and protocol E2E matrix CI gates, the
+  upstream 3.3.0 live Raft assembler, RIF entailment, public G8 leaderboards and the npm release remain open.
+
 ## D-N6dj corrections (cross-host ledger lease and release-gate sweep leader)
 
 - **Lease module.** `packages/node/src/http/extension-ledger-lease.ts` (re-exported from `index.ts`) adds one

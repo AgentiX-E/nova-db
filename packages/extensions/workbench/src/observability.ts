@@ -793,6 +793,14 @@ export interface WorkbenchExtensionReleaseGateLeaseObservation {
   readonly held: boolean;
 }
 
+/** Built-in notification transport state of the release gate, or `null` when off. */
+export interface WorkbenchExtensionReleaseGateNotifyObservation {
+  /** Transport id: `smtp`, `http` or a custom transport id. */
+  readonly transport: string;
+  /** Redacted destination without credentials, query strings or secrets. */
+  readonly target: string;
+}
+
 /** Release approval policy and records, or `null` when no gate is configured. */
 export interface WorkbenchExtensionReleaseGateObservation {
   readonly actions: readonly WorkbenchExtensionReleaseApprovalAction[];
@@ -821,6 +829,8 @@ export interface WorkbenchExtensionReleaseGateObservation {
   readonly webhooks: readonly WorkbenchExtensionReleaseGateWebhookRecipientObservation[];
   /** Cross-host sweep-leader lease state, or `null` when no lease is configured. */
   readonly lease: WorkbenchExtensionReleaseGateLeaseObservation | null;
+  /** Built-in notification transport state, or `null` when none is configured. */
+  readonly notify: WorkbenchExtensionReleaseGateNotifyObservation | null;
   /** Weekly UTC or dated windows that hold back manifest-driven application. */
   readonly freezeWindows: readonly WorkbenchExtensionReleaseGateFreezeWindowObservation[];
   /** Operator-managed freeze windows stored in the shared control-plane ledger. */
