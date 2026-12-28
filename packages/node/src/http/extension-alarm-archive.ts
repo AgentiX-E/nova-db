@@ -15,6 +15,12 @@
  * unwritable archive directory never silently loses alarm history. Reads and
  * prunes tolerate missing directories, malformed lines, foreign schema headers
  * and unreadable entries.
+ *
+ * Segments may be written gzip-compressed (`.jsonl.gz`) and readers accept
+ * both encodings in one directory. Writers and pruners hold a cross-process
+ * lock beside the segments, so two nodes maintaining the same archive
+ * directory serialize: the loser re-scans after the winner commits, skips the
+ * sequences already archived and never writes a duplicate segment.
  */
 import {
   mkdirSync,
@@ -28,6 +34,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { isPlainObject } from '../envelope.ts';
 import { ConfigError, NovaError } from '../errors.ts';
 import {
@@ -37,6 +44,14 @@ import {
   parseExtensionApprovalAlarmEvent,
   type ExtensionApprovalAlarmEvent,
 } from './extension-alarm-stream.ts';
+import {
+  DEFAULT_EXTENSION_LEDGER_LOCK_STALE_MS,
+  DEFAULT_EXTENSION_LEDGER_LOCK_TIMEOUT_MS,
+  MAX_EXTENSION_LEDGER_LOCK_STALE_MS,
+  MAX_EXTENSION_LEDGER_LOCK_TIMEOUT_MS,
+  parseExtensionLedgerLockBudget,
+  withExtensionLedgerLock,
+} from './extension-ledger-lock.ts';
 
 /** Schema version written in the header line of every archive segment. */
 export const EXTENSION_ALARM_ARCHIVE_SCHEMA = 1;
@@ -70,7 +85,23 @@ export const EXTENSION_ALARM_ARCHIVE_QUERY_KEYS: ReadonlySet<string> = new Set([
   'limit',
 ]);
 
-const SEGMENT_FILE_PATTERN = /^alarm-archive-\d+-\d+\.jsonl$/;
+/** Segment encodings an alarm archive can write and read. */
+export type ExtensionAlarmArchiveCompression = 'none' | 'gzip';
+
+/** Default archive encoding for a standalone archive; the node enables gzip by default. */
+export const DEFAULT_EXTENSION_ALARM_ARCHIVE_COMPRESSION: ExtensionAlarmArchiveCompression = 'none';
+
+/** Default gzip level written into compressed segments. */
+export const DEFAULT_EXTENSION_ALARM_ARCHIVE_GZIP_LEVEL = 6;
+
+/** Fastest gzip level an archive may configure. */
+export const MIN_EXTENSION_ALARM_ARCHIVE_GZIP_LEVEL = 1;
+
+/** Smallest gzip level an archive may configure. */
+export const MAX_EXTENSION_ALARM_ARCHIVE_GZIP_LEVEL = 9;
+
+const SEGMENT_FILE_PATTERN = /^alarm-archive-\d+-\d+\.jsonl(?:\.gz)?$/;
+const ARCHIVE_LOCK_BASENAME = '.archive';
 
 /** Options for one alarm archive directory. */
 export interface ExtensionApprovalAlarmArchiveOptions {
@@ -80,6 +111,14 @@ export interface ExtensionApprovalAlarmArchiveOptions {
   readonly retentionMs?: number;
   /** Clock used for retention decisions; defaults to `Date.now`. */
   readonly now?: () => number;
+  /** Segment encoding: `'none'` (default) writes `.jsonl`, `'gzip'` writes `.jsonl.gz`. */
+  readonly compression?: ExtensionAlarmArchiveCompression;
+  /** Gzip level used when `compression` is `'gzip'`, 1..9; defaults to 6. */
+  readonly compressionLevel?: number;
+  /** Longest wait, in milliseconds, for the cross-process archive write lock; defaults to 2000. */
+  readonly lockTimeoutMs?: number;
+  /** Age, in milliseconds, after which a leftover archive lock is reclaimed; defaults to 10000. */
+  readonly lockStaleMs?: number;
 }
 
 /** One immutable archive segment and its measured bounds. */
@@ -96,8 +135,10 @@ export interface ExtensionApprovalAlarmArchiveSegment {
   readonly oldestAt: number;
   /** Latest event timestamp in the segment. */
   readonly newestAt: number;
-  /** Segment file size in bytes. */
+  /** Segment file size on disk in bytes (compressed size for gzip segments). */
   readonly bytes: number;
+  /** Whether the segment file is gzip-compressed. */
+  readonly compressed: boolean;
 }
 
 /** Outcome of appending events to an archive directory. */
@@ -150,7 +191,7 @@ export interface ExtensionApprovalAlarmMaintenanceReport {
   readonly pruned: number;
   /** Number of expired archive segments removed from disk. */
   readonly removedSegments: number;
-  /** Error message when archiving failed and the journal was left untouched. */
+  /** Error message when archiving or pruning failed; the journal stays untouched when archiving failed. */
   readonly error?: string;
 }
 
@@ -287,12 +328,16 @@ function parseArchiveSegment(
  * Immutable segmented archive of approval alarm events with age-bounded
  * segment pruning. Every append validates its events, skips sequences already
  * stored in any segment and writes the remaining events through a temporary
- * file and rename.
+ * file and rename while holding the cross-process archive lock.
  */
 export class ExtensionApprovalAlarmArchive {
   readonly #directory: string;
   readonly #retentionMs: number | null;
   readonly #now: () => number;
+  readonly #compression: ExtensionAlarmArchiveCompression;
+  readonly #compressionLevel: number;
+  readonly #lockTimeoutMs: number;
+  readonly #lockStaleMs: number;
   #writeSequence = 0;
 
   constructor(options: ExtensionApprovalAlarmArchiveOptions) {
@@ -323,6 +368,33 @@ export class ExtensionApprovalAlarmArchive {
       throw new ConfigError('extensionApprovalAlarmArchive.now', 'must be a function');
     }
     this.#now = (nowValue as (() => number) | undefined) ?? Date.now;
+    const compression = options.compression;
+    if (compression !== undefined && compression !== 'none' && compression !== 'gzip') {
+      throw new ConfigError(
+        'extensionApprovalAlarmArchive.compression',
+        "must be 'none' or 'gzip'",
+      );
+    }
+    this.#compression = compression ?? DEFAULT_EXTENSION_ALARM_ARCHIVE_COMPRESSION;
+    this.#compressionLevel = boundedInteger(
+      options.compressionLevel,
+      'extensionApprovalAlarmArchive.compressionLevel',
+      DEFAULT_EXTENSION_ALARM_ARCHIVE_GZIP_LEVEL,
+      MIN_EXTENSION_ALARM_ARCHIVE_GZIP_LEVEL,
+      MAX_EXTENSION_ALARM_ARCHIVE_GZIP_LEVEL,
+    );
+    this.#lockTimeoutMs = parseExtensionLedgerLockBudget(
+      options.lockTimeoutMs,
+      'extensionApprovalAlarmArchive.lockTimeoutMs',
+      DEFAULT_EXTENSION_LEDGER_LOCK_TIMEOUT_MS,
+      MAX_EXTENSION_LEDGER_LOCK_TIMEOUT_MS,
+    );
+    this.#lockStaleMs = parseExtensionLedgerLockBudget(
+      options.lockStaleMs,
+      'extensionApprovalAlarmArchive.lockStaleMs',
+      DEFAULT_EXTENSION_LEDGER_LOCK_STALE_MS,
+      MAX_EXTENSION_LEDGER_LOCK_STALE_MS,
+    );
   }
 
   /** Directory holding the archive segments. */
@@ -333,6 +405,26 @@ export class ExtensionApprovalAlarmArchive {
   /** Configured archive retention in milliseconds, or `null` when age is unbounded. */
   get retentionMs(): number | null {
     return this.#retentionMs;
+  }
+
+  /** Segment encoding new segments are written with. */
+  get compression(): ExtensionAlarmArchiveCompression {
+    return this.#compression;
+  }
+
+  /** Gzip level used when `compression` is `'gzip'`. */
+  get compressionLevel(): number {
+    return this.#compressionLevel;
+  }
+
+  /** Longest wait for the cross-process archive lock, in milliseconds. */
+  get lockTimeoutMs(): number {
+    return this.#lockTimeoutMs;
+  }
+
+  /** Age after which a leftover archive lock is reclaimed, in milliseconds. */
+  get lockStaleMs(): number {
+    return this.#lockStaleMs;
   }
 
   /**
@@ -368,8 +460,9 @@ export class ExtensionApprovalAlarmArchive {
   /**
    * Append events not already stored in the archive as a new immutable
    * segment. Answers the new file name and written count, or `null` and zero
-   * when every input was already archived. Invalid inputs refuse with
-   * `E_VALIDATION_FAILED`; I/O failures refuse with
+   * when every input was already archived; concurrent writers serialize on the
+   * archive lock and the loser re-scans before deciding. Invalid inputs refuse
+   * with `E_VALIDATION_FAILED`; I/O and lock failures refuse with
    * `E_EXTENSION_ALARM_ARCHIVE_FAILED`.
    */
   append(
@@ -387,96 +480,127 @@ export class ExtensionApprovalAlarmArchive {
       bySeq.set(event.seq, event);
     }
     if (bySeq.size === 0) return Object.freeze({ file: null, archived: 0 });
-    const archivedSeqs = new Set(this.#scan().events.map((event) => event.seq));
-    const fresh = [...bySeq.values()]
-      .filter((event) => !archivedSeqs.has(event.seq))
-      .sort((left, right) => left.seq - right.seq);
-    if (fresh.length === 0) return Object.freeze({ file: null, archived: 0 });
-    const firstSeq = fresh[0]!.seq;
-    const lastSeq = fresh[fresh.length - 1]!.seq;
-    const file = `alarm-archive-${firstSeq}-${lastSeq}.jsonl`;
-    const target = join(this.#directory, file);
-    const temporary = `${target}.${process.pid}.${this.#writeSequence}.tmp`;
-    this.#writeSequence += 1;
-    try {
-      mkdirSync(this.#directory, { recursive: true, mode: 0o700 });
-      const lines = [
-        JSON.stringify({
-          schema: EXTENSION_ALARM_ARCHIVE_SCHEMA,
-          firstSeq,
-          lastSeq,
-          count: fresh.length,
-        }),
-        ...fresh.map((event) => JSON.stringify(event)),
-      ];
-      writeFileSync(temporary, `${lines.join('\n')}\n`, {
-        encoding: 'utf8',
-        mode: 0o600,
-      });
-      renameSync(temporary, target);
-    } catch {
+    return this.#withWriteLock(() => {
+      const archivedSeqs = new Set(this.#scan().events.map((event) => event.seq));
+      const fresh = [...bySeq.values()]
+        .filter((event) => !archivedSeqs.has(event.seq))
+        .sort((left, right) => left.seq - right.seq);
+      if (fresh.length === 0) return Object.freeze({ file: null, archived: 0 });
+      const firstSeq = fresh[0]!.seq;
+      const lastSeq = fresh[fresh.length - 1]!.seq;
+      const extension = this.#compression === 'gzip' ? '.jsonl.gz' : '.jsonl';
+      const file = `alarm-archive-${firstSeq}-${lastSeq}${extension}`;
+      const target = join(this.#directory, file);
+      const temporary = `${target}.${process.pid}.${this.#writeSequence}.tmp`;
+      this.#writeSequence += 1;
       try {
-        unlinkSync(temporary);
+        mkdirSync(this.#directory, { recursive: true, mode: 0o700 });
+        const lines = [
+          JSON.stringify({
+            schema: EXTENSION_ALARM_ARCHIVE_SCHEMA,
+            firstSeq,
+            lastSeq,
+            count: fresh.length,
+          }),
+          ...fresh.map((event) => JSON.stringify(event)),
+        ];
+        const body = `${lines.join('\n')}\n`;
+        const payload =
+          this.#compression === 'gzip'
+            ? gzipSync(Buffer.from(body, 'utf8'), { level: this.#compressionLevel })
+            : body;
+        writeFileSync(temporary, payload, {
+          encoding: 'utf8',
+          mode: 0o600,
+        });
+        renameSync(temporary, target);
       } catch {
-        // The temporary file was never created, was already moved or is not removable.
+        try {
+          unlinkSync(temporary);
+        } catch {
+          // The temporary file was never created, was already moved or is not removable.
+        }
+        throw new NovaError(
+          'E_EXTENSION_ALARM_ARCHIVE_FAILED',
+          'alarm archive segment could not be written',
+          { file },
+        );
       }
-      throw new NovaError(
-        'E_EXTENSION_ALARM_ARCHIVE_FAILED',
-        'alarm archive segment could not be written',
-        { file },
-      );
-    }
-    return Object.freeze({ file, archived: fresh.length });
+      return Object.freeze({ file, archived: fresh.length });
+    });
   }
 
   /**
    * Remove archive segments whose newest event is older than the configured
    * retention and abandoned temporary files past the same age; answers the
    * removed segment file names. Without a retention nothing is removed, and a
-   * missing or unreadable directory answers none.
+   * missing, non-directory or unreadable directory answers none. Pruning
+   * serializes on the same cross-process archive lock as appends.
    */
   prune(now: number = this.#now()): readonly string[] {
     const retention = this.#retentionMs;
     if (retention === null) return Object.freeze([]);
-    let entries: Dirent[];
+    let directoryExists = false;
     try {
-      entries = readdirSync(this.#directory, { withFileTypes: true });
+      directoryExists = statSync(this.#directory).isDirectory();
     } catch {
-      return Object.freeze([]);
+      directoryExists = false;
     }
-    const segments = new Map(
-      this.segments().map((segment) => [segment.file, segment] as const),
-    );
-    const removed: string[] = [];
-    for (const entry of entries) {
-      if (!entry.isFile()) continue;
-      const path = join(this.#directory, entry.name);
-      const segment = segments.get(entry.name);
-      if (segment !== undefined) {
-        if (now - segment.newestAt <= retention) continue;
+    if (!directoryExists) return Object.freeze([]);
+    return this.#withWriteLock(() => {
+      let entries: Dirent[];
+      try {
+        entries = readdirSync(this.#directory, { withFileTypes: true });
+      } catch {
+        return Object.freeze([]);
+      }
+      const segments = new Map(
+        this.segments().map((segment) => [segment.file, segment] as const),
+      );
+      const removed: string[] = [];
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const path = join(this.#directory, entry.name);
+        const segment = segments.get(entry.name);
+        if (segment !== undefined) {
+          if (now - segment.newestAt <= retention) continue;
+          try {
+            rmSync(path);
+          } catch {
+            continue;
+          }
+          removed.push(entry.name);
+          continue;
+        }
+        if (!entry.name.startsWith('alarm-archive-') || !entry.name.endsWith('.tmp')) continue;
+        let stale = false;
+        try {
+          stale = now - statSync(path).mtimeMs > retention;
+        } catch {
+          stale = false;
+        }
+        if (!stale) continue;
         try {
           rmSync(path);
         } catch {
-          continue;
+          // An unremovable temporary file is harmless and retried next run.
         }
-        removed.push(entry.name);
-        continue;
       }
-      if (!entry.name.startsWith('alarm-archive-') || !entry.name.endsWith('.tmp')) continue;
-      let stale = false;
-      try {
-        stale = now - statSync(path).mtimeMs > retention;
-      } catch {
-        stale = false;
-      }
-      if (!stale) continue;
-      try {
-        rmSync(path);
-      } catch {
-        // An unremovable temporary file is harmless and retried next run.
-      }
-    }
-    return Object.freeze(removed);
+      return Object.freeze(removed);
+    });
+  }
+
+  #withWriteLock<T>(action: () => T): T {
+    return withExtensionLedgerLock(
+      {
+        file: join(this.#directory, ARCHIVE_LOCK_BASENAME),
+        lockTimeoutMs: this.#lockTimeoutMs,
+        lockStaleMs: this.#lockStaleMs,
+        errorCode: 'E_EXTENSION_ALARM_ARCHIVE_FAILED',
+        label: 'alarm archive',
+      },
+      action,
+    );
   }
 
   #scan(): {
@@ -493,9 +617,12 @@ export class ExtensionApprovalAlarmArchive {
     const bySeq = new Map<number, ExtensionApprovalAlarmEvent>();
     for (const name of names.sort()) {
       if (!SEGMENT_FILE_PATTERN.test(name)) continue;
+      const compressed = name.endsWith('.gz');
+      let raw: Buffer;
       let text: string;
       try {
-        text = readFileSync(join(this.#directory, name), 'utf8');
+        raw = readFileSync(join(this.#directory, name));
+        text = compressed ? gunzipSync(raw).toString('utf8') : raw.toString('utf8');
       } catch {
         continue;
       }
@@ -515,7 +642,8 @@ export class ExtensionApprovalAlarmArchive {
         lastSeq: events[events.length - 1]!.seq,
         oldestAt,
         newestAt,
-        bytes: Buffer.byteLength(text, 'utf8'),
+        bytes: raw.length,
+        compressed,
       });
     }
     segments.sort((left, right) => left.firstSeq - right.firstSeq);
@@ -577,13 +705,15 @@ export class ExtensionApprovalAlarmMaintainer {
   /**
    * Archive every event the active journal would drop, prune the journal and
    * remove expired archive segments once. Answers the run report; archive
-   * write failures are recorded instead of thrown and leave the journal
-   * untouched.
+   * append and prune failures are recorded instead of thrown, an append
+   * failure leaves the journal untouched, and the first failure message is
+   * kept when both steps fail.
    */
   runOnce(): ExtensionApprovalAlarmMaintenanceReport {
     const reclaimable = this.#stream.reclaimableEvents();
     let archived = 0;
     let pruned = 0;
+    let removedSegments = 0;
     let error: string | null = null;
     if (reclaimable.length > 0) {
       try {
@@ -596,7 +726,11 @@ export class ExtensionApprovalAlarmMaintainer {
       this.#stream.pruneJournal();
       pruned = reclaimable.length;
     }
-    const removedSegments = this.#archive.prune().length;
+    try {
+      removedSegments = this.#archive.prune().length;
+    } catch (failure) {
+      error ??= failure instanceof Error ? failure.message : String(failure);
+    }
     const report: ExtensionApprovalAlarmMaintenanceReport = Object.freeze({
       at: Date.now(),
       archived,

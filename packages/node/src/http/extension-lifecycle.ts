@@ -94,6 +94,7 @@ import {
 import {
   ExtensionApprovalAlarmArchive,
   ExtensionApprovalAlarmMaintainer,
+  type ExtensionAlarmArchiveCompression,
   type ExtensionApprovalAlarmArchivePage,
   type ExtensionApprovalAlarmArchiveQuery,
   type ExtensionApprovalAlarmArchiveSegment,
@@ -758,6 +759,8 @@ export interface ExtensionApprovalAlarmArchiveStatus {
   readonly directory: string | null;
   /** Configured archive retention in milliseconds, or `null` when age is unbounded. */
   readonly retentionMs: number | null;
+  /** Segment encoding new segments are written with, or `null` without an archive. */
+  readonly compression: ExtensionAlarmArchiveCompression | null;
   /** Archive segments ordered by first sequence number. */
   readonly segments: readonly ExtensionApprovalAlarmArchiveSegment[];
   /** Total archived events across every readable segment. */
@@ -819,6 +822,17 @@ export interface ExtensionLifecycleSurfaceOptions {
    * before maintenance removes it; omitted keeps segments until removed by hand.
    */
   readonly approvalAlarmArchiveRetentionMs?: number;
+  /**
+   * Segment encoding new archive segments are written with: `'none'` writes
+   * `.jsonl` and `'gzip'` writes `.jsonl.gz`; omitted keeps `'none'`. Reads
+   * accept both encodings in one directory. Requires an archive directory.
+   */
+  readonly approvalAlarmArchiveCompression?: ExtensionAlarmArchiveCompression;
+  /**
+   * Gzip level (1..9) used when `approvalAlarmArchiveCompression` is
+   * `'gzip'`; omitted uses 6. Requires an archive directory.
+   */
+  readonly approvalAlarmArchiveCompressionLevel?: number;
   /**
    * Interval, in milliseconds, between background archive maintenance runs
    * (archive reclaimed events, prune the journal, drop expired segments);
@@ -955,12 +969,14 @@ export class ExtensionLifecycleSurface {
           });
     if (
       (options.approvalAlarmArchiveRetentionMs !== undefined ||
+        options.approvalAlarmArchiveCompression !== undefined ||
+        options.approvalAlarmArchiveCompressionLevel !== undefined ||
         options.approvalAlarmMaintenanceIntervalMs !== undefined) &&
       options.approvalAlarmArchiveDirectory === undefined
     ) {
       throw new ConfigError(
         'approvalAlarmArchiveDirectory',
-        'is required when alarm archive retention or maintenance is configured',
+        'is required when alarm archive retention, compression or maintenance is configured',
       );
     }
     const alarmArchive =
@@ -971,6 +987,12 @@ export class ExtensionLifecycleSurface {
             ...(options.approvalAlarmArchiveRetentionMs === undefined
               ? {}
               : { retentionMs: options.approvalAlarmArchiveRetentionMs }),
+            ...(options.approvalAlarmArchiveCompression === undefined
+              ? {}
+              : { compression: options.approvalAlarmArchiveCompression }),
+            ...(options.approvalAlarmArchiveCompressionLevel === undefined
+              ? {}
+              : { compressionLevel: options.approvalAlarmArchiveCompressionLevel }),
           });
     this.#approvalAlarmArchiveState =
       alarmArchive === null
@@ -1512,6 +1534,7 @@ export class ExtensionLifecycleSurface {
       return Object.freeze({
         directory: null,
         retentionMs: null,
+        compression: null,
         segments: Object.freeze([]),
         events: 0,
         bytes: 0,
@@ -1528,6 +1551,7 @@ export class ExtensionLifecycleSurface {
     return Object.freeze({
       directory: state.archive.directory,
       retentionMs: state.archive.retentionMs,
+      compression: state.archive.compression,
       segments,
       events,
       bytes,

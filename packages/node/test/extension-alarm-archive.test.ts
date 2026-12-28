@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -11,20 +13,32 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { ConfigError, NovaError } from '../src/errors.ts';
 import { parseUserConfig } from '../src/config.ts';
 import { createNovaServer } from '../src/http/server.ts';
 import {
+  DEFAULT_EXTENSION_ALARM_ARCHIVE_COMPRESSION,
+  DEFAULT_EXTENSION_ALARM_ARCHIVE_GZIP_LEVEL,
   DEFAULT_EXTENSION_ALARM_ARCHIVE_RETENTION_MS,
   DEFAULT_EXTENSION_ALARM_MAINTENANCE_INTERVAL_MS,
   EXTENSION_ALARM_ARCHIVE_DIRECTORY,
   EXTENSION_ALARM_ARCHIVE_SCHEMA,
   ExtensionApprovalAlarmArchive,
   ExtensionApprovalAlarmMaintainer,
+  MAX_EXTENSION_ALARM_ARCHIVE_GZIP_LEVEL,
   MAX_EXTENSION_ALARM_ARCHIVE_RETENTION_MS,
   MAX_EXTENSION_ALARM_MAINTENANCE_INTERVAL_MS,
+  MIN_EXTENSION_ALARM_ARCHIVE_GZIP_LEVEL,
   parseExtensionApprovalAlarmArchiveQuery,
 } from '../src/http/extension-alarm-archive.ts';
+import {
+  DEFAULT_EXTENSION_LEDGER_LOCK_STALE_MS,
+  DEFAULT_EXTENSION_LEDGER_LOCK_TIMEOUT_MS,
+  MAX_EXTENSION_LEDGER_LOCK_STALE_MS,
+  MAX_EXTENSION_LEDGER_LOCK_TIMEOUT_MS,
+} from '../src/http/extension-ledger-lock.ts';
 import {
   EXTENSION_APPROVAL_ALARM_JOURNAL_FILE,
   ExtensionApprovalAlarmJournal,
@@ -513,7 +527,10 @@ test('alarm maintainer archives before pruning, bounds disk and reports failures
     assert.equal(failed.archived, 0);
     assert.equal(failed.pruned, 0);
     assert.equal(failed.removedSegments, 0);
-    assert.equal(failed.error, 'alarm archive segment could not be written');
+    assert.equal(
+      failed.error,
+      `alarm archive directory for ${join(blocker, '.archive')} could not be created`,
+    );
     assert.equal(readFileSync(failingFile, 'utf8').trim().split('\n').length, 1);
     assert.equal(failingStream.reclaimableEvents().length, 1);
 
@@ -636,6 +653,7 @@ test('lifecycle surface exposes alarm archive state and maintenance on demand', 
     assert.deepEqual(plain.approvalAlarmArchiveStatus(), {
       directory: null,
       retentionMs: null,
+      compression: null,
       segments: [],
       events: 0,
       bytes: 0,
@@ -771,6 +789,7 @@ test('HTTP alarm archive exposes status, paged events, manual maintenance and 50
     assert.deepEqual(initial.body['results'], {
       directory: join(root, EXTENSION_ALARM_ARCHIVE_DIRECTORY),
       retentionMs: 259_200_000,
+      compression: 'gzip',
       segments: [],
       events: 0,
       bytes: 0,
@@ -804,7 +823,7 @@ test('HTTP alarm archive exposes status, paged events, manual maintenance and 50
       maintenance: { lastReport: Record<string, unknown> };
     };
     assert.equal(afterResults.segments.length, 1);
-    assert.equal(afterResults.segments[0]!.file, 'alarm-archive-1-1.jsonl');
+    assert.equal(afterResults.segments[0]!.file, 'alarm-archive-1-1.jsonl.gz');
     assert.equal(afterResults.segments[0]!.events, 1);
     assert.equal(afterResults.segments[0]!.firstSeq, 1);
     assert.equal(afterResults.segments[0]!.lastSeq, 1);
@@ -929,6 +948,7 @@ test('HTTP alarm archive exposes status, paged events, manual maintenance and 50
     assert.deepEqual(status.body['results'], {
       directory: null,
       retentionMs: null,
+      compression: null,
       segments: [],
       events: 0,
       bytes: 0,
@@ -974,5 +994,444 @@ test('HTTP alarm archive exposes status, paged events, manual maintenance and 50
   } finally {
     await bareServer.close();
     rmSync(bareRoot, { recursive: true, force: true });
+  }
+});
+
+test('alarm archive gzip segments mix with plain tiers and prune together', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-alarm-archive-gzip-'));
+  try {
+    const directory = join(root, 'archive');
+    assert.throws(
+      () =>
+        new ExtensionApprovalAlarmArchive({
+          directory,
+          compression: 'zstd' as never,
+        }),
+      configError('extensionApprovalAlarmArchive.compression'),
+    );
+    for (const compressionLevel of [
+      0,
+      MIN_EXTENSION_ALARM_ARCHIVE_GZIP_LEVEL - 1,
+      MAX_EXTENSION_ALARM_ARCHIVE_GZIP_LEVEL + 1,
+      1.5,
+      '6',
+    ]) {
+      assert.throws(
+        () =>
+          new ExtensionApprovalAlarmArchive({
+            directory,
+            compression: 'gzip',
+            compressionLevel: compressionLevel as never,
+          }),
+        configError('extensionApprovalAlarmArchive.compressionLevel'),
+      );
+    }
+    for (const [option, path, value] of [
+      ['lockTimeoutMs', 'extensionApprovalAlarmArchive.lockTimeoutMs', 0],
+      [
+        'lockTimeoutMs',
+        'extensionApprovalAlarmArchive.lockTimeoutMs',
+        MAX_EXTENSION_LEDGER_LOCK_TIMEOUT_MS + 1,
+      ],
+      ['lockTimeoutMs', 'extensionApprovalAlarmArchive.lockTimeoutMs', 1.5],
+      ['lockStaleMs', 'extensionApprovalAlarmArchive.lockStaleMs', 0],
+      [
+        'lockStaleMs',
+        'extensionApprovalAlarmArchive.lockStaleMs',
+        MAX_EXTENSION_LEDGER_LOCK_STALE_MS + 1,
+      ],
+      ['lockStaleMs', 'extensionApprovalAlarmArchive.lockStaleMs', '10'],
+    ] as const) {
+      assert.throws(
+        () =>
+          new ExtensionApprovalAlarmArchive({
+            directory,
+            [option]: value as never,
+          }),
+        configError(path),
+      );
+    }
+    const defaults = new ExtensionApprovalAlarmArchive({ directory });
+    assert.equal(defaults.compression, DEFAULT_EXTENSION_ALARM_ARCHIVE_COMPRESSION);
+    assert.equal(defaults.compressionLevel, DEFAULT_EXTENSION_ALARM_ARCHIVE_GZIP_LEVEL);
+    assert.equal(defaults.lockTimeoutMs, DEFAULT_EXTENSION_LEDGER_LOCK_TIMEOUT_MS);
+    assert.equal(defaults.lockStaleMs, DEFAULT_EXTENSION_LEDGER_LOCK_STALE_MS);
+
+    let now = 10_000;
+    const gzipArchive = new ExtensionApprovalAlarmArchive({
+      directory,
+      retentionMs: 5_000,
+      compression: 'gzip',
+      compressionLevel: 9,
+      lockTimeoutMs: 200,
+      lockStaleMs: 400,
+      now: () => now,
+    });
+    assert.equal(gzipArchive.compression, 'gzip');
+    assert.equal(gzipArchive.compressionLevel, 9);
+    assert.equal(gzipArchive.lockTimeoutMs, 200);
+    assert.equal(gzipArchive.lockStaleMs, 400);
+
+    const first = gzipArchive.append([
+      stored(1, 1_000),
+      stored(2, 1_500),
+      stored(3, 9_000),
+    ]);
+    assert.deepEqual(first, { file: 'alarm-archive-1-3.jsonl.gz', archived: 3 });
+    const compressedPath = join(directory, 'alarm-archive-1-3.jsonl.gz');
+    const raw = readFileSync(compressedPath);
+    assert.equal(raw[0], 0x1f);
+    assert.equal(raw[1], 0x8b);
+    const decoded = gunzipSync(raw).toString('utf8');
+    assert.equal(decoded.endsWith('\n'), true);
+    const decodedLines = decoded.trim().split('\n');
+    assert.deepEqual(JSON.parse(decodedLines[0]!) as Record<string, unknown>, {
+      schema: EXTENSION_ALARM_ARCHIVE_SCHEMA,
+      firstSeq: 1,
+      lastSeq: 3,
+      count: 3,
+    });
+    assert.deepEqual(
+      decodedLines.slice(1).map((line) => (JSON.parse(line) as { seq: number }).seq),
+      [1, 2, 3],
+    );
+
+    const plainArchive = new ExtensionApprovalAlarmArchive({ directory });
+    assert.deepEqual(plainArchive.append([stored(4, 1_000), stored(5, 2_000)]), {
+      file: 'alarm-archive-4-5.jsonl',
+      archived: 2,
+    });
+    assert.deepEqual(gzipArchive.append([stored(1, 1_000)]), { file: null, archived: 0 });
+
+    const segments = gzipArchive.segments();
+    assert.deepEqual(
+      segments.map((segment) => [
+        segment.file,
+        segment.events,
+        segment.firstSeq,
+        segment.lastSeq,
+        segment.compressed,
+        segment.oldestAt,
+        segment.newestAt,
+      ]),
+      [
+        ['alarm-archive-1-3.jsonl.gz', 3, 1, 3, true, 1_000, 9_000],
+        ['alarm-archive-4-5.jsonl', 2, 4, 5, false, 1_000, 2_000],
+      ],
+    );
+    assert.equal(segments[0]!.bytes, raw.length);
+    assert.equal(
+      segments[1]!.bytes,
+      readFileSync(join(directory, 'alarm-archive-4-5.jsonl')).length,
+    );
+    const all = gzipArchive.query({ after: 0, limit: 10 });
+    assert.deepEqual(
+      all.events.map((event) => event.seq),
+      [1, 2, 3, 4, 5],
+    );
+    assert.equal(all.count, 5);
+    assert.equal(all.more, false);
+    const second = gzipArchive.query({ after: 2, limit: 2 });
+    assert.deepEqual(
+      second.events.map((event) => event.seq),
+      [3, 4],
+    );
+    assert.equal(second.count, 2);
+    assert.equal(second.more, true);
+
+    // Corrupt gzip payloads and foreign schemas inside gzip are skipped.
+    writeFileSync(join(directory, 'alarm-archive-6-6.jsonl.gz'), 'not gzip');
+    writeFileSync(
+      join(directory, 'alarm-7-7.jsonl.gz.tmp'),
+      gzipSync(Buffer.from(`${JSON.stringify({ schema: 9 })}\n${JSON.stringify(stored(7, 1_000))}\n`)),
+    );
+    assert.deepEqual(
+      gzipArchive.segments().map((segment) => segment.file),
+      ['alarm-archive-1-3.jsonl.gz', 'alarm-archive-4-5.jsonl'],
+    );
+
+    const staleGzipTemp = join(directory, 'alarm-archive-9-9.jsonl.gz.123.0.tmp');
+    writeFileSync(staleGzipTemp, 'stale');
+    utimesSync(staleGzipTemp, new Date(0), new Date(0));
+    assert.deepEqual(gzipArchive.prune(), ['alarm-archive-4-5.jsonl']);
+    assert.equal(existsSync(staleGzipTemp), false);
+    assert.deepEqual(
+      gzipArchive.segments().map((segment) => segment.file),
+      ['alarm-archive-1-3.jsonl.gz'],
+    );
+    assert.equal(readFileSync(compressedPath).length, raw.length);
+    assert.deepEqual(new ExtensionApprovalAlarmArchive({ directory }).prune(now), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function runArchiveAppendWorker(
+  modulePath: string,
+  directory: string,
+  events: readonly ExtensionApprovalAlarmEvent[],
+): Promise<{ file: string | null; archived: number } | { error: string }> {
+  return new Promise((resolve, reject) => {
+    const script = [
+      `const { ExtensionApprovalAlarmArchive } = await import(${JSON.stringify(modulePath)});`,
+      `const archive = new ExtensionApprovalAlarmArchive({ directory: ${JSON.stringify(directory)}, compression: 'gzip', lockTimeoutMs: 5000 });`,
+      `try { process.stdout.write(JSON.stringify(archive.append(${JSON.stringify(events)}))); }`,
+      'catch (error) { process.stdout.write(JSON.stringify({ error: error instanceof Error ? error.message : String(error) })); }',
+    ].join('\n');
+    const child = spawn(
+      process.execPath,
+      ['--conditions=development', '--input-type=module', '-e', script],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code !== 0) {
+        reject(new Error(`archive worker exited with ${String(code)}: ${stderr}`));
+        return;
+      }
+      try {
+        resolve(JSON.parse(stdout) as { file: string | null; archived: number } | { error: string });
+      } catch (error) {
+        reject(error);
+      }
+    });
+  });
+}
+
+test('alarm archive serializes concurrent writers and reclaims stale locks', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-alarm-archive-lock-'));
+  try {
+    const directory = join(root, 'archive');
+    const modulePath = fileURLToPath(
+      new URL('../src/http/extension-alarm-archive.ts', import.meta.url),
+    );
+    const shared = [stored(1, 1_000), stored(2, 2_000)];
+    const results = await Promise.all(
+      Array.from({ length: 3 }, () => runArchiveAppendWorker(modulePath, directory, shared)),
+    );
+    const written = results.filter(
+      (result): result is { file: string | null; archived: number } =>
+        'archived' in result && result.archived > 0,
+    );
+    assert.equal(written.length, 1);
+    assert.deepEqual(written[0], { file: 'alarm-archive-1-2.jsonl.gz', archived: 2 });
+    for (const result of results) {
+      if (!('archived' in result) || result.archived === 0) {
+        assert.deepEqual(result, { file: null, archived: 0 });
+      }
+    }
+    const archive = new ExtensionApprovalAlarmArchive({ directory, compression: 'gzip' });
+    assert.deepEqual(
+      archive.segments().map((segment) => segment.file),
+      ['alarm-archive-1-2.jsonl.gz'],
+    );
+    assert.deepEqual(
+      readdirSync(directory).filter((name) => name.endsWith('.tmp') || name.endsWith('.lock')),
+      [],
+    );
+
+    const lockPath = join(directory, '.archive.lock');
+    writeFileSync(lockPath, 'held');
+    const blocked = new ExtensionApprovalAlarmArchive({
+      directory,
+      retentionMs: 10_000,
+      compression: 'gzip',
+      lockTimeoutMs: 40,
+      lockStaleMs: 60_000,
+    });
+    const startedAt = Date.now();
+    assert.throws(() => blocked.append([stored(3, 3_000)]), archiveError);
+    assert.ok(Date.now() - startedAt >= 30);
+    assert.deepEqual(
+      blocked.segments().map((segment) => segment.file),
+      ['alarm-archive-1-2.jsonl.gz'],
+    );
+    assert.throws(() => blocked.prune(), archiveError);
+    // Without a retention prune never touches the archive or its lock.
+    assert.deepEqual(
+      new ExtensionApprovalAlarmArchive({ directory, lockTimeoutMs: 40 }).prune(),
+      [],
+    );
+    // A stale lock is reclaimed by the next writer.
+    utimesSync(lockPath, new Date(0), new Date(0));
+    assert.deepEqual(blocked.append([stored(3, 3_000)]), {
+      file: 'alarm-archive-3-3.jsonl.gz',
+      archived: 1,
+    });
+    assert.equal(existsSync(lockPath), false);
+    assert.deepEqual(
+      blocked.segments().map((segment) => segment.file),
+      ['alarm-archive-1-2.jsonl.gz', 'alarm-archive-3-3.jsonl.gz'],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('alarm maintainer records prune failures and lifecycle surfaces gzip options', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-alarm-archive-prune-'));
+  try {
+    const stream = new ExtensionApprovalAlarmStream({
+      journalFile: join(root, 'journal.jsonl'),
+      retentionMs: 1_000,
+      now: () => 10_000,
+    });
+    stream.publish(input('alarm.enqueued', { at: 1_000 }));
+    const archive = new ExtensionApprovalAlarmArchive({ directory: join(root, 'prune-fail') });
+    (archive as unknown as { prune: () => readonly string[] }).prune = () => {
+      throw new Error('prune exploded');
+    };
+    const maintainer = new ExtensionApprovalAlarmMaintainer({ stream, archive });
+    const report = maintainer.runOnce();
+    assert.equal(report.archived, 1);
+    assert.equal(report.pruned, 1);
+    assert.equal(report.removedSegments, 0);
+    assert.equal(report.error, 'prune exploded');
+    maintainer.dispose();
+
+    const bothStream = new ExtensionApprovalAlarmStream({
+      journalFile: join(root, 'both.jsonl'),
+      retentionMs: 1_000,
+      now: () => 10_000,
+    });
+    bothStream.publish(input('alarm.enqueued', { at: 1_000 }));
+    const both = new ExtensionApprovalAlarmArchive({ directory: join(root, 'both-fail') });
+    (both as unknown as { append: () => never }).append = () => {
+      throw new Error('append exploded');
+    };
+    (both as unknown as { prune: () => never }).prune = () => {
+      throw new Error('prune exploded');
+    };
+    const bothReport = new ExtensionApprovalAlarmMaintainer({
+      stream: bothStream,
+      archive: both,
+    }).runOnce();
+    assert.equal(bothReport.archived, 0);
+    assert.equal(bothReport.pruned, 0);
+    assert.equal(bothReport.removedSegments, 0);
+    assert.equal(bothReport.error, 'append exploded');
+
+    const settings = lifecycleSettings('node-archive-gzip', join(root, 'root'));
+    for (const option of [
+      { approvalAlarmArchiveCompression: 'gzip' as const },
+      { approvalAlarmArchiveCompressionLevel: 6 },
+      { approvalAlarmArchiveCompression: 'gzip' as const, approvalAlarmArchiveCompressionLevel: 9 },
+    ]) {
+      assert.throws(
+        () => new ExtensionLifecycleSurface(settings, join(root, 'invalid'), option),
+        configError('approvalAlarmArchiveDirectory'),
+      );
+    }
+    const journalFile = join(root, 'surface-gzip.jsonl');
+    const now = Date.now();
+    writeFileSync(
+      journalFile,
+      `${JSON.stringify(stored(1, now - 300_000))}\n${JSON.stringify(stored(2, now + 60_000))}\n`,
+      'utf8',
+    );
+    const gzipSurface = new ExtensionLifecycleSurface(settings, join(root, 'gzip'), {
+      approvalAlarmJournalFile: journalFile,
+      approvalAlarmRetentionMs: 1_000,
+      approvalAlarmArchiveDirectory: join(root, 'gzip-archive'),
+      approvalAlarmArchiveCompression: 'gzip',
+      approvalAlarmArchiveCompressionLevel: 9,
+    });
+    assert.equal(gzipSurface.approvalAlarmArchiveStatus().compression, 'gzip');
+    assert.equal(gzipSurface.approvalAlarmArchive()!.compressionLevel, 9);
+    const runReport = gzipSurface.approvalAlarmMaintainer()!.runOnce();
+    assert.equal(runReport.archived, 1);
+    assert.equal(runReport.pruned, 1);
+    const gzipStatus = gzipSurface.approvalAlarmArchiveStatus();
+    assert.equal(gzipStatus.segments.length, 1);
+    assert.equal(gzipStatus.segments[0]!.file, 'alarm-archive-1-1.jsonl.gz');
+    assert.equal(gzipStatus.segments[0]!.compressed, true);
+    assert.deepEqual(
+      gzipSurface
+        .approvalAlarmArchivePage({ after: 0, limit: 10 })
+        .events.map((event) => event.seq),
+      [1],
+    );
+    gzipSurface.close();
+
+    const plainSurface = new ExtensionLifecycleSurface(settings, join(root, 'plain'), {
+      approvalAlarmArchiveDirectory: join(root, 'plain-archive'),
+    });
+    assert.equal(plainSurface.approvalAlarmArchiveStatus().compression, 'none');
+    plainSurface.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HTTP alarm archive honors plain compression and rejects invalid gzip levels', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-alarm-archive-http-plain-'));
+  const now = Date.now();
+  writeFileSync(
+    join(root, EXTENSION_APPROVAL_ALARM_JOURNAL_FILE),
+    `${JSON.stringify(stored(1, now - 90_000_000))}\n${JSON.stringify(stored(2, now + 60_000))}\n`,
+    'utf8',
+  );
+  const server = createNovaServer(
+    parseUserConfig({
+      dataDir: root,
+      listen: { host: '127.0.0.1', port: 0 },
+      storage: { fsync: false },
+    }),
+    {
+      extensionLifecycle: lifecycleSettings('node-http-plain', join(root, 'root')),
+      extensionAlarmArchive: { compression: 'none', intervalMs: 3_600_000 },
+    },
+  );
+  const listening = await server.listen();
+  const base = `http://${listening.host}:${listening.port}`;
+  try {
+    const run = await fetch(
+      `${base}/control/extensions/lifecycle/approvals/alarms/archive/run`,
+      { method: 'POST' },
+    );
+    assert.equal(run.status, 200);
+    const status = await fetch(
+      `${base}/control/extensions/lifecycle/approvals/alarms/archive`,
+    );
+    const body = (await status.json()) as {
+      results: { compression: string; segments: { file: string; compressed: boolean }[] };
+    };
+    assert.equal(body.results.compression, 'none');
+    assert.deepEqual(
+      body.results.segments.map((segment) => [segment.file, segment.compressed]),
+      [['alarm-archive-1-1.jsonl', false]],
+    );
+  } finally {
+    await server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  const invalidRoot = mkdtempSync(join(tmpdir(), 'novadb-alarm-archive-http-invalid-'));
+  try {
+    assert.throws(
+      () =>
+        createNovaServer(
+          parseUserConfig({
+            dataDir: invalidRoot,
+            listen: { host: '127.0.0.1', port: 0 },
+            storage: { fsync: false },
+          }),
+          {
+            extensionLifecycle: lifecycleSettings('node-http-invalid', join(invalidRoot, 'root')),
+            extensionAlarmArchive: { compressionLevel: MAX_EXTENSION_ALARM_ARCHIVE_GZIP_LEVEL + 1 },
+          },
+        ),
+      configError('extensionApprovalAlarmArchive.compressionLevel'),
+    );
+  } finally {
+    rmSync(invalidRoot, { recursive: true, force: true });
   }
 });

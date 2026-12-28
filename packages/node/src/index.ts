@@ -172,6 +172,8 @@ export {
   type ExtensionApprovalAlarmSequenceSnapshot,
 } from './http/extension-alarm-sequence.ts';
 export {
+  DEFAULT_EXTENSION_ALARM_ARCHIVE_COMPRESSION,
+  DEFAULT_EXTENSION_ALARM_ARCHIVE_GZIP_LEVEL,
   DEFAULT_EXTENSION_ALARM_ARCHIVE_RETENTION_MS,
   DEFAULT_EXTENSION_ALARM_MAINTENANCE_INTERVAL_MS,
   EXTENSION_ALARM_ARCHIVE_DIRECTORY,
@@ -179,11 +181,14 @@ export {
   EXTENSION_ALARM_ARCHIVE_SCHEMA,
   ExtensionApprovalAlarmArchive,
   ExtensionApprovalAlarmMaintainer,
+  MAX_EXTENSION_ALARM_ARCHIVE_GZIP_LEVEL,
   MAX_EXTENSION_ALARM_ARCHIVE_RETENTION_MS,
   MAX_EXTENSION_ALARM_MAINTENANCE_INTERVAL_MS,
+  MIN_EXTENSION_ALARM_ARCHIVE_GZIP_LEVEL,
   MIN_EXTENSION_ALARM_ARCHIVE_RETENTION_MS,
   MIN_EXTENSION_ALARM_MAINTENANCE_INTERVAL_MS,
   parseExtensionApprovalAlarmArchiveQuery,
+  type ExtensionAlarmArchiveCompression,
   type ExtensionApprovalAlarmArchiveAppendResult,
   type ExtensionApprovalAlarmArchiveOptions,
   type ExtensionApprovalAlarmArchivePage,

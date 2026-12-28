@@ -150,6 +150,7 @@ import {
   EXTENSION_ALARM_ARCHIVE_DIRECTORY,
   EXTENSION_ALARM_ARCHIVE_QUERY_KEYS,
   parseExtensionApprovalAlarmArchiveQuery,
+  type ExtensionAlarmArchiveCompression,
 } from './extension-alarm-archive.ts';
 import {
   EXTENSION_APPROVAL_FILE,
@@ -835,6 +836,10 @@ export interface ExtensionAlarmArchiveOptions {
   readonly retentionMs?: number;
   /** Interval between background maintenance runs, in milliseconds; defaults to thirty seconds. */
   readonly intervalMs?: number;
+  /** Segment encoding: `'gzip'` (default) writes `.jsonl.gz`; `'none'` writes plain `.jsonl`. */
+  readonly compression?: ExtensionAlarmArchiveCompression;
+  /** Gzip level (1..9) used when `compression` is `'gzip'`; defaults to 6. */
+  readonly compressionLevel?: number;
 }
 
 type WorkbenchLifecycleRunner = (
@@ -992,6 +997,14 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                   approvalAlarmArchiveRetentionMs:
                     options.extensionAlarmArchive?.retentionMs ??
                     DEFAULT_EXTENSION_ALARM_ARCHIVE_RETENTION_MS,
+                  approvalAlarmArchiveCompression:
+                    options.extensionAlarmArchive?.compression ?? 'gzip',
+                  ...(options.extensionAlarmArchive?.compressionLevel === undefined
+                    ? {}
+                    : {
+                        approvalAlarmArchiveCompressionLevel:
+                          options.extensionAlarmArchive.compressionLevel,
+                      }),
                   approvalAlarmMaintenanceIntervalMs:
                     options.extensionAlarmArchive?.intervalMs ??
                     DEFAULT_EXTENSION_ALARM_MAINTENANCE_INTERVAL_MS,
