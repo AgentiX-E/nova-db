@@ -6710,6 +6710,58 @@ document faces over committed ontology records, with an `ontology` startup block
   diffs, the D-O3 experiment coverage gates, real-endpoint ablations and protocol E2E matrix CI gates, the
   upstream 3.3.0 live Raft assembler, RIF entailment, public G8 leaderboards and the npm release remain open.
 
+## D-N6dt corrections (push-based cross-process and cross-node alarm monitoring)
+
+- **Local journal watch.** `packages/node/src/http/extension-alarm-stream.ts` exports
+  `ExtensionApprovalAlarmFollowMode` (`'poll'` | `'watch'`),
+  `DEFAULT_EXTENSION_APPROVAL_ALARM_FOLLOW_MODE` (`'poll'`), and
+  `DEFAULT/MIN/MAX_EXTENSION_APPROVAL_ALARM_WATCH_DEBOUNCE_MS` (10/1/1000). Stream options add
+  `followMode?` and `watchDebounceMs?`: `'watch'` requires `journalFile`, watches the journal
+  directory with `fs.watch` (creating missing parent directories), filters events whose filename is
+  not the journal basename, coalesces bursts into one debounced `syncFromJournal`, and closes the
+  watcher and pending debounce on `dispose()`. A watcher that fails to start records `watchError`
+  instead of throwing; `followMode`, `watching` and `watchError` getters expose the state.
+- **Lifecycle and node wiring.** `ExtensionLifecycleSurfaceOptions` adds
+  `approvalAlarmFollowMode` and `approvalAlarmWatchDebounceMs`, passed through to the alarm stream.
+  `ExtensionApprovalAlarmFederationStatus` adds `stream: {journalFile, followMode, watching,
+  watchError}`. `NovaServerOptions` adds `extensionAlarmWatch`
+  (`ExtensionAlarmWatchOptions { enabled?, debounceMs? }`): nodes watch their alarm journal by
+  default and `enabled: false` keeps polling only.
+- **Cross-node SSE replication.** `packages/node/src/http/extension-alarm-replication.ts` exports
+  `ExtensionAlarmReplicationMode` (`'poll'` | `'stream'`),
+  `DEFAULT_EXTENSION_ALARM_REPLICATION_MODE` (`'poll'`),
+  `DEFAULT/MIN/MAX_EXTENSION_ALARM_REPLICATION_RETRY_MS` (250/20/60000),
+  `EXTENSION_ALARM_REPLICATION_STREAM_MAX_EVENTS` (1000),
+  `EXTENSION_ALARM_REPLICATION_STREAM_TIMEOUT_MS` (30000),
+  `EXTENSION_ALARM_REPLICATION_STREAM_HEARTBEAT_MS` (15000), config options `mode?`/`retryMs?`
+  (`retryMs` requires `mode: 'stream'`; `intervalMs` is refused in stream mode) and status fields
+  `mode` plus `connections[]` (`sourceId`, `connected`, `reconnects`, `lastEventAt`, `lastError`).
+  Stream mode follows each source's SSE feed with `Last-Event-ID` set to the durable cursor,
+  replays retained history from cursor zero, reconnects after clean closes or failures with
+  `retryMs`, resets its cursor to zero on `409 E_RESUME_UNAVAILABLE`, parses comments, multi-line
+  `data`, id-less frames falling back to the payload sequence, records malformed JSON or conflict
+  errors on the connection without advancing the cursor, and aborts open streams and sleeps on
+  `dispose()`.
+- **Tests and evidence.** `packages/node/test/extension-alarm-push.test.ts` adds 6 real tests:
+  stream watch option validation plus real child-process `fs.watch` delivery, dispose cutoff and
+  unwatchable file-parent error; lifecycle/server watch state, default node watching and
+  `extensionAlarmWatch.enabled: false`; streaming option validation, fetch failures, bodyless
+  responses and disposal during a pending connect; a live two-server SSE replication run with
+  replay on connect, live push, cursor persistence and disposal; scripted real HTTP SSE frames with
+  comments, multi-line data, id-less fallback, conflicts, HTTP 409 cursor resets and HTTP 500
+  errors. `npm run verify` exits 0 with 1690 tests (1689 pass, one `psql` skip, zero fail), 174/174
+  source files at or above 95% in every dimension (137 at 100%, `extension-alarm-stream.ts`
+  99.87/99.87/100/99.5, `extension-alarm-replication.ts` 100/100/100/99.09,
+  `extension-lifecycle.ts` 99.72/99.72/100/99.1, `server.ts` 99.34/99.34/100/98.6, `errors.ts` and
+  `index.ts` four-way 100%), total statements 99.82%, branches 99.41%, functions 99.95%, lines
+  99.82%, `lint: 410 modules clean`, layout gate 11 packages with zero deviations; cost ¥0.
+- **Honest remaining.** Archive segments are still not encrypted and have no object-storage tier,
+  archived events are not re-imported into the active window, the maintenance timer has no jitter
+  or backoff, subscriber cursors and per-tenant quotas, rollback/execution recovery and log TTL,
+  policy templates and a SuperAdmin control plane, network-level consensus and a real Raft
+  assembler, D-O3 experiment coverage gates, real-endpoint ablations and protocol E2E matrix CI
+  gates, RIF entailment, public G8 leaderboards and the npm release remain open.
+
 ## D-N6ds corrections (compressed alarm archive segments and shared archive lock)
 
 - **Compression.** `packages/node/src/http/extension-alarm-archive.ts` exports
