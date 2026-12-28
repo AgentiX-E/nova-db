@@ -67,6 +67,10 @@ class FaultyBackend implements IStorageBackend {
   failUploadKey: string | null = null;
   failDeleteKey: string | null = null;
   failDownloadKey: string | null = null;
+  failUploadCall: number | null = null;
+  failDeleteCall: number | null = null;
+  uploadCalls = 0;
+  deleteCalls = 0;
   skipDownload = false;
 
   constructor(inner: InMemoryStorageBackend) {
@@ -74,7 +78,11 @@ class FaultyBackend implements IStorageBackend {
   }
 
   async upload(sourcePath: string, destKey: string): Promise<void> {
-    if (this.failUploadKey !== null && destKey === this.failUploadKey) {
+    this.uploadCalls += 1;
+    if (
+      (this.failUploadKey !== null && destKey === this.failUploadKey) ||
+      (this.failUploadCall !== null && this.uploadCalls === this.failUploadCall)
+    ) {
       throw new Error('simulated upload failure');
     }
     await this.inner.upload(sourcePath, destKey);
@@ -93,7 +101,11 @@ class FaultyBackend implements IStorageBackend {
   }
 
   async delete(key: string): Promise<void> {
-    if (this.failDeleteKey !== null && key === this.failDeleteKey) {
+    this.deleteCalls += 1;
+    if (
+      (this.failDeleteKey !== null && key === this.failDeleteKey) ||
+      (this.failDeleteCall !== null && this.deleteCalls === this.failDeleteCall)
+    ) {
       throw new Error('simulated delete failure');
     }
     await this.inner.delete(key);
@@ -288,12 +300,11 @@ test('snapshot capture, descriptor readback, restore and logical delete', async 
     assert.equal(createdResults['applied'], lsn);
     assert.equal(created.json?.['applied'], lsn);
     assert.equal(asRecord(created.json?.['checks'])['engineWriteDelta'], 0);
-
-    const objects = await inner.list('snapshots/s1/');
-    assert.deepEqual(
-      objects.map((entry) => entry.key),
-      ['snapshots/s1/chunk-0000.json', 'snapshots/s1/chunk-0001.json'],
-    );
+    assert.equal(createdResults['chunking'], 'fixed');
+    assert.equal(createdResults['parentSnapshotId'], null);
+    assert.equal(createdResults['chunks'], 2);
+    assert.equal(createdResults['uploadedChunks'], 2);
+    assert.equal(createdResults['reusedChunks'], 0);
 
     const fetched = await call(ts.base, 'GET', '/snapshots/s1');
     assertOk(fetched);
@@ -306,6 +317,9 @@ test('snapshot capture, descriptor readback, restore and logical delete', async 
     assert.equal(descriptor['backendId'], 'aws-s3');
     assert.equal(descriptor['fencingToken'], `1:${lsn}`);
     assert.equal(descriptor['retentionSeconds'], 3600);
+    assert.equal(descriptor['chunking'], 'fixed');
+    assert.equal(descriptor['parentSnapshotId'], null);
+    assert.equal(descriptor['reusedChunks'], 0);
     assert.equal(typeof descriptor['createdAt'], 'string');
     assert.equal(typeof descriptor['revision'], 'number');
     const chunks = descriptor['chunks'] as Record<string, unknown>[];
@@ -319,12 +333,17 @@ test('snapshot capture, descriptor readback, restore and logical delete', async 
       descriptor['bytes'],
     );
     for (const chunk of chunks) {
-      assert.equal(typeof chunk['key'], 'string');
+      assert.equal(chunk['key'], `snapshots/objects/${chunk['sha256'] as string}`);
       assert.match(chunk['sha256'] as string, /^[0-9a-f]{64}$/);
     }
+    const objects = await inner.list('snapshots/objects/');
     assert.deepEqual(
-      objects.map((entry) => entry.size),
-      chunks.map((chunk) => chunk['bytes']),
+      objects.map((entry) => entry.key).sort(),
+      chunks.map((chunk) => chunk['key'] as string).sort(),
+    );
+    assert.deepEqual(
+      objects.map((entry) => entry.size).sort((left, right) => left - right),
+      chunks.map((chunk) => chunk['bytes'] as number).sort((left, right) => left - right),
     );
 
     await seedRows(ts.base, 'orders', [
@@ -372,7 +391,7 @@ test('snapshot capture, descriptor readback, restore and logical delete', async 
       physicalRecycle: false,
     });
     assert.equal(asRecord(deleted.json?.['checks'])['engineWriteDelta'], 0);
-    assert.equal((await inner.list('snapshots/s1/')).length, 2);
+    assert.equal((await inner.list('snapshots/objects/')).length, 2);
 
     assertProblem(await call(ts.base, 'GET', '/snapshots/s1'), 404, 'E_NOT_FOUND');
     assertProblem(
@@ -655,10 +674,11 @@ test('snapshot targets honor tiers, overrides and arbitration failures', async (
     const descriptor = resultsOf(await call(overrideServer.base, 'GET', '/snapshots/s1'));
     assert.equal(descriptor['backendId'], 'gcs-s3');
     const chunks = descriptor['chunks'] as Record<string, unknown>[];
-    assert.equal(chunks[0]!['key'], 'arch/s1/chunk-0000.json');
+    const chunkKey = `arch/objects/${chunks[0]!['sha256'] as string}`;
+    assert.equal(chunks[0]!['key'], chunkKey);
     assert.deepEqual(
       (await gcsInner.list('')).map((entry) => entry.key),
-      ['arch/s1/chunk-0000.json'],
+      [chunkKey],
     );
     assert.deepEqual(await awsInner.list(''), []);
   } finally {
@@ -686,9 +706,10 @@ test('snapshot targets honor tiers, overrides and arbitration failures', async (
     assert.equal(resultsOf(snapshot)['location'], 'file:///var/lib/novadb/archive/s1');
     const descriptor = resultsOf(await call(localTier.base, 'GET', '/snapshots/s1'));
     assert.equal(descriptor['backendId'], 'local-file');
+    const localChunk = (descriptor['chunks'] as Record<string, unknown>[])[0]!;
     assert.equal(
-      (descriptor['chunks'] as Record<string, unknown>[])[0]!['key'],
-      'var/lib/novadb/archive/s1/chunk-0000.json',
+      localChunk['key'],
+      `var/lib/novadb/archive/objects/${localChunk['sha256'] as string}`,
     );
   } finally {
     await localTier.close();
@@ -745,7 +766,7 @@ test('snapshot targets honor tiers, overrides and arbitration failures', async (
   }
 });
 
-test('snapshot upload failures roll back chunks and keep the catalog untouched', async () => {
+test('snapshot upload failures roll back new chunks and keep the catalog untouched', async () => {
   const inner = new InMemoryStorageBackend();
   const faulty = new FaultyBackend(inner);
   const registry = new ObjectStoreRegistry([registration(faulty)]);
@@ -755,7 +776,9 @@ test('snapshot upload failures roll back chunks and keep the catalog untouched',
     await seedRows(ts.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
     const lsn = await currentLsn(ts.base, 'orders');
 
-    faulty.failUploadKey = 'snapshots/s1/chunk-0001.json';
+    // The second upload of the first request fails; the first chunk that was
+    // already uploaded is rolled back so no object stays behind.
+    faulty.failUploadCall = 2;
     assertProblem(
       await call(ts.base, 'POST', '/snapshots', { table: 'orders', lsn, chunks: 2 }),
       502,
@@ -763,7 +786,8 @@ test('snapshot upload failures roll back chunks and keep the catalog untouched',
     );
     assert.deepEqual(await inner.list('snapshots/'), []);
 
-    faulty.failUploadKey = null;
+    faulty.failUploadCall = null;
+    faulty.uploadCalls = 0;
     const second = await call(ts.base, 'POST', '/snapshots', {
       table: 'orders',
       lsn,
@@ -771,26 +795,29 @@ test('snapshot upload failures roll back chunks and keep the catalog untouched',
     });
     assertOk(second);
     assert.equal(resultsOf(second)['snapshotId'], 's2');
+    assert.equal(resultsOf(second)['uploadedChunks'], 2);
     const descriptor = resultsOf(await call(ts.base, 'GET', '/snapshots/s2'));
     assert.equal(descriptor['fencingToken'], `2:${lsn}`);
-    assert.equal((await inner.list('snapshots/s2/')).length, 2);
+    assert.equal((await inner.list('snapshots/objects/')).length, 2);
     assertProblem(await call(ts.base, 'GET', '/snapshots/s1'), 404, 'E_NOT_FOUND');
 
-    faulty.failUploadKey = 'snapshots/s3/chunk-0001.json';
-    faulty.failDeleteKey = 'snapshots/s3/chunk-0000.json';
+    // New content forces fresh uploads; when the second upload fails and the
+    // best-effort delete of the first also fails, the orphan stays but the
+    // catalog does not record a partial snapshot.
+    await seedRows(ts.base, 'orders', [{ pk: 'b', value: { n: 2 } }]);
+    const nextLsn = await currentLsn(ts.base, 'orders');
+    faulty.uploadCalls = 0;
+    faulty.deleteCalls = 0;
+    faulty.failUploadCall = 2;
+    faulty.failDeleteCall = 1;
     assertProblem(
-      await call(ts.base, 'POST', '/snapshots', { table: 'orders', lsn, chunks: 2 }),
+      await call(ts.base, 'POST', '/snapshots', { table: 'orders', lsn: nextLsn, chunks: 2 }),
       502,
       'E_SNAPSHOT_WRITE_FAILED',
     );
-    assert.deepEqual(
-      (await inner.list('snapshots/s3/')).map((entry) => entry.key),
-      ['snapshots/s3/chunk-0000.json'],
-    );
+    assert.equal((await inner.list('snapshots/objects/')).length, 3);
     assertProblem(await call(ts.base, 'GET', '/snapshots/s3'), 404, 'E_NOT_FOUND');
-    faulty.failUploadKey = null;
-    faulty.failDeleteKey = null;
-    await inner.delete('snapshots/s3/chunk-0000.json');
+    assert.equal((await call(ts.base, 'GET', '/snapshots/s2')).status, 200);
   } finally {
     await ts.close();
   }
@@ -937,7 +964,7 @@ test('snapshot restore reports corrupt chunks, documents and definitions', async
   }
 });
 
-test('snapshot physical recycle honors retention, failures and restart', async () => {
+test('snapshot physical recycle honors retention, shared objects, failures and restart', async () => {
   const inner = new InMemoryStorageBackend();
   const root = mkdtempSync(join(tmpdir(), 'novadb-snapshots-recycle-'));
   const first = await startServer({
@@ -964,12 +991,25 @@ test('snapshot physical recycle honors retention, failures and restart', async (
     assert.equal(active, 's1');
     const expired = await makeSnapshot('orders');
     assert.equal(expired, 's2');
+    const sharedKey = ((resultsOf(await call(first.base, 'GET', '/snapshots/s1'))['chunks']) as Record<string, unknown>[])[0]!['key'] as string;
+    const sharedDescriptor = resultsOf(await call(first.base, 'GET', '/snapshots/s2'));
+    assert.equal(
+      ((sharedDescriptor['chunks'] as Record<string, unknown>[])[0]!['key']) as string,
+      sharedKey,
+    );
+    assert.equal(sharedDescriptor['parentSnapshotId'], 's1');
+    assert.equal(sharedDescriptor['reusedChunks'], 1);
+    assert.equal(resultsOf(await call(first.base, 'GET', '/snapshots/s1'))['reusedChunks'], 0);
     assertOk(await call(first.base, 'DELETE', '/snapshots/s2'));
     const longLived = await makeSnapshot('slow');
     assert.equal(longLived, 's3');
     assertOk(await call(first.base, 'DELETE', '/snapshots/s3'));
+
+    await seedRows(first.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
     const failing = await makeSnapshot('orders');
     assert.equal(failing, 's4');
+    const failingKey = ((resultsOf(await call(first.base, 'GET', '/snapshots/s4'))['chunks']) as Record<string, unknown>[])[0]!['key'] as string;
+    assert.notEqual(failingKey, sharedKey);
     assertOk(await call(first.base, 'DELETE', '/snapshots/s4'));
     assertProblem(
       await call(first.base, 'POST', '/snapshots/s4/restore'),
@@ -980,7 +1020,7 @@ test('snapshot physical recycle honors retention, failures and restart', async (
     await first.closeKeep();
     firstClosed = true;
     const failingBackend = new FaultyBackend(inner);
-    failingBackend.failDeleteKey = 'snapshots/s4/chunk-0000.json';
+    failingBackend.failDeleteKey = failingKey;
     const failingServer = await startServer({
       registry: new ObjectStoreRegistry([registration(failingBackend)]),
       tiers: S3_ARCHIVE_TIERS,
@@ -1000,13 +1040,9 @@ test('snapshot physical recycle honors retention, failures and restart', async (
     assert.equal(failures[0]!['snapshotId'], 's4');
     assert.equal(failures[0]!['code'], 'E_SNAPSHOT_RECYCLE_FAILED');
     assert.match(failures[0]!['message'] as string, /simulated delete failure/);
-    assert.deepEqual(
-      (await inner.list('snapshots/s2/')).length,
-      0,
-    );
-    assert.equal((await inner.list('snapshots/s3/')).length, 1);
-    assert.equal((await inner.list('snapshots/s4/')).length, 1);
-    assert.equal((await inner.list('snapshots/s1/')).length, 1);
+    assert.equal((await inner.list('snapshots/objects/')).length, 3);
+    assert.ok((await inner.list('snapshots/objects/')).some((entry) => entry.key.endsWith(sharedKey)));
+    assert.ok((await inner.list('snapshots/objects/')).some((entry) => entry.key.endsWith(failingKey)));
 
     const second = await startServer({
       registry: new ObjectStoreRegistry([registration(inner)]),
@@ -1020,10 +1056,11 @@ test('snapshot physical recycle honors retention, failures and restart', async (
       const again = await call(second.base, 'POST', '/snapshots/recycle');
       assertOk(again);
       assert.deepEqual(resultsOf(again), { recycled: [], failed: [] });
-      assert.equal((await inner.list('snapshots/s4/')).length, 0);
-      assert.equal((await inner.list('snapshots/s3/')).length, 1);
-      assert.equal((await inner.list('snapshots/s1/')).length, 1);
+      assert.equal((await inner.list('snapshots/objects/')).length, 2);
+      assert.ok((await inner.list('snapshots/objects/')).some((entry) => entry.key.endsWith(sharedKey)));
+      assert.equal((await inner.list('snapshots/objects/')).some((entry) => entry.key.endsWith(failingKey)), false);
       assertOk(await call(second.base, 'GET', '/snapshots/s1'));
+      assert.equal((await call(second.base, 'POST', '/snapshots/s1/restore')).status, 200);
       assertProblem(await call(second.base, 'GET', '/snapshots/s2'), 404, 'E_NOT_FOUND');
       assertProblem(await call(second.base, 'GET', '/snapshots/s3'), 404, 'E_NOT_FOUND');
       assertProblem(await call(second.base, 'GET', '/snapshots/s4'), 404, 'E_NOT_FOUND');
@@ -1035,6 +1072,8 @@ test('snapshot physical recycle honors retention, failures and restart', async (
       });
       assertOk(next);
       assert.equal(resultsOf(next)['snapshotId'], 's5');
+      assert.equal(resultsOf(next)['parentSnapshotId'], 's1');
+      assert.equal(resultsOf(next)['reusedChunks'], 0);
     } finally {
       await second.closeKeep();
     }
@@ -1060,5 +1099,212 @@ test('snapshot catalog corruption refuses server startup', () => {
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('cdc snapshots deduplicate unchanged chunks and chain to the previous snapshot', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  const ts = await startServer({ registry, tiers: S3_ARCHIVE_TIERS });
+  try {
+    await createTable(ts.base, 'orders');
+    const rows = Array.from({ length: 700 }, (_, index) => ({
+      pk: `row-${String(index).padStart(4, '0')}`,
+      value: { note: `payload-${'x'.repeat(180)}-${index % 9}`, index },
+    }));
+    const lsn = await seedRows(ts.base, 'orders', rows);
+
+    const created = await call(ts.base, 'POST', '/snapshots', {
+      table: 'orders',
+      lsn,
+    });
+    assertOk(created);
+    const first = resultsOf(created);
+    assert.equal(first['snapshotId'], 's1');
+    assert.equal(first['chunking'], 'cdc');
+    assert.equal(first['parentSnapshotId'], null);
+    const firstChunks = first['chunks'] as number;
+    assert.ok(firstChunks > 1, `expected multiple cdc chunks, got ${firstChunks}`);
+    assert.equal(first['uploadedChunks'], firstChunks);
+    assert.equal(first['reusedChunks'], 0);
+    const firstObjects = await inner.list('snapshots/objects/');
+    assert.equal(firstObjects.length, firstChunks);
+    const firstDescriptor = resultsOf(await call(ts.base, 'GET', '/snapshots/s1'));
+    assert.equal(firstDescriptor['chunking'], 'cdc');
+    const firstKeys = new Set(
+      (firstDescriptor['chunks'] as Record<string, unknown>[]).map(
+        (chunk) => chunk['key'] as string,
+      ),
+    );
+
+    // A single-row edit of the same byte length changes the document header
+    // (lsn/revision) and one entry; content-defined chunking restores its
+    // boundaries so unchanged chunks reuse their existing objects.
+    await seedRows(ts.base, 'orders', [
+      {
+        pk: 'row-0042',
+        value: { note: `payload-${'x'.repeat(180)}-${9}`, index: 42 },
+      },
+    ]);
+    const secondLsn = await currentLsn(ts.base, 'orders');
+    const second = await call(ts.base, 'POST', '/snapshots', {
+      table: 'orders',
+      lsn: secondLsn,
+      chunking: 'cdc',
+    });
+    assertOk(second);
+    const secondResults = resultsOf(second);
+    assert.equal(secondResults['snapshotId'], 's2');
+    assert.equal(secondResults['chunking'], 'cdc');
+    assert.equal(secondResults['parentSnapshotId'], 's1');
+    const secondChunks = secondResults['chunks'] as number;
+    const reused = secondResults['reusedChunks'] as number;
+    const uploaded = secondResults['uploadedChunks'] as number;
+    assert.ok(reused >= 1, `expected reused chunks, got ${reused}`);
+    assert.equal(reused + uploaded, secondChunks);
+    assert.ok(uploaded < secondChunks);
+    const secondObjects = await inner.list('snapshots/objects/');
+    assert.equal(secondObjects.length, firstChunks + uploaded);
+    const secondDescriptor = resultsOf(await call(ts.base, 'GET', '/snapshots/s2'));
+    assert.equal(secondDescriptor['parentSnapshotId'], 's1');
+    assert.equal(secondDescriptor['reusedChunks'], reused);
+    const secondKeys = (secondDescriptor['chunks'] as Record<string, unknown>[]).map(
+      (chunk) => chunk['key'] as string,
+    );
+    for (const key of secondKeys) {
+      assert.match(key, /^snapshots\/objects\/[0-9a-f]{64}$/);
+      const listed = secondObjects.find((entry) => entry.key === key);
+      assert.ok(listed !== undefined);
+    }
+    assert.ok(secondKeys.some((key) => firstKeys.has(key)));
+
+    await seedRows(ts.base, 'orders', [{ pk: 'extra', value: { note: 'after' } }]);
+    const restored = await call(ts.base, 'POST', '/snapshots/s2/restore');
+    assertOk(restored);
+    const restoredRows = await readRows(ts.base, 'orders');
+    assert.equal(restoredRows.length, 100);
+    assert.equal(
+      restoredRows.some((row) => asRecord(row['key'])['partitionKey'] === 'extra'),
+      false,
+    );
+    const restoredRow = restoredRows.find(
+      (row) => asRecord(row['key'])['partitionKey'] === 'row-0042',
+    );
+    assert.deepEqual(restoredRow?.['value'], {
+      note: `payload-${'x'.repeat(180)}-9`,
+      index: 42,
+    });
+
+    const explicitParent = await call(ts.base, 'POST', '/snapshots', {
+      table: 'orders',
+      lsn: await currentLsn(ts.base, 'orders'),
+      chunks: 2,
+      parentSnapshotId: 's1',
+    });
+    assertOk(explicitParent);
+    assert.equal(resultsOf(explicitParent)['chunking'], 'fixed');
+    assert.equal(resultsOf(explicitParent)['parentSnapshotId'], 's1');
+
+    const noParent = await call(ts.base, 'POST', '/snapshots', {
+      table: 'orders',
+      lsn: await currentLsn(ts.base, 'orders'),
+      chunking: 'cdc',
+      parentSnapshotId: null,
+    });
+    assertOk(noParent);
+    assert.equal(resultsOf(noParent)['parentSnapshotId'], null);
+
+    await createTable(ts.base, 'other');
+    const otherSnapshot = await call(ts.base, 'POST', '/snapshots', {
+      table: 'other',
+      lsn: await currentLsn(ts.base, 'other'),
+      chunks: 1,
+    });
+    assertOk(otherSnapshot);
+    const otherId = resultsOf(otherSnapshot)['snapshotId'] as string;
+    assertProblem(
+      await call(ts.base, 'POST', '/snapshots', {
+        table: 'orders',
+        lsn: await currentLsn(ts.base, 'orders'),
+        chunks: 1,
+        parentSnapshotId: otherId,
+      }),
+      409,
+      'E_SNAPSHOT_PARENT_INVALID',
+    );
+    assertProblem(
+      await call(ts.base, 'POST', '/snapshots', {
+        table: 'orders',
+        lsn: await currentLsn(ts.base, 'orders'),
+        chunks: 1,
+        parentSnapshotId: 's999',
+      }),
+      409,
+      'E_SNAPSHOT_PARENT_INVALID',
+    );
+    assertProblem(
+      await call(ts.base, 'POST', '/snapshots', {
+        table: 'orders',
+        lsn: await currentLsn(ts.base, 'orders'),
+        chunking: 'cdc',
+        chunks: 1,
+      }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+  } finally {
+    await ts.close();
+  }
+});
+
+test('recycle keeps shared content-addressed objects until the last reference expires', async () => {
+  const inner = new InMemoryStorageBackend();
+  const faulty = new FaultyBackend(inner);
+  const registry = new ObjectStoreRegistry([registration(faulty)]);
+  const ts = await startServer({ registry, tiers: S3_ARCHIVE_TIERS });
+  try {
+    await createTable(ts.base, 'orders', { archiveRetentionSeconds: 0 });
+    await seedRows(ts.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const lsn = await currentLsn(ts.base, 'orders');
+    const first = await call(ts.base, 'POST', '/snapshots', { table: 'orders', lsn, chunks: 1 });
+    assertOk(first);
+    assert.equal(resultsOf(first)['snapshotId'], 's1');
+    const second = await call(ts.base, 'POST', '/snapshots', { table: 'orders', lsn, chunks: 1 });
+    assertOk(second);
+    assert.equal(resultsOf(second)['snapshotId'], 's2');
+    assert.equal(resultsOf(second)['reusedChunks'], 1);
+    assert.equal(resultsOf(second)['uploadedChunks'], 0);
+    assert.equal(resultsOf(second)['parentSnapshotId'], 's1');
+    const descriptor = resultsOf(await call(ts.base, 'GET', '/snapshots/s1'));
+    const sharedKey = (descriptor['chunks'] as Record<string, unknown>[])[0]!['key'] as string;
+    assert.equal((await inner.list('snapshots/objects/')).length, 1);
+
+    assertOk(await call(ts.base, 'DELETE', '/snapshots/s1'));
+    assertOk(await call(ts.base, 'DELETE', '/snapshots/s2'));
+    faulty.failDeleteKey = sharedKey;
+    const firstRecycle = await call(ts.base, 'POST', '/snapshots/recycle');
+    assertOk(firstRecycle);
+    const firstResults = resultsOf(firstRecycle);
+    assert.deepEqual(firstResults['recycled'], []);
+    const firstFailures = firstResults['failed'] as Record<string, unknown>[];
+    assert.deepEqual(
+      firstFailures.map((entry) => entry['snapshotId']),
+      ['s1', 's2'],
+    );
+    for (const entry of firstFailures) {
+      assert.equal(entry['code'], 'E_SNAPSHOT_RECYCLE_FAILED');
+      assert.match(entry['message'] as string, /simulated delete failure/);
+    }
+    assert.equal(faulty.deleteCalls, 1);
+    assert.equal((await inner.list('snapshots/objects/')).length, 1);
+
+    faulty.failDeleteKey = null;
+    const retried = await call(ts.base, 'POST', '/snapshots/recycle');
+    assertOk(retried);
+    assert.deepEqual(resultsOf(retried), { recycled: ['s1', 's2'], failed: [] });
+    assert.deepEqual(await inner.list('snapshots/objects/'), []);
+    assert.equal(faulty.deleteCalls, 2);
+  } finally {
+    await ts.close();
   }
 });

@@ -70,6 +70,7 @@ export type NovaErrorCode =
   | 'E_SNAPSHOT_TOO_LARGE'
   | 'E_SNAPSHOT_BACKEND_UNAVAILABLE'
   | 'E_SNAPSHOT_KEY_UNAVAILABLE'
+  | 'E_SNAPSHOT_PARENT_INVALID'
   | 'E_FEDERATION_FORBIDDEN'
   | 'E_FEDERATION_PROTOCOL'
   | 'E_FEDERATION_QUOTA_EXCEEDED'
@@ -425,6 +426,11 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_SNAPSHOT_KEY_UNAVAILABLE: {
     status: 409,
     title: 'Snapshot encryption key is unavailable',
+    retryable: false,
+  },
+  E_SNAPSHOT_PARENT_INVALID: {
+    status: 409,
+    title: 'Snapshot parent reference is invalid',
     retryable: false,
   },
   E_FEDERATION_FORBIDDEN: {

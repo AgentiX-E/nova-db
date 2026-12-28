@@ -191,29 +191,33 @@ test('snapshots capture, restore, override and recycle through a bearer-authoriz
     assert.equal(createdResults['location'], 'gs://novadb-archive/snapshots/s1');
     assert.equal(createdResults['applied'], lsn);
     assert.equal(asRecord(created.json?.['checks'])['engineWriteDelta'], 0);
-    assert.deepEqual(gcs.keys(), [
-      'snapshots/s1/chunk-0000.json',
-      'snapshots/s1/chunk-0001.json',
-    ]);
-    const documentText = gcs
-      .keys()
-      .map((key) => gcs.objectBody(key)!.toString('utf8'))
-      .join('');
-    const document = asRecord(JSON.parse(documentText));
-    assert.equal(document['formatVersion'], 1);
-    assert.equal(document['lsn'], lsn);
-    assert.equal((document['entries'] as unknown[]).length, 3);
-    assert.equal(asRecord(document['table'])['name'], 'orders');
+    assert.equal(gcs.keys().length, 2);
+    for (const key of gcs.keys()) {
+      assert.match(key, /^snapshots\/objects\/[0-9a-f]{64}$/);
+    }
 
     const fetched = await call(nova.base, 'GET', '/snapshots/s1');
     assertOk(fetched);
     const descriptor = resultsOf(fetched);
     assert.equal(descriptor['backendId'], 'novadb-gcs');
     assert.equal(descriptor['location'], 'gs://novadb-archive/snapshots/s1');
+    const chunks = descriptor['chunks'] as Record<string, unknown>[];
     assert.deepEqual(
-      (descriptor['chunks'] as Record<string, unknown>[]).map((chunk) => chunk['key']),
-      ['snapshots/s1/chunk-0000.json', 'snapshots/s1/chunk-0001.json'],
+      chunks.map((chunk) => chunk['key']),
+      chunks.map((chunk) => `snapshots/objects/${chunk['sha256'] as string}`),
     );
+    assert.deepEqual(
+      gcs.keys().sort(),
+      chunks.map((chunk) => chunk['key'] as string).sort(),
+    );
+    const documentText = chunks
+      .map((chunk) => gcs.objectBody(chunk['key'] as string)!.toString('utf8'))
+      .join('');
+    const document = asRecord(JSON.parse(documentText));
+    assert.equal(document['formatVersion'], 1);
+    assert.equal(document['lsn'], lsn);
+    assert.equal((document['entries'] as unknown[]).length, 3);
+    assert.equal(asRecord(document['table'])['name'], 'orders');
 
     await seedRows(nova.base, 'orders', [{ pk: 'd', value: { n: 4 } }]);
     const removed = await call(nova.base, 'POST', '/tables/orders/items', {
@@ -278,9 +282,10 @@ test('snapshots capture, restore, override and recycle through a bearer-authoriz
       resultsOf(overrideSnapshot)['location'],
       'gs://novadb-archive/table-archive/s2',
     );
-    assert.deepEqual(gcs.keys(), ['table-archive/s2/chunk-0000.json']);
     const overrideDescriptor = resultsOf(await call(nova.base, 'GET', '/snapshots/s2'));
     assert.equal(overrideDescriptor['backendId'], 'novadb-gcs');
+    const overrideSha = (overrideDescriptor['chunks'] as Record<string, unknown>[])[0]!['sha256'] as string;
+    assert.deepEqual(gcs.keys(), [`table-archive/objects/${overrideSha}`]);
     await seedRows(nova.base, 'events', [{ pk: 'e2', value: { kind: 'view' } }]);
     const restoredOverride = await call(nova.base, 'POST', '/snapshots/s2/restore');
     assertOk(restoredOverride);
@@ -312,7 +317,8 @@ test('gcs failures surface as snapshot problems and keep retries and recycle saf
     });
     assertOk(created);
     assert.equal(resultsOf(created)['snapshotId'], 's1');
-    const key = 'snapshots/s1/chunk-0000.json';
+    const s1Descriptor = resultsOf(await call(nova.base, 'GET', '/snapshots/s1'));
+    const key = (s1Descriptor['chunks'] as Record<string, unknown>[])[0]!['key'] as string;
     const original = gcs.objects.get(key);
     assert.ok(original !== undefined);
 
@@ -370,7 +376,9 @@ test('gcs failures surface as snapshot problems and keep retries and recycle saf
     });
     assertOk(recovered);
     assert.equal(resultsOf(recovered)['snapshotId'], 's3');
-    assert.deepEqual(gcs.keys(), ['snapshots/s3/chunk-0000.json']);
+    const s3Descriptor = resultsOf(await call(nova.base, 'GET', '/snapshots/s3'));
+    const s3Key = `snapshots/objects/${(s3Descriptor['chunks'] as Record<string, unknown>[])[0]!['sha256'] as string}`;
+    assert.deepEqual(gcs.keys(), [s3Key]);
     assertOk(await call(nova.base, 'DELETE', '/snapshots/s3'));
 
     gcs.fault = (request, response) => {
@@ -390,7 +398,7 @@ test('gcs failures surface as snapshot problems and keep retries and recycle saf
     assert.equal(failures[0]!['snapshotId'], 's3');
     assert.equal(failures[0]!['code'], 'E_SNAPSHOT_RECYCLE_FAILED');
     assert.match(failures[0]!['message'] as string, /HTTP 500/);
-    assert.deepEqual(gcs.keys(), ['snapshots/s3/chunk-0000.json']);
+    assert.deepEqual(gcs.keys(), [s3Key]);
 
     gcs.fault = null;
     const recycled = await call(nova.base, 'POST', '/snapshots/recycle');

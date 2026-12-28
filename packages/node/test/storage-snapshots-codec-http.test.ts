@@ -195,14 +195,17 @@ test('snapshot codec compresses and encrypts chunks across restarts', async () =
     }
     assert.equal(storedBytes, descriptor['bytes']);
     assert.ok(storedBytes < 4096, `expected compressed encrypted chunks, got ${storedBytes}`);
-    const objects = await inner.list('snapshots/s1/');
+    for (const chunk of chunks) {
+      assert.equal(chunk['key'], `snapshots/objects/${chunk['sha256'] as string}`);
+    }
+    const objects = await inner.list('snapshots/objects/');
     assert.deepEqual(
-      objects.map((entry) => entry.key),
-      ['snapshots/s1/chunk-0000.json', 'snapshots/s1/chunk-0001.json'],
+      objects.map((entry) => entry.key).sort(),
+      chunks.map((chunk) => chunk['key'] as string).sort(),
     );
     assert.deepEqual(
-      objects.map((entry) => entry.size),
-      chunks.map((chunk) => chunk['bytes']),
+      objects.map((entry) => entry.size).sort((left, right) => left - right),
+      chunks.map((chunk) => chunk['bytes'] as number).sort((left, right) => left - right),
     );
 
     await seedRows(ts.base, 'orders', [{ pk: 'extra', value: { note: 'after capture' } }]);
@@ -283,10 +286,10 @@ test('gzip-only snapshots restore under an encrypted server configuration', asyn
     assert.equal(descriptor['encryption'], 'none');
     const chunks = descriptor['chunks'] as Record<string, unknown>[];
     assert.equal(chunks.length, 3);
+    const stored = await inner.list('snapshots/objects/');
     for (const chunk of chunks) {
       assert.equal(chunk['iv'], undefined);
       assert.equal(chunk['tag'], undefined);
-      const stored = await inner.list('snapshots/s1/');
       const listed = stored.find((entry) => entry.key === chunk['key']);
       assert.equal(listed?.size, chunk['bytes']);
     }

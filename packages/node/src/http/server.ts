@@ -66,12 +66,16 @@ import {
   parseSnapshotsCreateBody,
   planSnapshotRestore,
   resolveSnapshotTarget,
-  snapshotChunkKey,
   snapshotRetentionSeconds,
   splitSnapshotChunks,
   type SnapshotChunkRecord,
   type SnapshotDescriptor,
 } from './storage-snapshots.ts';
+import {
+  chunkSnapshotDocument,
+  snapshotChunkReferenceKey,
+  snapshotContentKey,
+} from './storage-snapshot-dedup.ts';
 import { executeControlPlaneRoute, resolveControlPlaneRoute } from './control-plane.ts';
 import {
   createWorkbenchGateway,
@@ -1617,40 +1621,71 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const revision = engine.tableRevision(request.table, ctx.tenant);
     const target = resolveSnapshotTarget(definition, objectStoreRegistry, storageTiers);
     const document = buildSnapshotDocument(definition, entries, request.lsn, revision);
+    let parentSnapshotId: string | null;
+    if (request.parentSnapshotId === null) {
+      parentSnapshotId = null;
+    } else if (request.parentSnapshotId !== undefined) {
+      const parent = snapshotCatalog.active(ctx.tenant, request.parentSnapshotId);
+      if (parent === null || parent.table !== definition.name) {
+        throw new NovaError(
+          'E_SNAPSHOT_PARENT_INVALID',
+          `parent snapshot ${request.parentSnapshotId} is not an active snapshot of table ${definition.name}`,
+          { snapshotId: request.parentSnapshotId, table: definition.name },
+        );
+      }
+      parentSnapshotId = parent.snapshotId;
+    } else {
+      parentSnapshotId =
+        snapshotCatalog.latestActive(ctx.tenant, definition.name)?.snapshotId ?? null;
+    }
     const { snapshotId, sequence } = snapshotCatalog.nextSnapshotId();
     const location = formatSnapshotLocation(target.parsed, snapshotId);
-    const chunks = splitSnapshotChunks(Buffer.from(document, 'utf8'), request.chunks);
+    const documentBytes = Buffer.from(document, 'utf8');
+    const chunks =
+      request.chunking === 'cdc'
+        ? chunkSnapshotDocument(documentBytes)
+        : splitSnapshotChunks(documentBytes, request.chunks!);
     const tempDir = mkdtempSync(join(tmpdir(), 'novadb-snapshot-'));
     const records: SnapshotChunkRecord[] = [];
+    const uploadedKeys = new Set<string>();
+    let reusedChunks = 0;
     try {
       for (let index = 0; index < chunks.length; index += 1) {
         const encoded = encodeSnapshotChunk(chunks[index]!, snapshotCodec, snapshotId, index);
-        const key = snapshotChunkKey(target.parsed, snapshotId, index);
-        const sourcePath = join(tempDir, `chunk-${index}.json`);
-        writeFileSync(sourcePath, encoded.data);
-        try {
-          await target.backend.upload(sourcePath, key);
-        } catch (error) {
-          for (const uploaded of records) {
-            try {
-              await target.backend.delete(uploaded.key);
-            } catch {
-              // Best-effort rollback of already uploaded chunks.
+        const sha256 = createHash('sha256').update(encoded.data).digest('hex');
+        const key = snapshotContentKey(target.parsed, sha256);
+        const reused =
+          snapshotCatalog.hasObject(target.backendId, key) || uploadedKeys.has(key);
+        if (reused) {
+          reusedChunks += 1;
+        } else {
+          const sourcePath = join(tempDir, `chunk-${index}.json`);
+          writeFileSync(sourcePath, encoded.data);
+          try {
+            await target.backend.upload(sourcePath, key);
+          } catch (error) {
+            for (const uploaded of uploadedKeys) {
+              try {
+                await target.backend.delete(uploaded);
+              } catch {
+                // Best-effort rollback of chunks uploaded by this request only.
+              }
             }
+            const detail = error instanceof Error ? error.message : String(error);
+            throw new NovaError(
+              'E_SNAPSHOT_WRITE_FAILED',
+              `snapshot chunk ${index} upload failed: ${detail}`,
+              { snapshotId, chunk: index },
+            );
           }
-          const detail = error instanceof Error ? error.message : String(error);
-          throw new NovaError(
-            'E_SNAPSHOT_WRITE_FAILED',
-            `snapshot chunk ${index} upload failed: ${detail}`,
-            { snapshotId, chunk: index },
-          );
+          uploadedKeys.add(key);
         }
         records.push(
           Object.freeze({
             index,
             key,
             bytes: encoded.data.length,
-            sha256: createHash('sha256').update(encoded.data).digest('hex'),
+            sha256,
             ...(encoded.iv === null ? {} : { iv: encoded.iv }),
             ...(encoded.tag === null ? {} : { tag: encoded.tag }),
           }),
@@ -1670,6 +1705,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       fencingToken: `${sequence}:${request.lsn}`,
       compression: snapshotCodec.compression,
       encryption: snapshotCodec.encryption,
+      chunking: request.chunking,
+      parentSnapshotId,
+      reusedChunks,
       chunks: Object.freeze(records),
       bytes: records.reduce((total, chunk) => total + chunk.bytes, 0),
       createdAt: snapshotCatalog.timestamp(),
@@ -1678,7 +1716,17 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     snapshotCatalog.add(descriptor);
     return {
       status: 200,
-      results: { snapshotId, location, applied: request.lsn },
+      results: {
+        snapshotId,
+        location,
+        applied: request.lsn,
+        chunking: request.chunking,
+        parentSnapshotId,
+        chunks: records.length,
+        uploadedChunks: records.length - reusedChunks,
+        reusedChunks,
+        bytes: descriptor.bytes,
+      },
       applied: engine.lsn,
     };
   });
@@ -1696,11 +1744,22 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     requireEmptyBody(ctx.body);
     const due = snapshotCatalog.expired(Date.now(), ctx.tenant);
-    const recycled: string[] = [];
+    const dueIds = new Set(due.map((descriptor) => descriptor.snapshotId));
+    const retainedRefs = new Set<string>();
+    for (const descriptor of snapshotCatalog.allDescriptors()) {
+      const retained =
+        !dueIds.has(descriptor.snapshotId) ||
+        objectStoreRegistry.backend(descriptor.backendId) === null;
+      if (!retained) continue;
+      for (const chunk of descriptor.chunks) {
+        retainedRefs.add(snapshotChunkReferenceKey(descriptor.backendId, chunk.key));
+      }
+    }
+    const deletions = new Map<string, { backendId: string; key: string }>();
     const failed: { snapshotId: string; code: string; message: string }[] = [];
+    const ready: SnapshotDescriptor[] = [];
     for (const descriptor of due) {
-      const backend = objectStoreRegistry.backend(descriptor.backendId);
-      if (backend === null) {
+      if (objectStoreRegistry.backend(descriptor.backendId) === null) {
         failed.push({
           snapshotId: descriptor.snapshotId,
           code: 'E_SNAPSHOT_BACKEND_UNAVAILABLE',
@@ -1708,12 +1767,35 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         });
         continue;
       }
+      ready.push(descriptor);
+      for (const chunk of descriptor.chunks) {
+        const identity = snapshotChunkReferenceKey(descriptor.backendId, chunk.key);
+        if (retainedRefs.has(identity)) continue;
+        if (!deletions.has(identity)) {
+          deletions.set(identity, { backendId: descriptor.backendId, key: chunk.key });
+        }
+      }
+    }
+    const deleteFailures = new Map<string, string>();
+    for (const [identity, target] of [...deletions.entries()].sort(([left], [right]) =>
+      left.localeCompare(right, 'en'),
+    )) {
+      const backend = objectStoreRegistry.backend(target.backendId);
+      if (backend === null) continue;
+      try {
+        await backend.delete(target.key);
+      } catch (error) {
+        deleteFailures.set(identity, error instanceof Error ? error.message : String(error));
+      }
+    }
+    const recycled: string[] = [];
+    for (const descriptor of ready) {
       let failure: string | null = null;
       for (const chunk of descriptor.chunks) {
-        try {
-          await backend.delete(chunk.key);
-        } catch (error) {
-          failure = error instanceof Error ? error.message : String(error);
+        const identity = snapshotChunkReferenceKey(descriptor.backendId, chunk.key);
+        const detail = deleteFailures.get(identity);
+        if (detail !== undefined) {
+          failure = detail;
           break;
         }
       }

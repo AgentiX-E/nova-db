@@ -113,6 +113,9 @@ function descriptorFixture(
     fencingToken: `${sequence}:${lsn}`,
     compression: 'identity',
     encryption: 'none',
+    chunking: 'fixed',
+    parentSnapshotId: null,
+    reusedChunks: 0,
     chunks: [
       {
         index: 0,
@@ -169,10 +172,44 @@ test('snapshot create body validation covers the closed request shape', () => {
     table: 'orders',
     lsn: 0,
     chunks: 1,
+    chunking: 'fixed',
+    parentSnapshotId: undefined,
   });
   assert.deepEqual(
     parseSnapshotsCreateBody({ table: 'orders', lsn: 4, chunks: MAX_SNAPSHOT_CHUNKS }),
-    { table: 'orders', lsn: 4, chunks: MAX_SNAPSHOT_CHUNKS },
+    {
+      table: 'orders',
+      lsn: 4,
+      chunks: MAX_SNAPSHOT_CHUNKS,
+      chunking: 'fixed',
+      parentSnapshotId: undefined,
+    },
+  );
+  assert.deepEqual(parseSnapshotsCreateBody({ table: 'orders', lsn: 4 }), {
+    table: 'orders',
+    lsn: 4,
+    chunks: null,
+    chunking: 'cdc',
+    parentSnapshotId: undefined,
+  });
+  assert.deepEqual(
+    parseSnapshotsCreateBody({
+      table: 'orders',
+      lsn: 4,
+      chunking: 'cdc',
+      parentSnapshotId: 's12',
+    }),
+    {
+      table: 'orders',
+      lsn: 4,
+      chunks: null,
+      chunking: 'cdc',
+      parentSnapshotId: 's12',
+    },
+  );
+  assert.deepEqual(
+    parseSnapshotsCreateBody({ table: 'orders', lsn: 4, chunking: 'fixed', chunks: 2, parentSnapshotId: null }),
+    { table: 'orders', lsn: 4, chunks: 2, chunking: 'fixed', parentSnapshotId: null },
   );
   const invalidBodies: unknown[] = [
     undefined,
@@ -188,11 +225,18 @@ test('snapshot create body validation covers the closed request shape', () => {
     { table: 'orders', lsn: -1, chunks: 1 },
     { table: 'orders', lsn: 1.5, chunks: 1 },
     { table: 'orders', lsn: '1', chunks: 1 },
-    { table: 'orders', lsn: 0 },
     { table: 'orders', lsn: 0, chunks: 0 },
     { table: 'orders', lsn: 0, chunks: MAX_SNAPSHOT_CHUNKS + 1 },
     { table: 'orders', lsn: 0, chunks: 1.5 },
     { table: 'orders', lsn: 0, chunks: '1' },
+    { table: 'orders', lsn: 0, chunking: 'fixed' },
+    { table: 'orders', lsn: 0, chunking: 'fixed', chunks: 0 },
+    { table: 'orders', lsn: 0, chunking: 'cdc', chunks: 1 },
+    { table: 'orders', lsn: 0, chunking: 'unknown' },
+    { table: 'orders', lsn: 0, chunking: 1 },
+    { table: 'orders', lsn: 0, chunking: 'cdc', parentSnapshotId: 'bad' },
+    { table: 'orders', lsn: 0, chunking: 'cdc', parentSnapshotId: 7 },
+    { table: 'orders', lsn: 0, chunking: 'cdc', parentSnapshotId: '' },
   ];
   for (const body of invalidBodies) {
     assert.throws(() => parseSnapshotsCreateBody(body), code('E_VALIDATION_FAILED'));
@@ -652,7 +696,7 @@ test('snapshot catalog persists atomically with mode 0600 and reloads', () => {
     );
     assert.equal(statSync(file).mode & 0o777, 0o600);
     const written = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
-    assert.equal(written['schema'], 2);
+    assert.equal(written['schema'], 3);
     assert.equal(written['nextSequence'], 2);
 
     const reloaded = new SnapshotCatalog({
@@ -712,7 +756,7 @@ test('snapshot catalog refuses corrupt state documents and reports I/O failures'
     (recordOf(state)['chunks'] as Record<string, unknown>[])[0]!;
   const mutate: Array<[string, (state: Record<string, unknown>) => void]> = [
     ['unknown state field', (state) => (state['extra'] = true)],
-    ['schema', (state) => (state['schema'] = 3)],
+    ['schema', (state) => (state['schema'] = 4)],
     ['schema type', (state) => (state['schema'] = '2')],
     ['nextSequence', (state) => (state['nextSequence'] = 0)],
     ['snapshots array', (state) => (state['snapshots'] = {})],
@@ -735,6 +779,13 @@ test('snapshot catalog refuses corrupt state documents and reports I/O failures'
     ['fencingToken', (state) => (recordOf(state)['fencingToken'] = '2:5')],
     ['compression', (state) => (recordOf(state)['compression'] = 'br')],
     ['encryption', (state) => (recordOf(state)['encryption'] = 'chacha')],
+    ['chunking', (state) => (recordOf(state)['chunking'] = 'sliced')],
+    ['parentSnapshotId malformed', (state) => (recordOf(state)['parentSnapshotId'] = 's12x')],
+    ['parentSnapshotId self', (state) => (recordOf(state)['parentSnapshotId'] = 's1')],
+    ['parentSnapshotId non-string', (state) => (recordOf(state)['parentSnapshotId'] = 2)],
+    ['reusedChunks negative', (state) => (recordOf(state)['reusedChunks'] = -1)],
+    ['reusedChunks above chunks', (state) => (recordOf(state)['reusedChunks'] = 2)],
+    ['reusedChunks non-integer', (state) => (recordOf(state)['reusedChunks'] = 0.5)],
     ['chunk iv without encryption', (state) => (chunkOf(state)['iv'] = 'a'.repeat(16))],
     ['chunk tag without encryption', (state) => (chunkOf(state)['tag'] = 'a'.repeat(22) + '==')],
     ['chunks array', (state) => (recordOf(state)['chunks'] = {})],
@@ -795,18 +846,27 @@ test('snapshot catalog reads legacy schema 1 records and persists codec metadata
     const legacy = stateFixture();
     delete recordOfState(legacy)['compression'];
     delete recordOfState(legacy)['encryption'];
+    delete recordOfState(legacy)['chunking'];
+    delete recordOfState(legacy)['parentSnapshotId'];
+    delete recordOfState(legacy)['reusedChunks'];
     writeFileSync(file, JSON.stringify(legacy));
     const loaded = new SnapshotCatalog({ file });
     const descriptor = loaded.active('default', 's1');
     assert.equal(descriptor?.compression, 'identity');
     assert.equal(descriptor?.encryption, 'none');
+    assert.equal(descriptor?.chunking, 'fixed');
+    assert.equal(descriptor?.parentSnapshotId, null);
+    assert.equal(descriptor?.reusedChunks, 0);
     assert.equal(descriptor?.chunks[0]?.iv, undefined);
     loaded.tombstone('default', 's1');
     const written = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
-    assert.equal(written['schema'], 2);
+    assert.equal(written['schema'], 3);
     const record = (written['snapshots'] as Record<string, unknown>[])[0]!;
     assert.equal(record['compression'], 'identity');
     assert.equal(record['encryption'], 'none');
+    assert.equal(record['chunking'], 'fixed');
+    assert.equal(record['parentSnapshotId'], null);
+    assert.equal(record['reusedChunks'], 0);
 
     const encrypted = descriptorFixture({
       compression: 'gzip',
@@ -916,5 +976,96 @@ test('snapshot catalog rolls back memory when state persistence fails', () => {
         .map((entry) => entry.snapshotId),
       ['s1'],
     );
+  });
+});
+
+test('snapshot catalog exposes content addressing and parent chain queries', () => {
+  const catalog = new SnapshotCatalog({ now: () => '2026-01-01T00:00:00.000Z' });
+  const keyA = `prefix/objects/${'a'.repeat(64)}`;
+  const keyB = `prefix/objects/${'b'.repeat(64)}`;
+  catalog.nextSnapshotId();
+  catalog.add(
+    descriptorFixture({
+      snapshotId: 's1',
+      fencingToken: '1:5',
+      chunking: 'cdc',
+      parentSnapshotId: null,
+      reusedChunks: 0,
+      chunks: [{ index: 0, key: keyA, bytes: 3, sha256: 'a'.repeat(64) }],
+    }),
+  );
+  catalog.nextSnapshotId();
+  catalog.add(
+    descriptorFixture({
+      snapshotId: 's2',
+      fencingToken: '2:5',
+      chunking: 'cdc',
+      parentSnapshotId: 's1',
+      reusedChunks: 1,
+      chunks: [{ index: 0, key: keyA, bytes: 3, sha256: 'a'.repeat(64) }],
+    }),
+  );
+  catalog.nextSnapshotId();
+  catalog.add(
+    descriptorFixture({
+      snapshotId: 's3',
+      fencingToken: '3:5',
+      table: 'other',
+      chunking: 'cdc',
+      parentSnapshotId: null,
+      reusedChunks: 0,
+      chunks: [{ index: 0, key: keyB, bytes: 3, sha256: 'b'.repeat(64) }],
+    }),
+  );
+
+  assert.equal(catalog.hasObject('aws-s3', keyA), true);
+  assert.equal(catalog.hasObject('aws-s3', keyB), true);
+  assert.equal(catalog.hasObject('aws-s3', 'prefix/objects/missing'), false);
+  assert.equal(catalog.hasObject('other-backend', keyA), false);
+
+  const latest = catalog.latestActive('default', 'orders');
+  assert.equal(latest?.snapshotId, 's2');
+  assert.equal(latest?.parentSnapshotId, 's1');
+  assert.equal(latest?.reusedChunks, 1);
+  assert.equal(latest?.chunking, 'cdc');
+  assert.equal(catalog.latestActive('default', 'missing'), null);
+  assert.equal(catalog.latestActive('other-tenant', 'orders'), null);
+  catalog.tombstone('default', 's2');
+  assert.equal(catalog.latestActive('default', 'orders')?.snapshotId, 's1');
+  assert.equal(catalog.hasObject('aws-s3', keyA), true);
+  assert.deepEqual(
+    catalog.allDescriptors().map((descriptor) => descriptor.snapshotId),
+    ['s1', 's2', 's3'],
+  );
+});
+
+test('snapshot catalog accepts cdc records beyond the fixed chunk limit and persists chain metadata', () => {
+  withFile((dir) => {
+    const file = join(dir, 'storage-snapshots.json');
+    const chunks = Array.from({ length: MAX_SNAPSHOT_CHUNKS + 1 }, (_, index) => {
+      const digest = index.toString(16).padStart(64, '0');
+      return { index, key: `prefix/objects/${digest}`, bytes: 3, sha256: digest };
+    });
+    const state = stateFixture();
+    const record = recordOfState(state);
+    record['chunking'] = 'cdc';
+    record['parentSnapshotId'] = 's9';
+    record['reusedChunks'] = 2;
+    record['chunks'] = chunks;
+    record['bytes'] = chunks.length * 3;
+    writeFileSync(file, JSON.stringify(state));
+    const catalog = new SnapshotCatalog({ file });
+    const descriptor = catalog.active('default', 's1');
+    assert.equal(descriptor?.chunking, 'cdc');
+    assert.equal(descriptor?.parentSnapshotId, 's9');
+    assert.equal(descriptor?.reusedChunks, 2);
+    assert.equal(descriptor?.chunks.length, MAX_SNAPSHOT_CHUNKS + 1);
+
+    catalog.tombstone('default', 's1');
+    const written = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    const persisted = recordOfState(written);
+    assert.equal(persisted['chunking'], 'cdc');
+    assert.equal(persisted['parentSnapshotId'], 's9');
+    assert.equal(persisted['reusedChunks'], 2);
   });
 });

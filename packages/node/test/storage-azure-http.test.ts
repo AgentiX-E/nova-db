@@ -200,29 +200,30 @@ test('snapshots capture, restore, override and recycle through a shared-key Azur
     assert.equal(createdResults['location'], `azure://${ACCOUNT}/snapshots/s1`);
     assert.equal(createdResults['applied'], lsn);
     assert.equal(asRecord(created.json?.['checks'])['engineWriteDelta'], 0);
-    assert.deepEqual(azure.keys(), [
-      'snapshots/s1/chunk-0000.json',
-      'snapshots/s1/chunk-0001.json',
-    ]);
-    const documentText = azure
-      .keys()
-      .map((key) => azure.objectBody(key)!.toString('utf8'))
-      .join('');
-    const document = asRecord(JSON.parse(documentText));
-    assert.equal(document['formatVersion'], 1);
-    assert.equal(document['lsn'], lsn);
-    assert.equal((document['entries'] as unknown[]).length, 3);
-    assert.equal(asRecord(document['table'])['name'], 'orders');
+    assert.equal(azure.keys().length, 2);
+    for (const key of azure.keys()) {
+      assert.match(key, /^snapshots\/objects\/[0-9a-f]{64}$/);
+    }
 
     const fetched = await call(nova.base, 'GET', '/snapshots/s1');
     assertOk(fetched);
     const descriptor = resultsOf(fetched);
     assert.equal(descriptor['backendId'], 'novadb-azure');
     assert.equal(descriptor['location'], `azure://${ACCOUNT}/snapshots/s1`);
+    const chunks = descriptor['chunks'] as Record<string, unknown>[];
     assert.deepEqual(
-      (descriptor['chunks'] as Record<string, unknown>[]).map((chunk) => chunk['key']),
-      ['snapshots/s1/chunk-0000.json', 'snapshots/s1/chunk-0001.json'],
+      chunks.map((chunk) => chunk['key']),
+      chunks.map((chunk) => `snapshots/objects/${chunk['sha256'] as string}`),
     );
+    assert.deepEqual(azure.keys().sort(), chunks.map((chunk) => chunk['key'] as string).sort());
+    const documentText = chunks
+      .map((chunk) => azure.objectBody(chunk['key'] as string)!.toString('utf8'))
+      .join('');
+    const document = asRecord(JSON.parse(documentText));
+    assert.equal(document['formatVersion'], 1);
+    assert.equal(document['lsn'], lsn);
+    assert.equal((document['entries'] as unknown[]).length, 3);
+    assert.equal(asRecord(document['table'])['name'], 'orders');
 
     await seedRows(nova.base, 'orders', [{ pk: 'd', value: { n: 4 } }]);
     const removed = await call(nova.base, 'POST', '/tables/orders/items', {
@@ -287,9 +288,10 @@ test('snapshots capture, restore, override and recycle through a shared-key Azur
       resultsOf(overrideSnapshot)['location'],
       `azure://${ACCOUNT}/table-archive/s2`,
     );
-    assert.deepEqual(azure.keys(), ['table-archive/s2/chunk-0000.json']);
     const overrideDescriptor = resultsOf(await call(nova.base, 'GET', '/snapshots/s2'));
     assert.equal(overrideDescriptor['backendId'], 'novadb-azure');
+    const overrideSha = (overrideDescriptor['chunks'] as Record<string, unknown>[])[0]!['sha256'] as string;
+    assert.deepEqual(azure.keys(), [`table-archive/objects/${overrideSha}`]);
     await seedRows(nova.base, 'events', [{ pk: 'e2', value: { kind: 'view' } }]);
     const restoredOverride = await call(nova.base, 'POST', '/snapshots/s2/restore');
     assertOk(restoredOverride);
@@ -325,7 +327,8 @@ test('azure failures surface as snapshot problems and keep retries and recycle s
     });
     assertOk(created);
     assert.equal(resultsOf(created)['snapshotId'], 's1');
-    const key = 'snapshots/s1/chunk-0000.json';
+    const s1Descriptor = resultsOf(await call(nova.base, 'GET', '/snapshots/s1'));
+    const key = (s1Descriptor['chunks'] as Record<string, unknown>[])[0]!['key'] as string;
     const original = azure.objects.get(key);
     assert.ok(original !== undefined);
 
@@ -381,7 +384,9 @@ test('azure failures surface as snapshot problems and keep retries and recycle s
     });
     assertOk(recovered);
     assert.equal(resultsOf(recovered)['snapshotId'], 's3');
-    assert.deepEqual(azure.keys(), ['snapshots/s3/chunk-0000.json']);
+    const s3Descriptor = resultsOf(await call(nova.base, 'GET', '/snapshots/s3'));
+    const s3Key = `snapshots/objects/${(s3Descriptor['chunks'] as Record<string, unknown>[])[0]!['sha256'] as string}`;
+    assert.deepEqual(azure.keys(), [s3Key]);
     assertOk(await call(nova.base, 'DELETE', '/snapshots/s3'));
 
     azure.fault = (request, response) => {
@@ -401,7 +406,7 @@ test('azure failures surface as snapshot problems and keep retries and recycle s
     assert.equal(failures[0]!['snapshotId'], 's3');
     assert.equal(failures[0]!['code'], 'E_SNAPSHOT_RECYCLE_FAILED');
     assert.match(failures[0]!['message'] as string, /HTTP 500/);
-    assert.deepEqual(azure.keys(), ['snapshots/s3/chunk-0000.json']);
+    assert.deepEqual(azure.keys(), [s3Key]);
 
     azure.fault = null;
     const recycled = await call(nova.base, 'POST', '/snapshots/recycle');

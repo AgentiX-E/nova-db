@@ -207,18 +207,8 @@ test('default registry serves builtin backends and file snapshots end to end', a
     assert.equal(createdResults['applied'], lsn);
     assert.equal(asRecord(created.json?.['checks'])['engineWriteDelta'], 0);
 
-    const snapshotDirectory = join(archiveDirectory, 's1');
-    assert.deepEqual(readdirSync(snapshotDirectory).sort(), [
-      'chunk-0000.json',
-      'chunk-0001.json',
-    ]);
-    const document = JSON.parse(
-      readFileSync(join(snapshotDirectory, 'chunk-0000.json'), 'utf8') +
-        readFileSync(join(snapshotDirectory, 'chunk-0001.json'), 'utf8'),
-    ) as Record<string, unknown>;
-    assert.equal(document['formatVersion'], 1);
-    assert.equal(asRecord(document['table'])['name'], 'orders');
-    assert.equal((document['entries'] as unknown[]).length, 3);
+    const objectsDirectory = join(archiveDirectory, 'objects');
+    assert.equal(readdirSync(objectsDirectory).length, 2);
 
     const fetched = await call(ts.base, 'GET', '/snapshots/s1');
     assertOk(fetched);
@@ -227,12 +217,25 @@ test('default registry serves builtin backends and file snapshots end to end', a
     assert.equal(descriptor['location'], `${archiveLocation}/s1`);
     assert.equal(descriptor['fencingToken'], `1:${lsn}`);
     assert.equal(descriptor['retentionSeconds'], 0);
+    assert.equal(descriptor['chunking'], 'fixed');
     const keyPrefix = archiveDirectory.slice(1);
     const chunks = descriptor['chunks'] as Record<string, unknown>[];
     assert.deepEqual(
       chunks.map((chunk) => chunk['key']),
-      [`${keyPrefix}/s1/chunk-0000.json`, `${keyPrefix}/s1/chunk-0001.json`],
+      chunks.map((chunk) => `${keyPrefix}/objects/${chunk['sha256'] as string}`),
     );
+    assert.deepEqual(
+      readdirSync(objectsDirectory).sort(),
+      chunks.map((chunk) => chunk['sha256'] as string).sort(),
+    );
+    const document = JSON.parse(
+      chunks
+        .map((chunk) => readFileSync(join(archiveDirectory, 'objects', chunk['sha256'] as string), 'utf8'))
+        .join(''),
+    ) as Record<string, unknown>;
+    assert.equal(document['formatVersion'], 1);
+    assert.equal(asRecord(document['table'])['name'], 'orders');
+    assert.equal((document['entries'] as unknown[]).length, 3);
 
     await seedRows(ts.base, 'orders', [{ pk: 'd', value: { n: 4 } }]);
     const removed = await call(ts.base, 'POST', '/tables/orders/items', {
@@ -263,12 +266,12 @@ test('default registry serves builtin backends and file snapshots end to end', a
     const deleted = await call(ts.base, 'DELETE', '/snapshots/s1');
     assertOk(deleted);
     assert.deepEqual(resultsOf(deleted), { applied: restoredLsn, physicalRecycle: false });
-    assert.equal(readdirSync(snapshotDirectory).length, 2);
+    assert.equal(readdirSync(objectsDirectory).length, 2);
 
     const recycled = await call(ts.base, 'POST', '/snapshots/recycle');
     assertOk(recycled);
     assert.deepEqual(resultsOf(recycled), { recycled: ['s1'], failed: [] });
-    assert.deepEqual(readdirSync(snapshotDirectory), []);
+    assert.deepEqual(readdirSync(objectsDirectory), []);
     assertProblem(await call(ts.base, 'GET', '/snapshots/s1'), 404, 'E_NOT_FOUND');
   } finally {
     await ts.close();

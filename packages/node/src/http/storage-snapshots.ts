@@ -43,6 +43,12 @@ import {
   type SnapshotEncryption,
 } from './storage-snapshot-codec.ts';
 import {
+  DEFAULT_SNAPSHOT_CHUNKING,
+  SNAPSHOT_CDC_MAX_CHUNKS,
+  isSnapshotChunking,
+  type SnapshotChunking,
+} from './storage-snapshot-dedup.ts';
+import {
   isObjectStoreBackendName,
   parseObjectStoreLocation,
   type ObjectStoreLocation,
@@ -55,10 +61,10 @@ import type { StorageTierCatalog } from './storage-tiers.ts';
 export const STORAGE_SNAPSHOTS_FILE = 'storage-snapshots.json';
 
 /** Schema version written to the snapshot metadata document. */
-export const STORAGE_SNAPSHOTS_SCHEMA = 2;
+export const STORAGE_SNAPSHOTS_SCHEMA = 3;
 
 /** Schema versions accepted when loading an existing snapshot metadata document. */
-export const STORAGE_SNAPSHOTS_READABLE_SCHEMAS = Object.freeze([1, 2] as const);
+export const STORAGE_SNAPSHOTS_READABLE_SCHEMAS = Object.freeze([1, 2, 3] as const);
 
 /** Upper bound on snapshots and tombstones kept in one catalog. */
 export const MAX_STORAGE_SNAPSHOTS = 256;
@@ -88,7 +94,7 @@ const MAX_NAME_LENGTH = 256;
 const MAX_KEY_LENGTH = 1024;
 const MAX_LOCATION_LENGTH = 2048;
 
-const CREATE_BODY_KEYS = ['table', 'lsn', 'chunks'];
+const CREATE_BODY_KEYS = ['table', 'lsn', 'chunks', 'chunking', 'parentSnapshotId'];
 const DOCUMENT_KEYS = new Set(['formatVersion', 'table', 'lsn', 'revision', 'entries']);
 const DOCUMENT_TABLE_KEYS = new Set(['name', 'key', 'indexes', 'analyticsPolicy', 'createdAtLsn']);
 const DOCUMENT_KEY_KEYS = new Set(['partitionKey', 'sortKey']);
@@ -105,6 +111,9 @@ const RECORD_KEYS = new Set([
   'fencingToken',
   'compression',
   'encryption',
+  'chunking',
+  'parentSnapshotId',
+  'reusedChunks',
   'chunks',
   'bytes',
   'createdAt',
@@ -136,6 +145,9 @@ export interface SnapshotDescriptor {
   readonly fencingToken: string;
   readonly compression: SnapshotCompression;
   readonly encryption: SnapshotEncryption;
+  readonly chunking: SnapshotChunking;
+  readonly parentSnapshotId: string | null;
+  readonly reusedChunks: number;
   readonly chunks: readonly SnapshotChunkRecord[];
   readonly bytes: number;
   readonly createdAt: string;
@@ -172,7 +184,9 @@ export interface SnapshotTarget {
 export interface SnapshotCreateRequest {
   readonly table: string;
   readonly lsn: number;
-  readonly chunks: number;
+  readonly chunks: number | null;
+  readonly chunking: SnapshotChunking;
+  readonly parentSnapshotId: string | null | undefined;
 }
 
 /** Options accepted by `SnapshotCatalog`. */
@@ -254,18 +268,37 @@ export function parseSnapshotsCreateBody(body: unknown): SnapshotCreateRequest {
   if (!isNonNegativeSafeInteger(lsn)) {
     invalid('body.lsn must be a non-negative safe integer');
   }
-  const chunks = body['chunks'];
-  if (
-    typeof chunks !== 'number' ||
-    !Number.isSafeInteger(chunks) ||
-    chunks < MIN_SNAPSHOT_CHUNKS ||
-    chunks > MAX_SNAPSHOT_CHUNKS
-  ) {
-    invalid(
-      `body.chunks must be an integer in [${MIN_SNAPSHOT_CHUNKS}, ${MAX_SNAPSHOT_CHUNKS}]`,
-    );
+  const chunkingRaw = body['chunking'];
+  if (chunkingRaw !== undefined && !isSnapshotChunking(chunkingRaw)) {
+    invalid(`body.chunking must be one of ${['fixed', 'cdc'].join(', ')}`);
   }
-  return Object.freeze({ table, lsn, chunks });
+  const chunksRaw = body['chunks'];
+  const chunking: SnapshotChunking =
+    chunkingRaw ?? (chunksRaw === undefined ? DEFAULT_SNAPSHOT_CHUNKING : 'fixed');
+  let chunks: number | null = null;
+  if (chunking === 'fixed') {
+    if (
+      typeof chunksRaw !== 'number' ||
+      !Number.isSafeInteger(chunksRaw) ||
+      chunksRaw < MIN_SNAPSHOT_CHUNKS ||
+      chunksRaw > MAX_SNAPSHOT_CHUNKS
+    ) {
+      invalid(
+        `body.chunks must be an integer in [${MIN_SNAPSHOT_CHUNKS}, ${MAX_SNAPSHOT_CHUNKS}]`,
+      );
+    }
+    chunks = chunksRaw;
+  } else if (chunksRaw !== undefined) {
+    invalid('body.chunks is only accepted with fixed chunking');
+  }
+  const parentRaw = body['parentSnapshotId'];
+  if (parentRaw !== undefined && parentRaw !== null) {
+    if (typeof parentRaw !== 'string' || !SNAPSHOT_ID_PATTERN.test(parentRaw)) {
+      invalid('body.parentSnapshotId must be a snapshot identifier or null');
+    }
+  }
+  const parentSnapshotId = parentRaw === undefined ? undefined : (parentRaw as string | null);
+  return Object.freeze({ table, lsn, chunks, chunking, parentSnapshotId });
 }
 
 /** Refuse a snapshot document that exceeds the byte limit. */
@@ -671,6 +704,21 @@ function parsePersistedRecord(raw: unknown, path: string, nextSequence: number):
   if (fencingToken !== `${sequence}:${lsn}`) {
     stateCorrupt(`${path}.fencingToken does not match snapshot sequence and lsn`);
   }
+  const chunkingRaw = raw['chunking'];
+  if (chunkingRaw !== undefined && !isSnapshotChunking(chunkingRaw)) {
+    stateCorrupt(`${path}.chunking is not supported`);
+  }
+  const chunking: SnapshotChunking = chunkingRaw ?? 'fixed';
+  const parentRaw = raw['parentSnapshotId'];
+  if (parentRaw !== undefined && parentRaw !== null) {
+    if (typeof parentRaw !== 'string' || !SNAPSHOT_ID_PATTERN.test(parentRaw)) {
+      stateCorrupt(`${path}.parentSnapshotId is malformed`);
+    }
+    if (parentRaw === snapshotId) {
+      stateCorrupt(`${path}.parentSnapshotId must not reference the snapshot itself`);
+    }
+  }
+  const parentSnapshotId = parentRaw === undefined ? null : (parentRaw as string | null);
   const compressionRaw = raw['compression'];
   if (compressionRaw !== undefined && !isSnapshotCompression(compressionRaw)) {
     stateCorrupt(`${path}.compression is not supported`);
@@ -683,7 +731,8 @@ function parsePersistedRecord(raw: unknown, path: string, nextSequence: number):
   const encryption: SnapshotEncryption = encryptionRaw ?? 'none';
   const rawChunks = raw['chunks'];
   if (!Array.isArray(rawChunks)) stateCorrupt(`${path}.chunks must be an array`);
-  if (rawChunks.length === 0 || rawChunks.length > MAX_SNAPSHOT_CHUNKS) {
+  const maxChunks = chunking === 'cdc' ? SNAPSHOT_CDC_MAX_CHUNKS : MAX_SNAPSHOT_CHUNKS;
+  if (rawChunks.length === 0 || rawChunks.length > maxChunks) {
     stateCorrupt(`${path}.chunks is out of range`);
   }
   const chunks: SnapshotChunkRecord[] = [];
@@ -703,6 +752,16 @@ function parsePersistedRecord(raw: unknown, path: string, nextSequence: number):
     stateCorrupt(`${path}.bytes must be a non-negative integer`);
   }
   if (bytes !== totalBytes) stateCorrupt(`${path}.bytes does not equal the chunk size sum`);
+  const reusedRaw = raw['reusedChunks'];
+  if (reusedRaw !== undefined) {
+    if (
+      !isNonNegativeSafeInteger(reusedRaw) ||
+      reusedRaw > chunks.length
+    ) {
+      stateCorrupt(`${path}.reusedChunks must be in [0, ${chunks.length}]`);
+    }
+  }
+  const reusedChunks = reusedRaw === undefined ? 0 : reusedRaw;
   const createdAt = raw['createdAt'];
   if (!isIsoTimestamp(createdAt)) stateCorrupt(`${path}.createdAt must be an ISO timestamp`);
   const retentionSeconds = raw['retentionSeconds'];
@@ -724,6 +783,9 @@ function parsePersistedRecord(raw: unknown, path: string, nextSequence: number):
     fencingToken,
     compression,
     encryption,
+    chunking,
+    parentSnapshotId,
+    reusedChunks,
     chunks: Object.freeze(chunks),
     bytes,
     createdAt,
@@ -820,6 +882,43 @@ export class SnapshotCatalog {
   active(tenant: string, snapshotId: string): SnapshotDescriptor | null {
     const entry = this.#activeEntry(tenant, snapshotId);
     return entry === null ? null : entry.descriptor;
+  }
+
+  /** Every catalog record, including logical tombstones awaiting recycle. */
+  allDescriptors(): readonly SnapshotDescriptor[] {
+    return Object.freeze([...this.#entries.values()].map((entry) => entry.descriptor));
+  }
+
+  /**
+   * Whether some catalog record (active or tombstoned) still references the
+   * content-addressed object `key` on `backendId`. Used to reuse an existing
+   * immutable chunk object instead of uploading it again.
+   */
+  hasObject(backendId: string, key: string): boolean {
+    for (const entry of this.#entries.values()) {
+      if (entry.descriptor.backendId !== backendId) continue;
+      for (const chunk of entry.descriptor.chunks) {
+        if (chunk.key === key) return true;
+      }
+    }
+    return false;
+  }
+
+  /** Most recent active descriptor of one tenant table, or `null`. */
+  latestActive(tenant: string, table: string): SnapshotDescriptor | null {
+    let latest: SnapshotDescriptor | null = null;
+    let latestSequence = 0;
+    for (const entry of this.#entries.values()) {
+      if (entry.deletedAt !== null) continue;
+      const descriptor = entry.descriptor;
+      if (descriptor.tenant !== tenant || descriptor.table !== table) continue;
+      const sequence = Number(descriptor.snapshotId.slice(1));
+      if (sequence > latestSequence) {
+        latestSequence = sequence;
+        latest = descriptor;
+      }
+    }
+    return latest;
   }
 
   /** Logically delete an active snapshot; returns its descriptor or `null`. */

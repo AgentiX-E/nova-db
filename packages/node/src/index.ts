@@ -980,6 +980,20 @@ export {
   type SnapshotTableSnapshot,
   type SnapshotTarget,
 } from './http/storage-snapshots.ts';
+export {
+  DEFAULT_SNAPSHOT_CHUNKING,
+  SNAPSHOT_CDC_MASK,
+  SNAPSHOT_CDC_MAX_CHUNK_BYTES,
+  SNAPSHOT_CDC_MAX_CHUNKS,
+  SNAPSHOT_CDC_MIN_CHUNK_BYTES,
+  SNAPSHOT_CHUNKING_VALUES,
+  SNAPSHOT_CONTENT_KEY_PREFIX,
+  chunkSnapshotDocument,
+  isSnapshotChunking,
+  snapshotChunkReferenceKey,
+  snapshotContentKey,
+  type SnapshotChunking,
+} from './http/storage-snapshot-dedup.ts';
 export { Router, type RouteMatch, type RouteMiss } from './http/router.ts';
 export { chainDigest, nodeDurableFileSystem } from '@agentix-e/db-node/audit';
 export { createMonotonicClock } from '@agentix-e/db-node/core';
