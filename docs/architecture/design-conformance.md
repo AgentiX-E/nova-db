@@ -11238,6 +11238,58 @@ document faces over committed ontology records, with an `ontology` startup block
   and the G8 leaderboard, automatic product default back-feeding and the npm release
   remain open.
 
+## D-N6eb corrections (Declarative storage tiers, per-tier arbitration inputs and tier listing)
+
+- **Problem observed.** The storage placement contract declares `storage.tiers[]`
+  (`tier`, `location`, `backendPriority`, `objectStoreRequestBudget`) and
+  `GET /admin/storage/tiers`, but users could not declare tiers, the configuration
+  parser rejected the field, per-tier arbitration inputs had no effect, and no route
+  listed the resolved tiers.
+- **Implementation.** `packages/node/src/http/storage-tiers.ts` adds
+  `DEFAULT_STORAGE_TIER_LOCATIONS`, `MIN_OBJECT_STORE_REQUEST_BUDGET` (1),
+  `MAX_OBJECT_STORE_REQUEST_BUDGET` (1024), `MAX_DERIVED_OBJECT_STORE_REQUEST_BUDGET`
+  (16), `deriveObjectStoreRequestBudget`, `StorageTierCatalog` and the
+  `StorageTierDeclaration`, `StorageTierDescriptor` and `StorageTierStatus` types.
+  `storage-registry.ts` adds `MAX_STORAGE_TIER_BACKEND_PRIORITIES` (64),
+  `StorageTierBackendPriority`, `validateStorageTierBackendPriority` and an optional
+  `backendPriority` second argument on `ObjectStoreRegistry.resolve`. `config.ts` parses
+  `storage.tiers` (tiers, declared locations, `backendPriority` entries, budgets) into
+  frozen specs `StorageTierConfig` objects sorted canonically; `specs` exports
+  `StorageTierName`, `StorageTierBackendPriorityConfig` and `StorageTierConfig` with an
+  optional `tiers` field on `StorageConfig`. `server.ts` adds
+  `NovaServerOptions.storageTiers` (`ConfigError('storageTiers')` otherwise), builds the
+  catalog from `config.storage.tiers` when not injected and serves
+  `GET /admin/storage/tiers`. `index.ts` exports the new surface.
+- **Semantics and boundaries.** Omitted `storage.tiers` leaves the parsed storage config
+  unchanged and the catalog uses the four built-in local tiers
+  `file:///var/lib/novadb/<tier>`; explicit declarations replace the defaults and may
+  name any non-empty subset. Per-tier `backendPriority` entries override the matching
+  package's `priority`, `configEpoch` and `globalEpoch` for that tier's resolution;
+  unlisted packages keep their registration values and still compete. Effective values
+  drive ranking, tie refusal and the returned candidates. Tier listing is a resolution:
+  the first call freezes the registry, errors (`E_NO_BACKEND` 503, `E_TIE_BROKEN` 409)
+  propagate with `engineWriteDelta` 0, and no backend state is written.
+  `objectStoreRequestBudget` is validated to 1..1024 and defaults to half the host's
+  available parallelism clamped to 1..16. Per-table archive locations, snapshot
+  execution, physical recycle and tier migration remain open.
+- **Tests and evidence.** `packages/node/test/storage-tiers.test.ts` adds seven real
+  tests (budget derivation bounds and default catalog; declaration rejection matrix;
+  catalog resolution with overrides and freezing; registry override validation and
+  ranking outcomes; `parseUserConfig` validation and canonical ordering; config-driven
+  HTTP listing and fail-closed `E_NO_BACKEND`; injected catalog listing and
+  `E_TIE_BROKEN` mapping). `npm run verify` exits 0 with **1726** tests (1725 pass,
+  1 `psql` skip, 0 fail), 177/177 files at or above 95 percent on all four dimensions
+  (140 files at 100 percent; `storage-tiers.ts`, `storage-registry.ts` and `config.ts`
+  100/100/100/100), lint clean across 416 modules and layout gate 11 packages with zero
+  deviations.
+- **Honest remaining.** Table-level archive location overrides with `backendPriority`,
+  snapshot creation/restore/physical recycle, remote segment indexing and tier
+  migration, real S3/GCS/Azure protocol backends, storage leases, rollback/execution
+  recovery, policy templates, the SuperAdmin control plane, network-level consensus,
+  the remaining D-O3 package gates, real-endpoint ablations and protocol E2E CI gates,
+  RIF entailment and the G8 leaderboard, automatic product default back-feeding and the
+  npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
