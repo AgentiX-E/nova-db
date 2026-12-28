@@ -11624,6 +11624,85 @@ document faces over committed ontology records, with an `ontology` startup block
   real-endpoint ablations and protocol E2E CI gates, RIF entailment and the G8 leaderboard,
   automatic product default back-feeding and the npm release remain open.
 
+## D-N6eh corrections (Azure Blob-compatible protocol backend with Shared Key auth, retries and request budget)
+
+- **Problem observed.** The storage registry declares `azure` as a built-in scheme and accepts
+  `azure://` tier and table archive locations, and the external documents name an Azure Blob
+  client, but the node package only shipped the file, memory, S3 and GCS backends. After D-N6eg
+  the honest remaining list still named the Azure SharedKey protocol backend; `azure` tiers stayed
+  fail-closed with `503 E_NO_BACKEND`.
+- **Implementation.** `packages/node/src/http/storage-azure.ts` adds constants
+  `AZURE_BLOB_ENDPOINT_SUFFIX` (`.blob.core.windows.net`), `AZURE_STORAGE_API_VERSION`
+  (`2021-12-02`), `AZURE_DEFAULT_REQUEST_BUDGET` (4), `AZURE_DEFAULT_REQUEST_TIMEOUT_MS` (30000),
+  `AZURE_DEFAULT_MAX_ATTEMPTS` (3), `AZURE_DEFAULT_RETRY_BASE_DELAY_MS` (100),
+  `AZURE_DEFAULT_RETRY_MAX_DELAY_MS` (5000), `AZURE_MAX_ATTEMPTS` (8),
+  `AZURE_MAX_REQUEST_TIMEOUT_MS` (600000), `AZURE_MAX_RETRY_DELAY_MS` (60000),
+  `AZURE_MAX_LIST_RESULTS` (1000) and `AZURE_REGISTRATION_NAME` (`novadb-azure`); the
+  `AzureCredentials`, `AzureCredentialsProvider`, `AzureObjectStoreOptions` and
+  `AzureObjectStoreRegistrationOptions` types; the `AzureObjectStoreBackend` class (`name`
+  `azure`) implementing the six `IStorageBackend` methods; the exported `AzureObjectStoreError`
+  (`status`, `code`); and `createAzureObjectStoreRegistration`, which defaults to name
+  `novadb-azure`, package `@agentix-e/novadb-node`, scheme `azure` and zero priority,
+  `configEpoch` and `globalEpoch`. `index.ts` re-exports the new surface. No default registry,
+  server route or error catalogue entry changes.
+- **Semantics and boundaries.** Options are validated eagerly: storage account name (3..24
+  lowercase alphanumeric), container name (3..63 lowercase alphanumeric or single hyphens
+  starting and ending alphanumeric), endpoint origin (`http` or `https`, no embedded
+  credentials, query, fragment or path; default
+  `https://<account>.blob.core.windows.net`), static or provider-backed credentials whose
+  `accountKey` is non-empty base64, `requestBudget` 1..1024 (default 4), `requestTimeoutMs`
+  1..600000 (default 30000), `maxAttempts` 1..8 (default 3), `retryBaseDelayMs` and
+  `retryMaxDelayMs` 0..60000 (defaults 100 and 5000, base must not exceed max) and optional
+  non-empty PEM `tlsCa`; violations answer `400 E_VALIDATION_FAILED` and rejected input causes no
+  network request. Keys and prefixes mirror the file backend rules. Every attempt resolves the
+  account key, sends `x-ms-version: 2021-12-02` and an RFC 1123 `x-ms-date`, and signs the
+  Shared Key string-to-sign (method, content headers with empty length for zero, sorted
+  normalized `x-ms-*` headers and `/<account><encoded path>` plus sorted lower-case query pairs)
+  with HMAC-SHA256. Uploads stream a regular file as a `BlockBlob` `PUT`; downloads `GET` into
+  `<dest>.partial` and rename, removing the staging file on failure; `list(prefix)` paginates
+  container XML with `restype=container`, `comp=list`, `maxresults=1000` and `marker`, decodes
+  `Blob/Name`, `Properties/Content-Length` and `Properties/Last-Modified` with named and
+  numeric XML entities, rejects malformed pages with non-retryable `MalformedListResponse`,
+  rejects repeated markers with `ListPaginationLoop` and sorts keys; `delete` treats `404` as
+  idempotent success; `health()` sends one container metadata `GET` and reports `{ok, message}`
+  without throwing; `getUsageBytes()` sums listed sizes. Retryable statuses (`408`, `429`, `5xx`)
+  and whitelisted transport failures retry up to `maxAttempts` using integer-second
+  `Retry-After` or exponential backoff capped by `retryMaxDelayMs`; a per-attempt abort timer
+  maps to `ETIMEDOUT`, and a semaphore enforces `requestBudget` across concurrent attempts.
+  Final failures raise `AzureObjectStoreError` with HTTP `status` or `null` and the XML or
+  `x-ms-error-code` code, and snapshot routes wrap them into the existing `E_SNAPSHOT_*`
+  problems. The default registry leaves `azure` fail-closed until a registration is injected.
+- **Tests and evidence.** `packages/node/test/support/fake-azure.ts` is an independently written
+  Shared Key-verifying local server with container and blob operations, paginated XML listings,
+  key rotation, fault injection and private TLS. `packages/node/test/storage-azure.test.ts` adds
+  9 real tests covering the option, account, container, key and prefix validation matrix with
+  zero network requests on refused input; registration defaults and overrides; the upstream
+  `runStorageBackendConformance` report passing all eight checks plus percent-encoded
+  special-character keys and wrong-key `403` refusals; per-attempt key rotation across a retry
+  and invalid provider rejection; private-CA HTTPS, untrusted CA, wrong-container, provider
+  error, string rejection and closed-port health; retry matrices for `503` with valid and
+  invalid `Retry-After`, `408`, `429`, a 13-case XML error matrix with `x-ms-error-code`
+  fallback and entity decoding, empty-body `500`, socket resets, truncated download with
+  `.partial` cleanup, timeout recovery, `ETIMEDOUT` and capped delays; three-page prefix
+  listings, a 14-case malformed XML matrix, entity decoding, empty pages and marker loops; a
+  barrier-driven `requestBudget: 2` concurrency test; and idempotent `DELETE` plus forbidden
+  deletion propagation. `packages/node/test/storage-azure-http.test.ts` adds 2 real HTTP tests
+  with `createNovaServer` covering backend and tier listings, Shared Key authorized snapshot
+  capture, descriptor, restore, logical delete and recycle, per-table archive override,
+  corrupt and missing chunk problems, upload rollback after retry exhaustion and failed recycle
+  recovery. `npm run verify` exits 0 with **1789** tests (1788 pass, 1 `psql` skip, 0 fail),
+  182/182 files at or above 95 percent on all four dimensions (141 at 100 percent;
+  `storage-azure.ts` 99.79/99.79/100/96.21), total lines
+  99.83 / statements 99.83 / functions 99.95 / branches 99.35 percent, lint 435 modules and
+  layout gate 11 packages with zero deviations.
+- **Honest remaining.** Multipart upload and resumable transfer, checksum/ETag conditional
+  writes, GCS XML API and service-account token exchange, Azure SAS/Entra ID authentication,
+  snapshot compression/encryption/incremental chains, remote archive segment indexing and tier
+  migration execution, storage leases, rollback/execution recovery and log TTL, policy templates
+  and the SuperAdmin control plane, network-level consensus, the remaining D-O3 package gates,
+  real-endpoint ablations and protocol E2E CI gates, RIF entailment and the G8 leaderboard,
+  automatic product default back-feeding and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
