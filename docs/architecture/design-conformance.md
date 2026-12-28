@@ -11703,6 +11703,68 @@ document faces over committed ontology records, with an `ontology` startup block
   real-endpoint ablations and protocol E2E CI gates, RIF entailment and the G8 leaderboard,
   automatic product default back-feeding and the npm release remain open.
 
+## D-N6ei corrections (snapshot chunk compression and application-layer AES-256-GCM encryption)
+
+- **Problem observed.** Archive snapshots stored canonical JSON chunks verbatim, so repetitive
+  documents paid full object-store size and restore cost and no application-layer confidentiality
+  or per-chunk authentication existed. The D-N6eh honest remaining list named snapshot
+  compression and encryption; snapshots had no codec metadata, no key handling and no
+  failed-closed path for encrypted restores without a key.
+- **Implementation.** `packages/node/src/http/storage-snapshot-codec.ts` adds constants
+  `SNAPSHOT_COMPRESSION_VALUES` (`identity`, `gzip`), `SNAPSHOT_ENCRYPTION_VALUES` (`none`,
+  `aes-256-gcm`), `DEFAULT_SNAPSHOT_COMPRESSION` (`identity`), `DEFAULT_SNAPSHOT_ENCRYPTION`
+  (`none`), `SNAPSHOT_AES_KEY_BYTES` (32), `SNAPSHOT_AES_IV_BYTES` (12),
+  `SNAPSHOT_AES_TAG_BYTES` (16), `SNAPSHOT_GZIP_LEVEL` (6),
+  `SNAPSHOT_CODEC_MAX_DOCUMENT_BYTES` (67108864), `SNAPSHOT_CODEC_KEY_PATTERN`,
+  `SNAPSHOT_CODEC_IV_PATTERN` and `SNAPSHOT_CODEC_TAG_PATTERN`; types `SnapshotCompression`,
+  `SnapshotEncryption`, `SnapshotCodecOptions`, `SnapshotCodec`, `EncodedSnapshotChunk` and
+  `SnapshotChunkDecodeContext`; guards `isSnapshotCompression`, `isSnapshotEncryption`,
+  `isSnapshotCodecIv` and `isSnapshotCodecTag`; `parseSnapshotCodecOptions`; and
+  `encodeSnapshotChunk`/`decodeSnapshotChunk`. `NovaServerOptions` adds `snapshotCodec`;
+  `createNovaServer` validates it before opening data. `storage-snapshots.ts` adds `compression`
+  and `encryption` to `SnapshotDescriptor`, `iv`/`tag` to `SnapshotChunkRecord`, bumps
+  `STORAGE_SNAPSHOTS_SCHEMA` to 2, exports `STORAGE_SNAPSHOTS_READABLE_SCHEMAS` (`[1, 2]`) and
+  parses schema 1 records without codec fields as `identity`/`none`. `errors.ts` adds
+  `E_SNAPSHOT_KEY_UNAVAILABLE` (409, not retryable). `index.ts` re-exports the new surface.
+- **Semantics and boundaries.** Options are validated eagerly: `compression` defaults to
+  `identity` and accepts `identity`/`gzip`; `encryption` defaults to `none` and accepts
+  `none`/`aes-256-gcm`; `encryptionKey` is a canonical base64 32-byte key required exactly when
+  encryption is enabled and rejected when encryption is `none`; malformed options raise
+  `ConfigError` paths under `snapshotCodec`. Encoding compresses first (gzip level 6) and then
+  encrypts each chunk with a fresh random 12-byte IV and a 16-byte authentication tag whose
+  additional authenticated data is `<snapshotId>:<index>`. Descriptor `compression` and
+  `encryption` are authoritative on restore; encrypted chunks persist `iv` and `tag` while
+  unencrypted chunks reject those fields. Stored chunk `bytes` and `sha256` describe the encoded
+  object bytes, keeping size and digest checks aligned with the object store. Restore rejects an
+  encrypted descriptor on a server with no key via `E_SNAPSHOT_KEY_UNAVAILABLE`; wrong keys,
+  tampered ciphertext, malformed IV/tag metadata, decompression failures and decompressed
+  documents above the 64 MiB limit answer `E_SNAPSHOT_CORRUPT`. Compression is descriptor-driven,
+  so gzip-only and legacy snapshots restore on servers configured with encryption. The key is
+  held only in memory and never appears in `storage-snapshots.json`. Persisted state remains
+  schema 2 for new writes; schema 1 files load and are rewritten with codec fields.
+- **Tests and evidence.** `packages/node/test/storage-snapshot-codec.test.ts` adds 8 real tests
+  covering defaults, malformed option/key matrices, value guards, identity round-trips, gzip
+  compression plus corrupt and oversized decompression rejection, IV uniqueness and key/tamper
+  rejection, encrypted gzip metadata gaps and additional-data binding to snapshot id and chunk
+  index. `packages/node/test/storage-snapshots.test.ts` adds legacy schema 1 loading and
+  encrypted descriptor persistence plus corrupt metadata cases. `packages/node/test/storage-snapshots-codec-http.test.ts`
+  adds 4 real `createNovaServer` HTTP tests across server restarts covering encrypted gzip chunk
+  storage size reduction, descriptor codec metadata, restore of encrypted rows after restart,
+  missing-key and wrong-key problems, gzip-only restore under an encrypted server, invalid
+  server options, tampered stored chunks and absence of the key from persisted state.
+  `npm run verify` reports **1802** tests (1801 pass, 1 `psql` skip, 0 fail), 183/183 files at or
+  above 95 percent on all four dimensions (142 at 100 percent; `storage-snapshot-codec.ts`
+  100/100/100/100, `storage-snapshots.ts` 100/100/100/99.67, `server.ts` 99.44/99.44/100/98.55),
+  total lines 99.83 / statements 99.83 / functions 99.95 / branches 99.35 percent, lint 438
+  modules clean and layout gate 11 packages with zero deviations.
+- **Honest remaining.** Snapshot incremental chains and deduplication, scheduled capture and
+  object lock/PITR, multipart/resumable upload, checksum/ETag conditional writes, GCS XML API and
+  service-account token exchange, Azure SAS/Entra ID authentication, remote archive segment
+  indexing and tier migration execution, storage leases, rollback/execution recovery and log TTL,
+  policy templates and the SuperAdmin control plane, network-level consensus, the remaining D-O3
+  package gates, real-endpoint ablations and protocol E2E CI gates, RIF entailment and the G8
+  leaderboard, automatic product default back-feeding and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
