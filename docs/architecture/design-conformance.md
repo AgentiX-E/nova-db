@@ -6710,6 +6710,45 @@ document faces over committed ontology records, with an `ontology` startup block
   diffs, the D-O3 experiment coverage gates, real-endpoint ablations and protocol E2E matrix CI gates, the
   upstream 3.3.0 live Raft assembler, RIF entailment, public G8 leaderboards and the npm release remain open.
 
+## D-N6dn corrections (durable approval-alarm journal and cursor replay)
+
+- **Journal ledger.** `packages/node/src/http/extension-alarm-stream.ts` adds `EXTENSION_APPROVAL_ALARM_JOURNAL_FILE`
+  (`extension-approval-alarms.jsonl`), `ExtensionApprovalAlarmJournalOptions` and `ExtensionApprovalAlarmJournal`: `load`
+  tolerantly reads JSON Lines (missing, unreadable or directory path answer an empty window, malformed or truncated lines are
+  skipped, duplicate sequences keep the last line, newest `maxEvents` valid events survive, the result is frozen and sorted
+  oldest first), `append` mkdirs `0700`, appends one `0600` line and compacts to the newest `maxEvents` lines through
+  `<file>.tmp-<pid>` plus rename once the file holds twice the window, and every failure path is swallowed so durability never
+  blocks alarm delivery. `parseExtensionApprovalAlarmEvent` validates the closed stored event shape (known keys only, positive
+  safe `seq`, non-negative safe `at`, the shared field rules, declared fields copied into a frozen object).
+- **Stream continuity.** `ExtensionApprovalAlarmStreamOptions.journalFile` (non-empty string or refused with
+  `ConfigError('extensionApprovalAlarmStream.journalFile')`) constructs a journal sized to the stream window; construction
+  reloads the retained events, restores `#seq` from the newest restored event and exposes a `journalFile` getter (`null`
+  without a journal). `publish` journals every retained event best effort before notifying subscribers.
+- **Replay route.** `parseExtensionApprovalAlarmReplayQuery` accepts only `after` (default 0, non-negative safe integer) and
+  `limit` (default `DEFAULT_EXTENSION_APPROVAL_ALARM_REPLAY_LIMIT` 100, 1..`MAX_EXTENSION_APPROVAL_ALARM_REPLAY_LIMIT` 1000);
+  `replayExtensionApprovalAlarmPage` slices `stream.replay(after)` to `limit` and answers a frozen page
+  `{events, count, after, nextAfter, earliestSeq, latestSeq, more}` (`nextAfter` stays `after` on an empty page, an `after`
+  ahead of `latestSeq` answers an empty page so a client detects a reset, evicted events are skipped rather than invented).
+  `extension-lifecycle.ts` adds `ExtensionLifecycleSurfaceOptions.approvalAlarmJournalFile`; `server.ts` wires
+  `<dataDir>/extension-approval-alarms.jsonl` into the surface and registers
+  `GET /control/extensions/lifecycle/approvals/alarms/replay` with closed query keys (`400 E_VALIDATION_FAILED` on unknown or
+  invalid queries, `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE` without lifecycle settings). `index.ts` exports the new constants,
+  journal, parsers, page builder and types.
+- **Tests and evidence.** `packages/node/test/extension-alarm-journal.test.ts` adds 6 real tests over temporary files, a real
+  HTTP server and one server restart: stored-event validation matrix, journal option validation with damaged/duplicate/overflow
+  lines plus compaction and swallowed write and compaction failures, journaled stream restart with live subscribers and a
+  smaller retention window, replay parser bounds and cursor pages, real HTTP replay across a restart with SSE `Last-Event-ID`
+  replay and bad-query matrix, and `503` without a lifecycle surface. `npm run verify` exits 0 with 1660 tests (1659 pass, one
+  `psql` skip, zero fail), 171/171 source files at or above 95% in every dimension (136 at 100%,
+  `extension-alarm-stream.ts` 100/100/100/99.45, `extension-lifecycle.ts` 99.68/99.68/100/99.02, `server.ts`
+  99.31/99.31/100/98.56), total lines 99.83%, statements 99.83%, functions 99.95%, branches 99.43%, lint 402 modules clean and
+  layout gate 11 packages with zero deviations.
+- **Honest remaining.** Cross-process live push (an outbound subscription client that follows the node SSE stream from a
+  separate Workbench gateway process) and cross-node alarm forwarding stay open; so do structured manifest diffs, cross-node
+  aggregation of manifest differences and approvals, policy templates and a SuperAdmin control plane, rollback/execution
+  recovery and log TTL, the D-O3 experiment coverage gates, real-endpoint ablations and protocol E2E matrix CI gates, the
+  upstream 3.3.0 live Raft assembler, RIF entailment, public G8 leaderboards and the npm release.
+
 ## D-N6dm corrections (archived managed freeze windows and aggregated effective release policy)
 
 - **Archive ledger.** `packages/node/src/http/release-freeze-windows.ts` bumps the checkpoint to schema 2
