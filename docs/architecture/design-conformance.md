@@ -11549,6 +11549,81 @@ document faces over committed ontology records, with an `ontology` startup block
   E2E CI gates, RIF entailment and the G8 leaderboard, automatic product default back-feeding and
   the npm release remain open.
 
+## D-N6eg corrections (GCS-compatible protocol backend with bearer auth, retries and request budget)
+
+- **Problem observed.** The storage contract declares `gs` as a built-in object store scheme and
+  documents `gs://` locations, tiers and table archive overrides, but the node package shipped no
+  GCS client: `gs` tiers stayed fail-closed with `E_NO_BACKEND`, and the documented GCS/Azure
+  clients with protocol evidence remained open after S3 landed. This iteration adds the GCS JSON
+  API backend with the same retry, timeout and concurrency discipline as the S3 backend.
+- **Implementation.** `packages/node/src/http/storage-gcs.ts` adds constants
+  `GCS_DEFAULT_ENDPOINT` (`https://storage.googleapis.com`), `GCS_DEFAULT_REQUEST_BUDGET` (4),
+  `GCS_DEFAULT_REQUEST_TIMEOUT_MS` (30000), `GCS_DEFAULT_MAX_ATTEMPTS` (3),
+  `GCS_DEFAULT_RETRY_BASE_DELAY_MS` (100), `GCS_DEFAULT_RETRY_MAX_DELAY_MS` (5000),
+  `GCS_MAX_ATTEMPTS` (8), `GCS_MAX_REQUEST_TIMEOUT_MS` (600000),
+  `GCS_MAX_RETRY_DELAY_MS` (60000), `GCS_MAX_LIST_RESULTS` (1000) and
+  `GCS_REGISTRATION_NAME` (`novadb-gcs`); the `GcsCredentials`, `GcsCredentialsProvider`,
+  `GcsObjectStoreOptions` and `GcsObjectStoreRegistrationOptions` types; the
+  `GcsObjectStoreBackend` class (`name` `gcs`) implementing the six `IStorageBackend` methods; the
+  exported `GcsObjectStoreError` (`status`, `code`); and `createGcsObjectStoreRegistration`, which
+  defaults to name `novadb-gcs`, package `@agentix-e/novadb-node`, scheme `gs` and zero priority,
+  `configEpoch` and `globalEpoch`. `index.ts` exports the new constants, classes, function and
+  types. No default registry, server route or error catalogue entry changes.
+- **Semantics and boundaries.** Options are validated eagerly: bucket pattern (3..63 lowercase
+  alphanumeric, dots, dashes or underscores starting and ending alphanumeric), endpoint origin
+  (`http` or `https`, no embedded credentials, query, fragment or path; default
+  `https://storage.googleapis.com`), static or provider-backed bearer credentials with a non-empty
+  token free of whitespace and control characters, `requestBudget` 1..1024 (default 4),
+  `requestTimeoutMs` 1..600000 (default 30000), `maxAttempts` 1..8 (default 3), `retryBaseDelayMs`
+  and `retryMaxDelayMs` 0..60000 (defaults 100 and 5000, base must not exceed max) and optional
+  non-empty PEM `tlsCa`; static credentials and provider results are validated, and violations
+  answer `400 E_VALIDATION_FAILED`. Keys and prefixes mirror the file backend rules. Every attempt
+  resolves credentials and sends `Authorization: Bearer <token>` and `accept: application/json`
+  through the JSON API: uploads `POST /upload/storage/v1/b/<bucket>/o?uploadType=media&name=...`
+  stream a regular source file with `content-length` and `content-type`; downloads
+  `GET /storage/v1/b/<bucket>/o/<encoded key>?alt=media` stream into a `<dest>.partial` sibling
+  and rename, removing the staging file on failure; `list(prefix)` paginates
+  `GET /storage/v1/b/<bucket>/o` (`maxResults=1000`, optional `prefix` and `pageToken`), decodes
+  JSON `items` with int64 sizes as decimal strings or numbers and `updated` timestamps, rejects
+  malformed pages with non-retryable `MalformedListResponse`, rejects repeated tokens with
+  `ListPaginationLoop` and sorts keys; `delete` treats `404` as idempotent success; `health()`
+  sends one bucket metadata `GET` and returns `{ok, message}` without throwing; `getUsageBytes()`
+  sums listed sizes. Retryable statuses (`408`, `429`, `5xx`) and whitelisted transport failures
+  retry up to `maxAttempts` using integer-second `Retry-After` or exponential backoff capped by
+  `retryMaxDelayMs`; a per-attempt abort timer maps to `ETIMEDOUT`, and a semaphore enforces
+  `requestBudget` across concurrent attempts. Final failures raise `GcsObjectStoreError` with HTTP
+  `status` or `null` and the GCS reason or transport `code`; the server's snapshot routes wrap them
+  into the existing `E_SNAPSHOT_*` problems. The default registry still leaves `gs` fail-closed
+  until a registration is injected.
+- **Tests and evidence.** `packages/node/test/storage-gcs.test.ts` adds 9 real tests against an
+  independently written bearer-verifying local GCS-compatible HTTP/HTTPS server: option, key,
+  prefix and token validation without network traffic; registration defaults and overrides; the
+  upstream `runStorageBackendConformance` report passing all eight checks plus RFC 3986 encoded
+  special-character keys, download and list round-trips and wrong-token `401` refusals;
+  per-attempt credential rotation across a retry and invalid provider rejection; private-CA HTTPS
+  with untrusted-CA, wrong-bucket, provider-error, string-rejection and closed-port health
+  reporting; retry matrices for `503` with `Retry-After`, invalid `Retry-After`, `408`, `429`, a
+  13-case JSON error-body matrix, empty-body `500` exhaustion, socket resets, truncated download
+  with `.partial` cleanup, timeout recovery, `ETIMEDOUT` exhaustion and bounded delays;
+  three-page prefix listings, a 15-case malformed-JSON matrix, int64 size decoding, empty pages
+  and token loops; a barrier-driven concurrency test capping five uploads at two active requests
+  with `requestBudget: 2`; and idempotent `DELETE` `404` plus forbidden delete propagation.
+  `packages/node/test/storage-gcs-http.test.ts` adds 2 real HTTP tests with `createNovaServer`:
+  backend and tier listings, bearer-authorized snapshot capture/descriptor/restore/logical
+  delete/recycle, per-table archive override under a second prefix, corrupt and missing chunk
+  restore problems, upload rollback after exhausted retries and retryable failed recycle
+  recovery. `npm run verify` exits 0 with **1778** tests (1777 pass, 1 `psql` skip, 0 fail),
+  181/181 files at or above 95 percent on all four dimensions (141 at 100 percent;
+  `storage-gcs.ts` 99.77/99.77/100/97.32), total lines 99.83 / statements 99.83 / functions 99.95 /
+  branches 99.38 percent, lint 431 modules and layout gate 11 packages with zero deviations.
+- **Honest remaining.** Azure SharedKey protocol backend, multipart upload and resumable
+  transfer, checksum/ETag conditional writes, GCS XML API and service-account token exchange,
+  snapshot compression/encryption/incremental chains, remote archive segment indexing and tier
+  migration execution, storage leases, rollback/execution recovery and log TTL, policy templates
+  and the SuperAdmin control plane, network-level consensus, the remaining D-O3 package gates,
+  real-endpoint ablations and protocol E2E CI gates, RIF entailment and the G8 leaderboard,
+  automatic product default back-feeding and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
